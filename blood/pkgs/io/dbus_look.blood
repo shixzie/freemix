@@ -1,0 +1,74 @@
+namespace freemix.io
+
+// Which of the desktop's portals are there, without asking the operator for
+// anything: only the `version` property of each interface is read.
+//
+//   AUTH EXTERNAL, BEGIN, Hello, Properties.Get, Properties.Get, ...
+
+/// What FreeMix asks a portal for: screens and windows, and system-wide keys.
+pub const PORTAL_LOOKED: [str; 2] = [PORTAL_CAST, PORTAL_KEYS]
+
+pub struct PortalLook {
+    pub inbox: DbusInbox = DbusInbox {}
+    pub outbox: Vec<u8> = []
+    /// The version of each interface in `PORTAL_LOOKED`, as far as they were answered. 0 for none.
+    pub versions: Vec<u32> = []
+    greeted: bool = false
+    named: bool = false
+    serial: u32 = 0
+}
+
+pub fn portal_look(user: u64) -> PortalLook {
+    let c = PortalLook {}
+    c.outbox.push(0)
+    c.outbox.push_bytes(std.bytes.of_str("AUTH EXTERNAL "))
+    let digits = "${user}"
+    for i in 0..digits.len() { c.outbox.push_bytes([('3'), digits.byte(i)]) }
+    c.outbox.push_bytes(std.bytes.of_str("\r\n"))
+    move c
+}
+
+pub fn PortalLook.done(c: PortalLook) -> bool { c.versions.len() == PORTAL_LOOKED.len() }
+
+priv fn PortalLook.call(mut c: PortalLook, destination: str, path: str, interface: str, member: str, signature: str, body: Vec<DbusValue>) {
+    c.serial += 1
+    c.outbox.push_bytes(dbus_encode(DbusMessage { kind: .Call, serial: c.serial, path: path.clone(), interface: interface.clone(),
+        member: member.clone(), destination: destination.clone(), signature: signature.clone(), body: body.clone() }))
+}
+
+priv fn PortalLook.ask(mut c: PortalLook) {
+    if c.done() { return }
+    c.call(PORTAL_NAME, PORTAL_PATH, "org.freedesktop.DBus.Properties", "Get", "ss",
+        [.Text(PORTAL_LOOKED[c.versions.len()]), .Text("version")])
+}
+
+/// Reads what has arrived. Any fault is final.
+pub fn PortalLook.advance(mut c: PortalLook) fails { PortalFault } {
+    if !c.greeted {
+        let end = std.bytes.find_byte(c.inbox.bytes, 0, c.inbox.bytes.len(), '\n')
+        if end >= c.inbox.bytes.len() {
+            if end > 4096 { fail PortalFault.Rejected }
+            return
+        }
+        let line = std.text.from_utf8_lossy(c.inbox.bytes[0..end]).trim()
+        c.inbox.bytes.consume(end + 1)
+        if !line.starts_with("OK ") { fail PortalFault.Rejected }
+        c.outbox.push_bytes(std.bytes.of_str("BEGIN\r\n"))
+        c.greeted = true
+        c.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [])
+    }
+    loop {
+        let .Some(m) = (c.inbox.next() catch { f => fail PortalFault.Wire(f) }) else { return }
+        if m.kind is .Signal | .Call || c.done() || m.reply_to != c.serial { continue }
+        if !c.named {
+            if m.kind == .Error { fail PortalFault.Refused { stage: .Hello } }
+            c.named = true
+        } else {
+            // An error means that this desktop has no such portal; the next one may still be there.
+            let version: u32 = if m.kind == .Return && m.body.len() == 1 { m.body[0].uint() ?? 0 } else { 0 }
+            c.versions.push(version)
+        }
+        c.ask()
+        continue
+    }
+}

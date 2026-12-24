@@ -1,0 +1,207 @@
+namespace freemix.automation
+
+// The level meters and the timecode display of a Mackie Control and a HUI, and
+// the HUI's large display. Written from the same published descriptions as
+// surface_screen.blood and surface_hui.blood; no unit was connected.
+//
+//                  Mackie Control                  HUI
+//   meter          D0 (strip, level 0 to C)        A0 strip (side, level 0 to C)
+//   timecode       B0 40 to 49, right to left      F0 .. 11, eight digits, right to left
+//   its light      note 113, SMPTE                 zone 16 port 0
+//   large display  the name display                F0 .. 12, eight zones of ten letters
+//
+// A Mackie Control lets a meter fall by itself, one step in 300 ms, so a level
+// that stands is sent again. A HUI's stands until it is told otherwise.
+
+/// Between two looks at the meters, and between two of the timecode.
+priv const SURFACE_METER_MS: u64 = 100
+priv const SURFACE_CLOCK_MS: u64 = 33
+priv const SURFACE_CLOCK_DIGITS: u64 = 8
+priv const HUI_ZONE_LETTERS: u64 = 10
+priv const HUI_LARGE_ZONES: u64 = 8
+
+/// Meter steps of both devices, in dBFS: a level reaches the last one that it
+/// is not below. Both descriptions have the same table.
+priv const SURFACE_METER_STEPS: [f64; 12] = [-60.0, -50.0, -40.0, -30.0, -20.0, -14.0, -10.0, -8.0, -6.0, -4.0, -2.0, 0.0]
+
+priv fn surface_meter_step(peak_dbfs: f64) -> u8 {
+    let out: u8 = 0
+    for step in SURFACE_METER_STEPS { if peak_dbfs >= step { out += 1 } }
+    out
+}
+
+/// What a strip's meter shows: nothing for one that is not heard.
+priv fn surface_meter(view: SurfaceView, target: Option<SurfaceFader>) -> u8 {
+    let .Some(.Strip(input)) = target else { return 0 }
+    for peak in view.peaks { if peak.input == input { return surface_meter_step(peak.peak_dbfs) } }
+    0
+}
+
+/// One level for both sides of a HUI: the show measures a strip as a whole.
+priv fn surface_meter_messages(kind: SurfaceScreenKind, cell: u64, step: u8) -> Vec<Vec<u8>> {
+    let strip = cell.to_u8()
+    if kind is .Hui { return [[0xA0u8, strip, step].to_vec(), [0xA0u8, strip, 0x10 | step].to_vec()] }
+    [[0xD0u8, (strip << 4) | step].to_vec()]
+}
+
+/// Switches a Mackie Control's signal light of a strip on, and leaves its
+/// letters where they are.
+priv fn surface_meter_mode(kind: SurfaceScreenKind, cell: u64, on: bool) -> Vec<u8> {
+    [0xF0u8, 0x00, 0x00, 0x66, kind.model(), 0x20, cell.to_u8(), if on { 1 } else { 0 }, 0xF7].to_vec()
+}
+
+/// Hours, minutes, seconds and frames as eight digits from the left.
+priv fn surface_clock_digits(clock: Option<[u8; 4]>) -> Option<[u8; 8]> {
+    let time = clock?
+    let out: [u8; 8] = [0; 8]
+    for i in 0..4 {
+        out[2 * i] = (time[i] / 10) % 10
+        out[2 * i + 1] = time[i] % 10
+    }
+    .Some(out)
+}
+
+/// A dot parts hours, minutes, seconds and frames. `None` in `sent` is what is
+/// not known to be there. `now` without digits blanks the display.
+priv fn surface_clock_messages(kind: SurfaceScreenKind, now: Option<[u8; 8]>, sent: Option<Option<[u8; 8]>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let lit = now.is_some()
+    let was: Option<bool> = if sent is .Some(before) { .Some(before.is_some()) } else { .None }
+    if kind is .Hui {
+        // It has no blank digit, so without a time its display stays as it is.
+        if now is .Some(digits) {
+            let bytes: Vec<u8> = [0xF0u8, 0x00, 0x00, 0x66, 0x05, 0x00, 0x11]
+            for i in 0..SURFACE_CLOCK_DIGITS {
+                let place = SURFACE_CLOCK_DIGITS - 1 - i
+                bytes.push(digits[place] | (if place % 2 == 1 && i > 0 { 0x10 } else { 0 }))
+            }
+            bytes.push(0xF7)
+            out.push(move bytes)
+        }
+        if was != .Some(lit) { out.push(hui_note(0x16, 0, lit).to_vec()) }
+        return out
+    }
+    // Ten digits in groups of three, two, two and three; the first of each
+    // three stays dark.
+    let places: [u8; 8] = [0x48, 0x47, 0x46, 0x45, 0x44, 0x43, 0x41, 0x40]
+    for i in 0..SURFACE_CLOCK_DIGITS {
+        let digit = surface_clock_letter(now, i)
+        if sent is .Some(before) && surface_clock_letter(before, i) == digit { continue }
+        out.push([0xB0u8, places[i], digit].to_vec())
+    }
+    if sent.is_none() { for place in [0x49u8, 0x42] { out.push([0xB0u8, place, 0x20].to_vec()) } }
+    if was != .Some(lit) { out.push([0x90u8, 113, if lit { 127 } else { 0 }].to_vec()) }
+    out
+}
+
+/// A digit's letter, 0x20 for none, with the dot in bit 6.
+priv fn surface_clock_letter(digits: Option<[u8; 8]>, i: u64) -> u8 {
+    let .Some(d) = digits else { return 0x20 }
+    0x30 | d[i] | (if i % 2 == 1 && i < 7 { 0x40 } else { 0 })
+}
+
+// ------------------------------------------------------- the HUI's display
+
+/// A level in four letters: tenths while there is room for them.
+priv fn hui_level_text(level: Option<SurfaceLevel>) -> str {
+    let long = surface_level_text(level)
+    if long.len() <= SURFACE_HUI_WIDTH { return long }
+    let .Some(row) = level else { return "" }
+    let whole = std.f64.round(row.gain_millidb.to_f64() / 1000.0).to_i64()
+    if whole > 0 { "+${whole}" } else { "${whole}" }
+}
+
+/// Two of its letters look different from their number.
+priv fn hui_large_letter(b: u8) -> u8 {
+    if b < 32 || b > 125 { return 45 }
+    if b == 92 { 47 } else { b }
+}
+
+/// Forty letters: five for each strip, the last one a space.
+priv fn hui_large_line(words: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for word in words {
+        for i in 0..=SURFACE_HUI_WIDTH { out.push(if i < SURFACE_HUI_WIDTH && i < word.len() { hui_large_letter(word.byte(i)) } else { 32 }) }
+    }
+    while out.len() < HUI_ZONE_LETTERS * HUI_LARGE_ZONES / 2 { out.push(32) }
+    out
+}
+
+/// One zone in one message. Several could share one, but a device that reads
+/// slowly gets only the newest message for each place.
+priv fn hui_large_message(zone: u64, letters: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0xF0u8, 0x00, 0x00, 0x66, 0x05, 0x00, 0x12, zone.to_u8()]
+    for b in letters { out.push(b) }
+    out.push(0xF7)
+    out
+}
+
+// ------------------------------------------------------------------- state
+
+/// What one device's meters, timecode and large display were last told.
+priv struct SurfaceDials {
+    row: u64
+    meters: [Option<u8>; 8] = [.None; 8]
+    ready: bool = false
+    clock: Option<Option<[u8; 8]>> = .None
+    zones: [Option<Vec<u8>>; 8] = [.None, .None, .None, .None, .None, .None, .None, .None]
+}
+
+priv struct SurfaceDialTimes { meters_ms: Option<u64> = .None, clock_ms: Option<u64> = .None }
+
+priv fn surface_due(last: Option<u64>, now_ms: u64, every: u64) -> bool { if last is .Some(at) { now_ms.saturating_sub(at) >= every } else { true } }
+
+/// An extender has no timecode display.
+priv fn dials_clock(mut d: SurfaceDials, kind: SurfaceScreenKind, clock: Option<[u8; 4]>) -> Vec<Vec<u8>> {
+    if kind is .MackieExtender { return [] }
+    let now = surface_clock_digits(clock)
+    if d.clock == .Some(now) { return [] }
+    let out = surface_clock_messages(kind, now, d.clock)
+    d.clock = .Some(now)
+    out
+}
+
+priv fn dials_meters(mut d: SurfaceDials, screen: SurfaceScreenRow, view: SurfaceView) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if !d.ready && !(screen.kind is .Hui) { for cell in 0..screen.cells.len() { out.push(surface_meter_mode(screen.kind, cell, true)) } }
+    d.ready = true
+    for cell in 0..screen.cells.len() {
+        if screen.cells[cell].is_none() { continue }
+        let step = surface_meter(view, screen.cells[cell])
+        // It would fall by itself.
+        let falls = step > 0 && !(screen.kind is .Hui)
+        if d.meters[cell] == .Some(step) && !falls { continue }
+        d.meters[cell] = .Some(step)
+        for bytes in surface_meter_messages(screen.kind, cell, step) { out.push(bytes.clone()) }
+    }
+    out
+}
+
+/// The zones that changed: 0 to 3 above, 4 to 7 below.
+priv fn dials_large(mut d: SurfaceDials, names: [str], levels: Option<Vec<str>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let lines: Vec<Vec<u8>> = [hui_large_line(names)]
+    if levels is .Some(words) { lines.push(hui_large_line(words)) }
+    for line in 0..lines.len() {
+        for part in 0..HUI_LARGE_ZONES / 2 {
+            let zone = line * HUI_LARGE_ZONES / 2 + part
+            let letters: Vec<u8> = lines[line][part * HUI_ZONE_LETTERS..(part + 1) * HUI_ZONE_LETTERS].to_vec()
+            if d.zones[zone] == .Some(letters.clone()) { continue }
+            out.push(hui_large_message(zone, letters))
+            d.zones[zone] = .Some(letters)
+        }
+    }
+    out
+}
+
+/// Everything dark, for a host that stops.
+priv fn dials_dark(screen: SurfaceScreenRow) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for cell in 0..screen.cells.len() {
+        if screen.cells[cell].is_some() { for bytes in surface_meter_messages(screen.kind, cell, 0) { out.push(bytes.clone()) } }
+        if !(screen.kind is .Hui) { out.push(surface_meter_mode(screen.kind, cell, false)) }
+    }
+    if !(screen.kind is .MackieExtender) { for bytes in surface_clock_messages(screen.kind, .None, .None) { out.push(bytes.clone()) } }
+    if screen.kind is .Hui { for zone in 0..HUI_LARGE_ZONES { out.push(hui_large_message(zone, [32u8; 10])) } }
+    out
+}

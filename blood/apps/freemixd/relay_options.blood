@@ -15,10 +15,10 @@ namespace freemixd_main
 // `freemixd relay approve` are served. Without `sealed`, any address other
 // than loopback is refused.
 //
-// `returns` sends sound back: the named node plays what that output carries, if
-// it was started with a speaker. Give the output an intercom channel or a bus,
-// and leave the node's own microphone out (the channel's listener, or the
-// output's mix-minus), or the people there hear themselves:
+// `returns` sends sound back: the named node plays what that output carries, a
+// bus or an intercom channel, if it was started with a speaker. Everything that
+// the node itself sends is left out, or its speaker would howl. Somebody with
+// headphones who wants to hear themselves adds `"hear_self":true`:
 //
 //   "returns":[{"node":"edit-suite","output":2}]
 //
@@ -30,6 +30,8 @@ pub const RELAY_HELP: str = "  --capture-relay FILE           receive the captur
 priv const RELAY_OPTION: str = "--capture-relay"
 priv const RELAY_PREFIX: str = "relay:"
 priv const RELAY_FILE_NODES: u64 = 32
+/// Each is a mix of its own.
+priv const RELAY_FILE_RETURNS: u64 = 8
 
 /// No message repeats a path, node, port or digest.
 @derive(Copy, Eq, Show)
@@ -71,7 +73,7 @@ pub fn RelayFileError.message(e: RelayFileError) -> str {
         .Count => "the capture relay file must name 1 to 32 nodes"
         .Node { row } => "capture relay node ${row}: the id, token digest or sources are not valid or are repeated"
         .Reused { row } => "capture relay node ${row}: its token is already used by another node or a FreeMix login"
-        .Return { row } => "capture relay return ${row}: name one of the nodes once, and an output's number"
+        .Return { row } => "capture relay return ${row}: name one of the nodes once, and an output's number, for at most 8 nodes"
     }
 }
 
@@ -81,7 +83,7 @@ priv struct RelayFileNode { id: str, token_sha256: str, sources: Vec<str> }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct RelayFileReturn { node: str, output: u64 }
+priv struct RelayFileReturn { node: str, output: u64, hear_self: bool = false }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -96,9 +98,9 @@ pub struct RelayLaunch {
     pub returns: Vec<RelayReturn> = []
 }
 
-/// The node hears this output.
+/// The node hears this output, without its own sources unless `hear_self`.
 @derive(Eq)
-pub struct RelayReturn { pub node_id: str, pub output: u64 }
+pub struct RelayReturn { pub node_id: str, pub output: u64, pub hear_self: bool = false }
 
 /// For `RelaySeal.Studio`.
 priv fn relay_studio(launch: RelayLaunch) -> freemix.capture_node.RelayStudioConfig {
@@ -177,8 +179,8 @@ priv fn plan_returns(rows: Vec<RelayFileReturn>, nodes: Option<Vec<str>>) -> Vec
     for row in rows {
         let bad = RelayFileError.Return { row: out.len() + 1 }
         let known = if nodes is .Some(list) { list.contains(row.node) } else { feed_name(row.node) }
-        if !known || row.output == 0 || out.len() >= RELAY_FILE_NODES || (out.any { r => r.node_id == row.node }) { fail bad }
-        out.push(RelayReturn { node_id: row.node.clone(), output: row.output })
+        if !known || row.output == 0 || out.len() >= RELAY_FILE_RETURNS || (out.any { r => r.node_id == row.node }) { fail bad }
+        out.push(RelayReturn { node_id: row.node.clone(), output: row.output, hear_self: row.hear_self })
     }
     out
 }

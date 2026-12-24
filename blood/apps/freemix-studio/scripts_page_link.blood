@@ -13,6 +13,9 @@ priv const SCRIPTS_LINK_POLL_MS: u64 = 500
 /// How often an order is checked again after another change of the show came
 /// first. A refusal for the revision proves that nothing was done.
 priv const SCRIPTS_LINK_TRIES: u64 = 4
+/// Between two looks at a trial, and how many. The daemon ends it earlier.
+priv const SCRIPTS_TRIAL_REST_MS: u64 = 200
+priv const SCRIPTS_TRIAL_LOOKS: u64 = 300
 
 priv enum ScriptsLinkJob {
     /// Whether the page is on screen or waits for an answer.
@@ -32,7 +35,7 @@ priv struct ScriptsLinkFrame { data: ScriptsPageData, answers: Vec<ScriptsLinkAn
 priv enum ScriptsAsk { List, Detail, Log }
 
 @derive(Copy, Eq)
-priv enum ScriptsStage { Module, Read, Command }
+priv enum ScriptsStage { Module, Read, Command, Trial }
 
 /// The order under way, and the one message of it that is out.
 priv struct ScriptsWork {
@@ -49,6 +52,9 @@ priv struct ScriptsWork {
     /// The text to save.
     source: Option<str> = .None
     parts: Vec<freemix.protocol.ScriptDeskMessage> = []
+    /// The daemon's number of a trial, and when to ask about it again.
+    trial: u64 = 0
+    again_at: u64 = 0
     /// The script as it was at the first check.
     base: str = ""
 }
@@ -177,6 +183,11 @@ priv fn scripts_link_step(mut s: ScriptsLink, target: DeckTarget, now_ms: u64) n
     }
     if s.phase != .Live { return }
     if s.work is .Some(work) {
+        if work.id.is_empty() {
+            if now_ms < work.again_at { return }
+            let .Some(due) = s.work.take() else { return }
+            return scripts_work_ask(mut s, move due, now_ms)
+        }
         if now_ms < work.until_ms { return }
         // Before the command nothing can have changed.
         let late: ScriptsOutcome = if work.stage == .Command { .Unknown } else { .Refused { why: freemix.ui.guide_text("The server did not answer in time. Nothing was changed.", "El servidor no respondió a tiempo. No se cambió nada.") } }
@@ -247,7 +258,7 @@ priv fn scripts_link_read(mut s: ScriptsLink, message: freemix.protocol.ScriptDe
         }
         // It went between the list and the detail.
         .Unknown { .. } => s.detail = .None,
-        .Module { .. } | .Bytes { .. } => return scripts_link_again(mut s, now_ms.saturating_add(SCRIPTS_LINK_POLL_MS)),
+        .Module { .. } | .Bytes { .. } | .Trial { .. } => return scripts_link_again(mut s, now_ms.saturating_add(SCRIPTS_LINK_POLL_MS)),
     }
     s.current = true
     s.problem = freemix.ui.guide_text("", "")
@@ -348,7 +359,7 @@ priv fn scripts_link_send(mut s: ScriptsLink, epoch: u64, order: ScriptsOrder, f
     }
     // An answer to a read that is out describes the time before the order.
     scripts_link_again(mut s, now_ms)
-    let work = ScriptsWork { token: order.token, wish: order.wish.clone(), stage: .Read }
+    let work = ScriptsWork { token: order.token, wish: order.wish.clone(), stage: if order.wish is .Try { .. } { .Trial } else { .Read } }
     if file is .Some(read) {
         match read {
             .Err(why) => {
@@ -388,7 +399,7 @@ priv fn scripts_work_ask(mut s: ScriptsLink, move work: ScriptsWork, now_ms: u64
         request.module = .Some(freemix.protocol.ScriptModulePiece { sha256: work.sha256.clone(), bytes: work.module.len(), offset: work.at, data: std.enc.base64_str(part, .Standard) })
     } else {
         request.script = .Some(scripts_wish_script(work.wish))
-        request.page = work.parts.len().to_u32()
+        if work.stage == .Trial { request.trial = .Some(freemix.protocol.ScriptTrialRequest { trial: work.trial }) } else { request.page = work.parts.len().to_u32() }
     }
     s.work = .Some(move work)
     if !scripts_link_ask(s, request) { scripts_link_lost(mut s, now_ms) }
@@ -408,6 +419,24 @@ priv fn scripts_work_reread(mut s: ScriptsLink, move work: ScriptsWork, now_ms: 
 
 priv fn scripts_work_reply(mut s: ScriptsLink, reply: freemix.protocol.ScriptDeskMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
     let .Some(work) = s.work.take() else { return }
+    if work.stage == .Trial {
+        let .Trial { trial } = reply.reply else {
+            let late = work.trial != 0
+            s.work = .Some(move work)
+            let why = if late { freemix.ui.guide_text("The server gave this trial up. Try again.", "El servidor abandonó esta prueba. Inténtalo otra vez.") } else { scripts_page_issue("script_missing") }
+            return scripts_link_settle(mut s, .Refused { why }, now_ms)
+        }
+        work.tries += 1
+        if trial.state != "running" || work.tries > SCRIPTS_TRIAL_LOOKS {
+            s.work = .Some(move work)
+            return scripts_link_settle(mut s, .Tried { trial: trial.clone() }, now_ms)
+        }
+        work.trial = trial.trial
+        work.id = ""
+        work.again_at = now_ms.saturating_add(SCRIPTS_TRIAL_REST_MS)
+        s.work = .Some(move work)
+        return
+    }
     if work.stage == .Module {
         let .Module { module } = reply.reply else {
             s.work = .Some(move work)
@@ -466,6 +495,7 @@ priv fn scripts_work_command(mut s: ScriptsLink, move work: ScriptsWork, whole: 
         .Stop { script } => .Stop { script },
         .Resume { script, ticket } => .Recover(.Resume { script, ticket: ticket.clone() }),
         .Discard { script, ticket } => .Recover(.Discard { script, ticket: ticket.clone() }),
+        .Try { script } => .Try { script, seconds: .None },
         .Save { script, name, create, .. } => if create { .Create { script, name: name.clone(), source: source ?? .Inline("") } } else { .Edit { script, name: .Some(name.clone()), source } },
     }
     if action is .Recover(_) && !(whole.reply is .Detail { detail } && detail.ticket == scripts_wish_ticket(work.wish)) { why = scripts_page_issue("script_resume_stale") }
@@ -637,6 +667,7 @@ priv fn scripts_mount_pull(mut m: ScriptsMount, visible: bool, now_ms: u64, jobs
 
 priv fn scripts_mount_press(mut m: ScriptsMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<ScriptsLinkJob>) {
     if tag == SR_REFRESH {
+        m.state.trial = .None
         let _ = jobs.try_send(.Refresh)
         return
     }

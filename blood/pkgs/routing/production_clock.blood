@@ -16,9 +16,10 @@ pub enum ClockDeskAction {
     Define { clock: Option<u64>, name: str, kind: freemix.protocol.ClockDeskKind, format: freemix.protocol.ClockDeskFormat }
 }
 
-/// The least role by the console's rules.
+/// The least role by the console's rules. Having the zone files read again is
+/// no Viewer's business, and only an editor can take what it finds.
 pub fn ClockDeskAction.role(action: ClockDeskAction) -> freemix.protocol.Role {
-    match action { .List | .Zones => .Viewer, .Operate { .. } => .Operator, _ => .Graphics }
+    match action { .List => .Viewer, .Operate { .. } => .Operator, _ => .Graphics }
 }
 
 /// What to send, from the clocks just read. `None` for a read. The authority

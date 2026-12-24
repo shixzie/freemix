@@ -1,0 +1,75 @@
+namespace freemix_studio_main
+
+// The larger pictures of the Presenter page. One picture is fetched at a time, a part per
+// question, below the server's limit on questions so that a turn always has room. What was
+// fetched is shown only when it is whole, is what its parts said, and can be decoded.
+
+/// Between two parts. A session may ask 100 times a second, turns included.
+priv const PRESENTER_PART_MS: u64 = 20
+/// How often a small picture is followed soon by another look for a larger one.
+priv const PRESENTER_SOON: u64 = 4
+
+/// `page` was on air or next when its first part came.
+priv struct PresenterJoin { page: u32, picture: freemix.protocol.PagedPictureAssembly }
+
+priv fn presenter_shot_large(shot: Option<PresenterShot>) -> str { if shot is .Some(one) { one.digest.clone() } else { "" } }
+
+/// Asks for that slide's picture again, soon or at the usual pace.
+priv fn presenter_link_again(mut s: PresenterLink, page: u32, soon: bool, now_ms: u64) {
+    let .Some(slide) = s.slide else { return }
+    let at: Option<u64> = .Some(if soon { now_ms.saturating_sub(PRESENTER_SHOT_MS - PRESENTER_POLL_MS) } else { now_ms })
+    if page == slide.current { s.now_at = at } else if page == slide.current + 1 { s.after_at = at }
+}
+
+/// Keeps a picture on its way if its slide is still one of the two.
+priv fn presenter_link_turned(mut s: PresenterLink, old: freemix.protocol.PagedSlide, slide: freemix.protocol.PagedSlide) {
+    s.small = 0
+    let keep = if s.join is .Some(join) { old.count == slide.count && (join.page == slide.current || join.page == slide.current + 1) } else { false }
+    if !keep { s.join = .None }
+}
+
+/// A part. `first`: of a new look at `page`, not of the picture on its way.
+priv fn presenter_link_part(mut s: PresenterLink, page: u32, first: bool, part: freemix.protocol.PagedPicturePart, now_ms: u64) {
+    let .Some(slide) = s.slide else { return }
+    if first {
+        // The one on screen already.
+        let held = presenter_shot_large(if page == slide.current { presenter_shot_name(s.now) } else { presenter_shot_name(s.after) })
+        if held == part.digest { return }
+        s.join = .Some(PresenterJoin { page, picture: freemix.protocol.PagedPictureAssembly.new() })
+    }
+    let .Some(join) = s.join.take() else { return }
+    match (try join.picture.add(part)) {
+        .Ok(.None) => s.join = .Some(move join),
+        .Ok(.Some(picture)) => {
+            let shot = presenter_large_shot(page, picture)
+            // One that is not sound will not be in a moment either.
+            if shot.bitmap.is_empty() { return presenter_link_again(mut s, page, false, now_ms) }
+            shot.serial = s.serial
+            presenter_link_put(mut s, move shot)
+        }
+        // Of another picture: the file changed while it was read.
+        .Err(_) => presenter_link_again(mut s, page, true, now_ms),
+    }
+}
+
+/// Without the pixels.
+priv fn presenter_shot_name(shot: Option<PresenterShot>) -> Option<PresenterShot> {
+    if shot is .Some(one) { .Some(PresenterShot { page: one.page, digest: one.digest.clone(), serial: one.serial }) } else { .None }
+}
+
+priv fn presenter_link_put(mut s: PresenterLink, move shot: PresenterShot) {
+    let .Some(slide) = s.slide else { return }
+    if shot.page == slide.current { s.now = .Some(move shot) } else if shot.page == slide.current + 1 { s.after = .Some(move shot) } else { return }
+    s.changed = true
+}
+
+/// Checks a whole picture before anything shows it. The window gets a bitmap made here.
+priv fn presenter_large_shot(page: u32, picture: freemix.protocol.PagedPicture) -> PresenterShot {
+    let none = PresenterShot { page }
+    if !picture.genuine() { return move none }
+    let most = freemix.protocol.MAX_PAGED_PICTURE_WIDTH.to_u64() * freemix.protocol.MAX_PAGED_PICTURE_HEIGHT.to_u64()
+    let drawn = image.decode(picture.png, image.Caps { max_pixels: most }) catch { _ => return move none }
+    if drawn.w != picture.width.to_u32() || drawn.h != picture.height.to_u32() { return move none }
+    let bitmap = image.bmp_encode(drawn) catch { _ => return move none }
+    PresenterShot { page, bitmap, digest: picture.digest.clone() }
+}

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Sound back to a capture node (AU-008) with the real daemon and the real node, sealed: what the studio says to the
 # operator of a node's camera plays on that machine's own speaker, a named PipeWire sink, and never the camera's own
-# microphone. FM_RUNS (3) times over. Needs freemixd, freemix-cli and freemix-capture-node in $FM_BIN.
+# microphone, unless the relay's file asks for it. FM_RUNS (3) times over. Needs freemixd, freemix-cli and freemix-capture-node in $FM_BIN.
 . tools/e2e/lib.sh
 . tools/e2e/pipewire_lib.sh
 for name in freemixd freemix-cli freemix-capture-node; do need_binary $name; done

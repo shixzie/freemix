@@ -154,12 +154,14 @@ priv fn surface_payload(command: freemix.automation.SurfaceCommand) -> Option<fr
             .Bus(bus) => .Bus { bus: freemix.protocol.WireBusId { value: bus.value }, change: .Gain { gain_millidb } }
             .Master => .Master { change: .Gain { gain_millidb } }
             .Aux(aux) => .Aux { aux, change: .Gain { gain_millidb } }
+            .Group(group) => .Group { group, change: .Gain { gain_millidb } }
         } }
         .Mute { target, muted } => .Mixer { operation: match target {
             .Strip(input) => .Strip { input: freemix.protocol.WireInputId { value: input.value }, change: .Mute { muted } }
             .Bus(bus) => .Bus { bus: freemix.protocol.WireBusId { value: bus.value }, change: .Mute { muted } }
             .Master => .Master { change: .Mute { muted } }
             .Aux(aux) => .Aux { aux, change: .Mute { muted } }
+            .Group(group) => .Group { group, change: .Mute { muted } }
         } }
     }
     .Some(payload)

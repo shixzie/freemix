@@ -26,7 +26,7 @@ priv fn sw_digest(bytes: Vec<u8>) -> str {
 
 /// What a client reads after the wire. `None` when there is no answer.
 priv fn sw_ask(mut core: ControlCore, role: freemix.protocol.Role, request: freemix.protocol.ScriptDeskRequest)
-    -> Option<freemix.protocol.ScriptDeskReply> needs { freemix.persistence.ProjectPersistence } fails { freemix.protocol.WireError } {
+    -> Option<freemix.protocol.ScriptDeskReply> needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.protocol.WireError } {
     let line = freemix.protocol.encode_client_line(.ScriptDeskRequest(request.clone()))?
     let .ScriptDeskRequest(sent) = freemix.protocol.decode_client_line(line)? else { return .None }
     let .Some(answer) = answer_script_desk(mut core, pc_caller(role), sent) else { return .None }
@@ -48,7 +48,7 @@ priv fn sw_piece(bytes: Vec<u8>, from: u64, to: u64) -> freemix.protocol.ScriptD
 
 /// Sends the module as a client does and gives the source for its script.
 priv fn sw_send(mut core: ControlCore, packed: str, role: freemix.protocol.Role = .Admin) -> str
-    needs { freemix.persistence.ProjectPersistence } fails { freemix.protocol.WireError } {
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.protocol.WireError } {
     let bytes = sw_bytes(packed)
     let half = bytes.len() / 2
     if !(sw_ask(mut core, role, sw_piece(bytes, 0, half))? is .Some(.Module { module })) || module.received != half { return "refused" }
@@ -66,7 +66,7 @@ priv fn sw_set(script: u64, source: str) -> freemix.protocol.CommandPayload {
 }
 
 priv fn sw_log(mut core: ControlCore, script: u64) -> Vec<str>
-    needs { freemix.persistence.ProjectPersistence } fails { freemix.protocol.WireError } {
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.protocol.WireError } {
     let out: Vec<str> = []
     let after: u64 = 0
     let more = true
@@ -433,5 +433,49 @@ test "wasm scripts: a stored module is read back in pieces, only by someone who 
             freemix.protocol.ScriptDeskRequest { request_id: "q", script: .Some(1), read: .Some(0), log: .Some(0) }] {
             assert (try bad.validate()).is_err()
         }
+    }
+}
+
+/// Issue in the row of a script, as a client reads it.
+priv fn sw_issue(mut core: ControlCore, script: u64) -> str needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.protocol.WireError } {
+    let .Some(.List { rows }) = sw_ask(mut core, .Operator, freemix.protocol.ScriptDeskRequest { request_id: "rows" })? else { return "no answer" }
+    for row in rows { if row.script == script { return if row.issue is .Some(word) { word.clone() } else { "" } } }
+    "no row"
+}
+
+test "wasm scripts: a lost or damaged module is named in its row, and sending it again mends it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let first = sw_core()?
+        for (script, packed) in [(1u64, WASM_CUTTER), (2, WASM_SPIN), (3, WASM_BOMB)] {
+            assert sw_do(mut first, .Admin, "set${script}", sw_set(script, sw_send(mut first, packed)?))? == "accepted" && sw_issue(mut first, script)? == ""
+        }
+        let lost = freemix.persistence.asset_blob_path(SW_ROOT, sw_digest(sw_bytes(WASM_CUTTER)))?
+        let bad = freemix.persistence.asset_blob_path(SW_ROOT, sw_digest(sw_bytes(WASM_SPIN)))?
+        std.sys.Fs.remove(lost)?
+        std.sys.Fs.write_atomic(bad, std.bytes.of_str("not a module").view_of())?
+        let open = recover_control_core(sw_config(), SW_ROOT)?
+        assert sw_issue(mut open, 1)? == "script_module_missing" && sw_issue(mut open, 2)? == "script_module_damaged" && sw_issue(mut open, 3)? == ""
+        assert open.needed_modules().len() == 3
+        for packed in [WASM_CUTTER, WASM_SPIN] { assert sw_send(mut open, packed)?.contains("freemix-wasm") }
+        assert sw_issue(mut open, 1)? == "" && sw_issue(mut open, 2)? == ""
+        assert sw_do(mut open, .Admin, "run", .RunScript { script: 1 })? == "accepted"
+        let _ = sp_tick(mut open, 1)
+        assert sw_program(open) == 2
+        let again = recover_control_core(sw_config(), SW_ROOT)?
+        assert sw_issue(mut again, 2)? == ""
+    }
+}
+
+test "wasm scripts: a running script keeps its module, and a new one takes its place only after it stopped" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        assert sw_do(mut core, .Admin, "set", sw_set(1, sw_send(mut core, WASM_CUTTER)?))? == "accepted"
+        assert sw_do(mut core, .Admin, "run", .RunScript { script: 1 })? == "accepted"
+        let _ = sp_tick(mut core, 1)
+        let next = sw_send(mut core, WASM_BOMB)?
+        assert sw_do(mut core, .Admin, "swap", sw_set(1, next))? == "conflict:script:script_running"
+        for frame in 2..=11u64 { let _ = sp_tick(mut core, frame) }
+        assert script_playout_status(core.show(), 1, 11) is .Waiting { waits: 3, .. }
+        assert sw_do(mut core, .Admin, "stop", .StopScript { runs: [] })? == "accepted" && sw_do(mut core, .Admin, "swap2", sw_set(1, next))? == "accepted"
     }
 }

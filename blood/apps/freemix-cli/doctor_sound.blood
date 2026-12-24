@@ -1,0 +1,21 @@
+namespace freemix_cli_main
+
+/// What freemix-desktop says about the priority that this user's sound gets. None: it said nothing known.
+priv fn doctor_priority(text: str) -> Option<DoctorRow> {
+    let id = "sound.priority"
+    match text.trim() {
+        "priority realtime" => .Some(doctor_fine(id, "sound devices run at real-time priority")),
+        "priority realtime_kit" => .Some(doctor_fine(id, "sound devices run at real-time priority, given by RealtimeKit")),
+        "priority high" => .Some(doctor_fine(id, "sound devices run at raised priority")),
+        "priority normal" => .Some(DoctorRow { id, state: .Warning, word: "ordinary", text: "sound devices run at ordinary priority; on a busy computer the sound can have gaps",
+            fix: "Install the system's package rtkit, or give the user that runs freemixd the right to real-time priority." }),
+        _ => .None,
+    }
+}
+
+priv fn doctor_sound(own: str, mut out: Vec<DoctorRow>) needs { std.sys.Process } {
+    if !(std.os.target() is .Linux) { return }
+    // A missing helper has its own row.
+    let .Some(text) = doctor_run(freemix.install.beside(own, "freemix-desktop"), ["priority"]) else { return }
+    if doctor_priority(text) is .Some(row) { out.push(row) }
+}

@@ -14,17 +14,29 @@ pub struct RecordingLoudness {
 /// The integrated value goes over the whole take, so it is not made anew for every tick.
 priv const RECORD_LOUDNESS_HOPS: u64 = 10
 
-priv struct RecordMeter { meter: freemix.audio.LoudnessMeter, read_at: u64 = 0 }
+/// With a ceiling, the meter hears what the sink writes: the same limiter on the same sound.
+priv struct RecordMeter {
+    meter: freemix.audio.LoudnessMeter
+    limiter: Option<freemix.true_peak.OutputLimiter> = .None
+    limited: Vec<f32> = []
+    read_at: u64 = 0
+}
 
 /// `block` was accepted by the recorder. 48 kHz stereo.
 priv fn record_loudness(mut d: Destination, block: [f32]) {
     if d.loudness.is_none() {
         let made: Option<freemix.audio.LoudnessMeter> = try freemix.audio.LoudnessMeter.new(48_000, .Stereo, 2)
         let .Some(meter) = made else { return }
-        d.loudness = .Some(RecordMeter { meter })
+        let limiter: Option<freemix.true_peak.OutputLimiter> = .None
+        if d.spec.ceiling_millidb is .Some(v) { limiter = .Some(freemix.true_peak.OutputLimiter.new(v.to_f64() / 1000.0)) }
+        d.loudness = .Some(RecordMeter { meter, limiter: move limiter })
     }
     let .Some(m) = d.loudness.take() else { return }
-    let _ = try m.meter.push_interleaved(block, 2, 48_000)
+    if m.limiter.take() is .Some(l) {
+        l.process(block, mut m.limited)
+        m.limiter = .Some(move l)
+        let _ = try m.meter.push_interleaved(m.limited, 2, 48_000)
+    } else { let _ = try m.meter.push_interleaved(block, 2, 48_000) }
     let due = m.meter.measured_hops >= m.read_at + RECORD_LOUDNESS_HOPS
     d.loudness = .Some(move m)
     if due { read_record_loudness(mut d) }

@@ -398,6 +398,7 @@ priv fn studio_spanish() -> Vec<(str, str)> {
         ("Sets the limits for points and periods on this page.", "Fija los límites de puntos y periodos de esta página."),
         ("Time to set", "Tiempo que se fija"),
         ("Refresh Scripts", "Actualizar guiones"),
+        ("Try Script", "Probar guion"),
         ("Run Script Now", "Ejecutar guion ahora"),
         ("Stop Script", "Detener guion"),
         ("Resume Held Run", "Reanudar ejecución retenida"),

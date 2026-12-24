@@ -19,8 +19,9 @@ priv const PRESENTER_NOTE_ROWS: u64 = 12
 /// Characters in one row of notes.
 priv const PRESENTER_NOTE_WIDE: u64 = 84
 
-/// `bitmap` is a BMP file, or empty while there is no picture of `page`.
-priv struct PresenterShot { page: u32, bitmap: Vec<u8> = [], serial: u64 = 0 }
+/// `bitmap` is a BMP file, or empty while there is no picture of `page`. `digest` names a larger
+/// picture and is empty for a small one.
+priv struct PresenterShot { page: u32, bitmap: Vec<u8> = [], serial: u64 = 0, digest: str = "" }
 
 /// What the session knows. `input` is the deck that `page`, `slide` and the pictures belong to.
 priv struct PresenterData {

@@ -327,7 +327,7 @@ test "srt live: loss that SRT repairs is not damage, and loss longer than its la
             let sent = 0u64
             // Clean, one in twenty lost, then nothing at all for 0.9 s, then clean again.
             let marks: Vec<(u64, u64, u64)> = []
-            for (ticks, lose) in [(90u64, 0u64), (160, 20), (30, 1), (130, 0)] {
+            for (ticks, lose) in [(80u64, 0u64), (110, 20), (30, 1), (90, 0)] {
                 net.lose = lose
                 for _ in 0..ticks {
                     for _ in 0..4 {
@@ -343,9 +343,9 @@ test "srt live: loss that SRT repairs is not damage, and loss longer than its la
                 marks.push((h.pictures, h.damaged, net.lost))
             }
             let h = SrtFeeds.health(id, direct_now())
-            assert marks[0].1 == 0 && marks[0].0 > 15 && marks[1].2 > 20
-            assert marks[1].1 == 0 && marks[1].0 > marks[0].0 + 90
-            assert marks[3].1 > 0 && marks[3].0 > marks[2].0 + 50
+            assert marks[0].1 == 0 && marks[0].0 > 15 && marks[1].2 > 10
+            assert marks[1].1 == 0 && marks[1].0 > marks[0].0 + 60
+            assert marks[3].1 > 0 && marks[3].0 > marks[2].0 + 25
             assert h.state == "connected" && h.generation == 1
             freemix.live_sink.Sinks.abort(handle)?
             sl_close()

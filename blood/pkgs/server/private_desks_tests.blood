@@ -260,3 +260,29 @@ test "private desks: revoking a principal ends only that session's talkback" {
     assert take_ended_talk(mut core) == [second].to_vec() && core.talk_sessions == [first].to_vec()
     assert take_ended_talk(mut core).is_empty()
 }
+
+priv fn pds_once(mut core: ServerCore, session: u64, name: str, command: freemix.protocol.GuestLobbyCommand) -> str
+    needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, MultiviewHost, ReplayHost, ImportHost,
+        freemix.ingress.Editors, IsoHost, TitlePreviewHost, GradePreviewHost, ProductionHost, PtzHost, PhoneHost } {
+    let ask = freemix.protocol.GuestLobbyRequest { request_id: name.clone(), retry_key: .Some("key-1"), action: .Run { lobby: 1, command: command.clone() } }
+    let _ = dispatch_managed_line(mut core, session, encode_client_or_fail(.GuestLobby(ask)), 1)
+    take_outbound(mut core, session).lines[0].clone()
+}
+
+test "private desks: a guest order with a key acts once, and an invitation is never kept" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { PrivateDesks } {
+            let core = ready_core(test_config())?
+            let id = admit_and_activate(mut core, .Admin, .Admin, 0)?
+            let _ = take_outbound(mut core, id)
+            let _ = pds_once(mut core, id, "invite", .Invite { label: "Ana", slot: .None, lifetime_ms: 60_000, pin: false })
+            assert core.desk_receipts.is_empty()
+            assert pds_once(mut core, id, "first", .Remove { guest: 3 }).contains("\"Done\"")
+            // The host would answer this request with a secret, had it been asked.
+            let again = freemix.protocol.decode_server_line(pds_once(mut core, id, "leak", .Remove { guest: 3 }))?
+            assert again is .GuestLobby(m) && m.request_id == "leak" && m.reply is .Done
+            assert decode_command_result_line(pds_once(mut core, id, "other", .Remove { guest: 4 })) is .Rejected { id: "other", code: "conflict", .. }
+            assert core.desk_receipts.len() == 1
+        }
+    }
+}

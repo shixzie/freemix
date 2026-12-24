@@ -1,0 +1,64 @@
+namespace freemix.session_io
+
+priv fn ask_functions(id: str, functions: Vec<str>) -> str fails { freemix.protocol.WireError } {
+    freemix.protocol.encode_client_line(.VmixFunctionsRequest(freemix.protocol.VmixFunctionsRequest { request_id: id.clone(), functions: functions.clone() }))?
+}
+
+@derive(std.Json)
+priv struct FunctionsAnswer { kind: str, result: freemix.protocol.CommandResult }
+
+// The first command result among the next records.
+priv fn result_of(fd: std.os.Fd, now: u64) -> Option<freemix.protocol.CommandResult>
+    needs { std.sys.Net, SessionIo } fails { std.sys.IoError, freemix.transport.TcpFramingError, freemix.protocol.WireError } {
+    for _ in 0..8 {
+        for line in collect(fd, now, 1)? { if (try std.json.decode<FunctionsAnswer>(line)) is .Ok(answer) { return .Some(answer.result.clone()) } }
+    }
+    .None
+}
+
+test "keymap: vmix template: functions of a key run in order as the caller of the session, without a vMix listener" {
+    let config = Config { ports: Ports { control: .Some(0) } }
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config) } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let ports = SessionIo.open()?
+        defer SessionIo.close()
+        let addr = std.sys.SocketAddr.localhost(ports.control ?? 0)
+        let before = freemix.ingress.Authority.snapshot()?
+        let operator = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move operator)
+        send_text(operator, "Bearer operator\n${hello(.None)?}")?
+        assert collect(operator, 1, 2)?.len() == 2
+        // The second needs what the first did: back where it began.
+        send_text(operator, ask_functions("k1", ["Cut", "ActiveInput Input=0"].to_vec())?)?
+        let .Some(.Accepted { id, revision, .. }) = result_of(operator, 2)? else { assert false; return }
+        let after = freemix.ingress.Authority.snapshot()?
+        assert id == "k1" && revision == after.revision && revision > before.revision + 1 && after.desired_program == before.desired_program
+        // One that fails is named, and does not keep the others from running.
+        send_text(operator, ask_functions("k2", ["PreviewInput Input=99", "Nonsense", "Cut"].to_vec())?)?
+        let .Some(.Rejected { id: bad, message, current_revision, .. }) = result_of(operator, 3)? else { assert false; return }
+        let last = freemix.ingress.Authority.snapshot()?
+        assert bad == "k2" && message.starts_with("PreviewInput: ") && current_revision == last.revision && last.desired_program != after.desired_program
+        for (text, code) in [("Nonsense", "invalid_argument"), ("Cut Value=%zz", "invalid_argument"), ("SetFader Value=3", "unsupported"), ("PreviewInput Input=%C3%B1%0A", "rejected")] {
+            send_text(operator, ask_functions("k3", [text.clone()].to_vec())?)?
+            assert result_of(operator, 4)? is .Some(.Rejected { code: said, .. }) && said == code
+        }
+        let viewer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move viewer)
+        send_text(viewer, "Bearer viewer\n${hello(.None)?}")?
+        assert collect(viewer, 5, 2)?.len() == 2
+        send_text(viewer, ask_functions("v1", ["Cut"].to_vec())?)?
+        assert result_of(viewer, 6)? is .Some(.Rejected { message: denied, .. }) && denied.contains("forbidden")
+        assert freemix.ingress.Authority.snapshot()?.revision == last.revision
+    }
+}
+
+test "hostile: a request for functions is bounded, and a long value does not lose its answer" {
+    let none: Vec<str> = []
+    for bad in [none, ["".clone()].to_vec(), ["Cut\n".clone()].to_vec(), ["Cut é".clone()].to_vec(), ["A", "A", "A", "A", "A", "A", "A", "A", "A"].to_vec()] { assert (try ask_functions("x", bad)).is_err() }
+    let long = ""
+    for _ in 0..freemix.protocol.MAX_VMIX_FUNCTION_BYTES + 1 { long.push("a") }
+    assert (try ask_functions("x", [long.clone()].to_vec())).is_err()
+    let why = function_why("Set", "x\u{0}é${long}")
+    assert why.starts_with("Set: x é") && why.len() < 320
+}

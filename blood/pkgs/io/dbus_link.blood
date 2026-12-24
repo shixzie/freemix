@@ -1,0 +1,39 @@
+namespace freemix.io
+
+// What every client of a D-Bus does first and always, without any I/O.
+
+priv const DBUS_NAME: str = "org.freedesktop.DBus"
+
+/// The first bytes to a bus. `user` is the effective user of this process.
+priv fn dbus_greeting(user: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0]
+    out.push_bytes(std.bytes.of_str("AUTH EXTERNAL "))
+    let digits = "${user}"
+    for i in 0..digits.len() { out.push_bytes([('3'), digits.byte(i)]) }
+    out.push_bytes(std.bytes.of_str("\r\n"))
+    out
+}
+
+/// One line of the bus's answer to the greeting, once it has arrived.
+priv fn dbus_line(mut inbox: DbusInbox) -> Option<str> fails { PortalFault } {
+    let end = std.bytes.find_byte(inbox.bytes, 0, inbox.bytes.len(), '\n')
+    if end >= inbox.bytes.len() {
+        if end > 4096 { fail PortalFault.Rejected }
+        return .None
+    }
+    let line = std.text.from_utf8_lossy(inbox.bytes[0..end]).trim().clone()
+    inbox.bytes.consume(end + 1)
+    .Some(line)
+}
+
+priv fn dbus_call(serial: u32, destination: str, path: str, interface: str, member: str, signature: str, body: Vec<DbusValue>) -> Vec<u8> {
+    dbus_encode(DbusMessage { kind: .Call, serial, path: path.clone(), interface: interface.clone(),
+        member: member.clone(), destination: destination.clone(), signature: signature.clone(), body: body.clone() })
+}
+
+/// Whether an error says that nobody offers this.
+priv fn dbus_absent(error: str) -> bool {
+    error is "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.UnknownMethod" |
+        "org.freedesktop.DBus.Error.UnknownInterface" | "org.freedesktop.DBus.Error.NameHasNoOwner" ||
+        error.starts_with("org.freedesktop.DBus.Error.Spawn.")
+}

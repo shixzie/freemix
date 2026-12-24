@@ -383,3 +383,30 @@ test "guest lobby: the desk shows reported health and measured lag" {
         assert lt_poll(link) == .Some(.Ended(.Left))
     } }
 }
+
+test "guest lobby: an operator renames a guest and counts invitations without reading them" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _) = lt_join(lobby, "Ana")?
+        assert lt_do(lobby, .Rename { guest: link.guest, name: " Ana Ruiz " }).is_none()
+        assert GuestLobby.desk(lobby_operator_grants(), 0)?.people[0].name == "Ana Ruiz" && GuestLobby.poll(link, 0, 0)?.name == "Ana Ruiz"
+        assert lt_do(lobby, .Rename { guest: link.guest, name: " " }).is_some() && lt_do(lobby, .Rename { guest: GuestId { value: 999 }, name: "B" }).is_some()
+        assert (try GuestLobby.run([], lobby, .Rename { guest: link.guest, name: "B" })).is_err()
+        let before = GuestLobby.desk(lobby_operator_grants(), 0)?.open_invites
+        let _ = GuestLobby.invite(lobby_admin_grants(), lobby, "Next", .None, MIN_LOBBY_INVITE_MS, false)?
+        let desk = GuestLobby.desk(lobby_operator_grants(), 0)?
+        assert desk.open_invites == before + 1 && desk.invites.is_empty()
+        lt_wait(MIN_LOBBY_INVITE_MS + 1)
+        assert GuestLobby.desk(lobby_operator_grants(), 0)?.open_invites == 0
+    } }
+}
+
+test "guest lobby: the newest messages alone, for a reader without a cursor" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _) = lt_join(lobby, "Ana")?
+        for i in 0..20 { assert lt_do(lobby, .Say { to: .Guest(link.guest), body: "line ${i}" }).is_none() }
+        let page = GuestLobby.desk(lobby_operator_grants(), LOBBY_CHAT_NEWEST)?.chat
+        assert page.rows.len() == LOBBY_CHAT_NEWEST_ROWS && !page.more && page.rows[0].body == .Some("line 4") && page.rows[15].body == .Some("line 19")
+    } }
+}

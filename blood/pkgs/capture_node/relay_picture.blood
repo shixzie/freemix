@@ -26,6 +26,8 @@ pub const RELAY_MAX_PICTURE_MBITS: u64 = 2_000
 /// VMX wraps below 52. Above 92 a frame doubles for a third of a decibel.
 priv const RELAY_WORST: u8 = 52
 priv const RELAY_BEST: u8 = 92
+/// More pictures than this are never on their way only for the distance.
+priv const RELAY_MOST_FAR: u64 = 15
 priv const RELAY_LEAST_BPS: u64 = 1_000_000
 priv const RELAY_FIRST_BPS: u64 = 50_000_000
 priv const RELAY_PACE_NS: u64 = 200_000_000
@@ -256,6 +258,14 @@ pub fn RelayPace.new(mbits: u64, rate: freemix.types.FrameRate, now_ns: u64) -> 
         most, rate: std.num.min<u64>(most, RELAY_FIRST_BPS), looked_ns: now_ns,
         interval_ns: 1_000_000_000 * rate.den / std.num.max<u64>(rate.num, 1),
     }
+}
+
+/// Pictures that are always on their way over this distance, at most half a second of 30 a second.
+pub fn RelayPace.far(p: RelayPace, trip_us: u64) -> u64 {
+    let trip = trip_us * 1_000
+    // `window` has room for a studio in the house.
+    if trip < p.interval_ns / 2 { return 0 }
+    std.num.min<u64>((trip + p.interval_ns - 1) / std.num.max<u64>(p.interval_ns, 1), RELAY_MOST_FAR)
 }
 
 /// Bytes one picture should take.

@@ -130,7 +130,7 @@ test "web room: a camera goes to a preset only from where the page saw it, and s
             assert state.stats.len() == 1 && state.stats[0] == "Processor, whole machine|Procesador, todo el equipo|: 12.5 %|: 12.5 %"
             // The page's script names these counters word for word, or a loaded language would not find them.
             let named = freemix.catalog.catalog_page_texts(html)
-            for metric in ["input.ticks_without_picture", "input.ticks_without_picture_rate", "timecode.running_free", "timecode.jumps"] {
+            for metric in ["input.ticks_without_picture", "input.ticks_without_picture_rate", "input.pictures_waiting", "input.picture_bytes", "timecode.running_free", "timecode.jumps"] {
                 let (name, _) = freemix.ui.station_row_parts(freemix.protocol.StatisticsRow { metric: metric.clone(), unit: "count", value: .Some(1) })
                 assert named.contains((name.en.clone(), name.es.clone()))
             }
@@ -144,6 +144,25 @@ test "web room: a camera goes to a preset only from where the page saw it, and s
             let looking = extract(authenticate(server, "watch"), COOKIE)
             assert !page_text(server, "/room", looking).contains("id='cameras'")
         } } }
+    }
+}
+
+test "web room: a muted strip says where it is still heard, in the mixer page's own words" {
+    let seat = mixer_fixed(.Strip(2), "Mic", 0, true)
+    let quiet = room_strip(seat, Option<AudioLevels>.None, 0)
+    assert !quiet.held && quiet.places.is_empty() && mixer_heard_note(false, seat).is_empty()
+    seat.heard = .Some(freemix.protocol.MixerHeard { input: freemix.protocol.WireInputId { value: 2 }, group: true, places: ["iso", "intercom"] })
+    let row = room_strip(seat, Option<AudioLevels>.None, 0)
+    assert row.held && row.places == ["iso", "intercom"]
+    // With the faders on an aux send, Mute is the send's switch and says nothing of the strip.
+    assert !room_strip(seat, Option<AudioLevels>.None, 1).held && room_strip(seat, Option<AudioLevels>.None, 1).places.is_empty()
+    // The page's script puts the note together from these.
+    for (spanish, group, still, iso) in [(false, "Group muted", "Still heard in:", "ISO recording"), (true, "Grupo silenciado", "Aún se oye en:", "grabación ISO")] {
+        let note = freemix.catalog.catalog_unmark(mixer_heard_note(spanish, seat), spanish)
+        let terms = freemix.catalog.catalog_unmark(mixer_heard_terms(spanish), spanish)
+        assert note.contains(">${group}</span>") && note.contains(">${still} ${iso}, ")
+        assert terms.contains("data-word='group'>${group}</i>") && terms.contains("data-word='still'>${still}</i>") && terms.contains("data-word='iso'>${iso}</i>")
+        for place in freemix.protocol.MIXER_PLACES { assert terms.contains("data-word='${place}'>") && !terms.contains("data-word='${place}'></i>") }
     }
 }
 
@@ -164,12 +183,15 @@ test "web room: a fader keeps Studio's scale, and its moves are the sound desk's
             }
             let (_, muted) = rm_do(server, jar, key, 4, "op=mute&target=strip-2&on=1")
             assert muted.ok && MixerProbe.show().inputs[1].strip.muted
+            let .Some(quiet) = muted.state else { assert false; return }
+            assert quiet.sound.strips.all({ s => !s.held && s.places.is_empty() })
             let (_, solo) = rm_do(server, jar, key, 5, "op=solo&target=strip-2&on=1")
             assert solo.ok && MixerProbe.show().inputs[1].strip.soloed
             // The same strip as the send to an aux bus: another level, and Mute is the send's switch.
             let (_, sent) = rm_do(server, jar, key, 7, "op=gain&target=strip-2&at=500&aux=3")
             let level = freemix.webui.room_fader_gain(500)
             let .Some(aux) = sent.state else { assert false; return }
+            assert aux.sound.strips.all({ s => s.places.is_empty() })
             assert sent.ok && aux.sound.aux == 3 && aux.sound.strips.any({ s => s.key == "strip-2" && s.at == freemix.webui.room_fader_at(level) })
             assert MixerProbe.sent()[5].payload is .Mixer { operation: .Strip { change: .AuxSend { aux: 3, change: .Level { level_millidb } }, .. } } && level_millidb == level
             assert MixerProbe.show().inputs[1].strip.gain_millidb == freemix.webui.room_fader_gain(1_000).to_i64()

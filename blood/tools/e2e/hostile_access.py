@@ -2,7 +2,7 @@
 
 usage: hostile_access.py        (FM_BIN, FM_WORK)
 """
-import http.client, json, os, re, secrets, signal, socket, ssl, subprocess, sys, threading, time, urllib.parse
+import base64, http.client, json, os, re, secrets, signal, socket, ssl, subprocess, sys, threading, time, urllib.parse
 import hostile_ports as ports
 import hostile_wire as wire
 
@@ -270,6 +270,46 @@ code, link = offered("Operator")
 status = pair(link, "127.0.23.1")[0]
 check("the desk offers a pairing and its link works all the same", status == 200, status)
 desk.close()
+
+# ---------------------------------------------------------------- guessing access tokens, and bodies of strangers
+def door(token, where):
+    """The WebSocket door takes the token among its protocols."""
+    got = raw(("GET /v1/control HTTP/1.1\r\nHost: %s\r\nOrigin: https://%s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+               "Sec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\nSec-WebSocket-Protocol: freemix.control.v1, freemix.bearer.%s\r\n\r\n" % (HOST, HOST, base64.urlsafe_b64encode(token.encode()).decode().rstrip("="))).encode(), where, 1)
+    return (codes(got) or [0])[0]
+
+
+def form_in(token, where):
+    s, page, head = ask("GET", "/operator", where=where)
+    jar = "; ".join(v.split(";")[0] for k, v in head.items() if k.lower() == "set-cookie")
+    word = re.search(rb"name='csrf' value='([^']+)'", page).group(1).decode()
+    return ask("POST", "/login", urllib.parse.urlencode({"csrf": word, "token": token}), dict(FORM, Cookie=jar), where)[0]
+
+
+ways = {"a bearer": lambda t, w: ask("GET", "/api/status", headers={"Authorization": "Bearer " + t}, where=w)[0], "the sign-in form": form_in, "the WebSocket door": door}
+for n, (name, go) in enumerate(ways.items()):
+    where, good = "127.0.30.%d" % (n + 1), show.keys["VIEWER"]
+    seen = [go("%040d" % (1000 * n + k), where) for k in range(8)]
+    check("guessing tokens with %s is stopped at the sixth" % name, seen == [401] * 5 + [429] * 3, seen)
+    right = go(good, where)
+    check("a right guess with %s is not told then" % name, right == 429, right)
+    away = go(good, "127.0.31.%d" % (n + 1))
+    check("%s still works from another address" % name, away in (101, 200, 302, 303), away)
+where = "127.0.32.1"
+first = ways["a bearer"](show.keys["OPERATOR"], where)
+stale = [ways["a bearer"]("9" * 40, where) for _ in range(30)]
+for k in range(6): ways["a bearer"]("%041d" % k, where)
+check("a stale token asked again and again is one guess, and who already works there goes on", first == 200 and set(stale) == {401} and ways["a bearer"](show.keys["OPERATOR"], where) == 200, (first, stale))
+
+
+def unread(path, extra=b"", size=900000):
+    """The first answer to a request whose body never comes."""
+    return (codes(raw(b"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\n\r\n" % (path.encode(), HOST.encode(), extra, size), "127.0.33.1", 2)) or [0])[0]
+
+
+paths = ["/api/switch/cut", "/api/overlays", "/login", "/logout", "/action", "/titles/action", "/mixer/action", "/titles/preview", "/v1/pair", "/v1/data/x", "/v1/telestrator", "/draw/ink", "/no-such-path"]
+seen = {p: unread(p) for p in paths}
+check("a stranger's large body is refused by its header on every path", all(s in (401, 403, 404, 413) for s in seen.values()), seen)
 
 # ---------------------------------------------------------------- places at the web port
 

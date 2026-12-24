@@ -41,3 +41,27 @@ test "direct timecode: the sheet beside a movie tells where it lies, and a later
         assert last is .Some(s) && s.session == "s-1" && s.finished && s.length_us == 4_000_000 && s.drift_us == 0
     }
 }
+
+test "restart outputs: the session's manifest names only the copies whose sheet names the session" {
+    provide { std.sys.MemFs } {
+        for dir in ["/rec", "/spare"] { std.sys.Fs.make_dir_all(dir)? }
+        let log = freemix.record.SessionLog.begin("s-2", 0, 1_798_100_000_000, 0, 30, 1) ?? { assert false; return }
+        for (path, session, input) in [("/rec/cam.mp4", "s-1", 3u64), ("/rec/cam-002.mp4", "s-2", 3), ("/spare/cam-003.mp4", "s-2", 3), ("/rec/cam-004.mp4", "s-2", 9), ("/rec/camera.mp4", "s-2", 3)] {
+            std.sys.Fs.write(path, b"movie")?
+            let sheet = freemix.record.ArrivalSheet { version: 1, session: session.clone(), input, file: std.path.file_name(path)?, width: 320, height: 180, hevc: false, arrival_us: 5, spread_us: 0, drift_us: 0,
+                jumps: 0, length_us: 9, pictures: 1, finished: false, measured: .None }
+            std.sys.Fs.write(freemix.record.arrival_sheet_path(path), std.bytes.of_str(std.json.encode(sheet)))?
+        }
+        std.sys.Fs.write("/rec/cam-005.mp4", b"no sheet yet")?
+        note_copies(DirectWatch { places: [(3, "/rec/cam.mp4", .Some("/spare"))] }, mut log)
+        assert log.manifest("/rec", true).copies.map({ c => c.file.clone() }) == ["cam-002.mp4", "../spare/cam-003.mp4"]
+        // Killed after the manifest was stored and before these were: the next launch finds them by their sheets.
+        let stored = freemix.record.SessionLog.begin("s-2", 0, 1_798_100_000_000, 0, 30, 1) ?? { assert false; return }
+        stored.copied(3, "/rec/cam-002.mp4")
+        let m = stored.manifest("/rec", false)
+        find_session_copies(mut m, "/rec", ["/rec", "/spare"])
+        let files = m.copies.map { c => c.file.clone() }
+        files.sort()
+        assert files == ["../spare/cam-003.mp4", "cam-002.mp4", "cam-004.mp4", "camera.mp4"]
+    }
+}

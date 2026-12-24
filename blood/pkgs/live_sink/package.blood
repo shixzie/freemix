@@ -3,6 +3,7 @@ Package {
     name: "freemix.live_sink"
     ffi: Ffi { symbols: ["statvfs"] }
     deps: [
+        Dep { name: "freemix.true_peak" }
         Dep { name: "freemix.process", allow_ffi: true }
         Dep { name: "freemix.record" }
     ]

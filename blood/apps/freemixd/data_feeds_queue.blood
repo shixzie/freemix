@@ -76,6 +76,9 @@ priv struct FeedSettled { batch: u64, link: u64, outcome: FeedOutcome }
 /// `refused` counts pushes with a wrong signature, a used or old stamp, or too
 /// many bytes, so that an operator can see a sender that is set up wrongly.
 priv struct FeedGate { stamp: u64 = 0, at_ms: Option<u64> = .None, waiting: bool = false, refused: u64 = 0 }
+/// What Zoom's webhook has brought to one source.
+priv struct FeedZoom { rows: freemix.data.StreamRows, sent: u64 = 0, stamp: u64 = 0 }
+
 priv struct FeedIssue { batch: u64, link: u64 }
 
 /// One operator change that was taken, waiting for the worker.
@@ -129,9 +132,23 @@ pub struct FeedWork {
     resumed: Vec<FeedAttach>
     orders: Vec<FeedOrder>
     looks: Vec<FeedLook> = []
+    /// Do these first.
+    news: Vec<FeedNews> = []
 }
 
 priv struct FeedMail {
+    /// By the same numbers as `slots`: first the launch file's, then those added.
+    table: Vec<FeedLink>
+    spots: Vec<FeedSpot>
+    news: Vec<FeedNews> = []
+    /// The ids of all sources.
+    names: Vec<str>
+    added: FeedAdded
+    edits: u64 = 0
+    saved: u64 = 0
+    stored: str
+    save_at: u64 = 0
+    trial: Option<FeedTrialRun> = .None
     now_ms: u64 = 0
     ticked_ms: Option<u64> = .None
     /// Wall time before which no push is taken; set by the first push.
@@ -141,6 +158,8 @@ priv struct FeedMail {
     sealed: bool = false
     slots: Vec<FeedSlotState>
     gates: Vec<FeedGate>
+    /// One for each key.
+    zoom: Vec<FeedZoom>
     attached: Vec<FeedAttach> = []
     pushes: Vec<FeedPush> = []
     completions: Vec<freemix.data.ProviderCompletion> = []
@@ -174,6 +193,8 @@ pub shareable service DataFeeds default DataFeeds.Off {
     /// Allows pushes only from [[FEED_PUSH_AHEAD_MS]] after `wall_ms`.
     fn open_pushes(wall_ms: u64)
     fn push(source: str, stamp: u64, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> FeedPushAnswer
+    /// A request of Zoom's webhook, answered as Zoom wants it.
+    fn zoom(source: str, stamp: str, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> ZoomPushAnswer
     /// How many rows the social desk should keep here; 0 when no source asks for them.
     fn wants_local() -> u64
     /// Replaces them all. `None`: there is nobody to give them any more.
@@ -194,6 +215,17 @@ pub shareable service DataFeeds default DataFeeds.Off {
     /// What a title would get from `row`, or from the row it is on. The worker
     /// answers on its next turn, so the first call is not `ready`.
     fn look(mapping: str, row: Option<u64>) -> Result<FeedSight, freemix.protocol.FeedDeskFault>
+    /// What may be added while the daemon runs, and what has been.
+    fn grants() -> Result<freemix.protocol.FeedDeskGrants, freemix.protocol.FeedDeskFault>
+    /// Takes an `Add`, `Bind` or `Drop` and answers its id. It counts at once;
+    /// the worker writes it down. The caller checks who is asking.
+    fn change(ask: freemix.protocol.FeedDeskAsk, target: Option<FeedTarget>) -> Result<str, freemix.protocol.FeedDeskFault>
+    /// Reads a source once and keeps nothing of it. One at a time.
+    fn trial(source: freemix.protocol.FeedDeskSpec) -> Result<freemix.protocol.FeedDeskTest, freemix.protocol.FeedDeskFault>
+    /// For the worker: the changes to write, the text for the file and the text it should hold now.
+    fn unsaved() -> Option<(u64, str, str)>
+    /// `None`: it could not be written.
+    fn saved(edits: u64, text: Option<str>)
     fn want_pictures(wanted: Vec<(str, str)>) -> Vec<(str, freemix.data.ProviderPicture)>
     fn claim_picture() -> Option<FeedPictureJob>
     fn finish_picture(job: FeedPictureJob, result: Result<freemix.social.Picture, freemix.social.PictureFault>)
@@ -212,6 +244,7 @@ pub layer DataFeeds.Off: DataFeeds {
     fn resume(mapping: str, revision: u64) -> bool { false }
     fn open_pushes(wall_ms: u64) {}
     fn push(source: str, stamp: u64, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> FeedPushAnswer { .Unauthorized }
+    fn zoom(source: str, stamp: str, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> ZoomPushAnswer { .Refused(.Unauthorized) }
     fn wants_local() -> u64 { 0 }
     fn keep_local(move rows: Option<Vec<u8>>) {}
     fn local_rows() -> Option<Vec<u8>> { .None }
@@ -226,6 +259,11 @@ pub layer DataFeeds.Off: DataFeeds {
     }
     fn desk() -> Option<FeedDeskView> { .None }
     fn look(mapping: str, row: Option<u64>) -> Result<FeedSight, freemix.protocol.FeedDeskFault> { .Err(.NotGranted) }
+    fn grants() -> Result<freemix.protocol.FeedDeskGrants, freemix.protocol.FeedDeskFault> { .Err(.NotGranted) }
+    fn change(ask: freemix.protocol.FeedDeskAsk, target: Option<FeedTarget>) -> Result<str, freemix.protocol.FeedDeskFault> { .Err(.NotGranted) }
+    fn trial(source: freemix.protocol.FeedDeskSpec) -> Result<freemix.protocol.FeedDeskTest, freemix.protocol.FeedDeskFault> { .Err(.NotGranted) }
+    fn unsaved() -> Option<(u64, str, str)> { .None }
+    fn saved(edits: u64, text: Option<str>) {}
     fn want_pictures(wanted: Vec<(str, str)>) -> Vec<(str, freemix.data.ProviderPicture)> { [] }
     fn claim_picture() -> Option<FeedPictureJob> { .None }
     fn finish_picture(job: FeedPictureJob, result: Result<freemix.social.Picture, freemix.social.PictureFault>) {}
@@ -242,8 +280,17 @@ priv fn feed_mail(launch: FeedLaunch) -> std.sync.Mutex<FeedMail> {
         slots.push(.Waiting)
         seats.push(FeedSeat {})
     }
-    for _ in launch.keys { gates.push(FeedGate {}) }
-    std.sync.Mutex.new(FeedMail { slots, gates, seats })
+    let zoom: Vec<FeedZoom> = []
+    for key in launch.keys {
+        gates.push(FeedGate {})
+        zoom.push(FeedZoom { rows: freemix.data.StreamRows.new(key.zoom) })
+    }
+    let spots: Vec<FeedSpot> = []
+    for _ in launch.links { spots.push(.Used) }
+    std.sync.Mutex.new(FeedMail {
+        slots, gates, zoom, seats, table: launch.links.clone(), spots, names: launch.grants.ids()
+        added: launch.additions.added.clone(), stored: launch.additions.stored.clone()
+    })
 }
 priv fn feed_wake() -> std.sync.Channel<u8> { std.sync.Channel.new<u8>(1) }
 priv fn feed_jobs() -> std.sync.Channel<freemix.data.ProviderJob> {
@@ -308,15 +355,13 @@ priv fn withdraw_feed(mut m: FeedMail, link: u64) {
 
 /// Every check runs in the lock that queues the order, so of two orders bound
 /// to one status only the first is taken.
-priv fn admit_feed_order(mut m: FeedMail, launch: FeedLaunch, order: freemix.protocol.FeedDeskOrder, target: Option<FeedTarget>)
+priv fn admit_feed_order(mut m: FeedMail, order: freemix.protocol.FeedDeskOrder, target: Option<FeedTarget>)
     -> Result<u64, freemix.protocol.FeedDeskFault> {
     if m.closed { return .Err(.Closing) }
     if m.run == 0 { return .Err(.NotReady) }
     if order.run != m.run { return .Err(.Stale) }
-    let found: Option<u64> = .None
-    for i in 0..launch.links.len() { if launch.links[i].spec.id == order.mapping { found = .Some(i) } }
-    let .Some(i) = found else { return .Err(.Unknown) }
-    if launch.links[i].input.value != order.input.value { return .Err(.Stale) }
+    let .Some(i) = feed_slot(m, order.mapping) else { return .Err(.Unknown) }
+    if m.table[i].input.value != order.input.value { return .Err(.Stale) }
     let generation = match m.slots[i] {
         .Attached { generation } => generation
         .Detached => return .Err(.Detached)
@@ -324,7 +369,7 @@ priv fn admit_feed_order(mut m: FeedMail, launch: FeedLaunch, order: freemix.pro
     }
     if order.generation != generation { return .Err(.Stale) }
     let title: u64 = 0
-    match bind_slot(launch.links[i], .Sealed { generation }, target) {
+    match bind_slot(m.table[i], .Sealed { generation }, target) {
         (.Attached { .. }, .Some(revision)) => { title = revision }
         (.Sealed { .. }, _) => return .Err(.NotReady)
         _ => return .Err(.Detached)
@@ -337,23 +382,22 @@ priv fn admit_feed_order(mut m: FeedMail, launch: FeedLaunch, order: freemix.pro
             if title_revision != title { return .Err(.TitleMoved) }
             if !(m.links.any { l => l.held && l.id == order.mapping }) { return .Err(.NotHeld) }
         }
+        .Hold => if (m.links.any { l => l.held && l.id == order.mapping }) { return .Err(.Stale) }
         .Key { column, value } => {
-            let .Some(name) = feed_key_column(launch.links[i], column) else { return .Err(.KeyColumn) }
+            let .Some(name) = feed_key_column(m.table[i], column) else { return .Err(.KeyColumn) }
             change = .Key { column: .Some(name), value: value.clone() }
         }
         _ => {}
     }
-    if feed_picks_row(change) { withdraw_feed(mut m, i) }
+    if feed_picks_row(change) || change is .Hold { withdraw_feed(mut m, i) }
     m.seats[i].serial += 1
     m.orders.push(FeedOrder { link: i, serial: m.seats[i].serial, change })
     .Ok(m.seats[i].serial)
 }
 
-priv fn ask_feed_look(mut m: FeedMail, launch: FeedLaunch, mapping: str, row: Option<u64>) -> Result<FeedSight, freemix.protocol.FeedDeskFault> {
+priv fn ask_feed_look(mut m: FeedMail, mapping: str, row: Option<u64>) -> Result<FeedSight, freemix.protocol.FeedDeskFault> {
     if m.closed { return .Err(.Closing) }
-    let found: Option<u64> = .None
-    for i in 0..launch.links.len() { if launch.links[i].spec.id == mapping { found = .Some(i) } }
-    let .Some(link) = found else { return .Err(.Unknown) }
+    let .Some(link) = feed_slot(m, mapping) else { return .Err(.Unknown) }
     match m.slots[link] {
         .Attached { .. } => {}
         .Detached => return .Err(.Detached)
@@ -404,7 +448,7 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
         mail.with { m =>
             let out: Vec<freemix.types.InputId> = []
             for i in 0..m.slots.len() {
-                if m.slots[i] is .Waiting | .Sealed { .. } { out.push(launch.links[i].input) }
+                if m.slots[i] is .Waiting | .Sealed { .. } { out.push(m.table[i].input) }
             }
             out
         }
@@ -415,10 +459,10 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
             for i in 0..m.slots.len() {
                 if !(m.slots[i] is .Waiting | .Sealed { .. }) { continue }
                 let found: Option<FeedTarget> = .None
-                for target in targets { if target.binding.input == launch.links[i].input { found = .Some(target.clone()) } }
-                let (state, revision) = bind_slot(launch.links[i], m.slots[i], found)
+                for target in targets { if target.binding.input == m.table[i].input { found = .Some(target.clone()) } }
+                let (state, revision) = bind_slot(m.table[i], m.slots[i], found)
                 m.slots[i] = state
-                let edited = found is .Some(target) && target.design is .Some(design) && feed_edited(launch.links[i], design)
+                let edited = found is .Some(target) && target.design is .Some(design) && feed_edited(m.table[i], design)
                 if revision is .Some(base) { m.attached.push(FeedAttach { link: i, revision: base, edited }) }
             }
             m.sealed = true
@@ -451,6 +495,8 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
                 if m.issued[i].batch != batch { continue }
                 let link = m.issued[i].link
                 let _ = m.issued.try_remove(i)
+                // Dropped since: the number may soon be another mapping's.
+                if m.spots[link] != .Used { return true }
                 if outcome is .Detached { m.slots[link] = .Detached }
                 m.settled.push(FeedSettled { batch, link, outcome })
                 return true
@@ -462,7 +508,7 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
     fn resume(mapping: str, revision: u64) -> bool {
         mail.with { mut m =>
             for i in 0..m.slots.len() {
-                if launch.links[i].spec.id != mapping || !(m.slots[i] is .Attached { .. }) { continue }
+                if m.table[i].spec.id != mapping || !(m.slots[i] is .Attached { .. }) { continue }
                 if (m.resumed.any { r => r.link == i }) { return false }
                 m.resumed.push(FeedAttach { link: i, revision })
                 return true
@@ -484,6 +530,7 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
         let key: Option<u64> = .None
         for i in 0..launch.keys.len() { if launch.keys[i].source == source { key = .Some(i) } }
         let .Some(at) = key else { return .Unauthorized }
+        if launch.keys[at].zoom > 0 { return .Unauthorized }
         // Hash outside the mailbox.
         let refuse: Option<FeedPushAnswer> = if !feed_push_signed(launch.keys[at], stamp, signature, body) { .Some(.Unauthorized) }
             else if body.len() > launch.keys[at].max_bytes { .Some(.TooLarge) } else { .None }
@@ -512,6 +559,26 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
         answer
     }
 
+    fn zoom(source: str, stamp: str, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> ZoomPushAnswer {
+        let key: Option<u64> = .None
+        for i in 0..launch.keys.len() { if launch.keys[i].source == source && launch.keys[i].zoom > 0 { key = .Some(i) } }
+        let .Some(at) = key else { return .Refused(.Unauthorized) }
+        match freemix.data.zoom_hook_admit(launch.keys[at].zoom_secret, stamp, signature, body, wall_ms) {
+            .Err(why) => {
+                mail.with { mut m => m.gates[at].refused = m.gates[at].refused.saturating_add(1) }
+                .Refused(why)
+            }
+            .Ok(.Check { token }) => .Check(freemix.data.zoom_hook_answer(launch.keys[at].zoom_secret, token))
+            .Ok(.Ignored) => .Taken
+            .Ok(.Said(message)) => mail.with { mut m =>
+                if m.closed { return ZoomPushAnswer.Unavailable }
+                // Zoom sends a message again when our answer was late.
+                if !m.zoom[at].rows.has(message.id) { m.zoom[at].rows.add_zoom(message, now_ms) }
+                ZoomPushAnswer.Taken
+            }
+        }
+    }
+
     fn wants_local() -> u64 { launch.grants.local_rows() }
     fn keep_local(move rows: Option<Vec<u8>>) { mail.with { mut m => m.local = move rows } }
     fn local_rows() -> Option<Vec<u8>> { mail.with { m => m.local.clone() } }
@@ -520,13 +587,14 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
         mail.with { m =>
             let rows: Vec<FeedMappingStatus> = []
             for i in 0..m.slots.len() {
+                if m.spots[i] != .Used { continue }
                 let state = match m.slots[i] {
                     .Waiting => "waiting"
                     .Sealed { .. } => "preparing"
                     .Attached { .. } => "attached"
                     .Detached => "detached"
                 }
-                rows.push(FeedMappingStatus { id: launch.links[i].spec.id.clone(), input: launch.links[i].input.value, state })
+                rows.push(FeedMappingStatus { id: m.table[i].spec.id.clone(), input: m.table[i].input.value, state })
             }
             FeedReport { mappings: rows, provider: m.summary.clone() }
         }
@@ -537,13 +605,22 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
         mail.with { mut m =>
             if m.closed { return Option<FeedWork>.None }
             for gate in mut m.gates { gate.waiting = false }
+            settle_spots(mut m)
             let looks: Vec<FeedLook> = []
             for i in 0..m.looks.len() { if m.looks[i].asked {
                 m.looks[i].asked = false
                 looks.push(m.looks[i].clone())
             } }
+            // Many messages may come in one turn, so the turn takes them all as one table.
+            for i in 0..m.zoom.len() {
+                if m.zoom[i].rows.version == m.zoom[i].sent || m.now_ms < m.zoom[i].stamp + freemix.data.PROVIDER_MIN_PUSH_INTERVAL_MS { continue }
+                m.zoom[i].sent = m.zoom[i].rows.version
+                m.zoom[i].stamp = m.now_ms
+                m.pushes.push(FeedPush { key: i, stamp: m.now_ms, at_ms: m.now_ms, body: freemix.data.rows_encode(m.zoom[i].rows.table()) })
+            }
             Option<FeedWork>.Some(FeedWork {
                 now_ms: m.now_ms
+                news: std.mem.replace<Vec<FeedNews>>(mut m.news, [])
                 attached: std.mem.replace<Vec<FeedAttach>>(mut m.attached, [])
                 pushes: std.mem.replace<Vec<FeedPush>>(mut m.pushes, [])
                 completions: std.mem.replace<Vec<freemix.data.ProviderCompletion>>(mut m.completions, [])
@@ -563,6 +640,16 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
     }
 
     fn finish_job(move done: freemix.data.ProviderCompletion) {
+        if done.trial() is .Some(result) {
+            let asked: Option<FeedTrialRun> = mail.with { m => m.trial.clone() }
+            let .Some(run) = asked else { return }
+            // Hundreds of cells: put into words outside the mailbox.
+            let found = feed_test_shown(run.source.id, result)
+            mail.with { mut m => if m.trial is .Some(now) && now.begun_ms == run.begun_ms {
+                m.trial = .Some(FeedTrialRun { source: run.source.clone(), begun_ms: run.begun_ms, done: .Some(found.clone()) })
+            } }
+            return
+        }
         let slot: Option<freemix.data.ProviderCompletion> = .Some(move done)
         mail.with { mut m =>
             // The provider's lease recovers a read dropped here.
@@ -578,11 +665,11 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
             // A turn that was running at the close has nobody left to write for.
             for batch in batches {
                 if m.closed { break }
-                for i in 0..launch.links.len() {
-                    if launch.links[i].spec.id != batch.mapping { continue }
+                for i in 0..m.table.len() {
+                    if m.table[i].spec.id != batch.mapping { continue }
                     let .Attached { generation } = m.slots[i] else { continue }
                     // Made from the row an operator has just left.
-                    if (m.orders.any { o => o.link == i && feed_picks_row(o.change) }) {
+                    if (m.orders.any { o => o.link == i && (feed_picks_row(o.change) || o.change is .Hold) }) {
                         m.settled.push(FeedSettled { batch: batch.id, link: i, outcome: .NotSubmitted })
                         continue
                     }
@@ -607,7 +694,7 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
     }
 
     fn order(order: freemix.protocol.FeedDeskOrder, target: Option<FeedTarget>) -> Result<u64, freemix.protocol.FeedDeskFault> {
-        let taken = mail.with { mut m => admit_feed_order(mut m, launch, order, target) }
+        let taken = mail.with { mut m => admit_feed_order(mut m, order, target) }
         if taken.is_ok() { let _ = wake.try_send(1) }
         taken
     }
@@ -616,7 +703,8 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
         mail.with { m =>
             let rows: Vec<FeedDeskRow> = []
             for i in 0..m.slots.len() {
-                let link = launch.links[i]
+                if m.spots[i] != .Used { continue }
+                let link = m.table[i]
                 let place: Option<freemix.data.ProviderLinkDesk> = .None
                 for l in m.links { if l.id == link.spec.id { place = .Some(l.clone()) } }
                 let generation = match m.slots[i] { .Attached { generation } => generation, _ => 0 }
@@ -639,9 +727,41 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
     }
 
     fn look(mapping: str, row: Option<u64>) -> Result<FeedSight, freemix.protocol.FeedDeskFault> {
-        let answer = mail.with { mut m => ask_feed_look(mut m, launch, mapping, row) }
+        let answer = mail.with { mut m => ask_feed_look(mut m, mapping, row) }
         if answer is .Ok(sight) && !sight.ready { let _ = wake.try_send(1) }
         answer
+    }
+
+    fn grants() -> Result<freemix.protocol.FeedDeskGrants, freemix.protocol.FeedDeskFault> { mail.with { m => feed_grants_shown(m, launch) } }
+
+    fn change(ask: freemix.protocol.FeedDeskAsk, target: Option<FeedTarget>) -> Result<str, freemix.protocol.FeedDeskFault> {
+        let made = mail.with { mut m => change_additions(mut m, launch, ask, target) }
+        if made.is_ok() { let _ = wake.try_send(1) }
+        made
+    }
+
+    fn trial(source: freemix.protocol.FeedDeskSpec) -> Result<freemix.protocol.FeedDeskTest, freemix.protocol.FeedDeskFault> {
+        let begun = mail.with { mut m => begin_feed_trial(mut m, launch, source) }
+        match begun {
+            .Err(fault) => .Err(fault)
+            .Ok(.Answer(found)) => .Ok(found)
+            .Ok(.Read(job)) => {
+                if jobs.try_send(job).is_ok() { return .Ok(feed_test_waiting(source.id)) }
+                mail.with { mut m => m.trial = .None }
+                .Err(.Busy)
+            }
+        }
+    }
+
+    fn unsaved() -> Option<(u64, str, str)> { mail.with { m => feed_unsaved(m, launch) } }
+    fn saved(edits: u64, text: Option<str>) {
+        mail.with { mut m => match text {
+            .Some(now) => {
+                m.saved = edits
+                m.stored = now.clone()
+            }
+            .None => m.save_at = m.now_ms + FEED_SAVE_AGAIN_MS
+        } }
     }
 
     fn want_pictures(wanted: Vec<(str, str)>) -> Vec<(str, freemix.data.ProviderPicture)> {
@@ -734,6 +854,7 @@ pub fn FeedBatch.outcome(b: FeedBatch, show: freemix.engine.ShowState, refusal: 
 priv struct FeedDesk {
     provider: Option<freemix.data.DataProvider> = .None
     links: u64 = 0
+    table: Vec<FeedLink> = []
     shown: Vec<freemix.data.ProviderLinkDesk> = []
 }
 
@@ -780,6 +901,7 @@ priv fn run_feed_order(mut provider: freemix.data.DataProvider, link: FeedLink, 
                 let _ = provider.navigate(id, step, now_ms)?
             }
             .Key { column, value } => { let _ = provider.select_key(id, column ?? "", value, now_ms)? }
+            .Hold => if !provider.hold_link(id, "held") { return .Detached }
             .Refresh => match (try provider.refresh(link.spec.source_id, now_ms)) {
                 .Ok(_) => {}
                 .Err(.NotPolled) => return .NotPolled
@@ -793,13 +915,22 @@ priv fn run_feed_order(mut provider: freemix.data.DataProvider, link: FeedLink, 
 }
 
 /// One turn of the desk. Sources are read only while a mapping is attached.
-priv fn feed_turn(mut desk: FeedDesk, launch: FeedLaunch, move work: FeedWork, news: Vec<(str, freemix.data.StreamNews)> = []) needs { DataFeeds } {
+priv fn feed_turn(mut desk: FeedDesk, launch: FeedLaunch, move work: FeedWork, news: Vec<(str, freemix.data.StreamNews)> = []) needs { DataFeeds, freemix.data.ProviderTrial } {
     let now = work.now_ms
+    if desk.provider is .None { desk.table = launch.links.clone() }
     let provider = desk.provider.take() ?? freemix.data.DataProvider.new(launch.grants.clone(), now)
+    for item in work.news {
+        match item {
+            .Source(grant) => { let _ = try provider.add_source(grant, now) }
+            .NoSource(id) => { let _ = provider.drop_source(id) }
+            .Link { at, link } => if at < desk.table.len() { desk.table[at] = link.clone() } else { desk.table.push(link.clone()) }
+            .NoLink { at } => if provider.unlink(desk.table[at].spec.id) { desk.links -= 1 }
+        }
+    }
     for push in work.pushes {
         let key = launch.keys[push.key]
         // A payload that does not parse shows up in the source's summary.
-        let _ = try provider.push(key.source, key.token, push.stamp, push.body.view_of(), push.at_ms)
+        let _ = try provider.push_tried(key.source, key.token, push.stamp, push.body.view_of(), push.at_ms)
     }
     for done in work.completions { let _ = provider.complete(done, now) }
     for (source, item) in news { let _ = provider.stream(source, item, now) }
@@ -812,21 +943,21 @@ priv fn feed_turn(mut desk: FeedDesk, launch: FeedLaunch, move work: FeedWork, n
         }
         let _ = provider.settle(item.batch, settlement)
         if item.outcome is .Detached {
-            if provider.unlink(launch.links[item.link].spec.id) { desk.links -= 1 }
+            if provider.unlink(desk.table[item.link].spec.id) { desk.links -= 1 }
         }
     }
     for item in work.attached {
-        let spec = launch.links[item.link].spec.clone()
+        let spec = desk.table[item.link].spec.clone()
         spec.base_revision = item.revision
         if (try provider.link(spec)).is_ok() {
             desk.links += 1
-            if item.edited { let _ = provider.hold_link(launch.links[item.link].spec.id, "conflict") }
+            if item.edited { let _ = provider.hold_link(desk.table[item.link].spec.id, "conflict") }
         }
     }
-    for item in work.resumed { let _ = try provider.resume_link(launch.links[item.link].spec.id, item.revision) }
+    for item in work.resumed { let _ = try provider.resume_link(desk.table[item.link].spec.id, item.revision) }
     let ended: Vec<(u64, freemix.protocol.FeedDeskOutcome)> = []
     for item in work.orders {
-        let result = run_feed_order(mut provider, launch.links[item.link], item.change, now)
+        let result = run_feed_order(mut provider, desk.table[item.link], item.change, now)
         ended.push((item.link, freemix.protocol.FeedDeskOutcome { serial: item.serial, result }))
     }
     if desk.links > 0 {
@@ -842,7 +973,7 @@ priv fn feed_turn(mut desk: FeedDesk, launch: FeedLaunch, move work: FeedWork, n
     }
     let batches: Vec<FeedBatch> = []
     for batch in provider.take_batches(now, freemix.data.PROVIDER_MAX_LINKS) {
-        for link in launch.links {
+        for link in desk.table {
             if link.spec.id != batch.link_id { continue }
             match feed_command(link, batch) {
                 .Some(command) => batches.push(FeedBatch {
@@ -857,7 +988,7 @@ priv fn feed_turn(mut desk: FeedDesk, launch: FeedLaunch, move work: FeedWork, n
     let looks: Vec<FeedLook> = []
     for ask in work.looks {
         let done = ask.clone()
-        let id = launch.links[ask.link].spec.id
+        let id = desk.table[ask.link].spec.id
         done.answered_ms = .Some(now)
         done.preview = match ask.row {
             .Some(row) => (try provider.preview_row(id, row, now)).ok()
@@ -869,7 +1000,7 @@ priv fn feed_turn(mut desk: FeedDesk, launch: FeedLaunch, move work: FeedWork, n
     desk.provider = .Some(move provider)
 }
 
-priv fn feed_desk_turns(launch: FeedLaunch) needs { DataFeeds, freemix.data.ProviderStreams } {
+priv fn feed_desk_turns(launch: FeedLaunch) needs { DataFeeds, std.sys.Fs, freemix.data.ProviderTrial, freemix.data.ProviderStreams } {
     let desk = FeedDesk {}
     let streams = launch.grants.streams()
     while DataFeeds.next() is .Some(work) {
@@ -879,6 +1010,7 @@ priv fn feed_desk_turns(launch: FeedLaunch) needs { DataFeeds, freemix.data.Prov
             for _ in 0..2 { if freemix.data.ProviderStreams.take(stream.source) is .Some(item) { news.push((stream.source.clone(), item)) } }
         }
         feed_turn(mut desk, launch, move work, news)
+        save_added_feeds(launch)
     }
     freemix.data.ProviderStreams.close()
 }
@@ -890,7 +1022,7 @@ priv fn feed_client_config(launch: FeedLaunch) -> http.ClientFetchConfig {
 }
 
 /// One lane for each stream from `at` on, one for pictures, and the desk.
-priv fn feed_desk_lanes(launch: FeedLaunch, streams: Vec<freemix.data.StreamGrant>, at: u64) needs { Vetting, DataFeeds, freemix.data.ProviderStreams, freemix.data.ProviderSecrets, http.Client, http.HostLookup, std.tasks.Tasks,
+priv fn feed_desk_lanes(launch: FeedLaunch, streams: Vec<freemix.data.StreamGrant>, at: u64) needs { Vetting, DataFeeds, freemix.data.ProviderTrial, freemix.data.ProviderStreams, freemix.data.ProviderSecrets, http.Client, http.HostLookup, std.tasks.Tasks,
     std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
 } {
     scope {
@@ -910,15 +1042,15 @@ priv fn feed_desk_lanes(launch: FeedLaunch, streams: Vec<freemix.data.StreamGran
 /// that stay open and the pictures. Fork exactly one.
 pub fn feed_desk_worker(launch: FeedLaunch) needs { Vetting, DataFeeds, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
 } {
-    provide { http.DnsLookup, http.ClientFetch(feed_client_config(launch)), FeedSecrets(launch), freemix.data.ProviderStreams.Live } {
+    provide { http.DnsLookup, http.ClientFetch(feed_client_config(launch)), FeedSecrets(launch), FeedTrial, freemix.data.ProviderStreams.Live } {
         feed_desk_lanes(launch, launch.grants.streams(), 0)
     }
 }
 
 /// Reads and parses files or endpoints. Fork two, so that one slow endpoint
 /// does not hold up the rest.
-priv fn feed_read_jobs() needs { DataFeeds, freemix.data.ProviderIo } {
-    while DataFeeds.next_job() is .Some(job) { DataFeeds.finish_job(job.run()) }
+priv fn feed_read_jobs() needs { DataFeeds, freemix.data.ProviderIo, freemix.data.ProviderTrial } {
+    while DataFeeds.next_job() is .Some(job) { DataFeeds.finish_job(job.run_tried()) }
 }
 
 priv layer FeedSecrets(launch: FeedLaunch): freemix.data.ProviderSecrets {
@@ -929,11 +1061,11 @@ priv layer FeedSecrets(launch: FeedLaunch): freemix.data.ProviderSecrets {
 }
 
 pub fn feed_reader_worker(launch: FeedLaunch) needs {
-    DataFeeds, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+    Vetting, DataFeeds, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
 } {
     provide { http.DnsLookup, http.ClientFetch(feed_client_config(launch)), FeedSecrets(launch), freemix.data.ProviderIo.Live, freemix.data.ProviderPeers.Live } {
         provide { freemix.data.ProviderIo.WithPeers } {
-            provide { FeedFiles(launch) } { feed_read_jobs() }
+            provide { FeedFiles(launch), FeedTrial } { feed_read_jobs() }
         }
     }
 }

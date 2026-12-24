@@ -40,6 +40,8 @@ start_pipewire() {
     pipewire >"$FM_WORK/pipewire.log" 2>&1 & PW=$!; PIDS="$PIDS $PW"
     until_ok 100 "PipeWire socket" test -S "$XDG_RUNTIME_DIR/pipewire-0"
     wireplumber >"$FM_WORK/wireplumber.log" 2>&1 & WP=$!; PIDS="$PIDS $WP"
+    # NO_PULSE=1: PipeWire without its PulseAudio server.
+    [ -z "${NO_PULSE:-}" ] || { until_ok 100 "session manager" sh -c "pw-cli ls Client | grep -q WirePlumber"; return 0; }
     pipewire-pulse >"$FM_WORK/pulse.log" 2>&1 & PP=$!; PIDS="$PIDS $PP"
     until_ok 100 "PulseAudio server" pactl info
 }
@@ -49,7 +51,12 @@ start_session() {
     mkdir -p "$XDG_RUNTIME_DIR" "$HOME" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME"
     chmod 700 "$XDG_RUNTIME_DIR"
     unset DISPLAY WAYLAND_DISPLAY PIPEWIRE_REMOTE PULSE_SERVER 2>/dev/null || true
-    dbus-daemon --session --nofork --address="unix:path=$XDG_RUNTIME_DIR/bus" >"$FM_WORK/dbus.log" 2>&1 & PIDS="$PIDS $!"
+    BUS=--session
+    if [ -n "${NO_SERVICES:-}" ]; then # a bus that starts nothing by itself, whatever is installed here
+        echo '<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen><auth>EXTERNAL</auth><policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>' >"$FM_WORK/bus.conf"
+        BUS="--config-file=$FM_WORK/bus.conf"
+    fi
+    dbus-daemon "$BUS" --nofork --address="unix:path=$XDG_RUNTIME_DIR/bus" >"$FM_WORK/dbus.log" 2>&1 & PIDS="$PIDS $!"
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
     until_ok 50 "session bus" test -S "$XDG_RUNTIME_DIR/bus"
     start_pipewire

@@ -18,6 +18,8 @@ pub const MAX_GUEST_BODY_BYTES: u64 = 40 * 1024
 /// The producer in chat, and the group with everyone on air.
 pub const GUEST_PRODUCER_ID: u64 = 1
 pub const GUEST_EVERYONE_ID: u64 = 1
+/// A status after this has the newest messages alone, up to 16.
+pub const GUEST_CHAT_NEWEST: u64 = 0x1f_ffff_ffff_ffff
 priv const MAX_GUEST_ROWS: u64 = 16
 priv const MAX_GUEST_GROUP_ROWS: u64 = 64
 priv const MAX_GUEST_SIGNAL_ROWS: u64 = 32
@@ -97,6 +99,8 @@ pub enum GuestLobbyCommand {
     MakeGroup { members: Vec<u64> }
     DropGroup { group: u64 }
     Withdraw { message: u64 }
+    /// Another name for a guest, for everybody and on the guest's own page.
+    Rename { guest: u64, name: str }
 }
 
 @derive(Eq, Show, std.Json)
@@ -112,6 +116,8 @@ pub enum GuestLobbyAction {
 pub struct GuestLobbyRequest {
     pub request_id: str
     pub action: GuestLobbyAction
+    /// Names a change, so that it acts once when it is sent again.
+    @std.Json(omit_empty: true) pub retry_key: Option<str> = .None
 }
 
 /// The least role. Letting people in from outside is an administrator's
@@ -192,6 +198,17 @@ pub struct GuestChatPage {
     pub gap: bool
 }
 
+/// An intercom channel with the input that carries this guest's voice.
+@derive(Eq, Show, std.Json)
+pub struct GuestChannel {
+    pub number: u8
+    pub name: str
+    /// On the list, but hears nothing of the channel.
+    pub muted: bool
+    /// The listening page may carry it.
+    pub page: bool
+}
+
 @derive(Eq, Show, std.Json)
 pub struct GuestPerson {
     pub guest: u64
@@ -208,6 +225,7 @@ pub struct GuestPerson {
     /// Measured by the server, unlike the report.
     pub lag_ms: Option<u32>
     pub media: bool
+    @std.Json(omit_empty: true) pub channels: Vec<GuestChannel> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -233,6 +251,8 @@ pub struct GuestLobbyStatus {
     pub people: Vec<GuestPerson>
     /// Empty for a session that may not invite.
     pub invites: Vec<GuestInviteRow>
+    /// How many invitations can still be used, for every session that may look.
+    pub open_invites: u32 = 0
     pub groups: Vec<GuestGroupRow>
     pub chat: GuestChatPage
 }
@@ -420,11 +440,16 @@ pub fn GuestLobbyCommand.validate(command: GuestLobbyCommand) fails { WireError 
         }
         .DropGroup { group } => if group <= GUEST_EVERYONE_ID { fail bad_guest("group") },
         .Withdraw { message } => if message == 0 { fail bad_guest("message") },
+        .Rename { guest, name } => {
+            if guest <= GUEST_PRODUCER_ID { fail bad_guest("guest") }
+            if !guest_text(name, MAX_GUEST_NAME_BYTES, false) { fail bad_guest("name") }
+        }
     }
 }
 
 pub fn GuestLobbyRequest.validate(request: GuestLobbyRequest) fails { WireError } {
     validate_request_id(request.request_id)?
+    validate_retry_key(request.retry_key)?
     if request.action is .Run { lobby, command } {
         if lobby == 0 { fail bad_guest("lobby") }
         command.validate()?
@@ -452,13 +477,13 @@ pub fn GuestChatPage.validate(page: GuestChatPage) fails { WireError } {
 pub fn GuestLobbyStatus.validate(status: GuestLobbyStatus) fails { WireError } {
     status.chat.validate()?
     if status.lobby is .None {
-        if !status.people.is_empty() || !status.invites.is_empty() || !status.groups.is_empty() || !status.chat.rows.is_empty() {
+        if !status.people.is_empty() || !status.invites.is_empty() || status.open_invites != 0 || !status.groups.is_empty() || !status.chat.rows.is_empty() {
             fail bad_guest("lobby")
         }
         return
     }
     if status.lobby == .Some(0) { fail bad_guest("lobby") }
-    if status.people.len() > 2 * MAX_GUEST_SLOTS.to_u64() || status.invites.len() > MAX_GUEST_ROWS || status.groups.len() > MAX_GUEST_GROUP_ROWS {
+    if status.people.len() > 2 * MAX_GUEST_SLOTS.to_u64() || status.invites.len() > MAX_GUEST_ROWS || status.open_invites.to_u64() > MAX_GUEST_ROWS || status.groups.len() > MAX_GUEST_GROUP_ROWS {
         fail bad_guest("rows")
     }
     for i in 0..status.people.len() {
@@ -466,6 +491,7 @@ pub fn GuestLobbyStatus.validate(status: GuestLobbyStatus) fails { WireError } {
         if p.guest <= GUEST_PRODUCER_ID || !guest_text(p.name, MAX_GUEST_NAME_BYTES, false) { fail bad_guest("people") }
         check_guest_slot(p.slot)?
         check_guest_return(p.video, p.audio)?
+        if p.channels.len() > MAX_GUEST_SLOTS.to_u64() || (p.channels.any { c => c.number == 0 || c.number > MAX_GUEST_SLOTS || c.name.len() > MAX_GUEST_NAME_BYTES }) { fail bad_guest("channels") }
         if p.report.is_some() != p.report_age_ms.is_some() { fail bad_guest("report") }
         if p.report is .Some(report) { report.validate()? }
         for j in 0..i {

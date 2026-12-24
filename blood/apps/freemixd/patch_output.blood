@@ -18,7 +18,7 @@ namespace freemixd_main
 // The sink's pace is the pipe's: pacat reads no faster than the sink plays,
 // and the queue corrects the difference to the show.
 
-priv const PATCH_OUTPUT_HELP: str = "  --patch-output DEVICE          play the project's output patch on this device: pulse:SINK on Linux\n                                (`pactl list short sinks`) or coreaudio:UID on macOS. No other device is\n                                used. Needs --native-media and --patch-player\n  --patch-player FILE            the absolute path of the program that plays it, not a link: pacat on\n                                Linux, FFmpeg on macOS\n"
+priv const PATCH_OUTPUT_HELP: str = "  --patch-output DEVICE          play the project's output patch on this device: pulse:SINK on Linux\n                                (`pactl list short sinks`) or coreaudio:UID on macOS. No other device is\n                                used. Needs --native-media and --patch-player\n  --patch-player FILE            the absolute path of the program that plays it, not a link:\n                                freemix-desktop or pacat on Linux, FFmpeg on macOS\n"
 
 /// Frames of the pipe to pacat: 43 ms.
 priv const SINK_PIPE: u64 = 2048
@@ -160,9 +160,12 @@ priv fn sink_args(sink: str, channels: u64, stereo: bool = false) -> Vec<str> {
         "--property=node.dont-reconnect=true", "--property=node.dont-fallback=true", "--device=${sink}"].to_vec()
 }
 
+/// The same for freemix-desktop, which needs no PulseAudio server.
+priv fn play_args(sink: str, channels: u64, stereo: bool = false) -> Vec<str> { ["play", sink.clone(), if stereo { "stereo" } else { "${channels}" }].to_vec() }
+
 priv fn sink_env() -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = ["LC_ALL=C", "PATH=/usr/bin:/bin"]
-    for name in ["HOME", "XDG_RUNTIME_DIR", "PULSE_SERVER", "PULSE_COOKIE"] {
+    for name in ["HOME", "XDG_RUNTIME_DIR", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR", "PULSE_SERVER", "PULSE_COOKIE"] {
         if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") }
     }
     env

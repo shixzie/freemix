@@ -32,7 +32,12 @@ pub const ROOM_TILE_HEIGHT: u64 = 90
 pub const ROOM_TILES: u64 = freemix.webui.ROOM_TILES
 
 @derive(Eq, Show, std.Json)
-priv struct RoomStrip { key: str, name: str, at: u64, db: str, muted: bool, soloed: bool, peak: i64 }
+priv struct RoomStrip {
+    key: str, name: str, at: u64, db: str, muted: bool, soloed: bool, peak: i64
+    /// Beside a mute: a group holds it, and where the strip is still heard.
+    held: bool = false
+    places: Vec<str> = []
+}
 
 @derive(Eq, Show, std.Json)
 priv struct RoomSound {
@@ -207,7 +212,15 @@ priv fn room_strip(seat: MixerSeat, levels: Option<AudioLevels>, aux: u64) -> Ro
         gain = seat.sends[aux - 1].level_millidb
         muted = !seat.sends[aux - 1].enabled
     }
+    // The switch of a send says nothing of the strip's own mute.
+    let held = false
+    let places: Vec<str> = []
+    if aux == 0 && seat.heard is .Some(row) {
+        held = row.group
+        places = row.places.clone()
+    }
     RoomStrip {
+        held, places,
         key: mixer_key(seat.target), name: if seat.name.is_empty() { "Aux" } else { seat.name.clone() }, at: freemix.webui.room_fader_at(gain),
         db: freemix.webui.room_gain_text(gain), muted, soloed: seat.soloed, peak: std.num.min(peak, 0),
     }
@@ -219,6 +232,7 @@ priv fn room_sound(caller: freemix.ingress.CallerContext, token: str, aux: u64) 
     let levels = audio_levels(token)
     sound.strips.push(room_strip(page.master, levels, aux))
     for seat in page.rows { sound.strips.push(room_strip(seat, levels, aux)) }
+    for seat in page.groups { if !seat.free { sound.strips.push(room_strip(seat, levels, aux)) } }
     for seat in page.auxiliary { sound.strips.push(room_strip(seat, levels, aux)) }
     if levels is .Some(heard) && heard.momentary_lufs is .Some(loud) { sound.lufs = .Some(whole_db(loud)) }
     sound
@@ -505,7 +519,7 @@ priv fn room_open(ctx: Context, room: std.sync.Mutex<RoomDesk>, caller: freemix.
 
 // ------------------------------ explanations ------------------------------
 
-priv fn guide_room_texts(mut o: Vec<WebGuide>) {
+priv fn guide_room_texts(mut o: Vec<freemix.catalog.PageGuide>) {
     web_guide(mut o, "page./room", "Opens the control room: pictures, switcher, sound and outputs on one page.", "Abre la sala de control: imágenes, mezclador, sonido y salidas en una página.")
     web_guide(mut o, "room.preview", "Puts this input on Preview.", "Pone esta entrada en vista previa.")
     web_guide(mut o, "room.cut", "Puts the picture of Preview on air at once.", "Saca al aire de inmediato la imagen de vista previa.")

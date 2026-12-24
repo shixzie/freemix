@@ -1,6 +1,6 @@
 #!/bin/sh
 # Real telephones (baresip, linphonec, also behind kamailio) in the real daemon's show. Needs root, for a link that loses packets.
-#   FM_SIP_RUNS (3) times over; FM_SIP_STORIES: which ones, of `calls opus dial lossy flood`
+#   FM_SIP_RUNS (3) times over; FM_SIP_STORIES: which ones, of `calls opus dial lossy flood party`, and `eight`, which measures
 . tools/e2e/web_lib.sh
 for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || { echo "FAIL $name is not built"; exit 1; }; done
 web_install ffmpeg ffmpeg
@@ -8,6 +8,8 @@ web_install baresip baresip-core
 web_install linphonec linphone-cli
 web_install kamailio kamailio
 web_install gcc gcc libc6-dev
+web_install chromium chromium
+web_install certutil libnss3-tools
 export PYTHONPATH=tools/e2e
 root="$FM_WORK"
 n=1

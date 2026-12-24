@@ -1,0 +1,304 @@
+namespace freemix.gateway
+
+// The guest lobby for operators. Opening it, making links and showing them
+// stay with the station's administrator in Studio or on its own command line:
+// a link is a credential, and a browser session is easily stolen. This page
+// knows only how many links there are. Operators write to guests here;
+// speaking to them is the intercom's.
+
+priv const GUESTS: str = "/guests"
+
+priv fn guests_allowed(caller: freemix.ingress.CallerContext) -> bool { caller.role is .Operator | .Admin }
+
+priv fn guests_ask(caller: freemix.ingress.CallerContext, action: freemix.protocol.GuestLobbyAction, now_ms: u64) -> Option<freemix.protocol.GuestLobbyReply>
+    needs { freemix.ingress.Editors } {
+    let request = freemix.protocol.GuestLobbyRequest { request_id: "web-guests", action: action.clone() }
+    match freemix.ingress.Editors.web_desk(caller, .GuestLobby(request), now_ms) {
+        .Page(.GuestLobby(message)) => .Some(message.reply.clone()),
+        _ => .None,
+    }
+}
+
+priv fn guest_refused(refusal: freemix.protocol.GuestRefusal) -> RoomReply {
+    match refusal {
+        .PermissionDenied => room_no("Your role may not do this.", "Tu rol no puede hacer esto."),
+        .Unavailable => room_no("Guests are off, or the server has no TLS.", "Los invitados están desactivados o falta TLS."),
+        .Closed | .LobbyClosed => room_no("The lobby is closed.", "La sala está cerrada."),
+        .StaleLobby => room_no("This is another lobby now. Nothing was done.", "La sala es otra. No se hizo nada."),
+        .RateLimited => room_no("Too many messages. Wait a few seconds.", "Demasiados mensajes. Espera unos segundos."),
+        .Full => room_no("There is no free place.", "No hay lugar libre."),
+        .NotAdmitted => room_no("Admit the guest first.", "Admite antes al invitado."),
+        .NotReady => room_no("The guest's camera, microphone or speaker is not ready.", "La cámara, el micrófono o el altavoz del invitado no está listo."),
+        .Unknown | .Removed | .Left | .TimedOut | .Expired | .Declined => room_no("This guest is gone.", "Este invitado ya no está."),
+        _ => room_no("The show refused this.", "La producción lo rechazó."),
+    }
+}
+
+priv fn guest_picture_of(value: str) -> Option<freemix.protocol.GuestReturnPicture> {
+    match value {
+        "none" => .Some(.None),
+        "program" => .Some(.Program),
+        "preview" => .Some(.Preview),
+        _ => {
+            if !value.starts_with("input-") { return .None }
+            let id = std.num.parse_u64(value["input-".len()..].clone()) ?? 0
+            if id == 0 { .None } else { .Some(.Input { input: freemix.protocol.WireInputId { value: id } }) }
+        }
+    }
+}
+
+priv fn guest_picture_word(picture: freemix.protocol.GuestReturnPicture) -> str {
+    match picture { .None => "none", .Program => "program", .Preview => "preview", .Input { input } => "input-${input.value}" }
+}
+
+priv fn guest_sound_of(value: str) -> Option<freemix.protocol.GuestReturnSound> {
+    if value == "master" { return .Some(.Master) }
+    if value == "headphones" { return .Some(.Headphones) }
+    for n in 1..5 { if value == "output-${n}" { return .Some(.Output { number: n.to_u8() }) } }
+    for n in 1..8 { if value == "aux-${n}" { return .Some(.Aux { number: n.to_u8() }) } }
+    .None
+}
+
+priv fn guest_sound_word(sound: freemix.protocol.GuestReturnSound) -> str {
+    match sound { .Master => "master", .Headphones => "headphones", .Output { number } => "output-${number}", .Aux { number } => "aux-${number}" }
+}
+
+/// One message, to `guest-4` or `everyone`. The page's key lets it out once.
+priv fn guest_say(caller: freemix.ingress.CallerContext, form: str, lobby: u64, now_ms: u64) -> RoomReply needs { freemix.ingress.Editors } {
+    let once = field(form, "once")
+    if once.len() != 32 || !std.enc.is_lower_hex(once) { return room_no("Reload this page.", "Vuelve a cargar esta página.") }
+    let whom = field(form, "to")
+    let guest = if whom.starts_with("guest-") { std.num.parse_u64(whom["guest-".len()..].clone()) ?? 0 } else { 0 }
+    let to: freemix.protocol.GuestAddress = if whom == "everyone" { .Group { group: freemix.protocol.GUEST_EVERYONE_ID } } else { .Guest { guest } }
+    if whom != "everyone" && guest <= freemix.protocol.GUEST_PRODUCER_ID { return room_no("Choose who gets the message.", "Elige el destinatario.") }
+    let command = freemix.protocol.GuestLobbyCommand.Say { to, body: std.text.trim(field(form, "body")).clone() }
+    if (try command.validate()).is_err() { return room_no("Write a message of up to 2000 bytes.", "Escribe un mensaje de hasta 2000 bytes.") }
+    let request = freemix.protocol.GuestLobbyRequest { request_id: "web-${once}", action: .Run { lobby, command } }
+    match freemix.ingress.Editors.web_desk(caller, .GuestLobby(request), now_ms) {
+        .Page(.GuestLobby(message)) => match message.reply {
+            .Done => RoomReply { ok: true },
+            .Refused { refusal } => guest_refused(refusal),
+            _ => guest_refused(.Unavailable),
+        },
+        .Denied => guest_refused(.PermissionDenied),
+        _ => room_no("The show did not confirm this. Look before you repeat it.", "La producción no lo confirmó. Mira antes de repetirlo."),
+    }
+}
+
+/// One press. What is not named keeps what the guest has now, not what the
+/// page showed.
+priv fn guests_do(caller: freemix.ingress.CallerContext, form: str, now_ms: u64) -> RoomReply needs { freemix.ingress.Editors } {
+    if !guests_allowed(caller) { return guest_refused(.PermissionDenied) }
+    let guest = std.num.parse_u64(field(form, "guest")) ?? 0
+    let lobby = std.num.parse_u64(field(form, "lobby")) ?? 0
+    let on = field(form, "on") == "1"
+    let stale = room_no("Reload this page.", "Vuelve a cargar esta página.")
+    if field(form, "op") == "guest-say" && lobby != 0 { return guest_say(caller, form, lobby, now_ms) }
+    if guest == 0 || lobby == 0 { return stale }
+    let .Some(.Status { status }) = guests_ask(caller, .Status { after: 0 }, now_ms) else { return guest_refused(.Unavailable) }
+    if status.lobby is .None { return guest_refused(.Closed) }
+    if status.lobby != .Some(lobby) { return guest_refused(.StaleLobby) }
+    let .Some(person) = status.people.find({ p => p.guest == guest }) else { return guest_refused(.Unknown) }
+    let grant = person.grant
+    let command: freemix.protocol.GuestLobbyCommand = match field(form, "op") {
+        "guest-admit" => .Admit { guest, grant: freemix.protocol.GuestGrantSet { audio: true, video: true } },
+        "guest-admit-hold" => .Admit { guest, grant: freemix.protocol.GuestGrantSet {} },
+        "guest-hold" => .Allow { guest, grant: freemix.protocol.GuestGrantSet { chat: grant.chat } },
+        "guest-mic" => .Allow { guest, grant: freemix.protocol.GuestGrantSet { audio: on, ..grant } },
+        "guest-camera" => .Allow { guest, grant: freemix.protocol.GuestGrantSet { video: on, ..grant } },
+        "guest-chat" => .Allow { guest, grant: freemix.protocol.GuestGrantSet { chat: on, ..grant } },
+        "guest-remove" => .Remove { guest },
+        "guest-rename" => .Rename { guest, name: std.text.trim(field(form, "name")).clone() },
+        "guest-return" => {
+            let .Some(video) = guest_picture_of(field(form, "picture")) else { return stale }
+            let .Some(audio) = guest_sound_of(field(form, "sound")) else { return stale }
+            .Return { guest, video, audio }
+        }
+        _ => return stale,
+    }
+    if command is .Rename { .. } && (try command.validate()).is_err() {
+        return room_no("Write a name of plain text that is not too long.", "Escribe un nombre de texto simple y no muy largo.")
+    }
+    match guests_ask(caller, .Run { lobby, command }, now_ms) {
+        .Some(.Done) => RoomReply { ok: true },
+        .Some(.Refused { refusal }) => guest_refused(refusal),
+        _ => guest_refused(.Unavailable),
+    }
+}
+
+// --------------------------------- the page ---------------------------------
+
+/// Newest first, by the message's own number: a withdrawn one keeps its place.
+priv fn guest_messages(rows: [freemix.protocol.GuestChatRow]) -> Vec<freemix.protocol.GuestChatRow> {
+    let out: Vec<freemix.protocol.GuestChatRow> = []
+    for row in rows {
+        out.push(row.clone())
+        let at = out.len() - 1
+        while at > 0 && out[at].id > out[at - 1].id {
+            out.swap(at, at - 1)
+            at -= 1
+        }
+    }
+    out
+}
+
+priv fn guest_chat(es: bool, people: [freemix.protocol.GuestPerson], rows: [freemix.protocol.GuestChatRow]) -> str {
+    let out = "<section data-row='chat' aria-labelledby='chat-head'><h2 id='chat-head'>${tr(es, "Messages", "Mensajes")}</h2><div class='row'>"
+    out.push("<label>${tr(es, "To", "Para")} <select name='to' data-guide='desk.guest-to'><option value=''>${tr(es, "Choose", "Elegir")}</option>")
+    if people.any({ p => p.slot.is_some() }) { out.push("<option value='everyone'>${tr(es, "Everyone admitted", "Todos los admitidos")}</option>") }
+    for p in people { out.push("<option dir='auto' value='guest-${p.guest}'>${esc(p.name)}</option>") }
+    out.push("</select></label><label>${tr(es, "Message", "Mensaje")} <input name='body' data-guide='desk.guest-body' maxlength='${freemix.protocol.MAX_GUEST_CHAT_BYTES}' dir='auto' autocomplete='off'></label>")
+    out.push("${desk_button("guest-say", tr(es, "Send", "Enviar"))}</div><div id='chat' role='log' aria-labelledby='chat-head'>")
+    if rows.is_empty() { out.push("<p>${tr(es, "No messages yet", "Aún no hay mensajes")}</p>") }
+    for row in rows {
+        let name = tr(es, "a guest who left", "un invitado que se fue")
+        if row.to is .Guest { guest } { for p in people { if p.guest == guest { name = "<bdi>${esc(p.name)}</bdi>" } } }
+        let from = if row.sender == freemix.protocol.GUEST_PRODUCER_ID { tr(es, "Production", "Producción") } else { "<bdi>${esc(row.sender_name)}</bdi>" }
+        let to = match row.to {
+            .Group { group } => if group == freemix.protocol.GUEST_EVERYONE_ID { tr(es, "everyone", "todos") } else { tr(es, "a group", "un grupo") },
+            .Guest { guest } => if guest == freemix.protocol.GUEST_PRODUCER_ID { tr(es, "production", "producción") } else { name },
+        }
+        let body = if row.body is .Some(text) { "<span dir='auto'>${esc(text)}</span>" } else { "<em>${tr(es, "withdrawn", "retirado")}</em>" }
+        out.push("<p data-row='say-${row.id}'><strong>${from}</strong> <span>${tr(es, "to", "para")} ${to}:</span> ${body}</p>")
+    }
+    out.push("</div></section>")
+    out
+}
+
+/// The channels with this guest's voice. Speaking on one is the intercom's.
+priv fn guest_channel_line(es: bool, p: freemix.protocol.GuestPerson) -> str {
+    if p.channels.is_empty() { return "<p>${tr(es, "On no intercom channel", "En ningún canal de intercomunicación")}</p>" }
+    let out = "<p>${tr(es, "Intercom channels", "Canales de intercomunicación")}:"
+    for c in p.channels {
+        out.push(" <span class='channel'><bdi>${c.number} · ${esc(c.name)}</bdi>${if c.muted { " (${tr(es, "muted", "silenciado")})" } else { "" }}</span>")
+    }
+    out.push("</p>")
+    out
+}
+
+priv fn guest_device(es: bool, name: str, device: freemix.protocol.GuestDevice) -> str {
+    let state = match device {
+        .Unknown => tr(es, "not known", "sin datos"),
+        .Ready => tr(es, "ready", "listo"),
+        .Disabled => tr(es, "switched off", "apagado"),
+        .PermissionDenied => tr(es, "not allowed by the browser", "sin permiso del navegador"),
+        .Unavailable => tr(es, "missing", "no disponible"),
+    }
+    "<li>${name}: ${state}</li>"
+}
+
+/// What the server measured, then what the guest's browser reports.
+priv fn guest_health(es: bool, p: freemix.protocol.GuestPerson) -> str {
+    let out = "<ul class='health'><li>${if p.connected { tr(es, "Connected", "Conectado") } else { tr(es, "Not connected", "Sin conexión") }}</li>"
+    if p.slot is .Some(_) { out.push("<li>${if p.media { tr(es, "Picture and sound arrive", "Llegan imagen y sonido") } else { tr(es, "No picture or sound arrives", "No llega imagen ni sonido") }}</li>") }
+    if p.lag_ms is .Some(n) { out.push("<li>${tr(es, "Delay", "Retardo")}: <bdi>${n} ms</bdi></li>") }
+    if p.report is .Some(r) {
+        out.push(guest_device(es, tr(es, "Camera", "Cámara"), r.camera))
+        out.push(guest_device(es, tr(es, "Microphone", "Micrófono"), r.microphone))
+        out.push(guest_device(es, tr(es, "Speaker", "Altavoz"), r.speaker))
+        if !r.audio_on { out.push("<li>${tr(es, "The guest muted the microphone", "El invitado silenció su micrófono")}</li>") }
+        if !r.video_on { out.push("<li>${tr(es, "The guest switched the camera off", "El invitado apagó su cámara")}</li>") }
+        if r.loss_permille is .Some(n) { out.push("<li>${tr(es, "Lost packets", "Paquetes perdidos")}: <bdi>${n / 10}.${n % 10} %</bdi></li>") }
+        if r.jitter_ms is .Some(n) { out.push("<li>${tr(es, "Jitter", "Fluctuación")}: <bdi>${n} ms</bdi></li>") }
+        if r.send_kbps is .Some(n) { out.push("<li>${tr(es, "Sends", "Envía")}: <bdi>${n} kbit/s</bdi></li>") }
+        if r.receive_kbps is .Some(n) { out.push("<li>${tr(es, "Receives", "Recibe")}: <bdi>${n} kbit/s</bdi></li>") }
+    } else { out.push("<li>${tr(es, "No report from the guest's browser yet", "El navegador del invitado aún no informa")}</li>") }
+    out.push("</ul>")
+    out
+}
+
+priv fn guest_option(value: str, label: str, now: str) -> str {
+    "<option dir='auto' value='${value}'${if value == now { " selected" } else { "" }}>${label}</option>"
+}
+
+priv fn guest_returns(es: bool, p: freemix.protocol.GuestPerson, inputs: [freemix.api.ApiInputView]) -> str {
+    let picture = guest_picture_word(p.video)
+    let sound = guest_sound_word(p.audio)
+    let out = "<details><summary data-guide='desk.guest-returns'>${tr(es, "What the guest sees and hears", "Lo que ve y oye el invitado")}</summary>"
+    out.push("<label>${tr(es, "Picture", "Imagen")} <select name='picture' data-guide='desk.guest-picture'>")
+    out.push(guest_option("none", tr(es, "No picture", "Sin imagen"), picture))
+    out.push(guest_option("program", tr(es, "Program", "Programa"), picture))
+    out.push(guest_option("preview", tr(es, "Preview", "Vista previa"), picture))
+    for item in inputs { if !item.closed || picture == "input-${item.id}" { out.push(guest_option("input-${item.id}", "#${item.id} · ${esc(item.name)}", picture)) } }
+    out.push("</select></label><label>${tr(es, "Sound", "Sonido")} <select name='sound' data-guide='desk.guest-sound'>")
+    out.push(guest_option("master", tr(es, "Master without the guest's own voice", "Master sin la voz del propio invitado"), sound))
+    out.push(guest_option("headphones", tr(es, "Headphones", "Auriculares"), sound))
+    for n in 1..5 { out.push(guest_option("output-${n}", "${tr(es, "Output", "Salida")} ${n}", sound)) }
+    for n in 1..8 { out.push(guest_option("aux-${n}", "${tr(es, "Bus", "Bus")} ${["A", "B", "C", "D", "E", "F", "G"][n - 1]}", sound)) }
+    out.push("</select></label>${desk_button("guest-return", tr(es, "Use this return", "Usar este retorno"))}</details>")
+    out
+}
+
+priv fn guest_card(es: bool, p: freemix.protocol.GuestPerson, inputs: [freemix.api.ApiInputView]) -> str {
+    let id = "guest-${p.guest}"
+    let out = "<section data-row='${id}' data-guest='${p.guest}' role='group' aria-labelledby='${id}'><h3 id='${id}' dir='auto'>${esc(p.name)}</h3>"
+    if p.slot is .Some(slot) {
+        out.push("<p>${tr(es, "Place", "Lugar")} ${slot} · ${if p.grant.audio || p.grant.video { tr(es, "May be on air", "Puede salir al aire") } else { tr(es, "On hold", "En espera") }}</p><div class='row'>")
+        out.push(desk_switch("guest-mic", tr(es, "Microphone", "Micrófono"), p.grant.audio))
+        out.push(desk_switch("guest-camera", tr(es, "Camera", "Cámara"), p.grant.video))
+        out.push(desk_switch("guest-chat", tr(es, "Chat", "Chat"), p.grant.chat))
+        let held = !p.grant.audio && !p.grant.video && p.grant.screen is .None
+        out.push("${desk_button("guest-hold", tr(es, "Hold", "Poner en espera"), "", if held { "held" } else { "" })}</div>")
+        out.push(guest_returns(es, p, inputs))
+        out.push(guest_channel_line(es, p))
+    } else {
+        out.push("<p>${tr(es, "Waits to be admitted", "Espera ser admitido")}</p><div class='row'>")
+        out.push(desk_button("guest-admit", tr(es, "Admit", "Admitir"), "class='main'"))
+        out.push("${desk_button("guest-admit-hold", tr(es, "Admit on hold", "Admitir en espera"))}</div>")
+    }
+    out.push("<details><summary data-guide='desk.guest-names'>${tr(es, "Rename", "Cambiar nombre")}</summary><label>${tr(es, "Name", "Nombre")} ")
+    out.push("<input name='name' data-guide='desk.guest-name' maxlength='128' dir='auto' autocomplete='off' value='${esc(p.name)}'></label>${desk_button("guest-rename", tr(es, "Save name", "Guardar nombre"))}</details>")
+    out.push("<details><summary data-guide='desk.guest-removal'>${tr(es, "Remove", "Quitar")}</summary>${desk_button("guest-remove", tr(es, "Remove this guest now", "Quitar a este invitado ahora"))}</details>")
+    out.push("${guest_health(es, p)}</section>")
+    out
+}
+
+priv fn guests_page(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView) -> http.Response needs { freemix.ingress.Editors, std.sys.Clock } {
+    let es = ctx.es
+    if !guests_allowed(caller) { return desk_shell(ctx, "<p class='note'>${tr(es, "Guests need an operator.", "Los invitados requieren un operador.")}</p>") }
+    let .Some(.Status { status }) = guests_ask(caller, .Status { after: freemix.protocol.GUEST_CHAT_NEWEST }, std.sys.Clock.now() / 1_000_000) else {
+        return desk_shell(ctx, "<p class='note'>${tr(es, "Guests are off, or the server has no TLS.", "Los invitados están desactivados o falta TLS.")}</p>")
+    }
+    let made = "<p>${tr(es, "An administrator opens the lobby and makes invitation links in Studio, on the Guests page, or on this station's command line. Links are never shown here.", "Un administrador abre la sala y crea los enlaces de invitación en Studio, en la página Invitados, o en la línea de comandos de esta estación. Los enlaces nunca se muestran aquí.")}</p>"
+    let .Some(lobby) = status.lobby else { return desk_shell(ctx, "<section data-row='lobby'><h2>${tr(es, "The lobby is closed", "La sala está cerrada")}</h2>${made}</section>") }
+    let out = "<section data-row='lobby'><h2>${tr(es, "The lobby is open", "La sala está abierta")}</h2><p>${tr(es, "Links that still work", "Enlaces que aún funcionan")}: <bdi id='links'>${status.open_invites}</bdi></p>${made}</section>"
+    let talk = "<p>${tr(es, "Speaking to a guest goes through the intercom in Studio.", "Para hablar con un invitado se usa la intercomunicación en Studio.")} <a data-guide='desk.listen' href='${esc(url(LISTEN, es, false))}'>${tr(es, "Listen to the intercom", "Escuchar la intercomunicación")}</a></p>"
+    out.push("<div data-row='people' data-lobby='${lobby}'>${guest_chat(es, status.people, guest_messages(status.chat.rows))}${talk}")
+    for waiting in [true, false] {
+        let rows: Vec<freemix.protocol.GuestPerson> = []
+        for p in status.people { if p.slot.is_none() == waiting { rows.push(p.clone()) } }
+        let (kind, head) = if waiting { ("waiting", tr(es, "In the lobby", "En la sala")) } else { ("admitted", tr(es, "Admitted", "Admitidos")) }
+        out.push("<div data-row='${kind}'><h2>${head}</h2>")
+        if rows.is_empty() { out.push("<p>${tr(es, "Nobody", "Nadie")}</p>") }
+        for p in rows { out.push(guest_card(es, p, state.inputs)) }
+        out.push("</div>")
+    }
+    out.push("</div>")
+    desk_shell(ctx, out)
+}
+
+// ------------------------------ explanations ------------------------------
+
+priv fn guide_guest_texts(mut o: Vec<freemix.catalog.PageGuide>) {
+    web_guide(mut o, "page./guests", "Opens the guest lobby: who waits, who is admitted and how their connection is.", "Abre la sala de invitados: quién espera, quién está admitido y cómo va su conexión.")
+    web_guide(mut o, "desk.guest-admit", "Admits this guest with microphone and camera allowed.", "Admite a este invitado con micrófono y cámara permitidos.")
+    web_guide(mut o, "desk.guest-admit-hold", "Admits this guest without microphone and camera until you allow them.", "Admite a este invitado sin micrófono ni cámara hasta que los permitas.")
+    web_guide(mut o, "desk.guest-to", "Who gets the message: one guest, or everyone who is admitted.", "Quién recibe el mensaje: un invitado o todos los admitidos.")
+    web_guide(mut o, "desk.guest-body", "The message. It appears on the guest's own page.", "El mensaje. Aparece en la página del invitado.")
+    web_guide(mut o, "desk.guest-say", "Sends the message now. Enter does the same.", "Envía el mensaje ahora. Intro hace lo mismo.")
+    web_guide(mut o, "desk.listen", "Opens the intercom channels that you may listen to.", "Abre los canales de intercomunicación que puedes escuchar.")
+    web_guide(mut o, "desk.guest-hold", "Takes microphone, camera and shared screen away. The guest stays connected.", "Quita micrófono, cámara y pantalla compartida. El invitado sigue conectado.")
+    web_guide(mut o, "why.held", "this guest is on hold already", "este invitado ya está en espera")
+    web_guide(mut o, "desk.guest-mic", "Allows or mutes this guest's microphone. The guest's own mute always wins.", "Permite o silencia el micrófono de este invitado. El silencio del propio invitado siempre manda.")
+    web_guide(mut o, "desk.guest-camera", "Allows or blocks this guest's camera.", "Permite o bloquea la cámara de este invitado.")
+    web_guide(mut o, "desk.guest-chat", "Allows or blocks this guest's chat messages.", "Permite o bloquea los mensajes de chat de este invitado.")
+    web_guide(mut o, "desk.guest-returns", "Shows or hides the choice of picture and sound sent back to this guest.", "Muestra u oculta la elección de imagen y sonido que recibe este invitado.")
+    web_guide(mut o, "desk.guest-picture", "The picture this guest sees.", "La imagen que ve este invitado.")
+    web_guide(mut o, "desk.guest-sound", "The sound this guest hears.", "El sonido que oye este invitado.")
+    web_guide(mut o, "desk.guest-return", "Sends the chosen picture and sound to this guest.", "Envía a este invitado la imagen y el sonido elegidos.")
+    web_guide(mut o, "desk.guest-names", "Shows or hides the field for another name.", "Muestra u oculta el campo para otro nombre.")
+    web_guide(mut o, "desk.guest-name", "The name everybody sees, also the guest.", "El nombre que ven todos, también el invitado.")
+    web_guide(mut o, "desk.guest-rename", "Gives this guest the typed name.", "Da a este invitado el nombre escrito.")
+    web_guide(mut o, "desk.guest-removal", "Shows or hides the button that removes this guest.", "Muestra u oculta el botón que quita a este invitado.")
+    web_guide(mut o, "desk.guest-remove", "Ends this guest's connection. They need a new link to come back.", "Termina la conexión de este invitado. Necesita otro enlace para volver.")
+}

@@ -68,6 +68,7 @@ priv fn fpt_serve(mut r: FptRig, passes: u64 = 12) -> Vec<(str, freemix.protocol
                     fpt_reply(request.request_id, .Preview { preview: fpt_preview(mapping, row) })?
                 }
                 .Change { order } => out.push((request.request_id.clone(), order.clone())),
+                _ => {}
             }
         }
     }
@@ -182,7 +183,7 @@ test "data live: Studio names each source's last good read, failure, reason, nex
     std.test.assert_eq("odd", odd.en, "4: “a b c”")
     assert feed_page_field(fpt_value(4, "Logo", "coercion", .None, .None)).es == "Logo: PROBLEMA, el valor es de otro tipo"
     for token in ["denied", "not_found", "not_regular_file", "changed_while_reading", "too_large", "unreachable", "timeout", "tls", "redirect_refused", "secret_unavailable",
-        "encoding", "parse", "schema", "table_limit", "cancelled", "login_refused", "login_needs_tls", "unsupported"] {
+        "encoding", "parse", "schema", "table_limit", "cancelled", "login_refused", "login_needs_tls", "unsupported", "checker_failed", "checker_too_slow", "checker_busy", "checker_missing"] {
         let why = feed_page_reason(token)
         assert why.es != why.en && !why.en.contains("(${token})")
     }

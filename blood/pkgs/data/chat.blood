@@ -75,6 +75,9 @@ priv fn stream_add(mut r: StreamRows, row: StreamRow, now_ms: u64) {
     r.version += 1
 }
 
+/// Whether a row with this id is still here.
+pub fn StreamRows.has(r: StreamRows, id: str) -> bool { r.rows.any { row => row.id == id } }
+
 /// Takes back rows, as a moderator of the channel did.
 priv fn stream_forget(mut r: StreamRows, id: str, who: str) {
     let next: Vec<StreamRow> = []
@@ -261,7 +264,7 @@ pub fn IrcClient.new(nick: str, channels: Vec<str>, password: Option<str>, keep:
     c.tx.push("CAP REQ :message-tags")
     c.tx.push("CAP REQ :twitch.tv/tags twitch.tv/commands")
     c.tx.push("CAP END")
-    if password is .Some(secret) { c.tx.push("PASS ${secret}") }
+    if password is .Some(secret) { c.tx.push(if secret.contains(" ") || secret.starts_with(":") { "PASS :${secret}" } else { "PASS ${secret}" }) }
     c.tx.push("NICK ${nick}")
     c.tx.push("USER ${nick} 0 * :FreeMix")
     c

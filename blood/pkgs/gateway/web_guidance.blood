@@ -1,197 +1,18 @@
 namespace freemix.gateway
 
-// Explains every control of a finished page (RC-018). `guided` finds each
-// link, button and field, looks its text up in `web_guides`, and points
-// `aria-describedby` and a tooltip at it. A control is found by its command,
-// name or address; one that needs more says so with `data-guide='key'`, and
-// one that is off says why with `data-why='reason'`. Neither attribute is
-// served. The tests refuse a control without an explanation.
-//
-// It also writes the help of the page, which opens without scripts, and lists
-// exactly the keys that are on the page.
+// The guidance of the operator's pages, over `freemix.catalog.page_guided`.
+// The tests refuse a control without an explanation.
 
-priv const GUIDED_TAGS: [str; 6] = ["a", "button", "input", "select", "textarea", "summary"]
+priv fn tag_value(tag: str, name: str) -> Option<str> { freemix.catalog.page_tag_value(tag, name) }
 
-priv struct GuideKey { key: str, label: str }
-priv struct GuideAct { key: str, label: str, why: str }
-
-priv struct GuideWork {
-    rows: Vec<WebGuide>
-    /// Keys whose text the page needs, in the order of their first use.
-    used: Vec<str> = []
-    keys: Vec<GuideKey> = []
-    acts: Vec<GuideAct> = []
-    /// The page runs scripts, so single keys work.
-    scripted: bool
-}
-
-/// The value of an attribute in single quotes, as these pages write them.
-priv fn tag_value(tag: str, name: str) -> Option<str> {
-    let mark = " ${name}='"
-    let .Ok(at) = (try std.text.find(tag, mark)) else { return .None }
-    let from = at + mark.len()
-    .Some(tag[from..std.text.find_from(tag, "'", from) ?? tag.len()].clone())
-}
-
-priv fn tag_without(tag: str, name: str) -> str {
-    let .Some(value) = tag_value(tag, name) else { return tag.clone() }
-    tag.replace(" ${name}='${value}'", "")
-}
-
-/// An address without its query, such as `/mixer/buses`.
-priv fn guide_place(href: str) -> str {
-    for i in 0..href.len() { if href.byte(i) == '?' || href.byte(i) == '#' { return href[0..i].clone() } }
-    href.clone()
-}
-
-/// The key of a control in `web_guides`.
-priv fn guide_key(name: str, tag: str) -> str {
-    if tag_value(tag, "data-guide") is .Some(key) { return key }
-    match name {
-        "a" => {
-            if tag_value(tag, "lang") is .Some(_) { return "link.language" }
-            let place = guide_place(tag_value(tag, "href") ?? "")
-            if place == "/" { "page./operator" } else if place == "/freemix-ca.crt" { "link.certificate" } else { "page.${place}" }
-        }
-        "button" => match tag_value(tag, "id") {
-            .Some(id) => "id.${id}",
-            .None => "op.${tag_value(tag, "value") ?? ""}",
-        },
-        _ => "field.${tag_value(tag, "name") ?? ""}",
-    }
-}
-
-/// The element that holds the text of a key. It never spells a command, so
-/// that a page can be searched for the commands it offers.
-priv fn guide_id(key: str) -> str { "g_${key.replace("/", "_").replace("-", "_")}" }
-
-/// The text of a key in both languages, fit for an attribute.
-priv fn guide_words(g: GuideWork, key: str) -> str {
-    for row in g.rows {
-        if row.key != key { continue }
-        let text = freemix.catalog.catalog_mark(freemix.catalog.catalog_html_escape(row.en), freemix.catalog.catalog_html_escape(row.es))
-        if !key.starts_with("why.") { return text }
-        let off = tr(false, "Not available:", "No disponible:")
-        return "${off} ${text}${if row.en.ends_with(".") { "" } else { "." }}"
-    }
-    ""
-}
-
-priv fn guide_use(mut g: GuideWork, key: str) { if !g.used.contains(key) { g.used.push(key.clone()) } }
-
-/// A tag with its explanation. `label` is what stands inside the element.
-priv fn guide_tag(mut g: GuideWork, name: str, tag: str, label: str) -> str {
-    let key = guide_key(name, tag)
-    let what = guide_words(g, key)
-    let rest = tag_without(tag, "data-guide")
-    // The tests name such a control.
-    if what.is_empty() { return rest }
-    guide_use(mut g, key)
-    let ids = guide_id(key)
-    let tip = what.clone()
-    let why = ""
-    if tag_value(rest, "data-why") is .Some(reason) {
-        why = "why.${reason}"
-        guide_use(mut g, why)
-        ids.push(" ${guide_id(why)}")
-        tip.push(" ${guide_words(g, why)}")
-        rest = tag_without(rest, "data-why")
-    }
-    // The page's own notes, such as a refused value, follow.
-    if tag_value(rest, "aria-describedby") is .Some(own) {
-        ids.push(" ${own}")
-        rest = tag_without(rest, "aria-describedby")
-    }
-    let more = " aria-describedby='${ids}'"
-    if tag_value(rest, "title").is_none() { more.push(" title='${tip}'") }
-
-    let press = tag_value(rest, "aria-keyshortcuts") ?? tag_value(rest, "accesskey") ?? ""
-    if key == "link.help" && g.scripted { press = "?" }
-    if !press.is_empty() {
-        g.keys.push(GuideKey { key: press.clone(), label: label.clone() })
-        if g.scripted && tag_value(rest, "aria-keyshortcuts").is_none() { more.push(" aria-keyshortcuts='${press}'") }
-    }
-    if (name == "button" || name == "summary") && !(g.acts.any { a => a.key == key }) {
-        g.acts.push(GuideAct { key, label: label.clone(), why })
-    }
-    "<${name}${more}${rest[name.len() + 1..rest.len()]}"
-}
-
-/// One walk over some markup. Scripts, styles and hidden fields stay as they are.
-priv fn guide_walk(mut g: GuideWork, html: str) -> str {
-    let out = ""
-    let from: u64 = 0
-    while from < html.len() {
-        let open = std.text.find_from(html, "<", from) ?? html.len()
-        out.push(html[from..open])
-        if open == html.len() { break }
-        let at = open + 1
-        while at < html.len() && html.byte(at) >= 'a' && html.byte(at) <= 'z' { at += 1 }
-        let name = html[open + 1..at].clone()
-        let end = (std.text.find_from(html, ">", at) ?? (html.len() - 1)) + 1
-        if name == "script" || name == "style" { end = std.text.find_from(html, "</${name}>", at) ?? html.len() }
-        let tag = html[open..end].clone()
-        from = end
-        // The disabled hidden button only keeps Enter from sending a form.
-        if !GUIDED_TAGS.any({ t => t == name }) || tag_value(tag, "type") == .Some("hidden") || tag == "<button disabled hidden>" {
-            out.push(tag)
-            continue
-        }
-        let label = if name == "a" || name == "button" || name == "summary" { html[end..std.text.find_from(html, "</${name}>", end) ?? end].clone() } else { "" }
-        out.push(guide_tag(mut g, name, tag, label))
-    }
-    out
-}
-
-/// The link to the help, for the top of a page. A page that reloads itself
-/// would close its help again, so the link leads to a still one.
 priv fn help_link(es: bool, target: str = "") -> str {
-    "<a id='help-link' data-guide='link.help' href='${esc(target)}#help'>${tr(es, "Help", "Ayuda")}</a>"
+    let _ = es
+    freemix.catalog.page_help_link(target)
 }
 
-priv fn guide_help(g: GuideWork) -> str {
-    let es = false
-    let out = "<dialog id='help' class='help' aria-labelledby='help-title' aria-describedby='help-about'><a id='help-close' data-guide='link.close' href='#help-link'>${tr(es, "Close help", "Cerrar la ayuda")}</a>"
-    out.push("<h2 id='help-title'>${tr(es, "Help for this page", "Ayuda de esta página")}</h2><p id='help-about'>${tr(es,
-        "Each control explains itself: hold the pointer over it, or have a screen reader read its description. Tab moves on, and Enter or Space presses a button.",
-        "Cada control se explica solo: deja el puntero encima o haz que el lector de pantalla lea su descripción. Tab avanza, y Intro o Espacio pulsa un botón.")}</p>")
-    if !g.keys.is_empty() {
-        out.push("<h3>${tr(es, "Keys", "Teclas")}</h3><p>")
-        out.push(if g.scripted { tr(es, "Press a key alone. Keys do nothing while you type in a field.", "Pulsa una tecla sola. Las teclas no hacen nada mientras escribes en un campo.") }
-            else { tr(es, "Use these with your browser’s access-key shortcut.", "Úsalas con el atajo de teclas de acceso de tu navegador.") })
-        out.push("</p><ul id='help-list'>")
-        for row in g.keys { out.push("<li><kbd>${esc(std.text.ascii_upper_str(row.key))}</kbd> ${row.label}</li>") }
-        if g.scripted { out.push("<li><kbd>Esc</kbd> ${tr(es, "Close help", "Cerrar la ayuda")}</li>") }
-        out.push("</ul>")
-        // Hidden until the script that makes it work has run.
-        if g.scripted { out.push("<button type='button' id='help-keys' data-guide='help.keys' aria-pressed='true' hidden>${tr(es, "Single keys", "Teclas sueltas")}</button>") }
-    }
-    if !g.acts.is_empty() {
-        out.push("<h3>${tr(es, "Controls", "Controles")}</h3><dl>")
-        for a in g.acts {
-            out.push("<dt>${a.label}</dt><dd>${guide_words(g, a.key)}")
-            if !a.why.is_empty() { out.push(" ${guide_words(g, a.why)}") }
-            out.push("</dd>")
-        }
-        out.push("</dl>")
-    }
-    out.push("</dialog>")
-    out
-}
-
-/// The body of a page with everything explained.
 priv fn guided(body: str) -> str {
-    let g = GuideWork { rows: web_guides(), scripted: body.contains("<script>") }
-    let out = guide_walk(mut g, body)
-    if out.contains(" id='help-link'") {
-        let help = guide_help(g)
-        out.push(guide_walk(mut g, help))
-    }
     // The tally script makes these links itself.
-    if out.contains(" id='lights'") { guide_use(mut g, "tally.follow") }
-    for key in g.used { out.push("<p id='${guide_id(key)}' hidden>${guide_words(g, key)}</p>") }
-    if g.scripted { out.push("<script>${GUIDE_SCRIPT}</script>") }
-    out
+    freemix.catalog.page_guided(body, web_guides(), if body.contains(" id='lights'") { "tally.follow" } else { "" })
 }
 
 /// A control that is off. It takes the keyboard, so that everyone can reach
@@ -203,8 +24,7 @@ priv fn off_button(key: str, label: str, why: str, named: str = "") -> str {
 
 /// A reason that everyone sees, for controls that a role does not get.
 priv fn off_note(why: str) -> str {
-    let g = GuideWork { rows: web_guides(), scripted: false }
-    "<p class='note'>${guide_words(g, "why.${why}")}</p>"
+    "<p class='note'>${freemix.catalog.page_guide_words(web_guides(), "why.${why}")}</p>"
 }
 
 /// The switcher for a role that may only look.
@@ -217,66 +37,6 @@ priv fn switcher_off(es: bool) -> str {
     out.push("</section>")
     out
 }
-
-priv fn guide_style() -> str {
-    let css = ".help{color:#f2f6ff;background:#151f2e;border:1px solid #85dfff;border-radius:.9rem;padding:1rem;margin:auto;width:min(42rem,92vw);max-height:88vh;overflow:auto}"
-    css.push(".help:target{display:block;position:fixed;inset:0;z-index:20}.help::backdrop{background:#05070bd9}.help dt{font-weight:650;color:white}.help ul{list-style:none;padding:0}")
-    css.push("kbd{display:inline-block;min-width:2rem;text-align:center;padding:.1rem .5rem;border:1px solid #8299b9;border-radius:.35rem;background:#0a111d;color:white}")
-    css.push("[aria-disabled=true]{opacity:.6;cursor:not-allowed}[aria-pressed=false]{text-decoration:line-through}.confirm{border:2px solid #ffdf7e}")
-    css
-}
-
-/// Fixed text without words, named by its hash. Single keys press the control
-/// that has them as access key; the help is the page's own dialog.
-priv const GUIDE_SCRIPT: str = r##"(()=>{'use strict';
-const $=id=>document.getElementById(id),KEEP='freemix-keys';
-let sent=false;
-const off=()=>{try{return localStorage.getItem(KEEP)==='off';}catch(e){return false;}};
-const writes=n=>n instanceof Element&&(n.isContentEditable||!!n.closest('input,select,textarea'));
-function mark(){const b=$('help-keys');if(b){b.hidden=false;b.setAttribute('aria-pressed',String(!off()));}}
-function show(){
-  const h=$('help'),a=$('help-link');
-  if(!h||!a||h.open)return;
-  if(!a.getAttribute('href').startsWith('#'))return location.assign(a.href);
-  mark();h.showModal();
-}
-// The dialog does not say that it closed to its parents, so this listens on the way down.
-document.addEventListener('close',e=>{
-  if(e.target!==$('help'))return;
-  // The browser gives the focus back, unless nothing had it or that is gone.
-  if(document.activeElement===document.body&&$('help-link'))$('help-link').focus();
-},true);
-document.addEventListener('click',e=>{
-  const b=e.target instanceof Element?e.target.closest('#help-link,#help-close,#help-keys'):null;
-  if(!b||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;
-  if(b.id==='help-keys'){try{localStorage.setItem(KEEP,off()?'on':'off');}catch(x){}mark();}
-  else if(b.id==='help-close'){if($('help').open){e.preventDefault();$('help').close();}}
-  else if(b.getAttribute('href').startsWith('#')){e.preventDefault();b.focus();show();}
-});
-// First in line, so that the page's own keys obey the same rules.
-window.addEventListener('keydown',e=>{
-  if(e.key.length!==1||e.key===' '||e.ctrlKey||e.metaKey||e.altKey||e.isComposing)return;
-  const h=$('help');
-  if(writes(e.target)||(h&&h.open)||off()||(e.shiftKey&&e.key!=='?'))return e.stopPropagation();
-  if(e.key==='?'){e.preventDefault();e.stopPropagation();if(!e.repeat)show();return;}
-  if(e.repeat)return;
-  const k=e.key.toLowerCase();
-  for(const b of document.querySelectorAll('[accesskey]')){
-    if(b.getAttribute('accesskey')!==k||b.closest('[hidden]'))continue;
-    e.preventDefault();e.stopPropagation();
-    // One press is one command, also while the next page is on its way.
-    if(!sent){sent=true;setTimeout(()=>{sent=false;},1000);b.click();}
-    return;
-  }
-},true);
-window.addEventListener('pageshow',()=>{sent=false;});
-// Reached by the address, the help becomes the same dialog.
-// The browser moves the focus when it loads and when the address changes, so the dialog opens after both.
-if(location.hash==='#help'&&$('help-link'))window.addEventListener('load',()=>{
-  window.addEventListener('hashchange',()=>requestAnimationFrame(()=>{const a=$('help-link');a.setAttribute('href','#help');a.focus();show();}),{once:true});
-  location.replace('#help-link');
-});
-})()"##
 
 priv fn order_held(state: freemix.api.ApiStatusView, position: u64) -> bool {
     state.edit_locks.is_input_locked(freemix.protocol.WireInputId { value: state.inputs[position - 1].id })

@@ -131,7 +131,8 @@ pub struct SourceSpec {
     /// Wait for the sender on the URL's address instead of calling it.
     pub srt_listener: bool = false
     pub device_mode: Option<freemix.devices.VideoMode> = .None
-    /// Decoded frames held ahead (2..=MAX_BUFFER_FRAMES). For live inputs this bounds latency, but a URL
+    /// Decoded frames held ahead (2..=MAX_BUFFER_FRAMES), fewer where they would take more than 64 MiB: a
+    /// 2160p30 source holds four. For live inputs this bounds latency, but a URL
     /// whose media keeps coming in bursts holds up to two seconds for as long as it does.
     pub buffer_frames: u64 = 6
     pub stall_ms: u64 = 10_000
@@ -201,6 +202,8 @@ pub struct SourceStatus {
     pub duration_ms: Option<u64>
     pub growth: Option<GrowthStatus>
     pub buffered_frames: u64
+    /// Memory held for pictures, waiting or free for the next one.
+    pub picture_bytes: u64 = 0
     pub buffered_samples: u64
     /// Ticks discarded because a live source was read too slowly.
     pub dropped: u64
@@ -212,6 +215,10 @@ pub struct SourceStatus {
     pub message_bytes: u64
     /// The current clip's own audio channel count, once known. Always None for live inputs.
     pub channels: Option<u64> = .None
+    /// Sample frames between a sound device and this process, as measured by freemix-desktop.
+    pub device_latency: Option<u64> = .None
+    /// realtime, realtime_kit, high or normal: how the thread that serves the device runs, where that is known.
+    pub device_priority: Option<SoundPriority> = .None
     /// See `tls_unchecked`. The operator should know.
     pub tls_unchecked: bool = false
     /// Probed, unchanged and ready to start. See `SourceSpec.parked`.
@@ -258,4 +265,16 @@ pub service Sources {
     fn reserve_stinger_bytes(bytes: u64) fails { SourceError }
     fn list() -> Vec<u64>
     fn close(id: u64) fails { SourceError }
+}
+
+/// How the thread that serves a sound device is scheduled.
+@derive(Copy, Eq, Show)
+pub enum SoundPriority { RealTime, RealTimeKit, High, Normal }
+
+pub fn sound_priority(word: str) -> Option<SoundPriority> {
+    match word { "realtime" => .Some(.RealTime), "realtime_kit" => .Some(.RealTimeKit), "high" => .Some(.High), "normal" => .Some(.Normal), _ => .None }
+}
+
+pub fn SoundPriority.word(p: SoundPriority) -> str {
+    match p { .RealTime => "realtime", .RealTimeKit => "realtime_kit", .High => "high", .Normal => "normal" }
 }

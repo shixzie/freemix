@@ -78,7 +78,7 @@ priv fn guide_short(english: str) -> str {
         "Play media" => "Reproducir", "Pause media" => "Pausar clip", "Restart media" => "Reiniciar clip", "Seek media" => "Buscar en clip", "Run script" => "Ejecutar guion",
         "Position" => "Posición", "Appearance" => "Aspecto", "Crop and Mask" => "Recorte y máscara", "Garbage Matte" => "Máscara manual", "Effects" => "Efectos",
         "Add Layer" => "Añadir capa", "Snapping" => "Ajuste a guías",
-        "Inputs" => "Entradas", "Buses" => "Buses", "Aux masters" => "Másteres aux", "Level and pan" => "Nivel y panorama", "Aux sends" => "Envíos aux", "Processing" => "Procesado",
+        "Inputs" => "Entradas", "Groups" => "Grupos", "Buses" => "Buses", "Aux masters" => "Másteres aux", "Level and pan" => "Nivel y panorama", "Aux sends" => "Envíos aux", "Processing" => "Procesado",
         "All titles" => "Todos", "On air" => "Al aire", "Off air" => "Fuera del aire", "Unsaved" => "Sin guardar",
         _ => guide_media_short(english),
     }

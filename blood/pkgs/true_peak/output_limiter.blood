@@ -1,0 +1,158 @@
+namespace freemix.true_peak
+
+// The true-peak limiter of an output.
+//
+// It finds the peaks on the oversampled signal, with the interpolator of the
+// meter. The gain is one for all limited channels, so the image does not
+// move. For each sample it is the smallest that a peak from two samples
+// before to 49 after it asks for, or one in the 10 ms before (without that
+// hold, a bass note would turn the gain up and down with its own wave). It
+// comes back over 200 ms, and a window of 48 samples smooths every step.
+//
+// The sound leaves OUTPUT_LIMITER_DELAY samples late. The caller drops as
+// many at the start and asks `tail` for them at the end, and so stays with
+// its pictures. While nothing is over the ceiling the samples are the same
+// bit for bit.
+
+/// 73 samples, 1.52 ms at 48 kHz: half of the interpolator, then the window and the guard.
+pub const OUTPUT_LIMITER_DELAY: u64 = 73
+priv const LIMITER_WINDOW: u64 = 48
+priv const LIMITER_GUARD: u64 = 2
+/// It aims this far under the ceiling, for what the interpolator still misses.
+priv const LIMITER_MARGIN_DB: f64 = 0.1
+priv const LIMITER_HOLD: u64 = 480
+/// Peaks that one gain looks at.
+priv const LIMITER_REACH: u64 = LIMITER_WINDOW + 2 * LIMITER_GUARD + LIMITER_HOLD
+/// exp(-1 / (0.2 s * 48 kHz)).
+priv const LIMITER_RELEASE: f64 = 0.999_895_838_758_7
+
+pub struct OutputLimiter {
+    ceiling: f64
+    channels: u64
+    /// Channels from the front that are limited; the others are only delayed.
+    limited: u64
+    taps: [f64; 384]
+    window: [f64; 48]
+    /// For each limited channel twice 48 values, so that the newest are in one piece.
+    history: Vec<f32>
+    at: u64 = 0
+    /// The samples that have not left yet.
+    held: Vec<f32>
+    held_at: u64 = 0
+    /// Wanted gains that can still be the smallest, rising, with their time.
+    low: Vec<f64>
+    low_time: Vec<u64>
+    low_from: u64 = 0
+    low_count: u64 = 0
+    time: u64 = 0
+    gain: f64 = 1.0
+    /// The gains before smoothing, twice, so that 48 are in one piece.
+    steps: [f64; 96]
+    steps_at: u64 = 0
+    /// Samples since the last gain below one.
+    calm: u64 = LIMITER_WINDOW
+    least: f64 = 1.0
+}
+
+/// `limited` of the `channels` in each frame, from the front, are held under the ceiling.
+pub fn OutputLimiter.new(ceiling_dbtp: f64, channels: u64 = 2, limited: u64 = 2) -> OutputLimiter {
+    let window: [f64; 48] = [0.0f64; 48]
+    let sum: f64 = 0.0
+    for i in 0..LIMITER_WINDOW {
+        window[i] = 1.0 - std.f64.cos(2.0 * std.f64.PI * (i.to_f64() + 0.5) / LIMITER_WINDOW.to_f64())
+        sum += window[i]
+    }
+    for i in 0..LIMITER_WINDOW { window[i] = window[i] / sum }
+    let kept = std.num.min<u64>(limited, channels)
+    OutputLimiter {
+        ceiling: std.f64.pow(10.0, (ceiling_dbtp - LIMITER_MARGIN_DB) / 20.0), channels, limited: kept,
+        taps: true_peak_taps(), window, history: Vec.filled(kept * 2 * TRUE_PEAK_TAPS, 0.0f32),
+        held: Vec.filled(OUTPUT_LIMITER_DELAY * channels, 0.0f32),
+        low: Vec.filled(LIMITER_REACH + 1, 1.0f64), low_time: Vec.filled(LIMITER_REACH + 1, 0u64),
+        steps: [1.0f64; 96],
+    }
+}
+
+/// The smallest wanted gain of the last LIMITER_REACH ones.
+@budget(max_heap_allocs: 0)
+priv fn limiter_low(mut l: OutputLimiter, wanted: f64) -> f64 {
+    let room = LIMITER_REACH + 1
+    while l.low_count > 0 && l.low[(l.low_from + l.low_count - 1) % room] >= wanted { l.low_count -= 1 }
+    let end = (l.low_from + l.low_count) % room
+    l.low[end] = wanted
+    l.low_time[end] = l.time
+    l.low_count += 1
+    if l.low_time[l.low_from] + LIMITER_REACH <= l.time {
+        l.low_from = (l.low_from + 1) % room
+        l.low_count -= 1
+    }
+    l.time += 1
+    l.low[l.low_from]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn limiter_smooth(window: [f64], steps: [f64], from: u64) -> f64 {
+    let sum = std.simd.f64x4.splat(0.0)
+    for k in 0..12u64 { sum = sum + std.simd.f64x4.load_slice(window, k * 4) * std.simd.f64x4.load_slice(steps, from + k * 4) }
+    let four = sum.to_array()
+    four[0] + four[1] + four[2] + four[3]
+}
+
+/// Scalar reference for [[limiter_smooth]], in the same order.
+priv fn limiter_smooth_scalar(window: [f64], steps: [f64], from: u64) -> f64 {
+    let four: [f64; 4] = [0.0f64; 4]
+    for k in 0..LIMITER_WINDOW { four[k % 4] = four[k % 4] + window[k] * steps[from + k] }
+    four[0] + four[1] + four[2] + four[3]
+}
+
+/// Interleaved frames in, as many out, OUTPUT_LIMITER_DELAY later. What is no number counts as silence.
+pub fn OutputLimiter.process(mut l: OutputLimiter, block: [f32], mut out: Vec<f32>) {
+    out.clear()
+    out.reserve(block.len())
+    let frames = block.len() / l.channels
+    for f in 0..frames {
+        let peak: f64 = 0.0
+        for c in 0..l.limited {
+            let raw = block[f * l.channels + c]
+            let x: f32 = if std.f32.is_finite(raw) { raw } else { 0.0f32 }
+            let base = c * 2 * TRUE_PEAK_TAPS
+            l.history[base + l.at] = x
+            l.history[base + l.at + TRUE_PEAK_TAPS] = x
+            let p = true_peak_simd(l.taps, l.history, base + l.at + TRUE_PEAK_TAPS)
+            if p > peak { peak = p }
+        }
+        l.at = (l.at + 1) % TRUE_PEAK_TAPS
+        let low = limiter_low(mut l, if peak > l.ceiling { l.ceiling / peak } else { 1.0 })
+        l.gain = if low <= l.gain { low } else { low - (low - l.gain) * LIMITER_RELEASE }
+        if low == 1.0 && l.gain > 0.999_99 { l.gain = 1.0 }
+        l.steps[l.steps_at] = l.gain
+        l.steps[l.steps_at + LIMITER_WINDOW] = l.gain
+        l.steps_at = (l.steps_at + 1) % LIMITER_WINDOW
+        l.calm = if l.gain < 1.0 { 0 } else { l.calm + 1 }
+        let gain: f64 = if l.calm >= LIMITER_WINDOW { 1.0 } else { limiter_smooth(l.window, l.steps, l.steps_at) }
+        if gain < l.least { l.least = gain }
+        let old = l.held_at * l.channels
+        for c in 0..l.channels {
+            let raw = block[f * l.channels + c]
+            let was = l.held[old + c]
+            out.push(if c < l.limited && gain != 1.0 { (was.to_f64() * gain).to_f32() } else { was })
+            l.held[old + c] = if c >= l.limited || std.f32.is_finite(raw) { raw } else { 0.0f32 }
+        }
+        l.held_at = (l.held_at + 1) % OUTPUT_LIMITER_DELAY
+    }
+}
+
+/// The OUTPUT_LIMITER_DELAY frames that are still held, as if silence followed. The limiter can go on after it.
+pub fn OutputLimiter.tail(l: OutputLimiter) -> Vec<f32> {
+    let end = l.clone()
+    let out: Vec<f32> = []
+    end.process(Vec.filled(OUTPUT_LIMITER_DELAY * l.channels, 0.0f32), mut out)
+    out
+}
+
+/// The deepest reduction since the last call, in dB: 0 or less.
+pub fn OutputLimiter.take_reduction_db(mut l: OutputLimiter) -> f64 {
+    let db = 20.0 * std.f64.log10(l.least)
+    l.least = 1.0
+    db
+}

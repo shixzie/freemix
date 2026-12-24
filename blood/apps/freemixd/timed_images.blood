@@ -28,6 +28,8 @@ pub struct TimedImages {
     last_frame: Option<u64> = .None
     /// Slices of Stinger clips that came back, for `service_sting_images`.
     clip_replies: Vec<TimedImageReply> = []
+    /// Small pictures of pages, for presenters.
+    thumbs: PageThumbs = PageThumbs {}
 }
 
 priv fn is_timed_image(kind: freemix.model.InputKind) -> bool {
@@ -186,6 +188,9 @@ priv fn next_timed_job(mut timed: TimedImages) -> Option<freemix.live_source.Ima
             }
         }
     }
+    // Presenters' pictures wait for everything on air, one at a time for the whole show.
+    if timed.inputs.any({ item => item.reel.making_large() }) { return .None }
+    for item in mut timed.inputs { if item.reel.plan_large() is .Some(job) { return .Some(move job) } }
     .None
 }
 

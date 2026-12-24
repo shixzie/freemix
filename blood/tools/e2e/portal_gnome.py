@@ -55,10 +55,14 @@ if what == "ready":
         except GLib.Error:
             return False
     until("shell", started)
+    # A new session begins in the overview of all windows. Leave it, like an operator who starts to work.
+    call("org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell", "Eval", GLib.Variant("(s)", ("Main.overview.hide()",)))
 elif what == "quiet":
     end = time.time() + float(sys.argv[3])
     while time.time() < end:
-        if dialog(): sys.exit("a dialog opened")
+        try:
+            if dialog(): sys.exit("a dialog opened")
+        except GLib.Error: pass  # the shell restarts
         time.sleep(0.1)
 elif what == "park":
     p = Pointer(); p.move(int(sys.argv[3]), int(sys.argv[4])); print("parked", flush=True); time.sleep(600)

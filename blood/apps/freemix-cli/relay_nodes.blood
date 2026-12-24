@@ -148,9 +148,13 @@ priv fn agent_relay_plan(path: str, args: std.json.Value, id: str) -> AgentPlan 
 }
 
 @derive(std.Json)
+priv struct AgentRelayNode { node: str, code: str, camera: bool, screen: bool, application_audio: bool, paired_at_ms: u64, online: bool, name: str, offers: u32 }
+
+/// What a node may send has the names that relay.approve takes.
+@derive(std.Json)
 priv struct AgentRelayNodes {
     studio_code: str
-    nodes: Vec<freemix.protocol.RelayDeskNode>
+    nodes: Vec<AgentRelayNode>
     waiting: Vec<freemix.protocol.RelayDeskKnock>
     revoked: Vec<str>
 }
@@ -162,6 +166,7 @@ priv fn agent_relay_reply(id: str, server: freemix.protocol.ServerIdentity, msg:
     if page.request_id != id { return .None }
     if page.server != server { fail agent_foreign() }
     .Some(AgentReply { revision: 0, data: agent_value(AgentRelayNodes {
-        studio_code: page.code.clone(), nodes: page.nodes.clone(), waiting: page.waiting.clone(), revoked: page.revoked.clone(),
+        studio_code: page.code.clone(), nodes: page.nodes.map { n => AgentRelayNode { node: n.node.clone(), code: n.code.clone(), camera: n.sources.contains(.Camera),
+            screen: n.sources.contains(.Screen), application_audio: n.sources.contains(.ApplicationAudio), paired_at_ms: n.paired_at_ms, online: n.online, name: n.name.clone(), offers: n.offers } }, waiting: page.waiting.clone(), revoked: page.revoked.clone(),
     })? })
 }

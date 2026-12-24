@@ -1,0 +1,207 @@
+namespace freemix.persistence
+
+// Between two appends nobody but the holder of the writer lock changes the
+// journal, so its end need not be read again for each command. This is what the
+// writer remembers of it. Any error, and any sign that the file is not the one
+// it left, throws the memory away: the next append reads the journal in full.
+
+priv struct JournalTail {
+    root: str
+    /// The journal as the last write left it.
+    file: std.sys.Stat
+    head_sequence: u64
+    head_revision: u64
+    records: u64
+    unapplied_bytes: u64
+    /// Newest last, as `scan_journal` has them.
+    receipts: Vec<PersistedReceipt>
+    keys: Map<str, bool>
+}
+
+/// The canonical text of the project after the last record, and its digest.
+/// Every record names both, so without this each edit would encode the
+/// project before it a second time.
+priv struct LastProject { project: freemix.model.Project, text: str, digest: str }
+
+priv struct WriterMemory { tail: Option<JournalTail> = .None, last: Option<LastProject> = .None }
+
+priv fn writer_memory() -> std.sync.Mutex<WriterMemory> { std.sync.Mutex.new(WriterMemory {}) }
+
+priv fn receipt_keys(receipts: [PersistedReceipt]) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for r in receipts { out.insert(r.idempotency_key.clone(), true) }
+    out
+}
+
+/// None when there is no journal yet, or one that has to be healed first.
+priv fn tail_of(root: str, scan: JournalScan) -> Option<JournalTail> needs { std.sys.Fs } {
+    if scan.total_bytes == 0 || scan.truncated_tail_bytes > 0 || scan.skipped_uncommitted_records > 0 { return .None }
+    let .Ok(file) = (try std.sys.Fs.lstat(journal_path(root))) else { return .None }
+    if file.kind != .File || file.len != scan.total_bytes { return .None }
+    .Some(JournalTail { root: root.clone(), file, head_sequence: scan.head_sequence, head_revision: scan.head_revision,
+        records: scan.records.len(), unapplied_bytes: scan.unapplied_bytes, receipts: scan.receipts.clone(),
+        keys: receipt_keys(scan.receipts.view_of()) })
+}
+
+priv fn JournalTail.holds(t: JournalTail, root: str) -> bool needs { std.sys.Fs } {
+    t.root == root && (try std.sys.Fs.lstat(journal_path(root))) is .Ok(now) && now == t.file
+}
+
+/// Leaves no tail behind: whoever writes puts the new one back when it is done.
+priv fn take_tail(mut memory: WriterMemory, root: str) -> Option<JournalTail> needs { std.sys.Fs } {
+    let .Some(tail) = memory.tail.take() else { return .None }
+    if tail.holds(root) { .Some(move tail) } else { .None }
+}
+
+priv fn JournalTail.keep_receipt(mut t: JournalTail, receipt: PersistedReceipt) {
+    t.keys.insert(receipt.idempotency_key.clone(), true)
+    t.receipts.push(receipt.clone())
+    while t.receipts.len() > MAX_RETAINED_RECEIPTS {
+        let _ = t.keys.remove(t.receipts[0].idempotency_key)
+        t.receipts.drop_front(1)
+    }
+}
+
+/// `append_scanned_record` with the memory in place of a scan: the same
+/// checks in the same order.
+priv fn append_to_tail(mut t: JournalTail, mutation: JournalMutation) needs { std.sys.Fs } fails { PersistenceError } {
+    validate_mutation(mutation)?
+    let expected = t.head_sequence + 1
+    if mutation.sequence != expected {
+        fail PersistenceError.JournalSequenceGap { expected, found: mutation.sequence }
+    }
+    if mutation.base_revision != t.head_revision {
+        fail PersistenceError.JournalRevisionGap {
+            sequence: mutation.sequence, expected_base: t.head_revision, base: mutation.base_revision, revision: mutation.revision,
+        }
+    }
+    if mutation.receipt is .Some(receipt) && t.keys.contains(receipt.idempotency_key) {
+        fail PersistenceError.InvalidRecord { detail: "idempotency key is already persisted" }
+    }
+    if t.records + 1 > MAX_UNAPPLIED_JOURNAL_BATCHES {
+        fail PersistenceError.UnappliedLimit { count: t.records + 1, bytes: t.unapplied_bytes }
+    }
+    let line = std.bytes.of_str(encode_journal_entry(JournalEntry.Mutation(mutation.clone()))?)
+    let added = line.len()
+    if t.unapplied_bytes + added > MAX_UNAPPLIED_JOURNAL_BYTES {
+        fail PersistenceError.UnappliedLimit { count: t.records + 1, bytes: t.unapplied_bytes + added }
+    }
+    let path = journal_path(t.root)
+    append_bytes_durable(path, line)?
+    let file = std.sys.Fs.lstat(path) catch { e => fail fs_io_error(path, e) }
+    if file.len != t.file.len + added { fail PersistenceError.Io { path, detail: "the journal changed during a write" } }
+    t.file = file
+    t.head_sequence = mutation.sequence
+    t.head_revision = mutation.revision
+    t.records += 1
+    t.unapplied_bytes += added
+    if mutation.receipt is .Some(receipt) { t.keep_receipt(receipt) }
+}
+
+/// Where the next record goes. The first record of a journal, and one that
+/// follows a torn tail, are written from a full scan.
+priv enum JournalPlace { Tail(JournalTail), Scan(JournalScan) }
+
+priv fn next_place(mut memory: WriterMemory, root: str) -> JournalPlace needs { std.sys.Fs } fails { PersistenceError } {
+    if take_tail(mut memory, root) is .Some(tail) { return .Tail(tail.clone()) }
+    let scan = scan_journal(root)?
+    if tail_of(root, scan) is .Some(tail) { .Tail(tail.clone()) } else { .Scan(move scan) }
+}
+
+priv fn JournalPlace.sequence(place: JournalPlace) -> u64 {
+    match place { .Tail(t) => t.head_sequence, .Scan(s) => s.head_sequence }
+}
+
+priv fn write_place(mut memory: WriterMemory, root: str, move place: JournalPlace, mutation: JournalMutation)
+    needs { std.sys.Fs } fails { PersistenceError } {
+    match move place {
+        .Tail(tail) => {
+            append_to_tail(mut tail, mutation)?
+            memory.tail = .Some(move tail)
+        },
+        .Scan(scan) => append_scanned_record(root, mutation, scan)?,
+    }
+}
+
+/// The canonical text and digest of `project`, which is most often the one
+/// that the last record left.
+priv fn text_before(mut memory: WriterMemory, project: freemix.model.Project) -> (str, str) fails { PersistenceError } {
+    if memory.last.take() is .Some(last) && last.project == project { return (last.text.clone(), last.digest.clone()) }
+    let text = encode_project_document(project)?
+    let digest = sha256_text(text)
+    (move text, move digest)
+}
+
+/// `append_project` for the writer that keeps a memory.
+priv fn append_project_next(mut memory: WriterMemory, root: str, base_revision: u64, key: str, command_id: str, payload: str,
+    target_frame: u64, previous: freemix.model.Project, next: freemix.model.Project, outputs: Vec<str>)
+    -> JournalMutation needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    let (a, before) = text_before(mut memory, previous)?
+    let b = encode_project_document(next)?
+    let after = sha256_text(b)
+    let change = text_delta(a, before, b, after)?
+    let place = next_place(mut memory, root)?
+    let head = place.sequence()
+    if head == 0 && !path_exists(manifest_path(root))? { save_project_bundle(root, previous)? }
+    if head == 0xffffffffffffffffu64 || base_revision == 0xffffffffffffffffu64 {
+        fail PersistenceError.InvalidRecord { detail: "journal sequence or revision exhausted" }
+    }
+    let mutation = accepted_mutation(head + 1, base_revision, key, command_id, payload, target_frame)
+    mutation.project_delta = .Some(change)
+    if !outputs.is_empty() && mutation.receipt.take() is .Some(receipt) {
+        receipt.outputs = outputs.clone()
+        mutation.receipt = .Some(move receipt)
+    }
+    write_place(mut memory, root, move place, mutation)?
+    memory.last = .Some(LastProject { project: next.clone(), text: move b, digest: move after })
+    mutation
+}
+
+/// A record without a project edit, whatever sequence it was made with: what
+/// happened to an action, or a refusal.
+priv fn append_outcome_next(mut memory: WriterMemory, root: str, record: JournalMutation)
+    -> JournalMutation needs { std.sys.Fs } fails { PersistenceError } {
+    let place = next_place(mut memory, root)?
+    let head = place.sequence()
+    if head == 0xffffffffffffffffu64 { fail PersistenceError.InvalidRecord { detail: "journal sequence exhausted" } }
+    let mutation = JournalMutation { sequence: head + 1, ..record.clone() }
+    require_bundle_root(root)?
+    write_place(mut memory, root, move place, mutation)?
+    mutation
+}
+
+/// `checkpoint_and_compact`. A save through the last record keeps nothing of
+/// the old journal but its receipts, which the memory has.
+priv fn checkpoint_next(mut memory: WriterMemory, root: str, project: freemix.model.Project, through: u64)
+    -> CompactionReport needs { std.sys.Fs } fails { PersistenceError } {
+    let .Some(tail) = take_tail(mut memory, root) else { return checkpoint_and_compact(root, project, through)? }
+    if through != tail.head_sequence { return checkpoint_and_compact(root, project, through)? }
+    require_bundle_root(root)?
+    validate_persistable_project(project)?
+    let bytes = encode_journal_bytes(through, tail.head_revision, tail.receipts.view_of(), [])?
+    let size = bytes.len()
+    let path = journal_path(root)
+    save_project_at(root, project, through, .Some(tail.head_revision))?
+    publish_private(path, bytes)?
+    let report = CompactionReport { applied_through_sequence: through, revision: tail.head_revision, removed_records: tail.records,
+        retained_records: 0, receipt_count: tail.receipts.len() }
+    if (try std.sys.Fs.lstat(path)) is .Ok(file) && file.kind == .File && file.len == size {
+        tail.file = file
+        tail.records = 0
+        tail.unapplied_bytes = 0
+        memory.tail = .Some(move tail)
+    }
+    report
+}
+
+/// Reads the bundle, and keeps what the first command after it needs.
+priv fn recover_next(mut memory: WriterMemory, root: str) -> RecoveredState needs { std.sys.Fs } fails { PersistenceError } {
+    memory = WriterMemory {}
+    let state = recover_bundle(root)?
+    if (try scan_journal(root)) is .Ok(scan) { memory.tail = tail_of(root, scan) }
+    if (try encode_project_document(state.project)) is .Ok(text) {
+        memory.last = .Some(LastProject { project: state.project.clone(), digest: sha256_text(text), text: text.clone() })
+    }
+    state
+}

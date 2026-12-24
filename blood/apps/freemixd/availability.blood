@@ -36,8 +36,8 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
     let show = freemix.engine.authority_show_view(core.engine)
     let status = media.with { live => describe_media(live) }
     let freezes = read_freezes(core, media)
-    // Without native media there are no sources to lose, only freezes.
-    if !status.native && freezes.is_empty() { return .None }
+    // Without native media there are no sources to lose, only freezes and titles whose file nobody reads.
+    if !status.native && freezes.is_empty() && status.inputs.is_empty() { return .None }
     let issues: Vec<freemix.protocol.InputIssue> = []
     for row in show.inputs {
         if row.lifecycle.closed { continue }

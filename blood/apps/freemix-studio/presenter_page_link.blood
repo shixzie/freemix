@@ -26,7 +26,7 @@ priv struct PresenterAnswer { token: u64, outcome: PresenterOutcome }
 priv struct PresenterFrame { data: PresenterData, answers: Vec<PresenterAnswer> = [] }
 
 @derive(Copy, Eq, Show)
-priv enum PresenterAskKind { Search, Slide, Now, After }
+priv enum PresenterAskKind { Search, Slide, Now, After, Part }
 
 priv struct PresenterAsk { id: str, kind: PresenterAskKind, input: u64, page: u32 = 0, at_ms: u64 }
 
@@ -59,6 +59,11 @@ priv struct PresenterLink {
     /// When each picture was last asked for.
     now_at: Option<u64> = .None
     after_at: Option<u64> = .None
+    /// The larger picture on its way, and when its next part may be asked for.
+    join: Option<PresenterJoin> = .None
+    part_at: u64 = 0
+    /// Small pictures since the page turned or a larger one came.
+    small: u64 = 0
     ask: Option<PresenterAsk> = .None
     poll_at: u64 = 0
     search_at: u64 = 0
@@ -87,6 +92,8 @@ priv fn presenter_link_forget(mut s: PresenterLink) {
     s.after = .None
     s.now_at = .None
     s.after_at = .None
+    s.join = .None
+    s.small = 0
     s.ask = .None
     s.poll_at = 0
     s.changed = true
@@ -184,6 +191,10 @@ priv fn presenter_link_wonder(mut s: PresenterLink, now_ms: u64) needs { freemix
     s.ask = .None
     if s.input != 0 && now_ms >= s.poll_at { return presenter_link_ask(mut s, .Slide, s.input, 0, now_ms) }
     if s.slide is .Some(slide) {
+        if s.join is .Some(join) {
+            if now_ms < s.part_at { return }
+            return presenter_link_ask(mut s, .Part, s.input, join.page, now_ms)
+        }
         if presenter_link_due(s.now_at, now_ms) {
             s.now_at = .Some(now_ms)
             return presenter_link_ask(mut s, .Now, s.input, slide.current, now_ms)
@@ -201,10 +212,15 @@ priv fn presenter_link_wonder(mut s: PresenterLink, now_ms: u64) needs { freemix
 priv fn presenter_link_ask(mut s: PresenterLink, kind: PresenterAskKind, input: u64, page: u32, now_ms: u64) needs { freemix.client.ClientTransport } {
     s.serial += 1
     let id = "${s.nonce}-presenter-read-${s.serial}"
-    let picture = kind == .Now || kind == .After
+    let picture: Option<u16> = match kind {
+        .Now | .After => .Some(0)
+        .Part => if s.join is .Some(join) { .Some(join.picture.next()) } else { return }
+        _ => .None
+    }
+    if picture.is_some() { s.part_at = now_ms.saturating_add(PRESENTER_PART_MS) }
     if kind == .Slide { s.poll_at = now_ms.saturating_add(PRESENTER_POLL_MS) }
     let line = freemix.protocol.encode_client_line(.PagedPageRequest(freemix.protocol.PagedPageRequest {
-        request_id: id.clone(), input: deck_wire(input), page, thumbnail: picture, slide: if picture { .None } else { .Some(.Current) }
+        request_id: id.clone(), input: deck_wire(input), page, thumbnail: picture.is_some(), slide: if picture.is_some() { .None } else { .Some(.Current) }, picture
     })) catch { _ => return }
     s.ask = .Some(PresenterAsk { id, kind, input, page, at_ms: now_ms })
     if !presenter_link_write(s, line) { presenter_link_lost(mut s, now_ms) }
@@ -291,17 +307,27 @@ priv fn presenter_link_read(mut s: PresenterLink, kind: PresenterAskKind, input:
             s.after = .None
             s.now_at = .None
             s.after_at = .None
+            presenter_link_turned(mut s, old, slide)
         }
         s.slide = .Some(slide.clone())
         s.fault = freemix.ui.guide_text("", "")
         s.changed = true
         return
     }
-    if kind != .Now && kind != .After { return }
+    if kind != .Now && kind != .After && kind != .Part { return }
     if input != s.input { return }
     let .Some(slide) = s.slide else { return }
     // The page turned while the picture was on its way.
-    if page != (if kind == .Now { slide.current } else { slide.current + 1 }) { return }
+    if page != (if kind == .Now || (kind == .Part && page == slide.current) { slide.current } else { slide.current + 1 }) { return }
+    if content is .Part(part) {
+        if kind != .Part { s.small = 0 }
+        return presenter_link_part(mut s, page, kind != .Part, part, now_ms)
+    }
+    if kind == .Part {
+        // It is gone, so the picture changed.
+        s.join = .None
+        return presenter_link_again(mut s, page, true, now_ms)
+    }
     let shot = presenter_link_picture(page, content)
     shot.serial = s.serial
     let empty = shot.bitmap.is_empty()
@@ -314,6 +340,11 @@ priv fn presenter_link_read(mut s: PresenterLink, kind: PresenterAskKind, input:
         if !empty || s.after.is_none() { s.after = .Some(move shot) }
     }
     s.changed = true
+    // A larger one may be in the making. An older server has none.
+    if !empty && s.small < PRESENTER_SOON {
+        s.small += 1
+        presenter_link_again(mut s, page, true, now_ms)
+    }
 }
 
 /// Checks a picture before anything shows it.
@@ -343,8 +374,10 @@ priv fn presenter_link_refused(mut s: PresenterLink, id: str, code: str, now_ms:
         if kind == .Search { s.search.push(input) }
         s.poll_at = now_ms.saturating_add(1_000)
         s.search_at = s.poll_at
+        s.part_at = s.poll_at
         return
     }
+    if kind == .Part { s.join = .None }
     // It is a presentation whose pages are not there yet.
     if code == "unavailable" { presenter_link_found(mut s, input) }
     if kind == .Search {
@@ -419,7 +452,7 @@ priv fn presenter_link_job(mut s: PresenterLink, job: PresenterJob, now_ms: u64)
 }
 
 priv fn presenter_shot_copy(shot: Option<PresenterShot>) -> Option<PresenterShot> {
-    if shot is .Some(one) { .Some(PresenterShot { page: one.page, bitmap: one.bitmap.clone(), serial: one.serial }) } else { .None }
+    if shot is .Some(one) { .Some(PresenterShot { page: one.page, bitmap: one.bitmap.clone(), serial: one.serial, digest: one.digest.clone() }) } else { .None }
 }
 
 priv fn presenter_link_frame(s: PresenterLink) -> PresenterFrame {

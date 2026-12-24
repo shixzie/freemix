@@ -18,10 +18,27 @@ priv fn read_playlist(root: Root, rung: Option<str>) -> Option<str> needs { std.
     match (try bytes.to_str()) { .Ok(text) => .Some(text), .Err(_) => .None }
 }
 
+/// A low-latency playlist without its parts and what only they need.
+priv fn whole_segments(text: str) -> str {
+    let out = ""
+    let open = ""
+    for line in std.text.split(text, "\n") {
+        if line.is_empty() || line.starts_with("#EXT-X-PART") || line.starts_with("#EXT-X-PRELOAD-HINT:") || line.starts_with("#EXT-X-SERVER-CONTROL:") || line.starts_with("#EXT-X-MAP:") { continue }
+        open.push("${line}\n")
+        // A break before the segment that is being made belongs to nothing yet.
+        if !line.starts_with("#") || line == "#EXT-X-ENDLIST" {
+            out.push(open)
+            open = ""
+        }
+    }
+    out
+}
+
 pub fn playlist_health(directory: str, expected: Option<std.sys.FileId>) -> Option<PlaylistHealth> needs { std.sys.Fs } {
     let .Some(root) = approve(directory) else { return .None }
     if expected is .Some(_) && root.id != expected { return .None }
     let .Some(text) = read_playlist(root, .None) else { return .None }
+    if text.contains("\n#EXT-X-PART-INF:") { text = whole_segments(text) }
     if text.contains("#EXT-X-STREAM-INF:") {
         let .Ok(master) = (try freemix.network.HlsMasterPlaylist.parse_m3u8(text)) else { return .None }
         if master.variants.is_empty() { return .None }
@@ -37,7 +54,8 @@ pub fn playlist_health(directory: str, expected: Option<std.sys.FileId>) -> Opti
     let .Ok(list) = (try freemix.network.HlsPlaylistMetadata.parse_m3u8(text, id, 1)) else { return .None }
     if list.target_duration_ns > 3_600_000_000_000 { return .None }
     for segment in list.segments {
-        if media_type(segment.uri) != .Some("video/mp2t") { return .None }
+        let kind = media_type(segment.uri)
+        if kind != .Some("video/mp2t") && kind != .Some("video/iso.segment") { return .None }
     }
     .Some(PlaylistHealth {
         segments: list.segments.len().to_u32(),

@@ -46,7 +46,7 @@ class Daemon(rx.Daemon):
             for row in whole["project"]["inputs"]:
                 net = row["kind"].get("NetworkStream", {}).get("config") if isinstance(row["kind"], dict) else None
                 if row["id"]["value"] == RTMP:
-                    net.update(url=f"rtmp://127.0.0.1:1935/cam{RTMP}", transport="Auto")
+                    net.update(url=f"rtmp://127.0.0.1:{rx.RTMP_PORT}/cam{RTMP}", transport="Auto")
                 if row["id"]["value"] == PUSH:
                     net.update(url=f"rtmp://127.0.0.1:{self.push}/live", transport="Auto", mode="Listener", reconnect_attempts=1000)
             json.dump(whole, open(self.bundle + "/project.json", "w"))

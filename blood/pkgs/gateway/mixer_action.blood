@@ -42,6 +42,7 @@ priv fn mixer_action(base: Context, caller: freemix.ingress.CallerContext, token
     let ctx = Context { path: path.clone(), live: field(form, "live") == "1", focus: 0, done: false, ..base.clone() }
     if !caller.role.allows_audio() { return problem(403, es, path) }
     let .Some(sent) = mixer_form(form) else { return problem(400, es, path) }
+    if sent.op.starts_with("mixer-group-") { return mixer_group_action(ctx, caller, token, sent, form)? }
     let draft = MixerDraft { target: sent.target, gain: if sent.op == "mixer-set" { sent.gain.clone() } else { "" }, invalid: false, confirm: false }
     let .Some(wish) = mixer_wish(sent) else {
         if sent.op != "mixer-set" { return problem(400, es, path) }
@@ -90,6 +91,71 @@ priv fn mixer_action(base: Context, caller: freemix.ingress.CallerContext, token
     }
     mixer_again(ctx, caller, token, .Some(draft), 409,
         tr(es, "Nothing was changed: the show is changing too quickly. Try again.", "No se cambió nada: la producción está cambiando demasiado rápido. Inténtalo de nuevo."))?
+}
+
+/// What a form does to a strip group itself: an edit of the project.
+priv fn mixer_group_edit(sent: MixerForm, form: str) -> Option<freemix.protocol.MixerCommand> {
+    let named = std.text.trim(field(form, "group-name"))
+    let picked = std.num.parse_u64(field(form, "group")) ?? 0
+    if picked > freemix.protocol.MIXER_GROUPS.to_u64() { return .None }
+    let (group, change): (u8, freemix.protocol.MixerGroupChange) = match (sent.op, sent.target) {
+        ("mixer-group-create", .Desk) => (picked.to_u8(), .Create { name: named }),
+        ("mixer-group-name", .Group(g)) => (g, .Name { name: named }),
+        ("mixer-group-delete", .Group(g)) => (g, .Delete),
+        ("mixer-group-join", .Strip(id)) => (picked.to_u8(), .Strip { input: freemix.protocol.WireInputId { value: id }, member: true }),
+        ("mixer-group-leave", .Strip(id)) => (picked.to_u8(), .Strip { input: freemix.protocol.WireInputId { value: id }, member: false }),
+        _ => return .None,
+    }
+    if group == 0 { .None } else { .Some(.Group { group, change }) }
+}
+
+/// Someone who may mix and edit makes, names, fills and deletes the groups.
+priv fn mixer_group_action(ctx: Context, caller: freemix.ingress.CallerContext, token: str, sent: MixerForm, form: str) -> http.Response
+    needs { http.App, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random }
+    fails { freemix.api.ApiError } {
+    let es = ctx.es
+    if !caller.role.allows_edit() { return problem(403, es, ctx.path) }
+    let .Some(operation) = mixer_group_edit(sent, form) else { return problem(400, es, ctx.path) }
+    if (try operation.validate()).is_err() {
+        return mixer_again(ctx, caller, token, .None, 422, tr(es, "Nothing was sent. Give the group a name of 1 to 64 bytes.", "No se envió nada. Pon al grupo un nombre de 1 a 64 bytes."))?
+    }
+    if unconfirmed(form) { return confirm_group(ctx, form, sent.target) }
+    for _ in 0..MIXER_TRIES {
+        let (server, revision, seat) = match mixer_find(caller, sent.target, ctx.offset) {
+            .Found { server, revision, seat, .. } => (server, revision, seat),
+            .Missing { server } => {
+                if server != sent.server { return mixer_moved(ctx) }
+                return mixer_again(ctx, caller, token, .None, 409,
+                    tr(es, "Nothing was changed: this control is no longer on the mixer.", "No se cambió nada: este control ya no está en el mezclador."))?
+            }
+            .Down => return mixer_down(ctx),
+        }
+        if server != sent.server { return mixer_moved(ctx) }
+        let .Group { group, change } = operation else { return problem(400, es, ctx.path) }
+        let (done, moved) = match change {
+            .Strip { member, .. } => (seat.group == (if member { Option.Some(group) } else { Option<u8>.None }), seat.group is .Some(now) && now != group),
+            .Name { name } => (seat.name == name, seat.name != field(form, "was")),
+            .Delete => (false, seat.name != field(form, "was")),
+            _ => (false, false),
+        }
+        if done { return mixer_done(ctx, sent.target) }
+        if moved {
+            return mixer_again(ctx, caller, token, .None, 409,
+                tr(es, "Nothing was changed: someone else changed this group first. This is how it is now.", "No se cambió nada: otra persona cambió antes este grupo. Así está ahora."))?
+        }
+        match mixer_submit(caller, sent, operation, revision) {
+            .Ok(_) => return mixer_done(ctx, if change is .Delete { .Desk } else if change is .Create { .. } { .Group(group) } else { sent.target }),
+            .Err(error) => {
+                let status = http.status_of(error)
+                if status == 409 { continue }
+                if status == 401 || status == 403 { return problem(status, es, ctx.path) }
+                return mixer_again(ctx, caller, token, .None, status,
+                    tr(es, "Nothing was changed. The show is locked, or the groups are not what this page showed.", "No se cambió nada. La producción está bloqueada o los grupos no son los que mostraba esta página."))?
+            }
+        }
+    }
+    mixer_again(ctx, caller, token, .None, 409,
+        tr(es, "Nothing was changed. The show is locked, or the groups are not what this page showed.", "No se cambió nada. La producción está bloqueada o los grupos no son los que mostraba esta página."))?
 }
 
 priv fn mixer_done(ctx: Context, target: MixerTarget) -> http.Response {

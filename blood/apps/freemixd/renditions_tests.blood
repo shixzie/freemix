@@ -459,3 +459,11 @@ test "renditions live: a dead take's master playlist goes even if a restart come
         assert !std.sys.Fs.exists("/live/main/index.m3u8")? && std.sys.Fs.exists("/live/main-002/index.m3u8")?
     } }
 }
+
+test "hls continuity: low latency is an option of a stream that is allowed" {
+    let (rest, l) = take_rendition_options(["--low-latency-hls", "6", "--headless"])?
+    assert rest == ["--headless"] && l.low == [6]
+    for bad in ["6", "0", "", "x", "5=1"] { assert (try set_rendition_option(mut l, "--low-latency-hls", bad)).is_err() }
+    let e: Option<()> = try check_rendition_launch(l, .None, KeyFillLaunch {})
+    assert e is .None
+}

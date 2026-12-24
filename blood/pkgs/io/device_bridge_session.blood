@@ -148,6 +148,12 @@ pub fn BridgeHost.receive(mut h: BridgeHost, move r: BridgeRecord) -> BridgeHost
             if caps.key != h.key { fail BridgeFault.Refused(.Identity) }
             if caps.direction != h.direction { fail BridgeFault.Refused(.Direction) }
             if bridge_unsupported(caps, h.config) is .Some(why) { fail BridgeFault.Refused(why) }
+            if caps.show_ready && h.direction == .Capture && h.config.alpha == .Opaque {
+                let ready = h.config
+                ready.ready = true
+                // A picture too large for that comes as the device has it.
+                if (try bridge_check(ready)).is_ok() { h.config = ready }
+            }
             h.caps = .Some(move caps)
             bridge_put(mut h.outbox, h.session, .Open, bridge_encode_config(h.config)?)
             h.phase = .Opening

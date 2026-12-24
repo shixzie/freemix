@@ -80,9 +80,9 @@ test "install: the answer has an exit status, and JSON for programs" {
     let rows = [doctor_fine("place", "FreeMix"), DoctorRow { id: "port.80", state: .Warning, text: "port 80 is taken, by a running freemixd or by another program" }]
     let fine = doctor_answer(rows, false)
     assert fine.exit_code == 0 && fine.stdout.contains("WARNING  port 80")
-    let bad = doctor_answer([DoctorRow { id: "media.ffmpeg", state: .Failed, text: "x \"y\"", fix: "z" }], true)
+    let bad = doctor_answer([DoctorRow { id: "media.ffmpeg", state: .Failed, word: "lacks", text: "x \"y\"", fix: "z" }], true)
     assert bad.exit_code == 1
-    assert bad.stdout == "{\"ok\":false,\"release\":\"${freemix.install.RELEASE}\",\"failed\":1,\"warnings\":0,\"checks\":[{\"check\":\"media.ffmpeg\",\"state\":\"failed\",\"detail\":\"x \\\"y\\\"\",\"fix\":\"z\"}]}\n"
+    assert bad.stdout == "{\"ok\":false,\"release\":\"${freemix.install.RELEASE}\",\"failed\":1,\"warnings\":0,\"checks\":[{\"check\":\"media.ffmpeg\",\"state\":\"failed\",\"finding\":\"lacks\",\"detail\":\"x \\\"y\\\"\",\"fix\":\"z\"}]}\n"
 }
 
 test "install: Tab offers commands, then their words and options" {
@@ -119,7 +119,6 @@ test "install: every sentence of doctor has Spanish" {
             doctor_program("freemix-desktop", "/b/freemix-desktop", true, true, daemon, .Some("freemix-desktop ${freemix.install.RELEASE}\nx 2\n")),
         ].to_vec()
         provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
-            doctor_media(mut rows)
             doctor_data(false, mut rows)
             doctor_state(DoctorCli {}, mut rows)
             doctor_state(DoctorCli { state: .Some("/none") }, mut rows)
@@ -132,4 +131,146 @@ test "install: every sentence of doctor has Spanish" {
         }
         assert cli_translate("this FFmpeg lacks the encoder libopus, needed for guests over WebRTC", "es") == "a este FFmpeg le falta libopus (encoder), necesario para: invitados por WebRTC"
     }
+}
+
+/// Answers `program first-argument` from a table, as crippled stand-ins would. Others are not installed.
+priv layer StandIns(answers: Vec<(str, i64, str, str)>): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let asked = "${cmd.program} ${if cmd.args.is_empty() { "" } else { cmd.args[0].clone() }} ${if cmd.args.len() > 1 { cmd.args[1].clone() } else { "" }}"
+        for row in answers {
+            if asked.starts_with(row.0) { return std.sys.Output { status: .Code { code: row.1.to_u8() }, stdout: row.2.clone(), stderr: row.3.clone() } }
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/usr/bin/freemix-cli" }
+    fn pid() -> u32 { 7 }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig; fail std.os.Errno { code: std.os.ESRCH } }
+}
+
+/// Listings of an FFmpeg that has everything but `without`.
+priv fn fake_ffmpeg(version: str, without: Vec<str>, trial: i64) -> Vec<(str, i64, str, str)> {
+    let rows: Vec<(str, i64, str, str)> = [("ffmpeg -version", 0, "ffmpeg version ${version} Copyright", ""), ("ffprobe -version", 0, "ffprobe version ${version} Copyright", "")]
+    for kind in ["-encoders", "-decoders", "-muxers", "-demuxers", "-filters", "-protocols", "-devices"] {
+        let text = ""
+        for need in DOCTOR_CODECS { if need.0 == kind && !without.contains(need.1) { text.push(" V..... ${need.1} words of libx264 and libopus\n") } }
+        rows.push(("ffmpeg -hide_banner ${kind}", 0, text, ""))
+    }
+    rows.push(("ffmpeg -nostdin", trial, "packets", ""))
+    rows
+}
+
+priv fn found(rows: Vec<DoctorRow>, id: str) -> str {
+    for row in rows { if row.id == id { return row.word.clone() } }
+    "-"
+}
+
+test "install: a crippled FFmpeg is told by what it lacks, not only by its version" {
+    let whole: Vec<DoctorRow> = []
+    provide { StandIns(fake_ffmpeg("7.1.1-1", [], 0)) } { doctor_media(mut whole) }
+    assert whole.len() == 4 && whole.all { row => row.state == .Fine }
+    let rows: Vec<DoctorRow> = []
+    provide { StandIns(fake_ffmpeg("n4.4.2", ["libx264", "libopus"], 1)) } { doctor_media(mut rows) }
+    assert found(rows, "media.ffmpeg") == "old" && found(rows, "media.encoder.libx264") == "lacks" && found(rows, "media.encoder.libopus") == "lacks"
+    assert found(rows, "media.trial") == "silent" && found(rows, "media.codecs") == "-" && found(rows, "media.encoder.aac") == "-"
+    for row in rows { if row.id == "media.encoder.libopus" { assert row.state == .Warning } else { assert row.state == .Failed } }
+    let nightly: Vec<DoctorRow> = []
+    provide { StandIns(fake_ffmpeg("N-118000-gabc", [], 0)) } { doctor_media(mut nightly) }
+    assert nightly.all { row => row.state == .Fine }
+    let none: Vec<DoctorRow> = []
+    provide { StandIns([]) } { doctor_media(mut none) }
+    assert none.len() == 2 && none.all { row => row.word == "missing" && row.state == .Failed }
+}
+
+priv fn said(code: i64, out: str, err: str = "") -> DoctorSaid { DoctorSaid { there: true, code: .Some(code), out: out.clone(), err: err.clone() } }
+
+priv fn browser_word(v: DoctorSaid, p: DoctorSaid) -> str { doctor_browser("/usr/bin/chromium", v, p).word }
+
+test "install: Chromium counts only when a page comes out of its sandbox" {
+    let good = said(0, "Chromium 143.0.7499.109 built on Debian\n")
+    let page = said(0, "<html><p>${DOCTOR_PAGE}</p></html>")
+    assert browser_word(good, page) == "ok"
+    assert browser_word(good, said(1, "", "FATAL: No usable sandbox! Update your kernel")) == "blocked"
+    assert browser_word(good, said(1, "", "Running as root without --no-sandbox is not supported")) == "blocked"
+    assert browser_word(good, said(0, "<html></html>")) == "silent"
+    assert browser_word(said(0, "Chromium 90.0.4430.212\n"), page) == "old"
+    assert browser_word(said(10, "", "Command requires the chromium snap to be installed."), page) == "silent"
+}
+
+test "install: PipeWire, portals and fonts are told apart by stable words" {
+    assert doctor_pipewire(said(0, "{}\n{}\n")).word == "ok" && doctor_pipewire(said(3, "")).word == "unreachable" && doctor_pipewire(said(8, "")).word == "silent"
+    let some = doctor_portals(said(0, "org.freedesktop.portal.ScreenCast 5\norg.freedesktop.portal.GlobalShortcuts 0\n"))
+    assert found(some, "desktop.portal.screens") == "ok" && found(some, "desktop.portal.keys") == "lacks"
+    assert found(doctor_portals(said(3, "")), "desktop.portal") == "unreachable"
+    let fonts: Vec<DoctorRow> = []
+    let answers: Vec<(str, i64, str, str)> = []
+    for script in DOCTOR_SCRIPTS { answers.push(("fc-list :lang=${script.0}", 0, if script.0 == "ar" { "" } else { "Noto Sans\n" }, "")) }
+    provide { StandIns(answers) } { doctor_fonts(mut fonts) }
+    assert !std.os.linux() || (fonts.len() == 1 && fonts[0].id == "fonts.ar" && fonts[0].word == "lacks")
+}
+
+priv fn running_row(path: Option<str>, answer: Option<str>) -> DoctorRow {
+    doctor_running("/usr/bin", [DoctorDaemon { process: "42", path: path.clone(), answer: answer.clone() }])[0].clone()
+}
+
+test "install: a running daemon from before the upgrade is told, and why the show goes on" {
+    let mine = "freemixd ${freemix.install.RELEASE}\nprotocol 1\n"
+    assert running_row(.Some("/usr/bin/freemixd"), .Some(mine.clone())).state == .Fine
+    let old = running_row(.Some("/usr/bin/freemixd (deleted)"), .Some("freemixd 0.0.9\n"))
+    assert old.word == "stale" && old.state == .Warning && old.text.contains("still release 0.0.9") && old.fix.contains("old programs")
+    assert running_row(.Some("/usr/bin/freemixd (deleted)"), .Some(mine.clone())).word == "stale"
+    assert running_row(.Some("/opt/freemix/bin/freemixd"), .Some(mine.clone())).word == "elsewhere"
+    assert running_row(.None, .None).word == "hidden"
+    assert doctor_running("/usr/bin", []).is_empty()
+}
+
+test "install: versions are read as their programs write them" {
+    for (text, want) in [("7.1.1-1", (7u64, 1u64)), ("n8.0", (8u64, 0u64)), ("5.1.6-0+deb12u1", (5u64, 1u64)), ("131.0.6778", (131u64, 0u64)), ("6.8.0-90-generic", (6u64, 8u64)), ("9", (9u64, 0u64))] {
+        assert doctor_version(text) == .Some(want)
+    }
+    for text in ["", "N-118000-g1", "built", "."] { assert doctor_version(text).is_none() }
+    assert doctor_kernel("5.4.0-1").state == .Fine && doctor_kernel("4.19.0-27-amd64").word == "old" && doctor_kernel("6.1.0").state == .Fine
+}
+
+test "install: every warning of the outside programs has a word and Spanish" {
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        let rows: Vec<DoctorRow> = []
+        let all: Vec<str> = []
+        for need in DOCTOR_CODECS { all.push(need.1.clone()) }
+        provide { StandIns(fake_ffmpeg("4.4", all, 1)) } { doctor_media(mut rows) }
+        let version = said(0, "Chromium 143.0.1.1\n")
+        for (v, p) in [(said(1, ""), said(1, "")), (version.clone(), said(0, "")), (version.clone(), said(1, "", "No usable sandbox")), (said(0, "Chromium 9.0\n"), said(0, "")), (version, said(0, DOCTOR_PAGE))] { rows.push(doctor_browser("/c", v, p)) }
+        for code in [0i64, 3, 8] { rows.push(doctor_pipewire(said(code, "x\n"))) }
+        for text in ["", "org.freedesktop.portal.ScreenCast 5\norg.freedesktop.portal.GlobalShortcuts 2\n"] { for row in doctor_portals(said(0, text)) { rows.push(row.clone()) } }
+        rows.push(doctor_portals(said(3, ""))[0].clone())
+        provide { std.sys.MemFs, std.sys.Env.Test, StandIns([]) } {
+            doctor_web(mut rows)
+            doctor_slides(mut rows)
+            doctor_fonts(mut rows)
+        }
+        provide { std.sys.Process.Test } { doctor_fonts(mut rows) }
+        rows.push(doctor_kernel("4.1.0"))
+        for (path, answer) in [(Option.Some("/x/freemixd"), Option.Some("freemixd 9\n")), (Option.Some("/x/freemixd (deleted)"), Option.None), (Option.Some("/y/freemixd"), Option.None), (Option.None, Option.None), (Option.Some("/x/freemixd"), Option.None)] {
+            rows.push(doctor_running("/x", [DoctorDaemon { process: "1", path: path.clone(), answer: answer.clone() }])[0].clone())
+        }
+        assert rows.len() > 90
+        for row in rows {
+            assert (row.state == .Fine) == (row.word == "ok")
+            assert cli_translate(row.text, "es") != row.text
+            assert row.fix.is_empty() || cli_translate(row.fix, "es") != row.fix
+        }
+    }
+}
+
+test "install: an agent can ask for the check without a daemon, and for nothing else" {
+    let call = agent_launch(["agent", "call", "installation.check"].to_vec())?
+    assert call.access.endpoint.is_empty() && call.path == "installation.check"
+    for bad in [["agent", "call", "show.get"].to_vec(), ["mcp"].to_vec()] { assert (try agent_launch(bad)).is_err() }
+}
+
+test "doctor: only the ordinary priority of sound is a warning, and unknown words are nothing" {
+    for word in ["realtime", "realtime_kit", "high"] { assert doctor_priority("priority ${word}\n") is .Some(DoctorRow { state: .Fine, .. }) }
+    let .Some(row) = doctor_priority("priority normal\n") else { assert false; return }
+    assert row.state == .Warning && !row.fix.is_empty() && doctor_priority("usage: x") is .None
 }

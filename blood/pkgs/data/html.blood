@@ -49,22 +49,11 @@ priv fn normalize_cell(raw: str, base_offset: u64, text: str) -> str fails { Par
 }
 
 priv fn find_cell_open(lower: str, start: u64, end: u64) -> Option<(u64, u64)> {
-    let td = find_sub(lower, "<td", start)
-    let th = find_sub(lower, "<th", start)
-    let td_in: Option<u64> = match td {
-        .Some(v) => if v < end { Option.Some(v) } else { .None }
-        .None => .None
-    }
-    let th_in: Option<u64> = match th {
-        .Some(v) => if v < end { Option.Some(v) } else { .None }
-        .None => .None
-    }
-    let tag_start = match (td_in, th_in) {
-        (.Some(a), .Some(b)) => if a <= b { a } else { b }
-        (.Some(a), .None) => a
-        (.None, .Some(b)) => b
-        (.None, .None) => return .None
-    }
+    // One walk for both kinds: looking for the one that a row does not have
+    // would cost the rest of the row for each of its cells.
+    let tag_start = start
+    while tag_start + 3 <= end && !(lower.byte(tag_start) == '<' && lower.byte(tag_start + 1) == 't' && (lower.byte(tag_start + 2) == 'd' || lower.byte(tag_start + 2) == 'h')) { tag_start += 1 }
+    if tag_start + 3 > end { return .None }
     match html_find_char(lower, tag_start, end, '>') {
         .Some(gt) => .Some((tag_start, gt + 1u64))
         .None => .None

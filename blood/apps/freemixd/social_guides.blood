@@ -1,0 +1,32 @@
+namespace freemixd_main
+
+// What every control of the moderation page does (RC-018).
+
+priv fn social_row(mut out: Vec<freemix.catalog.PageGuide>, key: str, en: str, es: str) {
+    out.push(freemix.catalog.PageGuide { key: key.clone(), en: en.clone(), es: es.clone() })
+}
+
+/// Keys are those of `freemix.catalog.page_guided`.
+priv fn social_guides() -> Vec<freemix.catalog.PageGuide> {
+    let o = freemix.catalog.page_guides()
+    social_row(mut o, "page./operator", "Opens the operator’s page.", "Abre la página del operador.")
+    social_row(mut o, "social.sign", "Opens the page where this device signs in.", "Abre la página donde este dispositivo inicia sesión.")
+    social_row(mut o, "social.back", "Opens the list of messages again.", "Vuelve a abrir la lista de mensajes.")
+    social_row(mut o, "social.refresh", "Loads the messages again now.", "Vuelve a cargar los mensajes ahora.")
+    social_row(mut o, "social.live", "Loads the messages again every 5 seconds.", "Vuelve a cargar los mensajes cada 5 segundos.")
+    social_row(mut o, "social.still", "Keeps the page as it is until you refresh it.", "Deja la página como está hasta que la actualices.")
+    social_row(mut o, "social.first", "Shows the oldest waiting messages again.", "Muestra otra vez los mensajes en espera más antiguos.")
+    social_row(mut o, "social.next", "Shows more waiting messages.", "Muestra más mensajes en espera.")
+    social_row(mut o, "social.resume_title", "Lets messages fill the title again, in place of what somebody typed.", "Deja que los mensajes vuelvan a llenar el título, en lugar de lo que alguien escribió.")
+    social_row(mut o, "social.clear", "Takes the message that is on air off at once.", "Quita al instante el mensaje que está al aire.")
+    social_row(mut o, "social.approve", "Allows this message on air. It does not show it yet.", "Permite sacar este mensaje al aire. Todavía no lo muestra.")
+    social_row(mut o, "social.reject", "Removes this message from the list. The author is not told.", "Quita este mensaje de la lista. No se avisa al autor.")
+    social_row(mut o, "social.block", "Removes this message, and refuses all that this author sends from now on.", "Quita este mensaje y rechaza todo lo que este autor envíe desde ahora.")
+    social_row(mut o, "social.unblock", "Lets new messages of this author in again.", "Vuelve a admitir los mensajes nuevos de este autor.")
+    social_row(mut o, "social.unhide", "Makes this message ready for air again.", "Vuelve a dejar este mensaje listo para el aire.")
+    social_row(mut o, "social.feature", "Shows this message in the title now.", "Muestra ahora este mensaje en el título.")
+    social_row(mut o, "social.rotate", "Shows this message in turn with the others.", "Muestra este mensaje por turnos con los demás.")
+    social_row(mut o, "social.unrotate", "Takes this message out of the turns. It stays approved.", "Saca este mensaje de los turnos. Sigue aprobado.")
+    social_row(mut o, "social.hide", "Keeps this message off the air, and takes it off if it is on.", "Impide que este mensaje salga al aire, y lo quita si ya está.")
+    o
+}

@@ -1,0 +1,113 @@
+namespace freemixd_main
+
+// What a stolen browser session can reach of the guest lobby. `gs_*` comes
+// from `guest_mount_tests`, `td_caller` from `talkback_tests`.
+
+priv fn wdh_ask(mut core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, role: freemix.protocol.Role, action: freemix.protocol.GuestLobbyAction)
+    -> freemix.ingress.WebDeskAnswer needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, GuestStudio, Admissions, freemix.ptz.PtzDesk } {
+    let caller = td_caller(5, role)
+    caller.web = true
+    web_desk_read(mut core, media, caller, .GuestLobby(freemix.protocol.GuestLobbyRequest { request_id: "web", action: action.clone() }), 1)
+}
+
+test "hostile: no web role opens the lobby, invites or reads an invitation, not even one that claims to be Admin" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, GuestDice, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off,
+        Admissions.Off, freemix.ptz.PtzDesk.Off } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let core = freemix.control.ControlCore.demo(freemix.control.ControlConfig.demo())
+            let s = gs_stage()?
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move s.live)
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let roles = [freemix.protocol.Role.Viewer, .Audio, .Replay, .Operator, .Graphics, .Admin]
+            for role in roles { assert wdh_ask(mut core, media, role, .Open) is .Denied }
+            // Nothing was opened by any of them.
+            assert wdh_ask(mut core, media, .Operator, .Status { after: 0 }) is .Page(.GuestLobby(shut)) && shut.reply is .Status { status } && status.lobby.is_none()
+
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let secret = freemix.guest.GuestLobby.invite(freemix.guest.lobby_admin_grants(), lobby, "Private label", .None, 60_000, true)?
+            for role in roles {
+                for command in [freemix.protocol.GuestLobbyCommand.Close, .Revoke { invite: secret.id.value },
+                    .Invite { label: "x", slot: .None, lifetime_ms: 60_000, pin: false }, .Talkback { guest: 3, on: true }, .Say { to: .Group { group: 2 }, body: "x" }] {
+                    assert wdh_ask(mut core, media, role, .Run { lobby, command: command.clone() }) is .Denied
+                }
+                let looks = role is .Operator | .Admin
+                let answer = wdh_ask(mut core, media, role, .Status { after: 0 })
+                assert answer is .Page(_) == looks
+                if answer is .Page(message) {
+                    // The number of links, and nothing about any of them.
+                    let line = freemix.protocol.encode_server_line(message)?
+                    assert line.contains("\"open_invites\":1") && !line.contains("Private label") && !line.contains("fmg1_") && !line.contains(secret.code)
+                }
+            }
+            // The lobby and its one invitation are as the Admin left them.
+            let desk = freemix.guest.GuestLobby.desk(freemix.guest.lobby_admin_grants(), 0)?
+            assert desk.lobby == lobby && desk.invites.len() == 1 && desk.invites[0].id == secret.id
+        } } }
+    } }
+}
+
+priv fn wdh_say(lobby: u64, id: str, to: freemix.protocol.GuestAddress, body: str) -> freemix.protocol.ClientMessage {
+    .GuestLobby(freemix.protocol.GuestLobbyRequest { request_id: id.clone(), action: .Run { lobby, command: .Say { to, body: body.clone() } } })
+}
+
+/// Everything the guest has been sent.
+priv fn wdh_heard(link: freemix.guest.LobbyLink) -> Vec<str> needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    let out: Vec<str> = []
+    for row in freemix.guest.GuestLobby.poll(link, freemix.guest.LOBBY_CHAT_NEWEST, 0)?.chat.rows { if row.body is .Some(text) { out.push(text.clone()) } }
+    out
+}
+
+test "hostile: only an operator's page writes to guests, once for a press, no faster than a guest, and markup stays text" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, GuestDice, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off,
+        Admissions.Off, freemix.ptz.PtzDesk.Off } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gs_stage()?
+            let core = freemix.control.ControlCore.demo(freemix.control.ControlConfig.demo().with_bundle("chat.freemix"))
+            let _ = freemix.control.save_control_project(mut core)?
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move s.live)
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let (ana, _) = gm_join(lobby, "Ana")?
+            let sequence = core.journal_sequence
+            let ana_only = freemix.protocol.GuestAddress.Guest { guest: ana.guest.value }
+            for role in [freemix.protocol.Role.Viewer, .Audio, .Replay, .Graphics] {
+                let caller = td_caller(5, role)
+                caller.web = true
+                assert web_desk_read(mut core, media, caller, wdh_say(lobby, "v", ana_only, "hello"), 1_000) is .Denied
+            }
+            assert wdh_heard(ana)?.is_empty() && core.journal_sequence == sequence
+
+            let operator = td_caller(5, .Operator)
+            operator.web = true
+            let markup = "<img src=x onerror=alert(1)> </script>"
+            for _ in 0..3 {
+                assert web_desk_read(mut core, media, operator, wdh_say(lobby, "one", ana_only, markup), 1_000) is .Page(.GuestLobby(m)) && m.reply == .Done
+            }
+            assert wdh_heard(ana)? == [markup].to_vec()
+            // Who and to whom, but not what.
+            let log = std.bytes.to_str(std.sys.Fs.read(freemix.persistence.journal_path("chat.freemix"))?) ?? ""
+            assert core.journal_sequence == sequence + 2 && log.contains("guest_say_${ana.guest.value}") && log.contains("guest say result peer-${operator.principal_id}-")
+            assert !log.contains("onerror")
+            // The same key for another text is no second message.
+            assert !(web_desk_read(mut core, media, operator, wdh_say(lobby, "one", ana_only, "other"), 1_000) is .Page(.GuestLobby(m)) && m.reply == .Done)
+            // To another group, or as something longer than a guest may write.
+            assert web_desk_read(mut core, media, operator, wdh_say(lobby, "g", .Group { group: 2 }, "x"), 1_000) is .Denied
+            assert web_desk_read(mut core, media, operator, wdh_say(lobby, "l", ana_only, "a".repeat(freemix.protocol.MAX_GUEST_CHAT_BYTES + 1)), 1_000) is .Denied
+            // Five in ten seconds, whatever the session.
+            for i in 0..4 { assert web_desk_read(mut core, media, operator, wdh_say(lobby, "n${i}", .Group { group: 1 }, "line ${i}"), 1_000) is .Page(.GuestLobby(m)) && m.reply == .Done }
+            let again = freemix.ingress.CallerContext { session_id: 77, ..operator }
+            assert web_desk_read(mut core, media, again, wdh_say(lobby, "n5", ana_only, "too much"), 1_000) is .Page(.GuestLobby(m)) && m.reply == .Refused { refusal: .RateLimited }
+            assert wdh_heard(ana)?.len() == 5
+            assert web_desk_read(mut core, media, again, wdh_say(lobby, "n5", ana_only, "later"), 11_001) is .Page(.GuestLobby(m)) && m.reply == .Done
+            // A refusal is kept for its key as well.
+            for _ in 0..2 {
+                assert web_desk_read(mut core, media, operator, wdh_say(lobby, "gone", .Guest { guest: 999 }, "x"), 12_000) is .Page(.GuestLobby(m)) && m.reply is .Refused { refusal } && refusal != .RateLimited
+            }
+            // What comes back is on the operator's page, and on nobody else's.
+            freemix.guest.GuestLobby.say(ana, .Guest(freemix.guest.GuestId { value: freemix.protocol.GUEST_PRODUCER_ID }), "Ready")?
+            let look = freemix.protocol.GuestLobbyAction.Status { after: freemix.protocol.GUEST_CHAT_NEWEST }
+            assert wdh_ask(mut core, media, .Operator, look) is .Page(.GuestLobby(m)) && m.reply is .Status { status } && (status.chat.rows.any { r => r.body == .Some("Ready") })
+            assert wdh_ask(mut core, media, .Viewer, look) is .Denied
+        } } }
+    } }
+}

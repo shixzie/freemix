@@ -429,8 +429,18 @@ priv fn clock_reading(show: ShowState, clock: ShowClock, host_ms: Option<i64>) -
             value = at
         },
         .ShowElapsed => {
-            value = .Some(clock.value_ms)
-            phase = if clock.running { .Running } else if clock.expired && !rule.overrun { .Expired }
+            let now = clock.value_ms
+            if clock.running && clock.resume == .Some(true) && host_ms is .Some(utc) {
+                // Restored, and no frame has counted it yet: the time that it was away counts all the same.
+                let end = freemix.model.MAX_PRODUCTION_CLOCK_MS
+                now = std.num.max(-end, std.num.min(clock.anchored(utc) ?? now, end))
+                if clock_reached(rule, now) {
+                    past = true
+                    if !rule.overrun { now = rule.target() ?? now }
+                }
+            }
+            value = .Some(now)
+            phase = if clock.running && !(past && !rule.overrun) { .Running } else if (clock.expired || past) && !rule.overrun { .Expired }
                 else if clock.value_ms == rule.preset_ms && clock.carry == 0 { .Idle } else { .Paused }
         },
         .TimeOfDay => if utc_ms is .Some(utc) {

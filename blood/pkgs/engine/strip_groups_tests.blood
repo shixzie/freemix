@@ -1,0 +1,114 @@
+namespace freemix.engine
+
+priv fn sg(show: ShowState, group: u8, change: StripGroupChange) -> StepOutcome { step(show, .StripGroup { group, change: change.clone() }) }
+
+/// The issue of a refusal, which changed nothing; empty when it was accepted.
+priv fn sg_issue(show: ShowState, group: u8, change: StripGroupChange) -> str {
+    let out = sg(show, group, change)
+    if out.accepted() { return "" }
+    assert out.show == show && out.events.is_empty()
+    let .Some(why) = out.rejection else { return "none" }
+    if why.fields.is_empty() { why.message.clone() } else { why.fields[0].code.clone() }
+}
+
+priv fn sg_id(n: u64) -> freemix.types.InputId { freemix.types.InputId { value: n } }
+
+test "strip groups: create, name, members, fader, mute and solo change one group and say which" {
+    let show = ShowState.demo()
+    for g in 1..=4 { assert !strip_group_used(show, g.to_u8()) }
+    let made = sg(show, 2, .Create { name: "Band" })
+    assert made.accepted() && made.events == [EngineEvent.StripGroupChanged { group: 2 }]
+    show = made.show
+    for n in [1u64, 3] {
+        let out = sg(show, 2, .Strip { input: sg_id(n), member: true })
+        assert out.events == [EngineEvent.StripChanged { input: sg_id(n) }, .StripGroupChanged { group: 2 }].to_vec()
+        show = out.show
+    }
+    assert strip_group_members(show, 2) == [sg_id(1), sg_id(3)]
+    let strips = show.inputs.map { r => r.strip.clone() }
+    for change in [StripGroupChange.Gain { gain_millidb: -6_000 }, .Mute { muted: true }, .Solo { soloed: true }, .Name { name: "Choir" }].to_vec() {
+        let out = sg(show, 2, change)
+        assert out.accepted() && out.events == [EngineEvent.StripGroupChanged { group: 2 }]
+        show = out.show
+    }
+    // The members keep their own values.
+    assert show.inputs.map({ r => r.strip.clone() }) == strips
+    let .Some(row) = show.strip_group(2) else { assert false; return }
+    let gain: i64 = row.gain
+    assert row.name == "Choir" && gain == -6_000 && row.muted && row.soloed
+    assert strip_groups_above(show, show.inputs[0]) == [row] && strip_groups_above(show, show.inputs[1]).is_empty()
+    assert scheduled_domains(.StripGroup { group: 2, change: .Mute { muted: true } }) == [EngineDomain.Audio].to_vec()
+}
+
+test "strip groups: what cannot be is refused, and the padlock holds names and members but not the fader" {
+    let show = ShowState.demo()
+    assert sg_issue(show, 0, .Mute { muted: true }) == "out_of_range" && sg_issue(show, 5, .Create { name: "X" }) == "out_of_range"
+    for change in [StripGroupChange.Mute { muted: true }, .Gain { gain_millidb: 0 }, .Solo { soloed: true }, .Delete, .Name { name: "X" }].to_vec() {
+        assert sg_issue(show, 1, change) == "unknown_strip_group"
+    }
+    for name in ["", "  ", "a\nb", "Group 1"] { assert sg_issue(show, 1, .Create { name: name.clone() }) == "invalid_name" }
+    let next = ok(show, .StripGroup { group: 1, change: .Create { name: "Hosts" } }).show
+    next = ok(next, .StripGroup { group: 1, change: .Strip { input: sg_id(1), member: true } }).show
+    assert sg_issue(next, 1, .Create { name: "Again" }) == "strip_group_used"
+    assert sg_issue(next, 1, .Gain { gain_millidb: 12_001 }) == "out_of_range" && sg_issue(next, 1, .Gain { gain_millidb: -96_001 }) == "out_of_range"
+    assert sg_issue(next, 1, .Strip { input: sg_id(99), member: true }) != ""
+    // One group for a strip. The second one is told where it is.
+    let twice = sg(next, 2, .Strip { input: sg_id(1), member: true })
+    assert twice.rejection is .Some(why) && why.message.contains("is in strip group 1 \"Hosts\"") && why.fields[0].code == "strip_in_other_group"
+    assert sg_issue(next, 2, .Strip { input: sg_id(1), member: false }) == "strip_in_other_group"
+    next.project_locked = true
+    for change in [StripGroupChange.Name { name: "X" }, .Delete, .Strip { input: sg_id(1), member: false }].to_vec() { assert sg_issue(next, 1, change) == "project_locked" }
+    assert sg_issue(next, 2, .Create { name: "X" }) == "project_locked"
+    assert sg_issue(next, 1, .Mute { muted: true }) == "" && sg_issue(next, 1, .Gain { gain_millidb: -3_000 }) == ""
+}
+
+test "strip groups: undo gives a deleted group back with its strips, fader and mute, and never a removed input" {
+    let start = ShowState.demo()
+    let show = ok(start, .StripGroup { group: 3, change: .Create { name: "Hosts" } }).show
+    for n in [1u64, 2, 4] { show = ok(show, .StripGroup { group: 3, change: .Strip { input: sg_id(n), member: true } }).show }
+    show = ok(show, .StripGroup { group: 3, change: .Gain { gain_millidb: -4_500 } }).show
+    show = ok(show, .StripGroup { group: 3, change: .Mute { muted: true } }).show
+    assert show.history.undo.len() == 4
+    let gone = ok(show, .StripGroup { group: 3, change: .Delete })
+    assert gone.events.len() == 4 && !strip_group_used(gone.show, 3) && strip_group_members(gone.show, 3).is_empty()
+    let back = ok(gone.show, .Undo { expected_edit: .None }).show
+    assert back.strip_groups == show.strip_groups && strip_group_members(back, 3) == [sg_id(1), sg_id(2), sg_id(4)]
+    assert ok(back, .Redo { expected_edit: .None }).show.strip_groups == gone.show.strip_groups
+    // An input that is removed after the delete is not asked for again.
+    let less = ok(gone.show, .RemoveInput { input: sg_id(4) }).show
+    let undone = ok(less, .Undo { expected_edit: .None }).show
+    if undone.inputs.len() < start.inputs.len() { assert strip_group_members(undone, 3) == [sg_id(1), sg_id(2)] && undone.strip_group(3) is .Some(r) && r.muted }
+    // Everything taken back is the show as it began.
+    for _ in 0..4 { back = ok(back, .Undo { expected_edit: .None }).show }
+    assert back.strip_groups == start.strip_groups && !strip_group_used(back, 3)
+}
+
+priv fn sg_holds(mut t: std.Tape) -> bool {
+    let show = ShowState.demo()
+    for _ in 0..60 {
+        let group = t.uint_span(0, 5).to_u8()
+        let id = sg_id(t.uint_span(1, 6))
+        let change: StripGroupChange = match t.uint_span(0, 7) {
+            0 => .Create { name: "G${t.uint_span(0, 9)}" }, 1 => .Name { name: "N${t.uint_span(0, 9)}" }, 2 => .Strip { input: id, member: true },
+            3 => .Strip { input: id, member: false }, 4 => .Delete, 5 => .Gain { gain_millidb: t.uint_span(0, 120_000).to_i64() - 100_000 },
+            6 => .Mute { muted: t.uint_span(0, 1) == 1 }, _ => .Solo { soloed: t.uint_span(0, 1) == 1 },
+        }
+        let before = show.clone()
+        let out = sg(show, group, change)
+        if !out.accepted() { assert out.show == before; continue }
+        show = out.show
+        assert show.strip_groups.is_acyclic() && show.strip_groups.groups.len() == 4
+        if t.uint_span(0, 3) == 0 && !show.history.undo.is_empty() {
+            let undone = ok(show, .Undo { expected_edit: .None }).show
+            let again = ok(undone, .Redo { expected_edit: .None }).show
+            // A fader moved since is not part of the edit, and goes with a group that is taken back.
+            assert again.strip_groups.groups.map({ g => g.name.clone() }) == show.strip_groups.groups.map({ g => g.name.clone() })
+            for g in 1..=4 { assert strip_group_members(again, g.to_u8()) == strip_group_members(show, g.to_u8()) }
+        }
+    }
+    true
+}
+
+test "strip groups: random changes never leave a group in a loop or a refusal with a trace" (seed: u64) {
+    verify.property(.{ seed, trials: 40 }) { mut t => sg_holds(mut t) }
+}

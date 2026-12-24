@@ -12,6 +12,11 @@ pub struct OmtInputHealth {
     /// Rises with each connection.
     pub generation: u64 = 0
     pub fault: Option<str> = .None
+    /// The discovery server does not list this admitted sender. It is reached
+    /// at its address all the same, so this is no fault.
+    pub delisted: bool = false
+    /// The discovery server gives its address to another name too.
+    pub claimed: bool = false
     pub pictures: u64 = 0
     pub sounds: u64 = 0
     pub dropped: u64 = 0
@@ -224,6 +229,8 @@ priv struct OmtFeed {
     held: Vec<freemix.types.RawVideo> = []
     state: str = "buffering"
     fault: Option<str> = .None
+    delisted: bool = false
+    claimed: bool = false
 }
 
 priv struct OmtSend {
@@ -323,6 +330,8 @@ priv fn omt_feed_tick(
     let tick_ns = if show.frame_rate.num == 0 { 0u64 } else { 1_000_000_000 * show.frame_rate.den / show.frame_rate.num }
     let picture = omt_pick(mut feed.held, heard, tick_ns.to_i64())
     feed.fault = health.fault
+    feed.delisted = health.delisted
+    feed.claimed = health.claimed
     feed.state = if health.connected { "playing" } else { "recovering" }
     if health.connected && health.unsupported > 0 && health.unsupported == health.pictures {
         feed.fault = .Some("unsupported_codec")
@@ -509,6 +518,11 @@ pub struct OmtInputReport {
     pub input: u64
     pub state: str
     pub fault: Option<str> = .None
+    /// Not on the discovery server's list; see `state` for whether it plays.
+    pub delisted: bool = false
+    /// The discovery server gives the admitted address to another name too. It
+    /// is not followed, and there is an alert.
+    pub claimed: bool = false
     pub generation: u64 = 0
     pub pictures: u64 = 0
     pub dropped: u64 = 0
@@ -549,7 +563,7 @@ pub fn describe_omt(desk: OmtDesk) -> Option<OmtReport> needs { OmtPeers } {
     for feed in desk.feeds {
         let h = OmtPeers.input_health(feed.id.value)
         report.inputs.push(OmtInputReport {
-            input: feed.id.value, state: feed.state.clone(), fault: feed.fault.clone(), generation: h.generation,
+            input: feed.id.value, state: feed.state.clone(), fault: feed.fault.clone(), delisted: feed.delisted, claimed: feed.claimed, generation: h.generation,
             pictures: h.pictures, dropped: h.dropped, corrupt: h.corrupt, waiting: h.waiting + feed.held.len(),
         })
     }

@@ -219,7 +219,7 @@ priv const PAGE_PICTURE_BYTES: u64 = 14_000
 
 /// A page that is decoded already, which the one on air and usually the next one are. A picture with
 /// too much in it for its line is sent at half the size.
-priv fn page_thumbnail(images: TimedImages, input: freemix.types.InputId, page: u32) -> freemix.protocol.PagedPageContent {
+priv fn draw_thumbnail(images: TimedImages, input: freemix.types.InputId, page: u32) -> freemix.protocol.PagedPageContent {
     let .Some(k) = page_reel(images, input) else { return .Unavailable }
     for part in [1u32, 2] {
         let .Some(small) = images.inputs[k].reel.thumbnail(page.to_u64(), freemix.protocol.MAX_PAGED_THUMBNAIL_WIDTH.to_u32() / part,
@@ -248,6 +248,9 @@ priv fn answer_page(live: MediaState, core: freemix.control.ControlCore, caller:
     }
     let page = if request.slide == .Some(.Current) { at.page } else { request.page }
     if page >= at.count { return .Err(import_refusal(id, revision, .InvalidCommand, "there are only ${at.count} pages")) }
+    if request.picture is .Some(part) {
+        return .Ok(freemix.protocol.PagedPageMessage { request_id: id.clone(), input: request.input, page, content: page_picture(live.images, input, page, part) })
+    }
     let found = deck_page(live, input.value, saved, page.to_u64())
     let content: freemix.protocol.PagedPageContent = .Unavailable
     let notes = if found is .Some(p) { presenter_words(p.notes, freemix.protocol.MAX_PAGED_NOTES_BYTES, true) } else { "" }

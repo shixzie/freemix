@@ -95,7 +95,10 @@ priv fn dispatch_input(live: MediaState, show: freemix.engine.ShowState, project
 priv fn reconcile_inputs(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project)
     -> Option<InputActivation> needs { InputQueue, TimedImageQueue, freemix.live_source.Sources, freemix.process.Processes,
         freemix.live_source.ScreenFeeds, std.sys.Fs } {
-    let .Some(canvas) = live.roster.canvas else { return saved_title_activation(show) }
+    let .Some(canvas) = live.roster.canvas else {
+        refuse_title_files(mut live, show)
+        return saved_title_activation(show)
+    }
     if live.roster.admitted.due {
         settle_admissions(mut live, show, project)
         refresh_roster(mut live, show, project, canvas)

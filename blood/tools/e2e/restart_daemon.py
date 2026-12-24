@@ -6,6 +6,9 @@ W, H, FPS = 320, 180, 30
 RUNGS = ["audio:64", "160x90:200", "320x180:500"]
 OPERATOR, ADMIN = secrets.token_hex(32), secrets.token_hex(32)
 FAILED = []
+KEY = "k" + secrets.token_hex(20)
+# Every recording by the start of its name. The first four have sound.
+KINDS = ("show", "cam", "direct", "push", "fill", "key")
 MTX = """
 logLevel: warn
 rtspAddress: 127.0.0.1:%d
@@ -43,10 +46,12 @@ def build_show():
     p["settings"]["video"].update(dims={"width": W, "height": H}, rate={"num": FPS, "den": 1})
     row0 = p["inputs"][0]
     strip0 = next(s for s in p["input_audio_strips"] if s["input"] == row0["id"])
-    for cam in (101, 102):
+    for cam in (101, 102, 103):
         row, strip = json.loads(json.dumps(row0)), json.loads(json.dumps(strip0))
         row.update(id={"value": cam}, name="Cam %d" % cam, kind={"NetworkStream": {"config": {
             "url": "rtsp://127.0.0.1:%d/cam%d" % (RTSP, cam), "transport": "RtspTcp", "reconnect_attempts": 100}}})
+        if cam == 103:
+            row["kind"]["NetworkStream"]["config"] = {"url": "rtmp://127.0.0.1:%d/live" % PUSH, "mode": "Listener", "reconnect_attempts": 1000}
         strip["input"] = {"value": cam}
         p["inputs"].append(row)
         p["input_audio_strips"].append(strip)
@@ -62,6 +67,25 @@ def build_show():
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *_):
         pass
+
+
+class Publisher(threading.Thread):
+    """An encoder in the field: it sends to the show and dials again whenever that is gone."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.done, self.child = False, None
+
+    def run(self):
+        while not self.done:
+            self.child = subprocess.Popen(sender(880) + ["rtmp://127.0.0.1:%d/live/%s" % (PUSH, KEY)], stderr=open(DIR + "/push.log", "w"))
+            self.child.wait()
+            time.sleep(0.3)
+
+
+def sender(hz):
+    return ["ffmpeg", "-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc2=s=%dx%d:r=%d" % (W, H, FPS), "-f", "lavfi", "-i", "sine=%d:r=48000" % hz,
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "15", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-f", "flv"]
 
 
 class Viewer(threading.Thread):
@@ -184,12 +208,16 @@ for d in ("rec", "web", "exports", "home"):
     os.makedirs("%s/%s" % (DIR, d))
 os.chmod(DIR + "/home", 0o700)
 # Its own media server, as other scripts may run on this machine.
-HTTP, CONTROL, RTSP, RTMP = ports(4)
+HTTP, CONTROL, RTSP, RTMP, PUSH = ports(5)
 MTX %= (RTSP, RTMP)
 build_show()
+with open(os.open(DIR + "/publishers.json", os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+    json.dump({"version": 1, "port": PUSH, "publishers": [{"input": 103, "app": "live", "key_sha256": hashlib.sha256(KEY.encode()).hexdigest(), "channels": 2}]}, f)
 ARGS = [BIN + "/freemixd", "serve", DIR + "/s.freemix", "--native-media", "--port", str(HTTP), "--control-listen", "127.0.0.1:%d" % CONTROL,
         "--allow-network-input", "101", "--allow-network-input", "102", "--record-program", DIR + "/rec/show.mp4", "--record-on-start", "--record-wav",
         "--record-iso", "101=%s/rec/cam.mp4" % DIR, "--record-direct", "102=%s/rec/direct.mp4" % DIR,
+        "--rtmp-publishers", DIR + "/publishers.json", "--rtmp-record", "103=%s/rec/push.mp4" % DIR,
+        "--key-fill-input", "101", "--key-fill-fill", DIR + "/rec/fill.mp4", "--key-fill-key", DIR + "/rec/key.mp4",
         "--allow-replay", "101", "--replay-dir", DIR + "/store", "--replay-export-dir", DIR + "/exports",
         "--allow-stream", "6", "--renditions", "5=" + ",".join(RUNGS)]
 web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=DIR + "/web"))
@@ -199,13 +227,13 @@ BASE = "http://127.0.0.1:%d/" % web.server_port
 with open(DIR + "/mtx.yml", "w") as f:
     f.write(MTX)
 mtx = subprocess.Popen([os.environ["FM_WORK"] + "/mediamtx/mediamtx", DIR + "/mtx.yml"], stdout=open(DIR + "/mtx.log", "w"), stderr=subprocess.STDOUT)
-cams = [subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc2=s=%dx%d:r=%d" % (W, H, FPS), "-f", "lavfi", "-i", "sine=%d:r=48000" % hz,
-                          "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "15", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-f", "flv", "rtmp://127.0.0.1:%d/cam%d" % (RTMP, cam)],
+cams = [subprocess.Popen(sender(hz) + ["rtmp://127.0.0.1:%d/cam%d" % (RTMP, cam)],
                          stderr=open("%s/cam%d.log" % (DIR, cam), "w")) for cam, hz in ((101, 440), (102, 660))]
-viewers, player, daemon = [], None, None
+viewers, player, daemon, field = [], None, None, Publisher()
 seen, ran, stored = {}, [], []
 try:
     time.sleep(1.5)
+    field.start()
     for n in range(1, KILLS + 2):
         begun = time.time()
         daemon = launch()
@@ -217,7 +245,7 @@ try:
             if seen.setdefault(f, now) != now:
                 check("launch %d: %s is as it was" % (n, f), False)
         wait("recording and streams on air", 40, lambda: status()["renditions"][0]["state"] == "live" and
-             all(d["state"] in ("recording", "live") for d in status()["destinations"] if d["desired"]) and len(recordings()) == len(kept) + 3)
+             all(d["state"] in ("recording", "live") for d in status()["destinations"] if d["desired"]) and len(recordings()) == len(kept) + len(KINDS))
         air = time.time() - begun
         if not viewers:
             wait("first segments", 20, lambda: all(os.path.exists("%s/web/%s/index.m3u8" % (DIR, x)) for x in ("plain", "ladder/0", "ladder/1", "ladder/2")))
@@ -249,14 +277,15 @@ try:
         code = "still waiting"
     time.sleep(1)
 finally:
+    field.done = True
     for v in viewers:
         v.done = True
-    for c in [daemon, player, mtx] + cams:
+    for c in [daemon, player, mtx, field.child] + cams:
         if c and c.poll() is None:
             c.kill()
 
 files = recordings()
-names = {stem: ["%s%s.mp4" % (stem, "" if n == 1 else "-%03d" % n) for n in range(1, KILLS + 2)] for stem in ("show", "cam", "direct")}
+names = {stem: ["%s%s.mp4" % (stem, "" if n == 1 else "-%03d" % n) for n in range(1, KILLS + 2)] for stem in KINDS}
 check("one file of each recording for every launch", files == sorted(sum(names.values(), [])), files)
 lengths = {}
 for f in files:
@@ -268,7 +297,7 @@ for f in files:
         back += at in last and int(dts) <= last[at]
         last[at], count[kind] = int(dts), count.get(kind, 0) + 1
     lengths[f] = count.get("video", 0) / FPS
-    if r.returncode or r.stderr.strip() or p.stderr.strip() or back or "audio" not in count or lengths[f] < 2:
+    if r.returncode or r.stderr.strip() or p.stderr.strip() or back or ("audio" not in count and not f.startswith(("fill", "key"))) or lengths[f] < 2:
         check(f + " plays whole", False, "%s %d packets out of order; %s" % (count, back, (r.stderr + p.stderr)[:300]))
 for f in names["show"]:
     p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=duration", "-of", "csv=p=0", DIR + "/rec/" + f[:-4] + ".wav"], capture_output=True, text=True)
@@ -281,6 +310,11 @@ check("a kill costs a recording at most 3.5 s and a normal end nothing", all(-1 
 sessions = sorted((json.load(open(p)) for p in glob.glob(DIR + "/rec/freemix-session-*.json")), key=lambda m: m["start_unix_ms"] or 0)
 listed = [f["file"] for m in sessions for f in m["files"]]
 check("every Program and camera file is in exactly one session", sorted(listed) == sorted(names["show"] + names["cam"]), sorted(listed))
+copies = [c for m in sessions for c in m.get("copies", [])]
+check("every copied and published camera file is in exactly one session, with its sheet", sorted(c["file"] for c in copies) == sorted(names["direct"] + names["push"]) and
+      all(os.path.exists(DIR + "/rec/" + c["sheet"]) and c["input"] == (102 if c["file"].startswith("direct") else 103) for c in copies), sorted(c["file"] for c in copies))
+off = {n: round(lengths["fill" + n[3:]] - lengths[n], 2) for n in names["key"]}
+check("fill and key of every launch are equally long", all(abs(x) <= 1.1 for x in off.values()) and off[names["key"][-1]] == 0, off)
 check("each session names the one before it", [m.get("continues") for m in sessions] == [None] + [m["session"] for m in sessions[:-1]], [(m["session"], m.get("continues"), m["state"]) for m in sessions])
 ids = [[e.get("id") for e in x] for x in stored]
 check("the replay store keeps every launch's event and adds its own", [len(x) for x in ids] == list(range(1, KILLS + 2)) and all(a == b[:len(a)] or set(map(str, a)) < set(map(str, b)) for a, b in zip(ids, ids[1:])), ids)

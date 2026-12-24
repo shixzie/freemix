@@ -365,6 +365,8 @@ test "data adapters: an irc login joins, answers pings, rolls its table and obey
     let c = IrcClient.new("freemix", ["#show"], .Some("oauth:x"), 10)
     let hello = c.take()
     assert hello.contains("PASS oauth:x") && hello.contains("NICK freemix")
+    let phrase = IrcClient.new("freemix", ["#show"], .Some("two words"), 10)
+    assert phrase.take().contains("PASS :two words")
     c.line(":s 433 * freemix :taken", 0)?
     assert c.take() == ["NICK freemix_"]
     c.line(":s 001 freemix_ :hi", 0)?

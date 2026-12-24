@@ -262,9 +262,77 @@ def case_twins():
     same = until(lambda: twin.last("ready port="), 40).split("=")[1].split()[0] == twin_port if until(lambda: twin.last("ready port="), 40) else False
     check("the first is taken back where it was", same and until(lambda: d.input(24).get("state") == "playing" and d.input(24)["pictures"] > 30, 60), d.input(24))
     check("the others never saw a connection", near.alive() and hidden.alive() and others() == {"0"}, "port %s: %s" % (near_port, others()))
-    d.end("twins")
-    for one in (twin, near, hidden, server):
+
+    # Anybody may take an entry off the server's list. It says nothing about the sender.
+    for one in (near, hidden):
         one.stop()
+    time.sleep(2)
+    known = d.input(24).get("generation")
+    text = ("<OMTAddress><Name>%s</Name><Port>%s</Port><Addresses><IPAddress>%s</IPAddress></Addresses><Removed>True</Removed></OMTAddress>" % (name, twin_port, there)).encode()
+    with socket.create_connection((here, 6399), 5) as s:
+        s.sendall(struct.pack("<BBqHi", 1, 1, 0, 0, len(text)) + text)
+        time.sleep(1)
+    check("a delisted sender is reported as that", until(lambda: d.input(24).get("delisted") is True), d.input(24))
+    check("beside the admission too", until(lambda: "does not list it" in row(1)), row(1))
+    seen = d.input(24)
+    check("it is no loss: it plays on without a fault", seen.get("state") == "playing" and seen["generation"] == known and not seen.get("fault"), seen)
+    # A second real sender, and the server gives the first one's address to its name. Anybody can have that listed.
+    # It must not have the first one's port itself: the server keeps one entry for a name and port.
+    with socket.socket() as busy:
+        busy.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        busy.bind(("0.0.0.0", int(twin_port)))
+        busy.listen(1)
+        thief = Peer("play", "Thief", "seconds=200")
+        port = thief.port()
+
+    # libomtnet's server lists an entry at the address its connection comes from, for as
+    # long as that is open. So the lie is told by a second program on the first one's machine.
+    lie = "<OMTAddress><Name>%s</Name><Port>%s</Port><Addresses></Addresses><Removed>False</Removed></OMTAddress>" % (thief.name(), twin_port)
+    LIAR = "import socket,struct,sys,time; t=sys.argv[2].encode(); s=socket.create_connection((sys.argv[1],6399),5); s.sendall(struct.pack('<BBqHi',1,1,0,0,len(t))+t); print('listed',flush=True); time.sleep(300)"
+
+    def firing():
+        r = cli("alerts", "--json")[1]
+        return [a["rule"] for a in json.loads(r)["health"]["alerts"] if a["rule"].startswith("Omt")] if r.startswith("{") else [r[:200]]
+    check("no alert while each has its own address", port not in (0, int(twin_port)) and firing() == [] and d.input(24).get("claimed") is False, firing())
+    liar = Process("liar%d" % turn, ["nsenter", "-t", str(twin.p.pid), "-n", sys.executable, "-c", LIAR, here, lie])
+    check("another program there lists the address as its own", until(lambda: "listed" in liar.text(), 10), liar.text())
+    check("a false listing of the address is reported", until(lambda: d.input(24).get("claimed") is True), d.input(24))
+    check("and is an alert", until(lambda: firing() == ["OmtAddressClaimed"]) and "firing omt_address_claimed warning" in cli("alerts")[1], firing())
+    check("and stands beside the admission", until(lambda: "under its own name" in row(1)), row(1))
+    seen = d.input(24)
+    check("the admitted one plays on", seen.get("state") == "playing" and seen["generation"] == known and not seen.get("fault"), seen)
+    twin.stop()
+    check("then it leaves", until(lambda: d.input(24).get("state") != "playing"), d.input(24).get("state"))
+    time.sleep(6)
+    check("nobody takes its place meanwhile", d.input(24).get("state") != "playing" and d.input(24).get("claimed") is True and linked(thief) in ([], ["0"]), "%s; connections to the other: %s" % (d.input(24), linked(thief)))
+    # The liar still holds that machine's network, so the sender comes back into it.
+    twin = Process("back%d" % turn, ["nsenter", "-t", str(liar.p.pid), "-n", *dll, "play", "Cam", "seconds=120"])
+    up = time.time()
+    check("it is taken back while the false listing stands", until(lambda: d.input(24).get("state") == "playing" and d.input(24)["pictures"] > 30, 60) and d.input(24).get("claimed") is True and firing() == ["OmtAddressClaimed"], "after %.1f s, %s" % (time.time() - up, d.input(24)))
+    d.end("twins")
+    d = begin()
+    check("a restarted daemon dials it too", until(lambda: d.input(24).get("state") == "playing" and d.input(24)["pictures"] > 30, 30) and until(lambda: d.input(24).get("claimed") is True), d.input(24))
+    check("the other never saw a connection", thief.alive() and linked(thief) in ([], ["0"]), linked(thief))
+    liar.stop()
+    check("the alert ends with the false listing", until(lambda: d.input(24).get("claimed") is False and firing() == [], 30), "%s %s" % (d.input(24), firing()))
+    thief.stop()
+    text = ("<OMTAddress><Name>%s</Name><Port>%s</Port><Addresses><IPAddress>%s</IPAddress></Addresses><Removed>True</Removed></OMTAddress>" % (name, twin_port, there)).encode()
+    with socket.create_connection((here, 6399), 5) as s:
+        s.sendall(struct.pack("<BBqHi", 1, 1, 0, 0, len(text)) + text)
+        time.sleep(1)
+    d.end("twins")
+    d = begin()
+    check("a restarted daemon reaches it without the list", until(lambda: d.input(24).get("state") == "playing" and d.input(24)["pictures"] > 30, 30), d.input(24))
+    # The daemon says so once the server has had the time to tell all it knows.
+    check("and then says that it is not listed", until(lambda: d.input(24).get("delisted") is True, 20) and d.input(24).get("state") == "playing", d.input(24))
+    twin.stop()
+    server.stop()
+    check("the sender and the server are gone", until(lambda: d.input(24).get("state") != "playing"), d.input(24).get("state"))
+    twin = other("Cam", 120)
+    up = time.time()
+    check("the sender alone is taken back", until(lambda: d.input(24).get("state") == "playing" and d.input(24)["pictures"] > 30, 60), "after %.1f s, %s" % (time.time() - up, d.input(24)))
+    d.end("twins")
+    twin.stop()
     subprocess.run(["ip", "link", "del", own], stderr=subprocess.DEVNULL)
     os.remove(settings)
     del os.environ["FREEMIX_ADMIN_TOKEN"]

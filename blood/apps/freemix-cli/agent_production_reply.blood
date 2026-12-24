@@ -216,7 +216,7 @@ priv struct AgentClock {
 @derive(std.Json)
 priv struct AgentClockPage { frame: str, offset: u64, total: u64, next_offset: Option<u64>, clocks: Vec<AgentClock>
     @std.Json(omit_empty: true) zone_changes: Vec<freemix.protocol.ClockZoneChange> = []
-    @std.Json(omit_empty: true) timecode: Option<freemix.protocol.ClockDeskTimecodeStatus> = .None }
+    @std.Json(omit_empty: true) timecode: Option<AgentTimecode> = .None }
 
 priv fn agent_clock_row(row: freemix.protocol.ClockDeskRow) -> AgentClock {
     let d = row.definition
@@ -270,7 +270,8 @@ priv fn agent_clock_row(row: freemix.protocol.ClockDeskRow) -> AgentClock {
 
 priv fn agent_clock_reply(args: std.json.Value, msg: freemix.protocol.ClockDeskResponse) -> AgentReply fails { AgentError } {
     if msg.offset != agent_page_start(args, "offset", freemix.protocol.MAX_CLOCK_DESK_CLOCKS)? { fail agent_wrong_reply() }
-    let out = AgentClockPage { frame: "${msg.frame}", offset: msg.offset, total: msg.total, next_offset: msg.next_offset(), clocks: [], zone_changes: msg.zone_changes.clone(), timecode: msg.timecode.clone() }
+    let out = AgentClockPage { frame: "${msg.frame}", offset: msg.offset, total: msg.total, next_offset: msg.next_offset(), clocks: [], zone_changes: msg.zone_changes.clone(), timecode: .None }
+    if msg.timecode is .Some(t) { out.timecode = .Some(agent_timecode_view(t)) }
     for row in msg.clocks { out.clocks.push(agent_clock_row(row)) }
     AgentReply { revision: msg.current_revision, data: agent_value(out)? }
 }
@@ -310,6 +311,7 @@ priv struct AgentFeedMapping {
 @derive(std.Json)
 priv struct AgentFeedHealth {
     fault: Option<str>
+    hint: Option<str>
     revision: str
     rows: str
     columns: str
@@ -376,7 +378,7 @@ priv fn agent_feed_source(row: freemix.protocol.FeedDeskSource) -> AgentFeedSour
     let detail: Option<AgentFeedHealth> = .None
     if row.detail is .Some(d) {
         detail = .Some(AgentFeedHealth {
-            fault: d.fault.clone(), revision: "${d.revision}", rows: "${d.rows}", columns: "${d.columns}",
+            fault: d.fault.clone(), hint: if d.fault is .Some(word) { .Some(agent_feed_hint(word)) } else { .None }, revision: "${d.revision}", rows: "${d.rows}", columns: "${d.columns}",
             age_ms: agent_decimal(d.age_ms), reads: "${d.reads}", failures: "${d.failures}",
             refused_pushes: "${d.refused_pushes}", reading: d.reading, next_read_ms: agent_decimal(d.next_read_ms),
             last_failure_ms: agent_decimal(d.failed_ms), alarm: d.alarm == .Some(true),
@@ -398,7 +400,14 @@ priv fn agent_feed_reply(path: str, args: std.json.Value, id: str, msg: freemix.
             for row in rows { out.sources.push(agent_feed_source(row)) }
             AgentReply { revision: msg.revision, data: agent_value(out)? }
         }
-        .Refused { fault } => fail agent_error(fault.code().token(), "The daemon refused: ${fault.message()}."),
+        .Refused { fault } => fail agent_feed_refused(fault),
+        .Grants { grants } => AgentReply { revision: msg.revision, data: agent_value(AgentFeedGrants {
+            run: "${msg.run}", folders: grants.folders.clone(), hosts: grants.hosts.clone(), secrets: grants.secrets.clone(), may_map: grants.open.clone(),
+            sources: grants.sources.clone(), mappings: grants.mappings.clone(), saved: grants.saved })? }
+        .Test { found } => AgentReply { revision: msg.revision, data: agent_value(AgentFeedTest {
+            source: found.id.clone(), ready: found.ready, fault: found.fault.clone(), hint: if found.fault is .Some(word) { .Some(agent_feed_hint(word)) } else { .None },
+            columns: found.columns.clone(), more_columns: found.more_columns, rows: "${found.rows}", sample: found.sample.clone() })? }
+        .Kept { id: name } => AgentReply { revision: msg.revision, data: agent_value(AgentFeedKept { name: name.clone() })? }
         .Taken { mapping, serial } => AgentReply { revision: msg.revision, data: agent_value(AgentDataTaken { mapping: mapping.clone(), serial: "${serial}" })? }
         .Preview { preview } => {
             let out = AgentDataPreview { mapping: preview.mapping.clone(), ready: preview.ready, row: agent_decimal(preview.row), rows: "${preview.rows}",
@@ -512,6 +521,7 @@ priv fn agent_script_reply(path: str, args: std.json.Value, msg: freemix.protoco
     }
     let script = agent_id(args, "script")?
     if path == "scripts.wat" { return agent_wat_reply(script, msg)? }
+    if path == "scripts.try" { return agent_trial_reply(script, agent_has(args, "trial"), msg)? }
     if msg.reply is .Unknown { script: other } && other == script { fail agent_error("not_found", "There is no script with this ID.") }
     let .Detail { detail } = msg.reply else { fail agent_wrong_reply() }
     if detail.row.script != script || detail.page != 0 { fail agent_wrong_reply() }
@@ -588,12 +598,12 @@ priv fn agent_production_reply(path: str, args: std.json.Value, id: str, server:
             m.validate() catch { _ => fail agent_wrong_reply() }
             .Some(agent_clock_reply(args, m)?)
         }
-        .FeedDesk(m) if path is "feeds.mappings" | "data.mappings" | "feeds.sources" | "data.sources" | "data.preview" | "data.refresh" | "data.select" && m.request_id == id => {
+        .FeedDesk(m) if agent_feed_owns(path) && m.request_id == id => {
             m.validate() catch { _ => fail agent_wrong_reply() }
             if m.server != server { fail agent_wrong_reply() }
             .Some(agent_feed_reply(path, args, id, m)?)
         }
-        .ScriptDesk(m) if path is "scripts.list" | "scripts.get" | "scripts.log" | "scripts.send" | "scripts.wat" && m.request_id == id => {
+        .ScriptDesk(m) if path is "scripts.list" | "scripts.get" | "scripts.log" | "scripts.send" | "scripts.wat" | "scripts.try" && m.request_id == id => {
             m.validate() catch { _ => fail agent_wrong_reply() }
             if m.server != server { fail agent_wrong_reply() }
             .Some(agent_script_reply(path, args, m)?)

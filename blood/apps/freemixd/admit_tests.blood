@@ -144,9 +144,13 @@ test "admission: a sender's name is pinned to the one place where it was found, 
             assert at_state(lost) == "checking"
             Admissions.placed(Admissions.seek()[0], .Missing, 8_500)
             assert at_state(lost).contains("lists no sender")
-            Admissions.elsewhere([id])
+            Admissions.listing([], [id], [])
+            assert at_state(id) == "ready: the discovery server does not list it; it is reached at its address"
+            Admissions.listing([id], [id], [])
             assert at_state(id) == "ready: another sender now announces this name; it is not followed"
-            Admissions.elsewhere([])
+            Admissions.listing([id], [id], [id])
+            assert at_state(id) == "ready: another sender lists this address under its own name; the admitted one is still used"
+            Admissions.listing([], [], [])
             assert at_state(id) == "ready"
         }
         // The restarted daemon does not look the name up again.

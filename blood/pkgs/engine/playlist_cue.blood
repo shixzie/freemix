@@ -105,9 +105,11 @@ pub fn movies_ahead(show: ShowState) -> Vec<MovieAhead> {
 
 /// Whether the movie on air was joined in its middle, because its time had
 /// come before the show ran. Its schedule goes on while its reader opens.
+/// So does that of the item after it: the joined one may have been so near
+/// its end that no reader could be opened ahead for the next.
 pub fn joined_late(show: ShowState, input: freemix.types.InputId) -> bool {
     let .Playing { take, .. } = show.playlist.state else { return false }
-    show.playlist.joined_frames(take) > 0 && show.playlist.followed_movie() == .Some(input)
+    (show.playlist.joined_frames(take) > 0 || show.after_late_take == .Some(take)) && show.playlist.followed_movie() == .Some(input)
 }
 
 /// The first frame that `input`'s reader was put on and still waits at.

@@ -207,7 +207,7 @@ test "feed desk: a write made while the operator chose again is not offered" {
         // The worker has taken its work when the order arrives.
         let .Some(work) = DataFeeds.next() else { assert false; return }
         assert fd_send(show, .Graphics, fd_order(show, .Row { row: 2 })?) is .None
-        feed_turn(mut desk, launch, move work)
+        provide { freemix.data.ProviderTrial.Off } { feed_turn(mut desk, launch, move work) }
         assert DataFeeds.ready() is .None
         feed_turn_at(mut desk, launch, 100)
         let .Some(batch) = DataFeeds.ready() else { assert false; return }

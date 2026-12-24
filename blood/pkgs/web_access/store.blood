@@ -14,6 +14,8 @@ pub enum StoreError {
     Unsafe { path: str }
     Malformed { path: str }
     Io { path: str }
+    /// A file of access tokens that cannot be used.
+    Tokens { path: str }
 }
 
 pub fn StoreError.message(error: StoreError) -> str {
@@ -22,6 +24,7 @@ pub fn StoreError.message(error: StoreError) -> str {
         .Unsafe { path } => "`${path}` must be private to its owner and must not be a link",
         .Malformed { path } => "`${path}` is not a valid web device store",
         .Io { path } => "could not access `${path}`",
+        .Tokens { path } => "`${path}` must be a JSON object with different `operator` and `viewer` tokens of 32 characters or more; delete a damaged one to get new tokens",
     }
 }
 

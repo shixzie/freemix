@@ -2,12 +2,13 @@ namespace freemix_cli_main
 
 // Reading material for an agent. Methods appear here only if the launch grants
 // allow them, exactly as in `agent search` without --all. The guides are the
-// same for everyone. Nothing here opens a connection or shows live show data.
+// same for everyone. Only the still of a title is asked of the daemon.
 
 priv const MCP_URI_METHODS: str = "freemix://methods"
 priv const MCP_URI_CODE: str = "freemix://code-mode"
 priv const MCP_URI_GRANTS: str = "freemix://grants"
 priv const MCP_URI_ERRORS: str = "freemix://errors"
+priv const MCP_URI_TITLES: str = "freemix://titles"
 priv const MCP_URI_CANCELLED: str = "freemix://cancelled"
 
 priv const MCP_JSON: str = "application/json"
@@ -80,6 +81,7 @@ A failed tool result has `isError: true` and this object, as structured content 
 - `path`: the method that failed, if there is one.
 - `currentRevision`: the show's revision, if the daemon gave it.
 - `reason`: the daemon's stable word for why it refused, if it gave one, such as `marks_missing` or `media_missing`. For replay, `message` then says what is wrong.
+- `hint`: what to do about it, for the methods on title data.
 - `completed`: receipts of changes accepted before the failure. They stand. Do not send them again.
 
 A request that breaks the MCP protocol gets a JSON-RPC error instead, and no tool runs.
@@ -143,7 +145,39 @@ priv fn mcp_resources(s: McpSession, params: std.json.Value) -> str fails { McpF
 
 priv fn mcp_templates(params: std.json.Value) -> str fails { McpFault } {
     mcp_one_page(params)?
-    "\"resourceTemplates\":[{\"uriTemplate\":\"${MCP_URI_METHODS}/{domain}\",\"name\":\"methods-by-domain\",\"title\":\"FreeMix methods of one domain\",\"description\":\"The methods of one domain with input schemas. The domain is the part of a method before the dot.\",\"mimeType\":\"${MCP_JSON}\"}]"
+    "\"resourceTemplates\":[{\"uriTemplate\":\"${MCP_URI_METHODS}/{domain}\",\"name\":\"methods-by-domain\",\"title\":\"FreeMix methods of one domain\",\"description\":\"The methods of one domain with input schemas. The domain is the part of a method before the dot.\",\"mimeType\":\"${MCP_JSON}\"},{\"uriTemplate\":\"${MCP_URI_TITLES}/{title}/preview\",\"name\":\"title-preview\",\"title\":\"Still of a title\",\"description\":\"A title with its present values as a PNG of at most 320 by 180. The title is its ID from titles.list. Needs the graphics-read grant.\",\"mimeType\":\"image/png\"}]"
+}
+
+/// The ID in `freemix://titles/ID/preview`, written in the one plain way.
+priv fn mcp_title_uri(uri: str) -> Option<str> {
+    if !uri.starts_with("${MCP_URI_TITLES}/") || !uri.ends_with("/preview") { return .None }
+    let from = MCP_URI_TITLES.len() + 1
+    if uri.len() < from + 9 { return .None }
+    let id = uri[from..uri.len() - 8].clone()
+    let n = std.num.parse_u64(id) ?? 0
+    if n == 0 || "${n}" != id { .None } else { .Some(id) }
+}
+
+/// One method, by the way of a tool call.
+priv fn mcp_ask(method: str, args: std.json.Value) -> std.json.Value needs { AgentTools } fails { AgentError } {
+    let call = std.json.object()
+    call.push("method", agent_string(method))
+    call.push("args", args)
+    AgentTools.call(AGENT_CALL, call.finish())?
+}
+
+/// Reads the title's revision and then its still, with the same methods and
+/// grants as a tool call.
+priv fn mcp_title_still(uri: str, title: str) -> str needs { AgentTools } fails { McpFault } {
+    let ask = std.json.object()
+    ask.push("title", agent_string(title))
+    let shown = mcp_ask("titles.get", ask.finish()) catch { e => fail mcp_fault(MCP_INTERNAL, "${e.code}: ${e.message}") }
+    let want = std.json.object()
+    want.push("title", agent_string(title))
+    want.push("titleRevision", agent_string(agent_text(shown, "titleRevision") catch { e => fail mcp_fault(MCP_INTERNAL, e.message) }))
+    let still = mcp_ask("titles.preview", want.finish()) catch { e => fail mcp_fault(MCP_INTERNAL, "${e.code}: ${e.message}") }
+    let png = agent_text(still, "base64") catch { e => fail mcp_fault(MCP_INTERNAL, e.message) }
+    "\"contents\":[{\"uri\":${std.json.encode(uri)},\"mimeType\":\"image/png\",\"blob\":${std.json.encode(png)}}]"
 }
 
 @derive(std.Json)
@@ -287,9 +321,10 @@ priv fn mcp_errors_text() -> str {
 /// Newest last.
 priv fn mcp_reports_text(s: McpSession) -> str { "{\"cancelled\":[${std.text.join(s.reports, ",")}]}" }
 
-priv fn mcp_read_resource(s: McpSession, params: std.json.Value, modern: bool) -> str fails { McpFault } {
+priv fn mcp_read_resource(s: McpSession, params: std.json.Value, modern: bool) -> str needs { AgentTools } fails { McpFault } {
     let uri = mcp_text(params, "uri") ?? ""
     if uri == "" { fail mcp_fault(MCP_PARAMS, "resources/read needs the resource's uri.") }
+    if mcp_title_uri(uri) is .Some(title) { return mcp_title_still(uri, title)? }
     let found: Option<(str, str)> = match uri {
         "freemix://methods" => .Some((MCP_JSON.clone(), mcp_index(s))),
         "freemix://code-mode" => .Some(("text/plain", agent_code_help())),

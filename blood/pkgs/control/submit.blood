@@ -280,6 +280,7 @@ pub fn tick_control_in_place(
     commit_script_clock(mut core, mut tick)
     check_trigger_grants(mut core)
     commit_input_triggers(mut core, mut tick)
+    step_script_trials(mut core)
     move tick
 }
 

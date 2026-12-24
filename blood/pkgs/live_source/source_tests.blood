@@ -442,3 +442,24 @@ test "a clip looks the same whether or not its pictures' memory is reused" {
         assert seen[0].len() == 25 && seen[0] == seen[1]
     } } }
 }
+
+priv fn sized(w: u64, h: u64, num: u64) -> SourceSpec {
+    SourceSpec { input: .Url("rtsp://127.0.0.1/a"), video: .Some(Canvas { width: w, height: h, rate: freemix.types.FrameRate { num, den: 1 } }) }
+}
+
+test "waiting pictures are bounded by bytes, and never below what an uneven stream needs" {
+    assert picture_places(sized(1920, 1080, 30)) == 6 && picture_places(sized(1920, 1080, 60)) == 6
+    assert picture_places(sized(2560, 1440, 30)) == 4 && picture_places(sized(3840, 2160, 30)) == 4
+    assert picture_places(sized(3840, 2160, 60)) == 6
+    let deep = sized(1920, 1080, 30)
+    if deep.video is .Some(c) { c.deep = true; deep.video = .Some(c) }
+    assert picture_places(deep) == 4
+    // Eight 2160p30 sources fit the daemon, the ninth is refused with a reason that stays.
+    let t = Table {}
+    for _ in 0..8u64 { let _ = open_source(mut t, sized(3840, 2160, 30))? }
+    assert (try open_source(mut t, sized(3840, 2160, 30))) is .Err(.Capacity)
+    assert (try open_source(mut t, sized(3840, 2160, 30))) is .Err(.Capacity) && t.sources.len() == 8
+    let s = Source { id: 1, spec: sized(3840, 2160, 30), repeat: false, paused: false, probes: Map.new() }
+    for _ in 0..9u64 { keep_buffer(mut s, Vec.zeroed_u8(run_bytes(s))) }
+    assert picture_bytes(s) == 4 * 3840 * 2160 * 4 && picture_bytes(s) <= most_bytes(s.spec)
+}

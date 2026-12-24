@@ -15,6 +15,16 @@ final class Sent: @unchecked Sendable {
     func take() -> [UInt8] { lock.withLock { let out = bytes; bytes = []; return out } }
 }
 
+final class Zones: @unchecked Sendable {
+    private let lock = NSLock()
+    private var texts: [Int: String] = [:]
+    func add(_ event: HUIHostEvent) {
+        guard case let .largeDisplay(slices) = event else { return }
+        lock.withLock { for (zone, letters) in slices { texts[Int(zone)] = letters.map(\.string).joined() } }
+    }
+    func all() -> [(Int, String)] { lock.withLock { texts.sorted { $0.key < $1.key } } }
+}
+
 let arguments = CommandLine.arguments
 if arguments.count == 2 && arguments[1] == "surface" {
     let actions: [HUISurfaceEvent] = [
@@ -43,8 +53,16 @@ if arguments.count == 2 && arguments[1] == "surface" {
     try await Task.sleep(for: .milliseconds(500))
     print("reply \(hex(sent.take()))")
     for (i, strip) in surface.model.channelStrips.enumerated() {
-        print("strip \(i + 1) name [\(strip.nameDisplay.stringValue)] fader \(strip.fader.level) mute \(strip.mute) select \(strip.select) rec \(strip.recordReady) lights \(strip.vPotDisplay.leds)")
+        print("strip \(i + 1) name [\(strip.nameDisplay.stringValue)] fader \(strip.fader.level) mute \(strip.mute) select \(strip.select) rec \(strip.recordReady) lights \(strip.vPotDisplay.leds) meter \(strip.levelMeter.left) \(strip.levelMeter.right)")
     }
+    print("time [\(surface.model.timeDisplay.timeString.stringValue)] timecode light \(surface.model.timeDisplay.timecode)")
+    print("top [\(surface.model.largeDisplay.top.stringValue)]")
+    // Its model takes no zone above 3 (`update(slice:newChars:)`), so the lower
+    // line is read from its decoder.
+    let zones = Zones()
+    let decoder = HUIHostEventDecoder(eventHandler: { zones.add($0) })
+    for event in MIDI1Parser().parsedEvents(in: bytes) { decoder.midiIn(event: event) }
+    for (zone, text) in zones.all() { print("zone \(zone) [\(text)]") }
     print("play \(surface.model.transport.play) record \(surface.model.transport.record) punch-in \(surface.model.state(of: .transport(.punchIn)))")
 } else {
     FileHandle.standardError.write(Data("usage: hui-reference surface | host HEX\n".utf8))

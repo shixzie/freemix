@@ -28,7 +28,7 @@ pub fn language_wanted(req: http.Request) -> Option<http.Response> needs { freem
 
 /// The pages of `LocalizedBrowser` that a person opens.
 priv fn spoken_page(path: str) -> bool {
-    page(path, false) || path == "/" || path == "/pair" || path == "/titles" || path == "/replay" || path == ROOM || path == SLIDES || path == LISTEN || mixer_path(path) || tally_path_input(path) is .Some(_)
+    page(path, false) || path == "/" || path == "/pair" || path == "/titles" || path == "/replay" || path == ROOM || path == SLIDES || path == LISTEN || desk_page(path) || mixer_path(path) || tally_path_input(path) is .Some(_)
 }
 
 /// The page in one of the built-in languages.
@@ -57,7 +57,7 @@ pub fn localized_start_page(ca: bool, wanted: str) -> http.Response needs { free
     let page = localized(marked_start_page(ca, freemix.catalog.catalog_language(tag) == "es"), tag, "web")
     let links = ""
     for other in freemix.catalog.Catalogs.loaded() {
-        if other != "en" && other != "es" && other != tag { links.push("<a lang='${other}' aria-describedby='${guide_id("link.language")}' href='/?lang=${other}'>${other}</a>") }
+        if other != "en" && other != "es" && other != tag { links.push("<a lang='${other}' aria-describedby='${freemix.catalog.page_guide_id("link.language")}' href='/?lang=${other}'>${other}</a>") }
     }
     if links.is_empty() { return page }
     let .Text(text) = page.body.clone() else { return page }

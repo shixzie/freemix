@@ -21,15 +21,7 @@ pub fn bgra8_to_rgba8(src: [u8], mut dst: [u8], pixels: u64) {
 
 /// Swaps R and B of every packed 4-byte pixel in place; self-inverse.
 pub fn swap_rb_inplace(mut pixels: [u8]) {
-    let count = pixels.len() / 4
-    let i: u64 = 0
-    while i < count {
-        let at = i * 4
-        let r = pixels[at]
-        pixels[at] = pixels[at + 2]
-        pixels[at + 2] = r
-        i += 1
-    }
+    camera_pixels_inplace(mut pixels, true, false)
 }
 
 pub fn rgba8_to_bgra8_vec(src: [u8], pixels: u64) -> Vec<u8> {

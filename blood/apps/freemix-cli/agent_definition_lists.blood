@@ -97,6 +97,12 @@ priv fn ad_list_specs(mut out: Vec<AgentSpec>) {
             agent_param("input", .Id, "Input ID of one list.", true),
             agent_param("search", .Text { bytes: freemix.protocol.MAX_LIST_EDIT_SEARCH_BYTES }, "Only items whose number or title holds every word. Needs input.", true),
         ])))
+    let index = agent_param("index", .Int { low: 0, high: freemix.protocol.MAX_MEDIA_LIST_ITEMS.to_i64() - 1 }, "Position from 0. Without it, at the end.", true)
+    out.push(ad_list_write("medialists.insert", "Adds files of the project to a list.", [
+        agent_param("files", .Array { limit: freemix.protocol.MAX_MEDIA_LIST_ITEMS }, "Objects with uri (asset://FILE) and optionally title, markIn and markOut (frames of the file)."), index.clone()]))
+    out.push(ad_list_write("medialists.importM3u", "Adds the files that an M3U playlist names. Only files in the project's assets are taken.", [
+        agent_param("text", .Text { bytes: freemix.protocol.MAX_LIST_EDIT_TEXT_BYTES }, "The playlist's text."),
+        agent_param("folder", .Text { bytes: 1024 }, "Where its relative paths start within the project's assets. Without it, at the top.", true), index]))
     out.push(ad_list_write("medialists.remove", "Removes items from a list. The files stay. ${live}", [agent_param("items", items.clone(), "Item IDs.")]))
     out.push(ad_list_write("medialists.reorder", "Puts the items in another order.", [agent_param("items", items, "Every item ID once, in the new order.")]))
     out.push(ad_list_write("medialists.trim", "Sets both marks of an item. ${live}", [item.clone(),
@@ -141,6 +147,25 @@ priv fn ad_list_items(args: std.json.Value) -> Vec<u32> fails { AgentError } {
     out
 }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct AdListFile { uri: str, title: Option<str> = .None, mark_in: u64 = 0, mark_out: Option<u64> = .None }
+
+priv fn ad_list_files(args: std.json.Value) -> Vec<freemix.protocol.ListEditItem> fails { AgentError } {
+    let out: Vec<freemix.protocol.ListEditItem> = []
+    for row in gx_rows<AdListFile>(args, "files", freemix.protocol.MAX_MEDIA_LIST_ITEMS)? {
+        // Never a path of the daemon's machine.
+        if !row.uri.starts_with("asset://") { fail agent_bad("files") }
+        out.push(freemix.protocol.ListEditItem { uri: row.uri.clone(), title: row.title.clone(), mark_in: row.mark_in, mark_out: row.mark_out })
+    }
+    out
+}
+
+priv fn ad_list_index(args: std.json.Value) -> Option<u32> fails { AgentError } {
+    if !agent_has(args, "index") { return .None }
+    .Some(gx_int(args, "index", 0, freemix.protocol.MAX_MEDIA_LIST_ITEMS.to_i64() - 1)?.to_u32())
+}
+
 priv fn ad_list_options(args: std.json.Value) -> freemix.protocol.MediaListOptionsSpec fails { AgentError } {
     let seed: Option<u64> = .None
     if agent_has(args, "shuffleSeed") { seed = .Some(agent_counter(args, "shuffleSeed")?) }
@@ -163,6 +188,8 @@ priv fn ad_list_options(args: std.json.Value) -> freemix.protocol.MediaListOptio
 priv fn ad_list_operation(path: str, args: std.json.Value) -> freemix.protocol.ListEditOperation fails { AgentError } {
     let last = freemix.protocol.MAX_MEDIA_FRAME.to_i64()
     match path {
+        "medialists.insert" => .Insert { items: ad_list_files(args)?, index: ad_list_index(args)? },
+        "medialists.importM3u" => .ImportM3u { text: agent_text(args, "text")?, folder: if agent_has(args, "folder") { agent_text(args, "folder")? } else { "" }, index: ad_list_index(args)? },
         "medialists.remove" => .Remove { items: ad_list_items(args)? },
         "medialists.reorder" => .Reorder { items: ad_list_items(args)? },
         "medialists.trim" => {

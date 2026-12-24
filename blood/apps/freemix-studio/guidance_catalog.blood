@@ -186,7 +186,7 @@ priv fn guide_mixer_entries(mut o: Vec<GuideEntry>) {
     let rows = MD_ROWS.to_i64()
     guide_add(mut o, "audio.back", MD_BACK, 1, .Open, "Previous channels", "Canales anteriores", "Shows the channels before.", "Muestra los canales anteriores.")
     guide_add(mut o, "audio.next", MD_NEXT, 1, .Open, "Next channels", "Canales siguientes", "Shows the next channels.", "Muestra los canales siguientes.")
-    guide_add(mut o, "audio.clear", MD_CLEAR, 1, .Audio, "Clear solo", "Quitar solos", "Turns off the solo of every input, on all pages.", "Quita el solo de todas las entradas, en todas las páginas.")
+    guide_add(mut o, "audio.clear", MD_CLEAR, 1, .Audio, "Clear solo", "Quitar solos", "Turns off every solo, on all pages.", "Quita todos los solos, en todas las páginas.")
     guide_add(mut o, "audio.set", MD_SET, 1, .Audio, "Apply channel settings", "Aplicar ajustes del canal", "Sends the settings below to the live mix.", "Envía los ajustes de abajo a la mezcla en directo.")
     guide_add(mut o, "audio.reload", MD_RELOAD, 1, .Open, "Reload channel settings", "Recargar ajustes del canal", "Drops what you typed.", "Descarta lo que escribiste.")
     guide_add(mut o, "audio.keep", MD_KEEP, 1, .Audio, "Keep my channel settings", "Conservar mis ajustes del canal", "Keeps your values over another operator's. Then set.", "Conserva tus valores frente a los de otro operador. Luego aplica.")
@@ -196,7 +196,7 @@ priv fn guide_mixer_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "audio.softer", MD_SOFTER, 1, .Audio, "Channel softer by 1 dB", "Bajar canal 1 dB", "Lowers the chosen fader at once.", "Baja el fader elegido al instante.")
     guide_add(mut o, "audio.row", MD_ROW, rows + 1, .Open, "Channel line {n}", "Línea de canal {n}", "Opens the settings of this channel. The last line is Master.", "Abre los ajustes de este canal. La última línea es el Máster.")
     guide_add(mut o, "audio.fader", MD_FADER, rows + 1, .Audio, "Fader {n}", "Fader {n}", "Acts at once. Drag, or use the arrow keys.", "Actúa al instante. Arrastra o usa las flechas.")
-    guide_add(mut o, "audio.mute", MD_MUTE, rows + 1, .Audio, "Mute {n}", "Silenciar {n}", "Silences this channel at once.", "Silencia este canal al instante.")
+    guide_add(mut o, "audio.mute", MD_MUTE, rows + 1, .Audio, "Mute {n}", "Silenciar {n}", "Silences this channel in every mix. Its own recordings, solo, headphones and intercom keys still carry it.", "Silencia este canal en todas las mezclas. Sus grabaciones propias, el solo, los auriculares y el intercomunicador lo siguen llevando.")
     guide_add(mut o, "audio.solo", MD_SOLO, rows, .Audio, "Solo {n}", "Solo {n}", "Solos this input. In place, this changes Program.", "Pone en solo esta entrada. En modo directo cambia Programa.")
 }
 

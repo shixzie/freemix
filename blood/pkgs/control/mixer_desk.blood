@@ -22,6 +22,10 @@ pub fn mixer_action(operation: freemix.protocol.MixerCommand) -> freemix.auth.Ac
     match operation {
         .Patch { .. } => channel_patch_action(),
         .Aux { change: .Name { .. }, .. } => .EditProject,
+        .Group { change: .Gain { .. }, .. } => .AudioGain,
+        .Group { change: .Mute { .. }, .. } => .AudioMute,
+        .Group { change: .Solo { .. }, .. } => .AudioMixer,
+        .Group { .. } => .EditProject,
         .Strip { change: .Gain { .. }, .. } | .Bus { change: .Gain { .. }, .. } | .Master { change: .Gain { .. } }
         | .Aux { change: .Gain { .. }, .. } => .AudioGain,
         .Strip { change: .Mute { .. }, .. } | .Bus { change: .Mute { .. }, .. } | .Master { change: .Mute { .. } }
@@ -146,10 +150,22 @@ pub fn mixer_plan(operation: freemix.protocol.MixerCommand, show: freemix.engine
             .Mute { muted } => .Mute { muted },
             .Name { name } => .Name { name: name.clone() },
         } }] }),
+        .Group { group, change } => .Ok(ControlCommandPlan { commands: [.StripGroup { group, change: match change {
+            .Create { name } => .Create { name: name.clone() },
+            .Name { name } => .Name { name: name.clone() },
+            .Strip { input, member } => .Strip { input: wire_input(input)?, member },
+            .Delete => .Delete,
+            .Gain { gain_millidb } => .Gain { gain_millidb: gain_millidb.to_i64() },
+            .Mute { muted } => .Mute { muted },
+            .Solo { soloed } => .Solo { soloed },
+        } }] }),
         .ClearSolo => {
             let commands: Vec<freemix.engine.EngineCommand> = []
             for row in show.inputs {
                 if row.strip.soloed { commands.push(.SetStripSolo { input: row.id, soloed: false }) }
+            }
+            for group in 1..=freemix.protocol.MIXER_GROUPS.to_u64() {
+                if show.strip_group(group.to_u8()) is .Some(row) && row.soloed { commands.push(.StripGroup { group: group.to_u8(), change: .Solo { soloed: false } }) }
             }
             // Pressing it twice must not be an error, and a plan needs a step.
             if commands.is_empty() {
@@ -240,6 +256,24 @@ priv fn mixer_auxiliary(show: freemix.engine.ShowState) -> Vec<freemix.protocol.
     move out
 }
 
+priv fn mixer_group(show: freemix.engine.ShowState, group: u8) -> Option<freemix.protocol.MixerGroupState> {
+    let row = show.strip_group(group)?
+    let parent: Option<u8> = if row.parent is .Some(p) && p >= 1 && p <= freemix.protocol.MIXER_GROUPS.to_u64() { .Some(p.to_u8()) } else { .None }
+    .Some(freemix.protocol.MixerGroupState {
+        group, used: freemix.engine.strip_group_used(show, group), name: title_label(row.name, "Group ${group}"), muted: row.muted, soloed: row.soloed, parent,
+        gain_millidb: mixer_level(row.gain, freemix.protocol.MAX_MIXER_SEND_MILLIDB),
+        strips: freemix.engine.strip_group_members(show, group).map { id => snapshot_wire_input(id) },
+    })
+}
+
+priv fn mixer_groups(show: freemix.engine.ShowState) -> Vec<freemix.protocol.MixerGroupState> {
+    let out: Vec<freemix.protocol.MixerGroupState> = []
+    for group in 1..=freemix.protocol.MIXER_GROUPS.to_u64() {
+        if mixer_group(show, group.to_u8()) is .Some(state) { out.push(state) }
+    }
+    move out
+}
+
 /// One entry per event of a single revision, in order. `None` marks events
 /// that change no mixer control and those a later one supersedes. If the
 /// changes do not fit one batch together, the last is `Stale` and the others
@@ -250,6 +284,7 @@ pub fn mixer_changes_from_events(show: freemix.engine.ShowState, events: Vec<fre
     let inputs: Vec<freemix.types.InputId> = []
     let buses: Vec<freemix.types.BusId> = []
     let auxiliary: Vec<freemix.types.BusId> = []
+    let groups: Vec<u8> = []
     let master = false
     let last: Option<u64> = .None
     let bytes: u64 = 0
@@ -269,6 +304,12 @@ pub fn mixer_changes_from_events(show: freemix.engine.ShowState, events: Vec<fre
                 if bus.value > freemix.protocol.MIXER_AUX_SENDS.to_u64() { continue }
                 let .Some(state) = mixer_aux(show, bus.value.to_u8()) else { continue }
                 .Aux { state }
+            },
+            .StripGroupChanged { group } => {
+                if groups.contains(group) { continue }
+                groups.push(group)
+                let .Some(state) = mixer_group(show, group) else { continue }
+                .Group { state }
             },
             .BusChanged { bus, .. } => {
                 if buses.contains(bus) { continue }
@@ -331,7 +372,7 @@ priv fn bus_page(show: freemix.engine.ShowState, offset: u32) -> freemix.protoco
 
 /// Answers a mixer query from one consistent show at `revision`. An offset
 /// past the end gives an empty page at the end. A patch answer leaves the aux
-/// buses out, because someone who may only edit the project can ask for it.
+/// buses and groups out, because someone who may only edit the project can ask for it.
 pub fn mixer_query_reply(show: freemix.engine.ShowState, server: freemix.protocol.ServerIdentity, revision: u64,
     request: freemix.protocol.MixerDeskRequest) -> Result<freemix.protocol.MixerDeskMessage, ControlRefusal> {
     if (try request.validate()).is_err() {
@@ -346,7 +387,9 @@ pub fn mixer_query_reply(show: freemix.engine.ShowState, server: freemix.protoco
         .Patch { input } => freemix.protocol.MixerReply.Patch { state: channel_patch_state(show, input)? },
     }
     let auxiliary: Vec<freemix.protocol.MixerAuxState> = if reply is .Patch { .. } { [] } else { mixer_auxiliary(show) }
+    let groups: Vec<freemix.protocol.MixerGroupState> = if reply is .Patch { .. } { [] } else { mixer_groups(show) }
     .Ok(freemix.protocol.MixerDeskMessage {
+        groups,
         request_id: request.request_id.clone(), server: server.clone(), revision, master: mixer_master(show), auxiliary, reply,
     })
 }

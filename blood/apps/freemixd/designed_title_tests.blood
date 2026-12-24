@@ -326,3 +326,23 @@ test "runtime title: a closed title stays closed after a restart and opens when 
         assert next.title_index(dtl_input()) is .Some(_)
     }
 }
+
+test "runtime title: without media a title from a template file says that it needs media, and no other input does" {
+    provide { MediaDriver.Generated } {
+        let p = dtl_project()?
+        let live = new_media()
+        let show = with_input(freemix.engine.from_project(p)?, .CreateDesignedTitle { input: dtl_input(), name: "Logo", design: dtl_design(77, "") })
+        assert MediaDriver.catalogue(mut live, show, p) is .None && live.inactive_inputs.is_empty()
+        show.inputs[0].saved_kind = .Some(.Title { title: freemix.model.TitleInput { template_uri: "asset://titles/lower.fmtitle" } })
+        for _ in 0..3u64 {
+            let _ = MediaDriver.catalogue(mut live, show, p)
+            assert live.inactive_inputs.len() == 1
+            let .Some(issue) = input_issue(describe_media(live).inputs, show.inputs[0].id.value) else { assert false; return }
+            assert issue.reason == .Some(.NeedsNativeMedia)
+        }
+        // Closed, or replaced by something that is no file, it has nothing to say.
+        show.inputs[0].lifecycle.closed = true
+        let _ = MediaDriver.catalogue(mut live, show, p)
+        assert live.inactive_inputs.is_empty()
+    }
+}

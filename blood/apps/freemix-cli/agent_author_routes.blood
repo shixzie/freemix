@@ -87,7 +87,7 @@ priv fn au_route_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("audioRoutes.removeChannel", "Removes an intercom channel and lifts its keys. A project edit.", .Audio, GX_EDIT, true, [au_route_channel()]))
     out.push(agent_spec("audioRoutes.key", "Opens or closes the voice of an input on an intercom channel, live. With holdMs it closes by itself unless it is repeated.",
         .Audio, "audio", true, [au_route_channel(), agent_param("input", .Id, "Input that talks."),
-            agent_param("generation", .Counter, "The input's generation. Refused if the input was replaced or reopened since."),
+            agent_param("generation", .Counter, "The input's generation from dsp.get. Refused if the input was replaced or reopened since."),
             agent_param("down", .Flag, "True talks, false stops."),
             agent_param("holdMs", .Int { low: 1, high: freemix.protocol.MAX_AUDIO_ROUTE_HOLD_MS.to_i64() }, "Milliseconds until the key goes up. Without it the key stays down.", true)]))
     out.push(agent_spec("audioRoutes.setPatch", "Replaces the patch from the buses to the multichannel playback device. A project edit.", .Audio, GX_EDIT, true,

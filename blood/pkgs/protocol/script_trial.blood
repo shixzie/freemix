@@ -1,0 +1,79 @@
+namespace freemix.protocol
+
+// A dry run of a script (RC-010): what it would do if it were started now,
+// found on a copy of the show. The daemon works on it for a little of each
+// frame, so ask again with the number of the trial until it is over.
+
+pub const MAX_SCRIPT_TRIAL_LINES: u64 = 128
+pub const MAX_SCRIPT_TRIAL_TEXT: u64 = 240
+pub const MAX_SCRIPT_TRIAL_SECONDS: u32 = 600
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScriptTrialRequest {
+    /// 0 starts a trial, in place of the one this session had.
+    pub trial: u64 = 0
+    /// How much show time to look at. Waits take no real time.
+    @std.Json(omit_empty: true) pub seconds: Option<u32> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptTrialLine {
+    /// Frames of show time after the first action could happen.
+    pub at: u64
+    /// `command`, `said` or `waits`.
+    pub kind: str
+    /// The command in the words of the script language, what the script said,
+    /// or how many frames it waits.
+    pub text: str
+    /// Of a command: `accepted`, `refused`, or `dropped` because the run fails
+    /// before its next wait, and then nothing since the last wait is done.
+    @std.Json(omit_empty: true) pub verdict: Option<str> = .None
+    /// Of a refused command: the word for the reason, and the reason.
+    @std.Json(omit_empty: true) pub code: Option<str> = .None
+    @std.Json(omit_empty: true) pub reason: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptTrialReport {
+    pub trial: u64
+    pub script: u64
+    /// The show that was copied.
+    pub revision: u64
+    /// `running`, `done`, `failed`, or `cut` when the script would go on.
+    pub state: str
+    /// Why it failed, as a real run would report it, or the limit that cut it:
+    /// `rows`, `seconds` or `steps`.
+    @std.Json(omit_empty: true) pub issue: Option<str> = .None
+    @std.Json(omit_empty: true) pub message: Option<str> = .None
+    /// Empty while it runs.
+    pub lines: Vec<ScriptTrialLine>
+    /// Show time that passed, waits, instructions, and bytes of a module's memory.
+    pub frames: u64
+    pub waits: u32
+    pub instructions: u64
+    pub memory: u64
+}
+
+pub fn ScriptTrialRequest.validate(req: ScriptTrialRequest) fails { WireError } {
+    if req.seconds is .Some(n) && (n == 0 || n > MAX_SCRIPT_TRIAL_SECONDS || req.trial != 0) { fail bad_script_desk("seconds") }
+}
+
+pub fn ScriptTrialReport.validate(report: ScriptTrialReport) fails { WireError } {
+    if report.trial == 0 || report.script == 0 { fail bad_script_desk("trial") }
+    if !(report.state is "running" | "done" | "failed" | "cut") { fail bad_script_desk("state") }
+    if report.issue.is_some() != (report.state is "failed" | "cut") { fail bad_script_desk("issue") }
+    if report.issue is .Some(word) && !valid_label(word, MAX_SCRIPT_TRIAL_TEXT) { fail bad_script_desk("issue") }
+    if report.message is .Some(word) && !valid_label(word, MAX_SCRIPT_TRIAL_TEXT) { fail bad_script_desk("message") }
+    if report.lines.len() > MAX_SCRIPT_TRIAL_LINES {
+        fail WireError.TooManyItems { field: "lines", count: report.lines.len(), maximum: MAX_SCRIPT_TRIAL_LINES }
+    }
+    for line in report.lines {
+        if !(line.kind is "command" | "said" | "waits") || !valid_label(line.text, MAX_SCRIPT_TRIAL_TEXT) { fail bad_script_desk("lines") }
+        let command = line.kind == "command"
+        if command != (line.verdict is .Some("accepted") | .Some("refused") | .Some("dropped")) || (!command && line.verdict.is_some()) { fail bad_script_desk("verdict") }
+        let refused = line.verdict == .Some("refused")
+        if line.code.is_some() != refused || line.reason.is_some() != refused { fail bad_script_desk("reason") }
+        if line.code is .Some(code) && !script_desk_token(code) { fail bad_script_desk("code") }
+        if line.reason is .Some(why) && !valid_label(why, MAX_SCRIPT_TRIAL_TEXT) { fail bad_script_desk("reason") }
+    }
+}

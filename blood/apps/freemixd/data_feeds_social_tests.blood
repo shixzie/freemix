@@ -48,8 +48,8 @@ test "social feed: approving puts the newest message on the title, hiding takes 
     provide { std.tasks.PoolTasks, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), DataFeeds.Live(launch), FeedSecrets(launch),
         freemix.data.ProviderStreams.Live, SocialDesk.Live(social) } {
         provide { freemix.data.ProviderIo.Live } { provide { FeedFiles(launch) } { scope {
-            let desk = fork { feed_desk_turns(launch) }
-            let reader = fork { feed_read_jobs() }
+            let desk = fork { provide { freemix.data.ProviderTrial.Off } { feed_desk_turns(launch) } }
+            let reader = fork { provide { freemix.data.ProviderTrial.Off } { feed_read_jobs() } }
             defer DataFeeds.close()
             let show = feed_show(4, 9)
             let now: u64 = 0

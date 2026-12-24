@@ -1,0 +1,36 @@
+namespace freemixd_main
+
+priv fn pg_message(id: str, hidden: bool, on_air: bool, in_rotation: bool) -> SocialRow {
+    SocialRow { platform: "irc", source: "chat", message: id.clone(), author: "Ana <button>", handle: .None, body: "hi", at_ms: 0, hidden, on_air, in_rotation, pictures: SocialPicturesReport {} }
+}
+
+test "guidance web: every control of the moderation page explains itself, in every state" {
+    for title in ["none", "held", "detached"] { for produce in [true, false] { for live in [true, false] {
+        let view = SocialView {
+            sources: [], title: title.clone(), offset: 5, waiting: 40, pending: [pg_message("1", false, false, false)]
+            approved: [pg_message("2", true, false, false), pg_message("3", false, true, true), pg_message("4", false, false, false)]
+            blocked: [SocialBlockedRow { platform: "irc", source: "chat", author: "x", name: "X" }], moderate: true, produce,
+        }
+        for spanish in [false, true] {
+            let page = freemix.catalog.catalog_unmark(social_shell(social_page(view, "k", live), live), spanish)
+            assert freemix.catalog.page_unguided(page) == [] && !page.contains("<script")
+            // A page that reloads itself leads to a still one for its help.
+            assert page.contains(if live { "href='/social?lang=${if spanish { "es" } else { "en" }}#help'" } else { "href='#help'" })
+        }
+    } } }
+    let .Text(problem) = page_in_words(social_problem(401, social_tr("x", "y")), "es").body.clone() else { assert false; return }
+    assert freemix.catalog.page_unguided(problem) == [] && problem.contains("inicia sesión.")
+}
+
+test "guidance web: the tables of the guest, drawing and moderation pages say each thing once, in two languages" {
+    for rows in [guest_guides(), social_guides(), freemix.telestrator_web.ink_guides()] {
+        let keys: Vec<str> = []
+        for row in rows {
+            assert !keys.contains(row.key) && row.en != row.es && row.en.ends_with(".") && row.es.ends_with(".")
+            keys.push(row.key.clone())
+        }
+    }
+    // The drawing page, also when it only sends the person to sign in.
+    let .Text(page) = page_in_words(freemix.telestrator_web.ink_problem(401, social_tr("x", "y")), "en").body.clone() else { assert false; return }
+    assert freemix.catalog.page_unguided(page) == []
+}

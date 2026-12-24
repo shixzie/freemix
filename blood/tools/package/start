@@ -12,6 +12,22 @@ case "$state" in /*) ;; *) echo "freemix start: the state folder needs an absolu
 here=$(dirname "$(readlink -f "$0")")
 # lib/freemix/start on Linux, Contents/Resources/start on macOS.
 if [ -x "$here/../../bin/freemixd" ]; then bin=$(cd "$here/../../bin" && pwd); else bin=$(cd "$here/../MacOS" && pwd); fi
+# Without these a program ends with "Illegal instruction" and says nothing else.
+if [ "$(uname -sm)" = "Linux x86_64" ]; then
+    for need in avx2 bmi2 fma movbe; do
+        grep -qw -m1 "$need" /proc/cpuinfo || { echo "freemix start: this processor lacks $need; FreeMix needs an Intel Haswell, an AMD Zen or a newer one" >&2; exit 126; }
+    done
+fi
+# The loader's own words for a wrong C library ("not found", for a file that is there) help nobody.
+if [ "$(uname -s)" = Linux ] && ! "$bin/freemixd" --version >/dev/null 2>&1; then
+    if [ ! -e /lib64/ld-linux-x86-64.so.2 ] && [ "$(uname -m)" = x86_64 ]; then
+        echo "freemix start: this system has no GNU C library (glibc); FreeMix does not run with musl, as on Alpine" >&2
+    else
+        echo "freemix start: $bin/freemixd does not start; FreeMix needs glibc @GLIBC@ or newer. It says:" >&2
+        "$bin/freemixd" --version >&2 || true
+    fi
+    exit 126
+fi
 mkdir -p "$state"
 cd "$state"
 if [ ! -e tokens ]; then

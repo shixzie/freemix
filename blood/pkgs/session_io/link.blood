@@ -29,6 +29,8 @@ priv fn open_link(token: str, web: bool, now: u64) -> ControlLink
     let denied = freemix.server.AdmissionError.Unauthorized { detail: "bearer token refused" }
     if !token_shape(token) { fail denied }
     let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { fail denied }
+    // A paired device came through the web port and stays there.
+    if caller.web && !web { fail denied }
     let grant = if web { freemix.server.SessionServer.connect_web(token, now)? }
         else { freemix.server.SessionServer.connect(token, now)? }
     if grant.principal_id != caller.principal_id

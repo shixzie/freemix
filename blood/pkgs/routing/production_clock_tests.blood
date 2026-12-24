@@ -52,6 +52,6 @@ test "production clock: console commands carry what was read" {
     assert (try start.command([])).is_err() && ClockDeskAction.List.command([])?.is_none()
     let add = ClockDeskAction.Define { clock: .None, name: "Two", kind: .TimeOfDay { utc_offset_minutes: 0 }, format: .HoursMinutes }
     assert add.command([row.clone()])? is .Some(.Create { definition: d }) && d.clock == 2
-    assert start.role() == .Operator && add.role() == .Graphics && ClockDeskAction.List.role() == .Viewer
+    assert start.role() == .Operator && add.role() == .Graphics && ClockDeskAction.List.role() == .Viewer && ClockDeskAction.Zones.role() == .Graphics
     assert production_clocks_text([row]) == "clock 1 Show [down] -00:00:01 running, past its end\n"
 }

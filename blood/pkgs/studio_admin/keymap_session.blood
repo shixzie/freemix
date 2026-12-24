@@ -54,6 +54,7 @@ pub fn keymap_desk_levels(desk: freemix.protocol.MixerDeskView) -> Vec<freemix.a
     }
     for row in desk.buses { out.push(freemix.automation.KeymapDeskLevel { fader: .Bus(freemix.types.BusId { value: row.bus.value }), millidb: row.gain_millidb, muted: row.muted }) }
     for row in desk.auxiliary { out.push(freemix.automation.KeymapDeskLevel { fader: .Aux(row.aux), millidb: row.gain_millidb, muted: row.muted }) }
+    for row in desk.groups { if row.used { out.push(freemix.automation.KeymapDeskLevel { fader: .Group(row.group), millidb: row.gain_millidb, muted: row.muted }) } }
     out
 }
 
@@ -172,6 +173,15 @@ priv fn send_order(mut s: OutputSession, order: freemix.automation.KeymapOrder, 
             if sent { keymap_remember(mut s, show, fader, .None, .Some(on), now_ms) }
             sent
         }
+        // The daemon knows the functions and what this role may do with each.
+        .Vmix(_) => {
+            let .Vmix(list) = ask.action else { return false }
+            s.wall.serial += 1
+            let id = "${s.nonce}-c${s.wall.serial}"
+            transmit(mut s, "vMix function", id, .VmixFunctionsRequest(freemix.protocol.VmixFunctionsRequest {
+                request_id: id.clone(), functions: std.text.split(list, ";"),
+            }), now_ms)
+        }
         _ => s.act(.Live { order, guarded: false }, now_ms)
     }
 }
@@ -235,6 +245,7 @@ priv fn keymap_mixer_gain(fader: freemix.automation.SurfaceFader, gain_millidb: 
         .Bus(id) => .Bus { bus: freemix.protocol.WireBusId { value: id.value }, change: .Gain { gain_millidb } }
         .Master => .Master { change: .Gain { gain_millidb } }
         .Aux(aux) => .Aux { aux, change: .Gain { gain_millidb } }
+        .Group(group) => .Group { group, change: .Gain { gain_millidb } }
     }
 }
 
@@ -244,5 +255,6 @@ priv fn keymap_mixer_mute(fader: freemix.automation.SurfaceFader, muted: bool) -
         .Bus(id) => .Bus { bus: freemix.protocol.WireBusId { value: id.value }, change: .Mute { muted } }
         .Master => .Master { change: .Mute { muted } }
         .Aux(aux) => .Aux { aux, change: .Mute { muted } }
+        .Group(group) => .Group { group, change: .Mute { muted } }
     }
 }

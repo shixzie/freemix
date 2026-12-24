@@ -132,6 +132,8 @@ pub enum KeymapOrder {
     Media { does: KeymapMedia, input: u64 }
     Replay(SurfaceReplayAction)
     Shortcut(u64)
+    /// The functions of a `vmix` action: so many.
+    Vmix(u64)
 }
 
 @derive(Copy, Eq, Show)
@@ -234,6 +236,7 @@ pub fn keymap_order(action: KeymapAction, show: KeymapShow) -> Result<KeymapOrde
         .Media { does, .. } => .Ok(.Media { does, input })
         .Replay(what) => .Ok(.Replay(what))
         .Shortcut(id) => .Ok(.Shortcut(id))
+        .Vmix(list) => .Ok(.Vmix(std.text.split(list, ";").len()))
     }
 }
 
@@ -243,7 +246,7 @@ priv fn keymap_input_name(show: KeymapShow, id: u64) -> str {
 }
 
 priv fn keymap_fader_name(show: KeymapShow, f: SurfaceFader) -> str {
-    match f { .Strip(id) => keymap_input_name(show, id.value), .Bus(id) => "bus ${id.value}", .Master => "the master", .Aux(n) => "aux ${n}" }
+    match f { .Strip(id) => keymap_input_name(show, id.value), .Bus(id) => "bus ${id.value}", .Master => "the master", .Aux(n) => "aux ${n}", .Group(n) => "group ${n}" }
 }
 
 /// What the order would do, in words, for a test that sends nothing.
@@ -265,5 +268,6 @@ pub fn keymap_order_text(o: KeymapOrder, show: KeymapShow) -> str {
         .Replay(.Last(n)) => "Replay of the last ${n} seconds"
         .Replay(_) => "Replay event from the marks"
         .Shortcut(id) => "Run shortcut ${id} of the show"
+        .Vmix(count) => "Run ${count} vMix function${if count == 1 { "" } else { "s" }}"
     }
 }

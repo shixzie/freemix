@@ -118,9 +118,9 @@ pub struct V4l2Picture {
 }
 
 pub fn v4l2_picture(b: [u8]) -> V4l2Picture {
-    let space = v4l2_word(b, 40)
-    let matrix = v4l2_word(b, 52)
-    let range = v4l2_word(b, 56)
+    let space = v4l2_word(b, 32)
+    let matrix = v4l2_word(b, 44)
+    let range = v4l2_word(b, 48)
     V4l2Picture {
         width: v4l2_word(b, 8).to_u64(), height: v4l2_word(b, 12).to_u64(), fourcc: v4l2_word(b, 16), field: v4l2_word(b, 20).to_u64(),
         stride: v4l2_word(b, 24).to_u64(), bytes: v4l2_word(b, 28).to_u64(),
@@ -182,6 +182,8 @@ pub struct V4l2Filled {
     pub used: u64
     pub sequence: u64
     pub broken: bool
+    /// The driver's own clock, in microseconds.
+    pub stamp_us: u64 = 0
     /// Only in the answer about where a buffer lies.
     pub offset: u64
     pub length: u64
@@ -189,5 +191,22 @@ pub struct V4l2Filled {
 
 pub fn v4l2_filled(b: [u8]) -> V4l2Filled {
     V4l2Filled { index: v4l2_word(b, 0).to_u64(), used: v4l2_word(b, 8).to_u64(), sequence: v4l2_word(b, 56).to_u64(),
-        broken: v4l2_word(b, 12) & V4L2_BUF_ERROR != 0, offset: v4l2_word(b, 64).to_u64(), length: v4l2_word(b, 72).to_u64() }
+        broken: v4l2_word(b, 12) & V4L2_BUF_ERROR != 0,
+        stamp_us: (v4l2_word(b, 24).to_u64() & 0x3fff_ffff) * 1_000_000 + v4l2_word(b, 32).to_u64(), offset: v4l2_word(b, 64).to_u64(), length: v4l2_word(b, 72).to_u64() }
+}
+
+priv const V4L2_WHOLE_RATES: [u64; 11] = [5, 10, 15, 20, 24, 25, 30, 50, 60, 100, 120]
+
+/// The rate of `pictures` periods that took `us` microseconds: the usual whole rate within two in a hundred, else in whole
+/// hundredths. A second of pictures does not tell 29.97 from 30, so that is 30. None below one picture a second.
+pub fn v4l2_measured_rate(pictures: u64, us: u64) -> Option<freemix.types.FrameRate> {
+    if pictures == 0 || pictures > 100_000 || us == 0 || us > 100_000_000 || pictures * 1_000_000 < us { return .None }
+    // Thousandths of a picture a second.
+    let got = pictures * 1_000_000_000 / us
+    if got > 240_000 { return .None }
+    for r in V4L2_WHOLE_RATES {
+        let one = r * 1000
+        if (if one > got { one - got } else { got - one }) <= one / 50 { return .Some(freemix.types.FrameRate { num: r, den: 1 }) }
+    }
+    try { .Some(freemix.types.FrameRate.make((got + 5) / 10, 100)?) } catch { _ => .None }
 }

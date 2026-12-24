@@ -180,3 +180,29 @@ test "mixer desk: the audio role may run every command and a viewer none" {
         assert !policy.can_role(.Viewer, mixer_action(cmd), freemix.auth.AccessContext.local())
     }
 }
+
+test "mixer desk: a strip silenced by itself or its group is listed with its solo bus and its intercom keys" {
+    let show = freemix.engine.ShowState.demo()
+    let p = freemix.model.Project {}
+    assert mixer_heard(show, p).is_empty()
+    let id = show.inputs[0].id
+    show.inputs[0].strip.muted = true
+    show.inputs[0].strip.soloed = true
+    let row = freemix.protocol.MixerHeard { input: snapshot_wire_input(id), group: false, places: [] }
+    // A solo in place obeys the mute.
+    assert p.audio_solo_mode == .InPlace && mixer_heard(show, p) == [row.clone()]
+    for mode in [freemix.model.AudioSoloMode.Pfl, .Afl] {
+        p.audio_solo_mode = mode
+        assert mixer_heard(show, p) == [freemix.protocol.MixerHeard { places: ["solo"], ..row.clone() }]
+    }
+    show.intercom = [freemix.model.IntercomChannel { number: 3, name: "Crew" }]
+    show.intercom_keys = [freemix.engine.IntercomKey { channel: 3, input: id, generation: show.inputs[0].generation, until_frame: .None }]
+    assert mixer_heard(show, p)[0].places == ["solo", "intercom"]
+    show.inputs[0].strip.muted = false
+    show.inputs[0].saved_strip = .Some(freemix.model.InputAudioStrip { input: id, group: .Some(2) })
+    assert mixer_heard(show, p).is_empty()
+    // A parent's mute holds too.
+    show.strip_groups.groups[1].parent = .Some(3)
+    show.strip_groups.groups[2].muted = true
+    assert mixer_heard(show, p).len() == 1 && mixer_heard(show, p)[0].group
+}

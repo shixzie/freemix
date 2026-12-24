@@ -1,0 +1,32 @@
+namespace freemix.live_sink
+
+test "stream delivery: the addresses that services publish are taken as they are, and nothing else with a query" {
+    for (url, app) in [
+        ("rtmps://b.rtmps.youtube.com/live2?backup=1", "live2?backup=1"), ("rtmps://b.rtmps.youtube.com:443/live2?backup=1", "live2?backup=1"),
+        ("rtmps://live-api-s.facebook.com:443/rtmp/", "rtmp"), ("rtmps://ingest.global-contribute.live-video.net/app", "app"),
+    ] {
+        let args = sink_args(spec_for(rtmp_to(url, "secret-key")), .Some("/p"))?
+        assert has_pair(args.view_of(), "-rtmp_app", app)
+        for a in args { assert !a.contains("secret-key") }
+    }
+    for bad in ["rtmp://h/a?key=1", "rtmp://h/a?backup=1&k=2", "rtmp://h/?backup=1", "rtmp://h/a/?backup=1", "rtmp://h/a?backup=1/", "rtmp://h/a?backup=1?backup=1",
+        "rtmp://h/a//", "rtmp://h//", "rtmp://h/", "rtmp://h", "rtmp://u@h/a", "rtmp://h/a%20b"] {
+        assert (try sink_args(spec_for(rtmp_to(bad, "k")), .Some("/p"))).is_err()
+    }
+}
+
+test "stream delivery: a stream to a service keeps its rate at a still picture, and no file is filled up for it" {
+    let args = sink_args(spec_for(rtmp_to("rtmp://h/a", "k")), .Some("/p"))?
+    assert has_pair(args.view_of(), "-nal-hrd", "cbr") && has_pair(args.view_of(), "-maxrate:v", pic_after(args, "-b:v"))
+    let file = spec_for(SinkTarget.File { path: "/v/a.mp4", container: .Mp4, wav: .None })
+    assert !sink_args(file, .None)?.contains("-nal-hrd")
+}
+
+test "stream delivery: a server that stops reading is noticed soon, and a fast stream keeps the system's buffer" {
+    let spec = spec_for(rtmp_to("rtmps://h/a", "k"))
+    for (kbps, small) in [(800u64, true), (12_000, true), (12_001, false), (50_000, false)] {
+        spec.video_kbps = kbps
+        let args = sink_args(spec, .Some("/p"))?
+        assert has_pair(args.view_of(), "-send_buffer_size", "524288") == small
+    }
+}

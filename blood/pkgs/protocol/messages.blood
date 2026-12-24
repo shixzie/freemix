@@ -1942,6 +1942,7 @@ pub enum ClientMessage {
     BrowserPagesRequest(BrowserPagesRequest)
     DrawBoardsRequest(DrawBoardsRequest)
     DrawOrderRequest(DrawOrderRequest)
+    VmixFunctionsRequest(VmixFunctionsRequest)
     StatisticsRequest(StatisticsRequest)
     SurfaceDeskRequest(SurfaceDeskRequest)
     AdmissionRequest(AdmissionRequest)

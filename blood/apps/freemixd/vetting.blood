@@ -27,18 +27,20 @@ pub enum VetKind {
     Script
     /// A language file (PO).
     Catalogue
+    /// A data feed's workbook, database file, XML, HTML or RSS, as `freemix.data.ProviderTrial` packs it.
+    Feed
     /// Always traps. For the tests of the checker itself; nothing in the daemon asks for it.
     SelftestTrap
 }
 
-pub const VET_KINDS: [VetKind; 14] = [.Project, .Edit, .Template, .Playlist, .Lut, .Pdf, .Pptx, .Odp, .Font, .Picture,
-    .Module, .Script, .Catalogue, .SelftestTrap]
+pub const VET_KINDS: [VetKind; 15] = [.Project, .Edit, .Template, .Playlist, .Lut, .Pdf, .Pptx, .Odp, .Font, .Picture,
+    .Module, .Script, .Catalogue, .Feed, .SelftestTrap]
 
 priv fn vet_word(kind: VetKind) -> str {
     match kind {
         .Project => "project", .Edit => "edit", .Template => "template", .Playlist => "playlist", .Lut => "lut",
         .Pdf => "pdf", .Pptx => "pptx", .Odp => "odp", .Font => "font", .Picture => "picture", .Module => "module",
-        .Script => "script", .Catalogue => "catalogue", .SelftestTrap => "selftest-trap",
+        .Script => "script", .Catalogue => "catalogue", .Feed => "feed", .SelftestTrap => "selftest-trap",
     }
 }
 
@@ -226,7 +228,10 @@ priv fn vet_launch() -> VetLaunch needs { std.sys.Process, std.sys.Env } {
 }
 
 /// How long a child may take, apart from its limit of processor time. A project is read whole.
-priv fn vet_deadline_ms(kind: VetKind) -> u64 { if kind == .Project { 30_000 } else { 10_000 } }
+priv fn vet_deadline_ms(kind: VetKind) -> u64 {
+    // One push must not hold up the other feeds for long.
+    match kind { .Project => 30_000, .Feed => 3_000, _ => 10_000 }
+}
 
 /// Starts the child, feeds it and waits for its end.
 priv fn vet_child(launch: VetLaunch, kind: VetKind, bytes: [u8]) -> Option<VetFault>

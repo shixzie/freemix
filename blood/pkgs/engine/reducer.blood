@@ -397,6 +397,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.secondary_mixes = source.secondary_mixes.clone()
     target.buses = source.buses.clone()
     target.aux_buses = source.aux_buses.clone()
+    target.strip_groups = source.strip_groups.clone()
     target.master_gain_millidb = source.master_gain_millidb
     target.master_muted = source.master_muted
     target.bus_dsp = source.bus_dsp.clone()
@@ -1071,6 +1072,10 @@ fn apply_command_body(
         .SetAuxBus { aux, change } => {
             change_aux_bus(mut show, aux, change)?
             events.push(EngineEvent.BusChanged { bus: freemix.types.BusId { value: aux.to_u64() }, aux: true })
+            .Ok(.None)
+        }
+        .StripGroup { group, change } => {
+            change_strip_group(mut show, group, change, mut events)?
             .Ok(.None)
         }
         .SetMasterGain { gain_millidb } => {

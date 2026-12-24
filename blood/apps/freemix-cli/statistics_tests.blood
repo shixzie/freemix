@@ -174,7 +174,7 @@ test "alerts: remote commands read, edit and acknowledge through the daemon's ow
 }
 
 test "alerts: agent methods declare their roles, act only with the station grant and refuse in words" {
-    let specs = agent_catalogue().filter { s => agent_station_owns(s.path) }
+    let specs = agent_catalogue().filter { s => agent_family(s.path) is .Station }
     assert specs.len() == 8
     for s in specs {
         let reads = s.path is "stats.get" | "alerts.list" | "alerts.rules"
@@ -185,8 +185,16 @@ test "alerts: agent methods declare their roles, act only with the station grant
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { provide { SbtMemory(bt_core()?, archive) } {
         let stats = agt_ok(agt_call("stats.get")?)?
         assert agent_text(stats, "revision")? == "5" && agent_text(stats.get("rows")?.at(1)?, "missing")? == "no_reader"
-        assert agent_text(agt_ok(agt_call("alerts.list")?)?.get("alerts")?.at(0)?, "rule")? == "DiskLow"
+        assert agent_text(agt_ok(agt_call("alerts.list")?)?.get("alerts")?.at(0)?, "rule")? == "disk_low"
         let version = agent_text(agt_ok(agt_call("alerts.rules")?)?, "version")?
+        // A rule goes back as it was read.
+        let first = agt_ok(agt_call("alerts.rules")?)?.get("rules")?.at(0)?
+        let same = std.json.object()
+        let .Object { keys, values } = first else { assert false; return }
+        for i in 0..keys.len() { same.push(keys.get(i), values.get(i)) }
+        for guard in [("project", "1"), ("log", "log-1"), ("retryKey", "a.0"), ("version", version.clone())] { same.push(guard.0, agent_string(guard.1)) }
+        let _ = agt_ok(agt_call("alerts.rule_set", same.finish().encode(), "station")?)?
+        version = agent_text(agt_ok(agt_call("alerts.rules")?)?, "version")?
         let run = r#"{"project":"1","log":"log-1","retryKey":"a.1","#
         let change = "${run}${r#""rule":"memory_high","enabled":true,"severity":"warning","trigger_milli":800,"clear_milli":700,"hold_ms":0,"#}\"version\":\"${version}\"}"
         let _ = agt_err(agt_call("alerts.rule_set", change)?, "grant_required")?

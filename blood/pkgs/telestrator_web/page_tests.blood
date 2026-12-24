@@ -1,0 +1,9 @@
+namespace freemix.telestrator_web
+
+test "guidance web: every control of the drawing page explains itself, and only its two scripts may run" {
+    for spanish in [false, true] {
+        let page = freemix.catalog.catalog_unmark(ink_page("ab"), spanish)
+        assert freemix.catalog.page_unguided(page) == [] && page.contains("<dialog id='help'") && page.split("<script>").len() == 3
+        assert page.contains("<style>${ink_style()}</style>") && page.contains("<script>${freemix.catalog.PAGE_GUIDE_SCRIPT}</script>")
+    }
+}

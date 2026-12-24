@@ -45,6 +45,8 @@ pub struct SurfaceView {
     pub overlays: Vec<freemix.types.InputId> = []
     pub recording: bool = false
     pub streaming: bool = false
+    /// The house clock's hours, minutes, seconds and frames, if the show has one.
+    pub clock: Option<[u8; 4]> = .None
     /// Inputs that can be heard.
     pub peaks: Vec<SurfacePeak> = []
     pub levels: Vec<SurfaceLevel> = []
@@ -126,6 +128,7 @@ priv fn surface_fader_key(target: SurfaceFader) -> str {
         .Bus(bus) => "bus.${bus.value}"
         .Master => "master"
         .Aux(aux) => "aux.${aux}"
+        .Group(group) => "group.${group}"
     }
 }
 

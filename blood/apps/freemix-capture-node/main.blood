@@ -8,7 +8,7 @@ namespace freemix_capture_node
 
 priv fn relay_main(command: freemix.capture_node.RelayHostCommand) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals,
-        freemix.process.Processes, ScreenAccess, Desktop, std.tasks.Tasks } {
+        freemix.process.Processes, ScreenAccess, Desktop, freemix.devices.ProducerAudio, std.tasks.Tasks } {
     match command {
         .Sources { camera_helper, screen_helper, request } => relay_sources(camera_helper, screen_helper, request),
         .Code { key_dir, fresh } => relay_show_code(key_dir, fresh),
@@ -39,8 +39,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return provide { std.os.Libc, std.sys.ProcSys, ScreenSys, std.sys.FsSys, std.tasks.PoolTasks, freemix.devices.Displays } {
                 provide { freemix.process.Processes.Posix, ScreenAccess.Mac, std.sys.Env.Snapshot } {
                     if std.os.target() is .Linux {
-                        provide { freemix.live_source.ScreenFeeds.Tools } { provide { DesktopLinux } { relay_main(command) } }
-                    } else { provide { DesktopNone } { relay_main(command) } }
+                        provide { freemix.live_source.ScreenFeeds.Tools } { provide { DesktopLinux, freemix.devices.ProducerAudio.Off } { relay_main(command) } }
+                    } else if std.os.target() is .MacOs {
+                        // Raw memory is allowed here only for CoreAudio's buffers.
+                        provide { std.Unsafe, freemix.devices.KitSys, freemix.devices.ProducerSys } {
+                            provide { DesktopNone, freemix.devices.ProducerAudio.Mac } { relay_main(command) }
+                        }
+                    } else { provide { DesktopNone, freemix.devices.ProducerAudio.Off } { relay_main(command) } }
                 }
             }
         }

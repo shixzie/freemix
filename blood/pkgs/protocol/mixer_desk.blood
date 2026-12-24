@@ -8,6 +8,7 @@ pub const MAX_MIXER_STRIPS: u64 = 256
 pub const MAX_MIXER_BUSES: u64 = 256
 /// Aux sends A to G are numbered 1 through 7.
 pub const MIXER_AUX_SENDS: u8 = 7
+pub const MIXER_GROUPS: u8 = 4
 pub const MIN_MIXER_GAIN_MILLIDB: i32 = -96_000
 pub const MAX_MIXER_GAIN_MILLIDB: i32 = 12_000
 /// Sends, and strip gains saved in a project, may be higher than a fader goes.
@@ -77,6 +78,23 @@ pub enum MixerAuxChange {
     Name { name: str }
 }
 
+/// One of the four strip groups. Its fader, mute and solo work on top of its
+/// strips, which keep their own values.
+@derive(Eq, Show, std.Json)
+pub enum MixerGroupChange {
+    /// Takes a free group. Like the name, the strips and the end of a group an
+    /// edit of the project, which its padlock refuses.
+    Create { name: str }
+    Name { name: str }
+    /// A strip has one group at most: one that is in another is refused.
+    Strip { input: WireInputId, member: bool }
+    Delete
+    /// Added to the level of every strip in it.
+    Gain { gain_millidb: i32 }
+    Mute { muted: bool }
+    Solo { soloed: bool }
+}
+
 @derive(Eq, Show, std.Json)
 pub enum MixerCommand {
     Strip { input: WireInputId, change: MixerStripChange }
@@ -86,7 +104,9 @@ pub enum MixerCommand {
     /// An auxiliary bus, A to G as 1 through 7: everything the strips' aux
     /// sends of that number add up to.
     Aux { aux: u8, change: MixerAuxChange }
-    /// Clears every strip's own solo in one revision. Group solos stay.
+    /// Strip group 1 through 4.
+    Group { group: u8, change: MixerGroupChange }
+    /// Clears every solo of strips and groups in one revision.
     ClearSolo
     /// Which source channels a strip hears. An edit of the project.
     Patch { command: ChannelPatchCommand }
@@ -113,6 +133,15 @@ pub fn MixerCommand.token(cmd: MixerCommand) -> str {
         .Aux { change: .Gain { .. }, .. } => "mixer_aux_gain",
         .Aux { change: .Mute { .. }, .. } => "mixer_aux_mute",
         .Aux { change: .Name { .. }, .. } => "mixer_aux_name",
+        .Group { change, .. } => match change {
+            .Create { .. } => "mixer_group_create",
+            .Name { .. } => "mixer_group_name",
+            .Strip { .. } => "mixer_group_strip",
+            .Delete => "mixer_group_delete",
+            .Gain { .. } => "mixer_group_gain",
+            .Mute { .. } => "mixer_group_mute",
+            .Solo { .. } => "mixer_group_solo",
+        },
         .ClearSolo => "mixer_clear_solo",
         .Patch { command } => command.token(),
     }
@@ -120,6 +149,7 @@ pub fn MixerCommand.token(cmd: MixerCommand) -> str {
 
 /// Everything else is played live and needs only the audio permission.
 pub fn MixerCommand.edits_project(cmd: MixerCommand) -> bool {
+    if cmd is .Group { change, .. } { return !(change is .Gain { .. } | .Mute { .. } | .Solo { .. }) }
     cmd is .Aux { change: .Name { .. }, .. } | .Patch { .. }
 }
 
@@ -181,6 +211,16 @@ pub fn MixerCommand.validate(cmd: MixerCommand) fails { WireError } {
                     mixer_between("gain_millidb", gain_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_GAIN_MILLIDB)?,
                 .Mute { .. } => {},
                 .Name { name } => if !valid_label(name, MAX_MIXER_AUX_NAME_BYTES) { fail bad_mixer("name") },
+            }
+        },
+        .Group { group, change } => {
+            if group < 1 || group > MIXER_GROUPS { fail bad_mixer("group") }
+            match change {
+                .Create { name } | .Name { name } => if !valid_label(name, MAX_MIXER_LABEL_BYTES) { fail bad_mixer("name") },
+                .Strip { input, .. } => if input.value == 0 { fail bad_mixer("input") },
+                .Gain { gain_millidb } =>
+                    mixer_between("gain_millidb", gain_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_GAIN_MILLIDB)?,
+                _ => {},
             }
         },
         .ClearSolo => {},
@@ -290,6 +330,34 @@ pub fn MixerAuxState.validate(bus: MixerAuxState) fails { WireError } {
     mixer_between("gain_millidb", bus.gain_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_SEND_MILLIDB)?
 }
 
+/// A group that is not `used` is free: nothing but its number is of interest.
+@derive(Eq, Show, std.Json)
+pub struct MixerGroupState {
+    /// 1 through 4.
+    pub group: u8
+    pub used: bool
+    pub name: str
+    pub gain_millidb: i32
+    pub muted: bool
+    pub soloed: bool
+    /// A saved group can work under another, which then applies as well.
+    @std.Json(omit_empty: true) pub parent: Option<u8> = Option.None
+    /// Its strips in input order.
+    pub strips: Vec<WireInputId> = []
+}
+
+pub fn MixerGroupState.validate(row: MixerGroupState) fails { WireError } {
+    if row.group < 1 || row.group > MIXER_GROUPS { fail bad_mixer("group") }
+    if !valid_label(row.name, MAX_MIXER_LABEL_BYTES) { fail bad_mixer("name") }
+    mixer_between("gain_millidb", row.gain_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_SEND_MILLIDB)?
+    if row.parent is .Some(p) && (p < 1 || p > MIXER_GROUPS || p == row.group) { fail bad_mixer("parent") }
+    if row.strips.len() > MAX_MIXER_STRIPS || (!row.used && !row.strips.is_empty()) { fail bad_mixer("strips") }
+    for i in 0..row.strips.len() {
+        if row.strips[i].value == 0 { fail bad_mixer("strips") }
+        for j in 0..i { if row.strips[j] == row.strips[i] { fail bad_mixer("strips") } }
+    }
+}
+
 /// One durable change, with the control's whole new state.
 @derive(Eq, Show, std.Json)
 pub enum MixerChange {
@@ -297,6 +365,7 @@ pub enum MixerChange {
     Bus { state: MixerBusState }
     Master { state: MixerMasterState }
     Aux { state: MixerAuxState }
+    Group { state: MixerGroupState }
     /// More changed than fits one record: query the desk again.
     Stale
 }
@@ -307,6 +376,7 @@ pub fn MixerChange.validate(change: MixerChange) fails { WireError } {
         .Bus { state } => state.validate()?,
         .Master { state } => state.validate()?,
         .Aux { state } => state.validate()?,
+        .Group { state } => state.validate()?,
         .Stale => {},
     }
 }

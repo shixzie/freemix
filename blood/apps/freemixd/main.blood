@@ -21,8 +21,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if relay_command(args) is .Some(code) { return code }
     if provide { VetSys } { try_input_command(args) } is .Some(code) { return code }
     let resolved: Result<DaemonCliCommand, freemix.daemon_arguments.ArgError> = try {
-        Result.Ok(resolve_options_with_tokens(with_own_browser(args), std.sys.Env.var("FREEMIX_OPERATOR_TOKEN"),
-            std.sys.Env.var("FREEMIX_VIEWER_TOKEN"), std.sys.Env.var("FREEMIX_ADMIN_TOKEN"))?)
+        let (rest, given) = given_tokens(with_own_browser(args))?
+        Result.Ok(resolve_options_with_tokens(rest, given.operator, given.viewer, given.admin)?)
     } catch {
         error => Result.Err(error)
     }
@@ -122,6 +122,12 @@ priv fn run_with_access(options: DaemonRuntimeOptions) -> u8 needs {
     std.sys.Host, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources,
     freemix.live_sink.Sinks, freemix.discovery.Discovery, freemix.discovery.Responder, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
 } {
+    let options = with_own_tokens(options) catch {
+        e => {
+            std.sys.Stdio.eprintln("freemixd: ${e.message}")
+            return 1
+        }
+    }
     if options.keys.admin is .None {
         // Kept in memory and never used: no directory, lock or device.
         let unused = freemix.web_access.open_web_access(.None) catch {
@@ -482,6 +488,9 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
     let admitted = Admissions.changed(0) ?? AdmissionSet {}
     core.admit_sources(admitted.sources())
     core.open_script_files(freemix.persistence.read_script_runs(ready.root), freemix.persistence.read_script_log(ready.root))
+    if (try freemix.persistence.collect_script_modules(ready.root, core.needed_modules().view_of())) is .Err(_) {
+        std.sys.Stdio.eprintln("freemixd: unused script modules could not be cleared away")
+    }
     // Resolve and save deck sources before any trigger, camera or network
     // grant binds to an input generation. They do not fire live triggers.
     let shown_decks: Vec<DeckPlaying> = []
@@ -625,7 +634,10 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
         }
     }
     let (watch, job) = direct_split(copies)
-    for plan in publisher_job.plans { watch.shown.push(plan.input) }
+    for plan in publisher_job.plans {
+        watch.shown.push(plan.input)
+        watch.places.push((plan.input, plan.path.clone(), plan.recording.fallback.clone()))
+    }
     initial.direct = move watch
     for slot in initial.destinations {
         if slot.status.format is .Some(format) { std.sys.Stdio.eprintln(recorder_format_line(slot.status.id, format)) }
@@ -724,7 +736,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
     let cameras = !options.ptz.is_empty()
     let rtc = open_guest_rtc(options.guests) catch { fault => return .Err(fault.message.clone()) }
     let sip = open_guest_sip(options.guests) catch { fault => return .Err(fault.message.clone()) }
-    let phones = open_phones(options.phones) catch { fault => return .Err(fault.message.clone()) }
+    let phones = open_phones(options.phones, gateway.reach.tls()) catch { fault => return .Err(fault.message.clone()) }
     let rtc_ending = std.sync.Atomic.new(false)
     if cameras { ptz_start() catch { fault => return .Err(fault.message.clone()) } }
     let ending = std.sync.Atomic.new(false)
@@ -824,7 +836,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
                     guest_sip_worker(sip, options.guests, rtc_ending)
                 } else if phones is .Some(sockets) {
                     defer WorkerWatch.left(.Guest)
-                    provide { std.sys.Env.Snapshot } { phone_worker(sockets, rtc_ending) }
+                    provide { std.sys.Env.Snapshot } { phone_worker(sockets, options.phones, gateway, rtc_ending) }
                 }
             }
             let copier = fork {
@@ -967,62 +979,92 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
         freemix.session_io.SessionIo.Live(socket_config(options.sessions, options.vmix_role)),
         OscReceiver.Live(OscConfig { listen: options.osc_listen, operator: options.keys.operator }),
     } {
-        try {
-            let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
-            defer { watcher.close() ?? () }
-            defer {
-                freemix.session_io.SessionIo.close()
-                // Closes the sockets that were still at the door.
-                freemix.session_io.seat_callers(std.sys.Clock.now() / 1_000_000)
-            }
+        // No `defer` here, and no call of a session service: this function also makes the layers, and the
+        // compiler then solves each copy of such a call together with all of them. A deferred action is
+        // copied to every early exit after it: two of them took 13 GiB. So what opens here closes in one
+        // place, behind the one expression that needs it, through a function that is never inlined.
+        let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+            std.sys.IoError { kind, path } => return .Err("I/O error: ${kind.message()} (${path})")
+        }
+        let started: Result<(), str> = try {
             start_sockets(options.sessions, options.vmix_role)?
-            let osc_port = OscReceiver.open()?
-            defer OscReceiver.close()
-            if osc_port is .Some(port) { std.sys.Stdio.eprintln("freemixd: OSC UDP 127.0.0.1:${port} (operator token required)") }
-            let devices = ControlSurface.open() catch { fault => return .Err(fault.message()) }
-            defer ControlSurface.close()
-            if options.timecode_midi is .Some(name) { TimecodeMidi.timecode_grant(name) }
-            if devices > 0 { std.sys.Stdio.eprintln("freemixd: ${devices} control surface devices configured") }
-            announce_delivery(delivery)
-            defer { let _ = try freemix.server.SessionServer.begin_draining() }
-            let started_ms = std.sys.Clock.now() / 1_000_000
-            provide { PublicTokens, freemix.api.ControlApiLive, RejoinStatus(rejoin), freemix.api.ControlApi.App,
-                DaemonTicker(timebase, started_ms, options.stop_after_ms, DaemonMaintenance.meters().frame) } {
-                provide { freemix.web_access.PairingApi, PhonePlaces } { provide { SessionTicker(server) } {
-                    provide { SurfaceTicker, TimecodeTicker, OscTicker, QuadRoutes(SPACE_FLOOR), MonitorRoutes, PageViewRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
-                        provide { freemix.gateway.LocalizedBrowser, DisplayTicker(displays), freemix.gateway.TallyTicker } {
-                            provide { IdentityTicker(gateway, identity_files), DataPush, GuestMediaHost, GuestPage(guests), GuestRoutes(guests),
-                                GuestMediaRoutes(guests), SocialRoutes(gateway.reach.tls()), TelestratorRoutes(gateway.reach.tls()), PageLanguages,
-                                WebBoundary(gateway, options.port) } {
-                                provide { http.Exchange.FromApp, freemix.gateway.TallyPush, TelestratorInk, freemix.telestrator_web.InkPush,
-                                    ControlUpgrade(gateway.hosts, options.port, gateway.reach.tls()),
-                                    GuestGate(guests, gateway.hosts, options.port),
-                                    http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
-                                    provide { RejoinTicker(rejoin) } { provide { WorkerTicker } { serve_web(options, gateway, watcher)? } }
-                                }
-                            }
-                        }
-                    }
-                } }
-            }
             Result.Ok(())
         } catch {
-            WebError { message } => Result.Err(message),
-            OscOpenError.DefaultToken => Result.Err(OscOpenError.DefaultToken.message()),
-            OscOpenError.Bind => Result.Err(OscOpenError.Bind.message()),
-            std.sys.IoError { kind, path } => Result.Err("I/O error: ${kind.message()} (${path})"),
             freemix.session_io.OpenError.Bind => Result.Err("could not bind a requested TCP, status or vMix listener"),
             freemix.session_io.OpenError.InvalidConfig => Result.Err("invalid socket configuration"),
             freemix.session_io.OpenError.Socket => Result.Err("could not initialize a socket"),
             freemix.server.StatusTransitionError { .. } => Result.Err("session server could not become ready"),
-            http.RouteConflict.Duplicate { .. }
-                | http.RouteConflict.AmbiguousParam { .. }
-                | http.RouteConflict.AmbiguousAffix { .. }
-                | http.RouteConflict.DuplicateRouteId { .. }
-                | http.RouteConflict.InvalidPattern { .. }
-                | http.RouteConflict.BacktrackLimitExceeded { .. } => Result.Err("ControlApi route conflict"),
         }
+        let served: Result<(), str> = match started {
+            .Err(message) => .Err(message.clone()),
+            .Ok(_) => match (try OscReceiver.open()) {
+                .Err(error) => .Err(error.message()),
+                .Ok(osc_port) => {
+                    if osc_port is .Some(port) { std.sys.Stdio.eprintln("freemixd: OSC UDP 127.0.0.1:${port} (operator token required)") }
+                    let ended: Result<(), str> = match (try ControlSurface.open()) {
+                        .Err(fault) => .Err(fault.message()),
+                        .Ok(devices) => {
+                            if options.timecode_midi is .Some(name) { TimecodeMidi.timecode_grant(name) }
+                            if devices > 0 { std.sys.Stdio.eprintln("freemixd: ${devices} control surface devices configured") }
+                            announce_delivery(delivery)
+                            let started_ms = std.sys.Clock.now() / 1_000_000
+                            let web: Result<(), str> = try {
+                                provide { PublicTokens, freemix.api.ControlApiLive, RejoinStatus(rejoin), freemix.api.ControlApi.App,
+                                    DaemonTicker(timebase, started_ms, options.stop_after_ms, DaemonMaintenance.meters().frame) } {
+                                    provide { freemix.web_access.PairingApi, PhonePlaces } { provide { SessionTicker(server) } {
+                                        provide { SurfaceTicker, TimecodeTicker, OscTicker, QuadRoutes(SPACE_FLOOR), MonitorRoutes, PageViewRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
+                                            provide { freemix.gateway.LocalizedBrowser, DisplayTicker(displays), freemix.gateway.TallyTicker } {
+                                                provide { IdentityTicker(gateway, identity_files), DataPush, GuestMediaHost, GuestPage(guests), GuestRoutes(guests),
+                                                    GuestMediaRoutes(guests), SocialRoutes(gateway.reach.tls()), TelestratorRoutes(gateway.reach.tls()), PageLanguages,
+                                                    WebBoundary(gateway, options.port) } {
+                                                    provide { http.Exchange.FromApp, freemix.gateway.TallyPush, TelestratorInk, freemix.telestrator_web.InkPush,
+                                                        ControlUpgrade(gateway.hosts, options.port, gateway.reach.tls()),
+                                                        GuestGate(guests, gateway.hosts, options.port),
+                                                        http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                                                        provide { RejoinTicker(rejoin) } { provide { WorkerTicker } { serve_web(options, gateway, watcher)? } }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } }
+                                }
+                                Result.Ok(())
+                            } catch {
+                                WebError { message } => Result.Err(message),
+                                std.sys.IoError { kind, path } => Result.Err("I/O error: ${kind.message()} (${path})"),
+                                http.RouteConflict.Duplicate { .. }
+                                    | http.RouteConflict.AmbiguousParam { .. }
+                                    | http.RouteConflict.AmbiguousAffix { .. }
+                                    | http.RouteConflict.DuplicateRouteId { .. }
+                                    | http.RouteConflict.InvalidPattern { .. }
+                                    | http.RouteConflict.BacktrackLimitExceeded { .. } => Result.Err("ControlApi route conflict"),
+                            }
+                            drain_sessions()
+                            ControlSurface.close()
+                            web
+                        }
+                    }
+                    OscReceiver.close()
+                    ended
+                }
+            }
+        }
+        close_sessions()
+        watcher.close() ?? ()
+        served
     }
+}
+
+@inline(never)
+priv fn close_sessions() needs { freemix.session_io.SessionIo, freemix.session_io.ControlDoor, std.sys.Clock } {
+    freemix.session_io.SessionIo.close()
+    // Closes the sockets that were still at the door.
+    freemix.session_io.seat_callers(std.sys.Clock.now() / 1_000_000)
+}
+
+@inline(never)
+priv fn drain_sessions() needs { freemix.server.SessionServer } {
+    let _ = try freemix.server.SessionServer.begin_draining()
 }
 
 /// Drains the media providers, then ends every child process that is left.

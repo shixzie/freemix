@@ -1,0 +1,20 @@
+namespace freemix.true_peak
+
+test "true peak: the vector true peak is the scalar one, bit for bit" {
+    let taps = true_peak_taps()
+    let seed: u64 = 7
+    let history: [f32; 96] = [0.0f32; 96]
+    let loud: u64 = 0
+    for round in 0..4_000u64 {
+        for i in 0..96 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+            let unit = ((seed >> 40).to_f64() / 8_388_608.0 - 1.0).to_f32()
+            // Full scale, silence, the smallest numbers and the largest.
+            history[i] = match round % 5 { 0 => unit, 1 => if i % 3 == 0 { -0.0 } else { unit }, 2 => unit * 1.0e-42, 3 => unit * 3.0e38, _ => unit * 0.001 }
+        }
+        let a = true_peak_simd(taps, history, 48 + round % 48)
+        assert a.to_bits() == true_peak_scalar(taps, history, 48 + round % 48).to_bits()
+        if a > 0.0 { loud += 1 }
+    }
+    assert loud > 3_900
+}

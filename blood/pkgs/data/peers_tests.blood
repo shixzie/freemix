@@ -1,0 +1,24 @@
+namespace freemix.data
+
+priv fn pd_peer(host: str, private: bool, sealed: bool = true) -> ProviderPeer { ProviderPeer { host: host.clone(), port: 5432, tls: sealed, private } }
+
+test "hostile: a name server cannot turn a database or chat to this machine, a cloud's metadata or the network" {
+    for address in ["127.0.0.1", "127.9.9.9", "10.0.0.5", "192.168.1.9", "172.16.0.1", "100.64.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1", "255.255.255.255", "::1", "fe80::1", "fd00:ec2::254", "::ffff:127.0.0.1"] {
+        assert "${address} ${peer_may_dial(pd_peer("db.example.com", false), address)}" == "${address} false"
+    }
+    assert peer_may_dial(pd_peer("db.example.com", false), "93.184.216.34") && !peer_may_dial(pd_peer("db.example.com", false, false), "93.184.216.34")
+    // Marked private: the studio's network, but still not these.
+    let lan = pd_peer("db.studio.lan", true, false)
+    assert peer_may_dial(lan, "10.0.0.5") && peer_may_dial(lan, "192.168.1.9") && !peer_may_dial(lan, "93.184.216.34")
+    for address in ["127.0.0.1", "169.254.169.254", "169.254.1.1", "0.0.0.0", "224.0.0.1", "255.255.255.255", "::1", "fe80::1", "::ffff:127.0.0.1"] {
+        assert "${address} ${peer_may_dial(lan, address)}" == "${address} false"
+    }
+    // This machine only by its own name.
+    assert peer_may_dial(pd_peer("127.0.0.1", true, false), "127.0.0.1") && peer_may_dial(pd_peer("LocalHost", true, false), "127.0.0.1")
+    assert !peer_may_dial(pd_peer("127.0.0.1", true, false), "127.0.0.2") && !peer_may_dial(pd_peer("169.254.169.254", true, false), "169.254.169.254")
+}
+
+test "data peers: whether a certificate can be checked against an address" {
+    assert (try tls.ServerName.parse("db.example.com")).is_ok()
+    assert (try tls.ServerName.parse("10.0.0.5")).is_ok()
+}

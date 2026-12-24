@@ -32,11 +32,7 @@ pub struct PortalKeys {
 
 pub fn portal_keys(user: u64, keys: [SystemKey], words: [str]) -> PortalKeys {
     let c = PortalKeys { keys: keys.to_vec(), words: words.to_vec() }
-    c.outbox.push(0)
-    c.outbox.push_bytes(std.bytes.of_str("AUTH EXTERNAL "))
-    let digits = "${user}"
-    for i in 0..digits.len() { c.outbox.push_bytes([('3'), digits.byte(i)]) }
-    c.outbox.push_bytes(std.bytes.of_str("\r\n"))
+    c.outbox = dbus_greeting(user)
     move c
 }
 
@@ -54,8 +50,7 @@ pub fn portal_trigger(k: SystemKey) -> str {
 priv fn PortalKeys.call(mut c: PortalKeys, destination: str, path: str, interface: str, member: str, signature: str, body: Vec<DbusValue>) {
     c.serial += 1
     c.waiting = c.serial
-    c.outbox.push_bytes(dbus_encode(DbusMessage { kind: .Call, serial: c.serial, path: path.clone(), interface: interface.clone(),
-        member: member.clone(), destination: destination.clone(), signature: signature.clone(), body: body.clone() }))
+    c.outbox.push_bytes(dbus_call(c.serial, destination, path, interface, member, signature, body))
 }
 
 priv fn PortalKeys.token(mut c: PortalKeys, name: str) -> str {
@@ -66,13 +61,7 @@ priv fn PortalKeys.token(mut c: PortalKeys, name: str) -> str {
 /// Reads what has arrived. Any fault is final. Take `events` afterwards.
 pub fn PortalKeys.advance(mut c: PortalKeys) fails { PortalFault } {
     if c.stage == .Greeting {
-        let end = std.bytes.find_byte(c.inbox.bytes, 0, c.inbox.bytes.len(), '\n')
-        if end >= c.inbox.bytes.len() {
-            if end > 4096 { fail PortalFault.Rejected }
-            return
-        }
-        let line = std.text.from_utf8_lossy(c.inbox.bytes[0..end]).trim()
-        c.inbox.bytes.consume(end + 1)
+        let .Some(line) = dbus_line(mut c.inbox)? else { return }
         if !line.starts_with("OK ") { fail PortalFault.Rejected }
         c.outbox.push_bytes(std.bytes.of_str("BEGIN\r\n"))
         c.stage = .Hello
@@ -91,8 +80,7 @@ priv fn PortalKeys.handle(mut c: PortalKeys, m: DbusMessage) fails { PortalFault
     c.waiting = 0
     // An old portal has no Register, and one that knows no desktop file of ours refuses it. Both go on.
     if m.kind == .Error && c.stage != .Register {
-        if m.error is "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.UnknownMethod" |
-            "org.freedesktop.DBus.Error.UnknownInterface" | "org.freedesktop.DBus.Error.NameHasNoOwner" { fail PortalFault.Missing }
+        if dbus_absent(m.error) { fail PortalFault.Missing }
         fail PortalFault.Refused { stage: if c.stage == .Binding { .Starting } else { .Creating } }
     }
     match c.stage {

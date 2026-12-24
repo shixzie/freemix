@@ -73,7 +73,8 @@ test "device bridge: a component that never announced sound is never sent it" {
     let long = bridge_encode_caps(new)?
     assert long.len() == short.len() + 1 && long[0..short.len()].to_vec() == short && bridge_decode_caps(short.clone())? == old
     assert bridge_decode_caps(long.clone())? == new
-    long[short.len()] = 0xfe
+    // Bits that nobody has given a meaning yet.
+    long[short.len()] = 0xf8
     assert bridge_decode_caps(long.clone())? == old
     long.push(0)
     assert (try bridge_decode_caps(long.clone())).is_err()

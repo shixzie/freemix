@@ -1,0 +1,15 @@
+namespace freemix.record
+
+test "restart outputs: a session names the direct copies made meanwhile, from any directory, and refuses bad names" {
+    let log = SessionLog.begin("s-1", 0, 1_798_100_000_000, 0, 30, 1) ?? { assert false; return }
+    assert !encode_session(log.manifest("/rec", false)).contains("copies")
+    log.copied(7, "/rec/cams/direct-002.mp4")
+    log.copied(7, "/rec/cams/direct-002.mp4")
+    let m = log.manifest("/rec", false)
+    assert m.copies == [SessionCopy { input: 7, file: "cams/direct-002.mp4", sheet: "cams/direct-002.mp4.sync.json" }] && log.has_copy("/rec/cams/direct-002.mp4")
+    assert decode_session(encode_session(m))? == m
+    let there = rebase_session(m, "/rec", "/spare") ?? { assert false; return }
+    assert there.copies[0].file == "../rec/cams/direct-002.mp4" && there.copies[0].sheet.ends_with("../rec/cams/direct-002.mp4.sync.json".clone())
+    m.copies[0].file = "/etc/passwd"
+    assert (try decode_session(encode_session(m))) is .Err(.Invalid { .. })
+}

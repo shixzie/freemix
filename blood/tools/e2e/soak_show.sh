@@ -8,7 +8,7 @@
 #   SOAK_CLI=freemix-cli-old   the CLI of the same commit
 #   SOAK_RESTARTS=4   ends the daemon this often in the middle of the show, by SIGTERM and SIGKILL in turn
 #   SOAK_SHOW=fades   little but long crossfades; below 8 minutes nothing is said about growth or drift
-#   SOAK_CAMERA=file   input 13 plays the camera's pictures from a file: for a commit that refuses its address
+#   SOAK_CAMERA=file   input 13 plays the camera's pictures from a file: for a commit that cannot play it
 #   SOAK_LABEL="commit abc, --dev"   what the report calls the daemon
 #   SOAK_SIZE=480x270   a smaller canvas: a --dev daemon does not play 720p in real time
 . tools/e2e/lib.sh

@@ -35,6 +35,34 @@ priv fn write_private(dir: str, text: str) -> str needs { std.sys.Fs } fails { S
     path
 }
 
+/// Longer than FFmpeg takes to read its options.
+priv const LEFTOVER_NS: i64 = 60_000_000_000
+
+/// Removes the option files of a run that was killed. They hold stream keys.
+/// One that is newer may belong to another daemon that is starting a stream.
+priv fn sweep_private(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let found = std.sys.Fs.list(dir) catch { _ => return }
+    let now = std.sys.Clock.wall().ns
+    for entry in found {
+        if !leftover_name(entry.name) { continue }
+        let path = "${dir}/${entry.name}"
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == .File && st.mode & 0o077 == 0 && now - st.modified.ns > LEFTOVER_NS {
+            let _ = try std.sys.Fs.remove(path)
+        }
+    }
+}
+
+priv fn leftover_name(name: str) -> bool {
+    if !name.starts_with("freemix-sink-") || !name.ends_with(".opt") || name.len() < 20 { return false }
+    let middle = std.text.split(name["freemix-sink-".len()..name.len() - ".opt".len()].clone(), "-")
+    middle.len() == 2 && plain_number(middle[0]) && plain_number(middle[1])
+}
+
+priv fn plain_number(text: str) -> bool {
+    for i in 0..text.len() { if std.text.byte(text, i) < 48 || std.text.byte(text, i) > 57 { return false } }
+    text.len() > 0
+}
+
 priv struct ToolRun {
     ok: bool
     text: str

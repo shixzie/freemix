@@ -383,7 +383,7 @@ def everything():
 
 
 def uhd():
-    """What a UHD show receives. What it reaches is told; only the lowest rate must hold."""
+    """What a UHD show receives."""
     for fps, codec in ((15, "libx265"), (15, "libx264"), (30, "libx264")):
         port, = ports(1)
         name = "uhd%d-%s" % (fps, codec[3:])
@@ -403,8 +403,8 @@ def uhd():
             time.sleep(6)
             b, took = show.input(0), time.time() - t
             came, shown = (b["pictures"] - a["pictures"]) / took, (b["pictures"] - a["pictures"] - b["dropped"] + a["dropped"]) / took
-            check("UHD %s at %d fps" % ("HEVC" if codec == "libx265" else "H.264", fps), shown > 13 or fps > 15,
-                  "%.1f decoded, %.1f taken by the show each second" % (came, shown))
+            check("UHD %s at %d fps" % ("HEVC" if codec == "libx265" else "H.264", fps), shown > (28 if fps == 30 else 13),
+                  "%.1f decoded, %.1f taken by the show each second, %d underruns" % (came, shown, b["underruns"] - a["underruns"]))
         end(p)
         show.stop()
 

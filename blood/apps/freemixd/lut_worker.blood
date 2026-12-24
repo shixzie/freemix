@@ -139,7 +139,11 @@ priv fn import_lut(root: str, asset: str) -> (str, freemix.control.LutFileFacts,
     if stat.kind == .Symlink { fail freemix.control.LutFileFault.Link }
     if stat.kind != .File { fail freemix.control.LutFileFault.Missing }
     if stat.len > freemix.persistence.MAX_LUT_FILE_BYTES { fail freemix.control.LutFileFault.TooLarge }
-    let bytes = freemix.persistence.read_bytes_bounded(path, freemix.persistence.MAX_LUT_FILE_BYTES, "LUT file") catch { _ => fail freemix.control.LutFileFault.Missing }
+    // Nor behind a folder that is one.
+    let real = std.sys.Fs.resolve(path) catch { _ => fail freemix.control.LutFileFault.Missing }
+    let home = std.sys.Fs.resolve(freemix.persistence.assets_root(root)) catch { _ => fail freemix.control.LutFileFault.Missing }
+    if !real.starts_with("${home}/") { fail freemix.control.LutFileFault.Link }
+    let bytes = freemix.persistence.read_bytes_bounded(real, freemix.persistence.MAX_LUT_FILE_BYTES, "LUT file") catch { _ => fail freemix.control.LutFileFault.Missing }
     let lut = parse_new_lut(bytes)?
     let hash = freemix.persistence.keep_lut(root, bytes) catch { _ => fail freemix.control.LutFileFault.NotStored }
     let facts = freemix.control.LutFileFacts { kind: if lut.is_3d() { .ThreeD } else { .OneD }, size: lut.size.to_u32() }

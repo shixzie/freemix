@@ -42,10 +42,10 @@ test "guest lobby: the page runs only its own script and is served only over TLS
                 assert page.status == 200 && page.headers_all("Cache-Control")[0] == "no-store" && page.headers_all("Referrer-Policy")[0] == "no-referrer"
                 let html = page.body_text()?
                 let policy = page.headers_all("Content-Security-Policy")[0].clone()
-                assert html.split("<script>").len() == 2 && html.split("<style>").len() == 2 && !html.contains(" style=") && !html.contains(" src=")
+                assert html.split("<script>").len() == 3 && freemix.catalog.page_unguided(html).is_empty() && html.split("<style>").len() == 2 && !html.contains(" style=") && !html.contains(" src=")
                 let script = html.split("<script>")[1].split("</script>")[0].clone()
                 let style = html.split("<style>")[1].split("</style>")[0].clone()
-                assert policy.contains("script-src 'sha256-${std.enc.base64_str(std.crypto.sha256(script), .Standard)}'")
+                assert policy.contains("script-src 'sha256-${std.enc.base64_str(std.crypto.sha256(script), .Standard)}' 'sha256-${std.enc.base64_str(std.crypto.sha256(freemix.catalog.PAGE_GUIDE_SCRIPT), .Standard)}'")
                 assert policy.contains("style-src 'sha256-${std.enc.base64_str(std.crypto.sha256(style), .Standard)}'")
                 assert policy.contains("default-src 'none'") && policy.contains("frame-ancestors 'none'") && !policy.contains("unsafe")
                 // Every element the script names is on the page exactly once.
@@ -68,7 +68,7 @@ test "guest lobby: the media host's script is allowed by its own hash and cannot
         let server = http.TestServer.new()?
         let page = server.call(http.TestReq.get("/guest"))
         let policy = page.headers_all("Content-Security-Policy")[0].clone()
-        assert policy.contains("' 'sha256-${hash}'; media-src blob:; style-src") && !policy.contains("unsafe")
+        assert policy.contains("' 'sha256-${hash}' 'sha256-") && policy.contains("'; media-src blob:; style-src") && !policy.contains("unsafe")
         // It runs first, so the page's own script finds it.
         assert page.body_text()?.contains("<script>${GP_SCRIPT}</script><script>")
     } } }
@@ -76,7 +76,7 @@ test "guest lobby: the media host's script is allowed by its own hash and cannot
         provide { GuestInnerApp, GuestScriptProbe(bad.clone()) } { provide { GuestPage(true) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let page = server.call(http.TestReq.get("/guest"))
-            assert page.body_text()?.split("<script>").len() == 2 && !page.headers_all("Content-Security-Policy")[0].contains("blob:")
+            assert page.body_text()?.split("<script>").len() == 3 && !page.headers_all("Content-Security-Policy")[0].contains("blob:")
         } } }
     }
     // The script is handed requests that carry the seat token, not the token.

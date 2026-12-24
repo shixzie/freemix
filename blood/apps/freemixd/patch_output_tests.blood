@@ -92,14 +92,32 @@ test "audio patch: a sound device is read as wide as its map, and only again whe
         live.audio = .Some(freemix.live_audio.LiveAudio.new(p, show)?)
         let handle = live.feeds[0].handle
         freemix.live_source.Sources.poll(0)
-        assert ReelLog.launched()[0].args.contains("--channels=8") && ReelLog.launched()[0].args.contains("--device=desk.in")
+        assert ReelLog.launched()[0].args == ["capture", "desk.in", "8"].to_vec()
         // Narrower: the open device already carries it.
         reel_map(mut show, 0, 4, 3)?
         assert prepare_sound(mut live, show, p).is_none() && ReelLog.launched().len() == 1
         reel_map(mut show, 0, 16, 15)?
         assert prepare_sound(mut live, show, p).is_none()
         freemix.live_source.Sources.poll(0)
-        assert ReelLog.launched().len() == 2 && live.feeds[0].handle == handle && ReelLog.launched()[1].args.contains("--channels=16")
+        assert ReelLog.launched().len() == 2 && live.feeds[0].handle == handle && ReelLog.launched()[1].args.contains("16")
         assert live.feeds[0].sound.now == .Discrete { channels: 16 } && live.feeds[0].status.sound_fault.is_none()
     } }
+}
+
+test "audio patch: freemix-desktop gets the same sink, and its latency is the one reported" {
+    assert play_args("desk.out-1", 16) == ["play", "desk.out-1", "16"].to_vec()
+    let log = OutputLog {}
+    output_line(mut log, "latency 2816")
+    assert log.latency == .Some(2816)
+    output_line(mut log, "latency -5")
+    output_line(mut log, "latency 99999999999")
+    assert log.latency == .Some(2816) && !log.failed
+}
+
+test "audio patch: the priority that freemix-desktop tells is kept, and no other word is" {
+    let log = OutputLog {}
+    output_line(mut log, "priority normal")
+    output_line(mut log, "priority realtime_kit")
+    output_line(mut log, "priority <b>")
+    assert log.priority == .Some("realtime_kit") && log.latency.is_none() && !log.failed
 }

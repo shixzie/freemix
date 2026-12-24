@@ -1,0 +1,44 @@
+namespace freemix.server
+
+priv fn sh_grant(id: u64, role: freemix.protocol.Role) -> Option<RoleGrant> { .Some(RoleGrant.new(id, role)) }
+
+test "hostile: a token that opens sessions without end uses up its own allowance only" {
+    let core = ready_core(ServerConfig { max_sessions: 24, max_pending_handshakes: 24, admission_rate: RateLimit { per_second: 32, burst: 32 }, ..test_config() })?
+    let opened: u64 = 0
+    for n in 0..5_000u64 {
+        match (try admit_session(mut core, sh_grant(1, .Viewer), n)) {
+            .Ok(a) => { opened += 1; let _ = disconnect_session(mut core, a.session_id, .ClientDisconnect) },
+            .Err(error) => assert error is .RateLimited { .. } && error.retry_after_ms() is .Some(ms) && ms <= 32,
+        }
+        // Whoever else comes at that moment is let in at once.
+        if n % 100 == 99 {
+            let role: freemix.protocol.Role = if n % 200 == 99 { .Operator } else { .Admin }
+            let a = admit_session(mut core, sh_grant(if role == .Admin { 3 } else { 2 }, role), n)?
+            let _ = disconnect_session(mut core, a.session_id, .ClientDisconnect)
+        }
+    }
+    assert opened > 180 && opened <= 32 + 5 * 32 && core.admission_shares.len() == 3
+    // Rows of those who are gone do not pile up.
+    for n in 0..1_000u64 { let _ = try admit_session(mut core, sh_grant(100 + n, .Viewer), 10_000 + n * 10) }
+    assert core.admission_shares.len() <= 202
+}
+
+test "hostile: the last places are kept for the Operator, and the very last for the Admin" {
+    let core = ready_core(ServerConfig { max_sessions: 24, max_pending_handshakes: 24, ..test_config() })?
+    let viewers: u64 = 0
+    for n in 0..40u64 { if (try admit_session(mut core, sh_grant(n, .Viewer), 0)).is_ok() { viewers += 1 } }
+    let operators: u64 = 0
+    for _ in 0..40u64 { if (try admit_session(mut core, sh_grant(100, .Operator), 0)).is_ok() { operators += 1 } }
+    assert viewers == 18 && operators == 4
+    assert (try admit_session(mut core, sh_grant(101, .Operator), 0)) is .Err(.Busy { retryable: true, .. })
+    for _ in 0..2u64 { let _ = admit_session(mut core, sh_grant(102, .Admin), 0)? }
+    assert ServerCore.session_count(core) == 24
+    // The same for handshakes that nobody finishes.
+    let slow = ready_core(ServerConfig { max_sessions: 24, max_pending_handshakes: 8, ..test_config() })?
+    for _ in 0..40u64 { let _ = try admit_session(mut slow, sh_grant(1, .Viewer), 0) }
+    assert ServerCore.pending_handshake_count(slow) == 6
+    let _ = admit_session(mut slow, sh_grant(2, .Operator), 0)?
+    let _ = admit_session(mut slow, sh_grant(3, .Admin), 0)?
+    // Small servers have nothing to set aside.
+    assert places_for(1, .Viewer) == 1 && places_for(4, .Viewer) == 4
+}

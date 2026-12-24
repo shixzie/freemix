@@ -4,6 +4,7 @@ Package {
     name: "freemix.adapter"
     deps: [
         Dep { name: "freemix.types" }
+        Dep { name: "freemix.video" }
         Dep { name: "freemix.install" }
         Dep { name: "freemix.io" }
         Dep { name: "freemix.devices", allow_ffi: true }

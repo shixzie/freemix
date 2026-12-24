@@ -58,6 +58,9 @@ pub struct BridgeConfig {
     pub timecode: bool = false
     /// Frames an output may hold before the device has finished them.
     pub queue: u64 = 3
+    /// Capture without alpha: the device runs in `pixel`, but its pictures cross the bridge as opaque RGBA8.
+    /// So the adapter's process does the conversion and not the show. Agreed by the two ends, never by the operator.
+    pub ready: bool = false
 }
 
 /// One connector as the adapter sees it now. Holds local device names, so it
@@ -81,6 +84,9 @@ pub struct BridgeCaps {
     /// The adapter also takes the sound of a frame whose picture was dropped (kind Sound). A component
     /// that does not say so is never sent any.
     pub sound_alone: bool = false
+    /// The adapter can send captured pictures ready for the show (see `BridgeConfig.ready`). One that does
+    /// not say so is never asked.
+    pub show_ready: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -113,6 +119,7 @@ pub fn bridge_unsupported(caps: BridgeCaps, c: BridgeConfig) -> Option<BridgeRef
     if !caps.alphas.contains(c.alpha) { return .Some(.Alpha) }
     if c.timecode && !caps.timecode { return .Some(.Timecode) }
     if c.queue > caps.queue { return .Some(.Queue) }
+    if c.ready && (!caps.show_ready || caps.direction != .Capture) { return .Some(.Pixel) }
     .None
 }
 
@@ -131,9 +138,16 @@ pub fn bridge_check(c: BridgeConfig) fails { BridgeFault } {
     if bridge_pixel_code(c.pixel) is .None { fail BridgeFault.Config }
     let planar = c.pixel is .Nv12 | .I420 | .P010
     if planar && (c.mode.width % 2 != 0 || c.mode.height % 2 != 0 || c.alpha != .Opaque) { fail BridgeFault.Config }
-    if bridge_picture_bytes(c) > IO_MAX_MEDIA_BYTES { fail BridgeFault.Config }
+    if c.ready && c.alpha != .Opaque { fail BridgeFault.Config }
+    if bridge_picture_bytes(c) > IO_MAX_MEDIA_BYTES || bridge_record_bytes(c) > IO_MAX_MEDIA_BYTES { fail BridgeFault.Config }
 }
 
+/// A picture as it crosses the bridge.
+pub fn bridge_record_bytes(c: BridgeConfig) -> u64 {
+    if c.ready { c.mode.width * c.mode.height * 4 } else { bridge_picture_bytes(c) }
+}
+
+/// A picture as the device has it.
 pub fn bridge_picture_bytes(c: BridgeConfig) -> u64 {
     c.pixel.frame_bytes(freemix.types.VideoDimensions { width: c.mode.width, height: c.mode.height })
 }

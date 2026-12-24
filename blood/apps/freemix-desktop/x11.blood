@@ -29,7 +29,7 @@ priv fn x11_ending(f: freemix.io.X11Fault) -> Ending {
 }
 
 priv fn show_x11(display: str, window: str, job: PictureJob)
-    needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Ending } {
+    needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Ending } {
     let .Some(place) = x11_place(display) else { fail Ending.Unsupported }
     let id = if window == "root" { 0u64 } else { number(window) }
     let .Some((x, y, width, height)) = job.crop else { fail Ending.Unsupported }
@@ -74,9 +74,8 @@ priv fn show_x11(display: str, window: str, job: PictureJob)
             if got is .Err(e) && e != .Blocked { fail Ending.NoServer }
             c.advance() catch { f => fail x11_ending(f) }
         }
-        if c.picture.take() is .Some(picture) {
-            let .Some(fitted) = fit_picture(whole, shape, picture, width * 4) else { fail Ending.Broken }
-            pipe.next = .Some(move fitted)
+        if c.picture.take() is .Some(bytes) {
+            if !send_picture(whole, shape, freemix.devices.PipewireChunk { bytes: move bytes, stride: width * 4 }, mut pipe) { fail Ending.Broken }
         }
         if c.stage != .Idle && std.sys.Clock.now() > heard + X11_ANSWER_NS { fail Ending.TimedOut }
         pipe.push()?

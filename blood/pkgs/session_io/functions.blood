@@ -1,0 +1,61 @@
+namespace freemix.session_io
+
+// The vMix functions that a key of a console stands for. They share the
+// transition buttons and dynamic values of this show with every vMix client.
+
+/// Longest answer about one function, before the name of it.
+priv const FUNCTION_WHY_BYTES: u64 = 240
+
+/// Runs what `SessionServer` admitted for this session and answers it.
+priv fn session_functions(session: u64, id: str, functions: Vec<str>, mut desk: VmixDesk, mut sequence: u64, now: u64)
+    needs { freemix.server.SessionServer, freemix.api.VmixHost } {
+    let .Some(info) = freemix.server.SessionServer.session_info(session) else { return }
+    let .Some(caller) = info.caller else { return }
+    desk.keyed = true
+    let failed: Option<(str, str)> = .None
+    for text in functions {
+        match run_function(caller, text, mut desk, mut sequence, now) {
+            .Ok(_) => {}
+            .Err(why) => if failed is .None { failed = .Some(why) }
+        }
+    }
+    let revision = match (try freemix.ingress.Authority.snapshot()) { .Ok(s) => s.revision, .Err(_) => info.current_revision }
+    let result = match failed {
+        .None => freemix.protocol.CommandResult.Accepted { id: id.clone(), revision, scheduled_frame: .None },
+        .Some(why) => freemix.server.rejected_command_result(id, why.0, why.1, revision, false, .None),
+    }
+    let _ = freemix.server.SessionServer.enqueue_command_result(session, result, now)
+}
+
+/// The code and the sentence of a refusal.
+priv fn run_function(caller: freemix.ingress.CallerContext, text: str, mut desk: VmixDesk, mut sequence: u64, now: u64) -> Result<(), (str, str)>
+    needs { freemix.api.VmixHost } {
+    let at = std.text.find(text, " ") ?? text.len()
+    let name = text[0..at].clone()
+    let query = if at < text.len() { text[at + 1..text.len()].clone() } else { "" }
+    let call = match (try freemix.api.vmix_translate_function(name, query)) {
+        .Ok(.Call(call)) => call.clone(),
+        .Ok(.Unsupported(report)) => return .Err(("unsupported", function_why(name, report.reason))),
+        .Err(_) => return .Err(("invalid_argument", function_why(name, "FreeMix does not know this function, or its parameters are damaged"))),
+    }
+    // Each sees what the one before it did.
+    let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return .Err(("unavailable", function_why(name, "the show cannot be read"))) }
+    let state = desk_state(mut desk, caller, snapshot)
+    match execute_function(caller, .None, snapshot, state, call, mut desk, mut sequence, now) {
+        .Ok(_) => .Ok(()),
+        .Err(why) => .Err(("rejected", function_why(name, why))),
+    }
+}
+
+/// `why` can repeat a value of the key, so it is cut, at a whole character.
+priv fn function_why(name: str, why: str) -> str {
+    let out = ""
+    for c in name.chars() { if out.len() < 64 { out.push(std.text.from_scalar(c)) } }
+    out.push(": ")
+    let most = out.len() + FUNCTION_WHY_BYTES
+    for c in why.chars() {
+        if out.len() >= most { break }
+        out.push(if c < 32 || c == 127 { " " } else { std.text.from_scalar(c) })
+    }
+    out
+}

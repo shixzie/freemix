@@ -49,6 +49,57 @@ priv fn pt_log(s: DtState, server: freemix.protocol.ServerIdentity, id: str, scr
         frame: 5, reply: .Log { log: freemix.protocol.ScriptLogPage { lines, more: false } } }))
 }
 
+priv fn pt_trial_report(state: str) -> freemix.protocol.ScriptTrialReport {
+    let out = freemix.protocol.ScriptTrialReport { trial: 9, script: 1, revision: 7, state: state.clone(), lines: [], frames: 30, waits: 1, instructions: 70, memory: 65_536 }
+    if state != "failed" { return out }
+    out.issue = .Some("script_failed:refused:4:1")
+    out.message = .Some("input number 9 does not exist")
+    for row in [("command", "cut 2", "accepted"), ("said", "on two", ""), ("waits", "30", ""), ("command", "mute 1", "dropped"), ("command", "preview 9", "refused")] {
+        let line = freemix.protocol.ScriptTrialLine { at: if out.lines.len() < 3 { 0 } else { 30 }, kind: row.0.clone(), text: row.1.clone() }
+        if !row.2.is_empty() { line.verdict = .Some(row.2.clone()) }
+        if row.2 == "refused" {
+            line.code = .Some("unknown_input")
+            line.reason = .Some("input number 9 does not exist")
+        }
+        out.lines.push(line)
+    }
+    out
+}
+
+/// The first answer is that it still runs.
+priv fn pt_trial(s: DtState, server: freemix.protocol.ServerIdentity, id: str, script: u64, wanted: freemix.protocol.ScriptTrialRequest) -> str {
+    let reply: freemix.protocol.ScriptDeskReply = if script != 1 { .Unknown { script } } else { .Trial { trial: pt_trial_report(if wanted.trial == 9 { "failed" } else { "running" }) } }
+    dt_line(.ScriptDesk(freemix.protocol.ScriptDeskMessage { request_id: id.clone(), server: server.clone(), revision: s.revision, frame: 5, reply }))
+}
+
+test "script trials: the command line waits for the end, sends no command and says what would happen" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, freemix.catalog.Catalogs.BuiltIn, DtMemory(pt_show()) } {
+        provide { DtNet } {
+            let out = dt_run("script try 1 seconds:20")?
+            assert out.exit_code == 0 && DtDaemon.commands().is_empty()
+            assert out.stdout == "revision=5\n+0  would do: cut 2\n+0  says: on two\n+0  waits 30 frames\n+30  not done, because the run fails: mute 1\n+30  refused: preview 9  unknown_input  input number 9 does not exist\nIt fails: script_failed:refused:4:1  input number 9 does not exist\nIt took 30 frames, 1 waits, 70 instructions and 64 KiB of memory\nThis was tried on a copy of the show at revision 7. Nothing was changed\n"
+            let es = cli_translate(out.stdout, "es")
+            assert es.contains("+0  haría: cut 2\n") && es.contains("+30  rechazado: preview 9  unknown_input") && es.contains("No se cambió nada")
+            assert dt_run("script try 1 --json")?.stdout.contains("\"verdict\":\"dropped\"")
+            let none = dt_run("script try 8")?
+            assert none.exit_code == 1 && none.stderr.contains("the show has no script 8") && DtDaemon.commands().is_empty()
+        }
+    }
+    assert remote_refused("127.0.0.1:9 script try 1 --key a")
+}
+
+test "script trials: an agent starts one, goes on with it and reads every verdict" {
+    assert apt_ask("scripts.try", "{\"script\":\"1\",\"seconds\":20}") == .Some(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest {
+        request_id: "q", script: .Some(1), trial: .Some(freemix.protocol.ScriptTrialRequest { seconds: .Some(20) }) }))
+    assert apt_ask("scripts.try", "{\"script\":\"1\",\"trial\":\"9\"}") == .Some(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest {
+        request_id: "q", script: .Some(1), trial: .Some(freemix.protocol.ScriptTrialRequest { trial: 9 }) }))
+    for bad in ["{\"script\":\"1\",\"seconds\":601}", "{\"script\":\"1\",\"trial\":\"9\",\"seconds\":5}", "{}"] { assert !apt_refused("scripts.try", bad).is_empty() }
+    let read = apt_read("scripts.try", "{\"script\":\"1\"}", apt_scripts(.Trial { trial: pt_trial_report("failed") }))
+    assert read.contains("\"showRevision\":\"7\"") && read.contains("\"text\":\"preview 9\",\"verdict\":\"refused\",\"code\":\"unknown_input\"") && read.contains("\"memory\":\"65536\"")
+    assert apt_read("scripts.try", "{\"script\":\"2\"}", apt_scripts(.Trial { trial: pt_trial_report("done") })) == "error invalid_reply"
+    assert apt_read("scripts.try", "{\"script\":\"2\"}", apt_scripts(.Unknown { script: 2 })) == "error not_found"
+}
+
 test "wasm scripts: the command line takes a module by option or word, only where a script is saved" {
     let by_option = remote_parsed("127.0.0.1:9 script create --wasm /a/b.wasm 5 Cutter --as-admin")?
     assert by_option == remote_parsed("127.0.0.1:9 script create 5 Cutter wasm:/a/b.wasm --as-admin")?
@@ -182,5 +233,31 @@ test "wasm scripts: the reason of a refusal is in Spanish too, down to its words
                 "línea 3, columna 9 del módulo: se esperaba una instrucción; se encontró )); no se envió nada")] {
             std.r#test.assert_eq("refusal in Spanish", cli_translate("error: ${en}", "es"), "error: ${es}")
         }
+    }
+}
+
+test "wat: whatever is wrong with a text is said in Spanish too" {
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        let bad: Vec<str> = ["", "(module", ")", "(module (func (nop)) (import \"a\" \"b\" (func)))", "(module (; )", "(module \"\\q\")", "(module (func br 9))",
+            "(module (func end))", "(module (func else))", "(module (func br $$x))", "(module (func call $$x))", "(module (func $$a) (func $$a))",
+            "(module (func (result i32)))", "(module (func (local i32) (param i32)))", "(module (func (result i32) (param i32)))", "(module (func (if (i32.const 1))))",
+            "(module (func (then)))", "(module (func (else)))", "(module (memory 1) (func i32.const 0 i32.load align=3 drop))",
+            "(module (memory 1) (func i32.const 0 i32.load offset=x drop))", "(module (memory 1) (func i32.const 0 i32.load align=16 drop))", "(module (func $$ nop))",
+            "(module (start 0) (start 0))", "(module (func (param $$a i32) (local $$a i32)))", "(module (memory 2 1))", "(module (memory 70000))", "(module (func i32.const 99999999999))",
+            "(module (func block nop))", "(module (func) (export \"a\" (func 0)) (export \"a\" (func 0)))", "(module (func v128.const))", "(module (func i32.const 1drop))",
+            "(module (func\"a\"))", "(module (table 1 externref))", "(module (memory 1 2 shared))", "(module (tag))", "(module (elem funcref 1))", "(module (func memory.size))",
+            "(module (bogus))", "(module (memory i64 1))", "(module (func (nop) nop nop) nop)", "(module (global i32))", "(module (func i32.add))", "(module (func ]))"]
+        let left: Vec<str> = []
+        for text in bad {
+            match (try freemix.wasm.wat_load(text, freemix.script.wasm_script_limits())) {
+                .Ok(_) => left.push("accepted: ${text}"),
+                .Err(why) => {
+                    let en = "line ${why.line}, column ${why.column} of the module: ${why.what}; nothing was sent"
+                    let said = cli_translate(en, "es")
+                    if said.contains(why.what) && !why.what.is_empty() { left.push(why.what.clone()) }
+                },
+            }
+        }
+        assert std.text.join(left, " | ") == ""
     }
 }

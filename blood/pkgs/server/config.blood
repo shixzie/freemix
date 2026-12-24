@@ -164,7 +164,8 @@ pub fn ServerConfig.default() -> ServerConfig {
         handshake_timeout_ms: 5_000,
         max_line_bytes: freemix.protocol.MAX_LINE_BYTES,
         command_rate: RateLimit { per_second: 100, burst: 100 },
-        admission_rate: RateLimit { per_second: 64, burst: 32 },
+        // Of each token by itself; see shares.blood.
+        admission_rate: RateLimit { per_second: 32, burst: 32 },
         max_outbound_messages: 256,
         max_outbound_bytes: 4 * 1024 * 1024,
         max_consecutive_protocol_errors: 3,

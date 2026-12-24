@@ -34,6 +34,10 @@ pub const MAX_LOBBY_SIGNAL_BYTES: u64 = 16_384
 pub const MAX_LOBBY_SIGNAL_QUEUE_BYTES: u64 = 65_536
 /// Chat rows in one answer, few enough for a full status to fit one line.
 pub const MAX_LOBBY_CHAT_PAGE: u64 = 8
+/// As `after`: the last `LOBBY_CHAT_NEWEST_ROWS` rows alone, for a reader who
+/// keeps no cursor. JSON holds it exactly.
+pub const LOBBY_CHAT_NEWEST: u64 = 0x1f_ffff_ffff_ffff
+pub const LOBBY_CHAT_NEWEST_ROWS: u64 = 16
 /// The last value of the terms in `LobbyMedia`, which take two bytes in a
 /// media request. The media path ends rather than count any further.
 pub const MAX_MEDIA_TERM: u64 = 65_535
@@ -254,6 +258,8 @@ pub struct LobbyDesk {
     pub lobby: u64
     pub people: Vec<LobbyPerson>
     pub invites: Vec<LobbyInviteRow>
+    /// Also for those who do not see the rows.
+    pub open_invites: u64
     pub groups: Vec<LobbyGroupRow>
     pub chat: LobbyChatPage
 }
@@ -277,6 +283,7 @@ pub enum LobbyCommand {
     MakeGroup { members: Vec<GuestId> }
     DropGroup { group: ChatGroupId }
     Withdraw { message: ChatMessageId }
+    Rename { guest: GuestId, name: str }
 }
 
 /// The permission a command takes. The lobby checks it itself.
@@ -284,7 +291,7 @@ pub fn LobbyCommand.needs(command: LobbyCommand) -> GuestManagerPermission {
     match command {
         .Revoke { .. } => .ManageInvitations,
         .Admit { .. } => .ManageLobby,
-        .Remove { guest } | .Allow { guest, .. } => .ManageSession { scope: .Guest { guest_id: guest } },
+        .Remove { guest } | .Allow { guest, .. } | .Rename { guest, .. } => .ManageSession { scope: .Guest { guest_id: guest } },
         .Return { guest, .. } => .SelectReturnVideo { scope: .Guest { guest_id: guest } },
         .Talkback { guest, .. } => .UseTalkback { scope: .Guest { guest_id: guest } },
         .Say { to, .. } => .ModerateChat { scope: match to {

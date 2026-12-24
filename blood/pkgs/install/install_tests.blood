@@ -35,7 +35,7 @@ test "install: data comes from an option, the installation, then an absolute var
 }
 
 test "install: programs tell their release and wires, and a stranger is told apart" {
-    let mine = version_answer("freemixd", [("protocol", "2.198"), ("desktop-bridge", "1")])
+    let mine = version_answer("freemixd", [("protocol", "2.199"), ("desktop-bridge", "1")])
     let .Some(a) = read_version(mine) else { assert false; return }
     assert a.name == "freemixd" && a.release == RELEASE && a.wires.len() == 2
     let .Some(b) = read_version("freemix-desktop 0.0.9\ndesktop-bridge 2\n") else { assert false; return }

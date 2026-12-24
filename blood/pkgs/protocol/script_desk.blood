@@ -72,6 +72,8 @@ pub struct ScriptDeskRequest {
     @std.Json(omit_empty: true) pub read: Option<u64> = .None
     /// Log lines numbered above this, of one script or of every one.
     @std.Json(omit_empty: true) pub log: Option<u64> = .None
+    /// Try `script` on a copy of the show, or read how that trial stands.
+    @std.Json(omit_empty: true) pub trial: Option<ScriptTrialRequest> = .None
     /// Names this change, so that one sent twice is made once and gets the
     /// first answer again. The daemon forgets it when it stops.
     @std.Json(omit_empty: true) pub retry_key: Option<str> = .None
@@ -86,6 +88,10 @@ pub fn ScriptDeskRequest.validate(req: ScriptDeskRequest) fails { WireError } {
     }
     if req.read is .Some(at) && (req.script.is_none() || req.module.is_some() || req.log.is_some() || req.page != 0 || at >= MAX_SCRIPT_MODULE_BYTES) {
         fail bad_script_desk("read")
+    }
+    if req.trial is .Some(trial) {
+        if req.script.is_none() || req.module.is_some() || req.log.is_some() || req.read.is_some() || req.page != 0 { fail bad_script_desk("trial") }
+        trial.validate()?
     }
     if req.log.is_some() && req.page != 0 { fail bad_script_desk("page") }
     if req.script == .Some(0) { fail bad_script_desk("script") }
@@ -182,6 +188,7 @@ pub enum ScriptDeskReply {
     /// Part of a stored module.
     Bytes { piece: ScriptModulePiece }
     Log { log: ScriptLogPage }
+    Trial { trial: ScriptTrialReport }
 }
 
 @derive(Eq, Show, std.Json)
@@ -288,6 +295,7 @@ pub fn ScriptDeskMessage.validate(msg: ScriptDeskMessage) fails { WireError } {
         .Module { module } => module.validate()?,
         .Bytes { piece } => piece.validate()?,
         .Log { log } => log.validate()?,
+        .Trial { trial } => trial.validate()?,
     }
     let bytes = std.json.encode(msg).len()
     if bytes > MAX_SCRIPT_DESK_BYTES {

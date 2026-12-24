@@ -1054,8 +1054,23 @@ priv fn wasm_loop(code: [WasmInstr], funcs: [WasmFuncMeta], table: [u32], mut st
                 let n = r[fp + i.c.to_u64()].to_u32().to_u64()
                 if to + n > mem.len() { exit = .Trap(.MemoryOutOfBounds)
                     break }
-                fuel = fuel.saturating_sub(n / 64)
-                if n > 0 { std.slice.fill<u8>(mut mem.slice_mut(to, to + n), v) }
+                // Words up to 256 bytes; each copy then doubles what is there.
+                let short = std.num.min(n, 256u64)
+                fuel = fuel.saturating_sub(n / 64 + short / 16 + 3)
+                let done: u64 = 0
+                while done + 8 <= short {
+                    mem.put_u64_le(to + done, v.to_u64() * 0x0101_0101_0101_0101)
+                    done += 8
+                }
+                while done < short {
+                    mem.set(to + done, v)
+                    done += 1
+                }
+                while done < n {
+                    let more = std.num.min(done, n - done)
+                    mem.copy_within(to + done, to, more)
+                    done += more
+                }
             }
             .Bulk => {
                 let what = i.imm.to_u32()
@@ -1151,7 +1166,7 @@ priv fn wasm_loop(code: [WasmInstr], funcs: [WasmFuncMeta], table: [u32], mut st
                 fp = next
                 let zero = fp + f.params.to_u64()
                 let end = zero + f.locals.to_u64()
-                fuel = fuel.saturating_sub(f.locals.to_u64() / 8)
+                fuel = fuel.saturating_sub((f.locals.to_u64() + 3) / 4)
                 while zero < end { r[zero] = 0
                     zero += 1 }
                 pc = f.entry.to_u64()
@@ -1182,7 +1197,7 @@ priv fn wasm_loop(code: [WasmInstr], funcs: [WasmFuncMeta], table: [u32], mut st
                 fp = next
                 let zero = fp + f.params.to_u64()
                 let end = zero + f.locals.to_u64()
-                fuel = fuel.saturating_sub(f.locals.to_u64() / 8)
+                fuel = fuel.saturating_sub((f.locals.to_u64() + 3) / 4)
                 while zero < end { r[zero] = 0
                     zero += 1 }
                 pc = f.entry.to_u64()

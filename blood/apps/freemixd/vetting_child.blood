@@ -100,6 +100,7 @@ priv fn try_input(kind: VetKind, bytes: [u8]) needs { std.sys.Fs } {
         .Module => { let _ = freemix.script.load_wasm_script(bytes.to_vec()) },
         .Script => vet_script_file(bytes),
         .Catalogue => if (try std.text.from_utf8_slice(bytes)) is .Ok(text) { let _ = freemix.catalog.catalog_from_po("checked", "es", text) },
+        .Feed => freemix.data.try_provider_payload(bytes),
         .SelftestTrap => vet_trap(),
     }
 }

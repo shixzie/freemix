@@ -15,7 +15,7 @@ priv fn fb_message(reply: freemix.protocol.FeedDeskReply) -> freemix.protocol.Fe
 test "feed desk: the grammar names mappings only, and errors repeat nothing" {
     let good: Vec<(str, freemix.protocol.FeedDeskChange)> = [
         ("feed resume lower revision:0", .Resume { title_revision: 0 }), ("feed row lower 0", .Row { row: 0 }),
-        ("feed next lower", .Move { to: .Next }), ("feed first lower", .Move { to: .First }), ("feed refresh lower", .Refresh),
+        ("feed next lower", .Move { to: .Next }), ("feed first lower", .Move { to: .First }), ("feed refresh lower", .Refresh), ("feed hold lower", .Hold),
         ("feed key lower Ana", .Key { column: .None, value: "Ana" }),
         ("feed key lower column:x column:name", .Key { column: .Some("name"), value: "column:x" }),
     ]

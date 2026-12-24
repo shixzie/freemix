@@ -48,6 +48,8 @@ pub struct DestinationStatus {
     pub loudness: Option<RecordingLoudness> = .None
     /// An earlier launch left output here: the number of this launch's first file or HLS segment.
     @std.Json(omit_empty: true) pub continues: Option<u64> = .None
+    /// The true-peak limit of its sound, in thousandths of a dBTP, if it has one.
+    @std.Json(omit_empty: true) pub ceiling_millidb: Option<i64> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -221,6 +223,7 @@ priv fn prepare_recorder(
         })
     }
     spec.tracks = record_sink_tracks(tracks.slot(id))
+    spec.ceiling_millidb = p.ceiling(.Recording, id)
     apply_recorder_format(mut spec, id, formats, config.video_toolbox, p.settings.video.color)?
     let desk: Option<RecordTrackDesk> = .None
     let reports: Vec<RecordTrackReport> = []
@@ -239,6 +242,7 @@ priv fn prepare_recorder(
     live.destinations.push(Destination {
         status: DestinationStatus {
             kind: "recorder", id, output, desired: active, format: recorder_format_status(spec), tracks: move reports,
+            ceiling_millidb: spec.ceiling_millidb,
         },
         spec, route, recorder: true, segment_frames: frames, tracks: move desk,
     })
@@ -298,11 +302,13 @@ priv fn prepare_destinations(
         } else { .None }
         if formats.stream_depth == .Some(10) { deepen_stream(mut spec, t.id, p.settings.video.color)? }
         let (sound, reports) = open_stream_tracks(tracks, t.id, mut spec)?
+        spec.ceiling_millidb = p.ceiling(.Stream, t.id)
         let hls_base: Option<str> = if spec.target is .Hls { dir, .. } { .Some(std.path.trim_dir_in(.Posix, dir)) } else { .None }
         let starts = if show.switcher.stream_state(t.id) is .Some(s) { s.starts } else { 0 }
         live.destinations.push(Destination {
             status: DestinationStatus {
                 kind: "stream", id: t.id, output, desired: active, tracks: move reports, srt: srt_stream_status(spec),
+                ceiling_millidb: spec.ceiling_millidb,
             },
             tracks: move sound, spec, route, recorder: false, alternate: backup, hls_base: move hls_base, starts,
             delay: t.reconnect_delay_ms.to_u64(), retries: if t.protocol == .Hls { 0 } else { t.reconnect_attempts.to_u64() },
@@ -312,6 +318,8 @@ priv fn prepare_destinations(
     if live.delivery.root is .Some(root) {
         let spec = sink_spec(p, config, .Cmaf { dir: "${root.path}/1" }, 4000, 128)
         spec.keyframe_s = 1
+        // The page on the local network is a stream without a number.
+        spec.ceiling_millidb = p.ceiling(.Stream, 0)
         live.destinations.push(Destination {
             status: DestinationStatus { kind: "live_lan", id: 0, output: .None },
             spec, route: .Bus(.Program), recorder: false,

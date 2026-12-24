@@ -1,0 +1,194 @@
+namespace freemix.live_sink
+
+// Low-latency HLS (draft-pantos-hls-rfc8216bis, 4.4.4.9 and 6.2.5). FFmpeg gives a fragmented movie in pieces of
+// `LOW_PART_MS`, as it does for a recording. Each becomes a part that viewers may load at once, and the parts of
+// a segment joined are the segment. This program writes every file of the stream itself, none of them flushed:
+// viewers read them from memory, and a power cut ends the stream anyway.
+
+priv const LOW_PART_MS: u64 = 200
+/// Parts stay in the playlist for this many whole segments, and on the disk for as many again.
+priv const LOW_PART_SEGMENTS: u64 = 3
+/// One segment in memory.
+priv const LOW_MAX_BYTES: u64 = 67_108_864
+
+priv struct LowStream {
+    framer: freemix.record.Fmp4Framer = freemix.record.Fmp4Framer {}
+    num: u64
+    den: u64
+    seconds: u64
+    /// Pictures and segments since the encoder began.
+    frames: u64 = 0
+    closed: u64 = 0
+    /// The segment that is being made.
+    open: Vec<u8> = []
+    /// The number in the name of the encoder's own first file.
+    map: Option<u64> = .None
+    /// Key frames come exactly where they were asked for, so a segment's end is known when it comes.
+    steady: bool = true
+    /// Segments whose parts are still on the disk, and how many each has.
+    parts: Vec<(u64, u64)> = []
+    /// The names of the encoders' first files.
+    maps: Vec<u64> = []
+}
+
+priv fn init_leaf(number: u64) -> str { "init-${freemix.record.zero_padded(number, 6)}.mp4" }
+
+priv fn part_leaf_of(number: u64, part: u64) -> str {
+    "part-${freemix.record.zero_padded(number, 6)}-${freemix.record.zero_padded(part, 3)}.m4s"
+}
+
+/// Digits of `name` between `from` and `end`, from `least` to 12 of them.
+priv fn leaf_digits(name: str, from: u64, end: u64, least: u64) -> Option<u64> {
+    if end < from + least || end > from + 12 || end > name.len() { return .None }
+    for b in std.bytes.of_str(name[from..end]) { if b < '0' || b > '9' { return .None } }
+    try std.num.parse_u64(name[from..end])
+}
+
+/// `init-000012.mp4`, also while it is being written.
+priv fn init_number(name: str) -> Option<u64> {
+    if !name.starts_with("init-") { return .None }
+    let end = std.text.find(name, ".") ?? return .None
+    if name[end..] != ".mp4" && name[end..] != ".mp4.tmp" { return .None }
+    leaf_digits(name, 5, end, 6)
+}
+
+/// The segment and place of `part-000012-003.m4s`.
+priv fn part_number(name: str) -> Option<(u64, u64)> {
+    if !name.starts_with("part-") { return .None }
+    let end = std.text.find(name, ".") ?? return .None
+    if end < 9 || (name[end..] != ".m4s" && name[end..] != ".m4s.tmp") { return .None }
+    let dash = std.text.find_from(name, "-", 5) ?? return .None
+    if dash >= end { return .None }
+    .Some((leaf_digits(name, 5, dash, 6) ?? return .None, leaf_digits(name, dash + 1, end, 3) ?? return .None))
+}
+
+/// The longest part these settings make, in microseconds.
+priv fn low_part_us(num: u64, den: u64) -> u64 {
+    let frames = (LOW_PART_MS * num + 1000 * den - 1) / (1000 * den)
+    (frames * den * 1_000_000 + num - 1) / num
+}
+
+priv fn low_new(spec: SinkSpec, seconds: u64) -> LowStream { LowStream { num: spec.fps_num, den: spec.fps_den, seconds } }
+
+/// Puts a file in its place at once.
+priv fn low_place(dir: str, leaf: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let path = "${dir}/${leaf}"
+    (try std.sys.Fs.write("${path}.tmp", bytes.to_vec())).is_ok() && (try std.sys.Fs.rename("${path}.tmp", path)).is_ok()
+}
+
+priv fn low_close(mut f: Follow, mut low: LowStream) -> bool needs { std.sys.Fs } {
+    let .Some(s) = f.list.open.take() else { return true }
+    let bytes = std.mem.take(mut low.open)
+    if !low_place(f.dir, list_leaf(f.list, s.number), bytes) { return false }
+    low.parts.push((s.number, s.parts.len()))
+    low.closed += 1
+    f.next = s.number + 1
+    f.list.target = std.num.max<u64>(f.list.target, (s.us + 500_000) / 1_000_000)
+    f.list.segments.push(move s)
+    follow_trim(mut f)
+    true
+}
+
+/// Takes one piece from the encoder. False when the files cannot be written.
+priv fn low_take(mut f: Follow, mut low: LowStream, unit: freemix.record.Fmp4Unit) -> bool needs { std.sys.Fs } {
+    let .Some(fragment) = unit.fragment else {
+        low.map = .Some(f.next)
+        low.maps.push(f.next)
+        return low_place(f.dir, init_leaf(f.next), unit.bytes)
+    }
+    // Only the last sound of a stream can come without a picture.
+    if unit.video_frames == 0 { return true }
+    let key = freemix.record.starts_with_key(fragment, low.framer.tracks)
+    let at = low.frames * low.den * 1_000_000 / low.num
+    low.frames += unit.video_frames
+    let us = low.frames * low.den * 1_000_000 / low.num - at
+    let full = f.list.open is .Some(s) && (s.us + us / 2 >= low.seconds * 1_000_000 || low.open.len() > LOW_MAX_BYTES)
+    if key && full && !low_close(mut f, mut low) { return false }
+    if f.list.open is .None {
+        if !key { low.steady = false }
+        let date = if f.epoch_ms is .Some(ms) { listed_date(ms + f.at_us / 1000) } else { "" }
+        f.list.open = .Some(ListedSegment { number: f.next, us: 0, cut: f.joining, at: date, map: low.map, loose: !key })
+        f.joining = false
+    }
+    let .Some(s) = f.list.open.take() else { return false }
+    if !low_place(f.dir, part_leaf_of(s.number, s.parts.len()), unit.bytes) { return false }
+    low.open.push_bytes(unit.bytes)
+    s.parts.push(us)
+    s.us += us
+    f.at_us += us
+    f.list.part_us = std.num.max<u64>(f.list.part_us, us)
+    f.list.open = .Some(move s)
+    // The encoder was told to begin the next segment with the picture after these.
+    let ends = ((low.closed + 1) * low.seconds * low.num + low.den - 1) / low.den
+    if low.steady && low.frames >= ends && !low_close(mut f, mut low) { return false }
+    low_publish(mut f, mut low, false)
+}
+
+priv fn low_publish(mut f: Follow, mut low: LowStream, over: bool) -> bool needs { std.sys.Fs } {
+    if !low_place(f.dir, HLS_LIST, std.bytes.of_str(listed_text(f.list, over))) { return false }
+    follow_drop(mut f)
+    while low.parts.len() > LOW_PART_SEGMENTS * 2 {
+        let (number, count) = low.parts[0]
+        for i in 0..count { let _ = try std.sys.Fs.remove("${f.dir}/${part_leaf_of(number, i)}") }
+        let _ = low.parts.try_remove(0)
+    }
+    while low.maps.len() > 1 && f.window > 0 && low.maps[1] <= f.kept_from {
+        let _ = try std.sys.Fs.remove("${f.dir}/${init_leaf(low.maps[0])}")
+        let _ = low.maps.try_remove(0)
+    }
+    true
+}
+
+/// What came from the encoder's pipe. False when the stream cannot go on.
+priv fn low_consume(mut f: Follow, data: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(low) = f.low.take() else { return false }
+    let good = (try low.framer.append(data)).is_ok()
+    while good {
+        let next = low.framer.next() catch { _ => { good = false; break } }
+        let .Some(unit) = next else { break }
+        good = low_take(mut f, mut low, unit)
+    }
+    f.low = .Some(move low)
+    good
+}
+
+/// The encoder has gone. What it left begun is a segment too, if a short one.
+priv fn low_finish(mut f: Follow, over: bool) needs { std.sys.Fs } {
+    let .Some(low) = f.low.take() else { return }
+    let _ = low_close(mut f, mut low)
+    if !f.list.segments.is_empty() { let _ = low_publish(mut f, mut low, over) }
+}
+
+/// A killed show leaves a segment begun. Its viewers have its parts already, so it becomes a short one.
+priv fn low_mend(dir: str, mut list: ListedStream) -> bool needs { std.sys.Fs } {
+    let .Some(s) = list.open.take() else { return false }
+    let body: Vec<u8> = []
+    let us = 0u64
+    let whole = 0u64
+    for part in s.parts {
+        let path = "${dir}/${part_leaf_of(s.number, whole)}"
+        let .Ok(st) = (try std.sys.Fs.lstat(path)) else { break }
+        if st.kind != .File || st.len == 0 || body.len() + st.len > LOW_MAX_BYTES { break }
+        let .Ok(bytes) = (try std.sys.Fs.read(path)) else { break }
+        body.push_bytes(bytes)
+        us += part
+        whole += 1
+    }
+    if whole == 0 || !low_place(dir, segment_leaf(s.number, true), body) { return false }
+    s.us = us
+    s.parts.truncate(whole)
+    list.segments.push(move s)
+    true
+}
+
+/// Goes on in a directory where an earlier launch stopped.
+priv fn low_resume(mut f: Follow, mut low: LowStream) needs { std.sys.Fs } {
+    let first = if f.list.segments.is_empty() { f.next } else { f.list.segments[0].number }
+    for s in f.list.segments { if s.map is .Some(m) && !low.maps.contains(m) { low.maps.push(m) } }
+    let .Ok(entries) = (try std.sys.Fs.list(f.dir)) else { return }
+    for e in entries {
+        let stale = if part_number(e.name) is .Some((n, _)) { n + LOW_PART_SEGMENTS < f.next || n >= f.next } else if init_number(e.name) is .Some(n) { !low.maps.contains(n) } else { false }
+        if stale || e.name.ends_with(".tmp") { let _ = try std.sys.Fs.remove("${f.dir}/${e.name}") }
+    }
+    for s in f.list.segments { if s.number >= first && s.number + LOW_PART_SEGMENTS >= f.next { low.parts.push((s.number, s.parts.len())) } }
+}

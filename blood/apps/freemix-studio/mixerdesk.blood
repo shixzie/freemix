@@ -49,7 +49,7 @@ priv struct MixerDeskData {
     meters: Option<freemix.protocol.AudioMetersMessage> = .None
     solo: MixerSoloHeard = .Unknown
     /// Why this session may not mix. `None` only with the audio permission.
-    /// Renaming an aux follows `view.edit_refusal` instead, padlock included.
+    /// Names and groups follow `view.edit_refusal` instead, padlock included.
     audio_refusal: Option<str> = .Some("the audio permission is not known yet")
     /// The channel map of the input that `channel_patch_want` names.
     patch: Option<freemix.studio_admin.PatchView> = .None
@@ -81,7 +81,7 @@ priv enum MixerDeskAnswer {
 }
 
 @derive(Copy, Eq, Show)
-priv enum MixerBank { Inputs, Buses, Auxes }
+priv enum MixerBank { Inputs, Groups, Buses, Auxes }
 
 @derive(Copy, Eq, Show)
 priv enum MixerControl { Gain, Mute, Solo, ClearSolo }
@@ -123,8 +123,8 @@ priv struct MixerDeskState {
     landed: u64 = 0
     tokens: u64 = 0
     drag: Option<MixerDrag> = .None
-    // The strip whose solo needs a second press, until when.
-    confirm: Option<(u64, u64)> = .None
+    // The strip or group whose solo needs a second press, until when.
+    confirm: Option<(MixerTarget, u64)> = .None
     heard: Option<(u64, u64)> = .None
     fresh: bool = false
     note: str = ""
@@ -138,9 +138,9 @@ priv fn mixer_desk_say(mut s: MixerDeskState, text: str, warn: bool = true) {
     s.warn = warn
 }
 
-/// Why this session may not mix, or may not rename an aux, or "".
+/// Why this session may not mix, or may not change names and groups, or "".
 priv fn mixer_desk_denied(data: MixerDeskData, rename: bool) -> str {
-    if rename { return if data.view.edit_refusal is .Some(why) { "Aux names are read-only: ${why}. / No se puede cambiar el nombre." } else { "" } }
+    if rename { return if data.view.edit_refusal is .Some(why) { "Names and groups are read-only: ${why}. / No se pueden cambiar nombres ni grupos." } else { "" } }
     if data.audio_refusal is .Some(why) { "Listen only: ${why}. Ask for the audio, operator or admin role. / Solo lectura." } else { "" }
 }
 
@@ -154,10 +154,10 @@ priv fn mixer_desk_blocked(s: MixerDeskState, data: MixerDeskData, rename: bool 
     ""
 }
 
-/// Why no setting of the chosen channel can be set, or "". An aux may still
+/// Why no setting of the chosen channel can be set, or "". An aux or group may still
 /// be renamed by someone who may not mix.
 priv fn mixer_desk_closed(s: MixerDeskState, data: MixerDeskData) -> str {
-    if s.chosen is .Aux(_) && mixer_desk_blocked(s, data, true).is_empty() { return "" }
+    if s.chosen is .Aux(_) | .Group(_) && mixer_desk_blocked(s, data, true).is_empty() { return "" }
     mixer_desk_blocked(s, data)
 }
 
@@ -166,6 +166,7 @@ priv fn mixer_desk_listed(s: MixerDeskState) -> Vec<MixerTarget> {
     let .Some(desk) = s.desk else { return out }
     match s.bank {
         .Inputs => for row in desk.strips { out.push(.Strip(row.input.value)) },
+        .Groups => for row in desk.groups { out.push(.Group(row.group.to_u64())) },
         .Buses => for row in desk.buses { out.push(.Bus(row.bus.value)) },
         .Auxes => for row in desk.auxiliary { out.push(.Aux(row.aux.to_u64())) },
     }
@@ -196,14 +197,25 @@ priv fn mixer_desk_shown(s: MixerDeskState, target: MixerTarget, control: MixerC
     match control {
         .Gain => f.1,
         .Mute => if f.2 { 1 } else { 0 },
-        _ => if target is .Strip(id) && s.desk is .Some(desk) && mixer_strip_row(desk, id) is .Some(row) && row.soloed { 1 } else { 0 },
+        _ => {
+            let .Some(desk) = s.desk else { return 0 }
+            let on = match target {
+                .Strip(id) => if mixer_strip_row(desk, id) is .Some(row) { row.soloed } else { false },
+                .Group(id) => if mixer_group_row(desk, id) is .Some(row) { row.soloed } else { false },
+                _ => false,
+            }
+            if on { 1 } else { 0 }
+        }
     }
 }
 
-/// Strips with their own solo on the whole desk, on every page.
+/// Strips and groups with their own solo on the whole desk, on every page.
 priv fn mixer_desk_soloed(s: MixerDeskState) -> u64 {
     let count: u64 = 0
-    if s.desk is .Some(desk) { for row in desk.strips { if mixer_desk_shown(s, .Strip(row.input.value), .Solo) == 1 { count += 1 } } }
+    if s.desk is .Some(desk) {
+        for row in desk.strips { if mixer_desk_shown(s, .Strip(row.input.value), .Solo) == 1 { count += 1 } }
+        for row in desk.groups { if mixer_desk_shown(s, .Group(row.group.to_u64()), .Solo) == 1 { count += 1 } }
+    }
     count
 }
 
@@ -381,8 +393,13 @@ priv fn mixer_desk_slide(mut s: MixerDeskState, target: MixerTarget, position: i
     mixer_desk_live(mut s, target, .Gain, fader_gain(position))
 }
 
+/// A free group: it has nothing to play until it has a name.
+priv fn mixer_desk_free(s: MixerDeskState, target: MixerTarget) -> bool {
+    if s.desk is .Some(desk) { mixer_group_free(desk, target) } else { false }
+}
+
 priv fn mixer_desk_grab(mut s: MixerDeskState, data: MixerDeskData, target: MixerTarget, x: f64) -> bool {
-    if !mixer_desk_blocked(s, data).is_empty() || mixer_desk_fader(s, target).is_none() { return false }
+    if !mixer_desk_blocked(s, data).is_empty() || mixer_desk_fader(s, target).is_none() || mixer_desk_free(s, target) { return false }
     s.drag = .Some(MixerDrag { target, from_x: x, from: fader_position(mixer_desk_shown(s, target, .Gain)) })
     s.chosen = target
     mixer_desk_say(mut s, "")
@@ -401,16 +418,16 @@ priv fn mixer_desk_drag(mut s: MixerDeskState, x: f64, travel: f64) {
 priv fn mixer_desk_let_go(mut s: MixerDeskState) { s.drag = .None }
 
 priv fn mixer_desk_solo(mut s: MixerDeskState, data: MixerDeskData, target: MixerTarget, now_ms: u64) {
-    let .Strip(id) = target else {
-        mixer_desk_say(mut s, "Only inputs have a solo. / Solo las entradas tienen solo.")
+    if !(target is .Strip(_) | .Group(_)) {
+        mixer_desk_say(mut s, "Only inputs and groups have a solo. / Solo las entradas y los grupos tienen solo.")
         return
     }
     let on = mixer_desk_shown(s, target, .Solo) == 0
-    let agreed = s.confirm is .Some(c) && c.0 == id && now_ms < c.1
+    let agreed = s.confirm is .Some(c) && c.0 == target && now_ms < c.1
     s.confirm = .None
     // The first solo is the one that silences the others.
     if on && data.solo != .Headphones && mixer_desk_soloed(s) == 0 && !agreed {
-        s.confirm = .Some((id, now_ms.saturating_add(CONFIRM_NS / 1_000_000)))
+        s.confirm = .Some((target, now_ms.saturating_add(CONFIRM_NS / 1_000_000)))
         return
     }
     mixer_desk_live(mut s, target, .Solo, if on { 1 } else { 0 })
@@ -472,6 +489,10 @@ priv fn mixer_desk_press(mut s: MixerDeskState, data: MixerDeskData, tag: i64, v
         s.live.push(MixerLive { target: .Master, control: .ClearSolo, value: 0 })
         return
     }
+    if mixer_desk_free(s, target) {
+        mixer_desk_say(mut s, "This group is free. Choose it and type a name below to make it. / Grupo libre: elígelo y escribe un nombre abajo.")
+        return
+    }
     if block == MD_FADER { mixer_desk_slide(mut s, target, value) }
     else if block == MD_MUTE || tag == MD_MUTE_CHOSEN { mixer_desk_live(mut s, target, .Mute, 1 - mixer_desk_shown(s, target, .Mute)) }
     else if block == MD_SOLO || tag == MD_SOLO_CHOSEN { mixer_desk_solo(mut s, data, target, now_ms) }
@@ -516,7 +537,11 @@ priv fn mixer_desk_due(mut s: MixerDeskState, data: MixerDeskData) -> Option<Mix
         let command: freemix.protocol.MixerCommand = match live.control {
             .Gain => mixer_gain_command(live.target, live.value),
             .Mute => mixer_mute_command(live.target, live.value == 1),
-            .Solo => if live.target is .Strip(id) { .Strip { input: input_wire(id), change: .Solo { soloed: live.value == 1 } } } else { .ClearSolo },
+            .Solo => match live.target {
+                .Strip(id) => .Strip { input: input_wire(id), change: .Solo { soloed: live.value == 1 } },
+                .Group(id) => .Group { group: id.to_u8(), change: .Solo { soloed: live.value == 1 } },
+                _ => .ClearSolo,
+            },
             .ClearSolo => .ClearSolo,
         }
         let token = mixer_desk_token(mut s)
@@ -614,6 +639,9 @@ priv fn mixer_desk_reason(issue: str) -> str {
     match issue {
         "unknown_input" => "This input was removed. / Esta entrada ya no existe.",
         "unknown_bus" => "This bus was removed. / Este bus ya no existe.",
+        "unknown_strip_group" => "This group was deleted. / Este grupo ya no existe.",
+        "strip_group_used" => "Someone else took this group. / Otra persona ocupó este grupo.",
+        "strip_in_other_group" => "This input is in another group. Take it out of that one first. / Ya está en otro grupo: sácala antes.",
         "saved_dsp_returns" => "This would bring back the saved processing. Use Bypass instead. / Volvería el proceso guardado. Usa Bypass.",
         "saved_dsp_unsupported" => "The saved processing has a value that cannot be changed live. / Un valor guardado no admite cambios en directo.",
         "invalid_name" => "The daemon does not accept this name. / El servidor no acepta este nombre.",
@@ -639,11 +667,14 @@ priv fn mixer_desk_header(s: MixerDeskState, data: MixerDeskData) -> str {
     for row in desk.strips { if mixer_desk_shown(s, .Strip(row.input.value), .Mute) == 1 { muted += 1 } }
     let quiet: u64 = 0
     for row in desk.auxiliary { if mixer_desk_shown(s, .Aux(row.aux.to_u64()), .Mute) == 1 { quiet += 1 } }
+    let held: u64 = 0
+    for row in desk.groups { if mixer_desk_shown(s, .Group(row.group.to_u64()), .Mute) == 1 { held += 1 } }
+    let groups = if held > 0 { "   ·   ${freemix.ui.guide_count(held, "{n} group muted", "{n} groups muted", "{n} grupo silenciado", "{n} grupos silenciados").en}" } else { "" }
     let auxes = if quiet > 0 { "   ·   ${freemix.ui.guide_text("${quiet} aux muted", "${quiet} auxiliares silenciados").en}" } else { "" }
     let master = if mixer_desk_shown(s, .Master, .Mute) == 1 { "   ·   ${freemix.ui.guide_text("MASTER IS MUTED", "MÁSTER SILENCIADO").en}" } else { "" }
     let inputs = freemix.ui.guide_count(desk.strips.len(), "{n} input", "{n} inputs", "{n} entrada", "{n} entradas")
     let buses = freemix.ui.guide_count(desk.buses.len(), "{n} bus", "{n} buses", "{n} bus", "{n} buses")
-    "${freemix.ui.guide_text("Mixer", "Mezclador").en}   ·   ${inputs.en}, ${freemix.ui.guide_text("${muted} muted", "${muted} silenciadas").en}   ·   ${buses.en}${auxes}${master}"
+    "${freemix.ui.guide_text("Mixer", "Mezclador").en}   ·   ${inputs.en}, ${freemix.ui.guide_text("${muted} muted", "${muted} silenciadas").en}   ·   ${buses.en}${groups}${auxes}${master}"
 }
 
 /// The solo line, and whether it warns about Program.
@@ -669,15 +700,48 @@ priv fn mixer_desk_unsaved(s: MixerDeskState, target: MixerTarget) -> bool { s.d
 /// Settings and patches that closing the window would lose.
 priv fn mixer_desk_pending(s: MixerDeskState) -> u64 { s.drafts.len() + channel_patch_unsaved(s) }
 
+priv fn mixer_place_words(place: str) -> freemix.ui.GuideText {
+    match place {
+        "solo" => freemix.ui.guide_text("solo", "solo"),
+        "headphones" => freemix.ui.guide_text("headphones", "auriculares"),
+        "iso" => freemix.ui.guide_text("ISO recording", "grabación ISO"),
+        "track" => freemix.ui.guide_text("its own recorded track", "su propia pista grabada"),
+        "intercom" => freemix.ui.guide_text("intercom", "intercomunicador"),
+        "producer" => freemix.ui.guide_text("the producer", "el productor"),
+        _ => freemix.ui.guide_text("another input with this source", "otra entrada con esta fuente"),
+    }
+}
+
+/// Where a silenced strip goes on. Empty for one that sounds.
+priv fn mixer_heard_words(desk: freemix.protocol.MixerDeskView, input: freemix.protocol.WireInputId) -> str {
+    let .Some(row) = desk.heard_row(input.clone()) else { return "" }
+    let out = if row.group { "   ·   ${freemix.ui.guide_text("GROUP MUTED", "GRUPO SILENCIADO").en}" } else { "" }
+    let places: Vec<str> = []
+    for place in row.places { places.push(mixer_place_words(place).en.clone()) }
+    if !places.is_empty() { out.push("   ·   ${freemix.ui.guide_text("still heard in", "aún se oye en").en}: ${std.text.join(places, ", ")}") }
+    out
+}
+
 priv fn mixer_desk_detail(s: MixerDeskState) -> str {
     let .Some(f) = mixer_desk_fader(s, s.chosen) else { return "No channel chosen" }
     let out = "${f.0}   ·   ${gain_text(mixer_desk_shown(s, s.chosen, .Gain))}"
     if s.chosen is .Strip(id) && s.desk is .Some(desk) && mixer_strip_row(desk, id) is .Some(row) {
+        out.push(mixer_heard_words(desk, row.input))
         if row.follow_video { out.push("   ·   follows video") }
         if !row.master_send { out.push("   ·   not sent to Master") }
         if row.dsp.bypass { out.push("   ·   processing bypassed") }
-        if row.group is .Some(g) { out.push("   ·   group ${g} also applies") }
+        if row.group is .Some(g) {
+            let name = if mixer_group_row(desk, g.to_u64()) is .Some(over) { mixer_group_title(over) } else { "Group ${g}" }
+            out.push("   ·   ${name} ${freemix.ui.guide_text("also applies", "también se aplica").en}")
+        }
         if row.patch.is_some() { out.push("   ·   patch ${freemix.protocol.channel_patch_label(row.patch)}") }
+    }
+    if s.chosen is .Group(id) && s.desk is .Some(desk) && mixer_group_row(desk, id) is .Some(row) {
+        if !row.used { return "${f.0}   ·   ${freemix.ui.guide_text("free: type a name and press Set", "libre: escribe un nombre y pulsa Aplicar").en}" }
+        let names: Vec<str> = []
+        for input in row.strips { if mixer_fader(desk, .Strip(input.value)) is .Some(strip) { names.push(strip.0.clone()) } }
+        out.push("   ·   ${if names.is_empty() { freemix.ui.guide_text("no inputs", "sin entradas").en } else { std.text.join(names, ", ") }}")
+        if row.parent is .Some(p) { out.push("   ·   Group ${p} ${freemix.ui.guide_text("also applies", "también se aplica").en}") }
     }
     if mixer_desk_unsaved(s, s.chosen) { out.push("   ·   unsaved settings") }
     out
@@ -693,10 +757,10 @@ priv fn mixer_desk_hint(s: MixerDeskState, data: MixerDeskData) -> str {
             else { "Set applies these settings. Reload drops them. / Aplicar los envía; Recargar los descarta." }
     }
     if !s.note.is_empty() { return s.note.clone() }
-    if s.chosen is .Aux(_) {
+    if s.chosen is .Aux(_) | .Group(_) {
         // One of the two may still be off.
         let mixing = mixer_desk_denied(data, false)
-        if !mixing.is_empty() { return "You can rename this aux, but not mix it. / Puedes cambiar el nombre, pero no mezclar." }
+        if !mixing.is_empty() { return "You can rename this channel, but not mix it. / Puedes cambiar el nombre, pero no mezclar." }
         let naming = mixer_desk_denied(data, true)
         if !naming.is_empty() { return naming }
     }

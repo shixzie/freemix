@@ -142,7 +142,13 @@ priv fn login(req: http.Request, form: str, host: str, es: bool, store: std.sync
             .Err(.Unavailable) => return problem(503, es),
         }
     }
-    if !visible_ascii(token) || freemix.api.TokenAuthenticator.authenticate(token) is .None { return problem(401, es) }
+    if !visible_ascii(token) { return problem(401, es) }
+    let known = freemix.api.TokenAuthenticator.authenticate(token).is_some()
+    // A code has its own limit, and its token is new.
+    if code.is_empty() && freemix.web_access.WebAccess.attempt(freemix.web_access.ClientAddress.current(), token, known) is .Some(wait) {
+        return problem(429, es).with_header("Retry-After", "${wait}")
+    }
+    if !known { return problem(401, es) }
     let previous = cookie(req, COOKIE)
     let res = match start_session(token, host, previous, store) {
         .Some(session) => set_cookie(redirect(destination(form, es, deck)), COOKIE, session.key, TTL),

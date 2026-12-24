@@ -42,6 +42,10 @@ priv struct WasmBlock {
     /// Where the current `br_table` keeps its moves for this label.
     stub_of: u64 = 0
     stub: u64 = 0
+    /// The last `br_table` that named this label, by its place, and whether
+    /// the operands already lay where the label wants them.
+    table: u64 = 0
+    fits: bool = false
 }
 
 priv struct WasmChecker {
@@ -57,11 +61,21 @@ priv struct WasmChecker {
     /// The last instruction plus one, while nothing can jump past it and it
     /// only writes slot `a`.
     last: u64
+    /// Steps beyond a fixed number for each instruction, over all bodies.
+    checks: u64
+    checks_most: u64
     failed: bool
 }
 
 priv fn new_checker() -> WasmChecker {
-    WasmChecker { code: [], limit: 0, operands: 0, values: [], blocks: [], locals: [], settled: 0, highest: 0, last: 0, failed: false }
+    WasmChecker { code: [], limit: 0, operands: 0, values: [], blocks: [], locals: [], settled: 0, highest: 0, last: 0, checks: 0, checks_most: 0, failed: false }
+}
+
+/// Counts what an instruction does for each value of a type it names. The type
+/// is written once and named by any number of two-byte instructions.
+priv fn charge(mut c: WasmChecker, n: u64) fails { WasmError } {
+    c.checks += n
+    if c.checks > c.checks_most { fail WasmError.TooLarge { what: "checks", maximum: c.checks_most } }
 }
 
 // -------------------------------- operands --------------------------------
@@ -206,10 +220,11 @@ priv fn label_type(d: WasmDraft, b: WasmBlock, i: u64) -> u8 {
 }
 
 /// Checks that the operands on top fit the label, and leaves them.
-priv fn check_label(d: WasmDraft, c: WasmChecker, b: WasmBlock, at: u64) fails { WasmError } {
+priv fn check_label(d: WasmDraft, mut c: WasmChecker, b: WasmBlock, at: u64) fails { WasmError } {
     let here = top_block(c)
     let n = label_len(d, b)
     let have = c.values.len() - here.height
+    charge(mut c, std.num.min(n, have))?
     if have < n && !here.dead { fail invalid(at, "type mismatch") }
     for k in 0..std.num.min(n, have) {
         let v = c.values[c.values.len() - 1 - k]
@@ -318,6 +333,7 @@ priv fn open_block(d: WasmDraft, mut c: WasmChecker, kind: WasmBlockKind, ty: Wa
     settle(mut c)?
     let n = params_len(d, ty)
     for i in 0..n { let _ = pop_operand(mut c, param_type(d, ty, n - 1 - i), at)? }
+    charge(mut c, n * 2)?
     let live = emitting(c)
     let height = c.values.len()
     let start = c.code.len()
@@ -329,6 +345,7 @@ priv fn open_block(d: WasmDraft, mut c: WasmChecker, kind: WasmBlockKind, ty: Wa
 priv fn finish_arm(d: WasmDraft, mut c: WasmChecker, at: u64) fails { WasmError } {
     let b = top_block(c)
     let n = results_len(d, b.ty)
+    charge(mut c, n)?
     check_results(d, c, b, n, at)?
     if b.kind is .Body { return emit_return(mut c, n)? }
     if emitting(c) { settle_from(mut c, b.height)? }
@@ -392,7 +409,7 @@ priv fn branch_if(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader, at: u64) 
     let cond = pop_operand(mut c, WASM_I32, at)?
     let index = c.values.len()
     let b = c.blocks[target]
-    check_label(d, c, b, at)?
+    check_label(d, mut c, b, at)?
     let n = label_len(d, b)
     if emitting(c) {
         if in_place(c, b, n) {
@@ -408,6 +425,7 @@ priv fn branch_if(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader, at: u64) 
         return
     }
     // The operands now have the types of the label.
+    charge(mut c, n * 3)?
     for i in 0..n { let _ = pop_operand(mut c, label_type(d, b, n - 1 - i), at)? }
     for i in 0..n { push_operand(mut c, label_type(d, b, i))? }
 }
@@ -422,13 +440,15 @@ priv fn branch_table(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader, at: u6
     let pick = pop_operand(mut c, WASM_I32, at)?
     let index = c.values.len()
     let arity = label_len(d, c.blocks[targets[n].to_u64()])
-    let checked: u64 = std.u64.MAX
+    // Each label once, however many entries name it.
+    let live = emitting(c)
     for t in targets {
-        if t.to_u64() == checked { continue }
         let b = c.blocks[t.to_u64()]
+        if b.table == at { continue }
         if label_len(d, b) != arity { fail invalid(at, "type mismatch") }
-        check_label(d, c, b, at)?
-        checked = t.to_u64()
+        check_label(d, mut c, b, at)?
+        c.blocks[t.to_u64()].table = at
+        c.blocks[t.to_u64()].fits = live && in_place(c, b, arity)
     }
     if emitting(c) {
         let b = slot_of(mut c, pick, index)?
@@ -438,7 +458,7 @@ priv fn branch_table(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader, at: u6
         for i in 0..=n {
             let t = targets[i].to_u64()
             let to = c.blocks[t]
-            if in_place(c, to, arity) {
+            if to.fits {
                 link(mut c, t, first + i)
                 continue
             }
@@ -543,6 +563,7 @@ priv fn set_local(mut c: WasmChecker, x: u64, at: u64) -> u8 fails { WasmError }
 priv fn call(d: WasmDraft, mut c: WasmChecker, type_index: u32, func: Option<u32>, pick: WasmOperand, at: u64) fails { WasmError } {
     let t = type_index.to_u64()
     let n = d.program.types[t].params.len()
+    charge(mut c, n + d.program.types[t].results.len())?
     let index = c.values.len()
     let live = emitting(c)
     let picked: u16 = if live && func.is_none() { slot_of(mut c, pick, index)? } else { 0 }
@@ -572,7 +593,10 @@ priv fn read_locals(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader, func: u
         if total > std.u32.MAX.to_u64() { fail bad(at, "too many locals") }
         let ty = read_value_type(mut r)?
         if total > d.program.limits.locals { over = true }
-        if !over { for _ in 0..n { c.locals.push(ty) } }
+        if !over {
+            charge(mut c, n)?
+            for _ in 0..n { c.locals.push(ty) }
+        }
     }
     if over { fail WasmError.TooLarge { what: "locals", maximum: d.program.limits.locals } }
 }
@@ -580,6 +604,7 @@ priv fn read_locals(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader, func: u
 priv fn compile_function(mut d: WasmDraft, mut c: WasmChecker, func: u64, body: WasmReader) fails { WasmError } {
     let r = body
     c.limit = std.num.min(d.program.limits.instructions, 0xffff_0000)
+    c.checks_most = d.program.limits.checks
     // Slot numbers have sixteen bits.
     c.operands = std.num.min(d.program.limits.operands, 32_000)
     if d.program.limits.locals > 32_000 { fail WasmError.TooLarge { what: "locals", maximum: 32_000 } }
@@ -660,14 +685,16 @@ priv fn instruction(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader) fails {
         0x0b => close_block(d, mut c, at)?,
         0x0c => {
             let target = read_label(c, mut r)?
-            check_label(d, c, c.blocks[target], at)?
+            let b = c.blocks[target]
+            check_label(d, mut c, b, at)?
             emit_leave(d, mut c, target)?
             die(mut c)
         },
         0x0d => branch_if(d, mut c, mut r, at)?,
         0x0e => branch_table(d, mut c, mut r, at)?,
         0x0f => {
-            check_label(d, c, c.blocks[0], at)?
+            let b = c.blocks[0]
+            check_label(d, mut c, b, at)?
             emit_leave(d, mut c, 0)?
             die(mut c)
         },

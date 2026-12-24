@@ -81,6 +81,19 @@ pub fn pipewire_widen(fd: i32) needs { PipewireSys } {
     let _ = PipewireSys.pws_futex(number, fd.to_u64(), 1031, 1_048_576, 0, 0, 0)
 }
 
+/// Bytes that wait in a pipe, from either end of it.
+pub fn pipewire_waiting(fd: i32) -> u64 needs { PipewireSys } {
+    let at = PipewireSys.pws_memory(1, 8)
+    if at == 0 { return 0 }
+    // ioctl with FIONREAD.
+    let number: i64 = if std.os.host_cpu() is .Aarch64 { 29 } else { 16 }
+    let ok = PipewireSys.pws_futex(number, fd.to_u64(), 0x541b, at.to_i64(), 0, 0, 0) == 0
+    let word: [u8; 4] = [0u8; 4]
+    let _ = PipewireSys.pws_copy_out(mut word, at, 4)
+    PipewireSys.pws_free(at)
+    if ok { std.bytes.load_u32_le(word, 0).to_u64() } else { 0 }
+}
+
 pub fn pipewire_close(fd: i32) needs { PipewireSys } { if fd >= 0 { let _ = PipewireSys.pws_close(fd) } }
 
 // struct msghdr at 0 (56 bytes), struct iovec at 64, the control block at
@@ -218,6 +231,49 @@ pub fn PipewireMap.store_wide(m: PipewireMap, at: u64, value: u64) needs { Pipew
     std.sync.fence(.SeqCst)
     let _ = PipewireSys.pws_copy_in(m.at + at, bytes, 8)
     std.sync.fence(.SeqCst)
+}
+
+priv fn pws_arch(x86: i64, arm: i64) -> i64 { if std.os.host_cpu() is .Aarch64 { arm } else { x86 } }
+
+/// The kernel's number of the calling thread.
+pub fn pipewire_thread() -> u64 needs { PipewireSys } { PipewireSys.pws_futex(pws_arch(186, 178), 0, 0, 0, 0, 0, 0).to_u64() }
+
+/// Real-time priority for the calling thread, as every PipeWire client has it for the thread that serves the
+/// cycles: one of 256 frames leaves 5 ms, and a busy machine wakes an ordinary thread later than that. The
+/// server itself runs at 88. False without the right to it. Children start at the ordinary priority.
+pub fn pipewire_realtime() -> bool needs { PipewireSys } {
+    let at = PipewireSys.pws_memory(1, 8)
+    if at == 0 { return false }
+    defer PipewireSys.pws_free(at)
+    for priority in [83u8, 20u8] {
+        let word: [u8; 4] = [priority, 0, 0, 0]
+        let _ = PipewireSys.pws_copy_in(at, word, 4)
+        // sched_setscheduler with SCHED_FIFO and SCHED_RESET_ON_FORK.
+        if PipewireSys.pws_futex(pws_arch(144, 119), 0, 0x4000_0001, at.to_i64(), 0, 0, 0) == 0 { return true }
+    }
+    false
+}
+
+/// Whether the calling thread has real-time priority now, whoever gave it.
+pub fn pipewire_is_realtime() -> bool needs { PipewireSys } {
+    // sched_getscheduler: SCHED_FIFO or SCHED_RR.
+    let policy = PipewireSys.pws_futex(pws_arch(145, 120), 0, 0, 0, 0, 0, 0)
+    policy > 0 && (policy & 0xff == 1 || policy & 0xff == 2)
+}
+
+/// Raises the calling thread among the ordinary ones. False without the right to it.
+pub fn pipewire_raise() -> bool needs { PipewireSys } { PipewireSys.pws_futex(pws_arch(141, 140), 0, 0, -11, 0, 0, 0) == 0 }
+
+/// RLIMIT_RTTIME: the kernel ends this process when a real-time thread of it runs that long without a pause.
+pub fn pipewire_limit_burst(us: u64) -> bool needs { PipewireSys } {
+    let at = PipewireSys.pws_memory(1, 16)
+    if at == 0 { return false }
+    defer PipewireSys.pws_free(at)
+    let pair: Vec<u8> = []
+    pair.push_u64_le(us)
+    pair.push_u64_le(us)
+    let _ = PipewireSys.pws_copy_in(at, pair, 16)
+    PipewireSys.pws_futex(pws_arch(160, 164), 15, at.to_i64(), 0, 0, 0, 0) == 0
 }
 
 /// Takes one from a counter that other processes change at the same time, and answers what is

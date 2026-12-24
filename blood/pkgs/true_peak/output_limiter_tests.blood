@@ -1,0 +1,182 @@
+namespace freemix.true_peak
+
+priv fn ol_next(mut seed: u64) -> f64 {
+    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (seed >> 40).to_f64() / 8_388_608.0 - 1.0
+}
+
+/// The judge: 32 places between two samples, 64 taps each. It shares nothing with the code but the sinc.
+priv fn ol_reference() -> Vec<f64> {
+    let taps: Vec<f64> = Vec.with_capacity(32 * 64)
+    for place in 0..32u64 {
+        for k in 0..64u64 {
+            let t = k.to_f64() - 32.0 + place.to_f64() / 32.0
+            let sinc: f64 = if std.f64.abs(t) < 1.0e-9 { 1.0 } else { std.f64.sin(std.f64.PI * t) / (std.f64.PI * t) }
+            let inside = std.f64.max(0.0, 1.0 - t / 32.0 * (t / 32.0))
+            taps.push(sinc * bessel_i0(8.0 * std.f64.sqrt(inside)) / bessel_i0(8.0))
+        }
+    }
+    taps
+}
+
+priv fn ol_peak_db(taps: [f64], x: [f32]) -> f64 {
+    let peak: f64 = 0.0
+    for n in 63..x.len() {
+        for place in 0..32u64 {
+            let sum: f64 = 0.0
+            for k in 0..64u64 { sum += taps[place * 64 + k] * x[n - k].to_f64() }
+            if std.f64.abs(sum) > peak { peak = std.f64.abs(sum) }
+        }
+    }
+    20.0 * std.f64.log10(peak)
+}
+
+/// One hostile signal: 0 a tone with its peaks between the samples, 1 a square wave, 2 clipped noise like
+/// dense music, 3 bursts, 4 a sum of tones; everything else is a random mixture that ends and starts at any place.
+priv fn ol_signal(kind: u64, mut seed: u64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    let hz = 100.0 + (ol_next(mut seed) + 1.0) * 9_900.0
+    let turn = ol_next(mut seed) * std.f64.PI
+    let loud = 1.0 + (ol_next(mut seed) + 1.0) * 1.5
+    let slow: f64 = 0.0
+    for i in 0..frames {
+        let t = i.to_f64()
+        slow += (ol_next(mut seed) - slow) * 0.25
+        let v: f64 = match kind {
+            0 => 0.99 * std.f64.sin(std.f64.PI / 2.0 * t + std.f64.PI / 4.0),
+            1 => if std.f64.sin(std.f64.TAU * hz / 4.0 * t / 48_000.0 + turn) < 0.0 { -1.0 } else { 1.0 },
+            2 => std.f64.max(-1.0, std.f64.min(1.0, slow * 8.0)),
+            3 => if (i / 300) % 2 == 0 { 0.02 * slow } else { loud * std.f64.sin(std.f64.TAU * hz * t / 48_000.0 + turn) },
+            4 => std.f64.sin(std.f64.TAU * hz * t / 48_000.0) + std.f64.sin(std.f64.TAU * hz * 0.37 * t / 48_000.0 + turn),
+            _ => slow * loud * 3.0 + (if (i / 97) % 3 == 0 { std.f64.sin(std.f64.TAU * hz * t / 48_000.0 + turn) } else { 0.0 }),
+        }
+        // Silence before it, as in every stream: a signal that begins inside the judge's window is another signal.
+        out.push(if i < 100 { 0.0f32 } else { v.to_f32() })
+    }
+    out
+}
+
+priv fn ol_pairs(left: [f32], right: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(left.len() * 2)
+    for i in 0..left.len() {
+        out.push(left[i])
+        out.push(right[i])
+    }
+    out
+}
+
+priv fn ol_side(x: [f32], side: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(x.len() / 2)
+    for i in 0..x.len() / 2 { out.push(x[i * 2 + side]) }
+    out
+}
+
+test "output limiter: a high-ratio interpolation finds nothing over the ceiling on random hostile signals" {
+    let taps = ol_reference()
+    let seed: u64 = 11
+    let over: f64 = -100.0
+    let before: f64 = -100.0
+    let bound: u64 = 0
+    for round in 0..72u64 {
+        let ceiling = -1.0 - (round % 4).to_f64() * 2.5
+        let l = OutputLimiter.new(ceiling)
+        let left = ol_signal(round % 6, mut seed, 1_600)
+        let right = ol_signal((round / 6) % 6, mut seed, 1_600)
+        let out: Vec<f32> = []
+        l.process(ol_pairs(left, right), mut out)
+        for v in l.tail() { out.push(v) }
+        for side in 0..2u64 {
+            let raw = ol_peak_db(taps, if side == 0 { left } else { right }) - ceiling
+            let now = ol_peak_db(taps, ol_side(out, side)) - ceiling
+            if raw > before { before = raw }
+            if now > over { over = now }
+            if raw > 0.1 { bound += 1 }
+        }
+    }
+    assert bound > 110
+    assert before > 6.0
+    assert over < 0.0
+    // And it is not simply turned down: the ceiling is reached.
+    assert over > -0.15
+}
+
+test "output limiter: sound under the ceiling passes bit for bit, 73 samples late, whatever the blocks" {
+    let seed: u64 = 5
+    let x: Vec<f32> = []
+    // The third and fourth channel are far over the ceiling and are not limited.
+    for i in 0..3_000u64 {
+        x.push((ol_next(mut seed) * 0.2).to_f32())
+        x.push(if i % 7 == 0 { -0.0f32 } else { (ol_next(mut seed) * 0.2).to_f32() })
+        x.push((ol_next(mut seed) * 4.0).to_f32())
+        x.push(3.0f32)
+    }
+    let l = OutputLimiter.new(-1.0, 4)
+    let all: Vec<f32> = []
+    let part: Vec<f32> = []
+    let from = 0u64
+    while from < 3_000 {
+        let n = std.num.min<u64>(3_000 - from, 1 + from % 811)
+        l.process(x[from * 4..(from + n) * 4], mut part)
+        assert part.len() == n * 4
+        for v in part { all.push(v) }
+        from += n
+    }
+    for v in l.tail() { all.push(v) }
+    assert all.len() == x.len() + OUTPUT_LIMITER_DELAY * 4
+    for i in 0..x.len() { assert all[i + OUTPUT_LIMITER_DELAY * 4].to_bits() == x[i].to_bits() }
+    assert l.take_reduction_db() == 0.0
+}
+
+test "output limiter: a loud bass note is not pumped, both sides move together and the level comes back" {
+    let x: Vec<f32> = []
+    for i in 0..96_000u64 {
+        let loud = i >= 24_000 && i < 60_000
+        let v = std.f64.sin(std.f64.TAU * 50.0 * i.to_f64() / 48_000.0) * (if loud { 1.6 } else { 0.4 })
+        x.push(v.to_f32())
+        x.push((v * 0.25).to_f32())
+    }
+    let l = OutputLimiter.new(-1.0)
+    let out: Vec<f32> = []
+    l.process(x, mut out)
+    let least: f64 = 9.0
+    let most: f64 = 0.0
+    let ceiling = std.f64.pow(10.0, (-1.0 - LIMITER_MARGIN_DB) / 20.0)
+    for i in 0..95_000u64 {
+        let was = x[i * 2].to_f64()
+        if std.f64.abs(was) < 0.05 { continue }
+        let gain = out[(i + OUTPUT_LIMITER_DELAY) * 2].to_f64() / was
+        let other = out[(i + OUTPUT_LIMITER_DELAY) * 2 + 1].to_f64() / x[i * 2 + 1].to_f64()
+        assert std.f64.abs(gain - other) < 1.0e-6
+        if i > 25_000 && i < 59_900 {
+            least = std.f64.min(least, gain)
+            most = std.f64.max(most, gain)
+        }
+        if i < 23_900 || i > 92_000 { assert std.f64.abs(gain - 1.0) < 0.02 }
+    }
+    assert std.f64.abs(least - ceiling / 1.6) < 0.001
+    assert most / least < 1.003
+    assert std.f64.abs(l.take_reduction_db() - 20.0 * std.f64.log10(ceiling / 1.6)) < 0.02
+}
+
+test "output limiter: what is no number does not come out, and the sound after it does" {
+    let l = OutputLimiter.new(-1.0)
+    let x: Vec<f32> = Vec.filled(4_000, 0.25f32)
+    x[100] = 0.0f32 / 0.0f32
+    x[101] = 1.0f32 / 0.0f32
+    let out: Vec<f32> = []
+    l.process(x, mut out)
+    for v in out { assert std.f32.is_finite(v) && v <= 0.9f32 }
+    assert out[3_999] == 0.25f32
+}
+
+test "output limiter: the vector smoothing is the scalar one, bit for bit" {
+    let l = OutputLimiter.new(-1.0)
+    let seed: u64 = 3
+    let steps: [f64; 96] = [0.0f64; 96]
+    for _ in 0..500u64 {
+        for i in 0..96u64 { steps[i] = (ol_next(mut seed) + 1.0) / 2.0 }
+        for from in 0..48u64 {
+            assert limiter_smooth(l.window, steps, from).to_bits() == limiter_smooth_scalar(l.window, steps, from).to_bits()
+        }
+    }
+}

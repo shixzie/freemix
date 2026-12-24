@@ -284,7 +284,7 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
         let source = talk_source(line.source)
         if source is .Output { output } { source = .Output { output: slot_output(project, output.value) } }
         plans.push(freemix.live_audio.ReturnPlan {
-            key: guest, epoch: line.generation, voice: line.input, source, gain_millidb: line.levels.gain_millidb,
+            key: guest, epoch: line.generation, own: freemix.live_audio.own_source(line.input), source, gain_millidb: line.levels.gain_millidb,
             muted: line.levels.muted, talk_gain_millidb: line.levels.talk_gain_millidb, dim: line.levels.dim,
         })
         if t.seat.is_none() { continue }
@@ -326,18 +326,21 @@ priv fn add_guest_voices(mixer: freemix.live_audio.LiveAudio, mut blocks: Vec<fr
     }
 }
 
-/// Step 3, in place of `render_with_headphones`. After `Topology`, rebuild
+/// Step 3, in place of `render_with_headphones`. `nodes` are the returns to
+/// capture nodes; they are lines beside those of the guests. After `Topology`, rebuild
 /// the mixer and call this again; steps 1 and 2 are not repeated. Strips whose
 /// speaker changed are emptied first, in every attempt.
 priv fn render_talkback(mut mixer: freemix.live_audio.LiveAudio, project: freemix.model.Project, show: freemix.engine.ShowState,
     sources: [freemix.live_audio.SourceBlock], tracks: [freemix.live_audio.StingerSound],
-    mut phones: Vec<freemix.live_audio.Headphones>, mut t: Talkback) -> freemix.live_audio.RenderReport
+    mut phones: Vec<freemix.live_audio.Headphones>, mut t: Talkback, nodes: [freemix.live_audio.ReturnPlan]) -> freemix.live_audio.RenderReport
     fails { freemix.live_audio.RenderError } {
     flush_guest_strips(mut mixer, t)?
     let caller: Option<freemix.live_audio.IntercomCaller> = if t.seat.is_some() {
         .Some(freemix.live_audio.IntercomCaller { key: TALK_PRODUCER, channels: t.channels.clone() })
     } else { .None }
-    let report = mixer.render_with_intercom(project, show, sources, tracks, mut phones, mut t.lines, t.plans, t.routes, t.talk, caller)?
+    let plans = t.plans.clone()
+    for plan in nodes { plans.push(plan) }
+    let report = mixer.render_with_intercom(project, show, sources, tracks, mut phones, mut t.lines, plans, t.routes, t.talk, caller)?
     t.stale.clear()
     report
 }
@@ -385,7 +388,7 @@ priv struct TalkLineStatus {
     dimmed: bool
     /// The producer listens to this guest.
     listening: bool
-    /// missing, excluded or capacity: why the chosen source is silent.
+    /// missing or capacity: why the chosen source is silent.
     fault: Option<str> = .None
     peak_left_millionths: u32
     peak_right_millionths: u32
@@ -420,7 +423,6 @@ priv fn talkback_status(t: Talkback, people: [freemix.guest.LobbyPerson]) -> Vec
             let fault: Option<str> = match report.fault {
                 .None => .None,
                 .Some(.Missing) => .Some("missing"),
-                .Some(.Excluded) => .Some("excluded"),
                 .Some(.Capacity) => .Some("capacity"),
             }
             out.push(TalkLineStatus {

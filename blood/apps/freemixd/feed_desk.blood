@@ -26,7 +26,7 @@ priv fn feed_editor(caller: freemix.ingress.CallerContext) -> bool needs { freem
 
 priv fn feed_state(token: str) -> freemix.protocol.FeedDeskState {
     match token {
-        "current" => .Current, "pending" => .Pending, "blocked" => .Blocked, "conflict" => .Conflict, "refused" => .Refused, _ => .Idle,
+        "current" => .Current, "pending" => .Pending, "blocked" => .Blocked, "conflict" => .Conflict, "refused" => .Refused, "held" => .Held, _ => .Idle,
     }
 }
 
@@ -174,6 +174,26 @@ priv fn feed_desk_order(show: freemix.engine.ShowState, caller: freemix.ingress.
     DataFeeds.order(order, targets.try_remove(0))
 }
 
+/// For whoever may change mappings, and not from a browser: an addition opens
+/// only what `additions` in the launch file grants, and a test shows what that holds.
+priv fn feed_desk_addition(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, ask: freemix.protocol.FeedDeskAsk)
+    -> freemix.protocol.FeedDeskReply needs { DataFeeds, freemix.auth.AuthGate } {
+    if !feed_editor(caller) { return .Refused { fault: .Denied } }
+    let target: Option<FeedTarget> = .None
+    match ask {
+        .Grants => return match DataFeeds.grants() { .Ok(grants) => .Grants { grants }, .Err(fault) => .Refused { fault } }
+        .Test { source } => return match DataFeeds.trial(source) { .Ok(found) => .Test { found }, .Err(fault) => .Refused { fault } }
+        .Bind { mapping, .. } => {
+            let input = freemix.types.InputId { value: mapping.input.value }
+            if show.project_locked || (show.input_by_id(input) is .Some(row) && row.locked) { return .Refused { fault: .Locked } }
+            let found = feed_targets([input], show)
+            target = found.try_remove(0)
+        }
+        _ => {}
+    }
+    match DataFeeds.change(ask, target) { .Ok(id) => .Kept { id }, .Err(fault) => .Refused { fault } }
+}
+
 /// Answers one request. Call it with the authority locked, as for the other
 /// desks: it does no I/O and holds the feed mailbox only to copy small values.
 /// `None` means the request itself was not valid.
@@ -192,6 +212,9 @@ pub fn feed_desk_reply(core: freemix.control.ControlCore, caller: freemix.ingres
             }
             .Err(fault) => { reply = .Refused { fault } }
         }
+    } else if request.ask is .Grants | .Test { .. } | .Add { .. } | .Bind { .. } | .Drop { .. } {
+        if DataFeeds.desk() is .Some(view) { run = view.run }
+        reply = feed_desk_addition(show, caller, request.ask)
     } else if access != .None {
         let view = DataFeeds.desk() ?? FeedDeskView { run: 0, now_ms: 0, rows: [], provider: .None }
         run = view.run
@@ -218,7 +241,7 @@ pub fn feed_desk_reply(core: freemix.control.ControlCore, caller: freemix.ingres
                     .Err(fault) => { reply = .Refused { fault } }
                 }
             }
-            .Change { .. } => {}
+            _ => {}
         }
     }
     let message = freemix.protocol.FeedDeskMessage {

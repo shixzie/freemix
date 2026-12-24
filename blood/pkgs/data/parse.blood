@@ -272,7 +272,7 @@ pub fn parse_csv(bytes: [u8], options: CsvOptions) -> RawCsv fails { ParseError 
                 }
             }
         }
-        match headers.clone() {
+        match headers {
             .None => {
                 if options.has_header {
                     let seen: Map<str, bool> = Map.new()
@@ -334,6 +334,9 @@ pub fn parse_csv_table(bytes: [u8], options: CsvOptions, schema: Option<TableSch
 }
 
 // ---------------------------------------------------------------- JSON
+
+/// Fields one object may have.
+pub const MAX_JSON_FIELDS: u64 = 10_000
 
 priv struct JsonParser {
     text: str
@@ -496,6 +499,8 @@ priv fn JsonParser.object(mut p: JsonParser) -> DataValue fails { ParseError } {
         if fields.contains_str(key) {
             fail p.error_at_pos(key_offset, .DuplicateKey(key.clone()))
         }
+        // The map's hash has no secret, so keys that all collide can be made.
+        if fields.len() >= MAX_JSON_FIELDS { fail p.error_at_pos(key_offset, .TooManyColumns { limit: MAX_JSON_FIELDS }) }
         fields.insert(key.clone(), value)
         p.skip_ws()
         match p.peek() {
@@ -616,6 +621,9 @@ priv fn JsonParser.string(mut p: JsonParser) -> str fails { ParseError } {
                 } else if b == '\\' {
                     p.pos += 1u64
                     p.escape(mut out, open)?
+                    if out.len() > p.limits.max_field_bytes {
+                        fail p.error_at_pos(open, .FieldTooLarge { limit: p.limits.max_field_bytes })
+                    }
                 } else if b < 0x20u8 {
                     fail p.error(.ControlCharacterInString)
                 } else {
@@ -713,7 +721,7 @@ priv fn parse_json_float(text: str) -> f64 fails { ParseErrorKind } {
     } catch {
         _ => { fail ParseErrorKind.NumberOutOfRange }
     }
-    if parsed.is_nan() { fail ParseErrorKind.NumberOutOfRange }
+    if !std.f64.is_finite(parsed) { fail ParseErrorKind.NumberOutOfRange }
     parsed
 }
 

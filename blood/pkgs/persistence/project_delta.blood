@@ -15,12 +15,19 @@ pub struct ProjectDelta {
     pub insert: str
 }
 
+priv const DELTA_STRETCH: u64 = 256
+
 pub fn project_delta(
     previous: freemix.model.Project,
     next: freemix.model.Project,
 ) -> ProjectDelta fails { PersistenceError } {
     let a = encode_project_document(previous)?
     let b = encode_project_document(next)?
+    text_delta(a, sha256_text(a), b, sha256_text(b))?
+}
+
+/// The same for documents that are encoded already, with their digests.
+priv fn text_delta(a: str, before: str, b: str, after: str) -> ProjectDelta fails { PersistenceError } {
     // The longest checkpoint writes two 20-digit watermarks in place of
     // the canonical standalone `0` and `null`.
     if b.len() > MAX_MANIFEST_BYTES - 35 {
@@ -28,11 +35,16 @@ pub fn project_delta(
     }
     let limit = std.num.min<u64>(a.len(), b.len())
     let prefix = 0u64
+    // Equal stretches first: an edit seldom touches more than one place.
+    let (old, new) = (std.bytes.of_str(a), std.bytes.of_str(b))
+    while prefix + DELTA_STRETCH <= limit && old[prefix..prefix + DELTA_STRETCH] == new[prefix..prefix + DELTA_STRETCH] { prefix += DELTA_STRETCH }
     while prefix < limit && a.byte(prefix) == b.byte(prefix) {
         prefix += 1
     }
     prefix = b.floor_char_boundary(prefix)
     let suffix = 0u64
+    while suffix + DELTA_STRETCH <= limit - prefix &&
+        old[a.len() - suffix - DELTA_STRETCH..a.len() - suffix] == new[b.len() - suffix - DELTA_STRETCH..b.len() - suffix] { suffix += DELTA_STRETCH }
     while suffix < limit - prefix && a.byte(a.len() - suffix - 1) == b.byte(b.len() - suffix - 1) {
         suffix += 1
     }
@@ -40,8 +52,8 @@ pub fn project_delta(
         suffix -= 1
     }
     ProjectDelta {
-        before: sha256_text(a)
-        after: sha256_text(b)
+        before: before.clone()
+        after: after.clone()
         prefix
         suffix
         insert: b[prefix..b.len() - suffix].clone()

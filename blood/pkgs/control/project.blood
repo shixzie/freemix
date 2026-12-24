@@ -297,6 +297,7 @@ pub fn project_from_show(
     // The authority checks those before appending or checkpointing.
     let _ = save_cue_sheets(mut project, show)
     project.aux_buses = freemix.engine.saved_aux_buses(show, template.aux_buses)
+    project.audio_groups = show.strip_groups.clone()
     if show.bus_rack(0) is .Some(dsp) { project.master_audio_dsp = dsp.clone() }
     project.mixer_state = freemix.engine.saved_mixer_state(show)
     project.mic_automix = show.mic_automix.clone()

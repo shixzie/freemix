@@ -1,0 +1,67 @@
+namespace freemixd_main
+
+test "stream delivery: a stream's failure names its cause, from FFmpeg's own words" {
+    // Each text is what FFmpeg 7.1 or 8.1 wrote against a real server, cut to the lines that differ.
+    let open = "[out#0/flv @ 0x1] Error opening output rtmp://localhost:9/live: Input/output error\nError opening output files: Input/output error"
+    let open_tls = "[out#0/flv @ 0x1] Error opening output rtmps://localhost:9/live: Input/output error"
+    let open_srt = "[srt @ 0x1] Connection to srt://127.0.0.1:9?mode=caller failed: Input/output error\n[out#0/mpegts @ 0x1] Error opening output srt://127.0.0.1:9?mode=caller: Input/output error"
+    let cases: Vec<(str, freemix.protocol.OutputFailureCode)> = [
+        (open.clone(), .StreamKeyRejected), (open_tls.clone(), .StreamKeyRejected),
+        ("[tls @ 0x1] Peer certificate failed verification\n[rtmps @ 0x1] Cannot open connection tls://localhost:9\n${open_tls}", .TlsFailed),
+        ("[tls @ 0x1] The certificate's owner does not match hostname localhost\n[rtmps @ 0x1] Cannot open connection tls://localhost:9\n${open_tls}", .TlsFailed),
+        ("[tls @ 0x1] error:0A000086:SSL routines::certificate verify failed\n[rtmps @ 0x1] Cannot open connection tls://localhost:9\n${open_tls}", .TlsFailed),
+        ("[tls @ 0x1] IO error: Connection reset by peer\n[rtmps @ 0x1] Cannot open connection tls://localhost:9\n[out#0/flv @ 0x1] Error opening output rtmps://localhost:9/live: Connection reset by peer", .TlsFailed),
+        ("[tcp @ 0x1] Connection to tcp://localhost:9?tcp_nodelay=0 failed: Connection refused\n[rtmp @ 0x1] Cannot open connection tcp://localhost:9\n[out#0/flv @ 0x1] Error opening output rtmp://localhost:9/live: Connection refused", .ConnectionRefused),
+        ("[tcp @ 0x1] Connection to tcp://localhost:9 failed: Address family not supported by protocol\n[rtmps @ 0x1] Cannot open connection tls://localhost:9\n[out#0/flv @ 0x1] Error opening output rtmps://localhost:9/live: Address family not supported by protocol", .ConnectFailed),
+        ("[tcp @ 0x1] Failed to resolve hostname nothing.invalid: Name or service not known\n[rtmp @ 0x1] Cannot open connection tcp://nothing.invalid:1935\n${open}", .HostNotFound),
+        ("SRT.cn: @1: processConnectResponse: rejecting per reception of a rejection HS response: ERROR:BADSECRET\n${open_srt}", .StreamKeyRejected),
+        ("SRT.cn: @1: processConnectResponse: rejecting per reception of a rejection HS response: ERROR:PEER\n${open_srt}", .StreamKeyRejected),
+        (open_srt.clone(), .ConnectTimeout),
+        ("[out#0/flv @ 0x1] Error muxing a packet\n[out#0/flv @ 0x1] Error writing trailer: Broken pipe", .ConnectionLost),
+        ("[out#0/mpegts @ 0x1] Error muxing a packet\n[out#0/mpegts @ 0x1] Error writing trailer: Input/output error", .ConnectionLost),
+    ]
+    let p = default_demo_project()?
+    let t = freemix.model.StreamTarget { endpoint: "rtmp://h/live", key: .Some("sensitive") }
+    let spec = sink_spec(p, freemix.daemon_arguments.DaemonConfig.new("a.freemix"), stream_target(t, t.endpoint)?, 5000, 160)
+    let d = Destination { status: DestinationStatus { kind: "stream", id: 1, output: .Some(1), desired: true }, spec, route: .Bus(.Program), recorder: false }
+    let exited: freemix.live_sink.SinkFailure = .Exited { exit: .Code { code: 251 } }
+    for (text, code) in cases {
+        assert stream_failure_code(text) == .Some(code)
+        // The status holds the word and nothing of the text.
+        assert stream_failure(d, exited, text) == freemix.protocol.OutputFailure.new(code)
+    }
+    // What nobody knows keeps the exit code, and so does everything that is not a network stream.
+    for text in ["", "Unknown encoder 'libx264'", "Error muxing a packet\nInvalid argument"] {
+        assert stream_failure_code(text).is_none()
+        assert stream_failure(d, exited, text).token() == "ffmpeg_exited.251"
+    }
+    assert stream_failure(d, .Stalled, open).code == .StreamStalled
+    d.recorder = true
+    assert stream_failure(d, exited, open).code == .FfmpegExited
+}
+
+test "stream delivery: what the daemon sends keeps to every service's preset" {
+    let p = default_demo_project()?
+    let config = freemix.daemon_arguments.DaemonConfig.new("a.freemix")
+    for service in freemix.model.stream_services() {
+        for mode in service.modes {
+            p.settings.video.dims = freemix.types.VideoDimensions { width: mode.height.to_u64() * 16 / 9 / 2 * 2, height: mode.height.to_u64() }
+            p.settings.frame_rate = freemix.types.FrameRate { num: mode.fps.to_u64(), den: 1 }
+            let kbps = if mode.advised_kbps > 0 { mode.advised_kbps } else { mode.max_kbps }
+            let address = service.server.clone() ?? "rtmps://${if service.hosts[0].starts_with(".") { "own" } else { "" }}${service.hosts[0]}:443/${service.app.clone() ?? "live"}/"
+            let t = freemix.model.StreamTarget { protocol: .Rtmps, endpoint: address.clone(), backup_endpoint: service.backup.clone(), key: .Some("k"), video_bitrate_kbps: kbps }
+            t.validate()?
+            let spec = publishing_spec(p, config, t, SrtLaunch {})?
+            freemix.live_sink.check_sink_spec(spec)?
+            if t.backup_endpoint is .Some(other) {
+                spec.target = stream_target(t, other)?
+                freemix.live_sink.check_sink_spec(spec)?
+            }
+            let sending = freemix.model.StreamSending {
+                height: mode.height, fps_num: spec.fps_num, fps_den: spec.fps_den, video_kbps: spec.video_kbps.to_u32(),
+                audio_kbps: spec.audio_kbps.to_u32(), keyframe_s: spec.keyframe_s.to_u32(),
+            }
+            assert service.compare(address, sending).is_empty()
+        }
+    }
+}

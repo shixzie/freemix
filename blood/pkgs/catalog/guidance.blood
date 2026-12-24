@@ -29,10 +29,10 @@ pub fn shared_guides() -> Vec<SharedGuide> {
     shared_guide(mut o, "title.channel", "The channel that Take uses.", "El canal que usa Al aire.")
     shared_guide(mut o, "audio.back", "Shows the channels before.", "Muestra los canales anteriores.")
     shared_guide(mut o, "audio.next", "Shows the next channels.", "Muestra los canales siguientes.")
-    shared_guide(mut o, "audio.clear", "Turns off the solo of every input, on all pages.", "Quita el solo de todas las entradas, en todas las páginas.")
+    shared_guide(mut o, "audio.clear", "Turns off every solo, on all pages.", "Quita todos los solos, en todas las páginas.")
     shared_guide(mut o, "audio.louder", "Raises the chosen fader at once.", "Sube el fader elegido al instante.")
     shared_guide(mut o, "audio.softer", "Lowers the chosen fader at once.", "Baja el fader elegido al instante.")
-    shared_guide(mut o, "audio.mute", "Silences this channel at once.", "Silencia este canal al instante.")
+    shared_guide(mut o, "audio.mute", "Silences this channel in every mix. Its own recordings, solo, headphones and intercom keys still carry it.", "Silencia este canal en todas las mezclas. Sus grabaciones propias, el solo, los auriculares y el intercomunicador lo siguen llevando.")
     shared_guide(mut o, "audio.solo", "Solos this input. In place, this changes Program.", "Pone en solo esta entrada. En modo directo cambia Programa.")
     // Why a control is off.
     shared_guide(mut o, "why.transition", "this session lacks the transition permission", "esta sesión no puede hacer transiciones")

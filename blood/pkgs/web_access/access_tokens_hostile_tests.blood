@@ -1,0 +1,31 @@
+namespace freemix.web_access
+
+test "hostile: a station's own tokens are random, kept, and for its owner only" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("own-tokens")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        let dir = "${root}/state"
+        let (one, path) = own_access_tokens(dir)?
+        assert one.admin is .None && long_token(one.operator) && long_token(one.viewer) && one.operator != one.viewer
+        assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o600 && std.sys.Fs.lstat(dir)?.mode & 0o777 == 0o700
+        assert std.sys.Fs.list(dir)?.len() == 1
+        // The same ones the next time.
+        assert own_access_tokens(dir)?.0 == one
+        let (other, _) = own_access_tokens("${root}/second")?
+        assert other.operator != one.operator
+        // Not once others could have read it, nor through a link, nor damaged.
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o644)?)
+        assert (try own_access_tokens(dir)) is .Err(.Unsafe { .. })
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink("${root}/second/${ACCESS_TOKENS_FILE}", path)?
+        assert (try own_access_tokens(dir)) is .Err(.Unsafe { .. })
+        std.sys.Fs.remove(path)?
+        for text in ["", "{}", "[]", "{\"operator\":\"short\",\"viewer\":\"dev-token\"}"] {
+            write_staged(path, text)?
+            assert (try own_access_tokens(dir)) is .Err(.Tokens { .. })
+            std.sys.Fs.remove(path)?
+        }
+    }
+}

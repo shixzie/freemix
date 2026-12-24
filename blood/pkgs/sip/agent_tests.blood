@@ -22,7 +22,7 @@ priv fn sq_agent(registrar: bool = false) -> SipAgent {
 priv fn sq_hear(mut u: SipAgent, now: u64, text: str) { u.receive(now, SipFlow { tcp: false, at: tk_at(1) }, sip_raw(text).view_of()) }
 
 /// Everything sent since, one text a datagram.
-priv fn sq_said(mut u: SipAgent) -> Vec<str> { u.take_sends().map { s => std.text.from_utf8_lossy(s.bytes.view_of()) } }
+priv fn sq_said(mut u: SipAgent) -> Vec<str> { u.take_sends().map({ s => std.text.from_utf8_lossy(s.bytes.view_of()) }).filter { m => m != "\r\n\r\n" } }
 
 /// The answer a server would give to the request `text`.
 priv fn sq_reply(text: str, status: str, more: str, body: str = "") -> str needs { std.test.Asserts } {
@@ -49,7 +49,10 @@ test "sip: addresses, networks and lists are read exactly" {
     let .Some(u) = SipUri.parse("sip:+3491@[2001:db8::1]:5070;transport=TCP") else { assert false; return }
     assert u.user == "+3491" && u.host == "[2001:db8::1]" && u.port == 5_070 && u.tcp && u.text() == "sip:+3491@[2001:db8::1]:5070;transport=tcp"
     assert SipUri.parse("sip:a:secret@h?x=y") == .Some(SipUri { user: "a", host: "h" })
-    for bad in ["", "sip:", "tel:12", "sips:a@b", "sip:a@", "sip:a@h:0", "sip:a@h:70000", "sip:a@h:x", "sip:a\r\n@h", "sip:a@[::1"] { assert SipUri.parse(bad) is .None }
+    for bad in ["", "sip:", "tel:12", "sip:a@", "sip:a@h:0", "sip:a@h:70000", "sip:a@h:x", "sip:a\r\n@h", "sip:a@[::1"] { assert SipUri.parse(bad) is .None }
+    // `sips` is TLS, with a port of its own.
+    let .Some(safe) = SipUri.parse("sips:a@h") else { assert false; return }
+    assert safe.tls && safe.tcp && safe.port == SIP_TLS_PORT && safe.text() == "sip:a@h;transport=tls" && SipUri.parse(safe.text()) == .Some(safe)
     let .Some(net) = SipNet.parse("192.168.4.77/22") else { assert false; return }
     let inside = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xc0a8_07ff), 9)
     assert net.holds(inside) && !net.holds(tk_at(0)) && !net.holds(std.sys.SocketAddr.localhost_v6(9))

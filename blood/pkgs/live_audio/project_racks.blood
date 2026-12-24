@@ -78,7 +78,7 @@ priv fn stage_wanted(a: LiveAudio, show: freemix.engine.ShowState) -> u64 {
     for rack in a.stage.racks { any = true; mark = stage_mark(mark, rack.bus) }
     if !any { return 0 }
     for d in a.destinations { if d.project_bus is .Some(node) { mark = stage_mark(stage_mark(mark, node + 1), d.mix) } }
-    for mix in a.mixes { if mix.minus is .Some(x) { mark = stage_mark(stage_mark(mark, x.input.value), x.channels) } }
+    for mix in a.mixes { if mix.minus is .Some(x) { for i in 0..x.count { mark = stage_mark(stage_mark(mark, x.parts[i].input.value), x.parts[i].channels) } } }
     if mark == 0 { 1 } else { mark }
 }
 

@@ -211,7 +211,10 @@ test "srt live: a slow show drops the oldest ticks and keeps sound in step" {
             SrtStage.give(1, srt_pixels(n.to_u8()), srt_tone(1_600, n.to_f32() / 32.0))
             SrtFeeds.pump_once(3_600_001 + n)
         }
-        let h = SrtFeeds.health(id, 3_600_100)
+        // At first the rest waits where it is, as a burst would.
+        assert SrtFeeds.health(id, 3_600_100).buffered == 16 && SrtFeeds.health(id, 3_600_100).dropped == 0
+        SrtFeeds.pump_once(3_600_600)
+        let h = SrtFeeds.health(id, 3_600_600)
         assert h.state == "connected" && h.buffered == 16 && h.dropped == 4 && h.pictures == 20 && h.samples == 32_000
         for n in 4..20 {
             let .Some(tick) = SrtFeeds.take(id, 1_600) else { assert false; return }
@@ -275,4 +278,32 @@ test "srt live: the key length is an option for each direction and reaches both 
     assert l.inputs[0].key_bytes == 16 && l.outputs[0].key_bytes == 24
     for bad in [["--srt-input", "3=caller:127.0.0.1:9000", "--srt-input-key", "3=512"], ["--srt-input", "3=caller:127.0.0.1:9000", "--srt-input-key", "4=128"],
         ["--srt-output", "3=caller:127.0.0.1:9000", "--srt-input-key", "3=128"]] { assert (try srt_args(bad)).is_err() }
+}
+
+test "srt live: what piled up before the first picture does not make the show late for ever" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+        let p = srt_project(.Listener)?
+        let id = p.inputs[2].id.value
+        let l = srt_args(["--srt-input", "${id}=listener:10.0.0.4:9000"])?
+        SrtFeeds.start(plan_srt_inputs(l, .Some(srt_native(p)), p)?, 0)?
+        SrtFeeds.pump_once(0)
+        let child = SrtStage.child(1).spec
+        assert child.stdout_bytes > 0
+        assert std.text.join(child.args, " ").contains(" -threads 2 ")
+        // Fourteen ticks at once, then one at a time as they are taken.
+        for n in 0..14 { SrtStage.give(1, srt_pixels(n.to_u8()), srt_tone(1_600, n.to_f32() / 256.0)) }
+        for t in 0..400 {
+            if t > 0 { SrtStage.give(1, srt_pixels(((t + 13) % 200).to_u8()), srt_tone(1_600, ((t + 13) % 200).to_f32() / 256.0)) }
+            SrtFeeds.pump_once(1 + t * 33)
+            let .Some(tick) = SrtFeeds.take(id, 1_600) else { assert false; return }
+            let .Some(picture) = tick.picture else { assert false; return }
+            let sound = tick.sound ?? []
+            // Picture and sound leave together.
+            assert sound[0] == picture.data[0].to_f32() / 256.0 && sound[3_199] == sound[0]
+            if t == 20 { assert SrtFeeds.health(id, 0).buffered >= 12 }
+            if t > 40 { assert SrtFeeds.health(id, 0).buffered <= 3 }
+        }
+        let h = SrtFeeds.health(id, 0)
+        assert h.dropped >= 10 && h.dropped <= 12 && h.underruns == 0
+    } }
 }

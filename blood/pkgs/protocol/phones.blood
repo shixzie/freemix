@@ -34,6 +34,8 @@ pub struct PhoneRequest {
     /// Every change has one. Asked again with the same key, it is answered and not done again.
     pub key: Option<str> = .None
     pub action: PhoneAction
+    /// Asked by a program and not by a person: it may dial only what `--sip-dial` lists.
+    @std.Json(omit_empty: true) pub agent: Option<bool> = .None
 }
 
 /// Nothing vouches for `name` and `number`: they are what the other side said.
@@ -55,6 +57,8 @@ pub struct PhoneCallRow {
     pub input: str = "none"
     pub held: bool = false
     pub held_there: bool = false
+    /// Signalling and sound both, as far as the other side's telephone or phone system.
+    pub encrypted: bool = false
     /// pcmu, pcma, opus, or empty before it is agreed.
     pub codec: str = ""
     pub age_ms: u64 = 0
@@ -89,7 +93,7 @@ pub struct PhoneMessage {
     /// Oldest first, and the number of the last there is.
     pub events: Vec<PhoneEventRow> = []
     pub last: u64 = 0
-    /// Messages from addresses that `--sip-allow` leaves out, and those that were not SIP.
+    /// Messages from addresses that `--sip-allow` leaves out or that ask too much, and those that were not SIP.
     pub refused: u64 = 0
     pub malformed: u64 = 0
     /// The call that a change was about.

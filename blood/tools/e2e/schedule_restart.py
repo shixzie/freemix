@@ -17,8 +17,9 @@ FPS, ITEMS, CLIPS = 30, 210, 30
 OPENING = 0.4
 # The end of a movie is known when its last frame is out; the next take follows some pictures later.
 STAND_LIMIT = 5
-# How far from its time an item that was joined late may end. schedule_late.sh measured two sets of 30 starts: p50 0.067 and
-# 0.069 s, p95 0.113 and 0.138 s, worst 0.120 and 0.139 s. The limit is the worst plus 0.061 s, almost two pictures.
+# How far from its time an item that was joined late may end. schedule_late.sh measured two sets of 30 starts on a machine of its
+# own: p50 0.076 and 0.071 s, p95 0.125 and 0.130 s, worst 0.132 and 0.149 s. A reader opens in 0.2 to 0.23 s, and that is caught
+# up whole. What is left is one to two pictures of the show's count, one or two of the clip's, and up to 0.05 s of this measurement.
 LATE_LIMIT = 0.2
 FAILED, DAEMONS, STANDS, SETTLED = [], [], [], []
 

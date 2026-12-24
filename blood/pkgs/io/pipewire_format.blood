@@ -99,6 +99,13 @@ pub fn pipewire_buffers(least: u64, size: u64, stride: u64) -> Vec<u8> {
 pub const PW_PARAM_META: u64 = 6
 pub const PW_META_VIDEO_CROP: u64 = 2
 
+pub const PW_PARAM_IO: u64 = 7
+
+/// Says that a port knows SPA_IO_AsyncBuffers: two areas of eight bytes that take turns.
+priv fn pipewire_double_buffers() -> Vec<u8> {
+    pwf_object(0x4_0006, PW_PARAM_IO, [pwf_id(1, 10), pwf_int(2, 16)])
+}
+
 /// Asks for the part of the picture that counts. A desktop that shares one window
 /// sends a picture as large as the screen with the window in a corner of it.
 pub fn pipewire_crop_wish() -> Vec<u8> {

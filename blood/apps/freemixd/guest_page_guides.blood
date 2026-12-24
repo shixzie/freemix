@@ -1,0 +1,32 @@
+namespace freemixd_main
+
+// What every control of the guest page does (RC-018).
+
+priv fn guest_row(mut out: Vec<freemix.catalog.PageGuide>, key: str, en: str, es: str) {
+    out.push(freemix.catalog.PageGuide { key: key.clone(), en: en.clone(), es: es.clone() })
+}
+
+/// Keys are those of `freemix.catalog.page_guided`.
+priv fn guest_guides() -> Vec<freemix.catalog.PageGuide> {
+    let o = freemix.catalog.page_guides()
+    guest_row(mut o, "field.name", "The name that the producer and the other guests see.", "El nombre que ven el productor y los demás invitados.")
+    guest_row(mut o, "field.pin", "The six digits that came with your invitation.", "Los seis dígitos que venían con tu invitación.")
+    guest_row(mut o, "id.join", "Tells the producer that you are here. Nobody sees or hears you yet.", "Avisa al productor de que estás aquí. Todavía nadie te ve ni te oye.")
+    guest_row(mut o, "id.here", "Moves your place to this tab. The other tab stops.", "Trae tu puesto a esta pestaña. La otra se detiene.")
+    guest_row(mut o, "id.micon", "Lets this page use your microphone. Your browser asks you first.", "Permite que esta página use tu micrófono. El navegador te pregunta antes.")
+    guest_row(mut o, "id.micoff", "Turns your microphone off here. The studio no longer hears you.", "Apaga aquí tu micrófono. El estudio deja de oírte.")
+    guest_row(mut o, "id.micshare", "Lets the studio hear you, or mutes you. It works once the producer allows it.", "Deja que el estudio te oiga o te silencia. Funciona cuando el productor lo permite.")
+    guest_row(mut o, "field.micpick", "Chooses which microphone is used.", "Elige qué micrófono se usa.")
+    guest_row(mut o, "id.camon", "Lets this page use your camera. Only you see the picture at first.", "Permite que esta página use tu cámara. Al principio solo tú ves la imagen.")
+    guest_row(mut o, "id.camoff", "Turns your camera off here. The studio no longer sees you.", "Apaga aquí tu cámara. El estudio deja de verte.")
+    guest_row(mut o, "id.camshare", "Lets the studio see you, or hides you. It works once the producer allows it.", "Deja que el estudio te vea o te oculta. Funciona cuando el productor lo permite.")
+    guest_row(mut o, "field.campick", "Chooses which camera is used.", "Elige qué cámara se usa.")
+    guest_row(mut o, "id.tone", "Plays a short sound on this device, so that you can set the volume.", "Reproduce un sonido corto en este dispositivo para que ajustes el volumen.")
+    guest_row(mut o, "id.heard", "Tells the producer that your speaker works.", "Avisa al productor de que tu altavoz funciona.")
+    guest_row(mut o, "id.connect", "Starts sound and picture with the studio. It is off until the producer admits you.", "Inicia el sonido y la imagen con el estudio. Está apagado hasta que el productor te admita.")
+    guest_row(mut o, "field.to", "Chooses who gets your message. The producer reads all of them.", "Elige quién recibe tu mensaje. El productor los lee todos.")
+    guest_row(mut o, "field.text", "Your message, up to 500 letters.", "Tu mensaje, hasta 500 letras.")
+    guest_row(mut o, "id.send", "Sends the message. It cannot be taken back.", "Envía el mensaje. No se puede retirar.")
+    guest_row(mut o, "id.leave", "Ends your visit and turns camera and microphone off. You need the invitation to come back.", "Termina tu visita y apaga la cámara y el micrófono. Necesitas la invitación para volver.")
+    o
+}

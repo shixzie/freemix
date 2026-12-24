@@ -6,7 +6,7 @@
 . tools/e2e/lib.sh
 . tools/e2e/pipewire_lib.sh
 . tools/e2e/portal_lib.sh
-install_desktop procps python3 ffmpeg systemd dbus pipewire pipewire-pulse wireplumber pulseaudio-utils sway swaybg grim weston xdg-desktop-portal xdg-desktop-portal-wlr adwaita-icon-theme
+install_desktop procps python3 curl ffmpeg systemd dbus pipewire pipewire-pulse wireplumber pulseaudio-utils sway swaybg grim weston xdg-desktop-portal xdg-desktop-portal-wlr adwaita-icon-theme
 start_session
 export XDG_CURRENT_DESKTOP=sway WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman XCURSOR_THEME=Adwaita XCURSOR_SIZE=48
 mkdir -p "$XDG_CONFIG_HOME/sway" "$XDG_CONFIG_HOME/xdg-desktop-portal" "$XDG_CONFIG_HOME/xdg-desktop-portal-wlr"
@@ -84,4 +84,14 @@ show 5 again bare
 judge "after the desktop's restart it is on show again" "$(seen again)
 assert len(set(f)) > 20 and common(f[-1]) == bytes((32, 64, 96, 255))"
 [ "$(asked)" = $((n + 1)) ] || fail "asked $(($(asked) - n)) times after the restart"
+
+daemon_bundle
+before=$(asked); daemon_record show; sleep 8
+stop "$SWAY"; stop "$BACK"; stop "$FRONT"; sleep 2; desktop; sleep 8; daemon_end show
+# No permission is kept here, so a new start would open the dialog by itself. It needs the operator.
+judge "the daemon records Program with the shared screen moving in it, and nothing of it after the desktop's end" "$(program show)
+first = on.index(True); gap = on.index(False, first); print('   on show after', first / 10, 's')
+assert first < 50 and gap - first > 30 and not any(on[gap:])$MOVES"
+[ "$(asked)" = $((before + 1)) ] || fail "asked $(($(asked) - before)) times"
+pass "the daemon asked the operator once, and not again by itself"
 echo "PASS portal_wlroots"

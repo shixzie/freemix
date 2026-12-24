@@ -1,0 +1,78 @@
+namespace freemix.true_peak
+
+// The one interpolator of the true-peak meter and of the output limiter, so
+// that what the limiter lets through is what the meter reads.
+//
+// Eight times oversampled: 48 taps for each of the eight places between two
+// samples, a sinc under a Kaiser window (beta 5). The first place is the
+// sample itself. On square waves, clipped noise and bursts it finds the peaks
+// of a 32 times oversampled signal to 0.1 dB. With four places and 24 taps up
+// to 0.8 dB are missed there, and 2 dB with the 12 taps that ITU-R BS.1770
+// gives as an example.
+
+/// Taps for each place between two samples.
+pub const TRUE_PEAK_TAPS: u64 = 48
+pub const TRUE_PEAK_PLACES: u64 = 8
+priv const TRUE_PEAK_BETA: f64 = 5.0
+
+priv fn bessel_i0(x: f64) -> f64 {
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    for k in 1..60u64 {
+        let r = x / 2.0 / k.to_f64()
+        term = term * r * r
+        sum += term
+        if term < sum * 1.0e-16 { break }
+    }
+    sum
+}
+
+/// For each tap, the newest first, its eight places.
+pub fn true_peak_taps() -> [f64; 384] {
+    let taps: [f64; 384] = [0.0f64; 384]
+    let half = TRUE_PEAK_TAPS.to_f64() / 2.0
+    for place in 0..TRUE_PEAK_PLACES {
+        let sum: f64 = 0.0
+        for k in 0..TRUE_PEAK_TAPS {
+            let t = k.to_f64() - half + place.to_f64() / TRUE_PEAK_PLACES.to_f64()
+            // Exactly nothing at the other samples, for the first place.
+            let sinc: f64 = if t == 0.0 { 1.0 } else if place == 0 { 0.0 } else { std.f64.sin(std.f64.PI * t) / (std.f64.PI * t) }
+            let inside = std.f64.max(0.0, 1.0 - t / half * (t / half))
+            let v = sinc * bessel_i0(TRUE_PEAK_BETA * std.f64.sqrt(inside)) / bessel_i0(TRUE_PEAK_BETA)
+            taps[k * TRUE_PEAK_PLACES + place] = v
+            sum += v
+        }
+        for k in 0..TRUE_PEAK_TAPS { taps[k * TRUE_PEAK_PLACES + place] = taps[k * TRUE_PEAK_PLACES + place] / sum }
+    }
+    taps
+}
+
+/// The greatest magnitude from the sample that is 24 older than `newest` up
+/// to the next one. `newest` is a place in `history` with the 47 older samples
+/// before it. One lane is one place, so every sum is made in the order of
+/// [[true_peak_scalar]].
+@budget(max_heap_allocs: 0)
+pub fn true_peak_simd(taps: [f64], history: [f32], newest: u64) -> f64 {
+    let near = std.simd.f64x4.splat(0.0)
+    let far = std.simd.f64x4.splat(0.0)
+    for k in 0..TRUE_PEAK_TAPS {
+        let x = std.simd.f64x4.splat(history[newest - k].to_f64())
+        near = near + std.simd.f64x4.load_slice(taps, k * 8) * x
+        far = far + std.simd.f64x4.load_slice(taps, k * 8 + 4) * x
+    }
+    let peak: f64 = 0.0
+    for v in near.to_array() { if std.f64.abs(v) > peak { peak = std.f64.abs(v) } }
+    for v in far.to_array() { if std.f64.abs(v) > peak { peak = std.f64.abs(v) } }
+    peak
+}
+
+/// Scalar reference for [[true_peak_simd]].
+priv fn true_peak_scalar(taps: [f64], history: [f32], newest: u64) -> f64 {
+    let peak: f64 = 0.0
+    for place in 0..TRUE_PEAK_PLACES {
+        let sum: f64 = 0.0
+        for k in 0..TRUE_PEAK_TAPS { sum += taps[k * TRUE_PEAK_PLACES + place] * history[newest - k].to_f64() }
+        if std.f64.abs(sum) > peak { peak = std.f64.abs(sum) }
+    }
+    peak
+}

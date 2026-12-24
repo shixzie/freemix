@@ -17,7 +17,7 @@ namespace freemix.io
 pub const PIPEWIRE_MAX_OBJECTS: u64 = 4096
 pub const PIPEWIRE_MAX_BUFFERS: u64 = 64
 pub const PIPEWIRE_MAX_PARTS: u64 = 16
-pub const PIPEWIRE_MAX_PORTS: u64 = 8
+pub const PIPEWIRE_MAX_PORTS: u64 = 64
 
 priv const PWC_NODE: str = "PipeWire:Interface:Node"
 priv const PWC_PORT: str = "PipeWire:Interface:Port"
@@ -249,8 +249,12 @@ pub fn PipewireClient.describe_port(mut c: PipewireClient, port: u64, format: Op
     w.int(port)
     w.int(3)
     let more = format.is_some() && !extra.is_empty()
-    w.int(p.offers.len() + (if format.is_some() { 2 } else { 0 }) + (if more { 1 } else { 0 }))
+    // A node that is not waited for needs both halves of a double buffer on each link, and the server gives them
+    // only to a port that says it knows them. Without them it would read a block that is still being written.
+    let apart = node.props.any { v => v.0 == "node.async" && v.1 == "true" }
+    w.int(p.offers.len() + (if apart { 1 } else { 0 }) + (if format.is_some() { 2 } else { 0 }) + (if more { 1 } else { 0 }))
     for o in p.offers { w.pod(o) }
+    if apart { w.pod(pipewire_double_buffers()) }
     if format is .Some(f) {
         w.pod(f)
         w.pod(buffers)
@@ -265,7 +269,7 @@ pub fn PipewireClient.describe_port(mut c: PipewireClient, port: u64, format: Op
     for i in 0..p.props.len() { props.push((p.props[i].0.clone(), p.props[i].1.clone())) }
     w.pairs_flat(props)
     // EnumFormat can be read; Format can be read and written; Buffers can be read once there is a format.
-    w.int(if more { 4 } else { 3 })
+    w.int((if more { 4 } else { 3 }) + (if apart { 1 } else { 0 }))
     w.id(PW_PARAM_ENUM_FORMAT)
     w.int(2)
     w.id(PW_PARAM_FORMAT)
@@ -275,6 +279,10 @@ pub fn PipewireClient.describe_port(mut c: PipewireClient, port: u64, format: Op
     if more {
         w.id(PW_PARAM_META)
         w.int(2 | turn)
+    }
+    if apart {
+        w.id(PW_PARAM_IO)
+        w.int(2)
     }
     w.end()
     w.end()

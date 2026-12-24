@@ -1,5 +1,5 @@
 """Telephones in the real show: baresip and linphonec call freemixd, are answered, are heard on Program and hear it. See sip_daemon.sh."""
-import http.client, random, socket, ssl, sys
+import http.client, math, random, socket, ssl, sys
 sys.argv, wanted = sys.argv[:1], sys.argv[1:]
 import sip_lib as S
 from sip_lib import Baresip, Kamailio, Link, Linphone, db, level, pitch, steady, until
@@ -24,11 +24,13 @@ def keep(p):
 
 class Desk(Studio):
     """A daemon that takes calls."""
-    def __init__(self, name, *more, at="127.0.0.1", secret=None):
+    def __init__(self, name, *more, at="127.0.0.1", secret=None, inputs=(5, 6), rtc=None, web="127.0.0.1", tls=None, gain=0):
+        """`gain` is the fader of every guest, in thousandths of a dB."""
+        self.gain = gain
         self.sip = "%s:%d" % (at, S.free_port(20))
         self.more = {"FREEMIX_SIP_PASSWORD": secret} if secret else {}
         try:
-            super().__init__(name, [5, 6], extra=["--sip-listen", self.sip, *more], rtc=None)
+            super().__init__(name, list(inputs), extra=["--sip-listen", self.sip, *more], rtc=rtc, web=web, tls=tls)
         except Exception:
             # Why it does not start is lost otherwise.
             child = getattr(self, "child", None)
@@ -38,6 +40,12 @@ class Desk(Studio):
         self.cli("guest", "open", role="ADMIN")
         self.link = None
         self.run_log = self.agent("show.get", {})[1]["log"]
+
+    def shape(self, p):
+        super().shape(p)
+        for strip in p["input_audio_strips"]:
+            if self.gain and strip["input"]["value"] in self.inputs:
+                strip["state"]["gain"] = self.gain
 
     @property
     def env(self):
@@ -394,12 +402,154 @@ def flood():
     d.close()
 
 
-STORIES = {"calls": calls, "opus": opus, "dial": dial, "lossy": lossy, "flood": flood}
+# ------------------------- telephones and browsers -------------------------
+
+EAR = """(()=>{const ctx=new AudioContext(),got=__peers.at(-1).getReceivers().find(r=>r.track.kind==='audio').track;ctx.resume();
+const a=ctx.createAnalyser();a.fftSize=8192;a.smoothingTimeConstant=0;ctx.createMediaStreamSource(new MediaStream([got])).connect(a);
+const v=new Float32Array(a.frequencyBinCount);globalThis.__ear={};
+setInterval(()=>{a.getFloatFrequencyData(v);for(const hz of %s){const i=Math.round(hz*8192/ctx.sampleRate);__ear[hz]=Math.max(__ear[hz]??-200,v[i-1],v[i],v[i+1]);}},40);return ctx.state;})()"""
+
+
+class Party:
+    """People in one show, by telephone and by browser, each with a tone of their own."""
+    def __init__(self, desk, browsers, phones, first):
+        """The tones of either kind; inputs are counted from `first`."""
+        self.desk, self.seats, self.first, self.tones, self.program = desk, [], first, list(browsers) + list(phones), None
+        self.codecs = ("PCMU/8000/1", "PCMA/8000/1")
+
+    def browser(self, hz, camera=True):
+        name = "Web%d" % hz
+        voice("%s/%s.wav" % (WORK, name), hz)
+        if camera and not os.path.exists(WORK + "/party.y4m"):
+            globals()["camera"](WORK + "/party.y4m", "red", "blue")
+        self.program = Chromium(name, self.desk.ca, WORK + "/party.y4m" if camera else None, "%s/%s.wav" % (WORK, name))
+        held.append(self.program.close)
+        g = Guest(self.desk, self.program, name, camera)
+        g.enter(self.first + len(self.seats), ("mic", "cam") if camera else ("mic",))
+        wait(name + " is there over WebRTC", 10, lambda: g.look()["state"] == "connected", 0.2)
+        self.seats.append({"hz": hz, "guest": g.id, "name": name, "page": g.page, "call": None})
+        g.page.run(EAR % json.dumps(self.tones))
+
+    def phone(self, hz):
+        d, name = self.desk, "Tel%d" % hz
+        p = keep(Baresip(name.lower(), account(name, self.codecs[len(self.seats) % 2]), hz))
+        p.do("dial", "sip:%s@%s" % (d.invite(name), d.sip))
+        c = d.call(name)
+        d.cli("sip", "answer", c["call"], self.first + len(self.seats))
+        c = d.call(name, lambda c: c["live"] and c["state"] == "talking" and c["input"] == "done")
+        self.seats.append({"hz": hz, "guest": c["guest"], "name": name, "phone": p, "call": c["call"]})
+
+    def listen(self, seconds=3):
+        """What each hears from now on, after a moment: name -> {tone: dB}."""
+        time.sleep(1.5)
+        for one in self.seats:
+            if "page" in one: one["page"].run("globalThis.__ear={}")
+            else: one["from"] = len(one["phone"].heard()[0])
+        time.sleep(seconds)
+        out = {}
+        for one in self.seats:
+            if "page" in one:
+                got = one["page"].run("__ear")
+                out[one["name"]] = {hz: got.get(str(hz), -200) for hz in self.tones}
+            else:
+                samples, rate = one["phone"].heard()
+                part = samples[one["from"]:]
+                # Half a second, which fits into a browser's 0.6 s of voice. In a short window the start of a loud
+                # voice alone puts -42 dB on every other tone, as much as a faint echo would; soft edges and, for the
+                # telephones, whose tone never stops, the middle of all windows keep that out. baresip's clock is up
+                # to half a percent fast, which over such a time needs a look beside each tone too.
+                n = rate // 2
+                soft = [1 - math.cos(2 * math.pi * i / n) for i in range(n)]
+                steady_ones = [o["hz"] for o in self.seats if "phone" in o]
+                rows = {hz: sorted(max(level(cut, rate, hz * (1 + k / 1000)) for k in range(-1, 7)) for cut in
+                        ([v * w for v, w in zip(part[i:i + n], soft)] for i in range(0, len(part) - n, rate // 5))) for hz in self.tones}
+                out[one["name"]] = {hz: db((row[len(row) // 2] if hz in steady_ones else row[-1]) if row else 0) for hz, row in rows.items()}
+        return out
+
+    def judge(self, what, quiet=()):
+        """Everybody hears everybody else but not themselves, nor who is in `quiet`."""
+        got, wrong = self.listen(), []
+        there = [one["hz"] for one in self.seats if one["name"] not in quiet]
+        for one in self.seats:
+            ear = got[one["name"]]
+            wanted = [hz for hz in there if hz != one["hz"]]
+            low = min([ear[hz] for hz in wanted] or [0])
+            high = max([ear[hz] for hz in self.tones if hz not in wanted] or [-200])
+            # The loudest that should not be there against the quietest that should.
+            if wanted and low < -36: wrong.append("%s misses somebody" % one["name"])
+            if high > low - 24: wrong.append("%s hears what is not for them" % one["name"])
+        phones = [round(got[o["name"]][o["hz"]]) for o in self.seats if "phone" in o]
+        print("info each telephone's own tone in its ear: %s dB" % phones, flush=True)
+        check("%s: %d people, %d of them may speak, and each hears all of those but itself" % (what, len(self.seats), len(there)), not wrong,
+              (wrong, {k: {hz: round(v) for hz, v in ear.items()} for k, ear in got.items()}))
+
+
+def party():
+    """Two telephones and two browsers in one show: everybody hears the others, mute and removal count for each seat."""
+    d = Desk("party", inputs=range(11, 15), rtc="127.0.0.1")
+    p = Party(d, (500, 800), (1250, 2100), 11)
+    p.browser(500)
+    p.phone(1250)
+    p.browser(800)
+    p.phone(2100)
+    p.judge("two browsers and two telephones")
+    for one in p.seats:
+        d.cli("guest", "allow", one["guest"], "chat")
+        p.judge(one["name"] + " muted", quiet=[one["name"]])
+        d.cli("guest", "allow", one["guest"], "mic,camera,chat" if "page" in one else "mic,chat")
+    p.judge("nobody muted")
+    for name in ("Tel1250", "Web500"):
+        one = next(o for o in p.seats if o["name"] == name)
+        d.cli("guest", "remove", one["guest"])
+        if one["call"]:
+            check("removing a telephone ends its call", d.gone(one["call"]) in ("removed", "hung_up"), d.calls()["events"][-3:])
+            one["phone"].wait("goodbye", 5, lambda l: "closed" in l or "terminated" in l.lower())
+        p.seats.remove(one)
+        p.judge(name + " removed")
+    check("the lobby has the two others", sorted(o["name"].split(" ")[0] for o in d.people()) == ["Tel2100", "Web800"], d.people())
+    d.close()
+
+
+def eight():
+    """Eight at once, telephones and browsers in turn: the frame clock and what each costs."""
+    # Turned down, as seven full tones together are beyond full scale: 2 x 1130 - 560 Hz of the distortion is 1700 Hz,
+    # and sounds like an echo to the one who says 1700 Hz.
+    d = Desk("eight", inputs=range(11, 19), rtc="127.0.0.1", gain=-9000)
+    webs, phones = (450, 700, 1130, 1700), (560, 830, 1310, 2050)
+    p = Party(d, webs, phones, 11)
+
+    def cost(seconds=8):
+        before, first, began, last, still, moved = d.tree(), d.frame(), time.monotonic(), None, 0, time.monotonic()
+        while time.monotonic() < began + seconds:
+            now = d.frame()
+            if now != last: still, last, moved = max(still, time.monotonic() - moved), now, time.monotonic()
+            time.sleep(0.02)
+        took, after = time.monotonic() - began, d.tree()
+        own = after[d.child.pid][1] - before[d.child.pid][1]
+        below = sum(row[1] - before.get(pid, (0, 0))[1] for pid, row in after.items() if pid != d.child.pid)
+        return 100 * own / took, 100 * below / took, len(after) - 1, sum(r[2] for r in after.values()), (last - first) / took, still
+
+    say = lambda what, c: print("info %s: daemon %.0f%% and children %.0f%% of one CPU in %d processes, %.0f MiB, %.2f frames/s, longest still %.2f s" % ((what,) + c), flush=True)
+    say("nobody", cost())
+    last = None
+    for hz in phones:
+        p.phone(hz)
+        say("%d telephones" % len(p.seats), cost())
+    for hz in webs:
+        p.browser(hz)
+        last = cost()
+        say("4 telephones and %d browsers" % (len(p.seats) - 4), last)
+    p.judge("eight at once")
+    check("the frame clock with eight (%.2f/s, longest still %.2f s)" % last[4:], last[4] > 24.5 and last[5] < 0.5)
+    d.close()
+
+
+STORIES = {"calls": calls, "opus": opus, "dial": dial, "lossy": lossy, "flood": flood, "party": party, "eight": eight}
 
 if __name__ == "__main__":
     code = 1
     try:
-        for name in wanted or STORIES:
+        for name in wanted or [n for n in STORIES if n != "eight"]:
             print("-- " + name, flush=True)
             STORIES[name]()
         code = 0
@@ -412,5 +562,5 @@ if __name__ == "__main__":
             except Exception as error:
                 print("  cleanup: %s" % error)
     if code == 0:
-        print("PASS sip_daemon: %s" % " ".join(wanted or STORIES), flush=True)
+        print("PASS sip_daemon: %s" % " ".join(wanted or [n for n in STORIES if n != "eight"]), flush=True)
     sys.exit(code)

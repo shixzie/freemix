@@ -172,7 +172,7 @@ test "data live: chat rows from a stream reach the title, newest first, and a lo
             DataFeeds.tick(at)
             let .Some(work) = DataFeeds.next() else { return assert false }
             lines.add_line(text, at)
-            feed_turn(mut desk, launch, move work, [("s", .Rows(lines.table()))])
+            provide { freemix.data.ProviderTrial.Off } { feed_turn(mut desk, launch, move work, [("s", .Rows(lines.table()))]) }
             assert tick_feeds(mut core, at + 60) == 0
             assert core.show().titles[0].runtime.value(freemix.titles.FieldId.new(1)) == .Some(.Text(text.clone()))
             feed_turn_at(mut desk, launch, at + 120)
@@ -315,6 +315,18 @@ test "data live: a title made in the designer needs no template, and a named one
                 .Ok(_) => "ok", .Err(.Title { problem: .Template, .. }) => "refused", .Err(_) => "other",
             }
             assert got == wanted
+        }
+    }
+}
+
+test "data live: a login may be a phrase with spaces, a token may not" {
+    for (value, good) in [("correct horse battery", true), (" correct horse", false), ("correct horse ", false), ("correct\thorse", false), ("short", false)] {
+        provide { std.sys.Env.Test, std.sys.MemFs } {
+            std.sys.Env.Test.set("FREEMIXD_FEED_DB", value)
+            let used = feed_credentials(feed_logins())
+            assert "${value} ${(try feed_secret("FREEMIXD_FEED_DB", MIN_FEED_LOGIN_BYTES, 1, mut used)).is_ok()}" == "${value} ${good}"
+            let other = feed_credentials(feed_logins())
+            assert (try feed_secret("FREEMIXD_FEED_DB", MIN_FEED_BEARER_BYTES, 1, mut other)) is .Err(_)
         }
     }
 }

@@ -1,4 +1,4 @@
-/// The sockets: one UDP and one TCP port for signalling, and two UDP ports a call for its sound.
+/// The sockets: one UDP and one TCP port for signalling, a TCP port for TLS if wanted, and two UDP ports a call for its sound.
 /// All of them are opened before the gateway starts, so nothing about them can go wrong in a call.
 namespace freemix.sip
 
@@ -9,6 +9,27 @@ priv const MAX_ROUND: u64 = 64
 /// A connection on which nothing whole arrives is closed after this; one of ours or a used one lasts longer.
 priv const NEW_IDLE_MS: u64 = 10_000
 priv const USED_IDLE_MS: u64 = 900_000
+/// A TLS handshake costs far more than a message, so one address may only begin so many.
+priv const SHAKES_EACH: SipRate = SipRate { burst: 8, every_ms: 1_000 }
+priv const SHAKES_ALL: SipRate = SipRate { burst: 24, every_ms: 100 }
+priv const CONNECTIONS_EACH: u64 = 8
+/// Of those that came in. The rest is for the phone system and those we call.
+priv const MAX_CAME_IN: u64 = 24
+/// When all are taken, whoever has said nothing for this long makes room for the next.
+priv const SAYS_NOTHING_MS: u64 = 250
+
+/// Whoever mounts TLS says who we are and whom we trust.
+pub shareable service SipTls default SipTls.Off {
+    /// Our side of a connection that came in, with the certificate of now.
+    fn greet(seed: [u8; 32]) -> Option<tls.ServerHandshake>
+    /// How we begin one to `at`.
+    fn trust(at: std.sys.SocketAddr) -> Option<tls.ClientConfig>
+}
+
+pub layer SipTls.Off: SipTls {
+    fn greet(_seed: [u8; 32]) -> Option<tls.ServerHandshake> { .None }
+    fn trust(_at: std.sys.SocketAddr) -> Option<tls.ClientConfig> { .None }
+}
 
 pub shareable service SipWire default SipWire.Off {
     fn poll() -> Vec<SipArrival>
@@ -26,6 +47,7 @@ pub layer SipWire.Off: SipWire {
 pub struct SipSockets {
     priv udp: i32
     priv tcp: i32
+    priv tls: i32
     /// Sound and RTCP of place 0, then of place 1, and so on.
     priv sound: Vec<i32>
 }
@@ -39,20 +61,23 @@ priv fn bind_raw(at: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { st
     std.os.into_raw(move fd)
 }
 
+priv fn listen_raw(at: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(at, std.sys.ListenOptions {})?
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(error) {
+        std.sys.Net.close_quiet(move fd)
+        fail error.clone()
+    }
+    std.os.into_raw(move fd)
+}
+
 priv fn close_raw(raw: i32) needs { std.sys.Net } { if raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(raw)) } }
 
 /// Every socket the gateway needs, or none.
-pub fn SipSockets.open(at: std.sys.SocketAddr, tcp: bool, media_port: u16, calls: u64) -> SipSockets needs { std.sys.Net } fails { std.sys.IoError } {
-    let s = SipSockets { udp: bind_raw(at)?, tcp: -1, sound: [] }
+pub fn SipSockets.open(at: std.sys.SocketAddr, tcp: bool, media_port: u16, calls: u64, tls_port: Option<u16> = .None) -> SipSockets needs { std.sys.Net } fails { std.sys.IoError } {
+    let s = SipSockets { udp: bind_raw(at)?, tcp: -1, tls: -1, sound: [] }
     let result = try {
-        if tcp {
-            let fd = std.sys.Net.listen(at, std.sys.ListenOptions {})?
-            s.tcp = std.os.into_raw(move fd)
-            let again = std.os.from_raw(s.tcp)
-            let quick = try std.sys.Net.set_nonblocking(again, true)
-            let _ = std.os.into_raw(move again)
-            quick?
-        }
+        if tcp { s.tcp = listen_raw(at)? }
+        if tls_port is .Some(port) { s.tls = listen_raw(at.with_port(port))? }
         for i in 0..calls * 2 { s.sound.push(bind_raw(at.with_port(media_port + i.to_u16()))?) }
     }
     if result is .Err(error) {
@@ -65,6 +90,7 @@ pub fn SipSockets.open(at: std.sys.SocketAddr, tcp: bool, media_port: u16, calls
 pub fn SipSockets.close(s: SipSockets) needs { std.sys.Net } {
     close_raw(s.udp)
     close_raw(s.tcp)
+    close_raw(s.tls)
     for raw in s.sound { close_raw(raw) }
 }
 
@@ -81,9 +107,26 @@ pub layer SipPeer.System: SipPeer needs { std.os.Libc } {
     }
 }
 
+priv enum SipSeal {
+    /// No TLS.
+    Open
+    Server { hs: tls.ServerHandshake }
+    Client { hs: tls.TlsHandshake }
+    Sealed { session: tls.Session }
+    /// TLS that has ended. Nothing goes in clear after it.
+    Broken
+}
+
 priv struct SipConnection {
     raw: i32
     at: std.sys.SocketAddr
+    /// We began it.
+    ours: bool
+    tls: bool
+    seal: SipSeal
+    /// What came of TLS and is not opened yet, and what is to be sealed once the handshake is over.
+    sealed: std.bytes.Bytes
+    unsealed: Vec<u8> = []
     stream: SipStream
     waiting: Vec<u8> = []
     dialling: bool = false
@@ -96,7 +139,102 @@ priv struct SipConnection {
 priv struct SipWireState {
     sockets: SipSockets
     open: bool = true
-    connections: Vec<SipConnection> = []
+    connections: Vec<SipConnection>
+    shakes_each: SipMeters = SipMeters.new()
+    shakes_all: SipMeters = SipMeters.new()
+}
+
+priv fn seal_end(move s: SipSeal) {
+    match move s {
+        .Open | .Broken => (),
+        .Server { hs } => { let _ = hs.abort() }
+        .Client { hs } => { let _ = hs.abort() }
+        .Sealed { session } => session.abort(),
+    }
+}
+
+priv fn seal_put(mut c: SipConnection, move s: SipSeal) { seal_end(std.mem.replace<SipSeal>(mut c.seal, move s)) }
+
+priv fn connection_end(move c: SipConnection) needs { std.sys.Net } {
+    close_raw(c.raw)
+    c.sealed.zeroize()
+    let SipConnection { seal, .. } = move c
+    seal_end(move seal)
+}
+
+/// Queues bytes of ours, sealed if the connection is. Before the handshake is over they wait.
+priv fn connection_put(mut c: SipConnection, bytes: [u8]) {
+    if !c.tls {
+        for b in bytes { c.waiting.push(b) }
+        return
+    }
+    let now = std.mem.replace<SipSeal>(mut c.seal, SipSeal.Broken)
+    match move now {
+        .Sealed { session } => {
+            let tx = std.bytes.Bytes.with_capacity(tls.sealed_len(bytes.len))
+            if session.seal(bytes, mut tx).is_err() { c.broken = true }
+            for b in tx.view_of() { c.waiting.push(b) }
+            seal_put(mut c, .Sealed { session: move session })
+        }
+        .Server { hs } => {
+            for b in bytes { c.unsealed.push(b) }
+            seal_put(mut c, .Server { hs: move hs })
+        }
+        .Client { hs } => {
+            for b in bytes { c.unsealed.push(b) }
+            seal_put(mut c, .Client { hs: move hs })
+        }
+        .Open | .Broken => { c.broken = true }
+    }
+}
+
+/// Goes on with TLS as far as what has come allows, and puts what it opened into `plain`.
+priv fn connection_open(mut c: SipConnection, mut plain: std.bytes.Bytes) {
+    let tx = std.bytes.Bytes.new()
+    // A record is never empty, so what is held bounds the rounds; one more ends the handshake.
+    for _ in 0..c.sealed.len() + 2 {
+        let now = std.mem.replace<SipSeal>(mut c.seal, SipSeal.Broken)
+        let more = false
+        match move now {
+            .Server { hs } => {
+                let result: Result<tls.ServerProgress, tls.Error> = try { Result.Ok(hs.step(mut c.sealed, mut tx)?) } catch { e => Result.Err(e) }
+                match move result {
+                    .Ok(.NeedMore { hs: next }) => seal_put(mut c, .Server { hs: move next }),
+                    .Ok(.Established { session, .. }) => {
+                        seal_put(mut c, .Sealed { session: move session })
+                        more = true
+                    }
+                    .Err(_) => { c.broken = true }
+                }
+            }
+            .Client { hs } => {
+                let result: Result<tls.Progress, tls.Error> = try { Result.Ok(hs.step(mut c.sealed, mut tx)?) } catch { e => Result.Err(e) }
+                match move result {
+                    .Ok(.NeedMore { hs: next }) => seal_put(mut c, .Client { hs: move next }),
+                    .Ok(.Established { session, .. }) => {
+                        seal_put(mut c, .Sealed { session: move session })
+                        more = true
+                    }
+                    .Err(_) => { c.broken = true }
+                }
+            }
+            .Sealed { session } => {
+                match (try session.open(mut c.sealed, mut plain, mut tx)) {
+                    .Ok(.NeedMore) => (),
+                    .Ok(.Data) | .Ok(.Handled) => { more = true }
+                    .Ok(.PeerClosed) | .Err(_) => { c.broken = true }
+                }
+                seal_put(mut c, .Sealed { session: move session })
+            }
+            .Open | .Broken => { c.broken = true }
+        }
+        if !more || c.broken { break }
+    }
+    for b in tx.view_of() { c.waiting.push(b) }
+    if c.seal is .Sealed { .. } && !c.unsealed.is_empty() {
+        let held = std.mem.replace(mut c.unsealed, [])
+        connection_put(mut c, held.view_of())
+    }
 }
 
 priv fn drain(raw: i32, mut into: std.bytes.Bytes, most: u64) -> Option<std.sys.DatagramInfo> needs { std.sys.Net } {
@@ -107,22 +245,67 @@ priv fn drain(raw: i32, mut into: std.bytes.Bytes, most: u64) -> Option<std.sys.
     got
 }
 
-priv fn accept_some(mut w: SipWireState, now_ms: u64) needs { std.sys.Net, SipPeer } {
-    if w.sockets.tcp < 0 { return }
+priv fn wire_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32) catch { _ => return .None }
+    if raw.len() != 32 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    .Some(out)
+}
+
+/// Our side of TLS with somebody who just connected, unless they do that too often.
+priv fn greeted(mut w: SipWireState, at: std.sys.SocketAddr, now_ms: u64) -> Option<SipSeal> needs { SipTls, std.sys.Random } {
+    if !w.shakes_each.take(at, .Some(SHAKES_EACH), now_ms) || !w.shakes_all.take(std.sys.SocketAddr.localhost(1), .Some(SHAKES_ALL), now_ms) { return .None }
+    let seed = wire_seed()?
+    match SipTls.greet(seed) {
+        .Some(hs) => .Some(SipSeal.Server { hs: move hs }),
+        .None => .None,
+    }
+}
+
+/// Whether there is a place for one more that comes in.
+priv fn connection_room(mut w: SipWireState, now_ms: u64) -> bool needs { std.sys.Net } {
+    let came: u64 = 0
+    let mute: Option<u64> = .None
+    for i in 0..w.connections.len_linear() {
+        if w.connections[i].ours { continue }
+        came += 1
+        if w.connections[i].used || now_ms < w.connections[i].seen_ms + SAYS_NOTHING_MS { continue }
+        let older = match mute { .Some(k) => w.connections[i].seen_ms < w.connections[k].seen_ms, .None => true }
+        if older { mute = .Some(i) }
+    }
+    if came < MAX_CAME_IN && w.connections.len_linear() < MAX_CONNECTIONS { return true }
+    let .Some(i) = mute else { return false }
+    let gone = w.connections.try_remove(i)
+    if move gone is .Some(c) { connection_end(move c) }
+    true
+}
+
+priv fn accept_some(mut w: SipWireState, listening: i32, safe: bool, now_ms: u64) needs { std.sys.Net, SipPeer, SipTls, std.sys.Random } {
+    if listening < 0 { return }
     for _ in 0..8 {
-        let listener = std.os.from_raw(w.sockets.tcp)
+        let listener = std.os.from_raw(listening)
         let got: i32 = try { std.os.into_raw(std.sys.Net.accept_nonblocking(listener)?) } catch { _ => -1 }
         let _ = std.os.into_raw(move listener)
         if got < 0 { return }
         let at = SipPeer.of(got)
         let fd = std.os.from_raw(got)
-        let good = w.connections.len() < MAX_CONNECTIONS && at is .Some(_) && (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+        let same: u64 = 0
+        if at is .Some(there) { for i in 0..w.connections.len_linear() { if sip_door_of(w.connections[i].at) == sip_door_of(there) { same += 1 } } }
+        let good = same < CONNECTIONS_EACH && at is .Some(_) && connection_room(mut w, now_ms) && (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
         if !good {
             std.sys.Net.close_quiet(move fd)
             continue
         }
         let _ = std.os.into_raw(move fd)
-        if at is .Some(at) { w.connections.push(SipConnection { raw: got, at, stream: SipStream.new(), seen_ms: now_ms }) }
+        if at is .Some(at) {
+            let seal = if safe { greeted(mut w, at, now_ms) } else { Option.Some(SipSeal.Open) }
+            match move seal {
+                .Some(seal) => w.connections.push(SipConnection { raw: got, at, ours: false, tls: safe, seal: move seal, sealed: std.bytes.Bytes.new(), stream: SipStream.new(), seen_ms: now_ms }),
+                .None => close_raw(got),
+            }
+        }
     }
 }
 
@@ -150,17 +333,22 @@ priv fn connection_read(mut c: SipConnection, now_ms: u64, mut into: std.bytes.B
     let _ = std.os.into_raw(move fd)
     match got {
         .Ok(n) => if n == 0 { c.broken = true } else {
+            if c.tls {
+                c.sealed.push_bytes(into.view_of())
+                into.clear()
+                connection_open(mut c, mut into)
+            }
             c.stream.push(into.view_of())
             for _ in 0..MAX_ROUND {
                 match c.stream.next() {
                     .Message { bytes } => {
                         c.used = true
                         c.seen_ms = now_ms
-                        out.push(.Signal { flow: SipFlow { tcp: true, at: c.at }, bytes })
+                        out.push(.Signal { flow: SipFlow { tcp: true, at: c.at, tls: c.tls }, bytes })
                     }
                     .Ping => {
                         c.seen_ms = now_ms
-                        if c.waiting.is_empty() { c.waiting = [13, 10] }
+                        if c.waiting.is_empty() { connection_put(mut c, [13, 10]) }
                     }
                     .Wait => break,
                     .Broken => {
@@ -174,40 +362,54 @@ priv fn connection_read(mut c: SipConnection, now_ms: u64, mut into: std.bytes.B
     }
 }
 
-priv fn connections_step(mut w: SipWireState, now_ms: u64, mut into: std.bytes.Bytes, mut out: Vec<SipArrival>) needs { std.sys.Net, SipPeer } {
-    accept_some(mut w, now_ms)
+priv fn connections_step(mut w: SipWireState, now_ms: u64, mut into: std.bytes.Bytes, mut out: Vec<SipArrival>) needs { std.sys.Net, SipPeer, SipTls, std.sys.Random } {
+    let (plain, sealed) = (w.sockets.tcp, w.sockets.tls)
+    accept_some(mut w, plain, false, now_ms)
+    accept_some(mut w, sealed, true, now_ms)
     let i: u64 = 0
-    while i < w.connections.len() {
+    while i < w.connections.len_linear() {
         connection_write(mut w.connections[i])
         connection_read(mut w.connections[i], now_ms, mut into, mut out)
         let limit = if w.connections[i].used { USED_IDLE_MS } else { NEW_IDLE_MS }
         if w.connections[i].broken || now_ms > w.connections[i].seen_ms + limit {
-            close_raw(w.connections[i].raw)
-            let _ = w.connections.try_remove(i)
+            let gone = w.connections.try_remove(i)
+            if move gone is .Some(c) { connection_end(move c) }
         } else { i += 1 }
     }
 }
 
-priv fn send_stream(mut w: SipWireState, now_ms: u64, at: std.sys.SocketAddr, bytes: Vec<u8>) needs { std.sys.Net } {
+priv fn send_stream(mut w: SipWireState, now_ms: u64, at: std.sys.SocketAddr, safe: bool, bytes: Vec<u8>) needs { std.sys.Net, SipTls, std.sys.Random, std.sys.Clock } {
     let found: Option<u64> = .None
-    for i in 0..w.connections.len() { if w.connections[i].at == at && !w.connections[i].broken { found = .Some(i) } }
+    for i in 0..w.connections.len_linear() { if w.connections[i].at == at && w.connections[i].tls == safe && !w.connections[i].broken { found = .Some(i) } }
     if found is .None {
-        if w.connections.len() >= MAX_CONNECTIONS { return }
-        let started = std.sys.Net.connect_start(at) catch { _ => return }
+        if w.connections.len_linear() >= MAX_CONNECTIONS { return }
+        let seal = SipSeal.Open
+        if safe {
+            let .Some(config) = SipTls.trust(at) else { return seal_end(move seal) }
+            let .Some(seed) = wire_seed() else { return seal_end(move seal) }
+            seal_end(std.mem.replace<SipSeal>(mut seal, SipSeal.Client { hs: tls.TlsHandshake.client(config, seed, std.sys.Clock.wall()) }))
+        }
+        let started = std.sys.Net.connect_start(at) catch { _ => return seal_end(move seal) }
         let (raw, dialling) = match move started {
             .Connected { fd } => (std.os.into_raw(move fd), false),
             .InProgress { fd } => (std.os.into_raw(move fd), true),
         }
-        w.connections.push(SipConnection { raw, at, stream: SipStream.new(), dialling, seen_ms: now_ms })
-        found = .Some(w.connections.len() - 1)
+        let c = SipConnection { raw, at, ours: true, tls: safe, seal: move seal, sealed: std.bytes.Bytes.new(), stream: SipStream.new(), dialling, seen_ms: now_ms }
+        if safe {
+            // The first words of the handshake are ours.
+            let none = std.bytes.Bytes.new()
+            connection_open(mut c, mut none)
+        }
+        w.connections.push(move c)
+        found = .Some(w.connections.len_linear() - 1)
     }
     let .Some(i) = found else { return }
     // Whoever does not read gets no more.
-    if w.connections[i].waiting.len() + bytes.len() > MAX_QUEUED {
+    if w.connections[i].waiting.len() + w.connections[i].unsealed.len() + bytes.len() > MAX_QUEUED {
         w.connections[i].broken = true
         return
     }
-    for b in bytes { w.connections[i].waiting.push(b) }
+    connection_put(mut w.connections[i], bytes.view_of())
     w.connections[i].seen_ms = now_ms
     connection_write(mut w.connections[i])
 }
@@ -222,20 +424,31 @@ priv fn wire_close(state: std.sync.Mutex<SipWireState>) needs { std.sys.Net } {
     state.with { mut w =>
         if w.open {
             w.open = false
-            for c in w.connections { close_raw(c.raw) }
-            w.connections = []
+            while w.connections.len_linear() > 0 {
+                let gone = w.connections.try_remove(0)
+                if move gone is .Some(c) { connection_end(move c) }
+            }
             w.sockets.close()
         }
     }
 }
 
-priv fn wire_state(s: SipSockets) -> std.sync.Mutex<SipWireState> {
-    std.sync.Mutex.new(SipWireState { sockets: SipSockets { udp: s.udp, tcp: s.tcp, sound: s.sound.clone() } })
+priv fn wire_release(move state: std.sync.Mutex<SipWireState>) needs { std.sys.Net } {
+    wire_close(state)
+    let SipWireState { connections, .. } = std.sync.Mutex.into_inner<SipWireState>(move state)
+    connections.drain_with(|move c: SipConnection| -> () {
+        let SipConnection { seal, .. } = move c
+        seal_end(move seal)
+    })
 }
 
-pub layer SipWire.Live(sockets: SipSockets): SipWire needs { std.sys.Net, std.sys.Clock, SipPeer } {
+priv fn wire_state(s: SipSockets) -> std.sync.Mutex<SipWireState> {
+    std.sync.Mutex.new(SipWireState { sockets: SipSockets { udp: s.udp, tcp: s.tcp, tls: s.tls, sound: s.sound.clone() }, connections: Vec.new_linear<SipConnection>() })
+}
+
+pub layer SipWire.Live(sockets: SipSockets): SipWire needs { std.sys.Net, std.sys.Clock, std.sys.Random, SipPeer, SipTls } {
     let state: std.sync.Mutex<SipWireState> = wire_state(sockets)
-    defer wire_close(state)
+    defer wire_release(move state)
 
     fn poll() -> Vec<SipArrival> {
         let now = sip_now()
@@ -264,7 +477,7 @@ pub layer SipWire.Live(sockets: SipSockets): SipWire needs { std.sys.Net, std.sy
         state.with { mut w =>
             if w.open {
                 match out {
-                    .Signal { flow, bytes } => if flow.tcp { send_stream(mut w, now, flow.at, bytes) } else { send_datagram(w.sockets.udp, flow.at, bytes) },
+                    .Signal { flow, bytes } => if flow.tcp { send_stream(mut w, now, flow.at, flow.tls, bytes) } else { send_datagram(w.sockets.udp, flow.at, bytes) },
                     .Sound { place, rtcp, to, bytes } => {
                         let i = place * 2 + if rtcp { 1u64 } else { 0u64 }
                         if i < w.sockets.sound.len() { send_datagram(w.sockets.sound[i], to, bytes) }

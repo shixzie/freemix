@@ -1,0 +1,57 @@
+namespace freemixd_main
+
+const TEST_OPERATOR_TOKEN: str = "test-operator-token"
+const TEST_VIEWER_TOKEN: str = "test-viewer-token"
+
+/// As with both tokens in the environment.
+fn resolve_options(args: Vec<str>) -> DaemonCliCommand fails { freemix.daemon_arguments.ArgError } {
+    resolve_options_with_tokens(args, .Some(TEST_OPERATOR_TOKEN), .Some(TEST_VIEWER_TOKEN))?
+}
+
+priv fn manual_token_refused(outcome: Result<DaemonCliCommand, freemix.daemon_arguments.ArgError>) -> bool {
+    outcome is .Err(e) && e.message.contains("public manuals")
+}
+
+test "hostile: tokens from a manual are refused, and without tokens nothing opens until the station has made its own" {
+    let args: Vec<str> = ["serve", "show.freemix", "--port", "8123"]
+    for known in ["dev-token", "dev-viewer-token"] {
+        let named: Vec<str> = args.clone()
+        named.push("--token")
+        named.push(known.clone())
+        assert manual_token_refused(try resolve_options_with_tokens(args, .Some(known.clone()), .None))
+        assert manual_token_refused(try resolve_options_with_tokens(args, .None, .Some(known.clone())))
+        assert manual_token_refused(try resolve_options_with_tokens(named, .None, .None))
+    }
+    let .Serve { options } = resolve_options_with_tokens(args, .None, .None)? else { assert false; return }
+    assert options.unset == UnsetTokens { operator: true, viewer: true }
+    provide { StaticTokens(options.keys) } {
+        for guess in ["", " ", "dev-token", "dev-viewer-token", TEST_OPERATOR_TOKEN] { assert freemix.api.TokenAuthenticator.authenticate(guess) is .None }
+    }
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("station")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        options.web.state_dir = .Some("${root}/state")
+        let ready = with_own_tokens(options)?
+        let (own, path) = freemix.web_access.own_access_tokens("${root}/state")?
+        let said = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert said.contains(path) && !said.contains(own.operator ?? "?") && !said.contains(own.viewer ?? "?")
+        provide { StaticTokens(ready.keys) } {
+            assert freemix.api.TokenAuthenticator.authenticate(own.operator ?? "") is .Some(c) && c.role == .Operator
+            assert freemix.api.TokenAuthenticator.authenticate(own.viewer ?? "") is .Some(v) && v.role == .Viewer
+        }
+        // A file for the owner gives tokens; the environment goes before it.
+        std.sys.Env.TestControl.set("FREEMIX_VIEWER_TOKEN", "from-the-environment")
+        let (rest, given) = given_tokens(["serve", "show.freemix", "--port", "8123", "--token-file", path.clone()])?
+        assert rest == args && given.operator == own.operator && given.viewer == .Some("from-the-environment") && given.admin is .None
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o640)?)
+        assert (try given_tokens(["--token-file=${path}"])) is .Err(_) && (try given_tokens(["--token-file"])) is .Err(_)
+        assert !std.sys.Stdio.CaptureControl.stderr_text()?.contains("warning")
+        let _ = given_tokens(["--viewer-token=secret-word"])?
+        let warned = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert warned.contains("warning") && !warned.contains("secret-word")
+    }
+    }
+}

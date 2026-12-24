@@ -3,7 +3,8 @@ namespace freemix_cli_main
 // `mixer ...`: the operator mixer's grammar and text. Every change sets one
 // control to an absolute value, so repeating a command never adds up.
 
-pub const MIXER_USAGE: str = "mixer list | show INPUT | strip INPUT CONTROL | bus ID gain DB|mute on|off | master gain DB|mute on|off | aux A-G gain DB|mute on|off|name NAME | clear-solo"
+pub const MIXER_USAGE: str = "mixer list | show INPUT | strip INPUT CONTROL | bus ID gain DB|mute on|off | master gain DB|mute on|off | aux A-G gain DB|mute on|off|name NAME | group 1-4 GROUPCONTROL | clear-solo"
+pub const MIXER_GROUP_USAGE: str = "GROUPCONTROL = create NAME | name NAME | add INPUT | remove INPUT | delete | gain DB | mute|solo on|off"
 pub const MIXER_STRIP_USAGE: str = "CONTROL = gain DB | mute|solo|follow|master on|off | pan|balance PERCENT | delay SAMPLES | aux A-G on|off|level DB|pre on|pre off | dsp STAGE"
 pub const MIXER_DSP_USAGE: str = "STAGE = bypass|invert|eq|compressor on|off | delay MICROSECONDS | high-pass on|off HZ | gate on|off DB | limiter on|off DB"
 
@@ -91,6 +92,22 @@ priv fn mixer_fader(words: [str]) -> freemix.protocol.MixerFaderChange fails { C
     }
 }
 
+priv fn mixer_group_change(words: [str]) -> freemix.protocol.MixerGroupChange fails { CliUsageError } {
+    if words.len() == 1 && words[0] == "delete" { return .Delete }
+    if words.len() != 2 { fail remote_usage(MIXER_GROUP_USAGE) }
+    match words[0] {
+        "create" => .Create { name: words[1].clone() },
+        "name" => .Name { name: words[1].clone() },
+        "add" | "remove" => .Strip {
+            input: freemix.protocol.WireInputId { value: remote_number(words[1], "input ID", 1, MAX_ID)? }, member: words[0] == "add",
+        },
+        "gain" => .Gain { gain_millidb: mixer_db(words[1], -96, 12)? },
+        "mute" => .Mute { muted: mixer_switch(words[1])? },
+        "solo" => .Solo { soloed: mixer_switch(words[1])? },
+        _ => fail remote_usage(MIXER_GROUP_USAGE),
+    }
+}
+
 priv fn mixer_send(words: [str]) -> freemix.protocol.MixerSendChange fails { CliUsageError } {
     if words.len() == 1 { return .Enabled { enabled: mixer_switch(words[0])? } }
     if words.len() == 2 && words[0] == "level" { return .Level { level_millidb: mixer_db(words[1], -96, 24)? } }
@@ -171,6 +188,13 @@ pub fn parse_mixer(words: [str]) -> MixerAction fails { CliUsageError } {
                 } }
             }
         }
+        "group" => {
+            let cmd = freemix.protocol.MixerCommand.Group {
+                group: remote_number(words[2], "strip group", 1, freemix.protocol.MIXER_GROUPS.to_u64())?.to_u8(), change: mixer_group_change(words[3..])?,
+            }
+            if (try cmd.validate()).is_err() { fail remote_usage("a strip group name must be 1 to 64 bytes without control characters") }
+            return .Run(cmd)
+        }
         _ => fail remote_usage(MIXER_USAGE),
     }
     if (try cmd.validate()).is_err() { fail remote_usage("an aux name must be 1 to 32 bytes without control characters") }
@@ -182,6 +206,8 @@ priv fn mixer_missing(view: freemix.protocol.MixerDeskView, cmd: freemix.protoco
     match cmd {
         .Strip { input, .. } => if view.strips.any({ row => row.input == input }) { .None } else { .Some("the show has no input ${input.value}") },
         .Bus { bus, .. } => if view.buses.any({ row => row.bus == bus }) { .None } else { .Some("the show has no audio bus ${bus.value}") },
+        // The daemon says what is wrong with a group. This only spares an unknown input.
+        .Group { change: .Strip { input, .. }, .. } => if view.strips.any({ row => row.input == input }) { .None } else { .Some("the show has no input ${input.value}") },
         _ => .None,
     }
 }
@@ -211,11 +237,16 @@ priv fn mixer_dsp_text(dsp: freemix.protocol.MixerDspState) -> str {
     if on.is_empty() { "-" } else { std.text.join(on, ",") }
 }
 
-priv fn mixer_strip_text(s: freemix.protocol.MixerStripState) -> str {
+priv fn mixer_strip_text(s: freemix.protocol.MixerStripState, heard: Option<freemix.protocol.MixerHeard>) -> str {
     let out = "strip ${s.input.value} name=${remote_clean(std.json.encode(s.name))}"
     if !s.label.is_empty() { out.push(" label=${remote_clean(std.json.encode(s.label))}") }
     if s.group is .Some(group) { out.push(" group=${group}") }
     out.push(" gain=${freemix.routing.channel_patch_gain_text(s.gain_millidb)} mute=${remote_flag(s.muted)} solo=${remote_flag(s.soloed)}")
+    // Only a silenced strip has these: what mutes it, and where it goes on.
+    if heard is .Some(row) {
+        if row.group { out.push(" group-mute=on") }
+        out.push(" still-heard=${if row.places.is_empty() { "-" } else { std.text.join(row.places, ",") }}")
+    }
     out.push(" follow=${remote_flag(s.follow_video)} pan=${mixer_percent(s.pan_bp)} balance=${mixer_percent(s.balance_bp)}")
     out.push(" delay=${s.delay_samples} master=${remote_flag(s.master_send)}")
     let sends: Vec<str> = []
@@ -232,13 +263,19 @@ priv fn mixer_strip_text(s: freemix.protocol.MixerStripState) -> str {
 /// The desk, or one of its strips. Gains are in dB, pan in percent.
 priv fn mixer_text(view: freemix.protocol.MixerDeskView, only: Option<freemix.protocol.WireInputId>) -> str {
     let out = ""
-    for s in view.strips { if only.is_none() || only == .Some(s.input) { out.push(mixer_strip_text(s)) } }
+    for s in view.strips { if only.is_none() || only == .Some(s.input) { out.push(mixer_strip_text(s, view.heard_row(s.input))) } }
     if only.is_some() { return out }
     for b in view.buses {
         out.push("bus ${b.bus.value} name=${remote_clean(std.json.encode(b.name))} gain=${freemix.routing.channel_patch_gain_text(b.gain_millidb)} mute=${remote_flag(b.muted)}\n")
     }
     for a in view.auxiliary {
         out.push("aux ${mixer_aux_letter(a.aux)} name=${remote_clean(std.json.encode(a.name))} gain=${freemix.routing.channel_patch_gain_text(a.gain_millidb)} mute=${remote_flag(a.muted)}\n")
+    }
+    for g in view.groups {
+        if !g.used { continue }
+        let strips = g.strips.map { id => "${id.value}" }
+        out.push("group ${g.group} name=${remote_clean(std.json.encode(g.name))} gain=${freemix.routing.channel_patch_gain_text(g.gain_millidb)} mute=${remote_flag(g.muted)} solo=${remote_flag(g.soloed)}")
+        out.push(" strips=${if strips.is_empty() { "-" } else { std.text.join(strips, ",") }}${if g.parent is .Some(p) { " under=${p}" } else { "" }}\n")
     }
     if view.master is .Some(m) { out.push("master gain=${freemix.routing.channel_patch_gain_text(m.gain_millidb)} mute=${remote_flag(m.muted)}\n") }
     out

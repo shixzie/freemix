@@ -36,6 +36,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
             run_doctor(args.view_of())
         } else if !args.is_empty() && args[0] == "support-bundle" {
             provide { std.tasks.PoolTasks } { run_support(args) }
+        } else if !args.is_empty() && args[0] == "stream-services" {
+            run_stream_services(args.view_of())
         } else if is_keymap_listen(args.view_of()) {
             provide { std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { provide { freemix.process.Processes.Posix } { run_keymap_listen(args) } }
         } else if is_keymap_press(args.view_of()) {

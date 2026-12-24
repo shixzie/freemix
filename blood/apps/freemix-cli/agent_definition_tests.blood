@@ -42,7 +42,7 @@ priv fn adt_read(path: str, args: str, msg: freemix.protocol.ServerMessage, id: 
     let back = freemix.protocol.decode_server_line(line) catch { _ => return "not decoded" }
     let reply = agent_definition_reply(path, adt_args(args), id, adt_server(epoch), back) catch { e => return "error ${e.code}" }
     let .Some(got) = reply else { return "none" }
-    if got.revision == 7 { got.data.encode() } else { "revision" }
+    if got.revision == 7 { agt_shown(path, got.data) } else { "revision" }
 }
 
 priv const ADT_RULE: str = "'input':'2','generation':'4','fingerprint':'9','rule':'1','event':'transition_in','shortcut':'3','enabled':true"
@@ -64,6 +64,8 @@ priv fn adt_calls() -> Vec<(str, str, str)> {
         ("medialists.list", "{}", ""),
         ("medialists.get", "{'input':'5'}", ""),
         ("medialists.live", "{'input':'5','search':'ana'}", ""),
+        ("medialists.insert", "{'input':'5','files':[{'uri':'asset://a.mov','title':'Ana','markIn':2,'markOut':9},{'uri':'asset://b.wav'}],'index':0}", "media_list_insert"),
+        ("medialists.importM3u", "{'input':'5','text':'a.mov','folder':'clips'}", "media_list_import"),
         ("medialists.remove", "{'input':'5','items':['1']}", "media_list_remove"),
         ("medialists.reorder", "{'input':'5','items':['2','1']}", "media_list_reorder"),
         ("medialists.trim", "{'input':'5','item':'1','markIn':2,'markOut':9}", "media_list_trim"),
@@ -139,7 +141,7 @@ test "agent definition: every method is described once and plans what it describ
             _ => { assert false },
         }
     }
-    for path in ["cuesheets.fire", "medialists.insert", "medialists.importM3u", "triggers.arm", "triggers.disarm", "designs.setFonts", "cues.go"] {
+    for path in ["cuesheets.fire", "medialists.replace", "triggers.arm", "triggers.disarm", "designs.setFonts", "cues.go"] {
         assert adt_refusal(path, "{'input':'5','title':'3','list':'1'}") == "unknown_method"
     }
     assert !agent_definition_owns("cues.go") && !agent_definition_owns("titles.get")
@@ -229,7 +231,7 @@ test "agent definition: media lists never name a file" {
     // A search by an editor would match addresses.
     let specs: Vec<AgentSpec> = []
     ad_list_specs(mut specs)
-    for s in specs { for p in s.params { assert p.name != "uri" && p.name != "folder" && (p.name != "search" || s.role == .Operator) } }
+    for s in specs { if s.path != "medialists.importM3u" { for p in s.params { assert p.name != "uri" && p.name != "folder" && (p.name != "search" || s.role == .Operator) } } }
 }
 
 test "agent definition: media list edits refuse unclear arguments" {

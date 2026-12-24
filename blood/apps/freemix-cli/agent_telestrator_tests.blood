@@ -14,16 +14,17 @@ priv fn atl_order(path: str, more: str = "") -> Option<freemix.protocol.DrawOrde
 
 test "telestrator live: agent methods declare who may use them and what they take" {
     let specs = agent_catalogue().filter { s => s.path.starts_with("telestrator.") }
-    assert specs.len() == 15
+    assert specs.len() == 16
     for s in specs {
         let expected = match s.path {
             "telestrator.list" => (freemix.protocol.Role.Viewer, "inspect"),
+            "telestrator.people" => (freemix.protocol.Role.Operator, "inspect"),
             "telestrator.clearAll" | "telestrator.show" | "telestrator.hide" => (freemix.protocol.Role.Operator, "media"),
             "telestrator.onAir" => (freemix.protocol.Role.Operator, "switch"),
             "telestrator.setRoute" | "telestrator.setButton" | "telestrator.removeButton" | "telestrator.setPointer" => (freemix.protocol.Role.Graphics, "edit"),
             _ => (freemix.protocol.Role.Graphics, "media"),
         }
-        assert s.role == expected.0 && s.grant == expected.1 && s.write == (s.path != "telestrator.list") && agent_family(s.path) == .Draw
+        assert s.role == expected.0 && s.grant == expected.1 && s.write == !(s.path is "telestrator.list" | "telestrator.people") && agent_family(s.path) == .Draw
         assert !agent_bool(agent_schema(agent_parameters(s)), "additionalProperties")?
     }
 }
@@ -71,8 +72,10 @@ test "telestrator live: an agent reads the boards of its own request and daemon 
         buttons: [freemix.protocol.DrawButtonRow { slot: 3, label: "Cut to 2", action: .Shortcut { shortcut: 12 }, ready: true }],
         people: [freemix.protocol.DrawPerson { principal: 8, drawing: true, marks: 5 }] }
     let msg: freemix.protocol.ServerMessage = .DrawBoards(freemix.protocol.DrawBoardsMessage { request_id: "r1", server: aut_server(), revision: 5, run: 77, boards: [row] })
-    let .Some(reply) = agent_draw_reply("r1", aut_server(), msg)? else { assert false; return }
-    let text = reply.data.encode()
-    assert reply.revision == 5 && text.contains("\"run\":\"77\"") && text.contains("\"shortcut\":\"12\"") && text.contains("\"principal\":\"8\"")
-    assert agent_draw_reply("r2", aut_server(), msg)?.is_none() && (try agent_draw_reply("r1", aut_server(2), msg)).is_err()
+    let .Some(reply) = agent_draw_reply("telestrator.list", "r1", aut_server(), msg)? else { assert false; return }
+    let text = agt_shown("telestrator.list", reply.data)
+    assert reply.revision == 5 && text.contains("\"run\":\"77\"") && text.contains("\"shortcut\":\"12\"") && !text.contains("principal")
+    let .Some(crowd) = agent_draw_reply("telestrator.people", "r1", aut_server(), msg)? else { assert false; return }
+    assert agt_shown("telestrator.people", crowd.data).contains("\"principal\":\"8\",\"drawing\":true,\"marks\":5")
+    assert agent_draw_reply("telestrator.list", "r2", aut_server(), msg)?.is_none() && (try agent_draw_reply("telestrator.list", "r1", aut_server(2), msg)).is_err()
 }

@@ -57,7 +57,16 @@ pub struct SessionLog {
     moving: Option<(u64, str)> = .None
     /// The session before a restart, with the earlier files of the same recordings.
     pub continues: Option<str> = .None
+    /// Inputs and real paths of the direct recordings made meanwhile.
+    copies: Vec<(u64, str)> = []
 }
+
+/// Names a direct recording whose sheet says that it belongs to this session.
+pub fn SessionLog.copied(mut log: SessionLog, input: u64, path: str) {
+    if log.copies.len() < MAX_SESSION_TAKES && !(log.copies.any { c => c.1 == path }) { log.copies.push((input, path.clone())) }
+}
+
+pub fn SessionLog.has_copy(log: SessionLog, path: str) -> bool { log.copies.any { c => c.1 == path } }
 
 /// `unix_ms` is the wall clock at show frame `first`, `zone_s` the local
 /// zone's seconds east of UTC there. `.None` for a rate without timecode.
@@ -333,6 +342,7 @@ pub fn SessionLog.manifest(log: SessionLog, root: str, finished: bool) -> Sessio
         start_timecode: timecode_text(log.number, log.fps_num, log.fps_den) ?? "",
         start_unix_ms: .Some(log.start_ms), utc_offset_s: .Some(log.zone), files: move files,
         switches: log.switches.clone(), switches_known_to: log.switches_full ?? log.next, continues: log.continues.clone(),
+        copies: log.copies.map { c => SessionCopy { input: c.0, file: relative_path(root, c.1), sheet: relative_path(root, arrival_sheet_path(c.1)) } },
     }
 }
 

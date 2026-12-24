@@ -126,10 +126,10 @@ test "bundle: refuses non-bundle paths and preserves corrupt manifests" {
 test "peer receipts: sharing a token preserves the principal and marks HTTP as web" {
     let opts = bun_options("scope.freemix")?
     provide { StaticTokens(opts.keys) } {
-        let .Some(tcp) = freemix.api.TokenAuthenticator.authenticate(DEFAULT_OPERATOR_TOKEN) else { assert false; return }
+        let .Some(tcp) = freemix.api.TokenAuthenticator.authenticate(TEST_OPERATOR_TOKEN) else { assert false; return }
         assert !tcp.web
         provide { PublicTokens } {
-            assert freemix.api.TokenAuthenticator.authenticate(DEFAULT_OPERATOR_TOKEN) ==
+            assert freemix.api.TokenAuthenticator.authenticate(TEST_OPERATOR_TOKEN) ==
                 .Some(freemix.ingress.CallerContext { web: true, ..tcp })
         }
     }

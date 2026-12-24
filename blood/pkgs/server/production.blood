@@ -220,6 +220,7 @@ priv fn dispatch_scripts(mut core: ServerCore, index: u64, session: u64,
         .Module { module } => request.module is .Some(piece) && piece.sha256 == module.sha256,
         .Bytes { piece } => request.read == .Some(piece.offset),
         .Log { .. } => request.log.is_some(),
+        .Trial { trial } => request.trial.is_some() && request.script == .Some(trial.script),
     }
     if !matches || page.request_id != id || core.sessions[index].server != .Some(page.server.clone()) ||
         !page.safe_for(caller.role, caller.web) ||
@@ -242,10 +243,11 @@ priv fn dispatch_feeds(mut core: ServerCore, index: u64, session: u64,
     }
     caller.web = caller.web || core.sessions[index].web
     if (!caller.role.allows_transition() && !caller.role.allows_edit()) ||
-        (request.ask is .Change { .. } && (caller.web || !caller.role.allows_edit())) {
+        (request.ask.changes() && (caller.web || !caller.role.allows_edit())) {
         return media_refusal(mut core, index, session, id, "permission_denied", "data feed access denied", now_ms)
     }
-    let change: Option<DeskChange> = if request.ask is .Change { order } { desk_change(caller, request.retry_key, "feed:${std.json.encode(order)}") } else { .None }
+    let change: Option<DeskChange> = if request.ask is .Change { order } { desk_change(caller, request.retry_key, "feed:${std.json.encode(order)}") }
+        else if request.ask.changes() { desk_change(caller, request.retry_key, "feed:${std.json.encode(request.ask)}") } else { .None }
     if desk_repeated(mut core, index, session, id, change, now_ms) is .Some(report) { return report }
     let .Some(page) = ProductionHost.feed_desk(caller, request) else {
         return media_refusal(mut core, index, session, id, "unavailable", "no data feed service", now_ms)
@@ -255,11 +257,11 @@ priv fn dispatch_feeds(mut core: ServerCore, index: u64, session: u64,
         enqueue_server_message_at(mut core, index, .FeedDesk(page.clone()), now_ms) is .InvalidMessage {
         return media_refusal(mut core, index, session, id, "internal", "invalid data feed answer", now_ms)
     }
-    if page.reply is .Taken { .. } { desk_made(mut core, index, change, .Page(.FeedDesk(page.clone()))) }
+    if page.reply is .Taken { .. } | .Kept { .. } { desk_made(mut core, index, change, .Page(.FeedDesk(page.clone()))) }
     dispatch_report(core, session, .Handled, true)
 }
 
-/// All authenticated roles may read a clock. A clock page is a reading on a
+/// All authenticated roles may read a clock; `check_zones` is not for a Viewer. A clock page is a reading on a
 /// single output frame. It carries no authority to advance an event cursor.
 priv fn dispatch_clocks(mut core: ServerCore, index: u64, session: u64,
     request: freemix.protocol.ClockDeskRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
@@ -267,8 +269,12 @@ priv fn dispatch_clocks(mut core: ServerCore, index: u64, session: u64,
     if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
         return dispatch_report(core, session, outcome, false)
     }
-    if core.sessions[index].caller.is_none() {
+    let .Some(caller) = core.sessions[index].caller else {
         return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    // This one reads files of the station and marks what changed in them.
+    if request.check_zones == .Some(true) && !caller.role.allows_transition() && !caller.role.allows_edit() {
+        return media_refusal(mut core, index, session, id, "permission_denied", "a Viewer cannot have the time zone files read again", now_ms)
     }
     let .Some(page) = ProductionHost.clock_desk(request) else {
         return media_refusal(mut core, index, session, id, "unavailable", "no production clock service", now_ms)

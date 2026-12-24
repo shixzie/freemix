@@ -91,8 +91,8 @@ test "options: serve resolves default loopback listener and deterministic tokens
     assert opts.port == 8123u16
     assert opts.bind_addr == http.LOOPBACK
     assert opts.listen_text == "127.0.0.1:8123"
-    assert opts.keys.operator == freemix.auth.TokenDigest.from_token(DEFAULT_OPERATOR_TOKEN)
-    assert opts.keys.viewer == freemix.auth.TokenDigest.from_token(DEFAULT_VIEWER_TOKEN)
+    assert opts.keys.operator == freemix.auth.TokenDigest.from_token(TEST_OPERATOR_TOKEN)
+    assert opts.keys.viewer == freemix.auth.TokenDigest.from_token(TEST_VIEWER_TOKEN)
     assert opts.keys.admin is .None && !opts.advertise
     assert opts.sim_mode
     assert !opts.headless && !opts.once
@@ -336,7 +336,7 @@ test "options: token flags validate duplicates differences and grammar" {
         "--token",
     ]))
     assert std.text.contains(missing, "missing value for --token")
-    assert valid_bearer_token("dev-token") && !valid_bearer_token("") && !valid_bearer_token("a\tb")
+    assert valid_bearer_token("test-operator-token") && !valid_bearer_token("") && !valid_bearer_token("a\tb")
 }
 
 test "runtime: auth bindings map operator and viewer tokens to caller roles" {
@@ -377,7 +377,7 @@ test "options: Admin requires separate credentials, is opt-in and never signs in
             && found.role == .Admin && found.principal_id == ADMIN_PRINCIPAL_ID
         provide { PublicTokens } {
             assert freemix.api.TokenAuthenticator.authenticate(secret) is .None
-            assert freemix.api.TokenAuthenticator.authenticate(DEFAULT_OPERATOR_TOKEN) is .Some(op) && op.role == .Operator
+            assert freemix.api.TokenAuthenticator.authenticate(TEST_OPERATOR_TOKEN) is .Some(op) && op.role == .Operator
         }
     }
     args.push("--admin-token")

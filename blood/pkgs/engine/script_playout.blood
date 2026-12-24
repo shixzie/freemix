@@ -113,6 +113,21 @@ pub struct ScriptPart {
     pub logs: Vec<str> = []
     /// What went wrong in a module, in fixed words.
     pub problem: str = ""
+    /// Of a part that failed: what the show would have taken, and what it
+    /// refused. None of it is submitted.
+    pub dropped: Vec<freemix.script.ScriptAction> = []
+    pub refused: Option<ScriptRefusedAction> = .None
+    /// Instructions of the run so far, and bytes of a module's memory.
+    pub fuel: u64 = 0
+    pub memory: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ScriptRefusedAction {
+    pub action: freemix.script.ScriptAction
+    pub code: str
+    /// As the authority would word it. It may name an input of the show.
+    pub message: str
 }
 
 @derive(Eq, Show)
@@ -134,6 +149,7 @@ priv struct ScriptDraft {
     used: u64
     public_only: bool
     over_budget: bool
+    refused: Option<ScriptRefusedAction>
 }
 
 priv fn script_names_hidden_field(show: ShowState, action: freemix.script.ScriptAction) -> bool {
@@ -154,24 +170,39 @@ priv fn script_names_hidden_field(show: ShowState, action: freemix.script.Script
 priv fn script_draft_act(mut draft: ScriptDraft, action: freemix.script.ScriptAction) -> Option<str> {
     if draft.used >= MAX_SCRIPT_ACTIONS_PER_TICK {
         draft.over_budget = true
+        draft.refused = .Some(ScriptRefusedAction { action: action.clone(), code: "frame_budget",
+            message: "one frame takes at most ${MAX_SCRIPT_ACTIONS_PER_TICK} script actions" })
         return .Some("frame_budget")
     }
-    if draft.public_only && script_names_hidden_field(draft.show, action) { return .Some("unknown_field") }
-    let .Ok(command) = script_action_to_command(draft.show, action, draft.frame) else { return .Some("refused") }
+    if draft.public_only && script_names_hidden_field(draft.show, action) {
+        draft.refused = .Some(ScriptRefusedAction { action: action.clone(), code: "unknown_field", message: "the title has no such field for this run" })
+        return .Some("unknown_field")
+    }
+    let command = match script_action_to_command(draft.show, action, draft.frame) {
+        .Ok(command) => command,
+        .Err(why) => return script_draft_refuse(mut draft, action, why),
+    }
     let events: Vec<EngineEvent> = []
-    if reduce_command(mut draft.show, command, mut events, false).is_err() { return .Some("refused") }
+    if reduce_command(mut draft.show, command, mut events, false) is .Err(why) { return script_draft_refuse(mut draft, action, why) }
     draft.used += 1
     draft.actions.push(action.clone())
     .None
 }
 
+priv fn script_draft_refuse(mut draft: ScriptDraft, action: freemix.script.ScriptAction, why: freemix.command.Rejection) -> Option<str> {
+    draft.refused = .Some(ScriptRefusedAction { action: action.clone(), code: if why.fields.is_empty() { "refused" } else { why.fields[0].code.clone() },
+        message: why.message.clone() })
+    .Some("refused")
+}
+
 priv fn new_script_draft(show: ShowState, frame: u64, used: u64, public_only: bool) -> std.sync.Mutex<ScriptDraft> {
-    std.sync.Mutex.new(ScriptDraft { show: show.clone(), actions: [], frame, used, public_only, over_budget: false })
+    std.sync.Mutex.new(ScriptDraft { show: show.clone(), actions: [], frame, used, public_only, over_budget: false, refused: .None })
 }
 
 priv service ScriptDraftDesk {
     /// The recorded actions, and whether the frame had no room for another.
     fn recorded() -> (Vec<freemix.script.ScriptAction>, bool)
+    fn refused() -> Option<ScriptRefusedAction>
 }
 
 /// The only thing a running script can reach: a copy of the show.
@@ -198,6 +229,8 @@ priv layer ScriptDraftHost(show: ShowState, frame: u64, used: u64, public_only: 
     fn recorded() -> (Vec<freemix.script.ScriptAction>, bool) {
         state.with { mut d => (d.actions.clone(), d.over_budget) }
     }
+
+    fn refused() -> Option<ScriptRefusedAction> { state.with { d => d.refused.clone() } }
 }
 
 priv fn script_failure_detail(kind: freemix.script.FailureKind, at: freemix.script.Span) -> str {
@@ -213,9 +246,10 @@ priv fn script_failure_detail(kind: freemix.script.FailureKind, at: freemix.scri
 }
 
 /// Plans the due part of `run` on `frame`. `used` counts the actions other
-/// runs already committed on this frame.
+/// runs already committed on this frame. `apart` stands in for the runs that
+/// `modules` keeps, for a run that is no run of the show.
 pub fn plan_script_part(show: ShowState, grants: ScriptGrants, run: u64, frame: u64, used: u64,
-    modules: ScriptModules = ScriptModules {}) -> ScriptPlan {
+    modules: ScriptModules = ScriptModules {}, apart: Option<Vec<ScriptModuleRun>> = .None) -> ScriptPlan {
     match script_run_phase(show, run, frame) {
         .Due => {},
         .Waiting { .. } => return .Later,
@@ -234,7 +268,7 @@ pub fn plan_script_part(show: ShowState, grants: ScriptGrants, run: u64, frame: 
         return .Part(part)
     }
     if freemix.script.wasm_reference(grant.source) is .Some(_) {
-        return plan_module_part(show, grant, row, part, used, modules)
+        return plan_module_part(show, grant, row, part, used, modules, apart)
     }
     let program = match freemix.script.parse(grant.source) {
         .Ok(program) => program,
@@ -249,11 +283,14 @@ pub fn plan_script_part(show: ShowState, grants: ScriptGrants, run: u64, frame: 
             .Some(waited) => freemix.script.resume(program, waited.state, limits, grant.allowed),
             .None => freemix.script.run(program, limits, grant.allowed),
         }
+        part.refused = ScriptDraftDesk.refused()
         (report, ScriptDraftDesk.recorded())
     }
     if recorded.1 && used > 0 { return .Later }
+    part.fuel = report.instructions.to_u64()
     if report.failure is .Some(failure) {
         if failure.kind is .Denied(needed) { part.denied = .Some(needed) }
+        part.dropped = recorded.0.clone()
         part.next = .Fault { detail: script_failure_detail(failure.kind, failure.at) }
         return .Part(part)
     }

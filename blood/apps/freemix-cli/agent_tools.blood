@@ -43,7 +43,7 @@ priv fn agent_tool_list(access: AgentAccess) -> Vec<std.json.Value> {
     let scope = if write { "Changes can affect the live show. Inspect first and confirm intent." } else { "Read-only." }
     [
         agent_tool(AGENT_FIND, "Search FreeMix methods",
-            "Find methods by path or an operator's words: JSON Schema with an example, answer fields (returns), role, grant and write flag. Local; needs no daemon. Use all:true to include unavailable grants.",
+            "Find methods by path or an operator's words: JSON Schema with an example, answer fields (returns), role, grant and write flag. In returns, name?: may be left out, type? may be null and digits is a whole number as text; an exact path also answers outputSchema. Local; needs no daemon. Use all:true to include unavailable grants.",
             agent_search_params(), false, false),
         agent_tool(AGENT_CALL, "Call a FreeMix method",
             "Run one method from freemix_search. Pass method and args. Start with {\"method\":\"show.get\"}. Returns the project, log, revision and result fields. ${scope}",

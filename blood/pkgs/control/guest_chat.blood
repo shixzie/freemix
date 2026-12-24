@@ -1,0 +1,48 @@
+namespace freemix.control
+
+// A browser operator's message to guests goes out of the building, so the
+// journal says who sent one and to whom: reserve, send, record the outcome.
+// The project's revision stays. The text is not in the journal, which travels
+// with the project: a digest tells a repeated press from another message.
+
+/// A message that may go ahead. Nothing has been written for it yet.
+pub struct GuestSayTicket { priv permit: ReplayPermit }
+
+pub enum GuestSayCheck {
+    New(GuestSayTicket)
+    /// The same press again: how it ended, without a second message.
+    Known(freemix.protocol.CommandResult)
+}
+
+/// As the journal names it: `guest_say_4`, or `guest_say_group_1` for everyone.
+pub fn guest_say_word(to: freemix.protocol.GuestAddress) -> str {
+    match to { .Guest { guest } => "guest_say_${guest}", .Group { group } => "guest_say_group_${group}" }
+}
+
+/// `key` is the page's own for this press.
+pub fn check_guest_say(core: ControlCore, caller: freemix.ingress.CallerContext, key: str, lobby: u64, to: freemix.protocol.GuestAddress, body: str) -> GuestSayCheck {
+    let word = guest_say_word(to)
+    let permit = ReplayPermit {
+        id: key.clone(), fingerprint: "peer-${freemix.persistence.sha256_text("guest-say:${lobby}:${word}:${body}")}",
+        digest: caller.scoped_key(key), operation: word, server: core.server.clone(),
+    }
+    for stage in ["result", "pending"] {
+        if replay_decision(core, "guest say ${stage} ${permit.digest}", permit) is .Some(result) { return .Known(result) }
+    }
+    .New(GuestSayTicket { permit: move permit })
+}
+
+/// Writes that this operator is about to send. False: nothing may be sent.
+pub fn reserve_guest_say(mut core: ControlCore, ticket: GuestSayTicket, now_ms: u64) -> bool needs { freemix.persistence.ProjectPersistence } {
+    let unknown = simple_rejected(ticket.permit.id, "unavailable", "it is not known whether the message was sent", core.revision(), false, .Some(.Unavailable))
+    write_decision(mut core, ticket.permit, "guest say pending ${ticket.permit.digest}", .Some(unknown), now_ms)
+}
+
+/// `refused` is the lobby's own word for why it was not sent.
+pub fn finish_guest_say(mut core: ControlCore, ticket: GuestSayTicket, refused: Option<str>, now_ms: u64) needs { freemix.persistence.ProjectPersistence } {
+    let error: Option<freemix.protocol.CommandResult> = match refused {
+        .Some(why) => .Some(simple_rejected(ticket.permit.id, "invalid_command", why, core.revision(), false, .None)),
+        .None => .None,
+    }
+    let _ = write_decision(mut core, ticket.permit, "guest say result ${ticket.permit.digest}", error, now_ms)
+}

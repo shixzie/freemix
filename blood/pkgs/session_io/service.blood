@@ -307,12 +307,13 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
             // and unanswered, until a connection is free. Hung up on, a control
             // client could not tell why, and Companion's vMix module would lose
             // the answer to its first `XML`, without which it never asks again.
-            // Its turn comes at once if a control client holds one without a name.
+            // Its turn comes at once if a control client holds one without a name,
+            // or a vMix client one without use.
             let full = listener.kind is .Control | .Vmix && !admits(s, listener.kind, config)
-            let nameless: Option<u64> = if full && listener.kind == .Control { oldest_nameless(s, now) } else { .None }
-            if full && nameless is .None { break }
+            let idle: Option<u64> = if !full { .None } else if listener.kind == .Control { oldest_nameless(s, now) } else { quietest_vmix(s, now) }
+            if full && idle is .None { break }
             let .Some(raw) = accept_socket(listener.raw) else { break }
-            if nameless is .Some(i) && s.peers.try_remove(i) is .Some(peer) { release(peer, peer.reason) }
+            if idle is .Some(i) && s.peers.try_remove(i) is .Some(peer) { release(peer, peer.reason) }
             if admits(s, listener.kind, config) {
                 s.peers.push(new_peer(raw, listener.kind, config.max_pending_bytes, now))
             } else {
@@ -338,7 +339,7 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
     }
     for web in mut s.webs { receive_web(mut web, now) }
     // Fades and the like go on without the client that began them.
-    if s.ports.vmix_tcp is .Some(_) || s.ports.vmix_http is .Some(_) { freemix.api.vmix_tick(mut s.vmix.presets, now) }
+    if s.vmix.keyed || s.ports.vmix_tcp is .Some(_) || s.ports.vmix_http is .Some(_) { freemix.api.vmix_tick(mut s.vmix.presets, now) }
     let kept: Vec<Peer> = []
     let cache = PageCache { after: 0, page: .None }
     let shared = VmixShared { state: .None }

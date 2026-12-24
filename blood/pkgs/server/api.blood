@@ -90,6 +90,8 @@ pub enum SubmitOutcome {
     Handled
     RateLimited { retryable: bool }
     ProtocolError { consecutive: u32, closed: bool }
+    /// Admitted, for the caller of this service to run and to answer.
+    VmixFunctions { request_id: str, functions: Vec<str> }
     Refused { code: str }
     Closed
     UnknownSession

@@ -219,8 +219,11 @@ priv struct AgentListing {
     write: bool
     annotations: std.json.Value
     inputSchema: std.json.Value
-    /// Fields of the answer, or "" where they are not stated.
-    @std.Json(omit_empty: true) returns: str = ""
+    /// The answer's own fields; `agent_returns.blood` has the notation.
+    returns: str
+    /// Only when the query was the exact path.
+    @std.Json(omit_empty: true) outputSchema: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true) answerExample: Option<std.json.Value> = .None
 }
 
 @derive(std.Json)
@@ -240,17 +243,25 @@ priv fn agent_search(catalogue: Vec<AgentSpec>, access: AgentAccess, args: std.j
     let listed: Vec<AgentSpec> = []
     for spec in catalogue { if all || agent_enabled(access, spec) { listed.push(spec.clone()) } }
     let at: Vec<u64> = []
+    let exact = false
     for i in 0..listed.len() { if freemix.model.ascii_lowercase(listed[i].path) == query { at.push(i) } }
+    exact = !at.is_empty()
     // An exact path that is off at launch finds nothing rather than its neighbors.
     if at.is_empty() && !(catalogue.any { s => freemix.model.ascii_lowercase(s.path) == query }) { at = agent_find(listed, query) }
     let total = at.len()
     let items: Vec<AgentListing> = []
     for k in offset..std.num.min<u64>(total, offset + limit) {
         let spec = listed[at[k]]
-        items.push(AgentListing {
+        let row = AgentListing {
             method: spec.path.clone(), description: spec.about.clone(), grant: spec.grant.clone(), role: spec.role.token(),
             enabled: agent_enabled(access, spec), write: spec.write, annotations: agent_annotations(spec), inputSchema: agent_method_schema(spec), returns: agent_returns(spec),
-        })
+        }
+        if exact {
+            let (schema, example) = agent_answer_schema(spec)
+            row.outputSchema = .Some(schema)
+            row.answerExample = .Some(example)
+        }
+        items.push(row)
     }
     let end = offset + items.len()
     let next: Option<u64> = if end < total { .Some(end) } else { .None }

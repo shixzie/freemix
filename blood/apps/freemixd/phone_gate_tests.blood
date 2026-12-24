@@ -120,9 +120,15 @@ test "phone gate: an invitation gives its seat, a stranger waits marked, and nob
 
 test "phone gate: strangers fill half of the waiting room at most" {
     provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { PhoneGate.Live(pg_launch(), "", [9u8; 32].to_vec()) } {
-        let p = pg_phone(2)
+        // One address may only ring with three at once, so it takes two of them.
         let grants = freemix.guest.lobby_admin_grants()
         let lobby = freemix.guest.GuestLobby.open(grants)?
+        let other = pg_phone(3)
+        for n in 0..2u64 {
+            pg_dial(mut other, "${n}")
+            pg_run(mut other, 50)
+        }
+        let p = pg_phone(2)
         for n in 0..6u64 {
             pg_dial(mut p, "${n}")
             pg_run(mut p, 50)
@@ -143,6 +149,9 @@ test "phone gate: dialling out needs an open lobby, and whoever picks up is in t
         let grants = freemix.guest.lobby_admin_grants()
         let lobby = freemix.guest.GuestLobby.open(grants)?
         let _ = lobby
+        // A program has no list of numbers here, so it dials none. A person may.
+        let asked = freemix.protocol.PhoneRequest { request_id: "r", key: .Some("agent"), action: target.clone(), agent: .Some(true) }
+        assert phone_request(gs_server(), "3", asked) is .Some(.Err(why)) && why.code == "permission_denied" && pg_list().calls.is_empty()
         // Whoever picks up is in the show, and not before.
         let id = pg_ok(target, "a").call ?? 0
         pg_run(mut p, 200)
@@ -189,13 +198,23 @@ test "phone options: a listener needs guests, one address and good networks, and
     let .Some(setup) = phone_setup(launch, "wonder") else { return assert false }
     let .Some(registrar) = setup.agent.registrar else { return assert false }
     assert setup.agent.media_port == 5_062 && setup.agent.allow.len() == 2 && registrar.flow.tcp
+    let (_, safe) = take_phone_options(["--sip-listen", "10.0.0.1:5060", "--sip-tls", "5061", "--sip-encrypted", "--sip-dial", "+3491*", "--sip-dial=200", "--sip-registrar", "100@10.0.0.9:5061,domain=pbx.test,tls,ca=/pbx.pem"].to_vec())?
+    check_phone_launch(safe, GuestLaunch { inputs: [5] })?
+    let .Some(tight) = phone_setup(safe, "") else { return assert false }
+    let .Some(far) = tight.agent.registrar else { return assert false }
+    assert tight.agent.encrypted && tight.agent.tls_port == .Some(5_061) && tight.agent.numbers == ["+3491*", "200"].to_vec() && far.flow.tls && far.flow.tcp && tight.agent.limits == freemix.sip.sip_door_limits()
+    for bad in [["--sip-listen", "10.0.0.1:5060", "--sip-encrypted"].to_vec(), ["--sip-listen", "10.0.0.1:5060", "--sip-tls", "5060"], ["--sip-listen", "10.0.0.1:5060", "--sip-tls", "5077"], ["--sip-dial", "1"], ["--sip-tls", "1"], ["--sip-listen", "10.0.0.1:5060", "--sip-registrar", "100@10.0.0.9:5061,tls"],
+        ["--sip-listen", "10.0.0.1:5060", "--sip-tls", "5061", "--sip-encrypted", "--sip-registrar", "100@10.0.0.9:5060"]] {
+        let (_, wrong) = take_phone_options(bad.clone())?
+        assert (try check_phone_launch(wrong, GuestLaunch { inputs: [5] })).is_err()
+    }
     let .Some(plain) = phone_setup(PhoneLaunch { listen: .Some("127.0.0.1:5060") }, "") else { return assert false }
     check_phone_launch(launch, GuestLaunch { inputs: [5] })?
     assert (try check_phone_launch(launch, GuestLaunch { inputs: [5], sip: .Some(PG_US) })).is_err()
     assert (try check_phone_launch(launch, GuestLaunch {})).is_err() && (try check_phone_launch(PhoneLaunch { allow: ["10.0.0.0/8"] }, GuestLaunch { inputs: [5] })).is_err()
     assert phone_setup(PhoneLaunch {}, "") is .None && plain.agent.allow == freemix.sip.sip_loopback()
     for bad in [["--sip-listen"].to_vec(), ["--sip-listen", "0.0.0.0:5060"], ["--sip-listen", "studio:5060"], ["--sip-listen", "10.0.0.1:65001"], ["--sip-listen", PG_US, "--sip-listen", PG_US],
-        ["--sip-allow", "10.0.0.0/33"], ["--sip-registrar", "10.0.0.9:5060"], ["--sip-registrar", "a@10.0.0.9:5060,password=x"], ["--sip-registrar", "a\"b@10.0.0.9:5060"]] {
+        ["--sip-allow", "10.0.0.0/33"], ["--sip-registrar", "10.0.0.9:5060"], ["--sip-registrar", "a@10.0.0.9:5060,ca=/x"], ["--sip-dial", "*"], ["--sip-dial", "1 2"], ["--sip-tls", "0"], ["--sip-tls", "65536"], ["--sip-encrypted=1"], ["--sip-registrar", "a@10.0.0.9:5060,password=x"], ["--sip-registrar", "a\"b@10.0.0.9:5060"]] {
         assert (try take_phone_options(bad.clone())).is_err()
     }
 }

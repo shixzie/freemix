@@ -178,6 +178,9 @@ priv fn add_encoder(mut args: Vec<str>, spec: SinkSpec) {
         ])
         .VideoToolbox | .HevcVideoToolbox => add(mut args, ["-realtime", "1"])
     }
+    // Streaming services ask for a constant rate, and take a stream that falls to almost nothing at a
+    // still picture for a broken one. x264 fills it up; the hardware encoders here have no such switch.
+    if spec.encoder == .X264 && spec.target is .Rtmp { .. } { add(mut args, ["-nal-hrd", "cbr"]) }
     if spec.now_ms is .Some(_) {
         match spec.encoder {
             // Pictures leave after these and one for each further thread.
@@ -186,6 +189,8 @@ priv fn add_encoder(mut args: Vec<str>, spec: SinkSpec) {
             .VideoToolbox | .HevcVideoToolbox => ()
         }
     }
+    // No picture waits for a later one or for another thread.
+    if spec.low_latency { add(mut args, if spec.encoder == .X264 { ["-tune", "zerolatency"] } else { ["-bf", "0"] }) }
     if spec.encoder.codec() == .H264 {
         add(mut args, ["-profile:v", if spec.deep.is_some() { "high10" } else { "high" }])
         return

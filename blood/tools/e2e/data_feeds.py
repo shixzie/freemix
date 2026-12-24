@@ -4,8 +4,8 @@ import hashlib, hmac, http.client, http.server, json, os, re, secrets, socket, s
 SHARED, RUN, PROBE = os.environ["SHARED"], os.environ["RUN"], os.environ.get("PROBE", "")
 PORT = 8099
 BEARER, PUSH, OTHER = secrets.token_hex(24), secrets.token_hex(24), secrets.token_hex(24)
-DB, BARE, BAD, CHAT = ("Pg-" + secrets.token_hex(8) for _ in range(4))
-SECRETS = {"BEARER": BEARER, "PUSH": PUSH, "DB": DB, "DBTLS": DB + "t", "DBSLOW": DB + "s", "DBMISS": DB + "m", "BARE": BARE, "BARETLS": BARE + "t", "BAD": BAD, "CHAT": CHAT}
+DB, BARE, BAD, CHAT = ("Pg own " + secrets.token_hex(8) for _ in range(4))
+SECRETS = {"BEARER": BEARER, "PUSH": PUSH, "DB": DB, "DBTLS": DB + "t", "DBSLOW": DB + "s", "DBMISS": DB + "m", "DBREB": DB + "r", "DBUNN": DB + "u", "BARE": BARE, "BARETLS": BARE + "t", "BAD": BAD, "CHAT": CHAT}
 FILES = os.path.join(SHARED, "files")
 subprocess.run(["rm", "-rf", FILES]); os.makedirs(FILES)
 events, lock = [], threading.Condition()
@@ -173,7 +173,7 @@ class Irc:
     def __init__(self):
         conf = os.path.join(SHARED, "ngircd.conf")
         with open(conf, "w") as f:
-            f.write("[Global]\nName = irc.example.test\nInfo = test\nListen = 127.0.0.1\nPorts = 6677\nServerUID = irc\nServerGID = irc\n[Limits]\nMaxConnectionsIP = 20\nMaxPenaltyTime = 0\nPingTimeout = 5\nPongTimeout = 5\n[Options]\nDNS = no\nIdent = no\nPAM = no\n[SSL]\nCertFile = %s/ca-leaf.crt\nKeyFile = %s/irc.key\nPorts = 6697\n" % (SHARED, SHARED))
+            f.write("[Global]\nName = irc.example.test\nInfo = test\nListen = 127.0.0.1,%s\nPorts = 6677\nServerUID = irc\nServerGID = irc\n[Limits]\nMaxConnectionsIP = 20\nMaxPenaltyTime = 0\nPingTimeout = 5\nPongTimeout = 5\n[Options]\nDNS = no\nIdent = no\nPAM = no\n[SSL]\nCertFile = %s/ca-leaf.crt\nKeyFile = %s/irc.key\nPorts = 6697\n" % (os.environ["LAN_ADDR"], SHARED, SHARED))
         key = os.path.join(SHARED, "irc.key")
         subprocess.run(["install", "-m", "600", "-o", "irc", os.path.join(SHARED, "ca-leaf.key"), key], check=True)
         self.conf = conf; self.process = None; self.start()
@@ -252,6 +252,9 @@ source("irctls", 30, [("nick", "text"), ("text", "text")], stream={"kind": "irc"
 source("lines", 31, [("text", "text")], stream={"kind": "lines", "host": "127.0.0.1", "port": 7001, "tls": False, "private": True, "keep": 3})
 source("ws", 32, SCORE, stream={"kind": "websocket", "host": "127.0.0.1", "port": 7002, "tls": False, "private": True, "path": "/live"})
 source("pgmiss", 34, SCORE, postgres=pg("feedm", "DBMISS", False, "SELECT home, score FROM nowhere"))
+# A name for this machine itself, and an address that the server's certificate does not name.
+source("rebind", 35, SCORE, postgres=dict(pg("feedr", "DBREB", True, GAME), host="away.example.test"))
+source("unnamed", 36, SCORE, postgres=dict(pg("feedu", "DBUNN", True, GAME), host=os.environ["LAN_ADDR"]))
 source("logo", 33, [("name", "text"), ("logo", "image")], file={"root": FILES, "path": "logos.csv"}, format="csv", interval_ms=200, pictures={"hosts": ["cdn.example.test"], "folder": FILES})
 
 
@@ -285,7 +288,7 @@ def my(kind, text):
 
 began = time.monotonic()
 if os.environ.get("FM_DAEMON"):  # the same peers and sources, in front of the real daemon
-    SECRETS.update(MYSQL="My-" + secrets.token_hex(10), MARIA="Ma-" + secrets.token_hex(10))
+    SECRETS.update(MYSQL="My own - " + secrets.token_hex(10), MARIA="Ma-" + secrets.token_hex(10))
     for kind, word, home, n in (("mysql84", SECRETS["MYSQL"], "Zürich", 21), ("mariadb", SECRETS["MARIA"], "İzmir", 14)):
         how = "VIA mysql_native_password USING PASSWORD('%s')" if kind == "mariadb" else "WITH caching_sha2_password BY '%s'"
         my(kind, "DROP DATABASE IF EXISTS showdb; DROP USER IF EXISTS feed; CREATE DATABASE showdb CHARACTER SET utf8mb4; CREATE TABLE showdb.game(id INT, home VARCHAR(40), score BIGINT);"
@@ -353,7 +356,7 @@ def order(name, change):
 
 
 try:
-    wait("^ready 24", why="the probe did not start")
+    wait("^ready 26", why="the probe did not start")
 
     # ---- HTTPS
     shows(11, '1="Águilas" 2=1$', why="JSON"); shows(12, '1="Reds & Co" 2=3$', why="XML"); shows(13, '1="Owls, North" 2=4$', why="CSV")
@@ -415,6 +418,9 @@ try:
     wait("^source pgbad .*fault=login_refused", why="wrong password"); wait("^source pgbare .*fault=login_needs_tls", why="open password")
     wait("^source pgslow .*fault=sql_57014", why="statement timeout"); wait("^source pgmiss .*fault=sql_42p01", why="missing table"); passed("PostgreSQL: a wrong password, a bare password without TLS, a long statement and a missing table are refused with their reasons")
 
+    wait("^source rebind .*fault=denied", why="a name for this machine"); wait("^source unnamed .*fault=tls", why="an address without a certificate")
+    passed("PostgreSQL: a name that leads to this machine is never dialled, and an address that the certificate does not name gets no login")
+
     # ---- files
     shows(26, '1="Lynx" 2=5$'); before = mark(); sqlite("PRAGMA wal_autocheckpoint=0; UPDATE game SET home='Lince', score=6 WHERE id=2;"); shows(26, '1="Lince" 2=6$', before)
     keep = sqlite3.connect(os.path.join(FILES, "show.db"), isolation_level=None); keep.execute("BEGIN"); keep.execute("UPDATE game SET score=99 WHERE id=2"); time.sleep(1.0)
@@ -451,7 +457,7 @@ try:
     expect(seen["ready"] and seen["rows"] == 2 and [f["value"] for f in seen["fields"]] == ["Second", "77"] and [f["shown"] for f in seen["fields"]] == ["Águilas", "2"], "preview: %r" % seen)
     expect('1="Second"' not in last("^title 11 "), "the preview changed the title"); before = mark(); order("m-json", {"Row": {"row": 1}}); shows(11, '1="Second" 2=77$', before)
     passed("desk: a preview shows the row beside what is on air and changes nothing; selecting the row then does")
-    rows = diagnostics(); expect(len(rows) == 24 and rows["pgmiss"]["detail"]["fault"] == "sql_42p01" and rows["pgbad"]["detail"]["fault"] == "login_refused" and rows["push"]["detail"]["refused_pushes"] >= 1, "diagnostics")
+    rows = diagnostics(); expect(len(rows) == 26 and rows["pgmiss"]["detail"]["fault"] == "sql_42p01" and rows["pgbad"]["detail"]["fault"] == "login_refused" and rows["push"]["detail"]["refused_pushes"] >= 1, "diagnostics")
     before_reads = rows["xlsx"]["detail"]["reads"]; kind, _ = order("m-xlsx", "Refresh"); expect(kind == "Taken", "refresh: " + kind); time.sleep(1)
     expect(diagnostics()["xlsx"]["detail"]["reads"] > before_reads, "the refresh read nothing")
     passed("desk: every source tells its state and reason, and a refresh is taken")

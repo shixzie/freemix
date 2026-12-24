@@ -5,9 +5,9 @@ namespace freemixd_main
 // the daemon-specific bearer token flags around it, and resolve the concrete
 // listener/bundle/runtime policy for this pure-Blood build.
 
-/// Default deterministic operator bearer token (switching commands allowed).
+/// Both were defaults once and stand in old manuals. They open nothing: the
+/// daemon refuses them, and makes its own tokens when it is given none.
 pub const DEFAULT_OPERATOR_TOKEN: str = "dev-token"
-/// Default deterministic read-only viewer bearer token (mutations denied).
 pub const DEFAULT_VIEWER_TOKEN: str = "dev-viewer-token"
 /// Bounded serve window for `--once`; the daemon stops cleanly after this many
 /// milliseconds so smoke/diagnostic runs terminate without a signal.
@@ -36,6 +36,8 @@ pub struct DaemonRuntimeOptions {
     vmix_role: VmixTcpRole = .Operator
     pub web: freemix.daemon_arguments.WebSettings
     pub keys: StaticDigests
+    /// Which tokens were not given; see access_tokens.blood.
+    pub unset: UnsetTokens = UnsetTokens {}
     /// The optional UDP listener is always on 127.0.0.1.
     osc_listen: Option<u16> = .None
     surface_file: Option<str> = .None
@@ -287,10 +289,14 @@ priv fn extract_extra_tokens(
 pub fn daemon_help_text() -> str {
     let out: str = freemix.daemon_arguments.help_text()
     out.push("\nPure-Blood daemon additions:\n")
-    out.push("  FREEMIX_OPERATOR_TOKEN         operator bearer token (default: ${DEFAULT_OPERATOR_TOKEN})\n")
-    out.push("  FREEMIX_VIEWER_TOKEN           read-only viewer bearer token (default: ${DEFAULT_VIEWER_TOKEN})\n")
+    out.push("  FREEMIX_OPERATOR_TOKEN         operator bearer token\n")
+    out.push("  FREEMIX_VIEWER_TOKEN           read-only viewer bearer token\n")
     out.push("  FREEMIX_ADMIN_TOKEN            enable paired devices and local control TCP Admin (distinct\n")
     out.push("                                random 32+ bytes); requires --control-listen\n")
+    out.push("  --token-file FILE              the same from a JSON file with operator, viewer and admin that\n")
+    out.push("                                only its owner can read (mode 0600)\n")
+    out.push("  Without an operator or viewer token the daemon makes one and keeps it in access-tokens.json in\n")
+    out.push("  the web state directory. It says where, never what.\n")
     out.push("  --token TOKEN, --viewer-token TOKEN and --admin-token TOKEN replace these. Avoid them:\n")
     out.push("  every user of this computer can read a program's arguments.\n")
     out.push(freemix.daemon_arguments.REJOIN_HELP)
@@ -482,18 +488,24 @@ priv fn resolve_serve(
     }
     let token: str = match token_opt {
         .Some(value) => value.clone(),
-        .None => DEFAULT_OPERATOR_TOKEN.clone(),
+        .None => "",
     }
     let viewer_token: str = match viewer_opt {
         .Some(value) => value.clone(),
-        .None => DEFAULT_VIEWER_TOKEN.clone(),
+        .None => "",
     }
-    if !valid_bearer_token(token) {
+    let unset = UnsetTokens { operator: token_opt is .None, viewer: viewer_opt is .None }
+    if (local_tokens(token, viewer_token, admin_opt ?? "")) {
+        fail freemix.daemon_arguments.ArgError {
+            message: "dev-token and dev-viewer-token are in public manuals and open nothing; leave the token out and the daemon makes its own"
+        }
+    }
+    if !unset.operator && !valid_bearer_token(token) {
         fail freemix.daemon_arguments.ArgError {
             message: "--token must be 1..=256 visible ASCII characters with no spaces"
         }
     }
-    if !valid_bearer_token(viewer_token) {
+    if !unset.viewer && !valid_bearer_token(viewer_token) {
         fail freemix.daemon_arguments.ArgError {
             message: "--viewer-token must be 1..=256 visible ASCII characters with no spaces"
         }
@@ -501,7 +513,7 @@ priv fn resolve_serve(
     if freemix.protocol.is_agent_key(token) || freemix.protocol.is_agent_key(viewer_token) || freemix.protocol.is_agent_key(admin_opt ?? "") {
         fail freemix.daemon_arguments.ArgError { message: "an agent key cannot be an access token; the daemon knows the agent key of each token by itself" }
     }
-    if token == viewer_token {
+    if token == viewer_token && !token.is_empty() {
         fail freemix.daemon_arguments.ArgError {
             message: "--token and --viewer-token must differ"
         }
@@ -522,7 +534,7 @@ priv fn resolve_serve(
     if token.starts_with(prefix) || viewer_token.starts_with(prefix) || (admin_opt ?? "").starts_with(prefix) {
         fail freemix.daemon_arguments.ArgError { message: "the fmd1_ prefix is reserved for paired devices" }
     }
-    if !local && (token.len() < 32 || viewer_token.len() < 32) {
+    if !local && ((!unset.operator && token.len() < 32) || (!unset.viewer && viewer_token.len() < 32)) {
         fail freemix.daemon_arguments.ArgError {
             message: "LAN control requires explicit random operator and viewer tokens of at least 32 bytes each"
         }
@@ -556,6 +568,7 @@ priv fn resolve_serve(
         port
         sessions
         web
+        unset,
         keys: StaticDigests {
             operator: freemix.auth.TokenDigest.from_token(token),
             viewer: freemix.auth.TokenDigest.from_token(viewer_token),
@@ -572,13 +585,7 @@ priv fn resolve_serve(
 }
 
 /// Resolves process arguments (without the program name) into help/version or
-/// a validated serve configuration.
-pub fn resolve_options(
-    args: Vec<str>,
-) -> DaemonCliCommand fails { freemix.daemon_arguments.ArgError } {
-    resolve_options_with_tokens(args, .None, .None)?
-}
-
+/// a validated serve configuration. The tokens are those of the environment.
 priv fn resolve_options_with_tokens(
     args: Vec<str>, operator: Option<str>, viewer: Option<str>, admin: Option<str> = .None,
 ) -> DaemonCliCommand fails { freemix.daemon_arguments.ArgError } {

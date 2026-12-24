@@ -1,0 +1,47 @@
+namespace freemix.web_access
+
+// Wrong access tokens have the same allowance per address as pairing codes.
+// There is none for everybody together: a stranger could use it up to keep the
+// crew out, and access tokens are far too long to be guessed from many
+// addresses.
+
+priv const MAX_GUESSES: u64 = 1_024
+priv const MAX_KNOWN: u64 = 256
+
+priv struct Guess {
+    source: str
+    token: freemix.auth.TokenDigest
+    at_ms: u64
+}
+
+/// The oldest is first in both.
+priv struct GuessState {
+    wrong: Vec<Guess> = []
+    /// Tokens that opened something from that address while it was not
+    /// limited. They go on working when someone else there guesses.
+    known: Vec<Guess> = []
+}
+
+/// A device that keeps asking with one revoked token has made one attempt.
+priv fn judge_token(mut s: GuessState, source: str, token: freemix.auth.TokenDigest, known: bool, now_ms: u64) -> Option<u64> {
+    if known && (s.known.any { g => g.source == source && g.token.matches(token) }) { return .None }
+    while s.wrong.len() > 0 && now_ms.saturating_sub(s.wrong[0].at_ms) >= ATTEMPT_WINDOW_MS { let _ = s.wrong.try_remove(0) }
+    let mine: u64 = 0
+    let oldest: u64 = now_ms
+    for g in s.wrong {
+        if g.source != source { continue }
+        if !known && g.token.matches(token) { return .None }
+        if mine == 0 { oldest = g.at_ms }
+        mine += 1
+    }
+    if mine >= ATTEMPTS_PER_CLIENT { return .Some((ATTEMPT_WINDOW_MS - now_ms.saturating_sub(oldest) + 999) / 1_000) }
+    let entry = Guess { source: source.clone(), token, at_ms: now_ms }
+    if known {
+        if s.known.len() >= MAX_KNOWN { let _ = s.known.try_remove(0) }
+        s.known.push(move entry)
+    } else {
+        if s.wrong.len() >= MAX_GUESSES { let _ = s.wrong.try_remove(0) }
+        s.wrong.push(move entry)
+    }
+    .None
+}

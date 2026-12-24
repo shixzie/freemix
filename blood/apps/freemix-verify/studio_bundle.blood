@@ -197,8 +197,11 @@ priv fn bundle_info(plan: BundlePlan) -> str {
         ("CFBundleShortVersionString", plan.options.version.clone()),
         ("CFBundleVersion", plan.options.build.clone()),
         ("LSMinimumSystemVersion", oldest),
-        // Without this text macOS ends Studio when it asks for the microphone.
-        ("NSMicrophoneUsageDescription", "FreeMix Studio uses the microphone when you switch it on to talk to remote guests."),
+        // Without its text macOS ends the program that asks. The daemon asks in the name of the app that holds it.
+        ("NSMicrophoneUsageDescription", "FreeMix Studio uses the microphone when you switch it on to talk to remote guests, and the microphones that you add as inputs."),
+        ("NSCameraUsageDescription", "FreeMix Studio shows the cameras that you add as inputs."),
+        ("NSScreenCaptureUsageDescription", "FreeMix Studio shows the screens and windows that you add as inputs."),
+        ("NSLocalNetworkUsageDescription", "FreeMix Studio finds cameras, screens and control devices on your network, and lets phones and browsers there join the show."),
     ] { out.push("\t<key>${key}</key>\n\t<string>${value}</string>\n") }
     out.push("\t<key>NSHighResolutionCapable</key>\n\t<true/>\n</dict>\n</plist>\n")
     out

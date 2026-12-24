@@ -1,0 +1,3 @@
+if [ -d /run/systemd/system ]; then systemctl daemon-reload || :; fi
+if [ "$1" = 0 ] && [ -d /var/lib/freemix ]; then echo "freemix: shows, recordings and tokens stay in /var/lib/freemix; delete it and the user freemix yourself if you do not need them"; fi
+exit 0

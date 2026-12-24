@@ -157,6 +157,7 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
         .BrowserPagesRequest(req) => req.validate()?,
         .DrawBoardsRequest(req) => req.validate()?,
         .DrawOrderRequest(req) => req.validate()?,
+        .VmixFunctionsRequest(req) => req.validate()?,
         .StatisticsRequest(req) => req.validate()?,
         .SurfaceDeskRequest(req) => req.validate()?,
         .AdmissionRequest(req) => req.validate()?,

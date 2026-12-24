@@ -4,7 +4,7 @@ namespace freemix_cli_main
 
 /// Reads of what not everyone may see. They have the grant of the changes
 /// beside them, and still change nothing.
-priv const GUARDED_READS: [str; 2] = ["relay.nodes", "support.read"]
+priv const GUARDED_READS: [str; 3] = ["relay.nodes", "support.read", "access.status"]
 
 priv fn agent_problem(mut out: Vec<str>, path: str, what: str) { out.push("${path}: ${what}") }
 
@@ -67,7 +67,7 @@ test "agent catalogue: every example passes its own schema and planner" {
         }
         match checked {
             .Err(e) => agent_problem(mut bad, spec.path, "${e.code} ${e.message}"),
-            .Ok(plan) => if spec.write != (plan is .Change(_) | .Page(_)) && !(plan is .Console && spec.path.starts_with("keys.")) { agent_problem(mut bad, spec.path, "plan and write flag differ") },
+            .Ok(plan) => if spec.write != (plan is .Change(_) | .Page(_)) && !(plan is .Console && (spec.path.starts_with("keys.") || agent_doctor_owns(spec.path))) { agent_problem(mut bad, spec.path, "plan and write flag differ") },
         }
     }
     agent_none("examples", bad)
@@ -86,7 +86,7 @@ test "agent catalogue: the example table names only methods and fields that exis
 }
 
 test "agent catalogue: words an operator uses find the method" {
-    let rows: [(str, str); 50] = [
+    let rows: [(str, str); 57] = [
         ("who is on air", "show.get"), ("start recording", "recorders.set"), ("stop the stream", "streams.set"),
         ("go live on youtube", "streams.set"), ("fade to black", "switcher.black"), ("dissolve", "switcher.transition"),
         ("cut", "switcher.cut"), ("list cameras", "inputs.list"), ("mute microphone", "mixer.mute"),
@@ -104,6 +104,8 @@ test "agent catalogue: words an operator uses find the method" {
         ("learn midi", "surfaces.learn"), ("spreadsheet rows", "data.preview"),
         ("start iso recording", "iso.start"), ("change multiviewer layout", "multiview.set"), ("freeze delay", "delays.order"),
         ("set up stinger", "stingers.set"), ("bind keyboard key", "keys.set"), ("mouse wheel", "keys.list"),
+        ("t-bar", "mixes.tbarMove"), ("waiting guests", "guests.list"), ("paired browsers", "access.status"), ("title still", "titles.preview"),
+        ("full screen display", "outputs.setDisplay"), ("m3u playlist", "medialists.importM3u"), ("delete reel", "reels.delete"),
     ]
     let catalogue = agent_catalogue()
     let all = AgentAccess { project: "1", grants: AGENT_GRANTS.to_vec() }
@@ -132,8 +134,10 @@ priv fn act_only_reads(ask: freemix.protocol.ClientMessage) -> bool {
         .ScriptDeskRequest(r) => r.module.is_none(),
         .SurfaceDeskRequest(r) => r.action is .List { .. },
         .AdmissionRequest(r) => r.action is .List { .. },
-        .Command(_) | .HealthAlertRequest(_) | .IsoControlRequest(_) | .LiveDelayRequest(_) | .BrowserControlRequest(_) | .DrawOrderRequest(_)
-            | .PtzControlRequest(_) | .PluginRestartRequest(_) | .GuestLobby(_) | .Talkback(_) | .WebAccessRequest(_)
+        .GuestLobby(r) => r.action is .Status { .. },
+        .WebAccessRequest(r) => r.action is .Status,
+        .Command(_) | .HealthAlertRequest(_) | .IsoControlRequest(_) | .LiveDelayRequest(_) | .BrowserControlRequest(_) | .DrawOrderRequest(_) | .VmixFunctionsRequest(_)
+            | .PtzControlRequest(_) | .PluginRestartRequest(_) | .Talkback(_)
             | .Handshake(_) | .HeartbeatAcknowledgement(_) | .InputThumbnailSubscription(_) => false,
         _ => true,
     }
@@ -155,6 +159,7 @@ test "agent catalogue: no read plans a request that changes anything" {
 test "agent catalogue: every read runs against a show and leaves it as it was" {
     let bad: Vec<str> = []
     let ran: u64 = 0
+    let refused: Vec<str> = []
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
         let before = agt_ok(agt_call("show.get")?)?.encode()
         let moves = DtDaemon.ptz().requests.len()
@@ -163,7 +168,8 @@ test "agent catalogue: every read runs against a show and leaves it as it was" {
             // Refusals count too: an argument of the example may name nothing here.
             let args: Vec<str> = ["agent", "call", spec.path.clone(), "-", "--control", AGT_LOCAL, "--timeout-ms", "250"]
             if spec.grant != "inspect" { args.append_cloned(["--project", "1", "--grant", spec.grant.clone()]) }
-            let _ = agt_run(args, agent_example(spec).encode())?
+            let out = agt_run(args, agent_example(spec).encode())?
+            if out.exit_code == 0u8 { let _ = agt_ok(out)? } else { refused.push(spec.path.clone()) }
             ran += 1
             if !DtDaemon.commands().is_empty() || DtDaemon.revision() != 5 || !DtDaemon.feed_orders().is_empty() || !DtDaemon.iso_requests().is_empty()
                 || !DtDaemon.restarts().is_empty() || DtDaemon.ptz().requests.len() != moves { agent_problem(mut bad, spec.path, "changed something") }
@@ -172,4 +178,49 @@ test "agent catalogue: every read runs against a show and leaves it as it was" {
     }
     assert ran >= 80
     agent_none("reads that ran", bad)
+    // The daemon of these tests knows few desks. The fixtures of each family cover the rest,
+    // and tools/e2e/mcp_conformance.sh asks a real one.
+    std.r#test.assert_eq("answered ${ran - refused.len()} of ${ran}", ran - refused.len() >= 28, true)
+}
+
+test "agent catalogue: every method says what it answers, and its example fits its own schema" {
+    let bad: Vec<str> = []
+    for spec in agent_catalogue() {
+        let own = agent_answer_fields(spec.path)
+        if own.is_empty() && !spec.write { agent_problem(mut bad, spec.path, "does not say what it answers") }
+        let r = AgentShape { text: "{${agent_returns(spec)}}", at: 0 }
+        let _ = shape_type(mut r, "")
+        if r.at != r.text.len() { agent_problem(mut bad, spec.path, "cannot be read after ${r.text[0..r.at]}") }
+        let (schema, example) = agent_answer_schema(spec)
+        let why = agt_misfit(schema, example, "example")
+        if !why.is_empty() { agent_problem(mut bad, spec.path, why) }
+        if schema.encode().len() > 16_384 { agent_problem(mut bad, spec.path, "schema of ${schema.encode().len()} bytes") }
+    }
+    agent_none("answers", bad)
+    // The check itself finds what is wrong.
+    let r = AgentShape { text: "{a:digits, b?:[int?], c:{d:flag}?}", at: 0 }
+    let schema = shape_type(mut r, "").0
+    for good in [r#"{"a":"12","c":null}"#, r#"{"a":"0","b":[1,null],"c":{"d":true}}"#] { assert agt_misfit(schema, asw_json(good)?, "x") == "" }
+    for wrong in [r#"{"a":12,"c":null}"#, r#"{"a":"1x","c":null}"#, r#"{"a":"1"}"#, r#"{"a":"1","b":["1"],"c":null}"#, r#"{"a":"1","c":{"d":1}}"#, r#"{"a":"1","c":null,"e":1}"#] {
+        assert agt_misfit(schema, asw_json(wrong)?, "x") != ""
+    }
+}
+
+test "agent catalogue: an exact path gives the schema of the answer, a search does not" {
+    let access = AgentAccess { project: "", grants: [] }
+    let one = agent_search(agent_catalogue(), access, asw_json(r#"{"query":"show.get"}"#)?)?.get("items")?
+    assert one.len() == 1 && one.at(0)?.get("outputSchema")?.get("properties")?.get("program")?.get("pattern")?.as_str() == .Some("^-?[0-9]+$")
+    assert agent_text(one.at(0)?.get("answerExample")?, "method")? == "show.get"
+    let many = agent_search(agent_catalogue(), access, asw_json(r#"{"query":"list cameras"}"#)?)?.get("items")?
+    for i in 0..many.len() { assert many.at(i)?.get_view("outputSchema").is_none() && agent_text(many.at(i)?, "returns")? != "" }
+}
+
+test "agent catalogue: the check of an installation answers by its schema, which names no show" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let value = agt_ok(agt_run(["agent", "call", "installation.check"], "", "")?)?
+        let spec = agent_spec("installation.check", "", .Viewer, "", false)
+        std.r#test.assert_eq("its answer", agt_misfit(agent_answer_schema(spec).0, value, "answer"), "")
+        assert value.get_view("project").is_none()
+        assert !agt_misfit(agent_answer_schema(agent_spec("show.get", "", .Viewer, "", false)).0, value, "answer").is_empty()
+    }
 }

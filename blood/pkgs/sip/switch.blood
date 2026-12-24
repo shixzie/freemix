@@ -9,6 +9,8 @@ pub struct SipSetup {
     pub agent: SipConfig
     /// A caller who should be sending and does not for this long is gone.
     pub silence_ms: u64 = 30_000
+    /// The same while they hold us, when they may be silent.
+    pub held_ms: u64 = 600_000
 }
 
 pub enum SipArrival {
@@ -45,7 +47,7 @@ pub struct SipStatus {
     /// Those after the number that was asked for, and the last number there is.
     pub events: Vec<SipLogRow> = []
     pub last: u64 = 0
-    /// Datagrams from addresses that are not allowed, and those that were not SIP.
+    /// Messages from addresses that are not allowed or that ask too much, and those that were not SIP.
     pub refused: u64 = 0
     pub malformed: u64 = 0
     pub remembered: u64 = 0
@@ -75,6 +77,7 @@ priv struct SipLeg {
 pub struct SipSwitch {
     priv agent: SipAgent
     priv silence_ms: u64
+    priv held_ms: u64
     priv seed: Vec<u8>
     priv legs: Vec<SipLeg> = []
     priv log: Vec<SipLogRow> = []
@@ -84,7 +87,8 @@ pub struct SipSwitch {
 
 pub fn SipSwitch.new(move setup: SipSetup, seed: [u8]) -> SipSwitch {
     let silence_ms = setup.silence_ms
-    SipSwitch { agent: SipAgent.new(move setup.agent, seed), silence_ms, seed: seed.to_vec() }
+    let held_ms = setup.held_ms
+    SipSwitch { agent: SipAgent.new(move setup.agent, seed), silence_ms, held_ms, seed: seed.to_vec() }
 }
 
 priv fn note(mut s: SipSwitch, now_ms: u64, event: SipEvent) {
@@ -118,13 +122,16 @@ priv fn settle(mut s: SipSwitch, now_ms: u64) {
             .Some(i) => {
                 s.legs[i].held = c.our_hold
                 s.legs[i].quiet = c.their_hold
-                if s.legs[i].line.media() != media { s.legs[i].line.change(media, now_ms) }
+                let before = s.legs[i].line.media()
+                if before != media { s.legs[i].line.change(media, now_ms) }
+                if before.keys != media.keys && s.agent.keys(c.id) is .Some((ours, theirs)) { s.legs[i].line.lock(ours, theirs) }
             }
             .None => {
                 let raw = s.seed.clone()
                 for k in 0..8 { raw.push((c.id >> (8 * k) & 255).to_u8()) }
                 let random = std.crypto.sha256(raw.view_of())
                 let line = SipLine.new(media, s.agent.source(c.id) ?? media.at, random[..], now_ms)
+                if s.agent.keys(c.id) is .Some((ours, theirs)) { line.lock(ours, theirs) }
                 s.legs.push(SipLeg { id: c.id, place: c.place, held: c.our_hold, quiet: c.their_hold, line: move line })
             }
         }
@@ -150,6 +157,8 @@ pub fn SipSwitch.receive(mut s: SipSwitch, now_ms: u64, arrival: SipArrival) {
 pub fn SipSwitch.tick(mut s: SipSwitch, now_ms: u64) {
     for i in 0..s.legs.len() {
         if !s.legs[i].quiet && s.legs[i].line.silent_ms(now_ms) > s.silence_ms { s.agent.lose(now_ms, s.legs[i].id) }
+        // Our own hold has no limit: the operator wanted it, and OPTIONS tells whether they are there.
+        else if s.legs[i].quiet && !s.legs[i].held && s.legs[i].line.quiet_ms(now_ms) > s.held_ms { s.agent.lose(now_ms, s.legs[i].id) }
         for d in s.legs[i].line.sends(now_ms) { s.outs.push(.Sound { place: s.legs[i].place, rtcp: d.rtcp, to: d.to, bytes: d.bytes.clone() }) }
     }
     s.agent.tick(now_ms)
@@ -212,7 +221,7 @@ pub fn SipSwitch.hush(mut s: SipSwitch, id: u64) { if leg_of(s, id) is .Some(i) 
 
 pub fn SipSwitch.status(s: SipSwitch, after: u64) -> SipStatus {
     let (_, remembered) = s.agent.sizes()
-    let out = SipStatus { on: true, registration: s.agent.registration(), last: s.last, refused: s.agent.refused, malformed: s.agent.malformed, remembered }
+    let out = SipStatus { on: true, registration: s.agent.registration(), last: s.last, refused: s.agent.refused + s.agent.limited, malformed: s.agent.malformed, remembered }
     for call in s.agent.calls() {
         let sound: Option<SipLineStats> = match leg_of(s, call.id) { .Some(i) => .Some(s.legs[i].line.stats()), .None => .None }
         out.calls.push(SipCallReport { dialled: s.agent.dialled(call.id), call: call.clone(), sound })

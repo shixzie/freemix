@@ -1,0 +1,24 @@
+namespace freemix.live_sink
+
+test "hostile: option files with stream keys that a killed run left are removed, and nothing else is" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("leftovers")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let old = std.sys.FileTime.At { value: std.time.Timestamp { ns: 1_000_000_000_000 } }
+        let left = write_private(dir, "rtmp_playpath=secret-key\n")?
+        std.sys.Fs.set_times(left, old, old)?
+        let fresh = write_private(dir, "rtmp_playpath=another\n")?
+        let keep = ["freemix-sink-1-2.opt.txt", "freemix-sink-a-2.opt", "freemix-sink-1.opt", "my-freemix-sink-1-2.opt", "freemix-sink-1-2-3.opt"]
+        for name in keep {
+            let path = "${dir}/${name}"
+            std.sys.Fs.write_durable(path, std.bytes.of_str("x").view_of(), .Ordered)?
+            std.sys.Fs.set_times(path, old, old)?
+        }
+        // A link of that name: neither it nor what it points at.
+        std.sys.Fs.symlink("${dir}/${keep[0]}", "${dir}/freemix-sink-7-7.opt")?
+        sweep_private(dir)
+        assert (try std.sys.Fs.lstat(left)).is_err() && std.sys.Fs.exists(fresh)?
+        assert std.sys.Fs.list(dir)?.len() == keep.len() + 2
+    }
+}

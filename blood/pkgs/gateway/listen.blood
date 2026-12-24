@@ -49,7 +49,7 @@ priv fn listen_page(ctx: Context, token: str) -> http.Response needs { http.App 
     shell(ctx, out)
 }
 
-priv fn guide_listen_texts(mut o: Vec<WebGuide>) {
+priv fn guide_listen_texts(mut o: Vec<freemix.catalog.PageGuide>) {
     web_guide(mut o, "page./listen", "Opens the intercom channels that you may listen to.", "Abre los canales de intercomunicación que puedes escuchar.")
     web_guide(mut o, "listen.channel", "The intercom channel that this page plays.", "El canal de intercomunicación que suena en esta página.")
     web_guide(mut o, "listen.start", "Starts or stops the sound of the chosen channel on this device.", "Inicia o detiene el sonido del canal elegido en este dispositivo.")
@@ -62,9 +62,10 @@ priv const LISTEN_STYLE: str = "#listen meter{width:100%;height:1.5rem}#listen #
 priv const LISTEN_SCRIPT: str = r##"(()=>{'use strict';
 const es=document.documentElement.lang==='es',W=JSON.parse((document.getElementById('page-words')||{}).textContent||'{}'),t=(en,sp)=>W[en+'|'+sp]||(es?sp:en),$=id=>document.getElementById(id);
 const root=$('listen'),pick=$('channel'),start=$('start'),volume=$('volume'),level=$('level'),note=$('say');
-// Seconds. LEAD grows when the line is late, and the sound never lags more than FAR.
-const RATE=48000,PACKET=960,HEAD=16,EVERY=.04,MOST=.2,FAR=.3,SILENCE=2500;
-let ctx=null,gain=null,run=0,after=0,next=0,lead=.08,frame=-1,late=0,heard=0,kept='';
+// Seconds. LEAD grows when the line is late, and the sound never lags more than FAR. What is in hand and was not
+// needed for LOOK seconds, beyond SPARE, is given back: a packet that nobody can hear is left out.
+const RATE=48000,PACKET=960,HEAD=16,EVERY=.04,MOST=.2,FAR=.3,SPARE=.03,LOOK=2,HUSH=.003,SILENCE=2500;
+let ctx=null,gain=null,run=0,after=0,next=0,lead=.08,least=1,since=0,extra=0,frame=-1,late=0,heard=0,kept='';
 const text=(n,s)=>{if(n.textContent!==s)n.textContent=s;};
 function say(state,s){root.dataset.link=state;text(note,s);if(state!=='live')level.value=-60;}
 const get=q=>fetch('/listen/sound'+q,{cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(SILENCE)});
@@ -78,11 +79,12 @@ const wait=s=>new Promise(done=>{
 function play(view,at){
   const first=Number(view.getBigUint64(at+8,true)),now=ctx.currentTime;
   // Behind: start again with more in hand. Too far ahead: this packet is left out.
-  if(next<now+.005){if(next)lead=Math.min(MOST,lead+.02);next=now+lead;}
+  if(next<now+.005){if(next)lead=Math.min(MOST,lead+.02);next=now+lead;least=1;since=now;extra=0;}
   else if(next>now+FAR){late++;root.dataset.late=late;return;}
   const b=ctx.createBuffer(1,PACKET,RATE),d=b.getChannelData(0);
   let peak=0;
   for(let i=0;i<PACKET;i++){const v=view.getInt16(at+HEAD+2*i,true)/32768;d[i]=v;if(Math.abs(v)>peak)peak=Math.abs(v);}
+  if(extra>0&&peak<HUSH){extra--;frame=first;root.dataset.trimmed=Number(root.dataset.trimmed||0)+1;return;}
   const n=ctx.createBufferSource();n.buffer=b;n.connect(gain);n.start(next);
   if(frame>=0&&first!==frame+PACKET)root.dataset.gaps=Number(root.dataset.gaps||0)+1;
   frame=first;next+=PACKET/RATE;
@@ -99,7 +101,10 @@ async function follow(mine){
       if(channel!==pick.value)continue;
       if(got){
         const view=new DataView(got);
-        for(let at=0;at+HEAD+2*PACKET<=got.byteLength;at+=HEAD+2*PACKET){after=Number(view.getBigUint64(at,true));play(view,at);}
+        const size=HEAD+2*PACKET,count=Math.floor(got.byteLength/size),now=ctx.currentTime;
+        if(next>now){least=Math.min(least,next-now);if(now-since>LOOK){extra=Math.floor((least-SPARE)/(PACKET/RATE));least=1;since=now;}}
+        // At the start only the newest is wanted: the older ones would be a delay for good.
+        for(let at=next?0:Math.max(0,count-1)*size;at<count*size;at+=size){after=Number(view.getBigUint64(at,true));play(view,at);}
       }
       if(r.status===200||r.status===204){
         const newest=Number(r.headers.get('X-FreeMix-Serial'));
@@ -119,7 +124,7 @@ async function follow(mine){
     await wait(pause);
   }
 }
-function fresh(){after=0;next=0;frame=-1;heard=0;}
+function fresh(){after=0;next=0;least=1;since=0;extra=0;frame=-1;heard=0;}
 function stop(){
   run++;fresh();if(ctx){ctx.close();ctx=null;}
   start.setAttribute('aria-pressed','false');text(start,t('Listen','Escuchar'));say('off','');

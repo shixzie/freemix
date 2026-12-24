@@ -146,13 +146,25 @@ priv struct PeerSocket {
 
 priv fn peer_deadline(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_add(ms * 1_000_000) }
 
+/// Whether an answer for the peer's name may be dialled. A public peer has only
+/// public addresses. A private one never leads to link-local addresses, where
+/// clouds keep their metadata, nor to multicast or `0.0.0.0`; and it leads to
+/// this machine only if the grant itself says `localhost` or a loopback
+/// address, so no name server can turn it to the daemon's own ports.
+priv fn peer_may_dial(peer: ProviderPeer, address: str) -> bool {
+    let inside = http.is_private(address)
+    if !peer.private { return !inside && peer.tls }
+    if !inside { return peer.tls }
+    let .Some(.V4 { addr }) = http.parse_ip(address) else { return false }
+    let first = addr >> 24
+    if first == 0 || first >= 224 || addr >> 16 == 0xa9fe { return false }
+    first != 127 || std.text.ascii_lower_str(peer.host) == "localhost" || peer.host == address
+}
+
 priv fn peer_dial(peer: ProviderPeer) -> PeerSocket needs { std.sys.Net, std.sys.Clock, http.HostLookup } fails { ProviderFault } {
     let addresses = http.HostLookup.resolve(peer.host) catch { _ => fail ProviderFault.Unreachable }
-    for address in addresses {
-        // One private answer spoils the name, or a server could pick a target inside.
-        let inside = http.is_private(address)
-        if (inside && !peer.private) || (!inside && !peer.tls) { fail ProviderFault.Denied }
-    }
+    // One wrong answer spoils the name, or a server could pick a target inside.
+    if addresses.any({ address => !peer_may_dial(peer, address) }) { fail ProviderFault.Denied }
     let last = ProviderFault.Unreachable
     for address in addresses {
         let .Some(.V4 { addr }) = http.parse_ip(address) else { continue }

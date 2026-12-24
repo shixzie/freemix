@@ -16,6 +16,9 @@ priv struct TkWorld {
     drop_signal: u64 = 0
     noise: u64 = 88_172_645_463_325_252
     tcp: bool = false
+    tls: bool = false
+    /// Sound as it was on the wire, the last of it.
+    raw: Vec<Vec<u8>> = []
     /// Signalling datagrams, as text, in the order they were sent.
     said: Vec<str> = []
     heard: Vec<Vec<f32>>
@@ -52,9 +55,11 @@ priv fn tk_post(mut w: TkWorld, side: u64, out: SipOut) {
         .Signal { flow, bytes } => {
             w.said.push(std.text.from_utf8_lossy(bytes.view_of()))
             if flow.at != tk_at(other) || tk_chance(mut w, 100) < w.drop_signal { return }
-            w.air.push(TkFlight { due_ms: due, side: other, arrival: .Signal { flow: SipFlow { tcp: flow.tcp, at: tk_at(side) }, bytes: bytes.clone() } })
+            w.air.push(TkFlight { due_ms: due, side: other, arrival: .Signal { flow: SipFlow { tcp: flow.tcp, at: tk_at(side), tls: flow.tls }, bytes: bytes.clone() } })
         }
         .Sound { place, rtcp, to, bytes } => {
+            if w.raw.len() >= 50 { w.raw.drop_front(1) }
+            if !rtcp { w.raw.push(bytes.clone()) }
             if tk_chance(mut w, 100) < w.drop_sound || to.port() < TK_MEDIA { return }
             let slot = (to.port() - TK_MEDIA).to_u64()
             let from = tk_at(side).with_port(TK_MEDIA + place.to_u16() * 2 + if rtcp { 1u16 } else { 0u16 })
@@ -117,7 +122,7 @@ priv fn tk_do(mut w: TkWorld, side: u64, command: SipCommand) -> u64 needs { std
 
 /// Side 1 calls side 0, which answers after 200 ms.
 priv fn tk_call(mut w: TkWorld) -> (u64, u64) needs { std.test.Asserts } {
-    let there = tk_do(mut w, 1, .Dial { target: "sip:studio@10.0.0.1${if w.tcp { ";transport=tcp" } else { "" }}" })
+    let there = tk_do(mut w, 1, .Dial { target: "sip:studio@10.0.0.1${if w.tls { ":5060;transport=tls" } else if w.tcp { ";transport=tcp" } else { "" }}" })
     tk_run(mut w, 200)
     let calls = w.sides[0].status(0).calls
     assert calls.len() == 1 && calls[0].call.state == .Ringing && calls[0].call.incoming

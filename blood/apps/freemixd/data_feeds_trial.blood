@@ -1,0 +1,14 @@
+namespace freemixd_main
+
+/// Tries the payload of a data feed in a child: see `Vetting`.
+priv layer FeedTrial: freemix.data.ProviderTrial needs { Vetting } {
+    fn refuse(payload: [u8]) -> Option<freemix.data.ProviderFault> {
+        match Vetting.check(.Feed, payload) {
+            .None => .None
+            .Some(.Crashed) => .Some(.TrialFailed)
+            .Some(.TooSlow) => .Some(.TrialSlow)
+            .Some(.Busy) => .Some(.TrialBusy)
+            .Some(.NoChecker) => .Some(.TrialMissing)
+        }
+    }
+}

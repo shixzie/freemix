@@ -1,0 +1,91 @@
+namespace freemix_desktop
+
+priv fn wide_bytes(sound: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in sound { out.push_u32_le(v.to_bits()) }
+    move out
+}
+
+test "device sound: frames cut anywhere by the pipe keep every channel in its place" {
+    let sound: Vec<f32> = []
+    for i in 0..200 { for c in 0..16 { sound.push((i * 16 + c).to_f32()) } }
+    let bytes = wide_bytes(sound)
+    let p = Player { channels: 16 }
+    let fit = Fitter {}
+    let at = 0u64
+    let step = 1u64
+    while at < bytes.len() {
+        let end = std.num.min<u64>(bytes.len(), at + step)
+        p.add(bytes[at..end], mut fit)
+        at = end
+        step = step * 7 % 997
+    }
+    assert p.frames() == 200 && p.rest.is_empty()
+    let blocks = p.take(200, 200, false)
+    for c in 0..16 { for i in 0..200 { assert std.f32.from_bits(std.bytes.load_u32_le(blocks[c], i * 4)) == (i * 16 + c).to_f32() } }
+    assert p.silent == 0
+}
+
+test "device sound: a late block is one gap of silence, and broken values are silence" {
+    let p = Player { channels: 1 }
+    let fit = Fitter {}
+    p.add(wide_bytes([0.5, 0.5]), mut fit)
+    // Not enough to begin with.
+    assert p.take(2, 4, false)[0] == Vec.filled(8, 0u8) && p.silent == 0 && p.frames() == 2
+    let more: Vec<u8> = []
+    for word in [0x7fc0_0000u32, 0x7f80_0000, 0x3f00_0000] { more.push_u32_le(word) }
+    p.add(more, mut fit)
+    assert p.take(4, 4, false)[0] == wide_bytes([0.5, 0.5, 0.0, 0.0])
+    assert p.take(4, 4, false)[0] == wide_bytes([0.5, 0.0, 0.0, 0.0]) && p.silent == 3
+    p.add(wide_bytes([0.25, 0.25]), mut fit)
+    assert p.take(4, 4, false)[0] == Vec.filled(16, 0u8)
+    // The end needs no lead: what is left is played.
+    assert p.take(4, 4, true)[0] == wide_bytes([0.25, 0.25, 0.0, 0.0]) && p.frames() == 0
+}
+
+priv fn wide_chunk(v: f32) -> freemix.devices.PipewireChunk { freemix.devices.PipewireChunk { bytes: wide_bytes([v, v]), stride: 4 } }
+
+test "device sound: the ports of a cycle are woven without mixing, and a port without a link is silent" {
+    let blocks: Vec<Vec<freemix.devices.PipewireChunk>> = [[wide_chunk(0.5)], [], [wide_chunk(0.25), wide_chunk(0.125)]]
+    assert weave(blocks, 3) == [0.5f32, 0.0, 0.375, 0.5, 0.0, 0.375, 0.0, 0.0, 0.0].to_vec()
+    // More than the cycle holds is not taken.
+    assert weave(blocks, 1).len() == 3
+}
+
+test "device sound: a missed cycle leaves its length, a new timeline does not" {
+    assert lost_frames(.None, 5000, 48_000) == 0
+    assert lost_frames(.Some(5000), 5000, 48_000) == 0
+    assert lost_frames(.Some(5000), 5480, 48_000) == 480
+    assert lost_frames(.Some(5000), 100, 48_000) == 0
+    assert lost_frames(.Some(5000), 5_000_000, 48_000) == 0
+}
+
+test "device sound: a graph at another rate changes the count and not the tone or the channels" {
+    for rate in [44_100u64, 96_000] {
+        let .Some(f) = fitter(48_000, rate, 2) else { assert false; return }
+        let out: Vec<f32> = []
+        for b in 0..100 {
+            let block: Vec<f32> = []
+            for i in 0..480 {
+                block.push((std.f64.sin(6.283185307179586 * 1000.0 * (b * 480 + i).to_f64() / 48_000.0) * 0.5).to_f32())
+                block.push(0.25)
+            }
+            for v in f.fit(block) { out.push(v) }
+        }
+        let frames = out.len() / 2
+        assert frames <= rate && frames + 200 > rate
+        // The power of the tone at 1 kHz over whole periods, and nothing of it in the other channel.
+        let (re, im) = (0.0f64, 0.0f64)
+        let from = rate / 10
+        let count = rate / 2
+        for i in from..from + count {
+            let angle = 6.283185307179586 * 1000.0 * i.to_f64() / rate.to_f64()
+            re += out[i * 2].to_f64() * std.f64.cos(angle)
+            im += out[i * 2].to_f64() * std.f64.sin(angle)
+            let other = out[i * 2 + 1].to_f64() - 0.25
+            assert other < 0.001 && other > -0.001
+        }
+        let level = std.f64.sqrt(re * re + im * im) * 2.0 / count.to_f64()
+        assert level > 0.495 && level < 0.505
+    }
+}

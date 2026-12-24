@@ -210,10 +210,13 @@ priv fn form_pin(body: str) -> Option<str> {
     if digits(pin) { .Some(pin) } else { .None }
 }
 
-/// The content type of a file the encoders publish: `index.m3u8`, `seg-<6..10 digits>.ts` or
-/// `segment-<5..10 digits>.ts`. Every other name is refused.
+/// The content type of a file the encoders publish: `index.m3u8`, `seg-<6..10 digits>.ts`,
+/// `segment-<5..10 digits>.ts`, and `init-000012.mp4`, `seg-000012.m4s` and `part-000012-003.m4s` of a
+/// low-latency stream. Every other name is refused.
 priv fn media_type(leaf: str) -> Option<str> {
     if leaf == "index.m3u8" { return .Some("application/vnd.apple.mpegurl") }
+    if is_part(leaf) || (leaf.starts_with("seg-") && leaf.ends_with(".m4s") && leaf.len() >= 14 && leaf.len() <= 18 && digits(leaf[4..leaf.len() - 4])) { return .Some("video/iso.segment") }
+    if leaf.starts_with("init-") && leaf.ends_with(".mp4") && leaf.len() >= 15 && leaf.len() <= 19 && digits(leaf[5..leaf.len() - 4]) { return .Some("video/mp4") }
     if !std.text.ends_with(leaf, ".ts") { return .None }
     let (from, least): (u64, u64) = if std.text.starts_with(leaf, "seg-") { (4, 6) } else if std.text.starts_with(leaf, "segment-") { (8, 5) } else { return .None }
     let to = leaf.len() - 3
@@ -221,7 +224,13 @@ priv fn media_type(leaf: str) -> Option<str> {
     .Some("video/mp2t")
 }
 
-/// Only the private viewer encoder writes fragmented MP4. The public HLS
+priv fn is_part(leaf: str) -> bool {
+    if !leaf.starts_with("part-") || !leaf.ends_with(".m4s") || leaf.len() < 19 || leaf.len() > 26 { return false }
+    let dash = std.text.find_from(leaf, "-", 5) ?? return false
+    dash >= 11 && dash <= 15 && leaf.len() - 4 >= dash + 4 && digits(leaf[5..dash]) && digits(leaf[dash + 1..leaf.len() - 4])
+}
+
+/// The private viewer encoder has one first file, without a number. The public HLS
 /// listener never serves an arbitrary MP4 dropped into an output directory.
 priv fn viewer_media_type(leaf: str) -> Option<str> {
     if leaf == "init.mp4" { return .Some("video/mp4") }

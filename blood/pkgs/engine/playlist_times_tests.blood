@@ -240,6 +240,37 @@ test "timed starts: a late join counts through movies by their own lengths and f
     // The item still ends with its movie, not with the clock.
     assert late.playlist.due_frame().is_none()
     late.playlist.validate()?
+    // The item after the joined one keeps to the schedule as well, the one after that has had time to be opened ahead.
+    let next = late.clone()
+    for m in mut next.media { m.provider_clock = false }
+    let said: Vec<(u64, bool)> = []
+    for i in 1i64..=260 {
+        ts_tick(mut next, ten + 20_000 + i * 40)
+        let (entry, _) = ts_air(next)
+        if said.is_empty() || said[said.len() - 1].0 != entry {
+            said.push((entry, joined_late(next, if entry % 2 == 1 { input5() } else { input6() })))
+        }
+    }
+    assert said.len() >= 3 && said[0] == (7, true) && said[1] == (8, true) && said[2] == (9, false)
+    // Ten frames before its end the reader takes seven frames too long: the next item is joined by those seven.
+    for (gone, held, want) in [(74u64, 17u64, 7u64), (74, 12, 0), (50, 120, 0)] {
+        let slow = show.clone()
+        ts_tick(mut slow, ten + gone.to_i64() * 40)
+        assert "${ts_air(slow).0} ${ts_air(slow).1}" == "1 ${gone}"
+        let first: u64 = match slow.playlist.state { .Playing { take, .. } => take, _ => 0 }
+        slow.current_frame += held
+        let events: Vec<EngineEvent> = []
+        assert apply_playlist_control(mut slow, .MediaEnded { take: first }, slow.current_frame, mut events) is .Ok(())
+        assert ts_air(slow) == (2, want) && joined_late(slow, input6())
+        // 7 frames at 25 a second are 0.28 s, which is source frame 6 at 24.
+        assert pn_slot(slow, input6()).playback.position().value == (if want > 0 { 6u64 } else { 0u64 })
+        slow.playlist.validate()?
+    }
+    // An operator who goes on by hand sees the next one from its first picture.
+    let by_hand = late.clone()
+    let events: Vec<EngineEvent> = []
+    assert apply_playlist_control(mut by_hand, .Next, by_hand.current_frame, mut events) is .Ok(())
+    assert ts_air(by_hand).0 == 8 && !joined_late(by_hand, input6())
     // Without the lengths only the first item can be joined.
     let unknown = show.clone()
     for m in mut unknown.media { m.playback.complete = false }

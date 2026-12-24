@@ -24,9 +24,10 @@ class Show(Daemon):
     def make_title(self): pass
 
     def script_once(self, *words, key="admin", fails=False):
-        """One freemix-cli process. A failure gives its exit code and message."""
+        """One freemix-cli process. A failure gives its exit code and message. With `fails` None: True, or why not."""
         done = subprocess.run([os.path.join(BIN, "freemix-cli"), "remote", "127.0.0.1:%d" % self.control, *words], stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=30, env=self.env(FREEMIX_CONTROL_TOKEN=self.keys[key]))
+        if fails is None: return done.returncode == 0 or done.stderr.strip()
         expect((done.returncode != 0) == fails, "%s: exit %d: %s %s" % (" ".join(words), done.returncode, done.stdout[-500:], done.stderr[-500:]))
         return done.stderr if fails else done.stdout
 
@@ -477,10 +478,15 @@ def main():
     passed("a project with text scripts only is the same to the byte after a restart, but for the frame it was seen at (%d bytes)" % len(second))
 
 
-try: main()
-except Failed as why:
-    print("FAIL " + str(why)[:1800], file=sys.stderr)
-    for path in glob.glob(WORK + "/*.err"): print(path, open(path, errors="replace").read()[-1200:], file=sys.stderr)
-    sys.exit(1)
-finally:
-    subprocess.run(["pkill", "-KILL", "-f", "freemixd serve " + WORK], check=False)
+def judge(run):
+    """Runs a script's checks; the first that fails ends it with the daemon's last words."""
+    try: run()
+    except Failed as why:
+        print("FAIL " + str(why)[:1800], file=sys.stderr)
+        for path in glob.glob(WORK + "/*.err"): print(path, open(path, errors="replace").read()[-1200:], file=sys.stderr)
+        sys.exit(1)
+    finally:
+        subprocess.run(["pkill", "-KILL", "-f", "freemixd serve " + WORK], check=False)
+
+
+if __name__ == "__main__": judge(main)

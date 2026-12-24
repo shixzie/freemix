@@ -239,7 +239,8 @@ priv fn feed_link_read(mut s: FeedLink, message: freemix.protocol.FeedDeskMessag
             s.changed = true
             feed_link_again(mut s, now_ms.saturating_add(PLUGIN_LINK_REST_MS))
         }
-        .Taken { .. } => feed_link_again(mut s, now_ms.saturating_add(FEED_LINK_POLL_MS)),
+        // This page asks for no additions.
+        .Taken { .. } | .Grants { .. } | .Test { .. } | .Kept { .. } => feed_link_again(mut s, now_ms.saturating_add(FEED_LINK_POLL_MS)),
     }
 }
 

@@ -1,0 +1,161 @@
+namespace freemix.gateway
+
+// What the desk pages share. Such a page is written whole by the server. Its
+// script asks for the same page again and puts only what changed in place, so
+// focus, typed text and open parts stay. `/desk/do` takes one press; what the
+// show holds is read again there, and the press is judged against that.
+
+priv const DESK_DO: str = "/desk/do"
+/// The longest message to a guest, each byte written as three.
+priv const DESK_FORM_BYTES: u64 = 8_192
+
+priv fn desk_page(path: str) -> bool { path == GUESTS }
+
+/// Answers `/desk/do`, whose session and form key were checked.
+priv fn desk_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemix.ingress.CallerContext, form: str) -> http.Response
+    needs { freemix.ingress.Editors, std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000
+    if !room.with({ mut desk => room_allows(mut desk, session.key, now) }) {
+        return room_json(429, room_no("Too many presses at once. Wait a second.", "Demasiadas pulsaciones a la vez. Espera un segundo."))
+    }
+    match field(form, "page") {
+        _ if field(form, "page") == GUESTS => room_json(200, guests_do(caller, form, now)),
+        _ => room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")),
+    }
+}
+
+/// `more` holds further attributes; `off` names a `why.` text: why it does nothing now.
+priv fn desk_button(op: str, label: str, more: str = "", off: str = "") -> str {
+    let dead = if off.is_empty() { "" } else { " aria-disabled='true' data-why='${off}'" }
+    "<button type='button' data-op='${op}' data-guide='desk.${op}'${if more.is_empty() { "" } else { " ${more}" }}${dead}>${label}</button>"
+}
+
+/// A switch that asks for the other state than the one shown.
+priv fn desk_switch(op: str, label: str, on: bool) -> str {
+    desk_button(op, label, "aria-pressed='${on}' data-on='${if on { "0" } else { "1" }}'")
+}
+
+priv fn desk_shell(ctx: Context, content: str) -> http.Response {
+    let es = ctx.es
+    let out = "<style>${DESK_STYLE}</style><p class='row'><span id='link' role='status'>${tr(es, "Connecting", "Conectando")}</span></p>"
+    out.push("<noscript><p class='note'>${tr(es, "This page needs scripts.", "Esta página necesita scripts.")}</p></noscript><p id='say' role='status'></p>")
+    out.push("<div id='desk' data-page='${ctx.path}' data-key='${ctx.csrf}'>${content}</div><script>${DESK_SCRIPT}</script>")
+    shell(ctx, out)
+}
+
+priv const DESK_STYLE: str = "#desk section{margin:.85rem 0}#desk h2,#desk h3{margin-top:0;overflow-wrap:anywhere}#desk button[aria-pressed=true]::before{content:'\\2713\\00a0'}#desk details{margin:.4rem 0}#desk select{max-width:100%}#say:empty{display:none}"
+
+/// Fixed text: the policy names it by its hash.
+priv const DESK_SCRIPT: str = r##"(()=>{'use strict';
+const es=document.documentElement.lang==='es',W=JSON.parse((document.getElementById('page-words')||{}).textContent||'{}'),t=(en,sp)=>W[en+'|'+sp]||(es?sp:en),$=id=>document.getElementById(id);
+const EVERY=1000,SILENCE=4000,words=s=>{const w=(s||'').split('|');return w[0]?t(w[0],w[1]):'';};
+// What the server answers with, here only for the table of the page's language.
+const SAID=()=>[
+t('Your role may not do this.','Tu rol no puede hacer esto.'),
+t('Too many presses at once. Wait a second.','Demasiadas pulsaciones a la vez. Espera un segundo.'),
+t('Reload this page.','Vuelve a cargar esta p\u00e1gina.'),
+t('Guests are off, or the server has no TLS.','Los invitados est\u00e1n desactivados o falta TLS.'),
+t('The lobby is closed.','La sala est\u00e1 cerrada.'),
+t('This is another lobby now. Nothing was done.','La sala es otra. No se hizo nada.'),
+t('There is no free place.','No hay lugar libre.'),
+t('Admit the guest first.','Admite antes al invitado.'),
+t('The guest\'s camera, microphone or speaker is not ready.','La c\u00e1mara, el micr\u00f3fono o el altavoz del invitado no est\u00e1 listo.'),
+t('This guest is gone.','Este invitado ya no est\u00e1.'),
+t('Write a name of plain text that is not too long.','Escribe un nombre de texto simple y no muy largo.'),
+t('Choose who gets the message.','Elige el destinatario.'),
+t('Write a message of up to 2000 bytes.','Escribe un mensaje de hasta 2000 bytes.'),
+t('Too many messages. Wait a few seconds.','Demasiados mensajes. Espera unos segundos.'),
+t('The show did not confirm this. Look before you repeat it.','La producci\u00f3n no lo confirm\u00f3. Mira antes de repetirlo.'),
+t('The show refused this.','La producci\u00f3n lo rechaz\u00f3.')];
+const root=$('desk'),wait=ms=>new Promise(r=>setTimeout(r,ms)),text=(n,s)=>{if(n.textContent!==s)n.textContent=s;},touched=new Set();
+let heard=Date.now(),gone=false,busy=false,round=0,wake=()=>{};
+const say=s=>text($('say'),s),key=n=>n.nodeType===1?n.dataset.row||'':'';
+const get=(url,init)=>fetch(url,{cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(SILENCE),...init});
+function fit(old,now){
+  if(old.nodeType!==1){if(old.nodeValue!==now.nodeValue)old.nodeValue=now.nodeValue;return;}
+  const field=old.matches('input,select'),mine=field&&(touched.has(old)||old===document.activeElement),chosen=old.value;
+  // A choice stays while what it names is there, and is never swapped for another.
+  if(mine&&(old.nodeName!=='SELECT'||old===document.activeElement))return;
+  for(const a of now.attributes)if(a.name!=='open'&&old.getAttribute(a.name)!==a.value)old.setAttribute(a.name,a.value);
+  for(const n of ['aria-disabled','title'])if(!now.hasAttribute(n))old.removeAttribute(n);
+  const kept=new Map();
+  for(const c of old.children)if(key(c))kept.set(key(c),c);
+  let at=old.firstChild;
+  for(const w of [...now.childNodes]){
+    const k=key(w),h=k?kept.get(k):at&&!key(at)&&at.nodeName===w.nodeName?at:null;
+    if(!h||h.nodeName!==w.nodeName){old.insertBefore(document.importNode(w,true),at);continue;}
+    if(h===at)at=at.nextSibling;else old.insertBefore(h,at);
+    fit(h,w);
+  }
+  while(at){const n=at.nextSibling;at.remove();at=n;}
+  if(mine)old.value=chosen;
+  else if(field&&old.value!==now.value)old.value=now.value;
+}
+function live(on){root.dataset.link=on?'live':'wait';text($('link'),on?t('Live','En directo'):t('No connection','Sin conexi\u00f3n'));}
+async function look(){
+  const r=await get(location.pathname+location.search);
+  if(!r.ok)return;
+  const page=new DOMParser().parseFromString(await r.text(),'text/html'),next=page.getElementById('desk');
+  if(!next){gone=true;location.reload();return;}
+  const f=document.activeElement;
+  // A control that was not here before brings its explanation.
+  for(const p of page.querySelectorAll('p[id][hidden]'))if(!$(p.id))document.body.append(document.importNode(p,true));
+  fit(root,next);
+  if(f&&f!==document.activeElement&&f.isConnected)f.focus({preventScroll:true});
+  for(const n of touched)if(!n.isConnected)touched.delete(n);
+  heard=Date.now();live(true);root.dataset.round=++round;
+}
+async function follow(){
+  while(!gone){
+    if(document.visibilityState==='visible'){
+      try{await look();}catch(e){}
+      if(Date.now()-heard>SILENCE)live(false);
+    }
+    await Promise.race([wait(EVERY),new Promise(r=>{wake=r;})]);
+  }
+}
+// Only a message is sent once more without an answer: its key lets it out once.
+// For the rest, whether it was done is on the page a moment later.
+async function press(b){
+  if(b.getAttribute('aria-disabled')==='true'){say(b.title);return;}
+  if(root.dataset.link==='wait'){say(t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.'));return;}
+  if(busy)return;
+  busy=true;say('');
+  const row=b.closest('[data-row]')||root,form={page:root.dataset.page,csrf:root.dataset.key,op:b.dataset.op,on:b.dataset.on||''};
+  for(let n=b;n&&n!==root.parentNode;n=n.parentNode)for(const k of ['lobby','guest'])if(n.dataset[k])form[k]=n.dataset[k];
+  const fields=[...row.querySelectorAll('input[name],select[name]')];
+  for(const f of fields)form[f.name]=f.value;
+  form.once=[...crypto.getRandomValues(new Uint8Array(16))].map(x=>x.toString(16).padStart(2,'0')).join('');
+  let a=null;
+  for(let i=b.dataset.op==='guest-say'?2:1;i>0&&!a;i--){
+    try{
+      const r=await get('/desk/do',{method:'POST',body:new URLSearchParams(form)});
+      if(r.status===401||r.status===403){gone=true;location.reload();return;}
+      a=await r.json();
+    }catch(e){}
+  }
+  busy=false;
+  if(!a)say(t('No answer. Look at the show before you repeat it.','Sin respuesta. Mira la producci\u00f3n antes de repetirlo.'));
+  else if(!a.ok)say(words(a.why));
+  else{
+    const own=b.closest('details')||b;
+    for(const f of fields)if(own.contains(f))touched.delete(f);else if(f.name==='body'&&f.value===form.body){touched.delete(f);f.value='';}
+    if(own.open){own.open=false;own.querySelector('summary').focus();}
+    say(t('Done.','Listo.'));
+  }
+  wake();
+}
+root.addEventListener('click',e=>{const b=e.target instanceof Element&&e.target.closest('[data-op]');if(b)press(b);});
+for(const kind of ['input','change'])root.addEventListener(kind,e=>touched.add(e.target));
+root.addEventListener('keydown',e=>{
+  if(e.key!=='Enter'||e.isComposing||e.repeat||!(e.target instanceof HTMLInputElement))return;
+  const b=(e.target.closest('details')||e.target.closest('[data-row]')||root).querySelector('[data-op]');
+  if(b){e.preventDefault();press(b);}
+});
+window.addEventListener('offline',()=>live(false));
+follow();
+})()"##
+
+priv fn guide_desk_texts(mut o: Vec<freemix.catalog.PageGuide>) {
+    guide_guest_texts(mut o)
+}

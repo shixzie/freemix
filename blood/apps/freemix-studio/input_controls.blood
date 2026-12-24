@@ -112,28 +112,37 @@ priv fn merge_details(view: freemix.studio_admin.OutputView, base: InputDraft, m
     (InputDraft { name, category, color }, a || b || c)
 }
 
-priv fn offline_text(reason: str) -> str {
+priv fn offline_text(reason: str) -> freemix.ui.GuideText {
     match reason {
-        "source_missing" => "source missing", "source_changed" => "source changed", "unsupported" => "unsupported format",
-        "decode_failed" => "cannot decode", "tool_unavailable" => "media tool missing", "device_unavailable" => "device unavailable",
-        "network_unavailable" => "network unavailable", _ => "source unavailable",
+        "source_missing" => freemix.ui.guide_text("source missing", "falta la fuente"),
+        "source_changed" => freemix.ui.guide_text("source changed", "la fuente ha cambiado"),
+        "unsupported" => freemix.ui.guide_text("unsupported format", "formato no admitido"),
+        "decode_failed" => freemix.ui.guide_text("cannot decode", "no se puede decodificar"),
+        "tool_unavailable" => freemix.ui.guide_text("media tool missing", "falta la herramienta multimedia"),
+        "device_unavailable" => freemix.ui.guide_text("device unavailable", "dispositivo no disponible"),
+        "network_unavailable" => freemix.ui.guide_text("network unavailable", "red no disponible"),
+        "needs_native_media" => freemix.ui.guide_text("title file not read; start the server with --native-media",
+            "archivo de rótulo sin leer; inicie el servidor con --native-media"),
+        _ => freemix.ui.guide_text("source unavailable", "fuente no disponible"),
     }
 }
 
-priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.protocol.InputStatus) -> str {
-    if !view.online { return "Unknown while offline" }
+priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.protocol.InputStatus,
+    lang: freemix.ui.GuideLanguage = .En) -> str {
+    if !view.online { return freemix.ui.guide_text("Unknown while offline", "Desconocido sin conexión").pick(lang) }
     let s = row.lifecycle
     let parts: Vec<str> = []
-    if row.input.value == view.program { parts.push("PROGRAM") }
-    if row.input.value == view.preview { parts.push("Preview") }
-    if s.closed { parts.push("Closed") }
-    else if s.offline is .Some(reason) { parts.push("OFFLINE: ${offline_text(reason)}") }
-    else if s.preparing { parts.push("Preparing") }
-    if s.paused { parts.push("Paused") }
+    if row.input.value == view.program { parts.push(freemix.ui.guide_text("PROGRAM", "PROGRAMA").pick(lang)) }
+    if row.input.value == view.preview { parts.push(freemix.ui.guide_text("Preview", "Vista previa").pick(lang)) }
+    if s.closed { parts.push(freemix.ui.guide_text("Closed", "Cerrada").pick(lang)) }
+    else if s.offline is .Some(reason) {
+        parts.push("${freemix.ui.guide_text("OFFLINE", "SIN CONEXIÓN").pick(lang)}: ${offline_text(reason).pick(lang)}")
+    } else if s.preparing { parts.push(freemix.ui.guide_text("Preparing", "Preparando").pick(lang)) }
+    if s.paused { parts.push(freemix.ui.guide_text("Paused", "En pausa").pick(lang)) }
     let freeze = freeze_state_text(input_freeze_state(view, row.input.value))
     if !freeze.is_empty() { parts.push(freeze) }
-    if view.locked_inputs.contains(row.input.value) { parts.push("Locked") }
-    if parts.is_empty() { "Ready" } else { std.text.join(parts, ", ") }
+    if view.locked_inputs.contains(row.input.value) { parts.push(freemix.ui.guide_text("Locked", "Bloqueada").pick(lang)) }
+    if parts.is_empty() { freemix.ui.guide_text("Ready", "Lista").pick(lang) } else { std.text.join(parts, ", ") }
 }
 
 priv fn roster_summary(view: freemix.studio_admin.OutputView) -> str {

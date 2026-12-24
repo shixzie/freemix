@@ -82,13 +82,15 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         .Intercom { edit } => if edit is .Key { .. } { .LiveOperation } else { .ProjectEdit },
         .OverlayDesk { edit } => if edit.is_live() { .LiveOperation } else { .ProjectEdit },
         .SetShowName { .. } | .ReplaceProject { .. } | .SetAuxBus { change: .Name { .. }, .. } => .ProjectEdit,
+        .StripGroup { change, .. } => if change is .Gain { .. } | .Mute { .. } | .Solo { .. } { .LiveOperation } else { .ProjectEdit },
         _ => .LiveOperation,
     }
 }
 
 /// Commands that name a removed input must be forgotten when it is removed.
-/// Not `SetMicAutomix`, `OverlayQueue` or `Intercom`: they name many, and
-/// `without_microphone`, `without_queued` and `without_intercom` rewrite them.
+/// Not `SetMicAutomix`, `OverlayQueue`, `Intercom` or a restored strip group:
+/// they name many, and `without_microphone`, `without_queued`,
+/// `without_intercom` and `without_grouped` rewrite them.
 pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId) -> bool {
     if scene_lifecycle_of(command) is .Some(edit) { return edit.names_input(input) }
     match command {
@@ -100,6 +102,7 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
         | .SetInputVideoDelay { input: id, .. }
         | .SetInputChannelMap { input: id, .. } => id == input,
         .SetInputLifecycle { edit } => edit.names_input(input),
+        .StripGroup { change: .Strip { input: id, .. }, .. } => id == input,
         .SetInputPlugins { edit } => edit.input == input,
         .StripDsp { edit } => edit.input == input,
         .SetInputTriggers { edit } => edit.input == input,
@@ -263,6 +266,7 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
             let old = show.aux_bus(aux)?
             .Some(.SetAuxBus { aux, change: .Name { name: old.name.clone() } })
         }
+        .StripGroup { group, change } => .Some(.StripGroup { group, change: strip_group_inverse(show, group, change)? }),
         .SetInputPlugins { edit } => .Some(.SetInputPlugins { edit: plugin_chain_inverse(show, edit)? }),
         .SetInputTriggers { edit } => .Some(.SetInputTriggers { edit: input_triggers_inverse(show.input_triggers, edit) }),
         .SetDrawBoard { board } => .Some(.SetDrawBoard { board: freemix.model.draw_board_of(show.draw_boards, board.input) }),
@@ -456,8 +460,8 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
 /// Removes every undo/redo entry naming `input` (input removal forgets it).
 pub fn forget_input_entries(mut show: ShowState, input: freemix.types.InputId) {
     show.history = ShowHistory {
-        undo: without_intercom(without_queued(without_microphone(without_input(show.history.undo, input), input), input), input),
-        redo: without_intercom(without_queued(without_microphone(without_input(show.history.redo, input), input), input), input),
+        undo: without_grouped(without_intercom(without_queued(without_microphone(without_input(show.history.undo, input), input), input), input), input),
+        redo: without_grouped(without_intercom(without_queued(without_microphone(without_input(show.history.redo, input), input), input), input), input),
     }
 }
 

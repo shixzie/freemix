@@ -1,5 +1,5 @@
 # FreeMix Studio.app: where each file goes, and from what. One tab between cells.
-# `freemix-verify studio-bundle` writes the first three; the rest is not yet built by anything.
+# `freemix-verify studio-bundle` writes the first three, and `package.py app` adds the rest.
 Contents/Info.plist	studio-bundle
 Contents/MacOS/freemix-studio	program
 Contents/MacOS/freemixd	program

@@ -1,0 +1,367 @@
+namespace freemix_cli_main
+
+// `keymap FILE import-vmix TEMPLATE.xml`: the keyboard shortcuts of a template
+// that vMix exported. Each becomes a `vmix` action, which the daemon carries
+// out as it does for a vMix client, so whatever `vmix_function` maps comes
+// over. Every shortcut has its line in the report, also one that does not.
+
+priv const VMIX_TEMPLATE_BYTES: u64 = 4_194_304
+priv const VMIX_TEMPLATE_SHORTCUTS: u64 = 2_000
+priv const VMIX_TEMPLATE_DEPTH: u64 = 16
+priv const VMIX_NO_KEY: str = "00000000-0000-0000-0000-000000000000"
+// Buttons of controllers, how a shortcut looks, and ids. None changes what a
+// key on the keyboard does.
+priv const VMIX_PASSED_OVER: [str; 18] = ["DisplayType", "DisplayValue", "ID", "ControllerHidden", "TelestratorVisible", "Description2", "MIDIChannel", "MIDINote",
+    "MIDIValue", "MIDIValueEnabled", "MIDIValueType", "JSIndex", "JSButton", "JSPressureEnabled", "StreamDeckContext", "Triggers", "Input", "Shortcut"]
+
+/// One `Shortcut` as the file has it, in words.
+@derive(Eq, Show)
+priv struct VmixShortcut {
+    key: str = ""
+    old_key: str = ""
+    more: Vec<str> = []
+    function: str = ""
+    value: str = ""
+    duration: str = ""
+    mix: str = ""
+    channel: str = ""
+    input: str = ""
+    input_key: str = ""
+    by_number: bool = false
+    selected: str = ""
+    selected_name: str = ""
+    title: str = ""
+    about: str = ""
+    off: bool = false
+    /// Filled elements that this reader does not know.
+    strange: Vec<str> = []
+}
+
+@derive(Eq, Show)
+priv struct VmixTemplate { name: str = "", shortcuts: Vec<VmixShortcut> = [] }
+
+/// What became of one key of one shortcut. `does` is empty if nothing did.
+@derive(Eq, Show)
+priv struct VmixImportRow { shortcut: u64, key: str, function: str, title: str, keys: str = "", does: str = "", why: str = "", notes: Vec<str> = [] }
+
+@derive(Eq, Show)
+priv struct VmixImport { map: freemix.automation.Keymap, name: str, shortcuts: u64, rows: Vec<VmixImportRow> = [] }
+
+// ---------------------------------------------------------------- the file
+
+/// Whether the tags are few and flat enough for `tokenize`, whose work grows
+/// with the depth. vMix writes no comments or declarations, so any is refused.
+priv fn vmix_template_flat(text: str) -> bool {
+    let depth: u64 = 0
+    let tags: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '<' { i += 1; continue }
+        i += 1
+        if i >= text.len() || text.byte(i) == '!' { return false }
+        let kind = text.byte(i)
+        tags += 1
+        if tags > VMIX_TEMPLATE_SHORTCUTS * 100 { return false }
+        let quote: u8 = 0
+        let last: u8 = 0
+        while i < text.len() {
+            let b = text.byte(i)
+            if quote != 0 { if b == quote { quote = 0 } }
+            else if b == '"' || b == '\'' { quote = b }
+            else if b == '<' { return false }
+            else if b == '>' { break }
+            last = b
+            i += 1
+        }
+        if i >= text.len() { return false }
+        if kind == '/' { depth = depth.saturating_sub(1) }
+        else if kind != '?' && last != '/' {
+            depth += 1
+            if depth > VMIX_TEMPLATE_DEPTH { return false }
+        }
+    }
+    true
+}
+
+priv fn vmix_template(source: str) -> Result<VmixTemplate, str> {
+    let text = if source.starts_with("\u{feff}") { source[3..source.len()].clone() } else { source.clone() }
+    if !vmix_template_flat(text) { return .Err("the template is damaged, or not one that vMix exported") }
+    let tokens = freemix.presentations.tokenize(text) catch { _ => return .Err("the template is damaged, or not one that vMix exported") }
+    let out = VmixTemplate {}
+    let path: Vec<str> = []
+    let now: Option<VmixShortcut> = .None
+    let said = ""
+    let known = false
+    for t in tokens {
+        match t.kind {
+            .Start | .Empty => {
+                // The second is the list of shortcuts inside a vMix preset.
+                if path.is_empty() {
+                    if known || !(t.local is "ShortcutsTemplate" | "ArrayOfShortcut") { return .Err("this is not a shortcut template of vMix") }
+                    known = true
+                }
+                said = ""
+                if t.local == "Shortcut" && now is .None { now = .Some(VmixShortcut {}) }
+                path.push(t.local.clone())
+                if t.kind == .Start { continue }
+            }
+            .Text => { said.push(t.text); continue }
+            .End => {}
+            _ => continue,
+        }
+        // The end of an element, or an empty one.
+        let name = path[path.len() - 1].clone()
+        let inside = if path.len() > 1 { path[path.len() - 2].clone() } else { "" }
+        let _ = path.try_remove(path.len() - 1)
+        if now is .Some(shortcut) {
+            let row = shortcut.clone()
+            vmix_template_element(mut row, inside, name, said)
+            if name == "Shortcut" && inside is "Shortcuts" | "ArrayOfShortcut" {
+                if out.shortcuts.len() >= VMIX_TEMPLATE_SHORTCUTS { return .Err("the template has too many shortcuts") }
+                out.shortcuts.push(row)
+                now = .None
+            } else { now = .Some(row) }
+        } else if name == "Name" && path.len() == 1 { out.name = said.trim().clone() }
+        said = ""
+    }
+    if !known { return .Err("this is not a shortcut template of vMix") }
+    .Ok(out)
+}
+
+priv fn vmix_template_element(mut s: VmixShortcut, inside: str, name: str, said: str) {
+    let word = said.trim().clone()
+    if inside == "Input" {
+        if name == "Key" { s.input_key = word } else if name == "Number" { s.input = word } else if !word.is_empty() { s.strange.push("Input/${name}") }
+        return
+    }
+    if inside == "Triggers" {
+        if !word.is_empty() { s.more.push(word) }
+        return
+    }
+    match name {
+        "ExpandedKey" => s.key = word, "Key" => s.old_key = word, "Function" => s.function = word, "Value" => s.value = said.clone(),
+        "Duration" => s.duration = word, "Mix" => s.mix = word, "ReplayChannel" => s.channel = word, "SelectedIndex" => s.selected = word,
+        "SelectedName" => s.selected_name = word, "Title" => s.title = word, "Description1" => s.about = word,
+        "GetInputByNumber" => s.by_number = word == "true", "Disabled" => s.off = word == "true",
+        _ => if !word.is_empty() && !(VMIX_PASSED_OVER.any { known => known == name }) { s.strange.push(name.clone()) }
+    }
+}
+
+// ---------------------------------------------------------------- the keys
+
+/// The name that Windows has for a key, as this keymap spells it, or why not.
+priv fn vmix_template_key(text: str) -> Result<str, str> {
+    if text.is_empty() || text == "None" { return .Err("it has no key") }
+    let before = ""
+    let key = ""
+    for part in std.text.split(text.replace("+", ","), ",") {
+        let word = part.trim().clone()
+        match word {
+            "Control" | "Ctrl" | "ControlKey" => before = "Ctrl+${before}"
+            "Alt" | "Menu" => before.push("Alt+")
+            "Shift" | "ShiftKey" => before.push("Shift+")
+            _ => {
+                if !key.is_empty() { return .Err("this program does not know the key") }
+                key = word
+            }
+        }
+    }
+    if key.is_empty() { return .Err("Ctrl, Alt or Shift alone is no key here") }
+    if key.starts_with("MIDI") { return .Err("it is on a MIDI controller; set that up as a control surface") }
+    if key.starts_with("JS") || key.starts_with("Joystick") || key.starts_with("StreamDeck") || key.starts_with("XKeys") {
+        return .Err("it is on a controller; set that up as a control surface")
+    }
+    if key.starts_with("NumPad") || key is "Add" | "Subtract" | "Multiply" | "Divide" | "Decimal" | "Separator" | "NumLock" {
+        return .Err("a keymap has no keys of the number pad")
+    }
+    let same = match key {
+        "Return" => "Enter", "Back" => "Backspace", "Prior" => "PageUp", "Next" => "PageDown", "OemMinus" => "Minus",
+        "Oemplus" | "OemPlus" => "Equals", "Oemcomma" | "OemComma" => "Comma", "OemPeriod" => "Period", "OemQuestion" | "Oem2" => "Slash",
+        "OemSemicolon" | "Oem1" => "Semicolon", "OemQuotes" | "Oem7" => "Quote", "OemOpenBrackets" | "Oem4" => "BracketLeft",
+        "OemCloseBrackets" | "Oem6" => "BracketRight", "OemPipe" | "Oem5" => "Backslash", "Oemtilde" | "OemTilde" | "Oem3" => "Backquote",
+        "D0" => "0", "D1" => "1", "D2" => "2", "D3" => "3", "D4" => "4", "D5" => "5", "D6" => "6", "D7" => "7", "D8" => "8", "D9" => "9",
+        _ => key.clone(),
+    }
+    let whole = "${before}${same}"
+    let .Some(stroke) = freemix.automation.keymap_stroke(whole) else { return .Err("a keymap has no such key") }
+    // The template says keys of the keyboard only.
+    if freemix.automation.keymap_key_is_mouse(stroke.key) { return .Err("a keymap has no such key") }
+    .Ok(freemix.automation.keymap_stroke_text(stroke))
+}
+
+// ----------------------------------------------------------- the functions
+
+/// The function with its parameters, as a `vmix` action has it, or why not.
+/// What vMix itself would not use goes into `notes`.
+priv fn vmix_template_function(s: VmixShortcut, mut notes: Vec<str>) -> Result<str, str> {
+    if s.function.is_empty() || s.function == "None" { return .Err("it has no function") }
+    let .Some(row) = freemix.api.vmix_function(s.function) else { return .Err("FreeMix does not know this function") }
+    let op = match row.support { .Mapped(op) => op, .NoEquivalent(why) => return .Err(why.reason()) }
+    let takes = std.text.split(row.parameters, ",")
+    let out: Vec<(str, str)> = []
+    let keyed = !s.input_key.is_empty() && s.input_key != VMIX_NO_KEY
+    let numbered = !s.input.is_empty() && !(s.input is "0" | "-1")
+    if !takes.contains("Input") {
+        if keyed || numbered { notes.push("vMix lists no input for this function, so ${if s.input.is_empty() { "that" } else { s.input.clone() }} is left out") }
+    } else if keyed && !numbered {
+        return .Err("its input is known only by a key of the vMix preset")
+    } else if s.input.is_empty() || s.input == "0" {
+        // These act on Preview without being told.
+        if !(op is .Cut | .Fade | .Named(_) | .Stinger(_)) { out.push(("Input", "0")) }
+    } else if s.input.starts_with("-") && s.input != "-1" {
+        return .Err("vMix does not say what input ${vmix_shown(s.input, 12)} is")
+    } else {
+        if keyed && !s.by_number { notes.push("the input is taken by its number, not by its key in the vMix preset") }
+        out.push(("Input", s.input.clone()))
+    }
+    if !s.value.is_empty() {
+        if takes.contains("Value") { out.push(("Value", s.value.clone())) } else { notes.push("vMix lists no value for this function, so ${vmix_shown(s.value, 24)} is left out") }
+    }
+    if row.category == .Title && !s.selected_name.is_empty() { out.push(("SelectedName", s.selected_name.clone())) }
+    else if !s.selected_name.is_empty() { notes.push("SelectedName is left out") }
+    if !s.selected.is_empty() && !s.selected.starts_with("-") {
+        if row.category == .Title { out.push(("SelectedIndex", s.selected.clone())) } else if s.selected != "0" { notes.push("SelectedIndex ${vmix_shown(s.selected, 12)} is left out") }
+    }
+    // Every shortcut carries vMix's default of a second, used or not.
+    if takes.contains("Duration") && op != .Cut { if !(s.duration is "" | "0") { out.push(("Duration", s.duration.clone())) } }
+    else if !(s.duration is "" | "0" | "1000") { notes.push("vMix lists no duration for this function, so ${vmix_shown(s.duration, 12)} is left out") }
+    if !(s.mix is "" | "0") {
+        if takes.contains("Mix") { out.push(("Mix", s.mix.clone())) } else { notes.push("vMix lists no mix for this function, so ${vmix_shown(s.mix, 12)} is left out") }
+    }
+    if !(s.channel is "" | "Current") {
+        if takes.contains("Channel") { out.push(("Channel", s.channel.clone())) } else { notes.push("vMix lists no replay channel for this function, so ${vmix_shown(s.channel, 12)} is left out") }
+    }
+    for name in s.strange { notes.push("${vmix_shown(name, 32)} is unknown here and left out") }
+    let text = freemix.automation.keymap_function_text(row.name, out.view_of())
+    if text.len() > freemix.automation.KEYMAP_MAX_ACTION_BYTES - 5 { return .Err("its value is too long for a key") }
+    .Ok(text)
+}
+
+/// Text of the file as one short word group for a terminal.
+priv fn vmix_shown(text: str, most: u64) -> str {
+    let out = ""
+    for c in text.chars() {
+        if out.len() >= most { out.push("..."); break }
+        out.push(if c < 32 || (c >= 127 && c < 160) || (c >= 0x200b && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff { "?" } else { std.text.from_scalar(c) })
+    }
+    out
+}
+
+// -------------------------------------------------------------- the import
+
+/// The shortcuts of one key, in the order of the template, as vMix runs them.
+priv struct VmixKey { keys: str, functions: Vec<str> = [], rows: Vec<u64> = [], name: str = "", off: bool = false, bytes: u64 = 5 }
+
+/// Keys that are taken already stay as they are, unless `replace`.
+priv fn vmix_import(old: freemix.automation.Keymap, template: VmixTemplate, on: freemix.automation.KeymapPlatform, replace: bool) -> VmixImport {
+    let out = VmixImport { map: old.clone(), name: template.name.clone(), shortcuts: template.shortcuts.len() }
+    let keys: Vec<VmixKey> = []
+    for i in 0..template.shortcuts.len() {
+        let s = template.shortcuts[i]
+        let notes: Vec<str> = []
+        let does = vmix_template_function(s, mut notes)
+        let first = if s.key is "" | "None" && !s.old_key.is_empty() { s.old_key.clone() } else { s.key.clone() }
+        let names: Vec<str> = []
+        if !(first is "" | "None") || s.more.is_empty() { names.push(first) }
+        for more in s.more { if !names.contains(more) { names.push(more.clone()) } }
+        for name in names {
+            let row = VmixImportRow { shortcut: i + 1, key: name.clone(), function: s.function.clone(), title: if s.title.is_empty() { s.about.clone() } else { s.title.clone() }, notes: notes.clone() }
+            let stroke = vmix_template_key(name)
+            match stroke { .Ok(text) => row.keys = text.clone(), .Err(why) => row.why = why.clone() }
+            match does { .Ok(function) => row.does = function.clone(), .Err(why) => row.why = if row.why.is_empty() { why.clone() } else { "${row.why}; ${why}" } }
+            if row.why.is_empty() { vmix_gather(mut keys, mut row, s.off, out.rows.len()) }
+            out.rows.push(row)
+            // Said once, not for each key.
+            notes.clear()
+        }
+    }
+    for k in keys {
+        let refusal = vmix_bind(mut out.map, k, on, replace)
+        if refusal is .Some(why) { for i in k.rows { out.rows[i].why = why.clone() } }
+    }
+    out
+}
+
+/// Adds a shortcut to its key, or says in the row why it has no place there.
+priv fn vmix_gather(mut keys: Vec<VmixKey>, mut row: VmixImportRow, off: bool, at: u64) {
+    let found: Option<u64> = .None
+    for i in 0..keys.len() { if keys[i].keys == row.keys { found = .Some(i) } }
+    let .Some(i) = found else {
+        keys.push(VmixKey { keys: row.keys.clone(), functions: [row.does.clone()], rows: [at], name: row.title.clone(), off, bytes: 5 + row.does.len() })
+        return
+    }
+    if keys[i].off != off {
+        row.why = "of the shortcuts on this key some are switched off, and the first is ${if off { "on" } else { "off" }}"
+        return
+    }
+    if keys[i].functions.len() >= freemix.automation.KEYMAP_MAX_FUNCTIONS || keys[i].bytes + 1 + row.does.len() > freemix.automation.KEYMAP_MAX_ACTION_BYTES {
+        row.why = "one key holds no more functions than that"
+        return
+    }
+    keys[i].bytes += 1 + row.does.len()
+    keys[i].functions.push(row.does.clone())
+    keys[i].rows.push(at)
+    if keys[i].name.is_empty() { keys[i].name = row.title.clone() }
+}
+
+priv fn vmix_bind(mut map: freemix.automation.Keymap, k: VmixKey, on: freemix.automation.KeymapPlatform, replace: bool) -> Option<str> {
+    let does = "vmix ${std.text.join(k.functions, ";")}"
+    let .Ok(b) = freemix.automation.keymap_binding(k.keys, does, "", "", "") else { return .Some("the key file cannot hold it") }
+    if freemix.automation.keymap_binding(k.keys, does, "", "", k.name) is .Ok(named) { b = named }
+    b.enabled = !k.off
+    let place: Option<u64> = .None
+    for i in 0..map.bindings.len() { if keymap_same(map.bindings[i], b, on) { place = .Some(i) } }
+    if place is .Some(i) {
+        let there = map.bindings[i]
+        if there.action == b.action && there.enabled == b.enabled { return .None }
+        if !replace { return .Some("the key is taken in this file: ${freemix.automation.keymap_action_text(there.action)}") }
+    } else if map.bindings.len() >= freemix.automation.KEYMAP_MAX_BINDINGS { return .Some("the file has as many keys as it can hold") }
+    // Alone first, then beside each of the others.
+    if freemix.automation.keymap_blocker(freemix.automation.keymap_issues(freemix.automation.Keymap { bindings: [b.clone()] }, on, [])) is .Some(issue) { return .Some(issue.problem.message()) }
+    for i in 0..map.bindings.len() {
+        if place == .Some(i) { continue }
+        for issue in freemix.automation.keymap_issues(freemix.automation.Keymap { bindings: [map.bindings[i].clone(), b.clone()] }, on, []) {
+            if issue.binding == 1 && !issue.problem.warns_only() { return .Some("${freemix.automation.keymap_chord_text(map.bindings[i].chord)} is in this file: ${issue.problem.message()}") }
+        }
+    }
+    if place is .Some(i) { map.bindings[i] = b } else { map.bindings.push(b) }
+    .None
+}
+
+/// A shortcut counts as imported if one of its keys is.
+priv fn vmix_import_counts(r: VmixImport) -> (u64, u64) {
+    let shortcuts: Vec<u64> = []
+    let keys: Vec<str> = []
+    for row in r.rows {
+        if !row.why.is_empty() { continue }
+        if shortcuts.is_empty() || shortcuts[shortcuts.len() - 1] != row.shortcut { shortcuts.push(row.shortcut) }
+        if !keys.contains(row.keys) { keys.push(row.keys.clone()) }
+    }
+    (shortcuts.len(), keys.len())
+}
+
+priv fn vmix_import_text(r: VmixImport) -> str {
+    let (count, keys) = vmix_import_counts(r)
+    let out = "template=${vmix_shown(r.name, 64)}\tshortcuts=${r.shortcuts}\timported=${count}\tkeys=${keys}\tnot-imported=${r.shortcuts - count}\n"
+    for row in r.rows {
+        let key = if row.key.is_empty() { "None" } else { vmix_shown(row.key, 40) }
+        let title = if row.title.is_empty() { "" } else { "\ttitle=${vmix_shown(row.title, 48)}" }
+        if row.why.is_empty() { out.push("imported\t#${row.shortcut}\t${key}\t${row.keys}\tvmix ${row.does}${title}\n") }
+        else { out.push("not imported\t#${row.shortcut}\t${key}\t${if row.function.is_empty() { "None" } else { vmix_shown(row.function, 64) }}${title}\t${vmix_shown(row.why, 200)}\n") }
+        for note in row.notes { out.push("note\t#${row.shortcut}\t${note}\n") }
+    }
+    out
+}
+
+priv fn run_keymap_vmix(call: KeymapCli, old: freemix.automation.Keymap, from: str, replace: bool) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(from, VMIX_TEMPLATE_BYTES) catch { _ => fail CliFailure.domain("the template cannot be read, or is too large") }
+    let text = bytes.to_str() catch { _ => fail CliFailure.domain("the template is not text") }
+    let template = match vmix_template(text) { .Ok(template) => template, .Err(why) => fail CliFailure.domain(why) }
+    let done = vmix_import(old, template, call.platform, replace)
+    let report = vmix_import_text(done)
+    if vmix_import_counts(done).0 == 0 {
+        return CliOutcome { exit_code: 1u8, stdout: report, stderr: "error: no shortcut of the template could be imported" }
+    }
+    if keymap_store(call.file, done.map) is .Err(why) { fail CliFailure.domain(why) }
+    CliOutcome.success(report)
+}

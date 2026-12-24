@@ -240,9 +240,11 @@ priv fn poll_web(mut w: Web, config: LiveWebConfig, now: u64) -> u64 needs {
     let budget = POLL_BYTES
     // Starts one further each time, so the shared budget goes round.
     w.turn += 1
+    let last: Option<Glance> = .None
     for k in 0..n {
         let i = (w.turn + k) % n
         if w.conns[i].phase == .Reading { read_conn(mut w, i, config, now) }
+        if w.conns[i].phase == .Waiting { keep_waiting(mut w.conns[i], mut last, now) }
         if w.conns[i].phase == .Sending {
             let sent = send(mut w.conns[i], budget, now)
             budget -= sent
@@ -300,13 +302,22 @@ priv fn route_hls(mut c: Conn, routes: Vec<Route>, token: WebSecret, r: Request,
         reply(mut c, 405, "", "Allow: GET, HEAD\r\n", now)
         return
     }
-    if hls_file(r.path) is .Some(file) && root_of(routes, file.target) is .Some(root) {
-        c.target = file.target.clone()
-        serve(mut c, root, file.rung, file.leaf, file.kind, r, now)
-        return
+    if hls_file(r.path) is .Some(file) {
+        if root_of(routes, file.target) is .Some(root) {
+            c.target = file.target.clone()
+            serve_stream(mut c, root, file, r, now)
+            return
+        }
+        // Between two launches of a show, or before a stream starts. Players take 404 as final and ask again after this.
+        if file.leaf == "index.m3u8" {
+            off_air(mut c, now)
+            return
+        }
     }
     reply(mut c, 404, "", "", now)
 }
+
+priv fn off_air(mut c: Conn, now: u64) { reply(mut c, 503, "", "Retry-After: 1\r\n", now) }
 
 priv fn route_lan(mut c: Conn, mut v: Viewers, languages: [ViewerLanguage], r: Request, now: u64) needs { std.sys.Fs, std.sys.Random } {
     let query = std.text.find(r.path, "?") ?? r.path.len()

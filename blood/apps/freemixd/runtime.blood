@@ -178,7 +178,15 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn mixer_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest)
         -> Option<freemix.protocol.MixerDeskMessage> {
-        state.with { core => freemix.control.editor_mixer(core, caller, request) }
+        state.with { core =>
+            let reply = freemix.control.editor_mixer(core, caller, request)
+            if reply is .Some(page) && !page.heard.is_empty() {
+                let rows = page.heard.clone()
+                media.with { live => note_heard(live, freemix.engine.authority_show_view(core.engine), mut rows) }
+                reply = .Some(freemix.protocol.MixerDeskMessage { heard: move rows, ..page.clone() })
+            }
+            reply
+        }
     }
 
     fn mic_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MicDeskRequest)
@@ -193,7 +201,10 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn guest_lobby(caller: freemix.ingress.CallerContext, request: freemix.protocol.GuestLobbyRequest)
         -> Option<freemix.protocol.GuestLobbyMessage> {
-        media.with { live => GuestStudio.lobby(live, caller, request) }
+        state.with { core =>
+            let show = freemix.engine.authority_show_view(core.engine)
+            media.with { live => GuestStudio.lobby(live, caller, request).map { move message => guest_channels(live, show, message) } }
+        }
     }
 
     fn talkback(caller: freemix.ingress.CallerContext, request: freemix.protocol.TalkbackRequest, now_ms: u64)
@@ -348,12 +359,12 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn paged_page(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
         -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> {
-        state.with { core => media.with { live => .Some(answer_page(live, core, caller, request)) } }
+        state.with { core => media.with { mut live => .Some(answer_page_desk(mut live, core, caller, request)) } }
     }
 
     fn page_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
         -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> {
-        state.with { core => media.with { live => .Some(answer_page(live, core, caller, request)) } }
+        state.with { core => media.with { mut live => .Some(answer_page_desk(mut live, core, caller, request)) } }
     }
 
     fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer {
@@ -875,6 +886,13 @@ pub fn DaemonCadence.advance(
     cadence.skipped = cadence.skipped.saturating_add(late)
     cadence.last_frame = target
     (first, target)
+}
+
+/// The first answer may come before the first frame: clocks have to know the time by then.
+/// It stands alone for the compiler's sake: inside `serve_listeners` it doubles the memory of the build.
+@inline(never)
+pub fn tell_time() needs { DaemonMaintenance, std.sys.Clock } {
+    DaemonMaintenance.sample_utc(std.sys.Clock.wall().ns / 1_000_000)
 }
 
 pub layer DaemonTicker(

@@ -15,39 +15,129 @@ test "pipewire: every weight of a scaled picture is used once, from one pixel to
     }
 }
 
+/// Into a buffer that still holds another picture.
+priv fn scaled(bytes: [u8], stride: u64, order: (u64, u64, u64), x: u64, y: u64, w: u64, h: u64, ow: u64, oh: u64) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    let plan = scale_plan(stride, order, x, y, w, h, ow, oh)?
+    let out: Vec<u8> = Vec.filled(ow * oh * 4, 0xa5u8)
+    scale_opaque(plan, bytes, mut out)
+    .Some(out)
+}
+
+/// The scaler this one replaced, as it was: one thread and no shortcuts.
+priv fn plain_scale(bytes: [u8], stride: u64, order: (u64, u64, u64), x: u64, y: u64, width: u64, height: u64,
+    out_width: u64, out_height: u64) -> Option<Vec<u8>> {
+    let view = freemix.video.output_scaling_viewport(.Fit, width, height, out_width, out_height)?
+    if view.x < 0 || view.y < 0 || view.x.to_u64() + view.width > out_width || view.y.to_u64() + view.height > out_height { return .None }
+    let across = scale_axis(width, view.width)
+    let down = scale_axis(height, view.height)
+    let (r, g, b) = order
+    let out: Vec<u8> = Vec.zeroed_u8(out_width * out_height * 4)
+    let rows: Vec<Vec<u64>> = []
+    let held: Vec<u64> = []
+    for _ in 0..down.taps {
+        rows.push(Vec.filled(view.width, 0u64))
+        held.push(height)
+    }
+    let line: Vec<u64> = Vec.filled(width + across.taps, 0u64)
+    let sums: Vec<u64> = Vec.filled(view.width, 0u64)
+    for oy in 0..view.height {
+        for i in 0..view.width { sums[i] = HALVES }
+        for k in 0..down.taps {
+            let weight = down.weights[oy * down.taps + k]
+            if weight == 0 { continue }
+            let row = down.starts[oy] + k
+            let slot = row % down.taps
+            if held[slot] != row {
+                held[slot] = row
+                let from = (y + row) * stride + x * 4
+                for i in 0..width {
+                    line[i] = bytes[from + r].to_u64() + bytes[from + g].to_u64() * 0x20_0000 + bytes[from + b].to_u64() * 0x400_0000_0000
+                    from += 4
+                }
+                let at = 0u64
+                for i in 0..view.width {
+                    let start = across.starts[i]
+                    let sum = HALVES
+                    for t in 0..across.taps {
+                        sum += line[start + t] * across.weights[at]
+                        at += 1
+                    }
+                    rows[slot][i] = (sum >> 12) & COLOURS
+                }
+            }
+            for i in 0..view.width { sums[i] += rows[slot][i] * weight }
+        }
+        let to = ((view.y.to_u64() + oy) * out_width + view.x.to_u64()) * 4
+        for i in 0..view.width {
+            let v = sums[i] >> 12
+            out[to] = (v & 255).to_u8()
+            out[to + 1] = ((v >> 21) & 255).to_u8()
+            out[to + 2] = ((v >> 42) & 255).to_u8()
+            out[to + 3] = 255
+            to += 4
+        }
+    }
+    .Some(out)
+}
+
+test "pipewire: half size, same size and bands give the bytes of the plain scaler" {
+    provide { std.tasks.PoolTasks } {
+        let seed = 7u64
+        let cases = [(64u64, 36u64, 32u64, 18u64), (66, 38, 33, 19), (6, 4, 3, 2), (2, 2, 1, 1), (62, 36, 32, 18), (64, 40, 64, 18), (33, 19, 33, 19),
+            (40, 30, 64, 36), (90, 50, 32, 18), (31, 77, 40, 9), (128, 72, 48, 27), (20, 4, 64, 64)]
+        for (w, h, ow, oh) in cases {
+            for order in [(2u64, 1u64, 0u64), (0, 1, 2), (1, 2, 3), (3, 2, 1)] {
+                // Gaps after the rows, and a part that begins inside.
+                let stride = (w + 5) * 4
+                let bytes: Vec<u8> = []
+                for _ in 0..stride * (h + 3) {
+                    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+                    bytes.push((seed >> 16 & 255).to_u8())
+                }
+                let mine = scaled(bytes, stride, order, 3, 2, w, h, ow, oh)
+                assert mine.is_some() && mine == plain_scale(bytes, stride, order, 3, 2, w, h, ow, oh)
+            }
+        }
+    }
+}
+
 test "pipewire: fast scaling places pictures like the show's own scaler and keeps flat colours exactly" {
-    for (w, h, ow, oh) in [(40u64, 30u64, 64u64, 36u64), (64, 36, 40, 30), (33, 21, 32, 18), (7, 50, 64, 36), (64, 36, 64, 36)] {
-        let bgrx: Vec<u8> = []
-        let ramp: Vec<u8> = []
-        for y in 0..h { for x in 0..w {
-            bgrx.push_bytes([200u8, 100, 50, 0])
-            ramp.push_bytes([(x * 255 / w).to_u8(), (y * 255 / h).to_u8(), 128, 255])
-        } }
-        let .Some(flat) = scale_opaque(bgrx, w * 4, (2, 1, 0), 0, 0, w, h, ow, oh) else { assert false; return }
-        let .Some(mine) = scale_opaque(ramp, w * 4, (0, 1, 2), 0, 0, w, h, ow, oh) else { assert false; return }
-        let theirs = freemix.video.fit_rgba8(ramp, w.to_u32(), h.to_u32(), w * 4, ow.to_u32(), oh.to_u32(), .Fit)?
-        assert mine.len() == theirs.len()
-        for i in 0..ow * oh {
-            assert mine[i * 4 + 3] == theirs[i * 4 + 3]
-            if mine[i * 4 + 3] == 0 { continue }
-            assert flat[i * 4] == 50 && flat[i * 4 + 1] == 100 && flat[i * 4 + 2] == 200
-            for c in 0..3 {
-                let off = mine[i * 4 + c].to_i64() - theirs[i * 4 + c].to_i64()
-                assert off >= -8 && off <= 8
+    provide { std.tasks.PoolTasks } {
+        for (w, h, ow, oh) in [(40u64, 30u64, 64u64, 36u64), (64, 36, 40, 30), (33, 21, 32, 18), (7, 50, 64, 36), (64, 36, 64, 36)] {
+            let bgrx: Vec<u8> = []
+            let ramp: Vec<u8> = []
+            for y in 0..h { for x in 0..w {
+                bgrx.push_bytes([200u8, 100, 50, 0])
+                ramp.push_bytes([(x * 255 / w).to_u8(), (y * 255 / h).to_u8(), 128, 255])
+            } }
+            let .Some(flat) = scaled(bgrx, w * 4, (2, 1, 0), 0, 0, w, h, ow, oh) else { assert false; return }
+            let .Some(mine) = scaled(ramp, w * 4, (0, 1, 2), 0, 0, w, h, ow, oh) else { assert false; return }
+            let theirs = freemix.video.fit_rgba8(ramp, w.to_u32(), h.to_u32(), w * 4, ow.to_u32(), oh.to_u32(), .Fit)?
+            assert mine.len() == theirs.len()
+            for i in 0..ow * oh {
+                assert mine[i * 4 + 3] == theirs[i * 4 + 3]
+                if mine[i * 4 + 3] == 0 { continue }
+                assert flat[i * 4] == 50 && flat[i * 4 + 1] == 100 && flat[i * 4 + 2] == 200
+                for c in 0..3 {
+                    let off = mine[i * 4 + c].to_i64() - theirs[i * 4 + c].to_i64()
+                    assert off >= -8 && off <= 8
+                }
             }
         }
     }
 }
 
 test "portal: only the shared window is shown, the operator's crop counts from its corner, and a part outside is refused" {
-    let v = freemix.io.PipewireRawVideo { format: freemix.io.PW_VIDEO_BGRX, width: 8, height: 8 }
-    let bytes: Vec<u8> = []
-    for y in 0..8 { for x in 0..8 { bytes.push_bytes([0u8, y.to_u8(), x.to_u8(), 0]) } }
-    let whole = PictureJob { width: 4, height: 2, fps: 25, cursor: false }
-    assert fit_picture(whole, v, bytes, 32, .Some((3, 5, 4, 2))) is .Some(p) && p[0] == 3 && p[1] == 5 && p[28] == 6 && p[29] == 6
-    let cut = PictureJob { width: 2, height: 2, fps: 25, cursor: false, crop: .Some((1, 1, 2, 2)) }
-    assert fit_picture(cut, v, bytes, 32, .Some((3, 5, 4, 3))) is .Some(p) && p[0] == 4 && p[1] == 6
-    for part in [(5u64, 0u64, 4u64, 2u64), (0, 7, 4, 2), (0xffff_ffff, 0, 2, 2), (0, 0, 0xffff_ffff, 0xffff_ffff)] {
-        assert fit_picture(whole, v, bytes, 32, .Some(part)).is_none()
+    provide { std.tasks.PoolTasks } {
+        let v = freemix.io.PipewireRawVideo { format: freemix.io.PW_VIDEO_BGRX, width: 8, height: 8 }
+        let bytes: Vec<u8> = []
+        for y in 0..8 { for x in 0..8 { bytes.push_bytes([0u8, y.to_u8(), x.to_u8(), 0]) } }
+        let whole = PictureJob { width: 4, height: 2, fps: 25, cursor: false }
+        assert fit_picture(whole, v, bytes, 32, .Some((3, 5, 4, 2))) is .Some(p) && p[0] == 3 && p[1] == 5 && p[28] == 6 && p[29] == 6
+        let cut = PictureJob { width: 2, height: 2, fps: 25, cursor: false, crop: .Some((1, 1, 2, 2)) }
+        assert fit_picture(cut, v, bytes, 32, .Some((3, 5, 4, 3))) is .Some(p) && p[0] == 4 && p[1] == 6
+        for part in [(5u64, 0u64, 4u64, 2u64), (0, 7, 4, 2), (0xffff_ffff, 0, 2, 2), (0, 0, 0xffff_ffff, 0xffff_ffff)] {
+            assert fit_picture(whole, v, bytes, 32, .Some(part)).is_none()
+        }
     }
 }

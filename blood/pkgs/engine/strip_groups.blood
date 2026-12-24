@@ -1,0 +1,193 @@
+namespace freemix.engine
+
+// The mixer's four strip groups. A group is a fader, a mute and a solo over
+// its strips, which keep their own values: its gain is added to theirs. The
+// places are fixed, so a group is "created" by taking a free one and "deleted"
+// by giving it back. A strip has one group at most.
+
+/// Names and members are an edit of the project; the rest is played live.
+@derive(Eq, Show)
+pub enum StripGroupChange {
+    /// Takes a free place. The name must differ from the place's own.
+    Create { name: str }
+    Name { name: str }
+    /// A strip joins or leaves. One that is in another group is refused.
+    Strip { input: freemix.types.InputId, member: bool }
+    /// Its strips stay in the mix, at their own levels.
+    Delete
+    Gain { gain_millidb: i64 }
+    Mute { muted: bool }
+    Solo { soloed: bool }
+    /// Only history says this: a deleted group as it was.
+    Restore { row: freemix.model.AudioGroup, members: Vec<freemix.types.InputId>, children: Vec<u64> }
+}
+
+pub const STRIP_GROUPS: u64 = 4
+
+priv fn plain_strip_group(group: u8) -> freemix.model.AudioGroup { freemix.model.default_audio_groups()[(group - 1).to_u64()].clone() }
+
+/// Group 1 through 4 as it is, used or not.
+pub fn ShowState.strip_group(show: ShowState, group: u8) -> Option<freemix.model.AudioGroup> {
+    if group < 1 { return .None }
+    show.strip_groups.groups.get_cloned((group - 1).to_u64())
+}
+
+pub fn strip_group_of(row: ShowInput) -> Option<u8> {
+    let .Some(saved) = row.saved_strip else { return .None }
+    let .Some(g) = saved.group else { return .None }
+    if g >= 1 && g <= STRIP_GROUPS { .Some(g.to_u8()) } else { .None }
+}
+
+/// Its strips in the order of the show.
+pub fn strip_group_members(show: ShowState, group: u8) -> Vec<freemix.types.InputId> {
+    let out: Vec<freemix.types.InputId> = []
+    for row in show.inputs { if strip_group_of(row) == .Some(group) { out.push(row.id) } }
+    out
+}
+
+/// A place is taken once it has a strip, a name of its own, or any setting.
+pub fn strip_group_used(show: ShowState, group: u8) -> bool {
+    let .Some(row) = show.strip_group(group) else { return false }
+    row != plain_strip_group(group) || (show.inputs.any { r => strip_group_of(r) == .Some(group) }) ||
+        (show.strip_groups.groups.any { r => r.parent == .Some(group.to_u64()) })
+}
+
+/// The groups above a strip, its own first. A saved group can have a parent.
+pub fn strip_groups_above(show: ShowState, row: ShowInput) -> Vec<freemix.model.AudioGroup> {
+    let out: Vec<freemix.model.AudioGroup> = []
+    let next: Option<u64> = if strip_group_of(row) is .Some(g) { .Some(g.to_u64()) } else { .None }
+    for _ in 0..STRIP_GROUPS {
+        let .Some(g) = next else { break }
+        if g < 1 || g > show.strip_groups.groups.len() { break }
+        out.push(show.strip_groups.groups[g - 1].clone())
+        next = show.strip_groups.groups[g - 1].parent
+    }
+    out
+}
+
+priv fn join_strip_group(mut row: ShowInput, group: Option<u8>) {
+    let saved = row.saved_strip.clone() ?? freemix.model.InputAudioStrip { input: row.id }
+    saved.group = if group is .Some(g) { .Some(g.to_u64()) } else { .None }
+    row.saved_strip = .Some(move saved)
+}
+
+priv fn strip_group_name(name: str) -> Result<(), freemix.command.Rejection> {
+    if (try freemix.model.validate_audio_group_name(name)).is_err() {
+        return .Err(reject_invalid("name", "invalid_name", "a strip group name must have 1 to 64 bytes and no control characters"))
+    }
+    .Ok(())
+}
+
+priv fn change_strip_group(mut show: ShowState, group: u8, change: StripGroupChange, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    if group < 1 || group.to_u64() > show.strip_groups.groups.len() {
+        return .Err(reject_invalid("group", "out_of_range", "a strip group is 1 through 4"))
+    }
+    let at = (group - 1).to_u64()
+    let live = change is .Gain { .. } | .Mute { .. } | .Solo { .. }
+    if !live && show.project_locked { return .Err(reject_project_locked()) }
+    let used = strip_group_used(show, group)
+    match change {
+        .Create { name } => {
+            if used { return .Err(reject_conflict("group", "strip_group_used", "strip group ${group} is in use already")) }
+            strip_group_name(name)?
+            if name == plain_strip_group(group).name {
+                return .Err(reject_invalid("name", "invalid_name", "give the strip group a name of its own"))
+            }
+            show.strip_groups.groups[at].name = name.clone()
+        }
+        .Restore { row, members, children } => {
+            if used { return .Err(reject_conflict("group", "strip_group_used", "strip group ${group} is in use already")) }
+            for id in members { let _ = require_strip_index(show, id)? }
+            show.strip_groups.groups[at] = row.clone()
+            for id in members {
+                let i = require_strip_index(show, id)?
+                join_strip_group(mut show.inputs[i], .Some(group))
+                events.push(EngineEvent.StripChanged { input: id })
+            }
+            for child in children {
+                show.strip_groups.groups[child - 1].parent = .Some(group.to_u64())
+                events.push(EngineEvent.StripGroupChanged { group: child.to_u8() })
+            }
+        }
+        _ if !used && !(change is .Strip { .. }) => {
+            return .Err(reject_not_found("group", "unknown_strip_group", "there is no strip group ${group}; create it first"))
+        }
+        .Name { name } => {
+            strip_group_name(name)?
+            show.strip_groups.groups[at].name = name.clone()
+        }
+        .Strip { input, member } => {
+            let i = require_strip_index(show, input)?
+            let now = strip_group_of(show.inputs[i])
+            if now is .Some(other) && other != group {
+                let name = show.strip_groups.groups[(other - 1).to_u64()].name
+                return .Err(reject_conflict("input", "strip_in_other_group",
+                    "strip ${input.value} is in strip group ${other} \"${name}\"; a strip has one group, so take it out of that one first"))
+            }
+            if now.is_some() == member { return .Ok(()) }
+            join_strip_group(mut show.inputs[i], if member { Option.Some(group) } else { Option<u8>.None })
+            events.push(EngineEvent.StripChanged { input })
+        }
+        .Delete => {
+            for id in strip_group_members(show, group) {
+                let i = require_strip_index(show, id)?
+                join_strip_group(mut show.inputs[i], Option<u8>.None)
+                events.push(EngineEvent.StripChanged { input: id })
+            }
+            for k in 0..show.strip_groups.groups.len() {
+                if show.strip_groups.groups[k].parent != .Some(group.to_u64()) { continue }
+                show.strip_groups.groups[k].parent = .None
+                events.push(EngineEvent.StripGroupChanged { group: (k + 1).to_u8() })
+            }
+            show.strip_groups.groups[at] = plain_strip_group(group)
+        }
+        .Gain { gain_millidb } => {
+            if gain_millidb < MIN_GAIN_MILLIDB || gain_millidb > MAX_GAIN_MILLIDB {
+                return .Err(reject_invalid("gain_millidb", "out_of_range", "strip group gain is out of range"))
+            }
+            let .Some(gain) = freemix.model.check_input_gain_millidb(gain_millidb) else {
+                return .Err(reject_invalid("gain_millidb", "out_of_range", "strip group gain is out of range"))
+            }
+            show.strip_groups.groups[at].gain = gain
+        }
+        .Mute { muted } => show.strip_groups.groups[at].muted = muted,
+        .Solo { soloed } => show.strip_groups.groups[at].soloed = soloed,
+    }
+    events.push(EngineEvent.StripGroupChanged { group })
+    .Ok(())
+}
+
+/// What takes an edit back. `None` for what is played live.
+priv fn strip_group_inverse(show: ShowState, group: u8, change: StripGroupChange) -> Option<StripGroupChange> {
+    let row = show.strip_group(group)?
+    match change {
+        .Create { .. } | .Restore { .. } => .Some(.Delete),
+        .Name { .. } => .Some(.Name { name: row.name.clone() }),
+        .Strip { input, .. } => .Some(.Strip { input, member: show.input_by_id(input) is .Some(r) && strip_group_of(r) == .Some(group) }),
+        .Delete => {
+            let children: Vec<u64> = []
+            for k in 0..show.strip_groups.groups.len() { if show.strip_groups.groups[k].parent == .Some(group.to_u64()) { children.push(k + 1) } }
+            .Some(.Restore { row, members: strip_group_members(show, group), children })
+        }
+        _ => .None,
+    }
+}
+
+/// A deleted group comes back without an input that was removed since.
+priv fn without_grouped(entries: [HistoryEntry], input: freemix.types.InputId) -> Vec<HistoryEntry> {
+    let out: Vec<HistoryEntry> = []
+    for entry in entries {
+        out.push(HistoryEntry { forward: strip_group_forgetting(entry.forward, input), inverse: strip_group_forgetting(entry.inverse, input), ..entry.clone() })
+    }
+    out
+}
+
+priv fn strip_group_forgetting(command: EngineCommand, input: freemix.types.InputId) -> EngineCommand {
+    if command is .StripGroup { group, change: .Restore { row, members, children } } {
+        let left = members.clone()
+        left.retain { id => id != input }
+        return .StripGroup { group, change: .Restore { row: row.clone(), members: left, children: children.clone() } }
+    }
+    command.clone()
+}

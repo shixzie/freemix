@@ -20,3 +20,50 @@ test "audio patch: a wide PulseAudio source is read by channel number, and only 
         assert (try reconfigure_source(mut t, id, spec, 0, 5)) is .Err(.InvalidSpec)
     }
 }
+
+test "device sound: the helper gets the exact name, and its measured latency is the newest whole line" {
+    let .Some(device) = freemix.devices.pulse_device("alsa_input.usb-Desk.pro") else { assert false; return }
+    assert capture_args(device, .Discrete { channels: 16 }) == ["capture", "alsa_input.usb-Desk.pro", "16"].to_vec()
+    assert capture_args(device, .Stereo) == ["capture", "alsa_input.usb-Desk.pro", "stereo"].to_vec()
+    assert told_latency("") == .None && told_latency("latency 480") == .None && told_latency("latency x\n") == .None
+    assert told_latency("latency 480\nlatency 960\nlatency 9") == .Some(960)
+    // A device that is gone is no reason to read it in another way.
+    assert no_direct_sound(3) && no_direct_sound(7) && !no_direct_sound(5) && !no_direct_sound(0)
+}
+
+priv fn wide_later(ms: u64) needs { std.sys.Clock.TestControl, Sources } {
+    std.sys.Clock.Test.advance(std.time.millis(ms.to_i64()))
+    for _ in 0..3 { Sources.poll(0) }
+}
+
+test "device sound: an unplugged device is looked for by its name until it is back, and only another server changes the reader" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, ScreenKids, FileBirths.Unknown } { provide { Sources.Ffmpeg } {
+        let .Some(device) = freemix.devices.pulse_device("desk.in") else { assert false; return }
+        let id = Sources.open(SourceSpec { input: .Device(device), audio: true, audio_channels: .Discrete { channels: 8 } })?
+        for turn in 0..12 {
+            wide_later(1100)
+            let child = ScreenScript.running("freemix-desktop")
+            assert child != 0 && ScreenScript.live() == 1 && ScreenScript.args(child) == ["capture", "desk.in", "8"].to_vec()
+            ScreenScript.finish(child, "No such device", 5)
+            wide_later(10)
+            assert ScreenScript.live() == 0 && Sources.status(id)?.state is .Recovering { error: .NotFound, .. }
+        }
+        wide_later(1100)
+        // No PipeWire server: parec reads the same device at once.
+        ScreenScript.finish(ScreenScript.running("freemix-desktop"), "Connection refused: no desktop server", 3)
+        wide_later(10)
+        let other = ScreenScript.running("/bin/sh")
+        assert other != 0 && ScreenScript.live() == 1 && ScreenScript.args(other).contains("--device=desk.in")
+        // It ends too, and the server may be back by then.
+        ScreenScript.finish(other, "Connection refused", 1)
+        wide_later(10)
+        wide_later(1100)
+        assert ScreenScript.running("freemix-desktop") != 0 && ScreenScript.live() == 1
+        Sources.close(id)?
+    } }
+}
+
+test "device sound: the priority of the helper's thread is the last one it told in a whole line" {
+    assert told_priority("") == .None && told_priority("priority high") == .None && told_priority("priority best\n") == .None
+    assert told_priority("priority normal\nlatency 480\npriority realtime_kit\nprior") == .Some(.RealTimeKit)
+}

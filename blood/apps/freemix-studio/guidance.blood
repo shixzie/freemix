@@ -342,7 +342,7 @@ priv fn guide_mixer_reason(s: MixerDeskState, data: MixerDeskData, tag: i64) -> 
     if tag == MD_SET { return match mixer_desk_plan(s, data) { .Ok(_) => GUIDE_NOT_NOW.clone(), .Err(why) => why } }
     let why = mixer_desk_blocked(s, data)
     if !why.is_empty() { return why }
-    if tag == MD_CLEAR { "No input is soloed." } else if tag == MD_KEEP { "No other operator changed this." } else { "Another setting on this page turns this off." }
+    if tag == MD_CLEAR { "Nothing is soloed." } else if tag == MD_KEEP { "No other operator changed this." } else { "Another setting on this page turns this off." }
 }
 
 priv fn guide_cue_reason(s: CueBoardState, view: freemix.studio_admin.OutputView, tag: i64) -> str {

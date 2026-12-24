@@ -1,0 +1,353 @@
+namespace freemix.data
+
+// Chat of a Zoom meeting, without any I/O: the text file that Zoom's desktop
+// app saves, and the webhook event that Zoom's servers send. Zoom does not
+// document the file, so this reads the layouts people have published and takes
+// nothing it is not sure of: a line it cannot place never joins a message, and
+// a message counts as private unless the line says that it went to everyone.
+//
+// The file can be forged from inside the meeting in one way. In the older
+// layout a message of several lines is written without any indent, so its
+// second line may look like a message from somebody else. The newer layout
+// indents them. Approve messages before they go on air.
+
+/// The names Zoom gives the file, the newest first.
+pub const ZOOM_CHAT_NAMES: [str; 3] = ["meeting_saved_new_chat.txt", "meeting_saved_chat.txt", "chat.txt"]
+pub const MAX_ZOOM_HOOK_BYTES: u64 = 65_536
+/// How far the time of a webhook request may be from ours, either way.
+pub const ZOOM_HOOK_WINDOW_MS: u64 = 300_000
+priv const MAX_ZOOM_LINES: u64 = 40
+priv const MAX_ZOOM_LINE_BYTES: u64 = 4_096
+priv const MAX_ZOOM_NAME_BYTES: u64 = 512
+
+@derive(Eq, Show)
+pub struct ZoomMessage {
+    /// The same message has the same one each time the file is read.
+    pub id: str
+    /// `HH:MM:SS` by the clock of the computer that saved it; may be empty.
+    pub time: str
+    pub name: str
+    pub text: str
+    pub private_to: Option<str> = .None
+}
+
+priv enum ZoomHead {
+    /// `to` is absent when the message went to everyone.
+    Said { name: str, to: Option<str>, text: str }
+    /// It has a time, and nothing we can place.
+    Unknown
+}
+
+priv fn zoom_digits(text: str, at: u64, count: u64) -> bool {
+    if at + count > text.len() { return false }
+    for i in at..at + count { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    true
+}
+
+/// Where the clock time begins and where it ends, with a date before it or not.
+priv fn zoom_time(line: str) -> Option<(u64, u64)> {
+    let at: u64 = 0
+    if zoom_digits(line, 0, 4) && line.len() > 11 && line.byte(4) == '-' && zoom_digits(line, 5, 2) && line.byte(7) == '-' && zoom_digits(line, 8, 2) && line.byte(10) == ' ' { at = 11 }
+    let hour: u64 = if zoom_digits(line, at, 2) { 2 } else { 1 }
+    let end = at + hour + 6
+    if end > line.len() || !zoom_digits(line, at, hour) || line.byte(at + hour) != ':' || !zoom_digits(line, at + hour + 1, 2) ||
+        line.byte(at + hour + 3) != ':' || !zoom_digits(line, at + hour + 4, 2) { return .None }
+    if end < line.len() && line.byte(end) != ' ' && line.byte(end) != '\t' { return .None }
+    .Some((at, end))
+}
+
+/// Whether the words after a name say that only some people saw the message.
+priv fn zoom_marked(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    low.contains("(privately)") || low.contains("(direct message)") || low.contains("(mensaje directo)")
+}
+
+priv fn zoom_everyone(to: str) -> bool {
+    match std.text.ascii_lower_str(to) {
+        "everyone" | "everyone in meeting" | "todos" => true
+        _ => false
+    }
+}
+
+priv fn zoom_said(name: str, to: Option<str>, text: str) -> ZoomHead {
+    let who: str = std.text.trim(name).clone()
+    if who.is_empty() || who.len() > MAX_ZOOM_NAME_BYTES { return .Unknown }
+    .Said { name: who, to: to.clone(), text: std.text.trim(text).clone() }
+}
+
+/// What follows the time on a line.
+priv fn zoom_head(after: str) -> ZoomHead {
+    let rest: str = std.text.trim(after).clone()
+    for (word, link) in [("From ", " to "), ("De ", " a ")] {
+        if !rest.starts_with(word) { continue }
+        let body: str = rest[word.len()..rest.len()].clone()
+        let cut: Option<u64> = try body.find(link)
+        let old: Option<u64> = try body.find(" : ")
+        // The oldest layout names nobody when it went to everyone.
+        if old is .Some(plain) && (cut is .None || plain < (cut ?? 0)) {
+            if zoom_marked(body) { return .Unknown }
+            return zoom_said(body[0..plain].clone(), .None, body[plain + 3..body.len()].clone())
+        }
+        let .Some(at) = cut else { return .Unknown }
+        let tail: str = body[at + link.len()..body.len()].clone()
+        let colon = tail.find(":") catch { _ => return .Unknown }
+        let to: str = std.text.trim(tail[0..colon].clone()).clone()
+        let open = zoom_everyone(to) && !zoom_marked(to)
+        return zoom_said(body[0..at].clone(), if open { .None } else { .Some(to) }, tail[colon + 1..tail.len()].clone())
+    }
+    // A cloud recording's chat holds only what everyone saw. Its tabs tell it
+    // from a language we do not know, whose private messages we could miss.
+    let tab: Option<u64> = try rest.find(":\t")
+    if tab is .Some(cut) && !zoom_marked(rest[0..cut].clone()) {
+        return zoom_said(rest[0..cut].clone(), .None, rest[cut + 2..rest.len()].clone())
+    }
+    .Unknown
+}
+
+priv struct ZoomOpen { time: str, name: str, to: Option<str>, lines: Vec<str>, indented: bool }
+
+/// Reactions are written as messages, and an answer repeats what it answers.
+priv fn zoom_close(open: ZoomOpen) -> Option<ZoomMessage> {
+    if open.lines.is_empty() { return .None }
+    let first = open.lines[0].clone()
+    if first.starts_with("Reacted to \"") || (first.starts_with("Removed a ") && first.contains(" reaction from \"")) { return .None }
+    let from: u64 = if open.lines.len() > 1 && (first.starts_with("Replying to \"") || first.starts_with("Respondiendo a \"")) { 1 } else { 0 }
+    let words: str = ""
+    for i in from..open.lines.len() {
+        if !words.is_empty() { words.push(" ") }
+        words.push(open.lines[i])
+    }
+    let text: str = std.text.trim(chat_clean(words)).clone()
+    let name: str = std.text.trim(chat_clean(open.name)).clone()
+    if text.is_empty() || name.is_empty() { return .None }
+    let to: Option<str> = match open.to { .Some(who) => .Some(chat_clean(who)), .None => .None }
+    .Some(ZoomMessage { id: "", time: open.time.clone(), name, text, private_to: to })
+}
+
+/// UTF-8, or UTF-16 with its byte order mark.
+priv fn zoom_decode(bytes: [u8]) -> str fails { ProviderFault } {
+    let little = bytes.len >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe
+    let big = bytes.len >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff
+    if !little && !big {
+        let from: u64 = if bytes.len >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
+        let text = std.text.from_utf8_slice(bytes[from..bytes.len]) catch { _ => fail ProviderFault.Encoding }
+        return text.clone()
+    }
+    if bytes.len % 2 != 0 { fail ProviderFault.Encoding }
+    let out: str = ""
+    let at: u64 = 2
+    while at < bytes.len {
+        let unit = if little { bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) } else { bytes[at + 1].to_u32() | (bytes[at].to_u32() << 8) }
+        at += 2
+        if unit < 0xd800 || unit > 0xdfff {
+            out.push(std.text.from_scalar(unit))
+            continue
+        }
+        if unit > 0xdbff || at >= bytes.len { fail ProviderFault.Encoding }
+        let low = if little { bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) } else { bytes[at + 1].to_u32() | (bytes[at].to_u32() << 8) }
+        if low < 0xdc00 || low > 0xdfff { fail ProviderFault.Encoding }
+        at += 2
+        out.push(std.text.from_scalar(0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)))
+    }
+    out
+}
+
+/// The newest messages of a saved chat, the oldest of them first, at most
+/// `keep`. `salt` tells meetings apart in the ids. A text that has messages
+/// but none in a layout or language we know is `Unsupported`, not empty.
+pub fn zoom_messages(bytes: [u8], keep: u64, private: bool, salt: str = "") -> Vec<ZoomMessage> fails { ProviderFault } {
+    let most: u64 = if keep == 0 { 1 } else if keep > MAX_STREAM_ROWS { MAX_STREAM_ROWS } else { keep }
+    let text = zoom_decode(bytes)?
+    let found: Vec<ZoomMessage> = []
+    let open: Option<ZoomOpen> = .None
+    let (placed, unknown): (u64, u64) = (0, 0)
+    let at: u64 = 0
+    while at <= text.len() {
+        let end = at
+        while end < text.len() && text.byte(end) != '\n' { end += 1 }
+        let stop = if end > at && text.byte(end - 1) == '\r' { end - 1 } else { end }
+        // Text goes out by the character, and only as much as a title shows.
+        let line: str = if stop - at <= MAX_ZOOM_LINE_BYTES { text[at..stop].clone() } else { zoom_front(text, at, MAX_ZOOM_LINE_BYTES) }
+        at = end + 1
+        if zoom_time(line) is .Some((from, after)) {
+            if open.take() is .Some(done) { zoom_keep(mut found, done, private, most) }
+            match zoom_head(line[after..line.len()].clone()) {
+                .Said { name, to, text: words } => {
+                    placed += 1
+                    let lines: Vec<str> = []
+                    if !words.is_empty() { lines.push(words.clone()) }
+                    open = .Some(ZoomOpen { time: line[from..after].clone(), name: name.clone(), to: to.clone(), indented: words.is_empty(), lines })
+                }
+                .Unknown => { unknown += 1 }
+            }
+            continue
+        }
+        if open is .Some(now) {
+            let words: str = std.text.trim(line).clone()
+            if words.is_empty() || now.lines.len() >= MAX_ZOOM_LINES { continue }
+            // In the newer layout a line at the margin lists reactions.
+            if now.indented && line.byte(0) != '\t' && line.byte(0) != ' ' { continue }
+            let next = now.clone()
+            next.lines.push(words)
+            open = .Some(next)
+        }
+    }
+    if open.take() is .Some(done) { zoom_keep(mut found, done, private, most) }
+    if placed == 0 && unknown > 0 { fail ProviderFault.Unsupported }
+    let first = found.len().saturating_sub(most)
+    let out: Vec<ZoomMessage> = []
+    let marks: Vec<str> = []
+    for i in first..found.len() {
+        let one = found[i].clone()
+        let mark = "${one.time}\n${one.name}\n${one.text}"
+        let again: u64 = 0
+        for other in marks { if other == mark { again += 1 } }
+        marks.push(mark.clone())
+        one.id = std.enc.hex_str(std.crypto.sha256("${salt}\n${again}\n${mark}"))
+        out.push(one)
+    }
+    out
+}
+
+/// The first `limit` bytes from `at`, without half a character at the end.
+priv fn zoom_front(text: str, at: u64, limit: u64) -> str {
+    let end = at + limit
+    while end > at && (text.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    text[at..end].clone()
+}
+
+priv fn zoom_keep(mut found: Vec<ZoomMessage>, open: ZoomOpen, private: bool, most: u64) {
+    if open.to is .Some(_) && !private { return }
+    if zoom_close(open) is .Some(message) { found.push(message.clone()) }
+    if found.len() < 4 * most { return }
+    let rest: Vec<ZoomMessage> = []
+    for i in found.len() - most..found.len() { rest.push(found[i].clone()) }
+    found = rest
+}
+
+priv fn zoom_row(m: ZoomMessage) -> DataValue {
+    let cells: Map<str, DataValue> = Map.new()
+    cells.insert("time", .String(m.time.clone()))
+    cells.insert("name", .String(m.name.clone()))
+    cells.insert("text", .String(m.text.clone()))
+    cells.insert("private", .Bool(m.private_to is .Some(_)))
+    .Object(cells)
+}
+
+/// The rows a title can map, the newest first. An empty chat has its columns.
+pub fn zoom_table(messages: [ZoomMessage]) -> DataTable {
+    let values: Vec<DataValue> = []
+    for i in 0..messages.len { values.push(zoom_row(messages[messages.len - 1 - i])) }
+    if values.is_empty() { return DataTable { headers: ["name", "private", "text", "time"], rows: [] } }
+    table_from_objects(values) catch { _ => return DataTable.empty() }
+}
+
+/// Adds one pushed message. The caller has checked that it is a new one.
+pub fn StreamRows.add_zoom(mut r: StreamRows, message: ZoomMessage, now_ms: u64) {
+    stream_add(mut r, StreamRow { id: message.id.clone(), who: "", value: zoom_row(message) }, now_ms)
+}
+
+// ---------------------------------------------------------------- webhook
+
+/// What a signed request from Zoom's servers holds.
+@derive(Eq, Show)
+pub enum ZoomHook {
+    /// Zoom asks whether the address is ours: answer with [[zoom_hook_answer]].
+    Check { token: str }
+    Said(ZoomMessage)
+    /// A private message, a file, or an event nobody asked for.
+    Ignored
+}
+
+@derive(std.Json)
+priv struct ZoomHookChat {
+    message_id: str = ""
+    date_time: str = ""
+    sender_name: str = ""
+    recipient_type: str = ""
+    message_content: str = ""
+}
+
+@derive(std.Json)
+priv struct ZoomHookObject { chat_message: Option<ZoomHookChat> = .None }
+
+@derive(std.Json)
+priv struct ZoomHookPayload {
+    @std.Json(rename: "plainToken")
+    plain_token: str = ""
+    object: Option<ZoomHookObject> = .None
+}
+
+@derive(std.Json)
+priv struct ZoomHookEvent { event: str, payload: ZoomHookPayload }
+
+/// Whether Zoom signed these bytes: `x-zm-signature` over the version, the
+/// time in `x-zm-request-timestamp` and the body as it came.
+pub fn zoom_hook_signed(secret: str, stamp: str, signature: str, body: [u8]) -> bool {
+    if stamp.is_empty() || stamp.len() > 16 || !zoom_digits(stamp, 0, stamp.len()) { return false }
+    if signature.len() != 67 || !signature.starts_with("v0=") { return false }
+    let given = std.enc.hex_decode_vec(signature[3..67].clone()) catch { _ => return false }
+    let message = std.bytes.Bytes.new()
+    message.push_str("v0:${stamp}:")
+    message.push_bytes(body)
+    std.crypto.ct_eq(std.crypto.hmac_sha256(secret, message.view_of()), given.view_of())
+}
+
+/// Whether the request is recent. `stamp` counts seconds.
+pub fn zoom_hook_fresh(stamp: str, wall_ms: u64) -> bool {
+    let seconds = std.num.parse_u64(stamp) catch { _ => return false }
+    if seconds > 100_000_000_000 { return false }
+    let at = seconds * 1_000
+    at.saturating_add(ZOOM_HOOK_WINDOW_MS) >= wall_ms && at <= wall_ms.saturating_add(ZOOM_HOOK_WINDOW_MS)
+}
+
+/// The answer to Zoom's check. It is the same function as a signature, so a
+/// token that could be a signed message must never get here: see [[zoom_hook]].
+pub fn zoom_hook_answer(secret: str, token: str) -> str {
+    "{\"plainToken\":\"${token}\",\"encryptedToken\":\"${std.enc.hex_str(std.crypto.hmac_sha256(secret, std.bytes.of_str(token).view_of()))}\"}"
+}
+
+/// Letters, digits and a few marks: neither a colon, which every signed
+/// message has, nor anything that JSON would escape.
+priv fn zoom_token_ok(token: str) -> bool {
+    if token.is_empty() || token.len() > 128 { return false }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '-' && b != '_' && b != '.' && b != '=' && b != '+' && b != '/' { return false }
+    }
+    true
+}
+
+/// Reads a request that [[zoom_hook_signed]] has accepted. Only the bytes of
+/// Zoom itself get here, and still none of them may end the process.
+pub fn zoom_hook(body: [u8]) -> ZoomHook fails { ProviderFault } {
+    if body.len > MAX_ZOOM_HOOK_BYTES { fail ProviderFault.TooLarge }
+    let _ = std.json.decode_value_bytes(body, 16) catch { _ => fail ProviderFault.Parse }
+    let event = std.json.decode_bytes<ZoomHookEvent>(body) catch { _ => fail ProviderFault.Parse }
+    if event.event == "endpoint.url_validation" {
+        if !zoom_token_ok(event.payload.plain_token) { fail ProviderFault.Parse }
+        return .Check { token: event.payload.plain_token.clone() }
+    }
+    if event.event != "meeting.chat_message_sent" { return .Ignored }
+    let .Some(object) = event.payload.object else { fail ProviderFault.Parse }
+    let .Some(chat) = object.chat_message else { fail ProviderFault.Parse }
+    if std.text.ascii_lower_str(chat.recipient_type) != "everyone" { return .Ignored }
+    let text: str = std.text.trim(chat_clean(chat.message_content)).clone()
+    let name: str = std.text.trim(chat_clean(chat.sender_name)).clone()
+    if text.is_empty() || name.is_empty() { return .Ignored }
+    if chat.message_id.is_empty() || chat.message_id.len() > 256 { fail ProviderFault.Parse }
+    // Zoom gives UTC with a date; a title wants the clock time.
+    let time: str = if chat.date_time.len() >= 19 && chat.date_time.is_ascii() && zoom_time("${chat.date_time[11..19]}") is .Some(_) { chat.date_time[11..19].clone() } else { "" }
+    .Said(ZoomMessage { id: std.enc.hex_str(std.crypto.sha256(chat.message_id)), time, name, text })
+}
+
+@derive(Copy, Eq, Show)
+pub enum ZoomRefusal { Unauthorized, OutOfWindow, TooLarge, Malformed }
+
+/// The whole check of one webhook request, the signature first.
+pub fn zoom_hook_admit(secret: str, stamp: str, signature: str, body: [u8], wall_ms: u64) -> Result<ZoomHook, ZoomRefusal> {
+    if body.len > MAX_ZOOM_HOOK_BYTES { return .Err(.TooLarge) }
+    if !zoom_hook_signed(secret, stamp, signature, body) { return .Err(.Unauthorized) }
+    if !zoom_hook_fresh(stamp, wall_ms) { return .Err(.OutOfWindow) }
+    match (try zoom_hook(body)) { .Ok(hook) => .Ok(hook.clone()), .Err(_) => .Err(.Malformed) }
+}

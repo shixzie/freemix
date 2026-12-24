@@ -44,6 +44,7 @@ priv fn command(form: str, state: freemix.api.ApiStatusView) -> freemix.protocol
         let operation = freemix.api.require_media_operation(op[6..].clone(), .None)?
         return .Media { input: freemix.api.require_input_id(number(form, "input")?)?, operation }
     }
+    if op.starts_with("input-") { return input_command(form, state)? }
     match op {
         "cut" => .Cut,
         "fade" => .Fade { duration_frames: duration(form, state)? },

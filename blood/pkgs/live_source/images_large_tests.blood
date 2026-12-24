@@ -1,0 +1,145 @@
+namespace freemix.live_source
+
+// MemFs only.
+
+priv fn large_canvas(width: u64, height: u64) -> Canvas { Canvas { width, height, rate: freemix.types.FPS_25 } }
+
+/// Something else in every pixel.
+priv fn large_detail(width: u32, height: u32, salt: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(width.to_u64() * height.to_u64() * 4)
+    for y in 0..height { for x in 0..width {
+        out.push(((x * 7 + salt) % 256).to_u8())
+        out.push(((y * 5 + x / 3) % 256).to_u8())
+        out.push((((x / 8 + y / 8) % 2) * 200).to_u8())
+        out.push(255)
+    } }
+    move out
+}
+
+priv fn put_detail(leaf: str, width: u32, height: u32, salt: u32) needs { std.sys.Fs } fails { freemix.video.VideoError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("show/assets/pics")?
+    std.sys.Fs.write("show/assets/pics/${leaf}", freemix.video.png_encode_rgba8(freemix.video.FrameBuffer.from_packed(width, height, large_detail(width, height, salt))?)?)?
+}
+
+priv fn large_spec(width: u64, height: u64) -> ImagesSpec {
+    ImagesSpec { source: .Folder { folder: "asset://pics/" }, canvas: large_canvas(width, height), slide_frames: 50, transition_frames: 0 }
+}
+
+priv fn make_wanted(mut r: ImageReel) -> bool needs { ImageAssets } {
+    let .Some(job) = r.plan_large() else { return false }
+    r.install(job.run())
+}
+
+/// Its pixels, read in slices, and its digest.
+priv fn read_large(r: ImageReel, slide: u64) -> Option<(freemix.video.FrameBuffer, str)> {
+    let png: Vec<u8> = []
+    let digest = ""
+    while r.large(slide, png.len(), 1_000) is .Some(part) {
+        assert part.data.len() == std.num.min<u64>(1_000, part.bytes - png.len()) && (digest.is_empty() || digest == part.digest)
+        digest = part.digest.clone()
+        png.push_bytes(part.data.view_of())
+    }
+    if png.is_empty() { return .None }
+    assert std.enc.hex_32(std.crypto.sha256(png.view_of())) == digest
+    let still = freemix.video.decode_still(png.view_of(), freemix.video.StillDecodeLimits.default()) catch { _ => return .None }
+    .Some((still.frame.clone(), digest))
+}
+
+test "image acquisition: a larger picture equals its slide, is made once and only when asked for" {
+    provide { std.sys.MemFs, ImageAssets.Bundle("show") } {
+        put_detail("a.png", 960, 540, 1)?
+        put_detail("b.png", 960, 540, 2)?
+        let r = ImageReel.new(1, large_spec(960, 540))?
+        r.want_large(0)
+        assert r.plan_large().is_none()
+        let _ = drain_jobs(mut r)
+        assert r.plan_large().is_none() && r.large_held() == (0u64, 0u64)
+        r.want_large(1)
+        r.want_large(1)
+        let .Some(job) = r.plan_large() else { return assert false }
+        assert r.making_large() && r.outstanding() == 1 && r.plan_large().is_none() && r.large(1, 0, 10).is_none()
+        r.want_large(1)
+        let state = r.status()
+        assert r.install(job.run()) && !r.making_large() && r.plan_large().is_none() && r.status() == state
+        let .Some((frame, digest)) = read_large(r, 1) else { return assert false }
+        assert frame.width == 960 && frame.height == 540 && frame.pixels == large_detail(960, 540, 2)
+        assert r.large(0, 0, 10).is_none() && r.large(2, 0, 10).is_none()
+        r.want_large(0)
+        assert make_wanted(mut r)
+        let .Some((_, other)) = read_large(r, 0) else { return assert false }
+        assert other != digest
+        // A cancelled job is made when it is wanted again.
+        r.large.held = []
+        r.want_large(0)
+        let .Some(dropped) = r.plan_large() else { return assert false }
+        r.cancel(dropped.ticket)
+        assert !r.making_large() && !r.install(dropped.run()) && r.large_held().0 == 0
+        r.want_large(0)
+        assert make_wanted(mut r)
+    }
+}
+
+test "image acquisition: a larger picture never outlives its slide, and a changed file is never shown as the old one" {
+    provide { std.sys.MemFs, ImageAssets.Bundle("show") } {
+        put_detail("a.png", 320, 180, 1)?
+        let r = ImageReel.new(1, large_spec(320, 180))?
+        let _ = drain_jobs(mut r)
+        r.want_large(0)
+        assert make_wanted(mut r)
+        let .Some((frame, before)) = read_large(r, 0) else { return assert false }
+        // Not enlarged.
+        assert frame.width == 320 && frame.height == 180
+        // The file changes while a job is out: what the worker reads is not what is on screen.
+        r.large.held = []
+        r.want_large(0)
+        let .Some(job) = r.plan_large() else { return assert false }
+        put_detail("a.png", 320, 180, 9)?
+        assert !r.install(job.run()) && r.large(0, 0, 10).is_none()
+        // It is not tried for ever.
+        r.want_large(0)
+        assert r.plan_large().is_none()
+        r.rescan()
+        assert r.large(0, 0, 10).is_none()
+        let _ = drain_jobs(mut r)
+        assert r.large(0, 0, 10).is_none()
+        r.want_large(0)
+        assert make_wanted(mut r)
+        let .Some((fresh, after)) = read_large(r, 0) else { return assert false }
+        assert after != before && fresh.pixels == large_detail(320, 180, 9) && r.large_held().0 == 1
+        // Another fit draws another picture from the same file.
+        let wide = large_spec(320, 180)
+        wide.fit = .Stretch
+        r.reconfigure(wide)?
+        assert r.large(0, 0, 10).is_none()
+        let _ = drain_jobs(mut r)
+        assert r.plan_large().is_none() && r.large_held() == (0u64, 0u64)
+    }
+}
+
+test "image acquisition: few larger pictures are held, whatever is in them" {
+    provide { std.sys.MemFs, ImageAssets.Bundle("show") } {
+        // Noise does not compress.
+        let seed: u32 = 1
+        for name in ["a.png", "b.png", "c.png", "d.png", "e.png"] {
+            let pixels = Vec.zeroed_u8(960 * 540 * 4)
+            for i in 0..pixels.len() { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); pixels[i] = if i % 4 == 3 { 255 } else { (seed >> 24).to_u8() } }
+            std.sys.Fs.make_dir_all("show/assets/pics")?
+            std.sys.Fs.write("show/assets/pics/${name}", freemix.video.png_encode_rgba8(freemix.video.FrameBuffer.from_packed(960, 540, move pixels)?)?)?
+        }
+        let r = ImageReel.new(1, large_spec(960, 540))?
+        let _ = drain_jobs(mut r)
+        for slide in 0..5u64 {
+            r.want_large(slide)
+            assert make_wanted(mut r)
+            let (count, bytes) = r.large_held()
+            let .Some(part) = r.large(slide, 0, 1) else { return assert false }
+            assert count >= 1 && count <= MAX_LARGE_HELD && bytes <= MAX_LARGE_HELD_BYTES && part.bytes > 1_000_000 && part.bytes <= MAX_LARGE_BYTES
+        }
+        assert r.large(0, 0, 1).is_none()
+        // At most two wait: the first asked for gives way.
+        r.large.held = []
+        for slide in 0..3u64 { r.want_large(slide) }
+        assert make_wanted(mut r) && make_wanted(mut r) && !make_wanted(mut r)
+        assert r.large(0, 0, 1).is_none() && r.large(1, 0, 1).is_some() && r.large(2, 0, 1).is_some()
+    }
+}

@@ -12,6 +12,8 @@ priv const BUFFERS: u64 = 4
 /// Without a picture for this long there is no signal, whatever the driver says.
 priv const SILENT_NS: u64 = 2_000_000_000
 priv const LOOK_NS: u64 = 500_000_000
+priv const MEASURE_NS: u64 = 3_000_000_000
+priv const SETTLE: u64 = 3
 
 /// The bridge's word for an errno.
 pub fn refusal_of(code: i32) -> freemix.io.BridgeRefusal {
@@ -112,7 +114,8 @@ priv fn intervals(fd: i32, fourcc: u32, size: freemix.io.V4l2Size) -> freemix.io
 }
 
 /// Everything the chosen input offers, in the terms of `freemix.io`.
-pub fn offered(fd: i32, node: Node) -> Vec<freemix.io.CaptureFormat> needs { freemix.devices.V4l2Door } {
+/// `measure`: do not believe the rates that the driver names.
+pub fn offered(fd: i32, node: Node, input: u64 = 0, measure: bool = false) -> Vec<freemix.io.CaptureFormat> needs { freemix.devices.V4l2Door, std.sys.Clock } {
     let current = freemix.io.v4l2_typed(freemix.io.V4L2_G_FMT)
     let has = (try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_G_FMT, mut current)).is_ok()
     let now = freemix.io.v4l2_picture(current)
@@ -136,14 +139,51 @@ pub fn offered(fd: i32, node: Node) -> Vec<freemix.io.CaptureFormat> needs { fre
         for s in sizes { rows.push(freemix.io.V4l2RawSize { width: s.width, height: s.height, intervals: intervals(fd, fourcc, s) }) }
         formats.push(freemix.io.V4l2RawFormat { fourcc, sizes: move rows })
     }
-    freemix.io.v4l2_node_formats(freemix.io.V4l2RawNode {
+    if measure { return measured(fd, input) }
+    let listed = freemix.io.v4l2_node_formats(freemix.io.V4l2RawNode {
         path: node.path.clone(), driver: node.driver.clone(), card: node.card.clone(), bus_info: node.device.clone(), capture: true, formats: move formats,
         current: if has { .Some(freemix.io.V4l2CurrentFormat { width: now.width, height: now.height, field: now.field }) } else { .None }, no_signal: false,
     })
+    if listed.is_empty() { measured(fd, input) } else { move listed }
 }
 
 /// Whole pictures only: the show takes no fields.
 priv fn usable(f: freemix.io.CaptureFormat) -> bool { f.scan == .Progressive && f.width % 2 == 0 && f.height % 2 == 0 && f.width <= 4096 && f.height <= 4096 }
+
+/// What a driver that names no rate really delivers: its present format, with the rate of the first second of pictures by the
+/// driver's own clock. Empty if no pictures come.
+pub fn measured(fd: i32, input: u64) -> Vec<freemix.io.CaptureFormat> needs { freemix.devices.V4l2Door, std.sys.Clock } {
+    let body = freemix.io.v4l2_typed(freemix.io.V4L2_G_FMT)
+    if (try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_G_FMT, mut body)).is_err() { return [] }
+    let got = freemix.io.v4l2_picture(body)
+    let .Some(pixel) = (freemix.io.V4l2Fourcc { code: got.fourcc }).pixel_format() else { return [] }
+    if !(got.field is 0 | 1) || got.bytes == 0 || got.bytes > 64_000_000 { return [] }
+    let config = freemix.io.bridge_config("64x64@30:nv12") catch { _ => return [] }
+    let c = Camera { fd, input, got, from: pixel, config, color: freemix.video.camera_color(got.coding.bt709, got.coding.full) }
+    let rate: Option<freemix.types.FrameRate> = if (try c.run()).is_ok() { c.measure() } else { .None }
+    c.quiet()
+    let .Some(r) = rate else { return [] }
+    [freemix.io.CaptureFormat { width: got.width, height: got.height, rate: r, pixel_format: pixel, scan: .Progressive }].to_vec()
+}
+
+priv fn Camera.measure(mut c: Camera) -> Option<freemix.types.FrameRate> needs { freemix.devices.V4l2Door, std.sys.Clock } {
+    let until = std.sys.Clock.now() + MEASURE_NS
+    let seen = 0u64
+    let from: (u64, u64) = (0, 0)
+    while std.sys.Clock.now() < until {
+        let next = c.next(0, false) catch { _ => return .None }
+        let .Some((number, _)) = next else { std.sys.Clock.sleep(std.time.millis(2)); continue }
+        seen += 1
+        // The first ones are late while the device starts.
+        if seen == SETTLE { from = (number, c.stamp_us) }
+        if seen <= SETTLE { continue }
+        let us = c.stamp_us.saturating_sub(from.1)
+        // A driver that does not count gives every picture the same number.
+        let pictures = std.num.max<u64>(number.saturating_sub(from.0), seen - SETTLE)
+        if us >= 1_000_000 { return freemix.io.v4l2_measured_rate(pictures, us) }
+    }
+    .None
+}
 
 pub fn modes_of(formats: Vec<freemix.io.CaptureFormat>) -> Vec<freemix.io.BridgeMode> {
     let out: Vec<freemix.io.BridgeMode> = []
@@ -180,6 +220,7 @@ pub struct Camera {
     turns: u64 = 0
     pub seen_ns: u64 = 0
     looked_ns: u64 = 0
+    stamp_us: u64 = 0
     pub signal: bool = false
 }
 
@@ -214,10 +255,14 @@ priv fn agree(fd: i32, input: u64, f: freemix.io.CaptureFormat, config: freemix.
     if !same || got.width != f.width || got.height != f.height || !(got.field is 0 | 1) { fail .Refused(.Mode) }
     if got.bytes == 0 || got.bytes > 64_000_000 { fail .Refused(.Device) }
     let rate = freemix.io.v4l2_wished_rate(f.rate)
-    // A driver without the request has one rate, the one it listed.
+    // A driver without the request has one rate: the one it listed, or the one that was measured.
     let set = try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_S_PARM, mut rate)
     match set {
-        .Ok(_) => if !freemix.io.v4l2_same_rate(freemix.io.v4l2_interval(rate), f.rate) { fail .Refused(.Mode) },
+        .Ok(_) => {
+            let said = freemix.io.v4l2_interval(rate)
+            // Zero is no opinion.
+            if said.num != 0 && said.den != 0 && !freemix.io.v4l2_same_rate(said, f.rate) { fail .Refused(.Mode) }
+        },
         .Err(std.os.Errno { code }) => if refusal_of(code) != .Mode { fail .Refused(refusal_of(code)) },
     }
     Camera { fd, input, got, from: f.pixel_format, config, color: freemix.video.camera_color(got.coding.bt709, got.coding.full), seen_ns: now }
@@ -243,11 +288,18 @@ priv fn Camera.run(mut c: Camera) needs { freemix.devices.V4l2Door } fails { fre
 }
 
 pub fn Camera.stop(mut c: Camera) needs { freemix.devices.V4l2Door } {
+    c.quiet()
+    freemix.devices.V4l2Door.close(c.fd)
+}
+
+/// Ends the stream and gives the buffers back; the device stays open.
+priv fn Camera.quiet(mut c: Camera) needs { freemix.devices.V4l2Door } {
     let off = freemix.io.v4l2_typed(freemix.io.V4L2_STREAMOFF)
     let _ = try freemix.devices.V4l2Door.ask(c.fd, freemix.io.V4L2_STREAMOFF, mut off)
     for m in c.maps { freemix.devices.V4l2Door.unmap(m.0, m.1) }
     c.maps = []
-    freemix.devices.V4l2Door.close(c.fd)
+    let none = freemix.io.v4l2_request_buffers(0)
+    let _ = try freemix.devices.V4l2Door.ask(c.fd, freemix.io.V4L2_REQBUFS, mut none)
 }
 
 /// A buffer the driver has filled: its frame number and its bytes, or none if the camera marked it broken. `wanted` false gives the buffer
@@ -275,6 +327,7 @@ pub fn Camera.next(mut c: Camera, now: u64, wanted: bool) -> Option<(u64, Option
         if f.sequence > 0 { c.turns -= std.num.min<u64>(f.sequence, c.turns) }
     }
     c.last = f.sequence
+    c.stamp_us = f.stamp_us
     .Some((c.turns + f.sequence - std.num.min<u64>(c.first ?? 0, c.turns + f.sequence), move data))
 }
 
@@ -296,22 +349,25 @@ pub fn converted(from: freemix.io.CapturePixelFormat, got: freemix.io.V4l2Pictur
         let rgba: Vec<u8> = []
         if from == .Mjpeg { rgba = freemix.video.camera_jpeg_to_rgba(data, w, h)? } else {
             rgba = rows(data, w * 4, h, got.stride)?
-            freemix.video.swap_rb_inplace(mut rgba)
+            freemix.video.camera_pixels_inplace(mut rgba, true, true)
         }
         if pixel == .Nv12 { return freemix.video.rgba8_to_nv12(rgba, w.to_u32(), h.to_u32(), meta)? }
         if pixel == .Bgra8 { freemix.video.swap_rb_inplace(mut rgba) }
         return rgba
     }
+    if pixel != .Nv12 {
+        // Straight from the camera's own coding, once.
+        let layout: freemix.video.CameraLayout = if from == .Yuyv { .Yuyv } else { .Nv12 }
+        return freemix.video.camera_to_rgba(data, layout, w, h, got.stride, if got.coding.bt709 { .Bt709 } else { .Bt601 },
+            if got.coding.full { .Full } else { .Limited }, pixel == .Bgra8)?
+    }
     let nv12 = if from == .Yuyv { freemix.video.camera_yuyv_to_nv12(data, w, h, got.stride)? } else { rows(data, w, h * 3 / 2, got.stride)? }
     freemix.video.camera_nv12_to_rec709(mut nv12, w, h, color)?
-    if pixel == .Nv12 { return nv12 }
-    let rgba = freemix.video.nv12_to_rgba8(nv12, w.to_u32(), h.to_u32(), meta)?
-    if pixel == .Bgra8 { freemix.video.swap_rb_inplace(mut rgba) }
-    rgba
+    nv12
 }
 
 pub fn Camera.picture(c: Camera, move data: Vec<u8>) -> Vec<u8> fails { freemix.video.VideoError } {
-    converted(c.from, c.got, c.color, c.config.pixel, move data)?
+    converted(c.from, c.got, c.color, if c.config.ready { .Rgba8 } else { c.config.pixel }, move data)?
 }
 
 /// Without what a driver puts behind each row.

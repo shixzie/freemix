@@ -1,0 +1,17 @@
+namespace freemix.engine
+
+/// The house clock as hours, minutes, seconds and frames, for a display. While
+/// timecode is read it is the label itself, else the machine's clock with the
+/// last known offset, in the house's zone. `None` for a show without one.
+pub fn house_display(show: ShowState) -> Option<[u8; 4]> {
+    let .Some(setup) = show.house.setup else { return .None }
+    if show.house.sample is .Some(s) && s.phase is .Locked | .Holding && s.timecode is .Some(t) {
+        return .Some([t.hours, t.minutes, t.seconds, t.frames])
+    }
+    let utc = show.utc_ms? + (show.house.offset_ms ?? 0)
+    let ahead = setup.zone.at(std.i64.div_floor(utc, 1000)).utc_offset_seconds.to_i64() * 1000
+    let day = std.i64.rem_floor(utc + ahead, DAY_MS).to_u64()
+    // A label counts at most 30 frames a second, whatever the show's rate.
+    let rate = if setup.rate is .Some(n) { n.to_u64() } else { std.num.max(1, std.num.min(show.frame_rate.fps_nominal(), 30)) }
+    .Some([(day / 3_600_000).to_u8(), (day / 60_000 % 60).to_u8(), (day / 1_000 % 60).to_u8(), (day % 1_000 * rate / 1_000).to_u8()])
+}

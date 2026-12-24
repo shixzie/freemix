@@ -85,15 +85,48 @@ priv struct Patch {
     reads: u64 = EVERY_CHANNEL
 }
 
-/// What a mix-minus output must not hear: channels of a physical source.
+/// Channels of one physical source.
 @derive(Copy, Eq)
-priv struct Exclusion {
-    input: freemix.types.InputId
-    channels: u64
+priv struct ExcludedSource {
+    input: freemix.types.InputId = freemix.types.InputId { value: 0 }
+    channels: u64 = 0
 }
 
+/// `MAX_OWN_SOURCES` of one party, and one that an output and a channel leave out.
+priv const EXCLUDED_MOST: u64 = 10
+
+/// What a mix-minus must not hear. In the order of the inputs, each once, so
+/// two that leave out the same are equal.
+@derive(Copy, Eq)
+priv struct Exclusion {
+    parts: [ExcludedSource; 10] = [ExcludedSource {}; 10]
+    count: u64 = 0
+}
+
+/// False without room.
+priv fn exclude(mut x: Exclusion, part: ExcludedSource) -> bool {
+    let at = 0u64
+    while at < x.count && x.parts[at].input.value < part.input.value { at += 1 }
+    if at < x.count && x.parts[at].input == part.input {
+        x.parts[at].channels |= part.channels
+        return true
+    }
+    if x.count == EXCLUDED_MOST { return false }
+    let i = x.count
+    while i > at {
+        x.parts[i] = x.parts[i - 1]
+        i -= 1
+    }
+    x.parts[at] = part
+    x.count += 1
+    true
+}
+
+@budget(max_heap_allocs: 0)
 priv fn excludes(minus: Option<Exclusion>, heard: freemix.types.InputId, reads: u64) -> bool {
-    minus is .Some(x) && x.input == heard && (x.channels & reads) != 0
+    let .Some(x) = minus else { return false }
+    for i in 0..x.count { if x.parts[i].input == heard && (x.parts[i].channels & reads) != 0 { return true } }
+    false
 }
 
 // Front pair at unity, centre and surrounds at -3 dB, no LFE (BS.775). The

@@ -1,0 +1,82 @@
+namespace freemixd_main
+
+// TLS for telephone calls. Callers see the certificate of the web page. When that one is replaced, the worker that
+// read and checked the new files leaves a second copy here. Connections that are open keep the keys they have.
+
+priv struct PhoneIdentity {
+    server: Option<tls.TlsServer> = .None
+    until_ms: Option<u64> = .None
+}
+
+/// Whom we believe when we connect to the phone system or to a telephone. System roots unless `ca=FILE` was given.
+priv fn phone_roots(launch: PhoneLaunch) -> tls.TrustStore needs { std.sys.Fs } fails { WebError } {
+    if launch.registrar is .Some(r) && !r.ca.is_empty() {
+        let bad = WebError { message: "${SIP_REGISTRAR_OPTION}: ca=FILE is not a readable file with PEM certificates" }
+        let meta = std.sys.Fs.stat(r.ca) catch { _ => fail bad }
+        if meta.kind != .File || meta.len == 0 || meta.len > 1_048_576 { fail bad }
+        let pem = std.sys.Fs.read(r.ca) catch { _ => fail bad }
+        let store = tls.TrustStore.from_pem(pem.view_of()) catch { _ => fail bad }
+        if store.len() == 0 { fail bad }
+        return store
+    }
+    provide { std.sys.TlsRoots.Live } { tls.TrustStore.system() catch { _ => return tls.TrustStore.new() } }
+}
+
+priv fn phone_roots_now(launch: PhoneLaunch) -> tls.TrustStore needs { std.sys.Fs } { phone_roots(launch) catch { _ => tls.TrustStore.new() } }
+
+/// The name that the certificate at `at` must carry.
+priv fn phone_peer_name(launch: PhoneLaunch, at: std.sys.SocketAddr) -> str {
+    if launch.registrar is .Some(r) && freemix.sip.sip_listen_address(r.at) is .Some(there) && freemix.sip.sip_same_host(there, at) { return r.domain.clone() }
+    freemix.sip.sip_host_of(at)
+}
+
+priv fn phone_first_identity(launch: PhoneLaunch, gateway: Gateway) -> std.sync.Mutex<PhoneIdentity> needs { TlsRotation, std.sys.Fs, std.sys.Stdio } {
+    // Before the certificate is read, so that no replacement falls between the two.
+    TlsRotation.follow_phones(launch.tls is .Some(_))
+    if launch.tls is .None { return std.sync.Mutex.new<PhoneIdentity>(PhoneIdentity {}) }
+    match (try read_identity(gateway.chain.view_of(), gateway.key_path, gateway.covered)) {
+        .Ok(server) => std.sync.Mutex.new<PhoneIdentity>(PhoneIdentity { server: .Some(move server), until_ms: gateway_expiry(gateway) }),
+        .Err(why) => {
+            std.sys.Stdio.eprintln("freemixd: no phone calls over TLS: ${why.message}")
+            std.sync.Mutex.new<PhoneIdentity>(PhoneIdentity {})
+        }
+    }
+}
+
+priv fn drop_phone_server(move server: Option<tls.TlsServer>) { if move server is .Some(s) { s.close() } }
+
+priv fn release_phone_identity(move identity: std.sync.Mutex<PhoneIdentity>) {
+    let PhoneIdentity { server, .. } = std.sync.Mutex.into_inner<PhoneIdentity>(move identity)
+    drop_phone_server(move server)
+}
+
+priv fn renew_phone_identity(mut i: PhoneIdentity) needs { TlsRotation } {
+    let fresh = TlsRotation.take_phones()
+    if move fresh is .Some(given) {
+        let PhoneIdentity { server, until_ms } = move given
+        drop_phone_server(std.mem.replace<Option<tls.TlsServer>>(mut i.server, move server))
+        i.until_ms = until_ms
+    }
+}
+
+priv layer PhoneTls(launch: PhoneLaunch, gateway: Gateway): freemix.sip.SipTls needs { TlsRotation, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let identity: std.sync.Mutex<PhoneIdentity> = phone_first_identity(launch, gateway)
+    defer release_phone_identity(move identity)
+    let roots: tls.TrustStore = phone_roots_now(launch)
+
+    fn greet(seed: [u8; 32]) -> Option<tls.ServerHandshake> {
+        let now = wall_ms()
+        identity.with(|mut i: PhoneIdentity| -> Option<tls.ServerHandshake> {
+            renew_phone_identity(mut i)
+            if i.until_ms is .Some(until) && now >= until { return .None }
+            match i.server {
+                .Some(server) => .Some(server.handshake(seed)),
+                .None => .None,
+            }
+        })
+    }
+    fn trust(at: std.sys.SocketAddr) -> Option<tls.ClientConfig> {
+        let server_name = tls.ServerName.parse(phone_peer_name(launch, at)) catch { _ => return .None }
+        .Some(tls.ClientConfig { server_name, roots: roots.clone() })
+    }
+}

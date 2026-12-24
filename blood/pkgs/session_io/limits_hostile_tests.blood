@@ -1,0 +1,95 @@
+namespace freemix.session_io
+
+/// Knows one paired device beside the tokens of `bindings`.
+priv layer LhDevice: freemix.api.TokenAuthenticator needs { freemix.api.TokenAuthenticator } {
+    fn authenticate(token: str) -> Option<freemix.ingress.CallerContext> {
+        if token != "device" { return freemix.api.TokenAuthenticator.authenticate(token) }
+        .Some(freemix.ingress.CallerContext { principal_id: 77, session_id: 77, role: .Operator, web: true })
+    }
+}
+
+priv fn lh_polls(now: u64, count: u64) -> bool needs { SessionIo, std.sys.Clock } {
+    for _ in 0..250 {
+        if SessionIo.poll_once(now) == count { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "hostile: the token of a paired web device is a wrong token at the control port" {
+    let config = Config { ports: Ports { control: .Some(0) } }
+    provide {
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), LhDevice, BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config),
+    } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let ports = SessionIo.open()?
+        defer SessionIo.close()
+        let addr = std.sys.SocketAddr.localhost(ports.control ?? 0)
+        for token in ["device", "nobody"] {
+            let fd = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            send_text(fd, "Bearer ${token}\n${hello(.None)?}")?
+            assert closed_without_reply(fd, 0)? && freemix.server.SessionServer.session_count() == 0
+        }
+        assert freemix.server.SessionServer.metrics().sessions_admitted_total == 0
+    }
+}
+
+test "hostile: vMix clients that say nothing give way to a new one, and end by themselves" {
+    let config = Config { ports: Ports { control: .Some(0), vmix_tcp: .Some(0) }, trusted_vmix: .Some(caller(.Operator)), max_connections: 8 }
+    provide {
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config),
+    } {
+        let ports = SessionIo.open()?
+        defer SessionIo.close()
+        let addr = std.sys.SocketAddr.localhost(ports.vmix_tcp ?? 0)
+        let lamp = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move lamp)
+        assert lh_polls(1, 1)
+        let once = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move once)
+        assert lh_polls(2, 2)
+        let half = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move half)
+        assert lh_polls(3, 3)
+        let mute = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move mute)
+        assert lh_polls(4, 4)
+        send_text(lamp, "SUBSCRIBE TALLY\r\n")?
+        send_text(once, "VERSION\r\n")?
+        // Half a line is no line.
+        send_text(half, "VERSI")?
+        for _ in 0..20 { assert SessionIo.poll_once(5) == 4; std.sys.Clock.sleep(std.time.millis(1)) }
+        // The fifth takes the place of the third, which has waited longest without a word.
+        let fifth = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move fifth)
+        assert !vmix_still(half, 3 + VMIX_FIRST_MS)?
+        assert SessionIo.poll_once(3 + VMIX_FIRST_MS) == 4
+        assert vmix_still(lamp, 3 + VMIX_FIRST_MS)? && vmix_still(once, 3 + VMIX_FIRST_MS)?
+        // Nobody else waits: the silent end after a minute, the one that asked once later, the subscriber never.
+        assert SessionIo.poll_once(VMIX_SILENT_MS + 3) == 4 && SessionIo.poll_once(VMIX_SILENT_MS + 4) == 3
+        assert SessionIo.poll_once(VMIX_SILENT_MS + 3 + VMIX_FIRST_MS) == 2
+        assert SessionIo.poll_once(VMIX_IDLE_MS + 4) == 2 && SessionIo.poll_once(VMIX_IDLE_MS + 5) == 1
+        assert SessionIo.poll_once(VMIX_IDLE_MS * 100) == 1
+    }
+}
+
+/// Reads whatever came. False once the connection has ended.
+priv fn vmix_still(fd: std.os.Fd, now: u64) -> bool needs { std.sys.Net, std.sys.Clock, SessionIo } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let into = std.bytes.Bytes.new()
+    for _ in 0..20 {
+        let _ = SessionIo.poll_once(now)
+        match (try std.sys.Net.recv_upto(fd, mut into, 4_096)) {
+            .Ok(0) => return false,
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind, .. }) => if !(kind is .WouldBlock) { return false },
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
+}

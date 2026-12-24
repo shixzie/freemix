@@ -69,8 +69,8 @@ priv fn presenter_pane_collect(p: PresenterPane, mut m: PresenterMount) needs { 
 }
 
 /// Puts a picture up and returns its serial. The old one goes even if the new one cannot be loaded.
-priv fn presenter_draw(view: Ref, drawn: u64, shot: Option<PresenterShot>) -> u64 needs { OutputKit } {
-    let serial: u64 = if shot is .Some(one) && !one.bitmap.is_empty() { one.serial } else { 0 }
+priv fn presenter_draw(view: Ref, drawn: u64, there: bool, shot: Option<PresenterShot>) -> u64 needs { OutputKit } {
+    let serial: u64 = if there && shot is .Some(one) && !one.bitmap.is_empty() { one.serial } else { 0 }
     if serial == drawn { return drawn }
     let made: Option<Ref> = .None
     if serial != 0 && shot is .Some(one) {
@@ -92,8 +92,8 @@ priv fn paint_presenter(mut p: PresenterPane, m: PresenterMount, now_ms: u64) ne
     OutputKit.enable(p.decks.view, some)
     tool_line(mut p.line, presenter_line(m.state, m.data).pick(p.lang))
     let there = presenter_slide(m.state, m.data).is_some()
-    p.drawn_now = presenter_draw(p.now, p.drawn_now, if there { presenter_shot_copy(m.data.now) } else { .None })
-    p.drawn_after = presenter_draw(p.after, p.drawn_after, if there { presenter_shot_copy(m.data.after) } else { .None })
+    p.drawn_now = presenter_draw(p.now, p.drawn_now, there, m.data.now)
+    p.drawn_after = presenter_draw(p.after, p.drawn_after, there, m.data.after)
     tool_line(mut p.next, presenter_next(m.state, m.data).pick(p.lang))
     put(mut p.clock, presenter_clock(m.state, m.data, now_ms).pick(p.lang))
     put_field(p.go, m.state.go)

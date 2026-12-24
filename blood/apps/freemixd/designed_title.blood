@@ -27,6 +27,17 @@ priv fn saved_title_activation(show: freemix.engine.ShowState) -> Option<InputAc
     .Some(.Title { ticket: input_ticket(row), title })
 }
 
+/// A title from a template file does need a worker to read the file. Without media there is none, so the
+/// title says that it needs one, instead of staying empty without a word.
+priv fn refuse_title_files(mut live: MediaState, show: freemix.engine.ShowState) {
+    live.inactive_inputs.retain { f => f.offline != .Some(.NeedsNativeMedia) }
+    for row in show.inputs {
+        if row.lifecycle.closed || show.title_index(row.id) is .Some(_) { continue }
+        let .Some(.Title { title }) = row.saved_kind else { continue }
+        if title.design.is_none() { live.inactive_inputs.push(offline_status(row.id, "title", .NeedsNativeMedia)) }
+    }
+}
+
 // --------------------------- template documents ---------------------------
 
 priv fn hex_nibble(b: u8) -> Option<u64> {

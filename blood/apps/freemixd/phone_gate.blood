@@ -91,6 +91,8 @@ priv struct PhoneReceipt { who: str, key: str, action: freemix.protocol.PhoneAct
 
 pub struct PhoneState {
     switch: Option<freemix.sip.SipSwitch>
+    /// `--sip-dial` names numbers.
+    listed: bool = false
     people: Vec<PhonePerson> = []
     receipts: Vec<PhoneReceipt> = []
 }
@@ -263,6 +265,8 @@ priv fn phone_refused(why: freemix.sip.SipRefusal) -> PhoneFault {
         .Busy => phone_fault("conflict", "every line is taken"),
         .BadTarget => phone_fault("invalid_command", "dial a number that the registrar knows, or sip:who@address"),
         .NotAllowed => phone_fault("permission_denied", "the address is outside --sip-allow"),
+        .NotListed => phone_fault("permission_denied", "the number is not one of --sip-dial"),
+        .TooMany => phone_fault("rate_limited", "too many calls in a short time; wait a little"),
         .Off => phone_fault("unavailable", "this daemon takes no calls"),
     }
 }
@@ -339,7 +343,7 @@ priv fn phone_page(g: PhoneState, s: freemix.sip.SipSwitch, after: u64, server: 
     if status.registration is .Failed { status } { out.registration_status = .Some(status) }
     for c in status.calls {
         let row = freemix.protocol.PhoneCallRow {
-            call: c.call.id, incoming: c.call.incoming, name: c.call.name.clone(), number: c.call.number.clone(), held: c.call.our_hold, held_there: c.call.their_hold,
+            call: c.call.id, incoming: c.call.incoming, name: c.call.name.clone(), number: c.call.number.clone(), held: c.call.our_hold, held_there: c.call.their_hold, encrypted: c.call.encrypted,
             age_ms: now.saturating_sub(c.call.since_ms),
             state: match c.call.state { .Ringing => "ringing", .Dialling => "dialling", .RingingThere => "ringing_there", .Answered => "answered", _ => "talking" },
             codec: match c.call.media { .Some(m) => match m.codec { .Pcmu => "pcmu", .Pcma => "pcma", .Opus => "opus" }, .None => "" },
@@ -376,7 +380,10 @@ priv fn phone_answer(mut g: PhoneState, server: freemix.protocol.ServerIdentity,
             if r.action == request.action { done = .Some((r.call, true)) } else { fault = .Some(phone_fault("idempotency_conflict", "this key was used for another change")) }
         }
         if done is .None && fault is .None {
-            match (try phone_do(mut g, mut s, request.action, now)) {
+            // A person knows whom to call. A program may have it from whoever called.
+            let loose = request.agent == .Some(true) && request.action is .Dial { .. } && !g.listed
+            let tried: Result<u64, PhoneFault> = if loose { .Err(phone_fault("permission_denied", "agents may only dial numbers that --sip-dial lists")) } else { try phone_do(mut g, mut s, request.action, now) }
+            match tried {
                 .Ok(call) => {
                     done = .Some((call, false))
                     g.receipts.push(PhoneReceipt { who: who.clone(), key: key.clone(), action: request.action.clone(), call })
@@ -402,7 +409,7 @@ priv fn phone_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000
 
 priv fn phone_state(launch: PhoneLaunch, password: str, seed: Vec<u8>) -> std.sync.Mutex<Option<PhoneState>> {
     match phone_setup(launch, password) {
-        .Some(setup) => std.sync.Mutex.new(.Some(PhoneState { switch: .Some(freemix.sip.SipSwitch.new(move setup, seed.view_of())) })),
+        .Some(setup) => std.sync.Mutex.new(.Some(PhoneState { listed: !launch.dial.is_empty(), switch: .Some(freemix.sip.SipSwitch.new(move setup, seed.view_of())) })),
         .None => std.sync.Mutex.new(.None),
     }
 }
@@ -542,25 +549,28 @@ priv fn phone_codecs(mut codecs: Vec<PhoneCodec>, turn: PhoneTurn, now: u64) nee
 }
 
 /// The gateway's own thread. It owns the sockets, which are open already.
-priv fn phone_worker(sockets: freemix.sip.SipSockets, ending: std.sync.Atomic<bool>)
-    needs { PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.ProcSys } {
-    provide { freemix.process.Processes.Posix, freemix.sip.SipPeer.System } { provide { freemix.sip.SipWire.Live(sockets) } {
-        let codecs: Vec<PhoneCodec> = []
-        while !ending.load(.Acquire) {
-            let now = phone_now()
-            let input = PhoneRound { arrivals: freemix.sip.SipWire.poll() }
-            for c in mut codecs {
-                c.voice_in.pump(now)
-                input.voices.push((c.call, c.voice_in.take()))
-                for f in c.voice_out.pump(now) { input.frames.push((c.call, f.payload.clone())) }
-            }
-            let turn = phone_round_of(input)
-            for out in turn.outs { freemix.sip.SipWire.send(out) }
-            phone_codecs(mut codecs, turn, now)
-            std.sys.Clock.sleep(std.time.millis(if turn.calls > 0 { 5 } else { 20 }))
+priv fn phone_worker(sockets: freemix.sip.SipSockets, launch: PhoneLaunch, gateway: Gateway, ending: std.sync.Atomic<bool>)
+    needs { TlsRotation, std.sys.Stdio, PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.ProcSys } {
+    provide { freemix.process.Processes.Posix, freemix.sip.SipPeer.System, PhoneTls(launch, gateway) } { provide { freemix.sip.SipWire.Live(sockets) } { phone_rounds(ending) } }
+}
+
+priv fn phone_rounds(ending: std.sync.Atomic<bool>)
+    needs { freemix.sip.SipWire, freemix.process.Processes, PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Random, std.sys.Env, std.sys.Clock } {
+    let codecs: Vec<PhoneCodec> = []
+    while !ending.load(.Acquire) {
+        let now = phone_now()
+        let input = PhoneRound { arrivals: freemix.sip.SipWire.poll() }
+        for c in mut codecs {
+            c.voice_in.pump(now)
+            input.voices.push((c.call, c.voice_in.take()))
+            for f in c.voice_out.pump(now) { input.frames.push((c.call, f.payload.clone())) }
         }
-        phone_codecs(mut codecs, PhoneTurn {}, phone_now())
-        for out in phone_end() { freemix.sip.SipWire.send(out) }
-        freemix.sip.SipWire.close()
-    } }
+        let turn = phone_round_of(input)
+        for out in turn.outs { freemix.sip.SipWire.send(out) }
+        phone_codecs(mut codecs, turn, now)
+        std.sys.Clock.sleep(std.time.millis(if turn.calls > 0 { 5 } else { 20 }))
+    }
+    phone_codecs(mut codecs, PhoneTurn {}, phone_now())
+    for out in phone_end() { freemix.sip.SipWire.send(out) }
+    freemix.sip.SipWire.close()
 }

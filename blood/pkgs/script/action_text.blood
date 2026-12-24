@@ -1,0 +1,69 @@
+namespace freemix.script
+
+// An action as a line of the text language, for people who read what a run
+// did or would do. The line parses again to the same action, except for texts
+// that the language cannot spell.
+
+priv fn InputRef.source(input: InputRef) -> str {
+    match input { .Number(n) => "${n}", .Name(name) => action_quoted(name) }
+}
+
+priv fn action_quoted(text: str) -> str {
+    let out = "\""
+    for c: u32 in text.chars() {
+        if is_control(c) { out.push(" ") } else {
+            if c == 34 || c == 92 { out.push("\\") }
+            out.push_scalar(c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn ScriptAction.source(action: ScriptAction) -> str {
+    match action {
+        .Preview(input) => "preview ${input.source()}",
+        .Take { input, effect, frames } => {
+            let to = if input is .Some(i) { i.source() } else { "" }
+            match effect {
+                .Cut => if to.is_empty() { "cut" } else { "cut ${to}" },
+                .Transition(kind) => "transition ${kind.word()}, ${frames}${if to.is_empty() { "" } else { ", ${to}" }}",
+                .Stinger(slot) => "stinger ${slot}, ${frames}${if to.is_empty() { "" } else { ", ${to}" }}",
+            }
+        },
+        .OverlayOn { channel, input } => "overlay ${channel}, ${input.source()}",
+        .OverlayOff { channel } => "overlay_off ${channel}",
+        .TitleOn { input, channel } => "title_on ${input.source()}, ${channel}",
+        .TitleText { input, field, text } => "title_text ${input.source()}, ${field}, ${action_quoted(text)}",
+        .TitleNumber { input, field, add, value } => "${if add { "title_add" } else { "title_number" }} ${input.source()}, ${field}, ${value}",
+        .TitleOff(input) => "title_off ${input.source()}",
+        .FadeToBlack { active, frames } => "${if active { "ftb" } else { "ftb_off" }} ${frames}",
+        .PlaylistStart => "playlist_start",
+        .PlaylistStop => "playlist_stop",
+        .Gain { input, millidb } => "gain ${input.source()}, ${millidb}",
+        .Mute { input, muted } => "${if muted { "mute" } else { "unmute" }} ${input.source()}",
+        .Record { recorder, start } => "${if start { "record_start" } else { "record_stop" }} ${recorder}",
+        .Stream { target, start } => "${if start { "stream_start" } else { "stream_stop" }} ${target}",
+        .Media { input, operation } => match operation {
+            .Play => "play ${input.source()}",
+            .Pause => "pause ${input.source()}",
+            .Restart => "restart ${input.source()}",
+            .Seek(frame) => "seek ${input.source()}, ${frame}",
+        },
+        .Page { input, operation } => match operation {
+            .Next => "page_next ${input.source()}",
+            .Previous => "page_previous ${input.source()}",
+            .First => "page_first ${input.source()}",
+            .Last => "page_last ${input.source()}",
+            .Goto(page) => "page_goto ${input.source()}, ${page}",
+        },
+        .Clock { name, operation } => match operation {
+            .Start => "clock ${action_quoted(name)}, \"start\"",
+            .Pause => "clock ${action_quoted(name)}, \"pause\"",
+            .Reset => "clock ${action_quoted(name)}, \"reset\"",
+            .Set(ns) => "clock ${action_quoted(name)}, \"set\", ${ns}",
+            .Adjust(ns) => "clock ${action_quoted(name)}, \"adjust\", ${ns}",
+            .SetPreset(ns) => "clock ${action_quoted(name)}, \"preset\", ${ns}",
+        },
+    }
+}

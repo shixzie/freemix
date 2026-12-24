@@ -161,12 +161,22 @@ def samples():
             ("edit", title.encode()), ("template", b"{}"), ("pdf", pdf(200)), ("pptx", pptx(200)), ("odp", b"PK\3\4")]
 
 
+def real_samples():
+    """What other programs made: FM_VET_SAMPLES is a folder of such files, see vet_samples.sh."""
+    folder = os.environ.get("FM_VET_SAMPLES")
+    if not folder: return
+    kinds = {".odp": "odp", ".pptx": "pptx", ".pdf": "pdf", ".ttf": "font", ".otf": "font", ".ttc": "font", ".png": "picture", ".jpg": "picture", ".fmtitle": "template"}
+    for name in sorted(os.listdir(folder)):
+        with open(folder + "/" + name, "rb") as f: data = f.read()
+        yield kinds[os.path.splitext(name)[1]], data, name
+
+
 def costs():
     print("== one child, 20 times each")
-    for kind, data in samples():
+    for kind, data, *name in [*samples(), *real_samples()]:
         rows = [one(kind, data) for _ in range(20)]
         ms = sorted(r[1] for r in rows)
-        print("   %-10s %8d bytes  median %6.1f ms  worst %6.1f ms  %4d MiB  status %s" % (kind, len(data), ms[10], ms[-1], max(r[2] for r in rows), sorted({r[0] for r in rows})))
+        print("   %-10s %8d bytes  median %6.1f ms  worst %6.1f ms  %4d MiB  status %s  %s" % (kind, len(data), ms[10], ms[-1], max(r[2] for r in rows), sorted({r[0] for r in rows}), "".join(name)))
         check({r[0] for r in rows} == {0}, "%s: harmless input ends well: %s" % (kind, rows[0][3][-300:]))
         code = one(kind, data + (MARK + "-trap").encode(), {"FREEMIX_VET_SELFTEST": MARK})[0]
         check(code not in (0, 1, 2, 3), "%s: a trap shows in the status: %s" % (kind, code))

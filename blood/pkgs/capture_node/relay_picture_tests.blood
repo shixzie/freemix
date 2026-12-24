@@ -347,3 +347,87 @@ test "relay pictures: the workers' queue has a place for every input of a studio
         assert RelayWork.next().is_none()
     }
 }
+
+/// 100 KB pictures at 30 a second for 20 s over a link of `mbits`, `trip` ms there and back. What arrived in the last
+/// 15 s, the longest wait of one of them, and the rate at the end.
+priv fn relay_far_run(trip: u64, told: u64, mbits: u64) -> (u64, u64, u64) {
+    let p = RelayPace.new(100, freemix.types.FPS_30, 0)
+    let window = 2 + p.far(told * 1_000)
+    let flying: Vec<(u64, u64)> = []
+    let (free, sent, landed, worst): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let fresh = false
+    for ms in 1..20_000u64 {
+        while !flying.is_empty() && flying[0].1 <= ms {
+            let (sequence, at) = flying.try_remove(0) ?? break
+            p.confirmed(sequence)
+            if at > 5_000 { landed += 1 }
+        }
+        if ms % 33 == 0 {
+            if fresh && flying.len() >= window { p.crowded = true }
+            fresh = true
+        }
+        p.look(ms * 1_000_000)
+        if fresh && flying.len() < window && p.open(ms * 1_000_000) {
+            fresh = false
+            sent += 1
+            let bytes = std.num.min<u64>(p.budget(), 360_000)
+            p.sent(sent, bytes, ms * 1_000_000)
+            free = std.num.max<u64>(free, ms) + bytes * 8 / (mbits * 1_000)
+            flying.push((sent, free + trip))
+            if ms > 5_000 { worst = std.num.max<u64>(worst, free + trip - ms) }
+        }
+    }
+    (landed, worst, p.rate)
+}
+
+test "relay pictures: a far studio is not taken for a full link, and a full link at that distance still is one" {
+    let p = RelayPace.new(100, freemix.types.FPS_30, 0)
+    // A studio in the house changes nothing.
+    assert p.far(0) == 0 && p.far(5_000) == 0 && p.far(16_000) == 0
+    assert p.far(17_000) == 1 && p.far(80_000) == 3 && p.far(150_000) == 5 && p.far(60_000_000) == 15
+    for trip in [10u64, 80, 150, 300] {
+        let (landed, _, rate) = relay_far_run(trip, trip, 1_000)
+        assert landed >= 440 && rate >= 85_000_000
+    }
+    // Without the distance the same link looks full: this is what it fixes.
+    let (few, _, low) = relay_far_run(150, 0, 1_000)
+    assert few < 250 && low < 20_000_000
+    // 20 Mbit/s and 150 ms: the rate settles below the link, and no picture waits longer than half a second.
+    let (_, worst, slow) = relay_far_run(150, 150, 20)
+    assert slow <= 21_000_000 && slow >= 8_000_000 && worst <= 500
+}
+
+test "relay pictures: the studio tells the node how far it is, and the node lets that many more pictures travel" {
+    provide { PicturesRig } { provide { RelayTestLink, RelayTestGate } {
+        let p = pictures_pair(pictures_format(64, 64, .Bgra), 100)?
+        RelayTestWire.tune(1_048_576, 67_108_864)
+        // The second ping carries what the first one measured.
+        for _ in 0..2_500 { p.turn() }
+        assert p.node.trip_us > 0 && p.node.trip_us <= 5_000 && relay_node_window(p.node) == 2
+        for (trip, room) in [(150_000u64, 7u64), (0, 2)] {
+            let p = pictures_pair(pictures_format(64, 64, .Bgra), 100)?
+            RelayTestWire.tune(1_048_576, 67_108_864)
+            p.node.trip_us = trip
+            // From here on nothing comes back: only what is on its way counts.
+            for n in 1..=room + 2 {
+                let at = p.now_ms * 1_000_000 + RELAY_TEST_AHEAD
+                let _ = p.node.picture(p.stream, at.to_i64(), at, pictures_bgra(64, 64, n, 24))
+                for _ in 0..33 {
+                    let now = p.now_ms * 1_000_000 + RELAY_TEST_AHEAD
+                    while p.node.next_encode(now) is .Some(job) { p.node.finish_encode(RelayEncode.run(move job), now) }
+                    p.node.pump(now)
+                    p.now_ms += 1
+                }
+                let .Some(lane) = p.node.lane else { assert false; return }
+                assert relay_flying(lane, p.stream) == std.num.min<u64>(n, room)
+                let .Some(pace) = p.node.streams[0].pace else { assert false; return }
+                // Only a picture that found no room says that the link is full.
+                assert pace.crowded == (n == room + 2)
+            }
+            p.node.stop(p.now_ms * 1_000_000)
+            p.desk.close()
+        }
+        p.node.stop(p.now_ms * 1_000_000)
+        p.desk.close()
+    } }
+}

@@ -21,8 +21,9 @@ priv fn session_grants(options: DaemonRuntimeOptions, cwd: str) -> Vec<str> need
     }
     for grant in options.iso.grants { paths.push(grant.path.clone()) }
     if !options.iso.grants.is_empty() && options.iso.fallback is .Some(dir) { dirs.push(dir.clone()) }
-    // Direct recordings lie in the session that ran meanwhile, but have no part in its manifest.
+    // Direct and published recordings belong to the session that ran meanwhile.
     for grant in options.direct.grants { paths.push(grant.path.clone()) }
+    for grant in options.publishers.records { paths.push(grant.path.clone()) }
     let out: Vec<str> = []
     for path in paths {
         if (try iso_real_path(path, cwd)) is .Ok(real) {
@@ -103,6 +104,7 @@ priv fn recover_one_session(id: str, dirs: Vec<str>, mut claimed: Vec<str>, mut 
             return
         }
         m = freemix.record.repair_session(m, found, home)
+        find_session_copies(mut m, home, dirs)
         r.repaired += 1
     }
     for dir in homes {
@@ -143,6 +145,18 @@ priv fn find_session_takes(m: freemix.record.SessionManifest, home: str, dirs: V
         }
     }
     .Some(move out)
+}
+
+/// A copy that began after the manifest was last stored: the sheet beside it names the session.
+priv fn find_session_copies(mut m: freemix.record.SessionManifest, home: str, dirs: Vec<str>) needs { std.sys.Fs } {
+    for dir in dirs {
+        let .Ok(entries) = (try std.sys.Fs.list(dir)) else { continue }
+        for e in entries {
+            let movie = std.path.join(dir, e.name)
+            if e.kind != .File || !e.name.ends_with(".mp4") || (m.copies.any { c => freemix.record.absolute_path(home, c.file) == .Some(movie.clone()) }) { continue }
+            if sheet_of(movie) is .Some(s) && s.session == m.session { m.add_copy(s.input, movie, home) }
+        }
+    }
 }
 
 /// Every manifest copy is unreadable. The recordings in `home` that carry a

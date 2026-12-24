@@ -40,15 +40,15 @@ priv struct IntercomBooth {
     feeds: IntercomFeeds = IntercomFeeds {}
 }
 
-/// The mix of a show without guests and talk desk.
+/// The mix of a show without guests and talk desk. `nodes` are the returns to capture nodes.
 priv fn render_booth(mut live: MediaState, mut mixer: freemix.live_audio.LiveAudio, show: freemix.engine.ShowState,
-    project: freemix.model.Project, sources: [freemix.live_audio.SourceBlock]) -> freemix.live_audio.RenderReport
+    project: freemix.model.Project, sources: [freemix.live_audio.SourceBlock], nodes: [freemix.live_audio.ReturnPlan]) -> freemix.live_audio.RenderReport
     fails { freemix.live_audio.RenderError } {
-    if show.intercom.is_empty() {
+    if show.intercom.is_empty() && nodes.is_empty() {
         live.intercom.lines.clear()
         return mixer.render_with_headphones(show, sources, live.stingers.tracks, mut live.listeners)?
     }
-    mixer.render_with_intercom(project, show, sources, live.stingers.tracks, mut live.listeners, mut live.intercom.lines, [], [], [])?
+    mixer.render_with_intercom(project, show, sources, live.stingers.tracks, mut live.listeners, mut live.intercom.lines, nodes, [], [])?
 }
 
 /// After a tick that was mixed. A channel that no page may carry has no feed,

@@ -72,6 +72,7 @@ test "headphones: desk solos match the mixer's PFL and AFL through delay, DSP, g
         p.input_audio_strips[0].dsp.invert_polarity = true
         p.input_audio_strips[0].dsp.high_pass.enabled = true
         p.audio_groups.groups[0].gain = freemix.model.InputGainMilliDb(-3000)
+        grouped(mut show, p)
         let a = LiveAudio.new(p, show)?
         let h = worn()?
         for i in 0..12 {

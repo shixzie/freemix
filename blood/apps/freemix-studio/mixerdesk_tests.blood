@@ -19,6 +19,11 @@ priv fn mixt_aux(aux: u8) -> freemix.protocol.MixerAuxState {
     freemix.protocol.MixerAuxState { aux, name: "Bus ${mixer_letter(aux.to_u64() - 1)}", gain_millidb: 0, muted: false }
 }
 
+priv fn mixt_group(group: u8, name: str = "", strips: Vec<u64> = []) -> freemix.protocol.MixerGroupState {
+    freemix.protocol.MixerGroupState { group, used: !name.is_empty(), name: if name.is_empty() { "Group ${group}" } else { name.clone() }, gain_millidb: 0, muted: false,
+        soloed: false, parent: .None, strips: strips.map { id => input_wire(id) } }
+}
+
 /// The session on the aux page with aux C chosen.
 priv fn mixt_aux_open(data: MixerDeskData) -> MixerDeskState {
     let s = mixt_open(data)
@@ -36,10 +41,12 @@ priv fn mixt_data(count: u64) -> MixerDeskData {
     let buses: Vec<freemix.protocol.MixerBusState> = [freemix.protocol.MixerBusState { bus: freemix.protocol.WireBusId { value: 1 }, name: "Main", gain_millidb: 0, muted: false }]
     let master = freemix.protocol.MixerMasterState { gain_millidb: 0, muted: false }
     let replies: Vec<freemix.protocol.MixerReply> = [.Strips { offset: 0, total: count.to_u32(), soloed: 0, strips }, .Buses { offset: 0, total: 1, buses }]
+    let groups: Vec<freemix.protocol.MixerGroupState> = []
+    for i in 1..=4 { groups.push(mixt_group(i.to_u8())) }
     let auxiliary: Vec<freemix.protocol.MixerAuxState> = []
     for i in 1..=7 { auxiliary.push(mixt_aux(i.to_u8())) }
     for reply in replies {
-        let msg = freemix.protocol.MixerDeskMessage { request_id: "q", server: mixt_server("42"), revision: view.revision, master, auxiliary: auxiliary.clone(), reply: reply.clone() }
+        let msg = freemix.protocol.MixerDeskMessage { request_id: "q", server: mixt_server("42"), revision: view.revision, master, auxiliary: auxiliary.clone(), groups: groups.clone(), reply: reply.clone() }
         assert (try desk.install(msg)) == .Ok(true)
     }
     MixerDeskData { view, desk: .Some(desk), solo: .InPlace, audio_refusal: .None }
@@ -86,7 +93,7 @@ test "studio mixer desk: every setting becomes exactly its own command" {
     let .Some(desk) = data.desk else { return assert false }
     let target: MixerTarget = .Strip(2)
     let goals: Vec<(MixerSection, Vec<str>, u64)> = [
-        (.Level, ["-6,5", "-100", "12.34", "480", "off", "off"], 6),
+        (.Level, ["-6,5", "-100", "12.34", "480", "off", "off", "0"], 6),
         (.Sends, ["on", "off", "24", "off", "on", "0", "off", "off", "0", "off", "off", "0", "off", "off", "0", "off", "off", "0", "on", "on", "-96"], 6),
         (.Processing, ["on", "on", "1.5", "on", "120", "on", "on", "-40", "on", "off", "-3"], 8)]
     for goal in goals {
@@ -438,7 +445,7 @@ test "studio mixer desk: renaming an aux needs only the edit permission, and mix
     let other = mixt_data(1)
     other.audio_refusal = .Some("this session lacks the control_audio permission")
     let e = mixt_aux_open(other)
-    assert mixer_desk_hint(e, other).contains("rename this aux, but not mix")
+    assert mixer_desk_hint(e, other).contains("rename this channel, but not mix")
     mixt_press(mut e, other, MD_MUTE + 2)
     assert e.live.is_empty() && e.note.contains("Listen only") && !mixer_desk_grab(mut e, other, .Aux(3), 0.0)
     mixt_type(mut e, .Level, 1, "Stage")
@@ -481,4 +488,84 @@ test "studio mixer desk: two operators naming one aux is a conflict, but naming 
     mixt_step(mut data, [.Aux { state }])
     mixer_desk_sync(mut kept, data, 22)
     assert mixer_desk_next(mut kept, data).is_none() && kept.drafts[0].conflict && kept.note.contains("first")
+}
+
+test "studio mixer desk: a name makes a group, inputs join one at a time, and its controls act at once" {
+    let data = mixt_data(3)
+    let s = mixt_open(data)
+    s.bank = .Groups
+    assert mixer_desk_rows(s) == [MixerTarget.Group(1), .Group(2), .Group(3), .Group(4)].to_vec()
+    // A free group cannot be played, only named.
+    for tag in [MD_MUTE + 1, MD_SOLO + 1, MD_FADER + 1] {
+        mixt_press(mut s, data, tag, 100)
+        assert s.live.is_empty() && s.confirm.is_none() && s.note.contains("free")
+    }
+    assert !mixer_desk_grab(mut s, data, .Group(2), 0.0)
+    mixt_press(mut s, data, MD_ROW + 1)
+    assert s.chosen == .Group(2) && mixer_desk_detail(s).contains("type a name")
+    mixt_type(mut s, .Level, 0, "-3")
+    assert mixt_why(s, data).contains("needs a name")
+    mixt_type(mut s, .Level, 1, "Band")
+    let .Ok(steps) = mixer_desk_plan(s, data) else { return assert false }
+    assert steps.map({ step => step.command.clone() }) == [freemix.protocol.MixerCommand.Group { group: 2, change: .Create { name: "Band" } },
+        .Group { group: 2, change: .Gain { gain_millidb: -3_000 } }].to_vec()
+    // Making it is an edit of the project.
+    let shut = MixerDeskData { ..data.clone() }
+    shut.view.edit_refusal = .Some("the show is locked")
+    assert mixt_why(s, shut).contains("Names and groups are read-only")
+    // Once it exists its name can change, and an empty one deletes it.
+    mixt_step(mut data, [.Group { state: mixt_group(2, "Band", [1u64, 3].to_vec()) }])
+    s.drafts = []
+    mixer_desk_sync(mut s, data, 20)
+    assert mixer_desk_detail(s).contains("Group 2: Band") && mixer_desk_detail(s).contains("Cam 1, Cam 3")
+    for (name, wanted) in [("Brass", freemix.protocol.MixerCommand.Group { group: 2, change: .Name { name: "Brass" } }), ("", .Group { group: 2, change: .Delete })] {
+        mixt_type(mut s, .Level, 1, name)
+        let .Ok(next) = mixer_desk_plan(s, data) else { return assert false }
+        assert next.len() == 1 && next[0].command == wanted
+        s.drafts = []
+    }
+    // Mute acts at once, for every input in it.
+    mixt_press(mut s, data, MD_MUTE + 1)
+    let .Some(MixerSubmit { command, expected_revision: .None, token }) = mixer_desk_next(mut s, data) else { return assert false }
+    assert command == .Group { group: 2, change: .Mute { muted: true } } && mixer_desk_header(s, data).contains("1 group muted")
+    assert mixer_desk_answer(mut s, .Refused { token, issue: "unknown_strip_group" }) && mixer_desk_shown(s, .Group(2), .Mute) == 0
+    // A solo of a group can silence Program as a strip's can.
+    mixt_press(mut s, data, MD_SOLO + 1)
+    assert s.live.is_empty() && mixer_desk_solo_text(s, data).1
+    mixt_press(mut s, data, MD_SOLO + 1)
+    let .Some(solo) = mixer_desk_next(mut s, data) else { return assert false }
+    assert solo.command == .Group { group: 2, change: .Solo { soloed: true } } && mixer_desk_soloed(s) == 1
+}
+
+test "studio mixer desk: an input leaves its group before it joins another" {
+    let data = mixt_data(2)
+    let row = mixt_strip(2)
+    row.group = .Some(1)
+    mixt_step(mut data, [.Group { state: mixt_group(1, "Band", [2u64].to_vec()) }, .Group { state: mixt_group(4, "Desk") }, .Strip { state: row.clone() }])
+    let s = mixt_open(data)
+    s.chosen = .Strip(2)
+    assert mixer_desk_detail(s).contains("Group 1: Band also applies")
+    let leave = freemix.protocol.MixerCommand.Group { group: 1, change: .Strip { input: input_wire(2), member: false } }
+    let join = freemix.protocol.MixerCommand.Group { group: 4, change: .Strip { input: input_wire(2), member: true } }
+    for (text, wanted) in [("4", [leave.clone(), join.clone()].to_vec()), ("0", [leave.clone()].to_vec())] {
+        mixt_type(mut s, .Level, MIXER_GROUP_OF, text)
+        let .Ok(steps) = mixer_desk_plan(s, data) else { return assert false }
+        assert steps.map({ step => step.command.clone() }) == wanted
+        s.drafts = []
+    }
+    mixt_type(mut s, .Level, MIXER_GROUP_OF, "5")
+    assert mixt_why(s, data).contains("from 0 to 4")
+    // Both go out, one after the other, each on the desk the other left.
+    s.drafts = []
+    mixt_type(mut s, .Level, MIXER_GROUP_OF, "4")
+    mixt_press(mut s, data, MD_SET)
+    for (command, now) in [(leave, Option<u8>.None), (join, Option.Some(4u8))] {
+        let .Some(sent) = mixer_desk_next(mut s, data) else { return assert false }
+        assert sent.command == command && sent.expected_revision == .Some(data.view.revision)
+        row.group = now
+        mixt_step(mut data, [.Strip { state: row.clone() }])
+        assert mixer_desk_answer(mut s, .Accepted { token: sent.token, revision: data.view.revision })
+        mixer_desk_sync(mut s, data, 30)
+    }
+    assert s.drafts.is_empty() && s.steps.is_empty() && s.note.contains("Set.")
 }

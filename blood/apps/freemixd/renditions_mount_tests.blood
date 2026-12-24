@@ -67,7 +67,9 @@ test "rendition routing: one output feeds a whole ladder and retries a refused r
         show.switcher.streams[0].running = false
         encode_outputs(mut live, show, p, 284)
         update_publications(mut live, 284)
-        assert live.delivery.targets.is_empty() && live.delivery.routes.is_empty()
+        assert live.delivery.targets.is_empty() && live.delivery.routes.len() == 1 && live.delivery.left.len() == 1
+        update_publications(mut live, 284 + HLS_ENDED_MS)
+        assert live.delivery.routes.is_empty()
         assert service_outputs(mut live, true)
     } }
 }

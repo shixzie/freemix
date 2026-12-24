@@ -1,0 +1,230 @@
+namespace freemixd_main
+
+priv const FA_FILE: str = "/etc/freemix/added.json"
+priv const FA_MORE: str = "\"folders\":[{\"name\":\"desk\",\"path\":\"/srv/desk\"}],\"hosts\":[\"data.example.com\",\"other.example.com\"],\"secrets\":[{\"name\":\"key\",\"secret_env\":\"FREEMIXD_FEED_WEB\",\"host\":\"data.example.com\"}],\"sources\":[\"scores\"]"
+
+priv fn fa_text(more: str = FA_MORE) -> str {
+    "{\"version\":1,\"sources\":[${FEED_SOURCES}],\"titles\":[],\"additions\":{${more}}}"
+}
+
+/// Call it with a disk and the environment of `feed_env`.
+priv fn fa_launch(more: str = FA_MORE) -> FeedLaunch needs { std.sys.Fs, std.sys.Env } fails { FeedManifestError } {
+    plan_feeds(std.bytes.of_str(fa_text(more)).view_of(), "/show.freemix", feed_logins())?
+}
+
+priv fn fa_file(id: str = "extra", path: str = "names.csv") -> freemix.protocol.FeedDeskSpec {
+    freemix.protocol.FeedDeskSpec { id: id.clone(), folder: .Some("desk"), path: .Some(path.clone()), format: "csv", interval_ms: 1_000 }
+}
+
+priv fn fa_web(url: str, secret: Option<str> = .None) -> freemix.protocol.FeedDeskSpec {
+    freemix.protocol.FeedDeskSpec { id: "web", url: .Some(url.clone()), secret: secret.clone(), format: "json" }
+}
+
+priv fn fa_bind(id: str = "low", source: str = "extra") -> freemix.protocol.FeedDeskBind {
+    freemix.protocol.FeedDeskBind { id: id.clone(), source: source.clone(), input: freemix.protocol.WireInputId { value: 7 }, row: .Some(0), fields: [
+        freemix.protocol.FeedDeskBindField { field: 1, column: "name", kind: "text" }, freemix.protocol.FeedDeskBindField { field: 2, column: "score", kind: "number" }] }
+}
+
+priv fn fa_ask(show: freemix.engine.ShowState, ask: freemix.protocol.FeedDeskAsk, role: freemix.protocol.Role = .Admin) -> freemix.protocol.FeedDeskReply
+    needs { DataFeeds, freemix.auth.AuthGate } {
+    match fd_ask(show, fd_caller(role), ask) { .Some(msg) => msg.reply.clone(), .None => .Refused { fault: .NotReady } }
+}
+
+priv fn fa_run() -> u64 needs { DataFeeds } { if DataFeeds.desk() is .Some(view) { view.run } else { 0 } }
+
+priv fn fa_add(show: freemix.engine.ShowState, source: freemix.protocol.FeedDeskSpec) -> freemix.protocol.FeedDeskReply needs { DataFeeds, freemix.auth.AuthGate } {
+    fa_ask(show, .Add { run: fa_run(), source: source.clone() })
+}
+priv fn fa_map(show: freemix.engine.ShowState, mapping: freemix.protocol.FeedDeskBind) -> freemix.protocol.FeedDeskReply needs { DataFeeds, freemix.auth.AuthGate } {
+    fa_ask(show, .Bind { run: fa_run(), mapping: mapping.clone() })
+}
+priv fn fa_drop(show: freemix.engine.ShowState, id: str, mapping: bool) -> freemix.protocol.FeedDeskReply needs { DataFeeds, freemix.auth.AuthGate } {
+    fa_ask(show, .Drop { run: fa_run(), id: id.clone(), mapping })
+}
+
+/// One turn of the desk, and the two reads it asks for: `scores` of the launch file is polled too.
+priv fn fa_turn(mut desk: FeedDesk, launch: FeedLaunch, now: u64, body: str = "") needs { DataFeeds } {
+    feed_turn_at(mut desk, launch, now)
+    if body.is_empty() { return }
+    for _ in 0..2 {
+        let .Some(job) = DataFeeds.next_job() else { return }
+        provide { FaDisk(body), freemix.data.ProviderTrial.Off } { DataFeeds.finish_job(job.run_tried()) }
+    }
+    feed_turn_at(mut desk, launch, now + 60)
+}
+
+priv layer FaDisk(body: str): freemix.data.ProviderIo {
+    fn read(target: freemix.data.ProviderTarget) -> Vec<u8> fails { freemix.data.ProviderFault } {
+        if body == "gone" { fail freemix.data.ProviderFault.NotFound }
+        std.bytes.of_str(body)
+    }
+}
+
+test "feed additions: a source is added, mapped, fills a title and is taken back" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        std.sys.Fs.make_dir_all("/srv/desk")?
+        let launch = fa_launch()?
+        provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+            let show = feed_show(4, 9)
+            let desk = FeedDesk {}
+            DataFeeds.open_pushes(0)
+            assert fa_add(show, fa_file()) == .Kept { id: "extra" }
+            assert fa_add(show, fa_file()) == .Refused { fault: .IdTaken }
+            assert fa_map(show, fa_bind()) == .Kept { id: "low" }
+            assert fa_map(show, fa_bind("two")) == .Refused { fault: .InputTaken }
+            // A file counts once two reads agree.
+            fa_turn(mut desk, launch, 1_000, "name,score\nAna,3\n")
+            fa_turn(mut desk, launch, 1_200, "name,score\nAna,3\n")
+            let .Some(batch) = DataFeeds.ready() else { fail NotFound {} }
+            assert fd_name(batch) == "Ana" && batch.binding.generation == 4 && batch.current(show)
+            assert DataFeeds.settle(batch.id, .Applied { revision: 10 })
+            assert fa_drop(show, "extra", false) == .Refused { fault: .InUse }
+            assert fa_drop(show, "low", true) == .Kept { id: "low" }
+            // The mapping just dropped may still be written: its name waits a turn.
+            assert fa_map(show, fa_bind()) == .Refused { fault: .Busy }
+            assert fa_ask(show, .Mappings { start: 0 }) is .Mappings { total, .. } && total == 0
+            assert fa_drop(show, "extra", false) == .Kept { id: "extra" }
+            fa_turn(mut desk, launch, 2_000)
+            fa_turn(mut desk, launch, 2_100)
+            fa_turn(mut desk, launch, 2_200)
+            assert DataFeeds.ready() is .None
+            // The number is used again, by a mapping of a source of the launch file.
+            assert fa_map(show, fa_bind("low", "scores")) == .Kept { id: "low" }
+            assert fa_ask(show, .Mappings { start: 0 }) is .Mappings { rows, .. } && rows.len() == 1 && rows[0].source == "scores"
+        }
+    }
+}
+
+test "feed additions: only what the launch file names can be reached, and only by an editor" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        std.sys.Fs.make_dir_all("/srv/desk")?
+        let launch = fa_launch()?
+        provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+            let show = feed_show(4, 9)
+            DataFeeds.open_pushes(0)
+            for role in [freemix.protocol.Role.Viewer, .Operator, .Audio] {
+                assert fa_ask(show, .Grants, role) == .Refused { fault: .Denied }
+                assert fa_ask(show, .Test { source: fa_file() }, role) == .Refused { fault: .Denied }
+                assert fa_ask(show, .Add { run: fa_run(), source: fa_file() }, role) == .Refused { fault: .Denied }
+            }
+            let web = fd_caller(.Admin)
+            web.web = true
+            assert fd_ask(show, web, .Test { source: fa_file() }) is .Some(no) && no.reply == .Refused { fault: .Denied }
+            for (source, fault) in [
+                (fa_file("extra", "../secret.csv"), freemix.protocol.FeedDeskFault.BadSource), (fa_file("extra", "/etc/passwd"), .BadSource),
+                (freemix.protocol.FeedDeskSpec { folder: .Some("home"), ..fa_file() }, .NotAllowed),
+                (freemix.protocol.FeedDeskSpec { format: "exe", ..fa_file() }, .BadSource),
+                (fa_web("http://data.example.com/a"), .BadSource), (fa_web("https://127.0.0.1/a"), .NotAllowed), (fa_web("https://169.254.169.254/latest"), .NotAllowed),
+                (fa_web("https://data.example.com.evil.test/a"), .NotAllowed), (fa_web("https://data.example.com:8443/a"), .NotAllowed),
+                (fa_web("https://evil.test/data.example.com"), .NotAllowed), (fa_web("https://u:p@data.example.com/a"), .BadSource),
+                (fa_web("https://data.example.com/a?api_key=1"), .BadSource), (fa_web("https://data.example.com/a", .Some("other")), .NotAllowed),
+                // The secret is for one host only.
+                (fa_web("https://other.example.com/a", .Some("key")), .NotAllowed),
+            ] {
+                assert fa_add(show, source) == .Refused { fault }
+                assert fa_ask(show, .Test { source: source.clone() }) == .Refused { fault }
+            }
+            assert fa_add(show, fa_web("https://DATA.example.com/a", .Some("key"))) == .Kept { id: "web" }
+            assert fa_ask(show, .Add { run: 1, source: fa_file() }) == .Refused { fault: .Stale }
+            assert fa_map(show, fa_bind("low", "nobody")) == .Refused { fault: .Unknown }
+            // `live` is in the launch file, but not in the list of what may be mapped.
+            assert fa_map(show, fa_bind("low", "live")) == .Refused { fault: .NotAllowed }
+            let wrong = fa_bind("low", "scores")
+            wrong.fields[0].kind = "number"
+            assert fa_map(show, wrong) == .Refused { fault: .BadMapping }
+            show.inputs[0].locked = true
+            assert fa_map(show, fa_bind("low", "scores")) == .Refused { fault: .Locked }
+            assert fa_drop(show, "scores", false) == .Refused { fault: .NotAdded }
+            assert fa_ask(show, .Grants) is .Grants { grants } && !grants.saved && grants.sources == ["web"].to_vec() && grants.open == ["scores"].to_vec()
+                && !std.json.encode(grants).contains("/srv") && !std.json.encode(grants).contains(FEED_BEARER)
+        }
+    }
+}
+
+test "feed additions: a test reads once, shows rows or the fault, and keeps nothing" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        std.sys.Fs.make_dir_all("/srv/desk")?
+        let launch = fa_launch()?
+        provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+            let show = feed_show(4, 9)
+            DataFeeds.open_pushes(0)
+            DataFeeds.tick(5_000)
+            assert fa_ask(show, .Test { source: fa_file() }) is .Test { found } && !found.ready
+            // Another waits for the first.
+            assert fa_ask(show, .Test { source: fa_file("b") }) == .Refused { fault: .Busy }
+            provide { FaDisk("name,score\n\"A \"\"b\"\"\",1\nBo,2\nCy,3\nDi,4\nEd,5\nFi,6\n"), freemix.data.ProviderTrial.Off } { if DataFeeds.next_job() is .Some(job) { DataFeeds.finish_job(job.run_tried()) } }
+            assert fa_ask(show, .Test { source: fa_file() }) is .Test { found } && found.ready && found.rows == 6 && found.columns == ["name", "score"].to_vec()
+                && found.sample.len() == 5 && found.sample[0] == ["A \"b\"", "1"].to_vec()
+            DataFeeds.tick(7_000)
+            assert fa_ask(show, .Test { source: fa_file("b") }) is .Test { found } && !found.ready
+            provide { FaDisk("gone"), freemix.data.ProviderTrial.Off } { if DataFeeds.next_job() is .Some(job) { DataFeeds.finish_job(job.run_tried()) } }
+            assert fa_ask(show, .Test { source: fa_file("b") }) is .Test { found } && found.fault == .Some("not_found") && found.sample.is_empty()
+            assert fa_ask(show, .Grants) is .Grants { grants } && grants.sources.is_empty()
+            assert fa_ask(show, .Sources { start: 0 }) is .Sources { total, .. } && total == 0
+        }
+    }
+}
+
+test "feed additions: they are written for the owner only and come back, as far as they are still granted" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        std.sys.Fs.make_dir_all("/srv/desk")?
+        std.sys.Fs.make_dir_all("/etc/freemix")?
+        let more = "${FA_MORE},\"file\":\"${FA_FILE}\""
+        let launch = fa_launch(more)?
+        let show = feed_show(4, 9)
+        provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+            DataFeeds.open_pushes(0)
+            assert fa_ask(show, .Grants) is .Grants { grants } && grants.saved
+            assert fa_add(show, fa_file()) == .Kept { id: "extra" } && fa_add(show, fa_web("https://other.example.com/a")) == .Kept { id: "web" }
+            assert fa_map(show, fa_bind()) == .Kept { id: "low" }
+            assert fa_ask(show, .Grants) is .Grants { grants } && !grants.saved
+            save_added_feeds(launch)
+            assert fa_ask(show, .Grants) is .Grants { grants } && grants.saved
+        }
+        let again = fa_launch(more)?
+        assert again.links.len() == 1 && again.links[0].spec.id == "low" && again.grants.ids().contains("extra") && again.grants.ids().contains("web")
+        // The operator takes a host away: what used it is gone, the rest stays.
+        let less = fa_launch(std.text.replace(more, ",\"other.example.com\"", ""))?
+        assert !less.grants.ids().contains("web") && less.links.len() == 1
+        // A file changed by hand is left alone.
+        provide { DataFeeds.Live(again), freemix.auth.AuthGate.Memory } {
+            DataFeeds.open_pushes(0)
+            assert fa_drop(show, "web", false) == .Kept { id: "web" }
+            assert write_private(FA_FILE, "{\"version\":1,\"project\":\"/show.freemix\",\"sources\":[],\"mappings\":[]}")
+            save_added_feeds(again)
+            assert fa_ask(show, .Grants) is .Grants { grants } && !grants.saved
+            assert std.sys.Fs.read_regular_bounded_nofollow(FA_FILE, 4_096)?.to_str()?.contains("\"sources\":[]")
+        }
+        // Another project's.
+        assert write_private(FA_FILE, "{\"version\":1,\"project\":\"/other.freemix\"}")
+        assert (try fa_launch(more)) is .Err(.AddedFile)
+        for bad in ["\"folders\":[{\"name\":\"desk\",\"path\":\"relative\"}]", "\"hosts\":[\"localhost\"]", "\"hosts\":[\"10.0.0.1\"]", "\"sources\":[\"nobody\"]",
+            "\"secrets\":[{\"name\":\"key\",\"secret_env\":\"FREEMIXD_FEED_WEB\",\"host\":\"data.example.com\"}]"] {
+            assert (try fa_launch(bad)) is .Err(.Additions)
+        }
+    }
+}
+
+test "feed additions: a title is held as asked and writes again after resume" {
+    let launch = feed_launch("live")?
+    provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+        let desk = FeedDesk {}
+        let show = feed_show(4, 9)
+        fd_open(mut desk, launch, show)
+        assert fd_send(show, .Graphics, fd_order(show, .Hold)?) is .None
+        // The write that waited was taken back.
+        assert DataFeeds.ready() is .None
+        feed_turn_at(mut desk, launch, 100)
+        assert DataFeeds.ready() is .None
+        let (state, d) = fd_row(show)?
+        assert state == .Held && state.held() && d.last is .Some(last) && last.result is .Done
+        assert fd_send(show, .Graphics, fd_order(show, .Hold)?) == .Some(.Stale)
+        assert fd_send(show, .Graphics, fd_order(show, .Resume { title_revision: 9 })?) is .None
+        feed_turn_at(mut desk, launch, 200)
+        assert DataFeeds.ready() is .Some(batch) && fd_name(batch) == "Ana"
+    }
+}

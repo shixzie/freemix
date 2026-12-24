@@ -17,6 +17,9 @@ priv fn feed_page_fault(fault: freemix.protocol.FeedDeskFault) -> freemix.ui.Gui
         .NotHeld => freemix.ui.guide_text("This feed is not on hold.", "Esta fuente no está en pausa."),
         .KeyColumn => freemix.ui.guide_text("This feed has no key column. Choose a row instead.", "Esta fuente no tiene columna clave. Elige una fila."),
         .Closing => freemix.ui.guide_text("The server is closing its data feeds.", "El servidor está cerrando las fuentes de datos."),
+        // Answers to what this page never asks.
+        .NoAdditions | .NotAllowed | .BadSource | .BadMapping | .IdTaken | .InputTaken | .InUse | .Full | .NotAdded =>
+            freemix.ui.guide_text("The server refused this.", "El servidor lo rechazó."),
     }
 }
 
@@ -46,6 +49,7 @@ priv fn feed_page_state_words(state: freemix.protocol.FeedDeskState) -> freemix.
         .Blocked => freemix.ui.guide_text("ROW WITHHELD: a field cannot be used", "FILA RETENIDA: un campo no sirve"),
         .Conflict => freemix.ui.guide_text("ON HOLD: someone edited a mapped field", "EN PAUSA: alguien editó un campo vinculado"),
         .Refused => freemix.ui.guide_text("ON HOLD: the title refused the data", "EN PAUSA: el título rechazó los datos"),
+        .Held => freemix.ui.guide_text("ON HOLD: someone asked for it", "EN PAUSA: alguien lo pidió"),
         .Detached => freemix.ui.guide_text("OFF: the title was removed or replaced", "APAGADA: el título se quitó o se cambió"),
     }
 }
@@ -77,7 +81,11 @@ priv fn feed_page_reason(token: str) -> freemix.ui.GuideText {
         "table_limit" => freemix.ui.guide_text("it has too many rows or columns", "tiene demasiadas filas o columnas"),
         "cancelled" => freemix.ui.guide_text("the read was cancelled", "la lectura se canceló"),
         "login_refused" => freemix.ui.guide_text("it refused the login", "rechazó el inicio de sesión"),
-        "login_needs_tls" => freemix.ui.guide_text("it asks for a login that is not safe without TLS", "pide un inicio de sesión inseguro sin TLS"),
+        "login_needs_tls" => freemix.ui.guide_text("it wants the password itself, which is never sent without TLS: turn TLS on for this source, or sign in to the server once over TLS with the same login", "pide la contraseña misma, que nunca se envía sin TLS: activa TLS en esta fuente o inicia sesión una vez en el servidor por TLS con el mismo usuario"),
+        "checker_failed" => freemix.ui.guide_text("its data made the checker fail and was not read", "sus datos hicieron fallar al verificador y no se leyeron"),
+        "checker_too_slow" => freemix.ui.guide_text("its data took too long to check", "sus datos tardaron demasiado en verificarse"),
+        "checker_busy" => freemix.ui.guide_text("too much is being checked; it will be tried again", "se están verificando demasiadas cosas; se intentará de nuevo"),
+        "checker_missing" => freemix.ui.guide_text("the checker could not be started", "no se pudo iniciar el verificador"),
         "unsupported" => freemix.ui.guide_text("it uses something that is not supported", "usa algo que no se admite"),
         _ => freemix.ui.guide_text("it failed (${token})", "falló (${token})"),
     }
@@ -93,6 +101,7 @@ priv fn feed_page_kind(kind: str) -> freemix.ui.GuideText {
         "social" => freemix.ui.guide_text("Approved messages", "Mensajes aprobados"),
         "lines" => freemix.ui.guide_text("line stream", "flujo de líneas"),
         "websocket" => freemix.ui.guide_text("WebSocket", "WebSocket"),
+        "zoom" => freemix.ui.guide_text("Zoom meeting chat", "Chat de reunión de Zoom"),
         "irc" => freemix.ui.guide_text("IRC chat", "chat IRC"),
         _ => freemix.ui.guide_text(kind, kind),
     }

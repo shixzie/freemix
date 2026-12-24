@@ -11,6 +11,8 @@ pub const SIP_GIVE_UP_MS: u64 = 32_000
 pub struct SipFlow {
     pub tcp: bool
     pub at: std.sys.SocketAddr
+    /// A TCP connection inside TLS.
+    pub tls: bool = false
 }
 
 pub struct SipSend {

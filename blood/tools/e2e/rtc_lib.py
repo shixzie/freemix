@@ -42,8 +42,9 @@ def voice(path, tone):
 
 
 class Studio:
-    def __init__(self, name, inputs, rules=(), extra=(), rtc="127.0.0.1", web="127.0.0.1", env={}):
-        """`inputs` carry guests: silent colour inputs, made here. `web` is where the page is served."""
+    def __init__(self, name, inputs, rules=(), extra=(), rtc="127.0.0.1", web="127.0.0.1", env={}, tls=None):
+        """`inputs` carry guests: silent colour inputs, made here. `web` is where the page is served, with a
+        certificate of the daemon's own, or with `tls`, the files of one and its key."""
         self.name, self.inputs = name, inputs
         self.web, self.control = free_port(), free_port()
         self.rtc = free_port(socket.SOCK_DGRAM)
@@ -54,7 +55,7 @@ class Studio:
         subprocess.run([BIN + "/freemix-cli", "new", self.bundle], check=True, stdout=subprocess.DEVNULL)
         self.prepare(rules)
         words = [BIN + "/freemixd", "serve", self.bundle, "--native-media", "--web-listen", "%s:%d" % (web, self.web), "--control-listen", "127.0.0.1:%d" % self.control,
-                 "--web-state-dir", self.state, "--web-tls", "--web-host", HOST, "--web-host", "127.0.0.1",
+                 "--web-state-dir", self.state, *(["--web-tls-cert", tls[0], "--web-tls-key", tls[1]] if tls else ["--web-tls"]), "--web-host", HOST, "--web-host", "127.0.0.1",
                  "--guest-voice", ",".join(map(str, inputs)), "--record-program", self.record]
         if rtc:
             words += ["--guest-rtc", "%s:%d" % (rtc, self.rtc)]

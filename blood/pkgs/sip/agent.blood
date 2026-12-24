@@ -16,6 +16,10 @@ priv const RING_AGAIN_MS: u64 = 50_000
 /// Requests from outside any call that are looked at in a second.
 priv const STRANGERS_PER_S: u64 = 200
 priv const REGISTER_AGAIN_MS: u64 = 30_000
+/// A refused password is tried again ever later, or the phone system locks the account or the address.
+priv const REGISTER_LATEST_MS: u64 = 1_800_000
+/// Keeps a router's way open between the registrar and us (RFC 5626 §3.5).
+priv const OPEN_WAY_MS: u64 = 20_000
 priv const ALLOW: str = "INVITE, ACK, CANCEL, BYE, OPTIONS, INFO"
 
 pub struct SipRegistrar {
@@ -41,11 +45,19 @@ pub struct SipConfig {
     /// How long an incoming call may ring, and one of ours.
     pub ring_ms: u64 = 180_000
     pub dial_ms: u64 = 180_000
+    /// Where TLS connections are taken, on the same address.
+    pub tls_port: Option<u16> = .None
+    /// Nothing but calls whose signalling and sound are both encrypted.
+    pub encrypted: bool = false
+    pub limits: SipLimits = SipLimits {}
+    /// The numbers that may be called, see `sip_listed`. Empty means all.
+    pub numbers: Vec<str> = []
 }
 
 /// A copy, which nothing makes by accident: it holds the password.
 pub fn SipConfig.again(c: SipConfig) -> SipConfig {
-    let out = SipConfig { user: c.user.clone(), at: c.at, allow: c.allow.clone(), codecs: c.codecs.clone(), max_calls: c.max_calls, media_port: c.media_port, ring_ms: c.ring_ms, dial_ms: c.dial_ms }
+    let out = SipConfig { user: c.user.clone(), at: c.at, allow: c.allow.clone(), codecs: c.codecs.clone(), max_calls: c.max_calls, media_port: c.media_port, ring_ms: c.ring_ms, dial_ms: c.dial_ms,
+        tls_port: c.tls_port, encrypted: c.encrypted, limits: c.limits, numbers: c.numbers.clone() }
     if c.registrar is .Some(r) {
         out.registrar = .Some(SipRegistrar { domain: r.domain.clone(), flow: r.flow, user: r.user.clone(), login: r.login.clone(), secret: r.secret.again(), expires_s: r.expires_s })
     }
@@ -89,6 +101,10 @@ pub enum SipRefusal {
     BadTarget
     /// Neither the registrar nor an allowed address.
     NotAllowed
+    /// Not one of `SipConfig.numbers`.
+    NotListed
+    /// More calls than `SipLimits.dials` in a short time.
+    TooMany
     Off
 }
 
@@ -107,6 +123,8 @@ pub struct SipCallView {
     pub media: Option<SipMedia>
     pub our_hold: bool
     pub their_hold: bool
+    /// Signalling and sound both.
+    pub encrypted: bool
     pub since_ms: u64
 }
 
@@ -155,6 +173,11 @@ priv struct SipDialog {
     began_ms: u64
     alive_ms: u64 = 0
     linger_ms: u64 = 0
+    /// Of an encrypted call. Ours stay the same as long as it lasts.
+    ours: Option<SipKeys> = .None
+    theirs: Option<SipKeys> = .None
+    lock_tag: str = "1"
+    keys: u64 = 0
 }
 
 /// What the registrar knows of us. Without a registrar it stays off.
@@ -172,6 +195,11 @@ priv struct SipBinding {
     next_ms: u64 = 0
     leaving: bool = false
     state: SipRegistration = .None
+    /// Refusals in a row.
+    wrong: u64 = 0
+    /// Where the registrar sees us, when that is not our own address.
+    outside: Option<std.sys.SocketAddr> = .None
+    open_ms: u64 = 0
 }
 
 pub struct SipAgent {
@@ -188,6 +216,12 @@ pub struct SipAgent {
     priv strangers: u64 = 0
     pub refused: u64 = 0
     pub malformed: u64 = 0
+    /// Requests beyond `SipLimits`.
+    pub limited: u64 = 0
+    priv invites_each: SipMeters = SipMeters.new()
+    priv invites_all: SipMeters = SipMeters.new()
+    priv requests_each: SipMeters = SipMeters.new()
+    priv dials: SipMeters = SipMeters.new()
 }
 
 /// `seed` is 32 random bytes; every tag and branch comes from it.
@@ -255,10 +289,17 @@ pub fn SipAgent.calls(u: SipAgent) -> Vec<SipCallView> {
         let uri = sip_address(c.them)
         out.push(SipCallView {
             id: c.id, incoming: c.incoming, state: c.state, name: shown(sip_display_name(c.them)), number: shown(uri), place: c.place, media: c.media,
-            our_hold: c.our_hold, their_hold: if c.media is .Some(m) { !m.hears } else { false }, since_ms: c.began_ms,
+            our_hold: c.our_hold, their_hold: if c.media is .Some(m) { !m.hears } else { false },
+            encrypted: c.ours is .Some(_) && c.theirs is .Some(_) && (if c.incoming { c.answer_flow.tls } else { c.flow.tls }), since_ms: c.began_ms,
         })
     }
     out
+}
+
+/// Our keys and theirs, for the sound of an encrypted call.
+pub fn SipAgent.keys(u: SipAgent, id: u64) -> Option<(SipKeys, SipKeys)> {
+    for c in u.calls { if c.id == id && c.ours is .Some(a) && c.theirs is .Some(b) { return .Some((a.clone(), b.clone())) } }
+    .None
 }
 
 /// The number somebody dialled to reach us.
@@ -289,8 +330,47 @@ priv fn free_place(u: SipAgent) -> Option<u64> {
     .None
 }
 
-priv fn contact(u: SipAgent, tcp: bool) -> str { "<sip:${u.config.user}@${u.host}${if tcp { ";transport=tcp" } else { "" }}>" }
-priv fn media_host(u: SipAgent) -> str { sip_host_of(u.config.at) }
+/// Whether `flow` leads to the registrar.
+priv fn homeward(u: SipAgent, flow: SipFlow) -> bool { match u.config.registrar { .Some(r) => sip_same_host(r.flow.at, flow.at), .None => false } }
+
+/// Our own place as the other side is to find it: outside our router, when the registrar told us of one.
+priv fn own_place(u: SipAgent, flow: SipFlow) -> std.sys.SocketAddr {
+    if homeward(u, flow) && u.binding.outside is .Some(a) { return a }
+    if flow.tls { u.config.at.with_port(u.config.tls_port ?? u.config.at.port()) } else { u.config.at }
+}
+
+priv fn bracketed(a: std.sys.SocketAddr) -> str {
+    let bare = sip_host_of(a)
+    "${if bare.contains(":") { "[${bare}]" } else { bare }}:${a.port()}"
+}
+
+priv fn contact(u: SipAgent, flow: SipFlow) -> str { "<sip:${u.config.user}@${bracketed(own_place(u, flow))}${if flow.tls { ";transport=tls" } else if flow.tcp { ";transport=tcp" } else { "" }}>" }
+priv fn media_host(u: SipAgent, flow: SipFlow) -> str { sip_host_of(own_place(u, flow)) }
+
+/// The line with our keys, which are made when they are first needed.
+priv fn lock_line(mut u: SipAgent, i: u64) -> str {
+    if u.calls[i].ours is .None {
+        u.drawn += 1
+        let bytes = u.seed.clone()
+        for k in 0..8 { bytes.push((u.drawn >> (8 * k) & 255).to_u8()) }
+        for b in sip_raw("sound") { bytes.push(b) }
+        u.calls[i].ours = .Some(SipKeys.new(std.crypto.sha256(bytes.view_of())[..]))
+    }
+    match u.calls[i].ours { .Some(k) => k.line(u.calls[i].lock_tag), .None => "" }
+}
+
+/// Keeps the keys that came with their sound, and says in `media` which ones it needs.
+priv fn keep_keys(mut u: SipAgent, i: u64, sound: SipSound, media: SipMedia) -> SipMedia {
+    let out = media
+    let .Some(lock) = sound.crypto else { return out }
+    let known = match u.calls[i].theirs { .Some(k) => k.same(lock.keys), .None => false }
+    if !known {
+        u.calls[i].theirs = .Some(lock.keys.clone())
+        u.calls[i].keys += 1
+    }
+    out.keys = u.calls[i].keys
+    out
+}
 priv fn media_port(u: SipAgent, place: u64) -> u16 { u.config.media_port + 2 * place.to_u16() }
 
 // ---- Requests of ours ------------------------------------------------------
@@ -299,7 +379,7 @@ priv fn request(u: SipAgent, method: str, uri: str, flow: SipFlow, branch: str, 
     let way = ""
     for r in routes { way = "${way}Route: ${r}\r\n" }
     let kind = if body.is_empty() { "" } else { "Content-Type: application/sdp\r\n" }
-    sip_raw("${method} ${uri} SIP/2.0\r\nVia: SIP/2.0/${if flow.tcp { "TCP" } else { "UDP" }} ${u.host};branch=${branch};rport\r\nMax-Forwards: 70\r\n${way}From: ${from}\r\nTo: ${to}\r\nCall-ID: ${call_id}\r\nCSeq: ${cseq} ${method}\r\nUser-Agent: FreeMix\r\n${more}${kind}Content-Length: ${body.len()}\r\n\r\n${body}")
+    sip_raw("${method} ${uri} SIP/2.0\r\nVia: SIP/2.0/${if flow.tls { "TLS" } else if flow.tcp { "TCP" } else { "UDP" }} ${bracketed(if flow.tls { u.config.at.with_port(u.config.tls_port ?? u.config.at.port()) } else { u.config.at })};branch=${branch};rport\r\nMax-Forwards: 70\r\n${way}From: ${from}\r\nTo: ${to}\r\nCall-ID: ${call_id}\r\nCSeq: ${cseq} ${method}\r\nUser-Agent: FreeMix\r\n${more}${kind}Content-Length: ${body.len()}\r\n\r\n${body}")
 }
 
 priv fn call_request(u: SipAgent, c: SipDialog, method: str, cseq: u64, branch: str, more: str, body: str) -> Vec<u8> {
@@ -322,7 +402,7 @@ priv fn send_invite(mut u: SipAgent, i: u64, now_ms: u64, proof: str, proven: u6
     u.calls[i].cseq += 1
     let cseq = u.calls[i].cseq
     let flow = u.calls[i].flow
-    let more = "Contact: ${contact(u, flow.tcp)}\r\nAllow: ${ALLOW}\r\n${proof}"
+    let more = "Contact: ${contact(u, flow)}\r\nAllow: ${ALLOW}\r\n${proof}"
     let bytes = call_request(u, u.calls[i], "INVITE", cseq, branch, more, u.calls[i].sdp)
     let txn = SipTxn.new(now_ms, "INVITE", cseq, branch, flow, bytes)
     txn.proven = proven
@@ -333,10 +413,13 @@ priv fn send_invite(mut u: SipAgent, i: u64, now_ms: u64, proof: str, proven: u6
 /// Offers the sound of the call again, with the hold as it is now.
 priv fn offer_again(mut u: SipAgent, i: u64, now_ms: u64) {
     let codecs = if u.calls[i].media is .Some(m) { [m.codec].to_vec() } else { u.config.codecs.clone() }
-    let host = media_host(u)
+    let host = media_host(u, u.calls[i].flow)
     let port = media_port(u, u.calls[i].place)
     u.calls[i].version += 1
-    u.calls[i].sdp = sip_offer(host, port, u.calls[i].session, u.calls[i].version, codecs.view_of(), !u.calls[i].our_hold)
+    // An answer is matched by the tag of the offer, and ours are all number one.
+    if u.calls[i].ours is .Some(_) { u.calls[i].lock_tag = "1" }
+    let lock = if u.calls[i].ours is .Some(_) { lock_line(mut u, i) } else { "" }
+    u.calls[i].sdp = sip_offer(host, port, u.calls[i].session, u.calls[i].version, codecs.view_of(), !u.calls[i].our_hold, lock)
     u.calls[i].hold_due = false
     send_invite(mut u, i, now_ms, "", 0)
 }
@@ -347,7 +430,7 @@ priv fn next_hop(u: SipAgent, routes: [str], target: str, flow: SipFlow) -> SipF
     let text = if routes.is_empty() { target.clone() } else { sip_address(routes[0]) }
     let .Some(uri) = SipUri.parse(text) else { return flow }
     let .Some(at) = sip_place(uri.host, uri.port) else { return flow }
-    if u.allows(at) { SipFlow { tcp: uri.tcp, at } } else { flow }
+    if u.allows(at) && (uri.tls || !flow.tls) { SipFlow { tcp: uri.tcp, at, tls: uri.tls } } else { flow }
 }
 
 priv fn call_over(mut u: SipAgent, i: u64, now_ms: u64) {
@@ -386,36 +469,56 @@ pub fn SipAgent.dial(mut u: SipAgent, now_ms: u64, target: str) -> u64 fails { S
     if flow is .None {
         let .Some(at) = sip_place(uri.host, uri.port) else { fail SipRefusal.BadTarget }
         if !u.allows(at) { fail SipRefusal.NotAllowed }
-        flow = .Some(SipFlow { tcp: uri.tcp, at })
+        if u.config.encrypted && !uri.tls {
+            uri.tls = true
+            uri.tcp = true
+            if uri.port == SIP_PORT { uri.port = SIP_TLS_PORT }
+        }
+        flow = .Some(SipFlow { tcp: uri.tcp, at: at.with_port(uri.port), tls: uri.tls })
     }
     let .Some(flow) = flow else { fail SipRefusal.BadTarget }
+    if !u.config.numbers.is_empty() && !sip_listed(u.config.numbers.view_of(), uri.user) { fail SipRefusal.NotListed }
     let .Some(place) = free_place(u) else { fail SipRefusal.Busy }
+    if !u.dials.take(std.sys.SocketAddr.localhost(1), u.config.limits.dials, now_ms) { fail SipRefusal.TooMany }
     let id = u.next
     u.next += 1
     let us = "\"FreeMix\" <sip:${u.config.user}@${if domain.is_empty() { u.host.clone() } else { domain }}>"
     let session = 1_000_000 + now_ms
-    let sdp = sip_offer(media_host(u), media_port(u, place), session, 1, u.config.codecs.view_of(), true)
     u.calls.push(SipDialog {
         id, incoming: false, state: .Dialling, place, flow, answer_flow: flow, call_id: draw(mut u), our_tag: draw(mut u), their_tag: "", us, them: "<${uri.text()}>",
-        target: uri.text(), cseq: 0, session, sdp, began_ms: now_ms,
+        target: uri.text(), cseq: 0, session, began_ms: now_ms,
     })
     let i = u.calls.len() - 1
+    // Keys that everybody on the way could read would be a promise that is not kept.
+    let lock = if flow.tls { lock_line(mut u, i) } else { "" }
+    u.calls[i].sdp = sip_offer(media_host(u, flow), media_port(u, place), session, 1, u.config.codecs.view_of(), true, lock)
     send_invite(mut u, i, now_ms, "", 0)
     id
 }
 
 /// Answers the INVITE in `invite`, with the sound as agreed or, without an offer, with ours.
 priv fn accept_invite(mut u: SipAgent, i: u64, now_ms: u64, m: SipMessage) {
-    let host = media_host(u)
+    let flow = u.calls[i].answer_flow
+    let host = media_host(u, flow)
     let port = media_port(u, u.calls[i].place)
+    // As they offered it. In an offer of our own: as the call is, or, when it begins, whether nobody else can read the keys.
+    let locked = u.calls[i].ours is .Some(_) || (u.calls[i].state == .Answered && flow.tls)
+    u.calls[i].lock_tag = "1"
+    if !u.calls[i].asked {
+        locked = false
+        if u.calls[i].sound is .Some(s) && s.crypto is .Some(c) {
+            locked = true
+            u.calls[i].lock_tag = c.tag.clone()
+        }
+    }
+    let lock = if locked { lock_line(mut u, i) } else { "" }
     let ours = !u.calls[i].our_hold
     let agreed = match (u.calls[i].sound, u.calls[i].media) {
-        (.Some(sound), .Some(media)) => if u.calls[i].asked { "" } else { sound.answer(host, port, u.calls[i].session, u.calls[i].version, media.codec, ours) },
+        (.Some(sound), .Some(media)) => if u.calls[i].asked { "" } else { sound.answer(host, port, u.calls[i].session, u.calls[i].version, media.codec, ours, lock) },
         _ => "",
     }
-    u.calls[i].sdp = if agreed.is_empty() { sip_offer(host, port, u.calls[i].session, u.calls[i].version, u.config.codecs.view_of(), ours) } else { agreed }
-    let flow = u.calls[i].answer_flow
-    let more: Vec<(str, str)> = [("Contact", contact(u, flow.tcp)), ("Allow", ALLOW)]
+    u.calls[i].sdp = if agreed.is_empty() { sip_offer(host, port, u.calls[i].session, u.calls[i].version, u.config.codecs.view_of(), ours, lock) } else { agreed }
+    let more: Vec<(str, str)> = [("Contact", contact(u, flow)), ("Allow", ALLOW)]
     u.calls[i].answer = sip_answer(m, 200, "OK", "${flow.at}", u.calls[i].our_tag, more, u.calls[i].sdp)
     u.calls[i].answer_cseq = u.calls[i].their_cseq
     u.calls[i].unconfirmed = true
@@ -528,7 +631,7 @@ priv fn register(mut u: SipAgent, now_ms: u64) {
     }
     let me = "<sip:${r.user}@${r.domain}>"
     let none: Vec<str> = []
-    let more = "Contact: ${contact(u, flow.tcp)};expires=${expires}\r\nExpires: ${expires}\r\nAllow: ${ALLOW}\r\n${proof}"
+    let more = "Contact: ${contact(u, flow)};expires=${expires}\r\nExpires: ${expires}\r\nAllow: ${ALLOW}\r\n${proof}"
     let bytes = request(u, "REGISTER", uri, flow, branch, none.view_of(), "${me};tag=${u.binding.tag}", me, u.binding.call_id, cseq, more, "")
     let txn = SipTxn.new(now_ms, "REGISTER", cseq, branch, flow, bytes)
     txn.proven = u.binding.proven
@@ -543,7 +646,9 @@ priv fn register_failed(mut u: SipAgent, now_ms: u64, status: u64) {
     u.binding.state = .Failed { status }
     u.binding.txn = .None
     u.binding.proven = 0
-    u.binding.next_ms = now_ms + REGISTER_AGAIN_MS
+    let refused = status == 401 || status == 403 || status == 407
+    u.binding.wrong = if refused { std.num.min(u.binding.wrong + 1, 7) } else { 0 }
+    u.binding.next_ms = now_ms + if refused { std.num.min(REGISTER_AGAIN_MS << (u.binding.wrong - 1), REGISTER_LATEST_MS) } else { REGISTER_AGAIN_MS }
 }
 
 /// The first challenge that can be answered.
@@ -555,8 +660,29 @@ priv fn challenge_of(m: SipMessage) -> Option<(SipChallenge, bool)> {
     .None
 }
 
+priv fn homeflow(u: SipAgent) -> SipFlow { match u.config.registrar { .Some(r) => r.flow, .None => SipFlow { tcp: false, at: u.config.at } } }
+
+/// Learns from the `Via` of an answer where the registrar sees us (RFC 3581). When this is not
+/// what we registered, says how soon to do it again: the first time at once, and later not so fast that a router with
+/// ever new ports could keep us at it.
+priv fn seen_from(mut u: SipAgent, m: SipMessage) -> Option<u64> {
+    let via = m.header("via") ?? ""
+    let .Some(host) = sip_param(via, "received") else { return .None }
+    let port = std.num.parse_u64(sip_param(via, "rport") ?? "") catch { _ => return .None }
+    if port == 0 || port > 65_535 { return .None }
+    let .Some(at) = sip_place(host, port.to_u16()) else { return .None }
+    if sip_same_host(at, u.config.at) {
+        u.binding.outside = .None
+        return .None
+    }
+    let known = u.binding.outside
+    u.binding.outside = .Some(at)
+    if known is .None { .Some(0) } else if known == .Some(at) { .None } else { .Some(REGISTER_AGAIN_MS) }
+}
+
 priv fn registered(mut u: SipAgent, now_ms: u64, m: SipMessage) {
     if m.status < 200 { return txn_heard(mut u.binding.txn, now_ms) }
+    let moved = seen_from(mut u, m)
     if m.status == 401 || m.status == 407 {
         // Twice wrong is a wrong password; once may be an old nonce.
         let next = challenge_of(m)
@@ -581,10 +707,13 @@ priv fn registered(mut u: SipAgent, now_ms: u64, m: SipMessage) {
     }
     let given = std.num.parse_u64(m.header("expires") ?? "") catch { _ => 0 }
     for one in m.every("contact") {
-        if sip_address(one).contains("@${u.host}") { given = std.num.parse_u64(sip_param(one, "expires") ?? "") catch { _ => given } }
+        let mine = sip_address(one)
+        if mine.contains("@${u.host}") || mine.contains("@${bracketed(own_place(u, homeflow(u)))}") { given = std.num.parse_u64(sip_param(one, "expires") ?? "") catch { _ => given } }
     }
     let expires_s = std.num.clamp(if given == 0 { u.binding.expires_s } else { given }, 10, 86_400)
-    u.binding.next_ms = now_ms + expires_s * 750
+    // An address that nobody can reach was registered: again at once, with the right one.
+    u.binding.next_ms = now_ms + (moved ?? expires_s * 750)
+    u.binding.wrong = 0
     if u.binding.state != .Registered { u.events.push(.Registered { expires_s }) }
     u.binding.state = .Registered
 }
@@ -609,11 +738,16 @@ pub fn SipAgent.receive(mut u: SipAgent, now_ms: u64, flow: SipFlow, bytes: [u8]
     }
     let m = sip_read(bytes) catch { _ => {
         u.malformed += 1
+        if !homeward(u, flow) && !u.requests_each.take(flow.at, u.config.limits.requests_each, now_ms) {
+            u.limited += 1
+            return
+        }
         u.strangers += 1
         if u.strangers <= STRANGERS_PER_S && sip_bad_request(bytes, "${flow.at}") is .Some(answer) { agent_send(mut u, flow, answer) }
         return
     } }
-    if m.status > 0 { answered(mut u, now_ms, m) } else { asked(mut u, now_ms, flow, m) }
+    // Whoever has our tags from the time before TLS must not get into a call past it.
+    if m.status > 0 { if flow.tls || !u.config.encrypted { answered(mut u, now_ms, m) } } else { asked(mut u, now_ms, flow, m) }
 }
 
 priv fn reply(mut u: SipAgent, flow: SipFlow, m: SipMessage, status: u64, reason: str, tag: str, more: Vec<(str, str)>) {
@@ -626,7 +760,7 @@ priv fn asked(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: SipMessage) {
     let to = sip_param(m.header("to") ?? "", "tag")
     let (number, _) = sip_cseq(m) ?? (0, "")
     for i in 0..u.calls.len() {
-        if u.calls[i].call_id != id || u.calls[i].their_tag != from { continue }
+        if u.calls[i].call_id != id || u.calls[i].their_tag != from || (u.config.encrypted && !flow.tls) { continue }
         // Without our tag it can only be about the first INVITE, and only from where that came.
         let good = match to { .Some(tag) => tag == u.calls[i].our_tag, .None => u.calls[i].incoming && sip_same_host(flow.at, u.calls[i].answer_flow.at) && !(m.method is "BYE" | "INFO" | "OPTIONS") }
         if good {
@@ -635,8 +769,13 @@ priv fn asked(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: SipMessage) {
         }
     }
     if m.method == "ACK" { return }
+    if !homeward(u, flow) && !u.requests_each.take(flow.at, u.config.limits.requests_each, now_ms) {
+        u.limited += 1
+        return
+    }
     u.strangers += 1
     if u.strangers > STRANGERS_PER_S { return }
+    if u.config.encrypted && !flow.tls { return reply(mut u, flow, m, 403, "Encrypted Calls Only", "studio", []) }
     if std.text.trim(m.header("max-forwards") ?? "70") == "0" { return reply(mut u, flow, m, 483, "Too Many Hops", "studio", []) }
     match m.method {
         "INVITE" => if to is .Some(_) { reply(mut u, flow, m, 481, "Call/Transaction Does Not Exist", "studio", []) } else { invited(mut u, now_ms, flow, m, from, number) },
@@ -647,25 +786,71 @@ priv fn asked(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: SipMessage) {
     }
 }
 
+/// What we take of their sound: an offer that may be encrypted, or an answer that is as ours was.
+@derive(Copy, Eq, Show)
+priv enum SipLockWish { Any, Locked, Open }
+
+priv fn call_wish(u: SipAgent, i: u64) -> SipLockWish { if u.calls[i].ours is .Some(_) { .Locked } else { .Open } }
+priv fn offer_wish(u: SipAgent) -> SipLockWish { if u.config.encrypted { .Locked } else { .Any } }
+
+priv fn read_sound(body: str, wish: SipLockWish) -> SipSound fails { SipError } {
+    if wish != .Open {
+        match (try SipSound.parse(body, true)) {
+            .Ok(sound) => return sound,
+            .Err(why) => if wish == .Locked { fail why },
+        }
+    }
+    SipSound.parse(body)?
+}
+
 /// What we take of an offer, or the status that refuses it.
-priv fn agree(u: SipAgent, m: SipMessage) -> (SipSound, SipMedia) fails { SipRefusal } {
+priv fn agree(u: SipAgent, m: SipMessage, flow: SipFlow, wish: SipLockWish) -> (SipSound, SipMedia) fails { SipRefusal } {
     let kind = std.text.ascii_lower_str(m.header("content-type") ?? "")
     if !kind.starts_with("application/sdp") { fail SipRefusal.BadTarget }
-    let sound = SipSound.parse(m.body) catch { _ => fail SipRefusal.BadTarget }
+    let sound = read_sound(m.body, wish) catch { _ => fail SipRefusal.BadTarget }
     let .Some(codec) = sound.choose(u.config.codecs.view_of()) else { fail SipRefusal.BadTarget }
     // On hold the old way there is no address; the one we have stays.
     let at = sound.at ?? std.sys.SocketAddr.localhost(9)
-    if sound.at is .Some(there) && !u.allows(there) { fail SipRefusal.NotAllowed }
+    if sound.at is .Some(there) && !u.allows(there) {
+        // Behind a router they only know their inner address. Their sound comes from where their signalling does, and
+        // the first packet tells the port. A registrar is not in that place, so its calls have to say it right.
+        if !sip_inner(there) || homeward(u, flow) { fail SipRefusal.NotAllowed }
+        at = flow.at.with_port(there.port())
+    }
     let media = sound.media(codec, at)
     (sound, media)
 }
 
+/// Calls that one address has with us, and those of them that nobody answered yet.
+priv fn calls_from(u: SipAgent, at: std.sys.SocketAddr) -> (u64, u64) {
+    let live: u64 = 0
+    let ringing: u64 = 0
+    for c in u.calls {
+        if !c.incoming || !live_state(c.state) || sip_door_of(c.answer_flow.at) != sip_door_of(at) { continue }
+        live += 1
+        if c.state == .Ringing { ringing += 1 }
+    }
+    (live, ringing)
+}
+
 priv fn invited(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: SipMessage, from: str, number: u64) {
+    // One address cannot use up what is there for all.
+    if (!homeward(u, flow) && !u.invites_each.take(flow.at, u.config.limits.invites_each, now_ms)) || !u.invites_all.take(std.sys.SocketAddr.localhost(1), u.config.limits.invites_all, now_ms) {
+        u.limited += 1
+        return reply(mut u, flow, m, 503, "Too Many Calls", "studio", [("Retry-After", "10")])
+    }
     if from.is_empty() || SipUri.parse(sip_address(m.header("contact") ?? "")) is .None { return reply(mut u, flow, m, 400, "Bad Request", "studio", []) }
     if m.header("require") is .Some(wants) && !wants.is_empty() { return reply(mut u, flow, m, 420, "Bad Extension", "studio", [("Unsupported", wants)]) }
     let agreed: Option<(SipSound, SipMedia)> = .None
     if !m.body.is_empty() {
-        agreed = .Some(agree(u, m) catch { _ => return reply(mut u, flow, m, 488, "Not Acceptable Here", "studio", []) })
+        agreed = .Some(agree(u, m, flow, offer_wish(u)) catch { _ => return reply(mut u, flow, m, 488, "Not Acceptable Here", "studio", []) })
+    }
+    if !homeward(u, flow) {
+        let (live, ringing) = calls_from(u, flow.at)
+        if live >= u.config.limits.calls_each || ringing >= u.config.limits.ringing_each {
+            u.limited += 1
+            return reply(mut u, flow, m, 486, "Busy Here", "studio", [])
+        }
     }
     let .Some(place) = free_place(u) else { return reply(mut u, flow, m, 486, "Busy Here", "studio", []) }
     let id = u.next
@@ -682,21 +867,28 @@ priv fn invited(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: SipMessage, from
         call_id: m.header("call-id") ?? "", our_tag: tag, their_tag: from.clone(), us: m.header("to") ?? "", them: m.header("from") ?? "", target, routes, cseq: 0, their_cseq: number,
         session: 1_000_000 + now_ms, sound, media, began_ms: now_ms,
     })
-    ring(mut u, u.calls.len() - 1)
+    let i = u.calls.len() - 1
+    let first = u.calls[i].sound.clone()
+    if first is .Some(s) && u.calls[i].media is .Some(m) {
+        let media = keep_keys(mut u, i, s, m)
+        u.calls[i].media = .Some(media)
+        if s.crypto is .Some(_) { let _ = lock_line(mut u, i) }
+    }
+    ring(mut u, i)
     u.events.push(.Incoming { id })
 }
 
 priv fn ring(mut u: SipAgent, i: u64) {
     let .Some(m) = u.calls[i].invite.clone() else { return }
     let flow = u.calls[i].answer_flow
-    u.calls[i].answer = sip_answer(m, 180, "Ringing", "${flow.at}", u.calls[i].our_tag, [("Contact", contact(u, flow.tcp))], "")
+    u.calls[i].answer = sip_answer(m, 180, "Ringing", "${flow.at}", u.calls[i].our_tag, [("Contact", contact(u, flow))], "")
     u.calls[i].answer_cseq = u.calls[i].their_cseq
     agent_send(mut u, flow, u.calls[i].answer)
 }
 
 /// Takes what they say about sound and tells of a hold.
-priv fn set_media(mut u: SipAgent, i: u64, media: SipMedia, known: bool) {
-    let next = media
+priv fn set_media(mut u: SipAgent, i: u64, sound: SipSound, media: SipMedia, known: bool) {
+    let next = keep_keys(mut u, i, sound, media)
     let before = u.calls[i].media
     if !known { if before is .Some(old) { next.at = old.at } }
     u.calls[i].media = .Some(next)
@@ -717,10 +909,12 @@ priv fn asked_in_call(mut u: SipAgent, i: u64, now_ms: u64, flow: SipFlow, m: Si
             if u.calls[i].state != .Talking || u.calls[i].inviting is .Some(_) || u.calls[i].unconfirmed { return reply(mut u, flow, m, 491, "Request Pending", tag, []) }
             u.calls[i].asked = m.body.is_empty()
             if !m.body.is_empty() {
-                let (sound, media) = agree(u, m) catch { _ => return reply(mut u, flow, m, 488, "Not Acceptable Here", tag, []) }
+                // A call that began encrypted stays so.
+                let wish = if u.calls[i].ours is .Some(_) { SipLockWish.Locked } else { offer_wish(u) }
+                let (sound, media) = agree(u, m, flow, wish) catch { _ => return reply(mut u, flow, m, 488, "Not Acceptable Here", tag, []) }
                 let known = sound.at is .Some(_)
                 u.calls[i].sound = .Some(sound.clone())
-                set_media(mut u, i, media, known)
+                set_media(mut u, i, sound, media, known)
             }
             u.calls[i].their_cseq = number
             u.calls[i].version += 1
@@ -735,10 +929,10 @@ priv fn asked_in_call(mut u: SipAgent, i: u64, now_ms: u64, flow: SipFlow, m: Si
             if !live_state(u.calls[i].state) { return }
             if u.calls[i].asked {
                 u.calls[i].asked = false
-                let (sound, media) = agree(u, m) catch { _ => return call_bye(mut u, i, now_ms, .Failed { status: 488 }) }
+                let (sound, media) = agree(u, m, flow, call_wish(u, i)) catch { _ => return call_bye(mut u, i, now_ms, .Failed { status: 488 }) }
                 let known = sound.at is .Some(_)
                 u.calls[i].sound = .Some(sound.clone())
-                set_media(mut u, i, media, known)
+                set_media(mut u, i, sound, media, known)
             }
             if u.calls[i].state == .Answered {
                 u.calls[i].state = .Talking
@@ -851,14 +1045,14 @@ priv fn invite_answered(mut u: SipAgent, i: u64, now_ms: u64, m: SipMessage) {
     u.calls[i].ack = call_request(u, u.calls[i], "ACK", cseq, own, "", "")
     agent_send(mut u, u.calls[i].flow, u.calls[i].ack)
     if u.calls[i].state == .Ending { return ask(mut u, i, now_ms, "BYE", "") }
-    let (sound, media) = agree(u, m) catch { _ => {
+    let (sound, media) = agree(u, m, u.calls[i].flow, call_wish(u, i)) catch { _ => {
         if first { call_bye(mut u, i, now_ms, .Failed { status: 488 }) }
         return
     } }
     let known = sound.at is .Some(_)
     u.calls[i].sound = .Some(sound.clone())
     // An answer to our hold says `recvonly`, which is no hold of theirs.
-    set_media(mut u, i, media, known)
+    set_media(mut u, i, sound, media, known)
     if first {
         u.calls[i].state = .Talking
         u.calls[i].alive_ms = now_ms + ALIVE_EVERY_MS
@@ -882,6 +1076,10 @@ priv fn prove_invite(mut u: SipAgent, i: u64, now_ms: u64, m: SipMessage, proven
 // ---- Time ------------------------------------------------------------------------
 
 pub fn SipAgent.tick(mut u: SipAgent, now_ms: u64) {
+    if u.binding.state == .Registered && now_ms >= u.binding.open_ms {
+        u.binding.open_ms = now_ms + OPEN_WAY_MS
+        agent_send(mut u, homeflow(u), [13, 10, 13, 10])
+    }
     let wants = u.binding.on && u.binding.txn is .None && !u.binding.leaving && now_ms >= u.binding.next_ms
     match txn_tick(mut u.binding.txn, now_ms) {
         .Nothing => if wants { register(mut u, now_ms) },

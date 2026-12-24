@@ -1,0 +1,196 @@
+namespace freemix.model
+
+// What streaming services publish about the streams they take, as data, and the comparison of a stream
+// target with it. Nothing here ever asks a service: the pages were read on `read`, and a service may
+// change them. The address and key that the service's own page shows are always the right ones.
+
+/// One picture size and rate. Zero stands for a number the service does not publish.
+@derive(Copy, Eq, Show)
+pub struct StreamServiceMode {
+    pub height: u32
+    /// Up to this many pictures a second.
+    pub fps: u32
+    pub min_kbps: u32 = 0
+    pub advised_kbps: u32 = 0
+    pub max_kbps: u32 = 0
+}
+
+@derive(Eq, Show)
+pub struct StreamService {
+    pub id: str
+    pub name: str
+    /// The page the numbers come from, and the day it was read.
+    pub source: str
+    pub read: str = "2026-12-24"
+    /// `None` where every account gets its own from the service's page.
+    pub server: Option<str> = .None
+    pub backup: Option<str> = .None
+    /// A host's whole name, or its end where the entry starts with a dot.
+    pub hosts: Vec<str>
+    pub app: Option<str> = .None
+    /// Whether the service also takes RTMP without TLS.
+    pub plain: bool = false
+    pub modes: Vec<StreamServiceMode>
+    pub keyframe_s: u32 = 2
+    pub keyframe_max_s: u32 = 2
+    pub audio_max_kbps: Option<u32> = .None
+    /// It asks for a constant bitrate.
+    pub constant: bool = false
+}
+
+pub fn stream_services() -> Vec<StreamService> {
+    [
+        StreamService {
+            id: "youtube", name: "YouTube", source: "https://support.google.com/youtube/answer/2853702",
+            server: .Some("rtmps://a.rtmps.youtube.com:443/live2"), backup: .Some("rtmps://b.rtmps.youtube.com:443/live2?backup=1"),
+            hosts: [".rtmps.youtube.com", ".rtmp.youtube.com"], app: .Some("live2"), plain: true,
+            modes: [
+                StreamServiceMode { height: 2160, fps: 60, min_kbps: 14_000, advised_kbps: 50_000 },
+                StreamServiceMode { height: 2160, fps: 30, min_kbps: 11_000, advised_kbps: 42_000 },
+                StreamServiceMode { height: 1440, fps: 60, min_kbps: 8_000, advised_kbps: 34_000 },
+                StreamServiceMode { height: 1440, fps: 30, min_kbps: 7_000, advised_kbps: 21_000 },
+                StreamServiceMode { height: 1080, fps: 60, min_kbps: 6_000, advised_kbps: 17_000 },
+                StreamServiceMode { height: 1080, fps: 30, min_kbps: 5_000, advised_kbps: 14_000 },
+                StreamServiceMode { height: 720, fps: 60, min_kbps: 3_000, advised_kbps: 8_000 },
+                StreamServiceMode { height: 720, fps: 30, min_kbps: 3_000, advised_kbps: 8_000 },
+                StreamServiceMode { height: 480, fps: 30, min_kbps: 400, advised_kbps: 4_000 },
+                StreamServiceMode { height: 360, fps: 30, min_kbps: 400, advised_kbps: 4_000 },
+            ],
+            keyframe_max_s: 4, constant: true,
+        },
+        // Any server of https://ingest.twitch.tv/ingests is right; the first of that list finds the nearest.
+        StreamService {
+            id: "twitch", name: "Twitch", source: "https://help.twitch.tv/articles/en_US/Knowledge/broadcasting-guidelines",
+            server: .Some("rtmps://ingest.global-contribute.live-video.net/app"),
+            hosts: ["ingest.global-contribute.live-video.net", ".contribute.live-video.net", "live.twitch.tv"], app: .Some("app"), plain: true,
+            modes: [
+                StreamServiceMode { height: 1080, fps: 60, advised_kbps: 6_000 },
+                StreamServiceMode { height: 1080, fps: 30, advised_kbps: 4_500 },
+                StreamServiceMode { height: 720, fps: 60, advised_kbps: 4_500 },
+                StreamServiceMode { height: 720, fps: 30, advised_kbps: 3_000 },
+            ],
+            audio_max_kbps: .Some(160), constant: true,
+        },
+        StreamService {
+            id: "facebook", name: "Facebook Live", source: "https://developers.facebook.com/docs/live-video-api/reference",
+            hosts: ["live-api-s.facebook.com", "rtmp-api.facebook.com", ".fbcdn.net"], app: .Some("rtmp"),
+            modes: [
+                StreamServiceMode { height: 1080, fps: 60, min_kbps: 4_500, max_kbps: 9_000 },
+                StreamServiceMode { height: 1080, fps: 30, min_kbps: 3_000, max_kbps: 6_000 },
+                StreamServiceMode { height: 720, fps: 60, min_kbps: 2_250, max_kbps: 6_000 },
+                StreamServiceMode { height: 720, fps: 30, min_kbps: 1_500, max_kbps: 4_000 },
+                StreamServiceMode { height: 480, fps: 30, min_kbps: 600, max_kbps: 2_000 },
+                StreamServiceMode { height: 360, fps: 30, min_kbps: 400, max_kbps: 1_000 },
+            ],
+            keyframe_max_s: 4, audio_max_kbps: .Some(256),
+        },
+        // Kick's servers are Amazon IVS channels, so another customer of IVS is taken for Kick.
+        StreamService {
+            id: "kick", name: "Kick", source: "https://help.kick.com/en/articles/14994318-obs-or-streamlabs-not-connecting-to-kick",
+            hosts: [".global-contribute.live-video.net"], app: .Some("app"),
+            modes: [
+                StreamServiceMode { height: 1080, fps: 60, min_kbps: 1_000, max_kbps: 8_000 },
+                StreamServiceMode { height: 720, fps: 60, min_kbps: 1_000, max_kbps: 8_000 },
+            ],
+            constant: true,
+        },
+        // The higher rate is for Enterprise plans only. One of its pages says 3 seconds between keyframes, two say 2.
+        StreamService {
+            id: "vimeo", name: "Vimeo", source: "https://help.vimeo.com/hc/en-us/articles/12426960955409-Troubleshoot-live-streaming-Issues",
+            hosts: ["rtmp-global.cloud.vimeo.com", "rtmp.cloud.vimeo.com"], plain: true,
+            modes: [
+                StreamServiceMode { height: 1080, fps: 60, max_kbps: 9_000 },
+                StreamServiceMode { height: 1080, fps: 30, max_kbps: 5_000 },
+                StreamServiceMode { height: 720, fps: 60, max_kbps: 5_000 },
+                StreamServiceMode { height: 720, fps: 30, max_kbps: 5_000 },
+            ],
+            keyframe_max_s: 3,
+        },
+    ]
+}
+
+/// The host and application of `scheme://host[:port]/app`.
+priv fn stream_address(endpoint: str) -> (str, str) {
+    let at = std.text.find(endpoint, "://") ?? return ("", "")
+    let rest = endpoint[at + 3..].clone()
+    let slash = std.text.find(rest, "/") ?? rest.len()
+    let name = rest[0..slash].clone()
+    let host = std.text.ascii_lower_str(name).clone()
+    if (try std.text.find(host, ":")) is .Ok(n) { host = host[0..n].clone() }
+    let app: str = if slash < rest.len() { rest[slash + 1..].clone() } else { "" }
+    if (try std.text.find(app, "?")) is .Ok(n) { app = app[0..n].clone() }
+    if app.ends_with("/") { app = app[0..app.len() - 1].clone() }
+    (host.clone(), app.clone())
+}
+
+/// The host of an address: the part that can be shown, as a key may have been pasted behind it.
+pub fn stream_host_of(endpoint: str) -> str {
+    let (host, _) = stream_address(endpoint)
+    match (try std.text.find(host, "@")) { .Ok(_) => "", .Err(_) => host.clone() }
+}
+
+/// The service an address belongs to. Only RTMP and RTMPS addresses belong to one.
+pub fn stream_service_of(endpoint: str) -> Option<StreamService> {
+    if !endpoint.starts_with("rtmp://") && !endpoint.starts_with("rtmps://") { return .None }
+    let (host, _) = stream_address(endpoint)
+    for service in stream_services() {
+        for known in service.hosts {
+            if if known.starts_with(".") { host.ends_with(known) && host.len() > known.len() } else { host == known } { return .Some(service.clone()) }
+        }
+    }
+    .None
+}
+
+/// How a show sends one target.
+@derive(Copy, Eq, Show)
+pub struct StreamSending {
+    pub height: u32
+    pub fps_num: u64
+    pub fps_den: u64
+    pub video_kbps: u32
+    pub audio_kbps: u32 = 160
+    pub keyframe_s: u32 = 2
+    pub constant: bool = true
+}
+
+/// One thing a service publishes that a target does not keep to.
+@derive(Copy, Eq, Show)
+pub enum StreamServiceNote {
+    /// It takes RTMPS only.
+    NeedsTls
+    /// The address has another application than the published one.
+    OtherApplication
+    /// It publishes no numbers for this picture size and rate.
+    UnknownSize { height: u32, fps: u32 }
+    TooSlow { kbps: u32, least: u32 }
+    TooFast { kbps: u32, most: u32 }
+    /// Within the limits, or without published ones, but above what it advises.
+    AboveAdvice { kbps: u32, advised: u32 }
+    KeyframesTooFar { seconds: u32, most: u32 }
+    TooMuchSound { kbps: u32, most: u32 }
+    /// It asks for a constant bitrate and does not get one.
+    NotConstant
+}
+
+pub fn StreamService.compare(service: StreamService, endpoint: str, sending: StreamSending) -> Vec<StreamServiceNote> {
+    let notes: Vec<StreamServiceNote> = []
+    if !service.plain && !endpoint.starts_with("rtmps://") { notes.push(.NeedsTls) }
+    let (_, app) = stream_address(endpoint)
+    if service.app is .Some(want) && app != want { notes.push(.OtherApplication) }
+    let fps = ((sending.fps_num + sending.fps_den - 1) / sending.fps_den).to_u32()
+    let best: Option<StreamServiceMode> = .None
+    for mode in service.modes {
+        if mode.height != sending.height || mode.fps < fps { continue }
+        if best is .None || (best is .Some(b) && mode.fps < b.fps) { best = .Some(mode) }
+    }
+    if best is .Some(mode) {
+        let kbps = sending.video_kbps
+        if kbps < mode.min_kbps { notes.push(.TooSlow { kbps, least: mode.min_kbps }) }
+        else if mode.max_kbps > 0 && kbps > mode.max_kbps { notes.push(.TooFast { kbps, most: mode.max_kbps }) }
+        else if mode.advised_kbps > 0 && kbps > mode.advised_kbps { notes.push(.AboveAdvice { kbps, advised: mode.advised_kbps }) }
+    } else { notes.push(.UnknownSize { height: sending.height, fps }) }
+    if sending.keyframe_s > service.keyframe_max_s { notes.push(.KeyframesTooFar { seconds: sending.keyframe_s, most: service.keyframe_max_s }) }
+    if service.audio_max_kbps is .Some(most) && sending.audio_kbps > most { notes.push(.TooMuchSound { kbps: sending.audio_kbps, most }) }
+    if service.constant && !sending.constant { notes.push(.NotConstant) }
+    notes
+}

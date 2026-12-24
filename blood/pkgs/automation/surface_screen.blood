@@ -25,7 +25,7 @@ priv const SURFACE_HUI_WIDTH: u64 = 4
 priv fn SurfaceScreenKind.lines(kind: SurfaceScreenKind) -> u64 { if kind is .Hui { 1 } else { 2 } }
 
 /// The device byte of Mackie's messages.
-priv fn SurfaceScreenKind.model(kind: SurfaceScreenKind) -> u8 { match kind { .Mackie => 0x14, .MackieExtender => 0x15, .Hui => 0x05 } }
+pub fn SurfaceScreenKind.model(kind: SurfaceScreenKind) -> u8 { match kind { .Mackie => 0x14, .MackieExtender => 0x15, .Hui => 0x05 } }
 
 pub struct SurfaceScreenRow {
     pub device: u64
@@ -224,6 +224,9 @@ pub struct SurfaceScreens {
     priv names: Vec<SurfaceNamed>
     priv named_ms: Option<u64> = .None
     priv levels_ms: Option<u64> = .None
+    /// One for each screen.
+    priv dials: Vec<SurfaceDials>
+    priv times: SurfaceDialTimes = SurfaceDialTimes {}
 }
 
 /// Programmer mode, or back to Live mode, for the Launchpad X and the Mini
@@ -240,7 +243,9 @@ pub fn SurfaceScreens.new(plan: SurfacePlan) -> SurfaceScreens {
     let cells: Vec<SurfaceCellState> = []
     let names: Vec<SurfaceNamed> = []
     let rings: Vec<SurfaceRingState> = []
+    let dials: Vec<SurfaceDials> = []
     for row in 0..plan.screens.len() {
+        dials.push(SurfaceDials { row })
         for cell in 0..plan.screens[row].rings.len() { if plan.screens[row].rings[cell].is_some() { rings.push(SurfaceRingState { row, cell }) } }
         for cell in 0..plan.screens[row].cells.len() {
             cells.push(SurfaceCellState { row, cell })
@@ -250,7 +255,7 @@ pub fn SurfaceScreens.new(plan: SurfacePlan) -> SurfaceScreens {
     SurfaceScreens {
         screens: plan.screens.clone(), pads: plan.pads.clone(), generations: Vec.filled(plan.layout.devices.len(), .None),
         unready: launchpads.clone(), launchpads,
-        cells, rings, shown: Vec.filled(plan.pads.len(), .None), names,
+        cells, rings, shown: Vec.filled(plan.pads.len(), .None), names, dials,
     }
 }
 
@@ -285,6 +290,7 @@ priv fn SurfaceScreens.forget(mut s: SurfaceScreens, device: u64) {
     for i in 0..s.cells.len() { if s.screens[s.cells[i].row].device == device { s.cells[i].sent = [.None, .None] } }
     for i in 0..s.rings.len() { if s.screens[s.rings[i].row].device == device { s.rings[i].sent = .None } }
     for i in 0..s.pads.len() { if s.pads[i].device == device { s.shown[i] = .None } }
+    for i in 0..s.dials.len() { if s.screens[i].device == device { s.dials[i] = SurfaceDials { row: i } } }
 }
 
 pub fn SurfaceScreens.connection(mut s: SurfaceScreens, device: u64, generation: Option<u64>) {
@@ -306,6 +312,7 @@ priv fn SurfaceScreens.cell_text(s: SurfaceScreens, target: Option<SurfaceFader>
         }
         .Bus(bus) => surface_screen_text("Bus ${bus.value}", SURFACE_CELL_WIDTH - 1, "")
         .Master => "Master"
+        .Group(group) => surface_screen_text("Grp ${group}", SURFACE_CELL_WIDTH - 1, "")
         .Aux(aux) => {
             let letter: str = "ABCDEFG"[(aux - 1).to_u64()..aux.to_u64()].clone()
             "Aux ${letter}"
@@ -313,8 +320,55 @@ priv fn SurfaceScreens.cell_text(s: SurfaceScreens, target: Option<SurfaceFader>
     }
 }
 
+/// Meters and timecode. They have their own room in a frame, so that neither
+/// waits for a show's worth of new names.
+priv fn SurfaceScreens.dial_messages(mut s: SurfaceScreens, view: SurfaceView, now_ms: u64) -> Vec<SurfaceMessage> {
+    let out: Vec<SurfaceMessage> = []
+    let clock = surface_due(s.times.clock_ms, now_ms, SURFACE_CLOCK_MS)
+    let meters = surface_due(s.times.meters_ms, now_ms, SURFACE_METER_MS)
+    if clock { s.times.clock_ms = .Some(now_ms) }
+    if meters { s.times.meters_ms = .Some(now_ms) }
+    for i in 0..s.dials.len() {
+        let device = s.screens[i].device
+        let .Some(generation) = s.generations[device] else { continue }
+        let sent: Vec<Vec<u8>> = []
+        if clock { for bytes in dials_clock(mut s.dials[i], s.screens[i].kind, view.clock) { sent.push(bytes.clone()) } }
+        if meters { for bytes in dials_meters(mut s.dials[i], s.screens[i], view) { sent.push(bytes.clone()) } }
+        for bytes in sent { out.push(SurfaceMessage { device, generation, bytes: bytes.clone() }) }
+    }
+    out
+}
+
+/// The HUI's large display: names above, levels below.
+priv fn SurfaceScreens.large_messages(mut s: SurfaceScreens, view: SurfaceView, level: bool) -> Vec<SurfaceMessage> {
+    let out: Vec<SurfaceMessage> = []
+    for i in 0..s.dials.len() {
+        if !(s.screens[i].kind is .Hui) { continue }
+        let device = s.screens[i].device
+        let .Some(generation) = s.generations[device] else { continue }
+        let names: Vec<str> = []
+        let levels: Vec<str> = []
+        for cell in s.screens[i].cells {
+            names.push(surface_screen_text(s.cell_text(cell, 0, view), SURFACE_HUI_WIDTH, ""))
+            levels.push(if cell is .Some(target) { hui_level_text(view.level(target)) } else { "" })
+        }
+        for bytes in dials_large(mut s.dials[i], names.view_of(), if level { .Some(levels) } else { .None }) {
+            out.push(SurfaceMessage { device, generation, bytes: bytes.clone() })
+        }
+    }
+    out
+}
+
 /// Only what changed, and names before levels.
 pub fn SurfaceScreens.feedback(mut s: SurfaceScreens, view: SurfaceView, now_ms: u64) -> Vec<SurfaceMessage> {
+    let level = surface_due(s.levels_ms, now_ms, SURFACE_SCREEN_LEVEL_MS)
+    let out = s.letters(view, now_ms)
+    for message in s.dial_messages(view, now_ms) { out.push(message.clone()) }
+    for message in s.large_messages(view, level) { out.push(message.clone()) }
+    out
+}
+
+priv fn SurfaceScreens.letters(mut s: SurfaceScreens, view: SurfaceView, now_ms: u64) -> Vec<SurfaceMessage> {
     let out: Vec<SurfaceMessage> = []
     // First of all, since the change of mode puts every pad out.
     for device in 0..s.unready.len() {
@@ -380,6 +434,10 @@ pub fn SurfaceScreens.dark(s: SurfaceScreens) -> Vec<SurfaceMessage> {
         let device = s.screens[state.row].device
         let .Some(generation) = s.generations[device] else { continue }
         for line in 0..s.screens[state.row].kind.lines() { out.push(SurfaceMessage { device, generation, bytes: surface_cell_message(s.screens[state.row].kind, line, state.cell, surface_padded("")) }) }
+    }
+    for screen in s.screens {
+        let .Some(generation) = s.generations[screen.device] else { continue }
+        for bytes in dials_dark(screen) { out.push(SurfaceMessage { device: screen.device, generation, bytes: bytes.clone() }) }
     }
     for device in 0..s.launchpads.len() {
         let .Some(generation) = s.generations[device] else { continue }

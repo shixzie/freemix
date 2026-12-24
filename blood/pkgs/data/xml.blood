@@ -1,5 +1,8 @@
 namespace freemix.data
 
+/// Attributes one element may have.
+pub const MAX_XML_ATTRIBUTES: u64 = 256
+
 /// One decoded XML attribute.
 @derive(Eq, Show)
 pub struct XmlAttr {
@@ -47,19 +50,23 @@ pub fn XmlNode.children_named(node: XmlNode, name: str) -> Vec<XmlNode> {
 }
 
 pub fn XmlNode.text_content(node: XmlNode) -> str {
-    let out: str = node.text.clone()
-    let children = node.children.clone()
-    for child in move children {
-        out.push(XmlNode.text_content(child))
-    }
+    let out: str = ""
+    push_text_content(node, mut out)
     out
+}
+
+// Borrows all the way down: a copy at each level would hold one of the whole
+// subtree for every level of nesting.
+priv fn push_text_content(node: XmlNode, mut out: str) {
+    out.push(node.text)
+    for child in node.children { push_text_content(child, mut out) }
 }
 
 /// Recursively finds the first descendant (or self) with `name`.
 pub fn XmlNode.find_descendant(node: XmlNode, name: str) -> Option<XmlNode> {
     if node.name == name { return .Some(node.clone()) }
     for child in node.children {
-        let found = XmlNode.find_descendant(child.clone(), name.clone())
+        let found = XmlNode.find_descendant(child, name)
         if found is .Some(_) { return found }
     }
     .None
@@ -75,7 +82,7 @@ pub fn XmlNode.find_all(node: XmlNode, name: str) -> Vec<XmlNode> {
 priv fn collect_all(node: XmlNode, name: str, mut out: Vec<XmlNode>) {
     if node.name == name { out.push(node.clone()) }
     for child in node.children {
-        collect_all(child.clone(), name.clone(), mut out)
+        collect_all(child, name, mut out)
     }
 }
 
@@ -346,6 +353,8 @@ priv fn XmlParser.element(mut p: XmlParser, depth: u64) -> XmlNode fails { Parse
                 fail p.error(.DuplicateKey(attr_name.clone()))
             }
         }
+        // Each name is compared with all before it.
+        if attributes.len() >= MAX_XML_ATTRIBUTES { fail p.error(.TooManyColumns { limit: MAX_XML_ATTRIBUTES }) }
         attributes.push(XmlAttr { name: attr_name.clone(), value })
         p.count_node()?
     }
@@ -410,6 +419,9 @@ priv fn XmlParser.element(mut p: XmlParser, depth: u64) -> XmlNode fails { Parse
             if trimmed.len() > 0u64 {
                 p.count_node()?
                 text_buf.push(decoded.clone())
+                if text_buf.len() > p.limits.max_field_bytes {
+                    fail p.error(.FieldTooLarge { limit: p.limits.max_field_bytes })
+                }
             }
         }
     }

@@ -1,0 +1,35 @@
+namespace freemix.io
+
+priv fn look_answer(mut c: PortalLook, reply_to: u32, kind: DbusKind, signature: str, body: Vec<DbusValue>) {
+    c.inbox.bytes.push_bytes(dbus_encode(DbusMessage { kind, serial: 90 + reply_to, reply_to, sender: ":1.2", signature: signature.clone(), body: body.clone(),
+        error: if kind == .Error { "org.freedesktop.DBus.Error.ServiceUnknown" } else { "" } }))
+}
+
+test "portal: a look reads only versions, and one missing portal does not hide the next" {
+    let c = portal_look(1000)
+    let greeting = "\0AUTH EXTERNAL 31303030\r\n"
+    assert std.text.from_utf8_lossy(c.outbox[0..]) == greeting
+    c.advance()?
+    c.inbox.bytes.push_bytes(std.bytes.of_str("OK 0123\r\n"))
+    c.advance()?
+    look_answer(mut c, 1, .Return, "s", [.Text(":1.9")])
+    // An answer to something else, and one too early, count for nothing.
+    look_answer(mut c, 7, .Return, "v", [.Variant { signature: "u", value: [.Uint(99)] }])
+    c.advance()?
+    assert !c.done() && c.versions.is_empty()
+    look_answer(mut c, 2, .Error, "", [])
+    c.advance()?
+    look_answer(mut c, 3, .Return, "v", [.Variant { signature: "u", value: [.Uint(2)] }])
+    c.advance()?
+    assert c.done() && c.versions == [0u32, 2u32].to_vec()
+    let sent = DbusInbox { bytes: c.outbox[(greeting.len() + 7)..].to_vec() }
+    let names: Vec<str> = []
+    while sent.next()? is .Some(m) { names.push(m.member.clone()) }
+    assert names == ["Hello", "Get", "Get"].to_vec()
+}
+
+test "portal: a bus that refuses this user is no portal" {
+    let c = portal_look(0)
+    c.inbox.bytes.push_bytes(std.bytes.of_str("REJECTED EXTERNAL\r\n"))
+    assert (try c.advance()) is .Err(PortalFault.Rejected)
+}

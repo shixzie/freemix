@@ -1,0 +1,70 @@
+namespace freemix.live_audio
+
+// Nobody hears themselves. A party is whoever gets sound back: a guest, a phone
+// caller, a capture node, the listener of an intercom channel. Its own sources
+// are all the inputs that carry its sound, and every return to it is mixed
+// without them, by this one rule:
+//
+//   own sources, their aliases, their Stinger clips --X--> strips, groups, aux
+//   sends, project buses, nested mixes, Program and Preview as inputs, talk
+//
+// They are left out of a mix of the party's own, never subtracted from another.
+// A party hears itself only if its plan says so.
+
+/// As many as a capture node can offer.
+pub const MAX_OWN_SOURCES: u64 = 8
+
+/// The inputs that carry one party's sound.
+@derive(Copy, Eq, Show)
+pub struct OwnSources {
+    inputs: [freemix.types.InputId; 8] = [freemix.types.InputId { value: 0 }; 8]
+    count: u64 = 0
+}
+
+/// None for more than `MAX_OWN_SOURCES`: a party must not lose one silently.
+pub fn own_sources(ids: [freemix.types.InputId]) -> Option<OwnSources> {
+    let own = OwnSources {}
+    for id in ids {
+        if own.has(id) { continue }
+        if own.count == MAX_OWN_SOURCES { return .None }
+        own.inputs[own.count] = id
+        own.count += 1
+    }
+    .Some(own)
+}
+
+/// Of a party with one input or none.
+pub fn own_source(id: Option<freemix.types.InputId>) -> OwnSources {
+    let own = OwnSources {}
+    if id is .Some(input) {
+        own.inputs[0] = input
+        own.count = 1
+    }
+    own
+}
+
+pub fn OwnSources.has(own: OwnSources, id: freemix.types.InputId) -> bool {
+    for i in 0..own.count { if own.inputs[i] == id { return true } }
+    false
+}
+
+/// The rule: what the plan's party must not hear. None if nothing is to be
+/// left out. Inputs that the show does not have carry nothing.
+priv fn left_out(channels: [Channel], plan: ReturnPlan) -> Option<Exclusion> {
+    let x = Exclusion {}
+    if !plan.hear_self { for i in 0..plan.own.count { leave_out(mut x, channels, plan.own.inputs[i]) } }
+    if plan.without is .Some(id) { leave_out(mut x, channels, id) }
+    if x.count == 0 { .None } else { .Some(x) }
+}
+
+priv fn leave_out(mut x: Exclusion, channels: [Channel], id: freemix.types.InputId) {
+    for ch in channels { if ch.id == id { let _ = exclude(mut x, ExcludedSource { input: ch.heard, channels: ch.patch.reads }) } }
+}
+
+/// Both together, for a party that hears an output which leaves out somebody
+/// else. `EXCLUDED_MOST` has the room.
+priv fn also_without(x: Exclusion, other: Option<Exclusion>) -> Exclusion {
+    let out = x
+    if other is .Some(more) { for i in 0..more.count { let _ = exclude(mut out, more.parts[i]) } }
+    out
+}

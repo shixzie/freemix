@@ -102,6 +102,11 @@ priv fn ProfileRows.mackie(mut p: ProfileRows, u: SurfaceProfileUse, main: bool)
             p.file.encoders.push(SurfaceFileEncoder { device: p.id.clone(), control: "cc.1.${16 + i}", target: "aux.${i + 1}", style: "sign-bit" })
             rings.push("aux.${i + 1}")
         }
+        // F1 to F4 mute the strip groups.
+        for i in 0..4u64 {
+            p.button("note.1.${54 + i}", "mute.group.${i + 1}")
+            p.lamp("note.1.${54 + i}", "mute.group.${i + 1}")
+        }
         p.lamp("note.1.95", "recording")
     }
     if u.inputs.len() > 0 {
@@ -142,6 +147,11 @@ priv fn ProfileRows.hui(mut p: ProfileRows, u: SurfaceProfileUse) {
     for i in 0..7u64 {
         p.file.encoders.push(SurfaceFileEncoder { device: p.id.clone(), control: "cc.1.${16 + i}", target: "aux.${i + 1}", style: "sign-bit" })
         rings.push("aux.${i + 1}")
+    }
+    // F1 to F4 mute the strip groups.
+    for i in 0..4u64 {
+        p.button(hui_button(0x1B, i.to_u8()), "mute.group.${i + 1}")
+        p.lamp(hui_button(0x1B, i.to_u8()), "mute.group.${i + 1}")
     }
     p.lamp(hui_button(0x0E, 5), "recording")
     if u.inputs.len() == 0 { strips = ["master"] }

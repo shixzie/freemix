@@ -1,0 +1,86 @@
+namespace freemix.model
+
+priv fn service_named(id: str) -> StreamService {
+    let all = stream_services()
+    let at: u64 = 0
+    while all[at].id != id { at += 1 }
+    all[at].clone()
+}
+
+priv fn sending(height: u32, fps: u64, kbps: u32) -> StreamSending { StreamSending { height, fps_num: fps, fps_den: 1, video_kbps: kbps } }
+
+test "stream delivery: service presets hold the numbers each platform publishes" {
+    // (service, height, pictures a second, least, advised, most), copied from the pages in `source` on 2026-12-24.
+    let published: Vec<(str, u32, u32, u32, u32, u32)> = [
+        ("youtube", 2160, 60, 14_000, 50_000, 0), ("youtube", 2160, 30, 11_000, 42_000, 0), ("youtube", 1440, 60, 8_000, 34_000, 0),
+        ("youtube", 1440, 30, 7_000, 21_000, 0), ("youtube", 1080, 60, 6_000, 17_000, 0), ("youtube", 1080, 30, 5_000, 14_000, 0),
+        ("youtube", 720, 60, 3_000, 8_000, 0), ("youtube", 720, 30, 3_000, 8_000, 0), ("youtube", 480, 30, 400, 4_000, 0),
+        ("youtube", 360, 30, 400, 4_000, 0),
+        ("twitch", 1080, 60, 0, 6_000, 0), ("twitch", 1080, 30, 0, 4_500, 0), ("twitch", 720, 60, 0, 4_500, 0), ("twitch", 720, 30, 0, 3_000, 0),
+        ("facebook", 1080, 60, 4_500, 0, 9_000), ("facebook", 1080, 30, 3_000, 0, 6_000), ("facebook", 720, 60, 2_250, 0, 6_000),
+        ("facebook", 720, 30, 1_500, 0, 4_000), ("facebook", 480, 30, 600, 0, 2_000), ("facebook", 360, 30, 400, 0, 1_000),
+        ("kick", 1080, 60, 1_000, 0, 8_000), ("kick", 720, 60, 1_000, 0, 8_000),
+        ("vimeo", 1080, 60, 0, 0, 9_000), ("vimeo", 1080, 30, 0, 0, 5_000), ("vimeo", 720, 60, 0, 0, 5_000), ("vimeo", 720, 30, 0, 0, 5_000),
+    ]
+    let rows: u64 = 0
+    for s in stream_services() {
+        assert s.source.starts_with("https://") && s.read.len() == 10
+        assert s.keyframe_s == 2 && s.keyframe_s <= s.keyframe_max_s
+        for m in s.modes {
+            rows += 1
+            let found = false
+            for (id, height, fps, least, advised, most) in published {
+                if id == s.id && height == m.height && fps == m.fps { found = least == m.min_kbps && advised == m.advised_kbps && most == m.max_kbps }
+            }
+            assert found
+        }
+    }
+    assert rows == published.len()
+    let limits: Vec<(str, u32, Option<u32>, bool, bool)> = [
+        ("youtube", 4, .None, true, true), ("twitch", 2, .Some(160), true, true), ("facebook", 4, .Some(256), false, false),
+        ("kick", 2, .None, true, false), ("vimeo", 3, .None, false, true),
+    ]
+    for (id, keyframes, audio, constant, plain) in limits {
+        let s = service_named(id)
+        assert s.keyframe_max_s == keyframes && s.audio_max_kbps == audio && s.constant == constant && s.plain == plain
+    }
+}
+
+test "stream delivery: an address finds its service, and only its own" {
+    let known: Vec<(str, str)> = [
+        ("rtmps://a.rtmps.youtube.com/live2", "youtube"), ("rtmps://b.rtmps.youtube.com:443/live2?backup=1", "youtube"),
+        ("rtmp://a.rtmp.youtube.com/live2", "youtube"), ("rtmps://ingest.global-contribute.live-video.net/app", "twitch"),
+        ("rtmp://euw10.contribute.live-video.net/app", "twitch"), ("rtmp://LIVE.twitch.tv/app", "twitch"),
+        ("rtmps://fa723fc1b171.global-contribute.live-video.net:443/app", "kick"),
+        ("rtmps://live-api-s.facebook.com:443/rtmp/", "facebook"), ("rtmps://rtmp-global.cloud.vimeo.com:443/live", "vimeo"),
+    ]
+    for (address, id) in known {
+        let .Some(s) = stream_service_of(address) else { assert false; return }
+        assert s.id == id
+        assert !s.compare(address, sending(720, 30, 3_000)).contains(.OtherApplication)
+    }
+    for other in ["rtmp://my.server/live", "rtmps://a.rtmps.youtube.com.example.org/live2", "rtmps://.rtmps.youtube.com/live2",
+        "srt://a.rtmps.youtube.com:9000", "youtube.com", "rtmp://", ""] {
+        assert stream_service_of(other).is_none()
+    }
+}
+
+test "stream delivery: a target is compared with what its service publishes" {
+    let youtube = service_named("youtube")
+    let at = youtube.server ?? ""
+    assert youtube.compare(at, sending(1080, 30, 6_000)).is_empty()
+    assert youtube.compare(at, sending(1080, 30, 4_500)) == [StreamServiceNote.TooSlow { kbps: 4_500, least: 5_000 }].to_vec()
+    // 29.97 belongs to the row of 30, and 50 to that of 60.
+    assert youtube.compare(at, StreamSending { height: 1080, fps_num: 30_000, fps_den: 1_001, video_kbps: 5_000 }).is_empty()
+    assert youtube.compare(at, sending(1080, 50, 5_000)) == [StreamServiceNote.TooSlow { kbps: 5_000, least: 6_000 }].to_vec()
+    assert youtube.compare(at, sending(1080, 120, 9_000)) == [StreamServiceNote.UnknownSize { height: 1_080, fps: 120 }].to_vec()
+    assert youtube.compare("rtmps://a.rtmps.youtube.com/live", sending(720, 30, 3_000)) == [StreamServiceNote.OtherApplication].to_vec()
+    let twitch = service_named("twitch")
+    let to = twitch.server ?? ""
+    assert twitch.compare(to, sending(1080, 60, 6_000)).is_empty()
+    assert twitch.compare(to, sending(1080, 60, 8_000)) == [StreamServiceNote.AboveAdvice { kbps: 8_000, advised: 6_000 }].to_vec()
+    let odd = StreamSending { height: 720, fps_num: 30, fps_den: 1, video_kbps: 3_000, audio_kbps: 192, keyframe_s: 4, constant: false }
+    assert twitch.compare(to, odd) == [StreamServiceNote.KeyframesTooFar { seconds: 4, most: 2 }, StreamServiceNote.TooMuchSound { kbps: 192, most: 160 }, StreamServiceNote.NotConstant].to_vec()
+    let facebook = service_named("facebook")
+    assert facebook.compare("rtmp://live-api-s.facebook.com/rtmp", sending(1080, 30, 6_500)) == [StreamServiceNote.NeedsTls, StreamServiceNote.TooFast { kbps: 6_500, most: 6_000 }].to_vec()
+}

@@ -58,6 +58,7 @@ priv layer PatDevices: freemix.devices.ProducerAudio needs { PatTape } {
         for v in samples { if v > s.loud { s.loud = v } }
         PatTape.put(s)
     }
+    fn play_stereo(_samples: [f32]) fails { freemix.devices.DeviceError } { fail freemix.devices.DeviceError.Unsupported }
     fn close(side: freemix.devices.ProducerSide) {
         let s = PatTape.look()
         if side == .Microphone { s.mic = false } else { s.ear = false }

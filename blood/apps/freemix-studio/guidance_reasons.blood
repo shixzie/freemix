@@ -157,7 +157,7 @@ priv fn guide_desk_phrases() -> Vec<(str, str)> {
         ("This layer just changed. Check the matte and try again.", "Esta capa acaba de cambiar. Revisa la máscara e inténtalo de nuevo."),
         ("A matte needs 3 to 8 points.", "Una máscara necesita de 3 a 8 puntos."), ("Point {n} needs X and Y from 0 to 100, with up to one decimal.", "El punto {n} necesita X e Y de 0 a 100, con un decimal como máximo."),
         ("The points are all on one line, so the matte has no inside.", "Los puntos están en línea, así que la máscara no tiene interior."),
-        ("This matte has no points. Rectangle starts one.", "Esta máscara no tiene puntos. Rectángulo la empieza."), ("No input is soloed.", "Ninguna entrada está en solo."),
+        ("This matte has no points. Rectangle starts one.", "Esta máscara no tiene puntos. Rectángulo la empieza."), ("Nothing is soloed.", "Nada está en solo."),
         ("the audio permission is not known yet", "aún no se conoce el permiso de audio"),
         ("Select a layer.", "Elige una capa."), ("This layer is already in front.", "Esta capa ya está delante."), ("This layer is already at the back.", "Esta capa ya está detrás."),
         ("Reload this layer.", "Recarga esta capa."),
@@ -187,7 +187,7 @@ priv fn guide_desk_phrases() -> Vec<(str, str)> {
         ("{why} must be from {low} to {high}.", "{why}: escribe un valor entre {low} y {high}."),
         // These carry a Spanish half that leaves out the reason.
         ("Discard the unsaved text to take without editing. {why}", "Descarta el texto sin guardar para sacarlo sin editar. {why}"),
-        ("Read-only: {why}.", "Solo lectura: {why}."), ("Aux names are read-only: {why}.", "No se puede cambiar el nombre: {why}."),
+        ("Read-only: {why}.", "Solo lectura: {why}."), ("Names and groups are read-only: {why}.", "No se pueden cambiar nombres ni grupos: {why}."),
         ("Listen only: {why}. Ask for the audio, operator or admin role.", "Solo lectura: {why}. Pide el rol de audio, operador o administrador."),
         ("This cue edits the show: {why}.", "El cue edita el proyecto: {why}.")].to_vec()
 }
@@ -204,7 +204,7 @@ priv fn guide_slot_phrases() -> Vec<(str, str)> {
         ("Effect {n} first value", "Efecto {n}, primer valor"), ("Effect {n} second value", "Efecto {n}, segundo valor"), ("Effect {n}", "Efecto {n}"),
         ("New layer name", "Nombre de la capa nueva"), ("New layer source", "Fuente de la capa nueva"), ("Snapping", "Ajuste al arrastrar"), ("Canvas edges", "Bordes del lienzo"),
         ("Center", "Centro"), ("Safe areas", "Áreas seguras"), ("Other layers", "Otras capas"), ("Grid", "Cuadrícula"), ("Reach", "Alcance"), ("Guides", "Guías"),
-        ("Gain dB", "Ganancia dB"), ("Aux name", "Nombre del auxiliar"), ("Pan %", "Panorama %"), ("Balance %", "Balance %"), ("Delay samples", "Retardo en muestras"),
+        ("Gain dB", "Ganancia dB"), ("Aux name", "Nombre del auxiliar"), ("Group name", "Nombre del grupo"), ("Group 0-4", "Grupo 0-4"), ("Pan %", "Panorama %"), ("Balance %", "Balance %"), ("Delay samples", "Retardo en muestras"),
         ("Follow video", "Seguir vídeo"), ("To Master", "Al Máster"), ("Send {n}", "Envío {n}"), ("Pre {n}", "Pre {n}"), ("Level {n} dB", "Nivel {n} dB"),
         ("Bypass", "Omitir proceso"), ("Invert polarity", "Invertir polaridad"), ("Delay ms", "Retardo ms"), ("High pass", "Paso alto"), ("High pass Hz", "Paso alto Hz"),
         ("Equalizer", "Ecualizador"), ("Gate", "Puerta"), ("Gate dB", "Puerta dB"), ("Compressor", "Compresor"), ("Limiter", "Limitador"), ("Ceiling dB", "Techo dB")].to_vec()

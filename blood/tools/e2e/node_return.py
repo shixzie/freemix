@@ -106,10 +106,10 @@ def one(turn):
     p = whole["project"]
     for row in p["inputs"]:
         if row["id"]["value"] == 1:
-            row["kind"] = "Color"   # silent, so all that a return carries is intercom
+            row["kind"] = "Color"   # silent
         if row["id"]["value"] == 3:
             row["kind"] = {"Device": {"stable_key": "relay:cam:av:video:uid:Talker-1", "capture": {"width": 320, "height": 180, "frame_rate": {"num": 30, "den": 1}, "audio_device": "relay"}}}
-    p["main_mix"] = {"desired_program": {"value": 1}, "desired_preview": {"value": 2}}
+    p["main_mix"] = {"desired_program": {"value": 3}, "desired_preview": {"value": 2}}   # the camera is on air, with its microphone
     p["settings"]["video"]["dims"] = {"width": 320, "height": 180}
     if 2 not in [o["id"]["value"] for o in p["outputs"]]:
         p["outputs"].append(dict(copy.deepcopy(p["outputs"][0]), id={"value": 2}, name="Return"))
@@ -119,12 +119,16 @@ def one(turn):
     code = run(BIN + "/freemixd", "relay", "code", "--dir", studio)
     mine = run(BIN + "/freemix-capture-node", "relay-code", "--key-dir", keys)
     run(BIN + "/freemixd", "relay", "approve", "--dir", studio, "--node-id", "cam", "--code", mine, "--sources", "camera")
-    grant = "%s/relay%d.json" % (WORK, turn)
-    with open(grant, "w") as f:
-        json.dump({"version": 1, "port": relay, "sealed": studio, "returns": [{"node": "cam", "output": 2}]}, f)
+    def grant(**more):
+        name = "%s/relay%d%s.json" % (WORK, turn, "".join(more))
+        with open(name, "w") as f:
+            json.dump({"version": 1, "port": relay, "sealed": studio, "returns": [dict({"node": "cam", "output": 2}, **more)]}, f)
+        return name
+
     env = dict(os.environ, FREEMIX_OPERATOR_TOKEN=OPERATOR, FREEMIX_VIEWER_TOKEN=VIEWER)
-    d = start("daemon%d" % turn, [BIN + "/freemixd", "serve", path, "--port", http, "--native-media", "--allow-capture", 3, "--capture-relay", grant,
-                                  "--talk-desk", "--control-listen", "127.0.0.1:%d" % control], env)
+    serve = lambda name, relay_file: start("%s%d" % (name, turn), [BIN + "/freemixd", "serve", path, "--port", http, "--native-media", "--allow-capture", 3, "--capture-relay", relay_file,
+                                                                  "--talk-desk", "--control-listen", "127.0.0.1:%d" % control], env)
+    d = serve("daemon", grant())
 
     def media():
         q = urllib.request.Request("http://127.0.0.1:%d/api/media/status" % http, headers={"Authorization": "Bearer " + VIEWER})
@@ -148,7 +152,6 @@ def one(turn):
     check("the node is sealed, its camera and microphone arrive, and it hears output 2",
           until(lambda: row().get("sealed") == 1 and any(i["pictures"] > 20 and i["sounds"] > 20 for i in row().get("inputs", [])) and any(r["hears"] and r["blocks"] > 20 for r in row().get("returns", [])), 40),
           json.dumps(row().get("returns")) + text(n)[-300:])
-    cli("intercom", "set", 1, "name=To the camera", "listener=3", "output=2")
     ear, other = Ear("fm_speaker"), Ear("fm_other")
 
     def heard(name, operator, mic=False):
@@ -164,7 +167,10 @@ def one(turn):
             good = at["10 ms pieces off the level"] == 0
         check(name, good, at)
 
-    heard("nobody talks: the speaker is silent", False)
+    # Nothing below names a listener: this is what a node gets by default.
+    heard("the camera is on air with its microphone: its own speaker leaves that out of Program", False)
+    cli("intercom", "set", 1, "name=To the camera", "output=2")
+    heard("nobody talks on the channel: the speaker is silent", False)
     desk = Operator(types.SimpleNamespace(control=control, keys={"OPERATOR": OPERATOR}))
     desk.start()
     delays = []
@@ -187,13 +193,10 @@ def one(turn):
     heard("the camera's own microphone talks on the channel: its speaker stays silent", False)
     cli("intercom", "end", 1, 3)
     cli("intercom", "remove", 1)
-    cli("intercom", "set", 2, "name=No listener", "output=2")
-    cli("intercom", "talk", 2, 3)
-    heard("only a channel that names no listener would play it, so the microphone does work", False, True)
-    cli("intercom", "end", 2, 3)
+    check("the channel is gone, and the node hears output 2 again", until(lambda: row()["returns"][0]["hears"] and "fault" not in row()["returns"][0], 3), row()["returns"][0])
+    heard("that is Program, still without its own microphone", False)
     check("nothing played on the default device", max(map(abs, other.last(3000)), default=1.0) < 0.0001)
-    lost = next(r for r in row()["returns"])
-    check("the operator's session had no fault", desk.why is None, desk.why or "%s" % lost)
+    check("the operator's session had no fault", desk.why is None, desk.why or "%s" % row()["returns"][0])
 
     stop(n, "the node")
     check("the studio sees that nobody hears", until(lambda: not row()["returns"][0]["hears"], 10))
@@ -201,6 +204,15 @@ def one(turn):
     check("a node without --speaker sends its camera and is sent no sound", until(lambda: any(i["live"] for i in row().get("inputs", [])), 30) and not row()["returns"][0]["hears"], text(n)[-200:])
     desk.on = False
     desk.join(3)
+    stop(n, "the node")
+    stop(d, "the daemon")
+    # The same show and the same node, and one word more in the relay's file. It
+    # also shows that the microphone was there to be heard all the time.
+    d = serve("asked", grant(hear_self=True))
+    check("the daemon starts again", until(lambda: d.poll() is not None or media(), 60) and d.poll() is None, "" if d.poll() is None else text(d)[-600:])
+    n = node("--speaker", "pulse:fm_speaker", "--speaker-player", PACAT)
+    check("the studio says that this node hears itself", until(lambda: any(r.get("hears_self") and r["blocks"] > 20 for r in row().get("returns", [])), 40), json.dumps(row().get("returns")))
+    heard("asked for with hear_self, the node hears its own microphone in Program", False, True)
     stop(n, "the node")
     stop(d, "the daemon")
     for e in (ear, other):

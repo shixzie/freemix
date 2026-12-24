@@ -1,0 +1,39 @@
+namespace freemix.server
+
+// One token must not keep the others out. Each has its own rate of new
+// sessions, and some places are kept for those who run the show.
+
+/// The rate of one principal. An access token and its agent key are two.
+@derive(Eq, Show)
+pub struct AdmissionShare {
+    pub principal_id: u64
+    pub limiter: ratelimit.Limiter
+    pub used_ms: u64
+}
+
+priv fn admission_check(mut core: ServerCore, principal: u64, now_ms: u64) -> ratelimit.Decision {
+    let rate = core.config.admission_rate
+    // One that has had time to fill up again says no more than a new one.
+    let full_ms = (rate.burst / std.num.max(rate.per_second, 1u64)).saturating_add(1).saturating_mul(1_000)
+    core.admission_shares.retain { s => s.principal_id == principal || now_ms.saturating_sub(s.used_ms) <= full_ms }
+    for i in 0..core.admission_shares.len() {
+        if core.admission_shares[i].principal_id != principal { continue }
+        core.admission_shares[i].used_ms = now_ms
+        return core.admission_shares[i].limiter.check(ns_from_ms(now_ms))
+    }
+    let limiter = ratelimit.Limiter.new(rate.to_limiter_config())
+    let decision = limiter.check(ns_from_ms(now_ms))
+    core.admission_shares.push(AdmissionShare { principal_id: principal, limiter, used_ms: now_ms })
+    decision
+}
+
+/// How many of `all` places may be taken when a client of this role comes.
+/// The last ones are for an Admin, those before them for an Operator too.
+priv fn places_for(all: u64, role: freemix.protocol.Role) -> u64 {
+    let admin = (all + 4) / 12
+    match role {
+        .Admin => all,
+        .Operator => all - admin,
+        _ => all - admin - all / 6,
+    }
+}

@@ -1,0 +1,118 @@
+namespace freemix.io
+
+// Asking RealtimeKit on the system bus for the priority that an ordinary user may not take, without any I/O.
+//
+//   AUTH EXTERNAL, BEGIN, Hello
+//   Get MaxRealtimePriority, RTTimeUSecMax, MinNiceLevel
+//   (the caller limits its processor time) MakeThreadRealtime, and if refused MakeThreadHighPriority
+
+priv const RTKIT_NAME: str = "org.freedesktop.RealtimeKit1"
+priv const RTKIT_PATH: str = "/org/freedesktop/RealtimeKit1"
+
+@derive(Copy, Eq, Show)
+pub enum RtkitStage {
+    Greeting, Hello, Most, Time, Nice
+    /// Set RLIMIT_RTTIME to at most `burst_us`, and then call `limited`.
+    Limit
+    RealTime, Raised
+    /// The thread has it.
+    GrantedRealTime, GrantedRaised
+    Refused
+}
+
+pub struct RtkitClient {
+    pub stage: RtkitStage = .Greeting
+    pub inbox: DbusInbox = DbusInbox {}
+    pub outbox: Vec<u8> = []
+    /// Microseconds a real-time thread may run without a pause. These three are RealtimeKit's own defaults.
+    pub burst_us: u64 = 200_000
+    most: i32 = 20
+    nice: i32 = -15
+    /// The kernel's number of the thread.
+    thread: u64
+    serial: u32 = 0
+}
+
+pub fn rtkit_client(user: u64, thread: u64) -> RtkitClient {
+    let c = RtkitClient { thread }
+    c.outbox = dbus_greeting(user)
+    move c
+}
+
+pub fn RtkitClient.done(c: RtkitClient) -> bool { c.stage is .GrantedRealTime | .GrantedRaised | .Refused }
+
+priv fn RtkitClient.call(mut c: RtkitClient, interface: str, member: str, signature: str, body: Vec<DbusValue>) {
+    c.serial += 1
+    c.outbox.push_bytes(dbus_call(c.serial, RTKIT_NAME, RTKIT_PATH, interface, member, signature, body))
+}
+
+priv fn RtkitClient.ask(mut c: RtkitClient, stage: RtkitStage, property: str) {
+    c.stage = stage
+    c.call("org.freedesktop.DBus.Properties", "Get", "ss", [.Text(RTKIT_NAME), .Text(property.clone())])
+}
+
+/// `ok` says whether the limit stands. Without it RealtimeKit gives no real-time priority.
+pub fn RtkitClient.limited(mut c: RtkitClient, ok: bool) {
+    if c.stage != .Limit { return }
+    if !ok || c.most < 1 { return c.raise() }
+    c.stage = .RealTime
+    // The server's own thread is above whatever this is.
+    c.call(RTKIT_NAME, "MakeThreadRealtime", "tu", [.Long(c.thread), .Uint(std.num.min<u64>(c.most.to_u64(), 83).to_u32())])
+}
+
+priv fn RtkitClient.raise(mut c: RtkitClient) {
+    c.stage = .Raised
+    let nice: i32 = if c.nice > -11 { c.nice } else { -11 }
+    if nice >= 0 { c.stage = .Refused; return }
+    c.call(RTKIT_NAME, "MakeThreadHighPriority", "ti", [.Long(c.thread), .Int(nice)])
+}
+
+priv fn rtkit_number(m: DbusMessage) -> Option<i64> {
+    if m.kind != .Return || m.body.is_empty() { return .None }
+    let .Variant { value, .. } = m.body[0] else { return .None }
+    if value.len() != 1 { return .None }
+    match value[0] {
+        .Int(n) => .Some(n.to_i64()),
+        .Uint(n) => .Some(n.to_i64()),
+        .Long(n) if n < 1_000_000_000_000 => .Some(n.to_i64()),
+        _ => .None,
+    }
+}
+
+/// Reads what has arrived. Any fault is final. A refusal is no fault.
+pub fn RtkitClient.advance(mut c: RtkitClient) fails { PortalFault } {
+    if c.stage == .Greeting {
+        let .Some(line) = dbus_line(mut c.inbox)? else { return }
+        if !line.starts_with("OK ") { fail PortalFault.Rejected }
+        c.outbox.push_bytes(std.bytes.of_str("BEGIN\r\n"))
+        c.stage = .Hello
+        c.serial = 1
+        c.outbox.push_bytes(dbus_call(1, DBUS_NAME, "/org/freedesktop/DBus", DBUS_NAME, "Hello", "", []))
+    }
+    while !c.done() && c.stage != .Limit {
+        let .Some(m) = (c.inbox.next() catch { f => fail PortalFault.Wire(f) }) else { return }
+        if !(m.kind is .Return | .Error) || m.reply_to != c.serial { continue }
+        if m.kind == .Error && dbus_absent(m.error) { fail PortalFault.Missing }
+        match c.stage {
+            .Hello => {
+                if m.kind == .Error { fail PortalFault.Rejected }
+                c.ask(.Most, "MaxRealtimePriority")
+            },
+            .Most => {
+                if rtkit_number(m) is .Some(n) { c.most = std.num.min<i64>(n, 99).to_i32() }
+                c.ask(.Time, "RTTimeUSecMax")
+            },
+            .Time => {
+                if rtkit_number(m) is .Some(n) { if n > 0 { c.burst_us = n.to_u64() } }
+                c.ask(.Nice, "MinNiceLevel")
+            },
+            .Nice => {
+                if rtkit_number(m) is .Some(n) { if n >= -20 && n <= 19 { c.nice = n.to_i32() } }
+                c.stage = .Limit
+            },
+            .RealTime => if m.kind == .Error { c.raise() } else { c.stage = .GrantedRealTime },
+            .Raised => c.stage = if m.kind == .Error { .Refused } else { .GrantedRaised },
+            _ => (),
+        }
+    }
+}

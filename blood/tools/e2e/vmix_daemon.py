@@ -235,6 +235,9 @@ def recorded(daemon):
     """The most subscribers there may be, one of which cuts, while Program is recorded."""
     time.sleep(0.2)
     lines = [Line() for _ in range(PLACES)]
+    # Only a subscriber keeps its place when another client waits for one.
+    for line in lines:
+        line.ask("SUBSCRIBE TALLY", b"SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 12000\r\n")
     extra = Line(greet=False)
     extra.silent()
     lines[0].ask("SUBSCRIBE ACTS", b"SUBSCRIBE OK ACTS Subscribed\r\n")
@@ -243,8 +246,6 @@ def recorded(daemon):
     lines[0].until(b"ACTS OK Recording 1\r\n", 10)
     until("an encoder", lambda: below(daemon.p.pid))
     lines[0].ask("UNSUBSCRIBE ACTS", b"UNSUBSCRIBE OK ACTS Unsubscribed\r\n")
-    for line in lines:
-        line.ask("SUBSCRIBE TALLY", b"SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 12000\r\n")
     first, last = vmix.follow(lines[0], lines, CUTS, b"TALLY OK 12000\r\n", b"TALLY OK 21000\r\n")
     check(vmix.state(OPERATOR).findtext("recording") == "True", "still recording", daemon.recorders(), daemon.text()[-500:])
     lines[0].ask("FUNCTION StopRecording", DONE)
@@ -333,7 +334,7 @@ def restarted(daemon):
 
 
 def full(daemon):
-    """Strangers take every place while the server is away. Companion returns to that, and must
+    """Others subscribe on every place while the server is away. Companion returns to that, and must
     neither get in nor give up: it polls again, by itself, once they have left."""
     line = Line()
     line.ask("FUNCTION PreviewInput Input=3", DONE)
@@ -352,6 +353,7 @@ def full(daemon):
         one.sock.settimeout(0.5)
         try:
             served += one.take(len(vmix.HELLO)) == vmix.HELLO
+            one.say("SUBSCRIBE TALLY")
         except TimeoutError:
             pass
     check(served == PLACES, "strangers fill the listener before Companion is back", served, heard(log)[-500:])

@@ -8,13 +8,22 @@ priv const PVT_TITLES: [str; 3] = ["Prices", "Plans", "End"]
 
 /// A daemon with inputs 1 (a camera), 40 (this deck) and 41 (a deck that is still loading).
 priv struct PvtRig { link: PresenterLink, page: PresenterMount = PresenterMount {}, now: u64 = 1_000, at: u32 = 0, notes: str = "Say this\nthen smile",
-    notice: str = "", pictures: bool = true, asked: Vec<freemix.protocol.PagedPageRequest> = [], turns: Vec<(str, freemix.protocol.CommandPayload)> = [] }
+    notice: str = "", pictures: bool = true, large: Vec<Vec<u8>> = [], asked: Vec<freemix.protocol.PagedPageRequest> = [], turns: Vec<(str, freemix.protocol.CommandPayload)> = [] }
 
 priv fn pvt_picture(red: u8) -> freemix.protocol.PagedPageContent {
     let pixels: Vec<u8> = []
     for _ in 0..144u64 { for v in [red, 0u8, 0, 255] { pixels.push(v) } }
     let data = image.qoi_encode(image.Image { w: 16, h: 9, pixels: move pixels }) catch { _ => return .Unavailable }
     .Thumbnail { width: 16, height: 9, data }
+}
+
+/// As the daemon answers for a picture that it has.
+priv fn pvt_part(png: Vec<u8>, part: u16) -> freemix.protocol.PagedPageContent {
+    let size = freemix.protocol.PAGED_PICTURE_PART_BYTES
+    let start = part.to_u64() * size
+    if start >= png.len() { return .Unavailable }
+    .Part(freemix.protocol.PagedPicturePart { width: 320, height: 180, digest: std.enc.hex_32(std.crypto.sha256(png.view_of())), bytes: png.len().to_u32(), part
+        parts: freemix.protocol.paged_picture_parts(png.len()).to_u16(), data: freemix.protocol.MonitorBytes { raw: png[start..std.num.min<u64>(png.len(), start + size)].to_vec() } })
 }
 
 priv fn pvt_pass(mut r: PvtRig, ms: u64 = 100) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
@@ -50,7 +59,8 @@ priv fn pvt_serve(mut r: PvtRig, passes: u64 = 20) needs { freemix.client.Client
             if q.slide.is_some() {
                 content = .Slide(freemix.protocol.PagedSlide { current: r.at, count: 3, title: PVT_TITLES[page.to_u64()].clone(), notes: r.notes.clone()
                     next: if page < 2 { PVT_TITLES[page.to_u64() + 1].clone() } else { "" }, notice: r.notice.clone() })
-            } else if r.pictures { content = pvt_picture((50 + page * 50).to_u8()) }
+            } else if q.picture is .Some(part) && page.to_u64() < r.large.len() { content = pvt_part(r.large[page.to_u64()], part) }
+            else if r.pictures { content = pvt_picture((50 + page * 50).to_u8()) }
             td_inject(.PagedPage(freemix.protocol.PagedPageMessage { request_id: q.request_id.clone(), input: q.input, page, content }))?
         }
     }

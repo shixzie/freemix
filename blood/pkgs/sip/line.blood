@@ -12,6 +12,10 @@ priv const DOWN_EDGE_HZ: f32 = 3_600.0
 priv const BACK_START: u64 = 480
 priv const BACK_MOST: u64 = 2_400
 priv const RTCP_EVERY_MS: u64 = 5_000
+/// An encrypted caller who was quiet for this long may come from another place.
+priv const MOVED_MS: u64 = 1_000
+/// While they send only, a router between us forgets the way to them unless something goes there.
+priv const OPEN_EVERY_MS: u64 = 15_000
 priv const MAX_PRESSED: u64 = 32
 /// Frames that wait for a decoder or for the network, and the longest there is.
 priv const MAX_FRAMES: u64 = 64
@@ -107,6 +111,8 @@ pub struct SipLine {
     priv frames_in: Vec<SipFrame> = []
     priv frames_out: Vec<(u64, Vec<u8>)> = []
     priv stats: SipLineStats = SipLineStats {}
+    priv guard: Option<SipGuard> = .None
+    priv open_ms: u64 = 0
 }
 
 /// `random` is at least 10 bytes.
@@ -131,6 +137,33 @@ pub fn SipLine.change(mut l: SipLine, media: SipMedia, now_ms: u64) {
     l.heard_ms = now_ms
 }
 
+/// The keys of this call. Those of a direction that did not change go on, for a key must never start over.
+/// Without them a line whose media says that it is encrypted is silent both ways.
+pub fn SipLine.lock(mut l: SipLine, ours: SipKeys, theirs: SipKeys) {
+    let .Some(back) = keys_context(theirs) else { return }
+    match l.guard.take() {
+        .Some(g) => { l.guard = .Some(SipGuard { out: g.out, back }) }
+        .None => { if keys_context(ours) is .Some(out) { l.guard = .Some(SipGuard { out, back }) } }
+    }
+}
+
+/// The packet without its encryption, or as it is when there is none to be. `.None` when it is not from them.
+priv fn line_open(mut l: SipLine, bytes: [u8], rtcp: bool) -> Option<Vec<u8>> {
+    if l.media.keys == 0 { return .Some(bytes.to_vec()) }
+    let g = l.guard.take()?
+    let got = if rtcp { try g.back.unprotect_rtcp(bytes) } else { try g.back.unprotect(bytes) }
+    l.guard = .Some(g)
+    got.ok()
+}
+
+priv fn line_seal(mut l: SipLine, bytes: Vec<u8>, rtcp: bool) -> Option<Vec<u8>> {
+    if l.media.keys == 0 { return .Some(bytes.clone()) }
+    let g = l.guard.take()?
+    let got = if rtcp { try g.out.protect_rtcp(bytes.view_of()) } else { try g.out.protect(bytes.view_of()) }
+    l.guard = .Some(g)
+    got.ok()
+}
+
 pub fn SipLine.media(l: SipLine) -> SipMedia { l.media }
 
 pub fn SipLine.stats(l: SipLine) -> SipLineStats {
@@ -142,26 +175,39 @@ pub fn SipLine.stats(l: SipLine) -> SipLineStats {
 /// How long nothing came although they should be sending.
 pub fn SipLine.silent_ms(l: SipLine, now_ms: u64) -> u64 { if l.media.sends { now_ms.saturating_sub(l.heard_ms) } else { 0 } }
 
+/// How long nothing came, whether it should or not.
+pub fn SipLine.quiet_ms(l: SipLine, now_ms: u64) -> u64 { now_ms.saturating_sub(l.heard_ms) }
+
 pub fn SipLine.take_digits(mut l: SipLine) -> Vec<str> { std.mem.replace(mut l.digits, []) }
 
-/// The first sender with the address of the SDP or of the signalling counts, and nobody after it.
-priv fn line_knows(l: SipLine, from: std.sys.SocketAddr) -> bool {
+/// The first sender with the address of the SDP or of the signalling counts, and nobody after it: behind a router
+/// the port is another than the SDP says. Two may still take over: the very place that the SDP names, and, in an
+/// encrypted call, whoever has its keys, once the old place is quiet, for then the router has moved them.
+priv fn line_knows(l: SipLine, from: std.sys.SocketAddr, now_ms: u64) -> bool {
     match l.from {
-        .Some(known) => known == from,
+        .Some(known) => known == from || from == l.media.at || (l.media.keys > 0 && now_ms > l.heard_ms + MOVED_MS),
+        .None if l.media.keys > 0 => true,
         .None => sip_same_host(from, l.media.at) || sip_same_host(from, l.peer),
     }
 }
 
 /// One datagram on the call's port for sound.
 pub fn SipLine.packet(mut l: SipLine, now_ms: u64, from: std.sys.SocketAddr, bytes: [u8]) {
-    let packet = freemix.network.RtpPacket.parse(bytes) catch { _ => {
-        l.stats.foreign += 1
-        return
-    } }
-    if !line_knows(l, from) {
+    // Only to keep a router's way open.
+    if bytes.is_empty() { return }
+    // The place first: whoever is not at it costs no more than this.
+    if !line_knows(l, from, now_ms) {
         l.stats.foreign += 1
         return
     }
+    let .Some(plain) = line_open(mut l, bytes, false) else {
+        l.stats.foreign += 1
+        return
+    }
+    let packet = freemix.network.RtpPacket.parse(plain.view_of()) catch { _ => {
+        l.stats.foreign += 1
+        return
+    } }
     l.from = .Some(from)
     l.heard_ms = now_ms
     if l.source != .Some(packet.ssrc) {
@@ -201,7 +247,8 @@ pub fn SipLine.packet(mut l: SipLine, now_ms: u64, from: std.sys.SocketAddr, byt
 /// One datagram on the port after it.
 pub fn SipLine.report(mut l: SipLine, now_ms: u64, from: std.sys.SocketAddr, bytes: [u8]) {
     if !(sip_same_host(from, l.media.at) || sip_same_host(from, l.peer)) { return }
-    let packets = freemix.network.rtcp_parse(bytes, false) catch { _ => return }
+    let .Some(plain) = line_open(mut l, bytes, true) else { return }
+    let packets = freemix.network.rtcp_parse(plain.view_of(), false) catch { _ => return }
     for p in packets {
         match p {
             .SenderReport { ssrc, ntp, reports, .. } => {
@@ -291,6 +338,7 @@ priv fn line_send(mut l: SipLine, to: std.sys.SocketAddr, kind: u8, stamp: u32, 
     l.octets = l.octets.wrapping_add(payload.len().to_u32())
     let packet = freemix.network.RtpPacket { marker: first, payload_type: kind, sequence: l.sequence, timestamp: stamp, ssrc: l.ssrc, csrc: [], extension: .None, payload: payload.clone() }
     let bytes = packet.build() catch { _ => return }
+    let .Some(bytes) = line_seal(mut l, bytes, false) else { return }
     l.began = true
     l.stats.sent += 1
     out.push(SipDatagram { rtcp: false, to, bytes })
@@ -331,6 +379,11 @@ pub fn SipLine.sends(mut l: SipLine, now_ms: u64) -> Vec<SipDatagram> {
         }
         line_send(mut l, to, l.media.kind, l.stamp, !l.began, payload, mut out)
     }
+    if !l.media.hears && now_ms >= l.open_ms {
+        l.open_ms = now_ms + OPEN_EVERY_MS
+        // Nothing, which nobody takes for sound (RFC 6263 §4.1).
+        out.push(SipDatagram { rtcp: false, to, bytes: [] })
+    }
     if now_ms >= l.rtcp_ms {
         l.rtcp_ms = now_ms + RTCP_EVERY_MS
         let reports: Vec<freemix.network.RtcpReport> = []
@@ -345,16 +398,18 @@ pub fn SipLine.sends(mut l: SipLine, now_ms: u64) -> Vec<SipDatagram> {
         let head: freemix.network.RtcpPacket = if l.began { .SenderReport { ssrc: l.ssrc, ntp, rtp_time: l.stamp, packets: (l.stats.sent & 0xffff_ffff).to_u32(), octets: l.octets, reports } }
             else { .ReceiverReport { ssrc: l.ssrc, reports } }
         let bytes = freemix.network.rtcp_build([head, .SourceDescription { sources: [freemix.network.RtcpSource { ssrc: l.ssrc, cname: "freemix" }] }]) catch { _ => return out }
-        if to.port() < 65_535 { out.push(SipDatagram { rtcp: true, to: to.with_port(to.port() + 1), bytes }) }
+        let sealed = line_seal(mut l, bytes, true)
+        if to.port() < 65_535 && sealed is .Some(bytes) { out.push(SipDatagram { rtcp: true, to: to.with_port(to.port() + 1), bytes }) }
     }
     out
 }
 
 /// Says that the sound ends. For the last moment of a call.
-pub fn SipLine.goodbye(l: SipLine) -> Option<SipDatagram> {
+pub fn SipLine.goodbye(mut l: SipLine) -> Option<SipDatagram> {
     let to = l.from ?? l.media.at
     if !l.began || to.port() == 65_535 { return .None }
     let bytes = freemix.network.rtcp_build([.ReceiverReport { ssrc: l.ssrc, reports: [] }, .SourceDescription { sources: [freemix.network.RtcpSource { ssrc: l.ssrc, cname: "freemix" }] },
         .Bye { sources: [l.ssrc] }]) catch { _ => return .None }
+    let bytes = line_seal(mut l, bytes, true)?
     .Some(SipDatagram { rtcp: true, to: to.with_port(to.port() + 1), bytes })
 }

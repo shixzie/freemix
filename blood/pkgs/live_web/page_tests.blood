@@ -9,7 +9,8 @@ test "catalogs: the viewer page follows the browser, and its script keeps its ha
     let languages = viewer_languages([file])
     for row in [("/", "", "en"), ("/", "es-MX,es", "es"), ("/", "ar-EG,ar;q=0.9", "ar"), ("/?lang=es", "ar", "es"), ("/?lang=en", "ar", "en"), ("/?lang=zz", "ar", "en")] {
         let page = viewer_page(true, viewer_tag(row.0, row.1, languages), languages)
-        assert page.starts_with("<!doctype html><html lang=\"${row.2}\" dir=\"${if row.2 == "ar" { "rtl" } else { "ltr" }}\">")
+        assert page.starts_with("<!doctype html><html lang='${row.2}' dir='${if row.2 == "ar" { "rtl" } else { "ltr" }}'>")
+        assert freemix.catalog.page_unguided(page).is_empty() && !freemix.catalog.catalog_marked(page) && page.contains("<body data-pin='1'>") && page.contains("<dialog id='help'")
         assert page.contains("<script>${PAGE_SCRIPT}</script>") && page.contains("id='page-words'") == (row.2 == "ar")
         assert page.contains(if row.2 == "ar" { "مشاهدة &lt;b&gt;" } else if row.2 == "es" { ">Ver<" } else { ">Watch<" })
     }

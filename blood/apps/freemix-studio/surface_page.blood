@@ -128,15 +128,18 @@ priv fn surface_page_uses(p: SurfacePick, inputs: Vec<(u64, str)>) -> Vec<Surfac
             "fader" | "encoder" => {
                 for i in inputs { out.push(SurfaceUse { kind: k.clone(), target: "strip.${i.0}" }) }
                 for n in 1..8u64 { out.push(SurfaceUse { kind: k.clone(), target: "aux.${n}" }) }
+                for n in 1..5u64 { out.push(SurfaceUse { kind: k.clone(), target: "group.${n}" }) }
                 out.push(SurfaceUse { kind: k, target: "master" })
             }
             "button" => {
                 for i in inputs { out.push(SurfaceUse { kind: k.clone(), target: "mute.strip.${i.0}" }) }
+                for n in 1..5u64 { out.push(SurfaceUse { kind: k.clone(), target: "mute.group.${n}" }) }
                 for t in ["mute.master", "replay.play-pause", "replay.previous", "replay.next", "replay.mark-in", "replay.mark-out", "replay.create"] { out.push(SurfaceUse { kind: k.clone(), target: t.clone() }) }
             }
             "lamp" => {
                 for i in inputs { out.push(SurfaceUse { kind: k.clone(), target: "on-air.${i.0}" }) }
                 for i in inputs { out.push(SurfaceUse { kind: k.clone(), target: "mute.strip.${i.0}" }) }
+                for n in 1..5u64 { out.push(SurfaceUse { kind: k.clone(), target: "mute.group.${n}" }) }
                 for t in ["recording", "replay.playing.selected"] { out.push(SurfaceUse { kind: k.clone(), target: t.clone() }) }
             }
             "pad" => for i in inputs { out.push(SurfaceUse { kind: k.clone(), target: "input.${i.0}" }) }
@@ -382,6 +385,8 @@ priv fn surface_target_word(kind: str, target: str, inputs: Vec<(u64, str)>) -> 
     if target.starts_with("on-air.") { return freemix.ui.guide_text("${name} is on air", "${name} está en antena") }
     if target.starts_with("input.") { return freemix.ui.guide_text("Preview and tally of ${name}", "Previo y tally de ${name}") }
     if target.starts_with("aux.") { return freemix.ui.guide_text("Level of aux ${last[last.len() - 1]}", "Nivel del auxiliar ${last[last.len() - 1]}") }
+    if target.starts_with("group.") { return freemix.ui.guide_text("Level of group ${last[last.len() - 1]}", "Nivel del grupo ${last[last.len() - 1]}") }
+    if target.starts_with("mute.group.") { return freemix.ui.guide_text("Mute group ${last[last.len() - 1]}", "Silenciar grupo ${last[last.len() - 1]}") }
     match target {
         "master" => freemix.ui.guide_text("Master level", "Nivel general"),
         "mute.master" => freemix.ui.guide_text("Mute master", "Silenciar general"),

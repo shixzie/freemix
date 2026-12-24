@@ -1,0 +1,371 @@
+namespace freemix_desktop
+
+// Sound devices with any number of channels, straight from and to the
+// PipeWire server: `capture` reads one and `play` feeds one. The other side
+// is always interleaved 32-bit floats at 48 kHz.
+//
+// Channel c is the device's port c, never a speaker position, and nothing is
+// mixed. A device that is missing or goes away ends the job; no other device
+// takes its place. The device keeps its own rate: PipeWire fits it to the
+// graph, and a graph that does not run at 48 kHz is fitted here.
+
+pub const WIDE_MOST: u64 = 64
+priv const WIDE_RATE: u64 = 48_000
+/// Read ahead of what the next cycle takes: 5 ms.
+priv const PLAY_SPARE: u64 = 240
+/// How long a device may need until its first cycle.
+priv const WIDE_START_NS: u64 = 5_000_000_000
+priv const LATENCY_EVERY_NS: u64 = 1_000_000_000
+
+/// Fits interleaved sound of one rate to another.
+pub struct Fitter {
+    from: u64 = WIDE_RATE
+    to: u64 = WIDE_RATE
+    channels: Vec<freemix.audio.ResampledChannel> = []
+}
+
+pub fn fitter(from: u64, to: u64, channels: u64) -> Option<Fitter> {
+    let f = Fitter { from, to }
+    if from != to {
+        for _ in 0..channels {
+            let c = freemix.audio.ResampledChannel.new(from, to) catch { _ => return .None }
+            f.channels.push(move c)
+        }
+    }
+    .Some(move f)
+}
+
+pub fn Fitter.fit(mut f: Fitter, sound: [f32]) -> Vec<f32> {
+    let n = f.channels.len()
+    if n == 0 { return sound.to_vec() }
+    let frames = sound.len() / n
+    let room = frames * f.to / f.from + 64
+    let out: Vec<f32> = Vec.filled(room * n, 0.0f32)
+    let made = 0u64
+    let one: Vec<f32> = Vec.filled(frames, 0.0f32)
+    let fitted: Vec<f32> = Vec.filled(room, 0.0f32)
+    for c in 0..n {
+        for i in 0..frames { one[i] = sound[i * n + c] }
+        let count = f.channels[c].process(one, mut fitted)
+        // Every channel gets the same samples in the same steps, so every count is the same.
+        made = count.written
+        for i in 0..made { out[i * n + c] = fitted[i] }
+    }
+    out.truncate(made * n)
+    move out
+}
+
+/// Samples that wait inside, at the rate that comes out.
+pub fn Fitter.delay(f: Fitter) -> u64 { if f.channels.is_empty() { 0 } else { f.channels[0].latency_samples() } }
+
+/// Sound on its way to a device.
+pub struct Player {
+    channels: u64
+    /// Bytes of a sample or frame that has not arrived whole.
+    rest: Vec<u8> = []
+    held: Vec<f32> = []
+    primed: bool = false
+    pub silent: u64 = 0
+}
+
+pub fn Player.frames(p: Player) -> u64 { p.held.len() / p.channels }
+
+/// Takes bytes as the pipe cuts them. A broken value is silence.
+pub fn Player.add(mut p: Player, bytes: [u8], mut f: Fitter) {
+    p.rest.push_bytes(bytes)
+    let whole = p.rest.len() / (4 * p.channels) * p.channels
+    if whole == 0 { return }
+    let sound: Vec<f32> = Vec.filled(whole, 0.0f32)
+    for i in 0..whole {
+        let bits = std.bytes.load_u32_le(p.rest, i * 4)
+        if bits & 0x7f80_0000 != 0x7f80_0000 { sound[i] = std.f32.from_bits(bits) }
+    }
+    p.rest.consume(whole * 4)
+    for v in f.fit(sound) { p.held.push(v) }
+}
+
+/// The next `count` frames, one block of bytes for each channel. After a gap it waits until `lead`
+/// frames are there, so that one late block is one gap and not many.
+pub fn Player.take(mut p: Player, count: u64, lead: u64, ended: bool) -> Vec<Vec<u8>> {
+    if !p.primed && (p.frames() >= std.num.max<u64>(count, lead) || ended) { p.primed = true }
+    let have = if p.primed { std.num.min<u64>(count, p.frames()) } else { 0u64 }
+    let out: Vec<Vec<u8>> = []
+    for c in 0..p.channels {
+        let block: Vec<u8> = Vec.with_capacity(count * 4)
+        for i in 0..have { block.push_u32_le(p.held[i * p.channels + c].to_bits()) }
+        for _ in have..count { block.push_u32_le(0) }
+        out.push(move block)
+    }
+    p.held = p.held[have * p.channels..].to_vec()
+    if p.primed && have < count {
+        p.primed = false
+        if !ended { p.silent += count - have }
+    }
+    move out
+}
+
+/// Interleaves what the links of each port brought in one cycle. A port without a link is silent.
+pub fn weave(blocks: Vec<Vec<freemix.devices.PipewireChunk>>, count: u64) -> Vec<f32> {
+    let n = blocks.len()
+    let out: Vec<f32> = Vec.filled(count * n, 0.0f32)
+    for c in 0..n {
+        for b in blocks[c] {
+            for i in 0..std.num.min<u64>(count, b.bytes.len() / 4) {
+                let bits = std.bytes.load_u32_le(b.bytes, i * 4)
+                if bits & 0x7f80_0000 != 0x7f80_0000 { out[i * n + c] = out[i * n + c] + std.f32.from_bits(bits) }
+            }
+        }
+    }
+    move out
+}
+
+/// Frames that are missing before a cycle that begins at `position`, when the last one was to end at
+/// `due`. A jump of more than a second is a new timeline and not a gap.
+pub fn lost_frames(due: Option<u64>, position: u64, rate: u64) -> u64 {
+    let .Some(d) = due else { return 0 }
+    if position <= d || position - d > rate { 0 } else { position - d }
+}
+
+/// The device called `name`, and whether its monitor is meant.
+priv fn wide_device(s: freemix.devices.PipewireStream, name: str, output: bool) -> Option<(u64, bool)> {
+    for g in s.client.globals {
+        let class = g.prop("media.class")
+        let fits = class == "Audio/Duplex" || class.starts_with(if output { "Audio/Sink" } else { "Audio/Source" })
+        if g.is_node() && fits && g.prop("node.name") == name { return .Some((g.id, false)) }
+    }
+    if output || !name.ends_with(".monitor") { return .None }
+    let .Some(sink) = find_sink(s, name[..name.len() - 8].clone()) else { return .None }
+    .Some((sink, true))
+}
+
+priv fn wide_node(output: bool, channels: u64, stereo: bool) -> freemix.io.PipewireNodeSpec {
+    let ports: Vec<freemix.io.PipewirePortSpec> = []
+    for c in 0..channels {
+        let channel = if stereo { if c == 0 { "FL".clone() } else { "FR".clone() } } else { "AUX${c}" }
+        ports.push(freemix.io.PipewirePortSpec {
+            name: if output { "output_${channel}" } else { "input_${channel}" },
+            props: [("format.dsp", "32 bit float mono audio"), ("audio.channel", channel)],
+            offers: [freemix.io.pipewire_sound_offer(freemix.io.PW_PARAM_ENUM_FORMAT)],
+        })
+    }
+    let props: Vec<(str, str)> = [("node.name", if output { "freemix-play" } else { "freemix-capture" }),
+        ("node.description", if output { "FreeMix output" } else { "FreeMix input" }), ("media.type", "Audio"), ("media.category", "Filter"),
+        ("node.autoconnect", "false"), ("node.async", "true"), ("node.latency", "480/48000"), ("node.rate", "1/48000")]
+    freemix.io.PipewireNodeSpec { output, props, ports }
+}
+
+/// Links by number, or by side. A microphone with one channel is heard on both. The ports of a device that was just plugged in appear one by one.
+pub struct WideLinks {
+    peer: u64
+    monitor: bool
+    stereo: bool = false
+    /// The device has had time to show a second port and has none.
+    single: bool = false
+    /// The link of each of our ports.
+    made: Vec<Option<u64>> = []
+}
+
+pub fn WideLinks.make(mut l: WideLinks, mut s: freemix.devices.PipewireStream) {
+    let .Some(node) = s.client.node.clone() else { return }
+    if s.client.node_id == freemix.io.PIPEWIRE_NONE { return }
+    while l.made.len() < node.ports.len() { l.made.push(.None) }
+    let ours = ports_of(s, s.client.node_id, node.output, false)
+    let theirs = ports_of(s, l.peer, !node.output, l.monitor)
+    for c in 0..node.ports.len() {
+        if l.made[c].is_some() { continue }
+        let mine: Option<u64> = .None
+        for o in ours { if o.prop("port.id") == "${c}" { mine = .Some(o.id) } }
+        let other: Option<u64> = .None
+        for t in theirs { if t.prop("port.id") == "${c}" { other = .Some(t.id) } }
+        if l.stereo {
+            for t in theirs {
+                let channel = t.prop("audio.channel")
+                if channel == (if c == 0 { "FL" } else { "FR" }) || !node.output && (l.single || channel == "MONO") { other = .Some(t.id) }
+            }
+        }
+        if mine is .Some(a) && other is .Some(b) {
+            l.made[c] = .Some(if node.output { s.client.create_link(s.client.node_id, a, l.peer, b) } else { s.client.create_link(l.peer, b, s.client.node_id, a) })
+        }
+    }
+}
+
+/// More than two channels are not cut down to a pair here: leaving some out would lose sound.
+priv fn WideLinks.too_wide(l: WideLinks, s: freemix.devices.PipewireStream) -> bool {
+    let .Some(node) = s.client.node.clone() else { return false }
+    l.stereo && !node.output && ports_of(s, l.peer, true, l.monitor).len() > 2
+}
+
+priv fn WideLinks.broken(l: WideLinks, event: freemix.io.PipewireEvent) -> bool {
+    match event {
+        .Vanished { id } => id == l.peer,
+        .Deleted { object } | .Refused { object, .. } => l.made.any { m => m == .Some(object) },
+        _ => false,
+    }
+}
+
+priv fn wide_event(mut s: freemix.devices.PipewireStream, mut links: WideLinks, event: freemix.io.PipewireEvent) fails { Ending } {
+    if links.broken(event) { fail Ending.Gone }
+    match event {
+        .Format { port, format } => if !sound_format(mut s, port, format) { fail Ending.Unsupported },
+        .Refused { object, .. } if object == s.client.node_proxy || object == 0 => fail Ending.Broken,
+        .Deleted { object } if object == s.client.node_proxy => fail Ending.Gone,
+        .Bound { .. } | .Appeared(_) => { if links.too_wide(s) { fail Ending.Unsupported }; links.make(mut s) },
+        _ => (),
+    }
+}
+
+/// Tells the daemon how long sound takes between it and the device, when that has changed.
+priv struct Meter { told: u64 = 0, told_ns: u64 = 0, pace: Pace = .Normal, looked_ns: u64 = 0 }
+
+priv fn Meter.tell(mut m: Meter, frames: u64, now: u64) needs { freemix.devices.PipewireSys, std.sys.Stdio } {
+    // RealtimeKit may have said yes after this process had stopped waiting for it.
+    if m.pace is .High | .Normal && now > m.looked_ns + 1_000_000_000 {
+        m.looked_ns = now
+        if freemix.devices.pipewire_is_realtime() {
+            m.pace = .RealTimeKit
+            tell_pace(m.pace)
+        }
+    }
+    let apart = if frames > m.told { frames - m.told } else { m.told - frames }
+    if m.told_ns != 0 && (apart < 96 || now < m.told_ns + LATENCY_EVERY_NS) { return }
+    m.told = frames
+    m.told_ns = now
+    std.sys.Stdio.eprintln("latency ${frames}")
+}
+
+/// The device's own delay behind the clock, at 48 kHz.
+priv fn device_delay(s: freemix.devices.PipewireStream, rate: u64) -> u64 needs { freemix.devices.PipewireSys } {
+    std.num.min<u64>(s.delay(), rate * 10) * WIDE_RATE / rate
+}
+
+priv fn open_wide(name: str, channels: u64, output: bool, stereo: bool) -> (freemix.devices.PipewireStream, WideLinks)
+    needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock } fails { Ending } {
+    let s = connect("Production")?
+    let unused = ""
+    let ready = try settle(mut s, 1, mut unused)
+    let found = wide_device(s, name, output)
+    let result: Result<(u64, bool), Ending> = match ready {
+        .Err(e) => .Err(e),
+        .Ok(_) => if found is .Some(d) { .Ok(d) } else { .Err(.Gone) },
+    }
+    if result.is_ok() && (try s.client.create_node(wide_node(output, channels, stereo))).is_err() { result = .Err(.Broken) }
+    match result {
+        .Ok((peer, monitor)) => (s, WideLinks { peer, monitor, stereo }),
+        .Err(e) => { s.close(); fail e },
+    }
+}
+
+/// One device to descriptor 3.
+priv fn capture_wide(name: str, channels: u64, stereo: bool) needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Ending } {
+    let meter = Meter { pace: hurry() }
+    tell_pace(meter.pace)
+    let (s, links) = open_wide(name, channels, false, stereo)?
+    defer s.close()
+    let pipe = Pipe { fd: 3, frame: channels * 4 }
+    let fit = Fitter {}
+    let due: Option<u64> = .None
+    let started = std.sys.Clock.now()
+    loop {
+        let rows = [freemix.devices.PipewireWait { fd: 3, read: false, write: pipe.busy() }].to_vec()
+        let at = s.watch(mut rows)
+        freemix.devices.pipewire_wait(mut rows, 1000) catch { _ => fail Ending.Broken }
+        if rows[0].closed { return }
+        if (s.served(rows, at) catch { t => fail trouble(t) }) && s.begin(std.sys.Clock.now()) {
+            // An older server would make the show and every other program wait for each other: let those use its own clients.
+            if s.cycles == 1 && !s.asynchronous() { s.finish(std.sys.Clock.now()); fail Ending.Unsupported }
+            let blocks: Vec<Vec<freemix.devices.PipewireChunk>> = []
+            for c in 0..channels { blocks.push(s.take(c)) }
+            let (count, rate) = s.quantum()
+            let position = s.position()
+            s.finish(std.sys.Clock.now())
+            // A device whose one channel has a number and not the name MONO.
+            if stereo && !links.single && s.cycles == 20 && ports_of(s, links.peer, true, links.monitor).len() == 1 {
+                links.single = true
+                links.make(mut s)
+            }
+            if count > 0 && rate > 0 {
+                if fit.from != rate {
+                    let .Some(next) = fitter(rate, WIDE_RATE, channels) else { fail Ending.Unsupported }
+                    fit = move next
+                    due = .None
+                }
+                // A cycle that this process was late for stays in the sound, as silence.
+                let lost = lost_frames(due, position, rate)
+                due = .Some(position + count)
+                let bytes: Vec<u8> = []
+                for v in fit.fit(Vec.filled(lost * channels, 0.0f32)) { bytes.push_u32_le(v.to_bits()) }
+                for v in fit.fit(weave(blocks, count)) { bytes.push_u32_le(v.to_bits()) }
+                pipe.append(bytes, WIDE_RATE / 4 * pipe.frame)
+                meter.tell((pipe.now.len() - pipe.at + freemix.devices.pipewire_waiting(3)) / pipe.frame + fit.delay() + device_delay(s, rate), std.sys.Clock.now())
+            }
+        }
+        loop {
+            let .Some(event) = (s.next() catch { t => fail trouble(t) }) else { break }
+            wide_event(mut s, mut links, event)?
+            continue
+        }
+        if s.cycles == 0 && std.sys.Clock.now() > started + WIDE_START_NS { fail Ending.TimedOut }
+        pipe.push()?
+        continue
+    }
+}
+
+/// Standard input to one device, at the pace of the device: what it has not asked for stays in the pipe.
+priv fn play_wide(name: str, channels: u64, stereo: bool) needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Ending } {
+    let meter = Meter { pace: hurry() }
+    tell_pace(meter.pace)
+    let (s, links) = open_wide(name, channels, true, stereo)?
+    defer s.close()
+    let player = Player { channels }
+    let fit = Fitter {}
+    let lead = 480 + PLAY_SPARE
+    let buffer: Vec<u8> = Vec.zeroed_u8(65_536)
+    let ended = false
+    let started = std.sys.Clock.now()
+    loop {
+        let wanting = !ended && s.cycles > 0 && player.frames() < lead
+        let rows = [freemix.devices.PipewireWait { fd: if ended { -1 } else { 0 }, read: wanting }].to_vec()
+        let at = s.watch(mut rows)
+        freemix.devices.pipewire_wait(mut rows, 1000) catch { _ => fail Ending.Broken }
+        // First the cycle: the graph waits for it.
+        if (s.served(rows, at) catch { t => fail trouble(t) }) && s.begin(std.sys.Clock.now()) {
+            // An older server would make the show and every other program wait for each other: let those use its own clients.
+            if s.cycles == 1 && !s.asynchronous() { s.finish(std.sys.Clock.now()); fail Ending.Unsupported }
+            let (count, rate) = s.quantum()
+            if count > 0 && rate > 0 {
+                if fit.to != rate {
+                    let .Some(next) = fitter(WIDE_RATE, rate, channels) else { fail Ending.Unsupported }
+                    fit = move next
+                    player.held = []
+                    player.primed = false
+                }
+                lead = count + PLAY_SPARE * rate / WIDE_RATE
+                let blocks = player.take(count, lead, ended)
+                for c in 0..channels { let _ = s.put(c, blocks[c], 4) }
+            }
+            s.finish(std.sys.Clock.now())
+            if count > 0 && rate > 0 {
+                let piped = if ended { 0u64 } else { freemix.devices.pipewire_waiting(0) / (channels * 4) }
+                meter.tell(piped + (player.frames() + fit.delay() + count) * WIDE_RATE / rate + device_delay(s, rate), std.sys.Clock.now())
+            }
+            if ended && player.frames() == 0 { return }
+        }
+        while !ended && s.cycles > 0 && player.frames() < lead {
+            // Whole frames of what is missing. A pipe may still give less.
+            let need = std.num.min<u64>((lead - player.frames()) * WIDE_RATE / fit.to + 1, 65_536 / (channels * 4)) * channels * 4
+            let n = freemix.devices.pipewire_read(0, mut buffer[..need]) catch {
+                freemix.devices.PipewireSysError.Blocked => break,
+                _ => { ended = true; break },
+            }
+            if n == 0 { ended = true; break }
+            player.add(buffer[..n], mut fit)
+        }
+        loop {
+            let .Some(event) = (s.next() catch { t => fail trouble(t) }) else { break }
+            wide_event(mut s, mut links, event)?
+            continue
+        }
+        if s.cycles == 0 && std.sys.Clock.now() > started + WIDE_START_NS { fail Ending.TimedOut }
+        continue
+    }
+}

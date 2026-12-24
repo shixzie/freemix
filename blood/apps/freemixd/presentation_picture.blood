@@ -1,0 +1,65 @@
+namespace freemixd_main
+
+// The larger picture of a page, in parts, for whoever presents (IN-014). The image worker makes
+// it. What happens here, under both locks, is finding it and copying one part.
+
+/// As many as a few decks need for the slide on air and the next one.
+priv const MAX_PAGE_THUMBS: u64 = 8
+
+priv struct PageThumb { reel: u64, picture: u64, content: freemix.protocol.PagedPageContent }
+
+/// Drawing a thumbnail is the only drawing a page's reader causes on the show's thread. Each is
+/// drawn once for all readers, and one in a frame.
+priv struct PageThumbs {
+    held: Vec<PageThumb> = []
+    drawn_at: Option<u64> = .None
+}
+
+priv fn thumb_spent(images: TimedImages) -> bool { images.last_frame.is_some() && images.thumbs.drawn_at == images.last_frame }
+
+/// Draws the thumbnail unless it is there, or this frame has drawn one.
+priv fn prepare_thumbnail(mut images: TimedImages, input: freemix.types.InputId, page: u32) {
+    let .Some(k) = page_reel(images, input) else { return }
+    let reel = images.inputs[k].reel_id
+    let .Some(picture) = images.inputs[k].reel.picture_of(page.to_u64()) else { return }
+    if thumb_spent(images) || (images.thumbs.held.any { item => item.reel == reel && item.picture == picture }) { return }
+    let content = draw_thumbnail(images, input, page)
+    images.thumbs.drawn_at = images.last_frame
+    if images.thumbs.held.len() >= MAX_PAGE_THUMBS { let _ = images.thumbs.held.try_remove(0) }
+    images.thumbs.held.push(PageThumb { reel, picture, content })
+}
+
+/// Unavailable also when another one was drawn in this frame: the reader asks again.
+priv fn page_thumbnail(images: TimedImages, input: freemix.types.InputId, page: u32) -> freemix.protocol.PagedPageContent {
+    let .Some(k) = page_reel(images, input) else { return .Unavailable }
+    let .Some(picture) = images.inputs[k].reel.picture_of(page.to_u64()) else { return .Unavailable }
+    for item in images.thumbs.held { if item.reel == images.inputs[k].reel_id && item.picture == picture { return item.content.clone() } }
+    if thumb_spent(images) { .Unavailable } else { draw_thumbnail(images, input, page) }
+}
+
+/// As `answer_page`, and has the pictures that it asks for made.
+priv fn answer_page_desk(mut live: MediaState, core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.PagedPageRequest) -> Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    let input = freemix.types.InputId { value: request.input.value }
+    if request.thumbnail && request.slide.is_none() && freemix.control.allows_media_transport(caller) && page_reel(live.images, input) is .Some(k) {
+        let page = request.page.to_u64()
+        if request.picture.is_some() { live.images.inputs[k].reel.want_large(page) }
+        let small = match request.picture { .Some(part) => part == 0 && live.images.inputs[k].reel.large(page, 0, 0).is_none(), .None => true }
+        if small { prepare_thumbnail(mut live.images, input, request.page) }
+    }
+    answer_page(live, core, caller, request)
+}
+
+/// The part, or for the first one the thumbnail while there is nothing larger.
+priv fn page_picture(images: TimedImages, input: freemix.types.InputId, page: u32, part: u16) -> freemix.protocol.PagedPageContent {
+    let .Some(k) = page_reel(images, input) else { return .Unavailable }
+    let size = freemix.protocol.PAGED_PICTURE_PART_BYTES
+    let .Some(slice) = images.inputs[k].reel.large(page.to_u64(), part.to_u64() * size, size) else {
+        return if part == 0 { page_thumbnail(images, input, page) } else { .Unavailable }
+    }
+    let freemix.live_source.LargeSlice { width, height, bytes, digest, data } = move slice
+    .Part(freemix.protocol.PagedPicturePart {
+        width: width.to_u16(), height: height.to_u16(), digest: move digest, bytes: bytes.to_u32()
+        part, parts: freemix.protocol.paged_picture_parts(bytes).to_u16(), data: freemix.protocol.MonitorBytes { raw: move data }
+    })
+}

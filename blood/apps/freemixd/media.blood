@@ -148,8 +148,10 @@ priv fn update_inputs(media: std.sync.Mutex<MediaState>, mut core: freemix.contr
 priv fn read_monitor(
     media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, bus: freemix.live_video.Bus,
 ) -> MonitorFrame fails { freemix.live_video.VideoError } {
+    let show = freemix.engine.authority_show_view(core.engine)
+    if bus is .Input(id) && show.input_index(id).is_none() { fail freemix.live_video.VideoError.MissingInput(id.value) }
     media.with_try { mut live =>
-        media_image(mut live, freemix.engine.authority_show_view(core.engine), core.project_template, core.revision(), bus)?
+        media_image(mut live, show, core.project_template, core.revision(), bus)?
     }
 }
 
@@ -265,7 +267,7 @@ priv fn monitor_image(bus: freemix.live_video.Bus) -> http.Response needs { Daem
             http.Response.bytes(200, move image.png).with_content_type("image/png")
                 .with_header("X-FreeMix-Frame", stamp).with_header("X-FreeMix-Revision", revision)
         },
-        .Err(_) => http.Response.text(503, "Monitor unavailable"),
+        .Err(why) => if why is .MissingInput(_) { http.Response.status(404) } else { http.Response.text(503, "Monitor unavailable") },
     }
 }
 
@@ -293,7 +295,14 @@ priv layer MonitorRoutes: http.App needs { http.App, DaemonMaintenance, freemix.
         let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { return http.Response.status(401) }
         let response = match path {
             "/api/monitor/program" => monitor_image(.Program),
-            "/api/monitor/preview" => monitor_image(.Preview),
+            // `?input=ID` asks for that input instead of the Preview bus.
+            "/api/monitor/preview" => {
+                let query = std.bytes.to_str(req.query()) ?? ""
+                if freemix.api.form_field(query, "input") is .Some(asked) {
+                    let id = std.num.parse_u64(asked) ?? 0
+                    if id == 0 { http.Response.status(400) } else { monitor_image(.Input(freemix.types.InputId { value: id })) }
+                } else { monitor_image(.Preview) }
+            },
             _ if path == INTERCOM_PATH => intercom_page(std.bytes.to_str(req.query()) ?? ""),
             _ if path == ROOM_PATH => room_image(std.bytes.to_str(req.query()) ?? ""),
             "/api/media/status" => {

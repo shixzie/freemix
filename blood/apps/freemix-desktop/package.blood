@@ -10,6 +10,7 @@ Package {
         Dep { name: "freemix.install" }
         Dep { name: "freemix.io" }
         Dep { name: "freemix.video" }
+        Dep { name: "freemix.audio", caps: [.Fs] }
         Dep { name: "freemix.devices", allow_ffi: true }
     ]
 }

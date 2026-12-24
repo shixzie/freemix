@@ -137,6 +137,27 @@ test "production clock: edits undo exactly and keep what still counts" {
     assert restore_production_clocks(before, rows) == show.clocks
 }
 
+test "production clock: a restored timer says the time it was away before the first frame, too" {
+    let start: i64 = 1_800_000_000_000
+    let cases: [(freemix.model.ProductionClockSetup, i64, i64, ProductionClockPhase)] = [
+        (freemix.model.ProductionClockSetup { clock: 1 }, 1_500, 4_500, .Running),
+        (freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 60_000 }, 50_000, 47_000, .Running),
+        (freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 60_000 }, 2_000, 0, .Expired),
+        (freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 60_000, overrun: true }, 2_000, -1_000, .Running),
+    ]
+    for (setup, saved, want, phase) in cases {
+        let show = ShowState.demo()
+        let run = freemix.model.ProductionClockRun { clock: 1, value_ms: saved, running: true, utc_ms: .Some(start) }
+        show.clocks = restore_production_clocks([pk_def(1, "T")], [setup], [], [run].to_vec())
+        let .Some(first) = read_production_clock(show, "T", .Some(start + 3_000)) else { assert false; return }
+        assert first.value_ms == .Some(want) && first.phase == phase && first.expired == (want <= 0)
+        // The first frame then says the same.
+        show.utc_ms = .Some(start + 3_000)
+        let _ = pk_run(mut show, 1)
+        assert read_production_clock(show, "T", .Some(start + 3_000)) == .Some(first)
+    }
+}
+
 test "production clock: refused edits change nothing" {
     let show = pk_show(freemix.model.ProductionClockSetup { clock: 1 })
     let start = show.clone()

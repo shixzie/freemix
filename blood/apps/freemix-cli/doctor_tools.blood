@@ -1,0 +1,339 @@
+namespace freemix_cli_main
+
+// What `doctor` asks of programs that are not FreeMix's own. Each is tried with
+// what FreeMix does with it, for a version number alone says little: systems
+// build FFmpeg without parts, and forbid Chromium its sandbox.
+
+/// FFmpeg 5.1 brought `-fps_mode`, which every decoder and encoder run names.
+priv const FFMPEG_OLDEST: (u64, u64) = (5, 1)
+/// The first Chromium whose `--headless=new` draws pages as a window would.
+priv const CHROMIUM_OLDEST: u64 = 112
+priv const DOCTOR_PATIENCE: u64 = 30_000_000_000
+
+/// How a program ended.
+priv struct DoctorSaid { there: bool, code: Option<i64>, out: str, err: str }
+
+/// `env` replaces the whole environment when given.
+priv fn doctor_try(program: str, args: [str], env: Option<Vec<str>> = .None) -> DoctorSaid needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, DOCTOR_PATIENCE)
+    if env.is_some() { cmd.env = env.clone() }
+    let out = std.sys.Process.run_status(cmd) catch { _ => return DoctorSaid { there: false, code: .None, out: "", err: "" } }
+    let code: Option<i64> = if out.timed_out { .None } else if out.status is .Code(n) { .Some(n.to_i64()) } else { .None }
+    DoctorSaid { there: true, code, out: out.stdout.clone(), err: out.stderr.clone() }
+}
+
+/// The first two numbers of a version such as `7.1.1-1`, `n8.0` or `131.0.6778`.
+priv fn doctor_version(text: str) -> Option<(u64, u64)> {
+    let numbers: Vec<u64> = []
+    let now: Option<u64> = .None
+    let at: u64 = if text.starts_with("n") { 1 } else { 0 }
+    while at < text.len() && numbers.len() < 2 {
+        let b = text.byte(at)
+        if b >= '0' && b <= '9' {
+            let next = (now ?? 0) * 10 + (b - '0').to_u64()
+            if next > 1_000_000 { return .None }
+            now = .Some(next)
+        } else {
+            let .Some(n) = now else { return .None }
+            numbers.push(n)
+            now = .None
+            if b != '.' { break }
+        }
+        at += 1
+    }
+    if now is .Some(n) && numbers.len() < 2 { numbers.push(n) }
+    if numbers.is_empty() { .None } else { .Some((numbers[0], if numbers.len() > 1 { numbers[1] } else { 0 })) }
+}
+
+priv fn doctor_older(a: (u64, u64), b: (u64, u64)) -> bool { a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) }
+
+// ------------------------------------------------------------------- FFmpeg
+
+/// What the daemon asks of FFmpeg: a listing, a name in it, and what needs it.
+/// The first ones are needed by every show with media, the others by one feature.
+priv const DOCTOR_CODECS: [(str, str, str); 66] = [
+    ("-encoders", "libx264", ""), ("-encoders", "aac", ""), ("-encoders", "rawvideo", ""), ("-encoders", "pcm_s16le", ""), ("-encoders", "pcm_f32le", ""),
+    ("-decoders", "h264", ""), ("-decoders", "aac", ""), ("-decoders", "png", ""), ("-decoders", "mjpeg", ""), ("-decoders", "rawvideo", ""), ("-decoders", "pcm_s16le", ""), ("-decoders", "pcm_f32le", ""),
+    ("-muxers", "mp4", ""), ("-muxers", "matroska", ""), ("-muxers", "wav", ""), ("-muxers", "mpegts", ""), ("-muxers", "flv", ""), ("-muxers", "hls", ""), ("-muxers", "segment", ""), ("-muxers", "rawvideo", ""), ("-muxers", "f32le", ""), ("-muxers", "s16le", ""),
+    ("-demuxers", "mov", ""), ("-demuxers", "matroska", ""), ("-demuxers", "mpegts", ""), ("-demuxers", "flv", ""), ("-demuxers", "wav", ""), ("-demuxers", "concat", ""),
+    ("-filters", "scale", ""), ("-filters", "crop", ""), ("-filters", "pad", ""), ("-filters", "format", ""), ("-filters", "fps", ""), ("-filters", "setsar", ""), ("-filters", "setparams", ""), ("-filters", "setpts", ""), ("-filters", "aresample", ""), ("-filters", "atrim", ""),
+    ("-protocols", "file", ""), ("-protocols", "pipe", ""), ("-protocols", "tcp", ""),
+    ("-filters", "bwdif", "interlaced sources"), ("-filters", "transpose", "turned pictures"), ("-filters", "pan", "recordings with several audio tracks"),
+    ("-encoders", "pcm_s24le", "recordings with several audio tracks"), ("-encoders", "ac3", "surround sound in streams"),
+    ("-decoders", "hevc", "H.265 files and streams"), ("-encoders", "libx265", "H.265 recording"),
+    ("-decoders", "mpeg2video", "DVD discs and broadcast streams"), ("-demuxers", "mpeg", "DVD discs and broadcast streams"), ("-decoders", "prores", "ProRes files"),
+    ("-encoders", "libopus", "guests over WebRTC"), ("-encoders", "libvpx", "guests over WebRTC"), ("-decoders", "vp8", "guests over WebRTC"), ("-muxers", "ivf", "guests over WebRTC"), ("-muxers", "ogg", "guests over WebRTC"),
+    ("-devices", "x11grab", "X11 screens"), ("-devices", "pulse", "sound devices"), ("-devices", "video4linux2,v4l2", "cameras"),
+    ("-demuxers", "rtsp", "RTSP cameras"), ("-protocols", "udp", "UDP streams"), ("-protocols", "srt", "SRT inputs and outputs"),
+    ("-protocols", "rtmp", "RTMP streams"), ("-protocols", "rtmps", "RTMPS streams"), ("-protocols", "https", "HTTPS inputs"), ("-protocols", "tls", "HTTPS inputs"),
+]
+
+/// Whether `name` stands as a word of its own in a listing such as `ffmpeg -encoders`.
+/// Several names of one thing are listed as `mov,mp4`, and are searched the same way.
+priv fn doctor_lists(listing: str, name: str) -> bool {
+    for line in listing.split("\n") {
+        let column: u64 = 0
+        for word in line.split(" ") {
+            if word.is_empty() { continue }
+            column += 1
+            for part in word.split(",") { for want in name.split(",") { if part == want { return true } } }
+            // The flags, the name, and nothing of the description.
+            if column >= 2 { break }
+        }
+    }
+    false
+}
+
+priv fn doctor_media(mut out: Vec<DoctorRow>) needs { std.sys.Process } {
+    let fix = "Install FFmpeg with ffprobe, from the system's packages, so that both are in PATH."
+    let oldest = "${FFMPEG_OLDEST.0}.${FFMPEG_OLDEST.1}"
+    let runs = false
+    for tool in ["ffmpeg", "ffprobe"] {
+        let said = doctor_try(tool, ["-version"])
+        if said.code != .Some(0) {
+            out.push(DoctorRow { id: "media.${tool}", state: .Failed, word: if said.there { "silent" } else { "missing" }, text: "${tool} does not run; without it there are only simulated shows", fix: fix.clone() })
+            continue
+        }
+        let words = said.out.split(" ")
+        let release = if words.len() > 2 { words[2].clone() } else { "?" }
+        // A build from the sources of a day has no such number: then only the trial below counts.
+        if doctor_version(release) is .Some(v) && doctor_older(v, FFMPEG_OLDEST) {
+            out.push(DoctorRow { id: "media.${tool}", state: .Failed, word: "old", text: "${tool} ${release} is too old; FreeMix needs ${oldest} or newer", fix: fix.clone() })
+        } else { out.push(doctor_fine("media.${tool}", "${tool} ${release}")) }
+        if tool == "ffmpeg" { runs = true }
+    }
+    if !runs { return }
+    let lists: Vec<(str, str)> = []
+    for kind in ["-encoders", "-decoders", "-muxers", "-demuxers", "-filters", "-protocols", "-devices"] {
+        if doctor_run("ffmpeg", ["-hide_banner", kind.clone()]) is .Some(text) { lists.push((kind.clone(), text)) }
+    }
+    let lacking: u64 = 0
+    for need in DOCTOR_CODECS {
+        // On macOS other devices take these places.
+        if need.0 == "-devices" && !std.os.linux() { continue }
+        let has = false
+        for list in lists { if list.0 == need.0 && doctor_lists(list.1, need.1) { has = true } }
+        if has { continue }
+        lacking += 1
+        let what = need.0[1..need.0.len() - 1].clone()
+        if need.2.is_empty() { out.push(DoctorRow { id: "media.${what}.${need.1}", state: .Failed, word: "lacks", text: "this FFmpeg lacks the ${what} ${need.1}, which every show with media needs", fix: fix.clone() }) }
+        else { out.push(DoctorRow { id: "media.${what}.${need.1}", state: .Warning, word: "lacks", text: "this FFmpeg lacks the ${what} ${need.1}, needed for ${need.2}" }) }
+    }
+    if lacking == 0 { out.push(doctor_fine("media.codecs", "FFmpeg has every codec that FreeMix uses")) }
+    // The way of a recording, in small: options, both encoders and a muxer.
+    let trial = doctor_try("ffmpeg", ["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=25:duration=0.2",
+        "-f", "lavfi", "-i", "anullsrc=sample_rate=48000:channel_layout=stereo:duration=0.2", "-fps_mode", "cfr", "-c:v", "libx264", "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-f", "mpegts", "-y", "/dev/null"])
+    if trial.code == .Some(0) { out.push(doctor_fine("media.trial", "FFmpeg encodes picture and sound")) }
+    else { out.push(DoctorRow { id: "media.trial", state: .Failed, word: "silent", text: "FFmpeg cannot encode a short test of picture and sound", fix }) }
+}
+
+// ----------------------------------------------------------------- Chromium
+
+/// The words that a page in the trial must show.
+priv const DOCTOR_PAGE: str = "freemix-doctor-page"
+
+/// What Chromium's answers mean.
+priv fn doctor_browser(engine: str, version: DoctorSaid, page: DoctorSaid) -> DoctorRow {
+    let id = "web.chromium"
+    let release = ""
+    for word in version.out.trim().split(" ") { if doctor_version(word) is .Some(v) && v.0 > 0 && release.is_empty() { release = word.clone() } }
+    let fix = "Install Chromium from the system's packages. A version from a snap does not work."
+    if version.code != .Some(0) || release.is_empty() {
+        return DoctorRow { id, state: .Warning, word: "silent", text: "Chromium does not start: ${engine}", fix }
+    }
+    if doctor_older(doctor_version(release) ?? (0, 0), (CHROMIUM_OLDEST, 0)) {
+        return DoctorRow { id, state: .Warning, word: "old", text: "Chromium ${release} is too old; FreeMix needs ${CHROMIUM_OLDEST} or newer", fix }
+    }
+    if page.code == .Some(0) && page.out.contains(DOCTOR_PAGE) { return doctor_fine(id, "Chromium ${release} shows pages in its sandbox") }
+    if freemix.browser.sandbox_complaint(page.err) {
+        return DoctorRow { id, state: .Warning, word: "blocked", text: "this system gives Chromium ${release} no sandbox for this user; web pages do not start", fix: "Do not run it as root. Allow user namespaces for Chromium, or install the package with its own sandbox helper." }
+    }
+    DoctorRow { id, state: .Warning, word: "silent", text: "Chromium ${release} starts but shows no page", fix }
+}
+
+priv fn doctor_web(mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !std.os.linux() { return }
+    let engine = ""
+    for path in freemix.browser.CHROMIUM_PLACES { if engine.is_empty() && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() { engine = path.clone() } }
+    if engine.is_empty() {
+        out.push(DoctorRow { id: "web.chromium", state: .Warning, word: "missing", text: "no Chromium found; web pages cannot be inputs", fix: "Install Chromium from the system's packages. A version from a snap does not work." })
+        return
+    }
+    let home = "${std.sys.temp_dir()}/freemix-doctor-${std.sys.Process.pid()}"
+    if (try std.sys.Fs.create_dir_mode(home, 0o700)).is_err() {
+        out.push(DoctorRow { id: "web.chromium", state: .Warning, word: "unwritable", text: "the folder for temporary files cannot be written: ${home}" })
+        return
+    }
+    let env: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", "HOME=${home}", "XDG_CONFIG_HOME=${home}", "XDG_CACHE_HOME=${home}", "XDG_RUNTIME_DIR=${home}", "DBUS_SESSION_BUS_ADDRESS=disabled:"]
+    let version = doctor_try(engine, ["--version"], .Some(env.clone()))
+    let page = doctor_try(engine, ["--headless=new", "--user-data-dir=${home}/profile", "--no-first-run", "--disable-background-networking", "--disable-component-update",
+        "--disable-breakpad", "--password-store=basic", "--mute-audio", "--dump-dom", "data:text/html,<p>${DOCTOR_PAGE}</p>"], .Some(env))
+    let _ = try std.sys.Fs.remove_tree(home)
+    out.push(doctor_browser(engine, version, page))
+}
+
+// ------------------------------------------------------------ presentations
+
+priv fn doctor_slides(mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let path = std.sys.Env.var("PATH")
+    let office = freemix.presentations.OfficeConverter.locate_in(std.sys.Env.var(freemix.presentations.CONVERTER_ENV), path.clone(), |p| p.starts_with("/") && doctor_runs(p))
+    if office is .Some(found) {
+        let said = doctor_try(found.program(), ["--version"])
+        let words = said.out.trim().split(" ")
+        if said.code == .Some(0) && words.len() >= 2 { out.push(doctor_fine("slides.office", "LibreOffice ${words[1]}")) }
+        else { out.push(DoctorRow { id: "slides.office", state: .Warning, word: "silent", text: "LibreOffice does not start: ${found.program()}", fix: "Install LibreOffice Impress from the system's packages." }) }
+    } else {
+        out.push(DoctorRow { id: "slides.office", state: .Warning, word: "missing", text: "no LibreOffice; PowerPoint and OpenDocument files cannot be inputs", fix: "Install LibreOffice Impress from the system's packages." })
+    }
+    let pages = freemix.presentations.find_program(std.sys.Env.var(freemix.presentations.PDFTOPPM_ENV), ["pdftoppm"], path.clone(), |p| doctor_runs(p))
+    if pages.is_none() { pages = freemix.presentations.find_program(std.sys.Env.var(freemix.presentations.MUTOOL_ENV), ["mutool"], path.clone(), |p| doctor_runs(p)) }
+    if pages is .Some(tool) { out.push(doctor_fine("slides.pages", "PDF pages are drawn by ${tool}")) }
+    else { out.push(DoctorRow { id: "slides.pages", state: .Warning, word: "missing", text: "neither pdftoppm nor mutool; PDF files and presentations cannot be inputs", fix: "Install the system's package poppler-utils." }) }
+    if !std.os.linux() { return }
+    let walled = false
+    if freemix.presentations.find_program(.None, ["unshare"], path, |p| doctor_runs(p)) is .Some(program) {
+        for user in [true, false] {
+            let words = freemix.presentations.wall_args(.Namespace { program: program.clone(), user })
+            words.push("/bin/sh")
+            words.push("-c")
+            words.push("exit 0")
+            if !walled && doctor_try(words[0], words[1..]).code == .Some(0) { walled = true }
+        }
+    }
+    if walled { out.push(doctor_fine("slides.wall", "converters run without any network")) }
+    else { out.push(DoctorRow { id: "slides.wall", state: .Warning, word: "blocked", text: "this system forbids network namespaces; only the converters' own settings keep them off the network" }) }
+}
+
+priv fn doctor_runs(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) else { return false }
+    st.kind == .File && (st.mode & 0o111) != 0
+}
+
+// ------------------------------------------------------------------ desktop
+
+/// What the desktop helper's answers mean. Exit 3 is "no server", 4 "denied"; `freemix_desktop.tell`.
+priv fn doctor_pipewire(said: DoctorSaid) -> DoctorRow {
+    let id = "desktop.pipewire"
+    if said.code == .Some(0) {
+        let nodes: u64 = 0
+        for line in said.out.split("\n") { if !line.is_empty() { nodes += 1 } }
+        return doctor_fine(id, "PipeWire answers, with devices and streams: ${nodes}")
+    }
+    if said.code == .Some(3) {
+        return DoctorRow { id, state: .Warning, word: "unreachable", text: "no PipeWire for this user; there are no virtual cameras, desktop sound or Wayland screens", fix: "Run freemixd in the desktop session of the user, with PipeWire installed." }
+    }
+    DoctorRow { id, state: .Warning, word: "silent", text: "PipeWire does not answer as expected" }
+}
+
+priv fn doctor_portals(said: DoctorSaid) -> Vec<DoctorRow> {
+    let rows: Vec<DoctorRow> = []
+    let fix = "Install xdg-desktop-portal with the part for this desktop: GNOME, KDE or wlroots."
+    let asked = [("org.freedesktop.portal.ScreenCast", "desktop.portal.screens"), ("org.freedesktop.portal.GlobalShortcuts", "desktop.portal.keys")]
+    if said.code != .Some(0) {
+        return [DoctorRow { id: "desktop.portal", state: .Warning, word: "unreachable", text: "no desktop session for this user; Wayland screens and system-wide keys need one" }]
+    }
+    for (interface, id) in asked {
+        let version = ""
+        for line in said.out.split("\n") { if line.starts_with("${interface} ") { version = line[interface.len() + 1..].clone() } }
+        let screens = id == "desktop.portal.screens"
+        if !version.is_empty() && version != "0" { rows.push(doctor_fine(id, if screens { "the desktop's portal shares screens, version ${version}" } else { "the desktop's portal gives system-wide keys, version ${version}" })) }
+        else { rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "lacks", text: if screens { "the desktop's portal shares no screens; Wayland screens cannot be inputs" } else { "the desktop's portal gives no system-wide keys; under Wayland they do not work" }, fix: fix.clone() }) }
+    }
+    rows
+}
+
+priv fn doctor_desktop(own: str, mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process } {
+    let helper = freemix.install.beside(own, "freemix-desktop")
+    if !std.os.linux() || !(std.sys.Fs.exists(helper) ?? false) { return }
+    out.push(doctor_pipewire(doctor_try(helper, ["nodes"])))
+    for row in doctor_portals(doctor_try(helper, ["portals"])) { out.push(row.clone()) }
+}
+
+// -------------------------------------------------------------------- fonts
+
+/// Languages that stand for a script. Titles bring their own fonts; web pages and presentations use the system's.
+priv const DOCTOR_SCRIPTS: [(str, str); 10] = [
+    ("es", "Latin"), ("ar", "Arabic"), ("he", "Hebrew"), ("ru", "Cyrillic"), ("el", "Greek"), ("hi", "Devanagari"),
+    ("zh-cn", "Chinese"), ("ja", "Japanese"), ("ko", "Korean"), ("und-zsye", "emoji"),
+]
+
+priv fn doctor_fonts(mut out: Vec<DoctorRow>) needs { std.sys.Process } {
+    if !std.os.linux() { return }
+    let found: u64 = 0
+    for script in DOCTOR_SCRIPTS {
+        let said = doctor_try("fc-list", [":lang=${script.0}", "family"])
+        if said.code != .Some(0) {
+            out.push(DoctorRow { id: "fonts", state: .Warning, word: "missing", text: "fc-list does not run; the fonts for web pages and presentations are unknown", fix: "Install the system's package fontconfig." })
+            return
+        }
+        if !said.out.trim().is_empty() { found += 1; continue }
+        out.push(DoctorRow { id: "fonts.${script.0}", state: .Warning, word: "lacks", text: "no system font for this script, which web pages and presentations may need: ${script.1}", fix: "Install the system's Noto fonts." })
+    }
+    if found == DOCTOR_SCRIPTS.len() { out.push(doctor_fine("fonts", "system fonts for every script looked for: ${found}")) }
+}
+
+// ---------------------------------------------------------------- the system
+
+priv fn doctor_small_file(path: str) -> str needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return "" }
+    let bytes = std.bytes.Bytes.with_capacity(256)
+    while bytes.len() <= 256 {
+        let n = std.sys.Fs.read_some(fd, mut bytes) catch { _ => 0 }
+        if n == 0 { break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    std.text.from_utf8_lossy(bytes).trim()
+}
+
+priv fn doctor_kernel(release: str) -> DoctorRow {
+    let oldest = freemix.install.OLDEST_KERNEL
+    if doctor_version(release) is .Some(v) && !doctor_older(v, oldest) { return doctor_fine("system.kernel", "Linux ${release}") }
+    DoctorRow { id: "system.kernel", state: .Warning, word: "old", text: "Linux ${release} is older than ${oldest.0}.${oldest.1}, the oldest that FreeMix was tried on" }
+}
+
+/// A freemixd that runs now. `path` is where its program lies, None if this user may not see it,
+/// and `answer` is what that very program says of itself.
+priv struct DoctorDaemon { process: str, path: Option<str>, answer: Option<str> }
+
+priv fn doctor_running(own: str, daemons: Vec<DoctorDaemon>) -> Vec<DoctorRow> {
+    let rows: Vec<DoctorRow> = []
+    let id = "daemon.running"
+    let restart = "The show goes on with the old programs. When no show is on, restart it: systemctl restart freemix"
+    for d in daemons {
+        let .Some(path) = d.path else {
+            rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "hidden", text: "freemixd runs as another user, process ${d.process}; its release cannot be seen", fix: "Run doctor as the user that runs freemixd, or as root." })
+            continue
+        }
+        let release = ""
+        if d.answer is .Some(text) && freemix.install.read_version(text) is .Some(said) { release = said.release.clone() }
+        if !release.is_empty() && release != freemix.install.RELEASE {
+            rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "stale", text: "the running freemixd, process ${d.process}, is still release ${release}, and ${freemix.install.RELEASE} is installed", fix: restart.clone() })
+        } else if path.ends_with(" (deleted)") {
+            rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "stale", text: "the running freemixd, process ${d.process}, is from before the last installation", fix: restart.clone() })
+        } else if path != freemix.install.beside(own, "freemixd") {
+            rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "elsewhere", text: "another freemixd runs, process ${d.process}: ${path}" })
+        } else { rows.push(doctor_fine(id, "freemixd runs from this installation, process ${d.process}")) }
+    }
+    rows
+}
+
+priv fn doctor_system(own: str, mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process } {
+    if !std.os.linux() { return }
+    let release = doctor_small_file("/proc/sys/kernel/osrelease")
+    if !release.is_empty() { out.push(doctor_kernel(release)) }
+    let daemons: Vec<DoctorDaemon> = []
+    let .Ok(entries) = (try std.sys.Fs.list("/proc")) else { return }
+    for entry in entries {
+        let number: Option<u64> = try std.num.parse_u64(entry.name)
+        if number.is_none() || daemons.len() >= 8 || doctor_small_file("/proc/${entry.name}/comm") != "freemixd" { continue }
+        let exe = "/proc/${entry.name}/exe"
+        let path: Option<str> = try std.sys.Fs.read_link(exe)
+        // This link leads to the program itself, even after an upgrade has replaced its file.
+        let answer: Option<str> = if path.is_some() { doctor_run(exe, ["--version"]) } else { .None }
+        daemons.push(DoctorDaemon { process: entry.name.clone(), path, answer })
+    }
+    for row in doctor_running(own, daemons) { out.push(row.clone()) }
+}

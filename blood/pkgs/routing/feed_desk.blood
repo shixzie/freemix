@@ -3,7 +3,7 @@ namespace freemix.routing
 // Data feed control for the CLI and the Studio console: the grammar, the
 // binding of a change to the status the operator saw, and the text.
 
-pub const FEED_BOARD_USAGE: str = "feeds | feeds sources | feed preview ID [ROW] | feed resume ID revision:N | feed row ID ROW | feed first|last|next|previous ID | feed key ID VALUE [column:NAME] | feed refresh ID"
+pub const FEED_BOARD_USAGE: str = "feeds | feeds sources | feed preview ID [ROW] | feed resume ID revision:N | feed row ID ROW | feed first|last|next|previous ID | feed key ID VALUE [column:NAME] | feed refresh|hold ID"
 
 @derive(Eq, Show)
 pub enum FeedBoardAction {
@@ -22,7 +22,7 @@ pub fn FeedBoardAction.role(action: FeedBoardAction) -> freemix.protocol.Role {
 }
 
 pub fn feed_board_help() -> str {
-    "  ${FEED_BOARD_USAGE}\n    ROW counts from 0. Preview shows what the title would get, and sends nothing to it. Resume lets the feed overwrite the title as it is at revision N; `feeds` shows it as title=N.\n    Row changes last until the daemon restarts.\n"
+    "  ${FEED_BOARD_USAGE}\n    ROW counts from 0. Preview shows what the title would get, and sends nothing to it. Resume lets the feed overwrite the title as it is at revision N; `feeds` shows it as title=N.\n    Hold keeps the title as it is. Row changes and holds last until the daemon restarts.\n"
 }
 
 /// Whether `parse_feed_board` takes this line.
@@ -64,6 +64,7 @@ pub fn parse_feed_board(words: [str]) -> FeedBoardAction fails { Usage } {
         "next" if count == 3 => .Move { to: .Next },
         "previous" if count == 3 => .Move { to: .Previous },
         "refresh" if count == 3 => .Refresh,
+        "hold" if count == 3 => .Hold,
         "key" if count == 4 => .Key { column: .None, value: words[3].clone() },
         "key" if count == 5 => {
             if !words[4].starts_with("column:") { fail problem(FEED_BOARD_USAGE) }
@@ -113,6 +114,7 @@ priv fn feed_hint(row: freemix.protocol.FeedDeskMapping, detail: freemix.protoco
     match row.state {
         .Conflict => "    a mapped field was edited; check the title, then: feed resume ${row.id} revision:${revision}\n",
         .Refused => "    the title refused the data; fix it, then: feed resume ${row.id} revision:${revision}\n",
+        .Held => "    on hold as asked; then: feed resume ${row.id} revision:${revision}\n",
         _ => "",
     }
 }
@@ -193,6 +195,9 @@ pub fn feed_board_text(msg: freemix.protocol.FeedDeskMessage) -> str {
         },
         .Taken { mapping, serial } => "feed ${mapping} change=${serial}:waiting\n",
         .Preview { preview } => feed_preview_text(preview),
+        .Grants { grants } => "additions folders=${std.text.join(grants.folders, ",")} hosts=${std.text.join(grants.hosts, ",")} saved=${grants.saved}\n",
+        .Test { found } => if !found.ready { "source ${found.id} is being read\n" } else if found.fault is .Some(code) { "source ${found.id} fault=${code}\n" } else { "source ${found.id} rows=${found.rows}\n" },
+        .Kept { id } => "feed ${id} changed\n",
         .Refused { fault } => "Refused: ${fault.message()}\n",
     }
 }

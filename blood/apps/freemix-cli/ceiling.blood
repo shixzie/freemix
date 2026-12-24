@@ -1,0 +1,87 @@
+namespace freemix_cli_main
+
+// `output-ceiling`: the true-peak limit of streams and recordings in a closed
+// project (AU-005). freemixd reads it when it starts, like the streams themselves.
+
+pub const CEILING_WORD: str = "output-ceiling"
+
+@derive(Eq, Show)
+pub struct CeilingCli {
+    pub path: str
+    /// `None` only shows them.
+    pub change: Option<freemix.model.OutputCeiling> = .None
+}
+
+priv fn ceiling_help() -> str {
+    let out: str = "  freemix-cli output-ceiling <show.freemix> [stream|stream:ID|recording|recording:N DBTP|off]\n"
+    out.push("  No true peak of a stream or recording goes over it, from the next start of freemixd. A new show has -1 dBTP.\n")
+    out
+}
+
+/// Thousandths of a dB from `-1`, `-1.5` or `0`.
+priv fn ceiling_value(text: str) -> Option<i64> {
+    let value = mixer_fixed(text, 3)?
+    if value > 0 || value < freemix.model.LOWEST_CEILING_MILLIDB { .None } else { .Some(value) }
+}
+
+priv fn ceiling_db(millidb: i64) -> str {
+    let size = std.i64.abs(millidb)
+    let part = "${1000 + size % 1000}"
+    let sign: str = if millidb < 0 { "-" } else { "" }
+    "${sign}${size / 1000}.${part[1..]}"
+}
+
+priv fn parse_ceiling(args: [str]) -> CeilingCli fails { CliUsageError } {
+    if args.len() < 2 { fail CliUsageError { message: "missing project path" } }
+    if args.len() == 2 { return CeilingCli { path: args[1].clone() } }
+    if args.len() != 4 { fail CliUsageError { message: "output-ceiling needs an output and its limit" } }
+    let parts = args[2].split(":")
+    let number: Option<u64> = .None
+    let kind: Option<freemix.model.CeilingKind> = match parts[0] { "stream" => .Some(.Stream), "recording" => .Some(.Recording), _ => .None }
+    let known = parts.len() == 1
+    if parts.len() == 2 && mixer_digits(parts[1]) is .Some(n) && n > 0 && (kind == .Some(.Stream) || n <= 2) {
+        number = .Some(n.to_u64())
+        known = true
+    }
+    let .Some(chosen) = kind else { fail CliUsageError { message: "the output is stream, stream:ID, recording, recording:1 or recording:2" } }
+    if !known { fail CliUsageError { message: "the output is stream, stream:ID, recording, recording:1 or recording:2" } }
+    let millidb: Option<i64> = if args[3] == "off" { .None } else { ceiling_value(args[3]) }
+    if args[3] != "off" && millidb.is_none() { fail CliUsageError { message: "the limit is off or -20 to 0 dBTP" } }
+    CeilingCli { path: args[1].clone(), change: .Some(freemix.model.OutputCeiling { kind: chosen, number, millidb }) }
+}
+
+priv fn ceiling_text(p: freemix.model.Project) -> str {
+    let out: str = ""
+    for kind in [freemix.model.CeilingKind.Stream, freemix.model.CeilingKind.Recording] {
+        let name: str = if kind == .Stream { "stream" } else { "recording" }
+        let general = false
+        for row in p.output_ceilings {
+            if row.kind != kind { continue }
+            if row.number.is_none() { general = true }
+            out.push(name)
+            if row.number is .Some(n) { out.push(":${n}") }
+            if row.millidb is .Some(v) { out.push("=${ceiling_db(v)} dBTP\n") } else { out.push("=off\n") }
+        }
+        if !general { out.push("${name}=off\n") }
+    }
+    out
+}
+
+priv fn run_ceiling(call: CeilingCli) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    let .Some(row) = call.change else { return CliOutcome.success(ceiling_text(load_session(call.path)?.project)) }
+    let writer = begin_local(call.path, false)?
+    defer std.sys.Fs.close_quiet(move writer)
+    let session = load_session(call.path, true)?
+    if session.project.locked { fail CliFailure.domain("the project's padlock is closed; nothing was changed") }
+    let next = session.project.clone()
+    next.set_ceiling(row)
+    if next.output_ceilings != session.project.output_ceilings {
+        let key = "cli-r${session.revision}-s${session.head_sequence + 1}"
+        let done = freemix.persistence.append_project(call.path, session.revision, key, "command-${key}", "output ceiling",
+            session.show.current_frame, session.project, next) catch { e => fail CliFailure.domain(e.message()) }
+        freemix.persistence.save_project_at(call.path, next, done.sequence, .Some(session.revision + 1)) catch {
+            e => fail CliFailure.domain(e.message())
+        }
+    }
+    CliOutcome.success(ceiling_text(next))
+}

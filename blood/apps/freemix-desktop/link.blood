@@ -61,7 +61,7 @@ priv fn sound_node(name: str, title: str, output: bool, extra: Vec<(str, str)>) 
         })
     }
     let props: Vec<(str, str)> = [("node.name", name.clone()), ("node.description", title.clone()), ("media.type", "Audio"),
-        ("media.category", "Filter"), ("node.autoconnect", "false"), ("node.latency", "480/48000"), ("node.rate", "1/48000")]
+        ("media.category", "Filter"), ("node.autoconnect", "false"), ("node.async", "true"), ("node.latency", "480/48000"), ("node.rate", "1/48000")]
     for i in 0..extra.len() { props.push((extra[i].0.clone(), extra[i].1.clone())) }
     freemix.io.PipewireNodeSpec { output, props, ports }
 }

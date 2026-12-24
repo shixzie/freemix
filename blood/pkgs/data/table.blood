@@ -5,6 +5,7 @@ pub enum TableError {
     DuplicateHeader(str)
     EmptyHeader { column: u64 }
     RowWidth { row: u64, expected: u64, actual: u64 }
+    TooManyCells { limit: u64 }
 }
 
 pub fn TableError.message(e: TableError) -> str {
@@ -12,8 +13,14 @@ pub fn TableError.message(e: TableError) -> str {
         .DuplicateHeader(name) => "duplicate header `${name}`"
         .EmptyHeader { column } => "header ${column} is empty"
         .RowWidth { row, expected, actual } => "row ${row} has ${actual} cells; expected ${expected}"
+        .TooManyCells { limit } => "the table would have more than ${limit} cells"
     }
 }
+
+/// Cells of a table made from rows that each name their own fields: ten
+/// thousand rows of 256 columns. Rows with nothing in common would otherwise
+/// need rows times fields, whatever the size of the input.
+pub const MAX_OBJECT_CELLS: u64 = 2_560_000
 
 /// A typed tabular value: ordered column names plus equally wide rows.
 @derive(Eq, Show)
@@ -117,6 +124,7 @@ pub fn DataTable.to_data_value(t: DataTable) -> DataValue {
 pub fn table_from_objects(rows: Vec<DataValue>) -> DataTable fails { TableError } {
     let headers: Vec<str> = []
     let seen: Map<str, bool> = Map.new()
+    let widest = if rows.is_empty() { MAX_OBJECT_CELLS } else { MAX_OBJECT_CELLS / rows.len() }
     for value in rows {
         match value {
             .Object(fields) => {
@@ -124,6 +132,7 @@ pub fn table_from_objects(rows: Vec<DataValue>) -> DataTable fails { TableError 
                     if !seen.contains_str(key) {
                         seen.insert(key.clone(), true)
                         headers.push(key.clone())
+                        if headers.len() > widest { fail TableError.TooManyCells { limit: MAX_OBJECT_CELLS } }
                     }
                 }
             }
@@ -131,22 +140,7 @@ pub fn table_from_objects(rows: Vec<DataValue>) -> DataTable fails { TableError 
         }
     }
     // Deterministic column order regardless of Map iteration order.
-    let hi: u64 = 1u64
-    while hi < headers.len() {
-        let key = headers[hi].clone()
-        let hj = hi
-        while hj > 0u64 {
-            match std.text.cmp(headers[hj - 1u64].clone(), key.clone()) {
-                .Greater => {
-                    headers[hj] = headers[hj - 1u64].clone()
-                    hj -= 1u64
-                }
-                _ => break
-            }
-        }
-        headers[hj] = key
-        hi += 1u64
-    }
+    headers.sort()
     let out_rows: Vec<Vec<DataValue>> = []
     for value in rows {
         let cells: Vec<DataValue> = []

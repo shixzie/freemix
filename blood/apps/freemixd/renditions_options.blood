@@ -1,6 +1,6 @@
 namespace freemixd_main
 
-pub const RENDITIONS_HELP: str = "  --renditions ID=WxH:VIDEO:AUDIO,WxH:VIDEO:AUDIO[,...]\n                                publish HLS stream target ID as an adaptive ladder of 2 to 8\n                                renditions, lowest bitrate first, rates in kb/s. Needs\n                                --native-media; use it instead of --allow-stream ID. The ladder\n                                is one of the five stream targets and each rendition uses one of\n                                the 16 encoders all outputs share. With audio:RATE first and the\n                                others as WxH:VIDEO, the sound is encoded once for all of them\n                                and can be played alone.\n  --rendition-seconds N          segment length of every ladder, 1 to 10 (default 2)\n  --stream-rendition ID=WxH:VIDEO:AUDIO\n                                size and rates in kb/s of one stream allowed by --allow-stream, for\n                                a platform that takes each rendition at its own address or key\n"
+pub const RENDITIONS_HELP: str = "  --renditions ID=WxH:VIDEO:AUDIO,WxH:VIDEO:AUDIO[,...]\n                                publish HLS stream target ID as an adaptive ladder of 2 to 8\n                                renditions, lowest bitrate first, rates in kb/s. Needs\n                                --native-media; use it instead of --allow-stream ID. The ladder\n                                is one of the five stream targets and each rendition uses one of\n                                the 16 encoders all outputs share. With audio:RATE first and the\n                                others as WxH:VIDEO, the sound is encoded once for all of them\n                                and can be played alone.\n  --rendition-seconds N          segment length of every ladder, 1 to 10 (default 2)\n  --stream-rendition ID=WxH:VIDEO:AUDIO\n                                size and rates in kb/s of one stream allowed by --allow-stream, for\n                                a platform that takes each rendition at its own address or key\n  --low-latency-hls ID           publish the HLS stream target ID, allowed by --allow-stream, in\n                                parts of a fifth of a second (H.264, fragmented MP4), for players\n                                that know low-latency HLS and read it from --hls-listen\n"
 
 priv const RENDITION_MAX_LADDERS: u64 = 5
 
@@ -18,6 +18,8 @@ priv struct RenditionLaunch {
     seconds: Option<u64> = .None
     /// `--stream-rendition`: ordinary streams with a size and rates of their own.
     single: Vec<(u64, freemix.live_sink.Rendition)> = []
+    /// `--low-latency-hls`: ordinary HLS streams that are listed in parts.
+    low: Vec<u64> = []
 }
 
 priv fn rendition_refuse(message: str) -> freemix.daemon_arguments.ArgError {
@@ -51,6 +53,12 @@ priv fn set_rendition_option(mut l: RenditionLaunch, name: str, value: str) fail
         let seconds = osc_number(value) ?? 0
         if l.seconds is .Some(_) || seconds == 0 || seconds > 10 { fail rendition_refuse("${name} takes 1 to 10, once") }
         l.seconds = .Some(seconds)
+        return
+    }
+    if name == "--low-latency-hls" {
+        let id = osc_number(value) ?? 0
+        if id == 0 || l.low.contains(id) || l.low.len() >= RENDITION_MAX_LADDERS { fail rendition_refuse("${name} accepts ${RENDITION_MAX_LADDERS} different stream targets") }
+        l.low.push(id)
         return
     }
     let at = std.text.find(value, "=") ?? 0
@@ -90,7 +98,7 @@ priv fn take_rendition_options(args: Vec<str>) -> (Vec<str>, RenditionLaunch) fa
         at += 1
         let split = std.text.find(raw, "=") ?? raw.len()
         let name = raw[0..split].clone()
-        if name != "--renditions" && name != "--rendition-seconds" && name != "--stream-rendition" {
+        if name != "--renditions" && name != "--rendition-seconds" && name != "--stream-rendition" && name != "--low-latency-hls" {
             rest.push(raw)
             continue
         }
@@ -113,6 +121,9 @@ priv fn check_rendition_launch(
     for (id, _) in l.single {
         if !(native is .Some(c) && c.stream_targets.contains(id)) { fail rendition_refuse("--stream-rendition ${id} also requires --native-media and --allow-stream ${id}") }
     }
+    for id in l.low {
+        if !(native is .Some(c) && c.stream_targets.contains(id)) { fail rendition_refuse("--low-latency-hls ${id} also requires --native-media and --allow-stream ${id}") }
+    }
     if l.grants.is_empty() {
         if l.seconds is .Some(_) { fail rendition_refuse("--rendition-seconds needs --renditions") }
         return
@@ -133,7 +144,7 @@ priv fn check_rendition_launch(
 /// Gives each `--stream-rendition` to its stream, before anything starts. It
 /// stays one of the five stream targets, with its own state, retries and key.
 priv fn size_streams(mut live: MediaState, l: RenditionLaunch) needs { freemix.live_sink.Sinks } fails { MediaError } {
-    if l.single.is_empty() { return }
+    if l.single.is_empty() && l.low.is_empty() { return }
     let caps = freemix.live_sink.Sinks.probe() catch { error => fail MediaError { message: "stream renditions: ${iso_sink_token(error)}" } }
     for (id, r) in l.single {
         for d in mut live.destinations {
@@ -143,6 +154,14 @@ priv fn size_streams(mut live: MediaState, l: RenditionLaunch) needs { freemix.l
             }
             d.spec.video_kbps = r.video_kbps
             d.spec.audio_kbps = r.audio_kbps
+            caps.require_spec(d.spec) catch { error => fail destination_error(id, sink_error(error)) }
+        }
+    }
+    for id in l.low {
+        for d in mut live.destinations {
+            if d.recorder || d.status.kind != "stream" || d.status.id != id { continue }
+            if !(d.spec.target is .Hls { .. }) || d.alternate.is_some() { fail destination_error(id, "low latency needs an HLS target without a backup endpoint") }
+            d.spec.low_latency = true
             caps.require_spec(d.spec) catch { error => fail destination_error(id, sink_error(error)) }
         }
     }

@@ -5,7 +5,7 @@ namespace freemix_studio_main
 
 priv struct SrtRig { link: ScriptsLink, page: ScriptsMount = ScriptsMount {}, now: u64 = 1_000, revision: u64 = 5,
     rows: Vec<freemix.protocol.ScriptDeskRow> = [], source: str = "needs switch\ncut\n", ticket: Option<str> = .Some("t-1"),
-    log: Vec<freemix.protocol.ScriptLogLine> = [], module: Vec<u8> = [], problem: Option<str> = .None }
+    trials: Vec<freemix.protocol.ScriptTrialReport> = [], log: Vec<freemix.protocol.ScriptLogLine> = [], module: Vec<u8> = [], problem: Option<str> = .None }
 
 priv const SRT_SHA: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
@@ -47,6 +47,13 @@ priv fn srt_serve(mut r: SrtRig, passes: u64 = 16) -> Vec<freemix.protocol.Comma
                 let done = r.module.len() == piece.bytes
                 reply = .Module { module: freemix.protocol.ScriptModuleState { sha256: piece.sha256.clone(), received: r.module.len(),
                     source: if done && r.problem.is_none() { .Some("# freemix-wasm 1 sha256=${piece.sha256} bytes=${piece.bytes}\nneeds switch\ncut\n") } else { .None }, problem: if done { r.problem.clone() } else { .None } } }
+            } else if ask.trial is .Some(wanted) {
+                // The first answer is `running`, whoever asks.
+                reply = .Unknown { script: ask.script ?? 0 }
+                if !r.trials.is_empty() && (wanted.trial == 0 || wanted.trial == r.trials[0].trial) {
+                    reply = .Trial { trial: r.trials[0].clone() }
+                    if r.trials.len() > 1 { let _ = r.trials.try_remove(0) }
+                }
             } else if ask.log is .Some(after) {
                 let lines: Vec<freemix.protocol.ScriptLogLine> = []
                 let more = false
@@ -276,6 +283,45 @@ test "script page: the log follows live, is bounded and belongs to the chosen sc
         assert scripts_page_log(r.page.state, r.page.data, 14).is_empty()
         let _ = srt_serve(mut r, 30)?
         assert r.page.data.log[0].script == 2 && r.page.data.log.len() == 150
+    }
+}
+
+priv fn srt_trial(state: str, lines: Vec<freemix.protocol.ScriptTrialLine>) -> freemix.protocol.ScriptTrialReport {
+    freemix.protocol.ScriptTrialReport { trial: 4, script: 1, revision: 5, state: state.clone(), lines: lines.clone(), frames: 30, waits: 1, instructions: 12, memory: 0 }
+}
+
+test "script page: a trial sends no command, waits for its end and stands where the log is" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = srt_open(.Operator, [srt_row(1, "Opening"), srt_row(2, "Two")])?
+        r.log.push(srt_line(1, 1, "said", "hello"))
+        let _ = srt_serve(mut r)?
+        // It may be tried while it runs.
+        r.rows[0].run = srt_waiting(9, 500)
+        let _ = srt_serve(mut r)?
+        let failed = srt_trial("failed", [
+            freemix.protocol.ScriptTrialLine { at: 0, kind: "command", text: "cut 2", verdict: .Some("accepted") },
+            freemix.protocol.ScriptTrialLine { at: 0, kind: "waits", text: "30" },
+            freemix.protocol.ScriptTrialLine { at: 30, kind: "command", text: "cut", verdict: .Some("dropped") },
+            freemix.protocol.ScriptTrialLine { at: 30, kind: "command", text: "cut 9", verdict: .Some("refused"), code: .Some("unknown_input"), reason: .Some("input number 9 does not exist") }])
+        failed.issue = .Some("script_failed:refused:4:1")
+        failed.message = .Some("input number 9 does not exist")
+        r.trials = [srt_trial("running", []), srt_trial("running", []), failed]
+        assert srt_press(mut r, SR_TRY) && !srt_press(mut r, SR_TRY)
+        assert srt_serve(mut r, 30)?.is_empty() && !scripts_page_open(r.page.state)
+        let shown = scripts_page_below(r.page.state, r.page.data, SCRIPTS_LOG_SHOWN)
+        assert shown.len() == 4 && shown[0].en == "+0  would do: cut 2" && shown[1].es == "+0  esperaría 30 fotogramas"
+        assert shown[2].en.contains("not done") && shown[3].es == "+30  RECHAZADO: cut 9 (en inglés: input number 9 does not exist)"
+        assert r.page.state.note.en == "Tried: it FAILS after 30 frames: input number 9 does not exist. Nothing was changed."
+        assert scripts_page_below(r.page.state, r.page.data, 3)[2].en == "2 more lines with: script try 1"
+        // Another script has its own log, not this trial.
+        scripts_page_choose(mut r.page.state, r.page.data, 2)
+        assert scripts_page_below(r.page.state, r.page.data, 14).is_empty()
+        scripts_page_choose(mut r.page.state, r.page.data, 1)
+        let _ = srt_serve(mut r)?
+        assert scripts_page_below(r.page.state, r.page.data, 14)[0].en.contains("hello")
+        // The daemon forgot the trial.
+        r.trials = []
+        assert srt_press(mut r, SR_TRY) && srt_serve(mut r)?.is_empty() && r.page.state.note == scripts_page_issue("script_missing")
     }
 }
 

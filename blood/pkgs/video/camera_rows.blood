@@ -1,0 +1,189 @@
+namespace freemix.video
+
+// Camera pictures straight to the show's RGBA8, eight pixels at a time. Every
+// byte equals `yuv_to_rgb` of the pixel with the chroma of its own pair; the
+// tests hold the two against each other for all matrices, ranges and layouts.
+
+/// How a device lays out 8-bit Y'CbCr.
+@derive(Copy, Eq, Show)
+pub enum CameraLayout {
+    /// A plane of luma, then one row of Cb Cr pairs for two rows of it.
+    Nv12
+    /// Y0 Cb Y1 Cr
+    Yuyv
+    /// Cb Y0 Cr Y1
+    Uyvy
+}
+
+/// The factors of `yuv_to_rgb`, times 256.
+@derive(Copy)
+priv struct RowFactors { floor: i32, luma: i32, red: i32, green_cb: i32, green_cr: i32, blue: i32, full: bool }
+
+priv fn row_factors(matrix: ColorMatrix, range: ColorRange) -> RowFactors {
+    match (matrix, range) {
+        (.Bt601, .Full) => RowFactors { floor: 0, luma: 256, red: 359, green_cb: -88, green_cr: -183, blue: 454, full: true },
+        (.Bt709, .Full) => RowFactors { floor: 0, luma: 256, red: 403, green_cb: -48, green_cr: -120, blue: 475, full: true },
+        (.Bt601, .Limited) => RowFactors { floor: 16, luma: 298, red: 409, green_cb: -100, green_cr: -208, blue: 516, full: false },
+        (.Bt709, .Limited) => RowFactors { floor: 16, luma: 298, red: 459, green_cb: -55, green_cr: -136, blue: 541, full: false },
+    }
+}
+
+@derive(Copy)
+priv struct RowLanes {
+    floor: simd<i16, 16>
+    luma: simd<i16, 16>, red: simd<i16, 16>, green_cb: simd<i16, 16>, green_cr: simd<i16, 16>, blue: simd<i16, 16>
+    /// All ones for the full range, whose chroma is rounded by itself: halves away from zero.
+    away: simd<i32, 8>
+    red_at: simd<i32, 8>, blue_at: simd<i32, 8>
+}
+
+/// `v` on every second lane, beginning with lane `at`.
+priv fn every_second(v: i32, at: u64) -> simd<i16, 16> {
+    let a: [i16; 16] = [0i16; 16]
+    for i in 0..8u64 { a[i * 2 + at] = v.to_i16() }
+    std.simd.i16x16.from_array(a)
+}
+
+priv fn row_lanes(f: RowFactors, bgra: bool) -> RowLanes {
+    let floor: [i16; 16] = [0i16; 16]
+    for i in 0..8u64 { floor[i * 2] = f.floor.to_i16(); floor[i * 2 + 1] = 128 }
+    RowLanes {
+        floor: std.simd.i16x16.from_array(floor), luma: every_second(f.luma, 0), red: every_second(f.red, 1),
+        green_cb: every_second(f.green_cb, 1), green_cr: every_second(f.green_cr, 1), blue: every_second(f.blue, 1),
+        away: std.simd.i32x8.splat(if f.full { -1 } else { 0 }),
+        red_at: std.simd.i32x8.splat(if bgra { 16 } else { 0 }), blue_at: std.simd.i32x8.splat(if bgra { 0 } else { 16 }),
+    }
+}
+
+/// One channel: chroma and luma times 256, rounded and held within a byte.
+@inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn row_byte(chroma: simd<i32, 8>, luma: simd<i32, 8>, away: simd<i32, 8>) -> simd<i32, 8> {
+    let c = chroma + ((chroma >> std.simd.i32x8.splat(31)) & away)
+    let v = (luma + c) >> std.simd.i32x8.splat(8)
+    std.simd.i32x8.min(std.simd.i32x8.max(v, std.simd.i32x8.splat(0)), std.simd.i32x8.splat(255))
+}
+
+/// Eight pixels, as bytes Y Cb Y Cb and Y Cr Y Cr.
+@inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn row_eight(with_cb: simd<u8, 16>, with_cr: simd<u8, 16>, k: RowLanes) -> simd<i32, 8> {
+    let b = std.simd.i16x16.wrapping_sub(std.simd.i16x16.widen_u8(with_cb), k.floor)
+    let r = std.simd.i16x16.wrapping_sub(std.simd.i16x16.widen_u8(with_cr), k.floor)
+    let luma = std.simd.i16x16.madd(b, k.luma) + std.simd.i32x8.splat(128)
+    let red = row_byte(std.simd.i16x16.madd(r, k.red), luma, k.away)
+    let green = row_byte(std.simd.i16x16.madd(b, k.green_cb) + std.simd.i16x16.madd(r, k.green_cr), luma, k.away)
+    let blue = row_byte(std.simd.i16x16.madd(b, k.blue), luma, k.away)
+    (red << k.red_at) | (green << std.simd.i32x8.splat(8)) | (blue << k.blue_at) | std.simd.i32x8.splat(-16_777_216)
+}
+
+priv fn row_pixel(y: u8, u: u8, v: u8, matrix: ColorMatrix, range: ColorRange, bgra: bool, mut out: [u8], at: u64) {
+    let c = yuv_to_rgb(Yuv8 { y, u, v }, matrix, range)
+    out[at] = if bgra { c.b } else { c.r }
+    out[at + 1] = c.g
+    out[at + 2] = if bgra { c.r } else { c.b }
+    out[at + 3] = 255
+}
+
+/// One row of luma at `y` and its chroma pairs at `c`.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn row_planar(data: [u8], y: u64, c: u64, width: u64, k: RowLanes, mut out: [u8], to: u64) -> u64 {
+    let low = std.simd.u8x16.from_array([0, 255, 1, 255, 2, 255, 3, 255, 4, 255, 5, 255, 6, 255, 7, 255])
+    let high = std.simd.u8x16.from_array([8, 255, 9, 255, 10, 255, 11, 255, 12, 255, 13, 255, 14, 255, 15, 255])
+    let cb_low = std.simd.u8x16.from_array([255, 0, 255, 0, 255, 2, 255, 2, 255, 4, 255, 4, 255, 6, 255, 6])
+    let cr_low = std.simd.u8x16.from_array([255, 1, 255, 1, 255, 3, 255, 3, 255, 5, 255, 5, 255, 7, 255, 7])
+    let cb_high = std.simd.u8x16.from_array([255, 8, 255, 8, 255, 10, 255, 10, 255, 12, 255, 12, 255, 14, 255, 14])
+    let cr_high = std.simd.u8x16.from_array([255, 9, 255, 9, 255, 11, 255, 11, 255, 13, 255, 13, 255, 15, 255, 15])
+    let x = 0u64
+    while x + 16 <= width {
+        let l = std.simd.u8x16.load(data, y + x)
+        let p = std.simd.u8x16.load(data, c + x)
+        let a = std.simd.u8x16.swizzle(l, low)
+        let b = std.simd.u8x16.swizzle(l, high)
+        row_eight(a | std.simd.u8x16.swizzle(p, cb_low), a | std.simd.u8x16.swizzle(p, cr_low), k).store(mut out, to + x * 4)
+        row_eight(b | std.simd.u8x16.swizzle(p, cb_high), b | std.simd.u8x16.swizzle(p, cr_high), k).store(mut out, to + x * 4 + 32)
+        x += 16
+    }
+    x
+}
+
+/// One row of packed pairs at `from`.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn row_packed(data: [u8], from: u64, uyvy: bool, width: u64, k: RowLanes, mut out: [u8], to: u64) -> u64 {
+    let with_cb = std.simd.u8x16.from_array(if uyvy { [1u8, 0, 3, 0, 5, 4, 7, 4, 9, 8, 11, 8, 13, 12, 15, 12] } else { [0u8, 1, 2, 1, 4, 5, 6, 5, 8, 9, 10, 9, 12, 13, 14, 13] })
+    let with_cr = std.simd.u8x16.from_array(if uyvy { [1u8, 2, 3, 2, 5, 6, 7, 6, 9, 10, 11, 10, 13, 14, 15, 14] } else { [0u8, 3, 2, 3, 4, 7, 6, 7, 8, 11, 10, 11, 12, 15, 14, 15] })
+    let x = 0u64
+    while x + 16 <= width {
+        let a = std.simd.u8x16.load(data, from + x * 2)
+        let b = std.simd.u8x16.load(data, from + x * 2 + 16)
+        row_eight(std.simd.u8x16.swizzle(a, with_cb), std.simd.u8x16.swizzle(a, with_cr), k).store(mut out, to + x * 4)
+        row_eight(std.simd.u8x16.swizzle(b, with_cb), std.simd.u8x16.swizzle(b, with_cr), k).store(mut out, to + x * 4 + 32)
+        x += 16
+    }
+    x
+}
+
+/// Opaque RGBA8 (or BGRA8) from rows of `stride` bytes, as the device codes them.
+pub fn camera_to_rgba(data: [u8], layout: CameraLayout, width: u64, height: u64, stride: u64, matrix: ColorMatrix, range: ColorRange,
+    bgra: bool = false) -> Vec<u8> fails { VideoError } {
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    // A last column or row without a partner still has its chroma.
+    let pairs = (width + 1) / 2 * 2
+    let rows = (height + 1) / 2
+    let row = match layout { .Nv12 => width, _ => pairs * 2 }
+    let needed = match layout { .Nv12 => stride * height + stride * (rows - 1) + pairs, _ => stride * (height - 1) + row }
+    if stride < row || layout == .Nv12 && stride < pairs && rows > 1 || data.len() < needed {
+        fail VideoError.BufferLengthMismatch { expected: needed, actual: data.len() }
+    }
+    let k = row_lanes(row_factors(matrix, range), bgra)
+    let out: Vec<u8> = Vec.zeroed_u8(width * height * 4)
+    for y in 0..height {
+        let to = y * width * 4
+        let from = y * stride
+        if layout == .Nv12 {
+            let c = stride * height + y / 2 * stride
+            let done = row_planar(data, from, c, width, k, mut out, to)
+            for x in done..width {
+                let pair = c + x / 2 * 2
+                row_pixel(data[from + x], data[pair], data[pair + 1], matrix, range, bgra, mut out, to + x * 4)
+            }
+        } else {
+            let swap = layout == .Uyvy
+            let done = row_packed(data, from, swap, width, k, mut out, to)
+            for x in done..width {
+                let pair = from + x / 2 * 4
+                let y_at = if swap { from + x * 2 + 1 } else { from + x * 2 }
+                let c = if swap { pair } else { pair + 1 }
+                row_pixel(data[y_at], data[c], data[c + 2], matrix, range, bgra, mut out, to + x * 4)
+            }
+        }
+    }
+    out
+}
+
+/// In place: red and blue change places if `swap`, and every pixel becomes opaque if `opaque`.
+@budget(max_heap_allocs: 0)
+pub fn camera_pixels_inplace(mut pixels: [u8], swap: bool, opaque: bool) {
+    let order = std.simd.u8x32.from_array(if swap {
+        [2u8, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15]
+    } else {
+        [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    })
+    let one: [u8; 32] = [0u8; 32]
+    if opaque { for i in 0..8u64 { one[i * 4 + 3] = 255 } }
+    let alpha = std.simd.u8x32.from_array(one)
+    let whole = pixels.len() / 4 * 4
+    let at = 0u64
+    while at + 32 <= whole {
+        (std.simd.u8x32.swizzle(std.simd.u8x32.load(pixels, at), order) | alpha).store(mut pixels, at)
+        at += 32
+    }
+    while at < whole {
+        if swap {
+            let r = pixels[at]
+            pixels[at] = pixels[at + 2]
+            pixels[at + 2] = r
+        }
+        if opaque { pixels[at + 3] = 255 }
+        at += 4
+    }
+}

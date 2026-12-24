@@ -48,3 +48,30 @@ test "web access requests count against the command rate" {
         assert dispatch_managed_line(mut core, id, line, 1).outcome is .RateLimited { .. }
     }
 }
+
+priv layer WebRevokes: WebAccessManager {
+    fn manage(action: freemix.protocol.WebAccessAction) -> WebAccessAnswer { WebAccessAnswer { refusal: .None, gateway: .None, revoked_principal: .None } }
+}
+
+test "web access: a pairing that was ended with a key is not ended twice" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost } {
+        let core = ready_core(test_config())?
+        let id = admit_and_activate(mut core, .Admin, .Admin, 0)?
+        let _ = take_outbound(mut core, id)
+        let ask = freemix.protocol.WebAccessRequest { request_id: "w1", action: .Revoke { device: "dev-1" }, retry_key: .Some("key-1") }
+        let pair = freemix.protocol.WebAccessRequest { request_id: "w0", action: .Pair { role: .Viewer }, retry_key: .Some("key-0") }
+        provide { WebRevokes } {
+            let _ = dispatch_managed_line(mut core, id, encode_client_or_fail(.WebAccessRequest(pair)), 1)
+            assert core.desk_receipts.is_empty()
+            let _ = dispatch_managed_line(mut core, id, encode_client_or_fail(.WebAccessRequest(ask.clone())), 1)
+        }
+        let _ = take_outbound(mut core, id)
+        // A manager that refuses everything is not asked for the repeat.
+        provide { WebAccessManager.Unavailable } {
+            let again = freemix.protocol.WebAccessRequest { request_id: "w2", ..ask.clone() }
+            let _ = dispatch_managed_line(mut core, id, encode_client_or_fail(.WebAccessRequest(again)), 1)
+        }
+        let reply = freemix.protocol.decode_server_line(take_outbound(mut core, id).lines[0])?
+        assert reply is .WebAccess(m) && m.request_id == "w2" && m.refusal.is_none()
+    }
+}

@@ -754,7 +754,7 @@ pub fn table_from_raw_with_schema(raw: RawCsv, schema: TableSchema) -> DataTable
     let output_headers: Vec<str> = []
     for column in schema.columns {
         output_headers.push(column.name.clone())
-        let index = raw_column_index(raw.headers.clone(), column.name.clone())
+        let index = raw_column_index(raw.headers, column.name)
         match index {
             .Some(_) => { source_indices.push(index) }
             .None => {
@@ -769,10 +769,11 @@ pub fn table_from_raw_with_schema(raw: RawCsv, schema: TableSchema) -> DataTable
     let extra_indices: Vec<u64> = []
     let extra_names: Vec<str> = []
     let total_source = raw.headers.len()
+    let schema_names = schema_column_names(schema)
     let s: u64 = 0u64
     while s < total_source {
         let header = raw.headers[s].clone()
-        let known = raw_column_index(schema_column_names(schema.clone()), header.clone()).is_some()
+        let known = raw_column_index(schema_names, header).is_some()
         if !known {
             if !schema.allow_extra_columns {
                 fail TableSchemaError.ExtraColumn { name: header.clone() }
@@ -792,27 +793,29 @@ pub fn table_from_raw_with_schema(raw: RawCsv, schema: TableSchema) -> DataTable
         let cells: Vec<DataValue> = []
         let ci: u64 = 0u64
         while ci < col_count {
-            let column = schema.columns[ci].clone()
+            // A name may be long, so no copy of it for every cell.
+            let column_type = schema.columns[ci].column_type
+            let nullable = schema.columns[ci].nullable
             match source_indices[ci] {
                 .Some(source_index) => {
                     let text = row[source_index].clone()
                     let value: DataValue = try {
-                        coerce_cell(text.clone(), column.column_type, schema.mode)?
+                        coerce_cell(text, column_type, schema.mode)?
                     } catch {
-                        e => { fail map_cell_error(e, row_index, column.name.clone(), text.clone()) }
+                        e => { fail map_cell_error(e, row_index, schema.columns[ci].name, text) }
                     }
                     match value {
                         .Null => {
-                            if column.nullable { cells.push(.Null) } else {
-                                fail TableSchemaError.MissingValue { row: row_index, column: column.name.clone() }
+                            if nullable { cells.push(.Null) } else {
+                                fail TableSchemaError.MissingValue { row: row_index, column: schema.columns[ci].name.clone() }
                             }
                         }
                         other => cells.push(other)
                     }
                 }
                 .None => {
-                    if column.nullable { cells.push(.Null) } else {
-                        fail TableSchemaError.MissingValue { row: row_index, column: column.name.clone() }
+                    if nullable { cells.push(.Null) } else {
+                        fail TableSchemaError.MissingValue { row: row_index, column: schema.columns[ci].name.clone() }
                     }
                 }
             }
@@ -843,12 +846,14 @@ pub fn validate_table(schema: TableSchema, table: DataTable) -> () fails { Table
         seen.insert(header.clone(), true)
     }
     let schema_seen: Map<str, bool> = Map.new()
+    let places: Vec<Option<u64>> = []
     for column in schema.columns {
         if schema_seen.contains_str(column.name) {
             fail TableSchemaError.DuplicateColumn { name: column.name.clone() }
         }
         schema_seen.insert(column.name.clone(), true)
-        let index = raw_column_index(table.headers.clone(), column.name.clone())
+        let index = raw_column_index(table.headers, column.name)
+        places.push(index)
         match index {
             .Some(_) => {}
             .None => {
@@ -871,11 +876,12 @@ pub fn validate_table(schema: TableSchema, table: DataTable) -> () fails { Table
         if row.len() != expected_width {
             fail TableSchemaError.RowWidth { row: row_index, expected: expected_width, actual: row.len() }
         }
-        for column in schema.columns {
-            let index = match raw_column_index(table.headers.clone(), column.name.clone()) {
+        for ci in 0..schema.columns.len() {
+            let index = match places[ci] {
                 .Some(i) => i
                 .None => continue
             }
+            let column = schema.columns[ci]
             let cell = row[index].clone()
             match cell {
                 .Null => {

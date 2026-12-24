@@ -1,0 +1,79 @@
+namespace freemix.video
+
+/// The picture by `yuv_to_rgb` alone, one pixel at a time.
+priv fn rows_reference(data: [u8], layout: CameraLayout, w: u64, h: u64, stride: u64, matrix: ColorMatrix, range: ColorRange, bgra: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..h { for x in 0..w {
+        let (l, u, v) = match layout {
+            .Nv12 => (y * stride + x, stride * h + y / 2 * stride + x / 2 * 2, stride * h + y / 2 * stride + x / 2 * 2 + 1),
+            .Yuyv => (y * stride + x * 2, y * stride + x / 2 * 4 + 1, y * stride + x / 2 * 4 + 3),
+            .Uyvy => (y * stride + x * 2 + 1, y * stride + x / 2 * 4, y * stride + x / 2 * 4 + 2),
+        }
+        let c = yuv_to_rgb(Yuv8 { y: data[l], u: data[u], v: data[v] }, matrix, range)
+        if bgra { out.push_bytes([c.b, c.g, c.r, 255u8]) } else { out.push_bytes([c.r, c.g, c.b, 255u8]) }
+    } }
+    out
+}
+
+priv fn rows_noise(n: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let s = seed | 1
+    for _ in 0..n {
+        s = s ^ ((s << 13) & 0xffff_ffff)
+        s = s ^ (s >> 17)
+        s = s ^ ((s << 5) & 0xffff_ffff)
+        // The ends of the range are where a wrong clamp shows.
+        out.push(if s % 7 == 0 { 0 } else if s % 7 == 1 { 255 } else { ((s >> 8) % 256).to_u8() })
+    }
+    out
+}
+
+test "camera rows: every layout, matrix, range, size and stride equals the scalar reference" (seed: u64, mut t: std.Tape) {
+    let w = 1 + t.uint_span(0u64, 69)
+    let h = 1 + t.uint_span(0u64, 4)
+    let spare = t.uint_span(0u64, 8)
+    let noise = 1 + t.uint_span(0u64, 999_999_999)
+    for layout in [CameraLayout.Nv12, .Yuyv, .Uyvy] {
+        let stride = (if layout == .Nv12 { (w + 1) / 2 * 2 } else { (w + 1) / 2 * 4 }) + spare
+        let data = rows_noise(stride * (h + (h + 1) / 2), noise)
+        for matrix in [ColorMatrix.Bt601, .Bt709] { for range in [ColorRange.Limited, .Full] { for bgra in [false, true] {
+            let got = camera_to_rgba(data, layout, w, h, stride, matrix, range, bgra)?
+            assert got == rows_reference(data, layout, w, h, stride, matrix, range, bgra)
+        } } }
+    }
+}
+
+test "camera rows: every luma with every chroma pair of a coarse grid, in all four codings" {
+    // 16 pixels wide so that nothing falls to the scalar end of a row.
+    let data: Vec<u8> = []
+    let rows = 0u64
+    for u in 0..52u64 { for v in 0..52u64 { for y in 0..16u64 {
+        for i in 0..8u64 { data.push_bytes([((y * 16 + i * 2) % 256).to_u8(), (u * 5).to_u8(), ((y * 16 + i * 2 + 1) % 256).to_u8(), (v * 5).to_u8()]) }
+        rows += 1
+    } } }
+    for matrix in [ColorMatrix.Bt601, .Bt709] { for range in [ColorRange.Limited, .Full] {
+        assert camera_to_rgba(data, .Yuyv, 16, rows, 32, matrix, range)? == rows_reference(data, .Yuyv, 16, rows, 32, matrix, range, false)
+    } }
+}
+
+test "camera rows: a picture that is too short or a stride below its row is refused" {
+    let data: Vec<u8> = Vec.filled(4 * 2 * 2, 128u8)
+    assert (try camera_to_rgba(data, .Yuyv, 4, 2, 8, .Bt709, .Limited)).is_ok()
+    assert (try camera_to_rgba(data, .Yuyv, 4, 2, 7, .Bt709, .Limited)).is_err()
+    assert (try camera_to_rgba(data, .Yuyv, 4, 3, 8, .Bt709, .Limited)).is_err()
+    assert (try camera_to_rgba(data[0..5], .Nv12, 2, 2, 2, .Bt709, .Limited)).is_err()
+    assert (try camera_to_rgba(data, .Nv12, 0, 2, 2, .Bt709, .Limited)).is_err()
+}
+
+test "camera rows: swapping and opaque pixels in place touch nothing else" (seed: u64, mut t: std.Tape) {
+    let data = rows_noise(t.uint_span(0u64, 199), 1 + t.uint_span(0u64, 999_999_999))
+    for swap in [false, true] { for opaque in [false, true] {
+        let got = data.clone()
+        camera_pixels_inplace(mut got, swap, opaque)
+        for i in 0..data.len() {
+            let whole = i / 4 * 4 + 4 <= data.len()
+            let from = if whole && swap && i % 4 == 0 { i + 2 } else if whole && swap && i % 4 == 2 { i - 2 } else { i }
+            assert got[i] == (if whole && opaque && i % 4 == 3 { 255u8 } else { data[from] })
+        }
+    } }
+}

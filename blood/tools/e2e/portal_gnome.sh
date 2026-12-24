@@ -5,7 +5,7 @@
 . tools/e2e/lib.sh
 . tools/e2e/pipewire_lib.sh
 . tools/e2e/portal_lib.sh
-install_desktop dbus pipewire pipewire-pulse wireplumber pulseaudio-utils gnome-shell weston xdg-desktop-portal xdg-desktop-portal-gnome python3-dbusmock python3-gi dconf-gsettings-backend
+install_desktop curl dbus pipewire pipewire-pulse wireplumber pulseaudio-utils gnome-shell weston xdg-desktop-portal xdg-desktop-portal-gnome python3-dbusmock python3-gi dconf-gsettings-backend
 start_session
 export XDG_CURRENT_DESKTOP=GNOME LIBGL_ALWAYS_SOFTWARE=1 GSK_RENDERER=cairo WAYLAND_DISPLAY=wayland-7
 cat >"$FM_WORK/system.conf" <<C
@@ -33,6 +33,9 @@ desktop() {
     /usr/libexec/xdg-desktop-portal >"$FM_WORK/xdp.log" 2>&1 & FRONT=$!; PIDS="$PIDS $FRONT"
     until_ok 100 "portal" portal_facts version
 }
+# systemd ends the portal and its backend together with the graphical session. Without it the front would
+# start a backend that belongs to no desktop and keeps the name.
+end_portals() { stop "$FRONT"; stop "$BACK"; pkill -f '^/usr/libexec/xdg-desktop-portal' || true; }
 # choose ANSWER SECONDS NAME CURSOR SLOT: a capture whose dialog the operator answers
 choose() {
     timeout "$2" "$DESK" screen portal "$5" "${W}x$H" 30 "$4" >"$FM_WORK/$3.raw" 2>"$FM_WORK/$3.err" & C=$!; PIDS="$PIDS $C"
@@ -79,11 +82,22 @@ pass "Cancel is a refusal"
 "$DESK" screen portal 1 "${W}x$H" 30 bare >"$FM_WORK/cut.raw" 2>"$FM_WORK/cut.err" & S=$!; PIDS="$PIDS $S"
 sleep 3; [ -s "$FM_WORK/cut.raw" ] || fail "no picture before the end of the desktop"
 stop "$SHELL_"; CODE=0; wait "$S" || CODE=$?
-[ "$CODE" = 5 ] || { cat "$FM_WORK/cut.err" >&2; fail "the end of the desktop gave exit $CODE"; }
-stop "$BACK"; stop "$FRONT"; desktop
+[ "$CODE" = 9 ] || { cat "$FM_WORK/cut.err" >&2; fail "the end of the desktop gave exit $CODE"; }
+end_portals; desktop
 operator quiet 5 & Q=$!
 show 5 again bare
 wait "$Q" || fail "the restarted desktop asked again"
 judge "after the desktop's restart it is on show again without a dialog" "$(seen again)
 assert len(set(f)) > 20 and common(f[-1]) == bytes((32, 64, 96, 255))"
+
+rm -f "$(TOKEN 1)"; daemon_bundle
+daemon_record chosen; operator display; sleep 6; daemon_end chosen
+judge "the daemon's own request opens the dialog once, and Program is recorded with the display moving in it" "$(program chosen)$MOVES"
+[ -s "$(TOKEN 1)" ] || fail "the daemon kept no permission"
+operator quiet 30 & Q=$!
+daemon_record show; sleep 8
+stop "$SHELL_"; end_portals; sleep 2; desktop; sleep 12; daemon_end show
+judge "a restarted daemon needs no dialog and brings the display back after the desktop's restart" "$(program show)
+first = on.index(True); gap = on.index(False, first); back = on.index(True, gap); print('   on show after', first / 10, 's, gone for', (back - gap) / 10, 's')
+assert first < 50 and gap - first > 30 and all(on[back + 5:])$MOVES"
 echo "PASS portal_gnome"

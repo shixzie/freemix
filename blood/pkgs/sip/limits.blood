@@ -1,0 +1,95 @@
+/// How much one address, and all of them together, may ask of the gateway. The values for a real door are in `sip_door_limits`.
+namespace freemix.sip
+
+/// `burst` at once, then one every `every_ms`.
+@derive(Copy, Eq, Show)
+pub struct SipRate {
+    pub burst: u64
+    pub every_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SipLimits {
+    /// Calls that are not over from one address, and those of them that still ring. The registrar brings
+    /// everybody's calls, so it is only held to the limits for all.
+    pub calls_each: u64 = 64
+    pub ringing_each: u64 = 64
+    /// New calls, answered with 503 beyond it.
+    pub invites_each: Option<SipRate> = .None
+    pub invites_all: Option<SipRate> = .None
+    /// Requests outside any call. Beyond it there is no answer.
+    pub requests_each: Option<SipRate> = .None
+    /// Calls that we make.
+    pub dials: Option<SipRate> = .None
+}
+
+pub fn sip_door_limits() -> SipLimits {
+    SipLimits {
+        calls_each: 4, ringing_each: 3, invites_each: .Some(SipRate { burst: 10, every_ms: 3_000 }), invites_all: .Some(SipRate { burst: 30, every_ms: 1_000 }),
+        requests_each: .Some(SipRate { burst: 60, every_ms: 20 }), dials: .Some(SipRate { burst: 6, every_ms: 10_000 }),
+    }
+}
+
+/// Addresses remembered for one rate. Of more than these the one that was quiet the longest is forgotten.
+priv const MAX_METERS: u64 = 256
+
+@derive(Copy)
+priv struct SipMeter {
+    who: std.sys.SocketAddr
+    /// Milliseconds that count towards the next ones.
+    credit: u64
+    at_ms: u64
+}
+
+pub struct SipMeters { priv rows: Vec<SipMeter> }
+
+pub fn SipMeters.new() -> SipMeters { SipMeters { rows: [] } }
+pub fn SipMeters.len(m: SipMeters) -> u64 { m.rows.len() }
+
+/// One computer has a whole /64 of IPv6 addresses, so that counts as one.
+pub fn sip_door_of(a: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    match a {
+        .V4 { ip, port } => std.sys.SocketAddr.v4(ip, 1),
+        .V6 { ip, port, scope_id } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: ip.hi, lo: 0 }, 1),
+    }
+}
+
+/// Whether `who` may do it once more now.
+pub fn SipMeters.take(mut m: SipMeters, who: std.sys.SocketAddr, rate: Option<SipRate>, now_ms: u64) -> bool {
+    let .Some(r) = rate else { return true }
+    let door = sip_door_of(who)
+    let most = r.burst * r.every_ms
+    let oldest: u64 = 0
+    for i in 0..m.rows.len() {
+        if m.rows[i].who == door {
+            let credit = std.num.min(most, m.rows[i].credit + now_ms.saturating_sub(m.rows[i].at_ms))
+            m.rows[i].at_ms = now_ms
+            let good = credit >= r.every_ms
+            m.rows[i].credit = if good { credit - r.every_ms } else { credit }
+            return good
+        }
+        if m.rows[i].at_ms < m.rows[oldest].at_ms { oldest = i }
+    }
+    let row = SipMeter { who: door, credit: most.saturating_sub(r.every_ms), at_ms: now_ms }
+    if m.rows.len() < MAX_METERS { m.rows.push(row) } else { m.rows[oldest] = row }
+    true
+}
+
+/// Whether `number` is one of `list`: the whole number, or its beginning before a `*`.
+pub fn sip_listed(list: [str], number: str) -> bool {
+    for one in list {
+        if one == number || (one.ends_with("*") && number.starts_with(one[..one.len() - 1].clone())) { return true }
+    }
+    false
+}
+
+/// An address that means something only inside somebody's own network (RFC 1918, 6598, 3927, 4193, 4291).
+pub fn sip_inner(a: std.sys.SocketAddr) -> bool {
+    match a {
+        .V4 { ip, port } => {
+            let b = ip.addr.to_u64()
+            b >> 24 == 10 || b >> 20 == 0xac1 || b >> 16 == 0xc0a8 || b >> 22 == 0x191 || b >> 16 == 0xa9fe
+        }
+        .V6 { ip, port, scope_id } => ip.hi >> 57 == 0x7e || ip.hi >> 54 == 0x3fa,
+    }
+}

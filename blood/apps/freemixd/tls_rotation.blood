@@ -44,6 +44,9 @@ priv shareable service TlsRotation {
     fn ask(task: RotationTask)
     fn take() -> Option<RotationAnswer>
     fn departed() -> bool
+    /// Whether phone calls want a copy of each replacement too, and the newest that they did not take yet.
+    fn follow_phones(on: bool)
+    fn take_phones() -> Option<PhoneIdentity>
     /// Refuses all further work and wipes an answer nobody took.
     fn close()
 
@@ -51,6 +54,8 @@ priv shareable service TlsRotation {
     /// Waits. None once closed.
     fn next() -> Option<RotationTask>
     fn closing() -> bool
+    fn phones() -> bool
+    fn give_phones(move identity: PhoneIdentity)
     fn answer(move result: RotationAnswer)
     fn leave()
 }
@@ -60,6 +65,8 @@ priv struct RotationState {
     answer: Option<RotationAnswer> = .None
     closed: bool = false
     left: bool = false
+    phones: bool = false
+    phone: Option<PhoneIdentity> = .None
 }
 
 priv fn drop_outcome(move outcome: RotationOutcome) {
@@ -71,6 +78,19 @@ priv fn drop_outcome(move outcome: RotationOutcome) {
             server.close()
         }
     }
+}
+
+priv fn drop_phone_identity(move identity: Option<PhoneIdentity>) {
+    if move identity is .Some(given) {
+        let PhoneIdentity { server, .. } = move given
+        drop_phone_server(move server)
+    }
+}
+
+/// Answers what is not wanted, as `keep_answer`.
+priv fn keep_phones(mut s: RotationState, move identity: PhoneIdentity) -> Option<PhoneIdentity> {
+    if s.closed || !s.phones { return .Some(move identity) }
+    std.mem.replace<Option<PhoneIdentity>>(mut s.phone, .Some(move identity))
 }
 
 priv fn drop_answer(move answer: Option<RotationAnswer>) {
@@ -92,8 +112,9 @@ priv fn keep_answer(mut s: RotationState, move result: RotationAnswer) -> Option
 priv fn rotation_state() -> std.sync.Mutex<RotationState> { std.sync.Mutex.new<RotationState>(RotationState {}) }
 
 priv fn release_rotation(move state: std.sync.Mutex<RotationState>) {
-    let RotationState { answer, .. } = std.sync.Mutex.into_inner<RotationState>(move state)
+    let RotationState { answer, phone, .. } = std.sync.Mutex.into_inner<RotationState>(move state)
     drop_answer(move answer)
+    drop_phone_identity(move phone)
 }
 
 priv layer RotationQueue: TlsRotation {
@@ -110,6 +131,15 @@ priv layer RotationQueue: TlsRotation {
         state.with { mut s => std.mem.replace<Option<RotationAnswer>>(mut s.answer, .None) }
     }
     fn departed() -> bool { state.with { mut s => s.left } }
+    fn follow_phones(on: bool) { state.with { mut s => { s.phones = on } } }
+    fn take_phones() -> Option<PhoneIdentity> {
+        state.with { mut s => std.mem.replace<Option<PhoneIdentity>>(mut s.phone, .None) }
+    }
+    fn phones() -> bool { state.with { mut s => s.phones } }
+    fn give_phones(move identity: PhoneIdentity) {
+        let unwanted = state.with(|mut s: RotationState| -> Option<PhoneIdentity> { keep_phones(mut s, move identity) })
+        drop_phone_identity(move unwanted)
+    }
     fn close() {
         let unread = state.with { mut s =>
             s.closed = true
@@ -143,6 +173,16 @@ priv fn read_replacement(task: RotationTask) -> Option<ReadyIdentity>
     if pem == task.served || TlsRotation.closing() { return .None }
     let facts = check_replacement(pem.view_of(), task.hosts, task.ca, std.sys.Clock.wall())?
     let server = read_identity(pem.view_of(), task.key_path, task.hosts)?
+    if TlsRotation.phones() {
+        match (try read_identity(pem.view_of(), task.key_path, task.hosts)) {
+            .Ok(copy) => TlsRotation.give_phones(PhoneIdentity { server: .Some(move copy), until_ms: .Some(facts.until_ms) }),
+            // The key file changed since. The next look finds it.
+            .Err(why) => {
+                server.close()
+                fail why.clone()
+            }
+        }
+    }
     .Some(ReadyIdentity { server: move server, chain: move pem, facts: move facts })
 }
 

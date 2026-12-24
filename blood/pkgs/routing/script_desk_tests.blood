@@ -27,7 +27,7 @@ priv fn sb_set(order: Result<ScriptBoardOrder, str>) -> (str, str) {
 
 test "script desk: the grammar covers every action, and errors repeat nothing" {
     let good: Vec<(str, ScriptBoardAction)> = [
-        ("scripts", .List), ("script help", .Help), ("script show 4", .Show { script: 4 }), ("script remove 4", .Remove { script: 4 }),
+        ("scripts", .List), ("script help", .Help), ("script try 4", .Try { script: 4, seconds: .None }), ("script try 4 seconds:600", .Try { script: 4, seconds: .Some(600) }), ("script show 4", .Show { script: 4 }), ("script remove 4", .Remove { script: 4 }),
         ("script run 4", .Run { script: 4 }), ("script stop 4", .Stop { script: 4 }), ("script stop all", .StopAll),
         ("script create 4 Intro file:/a/b", .Create { script: 4, name: "Intro", source: .File("/a/b") }),
         ("script edit 4 name:Intro", .Edit { script: 4, name: .Some("Intro"), source: .None }),
@@ -39,7 +39,7 @@ test "script desk: the grammar covers every action, and errors repeat nothing" {
     for bad in ["script", "script show", "script show 0", "script show SECRET", "scripts SECRET", "script SECRET 4", "script edit 4",
         "script edit 4 SECRET", "script edit 4 text:SECRET text:b", "script edit 4 name:", "script create 4 SECRET", "script create 4 a SECRET",
         "script create 4 a file:", "script resume 4", "script resume 4 SECRET", "script resume 4 ticket:", "script stop 4 SECRET",
-        "script discard 0 ticket:SECRET", "script run all"] {
+        "script discard 0 ticket:SECRET", "script run all", "script try 4 SECRET", "script try 4 seconds:0", "script try 4 seconds:601", "script try all"] {
         let .Err(e) = (try parse_script_board(std.text.split_whitespace(bad))) else { assert false; return }
         assert !e.message.contains("SECRET")
     }

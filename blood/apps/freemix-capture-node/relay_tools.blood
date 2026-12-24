@@ -209,8 +209,15 @@ priv fn host_screen_rows(rows: Vec<freemix.capture_node.RelayScreenRow>) -> str 
 }
 
 priv fn relay_sources(camera: Option<str>, screen: Option<str>, request: bool) -> u8
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, freemix.process.Processes, ScreenAccess, Desktop } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, freemix.process.Processes, ScreenAccess, Desktop, freemix.devices.ProducerAudio } {
     let code: u8 = 0
+    // For --speaker, on macOS only. Reading the list opens no device.
+    if (try freemix.devices.ProducerAudio.devices()) is .Ok(found) {
+        let text = ""
+        for d in found { if d.monitor { text.push("speaker\t${d.key}\t${d.name}\n") } }
+        let bytes = std.bytes.of_str(text)
+        if !text.is_empty() && (try std.sys.Stdio.write_out(bytes.view_of())).is_err() { return 1 }
+    }
     if Desktop.on() {
         let .Some(rows) = Desktop.list() else {
             std.sys.Stdio.eprintln("error: this desktop cannot be captured; it needs a local X11 session (DISPLAY)")

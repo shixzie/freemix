@@ -3,13 +3,13 @@
 `freemix-cli agent call designs.create` makes it, as the web title editor's users have it made; its
 text is then read and changed, and its design renamed, after each restart. No media, no browser.
 """
-import json, re, signal, sys, time, urllib.parse
+import html, json, os, re, signal, sys, time, urllib.parse
 from web_daemon import Daemon
 from web_cdp import Failed
 
 
 def check(what, good, more=""):
-    print(("ok   " if good else "FAIL ") + what + ("" if good else "  " + str(more)[:600]), flush=True)
+    print(("ok   " if good else "FAIL ") + what + ("" if good else "  " + str(more)[:2500]), flush=True)
     if not good:
         raise Failed(what)
 
@@ -41,8 +41,8 @@ def edit(d, text):
     check("its text is changed to %r" % text, text_of(d)[1] == text, text_of(d)[0])
 
 
-def page(d):
-    """The title editor as a signed-in browser gets it."""
+def page(d, *paths):
+    """The title editor as a signed-in browser gets it, or the pages at `paths`."""
     jar = {}
 
     def fetch(method, path, form=None):
@@ -60,7 +60,41 @@ def page(d):
     csrf = re.search(r"name='csrf' value='([0-9a-f]+)'", fetch("GET", "/pair")[1]).group(1)
     code, _ = fetch("POST", "/login", {"csrf": csrf, "page": "/status", "token": d.keys["operator"]})
     check("the browser signs in", code in (302, 303), code)
-    return fetch("GET", "/titles?input=%d&lang=en" % d.title)
+    return [fetch("GET", path) for path in paths] if paths else fetch("GET", "/titles?input=%d&lang=en" % d.title)
+
+
+def filed():
+    """A title from a template file, with a daemon that reads no media files."""
+    class Filed(Daemon):
+        def start(self):
+            if not os.path.exists(self.bundle):
+                self.cli("new", self.bundle)
+                path = self.bundle + "/project.json"
+                with open(path) as f:
+                    whole = json.load(f)
+                row = next(r for r in whole["project"]["inputs"] if r["id"]["value"] == 3)
+                row.update(kind={"Title": {"title": {"template_uri": "asset://titles/lower.fmtitle", "field_revision": 0, "fields": []}}}, name="Lower third")
+                with open(path, "w") as f:
+                    json.dump(whole, f)
+            super().start()
+
+        def make_title(self):
+            pass
+    d = Filed("filed", media=("--sim", "--locale-dir", "locale"))
+    try:
+        # The daemon looks at its inputs in its first tick, and the web page answers before that.
+        began = time.monotonic()
+        while "--native-media" not in page(d, "/inputs?lang=en")[0][1] and time.monotonic() < began + 3:
+            time.sleep(0.2)
+        print("info the reason was on the page %.2f s after the start" % (time.monotonic() - began), flush=True)
+        for (code, body), (lang, said) in zip(page(d, *("/inputs?lang=" + l for l in ("en", "es", "ar"))), (
+                ("en", "This title's file is read only when the server runs with --native-media."),
+                ("es", "El archivo de este r\u00f3tulo solo se lee cuando el servidor funciona con --native-media."),
+                ("ar", "\u0644\u0627 \u064a\u064f\u0642\u0631\u0623 \u0645\u0644\u0641 \u0647\u0630\u0627 \u0627\u0644\u0639\u0646\u0648\u0627\u0646"))):
+            text = html.unescape(re.sub(r"(?s)<(script|style).*?</\1>|<[^>]+>|\s+", " ", body))
+            check("the inputs page says in %s why the title is empty, once" % lang, code == 200 and text.count(said) == 1, (code, text.partition("Lower third")[2][:400]))
+    finally:
+        d.child.kill()
 
 
 def main():
@@ -87,6 +121,7 @@ def main():
 
 
 try:
+    filed()
     main()
 except Failed as why:
     print("FAIL title_restart: %s" % str(why)[:900])

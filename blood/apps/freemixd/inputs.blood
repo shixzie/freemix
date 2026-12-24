@@ -18,11 +18,16 @@ pub struct FeedStatus {
     pub capture: Option<CaptureReport> = .None
     pub settings: Option<freemix.model.MediaPlaybackSettings> = .None
     pub buffered: u64 = 0
+    pub picture_bytes: u64 = 0
     pub dropped: u64 = 0
     pub underruns: u64 = 0
     pub reconnects: u64 = 0
     /// Channels in the last sound block; 2 unless a channel map widened it.
     pub sound_channels: u64 = 0
+    /// Sample frames between a sound device and this process, where that is measured.
+    @std.Json(omit_empty: true) pub device_latency_frames: Option<u64> = .None
+    /// realtime, realtime_kit, high or normal: how the thread that serves the device runs.
+    @std.Json(omit_empty: true) pub priority: Option<str> = .None
     /// Why a channel map cannot be heard. The pictures are unaffected.
     pub sound_fault: Option<str> = .None
     /// `tls_unchecked`: part of this stream comes over TLS connections whose certificates nobody checks.

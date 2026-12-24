@@ -63,7 +63,7 @@ priv fn feed_sign(source: str, stamp: u64, body: str) -> str {
 
 priv fn feed_turn_at(mut desk: FeedDesk, launch: FeedLaunch, now_ms: u64) needs { DataFeeds } {
     DataFeeds.tick(now_ms)
-    if DataFeeds.next() is .Some(work) { feed_turn(mut desk, launch, move work) }
+    if DataFeeds.next() is .Some(work) { provide { freemix.data.ProviderTrial.Off } { feed_turn(mut desk, launch, move work) } }
 }
 
 test "data feeds: the launch file is refused inside projects and when others can edit it" {
@@ -452,8 +452,8 @@ test "data feeds: closing ends both workers" {
     provide { std.tasks.PoolTasks, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), DataFeeds.Live(launch), FeedSecrets(launch), freemix.data.ProviderStreams.Live } {
         provide { freemix.data.ProviderIo.Live } {
             let (desk_done, reader_done) = scope {
-                let desk = fork { feed_desk_turns(launch) }
-                let reader = fork { feed_read_jobs() }
+                let desk = fork { provide { freemix.data.ProviderTrial.Off } { feed_desk_turns(launch) } }
+                let reader = fork { provide { freemix.data.ProviderTrial.Off } { feed_read_jobs() } }
                 DataFeeds.bind(feed_targets(DataFeeds.wanted(), feed_show(4, 9)))
                 DataFeeds.tick(0)
                 DataFeeds.close()

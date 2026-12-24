@@ -24,22 +24,27 @@ pub fn OmtApproval.elsewhere(a: OmtApproval, listed: Vec<OmtAddress>) -> bool {
         (a.port != .Some(row.port) || !omt_listed_at(row, a.ip)) })
 }
 
+/// Whether the directory gives a pinned address and port to another name.
+/// Anybody can list anything, so that is worth a word and changes nothing.
+pub fn OmtApproval.claimed(a: OmtApproval, listed: Vec<OmtAddress>) -> bool {
+    a.pinned() && (listed.any { row => a.name != .Some(row.name.clone()) && !row.removed && a.port == .Some(row.port) && omt_listed_at(row, a.ip) })
+}
+
+/// Whether the directory lists a pin exactly.
+pub fn OmtApproval.is_listed(a: OmtApproval, listed: Vec<OmtAddress>) -> bool {
+    a.pinned() && (listed.any { row => a.name == .Some(row.name.clone()) && !row.removed && a.port == .Some(row.port) && omt_listed_at(row, a.ip) })
+}
+
 /// libomtnet lists an IPv4 address in its IPv6 form, ::ffff:10.0.0.4.
 priv fn omt_plain_ip(ip: std.sys.IpAddr) -> std.sys.IpAddr {
     if ip is .V6(six) && six.hi == 0 && six.lo >> 32 == 0xffff { return .V4(std.sys.Ipv4Addr { addr: (six.lo & 0xffff_ffff).to_u32() }) }
     ip
 }
 
-/// The approved endpoint, if it is known. A listing under the approved name at
+/// The approved endpoint, if it is known. A pin needs no listing. A listing under the approved name at
 /// any other address does not count.
 pub fn OmtApproval.resolve(a: OmtApproval, listed: Vec<OmtAddress>) -> Option<std.sys.SocketAddr> {
-    if a.pinned() {
-        // Whoever took the port over after the sender left has another name.
-        for row in listed {
-            if a.name == .Some(row.name.clone()) && !row.removed && a.port == .Some(row.port) && omt_listed_at(row, a.ip) { return .Some(std.sys.SocketAddr.from_ip(a.ip, row.port)) }
-        }
-        return .None
-    }
+    // A pin is its own address, whatever the directory says.
     if a.port is .Some(port) { return if port == 0 { .None } else { .Some(std.sys.SocketAddr.from_ip(a.ip, port)) } }
     let .Some(name) = a.name else { return .None }
     for row in listed {
@@ -87,7 +92,15 @@ pub struct OmtIntakeStatus {
     pub last_media_ms: Option<u64>
     /// Another sender announces the pinned name. It is not followed.
     pub elsewhere: bool = false
+    /// The directory answers and does not list the pin. That says nothing of
+    /// the sender: anybody may delist it, and a new server knows nobody yet.
+    pub delisted: bool = false
+    /// The directory gives the pinned address and port to another name too.
+    pub claimed: bool = false
 }
+
+/// How long a new directory connection may take to give its whole list.
+priv const OMT_SETTLE_MS: u64 = 3_000
 
 /// The largest sound block kept, over all its channels. A real one is far smaller.
 priv const OMT_INTAKE_SAMPLES: u64 = 262_144
@@ -128,9 +141,17 @@ pub fn OmtIntake.new(approval: OmtApproval, config: OmtIntakeConfig) -> OmtIntak
 }
 
 /// Looks the approved name up again. A live connection is left alone.
-pub fn OmtIntake.locate(mut r: OmtIntake, listed: Vec<OmtAddress>) {
+/// `settled` is whether the directory has had the time to tell all it knows.
+/// A pin does not wait for that.
+pub fn OmtIntake.locate(mut r: OmtIntake, listed: Vec<OmtAddress>, settled: bool) {
+    let named = r.approval.is_listed(listed)
+    let claimed = r.approval.claimed(listed)
+    let elsewhere = r.approval.elsewhere(listed)
+    // A list that is only beginning to come takes nothing back.
+    if named || settled { r.counts.delisted = !named && r.approval.pinned() }
+    if claimed || settled { r.counts.claimed = claimed }
+    if elsewhere || settled { r.counts.elsewhere = elsewhere }
     if r.wire.phase == .Waiting { r.wire.address = r.approval.resolve(listed) }
-    r.counts.elsewhere = r.approval.elsewhere(listed)
 }
 
 priv fn omt_intake_greet(mut r: OmtIntake, now_ms: u64) {
@@ -350,6 +371,10 @@ pub fn OmtDirectory.ask_again(mut d: OmtDirectory, now_ms: u64) needs { OmtLink 
 }
 
 pub fn OmtDirectory.sources(d: OmtDirectory) -> Vec<OmtAddress> { d.listed.clone() }
+/// Whether what it lists is all there is, as far as the server knows.
+pub fn OmtDirectory.settled(d: OmtDirectory, now_ms: u64) -> bool {
+    d.wire.phase == .Connected && now_ms.saturating_sub(d.opened_ms) >= OMT_SETTLE_MS
+}
 pub fn OmtDirectory.phase(d: OmtDirectory) -> OmtPeerPhase { d.wire.phase }
 
 pub fn OmtDirectory.close(mut d: OmtDirectory) needs { OmtLink } {

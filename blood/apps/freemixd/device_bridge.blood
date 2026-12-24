@@ -32,7 +32,8 @@ priv enum LaneFault {
     Bridge(freemix.io.BridgeFault)
 }
 
-priv struct LanePicture { frame: u64, data: Vec<u8> }
+/// `ready`: the adapter has converted it, as the bridge agreed.
+priv struct LanePicture { frame: u64, data: Vec<u8>, ready: bool = false }
 
 priv struct BridgeLane {
     output: bool
@@ -204,7 +205,7 @@ priv fn lane_start(mut l: BridgeLane, session: u64, now: u64) needs { std.sys.Fs
     l.heard_ms = now
 }
 
-priv fn lane_capture(mut l: BridgeLane, move m: freemix.io.BridgeMedia) fails { LaneFault } {
+priv fn lane_capture(mut l: BridgeLane, move m: freemix.io.BridgeMedia, ready: bool) fails { LaneFault } {
     let (first, count) = freemix.io.bridge_samples(l.config.mode.rate, m.frame) catch { f => fail LaneFault.Bridge(f) }
     let channels = l.config.channels
     if channels > 0 {
@@ -221,7 +222,7 @@ priv fn lane_capture(mut l: BridgeLane, move m: freemix.io.BridgeMedia) fails { 
         let _ = l.pictures.try_remove(0)
         l.skipped += 1
     }
-    l.pictures.push(LanePicture { frame: m.frame, data: move m.picture })
+    l.pictures.push(LanePicture { frame: m.frame, data: move m.picture, ready })
 }
 
 /// One read, then one write. True if anything moved.
@@ -238,9 +239,10 @@ priv fn lane_step(mut l: BridgeLane, mut host: freemix.io.BridgeHost, child: u64
             moved = true
             l.heard_ms = now
             let record = host.reader.advance(bytes) catch { f => fail LaneFault.Bridge(f) }
-            if record is .Some(r) {
+            // Whole pictures pass here on the show thread: they are moved and never copied.
+            match record { .None => (), .Some(r) => {
                 let before = host.status.completed
-                let event = host.receive(r.clone()) catch { f => fail LaneFault.Bridge(f) }
+                let event = host.receive(move r) catch { f => fail LaneFault.Bridge(f) }
                 match event {
                     .Opened => if l.stage == .Starting {
                         l.stage = .Running
@@ -248,7 +250,7 @@ priv fn lane_step(mut l: BridgeLane, mut host: freemix.io.BridgeHost, child: u64
                         l.opened_ms = now
                         l.progress_ms = now
                     },
-                    .Media(m) => if l.stage == .Running { lane_capture(mut l, m.clone())? },
+                    .Media(m) => if l.stage == .Running { lane_capture(mut l, move m, host.config.ready)? },
                     .Status => {
                         if host.status.completed != before { l.progress_ms = now }
                         // Nothing from before the loss may be played after it.
@@ -256,7 +258,7 @@ priv fn lane_step(mut l: BridgeLane, mut host: freemix.io.BridgeHost, child: u64
                     },
                     .Stopped | .Progress => (),
                 }
-            }
+            } }
         },
     }
     if host.phase == .Ended || host.outbox.is_empty() { return moved }
@@ -471,16 +473,12 @@ priv fn lane_picture(c: freemix.io.BridgeConfig, format: freemix.types.VideoForm
     f.rate = c.mode.rate
     let data: Vec<u8> = []
     std.mem.swap(mut data, mut p.data)
-    if c.pixel == .Nv12 {
+    if p.ready { } else if c.pixel == .Nv12 {
         let .Ok(rgba) = (try freemix.video.nv12_to_rgba8(
             data, c.mode.width.to_u32(), c.mode.height.to_u32(), freemix.types.BT709_LIMITED)) else { return .None }
         data = move rgba
     } else {
-        if c.pixel == .Bgra8 { freemix.video.swap_rb_inplace(mut data) }
-        if c.alpha == .Opaque {
-            let i = 3u64
-            while i < data.len() { data[i] = 255; i += 4 }
-        }
+        freemix.video.camera_pixels_inplace(mut data, c.pixel == .Bgra8, c.alpha == .Opaque)
     }
     .Some(freemix.types.RawVideo {
         data: move data, format: f, pts_ns: c.mode.rate.pts_ns(p.frame), duration_ns: c.mode.rate.frame_ns(),

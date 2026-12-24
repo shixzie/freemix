@@ -58,7 +58,10 @@ test "adapter: a capture runs from the greeting to the stop, and a full pipe cos
     assert a.capture(freemix.io.bridge_sim_frame(act_config(), 10)?)?
     assert !a.capture(freemix.io.bridge_sim_frame(act_config(), 11)?)?
     let got = act_up(mut h, mut a)?
-    assert got.len() == 1 && got[0] == freemix.io.bridge_sim_frame(act_config(), 10)?
+    // The daemon asked for it ready to show, so it came as opaque RGBA8, with its own sound.
+    let sent = freemix.io.bridge_sim_frame(act_config(), 10)?
+    let shown = adapter_ready(act_config(), sent.picture.clone())?
+    assert h.config.ready && got.len() == 1 && got[0].frame == 10 && got[0].sound == sent.sound && got[0].picture == shown
     a.report(1)?
     let _ = act_up(mut h, mut a)?
     assert h.status.signal && h.status.presented == 1 && h.status.dropped == 1
@@ -110,4 +113,20 @@ test "hostile: bytes that are no bridge end an adapter before it touches a devic
         for i in 0..32 { a.peer.reader.buffer[i] = first[i] }
         assert (try a.filled(32, 0)) is .Err(.Protocol) && a.config.is_none()
     }
+}
+
+test "adapter: a device's picture becomes the show's opaque RGBA8 in every format" {
+    let c = act_config()
+    let bgra: Vec<u8> = []
+    for i in 0..8u64 { bgra.push_bytes([1u8, 2, i.to_u8(), 0]) }
+    c.pixel = .Bgra8
+    let got = adapter_ready(c, bgra.clone())?
+    assert got.len() == 32 && got[4..8].to_vec() == [1u8, 2, 1, 255].to_vec()
+    c.pixel = .Rgba8
+    assert adapter_ready(c, bgra.clone())?[4..8].to_vec() == [1u8, 2, 1, 255].to_vec()
+    c.pixel = .Nv12
+    let grey: Vec<u8> = [235u8, 235, 235, 235, 16, 16, 16, 16, 128, 128, 128, 128]
+    let shown = adapter_ready(c, grey.clone())?
+    assert shown[0..4].to_vec() == [255u8, 255, 255, 255].to_vec() && shown[28..32].to_vec() == [0u8, 0, 0, 255].to_vec()
+    assert (try adapter_ready(c, bgra.clone())).is_err()
 }

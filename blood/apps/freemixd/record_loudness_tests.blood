@@ -31,3 +31,99 @@ test "loudness: a recorder reports its own take, and the next take begins anew" 
     rlt_play(mut d, 10, 0.0223872114)
     assert d.status.loudness is .Some(next) && next.integrated_lufs is .Some(quiet) && quiet > -33.1 && quiet < -32.9
 }
+
+/// What FFmpeg's `ebur128` says after one step of 100 ms.
+priv struct RltJudged { momentary: f64 = -120.0, short_term: f64 = -120.0, integrated: f64 = -120.0, range: f64 = 0.0, peak: f64 = 0.0 }
+
+priv fn rlt_judged(text: str) -> Vec<RltJudged> {
+    let out: Vec<RltJudged> = []
+    for line in text.lines() {
+        if line.starts_with("frame:") { out.push(RltJudged {}) }
+        if out.is_empty() || !line.starts_with("lavfi.r128.") { continue }
+        let at = line.find("=") catch { _ => continue }
+        let read: Option<f64> = try std.num.parse_f64(line[at + 1..])
+        let value = read ?? -120.0
+        let last = out.len() - 1
+        match line[11..at] {
+            "M" => out[last].momentary = value
+            "S" => out[last].short_term = value
+            "I" => out[last].integrated = value
+            "LRA" => out[last].range = value
+            "true_peaks_ch0" | "true_peaks_ch1" => out[last].peak = std.num.max<f64>(out[last].peak, value)
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 60 s that go up and down as a programme does: a voice in syllables, music
+/// with other sound on each side, quiet room, silence, and tones whose peaks
+/// lie between the samples.
+priv fn rlt_programme() -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(60 * 96_000)
+    let seed: u64 = 11
+    let low: f64 = 0.0
+    for i in 0..60 * 48_000u64 {
+        let t = i.to_f64() / 48_000.0
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+        let noise = (seed >> 40).to_f64() / 8_388_608.0 - 1.0
+        low += (noise - low) * 0.05
+        let turn = 2.0 * std.f64.PI * t
+        let (l, r): (f64, f64) = match i / 480_000 {
+            0 => {
+                let word = std.f64.abs(std.f64.sin(turn * 1.7)) * 0.2
+                let v = word * (std.f64.sin(turn * 140.0) + 0.5 * std.f64.sin(turn * 700.0) + 0.3 * std.f64.sin(turn * 2_900.0))
+                (v, v)
+            }
+            1 => (0.35 * std.f64.sin(turn * 220.0) + 0.1 * noise, 0.25 * std.f64.sin(turn * 330.0) + 0.4 * low)
+            2 => (0.004 * noise, 0.004 * low)
+            3 => (0.0, 0.0)
+            4 => {
+                let v = 0.6 * std.f64.sin(turn * 12_000.0 + std.f64.PI / 4.0)
+                (v, -0.5 * v)
+            }
+            _ => (0.05 * std.f64.sin(turn * 90.0) + 0.5 * low, 0.05 * std.f64.sin(turn * 5_000.0))
+        }
+        out.push(l.to_f32())
+        out.push(r.to_f32())
+    }
+    move out
+}
+
+test "loudness: every momentary, short-term, integrated and range value is that of FFmpeg's ebur128, and the true peak too" {
+    provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
+        let dir = std.test.TempDir.with_prefix("fmloud")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.test.TempDir.path(dir), "programme.f32")
+        let samples = rlt_programme()
+        let bytes: Vec<u8> = Vec.with_capacity(samples.len() * 4)
+        for v in samples { bytes.push_u32_le(v.to_bits()) }
+        std.sys.Fs.write(path, bytes)?
+        let ran = try av_tool("ffmpeg", ["-nostdin", "-v", "error", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", path.clone(), "-af", "ebur128=metadata=1:peak=true,ametadata=print:file=-", "-f", "null", "/dev/null"].to_vec(), 4_194_304)
+        let .Ok(said) = ran else { assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None; return }
+        let judged = rlt_judged(std.text.from_utf8(said.stdout)?)
+        assert judged.len() >= 599
+        let meter = freemix.audio.LoudnessMeter.new(48_000, .Stereo, 2)?
+        let (most_m, most_s, most_i, apart, looks) = (0.0f64, 0.0f64, 0.0f64, 0u64, 0u64)
+        for k in 0..judged.len() {
+            if (k + 1) * 9_600 > samples.len() { break }
+            meter.push_interleaved(samples[k * 9_600..(k + 1) * 9_600], 2, 48_000)?
+            let ours = meter.reading()
+            let theirs = judged[k]
+            // Below -70 LUFS either only says that it is silent.
+            if k >= 3 && theirs.momentary > -69.0 { most_m = std.num.max<f64>(most_m, std.f64.abs((ours.momentary_lufs ?? 0.0) - theirs.momentary)) }
+            if k >= 29 && theirs.short_term > -69.0 { most_s = std.num.max<f64>(most_s, std.f64.abs((ours.short_term_lufs ?? 0.0) - theirs.short_term)) }
+            if k >= 3 { most_i = std.num.max<f64>(most_i, std.f64.abs((ours.integrated_lufs ?? 0.0) - theirs.integrated)) }
+            // The range is the distance of two ranks, and FFmpeg rounds a rank by one more than EBU 3342 does.
+            // For a moment that is another passage.
+            if k >= 60 && std.f64.abs((ours.lra_lu ?? 0.0) - theirs.range) > 0.1 { apart += 1 }
+            looks += 1
+        }
+        let end = meter.reading()
+        let last = judged[judged.len() - 1]
+        let peak = 20.0 * std.f64.log10(last.peak)
+        let _ = try std.os.print("ebur128: ${looks} looks, M ${most_m} S ${most_s} I ${most_i} LRA apart ${apart}, end ${end.integrated_lufs} ${last.integrated} range ${end.lra_lu} ${last.range} peak ${end.max_true_peak_dbtp} ${peak}\n")
+        assert looks >= 599 && most_m < 0.01 && most_s < 0.01 && most_i < 0.02 && apart <= 20 && std.f64.abs((end.lra_lu ?? 0.0) - last.range) < 0.06
+        assert std.f64.abs((end.max_true_peak_dbtp ?? 0.0) - peak) < 0.3 && (end.max_true_peak_dbtp ?? 0.0) > (end.max_sample_peak_dbfs ?? 0.0) + 2.0
+    } }
+}

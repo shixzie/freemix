@@ -21,6 +21,10 @@ priv struct ListedSegment {
     cut: bool = false
     /// The date of its first picture, or empty.
     at: str = ""
+    /// Of a low-latency stream: how long each part is, whose first file it needs, and that it may begin without a key frame.
+    parts: Vec<u64> = []
+    map: Option<u64> = .None
+    loose: bool = false
 }
 
 @derive(Eq, Show)
@@ -30,7 +34,12 @@ priv struct ListedStream {
     cuts: u64 = 0
     event: bool = false
     segments: Vec<ListedSegment> = []
+    /// The longest part of a low-latency stream, or 0, and the segment that is being made.
+    part_us: u64 = 0
+    open: Option<ListedSegment> = .None
 }
+
+priv fn list_leaf(s: ListedStream, number: u64) -> str { segment_leaf(number, s.part_us > 0) }
 
 /// `2.002000,` in microseconds.
 priv fn listed_us(text: str) -> Option<u64> {
@@ -53,6 +62,8 @@ priv fn parse_listed(text: str) -> Option<ListedStream> {
     let us: Option<u64> = .None
     let cut = false
     let at = ""
+    let map: Option<u64> = .None
+    let parts: Vec<u64> = []
     for raw in std.text.split(text, "\n") {
         let line = std.text.trim(raw)
         if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") { first = try std.num.parse_u64(line[22..]) }
@@ -62,32 +73,63 @@ priv fn parse_listed(text: str) -> Option<ListedStream> {
         else if line.starts_with("#EXT-X-PROGRAM-DATE-TIME:") { at = line[25..].clone() }
         else if line.starts_with("#EXT-X-STREAM-INF") { return .None }
         else if line == "#EXT-X-DISCONTINUITY" { cut = true }
+        else if line.starts_with("#EXT-X-PART-INF:PART-TARGET=") { out.part_us = listed_us(line[28..]) ?? return .None }
+        else if line.starts_with("#EXT-X-MAP:URI=\"") && line.ends_with("\"") { map = .Some(init_number(line[16..line.len() - 1]) ?? return .None) }
+        else if line.starts_with("#EXT-X-PART:DURATION=") { parts.push(listed_us(line[21..]) ?? return .None) }
         else if line.starts_with("#EXTINF:") { us = listed_us(line[8..]) }
         else if !line.is_empty() && !line.starts_with("#") {
             let number = segment_number(line) ?? return .None
-            if !line.ends_with(".ts") || number != (first ?? return .None) + out.segments.len() { return .None }
-            out.segments.push(ListedSegment { number, us: us ?? return .None, cut, at: at.clone() })
+            if !line.ends_with(if out.part_us > 0 { ".m4s" } else { ".ts" }) || number != (first ?? return .None) + out.segments.len() { return .None }
+            out.segments.push(ListedSegment { number, us: us ?? return .None, cut, at: at.clone(), parts: std.mem.take(mut parts), map })
             us = .None
             cut = false
             at = ""
         }
     }
-    if out.segments.is_empty() { return .None }
+    if !parts.is_empty() {
+        let whole = 0u64
+        for p in parts { whole += p }
+        out.open = .Some(ListedSegment { number: (first ?? return .None) + out.segments.len(), us: whole, cut, at, parts: move parts, map })
+    }
+    if out.segments.is_empty() && out.open is .None { return .None }
     .Some(move out)
 }
 
+/// The lines before a segment's own, or before those of the parts of one that is being made.
+priv fn list_head(mut out: str, s: ListedSegment, mut map: Option<u64>, parts: bool) {
+    if s.cut { out.push("#EXT-X-DISCONTINUITY\n") }
+    if s.map is .Some(n) && s.map != map { out.push("#EXT-X-MAP:URI=\"${init_leaf(n)}\"\n") }
+    map = s.map
+    if !s.at.is_empty() { out.push("#EXT-X-PROGRAM-DATE-TIME:${s.at}\n") }
+    if !parts { return }
+    for i in 0..s.parts.len() {
+        let key = if i == 0 && !s.loose { ",INDEPENDENT=YES" } else { "" }
+        out.push("#EXT-X-PART:DURATION=${rung_time(s.parts[i])},URI=\"${part_leaf_of(s.number, i)}\"${key}\n")
+    }
+}
+
 priv fn listed_text(list: ListedStream, over: bool = false) -> str {
-    let first = if list.segments.is_empty() { 0 } else { list.segments[0].number }
+    let first = if !list.segments.is_empty() { list.segments[0].number } else if list.open is .Some(s) { s.number } else { 0 }
     let out = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:${list.target}\n#EXT-X-MEDIA-SEQUENCE:${first}\n"
     if list.cuts > 0 { out.push("#EXT-X-DISCONTINUITY-SEQUENCE:${list.cuts}\n") }
     if list.event { out.push("#EXT-X-PLAYLIST-TYPE:EVENT\n") }
-    out.push("#EXT-X-INDEPENDENT-SEGMENTS\n")
-    for s in list.segments {
-        if s.cut { out.push("#EXT-X-DISCONTINUITY\n") }
-        if !s.at.is_empty() { out.push("#EXT-X-PROGRAM-DATE-TIME:${s.at}\n") }
-        out.push("#EXTINF:${rung_time(s.us)},\n${segment_leaf(s.number)}\n")
+    if list.part_us > 0 {
+        // The listener adds that a request may wait for what is not there yet; a plain file server cannot do that.
+        out.push("#EXT-X-SERVER-CONTROL:HOLD-BACK=${rung_time(list.target * 3_000_000)},PART-HOLD-BACK=${rung_time(list.part_us * 3)}\n")
+        out.push("#EXT-X-PART-INF:PART-TARGET=${rung_time(list.part_us)}\n")
     }
-    if over { out.push("#EXT-X-ENDLIST\n") }
+    if !(list.segments.any { s => s.loose }) && !(list.open is .Some(s) && s.loose) { out.push("#EXT-X-INDEPENDENT-SEGMENTS\n") }
+    let map: Option<u64> = .None
+    for i in 0..list.segments.len() {
+        let s = list.segments[i]
+        list_head(mut out, s, mut map, !over && i + LOW_PART_SEGMENTS >= list.segments.len())
+        out.push("#EXTINF:${rung_time(s.us)},\n${list_leaf(list, s.number)}\n")
+    }
+    if over { out.push("#EXT-X-ENDLIST\n") } else if list.part_us > 0 {
+        let (number, part) = if list.open is .Some(s) { (s.number, s.parts.len()) } else { (first + list.segments.len(), 0u64) }
+        if list.open is .Some(s) { list_head(mut out, s, mut map, true) }
+        out.push("#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"${part_leaf_of(number, part)}\"\n")
+    }
     out
 }
 
@@ -134,6 +176,8 @@ priv struct Follow {
     at_us: u64 = 0
     looked: u64 = 0
     seen: Option<(std.time.Timestamp, u64)> = .None
+    /// Set for a low-latency stream, whose files are written here and not by FFmpeg.
+    low: Option<LowStream> = .None
 }
 
 priv fn follow_new(spec: SinkSpec) -> Option<Follow> needs { std.sys.Fs } {
@@ -144,20 +188,35 @@ priv fn follow_new(spec: SinkSpec) -> Option<Follow> needs { std.sys.Fs } {
         f.next = r.base + r.first_segment
         f.at_us = r.first_frame * spec.fps_den * 1_000_000 / spec.fps_num
     }
+    let low: Option<LowStream> = if spec.low_latency { .Some(low_new(spec, seconds)) } else { .None }
+    if low.is_some() { f.list.part_us = low_part_us(spec.fps_num, spec.fps_den) }
     if spec.resume is .Some(again) {
         f.next = again.next
         // Nobody knows how many breaks there were, but never more than segments.
         f.list.cuts = again.next
-        if again.joined && read_listed(dir) is .Some(old) {
+        if again.joined && read_listed(dir) is .Some(old) && (old.part_us > 0) == spec.low_latency {
             let target = std.num.max<u64>(old.target, f.list.target)
             f.kept_from = old.segments[0].number.saturating_sub(old.segments.len() + 1)
+            let part_us = std.num.max<u64>(old.part_us, f.list.part_us)
             f.list = move old
             f.list.target = target
+            f.list.part_us = part_us
             f.list.event = window == 0
             f.joining = true
+            if low.take() is .Some(l) {
+                low_resume(mut f, mut l)
+                f.low = .Some(move l)
+            }
             return .Some(move f)
         }
+        // The stream there is of the other kind, or damaged.
+        drop_unlisted(dir, [])
+        if low.take() is .Some(l) {
+            low_resume(mut f, mut l)
+            low = .Some(move l)
+        }
     }
+    f.low = move low
     f.kept_from = f.next
     .Some(move f)
 }
@@ -189,16 +248,34 @@ priv fn follow_add(mut f: Follow, noted: ListedStream) -> bool {
         f.next = s.number + 1
         any = true
     }
+    follow_trim(mut f)
+    any
+}
+
+priv fn follow_trim(mut f: Follow) {
     if f.window > 0 && f.list.segments.len() > f.window {
         let gone = f.list.segments.len() - f.window
         for i in 0..gone { if f.list.segments[i].cut { f.list.cuts += 1 } }
         f.list.segments = f.list.segments[gone..].to_vec()
     }
-    any
+}
+
+/// A viewer with the longest list that ever held a segment must still find it.
+priv fn follow_drop(mut f: Follow) needs { std.sys.Fs } {
+    if f.window == 0 || f.list.segments.is_empty() { return }
+    let from = f.list.segments[0].number.saturating_sub(f.window + 1)
+    while f.kept_from < from {
+        let _ = try std.sys.Fs.remove("${f.dir}/${list_leaf(f.list, f.kept_from)}")
+        f.kept_from += 1
+    }
 }
 
 /// Publishes new segments. Called often; it reads only what has changed. With `over` the stream has ended.
 priv fn follow_hls(mut f: Follow, now: u64, last: bool = false, over: bool = false) needs { std.sys.Fs } {
+    if f.low.is_some() {
+        if last { low_finish(mut f, over) }
+        return
+    }
     if !last && now - std.num.min<u64>(f.looked, now) < HLS_LOOK_NS { return }
     f.looked = now
     let notes = "${f.dir}/${HLS_NOTES}"
@@ -211,14 +288,7 @@ priv fn follow_hls(mut f: Follow, now: u64, last: bool = false, over: bool = fal
     }
     if (any || over) && !f.list.segments.is_empty() {
         let _ = try std.sys.Fs.write_atomic("${f.dir}/${HLS_LIST}", std.bytes.of_str(listed_text(f.list, over)))
-        // A viewer with the longest list that ever held a segment must still find it.
-        if f.window > 0 {
-            let from = f.list.segments[0].number.saturating_sub(f.window + 1)
-            while f.kept_from < from {
-                let _ = try std.sys.Fs.remove("${f.dir}/${segment_leaf(f.kept_from)}")
-                f.kept_from += 1
-            }
-        }
+        follow_drop(mut f)
     }
     if last { drop_notes(f.dir) }
 }
@@ -229,6 +299,9 @@ priv fn drop_notes(dir: str) needs { std.sys.Fs } {
 
 /// Puts what the last encoder noted after its show had died into the playlist.
 priv fn absorb_notes(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if begun_list(dir) is .Some(list) {
+        if low_mend(dir, mut list) { std.sys.Fs.write_atomic("${dir}/${HLS_LIST}", std.bytes.of_str(listed_text(list)))? }
+    }
     let noted = read_notes(dir) ?? { drop_notes(dir); return }
     let list = read_listed(dir)
     if list is .None {

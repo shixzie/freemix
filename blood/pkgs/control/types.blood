@@ -163,6 +163,8 @@ pub struct ControlCore {
     /// Compiled modules and the memory of their runs.
     priv script_modules: freemix.engine.ScriptModules = freemix.engine.ScriptModules {}
     priv script_files: ScriptFiles = ScriptFiles {}
+    /// Dry runs. They hold copies and never touch the show.
+    priv script_trials: ScriptTrials = ScriptTrials {}
     priv design_files: DesignFiles = DesignFiles {}
     priv script_log: ScriptLog = ScriptLog {}
     priv script_saves: ScriptSaves = ScriptSaves {}

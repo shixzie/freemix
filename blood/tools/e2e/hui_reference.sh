@@ -27,7 +27,10 @@ shown=$("$tool" host "$to")
 expect() { echo "$shown" | grep -qF "$1" || fail "expected '$1' in:
 $shown"; }
 expect "reply 90 00 7F"
-expect "strip 1 name [Ca12] fader 0 mute false select false rec true lights [*********  ]"
-expect "strip 2 name [In 2] fader 16383 mute true select true rec false lights [        *  ]"
+expect "strip 1 name [Ca12] fader 0 mute false select false rec true lights [*********  ] meter 9 9"
+expect "strip 2 name [In 2] fader 16383 mute true select true rec false lights [        *  ] meter 0 0"
+expect "time [21.43.05.17] timecode light true"
+expect "top [Ca12 In 2 "
+expect "zone 4 [-60  MUTE ]"
 expect "play false record true punch-in false"
 echo "PASS what the surface shows"

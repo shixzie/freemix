@@ -89,3 +89,36 @@ test "asset: property store/load/content digest holds for seeded random byte inp
         assert state != 0
     }
 }
+
+test "assets: a damaged file is repaired only with its own contents" {
+    provide { std.sys.MemFs } {
+        let root = "repair.freemix"
+        ensure_dir(root)?
+        let bytes = std.bytes.of_str("the right contents")
+        let ref = store_asset(root, bytes.view_of())?
+        let path = asset_blob_path(root, ref.hash.clone())?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("something else").view_of())?
+        assert (try store_asset(root, bytes.view_of())).is_err()
+        assert repair_asset(root, bytes.view_of())? == ref && load_asset(root, ref.hash.clone())? == bytes
+        assert repair_asset(root, bytes.view_of())? == ref
+    }
+}
+
+test "assets: only modules that no project names are cleared away" {
+    provide { std.sys.MemFs } {
+        let root = "clear.freemix"
+        ensure_dir(root)?
+        let keep: Vec<str> = []
+        // A kept one, one that the saved project names, one that nobody names.
+        for tail in ["kept", "saved", "gone"] {
+            let bytes = WASM_MODULE_HEAD.to_vec()
+            for b in std.bytes.of_str(tail) { bytes.push(b) }
+            keep.push(store_asset(root, bytes.view_of())?.hash.clone())
+        }
+        let picture = store_asset(root, std.bytes.of_str("a picture that nobody names").view_of())?
+        std.sys.Fs.write_atomic(manifest_path(root), std.bytes.of_str("{\"source\":\"sha256=${keep[1]}\"}").view_of())?
+        assert collect_script_modules(root, [keep[0].clone()])? == 1
+        assert verify_stored_asset(root, keep[0].clone()) && verify_stored_asset(root, keep[1].clone()) && !verify_stored_asset(root, keep[2].clone())
+        assert verify_stored_asset(root, picture.hash.clone()) && collect_script_modules(root, [keep[0].clone()])? == 0
+    }
+}

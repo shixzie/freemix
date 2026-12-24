@@ -283,13 +283,15 @@ pub fn DataDecimal.is_zero(d: DataDecimal) -> bool {
 
 pub fn DataDecimal.abs(d: DataDecimal) -> DataDecimal {
     if d.coefficient < 0i64 {
-        DataDecimal { coefficient: 0i64 - d.coefficient, scale: d.scale }
+        DataDecimal.negate(d)
     } else {
         d
     }
 }
 
+/// The least coefficient has no opposite and gives the greatest one.
 pub fn DataDecimal.negate(d: DataDecimal) -> DataDecimal {
+    if d.coefficient == std.i64.MIN { return DataDecimal { coefficient: std.i64.MAX, scale: d.scale } }
     DataDecimal { coefficient: 0i64 - d.coefficient, scale: d.scale }
 }
 
@@ -325,6 +327,7 @@ fn pad_decimal_digits(magnitude: u64, zeros: u32) -> str {
 
 /// Subtracts `b` from `a`.
 pub fn DataDecimal.subtract(a: DataDecimal, b: DataDecimal) -> DataDecimal fails { DecimalError } {
+    if b.coefficient == std.i64.MIN { fail DecimalError.OutOfRange }
     DataDecimal.add(a, DataDecimal.negate(b))?
 }
 

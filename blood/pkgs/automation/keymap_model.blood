@@ -7,7 +7,7 @@ namespace freemix.automation
 
 pub const KEYMAP_MAX_BINDINGS: u64 = 256
 pub const KEYMAP_MAX_NAME_BYTES: u64 = 64
-pub const KEYMAP_MAX_ACTION_BYTES: u64 = 256
+pub const KEYMAP_MAX_ACTION_BYTES: u64 = 1_024
 /// How long the next stroke of a sequence may take.
 pub const KEYMAP_SEQUENCE_MS: u64 = 1_500
 /// The command key of the platform: Command on a Mac, Control elsewhere.
@@ -80,6 +80,8 @@ pub enum KeymapAction {
     Replay(SurfaceReplayAction)
     /// A shortcut of the show.
     Shortcut(u64)
+    /// Functions of vMix, which the daemon runs in order. See `keymap_functions`.
+    Vmix(str)
 }
 
 @derive(Eq, Show)
@@ -212,7 +214,7 @@ pub fn keymap_input_text(i: KeymapInput) -> str {
     }
 }
 
-/// `master`, `bus.2`, `aux.1`, or `input` and an input.
+/// `master`, `bus.2`, `aux.1`, `group.1`, or `input` and an input.
 priv fn keymap_fader(text: str) -> Option<KeymapFader> {
     if text.starts_with("input ") {
         return match keymap_input(text[6..text.len()].clone()) { .Some(input) => .Some(.Strip(input)), .None => .None }
@@ -229,6 +231,7 @@ priv fn keymap_fader_text(f: KeymapFader) -> str {
         .Desk(.Master) => "master"
         .Desk(.Bus(id)) => "bus.${id.value}"
         .Desk(.Aux(n)) => "aux.${n}"
+        .Desk(.Group(n)) => "group.${n}"
         .Desk(.Strip(id)) => "input id:${id.value}"
     }
 }
@@ -333,6 +336,7 @@ pub fn keymap_action(text: str) -> Option<KeymapAction> {
         }
         "replay" => match keymap_replay(rest) { .Some(action) => .Some(.Replay(action)), .None => .None }
         "shortcut" => match surface_number(rest, 1, std.u64.MAX) { .Some(id) => .Some(.Shortcut(id)), .None => .None }
+        "vmix" => if keymap_functions(rest).is_some() { .Some(.Vmix(rest)) } else { .None }
         _ => .None
     }
 }
@@ -352,6 +356,7 @@ pub fn keymap_action_text(a: KeymapAction) -> str {
         .Media { does, input } => "${match does { .Play => "play", .Pause => "pause", .Restart => "restart" }} ${keymap_input_text(input)}"
         .Replay(action) => "replay ${keymap_replay_text(action)}"
         .Shortcut(id) => "shortcut ${id}"
+        .Vmix(list) => "vmix ${list}"
     }
 }
 

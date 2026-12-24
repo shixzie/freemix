@@ -90,6 +90,18 @@ class WebKit(Page):
         for c in text:
             self.ask("POST", "/actions", {"actions": [{"type": "key", "id": "k", "actions": [{"type": "keyDown", "value": c}, {"type": "keyUp", "value": c}]}]})
 
+    KEYS = {"Tab": "\ue004", "Enter": "\ue007"}
+
+    def key(self, name):
+        self.type(self.KEYS[name])
+
+    def clean(self, name, faults=False):
+        """What the page itself can tell since it opened. The driver has no console, so messages there go unseen."""
+        bad = [m.get("csp") or m["fault"] for m in self.seen if "csp" in m or "fault" in m]
+        check(name + ": no script error or policy violation since the page opened (console not readable here)", not bad, "; ".join(bad[:5]))
+        away = self.run("performance.getEntriesByType('resource').map(r=>r.name).filter(u=>!u.startsWith(location.origin+'/')&&!u.startsWith('data:'))")
+        check(name + ": every request goes to this server", not away, away[:3] if away else "")
+
     def cookies(self):
         return self.ask("GET", "/cookie")
 

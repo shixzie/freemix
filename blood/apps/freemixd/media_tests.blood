@@ -32,7 +32,7 @@ test "daemon: secondary progress is a coherent authority sample and never create
 }
 
 priv fn monitor_request(path: str) -> http.TestReq {
-    http.TestReq.get(path).header("Authorization", "Bearer dev-viewer-token")
+    http.TestReq.get(path).header("Authorization", "Bearer test-viewer-token")
 }
 
 test "daemon: monitors serve the committed bus even between clock ticks and the mixer meters real samples" {
@@ -71,7 +71,7 @@ test "daemon: monitors serve the committed bus even between clock ticks and the 
                         assert decoded.pixels[0] == 200 && decoded.pixels[1] == 40 && decoded.pixels[2] == 40
                         assert before.body != red.body
                         assert before.body == server.call(monitor_request(pgm)).body
-                        let _ = freemix.api.ControlApi.switch_cut(freemix.api.ApiCutRequest {}, .Some("Bearer dev-token"))?
+                        let _ = freemix.api.ControlApi.switch_cut(freemix.api.ApiCutRequest {}, .Some("Bearer test-operator-token"))?
                         let after = server.call(monitor_request(pgm))
                         assert after.header("X-FreeMix-Frame") == .Some("0")
                         assert after.header("X-FreeMix-Revision") == .Some("1")
@@ -86,11 +86,19 @@ test "daemon: monitors serve the committed bus even between clock ticks and the 
                         assert audio.peak_dbfs > -30.0 && audio.peak_dbfs < -15.0
                         assert audio.momentary_lufs is .Some(_)
                         assert audio.inputs.is_empty()
-                        let desk = server.call(http.TestReq.get(levels).header("Authorization", "Bearer dev-token")).json<AudioStatus>()?
+                        let desk = server.call(http.TestReq.get(levels).header("Authorization", "Bearer test-operator-token")).json<AudioStatus>()?
                         assert desk.inputs.len() == 4 && desk.inputs[1].peak_dbfs == -120.0
                         assert server.call(monitor_request(levels)).json<AudioStatus>()?.inputs.is_empty()
                         let _ = DaemonMaintenance.tick(17, 566)
                         assert DaemonMaintenance.meters().skipped_ticks == 3
+                        // One input instead of the bus: its picture stays when the buses change.
+                        let one = "/api/monitor/preview?input="
+                        assert server.get("${one}2").status == 401
+                        let seen = server.call(monitor_request("${one}2"))
+                        assert seen.status == 200 && seen.header("Content-Type") == .Some("image/png")
+                        assert seen.body.view_of() != server.call(monitor_request("${one}1")).body.view_of()
+                        assert server.call(monitor_request("${one}9999")).status == 404
+                        for bad in ["0", "", "x", "-1"] { assert server.call(monitor_request("${one}${bad}")).status == 400 }
                         assert server.get("/operator").status == 200
                         assert server.get("/monitor/program").status == 401
                     }

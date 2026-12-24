@@ -1,0 +1,158 @@
+namespace freemix.control
+
+// Dry runs of scripts (RC-010). A trial has its own copy of the show and is
+// worked on for one bounded step of a frame, after everything that is on air.
+// It never submits, saves or logs anything, so the show, its journal and its
+// revision are the same whether anybody tries a script or not.
+
+/// Trials kept at once, over all sessions.
+priv const MAX_SCRIPT_TRIALS: u64 = 4
+/// A trial nobody asks about for so many frames makes room for another.
+priv const SCRIPT_TRIAL_FORGOTTEN: u64 = 300
+
+priv struct ControlTrial {
+    number: u64
+    session: u64
+    principal: u64
+    revision: u64
+    asked: u64
+    /// Somebody has read how it ended, so its place is free.
+    told: bool = false
+    trial: freemix.engine.ScriptTrial
+}
+
+pub struct ScriptTrials { priv rows: Vec<ControlTrial> = [], priv last: u64 = 0 }
+
+/// One step of one trial on each frame.
+priv fn step_script_trials(mut core: ControlCore) {
+    for i in 0..core.script_trials.rows.len() {
+        if core.script_trials.rows[i].trial.end.is_some() { continue }
+        let rows = std.mem.take(mut core.script_trials.rows)
+        rows[i].trial.step(core.script_modules)
+        // The next frame is for somebody else's.
+        if rows.len() > 1 {
+            if rows.try_remove(i) is .Some(done) { rows.push(move done) }
+        }
+        core.script_trials.rows = move rows
+        return
+    }
+}
+
+/// Starts a trial or tells how it stands.
+priv fn answer_script_trial(mut core: ControlCore, caller: freemix.ingress.CallerContext, script: u64,
+    wanted: freemix.protocol.ScriptTrialRequest) -> freemix.protocol.ScriptDeskReply needs { freemix.auth.AuthGate } {
+    if wanted.trial != 0 {
+        for row in mut core.script_trials.rows {
+            if row.number != wanted.trial || row.principal != caller.principal_id || row.trial.script != script { continue }
+            row.asked = core.now_frame
+            row.told = row.trial.end.is_some()
+            return .Trial { trial: script_trial_report(row) }
+        }
+        return .Unknown { script }
+    }
+    if freemix.engine.authority_show_view(core.engine).script_index(script).is_none() { return .Unknown { script } }
+    core.script_trials.last += 1
+    let number = core.script_trials.last
+    // The same question that a start is asked.
+    let actions: Vec<freemix.auth.Action> = []
+    shortcut_script_actions(freemix.engine.authority_show_view(core.engine), script, mut actions)
+    for action in actions {
+        if authorize_action(caller, action).is_err() {
+            return script_trial_refused(core, number, script, "permission_denied", "caller role is not authorized for an action of this script")
+        }
+    }
+    let kept: Vec<ControlTrial> = []
+    let rows = std.mem.take(mut core.script_trials.rows)
+    for row in rows {
+        let forgotten = core.now_frame.saturating_sub(row.asked) > SCRIPT_TRIAL_FORGOTTEN
+        if row.session != caller.session_id && !row.told && !forgotten { kept.push(row.clone()) }
+    }
+    core.script_trials.rows = move kept
+    if core.script_trials.rows.len() >= MAX_SCRIPT_TRIALS {
+        return script_trial_refused(core, number, script, "trials_busy", "too many scripts are being tried; try again in a moment")
+    }
+    let begun = freemix.engine.begin_script_trial(freemix.engine.authority_show_view(core.engine), script, caller.web,
+        caller_script_capabilities(caller), core.now_ms, wanted.seconds ?? freemix.engine.DEFAULT_SCRIPT_TRIAL_SECONDS)
+    match begun {
+        .Err(why) => script_trial_refused(core, number, script, if why.fields.is_empty() { "refused" } else { why.fields[0].code.clone() }, why.message),
+        .Ok(trial) => {
+            let row = ControlTrial { number, session: caller.session_id, principal: caller.principal_id, revision: core.revision(), asked: core.now_frame, trial: trial.clone() }
+            let report = script_trial_report(row)
+            core.script_trials.rows.push(move row)
+            .Trial { trial: report }
+        },
+    }
+}
+
+priv fn script_trial_refused(core: ControlCore, number: u64, script: u64, issue: str, message: str) -> freemix.protocol.ScriptDeskReply {
+    .Trial { trial: freemix.protocol.ScriptTrialReport { trial: number, script, revision: core.revision(), state: "failed", issue: .Some(issue.clone()),
+        message: .Some(script_trial_words(message)), lines: [], frames: 0, waits: 0, instructions: 0, memory: 0 } }
+}
+
+/// One line of bounded length, never empty.
+priv fn script_trial_words(text: str) -> str {
+    let out = ""
+    for c: u32 in text.chars() {
+        if out.len() + 7 > freemix.protocol.MAX_SCRIPT_TRIAL_TEXT {
+            out.push("...")
+            break
+        }
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) { out.push(" ") } else { out.push_scalar(c) }
+    }
+    let line = std.text.trim(out)
+    if line.is_empty() { "-" } else { line.clone() }
+}
+
+priv fn script_trial_report(row: ControlTrial) -> freemix.protocol.ScriptTrialReport {
+    let trial = row.trial
+    let out = freemix.protocol.ScriptTrialReport { trial: row.number, script: trial.script, revision: row.revision, state: "running", lines: [],
+        frames: trial.frames, waits: trial.waits, instructions: trial.fuel, memory: trial.memory }
+    let .Some(end) = trial.end else { return out }
+    match end {
+        .Done => out.state = "done",
+        .Failed { detail, message } => {
+            out.state = "failed"
+            out.issue = .Some(detail.clone())
+            if !message.is_empty() { out.message = .Some(script_trial_words(message)) }
+        },
+        .Cut { limit } => {
+            out.state = "cut"
+            out.issue = .Some(limit.clone())
+        },
+    }
+    let bytes: u64 = 0
+    for line in trial.rows {
+        let next = script_trial_line(line)
+        bytes += std.json.encode(next).len() + 1
+        // Room for the rest of the answer.
+        if bytes > freemix.protocol.MAX_SCRIPT_DESK_BYTES - 4_096 {
+            if out.state != "failed" {
+                out.state = "cut"
+                out.issue = .Some("rows")
+            }
+            break
+        }
+        out.lines.push(next)
+    }
+    out
+}
+
+priv fn script_trial_line(row: freemix.engine.ScriptTrialRow) -> freemix.protocol.ScriptTrialLine {
+    match row.event {
+        .Said { text } => freemix.protocol.ScriptTrialLine { at: row.at, kind: "said", text: script_trial_words(text) },
+        .Waits { frames } => freemix.protocol.ScriptTrialLine { at: row.at, kind: "waits", text: "${frames}" },
+        .Command { action, verdict } => {
+            let out = freemix.protocol.ScriptTrialLine { at: row.at, kind: "command", text: script_trial_words(action.source()) }
+            match verdict {
+                .Accepted => out.verdict = .Some("accepted"),
+                .Dropped => out.verdict = .Some("dropped"),
+                .Refused { code, message } => {
+                    out.verdict = .Some("refused")
+                    out.code = .Some(code.clone())
+                    out.reason = .Some(script_trial_words(message))
+                },
+            }
+            out
+        },
+    }
+}

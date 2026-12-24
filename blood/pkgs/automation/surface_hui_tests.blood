@@ -10,8 +10,9 @@ namespace freemix.automation
 priv const HUI_FROM_SURFACE: str = "90 00 7F|B0 0F 02 B0 2F 40|B0 02 7F B0 22 7F|B0 0F 02 B0 2F 00|B0 0F 01 B0 2F 42|B0 0F 01 B0 2F 02|B0 40 42|B0 42 01|B0 0D 01|B0 0F 0E B0 2F 44|B0 0F 0E B0 2F 04|B0 0F 10 B0 2F 42|B0 0F 10 B0 2F 02"
 
 /// A ping, then what a show of two inputs puts on the profile: strip 1 on air
-/// at the bottom, strip 2 in Preview at the top and muted, recording.
-priv const HUI_TO_SURFACE: str = "90 00 00 B0 00 00 B0 20 00 B0 01 7F B0 21 7F B0 0C 01 B0 2C 42 B0 0C 00 B0 2C 47 B0 0C 01 B0 2C 41 B0 0C 0E B0 2C 45 B0 10 29 B0 11 09 F0 00 00 66 05 00 10 00 43 61 31 32 F7 F0 00 00 66 05 00 10 01 49 6E 20 32 F7"
+/// at the bottom with sound at -5 dBFS, strip 2 in Preview at the top and muted,
+/// recording, at 21:43:05:17 by the house clock.
+priv const HUI_TO_SURFACE: str = "90 00 00 B0 00 00 B0 20 00 B0 01 7F B0 21 7F B0 0C 01 B0 2C 42 B0 0C 00 B0 2C 47 B0 0C 01 B0 2C 41 B0 0C 0E B0 2C 45 B0 10 29 B0 11 09 F0 00 00 66 05 00 10 00 43 61 31 32 F7 F0 00 00 66 05 00 10 01 49 6E 20 32 F7 A0 00 09 A0 00 19 A0 01 00 A0 01 10 B0 0C 16 B0 2C 40 F0 00 00 66 05 00 11 07 01 15 00 13 04 11 02 F7 F0 00 00 66 05 00 12 00 43 61 31 32 20 49 6E 20 32 20 F7 F0 00 00 66 05 00 12 04 2D 36 30 20 20 4D 55 54 45 20 F7"
 
 priv fn hui_hex(text: str) -> Vec<u8> {
     let out: Vec<u8> = []
@@ -26,6 +27,8 @@ priv fn hui_hex(text: str) -> Vec<u8> {
 priv fn hui_view() -> SurfaceView {
     let view = pf_view(-60_000)
     view.recording = true
+    view.clock = .Some([21, 43, 5, 17])
+    view.peaks = [SurfacePeak { input: freemix.types.InputId { value: 1 }, peak_dbfs: -5.0 }]
     for i in 0..view.levels.len() {
         if view.levels[i].target == pf_strip(2) { view.levels[i] = SurfaceLevel { target: pf_strip(2), gain_millidb: 12_000, muted: true } }
     }
@@ -94,7 +97,7 @@ test "surface HUI: faders, lights, knob lights and names go out as the documente
     assert sent[0] == [0x90u8, 0, 0].to_vec()
     let at: u64 = 3
     while at < want.len() {
-        let size: u64 = if want[at] == 0xF0 { 13 } else if want[at + 1] >= 0x10 && want[at + 1] < 0x20 { 3 } else { 6 }
+        let size: u64 = if want[at] == 0xF0 { match want[at + 6] { 0x10 => 13, 0x11 => 16, _ => 19 } } else if want[at] == 0xA0 { 3 } else if want[at + 1] >= 0x10 && want[at + 1] < 0x20 { 3 } else { 6 }
         let one: Vec<u8> = want[at..at + size].to_vec()
         assert sent.contains(one)
         at += size
@@ -102,7 +105,7 @@ test "surface HUI: faders, lights, knob lights and names go out as the documente
     // An end leaves the lights and names dark, and moves no motor.
     for m in desk.dark() { let b = hui_bytes(m.bytes.view_of()); assert b.len() == 6 && b[1] == 0x0C && b[5] < 8 }
     let blank = screens.dark().map({ m => hui_bytes(m.bytes.view_of()) })
-    assert blank.contains([0xF0u8, 0, 0, 0x66, 5, 0, 0x10, 7, 32, 32, 32, 32, 0xF7].to_vec()) && blank.len() == 8 + 7
+    assert blank.contains([0xF0u8, 0, 0, 0x66, 5, 0, 0x10, 7, 32, 32, 32, 32, 0xF7].to_vec()) && blank.len() == 8 + 7 + 2 * 2 + 1 + 8
 }
 
 test "surface HUI: a ping goes out every second, and a surface that does not answer or starts over is told everything again" {

@@ -1,7 +1,7 @@
 # FreeMix — Pure Blood Workspace
 
 This directory is the pure-Blood rewrite of FreeMix: a live production system targeting the
-vMix 29 Pro/Max feature surface, frozen at protocol **2.198** and project/preset schema
+vMix 29 Pro/Max feature surface, frozen at protocol **2.199** and project/preset schema
 **118** (exact current versions, no legacy migrations). Everything here is Blood `0.0.19`
 (Anomaly, pre-alpha). **No Cargo, rustc, or Rust builds/tests are used**; the original Rust
 tree at the repository root is read-only domain reference only.
@@ -128,7 +128,7 @@ Verified smoke commands:
 /tmp/freemix-studio-blood --demo
 # -> demo verified: 12 HTTP calls, 4 accepted commands, 1 rejected command,
 #    1 gate refusal, final rev 7
-/tmp/freemix-studio-blood --url http://127.0.0.1:9000 --token dev-token --once status
+FREEMIX_OPERATOR_TOKEN=... /tmp/freemix-studio-blood --url http://127.0.0.1:9000 --once status
 /tmp/freemix-studio-blood --help
 
 # freemix-capture-node — capture node, broker wire, camera/audio routing
@@ -155,10 +155,19 @@ Verified smoke commands:
 
 # freemixd — headless daemon (HTTP ControlApi + vMix compatibility, bundle persistence)
 # Run with bounded lifetime so it checkpoints and exits 0 after 10s:
-./dist/freemixd serve /tmp/blood-show.freemix --sim --port 19090 --token dev-token --viewer-token dev-viewer-token --diagnostic-stop-after 10s
-# While it is running, from another shell:
-#   curl -H 'Authorization: Bearer dev-token' http://127.0.0.1:19090/api/status
-#   ./dist/freemix-studio --url http://127.0.0.1:19090 --token dev-token
+export FREEMIX_OPERATOR_TOKEN=$(openssl rand -hex 32) FREEMIX_VIEWER_TOKEN=$(openssl rand -hex 32)
+./dist/freemixd serve /tmp/blood-show.freemix --sim --port 19090 --diagnostic-stop-after 10s
+# Without these variables the daemon makes its own tokens and prints the path of the file that holds them
+# (access-tokens.json in the web state directory, readable by its owner only). `--token-file FILE` reads such a
+# file. The old example tokens `dev-token` and `dev-viewer-token` are refused.
+# Web streams (http, https, HLS) go through a gate in the daemon: a playlist or redirect reaches the input's own
+# server and public addresses only. `--allow-stream-host HOST:PORT` permits another server on a private network.
+# `--alerts FILE` keeps the last 100 announcements beside the file, in FILE.history, across restarts.
+# `freemix-cli support-bundle` adds the last 300 lines of the daemon's standard error as daemon.log, with known
+# secrets, host names and key-like words masked. Read a bundle before you send it.
+# While it is running, from another shell with the same variables:
+#   curl -H "Authorization: Bearer $FREEMIX_OPERATOR_TOKEN" http://127.0.0.1:19090/api/status
+#   ./dist/freemix-studio --url http://127.0.0.1:19090
 #     (interactive operator console: `status`, `preview 4`, `cut`, `fade 200`, `quit`)
 # Restart on the same bundle to verify persisted program/revision recovery.
 ```

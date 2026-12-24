@@ -35,6 +35,7 @@ test "guest lobby: the console grammar covers every command with its role" {
         ("guest return 3 input:7 aux:c", .Run(.Return { guest: 3, video: .Input { input: freemix.protocol.WireInputId { value: 7 } }, audio: .Aux { number: 3 } }), .Operator),
         ("guest return 3 none output:4", .Run(.Return { guest: 3, video: .None, audio: .Output { number: 4 } }), .Operator),
         ("guest remove 3", .Run(.Remove { guest: 3 }), .Operator),
+        ("guest rename 3 Ana Ruiz", .Run(.Rename { guest: 3, name: "Ana Ruiz" }), .Operator),
         ("guest say all on air soon", .Run(.Say { to: .Group { group: 1 }, body: "on air soon" }), .Operator),
         ("guest say group:9 hi", .Run(.Say { to: .Group { group: 9 }, body: "hi" }), .Operator),
         ("guest say 3 hi", .Run(.Say { to: .Guest { guest: 3 }, body: "hi" }), .Operator),

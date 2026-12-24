@@ -53,7 +53,7 @@ priv fn apt_read(path: str, args: str, msg: freemix.protocol.ServerMessage, id: 
     let back = freemix.protocol.decode_server_line(line) catch { _ => return "not decoded" }
     let reply = agent_production_reply(path, apt_json(args), id, server, back) catch { e => return "error ${e.code}" }
     let .Some(got) = reply else { return "none" }
-    "${got.revision} ${got.data.encode()}"
+    "${got.revision} ${agt_shown(path, got.data)}"
 }
 
 priv fn apt_other() -> freemix.protocol.ServerIdentity { freemix.protocol.ServerIdentity { state_epoch: 2, ..apt_server() } }
@@ -129,7 +129,7 @@ test "agent production: methods have least grants and unique valid names" {
         assert spec.role != .Admin && !spec.about.is_empty()
         assert spec.write == (!(spec.grant is "inspect" | "graphics-read"))
         // A module or a row is not in the project, but only for whoever may edit.
-        let desk = spec.path is "scripts.send" | "data.refresh" | "data.select"
+        let desk = spec.path == "scripts.send" || agent_feed_writes(spec.path)
         assert desk == (spec.bind == .Run) && (!desk || spec.grant == "edit")
         if spec.write { assert desk || parts[0] == "cues" || parts[0] == "clocks" || spec.path is "scripts.module" | "scripts.put" }
         for j in 0..i { assert specs[j].path != spec.path }
@@ -141,7 +141,10 @@ test "agent production: methods have least grants and unique valid names" {
         let args = "{\"list\":\"1\",\"cue\":\"2\",\"in_ms\":5,\"clock\":\"3\",\"fingerprint\":\"4\",\"value_ms\":1,\"delta_ms\":-1,\"name\":\"A\",\"kind\":\"count_up\",\"script\":\"5\",\"bytes\":3,\"data\":\"AAAA\",\"sha256\":\"${std.text.repeat("a", 64)}\",\"manifest\":\"# freemix-wasm 1\",\"zones\":[\"Europe/Madrid\"]}"
         if spec.path == "clocks.setTimecode" { args = "{\"zone\":\"UTC\",\"output_bus\":\"a\"}" }
         if spec.path == "scripts.put" { args = agent_wat_example() }
-        if parts[0] == "data" { args = "{\"mapping\":\"lower\",\"run\":\"1\",\"input\":\"7\",\"generation\":\"1\",\"serial\":\"0\",\"row\":0}" }
+        if parts[0] == "data" { args = "{\"mapping\":\"lower\",\"run\":\"1\",\"input\":\"7\",\"generation\":\"1\",\"serial\":\"0\",\"row\":0,\"title_revision\":\"5\"}" }
+        if spec.path is "data.test" | "data.add" { args = "{\"run\":\"1\",\"source\":\"scores\",\"format\":\"csv\",\"folder\":\"desk\",\"path\":\"scores.csv\"}" }
+        if spec.path == "data.map" { args = "{\"run\":\"1\",\"source\":\"scores\",\"mapping\":\"lower\",\"input\":\"7\",\"fields\":[{\"field\":\"1\",\"column\":\"name\",\"kind\":\"text\"}],\"row\":0}" }
+        if spec.path == "data.remove" { args = "{\"run\":\"1\",\"kind\":\"source\",\"name\":\"scores\"}" }
         let planned = if spec.write && !desk { apt_change(spec.path, args).is_some() } else { apt_ask(spec.path, args).is_some() }
         assert "${spec.path} ${planned}" == "${spec.path} true"
     }
@@ -332,6 +335,7 @@ test "agent production: other servers are refused and unrelated frames are ignor
     let answers: Vec<(str, str, freemix.protocol.ServerMessage)> = [
         ("cues.list", "{}", apt_cues(.Index { lists: [] })), ("cues.get", "{\"list\":\"1\"}", apt_cue_list(1, 2)),
         ("feeds.mappings", "{}", apt_feeds(.Mappings { start: 0, total: 0, rows: [] })),
+        ("data.mappings", "{}", apt_feeds(.Mappings { start: 0, total: 0, rows: [] })),
         ("scripts.list", "{}", apt_scripts(.List { rows: [] })), ("iso.status", "{}", .IsoDesk(apt_iso())),
     ]
     for (path, args, msg) in answers {
@@ -344,6 +348,7 @@ test "agent production: other servers are refused and unrelated frames are ignor
     assert apt_read("clocks.list", "{}", apt_clocks(0, 1), "other") == "none"
     assert apt_read("clocks.list", "{}", .IsoDesk(apt_iso())) == "none"
 }
+
 test "agent production: what a change of data needs comes from a read with the role that may change it" {
     let all = agent_catalogue()
     for path in ["data.select", "data.refresh"] {
@@ -354,4 +359,28 @@ test "agent production: what a change of data needs comes from a read with the r
         }
     }
     assert all.any { s => s.path == "data.mappings" && s.role == .Graphics && !s.write }
+}
+
+test "data feeds: agents test, add, map, hold and take back, and a refusal says what to do" {
+    let source = "\"source\":\"scores\",\"format\":\"csv\",\"folder\":\"desk\",\"path\":\"scores.csv\""
+    let spec = freemix.protocol.FeedDeskSpec { id: "scores", format: "csv", folder: .Some("desk"), path: .Some("scores.csv") }
+    assert apt_ask("data.test", "{${source}}") == apt_feed_ask(.Test { source: spec.clone() })
+    assert apt_ask("data.add", "{\"run\":\"9\",${source}}") == apt_feed_ask(.Add { run: 9, source: spec.clone() })
+    assert apt_ask("data.map", "{\"run\":\"9\",\"mapping\":\"lower\",\"source\":\"scores\",\"input\":\"7\",\"fields\":[{\"field\":\"1\",\"column\":\"name\",\"kind\":\"text\"}],\"key_column\":\"id\",\"value\":\"A1\"}") ==
+        apt_feed_ask(.Bind { run: 9, mapping: freemix.protocol.FeedDeskBind { id: "lower", source: "scores", input: freemix.protocol.WireInputId { value: 7 },
+            fields: [freemix.protocol.FeedDeskBindField { field: 1, column: "name", kind: "text" }], key_column: .Some("id"), key: .Some("A1") } })
+    assert apt_ask("data.remove", "{\"run\":\"9\",\"kind\":\"mapping\",\"name\":\"lower\"}") == apt_feed_ask(.Drop { run: 9, id: "lower", mapping: true })
+    for bad in ["{\"source\":\"scores\",\"format\":\"csv\"}", "{\"source\":\"a/b\",\"format\":\"csv\",\"folder\":\"desk\",\"path\":\"a\"}", "{\"source\":\"s\",\"format\":\"csv\",\"folder\":\"desk\",\"path\":\"a\",\"url\":\"https://a.test\"}"] {
+        assert apt_refused("data.test", bad).starts_with("invalid_argument:")
+    }
+    let found = freemix.protocol.FeedDeskTest { id: "scores", ready: true, fault: .Some("not_found"), columns: [], more_columns: 0, rows: 0, sample: [] }
+    let got = apt_read("data.test", "{${source}}", apt_feeds(.Test { found: found.clone() }))
+    assert got.contains("\"fault\":\"not_found\"") && got.contains("\"hint\":\"There is no such file")
+    found.id = "other"
+    assert apt_read("data.test", "{${source}}", apt_feeds(.Test { found })) == "error invalid_reply"
+    for fault in [freemix.protocol.FeedDeskFault.Denied, .NotGranted, .NotReady, .Unknown, .Stale, .Detached, .Locked, .Busy, .TitleMoved, .NotHeld, .KeyColumn, .Closing,
+        .NoAdditions, .NotAllowed, .BadSource, .BadMapping, .IdTaken, .InputTaken, .InUse, .Full, .NotAdded] {
+        let e = agent_feed_refused(fault)
+        assert e.reason == .Some(fault.token()) && e.hint is .Some(hint) && !hint.is_empty()
+    }
 }

@@ -350,11 +350,14 @@ test "reconfigure budgets the new spec in place of the old" {
         let large = SourceSpec { input: clips(["a"], false), buffer_frames: 40
             video: .Some(Canvas { width: 3840, height: 2160, rate: freemix.types.FPS_25 }) }
         let id = open_source(mut t, large)?
+        for _ in 0..7u64 { let _ = open_source(mut t, large)? }
         assert (try open_source(mut t, large)) is .Err(.Capacity)
         reconfigure_source(mut t, id, large, 0, 500)?
         assert t.sources[0].base_ms == 500 && t.sources[0].generation == 2
-        large.buffer_frames = 64
-        assert (try reconfigure_source(mut t, id, large, 0, 0)) is .Err(.Capacity)
-        assert t.sources[0].spec.buffer_frames == 40 && t.sources[0].generation == 2
+        // Ten bits take more, and the seven others leave no room for it.
+        let deeper = large.clone()
+        if deeper.video is .Some(c) { c.deep = true; deeper.video = .Some(c) }
+        assert (try reconfigure_source(mut t, id, deeper, 0, 0)) is .Err(.Capacity)
+        assert t.sources[0].spec.video is .Some(kept) && !kept.deep && t.sources[0].generation == 2
     } }
 }

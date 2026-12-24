@@ -242,7 +242,7 @@ test "social live: the page and the API check who asks before they show or chang
 
 test "social live: a poll reads once, reports only a code and stops after closing" {
     let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
-    provide { std.sys.Clock.Test, SocialDesk.Live(launch), http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Clock.Test, std.sys.MemFs, SocialDesk.Live(launch), http.Client.Stub(http.ClientStubConfig.empty()) } {
         SocialDesk.open(1_900_000_000_000, 0)
         http.ClientStubCtrl.on(.Get, .Url { url: launch.sources[0].place.request(.None).get()?.url }, 401, "{\"error\":\"${SOCIAL_TOKEN}\"}")
         assert social_poll_once(launch)

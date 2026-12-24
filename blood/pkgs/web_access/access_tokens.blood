@@ -1,0 +1,56 @@
+namespace freemix.web_access
+
+// A daemon that is given no access tokens makes its own. No token that others
+// could know, such as one from a manual, ever opens it.
+
+/// Of the station, in its private state folder.
+pub const ACCESS_TOKENS_FILE: str = "access-tokens.json"
+priv const MAX_ACCESS_TOKENS_BYTES: u64 = 4_096
+
+/// What an access token file may name. One that is absent is not given.
+@derive(Eq, std.Json)
+pub struct AccessTokens {
+    @std.Json(omit_empty: true) pub operator: Option<str> = .None
+    @std.Json(omit_empty: true) pub viewer: Option<str> = .None
+    @std.Json(omit_empty: true) pub admin: Option<str> = .None
+}
+
+/// Reads a file that only its owner can open; never through a link.
+pub fn read_access_tokens(path: str) -> AccessTokens needs { std.sys.Fs } fails { StoreError } {
+    let found = try {
+        let st = std.sys.Fs.lstat(path)?
+        if !(st.kind is .File) || (st.mode & 0o077) != 0 { fail StoreError.Unsafe { path: path.clone() } }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_ACCESS_TOKENS_BYTES)?
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.Io { path: path.clone() },
+        std.Malformed { .. } => fail StoreError.Tokens { path: path.clone() },
+        e => fail e,
+    }
+    std.json.decode<AccessTokens>(found) catch { _ => fail StoreError.Tokens { path: path.clone() } }
+}
+
+/// The station's own operator and viewer tokens, made on first use, and
+/// where they are.
+pub fn own_access_tokens(dir: str) -> (AccessTokens, str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { StoreError } {
+    let base = prepare_dir(dir)?
+    let path = "${base}/${ACCESS_TOKENS_FILE}"
+    let made = AccessTokens { operator: .Some(random_token(path)?), viewer: .Some(random_token(path)?) }
+    let staged = "${path}.${random_token(path)?[..16]}.tmp"
+    match (try write_staged(staged, std.json.encode(made))) { .Ok(()) => (), .Err(_) => fail StoreError.Io { path: path.clone() } }
+    // Two daemons may start at once. The first one's file stays.
+    let first = try std.sys.Fs.link_os(std.path.OsPath.from_str(staged), std.path.OsPath.from_str(path))
+    let _ = try std.sys.Fs.remove(staged)
+    if first is .Err(e) && e.kind != .Exists { fail StoreError.Io { path: path.clone() } }
+    let kept = read_access_tokens(path)?
+    if !long_token(kept.operator) || !long_token(kept.viewer) || kept.operator == kept.viewer { fail StoreError.Tokens { path: path.clone() } }
+    (kept, path)
+}
+
+priv fn long_token(token: Option<str>) -> bool { token is .Some(t) && t.len() >= 32 && t.len() <= 256 }
+
+priv fn random_token(path: str) -> str needs { std.sys.Random } fails { StoreError } {
+    let bytes = std.sys.Random.bytes(32) catch { _ => fail StoreError.Io { path: path.clone() } }
+    if bytes.len() != 32 { fail StoreError.Io { path: path.clone() } }
+    std.enc.hex_str(bytes.view_of())
+}

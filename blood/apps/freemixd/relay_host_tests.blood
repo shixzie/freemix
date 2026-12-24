@@ -210,10 +210,20 @@ priv fn relay_blue(r: RelayRig) -> u64 {
     999
 }
 
-test "relay return: the file names a node once and an output, and only its speaker gets that output" {
+/// The mixer's tick, as `guest_render` does it without guests.
+priv fn relay_mix(mut host: Option<RelayHost>, mut mixer: freemix.live_audio.LiveAudio, project: freemix.model.Project, show: freemix.engine.ShowState,
+    mut lines: freemix.live_audio.Returns, blocks: [freemix.live_audio.SourceBlock]) fails { freemix.live_audio.RenderError } {
+    let phones: Vec<freemix.live_audio.Headphones> = []
+    let _ = mixer.render_with_intercom(project, show, blocks, [], mut phones, mut lines, relay_plans(host, show), [], [])?
+    keep_relay_returns(mut host, lines)
+}
+
+test "relay return: the file names a node once and an output, and only its speaker gets that output, without what the node sends" {
     let text = relay_test_file("suite", RELAY_SECRET, ",\"returns\":[{\"node\":\"suite\",\"output\":1}]")
     let launch = plan_relay(std.bytes.of_str(text).view_of(), relay_test_keys(), [])?
-    assert launch.returns.len() == 1 && launch.returns[0].node_id == "suite" && launch.returns[0].output == 1
+    assert launch.returns.len() == 1 && launch.returns[0].node_id == "suite" && launch.returns[0].output == 1 && !launch.returns[0].hear_self
+    let asks = plan_relay(std.bytes.of_str(relay_test_file("suite", RELAY_SECRET, ",\"returns\":[{\"node\":\"suite\",\"output\":1,\"hear_self\":true}]")).view_of(), relay_test_keys(), [])?
+    assert asks.returns[0].hear_self
     for (rows, row) in [("{\"node\":\"other\",\"output\":1}", 1u64), ("{\"node\":\"suite\",\"output\":0}", 1), ("{\"node\":\"suite\",\"output\":1},{\"node\":\"suite\",\"output\":2}", 2)] {
         let bad = relay_test_file("suite", RELAY_SECRET, ",\"returns\":[${rows}]")
         assert (try plan_relay(std.bytes.of_str(bad).view_of(), relay_test_keys(), [])) is .Err(why) && why == RelayFileError.Return { row }
@@ -235,21 +245,39 @@ test "relay return: the file names a node once and an output, and only its speak
         node.start()
         let now = 1_000_000_000u64
         let heard = 0u64
-        for _ in 0..30 {
+        let lines = freemix.live_audio.Returns.new()
+        // Input 1 is this node's, and is on air.
+        let loud: f32 = 0.0
+        let back: f32 = 0.0
+        let other: f32 = 0.0
+        for turn in 0..60 {
+            // For the second half it has asked to hear itself.
+            if turn == 30 && host.take() is .Some(h) {
+                back = other
+                other = 0.0
+                h.returns[0].grant.hear_self = true
+                host = .Some(move h)
+            }
             now += 10_000_000
             node.pump(now)
             relay_poll(mut host, show.frame_rate, now)
-            let _ = mixer.render(show, [])?
-            feed_relay_returns(mut host, mixer, now)
+            let voice = freemix.live_audio.SourceBlock { input: freemix.types.InputId { value: 1 }, samples: Vec.filled(2 * mixer.next_frames(), 0.25f32) }
+            relay_mix(mut host, mut mixer, project, show, mut lines, [voice])?
+            if mixer.output(freemix.types.OutputId { value: 1 }) is .Some(sound) { loud = std.f32.max(loud, sound[0]) }
+            feed_relay_returns(mut host, now)
             node.pump(now)
-            for b in node.take_heard() { heard += b.samples.len() / 2 }
+            for b in node.take_heard() {
+                heard += b.samples.len() / 2
+                for v in b.samples { other = std.f32.max(other, std.f32.abs(v)) }
+            }
         }
+        assert loud > 0.1 && back == 0.0 && other > 0.1
         let .Some(status) = describe_relay(host) else { assert false; return }
-        assert heard > 0 && status.returns.len() == 1 && status.returns[0].hears && status.returns[0].blocks > 10 && status.returns[0].dropped == 0
+        assert heard > 0 && status.returns.len() == 1 && status.returns[0].hears && status.returns[0].fault.is_none() && status.returns[0].blocks > 10 && status.returns[0].dropped == 0
         assert !std.json.encode(status).contains("suite")
         node.stop(now)
         relay_poll(mut host, show.frame_rate, now + 10_000_000)
-        feed_relay_returns(mut host, mixer, now + 10_000_000)
+        feed_relay_returns(mut host, now + 10_000_000)
         assert describe_relay(host) is .Some(after) && !after.returns[0].hears
     } }
 }

@@ -103,6 +103,11 @@ priv fn dispatch_web_access(
     if admit_web_access(mut core, index, request, now_ms) is .Some(refused) {
         return dispatch_report(core, session_id, refused, false)
     }
+    // A new pairing answers with its code, which is never kept.
+    let change: Option<DeskChange> = if desk_caller(core, index) is .Some(caller) && request.action is .Revoke { .. } | .CancelPairing {
+        desk_change(caller, request.retry_key, "web:${std.json.encode(request.action)}")
+    } else { .None }
+    if desk_repeated(mut core, index, session_id, request.request_id, change, now_ms) is .Some(report) { return report }
     let answer = WebAccessManager.manage(request.action)
     if answer.revoked_principal is .Some(principal) {
         let _ = revoke_principal(mut core, principal)
@@ -129,6 +134,7 @@ priv fn dispatch_web_access(
         )
         return dispatch_report(core, session_id, SubmitOutcome.Refused { code: "internal" }, false)
     }
+    desk_made(mut core, index, change, .Page(message))
     dispatch_report(core, session_id, SubmitOutcome.Handled, false)
 }
 

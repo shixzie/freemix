@@ -16,7 +16,7 @@ pub enum KeymapEdit {
 }
 
 @derive(Eq, Show)
-pub enum KeymapVerb { List, Edit(KeymapEdit), Import(str), Export(str) }
+pub enum KeymapVerb { List, Edit(KeymapEdit), Import(str), Export(str), ImportVmix { file: str, replace: bool } }
 
 @derive(Eq, Show)
 pub struct KeymapCli { pub file: str, pub verb: KeymapVerb, pub platform: freemix.automation.KeymapPlatform = .Mac }
@@ -42,6 +42,7 @@ pub fn parse_keymap_cli(args: [str]) -> KeymapCli fails { CliUsageError } {
     let repeats = false
     let off = false
     let fps: u64 = 30
+    let replace = false
     let on: freemix.automation.KeymapPlatform = .Mac
     let used = 0u64
     for word in args[1..] {
@@ -55,15 +56,17 @@ pub fn parse_keymap_cli(args: [str]) -> KeymapCli fails { CliUsageError } {
         else if word == "--tile" { tile = true }
         else if word == "--repeat" { repeats = true }
         else if word == "--off" { off = true }
+        else if word == "--replace" { replace = true }
         else if word.starts_with("--") { fail keymap_usage("unknown option") }
         else { words.push(word.clone()); used -= 1 }
     }
-    if words.len() < 2 { fail keymap_usage("give the file, then list, set, remove, template, import or export") }
+    if words.len() < 2 { fail keymap_usage("give the file, then list, set, remove, template, import, import-vmix or export") }
     let count = words.len()
     let place = if tile { "tile" } else { "" }
     let set = words[1] == "set"
     if !set && (repeats || off || !name.is_empty()) { fail keymap_usage("name=, --repeat and --off belong to set") }
     if !(set || words[1] == "remove") && (tile || !page.is_empty()) { fail keymap_usage("page= and --tile belong to set and remove") }
+    if replace && words[1] != "import-vmix" { fail keymap_usage("--replace belongs to import-vmix") }
     let verb: KeymapVerb = match words[1] {
         "list" if count == 2 => .List,
         "set" if count == 4 => match freemix.automation.keymap_binding(words[2], words[3], page, place, name) {
@@ -83,8 +86,9 @@ pub fn parse_keymap_cli(args: [str]) -> KeymapCli fails { CliUsageError } {
             .None => fail keymap_usage("the sets are ${std.text.join(freemix.automation.KEYMAP_TEMPLATES.to_vec(), ", ")}"),
         },
         "import" if count == 3 => .Import(words[2].clone()),
+        "import-vmix" if count == 3 => .ImportVmix { file: words[2].clone(), replace },
         "export" if count == 3 => .Export(words[2].clone()),
-        _ => fail keymap_usage("say list, set KEYS ACTION, remove KEYS, template NAME, import FILE or export FILE"),
+        _ => fail keymap_usage("say list, set KEYS ACTION, remove KEYS, template NAME, import FILE, import-vmix FILE or export FILE"),
     }
     KeymapCli { file: words[0].clone(), verb, platform: on }
 }
@@ -92,6 +96,9 @@ pub fn parse_keymap_cli(args: [str]) -> KeymapCli fails { CliUsageError } {
 priv fn keymap_help() -> str {
     let out: str = "  freemix-cli keymap FILE list | set KEYS ACTION [page=PAGE] [--tile] [name=TEXT] [--repeat] [--off] | remove KEYS [page=PAGE] [--tile]\n"
     out.push("  freemix-cli keymap FILE template freemix|vmix|atem [fps=N] | import OTHER | export OTHER\n")
+    out.push("  freemix-cli keymap FILE import-vmix TEMPLATE.xml [--replace] [on=mac|linux|windows]\n")
+    out.push("  import-vmix takes the keyboard shortcuts of a template exported from vMix and names each one it cannot take, with the reason.\n")
+    out.push("  A key that the file has already stays as it is, unless --replace. Controllers and the number pad are left out.\n")
     out.push("  freemix-cli keymap FILE press KEYS... --control 127.0.0.1:PORT [page=PAGE] [selected=ID] [pointed=ID]\n")
     out.push("  freemix-cli keymap FILE listen --control 127.0.0.1:PORT [--display :N | --portal]\n")
     out.push("  On Linux, listen runs the page=system keys while any program is in front. It needs freemix-desktop.\n")
@@ -176,6 +183,7 @@ pub fn run_keymap(call: KeymapCli) -> CliOutcome needs { std.sys.Fs } fails { Cl
     let map = match keymap_load(call.file) { .Ok(map) => map, .Err(why) => fail CliFailure.domain(why) }
     let edit: KeymapEdit = match call.verb {
         .List => return CliOutcome.success(keymap_listing(map, call.platform)),
+        .ImportVmix { file, replace } => return run_keymap_vmix(call, map, file, replace)?,
         .Export(to) => {
             if map.bindings.is_empty() { fail CliFailure.domain("there are no keys to export") }
             if std.sys.Fs.exists(to) ?? true { fail CliFailure.domain("the file exists already") }

@@ -32,7 +32,7 @@ def free():
     s = socket.socket(); s.bind(("127.0.0.1", 0)); n = s.getsockname()[1]; s.close(); return n
 
 
-BRIDGE, SHELL, RECORD = free(), free(), free()
+BRIDGE, SHELL, RECORD, MEASURE = free(), free(), free(), free()
 
 
 def guest(command, seconds=60):
@@ -117,7 +117,7 @@ began = time.monotonic()
 children.append(subprocess.Popen(["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-accel", "tcg,thread=multi", "-smp", "4", "-m", "2048", "-nographic", "-no-reboot", "-nodefaults", "-serial", "stdio",
     "-kernel", KERNEL, "-initrd", INITRD, "-append", "console=ttyS0 quiet panic=-1",
     "-virtfs", "local,path=/,mount_tag=root,security_model=none,readonly=on,multidevs=remap",
-    "-netdev", "user,id=n,restrict=on," + ",".join("hostfwd=tcp:127.0.0.1:%d-10.0.2.15:%d" % p for p in ((BRIDGE, 7001), (SHELL, 7002), (RECORD, 7003))), "-device", "virtio-net-pci,netdev=n"],
+    "-netdev", "user,id=n,restrict=on," + ",".join("hostfwd=tcp:127.0.0.1:%d-10.0.2.15:%d" % p for p in ((BRIDGE, 7001), (SHELL, 7002), (RECORD, 7003), (MEASURE, 7004))), "-device", "virtio-net-pci,netdev=n"],
     stdin=subprocess.DEVNULL, stdout=open(CONSOLE, "wb"), stderr=subprocess.STDOUT))
 while "GUEST ready" not in open(CONSOLE, errors="replace").read():
     if children[0].poll() is not None or time.monotonic() - began > 240: fail("the emulated machine did not start")
@@ -128,10 +128,19 @@ end = time.monotonic() + 90
 while USB not in listed or VIVID not in listed:
     if time.monotonic() > end: fail("the adapter lists %r; %s" % (listed, guest("dmesg | tail -30; ls -l /dev/video*; cat /tmp/usb.log")))
     listed = guest("/tmp/adapter list 2>&1"); time.sleep(1)
-print("   " + "\n   ".join(x[:150] for x in listed.splitlines() if "vivid" not in x or ",320x180@" in x or "," not in x))
+print("   " + "\n   ".join(x[:150] for x in listed.splitlines() if "vivid-000" not in x or ",320x180@" in x or "," not in x))
 need("%s/0,320x180@15:" % USB in listed and "%s/0,160x120@5:" % USB in listed and "Software Camera" in listed, "the USB camera's modes are not listed")
 need("%s/0,320x180@15:" % VIVID in listed, "vivid's modes are not listed")
 ok("the adapter lists the cameras of uvcvideo and vivid with their modes")
+
+HDMI = "platform:vivid-001"
+offers = [x.split("/0,")[1].rsplit(":", 1)[0] for x in listed.splitlines() if x.strip().startswith(HDMI + "/0,")]
+print("   the HDMI input offers", offers)
+timed = [x.split("/0,")[1].rsplit(":", 1)[0] for x in guest("/tmp/adapter --measure list 2>&1").splitlines() if x.strip().startswith(HDMI + "/0,")]
+print("   the HDMI input, timed by its pictures:", timed)
+need(len(timed) == 1 and timed[0] in offers, "the measured rate is not the one that the signal has: %r, offered %r; %s" % (timed, offers, guest("/tmp/adapter --measure list 2>&1 | tail -30")))
+print("   the HDMI input's signal:", guest("v4l2-ctl -d $(for d in /sys/class/video4linux/*; do grep -q vivid-001 $d/name && echo /dev/$(basename $d); done) --get-dv-timings | grep -i 'width\\|height\\|frames'").split())
+ok("vivid: an input that lists no rate is offered with the one it has, and timing its pictures finds the same")
 
 # ---- the show ------------------------------------------------------------------------
 subprocess.run([BIN + "/freemix-cli", "new", BUNDLE], check=True, stdout=subprocess.DEVNULL)
@@ -238,6 +247,38 @@ halt(daemon)
 record = guest("cat /tmp/record").splitlines()
 need(len(record) > 40 and any(x.startswith("open 0 /dev/video") for x in record), "no recording: %r" % record[:5])
 if os.environ.get("FM_RECORD"): print("\n".join("RECORD " + x for x in [x for x in record if not x.startswith("open 2 ")][:120]))
+
+# ---- an input without a list of rates, and an isochronous camera -------------------------
+width, rest = timed[0].split("x"); height, rate_text = rest.split("@")
+adapter("cam", MEASURE)
+daemon = serve("%s/0,%s:bgra" % (HDMI, timed[0]))
+guest("v4l2-ctl -d $(for d in /sys/class/video4linux/*; do grep -q vivid-001 $d/name && echo /dev/$(basename $d); done) -c osd_text_mode=2")
+wait("the HDMI input's bars are on Program", 90, lambda: near(look(PLACES), VIVID_BARS, 6))
+print("   HDMI:", look(PLACES), port(1))
+ok("vivid: the HDMI input reaches Program at its measured rate")
+halt(daemon)
+
+adapter("cam", BRIDGE)
+guest("pkill -TERM -f uvc_usbip.py"); time.sleep(1)
+guest("setsid /tmp/plug iso >/dev/null 2>&1 </dev/null &")
+end = time.monotonic() + 60
+while "%s/0,320x180@15:" % USB not in guest("/tmp/adapter list 2>&1"):
+    if time.monotonic() > end: fail("no isochronous camera; %s" % guest("dmesg | tail -30; cat /tmp/usb.log"))
+    time.sleep(1)
+daemon = serve("%s/0,320x180@15:bgra" % USB)
+wait("the isochronous camera is on Program", 60, lambda: near(look(), BARS))
+kind = guest("cat /sys/bus/usb/devices/1-1:1.1/bAlternateSetting /sys/bus/usb/devices/1-1:1.1/ep_81/type").split()
+need(kind == ["1", "Isoc"], "the camera does not stream isochronously: %r" % kind)
+before = port(1)["presented"], port(1)["lost"], time.monotonic(); time.sleep(6)
+now = port(1)["presented"], port(1)["lost"], time.monotonic()
+print("   isochronous camera:", look(), "%.1f pictures/s, %d lost" % ((now[0] - before[0]) / (now[2] - before[2]), now[1] - before[1]), port(1))
+ok("uvcvideo: an isochronous camera reaches Program in the right colours")
+guest("pkill -TERM -f uvc_usbip.py")
+wait("an unplugged isochronous camera is reported", 30, lambda: port(1)["fault"] == "unplugged")
+guest("setsid /tmp/plug iso >/dev/null 2>&1 </dev/null &")
+wait("it returns", 60, lambda: near(look(), BARS))
+ok("uvcvideo: an isochronous camera is found again after unplugging")
+halt(daemon)
 stop()
 print("PASS uvc_kernel", flush=True)
 os._exit(0)

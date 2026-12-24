@@ -187,3 +187,48 @@ priv fn is_lower_hex(text: str) -> bool {
     }
     true
 }
+
+/// `store_asset`, but a file of this name with other contents is replaced.
+/// Only for bytes that somebody sends again because the file was damaged:
+/// what is written always has the digest that names it.
+pub fn repair_asset(root: str, bytes: [u8]) -> AssetRef needs { std.sys.Fs } fails { PersistenceError } {
+    let kept = try store_asset(root, bytes)
+    if !(kept is .Err(.AssetCorrupt { .. })) { return kept? }
+    let hash = asset_digest(bytes)
+    write_bytes_atomic(asset_blob_path(root, hash)?, bytes.to_vec())?
+    asset_ref_for_hash(hash, bytes.len())?
+}
+
+/// The first bytes of every WebAssembly module.
+priv const WASM_MODULE_HEAD: [u8; 8] = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]
+
+/// Deletes the WebAssembly modules that nothing names any more: neither
+/// `keep`, nor the saved project, nor an autosave. Other assets stay. Call it
+/// when a project opens, before anything can be undone. If one of the project
+/// files cannot be read, nothing is deleted.
+pub fn collect_script_modules(root: str, keep: [str]) -> u64 needs { std.sys.Fs } fails { PersistenceError } {
+    let unused: Vec<str> = []
+    for asset in list_assets(root)? {
+        if asset.size > MAX_SCRIPT_MODULE_FILE || (keep.any { sha256 => sha256 == asset.hash }) { continue }
+        let bytes = read_bytes_bounded(asset_blob_path(root, asset.hash.clone())?, MAX_SCRIPT_MODULE_FILE, "module") catch { _ => continue }
+        if bytes.len() >= 8 && bytes[0..8].to_vec() == WASM_MODULE_HEAD.to_vec() { unused.push(asset.hash.clone()) }
+    }
+    if unused.is_empty() { return 0 }
+    let paths: Vec<str> = []
+    if path_exists(manifest_path(root))? { paths.push(manifest_path(root)) }
+    for saved in list_autosaves(root)? { paths.push(saved.path.clone()) }
+    for path in paths {
+        let text = read_text_bounded(path, MAX_MANIFEST_BYTES, "project")?
+        unused.retain { sha256 => !text.contains(sha256) }
+    }
+    let removed: u64 = 0
+    for sha256 in unused {
+        let path = asset_blob_path(root, sha256)?
+        std.sys.Fs.remove(path) catch { e => fail fs_io_detail(path, e) }
+        removed += 1
+    }
+    removed
+}
+
+/// What a script's module may have at most.
+priv const MAX_SCRIPT_MODULE_FILE: u64 = 256 * 1024

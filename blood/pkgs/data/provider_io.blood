@@ -44,6 +44,7 @@ pub layer ProviderIo.Live: ProviderIo needs { std.sys.Fs, http.Client, ProviderS
         match target.origin {
             .File { root, path } => if target.database { provider_read_database(root, path, target.max_bytes)? }
                 else { provider_read_file(root, path, target.max_bytes)? }
+            .ZoomChat { root, file } => read_zoom_chat(root, file, target.max_bytes)?.bytes.clone()
             .Https { url, secret } => {
                 let known: Option<ProviderKept> = kept.with { list => {
                     for one in list { if one.url == url { return Option<ProviderKept>.Some(one.clone()) } }
@@ -242,31 +243,69 @@ priv enum ProviderOutcome {
     Failed(ProviderFault)
 }
 
+/// No provider ever gives a job this number.
+priv const PROVIDER_TRIAL_JOB: u64 = std.u64.MAX
+
+/// One read of a source that no provider has. Its answer is for
+/// [[ProviderCompletion.trial]].
+pub fn trial_job(grant: ProviderGrant) -> ProviderJob fails { ProviderGrantError } {
+    let _ = ProviderGrants.build([grant.clone()])?
+    ProviderJob {
+        id: PROVIDER_TRIAL_JOB
+        target: ProviderTarget {
+            origin: grant.origin.clone(), max_bytes: grant.max_bytes, redirect_host: grant.redirect_host.clone(), database: grant.format is .Sqlite(_)
+        }
+        format: grant.format.clone(), schema: .None, known: .None
+    }
+}
+
+/// What a trial read found. `None`: this answers a provider's job.
+pub fn ProviderCompletion.trial(done: ProviderCompletion) -> Option<Result<DataTable, ProviderFault>> {
+    if done.job != PROVIDER_TRIAL_JOB { return .None }
+    .Some(match done.outcome {
+        .Loaded { table, .. } => .Ok(table.clone())
+        .Unsettled { parsed, .. } => parsed.clone()
+        .Failed(fault) => .Err(fault)
+        .Unchanged => .Err(.Cancelled)
+    })
+}
+
+/// The file it reads, for a host that watches where that is.
+pub fn ProviderTarget.file(target: ProviderTarget) -> Option<(str, str)> {
+    if target.origin is .File { root, path } { .Some((root.clone(), path.clone())) } else { .None }
+}
+
 pub struct ProviderCompletion {
     priv job: u64
     priv outcome: ProviderOutcome
 }
 
-/// Reads and parses one job. This blocks, so call it on a worker and without
-/// holding the lock around the [[DataProvider]].
+/// [[ProviderJob.run_tried]] for a host without a second process.
 pub fn ProviderJob.run(job: ProviderJob) -> ProviderCompletion needs { ProviderIo } {
+    provide { ProviderTrial.Off } { job.run_tried() }
+}
+
+/// Reads and parses one job, after a trial where the format has one. This
+/// blocks, so call it on a worker and without holding the lock around the
+/// [[DataProvider]].
+pub fn ProviderJob.run_tried(job: ProviderJob) -> ProviderCompletion needs { ProviderIo, ProviderTrial } {
     let outcome: ProviderOutcome = try {
         let bytes = ProviderIo.read(job.target)?
         if bytes.len() > job.target.max_bytes { fail ProviderFault.TooLarge }
         let digest = std.crypto.sha256(bytes)
         if job.known == .Some(digest) {
             ProviderOutcome.Unchanged
-        } else if !(job.target.origin is .File { .. }) {
-            ProviderOutcome.Loaded { table: provider_parse(job.format, job.schema, bytes)?, digest }
+        } else if !(job.target.origin is .File { .. } | .ZoomChat { .. }) {
+            ProviderOutcome.Loaded { table: provider_try(job.format, job.schema, bytes)?, digest }
         } else if job.draft is .Some(old) && old.digest == digest {
-            ProviderOutcome.Loaded { table: provider_parse(job.format, job.schema, bytes)?, digest }
+            ProviderOutcome.Loaded { table: provider_try(job.format, job.schema, bytes)?, digest }
         } else {
             let replaced = false
             if job.draft is .Some(old) {
                 let grew = bytes.len() > old.len && std.crypto.sha256(bytes[0..old.len]) == old.digest
                 replaced = !grew
             }
-            let parsed: Result<DataTable, ProviderFault> = try { Result.Ok(provider_parse(job.format, job.schema, bytes)?) } catch { fault => Result.Err(fault) }
+            let parsed: Result<DataTable, ProviderFault> = try { Result.Ok(provider_try(job.format, job.schema, bytes)?) } catch { fault => Result.Err(fault) }
             ProviderOutcome.Unsettled { draft: ProviderDraft { digest, len: bytes.len() }, parsed, replaced }
         }
     } catch { fault => ProviderOutcome.Failed(fault) }

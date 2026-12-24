@@ -53,6 +53,8 @@ priv struct AdmissionEntry {
     sought_ms: Option<u64> = .None
     /// Another sender uses the name.
     elsewhere: bool = false
+    delisted: bool = false
+    claimed: bool = false
 }
 
 priv struct AdmissionBook {
@@ -119,8 +121,9 @@ pub shareable service Admissions default Admissions.Off {
     /// Pins a name to where its sender is. While it is not listed the search
     /// goes on for `MAX_ADMISSION_SEEK_MS`.
     fn placed(seek: AdmissionSeek, place: freemix.network.OmtPlace, now_ms: u64)
-    /// The admissions whose name another sender announces now.
-    fn elsewhere(ids: Vec<u64>)
+    /// The admissions whose name another sender announces now, and those that
+    /// the discovery server does not list.
+    fn listing(elsewhere: Vec<u64>, delisted: Vec<u64>, claimed: Vec<u64>)
     /// Writes the file if a change waits. `false` when nothing was done.
     fn save() -> bool
     fn close()
@@ -153,7 +156,7 @@ pub layer Admissions.Off: Admissions {
     fn found(look: AdmissionLook, move result: Result<AdmissionFound, AdmissionFault>) {}
     fn seek() -> Vec<AdmissionSeek> { [] }
     fn placed(seek: AdmissionSeek, place: freemix.network.OmtPlace, now_ms: u64) {}
-    fn elsewhere(ids: Vec<u64>) {}
+    fn listing(elsewhere: Vec<u64>, delisted: Vec<u64>, claimed: Vec<u64>) {}
     fn save() -> bool { false }
     fn close() {}
     fn closed() -> bool { true }
@@ -303,7 +306,11 @@ priv fn admissions_page(b: AdmissionBook, action: freemix.protocol.AdmissionActi
             .Failed(why) => { row.state = "failed"; row.reason = admission_fault_text(why) }
             _ => ()
         }
-        if e.elsewhere && e.stage is .Ready { row.reason = "another sender now announces this name; it is not followed" }
+        if e.stage is .Ready {
+            if e.claimed { row.reason = "another sender lists this address under its own name; the admitted one is still used" }
+            else if e.elsewhere { row.reason = "another sender now announces this name; it is not followed" }
+            else if e.delisted { row.reason = "the discovery server does not list it; it is reached at its address" }
+        }
         out.rows.push(row)
         if action is .Files { from, .. } && ask.admin {
             out.files_total = e.found.files.len().to_u32()
@@ -472,7 +479,9 @@ pub layer Admissions.Live(launch: AdmissionLaunch, secrets: Vec<NetworkSecretFil
 
     fn seek() -> Vec<AdmissionSeek> { if launch.file.is_none() { [] } else { state.with { b => next_seeks(b) } } }
     fn placed(seek: AdmissionSeek, place: freemix.network.OmtPlace, now_ms: u64) { state.with { mut b => end_seek(mut b, seek, place, now_ms) } }
-    fn elsewhere(ids: Vec<u64>) { state.with { mut b => { for e in mut b.entries { e.elsewhere = ids.contains(e.row.id) } } } }
+    fn listing(elsewhere: Vec<u64>, delisted: Vec<u64>, claimed: Vec<u64>) {
+        state.with { mut b => { for e in mut b.entries { e.elsewhere = elsewhere.contains(e.row.id); e.delisted = delisted.contains(e.row.id); e.claimed = claimed.contains(e.row.id) } } }
+    }
 
     fn save() -> bool {
         let .Some(path) = launch.file else { return false }

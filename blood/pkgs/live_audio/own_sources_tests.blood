@@ -1,0 +1,238 @@
+namespace freemix.live_audio
+
+// The rule itself is tested without knowing how a mix is made: whatever a party
+// sends, its return must not change by one bit.
+
+test "own sources: a set holds each once, in any order, up to what a node can send" {
+    let ids = [iid(3), iid(1), iid(3), iid(2)]
+    let .Some(own) = own_sources(ids) else { assert false; return }
+    assert own.has(iid(1)) && own.has(iid(2)) && own.has(iid(3)) && !own.has(iid(4)) && own.count == 3
+    let many: Vec<freemix.types.InputId> = []
+    for k in 1..=8u64 { many.push(iid(k)) }
+    assert own_sources(many).is_some()
+    many.push(iid(9))
+    assert own_sources(many).is_none()
+    let a = Exclusion {}
+    let b = Exclusion {}
+    for k in [5u64, 1, 3] { let _ = exclude(mut a, ExcludedSource { input: iid(k), channels: 1 }) }
+    for k in [3u64, 5, 1, 3] { let _ = exclude(mut b, ExcludedSource { input: iid(k), channels: 1 }) }
+    assert a == b && excludes(.Some(a), iid(3), 1) && !excludes(.Some(a), iid(3), 2) && !excludes(.Some(a), iid(4), 1) && !excludes(.None, iid(3), 1)
+    let _ = exclude(mut b, ExcludedSource { input: iid(3), channels: 2 })
+    assert a != b && b.count == 3 && excludes(.Some(b), iid(3), 2)
+}
+
+test "own sources: a node hears its output without its camera and its microphone, and all of it if it asks" {
+    let show = left_show()
+    let c = call_with(routed([(.Program, .Master)]), show)?
+    let .Some(own) = own_sources([iid(1), iid(2)]) else { assert false; return }
+    let plan = ReturnPlan { key: 2, own, source: .Output { output: oid(1) } }
+    c.r.set([plan], [])?
+    for _ in 0..4 { ring(mut c, [0.5, 0.125, 0.0625], [])? }
+    assert all_near(back(c, 2), [0.0625f32; 4])
+    c.r.set([ReturnPlan { hear_self: true, ..plan }], [])?
+    for _ in 0..4 { ring(mut c, [0.5, 0.125, 0.0625], [])? }
+    assert all_near(back(c, 2), [0.6875f32; 4]) && c.a.mixes.len() == 1
+}
+
+test "own sources: an output that carries a channel is the channel, without the voice of each who hears it" {
+    let show = left_show()
+    let channel = party_channel(.Silent)
+    channel.output = .Some(oid(2))
+    // Somebody else is the channel's listener, and a member who hears it all by the output anyway.
+    channel.listener = .Some(iid(3))
+    channel.members = [freemix.model.IntercomMember { input: iid(1) }]
+    show.intercom = [channel]
+    press(mut show, 1)
+    press(mut show, 2)
+    let x = party(routed([(.Program, .Master), (.Program, .Master)]), show)?
+    let output = ReturnSource.Output { output: oid(2) }
+    let plans = [ReturnPlan { key: 2, own: own_source(.Some(iid(1))), source: output },
+        ReturnPlan { key: 3, own: own_source(.Some(iid(2))), source: output },
+        ReturnPlan { key: 4, own: own_source(.Some(iid(3))), source: output },
+        ReturnPlan { key: 5, own: own_source(.Some(iid(1))), source: output, hear_self: true }]
+    for _ in 0..4 { party_full(mut x, [0.5, 0.125, 0.0625], plans, [voice_of(1, 0.03125)], .Some(IntercomCaller { key: 1, channels: [1] }))? }
+    assert all_near(back(x.c, 2), [0.15625f32; 4]) && all_near(back(x.c, 3), [0.53125f32; 4])
+    assert all_near(back(x.c, 4), [0.65625f32; 4]) && all_near(back(x.c, 5), [0.65625f32; 4])
+    assert all_near(left(x.c.a, 2), [0.65625f32; 4]) && party_same(x, [1])
+    // The channel's own line serves whom it suits: only two copies.
+    assert x.c.r.lines.len() == 4 + 1 + 2
+    // The channel ends, and the output is Program again: no tick calls that a fault.
+    x.c.show.intercom = []
+    x.c.show.intercom_keys = []
+    for _ in 0..6 {
+        party_full(mut x, [0.5, 0.125, 0.0625], plans, [], .None)?
+        for key in 2..6u64 { assert x.c.r.report(key) is .Some(row) && row.fault.is_none() }
+    }
+    assert all_near(back(x.c, 2), [0.1875f32; 4]) && all_near(back(x.c, 3), [0.5625f32; 4]) && all_near(back(x.c, 5), [0.6875f32; 4])
+}
+
+// ---- Any routing -----------------------------------------------------------
+
+priv struct OwnDice { state: u64 }
+
+/// `low` to `high`, both included. SplitMix64.
+priv fn pick_from(mut d: OwnDice, low: u64, high: u64) -> u64 {
+    d.state = d.state.wrapping_add(0x9E37_79B9_7F4A_7C15)
+    let z = d.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)
+    low + (z ^ (z >> 31)) % (high - low + 1)
+}
+
+priv fn own_pick(mut t: OwnDice, most: u64) -> freemix.types.InputId { iid(pick_from(mut t, 1, most)) }
+
+/// A show of up to six inputs, some of them aliases, and every way that the
+/// mixer has from an input to an output.
+priv fn own_graph(mut t: OwnDice) -> (freemix.model.Project, freemix.engine.ShowState, u64) {
+    let n = pick_from(mut t, 3, 6)
+    let show = left_show()
+    let row = show.inputs[0].clone()
+    show.inputs = []
+    show.buses = []
+    for k in 1..=n {
+        let input = row.clone()
+        input.id = iid(k)
+        input.name = "Input ${k}"
+        input.strip.gain_millidb = pick_from(mut t, 0, 12).to_i64() * -1000
+        input.strip.muted = pick_from(mut t, 0, 7) == 0
+        input.strip.soloed = false
+        for bus in 0..7 { input.strip.aux_sends[bus] = freemix.engine.EngineStripSend { enabled: pick_from(mut t, 0, 2) == 0, pre_fader: pick_from(mut t, 0, 1) == 0 } }
+        // An alias of an earlier input, or Program or Preview as an input.
+        if k > 1 {
+            let kind = pick_from(mut t, 0, 7)
+            if kind < 2 { input.saved_kind = .Some(.Alias { target: own_pick(mut t, k - 1), crop: .None, effects: [], opacity: 255, mask: .None }) }
+            else if kind == 2 { input.saved_kind = .Some(.MixFeed(if pick_from(mut t, 0, 1) == 0 { .Program } else { .Preview })) }
+        }
+        show.inputs.push(move input)
+    }
+    let p = freemix.model.Project {}
+    for k in 1..=n {
+        p.inputs.push(freemix.model.Input { id: iid(k), name: "Input ${k}" })
+        let strip = freemix.model.InputAudioStrip { input: iid(k) }
+        if pick_from(mut t, 0, 1) == 0 { strip.group = .Some(pick_from(mut t, 1, 4)) }
+        strip.dsp.compressor.enabled = pick_from(mut t, 0, 3) == 0
+        p.input_audio_strips.push(move strip)
+    }
+    p.audio_groups.groups[0].parent = .Some(2)
+    p.master_audio_dsp.compressor.enabled = pick_from(mut t, 0, 1) == 0
+    let buses = pick_from(mut t, 1, 4)
+    for b in 1..=buses {
+        let sends: Vec<u64> = []
+        for to in b + 1..=buses { if pick_from(mut t, 0, 1) == 0 { sends.push(to) } }
+        p.audio_buses.push(project_node(b, sends))
+        let bus = freemix.engine.ShowBus { bus: bid(b), name: "Bus ${b}" }
+        if pick_from(mut t, 0, 2) == 0 { bus.dsp = .Some(freemix.model.StripDsp { limiter: freemix.model.StripLimiter { enabled: true, ceiling_millidb: -12_000, release_us: 50_000 }, ..freemix.model.StripDsp {} }) }
+        show.buses.push(move bus)
+    }
+    show.bus_dsp = freemix.engine.loaded_bus_dsp(p)
+    grouped(mut show, p)
+    let outputs = pick_from(mut t, 1, 4)
+    for o in 1..=outputs {
+        p.outputs.push(freemix.model.Output { id: oid(o), audio_source: bid(pick_from(mut t, 1, buses)) })
+        match pick_from(mut t, 0, 5) {
+            0 => p.logical_outputs.push(freemix.model.LogicalOutputConfig { slot: freemix.model.LogicalOutputSlot.check(o) ?? freemix.model.LogicalOutputSlot(1), output: oid(o), source: .Input { input: own_pick(mut t, n) }, audio: .FollowVideo }),
+            1 => p.logical_outputs.push(freemix.model.LogicalOutputConfig { slot: freemix.model.LogicalOutputSlot.check(o) ?? freemix.model.LogicalOutputSlot(1), output: oid(o), source: .Preview, audio: .FollowVideo }),
+            2 => p.logical_outputs.push(freemix.model.LogicalOutputConfig { slot: freemix.model.LogicalOutputSlot.check(o) ?? freemix.model.LogicalOutputSlot(1), output: oid(o), audio: .Master }),
+            3 => p.output_aux_buses.push(freemix.model.OutputAuxAssignment { output: oid(o), bus: freemix.model.AuxBusNumber.check(pick_from(mut t, 1, 7)) ?? freemix.model.AuxBusNumber(1) }),
+            _ => {},
+        }
+        if pick_from(mut t, 0, 2) == 0 { p.output_mix_minus.push(freemix.model.OutputMixMinus { output: oid(o), input: own_pick(mut t, n) }) }
+    }
+    for c in 1..=pick_from(mut t, 0, 3) {
+        let channel = freemix.model.IntercomChannel { number: c.to_u8(), name: "Channel ${c}", dim: false }
+        channel.feed = match pick_from(mut t, 0, 2) { 0 => .Silent, 1 => .Master, _ => .Aux { bus: pick_from(mut t, 1, 7).to_u8() } }
+        if pick_from(mut t, 0, 1) == 0 { channel.listener = .Some(own_pick(mut t, n)) }
+        if c <= outputs && pick_from(mut t, 0, 1) == 0 { channel.output = .Some(oid(c)) }
+        for k in 1..=n { if pick_from(mut t, 0, 2) == 0 { channel.members.push(freemix.model.IntercomMember { input: iid(k) }) } }
+        show.intercom.push(move channel)
+        for k in 1..=n { if pick_from(mut t, 0, 1) == 0 { press(mut show, k, c.to_u8()) } }
+    }
+    (move p, move show, outputs)
+}
+
+/// The same sound for everybody, and for the party's own inputs sound `turn`.
+priv fn own_blocks(show: freemix.engine.ShowState, own: Vec<freemix.types.InputId>, turn: u64) -> Vec<SourceBlock> {
+    let blocks: Vec<SourceBlock> = []
+    for i in 0..show.inputs.len() {
+        if show.inputs[i].saved_kind is .Some(.Alias { .. }) || show.inputs[i].saved_kind is .Some(.MixFeed(_)) { continue }
+        let id = show.inputs[i].id
+        let level = 0.03 * (i + 1).to_f32()
+        blocks.push(constant(id.value, if own.contains(id) { if turn == 0 { 0.0f32 } else { 0.4 + level } } else { level }))
+    }
+    blocks
+}
+
+priv fn own_party(mut t: OwnDice, n: u64, outputs: u64, key: u64) -> (ReturnPlan, Vec<freemix.types.InputId>) {
+    let ids: Vec<freemix.types.InputId> = []
+    for k in 1..=n { if pick_from(mut t, 0, 2) == 0 { ids.push(iid(k)) } }
+    if ids.is_empty() { ids.push(own_pick(mut t, n)) }
+    let source: ReturnSource = match pick_from(mut t, 0, 5) {
+        0 => .Master, 1 => .Aux { bus: pick_from(mut t, 1, 7) }, 2 => .Headphones, _ => .Output { output: oid(pick_from(mut t, 1, outputs)) },
+    }
+    (ReturnPlan { key, own: own_sources(ids) ?? OwnSources {}, source }, move ids)
+}
+
+/// The concrete input at the end of the chain of each.
+priv fn own_heard(show: freemix.engine.ShowState, ids: Vec<freemix.types.InputId>) -> Vec<freemix.types.InputId> {
+    ids.map { id => if show.input_index(id) is .Some(i) && sound_source(show, i) is .Some(tap) { show.inputs[tap.row].id } else { id } }
+}
+
+priv fn own_tick(mut c: Call, blocks: [SourceBlock], plans: [ReturnPlan]) fails { RenderError } {
+    let _ = c.a.render_with_intercom(c.p, c.show, blocks, [], mut c.phones, mut c.r, plans, [], [], .None)?
+    c.show.current_frame += 1
+}
+
+priv struct OwnTally { ran: u64 = 0, sounded: u64 = 0, would: u64 = 0 }
+
+/// The party's return in two mixers that differ only in what the party sends,
+/// and what went wrong. A third party has the same sources and asks to hear
+/// itself: without the rule it would be heard.
+priv fn own_case(seed: u64, mut tally: OwnTally) -> str fails { RenderError } {
+    let t = OwnDice { state: seed }
+    let (p, show, outputs) = own_graph(mut t)
+    let n = show.inputs.len()
+    let (plan, ids) = own_party(mut t, n, outputs, 2)
+    // A party that owns Program as an input would own everybody.
+    for id in ids { if show.input_index(id) is .Some(i) && sound_source(show, i) is .Some(tap) && strip_feed(show, tap.row).is_some() { return "" } }
+    let heard = own_heard(show, ids)
+    let (other, _) = own_party(mut t, n, outputs, 3)
+    let runs: Vec<Call> = []
+    for _ in 0..2 {
+        // More nested buses than the mixer has room for.
+        let c = call_with(p, show) catch { e => if e == .Capacity { return "" } else { return "seed ${seed} new ${std.text.show(e)} logical ${p.logical_outputs.len()}" } }
+        c.phones.push(worn()?)
+        runs.push(move c)
+    }
+    let asks = ReturnPlan { key: 4, hear_self: true, ..plan }
+    tally.ran += 1
+    let sounded = false
+    let would = false
+    for _ in 0..6 {
+        for turn in 0..2u64 { if (try own_tick(mut runs[turn], own_blocks(show, heard, turn), [plan, other, asks])) is .Err(e) { return "seed ${seed} tick ${std.text.show(e)} inputs ${std.text.show(show.inputs.map { i => i.saved_kind.clone() })}" } }
+        let quiet = back(runs[0], 2)
+        let loud = back(runs[1], 2)
+        if quiet.any({ v => v != 0.0 }) { sounded = true }
+        if back(runs[0], 4) != back(runs[1], 4) { would = true }
+        if quiet == loud && !quiet.is_empty() { continue }
+        let text = "${seed}:${quiet[0]}/${loud[0]} own"
+        for id in ids { text.push(" ${id.value}") }
+        text.push(match plan.source { .Output { output } => ", output ${output.value}", .Aux { bus } => ", aux ${bus}", .Headphones => ", phones", _ => ", master" })
+        for i in 0..n { if show.inputs[i].saved_kind is .Some(kind) { text.push(match kind { .Alias { target, .. } => "; ${i + 1}=${target.value}", .MixFeed(.Program) => "; ${i + 1}=pgm", .MixFeed(.Preview) => "; ${i + 1}=pvw", _ => "" }) } }
+        for c in show.intercom { if c.output is .Some(on) { text.push("; ch${c.number} on ${on.value} ${match c.feed { .Silent => "silent", .Master => "master", .Aux { bus } => "aux" }} l ${if c.listener is .Some(l) { l.value } else { 0 }}") } }
+        for o in p.logical_outputs { text.push("; lo${o.output.value} ${if o.audio is .FollowVideo { if o.source is .Input { input } { "in ${input.value}" } else { "pvw" } } else { "master" }}") }
+        for m in p.output_mix_minus { text.push("; ${m.output.value} w/o ${m.input.value}") }
+        return text
+    }
+    if sounded { tally.sounded += 1 }
+    if would { tally.would += 1 }
+    ""
+}
+
+test "own sources: over any routing nothing of a party's own sound is in its return" {
+    let tally = OwnTally {}
+    let bad = ""
+    for seed in 0..400u64 { let one = own_case(seed, mut tally)?; if one != "" && bad.len() < 150 { bad.push(one) ; bad.push(" # ") } }
+    assert bad == ""
+    // The rule had something to do, and left the others their sound.
+    assert tally.ran >= 300 && tally.sounded >= 100 && tally.would >= 100
+}

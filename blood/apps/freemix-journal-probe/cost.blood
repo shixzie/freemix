@@ -1,0 +1,82 @@
+namespace freemix_journal_probe
+
+// What one command costs the thread that gives it: `cost BUNDLE INPUTS RECORDS COMMITS`. The project has
+// INPUTS more titles, and the journal RECORDS records before the first command. Nothing is compacted.
+
+priv fn cost_clock() -> std.sync.Mutex<u64> { std.sync.Mutex.new(0u64) }
+
+priv service AppendTime {
+    fn add(ns: u64)
+    fn take() -> u64
+}
+
+priv layer AppendTime.Sum: AppendTime {
+    let sum: std.sync.Mutex<u64> = cost_clock()
+    fn add(ns: u64) { sum.with { mut s => { s += ns } } }
+    fn take() -> u64 { sum.with { mut s => std.mem.replace(mut s, 0) } }
+}
+
+/// Times the journal's part of a command.
+priv layer TimedJournal: freemix.persistence.ProjectPersistence needs { freemix.persistence.ProjectPersistence, AppendTime, std.sys.Clock } {
+    fn append_project(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64,
+        previous: freemix.model.Project, next: freemix.model.Project) -> freemix.persistence.JournalMutation fails { freemix.persistence.PersistenceError } {
+        let began = std.sys.Clock.now()
+        let made = freemix.persistence.ProjectPersistence.append_project(root, base_revision, key, command_id, payload, target_frame, previous, next)?
+        AppendTime.add(std.sys.Clock.now() - began)
+        made
+    }
+    ..
+}
+
+priv fn cost_project(more: u64) -> freemix.model.Project fails { freemix.model.ModelError } {
+    let project = probe_project()?
+    let row = project.inputs[1].clone()
+    for i in 0..more {
+        let input = row.clone()
+        input.id = freemix.types.InputId { value: 1_000 + i }
+        input.name = "Camera ${i} of the show"
+        project.add_input(input)?
+    }
+    project
+}
+
+priv fn rank_us(sorted: [u64], per_thousand: u64) -> u64 {
+    if sorted.is_empty() { return 0 }
+    sorted[std.num.min(sorted.len() - 1, sorted.len() * per_thousand / 1_000)] / 1_000
+}
+
+priv fn cost(root: str, inputs: u64, records: u64, commits: u64) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, freemix.auth.AuthGate } {
+    let project = cost_project(inputs) catch { e => { say("ERR cost project ${std.text.show(e)}"); return 1 } }
+    let ready: Result<u64, freemix.persistence.PersistenceError> = try {
+        freemix.persistence.save_project_bundle(root, project)?
+        let rows: Vec<freemix.persistence.JournalMutation> = []
+        for i in 0..records { rows.push(freemix.persistence.irreversible_mutation(i + 1, 0, "old-${i}", "command", "{}", 0)) }
+        let bytes = freemix.persistence.encode_journal_bytes(0, 0, [], rows.view_of())?
+        freemix.persistence.ensure_dir(freemix.persistence.journal_directory(root))?
+        std.sys.Fs.write_atomic(freemix.persistence.journal_path(root), bytes) catch { e => fail freemix.persistence.PersistenceError.Io { path: root.clone(), detail: std.text.show(e) } }
+        freemix.persistence.encode_project_document(project)?.len()
+    }
+    let size = match ready { .Ok(n) => n, .Err(e) => { say("ERR cost bundle ${std.text.show(e)}"); return 1 } }
+    provide { freemix.persistence.ProjectPersistence.Disk, AppendTime.Sum } { provide { TimedJournal } {
+        let core = open_core(root, 0) catch { e => { say("ERR open ${std.text.show(e)}"); return 1 } }
+        let whole: Vec<u64> = []
+        let journal: Vec<u64> = []
+        for n in 0..commits {
+            let cmd = freemix.protocol.CommandMessage { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "r${n}", idempotency_key: "cost-${n}",
+                expected_revision: .None, deadline_ms: .None,
+                payload: if n % 2 == 0 { .RenameInput { input: wire(3), name: "Name ${n}" } } else { .Cut } }
+            let _ = AppendTime.take()
+            let began = std.sys.Clock.now()
+            let got = answer(mut core, .Edit(cmd), n) catch { e => { say("ERR ${n} ${std.text.show(e)}"); return 1 } }
+            whole.push(std.sys.Clock.now() - began)
+            journal.push(AppendTime.take())
+            if !(got.result is .Accepted { .. }) { say("ERR ${n} ${result_line(got.result)}"); return 1 }
+        }
+        let first = whole[0] / 1_000
+        whole.sort()
+        journal.sort()
+        say("COST inputs=${inputs} project_bytes=${size} records=${records} commits=${commits} first_us=${first} whole_p50_us=${rank_us(whole, 500)} whole_p99_us=${rank_us(whole, 990)} journal_p50_us=${rank_us(journal, 500)} journal_p99_us=${rank_us(journal, 990)}")
+    } }
+    0
+}

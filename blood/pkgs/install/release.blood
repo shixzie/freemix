@@ -3,6 +3,11 @@ namespace freemix.install
 /// The release all programs of one installation share.
 pub const RELEASE: str = "0.1.0"
 
+/// The oldest systems on which the released Linux programs start. `systems_smoke.sh` runs
+/// them there, and `package.py` refuses programs that ask for a newer C library.
+pub const OLDEST_GLIBC: str = "2.34"
+pub const OLDEST_KERNEL: (u64, u64) = (5, 4)
+
 /// The answer to `--version`: the name and release, then one line for each
 /// wire this program speaks. `freemix-cli doctor` compares them, so that no
 /// helper of another release is taken for one of this.

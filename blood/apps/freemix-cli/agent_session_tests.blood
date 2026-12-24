@@ -8,7 +8,8 @@ priv fn agt_run(args: Vec<str>, input: str = "", token: str = OPERATOR) -> CliOu
     let env = std.sys.EnvMap.from([(REMOTE_TOKEN_ENV, token.clone()), (REMOTE_PIN_ENV, PIN)])?
     provide { std.sys.MemFs, VsSteps(AGT_POLL_NS), DtNet, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Random.Fixed } {
         std.sys.Stdio.Capture.feed_text(input)
-        let exit_code = agent_cli(args)
+        // `installation.check` finds a machine without any program here.
+        let exit_code = provide { std.sys.Process.Test } { agent_cli(args) }
         CliOutcome { exit_code, stdout: std.sys.Stdio.Capture.stdout_text()?, stderr: std.sys.Stdio.Capture.stderr_text()? }
     }
 }
@@ -88,7 +89,59 @@ priv fn agt_ok(out: CliOutcome) -> std.json.Value needs { std.r#test.Asserts } f
     std.r#test.assert_eq("agent standard error", out.stderr, "")
     assert out.exit_code == 0u8 && out.stdout.ends_with("\n")
     assert !out.stdout.contains(OPERATOR) && !out.stdout.contains(PIN)
-    asw_json(out.stdout)?
+    let value = asw_json(out.stdout)?
+    agt_fits(value)
+    value
+}
+
+/// Every answer of every test goes through here.
+priv fn agt_fits(value: std.json.Value) needs { std.r#test.Asserts } {
+    let .Some(method) = value.get_view("method") else { return }
+    // Only a change is answered with a receipt; the whole catalogue is slow to build.
+    let spec = agent_spec(method.as_str() ?? "", "", .Viewer, "", value.get_view("accepted").is_some())
+    let why = agt_misfit(agent_answer_schema(spec).0, value, "answer")
+    std.r#test.assert_eq("${spec.path} against its schema: ${why}", why, "")
+}
+
+/// The data of a reply as JSON, or what is wrong with it for its method.
+priv fn agt_shown(path: str, data: std.json.Value) -> str {
+    let r = AgentShape { text: "{${agent_answer_fields(path)}}", at: 0 }
+    let why = agt_misfit(shape_type(mut r, "").0, data, "data")
+    if why.is_empty() { data.encode() } else { dbg("${path} does not fit: ${why}") }
+}
+
+/// Where a value breaks its schema, or "". Knows what `agent_answer_schema` writes.
+priv fn agt_misfit(schema: std.json.Value, value: std.json.Value, at: str) -> str {
+    let .Some(kinds) = schema.get_view("type") else { return "" }
+    let kind = if value.is_null() { "null" } else if value.is_bool() { "boolean" } else if value.is_array() { "array" } else if value.is_object() { "object" }
+        else if value.as_str().is_some() { "string" } else if value.as_i64().is_some() || value.as_u64().is_some() { "integer" } else { "number" }
+    let allowed = kinds.as_str() == .Some(kind.clone())
+    if kinds.is_array() { for i in 0..kinds.len() { if (kinds.at(i) catch { _ => .Null }).as_str() == .Some(kind.clone()) { allowed = true } } }
+    if !allowed { return "${at} is ${kind}, not ${kinds.encode()}" }
+    if schema.get_view("pattern").is_some() && value.as_str() is .Some(text) {
+        let digits = if text.starts_with("-") { "${text[1..]}" } else { text.clone() }
+        if digits.is_empty() || !(std.bytes.of_str(digits).all { b => b >= '0' && b <= '9' }) { return "${at} is no whole number: ${text}" }
+    }
+    if value is .List { items } && schema.get_view("items") is .Some(item) {
+        for i in 0..items.len() {
+            let why = agt_misfit(item, items.get(i), "${at}[${i}]")
+            if !why.is_empty() { return why }
+        }
+    }
+    if value is .Object { keys, values } && schema.get_view("properties") is .Some(properties) {
+        for i in 0..keys.len() {
+            let .Some(one) = properties.get_view(keys.get(i)) else { return "${at}.${keys.get(i)} is not described" }
+            let why = agt_misfit(one, values.get(i), "${at}.${keys.get(i)}")
+            if !why.is_empty() { return why }
+        }
+        if schema.get_view("required") is .Some(required) {
+            for i in 0..required.len() {
+                let name = (required.at(i) catch { _ => .Null }).as_str() ?? ""
+                if value.get_view(name).is_none() { return "${at}.${name} is missing" }
+            }
+        }
+    }
+    ""
 }
 
 priv fn agt_err(out: CliOutcome, code: str) -> std.json.Value needs { std.r#test.Asserts } fails { AgentError } {

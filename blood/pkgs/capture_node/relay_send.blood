@@ -119,6 +119,8 @@ pub struct RelayNode {
     priv sounds: u64 = 0
     priv displaced: u64 = 0
     priv sent_bytes: u64 = 0
+    /// The way to the studio and back, or 0 until the studio has said it.
+    priv trip_us: u64 = 0
     priv returned: Vec<RelayHeard> = []
     priv next_return: u64 = 0
     priv heard: u64 = 0
@@ -357,9 +359,11 @@ pub fn RelayNode.picture(mut n: RelayNode, stream: u64, pts_ns: i64, captured_ns
         n.streams[i].pictures += 1
         n.streams[i].picture_pts = .Some(pts_ns)
         n.pictures += 1
+        // Asked before the pace is taken out, which knows the distance.
+        let room = relay_node_room(n, stream)
         if n.streams[i].pace.take() is .Some(pace) {
             let displaced: u64 = if n.streams[i].fresh.is_some() { 1 } else { 0 }
-            if displaced > 0 && !relay_node_room(n, stream) { pace.crowded = true }
+            if displaced > 0 && !room { pace.crowded = true }
             n.streams[i].pace = .Some(move pace)
             n.streams[i].fresh = .Some(RelayFresh { header, data: move data })
             n.displaced += displaced
@@ -370,10 +374,19 @@ pub fn RelayNode.picture(mut n: RelayNode, stream: u64, pts_ns: i64, captured_ns
     .Closed
 }
 
+/// How many pictures of a stream may be on their way: `window`, and for
+/// compressed ones those that the distance alone holds. A full window then means
+/// a full link and not a far studio.
+priv fn relay_node_window(n: RelayNode) -> u64 {
+    let far: u64 = 0
+    for s in n.streams { if s.pace is .Some(p) { far = std.num.max<u64>(far, p.far(n.trip_us)) } }
+    n.config.window + far
+}
+
 /// Whether the link can take another picture of this stream at once.
 priv fn relay_node_room(n: RelayNode, stream: u64) -> bool {
     let .Some(lane) = n.lane else { return false }
-    relay_flying(lane, stream) < n.config.window &&
+    relay_flying(lane, stream) < relay_node_window(n) &&
         !(lane.waiting.any { r => r.header.kind == .Picture && r.header.stream == stream })
 }
 
@@ -456,6 +469,7 @@ priv fn relay_node_control(mut n: RelayNode, body: [u8], now_ns: u64) fails { Re
             n.attempts = 0
             n.connections += 1
             n.last_stream = 0
+            n.trip_us = 0
             n.events.push(RelayNodeEvent.Connected { session, engine: engine.clone() })
             n.next_return = 0
             if n.config.speaker {
@@ -499,8 +513,10 @@ priv fn relay_node_control(mut n: RelayNode, body: [u8], now_ns: u64) fails { Re
                 n.events.push(RelayNodeEvent.Tally { stream, source: n.streams[i].source, preview, program })
             }
         }
-        .Ping { id } => {
+        .Ping { id, trip_us } => {
             if !live { fail RelayFault.Protocol }
+            // The least of this connection: what is queued only ever makes it longer.
+            if trip_us > 0 && (n.trip_us == 0 || trip_us < n.trip_us) { n.trip_us = trip_us }
             relay_say_studio(mut n, .Pong { id, node_ns: now_ns })?
         }
     }
@@ -589,7 +605,7 @@ priv fn relay_node_step(mut n: RelayNode, now_ns: u64) needs { RelayLink } fails
     if !(n.phase is .Greeting | .Live) { return }
     relay_node_read(mut n, now_ns)?
     let .Some(lane) = n.lane.take() else { fail RelayFault.Closed }
-    let wrote = try relay_write(mut lane, n.config.window, n.config.stall_ms * 1_000_000, now_ns)
+    let wrote = try relay_write(mut lane, relay_node_window(n), n.config.stall_ms * 1_000_000, now_ns)
     n.lane = .Some(move lane)
     wrote?
 }

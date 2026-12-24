@@ -1,0 +1,140 @@
+namespace freemix_cli_main
+
+// A change that names the state it is based on is of no use to an agent that
+// cannot read that state. These rules follow every such name back to the read
+// that it comes from.
+
+/// Names of a state that a client cannot make up. Every counter is one too.
+priv const REACH_NAMES: [str; 9] = ["run", "serial", "generation", "epoch", "fingerprint", "version", "take", "lobby", "titleRevision"]
+
+/// `next_id` and `nextId` are one name.
+priv fn reach_plain(name: str) -> str { std.text.ascii_lower_str(std.text.join(std.text.split(name, "_").map { part => "${part}" }, "")) }
+
+priv fn reach_state(p: AgentParam) -> bool { !p.optional && (p.kind == .Counter || REACH_NAMES.to_vec().contains(p.name)) }
+
+/// The methods that a text names, each with the word before " from ".
+priv fn reach_named(text: str, catalogue: Vec<AgentSpec>) -> Vec<(AgentSpec, str)> {
+    let out: Vec<(AgentSpec, str)> = []
+    for spec in catalogue {
+        let at = std.text.find(text, spec.path) ?? text.len()
+        if at == text.len() { continue }
+        // "cues.get" is not in "cues.getAll".
+        let end = at + spec.path.len()
+        if end < text.len() {
+            let next = std.text.byte(text, end)
+            if next >= 'a' && next <= 'z' || next >= 'A' && next <= 'Z' { continue }
+        }
+        let word = ""
+        if at >= 6 && text[at - 6..at] == " from " {
+            let from = at - 6
+            while from > 0 && std.text.byte(text, from - 1) != ' ' { from -= 1 }
+            // In quotes for 'next_id'.
+            for i in from..at - 6 { if std.text.byte(text, i) != '\'' { word = "${word}${text[i..i + 1]}" } }
+        }
+        out.push((spec.clone(), word))
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum ReachSeen { Missing, Perhaps, Always }
+
+/// Whether an answer has a field of this name, and whether something around it
+/// may be null. A field that is itself null says that there is no such state.
+priv fn reach_field(schema: std.json.Value, name: str, sure: bool) -> ReachSeen {
+    let best = ReachSeen.Missing
+    if schema.get_view("items") is .Some(items) { return reach_field(items.clone(), name, sure) }
+    let .Some(.Object { keys, values }) = schema.get_view("properties") else { return best }
+    for i in 0..keys.len() {
+        let inner = values.get(i).clone()
+        if reach_plain(keys.get(i)) == reach_plain(name) { best = if sure { .Always } else { .Perhaps } }
+        let nullable = inner.get_view("type") is .Some(.List { .. })
+        let deeper = reach_field(inner, name, sure && !nullable)
+        if deeper == .Always || (deeper == .Perhaps && best == .Missing) { best = deeper }
+        if best == .Always { return best }
+    }
+    best
+}
+
+/// Whether whoever has `role` may do at least what `other` may.
+priv fn reach_covers(role: freemix.protocol.Role, other: freemix.protocol.Role) -> bool {
+    role == other || role == .Admin ||
+        ((role.allows_edit() || !other.allows_edit()) && (role.allows_transition() || !other.allows_transition()) &&
+            (role.allows_audio() || !other.allows_audio()) && (role.allows_replay() || !other.allows_replay()))
+}
+
+/// Why an agent that may call `spec` cannot learn `p`, or "".
+priv fn reach_gap(spec: AgentSpec, p: AgentParam, catalogue: Vec<AgentSpec>) -> str {
+    let named = reach_named(p.about, catalogue)
+    if named.is_empty() {
+        // "serial in the mapping's detail" continues what another field says.
+        for other in spec.params { for row in reach_named(other.about, catalogue) { named.push((row.0.clone(), "")) } }
+        for row in reach_named(spec.about, catalogue) { named.push((row.0.clone(), "")) }
+    }
+    if named.is_empty() { return "nothing says where ${p.name} is read" }
+    let why = ""
+    for row in named {
+        let source = row.0.clone()
+        if source.path == spec.path { continue }
+        if !(source.grant is "inspect" | "graphics-read") && source.grant != spec.grant { why = "${p.name} is in ${source.path}, which needs the grant ${source.grant}"; continue }
+        if source.role == .Admin && spec.role != .Admin { why = "${p.name} is in ${source.path}, which needs an administrator"; continue }
+        // Every answer has the revision that it was read at.
+        if p.name == "at" { return "" }
+        let r = AgentShape { text: "{${agent_answer_fields(source.path)}}", at: 0 }
+        let schema = shape_type(mut r, "").0
+        let seen = reach_field(schema.clone(), p.name, true)
+        if seen == .Missing && !row.1.is_empty() { seen = reach_field(schema, row.1, true) }
+        match seen {
+            .Always => return "",
+            // The daemon leaves out what a role may not see. The role of the change sees what the change needs.
+            .Perhaps => { if reach_covers(source.role, spec.role) { return "" }; why = "${p.name} may be missing from ${source.path} for ${source.role.token()}, and the change is for ${spec.role.token()}" },
+            .Missing => { why = "${p.name} is not in the answer of ${source.path}" },
+        }
+    }
+    why
+}
+
+test "agent catalogue: whoever may make a change can read the state that it must name" {
+    let catalogue = agent_catalogue()
+    let bad: Vec<str> = []
+    let states: u64 = 0
+    for spec in catalogue {
+        if !spec.write { continue }
+        for p in spec.params {
+            if !reach_state(p) { continue }
+            states += 1
+            let why = reach_gap(spec, p, catalogue)
+            if !why.is_empty() { agent_problem(mut bad, spec.path, why) }
+        }
+    }
+    agent_none("states", bad)
+    assert states >= 60
+}
+
+test "agent catalogue: an ID comes from a read that whoever needs it may make" {
+    let catalogue = agent_catalogue()
+    let bad: Vec<str> = []
+    for spec in catalogue {
+        if !spec.write { continue }
+        for p in spec.params {
+            if p.optional || p.kind != .Id || reach_state(p) { continue }
+            let named = reach_named(p.about, catalogue)
+            if named.is_empty() { continue }
+            if !(named.any { row => (row.0.grant is "inspect" | "graphics-read" || row.0.grant == spec.grant) && (row.0.role != .Admin || spec.role == .Admin) }) {
+                agent_problem(mut bad, spec.path, "${p.name} cannot be read")
+            }
+        }
+    }
+    agent_none("IDs", bad)
+}
+
+/// The catalogue as it was when no agent could move a data feed.
+test "agent catalogue: a state that the reader's role does not see is found" {
+    let serial = agent_param("serial", .Counter, "serial in the mapping's detail.")
+    let change = agent_run_spec("data.select", "Move a mapping.", .Graphics, "edit", [agent_param("mapping", .Id, "Mapping from feeds.mappings."), serial.clone()])
+    assert reach_gap(change, serial, agent_catalogue()) == "serial may be missing from feeds.mappings for operator, and the change is for graphics"
+    let lost = agent_param("serial", .Counter, "serial of the thing.")
+    assert reach_gap(agent_run_spec("x.y", "Moves.", .Graphics, "edit", [lost.clone()]), lost, agent_catalogue()) == "nothing says where serial is read"
+    let other = agent_param("run", .Counter, "run from shortcuts.list.")
+    assert reach_gap(agent_run_spec("x.y", "Moves.", .Graphics, "edit", [other.clone()]), other, agent_catalogue()) == "run is not in the answer of shortcuts.list"
+}

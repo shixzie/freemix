@@ -435,6 +435,7 @@ pub fn dispatch_managed_line(
         .BrowserPagesRequest(request) => dispatch_browser_pages(mut core, index, session_id, request, now_ms),
         .DrawBoardsRequest(request) => dispatch_draw_boards(mut core, index, session_id, request, now_ms),
         .DrawOrderRequest(request) => dispatch_draw_order(mut core, index, session_id, request, now_ms),
+        .VmixFunctionsRequest(request) => dispatch_vmix_functions(mut core, index, session_id, request, now_ms),
         .StatisticsRequest(request) => dispatch_statistics(mut core, index, session_id, request, now_ms),
         .SurfaceDeskRequest(request) => dispatch_surface_desk(mut core, index, session_id, request, now_ms),
         .AdmissionRequest(request) => dispatch_admission(mut core, index, session_id, request, now_ms),

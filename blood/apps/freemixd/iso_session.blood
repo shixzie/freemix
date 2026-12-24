@@ -267,6 +267,27 @@ priv fn session_idle(live: MediaState) -> bool {
     !(live.destinations.any { d => records_file(d) && d.status.desired && !d.latched })
 }
 
+priv fn sheet_of(movie: str) -> Option<freemix.record.ArrivalSheet> needs { std.sys.Fs } {
+    let .Ok(raw) = (try std.sys.Fs.read_regular_bounded_nofollow(freemix.record.arrival_sheet_path(movie), 65_536)) else { return .None }
+    freemix.record.read_arrival_sheet(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+/// The worker writes a sheet beside each movie as soon as it knows its place, and the sheet names the session.
+priv fn note_copies(watch: DirectWatch, mut log: freemix.record.SessionLog) needs { std.sys.Fs } {
+    for (input, path, other) in watch.places {
+        let dirs = [freemix.persistence.path_parent(path)].to_vec()
+        if other is .Some(dir) { dirs.push(dir.clone()) }
+        for dir in dirs {
+            let .Ok(entries) = (try std.sys.Fs.list(dir)) else { continue }
+            for e in entries {
+                let movie = std.path.join(dir, e.name)
+                if e.kind != .File || !e.name.ends_with(".mp4") || !freemix.live_sink.recording_has(path, e.name) || log.has_copy(movie) { continue }
+                if sheet_of(movie) is .Some(s) && s.session == log.id && s.input == input { log.copied(input, movie) }
+            }
+        }
+    }
+}
+
 /// Collects finished files, stores the manifest when it is due and ends the
 /// session once nothing records. `last` treats every encoder as gone.
 priv fn settle_session(mut live: MediaState, last: bool, now_ms: u64) needs { std.sys.Fs, std.sys.Stdio } {
@@ -298,6 +319,7 @@ priv fn settle_session(mut live: MediaState, last: bool, now_ms: u64) needs { st
             let (pieces, _) = session_pieces(slot, 0, false)
             log.found(slot.take, pieces, false, false)
         }
+        note_copies(live.direct, mut log)
         store_session(mut live.session, log, done)
         live.session.dirty = false
         live.session.saved_ms = now_ms

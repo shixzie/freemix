@@ -1,0 +1,104 @@
+namespace freemix.data
+
+// Formats with a structure of their own are tried in another process first: a
+// fault in a parser ends the process it runs in, and that must not be the show.
+//
+// Tried first: workbooks, SQLite files, XML with its XPath, HTML and RSS. Each
+// unpacks, follows offsets or nests, and none arrives many times a second.
+// Read here at once: CSV, TSV, JSON, plain text, chat lines and the rows of a
+// database. They go through one pass over text with fixed limits, may change
+// ten times a second, and a process for each change would take the place of the
+// title edits that share the checker. Their proof is the `hostile:` tests.
+
+/// Says whether a payload may be parsed in this process. The default allows
+/// everything, for hosts without a second process.
+pub shareable service ProviderTrial default ProviderTrial.Off {
+    fn refuse(payload: [u8]) -> Option<ProviderFault>
+}
+
+pub layer ProviderTrial.Off: ProviderTrial {
+    fn refuse(payload: [u8]) -> Option<ProviderFault> { .None }
+}
+
+@derive(std.Json)
+priv struct TrialNote {
+    kind: str
+    text: Option<str> = .None
+    index: u64 = 0
+    columns: Vec<str> = []
+    column: Option<str> = .None
+    equals: str = ""
+    limit: u64 = 0
+}
+
+/// How to parse, for the other process. `None`: this format is parsed here.
+priv fn trial_note(format: ProviderFormat) -> Option<TrialNote> {
+    match format {
+        .Table(.Xlsx { sheet }) => .Some(TrialNote { kind: "xlsx", text: sheet.clone() })
+        .Table(.Ods { sheet }) => .Some(TrialNote { kind: "ods", text: sheet.clone() })
+        .SheetAt { ods, index } => .Some(TrialNote { kind: if ods { "ods_at" } else { "xlsx_at" }, index })
+        .Table(.HtmlTable(_)) => .Some(TrialNote { kind: "html" })
+        .Table(.Feed(_)) => .Some(TrialNote { kind: "feed" })
+        .XmlRows { row_xpath } => .Some(TrialNote { kind: "xml", text: .Some(row_xpath.clone()) })
+        .Sqlite(query) => {
+            let note = TrialNote { kind: "sqlite", text: .Some(query.table.clone()), columns: query.columns.clone(), limit: query.limit }
+            if query.filter is .Some(only) {
+                note.column = .Some(only.column.clone())
+                note.equals = only.equals.clone()
+            }
+            .Some(note)
+        }
+        _ => .None
+    }
+}
+
+priv fn trial_format(note: TrialNote) -> Option<ProviderFormat> {
+    match note.kind {
+        "xlsx" => .Some(.Table(.Xlsx { sheet: note.text.clone() }))
+        "ods" => .Some(.Table(.Ods { sheet: note.text.clone() }))
+        "xlsx_at" => .Some(.SheetAt { ods: false, index: note.index })
+        "ods_at" => .Some(.SheetAt { ods: true, index: note.index })
+        "html" => .Some(.Table(.HtmlTable(ParseLimits.default())))
+        "feed" => .Some(.Table(.Feed(ParseLimits.default())))
+        "xml" => .Some(.XmlRows { row_xpath: (note.text ?? "").clone() })
+        "sqlite" => {
+            let filter: Option<SqliteFilter> = match note.column {
+                .Some(column) => .Some(SqliteFilter { column: column.clone(), equals: note.equals.clone() })
+                .None => .None
+            }
+            .Some(.Sqlite(SqliteQuery { table: (note.text ?? "").clone(), columns: note.columns.clone(), filter, limit: note.limit }))
+        }
+        _ => .None
+    }
+}
+
+/// The payload with a note of its format in front, for [[ProviderTrial]].
+priv fn trial_pack(format: ProviderFormat, bytes: [u8]) -> Option<Vec<u8>> {
+    let .Some(note) = trial_note(format) else { return .None }
+    let text = std.json.encode(note)
+    let out = std.bytes.Bytes.with_capacity(4 + text.len() + bytes.len)
+    out.push_u32_be(text.len().to_u32())
+    out.push_str(text)
+    out.push_bytes(bytes)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// The other process parses here what [[ProviderTrial]] was given. The rows are
+/// dropped; that it ends well is the whole answer.
+pub fn try_provider_payload(packed: [u8]) {
+    if packed.len < 4 { return }
+    let size = std.bytes.load_u32_be(packed, 0).to_u64()
+    if size > packed.len - 4 { return }
+    let note = std.json.decode_bytes<TrialNote>(packed[4..4 + size]) catch { _ => return }
+    let .Some(format) = trial_format(note) else { return }
+    let _ = try provider_parse(format, .None, packed[4 + size..packed.len])
+}
+
+/// Parses after the trial, where the format has one.
+priv fn provider_try(format: ProviderFormat, schema: Option<TableSchema>, bytes: [u8]) -> DataTable
+    needs { ProviderTrial } fails { ProviderFault } {
+    if trial_pack(format, bytes) is .Some(packed) {
+        if ProviderTrial.refuse(packed.view_of()) is .Some(fault) { fail fault }
+    }
+    provider_parse(format, schema, bytes)?
+}

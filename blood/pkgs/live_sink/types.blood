@@ -110,6 +110,14 @@ pub struct SinkSpec {
     pub rung: Option<SinkRung> = .None
     /// The directory of an `Hls` target is there already and was made ready by `resume_hls`.
     pub resume: Option<HlsResume> = .None
+    /// An `Hls` target for viewers who wait less: fragmented MP4 whose segments are listed in parts of a fifth
+    /// of a second. H.264 in 8 bits with one stereo track.
+    pub low_latency: bool = false
+    /// No true peak of the first stereo pair goes over this, in thousandths of a dBTP. The sound stays
+    /// with its pictures. `None` writes what `push` was given.
+    pub ceiling_millidb: Option<i64> = .None
+    /// The sink before this one in a recording of several files, so that the gain does not jump at the join.
+    pub after: Option<SinkHandle> = .None
 }
 
 @derive(Copy, Eq)
@@ -320,6 +328,8 @@ priv fn check_host(host: str) fails { SinkError } {
     }
 }
 
+priv const BACKUP_QUERY: str = "?backup=1"
+
 /// The `app[/instance]` part of a checked RTMP URL.
 priv fn rtmp_app(url: str) -> str fails { SinkError } {
     let secure = url.starts_with("rtmps://")
@@ -331,9 +341,14 @@ priv fn rtmp_app(url: str) -> str fails { SinkError } {
     check_host(host)?
     if slash + 1 >= rest.len() { bad("url has no application")? }
     let app = rest[slash + 1..].clone()
-    if app.len() > 500 || app.ends_with("/") || app.starts_with("/") { bad("url has an invalid application")? }
-    // No query, user or escape: those are where a key could hide in plain sight.
-    for b in std.bytes.of_str(app) {
+    // Some services print their address with a slash at the end.
+    if app.ends_with("/") && !app.contains("?") { app = app[0..app.len() - 1].clone() }
+    if app.is_empty() || app.len() > 500 || app.ends_with("/") || app.starts_with("/") { bad("url has an invalid application")? }
+    // No query, user or escape: those are where a key could hide in plain sight. The one exception is the
+    // query of YouTube's backup server, which is the same for everybody.
+    let plain = if app.ends_with(BACKUP_QUERY) { app[0..app.len() - BACKUP_QUERY.len()].clone() } else { app.clone() }
+    if plain.is_empty() || plain.ends_with("/") { bad("url has an invalid application")? }
+    for b in std.bytes.of_str(plain) {
         let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
             b == '.' || b == '-' || b == '_' || b == '/'
         if !ok { bad("url application may hold only letters, digits and . - _ /")? }
@@ -368,6 +383,9 @@ pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
     check_picture(spec)?
     check_deep(spec)?
     check_rung(spec)?
+    if spec.low_latency && (!(spec.target is .Hls { .. }) || spec.rung.is_some() || spec.tracks.is_some() || spec.deep.is_some() || spec.encoder.codec() != .H264) {
+        bad("low latency needs an HLS target of its own with H.264 in 8 bits and one stereo track")?
+    }
     if spec.tracks is .Some(tracks) { check_sink_tracks(tracks, spec.target, spec.recording)? }
     between(spec.fps_num, 1, 1_000_000, "fps_num")?
     between(spec.fps_den, 1, 1_000_000, "fps_den")?
@@ -396,6 +414,7 @@ pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
             check_path(dir)?
             check_period(seconds, spec)?
             between(window, 0, 10_000, "window")?
+            if spec.low_latency && window > 0 && window < 4 { bad("a low-latency window needs at least 4 segments")? }
         }
         .Cmaf { dir } => {
             check_path(dir)?

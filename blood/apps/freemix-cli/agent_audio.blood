@@ -44,7 +44,7 @@ priv fn agent_audio_mixer_specs(mut out: Vec<AgentSpec>) {
     let sides = "Hundredths of a percent: -${side} is left, 0 the centre, ${side} right."
     let restarts = "Restarts the strip's filters and plugins, so avoid it while the strip is audible."
 
-    out.push(agent_spec("mixer.get", "Read input strips with faders, mutes, solos, aux sends and processing switches, and the Master and aux bus faders.",
+    out.push(agent_spec("mixer.get", "Read input strips with faders, mutes, solos, aux sends and processing switches, the strip groups, and the Master and aux bus faders. A muted strip says in still_heard where its sound still goes: solo, headphones, iso, track, intercom, producer or alias.",
         .Audio, "inspect", false, agent_audio_page("strip")))
     out.push(agent_spec("mixer.buses", "Read the project's audio buses with their faders and mutes, and the Master and aux bus faders.",
         .Audio, "inspect", false, agent_audio_page("bus")))
@@ -52,10 +52,10 @@ priv fn agent_audio_mixer_specs(mut out: Vec<AgentSpec>) {
         .Graphics, "inspect", false, [agent_param("input", .Id, "Input ID.")]))
 
     out.push(agent_audio_strip_spec("gain", "Set the fader of an input strip. Heard at once.", [gain.clone()]))
-    out.push(agent_audio_strip_spec("mute", "Mute or unmute an input strip. Heard at once.", [muted.clone()]))
+    out.push(agent_audio_strip_spec("mute", "Mute or unmute an input strip. It leaves every mix within 5 ms; its own recordings, solo, headphones and intercom keys still carry it: see still_heard in mixer.get.", [muted.clone()]))
     out.push(agent_audio_strip_spec("solo", "Solo an input strip or end its solo. If the project solos in place, this silences the other strips on Program.",
         [agent_param("soloed", .Flag, "true solos it, false ends it.")]))
-    out.push(agent_spec("mixer.clear_solo", "End the solo of every input strip. Group solos stay.", .Audio, "audio", true))
+    out.push(agent_spec("mixer.clear_solo", "End the solo of every input strip and strip group.", .Audio, "audio", true))
     out.push(agent_audio_strip_spec("follow_video", "Choose whether a strip is only heard while its input is on air.",
         [agent_param("follow_video", .Flag, "true follows the picture, false is always open.")]))
     out.push(agent_audio_strip_spec("pan", "Set the pan of an input strip.", [agent_param("pan_bp", .Int { low: -side, high: side }, sides)]))
@@ -93,6 +93,8 @@ priv fn agent_audio_mixer_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("mixer.aux_mute", "Mute or unmute an aux bus.", .Audio, "audio", true, [aux.clone(), muted]))
     out.push(agent_spec("mixer.aux_name", "Rename an aux bus. A project edit.", .Graphics, "edit", true, [aux,
         agent_param("name", .Text { bytes: freemix.protocol.MAX_MIXER_AUX_NAME_BYTES }, "New name, without control characters.")]))
+
+    agent_audio_group_specs(mut out)
 
     let most = freemix.protocol.MAX_CHANNEL_PATCH_CHANNELS.to_i64()
     let channels = agent_param("channels", .Int { low: 1, high: most },
@@ -347,6 +349,8 @@ priv fn agent_audio_mixer_command(name: str, args: std.json.Value) -> freemix.pr
     let top = freemix.protocol.MAX_MIXER_GAIN_MILLIDB
     match name {
         "clear_solo" => return .ClearSolo,
+        "group_create" | "group_name" | "group_add" | "group_remove" | "group_delete" | "group_gain" | "group_mute" | "group_solo" =>
+            return agent_audio_group_command(name, args)?,
         "bus_gain" => return .Bus {
             bus: freemix.protocol.WireBusId { value: agent_id(args, "bus")? }, change: .Gain { gain_millidb: agent_audio_gain(args, "gain_millidb", top)? },
         },
@@ -365,6 +369,43 @@ priv fn agent_audio_mixer_command(name: str, args: std.json.Value) -> freemix.pr
     }
     let change = agent_audio_strip_change(name, args)?
     .Strip { input: agent_audio_input(args)?, change }
+}
+
+/// Every method takes the group's number, as mixer.get lists all four.
+priv fn agent_audio_group_specs(mut out: Vec<AgentSpec>) {
+    let group = agent_param("group", .Int { low: 1, high: freemix.protocol.MIXER_GROUPS.to_i64() }, "Strip group 1 to 4, from groups in mixer.get.")
+    let input = agent_param("input", .Id, "Input ID.")
+    let name = agent_param("name", .Text { bytes: freemix.protocol.MAX_MIXER_LABEL_BYTES }, "Name, without control characters.")
+    out.push(agent_spec("mixer.group_create", "Create a strip group: one fader, mute and solo over several strips, which keep their own values. Take a number whose used is false in mixer.get.",
+        .Graphics, "edit", true, [group.clone(), name.clone()]))
+    out.push(agent_spec("mixer.group_name", "Rename a strip group. A project edit.", .Graphics, "edit", true, [group.clone(), name]))
+    out.push(agent_spec("mixer.group_add", "Put a strip into a strip group. The group's fader, mute and solo then apply to it at once. Refused if the strip is in another group: remove it there first.",
+        .Graphics, "edit", true, [group.clone(), input.clone()]))
+    out.push(agent_spec("mixer.group_remove", "Take a strip out of its strip group. It then sounds at its own level, also if the group is muted.",
+        .Graphics, "edit", true, [group.clone(), input]))
+    out.push(agent_spec("mixer.group_delete", "Delete a strip group. Its strips stay and sound at their own levels, also if the group was muted.", .Graphics, "edit", true, [group.clone()]))
+    out.push(agent_spec("mixer.group_gain", "Set the fader of a strip group. It is added to the level of each of its strips, whose own faders do not move.", .Audio, "audio", true, [group.clone(),
+        agent_audio_gain_param("gain_millidb", "Thousandths of a dB. 0 changes nothing.", freemix.protocol.MAX_MIXER_GAIN_MILLIDB)]))
+    out.push(agent_spec("mixer.group_mute", "Mute or unmute a strip group. All of its strips leave every mix together, within 5 ms; their own mutes do not change.", .Audio, "audio", true, [group.clone(),
+        agent_param("muted", .Flag, "true mutes, false unmutes.")]))
+    out.push(agent_spec("mixer.group_solo", "Solo a strip group or end its solo. If the project solos in place, this silences the strips outside it on Program.", .Audio, "audio", true, [group,
+        agent_param("soloed", .Flag, "true solos it, false ends it.")]))
+}
+
+priv fn agent_audio_group_command(name: str, args: std.json.Value) -> freemix.protocol.MixerCommand fails { AgentError } {
+    let group = agent_audio_int(args, "group", 1, freemix.protocol.MIXER_GROUPS.to_i64())?.to_u8()
+    let change: freemix.protocol.MixerGroupChange = match name {
+        "group_create" => .Create { name: agent_text(args, "name")? },
+        "group_name" => .Name { name: agent_text(args, "name")? },
+        "group_add" => .Strip { input: agent_audio_input(args)?, member: true },
+        "group_remove" => .Strip { input: agent_audio_input(args)?, member: false },
+        "group_delete" => .Delete,
+        "group_gain" => .Gain { gain_millidb: agent_audio_gain(args, "gain_millidb", freemix.protocol.MAX_MIXER_GAIN_MILLIDB)? },
+        "group_mute" => .Mute { muted: agent_bool(args, "muted")? },
+        "group_solo" => .Solo { soloed: agent_bool(args, "soloed")? },
+        _ => fail agent_unsupported(),
+    }
+    .Group { group, change }
 }
 
 priv fn agent_audio_member(args: std.json.Value) -> freemix.protocol.MicDeskMember fails { AgentError } {

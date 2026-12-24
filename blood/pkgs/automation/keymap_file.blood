@@ -14,7 +14,7 @@ namespace freemix.automation
 // is written is read back to the same keymap.
 
 pub const KEYMAP_KIND: str = "freemix-keymap"
-pub const KEYMAP_MAX_FILE_BYTES: u64 = 131_072
+pub const KEYMAP_MAX_FILE_BYTES: u64 = 524_288
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)

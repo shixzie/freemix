@@ -119,3 +119,83 @@ test "portal: hostile bus messages are refused by kind" {
     let many = DbusInbox { bytes: dbus_encode(long) }
     assert (try many.next()) is .Err(.TooMany)
 }
+
+test "portal: while a desktop starts, no message lets the bus start its portal" {
+    for wake in [true, false] {
+        let c = portal_client(1000, PortalWish { wake })
+        c.outbox = []
+        c.inbox.bytes.push_bytes(std.bytes.of_str("OK 0123456789abcdef0123456789abcdef\r\nAGREE_UNIX_FD\r\n"))
+        let spare: Vec<i32> = []
+        c.advance(mut spare)?
+        // The first message comes after the last line of the greeting.
+        let text = std.bytes.of_str("BEGIN\r\n")
+        let at = 0u64
+        while c.outbox[at..at + text.len()].to_vec() != text { at += 1 }
+        at += text.len()
+        assert c.outbox[at] == 108 && c.outbox[at + 1] == 1 && c.outbox[at + 2] == (if wake { 0u8 } else { 2u8 })
+    }
+}
+
+/// A bus that answers each call of the client with the next row: the signature and value, or an error's name.
+priv fn rtkit_talk(mut c: RtkitClient, answers: [(str, Option<DbusValue>)]) -> Vec<DbusMessage> fails { PortalFault } {
+    assert std.text.from_utf8_lossy(c.outbox.view_of()) == "\0AUTH EXTERNAL 31303030\r\n"
+    c.outbox = []
+    c.inbox.bytes.push_bytes(std.bytes.of_str("OK 0123\r\n"))
+    c.advance()?
+    assert std.text.from_utf8_lossy(c.outbox[0..7]) == "BEGIN\r\n"
+    c.outbox.consume(7)
+    let calls: Vec<DbusMessage> = []
+    for row in answers {
+        if c.stage == .Limit { c.limited(true) }
+        let q = DbusInbox { bytes: c.outbox.clone() }
+        c.outbox = []
+        let .Some(m) = (q.next() catch { f => fail PortalFault.Wire(f) }) else { assert false; return calls }
+        assert q.bytes.is_empty()
+        let reply = DbusMessage { kind: .Return, serial: 90, reply_to: m.serial, sender: ":1.2" }
+        if row.1 is .Some(value) { reply.signature = row.0.clone(); reply.body = [value.clone()].to_vec() }
+        else if !row.0.is_empty() { reply.kind = .Error; reply.error = row.0.clone() }
+        calls.push(m.clone())
+        // An answer to somebody else first, and then the real one in two pieces.
+        c.inbox.bytes.push_bytes(dbus_encode(DbusMessage { kind: .Return, serial: 91, reply_to: m.serial + 7 }))
+        let bytes = dbus_encode(reply)
+        c.inbox.bytes.push_bytes(bytes[0..9])
+        c.advance()?
+        c.inbox.bytes.push_bytes(bytes[9..])
+        c.advance()?
+    }
+    calls
+}
+
+priv fn rtkit_has(signature: str, value: DbusValue) -> (str, Option<DbusValue>) { ("v", .Some(.Variant { signature: signature.clone(), value: [value.clone()].to_vec() })) }
+
+priv fn rtkit_hello() -> (str, Option<DbusValue>) { ("s", .Some(.Text(":1.9"))) }
+priv fn rtkit_denies() -> (str, Option<DbusValue>) { ("org.freedesktop.DBus.Error.AccessDenied", .None) }
+
+test "realtime kit: the thread gets what the service allows, and the lesser right when it refuses the greater" {
+    let c = rtkit_client(1000, 4321)
+    let calls = rtkit_talk(mut c, [rtkit_hello(), rtkit_has("i", .Int(20)), rtkit_has("x", .Long(150_000)), rtkit_has("i", .Int(-15)), ("", .None)])?
+    assert c.stage == .GrantedRealTime && c.done() && c.burst_us == 150_000
+    assert calls.map { m => m.member.clone() } == ["Hello", "Get", "Get", "Get", "MakeThreadRealtime"].to_vec()
+    assert calls[4].signature == "tu" && calls[4].body == [DbusValue.Long(4321), .Uint(20)].to_vec() && calls[4].destination == RTKIT_NAME
+
+    let old = rtkit_client(1000, 5)
+    // It tells none of its limits: then its own defaults count.
+    let words = rtkit_talk(mut old, [rtkit_hello(), rtkit_denies(), rtkit_denies(), rtkit_has("i", .Int(-5)), rtkit_denies(), ("", .None)])?
+    assert old.stage == .GrantedRaised && old.burst_us == 200_000
+    assert words[5].member == "MakeThreadHighPriority" && words[5].body == [DbusValue.Long(5), .Int(-5)].to_vec()
+
+    let never = rtkit_client(1000, 5)
+    let _ = rtkit_talk(mut never, [rtkit_hello(), rtkit_has("i", .Int(20)), rtkit_has("x", .Long(150_000)), rtkit_has("i", .Int(-15)), rtkit_denies(), rtkit_denies()])?
+    assert never.stage == .Refused && never.done()
+}
+
+test "realtime kit: an absent service is a fault, and without the limit on processor time only the lesser right is asked for" {
+    let absent = rtkit_client(1000, 5)
+    let result = try rtkit_talk(mut absent, [rtkit_hello(), ("org.freedesktop.DBus.Error.ServiceUnknown", .None)])
+    assert result.is_err() && !absent.done()
+    let c = rtkit_client(1000, 5)
+    let _ = rtkit_talk(mut c, [rtkit_hello(), rtkit_has("i", .Int(20)), rtkit_has("x", .Long(150_000)), rtkit_has("i", .Int(-15))])?
+    assert c.stage == .Limit
+    c.limited(false)
+    assert c.stage == .Raised
+}

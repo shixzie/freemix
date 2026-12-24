@@ -27,6 +27,14 @@ priv fn surface_level(show: freemix.engine.ShowState, target: freemix.automation
             gain = row.gain_millidb
             muted = row.muted
         }
+        // A free group has nothing to show or to move.
+        .Group(group) => {
+            let .Some(row) = show.strip_group(group) else { return .None }
+            if !freemix.engine.strip_group_used(show, group) { return .None }
+            let level: i64 = row.gain
+            gain = level
+            muted = row.muted
+        }
     }
     let low = freemix.protocol.MIN_MIXER_GAIN_MILLIDB.to_i64()
     let high = freemix.protocol.MAX_MIXER_SEND_MILLIDB.to_i64()
@@ -44,7 +52,7 @@ pub fn surface_view(core: freemix.control.ControlCore, media: std.sync.Mutex<Med
     let view = freemix.automation.SurfaceView {
         show: "${server.engine_id}/${server.project_id}/${server.state_epoch}/${server.log_id}",
         revision: core.revision(), frame: show.current_frame,
-        program: show.current_program(), preview: show.current_preview(),
+        program: show.current_program(), preview: show.current_preview(), clock: freemix.engine.house_display(show),
     }
     if show.switcher.mix(1) is .Some(main) {
         surface_add(mut view.on_air, main.program)

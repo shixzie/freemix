@@ -1,0 +1,132 @@
+namespace freemix.protocol
+
+// Data feeds that are added while the daemon runs. The operator's launch file
+// says from where: names of folders, public hosts and secrets. An order names
+// one of these and what is below it, so it can reach nothing else, and no
+// answer holds a folder's path or a secret.
+
+pub const MAX_FEED_GRANTS: u64 = 16
+pub const MAX_FEED_PATH_BYTES: u64 = 512
+pub const MAX_FEED_URL_BYTES: u64 = 2_048
+/// What a test shows of a source.
+pub const FEED_TEST_ROWS: u64 = 5
+pub const FEED_TEST_COLUMNS: u64 = 32
+
+/// One file or one HTTPS address, and how to read it.
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskSpec {
+    pub id: str
+    /// The name of a granted folder, and the file below it.
+    @std.Json(omit_empty: true) pub folder: Option<str> = .None
+    @std.Json(omit_empty: true) pub path: Option<str> = .None
+    /// An address on a granted host, and the name of the secret for it.
+    @std.Json(omit_empty: true) pub url: Option<str> = .None
+    @std.Json(omit_empty: true) pub secret: Option<str> = .None
+    /// `csv`, `tsv`, `json`, `text`, `xml`, `html`, `feed`, `xlsx`, `ods` or `sqlite`.
+    pub format: str
+    /// A workbook's sheet; without it the first one.
+    @std.Json(omit_empty: true) pub sheet: Option<str> = .None
+    /// The table of an SQLite file.
+    @std.Json(omit_empty: true) pub table: Option<str> = .None
+    /// Which XML elements are rows.
+    @std.Json(omit_empty: true) pub rows_xpath: Option<str> = .None
+    pub interval_ms: u64 = 5_000
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskBindField { pub field: u64, pub column: str, pub kind: str }
+
+/// Maps one row of a source to the fields of one title.
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskBind {
+    pub id: str
+    pub source: str
+    pub input: WireInputId
+    pub fields: Vec<FeedDeskBindField>
+    /// Counted from 0. Or the row whose cell in `key_column` reads `key`.
+    @std.Json(omit_empty: true) pub row: Option<u64> = .None
+    @std.Json(omit_empty: true) pub key_column: Option<str> = .None
+    @std.Json(omit_empty: true) pub key: Option<str> = .None
+    /// Whether the title is emptied when the row is gone. It keeps it otherwise.
+    pub clear_when_missing: bool = false
+}
+
+/// What may be added, and what has been. Names only.
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskGrants {
+    pub folders: Vec<str>
+    pub hosts: Vec<str>
+    pub secrets: Vec<str>
+    /// Sources of the launch file that may be mapped to more titles.
+    pub open: Vec<str>
+    /// These and `mappings` were added.
+    pub sources: Vec<str>
+    pub mappings: Vec<str>
+    /// False while what was added is not on disk: a restart would forget it.
+    pub saved: bool
+}
+
+/// What a source gives, read once and kept nowhere.
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskTest {
+    pub id: str
+    /// False while it is being read. Ask again.
+    pub ready: bool
+    /// The refusal a source would show, as in `FeedDeskSourceDetail.fault`.
+    pub fault: Option<str>
+    pub columns: Vec<str>
+    pub more_columns: u32
+    pub rows: u64
+    /// The first rows, cut to short text.
+    pub sample: Vec<Vec<str>>
+}
+
+pub fn FeedDeskTest.validate(t: FeedDeskTest) fails { WireError } {
+    if !feed_desk_id(t.id) { fail bad_feed("source") }
+    if t.columns.len() > FEED_TEST_COLUMNS || t.sample.len() > FEED_TEST_ROWS || t.sample.len() > t.rows { fail bad_feed("sample") }
+    if t.fault is .Some(code) && (!feed_desk_token(code) || !t.sample.is_empty() || !t.ready) { fail bad_feed("fault") }
+    if !t.ready && !t.columns.is_empty() { fail bad_feed("ready") }
+    for name in t.columns { if name.len() > MAX_FEED_VALUE_BYTES { fail bad_feed("columns") } }
+    for row in t.sample {
+        if row.len() != t.columns.len() { fail bad_feed("sample") }
+        for cell in row { if cell.len() > MAX_FEED_VALUE_BYTES { fail bad_feed("sample") } }
+    }
+}
+
+pub fn FeedDeskGrants.validate(g: FeedDeskGrants) fails { WireError } {
+    for list in [g.folders.clone(), g.secrets.clone()] {
+        if list.len() > MAX_FEED_GRANTS { fail bad_feed("grants") }
+        for name in list { if !feed_desk_id(name) { fail bad_feed("grants") } }
+    }
+    if g.hosts.len() > MAX_FEED_GRANTS || (g.hosts.any { h => !feed_desk_text(h, 253) }) { fail bad_feed("hosts") }
+    if g.sources.len() > MAX_FEED_SOURCES || g.open.len() > MAX_FEED_SOURCES || g.mappings.len() > MAX_FEED_MAPPINGS { fail bad_feed("added") }
+    for name in g.open { if !feed_desk_id(name) { fail bad_feed("open") } }
+    for name in g.sources { if !feed_desk_id(name) { fail bad_feed("added") } }
+    for name in g.mappings { if !feed_desk_id(name) { fail bad_feed("added") } }
+}
+
+priv fn feed_optional(text: Option<str>, limit: u64) -> bool { if text is .Some(t) { feed_desk_text(t, limit) } else { true } }
+
+/// The shape only. Whether it is granted is for the daemon to say.
+pub fn FeedDeskSpec.validate(s: FeedDeskSpec) fails { WireError } {
+    if !feed_desk_id(s.id) { fail bad_feed("source") }
+    if s.folder.is_some() == s.url.is_some() || s.folder.is_some() != s.path.is_some() || (s.secret.is_some() && s.url.is_none()) { fail bad_feed("place") }
+    if s.folder is .Some(name) && !feed_desk_id(name) { fail bad_feed("folder") }
+    if s.secret is .Some(name) && !feed_desk_id(name) { fail bad_feed("secret") }
+    if !feed_optional(s.path, MAX_FEED_PATH_BYTES) { fail bad_feed("path") }
+    if !feed_optional(s.url, MAX_FEED_URL_BYTES) { fail bad_feed("url") }
+    if !feed_optional(s.sheet, MAX_FEED_COLUMN_BYTES) || !feed_optional(s.table, MAX_FEED_COLUMN_BYTES) || !feed_optional(s.rows_xpath, MAX_FEED_KEY_BYTES) { fail bad_feed("format") }
+    if !feed_desk_token(s.format) { fail bad_feed("format") }
+    if s.interval_ms == 0 { fail bad_feed("interval_ms") }
+}
+
+pub fn FeedDeskBind.validate(b: FeedDeskBind) fails { WireError } {
+    if !feed_desk_id(b.id) { fail bad_feed("mapping") }
+    if !feed_desk_id(b.source) { fail bad_feed("source") }
+    if b.input.value == 0 { fail bad_feed("input") }
+    if b.fields.is_empty() || b.fields.len() > MAX_FEED_PREVIEW_FIELDS { fail bad_feed("fields") }
+    for f in b.fields { if !feed_desk_text(f.column, MAX_FEED_COLUMN_BYTES) || !(f.kind is "text" | "number" | "color") { fail bad_feed("fields") } }
+    if b.key_column.is_some() != b.key.is_some() || b.row.is_some() == b.key.is_some() { fail bad_feed("row") }
+    if b.row is .Some(n) && n > MAX_FEED_ROW { fail bad_feed("row") }
+    if !feed_optional(b.key_column, MAX_FEED_COLUMN_BYTES) || !feed_optional(b.key, MAX_FEED_KEY_BYTES) { fail bad_feed("key") }
+}

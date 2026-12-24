@@ -4,7 +4,7 @@ namespace freemix_journal_probe
 // after the authority has. `verify` recovers what a kill left, finds the
 // point of the stream it stands at and sends the same commands again.
 
-priv const USAGE: str = "usage: freemix-journal-probe init BUNDLE | run BUNDLE SEED COUNT CADENCE | verify BUNDLE BASE SEED COUNT CADENCE | race DIR WRITER ROUNDS"
+priv const USAGE: str = "usage: freemix-journal-probe init BUNDLE | run BUNDLE SEED COUNT CADENCE | verify BUNDLE BASE SEED COUNT CADENCE | race DIR WRITER ROUNDS | cost BUNDLE INPUTS RECORDS COMMITS"
 
 /// One write per line: a kill leaves whole lines and at most one part.
 /// False if nobody can have read it.
@@ -199,6 +199,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if args[0] == "race" && args.len() == 4 { return race(args[1], args[2], number(args[3])) }
     let writer = freemix.persistence.lock_project_writer(args[1]) catch { e => { say("ERR lock ${e.message()}"); return 1 } }
     defer std.sys.Fs.close_quiet(move writer)
+    if args[0] == "cost" && args.len() == 5 {
+        provide { freemix.auth.AuthGate.Memory } { return cost(args[1], number(args[2]), number(args[3]), number(args[4])) }
+    }
     provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         if args[0] == "init" && args.len() == 2 { return init(args[1]) }
         if args[0] == "run" && args.len() == 5 { return run(args[1], number(args[2]), number(args[3]), number(args[4])) }

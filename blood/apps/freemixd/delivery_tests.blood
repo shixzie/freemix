@@ -84,3 +84,22 @@ test "LiveLAN reports source withdrawal to status readers before the next video 
         } } }
     }
 }
+
+test "hls continuity: a stopped stream stays readable for a minute, and one that is on the air again replaces it" {
+    let route = freemix.live_web.HlsRoute { target: "6", directory: "/web" }
+    let d = Delivery { routes: [route.clone()] }
+    let now: Vec<freemix.live_web.HlsRoute> = []
+    keep_ended(mut d, mut now, 1_000)
+    assert now == [route.clone()] && d.left.len() == 1
+    now = []
+    keep_ended(mut d, mut now, 60_999)
+    assert now == [route.clone()]
+    let next = freemix.live_web.HlsRoute { target: "6", directory: "/web-002" }
+    let again = [next.clone()].to_vec()
+    keep_ended(mut d, mut again, 60_999)
+    assert again == [next.clone()] && d.left.is_empty()
+    d.left = [(route.clone(), 61_000)]
+    now = []
+    keep_ended(mut d, mut now, 61_000)
+    assert now.is_empty() && d.left.is_empty()
+}

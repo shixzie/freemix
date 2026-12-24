@@ -1,0 +1,65 @@
+namespace freemixd_main
+
+/// Tokens the daemon was not given. Nothing matches their digests until
+/// `with_own_tokens` has put the station's own in their place.
+@derive(Copy, Eq, Show)
+pub struct UnsetTokens {
+    operator: bool = false
+    viewer: bool = false
+}
+
+priv fn local_tokens(operator: str, viewer: str, admin: str) -> bool {
+    for known in [DEFAULT_OPERATOR_TOKEN, DEFAULT_VIEWER_TOKEN] {
+        if operator == known || viewer == known || admin == known { return true }
+    }
+    false
+}
+
+/// Takes `--token-file` from the arguments.
+priv fn take_token_file(args: Vec<str>) -> (Vec<str>, Option<str>) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let file: Option<str> = .None
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at]
+        at += 1
+        if raw != "--token-file" && !raw.starts_with("--token-file=") { rest.push(raw.clone()); continue }
+        if file.is_some() { fail freemix.daemon_arguments.ArgError { message: "duplicate option `--token-file`" } }
+        let value = if raw == "--token-file" { at += 1; args.get_cloned(at - 1) ?? "" } else { raw["--token-file=".len()..].clone() }
+        if value.is_empty() || value.starts_with("--") { fail freemix.daemon_arguments.ArgError { message: "missing value for --token-file" } }
+        file = .Some(value)
+    }
+    (rest, file)
+}
+
+/// The arguments without `--token-file`, and the tokens of the environment
+/// or else of that file.
+priv fn given_tokens(args: Vec<str>) -> (Vec<str>, freemix.web_access.AccessTokens)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { freemix.daemon_arguments.ArgError } {
+    let (rest, file) = take_token_file(args)?
+    if (rest.any { a => ["--token", "--viewer-token", "--admin-token"].any { name => a == name || a.starts_with("${name}=") } }) {
+        std.sys.Stdio.eprintln("freemixd: warning: every user of this computer can read a token given as an argument; use FREEMIX_OPERATOR_TOKEN, FREEMIX_VIEWER_TOKEN, FREEMIX_ADMIN_TOKEN or --token-file")
+    }
+    let tokens = match file {
+        .Some(path) => freemix.web_access.read_access_tokens(path) catch { e => fail freemix.daemon_arguments.ArgError { message: e.message() } },
+        .None => freemix.web_access.AccessTokens {},
+    }
+    if std.sys.Env.var("FREEMIX_OPERATOR_TOKEN") is .Some(t) { tokens.operator = .Some(t) }
+    if std.sys.Env.var("FREEMIX_VIEWER_TOKEN") is .Some(t) { tokens.viewer = .Some(t) }
+    if std.sys.Env.var("FREEMIX_ADMIN_TOKEN") is .Some(t) { tokens.admin = .Some(t) }
+    (rest, tokens)
+}
+
+/// Puts the station's own tokens where none were given.
+priv fn with_own_tokens(options: DaemonRuntimeOptions) -> DaemonRuntimeOptions
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { WebError } {
+    if options.unset == (UnsetTokens {}) { return options.clone() }
+    let dir = state_path(options.web)?
+    let (own, path) = freemix.web_access.own_access_tokens(dir) catch { e => fail WebError { message: e.message() } }
+    let keys = options.keys
+    if options.unset.operator { keys.operator = freemix.auth.TokenDigest.from_token(own.operator ?? "") }
+    if options.unset.viewer { keys.viewer = freemix.auth.TokenDigest.from_token(own.viewer ?? "") }
+    let which = if !options.unset.viewer { "operator token" } else if !options.unset.operator { "viewer token" } else { "access tokens" }
+    std.sys.Stdio.eprintln("freemixd: no ${which} given; the station's own tokens are in ${path}")
+    DaemonRuntimeOptions { keys, ..options.clone() }
+}

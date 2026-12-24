@@ -131,18 +131,18 @@ test "hostile: 24000 damaged tables and feeds are read or refused inside their l
     hz_done(m, 3_000, 24_000)
 }
 
-test "hostile: 4000 damaged workbooks are read or refused, whether the package or a sheet is broken" {
+test "hostile: 10000 damaged workbooks are read or refused, whether the package or a sheet is broken" {
     let m = HzMeter { state: 0x5eed_0702 }
     let samples: [Vec<u8>; 3] = [xlsx_package(true), xlsx_package(false), ods_package()]
     let sheet = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Name</t></is></c><c r=\"B1\"><v>1</v></c></row><row r=\"2\"><c r=\"A2\" t=\"s\"><v>0</v></c><c r=\"B2\" s=\"1\"><v>45293.5</v></c></row></sheetData></worksheet>"
-    for round in 0..4_000u64 {
+    for round in 0..10_000u64 {
         let kind = round % 4
         let bytes = if kind == 3 { one_sheet(hz_text(mut m, sheet, HZ_WORDS)) } else { hz_bend(mut m, samples[kind].view_of()) }
         hz_begin(mut m)
         let ok = if kind == 2 { (try parse_ods(bytes)).is_ok() } else { (try parse_xlsx(bytes)).is_ok() }
         hz_end(mut m, ok, 64 * 1024 * 1024)
     }
-    hz_done(m, 100, 4_000)
+    hz_done(m, 250, 10_000)
 }
 
 test "hostile: 20000 damaged dates, numbers and paths are read or refused" {

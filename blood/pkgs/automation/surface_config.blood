@@ -25,6 +25,8 @@ pub enum SurfaceFader {
     Master
     /// 1 through 7, for A to G.
     Aux(u8)
+    /// Strip group 1 through 4.
+    Group(u8)
 }
 
 /// What a press does. `Mute` switches the mute to the other state.
@@ -264,7 +266,7 @@ priv fn surface_control(text: str) -> Option<ControlId> {
     }
 }
 
-/// `strip.INPUT`, `bus.BUS`, `aux.1` to `aux.7`, or `master`.
+/// `strip.INPUT`, `bus.BUS`, `aux.1` to `aux.7`, `group.1` to `group.4`, or `master`.
 priv fn surface_fader(words: [str]) -> Option<SurfaceFader> {
     if words.len() == 1 && words[0] == "master" { return .Some(.Master) }
     if words.len() != 2 { return .None }
@@ -279,6 +281,10 @@ priv fn surface_fader(words: [str]) -> Option<SurfaceFader> {
         }
         "aux" => match surface_number(words[1], 1, 7) {
             .Some(value) => .Some(.Aux(value.to_u8()))
+            .None => .None
+        }
+        "group" => match surface_number(words[1], 1, 4) {
+            .Some(value) => .Some(.Group(value.to_u8()))
             .None => .None
         }
         _ => .None

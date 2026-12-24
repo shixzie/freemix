@@ -17,6 +17,8 @@ priv struct Peer {
     vmix: freemix.api.VmixTcpSession
     /// A vMix client was sent its greeting in an earlier poll.
     greeted: bool = false
+    /// When a vMix client last sent a whole line; 0 before the first.
+    heard: u64 = 0
     /// Position in `tx` behind the last subscription events.
     events_end: u64 = 0
     closing: bool
@@ -87,6 +89,7 @@ priv fn receive(mut peer: Peer, config: Config, mut desk: VmixDesk, mut sequence
     let http_peer = peer.kind == .Http || peer.kind == .Status
     if (http_peer || (peer.kind == .Control && peer.link is .None))
         && now.saturating_sub(peer.started) >= 5_000 { return false }
+    if peer.kind == .Vmix && vmix_idle(peer, now) { return false }
     // Never read ahead while an earlier receive still has work. A client
     // can pipeline requests regardless of how TCP coalesces its writes.
     if peer.pending.len() == 0 {
@@ -109,11 +112,15 @@ priv fn receive(mut peer: Peer, config: Config, mut desk: VmixDesk, mut sequence
         peer.next_line += 1
         if peer.kind == .Vmix {
             if from_browser(line) { return false }
+            peer.heard = std.num.max(now, 1u64)
             let .Some(caller) = config.trusted_vmix else { return false }
             if !vmix_input(mut peer, line, caller, config.trusted_vmix_also, mut desk, mut sequence, now) { return false }
             if peer.closing { break }
         } else if link_session(peer.link) is .Some(id) {
             let report = freemix.server.SessionServer.submit_client_line(id, line, now)
+            if report.outcome is .VmixFunctions { request_id, functions } {
+                session_functions(id, request_id.clone(), functions.clone(), mut desk, mut sequence, now)
+            }
             if report.state is .Closed || report.state is .Draining { break }
         } else if !authenticate(mut peer, line, now) {
             return false

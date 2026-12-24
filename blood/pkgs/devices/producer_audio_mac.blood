@@ -377,22 +377,23 @@ priv fn pa_room(mut h: PaHost) -> u64 needs { std.Unsafe, KitSys } fails { Devic
     h.ear.empty.len() * PRODUCER_BLOCK
 }
 
-priv fn pa_play(mut h: PaHost, samples: [f32]) needs { std.Unsafe, ProducerSys } fails { DeviceError } {
+/// `channels` is 1 or 2.
+priv fn pa_play(mut h: PaHost, samples: [f32], channels: u64) needs { std.Unsafe, ProducerSys } fails { DeviceError } {
     if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     if h.ear.queue == 0 { fail DeviceError.InvalidSelection }
     let at = 0u64
-    while at + PRODUCER_BLOCK <= samples.len() && h.ear.empty.try_remove(0) is .Some(buffer) {
+    let step = PRODUCER_BLOCK * channels
+    while at + step <= samples.len() && h.ear.empty.try_remove(0) is .Some(buffer) {
         let words = kit_words(buffer)
         let data: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(words.read_at(1))
-        for i in 0..PRODUCER_BLOCK {
-            let v = samples[at + i]
+        for i in 0..PRODUCER_BLOCK * 2 {
+            let v = samples[at + if channels == 2 { i } else { i / 2 }]
             let held: f32 = if !std.f32.is_finite(v) { 0.0 } else if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v }
-            data.write_at(i * 2, held)
-            data.write_at(i * 2 + 1, held)
+            data.write_at(i, held)
         }
         words.write_at(2, PRODUCER_BLOCK * 8)
         if ProducerSys.pa_enqueue(h.ear.queue, buffer, 0, 0) != 0 { fail DeviceError.CaptureFailed }
-        at += PRODUCER_BLOCK
+        at += step
     }
 }
 
@@ -417,7 +418,8 @@ pub layer ProducerAudio.Mac: ProducerAudio needs { std.Unsafe, KitSys, ProducerS
     fn open(side: ProducerSide, key: str) fails { DeviceError } { state.with_try { mut h => pa_open(mut h, side, key)? } }
     fn hear() -> Vec<f32> fails { DeviceError } { state.with_try { mut h => pa_hear(h)? } }
     fn room() -> u64 fails { DeviceError } { state.with_try { mut h => pa_room(mut h)? } }
-    fn play(samples: [f32]) fails { DeviceError } { state.with_try { mut h => pa_play(mut h, samples)? } }
+    fn play(samples: [f32]) fails { DeviceError } { state.with_try { mut h => pa_play(mut h, samples, 1)? } }
+    fn play_stereo(samples: [f32]) fails { DeviceError } { state.with_try { mut h => pa_play(mut h, samples, 2)? } }
     fn close(side: ProducerSide) {
         state.with { mut h => if side == .Microphone { pa_shut(mut h.mic) } else { pa_shut(mut h.ear) } }
     }

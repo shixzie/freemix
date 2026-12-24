@@ -5,7 +5,7 @@
 #   PERF_SCENES="base layers" PERF_RATES="1080p30 1080p60" pick (all scenarios, both rates; 720p and 2160p30 exist)
 #   PERF_SECONDS (60)  measured seconds of each          PERF_ROUNDS (1)  times over
 #   PERF_CPUS (8)      processors that the daemon, its encoders and the sources get
-#   PERF_PROFILE=1     also samples the show thread with perf(1)
+#   PERF_PROFILE=1     also samples the show thread with perf(1); PERF_PROFILE=picture the busiest three
 #   PERF_DETACH=1      goes on after this script; call again with PERF_POLL=1 to see it
 # Needs freemixd and freemix-cli in $FM_BIN (an optimised build, or the numbers mean little), ffmpeg, python3.
 . tools/e2e/lib.sh

@@ -133,3 +133,47 @@ priv fn agent_wat_reply(script: u64, msg: freemix.protocol.ScriptDeskMessage) ->
     }
     fail agent_error("too_large", "This module is too large for one answer. An operator can print it with freemix-cli remote HOST:PORT script wat ${script}.")
 }
+
+// ---- Dry runs --------------------------------------------------------------
+
+@derive(std.Json)
+priv struct AgentTrialLine { at: str, kind: str, text: str, verdict: Option<str>, code: Option<str>, reason: Option<str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AgentTrial {
+    script: str, trial: str, show_revision: str, state: str, issue: Option<str>, message: Option<str>, lines: Vec<AgentTrialLine>,
+    frames: str, waits: u32, instructions: str, memory: str
+}
+
+priv fn agent_trial_reply(script: u64, later: bool, msg: freemix.protocol.ScriptDeskMessage) -> AgentReply fails { AgentError } {
+    if msg.reply is .Unknown { script: other } && other == script {
+        fail agent_error("not_found", if later { "This trial is over or was given up. Start another one without trial." } else { "There is no script with this ID." })
+    }
+    let .Trial { trial } = msg.reply else { fail agent_wrong_reply() }
+    if trial.script != script { fail agent_wrong_reply() }
+    let out = AgentTrial { script: "${script}", trial: "${trial.trial}", show_revision: "${trial.revision}", state: trial.state.clone(), issue: trial.issue.clone(),
+        message: trial.message.clone(), lines: [], frames: "${trial.frames}", waits: trial.waits, instructions: "${trial.instructions}", memory: "${trial.memory}" }
+    for line in trial.lines {
+        out.lines.push(AgentTrialLine { at: "${line.at}", kind: line.kind.clone(), text: line.text.clone(), verdict: line.verdict.clone(), code: line.code.clone(), reason: line.reason.clone() })
+    }
+    AgentReply { revision: msg.revision, data: agent_value(out)? }
+}
+
+/// Asks again until the trial is over. Before the call's own time is up it
+/// gives what there is, so that the caller can go on with the same trial.
+priv fn agent_trial_wait(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity, args: std.json.Value, id: str, first: AgentReply,
+    basis: u64, until: u64) -> AgentReply needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
+    let page = first.clone()
+    let looks: u64 = 0
+    let number: u64 = 0
+    if page.data.get_view("trial") is .Some(text) { number = std.num.parse_u64(text.as_str() ?? "") ?? 0 }
+    while page.data.get_view("state") is .Some(state) && state.as_str() == .Some("running") && remote_now() + 1_000 < until {
+        std.sys.Clock.sleep(std.time.millis(100))
+        looks += 1
+        let again = "${id[0..std.num.min(id.len(), 100u64)]}-${looks}"
+        page = agent_read_page(fd, mut wire, server, "scripts.try", args, again, .ScriptDeskRequest(freemix.protocol.ScriptDeskRequest {
+            request_id: again.clone(), script: .Some(agent_id(args, "script")?), trial: .Some(freemix.protocol.ScriptTrialRequest { trial: number }) }), basis, until)?
+    }
+    page
+}

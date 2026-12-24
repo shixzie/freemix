@@ -15,9 +15,17 @@ priv struct ModuleUpload { sha256: str, bytes: u64, data: Vec<u8> }
 
 pub struct ScriptFiles {
     priv uploads: Vec<ModuleUpload> = []
-    /// Digests whose file is missing or bad. Not looked for again until a new
+    /// Modules whose file is missing or bad. Not looked for again until a new
     /// upload or opening.
-    priv missing: Vec<str> = []
+    priv lost: Vec<LostModule> = []
+}
+
+/// `issue` is `script_module_missing` or `script_module_damaged`.
+priv struct LostModule { sha256: str, issue: str }
+
+priv fn ScriptFiles.lost_issue(files: ScriptFiles, sha256: str) -> Option<str> {
+    for lost in files.lost { if lost.sha256 == sha256 { return .Some(lost.issue.clone()) } }
+    .None
 }
 
 /// Compiles the modules of the show's scripts that are not at hand yet, and
@@ -42,7 +50,7 @@ priv fn load_script_modules(mut core: ControlCore) needs { freemix.persistence.P
 priv fn unread_module(core: ControlCore, source: str) -> Vec<u8> needs { freemix.persistence.ProjectPersistence } {
     let none: Vec<u8> = []
     let .Some(wanted) = freemix.script.wasm_reference(source) else { return move none }
-    if core.script_modules.index(wanted.sha256).is_some() || core.script_files.missing.contains(wanted.sha256) { return move none }
+    if core.script_modules.index(wanted.sha256).is_some() || core.script_files.lost_issue(wanted.sha256).is_some() { return move none }
     let .Some(root) = core.bundle_root else { return move none }
     (try freemix.persistence.ProjectPersistence.load_asset(root, wanted.sha256)).ok() ?? none
 }
@@ -50,19 +58,46 @@ priv fn unread_module(core: ControlCore, source: str) -> Vec<u8> needs { freemix
 /// Whether the module is at hand now.
 priv fn fetch_script_module(mut core: ControlCore, sha256: str) -> bool needs { freemix.persistence.ProjectPersistence } {
     if core.script_modules.index(sha256).is_some() { return true }
-    if core.script_files.missing.contains(sha256) { return false }
+    if core.script_files.lost_issue(sha256).is_some() { return false }
     let found: Option<freemix.script.WasmScript> = .None
+    let issue = "script_module_missing"
     if core.bundle_root is .Some(root) {
         // The store checks the digest of what it reads.
-        if (try freemix.persistence.ProjectPersistence.load_asset(root, sha256)) is .Ok(bytes) &&
-            freemix.script.load_wasm_script(bytes) is .Ok(script) { found = .Some(script.clone()) }
+        match (try freemix.persistence.ProjectPersistence.load_asset(root, sha256)) {
+            .Ok(bytes) => if freemix.script.load_wasm_script(bytes) is .Ok(script) { found = .Some(script.clone()) } else { issue = "script_module_damaged" },
+            .Err(.MissingAsset { .. }) => {},
+            .Err(_) => issue = "script_module_damaged",
+        }
     }
     let .Some(script) = found else {
-        if core.script_files.missing.len() < 64 { core.script_files.missing.push(sha256.clone()) }
+        if core.script_files.lost.len() < 64 { core.script_files.lost.push(LostModule { sha256: sha256.clone(), issue }) }
         return false
     }
     core.script_modules.loaded.push(script)
     true
+}
+
+/// Says in the rows of the desk which scripts cannot run for want of their
+/// module, before anybody starts one on air.
+priv fn name_lost_modules(core: ControlCore, mut row: freemix.protocol.ScriptDeskRow) {
+    if row.held.is_some() || row.module.is_none() { return }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let .Some(at) = show.script_index(row.script) else { return }
+    let .Some(wanted) = freemix.script.wasm_reference(show.scripts[at].source) else { return }
+    if core.script_modules.index(wanted.sha256) is .Some(i) {
+        if core.script_modules.loaded[i].manifest != show.scripts[at].source { row.issue = .Some("script_module_mismatch") }
+    } else if core.script_files.lost_issue(wanted.sha256) is .Some(issue) { row.issue = .Some(issue) }
+}
+
+/// The modules that a script, or a run that somebody may resume, still needs.
+pub fn ControlCore.needed_modules(core: ControlCore) -> Vec<str> {
+    let out: Vec<str> = []
+    for script in freemix.engine.authority_show_view(core.engine).scripts {
+        if freemix.script.wasm_reference(script.source) is .Some(found) { out.push(found.sha256.clone()) }
+    }
+    for row in core.script_held.rows { if freemix.script.wasm_reference(row.source) is .Some(found) { out.push(found.sha256.clone()) } }
+    for run in core.script_saves.runs { out.push(run.head.sha256.clone()) }
+    out
 }
 
 /// A script that stands for a module needs the module, and must describe it
@@ -152,14 +187,12 @@ priv fn take_module_piece(mut core: ControlCore, piece: freemix.protocol.ScriptM
     match freemix.script.load_wasm_script(upload.data) {
         .Err(why) => state.problem = .Some(script_log_text(why)),
         .Ok(script) => {
-            if (try freemix.persistence.ProjectPersistence.store_asset(root, upload.data)).is_err() {
+            if (try freemix.persistence.ProjectPersistence.repair_asset(root, upload.data)).is_err() {
                 state.problem = .Some("the project folder did not take the module")
                 return state
             }
             state.source = .Some(script.manifest.clone())
-            let kept: Vec<str> = []
-            for sha256 in core.script_files.missing { if sha256 != script.sha256 { kept.push(sha256.clone()) } }
-            core.script_files.missing = kept
+            core.script_files.lost.retain { lost => lost.sha256 != script.sha256 }
             if core.script_modules.index(script.sha256).is_none() { core.script_modules.loaded.push(script.clone()) }
             // Drops the longest unused beyond the cap.
             load_script_modules(mut core)
@@ -184,12 +217,14 @@ priv fn read_module_piece(core: ControlCore, script: u64, at: u64) -> Option<fre
 /// Answers the scripting desk. Only a module piece changes anything, and
 /// that is a file, never the show.
 pub fn answer_script_desk(mut core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.ScriptDeskRequest)
-    -> Option<freemix.protocol.ScriptDeskMessage> needs { freemix.persistence.ProjectPersistence } {
-    if request.module.is_none() && request.log.is_none() && request.read.is_none() { return editor_script(core, caller, request) }
+    -> Option<freemix.protocol.ScriptDeskMessage> needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    if request.module.is_none() && request.log.is_none() && request.read.is_none() && request.trial.is_none() { return editor_script(core, caller, request) }
     if !freemix.protocol.script_desk_allows(caller.role, caller.web) || (try request.validate()).is_err() { return .None }
     let reply: freemix.protocol.ScriptDeskReply = if request.module is .Some(piece) {
         if !freemix.protocol.script_desk_reads_text(caller.role, caller.web) { return .None }
         .Module { module: take_module_piece(mut core, piece, request.request_id) }
+    } else if request.trial is .Some(wanted) {
+        answer_script_trial(mut core, caller, request.script ?? 0, wanted)
     } else if request.read is .Some(at) {
         if !freemix.protocol.script_desk_reads_text(caller.role, caller.web) { return .None }
         // Unknown also stands for a script in text, which has no module.

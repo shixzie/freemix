@@ -45,9 +45,11 @@ priv fn guest_tr(es: bool, english: str, spanish: str) -> str {
 
 priv fn guest_page(es: bool, media: str) -> str {
     let s = "<!doctype html><html lang='${guest_tr(es, "en", "es")}' dir='${guest_tr(es, "ltr", "ltr")}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>${guest_tr(es, "Guest", "Invitado")} · FreeMix</title><style>"
-    s.push(GUEST_STYLE)
+    s.push(guest_style())
+    let head = s.clone()
+    s = ""
     // No link to the other language: following it would lose the invitation.
-    s.push("</style></head><body><header><strong>FreeMix</strong></header><main><h1>${guest_tr(es, "Join as a guest", "Entrar como invitado")}</h1><p id='status' role='status'></p>")
+    s.push("<header><strong>FreeMix</strong>${freemix.catalog.page_help_link()}</header><main><h1>${guest_tr(es, "Join as a guest", "Entrar como invitado")}</h1><p id='status' role='status'></p>")
     s.push("<noscript><p>${guest_tr(es, "Turn on JavaScript to join.", "Activa JavaScript para entrar.")}</p></noscript>")
     s.push("<form id='joining' hidden><label>${guest_tr(es, "Your name", "Tu nombre")} <input id='name' maxlength='40' required autocomplete='name'></label>")
     s.push("<label id='pinrow' hidden>PIN <input id='pin' inputmode='numeric' pattern='[0-9]{6}' maxlength='6' autocomplete='one-time-code'></label>")
@@ -65,7 +67,7 @@ priv fn guest_page(es: bool, media: str) -> str {
         s.push("<div class='row'><button id='${id}on' type='button'>${on}</button><button id='${id}off' type='button' hidden>${guest_tr(es, "Turn off", "Apagar")}</button><button id='${id}share' type='button' aria-pressed='false' disabled></button><select id='${id}pick' aria-label='${name}' hidden></select></div></section>")
     }
     s.push("<section><h2>${guest_tr(es, "Speaker", "Altavoz")}</h2><p id='speakerstate' role='status'>${guest_tr(es, "Use headphones if you can.", "Usa auriculares si puedes.")}</p><div class='row'><button id='tone' type='button'>${guest_tr(es, "Play a test sound", "Reproducir un sonido")}</button><button id='heard' type='button' hidden>${guest_tr(es, "I heard it", "Lo escuché")}</button></div></section>")
-    s.push("<section><h2>${guest_tr(es, "Studio", "Estudio")}</h2><p id='grant'></p><p id='talk' hidden>${guest_tr(es, "The producer is talking to you.", "El productor te está hablando.")}</p><p id='media' role='status'></p><video id='return' autoplay playsinline controls aria-label='${guest_tr(es, "Studio picture", "Imagen del estudio")}' hidden></video><button id='connect' type='button' disabled>${guest_tr(es, "Connect to the studio", "Conectar con el estudio")}</button></section></div>")
+    s.push("<section><h2>${guest_tr(es, "Studio", "Estudio")}</h2><p id='grant'></p><p>${guest_tr(es, "While you share your microphone, the studio can hear and record you, also when you are not in the show or muted there. To stop it, turn sharing off.", "Mientras compartes el micrófono, el estudio puede oírte y grabarte, aunque no estés en el programa o te hayan silenciado allí. Para evitarlo, deja de compartir.")}</p><p id='talk' hidden>${guest_tr(es, "The producer is talking to you.", "El productor te está hablando.")}</p><p id='media' role='status'></p><video id='return' autoplay playsinline controls aria-label='${guest_tr(es, "Studio picture", "Imagen del estudio")}' hidden></video><button id='connect' type='button' disabled>${guest_tr(es, "Connect to the studio", "Conectar con el estudio")}</button></section></div>")
     s.push("<section><h2>${guest_tr(es, "Chat", "Chat")}</h2><p>${guest_tr(es, "The producer can read every group and private message.", "El productor puede leer todos los mensajes privados y de grupo.")}</p><ul id='log' role='log' aria-live='polite'></ul><p id='chaterror' role='alert'></p><form id='chat'><select id='to' aria-label='${guest_tr(es, "Send to", "Enviar a")}'></select><input id='text' maxlength='500' autocomplete='off' aria-label='${guest_tr(es, "Message", "Mensaje")}'><button id='send'>${guest_tr(es, "Send", "Enviar")}</button></form></section>")
     s.push("<p><button id='leave' type='button'>${guest_tr(es, "Leave", "Salir")}</button></p></div></main>")
     if media != "" {
@@ -75,9 +77,12 @@ priv fn guest_page(es: bool, media: str) -> str {
     }
     s.push("<script>")
     s.push(GUEST_SCRIPT)
-    s.push("</script></body></html>")
-    s
+    s.push("</script>")
+    "${head}</style></head><body>${freemix.catalog.page_guided(s, guest_guides())}</body></html>"
 }
+
+/// The page's own style and that of the help.
+priv fn guest_style() -> str { "${GUEST_STYLE}${freemix.catalog.page_guide_style()}" }
 
 /// Allows exactly the page's own script and style, by hash, requests to this
 /// origin only, and camera and microphone for this page but no frame.
@@ -92,10 +97,11 @@ priv fn guest_page_response(es: bool) -> http.Response needs { GuestMedia } {
         extra = " 'sha256-${std.enc.base64_str(std.crypto.sha256(media), .Standard)}'"
         player = " media-src blob:;"
     }
+    let help = std.enc.base64_str(std.crypto.sha256(freemix.catalog.PAGE_GUIDE_SCRIPT), .Standard)
     let js = std.enc.base64_str(std.crypto.sha256(GUEST_SCRIPT), .Standard)
-    let css = std.enc.base64_str(std.crypto.sha256(GUEST_STYLE), .Standard)
+    let css = std.enc.base64_str(std.crypto.sha256(guest_style()), .Standard)
     http.Response.text(200, guest_page(es, media)).with_content_type("text/html; charset=utf-8")
-        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'sha256-${js}'${extra};${player} style-src 'sha256-${css}'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'sha256-${js}'${extra} 'sha256-${help}';${player} style-src 'sha256-${css}'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
         .with_header("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(), display-capture=(self)")
         .with_header("Cross-Origin-Opener-Policy", "same-origin")
         .with_header("Cross-Origin-Resource-Policy", "same-origin")

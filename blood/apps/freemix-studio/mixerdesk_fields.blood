@@ -10,6 +10,8 @@ priv enum MixerTarget {
     Bus(u64)
     /// Aux A to G as 1 through 7.
     Aux(u64)
+    /// Strip group 1 through 4, used or free.
+    Group(u64)
 }
 
 @derive(Copy, Eq, Show)
@@ -72,9 +74,15 @@ priv fn mixer_letter(aux: u64) -> str { "ABCDEFG"[aux..aux + 1].clone() }
 
 // The Level slot of an aux that holds its name.
 priv const MIXER_AUX_NAME: u64 = 1
+// The Level slot of a group that holds its name, and of a strip with its group.
+priv const MIXER_GROUP_NAME: u64 = 1
+priv const MIXER_GROUP_OF: u64 = 6
 
+/// Settings that belong to the project: they need the right to edit and an
+/// open padlock, not the right to mix.
 priv fn mixer_slot_renames(target: MixerTarget, section: MixerSection, at: u64) -> bool {
-    target is .Aux(_) && section == .Level && at == MIXER_AUX_NAME
+    if section != .Level { return false }
+    match target { .Aux(_) => at == MIXER_AUX_NAME, .Group(_) => at == MIXER_GROUP_NAME, .Strip(_) => at == MIXER_GROUP_OF, _ => false }
 }
 
 priv fn mixer_slots(target: MixerTarget, section: MixerSection) -> Vec<MixerSlot> {
@@ -83,13 +91,18 @@ priv fn mixer_slots(target: MixerTarget, section: MixerSection) -> Vec<MixerSlot
         return [gain, MixerSlot { name: "Aux name", help: "1 to 32 bytes on one line; an accented letter takes two. / De 1 a 32 bytes; una tilde ocupa dos.",
             check: false, places: 0, low: 0, high: 0, text: true }].to_vec()
     }
+    if target is .Group(_) && section == .Level {
+        return [gain, MixerSlot { name: "Group name", help: "A name makes the group; an empty one deletes it. 1 to 64 bytes on one line. / Un nombre crea el grupo; vacío, lo borra. De 1 a 64 bytes.",
+            check: false, places: 0, low: 0, high: 0, text: true }].to_vec()
+    }
     if !(target is .Strip(_)) { return if section == .Level { [gain].to_vec() } else { [] } }
     match section {
         .Level => [gain, mixer_number("Pan %", "-100 is left, 100 is right. / -100 izquierda, 100 derecha.", 2, -10_000, 10_000),
             mixer_number("Balance %", "-100 is left, 100 is right. / -100 izquierda, 100 derecha.", 2, -10_000, 10_000),
             mixer_number("Delay samples", "0 to 48000. 48 samples are 1 ms. Changing it is briefly audible. / 48 muestras son 1 ms.", 0, 0, 48_000),
             mixer_check("Follow video", "Heard only while the input is on Program. / Suena solo cuando está en Programa."),
-            mixer_check("To Master", "Send this strip to Master. / Enviar al Máster.")].to_vec(),
+            mixer_check("To Master", "Send this strip to Master. / Enviar al Máster."),
+            mixer_number("Group 0-4", "The one strip group it is in. 0 is none. / El único grupo de canales al que pertenece. 0 es ninguno.", 0, 0, 4)].to_vec(),
         .Sends => {
             let out: Vec<MixerSlot> = []
             for i in 0..freemix.protocol.MIXER_AUX_SENDS.to_u64() {
@@ -132,12 +145,30 @@ priv fn mixer_aux_row(desk: freemix.protocol.MixerDeskView, id: u64) -> Option<f
     .None
 }
 
+/// A group's place, used or free.
+priv fn mixer_group_row(desk: freemix.protocol.MixerDeskView, id: u64) -> Option<freemix.protocol.MixerGroupState> {
+    for row in desk.groups { if row.group.to_u64() == id { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn mixer_group_title(row: freemix.protocol.MixerGroupState) -> str {
+    let place = "Group ${row.group}"
+    if !row.used { "${place}: —" } else if row.name == place { place } else { "${place}: ${row.name}" }
+}
+
+/// A free group has no fader to move yet.
+priv fn mixer_group_free(desk: freemix.protocol.MixerDeskView, target: MixerTarget) -> bool {
+    let .Group(id) = target else { return false }
+    if mixer_group_row(desk, id) is .Some(row) { !row.used } else { true }
+}
+
 /// Name, gain and mute of a target. `None` when it is gone.
 priv fn mixer_fader(desk: freemix.protocol.MixerDeskView, target: MixerTarget) -> Option<(str, i32, bool)> {
     match target {
         .Master => if desk.master is .Some(m) { .Some(("Master", m.gain_millidb, m.muted)) } else { .None },
         .Bus(id) => if mixer_bus_row(desk, id) is .Some(b) { .Some((b.name.clone(), b.gain_millidb, b.muted)) } else { .None },
         .Aux(id) => if mixer_aux_row(desk, id) is .Some(a) { .Some(("Aux ${mixer_letter(id - 1)}: ${a.name}", a.gain_millidb, a.muted)) } else { .None },
+        .Group(id) => if mixer_group_row(desk, id) is .Some(g) { .Some((mixer_group_title(g), g.gain_millidb, g.muted)) } else { .None },
         .Strip(id) => if mixer_strip_row(desk, id) is .Some(s) { .Some((if s.label.is_empty() { s.name.clone() } else { "${s.label} (${s.name})" },
             s.gain_millidb, s.muted)) } else { .None },
     }
@@ -151,12 +182,16 @@ priv fn mixer_values(desk: freemix.protocol.MixerDeskView, target: MixerTarget, 
         let .Some(row) = mixer_aux_row(desk, aux) else { return .None }
         return .Some([gain, row.name.clone()].to_vec())
     }
+    if target is .Group(id) && section == .Level {
+        let .Some(row) = mixer_group_row(desk, id) else { return .None }
+        return .Some([gain, if row.used { row.name.clone() } else { "" }].to_vec())
+    }
     let .Strip(id) = target else { return .Some(if section == .Level { [gain].to_vec() } else { [] }) }
     let .Some(s) = mixer_strip_row(desk, id) else { return .None }
     let d = s.dsp
     .Some(match section {
         .Level => [gain, designer_decimal(s.pan_bp.to_i64(), 2), designer_decimal(s.balance_bp.to_i64(), 2), "${s.delay_samples}",
-            designer_flag(s.follow_video), designer_flag(s.master_send)].to_vec(),
+            designer_flag(s.follow_video), designer_flag(s.master_send), "${s.group ?? 0}"].to_vec(),
         .Sends => {
             let out: Vec<str> = []
             for send in s.sends {
@@ -197,6 +232,7 @@ priv fn mixer_gain_command(target: MixerTarget, gain_millidb: i32) -> freemix.pr
         .Master => .Master { change: .Gain { gain_millidb } },
         .Bus(id) => .Bus { bus: freemix.protocol.WireBusId { value: id }, change: .Gain { gain_millidb } },
         .Aux(id) => .Aux { aux: id.to_u8(), change: .Gain { gain_millidb } },
+        .Group(id) => .Group { group: id.to_u8(), change: .Gain { gain_millidb } },
         .Strip(id) => .Strip { input: input_wire(id), change: .Gain { gain_millidb } },
     }
 }
@@ -206,6 +242,7 @@ priv fn mixer_mute_command(target: MixerTarget, muted: bool) -> freemix.protocol
         .Master => .Master { change: .Mute { muted } },
         .Bus(id) => .Bus { bus: freemix.protocol.WireBusId { value: id }, change: .Mute { muted } },
         .Aux(id) => .Aux { aux: id.to_u8(), change: .Mute { muted } },
+        .Group(id) => .Group { group: id.to_u8(), change: .Mute { muted } },
         .Strip(id) => .Strip { input: input_wire(id), change: .Mute { muted } },
     }
 }
@@ -223,7 +260,8 @@ priv fn mixer_parsed(slot: MixerSlot, text: str) -> Result<i64, str> {
     }
 }
 
-// The change behind one slot, given every number of its section.
+// The change behind one slot, given every number of its section. Never asked
+// for the group, which is no setting of the strip alone.
 priv fn mixer_strip_change(section: MixerSection, at: u64, n: [i64]) -> freemix.protocol.MixerStripChange {
     let on = n[at] != 0
     let v = n[at]
@@ -265,12 +303,32 @@ priv fn mixer_steps(target: MixerTarget, section: MixerSection, saved: [str], va
             else { mixer_parsed(slots[i], values[i])? })
     }
     let out: Vec<MixerStep> = []
+    if target is .Group(id) && section == .Level && changed[MIXER_GROUP_NAME] {
+        let name = values[MIXER_GROUP_NAME]
+        // A name makes the group, and without one there is nothing to turn up.
+        if changed[0] && name.is_empty() { return .Err("A group needs a name before it has a gain. / El grupo necesita un nombre antes que una ganancia.") }
+        let change: freemix.protocol.MixerGroupChange = if name.is_empty() { .Delete } else if saved[MIXER_GROUP_NAME].is_empty() { .Create { name: name.clone() } } else { .Name { name: name.clone() } }
+        let command: freemix.protocol.MixerCommand = .Group { group: id.to_u8(), change }
+        if (try command.validate()).is_err() { return .Err("${slots[MIXER_GROUP_NAME].name}: ${slots[MIXER_GROUP_NAME].help}") }
+        out.push(MixerStep { target, section, slots: [MIXER_GROUP_NAME], before: [saved[MIXER_GROUP_NAME].clone()], after: [name.clone()], command })
+        changed[MIXER_GROUP_NAME] = false
+    } else if target is .Group(_) && section == .Level && changed[0] && saved[MIXER_GROUP_NAME].is_empty() {
+        return .Err("A group needs a name before it has a gain. / El grupo necesita un nombre antes que una ganancia.")
+    }
     let at: u64 = 0
     while at < slots.len() {
         // A stage and its main value travel together.
         let paired = section == .Processing && (at == 3 || at == 6 || at == 9)
         let written: Vec<u64> = if paired { [at, at + 1] } else { [at] }
-        if (written.any { k => changed[k] }) {
+        if target is .Strip(id) && section == .Level && at == MIXER_GROUP_OF {
+            // One group at most, so the way from one to another leaves first.
+            let from = designer_parse(saved[at], 0) ?? 0
+            for (group, member) in [(from, false), (numbers[at], true)] {
+                if !changed[at] || group == 0 { continue }
+                out.push(MixerStep { target, section, slots: [at], before: [if member { "0" } else { saved[at].clone() }], after: [if member { "${group}" } else { "0" }],
+                    command: .Group { group: group.to_u8(), change: .Strip { input: input_wire(id), member } } })
+            }
+        } else if (written.any { k => changed[k] }) {
             let command: freemix.protocol.MixerCommand = match target {
                 .Strip(id) => .Strip { input: input_wire(id), change: mixer_strip_change(section, at, numbers) },
                 .Aux(id) if mixer_slot_renames(target, section, at) => .Aux { aux: id.to_u8(), change: .Name { name: values[at].clone() } },
@@ -288,11 +346,11 @@ priv fn mixer_steps(target: MixerTarget, section: MixerSection, saved: [str], va
 
 // ---- Levels --------------------------------------------------------------
 
-/// The loudest channel's peak of a target. Buses and auxes have no meters on the wire.
+/// The loudest channel's peak of a target. Buses, auxes and groups have no meters on the wire.
 priv fn mixer_peak(meters: freemix.protocol.AudioMetersMessage, target: MixerTarget) -> Option<u32> {
     let channels: Vec<freemix.protocol.AudioMeterChannel> = match target {
         .Master => meters.master.clone(),
-        .Bus(_) | .Aux(_) => [],
+        .Bus(_) | .Aux(_) | .Group(_) => [],
         .Strip(id) => {
             let found: Vec<freemix.protocol.AudioMeterChannel> = []
             for row in meters.inputs { if row.input.value == id { found = row.channels.clone() } }

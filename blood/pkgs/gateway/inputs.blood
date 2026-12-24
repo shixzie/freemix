@@ -1,0 +1,109 @@
+namespace freemix.gateway
+
+// Adding, replacing and closing inputs on `/inputs`. A page offers colour bars,
+// black, the show's own feeds and what this station has admitted. It neither
+// admits a source nor takes a path or an address.
+
+/// Pages of the station's list that are read for one page.
+priv const INPUT_SOURCE_PAGES: u64 = 4
+
+priv struct InputChoice { value: str, label: str, ready: bool }
+
+priv fn input_choices(es: bool, caller: freemix.ingress.CallerContext) -> Vec<InputChoice> needs { freemix.ingress.Editors, std.sys.Clock } {
+    let out: Vec<InputChoice> = [
+        InputChoice { value: "bars", label: tr(es, "Color bars", "Barras de color"), ready: true },
+        InputChoice { value: "black", label: tr(es, "Black", "Negro"), ready: true },
+        InputChoice { value: "program", label: tr(es, "Program feed", "Señal de Programa"), ready: true },
+        InputChoice { value: "preview", label: tr(es, "Preview feed", "Señal de vista previa"), ready: true },
+    ]
+    let from: u32 = 0
+    for _ in 0..INPUT_SOURCE_PAGES {
+        let ask = freemix.protocol.AdmissionRequest { request_id: "web-sources", action: .List { from } }
+        let .Page(.Admission(page)) = freemix.ingress.Editors.web_desk(caller, .AdmissionRequest(ask), std.sys.Clock.now() / 1_000_000) else { break }
+        for row in page.rows {
+            // A login is no source, and a folder's files are chosen in Studio.
+            if row.kind == "login" || row.kind == "files" { continue }
+            let state = match row.state {
+                "ready" => "",
+                "checking" => " · ${tr(es, "Preparing", "Preparando")}",
+                _ => " · ${tr(es, "Offline", "Sin conexión")}",
+            }
+            out.push(InputChoice { value: "admitted-${row.id}", label: "${esc(row.name)}${state}", ready: row.state == "ready" })
+        }
+        from += page.rows.len().to_u32()
+        if page.rows.is_empty() || from >= page.total { break }
+    }
+    out
+}
+
+priv fn input_select(es: bool, choices: [InputChoice]) -> str {
+    let out = "<label>${tr(es, "Source", "Fuente")} <select name='source' data-guide='input.source'>"
+    for c in choices { out.push("<option dir='auto' value='${c.value}'${if c.ready { "" } else { " disabled" }}>${c.label}</option>") }
+    out.push("</select></label>")
+    out
+}
+
+priv fn input_source_of(form: str) -> Option<freemix.protocol.WireInputSource> {
+    let value = field(form, "source")
+    match value {
+        "bars" => .Some(.Generator { video: .Bars, tone_hz: .None }),
+        "black" => .Some(.Generator { video: .Solid { red: 0, green: 0, blue: 0, alpha: 255 }, tone_hz: .None }),
+        "program" => .Some(.ProgramFeed),
+        "preview" => .Some(.PreviewFeed),
+        _ => {
+            if !value.starts_with("admitted-") { return .None }
+            let id = std.num.parse_u64(value["admitted-".len()..].clone()) ?? 0
+            if id == 0 { .None } else { .Some(.Admitted { admission: id }) }
+        }
+    }
+}
+
+/// The commands of this file; the page's revision goes with each.
+priv fn input_command(form: str, state: freemix.api.ApiStatusView) -> freemix.protocol.CommandPayload fails { freemix.api.ApiError } {
+    let op = field(form, "op")
+    if op == "input-add" {
+        let .Some(source) = input_source_of(form) else { fail bad_form() }
+        let name = std.text.trim(field(form, "name")).clone()
+        if name.is_empty() || name.len() > 128 { fail bad_form() }
+        let next: u64 = 1
+        for item in state.inputs { if item.id >= next { next = item.id + 1 } }
+        return .Inputs { operation: .Create { input: freemix.api.require_input_id(next)?, name, source } }
+    }
+    let input = freemix.api.require_input_id(number(form, "input")?)?
+    let operation: freemix.protocol.InputCommand = match op {
+        "input-replace" => {
+            let .Some(source) = input_source_of(form) else { fail bad_form() }
+            .Replace { input, source }
+        }
+        "input-close" | "input-open" => .Close { input, closed: op == "input-close" },
+        _ => fail bad_form(),
+    }
+    .Inputs { operation }
+}
+
+/// Above the list: a new input.
+priv fn input_adder(es: bool, start: str, state: freemix.api.ApiStatusView, choices: [InputChoice]) -> str {
+    let head = "<section class='row' id='input-new' aria-label='${tr(es, "Add an input", "Añadir una entrada")}'>"
+    if state.edit_locks.project { return "${head}${off_button("op.input-add", tr(es, "Add input", "Añadir entrada"), "project")}</section>" }
+    let name = "<label>${tr(es, "Name", "Nombre")} <input name='name' data-guide='input.name' maxlength='128' required dir='auto' autocomplete='off'></label>"
+    "${head}${start}${input_select(es, choices)}${name}${button("input-add", tr(es, "Add input", "Añadir entrada"))}</form></section>"
+}
+
+/// Beside an input: close or open it, and give it another source.
+priv fn input_changer(es: bool, begin: str, state: freemix.api.ApiStatusView, item: freemix.api.ApiInputView, choices: [InputChoice]) -> str {
+    let (op, label) = if item.closed { ("input-open", tr(es, "Open input", "Abrir entrada")) } else { ("input-close", tr(es, "Close input", "Cerrar entrada")) }
+    let kept = rename_off(state, item.id)
+    if !kept.is_empty() { return "${off_button("op.${op}", label, kept)}${off_button("op.input-replace", tr(es, "Replace source", "Reemplazar fuente"), kept)}" }
+    let shut = if on_air(state, item.id) && !item.closed { off_button("op.${op}", label, "air") } else { "${begin}${button(op, label)}</form>" }
+    "${shut}<details><summary data-guide='more.replace'>${tr(es, "Replace source", "Reemplazar fuente")}</summary>${begin}${input_select(es, choices)}${button("input-replace", tr(es, "Replace", "Reemplazar"))}</form></details>"
+}
+
+priv fn guide_input_texts(mut o: Vec<freemix.catalog.PageGuide>) {
+    web_guide(mut o, "input.source", "What the input shows. Cameras and streams appear here once an administrator admits them in Studio.", "Lo que muestra la entrada. Las cámaras y transmisiones aparecen aquí cuando un administrador las admite en Studio.")
+    web_guide(mut o, "op.input-add", "Adds this input at the end of the show. Undo takes it away again.", "Añade esta entrada al final de la producción. Deshacer la quita de nuevo.")
+    web_guide(mut o, "op.input-replace", "Gives this input the chosen source. Its name, sound and place stay.", "Da a esta entrada la fuente elegida. Su nombre, sonido y lugar se conservan.")
+    web_guide(mut o, "op.input-close", "Stops this input and frees its source. It stays in the show.", "Detiene esta entrada y libera su fuente. Sigue en la producción.")
+    web_guide(mut o, "op.input-open", "Starts this input again from its source.", "Vuelve a iniciar esta entrada desde su fuente.")
+    web_guide(mut o, "more.replace", "Shows or hides the sources that this input can change to.", "Muestra u oculta las fuentes a las que puede cambiar esta entrada.")
+    web_guide(mut o, "why.air", "this input is on air", "esta entrada está al aire")
+}

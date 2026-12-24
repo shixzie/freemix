@@ -82,7 +82,8 @@ test "surface profiles: Mackie name displays, knob lights and colours are sent b
     let all: Vec<Vec<u8>> = []
     for turn in 0..10u64 {
         let sent = screens.feedback(view, turn * 300)
-        assert sent.len() <= 16
+        // Sixteen for letters and lights, and the meters' switches once.
+        assert sent.len() <= if turn == 0 { 16 + 8 + 2 + 11 } else { 16 }
         for m in sent { all.push(m.bytes.clone()) }
     }
     // Six characters and a space, so that names do not run together.
@@ -98,7 +99,7 @@ test "surface profiles: Mackie name displays, knob lights and colours are sent b
     // A new connection is told everything again, and a stop leaves it blank.
     screens.connection(0, .Some(2))
     assert !screens.feedback(view, 9_300).is_empty()
-    assert screens.dark().len() == 16 + 7
+    assert screens.dark().len() == 16 + 7 + 8 * 2 - 6 + 11
 }
 
 test "surface profiles: names of any script fit a display" (seed: u64, mut t: std.Tape) {
@@ -259,4 +260,17 @@ test "surface profiles: a shuttle's ring, jog and middle buttons drive the repla
     for (raw, speed) in [(64u16, 0i64), (127u16, 4_000i64), (1u16, -4_000i64)] {
         assert surface_shuttle_speed(surface_ring_at(.Absolute, raw, 127), 100, 4_000) == speed
     }
+}
+
+test "surface profile: F1 to F4 of a Mackie Control and a HUI mute the strip groups and show it" {
+    for (profile, first) in [(SurfaceProfile.Mackie, "note.1.54"), (.XTouch, "note.1.54"), (.Hui, "note.2.88")] {
+        let d = SurfaceDocument.empty()
+        d.use_profile(SurfaceProfileUse { profile, id: "desk", midi: "Desk", inputs: [freemix.types.InputId { value: 1 }] })?
+        let rows = d.rows()
+        for kind in [SurfaceRowKind.Button, .Lamp] {
+            assert rows.any({ r => r.kind == kind && r.control == first && r.target == "mute.group.1" })
+            assert rows.count({ r => r.kind == kind && r.target.starts_with("mute.group.") }) == 4
+        }
+    }
+    assert surface_fader(["group", "4"]) == .Some(.Group(4)) && surface_fader(["group", "5"]) is .None && surface_fader(["group", "0"]) is .None
 }

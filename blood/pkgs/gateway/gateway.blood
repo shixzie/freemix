@@ -6,13 +6,13 @@ priv fn field(form: str, name: str) -> str {
 
 /// `deck` is true where the replay, title and mixer pages are mounted.
 priv fn page(path: str, deck: bool) -> bool {
-    (deck && (path == "/replay" || path == "/titles" || path == ROOM || path == SLIDES || path == LISTEN || mixer_path(path))) || path == "/operator" || path == "/tally" || path == "/status" || path == "/inputs" || path == "/whoami"
+    (deck && (path == "/replay" || path == "/titles" || path == ROOM || path == SLIDES || path == LISTEN || desk_page(path) || mixer_path(path))) || path == "/operator" || path == "/tally" || path == "/status" || path == "/inputs" || path == "/whoami"
 }
 
 /// Scripts name the charset of a form as well; plain forms never do.
 priv fn form_type(kind: str, path: str) -> bool {
     kind == "application/x-www-form-urlencoded"
-        || ((path == TALLY_SEEN || path == TALLY_DO || path == PREVIEW_ASK || path == ROOM_DO || path == SLIDES_DO) && std.text.ascii_lower_str(kind) == "application/x-www-form-urlencoded;charset=utf-8")
+        || ((path == TALLY_SEEN || path == TALLY_DO || path == PREVIEW_ASK || path == ROOM_DO || path == SLIDES_DO || path == DESK_DO) && std.text.ascii_lower_str(kind) == "application/x-www-form-urlencoded;charset=utf-8")
 }
 
 priv fn origin_page(form: str, deck: bool) -> str {
@@ -64,6 +64,7 @@ priv fn page_for(path: str, deck: bool) -> str {
         _ if room_path(path) => ROOM.clone(),
         _ if path == LISTEN_SOUND => LISTEN.clone(),
         "/presenter" if !deck => "/operator",
+        _ if path == GUESTS && !deck => "/operator",
         _ if slides_path(path) => SLIDES.clone(),
         _ if tally_path_input(path) is .Some(_) => "/tally",
         "/mixer" | "/mixer/buses" if !deck => "/operator",
@@ -94,12 +95,12 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>,
     let es = freemix.catalog.catalog_language(field(query, "lang")) == "es"
     let host = req.header("Host") ?? ""
     let posting = path == "/login" || path == "/logout" || path == "/action" || path == "/titles/action" || path == "/mixer/action"
-        || path == TALLY_SEEN || path == TALLY_DO || path == PREVIEW_ASK || path == ROOM_DO || path == SLIDES_DO
+        || path == TALLY_SEEN || path == TALLY_DO || path == PREVIEW_ASK || path == ROOM_DO || path == SLIDES_DO || path == DESK_DO
     let form: str = ""
     if posting {
         if req.method() != .Post { return http.Response.wrong_method("POST") }
         if !same_site(req, host) { return problem(403, es) }
-        if req.body_bytes().len() > (if path == "/titles/action" || path == PREVIEW_ASK { TITLE_FORM_BYTES } else { 4096 }) { return problem(413, es) }
+        if req.body_bytes().len() > form_limit(path) { return problem(413, es) }
         if !form_type(req.header("Content-Type") ?? "", path) { return problem(415, es) }
         form = std.bytes.to_str(req.body_bytes()) ?? ""
         if path == "/login" { return login(req, form, host, es, store, deck) }
@@ -117,7 +118,7 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>,
     let wanted = page_for(field(query, "page"), deck)
     let current = if path != "/pair" { page_for(path, deck) } else if page(wanted, deck) { wanted } else { "/operator" }
     // A title page with a draft must never reload itself.
-    let live = current != "/titles" && current != ROOM && current != SLIDES && current != LISTEN && (field(query, "live") == "1" || (current == "/tally" && field(query, "live") != "0"))
+    let live = current != "/titles" && current != ROOM && current != SLIDES && current != LISTEN && !desk_page(current) && (field(query, "live") == "1" || (current == "/tally" && field(query, "live") != "0"))
     // A pairing link opened by a browser that is signed in already names its page in the query.
     let named = tally_path_input(if path == "/pair" { field(query, "page") } else { path.clone() })
     let focus = if named is .Some(input) { input } else if current == "/tally" || current == "/titles" || current == SLIDES { std.num.parse_u64(field(query, "input")) ?? 0 } else { 0 }
@@ -160,6 +161,7 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>,
     if path == ROOM_DO { return room_do(room, session, web, form) }
     if path == ROOM_STATE || path == ROOM_PICTURE { return room_look(req, room, path, session, web, query) }
     if path == LISTEN_SOUND { return listen_sound(req, session.token, query) }
+    if path == DESK_DO { return desk_do(room, session, web, form) }
     if path == SLIDES_DO { return slides_do(room, session, web, form) }
     if path == SLIDES_STATE || path == SLIDES_PICTURE { return slides_look(req, path, web, query) }
     if image { return monitor(path, session.token) }
@@ -201,10 +203,12 @@ priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerCon
         }
         if ctx.path == "/titles" { return title_page(ctx, caller, state) }
         if mixer_path(ctx.path) { return mixer_page(ctx, caller, state, session.token) }
+        if ctx.path == GUESTS { return guests_page(ctx, caller, state) }
         if ctx.path == SLIDES { return slides_open(ctx, caller, state) }
         if ctx.path == "/replay" { return replay_page(ctx, state, caller.role) }
         let levels: Option<AudioLevels> = if ctx.path == "/operator" || ctx.path == "/status" { audio_levels(session.token) } else { .None }
-        dashboard(ctx, state, who, levels, TallyDesk.alerts())
+        let choices: Vec<InputChoice> = if ctx.path == "/inputs" && (who.role == "graphics" || who.role == "admin") { input_choices(es, caller) } else { [] }
+        dashboard(ctx, state, who, levels, TallyDesk.alerts(), choices)
     } catch {
         error => problem(http.status_of(error), es, back)
     }
@@ -219,12 +223,19 @@ priv fn browser_path(path: str) -> bool {
         || path == "/monitor/program" || path == "/monitor/preview"
 }
 
+/// The largest form of each path. More is refused by its header, unread.
+priv fn form_limit(path: str) -> u64 {
+    if path == "/titles/action" || path == PREVIEW_ASK { TITLE_FORM_BYTES } else if path == DESK_DO { DESK_FORM_BYTES } else { 4096 }
+}
+
+priv fn form_policy(path: str) -> http.RoutePolicy { http.RoutePolicy { max_body: .Some(form_limit(path)) } }
+
 priv fn browser_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     for path in ["/", "/operator", "/tally", "/status", "/inputs", "/whoami", "/monitor/program", "/monitor/preview", ICON_PATH] {
         b.add(.Get, path, b.len().to_u32())?
     }
     for path in ["/login", "/logout", "/action"] {
-        b.add(.Post, path, b.len().to_u32())?
+        b.add(.Post, path, b.len().to_u32(), form_policy(path))?
     }
 }
 
@@ -254,18 +265,18 @@ pub layer Browser: http.App needs {
 }
 
 priv fn paired_path(path: str) -> bool {
-    browser_path(path) || path == "/pair" || path == "/titles" || path == "/titles/action" || path == "/replay" || mixer_path(path) || path == "/mixer/action" || room_path(path) || slides_path(path) || path == LISTEN || path == LISTEN_SOUND
+    browser_path(path) || path == "/pair" || path == "/titles" || path == "/titles/action" || path == "/replay" || mixer_path(path) || path == "/mixer/action" || room_path(path) || slides_path(path) || desk_page(path) || path == DESK_DO || path == LISTEN || path == LISTEN_SOUND
         || path == TALLY_EVENTS || path == TALLY_SEEN || path == TALLY_DO || path == PREVIEW_ASK || path == PREVIEW_STATE || path == PREVIEW_IMAGE
         || tally_path_input(path) is .Some(_)
 }
 
 priv fn paired_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     browser_routes(mut b)?
-    for path in ["/pair", "/titles", "/replay", "/mixer", "/mixer/buses", TALLY_EVENTS, "/tally/{input}", PREVIEW_STATE, PREVIEW_IMAGE, ROOM, ROOM_STATE, ROOM_PICTURE, SLIDES, SLIDES_STATE, SLIDES_PICTURE, LISTEN, LISTEN_SOUND] {
+    for path in ["/pair", "/titles", "/replay", "/mixer", "/mixer/buses", TALLY_EVENTS, "/tally/{input}", PREVIEW_STATE, PREVIEW_IMAGE, ROOM, ROOM_STATE, ROOM_PICTURE, SLIDES, SLIDES_STATE, SLIDES_PICTURE, LISTEN, LISTEN_SOUND, GUESTS] {
         b.add(.Get, path, b.len().to_u32())?
     }
-    for path in ["/titles/action", "/mixer/action", TALLY_SEEN, TALLY_DO, PREVIEW_ASK, ROOM_DO, SLIDES_DO] {
-        b.add(.Post, path, b.len().to_u32())?
+    for path in ["/titles/action", "/mixer/action", TALLY_SEEN, TALLY_DO, PREVIEW_ASK, ROOM_DO, SLIDES_DO, DESK_DO] {
+        b.add(.Post, path, b.len().to_u32(), form_policy(path))?
     }
 }
 

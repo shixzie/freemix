@@ -1,0 +1,41 @@
+namespace freemix.data
+
+priv layer TrialSays(fault: Option<ProviderFault>): ProviderTrial {
+    fn refuse(payload: [u8]) -> Option<ProviderFault> { fault }
+}
+
+priv const TT_FEED: str = "<rss><channel><item><title>One</title></item></channel></rss>"
+
+priv fn tt_formats() -> Vec<ProviderFormat> {
+    let limits = ParseLimits.default()
+    [.Table(.Xlsx { sheet: .Some("S") }), .Table(.Ods { sheet: .None }), .SheetAt { ods: true, index: 3 }, .SheetAt { ods: false, index: 0 },
+        .Table(.HtmlTable(limits)), .Table(.Feed(limits)), .XmlRows { row_xpath: "/a/b" },
+        .Sqlite(SqliteQuery { table: "t", columns: ["a"], filter: .Some(SqliteFilter { column: "a", equals: "é\"" }), limit: 7 })]
+}
+
+test "data trial: what unpacks, nests or follows offsets is tried elsewhere, and the other process gets the same format" {
+    for format in tt_formats() {
+        let .Some(note) = trial_note(format) else { fail NotFound {} }
+        assert trial_format(std.json.decode<TrialNote>(std.json.encode(note))?) == .Some(format.clone())
+        // Whatever is in it, the other process comes to the end of it.
+        let .Some(packed) = trial_pack(format, b"PK\x03\x04 <a><b> SQLite format 3\0") else { fail NotFound {} }
+        try_provider_payload(packed.view_of())
+        try_provider_payload(packed.view_of()[0..packed.len() / 2])
+    }
+    for format in [ProviderFormat.Text, .Typed, .Table(.Json(ParseLimits.default())), .Table(.Csv(CsvOptions.default()))] { assert trial_note(format) is .None }
+    try_provider_payload([])
+    try_provider_payload(b"\xff\xff\xff\xffnonsense")
+    try_provider_payload(b"\0\0\0\x02{}rest")
+}
+
+test "data trial: a payload that fails its trial is never parsed here, and each way to fail has its word" {
+    let format = ProviderFormat.Table(.Feed(ParseLimits.default()))
+    for (fault, word) in [(ProviderFault.TrialFailed, "checker_failed"), (.TrialSlow, "checker_too_slow"), (.TrialBusy, "checker_busy"), (.TrialMissing, "checker_missing")] {
+        provide { TrialSays(.Some(fault)) } {
+            assert (try provider_try(format, .None, std.bytes.of_str(TT_FEED).view_of())) == .Err(fault) && fault.code() == word
+            // Text in one pass needs no trial.
+            assert (try provider_try(.Table(.Csv(CsvOptions.default())), .None, b"a\n1\n")).is_ok()
+        }
+    }
+    provide { TrialSays(.None) } { assert (try provider_try(format, .None, std.bytes.of_str(TT_FEED).view_of())) is .Ok(table) && table.rows.len() == 1 }
+}

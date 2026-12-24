@@ -1,0 +1,432 @@
+namespace freemix_cli_main
+
+// What an operator reaches elsewhere in Studio: the T-bar of a mix, LiveLAN,
+// screens of the machine, paired web devices, waiting guests, the state of the
+// daemon and a still of a title. Codes, PINs and links that let somebody in are
+// never in an answer, and no method makes one: that stays with a person.
+
+priv fn agent_extra_owns(path: str) -> bool {
+    path.starts_with("mixes.tbar") || path.starts_with("access.") || path.starts_with("guests.") || path == "titles.preview" ||
+        path is "mixes.cutTo" | "playlist.set" | "outputs.routes" | "outputs.setRoute" | "outputs.clearRoute" | "alerts.silence" | "alerts.unsilence" ||
+        path is "diagnostics.get" | "devices.displays" | "outputs.setLiveLan" | "outputs.setDisplay" | "outputs.clearDisplay" |
+            "replay.configure" | "replay.deleteEvent" | "reels.delete" | "reels.cancelExport" | "reels.forgetExport" | "scripts.remove"
+}
+
+priv fn agent_extra_specs(mut out: Vec<AgentSpec>) {
+    let mix = agent_param("mix", .Int { low: 2, high: 16 }, "Secondary mix, from mixes.list.")
+    out.push(agent_spec("mixes.tbarStart", "Takes hold of the T-bar of a secondary mix: a transition to its preview that moves only with mixes.tbarMove. The main mix has no T-bar for agents.", .Operator, "switch", true, [
+        mix.clone(), agent_param("effect", .Choice(["fade", "alpha_fade", "wipe", "vertical_wipe", "slide", "vertical_slide", "zoom", "fly", "fly_rotate", "cube", "cube_zoom", "cross_zoom", "merge"]), "Transition effect.")]))
+    out.push(agent_spec("mixes.tbarMove", "Moves the T-bar of a mix, seen at once.", .Operator, "switch", true, [mix.clone(), agent_param("position", .Int { low: 0, high: 10_000 }, "0 is the start, 10000 the end.")]))
+    out.push(agent_spec("mixes.tbarFinish", "Ends the T-bar move of a mix with its preview on program.", .Operator, "switch", true, [mix.clone()]))
+    out.push(agent_spec("mixes.tbarCancel", "Ends the T-bar move of a mix as if it had not begun.", .Operator, "switch", true, [mix]))
+
+    out.push(agent_spec("mixes.cutTo", "Cuts a secondary mix straight to a source. Its preview stays.", .Operator, "switch", true, [
+        agent_param("mix", .Int { low: 2, high: 16 }, "Secondary mix, from mixes.list."), agent_param("source", .Text { bytes: 24 }, "An input ID, or mix:N.")]))
+    out.push(agent_spec("playlist.set", "Replaces the entries and the loop setting of the show's playlist, in order. Read playlist.get first and send every entry that is to stay. Refused while the playlist runs.", .Graphics, "edit", true, [
+        agent_param("loopMode", .Choice(["off", "all", "one"]), "What happens at the end."),
+        agent_param("entries", .Array { limit: freemix.protocol.MAX_LIST_ITEMS }, "Rows as in items of playlist.get: id (new entries take an unused one), input, frames, effect (cut, fade, alpha_fade, wipe, slide, zoom or stinger:N), transitionFrames (0 for a cut), and optionally enabled and followMedia.")]))
+
+    out.push(agent_spec("outputs.routes", "What the project's four output slots, two full screen outputs and LiveLAN show, and the IDs of the project's outputs.", .Viewer, "inspect", false))
+    let route = agent_param("slot", .Int { low: 1, high: freemix.protocol.MAX_WIRE_LOGICAL_OUTPUTS.to_i64() }, "Output slot, from outputs.routes.")
+    out.push(agent_spec("outputs.setRoute", "Sets what an output slot shows and which sound goes with it.", .Graphics, "edit", true, [
+        route.clone(), agent_param("output", .Id, "Output ID from outputs.routes."), agent_param("source", .Text { bytes: 24 }, "program, preview, an input ID or mix:N."),
+        agent_param("overlays", .Text { bytes: 64 }, "all, clean, routed, or overlay channels such as 1,3."), agent_param("audio", .Text { bytes: 32 }, "master, follow_video or bus:ID.")]))
+    out.push(agent_spec("outputs.clearRoute", "Empties an output slot.", .Graphics, "edit", true, [route]))
+
+    let rule = agent_param("rule", .Choice(agent_rule_names()), "Rule from alerts.rules.")
+    out.push(agent_run_spec("alerts.silence", "Keeps an alert rule quiet for a while, whether it fires now or not.", .Operator, "station", [rule.clone(), agent_param("minutes", .Int { low: 1, high: 1_440 }, "How long.")]))
+    out.push(agent_run_spec("alerts.unsilence", "Lets a silenced alert rule speak again.", .Operator, "station", [rule]))
+
+    out.push(agent_spec("replay.configure", "Replaces what the show records for replay and how it returns. Read replay.status first and send every field. A shorter retention deletes older pictures.", .Graphics, "record", true, [
+        agent_param("sources", .Array { limit: freemix.protocol.MAX_REPLAY_RECORD_SOURCES }, "Input IDs to record, of those that the launch allows. Empty stops recording for replay."),
+        agent_param("retentionSeconds", .Int { low: freemix.protocol.MIN_REPLAY_RETENTION_SECONDS.to_i64(), high: freemix.protocol.MAX_REPLAY_RETENTION_SECONDS.to_i64() }, "How long the pictures are kept."),
+        agent_param("transition", .Text { bytes: 16 }, "How a replay goes on Program: cut or fade:FRAMES."),
+        agent_param("autoReturnFrames", .Int { low: 0, high: freemix.protocol.MAX_REPLAY_AUTO_RETURN_FRAMES.to_i64() }, "Frames from the end of a replay until Program goes back. Without it, Program stays.", true)]))
+    out.push(agent_spec("replay.deleteEvent", "Deletes a replay event. The recorded pictures stay until they expire, and reels.undo brings the event back.", .Replay, "replay", true, [agent_param("event", .Id, "Event ID from replay.events.")]))
+    out.push(agent_spec("reels.delete", "Deletes a reel, not its events. reels.undo brings it back.", .Graphics, "replay", true, [agent_param("reel", .Id, "Reel ID from reels.list.")]))
+    let job = agent_param("job", .Id, "Number of the export, as the operator sees it.")
+    out.push(agent_spec("reels.cancelExport", "Stops the export of a reel to a file.", .Operator, "record", true, [job.clone()]))
+    out.push(agent_spec("reels.forgetExport", "Takes a finished or failed export off the list. Its file stays.", .Operator, "record", true, [job]))
+    out.push(agent_spec("scripts.remove", "Removes a script from the show. A run of it must be stopped first. history.undo brings it back.", .Graphics, "edit", true, [agent_param("script", .Id, "Script ID from scripts.list.")]))
+
+    out.push(agent_spec("outputs.setLiveLan", "Offers a picture to browsers in the local network, or stops doing so. The PIN stays as it is and only an operator can set it.", .Operator, "stream", true, [
+        agent_param("enabled", .Flag, "Whether it is offered."), agent_param("source", .Text { bytes: 32 }, "program, or output:ID of a project output."),
+        agent_param("maxViewers", .Int { low: 1, high: 255 }, "Most viewers at once.")]))
+    let slot = agent_param("slot", .Choice(["primary", "secondary"]), "Which of the two full screen outputs.")
+    out.push(agent_spec("outputs.setDisplay", "Shows a picture full screen on a display of the daemon's machine, in the mode it has. Read devices.displays first.", .Graphics, "edit", true, [
+        slot.clone(), agent_param("display", .Text { bytes: 256 }, "id from devices.displays."),
+        agent_param("source", .Text { bytes: 32 }, "program, preview, output:ID, multiview:N or confidence:N."), agent_param("scaling", .Choice(["fit", "fill", "stretch", "one_to_one"]), "How the picture is fitted.")]))
+    out.push(agent_spec("outputs.clearDisplay", "Ends a full screen output.", .Graphics, "edit", true, [slot]))
+    out.push(agent_spec("devices.displays", "Displays of the daemon's machine with their modes, and whether it can show pictures on them.", .Graphics, "inspect", false))
+
+    out.push(agent_spec("diagnostics.get", "State of the daemon: uptime, load, connected clients and how well each live source keeps time.", .Viewer, "inspect", false))
+
+    out.push(agent_spec("access.status", "Browsers that are paired as control surfaces, with their roles, and the address and certificate of the web gateway. A pairing that is under way is named without its code.", .Admin, "pairing", false))
+    out.push(agent_run_spec("access.revoke", "Ends the pairing of a browser and its sessions at once.", .Admin, "pairing", [agent_param("device", .Text { bytes: freemix.protocol.MAX_WEB_DEVICE_ID_BYTES }, "id from access.status.")]))
+    out.push(agent_run_spec("access.cancelPairing", "Ends a pairing that is under way, so that its code lets nobody in.", .Admin, "pairing"))
+
+    let guest = agent_param("guest", .Id, "Guest from guests.list.")
+    let lobby = agent_param("lobby", .Id, "lobby from guests.list.")
+    let grant: Vec<AgentParam> = [agent_param("audio", .Flag, "Their sound may be used."), agent_param("video", .Flag, "Their picture may be used."), agent_param("chat", .Flag, "They may write."),
+        agent_param("screen", .Id, "Input that their shared screen goes to. Without it they may not share one.", true)]
+    out.push(agent_spec("guests.list", "Browser guests: who is waiting, who is admitted and with which rights, and open invitations without their codes. lobby is absent while the lobby is closed.", .Operator, "inspect", false))
+    let admit: Vec<AgentParam> = [lobby.clone(), guest.clone()]
+    for p in grant { admit.push(p.clone()) }
+    out.push(agent_run_spec("guests.admit", "Lets a waiting guest in. Do it only for somebody the operator expects.", .Operator, "station", admit))
+    out.push(agent_run_spec("guests.allow", "Replaces the rights of a guest.", .Operator, "station", admit))
+    out.push(agent_run_spec("guests.remove", "Sends a guest away, or declines one who waits.", .Operator, "station", [lobby.clone(), guest.clone()]))
+    out.push(agent_run_spec("guests.say", "Writes a message to one guest.", .Operator, "station", [lobby, guest, agent_param("text", .Text { bytes: 500 }, "The message.")]))
+
+    out.push(agent_spec("titles.preview", "Draws a still of a title with its present values as a PNG. warnings names missing pictures, fonts and letters by element.", .Graphics, "graphics-read", false, [
+        agent_param("title", .Id, "Title ID from titles.list."), agent_param("titleRevision", .Counter, "titleRevision from titles.list."),
+        agent_param("width", .Int { low: freemix.protocol.MIN_TITLE_PREVIEW_SIDE.to_i64(), high: freemix.protocol.MAX_TITLE_PREVIEW_WIDTH.to_i64() }, "Default 320.", true),
+        agent_param("height", .Int { low: freemix.protocol.MIN_TITLE_PREVIEW_SIDE.to_i64(), high: freemix.protocol.MAX_TITLE_PREVIEW_HEIGHT.to_i64() }, "Default 180.", true)]))
+}
+
+priv fn agent_output_source(text: str) -> Option<u64> {
+    if !text.starts_with("output:") { return .None }
+    let n = std.num.parse_u64(text[7..]) ?? 0
+    if n == 0 || "output:${n}" != text { .None } else { .Some(n) }
+}
+
+priv fn agent_tbar(path: str, args: std.json.Value) -> freemix.protocol.BankCommand fails { AgentError } {
+    let number = freemix.protocol.WireMixNumber { number: agent_int(args, "mix")?.to_u8() }
+    match path {
+        "mixes.tbarStart" => .SecondaryMixStartTBar { number, kind: freemix.protocol.AutoTransitionKind.from_token(agent_text(args, "effect")?) ?? fail agent_bad("effect") },
+        "mixes.tbarMove" => .SecondaryMixSetTBarPosition { number, position: freemix.protocol.ManualTransitionPosition.new(agent_int(args, "position")?.to_u16()) ?? fail agent_bad("position") },
+        "mixes.tbarFinish" => .SecondaryMixCommitTBar { number },
+        "mixes.tbarCancel" => .SecondaryMixCancelTBar { number },
+        _ => fail agent_unsupported(),
+    }
+}
+
+priv fn agent_display_config(args: std.json.Value) -> freemix.protocol.DisplayOutputConfig fails { AgentError } {
+    let text = agent_text(args, "source")?
+    let source: freemix.protocol.DisplayOutputSource = match text {
+        "program" => .Program,
+        "preview" => .Preview,
+        "confidence:1" => .Confidence(1),
+        "confidence:2" => .Confidence(2),
+        "multiview:1" => .Multiview(1),
+        "multiview:2" => .Multiview(2),
+        _ => .Output(freemix.protocol.WireOutputId { value: agent_output_source(text) ?? fail agent_bad("source") }),
+    }
+    let scaling: freemix.types.OutputScaling = match agent_text(args, "scaling")? { "fit" => .Fit, "fill" => .Fill, "stretch" => .Stretch, "one_to_one" => .OneToOne, _ => fail agent_bad("scaling") }
+    freemix.protocol.DisplayOutputConfig { display: .Id(agent_text(args, "display")?), source, mode: .Current, scaling, hdr: .Auto }
+}
+
+priv fn agent_display_slot(args: std.json.Value) -> freemix.protocol.DisplayOutputSlot fails { AgentError } {
+    if agent_text(args, "slot")? == "primary" { .Primary } else { .Secondary }
+}
+
+priv fn agent_guest_grant(args: std.json.Value) -> freemix.protocol.GuestGrantSet fails { AgentError } {
+    freemix.protocol.GuestGrantSet { audio: agent_bool(args, "audio")?, video: agent_bool(args, "video")?, chat: agent_bool(args, "chat")?,
+        screen: if agent_has(args, "screen") { .Some(agent_id(args, "screen")?) } else { .None } }
+}
+
+priv fn agent_guest_order(path: str, args: std.json.Value) -> freemix.protocol.GuestLobbyCommand fails { AgentError } {
+    let guest = agent_id(args, "guest")?
+    match path {
+        "guests.admit" => .Admit { guest, grant: agent_guest_grant(args)? },
+        "guests.allow" => .Allow { guest, grant: agent_guest_grant(args)? },
+        "guests.remove" => .Remove { guest },
+        "guests.say" => .Say { to: .Guest { guest }, body: agent_text(args, "text")? },
+        _ => fail agent_unsupported(),
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct AgentPlaylistEntry { id: str, input: str, frames: str, effect: str, transition_frames: u32 = 0, enabled: bool = true, follow_media: bool = false }
+
+priv fn agent_playlist_effect(text: str) -> freemix.protocol.PlaylistEffect fails { AgentError } {
+    if text.starts_with("stinger:") {
+        let n = std.num.parse_u64(text[8..]) ?? 0
+        if n < 1 || n > 8 || "stinger:${n}" != text { fail agent_bad("entries") }
+        return .Stinger { slot: n.to_u8() }
+    }
+    match text { "cut" => .Cut, "fade" => .Fade, "alpha_fade" => .AlphaFade, "wipe" => .Wipe, "slide" => .Slide, "zoom" => .Zoom, _ => fail agent_bad("entries") }
+}
+
+priv fn agent_playlist_set(args: std.json.Value) -> freemix.protocol.PlaylistOperation fails { AgentError } {
+    let entries: Vec<freemix.protocol.WirePlaylistEntry> = []
+    for row in gx_rows<AgentPlaylistEntry>(args, "entries", freemix.protocol.MAX_LIST_ITEMS)? {
+        entries.push(freemix.protocol.WirePlaylistEntry { id: gx_nested_id(row.id, "entries")?, input: freemix.protocol.WireInputId { value: gx_nested_id(row.input, "entries")? },
+            duration_frames: gx_nested_id(row.frames, "entries")?, effect: agent_playlist_effect(row.effect)?, transition_frames: row.transition_frames,
+            enabled: row.enabled, follow_media: row.follow_media })
+    }
+    let operation: freemix.protocol.PlaylistOperation = .Set { loop_mode: match agent_text(args, "loopMode")? { "off" => .Off, "all" => .All, "one" => .One, _ => fail agent_bad("loopMode") }, entries }
+    operation.validate() catch { _ => fail agent_bad("entries") }
+    move operation
+}
+
+priv fn agent_replay_settings(args: std.json.Value) -> freemix.protocol.ReplaySettings fails { AgentError } {
+    let sources: Vec<freemix.protocol.WireInputId> = []
+    for text in gx_rows<str>(args, "sources", freemix.protocol.MAX_REPLAY_RECORD_SOURCES)? { sources.push(freemix.protocol.WireInputId { value: gx_nested_id(text, "sources")? }) }
+    let how = agent_text(args, "transition")?
+    let transition = freemix.protocol.ReplayTransition.cut()
+    if how != "cut" {
+        if !how.starts_with("fade:") { fail agent_bad("transition") }
+        let n = std.num.parse_u64(how[5..]) ?? 0
+        if n == 0 || n > freemix.protocol.MAX_REPLAY_TRANSITION_FRAMES.to_u64() || "fade:${n}" != how { fail agent_bad("transition") }
+        transition = freemix.protocol.ReplayTransition { kind: .Fade, duration_frames: n.to_u32() }
+    }
+    let auto_return: Option<u32> = .None
+    if agent_has(args, "autoReturnFrames") { auto_return = .Some(agent_int(args, "autoReturnFrames")?.to_u32()) }
+    // The daemon does not tell where it stores the pictures, and keeps that place.
+    let settings = freemix.protocol.ReplaySettings { sources, retention_seconds: agent_int(args, "retentionSeconds")?.to_u32(), storage_root: .None, auto_return, transition }
+    if !settings.is_valid() { fail agent_bad("sources") }
+    settings
+}
+
+priv fn agent_route_slot(args: std.json.Value) -> freemix.protocol.WireLogicalOutputSlot fails { AgentError } {
+    freemix.protocol.WireLogicalOutputSlot.new(agent_int(args, "slot")?.to_u8()) ?? fail agent_bad("slot")
+}
+
+priv fn agent_route(args: std.json.Value) -> freemix.protocol.WireLogicalOutputConfig fails { AgentError } {
+    let source: freemix.protocol.WireLogicalOutputSource = match agent_text(args, "source")? {
+        "program" => .Program,
+        "preview" => .Preview,
+        _ => match agent_bus_source(args, "source")? { .Input(input) => .Input(input), .Mix(mix) => .Mix(mix.number) },
+    }
+    let overlays: freemix.protocol.WireLogicalOutputOverlays = match agent_text(args, "overlays")? {
+        "all" => .All,
+        "clean" => .Clean,
+        "routed" => .Routed,
+        text => {
+            let channels: Vec<freemix.protocol.WireOverlayChannelId> = []
+            for part in text.split(",") {
+                let n = std.num.parse_u64(part) ?? 0
+                if n < 1 || n > 255 || "${n}" != part { fail agent_bad("overlays") }
+                channels.push(freemix.protocol.WireOverlayChannelId.new(n.to_u8()) ?? fail agent_bad("overlays"))
+            }
+            .Channels(channels)
+        }
+    }
+    let sound = agent_text(args, "audio")?
+    let audio: freemix.protocol.WireLogicalAudioMap = match sound {
+        "master" => .Master,
+        "follow_video" => .FollowVideo,
+        _ => {
+            if !sound.starts_with("bus:") { fail agent_bad("audio") }
+            .Bus(freemix.protocol.WireBusId { value: gx_nested_id(sound[4..].clone(), "audio")? })
+        }
+    }
+    freemix.protocol.WireLogicalOutputConfig { slot: agent_route_slot(args)?, output: freemix.protocol.WireOutputId { value: agent_id(args, "output")? }, source, overlays, audio }
+}
+
+@derive(std.Json)
+priv struct AgentOutputName { output: str, name: str }
+@derive(std.Json)
+priv struct AgentRoute { slot: u8, output: str, source: str, overlays: str, audio: str }
+@derive(std.Json)
+priv struct AgentScreen { slot: str, source: str, scaling: str, showing: bool }
+@derive(std.Json)
+priv struct AgentLanRoute { enabled: bool, source: str, maxViewers: u8, pin: bool }
+@derive(std.Json)
+priv struct AgentRoutes { outputs: Vec<AgentOutputName>, routes: Vec<AgentRoute>, displays: Vec<AgentScreen>, liveLan: AgentLanRoute }
+
+/// In the words that the setting methods take.
+priv fn agent_routes(s: freemix.protocol.SnapshotMessage) -> AgentRoutes {
+    let routes: Vec<AgentRoute> = []
+    for r in s.logical_outputs {
+        let overlays = match r.overlays { .All => "all", .Clean => "clean", .Routed => "routed", .Channels(rows) => std.text.join(rows.map { c => "${c.number}" }, ",") }
+        routes.push(AgentRoute { slot: r.slot.number, output: "${r.output.value}", overlays,
+            source: match r.source { .Program => "program", .Preview => "preview", .Input(i) => "${i.value}", .Mix(n) => "mix:${n}", .MultiView(_) => "multiview" },
+            audio: match r.audio { .Master => "master", .FollowVideo => "follow_video", .Bus(b) => "bus:${b.value}" } })
+    }
+    let screens: Vec<AgentScreen> = []
+    for d in s.display_outputs {
+        let showing = s.display_output_status.any { status => status.slot == d.slot && status.signal is .Active { .. } }
+        screens.push(AgentScreen { slot: match d.slot { .Primary => "primary", .Secondary => "secondary" }, showing,
+            source: d.source.token(),
+            scaling: match d.scaling { .Fit => "fit", .Fill => "fill", .Stretch => "stretch", .OneToOne => "one_to_one" } })
+    }
+    let liveLan = AgentLanRoute { enabled: s.live_lan.enabled, source: match s.live_lan.source { .Program => "program", .Output(o) => "output:${o.value}" },
+        maxViewers: s.live_lan.max_viewers, pin: s.live_lan.has_pin }
+    AgentRoutes { outputs: s.outputs.map { o => AgentOutputName { output: "${o.output.value}", name: remote_clean(o.name) } }, routes,
+        displays: screens, liveLan }
+}
+
+priv fn agent_extra_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    if path == "mixes.cutTo" { return .Change(.Bank { operation: .SecondaryMixCutTo { number: freemix.protocol.WireMixNumber { number: agent_int(args, "mix")?.to_u8() }, source: agent_bus_source(args, "source")? } }) }
+    if path == "playlist.set" { return .Change(.Playlist { operation: agent_playlist_set(args)? }) }
+    if path == "replay.configure" { return .Change(.Replay { operation: .Configure { settings: agent_replay_settings(args)? } }) }
+    if path == "outputs.routes" { return .Snapshot }
+    if path == "outputs.setRoute" { return .Change(.SetLogicalOutput { config: agent_route(args)? }) }
+    if path == "outputs.clearRoute" { return .Change(.ClearLogicalOutput { slot: agent_route_slot(args)? }) }
+    if path.starts_with("alerts.") {
+        let action: freemix.protocol.HealthAlertAction = if path == "alerts.silence" { .Silence { duration_ms: agent_int(args, "minutes")?.to_u64() * 60_000 } } else { .Unsilence }
+        return .Ask(.HealthAlertRequest(freemix.protocol.HealthAlertRequest { action, ..alert_request(id, agent_rule(args)?, 1) }))
+    }
+    if path.starts_with("mixes.") { return .Change(.Bank { operation: agent_tbar(path, args)? }) }
+    if path.starts_with("access.") {
+        let action: freemix.protocol.WebAccessAction = match path {
+            "access.status" => .Status,
+            "access.revoke" => .Revoke { device: agent_text(args, "device")? },
+            "access.cancelPairing" => .CancelPairing,
+            _ => fail agent_unsupported(),
+        }
+        if action is .Revoke { device } && !freemix.protocol.valid_web_device_id(device) { fail agent_bad("device") }
+        return .Ask(.WebAccessRequest(freemix.protocol.WebAccessRequest { request_id: id.clone(), action }))
+    }
+    if path == "guests.list" { return .Ask(.GuestLobby(freemix.protocol.GuestLobbyRequest { request_id: id.clone(), action: .Status { after: 0 } })) }
+    if path.starts_with("guests.") {
+        let request = freemix.protocol.GuestLobbyRequest { request_id: id.clone(), action: .Run { lobby: agent_id(args, "lobby")?, command: agent_guest_order(path, args)? } }
+        request.validate() catch { _ => fail agent_bad(if path == "guests.say" { "text" } else { "guest" }) }
+        return .Ask(.GuestLobby(request))
+    }
+    match path {
+        "replay.deleteEvent" => .Change(.Replay { operation: .DeleteEvent { event: agent_replay_u32(args, "event")? } }),
+        "reels.delete" => .Change(.Reel { operation: .Delete { reel: agent_id(args, "reel")? } }),
+        "reels.cancelExport" => .Change(.Reel { operation: .CancelExport { job: agent_id(args, "job")? } }),
+        "reels.forgetExport" => .Change(.Reel { operation: .ForgetExport { job: agent_id(args, "job")? } }),
+        "scripts.remove" => .Change(.RemoveScript { script: agent_id(args, "script")? }),
+        "outputs.setLiveLan" => {
+            let text = agent_text(args, "source")?
+            let source: freemix.protocol.LiveLanSource = if text == "program" { .Program } else { .Output(freemix.protocol.WireOutputId { value: agent_output_source(text) ?? fail agent_bad("source") }) }
+            .Change(.LiveLanSet { settings: freemix.protocol.LiveLanSettings { enabled: agent_bool(args, "enabled")?, source, max_viewers: agent_int(args, "maxViewers")?.to_u8() } })
+        }
+        "outputs.setDisplay" => .Change(.SetDisplayOutput { slot: agent_display_slot(args)?, config: agent_display_config(args)? }),
+        "outputs.clearDisplay" => .Change(.ClearDisplayOutput { slot: agent_display_slot(args)? }),
+        "devices.displays" => .Ask(.DisplayInventoryRequest(freemix.protocol.DisplayInventoryRequest { request_id: id.clone() })),
+        "diagnostics.get" => .Ask(.DiagnosticsRequest(freemix.protocol.DiagnosticsRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone() })),
+        "titles.preview" => {
+            let width: i64 = if agent_has(args, "width") { agent_int(args, "width")? } else { 320 }
+            let height: i64 = if agent_has(args, "height") { agent_int(args, "height")? } else { 180 }
+            let request = freemix.protocol.TitlePreviewRequest { request_id: id.clone(), input: freemix.protocol.WireInputId { value: agent_id(args, "title")? },
+                base_revision: agent_counter(args, "titleRevision")?, fields: [], width: width.to_u16(), height: height.to_u16() }
+            request.validate() catch { _ => fail agent_bad("title") }
+            .Ask(.TitlePreviewRequest(request))
+        }
+        _ => fail agent_unsupported(),
+    }
+}
+
+// ---- Answers -------------------------------------------------------------
+
+@derive(std.Json)
+priv struct AgentDisplayMode { width: u32, height: u32, refreshMillihertz: u32 }
+@derive(std.Json)
+priv struct AgentDisplay { id: str, name: str, x: i32, y: i32, mode: AgentDisplayMode, modes: Vec<AgentDisplayMode>, hdr: str }
+@derive(std.Json)
+priv struct AgentDisplays { canPresent: bool, error: Option<str>, displays: Vec<AgentDisplay> }
+
+@derive(std.Json)
+priv struct AgentSourceTime { input: str, kind: str, state: str, driftMppm: i64, correctionMppm: i64, bufferUs: u64, resyncs: u64, underruns: u64, overruns: u64, pictureDrops: u64, pictureRepeats: u64, restarts: u64 }
+@derive(std.Json)
+priv struct AgentDiagnostics { uptimeMs: u64, cpuPermille: Option<u16>, gpuPermille: Option<u16>, clients: u32, clientLimit: u32, alerts: u64, sources: Vec<AgentSourceTime> }
+
+@derive(std.Json)
+priv struct AgentWebDevice { device: str, name: str, role: str, pairedAtMs: u64, lastSeenMs: Option<u64> }
+@derive(std.Json)
+priv struct AgentWebPairing { role: str, expiresInMs: u32 }
+@derive(std.Json)
+priv struct AgentWebAccess { running: bool, url: Option<str>, tls: bool, trust: Option<str>, certificateEndsMs: Option<u64>, certificateProblem: Option<str>, pairing: Option<AgentWebPairing>, devices: Vec<AgentWebDevice> }
+
+@derive(std.Json)
+priv struct AgentGuest { guest: str, name: str, waiting: bool, slot: Option<u8>, connected: bool, audio: bool, video: bool, chat: bool, screen: Option<str>, talkback: bool, lagMs: Option<u32> }
+@derive(std.Json)
+priv struct AgentInvite { invite: str, label: str, slot: Option<u8>, pin: bool, locked: bool, expiresInMs: u64 }
+@derive(std.Json)
+priv struct AgentGuests { lobby: Option<str>, guests: Vec<AgentGuest>, invites: Vec<AgentInvite> }
+@derive(std.Json)
+priv struct AgentGuestDone { done: bool }
+
+@derive(std.Json)
+priv struct AgentTitleWarning { kind: str, element: Option<str> }
+@derive(std.Json)
+priv struct AgentTitlePreview { title: str, titleRevision: str, format: str, width: u16, height: u16, warnings: Vec<AgentTitleWarning>, base64: str }
+
+priv fn agent_mode(m: freemix.protocol.DisplayMode) -> AgentDisplayMode { AgentDisplayMode { width: m.width, height: m.height, refreshMillihertz: m.refresh_millihertz } }
+
+priv fn agent_displays(m: freemix.protocol.DisplayInventory) -> AgentDisplays {
+    AgentDisplays { canPresent: m.presenter, error: if m.error is .Some(why) { .Some(remote_clean(why)) } else { .None },
+        displays: m.displays.map { d => AgentDisplay { id: d.id.clone(), name: remote_clean(d.name), x: d.x, y: d.y, mode: agent_mode(d.current_mode),
+            modes: d.modes.map { one => agent_mode(one) }, hdr: d.hdr_capability.token() } } }
+}
+
+priv fn agent_diagnostics(m: freemix.protocol.DiagnosticsResponse) -> AgentDiagnostics {
+    AgentDiagnostics { uptimeMs: m.health.uptime_ms, cpuPermille: m.health.cpu_permille, gpuPermille: m.health.gpu_permille, clients: m.subscriber_count, clientLimit: m.subscriber_limit,
+        alerts: m.health.alerts.len(), sources: m.source_sync.map { s => AgentSourceTime { input: "${s.input.value}",
+            kind: match s.kind { .Capture => "capture", .Stream => "stream", .SystemAudio => "system_audio", .ScreenCapture => "screen_capture" },
+            state: match s.state { .Priming => "priming", .Running => "running", .Recovering => "recovering" },
+            driftMppm: s.drift_mppm, correctionMppm: s.correction_mppm, bufferUs: s.buffer_us, resyncs: s.resyncs, underruns: s.underruns, overruns: s.overruns,
+            pictureDrops: s.picture_drops, pictureRepeats: s.picture_repeats, restarts: s.restarts } } }
+}
+
+priv fn agent_web_access(gateway: Option<freemix.protocol.WebGatewayStatus>) -> AgentWebAccess {
+    let .Some(g) = gateway else { return AgentWebAccess { running: false, url: .None, tls: false, trust: .None, certificateEndsMs: .None, certificateProblem: .None, pairing: .None, devices: [] } }
+    AgentWebAccess { running: true, url: .Some(g.url.clone()), tls: g.tls, trust: .Some(g.trust.token()), certificateEndsMs: g.cert_not_after_ms,
+        certificateProblem: if g.cert_problem is .Some(p) { .Some(p.token()) } else { .None },
+        // Without the code: whoever has it gets in.
+        pairing: if g.pairing is .Some(p) { .Some(AgentWebPairing { role: p.role.token(), expiresInMs: p.expires_in_ms }) } else { .None },
+        devices: g.devices.map { d => AgentWebDevice { device: d.id.clone(), name: remote_clean(d.name), role: d.role.token(), pairedAtMs: d.paired_at_ms, lastSeenMs: d.last_seen_ms } } }
+}
+
+priv fn agent_guests(s: freemix.protocol.GuestLobbyStatus) -> AgentGuests {
+    AgentGuests { lobby: agent_wide(s.lobby), guests: s.people.map { p => AgentGuest { guest: "${p.guest}", name: remote_clean(p.name), waiting: p.slot.is_none(), slot: p.slot, connected: p.connected,
+            audio: p.grant.audio, video: p.grant.video, chat: p.grant.chat, screen: agent_wide(p.grant.screen), talkback: p.talkback, lagMs: p.lag_ms } },
+        invites: s.invites.map { i => AgentInvite { invite: "${i.invite}", label: remote_clean(i.label), slot: i.slot, pin: i.pin, locked: i.locked, expiresInMs: i.expires_in_ms } } }
+}
+
+priv fn agent_title_warnings(p: freemix.protocol.TitlePreviewPicture) -> Vec<AgentTitleWarning> {
+    let out: Vec<AgentTitleWarning> = []
+    for w in p.warnings {
+        let (kind, element) = match w { .MissingImage { element, .. } => ("missing_image", element), .FontFallback { element } => ("font_fallback", element), .MissingGlyph { element } => ("missing_glyph", element) }
+        out.push(AgentTitleWarning { kind, element: .Some("${element}") })
+    }
+    for w in p.text_warnings {
+        let (kind, element) = match w { .UnshapedText { element } => ("unshaped_text", element), .DamagedFont { element } => ("damaged_font", element), .TextTooComplex { element } => ("text_too_complex", element) }
+        out.push(AgentTitleWarning { kind, element: .Some("${element}") })
+    }
+    for w in p.drawing_warnings {
+        out.push(match w {
+            .LeftOut { element, .. } => AgentTitleWarning { kind: "drawing_part_left_out", element: .Some("${element}") },
+            .DrawingTooComplex { element } => AgentTitleWarning { kind: "drawing_too_complex", element: .Some("${element}") },
+            .DrawingUnreadable { element } => AgentTitleWarning { kind: "drawing_unreadable", element: .Some("${element}") },
+            .More => AgentTitleWarning { kind: "more", element: .None },
+        })
+    }
+    out
+}
+
+/// Takes one part of a still. The answer comes with the last one.
+priv fn agent_title_part(mut join: freemix.protocol.TitlePreviewAssembly, part: freemix.protocol.TitlePreviewPart) -> Option<AgentReply> fails { AgentError } {
+    if !join.expects(part) { return .None }
+    let added = join.add(part) catch { _ => fail gx_mismatch() }
+    let .Some(p) = added else { return .None }
+    .Some(AgentReply { revision: 0, data: agent_value(AgentTitlePreview { title: "${p.input.value}", titleRevision: "${p.live_revision}", format: "png", width: p.width, height: p.height,
+        warnings: agent_title_warnings(p), base64: au_base64(p.png[..]) })? })
+}
+
+/// The answers carry no show revision; the transport keeps the session's.
+priv fn agent_extra_reply(path: str, id: str, server: freemix.protocol.ServerIdentity, msg: freemix.protocol.ServerMessage) -> Option<AgentReply> fails { AgentError } {
+    let data = match msg {
+        .HealthStatus(_) => return agent_station_reply(path, id, server, msg)?,
+        .DisplayInventory(m) if m.request_id == id => agent_value(agent_displays(m.inventory))?,
+        .DiagnosticsResponse(m) if m.request_id == id => {
+            if !m.engine.matches_server(server) { fail agent_foreign() }
+            agent_value(agent_diagnostics(m))?
+        }
+        .WebAccess(m) if m.request_id == id => {
+            if m.refusal is .Some(why) {
+                fail match why {
+                    .UnknownDevice => agent_error("not_found", "No browser is paired under this ID. Read access.status."),
+                    .Unavailable => agent_error("unavailable", "This daemon runs without the web gateway."),
+                    .StorageFailed => agent_error("internal", "The pairings could not be saved."),
+                    _ => agent_error("permission_denied", "The daemon does not let this session manage browsers."),
+                }
+            }
+            agent_value(agent_web_access(m.gateway))?
+        }
+        .GuestLobby(m) if m.request_id == id => match m.reply {
+            .Status { status } if path == "guests.list" => agent_value(agent_guests(status))?,
+            .Done if path != "guests.list" => agent_value(AgentGuestDone { done: true })?,
+            .Refused { refusal } => fail agent_error("refused", "The daemon refused: ${freemix.routing.guest_board_words(refusal).0}"),
+            _ => fail agent_foreign(),
+        },
+        _ => return .None,
+    }
+    .Some(AgentReply { revision: 0, data })
+}

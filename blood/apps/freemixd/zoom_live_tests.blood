@@ -1,0 +1,140 @@
+namespace freemixd_main
+
+// GX-004, Zoom's meeting chat. The chat texts here were WRITTEN for the tests
+// after published layouts; none came out of a meeting. In memory only.
+
+priv const ZLT_SECRET: str = "zoom-secret-0123456789"
+
+priv fn zlt_plan(zoom: str, more: str = "") -> Result<FeedLaunch, FeedManifestError> {
+    let text = "{\"version\":1,\"sources\":[{\"id\":\"chat\",\"zoom\":${zoom}${more}}],\"titles\":[{\"id\":\"lower\",\"source\":\"chat\",\"input\":7,\"template\":\"asset://titles/lower.fmtitle\",\"fields\":[{\"field\":1,\"column\":\"text\",\"kind\":\"text\"}],\"row\":0}]}"
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("FREEMIXD_FEED_ZOOM", ZLT_SECRET)
+        std.sys.Fs.make_dir_all("/home/Zoom") catch { _ => {} }
+        std.sys.Fs.make_dir_all("/show.freemix/assets") catch { _ => {} }
+        try plan_feeds(std.bytes.of_str(text).view_of(), "/show.freemix", feed_logins())
+    }
+}
+
+priv fn zlt_body(id: str, to: str, text: str) -> str {
+    "{\"event\":\"meeting.chat_message_sent\",\"payload\":{\"object\":{\"chat_message\":{\"date_time\":\"2024-03-01T10:00:00Z\",\"sender_name\":\"Ann\",\"recipient_type\":\"${to}\",\"message_id\":\"${id}\",\"message_content\":\"${text}\"}}}}"
+}
+
+priv fn zlt_sign(stamp: str, body: str) -> str {
+    "v0=${std.enc.hex_str(std.crypto.hmac_sha256(ZLT_SECRET, std.bytes.of_str("v0:${stamp}:${body}").view_of()))}"
+}
+
+test "zoom: a feed names a folder or a secret, and private messages only for a file" {
+    let folder = "{\"folder\":\"/home/Zoom\"}"
+    for good in [folder.clone(), "{\"folder\":\"/home/Zoom\",\"file\":\"a/chat.txt\",\"private_messages\":true,\"rows\":200}", "{\"secret_env\":\"FREEMIXD_FEED_ZOOM\"}"] { assert zlt_plan(good).is_ok() }
+    let cases: Vec<(str, FeedSourceProblem)> = [
+        ("{}", .Origin), ("{\"folder\":\"/home/Zoom\",\"secret_env\":\"FREEMIXD_FEED_ZOOM\"}", .Origin),
+        ("{\"secret_env\":\"FREEMIXD_FEED_ZOOM\",\"private_messages\":true}", .Origin), ("{\"folder\":\"Zoom\"}", .Folder),
+        ("{\"folder\":\"/home/Zoom\",\"rows\":201}", .Size), ("{\"folder\":\"/show.freemix\"}", .InsideProject),
+        ("{\"folder\":\"/home/Zoom\",\"file\":\"../x.txt\"}", .Refused), ("{\"secret_env\":\"FREEMIXD_FEED_NONE\"}", .SecretMissing),
+    ]
+    for (zoom, want) in cases { assert zlt_plan(zoom) is .Err(.Source { problem, .. }) && problem == want }
+    assert zlt_plan(folder, ",\"format\":\"csv\"") is .Err(.Source { problem: .Format, .. })
+    assert zlt_plan(folder, ",\"push\":{\"token_env\":\"FREEMIXD_FEED_ZOOM\"}") is .Err(.Source { problem: .Origin, .. })
+}
+
+test "zoom: the newest meeting's chat reaches the title while the file grows and turns over" {
+    let .Ok(launch) = zlt_plan("{\"folder\":\"/home/Zoom\"}", ",\"interval_ms\":100") else { assert false; return }
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), DataFeeds.Live(launch), FeedSecrets(launch) } {
+        provide { freemix.data.ProviderIo.Live } {
+            std.sys.Fs.make_dir_all("/home/Zoom/2024-03-01 10.00.00 Weekly")?
+            let first = "/home/Zoom/2024-03-01 10.00.00 Weekly/meeting_saved_chat.txt"
+            std.sys.Fs.write_atomic(first, b"10:00:00 From Ann to Everyone:\n\thello\n10:00:05 From Bob to Ann (Direct Message):\n\tsecret\n")?
+            let desk = FeedDesk {}
+            DataFeeds.bind(feed_targets(DataFeeds.wanted(), zlt_show()))
+            let now: u64 = 0
+            zlt_until(mut desk, launch, mut now, "hello")
+            std.sys.Fs.write_atomic(first, b"10:00:00 From Ann to Everyone:\n\thello\n10:00:05 From Bob to Ann (Direct Message):\n\tsecret\n10:00:09 From Bob to Everyone:\n\tme too\n")?
+            zlt_until(mut desk, launch, mut now, "me too")
+            // Rewritten and shorter.
+            std.sys.Fs.write_atomic(first, b"10:01:00 From Cy to Everyone:\n\tstarted over\n")?
+            zlt_until(mut desk, launch, mut now, "started over")
+        }
+    }
+}
+
+priv fn zlt_show() -> freemix.engine.ShowState { feed_show(4, 9) }
+
+priv fn zlt_until(mut desk: FeedDesk, launch: FeedLaunch, mut now: u64, want: str) needs { DataFeeds, freemix.data.ProviderIo, std.test.Asserts } {
+    for _ in 0..40 {
+        now += 100
+        feed_turn_at(mut desk, launch, now)
+        if DataFeeds.report().provider is .Some(p) && p.sources[0].reading { if DataFeeds.next_job() is .Some(job) { DataFeeds.finish_job(job.run()) } }
+        if DataFeeds.ready() is .Some(batch) {
+            let .SetTitleFields { fields, expected_revision, .. } = batch.command else { continue }
+            let _ = DataFeeds.settle(batch.id, .Applied { revision: expected_revision + 1 })
+            if fields[0].value == .Text(want.clone()) { return }
+            std.test.fail_msg("the title got another text while waiting for ${want}")
+        }
+    }
+    std.test.fail_msg("${want} never came")
+}
+
+test "zoom: a signed push becomes rows once, a wrong one nothing" {
+    let .Ok(launch) = zlt_plan("{\"secret_env\":\"FREEMIXD_FEED_ZOOM\"}") else { assert false; return }
+    let wall: u64 = 1_700_000_000_000
+    let stamp = "1700000000"
+    provide { DataFeeds.Live(launch), std.sys.Clock.Test } {
+        DataFeeds.open_pushes(wall)
+        let desk = FeedDesk {}
+        DataFeeds.bind(feed_targets(DataFeeds.wanted(), zlt_show()))
+        feed_turn_at(mut desk, launch, 100)
+        for (id, to, text) in [("m1", "everyone", "one"), ("m2", "everyone", "two"), ("m2", "everyone", "two"), ("m3", "host", "secret")] {
+            let body = zlt_body(id, to, text)
+            assert DataFeeds.zoom("chat", stamp, zlt_sign(stamp, body), std.bytes.of_str(body).view_of(), 200, wall) is .Taken
+        }
+        let body = zlt_body("m4", "everyone", "forged")
+        let raw = std.bytes.of_str(body)
+        assert DataFeeds.zoom("chat", stamp, zlt_sign("1700000001", body), raw.view_of(), 200, wall) is .Refused(.Unauthorized)
+        assert DataFeeds.zoom("other", stamp, zlt_sign(stamp, body), raw.view_of(), 200, wall) is .Refused(.Unauthorized)
+        assert DataFeeds.zoom("chat", stamp, zlt_sign(stamp, body), raw.view_of(), 200, wall + 301_000) is .Refused(.OutOfWindow)
+        // The other door does not open this source.
+        assert DataFeeds.push("chat", wall + 6_000, feed_sign("chat", wall + 6_000, body), raw.view_of(), 200, wall) is .Unauthorized
+        let check = "{\"event\":\"endpoint.url_validation\",\"payload\":{\"plainToken\":\"abc\"}}"
+        assert DataFeeds.zoom("chat", stamp, zlt_sign(stamp, check), std.bytes.of_str(check).view_of(), 200, wall) is .Check(text) && text.contains("\"encryptedToken\":\"")
+        feed_turn_at(mut desk, launch, 300)
+        let .Some(batch) = DataFeeds.ready() else { assert false; return }
+        assert batch.command is .SetTitleFields { fields, .. } && fields[0].value == .Text("two")
+        let .Some(summary) = DataFeeds.report().provider else { assert false; return }
+        assert summary.sources[0].rows == 2 && summary.sources[0].fault is .None
+    }
+}
+
+test "zoom: the desk moderates a saved chat and a push, and says nothing of private ones" {
+    let sources = "{\"id\":\"room\",\"zoom\":{\"folder\":\"/home/Zoom\"},\"interval_ms\":2000},{\"id\":\"hook\",\"zoom\":{},\"secret_env\":\"FREEMIXD_SOCIAL_ZOOM\"}"
+    let launch: SocialLaunch = provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("FREEMIXD_SOCIAL_ZOOM", ZLT_SECRET)
+        plan_social(std.bytes.of_str(social_text(sources, SOCIAL_TITLE)).view_of(), feed_logins(), [])?
+    }
+    let wall: u64 = 1_700_000_000_000
+    provide { std.sys.Clock.Test, std.sys.MemFs, SocialDesk.Live(launch), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        SocialDesk.open(wall, 0)
+        std.sys.Fs.make_dir_all("/home/Zoom/2024-03-01 10.00.00 Weekly")?
+        std.sys.Fs.write_atomic("/home/Zoom/2024-03-01 10.00.00 Weekly/meeting_saved_chat.txt", b"10:00:00 From Ann to Everyone:\n\tfirst\n10:00:05 From Bob to Ann (Direct Message):\n\tsecret\n10:00:09 From Bob to Everyone:\n\tnew")?
+        assert social_poll_once(launch)
+        // The newest may still be half written.
+        let view = SocialDesk.view(social_caller(.Operator), 0, 0)?
+        assert view.waiting == 1 && view.pending[0].body == "first" && view.pending[0].platform == "zoom"
+        std.sys.Clock.Test.advance(std.time.millis(3_000))
+        assert social_poll_once(launch)
+        assert SocialDesk.view(social_caller(.Operator), 0, 3_000)?.waiting == 2
+        std.sys.Clock.Test.advance(std.time.millis(3_000))
+        assert social_poll_once(launch) && SocialDesk.view(social_caller(.Operator), 0, 6_000)?.waiting == 2
+        // Nothing polls the webhook.
+        assert !social_poll_once(launch)
+        for (id, to) in [("m1", "everyone"), ("m1", "everyone"), ("m2", "guest")] {
+            let body = zlt_body(id, to, "pushed")
+            assert SocialDesk.zoom("hook", "1700000000", zlt_sign("1700000000", body), std.bytes.of_str(body).view_of(), 6_000, wall) is .Taken
+        }
+        let after = SocialDesk.view(social_caller(.Operator), 0, 6_000)?
+        assert after.waiting == 3 && after.sources[1].state == "live" && after.sources[1].accepted == 1
+        assert !std.json.encode(after).contains("secret") && !std.json.encode(after).contains(ZLT_SECRET)
+        let body = zlt_body("m5", "everyone", "x")
+        assert SocialDesk.zoom("room", "1700000000", zlt_sign("1700000000", body), std.bytes.of_str(body).view_of(), 6_000, wall) is .Refused(.Unauthorized)
+        assert SocialDesk.zoom("hook", "1700000000", "v0=00", std.bytes.of_str(body).view_of(), 6_000, wall) is .Refused(.Unauthorized)
+    }
+}

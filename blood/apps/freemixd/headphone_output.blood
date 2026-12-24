@@ -125,9 +125,11 @@ pub struct HeadphoneOutputStatus {
     fault: Option<str> = .None
     retries: u64 = 0
     buffered_frames: u64 = 0
-    /// Not yet accepted by the device. For a PulseAudio sink, the size of the
-    /// pipe before it.
+    /// Not yet accepted by the device. For a sink that is what
+    /// freemix-desktop measures, or the size of the pipe to pacat.
     in_flight_frames: u64 = 0
+    /// How freemix-desktop's sound thread runs: realtime, realtime_kit, high or normal.
+    @std.Json(omit_empty: true) priority: Option<str> = .None
     correction_ppm: i64 = 0
     underruns: u64 = 0
     trimmed_frames: u64 = 0
@@ -225,7 +227,7 @@ priv fn start_output(mut o: HeadphoneOutput, index: u64, now: u64)
     needs { std.sys.Fs, std.sys.Env, freemix.process.Processes } fails { OutputFault } {
     if (try std.sys.Fs.lstat(o.program.path)) != .Ok(o.program.stamp) { fail OutputFault.Changed }
     let child = freemix.process.Processes.start(freemix.process.ProcSpec {
-        program: o.program.path.clone(), args: if o.sink is .Some(sink) { sink_args(sink, o.channels, o.stereo) } else { headphone_args(index, o.channels) },
+        program: o.program.path.clone(), args: if o.sink is .Some(sink) { if o.program.path.ends_with("/freemix-desktop") { play_args(sink, o.channels, o.stereo) } else { sink_args(sink, o.channels, o.stereo) } } else { headphone_args(index, o.channels) },
         stdin: true, stdin_bytes: if o.sink.is_some() { SINK_PIPE * o.channels * 4 } else { 0 }, stderr_limit: OUTPUT_LOG_BYTES,
         env: .Some(if o.sink.is_some() { sink_env() } else { ["PATH=/usr/bin:/bin", "LC_ALL=C", "AV_LOG_FORCE_NOCOLOR=1"] }),
     }) catch { _ => fail OutputFault.Launch }
@@ -384,7 +386,8 @@ priv fn describe_headphones(o: HeadphoneOutput) -> HeadphoneOutputStatus {
     if o.stage != .Playing { return status }
     let telemetry = o.queues[0].telemetry()
     status.buffered_frames = o.queues[0].fill_frames()
-    status.in_flight_frames = if o.sink.is_some() { SINK_PIPE } else { o.generated - o.packets * OUTPUT_PACKET }
+    status.in_flight_frames = if o.sink.is_some() { o.log.latency ?? SINK_PIPE } else { o.generated - o.packets * OUTPUT_PACKET }
+    status.priority = o.log.priority.clone()
     status.correction_ppm = o.queues[0].correction_ppm()
     status.underruns = telemetry.underruns
     status.trimmed_frames = telemetry.trimmed_frames

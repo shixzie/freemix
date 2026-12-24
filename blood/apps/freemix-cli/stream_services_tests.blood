@@ -1,0 +1,42 @@
+namespace freemix_cli_main
+
+test "stream delivery: the CLI lists the services and compares a project's targets, without its keys" {
+    let list = run_stream_services_words(["stream-services"])
+    assert list.exit_code == 0
+    for s in freemix.model.stream_services() { assert list.stdout.contains(s.name) && list.stdout.contains(s.source) }
+    assert list.stdout.contains("  1080p, up to 60 pictures a second: least 6000, advised 17000, most - kb/s\n")
+    let p = freemix.model.Project {}
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 1920, height: 1080 }
+    p.settings.frame_rate = freemix.types.FrameRate { num: 30, den: 1 }
+    assert stream_targets_report(p) == ("this project has no stream target\n", true)
+    let t = freemix.model.StreamTarget {
+        id: 3, protocol: .Rtmps, endpoint: "rtmps://a.rtmps.youtube.com/live2", backup_endpoint: .Some("rtmps://b.rtmps.youtube.com/live2?backup=1"),
+        key: .Some("very-secret"), video_bitrate_kbps: 6000,
+    }
+    p.stream_targets.push(t.clone())
+    let (fine, good) = stream_targets_report(p)
+    assert good && fine == "target 3: YouTube\n  keeps to what the service publishes\nbackup of target 3: YouTube\n  keeps to what the service publishes\n"
+    t.id = 4
+    t.video_bitrate_kbps = 4000
+    t.backup_endpoint = .None
+    p.stream_targets.push(t.clone())
+    t.id = 5
+    t.endpoint = "rtmps://my.server/live/very-secret"
+    p.stream_targets.push(t.clone())
+    let (text, all) = stream_targets_report(p)
+    assert !all && text.contains("target 4: YouTube\n  4000 kb/s is below the 5000 kb/s it asks for\n")
+    assert text.contains("target 5: my.server\n  not a service known here, nothing was compared\n") && !text.contains("very-secret")
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        // Every line has its Spanish, those with a value inside too.
+        let spanish = cli_translate(text, "es")
+        assert spanish.contains("destino 4: YouTube\n  4000 kb/s está por debajo de los 5000 kb/s que pide\n")
+        assert spanish.contains("respaldo del destino 3: YouTube\n  cumple lo que publica el servicio\n") && !spanish.contains("target")
+        let services = cli_translate(list.stdout, "es")
+        for word in ["read on", "server:", "least", "keyframe", "bitrate", "sound of"] { assert !services.contains(word) }
+    }
+    assert run_stream_services_words(["stream-services", "a", "b"]).exit_code == 2
+}
+
+priv fn run_stream_services_words(args: [str]) -> CliOutcome {
+    provide { std.sys.MemFs } { run_stream_services(args) }
+}

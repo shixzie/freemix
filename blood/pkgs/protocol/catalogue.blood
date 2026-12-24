@@ -188,6 +188,7 @@ pub fn InputOfflineReason.from_token(value: str) -> Option<InputOfflineReason> {
         "tool_unavailable" => .Some(.ToolUnavailable),
         "device_unavailable" => .Some(.DeviceUnavailable),
         "network_unavailable" => .Some(.NetworkUnavailable),
+        "needs_native_media" => .Some(.NeedsNativeMedia),
         _ => .None,
     }
 }

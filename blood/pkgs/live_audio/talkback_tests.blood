@@ -30,7 +30,7 @@ priv fn back(c: Call, key: u64) -> Vec<f32> {
 }
 
 priv fn guest(key: u64, input: u64, source: ReturnSource) -> ReturnPlan {
-    ReturnPlan { key, voice: .Some(iid(input)), source, dim: false }
+    ReturnPlan { key, own: own_source(.Some(iid(input))), source, dim: false }
 }
 
 test "talkback live: mix-minus is exact through a compressor and talk changes no bus, output or listener" {
@@ -82,7 +82,8 @@ test "talkback live: every source is the bus it names, and what cannot be served
     let cases: Vec<(ReturnSource, f32, Option<ReturnFault>)> = [
         (.Master, 0.1875, .None), (.Aux { bus: 7 }, 0.125, .None), (.Aux { bus: 1 }, 0.0, .None),
         (.Output { output: oid(1) }, 0.1875, .None), (.Output { output: oid(2) }, 0.0, .None),
-        (.Output { output: oid(3) }, 0.0, .Some(.Excluded)), (.Output { output: oid(9) }, 0.0, .Some(.Missing)),
+        // Output 3 leaves input 3 out, and its listener's return their own input as well.
+        (.Output { output: oid(3) }, 0.125, .None), (.Output { output: oid(9) }, 0.0, .Some(.Missing)),
         (.Headphones, 0.1875, .None), (.Silent, 0.0, .None),
     ]
     for (source, level, fault) in cases {
@@ -172,7 +173,7 @@ test "talkback live: a new connection starts silent, and a line that ends takes 
 
 test "talkback live: mute and dim lower the source and leave the talker alone" {
     let c = call_with(freemix.model.Project {}, left_show())?
-    let plan = ReturnPlan { key: 2, voice: .Some(iid(1)) }
+    let plan = ReturnPlan { key: 2, own: own_source(.Some(iid(1))) }
     let routes = [TalkRoute { talker: 1, line: 2 }]
     c.r.set([plan], routes)?
     for _ in 0..3000 { ring(mut c, [0.5, 0.5, 0.0], [voice_of(1, 0.25)])? }

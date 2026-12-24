@@ -98,6 +98,7 @@ pub struct ImageReel {
     serial: u64 = 0
     underruns: u64 = 0
     fault: Option<ImagesFault> = .None
+    large: LargeShelf = LargeShelf {}
 }
 
 priv fn cached(r: ImageReel, file: u64) -> Option<u64> {
@@ -335,6 +336,7 @@ priv fn take_pending(mut r: ImageReel, ticket: ImageTicket) -> Option<PendingIma
 
 /// Gives a job back undone, to be planned again.
 pub fn ImageReel.cancel(mut r: ImageReel, ticket: ImageTicket) {
+    if take_large_job(mut r, ticket).is_some() { return }
     if take_pending(mut r, ticket) is .Some(job) && job.file.is_none() { r.scan = true }
 }
 
@@ -351,7 +353,7 @@ priv fn make_room(mut r: ImageReel) -> bool {
 /// Takes a worker's reply. False when it was stale, refused or no longer needed. A picture is
 /// installed only while its URI still names the file it was decoded from.
 pub fn ImageReel.install(mut r: ImageReel, move reply: ImageReply) -> bool needs { ImageAssets } {
-    let .Some(job) = take_pending(mut r, reply.ticket) else { return false }
+    let .Some(job) = take_pending(mut r, reply.ticket) else { return install_large(mut r, move reply) }
     match move reply.result {
         .Err(e) => {
             refuse_image(mut r, job, e)
@@ -370,6 +372,7 @@ pub fn ImageReel.install(mut r: ImageReel, move reply: ImageReply) -> bool needs
             adopt(mut r, move spec, g, move found)
             true
         }
+        .Ok(.Large(_)) => false
         .Ok(.Picture(p)) => {
             let .Some(file) = job.file else { return false }
             let uri = r.catalogue.files[file].clone()
@@ -466,32 +469,9 @@ pub fn ImageReel.render(r: ImageReel) -> Option<freemix.types.RawVideo> {
 /// A small opaque picture of a slide, at most `width` by `height` and in its shape, over black.
 /// None unless the slide is decoded: it asks for nothing and moves nothing.
 pub fn ImageReel.thumbnail(r: ImageReel, slide: u64, width: u32, height: u32) -> Option<freemix.video.FrameBuffer> {
-    if slide >= r.catalogue.slides.len() || width == 0 || height == 0 { return .None }
+    if slide >= r.catalogue.slides.len() { return .None }
     let .Some(at) = cached(r, r.catalogue.slides[slide]) else { return .None }
-    let from = r.cache[at].frame
-    let (w, h) = (from.width.to_u64(), from.height.to_u64())
-    let wide = w * height.to_u64() >= h * width.to_u64()
-    let out_w = if wide { width.to_u64() } else { std.num.max<u64>(w * height.to_u64() / h, 1) }
-    let out_h = if wide { std.num.max<u64>(h * width.to_u64() / w, 1) } else { height.to_u64() }
-    let pixels = Vec.zeroed_u8(out_w * out_h * 4)
-    for y in 0..out_h {
-        for x in 0..out_w {
-            let sum: [u64; 3] = [0, 0, 0]
-            // Sixteen samples for each pixel, evenly over what it covers.
-            for k in 0..16u64 {
-                let sx = (x * 8 + k % 4 * 2 + 1) * w / (out_w * 8)
-                let sy = (y * 8 + k / 4 * 2 + 1) * h / (out_h * 8)
-                let i = sy * from.stride + sx * 4
-                let alpha: u64 = if r.geometry.premultiplied { 255 } else { from.pixels[i + 3].to_u64() }
-                for c in 0..3u64 { sum[c] += from.pixels[i + c].to_u64() * alpha }
-            }
-            let to = (y * out_w + x) * 4
-            for c in 0..3u64 { pixels[to + c] = (sum[c] / (16 * 255)).to_u8() }
-            pixels[to + 3] = 255
-        }
-    }
-    let made = freemix.video.FrameBuffer.from_packed(out_w.to_u32(), out_h.to_u32(), move pixels) catch { _ => return .None }
-    .Some(move made)
+    shrink_image(r.cache[at].frame, r.geometry.premultiplied, width, height)
 }
 
 /// Moves on by `frames` output frames, whether or not their pictures are ready. `tick` calls it;
@@ -586,7 +566,7 @@ pub fn ImageReel.waiting(r: ImageReel) -> bool {
 }
 
 /// Jobs handed out and neither installed nor cancelled.
-pub fn ImageReel.outstanding(r: ImageReel) -> u64 { r.jobs.len() }
+pub fn ImageReel.outstanding(r: ImageReel) -> u64 { r.jobs.len() + (if r.large.job.is_some() { 1 } else { 0 }) }
 
 /// Changes the cache budget without disturbing playback. False, changing nothing, when two
 /// pictures of the present size do not fit; `reconfigure` may then choose a smaller size.

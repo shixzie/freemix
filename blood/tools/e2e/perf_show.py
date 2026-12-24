@@ -245,25 +245,30 @@ class Show:
         return first, rows, took, [(now - own) / took, used / took]
 
     def profile(self):
-        """Where the show thread spends its time, by function."""
+        """Where the show thread spends its time, by function; PERF_PROFILE=picture: the busiest threads."""
         if not os.environ.get("PERF_PROFILE") or not shutil.which("perf"):
             return
         # The process itself is the show thread.
+        every = os.environ["PERF_PROFILE"] == "picture"
         data = self.dir + "/perf.data"
-        subprocess.run(["perf", "record", "-q", "-F", "499", "-t", str(self.child.pid), "-o", data, "sleep", "8"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        got = subprocess.run(["perf", "script", "-i", data, "-F", "ip,sym,dso"], capture_output=True, text=True).stdout
-        places, total = collections.Counter(), 0
+        subprocess.run(["perf", "record", "-q", "-F", "499", "-p" if every else "-t", str(self.child.pid), "-o", data, "sleep", "8"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        got = subprocess.run(["perf", "script", "-i", data, "-F", "tid,ip,sym,dso"], capture_output=True, text=True).stdout
+        threads = collections.defaultdict(collections.Counter)
         with open("/proc/%d/maps" % self.child.pid) as f:
             base = min(int(l.split("-")[0], 16) for l in f if l.rstrip().endswith("/freemixd"))
         names = perf_names.Names(BIN + "/freemixd")
         for l in got.splitlines():
-            m = re.match(r"\s*([0-9a-f]+)\s+(.*?)\s*\((.*)\)", l)
+            m = re.match(r"\s*(\d+)\s+([0-9a-f]+)\s+(.*?)\s*\((.*)\)", l)
             if m:
-                total += 1
-                places[names.name(int(m[1], 16) - base) if m[3].endswith("/freemixd") else os.path.basename(m[3]) + " " + m[2]] += 1
-        print("  profile of the show thread, %d samples:" % total)
-        for name, n in places.most_common(int(os.environ.get("PERF_PROFILE_LINES", "14"))):
-            print("    %5.1f%% %s" % (100 * n / max(1, total), name[:260]))
+                threads[int(m[1])][names.name(int(m[2], 16) - base) if m[4].endswith("/freemixd") else os.path.basename(m[4]) + " " + m[3]] += 1
+        busiest = sorted(threads, key=lambda t: -sum(threads[t].values()))
+        if every:
+            print("  busy for, %% of 8 s: %s" % ", ".join("%s %.0f" % ("show" if t == self.child.pid else t, sum(threads[t].values()) / 39.92) for t in busiest[:14]))
+        for t in busiest[:3] if every else [self.child.pid]:
+            total = sum(threads[t].values())
+            print("  profile of %s, %d samples:" % ("the show thread" if t == self.child.pid else "thread %d" % t, total))
+            for name, n in threads[t].most_common(int(os.environ.get("PERF_PROFILE_LINES", "14"))):
+                print("    %5.1f%% %s" % (100 * n / max(1, total), name[:260]))
 
     def stop(self):
         for h in self.helpers:

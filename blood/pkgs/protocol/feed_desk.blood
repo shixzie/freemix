@@ -1,9 +1,9 @@
 namespace freemix.protocol
 
 // Operator control of the title data feeds granted when the daemon was
-// launched. No answer holds a path, an address, a secret or a column name,
-// and no order can name a new source, title or field. Only a preview, which a
-// native project editor asks for, holds values: those a title would show.
+// launched. No answer holds a path, an address or a secret. What may be added
+// while the daemon runs is in feed_add.blood. Only a preview or a test, which
+// a native project editor asks for, holds values and column names.
 
 pub const MAX_FEED_MAPPINGS: u64 = 64
 pub const MAX_FEED_SOURCES: u64 = 32
@@ -38,6 +38,8 @@ pub enum FeedDeskChange {
     Key { column: Option<str>, value: str }
     /// Reads the mapping's source early, if its limits allow.
     Refresh
+    /// Keeps the title as it is until `Resume`. Not kept over a restart.
+    Hold
 }
 
 /// A change to one mapping, bound to what a status showed. One that arrives
@@ -60,7 +62,19 @@ pub enum FeedDeskAsk {
     /// What a title would get from `row`, or from the row it is on now. It
     /// changes nothing. Until the answer is `ready`, ask again.
     Preview { mapping: str, row: Option<u64> }
+    /// What the launch file lets a session add.
+    Grants
+    /// Reads a source once without adding it. Until the answer is `ready`, ask again.
+    Test { source: FeedDeskSpec }
+    /// These three change the station, not the project. They need `run`.
+    Add { run: u64, source: FeedDeskSpec }
+    Bind { run: u64, mapping: FeedDeskBind }
+    /// Takes back something that was added here: a mapping, or a source that no mapping uses.
+    Drop { run: u64, id: str, mapping: bool }
 }
+
+/// Whether the daemon answers a repeat of it from memory.
+pub fn FeedDeskAsk.changes(ask: FeedDeskAsk) -> bool { ask is .Change { .. } | .Add { .. } | .Bind { .. } | .Drop { .. } }
 
 @derive(Eq, Show, std.Json)
 pub struct FeedDeskRequest {
@@ -86,6 +100,18 @@ pub enum FeedDeskFault {
     NotHeld
     KeyColumn
     Closing
+    /// The launch file lets nothing be added.
+    NoAdditions
+    /// The folder, host or secret is not one of those granted.
+    NotAllowed
+    BadSource
+    BadMapping
+    IdTaken
+    InputTaken
+    InUse
+    Full
+    /// It comes from the launch file, or was never there.
+    NotAdded
 }
 
 pub fn FeedDeskFault.token(f: FeedDeskFault) -> str {
@@ -93,6 +119,8 @@ pub fn FeedDeskFault.token(f: FeedDeskFault) -> str {
         .Denied => "denied", .NotGranted => "not_granted", .NotReady => "not_ready", .Unknown => "unknown_mapping",
         .Stale => "stale", .Detached => "detached", .Locked => "locked", .Busy => "busy", .TitleMoved => "title_moved",
         .NotHeld => "not_held", .KeyColumn => "key_column", .Closing => "closing",
+        .NoAdditions => "additions_not_granted", .NotAllowed => "not_allowed", .BadSource => "bad_source", .BadMapping => "bad_mapping",
+        .IdTaken => "id_taken", .InputTaken => "input_taken", .InUse => "in_use", .Full => "full", .NotAdded => "not_added",
     }
 }
 
@@ -110,6 +138,15 @@ pub fn FeedDeskFault.message(f: FeedDeskFault) -> str {
         .NotHeld => "this mapping is not on hold",
         .KeyColumn => "name the launch key column or a mapped column",
         .Closing => "the daemon is closing its data feeds",
+        .NoAdditions => "the data feed file lets nothing be added; the operator must add an additions section and restart",
+        .NotAllowed => "this folder, host or secret is not one the data feed file grants; read the grants",
+        .BadSource => "the path, address, format or timing of the source is not valid",
+        .BadMapping => "the source, fields or row of the mapping are not valid, or the title does not have these fields",
+        .IdTaken => "this id is already in use",
+        .InputTaken => "another mapping already writes to this title",
+        .InUse => "a mapping still uses this source; remove the mapping first",
+        .Full => "there is no room for another; remove one first",
+        .NotAdded => "only what was added while running can be removed; the rest is in the data feed file",
     }
 }
 
@@ -117,7 +154,11 @@ pub fn FeedDeskFault.code(f: FeedDeskFault) -> RefusalCode {
     match f {
         .Denied => .PermissionDenied,
         .Unknown => .NotFound,
-        .KeyColumn => .InvalidCommand,
+        .KeyColumn | .BadSource | .BadMapping => .InvalidCommand,
+        .NotAllowed | .NoAdditions => .PermissionDenied,
+        .NotAdded => .NotFound,
+        .IdTaken | .InputTaken | .InUse => .Conflict,
+        .Full => .Unavailable,
         .Stale | .Detached | .Locked | .Busy | .TitleMoved | .NotHeld => .Conflict,
         .NotGranted | .NotReady | .Closing => .Unavailable,
     }
@@ -168,6 +209,8 @@ pub enum FeedDeskState {
     Conflict
     /// The title refused the values. Held until `Resume`.
     Refused
+    /// Someone asked for it. Held until `Resume`.
+    Held
     /// The input was removed or replaced. Ends with this run.
     Detached
 }
@@ -175,11 +218,11 @@ pub enum FeedDeskState {
 pub fn FeedDeskState.token(s: FeedDeskState) -> str {
     match s {
         .Waiting => "waiting", .Preparing => "preparing", .Idle => "idle", .Current => "current", .Pending => "pending",
-        .Blocked => "blocked", .Conflict => "conflict", .Refused => "refused", .Detached => "detached",
+        .Blocked => "blocked", .Conflict => "conflict", .Refused => "refused", .Held => "held", .Detached => "detached",
     }
 }
 
-pub fn FeedDeskState.held(s: FeedDeskState) -> bool { s is .Conflict | .Refused }
+pub fn FeedDeskState.held(s: FeedDeskState) -> bool { s is .Conflict | .Refused | .Held }
 
 /// `status` is a fixed token such as `missing` or `coercion`.
 @derive(Eq, Show, std.Json)
@@ -281,6 +324,10 @@ pub enum FeedDeskReply {
     Taken { mapping: str, serial: u64 }
     Refused { fault: FeedDeskFault }
     Preview { preview: FeedDeskPreview }
+    Grants { grants: FeedDeskGrants }
+    Test { found: FeedDeskTest }
+    /// Added or removed, and in force.
+    Kept { id: str }
 }
 
 @derive(Eq, Show, std.Json)
@@ -301,7 +348,7 @@ pub fn FeedDeskMessage.safe_for(msg: FeedDeskMessage, role: Role, web: bool) -> 
     match msg.reply {
         .Sources { rows, .. } => !(rows.any { row => row.detail.is_some() }),
         .Mappings { rows, .. } => !(rows.any { row => row.detail.is_some() }),
-        .Taken { .. } | .Preview { .. } => false,
+        .Taken { .. } | .Preview { .. } | .Grants { .. } | .Test { .. } | .Kept { .. } => false,
         .Refused { .. } => true,
     }
 }
@@ -314,6 +361,14 @@ pub fn FeedDeskMessage.answers(msg: FeedDeskMessage, request: FeedDeskRequest) -
         .Taken { mapping, serial } => request.ask is .Change { order } && order.run == msg.run &&
             order.mapping == mapping && order.serial < std.u64.MAX && order.serial + 1 == serial,
         .Preview { preview } => request.ask is .Preview { mapping, row } && mapping == preview.mapping && row == preview.asked,
+        .Grants { .. } => request.ask is .Grants,
+        .Test { found } => request.ask is .Test { source } && source.id == found.id,
+        .Kept { id } => match request.ask {
+            .Add { run, source } => run == msg.run && source.id == id,
+            .Bind { run, mapping } => run == msg.run && mapping.id == id,
+            .Drop { run, id: gone, .. } => run == msg.run && gone == id,
+            _ => false,
+        },
         .Refused { .. } => true,
     }
 }
@@ -385,6 +440,17 @@ pub fn FeedDeskRequest.validate(req: FeedDeskRequest) fails { WireError } {
             if !feed_desk_id(mapping) { fail bad_feed("mapping") }
             if row is .Some(n) && n > MAX_FEED_ROW { fail bad_feed("row") }
         },
+        .Grants => {},
+        .Test { source } => source.validate()?,
+        .Add { run, source } => {
+            if run == 0 { fail bad_feed("run") }
+            source.validate()?
+        },
+        .Bind { run, mapping } => {
+            if run == 0 { fail bad_feed("run") }
+            mapping.validate()?
+        },
+        .Drop { run, id, .. } => if run == 0 || !feed_desk_id(id) { fail bad_feed("run") },
     }
 }
 
@@ -448,6 +514,9 @@ pub fn FeedDeskMessage.validate(msg: FeedDeskMessage) fails { WireError } {
         },
         .Refused { .. } => {},
         .Preview { preview } => preview.validate()?,
+        .Grants { grants } => grants.validate()?,
+        .Test { found } => found.validate()?,
+        .Kept { id } => if !feed_desk_id(id) || msg.run == 0 { fail bad_feed("mapping") },
     }
     let bytes = std.json.encode(msg).len()
     if bytes > MAX_FEED_DESK_BYTES { fail WireError.FieldValueTooLong { field: "reply", bytes, maximum: MAX_FEED_DESK_BYTES } }

@@ -1,0 +1,163 @@
+namespace freemix.live_web
+
+// Low-latency HLS lets a viewer ask for a playlist before it has what the viewer wants next, and for a part that
+// is only announced (draft-pantos-hls-rfc8216bis, 6.2.5). Such a request waits here until the encoder has got
+// there. It costs one connection and, while anyone waits, one reading of the playlist for each poll.
+
+/// How long a request waits for a part. A playlist waits for three of its target durations.
+priv const PART_WAIT_MS: u64 = 2_000
+priv const MOST_WAIT_MS: u64 = 30_000
+
+/// What a low-latency playlist has.
+@derive(Copy, Eq, Show)
+priv struct Reached {
+    /// The segment that is being made, or comes next, and how many of its parts are there.
+    number: u64
+    parts: u64
+    target_ms: u64
+}
+
+/// `.None` for any other playlist, and for one that has ended, which nobody waits for.
+priv fn reached(text: str) -> Option<Reached> {
+    if !text.contains("\n#EXT-X-PART-INF:") || text.contains("\n#EXT-X-ENDLIST") { return .None }
+    let r = Reached { number: 0, parts: 0, target_ms: 0 }
+    for line in std.text.split(text, "\n") {
+        if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") { r.number = std.num.parse_u64(line[22..]) ?? return .None }
+        else if line.starts_with("#EXT-X-TARGETDURATION:") { r.target_ms = (std.num.parse_u64(line[22..]) ?? return .None).saturating_mul(1000) }
+        else if line.starts_with("#EXT-X-PART:") { r.parts += 1 }
+        else if !line.is_empty() && !line.starts_with("#") {
+            r.number += 1
+            r.parts = 0
+        }
+    }
+    .Some(r)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Wanted {
+    Newest
+    /// The playlist once it has this segment, or this part of it.
+    Until { number: u64, part: Option<u64> }
+    Wrong
+}
+
+/// Reads `_HLS_msn` and `_HLS_part`. Every other parameter is somebody else's.
+priv fn wanted(url: str) -> Wanted {
+    let from = std.text.find(url, "?") ?? return .Newest
+    let number: Option<u64> = .None
+    let part: Option<u64> = .None
+    let query = url[from + 1..].clone()
+    for pair in std.text.split(query, "&") {
+        let (name, at) = if pair.starts_with("_HLS_msn=") { (0u64, 9u64) } else if pair.starts_with("_HLS_part=") { (1u64, 10u64) } else { continue }
+        let digits_only = pair[at..].clone()
+        if digits_only.is_empty() || digits_only.len() > 12 || !digits(digits_only) { return .Wrong }
+        let value = std.num.parse_u64(digits_only) ?? return .Wrong
+        if (if name == 0 { number } else { part }) is .Some(_) { return .Wrong }
+        if name == 0 { number = .Some(value) } else { part = .Some(value) }
+    }
+    let .Some(n) = number else { return if part is .Some(_) { .Wrong } else { .Newest } }
+    .Until { number: n, part }
+}
+
+priv fn has(r: Reached, number: u64, part: Option<u64>) -> bool {
+    if r.number > number { return true }
+    r.number == number && part is .Some(p) && r.parts > p
+}
+
+/// The segment and place in `part-000012-003.m4s`.
+priv fn part_of(leaf: str) -> Option<(u64, u64)> {
+    if !is_part(leaf) { return .None }
+    let dash = std.text.find_from(leaf, "-", 5) ?? return .None
+    .Some((std.num.parse_u64(leaf[5..dash]) ?? return .None, std.num.parse_u64(leaf[dash + 1..leaf.len() - 4]) ?? return .None))
+}
+
+/// A request that is answered later.
+priv struct Waiting {
+    root: Root
+    file: HlsFile
+    request: Request
+    /// Of a playlist.
+    number: u64 = 0
+    part: Option<u64> = .None
+    until: u64
+}
+
+/// The playlist that was read last, so that all who wait for one stream share one reading in each poll.
+priv struct Glance {
+    root: Root
+    rung: Option<str>
+    text: Option<str>
+}
+
+priv fn glance(mut last: Option<Glance>, root: Root, rung: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    if last is .Some(g) && g.root == root && g.rung == rung { return g.text.clone() }
+    let text = read_playlist(root, rung)
+    last = .Some(Glance { root: root.clone(), rung: rung.clone(), text: text.clone() })
+    text
+}
+
+/// A low-latency playlist says here that requests may wait. The file does not, as another server may have it.
+priv fn serve_low(mut c: Conn, text: str, kind: str, request: Request, now: u64) {
+    let body = std.text.replace(text, "\n#EXT-X-SERVER-CONTROL:", "\n#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,")
+    c.keep_alive = request.keep_alive && c.served < most_requests(c.lan)
+    head(mut c, 200, kind, body.len(), "", now)
+    if request.method == "GET" { c.tx.push_str(body) }
+}
+
+/// Answers a request for a file of a stream, or makes it wait.
+priv fn serve_stream(mut c: Conn, root: Root, file: HlsFile, r: Request, now: u64) needs { std.sys.Fs } {
+    if file.leaf == "index.m3u8" {
+        let ask = wanted(r.path)
+        if ask is .Wrong { reply(mut c, 400, "", "", now); return }
+        if read_playlist(root, file.rung) is .Some(text) && reached(text) is .Some(have) {
+            if ask is .Until { number, part } && !has(have, number, part) {
+                if number > have.number + 1 { reply(mut c, 400, "", "", now); return }
+                let until = now + std.num.min<u64>(MOST_WAIT_MS, have.target_ms * 3)
+                wait_for(mut c, Waiting { root: root.clone(), file: file.clone(), request: r.clone(), number, part, until }, now)
+                return
+            }
+            serve_low(mut c, text, file.kind, r, now)
+            return
+        }
+        if open_media(root, file.rung, file.leaf) is .Some((raw, _)) { std.sys.Fs.close_quiet(std.os.from_raw(raw)) } else { off_air(mut c, now); return }
+    } else if part_of(file.leaf) is .Some((number, part)) && r.range is .None {
+        // Only the part that the playlist announces is worth a wait.
+        if read_playlist(root, file.rung) is .Some(text) && reached(text) is .Some(have) && have.number == number && have.parts == part {
+            wait_for(mut c, Waiting { root: root.clone(), file: file.clone(), request: r.clone(), until: now + PART_WAIT_MS }, now)
+            return
+        }
+    }
+    serve(mut c, root, file.rung, file.leaf, file.kind, r, now)
+}
+
+priv fn wait_for(mut c: Conn, move w: Waiting, now: u64) {
+    c.rx.clear()
+    c.wait = .Some(move w)
+    c.phase = .Waiting
+    c.since = now
+    c.progress = now
+}
+
+/// Looks again for what a connection waits for.
+priv fn keep_waiting(mut c: Conn, mut last: Option<Glance>, now: u64) needs { std.sys.Net, std.sys.Fs } {
+    // It says nothing more until it has its answer, so this only tells whether it is still there.
+    if receive(c.raw, mut c.rx, 1024) is .None || c.rx.len() > 0 {
+        c.phase = .Gone
+        return
+    }
+    let .Some(w) = c.wait.take() else { c.phase = .Gone; return }
+    let text = glance(mut last, w.root, w.file.rung)
+    let have: Option<Reached> = if text is .Some(t) { reached(t) } else { .None }
+    if part_of(w.file.leaf) is .Some((number, part)) {
+        if have is .Some(h) && !has(h, number, .Some(part)) && now < w.until { c.wait = .Some(move w); return }
+        serve(mut c, w.root, w.file.rung, w.file.leaf, w.file.kind, w.request, now)
+        return
+    }
+    let .Some(body) = text else { reply(mut c, 404, "", "", now); return }
+    // A stream that has just ended is answered at once.
+    if have is .Some(h) && !has(h, w.number, w.part) {
+        if now < w.until { c.wait = .Some(move w) } else { reply(mut c, 503, "", "", now) }
+        return
+    }
+    serve_low(mut c, body, w.file.kind, w.request, now)
+}

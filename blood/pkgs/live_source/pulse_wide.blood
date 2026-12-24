@@ -5,6 +5,8 @@ namespace freemix.live_source
 // are lost, the numbered channels of a sound interface are mixed into front
 // left and right, and a source that is not there is replaced by the default
 // one. parec asks for channel c as channel c, and ends when the source does.
+//
+// Where there is a PipeWire server, freemix-desktop reads the source without any of them.
 
 /// parec writes to standard output; this service reads sound at descriptor 3.
 priv const PULSE_WIDE: str = "exec parec \"$@\" >&3"
@@ -15,4 +17,36 @@ priv fn pulse_args(d: freemix.devices.Device, channels: u64) -> Vec<str> {
     ["-c", PULSE_WIDE.clone(), "parec", "--raw", "--format=float32le", "--rate=48000", "--channels=${channels}", "--channel-map=${map}",
         "--no-remix", "--latency-msec=40", "--client-name=FreeMix", "--property=node.dont-reconnect=true",
         "--property=node.dont-fallback=true", "--device=${d.key[6..]}"].to_vec()
+}
+
+/// The same words on descriptor 3 as parec, straight from PipeWire.
+priv fn capture_args(d: freemix.devices.Device, sound: AudioChannels) -> Vec<str> {
+    ["capture", d.key[6..].clone(), if sound is .Discrete { channels } { "${channels}" } else { "stereo" }].to_vec()
+}
+
+/// An older helper, no PipeWire server, or a device it does not fit into stereo.
+priv fn no_direct_sound(code: u8) -> bool { code == 2 || code == 3 || code == 7 }
+
+/// The newest `latency FRAMES` line.
+/// How the helper's sound thread is scheduled: realtime, realtime_kit, high or normal.
+priv fn told_priority(log: str) -> Option<SoundPriority> {
+    let found: Option<SoundPriority> = .None
+    let lines = log.split("\n")
+    for i in 0..lines.len() - 1 {
+        if !lines[i].starts_with("priority ") { continue }
+        if sound_priority(lines[i][9..]) is .Some(p) { found = .Some(p) }
+    }
+    found
+}
+
+priv fn told_latency(log: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let lines = log.split("\n")
+    // The last piece is a line only once its end has arrived.
+    for i in 0..lines.len() - 1 {
+        if !lines[i].starts_with("latency ") { continue }
+        let n = std.num.parse_u64(lines[i][8..]) ?? 0
+        if n > 0 && n < 48_000 * 60 { found = .Some(n) }
+    }
+    found
 }

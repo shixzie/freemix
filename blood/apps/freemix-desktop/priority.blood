@@ -1,0 +1,58 @@
+namespace freemix_desktop
+
+// The thread that serves the sound cycles goes ahead of ordinary work. The order: take real-time priority,
+// ask RealtimeKit for it (the way of an ordinary user on a desktop), raise the thread among the ordinary
+// ones, or stay as it is. RealtimeKit has one second in all; the sound does not wait longer for it.
+
+priv const RTKIT_WAIT_NS: u64 = 1_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Pace { RealTime, RealTimeKit, High, Normal }
+
+priv fn pace_word(p: Pace) -> str { match p { .RealTime => "realtime", .RealTimeKit => "realtime_kit", .High => "high", .Normal => "normal" } }
+
+priv fn system_bus() -> str needs { std.sys.Env } {
+    let found = unix_path(std.sys.Env.var("DBUS_SYSTEM_BUS_ADDRESS") ?? "")
+    if found.is_empty() { "/run/dbus/system_bus_socket" } else { found }
+}
+
+/// None: no RealtimeKit, no answer in time, or a refusal.
+priv fn ask_rtkit() -> Option<Pace> needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock } {
+    let .Some(user) = std.os.current_euid() else { return .None }
+    let fd = std.sys.Unix.connect(system_bus()) catch { _ => return .None }
+    let bus = freemix.devices.pipewire_port(std.os.into_raw(move fd)) catch { _ => return .None }
+    defer bus.shut()
+    let c = freemix.io.rtkit_client(user.to_u64(), freemix.devices.pipewire_thread())
+    let until = std.sys.Clock.now() + RTKIT_WAIT_NS
+    while !c.done() {
+        while c.outbox.len() > 0 {
+            let n = bus.send(c.outbox, []) catch { freemix.devices.PipewireSysError.Blocked => break, _ => return .None }
+            c.outbox.consume(n)
+        }
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        let rows = [freemix.devices.PipewireWait { fd: bus.number(), write: c.outbox.len() > 0 }].to_vec()
+        freemix.devices.pipewire_wait(mut rows, (until - now) / 1_000_000 + 1) catch { _ => return .None }
+        if rows[0].readable || rows[0].closed {
+            bus.receive(mut c.inbox.bytes, mut c.inbox.fds) catch { freemix.devices.PipewireSysError.Blocked => continue, _ => return .None }
+            // Nobody sends descriptors here on purpose.
+            for left in c.inbox.fds { freemix.devices.pipewire_close(left) }
+            c.inbox.fds = []
+        }
+        c.advance() catch { _ => return .None }
+        if c.stage == .Limit { c.limited(freemix.devices.pipewire_limit_burst(c.burst_us)) }
+        continue
+    }
+    // The kernel knows better than any answer, and also about one that came too late.
+    if freemix.devices.pipewire_is_realtime() { return .Some(.RealTimeKit) }
+    if c.stage == .GrantedRaised { .Some(.High) } else { .None }
+}
+
+priv fn hurry() -> Pace needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock } {
+    if freemix.devices.pipewire_realtime() { return .RealTime }
+    if ask_rtkit() is .Some(pace) { return pace }
+    if freemix.devices.pipewire_raise() { .High } else { .Normal }
+}
+
+/// For the daemon, which shows it with the device.
+priv fn tell_pace(p: Pace) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("priority ${pace_word(p)}") }

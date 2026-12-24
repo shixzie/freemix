@@ -11,6 +11,8 @@ pub struct ImageTicket {
 priv enum ImageWork {
     Scan { source: ImagesSource, limit: u64 }
     Decode { uri: str, geometry: ImageGeometry, limit: u64 }
+    /// The larger picture of a file that is installed as `original`.
+    Large { uri: str, original: std.sys.Stat, geometry: ImageGeometry, limit: u64 }
 }
 
 /// Self-contained work for another thread. It borrows nothing from the reel.
@@ -28,6 +30,7 @@ priv struct ImagePicture {
 priv enum ImageLoad {
     Catalogue(ImageCatalogue)
     Picture(ImagePicture)
+    Large(LargeImage)
 }
 
 pub struct ImageReply {
@@ -95,6 +98,7 @@ pub fn ImageJob.run(job: ImageJob) -> ImageReply needs { ImageAssets } {
         match job.work {
             .Scan { source, limit } => Result.Ok(ImageLoad.Catalogue(scan_images(source, limit)?)),
             .Decode { uri, geometry, limit } => Result.Ok(ImageLoad.Picture(decode_image(uri, geometry, limit)?)),
+            .Large { uri, original, geometry, limit } => Result.Ok(ImageLoad.Large(make_large(uri, original, geometry, limit)?)),
         }
     } catch { e => Result.Err(e) }
     ImageReply { ticket: job.ticket, result: move result }

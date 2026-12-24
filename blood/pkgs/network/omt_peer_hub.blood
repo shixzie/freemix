@@ -135,12 +135,13 @@ pub fn OmtHub.pump(mut h: OmtHub, now_ms: u64) needs { OmtLink } {
         }
         d.pump(now_ms)
         let listed = d.sources()
+        let settled = d.settled(now_ms)
         let missing = h.seeking
         h.seeking = false
         for row in mut h.inputs {
-            row.intake.locate(listed)
-            for e in mut row.ears { e.locate(listed) }
-            if row.intake.wire.address.is_none() { missing = true }
+            row.intake.locate(listed, settled)
+            for e in mut row.ears { e.locate(listed, settled) }
+            if row.intake.wire.address.is_none() || row.intake.counts.delisted { missing = true }
         }
         if missing { d.ask_again(now_ms) }
         h.directory = .Some(move d)

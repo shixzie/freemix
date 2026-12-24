@@ -432,7 +432,7 @@ priv fn talk_desk_status(d: TalkDesk, t: Talkback, caller: freemix.ingress.Calle
             }
             for row in health {
                 if row.guest != line.guest.value { continue }
-                out.fault = match row.fault { .Some("missing") => .Some(.Missing), .Some("excluded") => .Some(.Excluded), .Some("capacity") => .Some(.Capacity), _ => .None }
+                out.fault = match row.fault { .Some("missing") => .Some(.Missing), .Some("capacity") => .Some(.Capacity), _ => .None }
                 out.delay_ms = row.delay_ms
                 out.delay = talk_wire_health(row.delay)
                 out.echo = talk_wire_health(row.echo)

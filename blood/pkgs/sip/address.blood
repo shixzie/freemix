@@ -2,6 +2,7 @@
 namespace freemix.sip
 
 pub const SIP_PORT: u16 = 5060
+pub const SIP_TLS_PORT: u16 = 5061
 priv const MAX_URI_BYTES: u64 = 256
 
 /// A block of addresses, as in `192.168.1.0/24`.
@@ -71,13 +72,14 @@ pub fn sip_host_of(a: std.sys.SocketAddr) -> str {
     }
 }
 
-/// `sip:user@host:port;transport=tcp`. Other parameters are dropped.
+/// `sip:user@host:port;transport=tcp`, or `tls`, which `sips:` means too. Other parameters are dropped.
 @derive(Eq, Show)
 pub struct SipUri {
     pub user: str
     pub host: str
     pub port: u16 = SIP_PORT
     pub tcp: bool = false
+    pub tls: bool = false
 }
 
 priv fn uri_text_good(text: str) -> bool {
@@ -89,8 +91,11 @@ priv fn uri_text_good(text: str) -> bool {
 }
 
 pub fn SipUri.parse(text: str) -> Option<SipUri> {
-    if !uri_text_good(text) || !std.text.ascii_lower_str(text[..std.num.min(text.len(), 4)].clone()).starts_with("sip:") { return .None }
-    let rest = text[4..].clone()
+    if !uri_text_good(text) { return .None }
+    let start = std.text.ascii_lower_str(text[..std.num.min(text.len(), 5)].clone())
+    let tls = start == "sips:"
+    if !tls && !start.starts_with("sip:") { return .None }
+    let rest = text[if tls { 5 } else { 4 }..].clone()
     rest = rest[..std.text.find(rest, "?") catch { _ => rest.len() }].clone()
     let user = ""
     // The user part may itself hold semicolons, so `@` comes first.
@@ -102,9 +107,13 @@ pub fn SipUri.parse(text: str) -> Option<SipUri> {
     }
     let parts = rest.split(";")
     let tcp = false
-    for i in 1..parts.len() { if std.text.ascii_lower_str(parts[i]) == "transport=tcp" { tcp = true } }
+    for i in 1..parts.len() {
+        let word = std.text.ascii_lower_str(parts[i])
+        if word == "transport=tcp" { tcp = true }
+        if word == "transport=tls" { tls = true }
+    }
     let host = parts[0].clone()
-    let port: u64 = SIP_PORT.to_u64()
+    let port: u64 = if tls { SIP_TLS_PORT.to_u64() } else { SIP_PORT.to_u64() }
     let from: u64 = if host.starts_with("[") { std.text.find(host, "]") catch { _ => return .None } } else { 0 }
     let tail = host[from..].clone()
     if (try std.text.find(tail, ":")) is .Ok(colon) {
@@ -112,13 +121,13 @@ pub fn SipUri.parse(text: str) -> Option<SipUri> {
         host = host[..from + colon].clone()
     }
     if host.is_empty() || port == 0 || port > 65_535 { return .None }
-    .Some(SipUri { user, host, port: port.to_u16(), tcp })
+    .Some(SipUri { user, host, port: port.to_u16(), tcp: tcp || tls, tls })
 }
 
 pub fn SipUri.text(u: SipUri) -> str {
     let who = if u.user.is_empty() { "" } else { "${u.user}@" }
-    let port = if u.port == SIP_PORT { "" } else { ":${u.port}" }
-    "sip:${who}${u.host}${port}${if u.tcp { ";transport=tcp" } else { "" }}"
+    let port = if u.port == (if u.tls { SIP_TLS_PORT } else { SIP_PORT }) { "" } else { ":${u.port}" }
+    "sip:${who}${u.host}${port}${if u.tls { ";transport=tls" } else if u.tcp { ";transport=tcp" } else { "" }}"
 }
 
 /// Splits at commas that are in no quotes and in no angle brackets.

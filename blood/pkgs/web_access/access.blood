@@ -86,6 +86,7 @@ pub fn DeviceIdentity.caller(device: DeviceIdentity) -> freemix.ingress.CallerCo
         principal_id: device_principal_id(device.id),
         session_id: tagged_id("device-session:${device.id}"),
         role: freemix.server.web_device_role_to_protocol_role(wire_role(device.role)),
+        web: true,
     }
 }
 
@@ -121,12 +122,20 @@ pub service WebAccess default WebAccess.Off {
     fn authenticate(token: str) -> Option<DeviceIdentity>
     fn redeem(code: str, name: str, client: str) -> NewDevice fails { PairRefusal }
     fn manage(action: freemix.protocol.WebAccessAction) -> freemix.server.WebAccessAnswer
+    /// Ask with every access token that comes in, `known` or not. While this
+    /// answers with the seconds to wait, refuse even a good one: the address
+    /// has tried too many.
+    fn attempt(client: str, token: str, known: bool) -> Option<u64>
 }
 
 pub layer WebAccess.Off: WebAccess {
     fn enabled() -> bool { false }
     fn publish(reach: Option<WebReach>) fails { InvalidReach } { let _ = reach }
     fn tls() -> Option<bool> { .None }
+    fn attempt(client: str, token: str, known: bool) -> Option<u64> {
+        let _ = (client.len(), token.len(), known)
+        .None
+    }
     fn authenticate(token: str) -> Option<DeviceIdentity> {
         let _ = token
         .None
@@ -167,6 +176,7 @@ priv struct AccessState {
     registry: freemix.auth.DeviceRegistry
     reach: Option<WebReach>
     attempts: Vec<Attempt>
+    guesses: GuessState
     seen_written_ms: Option<u64>
     /// The last write failed; the next management action tries again.
     unsaved: bool
@@ -175,7 +185,7 @@ priv struct AccessState {
 priv fn new_state(seed: WebAccessSeed) -> std.sync.Mutex<AccessState> {
     std.sync.Mutex.new(AccessState {
         dir: seed.dir.clone(), registry: seed.registry.clone(), reach: .None,
-        attempts: [], seen_written_ms: .None, unsaved: false,
+        attempts: [], guesses: GuessState {}, seen_written_ms: .None, unsaved: false,
     })
 }
 
@@ -347,6 +357,12 @@ pub layer WebAccess.Live(seed: WebAccessSeed): WebAccess needs { std.sys.Fs, std
 
     fn manage(action: freemix.protocol.WebAccessAction) -> freemix.server.WebAccessAnswer {
         state.with { mut s => manage_access(mut s, action) }
+    }
+
+    fn attempt(client: str, token: str, known: bool) -> Option<u64> {
+        let digest = freemix.auth.TokenDigest.from_token(token)
+        let now = mono_ms()
+        state.with { mut s => judge_token(mut s.guesses, client_group(client), digest, known, now) }
     }
 }
 

@@ -794,6 +794,9 @@ pub struct PagedPageRequest {
     pub thumbnail: bool,
     /// Asks for a [`PagedSlide`] instead of bare notes.
     @std.Json(omit_empty: true) pub slide: Option<PagedSlideAsk> = .None,
+    /// With `thumbnail`: this part of the page's larger picture. While there is none, part 0 is
+    /// answered with the thumbnail, as a server that does not know this field does.
+    @std.Json(omit_empty: true) pub picture: Option<u16> = .None,
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -812,6 +815,7 @@ pub fn PagedPageRequest.validate(req: PagedPageRequest) -> () fails { WireError 
             maximum: MAX_PAGED_PAGES.to_u64(),
         }
     }
+    if req.picture is .Some(part) { check_paged_picture_ask(req, part)? }
 }
 
 /// What a `paged_page` answer carries.
@@ -821,6 +825,8 @@ pub enum PagedPageContent {
     Thumbnail { width: u16, height: u16, data: Vec<u8> },
     Unavailable,
     Slide(PagedSlide),
+    /// Only for a request with `picture`.
+    Part(PagedPicturePart),
 }
 
 /// One page as its presenter needs it. Texts are empty where the input has none.
@@ -911,6 +917,7 @@ pub fn PagedPageMessage.validate(msg: PagedPageMessage) -> () fails { WireError 
                 }
             }
         }
+        .Part(part) => part.validate()?,
         .Unavailable => (),
     }
 }

@@ -65,6 +65,7 @@ pub fn phone_page_text(page: freemix.protocol.PhoneMessage) -> str {
         if c.input != "none" { out.push(" input=${remote_clean(c.input)}") }
         if c.held { out.push(" held") }
         if c.held_there { out.push(" held_there") }
+        if c.encrypted { out.push(" encrypted") }
         if !c.codec.is_empty() { out.push(" codec=${remote_clean(c.codec)} received=${c.received} sent=${c.sent} lost=${c.lost} jitter_ms=${c.jitter_ms} their_loss=${c.their_loss}") }
         out.push(" name=${remote_clean(c.name)} number=${remote_clean(c.number)}\n")
     }
@@ -113,6 +114,8 @@ priv fn phones_remote_help() -> str {
     out.push("  answer lets a waiting caller into the show, on INPUT if you name one of the --guest-voice inputs. Everything\n")
     out.push("  that guests can do works for callers too. A held caller hears the show and is not heard.\n")
     out.push("  TARGET is a number that the registrar knows, or sip:who@address inside --sip-allow.\n")
+    out.push("  With --sip-dial only the numbers listed there can be dialled; agents can dial no others in any case.\n")
+    out.push("  encrypted means signalling and sound, as far as the caller's phone or the phone system, not beyond.\n")
     out.push("  Nobody vouches for the name and the number of a caller: they are what the caller's phone says.\n")
     out
 }
@@ -129,7 +132,7 @@ priv fn agent_phones_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_run_spec("sip.answer", "Let a caller who rings into the show and answer the phone. Without input the voice is not on air until a producer places it.", .Operator, "calls", [call.clone(), input.clone()].to_vec()))
     out.push(agent_run_spec("sip.hold", "Put a phone call on hold: the caller hears the show and is not heard. False takes it back.", .Operator, "calls", [call.clone(), agent_param("on", .Flag, "True to hold, false to resume.")].to_vec()))
     out.push(agent_run_spec("sip.hangup", "Refuse, cancel or end a phone call.", .Operator, "calls", [call.clone()].to_vec()))
-    out.push(agent_run_spec("sip.dial", "Call somebody by phone. Whoever answers is in the show at once, so ask the operator before dialling.", .Operator, "calls",
+    out.push(agent_run_spec("sip.dial", "Call somebody by phone, if --sip-dial of the daemon lists the number. Whoever answers is in the show at once, so ask the operator before dialling.", .Operator, "calls",
         [agent_param("target", .Text { bytes: freemix.protocol.MAX_PHONE_TARGET }, "A number for the phone system, or sip:who@address."), input].to_vec()))
     out.push(agent_run_spec("sip.press", "Press telephone keys in a call, for a menu or a conference PIN.", .Operator, "calls",
         [call, agent_param("digits", .Text { bytes: freemix.protocol.MAX_PHONE_DIGITS }, "0 to 9, *, # and A to D.")].to_vec()))
@@ -155,7 +158,7 @@ priv fn agent_phones_plan(path: str, args: std.json.Value, id: str) -> AgentPlan
         _ => fail agent_unsupported(),
     }
     // A change gets its key in `agent_planned`.
-    .Ask(.PhoneRequest(freemix.protocol.PhoneRequest { request_id: id.clone(), action }))
+    .Ask(.PhoneRequest(freemix.protocol.PhoneRequest { request_id: id.clone(), action, agent: .Some(true) }))
 }
 
 /// Without the server's identity, which show.get has.

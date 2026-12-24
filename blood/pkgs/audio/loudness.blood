@@ -11,9 +11,8 @@ namespace freemix.audio
 //   relative -10 LU gate, fixed 0.05 LU histogram so memory is bounded),
 // - loudness range LRA (EBU Tech 3342: 3 s short-term values, -70 LUFS
 //   absolute gate, relative -20 LU gate, 10th..95th percentile spread),
-// - 4x oversampled true peak in dBTP (48-tap / 4-phase Kaiser-windowed sinc
-//   interpolator, 12 taps per phase, matching the FreeMix Rust reference),
-//   plus sample peak in dBFS.
+// - 8x oversampled true peak in dBTP by the interpolator of `freemix.true_peak`,
+//   which the output limiter uses too, plus sample peak in dBFS.
 //
 // Non-finite input samples are measured as silence so no gated value ever
 // becomes NaN or infinite. Unmeasurable readings are `Option.None` (not NaN
@@ -40,9 +39,9 @@ pub const LOUDNESS_MOMENTARY_HOPS: u64 = 4
 /// Hops in the short-term window (3 s).
 pub const LOUDNESS_SHORT_TERM_HOPS: u64 = 30
 /// True-peak oversampling factor.
-pub const LOUDNESS_TRUE_PEAK_OVERSAMPLE: u64 = 4
+pub const LOUDNESS_TRUE_PEAK_OVERSAMPLE: u64 = freemix.true_peak.TRUE_PEAK_PLACES
 /// Taps per true-peak polyphase branch.
-pub const LOUDNESS_TRUE_PEAK_TAPS: u64 = 12
+pub const LOUDNESS_TRUE_PEAK_TAPS: u64 = freemix.true_peak.TRUE_PEAK_TAPS
 /// The BS.1770 loudness offset in LUFS.
 pub const LOUDNESS_OFFSET: f64 = -0.691
 
@@ -222,7 +221,8 @@ priv struct LoudnessChannelState {
     weight: f64
     shelf: LoudnessBiquadState
     high_pass: LoudnessBiquadState
-    history: [f32; 24]
+    /// Written twice, so that the newest samples are always in one piece.
+    history: [f32; 96]
 }
 
 /// Streaming BS.1770-4 loudness and true-peak meter.
@@ -231,7 +231,8 @@ pub struct LoudnessMeter {
     pub channels: u64
     shelf: LoudnessBiquadCoeffs
     high_pass: LoudnessBiquadCoeffs
-    phases: [f32; 48]
+    /// The interpolator, for each tap its four branches.
+    taps: [f64; 384]
     channel_states: Vec<LoudnessChannelState>
     position: u64
     hop_samples: u64
@@ -250,51 +251,6 @@ pub struct LoudnessMeter {
     max_peak: f64
     interval_sample_peak: f64
     max_sample_peak: f64
-}
-
-priv fn loudness_bessel_i0(x: f64) -> f64 {
-    let sum: f64 = 1.0
-    let term: f64 = 1.0
-    let half = x / 2.0
-    for k in 1..50 {
-        let kf = k.to_f64()
-        let r = half / kf
-        term = term * r * r
-        sum += term
-        if term < sum * 1.0e-15 { break }
-    }
-    sum
-}
-
-priv fn loudness_interpolator() -> [f32; 48] {
-    let phases: [f32; 48] = [0.0f32; 48]
-    let taps = 48u64
-    let center = (taps.to_f64() - 1.0) / 2.0
-    let i0_beta = loudness_bessel_i0(6.0)
-    for phase in 0..4 {
-        let values: [f64; 12] = [0.0f64; 12]
-        for k in 0..12 {
-            let n = (k * 4 + phase).to_f64()
-            let t = (n - center) / 4.0
-            let sinc = if std.f64.abs(t) < 1.0e-12 {
-                1.0
-            } else {
-                let pt = std.f64.PI * t
-                std.f64.sin(pt) / pt
-            }
-            let ratio = (n - center) / (center + 0.5)
-            let arg = 1.0 - ratio * ratio
-            let clamped = if arg > 0.0 { arg } else { 0.0 }
-            let window = loudness_bessel_i0(6.0 * std.f64.sqrt(clamped)) / i0_beta
-            values[k] = sinc * window
-        }
-        let sum: f64 = 0.0
-        for k in 0..12 { sum += values[k] }
-        for k in 0..12 {
-            phases[phase * 12 + k] = (values[k] / sum).to_f32()
-        }
-    }
-    phases
 }
 
 priv fn loudness_of(mean_square: f64) -> Option<f64> {
@@ -354,7 +310,7 @@ pub fn LoudnessMeter.new_with_weights(sample_rate_hz: u64, weights: [f64]) -> Lo
             weight: w,
             shelf: LoudnessBiquadState { z1: 0.0, z2: 0.0 },
             high_pass: LoudnessBiquadState { z1: 0.0, z2: 0.0 },
-            history: [0.0f32; 24],
+            history: [0.0f32; 96],
         })
     }
     let bin_counts: Vec<u64> = Vec.filled(LOUDNESS_HISTOGRAM_BINS, 0u64)
@@ -366,7 +322,7 @@ pub fn LoudnessMeter.new_with_weights(sample_rate_hz: u64, weights: [f64]) -> Lo
         channels: count,
         shelf: shelf,
         high_pass: high_pass,
-        phases: loudness_interpolator(),
+        taps: freemix.true_peak.true_peak_taps(),
         channel_states: channel_states,
         position: 0,
         hop_samples: hop_samples,
@@ -427,21 +383,13 @@ pub fn LoudnessMeter.push_frame(mut m: LoudnessMeter, frame: [f32]) {
         ch.high_pass.z2 = h2_new
         energy += ch.weight * y2 * y2
         ch.history[position] = sample
-        ch.history[position + 12] = sample
+        ch.history[position + freemix.true_peak.TRUE_PEAK_TAPS] = sample
         if abs_sample > peak { peak = abs_sample }
-        // 4x oversampled true peak, newest sample first.
-        for branch in 0..4 {
-            let base = branch * 12
-            let sum: f64 = 0.0
-            for k in 0..12 {
-                sum += m.phases[base + k].to_f64() * ch.history[position + 12 - k].to_f64()
-            }
-            let abs_v = std.f64.abs(sum)
-            if abs_v > peak { peak = abs_v }
-        }
+        let between = freemix.true_peak.true_peak_simd(m.taps, ch.history, position + freemix.true_peak.TRUE_PEAK_TAPS)
+        if between > peak { peak = between }
         m.channel_states[index] = ch
     }
-    m.position = (position + 1) % 12
+    m.position = (position + 1) % freemix.true_peak.TRUE_PEAK_TAPS
     if peak > m.interval_peak { m.interval_peak = peak }
     if peak > m.max_peak { m.max_peak = peak }
     if sample_peak > m.interval_sample_peak { m.interval_sample_peak = sample_peak }
@@ -677,7 +625,7 @@ pub fn LoudnessMeter.reset(mut m: LoudnessMeter) {
         let ch = m.channel_states[i]
         ch.shelf = LoudnessBiquadState { z1: 0.0, z2: 0.0 }
         ch.high_pass = LoudnessBiquadState { z1: 0.0, z2: 0.0 }
-        ch.history = [0.0f32; 24]
+        ch.history = [0.0f32; 96]
         m.channel_states[i] = ch
     }
     m.position = 0

@@ -132,8 +132,12 @@ pub struct DeskMixer {
     pub revision: u64
     pub master: Option<freemix.protocol.MixerMasterState>
     pub auxiliary: Vec<freemix.protocol.MixerAuxState>
+    /// All four strip groups, also the free ones.
+    pub groups: Vec<freemix.protocol.MixerGroupState>
     pub strips: Vec<freemix.protocol.MixerStripState>
     pub buses: Vec<freemix.protocol.MixerBusState>
+    /// The silenced strips, and where each is still heard.
+    pub heard: Vec<freemix.protocol.MixerHeard>
 }
 
 priv const DESK_OFFLINE: str = "Saved project, read without a daemon. Nothing here is running.\n"
@@ -174,10 +178,12 @@ priv fn desk_mixer_out(view: freemix.protocol.MixerDeskView, only: Option<freemi
     }
     if json {
         let out = DeskMixer {
-            offline, revision: view.revision, master: view.master, auxiliary: view.auxiliary.clone(), strips: view.strips.clone(), buses: view.buses.clone(),
+            offline, revision: view.revision, master: view.master, auxiliary: view.auxiliary.clone(), groups: view.groups.clone(), strips: view.strips.clone(), buses: view.buses.clone(),
+            heard: view.heard.clone(),
         }
         if only is .Some(input) {
             out.strips.retain { row => row.input == input }
+            out.heard.retain { row => row.input == input }
             out.buses = []
             out.auxiliary = []
         }
@@ -244,13 +250,14 @@ priv fn desk_remote_help() -> str {
     let out: str = "\nCues, mixer and channel patches of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
     out.push("  R ${freemix.routing.CUE_BOARD_USAGE}\n  ${freemix.routing.CUE_BOARD_TIME_USAGE}\n")
     out.push("  R ${freemix.routing.CHANNEL_PATCH_USAGE}\n  ${freemix.routing.CHANNEL_PATCH_ROUTE_USAGE}\n")
-    out.push("  R ${MIXER_USAGE}\n  ${MIXER_STRIP_USAGE}\n  ${MIXER_DSP_USAGE}\n")
+    out.push("  R ${MIXER_USAGE}\n  ${MIXER_STRIP_USAGE}\n  ${MIXER_GROUP_USAGE}\n  ${MIXER_DSP_USAGE}\n")
     out.push("  R ${freemix.routing.ISO_BOARD_USAGE} [--bind RUN:TAKE --key KEY]\n")
     out.push("  ISO records every camera launched with --record-iso, each start as a new take. Accepted means asked for;\n")
     out.push("  iso status tells what is recorded. After exit code 3 it prints the exact command to repeat, which the\n")
     out.push("  daemon carries out only once. Status needs viewer access, start and stop operator.\n")
     out.push("  Reading cues needs viewer access and firing them operator. Reading the mixer or a patch and moving\n")
-    out.push("  its controls need audio or operator. Patch edits and aux names need graphics or admin.\n")
+    out.push("  its controls need audio or operator. Patch edits, aux names and the names and\n")
+    out.push("  strips of a group need graphics or admin.\n")
     out.push("  patch show also works with graphics.\n")
     out.push("  A cue marked needs=edit also needs an admin token and --as-admin.\n")
     out.push("  Each change reads the current state first and applies only if the show has not changed since.\n")

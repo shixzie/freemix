@@ -1,0 +1,29 @@
+namespace freemix_cli_main
+
+priv fn cg_run(path: str, words: [str]) -> CliOutcome needs { std.sys.Fs } {
+    let args: Vec<str> = [CEILING_WORD, path.clone()].to_vec()
+    for w in words { args.push(w.clone()) }
+    run_cli(args)
+}
+
+test "output-ceiling: a new show has -1 dBTP, one output can differ, and it is still there after a reload" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("fmceil")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = "${std.test.TempDir.path(tmp)}/a.freemix"
+        assert run_cli(["new", path.clone()].to_vec()).exit_code == 0
+        assert cg_run(path, []).stdout == "stream=-1.000 dBTP\nrecording=-1.000 dBTP\n"
+        assert cg_run(path, ["stream:2", "-2.5"]).exit_code == 0
+        assert cg_run(path, ["recording", "off"]).stdout == "stream=-1.000 dBTP\nstream:2=-2.500 dBTP\nrecording=off\n"
+        let saved = load_session(path)?
+        let p = saved.project
+        assert p.ceiling(.Stream, 2) == .Some(-2_500) && p.ceiling(.Stream, 1) == .Some(-1_000) && p.ceiling(.Recording, 1).is_none()
+        assert saved.revision == 2
+        // The same again writes nothing.
+        assert cg_run(path, ["recording", "off"]).exit_code == 0 && load_session(path)?.revision == 2
+        for bad in ["stream:0 -1", "recording:3 -1", "aux -1", "stream:1:2 -1", "stream 1", "stream -21", "stream -1.2345", "stream loud", "stream"] {
+            let words = bad.split(" ")
+            assert cg_run(path, words.view_of()).exit_code == 2
+        }
+    }
+}

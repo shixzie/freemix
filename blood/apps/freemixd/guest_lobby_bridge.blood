@@ -173,7 +173,7 @@ priv fn wire_guest_status(desk: freemix.guest.LobbyDesk) -> freemix.protocol.Gue
     }
     let groups: Vec<freemix.protocol.GuestGroupRow> = []
     for row in desk.groups { groups.push(freemix.protocol.GuestGroupRow { group: row.id.value, members: row.members.map { m => m.value } }) }
-    freemix.protocol.GuestLobbyStatus { lobby: .Some(desk.lobby), people, invites, groups, chat: wire_guest_chat(desk.chat) }
+    freemix.protocol.GuestLobbyStatus { lobby: .Some(desk.lobby), people, invites, open_invites: desk.open_invites.to_u32(), groups, chat: wire_guest_chat(desk.chat) }
 }
 
 priv fn wire_guest_signal(kind: freemix.guest.LobbySignalKind) -> freemix.protocol.GuestSignalKind {
@@ -218,6 +218,7 @@ priv fn guest_command(command: freemix.protocol.GuestLobbyCommand) -> Option<fre
         .Talkback { guest, on } => .Talkback { guest: freemix.guest.GuestId { value: guest }, state: if on { .On } else { .Off } },
         .Say { to, body } => .Say { to: guest_audience(to), body: body.clone() },
         .MakeGroup { members } => .MakeGroup { members: members.map { m => freemix.guest.GuestId { value: m } } },
+        .Rename { guest, name } => .Rename { guest: freemix.guest.GuestId { value: guest }, name: name.clone() },
         .DropGroup { group } => .DropGroup { group: freemix.guest.ChatGroupId { value: group } },
         .Withdraw { message } => .Withdraw { message: freemix.guest.ChatMessageId { value: message } },
     }

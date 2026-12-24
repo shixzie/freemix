@@ -193,6 +193,12 @@ priv fn mix_send(ctx: Context, body: str) -> http.Response
     mixer_action(ctx, mix_caller(.Audio), "mixer", body)?
 }
 
+priv fn mix_edit(ctx: Context, body: str) -> http.Response
+    needs { http.App, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random }
+    fails { freemix.api.ApiError } {
+    mixer_action(ctx, mix_caller(.Admin), "mixer", body)?
+}
+
 priv fn mix_other(id: str, operation: freemix.protocol.MixerCommand) needs { freemix.ingress.Authority } fails { freemix.ingress.AuthorityError } {
     let other = freemix.ingress.CallerContext { role: .Admin, principal_id: 99, session_id: 99 }
     let _ = freemix.ingress.Authority.submit(other, mix_rival(id, operation))?
@@ -212,8 +218,8 @@ test "browser mixer: levels, targets and forms are strict" {
     assert mixer_step(0, true) == .Some(1_000) && mixer_step(11_500, true) == .Some(12_000) && mixer_step(12_000, true) is .None
     assert mixer_step(-95_500, false) == .Some(-96_000) && mixer_step(-96_000, false) is .None && mixer_step(18_000, false) is .None
 
-    for target in [MixerTarget.Strip(7), .Bus(1), .Aux(7), .Master, .Desk] { assert mixer_target(mixer_key(target)) == .Some(target) }
-    for bad in ["", "strip-0", "strip-07", "strip-", "strip", "aux-8", "aux-0", "bus--1", "bus-1-2", "Master", "strip-99999999999999999999", "input-1"] {
+    for target in [MixerTarget.Strip(7), .Bus(1), .Aux(7), .Group(4), .Master, .Desk] { assert mixer_target(mixer_key(target)) == .Some(target) }
+    for bad in ["", "strip-0", "strip-07", "strip-", "strip", "aux-8", "aux-0", "group-0", "group-5", "bus--1", "bus-1-2", "Master", "strip-99999999999999999999", "input-1"] {
         assert mixer_target(bad) is .None
     }
     let once: str = ""
@@ -224,7 +230,8 @@ test "browser mixer: levels, targets and forms are strict" {
     for (from, to) in [("seen=-6500", "seen=x"), ("seen=-6500", "seen=24001"), ("seen=-6500&", ""), ("target=strip-2", "target=strip-0"), ("once=a", "once="), ("server=p", "server=")] {
         assert mixer_form(std.text.replace(good, from, to)) is .None
     }
-    // Only inputs have a solo and can follow video.
+    // Only inputs and groups have a solo, and only inputs can follow video.
+    assert mixer_command(.Group(2), .Follow(true)) is .None && mixer_command(.Group(2), .Solo(true)) == .Some(.Group { group: 2, change: .Solo { soloed: true } })
     for target in [MixerTarget.Bus(1), .Aux(1), .Master, .Desk] {
         assert mixer_command(target, .Solo(true)) is .None && mixer_command(target, .Follow(true)) is .None
     }
@@ -412,5 +419,49 @@ test "browser mixer: an absent or foreign authority shows no desk" {
             let body = "server=${title_seal("p", "x")}&once=${once}&target=strip-1&seen=0&op=mixer-mute"
             assert mix_send(mix_ctx("/mixer"), body)?.status == 503 && MixerProbe.sent().is_empty()
         }
+    }
+}
+
+test "browser mixer: groups are made, filled, played and deleted, each by the role that may" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(3, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        let ctx = mix_ctx("/mixer")
+        // Whoever only mixes sees no form that edits.
+        let html = mix_read(mix_open(ctx, .Audio)?)
+        assert html.contains("Strip groups") && !html.contains("mixer-group-") && !html.contains("<section id='group-")
+        html = mix_read(mix_open(ctx, .Admin)?)
+        assert html.contains("value='mixer-group-create'") && !html.contains("mixer-group-join")
+        let make = "${mix_body(html, "desk", "mixer-group-create")}&group=1&group-name=Band"
+        make = std.text.replace(make, "seen=", "seen=0")
+        assert mix_send(ctx, make)?.status == 403 && MixerProbe.sent().is_empty()
+        for bad in ["", "%0A"] { assert mix_edit(ctx, std.text.replace(make, "=Band", "=${bad}"))?.status == 422 }
+        assert mix_edit(ctx, make)?.header("Location") == .Some("/mixer?lang=en&live=0&done=1#group-1")
+        // Two inputs join. The page then offers them only the way out.
+        html = mix_read(mix_open(ctx, .Admin)?)
+        for id in [1u64, 2u64] {
+            let join = "${mix_body(html, "strip-${id}", "mixer-group-join")}&group=1"
+            assert mix_edit(ctx, join)?.status == 303
+        }
+        html = mix_read(mix_open(ctx, .Admin)?)
+        let first = mix_part(html, "strip-1")
+        assert first.contains("mixer-group-leave") && !first.contains("mixer-group-join") && first.contains("Band") && mix_part(html, "strip-3").contains("mixer-group-join")
+        assert mix_part(html, "group-1").contains("#1, #2")
+        // Whoever mixes plays it, and the inputs keep their own values.
+        assert mix_send(ctx, mix_body(html, "group-1", "mixer-mute"))?.status == 303
+        assert mix_send(ctx, mix_body(html, "group-1", "mixer-set", "-6.5"))?.status == 303
+        let show = MixerProbe.show()
+        assert show.strip_groups.groups[0].muted && show.strip_groups.groups[0].gain == -6_500 && !show.inputs[0].strip.muted
+        assert mix_part(mix_read(mix_open(ctx, .Audio)?), "strip-1").contains("Group muted")
+        // Its solo asks as a strip's does, and Clear covers it.
+        let ask = mix_send(ctx, mix_body(html, "group-1", "mixer-solo"))?
+        assert ask.status == 200 && mix_part(mix_read(ask), "group-1").contains("mixer-solo-now")
+        assert mix_send(ctx, mix_body(html, "group-1", "mixer-solo-now"))?.status == 303 && mix_read(mix_open(ctx, .Audio)?).contains("Solo: 1")
+        // Deleting asks, and stops when the group was renamed meanwhile.
+        let gone = "${mix_body(html, "group-1", "mixer-group-delete")}&was=Band"
+        assert mix_read(mix_edit(ctx, gone)?).contains("Delete this group?") && MixerProbe.show().strip_groups.groups[0].name == "Band"
+        mix_other("rename", .Group { group: 1, change: .Name { name: "Brass" } })?
+        assert mix_edit(ctx, "${gone}&confirm=yes")?.status == 409 && MixerProbe.show().strip_groups.groups[0].name == "Brass"
+        assert mix_edit(ctx, "${std.text.replace(gone, "was=Band", "was=Brass")}&confirm=yes")?.status == 303
+        assert freemix.engine.strip_group_members(MixerProbe.show(), 1).is_empty() && !mix_read(mix_open(ctx, .Admin)?).contains("<section id='group-1'")
     }
 }

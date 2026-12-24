@@ -200,7 +200,7 @@ test "vmix compat: SetText over the daemon's TCP listener needs the grant, a cut
                             == "${hello}${edit}${done}XMLTEXT OK ${name}\r\n"
                         assert freemix.ingress.Authority.snapshot()?.revision == (if role is .Operator { 1 } else { 2 })
                         // Over HTTP a token keeps the role that it has.
-                        for token in [DEFAULT_VIEWER_TOKEN, DEFAULT_OPERATOR_TOKEN] {
+                        for token in [TEST_VIEWER_TOKEN, TEST_OPERATOR_TOKEN] {
                             let refused = dv_talk(bound.vmix_http ?? 0,
                                 "GET /api/?Function=SetText&Input=4&SelectedName=Name.Text&Value=Cy HTTP/1.1\r\nAuthorization: Bearer ${token}\r\n\r\n", 40)?
                             assert refused.starts_with("HTTP/1.1 500 ") && refused.contains("forbidden")

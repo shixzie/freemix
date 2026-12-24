@@ -4,7 +4,7 @@ namespace freemix.telestrator_web
 // policy names the script and the style by hash, so both are fixed text, and
 // it loads nothing from elsewhere.
 
-pub const INK_STYLE: str = "*{box-sizing:border-box}html{color-scheme:dark;font:100%/1.4 system-ui,sans-serif;background:#0b1019;color:#f2f6ff}body{margin:auto;max-width:80rem;padding:.6rem;display:grid;gap:.6rem;overscroll-behavior:none}header,.row{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem}header strong{font-size:1.2rem;color:#85dfff;margin-inline-end:auto}a{color:#9fddff}#stage{position:relative;width:100%;max-height:70vh;margin:auto;background:#1c2533;border-radius:.5rem;overflow:hidden}#stage canvas{position:absolute;inset:0;width:100%;height:100%}#board{touch-action:none;cursor:crosshair;user-select:none;-webkit-user-select:none}button,label.key{font:inherit;min-height:2.9rem;min-width:2.9rem;padding:.4rem .75rem;border-radius:.55rem;border:1px solid #6c86a4;background:#273b54;color:inherit;display:inline-flex;align-items:center;gap:.4rem}button[aria-pressed=true]{background:#8ee4ff;color:#061625;border-color:#fff}button:disabled{opacity:.45}.ink{width:2.9rem;padding:0;border:3px solid #0b1019;outline:1px solid #6c86a4}.ink[aria-pressed=true]{border-color:#0b1019;outline:3px solid #fff}#status{margin:0;min-height:1.5em;border-inline-start:.3rem solid #85dfff;padding-inline-start:.6rem}:focus-visible{outline:3px solid #ffdf7e;outline-offset:2px}input{font:inherit;min-height:2.9rem;padding:.4rem .75rem;border-radius:.55rem;border:1px solid #6c86a4;background:#111a28;color:inherit;flex:1 1 12rem}[hidden]{display:none!important}"
+pub const INK_STYLE: str = "*{box-sizing:border-box}html{color-scheme:dark;font:100%/1.4 system-ui,sans-serif;background:#0b1019;color:#f2f6ff}body{margin:auto;max-width:80rem;padding:.6rem;display:grid;gap:.6rem;overscroll-behavior:none}header,.row{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem}header strong{font-size:1.2rem;color:#85dfff;margin-inline-end:auto}a{color:#9fddff}#stage{position:relative;width:100%;max-height:70vh;margin:auto;background:#1c2533;border-radius:.5rem;overflow:hidden}#stage canvas{position:absolute;inset:0;width:100%;height:100%}#board{touch-action:none;cursor:crosshair;user-select:none;-webkit-user-select:none}button,label.key{font:inherit;min-height:2.9rem;min-width:2.9rem;padding:.4rem .75rem;border-radius:.55rem;border:1px solid #6c86a4;background:#273b54;color:inherit;display:inline-flex;align-items:center;gap:.4rem}button[aria-pressed=true]{background:#8ee4ff;color:#061625;border-color:#fff}button:disabled{opacity:.45}.ink{width:2.9rem;padding:0;border:3px solid #0b1019;outline:1px solid #6c86a4}.ink[aria-pressed=true]{border-color:#0b1019;outline:3px solid #fff}#status{margin:0;min-height:1.5em;border-inline-start:.3rem solid #85dfff;padding-inline-start:.6rem}:focus-visible{outline:3px solid #ffdf7e;outline-offset:2px}input,select{font:inherit;min-height:2.9rem;padding:.4rem .75rem;border-radius:.55rem;border:1px solid #6c86a4;background:#111a28;color:inherit;flex:1 1 12rem}[hidden]{display:none!important}"
 
 // What was drawn shows here at once. It is drawn from the studio's own list as
 // soon as that has it, so every page ends up with the same picture. One order
@@ -355,6 +355,7 @@ function shelves(){
     const k=document.createElement('button');
     k.type='button';k.dataset.slot=b.slot;k.disabled=!b.ready;
     k.textContent=b.slot+' · '+(b.label||(b.action==='Clear'?t('Clear all','Borrar todo'):b.action==='Toggle'?t('Show or hide','Mostrar u ocultar'):t('Shortcut','Atajo')));
+    k.title=k.disabled?t('This button is not set up, or cannot run now.','Este botón no está configurado o no puede usarse ahora.'):t('Runs what the operator put on this button.','Ejecuta lo que el operador puso en este botón.');
     k.onclick=async()=>{const r=await call({op:'button',slot:b.slot});if(r.refusal)say(words[r.refusal]||(r.refusal==='busy'?words.offline:words.stale));};
     row.append(k);
   }
@@ -363,7 +364,7 @@ function shelves(){
   if(!stamp&&view.stamps.length)stamp=view.stamps[0].key;
   for(const s of view.stamps){
     const k=document.createElement('button'),c=document.createElement('canvas'),p=picture({image:s.key});
-    k.type='button';k.dataset.stamp=s.key;k.setAttribute('aria-label',s.name);k.setAttribute('aria-pressed',String(stamp===s.key));
+    k.type='button';k.dataset.stamp=s.key;k.setAttribute('aria-label',s.name);k.title=t('Chooses this image for the next taps.','Elige esta imagen para los próximos toques.');k.setAttribute('aria-pressed',String(stamp===s.key));
     c.width=56;c.height=38;
     if(p){const f=Math.min(56/p.width,38/p.height);c.getContext('2d').drawImage(p,(56-p.width*f)/2,(38-p.height*f)/2,p.width*f,p.height*f);}
     k.append(c);k.onclick=()=>{stamp=s.key;shelves();};
@@ -461,14 +462,35 @@ for(const op of ['show','hide','clear_all'])$(op).onclick=async()=>{
 // ---- Picture under the marks ----
 
 let source='none',looking=false;
-pick('see','none',v=>{source=v;low.hidden=v==='none';look();});
+const see=v=>{source=v;low.hidden=v==='none';look();};
+const inputs=$('inputs');
+pick('see','none',v=>{inputs.value='';see(v);});
+// One input. An empty choice goes back to no picture.
+inputs.onchange=()=>{
+  if(hand!==null||!inputs.value){pick('see','none',v=>{inputs.value='';see(v);});return;}
+  for(const b of document.querySelectorAll('[data-see]'))b.setAttribute('aria-pressed','false');
+  see(inputs.value);
+};
+async function choices(){
+  try{
+    const r=await ask('/draw/view?of=inputs',{signal:AbortSignal.timeout(8000)});
+    if(!r.ok)return;
+    const kept=inputs.value,rows=(await r.json()).inputs.map(i=>[String(i.id),i.id+' · '+i.name]);
+    if(rows.length+1===inputs.options.length&&rows.every((x,n)=>inputs.options[n+1].value===x[0]&&inputs.options[n+1].textContent===x[1]))return;
+    inputs.replaceChildren(inputs.options[0],...rows.map(x=>{const o=document.createElement('option');o.value=x[0];o.textContent=x[1];return o;}));
+    inputs.value=rows.some(x=>x[0]===kept)?kept:'';
+    if(kept&&!inputs.value)inputs.onchange();
+  }catch(e){}
+}
+inputs.onfocus=choices;
 async function look(){
   if(looking)return;
   looking=true;
   try{
     while(source!=='none'&&signed&&!over){
       if(document.hidden){await sleep(500);continue;}
-      let wait=80;
+      // One input is drawn for this page alone, so it comes less often.
+      let wait=source==='program'||source==='preview'?80:200;
       try{
         const r=await ask('/draw/view?of='+source,{signal:AbortSignal.timeout(8000)});
         if(r.ok){
@@ -485,11 +507,12 @@ window.addEventListener('resize',redraw);
 
 // Changes come by themselves over the stream. Without it the page asks.
 refresh().then(listen);
+choices();
 (async()=>{
   for(;;){
     await sleep(over?10000:live?15000:350);
     if(!signed)return;
-    if(!document.hidden)await refresh();
+    if(!document.hidden){await refresh();if(live)await choices();}
   }
 })();
 })();
@@ -498,16 +521,19 @@ refresh().then(listen);
 /// Both languages; whoever answers the request chooses.
 priv fn ink_tr(english: str, spanish: str) -> str { freemix.catalog.catalog_mark(english, spanish) }
 
+/// The page's own style and that of the help.
+priv fn ink_style() -> str { "${INK_STYLE}${freemix.catalog.page_guide_style()}" }
+
 priv fn ink_document(body: str) -> str {
     let s = "<!doctype html><html lang='${ink_tr("en", "es")}' dir='${ink_tr("ltr", "ltr")}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><title>${ink_tr("Draw", "Dibujar")} · FreeMix</title><style>"
-    s.push(INK_STYLE)
-    s.push("</style></head><body>${body}</body></html>")
+    s.push(ink_style())
+    s.push("</style></head><body>${freemix.catalog.page_guided(body, ink_guides())}</body></html>")
     s
 }
 
 /// `key` is hexadecimal. The page itself holds nothing else of the caller's.
 priv fn ink_page(key: str) -> str {
-    let s = "<header><strong>FreeMix</strong><a href='/operator'>${ink_tr("Operator", "Operador")}</a><a href='/draw?lang=${ink_tr("es", "en")}'>${ink_tr("Español", "English")}</a></header>"
+    let s = "<header><strong>FreeMix</strong><a href='/operator'>${ink_tr("Operator", "Operador")}</a><a data-guide='link.language' href='/draw?lang=${ink_tr("es", "en")}'>${ink_tr("Español", "English")}</a>${freemix.catalog.page_help_link()}</header>"
     s.push("<main id='desk' data-key='${key}'><h1 hidden>${ink_tr("Draw", "Dibujar")}</h1><p id='status' role='status'></p><noscript><p>${ink_tr("Turn on JavaScript to draw.", "Activa JavaScript para dibujar.")}</p></noscript>")
     s.push("<div id='stage'><canvas id='under' hidden></canvas><canvas id='board' aria-label='${ink_tr("Drawing area", "Área de dibujo")}'></canvas></div><p id='air'></p>")
     s.push("<div class='row' id='buttons' role='group' aria-label='${ink_tr("Show buttons", "Botones del programa")}' hidden></div>")
@@ -517,8 +543,8 @@ priv fn ink_page(key: str) -> str {
         ("arrow", ink_tr("Arrow", "Flecha")), ("rectangle", ink_tr("Box", "Recuadro")),
         ("ellipse", ink_tr("Circle", "Círculo")), ("text", ink_tr("Text", "Texto")), ("eraser", ink_tr("Eraser", "Goma")),
         ("rub", ink_tr("Remove one", "Quitar una")), ("pointer", ink_tr("Pointer", "Puntero")),
-    ] { s.push("<button type='button' data-tool='${id}'>${name}</button>") }
-    s.push("<button type='button' id='image' data-tool='image' hidden>${ink_tr("Image", "Imagen")}</button>")
+    ] { s.push("<button type='button' data-tool='${id}' data-guide='tool.${id}'>${name}</button>") }
+    s.push("<button type='button' id='image' data-tool='image' data-guide='tool.image' hidden>${ink_tr("Image", "Imagen")}</button>")
     s.push("<input id='words' maxlength='100' autocomplete='off' placeholder='${ink_tr("Words to place", "Texto para colocar")}' aria-label='${ink_tr("Words to place", "Texto para colocar")}' hidden></div>")
     s.push("<div class='row' id='stamps' role='group' aria-label='${ink_tr("Images", "Imágenes")}' hidden></div>")
     s.push("<div class='row' data-draw role='group' aria-label='${ink_tr("Color and width", "Color y grosor")}'>")
@@ -526,13 +552,13 @@ priv fn ink_page(key: str) -> str {
         ("ff2020", ink_tr("Red", "Rojo")), ("ffdc00", ink_tr("Yellow", "Amarillo")),
         ("ffffff", ink_tr("White", "Blanco")), ("00c8ff", ink_tr("Blue", "Azul")),
         ("30e060", ink_tr("Green", "Verde")), ("000000", ink_tr("Black", "Negro")),
-    ] { s.push("<button type='button' class='ink' id='ink-${rgb}' data-ink='${rgb}' aria-label='${name}'><svg width='100%' height='38' aria-hidden='true'><rect width='100%' height='38' fill='#${rgb}'/></svg></button>") }
+    ] { s.push("<button type='button' class='ink' id='ink-${rgb}' data-ink='${rgb}' data-guide='draw.ink' aria-label='${name}'><svg width='100%' height='38' aria-hidden='true'><rect width='100%' height='38' fill='#${rgb}'/></svg></button>") }
     for (n, name) in [("4", ink_tr("Thin", "Fino")), ("8", ink_tr("Medium", "Medio")), ("16", ink_tr("Thick", "Grueso"))] {
-        s.push("<button type='button' data-width='${n}'>${name}</button>")
+        s.push("<button type='button' data-width='${n}' data-guide='draw.width'>${name}</button>")
     }
     s.push("<button type='button' id='brief' aria-pressed='false'>${ink_tr("Fades after 5 s", "Se borra a los 5 s")}</button></div>")
     s.push("<div class='row' data-draw><button type='button' id='undo'>${ink_tr("Undo", "Deshacer")}</button><button type='button' id='redo'>${ink_tr("Redo", "Rehacer")}</button><button type='button' id='clear'>${ink_tr("Clear mine", "Borrar lo mío")}</button></div>")
-    s.push("<div class='row' role='group' aria-label='${ink_tr("Picture below", "Imagen de fondo")}'><button type='button' data-see='none'>${ink_tr("No picture", "Sin imagen")}</button><button type='button' data-see='program'>${ink_tr("Program", "Programa")}</button><button type='button' data-see='preview'>${ink_tr("Preview", "Previo")}</button></div>")
+    s.push("<div class='row' role='group' aria-label='${ink_tr("Picture below", "Imagen de fondo")}'><button type='button' data-see='none' data-guide='see.none'>${ink_tr("No picture", "Sin imagen")}</button><button type='button' data-see='program' data-guide='see.program'>${ink_tr("Program", "Programa")}</button><button type='button' data-see='preview' data-guide='see.preview'>${ink_tr("Preview", "Previo")}</button><select id='inputs' data-guide='see.input' aria-label='${ink_tr("Input below", "Entrada de fondo")}'><option value=''>${ink_tr("Choose an input", "Elige una entrada")}</option></select></div>")
     s.push("<div class='row'><button type='button' id='show' data-control hidden>${ink_tr("Show marks", "Mostrar marcas")}</button><button type='button' id='hide' data-control hidden>${ink_tr("Hide marks", "Ocultar marcas")}</button><button type='button' id='clear_all' data-control hidden>${ink_tr("Clear everyone's", "Borrar todo")}</button></div></main><script>")
     s.push(INK_SCRIPT)
     s.push("</script>")

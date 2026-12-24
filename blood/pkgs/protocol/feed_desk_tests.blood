@@ -120,3 +120,22 @@ test "data live: new diagnostics leave the bytes of older pages as they were" {
     let text = std.json.encode(d)
     assert !text.contains("alarm") && !text.contains("failed_ms") && std.json.decode<FeedDeskSourceDetail>(text)? == d
 }
+
+test "feed additions: requests and answers survive the wire and match each other" {
+    let spec = FeedDeskSpec { id: "extra", url: .Some("https://data.example.com/a.json"), format: "json" }
+    assert std.json.encode(spec) == "{\"id\":\"extra\",\"url\":\"https://data.example.com/a.json\",\"format\":\"json\",\"interval_ms\":5000}"
+    let found = FeedDeskTest { id: "extra", ready: true, fault: .None, columns: ["a"], more_columns: 0, rows: 1, sample: [["1"].to_vec()] }
+    let ask = FeedDeskRequest { request_id: "q", ask: .Test { source: spec.clone() } }
+    ask.validate()?
+    assert std.json.decode<FeedDeskRequest>(std.json.encode(ask))? == ask
+    let msg = fdp_message(.Test { found: found.clone() })
+    msg.validate()?
+    assert msg.answers(ask) && !msg.answers(FeedDeskRequest { request_id: "q", ask: .Test { source: FeedDeskSpec { id: "b", ..spec.clone() } } })
+    found.sample = [["1", "2"].to_vec()]
+    assert (try fdp_message(.Test { found }).validate()).is_err()
+    for bad in [FeedDeskSpec { path: .Some("a.csv"), ..spec.clone() }, FeedDeskSpec { url: .None, ..spec.clone() }, FeedDeskSpec { id: "a b", ..spec.clone() },
+        FeedDeskSpec { interval_ms: 0, ..spec.clone() }, FeedDeskSpec { url: .Some("https://a.test/\n"), ..spec.clone() }] {
+        assert (try FeedDeskRequest { request_id: "q", ask: .Add { run: 1, source: bad.clone() } }.validate()).is_err()
+    }
+    assert FeedDeskAsk.Add { run: 1, source: spec }.changes() && !FeedDeskAsk.Grants.changes()
+}

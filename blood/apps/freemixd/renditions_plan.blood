@@ -44,6 +44,7 @@ priv fn plan_renditions(
         if t.backup_endpoint.is_some() { fail rendition_error(id, "a ladder has no backup endpoint") }
         if config.stream_targets.contains(id) { fail rendition_error(id, "already granted as a single stream") }
         let ladder = freemix.live_sink.RenditionLadder {
+            ceiling_millidb: p.ceiling(.Stream, id),
             dir: dirs[i].clone(), rungs: launch.grants[i].rungs.clone(), width: dims.width, height: dims.height,
             fps_num: rate.num, fps_den: rate.den, encoder: if config.video_toolbox { .VideoToolbox } else { .X264 },
             seconds: launch.seconds ?? 2, queue_frames,

@@ -73,7 +73,7 @@ priv fn widen(mut s: Source) -> bool {
     if !(s.spec.input is .Url(_)) || !(sound_short(s) || s.burst.gaps >= BURST_GAPS) { return false }
     let limit = if s.spec.video is .Some(c) { LIVE_LIMIT * c.rate.num / (RATE * c.rate.den) } else { LIVE_LIMIT / 1600 }
     let bytes = frame_bytes(s.spec)
-    if s.spec.buffer_frames + s.burst.room >= limit || bytes > s.burst.spare { return false }
+    if picture_places(s.spec) + s.burst.room >= limit || bytes > s.burst.spare { return false }
     s.burst.room += 1
     s.burst.spare -= bytes
     true

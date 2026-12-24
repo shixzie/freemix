@@ -13,6 +13,8 @@ priv const MX_RETRY_MAX_MS: u64 = 8_000
 priv const MX_REFUSED_MS: u64 = 30_000
 // Between two reads from the first page, and after an answer that came late.
 priv const MX_PAUSE_MS: u64 = 100
+// Between two looks at where silenced strips are still heard. No event tells.
+priv const MX_HEED_MS: u64 = 2_000
 
 @derive(Copy, Eq, Show)
 pub enum MixerCommit {
@@ -65,6 +67,9 @@ pub struct MixerSync {
     flight: Option<MxFlight> = .None
     held: Option<MxHeld> = .None
     retry: MxRetry = MxRetry {}
+    // A look at a complete desk: its request, and when the next is due.
+    look: Option<MxFlight> = .None
+    look_at: u64 = 0
 }
 
 /// `nonce` must be unique per process and fit a request id.
@@ -150,6 +155,8 @@ priv fn mx_drop_requests(mut s: MixerSync) {
     s.flight = .None
     s.held = .None
     s.retry = MxRetry {}
+    s.look = .None
+    s.look_at = 0
 }
 
 priv fn mx_forget(mut s: MixerSync) {
@@ -177,6 +184,7 @@ pub fn MixerSync.commit(mut s: MixerSync, server: freemix.protocol.ServerIdentit
     if !lost { lost = (try s.desk.observe(server, revision, changes)).is_err() }
     if lost { let _ = s.desk.invalidate(server, revision) }
     if had && (!changes.is_empty() || !mx_started(s)) { s.version += 1 }
+    if !changes.is_empty() { s.look_at = 0 }
     mx_settle(mut s)
     if gap { .Gap } else { .Applied }
 }
@@ -227,7 +235,7 @@ pub fn MixerSync.next(mut s: MixerSync, now_ms: u64) -> Option<freemix.protocol.
         mx_fail(mut s, "The mixer is ahead of the show.", now_ms)
     }
     if now_ms < s.retry.at { return .None }
-    let .Some(query) = s.desk.next_query() else { return .None }
+    let .Some(query) = s.desk.next_query() else { return mx_look(mut s, now_ms) }
     if !mx_started(s) {
         // Several changes in a row that each forget the desk cost one read.
         if s.started is .Some(at) && now_ms.saturating_sub(at) < MX_PAUSE_MS { return .None }
@@ -239,6 +247,21 @@ pub fn MixerSync.next(mut s: MixerSync, now_ms: u64) -> Option<freemix.protocol.
     .Some(freemix.protocol.MixerDeskRequest { request_id: id, query })
 }
 
+// Nothing to ask while every strip sounds: only a mute, a group's too, can
+// leave something to tell.
+priv fn mx_look(mut s: MixerSync, now_ms: u64) -> Option<freemix.protocol.MixerDeskRequest> {
+    if !(s.desk.strips.any { row => row.muted || row.group.is_some() }) { return .None }
+    if s.look is .Some(f) && now_ms.saturating_sub(f.at) < MX_ANSWER_MS { return .None }
+    if now_ms < s.look_at { return .None }
+    // Past the end: no rows, only what comes with every page.
+    let query: freemix.protocol.MixerQuery = .Buses { offset: s.desk.buses.len().to_u32() }
+    s.serial += 1
+    let id = "${s.nonce}-mixer${s.serial}"
+    s.look = .Some(MxFlight { id: id.clone(), query, at: now_ms, base: s.desk.revision })
+    s.look_at = now_ms.saturating_add(MX_HEED_MS)
+    .Some(freemix.protocol.MixerDeskRequest { request_id: id, query })
+}
+
 /// The daemon answered a request with an error. `reason` is shown to the
 /// operator. False when it is not about the request in flight.
 pub fn MixerSync.refuse(mut s: MixerSync, request_id: str, reason: str, retryable: bool, now_ms: u64) -> bool {
@@ -247,12 +270,23 @@ pub fn MixerSync.refuse(mut s: MixerSync, request_id: str, reason: str, retryabl
         mx_fail(mut s, reason, now_ms, !retryable)
         return true
     }
+    if s.look is .Some(f) && f.id == request_id {
+        s.look = .None
+        s.look_at = now_ms.saturating_add(MX_REFUSED_MS)
+        return true
+    }
     false
 }
 
 /// Takes an answer. Everything but the one to the request in flight, from the
 /// connected server, is ignored.
 pub fn MixerSync.receive(mut s: MixerSync, message: freemix.protocol.MixerDeskMessage, now_ms: u64) -> MixerReceipt {
+    if s.look is .Some(l) && l.id == message.request_id && message.server == s.desk.server {
+        s.look = .None
+        // Of another revision, or not valid: the next look is soon enough.
+        if (try s.desk.heed(message)) == .Ok(true) { s.version += 1 }
+        return .Applied
+    }
     let .Some(f) = s.flight.clone() else { return .Ignored }
     if f.id != message.request_id || message.server != s.desk.server { return .Ignored }
     s.flight = .None

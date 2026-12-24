@@ -116,7 +116,7 @@ priv fn overlays(es: bool, state: freemix.api.ApiStatusView, start: str, edit: b
     out
 }
 
-priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, operate: bool, edit: bool) -> str {
+priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, operate: bool, edit: bool, choices: [InputChoice]) -> str {
     let es = ctx.es
     let out = "<h2>${title("/inputs", es)} · ${state.inputs.len()}</h2><div class='grid'>"
     let position: u64 = 0
@@ -135,7 +135,12 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
         if item.closed { out.push("<p>${tr(es, "Closed", "Cerrada")}</p>") }
         if item.paused { out.push("<p>${tr(es, "Paused", "En pausa")}</p>") }
         if item.preparing { out.push("<p>${tr(es, "Preparing", "Preparando")}</p>") }
-        if item.offline is .Some(_) { out.push("<p>${tr(es, "Offline", "Sin conexión")}</p>") }
+        if item.offline is .Some(reason) {
+            out.push("<p>${tr(es, "Offline", "Sin conexión")}</p>")
+            if reason == "needs_native_media" {
+                out.push("<p>${tr(es, "This title's file is read only when the server runs with --native-media.", "El archivo de este rótulo solo se lee cuando el servidor funciona con --native-media.")}</p>")
+            }
+        }
         let begin = "${start}${hidden("input", "${item.id}")}"
         if operate {
             let key = if position <= 9 { "${position}" } else { "" }
@@ -160,6 +165,7 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
                 out.push(if stay.0.is_empty() { button("up", tr(es, "Move up", "Subir")) } else { off_button("op.up", tr(es, "Move up", "Subir"), stay.0) })
                 out.push(if stay.1.is_empty() { button("down", tr(es, "Move down", "Bajar")) } else { off_button("op.down", tr(es, "Move down", "Bajar"), stay.1) })
                 out.push("</form>")
+                out.push(input_changer(es, begin, state, item, choices))
                 let kept = rename_off(state, item.id)
                 if !kept.is_empty() { out.push(off_button("op.rename", tr(es, "Rename", "Cambiar nombre"), kept)) } else { out.push("<details><summary data-guide='more.rename'>${tr(es, "Rename", "Cambiar nombre")}</summary>${begin}<label>${tr(es, "Name", "Nombre")} <input name='name' data-guide='input.name' maxlength='128' value='${name}' required></label>${button("rename", tr(es, "Save", "Guardar"))}</form></details>") }
             }
@@ -176,7 +182,7 @@ priv fn flag(es: bool, name: str, active: bool) -> str {
     "<span class='${class}'>${name}: ${value}</span>"
 }
 
-priv fn dashboard(ctx: Context, state: freemix.api.ApiStatusView, who: freemix.api.ApiWhoAmI, levels: Option<AudioLevels>, alerts: Vec<WebAlert> = []) -> http.Response {
+priv fn dashboard(ctx: Context, state: freemix.api.ApiStatusView, who: freemix.api.ApiWhoAmI, levels: Option<AudioLevels>, alerts: Vec<WebAlert> = [], choices: Vec<InputChoice> = []) -> http.Response {
     let es = ctx.es
     if ctx.focus != 0 { return shell(ctx, tally_light(ctx, state)) }
     let operator = ctx.path == "/operator"
@@ -206,9 +212,10 @@ priv fn dashboard(ctx: Context, state: freemix.api.ApiStatusView, who: freemix.a
             out.push(if state.next_undo is .Some(_) { button("undo", tr(es, "Undo last edit", "Deshacer último cambio")) } else { off_button("op.undo", tr(es, "Undo last edit", "Deshacer último cambio"), "undo") })
             out.push(if state.next_redo is .Some(_) { button("redo", tr(es, "Redo", "Rehacer")) } else { off_button("op.redo", tr(es, "Redo", "Rehacer"), "redo") })
             out.push("</form></section>")
+            out.push(input_adder(es, start, state, choices.view_of()))
         }
         let controls = operator || ctx.path == "/inputs"
-        out.push(inputs(ctx, state, start, controls && can_mix, controls && can_edit))
+        out.push(inputs(ctx, state, start, controls && can_mix, controls && can_edit, choices.view_of()))
     }
     if ctx.path != "/inputs" { out.push(overlays(es, state, start, operator && can_mix)) }
     if operator && can_mix { out.push(outputs(es, start)) }

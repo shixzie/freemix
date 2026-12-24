@@ -148,12 +148,7 @@ test "mute ride: 5 ms after a mute at any frame rate no bus, output, recording, 
             if how == "strip with a delay" { show.inputs[0].strip.delay_samples = 1_234 }
             let p = routed([(.Program, .Master), (.Input { input: iid(1) }, .FollowVideo), (.Program, .Master)])
             p.output_mix_minus = [freemix.model.OutputMixMinus { output: oid(3), input: iid(2) }]
-            let silent = p.clone()
-            if how == "group" {
-                p.input_audio_strips.push(freemix.model.InputAudioStrip { input: iid(1), group: .Some(1) })
-                silent = p.clone()
-                silent.audio_groups.groups[0].muted = true
-            }
+            if how == "group" { show.inputs[0].saved_strip = .Some(freemix.model.InputAudioStrip { input: iid(1), group: .Some(1) }) }
             let c = call_with(p, show)?
             c.phones.push(worn()?)
             c.r.set([guest(2, 2, .Master)], [])?
@@ -165,7 +160,7 @@ test "mute ride: 5 ms after a mute at any frame rate no bus, output, recording, 
             for tick in 0..14u64 {
                 if tick == 10 {
                     for e in ears { assert e.tail == 10 * n }
-                    if how == "group" { c.p = silent.clone(); c.a = c.a.rebuild(silent, c.show)? } else { c.show.inputs[0].strip.muted = true }
+                    if how == "group" { c.show.strip_groups.groups[0].muted = true } else { c.show.inputs[0].strip.muted = true }
                 }
                 let sources = [SourceBlock { input: iid(1), samples: mt_tone(tick * n, n) }]
                 t.capture(c.a, c.show, sources)?
@@ -174,9 +169,8 @@ test "mute ride: 5 ms after a mute at any frame rate no bus, output, recording, 
                 c.show.current_frame += 1
                 mt_listen(mut ears, c, t, tick * n)
             }
-            // The fade's last frame is the first silent one. A group's mute makes
-            // the mixer anew and cuts at its first sample.
-            for e in ears { assert e.tail == 10 * n + (if how == "group" { 0 } else { MUTE_FADE - 1 }) }
+            // The fade's last frame is the first silent one.
+            for e in ears { assert e.tail == 10 * n + MUTE_FADE - 1 }
         }
     }
 }
@@ -215,5 +209,57 @@ test "mute ride: Master, an aux, a project bus and a send that is switched off e
             // Even steps: no louder than the straight line down allows.
             if tick == 2 { for f in 0..240 { assert std.f32.abs(block[2*f]) <= 1.01 * (240 - f).to_f32() / 240.0 } }
         }
+    }
+}
+
+priv fn trio(v: f32) -> Vec<SourceBlock> {
+    let out: Vec<SourceBlock> = []
+    for k in 1..4u64 { out.push(SourceBlock { input: iid(k), samples: [v; 3_200].to_vec() }) }
+    out
+}
+
+test "mute ride: three strips of a group fade together in the block of its mute, and so does one that leaves" {
+    let show = tiny()
+    show.frame_rate = freemix.types.FrameRate { num: 30, den: 1 }
+    for k in 0..3 { show.inputs[k].saved_strip = .Some(freemix.model.InputAudioStrip { input: show.inputs[k].id, group: .Some(1) }) }
+    let p = freemix.model.Project {}
+    let a = LiveAudio.new(p, show)?
+    for _ in 0..3 { let _ = a.render(show, trio(0.125))? }
+    let full = a.master()[0]
+    assert full > 0.0
+    show.strip_groups.groups[0].muted = true
+    let _ = a.render(show, trio(0.125))?
+    // One straight line for the sum of all three: none is later than another.
+    for f in 0..1_600 { assert std.f32.abs(a.master()[2 * f] - full * (if f < 240 { (239 - f).to_f32() / 240.0 } else { 0.0 })) < 0.006 * full }
+    let _ = a.render(show, trio(0.125))?
+    assert mt_tail(a.master()) == 0
+    // Two stay silent, and the third comes back at its own level.
+    show.inputs[1].saved_strip = .None
+    let _ = a.render(show, trio(0.125))?
+    assert a.master()[0] < 0.01 * full
+    assert std.f32.abs(a.master()[3_198] * 3.0 - full) < 0.001
+    // The group's fader is added to the strips' own.
+    show.strip_groups.groups[0].muted = false
+    show.strip_groups.groups[0].gain = freemix.model.InputGainMilliDb(-6_000)
+    for _ in 0..2 { let _ = a.render(show, trio(0.125))? }
+    let part = freemix.audio.db_to_linear(-6_000)
+    assert std.f32.abs(a.master()[0] - full * (1.0 + 2.0 * part) / 3.0) < 0.001
+}
+
+test "mute ride: a group's mute and fader move as a strip's do, also when a rebuild comes with them" {
+    let show = left_show()
+    let p = freemix.model.Project {}
+    show.inputs[0].saved_strip = .Some(freemix.model.InputAudioStrip { input: iid(1), group: .Some(1) })
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 1.0)])?
+    for muted in [true, false] {
+        let (from, to) = if muted { (1.0f32, 0.0f32) } else { (0.0f32, 1.0f32) }
+        show.strip_groups.groups[0].muted = muted
+        a = a.rebuild(p, show)?
+        // An unrelated edit right behind it changes nothing.
+        a = a.rebuild(p, show)?
+        assert fg_even(mut a, show, 0, from, to)?
+        let _ = a.render(show, [constant(1, 1.0)])?
+        assert near(fg_left(a)[0], to)
     }
 }

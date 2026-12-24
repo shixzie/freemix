@@ -4,6 +4,9 @@ pub const MAX_XPATH_BYTES: u64 = 512
 pub const MAX_XPATH_STEPS: u64 = 32
 pub const MAX_XPATH_INDEX: u64 = 10_000
 pub const MAX_XPATH_MATCHES: u64 = 4_096
+/// Size of what a `//` step may select. A match inside a match is copied with
+/// it, so nested matches grow with the depth and not with the document.
+pub const MAX_XPATH_SELECTED_BYTES: u64 = 67_108_864
 
 @derive(Copy, Eq, Show)
 pub enum XPathError {
@@ -13,6 +16,7 @@ pub enum XPathError {
     InvalidStep
     InvalidPredicate
     TooManyMatches
+    TooMuchContent
 }
 
 pub fn XPathError.message(e: XPathError) -> str {
@@ -23,6 +27,7 @@ pub fn XPathError.message(e: XPathError) -> str {
         .InvalidStep => "XPath step is not supported"
         .InvalidPredicate => "XPath predicate is not supported"
         .TooManyMatches => "XPath expression selects more than ${MAX_XPATH_MATCHES} nodes"
+        .TooMuchContent => "XPath expression selects more than ${MAX_XPATH_SELECTED_BYTES} bytes"
     }
 }
 
@@ -299,12 +304,26 @@ priv fn apply_xpath_predicate(selected: Vec<XmlSelected>, predicate: Option<XPre
     }
 }
 
-priv fn collect_xpath_descendants(node: XmlNode, probe: XTest, mut out: Vec<XmlSelected>) {
+/// About what a copy of the node takes.
+priv fn xml_node_bytes(node: XmlNode) -> u64 {
+    let size = 128 + node.name.len() + node.text.len()
+    for attr in node.attributes { size += 64 + attr.name.len() + attr.value.len() }
+    for child in node.children { size += xml_node_bytes(child) }
+    size
+}
+
+priv fn take_xpath_match(node: XmlNode, mut out: Vec<XmlSelected>, mut left: u64) fails { XPathError } {
+    if out.len() >= MAX_XPATH_MATCHES { fail XPathError.TooManyMatches }
+    let size = xml_node_bytes(node)
+    if size > left { fail XPathError.TooMuchContent }
+    left -= size
+    out.push(.Element(node.clone()))
+}
+
+priv fn collect_xpath_descendants(node: XmlNode, probe: XTest, mut out: Vec<XmlSelected>, mut left: u64) fails { XPathError } {
     for child in node.children {
-        if matches_element_test(child.clone(), probe.clone()) {
-            out.push(.Element(child.clone()))
-        }
-        collect_xpath_descendants(child.clone(), probe.clone(), mut out)
+        if matches_element_test(child, probe) { take_xpath_match(child, mut out, mut left)? }
+        collect_xpath_descendants(child, probe, mut out, mut left)?
     }
 }
 
@@ -353,7 +372,7 @@ pub fn select_xml(document: XmlNode, expression: str) -> Vec<XmlSelected> fails 
                                         if keep { selected.push(.Attribute(attr.value.clone())) }
                                     }
                                 }
-                                .Text => selected.push(.Text(XmlNode.text_content(el.clone())))
+                                .Text => selected.push(.Text(XmlNode.text_content(el)))
                             }
                             let filtered = apply_xpath_predicate(selected, step.predicate.clone())
                             for chosen in filtered {
@@ -366,14 +385,12 @@ pub fn select_xml(document: XmlNode, expression: str) -> Vec<XmlSelected> fails 
                 }
             }
             .Descendant => {
+                let left = MAX_XPATH_SELECTED_BYTES
                 for item in current {
                     match item {
                         .Element(el) => {
-                            if first && matches_element_test(el.clone(), step.probe.clone()) {
-                                matches.push(.Element(el.clone()))
-                            }
-                            collect_xpath_descendants(el.clone(), step.probe.clone(), mut matches)
-                            if matches.len() > MAX_XPATH_MATCHES { fail XPathError.TooManyMatches }
+                            if first && matches_element_test(el, step.probe) { take_xpath_match(el, mut matches, mut left)? }
+                            collect_xpath_descendants(el, step.probe, mut matches, mut left)?
                         }
                         _ => {}
                     }

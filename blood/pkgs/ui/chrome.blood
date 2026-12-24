@@ -317,6 +317,7 @@ pub fn health_rule_rank(rule: freemix.protocol.HealthAlertRule) -> u8 {
         .InputStutter => 18,
         .TimecodeLost => 19,
         .TimecodeJump => 20,
+        .OmtAddressClaimed => 21,
     }
 }
 

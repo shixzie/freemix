@@ -61,10 +61,34 @@ priv struct Sink {
     follow: Option<Follow> = .None
     outputs: Vec<Output>
     writer: Option<RecordWriter> = .None
+    ceiling: Option<i64> = .None
+    guard: Option<SinkGuard> = .None
     progress_read: u64 = 0
     storage_backup: bool = false
     storage_switches: u64 = 0
     committed_frames: u64 = 0
+}
+
+/// The limiter and what it gave for the present tick.
+priv struct SinkGuard {
+    limiter: freemix.true_peak.OutputLimiter
+    /// Samples that came out for the time before the first picture and are still to be dropped.
+    early: u64 = freemix.true_peak.OUTPUT_LIMITER_DELAY
+    sound: Vec<f32> = []
+}
+
+/// One goes on where the sink before it is, whose last samples are then the ones to drop.
+priv fn sink_guard(t: Table, spec: SinkSpec) -> Option<SinkGuard> {
+    let ceiling = spec.ceiling_millidb?
+    let channels = sink_audio_channels(spec.tracks)
+    if spec.after is .Some(before) {
+        for s in t.sinks {
+            if s.id == before.id && s.channels == channels && s.ceiling == .Some(ceiling) && s.guard is .Some(g) {
+                return .Some(SinkGuard { limiter: g.limiter.clone() })
+            }
+        }
+    }
+    .Some(SinkGuard { limiter: freemix.true_peak.OutputLimiter.new(ceiling.to_f64() / 1000.0, channels) })
 }
 
 priv struct Table {
@@ -233,12 +257,13 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) ->
                 }
                 follow = .Some(move f)
             }
+            let guard = sink_guard(t, spec)
             t.sinks.push(Sink {
                 id, directory_id, proc, frame_bytes: spec.frame_bytes(), num: spec.fps_num, den: spec.fps_den,
                 queue_frames: spec.queue_frames, channels: sink_audio_channels(spec.tracks), stall_ns: spec.stall_ms * NS_PER_MS,
                 drain_ns: spec.drain_ms * NS_PER_MS, progress_ns: std.sys.Clock.now(), preset,
                 hidden: hidden.values.clone(), outputs: made, writer: move writer, storage_backup: backup,
-                follow: move follow,
+                follow: move follow, ceiling: spec.ceiling_millidb, guard: move guard,
             })
             SinkHandle { id, directory_id }
         }
@@ -255,6 +280,7 @@ priv fn caps_of(mut t: Table, config: SinkConfig, dir: str) -> SinkCaps
     if !dir.starts_with("/") || dir.len() > 800 {
         fail SinkError.InvalidSpec { detail: "secret_dir must be absolute" }
     }
+    sweep_private(dir)
     let caps = probe_tools(config, dir)?
     t.caps = .Some(caps.clone())
     caps
@@ -296,16 +322,65 @@ priv fn queue_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutc
         s.dropped += 1
         return .Dropped
     }
-    if s.writer.take() is .Some(w) {
-        let ok = if s.channels == 2 { queue_pcm(mut w, master) } else {
-            main_pair(master, s.channels, mut s.pair)
-            queue_pcm(mut w, s.pair)
+    if s.guard.take() is .Some(g) {
+        g.limiter.process(master, mut g.sound)
+        let cut = std.num.min<u64>(g.early, samples)
+        g.early -= cut
+        let out = try queue_sound(mut s, rgba, g.sound[cut * s.channels..], samples, now)
+        s.guard = .Some(move g)
+        return out?
+    }
+    queue_sound(mut s, rgba, master, samples, now)?
+}
+
+/// The writer first, which refuses what it has no room for.
+priv fn write_pcm(mut s: Sink, sound: [f32]) -> bool {
+    let .Some(w) = s.writer.take() else { return true }
+    let ok = if s.channels == 2 { queue_pcm(mut w, sound) } else {
+        main_pair(sound, s.channels, mut s.pair)
+        queue_pcm(mut w, s.pair)
+    }
+    s.writer = .Some(move w)
+    ok
+}
+
+priv fn push_pcm(mut s: Sink, sound: [f32]) {
+    head_audio(mut s)
+    s.audio.reserve(sound.len() * 4)
+    for x in sound {
+        let bits: u32 = if std.f32.is_finite(x) { std.f32.to_bits(x) } else {
+            s.repaired += 1
+            0
         }
-        s.writer = .Some(move w)
-        if !ok {
-            s.dropped += 1
-            return .Dropped
+        s.audio.push((bits & 255).to_u8())
+        s.audio.push(((bits >> 8) & 255).to_u8())
+        s.audio.push(((bits >> 16) & 255).to_u8())
+        s.audio.push((bits >> 24).to_u8())
+    }
+}
+
+/// What the limiter still holds belongs to the last picture.
+priv fn end_sound(mut s: Sink) {
+    if s.accepted == 0 { return }
+    if s.guard.take() is .Some(g) {
+        let tail = g.limiter.tail()
+        if s.writer.take() is .Some(w) {
+            if s.channels == 2 { extend_pcm(mut w, tail) } else {
+                main_pair(tail, s.channels, mut s.pair)
+                extend_pcm(mut w, s.pair)
+            }
+            s.writer = .Some(move w)
         }
+        push_pcm(mut s, tail)
+        s.guard = .Some(move g)
+    }
+}
+
+/// Queues one tick whose sound is ready. `samples` is how long the tick is.
+priv fn queue_sound(mut s: Sink, rgba: [u8], sound: [f32], samples: u64, now: u64) -> PushOutcome fails { SinkError } {
+    if !write_pcm(mut s, sound) {
+        s.dropped += 1
+        return .Dropped
     }
     // An idle sink is not a stalled one: the clock starts when there is something to move.
     if queued_bytes(s) == 0 { s.progress_ns = now }
@@ -324,18 +399,7 @@ priv fn queue_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutc
     }
     s.waiting += 1
     if again { s.repeated += 1 }
-    head_audio(mut s)
-    s.audio.reserve(master.len() * 4)
-    for x in master {
-        let bits: u32 = if std.f32.is_finite(x) { std.f32.to_bits(x) } else {
-            s.repaired += 1
-            0
-        }
-        s.audio.push((bits & 255).to_u8())
-        s.audio.push(((bits >> 8) & 255).to_u8())
-        s.audio.push(((bits >> 16) & 255).to_u8())
-        s.audio.push((bits >> 24).to_u8())
-    }
+    push_pcm(mut s, sound)
     s.accepted += 1
     s.samples += samples
     if again { .Repeated } else { .Queued }
@@ -427,6 +491,13 @@ priv fn read_movie(mut s: Sink, now: u64) -> bool
         match freemix.process.Processes.read(s.proc, .Stdout, mut buf)? {
             .Moved { bytes } => {
                 if s.failure is .Some(_) { continue }
+                if s.follow.take() is .Some(f) {
+                    let ok = low_consume(mut f, buf[0..bytes])
+                    s.follow = .Some(move f)
+                    s.progress_ns = now
+                    if !ok { end_child(mut s, .Storage)? }
+                    continue
+                }
                 let .Some(w) = s.writer.take() else { return false }
                 let ok = consume_record(mut w, buf[0..bytes])
                 s.storage_backup = w.backup
@@ -490,13 +561,15 @@ priv fn settle(mut s: Sink, exit: freemix.process.ProcExit)
     s.log = clean_log(freemix.process.Processes.stderr(s.proc)?, s.hidden.view_of())
     freemix.process.Processes.release(s.proc)?
     s.ended = true
+    // Its reports came the same way as its errors.
+    let low = s.follow is .Some(f) && f.low.is_some()
     finish_list(mut s, s.closing && exit == (.Code { code: 0 }))
     if s.failure is .None {
         if !s.closing || exit != (.Code { code: 0 }) {
             s.failure = .Some(.Exited { exit })
         } else if s.encoded != s.accepted {
             s.failure = .Some(.Incomplete)
-        }
+        } else if low { s.log = "" }
     }
     if s.writer is .Some(_) { finish_movie(mut s) } else { drop_empty(mut s.outputs) }
     drop_queue(mut s)
@@ -520,7 +593,7 @@ priv fn advance(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.
     fails { freemix.process.ProcError } {
     if s.ended { return }
     let now = std.sys.Clock.now()
-    let movie = s.writer is .Some(_)
+    let movie = s.writer is .Some(_) || (s.follow is .Some(f) && f.low.is_some())
     if movie { let _ = read_movie(mut s, now)? } else { let _ = read_progress(mut s, now)? }
     let child = freemix.process.Processes.poll_once(s.proc)?
     if movie { recorder_progress(mut s, child.stderr_bytes, now)? }
@@ -678,7 +751,10 @@ pub layer Sinks.Live(move config: SinkConfig): Sinks
             if !t.sinks[i].stopping {
                 t.sinks[i].stopping = true
                 // A sink stopped before its first frame still gives FFmpeg a well-formed input.
-                if !t.sinks[i].ended && t.sinks[i].failure is .None { head_audio(mut t.sinks[i]) }
+                if !t.sinks[i].ended && t.sinks[i].failure is .None {
+                    head_audio(mut t.sinks[i])
+                    end_sound(mut t.sinks[i])
+                }
                 t.sinks[i].deadline = now + t.sinks[i].drain_ns
             }
         }

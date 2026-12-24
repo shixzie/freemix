@@ -1,0 +1,58 @@
+namespace freemix.automation
+
+// The action `vmix`: functions of vMix by name, such as
+//
+//   vmix SetText Input=2&Value=Hello%20there;OverlayInput1 Input=2
+//
+// Parameters are as in a URL, `;` stands between functions, and they run in
+// order. Only the daemon knows what the functions do, so here just the form
+// is checked.
+
+/// As many as one request to the daemon may carry.
+pub const KEYMAP_MAX_FUNCTIONS: u64 = 8
+
+/// The functions of a `vmix` action, or none if the text has another form.
+pub fn keymap_functions(text: str) -> Option<Vec<str>> {
+    let list = std.text.split(text, ";")
+    if list.len() > KEYMAP_MAX_FUNCTIONS { return .None }
+    for one in list {
+        let words = std.text.split(one, " ")
+        if words.len() > 2 || words[0].is_empty() || words[0].len() > 64 { return .None }
+        for i in 0..words[0].len() { if !keymap_letter(words[0].byte(i)) { return .None } }
+        if words.len() == 1 { continue }
+        if words[1].is_empty() { return .None }
+        for i in 0..words[1].len() {
+            let b = words[1].byte(i)
+            if !keymap_letter(b) && b != '%' && b != '&' && b != '=' && b != '-' && b != '_' && b != '.' && b != '~' && b != ',' { return .None }
+        }
+    }
+    .Some(list)
+}
+
+priv fn keymap_letter(b: u8) -> bool { (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') }
+
+/// One function with its parameters, written so that `keymap_functions` takes it.
+pub fn keymap_function_text(name: str, parameters: [(str, str)]) -> str {
+    let out = name.clone()
+    for i in 0..parameters.len() {
+        out.push(if i == 0 { " " } else { "&" })
+        out.push("${parameters[i].0}=${keymap_percent(parameters[i].1)}")
+    }
+    out
+}
+
+priv fn keymap_percent(text: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if keymap_letter(b) || b == '-' || b == '_' || b == '.' || b == '~' || b == ',' {
+            out.push(text[i..i + 1])
+            continue
+        }
+        let high = (b / 16).to_u64()
+        let low = (b % 16).to_u64()
+        out.push("%${digits[high..high + 1]}${digits[low..low + 1]}")
+    }
+    out
+}

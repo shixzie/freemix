@@ -32,7 +32,7 @@ priv fn dispatch_phones(mut core: ServerCore, index: u64, session: u64,
         return media_refusal(mut core, index, session, id, "session_invalid", "no show", now_ms)
     }
     let .Some(answer) = PhoneHost.ask(server, caller, request) else {
-        return refuse_unsupported(mut core, index, session, .Some(id.clone()), now_ms)
+        return media_refusal(mut core, index, session, id, "unavailable", "phone calls are not set up on this daemon", now_ms)
     }
     match answer {
         .Ok(message) => {

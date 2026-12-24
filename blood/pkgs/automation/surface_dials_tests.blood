@@ -1,0 +1,108 @@
+namespace freemix.automation
+
+// Meters, timecode and the HUI's large display against the bytes of the
+// published descriptions: "Mackie Control MIDI protocol" and "MACKIE HUI MIDI
+// protocol". No unit and no DAW was connected.
+
+priv fn dl_screens(profile: SurfaceProfile, inputs: u64) -> SurfaceScreens fails { SurfacePlanError } {
+    let s = SurfaceScreens.new(pf_use(profile, inputs)?.plan()?)
+    s.connection(0, .Some(1))
+    s
+}
+
+priv fn dl_wire(messages: Vec<SurfaceMessage>, hui: bool) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for m in messages { out.push(if hui { hui_bytes(m.bytes.view_of()) } else { m.bytes.clone() }) }
+    out
+}
+
+/// Strip 1 at -5 dBFS and strip 2 clipping, at 21:43:05:17.
+priv fn dl_view() -> SurfaceView {
+    let view = pf_view(-12_300)
+    view.clock = .Some([21, 43, 5, 17])
+    view.peaks = [SurfacePeak { input: freemix.types.InputId { value: 1 }, peak_dbfs: -5.0 }, SurfacePeak { input: freemix.types.InputId { value: 2 }, peak_dbfs: 0.5 }]
+    view
+}
+
+test "surface dials: a level has the step of the published table" {
+    for (level, step) in [(-120.0f64, 0u8), (-60.1, 0), (-60.0, 1), (-45.0, 2), (-20.0, 5), (-9.0, 7), (-2.0, 11), (-0.1, 11), (0.0, 12), (6.0, 12)] {
+        assert surface_meter_step(level) == step
+    }
+}
+
+test "surface dials: a Mackie Control gets meters, timecode and its light, digit by digit" {
+    let s = dl_screens(.Mackie, 2)?
+    let view = dl_view()
+    let first = dl_wire(s.feedback(view, 0), false)
+    let want: Vec<Vec<u8>> = [
+        // 21.43.05. 17 from the left, with a dark digit before the hours and the frames.
+        [0xB0, 0x49, 0x20], [0xB0, 0x48, 0x32], [0xB0, 0x47, 0x71], [0xB0, 0x46, 0x34], [0xB0, 0x45, 0x73], [0xB0, 0x44, 0x30], [0xB0, 0x43, 0x75],
+        [0xB0, 0x42, 0x20], [0xB0, 0x41, 0x31], [0xB0, 0x40, 0x37], [0x90, 113, 127],
+        [0xF0, 0, 0, 0x66, 0x14, 0x20, 0, 1, 0xF7], [0xF0, 0, 0, 0x66, 0x14, 0x20, 7, 1, 0xF7], [0xD0, 0x09], [0xD0, 0x1C],
+    ]
+    for bytes in want { assert first.contains(bytes) }
+    // A frame later one digit changes.
+    view.clock = .Some([21, 43, 5, 18])
+    assert dl_wire(s.feedback(view, 40), false).filter({ m => m[0] == 0xB0 && m[1] >= 0x40 }) == [[0xB0u8, 0x40, 0x38].to_vec()]
+    // The meters would fall by themselves, so a level that stands is repeated; silence once.
+    view.peaks = [SurfacePeak { input: freemix.types.InputId { value: 1 }, peak_dbfs: -5.0 }]
+    assert dl_wire(s.feedback(view, 100), false).filter({ m => m[0] == 0xD0 }) == [[0xD0u8, 0x09].to_vec(), [0xD0u8, 0x10].to_vec()]
+    assert dl_wire(s.feedback(view, 150), false).filter({ m => m[0] == 0xD0 }).is_empty()
+    assert dl_wire(s.feedback(view, 200), false).filter({ m => m[0] == 0xD0 }) == [[0xD0u8, 0x09].to_vec()]
+    // Without a house clock the display goes dark.
+    view.clock = .None
+    let gone = dl_wire(s.feedback(view, 300), false)
+    assert gone.contains([0xB0u8, 0x48, 0x20].to_vec()) && gone.contains([0x90u8, 113, 0].to_vec())
+    // An extender has meters and no timecode.
+    let more = dl_screens(.MackieExtender, 2)?
+    let there = dl_wire(more.feedback(dl_view(), 0), false)
+    assert there.contains([0xD0u8, 0x1C].to_vec()) && there.contains([0xF0u8, 0, 0, 0x66, 0x15, 0x20, 0, 1, 0xF7].to_vec())
+    assert !there.any({ m => m[0] == 0xB0 && m[1] >= 0x40 })
+}
+
+test "surface dials: a HUI gets both sides of its meters, eight digits from the right and forty letters in two lines" {
+    let s = dl_screens(.Hui, 2)?
+    let view = dl_view()
+    view.levels = view.levels.map({ row => if row.target == pf_strip(2) { SurfaceLevel { target: row.target, gain_millidb: -5_300, muted: false } } else { row } })
+    let _ = s.wants_names(0)
+    s.name([.Some("Cámara Ñ 12"), .Some("字幕")], 0)
+    let first = dl_wire(s.feedback(view, 0), true)
+    // 17, 05., 43., 21. from the right.
+    let want: Vec<Vec<u8>> = [
+        hui_hex("F0 00 00 66 05 00 11 07 01 15 00 13 04 11 02 F7"), hui_hex("B0 0C 16 B0 2C 40"),
+        hui_hex("A0 00 09"), hui_hex("A0 00 19"), hui_hex("A0 01 0C"), hui_hex("A0 01 1C"),
+        // "Ca12 In 2 " above "-12  -5.3 ".
+        hui_hex("F0 00 00 66 05 00 12 00 43 61 31 32 20 49 6E 20 32 20 F7"), hui_hex("F0 00 00 66 05 00 12 04 2D 31 32 20 20 2D 35 2E 33 20 F7"),
+        hui_hex("F0 00 00 66 05 00 12 03 20 20 20 20 20 20 20 20 20 20 F7"),
+    ]
+    for bytes in want { assert first.contains(bytes) }
+    for bytes in first { assert !bytes.is_empty() }
+    // Nothing falls by itself: only a change is sent, and only its zone.
+    let same = dl_wire(s.feedback(view, 1_000), true)
+    assert !same.any({ m => m[0] == 0xA0 || (m.len() > 6 && (m[6] == 0x11 || m[6] == 0x12)) })
+    view.levels = view.levels.map({ row => if row.target == pf_strip(2) { SurfaceLevel { target: row.target, gain_millidb: 0, muted: true } } else { row } })
+    let muted = dl_wire(s.feedback(view, 2_000), true).filter({ m => m.len() > 6 && m[6] == 0x12 })
+    assert muted == [hui_hex("F0 00 00 66 05 00 12 04 2D 31 32 20 20 4D 55 54 45 20 F7")]
+    // A new connection is told everything again, and an end leaves it dark.
+    s.connection(0, .Some(2))
+    let again = dl_wire(s.feedback(view, 3_000), true)
+    assert again.any({ m => m[0] == 0xA0 }) && again.any({ m => m.len() > 6 && m[6] == 0x11 })
+    let dark = dl_wire(s.dark(), true)
+    assert dark.contains(hui_hex("A0 01 10")) && dark.contains(hui_hex("B0 0C 16 B0 2C 00")) && dark.contains(hui_hex("F0 00 00 66 05 00 12 07 20 20 20 20 20 20 20 20 20 20 F7"))
+}
+
+test "surface dials: levels fit four letters and every byte stays data" {
+    for (gain, text) in [(-12_300i32, "-12"), (-5_300, "-5.3"), (12_000, "+12"), (0, "0.0"), (-96_000, "off"), (-9_960, "-10")] {
+        assert hui_level_text(.Some(SurfaceLevel { target: .Master, gain_millidb: gain, muted: false })) == text
+    }
+    let s = dl_screens(.Hui, 8)?
+    let view = dl_view()
+    for turn in 0..60u64 {
+        let n = turn * 7_919
+        view.clock = if turn % 5 == 4 { .None } else { .Some([(n % 24).to_u8(), (n % 60).to_u8(), (n / 7 % 60).to_u8(), (n % 30).to_u8()]) }
+        for i in 0..view.levels.len() { view.levels[i].gain_millidb = ((n * (i + 3) * 31) % 120_000).to_i32() - 96_000 }
+        for bytes in dl_wire(s.feedback(view, turn * 250), true) {
+            for i in 1..bytes.len() { assert bytes[i] < 0x80 || bytes[i] == 0xB0 || (i + 1 == bytes.len() && bytes[i] == 0xF7) }
+        }
+    }
+}

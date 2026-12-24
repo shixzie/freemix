@@ -1,0 +1,23 @@
+namespace freemix.control
+
+// What the project and the keys say about a silenced strip. The daemon adds
+// what runs: recordings, headphones and listening producers.
+
+/// Every silenced strip in input order, with `solo` and `intercom` filled in.
+pub fn mixer_heard(show: freemix.engine.ShowState, project: freemix.model.Project) -> Vec<freemix.protocol.MixerHeard> {
+    let out: Vec<freemix.protocol.MixerHeard> = []
+    for row in show.inputs {
+        if out.len() == freemix.protocol.MAX_MIXER_HEARD { break }
+        let above = freemix.engine.strip_groups_above(show, row)
+        let group = above.any { g => g.muted }
+        let group_solo = above.any { g => g.soloed }
+        if !row.strip.muted && !group { continue }
+        let heard = freemix.protocol.MixerHeard { input: snapshot_wire_input(row.id), group, places: [] }
+        if (row.strip.soloed || group_solo) && !(project.audio_solo_mode is .InPlace) { heard.add("solo") }
+        for c in show.intercom {
+            if (freemix.engine.intercom_talkers(show, c.number).any { key => key.input == row.id }) { heard.add("intercom") }
+        }
+        out.push(move heard)
+    }
+    move out
+}

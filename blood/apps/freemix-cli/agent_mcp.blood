@@ -320,7 +320,7 @@ priv fn mcp_listen(id: str, params: std.json.Value) -> str fails { McpFault } {
 }
 
 /// The lists, resources and prompts are the same for every version.
-priv fn mcp_library(s: McpSession, id: str, method: str, params: std.json.Value, modern: bool) -> Option<str> fails { McpFault } {
+priv fn mcp_library(s: McpSession, id: str, method: str, params: std.json.Value, modern: bool) -> Option<str> needs { AgentTools } fails { McpFault } {
     match method {
         "resources/list" => .Some(mcp_result(id, modern, true, mcp_resources(s, params)?)),
         "resources/templates/list" => .Some(mcp_result(id, modern, true, mcp_templates(params)?)),

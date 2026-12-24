@@ -80,6 +80,7 @@ pub enum CliInvocation {
     VirtualSet { call: VirtualSetCli }
     Settings { call: SettingsCli }
     Keymap { call: KeymapCli }
+    Ceiling { call: CeilingCli }
     New { path: str, name: str }
     Status { path: str, json: bool }
     Routing { path: str, action: freemix.routing.Action, json: bool, expected: Option<u64>, key: Option<str>,

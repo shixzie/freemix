@@ -46,6 +46,7 @@ restore() {
     pkill -KILL -f "ngircd.*$SHARED" 2>/dev/null || true
     [ ! -d "$SHARED/pg" ] || runuser -u postgres -- "$PGBIN/pg_ctl" -D "$SHARED/pg" -m immediate stop >/dev/null 2>&1 || true
     [ -z "${WEB_ADDR:-}" ] || ip address del "$WEB_ADDR/32" dev lo 2>/dev/null || true
+    lan_down
     cat "$HOSTS_KEPT" >/etc/hosts
     cat "$ROOTS_KEPT" >"$ROOTS"
     pkill -KILL -f "datadir=$SHARED" 2>/dev/null || true
@@ -56,7 +57,9 @@ trap restore EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-for host in away db irc other; do echo "127.0.0.1 $host.example.test"; done >>/etc/hosts
+lan_up
+for host in away other; do echo "127.0.0.1 $host.example.test"; done >>/etc/hosts
+for host in db irc; do echo "$LAN_ADDR $host.example.test"; done >>/etc/hosts
 for host in feeds cdn; do echo "${WEB_ADDR:-127.0.0.1} $host.example.test"; done >>/etc/hosts
 cd "$SHARED"
 umask 022
@@ -81,8 +84,8 @@ chmod 600 "$SHARED/pg.pw"
     cd /tmp
     runuser -u postgres -- "$PGBIN/initdb" -D "$SHARED/pg" -U postgres -A scram-sha-256 --pwfile="$SHARED/pg.pw" --locale=C.UTF-8 >/dev/null
     # One login has to send its password as it is; the rest use SCRAM.
-    { echo "host all bare 127.0.0.1/32 password"; echo "host all all 127.0.0.1/32 scram-sha-256"; } >"$SHARED/pg/pg_hba.conf"
-    runuser -u postgres -- "$PGBIN/pg_ctl" -D "$SHARED/pg" -w -l "$SHARED/pg/log" -o "-p 5544 -c listen_addresses=127.0.0.1 -c unix_socket_directories= -c ssl=on -c ssl_cert_file=$SHARED/ca-leaf.crt -c ssl_key_file=$SHARED/pg.key" start >/dev/null
+    { echo "host all bare 127.0.0.1/32 password"; echo "host all all 127.0.0.1/32 scram-sha-256"; echo "host all all $LAN_ADDR/32 scram-sha-256"; } >"$SHARED/pg/pg_hba.conf"
+    runuser -u postgres -- "$PGBIN/pg_ctl" -D "$SHARED/pg" -w -l "$SHARED/pg/log" -o "-p 5544 -c listen_addresses=127.0.0.1,$LAN_ADDR -c unix_socket_directories= -c ssl=on -c ssl_cert_file=$SHARED/ca-leaf.crt -c ssl_key_file=$SHARED/pg.key" start >/dev/null
 ) || fail "PostgreSQL did not start"
 if [ "$MODE" = daemon ]; then
     install -m 600 -o nobody "$SHARED/ca-leaf.key" "$SHARED/sql.key"

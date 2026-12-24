@@ -692,6 +692,8 @@ pub enum EngineCommand {
     SetBusMute { bus: freemix.types.BusId, muted: bool }
     /// Aux A to G is 1 through 7. Not a project bus.
     SetAuxBus { aux: u8, change: AuxBusChange }
+    /// One of the four strip groups. See `strip_groups.blood`.
+    StripGroup { group: u8, change: StripGroupChange }
     /// A named intercom channel, or a key to one.
     Intercom { edit: IntercomEdit }
     Monitor { edit: MonitorEdit }
@@ -833,6 +835,8 @@ pub enum EngineEvent {
     ProjectBusDspChanged { bus: freemix.types.BusId }
     /// With `aux`, `bus` is an aux number, 1 through 7, not a project bus.
     BusChanged { bus: freemix.types.BusId, aux: bool = false }
+    /// Strip group 1 through 4: its values, its name or its members.
+    StripGroupChanged { group: u8 }
     MasterChanged
     /// Also when an input leaves its group because it was removed.
     MicAutomixChanged
@@ -959,6 +963,8 @@ pub struct ShowState {
     pub buses: Vec<ShowBus>
     /// Always seven, A first.
     pub aux_buses: Vec<ShowAuxBus> = default_show_aux_buses()
+    /// Always four. The members are in the strips. See `strip_groups.blood`.
+    pub strip_groups: freemix.model.AudioGroups = freemix.model.AudioGroups {}
     pub master_gain_millidb: i64
     pub master_muted: bool
     /// The racks of Master and of A to G, always eight. See `bus_rack`.
@@ -1007,6 +1013,8 @@ pub struct ShowState {
     pub house: HouseClock = HouseClock {}
     /// See `cue_next_movies`. Never saved.
     pub movies_cued: Vec<CuedMovie> = []
+    /// The airing that the list itself went on to from one that was joined late. Never saved.
+    pub after_late_take: Option<u64> = .None
     pub recording_desired: Vec<bool>
     /// Saved requests awaiting a startup policy and an explicit publisher grant.
     /// The switcher must never run an unarmed destination.

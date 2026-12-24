@@ -1,7 +1,7 @@
 namespace freemix_cli_main
 
 // Replay decks and highlight reels for agents. Every change is one typed
-// command. Exports, deletion and recording settings are not offered, and no
+// command. Starting an export is not offered, and no
 // path of the daemon's machine is in a reply.
 
 /// Rows in one page of events, lists or list entries.
@@ -29,6 +29,8 @@ priv struct AgentReplayStatus {
     feed: str
     sources: Vec<str>
     retention_seconds: u32
+    transition: str
+    auto_return_frames: Option<u32>
     live_frame: Option<str>
     mark_in: Option<str>
     mark_out: Option<str>
@@ -66,6 +68,10 @@ priv struct AgentReplayDeck {
 @derive(std.Json)
 priv struct AgentReplayDecks { decks: Vec<AgentReplayDeck> }
 
+/// As replay.captureRecorded takes it.
+@derive(std.Json)
+priv struct AgentRecordedRange { session: str, r#in: str, out: str, @std.Json(omit_empty: true) direct_delays: Vec<str> = [] }
+
 @derive(std.Json)
 priv struct AgentReplayEvent {
     event: str
@@ -75,7 +81,7 @@ priv struct AgentReplayEvent {
     angles: Vec<str>
     complete: bool
     /// Session, in and out timecode of an event that plays ISO files.
-    @std.Json(omit_empty: true) recorded: Option<freemix.protocol.RecordedRange> = .None
+    @std.Json(omit_empty: true) recorded: Option<AgentRecordedRange> = .None
     @std.Json(omit_empty: true) main_angle: Option<str> = .None
     @std.Json(omit_empty: true) tags: Vec<str> = []
     @std.Json(omit_empty: true) rating: Option<u8> = .None
@@ -551,6 +557,7 @@ priv fn agent_replay_status_data(s: freemix.protocol.ReplayStatusMessage) -> std
     }
     agent_value(AgentReplayStatus {
         feed: s.feed.token(), sources: agent_replay_inputs(s.settings.sources), retention_seconds: s.settings.retention_seconds
+        transition: if s.settings.transition.kind == .Cut { "cut" } else { "fade:${s.settings.transition.duration_frames}" }, auto_return_frames: s.settings.auto_return
         live_frame: agent_replay_text(s.live_frame), mark_in: agent_replay_text(s.mark_in), mark_out: agent_replay_text(s.mark_out)
         recorded, events: if s.library is .Some(l) { l.events } else { s.events.len() }, lists: s.lists.len(), decks: s.players.len(), storage
     })?
@@ -604,7 +611,9 @@ priv fn agent_replay_events_data(s: freemix.protocol.ReplayStatusMessage, args: 
         last = e.id
         events.push(AgentReplayEvent {
             event: "${e.id}", name: remote_clean(e.name), in_frame: "${e.in_frame}", out_frame: "${e.out_frame}"
-            angles: agent_replay_inputs(e.angles), complete: e.complete, recorded: e.recorded.clone()
+            angles: agent_replay_inputs(e.angles), complete: e.complete, recorded: if e.recorded is .Some(r) {
+                .Some(AgentRecordedRange { session: r.session.clone(), r#in: r.in_timecode.clone(), out: r.out_timecode.clone(), direct_delays: r.delays.map { d => "${d.input.value}=${d.ms}" } })
+            } else { .None }
             main_angle: agent_replay_input_text(e.main_angle), tags: e.tags.map { t => remote_clean(t) }, rating: e.rating
             colour: if e.colour is .Some(c) { .Some(c.token()) } else { .None }, keeper: e.keeper, bins: e.bins.map { b => "${b}" }
             approximate: e.loose.map { x => AgentLooseAngle { angle: "${x.angle.value}", frames: x.frames } }

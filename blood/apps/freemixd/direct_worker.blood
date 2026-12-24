@@ -18,6 +18,8 @@ pub struct DirectWatch {
     sources: Vec<IsoSource> = []
     /// These and the inputs whose publishers are recorded.
     shown: Vec<u64> = []
+    /// Where each input's movies are: the first one's path, and another directory.
+    places: Vec<(u64, str, Option<str>)> = []
 }
 
 /// Everything the worker needs. Plain data: handles and children only ever
@@ -34,6 +36,7 @@ priv fn direct_split(desk: DirectDesk) -> (DirectWatch, DirectJob) {
     for row in desk.rows {
         watch.sources.push(row.plan.source.clone())
         watch.shown.push(row.plan.source.input.value)
+        watch.places.push((row.plan.source.input.value, row.plan.path.clone(), row.plan.recording.fallback.clone()))
         job.plans.push(row.plan.clone())
     }
     (move watch, move job)

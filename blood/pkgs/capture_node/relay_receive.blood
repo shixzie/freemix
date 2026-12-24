@@ -717,7 +717,8 @@ priv fn relay_ping(mut d: RelayDesk, p: u64, now_ns: u64) fails { RelayFault } {
     d.peers[p].pinged_ns = now_ns
     d.peers[p].waiting = true
     let id = d.peers[p].ping
-    relay_say_node(mut d, p, .Ping { id })
+    let trip_us = (d.peers[p].round_trip ?? 0) / 1_000
+    relay_say_node(mut d, p, .Ping { id, trip_us })
 }
 
 priv fn relay_desk_step(mut d: RelayDesk, conn: u64, now_ns: u64) needs { RelayLink, RelayGate } fails { RelayFault } {

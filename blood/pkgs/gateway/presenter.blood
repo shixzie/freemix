@@ -2,7 +2,7 @@ namespace freemix.gateway
 
 // The presenter's page: the slide on air and the next one, the notes, a clock
 // and turning pages. `/presenter` is the page, `/presenter/state` what it
-// shows, `/presenter/picture` a small picture of one slide, and `/presenter/do`
+// shows, `/presenter/picture` a picture of one slide, and `/presenter/do`
 // turns a page. Slides and notes are for operators, as in Studio.
 
 priv const SLIDES: str = "/presenter"
@@ -80,12 +80,45 @@ priv fn slides_decks(caller: freemix.ingress.CallerContext, status: freemix.api.
     out
 }
 
-/// 204 while the slide has not been read: the page asks again.
+/// The larger picture, whole. Otherwise `small` may hold what the daemon has instead. Its parts
+/// come out of this process, so their digest is compared but not computed again: this runs
+/// between two frames of the show.
+priv fn slides_large(caller: freemix.ingress.CallerContext, input: u64, page: u32, mut small: Option<freemix.protocol.PagedPageContent>) -> Option<Vec<u8>>
+    needs { freemix.ingress.Editors } {
+    // A deck that changes while it is read is read once more.
+    for _ in 0..2 {
+        let join = freemix.protocol.PagedPictureAssembly.new()
+        for _ in 0..freemix.protocol.MAX_PAGED_PICTURE_PARTS.to_u64() {
+            let ask = slides_ask(input, page, .None)
+            ask.picture = .Some(join.next())
+            let .Some(.Ok(answer)) = freemix.ingress.Editors.page_desk(caller, ask) else { return .None }
+            let .Part(part) = answer.content else {
+                if join.next() > 0 { break }
+                small = .Some(answer.content.clone())
+                return .None
+            }
+            match (try join.add(part)) {
+                .Ok(.Some(picture)) => return .Some(picture.png.clone())
+                .Ok(.None) => {}
+                .Err(_) => break
+            }
+        }
+    }
+    .None
+}
+
+/// 204 while the slide has not been read: the page asks again. The small picture comes first,
+/// and the larger one once it is made.
 priv fn slides_picture(caller: freemix.ingress.CallerContext, input: u64, page: u64) -> http.Response needs { freemix.ingress.Editors } {
     if !slides_allowed(caller) { return tally_plain(403) }
     if input == 0 || page >= freemix.protocol.MAX_PAGED_PAGES.to_u64() { return tally_plain(400) }
-    let .Some(.Ok(answer)) = freemix.ingress.Editors.page_desk(caller, slides_ask(input, page.to_u32(), .None)) else { return tally_plain(204) }
-    let .Thumbnail { width, height, data } = answer.content else { return tally_plain(204) }
+    let content: Option<freemix.protocol.PagedPageContent> = .None
+    if slides_large(caller, input, page.to_u32(), mut content) is .Some(png) { return http.Response.bytes(200, png).with_content_type("image/png") }
+    if content.is_none() {
+        let .Some(.Ok(answer)) = freemix.ingress.Editors.page_desk(caller, slides_ask(input, page.to_u32(), .None)) else { return tally_plain(204) }
+        content = .Some(answer.content.clone())
+    }
+    let .Some(.Thumbnail { width, height, data }) = content else { return tally_plain(204) }
     let most = freemix.protocol.MAX_PAGED_THUMBNAIL_WIDTH.to_u64() * freemix.protocol.MAX_PAGED_THUMBNAIL_HEIGHT.to_u64()
     let small = image.decode(data, image.Caps { max_pixels: most }) catch { _ => return tally_plain(502) }
     if small.w != width.to_u32() || small.h != height.to_u32() { return tally_plain(502) }
@@ -247,15 +280,17 @@ async function follow(){
   }
 }
 // A picture is asked for once for each slide, and again while there is none yet
-// or after a while, because the file of a deck may change.
+// or after a while, because the file of a deck may change. A small one comes
+// first: the larger one is asked for soon, but not for ever.
 async function shoot(c,page,key){
-  if(c.dataset.key===key&&Date.now()-Number(c.dataset.at)<15000)return;
-  if(c.dataset.key!==key)c.hidden=true;
+  const n=Number(c.dataset.small);
+  if(c.dataset.key===key&&Date.now()-Number(c.dataset.at)<(n>0&&n<20?0:15000))return;
+  if(c.dataset.key!==key){c.hidden=true;c.dataset.small=0;}
   if(page>=state.count){c.dataset.key=key;c.dataset.at=Date.now();return;}
   const r=await get('/presenter/picture?input='+state.input+'&page='+page);
   if(r.status!==200)return;
   const bits=await createImageBitmap(await r.blob());
-  if(state&&key===want(page)){c.width=bits.width;c.height=bits.height;c.getContext('2d').drawImage(bits,0,0);c.hidden=false;c.dataset.key=key;c.dataset.at=Date.now();}
+  if(state&&key===want(page)){c.width=bits.width;c.height=bits.height;c.getContext('2d').drawImage(bits,0,0);c.hidden=false;c.dataset.key=key;c.dataset.at=Date.now();c.dataset.small=bits.width>128?0:Number(c.dataset.small)+1;}
   bits.close();
 }
 const want=page=>state.input+':'+page+':'+state.count;
@@ -313,7 +348,7 @@ follow();watch();
 
 // ------------------------------ explanations ------------------------------
 
-priv fn guide_slides_texts(mut o: Vec<WebGuide>) {
+priv fn guide_slides_texts(mut o: Vec<freemix.catalog.PageGuide>) {
     web_guide(mut o, "page./presenter", "Opens the presenter's page: slides, notes and a clock.", "Abre la página del presentador: diapositivas, notas y un reloj.")
     web_guide(mut o, "presenter.deck", "The slideshow or presentation to follow and turn.", "La presentación que se sigue y se pasa.")
     web_guide(mut o, "presenter.page", "The slide to go to, counted from 1.", "La diapositiva a la que ir, contando desde 1.")

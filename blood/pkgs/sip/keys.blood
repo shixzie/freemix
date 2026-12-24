@@ -1,0 +1,56 @@
+/// Keys for sound that travel in SDP (SDES, RFC 4568), with the one suite that every telephone has. Whoever reads
+/// the signalling has the keys, so a call only counts as encrypted when that is encrypted too.
+namespace freemix.sip
+
+pub const SIP_SUITE: str = "AES_CM_128_HMAC_SHA1_80"
+priv const KEY_BYTES: u64 = 30
+
+/// Key and salt of one direction. Without `Show`, so that it cannot get into a message or a log.
+pub struct SipKeys { priv raw: Vec<u8> }
+
+/// What an `a=crypto:` line offers.
+pub struct SipCrypto {
+    pub tag: str
+    pub keys: SipKeys
+}
+
+pub fn SipKeys.same(a: SipKeys, b: SipKeys) -> bool { std.crypto.ct_eq(a.raw.view_of(), b.raw.view_of()) }
+
+/// `random` is at least 30 bytes.
+pub fn SipKeys.new(random: [u8]) -> SipKeys requires random.len >= 30 { SipKeys { raw: random[..KEY_BYTES].to_vec() } }
+
+pub fn SipKeys.line(k: SipKeys, tag: str) -> str { "a=crypto:${tag} ${SIP_SUITE} inline:${std.enc.base64_str(k.raw.view_of(), .Standard)}\r\n" }
+
+priv fn keys_context(k: SipKeys) -> Option<freemix.network.SrtpContext> {
+    (try freemix.network.SrtpContext.new(.Aes128CmSha1_80, k.raw[..16], k.raw[16..KEY_BYTES])).ok()
+}
+
+/// `.None` for another suite, several keys, a master key index, or parameters that would leave something in clear.
+pub fn SipCrypto.parse(line: str) -> Option<SipCrypto> {
+    let line = std.text.trim(line)
+    if !line.starts_with("a=crypto:") || line.len() > 512 { return .None }
+    let words: Vec<str> = []
+    for w in line[9..].clone().split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    if words.len() < 3 || words[1] != SIP_SUITE || !words[2].starts_with("inline:") { return .None }
+    let number = std.num.parse_u64(words[0]) catch { _ => return .None }
+    if number > 999_999_999 || words[0].len() > 9 { return .None }
+    // The size of their replay window is their own business.
+    for i in 3..words.len() { if !words[i].starts_with("WSH=") { return .None } }
+    let parts = words[2][7..].clone().split("|")
+    if parts.len() > 2 || words[2].contains(";") { return .None }
+    // The lifetime: `2^20` or a number. A master key index has a colon.
+    if parts.len() == 2 {
+        if parts[1].is_empty() { return .None }
+        for b in std.bytes.of_str(parts[1]) { if !((b >= '0' && b <= '9') || b == '^') { return .None } }
+    }
+    let text: [u8] = parts[0]
+    let raw = std.enc.base64_decode_vec(text, .Standard) catch { _ => return .None }
+    if raw.len() != KEY_BYTES { return .None }
+    .Some(SipCrypto { tag: words[0].clone(), keys: SipKeys { raw } })
+}
+
+/// Both directions of one call.
+priv struct SipGuard {
+    out: freemix.network.SrtpContext
+    back: freemix.network.SrtpContext
+}

@@ -55,14 +55,23 @@ pub struct RelayHost {
 }
 
 /// Sound for the speaker of one node.
-priv struct RelayReturnFeed { grant: RelayReturn, status: RelayReturnStatus }
+priv struct RelayReturnFeed {
+    grant: RelayReturn
+    status: RelayReturnStatus
+    /// Of the tick that was mixed last, until it is sent.
+    mixed: Vec<f32> = []
+}
 
 /// Holds no node.
-@derive(Copy, Eq, Show, std.Json)
+@derive(Eq, Show, std.Json)
 pub struct RelayReturnStatus {
     pub output: u64
     /// The node is here and has a speaker.
     pub hears: bool = false
+    /// The node asked to hear its own sources too.
+    @std.Json(omit_empty: true) pub hears_self: Option<bool> = .None
+    /// missing or capacity: why the output is silent there.
+    @std.Json(omit_empty: true) pub fault: Option<str> = .None
     pub blocks: u64 = 0
     /// Left out because the link was slow.
     pub dropped: u64 = 0
@@ -141,7 +150,7 @@ priv fn prepare_relay(launch: Option<RelayLaunch>, project: freemix.model.Projec
     let _ = desk.open() catch { _ => fail MediaError { message: "could not open the capture relay listener" } }
     for bind in binds { put_picture(mut frames, bind.id.value, camera_pixel(project.settings.video, 0x000000FF)) }
     let returns: Vec<RelayReturnFeed> = []
-    for r in l.returns { returns.push(RelayReturnFeed { grant: r.clone(), status: RelayReturnStatus { output: r.output } }) }
+    for r in l.returns { returns.push(RelayReturnFeed { grant: r.clone(), status: RelayReturnStatus { output: r.output, hears_self: if r.hear_self { .Some(true) } else { .None } } }) }
     .Some(RelayHost { desk: move desk, binds: move binds, returns: move returns })
 }
 
@@ -572,15 +581,49 @@ priv fn relay_frame(mut host: Option<RelayHost>, show: freemix.engine.ShowState,
 
 // ---------------------------------------------------------------- return sound
 
-/// After a tick that was mixed: each node gets the output that it was given.
-priv fn feed_relay_returns(mut host: Option<RelayHost>, mixer: freemix.live_audio.LiveAudio, now_ns: u64) needs { freemix.capture_node.RelayLink, freemix.capture_node.RelayGate } {
+/// Keys of the nodes' lines. Guests count up from 2.
+priv const RELAY_LINES: u64 = 8_796_093_022_208
+
+/// Before a tick: the line of each node that listens now. All inputs that the
+/// node sends are its own.
+priv fn relay_plans(host: Option<RelayHost>, show: freemix.engine.ShowState) -> Vec<freemix.live_audio.ReturnPlan> {
+    let plans: Vec<freemix.live_audio.ReturnPlan> = []
+    let .Some(h) = host else { return plans }
+    for i in 0..h.returns.len() {
+        if !h.returns[i].status.hears { continue }
+        let sent: Vec<freemix.types.InputId> = []
+        for bind in h.binds { if bind.choice.node_id == h.returns[i].grant.node_id && relay_row(bind, show).is_some() { sent.push(bind.id) } }
+        // A node cannot send more than that. Rather silence than its own sound.
+        let .Some(own) = freemix.live_audio.own_sources(sent) else { continue }
+        plans.push(freemix.live_audio.ReturnPlan {
+            key: RELAY_LINES + i, own, hear_self: h.returns[i].grant.hear_self,
+            source: .Output { output: freemix.types.OutputId { value: h.returns[i].grant.output } },
+        })
+    }
+    plans
+}
+
+/// After a tick that was mixed.
+priv fn keep_relay_returns(mut host: Option<RelayHost>, lines: freemix.live_audio.Returns) {
+    let .Some(h) = host.take() else { return }
+    for i in 0..h.returns.len() {
+        if lines.block(RELAY_LINES + i, 0) is .Some(block) { h.returns[i].mixed = block.to_vec() }
+        h.returns[i].status.fault = if lines.report(RELAY_LINES + i) is .Some(report) && report.fault is .Some(why) {
+            .Some(match why { .Missing => "missing", .Capacity => "capacity" })
+        } else { .None }
+    }
+    host = .Some(move h)
+}
+
+/// After every tick, also one that failed: each node gets its line, once.
+priv fn feed_relay_returns(mut host: Option<RelayHost>, now_ns: u64) needs { freemix.capture_node.RelayLink, freemix.capture_node.RelayGate } {
     let .Some(h) = host.take() else { return }
     let any = false
     for r in mut h.returns {
         r.status.hears = h.desk.has_speaker(r.grant.node_id)
-        if !r.status.hears { continue }
-        let .Some(sound) = mixer.output(freemix.types.OutputId { value: r.grant.output }) else { continue }
-        if h.desk.speak(r.grant.node_id, sound.to_vec(), now_ns) is .Queued { displaced } {
+        let sound = std.mem.replace(mut r.mixed, [])
+        if !r.status.hears || sound.is_empty() { continue }
+        if h.desk.speak(r.grant.node_id, sound, now_ns) is .Queued { displaced } {
             r.status.blocks += 1
             r.status.dropped += displaced
             any = true
@@ -616,7 +659,7 @@ priv fn describe_relay(host: Option<RelayHost>) -> Option<RelayStatus> {
     let status = RelayStatus { nodes: nodes.len(), sealed: sealed.len(), refused: h.desk.refusals() }
     if h.desk.last_fault() is .Some(fault) { status.fault = .Some(relay_fault_token(fault)) }
     for bind in h.binds { if h.desk.report(bind.id.value) is .Some(r) { status.inputs.push(r) } }
-    status.returns = h.returns.map { r => r.status }
+    status.returns = h.returns.map { r => r.status.clone() }
     .Some(move status)
 }
 

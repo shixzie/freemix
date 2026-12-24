@@ -32,9 +32,47 @@ priv fn mixer_name(es: bool, seat: MixerSeat) -> str {
             let letter = mixer_aux_letter(aux)
             "${tr(es, "Aux ${letter}", "Aux ${letter}")} · ${esc(seat.name)}"
         },
+        .Group(group) => {
+            let place = tr(es, "Group ${group}", "Grupo ${group}")
+            if seat.name == "Group ${group}" { place } else { "${place} · ${esc(seat.name)}" }
+        },
         .Master => tr(es, "Master", "Máster"),
         .Desk => tr(es, "All inputs", "Todas las entradas"),
     }
+}
+
+priv fn mixer_place(es: bool, place: str) -> str {
+    match place {
+        "solo" => tr(es, "solo", "solo"),
+        "headphones" => tr(es, "headphones", "auriculares"),
+        "iso" => tr(es, "ISO recording", "grabación ISO"),
+        "track" => tr(es, "its own recorded track", "su propia pista grabada"),
+        "intercom" => tr(es, "intercom", "intercomunicador"),
+        "producer" => tr(es, "the producer", "el productor"),
+        "alias" => tr(es, "another input with this source", "otra entrada con esta fuente"),
+        _ => "",
+    }
+}
+
+priv fn mixer_held(es: bool) -> str { tr(es, "Group muted", "Grupo silenciado") }
+priv fn mixer_still(es: bool) -> str { tr(es, "Still heard in:", "Aún se oye en:") }
+
+/// Beside the mute: that a group holds it, and where the sound still goes.
+priv fn mixer_heard_note(es: bool, seat: MixerSeat) -> str {
+    let .Some(row) = seat.heard else { return "" }
+    let out = ""
+    if row.group { out.push(" <span class='hot'>${mixer_held(es)}</span>") }
+    let places: Vec<str> = []
+    for place in row.places { places.push(mixer_place(es, place)) }
+    if !places.is_empty() { out.push(" <span class='badge'>${mixer_still(es)} ${std.text.join(places, ", ")}</span>") }
+    out
+}
+
+/// The same words for a page whose script writes the note.
+priv fn mixer_heard_terms(es: bool) -> str {
+    let out = "<div id='heard-terms' hidden><i data-word='group'>${mixer_held(es)}</i><i data-word='still'>${mixer_still(es)}</i>"
+    for place in freemix.protocol.MIXER_PLACES { out.push("<i data-word='${place}'>${mixer_place(es, place)}</i>") }
+    "${out}</div>"
 }
 
 /// A button that ignores what is typed in the level field.
@@ -48,7 +86,7 @@ priv fn mixer_start(ctx: Context, page: MixerPage, once: str) -> str {
 }
 
 priv fn mixer_seat(ctx: Context, state: freemix.api.ApiStatusView, seat: MixerSeat, start: str, draft: Option<MixerDraft>,
-    peak: Option<f64>) -> str {
+    peak: Option<f64>, tail: str = "") -> str {
     let es = ctx.es
     let key = mixer_key(seat.target)
     let name = mixer_name(es, seat)
@@ -59,9 +97,17 @@ priv fn mixer_seat(ctx: Context, state: freemix.api.ApiStatusView, seat: MixerSe
     if !seat.label.is_empty() && seat.label != seat.name { out.push("${named(seat.label)} · ") }
     out.push("<span class='value'>${tr(es, mixer_db(false, seat.gain), mixer_db(true, seat.gain))} dB</span>")
     if seat.muted { out.push(" <span class='hot'>${tr(es, "Muted", "Silenciado")}</span>") }
+    out.push(mixer_heard_note(es, seat))
     if seat.soloed { out.push(" <span class='hot'>${tr(es, "Solo", "Solo")}</span>") }
     if strip && seat.follow { out.push(" <span class='badge'>${tr(es, "Follows video", "Sigue al vídeo")}</span>") }
-    if seat.group is .Some(group) { out.push(" <span class='badge'>${tr(es, "Group", "Grupo")} ${group}</span>") }
+    if seat.group is .Some(group) {
+        let name = if seat.over.is_empty() || seat.over == "Group ${group}" { "" } else { " · ${named(seat.over)}" }
+        out.push(" <span class='badge'>${tr(es, "Group", "Grupo")} ${group}${name}</span>")
+    }
+    if seat.target is .Group(_) {
+        let inputs = seat.strips.map { id => "#${id}" }
+        out.push(" · ${if inputs.is_empty() { tr(es, "No inputs yet", "Aún sin entradas") } else { std.text.join(inputs, ", ") }}")
+    }
     if seat.target is .Strip(id) && on_air(state, id) { out.push(" <span class='hot'>${tr(es, "On air", "Al aire")}</span>") }
     out.push("</p>")
     if peak is .Some(level) { out.push(level_row(es, tr(es, "Level", "Nivel"), level, false)) }
@@ -85,15 +131,61 @@ priv fn mixer_seat(ctx: Context, state: freemix.api.ApiStatusView, seat: MixerSe
     out.push(if mixer_step(seat.gain, true) is .Some(_) { mixer_button("mixer-up", "+1 dB", name) } else { off_button("op.mixer-up", "+1 dB", "fader", "+1 dB: ${name}") })
     out.push(if seat.muted { mixer_button("mixer-unmute", tr(es, "Unmute", "Activar sonido"), name) }
         else { mixer_button("mixer-mute", tr(es, "Mute", "Silenciar"), name) })
-    if strip {
+    if strip || seat.target is .Group(_) {
         let confirm = if typed is .Some(d) { d.confirm } else { false }
         out.push(if seat.soloed { mixer_button("mixer-unsolo", tr(es, "Solo off", "Quitar solo"), name) }
             else if confirm { mixer_button("mixer-solo-now", tr(es, "Confirm solo", "Confirmar solo"), name) }
             else { mixer_button("mixer-solo", tr(es, "Solo", "Solo"), name) })
+    }
+    if strip {
         out.push(if seat.follow { mixer_button("mixer-unfollow", tr(es, "Stop following video", "Dejar de seguir al vídeo"), name) }
             else { mixer_button("mixer-follow", tr(es, "Follow video", "Seguir al vídeo"), name) })
     }
-    out.push("</form></section>")
+    out.push("</form>${tail}</section>")
+    out
+}
+
+priv fn mixer_group_name(es: bool, value: str) -> str {
+    "<label>${tr(es, "Group name", "Nombre del grupo")} <input name='group-name' value='${esc(value)}' maxlength='64' required></label>"
+}
+
+/// Under a strip: leave its group, or pick one to join.
+priv fn mixer_member(es: bool, seat: MixerSeat, groups: Vec<MixerSeat>, start: str) -> str {
+    let name = mixer_name(es, seat)
+    let out = "${start}${hidden("target", mixer_key(seat.target))}${hidden("seen", "0")}"
+    if seat.group is .Some(group) {
+        return "${out}${hidden("group", "${group}")}${mixer_button("mixer-group-leave", tr(es, "Leave group", "Salir del grupo"), name)}</form>"
+    }
+    if groups.all({ g => g.free }) { return "" }
+    out.push("<label>${tr(es, "Group", "Grupo")} <select name='group'>")
+    for g in groups { if g.target is .Group(id) && !g.free { out.push("<option value='${id}'>${mixer_name(es, g)}</option>") } }
+    "${out}</select></label>${mixer_button("mixer-group-join", tr(es, "Join group", "Unir al grupo"), name)}</form>"
+}
+
+/// The strip groups, and with `edit` the forms that make, name and delete them.
+priv fn mixer_groups_part(ctx: Context, state: freemix.api.ApiStatusView, page: MixerPage, start: str, draft: Option<MixerDraft>, edit: bool) -> str {
+    let es = ctx.es
+    let out = "<h2>${tr(es, "Strip groups", "Grupos de canales")}</h2>"
+    out.push("<p>${tr(es, "A group's fader is added to those of its inputs, which keep their own levels. An input is in one group at most.", "El fader de un grupo se suma a los de sus entradas, que conservan su propio nivel. Una entrada está como máximo en un grupo.")}</p>")
+    let spare: Option<u8> = .None
+    out.push("<div class='grid'>")
+    for seat in page.groups {
+        let .Group(id) = seat.target else { continue }
+        if seat.free {
+            if spare.is_none() { spare = .Some(id) }
+            continue
+        }
+        let tail = ""
+        if edit {
+            let name = mixer_name(es, seat)
+            tail = "${start}${hidden("target", mixer_key(seat.target))}${hidden("seen", "0")}${hidden("was", seat.name)}${mixer_group_name(es, seat.name)}<button name='op' value='mixer-group-name' aria-label='${tr(es, "Rename group", "Cambiar nombre del grupo")}: ${name}'>${tr(es, "Rename group", "Cambiar nombre del grupo")}</button>${mixer_button("mixer-group-delete", tr(es, "Delete group", "Eliminar grupo"), name)}</form>"
+        }
+        out.push(mixer_seat(ctx, state, seat, start, draft, .None, tail))
+    }
+    out.push("</div>")
+    if edit && spare is .Some(id) {
+        out.push("<section class='row' id='new-group'>${start}${hidden("target", "desk")}${hidden("seen", "0")}${hidden("group", "${id}")}${mixer_group_name(es, "")}<button name='op' value='mixer-group-create'>${tr(es, "Create group", "Crear grupo")}</button></form></section>")
+    }
     out
 }
 
@@ -143,6 +235,8 @@ priv fn mixer_desk(base: Context, state: freemix.api.ApiStatusView, page: MixerP
     let buses = ctx.path == "/mixer/buses"
     let .Some(once) = nonce() else { return problem(503, es, ctx.path) }
     let start = mixer_start(ctx, page, once)
+    // A page that reloads itself would drop a half-typed name.
+    let edit = page.edit && !ctx.live
     let out: str = ""
     if !note.is_empty() {
         out.push("<p class='note' role='alert'>${note}")
@@ -165,6 +259,7 @@ priv fn mixer_desk(base: Context, state: freemix.api.ApiStatusView, page: MixerP
     out.push("<h2>${heading} · ${page.total}</h2>")
     if !buses {
         out.push("<section class='row' id='desk'>")
+        // A solo of a group is cleared with the others.
         if page.soloed > 0 {
             out.push("<span class='hot'>Solo: ${page.soloed}</span>${start}${hidden("target", "desk")}${hidden("seen", "0")}")
             out.push("<button name='op' value='mixer-clear-solo'>${tr(es, "Clear all solos", "Quitar todos los solos")}</button></form>")
@@ -180,9 +275,11 @@ priv fn mixer_desk(base: Context, state: freemix.api.ApiStatusView, page: MixerP
         if seat.target is .Strip(id) && levels is .Some(sound) {
             for row in sound.inputs { if row.input == id { peak = .Some(row.peak_dbfs) } }
         }
-        out.push(mixer_seat(ctx, state, seat, start, draft, peak))
+        let tail = if edit && !buses { mixer_member(es, seat, page.groups, start) } else { "" }
+        out.push(mixer_seat(ctx, state, seat, start, draft, peak, tail))
     }
     out.push("</div>${mixer_pages(ctx, page)}")
+    if !buses && !page.groups.is_empty() { out.push(mixer_groups_part(ctx, state, page, start, draft, edit)) }
     if !page.auxiliary.is_empty() {
         out.push("<h2>${tr(es, "Auxiliary buses", "Buses auxiliares")}</h2><div class='grid'>")
         for seat in page.auxiliary { out.push(mixer_seat(ctx, state, seat, start, draft, .None)) }

@@ -224,7 +224,7 @@ priv fn agent_surface_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("surfaces.learn", "Listen to one device while the operator moves a control; read the result with surfaces.list. That device moves nothing until surfaces.learn with stop, or 30 seconds without a question.",
         .Operator, "media", true, [midi.clone(), agent_param("stop", .Flag, "True ends learning.", true)]))
     out.push(agent_spec("surfaces.bind", "Bind a control, or change what it does. Not in the project and not undoable.", .Operator, "media", true, [version.clone(), device.clone(), kind.clone(), control.clone(),
-        agent_param("target", .Text { bytes: freemix.protocol.MAX_SURFACE_DESK_TEXT }, "Fader and encoder: strip.INPUT, bus.BUS, aux.1 to aux.7 or master. Button: mute.master, shortcut.ID or replay.play-pause. Lamp: on-air.INPUT, mute.strip.INPUT or recording. Wheel: jog or shuttle. Pad: input.INPUT."),
+        agent_param("target", .Text { bytes: freemix.protocol.MAX_SURFACE_DESK_TEXT }, "Fader and encoder: strip.INPUT, bus.BUS, aux.1 to aux.7, group.1 to group.4 or master. Button: mute.master, mute.group.1, shortcut.ID or replay.play-pause. Lamp: on-air.INPUT, mute.strip.INPUT or recording. Wheel: jog or shuttle. Pad: input.INPUT."),
         agent_param("touch", .Text { bytes: 32 }, "Touch sensor of a fader.", true), agent_param("motor", .Flag, "The fader has a motor.", true),
         agent_param("style", .Choice(["twos-complement", "offset", "sign-bit", "absolute"]), "How an encoder or wheel counts, as learned.", true)]))
     out.push(agent_spec("surfaces.unbind", "Remove one binding.", .Operator, "media", true, [version.clone(), device.clone(), kind, control]))

@@ -305,6 +305,14 @@ pub fn rgba8_to_nv12(rgba: [u8], width: u32, height: u32, meta: freemix.types.Co
 
 /// Converts NV12 bytes to opaque tightly packed RGBA8.
 pub fn nv12_to_rgba8(nv12: [u8], width: u32, height: u32, meta: freemix.types.ColorMetadata) -> Vec<u8> fails { VideoError } {
+    if width % 2 == 0 {
+        return camera_to_rgba(nv12, .Nv12, width.to_u64(), height.to_u64(), width.to_u64(), color_matrix_of(meta), color_range_of(meta))?
+    }
+    nv12_to_rgba8_scalar(nv12, width, height, meta)?
+}
+
+/// The reference, and the path for an odd width, whose chroma rows are longer than its luma rows.
+pub fn nv12_to_rgba8_scalar(nv12: [u8], width: u32, height: u32, meta: freemix.types.ColorMetadata) -> Vec<u8> fails { VideoError } {
     if width == 0 { fail VideoError.ZeroWidth }
     if height == 0 { fail VideoError.ZeroHeight }
     let (cw, ch) = chroma_size(width, height)

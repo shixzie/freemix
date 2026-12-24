@@ -1,0 +1,48 @@
+namespace freemix.automation
+
+test "keymap: vmix template: an action holds functions of vMix, and nothing that is not one" {
+    for text in ["vmix Cut", "vmix SetText Input=2&Value=Hello%20there", "vmix Cut;OverlayInput1 Input=-1;Fade Duration=500&Mix=1"] {
+        let .Some(action) = keymap_action(text) else { assert false; return }
+        assert keymap_action_text(action) == text && !keymap_needs_levels(action)
+    }
+    for bad in ["vmix", "vmix ", "vmix ;", "vmix Cut;", "vmix Cut ", "vmix Set Text Value=1", "vmix Cut Value=a b", "vmix Cut Value=é", "vmix Cut Value=\"", "vmix C-ut",
+        "vmix A;A;A;A;A;A;A;A;A"] { assert keymap_action(bad).is_none() }
+    let long = "vmix SetText Value="
+    while long.len() <= KEYMAP_MAX_ACTION_BYTES { long.push("a") }
+    assert keymap_action(long).is_none()
+    let .Some(two) = keymap_action("vmix Cut;Fade") else { assert false; return }
+    let .Ok(order) = keymap_order(two, KeymapShow {}) else { assert false; return }
+    assert order == .Vmix(2) && keymap_order_text(order, KeymapShow {}) == "Run 2 vMix functions"
+}
+
+test "keymap: vmix template: any value comes through its spelling whole" (seed: u64, mut t: std.Tape) {
+    let parts = ["a", "Z", "9", " ", "&", "=", ";", "%", "+", "ñ", "日", "\"", "\n", "-", ","]
+    for _ in 0..8 {
+        let value = ""
+        for _ in 0..t.uint_span(0, 12) { value.push(parts[t.uint_span(0, 14)]) }
+        let text = keymap_function_text("SetText", [("Input", "2"), ("Value", value.clone())])
+        assert keymap_functions(text) == .Some([text.clone()].to_vec())
+        let coded = std.bytes.Bytes.new()
+        let raw = text["SetText Input=2&Value=".len()..].clone()
+        let i: u64 = 0
+        while i < raw.len() {
+            if raw.byte(i) != '%' { coded.push_byte(raw.byte(i)); i += 1; continue }
+            let hex: u64 = 0
+            for k in 1..=2u64 { let b = raw.byte(i + k); hex = hex * 16 + (if b >= 'A' { b - 'A' + 10 } else { b - '0' }).to_u64() }
+            coded.push_byte(hex.to_u8())
+            i += 3
+        }
+        assert coded.to_str()? == value
+    }
+}
+
+test "keymap: vmix template: a full file of the longest actions is read back" {
+    let long = "vmix SetText Value="
+    while long.len() < KEYMAP_MAX_ACTION_BYTES { long.push("a") }
+    let map = Keymap {}
+    for i in 0..KEYMAP_MAX_BINDINGS {
+        let .Ok(b) = keymap_binding("A ${i / 100 % 10} ${i / 10 % 10} ${i % 10}", long, "transitions", "", "\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\") else { assert false; return }
+        map.bindings.push(b)
+    }
+    assert Keymap.read(map.text())? == map
+}

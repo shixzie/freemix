@@ -137,30 +137,44 @@ priv const PAGE_SCRIPT: str = r##"
 })();
 "##
 
-priv const PAGE_STYLE: str = "*{box-sizing:border-box}html{color-scheme:dark;font:100%/1.5 system-ui,sans-serif;background:#0b1019;color:#f2f6ff}body{margin:0;min-height:100vh;display:grid;place-content:center;justify-items:center;gap:1rem;padding:1rem}video{width:100%;max-height:85vh;background:#000}[hidden]{display:none}form{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center}input,button{font:inherit;min-height:2.8rem;padding:.5rem .8rem;border-radius:.5rem;border:1px solid #39465d}button{background:#85dfff;color:#0b1019;border:0;font-weight:600}"
+priv const PAGE_STYLE: str = "*{box-sizing:border-box}html{color-scheme:dark;font:100%/1.5 system-ui,sans-serif;background:#0b1019;color:#f2f6ff}body{margin:0;min-height:100vh;display:grid;place-content:center;justify-items:center;gap:1rem;padding:1rem}video{width:100%;max-height:85vh;background:#000}[hidden]{display:none!important}form{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center}a{color:#9fddff}:focus-visible{outline:3px solid #ffdf7e;outline-offset:2px}input,button{font:inherit;min-height:2.8rem;padding:.5rem .8rem;border-radius:.5rem;border:1px solid #39465d}button{background:#85dfff;color:#0b1019;border:0;font-weight:600}"
 
-/// The texts of this page in one loaded language.
+/// This page in one loaded language.
 @derive(Eq, Show)
-pub struct ViewerLanguage {
-    pub tag: str
-    /// English, Spanish and the text to show.
-    pub texts: Vec<(str, str, str)>
+pub struct ViewerLanguage { pub tag: str, pub page: str }
+
+priv fn viewer_tr(english: str, spanish: str) -> str { freemix.catalog.catalog_mark(english, spanish) }
+
+priv fn viewer_row(mut out: Vec<freemix.catalog.PageGuide>, key: str, en: str, es: str) {
+    out.push(freemix.catalog.PageGuide { key: key.clone(), en: en.clone(), es: es.clone() })
 }
 
-priv fn viewer_words() -> [(str, str); 3] { [("Live", "En directo"), ("Watch", "Ver"), ("Turn on JavaScript to watch.", "Activa JavaScript para ver.")] }
+priv fn viewer_guides() -> Vec<freemix.catalog.PageGuide> {
+    let o = freemix.catalog.page_guides()
+    viewer_row(mut o, "field.pin", "The digits that the studio gave you.", "Los dígitos que te dio el estudio.")
+    viewer_row(mut o, "id.watch", "Checks the PIN and starts the picture.", "Comprueba el PIN e inicia la imagen.")
+    o
+}
 
-/// What the page needs of the files with languages.
+/// The page's own style and that of the help.
+priv fn page_style() -> str { "${PAGE_STYLE}${freemix.catalog.page_guide_style()}" }
+
+/// The page in both built-in languages, for a stream without a PIN.
+priv fn viewer_marked() -> str {
+    let body = "<video id='v' controls autoplay muted playsinline hidden></video><form id='f' hidden><label for='pin'>PIN</label><input id='pin' name='pin' inputmode='numeric' pattern='[0-9]*' maxlength='12' autocomplete='off'><button id='watch'>${viewer_tr("Watch", "Ver")}</button></form><p id='m' role='status'></p><noscript>${viewer_tr("Turn on JavaScript to watch.", "Activa JavaScript para ver.")}</noscript><p>${freemix.catalog.page_help_link()}</p><script>"
+    body.push(PAGE_SCRIPT)
+    body.push("</script>")
+    "<!doctype html><html lang='${viewer_tr("en", "es")}' dir='${viewer_tr("ltr", "ltr")}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>${viewer_tr("Live", "En directo")}</title><style>${page_style()}</style></head><body data-pin='0'>${freemix.catalog.page_guided(body, viewer_guides())}</body></html>"
+}
+
+/// The page in each of the languages of these files.
 pub fn viewer_languages(files: [freemix.catalog.Catalog]) -> Vec<ViewerLanguage> {
-    let pairs: Vec<(str, str)> = viewer_words().to_vec()
-    for row in freemix.catalog.catalog_script_texts(PAGE_SCRIPT) { pairs.push(row.clone()) }
     let out: Vec<ViewerLanguage> = []
-    for file in files {
-        let texts: Vec<(str, str, str)> = []
-        for row in pairs {
-            // Braces in the script are filled in there; here they are only characters.
-            texts.push((row.0.clone(), row.1.clone(), freemix.catalog.catalog_said(files, file.tag, "web", row.0, row.1)))
+    provide { freemix.catalog.Catalogs.Loaded(files.to_vec()) } {
+        for file in files {
+            let page = freemix.catalog.catalog_page_scripts(freemix.catalog.catalog_page(viewer_marked(), file.tag, "web"), file.tag, "web")
+            out.push(ViewerLanguage { tag: file.tag.clone(), page })
         }
-        out.push(ViewerLanguage { tag: file.tag.clone(), texts })
     }
     out
 }
@@ -180,29 +194,16 @@ priv fn viewer_tag(path: str, accept: str, languages: [ViewerLanguage]) -> str {
 }
 
 priv fn viewer_page(pin: bool, tag: str = "en", languages: [ViewerLanguage] = []) -> str {
-    let language = freemix.catalog.catalog_language(tag)
-    let texts: Vec<(str, str, str)> = []
-    for l in languages { if l.tag == tag { texts = l.texts.clone() } }
-    let said = [""].to_vec()
-    said.clear()
-    for row in viewer_words() {
-        let text = if language == "es" { row.1.clone() } else { row.0.clone() }
-        for own in texts { if own.0 == row.0 { text = own.2.clone() } }
-        said.push(freemix.catalog.catalog_html_escape(text))
-    }
-    let shown = if texts.is_empty() { language.clone() } else { tag.clone() }
-    let flag = if pin { "1" } else { "0" }
-    let s = "<!doctype html><html lang=\"${shown}\" dir=\"${if freemix.catalog.catalog_rtl(shown) { "rtl" } else { "ltr" }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>${said[0]}</title><style>"
-    s.push(PAGE_STYLE)
-    s.push("</style></head><body data-pin=\"${flag}\"><video id=\"v\" controls autoplay muted playsinline hidden></video><form id=\"f\" hidden><label for=\"pin\">PIN</label><input id=\"pin\" name=\"pin\" inputmode=\"numeric\" pattern=\"[0-9]*\" maxlength=\"12\" autocomplete=\"off\"><button>${said[1]}</button></form><p id=\"m\" role=\"status\"></p><noscript>${said[2]}</noscript><script>")
-    s.push(PAGE_SCRIPT)
-    s.push("</script></body></html>")
-    if texts.is_empty() { s } else { freemix.catalog.catalog_script_table(s, texts.view_of()) }
+    let page = ""
+    for l in languages { if l.tag == tag { page = l.page.clone() } }
+    if page.is_empty() { page = freemix.catalog.catalog_unmark(viewer_marked(), freemix.catalog.catalog_language(tag) == "es") }
+    if pin { page.replace("<body data-pin='0'>", "<body data-pin='1'>") } else { page }
 }
 
-/// Allows exactly the page's own script and style, by hash.
+/// Allows exactly the page's own scripts and style, by hash.
 priv fn page_headers() -> str {
     let js = std.enc.base64_str(std.crypto.sha256(PAGE_SCRIPT), .Standard)
-    let css = std.enc.base64_str(std.crypto.sha256(PAGE_STYLE), .Standard)
-    "Content-Security-Policy: default-src 'none'; script-src 'sha256-${js}'; style-src 'sha256-${css}'; media-src 'self' blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\n"
+    let help = std.enc.base64_str(std.crypto.sha256(freemix.catalog.PAGE_GUIDE_SCRIPT), .Standard)
+    let css = std.enc.base64_str(std.crypto.sha256(page_style()), .Standard)
+    "Content-Security-Policy: default-src 'none'; script-src 'sha256-${js}' 'sha256-${help}'; style-src 'sha256-${css}'; media-src 'self' blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\n"
 }

@@ -16,7 +16,7 @@ priv fn agent_station_specs(mut out: Vec<AgentSpec>) {
     let rule = agent_param("rule", .Choice(agent_rule_names()), "Rule from alerts.rules.")
     let version = agent_param("version", .Text { bytes: 64 }, "version from alerts.rules. The edit is refused if a rule was changed since.")
     let limit: AgentKind = .Int { low: 0, high: 9_000_000_000_000_000 }
-    out.push(agent_spec("stats.get", "Counters of the daemon and its machine, encoder pace, the show's frame budget, for each input by number how many ticks had no new picture although one was due (input.ticks_without_picture, and its share of the last 10 s), with a timecode source for how many seconds the house time runs without it and how often it jumped (timecode.running_free, timecode.jumps), and whether one more 1080p60 encode fits. A counter without a value says why in missing; never read it as zero.", .Viewer, "inspect", false))
+    out.push(agent_spec("stats.get", "Counters of the daemon and its machine, encoder pace, the show's frame budget, for each input by number how many ticks had no new picture although one was due (input.ticks_without_picture, and its share of the last 10 s), how many pictures wait and the memory held for them (input.pictures_waiting, input.picture_bytes), with a timecode source for how many seconds the house time runs without it and how often it jumped (timecode.running_free, timecode.jumps), and whether one more 1080p60 encode fits. A counter without a value says why in missing; never read it as zero.", .Viewer, "inspect", false))
     out.push(agent_spec("alerts.list", "Alerts that fire now, the last notifications of this run (kept in memory only) and how the webhook does.", .Viewer, "inspect", false))
     out.push(agent_spec("alerts.rules", "Every alert rule with its limits, in thousandths of the rule's unit. saved says whether edits outlive this daemon.", .Viewer, "inspect", false))
     out.push(agent_run_spec("alerts.ack", "Acknowledge a firing alert, so it does not remind again for a while. It keeps firing until its cause is gone.", .Operator, "station",
@@ -62,10 +62,30 @@ priv fn agent_station_plan(path: str, args: std.json.Value, id: str) -> AgentPla
         rules_version: if agent_has(args, "version") { .Some(agent_text(args, "version")?) } else { .None } }))
 }
 
+// Rules, severities and kinds are the words that the parameters take, so that
+// a rule that was read can be sent back.
 @derive(std.Json)
-priv struct AgentAlerts { alerts: Vec<freemix.protocol.HealthAlert>, notifications: Vec<freemix.protocol.HealthNotification>, webhook: Option<freemix.protocol.AlertWebhookStatus> = .None }
+priv struct AgentAlert { rule: str, severity: str, since_ms: u64, value_milli: Option<i64>, acknowledged_until_ms: Option<u64> }
 @derive(std.Json)
-priv struct AgentRules { saved: bool, version: str, rules: Vec<freemix.protocol.AlertRuleConfig> }
+priv struct AgentNotice { sequence: u64, rule: str, severity: str, kind: str, at_ms: u64, value_milli: Option<i64> }
+@derive(std.Json)
+priv struct AgentRule { rule: str, enabled: bool, severity: str, trigger_milli: i64, clear_milli: i64, hold_ms: u64 }
+@derive(std.Json)
+priv struct AgentAlerts { alerts: Vec<AgentAlert>, notifications: Vec<AgentNotice>, webhook: Option<freemix.protocol.AlertWebhookStatus> = .None }
+@derive(std.Json)
+priv struct AgentRules { saved: bool, version: str, rules: Vec<AgentRule> }
+
+priv fn agent_alert_rows(rows: Vec<freemix.protocol.HealthAlert>) -> Vec<AgentAlert> {
+    rows.map { a => AgentAlert { rule: a.rule.token(), severity: a.severity.token(), since_ms: a.since_ms, value_milli: a.value_milli, acknowledged_until_ms: a.acknowledged_until_ms } }
+}
+
+priv fn agent_notice_rows(rows: Vec<freemix.protocol.HealthNotification>) -> Vec<AgentNotice> {
+    rows.map { n => AgentNotice { sequence: n.sequence, rule: n.rule.token(), severity: n.severity.token(), kind: n.kind.token(), at_ms: n.at_ms, value_milli: n.value_milli } }
+}
+
+priv fn agent_rule_rows(rows: Vec<freemix.protocol.AlertRuleConfig>) -> Vec<AgentRule> {
+    rows.map { r => AgentRule { rule: r.rule.token(), enabled: r.enabled, severity: r.severity.token(), trigger_milli: r.trigger_milli, clear_milli: r.clear_milli, hold_ms: r.hold_ms } }
+}
 @derive(std.Json)
 priv struct AgentBundle { bundle: str, state: str, bytes: u64 = 0, sha256: str = "", offset: u64 = 0, data: str = "", message: str = "" }
 
@@ -75,7 +95,7 @@ priv fn agent_station_reply(path: str, id: str, server: freemix.protocol.ServerI
     if msg is .HealthStatus(status) {
         if status.request_id != .Some(id.clone()) { return .None }
         if status.server != server { fail agent_foreign() }
-        return .Some(AgentReply { revision: 0, data: agent_value(AgentAlerts { alerts: status.health.alerts.clone(), notifications: status.health.notifications.clone() })? })
+        return .Some(AgentReply { revision: 0, data: agent_value(AgentAlerts { alerts: agent_alert_rows(status.health.alerts), notifications: agent_notice_rows(status.health.notifications) })? })
     }
     let .Statistics(answer) = msg else { return .None }
     if answer.request_id != id { return .None }
@@ -85,9 +105,9 @@ priv fn agent_station_reply(path: str, id: str, server: freemix.protocol.ServerI
         .Alerts(page) if path == "alerts.list" => {
             // The newest that fit into one answer.
             let from = page.history.len().saturating_sub(100)
-            agent_value(AgentAlerts { alerts: page.health.alerts.clone(), notifications: page.history[from..].to_vec(), webhook: .Some(page.webhook.clone()) })?
+            agent_value(AgentAlerts { alerts: agent_alert_rows(page.health.alerts), notifications: agent_notice_rows(page.history[from..].to_vec()), webhook: .Some(page.webhook.clone()) })?
         }
-        .Alerts(page) if path.starts_with("alerts.rule") => agent_value(AgentRules { saved: page.saved, version: freemix.control.alert_rules_version(page.rules), rules: page.rules.clone() })?,
+        .Alerts(page) if path.starts_with("alerts.rule") => agent_value(AgentRules { saved: page.saved, version: freemix.control.alert_rules_version(page.rules), rules: agent_rule_rows(page.rules) })?,
         .Support(part) if path.starts_with("support.") => {
             let row = AgentBundle { bundle: "${part.bundle}", state: "gathering", offset: part.offset, data: part.data.clone() }
             match part.state {

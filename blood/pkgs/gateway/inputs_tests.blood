@@ -1,0 +1,37 @@
+namespace freemix.gateway
+
+test "web inputs: graphics adds, replaces and closes; undo takes it back; an operator may not" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        provide { Browser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let editor = extract(authenticate(server, "editor"), COOKIE)
+                let html = page_text(server, "/inputs", editor)
+                for word in ["value='input-add'", "value='bars'", "Close input", "Replace source"] { assert html.contains(word) }
+                let key = csrf_value(server.call(get("/inputs", editor)))
+                let count = freemix.ingress.Authority.snapshot()?.inputs.len()
+                assert act(server, editor, key, "revision=0&op=input-add&source=bars&name=Test+card").status == 303
+                let added = freemix.ingress.Authority.snapshot()?
+                assert added.inputs.len() == count + 1 && added.inputs[count].name == "Test card"
+                let id = added.inputs[count].input.value
+                assert act(server, editor, key, "revision=1&op=input-replace&source=black&input=${id}").status == 303
+                assert act(server, editor, key, "revision=2&op=input-close&input=${id}").status == 303
+                assert page_text(server, "/inputs", editor).contains("Open input")
+                assert act(server, editor, key, "revision=3&op=undo").status == 303
+                // Stale, unknown, unnamed and unadmitted ones change nothing.
+                let before = freemix.ingress.Authority.snapshot()?
+                assert act(server, editor, key, "revision=1&op=input-close&input=${id}").status == 409
+                for bad in ["op=input-add&source=/etc/passwd&name=a", "op=input-add&source=bars&name=+", "op=input-add&source=admitted-0&name=a", "op=input-eject&input=${id}"] {
+                    assert act(server, editor, key, "revision=${before.revision}&${bad}").status == 400
+                }
+                assert act(server, editor, key, "revision=${before.revision}&op=input-add&source=admitted-9&name=a").status != 303
+                assert freemix.ingress.Authority.snapshot()?.inputs == before.inputs
+                let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+                assert !page_text(server, "/inputs", jar).contains("value='input-add'")
+                let other = csrf_value(server.call(get("/inputs", jar)))
+                assert act(server, jar, other, "revision=${before.revision}&op=input-close&input=${id}").status == 403
+            }
+        }
+    }
+}

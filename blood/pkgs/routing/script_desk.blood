@@ -4,7 +4,7 @@ namespace freemix.routing
 // the checks against the answer the operator saw, and the text. Usage errors
 // repeat no argument, and only `script show` prints script text or a ticket.
 
-pub const SCRIPT_BOARD_USAGE: str = "scripts | script show|wat ID | script log [ID] [after:LINE] | script create ID NAME file:PATH|text:SOURCE|wasm:PATH | script edit ID [name:NAME] [file:PATH|text:SOURCE|wasm:PATH] | script remove|run ID | script stop ID|all | script resume|discard ID ticket:TICKET"
+pub const SCRIPT_BOARD_USAGE: str = "scripts | script show|wat ID | script try ID [seconds:N] | script log [ID] [after:LINE] | script create ID NAME file:PATH|text:SOURCE|wasm:PATH | script edit ID [name:NAME] [file:PATH|text:SOURCE|wasm:PATH] | script remove|run ID | script stop ID|all | script resume|discard ID ticket:TICKET"
 
 @derive(Eq, Show)
 pub enum ScriptBoardSource {
@@ -24,6 +24,8 @@ pub enum ScriptBoardAction {
     Show { script: u64 }
     /// The module of a script, in the WebAssembly text format.
     Wat { script: u64 }
+    /// What it would do now, found on a copy of the show.
+    Try { script: u64, seconds: Option<u32> }
     /// What runs did, from the line after `after` on.
     Log { script: Option<u64>, after: u64 }
     Create { script: u64, name: str, source: ScriptBoardSource }
@@ -142,6 +144,12 @@ pub fn parse_script_board(words: [str]) -> ScriptBoardAction fails { Usage } {
     match words[1] {
         "show" if count == 3 => .Show { script },
         "wat" if count == 3 => .Wat { script },
+        "try" if count == 3 => .Try { script, seconds: .None },
+        "try" if count == 4 && words[3].starts_with("seconds:") => {
+            let seconds = std.num.parse_u64(words[3][8..].clone()) catch { _ => fail problem(SCRIPT_BOARD_USAGE) }
+            if seconds == 0 || seconds > freemix.protocol.MAX_SCRIPT_TRIAL_SECONDS.to_u64() { fail problem("a script is tried over 1 to 600 seconds of show time") }
+            .Try { script, seconds: .Some(seconds.to_u32()) }
+        },
         "remove" if count == 3 => .Remove { script },
         "run" if count == 3 => .Run { script },
         "stop" if count == 3 => .Stop { script },
@@ -216,7 +224,7 @@ priv fn script_board_idle(row: freemix.protocol.ScriptDeskRow) -> Result<(), str
 pub fn script_board_order(action: ScriptBoardAction, seen: Option<freemix.protocol.ScriptDeskMessage>, file: Option<str> = .None)
     -> Result<ScriptBoardOrder, str> {
     match action {
-        .Help | .List | .Show { .. } | .Wat { .. } | .Log { .. } => return .Err("this only reads"),
+        .Help | .List | .Show { .. } | .Wat { .. } | .Try { .. } | .Log { .. } => return .Err("this only reads"),
         .StopAll => return .Ok(.Command(.StopScript { runs: [] })),
         .Recover(op) => return .Ok(.Recover(op.clone())),
         _ => {},
@@ -225,7 +233,7 @@ pub fn script_board_order(action: ScriptBoardAction, seen: Option<freemix.protoc
     let known: Option<freemix.protocol.ScriptDeskDetail> = match msg.reply {
         .Detail { detail } => if action.reads() == .Some(detail.row.script) { .Some(detail.clone()) } else { return .Err("read the script first") },
         .Unknown { script } => if action.reads() == .Some(script) { .None } else { return .Err("read the script first") },
-        .List { .. } | .Module { .. } | .Bytes { .. } | .Log { .. } => return .Err("read the script first"),
+        .List { .. } | .Module { .. } | .Bytes { .. } | .Log { .. } | .Trial { .. } => return .Err("read the script first"),
     }
     if action is .Create { script, name, source } {
         if known is .Some(d) && !d.row.missing { return .Err("this script ID is taken; use script edit") }
@@ -339,6 +347,34 @@ priv fn script_board_detail_text(detail: freemix.protocol.ScriptDeskDetail, fram
     out
 }
 
+/// What a dry run found, one line for each thing the script does.
+priv fn script_board_trial_text(trial: freemix.protocol.ScriptTrialReport) -> str {
+    let out = ""
+    for line in trial.lines {
+        let text = script_board_plain(line.text, false)
+        out.push("+${line.at}  ")
+        out.push(match line.kind {
+            "waits" => "waits ${text} frames",
+            "said" => "says: ${text}",
+            _ => match line.verdict ?? "" {
+                "refused" => "refused: ${text}  ${line.code ?? ""}  ${script_board_plain(line.reason ?? "", false)}",
+                "dropped" => "not done, because the run fails: ${text}",
+                _ => "would do: ${text}",
+            },
+        })
+        out.push("\n")
+    }
+    out.push(match trial.state {
+        "running" => "It is still being tried",
+        "done" => "It ends by itself",
+        "failed" => "It fails: ${trial.issue ?? ""}${if trial.message is .Some(why) { "  ${script_board_plain(why, false)}" } else { "" }}",
+        _ => "It would go on; the trial stopped at its limit of ${trial.issue ?? ""}",
+    })
+    out.push("\nIt took ${trial.frames} frames, ${trial.waits} waits, ${trial.instructions} instructions and ${trial.memory / 1024} KiB of memory\n")
+    out.push("This was tried on a copy of the show at revision ${trial.revision}. Nothing was changed\n")
+    out
+}
+
 /// One answer. Join the pages of a detail first.
 pub fn script_board_text(msg: freemix.protocol.ScriptDeskMessage) -> str {
     match msg.reply {
@@ -355,6 +391,7 @@ pub fn script_board_text(msg: freemix.protocol.ScriptDeskMessage) -> str {
         .Unknown { script } => "There is no script ${script}\n",
         .Module { module } => "module ${module.sha256} ${module.received} bytes\n",
         .Bytes { piece } => "module ${piece.sha256} ${piece.bytes} bytes\n",
+        .Trial { trial } => script_board_trial_text(trial),
         .Log { log } => {
             if log.lines.is_empty() { return "No log lines\n" }
             let out = ""

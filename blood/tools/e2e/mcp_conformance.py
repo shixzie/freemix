@@ -5,9 +5,11 @@ what the specification says, for 2026-07-28 and for the older 2025-11-25.
 
 usage: mcp_conformance.py CLI HOST:PORT offline|live
 """
+import base64
 import json
 import os
 import select
+import struct
 import subprocess
 import sys
 import time
@@ -111,6 +113,10 @@ def valid(schema, value, at="args"):
     import re
     kinds = {"object": dict, "array": list, "string": str, "boolean": bool}
     kind = schema.get("type")
+    if isinstance(kind, list):
+        if value is None:
+            return None if "null" in kind else at + " may not be null"
+        kind = [k for k in kind if k != "null"][0]
     if kind == "integer":
         if not isinstance(value, int) or isinstance(value, bool):
             return at + " is no integer"
@@ -122,6 +128,11 @@ def valid(schema, value, at="args"):
         return at + " is too long"
     if "pattern" in schema and not re.search(schema["pattern"], value):
         return at + " does not match its pattern"
+    if kind == "array" and "items" in schema:
+        for n, item in enumerate(value):
+            wrong = valid(schema["items"], item, "%s[%d]" % (at, n))
+            if wrong:
+                return wrong
     if "enum" in schema and value not in schema["enum"]:
         return at + " is not one of its choices"
     if kind == "array" and len(value) > schema.get("maxItems", len(value)):
@@ -333,20 +344,131 @@ def answers(rows):
         if got["isError"]:
             check(name + " is unavailable, not broken", data["code"] in ("unavailable", "not_found", "invalid_argument"), data)
             continue
+        if name == "installation.check":  # It looks at this machine and asks no daemon, so it has no show to name.
+            check(name + " names no show", not always & set(data) and data["checks"], data)
+            continue
         check(name + " carries its identity", always <= set(data), data)
-        if row.get("returns"):
-            fields = ", ".join(k + ("[]" if isinstance(v, list) else "") for k, v in data.items() if k not in always)
-            stated = set(row["returns"].split(", "))
-            check(name + " answers as described", set(fields.split(", ")) <= stated, [fields, row["returns"]])
-            told += 1
+        told += 1
+    check("most reads answer", told > 40, told)
     after = state()
     check("no read changed anything", after == before, [k for k in before if after[k] != before[k]])
     s.close()
     return told
 
 
+# Reads of things that this show does not have, with the refusal that says so.
+ABSENT = {
+    "medialists.get": "not_found", "pages.get": "invalid_command",
+    "keys.list": "unavailable",
+    "scripts.get": "not_found", "scripts.wat": "not_found", "scripts.try": "not_found",
+    "streams.compare": "not_found",
+}
+
+
+def png_size(text):
+    data = base64.b64decode(text)
+    return struct.unpack(">II", data[16:24]) if data[:8] == b"\x89PNG\r\n\x1a\n" and data[-8:-4] == b"IEND" else None
+
+
+def every_answer(rows):
+    """Asks every read with real IDs, in a show that has one of most things, and holds each answer against its own schema."""
+    grants = [w for g in ("graphics-read", "edit", "media", "audio", "clocks", "automation", "replay", "history", "station", "pairing", "switch", "stream")
+              for w in ("--grant", g)]
+    s = Server(token=EDITOR)
+    project = s.tool(1, "freemix_call", {"method": "show.get"})["structuredContent"]["project"]
+    s.close()
+    s = Server("--project", project, *grants, token=EDITOR)
+    made = 0
+
+    def call(method, **args):
+        return s.tool(method, "freemix_call", {"method": method, "args": args})
+
+    def ok(method, **args):
+        got = call(method, **args)
+        check(method + " with real IDs", got["isError"] is False, got)
+        return got["structuredContent"]
+
+    def write(method, **args):
+        nonlocal made
+        made += 1
+        show = ok("show.get")
+        got = ok(method, **dict(args, project=show["project"], log=show["log"], revision=show["revision"], retryKey="answers.%d" % made))
+        fits(method, got)
+        return got
+
+    def fits(method, answer):
+        found = s.tool("find", "freemix_search", {"query": method, "all": True})["structuredContent"]["items"]
+        check(method + " is found by its path with the schema of its answer", len(found) == 1 and found[0]["method"] == method and "outputSchema" in found[0], found)
+        schema = found[0]["outputSchema"]
+        check(method + ": the example fits the schema", valid(schema, found[0]["answerExample"]) is None, valid(schema, found[0]["answerExample"]))
+        wrong = valid(schema, answer, method)
+        check(method + " answers by its own schema", wrong is None, [wrong, answer])
+
+    write("designs.create", title="90", name="Strap", preset="lower_third", width=1920, height=1080)
+    write("scenes.create", name="Answers")
+    scene = ok("scenes.list")["scenes"][-1]["scene"]
+    place = {"x": 0, "y": 0, "width": 640, "height": 360, "quarterTurns": 0, "tiltMillidegrees": 0, "anchorX": 5000, "anchorY": 5000}
+    write("scenes.addLayer", scene=scene, layer="1", index=0, name="Guest", input="1", enabled=True, zOrder=0, geometry=place)
+    write("sets.create", scene=scene)
+    write("grades.addLibrary", name="Warm", exposure=0, contrast=1000, saturation=1000, temperature=5600, tint=0)
+    write("clocks.create", clock="7", name="Countdown", kind="count_down", format="ms", preset_ms=300000)
+    write("cuesheets.create", list="7", name="Answers", cues=[{"cue": "1", "name": "A", "autoFollow": False, "steps": [{"kind": "cut"}]}])
+    write("shortcuts.save", shortcut="7", create=True, name="Answers", enabled=True, steps=["cut"])
+
+    write("mixes.configure", mix=2, name="Stage", program="1", preview="2")
+    write("mixes.tbarStart", mix=2, effect="fade")
+    write("mixes.tbarMove", mix=2, position=5000)
+    halfway = ok("mixes.list")["items"]
+    write("mixes.tbarFinish", mix=2)
+    after = [m for m in ok("mixes.list")["items"] if m["mix"] == 2][0]
+    check("the T-bar of a mix puts its preview on program", "2" in after["program"], [halfway, after])
+    # What the daemon refuses must come back as a refusal, with nothing changed.
+    show = ok("show.get")
+    refused = call("mixes.tbarMove", mix=2, position=1, project=show["project"], log=show["log"], revision=show["revision"], retryKey="answers.tbar")
+    check("a T-bar that nobody holds does not move", refused["isError"] and not refused["structuredContent"]["unknown"], refused)
+    check("and the show is as it was", ok("show.get")["revision"] == show["revision"])
+
+    title = ok("titles.get", title="90")
+    still = ok("titles.preview", title="90", titleRevision=title["titleRevision"], width=160, height=90)
+    check("a still is a PNG of the size asked", png_size(still["base64"]) == (160, 90), still)
+    uri = "freemix://titles/90/preview"
+    read = s.ask("still", "resources/read", {"uri": uri, "_meta": META})["result"]["contents"]
+    check("a title's still is a resource", len(read) == 1 and read[0]["uri"] == uri and read[0]["mimeType"] == "image/png" and png_size(read[0]["blob"]) == (320, 180), read)
+    none = s.ask("none", "resources/read", {"uri": "freemix://titles/91/preview", "_meta": META})
+    check("the still of no title is an error", "error" in none and "not_found" in none["error"]["message"], none)
+
+    given = {"input": "1", "scene": scene, "title": "90", "list": "7", "channel": 1, "target": "input", "titleRevision": title["titleRevision"], "at": ok("show.get")["revision"]}
+    special = {
+        "animation.tracks": {"owner": "scene", "id": scene}, "animation.targets": {"owner": "title", "id": "90", "at": call("animation.tracks", owner="title", id="90")["structuredContent"]["revision"]},
+        "grades.preview": {"target": "input", "input": "1", "exposure": 100, "contrast": 1000, "saturation": 1000, "temperature": 6500, "tint": 0},
+        "keys.test": {"does": "take 2"}, "medialists.get": {"input": "1"}, "dsp.get": {"input": "1"}, "support.read": {"bundle": "9"},
+        "data.preview": {"mapping": "none"}, "plugins.parameters": {"input": "1", "slot": 1}, "scripts.get": {"script": "1"},
+        "streams.compare": {"target": "1"}, "data.test": {"source": "scores", "format": "csv", "folder": "desk", "path": "scores.csv"},
+        "triggers.get": {"input": "1"}, "replay.list": {"list": "1"}, "reels.get": {"reel": "1"},
+    }
+    answered, absent, odd = 0, [], []
+    for name, row in rows.items():
+        if row["write"]:
+            continue
+        needs = row["inputSchema"]["required"]
+        args = special.get(name) or {k: given.get(k, row["inputSchema"]["examples"][0].get(k)) for k in needs}
+        got = call(name, **args)
+        data = got["structuredContent"]
+        if got["isError"]:
+            absent.append((name, data["code"], data["message"]))
+            if data["code"] != ABSENT.get(name, "unavailable"):
+                odd.append(data)
+            continue
+        fits(name, data)
+        answered += 1
+    print("not in this show:", absent)
+    check("a read without an answer says what is missing", not odd, [o["path"] + " " + o["code"] for o in odd])
+    s.close()
+    return answered, made
+
+
 def load():
-    """Many quick calls. The daemon admits 32 new sessions at once and then 64 a second; no call may be lost to that."""
+    """Many quick calls. The daemon admits 32 new sessions of one token at once and then 32 a second; no call may be lost to that."""
     ask = {"name": "freemix_call", "arguments": {"method": "show.get"}}
     s = Server()
     begun = time.monotonic()
@@ -449,7 +571,8 @@ print("PASS conformance %s: %d programs that must not run, and the limits" % (PH
 refusals()
 print("PASS conformance %s: refusals as tool errors" % PHASE)
 if PHASE == "live":
-    print("PASS conformance live: %d reads answer with the fields they state" % answers(rows))
+    print("PASS conformance live: %d reads without arguments answer and change nothing" % answers(rows))
+    print("PASS conformance live: %d reads and %d changes answer by their own schemas" % every_answer(rows))
     live()
     print("PASS conformance live: progress, cancellation, receipts and secrets")
     print("PASS conformance live: 1000 calls in a row in %.1f s, 200 at once, 200 programs at once in %.1f s, none lost" % load())

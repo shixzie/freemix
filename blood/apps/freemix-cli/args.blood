@@ -153,6 +153,7 @@ pub fn parse_cli(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
     if command == VIRTUAL_SET_WORD { return .VirtualSet { call: parse_virtual_set_cli(args.view_of())? } }
     if command == KEYMAP_WORD { return .Keymap { call: parse_keymap_cli(args.view_of())? } }
     if command == SETTINGS_WORD { return .Settings { call: parse_settings_cli(args.view_of())? } }
+    if command == CEILING_WORD { return .Ceiling { call: parse_ceiling(args.view_of())? } }
     if is_artwork(command) { return .Artwork { call: artwork_args(args.view_of())? } }
     if routing_words(command) is .Some(words) {
         let path = require_arg(args, 1, "project path")?
@@ -231,6 +232,7 @@ pub fn help_text() -> str {
     out.push("  Example: shortcut-add show.freemix 1 \"Go live\" key=Ctrl+K do take:preview\n")
     out.push("  A local shortcut-run is a rehearsal and saves nothing. Cues, scripts and media need freemixd.\n")
     out.push(desk_local_help())
+    out.push(ceiling_help())
     out.push(artwork_help())
     out.push(virtual_set_help())
     out.push(settings_help())
@@ -255,6 +257,7 @@ pub fn help_text() -> str {
     out.push("  freemix-cli demo demo.freemix program.ppm\n")
     out.push(install_help())
     out.push(support_help())
+    out.push(stream_services_help())
     out.push(AGENT_HELP)
     out.push(remote_help())
     out

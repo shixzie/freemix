@@ -229,10 +229,12 @@ pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.da
         out.push(stat_row("disk.full_in", "seconds", v.full_in_seconds, name))
     }
     // Named by number only: names and addresses belong to the project. Some room stays for the interfaces.
-    let room = (freemix.protocol.MAX_STATISTICS_ROWS - INTERFACE_ROOM).saturating_sub(out.len()) / 2
+    let room = (freemix.protocol.MAX_STATISTICS_ROWS - INTERFACE_ROOM).saturating_sub(out.len()) / 4
     for p in freemix.daemon_statistics.shown_inputs(inputs, room) {
         out.push(stat_row("input.ticks_without_picture", "count", .Value(p.without), "${p.input}"))
         out.push(stat_row("input.ticks_without_picture_rate", "permille", p.share_permille, "${p.input}"))
+        out.push(stat_row("input.pictures_waiting", "count", .Value(p.waiting), "${p.input}"))
+        out.push(stat_row("input.picture_bytes", "bytes", .Value(p.bytes), "${p.input}"))
     }
     for i in h.interfaces {
         if out.len() + 2 > freemix.protocol.MAX_STATISTICS_ROWS { break }

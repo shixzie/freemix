@@ -6,7 +6,7 @@ namespace freemix.gateway
 // the operator saw and the language, so every check of the command runs again.
 
 priv fn must_confirm(op: str) -> bool {
-    op == "black" || op == "stop-record" || op == "stop-stream" || op == "replay-event-delete" || op == "mixer-clear-solo"
+    op == "black" || op == "stop-record" || op == "stop-stream" || op == "replay-event-delete" || op == "mixer-clear-solo" || op == "mixer-group-delete"
 }
 
 priv fn unconfirmed(form: str) -> bool { must_confirm(field(form, "op")) && field(form, "confirm") != "yes" }
@@ -25,6 +25,8 @@ priv fn confirm_words(es: bool, form: str) -> (str, str, str) {
             tr(es, "Its viewers will lose picture and sound.", "Sus espectadores perderán la imagen y el sonido."), tr(es, "Stop stream now", "Detener la transmisión ahora")),
         "replay-event-delete" => ("${tr(es, "Delete this event?", "¿Eliminar este evento?")} #${event}",
             tr(es, "It disappears for everyone and cannot be brought back here.", "Desaparece para todos y aquí no se puede recuperar."), tr(es, "Delete event now", "Eliminar el evento ahora")),
+        "mixer-group-delete" => ("${tr(es, "Delete this group?", "¿Eliminar este grupo?")} ${named(field(form, "was"))}",
+            tr(es, "Its inputs stay and sound at their own levels, also if the group is muted.", "Sus entradas se quedan y suenan a su propio nivel, también si el grupo está silenciado."), tr(es, "Delete group now", "Eliminar el grupo ahora")),
         _ => (tr(es, "Clear all solos?", "¿Quitar todos los solos?"),
             tr(es, "Inputs that a solo silences can be heard on Program again.", "Las entradas que un solo silencia pueden volver a oírse en Programa."), tr(es, "Clear all solos now", "Quitar todos los solos ahora")),
     }
@@ -68,4 +70,10 @@ priv fn confirm_action(ctx: Context, caller: freemix.ingress.CallerContext, stat
 priv fn confirm_solos(ctx: Context, form: str) -> http.Response {
     confirm_page(ctx, form, mixer_link("/mixer/action", ctx.es, ctx.live, ctx.offset), ["page", "live", "server", "once", "target", "seen"],
         "${mixer_link(ctx.path, ctx.es, ctx.live, ctx.offset)}#desk")
+}
+
+/// Asks before a group goes, since a muted one lets its inputs sound again.
+priv fn confirm_group(ctx: Context, form: str, target: MixerTarget) -> http.Response {
+    confirm_page(ctx, form, mixer_link("/mixer/action", ctx.es, ctx.live, ctx.offset), ["page", "live", "server", "once", "target", "seen", "was"],
+        "${mixer_link(ctx.path, ctx.es, ctx.live, ctx.offset)}#${mixer_key(target)}")
 }

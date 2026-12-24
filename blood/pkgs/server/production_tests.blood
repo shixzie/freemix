@@ -107,3 +107,28 @@ test "production dispatch: overdue retries consult receipts under the command bu
         }
     }
 }
+
+priv layer ClockHost: ProductionHost needs { ProductionHost } {
+    fn clock_desk(request: freemix.protocol.ClockDeskRequest) -> Option<freemix.protocol.ClockDeskResponse> {
+        .Some(freemix.protocol.ClockDeskResponse { protocol: request.protocol, request_id: request.request_id.clone(),
+            current_revision: 7, frame: 0, offset: request.offset, total: 0, clocks: [] })
+    }
+    ..
+}
+
+test "hostile: every role reads clocks, but a Viewer does not make the daemon read its time zone files" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { ClockHost } {
+            for role in [freemix.protocol.Role.Admin, .Operator, .Graphics, .Viewer] {
+                for check in [false, true] {
+                    let core = ready_core(test_config())?
+                    let id = admit_and_activate(mut core, role, role, 0)?
+                    let _ = take_outbound(mut core, id)
+                    let ask = freemix.protocol.ClockDeskRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "zones", check_zones: if check { .Some(true) } else { .None } }
+                    let report = dispatch_managed_line(mut core, id, freemix.protocol.encode_client_line(.ClockDeskRequest(ask))?, 1)
+                    assert report.outcome == (if check && role == .Viewer { SubmitOutcome.Refused { code: "permission_denied" } } else { SubmitOutcome.Handled })
+                }
+            }
+        }
+    }
+}

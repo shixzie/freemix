@@ -19,7 +19,7 @@ remote() { FREEMIX_CONTROL_TOKEN="$ADMIN" "$FM_BIN/freemix-cli" remote "$CONTROL
 next_start() { remote playlist list --json >"$FM_WORK/list" && field "$FM_WORK/list" 'd["playlist"]["times"]["next"]["utc_ms"]'; }
 utc_ms() { python3 -c 'import sys,datetime as t; print(int(t.datetime.fromisoformat(sys.argv[1]).timestamp()*1000))' "$1"; }
 expect() { [ "$2" = "$3" ] || fail "$1: $2 instead of $3"; pass "$1"; }
-reported() { remote clock zones | grep -c "zone Europe/Madrid has new rules: 1 clocks and 1 playlist starts" || true; }
+reported() { remote clock zones >"$FM_WORK/zones.out" || { echo "refused"; return; }; grep -c "zone Europe/Madrid has new rules: 1 clocks and 1 playlist starts" "$FM_WORK/zones.out" || true; }
 
 "$FM_BIN/freemix-cli" new "$BUNDLE" >/dev/null
 start_daemon
@@ -36,6 +36,10 @@ cp -L /usr/share/zoneinfo/Africa/Algiers "$TZDIR/Europe/Madrid.new"
 mv "$TZDIR/Europe/Madrid.new" "$TZDIR/Europe/Madrid"
 sleep 1.2
 expect "the running daemon reports the new file" "$(reported)" 1
+FREEMIX_CONTROL_TOKEN="$ADMIN" "$FM_BIN/freemix-cli" agent call clocks.list '{"check_zones":true}' --control "$CONTROL" >"$FM_WORK/agent" || fail "the agent's clocks.list with check_zones"
+expect "and so does the agent's method" "$(grep -c 'Europe/Madrid' "$FM_WORK/agent")" 1
+if FREEMIX_CONTROL_TOKEN="$VIEWER" "$FM_BIN/freemix-cli" remote "$CONTROL" clock zones >/dev/null 2>&1; then fail "a viewer had the files read again"; fi
+pass "a viewer cannot have the files read again"
 expect "the show keeps its rules until someone decides" "$(next_start)" "$SUMMER"
 
 # Files that cannot be used say nothing and change nothing.

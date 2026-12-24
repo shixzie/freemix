@@ -39,6 +39,7 @@ priv fn start_encoder(mut d: Destination, now_ms: u64) needs { freemix.live_sink
     if hls_waits(d) { return }
     let spec = d.spec.clone()
     if d.recorder { spec.timecode = d.timecode }
+    if !d.finishing.is_empty() { spec.after = .Some(d.finishing[d.finishing.len() - 1].0) }
     if spec.target is .File { path, wav, .. } && d.used + d.status.generation > 0 {
         let next = file_target(path, wav is .Some(_), d.used + d.status.generation + 1) catch {
             _ => {
@@ -159,13 +160,13 @@ priv fn refresh_sink(mut d: Destination, now_ms: u64) needs { freemix.live_sink.
     if d.recorder { d.status.backup = st.storage_backup }
     account_progress(mut d, now_ms)
     if st.ended {
-        let _ = try freemix.live_sink.Sinks.reap(handle)
+        let said = if (try freemix.live_sink.Sinks.reap(handle)) is .Ok(report) { report.log.clone() } else { "" }
         d.handle = .None
         d.completed_frames += st.encoded_frames
         d.completed_bytes += st.output_bytes
         d.completed_commits += st.committed_frames
         d.completed_switches += st.storage_switches
-        let failure = if st.phase is .Failed { reason } { failure_for(reason) } else {
+        let failure = if st.phase is .Failed { reason } { stream_failure(d, reason, said) } else {
             freemix.protocol.OutputFailure.new(.FfmpegExited)
         }
         output_failed(mut d, failure.token(), now_ms, failure.code)

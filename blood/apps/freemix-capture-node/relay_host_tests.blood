@@ -224,7 +224,7 @@ priv fn bench_choice(key: str) -> freemix.capture_node.RelayChoice {
 
 /// Ten milliseconds a turn. Returns the time after.
 priv fn bench_run(mut h: RelayHost, mut d: freemix.capture_node.RelayDesk, from: u64, turns: u64) -> u64
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, freemix.process.Processes, ScreenAccess, Desktop, std.sys.Clock, std.tasks.Tasks, freemix.capture_node.RelayLink,
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, freemix.process.Processes, freemix.devices.ProducerAudio, ScreenAccess, Desktop, std.sys.Clock, std.tasks.Tasks, freemix.capture_node.RelayLink,
         freemix.capture_node.RelayGate } {
     for i in 0..turns {
         let now = (from + i * 10) * 1_000_000
@@ -265,7 +265,7 @@ test "relay app: options name every source and never repeat a value" {
     assert freemix.capture_node.relay_screen_list(b"S\t0\t1\t0\t0\t16\t16\tDisplay 1\n").is_none()
 }
 
-test "relay app: a speaker needs Linux, an exact sink and its player" {
+test "relay app: a speaker is one exact device, with its player on Linux" {
     let words: Vec<str> = ["relay", "--studio", "127.0.0.1:9480", "--trust-loopback", "--node-id=edit", "--token-file", "token", "--screen", "1"]
     let with = words.clone()
     with.push("--speaker")
@@ -284,14 +284,23 @@ test "relay app: a speaker needs Linux, an exact sink and its player" {
         assert (try freemix.capture_node.parse_relay_host(wrong, true)).is_err()
     }
     with = bench_args()
-    for w in ["--speaker", "pulse:head", "--speaker-player", "/usr/bin/afplay"] { with.push(w.clone()) }
+    for w in ["--speaker", "coreaudio:AppleUSB Head set:1"] { with.push(w.clone()) }
+    let .Some(.Run { options: mac }) = freemix.capture_node.parse_relay_host(with)? else { assert false; return }
+    assert mac.speaker == .Some("coreaudio:AppleUSB Head set:1") && mac.speaker_player.is_none()
+    for w in ["--speaker-player", "/usr/bin/afplay"] { with.push(w.clone()) }
     assert (try freemix.capture_node.parse_relay_host(with)).is_err()
+    for bad in ["pulse:head", "coreaudio:", "coreaudio:a\u{1b}[2J"] {
+        let wrong = bench_args()
+        wrong.push("--speaker")
+        wrong.push(bad.clone())
+        assert (try freemix.capture_node.parse_relay_host(wrong)).is_err()
+    }
 }
 
 test "relay app: the speaker's queue plays blocks in order, clipped, and silence when none come" {
   provide { std.sys.MemFs } {
     std.sys.Fs.write_atomic("pacat", b"fixture")?
-    let s = Speaker { sink: "head", program: HostProgram { path: "pacat", stamp: std.sys.Fs.lstat("pacat")? }, child: .Some(1) }
+    let s = Speaker { sink: "head", program: .Some(HostProgram { path: "pacat", stamp: std.sys.Fs.lstat("pacat")? }), child: .Some(1) }
     speaker_pull(mut s)
     assert s.pending.len() == SPEAKER_STEP * 8 && s.pending.all { b => b == 0 }
     let block: Vec<f32> = []
@@ -312,7 +321,7 @@ test "relay app: the speaker's queue plays blocks in order, clipped, and silence
 }
 
 test "relay app: the studio opens a camera and a screen and gets their pictures and sound" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         let h = bench_host()?
         let d = bench_desk()?
@@ -368,7 +377,7 @@ test "relay app: the studio opens a camera and a screen and gets their pictures 
 }
 
 test "relay app: nothing is listed or captured without the system's permission" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sim.SimClockStore(), std.sim.SimClock, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(false), DesktopNone, std.tasks.Tasks.Deterministic, BenchLink,
+    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sim.SimClockStore(), std.sim.SimClock, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(false), DesktopNone, std.tasks.Tasks.Deterministic, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         ToolBench.permission(.PromptRequired)
         let h = bench_host()?
@@ -386,7 +395,7 @@ test "relay app: nothing is listed or captured without the system's permission" 
 }
 
 test "relay app: a stopped helper is replaced and a changed one is not run" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         let h = bench_host()?
         let d = bench_desk()?
@@ -472,7 +481,7 @@ test "relay pictures: a Linux desktop shares its screen and a window without a h
     assert (try freemix.capture_node.parse_relay_host(linux)) is .Err(.MissingOption { .. })
     let .Some(.Run { options }) = freemix.capture_node.parse_relay_host(linux, true)? else { assert false; return }
     assert options.pictures == .Compressed && options.picture_mbits == 20 && options.desktop_sound
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(false), DesktopFake, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(false), DesktopFake, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         let h = relay_host_new(options, BENCH_TOKEN)?
         h.node.start()
@@ -498,5 +507,83 @@ test "relay pictures: a Linux desktop shares its screen and a window without a h
         assert d.report(2) is .Some(r) && !r.live
         host_finish(mut h, now * 1_000_000)
         assert FakeDesktop.open_feeds() == 0
+    }
+}
+
+priv struct EarState { listed: bool = true, open: bool = false, opened: u64 = 0, room: u64 = 960, played: Vec<f32> = [] }
+
+priv service EarTape {
+    fn ear() -> EarState
+    fn set_ear(next: EarState)
+}
+
+priv layer EarMemory: EarTape, freemix.devices.ProducerAudio {
+    let state: std.sync.Mutex<EarState> = std.sync.Mutex.new(EarState {})
+    fn ear() -> EarState { state.with { mut s => s.clone() } }
+    fn set_ear(next: EarState) { state.with { mut s => s = next.clone() } }
+    fn access() -> freemix.devices.ProducerAccess { .NotAsked }
+    fn ask_access() fails { freemix.devices.DeviceError } { fail freemix.devices.DeviceError.Unsupported }
+    fn devices() -> Vec<freemix.devices.ProducerDevice> fails { freemix.devices.DeviceError } { [] }
+    fn open(side: freemix.devices.ProducerSide, key: str) fails { freemix.devices.DeviceError } {
+        state.with_try { mut s =>
+            if side != .Monitor || key != "coreaudio:head" || !s.listed { fail freemix.devices.DeviceError.Lost }
+            s.open = true
+            s.opened += 1
+        }
+    }
+    fn hear() -> Vec<f32> fails { freemix.devices.DeviceError } { fail freemix.devices.DeviceError.Unsupported }
+    fn room() -> u64 fails { freemix.devices.DeviceError } {
+        state.with_try { mut s =>
+            if !s.listed { fail freemix.devices.DeviceError.Lost }
+            s.room
+        }
+    }
+    fn play(_samples: [f32]) fails { freemix.devices.DeviceError } { fail freemix.devices.DeviceError.Unsupported }
+    fn play_stereo(samples: [f32]) fails { freemix.devices.DeviceError } { state.with { mut s => for v in samples { s.played.push(v) } } }
+    fn close(_side: freemix.devices.ProducerSide) { state.with { mut s => s.open = false } }
+}
+
+test "relay app: a player that keeps running dry gets more room, and one that did so once does not" {
+    let s = Speaker { sink: "x" }
+    let said = freemix.process.StderrTail { bytes: b"Stream started.\nStream underrun.\nStream underrun.\nStream underrun.\n".to_vec(), dropped: 0 }
+    // What it said while it began is not held against it.
+    assert !speaker_judge(mut s, said, 5_000) && s.holes == 0
+    said.bytes.push_bytes(b"Stream underrun.\nTime: 3.4 sec\nStream underrun.\n")
+    assert !speaker_judge(mut s, said, 6_000) && s.holes == 2
+    // Only new words count, also when the oldest ones have gone.
+    assert !speaker_judge(mut s, said, 7_000) && s.holes == 2
+    let total = said.dropped + said.bytes.len()
+    let late = freemix.process.StderrTail { bytes: b"Stream underrun.\n".to_vec(), dropped: total }
+    assert !speaker_judge(mut s, late, 70_000) && s.holes == 1
+    late = freemix.process.StderrTail { bytes: b"Stream underrun.\nStream underrun.\n".to_vec(), dropped: total + late.bytes.len() }
+    assert speaker_judge(mut s, late, 71_000)
+    let (little, ample) = (speaker_room(false), speaker_room(true))
+    assert little.jitter + little.pipe + little.player_ms * 48 == 1_952 && ample.jitter + ample.pipe + ample.player_ms * 48 == 5_888
+}
+
+test "relay app: on a Mac the speaker plays both sides on its one device, and comes back after it was unplugged" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, ToolBenchMemory, EarMemory } {
+        let s = Speaker { sink: "coreaudio:head" }
+        let gone: Vec<u64> = []
+        let samples: Vec<f32> = []
+        for _ in 0..960 { samples.push(0.5); samples.push(-0.25) }
+        let now = 1_000_000_000u64
+        for _ in 0..50 {
+            now += 20_000_000
+            let _ = speaker_turn(mut s, mut gone, [freemix.capture_node.RelayHeard { captured_ns: now, samples: samples.clone() }].to_vec(), now)
+        }
+        let ear = EarTape.ear()
+        assert ear.open && ear.opened == 1 && ear.played.len() == 50 * 960 * 2 && gone.is_empty()
+        let n = ear.played.len()
+        assert std.f32.abs(ear.played[n - 2] - 0.5) < 0.01 && std.f32.abs(ear.played[n - 1] + 0.25) < 0.01
+        EarTape.set_ear(EarState { listed: false })
+        now += 20_000_000
+        assert speaker_turn(mut s, mut gone, [], now) is .Some(text) && text.contains("the device is not there") && !EarTape.ear().open
+        EarTape.set_ear(EarState {})
+        // Tried again after a second, and not before.
+        assert speaker_turn(mut s, mut gone, [], now + 500_000_000).is_none() && !EarTape.ear().open
+        assert speaker_turn(mut s, mut gone, [], now + 1_100_000_000).is_none() && EarTape.ear().open
+        speaker_close(mut s, mut gone)
+        assert !EarTape.ear().open
     }
 }

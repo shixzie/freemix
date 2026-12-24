@@ -80,8 +80,11 @@ pub fn AdapterCore.filled(mut a: AdapterCore, n: u64, now_ns: u64) -> Option<Ada
     }
 }
 
+/// Every adapter of ours can hand over pictures that the show takes as they are: see `capture`.
 pub fn AdapterCore.describe(mut a: AdapterCore, caps: freemix.io.BridgeCaps) fails { AdapterEnd } {
-    a.peer.describe(caps) catch { _ => fail AdapterEnd.Refused(.Identity) }
+    let all = caps.clone()
+    all.show_ready = caps.direction == .Capture
+    a.peer.describe(all) catch { _ => fail AdapterEnd.Refused(.Identity) }
 }
 
 /// The hardware runs with exactly the agreed configuration.
@@ -91,11 +94,33 @@ pub fn AdapterCore.opened(mut a: AdapterCore, now_ns: u64) fails { AdapterEnd } 
 }
 
 /// False if an earlier picture still waits for the pipe: then this one is lost and counted. Frame
-/// numbers belong to the device's clock, so the daemon sees the gap.
-pub fn AdapterCore.capture(mut a: AdapterCore, move m: freemix.io.BridgeMedia) -> bool fails { AdapterEnd } {
+/// numbers belong to the device's clock, so the daemon sees the gap. The picture is in the agreed pixel
+/// format and is converted here if the daemon wants it ready; `ready`: it is opaque RGBA8 already.
+pub fn AdapterCore.capture(mut a: AdapterCore, move m: freemix.io.BridgeMedia, ready: bool = false) -> bool fails { AdapterEnd } {
+    if a.config is .Some(c) && c.ready && !ready && a.peer.outbox.is_empty() {
+        let data: Vec<u8> = []
+        std.mem.swap(mut data, mut m.picture)
+        m.picture = adapter_ready(c, move data) catch { _ => fail AdapterEnd.Refused(.Device) }
+    }
     let sent = (a.peer.capture(move m) catch { _ => fail AdapterEnd.Refused(.Device) }) == .Queued
     if sent { a.status.presented += 1 } else { a.status.dropped += 1 }
     sent
+}
+
+/// A device's picture as the show has it.
+pub fn adapter_ready(c: freemix.io.BridgeConfig, move data: Vec<u8>) -> Vec<u8> fails { freemix.video.VideoError } {
+    if data.len() != freemix.io.bridge_picture_bytes(c) {
+        fail freemix.video.VideoError.BufferLengthMismatch { expected: freemix.io.bridge_picture_bytes(c), actual: data.len() }
+    }
+    let (w, h) = (c.mode.width, c.mode.height)
+    match c.pixel {
+        .Nv12 => freemix.video.camera_to_rgba(data, .Nv12, w, h, w, .Bt709, .Limited)?,
+        .Bgra8 | .Rgba8 => {
+            freemix.video.camera_pixels_inplace(mut data, c.pixel == .Bgra8, true)
+            move data
+        },
+        _ => fail freemix.video.VideoError.Decode { detail: "no show picture from this format" },
+    }
 }
 
 /// The device has shown `frame`, or given it up.

@@ -8,6 +8,9 @@ namespace freemix.data
 pub const MAX_SQLITE_BYTES: u64 = 33_554_432
 pub const MAX_SQLITE_ROW_BYTES: u64 = 1_048_576
 pub const MAX_SQLITE_ROWS: u64 = 10_000
+/// Size of the answer, 16 bytes for each cell and its text. The default of a
+/// column added later is stored once and shown in every older row.
+pub const MAX_SQLITE_ANSWER_BYTES: u64 = 67_108_864
 priv const SQLITE_MAGIC: str = "SQLite format 3\0"
 
 @derive(Eq, Show)
@@ -42,8 +45,11 @@ priv struct SqliteShape { page: u64, usable: u64, pages: u64, encoding: u32 }
 
 priv struct SqliteColumn { name: str, real: bool, row_id: bool, missing: DataValue, computed: bool }
 
-/// What is left of the page visits one read may make.
-priv struct SqliteBudget { visits: u64 }
+/// What is left of the page visits one read may make, and of the bytes its
+/// cells may take: cells never overlap, so together they fit in the file.
+priv struct SqliteBudget { visits: u64, cells: u64 }
+
+priv fn SqliteBudget.whole(shape: SqliteShape) -> SqliteBudget { SqliteBudget { visits: shape.pages, cells: shape.pages * shape.page } }
 
 priv fn sqlite_shape(db: [u8]) -> SqliteShape fails { SqliteError } {
     if db.len < 100 { fail SqliteError.NotADatabase }
@@ -97,6 +103,10 @@ priv fn sqlite_payload(db: [u8], shape: SqliteShape, at: u64, end: u64, size: u6
         local = if spread <= most { spread } else { least }
     }
     if at + local > end { fail SqliteError.Malformed }
+    // Two bytes for the pointer, and no cell takes less than four.
+    let taken = 2 + (if local < 2 { 4 } else { local + 2 })
+    if taken > budget.cells { fail SqliteError.Malformed }
+    budget.cells -= taken
     let out = db[at..at + local].to_vec()
     if local == size { return out }
     if at + local + 4 > end { fail SqliteError.Malformed }
@@ -108,6 +118,8 @@ priv fn sqlite_payload(db: [u8], shape: SqliteShape, at: u64, end: u64, size: u6
         out.push_bytes(db[start + 4..start + 4 + take])
         next = std.bytes.load_u32_be(db, start).to_u64()
     }
+    // The last page points nowhere. In a chain that leads back into itself none does.
+    if next != 0 { fail SqliteError.Malformed }
     out
 }
 
@@ -306,6 +318,7 @@ priv fn sqlite_default(tokens: Vec<SqliteToken>, at: u64) -> DataValue {
 
 priv fn sqlite_columns(sql: str) -> Vec<SqliteColumn> fails { SqliteError } {
     let tokens = sqlite_tokens(sql)?
+    if tokens.len() > 1 && sqlite_word(tokens[1], "virtual") { fail SqliteError.Unsupported }
     let open: Option<u64> = .None
     let close: u64 = 0
     for i in 0..tokens.len() {
@@ -364,9 +377,8 @@ priv fn sqlite_columns(sql: str) -> Vec<SqliteColumn> fails { SqliteError } {
         if out.len() > 2_000 { fail SqliteError.Malformed }
     }
     if keyed is .Some(name) {
-        for i in 0..out.len() {
-            if sqlite_same(out[i].name, name) && sqlite_declares_integer(tokens, name) { out[i].row_id = true }
-        }
+        let integer = sqlite_declares_integer(tokens, name)
+        for i in 0..out.len() { if integer && sqlite_same(out[i].name, name) { out[i].row_id = true } }
     }
     if out.is_empty() { fail SqliteError.Malformed }
     out
@@ -397,7 +409,7 @@ priv fn sqlite_reads_as(value: DataValue, text: str) -> bool {
 pub fn parse_sqlite(db: [u8], query: SqliteQuery) -> DataTable fails { SqliteError } {
     let shape = sqlite_shape(db)?
     if query.limit == 0 || query.limit > MAX_SQLITE_ROWS { fail SqliteError.TooManyRows }
-    let budget = SqliteBudget { visits: shape.pages }
+    let budget = SqliteBudget.whole(shape)
     let root: Option<u64> = .None
     let sql: str = ""
     let schema = SqliteCursor { stack: [1] }
@@ -409,6 +421,8 @@ pub fn parse_sqlite(db: [u8], query: SqliteQuery) -> DataTable fails { SqliteErr
             if cells[0] is .String(kind) && kind == "view" { fail SqliteError.Unsupported }
             continue
         }
+        // SQLite allows a name once.
+        if root is .Some(_) { fail SqliteError.Malformed }
         if cells[3] is .Integer(page) && page > 0 { root = .Some(page.to_u64()) }
         if cells[4] is .String(text) { sql = text.clone() }
         // A virtual table has no pages of its own.
@@ -434,29 +448,39 @@ pub fn parse_sqlite(db: [u8], query: SqliteQuery) -> DataTable fails { SqliteErr
         for i in 0..columns.len() { if sqlite_same(columns[i].name, filter.column) && !columns[i].computed { wanted = .Some((i, filter.equals.clone())) } }
         if wanted is .None { fail SqliteError.NoColumn }
     }
+    // A computed column takes no place in the record.
+    let places: Vec<u64> = []
+    let stored: u64 = 0
+    for column in columns {
+        places.push(stored)
+        if !column.computed { stored += 1 }
+    }
     let rows: Vec<Vec<DataValue>> = []
-    budget.visits = shape.pages
+    budget = SqliteBudget.whole(shape)
+    let answer: u64 = 0
     let cursor = SqliteCursor { stack: [top] }
     while rows.len() < query.limit {
         let .Some(row) = sqlite_next(mut cursor, db, shape, mut budget)? else { break }
         let cells = sqlite_record(row.payload.view_of(), shape.encoding)?
-        // A computed column takes no place in the record.
-        let full: Vec<DataValue> = []
-        let at: u64 = 0
-        for column in columns {
-            if column.computed { full.push(.Null); continue }
-            let value = if at < cells.len() { cells[at].clone() } else { column.missing.clone() }
-            at += 1
-            if column.row_id && value is .Null { value = .Integer(sqlite_signed(row.id)) }
-            if column.real && value is .Integer(n) { value = .Float(n.to_f64()) }
-            full.push(value)
-        }
-        if wanted is .Some((i, text)) { if !sqlite_reads_as(full[i], text) { continue } }
+        if wanted is .Some((i, text)) { if !sqlite_reads_as(sqlite_cell(columns[i], places[i], cells, row.id), text) { continue } }
         let out: Vec<DataValue> = []
-        for i in picked { out.push(full[i].clone()) }
+        for i in picked {
+            let value = sqlite_cell(columns[i], places[i], cells, row.id)
+            answer += 16 + (if value is .String(text) { text.len() } else { 0 })
+            if answer > MAX_SQLITE_ANSWER_BYTES { fail SqliteError.TooLarge }
+            out.push(value)
+        }
         rows.push(out)
     }
     DataTable.new(headers, rows) catch { _ => fail SqliteError.Malformed }
+}
+
+/// What one stored column shows in a row whose record holds `cells`.
+priv fn sqlite_cell(column: SqliteColumn, place: u64, cells: Vec<DataValue>, id: u64) -> DataValue {
+    let value = if place < cells.len() { cells[place].clone() } else { column.missing.clone() }
+    if column.row_id && value is .Null { return .Integer(sqlite_signed(id)) }
+    if column.real && value is .Integer(n) { return .Float(n.to_f64()) }
+    value
 }
 
 priv fn sqlite_signed(raw: u64) -> i64 {

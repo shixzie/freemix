@@ -228,27 +228,14 @@ priv fn make_channel(p: freemix.model.Project, show: freemix.engine.ShowState, p
     }
     let dsp = freemix.model.StripDsp {}
     let plugins = freemix.model.PluginChain {}
-    let group: Option<u64> = .None
     for s in p.input_audio_strips {
         if s.input != row.id { continue }
         if (try s.plugins.validate()).is_err() { fail RenderError.Plugin }
         if (try s.dsp.validate()).is_err() { fail RenderError.Dsp }
         dsp = s.dsp.clone()
         plugins = s.plugins.clone()
-        group = s.group
     }
-    let group_gain: f32 = 1.0
-    let group_mute = false
-    let group_solo = false
-    let depth: u64 = 0
-    while group is .Some(g) {
-        if g == 0 || g > 4 || depth >= 4 { fail RenderError.Routing }
-        group_gain *= linear(p.audio_groups.groups[g-1].gain)
-        group_mute = group_mute || p.audio_groups.groups[g-1].muted
-        group_solo = group_solo || p.audio_groups.groups[g-1].soloed
-        group = p.audio_groups.groups[g-1].parent
-        depth += 1
-    }
+    let (group_gain, group_mute, group_solo) = strip_group_now(show, row)?
     let controls = row.strip.dsp
     let processor = prepare(effective(dsp, controls), plugins)?
     Channel {
@@ -257,6 +244,27 @@ priv fn make_channel(p: freemix.model.Project, show: freemix.engine.ShowState, p
         patch: patch_for(patches, row.id, heard, tone), tone, group_gain, group_mute, group_solo, dsp, plugins, controls, processor,
         alignment: delay(row.strip.delay_samples.to_u64())?, meter: freemix.audio.MeterState.new()
     }
+}
+
+/// The fader, mute and solo of the groups above a strip. They come from the
+/// show each block, as the buses' do, so all strips of a group move in the same
+/// block and nothing is built anew.
+priv fn strip_group_now(show: freemix.engine.ShowState, row: freemix.engine.ShowInput) -> (f32, bool, bool) fails { RenderError } {
+    let .Some(saved) = row.saved_strip else { return (1.0, false, false) }
+    let next = saved.group
+    let gain: f32 = 1.0
+    let muted = false
+    let soloed = false
+    let depth: u64 = 0
+    while next is .Some(g) {
+        if g == 0 || g > show.strip_groups.groups.len() || depth >= 4 { fail RenderError.Routing }
+        gain *= linear(show.strip_groups.groups[g - 1].gain)
+        muted = muted || show.strip_groups.groups[g - 1].muted
+        soloed = soloed || show.strip_groups.groups[g - 1].soloed
+        next = show.strip_groups.groups[g - 1].parent
+        depth += 1
+    }
+    (gain, muted, soloed)
 }
 
 priv fn check_controls(show: freemix.engine.ShowState) fails { RenderError } {
@@ -338,7 +346,7 @@ pub fn LiveAudio.new_patched(p: freemix.model.Project, show: freemix.engine.Show
     let n = ((RATE * rate.den + rate.num - 1) / rate.num) * 2
     if p.inputs.len() > 256 || p.input_audio_strips.len() > 256 || p.outputs.len() > 32
         || p.output_mix_minus.len() > 32 || p.logical_outputs.len() > 4 || p.output_aux_buses.len() > 32
-        || p.aux_buses.buses.len() != 7 || p.audio_groups.groups.len() != 4 { fail RenderError.Capacity }
+        || p.aux_buses.buses.len() != 7 || show.strip_groups.groups.len() != 4 { fail RenderError.Capacity }
     check_controls(show)?
     validate_routes(p)?
     let project = project_graph(p.audio_buses)?
@@ -513,6 +521,11 @@ pub fn LiveAudio.rebuild_patched(a: LiveAudio, p: freemix.model.Project, show: f
                 ch.meter = old.meter
                 // Nor may a repatched strip play its former channels.
                 if ch.patch.reads != old.patch.reads { break }
+                // A mute or fader that arrives together with a rebuild moves from
+                // the level that was last heard.
+                ch.fade = old.fade
+                ch.level = old.level
+                ch.sends = old.sends
                 if ch.plugins != old.plugins {
                     if ch.alignment.delay_frames == old.alignment.delay_frames { ch.alignment = old.alignment.clone() }
                     break

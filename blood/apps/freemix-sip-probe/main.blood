@@ -235,7 +235,7 @@ priv fn run(o: Options) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Clock, s
     }
     let setup = freemix.sip.SipSetup { agent: move config, silence_ms: o.silence_ms }
     print_line("{\"listening\":\"${at}\",\"media\":${media}}")
-    provide { freemix.sip.SipPeer.System } { provide { freemix.sip.SipWire.Live(sockets) } { provide { freemix.sip.SipDesk.Live(move setup, seed) } { talk(o) } } }
+    provide { freemix.sip.SipPeer.System, freemix.sip.SipTls.Off } { provide { freemix.sip.SipWire.Live(sockets) } { provide { freemix.sip.SipDesk.Live(move setup, seed) } { talk(o) } } }
     0
 }
 

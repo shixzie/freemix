@@ -130,6 +130,9 @@ priv layer WebAccessWhen(on: bool): freemix.web_access.WebAccess needs { freemix
         if on { freemix.web_access.WebAccess.publish(reach)? }
     }
     fn tls() -> Option<bool> { if on { freemix.web_access.WebAccess.tls() } else { .None } }
+    fn attempt(client: str, token: str, known: bool) -> Option<u64> {
+        if on { freemix.web_access.WebAccess.attempt(client, token, known) } else { .None }
+    }
     fn authenticate(token: str) -> Option<freemix.web_access.DeviceIdentity> {
         if on { freemix.web_access.WebAccess.authenticate(token) } else { .None }
     }
@@ -177,6 +180,9 @@ priv layer DataFeedsWhen(on: bool): DataFeeds needs { DataFeeds } {
     fn tick(now_ms: u64) { if on { DataFeeds.tick(now_ms) } }
     fn ready() -> Option<FeedBatch> { if on { DataFeeds.ready() } else { .None } }
     fn settle(batch: u64, outcome: FeedOutcome) -> bool { on && DataFeeds.settle(batch, outcome) }
+    fn zoom(source: str, stamp: str, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> ZoomPushAnswer {
+        if on { DataFeeds.zoom(source, stamp, signature, body, now_ms, wall_ms) } else { .Refused(.Unauthorized) }
+    }
     fn resume(mapping: str, revision: u64) -> bool { on && DataFeeds.resume(mapping, revision) }
     fn open_pushes(wall_ms: u64) { if on { DataFeeds.open_pushes(wall_ms) } }
     fn push(source: str, stamp: u64, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> FeedPushAnswer {
@@ -198,6 +204,15 @@ priv layer DataFeedsWhen(on: bool): DataFeeds needs { DataFeeds } {
     }
     fn desk() -> Option<FeedDeskView> { if on { DataFeeds.desk() } else { .None } }
     fn look(mapping: str, row: Option<u64>) -> Result<FeedSight, freemix.protocol.FeedDeskFault> { if on { DataFeeds.look(mapping, row) } else { .Err(.NotGranted) } }
+    fn grants() -> Result<freemix.protocol.FeedDeskGrants, freemix.protocol.FeedDeskFault> { if on { DataFeeds.grants() } else { .Err(.NotGranted) } }
+    fn change(ask: freemix.protocol.FeedDeskAsk, target: Option<FeedTarget>) -> Result<str, freemix.protocol.FeedDeskFault> {
+        if on { DataFeeds.change(ask, target) } else { .Err(.NotGranted) }
+    }
+    fn trial(source: freemix.protocol.FeedDeskSpec) -> Result<freemix.protocol.FeedDeskTest, freemix.protocol.FeedDeskFault> {
+        if on { DataFeeds.trial(source) } else { .Err(.NotGranted) }
+    }
+    fn unsaved() -> Option<(u64, str, str)> { if on { DataFeeds.unsaved() } else { .None } }
+    fn saved(edits: u64, text: Option<str>) { if on { DataFeeds.saved(edits, text) } }
     fn want_pictures(wanted: Vec<(str, str)>) -> Vec<(str, freemix.data.ProviderPicture)> { if on { DataFeeds.want_pictures(wanted) } else { [] } }
     fn claim_picture() -> Option<FeedPictureJob> { if on { DataFeeds.claim_picture() } else { .None } }
     fn finish_picture(job: FeedPictureJob, result: Result<freemix.social.Picture, freemix.social.PictureFault>) {

@@ -1,5 +1,13 @@
 # Sourced by data_NAME.sh from blood/: builds freemix-data-probe from the daemon's own sources.
 . tools/e2e/lib.sh
+# The studio's network, for servers that are reached by name: a name that leads to this machine itself is refused.
+LAN_ADDR=10.77.0.1
+export LAN_ADDR
+lan_up() {
+    command -v ip >/dev/null 2>&1 || apt-get install -y --no-install-recommends iproute2 >/dev/null 2>&1 || fail "iproute2 could not be installed"
+    ip address add "$LAN_ADDR/32" dev lo 2>/dev/null || ip address show dev lo | grep -q "$LAN_ADDR" || fail "the loopback interface takes no second address"
+}
+lan_down() { ip address del "$LAN_ADDR/32" dev lo 2>/dev/null || true; }
 build_probe() {
     tree="$FM_WORK/tree"
     mkdir -p "$tree/apps"
@@ -37,7 +45,7 @@ sql_install() {
 }
 sql_run() { # KIND DIR PORT KEY CERT: creates DIR on first use, then starts the server and waits for it
     kind=$1 dir=$2 port=$3
-    common="--no-defaults --user=nobody --datadir=$dir/data --port=$port --bind-address=127.0.0.1 --socket=$dir/sock --pid-file=$dir/pid --ssl-cert=$5 --ssl-key=$4"
+    common="--no-defaults --user=nobody --datadir=$dir/data --port=$port --bind-address=127.0.0.1,$LAN_ADDR --socket=$dir/sock --pid-file=$dir/pid --ssl-cert=$5 --ssl-key=$4"
     case "$kind" in
         mariadb) exe=/usr/sbin/mariadbd ;;
         *) exe="$SQL_HOME/$kind/usr/sbin/mysqld"; common="$common --mysqlx=OFF --secure-file-priv=NULL --lc-messages-dir=$SQL_HOME/$kind/usr/share/mysql-8.${kind#mysql8} --plugin-dir=$SQL_HOME/$kind/usr/lib/mysql/plugin" ;;

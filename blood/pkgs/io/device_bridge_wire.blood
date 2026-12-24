@@ -19,6 +19,8 @@ pub const BRIDGE_CONTROL_BYTES: u64 = 65_536
 pub const BRIDGE_MEDIA_TAIL: u64 = 40
 /// After the caps' queue: what the adapter takes beyond the first records of version 1.
 priv const BRIDGE_TAKES_SOUND: u8 = 1
+/// And that it can send captured pictures as opaque RGBA8.
+priv const BRIDGE_SHOW_READY: u8 = 2
 
 @derive(Copy, Eq, Show)
 pub enum BridgeKind { Hello, Caps, Open, Opened, Refused, Media, Status, Stop, Stopped, Sound }
@@ -90,9 +92,9 @@ pub struct BridgeReader {
 /// Admits media records of exactly this configuration.
 priv fn bridge_admit(mut r: BridgeReader, c: BridgeConfig) {
     let few = BRIDGE_RATE * c.mode.rate.den / c.mode.rate.num
-    r.least = bridge_picture_bytes(c) + BRIDGE_MEDIA_TAIL + few * c.channels * 4
+    r.least = bridge_record_bytes(c) + BRIDGE_MEDIA_TAIL + few * c.channels * 4
     r.most = r.least + c.channels * 4
-    r.picture = bridge_picture_bytes(c)
+    r.picture = bridge_record_bytes(c)
 }
 
 pub fn BridgeReader.advance(mut r: BridgeReader, n: u64) -> Option<BridgeRecord> fails { BridgeFault } {
@@ -340,7 +342,8 @@ pub fn bridge_encode_caps(c: BridgeCaps) -> Vec<u8> fails { BridgeFault } {
     out.push(if c.timecode { 1u8 } else { 0u8 })
     out.push(c.queue.to_u8())
     // One more byte only for those who need it: caps without it are the same as before there was a Sound.
-    if c.sound_alone { out.push(BRIDGE_TAKES_SOUND) }
+    let more = (if c.sound_alone { BRIDGE_TAKES_SOUND } else { 0u8 }) | (if c.show_ready { BRIDGE_SHOW_READY } else { 0u8 })
+    if more != 0 { out.push(more) }
     out
 }
 
@@ -375,7 +378,7 @@ pub fn bridge_decode_caps(move payload: Vec<u8>) -> BridgeCaps fails { BridgeFau
     BridgeCaps {
         direction, key: move key, adapter: move adapter, model: move model, modes: move modes, pixels: move pixels,
         channels: move channels, references: move references, alphas: move alphas, timecode, queue,
-        sound_alone: more & BRIDGE_TAKES_SOUND.to_u64() != 0,
+        sound_alone: more & BRIDGE_TAKES_SOUND.to_u64() != 0, show_ready: more & BRIDGE_SHOW_READY.to_u64() != 0,
     }
 }
 
@@ -390,6 +393,8 @@ pub fn bridge_encode_config(c: BridgeConfig) -> Vec<u8> fails { BridgeFault } {
     out.push(bridge_alpha_code(c.alpha))
     out.push(if c.timecode { 1u8 } else { 0u8 })
     out.push(c.queue.to_u8())
+    // Only ever sent to an adapter whose caps offer it.
+    if c.ready { out.push(1u8) }
     out
 }
 
@@ -400,6 +405,7 @@ pub fn bridge_decode_config(move payload: Vec<u8>) -> BridgeConfig fails { Bridg
         reference: bridge_reference(f.number(1)?)?, alpha: bridge_alpha(f.number(1)?)?, timecode: f.flag()?,
         queue: f.number(1)?,
     }
+    if f.at < f.data.len() { c.ready = f.flag()? }
     f.done()?
     bridge_check(c)?
     c
@@ -461,7 +467,7 @@ pub struct BridgeMedia {
 /// Picture, sound, then a fixed tail: the picture's storage is reused. `alone`: sound without its picture.
 pub fn bridge_encode_media(c: BridgeConfig, move m: BridgeMedia, alone: bool = false) -> Vec<u8> fails { BridgeFault } {
     let (first, count) = bridge_samples(c.mode.rate, m.frame)?
-    if m.picture.len() != (if alone { 0 } else { bridge_picture_bytes(c) }) { fail BridgeFault.Size }
+    if m.picture.len() != (if alone { 0 } else { bridge_record_bytes(c) }) { fail BridgeFault.Size }
     if m.sound.len() != count * c.channels { fail BridgeFault.Audio }
     if m.timecode is .Some(t) {
         if !c.timecode || !bridge_timecode_ok(t, c.mode.rate) { fail BridgeFault.Timecode }
@@ -484,7 +490,7 @@ pub fn bridge_encode_media(c: BridgeConfig, move m: BridgeMedia, alone: bool = f
 }
 
 pub fn bridge_decode_media(c: BridgeConfig, move payload: Vec<u8>, alone: bool = false) -> BridgeMedia fails { BridgeFault } {
-    let size = if alone { 0 } else { bridge_picture_bytes(c) }
+    let size = if alone { 0 } else { bridge_record_bytes(c) }
     if payload.len() < size + BRIDGE_MEDIA_TAIL { fail BridgeFault.Size }
     let body = payload.len() - BRIDGE_MEDIA_TAIL
     let f = BridgeFields { data: payload[body..].to_vec() }

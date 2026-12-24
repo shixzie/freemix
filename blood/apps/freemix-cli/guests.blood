@@ -80,6 +80,7 @@ priv fn guest_token(command: freemix.protocol.GuestLobbyCommand) -> str {
         .Close => "guest_close", .Invite { .. } => "guest_invite", .Revoke { .. } => "guest_revoke", .Admit { .. } => "guest_admit",
         .Remove { .. } => "guest_remove", .Allow { .. } => "guest_allow", .Return { .. } => "guest_return", .Talkback { .. } => "guest_talk",
         .Say { .. } => "guest_say", .MakeGroup { .. } => "guest_group", .DropGroup { .. } => "guest_ungroup", .Withdraw { .. } => "guest_withdraw",
+        .Rename { .. } => "guest_rename",
     }
 }
 

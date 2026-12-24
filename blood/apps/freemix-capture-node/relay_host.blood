@@ -341,7 +341,7 @@ priv fn host_feeds(mut h: RelayHost, now_ns: u64) -> bool
 }
 
 /// Plays what the studio sent since the last turn.
-priv fn host_speak(mut h: RelayHost, now_ns: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, freemix.process.Processes } {
+priv fn host_speak(mut h: RelayHost, now_ns: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, freemix.process.Processes, freemix.devices.ProducerAudio } {
     let .Some(s) = h.speaker.take() else { return }
     let blocks = h.node.take_heard()
     if speaker_turn(mut s, mut h.retiring, blocks, now_ns) is .Some(text) { host_trouble(mut h, text) }
@@ -350,7 +350,7 @@ priv fn host_speak(mut h: RelayHost, now_ns: u64) needs { std.sys.Fs, std.sys.En
 
 /// One turn, without waiting. True if there may be more to do right away.
 priv fn host_step(mut h: RelayHost, now_ns: u64) -> bool
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, freemix.process.Processes, ScreenAccess, Desktop, std.tasks.Tasks, freemix.capture_node.RelayLink } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, freemix.process.Processes, ScreenAccess, Desktop, freemix.devices.ProducerAudio, std.tasks.Tasks, freemix.capture_node.RelayLink } {
     let before = h.node.status().sent_bytes
     host_reap(mut h.retiring)
     host_look(mut h, now_ns / 1_000_000)
@@ -375,7 +375,7 @@ priv fn host_step(mut h: RelayHost, now_ns: u64) -> bool
 }
 
 /// Ends every capture and closes the connection.
-priv fn host_finish(mut h: RelayHost, now_ns: u64) needs { freemix.process.Processes, Desktop, freemix.capture_node.RelayLink } {
+priv fn host_finish(mut h: RelayHost, now_ns: u64) needs { freemix.process.Processes, Desktop, freemix.devices.ProducerAudio, freemix.capture_node.RelayLink } {
     h.node.stop(now_ns)
     for s in h.shares { Desktop.close(s.feed) }
     h.shares = []
@@ -391,7 +391,7 @@ priv fn host_finish(mut h: RelayHost, now_ns: u64) needs { freemix.process.Proce
 
 priv fn relay_run(options: freemix.capture_node.RelayHostOptions) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, freemix.process.Processes, ScreenAccess,
-        Desktop, std.tasks.Tasks, freemix.capture_node.RelayLink } {
+        Desktop, freemix.devices.ProducerAudio, std.tasks.Tasks, freemix.capture_node.RelayLink } {
     // Sealed, the studio knows this machine by its key.
     let token: str = ""
     if options.token_file is .Some(path) {
@@ -409,7 +409,8 @@ priv fn relay_run(options: freemix.capture_node.RelayHostOptions) -> u8
         return 2
     }
     if options.speaker is .Some(sink) {
-        let .Some(program) = host_program(options.speaker_player ?? "") else {
+        let program: Option<HostProgram> = if options.speaker_player is .Some(path) { host_program(path) } else { .None }
+        if options.speaker_player.is_some() && program.is_none() {
             host_say("the speaker's player must be an executable file that other users cannot change")
             return 2
         }
@@ -458,7 +459,7 @@ priv fn relay_show_code(key_dir: str, fresh: bool) -> u8 needs { std.sys.Fs, std
 
 /// Loopback in the clear with a token, or sealed for exactly one studio.
 priv fn relay_run_linked(options: freemix.capture_node.RelayHostOptions) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    needs { freemix.devices.ProducerAudio, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals,
         freemix.process.Processes, ScreenAccess, Desktop, std.tasks.Tasks } {
     let .Some(seal) = options.seal else {
         return provide { freemix.capture_node.RelaySeal.Nothing } {

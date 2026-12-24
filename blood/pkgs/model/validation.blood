@@ -620,6 +620,7 @@ priv fn validate_lifecycle_report(project: Project, mut errors: Vec<ValidationEr
     catch { e => errors.push(map_model_error(Option.None, e, "production_clock_zones")) }
     try { validate_production_clock_runs(project.production_clocks, project.production_clock_runs)? }
     catch { e => errors.push(map_model_error(Option.None, e, "production_clock_runs")) }
+    try { validate_output_ceilings(project.output_ceilings)? } catch { e => errors.push(map_model_error(Option.None, e, "output_ceilings")) }
     if project.house_timecode is .Some(row) {
         try { validate_house_timecode(row, project.input_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "house_timecode")) }
     }

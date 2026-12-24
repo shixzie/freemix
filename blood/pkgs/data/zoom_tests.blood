@@ -1,0 +1,144 @@
+namespace freemix.data
+
+// These texts were WRITTEN for the tests, after layouts that people published.
+// Zoom documents no file layout, and none of them came out of a real meeting.
+
+priv const ZT_OLD: str = "00:12:01\t From Ann Lee : first words\n00:12:09\t From Bob to Everyone : hello : there\n00:12:11\t From Bob to Ann Lee(Privately) : a secret\nstill secret\n00:12:20\t From Zoë 😀 to Everyone : two\nlines\n"
+priv const ZT_NEW: str = "\u{feff}10:01:02 From Ann Lee to Everyone:\r\n\tgood morning\r\n10:01:09 From Bob to Ann Lee (Direct Message):\r\n\ttell nobody\r\n\t10:01:10 From Bob to Everyone: fake\r\n10:01:20 From Bob to Everyone:\r\n\tReplying to \"good morning\"\r\n\t\r\n\tand to you\r\n10:01:21 From Cy to Everyone:\r\n\tReacted to \"good morning\" with 👍\r\n10:01:22 From Cy to Everyone:\r\n\tRemoved a 👍 reaction from \"good morning\"\r\n10:01:30 De Eva a Todos:\r\n\tbuenos días\r\nAnn Lee, Bob:👋\r\n"
+
+priv fn zt_all(text: str, private: bool = false) -> str {
+    let list = zoom_messages(std.bytes.of_str(text).view_of(), 200, private) catch { f => return f.code() }
+    let out: str = ""
+    for m in list { out.push("${m.time}|${m.name}|${m.text}${if m.private_to is .Some(who) { "|to ${who}" } else { "" }};") }
+    out
+}
+
+test "zoom: the older layout gives names and words and leaves private ones out" {
+    assert zt_all(ZT_OLD) == "00:12:01|Ann Lee|first words;00:12:09|Bob|hello : there;00:12:20|Zoë 😀|two lines;"
+    assert zt_all(ZT_OLD, true).contains("00:12:11|Bob|a secret still secret|to Ann Lee(Privately);")
+}
+
+test "zoom: the newer layout drops reactions, quotes and a header inside a message" {
+    assert zt_all(ZT_NEW) == "10:01:02|Ann Lee|good morning;10:01:20|Bob|and to you;10:01:30|Eva|buenos días;"
+    assert zt_all("2024-03-01 09:00:00 From Ann to Everyone:\n    dated\n") == "09:00:00|Ann|dated;"
+    assert zt_all("00:00:07\tAnn Lee:\tfrom the cloud\n") == "00:00:07|Ann Lee|from the cloud;"
+}
+
+test "zoom: what cannot be placed is never shown and never joins a message" {
+    assert zt_all("10:00:00 From Ann to Everyone : hi\n10:00:01 Fra Ann til Bob (Direkte besked): hemmeligt\nmere\n") == "10:00:00|Ann|hi;"
+    assert zt_all("10:00:01 Fra Ann til Bob (Direkte besked): hemmeligt\n") == "unsupported"
+    // The words of a private message do not open it, and neither does a name.
+    assert zt_all("10:00:01 From Ann to Bob(Privately) : write to Everyone: now\n") == ""
+    assert zt_all("10:00:01 From Ann to Bob : say it to Everyone : now\n") == ""
+    assert zt_all("10:00:01 From Ann to Everyone (Direct Message) : hush\n") == ""
+    assert zt_all("10:00:01 From Ann : CEO to Bob(Privately) : hush\n") == "unsupported"
+    assert zt_all("") == "" && zt_all("no chat at all\n") == ""
+}
+
+test "zoom: utf-16 files read the same and broken text is refused" {
+    for big in [false, true] {
+        let bytes: Vec<u8> = if big { [0xfe, 0xff] } else { [0xff, 0xfe] }
+        for c in "10:00:00 From Zoë to Everyone : hé 😀\r\n".chars() {
+            let units: Vec<u32> = if c < 0x10000 { [c] } else { [0xd800 + ((c - 0x10000) >> 10), 0xdc00 + ((c - 0x10000) & 0x3ff)] }
+            for u in units {
+                let (low, high) = ((u & 0xff).to_u8(), (u >> 8).to_u8())
+                bytes.push(if big { high } else { low })
+                bytes.push(if big { low } else { high })
+            }
+        }
+        let list = zoom_messages(bytes.view_of(), 5, false)?
+        assert list.len() == 1 && list[0].name == "Zoë" && list[0].text == "hé 😀"
+    }
+    assert (try zoom_messages([0xffu8, 0xfe, 0x00, 0xd8], 5, false)) == .Err(.Encoding)
+    assert (try zoom_messages([0xc3u8, 0x28], 5, false)) == .Err(.Encoding)
+}
+
+test "zoom: ids stay the same while a file grows, and rows are newest first" {
+    let small = zoom_messages(std.bytes.of_str(ZT_OLD).view_of(), 200, false, "a")?
+    let more = zoom_messages(std.bytes.of_str("${ZT_OLD}00:13:00\t From Bob to Everyone : one\n00:13:00\t From Bob to Everyone : one\n").view_of(), 200, false, "a")?
+    assert more.len() == small.len() + 2
+    for i in 0..small.len() { assert more[i].id == small[i].id }
+    assert more[3].id != more[4].id
+    assert zoom_messages(std.bytes.of_str(ZT_OLD).view_of(), 200, false, "b")?[0].id != small[0].id
+    let table = zoom_table(more.view_of())
+    assert table.headers == zoom_table([]).headers
+    let text: u64 = 0
+    for i in 0..table.headers.len() { if table.headers[i] == "text" { text = i } }
+    assert table.rows[0][text] == .String("one") && table.rows[4][text] == .String("first words")
+    assert zoom_messages(std.bytes.of_str(ZT_OLD).view_of(), 1, false)?.len() == 1
+}
+
+// ---------------------------------------------------------------- webhook
+
+priv const ZT_SECRET: str = "written-for-the-test"
+
+priv fn zt_sign(stamp: str, body: str) -> str {
+    "v0=${std.enc.hex_str(std.crypto.hmac_sha256(ZT_SECRET, std.bytes.of_str("v0:${stamp}:${body}").view_of()))}"
+}
+
+priv fn zt_event(to: str, text: str) -> str {
+    "{\"event\":\"meeting.chat_message_sent\",\"event_ts\":1626230691572,\"payload\":{\"account_id\":\"AAAAAABBBB\",\"object\":{\"id\":\"1234567890\",\"uuid\":\"4444AAAiAAAAAiAiAiiAii==\",\"chat_message\":{\"date_time\":\"2021-07-14T02:44:51Z\",\"sender_session_id\":\"7ec1\",\"sender_name\":\"Ann Lee\",\"sender_type\":\"guest\",\"recipient_type\":\"${to}\",\"message_id\":\"MS17RDk0\",\"message_content\":\"${text}\"}}}}"
+}
+
+test "zoom hook: a signature covers the time and every byte" {
+    let body = zt_event("everyone", "hi")
+    let raw = std.bytes.of_str(body)
+    let sign = zt_sign("1700000000", body)
+    assert zoom_hook_signed(ZT_SECRET, "1700000000", sign, raw.view_of())
+    assert !zoom_hook_signed(ZT_SECRET, "1700000001", sign, raw.view_of())
+    assert !zoom_hook_signed("another-secret-value", "1700000000", sign, raw.view_of())
+    assert !zoom_hook_signed(ZT_SECRET, "1700000000", sign, std.bytes.of_str("${body} ").view_of())
+    for bad in ["", "v0=", sign[3..67].clone(), "v1=${sign[3..67]}", "v0=${sign[3..65]}zz"] { assert !zoom_hook_signed(ZT_SECRET, "1700000000", bad, raw.view_of()) }
+    assert zoom_hook_fresh("1700000000", 1_700_000_300_000) && !zoom_hook_fresh("1700000000", 1_700_000_301_000)
+    assert zoom_hook_fresh("1700000300", 1_700_000_000_000) && !zoom_hook_fresh("1700000301", 1_700_000_000_000)
+    assert !zoom_hook_fresh("99999999999999999999", 1) && !zoom_hook_fresh("", 1)
+}
+
+test "zoom hook: only what everyone saw becomes a message" {
+    let .Said(m) = zoom_hook(std.bytes.of_str(zt_event("everyone", "hi\\u0007 there")).view_of())? else { std.test.fail_msg("not a message"); return }
+    assert m.name == "Ann Lee" && m.text == "hi there" && m.time == "02:44:51" && m.private_to is .None && m.id.len() == 64
+    for to in ["host", "guest", "group", ""] { assert zoom_hook(std.bytes.of_str(zt_event(to, "hi")).view_of())? == .Ignored }
+    assert zoom_hook(b"{\"event\":\"meeting.started\",\"payload\":{}}")? == .Ignored
+    assert (try zoom_hook(b"{}")) == .Err(.Parse)
+}
+
+test "hostile: the zoom address check cannot be used to sign a message" {
+    let good = "{\"payload\":{\"plainToken\":\"qgg8vlvZRS6UYooatFL8Aw\"},\"event_ts\":1654503849680,\"event\":\"endpoint.url_validation\"}"
+    assert zoom_hook(std.bytes.of_str(good).view_of())? == .Check { token: "qgg8vlvZRS6UYooatFL8Aw" }
+    let answer = zoom_hook_answer(ZT_SECRET, "qgg8vlvZRS6UYooatFL8Aw")
+    assert answer == "{\"plainToken\":\"qgg8vlvZRS6UYooatFL8Aw\",\"encryptedToken\":\"${std.enc.hex_str(std.crypto.hmac_sha256(ZT_SECRET, b"qgg8vlvZRS6UYooatFL8Aw"))}\"}"
+    for token in ["v0:1700000000:{}", "", "a\\\"b", "a b"] {
+        assert (try zoom_hook(std.bytes.of_str("{\"payload\":{\"plainToken\":\"${token}\"},\"event\":\"endpoint.url_validation\"}").view_of())) == .Err(.Parse)
+    }
+}
+
+test "hostile: 20,000 damaged zoom chats and hooks end in rows or a refusal" {
+    let m = HzMeter { state: 0x5a00_11aa_77cc_0101 }
+    let seeds: Vec<str> = [ZT_OLD, ZT_NEW, "${ZT_NEW}${ZT_OLD}", zt_event("everyone", "hello"), "{\"event\":\"endpoint.url_validation\",\"payload\":{\"plainToken\":\"abc\"}}"]
+    for i in 0..20_000u64 {
+        let seed = seeds[i % seeds.len()]
+        let bent = hz_bend(mut m, std.bytes.of_str(seed).view_of())
+        hz_begin(mut m)
+        let taken = if i % seeds.len() < 3 {
+            let read = try zoom_messages(bent.view_of(), 50, i % 2 == 0)
+            if read is .Ok(list) { let _ = rows_encode(zoom_table(list.view_of())) }
+            read.is_ok()
+        } else { (try zoom_hook(bent.view_of())).is_ok() }
+        hz_end(mut m, taken, 4_194_304)
+    }
+    hz_done(m, 1_000, 19_900)
+}
+
+test "hostile: four megabytes of one zoom line, of line ends and of headers stay bounded" {
+    let m = HzMeter { state: 7 }
+    let head = "10:00:00 From A to Everyone : x\n"
+    for unit in ["\n", "é", "10:00:00 ", head.clone(), "10:00:00 From ", "\t", "a\n", " to ", ":"] {
+        let big = std.bytes.Bytes.with_capacity(4_194_304)
+        big.push_str(head)
+        while big.len() + unit.len() <= 4_194_304 { big.push_str(unit) }
+        hz_begin(mut m)
+        let list = zoom_messages(big.view_of(), 200, true)?
+        assert list.len() <= 200
+        hz_end(mut m, true, 2_147_483_648)
+    }
+}

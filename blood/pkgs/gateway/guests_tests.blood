@@ -1,0 +1,155 @@
+namespace freemix.gateway
+
+// The Guests page against a lobby that only the desk below knows. The daemon's
+// own rules are proved in `freemixd`'s `web_desk_hostile_tests`.
+
+/// Every command that reached the show, as text.
+priv service GuestsProbe {
+    fn sent() -> Vec<str>
+    fn note(command: str)
+}
+
+priv layer GuestsLog: GuestsProbe {
+    let calls: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn sent() -> Vec<str> { calls.with { c => c.clone() } }
+    fn note(command: str) { calls.with { mut c => c.push(command.clone()) } }
+}
+
+/// Guest 3 waits, guest 4 is admitted in lobby 7. An open lobby unless `open` is false.
+priv layer GuestsShow(open: bool): freemix.ingress.Editors needs { freemix.ingress.Editors, GuestsProbe } {
+    fn page_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
+        -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> { .None }
+    fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer {
+        let .GuestLobby(request) = message else { return .Missing }
+        if !caller.web || !(caller.role is .Operator | .Admin) { return .Denied }
+        let reply: freemix.protocol.GuestLobbyReply = match request.action {
+            .Status { .. } => .Status { status: gp_status(open) },
+            .Run { command, .. } => {
+                GuestsProbe.note(std.json.encode(command))
+                if command is .Remove { .. } { .Refused { refusal: .Unknown } } else { .Done }
+            }
+            .Open => return .Denied,
+        }
+        .Page(.GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: request.request_id.clone(), reply }))
+    }
+    ..
+}
+
+priv fn gp_status(open: bool) -> freemix.protocol.GuestLobbyStatus {
+    let chat = freemix.protocol.GuestChatPage { rows: [], cursor: 0, more: false, gap: false }
+    if !open { return freemix.protocol.GuestLobbyStatus { lobby: .None, people: [], invites: [], groups: [], chat } }
+    let waits = freemix.protocol.GuestPerson { guest: 3, name: "<b>Ana</b>", slot: .None, connected: true, grant: freemix.protocol.GuestGrantSet {}, talkback: false,
+        video: .Program, audio: .Master, report: .None, report_age_ms: .None, lag_ms: .Some(80), media: false }
+    let report = freemix.protocol.GuestDeviceReport { camera: .Ready, microphone: .PermissionDenied, speaker: .Ready, audio_on: false, video_on: true, loss_permille: .Some(12) }
+    let inside = freemix.protocol.GuestPerson { guest: 4, name: "Bo", slot: .Some(2), grant: freemix.protocol.GuestGrantSet { audio: true, screen: .Some(9) },
+        video: .Input { input: freemix.protocol.WireInputId { value: 2 } }, audio: .Aux { number: 3 }, report: .Some(report),
+        channels: [freemix.protocol.GuestChannel { number: 3, name: "Floor <i>", muted: false, page: true }], ..waits }
+    let said = freemix.protocol.GuestChatRow { id: 11, sender: 1, sender_name: "Producer", to: .Group { group: 1 }, sent_at_ms: 5, body: .Some("On in ten <script>x</script>") }
+    let reply = freemix.protocol.GuestChatRow { id: 12, sender: 4, sender_name: "Bo", to: .Guest { guest: 1 }, sent_at_ms: 6, body: .Some("Ready") }
+    chat.rows = [said, reply]
+    freemix.protocol.GuestLobbyStatus { lobby: .Some(7), people: [waits, inside], invites: [], open_invites: 5, groups: [], chat }
+}
+
+priv fn gp_do(server: http.TestServer, jar: str, csrf: str, form: str) -> (u16, RoomReply) needs { http.Exchange } {
+    let res = server.call(post("/desk/do", jar, "csrf=${csrf}&page=%2Fguests&lobby=7&${form}"))
+    let reply = std.json.decode<RoomReply>(res.body_text() ?? "") catch { _ => RoomReply { ok: false, why: "unreadable" } }
+    (res.status, move reply)
+}
+
+test "web guests: the page shows people, health and the number of links, in both languages" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off, GuestsLog } {
+        provide { MixerMeters, GuestsShow(true) } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            assert !server.get("/guests").body_text()?.contains("Ana")
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            for lang in ["en", "es"] {
+                let html = page_text(server, "/guests?lang=${lang}", jar)
+                assert wg_check("guests ${lang}", html) >= 15
+                wg_help("guests ${lang}", html)
+                assert html.contains("&lt;b&gt;Ana") && !html.contains("<b>Ana") && html.contains("<bdi id='links'>5</bdi>")
+                assert html.contains("value='input-2' selected") && html.contains("value='aux-3' selected") && html.contains("1.2 %") && html.contains("80 ms")
+                // The newest message first, and markup in one is text.
+                let ready = std.text.find(html, "Ready</span>") ?? 0
+                assert ready > 0 && ready < (std.text.find(html, "On in ten &lt;script&gt;x") ?? 0) && !html.contains("On in ten <script")
+                assert html.contains("3 · Floor &lt;i&gt;") && html.contains("/listen?lang=${lang}")
+                // No way to open, close, invite or revoke, and where that is done instead.
+                for op in ["open", "close", "invite", "revoke"] { assert !html.contains("data-op='guest-${op}") }
+                assert html.contains("Studio") && !html.contains("fmg1_")
+            }
+            let page = server.call(get("/guests", jar))
+            wg_policy("guests", page, page.body_text()?)
+        } } }
+    }
+}
+
+test "web guests: a press changes only what it names" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off, GuestsLog } {
+        provide { MixerMeters, GuestsShow(true) } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let key = rm_key(page_text(server, "/guests", jar))
+            let expect: Vec<(str, freemix.protocol.GuestLobbyCommand)> = [
+                ("guest=3&op=guest-admit", .Admit { guest: 3, grant: freemix.protocol.GuestGrantSet { audio: true, video: true } }),
+                ("guest=3&op=guest-admit-hold", .Admit { guest: 3, grant: freemix.protocol.GuestGrantSet {} }),
+                ("guest=4&op=guest-camera&on=1", .Allow { guest: 4, grant: freemix.protocol.GuestGrantSet { audio: true, video: true, screen: .Some(9) } }),
+                ("guest=4&op=guest-mic&on=0", .Allow { guest: 4, grant: freemix.protocol.GuestGrantSet { screen: .Some(9) } }),
+                ("guest=4&op=guest-hold", .Allow { guest: 4, grant: freemix.protocol.GuestGrantSet {} }),
+                ("guest=4&op=guest-rename&name=+Bo+Ruiz+", .Rename { guest: 4, name: "Bo Ruiz" }),
+                ("guest=4&op=guest-return&picture=input-1&sound=output-2", .Return { guest: 4, video: .Input { input: freemix.protocol.WireInputId { value: 1 } }, audio: .Output { number: 2 } }),
+            ]
+            for row in expect {
+                let (status, reply) = gp_do(server, jar, key, row.0)
+                let sent = GuestsProbe.sent()
+                assert status == 200 && reply.ok && !sent.is_empty() && sent[sent.len() - 1] == std.json.encode(row.1)
+            }
+            std.sys.Clock.Test.advance(std.time.millis(2_000))
+            let once = "0123456789abcdef0123456789abcdef"
+            for (to, address) in [("guest-4", freemix.protocol.GuestAddress.Guest { guest: 4 }), ("everyone", .Group { group: 1 })] {
+                assert gp_do(server, jar, key, "op=guest-say&once=${once}&to=${to}&body=+%3Cb%3Eten+seconds%3C%2Fb%3E+").1.ok
+                let sent = GuestsProbe.sent()
+                assert sent[sent.len() - 1] == std.json.encode(freemix.protocol.GuestLobbyCommand.Say { to: address, body: "<b>ten seconds</b>" })
+            }
+            // The longest message fits the form in the worst spelling.
+            assert gp_do(server, jar, key, "op=guest-say&once=${once}&to=guest-4&body=${"%D9%81".repeat(1_000)}").1.ok
+            let before = GuestsProbe.sent().len()
+            for form in ["to=guest-4&body=x", "once=${once}&to=&body=x", "once=${once}&to=guest-1&body=x", "once=${once}&to=group-2&body=x", "once=${once}&to=guest-4&body=+",
+                "once=${once}&to=guest-4&body=${"a".repeat(2_001)}"] { assert !gp_do(server, jar, key, "op=guest-say&${form}").1.ok }
+            std.sys.Clock.Test.advance(std.time.millis(2_000))
+            // Another lobby, no such guest, a bad name, a made-up return, and what the page never does.
+            let other = server.call(post("/desk/do", jar, "csrf=${key}&page=%2Fguests&lobby=8&guest=4&op=guest-hold")).body_text()?
+            assert other.contains("This is another lobby now")
+            for form in ["guest=9&op=guest-hold", "guest=4&op=guest-rename&name=+", "guest=4&op=guest-return&picture=input-0&sound=master",
+                "guest=4&op=guest-return&picture=program&sound=aux-8", "guest=4&op=guest-invite", "guest=4&op=guest-open", "op=guest-hold"] {
+                assert !gp_do(server, jar, key, form).1.ok
+            }
+            let after = GuestsProbe.sent().len()
+            assert after == before
+            std.sys.Clock.Test.advance(std.time.millis(2_000))
+            assert gp_do(server, jar, key, "guest=4&op=guest-remove").1.why.starts_with("This guest is gone.|")
+            assert server.call(post("/desk/do", jar, "csrf=0&page=%2Fguests&lobby=7&guest=4&op=guest-hold")).status == 403
+            assert server.call(post("/desk/do", "", "csrf=${key}&page=%2Fguests&lobby=7&guest=4&op=guest-hold")).status == 401
+            assert server.call(get("/desk/do", jar)).status == 405
+        } } }
+    }
+}
+
+test "web guests: other roles see no guest, and a closed lobby says who opens it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off, GuestsLog } {
+        provide { MixerMeters, GuestsShow(false) } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let shut = page_text(server, "/guests", extract(authenticate(server, "switch"), COOKIE))
+            assert shut.contains("The lobby is closed") && shut.contains("An administrator opens the lobby") && !shut.contains("id='links'")
+            let jar = extract(authenticate(server, "watch"), COOKIE)
+            let html = page_text(server, "/guests", jar)
+            assert html.contains("Guests need an operator.") && !html.contains("<h2>The lobby is")
+            assert gp_do(server, jar, rm_key(html), "guest=4&op=guest-hold").1.why.starts_with("Your role") && GuestsProbe.sent().is_empty()
+            assert gp_do(server, jar, rm_key(html), "op=guest-say&once=0123456789abcdef0123456789abcdef&to=everyone&body=x").1.why.starts_with("Your role") && GuestsProbe.sent().is_empty()
+        } } }
+    }
+}

@@ -85,7 +85,7 @@ test "surface profiles: Studio adds a controller, learns a fader and binds it wi
         let _ = spt_serve(mut r)?
         assert surface_page_off(r.page.state, r.page.data, SP_BIND).en.contains("Choose")
         let uses = surface_page_uses(pick, [(4, "Cámara")])
-        assert uses.len() == 9 && surface_use_title(uses[0], [(4, "Cámara")], .Es) == "Fader: Nivel de Cámara"
+        assert uses.len() == 13 && surface_use_title(uses[0], [(4, "Cámara")], .Es) == "Fader: Nivel de Cámara"
         r.page.state.use = .Some(uses[0].clone())
         assert spt_press(mut r, SP_BIND)
         let bind = spt_serve(mut r)?

@@ -289,12 +289,21 @@ priv fn hardware_encoder(name: str) -> bool {
 /// screens, pages and OMT senders keep a time of their own and only count their sound, so they are not named.
 priv fn input_looks(live: MediaState) -> Vec<freemix.daemon_statistics.InputLook> {
     let out: Vec<freemix.daemon_statistics.InputLook> = []
-    for f in live.feeds { if f.video && !f.closed { out.push(freemix.daemon_statistics.InputLook { input: f.id.value, without: f.status.underruns }) } }
-    for f in live.srt.feeds { if f.health.pictures > 0 { out.push(freemix.daemon_statistics.InputLook { input: f.id.value, without: f.health.underruns }) } }
-    for f in live.publishers.feeds { if f.health.pictures > 0 { out.push(freemix.daemon_statistics.InputLook { input: f.plan.grant.input, without: f.health.underruns }) } }
-    for d in live.discs.slots { if d.health.pictures > 0 { out.push(freemix.daemon_statistics.InputLook { input: d.id.value, without: d.health.underruns }) } }
-    for i in live.images.inputs { out.push(freemix.daemon_statistics.InputLook { input: i.status.input, without: i.status.underruns }) }
+    // Readers outside `Sources` hold RGBA8 of the canvas: what waits and the one that arrives.
+    let size = if live.roster.canvas is .Some(c) { c.width * c.height * 4 } else { 0 }
+    for f in live.feeds { if f.video && !f.closed { out.push(freemix.daemon_statistics.InputLook { input: f.id.value, without: f.status.underruns, waiting: f.status.buffered, bytes: f.status.picture_bytes }) } }
+    for f in live.srt.feeds { if f.health.pictures > 0 { out.push(freemix.daemon_statistics.InputLook { input: f.id.value, without: f.health.underruns, waiting: f.health.buffered, bytes: (f.health.buffered + 1) * size }) } }
+    for f in live.publishers.feeds { if f.health.pictures > 0 { out.push(freemix.daemon_statistics.InputLook { input: f.plan.grant.input, without: f.health.underruns, waiting: f.health.buffered, bytes: (f.health.buffered + 1) * size }) } }
+    for d in live.discs.slots { if d.health.pictures > 0 { out.push(freemix.daemon_statistics.InputLook { input: d.id.value, without: d.health.underruns, waiting: d.health.buffered, bytes: (d.health.buffered + 1) * size }) } }
+    for i in live.images.inputs { out.push(freemix.daemon_statistics.InputLook { input: i.status.input, without: i.status.underruns, waiting: i.status.buffered, bytes: i.status.buffered * size }) }
     out
+}
+
+/// Admitted OMT senders whose address the directory gives to another name too.
+priv fn omt_claims(live: MediaState) -> u64 {
+    let n: u64 = 0
+    for feed in live.omt.feeds { if feed.claimed { n += 1 } }
+    n
 }
 
 /// Encoders that run now, and the folders they and the replay write to.
@@ -331,10 +340,10 @@ priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<D
         health_due(watch, now_ms)
     }
     if !due { return }
-    let (status, sync, free, starts, helpers, facts, looks, clock) = media.with { live =>
+    let (status, sync, free, starts, helpers, facts, looks, clock, claimed) = media.with { live =>
         let status = describe_media(live)
         let facts = show_facts(live, status)
-        (status, sync_readings(live), live.disk.available, helper_starts(live), helper_count(live), facts, input_looks(live), timecode_trouble(live.timecode) ?? TimecodeTrouble {})
+        (status, sync_readings(live), live.disk.available, helper_starts(live), helper_count(live), facts, input_looks(live), timecode_trouble(live.timecode) ?? TimecodeTrouble {}, omt_claims(live))
     }
     let host = StatisticsDesk.signals()
     let (news, paces) = health.with { mut watch =>
@@ -347,6 +356,7 @@ priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<D
         // Without a source nothing is wrong, and what fired resolves.
         extra.push(freemix.control.HealthReading { rule: .TimecodeLost, milli: std.num.min<u64>(clock.free_ms, 86_400_000).to_i64() })
         extra.push(freemix.control.HealthReading { rule: .TimecodeJump, milli: std.num.min<u64>(clock.jump_milli, 1_000_000_000_000).to_i64() })
+        extra.push(freemix.control.HealthReading { rule: .OmtAddressClaimed, milli: milli_of(claimed) })
         if freemix.daemon_statistics.worst_input_share(paces) is .Some(n) { extra.push(freemix.control.HealthReading { rule: .InputStutter, milli: n.to_i64() }) }
         measure_health(mut watch, status.destinations, free, sync, now_ms, extra, host.cpu_permille)
         let news = watch.desk.news(watch.announced)

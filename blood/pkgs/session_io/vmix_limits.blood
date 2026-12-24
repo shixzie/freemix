@@ -1,0 +1,39 @@
+namespace freemix.session_io
+
+// vMix TCP has no sign-in, so what a client can hold is limited instead.
+
+/// For the first line. Every client we know asks or subscribes at once.
+priv const VMIX_SILENT_MS: u64 = 60_000
+/// Between two lines of a client that is not subscribed to anything.
+priv const VMIX_IDLE_MS: u64 = 600_000
+/// The same while others wait for a place. Clients that poll do so every second or faster.
+priv const VMIX_YIELD_MS: u64 = 10_000
+/// The same for one that has said nothing yet. The command socket of
+/// Companion's vMix module first speaks after three seconds, with a PING.
+priv const VMIX_FIRST_MS: u64 = 4_000
+
+/// A subscriber only listens, for as long as the show lasts.
+priv fn vmix_idle(peer: Peer, now: u64) -> bool {
+    if peer.vmix.is_subscribed(.Tally) || peer.vmix.is_subscribed(.Acts) { return false }
+    if peer.heard == 0 { return now.saturating_sub(peer.started) >= VMIX_SILENT_MS }
+    now.saturating_sub(peer.heard) >= VMIX_IDLE_MS
+}
+
+/// When all vMix places are taken, the client that has been quiet the longest
+/// gives up its own to a new one; never a subscriber, nor one that has just
+/// come or just asked. All clients are on this machine, so an address tells
+/// nothing about who holds how many.
+priv fn quietest_vmix(s: LoopState, now: u64) -> Option<u64> {
+    let quiet: Option<u64> = .None
+    for i in 0..s.peers.len() {
+        if s.peers[i].kind != .Vmix || s.peers[i].vmix.is_subscribed(.Tally) || s.peers[i].vmix.is_subscribed(.Acts) { continue }
+        let since = vmix_since(s.peers[i])
+        let least = if s.peers[i].heard == 0 { VMIX_FIRST_MS } else { VMIX_YIELD_MS }
+        if now.saturating_sub(since) < least { continue }
+        let longer = match quiet { .Some(j) => since < vmix_since(s.peers[j]), .None => true }
+        if longer { quiet = .Some(i) }
+    }
+    quiet
+}
+
+priv fn vmix_since(peer: Peer) -> u64 { if peer.heard == 0 { peer.started } else { peer.heard } }

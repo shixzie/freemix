@@ -247,7 +247,7 @@ int bind(int fd, const struct sockaddr *to, socklen_t n) {
 class Baresip(Program):
     """Speaks a file and records to one. With `mute` it has its built-in tone and records nothing: the recorder of
     baresip 1.1.0 (aufile) crashes now and then when a call is agreed anew, writing to a file it has closed."""
-    def __init__(self, name, account, hz, port=0, at="127.0.0.1", inside=None, mute=False, opus=False):
+    def __init__(self, name, account, hz, port=0, at="127.0.0.1", inside=None, mute=False, opus=False, ca=None, own=None):
         self.port, self.folder, self.control = port or free_port(12), folder(name), free_port()
         self.recording = os.path.join(self.folder, "heard.wav")
         write_wav(self.folder + "/say.wav", 8000, tone(hz, 120, 8000))
@@ -284,6 +284,15 @@ ctrl_tcp_listen 127.0.0.1:%d
             open(self.folder + "/config", "w").write(text)
         open(self.folder + "/accounts", "w").write(account + "\n")
         open(self.folder + "/contacts", "w").write("")
+        if ca:
+            # Encrypted sound, and only studios whose certificate comes from `ca`.
+            text = open(self.folder + "/config").read()
+            open(self.folder + "/config", "w").write(text + "sip_cafile %s\nsip_verify_server yes\nmodule srtp.so\n" % ca)
+        if own:
+            # For whoever connects to it: a certificate and its key.
+            with open(self.folder + "/own.pem", "w") as f:
+                f.write("".join(open(part).read() for part in own))
+            open(self.folder + "/config", "a").write("sip_certificate %s/own.pem\n" % self.folder)
         self.inside = inside
         super().__init__(name, ["baresip", "-f", self.folder, "-v"], without_ipv6(), inside)
         self.wait("start", 10, lambda l: "baresip is ready" in l)
@@ -300,19 +309,34 @@ ctrl_tcp_listen 127.0.0.1:%d
         return read_wav(self.recording)
 
 
+def inside_probe(space, at, port):
+    if subprocess.run(["ip", "netns", "exec", space, "python3", "-c", "import socket;socket.create_connection(('%s',%d),1)" % (at, port)], stderr=subprocess.DEVNULL).returncode:
+        raise OSError("nothing there yet")
+
+
 class Kamailio(Program):
     """The registrar and proxy of "pbx.test", which asks everybody for the password "wonder"."""
-    def __init__(self, name="kamailio"):
+    def __init__(self, name="kamailio", at="127.0.0.1", inside=None, tls=None):
+        """`tls` are the files of a certificate and its key; then there is a TLS port too."""
         self.port, home = free_port(), folder(name)
+        self.tls = free_port() if tls else 0
+        safe = """enable_tls=yes
+listen=tls:%s:%d
+loadmodule "tls.so"
+modparam("tls", "certificate", "%s")
+modparam("tls", "private_key", "%s")
+modparam("tls", "tls_method", "TLSv1.2+")
+modparam("tls", "verify_certificate", 0)
+""" % (at, self.tls, *tls) if tls else ""
         open(home + "/k.cfg", "w").write("""#!KAMAILIO
 debug=1
 log_stderror=yes
 children=2
 auto_aliases=no
 alias="pbx.test"
-listen=udp:127.0.0.1:%d
-listen=tcp:127.0.0.1:%d
-loadmodule "tm.so"
+listen=udp:%s:%d
+listen=tcp:%s:%d
+%sloadmodule "tm.so"
 loadmodule "tmx.so"
 loadmodule "sl.so"
 loadmodule "rr.so"
@@ -347,12 +371,12 @@ request_route {
     if (!lookup("location")) { sl_send_reply("404", "Not Found"); exit; }
     t_relay();
 }
-""" % (self.port, self.port))
-        super().__init__(name, ["kamailio", "-DD", "-E", "-m", "32", "-M", "4", "-Y", home, "-w", home, "-f", home + "/k.cfg"])
+""" % (at, self.port, at, self.port, safe))
+        super().__init__(name, ["kamailio", "-DD", "-E", "-m", "32", "-M", "4", "-Y", home, "-w", home, "-f", home + "/k.cfg"], None, inside)
         end = time.monotonic() + 10
         while True:
             try:
-                socket.create_connection(("127.0.0.1", self.port), 1).close()
+                (inside_probe(inside, at, self.port) if inside else socket.create_connection((at, self.port), 1).close())
                 return
             except OSError:
                 if time.monotonic() > end or self.p.poll() is not None:
@@ -421,7 +445,7 @@ class Link:
 
 class Linphone(Program):
     """linphonec, whose microphone and speaker are files."""
-    def __init__(self, name, hz, codec="PCMU", more="", at="127.0.0.1", inside=None):
+    def __init__(self, name, hz, codec="PCMU", more="", at="127.0.0.1", inside=None, root=None):
         self.folder, self.port, self.rate = folder(name), free_port(12), 48000
         for sub in ("/.local/share/linphone", "/.config/linphone"):
             os.makedirs(self.folder + sub, exist_ok=True)
@@ -445,6 +469,10 @@ echocancellation=0
 agc=0
 %s
 %s""" % (self.port, self.port, at, at, self.port + 2, codecs, more))
+        if root:
+            # Encrypted sound, and only phone systems whose certificate comes from `root`.
+            text = open(self.folder + "/rc").read()
+            open(self.folder + "/rc", "w").write(text.replace("[sip]\n", "[sip]\nmedia_encryption=srtp\nmedia_encryption_mandatory=1\nroot_ca=%s\nverify_server_certs=1\nverify_server_cn=0\n" % root).replace("sip_tls_port=0", "sip_tls_port=-1"))
         super().__init__(name, ["linphonec", "-d", "0", "-c", self.folder + "/rc"], {"HOME": self.folder, "TERM": "dumb"}, inside, tty=True)
         self.wait("start", 15, lambda l: "Warning: video" in l)
         time.sleep(0.5)

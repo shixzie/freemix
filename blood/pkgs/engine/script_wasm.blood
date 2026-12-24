@@ -32,14 +32,14 @@ pub fn ScriptModules.settle(mut modules: ScriptModules, run: u64, state: Option<
 
 /// Drops the memory of every run that has ended.
 pub fn ScriptModules.prune(mut modules: ScriptModules, grants: ScriptGrants) {
-    if modules.runs.is_empty() { return }
+    if (modules.runs.all { held => grants.index(held.run).is_some() }) { return }
     let kept: Vec<ScriptModuleRun> = []
     for held in modules.runs { if grants.index(held.run).is_some() { kept.push(held.clone()) } }
     modules.runs = kept
 }
 
 priv fn plan_module_part(show: ShowState, grant: ScriptGrant, row: ShowScriptRun, planned: ScriptPart, used: u64,
-    modules: ScriptModules) -> ScriptPlan {
+    modules: ScriptModules, apart: Option<Vec<ScriptModuleRun>>) -> ScriptPlan {
     let part = planned.clone()
     let start = freemix.script.Span.new(1, 1)
     let found: Option<u64> = if freemix.script.wasm_reference(grant.source) is .Some(wanted) { modules.index(wanted.sha256) } else { .None }
@@ -55,7 +55,9 @@ priv fn plan_module_part(show: ShowState, grant: ScriptGrant, row: ShowScriptRun
         return .Part(part)
     }
     let state: Option<freemix.script.WasmRun> = .None
-    for held in modules.runs { if held.run == row.run { state = .Some(held.state.clone()) } }
+    if apart is .Some(runs) {
+        for held in runs { if held.run == row.run { state = .Some(held.state.clone()) } }
+    } else { for held in modules.runs { if held.run == row.run { state = .Some(held.state.clone()) } } }
     if state.is_none() && row.suspension.is_some() {
         part.problem = "its memory is gone"
         part.next = .Fault { detail: script_failure_detail(.Refused, start) }
@@ -64,13 +66,17 @@ priv fn plan_module_part(show: ShowState, grant: ScriptGrant, row: ShowScriptRun
     let longest = freemix.script.script_limits(show.frame_rate).wait_frames
     let (out, recorded) = provide { ScriptDraftHost(show, part.frame, used, grant.public_only) } {
         let out = modules.loaded[at].part(state, grant.allowed, longest)
+        part.refused = ScriptDraftDesk.refused()
         (out, ScriptDraftDesk.recorded())
     }
     if recorded.1 && used > 0 { return .Later }
     part.logs = out.logs.clone()
+    part.fuel = out.fuel
+    part.memory = out.memory
     match out.pause {
         .Failed { kind, message } => {
             if kind is .Denied(needed) { part.denied = .Some(needed) }
+            part.dropped = recorded.0.clone()
             part.problem = message.clone()
             part.next = .Fault { detail: script_failure_detail(kind, start) }
             return .Part(part)

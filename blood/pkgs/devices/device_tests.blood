@@ -236,3 +236,11 @@ test "continuous input options carry no output limit and refuse unsafe selectors
     d.source = "mic"
     assert (try continuous(d, video())).is_err()
 }
+
+test "device sound: PipeWire's own list gives the devices that pactl gives" {
+    if !std.os.linux() { return }
+    let report = "{\"name\":\"desk\",\"description\":\"Desk\",\"class\":\"Audio/Sink\"}\n{\"name\":\"mic.1\",\"description\":\"Mic\",\"class\":\"Audio/Source/Virtual\"}\n{\"name\":\"a b\",\"description\":\"\",\"class\":\"Audio/Source\"}\n{\"name\":\"cam\",\"description\":\"\",\"class\":\"Video/Source\"}\n"
+    let system = sound_nodes(report, .SystemAudio)?
+    let inputs = sound_nodes(report, .Microphone)?
+    assert system.len() == 1 && system[0].key == "pulse:desk.monitor" && inputs.len() == 1 && inputs[0].key == "pulse:mic.1"
+}

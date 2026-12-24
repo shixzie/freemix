@@ -31,7 +31,8 @@ pub struct ServerCore {
     pub status: ServiceStatus,
     pub next_session_id: u64,
     pub sessions: Vec<ServerSession>,
-    pub admission_limiter: ratelimit.Limiter,
+    /// How fast each token opens sessions; see `admission_check`.
+    pub admission_shares: Vec<AdmissionShare> = [],
     pub metrics: ServerMetrics,
     pub recent_closes: Vec<CloseEvent>,
     pub last_server_identity: Option<freemix.protocol.ServerIdentity>,
@@ -52,13 +53,11 @@ pub fn ServerCore.default() -> ServerCore {
 }
 
 priv fn ServerCore.from_valid_config(config: ServerConfig) -> ServerCore {
-    let limiter = ratelimit.Limiter.new(config.admission_rate.to_limiter_config())
     ServerCore {
         config: config.clone(),
         status: ServiceStatus.new(),
         next_session_id: 1,
         sessions: [],
-        admission_limiter: limiter,
         metrics: ServerMetrics.new(),
         recent_closes: [],
         last_server_identity: Option.None,
@@ -210,8 +209,8 @@ pub fn drain_session_at(mut core: ServerCore, index: u64, reason: CloseReason) -
     core.sessions[index].state
 }
 
-/// Admits a session if the token grant is present, global admission rate
-/// allows it, and both the session and pending-handshake caps have room.
+/// Admits a session if the token grant is present, the token's own rate
+/// allows it, and the places that its role may take have room.
 pub fn admit_session(
     mut core: ServerCore,
     grant: Option<RoleGrant>,
@@ -224,7 +223,7 @@ pub fn admit_session(
             fail AdmissionError.Unauthorized { detail: "unknown or missing bearer token" }
         }
     }
-    match core.admission_limiter.check(ns_from_ms(now_ms)) {
+    match admission_check(mut core, resolved.principal_id, now_ms) {
         .Allowed => ()
         .Denied { retry_after_ns } => {
             core.metrics.sessions_refused_total = core.metrics.sessions_refused_total.saturating_add(1)
@@ -235,14 +234,14 @@ pub fn admit_session(
             fail AdmissionError.RateLimited { retry_after_ns: 0 }
         }
     }
-    if ServerCore.session_count(core) >= core.config.max_sessions {
+    if ServerCore.session_count(core) >= places_for(core.config.max_sessions, resolved.max_role) {
         core.metrics.sessions_refused_total = core.metrics.sessions_refused_total.saturating_add(1)
         fail AdmissionError.Busy {
             detail: "server session capacity reached",
             retryable: true,
         }
     }
-    if ServerCore.pending_handshake_count(core) >= core.config.max_pending_handshakes {
+    if ServerCore.pending_handshake_count(core) >= places_for(core.config.max_pending_handshakes, resolved.max_role) {
         core.metrics.sessions_refused_total = core.metrics.sessions_refused_total.saturating_add(1)
         fail AdmissionError.Busy {
             detail: "too many pending handshakes",

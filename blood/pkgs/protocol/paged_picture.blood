@@ -1,0 +1,100 @@
+namespace freemix.protocol
+
+// The larger picture of a page: one PNG in parts, each asked for by itself with
+// `PagedPageRequest.picture`. The file of a deck may change between two parts.
+// Every part therefore names the PNG it is of, and a reader starts again when
+// that name changes.
+
+pub const MAX_PAGED_PICTURE_WIDTH: u16 = 960
+pub const MAX_PAGED_PICTURE_HEIGHT: u16 = 540
+/// Every part but the last holds exactly this much of the PNG.
+pub const PAGED_PICTURE_PART_BYTES: u64 = 32 * 1024
+pub const MAX_PAGED_PICTURE_BYTES: u64 = 2 * 1024 * 1024
+pub const MAX_PAGED_PICTURE_PARTS: u16 = 64
+
+@derive(Eq, Show, std.Json)
+pub struct PagedPicturePart {
+    pub width: u16
+    pub height: u16
+    /// SHA-256 of the whole PNG, in lower-case hexadecimal.
+    pub digest: str
+    /// Length of the whole PNG.
+    pub bytes: u32
+    pub part: u16
+    pub parts: u16
+    pub data: MonitorBytes
+}
+
+/// A whole picture. Its size is what the PNG's header says.
+@derive(Eq, Show)
+pub struct PagedPicture {
+    pub width: u16
+    pub height: u16
+    pub digest: str
+    pub png: Vec<u8>
+}
+
+pub fn paged_picture_parts(bytes: u64) -> u64 { (bytes + PAGED_PICTURE_PART_BYTES - 1) / PAGED_PICTURE_PART_BYTES }
+
+priv fn bad_page_picture(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid page picture" }
+}
+
+priv fn check_paged_picture_ask(req: PagedPageRequest, part: u16) fails { WireError } {
+    if !req.thumbnail || req.slide.is_some() || part >= MAX_PAGED_PICTURE_PARTS { fail bad_page_picture("picture") }
+}
+
+pub fn PagedPicturePart.validate(p: PagedPicturePart) fails { WireError } {
+    if p.width == 0 || p.height == 0 || p.width > MAX_PAGED_PICTURE_WIDTH || p.height > MAX_PAGED_PICTURE_HEIGHT { fail bad_page_picture("size") }
+    if p.digest.len() != 64 { fail bad_page_picture("digest") }
+    for c in std.bytes.of_str(p.digest) { if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { fail bad_page_picture("digest") } }
+    let bytes = p.bytes.to_u64()
+    if bytes == 0 || bytes > MAX_PAGED_PICTURE_BYTES { fail bad_page_picture("bytes") }
+    if p.parts.to_u64() != paged_picture_parts(bytes) { fail bad_page_picture("parts") }
+    if p.part >= p.parts { fail bad_page_picture("part") }
+    let start = p.part.to_u64() * PAGED_PICTURE_PART_BYTES
+    if p.data.len() != std.num.min(bytes - start, PAGED_PICTURE_PART_BYTES) { fail bad_page_picture("data") }
+    if p.part == 0 && !preview_png_starts(p.data.raw, p.width, p.height) { fail bad_page_picture("data") }
+}
+
+/// Collects one picture. After any failure, or once complete, it takes nothing more: start anew.
+pub struct PagedPictureAssembly {
+    priv width: u16 = 0
+    priv height: u16 = 0
+    priv digest: str = ""
+    priv bytes: u32 = 0
+    priv png: Vec<u8> = []
+    priv part: u16 = 0
+    priv closed: bool = false
+}
+
+pub fn PagedPictureAssembly.new() -> PagedPictureAssembly { PagedPictureAssembly {} }
+
+/// The part to ask for.
+pub fn PagedPictureAssembly.next(a: PagedPictureAssembly) -> u16 { a.part }
+
+/// The picture once the last part is in. It fails for a part out of order, a malformed one and
+/// one of another picture. It does not compare the digest: see `PagedPicture.genuine`.
+pub fn PagedPictureAssembly.add(mut a: PagedPictureAssembly, part: PagedPicturePart) -> Option<PagedPicture> fails { WireError } {
+    let same = !a.closed && (try part.validate()).is_ok() && part.part == a.part &&
+        (part.part == 0 || (part.digest == a.digest && part.bytes == a.bytes && part.width == a.width && part.height == a.height))
+    if !same {
+        a.closed = true
+        a.png = []
+        fail bad_page_picture("part")
+    }
+    if part.part == 0 {
+        a.width = part.width
+        a.height = part.height
+        a.digest = part.digest.clone()
+        a.bytes = part.bytes
+    }
+    a.png.push_bytes(part.data.raw.view_of())
+    a.part += 1
+    if a.part < part.parts { return .None }
+    a.closed = true
+    .Some(PagedPicture { width: a.width, height: a.height, digest: a.digest.clone(), png: std.mem.take(mut a.png) })
+}
+
+/// Whether the bytes are the ones that every part named.
+pub fn PagedPicture.genuine(p: PagedPicture) -> bool { std.enc.hex_32(std.crypto.sha256(p.png.view_of())) == p.digest }

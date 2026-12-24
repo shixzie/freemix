@@ -1,0 +1,47 @@
+namespace freemixd_main
+
+// Where a muted strip goes on, as far as only the running daemon knows. Read
+// under the media lock and only while a strip is silenced.
+
+/// Whether a running file or stream has a track that takes this source dry.
+priv fn heard_track(live: MediaState, show: freemix.engine.ShowState, source: freemix.types.InputId) -> bool {
+    for d in live.destinations {
+        if d.tracks is .Some(desk) && desk.tracks.is_some() && dry_inputs(desk.request, show).contains(source) { return true }
+    }
+    false
+}
+
+priv fn heard_iso(report: Option<IsoReport>, source: freemix.types.InputId) -> bool {
+    let .Some(r) = report else { return false }
+    r.lanes.any { lane => lane.sound == .Some(source.value) && (lane.state == "recording" || lane.state == "congested") }
+}
+
+priv fn heard_producer(live: MediaState, input: freemix.types.InputId) -> bool {
+    let .Some(g) = live.guests else { return false }
+    g.talk.seat.is_some() && (g.talk.desk.lines().any { line => line.listen && line.input == .Some(input) })
+}
+
+/// Another open strip with the same source that nothing silences.
+priv fn heard_alias(show: freemix.engine.ShowState, rows: [freemix.protocol.MixerHeard], input: freemix.types.InputId,
+    source: freemix.types.InputId) -> bool {
+    for row in show.inputs {
+        if row.id == input || row.lifecycle.closed || (rows.any { quiet => quiet.input.value == row.id.value }) { continue }
+        if freemix.live_video.open_source(show, row.id) == .Some(source) { return true }
+    }
+    false
+}
+
+priv fn note_heard(live: MediaState, show: freemix.engine.ShowState, mut rows: Vec<freemix.protocol.MixerHeard>) {
+    if rows.is_empty() { return }
+    let report = describe_iso(live.iso)
+    let quiet = rows.clone()
+    for row in mut rows {
+        let input = freemix.types.InputId { value: row.input.value }
+        let source = freemix.live_video.acquired_input(show, input) ?? input
+        if live.headphone_allowed && (live.listeners.any { phones => phones.is_cued(input) }) { row.add("headphones") }
+        if heard_iso(report, source) { row.add("iso") }
+        if heard_track(live, show, source) { row.add("track") }
+        if heard_producer(live, input) { row.add("producer") }
+        if heard_alias(show, quiet, input, source) { row.add("alias") }
+    }
+}

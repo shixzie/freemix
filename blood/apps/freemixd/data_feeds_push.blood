@@ -14,7 +14,7 @@ priv fn feed_reply(status: u16, state: str) -> http.Response {
 pub layer DataPush: http.App needs { http.App, DataFeeds, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
-        b.add(.Post, "/v1/data/{source}", b.len().to_u32())?
+        b.add(.Post, "/v1/data/{source}", b.len().to_u32(), http.RoutePolicy { max_body: .Some(MAX_FEED_PUSH_BYTES) })?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -25,6 +25,10 @@ pub layer DataPush: http.App needs { http.App, DataFeeds, std.sys.Clock } {
             return feed_reply(403, "forbidden")
         }
         let source: str = path[FEED_PUSH_PATH.len()..path.len()].clone()
+        if req.header("x-zm-signature") is .Some(signed) {
+            let (now_ms, wall_ms) = zoom_clock()
+            return zoom_reply(DataFeeds.zoom(source, req.header("x-zm-request-timestamp") ?? "", signed, req.body_bytes(), now_ms, wall_ms))
+        }
         let stamp = std.num.parse_u64(req.header("X-FreeMix-Timestamp") ?? "") ?? 0
         let signature = req.header("X-FreeMix-Signature") ?? ""
         let wall = std.sys.Clock.wall().ns

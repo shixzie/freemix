@@ -1,0 +1,168 @@
+namespace freemix.control
+
+priv fn tr_ask(mut core: ControlCore, role: freemix.protocol.Role, script: u64, trial: u64 = 0, seconds: Option<u32> = .None)
+    -> Option<freemix.protocol.ScriptDeskReply> needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.protocol.WireError } {
+    sw_ask(mut core, role, freemix.protocol.ScriptDeskRequest { request_id: "try", script: .Some(script),
+        trial: .Some(freemix.protocol.ScriptTrialRequest { trial, seconds }) })?
+}
+
+/// Tries a script to its end while the show stands at `frame`.
+priv fn tr_whole(mut core: ControlCore, role: freemix.protocol.Role, script: u64, frame: u64, seconds: Option<u32> = .None) -> freemix.protocol.ScriptTrialReport
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.protocol.WireError } {
+    let none = freemix.protocol.ScriptTrialReport { trial: 0, script, revision: 0, state: "none", lines: [], frames: 0, waits: 0, instructions: 0, memory: 0 }
+    let reply = tr_ask(mut core, role, script, 0, seconds)?
+    for _ in 0..2_000 {
+        let .Some(.Trial { trial }) = reply else { return none }
+        if trial.state != "running" { return trial.clone() }
+        let number = trial.trial
+        step_script_trials(mut core)
+        reply = tr_ask(mut core, role, script, number)?
+    }
+    let _ = frame
+    none
+}
+
+/// The commands that a trial says the show would take.
+priv fn tr_done(report: freemix.protocol.ScriptTrialReport) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in report.lines { if line.verdict == .Some("accepted") { out.push("+${line.at} ${line.text}") } }
+    out
+}
+
+test "script trials: a try changes nothing, and a real run then does what it listed, frame for frame" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let module = sw_send(mut core, WASM_CUTTER)?
+        assert sw_do(mut core, .Admin, "a", sw_set(1, module))? == "accepted"
+        assert sw_do(mut core, .Admin, "b", sw_set(2, "mute 2\ncut\nwait 7\nif program == 3\ncut 1\nend\nwait 400\nmute 1\n"))? == "accepted"
+        for frame in 1..=3u64 { let _ = sp_tick(mut core, frame) }
+        let before = std.json.encode(project_from_show(sw_config().project_template, core.show()))
+        let revision = core.revision()
+        let saved = std.json.encode(freemix.persistence.ProjectPersistence.recover(SW_ROOT)?.realized_project())
+        let text = tr_whole(mut core, .Operator, 2, 3)?
+        assert "${text.issue ?? ""} ${text.message ?? ""}" == " "
+        assert text.state == "done" && text.waits == 2 && text.frames == 407 && text.revision == revision
+        assert tr_done(text) == ["+0 mute 2", "+0 cut", "+7 cut 1", "+407 mute 1"]
+        assert text.lines[2].kind == "waits" && text.lines[2].text == "7"
+        let wasm = tr_whole(mut core, .Operator, 1, 3, .Some(2))?
+        assert wasm.state == "cut" && wasm.issue == .Some("seconds") && wasm.instructions > 0 && wasm.memory > 0
+        assert wasm.lines.any { line => line.kind == "said" && line.text == "cutter runs" }
+        assert core.revision() == revision && std.json.encode(project_from_show(sw_config().project_template, core.show())) == before
+        assert core.show().script_runs.is_empty() && core.script_modules.runs.is_empty() && sw_log(mut core, 2)?.is_empty()
+        assert std.json.encode(freemix.persistence.ProjectPersistence.recover(SW_ROOT)?.realized_project()) == saved
+        // Now for real: each Program change comes on the frame the trial named.
+        assert sw_do(mut core, .Operator, "run", .RunScript { script: 1 })? == "accepted"
+        let cuts: Vec<str> = []
+        let program = sw_program(core)
+        for frame in 4..64u64 {
+            let _ = sp_tick(mut core, frame)
+            if sw_program(core) != program {
+                program = sw_program(core)
+                cuts.push("+${frame - 4} ${program}")
+            }
+        }
+        let listed: Vec<str> = []
+        for line in tr_done(wasm) {
+            let words = std.text.split(line, " ")
+            if words[1] == "cut" && listed.len() < cuts.len() { listed.push("${words[0]} ${words[2]}") }
+        }
+        assert cuts.len() == 12 && listed == cuts
+    }
+}
+
+test "script trials: refused, dropped, endless and overlong scripts end with the reason" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        assert sw_do(mut core, .Admin, "a", sw_set(1, "cut 3\nwait 2\nmute 1\npreview 99\n"))? == "accepted"
+        assert sw_do(mut core, .Admin, "b", sw_set(2, sw_send(mut core, WASM_CUTTER)?))? == "accepted"
+        assert sw_do(mut core, .Admin, "c", sw_set(3, sw_send(mut core, WASM_SPIN)?))? == "accepted"
+        assert sw_do(mut core, .Admin, "d", sw_set(4, sw_send(mut core, WASM_BOMB)?))? == "accepted"
+        let no = tr_whole(mut core, .Operator, 1, 0)?
+        assert no.state == "failed" && no.issue == .Some("script_failed:refused:4:1") && no.lines.len() == 4
+        assert no.lines[0].verdict == .Some("accepted") && no.lines[2].text == "mute 1" && no.lines[2].verdict == .Some("dropped")
+        assert no.lines[3].text == "preview 99" && no.lines[3].verdict == .Some("refused") && no.lines[3].reason == no.message
+        let long = tr_whole(mut core, .Operator, 2, 0)?
+        assert "${long.issue ?? ""} ${long.message ?? ""}" == "rows "
+        assert long.state == "cut" && long.issue == .Some("rows") && long.lines.len() <= freemix.protocol.MAX_SCRIPT_TRIAL_LINES
+        let spin = tr_whole(mut core, .Admin, 3, 0)?
+        assert spin.state == "failed" && (spin.issue ?? "").starts_with("script_failed:instructions:") && spin.lines[0].text == "spinning"
+        let bomb = tr_whole(mut core, .Admin, 4, 0)?
+        assert bomb.state == "failed" && bomb.memory == freemix.script.MAX_WASM_SCRIPT_PAGES * 65_536
+        assert core.revision() == 0 + 4 && core.show().script_runs.is_empty()
+    }
+}
+
+test "script trials: only who may run it may try it, each caller has one, and strangers cannot read it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        assert sw_do(mut core, .Admin, "a", sw_set(1, "cut 3\n"))? == "accepted"
+        assert sw_do(mut core, .Admin, "b", sw_set(2, "title_text 2, 1, \"x\"\n"))? == "accepted"
+        assert tr_ask(mut core, .Viewer, 1)?.is_none()
+        assert tr_whole(mut core, .Audio, 1, 0)?.issue != .Some("") && tr_whole(mut core, .Audio, 1, 0)?.state != "done"
+        let low = tr_whole(mut core, .Operator, 2, 0)?
+        assert low.state == "failed" && low.issue == .Some("permission_denied") && low.lines.is_empty() && core.script_trials.rows.is_empty()
+        assert tr_ask(mut core, .Operator, 77)? == .Some(freemix.protocol.ScriptDeskReply.Unknown { script: 77 })
+        let .Some(.Trial { trial: first }) = tr_ask(mut core, .Operator, 1)? else { assert false; return }
+        let .Some(.Trial { trial: second }) = tr_ask(mut core, .Operator, 1)? else { assert false; return }
+        assert second.trial != first.trial && core.script_trials.rows.len() == 1
+        assert tr_ask(mut core, .Operator, 1, first.trial)? == .Some(freemix.protocol.ScriptDeskReply.Unknown { script: 1 })
+        assert tr_ask(mut core, .Operator, 1, second.trial)? is .Some(.Trial { .. })
+        // Those of others stay until nobody asks about them.
+        for i in 0..5u64 {
+            let caller = pc_caller(.Operator)
+            caller.session_id = 900 + i
+            let reply = answer_script_trial(mut core, caller, 1, freemix.protocol.ScriptTrialRequest {})
+            assert reply is .Trial { trial } && (trial.issue == .Some("trials_busy")) == (i >= 3)
+        }
+        // One that ended keeps its place only until its end was read.
+        for _ in 0..200 { step_script_trials(mut core) }
+        let caller = pc_caller(.Operator)
+        caller.session_id = 990
+        assert answer_script_trial(mut core, caller, 1, freemix.protocol.ScriptTrialRequest {}) is .Trial { trial } && trial.issue == .Some("trials_busy")
+        let number = core.script_trials.rows[0].number
+        assert tr_ask(mut core, .Operator, 1, number)? is .Some(.Trial { trial: over }) && over.state == "done"
+        assert answer_script_trial(mut core, caller, 1, freemix.protocol.ScriptTrialRequest {}) is .Trial { trial: taken } && taken.state == "running"
+        core.now_frame += 1_000
+        assert tr_ask(mut core, .Operator, 1)? is .Some(.Trial { trial }) && trial.state == "running" && core.script_trials.rows.len() == 1
+    }
+}
+
+test "script trials: the slowest scripts tried at once leave the frame its time" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        assert sw_do(mut core, .Admin, "a", sw_set(1, sw_send(mut core, WASM_SPIN)?))? == "accepted"
+        for i in 0..4u64 {
+            let caller = pc_caller(.Admin)
+            caller.session_id = 900 + i
+            let _ = answer_script_trial(mut core, caller, 1, freemix.protocol.ScriptTrialRequest {})
+        }
+        let times: Vec<u64> = []
+        for frame in 1..=300u64 {
+            let from = std.perf.now_ns()
+            let _ = tick_control_in_place(mut core, frame, frame * 33)
+            times.push(std.perf.now_ns() - from)
+        }
+        times.sort()
+        assert times[times.len() / 2] < 4_000_000 && core.revision() == 1
+        // Each had its turns.
+        assert core.script_trials.rows.all { row => row.trial.fuel > 0 }
+    }
+}
+
+test "script trials: every command is listed as the line of the language that gives it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let lines: Vec<str> = ["preview 1", "cut", "cut 3", "transition fade, 12", "transition fade, 12, 3", "stinger 1, 20, 3", "overlay 1, 3", "overlay_off 1",
+            "title_on 2, 1", "title_text 2, 1, \"a \\\"b\\\"\"", "title_add 2, 2, 5", "title_number 2, 2, 7", "title_off 2", "ftb 10", "ftb_off 10", "playlist_start", "playlist_stop",
+            "gain 1, -6000", "mute 1", "unmute 1", "record_start 1", "record_stop 1", "stream_start 1", "stream_stop 1", "play 1", "pause 1", "restart 1", "seek 1, 50",
+            "page_next 1", "page_previous 1", "page_first 1", "page_last 1", "page_goto 1, 2", "clock \"A\", \"start\"", "clock \"A\", \"set\", 5000000", "cut \"No such\""]
+        let wrong: Vec<str> = []
+        for i in 0..lines.len() {
+            let saved = sw_do(mut core, .Admin, "save${i}", sw_set(1, "${lines[i]}\n"))?
+            let trial = tr_whole(mut core, .Admin, 1, 0)?
+            let shown = if trial.lines.is_empty() { "${saved} ${trial.issue ?? ""} ${trial.message ?? ""}" } else { trial.lines[0].text.clone() }
+            if shown != lines[i] { wrong.push("${lines[i]} -> ${shown}") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}

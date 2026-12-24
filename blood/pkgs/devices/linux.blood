@@ -189,6 +189,21 @@ priv fn desktop_screens(report: str, portal: bool) -> Vec<Device> fails { Device
     out
 }
 
+/// The names that `pactl` gives the same devices.
+priv fn sound_nodes(report: str, kind: Kind) -> Vec<Device> fails { DeviceError } {
+    let out: Vec<Device> = []
+    for line in report.split("\n") {
+        if line.trim().is_empty() { continue }
+        let row = std.json.decode<NodeRow>(line) catch { _ => fail DeviceError.MalformedInventory }
+        if row.class == "Audio/Sink" && kind == .SystemAudio && pulse_name("${row.name}.monitor") {
+            out.push(Device { backend: .Pulse, kind, key: "pulse:${row.name}.monitor", label: "${row.name}.monitor", source: "${row.name}.monitor" })
+        } else if row.class.starts_with("Audio/Source") && kind == .Microphone && pulse_name(row.name) {
+            out.push(Device { backend: .Pulse, kind, key: "pulse:${row.name}", label: row.name.clone(), source: row.name.clone() })
+        }
+    }
+    out
+}
+
 /// The monitors of an X11 desktop come first and keep their numbers. The rest needs a PipeWire server
 /// and `freemix-desktop` beside this program, and is left out without them.
 priv fn linux_screens() -> Vec<Device> needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
@@ -209,7 +224,14 @@ priv fn linux_devices(kind: Kind) -> Vec<Device> needs { std.sys.Process, std.sy
     match kind {
         .Camera => cameras()?
         .Screen => linux_screens()?
-        _ => pulse_sources(query("pactl", ["list", "short", "sources"])?, kind)?
+        _ => match (try query("pactl", ["list", "short", "sources"])) {
+            .Ok(text) => pulse_sources(text, kind)?,
+            // PipeWire without its PulseAudio server.
+            .Err(e) => match (try query("freemix-desktop", ["nodes"])) {
+                .Ok(report) => sound_nodes(report, kind)?,
+                .Err(_) => fail e,
+            },
+        },
     }
 }
 

@@ -424,6 +424,19 @@ pub fn DataProvider.push(mut p: DataProvider, source_id: str, token: str, sequen
     ProviderPushReceipt { changed, source_revision: p.sources[i].revision }
 }
 
+/// [[DataProvider.push]] after a trial of the payload, for a sender that is
+/// already known to be the right one. The trial may take its time.
+pub fn DataProvider.push_tried(mut p: DataProvider, source_id: str, token: str, sequence: u64, payload: [u8], now_ms: u64) -> ProviderPushReceipt
+    needs { ProviderTrial } fails { ProviderPushError } {
+    if provider_source_index(p, source_id) is .Some(i) && trial_pack(p.sources[i].grant.format, payload) is .Some(packed) {
+        if ProviderTrial.refuse(packed.view_of()) is .Some(fault) {
+            provider_fail(mut p.sources[i], fault, now_ms)
+            fail ProviderPushError.Rejected(fault)
+        }
+    }
+    p.push(source_id, token, sequence, payload, now_ms)?
+}
+
 /// Takes what a stream worker left. Quiet keeps the table fresh, a fault
 /// keeps it until it goes stale. False when the id is not a stream.
 pub fn DataProvider.stream(mut p: DataProvider, source_id: str, news: StreamNews, now_ms: u64) -> bool {
@@ -601,6 +614,26 @@ pub fn DataProvider.link(mut p: DataProvider, spec: ProviderLinkSpec) fails { Pr
         applied: Map.new(), pending: .None, pending_updates: [], held: .None
         seen: .None, selection_version: 0, problems: []
     })
+}
+
+/// Adds a source to those the provider started with. The caller answers for
+/// the grant, as at launch.
+pub fn DataProvider.add_source(mut p: DataProvider, grant: ProviderGrant, now_ms: u64) fails { ProviderGrantError } {
+    if p.sources.len() >= PROVIDER_MAX_SOURCES { fail ProviderGrantError.TooMany { limit: PROVIDER_MAX_SOURCES } }
+    if provider_source_index(p, grant.id) is .Some(_) { fail ProviderGrantError.Duplicate { id: grant.id.clone() } }
+    let one = ProviderGrants.build([grant.clone()])?
+    let next = DataProvider.new(one, now_ms)
+    p.sources.push(next.sources[0].clone())
+}
+
+/// Forgets a source. False while a link uses it. A late answer is ignored.
+pub fn DataProvider.drop_source(mut p: DataProvider, source_id: str) -> bool {
+    let .Some(i) = provider_source_index(p, source_id) else { return false }
+    if (p.links.any { link => link.source == i }) { return false }
+    let _ = p.sources.try_remove(i)
+    for link in mut p.links { if link.source > i { link.source -= 1 } }
+    if p.cursor >= p.sources.len() { p.cursor = 0 }
+    true
 }
 
 /// Removes a link. A batch still outstanding for it can no longer be settled.

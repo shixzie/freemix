@@ -49,13 +49,20 @@ priv fn dispatch_guest_lobby(mut core: ServerCore, index: u64, session: u64,
     if caller.web || !(caller.role == .Admin || (caller.role == .Operator && need == .Operator)) {
         return media_refusal(mut core, index, session, id, "permission_denied", "guest lobby denied", now_ms)
     }
+    // Only orders to people in the lobby. An answer with an invitation is never kept.
+    let change: Option<DeskChange> = if request.action is .Run { command, .. } && command is .Admit { .. } | .Allow { .. } | .Remove { .. } | .Say { .. } {
+        desk_change(caller, request.retry_key, "guests:${std.json.encode(request.action)}")
+    } else { .None }
+    if desk_repeated(mut core, index, session, id, change, now_ms) is .Some(report) { return report }
     let .Some(answer) = ProductionHost.guest_lobby(caller, request) else {
         return media_refusal(mut core, index, session, id, "unavailable", "no guest service", now_ms)
     }
+    let kept: Option<freemix.protocol.GuestLobbyMessage> = if answer.reply is .Done { .Some(answer.clone()) } else { .None }
     if answer.request_id != id || !guest_answer_fits(request.action, answer.reply) ||
         enqueue_server_message_at(mut core, index, .GuestLobby(answer), now_ms) is .InvalidMessage {
         return media_refusal(mut core, index, session, id, "internal", "invalid guest lobby answer", now_ms)
     }
+    if kept is .Some(reply) { desk_made(mut core, index, change, .Page(.GuestLobby(reply))) }
     dispatch_report(core, session, .Handled, true)
 }
 

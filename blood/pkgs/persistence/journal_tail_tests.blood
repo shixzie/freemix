@@ -1,0 +1,86 @@
+namespace freemix.persistence
+
+priv const TAIL_ROOT: str = "tail.freemix"
+
+priv fn tail_show(name: str) -> freemix.model.Project fails { freemix.model.ModelError } {
+    freemix.model.Project.new(freemix.types.ProjectId { value: 3 }, name)?
+}
+
+/// What each of the two ways to write leaves, for the same commands.
+priv fn tail_story(root: str, remembered: bool) -> str needs { std.sys.Fs } {
+    let done: Option<str> = try {
+        let shows = [tail_show("One")?, tail_show("Zwei é")?, tail_show("Three")?, tail_show("Zwei é日")?]
+        provide { ProjectPersistence.Disk } {
+            ProjectPersistence.save_project(root, shows[0])?
+            for i in 0..40u64 {
+                let (a, b) = (shows[i % 4].clone(), shows[(i + 1) % 4].clone())
+                if remembered { let _ = ProjectPersistence.append_project(root, i, "k${i}", "c${i}", "{}", i, a, b)? }
+                else { let _ = append_project(root, i, "k${i}", "c${i}", "{}", i, a, b)? }
+                if i % 7 == 3 {
+                    let revision = i + 1
+                    if remembered { let _ = ProjectPersistence.append_refusal(root, revision, "r${i}", "c${i}", "x", "conflict", "no", false, .None)? }
+                    else { let _ = append_refusal(root, revision, "r${i}", "c${i}", "x", "conflict", "no", false)? }
+                }
+                if i % 11 == 10 {
+                    let head = scan_journal(root)?.head_sequence
+                    if remembered { let _ = ProjectPersistence.checkpoint(root, b, head)? }
+                    else { let _ = checkpoint_and_compact(root, b, head)? }
+                }
+            }
+        }
+        "${std.sys.Fs.read_text(journal_path(root))?}\n${std.sys.Fs.read_text(manifest_path(root))?}"
+    }
+    done ?? "failed ${remembered}"
+}
+
+test "journal tail: remembered appends and checkpoints write the same bytes as full scans" {
+    provide { std.sys.MemFs } {
+        let kept = tail_story("a.freemix", true)
+        assert kept.len() > 2_000 && kept == tail_story("b.freemix", false)
+    }
+}
+
+test "journal tail: a journal that someone else changed is read again, and a torn tail is healed first" {
+    provide { std.sys.MemFs } { provide { ProjectPersistence.Disk } {
+        let a = tail_show("A")?
+        let b = tail_show("B")?
+        ProjectPersistence.save_project(TAIL_ROOT, a)?
+        assert ProjectPersistence.append_project(TAIL_ROOT, 0, "k1", "c", "{}", 0, a, b)?.sequence == 1
+        assert ProjectPersistence.append_project(TAIL_ROOT, 1, "k2", "c", "{}", 0, b, a)?.sequence == 2
+        // Behind the writer's back, by the plain functions.
+        let _ = append_refusal(TAIL_ROOT, 2, "other", "c", "x", "conflict", "no", false)?
+        assert ProjectPersistence.append_project(TAIL_ROOT, 2, "k3", "c", "{}", 0, a, b)?.sequence == 4
+        let whole = std.sys.Fs.read(journal_path(TAIL_ROOT))?
+        std.sys.Fs.write_atomic(journal_path(TAIL_ROOT), whole.view_of()[0..whole.len() - 9])?
+        // The third edit is torn, so its number is free and its base is not there.
+        assert (try ProjectPersistence.append_project(TAIL_ROOT, 3, "k4", "c", "{}", 0, b, a)).is_err()
+        assert ProjectPersistence.append_project(TAIL_ROOT, 2, "k4", "c", "{}", 0, a, b)?.sequence == 4
+        let back = recover_bundle(TAIL_ROOT)?
+        assert back.project == b && back.last_revision == 3 && back.truncated_tail_bytes == 0
+    } }
+}
+
+test "journal tail: a used key is refused, also after 1,024 others are kept, and a wrong base too" {
+    provide { std.sys.MemFs } { provide { ProjectPersistence.Disk } {
+        let a = tail_show("A")?
+        ProjectPersistence.save_project(TAIL_ROOT, a)?
+        for i in 0..MAX_RETAINED_RECEIPTS + 3 { let _ = ProjectPersistence.append_irreversible(TAIL_ROOT, 0, "k${i}", "c", "x", 0, .None)? }
+        assert (try ProjectPersistence.append_irreversible(TAIL_ROOT, 0, "k3", "c", "x", 0, .None)) is .Err(.InvalidRecord { .. })
+        assert (try ProjectPersistence.append_irreversible(TAIL_ROOT, 5, "new", "c", "x", 0, .None)) is .Err(.JournalRevisionGap { .. })
+        // Pushed out of the table long ago, as after a full scan.
+        assert ProjectPersistence.append_irreversible(TAIL_ROOT, 0, "k1", "c", "x", 0, .None)?.sequence == MAX_RETAINED_RECEIPTS + 4
+        assert ProjectPersistence.checkpoint(TAIL_ROOT, a, MAX_RETAINED_RECEIPTS + 4)?.receipt_count == MAX_RETAINED_RECEIPTS
+        assert recover_bundle(TAIL_ROOT)?.head_sequence == MAX_RETAINED_RECEIPTS + 4
+    } }
+}
+
+test "journal tail: a project that is not the last one is encoded, not taken for it" {
+    provide { std.sys.MemFs } { provide { ProjectPersistence.Disk } {
+        let a = tail_show("A")?
+        let b = tail_show("B")?
+        ProjectPersistence.save_project(TAIL_ROOT, a)?
+        let _ = ProjectPersistence.append_project(TAIL_ROOT, 0, "k1", "c", "{}", 0, a, b)?
+        let next = ProjectPersistence.append_project(TAIL_ROOT, 1, "k2", "c", "{}", 0, a, b)?
+        assert next.project_delta is .Some(d) && d.before == project_digest(a)? && d.after == project_digest(b)?
+    } }
+}

@@ -35,11 +35,13 @@ pub enum HealthAlertRule {
     TimecodeLost,
     /// The largest jump of the house time in the last minute, in frames of the timecode.
     TimecodeJump,
+    /// Admitted OMT senders whose address the discovery server gives to another name too.
+    OmtAddressClaimed,
 }
 
-pub const HEALTH_ALERT_RULE_COUNT: u64 = 21
+pub const HEALTH_ALERT_RULE_COUNT: u64 = 22
 
-pub fn HealthAlertRule.all() -> [HealthAlertRule; 21] {
+pub fn HealthAlertRule.all() -> [HealthAlertRule; 22] {
     [
         .CpuSaturated,
         .DiskLow,
@@ -62,6 +64,7 @@ pub fn HealthAlertRule.all() -> [HealthAlertRule; 21] {
         .InputStutter,
         .TimecodeLost,
         .TimecodeJump,
+        .OmtAddressClaimed,
     ]
 }
 
@@ -88,6 +91,7 @@ pub fn HealthAlertRule.token(rule: HealthAlertRule) -> str {
         .InputStutter => "input_stutter",
         .TimecodeLost => "timecode_lost",
         .TimecodeJump => "timecode_jump",
+        .OmtAddressClaimed => "omt_address_claimed",
     }
 }
 

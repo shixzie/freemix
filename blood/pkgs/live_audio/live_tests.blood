@@ -6,6 +6,12 @@ priv fn tiny() -> freemix.engine.ShowState {
     show
 }
 
+/// The project's strip groups in the show, where the mixer reads them.
+priv fn grouped(mut show: freemix.engine.ShowState, p: freemix.model.Project) {
+    show.strip_groups = p.audio_groups.clone()
+    for row in mut show.inputs { for s in p.input_audio_strips { if s.input == row.id { row.saved_strip = .Some(s.clone()) } } }
+}
+
 priv fn constant(id: u64, v: f32) -> SourceBlock {
     SourceBlock { input: freemix.types.InputId { value: id }, samples: [v; 8].to_vec() }
 }
@@ -254,6 +260,7 @@ test "nested group gain and solo, aux output override ignores project bus mute" 
     p.audio_groups.groups[0].parent = .Some(2)
     p.audio_groups.groups[1].gain = freemix.model.InputGainMilliDb(-6000)
     p.audio_groups.groups[1].soloed = true
+    grouped(mut show, p)
     let a = LiveAudio.new(p, show)?
     let _ = a.render(show, [constant(1, 1.0), constant(2, 0.25)])?
     assert std.f32.abs(a.master()[0] - freemix.audio.db_to_linear(-6000)) < 0.0001
@@ -261,7 +268,7 @@ test "nested group gain and solo, aux output override ignores project bus mute" 
     show.buses[1].muted = true
     let _ = a.render(show, [constant(2, 0.25)])?
     assert a.output(p.outputs[0].id) is .Some(live) && live[0] == 0.25
-    p.audio_groups.groups[1].parent = .Some(1)
+    show.strip_groups.groups[1].parent = .Some(1)
     assert (try LiveAudio.new(p, show)).is_err()
 }
 

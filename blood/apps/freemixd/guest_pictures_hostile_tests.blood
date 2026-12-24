@@ -1,0 +1,119 @@
+namespace freemixd_main
+
+// Hostile input: valid samples, damaged in ways a fixed seed repeats. Each
+// case must end with a value or a typed refusal, within a bound on what it
+// allocates (everything a case allocates, not only what it keeps) and on time.
+
+priv const GJ_CASE_NS: u64 = 4_000_000_000
+
+priv struct GjMeter { state: u64, began: u64 = 0, bytes: u64 = 0, cases: u64 = 0, taken: u64 = 0, most: u64 = 0, slowest: u64 = 0 }
+
+priv fn gj_next(mut m: GjMeter, below: u64) -> u64 {
+    m.state = m.state ^ (m.state << 13)
+    m.state = m.state ^ (m.state >> 7)
+    m.state = m.state ^ (m.state << 17)
+    if below == 0 { 0 } else { (m.state >> 11) % below }
+}
+
+priv fn gj_begin(mut m: GjMeter) {
+    m.bytes = std.perf.heap_bytes()
+    m.began = std.perf.now_ns()
+}
+
+priv fn gj_end(mut m: GjMeter, taken: bool, allowed: u64) needs { std.test.Asserts } {
+    let used = std.perf.heap_bytes().saturating_sub(m.bytes)
+    let ns = std.perf.now_ns() - m.began
+    m.cases += 1
+    if taken { m.taken += 1 }
+    m.most = std.num.max<u64>(m.most, used)
+    m.slowest = std.num.max<u64>(m.slowest, ns)
+    if used > allowed { std.test.fail_msg("case ${m.cases} allocated ${used} bytes, over ${allowed}") }
+    if ns > GJ_CASE_NS { std.test.fail_msg("case ${m.cases} took ${ns / 1_000_000} ms") }
+}
+
+/// Both outcomes must be common, or the damage tests nothing.
+priv fn gj_done(m: GjMeter, least: u64, below: u64) needs { std.test.Asserts } {
+    if m.taken <= least || m.taken >= below {
+        std.test.fail_msg("${m.taken} of ${m.cases} taken, not ${least} to ${below}; most ${m.most} bytes, slowest ${m.slowest / 1_000} us")
+    }
+}
+
+/// Bit flips, boundary numbers of every width in both byte orders, cuts,
+/// repeats, removals and moved blocks. Damage starts at `from`.
+priv fn gj_bend(mut m: GjMeter, whole: [u8], from: u64 = 0) -> Vec<u8> {
+    let out = whole.to_vec()
+    for _ in 0..1 + gj_next(mut m, 4) {
+        if out.len() <= from { return out }
+        let at = from + gj_next(mut m, out.len() - from)
+        match gj_next(mut m, 8) {
+            0 => out[at] = out[at] ^ (1u8 << gj_next(mut m, 8).to_u8()),
+            1 => out[at] = gj_next(mut m, 256).to_u8(),
+            2 => {
+                let edge = [0u8, 0xff, 0x7f, 0x80, 1][gj_next(mut m, 5)]
+                let rest = [0u8, 0xff][gj_next(mut m, 2)]
+                let width = [1u64, 2, 3, 4, 8][gj_next(mut m, 5)]
+                let back = gj_next(mut m, 2) == 0
+                for k in 0..width { if at + k < out.len() { out[at + k] = if k == (if back { width - 1 } else { 0 }) { edge } else { rest } } }
+            },
+            3 => out.truncate(at),
+            4 => {
+                let count = std.num.min<u64>(1 + gj_next(mut m, 64), out.len() - at)
+                let again = out[at..at + count].to_vec()
+                let made = out[0..at].to_vec()
+                made.push_bytes(again.view_of())
+                made.push_bytes(out[at..out.len()])
+                out = made
+            },
+            5 => {
+                let count = std.num.min<u64>(1 + gj_next(mut m, 16), out.len() - at)
+                let made = out[0..at].to_vec()
+                made.push_bytes(out[at + count..out.len()])
+                out = made
+            },
+            6 => {
+                let to = from + gj_next(mut m, out.len() - from)
+                let count = std.num.min<u64>(1 + gj_next(mut m, 32), out.len() - std.num.max<u64>(at, to))
+                for k in 0..count { out[to + k] = out[at + k] }
+            },
+            _ => { for k in 0..std.num.min<u64>(4, out.len() - at) { out[at + k] = gj_next(mut m, 256).to_u8() } },
+        }
+    }
+    out
+}
+
+/// The daemon decodes these itself, one after the other while a guest is on: no child reads them first.
+test "hostile: 20000 damaged JPEG pictures of a guest are decoded or dropped" {
+    let pixels: Vec<u8> = []
+    for y in 0..40u64 { for x in 0..56u64 { pixels.push_bytes([(x * 4).to_u8(), (y * 6).to_u8(), (x * y).to_u8(), 255]) } }
+    let picture = image.Image { w: 56, h: 40, pixels }
+    let samples: Vec<Vec<u8>> = [image.jpeg_encode(picture, 95)?, image.jpeg_encode(picture, 30)?]
+    let format = freemix.types.VideoFormat {
+        dims: freemix.types.VideoDimensions { width: 64, height: 36 }, rate: freemix.types.FrameRate { num: 25, den: 1 },
+        pixel: .Rgba8, scan: .Progressive,
+        color: freemix.types.ColorMetadata { primaries: .Rec709, transfer: .Rec709, matrix: .Bt709, range: .Full },
+    }
+    for sample in samples { assert decode_guest_photo(sample.view_of(), format).is_some() }
+    let m = GjMeter { state: 0x5eed_0a11 }
+    for round in 0..20_000u64 {
+        let bytes = gj_bend(mut m, samples[round % 2].view_of(), 2)
+        // Most damage moves the end. With its mark put back the picture gets as far as the decoder.
+        if bytes.len() > 4 && round % 5 != 0 {
+            bytes.push(0xff)
+            bytes.push(0xd9)
+        }
+        gj_begin(mut m)
+        // The way round the first checks, which another kind of picture takes, must hold as well.
+        let taken = if round % 4 == 3 { (try freemix.video.decode_still(bytes.view_of(), gj_limits())).is_ok() }
+            else { decode_guest_picture(bytes.view_of(), format, round % 4 == 2).is_some() }
+        gj_end(mut m, taken, 256 * 1024 * 1024)
+    }
+    gj_done(m, 1_000, 19_000)
+}
+
+priv fn gj_limits() -> freemix.video.StillDecodeLimits {
+    let limits = freemix.video.StillDecodeLimits.default()
+    limits.max_width = 2048
+    limits.max_height = 2048
+    limits.max_decoded_rgba_bytes = 16 * 1024 * 1024
+    limits
+}

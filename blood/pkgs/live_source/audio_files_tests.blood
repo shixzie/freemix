@@ -3,11 +3,16 @@ namespace freemix.live_source
 // Real sound files from FFmpeg, two seconds each: how long they are, when their first click comes and which
 // channel is which, all in sample frames at 48 kHz.
 
-priv struct Listened { samples: u64 = 0, click: Option<u64> = .None, state: SourceState = .Buffering }
+priv struct Listened { samples: u64 = 0, click: Option<u64> = .None, state: SourceState = .Buffering
+    left: f32 = 0.0, right: f32 = 0.0
+    /// The largest step from one sample to the next on the left.
+    step: f32 = 0.0, last: f32 = 0.0 }
 
-priv fn hear(path: str, seek_ms: u64 = 0) -> Listened needs { Sources, std.sys.Clock } fails { SourceError } {
+priv fn hear(path: str, seek_ms: u64 = 0) -> Listened needs { Sources, std.sys.Clock } fails { SourceError } { hear_list([path.clone()], seek_ms)? }
+
+priv fn hear_list(paths: Vec<str>, seek_ms: u64 = 0) -> Listened needs { Sources, std.sys.Clock } fails { SourceError } {
     let out = Listened {}
-    let id = Sources.open(SourceSpec { input: clips([path.clone()], false), audio: true })?
+    let id = Sources.open(SourceSpec { input: clips(paths, false), audio: true })?
     if seek_ms > 0 { Sources.seek(id, 0, seek_ms)? }
     let until = std.sys.Clock.now() + 60_000 * NS_PER_MS
     while std.sys.Clock.now() < until {
@@ -17,6 +22,13 @@ priv fn hear(path: str, seek_ms: u64 = 0) -> Listened needs { Sources, std.sys.C
         if b.state is .Ended || b.state is .Failed { .. } { break }
         let .Some(xs) = b.audio else { continue }
         if out.click is .None { for i in 0..960u64 { if std.f32.abs(xs[i * 2]) > 0.2 { out.click = .Some(out.samples + i); break } } }
+        for i in 0..960 - b.padded {
+            let (l, r) = (xs[i * 2], xs[i * 2 + 1])
+            out.left = std.num.max<f32>(out.left, std.f32.abs(l))
+            out.right = std.num.max<f32>(out.right, std.f32.abs(r))
+            if out.samples + i > 0 { out.step = std.num.max<f32>(out.step, std.f32.abs(l - out.last)) }
+            out.last = l
+        }
         out.samples += 960 - b.padded
     }
     Sources.close(id)?
@@ -128,6 +140,69 @@ test "audio files: every channel of 5.1, 8 and 16 arrives in its place" {
                 let _ = try std.os.print("WRONG ${name} ${order} ${Sources.status(id)?.channels}\n")
             }
             Sources.close(id)?
+        }
+        assert bad == 0
+        say_missing(w)
+    } } }
+}
+
+test "audio files: a tone cut across two files plays on without a gap, a click or a sample too many" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let w = writer()
+        if w.encoders.is_empty() { assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None; return }
+        let dir = std.test.TempDir.with_prefix("fmjoin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // 1.5 s of 100 Hz are whole periods, so the second file goes on where the first one ends.
+        // A lossy coder may be off at the join by a little more than the tone's own step of 0.0066.
+        let kinds: Vec<(str, str, u64, str, u64, f32)> = [
+            ("wav", "pcm_s16le wav", 48000, "-c:a pcm_s16le", 0, 0.0068f32), ("flac", "flac", 48000, "-c:a flac -sample_fmt s16", 0, 0.0068f32)
+            ("wav", "pcm_s16le wav", 44100, "-c:a pcm_s16le", 2, 0.05f32), ("flac", "flac", 44100, "-c:a flac -sample_fmt s16", 2, 0.05f32)
+            ("mp3", "libmp3lame mp3", 48000, "-c:a libmp3lame -b:a 320k", 48, 0.05f32), ("m4a", "aac ipod", 48000, "-c:a aac -b:a 256k", 48, 0.05f32)
+        ]
+        let bad: u64 = 0
+        for (kind, wants, rate, options, slack, step) in kinds {
+            if !can_write(mut w, wants.split(" ")) { continue }
+            let path = std.path.join(std.test.TempDir.path(dir), "join${rate}.${kind}")
+            let args: Vec<str> = ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*100*t)|0.5*sin(2*PI*100*t)':s=${rate}:d=1.5"]
+            for a in options.split(" ") { args.push(a.clone()) }
+            args.push(path.clone())
+            if !run("ffmpeg", args)? { bad += 1; let _ = try std.os.print("WRONG ${path} not written\n"); continue }
+            let all = hear_list([path.clone(), path.clone()])?
+            if !(all.state is .Ended) || !close_to(.Some(all.samples), 144_000, slack) || all.step > step || all.left < 0.48 {
+                bad += 1
+                let _ = try std.os.print("WRONG ${kind} ${rate} ${all.samples} step ${all.step} peak ${all.left} ${all.state}\n")
+            }
+        }
+        assert bad == 0
+        say_missing(w)
+    } } }
+}
+
+test "audio files: odd rates and mono come out at 48 kHz, in full length and on both sides" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let w = writer()
+        if w.encoders.is_empty() { assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None; return }
+        let dir = std.test.TempDir.with_prefix("fmodd")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let kinds: Vec<(str, str, u64, str, u64)> = [
+            ("wav", "pcm_s16le wav", 8000, "-c:a pcm_s16le", 8), ("wav", "pcm_s16le wav", 11025, "-c:a pcm_s16le", 8), ("wav", "pcm_s24le wav", 192000, "-c:a pcm_s24le", 2)
+            ("flac", "flac", 22050, "-c:a flac -sample_fmt s16", 4), ("flac", "flac", 88200, "-c:a flac -sample_fmt s32", 2), ("flac", "flac", 176400, "-c:a flac -sample_fmt s32", 2)
+            ("mp3", "libmp3lame mp3", 32000, "-c:a libmp3lame -b:a 160k", 48), ("mp3", "libmp3lame mp3", 22050, "-c:a libmp3lame -b:a 80k", 48)
+            ("m4a", "aac ipod", 32000, "-c:a aac -b:a 128k", 48), ("m4a", "aac ipod", 96000, "-c:a aac -b:a 256k", 48)
+        ]
+        let bad: u64 = 0
+        for (kind, wants, rate, options, slack) in kinds {
+            if !can_write(mut w, wants.split(" ")) { continue }
+            let path = std.path.join(std.test.TempDir.path(dir), "odd${rate}.${kind}")
+            let args: Vec<str> = ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*400*t)':s=${rate}:d=2:c=mono"]
+            for a in options.split(" ") { args.push(a.clone()) }
+            args.push(path.clone())
+            if !run("ffmpeg", args)? { bad += 1; let _ = try std.os.print("WRONG ${path} not written\n"); continue }
+            let all = hear(path)?
+            if !(all.state is .Ended) || !close_to(.Some(all.samples), 96_000, slack) || std.f32.abs(all.left - all.right) > 0.0001 || all.left < 0.3 || all.left > 0.56 {
+                bad += 1
+                let _ = try std.os.print("WRONG ${kind} ${rate} ${all.samples} left ${all.left} right ${all.right} ${all.state}\n")
+            }
         }
         assert bad == 0
         say_missing(w)

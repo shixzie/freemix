@@ -117,18 +117,21 @@ pub fn MySession.feed(mut s: MySession, bytes: [u8]) fails { MyError } {
     s.received += bytes.len
     if s.received > s.query.max_bytes.saturating_add(65_536) { fail MyError.TooLarge }
     s.rx.push_bytes(bytes)
-    while s.rx.len() >= 4 && s.step != .Done && s.step != .Sealing {
-        let size = std.bytes.load_u24_le(s.rx.view_of(), 0).to_u64()
+    // Consumed once at the end: each time moves the rest to the front.
+    let at: u64 = 0
+    while s.rx.len() - at >= 4 && s.step != .Done && s.step != .Sealing {
+        let size = std.bytes.load_u24_le(s.rx.view_of(), at).to_u64()
         if size == 0 { fail MyError.Protocol }
         // A longer message would go on in a second packet; none is allowed that size.
         if size > MAX_MY_PACKET_BYTES { fail MyError.TooLarge }
-        if s.rx.view_of()[3] != s.seq { fail MyError.Protocol }
-        if s.rx.len() < size + 4 { return }
-        let body = s.rx.view_range(4, size + 4).to_vec()
-        s.rx.consume(size + 4)
+        if s.rx.view_of()[at + 3] != s.seq { fail MyError.Protocol }
+        if s.rx.len() - at < size + 4 { break }
+        let body = s.rx.view_range(at + 4, at + size + 4).to_vec()
+        at += size + 4
         s.seq = my_next(s.seq)
         my_packet(mut s, body.view_of())?
     }
+    s.rx.consume(at)
 }
 
 priv fn my_next(seq: u8) -> u8 { if seq == 255 { 0 } else { seq + 1 } }

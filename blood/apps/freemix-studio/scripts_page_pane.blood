@@ -34,6 +34,7 @@ priv fn build_scripts_pane(root: Ref, picks: Ref) -> ScriptsPane needs { OutputK
     let path = input_field(root, "File", "Full path of a text script or .wasm module. / Ruta completa de un guion de texto o módulo .wasm.", 230.0, 240.0, 430.0)
     plugin_desk_button(mut b, root, picks, SR_SAVE, 15.0, 270.0, 190.0)
     plugin_desk_button(mut b, root, picks, SR_NEW, 205.0, 270.0, 190.0)
+    plugin_desk_button(mut b, root, picks, SR_TRY, 395.0, 270.0, 190.0)
     let note = text_line(root, 20.0, 304.0, 640.0)
     let log: Vec<TextLine> = []
     for i in 0..SCRIPTS_LOG_SHOWN { log.push(text_line(root, 20.0, 334.0 + i.to_f64() * 18.0, 640.0)) }
@@ -77,7 +78,7 @@ priv fn paint_scripts(mut p: ScriptsPane, m: ScriptsMount) needs { OutputKit, St
         OutputKit.speak(p.buttons[i].view, words(said))
     }
     tool_line(mut p.note, m.state.note.pick(p.lang))
-    let log = scripts_page_log(m.state, m.data, p.log.len())
+    let log = scripts_page_below(m.state, m.data, p.log.len())
     for i in 0..p.log.len() { tool_line(mut p.log[i], if i < log.len() { log[i].pick(p.lang) } else { "" }) }
 }
 

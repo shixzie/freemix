@@ -36,6 +36,10 @@ priv struct AgentAudioStrip {
     group: Option<u8>
     gain_millidb: i32
     muted: bool
+    /// Its strip group is muted.
+    group_muted: bool
+    /// Where a silenced strip is still heard, of `MIXER_PLACES`. Null while it sounds.
+    still_heard: Option<Vec<str>>
     soloed: bool
     follow_video: bool
     pan_bp: i32
@@ -52,6 +56,20 @@ priv struct AgentAudioStrip {
 priv struct AgentAudioBus { bus: str, name: str, gain_millidb: i32, muted: bool }
 
 @derive(std.Json)
+priv struct AgentStripGroup { group: u8, used: bool, name: str, gain_millidb: i32, muted: bool, soloed: bool, under: Option<u8>, strips: Vec<str> }
+
+priv fn agent_strip_groups(rows: [freemix.protocol.MixerGroupState]) -> Vec<AgentStripGroup> {
+    let out: Vec<AgentStripGroup> = []
+    for g in rows {
+        out.push(AgentStripGroup {
+            group: g.group, used: g.used, name: g.name.clone(), gain_millidb: g.gain_millidb, muted: g.muted, soloed: g.soloed, under: g.parent,
+            strips: g.strips.map { id => "${id.value}" },
+        })
+    }
+    move out
+}
+
+@derive(std.Json)
 priv struct AgentAudioStrips {
     offset: u32
     total: u32
@@ -59,6 +77,8 @@ priv struct AgentAudioStrips {
     /// On all pages.
     soloed: u32
     strips: Vec<AgentAudioStrip>
+    /// All four, also the free ones.
+    groups: Vec<AgentStripGroup>
     master: AgentAudioFader
     aux: Vec<AgentAudioAux>
 }
@@ -181,7 +201,14 @@ priv fn agent_audio_auxes(rows: [freemix.protocol.MixerAuxState]) -> Vec<AgentAu
     move out
 }
 
-priv fn agent_audio_strip(s: freemix.protocol.MixerStripState) -> AgentAudioStrip {
+priv fn agent_audio_strip(s: freemix.protocol.MixerStripState, heard: [freemix.protocol.MixerHeard]) -> AgentAudioStrip {
+    let group_muted = false
+    let still_heard: Option<Vec<str>> = .None
+    for row in heard {
+        if row.input != s.input { continue }
+        group_muted = row.group
+        still_heard = .Some(row.places.clone())
+    }
     let sends: Vec<AgentAudioSend> = []
     for i in 0..s.sends.len() {
         let send = s.sends[i]
@@ -190,7 +217,7 @@ priv fn agent_audio_strip(s: freemix.protocol.MixerStripState) -> AgentAudioStri
     let d = s.dsp
     AgentAudioStrip {
         input: "${s.input.value}", name: s.name.clone(), label: s.label.clone(), group: s.group, gain_millidb: s.gain_millidb,
-        muted: s.muted, soloed: s.soloed, follow_video: s.follow_video, pan_bp: s.pan_bp, balance_bp: s.balance_bp,
+        muted: s.muted, group_muted, still_heard, soloed: s.soloed, follow_video: s.follow_video, pan_bp: s.pan_bp, balance_bp: s.balance_bp,
         delay_samples: s.delay_samples, master_send: s.master_send, sends: move sends,
         dsp: AgentAudioDsp {
             bypass: d.bypass, delay_us: d.delay_us, inverted: d.invert_polarity, high_pass_enabled: d.high_pass_enabled,
@@ -211,8 +238,8 @@ priv fn agent_audio_mixer_data(query: freemix.protocol.MixerQuery, msg: freemix.
             if offset != std.num.min<u32>(asked, total) { fail agent_audio_mismatch() }
             let (shown, next_offset) = agent_audio_cut(offset, total, strips.len(), limit)
             let rows: Vec<AgentAudioStrip> = []
-            for i in 0..shown { rows.push(agent_audio_strip(strips[i])) }
-            agent_value(AgentAudioStrips { offset, total, next_offset, soloed, strips: move rows, master, aux: agent_audio_auxes(msg.auxiliary) })?
+            for i in 0..shown { rows.push(agent_audio_strip(strips[i], msg.heard)) }
+            agent_value(AgentAudioStrips { offset, total, next_offset, soloed, strips: move rows, groups: agent_strip_groups(msg.groups), master, aux: agent_audio_auxes(msg.auxiliary) })?
         }
         .Buses { offset, total, buses } => {
             let .Buses { offset: asked } = query else { fail agent_audio_mismatch() }

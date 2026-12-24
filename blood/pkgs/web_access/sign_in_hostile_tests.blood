@@ -1,0 +1,29 @@
+namespace freemix.web_access
+
+priv fn word(n: u64) -> freemix.auth.TokenDigest { freemix.auth.TokenDigest.from_token("token-${n}") }
+
+test "hostile: the sixth wrong token of an address waits, and so does a right one it had not used before" {
+    let s = GuessState {}
+    let at_desk = word(100)
+    assert judge_token(mut s, "10.0.0.6", at_desk, true, 0) is .None
+    for n in 0..5u64 { assert judge_token(mut s, "10.0.0.6", word(n), false, 1_000 + n) is .None }
+    assert judge_token(mut s, "10.0.0.6", word(5), false, 2_000) == .Some(59)
+    // A right guess tells nothing.
+    assert judge_token(mut s, "10.0.0.6", word(101), true, 2_000) == .Some(59)
+    // Whoever works there goes on, and nobody elsewhere notices.
+    assert judge_token(mut s, "10.0.0.6", at_desk, true, 2_000) is .None
+    assert judge_token(mut s, "10.0.0.7", word(101), true, 2_000) is .None
+    assert judge_token(mut s, "10.0.0.6", word(101), true, 61_004) is .None
+}
+
+test "hostile: one stale token asked over and over is one attempt, and the memory of guesses has an end" {
+    let s = GuessState {}
+    let stale = freemix.auth.TokenDigest.from_token("revoked")
+    for n in 0..500u64 { assert judge_token(mut s, "10.0.0.6", stale, false, n) is .None }
+    assert s.wrong.len() == 1
+    for n in 0..5_000u64 {
+        let digest = freemix.auth.TokenDigest.from_token("g${n}")
+        let _ = judge_token(mut s, "10.1.${n / 250}.${n % 250}", digest, n % 2 == 0, 600)
+    }
+    assert s.wrong.len() == MAX_GUESSES && s.known.len() == MAX_KNOWN
+}

@@ -17,6 +17,8 @@ priv enum MixerTarget {
     Strip(u64)
     Bus(u64)
     Aux(u8)
+    /// Strip group 1 through 4.
+    Group(u8)
     Master
     /// All strips together, for clearing solos.
     Desk
@@ -31,8 +33,16 @@ priv struct MixerSeat {
     muted: bool
     soloed: bool
     follow: bool
+    /// Only of a strip that is silenced now.
+    heard: Option<freemix.protocol.MixerHeard> = .None
     /// Aux A to G of a strip.
     sends: Vec<freemix.protocol.MixerSendState> = []
+    /// Of a strip that is in a group: that one's name.
+    over: str = ""
+    /// A group that nobody took yet has nothing to play.
+    free: bool = false
+    /// The inputs of a group.
+    strips: Vec<u64> = []
 }
 
 /// The fixed faders and part of one list, as of one project revision.
@@ -41,11 +51,15 @@ priv struct MixerPage {
     revision: u64
     master: MixerSeat
     auxiliary: Vec<MixerSeat>
-    /// Strips with their own solo, on all pages. Zero on the page of buses.
+    /// All four strip groups, also the free ones.
+    groups: Vec<MixerSeat>
+    /// Strips and groups with their own solo, on all pages. Without the strips on the page of buses.
     soloed: u32
     first: u64
     total: u64
     rows: Vec<MixerSeat>
+    /// Whether who asked may also edit the project.
+    edit: bool = false
 }
 
 priv enum MixerFind {
@@ -86,6 +100,7 @@ priv fn mixer_key(target: MixerTarget) -> str {
         .Strip(id) => "strip-${id}",
         .Bus(id) => "bus-${id}",
         .Aux(aux) => "aux-${aux}",
+        .Group(group) => "group-${group}",
         .Master => "master",
         .Desk => "desk",
     }
@@ -103,6 +118,7 @@ priv fn mixer_target(key: str) -> Option<MixerTarget> {
         "strip" => .Strip(id),
         "bus" => .Bus(id),
         "aux" if id <= freemix.protocol.MIXER_AUX_SENDS.to_u64() => .Aux(id.to_u8()),
+        "group" if id <= freemix.protocol.MIXER_GROUPS.to_u64() => .Group(id.to_u8()),
         _ => return .None,
     }
     if mixer_key(target) == key { .Some(target) } else { .None }
@@ -187,20 +203,26 @@ priv fn mixer_ask(caller: freemix.ingress.CallerContext, query: freemix.protocol
     let page = MixerPage {
         server: title_seal("p", std.json.encode(message.server)), revision: message.revision,
         master: mixer_fixed(.Master, "Master", message.master.gain_millidb, message.master.muted),
-        auxiliary: [], soloed: 0, first: 0, total: 0, rows: [],
+        auxiliary: [], groups: [], soloed: 0, first: 0, total: 0, rows: [],
     }
     for bus in message.auxiliary { page.auxiliary.push(mixer_fixed(.Aux(bus.aux), bus.name, bus.gain_millidb, bus.muted)) }
+    for g in message.groups {
+        page.groups.push(MixerSeat { soloed: g.soloed, free: !g.used, strips: g.strips.map { id => id.value }, ..mixer_fixed(.Group(g.group), g.name, g.gain_millidb, g.muted) })
+        if g.soloed { page.soloed += 1 }
+    }
     match message.reply {
         .Strips { offset, total, soloed, strips } => {
             let .Strips { offset: asked } = query else { return .None }
             if offset != std.num.min(asked, total) { return .None }
             page.first = offset.to_u64()
             page.total = total.to_u64()
-            page.soloed = soloed
+            page.soloed += soloed
             for s in strips {
                 page.rows.push(MixerSeat {
                     target: .Strip(s.input.value), name: s.name.clone(), label: s.label.clone(), group: s.group,
                     gain: s.gain_millidb, muted: s.muted, soloed: s.soloed, follow: s.follow_video, sends: s.sends.clone(),
+                    over: if s.group is .Some(g) && message.groups.get_cloned((g - 1).to_u64()) is .Some(row) { row.name.clone() } else { "" },
+                    heard: message.heard.find { row => row.input == s.input },
                 })
             }
         }
@@ -231,12 +253,14 @@ priv fn mixer_load(caller: freemix.ingress.CallerContext, path: str, offset: u64
     if page.rows.is_empty() && page.total > 0 {
         page = mixer_ask(caller, mixer_query(buses, (page.total - 1) / MIXER_ROWS * MIXER_ROWS))?
     }
+    page.edit = caller.role.allows_edit()
     while page.rows.len() > MIXER_ROWS { let _ = try page.rows.pop() }
     .Some(page)
 }
 
 priv fn mixer_pick(page: MixerPage, target: MixerTarget) -> Option<MixerSeat> {
     if target is .Master | .Desk { return .Some(page.master.clone()) }
+    for seat in page.groups { if seat.target == target && !seat.free { return .Some(seat.clone()) } }
     for seat in page.auxiliary { if seat.target == target { return .Some(seat.clone()) } }
     for seat in page.rows { if seat.target == target { return .Some(seat.clone()) } }
     .None
@@ -259,7 +283,7 @@ priv fn mixer_find(caller: freemix.ingress.CallerContext, target: MixerTarget, h
             restart = false
             offset = 0
         } else {
-            if next >= page.total || target is .Aux(_) { return .Missing { server: page.server.clone() } }
+            if next >= page.total || target is .Aux(_) | .Group(_) { return .Missing { server: page.server.clone() } }
             offset = next
         }
     }
@@ -299,6 +323,15 @@ priv fn mixer_command(target: MixerTarget, wish: MixerWish) -> Option<freemix.pr
             .Mute(on) => .Some(.Aux { aux, change: .Mute { muted: on } }),
             _ => .None,
         },
+        .Group(group) => {
+            let change: freemix.protocol.MixerGroupChange = match wish {
+                .Gain(level) => .Gain { gain_millidb: level },
+                .Mute(on) => .Mute { muted: on },
+                .Solo(on) => .Solo { soloed: on },
+                _ => return .None,
+            }
+            .Some(.Group { group, change })
+        }
         .Desk => if wish == .ClearSolo { .Some(.ClearSolo) } else { .None },
     }
 }

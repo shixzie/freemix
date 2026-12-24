@@ -150,6 +150,18 @@ pub struct SessionManifest {
     pub switches_known_to: u64
     /// The session whose recordings this one goes on with, after the show was launched again.
     @std.Json(omit_empty: true) pub continues: Option<str> = .None
+    /// Cameras' own packets, stored as they came while this session ran.
+    @std.Json(omit_empty: true) pub copies: Vec<SessionCopy> = []
+}
+
+/// A direct recording. It keeps its sender's times, so it has no place in show frames here: `sheet` tells
+/// where it lies and how exactly that is known, and grows while the copy does.
+@derive(Eq, Show, std.Json)
+pub struct SessionCopy {
+    pub input: u64
+    /// Relative to the manifest's directory, as `sheet` is.
+    pub file: str
+    pub sheet: str
 }
 
 @derive(Eq, Show)
@@ -210,7 +222,17 @@ pub fn rebase_session(m: SessionManifest, from: str, to: str) -> Option<SessionM
             f.wav = .Some(relative_path(to, sound))
         }
     }
+    for c in mut out.copies {
+        let (file, sheet) = (absolute_path(from, c.file) ?? return .None, absolute_path(from, c.sheet) ?? return .None)
+        c.file = relative_path(to, file)
+        c.sheet = relative_path(to, sheet)
+    }
     .Some(out)
+}
+
+/// Lists a copy that lies at the absolute `path`. The manifest itself is in `home`.
+pub fn SessionManifest.add_copy(mut m: SessionManifest, input: u64, path: str, home: str) {
+    if m.copies.len() < MAX_SESSION_TAKES { m.copies.push(SessionCopy { input, file: relative_path(home, path), sheet: relative_path(home, arrival_sheet_path(path)) }) }
 }
 
 pub fn check_session(m: SessionManifest) fails { SessionManifestError } {
@@ -219,6 +241,13 @@ pub fn check_session(m: SessionManifest) fails { SessionManifestError } {
     let day = timecode_day(m.fps_num, m.fps_den)
     if day == 0 || m.drop_frame != timecode_drops(m.fps_num, m.fps_den) { wrong("frame rate")? }
     let .Some(zero) = timecode_number(m.start_timecode, m.fps_num, m.fps_den) else { return wrong("start timecode")? }
+    if m.copies.len() > MAX_SESSION_TAKES { wrong("too many copies")? }
+    for c in m.copies {
+        for name in [c.file.clone(), c.sheet.clone()] {
+            if name.is_empty() || name.starts_with("/") { wrong("a copy's name is not relative")? }
+            for b in std.bytes.of_str(name) { if b < 32 || b == 127 { wrong("a copy's name has a control character")? } }
+        }
+    }
     if m.files.len() > MAX_SESSION_TAKES * 4 || m.switches.len() > MAX_SESSION_SWITCHES { wrong("too many entries")? }
     for f in m.files {
         if f.file.is_empty() || f.file.starts_with("/") { wrong("a file name is not relative")? }

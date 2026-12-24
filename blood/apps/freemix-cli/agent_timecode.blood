@@ -45,3 +45,49 @@ priv fn agent_timecode_source(args: std.json.Value) -> freemix.protocol.ClockDes
     } else if agent_has(args, "output_side") || agent_has(args, "output_level_db") { fail agent_bad("output_bus") }
     t
 }
+
+/// The settings have the names that clocks.setTimecode takes.
+@derive(std.Json)
+priv struct AgentTimecodeSettings {
+    zone: str
+    channel: u8
+    hold_ms: u32
+    starts: bool
+    clocks: bool
+    recording: bool
+    @std.Json(omit_empty: true) input: Option<str> = .None
+    @std.Json(omit_empty: true) rate: Option<str> = .None
+    @std.Json(omit_empty: true) midi: Option<str> = .None
+    @std.Json(omit_empty: true) output_bus: Option<str> = .None
+    @std.Json(omit_empty: true) output_side: Option<str> = .None
+    @std.Json(omit_empty: true) output_level_db: Option<i64> = .None
+}
+
+@derive(std.Json)
+priv struct AgentTimecode {
+    settings: AgentTimecodeSettings
+    state: str
+    alarm: bool
+    /// The label now, and the one that is sent.
+    text: Option<str>
+    sent: Option<str>
+    rate: Option<u8>
+    speed_permille: Option<i64>
+    offset_ms: Option<i64>
+    jumps: u64
+}
+
+priv fn agent_timecode_view(t: freemix.protocol.ClockDeskTimecodeStatus) -> AgentTimecode {
+    let from = t.source
+    let set = AgentTimecodeSettings { zone: from.zone.clone(), channel: from.channel, hold_ms: from.hold_ms, starts: from.starts, clocks: from.clocks, recording: from.recording,
+        input: agent_input_text(from.input) }
+    if from.rate is .Some(rate) { set.rate = .Some("${rate}") }
+    if from.midi is .Some(way) { set.midi = .Some(match way { .In => "in", .Out => "out", .Both => "both" }) }
+    if from.output is .Some(o) {
+        set.output_bus = .Some(match o.bus { 1 => "a", 2 => "b", 3 => "c", 4 => "d", 5 => "e", 6 => "f", _ => "g" })
+        set.output_side = .Some(match o.side { .Left => "left", .Right => "right" })
+        set.output_level_db = .Some(o.level_millidb / 1_000)
+    }
+    AgentTimecode { settings: set, state: t.state.token(), alarm: t.alarm, text: t.text.clone(), sent: t.sent.clone(), rate: t.rate,
+        speed_permille: t.speed_permille, offset_ms: t.offset_ms, jumps: t.jumps }
+}

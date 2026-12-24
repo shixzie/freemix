@@ -429,6 +429,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         secondary_mixes: project.secondary_mixes.clone()
         buses
         aux_buses: loaded_aux_buses(project.aux_buses)
+        strip_groups: project.audio_groups.clone()
         master_gain_millidb: 0
         master_muted: false
         bus_dsp: loaded_bus_dsp(project)

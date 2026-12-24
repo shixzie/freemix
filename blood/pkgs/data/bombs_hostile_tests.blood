@@ -1,0 +1,374 @@
+namespace freemix.data
+
+// Directed attacks on the text formats: small inputs that would grow, and long
+// ones that would take time with the square of their length. Every case states
+// its answer and a bound on everything it allocates; `hz_end` bounds its time.
+
+priv const MIB: u64 = 1_048_576
+
+/// One refused or read case, and what it cost.
+priv fn bomb_end(mut m: HzMeter, name: str, got: str, want: str, allowed: u64) needs { std.test.Asserts } {
+    hz_end(mut m, got == "read", allowed)
+    if got != want { std.test.fail_msg("${name}: `${got}`, not `${want}`") }
+}
+
+priv fn word_of(e: ParseError) -> str { ParseErrorKind.message(e.kind) }
+
+priv fn bomb_csv(text: str) -> str { try { let _ = parse_csv(text, CsvOptions.default())?; "read" } catch { e => word_of(e) } }
+
+priv fn bomb_json(text: str) -> str { try { let _ = parse_json(text, ParseLimits.default())?; "read" } catch { e => word_of(e) } }
+
+priv fn bomb_xml(text: str) -> str { try { let _ = parse_xml(text, ParseLimits.default())?; "read" } catch { e => word_of(e) } }
+
+priv fn bomb_html(text: str) -> str { try { let _ = parse_html_table(text, ParseLimits.default())?; "read" } catch { e => word_of(e) } }
+
+priv fn bomb_feed(text: str) -> str {
+    try { let _ = parse_feed(text, ParseLimits.default())?; "read" } catch { FeedError.Parse(e) => word_of(e), e => FeedError.message(e) }
+}
+
+/// The whole way a source goes, into a table.
+priv fn bomb_table(format: SourceFormat, text: str) -> str {
+    try { let _ = parse_source_payload(format, text, .None)?; "read" } catch { DataError.Parse { detail, .. } => detail.clone(), e => DataError.message(e) }
+}
+
+/// `make` repeated up to the size limit of an input.
+priv fn fill(start: str, piece: str, end: str = "") -> str {
+    "${start}${piece.repeat((DEFAULT_PARSE_MAX_INPUT_BYTES - start.len() - end.len()) / piece.len())}${end}"
+}
+
+test "hostile: csv bombs end at a limit, and a long header is not copied for each row" {
+    let m = HzMeter { state: 1 }
+    let endless = "more than 256 columns"
+    for (name, text, want) in [
+        ("quotes", fill("", "\""), "field exceeds 65536 bytes")
+        ("open quote", fill("\"", "a"), "field exceeds 65536 bytes")
+        ("open quote, short", "\"a", "unterminated quoted string")
+        ("commas", fill("", ","), endless.clone())
+        ("blank lines", fill("", "\n"), "read")
+        ("rows", fill("", "a\n"), "more than 10000 rows")
+        ("one field", fill("", "a"), "field exceeds 65536 bytes")
+        ("too large", "${fill("", "a")}a", "input is 4194305 bytes; limit is 4194304")
+    ] {
+        hz_begin(mut m)
+        let got = bomb_csv(text)
+        bomb_end(mut m, name, got, want, 24 * MIB)
+    }
+    // 2 MiB of column names over rows with nothing in them.
+    let names: Vec<str> = []
+    for i in 0..256 { names.push("${i}${"n".repeat(8_000)}") }
+    let wide: str = names[0].clone()
+    for i in 1..256 { wide.push(","); wide.push(names[i]) }
+    wide.push("\n")
+    wide.push("${",".repeat(255)}\n".repeat(8_000))
+    hz_begin(mut m)
+    let got = bomb_csv(wide)
+    bomb_end(mut m, "wide header", got, "read", 512 * MIB)
+    hz_begin(mut m)
+    let table = bomb_table(.Csv(CsvOptions.default()), wide)
+    bomb_end(mut m, "wide header, typed", table, "read", 2_048 * MIB)
+    // A schema that names a few of those columns is looked up once, not per row.
+    let columns: Vec<ColumnSchema> = []
+    for i in 250..256 { columns.push(ColumnSchema { name: names[i].clone(), column_type: .String, required: true, nullable: true }) }
+    let whole = parse_source_payload(.Csv(CsvOptions.default()), wide, .None)?
+    hz_begin(mut m)
+    let checked = (try validate_table(TableSchema { columns, mode: .Lenient }, whole)).is_ok()
+    hz_end(mut m, checked, 64 * MIB)
+}
+
+test "hostile: json bombs end at a limit, a million levels deep or a hundred thousand names wide" {
+    let m = HzMeter { state: 1 }
+    let deep = "nesting exceeds depth 64"
+    for (name, text, want) in [
+        ("lists", fill("", "["), deep.clone())
+        ("objects", fill("", "{\"a\":"), deep.clone())
+        ("mixed", fill("", "[{\"a\":"), deep.clone())
+        ("quotes", fill("", "\""), "trailing data after document")
+        ("open string", fill("\"", "a"), "field exceeds 65536 bytes")
+        ("escapes", fill("\"", "\\n"), "field exceeds 65536 bytes")
+        ("many values", fill("[", "0,"), "more than 100000 values")
+        ("many empties", fill("[", "[],"), "more than 100000 values")
+        ("digits", fill("", "9"), "number is not representable")
+        ("digits and a dot", fill("0.", "9"), "read")
+        ("exponent", "1e9999", "number is not representable")
+        ("long exponent", fill("1e", "9"), "number is not representable")
+        ("spaces", fill("", " "), "unexpected end of input")
+    ] {
+        hz_begin(mut m)
+        let got = bomb_json(text)
+        bomb_end(mut m, name, got, want, 64 * MIB)
+    }
+    // Just as deep as allowed.
+    assert bomb_json("${"[".repeat(64)}${"]".repeat(64)}") == "read" && bomb_json("${"[".repeat(65)}${"]".repeat(65)}") == deep
+    // Names in falling order, which an insertion sort takes worst.
+    let object: str = "{"
+    for i in 0..10_000 { object.push("\"k${99_999 - i}\":0,") }
+    hz_begin(mut m)
+    let sorted = bomb_table(.Json(ParseLimits.default()), "${object}\"z\":[]}")
+    bomb_end(mut m, "10001 fields", sorted, ParseError.message(ParseError { kind: .TooManyColumns { limit: 10_000 }, offset: object.len(), line: 1, column: object.len() + 1 }), 64 * MIB)
+    hz_begin(mut m)
+    let whole = parse_source_payload(.Json(ParseLimits.default()), "${object[0..object.len() - 1]}}", .None)?
+    hz_end(mut m, true, 64 * MIB)
+    assert whole.headers.len() == 10_000 && whole.headers[0] == "k90000" && whole.headers[9_999] == "k99999"
+    // Every row brings a column of its own: rows times columns.
+    let rows: str = "["
+    for i in 0..49_000 { rows.push("{\"k${i}\":1},") }
+    hz_begin(mut m)
+    let square = bomb_table(.Json(ParseLimits.default()), "${rows}{}]")
+    bomb_end(mut m, "rows with nothing in common", square, "the table would have more than 2560000 cells", 192 * MIB)
+}
+
+test "hostile: xml bombs end at a limit and no entity or document type is ever followed" {
+    let m = HzMeter { state: 1 }
+    let deep = "nesting exceeds depth 64"
+    let doctype = "XML documents must not carry a DOCTYPE"
+    let laughs: str = "<!DOCTYPE lolz [<!ENTITY lol \"lol\">"
+    for i in 1..10 { laughs.push("<!ENTITY lol${i} \"${"&lol${i - 1};".repeat(10)}\">") }
+    for (name, text, want) in [
+        ("billion laughs", "<?xml version=\"1.0\"?>${laughs}]><lolz>&lol9;</lolz>", doctype.clone())
+        ("external entity", "<!DOCTYPE a [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><a>&x;</a>", doctype.clone())
+        ("external dtd", "<!DOCTYPE a SYSTEM \"https://attacker.example/a.dtd\"><a/>", doctype.clone())
+        ("document type inside", "<a><!DOCTYPE a></a>", doctype.clone())
+        ("entity declared in place", "<a><!ENTITY x \"y\"></a>", "invalid XML: expected an element")
+        ("unknown entity", "<a>&x;</a>", "invalid string escape")
+        ("levels", fill("", "<a>"), deep.clone())
+        ("less-than", fill("", "<"), "invalid XML: invalid name")
+        ("less-than inside", fill("<a>", "<"), "invalid XML: invalid name")
+        ("ampersands", fill("<a>", "&"), "invalid string escape")
+        ("ampersands with an end", fill("<a>", "&", ";</a>"), "invalid string escape")
+        ("quotes", fill("<a b=", "\""), "invalid XML: invalid name")
+        ("open quote", fill("<a b=\"", "x"), "unexpected end of input")
+        ("brackets", fill("<a>", "["), "field exceeds 65536 bytes")
+        ("open comment", fill("<a><!--", "-"), "unexpected end of input")
+        ("comments", fill("<a>", "<!---->", "</a>"), "read")
+        ("instructions", fill("", "<?a?>", "<a/>"), "read")
+        ("children", fill("<a>", "<b/>", "</a>"), "more than 100000 values")
+        ("one long text", fill("<a>", "x", "</a>"), "field exceeds 65536 bytes")
+        // Cut by comments, so that no piece is long.
+        ("long text in pieces", fill("<a>", "xxxxxxxx<!---->", "</a>"), "field exceeds 65536 bytes")
+        ("long name", fill("<", "a", "/>"), "field exceeds 65536 bytes")
+        ("number entity", fill("<a>&#", "9", ";</a>"), "invalid string escape")
+        ("spaces", fill("", " "), "invalid XML: expected an element")
+    ] {
+        hz_begin(mut m)
+        let got = bomb_xml(text)
+        bomb_end(mut m, name, got, want, 160 * MIB)
+    }
+    let attributes: str = "<a"
+    for i in 0..300_000 { attributes.push(" a${i}=\"\"") }
+    attributes.push("/>")
+    hz_begin(mut m)
+    let got = bomb_xml(attributes)
+    bomb_end(mut m, "attributes without end", got, "more than 256 columns", 24 * MIB)
+    // Text below 64 levels is read once, not once for each level.
+    let bottom = "<b>${"x".repeat(60_000)}</b>".repeat(60)
+    let nested = parse_xml("${"<a>".repeat(63)}${bottom}${"</a>".repeat(63)}", ParseLimits.default())?
+    hz_begin(mut m)
+    let text = nested.text_content()
+    let found = nested.find_descendant("b")
+    let all = nested.find_all("b")
+    hz_end(mut m, true, 32 * MIB)
+    assert text.len() == 3_600_000 && found is .Some(_) && all.len() == 60
+}
+
+test "hostile: a path over nested elements selects a bounded amount, and rows of xml stay narrow" {
+    let m = HzMeter { state: 1 }
+    let limits = ParseLimits.default()
+    let bottom = "<b>${"x".repeat(60_000)}</b>".repeat(60)
+    let nested = parse_xml("${"<a>".repeat(63)}${bottom}${"</a>".repeat(63)}", limits)?
+    // 63 matches, each inside the one before, with 3.6 MB at the bottom.
+    for path in ["//a", "//*", "//a//b", "//*//*//*", "//a[63]"] {
+        hz_begin(mut m)
+        let got = try { let _ = select_xml(nested, path)?; "read" } catch { e => XPathError.message(e) }
+        bomb_end(mut m, path, got, "XPath expression selects more than 67108864 bytes", 256 * MIB)
+    }
+    hz_begin(mut m)
+    let plain = select_xml(nested, "//b")?
+    hz_end(mut m, true, 64 * MIB)
+    assert plain.len() == 60
+    let many = parse_xml("<a>${"<b/>".repeat(90_000)}</a>", limits)?
+    hz_begin(mut m)
+    let got = try { let _ = select_xml(many, "//b")?; "read" } catch { e => XPathError.message(e) }
+    bomb_end(mut m, "many matches", got, "XPath expression selects more than 4096 nodes", 64 * MIB)
+    // One tag again and again in one row becomes one list.
+    hz_begin(mut m)
+    let list = xml_rows(many, "/a")?
+    hz_end(mut m, true, 256 * MIB)
+    let .List(items) = list.rows[0][0] else { assert false; return }
+    assert list.headers == ["b"] && items.len() == 90_000
+    let rows: str = "<a>"
+    for r in 0..4_000 {
+        rows.push("<r>")
+        for c in 0..20 { rows.push("<c${r}x${c}/>") }
+        rows.push("</r>")
+    }
+    let ragged = parse_xml("${rows}</a>", limits)?
+    hz_begin(mut m)
+    let square = try { let _ = xml_rows(ragged, "//r")?; "read" } catch { e => AdapterError.message(e) }
+    bomb_end(mut m, "rows with nothing in common", square, "XML rows would make more than 2560000 cells", 128 * MIB)
+    let wide: str = "<a>"
+    for c in 0..50_000 { wide.push("<c${c}/>") }
+    let broad = parse_xml("${wide}</a>", limits)?
+    hz_begin(mut m)
+    let fields = try { let _ = xml_rows(broad, "/a")?; "read" } catch { e => AdapterError.message(e) }
+    bomb_end(mut m, "a row of 50000 fields", fields, "XML row has 257 fields; limit is 256", 64 * MIB)
+}
+
+test "hostile: html bombs cost their length, and spans reserve nothing" {
+    let m = HzMeter { state: 1 }
+    let cells: str = "<table><tr>"
+    for i in 0..40 { cells.push("<td>h${i}</td>") }
+    cells.push("</tr>")
+    // Only one kind of cell, so that looking for the other kind finds nothing.
+    let grid = "${cells}${"<tr>${"<td></td>".repeat(40)}</tr>".repeat(9_999)}"
+    let open_cell = "invalid XML: unterminated table cell"
+    for (name, text, want) in [
+        ("no table", fill("", "<"), "invalid XML: no table element")
+        ("tables in tables", fill("", "<table>"), "read")
+        ("tables in cells", fill("<table><tr><td>", "<table><tr><td>"), open_cell.clone())
+        ("a grid of td", grid, "read")
+        ("empty rows", fill("<table>", "<tr></tr>"), "read")
+        ("open rows", fill("<table>", "<tr>"), "read")
+        ("open cells", fill("<table><tr>", "<td>"), open_cell.clone())
+        ("open tag in a cell", fill("<table><tr><td>", "<", "</td>"), "invalid XML: unterminated tag in table cell")
+        ("levels in a cell", fill("<table><tr><td>x", "<b>", "</td></tr></table>"), "read")
+        ("ampersands", fill("<table><tr><td>", "&", "</td>"), "invalid string escape")
+        ("columns", fill("<table><tr>", "<td>x</td>"), "more than 256 columns")
+        ("rows", fill("<table>", "<tr><td>x</td></tr>"), "more than 10000 rows")
+        ("long cell", fill("<table><tr><td>", "x", "</td>"), "field exceeds 65536 bytes")
+        ("huge spans", "<table><tr><th colspan=\"4000000000\" rowspan=\"4000000000\">a</th></tr><tr><td>1</td><td colspan=99999999999999999999>2</td></tr></table>"
+            "CSV row 0 has 2 columns; expected 1")
+        ("spans that fit", "<table><tr><th colspan=4000000000>a</th></tr><tr><td rowspan=-1>1</td></tr></table>", "read")
+    ] {
+        hz_begin(mut m)
+        let got = bomb_html(text)
+        bomb_end(mut m, name, got, want, 320 * MIB)
+    }
+}
+
+test "hostile: feeds with megabytes in an item or tens of thousands of items end at a limit" {
+    let m = HzMeter { state: 1 }
+    let head = "<rss><channel>"
+    let tail = "</channel></rss>"
+    let deep = "${"<b>".repeat(58)}${"<i>${"x".repeat(60_000)}</i>".repeat(60)}${"</b>".repeat(58)}"
+    for (name, text, want) in [
+        ("a title of 4 MB", fill("${head}<item><title>", "x", "</title></item>${tail}"), "field exceeds 65536 bytes")
+        ("30000 items", "${head}${"<item><title>x</title></item>".repeat(30_000)}${tail}", "the feed holds more than 10000 items")
+        ("items without end", fill(head, "<item/>", tail), "more than 100000 values")
+        ("30000 entries", "<feed>${"<entry><id>x</id></entry>".repeat(30_000)}</feed>", "the feed holds more than 10000 items")
+        ("markup 60 levels deep", "${head}<item><description>${deep}</description></item>${tail}", "read")
+        ("document type", "<!DOCTYPE rss SYSTEM \"https://attacker.example/rss.dtd\"><rss/>", "XML documents must not carry a DOCTYPE")
+        ("not a feed", fill("", "<a>"), "nesting exceeds depth 64")
+    ] {
+        hz_begin(mut m)
+        let got = bomb_feed(text)
+        bomb_end(mut m, name, got, want, 256 * MIB)
+    }
+}
+
+test "hostile: 50000 damaged payloads become tables or a refusal" {
+    let m = HzMeter { state: 0x5eed_0711 }
+    let samples: [str; 5] = [
+        "name;score\nAna;1\n\"Zoë; \"\"Z\"\"\";2.5\n\n\"\";-3\r\n"
+        "[{\"name\":\"Ana\",\"goals\":1},{\"goals\":-2.5e3,\"é\":[{}]},{\"name\":\"\\ud83c\\udfc6\"},null]"
+        "<table class=x><tr><th>Team<th>P</th></tr><tr><td colspan=2>A &amp; B</td><td><b>3</b></td></tr><tr><td>É</td><td>4</td></tr></table>"
+        "<feed><entry><title>One &#233;</title><link href='https://example.com/1'/><updated>2024-01-01</updated></entry><entry><content><b>x</b>y</content></entry></feed>"
+        "<rss><channel><item><title><![CDATA[a<b]]></title><guid>1</guid></item><item/></channel></rss>"
+    ]
+    let words: [str] = ["", "0", "-1", "1e999", "99999999999999999999", "null", "[", "{", "{\"a\":", "\"", "\"\"", ";", "\n", "\r", "\\ud800", "é", "<", ">", "&", "<td", "</td>", "<tr>", "</tr>", "<table>", "</table>", "<th colspan=9999999999>", "<![CDATA[", "]]>", "&#x110000;", "<!DOCTYPE a>", "<!--", "</"]
+    let csv = CsvOptions { delimiter: ';', has_header: true, limits: ParseLimits.default() }
+    for round in 0..50_000u64 {
+        let kind = round % 5
+        let text = hz_text(mut m, samples[kind], words)
+        let format: SourceFormat = match kind { 0 => .Csv(csv), 1 => .Json(ParseLimits.default()), 2 => .HtmlTable(ParseLimits.default()), _ => .Feed(ParseLimits.default()) }
+        hz_begin(mut m)
+        let ok = bomb_table(format, text) == "read"
+        hz_end(mut m, ok, MIB)
+    }
+    hz_done(m, 6_000, 45_000)
+}
+
+test "hostile: 20000 damaged documents and paths select or are refused" {
+    let m = HzMeter { state: 0x5eed_0712 }
+    let doc = "<r><a id=\"1\" é=\"2\">x<a id='2'><b>y</b><b>z</b></a></a><c n=\"é\">w</c></r>"
+    let paths: [str; 5] = ["//a[@id='2']/b", "/r/a[1]/@id", "//a//b[2]/text()", "/r/*", "r//*[@n]"]
+    let words: [str] = ["", "/", "//", "*", "@", "[", "]", "[@", "='", "'", "text()", "10001", "0", "é", "::", "<a>", "</a>", "&", "<b/>", "\"", "1"]
+    let whole = parse_xml("<r><a id=\"1\">x<a id='2'><b>y</b><b>z</b></a></a><c n=\"é\">w</c></r>", ParseLimits.default())?
+    for round in 0..20_000u64 {
+        let path = paths[round % 5].clone()
+        let tree = whole.clone()
+        if round % 2 == 0 { path = hz_text(mut m, path, words) } else {
+            let hurt = try parse_xml(hz_text(mut m, doc, words), ParseLimits.default())
+            if hurt is .Ok(node) { tree = node.clone() }
+        }
+        hz_begin(mut m)
+        let ok = (try select_xml_text(tree, path)).is_ok()
+        let rows = (try xml_rows(tree, path)).is_ok()
+        hz_end(mut m, ok || rows, MIB)
+    }
+    hz_done(m, 8_000, 20_000)
+}
+
+test "hostile: 20000 damaged typed rows are read or refused" {
+    let m = HzMeter { state: 0x5eed_0713 }
+    let t = DataTable { headers: ["a", "é"], rows: [[.Null, .Bool(true)], [.Integer(-9), .Float(0.1)], [.Decimal(DataDecimal.parse("10.25")?), .String("ñ\n")]] }
+    let bytes = rows_encode(t)
+    for _ in 0..20_000 {
+        let hurt = hz_bend(mut m, bytes.view_of())
+        hz_begin(mut m)
+        let ok = (try rows_decode(hurt)).is_ok()
+        hz_end(mut m, ok, MIB)
+    }
+    hz_done(m, 1_000, 18_000)
+    // Counts that ask for everything, with nothing behind them.
+    for (columns, rows) in [(0xffff_ffffu32, 0u32), (257, 0), (0, 0xffff_ffff), (0, 10_001), (256, 10_000)] {
+        let ask: Vec<u8> = []
+        ask.push_u32_be(columns)
+        ask.push_u32_be(rows)
+        hz_begin(mut m)
+        let refused = (try rows_decode(ask)).is_err()
+        hz_end(mut m, !refused, MIB)
+        assert refused
+    }
+}
+
+test "hostile: 50000 damaged cells give a value or a refusal under every type, rule and zone" {
+    let m = HzMeter { state: 0x5eed_0714 }
+    let samples: [str; 8] = ["2024-02-29 23:59:59.5+05:30", "-9223372036854775808", "+0.000000000000000001", " #ffcc00aa ", "UTC+05:30", "45293.5", "[$-409]d mmm \"é\"\\é;0", "%d %B %Y %H:%M:%S.%L %z"]
+    let words: [str] = ["", "-", "+", ".", "e", "é", "0", "9999999999999999999", "9223372036854775807", "inf", "NaN", ":", "%", "%%", "#", "[", "\"", "\\", " ", "T", "Z", "1e308", "0.5"]
+    let kinds: [ColumnType; 6] = [.Bool, .Integer, .Float, .Decimal, .String, .Timestamp]
+    let fields: [TitleFieldKind; 4] = [.Text, .Number, .Color, .Image]
+    let rule = TitleFieldRule { trim: true, blank_is_missing: true, number: .Some(TitleNumberScale { multiply: -TITLE_RULE_MAX_FACTOR, divide: 7, offset: TITLE_RULE_MAX_OFFSET, rounding: .HalfAwayFromZero }) }
+    for round in 0..50_000u64 {
+        let text = hz_text(mut m, samples[round % 8], words)
+        let column = kinds[hz_next(mut m, 6)]
+        let field = fields[hz_next(mut m, 4)]
+        hz_begin(mut m)
+        let ok = false
+        for mode in [CoercionMode.Strict, CoercionMode.Lenient] {
+            if (try coerce_cell(text, column, mode)) is .Ok(value) {
+                ok = true
+                let _ = value.scalar_text()
+                let _ = try NumberFormat.fixed(3).format_value(value)
+                let _ = try DateTimeFormat.new(DatePattern.parse("%A %j %I %p %z %Z")?).format_value(value)
+                let _ = try coerce_title_value(value, field, CoercionPolicy { rounding: .HalfAwayFromZero, empty_string_is_missing: true, max_text_bytes: 64 })
+                let _ = try apply_title_rule(rule, value)
+                if value is .Decimal(d) { let _ = d.abs(); let _ = d.negate(); let _ = try d.subtract(d); let _ = try DataDecimal.zero().subtract(d); let _ = try d.add(d) }
+                if value is .Timestamp(at) { let _ = timestamp_plain_text(at) }
+            }
+        }
+        let _ = infer_text_type(text)
+        let _ = try ZoneInfo.parse_offset(text)
+        let _ = try DatePattern.parse(text)
+        let _ = excel_serial_to_iso(text, round % 2 == 0)
+        let _ = format_is_date(text)
+        hz_end(mut m, ok, MIB)
+    }
+    hz_done(m, 6_000, 40_000)
+}
+
+test "hostile: the least whole number has no opposite and does not trap" {
+    let least = DataDecimal.parse("-9223372036854775808")?
+    assert least.abs().coefficient == std.i64.MAX && least.negate().coefficient == std.i64.MAX
+    assert (try DataDecimal.zero().subtract(least)) == .Err(DecimalError.OutOfRange)
+    assert least.subtract(DataDecimal.zero())? == least
+}

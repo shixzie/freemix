@@ -30,7 +30,7 @@ priv fn gxt_change(path: str, args: str) -> Option<freemix.protocol.CommandPaylo
 priv fn gxt_reply(path: str, args: str, msg: freemix.protocol.ServerMessage) -> str {
     match (try agent_graphics_reply(path, gxt_args(args), "r1", gxt_server(), msg)) {
         .Ok(.None) => "none",
-        .Ok(.Some(reply)) => if reply.revision == 7 { reply.data.encode() } else { "revision" },
+        .Ok(.Some(reply)) => if reply.revision == 7 { agt_shown(path, reply.data) } else { "revision" },
         .Err(e) => e.code.clone(),
     }
 }

@@ -15,6 +15,11 @@ test "phone calls: requests cross the wire whole, and a change without a key or 
         .Dial { target: "1".repeat(MAX_PHONE_TARGET + 1), input: .None }, .Press { call: 1, digits: "" }, .Press { call: 1, digits: "1é" }, .Press { call: 1, digits: "1".repeat(33) }] {
         assert (try PhoneRequest { request_id: "r", key: .Some("a"), action: bad.clone() }.validate()).is_err()
     }
+    // Who asks is told only by programs, and an older line without it is read.
+    let bare = encode_client_line(.PhoneRequest(PhoneRequest { request_id: "r", action: .Read { after: 0 } }))?
+    assert !bare.contains("agent") && decode_client_line(bare)? is .PhoneRequest(_)
+    let told: ClientMessage = .PhoneRequest(PhoneRequest { request_id: "r", key: .Some("a"), action: .Dial { target: "1", input: .None }, agent: .Some(true) })
+    assert decode_client_line(encode_client_line(told.clone())?)? == told
     for key in ["", "a b", "é", "k".repeat(MAX_PHONE_KEY + 1)] { assert !valid_phone_key(key) }
 }
 

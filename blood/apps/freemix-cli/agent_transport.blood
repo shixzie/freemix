@@ -45,6 +45,8 @@ priv fn agent_refusal(code: str, reason: Option<freemix.protocol.RefusalCode>, r
     -> AgentError {
     let kind = if reason is .Some(known) { known.token() }
         else if freemix.protocol.RefusalCode.from_token(code) is .Some(recognized) { recognized.token() }
+        // The daemon knows the request and runs without what it asks for.
+        else if code == "unsupported" { "unavailable" }
         else if code == "unsupported_message" { "unsupported_message" }
         else { "refused" }
     let message = match kind {
@@ -55,7 +57,7 @@ priv fn agent_refusal(code: str, reason: Option<freemix.protocol.RefusalCode>, r
         "invalid_command" => "Check the arguments and guards against the method schema.",
         "deadline_exceeded" => "The deadline passed before the daemon could accept the command.",
         "resource_exhausted" => "The daemon cannot accept more work right now.",
-        "unavailable" => "The requested service is unavailable.",
+        "unavailable" => "The daemon runs without the requested service, or it is not ready.",
         "unsupported_message" => "The daemon does not know this request. Both programs must be from the same release.",
         _ => "The daemon refused this request.",
     }
@@ -130,7 +132,7 @@ priv fn agent_annotate(path: str, server: freemix.protocol.ServerIdentity, revis
     }
     let value = out.finish()
     if value.encode().len() > AGENT_OUTPUT_BYTES {
-        fail agent_error("result_too_large", "This response exceeds 128 KiB. Ask for fewer rows.")
+        fail agent_error("result_too_large", "This response exceeds 128 KiB. Ask for fewer rows, or for a smaller picture.")
     }
     move value
 }
@@ -163,7 +165,7 @@ priv fn agent_sample(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protoc
 
 /// Methods whose answers carry no show revision.
 priv fn agent_without_revision(path: str) -> bool {
-    path == "pages.get" || agent_family(path) is .Replay | .Station | .Surface | .Relay | .Phones | .Live
+    path == "pages.get" || agent_family(path) is .Replay | .Station | .Surface | .Relay | .Phones | .Live | .Extra
 }
 
 priv fn agent_read_page(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity,
@@ -171,9 +173,11 @@ priv fn agent_read_page(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.pro
     -> AgentReply needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
     let line = freemix.protocol.encode_client_line(request) catch { _ => fail agent_bad("request") }
     remote_write(fd, wire, line, until) catch { e => fail agent_link_error(e) }
-    // A grade preview is the one answer that comes in parts.
+    // A still is the one kind of answer that comes in parts.
     let join: Option<freemix.protocol.GradePreviewAssembly> = .None
     if request is .GradePreviewRequest(asked) { join = .Some(freemix.protocol.GradePreviewAssembly.new(asked, server)) }
+    let still: Option<freemix.protocol.TitlePreviewAssembly> = .None
+    if request is .TitlePreviewRequest(asked) { still = .Some(freemix.protocol.TitlePreviewAssembly.new(asked, server)) }
     loop {
         let next = remote_next(fd, mut wire, until) catch { e => fail agent_link_error(e) }
         let .Some(frame) = next else { break }
@@ -190,6 +194,14 @@ priv fn agent_read_page(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.pro
             let done = au_preview_part(mut parts, args, part)?
             join = .Some(move parts)
             if done is .Some(reply) { return reply.clone() }
+            continue
+        }
+        if msg is .TitlePreviewPart(part) {
+            let .Some(found) = still.take() else { continue }
+            let parts = move found
+            let done = agent_title_part(mut parts, part)?
+            still = .Some(move parts)
+            if done is .Some(reply) { return AgentReply { revision: basis, ..reply.clone() } }
             continue
         }
         if agent_reply(path, args, id, server, msg)? is .Some(reply) {
@@ -257,6 +269,12 @@ priv fn agent_change(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protoc
     }
 }
 
+/// The daemon takes `check_zones` from no Viewer, though anybody may list the clocks.
+priv fn agent_call_role(spec: AgentSpec, args: std.json.Value) -> freemix.protocol.Role fails { AgentError } {
+    if spec.path == "clocks.list" && agent_has(args, "check_zones") && agent_bool(args, "check_zones")? { return .Graphics }
+    spec.role
+}
+
 /// Carries out one call on a session of this run, or on a new one. A session
 /// that is out of step afterwards is not used again.
 priv fn agent_session(access: AgentAccess, spec: AgentSpec, args: std.json.Value, id: str, plan: AgentPlan)
@@ -264,14 +282,15 @@ priv fn agent_session(access: AgentAccess, spec: AgentSpec, args: std.json.Value
     let owner = remote_token() catch { _ => fail agent_error("credential", "Set ${REMOTE_TOKEN_ENV} in the launching process.") }
     // The daemon knows an agent by this key, and by nothing that it says.
     let token = freemix.protocol.agent_key(owner)
-    while AgentLinks.take(spec.role) is .Some(held) {
+    let role = agent_call_role(spec, args)?
+    while AgentLinks.take(role) is .Some(held) {
         let link = move held
         if agent_look(mut link, remote_now() + access.timeout_ms)? is .Some(snapshot) {
             return agent_on_link(access, spec, args, id, plan, move link, snapshot, token, owner)?
         }
         std.sys.Net.close_quiet(std.os.from_raw(link.raw))
     }
-    let (link, snapshot) = agent_dial(access, spec.role, token, owner)?
+    let (link, snapshot) = agent_dial(access, role, token, owner)?
     agent_on_link(access, spec, args, id, plan, move link, snapshot, token, owner)?
 }
 
@@ -306,7 +325,10 @@ priv fn agent_answer(fd: std.os.Fd, mut wire: RemoteWire, access: AgentAccess, s
             let reports = agent_sample(fd, mut wire, server, until)?
             AgentReply { revision: snapshot.revision, data: agent_output_data(snapshot, reports)? }
         },
-        .Ask(request) => agent_read_page(fd, mut wire, server, spec.path, args, id, request, snapshot.revision, until)?,
+        .Ask(request) => {
+            let first = agent_read_page(fd, mut wire, server, spec.path, args, id, request, snapshot.revision, until)?
+            if spec.path == "scripts.try" { agent_trial_wait(fd, mut wire, server, args, id, first, snapshot.revision, until)? } else { move first }
+        }
         .Change(payload) => {
             if payload is .StopScript { .. } { agent_script_owns(fd, mut wire, server, args, id, snapshot.revision, until)? }
             if spec.path == "scripts.put" { agent_wat_send(fd, mut wire, server, args, id, snapshot.revision, until)? }

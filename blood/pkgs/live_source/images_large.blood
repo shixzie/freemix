@@ -1,0 +1,185 @@
+namespace freemix.live_source
+
+// A larger encoded picture of a slide, for whoever presents it. Nothing is made until somebody
+// asks. A worker then reads the file again, reduces and encodes it, so the foreground only hands
+// out bytes. Each picture belongs to one installed slide: when that slide goes, so does this.
+
+pub const MAX_LARGE_WIDTH: u32 = 960
+pub const MAX_LARGE_HEIGHT: u32 = 540
+/// Any picture of that size fits, even one that does not compress.
+pub const MAX_LARGE_BYTES: u64 = 2 * 1024 * 1024
+/// The slide on air, the next one and one more.
+pub const MAX_LARGE_HELD: u64 = 3
+pub const MAX_LARGE_HELD_BYTES: u64 = 4 * 1024 * 1024
+priv const MAX_LARGE_WANTED: u64 = 2
+
+priv struct LargeImage {
+    /// The installed picture this one was made of.
+    of: u64 = 0
+    width: u32 = 0
+    height: u32 = 0
+    /// Empty when none can be made, so that it is not tried again and again.
+    png: Vec<u8> = []
+    digest: str = ""
+}
+
+@derive(Copy, Eq)
+priv struct LargeJob { serial: u64, of: u64 }
+
+priv struct LargeShelf {
+    /// The one asked for last is at the end.
+    held: Vec<LargeImage> = []
+    wanted: Vec<u64> = []
+    job: Option<LargeJob> = .None
+}
+
+/// Some of the PNG and what it belongs to.
+pub struct LargeSlice {
+    pub width: u32
+    pub height: u32
+    /// Length of the whole PNG.
+    pub bytes: u64
+    /// SHA-256 of the whole PNG in hexadecimal.
+    pub digest: str
+    pub data: Vec<u8>
+}
+
+/// `from` at most `width` by `height`, in its shape and opaque over black.
+priv fn shrink_image(from: freemix.video.FrameBuffer, premultiplied: bool, width: u32, height: u32) -> Option<freemix.video.FrameBuffer> {
+    if width == 0 || height == 0 { return .None }
+    let (w, h) = (from.width.to_u64(), from.height.to_u64())
+    let wide = w * height.to_u64() >= h * width.to_u64()
+    let out_w = if wide { width.to_u64() } else { std.num.max<u64>(w * height.to_u64() / h, 1) }
+    let out_h = if wide { std.num.max<u64>(h * width.to_u64() / w, 1) } else { height.to_u64() }
+    let pixels = Vec.zeroed_u8(out_w * out_h * 4)
+    // Four samples across and four down for each pixel, evenly over what it covers.
+    let across: Vec<u64> = Vec.with_capacity(out_w * 4)
+    for x in 0..out_w * 4 { across.push((x * 2 + 1) * w / (out_w * 8) * 4) }
+    for y in 0..out_h {
+        let rows: [u64; 4] = [0, 0, 0, 0]
+        for k in 0..4u64 { rows[k] = (y * 8 + k * 2 + 1) * h / (out_h * 8) * from.stride }
+        for x in 0..out_w {
+            let (red, green, blue) = (0u64, 0u64, 0u64)
+            for down in 0..4u64 {
+                for k in x * 4..x * 4 + 4 {
+                    let i = rows[down] + across[k]
+                    let alpha: u64 = if premultiplied { 255 } else { from.pixels[i + 3].to_u64() }
+                    red += from.pixels[i].to_u64() * alpha
+                    green += from.pixels[i + 1].to_u64() * alpha
+                    blue += from.pixels[i + 2].to_u64() * alpha
+                }
+            }
+            let to = (y * out_w + x) * 4
+            pixels[to] = (red / (16 * 255)).to_u8()
+            pixels[to + 1] = (green / (16 * 255)).to_u8()
+            pixels[to + 2] = (blue / (16 * 255)).to_u8()
+            pixels[to + 3] = 255
+        }
+    }
+    let made = freemix.video.FrameBuffer.from_packed(out_w.to_u32(), out_h.to_u32(), move pixels) catch { _ => return .None }
+    .Some(move made)
+}
+
+/// The worker's part. It never enlarges.
+priv fn make_large(uri: str, original: std.sys.Stat, g: ImageGeometry, limit: u64) -> LargeImage needs { ImageAssets } fails { ImagesFault } {
+    let picture = decode_image(uri, g, limit)?
+    // Not the file that is on screen.
+    if picture.original != original { fail ImagesFault.Replaced }
+    let .Some(small) = shrink_image(picture.frame, g.premultiplied, std.num.min<u32>(g.width, MAX_LARGE_WIDTH), std.num.min<u32>(g.height, MAX_LARGE_HEIGHT))
+        else { fail ImagesFault.Corrupt }
+    let png = freemix.video.png_encode_rgba8(small) catch { _ => fail ImagesFault.Corrupt }
+    if png.len() > MAX_LARGE_BYTES { fail ImagesFault.TooLarge }
+    let digest = std.enc.hex_32(std.crypto.sha256(png.view_of()))
+    LargeImage { width: small.width, height: small.height, png: move png, digest }
+}
+
+/// Names the installed picture of a slide. Another version of the slide has another name.
+pub fn ImageReel.picture_of(r: ImageReel, slide: u64) -> Option<u64> {
+    if slide >= r.catalogue.slides.len() { return .None }
+    if cached(r, r.catalogue.slides[slide]) is .Some(at) { .Some(r.cache[at].serial) } else { .None }
+}
+
+priv fn large_at(r: ImageReel, of: u64) -> Option<u64> {
+    for i in 0..r.large.held.len() { if r.large.held[i].of == of { return .Some(i) } }
+    .None
+}
+
+/// Asks for the larger picture of a decoded slide. Ask again if it does not come.
+pub fn ImageReel.want_large(mut r: ImageReel, slide: u64) {
+    let .Some(of) = r.picture_of(slide) else { return }
+    if large_at(r, of) is .Some(at) {
+        if r.large.held.try_remove(at) is .Some(item) { r.large.held.push(move item) }
+        return
+    }
+    if r.large.job is .Some(job) && job.of == of { return }
+    if r.large.wanted.contains(of) { return }
+    if r.large.wanted.len() >= MAX_LARGE_WANTED { let _ = r.large.wanted.try_remove(0) }
+    r.large.wanted.push(of)
+}
+
+/// Bytes from `start`, at most `most`. None while there is no larger picture of the slide as it
+/// is now, or `start` is past its end.
+pub fn ImageReel.large(r: ImageReel, slide: u64, start: u64, most: u64) -> Option<LargeSlice> {
+    let .Some(of) = r.picture_of(slide) else { return .None }
+    let .Some(at) = large_at(r, of) else { return .None }
+    let bytes = r.large.held[at].png.len()
+    if start >= bytes { return .None }
+    .Some(LargeSlice {
+        width: r.large.held[at].width, height: r.large.held[at].height, bytes, digest: r.large.held[at].digest.clone()
+        data: r.large.held[at].png[start..std.num.min<u64>(bytes, start.saturating_add(most))].to_vec()
+    })
+}
+
+/// Whether a larger picture is being made.
+pub fn ImageReel.making_large(r: ImageReel) -> bool { r.large.job.is_some() }
+
+pub fn ImageReel.large_held(r: ImageReel) -> (u64, u64) {
+    let bytes: u64 = 0
+    for item in r.large.held { bytes += item.png.len() }
+    (r.large.held.len(), bytes)
+}
+
+/// The job for a wanted larger picture. Call it only when `plan` has nothing more urgent.
+/// Answer it as any other job.
+pub fn ImageReel.plan_large(mut r: ImageReel) -> Option<ImageJob> {
+    if !r.large.held.is_empty() {
+        let live = r.cache.map { item => item.serial }
+        r.large.held.retain { item => live.contains(item.of) }
+    }
+    if r.large.job.is_some() { return .None }
+    while r.large.wanted.try_remove(0) is .Some(of) {
+        for item in r.cache {
+            if item.serial != of { continue }
+            let work: ImageWork = .Large { uri: item.uri.clone(), original: item.original, geometry: r.geometry, limit: r.spec.limits.encoded_bytes }
+            r.serial += 1
+            r.large.job = .Some(LargeJob { serial: r.serial, of })
+            return .Some(ImageJob { ticket: ImageTicket { reel: r.id, serial: r.serial }, work: move work })
+        }
+    }
+    .None
+}
+
+/// Whether the ticket was a larger picture's. It is then no longer out.
+priv fn take_large_job(mut r: ImageReel, ticket: ImageTicket) -> Option<u64> {
+    let .Some(job) = r.large.job else { return .None }
+    if ticket.reel != r.id || ticket.serial != job.serial { return .None }
+    r.large.job = .None
+    .Some(job.of)
+}
+
+priv fn install_large(mut r: ImageReel, move reply: ImageReply) -> bool {
+    let .Some(of) = take_large_job(mut r, reply.ticket) else { return false }
+    if !(r.cache.any { item => item.serial == of }) { return false }
+    let made = LargeImage {}
+    match move reply.result {
+        .Ok(.Large(picture)) => { made = move picture }
+        // These can pass.
+        .Err(.Unreadable) | .Err(.Offline) => return false
+        _ => {}
+    }
+    made.of = of
+    let good = !made.png.is_empty()
+    r.large.held.push(move made)
+    while r.large.held.len() > MAX_LARGE_HELD || r.large_held().1 > MAX_LARGE_HELD_BYTES { let _ = r.large.held.try_remove(0) }
+    good
+}

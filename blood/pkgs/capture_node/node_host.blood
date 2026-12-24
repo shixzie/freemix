@@ -39,9 +39,10 @@ Relay options:
   --pictures <KIND>             auto, raw or compressed (default: auto, which is raw on loopback only)
   --picture-mbits <NUMBER>      Most megabits a second for one source's compressed pictures (default: 100).
                                 On a slower link the quality falls first, then pictures are left out
-  --speaker pulse:<SINK>        Play the sound that the studio sends to this node, such as an intercom
-                                channel, on this sink and no other (Linux; `pactl list short sinks`)
-  --speaker-player <PATH>       Absolute path of the program that plays it: pacat
+  --speaker <DEVICE>            Play the sound that the studio sends to this node, such as an intercom
+                                channel, on this device and no other: pulse:SINK on Linux
+                                (`pactl list short sinks`), coreaudio:UID from relay-sources on macOS
+  --speaker-player <PATH>       On Linux the absolute path of the program that plays it: pacat
 
 Only --request-permission may show a system permission dialog. Nothing is
 captured until the studio opens a source. relay-code --new-key replaces the key,
@@ -71,6 +72,7 @@ pub struct RelayHostOptions {
     pub pictures: RelayPictures = .Auto
     pub picture_mbits: u64 = RELAY_PICTURE_MBITS
     /// The PulseAudio or PipeWire sink for the studio's sound, and what plays it.
+    /// The sink's name on Linux, the device key on macOS.
     pub speaker: Option<str> = .None
     pub speaker_player: Option<str> = .None
 }
@@ -108,6 +110,13 @@ priv fn relay_host_sink(text: str) -> Option<str> {
         else if !(c >= '0' && c <= '9') { return .None }
     }
     if !letters || name == "default" || name.byte(0) == '-' { .None } else { .Some(move name) }
+}
+
+/// The whole key. A UID may hold spaces, but nothing that a terminal would act on.
+priv fn relay_host_uid(text: str) -> Option<str> {
+    if !text.starts_with("coreaudio:") || text.len() < 11 || text.len() > 266 { return .None }
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return .None } }
+    .Some(text.clone())
 }
 
 priv struct RelayHostRaw {
@@ -236,11 +245,12 @@ pub fn parse_relay_host(args: Vec<str>, desktop: bool = false) -> Option<RelayHo
     let speaker: Option<str> = .None
     let speaker_player = relay_host_path(raw.one("--speaker-player"), "--speaker-player")?
     if raw.one("--speaker") is .Some(text) {
-        if !desktop { fail relay_host_bad("--speaker", "only Linux nodes can play the studio's sound so far") }
-        speaker = relay_host_sink(text)
-        if speaker.is_none() { fail relay_host_bad("--speaker", "expected pulse: and the exact name of a sink") }
+        speaker = if desktop { relay_host_sink(text) } else { relay_host_uid(text) }
+        if speaker.is_none() { fail relay_host_bad("--speaker", if desktop { "expected pulse: and the exact name of a sink" } else { "expected coreaudio: and the exact UID of a device" }) }
     }
-    if speaker.is_some() != speaker_player.is_some() { fail ArgsError.MissingOption { option: if speaker.is_some() { "--speaker-player" } else { "--speaker" } } }
+    if !desktop {
+        if speaker_player.is_some() { fail relay_host_bad("--speaker-player", "macOS plays the sound itself") }
+    } else if speaker.is_some() != speaker_player.is_some() { fail ArgsError.MissingOption { option: if speaker.is_some() { "--speaker-player" } else { "--speaker" } } }
     let o = RelayHostOptions {
         speaker, speaker_player,
         pictures, picture_mbits: mbits,

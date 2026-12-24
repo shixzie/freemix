@@ -94,6 +94,7 @@ pub fn station_rule_name(rule: freemix.protocol.HealthAlertRule) -> GuideText {
         .InputStutter => guide_text("Input stutters", "Una entrada va a saltos"),
         .TimecodeLost => guide_text("Timecode lost", "Código de tiempo perdido"),
         .TimecodeJump => guide_text("Timecode jumped", "El código de tiempo saltó"),
+        .OmtAddressClaimed => guide_text("OMT address claimed by another", "Otro anuncia una dirección OMT"),
     }
 }
 
@@ -426,6 +427,8 @@ priv fn station_metric_name(metric: str) -> GuideText {
         "input.ticks_without_picture_rate" => guide_text("Without a new picture in the last 10 s, input", "Sin imagen nueva en los últimos 10 s, entrada"),
         "timecode.running_free" => guide_text("Running on without timecode for", "Funcionando sin código de tiempo desde hace"),
         "timecode.jumps" => guide_text("Timecode jumps", "Saltos del código de tiempo"),
+        "input.pictures_waiting" => guide_text("Frames waiting, input", "Fotogramas en espera, entrada"),
+        "input.picture_bytes" => guide_text("Memory for frames, input", "Memoria para fotogramas, entrada"),
         "disk.free" => guide_text("Disk space free", "Espacio libre"),
         "disk.total" => guide_text("Disk size", "Tamaño del disco"),
         "disk.read" => guide_text("Disk reading", "Lectura de disco"),

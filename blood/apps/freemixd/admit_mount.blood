@@ -120,10 +120,16 @@ priv fn settle_admissions(mut live: MediaState, show: freemix.engine.ShowState, 
     }
 }
 
-priv fn elsewhere_admissions(live: MediaState, show: freemix.engine.ShowState) -> Vec<u64> {
+/// What the directory says of an admitted OMT sender.
+@derive(Copy, Eq)
+priv enum OmtWord { Elsewhere, Delisted, Claimed }
+
+/// The admissions of the OMT inputs of which it says this.
+priv fn omt_admissions(live: MediaState, show: freemix.engine.ShowState, word: OmtWord) -> Vec<u64> {
     let out: Vec<u64> = []
     for feed in live.omt.feeds {
-        if feed.fault != .Some(OMT_ELSEWHERE.clone()) { continue }
+        let said = match word { .Elsewhere => feed.fault == .Some(OMT_ELSEWHERE.clone()), .Delisted => feed.delisted, .Claimed => feed.claimed }
+        if !said { continue }
         let .Some(i) = show.input_index(feed.id) else { continue }
         for f in live.roster.admitted.set.feeds { if show.inputs[i].saved_kind == .Some(f.kind.clone()) && !out.contains(f.id) { out.push(f.id) } }
     }
@@ -135,7 +141,11 @@ priv fn follow_admissions(media: std.sync.Mutex<MediaState>, mut core: freemix.c
     if Admissions.enabled() {
         for seek in Admissions.seek() { Admissions.placed(seek, MediaDriver.omt_place(seek.sender, now_ms), now_ms) }
         // Said beside the admission as well as on the input.
-        Admissions.elsewhere(media.with { live => elsewhere_admissions(live, freemix.engine.authority_show_view(core.engine)) })
+        let (elsewhere, delisted, claimed) = media.with { live =>
+            let show = freemix.engine.authority_show_view(core.engine)
+            (omt_admissions(live, show, .Elsewhere), omt_admissions(live, show, .Delisted), omt_admissions(live, show, .Claimed))
+        }
+        Admissions.listing(elsewhere, delisted, claimed)
     }
     let seen = media.with { live => live.roster.admitted.set.generation }
     let .Some(set) = Admissions.changed(seen) else { return }

@@ -117,3 +117,29 @@ test "mixer desk: malformed pages are refused" {
     assert view.install(mx_message(5, mx_page(0, [1, 2])))?
     assert (try view.install(mx_message(5, mx_page(2, [2])))).is_err() && view.strips.len() == 2
 }
+
+test "mixer desk: places of a muted strip are known words in one order, and a later page renews them alone" {
+    let row = MixerHeard { input: WireInputId { value: 2 }, group: false, places: [] }
+    for place in ["intercom", "iso", "solo", "iso", "nowhere"] { row.add(place) }
+    assert row.places == ["solo", "iso", "intercom"]
+    let view = MixerDeskView.new(mx_server(), 5)
+    let first = mx_message(5, mx_page(0, [1, 2, 3]))
+    first.heard = [row.clone()]
+    assert view.install(first)? && view.install(mx_message(5, mx_buses()))? && view.is_complete() && view.heard.is_empty()
+    let later = mx_message(5, .Buses { offset: 1, total: 1, buses: [] })
+    later.heard = [row.clone()]
+    assert view.heed(later)? && !view.heed(later)? && view.heard_row(row.input) == .Some(row.clone()) && view.heard_row(WireInputId { value: 1 }).is_none()
+    let old = later.clone()
+    old.revision = 4
+    old.heard = []
+    assert !view.heed(old)? && view.heard.len() == 1
+    let bad: Vec<Vec<str>> = [["cellar"], ["iso", "solo"], ["iso", "iso"]]
+    for places in bad {
+        later.heard = [MixerHeard { places: places.clone(), ..row.clone() }]
+        assert (try later.validate()).is_err()
+    }
+    later.heard = [row.clone(), row.clone()]
+    assert (try later.validate()).is_err()
+    // A page without the list reads as before.
+    assert std.json.encode(mx_message(5, mx_buses())).contains("heard") == false
+}

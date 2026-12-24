@@ -34,6 +34,9 @@ pub struct WasmLimits {
     pub nesting: u64 = 1_024
     /// Internal instructions of the whole module.
     pub instructions: u64 = 1_048_576
+    /// Values that checking may compare, take or put back, and locals it may
+    /// declare. Two bytes can ask for hundreds of them.
+    pub checks: u64 = 16_777_216
     pub pages: u64 = 64
     pub frames: u64 = 16_384
     /// Eight-byte slots that all frames share.

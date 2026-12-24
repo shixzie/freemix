@@ -123,3 +123,15 @@ test "guest lobby: answers are checked and a full status fits one line" {
     message.validate()?
     assert std.json.encode(message).len() < MAX_LINE_BYTES - 256
 }
+
+test "guest lobby: a rename is an operator's, bounded, and invitations are counted within limits" {
+    assert gl_command(.Rename { guest: 3, name: "Ana Ruiz" })
+    for bad in [GuestLobbyCommand.Rename { guest: 1, name: "Ana" }, .Rename { guest: 3, name: " " }, .Rename { guest: 3, name: "A\nb" },
+        .Rename { guest: 3, name: "A\u{202e}b" }, .Rename { guest: 3, name: "a".repeat(MAX_GUEST_NAME_BYTES + 1) }] { assert !gl_command(bad) }
+    assert GuestLobbyAction.Run { lobby: 7, command: .Rename { guest: 3, name: "Ana" } }.role() == .Operator
+    let status = gl_status()
+    status.open_invites = 2
+    assert (try status.validate()).is_ok() && std.json.decode<GuestLobbyStatus>(std.json.encode(status))? == status
+    status.open_invites = 17
+    assert (try status.validate()).is_err()
+}

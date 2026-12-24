@@ -209,6 +209,9 @@ test "inputs board: status text separates preparing, offline, closed and unknown
     let view = input_check_view()
     let texts = view.catalogue.map { row => input_state_text(view, row) }
     assert texts == ["PROGRAM", "Preview", "Preparing", "OFFLINE: device unavailable"].to_vec()
+    view.catalogue[3].lifecycle.offline = .Some("needs_native_media")
+    assert input_state_text(view, view.catalogue[3]) == "OFFLINE: title file not read; start the server with --native-media"
+    assert input_state_text(view, view.catalogue[3], .Es) == "SIN CONEXIÓN: archivo de rótulo sin leer; inicie el servidor con --native-media"
     assert roster_summary(view).contains("1 offline") && roster_summary(view).contains("1 preparing")
     assert filtered_inputs(view, .Group(7)) == [2u64].to_vec() && filtered_inputs(view, .Ungrouped).len() == 3
     assert neighbor_inputs(view, .Ungrouped, 5000000000) == (.Some(1), .Some(4))

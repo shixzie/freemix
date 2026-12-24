@@ -1,0 +1,35 @@
+namespace freemixd_main
+
+// What the Guests page is told of the intercom. `gs_*` comes from `guest_mount_tests`.
+
+test "web guests: a guest is shown with the channels that hold the input with their voice" {
+    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gs_stage()?
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let ana = gs_join(lobby, "Ana")?
+            let bo = gs_join(lobby, "Bo")?
+            gs_tick(mut s)?
+            let input = gs_input(s, 0)
+            assert gs_bind(mut s, ana, input) is .Some(.Status(_))
+            let on = freemix.model.IntercomMember { input: freemix.types.InputId { value: input.input.value } }
+            s.show.intercom = [
+                freemix.model.IntercomChannel { number: 2, name: "Floor", members: [on], page: true },
+                freemix.model.IntercomChannel { number: 5, name: "Cameras", members: [freemix.model.IntercomMember { muted: true, ..on }] },
+                freemix.model.IntercomChannel { number: 7, name: "Empty" },
+            ]
+            let request = freemix.protocol.GuestLobbyRequest { request_id: "r", action: .Status { after: 0 } }
+            let .Some(plain) = GuestStudio.lobby(s.live, td_caller(9, .Operator), request) else { assert false; return }
+            let told = guest_channels(s.live, s.show, plain)
+            let .Status { status } = told.reply else { assert false; return }
+            status.validate()?
+            for p in status.people {
+                if p.guest == ana.guest.guest {
+                    assert p.channels == [freemix.protocol.GuestChannel { number: 2, name: "Floor", muted: false, page: true },
+                        freemix.protocol.GuestChannel { number: 5, name: "Cameras", muted: true, page: false }].to_vec()
+                } else { assert p.guest == bo.guest.guest && p.channels.is_empty() }
+            }
+            assert status.people.len() == 2
+        } } }
+    } }
+}

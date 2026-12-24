@@ -123,7 +123,9 @@ priv fn agent_launch(args: Vec<str>) -> AgentLaunch fails { AgentError } {
             _ => fail agent_usage(),
         }
     }
-    if mode != .Search && launch.access.endpoint.is_empty() { fail agent_error("usage", "Supply --control 127.0.0.1:PORT.") }
+    // An installation is looked at above all when no daemon runs.
+    let local = mode == .Call && agent_doctor_owns(launch.path)
+    if mode != .Search && !local && launch.access.endpoint.is_empty() { fail agent_error("usage", "Supply --control 127.0.0.1:PORT.") }
     for grant in launch.access.grants {
         if grant != "graphics-read" && launch.access.project.is_empty() {
             fail agent_error("usage", "Pin --project to the ID from show.get before enabling writes.")
@@ -190,7 +192,7 @@ priv fn agent_run(launch: AgentLaunch) -> u8 needs { AgentTools, std.sys.Stdio }
     }
 }
 
-priv fn agent_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+priv fn agent_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let launch = agent_launch(args) catch {
         e => {
             std.sys.Stdio.eprintln(std.json.encode(e))

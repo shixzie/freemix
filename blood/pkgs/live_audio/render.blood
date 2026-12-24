@@ -84,6 +84,10 @@ priv fn sync_controls(mut a: LiveAudio, show: freemix.engine.ShowState) -> bool 
     for mix in mut a.buses.dry { sync_bus_racks(mut mix, show)? }
     let solo = false
     for i in 0..a.channels.len() {
+        let (gain, muted, soloed) = strip_group_now(show, show.inputs[i])?
+        a.channels[i].group_gain = gain
+        a.channels[i].group_mute = muted
+        a.channels[i].group_solo = soloed
         if sounding(show, i) {
             solo = solo || show.inputs[i].strip.soloed || a.channels[i].group_solo
         }

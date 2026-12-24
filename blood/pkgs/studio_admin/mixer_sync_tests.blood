@@ -368,3 +368,26 @@ test "mixer sync: any order of moves, delays and losses ends at the daemon's des
         assert s.revision() == history.len() + 4 && s.ready() && s.problem().is_empty() && s.next(now + 1_000_000).is_none()
     }
 }
+
+test "mixer sync: only while a strip may be silenced it looks where that one is still heard" {
+    let s = mt_ready()?
+    assert s.next(10_000).is_none()
+    let quiet = mt_strip(2)
+    quiet.muted = true
+    assert s.commit(mt_server(), 6, [.Strip { state: quiet }]) == .Applied
+    let .Some(look) = s.next(10_000) else { assert false; return }
+    assert look.query == .Buses { offset: 1 } && s.next(10_001).is_none() && s.ready()
+    let answer = mt_answer(look, 6, .Buses { offset: 1, total: 1, buses: [] })
+    answer.heard = [freemix.protocol.MixerHeard { input: freemix.protocol.WireInputId { value: 2 }, group: false, places: ["iso"] }]
+    let before = s.version()
+    assert s.receive(answer, 10_002) == .Applied && s.version() > before
+    assert s.desk() is .Some(desk) && desk.heard_row(freemix.protocol.WireInputId { value: 2 }) is .Some(row) && row.places == ["iso"]
+    // The same again is no news, and the next look waits its time.
+    assert s.next(11_999).is_none()
+    let .Some(again) = s.next(12_000) else { assert false; return }
+    let same = freemix.protocol.MixerDeskMessage { request_id: again.request_id.clone(), ..answer.clone() }
+    let version = s.version()
+    assert s.receive(same, 12_001) == .Applied && s.version() == version
+    // One nobody answers never makes the desk unready.
+    assert s.next(14_000).is_some() && s.next(18_000).is_none() && s.next(19_000).is_some() && s.ready() && s.problem().is_empty()
+}

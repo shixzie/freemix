@@ -220,7 +220,7 @@ test "fleet stop: a reader finishes the read it has and starts no other" {
         provide { DataFeeds.Live(fs_launch()), FsReads.Memory } {
             provide { FsClosingIo(last) } {
                 for job in move fs_jobs()? { assert DataFeeds.send_job(move job) }
-                feed_read_jobs()
+                provide { freemix.data.ProviderTrial.Off } { feed_read_jobs() }
                 assert FsReads.count() == last
             }
         }
@@ -231,8 +231,8 @@ test "fleet stop: a close wakes readers that wait for work" {
     provide { DataFeeds.Live(fs_launch()), FsReads.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         provide { FsClosingIo(0) } {
             scope {
-                let first = fork { feed_read_jobs() }
-                let second = fork { feed_read_jobs() }
+                let first = fork { provide { freemix.data.ProviderTrial.Off } { feed_read_jobs() } }
+                let second = fork { provide { freemix.data.ProviderTrial.Off } { feed_read_jobs() } }
                 std.sys.Clock.sleep(std.time.millis(5))
                 DataFeeds.close()
                 std.tasks.Task.join_ok(move first)
@@ -254,7 +254,7 @@ test "fleet stop: a turn that ends after the close offers no title write" {
             assert DataFeeds.push("live", 6_000, feed_sign("live", 6_000, body), std.bytes.of_str(body).view_of(), 0, 6_000) is .Queued
             let .Some(work) = DataFeeds.next() else { assert false; return }
             if closing { DataFeeds.close() }
-            feed_turn(mut desk, launch, move work)
+            provide { freemix.data.ProviderTrial.Off } { feed_turn(mut desk, launch, move work) }
             assert DataFeeds.ready().is_none() == closing
         }
     }

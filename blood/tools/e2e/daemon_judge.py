@@ -1,6 +1,6 @@
 """Kills the real freemixd under real clients, breaks its disk, and checks what its next run says.
 
-usage: daemon_judge.py crash|errors BIN WORK [KILLS]
+usage: daemon_judge.py crash|errors|power BIN WORK [KILLS]
 
 A lane is one project on disk and three clients that edit it all the time: one `freemix-cli mcp`
 process that lives through every restart, one that starts `freemix-cli agent call` for each edit, and
@@ -24,11 +24,21 @@ def anomaly(where, text):
     with lock: anomalies.append("%s: %s" % (where, text))
 
 
+PORTS_USED, PORTS_LOCK = set(), threading.Lock()
+
+
 def ports(n):
-    held = [socket.socket() for _ in range(n)]
-    for s in held: s.bind(("127.0.0.1", 0))
-    out = [s.getsockname()[1] for s in held]
-    for s in held: s.close()
+    """Free ports below the kernel's own range, so that no outgoing connection takes one before the daemon does."""
+    out = []
+    with PORTS_LOCK:
+        while len(out) < n:
+            port = 20000 + secrets.randbelow(10000)
+            if port in PORTS_USED: continue
+            with socket.socket() as s:
+                try: s.bind(("127.0.0.1", port))
+                except OSError: continue
+            PORTS_USED.add(port)
+            out.append(port)
     return out
 
 
@@ -172,6 +182,9 @@ class Process(Client):
         name = "L%d" % self.n
         with open(self.lane.bundle + "/assets/looks/%s.cube" % name, "w") as f:
             f.write('TITLE "%s"\nLUT_1D_SIZE 2\n0 0 0\n1 1 %f\n' % (name, 1 - self.n / 1e6))
+            # The file is this client's, and so is the duty to see it on the disk before the show names it.
+            f.flush()
+            os.fsync(f.fileno())
         return Op(self.edit("grades.importLut", {"name": name, "asset": "asset://looks/%s.cube" % name}, base), dict(s, luts=[(None, name)]), base["revision"])
 
 
@@ -288,11 +301,11 @@ def fits(want, got):
 # ------------------------------------------------------------------ one project
 
 class Lane:
-    def __init__(self, name, folder=None):
+    def __init__(self, name, folder=None, extra=()):
         self.at = os.path.join(WORK, name)
         os.makedirs(self.at + "/home")
         self.bundle = os.path.join(folder or self.at, name + ".freemix")
-        self.where, self.log = name, self.at + "/daemon.log"
+        self.where, self.log, self.extra = name, self.at + "/daemon.log", list(extra)
         self.admin, self.viewer = secrets.token_hex(32), secrets.token_hex(32)
         self.http, port, self.http2, port2 = ports(4)
         self.control, self.control2 = "127.0.0.1:%d" % port, "127.0.0.1:%d" % port2
@@ -316,8 +329,8 @@ class Lane:
 
     def launch(self, http, control):
         with open(self.log, "ab") as out:
-            return subprocess.Popen([BIN + "/freemixd", "serve", self.bundle, "--native-media", "--port", str(http), "--control-listen", control], stdin=subprocess.DEVNULL,
-                                    stdout=out, stderr=out, env=self.env(FREEMIX_OPERATOR_TOKEN=secrets.token_hex(32), FREEMIX_VIEWER_TOKEN=self.viewer, FREEMIX_ADMIN_TOKEN=self.admin))
+            return subprocess.Popen([BIN + "/freemixd", "serve", self.bundle, "--native-media", "--port", str(http), "--control-listen", control, *self.extra], stdin=subprocess.DEVNULL,
+                                    stdout=out, stderr=out, env=self.env(FREEMIX_OPERATOR_TOKEN=secrets.token_hex(32), FREEMIX_VIEWER_TOKEN=self.viewer, FREEMIX_ADMIN_TOKEN=self.admin, **DAEMON_ENV))
 
     def answers(self, http):
         try:
@@ -362,7 +375,7 @@ class Lane:
         if self.child.poll() is not None: note(hung_up_while_dying=1)
         return self.child.poll() is not None
 
-    def round(self, where, delay, faulty=False, rivals=False, fault=None, heal=None):
+    def round(self, where, delay, faulty=False, rivals=False, fault=None, heal=None, disk=None):
         """Edits, dies, starts again and is judged."""
         self.where = where
         stop = threading.Event()
@@ -370,10 +383,15 @@ class Lane:
         hands = [threading.Thread(target=c.work, args=(stop, faulty)) for c in self.clients]
         for h in hands: h.start()
         tracer = fault() if fault else None
-        try: self.child.wait(delay)
-        except subprocess.TimeoutExpired: pass
+        if disk and isinstance(delay, int): disk.off_after(delay, 10)
+        else:
+            try: self.child.wait(delay)
+            except subprocess.TimeoutExpired: pass
         alone = self.child.poll() is not None
+        # From here on nothing reaches the medium, and nothing that waits for it goes on.
+        if disk: disk.off()
         self.child.send_signal(signal.SIGKILL)
+        if disk: disk.dead()
         code = self.child.wait()
         note(rounds=1, killed=code == -signal.SIGKILL, ended_itself=alone and code != -signal.SIGKILL)
         if alone and code != -signal.SIGKILL and not faulty: anomaly(where, "the daemon ended by itself with %s: %s" % (code, self.tail()[-300:]))
@@ -465,6 +483,10 @@ def guarded(body, *args):
         anomaly("%s %s" % (body.__name__, args), "%s: %s" % (type(e).__name__, str(e)[:900]))
 
 
+# For the control run of daemon_power.sh: a library that turns every flush of the daemon into nothing.
+DAEMON_ENV = {"LD_PRELOAD": os.environ["FM_NO_FLUSH"]} if os.environ.get("FM_NO_FLUSH") else {}
+
+
 def together(body, jobs):
     hands = [threading.Thread(target=guarded, args=(body, *job)) for job in jobs]
     for h in hands: h.start()
@@ -525,6 +547,63 @@ def full_lane(number, rounds):
     finally: subprocess.run(["umount", "-l", disk])
 
 
+def recordings(lane, folder, started):
+    """Every manifest is whole and names files that are there. `started`: a daemon has looked at them since the cut."""
+    for name in sorted(os.listdir(folder)):
+        if not (name.startswith("freemix-session-") and name.endswith(".json")): continue
+        with open(folder + "/" + name, "rb") as f: text = f.read()
+        try: session = json.loads(text)
+        except ValueError:
+            anomaly(lane.where, "torn recording manifest %s (%d bytes): %r" % (name, len(text), text[:80]))
+            continue
+        if session.get("schema") != 1 or not isinstance(session.get("files"), list): anomaly(lane.where, "manifest %s lacks its parts: %s" % (name, list(session)))
+        note(manifests_read=1)
+        if not started: continue
+        for row in session["files"]:
+            path = os.path.join(folder, row["file"])
+            if row["state"] == "Recording" or not row.get("frames"): continue
+            if path in lane.measured: continue
+            if not os.path.exists(path):
+                anomaly(lane.where, "manifest %s names %s, which is gone" % (name, row["file"]))
+                continue
+            probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", path], capture_output=True, text=True)
+            there = int((re.findall(r"\d+", probe.stdout) or ["0"])[0])
+            if there < row["frames"]: anomaly(lane.where, "%s has %d frames, its manifest says %d (%s)" % (row["file"], there, row["frames"], row["state"]))
+            lane.measured.add(path)
+            note(recordings_measured=1, frames_after_cuts=there)
+
+
+def power_lane(number, rounds):
+    import power_disk
+    pick = random.Random(300 + number)
+    disk = power_disk.Disk("%s/power%d" % (WORK, number))
+    try:
+        takes = disk.folder + "/rec"
+        os.mkdir(takes)
+        lane = Lane("dark%d" % number, disk.folder, ("--record-program", takes + "/show.mp4", "--record-bitrate-kbps", "1500"))
+        lane.measured = set()
+        for r in range(rounds):
+            code, _, err = lane.clients[2].run("record", "start", "1", "--wait", "--timeout-ms", "20000")
+            note(recorder_started=code == 0)
+            if code and totals["recorder_started"] == 0 and r == 2: raise RuntimeError("the recorder does not start: %s" % err)
+            lane.revision = int(lane.agent.read("show.get")["revision"])
+            def back():
+                disk.on(number * 10_000 + r)
+                for name in ("project.json",):
+                    with open(lane.bundle + "/" + name, "rb") as f: text = f.read()
+                    try: json.loads(text)
+                    except ValueError: anomaly(lane.where, "torn %s (%d bytes)" % (name, len(text)))
+                recordings(lane, takes, False)
+            lane.round("disk %d cut %d" % (number, r), pick.choice([pick.uniform(0, 0.3), pick.uniform(0.3, 3), pick.randrange(1, 12), pick.randrange(1, 300)]), faulty=True, heal=back, disk=disk)
+            recordings(lane, takes, True)
+            # The disk is small.
+            for name in sorted(os.listdir(takes))[:-6]:
+                if name.endswith(".mp4") and os.path.join(takes, name) in lane.measured and os.path.getsize(os.path.join(takes, name)) > 4 << 20: note(large_takes=1)
+        lane.end()
+        with lock: print("disk %d: revision %d, %s" % (number, lane.revision, disk), flush=True)
+    finally: disk.close()
+
+
 def report(title):
     print("== %s" % title)
     print("   " + ", ".join("%s=%d" % (k, v) for k, v in totals.items()))
@@ -539,6 +618,9 @@ failed = False
 if MODE == "crash":
     together(crash_lane, [(i, (KILLS + LANES - 1) // LANES) for i in range(1, LANES + 1)])
     report("killed at random moments")
+elif MODE == "power":
+    together(power_lane, [(i, (KILLS + LANES - 1) // LANES) for i in range(1, LANES + 1)])
+    report("power cut at random moments")
 else:
     together(call_lane, [(i, KILLS // LANES) for i in range(1, LANES + 1)])
     report("killed at an exact system call, or with failing ones")

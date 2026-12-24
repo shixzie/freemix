@@ -85,7 +85,7 @@ priv fn rt_reels(id: Option<str>, error: Option<str> = .None) -> freemix.protoco
 
 priv fn rt_reply(path: str, args: str, msg: freemix.protocol.ServerMessage) -> str {
     match (try agent_replay_reply(path, rt_args(args), "q1", rt_server(), msg)) {
-        .Ok(.Some(r)) => r.data.encode(),
+        .Ok(.Some(r)) => agt_shown(path, r.data),
         .Ok(.None) => "ignored",
         .Err(e) => e.code.clone(),
     }

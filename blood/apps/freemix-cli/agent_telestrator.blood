@@ -13,7 +13,8 @@ priv fn agent_draw_specs(mut out: Vec<AgentSpec>) {
     let y = agent_param("y", .Int { low: 0, high: grid }, "0 at the top of the picture, ${grid} at the bottom.")
     let color = agent_param("color", .Int { low: 0, high: 0xffffff }, "0xRRGGBB as a number.")
     let live = "The drawing is live and may be on air. "
-    out.push(agent_spec("telestrator.list", "Drawing inputs: run, state, whether marks are shown, size, buttons, and to operators whose marks there are. Never what was written.", .Viewer, "inspect", false))
+    out.push(agent_spec("telestrator.list", "Drawing inputs: run, state, whether marks are shown, size and buttons. Never what was written.", .Viewer, "inspect", false))
+    out.push(agent_spec("telestrator.people", "Who draws on each drawing input and how many marks each has there. Never what was written.", .Operator, "inspect", false))
     let rows: Vec<(str, str, freemix.protocol.Role, Vec<AgentParam>)> = [
         ("draw", "Draws one whole mark.", freemix.protocol.Role.Graphics, [
             agent_param("tool", .Choice(["pen", "highlighter", "eraser", "line", "arrow", "rectangle", "ellipse"]), "An eraser removes only parts of your own marks."),
@@ -95,7 +96,7 @@ priv fn agent_draw_setting(method: str, args: std.json.Value) -> Option<freemix.
 }
 
 priv fn agent_draw_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
-    if path == "telestrator.list" { return .Ask(.DrawBoardsRequest(freemix.protocol.DrawBoardsRequest { request_id: id.clone() })) }
+    if path is "telestrator.list" | "telestrator.people" { return .Ask(.DrawBoardsRequest(freemix.protocol.DrawBoardsRequest { request_id: id.clone() })) }
     let method: str = path["telestrator.".len()..].clone()
     if method == "setRoute" {
         return .Change(.OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel: au_channel(args)?,
@@ -136,11 +137,16 @@ priv struct AgentDrawBoard {
     height: u32
     pointer_ms: u32
     buttons: Vec<AgentDrawButton>
-    people: Vec<AgentDrawPerson>
 }
 
 @derive(std.Json)
+priv struct AgentDrawPeople { input: str, people: Vec<AgentDrawPerson> }
+
+@derive(std.Json)
 priv struct AgentDrawBoards { run: str, boards: Vec<AgentDrawBoard> }
+
+@derive(std.Json)
+priv struct AgentDrawCrowds { run: str, boards: Vec<AgentDrawPeople> }
 
 priv fn agent_draw_button(b: freemix.protocol.DrawButtonRow) -> AgentDrawButton {
     let shortcut: Option<str> = if b.action is .Shortcut { shortcut } { .Some("${shortcut}") } else { .None }
@@ -148,20 +154,23 @@ priv fn agent_draw_button(b: freemix.protocol.DrawButtonRow) -> AgentDrawButton 
     AgentDrawButton { slot: b.slot, label: b.label.clone(), action, shortcut, ready: b.ready }
 }
 
-priv fn agent_draw_reply(id: str, server: freemix.protocol.ServerIdentity, msg: freemix.protocol.ServerMessage)
+priv fn agent_draw_reply(path: str, id: str, server: freemix.protocol.ServerIdentity, msg: freemix.protocol.ServerMessage)
     -> Option<AgentReply> fails { AgentError } {
     let .DrawBoards(status) = msg else { return .None }
     if status.request_id != id { return .None }
     if status.server != server { fail agent_foreign() }
+    let crowds: Vec<AgentDrawPeople> = []
     let rows: Vec<AgentDrawBoard> = []
     for b in status.boards {
         let buttons: Vec<AgentDrawButton> = []
         for button in b.buttons { buttons.push(agent_draw_button(button)) }
         let people: Vec<AgentDrawPerson> = []
         for p in b.people { people.push(AgentDrawPerson { principal: "${p.principal}", drawing: p.drawing, marks: p.marks }) }
+        crowds.push(AgentDrawPeople { input: "${b.input.value}", people })
         rows.push(AgentDrawBoard {
-            input: "${b.input.value}", state: b.state.token(), shown: b.shown, width: b.width, height: b.height, pointer_ms: b.laser_ms, buttons, people,
+            input: "${b.input.value}", state: b.state.token(), shown: b.shown, width: b.width, height: b.height, pointer_ms: b.laser_ms, buttons,
         })
     }
+    if path == "telestrator.people" { return .Some(AgentReply { revision: status.revision, data: agent_value(AgentDrawCrowds { run: "${status.run}", boards: crowds })? }) }
     .Some(AgentReply { revision: status.revision, data: agent_value(AgentDrawBoards { run: "${status.run}", boards: rows })? })
 }

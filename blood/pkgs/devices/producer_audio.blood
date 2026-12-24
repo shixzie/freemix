@@ -57,6 +57,8 @@ pub service ProducerAudio default ProducerAudio.Off {
     fn room() -> u64 fails { DeviceError }
     /// Mono sound for both ears. What there is no room for is dropped.
     fn play(samples: [f32]) fails { DeviceError }
+    /// Left and right in turn.
+    fn play_stereo(samples: [f32]) fails { DeviceError }
     /// Nothing is captured or played once this returns.
     fn close(side: ProducerSide)
 }
@@ -70,6 +72,7 @@ pub layer ProducerAudio.Off: ProducerAudio {
     fn hear() -> Vec<f32> fails { DeviceError } { fail DeviceError.Unsupported }
     fn room() -> u64 fails { DeviceError } { fail DeviceError.Unsupported }
     fn play(_samples: [f32]) fails { DeviceError } { fail DeviceError.Unsupported }
+    fn play_stereo(_samples: [f32]) fails { DeviceError } { fail DeviceError.Unsupported }
     fn close(_side: ProducerSide) {}
 }
 

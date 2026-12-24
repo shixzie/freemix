@@ -1,0 +1,85 @@
+namespace freemix.live_sink
+
+/// A loud tone at a quarter of the rate with its peaks between the samples, over a quiet one: nothing that a limiter
+/// for samples would find. It is over the ceiling in ticks 5 to 24, so also where one file ends and the next begins.
+priv fn ct_sound(n: u64) -> Vec<f32> {
+    let from: u64 = 0
+    for i in 0..n { from += block_len(i) / 2 }
+    let out: Vec<f32> = []
+    for i in 0..block_len(n) / 2 {
+        let t = (from + i).to_f64()
+        let loud: f64 = if n >= 5 && n < 25 { 0.68 } else { 0.0 }
+        let v = 0.1 * std.f64.sin(t * 0.05) + loud * std.f64.sqrt(2.0) * std.f64.sin(std.f64.PI / 2.0 * t + std.f64.PI / 4.0)
+        out.push(v.to_f32())
+        out.push((-v * 0.5).to_f32())
+    }
+    out
+}
+
+priv fn ct_send(h: SinkHandle, from: u64, count: u64) needs { Sinks } fails { SinkError } {
+    for n in from..from + count {
+        for _ in 0..2000 {
+            if Sinks.status(h)?.queued_frames < 8 { break }
+            Sinks.pump(5000)?
+        }
+        assert Sinks.push(h, frame_of(n).view_of(), ct_sound(n).view_of())? == .Queued
+        Sinks.pump(1000)?
+    }
+}
+
+test "a ceiling keeps the sound with its pictures, and two files are one limited recording" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let tmp = std.test.TempDir.with_prefix("fmceiling")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        // A managed recording keeps its own WAV, a block for each picture.
+        for managed in [false, true] {
+        let kind: str = if managed { "managed" } else { "plain" }
+        let ext: str = if managed { "mp4" } else { "mkv" }
+        let after: Option<SinkHandle> = .None
+        let open: Vec<SinkHandle> = []
+        for part in 0..2u64 {
+            let spec = spec_for(.File { path: "${dir}/${kind}-${part}.${ext}", container: if managed { .Mp4 } else { .Mkv }, wav: .Some("${dir}/${kind}-${part}.wav") })
+            spec.ceiling_millidb = .Some(-6_000)
+            spec.after = after
+            if managed { spec.recording = .Some(RecordPlan {}) }
+            let h = Sinks.open(spec)?
+            ct_send(h, part * 15, 15)?
+            Sinks.stop(h)?
+            after = .Some(h)
+            open.push(h)
+        }
+        for h in open {
+            let report = finish(h)?
+            assert report.status.phase == .Finished
+        }
+        // What the whole must be.
+        let l = freemix.true_peak.OutputLimiter.new(-6.0)
+        let whole: Vec<f32> = []
+        let part: Vec<f32> = []
+        let join: u64 = 0
+        for n in 0..30u64 {
+            if n < 15 { join += block_len(n) / 2 }
+            l.process(ct_sound(n), mut part)
+            for v in part { whole.push(v) }
+        }
+        for v in l.tail() { whole.push(v) }
+        let late = freemix.true_peak.OUTPUT_LIMITER_DELAY * 2
+        let first = decoded_audio("${dir}/${kind}-0.wav")?
+        let second = decoded_audio("${dir}/${kind}-1.wav")?
+        assert first.len() == join * 4
+        assert first.len() + second.len() == (whole.len() - late) * 2
+        let peak: i64 = 0
+        for i in 0..(whole.len() - late) {
+            let at = i * 2
+            let got: i64 = if at < first.len() { std.bytes.load_i16_le(first.view_of(), at).to_i64() } else { std.bytes.load_i16_le(second.view_of(), at - first.len()).to_i64() }
+            if std.i64.abs(got) > peak { peak = std.i64.abs(got) }
+            // FFmpeg's step to 16 bits.
+            assert std.f64.abs(got.to_f64() - whole[i + late].to_f64() * 32_768.0) <= 1.5
+        }
+        // 0.68 at each sample was too much, though 0.68 / sqrt(2) = 0.48 is under -6 dB of 0.501.
+        assert peak < 13_500 && peak > 11_000
+        }
+    } } }
+}

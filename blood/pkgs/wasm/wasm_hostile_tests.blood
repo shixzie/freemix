@@ -1,0 +1,348 @@
+namespace freemix.wasm
+
+// Hostile input: valid samples, damaged in ways a fixed seed repeats. Each
+// case must end with a value or a typed refusal, within a bound on what it
+// allocates (everything a case allocates, not only what it keeps) and on time.
+
+priv const HZ_CASE_NS: u64 = 4_000_000_000
+
+priv struct HzMeter { state: u64, began: u64 = 0, bytes: u64 = 0, cases: u64 = 0, taken: u64 = 0, most: u64 = 0, slowest: u64 = 0 }
+
+priv fn hz_next(mut m: HzMeter, below: u64) -> u64 {
+    m.state = m.state ^ (m.state << 13)
+    m.state = m.state ^ (m.state >> 7)
+    m.state = m.state ^ (m.state << 17)
+    if below == 0 { 0 } else { (m.state >> 11) % below }
+}
+
+priv fn hz_begin(mut m: HzMeter) {
+    m.bytes = std.perf.heap_bytes()
+    m.began = std.perf.now_ns()
+}
+
+priv fn hz_end(mut m: HzMeter, taken: bool, allowed: u64) needs { std.test.Asserts } {
+    let used = std.perf.heap_bytes().saturating_sub(m.bytes)
+    let ns = std.perf.now_ns() - m.began
+    m.cases += 1
+    if taken { m.taken += 1 }
+    m.most = std.num.max<u64>(m.most, used)
+    m.slowest = std.num.max<u64>(m.slowest, ns)
+    if used > allowed { std.test.fail_msg("case ${m.cases} allocated ${used} bytes, over ${allowed}") }
+    if ns > HZ_CASE_NS { std.test.fail_msg("case ${m.cases} took ${ns / 1_000_000} ms") }
+}
+
+/// Both outcomes must be common, or the damage tests nothing.
+priv fn hz_done(m: HzMeter, least: u64, below: u64) needs { std.test.Asserts } {
+    if m.taken <= least || m.taken >= below {
+        std.test.fail_msg("${m.taken} of ${m.cases} taken, not ${least} to ${below}; most ${m.most} bytes, slowest ${m.slowest / 1_000} us")
+    }
+}
+
+/// Bit flips, boundary numbers of every width in both byte orders, cuts,
+/// repeats, removals and moved blocks. Damage starts at `from`.
+priv fn hz_bend(mut m: HzMeter, whole: [u8], from: u64 = 0) -> Vec<u8> {
+    let out = whole.to_vec()
+    for _ in 0..1 + hz_next(mut m, 4) {
+        if out.len() <= from { return out }
+        let at = from + hz_next(mut m, out.len() - from)
+        match hz_next(mut m, 8) {
+            0 => out[at] = out[at] ^ (1u8 << hz_next(mut m, 8).to_u8()),
+            1 => out[at] = hz_next(mut m, 256).to_u8(),
+            2 => {
+                let edge = [0u8, 0xff, 0x7f, 0x80, 1][hz_next(mut m, 5)]
+                let rest = [0u8, 0xff][hz_next(mut m, 2)]
+                let width = [1u64, 2, 3, 4, 8][hz_next(mut m, 5)]
+                let back = hz_next(mut m, 2) == 0
+                for k in 0..width { if at + k < out.len() { out[at + k] = if k == (if back { width - 1 } else { 0 }) { edge } else { rest } } }
+            },
+            3 => out.truncate(at),
+            4 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 64), out.len() - at)
+                let again = out[at..at + count].to_vec()
+                let made = out[0..at].to_vec()
+                made.push_bytes(again.view_of())
+                made.push_bytes(out[at..out.len()])
+                out = made
+            },
+            5 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 16), out.len() - at)
+                let made = out[0..at].to_vec()
+                made.push_bytes(out[at + count..out.len()])
+                out = made
+            },
+            6 => {
+                let to = from + hz_next(mut m, out.len() - from)
+                let count = std.num.min<u64>(1 + hz_next(mut m, 32), out.len() - std.num.max<u64>(at, to))
+                for k in 0..count { out[to + k] = out[at + k] }
+            },
+            _ => { for k in 0..std.num.min<u64>(4, out.len() - at) { out[at + k] = hz_next(mut m, 256).to_u8() } },
+        }
+    }
+    out
+}
+
+/// The same for text: numbers become extreme ones, and pieces of `words` go
+/// in between. Always valid UTF-8.
+priv fn hz_text(mut m: HzMeter, whole: str, words: [str]) -> str {
+    let out = whole.clone()
+    for _ in 0..1 + hz_next(mut m, 3) {
+        if out.is_empty() { return out }
+        let at = hz_next(mut m, out.len())
+        let end = at
+        if hz_next(mut m, 3) != 0 {
+            // The next number, whole.
+            while at < out.len() && !(out.byte(at) >= '0' && out.byte(at) <= '9') { at += 1 }
+            end = at
+            while end < out.len() && out.byte(end) >= '0' && out.byte(end) <= '9' { end += 1 }
+        } else if hz_next(mut m, 2) == 0 { end = std.num.min<u64>(at + hz_next(mut m, 24), out.len()) }
+        while at > 0 && at < out.len() && out.byte(at) & 0xc0 == 0x80 { at -= 1 }
+        while end < out.len() && out.byte(end) & 0xc0 == 0x80 { end += 1 }
+        let word = words[hz_next(mut m, words.len)].clone()
+        out = "${out[0..at]}${word}${out[end..out.len()]}"
+    }
+    out
+}
+
+/// One module of the suite, taken apart: what lies before section `id`, the
+/// section without its size, and what follows.
+priv struct HostileModule { head: Vec<u8>, body: Vec<u8>, tail: Vec<u8> }
+
+priv fn hostile_split(whole: [u8], id: u8) -> Option<HostileModule> {
+    let at: u64 = 8
+    while at < whole.len() {
+        let r = WasmReader { src: whole, at: at + 1, end: whole.len() }
+        let size = (try read_u32(mut r)).ok() ?? 0xffff_ffff
+        let end = r.at + size.to_u64()
+        if end > whole.len() { return .None }
+        if whole[at] == id && size > 0 {
+            return .Some(HostileModule { head: whole[0..at].to_vec(), body: whole[r.at..end].to_vec(), tail: whole[end..whole.len()].to_vec() })
+        }
+        at = end
+    }
+    .None
+}
+
+/// Small modules of the official suite that have the section.
+priv fn hostile_corpus(id: u8) -> Vec<HostileModule> {
+    let out: Vec<HostileModule> = []
+    for packed in [SPEC_BR_TABLE, SPEC_IF, SPEC_CALL_INDIRECT, SPEC_MEMORY_GROW, SPEC_LEFT_TO_RIGHT, SPEC_FAC, SPEC_LOOP, SPEC_CONVERSIONS,
+        SPEC_IMPORTS, SPEC_ELEM, SPEC_DATA, SPEC_GLOBALS, SPEC_EXPORTS, SPEC_START, SPEC_TYPE, SPEC_BULK, SPEC_MEMORY_INIT, SPEC_TABLE_INIT,
+        SPEC_CUSTOM, SPEC_NAMES] {
+        let taken: u64 = 0
+        for line in spec_text(packed).split("\n") {
+            if !line.starts_with("M ") || taken == 4 { continue }
+            let bytes = spec_bytes(line.split(" ")[2])
+            if bytes.len() > 4_096 || (try wasm_load(bytes, spec_limits())).is_err() { continue }
+            if hostile_split(bytes, id) is .Some(found) {
+                out.push(HostileModule { head: found.head.clone(), body: found.body.clone(), tail: found.tail.clone() })
+                taken += 1
+            }
+        }
+    }
+    out
+}
+
+/// Damages only section `id`, with its size made right again, so that the
+/// damage reaches the reader of that section. What still loads also runs.
+priv fn hostile_section(id: u8, seed: u64) needs { std.test.Asserts } {
+    let corpus = hostile_corpus(id)
+    if corpus.is_empty() { std.test.fail_msg("no module has section ${id}") }
+    let imports = spectest()
+    let limits = WasmLimits { pages: 16, frames: 1_000, slots: 20_000 }
+    let m = HzMeter { state: seed }
+    for round in 0..10_000u64 {
+        let pick = round % corpus.len()
+        let body = hz_bend(mut m, corpus[pick].body.view_of())
+        let bytes = corpus[pick].head.clone()
+        bytes.push(id)
+        wt_leb(mut bytes, body.len())
+        bytes.push_bytes(body.view_of())
+        bytes.push_bytes(corpus[pick].tail.view_of())
+        hz_begin(mut m)
+        let loaded = (try wasm_load(bytes, limits)).is_ok()
+        hz_end(mut m, loaded, 256 * bytes.len() + 65_536)
+        if loaded {
+            let how = wt_survives(bytes, imports)
+            if how == "over a cap" || how == "refused" { std.test.fail_msg("case ${m.cases}: ${how}") }
+        }
+    }
+    hz_done(m, 0, 10_000)
+}
+
+test "hostile: 10,000 damaged custom sections" { hostile_section(0, 0x5ec0_0001) }
+test "hostile: 10,000 damaged type sections" { hostile_section(1, 0x5ec0_0011) }
+test "hostile: 10,000 damaged import sections" { hostile_section(2, 0x5ec0_0021) }
+test "hostile: 10,000 damaged function sections" { hostile_section(3, 0x5ec0_0031) }
+test "hostile: 10,000 damaged table sections" { hostile_section(4, 0x5ec0_0041) }
+test "hostile: 10,000 damaged memory sections" { hostile_section(5, 0x5ec0_0051) }
+test "hostile: 10,000 damaged global sections" { hostile_section(6, 0x5ec0_0061) }
+test "hostile: 10,000 damaged export sections" { hostile_section(7, 0x5ec0_0071) }
+test "hostile: 10,000 damaged start sections" { hostile_section(8, 0x5ec0_0081) }
+test "hostile: 10,000 damaged element sections" { hostile_section(9, 0x5ec0_0091) }
+test "hostile: 10,000 damaged code sections" { hostile_section(10, 0x5ec0_00a1) }
+test "hostile: 10,000 damaged data sections" { hostile_section(11, 0x5ec0_00b1) }
+test "hostile: 10,000 damaged data counts" { hostile_section(12, 0x5ec0_00c1) }
+
+test "hostile: 20,000 damaged WAT texts are refused or make a module that loads" {
+    let samples: Vec<str> = [
+        r#"(module (import "m" "f" (func $$f (param i32))) (memory 1) (data (i32.const 1) "a\41") (global $$g (mut i64) (i64.const -7)) (func (export "r") (local $$x i64) (block $$b (call $$f (i32.const 0x1f)) (br $$b)) (; c ;) nop))"#,
+        r#"(module (type $$t (func (param i32 i64) (result f64))) (table 4 funcref) (elem (i32.const 0) $$a $$a) (func $$a (type $$t) (f64.const 0x1.8p-3)) (func (export "run") (drop (call_indirect (type $$t) (i32.const 1) (i64.const 2) (i32.const 0)))))"#,
+    ]
+    for id in [6u8, 9, 10] {
+        for part in hostile_corpus(id) {
+            let bytes = part.head.clone()
+            bytes.push(id)
+            wt_leb(mut bytes, part.body.len())
+            bytes.push_bytes(part.body.view_of())
+            bytes.push_bytes(part.tail.view_of())
+            if (try wasm_to_wat(bytes, spec_limits())) is .Ok(text) { if text.len() < 4_096 && samples.len() < 40 { samples.push(text.clone()) } }
+        }
+    }
+    let words = ["(", ")", "\"", "(;", ";;", "$$", "nan:0x", "0x1p99999", "18446744073709551616", "-0x", "\\u{110000}", "(block", "(func", "end", "é", "日", "\\ff", "1e999999999", "_"]
+    let m = HzMeter { state: 0x3a7_0001 }
+    for round in 0..20_000u64 {
+        let text = hz_text(mut m, samples[round % samples.len()], words)
+        hz_begin(mut m)
+        let made = try wat_load(text, WasmLimits {})
+        hz_end(mut m, made.is_ok(), 64 * text.len() + 1_048_576)
+        match made {
+            .Ok(found) => if (try wasm_load(found.bytes, WasmLimits {})).is_err() { std.test.fail_msg("case ${m.cases} made a module that does not load") },
+            .Err(why) => if why.line == 0 || why.column == 0 { std.test.fail_msg("case ${m.cases} has no place") },
+        }
+    }
+    hz_done(m, 100, 19_000)
+    for huge in [std.text.repeat("(", 1_048_576), "(module (func ${std.text.repeat("(block ", 149_000)}", "(module (func ${std.text.repeat("block ", 170_000)}",
+        std.text.repeat("a", 1_048_576), "(module (func (i64.const ${std.text.repeat("9", 1_000_000)})))",
+        "(module (func (f64.const 0.${std.text.repeat("3", 1_000_000)})))", "(module (func (f64.const 0x${std.text.repeat("f", 1_000_000)})))",
+        "(module (func ${std.text.repeat("(;", 500_000)}", "(module (data \"${std.text.repeat("\\u{1f600}", 100_000)}\"))"] {
+        hz_begin(mut m)
+        let done = (try wat_load(huge, WasmLimits {})).is_ok()
+        hz_end(mut m, done, 64 * huge.len() + 1_048_576)
+    }
+}
+
+/// `head` after 256 parameters are on the stack, then `item` over and over.
+/// Type 1 takes and gives 256 numbers.
+priv fn hostile_wide(head: Vec<u8>, item: Vec<u8>, times: u64, tail: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [0, 'a', 's', 'm', 1, 0, 0, 0]
+    let wide: Vec<u8> = [0x60]
+    for _ in 0..2 {
+        wt_leb(mut wide, 256)
+        for _ in 0..256 { wide.push(WASM_I32) }
+    }
+    wt_section(mut out, 1, [[0x60, 0, 0], wide])
+    wt_section(mut out, 3, [[1]])
+    let code: Vec<u8> = []
+    for i in 0..256u64 {
+        code.push(0x20)
+        wt_leb(mut code, i)
+    }
+    code.push_bytes(head.view_of())
+    for _ in 0..times { code.push_bytes(item.view_of()) }
+    code.push_bytes(tail.view_of())
+    wt_section(mut out, 10, [wt_body([], code)])
+    out
+}
+
+test "hostile: two-byte instructions on a wide type run out of checks, and tables of any length do not" {
+    let limits = WasmLimits { module_bytes: 262_144, instructions: 262_144, checks: 1_048_576 }
+    // Before the count each of these took between 70 and 1,060 ms.
+    let refused: Vec<Vec<u8>> = [
+        hostile_wide([], [0x02, 1, 0x0b], 80_000, []), hostile_wide([], [0x03, 1, 0x0b], 80_000, []),
+        hostile_wide([0x00], [0x02, 1, 0x0b], 80_000, []), hostile_wide([], [0x10, 0], 120_000, []),
+        hostile_wide([0x02, 1], [0x20, 0, 0x0d, 0], 60_000, [0x0b]), hostile_wide([0x02, 1, 0x00], [0x0d, 0], 120_000, [0x0b]),
+    ]
+    for bytes in refused { assert (try wasm_load(bytes, limits)) == .Err(.TooLarge { what: "checks", maximum: 1_048_576 }) }
+    let locals: Vec<u8> = [0, 'a', 's', 'm', 1, 0, 0, 0]
+    let types: Vec<Vec<u8>> = []
+    let bodies: Vec<Vec<u8>> = []
+    for _ in 0..8_000 {
+        types.push([0])
+        bodies.push(wt_body([1, 0x80, 0x20, WASM_I32], []))
+    }
+    wt_section(mut locals, 1, [[0x60, 0, 0]])
+    wt_section(mut locals, 3, types)
+    wt_section(mut locals, 10, bodies)
+    assert (try wasm_load(locals, limits)) == .Err(.TooLarge { what: "checks", maximum: 1_048_576 })
+    // 200,000 entries that name two labels in turn compare each label once.
+    let entries: Vec<u8> = [0x41, 0, 0x0e]
+    wt_leb(mut entries, 200_000)
+    for i in 0..=200_000u64 { entries.push((i % 2).to_u8()) }
+    let table = hostile_wide([0x02, 1, 0x02, 1], entries, 1, [0x0b, 0x0b])
+    assert (try wasm_load(table, WasmLimits { module_bytes: 262_144, instructions: 262_144, checks: 6_000 })).is_ok()
+}
+
+/// How often a loop around `code` comes round on 200,000 fuel. One memory of
+/// 16 pages, a table of 16,384 entries, and function 1 with `locals` locals.
+priv fn hostile_rounds(code: Vec<u8>, locals: u64 = 0) -> u64 fails { WasmError } {
+    let out: Vec<u8> = [0, 'a', 's', 'm', 1, 0, 0, 0]
+    wt_section(mut out, 1, [[0x60, 0, 0]])
+    wt_section(mut out, 3, [[0], [0]])
+    wt_section(mut out, 4, [[0x70, 0, 0x80, 0x80, 1]])
+    wt_section(mut out, 5, [[0, 16]])
+    wt_section(mut out, 6, [[0x7e, 1, 0x42, 0, 0x0b]])
+    wt_section(mut out, 7, [[1, 'r', 0, 0]])
+    let looped: Vec<u8> = [0x03, 0x40, 0x23, 0, 0x42, 1, 0x7c, 0x24, 0]
+    looped.push_bytes(code.view_of())
+    looped.push_bytes([0x0c, 0, 0x0b])
+    let kept: Vec<u8> = [1]
+    wt_leb(mut kept, locals)
+    kept.push(WASM_I32)
+    wt_section(mut out, 10, [wt_body([], looped), wt_body(kept, [])])
+    let p = wasm_load(out, WasmLimits {})?
+    let .Ok(m) = wasm_instantiate(p, WasmImports {})? else { return 0 }
+    m.begin(p, 0, [])?
+    assert m.run(p, 200_000) == .OutOfFuel && m.spent == 200_000
+    m.globals[0]
+}
+
+/// `op` with a target, a source or value, and a length.
+priv fn hostile_bulk(op: Vec<u8>, to: u64, from: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in [to, from, n] {
+        // A signed number, so with one more byte than it may need.
+        out.push(0x41)
+        for shift in [0u64, 7, 14, 21] { out.push(((v >> shift) & 0x7f).to_u8() | 0x80) }
+        out.push(0)
+    }
+    out.push_bytes(op.view_of())
+    out
+}
+
+test "hostile: no instruction does work by the size of an argument that its fuel does not pay" {
+    for n in [1u64, 7, 63, 64, 1_000, 65_536, 1_048_575] {
+        for op in [(vec_of([0xfc, 0x0b, 0]), 0u64), (vec_of([0xfc, 0x0a, 0, 0]), 1u64)] {
+            let rounds = hostile_rounds(hostile_bulk(op.0, op.1, 0, n))?
+            // 64 bytes for each unit, but for the one that ends the fuel.
+            assert rounds > 0 && (rounds - 1) * (n / 64) <= 200_000 && rounds <= 40_000
+        }
+    }
+    for n in [0u64, 1, 15, 1_000, 16_383] {
+        let rounds = hostile_rounds(hostile_bulk([0xfc, 0x0e, 0, 0], 1, 0, n))?
+        assert rounds > 0 && (rounds - 1) * (n / 2 + 12) <= 200_000
+    }
+    for n in [0u64, 7, 100, 4_096] {
+        let rounds = hostile_rounds([0x10, 1], n)?
+        assert rounds > 0 && (rounds - 1) * ((n + 3) / 4) <= 200_000 && rounds <= 40_000
+    }
+    // Growth pays for each new page once; growth that is refused does nothing.
+    assert hostile_rounds([0x41, 1, 0x40, 0, 0x1a])? > 48 && hostile_rounds([0x41, 0, 0x40, 0, 0x1a])? <= 40_000
+}
+
+test "hostile: a fill writes what the instruction says at every length and place" {
+    for n in [0u64, 1, 7, 8, 9, 255, 256, 257, 300, 511, 5_000, 65_535] {
+        for to in [0u64, 1, 13] {
+            let code: Vec<u8> = hostile_bulk([0xfc, 0x0b, 0], to, 0xa5, std.num.min(n, 65_536 - to))
+            code.push_bytes([0x41, 0])
+            let p = wasm_load(wt_module([], code), WasmLimits {})?
+            let m = wt_ready(p)?
+            m.begin(p, 1, [0])?
+            assert m.run(p, 100_000) == .Done
+            let wrong: u64 = 0
+            for i in 0..m.memory.len() { if m.memory[i] != (if i >= to && i < to + std.num.min(n, 65_536 - to) { 0xa5u8 } else { 0u8 }) { wrong += 1 } }
+            assert wrong == 0
+        }
+    }
+}
+
+priv fn vec_of(bytes: [u8]) -> Vec<u8> { bytes.to_vec() }

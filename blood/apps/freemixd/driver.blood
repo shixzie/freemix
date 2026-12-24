@@ -95,7 +95,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
 /// Both the raw TCP handshake and the HTTP status projection go through
 /// this correction. An accepted Start only expresses operator intent.
 priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, status: MediaStatus) {
-    if !status.native { return }
+    if !status.native && status.inputs.is_empty() { return }
     for row in mut snapshot.inputs {
         row.lifecycle.offline = .None
         row.lifecycle.preparing = false
@@ -105,6 +105,7 @@ priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, stat
             else { row.lifecycle.preparing = true }
         }
     }
+    if !status.native { return }
     snapshot.display_output_status = status.display_output_status.clone()
     for stream in mut snapshot.streams {
         stream.realized = .Unavailable
@@ -159,6 +160,7 @@ pub layer MediaDriver.Generated: MediaDriver {
     fn direct_status(live: MediaState) -> Vec<DirectReport> { [] }
     fn publisher_status(live: MediaState) -> Option<RtmpPublishReport> { .None }
     fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> {
+        refuse_title_files(mut live, show)
         saved_title_activation(show)
     }
     fn display_change(mut live: MediaState, project: freemix.model.Project) {
@@ -365,6 +367,7 @@ priv fn close_feed(mut feed: Feed) needs { freemix.live_source.Sources } {
     feed.status.fault = .None
     feed.status.offline = .None
     feed.status.buffered = 0
+    feed.status.picture_bytes = 0
 }
 
 priv struct PictureDelay {
@@ -446,9 +449,12 @@ priv fn receive(
     feed.status.clip = block.clip
     feed.status.duration_ms = status.duration_ms
     feed.status.buffered = status.buffered_frames
+    feed.status.picture_bytes = status.picture_bytes
     feed.status.underruns = status.underruns
     feed.status.dropped = status.dropped
     feed.status.reconnects = status.reconnects
+    feed.status.device_latency_frames = status.device_latency
+    feed.status.priority = if status.device_priority is .Some(p) { .Some(p.word()) } else { .None }
     if show.media_index(id) is .Some(i) {
         if status.growth is .Some(g) { note_growth(mut feed, show.media[i].playback, g, mut delivered)? }
         if block.state == .Playing { delivered.push(.Delivered { input: id, cue: feed.cue }) }
@@ -673,7 +679,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         follow_monitor(mut live, show)
         sync_patch(mut live.patch_output, show)
         advance_media(mut live, show, project, blocks.view_of())
-        if live.audio is .Some(mixer) && live.relay.is_some() { feed_relay_returns(mut live.relay, mixer, std.sys.Clock.now()) }
+        if live.relay.is_some() { feed_relay_returns(mut live.relay, std.sys.Clock.now()) }
         PictureRenderer.advance_mixes(mut live.video, show, project, mut live.frames)
         if live.guests.is_some() { GuestStudio.send(mut live, show, project, now_ms) }
         if !project.multiviews.is_empty() {

@@ -60,7 +60,7 @@ test "relay seal: options reach a network only with a studio code and never mix 
 }
 
 test "relay seal: a capture host proves its key, shares a camera over real sockets and stops when revoked" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live,
+    provide { std.sys.SystemFs, std.sys.SystemEnv, freemix.devices.ProducerAudio.Off, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live,
         std.sys.Stdio.Capture } {
         let tail: str = ""
         for b in std.sys.Random.bytes(8)? { tail = "${tail}${b}" }

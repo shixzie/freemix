@@ -30,7 +30,7 @@ priv fn is_production_word(word: str) -> bool { word is "script" | "scripts" | "
 /// Whether it is a project or show command, which has a revision and a key.
 priv fn production_commands(action: ProductionAction) -> bool {
     match action {
-        .Script(script) => !(script is .Help | .List | .Show { .. } | .Log { .. }),
+        .Script(script) => !(script is .Help | .List | .Show { .. } | .Try { .. } | .Log { .. }),
         .Clock(clock) => !(clock is .List | .Zones),
         .Feed(_) => false,
     }
@@ -136,16 +136,18 @@ priv fn parse_production(endpoint: str, args: Vec<str>) -> RemoteInvocation fail
     }
     let reads = action is .Script(.Show { .. }) | .Feed(.Mappings) | .Feed(.Sources)
     if details && !reads { fail remote_usage("--details applies to script show and feeds") }
-    let runs = action is .Script(.Run { .. }) | .Script(.Recover(.Resume { .. }))
+    let runs = action is .Script(.Run { .. }) | .Script(.Try { .. }) | .Script(.Recover(.Resume { .. }))
     // Saving a script takes the rights of everything it calls.
     let saves = action is .Script(.Create { .. }) | .Script(.Edit { .. })
-    if admin && !runs && !saves { fail remote_usage("--as-admin applies only to script create, edit, run and resume") }
+    if admin && !runs && !saves { fail remote_usage("--as-admin applies only to script create, edit, try, run and resume") }
     let role = if admin { freemix.protocol.Role.Admin } else if details { freemix.protocol.Role.Graphics } else {
         match action { .Script(script) => script.role(), .Feed(feed) => feed.role(), .Clock(clock) => clock.role() }
     }
+    // The daemon works on a trial for a little of each frame.
+    let patience: u64 = if action is .Script(.Try { .. }) { 60_000 } else { DEFAULT_REMOTE_TIMEOUT_MS }
     RemoteInvocation {
         endpoint: endpoint.clone(), action: .Production { call: ProductionCall { action, role, repeat } }, json,
-        timeout_ms: timeout ?? DEFAULT_REMOTE_TIMEOUT_MS, expect_revision: expected, retry_key: key,
+        timeout_ms: timeout ?? patience, expect_revision: expected, retry_key: key,
     }
 }
 
@@ -401,6 +403,7 @@ priv fn production_remote_help() -> str {
     out.push("  --wasm FILE, or wasm:FILE, saves a WebAssembly module instead of text. It imports only freemix_v1, exports\n")
     out.push("  run, has at most 256 KiB, and may do what it imports. script log shows what runs did, said and why they ended.\n")
     out.push("  The file may also be in the WebAssembly text format; --wat FILE is the same option. script wat ID prints that text.\n")
+    out.push("  script try ID tells what a script would do if it were started now. It runs on a copy: nothing goes on air or is saved.\n")
     out.push("  script show prints it as may=...; `undeclared` means the script has no such line.\n")
     out.push("  After a restart, look at a held run with script show ID --details before you resume it.\n")
     out.push("  script edit keeps the name or text you leave out. clock edit replaces every setting of the clock.\n")

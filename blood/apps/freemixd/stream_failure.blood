@@ -1,0 +1,42 @@
+namespace freemixd_main
+
+// Why a stream's FFmpeg gave up, read from what it said. Only the code leaves this file: the text can
+// hold addresses. The sentences are those of FFmpeg 7.1 and 8.1, with GnuTLS and with OpenSSL, against
+// real servers (tools/e2e/stream_receivers.sh). A sentence nobody knows stays `FfmpegExited`.
+
+/// `None` when the text says nothing about the network.
+pub fn stream_failure_code(log: str) -> Option<freemix.protocol.OutputFailureCode> {
+    if log.contains("Failed to resolve hostname") { return .Some(.HostNotFound) }
+    if log.contains("certificate verify failed") || log.contains("certificate failed verification") || log.contains("does not match hostname") {
+        return .Some(.TlsFailed)
+    }
+    let opened = !log.contains("Error opening output")
+    if opened {
+        // It was sending. Whether the other end closed, reset or fell silent is all the same loss.
+        let sending = log.contains("Error muxing a packet") || log.contains("Error writing trailer")
+        let lost = log.contains("Broken pipe") || log.contains("Connection reset") || log.contains("Input/output error") || log.contains("Connection timed out") ||
+            log.contains("End of file")
+        return if sending && lost { .Some(.ConnectionLost) } else { .None }
+    }
+    if log.contains("Connection refused") { return .Some(.ConnectionRefused) }
+    if log.contains("Network is unreachable") || log.contains("No route to host") { return .Some(.NetworkUnreachable) }
+    // libsrt: a wrong passphrase (BADSECRET), or a stream id or passphrase the server will not have (PEER).
+    if log.contains("reception of a rejection") || log.contains("BADSECRET") { return .Some(.StreamKeyRejected) }
+    // Nobody at all answers an SRT call, which has no refusal of its own.
+    if log.contains("Connection to srt://") || log.contains("Connection timed out") { return .Some(.ConnectTimeout) }
+    if log.contains("Connection to tcp://") { return .Some(.ConnectFailed) }
+    if log.contains("Cannot open connection tls://") { return .Some(.TlsFailed) }
+    if log.contains("Cannot open connection") { return .Some(.ConnectFailed) }
+    // The connection stood and the server ended it instead of letting the stream begin.
+    if log.contains("output rtmp://") || log.contains("output rtmps://") { return .Some(.StreamKeyRejected) }
+    .None
+}
+
+/// What an ended encoder is reported as. Files and playlists keep FFmpeg's exit code.
+priv fn stream_failure(d: Destination, reason: freemix.live_sink.SinkFailure, log: str) -> freemix.protocol.OutputFailure {
+    let network = d.spec.target is .Rtmp { .. } | .Srt { .. }
+    if !d.recorder && network && reason is .Exited { .. } && stream_failure_code(log) is .Some(code) {
+        return freemix.protocol.OutputFailure.new(code)
+    }
+    failure_for(reason)
+}

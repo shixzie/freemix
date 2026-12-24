@@ -64,7 +64,7 @@ pub fn SocialPlace.picture_hosts(place: SocialPlace) -> Vec<str> {
         .Bluesky { .. } => ["cdn.bsky.app"]
         .Facebook { .. } => ["*.fbcdn.net", "platform-lookaside.fbsbx.com"]
         .Twitch { .. } => ["static-cdn.jtvnw.net"]
-        .Irc { .. } => []
+        .Irc { .. } | .ZoomFile { .. } | .ZoomHook => []
     }
 }
 

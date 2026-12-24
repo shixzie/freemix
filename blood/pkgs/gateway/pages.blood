@@ -44,10 +44,10 @@ priv fn script_hash(text: str) -> str { " 'sha256-${std.enc.base64_str(std.crypt
 priv fn script_policy(paired: bool, path: str) -> str {
     let hashes = if paired { script_hash(PAIR_SCRIPT) } else { "" }
     let own = if path == "/tally" || std.text.starts_with(path, "/tally/") { freemix.webui.tally_page_script() }
-        else if path == "/titles" || path == "/titles/action" { PREVIEW_SCRIPT.clone() } else if path == ROOM { ROOM_SCRIPT.clone() } else if path == SLIDES { SLIDES_SCRIPT.clone() } else if path == LISTEN { LISTEN_SCRIPT.clone() } else { "" }
+        else if path == "/titles" || path == "/titles/action" { PREVIEW_SCRIPT.clone() } else if path == ROOM { ROOM_SCRIPT.clone() } else if path == SLIDES { SLIDES_SCRIPT.clone() } else if desk_page(path) { DESK_SCRIPT.clone() } else if path == LISTEN { LISTEN_SCRIPT.clone() } else { "" }
     if !own.is_empty() { hashes.push(script_hash(own)) }
     if hashes.is_empty() { return "" }
-    hashes.push(script_hash(GUIDE_SCRIPT))
+    hashes.push(script_hash(freemix.catalog.PAGE_GUIDE_SCRIPT))
     "; script-src${hashes}${if own.is_empty() { "" } else { "; connect-src 'self'" }}"
 }
 
@@ -86,6 +86,7 @@ priv fn title(path: str, es: bool) -> str {
         "/room" => tr(es, "Control room", "Sala de control"),
         "/listen" => tr(es, "Intercom", "Intercomunicador"),
         "/presenter" => tr(es, "Presenter", "Presentador"),
+        "/guests" => tr(es, "Guests", "Invitados"),
         "/mixer" | "/mixer/buses" => mixer_title(path, es),
         _ => tr(es, "Operator", "Operador"),
     }
@@ -94,7 +95,7 @@ priv fn title(path: str, es: bool) -> str {
 priv fn document(status: u16, es: bool, heading: str, refresh: str, body: str) -> http.Response {
     let lang = "${tr(es, "en", "es")}' dir='${tr(es, "ltr", "ltr")}"
     let reload = if refresh.is_empty() { "" } else { "<meta http-equiv='refresh' content='3;url=${esc(refresh)}'>" }
-    let html = "<!doctype html><html lang='${lang}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>${reload}<title>${heading} · FreeMix</title><style>${style()}${guide_style()}</style></head><body>${guided(body)}</body></html>"
+    let html = "<!doctype html><html lang='${lang}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>${reload}<title>${heading} · FreeMix</title><style>${style()}${freemix.catalog.page_guide_style()}</style></head><body>${guided(body)}</body></html>"
     http.Response.text(status, move html).with_content_type("text/html; charset=utf-8")
 }
 
@@ -160,8 +161,8 @@ priv fn shell(ctx: Context, content: str, status: u16 = 200) -> http.Response {
     let es = ctx.es
     let heading = title(ctx.path, es)
     let out = "<a class='skip' data-guide='link.skip' href='#main'>${tr(es, "Skip to controls", "Ir a los controles")}</a><header><strong>FreeMix</strong><nav>"
-    for path in ["/room", "/operator", "/replay", "/titles", SLIDES, "/mixer", "/inputs", "/tally", "/listen", "/status", "/whoami"] {
-        if (path == "/replay" || path == "/titles" || path == "/mixer" || path == ROOM || path == SLIDES || path == LISTEN) && !ctx.deck { continue }
+    for path in ["/room", "/operator", "/replay", "/titles", SLIDES, GUESTS, "/mixer", "/inputs", "/tally", "/listen", "/status", "/whoami"] {
+        if (path == "/replay" || path == "/titles" || path == "/mixer" || path == ROOM || path == SLIDES || path == LISTEN || desk_page(path)) && !ctx.deck { continue }
         // The page of buses is part of the mixer, not the linked page itself.
         let active = if path == ctx.path { "aria-current='page'" } else if path == "/mixer" && mixer_path(ctx.path) { "aria-current='true'" } else { "" }
         out.push("<a ${active} href='${esc(url(path, es, path == "/tally"))}'>${title(path, es)}</a>")
@@ -169,7 +170,7 @@ priv fn shell(ctx: Context, content: str, status: u16 = 200) -> http.Response {
     out.push("</nav><a lang='${tr(es, "es", "en")}' href='${esc(here(ctx, !es, ctx.live))}'>${tr(es, "Español", "English")}</a>${help_link(es, if ctx.live && !ctx.push { here(ctx, es, false) } else { "" })}<form method='post' action='${esc(url("/logout", es, false))}'>${hidden("csrf", ctx.csrf)}<button data-guide='session.out'>${tr(es, "Sign out", "Cerrar sesión")}</button></form></header>")
     out.push("<main id='main'><div class='row'><h1>${heading}</h1>")
     // The title page has its own links, which do not discard a draft.
-    if ctx.path != "/whoami" && ctx.path != "/titles" && ctx.path != ROOM && ctx.path != SLIDES && ctx.path != LISTEN && !ctx.push {
+    if ctx.path != "/whoami" && ctx.path != "/titles" && ctx.path != ROOM && ctx.path != SLIDES && ctx.path != LISTEN && !desk_page(ctx.path) && !ctx.push {
         let label = if ctx.live { tr(es, "Pause updates", "Pausar actualizaciones") } else { tr(es, "Update every 3 s", "Actualizar cada 3 s") }
         out.push("<a data-guide='link.${if ctx.live { "pause" } else { "live" }}' href='${esc(here(ctx, es, !ctx.live))}'>${label}</a><a data-guide='link.refresh' href='${esc(here(ctx, es, ctx.live))}'>${tr(es, "Refresh", "Actualizar")}</a>")
     }

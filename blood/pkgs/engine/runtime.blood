@@ -67,7 +67,7 @@ pub fn scheduled_domains(command: EngineCommand) -> Vec<EngineDomain> {
         | .SetStripPan { .. } | .SetStripMute { .. } | .SetStripSolo { .. }
         | .SetStripFollowVideo { .. } | .SetStripDelay { .. } | .SetStripMasterSend { .. }
         | .SetStripSend { .. } | .ConfigureStripDsp { .. } | .StripDsp { .. } | .BusDsp { .. } | .SetBusGain { .. }
-        | .SetBusMute { .. } | .SetAuxBus { .. } | .SetMicAutomix { .. } | .Intercom { .. } | .Monitor { .. } | .SetAudioPatch { .. } | .SetMasterGain { .. } | .SetMasterMute { .. } => [EngineDomain.Audio].to_vec(),
+        | .SetBusMute { .. } | .SetAuxBus { .. } | .StripGroup { .. } | .SetMicAutomix { .. } | .Intercom { .. } | .Monitor { .. } | .SetAudioPatch { .. } | .SetMasterGain { .. } | .SetMasterMute { .. } => [EngineDomain.Audio].to_vec(),
         .AddTitle { .. } | .CreateDesignedTitle { .. } | .PutTitleDesign { .. } | .SetTitleFields { .. } | .FeedTitleFields { .. } | .SetTitleField { .. } | .SetTitleAnimation { .. }
         | .TitleAdjustNumber { .. } | .TitleTake { .. } | .TitleOffAir { .. }
         | .TitlePlay { .. } | .TitlePause { .. } | .TitleSeek { .. }

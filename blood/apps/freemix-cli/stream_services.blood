@@ -1,0 +1,90 @@
+namespace freemix_cli_main
+
+// `stream-services [PROJECT]`: what streaming services publish about the streams they take, and whether a
+// project's stream targets keep to it. It reads the project only, asks no service, and never prints a key.
+
+pub const STREAM_SERVICES_USAGE: str = "stream-services [show.freemix]"
+
+pub fn stream_services_help() -> str {
+    let out: str = "\nStreaming services:\n"
+    out.push("  freemix-cli ${STREAM_SERVICES_USAGE}\n")
+    out.push("  Lists what streaming services publish about bitrates, keyframes and addresses. No service is contacted.\n")
+    out.push("  With a project, compares its stream targets with that. The exit status is 1 if one of them differs.\n")
+    out
+}
+
+priv fn stream_mode_line(m: freemix.model.StreamServiceMode) -> str {
+    let least = if m.min_kbps > 0 { "${m.min_kbps}" } else { "-" }
+    let advised = if m.advised_kbps > 0 { "${m.advised_kbps}" } else { "-" }
+    let most = if m.max_kbps > 0 { "${m.max_kbps}" } else { "-" }
+    "  ${m.height}p, up to ${m.fps} pictures a second: least ${least}, advised ${advised}, most ${most} kb/s"
+}
+
+priv fn stream_services_list() -> str {
+    let out: str = ""
+    for s in freemix.model.stream_services() {
+        out.push("${s.name}, read on ${s.read}: ${s.source}\n")
+        if s.server is .Some(at) { out.push("  server: ${at}\n") } else { out.push("  server: the one that its own page shows with the stream key\n") }
+        if s.backup is .Some(at) { out.push("  backup server: ${at}\n") }
+        for m in s.modes { out.push("${stream_mode_line(m)}\n") }
+        out.push("  a keyframe every ${s.keyframe_s} s, never more than ${s.keyframe_max_s} s apart\n")
+        if s.audio_max_kbps is .Some(most) { out.push("  sound of at most ${most} kb/s\n") }
+        if s.constant { out.push("  a constant bitrate\n") }
+    }
+    out
+}
+
+pub fn stream_note_text(note: freemix.model.StreamServiceNote) -> str {
+    match note {
+        .NeedsTls => "it takes rtmps:// only",
+        .OtherApplication => "the end of the address is not the published one",
+        .UnknownSize { height, fps } => "nothing is published for ${height}p at ${fps} pictures a second",
+        .TooSlow { kbps, least } => "${kbps} kb/s is below the ${least} kb/s it asks for",
+        .TooFast { kbps, most } => "${kbps} kb/s is above the ${most} kb/s it takes",
+        .AboveAdvice { kbps, advised } => "${kbps} kb/s is above the ${advised} kb/s it advises",
+        .KeyframesTooFar { seconds, most } => "keyframes come every ${seconds} s, and it wants them every ${most} s",
+        .TooMuchSound { kbps, most } => "sound of ${kbps} kb/s is above the ${most} kb/s it takes",
+        .NotConstant => "it asks for a constant bitrate",
+    }
+}
+
+/// The targets of a project and whether all keep to what their services publish.
+pub fn stream_targets_report(p: freemix.model.Project) -> (str, bool) {
+    if p.stream_targets.is_empty() { return ("this project has no stream target\n", true) }
+    let out: str = ""
+    let good = true
+    let rate = p.settings.frame_rate
+    for t in p.stream_targets {
+        let sending = freemix.model.StreamSending {
+            height: p.settings.video.dims.height.to_u32(), fps_num: rate.num, fps_den: rate.den, video_kbps: t.video_bitrate_kbps,
+        }
+        let addresses: Vec<(str, str)> = [("target", t.endpoint.clone())]
+        if t.backup_endpoint is .Some(b) { addresses.push(("backup of target", b.clone())) }
+        for (which, address) in addresses {
+            let service = freemix.model.stream_service_of(address)
+            out.push("${which} ${t.id}: ${if service is .Some(known) { known.name.clone() } else { freemix.model.stream_host_of(address) }}\n")
+            let .Some(known) = service else {
+                out.push("  not a service known here, nothing was compared\n")
+                continue
+            }
+            let notes = known.compare(address, sending)
+            if notes.is_empty() { out.push("  keeps to what the service publishes\n") }
+            for note in notes {
+                good = false
+                out.push("  ${stream_note_text(note)}\n")
+            }
+        }
+    }
+    (out, good)
+}
+
+/// `args[0]` is `stream-services`.
+pub fn run_stream_services(args: [str]) -> CliOutcome needs { std.sys.Fs } {
+    if args.len() == 1 { return CliOutcome.success(stream_services_list()) }
+    if args.len() != 2 || args[1].starts_with("-") { return CliOutcome.failure(2, "error: use freemix-cli ${STREAM_SERVICES_USAGE}") }
+    let project = freemix.persistence.load_project_bundle(args[1]) catch {
+        _ => return CliOutcome.failure(1, "error: cannot read the project")
+    }
+    let (text, good) = stream_targets_report(project)
+    CliOutcome { exit_code: if good { 0 } else { 1 }, stdout: text, stderr: "" }
+}

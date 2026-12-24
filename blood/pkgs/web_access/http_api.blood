@@ -49,7 +49,7 @@ priv fn pair(req: http.Request) -> http.Response needs { WebAccess, ClientAddres
 pub layer PairingApi: http.App needs { http.App, WebAccess, ClientAddress } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
-        b.add(.Post, "/v1/pair", b.len().to_u32())?
+        b.add(.Post, "/v1/pair", b.len().to_u32(), http.RoutePolicy { max_body: .Some(MAX_PAIR_BODY) })?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

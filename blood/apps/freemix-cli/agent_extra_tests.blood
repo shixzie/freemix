@@ -1,0 +1,128 @@
+namespace freemix_cli_main
+
+priv fn aet_server() -> freemix.protocol.ServerIdentity { freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" } }
+
+/// What a call sends, after a trip over the wire, as text.
+priv fn aet_sent(path: str, args: str) -> str {
+    let plan = agent_extra_plan(path, adt_args(args), "q") catch { e => return "${e.code} ${e.message}" }
+    match plan {
+        .Change(payload) => {
+            let sent = payload.clone()
+            let command = freemix.protocol.CommandMessage { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "q", idempotency_key: "k",
+                expected_revision: .Some(7), deadline_ms: .None, payload }
+            let line = freemix.protocol.encode_client_line(.Command(command.clone())) catch { _ => return "not encoded" }
+            let back = freemix.protocol.decode_client_line(line) catch { _ => return "not decoded" }
+            if back == .Command(command) { sent.token() } else { "changed" }
+        }
+        .Ask(ask) => {
+            let line = freemix.protocol.encode_client_line(ask) catch { _ => return "not encoded" }
+            let back = freemix.protocol.decode_client_line(line) catch { _ => return "not decoded" }
+            if back != ask { return "changed" }
+            match ask { .GuestLobby(r) => std.json.encode(r.action), .WebAccessRequest(r) => std.json.encode(r.action), _ => "ask" }
+        }
+        _ => "other",
+    }
+}
+
+priv fn aet_read(path: str, msg: freemix.protocol.ServerMessage, id: str = "q") -> str {
+    let line = freemix.protocol.encode_server_line(msg) catch { _ => return "not encoded" }
+    let back = freemix.protocol.decode_server_line(line) catch { _ => return "not decoded" }
+    let reply = agent_extra_reply(path, id, aet_server(), back) catch { e => return "error ${e.code}" }
+    let .Some(got) = reply else { return "none" }
+    agt_shown(path, got.data)
+}
+
+test "agent extra: every method of the file is planned as it says" {
+    let specs: Vec<AgentSpec> = []
+    agent_extra_specs(mut specs)
+    for spec in specs {
+        assert agent_extra_owns(spec.path) && agent_family(spec.path) is .Extra
+        let plan = agent_extra_plan(spec.path, agent_example(spec), "q")?
+        assert (plan is .Change(_)) == (spec.write && spec.bind == .Show)
+        assert (plan is .Ask(_) | .Snapshot) == (!spec.write || spec.bind == .Run)
+        // Only an administrator's launch reaches the pairings.
+        assert (spec.role == .Admin) == spec.path.starts_with("access.")
+    }
+    for path in ["access.pair", "guests.invite", "guests.open", "guests.close", "mixes.tbarHold", "outputs.setLiveLanPin", "scripts.recover"] {
+        assert !agent_catalogue().any { spec => spec.path == path }
+    }
+}
+
+test "agent extra: a T-bar, a screen and LiveLAN say exactly what was meant" {
+    let .Change(.Bank { operation: .SecondaryMixSetTBarPosition { number, position } }) = agent_extra_plan("mixes.tbarMove", adt_args("{'mix':2,'position':10000}"), "q")? else {
+        assert false
+        return
+    }
+    assert number.number == 2 && freemix.protocol.ManualTransitionPosition.new(10_000) == Option.Some(position)
+    let .Change(.LiveLanSet { settings }) = agent_extra_plan("outputs.setLiveLan", adt_args("{'enabled':true,'source':'output:4','maxViewers':3}"), "q")? else {
+        assert false
+        return
+    }
+    assert settings.source == .Output(freemix.protocol.WireOutputId { value: 4 }) && settings.pin.is_none() && !settings.clear_pin
+    let .Change(.SetDisplayOutput { slot, config }) = agent_extra_plan("outputs.setDisplay", adt_args("{'slot':'secondary','display':'d1','source':'multiview:2','scaling':'fit'}"), "q")? else {
+        assert false
+        return
+    }
+    assert slot == .Secondary && config.display == .Id("d1") && config.source == .Multiview(2)
+    for source in ["", "output:", "output:0", "output:01", "input:3", "multiview:3", "Program"] {
+        assert aet_sent("outputs.setDisplay", "{'slot':'primary','display':'d1','source':'${source}','scaling':'fit'}").starts_with("invalid_argument")
+    }
+}
+
+test "agent extra: a playlist and a route are sent as they were read" {
+    let .Change(.Playlist { operation: .Set { entries, loop_mode } }) = agent_extra_plan("playlist.set", adt_args("{'loopMode':'all','entries':[{'id':'5000000000','input':'2','frames':'50','effect':'stinger:8','transitionFrames':9,'enabled':false,'followMedia':true}]}"), "q")? else {
+        assert false
+        return
+    }
+    assert loop_mode == .All && entries.len() == 1 && entries[0].id == 5_000_000_000 && entries[0].effect == .Stinger { slot: 8 } && !entries[0].enabled && entries[0].follow_media
+    for row in ["'effect':'cut','transitionFrames':3", "'effect':'fade'", "'effect':'stinger:9','transitionFrames':3", "'effect':'cut','extra':1", "'effect':'Cut'"] {
+        assert aet_sent("playlist.set", "{'loopMode':'off','entries':[{'id':'1','input':'2','frames':'50',${row}}]}").starts_with("invalid_argument")
+    }
+    let .Change(.SetLogicalOutput { config }) = agent_extra_plan("outputs.setRoute", adt_args("{'slot':4,'output':'3','source':'mix:2','overlays':'1,3','audio':'bus:7'}"), "q")? else {
+        assert false
+        return
+    }
+    assert config.source == .Mix(2) && config.audio == .Bus(freemix.protocol.WireBusId { value: 7 }) && config.overlays is .Channels(c) && c.len() == 2
+    for text in ["'overlays':'','audio':'master'", "'overlays':'1,,2','audio':'master'", "'overlays':'01','audio':'master'", "'overlays':'all','audio':'bus:'", "'overlays':'all','audio':'Bus:1'"] {
+        assert aet_sent("outputs.setRoute", "{'slot':1,'output':'3','source':'program',${text}}").starts_with("invalid_argument")
+    }
+}
+
+test "agent extra: replay settings are replaced as a whole and never name a place" {
+    let .Change(.Replay { operation: .Configure { settings } }) = agent_extra_plan("replay.configure", adt_args("{'sources':['3','4'],'retentionSeconds':600,'transition':'fade:12','autoReturnFrames':0}"), "q")? else {
+        assert false
+        return
+    }
+    assert settings.sources.len() == 2 && settings.storage_root.is_none() && settings.auto_return == .Some(0) && settings.transition.duration_frames == 12
+    for args in ["'sources':['3','3'],'transition':'cut'", "'sources':['0'],'transition':'cut'", "'sources':[],'transition':'fade:0'", "'sources':[],'transition':'fade'", "'sources':[],'transition':'wipe:3'"] {
+        assert aet_sent("replay.configure", "{'retentionSeconds':600,${args}}").starts_with("invalid_argument")
+    }
+}
+
+test "agent extra: pairings are shown without a code, and a guest is told apart from one who waits" {
+    let gateway = freemix.protocol.WebGatewayStatus { url: "https://studio.local:8443", tls: true, fingerprint: .Some("AB${std.text.repeat(":AB", 31)}"), trust: .Operator, ca_fingerprint: .None, urls: [], mdns: .None, cert_not_after_ms: .Some(1_900_000_000_000), cert_problem: .None,
+        pairing: .Some(freemix.protocol.WebPairing { code: "SECRET99", link_code: "SECRETLINK", role: .Operator, expires_in_ms: 9_000 }),
+        devices: [freemix.protocol.WebDeviceEntry { id: "abc", name: "Tablet", role: .Operator, paired_at_ms: 5, last_seen_ms: .None }] }
+    let shown = aet_read("access.status", .WebAccess(freemix.protocol.WebAccessMessage { request_id: "q", refusal: .None, gateway: .Some(gateway) }))
+    assert shown.contains("\"device\":\"abc\"") && shown.contains("\"expiresInMs\":9000") && !shown.contains("SECRET")
+    assert aet_read("access.revoke", .WebAccess(freemix.protocol.WebAccessMessage { request_id: "q", refusal: .Some(.UnknownDevice), gateway: .None })) == "error not_found"
+    assert aet_sent("guests.allow", "{'lobby':'3','guest':'7','audio':true,'video':false,'chat':true,'screen':'4'}").contains("\"screen\":4")
+    assert aet_read("access.status", .WebAccess(freemix.protocol.WebAccessMessage { request_id: "q", refusal: .None, gateway: .None })).contains("\"running\":false")
+    let grant = freemix.protocol.GuestGrantSet { audio: true, video: false, chat: false }
+    let person = freemix.protocol.GuestPerson { guest: 7, name: "Ana", slot: .None, connected: true, grant, talkback: false,
+        video: .None, audio: .Master, report: .None, report_age_ms: .None, lag_ms: .None, media: false }
+    let status = freemix.protocol.GuestLobbyStatus { lobby: .Some(3), people: [person.clone(), freemix.protocol.GuestPerson { guest: 8, slot: .Some(1), ..person.clone() }], invites: [], groups: [],
+        chat: freemix.protocol.GuestChatPage { rows: [], cursor: 0, more: false, gap: false } }
+    let list = aet_read("guests.list", .GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: "q", reply: .Status { status } }))
+    assert list.contains("\"guest\":\"7\",\"name\":\"Ana\",\"waiting\":true") && list.contains("\"guest\":\"8\",\"name\":\"Ana\",\"waiting\":false") && list.contains("\"lobby\":\"3\"")
+    assert aet_read("guests.remove", .GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: "q", reply: .Done })) == "{\"done\":true}"
+    assert aet_read("guests.remove", .GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: "q", reply: .Refused { refusal: .StaleLobby } })) == "error refused"
+    assert aet_read("guests.list", .GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: "other", reply: .Done }), "q") == "none"
+}
+
+test "agent extra: a still comes once all its parts are in, and its resource has one plain address" {
+    assert mcp_title_uri("freemix://titles/12/preview") == .Some("12")
+    for uri in ["freemix://titles/preview", "freemix://titles//preview", "freemix://titles/0/preview", "freemix://titles/012/preview", "freemix://titles/12", "freemix://titles/1/2/preview", "freemix://titles/12/preview/"] {
+        assert mcp_title_uri(uri).is_none()
+    }
+}

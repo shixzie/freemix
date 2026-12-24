@@ -17,6 +17,7 @@ restore() {
     pkill -KILL -f "$PROBE" 2>/dev/null || true
     pkill -KILL -f "datadir=$SHARED" 2>/dev/null || true
     cat "$FM_WORK/hosts.kept" >/etc/hosts
+    lan_down
     cat "$FM_WORK/roots.kept" >"$ROOTS"
     rm -rf "$SHARED"
     exit "$code"
@@ -24,7 +25,8 @@ restore() {
 trap restore EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-echo "127.0.0.1 db.example.test" >>/etc/hosts
+lan_up
+echo "$LAN_ADDR db.example.test" >>/etc/hosts
 (
     cd "$SHARED"
     openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Data MySQL ca" -keyout ca.key -out ca.crt 2>/dev/null

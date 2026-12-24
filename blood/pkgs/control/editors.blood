@@ -26,6 +26,9 @@ pub fn editor_mixer(core: ControlCore, caller: freemix.ingress.CallerContext, re
     if !caller.role.allows_audio() && !(caller.role.allows_edit() && request.query is .Patch { .. }) { return .None }
     match mixer_query_reply(freemix.engine.authority_show_view(core.engine), core.server, core.revision(), request) {
         .Ok(reply) => {
+            if !(reply.reply is .Patch { .. }) {
+                reply.heard = mixer_heard(freemix.engine.authority_show_view(core.engine), core.project_template)
+            }
             if !caller.role.allows_audio() {
                 // A graphics operator may patch the input without reading
                 // levels, labels or the state of the other buses.
@@ -48,7 +51,21 @@ pub fn editor_cue(core: ControlCore, request: freemix.protocol.CueDeskRequest, p
 
 pub fn editor_script(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.ScriptDeskRequest)
     -> Option<freemix.protocol.ScriptDeskMessage> {
-    script_desk_reply(freemix.engine.authority_show_view(core.engine), core.script_held, core.server, core.revision(), caller, request)
+    let msg = script_desk_reply(freemix.engine.authority_show_view(core.engine), core.script_held, core.server, core.revision(), caller, request)?
+    match msg.reply {
+        .List { rows } => {
+            let named = rows.clone()
+            for row in mut named { name_lost_modules(core, mut row) }
+            msg.reply = .List { rows: named }
+        },
+        .Detail { detail } => {
+            let named = detail.clone()
+            name_lost_modules(core, mut named.row)
+            msg.reply = .Detail { detail: named }
+        },
+        _ => {},
+    }
+    .Some(msg)
 }
 
 /// The inner projections budget their large fields independently. Only the

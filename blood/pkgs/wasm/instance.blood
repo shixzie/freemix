@@ -193,7 +193,8 @@ pub fn WasmInstance.run(mut m: WasmInstance, p: WasmProgram, fuel: u64) -> WasmO
                     out = .Trapped(why)
                     break
                 }
-                m.st.fuel = m.st.fuel.saturating_sub(n / if what == 8 { 64 } else { 16 })
+                // Leaving the loop costs as much as a dozen instructions.
+                m.st.fuel = m.st.fuel.saturating_sub(12 + n / if what == 8 { 64 } else { 2 })
             },
             .Done => {
                 out = .Done

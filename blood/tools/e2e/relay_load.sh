@@ -3,7 +3,8 @@
 # each node's delay from capture to decoded picture, both as the daemon itself reports them.
 #   RELAY_NODES="1 4 8"   PERF_SECONDS (30)   PERF_CPUS (8) processors for the daemon and its encoders
 # The nodes and their cameras run on the other processors. If $FM_BIN also holds freemixd-before, that daemon
-# is measured first, for comparison, and may fail. Needs freemixd, freemix-cli and freemix-capture-node.
+# is measured first, for comparison, and may fail. Needs optimised freemixd, freemix-cli and freemix-capture-node:
+# an unoptimised node cannot compress 1080p30, and its camera then stops again and again.
 . tools/e2e/lib.sh
 need python3 ffmpeg ffprobe taskset
 for b in freemixd freemix-cli freemix-capture-node; do need_binary "$b"; done

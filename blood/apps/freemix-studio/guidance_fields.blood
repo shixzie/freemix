@@ -145,7 +145,7 @@ priv fn guide_desk_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "title.filter", .Open, "Show titles", "Mostrar títulos", "Lists all titles or only some.", "Lista todos los títulos o solo algunos.")
     guide_field(mut o, "title.channel", .Open, "Title overlay channel", "Canal del título", "The channel that Take uses.", "El canal que usa Al aire.")
     guide_field(mut o, "title.field", .Open, "Title field {n}", "Campo {n} del título", "Type a new value. Save or Take sends it.", "Escribe un valor nuevo. Guardar o Al aire lo envía.")
-    guide_field(mut o, "audio.bank", .Open, "Show channels", "Mostrar canales", "Inputs, project buses or aux masters.", "Entradas, buses del proyecto o auxiliares.")
+    guide_field(mut o, "audio.bank", .Open, "Show channels", "Mostrar canales", "Inputs, strip groups, project buses or aux masters.", "Entradas, grupos de canales, buses del proyecto o auxiliares.")
     guide_field(mut o, "audio.section", .Open, "Channel settings", "Ajustes del canal", "Chooses the settings shown below.", "Elige los ajustes que se ven abajo.")
     guide_field(mut o, "cue.list", .Open, "Cue list", "Lista de cues", "The cue list to run.", "La lista de cues que se controla.")
     guide_field(mut o, "cue.input", .Open, "Input for cues that use the selected one", "Entrada para los cues que usan la elegida", "GO and Arm send it when the cue needs it.", "GO y Armar la envían si el cue la necesita.")

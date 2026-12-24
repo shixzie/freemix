@@ -4,7 +4,7 @@ mido sends timecode to the sequencer's side of a snd-virmidi port and reads what
 has the port's raw device. Everything is emulated and slow, so messages come late by more than on a real machine: the
 limits are in frames and generous, but no label may be skipped or doubled and the time may not jump. The machine's own
 clock can run slower than ours; everything here is measured by it."""
-import json, os, secrets, shutil, subprocess, sys, threading, time
+import faulthandler, glob, json, os, secrets, shutil, subprocess, sys, threading, time
 
 sys.path.insert(0, os.environ["MTC_TOOLS"])
 import mido, mtc_reference
@@ -78,6 +78,10 @@ class Desk:
         self.sending = False
         self.sender.join()
         self.output.close()
+
+    def close(self):
+        """Only when nothing comes in any more: RtMidi's close waits for its thread, which waits for Python."""
+        time.sleep(0.5)
         self.input.close()
 
     def labels(self):
@@ -136,7 +140,21 @@ def plug(there):
         f.write("snd_virmidi.0")
 
 
+def holders():
+    """Who has the raw port open."""
+    out = []
+    for link in glob.glob("/proc/[0-9]*/fd/*"):
+        try:
+            if "/snd/" in os.readlink(link):
+                out.append(link + " " + os.readlink(link))
+        except OSError:
+            pass
+    return out
+
+
 def case(run, count, fps, drop):
+    # A case takes about a minute here. One that hangs says where.
+    faulthandler.dump_traceback_later(200, repeat=False, file=sys.stdout)
     print("--- run %d at %.2f frames a second%s" % (run, fps, ", drop-frame" if drop else ""), flush=True)
     bundle = "/tmp/run%d-%d.freemix" % (run, count)
     shutil.copytree("%s/show%d.freemix" % (SHOWS, count), bundle)
@@ -177,7 +195,10 @@ def case(run, count, fps, drop):
         gone.start()
         got = d.until("NoChannel", 30)
         gone.join(30)
+        if gone.is_alive():
+            print("  still open: %s" % holders(), flush=True)
         check("the driver takes the port away while it is open: the daemon lets go and says so", not gone.is_alive() and got.get("state") == "NoChannel" and got.get("alarm"), got)
+        desk.close()
         plug(True)
         time.sleep(1)
         again = Desk(desk.truth(time.monotonic() + 0.5).__int__() // 2 * 2, count, fps, drop)
@@ -192,6 +213,7 @@ def case(run, count, fps, drop):
         except subprocess.TimeoutExpired:
             d.p.kill()
             d.p.wait()
+    again.close()
 
 
 try:

@@ -38,7 +38,10 @@ priv struct ManifestPostgres {
     max_rows: u64 = 100
 }
 
-/// The same for MySQL and MariaDB.
+/// The same for MySQL and MariaDB. Without TLS, MySQL's own login works only
+/// while the server remembers a sign-in with this password over TLS. It forgets
+/// it when it restarts, and nothing here keeps it: the source then says
+/// `login_needs_tls` until TLS is on or somebody signs in once over TLS.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct ManifestMySql {
@@ -67,6 +70,20 @@ priv struct ManifestStream {
     channels: Vec<str> = []
     secret_env: Option<str> = .None
     keep: u64 = 20
+}
+
+/// The chat of a Zoom meeting: from the folder where Zoom's app saves it, or
+/// pushed by Zoom's servers and signed with the app's secret token.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestZoom {
+    folder: Option<str> = .None
+    /// One file below the folder. Left out, it is the newest meeting's chat.
+    file: Option<str> = .None
+    secret_env: Option<str> = .None
+    rows: u64 = 20
+    /// Only a saved file has private messages, and only this lets them in.
+    private_messages: bool = false
 }
 
 /// The messages that the moderators of `--social` approved, the newest first.
@@ -102,6 +119,7 @@ priv struct ManifestSource {
     mysql: Option<ManifestMySql> = .None
     stream: Option<ManifestStream> = .None
     social: Option<ManifestSocialRows> = .None
+    zoom: Option<ManifestZoom> = .None
     /// Left out for a database or a stream, whose rows arrive typed.
     format: str = ""
     sheet: Option<str> = .None
@@ -163,7 +181,13 @@ priv struct ManifestTitle {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct FeedManifest { version: u64, sources: Vec<ManifestSource>, titles: Vec<ManifestTitle> }
+priv struct FeedManifest {
+    version: u64
+    sources: Vec<ManifestSource> = []
+    titles: Vec<ManifestTitle> = []
+    /// What an editor may add while the daemon runs. Left out, nothing.
+    additions: Option<ManifestAdditions> = .None
+}
 
 /// Rows are numbered from 1 in the order written. No message repeats a path,
 /// name, URL, variable or value from the file.
@@ -179,6 +203,9 @@ pub enum FeedManifestError {
     Version
     Empty
     TooMany
+    Additions
+    AdditionSecret
+    AddedFile
     Source { row: u64, problem: FeedSourceProblem }
     Title { row: u64, problem: FeedTitleProblem }
 }
@@ -201,10 +228,13 @@ pub fn FeedManifestError.message(e: FeedManifestError) -> str {
         .Version => "the data feed file has an unsupported version"
         .Empty => "the data feed file maps no titles"
         .TooMany => "the data feed file has too many entries"
+        .Additions => "additions in the data feed file is not valid: it needs absolute folders outside every project, public host names, secrets for those hosts, and sources of the file"
+        .AdditionSecret => "a secret of additions is not set, is not usable or is already used; it must name a FREEMIXD_FEED_ environment variable"
+        .AddedFile => "the file of additions cannot be used: it must lie outside every project, belong to this project and be for the owner only (chmod 600)"
         .Source { row, problem } => {
             let why = match problem {
                 .Id => "the id is not valid or is repeated"
-                .Origin => "give exactly one of file, https, push, postgres, mysql, stream or social, and social only once"
+                .Origin => "give exactly one of file, https, push, postgres, mysql, stream, zoom or social, and social only once"
                 .Format => "the format is not valid"
                 .Size => "the size limit is out of range"
                 .SecretName => "a secret must name a FREEMIXD_FEED_ environment variable"
@@ -250,7 +280,8 @@ priv struct FeedLink {
 /// Where the image cells of one source may lead.
 priv struct FeedPictureGrant { source: str, hosts: Vec<str>, folder: Option<str> }
 
-priv struct FeedKey { source: str, token: str, max_bytes: u64 }
+/// `zoom` keeps that many messages of Zoom's webhook, whose secret is `zoom_secret`.
+priv struct FeedKey { source: str, token: str, max_bytes: u64, zoom: u64 = 0, zoom_secret: str = "" }
 priv struct FeedSecret { name: str, value: str }
 
 /// Everything the daemon keeps from the file. No `Show`: it holds secrets.
@@ -264,6 +295,9 @@ pub struct FeedLaunch {
     files: Vec<FeedFile>
     pictures: Vec<FeedPictureGrant> = []
     project: str
+    /// The source with the messages of the social desk.
+    social: Option<str> = .None
+    additions: FeedAdditions = FeedAdditions {}
     /// Lets the evidence probe reach servers on its own machine. No launch
     /// file can set it.
     lab: bool = false
@@ -321,6 +355,10 @@ priv fn read_feed_file(path: str, project: str, limit: u64 = MAX_FEED_MANIFEST_B
 priv const FEED_SOCIAL_MS: u64 = 250
 
 priv fn feed_format(source: ManifestSource) -> Option<freemix.data.ProviderFormat> {
+    if source.zoom is .Some(zoom) {
+        if !source.format.is_empty() || source.sheet is .Some(_) || source.sheet_index is .Some(_) || source.table is .Some(_) || source.rows_xpath is .Some(_) { return .None }
+        return .Some(if zoom.folder is .Some(_) { .ZoomChat { private: zoom.private_messages, keep: zoom.rows } } else { .Typed })
+    }
     let workbook = source.format == "xlsx" || source.format == "ods"
     if source.postgres is .Some(_) || source.mysql is .Some(_) || source.stream is .Some(_) || source.social is .Some(_) {
         return if source.format.is_empty() && source.sheet is .None && source.sheet_index is .None && source.table is .None && source.rows_xpath is .None { .Some(.Typed) } else { .None }
@@ -461,6 +499,35 @@ priv fn feed_secret_ref(name: str, row: u64, mut used: FeedCredentials, mut secr
     id
 }
 
+/// What the rows of a full table of messages may take.
+priv const MAX_FEED_ZOOM_BYTES: u64 = 1_048_576
+
+priv fn feed_zoom(source: ManifestSource, given: ManifestZoom, row: u64, mut used: FeedCredentials, mut keys: Vec<FeedKey>, mut files: Vec<FeedFile>)
+    -> freemix.data.ProviderOrigin needs { std.sys.Env, std.sys.Fs } fails { FeedManifestError } {
+    let bad = FeedManifestError.Source { row, problem: .Origin }
+    if source.file is .Some(_) || source.https is .Some(_) || source.push is .Some(_) || source.postgres is .Some(_) || source.mysql is .Some(_) ||
+        source.stream is .Some(_) || source.social is .Some(_) || source.pictures is .Some(_) { fail bad }
+    if given.rows == 0 || given.rows > freemix.data.MAX_STREAM_ROWS { fail FeedManifestError.Source { row, problem: .Size } }
+    match (given.folder, given.secret_env) {
+        (.Some(folder), .None) => {
+            let wrong = FeedManifestError.Source { row, problem: .Folder }
+            if !feed_absolute(folder) { fail wrong }
+            let root = std.sys.Fs.resolve(folder) catch { _ => fail wrong }
+            files.push(FeedFile { root: root.clone(), path: (given.file ?? "chat.txt").clone() })
+            .ZoomChat { root, file: given.file.clone() }
+        }
+        (.None, .Some(name)) if given.file is .None && !given.private_messages => {
+            let secret = feed_secret(name, MIN_FEED_BEARER_BYTES, row, mut used)?
+            // The provider wants a longer token than Zoom gives, and this one never leaves the process.
+            let token = std.enc.hex_str(std.crypto.sha256("freemix-zoom-rows-v1\n${secret}"))
+            let .Some(key) = freemix.data.ProviderPushKey.from_token(token) else { fail FeedManifestError.Source { row, problem: .SecretMissing } }
+            keys.push(FeedKey { source: source.id.clone(), token, max_bytes: MAX_FEED_ZOOM_BYTES, zoom: given.rows, zoom_secret: secret })
+            .Push { key }
+        }
+        _ => fail bad
+    }
+}
+
 priv fn plan_feeds(bytes: [u8], project: str, keys: StaticDigests) -> FeedLaunch
     needs { std.sys.Env, std.sys.Fs } fails { FeedManifestError } {
     let raw = std.json.decode_value_bytes(bytes, 16) catch { _ => fail FeedManifestError.Invalid }
@@ -470,7 +537,7 @@ priv fn plan_feeds(bytes: [u8], project: str, keys: StaticDigests) -> FeedLaunch
     if manifest.sources.len() > freemix.data.PROVIDER_MAX_SOURCES || manifest.titles.len() > freemix.data.PROVIDER_MAX_LINKS {
         fail FeedManifestError.TooMany
     }
-    if manifest.sources.is_empty() || manifest.titles.is_empty() { fail FeedManifestError.Empty }
+    if manifest.additions is .None && (manifest.sources.is_empty() || manifest.titles.is_empty()) { fail FeedManifestError.Empty }
     let grants: Vec<freemix.data.ProviderGrant> = []
     let push_keys: Vec<FeedKey> = []
     let files: Vec<FeedFile> = []
@@ -485,7 +552,7 @@ priv fn plan_feeds(bytes: [u8], project: str, keys: StaticDigests) -> FeedLaunch
         if !feed_name(source.id) || names.contains(source.id) { fail FeedManifestError.Source { row, problem: .Id } }
         names.push(source.id.clone())
         let .Some(format) = feed_format(source) else { fail FeedManifestError.Source { row, problem: .Format } }
-        let origin: freemix.data.ProviderOrigin = match (source.file, source.https, source.push, source.postgres, source.mysql, source.stream, source.social) {
+        let origin: freemix.data.ProviderOrigin = if source.zoom is .Some(given) { feed_zoom(source, given, row, mut used, mut push_keys, mut files)? } else { match (source.file, source.https, source.push, source.postgres, source.mysql, source.stream, source.social) {
             (.Some(file), .None, .None, .None, .None, .None, .None) => {
                 let bad = FeedManifestError.Source { row, problem: .Folder }
                 if !feed_absolute(file.root) { fail bad }
@@ -540,7 +607,7 @@ priv fn plan_feeds(bytes: [u8], project: str, keys: StaticDigests) -> FeedLaunch
                 .Local { rows: desk.rows }
             }
             _ => fail FeedManifestError.Source { row, problem: .Origin }
-        }
+        } }
         if source.pictures is .Some(given) {
             let .Some(found) = feed_picture_grant(source.id, given, project) else { fail FeedManifestError.Source { row, problem: .Pictures } }
             pictures.push(found)
@@ -548,11 +615,11 @@ priv fn plan_feeds(bytes: [u8], project: str, keys: StaticDigests) -> FeedLaunch
         let grant = freemix.data.ProviderGrant {
             id: source.id.clone(), origin, format, redirect_host: source.redirect_host.clone()
             no_picture: if source.pictures is .Some(_) { .Some(feed_picture_uri("")) } else { .None }
-            interval_ms: if source.social is .Some(_) { std.num.min<u64>(source.interval_ms, FEED_SOCIAL_MS) } else { source.interval_ms }, stale_ttl_ms: source.stale_ms, max_bytes: source.max_bytes
+            interval_ms: if source.social is .Some(_) { std.num.min<u64>(source.interval_ms, FEED_SOCIAL_MS) } else { source.interval_ms }, stale_ttl_ms: source.stale_ms, max_bytes: if source.zoom is .Some(z) && z.secret_env is .Some(_) { MAX_FEED_ZOOM_BYTES } else { source.max_bytes }
         }
         // Check one at a time so the answer can point at its row.
         if (try freemix.data.ProviderGrants.build([grant.clone()])).is_err() { fail FeedManifestError.Source { row, problem: .Refused } }
-        if source.file is .Some(_) {
+        if source.file is .Some(_) || (source.zoom is .Some(z) && z.folder is .Some(_)) {
             let file = files[files.len() - 1]
             match (try inside_project("${file.root}/${file.path}", project)) {
                 .Ok(false) => {}
@@ -577,7 +644,10 @@ priv fn plan_feeds(bytes: [u8], project: str, keys: StaticDigests) -> FeedLaunch
         links.push(link)
     }
     let built = freemix.data.ProviderGrants.build(grants) catch { _ => fail FeedManifestError.Invalid }
-    FeedLaunch { grants: built, links, keys: push_keys, secrets, files, pictures, project: project.clone() }
+    let additions = if manifest.additions is .Some(given) { plan_additions(given, project, names, mut used, mut secrets)? } else { FeedAdditions {} }
+    let launch = FeedLaunch { grants: built, links, keys: push_keys, secrets, files, pictures, project: project.clone(), social: social.clone(), additions }
+    restore_added(mut launch, social)
+    launch
 }
 
 /// Reads `--data-feeds FILE`. Call it once at startup, after taking the project

@@ -29,7 +29,7 @@ priv fn tb_tick(mut rig: TalkRig) needs { freemix.guest.GuestLobby } fails { fre
     let voices = begin_talkback(mut rig.t, rig.project, rig.show.frame_rate, rig.mixer.next_frames())
     let blocks: Vec<freemix.live_audio.SourceBlock> = []
     add_guest_voices(rig.mixer, mut blocks, move voices)
-    let result = try render_talkback(mut rig.mixer, rig.project, rig.show, blocks, [], mut rig.phones, mut rig.t)
+    let result = try render_talkback(mut rig.mixer, rig.project, rig.show, blocks, [], mut rig.phones, mut rig.t, [])
     finish_talkback(mut rig.t)
     let _ = result?
     rig.show.current_frame += 1

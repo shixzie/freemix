@@ -1,0 +1,127 @@
+namespace freemix_cli_main
+
+// The files are written here in the form of vMix's own exports, which
+// `tools/e2e/keymap_vmix.sh` fetches and reads.
+
+priv const KVT_ZERO: str = "<Input><Key>00000000-0000-0000-0000-000000000000</Key><Number>0</Number></Input>"
+
+priv fn kvt_input(number: str) -> str { KVT_ZERO.replace(">0<", ">${number}<") }
+
+priv fn kvt_one(key: str, function: str, more: str) -> str {
+    let input = if more.contains("<Input>") { "" } else { KVT_ZERO.clone() }
+    let standard = if more.contains("<Duration>") { "" } else { "<Duration>1000</Duration>" }
+    "    <Shortcut>\r\n      <DisplayType>Default</DisplayType>\r\n      <DisplayValue />\r\n      <ID>8c95891c-f0b1-45c1-b5d2-d6353d72fbba</ID>\r\n      <ExpandedKey>${key}</ExpandedKey>\r\n      <Key>None</Key>\r\n      <Function>${function}</Function>\r\n${standard}${input}<ReplayChannel>Current</ReplayChannel><MIDINote>0</MIDINote>${more}<ExtraData />\r\n    </Shortcut>\r\n"
+}
+
+priv fn kvt_file(rows: [str]) -> str {
+    let body = ""
+    for r in rows { body.push(r) }
+    "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<ShortcutsTemplate xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">\r\n  <Name>Desk &amp; co</Name>\r\n  <Shortcuts>\r\n${body}  </Shortcuts>\r\n</ShortcutsTemplate>"
+}
+
+priv fn kvt_import(rows: [str], old: freemix.automation.Keymap, replace: bool) -> VmixImport fails { CliFailure } {
+    let template = match vmix_template(kvt_file(rows)) { .Ok(t) => t, .Err(why) => fail CliFailure.domain(why) }
+    vmix_import(old, template, .Mac, replace)
+}
+
+priv fn kvt_does(r: VmixImport, keys: str) -> str {
+    for b in r.map.bindings { if freemix.automation.keymap_chord_text(b.chord) == keys { return freemix.automation.keymap_action_text(b.action) } }
+    ""
+}
+
+test "keymap: vmix template: input, value, duration and mix come over with their function" {
+    let r = kvt_import([
+        kvt_one("D1", "SetText", "${kvt_input("2")}<Value>Hello &lt;you&gt; &amp; ñ;</Value><SelectedIndex>1</SelectedIndex><Title>Greeting</Title>"),
+        kvt_one("F5", "Fade", "<Duration>500</Duration><Mix>2</Mix>${kvt_input("3")}"),
+        kvt_one("Space", "Cut", ""), kvt_one("OemOpenBrackets", "PreviewInput", ""), kvt_one("Next", "ActiveInput", kvt_input("-1")),
+        kvt_one("B", "FadeToBlack", "<Disabled>true</Disabled>"), kvt_one("R", "ReplayPlay", "<ReplayChannel>B</ReplayChannel>"),
+        kvt_one("F, Shift, Control", "OverlayInput1", kvt_input("4"))], freemix.automation.Keymap {}, false)?
+    assert r.name == "Desk & co" && vmix_import_counts(r) == (8, 8)
+    assert kvt_does(r, "1") == "vmix SetText Input=2&Value=Hello%20%3Cyou%3E%20%26%20%C3%B1%3B&SelectedIndex=1"
+    assert kvt_does(r, "F5") == "vmix Fade Input=3&Duration=500&Mix=2" && kvt_does(r, "Space") == "vmix Cut"
+    assert kvt_does(r, "BracketLeft") == "vmix PreviewInput Input=0" && kvt_does(r, "PageDown") == "vmix ActiveInput Input=-1"
+    assert kvt_does(r, "Ctrl+Shift+F") == "vmix OverlayInput1 Input=4" && kvt_does(r, "R").contains("Channel=B")
+    for b in r.map.bindings { assert b.enabled == (freemix.automation.keymap_chord_text(b.chord) != "B") }
+    assert r.map.bindings[0].name == "Greeting" && freemix.automation.Keymap.read(r.map.text())? == r.map
+}
+
+test "keymap: vmix template: every shortcut that stays behind is named with its reason" {
+    let taken = freemix.automation.Keymap {}
+    for (keys, does) in [("F9", "cut"), ("G 2", "preview 2")] { if freemix.automation.keymap_binding(keys, does, "", "", "") is .Ok(b) { taken.bindings.push(b) } }
+    let rows = [kvt_one("MIDINoteOn", "Cut", ""), kvt_one("NumPad4", "Cut", ""), kvt_one("", "Cut", ""), kvt_one("PrintScreen", "Cut", ""), kvt_one("K", "KeyFromTheFuture", ""),
+        kvt_one("L", "SetFader", "<Value>3</Value>"), kvt_one("M", "PreviewInput", kvt_input("-3")), kvt_one("N", "PreviewInput", "<Input><Key>8c95891c-f0b1-45c1-b5d2-d6353d72fbba</Key><Number>0</Number></Input>"),
+        kvt_one("F9", "Fade", ""), kvt_one("G", "Cut", ""), kvt_one("Escape", "Cut", ""), kvt_one("O", "", ""), kvt_one("NumPad1", "SetFader", "")]
+    let want = ["MIDI controller", "number pad", "has no key", "no such key", "does not know this function", "T-bar", "what input -3 is", "key of the vMix preset", "taken in this file: cut", "G 2 is in this file", "takes these keys first", "has no function", "number pad; the main T-bar"]
+    let r = kvt_import(rows, taken, false)?
+    assert r.rows.len() == want.len() && vmix_import_counts(r) == (0, 0) && r.map == taken
+    let text = vmix_import_text(r)
+    for i in 0..want.len() { assert r.rows[i].why.contains(want[i]) && text.contains("not imported\t#${i + 1}\t") }
+    // Only when told to, and only the same key.
+    let forced = kvt_import(rows, taken, true)?
+    assert kvt_does(forced, "F9") == "vmix Fade Duration=1000" && kvt_does(forced, "G 2") == "preview 2" && kvt_does(forced, "G") == "" && forced.map.bindings.len() == 2
+}
+
+test "keymap: vmix template: several shortcuts on one key run in their order, and further keys count too" {
+    let r = kvt_import([kvt_one("F1", "Cut", ""), kvt_one("F1", "SetFader", ""), kvt_one("F1", "OverlayInput1", "${kvt_input("2")}<Triggers><vMixKeys>F2</vMixKeys><vMixKeys>NumPad4</vMixKeys></Triggers>"),
+        kvt_one("F1", "FadeToBlack", "<Disabled>true</Disabled>"), kvt_one("F3", "Cut", "<Mix>2</Mix><SelectedIndex>-1</SelectedIndex>"), kvt_one("F4", "FadeToBlack", "<Value>7</Value><Mix>1</Mix><Future><Deep>x</Deep></Future>")], freemix.automation.Keymap {}, false)?
+    assert kvt_does(r, "F1") == "vmix Cut;OverlayInput1 Input=2" && kvt_does(r, "F2") == "vmix OverlayInput1 Input=2" && kvt_does(r, "F3") == "vmix Cut Mix=2"
+    assert vmix_import_counts(r) == (4, 4)
+    let text = vmix_import_text(r)
+    for part in ["not imported\t#2\tF1\tSetFader", "not imported\t#3\tNumPad4", "not imported\t#4\tF1\tFadeToBlack\tof the shortcuts", "note\t#6\tvMix lists no value for this function, so 7", "note\t#6\tvMix lists no mix for this function, so 1", "note\t#6\tDeep is unknown"] { assert text.contains(part) }
+    let many: Vec<str> = []
+    for _ in 0..9 { many.push(kvt_one("F1", "Cut", "")) }
+    let full = kvt_import(many.view_of(), freemix.automation.Keymap {}, false)?
+    assert vmix_import_counts(full) == (8, 1) && full.rows[8].why.contains("no more functions")
+    // Once more changes nothing and is no conflict.
+    let again = kvt_import(many.view_of(), full.map, false)?
+    assert again.map == full.map && vmix_import_counts(again) == (8, 1)
+}
+
+test "keymap: vmix template: the command writes the file, reports, and leaves it alone when nothing fits" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/op")?
+        std.sys.Fs.write_atomic("/home/op/t.xml", kvt_file([kvt_one("F9", "Cut", ""), kvt_one("NumPad4", "Cut", "")]))?
+        let done = kdt_run(["import-vmix", "/home/op/t.xml"].to_vec())
+        assert done.exit_code == 0u8 && done.stdout == "template=Desk & co\tshortcuts=2\timported=1\tkeys=1\tnot-imported=1\nimported\t#1\tF9\tF9\tvmix Cut\nnot imported\t#2\tNumPad4\tCut\ta keymap has no keys of the number pad\n"
+        assert kdt_run(["list"].to_vec()).stdout.contains("F9\tvmix Cut\n")
+        let before = std.sys.Fs.read(KDT_FILE)?.to_str()?.clone()
+        std.sys.Fs.write_atomic("/home/op/t.xml", kvt_file([kvt_one("MIDINoteOn", "Cut", "")]))?
+        let none = kdt_run(["import-vmix", "/home/op/t.xml"].to_vec())
+        assert none.exit_code == 1u8 && none.stdout.contains("MIDI controller") && none.stderr.contains("no shortcut") && std.sys.Fs.read(KDT_FILE)?.to_str()? == before
+        assert kdt_run(["import-vmix", "/home/op/absent.xml"].to_vec()).exit_code != 0u8
+    }
+    assert (try parse_cli(["keymap", "k", "list", "--replace"].to_vec())).is_err() && (try parse_cli(["keymap", "k", "import-vmix"].to_vec())).is_err()
+}
+
+test "hostile: a damaged vMix template is refused, and none reaches the terminal raw" {
+    for bad in ["", "<", "<a", "<a>", "</a>", "<!DOCTYPE x>", "<!-- -->", "<ShortcutsTemplate>", "<ShortcutsTemplate a='</x>'", "<other/>", "<ShortcutsTemplate/><ShortcutsTemplate/>", "<ShortcutsTemplate>&bad;</ShortcutsTemplate>", "x"] {
+        assert vmix_template(bad) is .Err(_)
+    }
+    let deep = "<ShortcutsTemplate>"
+    for _ in 0..100_000 { deep.push("<Shortcut>") }
+    assert vmix_template(deep) is .Err(_)
+    let quoted = "<ShortcutsTemplate>"
+    for _ in 0..40 { quoted.push("<a b=\"/>\">") }
+    assert !vmix_template_flat(quoted)
+    let many = ""
+    for _ in 0..VMIX_TEMPLATE_SHORTCUTS + 1 { many.push("<Shortcut/>") }
+    assert vmix_template("<ShortcutsTemplate><Shortcuts>${many}</Shortcuts></ShortcutsTemplate>") is .Err(why) && why.contains("too many")
+    // Nested, or loose text and escapes in names: nothing reaches the terminal raw.
+    let odd = kvt_import([kvt_one("&#27;[2J", "Cut&#x202E;\n", "<Title>&#27;]0;x\t\u{7}</Title>"), "<Shortcut><Shortcut><ExpandedKey>F3</ExpandedKey></Shortcut></Shortcut>"], freemix.automation.Keymap {}, false)?
+    for c in vmix_import_text(odd).chars() { assert (c >= 32 || c == 10 || c == 9) && c != 0x202e }
+}
+
+test "hostile: a vMix template with any byte lost or changed is refused or read" (seed: u64, mut t: std.Tape) {
+    let good = kvt_file([kvt_one("D1", "SetText", "<Value>ñ日 &#x1F600;</Value>"), kvt_one("F2", "Cut", "")])
+    let bytes: Vec<u8> = []
+    for i in 0..good.len() { bytes.push(good.byte(i)) }
+    for _ in 0..4 {
+        let cut = bytes.clone()
+        let at = t.uint_span(0, cut.len() - 1)
+        match t.uint_span(0, 2) { 0 => { let _ = cut.try_remove(at) }, 1 => cut[at] = t.uint_span(0, 127).to_u8(), _ => cut = cut.slice(0, at) }
+        let raw = std.bytes.Bytes.new()
+        for b in cut { raw.push_byte(b) }
+        let text = raw.to_str() catch { _ => continue }
+        if vmix_template(text) is .Ok(read) { let _ = vmix_import_text(vmix_import(freemix.automation.Keymap {}, read, .Linux, true)) }
+    }
+}

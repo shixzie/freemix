@@ -41,6 +41,18 @@ test "web desk: no page admits a source, invites a guest or reads a script" {
         let ask = ClientMessage.GuestLobby(GuestLobbyRequest { request_id: "a", action: action.clone() })
         assert wd_who(ask) == "" && !web_page_allows(ask, .Admin)
     }
+    for command in [GuestLobbyCommand.Admit { guest: 3, grant: GuestGrantSet {} }, .Remove { guest: 3 }, .Allow { guest: 3, grant: GuestGrantSet {} },
+        .Return { guest: 3, video: .Program, audio: .Master }, .Rename { guest: 3, name: "Ana" }] {
+        assert wd_who(.GuestLobby(GuestLobbyRequest { request_id: "a", action: .Run { lobby: 1, command: command.clone() } })) == "o"
+    }
+    for to in [GuestAddress.Guest { guest: 3 }, .Group { group: GUEST_EVERYONE_ID }] {
+        assert wd_who(.GuestLobby(GuestLobbyRequest { request_id: "a", action: .Run { lobby: 1, command: .Say { to, body: "a" } } })) == "o"
+    }
+    // Talkback and other groups are not on the page.
+    for command in [GuestLobbyCommand.Say { to: .Group { group: 2 }, body: "a" }, .Talkback { guest: 3, on: true }, .MakeGroup { members: [3] },
+        .DropGroup { group: 2 }, .Withdraw { message: 1 }] {
+        assert wd_who(.GuestLobby(GuestLobbyRequest { request_id: "a", action: .Run { lobby: 1, command: command.clone() } })) == ""
+    }
     assert wd_who(.ScriptDeskRequest(ScriptDeskRequest { request_id: "a" })) == "og"
     assert wd_who(.ScriptDeskRequest(ScriptDeskRequest { request_id: "a", script: .Some(1), log: .Some(0) })) == "og"
     assert wd_who(.ScriptDeskRequest(ScriptDeskRequest { request_id: "a", script: .Some(1) })) == ""

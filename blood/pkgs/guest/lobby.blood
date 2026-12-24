@@ -547,7 +547,10 @@ priv fn lobby_chat(s: LobbyCore, reader: Option<u64>, after: u64) -> LobbyChatPa
             at -= 1
         }
     }
-    let more = picked.len() > MAX_LOBBY_CHAT_PAGE
+    if after == LOBBY_CHAT_NEWEST {
+        while picked.len() > LOBBY_CHAT_NEWEST_ROWS { let _ = picked.try_remove(0) }
+    }
+    let more = after != LOBBY_CHAT_NEWEST && picked.len() > MAX_LOBBY_CHAT_PAGE
     if more { picked.truncate(MAX_LOBBY_CHAT_PAGE) }
     let rows: Vec<LobbyChatRow> = []
     for i in picked {
@@ -680,6 +683,11 @@ priv fn lobby_run(mut s: LobbyCore, command: LobbyCommand, now: u64) fails { Lob
             s.manager.set_return_audio(guest, audio) catch { e => fail LobbyRefusal.Domain(e) }
             lobby_renew(mut s, lobby_need(s, guest)?)
         }
+        .Rename { guest, name } => {
+            let _ = lobby_need(s, guest)?
+            let named = GuestIdentity.new(guest, name) catch { e => fail LobbyRefusal.Domain(e) }
+            s.manager.identities.insert(guest.value, named)
+        }
         .Talkback { guest, state } => s.manager.set_talkback(guest, state) catch { e => fail LobbyRefusal.Domain(e) },
         .Say { to, body } => {
             let audience: ChatAudience = match to {
@@ -772,10 +780,14 @@ priv fn lobby_desk(s: LobbyCore, grants: [GuestManagerPermission], after: u64, n
             })
         }
     }
+    let usable: u64 = 0
+    for o in s.offers {
+        if o.failures < MAX_LOBBY_PIN_FAILURES && s.manager.invitation(o.id) is .Some(kept) && kept.expires_at_ms > now { usable += 1 }
+    }
     let reads = lobby_has(grants, .ModerateChat { scope: .All })
     let nothing = LobbyChatPage { rows: [], cursor: after, more: false, gap: false }
     LobbyDesk {
-        lobby: s.lobby, people, invites, groups: if reads { lobby_groups(s) } else { [] },
+        lobby: s.lobby, people, invites, open_invites: usable, groups: if reads { lobby_groups(s) } else { [] },
         chat: if reads { lobby_chat(s, .None, after) } else { nothing },
     }
 }

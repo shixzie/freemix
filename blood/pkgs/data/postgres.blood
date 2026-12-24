@@ -122,16 +122,19 @@ pub fn PgSession.feed(mut s: PgSession, bytes: [u8]) fails { PgError } {
     // Protocol overhead is small next to the smallest limit that is allowed.
     if s.received > s.query.max_bytes.saturating_add(65_536) { fail PgError.TooLarge }
     s.rx.push_bytes(bytes)
-    while s.rx.len() >= 5 && s.step != .Done {
-        let size = std.bytes.load_u32_be(s.rx.view_of(), 1).to_u64()
+    // Consumed once at the end: each time moves the rest to the front.
+    let at: u64 = 0
+    while s.rx.len() - at >= 5 && s.step != .Done {
+        let size = std.bytes.load_u32_be(s.rx.view_of(), at + 1).to_u64()
         if size < 4 { fail PgError.Protocol }
         if size > MAX_PG_MESSAGE_BYTES { fail PgError.TooLarge }
-        if s.rx.len() < size + 1 { return }
-        let kind = s.rx.view_of()[0]
-        let body = s.rx.view_range(5, size + 1).to_vec()
-        s.rx.consume(size + 1)
+        if s.rx.len() - at < size + 1 { break }
+        let kind = s.rx.view_of()[at]
+        let body = s.rx.view_range(at + 5, at + size + 1).to_vec()
+        at += size + 1
         pg_message(mut s, kind, body.view_of())?
     }
+    s.rx.consume(at)
 }
 
 priv fn pg_message(mut s: PgSession, kind: u8, body: [u8]) fails { PgError } {

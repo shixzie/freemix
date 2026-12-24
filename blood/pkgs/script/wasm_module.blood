@@ -172,7 +172,7 @@ pub struct WasmScript {
 pub fn wasm_script_limits() -> freemix.wasm.WasmLimits {
     freemix.wasm.WasmLimits {
         module_bytes: MAX_WASM_SCRIPT_BYTES, pages: MAX_WASM_SCRIPT_PAGES, frames: 4_096, slots: 65_536, table: 16_384,
-        instructions: 262_144, functions: 8_192,
+        instructions: 262_144, functions: 8_192, checks: 1_048_576,
     }
 }
 

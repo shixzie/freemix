@@ -100,7 +100,7 @@ def build():
         return {"Media": {"asset_uri": "asset://clips/" + name, "playback": {"end_action": end}}}
 
     def network(url, **more):
-        return {"NetworkStream": {"config": dict({"url": url, "reconnect_attempts": 10000, "reconnect_delay_ms": 500, "timeout_ms": 5000}, **more)}}
+        return {"NetworkStream": {"config": dict({"url": url, "reconnect_attempts": 1000, "reconnect_delay_ms": 500, "timeout_ms": 5000}, **more)}}
 
     add(10, "File A", media("a.mp4"))
     add(11, "File B", media("b.mp4"))

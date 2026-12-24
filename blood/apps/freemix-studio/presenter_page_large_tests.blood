@@ -1,0 +1,139 @@
+namespace freemix_studio_main
+
+// Larger pictures over the scripted transport of presenter_page_tests.blood.
+
+priv fn pvl_png(salt: u32) -> Vec<u8> {
+    let seed = salt
+    let pixels: Vec<u8> = []
+    for i in 0..320 * 180 * 4u64 { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); pixels.push(if i % 4 == 3 { 255 } else { (seed >> 24).to_u8() }) }
+    image.png_encode(image.Image { w: 320, h: 180, pixels: move pixels }) ?? []
+}
+
+priv fn pvl_digest(png: Vec<u8>) -> str { std.enc.hex_32(std.crypto.sha256(png.view_of())) }
+
+priv fn pvl_wide(shot: Option<PresenterShot>) -> u32 {
+    let .Some(one) = shot else { return 0 }
+    if one.bitmap.len() < 26 { return 0 }
+    std.bytes.load_u32_le(one.bitmap, 18)
+}
+
+/// Serves until a part after the first has been taken for `page`.
+priv fn pvl_midway(mut r: PvtRig, page: u32) -> bool needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    for _ in 0..80u64 {
+        if r.link.join is .Some(join) && join.page == page && join.picture.next() >= 2 { return true }
+        pvt_serve(mut r, 1)?
+    }
+    false
+}
+
+test "presenter page: the small picture comes first and the larger one replaces it when it is whole" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Operator)?
+        pvt_serve(mut r, 6)?
+        assert pvl_wide(r.page.data.now) == 16 && presenter_shot_large(r.page.data.now).is_empty()
+        r.large = [pvl_png(1), pvl_png(2)]
+        assert r.large[0].len() > 4 * freemix.protocol.PAGED_PICTURE_PART_BYTES
+        assert pvl_midway(mut r, 0)? && pvl_wide(r.page.data.now) == 16
+        pvt_serve(mut r, 40)?
+        assert pvl_wide(r.page.data.now) == 320 && pvl_wide(r.page.data.after) == 320
+        assert presenter_shot_large(r.page.data.now) == pvl_digest(r.large[0]) && presenter_shot_large(r.page.data.after) == pvl_digest(r.large[1])
+        // Looking again costs one part for each, and draws nothing anew.
+        let serial = if r.page.data.now is .Some(one) { one.serial } else { 0 }
+        let before = r.asked.len()
+        pvt_serve(mut r, 60)?
+        let again = r.asked[before..].to_vec().filter { q => q.thumbnail }
+        assert again.len() >= 2 && again.len() <= 5 && (again.all { q => q.picture == .Some(0) })
+        assert r.page.data.now is .Some(same) && same.serial == serial
+        // A changed file: the new picture replaces the old one.
+        r.large = [pvl_png(3), pvl_png(2)]
+        pvt_serve(mut r, 60)?
+        assert presenter_shot_large(r.page.data.now) == pvl_digest(r.large[0])
+    }
+}
+
+test "presenter page: a turn goes before the parts, and the next slide's picture goes on as this slide's" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Operator)?
+        r.large = [pvl_png(1), pvl_png(2), pvl_png(3)]
+        assert pvl_midway(mut r, 1)?
+        // A part is out and stays without an answer.
+        pvt_pass(mut r)?
+        pvt_pass(mut r)?
+        assert (td_sent()?.any { m => m is .PagedPageRequest(_) }) && r.link.ask.is_some()
+        assert pvt_press(mut r, SV_NEXT)
+        let sent = td_sent()?
+        assert sent.len() == 1 && sent[0] is .Command(_)
+        // Nothing is asked until the turn is answered.
+        for _ in 0..10u64 { pvt_pass(mut r, 20)? }
+        assert td_sent()?.is_empty()
+        let .Command(turn) = sent[0] else { return assert false }
+        let had = if r.link.join is .Some(join) { join.picture.next() } else { 0 }
+        assert had >= 2
+        r.at = 1
+        r.asked = []
+        td_answer(.Accepted { id: turn.id.clone(), revision: 5, scheduled_frame: .None })?
+        pvt_serve(mut r, 40)?
+        assert r.asked[0].slide == .Some(.Current) && r.asked[1].page == 1 && r.asked[1].picture == .Some(had)
+        assert r.page.data.now is .Some(now) && now.page == 1 && now.digest == pvl_digest(r.large[1])
+        assert r.page.data.after is .Some(after) && after.page == 2 && after.digest == pvl_digest(r.large[2])
+        // A jump away from a picture on its way drops it.
+        r.large = [pvl_png(4), pvl_png(5), pvl_png(6)]
+        assert pvl_midway(mut r, 1)?
+        r.at = 0
+        r.large = []
+        pvt_serve(mut r, 6)?
+        r.at = 2
+        pvt_serve(mut r, 8)?
+        assert r.link.join.is_none() && r.page.data.now is .Some(end) && end.page == 2 && end.digest.is_empty()
+    }
+}
+
+test "presenter page: parts of two versions and unsound pictures are never shown" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Operator)?
+        r.large = [pvl_png(1)]
+        assert pvl_midway(mut r, 0)?
+        // The same length, other pixels.
+        r.large = [pvl_png(9)]
+        let seen: Vec<str> = []
+        for _ in 0..40u64 {
+            pvt_serve(mut r, 1)?
+            let one = presenter_shot_large(r.page.data.now)
+            if !one.is_empty() && !seen.contains(one) { seen.push(one) }
+        }
+        assert seen == [pvl_digest(pvl_png(9))].to_vec()
+    }
+    let png = pvl_png(1)
+    let good = freemix.protocol.PagedPicture { width: 320, height: 180, digest: pvl_digest(png), png: png.clone() }
+    assert presenter_large_shot(0, good).digest == good.digest && !presenter_large_shot(0, good).bitmap.is_empty()
+    let forged = good.clone()
+    forged.png[png.len() - 40] = forged.png[png.len() - 40] ^ 1
+    assert presenter_large_shot(0, forged).bitmap.is_empty()
+    // The digest is right and the picture is broken, or of another size.
+    forged.digest = pvl_digest(forged.png)
+    assert presenter_large_shot(0, forged).bitmap.is_empty()
+    assert presenter_large_shot(0, freemix.protocol.PagedPicture { height: 179, ..good.clone() }).bitmap.is_empty()
+}
+
+test "presenter page: parts leave half of a session's questions for turns" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Operator)?
+        r.large = [pvl_png(1), pvl_png(2)]
+        pvt_serve(mut r, 6)?
+        r.link.now = .None
+        r.link.now_at = .None
+        let before = r.asked.len()
+        let from = r.now
+        while r.now < from + 500 {
+            pvt_pass(mut r, 4)?
+            for message in td_sent()? {
+                let .PagedPageRequest(q) = message else { continue }
+                r.asked.push(q.clone())
+                if q.picture is .Some(part) { td_inject(.PagedPage(freemix.protocol.PagedPageMessage { request_id: q.request_id.clone(), input: q.input, page: q.page, content: pvt_part(r.large[q.page.to_u64()], part) }))? }
+            }
+        }
+        let parts = r.asked[before..].to_vec().filter { q => q.picture.is_some() }
+        assert parts.len() >= 5 && parts.len() <= 26
+    }
+}

@@ -126,6 +126,24 @@ priv fn join_playlist(mut at: PlaylistCursor, p: freemix.model.Playlist, start: 
     .Ok(())
 }
 
+/// A movie joined within a second of its end can be over before its reader has
+/// opened, and then ends late. The next item takes that on, as joined itself.
+/// A movie that ran longer ends by its own pictures, some frames late as any.
+priv fn keep_to_time(show: ShowState, mut at: PlaylistCursor, operation: PlaylistOperation, frame: u64) {
+    let (.Some(j), .MediaEnded { .. }) = (show.playlist.joined, operation) else { return }
+    let .Playing { entry, take, started_frame, .. } = show.playlist.state else { return }
+    let (.Playing { take: next, .. }, .Some(cue)) = (at.state, at.cue) else { return }
+    if j.take != take || next == take { return }
+    let .Some(i) = show.playlist.index_of(entry) else { return }
+    let .Some(length) = movie_show_frames(show, show.playlist.entries[i].input) else { return }
+    let second = show.frame_rate.fps_nominal()
+    let left = length.saturating_sub(j.frames)
+    let over = frame.saturating_sub(started_frame.saturating_add(left))
+    let row = show.playlist.entries[cue]
+    if !row.follow_media { over = std.num.min(over, row.duration_frames - 1) }
+    if left < second && over * 8 >= second { at.joined = .Some(freemix.model.PlaylistJoin { take: next, frames: over }) }
+}
+
 priv fn on_air(p: freemix.model.Playlist) -> bool { p.state is .Playing { .. } | .Paused { .. } }
 
 priv fn timed_start_due(show: ShowState, frame: u64) -> Option<PlaylistOperation> {

@@ -14,6 +14,9 @@ pub const MAX_PACED_INPUTS: u64 = 1_024
 pub struct InputLook {
     pub input: u64
     pub without: u64
+    /// Pictures that wait to be shown, and the memory held for them.
+    pub waiting: u64 = 0
+    pub bytes: u64 = 0
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -23,6 +26,8 @@ pub struct InputPace {
     pub without: u64
     /// Their share of all ticks in the last ten seconds.
     pub share_permille: Gauge
+    pub waiting: u64 = 0
+    pub bytes: u64 = 0
 }
 
 @derive(Copy)
@@ -36,6 +41,8 @@ priv struct InputTrail {
     input: u64
     last: u64
     without: u64
+    waiting: u64
+    bytes: u64
     marks: Vec<PaceMark> = []
 }
 
@@ -53,7 +60,7 @@ pub fn InputMeter.look(mut m: InputMeter, now_ms: u64, ran: u64, looks: [InputLo
     for look in looks {
         if kept.len() >= MAX_PACED_INPUTS { break }
         if kept.any({ t => t.input == look.input }) { continue }
-        let trail = InputTrail { input: look.input, last: look.without, without: look.without }
+        let trail = InputTrail { input: look.input, last: look.without, without: look.without, waiting: look.waiting, bytes: look.bytes }
         for old in m.trails {
             if old.input != look.input { continue }
             // One that went back was opened again and counts from nothing.
@@ -73,7 +80,7 @@ pub fn InputMeter.paces(m: InputMeter) -> Vec<InputPace> {
         let first = t.marks[0]
         let last = t.marks[t.marks.len() - 1]
         let ticks = last.ticks - first.ticks
-        InputPace { input: t.input, without: t.without,
+        InputPace { input: t.input, without: t.without, waiting: t.waiting, bytes: t.bytes,
             share_permille: if ticks == 0 { .Unavailable(.FirstSample) } else { .Value(share_permille(last.without - first.without, ticks).to_u64()) } }
     }
 }

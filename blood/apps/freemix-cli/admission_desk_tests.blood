@@ -55,6 +55,6 @@ test "admission: an agent reads sources without addresses, uses them, and has no
     let page = freemix.protocol.AdmissionMessage { server: server.clone(), request_id: "x", version: "v", file: "saved", total: 1, rows: [
         freemix.protocol.AdmissionRow { id: 3, name: "Truck", kind: "network", state: "ready", inputs: [9], source: .Some(.Omt { address: "10.9.8.7:6400" }) }] }
     let .Some(reply) = agent_sources_reply("x", server, .Admission(page))? else { assert false; return }
-    let text = reply.data.encode()
+    let text = agt_shown("sources.list", reply.data)
     assert text.contains("Truck") && text.contains("\"9\"") && !text.contains("10.9.8.7")
 }

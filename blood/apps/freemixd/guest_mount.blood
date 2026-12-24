@@ -28,6 +28,45 @@ priv struct GuestMount {
     authority: u64
     /// This tick got as far as the returns.
     rendered: bool = false
+    /// How often each browser operator wrote to guests just now.
+    said: Vec<GuestSayPace> = []
+}
+
+priv struct GuestSayPace { principal: u64, pace: freemix.guest.GuestRateLimiter }
+
+/// As often as a guest's own page may: five messages in ten seconds. Counted
+/// for the operator and not the session, so signing in again gives no more.
+priv fn guest_say_allowed(mut live: MediaState, principal: u64, now_ms: u64) -> bool {
+    let .Some(g) = live.guests.take() else { return false }
+    g.said.retain { row => row.pace.active_count(now_ms) > 0 }
+    let at = g.said.len()
+    for i in 0..g.said.len() { if g.said[i].principal == principal { at = i } }
+    let allowed = false
+    if at == g.said.len() {
+        if (try freemix.guest.GuestRateLimiter.new(10_000, 5)) is .Ok(pace) { g.said.push(GuestSayPace { principal, pace }) }
+    }
+    if at < g.said.len() { allowed = g.said[at].pace.try_acquire(now_ms) }
+    live.guests = .Some(move g)
+    allowed
+}
+
+/// Says of each guest which intercom channels hold the input with their voice.
+priv fn guest_channels(live: MediaState, show: freemix.engine.ShowState, message: freemix.protocol.GuestLobbyMessage) -> freemix.protocol.GuestLobbyMessage {
+    let .Some(g) = live.guests else { return message.clone() }
+    let .Status { status } = message.reply else { return message.clone() }
+    let out = status.clone()
+    for i in 0..out.people.len() {
+        for bound in g.desk.bindings {
+            if bound.guest.guest != out.people[i].guest { continue }
+            for channel in show.intercom {
+                for member in channel.members {
+                    if member.input.value != bound.input.input.value { continue }
+                    out.people[i].channels.push(freemix.protocol.GuestChannel { number: channel.number, name: channel.name.clone(), muted: member.muted, page: channel.page })
+                }
+            }
+        }
+    }
+    freemix.protocol.GuestLobbyMessage { request_id: message.request_id.clone(), reply: .Status { status: move out } }
 }
 
 /// A provider's picture would be fought over, and a tone would be mixed out.
@@ -144,14 +183,19 @@ priv fn hear_guests(mut live: MediaState, show: freemix.engine.ShowState, projec
 priv fn guest_render(mut live: MediaState, mut mixer: freemix.live_audio.LiveAudio, show: freemix.engine.ShowState,
     project: freemix.model.Project, sources: [freemix.live_audio.SourceBlock]) -> freemix.live_audio.RenderReport
     fails { freemix.live_audio.RenderError } {
+    let nodes = relay_plans(live.relay, show)
     let .Some(g) = live.guests.take() else {
-        let report = render_booth(mut live, mut mixer, show, project, sources)?
+        let report = render_booth(mut live, mut mixer, show, project, sources, nodes)?
         feed_intercom(mut live.intercom.feeds, show, live.intercom.lines, report)
+        keep_relay_returns(mut live.relay, live.intercom.lines)
         return report
     }
-    let result = try render_talkback(mut mixer, project, show, sources, live.stingers.tracks, mut live.listeners, mut g.talk)
+    let result = try render_talkback(mut mixer, project, show, sources, live.stingers.tracks, mut live.listeners, mut g.talk, nodes)
     g.rendered = result.is_ok()
-    if result is .Ok(report) { feed_intercom(mut live.intercom.feeds, show, g.talk.lines, report) }
+    if result is .Ok(report) {
+        feed_intercom(mut live.intercom.feeds, show, g.talk.lines, report)
+        keep_relay_returns(mut live.relay, g.talk.lines)
+    }
     live.guests = .Some(move g)
     result?
 }

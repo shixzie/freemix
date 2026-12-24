@@ -44,19 +44,19 @@ test "browser control: a console sees the page it drives, and nobody else does" 
                 provide { PageViewRoutes } { provide { http.Exchange.FromApp } {
                     let server = http.TestServer.new()?
                     let path = "/api/monitor/page?input=${id}"
-                    let good = server.call(http.TestReq.get(path).bearer("dev-token"))
+                    let good = server.call(http.TestReq.get(path).bearer("test-operator-token"))
                     assert good.status == 200 && good.header("Content-Type") == .Some("image/qoi") && good.header("Cache-Control") == .Some("private, no-store")
                     // The page a click must name.
                     assert good.header("X-FreeMix-Page") == .Some("1")
                     let picture = image.decode(good.body, image.Caps {})?
                     assert picture.w == 32 && picture.h == 18 && picture.pixels[0..4].to_vec() == [9u8, 8, 7, 255].to_vec()
                     assert server.get(path).status == 401 && server.call(http.TestReq.get(path).bearer("bad")).status == 401
-                    assert server.call(http.TestReq.get(path).bearer("dev-viewer-token")).status == 403
+                    assert server.call(http.TestReq.get(path).bearer("test-viewer-token")).status == 403
                     // A web page of this machine's user cannot read it either.
-                    for name in ["Origin", "Cookie", "Sec-Fetch-Site"] { assert server.call(http.TestReq.get(path).bearer("dev-token").header(name, "x")).status == 403 }
-                    assert server.call(http.TestReq.get("/api/monitor/page?input=x").bearer("dev-token")).status == 400
+                    for name in ["Origin", "Cookie", "Sec-Fetch-Site"] { assert server.call(http.TestReq.get(path).bearer("test-operator-token").header(name, "x")).status == 403 }
+                    assert server.call(http.TestReq.get("/api/monitor/page?input=x").bearer("test-operator-token")).status == 400
                     // An input that is no page has no picture here.
-                    assert server.call(http.TestReq.get("/api/monitor/page?input=${p.inputs[0].id.value}").bearer("dev-token")).status == 202
+                    assert server.call(http.TestReq.get("/api/monitor/page?input=${p.inputs[0].id.value}").bearer("test-operator-token")).status == 202
                     assert server.get("/hello").status == 200
                 } }
             }

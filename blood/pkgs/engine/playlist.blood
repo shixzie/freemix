@@ -286,6 +286,7 @@ priv fn apply_playlist_control(mut show: ShowState, operation: PlaylistOperation
     -> Result<(), freemix.command.Rejection> {
     let at = step_playlist(show.playlist, operation, frame,
         if operation is .TimedStart { late_frames, .. } && late_frames > 0 { .Some(timed_lengths(show)) } else { .None })?
+    keep_to_time(show, mut at, operation, frame)
     let movie = playlist_movie(show, at)?
     if at.cue is .Some(i) {
         let row = show.playlist.entries[i]
@@ -315,6 +316,9 @@ priv fn apply_playlist_control(mut show: ShowState, operation: PlaylistOperation
     mark_timed_start(mut show, operation)
     show.playlist.state = at.state
     let current = match at.state { .Playing { take, .. } | .Paused { take, .. } => take, _ => 0u64 }
+    if show.playlist.joined is .Some(j) && j.take != current && operation is .Advance | .MediaEnded { .. } {
+        show.after_late_take = .Some(current)
+    } else if show.after_late_take != .Some(current) { show.after_late_take = .None }
     show.playlist.joined = if at.joined is .Some(j) && j.take == current { at.joined } else { .None }
     show.playlist.next_take = at.next_take
     show.playlist.observed_frame = frame

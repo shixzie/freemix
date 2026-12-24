@@ -1,0 +1,40 @@
+namespace freemix.telestrator_web
+
+// What every control of the drawing page does (RC-018).
+
+priv fn page_row(mut out: Vec<freemix.catalog.PageGuide>, key: str, en: str, es: str) {
+    out.push(freemix.catalog.PageGuide { key: key.clone(), en: en.clone(), es: es.clone() })
+}
+
+/// Keys are those of `freemix.catalog.page_guided`.
+pub fn ink_guides() -> Vec<freemix.catalog.PageGuide> {
+    let o = freemix.catalog.page_guides()
+    page_row(mut o, "page./operator", "Opens the operator’s page. Your marks stay.", "Abre la página del operador. Tus marcas se quedan.")
+    page_row(mut o, "tool.pen", "Draws a free line where you drag.", "Traza una línea libre por donde arrastras.")
+    page_row(mut o, "tool.highlighter", "Draws a wide line that lets the picture through.", "Traza una línea ancha que deja ver la imagen.")
+    page_row(mut o, "tool.line", "Draws a straight line from where you press to where you let go.", "Traza una recta desde donde pulsas hasta donde sueltas.")
+    page_row(mut o, "tool.arrow", "Draws an arrow. Its head is where you let go.", "Dibuja una flecha. La punta queda donde sueltas.")
+    page_row(mut o, "tool.rectangle", "Draws a box between two corners.", "Dibuja un recuadro entre dos esquinas.")
+    page_row(mut o, "tool.ellipse", "Draws a circle or oval inside the box that you drag.", "Dibuja un círculo u óvalo dentro del recuadro que arrastras.")
+    page_row(mut o, "tool.text", "Places the words from the field beside it where you tap.", "Coloca el texto del campo de al lado donde tocas.")
+    page_row(mut o, "tool.eraser", "Rubs out parts of your own marks.", "Borra partes de tus propias marcas.")
+    page_row(mut o, "tool.rub", "Removes the whole mark that you tap, if it is yours.", "Quita entera la marca que tocas, si es tuya.")
+    page_row(mut o, "tool.pointer", "Shows a dot under your finger that leaves no mark.", "Muestra un punto bajo tu dedo que no deja marca.")
+    page_row(mut o, "tool.image", "Places the image chosen below where you tap.", "Coloca la imagen elegida abajo donde tocas.")
+    page_row(mut o, "field.words", "The words that the next tap places, up to 100 letters.", "El texto que coloca el próximo toque, hasta 100 letras.")
+    page_row(mut o, "draw.ink", "Draws the next marks in this color.", "Dibuja las próximas marcas en este color.")
+    page_row(mut o, "draw.width", "Sets how thick the next marks are.", "Define el grosor de las próximas marcas.")
+    page_row(mut o, "id.brief", "While it is on, new marks go away by themselves after 5 seconds.", "Mientras está activo, las marcas nuevas desaparecen solas a los 5 segundos.")
+    page_row(mut o, "id.undo", "Takes back your last mark. The marks of others stay.", "Deshace tu última marca. Las de los demás se quedan.")
+    page_row(mut o, "id.redo", "Brings back the mark that you last undid.", "Recupera la última marca que deshiciste.")
+    page_row(mut o, "id.clear", "Removes all your own marks at once.", "Quita de una vez todas tus marcas.")
+    page_row(mut o, "see.none", "Shows no picture under the marks. This saves data.", "No muestra ninguna imagen bajo las marcas. Así se gastan menos datos.")
+    page_row(mut o, "see.program", "Shows Program under the marks, on this device only.", "Muestra Programa bajo las marcas, solo en este dispositivo.")
+    page_row(mut o, "see.preview", "Shows the preview under the marks, on this device only.", "Muestra la vista previa bajo las marcas, solo en este dispositivo.")
+    page_row(mut o, "see.input", "Shows one input under the marks, on this device only.", "Muestra una entrada bajo las marcas, solo en este dispositivo.")
+    page_row(mut o, "id.show", "Shows everyone’s marks in the show.", "Muestra en la producción las marcas de todos.")
+    page_row(mut o, "id.hide", "Hides everyone’s marks from the show. They are kept.", "Oculta de la producción las marcas de todos. No se borran.")
+    page_row(mut o, "id.clear_all", "Removes the marks of everyone at once.", "Quita de una vez las marcas de todos.")
+    page_row(mut o, "session.pair", "Opens the page where this device signs in.", "Abre la página donde este dispositivo inicia sesión.")
+    o
+}

@@ -3,11 +3,14 @@ namespace freemix_desktop
 // Desktop pictures are opaque and full of pixels, so they are scaled in whole
 // numbers, first along the rows and then down the columns. Placement and
 // borders are those of `freemix.video.fit_rgba8`, which also handles alpha
-// but is far too slow for video.
+// but is far too slow for video. The same size, and half of it, take sixteen
+// bytes at once.
 //
 // A pixel travels as one number, `r | g << 21 | b << 42`: a weight of 12 bits
 // then multiplies all three colours at once, and their sums cannot meet.
 
+/// Four threads at most: the daemon needs the others for the show.
+priv const SCALE_BANDS: u64 = 4
 priv const WEIGHT: u64 = 4096
 priv const HALVES: u64 = 2048 + 2048 * 0x20_0000 + 2048 * 0x400_0000_0000
 priv const COLOURS: u64 = 255 + 255 * 0x20_0000 + 255 * 0x400_0000_0000
@@ -47,60 +50,194 @@ priv fn scale_axis(source: u64, target: u64) -> Axis {
     a
 }
 
-/// Opaque RGBA of `out_width` x `out_height` from a part of a picture whose red, green and blue
-/// are at `order`. The caller has checked that the part lies inside of `bytes`.
-priv fn scale_opaque(bytes: [u8], stride: u64, order: (u64, u64, u64), x: u64, y: u64, width: u64, height: u64,
-    out_width: u64, out_height: u64) -> Option<Vec<u8>> {
+/// One fitted picture: which part of the source goes where in the target.
+priv struct ScalePlan {
+    stride: u64
+    order: (u64, u64, u64)
+    /// The part of the source.
+    x: u64
+    y: u64
+    width: u64
+    height: u64
+    out_width: u64
+    out_height: u64
+    /// Where it goes. Everything around it is transparent.
+    left: u64
+    top: u64
+    wide: u64
+    high: u64
+    across: Axis
+    down: Axis
+}
+
+/// None when the part does not fit. The caller has checked that it lies inside of its bytes.
+priv fn scale_plan(stride: u64, order: (u64, u64, u64), x: u64, y: u64, width: u64, height: u64,
+    out_width: u64, out_height: u64) -> Option<ScalePlan> {
     let view = freemix.video.output_scaling_viewport(.Fit, width, height, out_width, out_height)?
     if view.x < 0 || view.y < 0 || view.x.to_u64() + view.width > out_width || view.y.to_u64() + view.height > out_height { return .None }
-    let across = scale_axis(width, view.width)
-    let down = scale_axis(height, view.height)
+    .Some(ScalePlan { stride, order, x, y, width, height, out_width, out_height, left: view.x.to_u64(), top: view.y.to_u64(),
+        wide: view.width, high: view.height, across: scale_axis(width, view.width), down: scale_axis(height, view.height) })
+}
+
+/// Fills `out`, which holds the whole target, in bands on the task pool. Every byte of it is written.
+priv fn scale_opaque(p: ScalePlan, bytes: [u8], mut out: [u8]) needs { std.tasks.Tasks } {
+    let rows = (p.out_height + SCALE_BANDS - 1) / SCALE_BANDS
+    std.tasks.par_for_chunks_mut<u8>(mut out, rows * p.out_width * 4) { n, mut band => scale_band(p, bytes, mut band, n * rows) }
+}
+
+/// The rows of the target from `first` on, as many as `band` holds.
+priv fn scale_band(p: ScalePlan, bytes: [u8], mut band: [u8], first: u64) {
+    let line = p.out_width * 4
+    let count = band.len() / line
+    let from = std.num.max<u64>(first, p.top)
+    let to = std.num.min<u64>(first + count, p.top + p.high)
+    for row in first..first + count {
+        let at = (row - first) * line
+        if row < from || row >= to { clear_bytes(mut band[at..at + line]); continue }
+        clear_bytes(mut band[at..at + p.left * 4])
+        clear_bytes(mut band[at + (p.left + p.wide) * 4..at + line])
+    }
+    if from >= to { return }
+    if p.width == p.wide && p.height == p.high {
+        for row in from..to {
+            let source = (p.y + row - p.top) * p.stride + p.x * 4
+            let at = (row - first) * line + p.left * 4
+            opaque_row(bytes[source..source + p.wide * 4], p.order, mut band[at..at + p.wide * 4])
+        }
+    } else if p.width == 2 * p.wide && p.height == 2 * p.high {
+        for row in from..to {
+            let source = (p.y + (row - p.top) * 2) * p.stride + p.x * 4
+            let at = (row - first) * line + p.left * 4
+            half_row(bytes[source..source + p.wide * 8], bytes[source + p.stride..source + p.stride + p.wide * 8], p.order, mut band[at..at + p.wide * 4])
+        }
+    } else { blend_rows(p, bytes, mut band, first, from, to) }
+}
+
+priv fn clear_bytes(mut out: [u8]) {
+    let none = std.simd.u8x16.splat(0)
+    let at = 0u64
+    while at + 16 <= out.len() { std.simd.u8x16.store(none, mut out, at); at += 16 }
+    while at < out.len() { out[at] = 0; at += 1 }
+}
+
+/// Four pixels in another order of colours. A place of 255 gives zero.
+priv fn colour_places(order: (u64, u64, u64), step: u64, from: u64, count: u64) -> simd<u8, 16> {
     let (r, g, b) = order
-    let out: Vec<u8> = Vec.zeroed_u8(out_width * out_height * 4)
+    let places: [u8; 16] = [255u8; 16]
+    for i in 0..count {
+        places[(from + i) * 4] = (i * step + r).to_u8()
+        places[(from + i) * 4 + 1] = (i * step + g).to_u8()
+        places[(from + i) * 4 + 2] = (i * step + b).to_u8()
+    }
+    std.simd.u8x16.from_array(places)
+}
+
+priv fn opaque_mask() -> simd<u8, 16> { std.simd.u8x16.from_array([0u8, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]) }
+
+/// The same pixels as opaque RGBA.
+priv fn opaque_row(from: [u8], order: (u64, u64, u64), mut out: [u8]) {
+    let (r, g, b) = order
+    let places = colour_places(order, 4, 0, 4)
+    let solid = opaque_mask()
+    let at = 0u64
+    while at + 16 <= out.len() {
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(from, at), places) | solid, mut out, at)
+        at += 16
+    }
+    while at < out.len() {
+        out[at] = from[at + r]
+        out[at + 1] = from[at + g]
+        out[at + 2] = from[at + b]
+        out[at + 3] = 255
+        at += 4
+    }
+}
+
+/// `(a + b + 1) / 2` of each byte.
+@inline(always)
+priv fn middle(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.wrapping_sub(a | b, ((a ^ b) >> std.simd.u8x16.splat(1)) & std.simd.u8x16.splat(127))
+}
+
+/// Every pixel is the average of two by two, rounded once along the rows and once down the column
+/// like `blend_rows` does it.
+priv fn half_row(upper: [u8], lower: [u8], order: (u64, u64, u64), mut out: [u8]) {
+    let (r, g, b) = order
+    let beside = std.simd.u8x16.from_array([4u8, 5, 6, 7, 255, 255, 255, 255, 12, 13, 14, 15, 255, 255, 255, 255])
+    let front = colour_places(order, 8, 0, 2)
+    let back = colour_places(order, 8, 2, 2)
+    let solid = opaque_mask()
+    let at = 0u64
+    while at + 16 <= out.len() {
+        let a = std.simd.u8x16.load(upper, at * 2)
+        let b = std.simd.u8x16.load(upper, at * 2 + 16)
+        let c = std.simd.u8x16.load(lower, at * 2)
+        let d = std.simd.u8x16.load(lower, at * 2 + 16)
+        let left = middle(middle(a, std.simd.u8x16.swizzle(a, beside)), middle(c, std.simd.u8x16.swizzle(c, beside)))
+        let right = middle(middle(b, std.simd.u8x16.swizzle(b, beside)), middle(d, std.simd.u8x16.swizzle(d, beside)))
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(left, front) | std.simd.u8x16.swizzle(right, back) | solid, mut out, at)
+        at += 16
+    }
+    while at < out.len() {
+        let to = at
+        for c in [r, g, b] {
+            let above = (upper[at * 2 + c].to_u64() + upper[at * 2 + 4 + c].to_u64() + 1) / 2
+            let below = (lower[at * 2 + c].to_u64() + lower[at * 2 + 4 + c].to_u64() + 1) / 2
+            out[to] = ((above + below + 1) / 2).to_u8()
+            to += 1
+        }
+        out[to] = 255
+        at += 4
+    }
+}
+
+/// Any other size.
+priv fn blend_rows(p: ScalePlan, bytes: [u8], mut band: [u8], first: u64, begin: u64, end: u64) {
+    let (r, g, b) = p.order
     let rows: Vec<Vec<u64>> = []
     let held: Vec<u64> = []
-    for _ in 0..down.taps {
-        rows.push(Vec.filled(view.width, 0u64))
-        held.push(height)
+    for _ in 0..p.down.taps {
+        rows.push(Vec.filled(p.wide, 0u64))
+        held.push(p.height)
     }
-    let line: Vec<u64> = Vec.filled(width + across.taps, 0u64)
-    let sums: Vec<u64> = Vec.filled(view.width, 0u64)
-    for oy in 0..view.height {
-        for i in 0..view.width { sums[i] = HALVES }
-        for k in 0..down.taps {
-            let weight = down.weights[oy * down.taps + k]
+    let line: Vec<u64> = Vec.filled(p.width + p.across.taps, 0u64)
+    let sums: Vec<u64> = Vec.filled(p.wide, 0u64)
+    for row in begin..end {
+        let oy = row - p.top
+        for i in 0..p.wide { sums[i] = HALVES }
+        for k in 0..p.down.taps {
+            let weight = p.down.weights[oy * p.down.taps + k]
             if weight == 0 { continue }
-            let row = down.starts[oy] + k
-            let slot = row % down.taps
-            if held[slot] != row {
-                held[slot] = row
-                let from = (y + row) * stride + x * 4
-                for i in 0..width {
+            let source = p.down.starts[oy] + k
+            let slot = source % p.down.taps
+            if held[slot] != source {
+                held[slot] = source
+                let from = (p.y + source) * p.stride + p.x * 4
+                for i in 0..p.width {
                     line[i] = bytes[from + r].to_u64() + bytes[from + g].to_u64() * 0x20_0000 + bytes[from + b].to_u64() * 0x400_0000_0000
                     from += 4
                 }
                 let at = 0u64
-                for i in 0..view.width {
-                    let start = across.starts[i]
+                for i in 0..p.wide {
+                    let start = p.across.starts[i]
                     let sum = HALVES
-                    for t in 0..across.taps {
-                        sum += line[start + t] * across.weights[at]
+                    for t in 0..p.across.taps {
+                        sum += line[start + t] * p.across.weights[at]
                         at += 1
                     }
                     rows[slot][i] = (sum >> 12) & COLOURS
                 }
             }
-            for i in 0..view.width { sums[i] += rows[slot][i] * weight }
+            for i in 0..p.wide { sums[i] += rows[slot][i] * weight }
         }
-        let to = ((view.y.to_u64() + oy) * out_width + view.x.to_u64()) * 4
-        for i in 0..view.width {
+        let to = ((row - first) * p.out_width + p.left) * 4
+        for i in 0..p.wide {
             let v = sums[i] >> 12
-            out[to] = (v & 255).to_u8()
-            out[to + 1] = ((v >> 21) & 255).to_u8()
-            out[to + 2] = ((v >> 42) & 255).to_u8()
-            out[to + 3] = 255
+            band[to] = (v & 255).to_u8()
+            band[to + 1] = ((v >> 21) & 255).to_u8()
+            band[to + 2] = ((v >> 42) & 255).to_u8()
+            band[to + 3] = 255
             to += 4
         }
     }
-    .Some(out)
 }

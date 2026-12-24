@@ -8,6 +8,8 @@ priv const SOCIAL_PAGE: str = "/social"
 priv const SOCIAL_FORM: str = "/social/action"
 priv const SOCIAL_PICTURE: str = "/social/picture"
 priv const SOCIAL_API: str = "/v1/social/desk"
+/// Zoom's webhook for the source named after it.
+priv const SOCIAL_ZOOM: str = "/v1/social/zoom/"
 priv const SOCIAL_API_ACT: str = "/v1/social/action"
 /// The gateway's name for it; see `freemix.gateway`'s session.blood.
 priv const SOCIAL_COOKIE: str = "__Host-freemix-device"
@@ -84,11 +86,11 @@ priv fn social_name(text: str) -> str { "<bdi>${social_esc(text)}</bdi>" }
 
 priv fn social_shell(body: str, live: bool) -> str {
     let refresh = if live { "<meta http-equiv='refresh' content='5;url=/social?lang=${social_tr("en", "es")}&amp;live=1'>" } else { "" }
-    "<!doctype html><html lang='${social_tr("en", "es")}' dir='${social_tr("ltr", "ltr")}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>${refresh}<title>${social_tr("Social", "Redes sociales")} - FreeMix</title><style>body{font:16px/1.45 system-ui,sans-serif;margin:0 auto;max-width:52rem;padding:1rem;color-scheme:light dark}article{border-top:1px solid #8886;padding:.75rem 0}p{margin:.25rem 0;overflow-wrap:anywhere}form{display:inline}button{font:inherit;min-height:2.75rem;margin:.25rem .25rem 0 0;padding:0 .9rem}small{opacity:.75}</style></head><body>${body}</body></html>"
+    "<!doctype html><html lang='${social_tr("en", "es")}' dir='${social_tr("ltr", "ltr")}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>${refresh}<title>${social_tr("Social", "Redes sociales")} - FreeMix</title><style>body{font:16px/1.45 system-ui,sans-serif;margin:0 auto;max-width:52rem;padding:1rem;color-scheme:light dark}article{border-top:1px solid #8886;padding:.75rem 0}p{margin:.25rem 0;overflow-wrap:anywhere}form{display:inline}button{font:inherit;min-height:2.75rem;margin:.25rem .25rem 0 0;padding:0 .9rem}small{opacity:.75}:focus-visible{outline:3px solid #0a84c6;outline-offset:2px}${freemix.catalog.page_guide_style()}</style></head><body>${freemix.catalog.page_guided(body, social_guides())}</body></html>"
 }
 
 priv fn social_problem(status: u16, text: str) -> http.Response {
-    let body = "<h1>${social_tr("Social", "Redes sociales")}</h1><p role='alert'>${text}</p><p><a href='/social?lang=${social_tr("en", "es")}'>${social_tr("Back to messages", "Volver a los mensajes")}</a> <a href='/operator?lang=${social_tr("en", "es")}'>${social_tr("Sign in", "Iniciar sesión")}</a></p>"
+    let body = "<h1>${social_tr("Social", "Redes sociales")}</h1><p role='alert'>${text}</p><p><a data-guide='social.back' href='/social?lang=${social_tr("en", "es")}'>${social_tr("Back to messages", "Volver a los mensajes")}</a> <a data-guide='social.sign' href='/operator?lang=${social_tr("en", "es")}'>${social_tr("Sign in", "Iniciar sesión")}</a></p>"
     social_guard(http.Response.text(status, social_shell(body, false)).with_content_type("text/html; charset=utf-8"))
 }
 
@@ -97,12 +99,12 @@ priv fn social_button(op: str, label: str, csrf: str, row: Option<SocialRow>) ->
     if row is .Some(r) {
         target = "<input type='hidden' name='platform' value='${social_esc(r.platform)}'><input type='hidden' name='source' value='${social_esc(r.source)}'><input type='hidden' name='message' value='${social_esc(r.message)}'>"
     }
-    "<form method='post' action='/social/action?lang=${social_tr("en", "es")}'><input type='hidden' name='csrf' value='${csrf}'><input type='hidden' name='op' value='${op}'>${target}<button>${label}</button></form>"
+    "<form method='post' action='/social/action?lang=${social_tr("en", "es")}'><input type='hidden' name='csrf' value='${csrf}'><input type='hidden' name='op' value='${op}'>${target}<button data-guide='social.${op}'>${label}</button></form>"
 }
 
 priv fn social_blocked_item(row: SocialBlockedRow, csrf: str) -> str {
     let id = if row.name == row.author { "" } else { " <small>${social_esc(row.author)}</small>" }
-    "<article><p><strong>${social_name(row.name)}</strong>${id} <small>${social_esc(row.platform)} / ${social_esc(row.source)}</small></p><form method='post' action='/social/action?lang=${social_tr("en", "es")}'><input type='hidden' name='csrf' value='${csrf}'><input type='hidden' name='op' value='unblock'><input type='hidden' name='platform' value='${social_esc(row.platform)}'><input type='hidden' name='source' value='${social_esc(row.source)}'><input type='hidden' name='author' value='${social_esc(row.author)}'><button>${social_tr("Unblock author", "Desbloquear autor")}</button></form></article>"
+    "<article><p><strong>${social_name(row.name)}</strong>${id} <small>${social_esc(row.platform)} / ${social_esc(row.source)}</small></p><form method='post' action='/social/action?lang=${social_tr("en", "es")}'><input type='hidden' name='csrf' value='${csrf}'><input type='hidden' name='op' value='unblock'><input type='hidden' name='platform' value='${social_esc(row.platform)}'><input type='hidden' name='source' value='${social_esc(row.source)}'><input type='hidden' name='author' value='${social_esc(row.author)}'><button data-guide='social.unblock'>${social_tr("Unblock author", "Desbloquear autor")}</button></form></article>"
 }
 
 priv fn social_article(row: SocialRow, buttons: str) -> str {
@@ -115,9 +117,9 @@ priv fn social_article(row: SocialRow, buttons: str) -> str {
 }
 
 priv fn social_page(view: SocialView, csrf: str, live: bool) -> str {
-    let out: str = "<h1>${social_tr("Social", "Redes sociales")}</h1><p><a href='/social?lang=${social_tr("en", "es")}'>${social_tr("Refresh", "Actualizar")}</a> · "
-    out.push(if live { "<a href='/social?lang=${social_tr("en", "es")}'>${social_tr("Stop updating", "Dejar de actualizar")}</a>" } else { "<a href='/social?lang=${social_tr("en", "es")}&amp;live=1'>${social_tr("Update every 5 s", "Actualizar cada 5 s")}</a>" })
-    out.push(" · <a href='/operator?lang=${social_tr("en", "es")}'>${social_tr("Operator", "Operador")}</a></p>")
+    let out: str = "<h1>${social_tr("Social", "Redes sociales")}</h1><p><a data-guide='social.refresh' href='/social?lang=${social_tr("en", "es")}'>${social_tr("Refresh", "Actualizar")}</a> · "
+    out.push(if live { "<a data-guide='social.still' href='/social?lang=${social_tr("en", "es")}'>${social_tr("Stop updating", "Dejar de actualizar")}</a>" } else { "<a data-guide='social.live' href='/social?lang=${social_tr("en", "es")}&amp;live=1'>${social_tr("Update every 5 s", "Actualizar cada 5 s")}</a>" })
+    out.push(" · <a href='/operator?lang=${social_tr("en", "es")}'>${social_tr("Operator", "Operador")}</a> · ${freemix.catalog.page_help_link(if live { "/social?lang=${social_tr("en", "es")}" } else { "" })}</p>")
     if view.title == "held" {
         out.push("<p role='alert'>${social_tr("Somebody else changed the title. Messages are not being shown on it.", "Alguien más cambió el título. Los mensajes no se muestran en él.")}</p>")
         if view.produce { out.push(social_button("resume_title", social_tr("Take the title back", "Recuperar el título"), csrf, .None)) }
@@ -134,8 +136,8 @@ priv fn social_page(view: SocialView, csrf: str, live: bool) -> str {
         out.push(social_article(row, buttons))
     }
     let next = view.offset + view.pending.len()
-    if view.offset > 0 { out.push("<p><a href='/social?lang=${social_tr("en", "es")}'>${social_tr("First page", "Primera página")}</a></p>") }
-    if next < view.waiting { out.push("<p><a href='/social?lang=${social_tr("en", "es")}&amp;offset=${next}'>${social_tr("Next page", "Página siguiente")}</a></p>") }
+    if view.offset > 0 { out.push("<p><a data-guide='social.first' href='/social?lang=${social_tr("en", "es")}'>${social_tr("First page", "Primera página")}</a></p>") }
+    if next < view.waiting { out.push("<p><a data-guide='social.next' href='/social?lang=${social_tr("en", "es")}&amp;offset=${next}'>${social_tr("Next page", "Página siguiente")}</a></p>") }
     out.push("<h2>${social_tr("Approved", "Aprobados")}</h2>")
     if view.approved.is_empty() { out.push("<p>${social_tr("No messages are approved.", "No hay mensajes aprobados.")}</p>") }
     for row in view.approved {
@@ -282,6 +284,14 @@ priv fn social_api(req: http.Request, path: str) -> http.Response needs { Social
     }
 }
 
+/// Takes no login: the signature is the proof. A browser never sends one.
+priv fn social_zoom_door(req: http.Request, source: str) -> http.Response needs { SocialDesk, std.sys.Clock } {
+    if req.method() != .Post { return http.Response.wrong_method("POST") }
+    if req.header("Origin").is_some() || req.header("Cookie").is_some() || req.header("Sec-Fetch-Site").is_some() { return feed_reply(403, "forbidden") }
+    let (now_ms, wall_ms) = zoom_clock()
+    zoom_reply(SocialDesk.zoom(source, req.header("x-zm-request-timestamp") ?? "", req.header("x-zm-signature") ?? "", req.body_bytes(), now_ms, wall_ms))
+}
+
 /// Mount it directly inside `WebBoundary`, which checks Host, and inside
 /// `PublicTokens`, which refuses admin tokens on the web. `tls` comes from the
 /// listener. Without `--social` its paths fall through to a 404.
@@ -291,6 +301,7 @@ priv layer SocialRoutes(tls: bool): http.App needs { http.App, SocialDesk, freem
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         for path in [SOCIAL_PAGE, SOCIAL_API, SOCIAL_PICTURE] { b.add(.Get, path, b.len().to_u32())? }
+        b.add(.Post, "${SOCIAL_ZOOM}{source}", b.len().to_u32(), http.RoutePolicy { max_body: .Some(freemix.data.MAX_ZOOM_HOOK_BYTES) })?
         for path in [SOCIAL_FORM, SOCIAL_API_ACT] {
             b.add(.Post, path, b.len().to_u32(), http.RoutePolicy { max_body: .Some(SOCIAL_MAX_FORM_BYTES) })?
         }
@@ -300,6 +311,7 @@ priv layer SocialRoutes(tls: bool): http.App needs { http.App, SocialDesk, freem
         let path = std.bytes.to_str(req.path()) ?? ""
         if SocialDesk.enabled() {
             if path == SOCIAL_PAGE || path == SOCIAL_FORM || path == SOCIAL_PICTURE { return social_web(req, path, key, tls) }
+            if path.starts_with(SOCIAL_ZOOM) { return social_zoom_door(req, path[SOCIAL_ZOOM.len()..path.len()].clone()) }
             if path == SOCIAL_API || path == SOCIAL_API_ACT { return social_api(req, path) }
         }
         http.App.handle(mut req)

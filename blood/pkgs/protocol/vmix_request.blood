@@ -1,0 +1,29 @@
+namespace freemix.protocol
+
+// A key of a console can stand for functions of vMix. The daemon runs them as
+// it runs those of a vMix client, but as the caller of this session.
+
+pub const MAX_VMIX_REQUEST_FUNCTIONS: u64 = 8
+pub const MAX_VMIX_FUNCTION_BYTES: u64 = 1_024
+
+/// Each is a name and, after a space, its parameters as in a URL:
+/// `SetText Input=2&Value=Hello%20there`. They run in order. The answer is one
+/// `CommandResult`. A refusal names the first that failed; the others have run.
+@derive(Eq, Show, std.Json)
+pub struct VmixFunctionsRequest {
+    pub request_id: str
+    pub functions: Vec<str>
+}
+
+pub fn VmixFunctionsRequest.validate(req: VmixFunctionsRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.functions.is_empty() || req.functions.len() > MAX_VMIX_REQUEST_FUNCTIONS {
+        fail WireError.InvalidField { field: "functions", value: "" }
+    }
+    for text in req.functions {
+        if text.is_empty() || text.len() > MAX_VMIX_FUNCTION_BYTES { fail WireError.InvalidField { field: "functions", value: "" } }
+        for i in 0..text.len() {
+            if text.byte(i) < 32 || text.byte(i) > 126 { fail WireError.InvalidField { field: "functions", value: "" } }
+        }
+    }
+}

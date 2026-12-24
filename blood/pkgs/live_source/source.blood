@@ -36,6 +36,12 @@ priv struct Source {
     stage: Stage = .Waiting { until: 0 }
     parked: bool = false
     child: Option<u64> = .None
+    /// A sound device is read by freemix-desktop, until that proves impossible here.
+    direct: bool = true
+    straight: bool = false
+    heard: u64 = 0
+    device_latency: Option<u64> = .None
+    device_priority: Option<SoundPriority> = .None
     /// What the child has yet to read on standard input. None once that is closed.
     script: Option<Vec<u8>> = .None
     generation: u64 = 1
@@ -101,20 +107,37 @@ priv fn frame_bytes(spec: SourceSpec) -> u64 {
     if spec.video is .Some(c) { c.width * c.height * 4 } else { 0 }
 }
 
-/// How many deep pictures wait where `spec` asks for `buffer_frames` of RGBA8: the same bytes.
-priv fn deep_places(spec: SourceSpec) -> u64 { std.num.max<u64>(2, spec.buffer_frames / 2) }
+/// What the waiting pictures of one source may take: eight of 1080p, two of 2160p.
+priv const PICTURE_BUDGET: u64 = 67_108_864
+/// A quiet machine still brings pictures up to 126 ms apart, measured on an RTSP camera, so this much
+/// waits whatever its size.
+priv const LEAST_WAIT_MS: u64 = 130
+
+/// How many pictures may wait: what the spec asks for while that fits the budget, and never fewer than
+/// `LEAST_WAIT_MS` needs.
+priv fn picture_places(spec: SourceSpec) -> u64 {
+    let .Some(c) = spec.video else { return spec.buffer_frames }
+    let least = (LEAST_WAIT_MS * c.rate.num + 1000 * c.rate.den - 1) / (1000 * c.rate.den)
+    // A 10-bit picture from the network takes twice as much.
+    let size = if c.deep && spec.input is .Url(_) { frame_bytes(spec) * 2 } else { frame_bytes(spec) }
+    let fit = PICTURE_BUDGET / std.num.max<u64>(size, 1)
+    std.num.min<u64>(spec.buffer_frames, std.num.max<u64>(std.num.max<u64>(least, 2), fit))
+}
+
+/// How many deep pictures of a clip wait: the same bytes as of RGBA8.
+priv fn deep_places(spec: SourceSpec) -> u64 { std.num.max<u64>(2, picture_places(spec) / 2) }
 
 /// Bytes of one picture of the current run, and how many of them may wait.
 priv fn run_bytes(s: Source) -> u64 { if s.deep.is_some() { frame_bytes(s.spec) * 2 } else { frame_bytes(s.spec) } }
 priv fn run_places(s: Source) -> u64 {
     // What a network delivers in bursts must fit, whatever it weighs.
-    if s.deep.is_some() && !is_live(s) { deep_places(s.spec) } else { s.spec.buffer_frames + s.burst.room }
+    if s.deep.is_some() && !is_live(s) { deep_places(s.spec) } else { picture_places(s.spec) + s.burst.room }
 }
 
 /// The most picture bytes a source can hold: its queue, the picture arriving and the last one. A clip's
 /// depth is not known when it is opened.
 priv fn most_bytes(spec: SourceSpec) -> u64 {
-    let plain = frame_bytes(spec) * (spec.buffer_frames + 2)
+    let plain = frame_bytes(spec) * (picture_places(spec) + 2)
     let wanted = spec.video is .Some(c) && c.deep
     if wanted && spec.input is .Url(_) { return plain * 2 }
     let deep = wanted && spec.input is .Clips { .. }
@@ -127,6 +150,14 @@ priv fn most_bytes(spec: SourceSpec) -> u64 {
 priv fn take_buffer(mut s: Source, size: u64) -> Vec<u8> {
     while s.spare.try_pop() is .Some(old) { if old.len() == size { return move old } }
     Vec.zeroed_u8(size)
+}
+
+/// The memory a source holds for pictures now, used or not. The one on screen belongs to the show.
+priv fn picture_bytes(s: Source) -> u64 {
+    let sum = s.partial.len() + s.last.len()
+    for f in s.frames { sum += f.len() }
+    for f in s.spare { sum += f.len() }
+    sum
 }
 
 priv fn keep_buffer(mut s: Source, move old: Vec<u8>) {
@@ -225,6 +256,9 @@ priv fn retryable(e: SourceError) -> bool {
     !(e == .MissingTool || e == .MissingStream || e == .InvalidSpec || e == .Denied || e == .Untrusted)
 }
 
+/// How often a sound device that is gone is looked for.
+priv const DEVICE_BACK_MS: u64 = 1_000
+
 priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) needs { freemix.process.Processes } {
     drop_child(mut s, mut dead)
     drop_watch(mut s, mut dead)
@@ -239,6 +273,13 @@ priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) nee
         s.attempts += 1
         s.reconnects += 1
         s.stage = .Waiting { until: now + ms * NS_PER_MS }
+    } else if s.spec.input is .Device(d) && d.backend == .Pulse && retryable(e) {
+        // An unplugged sound device may be back at any time. Only the one with this name is ever opened.
+        flush(mut s)
+        s.direct = true
+        s.attempts += 1
+        s.reconnects += 1
+        s.stage = .Waiting { until: now + DEVICE_BACK_MS * NS_PER_MS }
     }
 }
 
@@ -246,7 +287,7 @@ priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) nee
 priv fn child_env() -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = ["LC_ALL=C", "AV_LOG_FORCE_NOCOLOR=1"]
     // The last ones are for freemix-desktop: the session bus, and where a permission is kept.
-    for name in ["PATH", "HOME", "XDG_RUNTIME_DIR", "XAUTHORITY", "TMPDIR", "PIPEWIRE_REMOTE", "DBUS_SESSION_BUS_ADDRESS", "XDG_STATE_HOME"] {
+    for name in ["PATH", "HOME", "XDG_RUNTIME_DIR", "XAUTHORITY", "TMPDIR", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_STATE_HOME", "WAYLAND_DISPLAY"] {
         if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") }
     }
     env
@@ -381,7 +422,19 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     }
     if s.spec.input is .Url(_) && video && s.spec.video is .Some(c) && c.deep { look.deep = .Some(url_signal(c.height)) }
     let script = url_script(s.spec, s.listed)
-    if s.spec.input is .Device(d) && d.backend == .Pulse && s.spec.audio_channels is .Discrete { .. } {
+    s.straight = false
+    s.device_latency = .None
+    s.device_priority = .None
+    s.heard = 0
+    if s.direct && !video && s.spec.input is .Device(d) && d.backend == .Pulse {
+        match (try spawn("freemix-desktop", capture_args(d, s.spec.audio_channels), false, true)) {
+            .Ok(child) => { s.child = .Some(child); s.straight = true },
+            .Err(.MissingTool) => s.direct = false,
+            .Err(e) => fail e,
+        }
+    }
+    if s.straight { }
+    else if s.spec.input is .Device(d) && d.backend == .Pulse && s.spec.audio_channels is .Discrete { .. } {
         s.child = .Some(spawn("/bin/sh", pulse_args(d, channels), false, true)?)
     } else {
         s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, span, video, audio, channels, look, s.listed)?, video, audio, script.is_some(), if video { picture_pipe(is_live(s), frame_bytes(s.spec)) } else { 0 })?)
@@ -624,7 +677,14 @@ priv fn pump_filters(mut s: Source, child: u64, now: u64) -> bool
 priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
     needs { freemix.process.Processes } fails { SourceError } {
     let status = check_child(child)?
-    s.messages = status.stderr_bytes
+    if !s.straight { s.messages = status.stderr_bytes }
+    else if status.stderr_bytes != s.heard {
+        s.heard = status.stderr_bytes
+        let tail = try { freemix.process.Processes.stderr(child)? } catch { _ => fail SourceError.Process }
+        let said = std.text.from_utf8_lossy(tail.bytes.view_of())
+        if told_latency(said) is .Some(n) { s.device_latency = .Some(n) }
+        if told_priority(said) is .Some(word) { s.device_priority = .Some(word) }
+    }
     learn_signal(mut s, child)
     let moved = if s.unread_line { false } else { read_video(mut s, child, now)? }
     if read_audio(mut s, child, now)? { moved = true }
@@ -634,6 +694,14 @@ priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
     let aligned = live || align(mut s)
     if s.video_done && s.audio_done {
         if status.phase is .Exited { exit } {
+            if s.straight && exit is .Code { code } && no_direct_sound(code) {
+                // Another sound server, or a device that only the others can fit.
+                s.direct = false
+                release_child(child)?
+                s.child = .None
+                s.stage = .Waiting { until: now }
+                return true
+            }
             if exit != (freemix.process.ProcExit.Code { code: 0 }) {
                 let error = child_error(child, exit)?
                 // A page of another kind may stand where the stream will be, so the next try starts over.

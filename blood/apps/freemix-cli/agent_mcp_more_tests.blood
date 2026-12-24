@@ -226,7 +226,9 @@ test "agent mcp: resources show exactly what this launch may search" {
                 for k in 0..page.len() {
                     let path = mcp_text(page.at(k)?, "method") ?? ""
                     let found = agent_search(s.catalogue, access, mt_json("{\"query\":\"${path}\"}"))?
-                    assert found.get("total")?.as_u64() == .Some(1) && found.get("items")?.at(0)?.encode() == page.at(k)?.encode()
+                    // The exact path adds the schema of the answer at the end.
+                    let row = page.at(k)?.encode()
+                    assert found.get("total")?.as_u64() == .Some(1) && found.get("items")?.at(0)?.encode().starts_with("${row[0..row.len() - 1]},\"outputSchema\":")
                 }
                 methods += page.len()
             }
@@ -417,7 +419,7 @@ test "agent mcp: cancelling a real program leaves the accepted change and sends 
         provide { DtNet, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Random.Fixed } {
             std.sys.Stdio.Capture.feed_text("${mw_execute("1", code)}\n")
             let line = "${mw_cancel("1")}\n${mw_read("2", "freemix://cancelled")}"
-            provide { std.sys.MemFs, VsSteps(AGT_POLL_NS), HeldAgentLinks, NativeAgentMethods(access, specs) } {
+            provide { std.sys.MemFs, std.sys.Process.Test, VsSteps(AGT_POLL_NS), HeldAgentLinks, NativeAgentMethods(access, specs) } {
                 provide { MwCancels(line) } { assert mw_serve(access, specs) == 0u8 }
             }
             let lines = mt_lines()

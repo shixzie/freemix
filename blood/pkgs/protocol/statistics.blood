@@ -117,6 +117,7 @@ pub fn default_alert_rule(rule: HealthAlertRule) -> AlertRuleConfig {
         .TimecodeLost => alert_row(rule, .Warning, 5_000, 0, 0),
         // More than a frame. A minute after the last one it resolves.
         .TimecodeJump => alert_row(rule, .Warning, 1_500, 0, 0),
+        .OmtAddressClaimed => alert_row(rule, .Warning, 1_000, 0, 0),
     }
 }
 

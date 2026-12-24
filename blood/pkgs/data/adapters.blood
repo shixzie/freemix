@@ -7,6 +7,7 @@ pub enum AdapterError {
     RowNotElement
     TooManyRowFields { field: u64, maximum: u64 }
     XPath(XPathError)
+    TooManyCells { limit: u64 }
 }
 
 pub fn AdapterError.message(e: AdapterError) -> str {
@@ -14,6 +15,7 @@ pub fn AdapterError.message(e: AdapterError) -> str {
         .RowNotElement => "XML row XPath must select elements, not attributes or text"
         .TooManyRowFields { field, maximum } => "XML row has ${field} fields; limit is ${maximum}"
         .XPath(error) => "XML row XPath: ${XPathError.message(error)}"
+        .TooManyCells { limit } => "XML rows would make more than ${limit} cells"
     }
 }
 
@@ -28,6 +30,7 @@ pub fn xml_rows(document: XmlNode, row_xpath: str) -> DataTable fails { AdapterE
     }
     let row_fields: Vec<Map<str, DataValue>> = []
     let all_keys: Map<str, bool> = Map.new()
+    let widest = if selected.is_empty() { MAX_OBJECT_CELLS } else { MAX_OBJECT_CELLS / selected.len() }
     for item in selected {
         let element = match item {
             .Element(node) => node
@@ -37,23 +40,22 @@ pub fn xml_rows(document: XmlNode, row_xpath: str) -> DataTable fails { AdapterE
         for attr in element.attributes {
             fields.insert("@${attr.name}", .String(attr.value.clone()))
         }
+        // Gathered by tag first: adding to a list inside the map copies it.
+        let places: Map<str, u64> = Map.new()
+        let names: Vec<str> = []
+        let values: Vec<Vec<DataValue>> = []
         for child in element.children {
-            let text: DataValue = .String(XmlNode.text_content(child.clone()))
-            match fields.get_cloned_str(child.name.clone()) {
-                .Some(existing) => {
-                    match existing {
-                        .List(items) => {
-                            items.push(text.clone())
-                            fields.insert(child.name.clone(), .List(items))
-                        }
-                        other => {
-                            let items: Vec<DataValue> = [other.clone(), text.clone()]
-                            fields.insert(child.name.clone(), .List(items))
-                        }
-                    }
-                }
-                .None => { fields.insert(child.name.clone(), text) }
+            let at = places.lookup_str(child.name) ?? names.len()
+            if at == names.len() {
+                if at >= MAX_XML_ROW_FIELDS { fail AdapterError.TooManyRowFields { field: at + 1, maximum: MAX_XML_ROW_FIELDS } }
+                places.insert(child.name.clone(), at)
+                names.push(child.name.clone())
+                values.push([])
             }
+            values[at].push(.String(XmlNode.text_content(child)))
+        }
+        for at in 0..names.len() {
+            fields.insert(names[at].clone(), if values[at].len() == 1 { values[at][0].clone() } else { DataValue.List(values[at].clone()) })
         }
         if fields.len() == 0u64 {
             let text = XmlNode.text_content(element.clone())
@@ -63,26 +65,12 @@ pub fn xml_rows(document: XmlNode, row_xpath: str) -> DataTable fails { AdapterE
             fail AdapterError.TooManyRowFields { field: fields.len(), maximum: MAX_XML_ROW_FIELDS }
         }
         for key in fields.keys_view() { all_keys.insert(key.clone(), true) }
+        if all_keys.len() > widest { fail AdapterError.TooManyCells { limit: MAX_OBJECT_CELLS } }
         row_fields.push(fields)
     }
     let headers: Vec<str> = []
     for key in all_keys.keys_view() { headers.push(key.clone()) }
-    let i: u64 = 1u64
-    while i < headers.len() {
-        let key = headers[i].clone()
-        let j = i
-        while j > 0u64 {
-            match std.text.cmp(headers[j - 1u64].clone(), key.clone()) {
-                .Greater => {
-                    headers[j] = headers[j - 1u64].clone()
-                    j -= 1u64
-                }
-                _ => break
-            }
-        }
-        headers[j] = key
-        i += 1u64
-    }
+    headers.sort()
     let rows: Vec<Vec<DataValue>> = []
     for fields in row_fields {
         let cells: Vec<DataValue> = []

@@ -50,6 +50,9 @@ priv fn add_wav(mut args: Vec<str>, path: str, tracks: bool) {
     add(mut args, ["-c:a", "pcm_s24le", "-rf64", "auto", "-f", "wav", "file:${path}"])
 }
 
+priv const RTMP_SMALL_KBPS: u64 = 12_000
+priv const RTMP_SEND_BYTES: str = "524288"
+
 priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
     match spec.target {
         .File { path, container, wav } => {
@@ -74,6 +77,10 @@ priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
             args.push(if container == .Mp4 { "seg-%05d.mp4" } else { "seg-%05d.mkv" })
             if wav { add_wav(mut args, "${dir}/audio.wav", spec.tracks.is_some()) }
         }
+        .Hls { .. } if spec.low_latency => {
+            // The parent cuts and lists the files.
+            add(mut args, ["-frag_duration", "${LOW_PART_MS * 1000}", "-movflags", "${MOVFLAGS}+skip_trailer", "-flush_packets", "1", "-f", "mp4", "pipe:1"])
+        }
         .Hls { seconds, .. } => {
             add(mut args, ["-f", "hls", "-hls_time", "${seconds}", "-hls_list_size", "${HLS_NOTED}", "-hls_flags", HLS_FLAGS])
             if spec.resume is .Some(r) { add(mut args, ["-start_number", "${r.next}"]) }
@@ -89,6 +96,9 @@ priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
         }
         .Rtmp { url, ca_file, .. } => {
             add(mut args, ["-rtmp_app", rtmp_app(url)?, "-flvflags", "no_duration_filesize"])
+            // The system would keep up to 4 MB for a server that has stopped reading, and only then does
+            // the picture count stand still. Above this rate that is less than 3 s.
+            if spec.video_kbps <= RTMP_SMALL_KBPS { add(mut args, ["-send_buffer_size", RTMP_SEND_BYTES]) }
             if url.starts_with("rtmps://") {
                 add(mut args, ["-tls_verify", "1"])
                 if ca_file is .Some(ca) { add(mut args, ["-ca_file", ca.clone()]) }
@@ -141,7 +151,7 @@ priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkE
     let rate = "${spec.fps_num}/${spec.fps_den}"
     // The longest a forced keyframe interval can be, so the encoder adds none of its own.
     let gop = (spec.keyframe_s * spec.fps_num + spec.fps_den - 1) / spec.fps_den
-    let progress = if spec.recording is .Some(_) { "pipe:2" } else { "pipe:1" }
+    let progress = if spec.recording.is_some() || spec.low_latency { "pipe:2" } else { "pipe:1" }
     let args: Vec<str> = [
         "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", progress, "-stats_period", "0.5", "-y",
         "-f", "rawvideo", "-pixel_format", raw_format(spec), "-video_size", size,

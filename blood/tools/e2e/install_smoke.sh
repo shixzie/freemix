@@ -14,28 +14,7 @@ fi
 need debootstrap systemd-nspawn nsenter dpkg-deb python3
 RUNS="${FM_RUNS:-1}"
 BASE="$FM_WORK/base"
-BOX=""
-LEADER=""
-
-end_box() {
-    [ -n "$BOX" ] || return 0
-    [ -z "$LEADER" ] || kill -s RTMIN+4 "$LEADER" 2>/dev/null || true
-    n=0
-    while kill -0 "$BOX" 2>/dev/null && [ "$n" -lt 100 ]; do sleep 0.2; n=$((n + 1)); done
-    kill -KILL "$BOX" 2>/dev/null || true
-    wait "$BOX" 2>/dev/null || true
-    BOX=""
-    LEADER=""
-}
-leave() {
-    code=$?
-    trap - EXIT INT TERM
-    end_box
-    umount "$BASE/proc" 2>/dev/null || true
-    exit "$code"
-}
-trap leave EXIT
-
+. tools/e2e/box_lib.sh
 # ---- A Debian of its own, with what the package depends on and nothing of FreeMix.
 debootstrap --variant=minbase --include=systemd,systemd-sysv,dbus,libpam-systemd,ca-certificates trixie "$BASE" http://deb.debian.org/debian >"$FM_WORK/debootstrap" 2>&1 || { tail -5 "$FM_WORK/debootstrap"; fail "debootstrap"; }
 # Without the services of a running system, as in an image build.
@@ -72,18 +51,7 @@ chmod 755 "$BASE"/srv/elsewhere/freemix*
 run_once() {
     ROOT="$FM_WORK/run$1"
     cp -a "$BASE" "$ROOT"
-    SYSTEMD_NSPAWN_UNIFIED_HIERARCHY=1 systemd-nspawn -q --register=no --keep-unit --private-network -D "$ROOT" --boot >"$FM_WORK/boot$1" 2>&1 &
-    BOX=$!
-    n=0
-    while :; do
-        LEADER=$(pgrep -P "$BOX" -x systemd | head -1 || true)
-        if [ -n "$LEADER" ]; then
-            case "$(box systemctl is-system-running 2>/dev/null || true)" in running | degraded) break ;; esac
-        fi
-        n=$((n + 1))
-        [ "$n" -lt 150 ] || { tail "$FM_WORK/boot$1"; fail "the system does not boot"; }
-        sleep 0.4
-    done
+    boot_box "$ROOT"
 
     box dpkg -i /root/old.deb >/dev/null 2>&1 || fail "installing the older release"
     [ "$(box systemctl is-enabled freemix || true)" = disabled ] || fail "the service is on without being asked"
@@ -105,7 +73,10 @@ run_once() {
     keys=$(sha256sum <"$TOKENS")
     case "$before" in *'"duration_frames": 150'*) ;; *) fail "the change is not in the show" ;; esac
     box dpkg --force-confold -i /root/new.deb >"$FM_WORK/upgrade" 2>&1 || { cat "$FM_WORK/upgrade"; fail "the upgrade"; }
-    grep -q 'still release 0.0.9' "$FM_WORK/upgrade" || fail "the upgrade does not say that the old daemon runs on"
+    grep -q 'goes on with the old programs until you restart it.*release is 0.0.9' "$FM_WORK/upgrade" || fail "the upgrade does not say that the old daemon runs on"
+    box freemix-cli doctor --json --state-dir /var/lib/freemix >"$FM_WORK/doctor" || true
+    grep -q '"check":"daemon.running","state":"warning","finding":"stale"' "$FM_WORK/doctor" || { cat "$FM_WORK/doctor"; fail "doctor does not see that the running daemon is older"; }
+    box freemix-cli --lang es doctor | grep -q 'La emisión sigue con los programas antiguos' || fail "doctor in Spanish about the older daemon"
     [ "$(box systemctl show -p MainPID --value freemix)" = "$main" ] && [ "$(http viewer)" = 200 ] || fail "the upgrade touched the running show"
     [ ! -e "$ROOT/usr/share/freemix/gone-later" ] && grep -q '# my own line' "$ROOT/etc/default/freemix" || fail "old files or the options"
     box systemctl restart freemix
@@ -130,12 +101,18 @@ run_once() {
 import json, sys
 d = json.load(open(sys.argv[1]))
 by = {c["check"]: c for c in d["checks"]}
-want = ["place", "files", "media.ffmpeg", "media.ffprobe", "media.codecs", "data.languages", "data.zones", "state.folder", "port.8870", "port.8871"]
+want = ["place", "files", "system.kernel", "media.ffmpeg", "media.ffprobe", "media.codecs", "media.trial", "data.languages", "data.zones", "state.folder", "port.8870", "port.8871"]
 want += ["program." + n for n in ("freemixd", "freemix-desktop", "freemix-browser", "freemix-plugin-host", "freemix-dsp-host", "freemix-capture-node", "freemix-verify")]
 bad = [w for w in want if by.get(w, {}).get("state") != "ok"]
-sys.exit("not ok: %s" % bad if bad or not d["ok"] or d["failed"] or d["warnings"] else 0)
+# This small system has no desktop, browser, office or fonts, and doctor must say just that.
+gaps = {c["check"] + " " + c["finding"] for c in d["checks"] if c["state"] == "warning"} - {"slides.wall blocked"}
+# FFmpeg brings a font for Latin; how many scripts others cover differs between releases.
+fonts = {g for g in gaps if g.startswith("fonts")}
+if not {"fonts.ja lacks", "fonts.zh-cn lacks"} <= fonts or {g.split()[1] for g in fonts} != {"lacks"}: bad.append(fonts)
+if gaps - fonts != {"web.chromium missing", "slides.office missing", "slides.pages missing", "desktop.pipewire unreachable", "desktop.portal unreachable"}: bad.append(gaps)
+sys.exit("not ok: %s" % bad if bad or not d["ok"] or d["failed"] else 0)
 P
-    box sh -c "$look --lang ar doctor --state-dir /var/lib/freemix" | grep -q 'هذا التثبيت سليم' || fail "doctor in Arabic, from the installed file"
+    box sh -c "$look --lang ar doctor --state-dir /var/lib/freemix" | grep -q 'يعمل هذا التثبيت' || fail "doctor in Arabic, from the installed file"
     pass "run $1: doctor finds everything in order, by the installation's own programs and data"
 
     mv "$ROOT/usr/bin/freemix-desktop" "$ROOT/root/kept"
@@ -190,25 +167,6 @@ P
     end_box
     rm -rf "$ROOT"
 }
-
-box() { nsenter -t "$LEADER" -m -u -i -n -p -C /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C.UTF-8 "$@"; }
-token() { sed -n "s/^FREEMIX_$1_TOKEN=//p" "$TOKENS"; }
-# The status of /api/status with a token, or with that of a role. The token goes through stdin.
-http() {
-    case "$1" in viewer) key=$(token VIEWER) ;; *) key=$1 ;; esac
-    printf 'header = "Authorization: Bearer %s"\n' "$key" | box curl -s -K - -o /dev/null -w '%{http_code}' http://127.0.0.1:8870/api/status || true
-}
-wait_ready() {
-    n=0
-    while [ ! -s "$TOKENS" ] || [ "$(http viewer)" != 200 ]; do
-        n=$((n + 1))
-        [ "$n" -lt 150 ] || { box journalctl --no-pager | tail -20; fail "the installed daemon does not answer"; }
-        sleep 0.2
-    done
-}
-cli() { box env FREEMIX_CONTROL_TOKEN="$(token ADMIN)" freemix-cli remote 127.0.0.1:8871 "$@"; }
-# The show as the daemon has it: the playlist that this script saved, and what is on Program.
-project() { cli playlist list --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["program"], json.dumps(d["playlist"]["entries"]))'; }
 
 i=1
 while [ "$i" -le "$RUNS" ]; do run_once "$i"; i=$((i + 1)); done

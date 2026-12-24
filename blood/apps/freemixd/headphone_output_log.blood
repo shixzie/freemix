@@ -78,11 +78,24 @@ priv struct OutputLog {
     key: Option<str> = .None
     started: bool = false
     failed: bool = false
+    /// Frames before the device, as freemix-desktop measures them.
+    latency: Option<u64> = .None
+    /// How its sound thread runs: realtime, realtime_kit, high or normal.
+    priority: Option<str> = .None
     /// Buffers the device has accepted.
     packets: u64 = 0
 }
 
 priv fn output_line(mut log: OutputLog, text: str) {
+    if text.starts_with("latency ") {
+        let n = std.num.parse_u64(text[8..]) ?? 0
+        if n > 0 && n < 48_000 * 60 { log.latency = .Some(n) }
+        return
+    }
+    if text.starts_with("priority ") {
+        if freemix.live_source.sound_priority(text[9..]) is .Some(p) { log.priority = .Some(p.word()) }
+        return
+    }
     let end = std.text.find(text, "] ") ?? text.len()
     // The muxer's own context and its format context spell the name apart.
     if end >= text.len() || !(text.starts_with("[AudioToolbox @ ") || text.starts_with("[audiotoolbox @ ")) { return }

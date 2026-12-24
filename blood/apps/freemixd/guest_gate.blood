@@ -1,9 +1,49 @@
 namespace freemixd_main
 
-// Guest requests are judged by their headers before any of the body is kept.
+// Requests are judged by their headers before any of the body is kept.
 // The routes check the same again once the body is there, since a permission
 // may end meanwhile. So this only decides how much a stranger can make the
 // daemon hold: nothing.
+
+/// What anybody may send without a token, on paths with no limit of their own.
+priv const STRANGER_BODY_BYTES: u64 = 4_096
+
+/// The access token of a request: a bearer header, or for the control socket
+/// one of the protocols it names.
+priv fn presented_token(req: http.Request) -> Option<str> {
+    if req.bearer() is .Some(token) { return .Some(token) }
+    protocol_token(req.header("Sec-WebSocket-Protocol") ?? "")
+}
+
+/// The token a browser's WebSocket names among its protocols. It is encoded
+/// there; what cannot be decoded is a wrong token like any other.
+priv fn protocol_token(offered: str) -> Option<str> {
+    for word in std.text.split(offered, ",") {
+        let name = std.text.trim(word)
+        if name.starts_with(freemix.api.BEARER_SUBPROTOCOL_PREFIX) { return .Some(freemix.server.web_bearer_subprotocol_token(name) ?? name.clone()) }
+    }
+    .None
+}
+
+/// The refusal for a wrong bearer token of an address that has tried too many,
+/// or for a large body of a stranger. Guests have secrets of their own, a data
+/// feed signs its body, and forms are limited by their routes.
+priv fn stranger_gate(req: http.Request) -> Option<http.Response>
+    needs { freemix.api.TokenAuthenticator, freemix.web_access.WebAccess, freemix.web_access.ClientAddress } {
+    let path = std.bytes.to_str(req.path()) ?? ""
+    if guest_gate_key(path).is_some() || path.starts_with(FEED_PUSH_PATH) { return .None }
+    let known = false
+    if presented_token(req) is .Some(token) {
+        known = freemix.api.TokenAuthenticator.authenticate(token).is_some()
+        if freemix.web_access.WebAccess.attempt(freemix.web_access.ClientAddress.current(), token, known) is .Some(wait) {
+            return .Some(http.Response.status(429).with_header("Retry-After", "${wait}").with_header("Cache-Control", "no-store"))
+        }
+    }
+    if known || path == "/titles/action" || path == "/titles/preview" || path == "/desk/do" || path == freemix.telestrator_web.INK_POST { return .None }
+    let size = match req.header("Content-Length") { .Some(text) => std.num.parse_u64(text) ?? 0xffff_ffff, .None => 0u64 }
+    if size <= STRANGER_BODY_BYTES && req.header("Transfer-Encoding") is .None { return .None }
+    .Some(http.Response.status(401).with_header("Cache-Control", "no-store"))
+}
 
 /// Which secret a path takes in its headers. A claim has none: its invitation
 /// is in the body. Closing always answers "Done", whatever the key.
@@ -46,9 +86,11 @@ priv fn guest_gate(req: http.Request, tls: bool, hosts: Vec<str>, port: u16) -> 
 
 /// Mount it around the exchange that has the guest routes. `hosts` and `port`
 /// are those of `WebBoundary`, and `tls` is what the guest routes got.
-priv layer GuestGate(tls: bool, hosts: Vec<str>, port: u16): http.Exchange needs { http.Exchange, freemix.guest.MediaLinks } {
+priv layer GuestGate(tls: bool, hosts: Vec<str>, port: u16): http.Exchange needs { http.Exchange, freemix.guest.MediaLinks,
+    freemix.api.TokenAuthenticator, freemix.web_access.WebAccess, freemix.web_access.ClientAddress } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if guest_gate(req, tls, hosts, port) is .Some(answer) { return .Reply(answer.clone()) }
+        if stranger_gate(req) is .Some(answer) { return .Reply(answer.clone()) }
         http.Exchange.check_head(meta, req)
     }
     ..

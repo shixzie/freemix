@@ -4,7 +4,7 @@ namespace freemix.protocol
 // English, on the wire and for the CLI; an app that shows them looks here. A
 // test of the daemon's holds every one of its reasons against this list.
 
-const ADMISSION_REASONS: [(str, str); 29] = [
+const ADMISSION_REASONS: [(str, str); 31] = [
     ("this address cannot be opened as a plain network source", "esta dirección no se puede abrir como fuente de red normal"),
     ("the login is not known here, or its file is missing, open to others, or for another address", "la credencial no se conoce aquí, o su archivo falta, otros pueden leerlo o es de otra dirección"),
     ("an OMT source needs the numeric address and port of one machine", "una fuente OMT necesita la dirección numérica y el puerto de un equipo"),
@@ -13,6 +13,8 @@ const ADMISSION_REASONS: [(str, str); 29] = [
     ("more than one sender uses this name; give the IP:PORT of the one you mean", "más de un emisor usa este nombre; indica la IP:PUERTO del que quieres"),
     ("this sender is admitted already", "este emisor ya está admitido"),
     ("another sender now announces this name; it is not followed", "otro emisor anuncia ahora este nombre; no se le sigue"),
+    ("another sender lists this address under its own name; the admitted one is still used", "otro emisor anuncia esta dirección con su propio nombre; se sigue usando el admitido"),
+    ("the discovery server does not list it; it is reached at its address", "el servidor de descubrimiento no lo tiene en su lista; se usa su dirección"),
     ("invalid camera selector or format", "cámara o formato no válidos"),
     ("invalid sound device", "dispositivo de sonido no válido"),
     ("this display or window was not found, or more than one fits", "no se encontró esta pantalla o ventana, o hay más de una que encaja"),

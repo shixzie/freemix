@@ -45,11 +45,12 @@ priv fn production_submit(
 // ---- Scripts -------------------------------------------------------------
 
 priv fn script_ask(fd: std.os.Fd, mut w: RemoteWire, script: Option<u64>, page: u32, until: u64,
-    module: Option<freemix.protocol.ScriptModulePiece> = .None, log: Option<u64> = .None, read: Option<u64> = .None) -> freemix.protocol.ScriptDeskMessage
+    module: Option<freemix.protocol.ScriptModulePiece> = .None, log: Option<u64> = .None, read: Option<u64> = .None,
+    trial: Option<freemix.protocol.ScriptTrialRequest> = .None) -> freemix.protocol.ScriptDeskMessage
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     let id = remote_id()?
     let line = freemix.protocol.encode_client_line(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest {
-        request_id: id.clone(), script, page, module: module.clone(), read, log })) catch {
+        request_id: id.clone(), script, page, module: module.clone(), read, log, trial })) catch {
         _ => fail CliFailure.domain("invalid script query")
     }
     remote_write(fd, w, line, until)?
@@ -62,6 +63,7 @@ priv fn script_ask(fd: std.os.Fd, mut w: RemoteWire, script: Option<u64>, page: 
                 .Module { module: state } => module is .Some(piece) && piece.sha256 == state.sha256,
                 .Bytes { piece } => read == .Some(piece.offset),
                 .Log { .. } => log.is_some(),
+                .Trial { trial: report } => trial.is_some() && script == .Some(report.script),
             }
             if !fits || w.server != .Some(msg.server.clone()) { fail CliFailure.domain("the daemon answered another script query") }
             return msg.clone()
@@ -137,6 +139,25 @@ priv fn script_fetch_module(fd: std.os.Fd, mut w: RemoteWire, script: u64, until
     fail CliFailure.domain("the daemon did not send the whole module")
 }
 
+/// Between two looks at a trial.
+priv const TRIAL_LOOK_MS: i64 = 100
+
+/// Has the daemon try a script on a copy of the show, and waits for the end.
+priv fn script_try(fd: std.os.Fd, mut w: RemoteWire, script: u64, seconds: Option<u32>, until: u64) -> freemix.protocol.ScriptDeskMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let wanted = freemix.protocol.ScriptTrialRequest { seconds }
+    loop {
+        let msg = script_ask(fd, mut w, .Some(script), 0, until, .None, .None, .None, .Some(wanted))?
+        let .Trial { trial } = msg.reply else {
+            fail CliFailure.domain(if wanted.trial == 0 { "the show has no script ${script}" } else { "the daemon gave this trial up; try the script again" })
+        }
+        if trial.state != "running" { return msg }
+        wanted = freemix.protocol.ScriptTrialRequest { trial: trial.trial }
+        if remote_now() + 2 * TRIAL_LOOK_MS.to_u64() >= until { fail CliFailure.domain("the script was still being tried when the time was up; use a longer --timeout-ms or fewer seconds") }
+        std.sys.Clock.sleep(std.time.millis(TRIAL_LOOK_MS))
+    }
+}
+
 /// What the daemon would refuse, said before a run is started or given up.
 priv fn script_check(msg: freemix.protocol.ScriptDeskMessage, action: freemix.routing.ScriptBoardAction, role: freemix.protocol.Role)
     fails { CliFailure } {
@@ -168,6 +189,7 @@ priv fn script_session(
         if msg.reply is .Unknown { .. } { fail CliFailure.domain("the show has no script ${script}") }
         return production_script_out(msg, call.json)
     }
+    if action is .Try { script, seconds } { return production_script_out(script_try(fd, mut w, script, seconds, until)?, call.json) }
     if action is .Wat { script } {
         let text = script_wat(script_fetch_module(fd, mut w, script, until)?)?
         return if call.json { "${std.json.encode(ProductionWat { script: "${script}", wat: text })}\n" } else { text }

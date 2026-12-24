@@ -1,0 +1,3 @@
+if ! getent passwd freemix >/dev/null; then
+    useradd --system --user-group --home-dir /var/lib/freemix --no-create-home --shell /sbin/nologin --comment "FreeMix daemon" freemix || exit 1
+fi

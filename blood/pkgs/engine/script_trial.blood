@@ -1,0 +1,184 @@
+namespace freemix.engine
+
+// A dry run (RC-010): what a script would do if it were started now. It runs
+// the planner, the reducer and the frame clock of a real run on a copy of the
+// show, a step at a time, so that whoever holds it can spread the work over
+// frames. Nothing here reads a clock, saves, or can reach the real show.
+//
+// The copy differs from the show in one way: nobody else acts on it. Other
+// scripts, cues, the playlist and operators stand still, and of a long wait
+// only the beginning is played frame by frame.
+
+pub const MAX_SCRIPT_TRIAL_ROWS: u64 = 128
+/// Longest stretch of show time it looks at.
+pub const MAX_SCRIPT_TRIAL_SECONDS: u32 = 600
+pub const DEFAULT_SCRIPT_TRIAL_SECONDS: u32 = 60
+/// Steps in all. At 30 frames/s this is half a minute.
+pub const MAX_SCRIPT_TRIAL_STEPS: u64 = 900
+/// Frames of the copy that one step plays.
+priv const SCRIPT_TRIAL_TICKS: u64 = 16
+/// Frames of one wait that are played. By then a transition has ended.
+priv const SCRIPT_TRIAL_PLAYED: u64 = 300
+
+@derive(Eq, Show)
+pub enum ScriptVerdict {
+    Accepted
+    /// The show would take it, but the run fails before its next `wait`, and
+    /// then nothing since the last one is done.
+    Dropped
+    Refused { code: str, message: str }
+}
+
+@derive(Eq, Show)
+pub enum ScriptTrialEvent {
+    Command { action: freemix.script.ScriptAction, verdict: ScriptVerdict }
+    Said { text: str }
+    Waits { frames: u32 }
+}
+
+/// `at` counts frames from the first part of the run.
+@derive(Eq, Show)
+pub struct ScriptTrialRow { pub at: u64, pub event: ScriptTrialEvent }
+
+@derive(Eq, Show)
+pub enum ScriptTrialEnd {
+    Done
+    /// `detail` is what a real run would show, `script_failed:...`.
+    Failed { detail: str, message: str }
+    /// The run would go on. `limit` is `rows`, `seconds` or `steps`.
+    Cut { limit: str }
+}
+
+pub struct ScriptTrial {
+    pub script: u64
+    pub run: u64
+    pub rows: Vec<ScriptTrialRow> = []
+    pub end: Option<ScriptTrialEnd> = .None
+    /// Frames of show time so far.
+    pub frames: u64 = 0
+    pub waits: u32 = 0
+    pub fuel: u64 = 0
+    /// Bytes of a module's memory, at its largest.
+    pub memory: u64 = 0
+    priv show: ShowState
+    priv runtime: EngineRuntime
+    priv grants: ScriptGrants = ScriptGrants {}
+    priv runs: Vec<ScriptModuleRun> = []
+    priv first: Option<u64> = .None
+    priv began: u64
+    priv began_ms: u64
+    priv longest: u64
+    priv played: u64 = 0
+    priv steps: u64 = 0
+}
+
+/// Starts `script` on a copy of `show`, with the rights that a real run would
+/// have. `Err` is the refusal a real start would get, but for one: a script
+/// that is running now is tried from its beginning.
+pub fn begin_script_trial(show: ShowState, script: u64, public_only: bool, allowed: freemix.script.CapabilitySet, now_ms: u64,
+    seconds: u32 = DEFAULT_SCRIPT_TRIAL_SECONDS) -> Result<ScriptTrial, freemix.command.Rejection> {
+    let copy = show.clone()
+    remove_script_runs_of(mut copy, script)
+    let events: Vec<EngineEvent> = []
+    let frame = copy.current_frame
+    let run = copy.next_run
+    let _ = reduce_command(mut copy, .RunScript { script, frame }, mut events, false)?
+    let others: Vec<ShowScriptRun> = []
+    for row in copy.script_runs { if row.run == run { others.push(row.clone()) } }
+    copy.script_runs = others
+    let grants = ScriptGrants {}
+    grants.capture(copy, public_only, allowed)
+    let rate = copy.frame_rate
+    let longest = std.num.min(seconds, MAX_SCRIPT_TRIAL_SECONDS).to_u64() * rate.num / std.num.max(rate.den, 1u64)
+    .Ok(ScriptTrial { script, run, show: copy, runtime: EngineRuntime.new(), grants, began: frame, began_ms: now_ms, longest })
+}
+
+/// One step: at most one part of the script, or some frames of a wait.
+pub fn ScriptTrial.step(mut trial: ScriptTrial, modules: ScriptModules) {
+    if trial.end.is_some() { return }
+    trial.steps += 1
+    if trial.steps > MAX_SCRIPT_TRIAL_STEPS {
+        trial.end = .Some(.Cut { limit: "steps" })
+        return
+    }
+    let run = trial.run
+    for _ in 0..SCRIPT_TRIAL_TICKS {
+        let frame = trial.show.current_frame.saturating_add(1)
+        if trial.show.script_run_index(trial.run) is .Some(i) && trial.show.script_runs[i].due_frame > frame {
+            trial.played += 1
+            if trial.played > SCRIPT_TRIAL_PLAYED { frame = trial.show.script_runs[i].due_frame }
+        }
+        let first = trial.first ?? frame
+        trial.first = .Some(first)
+        if frame - first > trial.longest {
+            trial.frames = trial.longest
+            trial.end = .Some(.Cut { limit: "seconds" })
+            return
+        }
+        trial.frames = frame - first
+        let now_ms = trial.began_ms.saturating_add((frame - trial.began) * trial.show.frame_ms())
+        let tick = tick_show(mut trial.show, mut trial.runtime, frame, now_ms, false, false)
+        if !(tick.script_work.any { work => work.run == run }) { continue }
+        trial.played = 0
+        trial.part(modules, frame)
+        return
+    }
+}
+
+priv fn ScriptTrial.note(mut trial: ScriptTrial, event: ScriptTrialEvent) {
+    if trial.rows.len() < MAX_SCRIPT_TRIAL_ROWS { trial.rows.push(ScriptTrialRow { at: trial.frames, event: event.clone() }) }
+    else if trial.end.is_none() { trial.end = .Some(.Cut { limit: "rows" }) }
+}
+
+priv fn ScriptTrial.part(mut trial: ScriptTrial, modules: ScriptModules, frame: u64) {
+    let part = match plan_script_part(trial.show, trial.grants, trial.run, frame, 0, modules, .Some(trial.runs.clone())) {
+        .Part(part) => part,
+        .Computing(part) => {
+            trial.keep(part)
+            for text in part.logs { trial.note(.Said { text: text.clone() }) }
+            postpone_script_run(mut trial.show, trial.run, frame.saturating_add(1))
+            return
+        },
+        .Later | .Gone => {
+            trial.end = .Some(.Done)
+            return
+        },
+    }
+    trial.keep(part)
+    if part.next is .Fault { detail } {
+        for action in part.dropped { trial.note(.Command { action: action.clone(), verdict: .Dropped }) }
+        for text in part.logs { trial.note(.Said { text: text.clone() }) }
+        let message = part.problem.clone()
+        if part.refused is .Some(why) {
+            trial.note(.Command { action: why.action.clone(), verdict: .Refused { code: why.code.clone(), message: why.message.clone() } })
+            message = why.message.clone()
+        }
+        trial.end = .Some(.Failed { detail: detail.clone(), message })
+        return
+    }
+    // From here on as the authority does it.
+    settle_script_run(mut trial.show, part)
+    let events: Vec<EngineEvent> = []
+    let taken = reduce_command(mut trial.show, .RunScriptActions { run: trial.run, actions: part.actions.clone(), frame }, mut events, false)
+    for action in part.actions {
+        trial.note(.Command { action: action.clone(), verdict: if taken is .Err(why) { .Refused { code: "refused", message: why.message.clone() } } else { .Accepted } })
+    }
+    for text in part.logs { trial.note(.Said { text: text.clone() }) }
+    if taken is .Err(why) {
+        trial.end = .Some(.Failed { detail: "script_failed:refused:1:1", message: why.message.clone() })
+        return
+    }
+    if part.next is .Wait { suspension, .. } {
+        // A module that only used up its frame has not waited.
+        if suspension.state.waits > trial.waits { trial.note(.Waits { frames: suspension.frames }) }
+        trial.waits = suspension.state.waits
+        return
+    }
+    if trial.end.is_none() { trial.end = .Some(.Done) }
+}
+
+priv fn ScriptTrial.keep(mut trial: ScriptTrial, part: ScriptPart) {
+    trial.fuel = std.num.max(trial.fuel, part.fuel)
+    trial.memory = std.num.max(trial.memory, part.memory)
+    trial.runs = if part.module is .Some(state) { [ScriptModuleRun { run: trial.run, state: state.clone() }] } else { [] }
+}

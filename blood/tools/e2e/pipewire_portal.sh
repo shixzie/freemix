@@ -6,7 +6,7 @@
 need_binary freemix-desktop
 install_desktop dbus python3-dbus-next pipewire pipewire-pulse wireplumber pulseaudio-utils gstreamer1.0-pipewire gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 need ffmpeg python3 gst-launch-1.0
-start_session
+NO_SERVICES=1; start_session   # a real portal that happens to be installed must not take part
 quad "$FM_WORK/quad.raw"
 TOKEN="$XDG_STATE_HOME/freemix/screen-3.token"
 mode() { echo "$1" >"$FM_WORK/mode"; }

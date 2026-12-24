@@ -4,7 +4,7 @@ test "only viewer routes serve the private init and numbered fragment files" {
     assert viewer_media_type("init.mp4") == .Some("video/mp4")
     assert viewer_media_type("seg-000000.m4s") == .Some("video/iso.segment")
     assert viewer_media_type("seg-1234567890.m4s") == .Some("video/iso.segment")
-    assert media_type("init.mp4") is .None && media_type("seg-000000.m4s") is .None
+    assert media_type("init.mp4") is .None && media_type("part-000000.m4s") is .None && media_type("part-000012-03.m4s") is .None && media_type("init-00001.mp4") is .None
     for leaf in ["x.mp4", "x/init.mp4", "seg-00001.m4s", "seg-00000-.m4s", "seg-000000.m4s.tmp",
         "seg-12345678901.m4s", "../init.mp4", "0/seg-000000.m4s"] {
         assert viewer_media_type(leaf) is .None

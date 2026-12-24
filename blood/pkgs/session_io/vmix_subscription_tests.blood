@@ -186,9 +186,10 @@ test "vmix subscriptions: one connection keeps receiving its own topics until it
         assert SessionIo.poll_once(0) == 2
         assert vw_text(desk) == "${VW_HELLO}SUBSCRIBE OK TALLY Subscribed\r\nSUBSCRIBE OK ACTS Subscribed\r\nTALLY OK 1200\r\n"
         // Neither silence nor an unchanged show ends or repeats anything.
-        assert SessionIo.poll_once(3_600_000) == 2 && vw_text(desk) == ""
+        // (`panel` has nothing to wait for and is held to a minute.)
+        assert SessionIo.poll_once(59_000) == 2 && vw_text(desk) == ""
 
-        let now: u64 = 3_600_001
+        let now: u64 = 59_001
         VwWire.say(panel, "FUNCTION Cut\r\n")
         let _ = SessionIo.poll_once(now)
         assert vw_text(panel) == "${VW_HELLO}FUNCTION OK Completed\r\n"

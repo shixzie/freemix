@@ -32,6 +32,12 @@ def shows(page, id, at):
     return got is not None and max(abs(a - b) for a, b in zip(got, BACK[at])) <= 4
 
 
+def large(page, id):
+    """The natural size of a picture that is on the page, once it is more than a thumbnail."""
+    got = page.run("(c=>c.hidden?null:[c.width,c.height])(document.getElementById(%s))" % json.dumps(id))
+    return got if got and got[0] > 128 else None
+
+
 def enter(show, browser, role, width=1366, height=900, phone=False):
     page = browser.page(browser.context(), width, height, phone)
     show.enter(page, show.url + "/presenter?lang=en", role)
@@ -59,6 +65,10 @@ def run(browser, held):
     check("title, next title and notes are the deck's", (text(page, "title"), text(page, "next"), text(page, "notes")) == (SHOWN[0][0], SHOWN[1][0], SHOWN[0][1]), text(page, "notes"))
     wait("both pictures", 20, lambda: shows(page, "now", 0) and shows(page, "after", 1))
     check("the pictures are this slide and the next one", True)
+    size = wait("the next slide's larger picture", 20, lambda: large(page, "after") and large(page, "now") and large(page, "after"))[0]
+    check("the next slide's picture is large enough to read, and still that slide", 128 < size[0] <= 960 and 72 < size[1] <= 540 and shows(page, "after", 1), size)
+    raw = page.run("fetch('/presenter/picture?input=40&page=1',{credentials:'same-origin'}).then(async r=>{const b=await createImageBitmap(await r.blob());return [r.status,r.headers.get('content-type'),b.width,b.height]})")
+    check("one answer holds all of it", raw == [200, "image/png"] + size, raw)
     check("the clock waits for the first turn", "first turn" in text(page, "clock"), text(page, "clock"))
     off = page.run("[...document.querySelectorAll('#slides [aria-disabled=true]')].map(b=>b.dataset.op).join()")
     check("there is nothing before the first slide", off == "back,first", off)
@@ -72,6 +82,7 @@ def run(browser, held):
         took.append((time.monotonic() - start) * 1000)
         check("%s turns the show" % way, deck_page(show)["on_air"] == n + 2 and text(page, "notes") == (SHOWN[n + 1][1] or "No notes for this slide."))
         wait("the pictures follow", 10, lambda: shows(page, "now", n + 1) and shows(page, "after", n + 2))
+        wait("the larger ones follow too", 20, lambda: large(page, "now") and large(page, "after") and shows(page, "after", n + 2))
     remote(page, "PageUp")
     at(page, 2, "Page Up goes back")
     check("Page Up goes back one slide", deck_page(show)["on_air"] == 2)

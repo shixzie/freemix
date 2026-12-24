@@ -8,6 +8,8 @@ priv struct VmixDesk {
     caller: Option<freemix.ingress.CallerContext> = .None
     also: Option<freemix.ingress.CallerContext> = .None
     desks: freemix.api.VmixDesks = freemix.api.VmixDesks {}
+    /// A key of a console has run functions, so what they began goes on.
+    keyed: bool = false
 }
 
 /// `also` is the second role of a caller, which sees what the first may not.
@@ -29,6 +31,10 @@ fn VmixDesk.state(mut desk: VmixDesk, caller: freemix.ingress.CallerContext, als
     }
     freemix.api.vmix_state(caller, snapshot, mut desk.desks, desk.live, desk.presets, detail)
 }
+
+/// The state as one caller sees it, for `functions.blood`.
+priv fn desk_state(mut desk: VmixDesk, caller: freemix.ingress.CallerContext, snapshot: freemix.protocol.SnapshotMessage) -> freemix.api.VmixCompatState
+    needs { freemix.api.VmixHost } { desk.state(caller, .None, snapshot, false) }
 
 /// The authority has the last word on every role. With `also`, a function that
 /// `caller` may not carry out is asked for once more as that second caller.

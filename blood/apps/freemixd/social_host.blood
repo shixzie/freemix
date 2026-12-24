@@ -138,6 +138,8 @@ pub shareable service SocialDesk default SocialDesk.Off {
     /// takes any polled one. Each claim ends in `finish`.
     fn claim(chat: Option<u64>, now_ms: u64) -> Option<SocialJob>
     fn stamp(now_ms: u64) -> freemix.social.Timestamp
+    /// A request of Zoom's webhook for the source of that name.
+    fn zoom(source: str, stamp: str, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> ZoomPushAnswer
     fn connected(source: u64)
     fn take(source: u64, read: freemix.social.SocialRead, now_ms: u64)
     fn finish(source: u64, result: Result<freemix.social.SocialRead, freemix.social.SocialFault>, now_ms: u64)
@@ -172,6 +174,7 @@ pub layer SocialDesk.Off: SocialDesk {
     fn closed() -> bool { true }
     fn open(wall_ms: u64, now_ms: u64) {}
     fn claim(chat: Option<u64>, now_ms: u64) -> Option<SocialJob> { .None }
+    fn zoom(source: str, stamp: str, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> ZoomPushAnswer { .Refused(.Unauthorized) }
     fn stamp(now_ms: u64) -> freemix.social.Timestamp { freemix.social.Timestamp.new(0) }
     fn connected(source: u64) {}
     fn take(source: u64, read: freemix.social.SocialRead, now_ms: u64) {}
@@ -441,7 +444,7 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
             if m.closed || m.opened is .None { return Option<SocialJob>.None }
             for i in 0..m.feeds.len() {
                 let mine = match chat { .Some(at) => at == i, .None => !launch.sources[i].place.is_chat() }
-                if !mine || !m.feeds[i].schedule.claim(now_ms) { continue }
+                if launch.sources[i].place.is_pushed() || !mine || !m.feeds[i].schedule.claim(now_ms) { continue }
                 let at = social_now(mut m, now_ms)
                 return Option<SocialJob>.Some(SocialJob { source: i, cursor: m.feeds[i].schedule.cursor(), at })
             }
@@ -450,6 +453,33 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
     }
 
     fn stamp(now_ms: u64) -> freemix.social.Timestamp { state.with { mut m => social_now(mut m, now_ms) } }
+
+    fn zoom(source: str, stamp: str, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> ZoomPushAnswer {
+        let found: Option<u64> = .None
+        for i in 0..launch.sources.len() { if launch.sources[i].id == source && launch.sources[i].place.is_pushed() { found = .Some(i) } }
+        let .Some(at) = found else { return .Refused(.Unauthorized) }
+        let secret = launch.sources[at].secret ?? ""
+        if secret.is_empty() { return .Unavailable }
+        match freemix.data.zoom_hook_admit(secret, stamp, signature, body, wall_ms) {
+            .Err(why) => .Refused(why)
+            .Ok(hook) => state.with { mut m =>
+                if m.closed || m.opened is .None { return ZoomPushAnswer.Unavailable }
+                m.feeds[at].schedule.connected()
+                match hook {
+                    .Check { token } => ZoomPushAnswer.Check(freemix.data.zoom_hook_answer(secret, token))
+                    .Ignored => ZoomPushAnswer.Taken
+                    .Said(message) => {
+                        let now = social_now(mut m, now_ms)
+                        let read = freemix.social.SocialRead {}
+                        // The desk knows a message that Zoom sends again by its id.
+                        if freemix.social.zoom_incoming(source, message.id, message.name, message.text, now.ms) is .Some(one) { read.messages.push(one.clone()) }
+                        social_ingest(mut m, launch, at, read, now_ms)
+                        ZoomPushAnswer.Taken
+                    }
+                }
+            }
+        }
+    }
 
     fn connected(source: u64) { state.with { mut m => m.feeds[source].schedule.connected() } }
 

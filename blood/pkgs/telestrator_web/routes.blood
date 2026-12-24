@@ -80,16 +80,17 @@ priv fn ink_key(secret: Vec<u8>, token: str, host: str) -> str {
 }
 
 priv fn ink_html(status: u16, body: str) -> http.Response {
+    let help = std.enc.base64_str(std.crypto.sha256(freemix.catalog.PAGE_GUIDE_SCRIPT), .Standard)
     let js = std.enc.base64_str(std.crypto.sha256(INK_SCRIPT), .Standard)
-    let css = std.enc.base64_str(std.crypto.sha256(INK_STYLE), .Standard)
+    let css = std.enc.base64_str(std.crypto.sha256(ink_style()), .Standard)
     ink_guard(http.Response.text(status, body.clone()).with_content_type("text/html; charset=utf-8"))
         // Scripts may still set single style properties, such as the shape of the picture.
-        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'sha256-${js}'; style-src 'sha256-${css}'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'sha256-${js}' 'sha256-${help}'; style-src 'sha256-${css}'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
         .with_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 }
 
 pub fn ink_problem(status: u16, text: str) -> http.Response {
-    ink_html(status, ink_document("<header><strong>FreeMix</strong></header><main><p role='alert'>${text}</p><p><a href='/operator'>${ink_tr("Sign in or pair this device", "Inicia sesión o empareja este dispositivo")}</a></p></main>"))
+    ink_html(status, ink_document("<header><strong>FreeMix</strong></header><main><p role='alert'>${text}</p><p><a data-guide='session.pair' href='/operator'>${ink_tr("Sign in or pair this device", "Inicia sesión o empareja este dispositivo")}</a></p></main>"))
 }
 
 /// The token of a paired device, or nothing unless there is exactly one.
@@ -151,11 +152,18 @@ priv fn ink_write(req: http.Request, who: freemix.ingress.CallerContext) -> http
     }
 }
 
-/// Program or Preview from the show's own monitor address, asked for with the
-/// device's token, so that it shows only what this device may see.
+/// Program, Preview or one input from the show's own monitor address, or the
+/// list of inputs. Asked for with the device's token, so that it shows only
+/// what this device may see.
 priv fn ink_monitor(of: str, token: str) -> http.Response needs { http.App } {
-    let target = if of == "preview" { "/api/monitor/preview" } else { "/api/monitor/program" }
+    let target = match of {
+        "preview" => "/api/monitor/preview",
+        "program" => "/api/monitor/program",
+        "inputs" => "/api/inputs",
+        _ => "/api/monitor/preview?input=${std.num.parse_u64(of) ?? 0}",
+    }
     let res = http.call(.Get, target, "Authorization: Bearer ${token}\r\n")
+    if of == "inputs" { return if res.status == 200 { ink_sealed(move res) } else { ink_json(res.status, "{\"refusal\":\"stale\"}") } }
     if res.status != 200 { return ink_json(res.status, "{\"refusal\":\"no_picture\"}") }
     if !std.text.starts_with(res.content_type, "image/") { return ink_json(502, "{\"refusal\":\"no_picture\"}") }
     ink_sealed(move res)

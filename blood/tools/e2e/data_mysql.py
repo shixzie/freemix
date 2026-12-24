@@ -69,7 +69,7 @@ class Relay:
     """Passes bytes on. `mode` says what else it does; recorded flights are what the server said between two client messages."""
     def __init__(self, port, mode=""):
         self.mode, self.count, self.flights = mode, 0, []
-        self.s = socket.socket(); self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); self.s.bind(("127.0.0.1", port)); self.s.listen(16)
+        self.s = socket.socket(); self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); self.s.bind(("", port)); self.s.listen(16)
         threading.Thread(target=self.run, daemon=True).start()
     def run(self):
         while True: threading.Thread(target=self.one, args=(self.s.accept()[0],), daemon=True).start()

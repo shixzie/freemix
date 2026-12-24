@@ -6,13 +6,26 @@ namespace freemix_desktop
 /// The operator may look for the right window for a while.
 priv const PORTAL_CHOICE_NS: u64 = 180_000_000_000
 priv const PORTAL_STEP_NS: u64 = 10_000_000_000
+/// How long one helper waits for a desktop that restarts. Shorter than the daemon's patience with it.
+priv const DESKTOP_BACK_NS: u64 = 170_000_000_000
+/// A desktop that dies takes the stream away a moment before its own socket.
+priv const DESKTOP_DYING_NS: u64 = 1_000_000_000
+/// How long a desktop may take to start its portal, before the bus is asked to do it.
+priv const PORTAL_START_NS: u64 = 3_000_000_000
+priv const PORTAL_RESTART_NS: u64 = 20_000_000_000
 
-priv fn bus_address() -> str needs { std.sys.Env } {
-    let given = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? ""
-    for one in given.split(";") {
+/// The first socket with a path in a D-Bus address, or nothing.
+priv fn unix_path(address: str) -> str {
+    for one in address.split(";") {
         if !one.starts_with("unix:") { continue }
         for part in one[5..].clone().split(",") { if part.starts_with("path=") { return part[5..].clone() } }
     }
+    ""
+}
+
+priv fn bus_address() -> str needs { std.sys.Env } {
+    let found = unix_path(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "")
+    if !found.is_empty() { return found }
     let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
     if dir.is_empty() { "" } else { "${dir}/bus" }
 }
@@ -45,6 +58,28 @@ priv fn keep_token(path: str, token: str) needs { std.sys.Fs } {
     let _ = try f.commit()
 }
 
+/// Whether the Wayland desktop accepts clients. True where this cannot be known.
+priv fn desktop_alive() -> bool needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env } {
+    let name = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if name.is_empty() || (dir.is_empty() && !name.starts_with("/")) { return true }
+    let fd = std.sys.Unix.connect(if name.starts_with("/") { name } else { "${dir}/${name}" }) catch { _ => return false }
+    freemix.devices.pipewire_close(std.os.into_raw(move fd))
+    true
+}
+
+/// Somebody who ends the sharing on a living desktop means it, and it stays ended. A desktop that died
+/// meant nothing: with a kept permission the daemon tries again, and without one a dialog would open unasked.
+priv fn share_ending(kept: bool) -> Ending needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock } {
+    if !kept { return .Gone }
+    let since = std.sys.Clock.now()
+    while desktop_alive() {
+        if std.sys.Clock.now() > since + DESKTOP_DYING_NS { return .Gone }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    .Restarting
+}
+
 /// None of these is tried again by itself, for each try could show the dialog again.
 priv fn portal_ending(f: freemix.io.PortalFault) -> Ending {
     match f {
@@ -57,7 +92,7 @@ priv fn portal_ending(f: freemix.io.PortalFault) -> Ending {
 priv struct PortalScreen { remote: i32, stream: freemix.io.PortalStream, bus: freemix.devices.PipewirePort }
 
 /// The bus connection stays open: the desktop ends the sharing when it closes.
-priv fn ask_portal(slot: u64, cursor: bool, restore: str, mut fresh: str, mut spent: bool) -> PortalScreen
+priv fn ask_portal(slot: u64, cursor: bool, restore: str, wake: bool, mut fresh: str, mut spent: bool) -> PortalScreen
     needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock } fails { Ending } {
     let address = bus_address()
     let Option.Some(user) = std.os.current_euid() else { fail Ending.Denied }
@@ -65,7 +100,7 @@ priv fn ask_portal(slot: u64, cursor: bool, restore: str, mut fresh: str, mut sp
     let fd = std.sys.Unix.connect(address) catch { _ => fail Ending.NoServer }
     let raw = std.os.into_raw(move fd)
     let bus = freemix.devices.pipewire_port(raw) catch { _ => fail Ending.Broken }
-    let c = freemix.io.portal_client(user.to_u64(), freemix.io.PortalWish { cursor, restore: restore.clone(), name: "freemix_${slot}" })
+    let c = freemix.io.portal_client(user.to_u64(), freemix.io.PortalWish { cursor, restore: restore.clone(), wake, name: "freemix_${slot}" })
     let result = try converse(mut c, bus)
     for left in c.inbox.fds { freemix.devices.pipewire_close(left) }
     let remote = c.take_remote()
@@ -114,13 +149,28 @@ priv fn converse(mut c: freemix.io.PortalClient, bus: freemix.devices.PipewirePo
 }
 
 priv fn show_portal(slot: u64, job: PictureJob)
-    needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Ending } {
+    needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Ending } {
     if slot == 0 || slot > 16 { fail Ending.Unsupported }
     let path = token_path(slot)
     let fresh = ""
     let old = read_token(path)
     let spent = false
-    let asked = try ask_portal(slot, job.cursor, old, mut fresh, mut spent)
+    let since = std.sys.Clock.now()
+    let wake_at = since + PORTAL_START_NS
+    let asked = loop {
+        let result: Result<PortalScreen, Ending> = .Err(.NoServer)
+        if old.is_empty() { result = try ask_portal(slot, job.cursor, old, true, mut fresh, mut spent) }
+        else if desktop_alive() { result = try ask_portal(slot, job.cursor, old, std.sys.Clock.now() > wake_at, mut fresh, mut spent) }
+        else { wake_at = std.sys.Clock.now() + PORTAL_RESTART_NS }
+        // With a permission no dialog is due, so waiting for the desktop's services disturbs nobody.
+        let early = result is .Err(.NoServer | .Unsupported | .Gone | .TimedOut) && !spent && !old.is_empty()
+        if !early || std.sys.Clock.now() > since + DESKTOP_BACK_NS { break result }
+        std.sys.Clock.sleep(std.time.millis(500))
+        let rows = [freemix.devices.PipewireWait { fd: 1, read: false }].to_vec()
+        freemix.devices.pipewire_wait(mut rows, 0) catch { _ => fail Ending.Broken }
+        if rows[0].closed { fail Ending.Done }
+        continue
+    }
     // A token works once. One that did not work must not be tried for ever.
     if spent { keep_token(path, fresh) }
     let screen = match asked { .Ok(p) => p, .Err(e) => fail e }
@@ -135,5 +185,36 @@ priv fn show_portal(slot: u64, job: PictureJob)
         if g.id == screen.stream.node && !g.prop("object.serial").is_empty() { target = g.prop("object.serial") }
     }
     s.client.create_node(picture_node(job, target, true)) catch { _ => fail Ending.Broken }
-    run_picture(mut s, job, Links { peer: screen.stream.node }, true)?
+    run_picture(mut s, job, Links { peer: screen.stream.node }, true) catch {
+        Ending.Gone => fail share_ending(!read_token(path).is_empty()),
+        e => fail e,
+    }
+}
+
+/// One line for each portal that FreeMix uses: its interface and version, 0 for none. Shows no dialog.
+priv fn tell_portals() needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Ending } {
+    let address = bus_address()
+    let Option.Some(user) = std.os.current_euid() else { fail Ending.Denied }
+    if address.is_empty() { fail Ending.NoServer }
+    let fd = std.sys.Unix.connect(address) catch { _ => fail Ending.NoServer }
+    let raw = std.os.into_raw(move fd)
+    let bus = freemix.devices.pipewire_port(raw) catch { _ => { freemix.devices.pipewire_close(raw); fail Ending.Broken } }
+    defer bus.shut()
+    let c = freemix.io.portal_look(user.to_u64())
+    let until = std.sys.Clock.now() + PORTAL_STEP_NS
+    while !c.done() {
+        send_keys(bus, mut c.outbox)?
+        if std.sys.Clock.now() > until { fail Ending.TimedOut }
+        let rows = [freemix.devices.PipewireWait { fd: bus.number(), write: c.outbox.len() > 0 }].to_vec()
+        freemix.devices.pipewire_wait(mut rows, 500) catch { _ => fail Ending.Broken }
+        if rows[0].readable || rows[0].closed {
+            let got = try bus.receive(mut c.inbox.bytes, mut c.inbox.fds)
+            for left in c.inbox.fds { freemix.devices.pipewire_close(left) }
+            c.inbox.fds.clear()
+            if got is .Err(e) && e != .Blocked { fail Ending.Gone }
+            c.advance() catch { f => fail portal_ending(f) }
+        }
+        continue
+    }
+    for i in 0..c.versions.len() { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${freemix.io.PORTAL_LOOKED[i]} ${c.versions[i]}\n")) }
 }

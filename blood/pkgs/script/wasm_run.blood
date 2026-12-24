@@ -43,6 +43,9 @@ pub struct WasmPart {
     pub run: Option<WasmRun>
     pub pause: WasmPause
     pub logs: Vec<str>
+    /// Of the whole run so far, however the part ended.
+    pub fuel: u64 = 0
+    pub memory: u64 = 0
 }
 
 priv fn wasm_failed(kind: FailureKind, message: str, logs: Vec<str>) -> WasmPart {
@@ -75,6 +78,17 @@ pub fn WasmScript.restore(script: WasmScript, bytes: [u8]) -> Option<WasmRun> {
 /// started the run may do, and `longest` the most frames one `wait` may take.
 pub fn WasmScript.part(script: WasmScript, before: Option<WasmRun>, granted: CapabilitySet, longest: u32) -> WasmPart
     needs { ScriptHost } {
+    let fuel: u64 = 0
+    let memory: u64 = 0
+    let out = script.metered_part(before, granted, longest, mut fuel, mut memory)
+    out.fuel = fuel
+    out.memory = memory
+    out
+}
+
+/// `total` and `memory` are kept up to date for whoever returns.
+priv fn WasmScript.metered_part(script: WasmScript, before: Option<WasmRun>, granted: CapabilitySet, longest: u32,
+    mut total: u64, mut memory: u64) -> WasmPart needs { ScriptHost } {
     let logs: Vec<str> = []
     let p = script.program
     let run = match before {
@@ -94,6 +108,8 @@ pub fn WasmScript.part(script: WasmScript, before: Option<WasmRun>, granted: Cap
         fuel = fuel.saturating_sub(used)
         run.idle += used
         run.fuel += used
+        total = run.fuel
+        memory = run.instance.memory.len()
         match out {
             .Done => {
                 if run.entered { return WasmPart { run: .None, pause: .Done, logs } }
@@ -121,6 +137,7 @@ pub fn WasmScript.part(script: WasmScript, before: Option<WasmRun>, granted: Cap
                 if (try run.instance.answer(p, answer)) is .Err(why) { return wasm_failed(.Runtime, why.describe(), logs) }
                 run.idle += cost
                 run.fuel += cost
+                total = run.fuel
                 fuel = fuel.saturating_sub(cost)
                 if wait is .Some(frames) {
                     run.idle = 0

@@ -82,18 +82,20 @@ test "token-guarded HLS serves only published names in approved directories" {
             assert code(ask(at, get("/v1/hls/a/index.m3u8", ""), 0)?) == "401"
             assert code(ask(at, get("/v1/hls/a/index.m3u8", "Authorization: Bearer ${TOKEN}0\r\n"), 0)?) == "401"
             assert code(ask(at, "PUT /v1/hls/a/index.m3u8 HTTP/1.1\r\nHost: localhost\r\n${auth}\r\n", 0)?) == "405"
-            for p in ["/v1/hls/a/notes.txt", "/v1/hls/a/seg-000009.ts", "/v1/hls/a/seg-000001.ts", "/v1/hls/a/../secret.ts", "/v1/hls/a/", "/v1/hls//index.m3u8", "/v1/hls/b/index.m3u8", "/v1/hls/a/1/index.m3u8", "/", "/live/index.m3u8"] {
+            for p in ["/v1/hls/a/notes.txt", "/v1/hls/a/seg-000009.ts", "/v1/hls/a/seg-000001.ts", "/v1/hls/a/../secret.ts", "/v1/hls/a/", "/v1/hls//index.m3u8", "/v1/hls/b/seg-000001.ts", "/", "/live/index.m3u8"] {
                 assert code(ask(at, get(p, auth), 0)?) == "404"
             }
+            // Not on the air, which may pass, is another answer than never.
+            for p in ["/v1/hls/b/index.m3u8", "/v1/hls/a/1/index.m3u8"] { assert ask(at, get(p, auth), 0)?.starts_with("HTTP/1.1 503 ") }
             assert LiveWeb.status(0).hls_bytes == PLAYLIST.len() + 4
             // Another directory under the same name is not the approved one.
             std.sys.Fs.rename("/out/a", "/out/old")?
             std.sys.Fs.symlink("/out/old", "/out/a")?
-            assert code(ask(at, get("/v1/hls/a/index.m3u8", auth), 0)?) == "404"
+            assert code(ask(at, get("/v1/hls/a/index.m3u8", auth), 0)?) == "503"
             assert LiveWeb.set_hls([route("a", "/out/old")]).len() == 0
             assert code(ask(at, get("/v1/hls/a/index.m3u8", auth), 0)?) == "200"
             assert LiveWeb.set_hls([]).len() == 0
-            assert code(ask(at, get("/v1/hls/a/index.m3u8", auth), 0)?) == "404"
+            assert code(ask(at, get("/v1/hls/a/index.m3u8", auth), 0)?) == "503"
         }
     }
 }
@@ -145,7 +147,7 @@ test "LiveLAN page, PIN session, media, limits and revocation" {
         assert LiveWeb.status(0).phase == .Starting
         let page = ask(at, get("/?x=1", ""), 0)?
         assert code(page) == "200"
-        assert std.text.contains(page, "data-pin=\"1\"")
+        assert std.text.contains(page, "data-pin='1'")
         assert std.text.contains(page, "script-src 'sha256-")
         assert !std.text.contains(page, "4321")
         assert code(ask(at, "GET / HTTP/1.1\r\nHost: evil.com\r\n\r\n", 0)?) == "421"

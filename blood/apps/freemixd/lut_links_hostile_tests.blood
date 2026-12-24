@@ -1,0 +1,21 @@
+namespace freemixd_main
+
+test "hostile: a LUT is not read through a linked folder that leads out of the project" {
+    provide { std.sys.Host, Vetting.Off } {
+        let tmp = std.test.TempDir.with_prefix("lut-links")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let show = "${base}/show.freemix"
+        let assets = freemix.persistence.assets_root(show)
+        std.sys.Fs.make_dir_all("${assets}/looks")?
+        std.sys.Fs.make_dir_all("${base}/private")?
+        let text = "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n"
+        std.sys.Fs.write_durable("${base}/private/film.cube", std.bytes.of_str(text).view_of(), .Ordered)?
+        std.sys.Fs.write_durable("${assets}/looks/film.cube", std.bytes.of_str(text).view_of(), .Ordered)?
+        std.sys.Fs.symlink("${base}/private", "${assets}/out")?
+        std.sys.Fs.symlink("${assets}/looks", "${assets}/in")?
+        assert (try import_lut(show, "asset://out/film.cube")) is .Err(.Link)
+        assert (try import_lut(show, "asset://looks/film.cube")).is_ok()
+        assert (try import_lut(show, "asset://in/film.cube")).is_ok()
+    }
+}

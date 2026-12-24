@@ -1,0 +1,126 @@
+namespace freemix.live_sink
+
+/// Every rule for parts that the playlist in `dir` breaks (rfc8216bis 4.4.3.7, 4.4.3.8, 4.4.4.9 and 4.4.5.3).
+priv fn broken_parts(dir: str, text: str) -> Vec<str> needs { std.sys.Fs } {
+    let bad: Vec<str> = []
+    let list = parse_listed(text) ?? { bad.push("unreadable"); return bad }
+    let over = text.contains("#EXT-X-ENDLIST")
+    if list.part_us == 0 { bad.push("no PART-INF") }
+    if !text.contains("PART-HOLD-BACK=${rung_time(list.part_us * 3)}\n") { bad.push("no part hold back") }
+    let rows: Vec<(ListedSegment, bool)> = list.segments.map { s => (s.clone(), true) }
+    if list.open is .Some(s) { rows.push((s.clone(), false)) }
+    for i in 0..rows.len() {
+        let (s, whole) = rows[i].clone()
+        if s.map is .Some(m) { if (try std.sys.Fs.lstat("${dir}/${init_leaf(m)}")).is_err() { bad.push("${init_leaf(m)} is missing") } } else { bad.push("${s.number} has no map") }
+        if s.parts.is_empty() {
+            if !over && i + LOW_PART_SEGMENTS >= list.segments.len() { bad.push("${s.number} has lost its parts early") }
+            continue
+        }
+        let us = 0u64
+        let joined: Vec<u8> = []
+        for k in 0..s.parts.len() {
+            us += s.parts[k]
+            if s.parts[k] > list.part_us { bad.push("part ${k} of ${s.number} is longer than the target") }
+            if (k + 1 < s.parts.len() || !whole) && s.parts[k] * 100 < list.part_us * 85 { bad.push("part ${k} of ${s.number} is only ${s.parts[k]} us long") }
+            match (try std.sys.Fs.read("${dir}/${part_leaf_of(s.number, k)}")) {
+                .Ok(bytes) => joined.push_bytes(bytes),
+                .Err(_) => bad.push("part ${k} of ${s.number} is missing"),
+            }
+        }
+        if whole && (us > s.us + 100 || us + 100 < s.us) { bad.push("the parts of ${s.number} are ${us} us long and it is ${s.us}") }
+        if whole && !((try std.sys.Fs.read("${dir}/${segment_leaf(s.number, true)}")) is .Ok(bytes) && bytes == joined) { bad.push("${s.number} is not its parts joined") }
+    }
+    let (number, part) = if list.open is .Some(s) { (s.number, s.parts.len()) } else { (rows[rows.len() - 1].0.number + 1, 0u64) }
+    if !over && !text.ends_with("#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"${part_leaf_of(number, part)}\"\n") { bad.push("announces the wrong part") }
+    if over && text.contains("#EXT-X-PRELOAD-HINT") { bad.push("announces a part after the end") }
+    bad
+}
+
+priv fn low_spec(dir: str, resume: Option<HlsResume>, num: u64, den: u64) -> SinkSpec {
+    SinkSpec { target: .Hls { dir: dir.clone(), seconds: 2, window: 6 }, width: 64, height: 48, fps_num: num, fps_den: den, resume, low_latency: true, video_kbps: 200 }
+}
+
+/// Pushes `count` pictures and looks at every version of the playlist. Answers how many there were.
+priv fn low_run(h: SinkHandle, dir: str, count: u64, mut w: Watched) -> u64 needs { Sinks, std.sys.Fs, std.test.Asserts } fails { SinkError, std.sys.IoError, std.Malformed } {
+    let seen = 0u64
+    let last = ""
+    for n in 0..count {
+        for _ in 0..2000 {
+            if Sinks.status(h)?.queued_frames < 8 { break }
+            Sinks.pump(5000)?
+        }
+        let _ = Sinks.push(h, frame_of(n + 100).view_of(), audio_of(n).view_of())?
+        Sinks.pump(1000)?
+        let now: Option<str> = try std.sys.Fs.read_text("${dir}/index.m3u8")
+        let .Some(text) = now else { continue }
+        if text == last { continue }
+        last = text.clone()
+        seen += 1
+        let broken = std.text.join(broken_parts(dir, text), "; ")
+        std.test.assert_eq("picture ${n}: ${broken}", broken, "")
+        if parse_listed(text) is .Some(list) && !list.segments.is_empty() { watch(mut w, dir, "picture ${n}")? }
+    }
+    seen
+}
+
+test "hls continuity: a low-latency stream keeps every rule for parts, through a show that was killed" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } {
+        let tmp = std.test.TempDir.with_prefix("low")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let dir = "${base}/web"
+        let w = Watched {}
+        let cut = ""
+        provide { Sinks.Live(SinkConfig {}) } {
+            let h = Sinks.open(low_spec(dir, .None, 30_000, 1001))?
+            // Six pictures to a part, ten parts to a segment.
+            let seen = low_run(h, dir, 1_100, mut w)?
+            assert seen > 40
+            cut = std.sys.Fs.read_text("${dir}/index.m3u8")?
+            Sinks.abort(h)?
+        }
+        let before = parse_listed(cut) ?? { assert false; return }
+        let begun = before.open.clone() ?? { assert false; return }
+        assert before.segments.len() == 6 && before.segments[0].number > 0 && begun.parts.len() > 0
+        // A killed show has not joined those parts nor listed anything more.
+        std.sys.Fs.remove("${dir}/${segment_leaf(begun.number, true)}")?
+        std.sys.write_text("${dir}/index.m3u8", cut)?
+        assert hls_directory_ours(dir)
+        let again = resume_hls([dir.clone()])?
+        assert again == HlsResume { next: begun.number + 1, joined: true }
+        provide { Sinks.Live(SinkConfig {}) } {
+            let h = Sinks.open(low_spec(dir, .Some(again), 30_000, 1001))?
+            assert low_run(h, dir, 400, mut w)? > 10
+            Sinks.stop(h)?
+            let report = finish(h)?
+            assert report.status.phase == .Finished && report.log == ""
+        }
+        let end = std.sys.Fs.read_text("${dir}/index.m3u8")?
+        watch(mut w, dir, "the end")?
+        assert end.ends_with("#EXT-X-ENDLIST\n") && broken_parts(dir, end) == []
+        // One break, and its segments need the second encoder's first file.
+        assert w.breaks[w.breaks.len() - 1] == w.breaks[0] + 1 && end.contains(init_leaf(again.next))
+        // Old parts and segments have gone.
+        let files = std.sys.Fs.list(dir)?
+        assert files.filter({ e => part_number(e.name) is .Some(_) }).len() <= 6 * 11 && files.filter({ e => segment_number(e.name) is .Some(_) }).len() <= 14
+        assert !(files.any { e => e.name.ends_with(".tmp") })
+    } }
+}
+
+test "hls continuity: a directory goes from ordinary to low latency and back with new numbers only" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/web")?
+        note("/web", 0, 3)?
+        let first = follow_new(low_spec("/web", .Some(resume_hls(["/web"])?), 30, 1)) ?? { assert false; return }
+        assert first.next == 3 && first.list.segments.is_empty() && first.list.cuts == 3 && first.low.is_some() && !(std.sys.Fs.list("/web")?.any { e => e.name.ends_with(".ts") })
+    }
+    let bad = low_spec("/web", .None, 30, 1)
+    bad.encoder = .X265
+    assert (try check_sink_spec(bad)) is .Err(.InvalidSpec { .. })
+    bad.encoder = .X264
+    check_sink_spec(bad)?
+    bad.target = .Cmaf { dir: "/web" }
+    assert (try check_sink_spec(bad)) is .Err(.InvalidSpec { .. })
+    assert low_part_us(30, 1) == 200_000 && low_part_us(30_000, 1001) == 200_200 && low_part_us(25, 1) == 200_000 && low_part_us(24, 1) == 208_334
+    assert part_number("part-000012-003.m4s") == .Some((12, 3)) && part_number("part-000012.m4s") is .None && init_number("init-000001.mp4") == .Some(1) && init_number("init.mp4") is .None
+}

@@ -1,0 +1,61 @@
+namespace freemix.gateway
+
+// The larger pictures of the presenter's page. The desk below answers as the daemon does.
+
+/// Changes with `salt`, and has more than one part.
+priv fn slg_png(salt: u32) -> Vec<u8> {
+    let seed = salt
+    let pixels: Vec<u8> = []
+    for i in 0..320 * 180 * 4u64 { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); pixels.push(if i % 4 == 3 { 255 } else { (seed >> 24).to_u8() }) }
+    image.png_encode(image.Image { w: 320, h: 180, pixels: move pixels }) ?? []
+}
+
+/// Page 0 has a picture. Page 1 has none yet. The file of page 2 changes once while it is read,
+/// that of page 3 with every part, and page 4 is gone after its first part.
+priv layer SlidesLarge: freemix.ingress.Editors needs { freemix.ingress.Editors } {
+    let asked: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer { .Missing }
+    fn page_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
+        -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> {
+        if !(caller.role is .Operator | .Admin) || (try request.validate()).is_err() { return .Some(.Err(sl_refusal(request, "permission_denied"))) }
+        let n = asked.with { mut n => { n += 1; n } }
+        let small: freemix.protocol.PagedPageContent = .Thumbnail { width: 2, height: 1, data: image.qoi_encode(image.Image { w: 2, h: 1, pixels: [200, 10, 20, 255, 0, 90, 255, 255] }) ?? [] }
+        let content = move small
+        if request.picture is .Some(part) && request.page != 1 {
+            let salt: u64 = match request.page { 2 => std.num.min<u64>(n, 2), 3 => n, _ => 1 }
+            content = if request.page == 4 && part > 0 { .Unavailable } else { slg_part(slg_png(salt.to_u32()), part) }
+        }
+        .Some(.Ok(freemix.protocol.PagedPageMessage { request_id: request.request_id.clone(), input: request.input, page: request.page, content }))
+    }
+    ..
+}
+
+priv fn slg_part(png: Vec<u8>, part: u16) -> freemix.protocol.PagedPageContent {
+    let size = freemix.protocol.PAGED_PICTURE_PART_BYTES
+    let start = part.to_u64() * size
+    if start >= png.len() { return .Unavailable }
+    .Part(freemix.protocol.PagedPicturePart { width: 320, height: 180, digest: std.enc.hex_32(std.crypto.sha256(png.view_of())), bytes: png.len().to_u32(), part
+        parts: freemix.protocol.paged_picture_parts(png.len()).to_u16(), data: freemix.protocol.MonitorBytes { raw: png[start..std.num.min<u64>(png.len(), start + size)].to_vec() } })
+}
+
+test "web presenter: the larger picture comes in one answer, and the small one while there is none" {
+    for (page, large) in [(0u64, 1u32), (1, 0), (2, 2), (3, 0), (4, 0)] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+            MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+            freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+            provide { MixerMeters, SlidesLarge } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let jar = extract(authenticate(server, "switch"), COOKIE)
+                let shot = server.call(get("/presenter/picture?input=2&page=${page}", jar))
+                assert shot.status == 200 && shot.header("Content-Type") == .Some("image/png")
+                let picture = image.decode(shot.body, image.Caps { max_pixels: 960 * 540 })?
+                if large > 0 {
+                    assert slg_png(large).len() > 2 * freemix.protocol.PAGED_PICTURE_PART_BYTES && picture.w == 320 && picture.h == 180
+                    assert picture.pixels == image.decode(slg_png(large), image.Caps { max_pixels: 960 * 540 })?.pixels
+                } else { assert picture.w == 2 && picture.h == 1 && picture.pixels[0] == 200 }
+                let other = extract(authenticate(server, "watch"), COOKIE)
+                assert server.call(get("/presenter/picture?input=2&page=${page}", other)).status == 403
+            } } }
+        }
+    }
+}

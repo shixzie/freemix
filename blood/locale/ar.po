@@ -17,10 +17,6 @@ msgctxt "cli.6da2f35d8ccf"
 msgid "--as-admin applies only to cue commands"
 msgstr "لا ينطبق --as-admin إلا على أوامر cue"
 
-msgctxt "cli.3a08dbb3dd3a"
-msgid "--as-admin applies only to script create, edit, run and resume"
-msgstr "لا ينطبق --as-admin إلا على script create وedit وrun وresume"
-
 msgctxt "cli.f8435a462aa0"
 msgid "--bind does not fit this command; nothing was changed"
 msgstr "لا يناسب --bind هذا الأمر؛ لم يتغير شيء"
@@ -1669,6 +1665,34 @@ msgctxt "cli.b0ed1ab60dc9"
 msgid "keymap: {why}"
 msgstr "‏keymap: {why}"
 
+msgctxt "cli.406b95d87002"
+msgid "--replace belongs to import-vmix"
+msgstr "الخيار --replace خاص بـ import-vmix"
+
+msgctxt "cli.b386683ab855"
+msgid "the template cannot be read, or is too large"
+msgstr "تعذرت قراءة القالب أو أنه كبير جدًا"
+
+msgctxt "cli.bff2daad26a4"
+msgid "the template is not text"
+msgstr "القالب ليس نصًا"
+
+msgctxt "cli.7134dba88fcf"
+msgid "the template is damaged, or not one that vMix exported"
+msgstr "القالب تالف أو لم يصدّره vMix"
+
+msgctxt "cli.5849d66928d7"
+msgid "this is not a shortcut template of vMix"
+msgstr "هذا ليس قالب اختصارات من vMix"
+
+msgctxt "cli.095b0fa05fec"
+msgid "the template has too many shortcuts"
+msgstr "في القالب اختصارات كثيرة جدًا"
+
+msgctxt "cli.037d017fcba3"
+msgid "no shortcut of the template could be imported"
+msgstr "تعذر استيراد أي اختصار من القالب"
+
 msgctxt "cli.30a6840d9f9a"
 msgid "there are no keys to export"
 msgstr "لا توجد مفاتيح لتصديرها"
@@ -1717,8 +1741,8 @@ msgctxt "cli.580d6235d287"
 msgid "on= is mac, linux or windows"
 msgstr "قيمة on= هي mac أو linux أو windows"
 
-msgctxt "cli.9e7c94d0b585"
-msgid "give the file, then list, set, remove, template, import or export"
+msgctxt "cli.1682232c9a83"
+msgid "give the file, then list, set, remove, template, import, import-vmix or export"
 msgstr "اكتب الملف، ثم list أو set أو remove أو template أو import أو export"
 
 msgctxt "cli.c13043087071"
@@ -1729,8 +1753,8 @@ msgctxt "cli.6423f24cf93f"
 msgid "page= and --tile belong to set and remove"
 msgstr "يخص page= و--tile الأمرين set وremove"
 
-msgctxt "cli.053ecfa3d15e"
-msgid "say list, set KEYS ACTION, remove KEYS, template NAME, import FILE or export FILE"
+msgctxt "cli.e6562f00963f"
+msgid "say list, set KEYS ACTION, remove KEYS, template NAME, import FILE, import-vmix FILE or export FILE"
 msgstr "اكتب list أو set KEYS ACTION أو remove KEYS أو template NAME أو import FILE أو export FILE"
 
 msgctxt "cli.2080f6cedd48"
@@ -2088,10 +2112,6 @@ msgstr "مرة واحدة فقط. تحتاج الحالة إلى صلاحية ا
 msgctxt "cli.8780f4c16e54"
 msgid "Reading cues needs viewer access and firing them operator. Reading the mixer or a patch and moving"
 msgstr "تحتاج قراءة الإشارات إلى صلاحية المشاهد وإطلاقها إلى المشغّل. وتحتاج قراءة المازج أو التوصيل وتحريك"
-
-msgctxt "cli.3acdc10cdf91"
-msgid "its controls need audio or operator. Patch edits and aux names need graphics or admin."
-msgstr "عناصره إلى audio أو operator. وتحتاج تعديلات التوصيل وأسماء النواقل الإضافية إلى graphics أو admin."
 
 msgctxt "cli.c3abff0eba9f"
 msgid "patch show also works with graphics."
@@ -2996,6 +3016,14 @@ msgstr "يحرك كاميرا بدأت باستخدام --ptz. السرعات م
 msgctxt "cli.e1d336d1d8f3"
 msgid "Records every camera launched with --record-iso, each start as a new take"
 msgstr "يسجل كل كاميرا بدأت باستخدام --record-iso، وكل بدء لقطة جديدة"
+
+msgctxt "cli.fc458fd992f2"
+msgid "import-vmix takes the keyboard shortcuts of a template exported from vMix and names each one it cannot take, with the reason."
+msgstr "يأخذ import-vmix اختصارات لوحة المفاتيح من قالب صدّره vMix ويسمي كل اختصار لا يستطيع أخذه مع السبب."
+
+msgctxt "cli.870f64887045"
+msgid "A key that the file has already stays as it is, unless --replace. Controllers and the number pad are left out."
+msgstr "يبقى المفتاح الموجود في الملف كما هو إلا مع --replace. لا تُؤخذ وحدات التحكم ولوحة الأرقام."
 
 msgctxt "cli.0011f2ca5bff"
 msgid "Keys, clicks and wheel of one console. Studio reads keymap.json beside its preferences and follows a change."
@@ -4921,10 +4949,6 @@ msgctxt "web.656d5fad4f15"
 msgid "Lets this channel sound again at once."
 msgstr "يعيد صوت هذه القناة فورًا."
 
-msgctxt "web.226557783101"
-msgid "Takes this input out of solo."
-msgstr "يخرج هذا المدخل من العزل."
-
 msgctxt "web.09da2cf7cc26"
 msgid "This input sounds only while it is on air."
 msgstr "يُسمع هذا المدخل فقط وهو على الهواء."
@@ -5029,10 +5053,6 @@ msgctxt "web.8d32b24ef087"
 msgid "Shows the next channels."
 msgstr "يعرض القنوات التالية."
 
-msgctxt "web.a7ba6cdc231d"
-msgid "Turns off the solo of every input, on all pages."
-msgstr "يلغي عزل كل المدخلات في كل الصفحات."
-
 msgctxt "web.67c5d0082a82"
 msgid "Raises the chosen fader at once."
 msgstr "يرفع المنزلق المختار فورًا."
@@ -5041,9 +5061,49 @@ msgctxt "web.1099592929cd"
 msgid "Lowers the chosen fader at once."
 msgstr "يخفض المنزلق المختار فورًا."
 
-msgctxt "web.17451cf2627e"
-msgid "Silences this channel at once."
-msgstr "يُسكت هذه القناة فورًا."
+msgctxt "web.72b8ac277ec9"
+msgid "Silences this channel in every mix. Its own recordings, solo, headphones and intercom keys still carry it."
+msgstr "يُسكت هذه القناة في كل المزجات. وتظل تسجيلاتها الخاصة والاستماع المنفرد وسماعات الرأس ومفاتيح الاتصال الداخلي تنقلها."
+
+msgctxt "web.33a1610e4b4b"
+msgid "Group muted"
+msgstr "المجموعة مكتومة"
+
+msgctxt "web.5bbb573c22d6"
+msgid "Still heard in:"
+msgstr "ما زال مسموعًا في:"
+
+msgctxt "web.5364f2f2fc4f"
+msgid "solo"
+msgstr "الاستماع المنفرد"
+
+msgctxt "web.86d6e84ef9a2"
+msgid "headphones"
+msgstr "سماعات الرأس"
+
+msgctxt "web.437db751d088"
+msgid "ISO recording"
+msgstr "تسجيل ISO"
+
+msgctxt "web.811e0cac2144"
+msgid "its own recorded track"
+msgstr "مساره المسجَّل الخاص"
+
+msgctxt "web.c47b618e17c7"
+msgid "intercom"
+msgstr "الاتصال الداخلي"
+
+msgctxt "web.88b3ba1f35e8"
+msgid "the producer"
+msgstr "المنتج"
+
+msgctxt "web.c6fe18d71b0d"
+msgid "another input with this source"
+msgstr "مدخل آخر بهذا المصدر"
+
+msgctxt "guest.22617a0ce5eb"
+msgid "While you share your microphone, the studio can hear and record you, also when you are not in the show or muted there. To stop it, turn sharing off."
+msgstr "ما دمت تشارك الميكروفون، يستطيع الاستوديو أن يسمعك ويسجّلك، حتى إن لم تكن في البرنامج أو كنت مكتومًا فيه. لإيقاف ذلك، أوقف المشاركة."
 
 msgctxt "web.849c0025384d"
 msgid "Solos this input. In place, this changes Program."
@@ -5949,6 +6009,14 @@ msgctxt "draw.3dc9b010a5b9"
 msgid "Picture below"
 msgstr "الصورة في الأسفل"
 
+msgctxt "draw.36cc71c3a3d1"
+msgid "Input below"
+msgstr "المدخل في الأسفل"
+
+msgctxt "draw.c91b6bd05cb6"
+msgid "Choose an input"
+msgstr "اختر مدخلًا"
+
 msgctxt "draw.6e9a17ba4d70"
 msgid "No picture"
 msgstr "بلا صورة"
@@ -6453,10 +6521,6 @@ msgctxt "cli.45c5c679dcd9"
 msgid "Lists of Windows programs are read as they are: UTF-8, UTF-16 or Windows-1252, with backslashes. export prints UTF-8 text."
 msgstr "تُقرأ قوائم برامج Windows كما هي: UTF-8 أو UTF-16 أو Windows-1252، وبالشرطات المائلة العكسية. يطبع export نص UTF-8."
 
-msgctxt "cli.c1dcf3ee2eae"
-msgid "Checks this installation: programs, FFmpeg, languages, time zones, state folder and ports. It changes nothing."
-msgstr "يفحص هذا التثبيت: البرامج وFFmpeg واللغات والمناطق الزمنية ومجلد الحالة والمنافذ. لا يغير شيئًا."
-
 msgctxt "cli.278a8db55d5b"
 msgid "--files also compares the content of every installed file. The exit status is 0, or 1 if there are faults."
 msgstr "يقارن --files أيضًا محتوى كل ملف مثبت. حالة الخروج 0، أو 1 عند وجود أعطال."
@@ -6588,6 +6652,26 @@ msgstr "لا توجد مناطق زمنية في {a}؛ لا تعرف الساع�
 msgctxt "cli.fa47dd87925a"
 msgid "Install the system's package tzdata."
 msgstr "ثبّت حزمة النظام tzdata."
+
+msgctxt "cli.fd118ef97b8b"
+msgid "sound devices run at real-time priority"
+msgstr "تعمل أجهزة الصوت بأولوية الوقت الحقيقي"
+
+msgctxt "cli.a47f1b55c53c"
+msgid "sound devices run at real-time priority, given by RealtimeKit"
+msgstr "تعمل أجهزة الصوت بأولوية الوقت الحقيقي التي منحها RealtimeKit"
+
+msgctxt "cli.5b2b77310aec"
+msgid "sound devices run at raised priority"
+msgstr "تعمل أجهزة الصوت بأولوية مرفوعة"
+
+msgctxt "cli.398be0c6b646"
+msgid "sound devices run at ordinary priority; on a busy computer the sound can have gaps"
+msgstr "تعمل أجهزة الصوت بأولوية عادية؛ قد ينقطع الصوت على حاسوب مشغول"
+
+msgctxt "cli.17b9009f5139"
+msgid "Install the system's package rtkit, or give the user that runs freemixd the right to real-time priority."
+msgstr "ثبّت حزمة النظام rtkit، أو امنح المستخدم الذي يشغل freemixd حق أولوية الوقت الحقيقي."
 
 msgctxt "cli.280ecd93e848"
 msgid "no state folder is known"
@@ -6905,9 +6989,18 @@ msgctxt "web.f8ef60565d24"
 msgid "Frames without a new picture, input"
 msgstr "إطارات بلا صورة جديدة، المدخل"
 
+msgctxt "web.8aa6787932cb"
+msgid "Frames waiting, input"
+msgstr "إطارات في الانتظار، المدخل"
+
+msgctxt "web.57577f0088be"
+msgid "Memory for frames, input"
+msgstr "ذاكرة الإطارات، المدخل"
+
 msgctxt "web.c318507e98c5"
 msgid "Without a new picture in the last 10 s, input"
 msgstr "بلا صورة جديدة في آخر 10 ثوانٍ، المدخل"
+
 msgctxt "cli.36eaaaaa65fe"
 msgid "the LUT file was refused ({a}): {why}"
 msgstr "رُفض ملف LUT ‏({a}): {why}"
@@ -7103,3 +7196,1739 @@ msgstr "لا يوجد اتصال. تجري إعادة المحاولة…"
 msgctxt "web.232cba90736c"
 msgid "Intercom"
 msgstr "الاتصال الداخلي"
+
+msgctxt "web.04caf48d48d7"
+msgid "Color bars"
+msgstr "أشرطة الألوان"
+
+msgctxt "web.e230e5209a53"
+msgid "Program feed"
+msgstr "إشارة البرنامج"
+
+msgctxt "web.5f54233cc4da"
+msgid "Preview feed"
+msgstr "إشارة المعاينة"
+
+msgctxt "web.67fe1d6fbf78"
+msgid "Add an input"
+msgstr "إضافة مدخل"
+
+msgctxt "web.fa516e164f30"
+msgid "Add input"
+msgstr "إضافة المدخل"
+
+msgctxt "web.24b900dfcc8f"
+msgid "Open input"
+msgstr "فتح المدخل"
+
+msgctxt "web.5007cc538af2"
+msgid "Close input"
+msgstr "إغلاق المدخل"
+
+msgctxt "web.6c3109beee94"
+msgid "Replace source"
+msgstr "استبدال المصدر"
+
+msgctxt "web.95e154398a4b"
+msgid "Replace"
+msgstr "استبدال"
+
+msgctxt "web.c1b0d8fc750a"
+msgid "What the input shows. Cameras and streams appear here once an administrator admits them in Studio."
+msgstr "ما يعرضه المدخل. تظهر الكاميرات والبثوث هنا بعد أن يسمح بها مسؤول في Studio."
+
+msgctxt "web.7e96ad5a4775"
+msgid "Adds this input at the end of the show. Undo takes it away again."
+msgstr "يضيف هذا المدخل في نهاية العرض. التراجع يزيله مرة أخرى."
+
+msgctxt "web.3c006e02eee2"
+msgid "Gives this input the chosen source. Its name, sound and place stay."
+msgstr "يعطي هذا المدخل المصدر المختار. يبقى اسمه وصوته ومكانه."
+
+msgctxt "web.3e42bd48df64"
+msgid "Stops this input and frees its source. It stays in the show."
+msgstr "يوقف هذا المدخل ويحرر مصدره. يبقى في العرض."
+
+msgctxt "web.5a1ac8324b5b"
+msgid "Starts this input again from its source."
+msgstr "يشغّل هذا المدخل من مصدره مرة أخرى."
+
+msgctxt "web.f61af1dbedc1"
+msgid "Shows or hides the sources that this input can change to."
+msgstr "يُظهر أو يُخفي المصادر التي يمكن لهذا المدخل التبديل إليها."
+
+msgctxt "web.af5a94f4432b"
+msgid "this input is on air"
+msgstr "هذا المدخل على الهواء"
+
+msgctxt "web.3c8e0fde6fcc"
+msgid "Guests"
+msgstr "الضيوف"
+
+msgctxt "web.b99520f7c4ef"
+msgid "not known"
+msgstr "غير معروف"
+
+msgctxt "web.b24d6d33736e"
+msgid "ready"
+msgstr "جاهز"
+
+msgctxt "web.c4516269f15d"
+msgid "switched off"
+msgstr "مطفأ"
+
+msgctxt "web.bb4afe73b108"
+msgid "not allowed by the browser"
+msgstr "لا يسمح به المتصفح"
+
+msgctxt "web.ffa63583dfa6"
+msgid "missing"
+msgstr "غير موجود"
+
+msgctxt "web.22965568d22a"
+msgid "Connected"
+msgstr "متصل"
+
+msgctxt "web.81bbe1617107"
+msgid "Picture and sound arrive"
+msgstr "تصل الصورة والصوت"
+
+msgctxt "web.4824df643a2c"
+msgid "No picture or sound arrives"
+msgstr "لا تصل صورة ولا صوت"
+
+msgctxt "web.fd9b6df3cdbc"
+msgid "Delay"
+msgstr "التأخير"
+
+msgctxt "web.186352a881d0"
+msgid "Microphone"
+msgstr "الميكروفون"
+
+msgctxt "web.a9e0c7058512"
+msgid "Speaker"
+msgstr "مكبر الصوت"
+
+msgctxt "web.4ea5f8d4ac2c"
+msgid "The guest muted the microphone"
+msgstr "كتم الضيف ميكروفونه"
+
+msgctxt "web.68d4eeab9402"
+msgid "The guest switched the camera off"
+msgstr "أطفأ الضيف كاميرته"
+
+msgctxt "web.5ce90261899a"
+msgid "Lost packets"
+msgstr "الحزم المفقودة"
+
+msgctxt "web.91fbe4c855fb"
+msgid "Jitter"
+msgstr "تذبذب التأخير"
+
+msgctxt "web.3b0d0d305aa1"
+msgid "Sends"
+msgstr "يرسل"
+
+msgctxt "web.b72590d7bf0d"
+msgid "Receives"
+msgstr "يستقبل"
+
+msgctxt "web.dc1f5968b300"
+msgid "No report from the guest's browser yet"
+msgstr "لا يوجد تقرير من متصفح الضيف بعد"
+
+msgctxt "web.e6435621c223"
+msgid "What the guest sees and hears"
+msgstr "ما يراه الضيف ويسمعه"
+
+msgctxt "web.9a1c54f55e7c"
+msgid "Picture"
+msgstr "الصورة"
+
+msgctxt "web.6e9a17ba4d70"
+msgid "No picture"
+msgstr "بلا صورة"
+
+msgctxt "web.99321eefd347"
+msgid "Master without the guest's own voice"
+msgstr "الصوت الرئيسي بدون صوت الضيف نفسه"
+
+msgctxt "web.86df32cf524c"
+msgid "Headphones"
+msgstr "سماعات الرأس"
+
+msgctxt "web.b2439bcb8dee"
+msgid "Output"
+msgstr "المخرج"
+
+msgctxt "web.bb3d83ff198b"
+msgid "Bus"
+msgstr "الناقل"
+
+msgctxt "web.7942c4b04fad"
+msgid "Use this return"
+msgstr "استخدام هذا الإرجاع"
+
+msgctxt "web.e9463dccf054"
+msgid "Place"
+msgstr "المكان"
+
+msgctxt "web.dbd387b7e26a"
+msgid "May be on air"
+msgstr "يمكن أن يظهر على الهواء"
+
+msgctxt "web.ebe7db36e495"
+msgid "On hold"
+msgstr "قيد الانتظار"
+
+msgctxt "web.460b3a7da007"
+msgid "Chat"
+msgstr "الدردشة"
+
+msgctxt "web.8e685d5409b3"
+msgid "Hold"
+msgstr "وضع في الانتظار"
+
+msgctxt "web.8cdc577481e7"
+msgid "Waits to be admitted"
+msgstr "ينتظر السماح بالدخول"
+
+msgctxt "web.eb57f6ad3796"
+msgid "Admit"
+msgstr "سماح بالدخول"
+
+msgctxt "web.da3f271e4217"
+msgid "Admit on hold"
+msgstr "سماح بالدخول مع الانتظار"
+
+msgctxt "web.b7297226fd1f"
+msgid "Save name"
+msgstr "حفظ الاسم"
+
+msgctxt "web.c3812fc4acb8"
+msgid "Remove"
+msgstr "إزالة"
+
+msgctxt "web.dcfdcfa11574"
+msgid "Remove this guest now"
+msgstr "إزالة هذا الضيف الآن"
+
+msgctxt "web.4159125be57a"
+msgid "Guests need an operator."
+msgstr "يتطلب الضيوف مشغّلاً."
+
+msgctxt "web.27e232fd7b55"
+msgid "Guests are off, or the server has no TLS."
+msgstr "الضيوف معطلون أو لا يوجد TLS على الخادم."
+
+msgctxt "web.e1e04efce5b6"
+msgid "An administrator opens the lobby and makes invitation links in Studio, on the Guests page, or on this station's command line. Links are never shown here."
+msgstr "يفتح مسؤول غرفة الانتظار وينشئ روابط الدعوة في Studio، في صفحة الضيوف، أو من سطر الأوامر في هذه المحطة. لا تظهر الروابط هنا أبداً."
+
+msgctxt "web.cc9200cc14cc"
+msgid "The lobby is closed"
+msgstr "غرفة الانتظار مغلقة"
+
+msgctxt "web.fe7a91d33571"
+msgid "The lobby is closed."
+msgstr "غرفة الانتظار مغلقة."
+
+msgctxt "web.f53ce28a91bd"
+msgid "The lobby is open"
+msgstr "غرفة الانتظار مفتوحة"
+
+msgctxt "web.d5f86c82935f"
+msgid "Links that still work"
+msgstr "الروابط التي ما زالت تعمل"
+
+msgctxt "web.2ffe01d265d0"
+msgid "Admitted"
+msgstr "تم السماح لهم"
+
+msgctxt "web.3fad99b521aa"
+msgid "Nobody"
+msgstr "لا أحد"
+
+msgctxt "web.fa6152d50049"
+msgid "Opens the guest lobby: who waits, who is admitted and how their connection is."
+msgstr "يفتح غرفة انتظار الضيوف: من ينتظر ومن سُمح له وحالة اتصاله."
+
+msgctxt "web.d320af1eda7b"
+msgid "Admits this guest with microphone and camera allowed."
+msgstr "يسمح لهذا الضيف بالدخول مع السماح بالميكروفون والكاميرا."
+
+msgctxt "web.e4e9c1fc0bb0"
+msgid "Admits this guest without microphone and camera until you allow them."
+msgstr "يسمح لهذا الضيف بالدخول دون ميكروفون أو كاميرا حتى تسمح بهما."
+
+msgctxt "web.ddb12a36ba8a"
+msgid "Takes microphone, camera and shared screen away. The guest stays connected."
+msgstr "يمنع الميكروفون والكاميرا والشاشة المشتركة. يبقى الضيف متصلاً."
+
+msgctxt "web.ee5b7e1ba33f"
+msgid "this guest is on hold already"
+msgstr "هذا الضيف قيد الانتظار بالفعل"
+
+msgctxt "web.3fc661d87b58"
+msgid "Allows or mutes this guest's microphone. The guest's own mute always wins."
+msgstr "يسمح بميكروفون هذا الضيف أو يكتمه. كتم الضيف نفسه له الأولوية دائماً."
+
+msgctxt "web.2354a300a9f9"
+msgid "Allows or blocks this guest's camera."
+msgstr "يسمح بكاميرا هذا الضيف أو يمنعها."
+
+msgctxt "web.d4eb9d56209c"
+msgid "Allows or blocks this guest's chat messages."
+msgstr "يسمح برسائل دردشة هذا الضيف أو يمنعها."
+
+msgctxt "web.441d95e7ea32"
+msgid "Shows or hides the choice of picture and sound sent back to this guest."
+msgstr "يُظهر أو يُخفي اختيار الصورة والصوت المرسلين إلى هذا الضيف."
+
+msgctxt "web.5375a5128f52"
+msgid "The picture this guest sees."
+msgstr "الصورة التي يراها هذا الضيف."
+
+msgctxt "web.f44c460041d8"
+msgid "The sound this guest hears."
+msgstr "الصوت الذي يسمعه هذا الضيف."
+
+msgctxt "web.45e01eac2733"
+msgid "Sends the chosen picture and sound to this guest."
+msgstr "يرسل الصورة والصوت المختارين إلى هذا الضيف."
+
+msgctxt "web.c2adde6824de"
+msgid "Shows or hides the field for another name."
+msgstr "يُظهر أو يُخفي حقل الاسم الآخر."
+
+msgctxt "web.18a3f5e99b36"
+msgid "The name everybody sees, also the guest."
+msgstr "الاسم الذي يراه الجميع، والضيف أيضاً."
+
+msgctxt "web.5eae352cbcb6"
+msgid "Gives this guest the typed name."
+msgstr "يعطي هذا الضيف الاسم المكتوب."
+
+msgctxt "web.2422c53dd041"
+msgid "Shows or hides the button that removes this guest."
+msgstr "يُظهر أو يُخفي زر إزالة هذا الضيف."
+
+msgctxt "web.75c58b3583d3"
+msgid "Ends this guest's connection. They need a new link to come back."
+msgstr "ينهي اتصال هذا الضيف. يحتاج إلى رابط جديد للعودة."
+
+msgctxt "web.71e9d7f5669d"
+msgid "This is another lobby now. Nothing was done."
+msgstr "هذه غرفة انتظار أخرى الآن. لم يتم فعل شيء."
+
+msgctxt "web.22372d89fee2"
+msgid "There is no free place."
+msgstr "لا يوجد مكان شاغر."
+
+msgctxt "web.054b79ba0855"
+msgid "Admit the guest first."
+msgstr "اسمح للضيف بالدخول أولاً."
+
+msgctxt "web.1650ca3d4f6b"
+msgid "The guest's camera, microphone or speaker is not ready."
+msgstr "كاميرا الضيف أو ميكروفونه أو مكبر صوته غير جاهز."
+
+msgctxt "web.fa750fc278ab"
+msgid "This guest is gone."
+msgstr "غادر هذا الضيف."
+
+msgctxt "web.b53f45a471c5"
+msgid "The show refused this."
+msgstr "رفض العرض هذا."
+
+msgctxt "web.e8631ac31adc"
+msgid "Write a name of plain text that is not too long."
+msgstr "اكتب اسماً بنص عادي وغير طويل جداً."
+
+msgctxt "web.04d7b4833927"
+msgid "Messages"
+msgstr "الرسائل"
+
+msgctxt "web.f4b06ef6d3c8"
+msgid "To"
+msgstr "إلى"
+
+msgctxt "web.c7f937836f5d"
+msgid "Choose"
+msgstr "اختر"
+
+msgctxt "web.04ac31f6f0a2"
+msgid "Everyone admitted"
+msgstr "كل من سُمح لهم"
+
+msgctxt "web.2f77668a9dfb"
+msgid "Message"
+msgstr "الرسالة"
+
+msgctxt "web.f6f4688ff23d"
+msgid "Send"
+msgstr "إرسال"
+
+msgctxt "web.f42e0f66017d"
+msgid "No messages yet"
+msgstr "لا توجد رسائل بعد"
+
+msgctxt "web.13a7c655a7d4"
+msgid "Production"
+msgstr "فريق الإنتاج"
+
+msgctxt "web.ab8e18ef4ebe"
+msgid "production"
+msgstr "فريق الإنتاج"
+
+msgctxt "web.5d67991ae967"
+msgid "everyone"
+msgstr "الجميع"
+
+msgctxt "web.7058b14ed9a6"
+msgid "a group"
+msgstr "مجموعة"
+
+msgctxt "web.a6f54f4098f2"
+msgid "a guest who left"
+msgstr "ضيف غادر"
+
+msgctxt "web.fd60c459d03b"
+msgid "withdrawn"
+msgstr "مسحوبة"
+
+msgctxt "web.663ea1bfffe5"
+msgid "to"
+msgstr "إلى"
+
+msgctxt "web.24506d094965"
+msgid "On no intercom channel"
+msgstr "ليس على أي قناة اتصال داخلي"
+
+msgctxt "web.8fdb32ddbb0c"
+msgid "muted"
+msgstr "مكتوم"
+
+msgctxt "web.364183b29481"
+msgid "Speaking to a guest goes through the intercom in Studio."
+msgstr "التحدث إلى ضيف يتم عبر الاتصال الداخلي في Studio."
+
+msgctxt "web.2f65b99bd020"
+msgid "Listen to the intercom"
+msgstr "الاستماع إلى الاتصال الداخلي"
+
+msgctxt "web.c073d56b9b37"
+msgid "Who gets the message: one guest, or everyone who is admitted."
+msgstr "من يستلم الرسالة: ضيف واحد أو كل من سُمح لهم."
+
+msgctxt "web.25c021b4a534"
+msgid "The message. It appears on the guest's own page."
+msgstr "الرسالة. تظهر في صفحة الضيف نفسه."
+
+msgctxt "web.2c66bf3b0c18"
+msgid "Sends the message now. Enter does the same."
+msgstr "يرسل الرسالة الآن. مفتاح Enter يفعل الشيء نفسه."
+
+msgctxt "web.e82df00732b3"
+msgid "Too many messages. Wait a few seconds."
+msgstr "رسائل كثيرة جداً. انتظر بضع ثوانٍ."
+
+msgctxt "web.7f6bc1c9ec6c"
+msgid "Choose who gets the message."
+msgstr "اختر من يستلم الرسالة."
+
+msgctxt "web.5ecea5370dad"
+msgid "Write a message of up to 2000 bytes."
+msgstr "اكتب رسالة لا تتجاوز 2000 بايت."
+
+msgctxt "web.f57458280780"
+msgid "In the lobby"
+msgstr "في غرفة الانتظار"
+
+msgctxt "web.441c9009303b"
+msgid "Intercom channels"
+msgstr "قنوات الاتصال الداخلي"
+
+msgctxt "cli.ca0cd6d802eb"
+msgid "Streaming services:"
+msgstr "خدمات البث:"
+
+msgctxt "cli.0e972d269e11"
+msgid "Lists what streaming services publish about bitrates, keyframes and addresses. No service is contacted."
+msgstr "يعرض ما تنشره خدمات البث عن معدلات البت والإطارات المفتاحية والعناوين. لا يتم الاتصال بأي خدمة."
+
+msgctxt "cli.35b3d3fe7531"
+msgid "With a project, compares its stream targets with that. The exit status is 1 if one of them differs."
+msgstr "مع مشروع، يقارن وجهات البث فيه بذلك. تكون حالة الخروج 1 إذا اختلفت إحداها."
+
+msgctxt "cli.5bcad0d8463d"
+msgid "{a}, read on {b}: {c}"
+msgstr "{a}، قُرئ في {b}: {c}"
+
+msgctxt "cli.5d26a22adbd8"
+msgid "server: {a}"
+msgstr "الخادم: {a}"
+
+msgctxt "cli.3591269d578a"
+msgid "server: the one that its own page shows with the stream key"
+msgstr "الخادم: الذي تعرضه صفحة الخدمة مع مفتاح البث"
+
+msgctxt "cli.80a099437a9a"
+msgid "backup server: {a}"
+msgstr "الخادم الاحتياطي: {a}"
+
+msgctxt "cli.e799bcf38d29"
+msgid "{a}p, up to {b} pictures a second: least {c}, advised {d}, most {e} kb/s"
+msgstr "{a}p، حتى {b} صورة في الثانية: الأدنى {c}، الموصى به {d}، الأقصى {e} kb/s"
+
+msgctxt "cli.6694af52e7ab"
+msgid "a keyframe every {a} s, never more than {b} s apart"
+msgstr "إطار مفتاحي كل {a} ث، ولا يتجاوز الفاصل {b} ث أبدًا"
+
+msgctxt "cli.91291329a423"
+msgid "sound of at most {a} kb/s"
+msgstr "صوت لا يتجاوز {a} kb/s"
+
+msgctxt "cli.e40d51d4f294"
+msgid "a constant bitrate"
+msgstr "معدل بت ثابت"
+
+msgctxt "cli.1b9b8c8fa6ce"
+msgid "this project has no stream target"
+msgstr "لا توجد وجهة بث في هذا المشروع"
+
+msgctxt "cli.1bc12dbf20b9"
+msgid "target {a}: {b}"
+msgstr "الوجهة {a}: {b}"
+
+msgctxt "cli.59419651ed1b"
+msgid "backup of target {a}: {b}"
+msgstr "احتياطي الوجهة {a}: {b}"
+
+msgctxt "cli.b3d80aa09c69"
+msgid "not a service known here, nothing was compared"
+msgstr "ليست خدمة معروفة هنا، ولم تتم أي مقارنة"
+
+msgctxt "cli.e590aee0ca99"
+msgid "keeps to what the service publishes"
+msgstr "تلتزم بما تنشره الخدمة"
+
+msgctxt "cli.59498a8810a4"
+msgid "it takes rtmps:// only"
+msgstr "لا تقبل إلا rtmps://"
+
+msgctxt "cli.fec520aa10cf"
+msgid "the end of the address is not the published one"
+msgstr "نهاية العنوان ليست المنشورة"
+
+msgctxt "cli.3653d3a60e93"
+msgid "nothing is published for {a}p at {b} pictures a second"
+msgstr "لا شيء منشور لـ {a}p عند {b} صورة في الثانية"
+
+msgctxt "cli.f60c2f050613"
+msgid "{a} kb/s is below the {b} kb/s it asks for"
+msgstr "{a} kb/s أقل من {b} kb/s المطلوبة"
+
+msgctxt "cli.fec8ce12bfa0"
+msgid "{a} kb/s is above the {b} kb/s it takes"
+msgstr "{a} kb/s أعلى من {b} kb/s المقبولة"
+
+msgctxt "cli.11bdebaa17c7"
+msgid "{a} kb/s is above the {b} kb/s it advises"
+msgstr "{a} kb/s أعلى من {b} kb/s الموصى بها"
+
+msgctxt "cli.bf693f7b2974"
+msgid "keyframes come every {a} s, and it wants them every {b} s"
+msgstr "تأتي الإطارات المفتاحية كل {a} ث، والمطلوب كل {b} ث"
+
+msgctxt "cli.993b3637ceb1"
+msgid "sound of {a} kb/s is above the {b} kb/s it takes"
+msgstr "صوت {a} kb/s أعلى من {b} kb/s المقبولة"
+
+msgctxt "cli.6f9326098958"
+msgid "it asks for a constant bitrate"
+msgstr "تطلب معدل بت ثابتًا"
+
+msgctxt "cli.fd57dc7f20ff"
+msgid "With --sip-dial only the numbers listed there can be dialled; agents can dial no others in any case."
+msgstr "مع --sip-dial لا يمكن الاتصال إلا بالأرقام المذكورة فيه، ولا يستطيع الوكلاء الاتصال بغيرها في أي حال."
+
+msgctxt "cli.5b2c60be7540"
+msgid "encrypted means signalling and sound, as far as the caller's phone or the phone system, not beyond."
+msgstr "تعني encrypted أن الإشارات والصوت مشفّرة حتى هاتف المتصل أو المقسم، لا أبعد من ذلك."
+
+msgctxt "web.6a03885c2bd8"
+msgid "This title's file is read only when the server runs with --native-media."
+msgstr "لا يُقرأ ملف هذا العنوان إلا عندما يعمل الخادم مع --native-media."
+
+msgctxt "cli.795ca2653fff"
+msgid "No true peak of a stream or recording goes over it, from the next start of freemixd. A new show has -1 dBTP."
+msgstr "لا تتجاوزه أي ذروة حقيقية في بث أو تسجيل، ابتداءً من التشغيل التالي لـ freemixd. للعرض الجديد ‎-1 dBTP."
+
+msgctxt "cli.50b8dba16784"
+msgid "output-ceiling needs an output and its limit"
+msgstr "يحتاج output-ceiling إلى مخرج وحدّه"
+
+msgctxt "cli.8a9f78af2024"
+msgid "the output is stream, stream:ID, recording, recording:1 or recording:2"
+msgstr "المخرج هو stream أو stream:ID أو recording أو recording:1 أو recording:2"
+
+msgctxt "cli.f8651db9b332"
+msgid "the limit is off or -20 to 0 dBTP"
+msgstr "الحد هو off أو من ‎-20 إلى 0 dBTP"
+
+msgctxt "cli.f18d4fddb12f"
+msgid "script try ID tells what a script would do if it were started now. It runs on a copy: nothing goes on air or is saved."
+msgstr "يبيّن script try ID ما كان النص البرمجي سيفعله لو بدأ الآن. يعمل على نسخة: لا شيء يخرج على الهواء ولا يُحفظ."
+
+msgctxt "cli.ec12d63a7179"
+msgid "would do: {a}"
+msgstr "سينفّذ: {a}"
+
+msgctxt "cli.67829f1f36fe"
+msgid "not done, because the run fails: {a}"
+msgstr "لن يُنفَّذ لأن التشغيل يفشل: {a}"
+
+msgctxt "cli.d20bb824f134"
+msgid "waits {a} frames"
+msgstr "ينتظر {a} إطارًا"
+
+msgctxt "cli.fbd84f22998c"
+msgid "says: {a}"
+msgstr "يقول: {a}"
+
+msgctxt "cli.712760cff77b"
+msgid "refused: {a}"
+msgstr "مرفوض: {a}"
+
+msgctxt "cli.b04549313aaa"
+msgid "It is still being tried"
+msgstr "ما زالت التجربة جارية"
+
+msgctxt "cli.72685cc47c26"
+msgid "It ends by itself"
+msgstr "ينتهي من تلقاء نفسه"
+
+msgctxt "cli.b4c020326f00"
+msgid "It fails: {a}"
+msgstr "يفشل: {a}"
+
+msgctxt "cli.4f049aed72ba"
+msgid "It would go on; the trial stopped at its limit of {a}"
+msgstr "كان سيستمر؛ توقفت التجربة عند حدّها من {a}"
+
+msgctxt "cli.05aad3630a56"
+msgid "It took {a} frames, {b} waits, {c} instructions and {d} KiB of memory"
+msgstr "استغرق {a} إطارًا و{b} انتظارًا و{c} تعليمة و{d} كيبيبايت من الذاكرة"
+
+msgctxt "cli.3f99c93bc509"
+msgid "This was tried on a copy of the show at revision {a}. Nothing was changed"
+msgstr "جُرّب هذا على نسخة من العرض عند المراجعة {a}. لم يتغيّر شيء"
+
+msgctxt "cli.0d5a7b384bca"
+msgid "--as-admin applies only to script create, edit, try, run and resume"
+msgstr "لا ينطبق --as-admin إلا على script create وedit وtry وrun وresume"
+
+msgctxt "cli.14bcd6e70c53"
+msgid "the script was still being tried when the time was up; use a longer --timeout-ms or fewer seconds"
+msgstr "كانت تجربة النص البرمجي ما زالت جارية عند انتهاء الوقت؛ استخدم ‎--timeout-ms أطول أو ثواني أقل"
+
+msgctxt "cli.51d98df0a6af"
+msgid "the daemon gave this trial up; try the script again"
+msgstr "تخلّى الخادم عن هذه التجربة؛ جرّب النص البرمجي مرة أخرى"
+
+msgctxt "cli.155151a30313"
+msgid "a script is tried over 1 to 600 seconds of show time"
+msgstr "يُجرَّب النص البرمجي على مدى 1 إلى 600 ثانية من وقت العرض"
+
+msgctxt "cli.961f787b0cd3"
+msgid "checks"
+msgstr "عمليات الفحص"
+
+msgctxt "cli.d0b86af9dbd8"
+msgid "SIMD"
+msgstr "SIMD"
+
+msgctxt "cli.ab70166e35ec"
+msgid "an annotation"
+msgstr "تعليق توضيحي (annotation)"
+
+msgctxt "cli.e9e8d4b193cf"
+msgid "locals"
+msgstr "متغيرات محلية"
+
+msgctxt "cli.1fa6878a0543"
+msgid "operands"
+msgstr "معاملات"
+
+msgctxt "cli.5212cddeb84e"
+msgid "data segments"
+msgstr "مقاطع بيانات"
+
+msgctxt "cli.2b0768ea1853"
+msgid "element segments"
+msgstr "مقاطع عناصر"
+
+msgctxt "cli.274f2e9a4b40"
+msgid "globals"
+msgstr "متغيرات عامة"
+
+msgctxt "cli.d899e479b1dc"
+msgid "function bodies"
+msgstr "أجسام دوال"
+
+msgctxt "cli.4b4e49dd2de5"
+msgid "exports"
+msgstr "صادرات"
+
+msgctxt "cli.2fcef4b99cb2"
+msgid "imports"
+msgstr "واردات"
+
+msgctxt "cli.f528212a496d"
+msgid "parameters"
+msgstr "وسائط"
+
+msgctxt "cli.ef7d009c7e81"
+msgid "functions"
+msgstr "دوال"
+
+msgctxt "cli.d07dae88c376"
+msgid "an instruction in parentheses"
+msgstr "تعليمة بين قوسين"
+
+msgctxt "cli.11d6e9ef57c6"
+msgid "(func ...), (table ...), (memory ...) or (global ...)"
+msgstr "(func ...) أو (table ...) أو (memory ...) أو (global ...)"
+
+msgctxt "cli.9dbebe43c410"
+msgid "(else ...) or )"
+msgstr "(else ...) أو )"
+
+msgctxt "cli.919db406fbf4"
+msgid "type, import, func, table, memory, global, export, start, elem or data"
+msgstr "type أو import أو func أو table أو memory أو global أو export أو start أو elem أو data"
+
+msgctxt "cli.ac3bea82c612"
+msgid "ref.func or ref.null func"
+msgstr "ref.func أو ref.null func"
+
+msgctxt "cli.a49d20fe0fcc"
+msgid "func and names of functions, or funcref and expressions"
+msgstr "func وأسماء دوال، أو funcref وتعابير"
+
+msgctxt "cli.75ad9cbc6b85"
+msgid "(elem ...), or the table's size in front of funcref"
+msgstr "(elem ...) أو حجم الجدول قبل funcref"
+
+msgctxt "cli.2ce1e1e1efab"
+msgid ") to end {a}"
+msgstr ") لإنهاء {a}"
+
+msgctxt "cli.ab21b2168ab2"
+msgid "every import must stand before the first function, table, memory and global of the module"
+msgstr "يجب أن تسبق كل الواردات أول دالة وجدول وذاكرة ومتغير عام في الوحدة"
+
+msgctxt "cli.ca415c69607e"
+msgid "there is no such character"
+msgstr "لا يوجد مثل هذا المحرف"
+
+msgctxt "cli.f50d5ae0e427"
+msgid "this block has no name"
+msgstr "هذه الكتلة بلا اسم"
+
+msgctxt "cli.6e26aab00678"
+msgid "the type, every (param ...) and every (result ...) must stand before the first (local ...)"
+msgstr "يجب أن يسبق النوع وكل (param ...) وكل (result ...) أول (local ...)"
+
+msgctxt "cli.d54754904103"
+msgid "the offset is out of range: the most is 4294967295"
+msgstr "الإزاحة خارج النطاق: الحد الأقصى 4294967295"
+
+msgctxt "cli.06d3eb3ad6af"
+msgid "the alignment must be a power of two"
+msgstr "يجب أن تكون المحاذاة من قوى العدد اثنين"
+
+msgctxt "cli.3027fb036667"
+msgid "offset= must stand before align="
+msgstr "يجب أن يسبق offset= الخيار align="
+
+msgctxt "cli.ebeddab0c1ea"
+msgid "no open block is named {a}"
+msgstr "لا توجد كتلة مفتوحة باسم {a}"
+
+msgctxt "cli.40e3997aa542"
+msgid "no {a} is named {b}"
+msgstr "لا يوجد عنصر من نوع {a} باسم {b}"
+
+msgctxt "cli.e95cf16de3aa"
+msgid "expected a number behind {a}"
+msgstr "كان المتوقع رقمًا بعد {a}"
+
+msgctxt "cli.e66f6897e87b"
+msgid "every (param ...) must stand before the first (result ...)"
+msgstr "يجب أن يسبق كل (param ...) أول (result ...)"
+
+msgctxt "cli.46d616d3b2ed"
+msgid "a name needs at least one character behind the $"
+msgstr "يحتاج الاسم إلى محرف واحد على الأقل بعد $"
+
+msgctxt "cli.d4b3805ee516"
+msgid "{a} is out of range: the most is 4294967295"
+msgstr "{a} خارج النطاق: الحد الأقصى 4294967295"
+
+msgctxt "cli.473b3357e165"
+msgid "there are two locals or parameters named {a}"
+msgstr "يوجد متغيران محليان أو وسيطان باسم {a}"
+
+msgctxt "cli.f931225e8f4a"
+msgid "a module has at most one start function"
+msgstr "للوحدة دالة start واحدة على الأكثر"
+
+msgctxt "cli.86d2ab2e8e79"
+msgid "too many blocks inside each other"
+msgstr "كتل متداخلة أكثر من المسموح"
+
+msgctxt "cli.7ebd1054ac37"
+msgid "this end closes nothing"
+msgstr "لا تُغلق end هذه شيئًا"
+
+msgctxt "cli.4f08671c379f"
+msgid "this else belongs to no if"
+msgstr "لا تتبع else هذه أي if"
+
+msgctxt "cli.d8d408111262"
+msgid "there are two {a}s named {b}"
+msgstr "يوجد عنصران من نوع {a} باسم {b}"
+
+msgctxt "cli.58d1bbf7fb96"
+msgid "the parameters and results written here are not those of the type"
+msgstr "الوسائط والنتائج المكتوبة هنا ليست وسائط النوع ونتائجه"
+
+msgctxt "cli.04bb2941004e"
+msgid "expected end for the block of line {a}, found )"
+msgstr "كان المتوقع end للكتلة في السطر {a}، ووُجد )"
+
+msgctxt "cli.3e54b16d70c8"
+msgid "expected (then ...) in this if"
+msgstr "كان المتوقع (then ...) في هذه if"
+
+msgctxt "cli.eef00777b32e"
+msgid "a parameter may have no name here"
+msgstr "لا يجوز أن يكون للوسيط اسم هنا"
+
+msgctxt "cli.ea92013cd7e9"
+msgid "a name must be UTF-8: malformed UTF-8 encoding"
+msgstr "يجب أن يكون الاسم بترميز UTF-8: الترميز غير سليم"
+
+msgctxt "cli.7866dc096f3a"
+msgid "(then ...) stands only in (if ...)"
+msgstr "لا يرد (then ...) إلا داخل (if ...)"
+
+msgctxt "cli.e6d2c52bb226"
+msgid "(else ...) stands only behind (then ...)"
+msgstr "لا يرد (else ...) إلا بعد (then ...)"
+
+msgctxt "cli.d61f6095a6a7"
+msgid "expected (module ...), found an empty text"
+msgstr "كان المتوقع (module ...)، والنص فارغ"
+
+msgctxt "cli.2889dcee9e3c"
+msgid "this comment is never closed with ;)"
+msgstr "لم يُغلق هذا التعليق بالرمز ;)"
+
+msgctxt "cli.4f99fa554765"
+msgid "this character has no meaning here"
+msgstr "لا معنى لهذا المحرف هنا"
+
+msgctxt "cli.dd3fae623206"
+msgid "more than {a} parentheses inside each other"
+msgstr "أكثر من {a} من الأقواس المتداخلة"
+
+msgctxt "cli.a827f9cc40a1"
+msgid "a string may not hold a line break or another control character; write \\n, \\t or \\ and two hexadecimal digits"
+msgstr "لا يجوز أن يحوي النص سطرًا جديدًا أو محرف تحكم آخر؛ اكتب ‎\\n أو ‎\\t أو ‎\\ ورقمين ست عشريين"
+
+msgctxt "cli.ccdf6e1ddec2"
+msgid "a space is missing here"
+msgstr "تنقص مسافة هنا"
+
+msgctxt "cli.a4057c22a4f2"
+msgid "a comment starts with ;; or (;"
+msgstr "يبدأ التعليق بالرمز ;; أو (;"
+
+msgctxt "cli.585b5fee6dd2"
+msgid "the text is longer than {a} bytes"
+msgstr "النص أطول من {a} بايت"
+
+msgctxt "cli.752d112836c5"
+msgid "unexpected end"
+msgstr "نهاية غير متوقعة"
+
+msgctxt "cli.406d84ad9433"
+msgid "unexpected end of {a}"
+msgstr "نهاية غير متوقعة لـ {a}"
+
+msgctxt "cli.92b4ee979475"
+msgid "unexpected content after last section"
+msgstr "يوجد محتوى بعد القسم الأخير"
+
+msgctxt "cli.7a9f05f96742"
+msgid "section size mismatch"
+msgstr "حجم القسم غير مطابق"
+
+msgctxt "cli.b7212d9bd408"
+msgid "malformed {a}"
+msgstr "غير سليم البنية: {a}"
+
+msgctxt "cli.19a03291dc40"
+msgid "integer too large"
+msgstr "عدد صحيح أكبر من المسموح"
+
+msgctxt "cli.d8299f354a12"
+msgid "integer representation too long"
+msgstr "عدد صحيح مكتوب ببايتات أكثر من المسموح"
+
+msgctxt "cli.16fa61ea7a42"
+msgid "length out of bounds"
+msgstr "الطول خارج الحدود"
+
+msgctxt "cli.3b14c26a124d"
+msgid "illegal opcode"
+msgstr "رمز تعليمة غير صالح"
+
+msgctxt "cli.7f0493e6b001"
+msgid "{a} and {b} section have inconsistent lengths"
+msgstr "طولا القسمين {a} و{b} غير متطابقين"
+
+msgctxt "cli.9e5590821ae5"
+msgid "unknown binary version"
+msgstr "إصدار ثنائي غير معروف"
+
+msgctxt "cli.d3e3f8b3bbd3"
+msgid "magic header not detected"
+msgstr "لا يبدأ كما تبدأ وحدة WebAssembly"
+
+msgctxt "cli.584a95637b2a"
+msgid "start function"
+msgstr "دالة start غير صالحة"
+
+msgctxt "cli.02b6fd276138"
+msgid "multiple memories"
+msgstr "أكثر من ذاكرة واحدة"
+
+msgctxt "cli.0826e5864feb"
+msgid "size minimum must not be greater than maximum"
+msgstr "يجب ألا يزيد الحد الأدنى للحجم على الحد الأقصى"
+
+msgctxt "cli.df6b9b24bd72"
+msgid "memory size must be at most 65536 pages"
+msgstr "حجم الذاكرة 65536 صفحة على الأكثر"
+
+msgctxt "cli.6f3cbd86df75"
+msgid "unknown elem segment"
+msgstr "مقطع عناصر غير معروف"
+
+msgctxt "cli.3f70c49bbf3b"
+msgid "unknown data segment"
+msgstr "مقطع بيانات غير معروف"
+
+msgctxt "cli.889cddeccd55"
+msgid "alignment must not be larger than natural"
+msgstr "يجب ألا تزيد المحاذاة على المحاذاة الطبيعية"
+
+msgctxt "cli.bb50b09f4f31"
+msgid "END opcode expected"
+msgstr "تعليمة end ناقصة"
+
+msgctxt "cli.b6588935cc0a"
+msgid "zero byte expected"
+msgstr "كان المتوقع بايت صفر"
+
+msgctxt "cli.143b54d9fd16"
+msgid "too many locals"
+msgstr "متغيرات محلية أكثر من المسموح"
+
+msgctxt "cli.66bcadcbee88"
+msgid "else without if"
+msgstr "else بلا if"
+
+msgctxt "cli.7c979d9472d8"
+msgid "data count section required"
+msgstr "قسم عدد مقاطع البيانات ناقص"
+
+msgctxt "cli.fc2171b15086"
+msgid "Checks this installation: programs, FFmpeg, Chromium, LibreOffice, desktop, fonts, languages, time zones, state folder and ports. It changes nothing."
+msgstr "يفحص هذا التثبيت: البرامج وFFmpeg وChromium وLibreOffice وسطح المكتب والخطوط واللغات والمناطق الزمنية ومجلد الحالة والمنافذ. لا يغير شيئًا."
+
+msgctxt "cli.125940248de5"
+msgid "turned pictures"
+msgstr "الصور المدارة"
+
+msgctxt "cli.859f1462afde"
+msgid "interlaced sources"
+msgstr "المصادر المتشابكة"
+
+msgctxt "cli.c1b2d0837d91"
+msgid "recordings with several audio tracks"
+msgstr "التسجيلات ذات المسارات الصوتية المتعددة"
+
+msgctxt "cli.979b99afb63d"
+msgid "surround sound in streams"
+msgstr "الصوت المحيطي في البث"
+
+msgctxt "cli.90745c2a27b4"
+msgid "DVD discs and broadcast streams"
+msgstr "أقراص DVD وإشارات البث التلفزيوني"
+
+msgctxt "cli.b120d2f5fd02"
+msgid "ProRes files"
+msgstr "ملفات ProRes"
+
+msgctxt "cli.19eb4037cb9d"
+msgid "X11 screens"
+msgstr "شاشات X11"
+
+msgctxt "cli.cd2b54344f83"
+msgid "sound devices"
+msgstr "أجهزة الصوت"
+
+msgctxt "cli.fa4d296d6b50"
+msgid "cameras"
+msgstr "الكاميرات"
+
+msgctxt "cli.73cdcb53d1dd"
+msgid "RTSP cameras"
+msgstr "كاميرات RTSP"
+
+msgctxt "cli.d46f4f4b6410"
+msgid "UDP streams"
+msgstr "تدفقات UDP"
+
+msgctxt "cli.4e240a54b5a0"
+msgid "RTMP streams"
+msgstr "تدفقات RTMP"
+
+msgctxt "cli.e16f2018c3d2"
+msgid "HTTPS inputs"
+msgstr "مداخل HTTPS"
+
+msgctxt "cli.8e05bebdb839"
+msgid "{a} {b} is too old; FreeMix needs {c} or newer"
+msgstr "{a} {b} قديم جدًا؛ يحتاج FreeMix إلى {c} أو أحدث"
+
+msgctxt "cli.9bf034df2a1a"
+msgid "FFmpeg encodes picture and sound"
+msgstr "يرمّز FFmpeg الصورة والصوت"
+
+msgctxt "cli.9f61312b14bf"
+msgid "FFmpeg cannot encode a short test of picture and sound"
+msgstr "لا يستطيع FFmpeg ترميز اختبار قصير للصورة والصوت"
+
+msgctxt "cli.b4ff15a11a47"
+msgid "Install Chromium from the system's packages. A version from a snap does not work."
+msgstr "ثبّت Chromium من حزم النظام. لا تعمل نسخة snap."
+
+msgctxt "cli.f2e4d6b7983a"
+msgid "Chromium does not start: {a}"
+msgstr "لا يبدأ Chromium: {a}"
+
+msgctxt "cli.f6a1269a7b5e"
+msgid "Chromium {a} shows pages in its sandbox"
+msgstr "يعرض Chromium {a} الصفحات داخل بيئته المعزولة"
+
+msgctxt "cli.7e77df22a1fd"
+msgid "this system gives Chromium {a} no sandbox for this user; web pages do not start"
+msgstr "لا يمنح هذا النظام Chromium {a} بيئة معزولة لهذا المستخدم؛ فلا تبدأ صفحات الويب"
+
+msgctxt "cli.3fd55f8729e9"
+msgid "Do not run it as root. Allow user namespaces for Chromium, or install the package with its own sandbox helper."
+msgstr "لا تشغّله بحساب root. اسمح لـ Chromium بنطاقات أسماء المستخدمين، أو ثبّت الحزمة التي تتضمن مساعد العزل الخاص به."
+
+msgctxt "cli.e03665bb8027"
+msgid "Chromium {a} starts but shows no page"
+msgstr "يبدأ Chromium {a} لكنه لا يعرض أي صفحة"
+
+msgctxt "cli.0200c952cdd9"
+msgid "no Chromium found; web pages cannot be inputs"
+msgstr "لم يُعثر على Chromium؛ لا يمكن أن تكون صفحات الويب مداخل"
+
+msgctxt "cli.a10a1bcc2b89"
+msgid "the folder for temporary files cannot be written: {a}"
+msgstr "لا يمكن الكتابة في مجلد الملفات المؤقتة: {a}"
+
+msgctxt "cli.5a130431a72a"
+msgid "LibreOffice does not start: {a}"
+msgstr "لا يبدأ LibreOffice: {a}"
+
+msgctxt "cli.6f6a5779d2c2"
+msgid "Install LibreOffice Impress from the system's packages."
+msgstr "ثبّت LibreOffice Impress من حزم النظام."
+
+msgctxt "cli.a666bcf4e1ef"
+msgid "no LibreOffice; PowerPoint and OpenDocument files cannot be inputs"
+msgstr "لا يوجد LibreOffice؛ لا يمكن أن تكون ملفات PowerPoint وOpenDocument مداخل"
+
+msgctxt "cli.eb0f8812cd99"
+msgid "PDF pages are drawn by {a}"
+msgstr "يرسم صفحات PDF البرنامج {a}"
+
+msgctxt "cli.54f993b14b91"
+msgid "neither pdftoppm nor mutool; PDF files and presentations cannot be inputs"
+msgstr "لا يوجد pdftoppm ولا mutool؛ لا يمكن أن تكون ملفات PDF والعروض التقديمية مداخل"
+
+msgctxt "cli.029909186f94"
+msgid "Install the system's package poppler-utils."
+msgstr "ثبّت حزمة النظام poppler-utils."
+
+msgctxt "cli.7bf676339e69"
+msgid "converters run without any network"
+msgstr "تعمل برامج التحويل من دون أي شبكة"
+
+msgctxt "cli.fa14e627ee54"
+msgid "this system forbids network namespaces; only the converters' own settings keep them off the network"
+msgstr "يمنع هذا النظام نطاقات أسماء الشبكة؛ لا يبعد برامج التحويل عن الشبكة إلا إعداداتها"
+
+msgctxt "cli.c3eb6c6e7662"
+msgid "PipeWire answers, with devices and streams: {a}"
+msgstr "يستجيب PipeWire، وعدد الأجهزة والتدفقات: {a}"
+
+msgctxt "cli.829c4fea3578"
+msgid "no PipeWire for this user; there are no virtual cameras, desktop sound or Wayland screens"
+msgstr "لا يوجد PipeWire لهذا المستخدم؛ فلا كاميرات افتراضية ولا صوت لسطح المكتب ولا شاشات Wayland"
+
+msgctxt "cli.090d266245ab"
+msgid "Run freemixd in the desktop session of the user, with PipeWire installed."
+msgstr "شغّل freemixd في جلسة سطح المكتب للمستخدم، مع تثبيت PipeWire."
+
+msgctxt "cli.25ad52ea974a"
+msgid "PipeWire does not answer as expected"
+msgstr "لا يستجيب PipeWire كما هو متوقع"
+
+msgctxt "cli.6533d30a51b8"
+msgid "Install xdg-desktop-portal with the part for this desktop: GNOME, KDE or wlroots."
+msgstr "ثبّت xdg-desktop-portal مع الجزء الخاص بسطح المكتب هذا: GNOME أو KDE أو wlroots."
+
+msgctxt "cli.4e927e846505"
+msgid "no desktop session for this user; Wayland screens and system-wide keys need one"
+msgstr "لا توجد جلسة سطح مكتب لهذا المستخدم؛ تحتاج إليها شاشات Wayland والمفاتيح العامة للنظام"
+
+msgctxt "cli.319877c317c1"
+msgid "the desktop's portal shares screens, version {a}"
+msgstr "تشارك بوابة سطح المكتب الشاشات، الإصدار {a}"
+
+msgctxt "cli.1dc6d2470919"
+msgid "the desktop's portal gives system-wide keys, version {a}"
+msgstr "تتيح بوابة سطح المكتب المفاتيح العامة للنظام، الإصدار {a}"
+
+msgctxt "cli.479e98442a0b"
+msgid "the desktop's portal shares no screens; Wayland screens cannot be inputs"
+msgstr "لا تشارك بوابة سطح المكتب أي شاشات؛ لا يمكن أن تكون شاشات Wayland مداخل"
+
+msgctxt "cli.fd3e761cfa6b"
+msgid "the desktop's portal gives no system-wide keys; under Wayland they do not work"
+msgstr "لا تتيح بوابة سطح المكتب المفاتيح العامة للنظام؛ فهي لا تعمل تحت Wayland"
+
+msgctxt "cli.78f9191b9d8c"
+msgid "fc-list does not run; the fonts for web pages and presentations are unknown"
+msgstr "لا يعمل fc-list؛ خطوط صفحات الويب والعروض التقديمية غير معروفة"
+
+msgctxt "cli.44b8fd60ee71"
+msgid "Install the system's package fontconfig."
+msgstr "ثبّت حزمة النظام fontconfig."
+
+msgctxt "cli.88eb2684786d"
+msgid "no system font for this script, which web pages and presentations may need: {why}"
+msgstr "لا يوجد خط في النظام لهذه الكتابة، وقد تحتاج إليه صفحات الويب والعروض التقديمية: {why}"
+
+msgctxt "cli.2d38c456a2ec"
+msgid "Latin"
+msgstr "اللاتينية"
+
+msgctxt "cli.bafb66f32cd7"
+msgid "Arabic"
+msgstr "العربية"
+
+msgctxt "cli.33e00df2aac3"
+msgid "Hebrew"
+msgstr "العبرية"
+
+msgctxt "cli.c2ce0b675d60"
+msgid "Cyrillic"
+msgstr "السيريلية"
+
+msgctxt "cli.5c74e5b8100c"
+msgid "Greek"
+msgstr "اليونانية"
+
+msgctxt "cli.bc8e60072191"
+msgid "Devanagari"
+msgstr "الديفاناغارية"
+
+msgctxt "cli.8a9779f42128"
+msgid "Chinese"
+msgstr "الصينية"
+
+msgctxt "cli.be4ee906d3ef"
+msgid "Japanese"
+msgstr "اليابانية"
+
+msgctxt "cli.04656c6fe003"
+msgid "Korean"
+msgstr "الكورية"
+
+msgctxt "cli.4030f0c0b99b"
+msgid "emoji"
+msgstr "الرموز التعبيرية"
+
+msgctxt "cli.81a408593930"
+msgid "Install the system's Noto fonts."
+msgstr "ثبّت خطوط Noto من حزم النظام."
+
+msgctxt "cli.4e18420e696a"
+msgid "system fonts for every script looked for: {a}"
+msgstr "توجد خطوط في النظام لكل الكتابات المطلوبة: {a}"
+
+msgctxt "cli.5a610f769a5c"
+msgid "Linux {a} is older than {b}, the oldest that FreeMix was tried on"
+msgstr "Linux {a} أقدم من {b}، وهو أقدم إصدار جُرّب عليه FreeMix"
+
+msgctxt "cli.7b16391ebcd2"
+msgid "freemixd runs as another user, process {a}; its release cannot be seen"
+msgstr "يعمل freemixd بحساب مستخدم آخر، العملية {a}؛ لا يمكن رؤية إصداره"
+
+msgctxt "cli.2da82db052b7"
+msgid "Run doctor as the user that runs freemixd, or as root."
+msgstr "شغّل doctor بحساب المستخدم الذي يشغّل freemixd، أو بحساب root."
+
+msgctxt "cli.55c31ea39a93"
+msgid "the running freemixd, process {a}, is still release {b}, and {c} is installed"
+msgstr "ما زال freemixd العامل، العملية {a}، بالإصدار {b}، والإصدار المثبت هو {c}"
+
+msgctxt "cli.77c7fc307f94"
+msgid "the running freemixd, process {a}, is from before the last installation"
+msgstr "يعود freemixd العامل، العملية {a}، إلى ما قبل آخر تثبيت"
+
+msgctxt "cli.7af55fbd9650"
+msgid "The show goes on with the old programs. When no show is on, restart it: systemctl restart freemix"
+msgstr "يستمر العرض بالبرامج القديمة. أعد التشغيل حين لا يكون هناك عرض: systemctl restart freemix"
+
+msgctxt "cli.c0fb1671a025"
+msgid "another freemixd runs, process {a}: {b}"
+msgstr "يعمل freemixd آخر، العملية {a}: {b}"
+
+msgctxt "cli.f970a95d8e86"
+msgid "freemixd runs from this installation, process {a}"
+msgstr "يعمل freemixd من هذا التثبيت، العملية {a}"
+
+msgctxt "draw.1291b6305d2b"
+msgid "Opens the operator’s page. Your marks stay."
+msgstr "يفتح صفحة المشغّل. تبقى علاماتك."
+
+msgctxt "draw.af78aef69695"
+msgid "Draws a free line where you drag."
+msgstr "يرسم خطًا حرًا حيث تسحب."
+
+msgctxt "draw.cacbb67c8f49"
+msgid "Draws a wide line that lets the picture through."
+msgstr "يرسم خطًا عريضًا تظهر الصورة من خلاله."
+
+msgctxt "draw.43e2f014ccb3"
+msgid "Draws a straight line from where you press to where you let go."
+msgstr "يرسم خطًا مستقيمًا من موضع الضغط إلى موضع الإفلات."
+
+msgctxt "draw.6ba72b027b48"
+msgid "Draws an arrow. Its head is where you let go."
+msgstr "يرسم سهمًا، ورأسه حيث تفلت."
+
+msgctxt "draw.65af9df05046"
+msgid "Draws a box between two corners."
+msgstr "يرسم مربعًا بين زاويتين."
+
+msgctxt "draw.ae5c94a4ba7c"
+msgid "Draws a circle or oval inside the box that you drag."
+msgstr "يرسم دائرة أو شكلًا بيضاويًا داخل المربع الذي تسحبه."
+
+msgctxt "draw.27f933ba30c6"
+msgid "Places the words from the field beside it where you tap."
+msgstr "يضع كلمات الحقل المجاور حيث تنقر."
+
+msgctxt "draw.1ff83e3a4c7f"
+msgid "Rubs out parts of your own marks."
+msgstr "يمحو أجزاء من علاماتك أنت."
+
+msgctxt "draw.b436c540c632"
+msgid "Removes the whole mark that you tap, if it is yours."
+msgstr "يزيل العلامة التي تنقرها كاملة إن كانت لك."
+
+msgctxt "draw.66219ca2d296"
+msgid "Shows a dot under your finger that leaves no mark."
+msgstr "يعرض نقطة تحت إصبعك لا تترك أثرًا."
+
+msgctxt "draw.8d08437ae14d"
+msgid "Places the image chosen below where you tap."
+msgstr "يضع الصورة المختارة في الأسفل حيث تنقر."
+
+msgctxt "draw.2591688d2524"
+msgid "The words that the next tap places, up to 100 letters."
+msgstr "الكلمات التي تضعها النقرة التالية، حتى 100 حرف."
+
+msgctxt "draw.3f7f09b5d17e"
+msgid "Draws the next marks in this color."
+msgstr "يرسم العلامات التالية بهذا اللون."
+
+msgctxt "draw.81e25f26a4b1"
+msgid "Sets how thick the next marks are."
+msgstr "يحدد سماكة العلامات التالية."
+
+msgctxt "draw.f9fef6f138e1"
+msgid "While it is on, new marks go away by themselves after 5 seconds."
+msgstr "ما دام مفعّلًا، تختفي العلامات الجديدة من تلقاء نفسها بعد 5 ثوانٍ."
+
+msgctxt "draw.64c03e12ad26"
+msgid "Takes back your last mark. The marks of others stay."
+msgstr "يتراجع عن آخر علامة لك. تبقى علامات الآخرين."
+
+msgctxt "draw.32a9c96ad0d3"
+msgid "Brings back the mark that you last undid."
+msgstr "يعيد آخر علامة تراجعت عنها."
+
+msgctxt "draw.600dcada03cd"
+msgid "Removes all your own marks at once."
+msgstr "يزيل كل علاماتك دفعة واحدة."
+
+msgctxt "draw.d5bbec75f87b"
+msgid "Shows no picture under the marks. This saves data."
+msgstr "لا يعرض صورة تحت العلامات. هذا يوفر البيانات."
+
+msgctxt "draw.ac736fb1819d"
+msgid "Shows Program under the marks, on this device only."
+msgstr "يعرض البرنامج تحت العلامات، على هذا الجهاز فقط."
+
+msgctxt "draw.3daf56cd33ba"
+msgid "Shows the preview under the marks, on this device only."
+msgstr "يعرض المعاينة تحت العلامات، على هذا الجهاز فقط."
+
+msgctxt "draw.fbef7d1be4d3"
+msgid "Shows everyone’s marks in the show."
+msgstr "يعرض علامات الجميع في العرض."
+
+msgctxt "draw.9ae5e3680f43"
+msgid "Hides everyone’s marks from the show. They are kept."
+msgstr "يخفي علامات الجميع من العرض. لا تُحذف."
+
+msgctxt "draw.69c9c235043e"
+msgid "Removes the marks of everyone at once."
+msgstr "يزيل علامات الجميع دفعة واحدة."
+
+msgctxt "draw.d71e449e981e"
+msgid "Opens the page where this device signs in."
+msgstr "يفتح الصفحة التي يسجّل فيها هذا الجهاز الدخول."
+
+msgctxt "guest.2a22246e9a1b"
+msgid "The name that the producer and the other guests see."
+msgstr "الاسم الذي يراه المنتج والضيوف الآخرون."
+
+msgctxt "guest.f988677e9335"
+msgid "The six digits that came with your invitation."
+msgstr "الأرقام الستة التي وصلت مع دعوتك."
+
+msgctxt "guest.cbd739c5a8cf"
+msgid "Tells the producer that you are here. Nobody sees or hears you yet."
+msgstr "يخبر المنتج أنك هنا. لا أحد يراك أو يسمعك بعد."
+
+msgctxt "guest.5114f71385f9"
+msgid "Moves your place to this tab. The other tab stops."
+msgstr "ينقل مكانك إلى علامة التبويب هذه. تتوقف الأخرى."
+
+msgctxt "guest.a41df59e63b8"
+msgid "Lets this page use your microphone. Your browser asks you first."
+msgstr "يسمح لهذه الصفحة باستخدام الميكروفون. يسألك المتصفح أولًا."
+
+msgctxt "guest.b76529832bcd"
+msgid "Turns your microphone off here. The studio no longer hears you."
+msgstr "يوقف الميكروفون هنا. لا يعود الاستوديو يسمعك."
+
+msgctxt "guest.3175f8275303"
+msgid "Lets the studio hear you, or mutes you. It works once the producer allows it."
+msgstr "يتيح للاستوديو سماعك أو يكتم صوتك. يعمل بعد أن يسمح به المنتج."
+
+msgctxt "guest.0bfa421cf56e"
+msgid "Chooses which microphone is used."
+msgstr "يختار الميكروفون المستخدم."
+
+msgctxt "guest.80cf883e6edd"
+msgid "Lets this page use your camera. Only you see the picture at first."
+msgstr "يسمح لهذه الصفحة باستخدام الكاميرا. أنت وحدك ترى الصورة في البداية."
+
+msgctxt "guest.442cc1e4f3de"
+msgid "Turns your camera off here. The studio no longer sees you."
+msgstr "يوقف الكاميرا هنا. لا يعود الاستوديو يراك."
+
+msgctxt "guest.7c794e67c33b"
+msgid "Lets the studio see you, or hides you. It works once the producer allows it."
+msgstr "يتيح للاستوديو رؤيتك أو يخفيك. يعمل بعد أن يسمح به المنتج."
+
+msgctxt "guest.8b40c64a092d"
+msgid "Chooses which camera is used."
+msgstr "يختار الكاميرا المستخدمة."
+
+msgctxt "guest.cd619eaf71aa"
+msgid "Plays a short sound on this device, so that you can set the volume."
+msgstr "يشغّل صوتًا قصيرًا على هذا الجهاز لتضبط مستوى الصوت."
+
+msgctxt "guest.09520d8fd8a8"
+msgid "Tells the producer that your speaker works."
+msgstr "يخبر المنتج أن مكبر الصوت لديك يعمل."
+
+msgctxt "guest.426bf636864b"
+msgid "Starts sound and picture with the studio. It is off until the producer admits you."
+msgstr "يبدأ الصوت والصورة مع الاستوديو. يبقى معطّلًا حتى يقبلك المنتج."
+
+msgctxt "guest.63b4aaf7e2e8"
+msgid "Chooses who gets your message. The producer reads all of them."
+msgstr "يختار من يتلقى رسالتك. يقرأ المنتج كل الرسائل."
+
+msgctxt "guest.cc3e7c074154"
+msgid "Your message, up to 500 letters."
+msgstr "رسالتك، حتى 500 حرف."
+
+msgctxt "guest.eca036c01689"
+msgid "Sends the message. It cannot be taken back."
+msgstr "يرسل الرسالة. لا يمكن سحبها."
+
+msgctxt "guest.90da1e4653c6"
+msgid "Ends your visit and turns camera and microphone off. You need the invitation to come back."
+msgstr "ينهي زيارتك ويوقف الكاميرا والميكروفون. تحتاج إلى الدعوة للعودة."
+
+msgctxt "web.42a009526058"
+msgid "Opens the operator’s page."
+msgstr "يفتح صفحة المشغّل."
+
+msgctxt "web.d71e449e981e"
+msgid "Opens the page where this device signs in."
+msgstr "يفتح الصفحة التي يسجّل فيها هذا الجهاز الدخول."
+
+msgctxt "web.aefc53649f6f"
+msgid "Opens the list of messages again."
+msgstr "يفتح قائمة الرسائل من جديد."
+
+msgctxt "web.5111ec551103"
+msgid "Loads the messages again now."
+msgstr "يحمّل الرسائل من جديد الآن."
+
+msgctxt "web.8e6b5dc1bd3f"
+msgid "Loads the messages again every 5 seconds."
+msgstr "يحمّل الرسائل من جديد كل 5 ثوانٍ."
+
+msgctxt "web.3aca96700b00"
+msgid "Keeps the page as it is until you refresh it."
+msgstr "يبقي الصفحة كما هي حتى تحدّثها."
+
+msgctxt "web.410e589a044f"
+msgid "Shows the oldest waiting messages again."
+msgstr "يعرض أقدم الرسائل المنتظرة من جديد."
+
+msgctxt "web.a417a36c389c"
+msgid "Shows more waiting messages."
+msgstr "يعرض مزيدًا من الرسائل المنتظرة."
+
+msgctxt "web.d99e340210f6"
+msgid "Lets messages fill the title again, in place of what somebody typed."
+msgstr "يتيح للرسائل ملء العنوان من جديد بدل ما كتبه أحدهم."
+
+msgctxt "web.3030f3b36ba5"
+msgid "Takes the message that is on air off at once."
+msgstr "يزيل فورًا الرسالة المعروضة على الهواء."
+
+msgctxt "web.255333672176"
+msgid "Allows this message on air. It does not show it yet."
+msgstr "يسمح بعرض هذه الرسالة على الهواء. لا يعرضها بعد."
+
+msgctxt "web.74b5d9a1b64a"
+msgid "Removes this message from the list. The author is not told."
+msgstr "يزيل هذه الرسالة من القائمة. لا يُبلَّغ الكاتب."
+
+msgctxt "web.61ea27357bd3"
+msgid "Removes this message, and refuses all that this author sends from now on."
+msgstr "يزيل هذه الرسالة ويرفض كل ما يرسله هذا الكاتب من الآن."
+
+msgctxt "web.44a4b8f92793"
+msgid "Lets new messages of this author in again."
+msgstr "يقبل الرسائل الجديدة لهذا الكاتب من جديد."
+
+msgctxt "web.bf87880239a5"
+msgid "Makes this message ready for air again."
+msgstr "يجعل هذه الرسالة جاهزة للهواء من جديد."
+
+msgctxt "web.517bd67a8562"
+msgid "Shows this message in the title now."
+msgstr "يعرض هذه الرسالة في العنوان الآن."
+
+msgctxt "web.43d386ceb8bb"
+msgid "Shows this message in turn with the others."
+msgstr "يعرض هذه الرسالة بالتناوب مع غيرها."
+
+msgctxt "web.68e54b36304a"
+msgid "Takes this message out of the turns. It stays approved."
+msgstr "يخرج هذه الرسالة من التناوب. تبقى مقبولة."
+
+msgctxt "web.042e6360a68e"
+msgid "Keeps this message off the air, and takes it off if it is on."
+msgstr "يبقي هذه الرسالة خارج الهواء، ويزيلها إن كانت معروضة."
+
+msgctxt "web.c349665beb1b"
+msgid "The digits that the studio gave you."
+msgstr "الأرقام التي أعطاك إياها الاستوديو."
+
+msgctxt "web.f7c159661b9c"
+msgid "Checks the PIN and starts the picture."
+msgstr "يتحقق من رمز PIN ويبدأ الصورة."
+
+msgctxt "draw.f6dd4f311da9"
+msgid "This button is not set up, or cannot run now."
+msgstr "هذا الزر غير مُعَدّ أو لا يمكن تشغيله الآن."
+
+msgctxt "draw.e06ad8fe0a87"
+msgid "Runs what the operator put on this button."
+msgstr "ينفّذ ما وضعه المشغّل على هذا الزر."
+
+msgctxt "draw.595a6fc73921"
+msgid "Chooses this image for the next taps."
+msgstr "يختار هذه الصورة للنقرات التالية."
+
+msgctxt "guest.729c2b275364"
+msgid "Shows this page in the other language."
+msgstr "يعرض هذه الصفحة باللغة الأخرى."
+
+msgctxt "draw.729c2b275364"
+msgid "Shows this page in the other language."
+msgstr "يعرض هذه الصفحة باللغة الأخرى."
+
+msgctxt "guest.00b5f96afa01"
+msgid "Explains the controls and keys of this page. A page that updates itself pauses."
+msgstr "يشرح عناصر التحكم والمفاتيح في هذه الصفحة. تتوقف الصفحة التي تحدّث نفسها مؤقتًا."
+
+msgctxt "draw.00b5f96afa01"
+msgid "Explains the controls and keys of this page. A page that updates itself pauses."
+msgstr "يشرح عناصر التحكم والمفاتيح في هذه الصفحة. تتوقف الصفحة التي تحدّث نفسها مؤقتًا."
+
+msgctxt "guest.76f287ebc30f"
+msgid "Closes the help and goes back to the page."
+msgstr "يغلق المساعدة ويعود إلى الصفحة."
+
+msgctxt "draw.76f287ebc30f"
+msgid "Closes the help and goes back to the page."
+msgstr "يغلق المساعدة ويعود إلى الصفحة."
+
+msgctxt "guest.4606f87785c4"
+msgid "Turns the keys on or off in this browser. Voice control may press them by mistake."
+msgstr "يشغّل المفاتيح أو يوقفها في هذا المتصفح. قد يضغطها التحكم الصوتي خطأً."
+
+msgctxt "draw.4606f87785c4"
+msgid "Turns the keys on or off in this browser. Voice control may press them by mistake."
+msgstr "يشغّل المفاتيح أو يوقفها في هذا المتصفح. قد يضغطها التحكم الصوتي خطأً."
+
+msgctxt "guest.b79cac926e0b"
+msgid "Help"
+msgstr "مساعدة"
+
+msgctxt "draw.b79cac926e0b"
+msgid "Help"
+msgstr "مساعدة"
+
+msgctxt "guest.88f2b69280f6"
+msgid "Close help"
+msgstr "إغلاق المساعدة"
+
+msgctxt "draw.88f2b69280f6"
+msgid "Close help"
+msgstr "إغلاق المساعدة"
+
+msgctxt "guest.5cb512fdb80f"
+msgid "Help for this page"
+msgstr "مساعدة لهذه الصفحة"
+
+msgctxt "draw.5cb512fdb80f"
+msgid "Help for this page"
+msgstr "مساعدة لهذه الصفحة"
+
+msgctxt "guest.c3b61b9b9996"
+msgid "Each control explains itself: hold the pointer over it, or have a screen reader read its description. Tab moves on, and Enter or Space presses a button."
+msgstr "يشرح كل عنصر تحكم نفسه: أبقِ المؤشر فوقه أو دع قارئ الشاشة يقرأ وصفه. ينتقل Tab إلى التالي، ويضغط Enter أو المسافة الزر."
+
+msgctxt "draw.c3b61b9b9996"
+msgid "Each control explains itself: hold the pointer over it, or have a screen reader read its description. Tab moves on, and Enter or Space presses a button."
+msgstr "يشرح كل عنصر تحكم نفسه: أبقِ المؤشر فوقه أو دع قارئ الشاشة يقرأ وصفه. ينتقل Tab إلى التالي، ويضغط Enter أو المسافة الزر."
+
+msgctxt "guest.f0d66a79c138"
+msgid "Keys"
+msgstr "المفاتيح"
+
+msgctxt "draw.f0d66a79c138"
+msgid "Keys"
+msgstr "المفاتيح"
+
+msgctxt "guest.eb7963389590"
+msgid "Press a key alone. Keys do nothing while you type in a field."
+msgstr "اضغط مفتاحًا وحده. لا تعمل المفاتيح أثناء الكتابة في حقل."
+
+msgctxt "draw.eb7963389590"
+msgid "Press a key alone. Keys do nothing while you type in a field."
+msgstr "اضغط مفتاحًا وحده. لا تعمل المفاتيح أثناء الكتابة في حقل."
+
+msgctxt "guest.029fbe45e15a"
+msgid "Use these with your browser’s access-key shortcut."
+msgstr "استخدمها مع اختصار مفاتيح الوصول في متصفحك."
+
+msgctxt "draw.029fbe45e15a"
+msgid "Use these with your browser’s access-key shortcut."
+msgstr "استخدمها مع اختصار مفاتيح الوصول في متصفحك."
+
+msgctxt "guest.2f4b14e71cad"
+msgid "Single keys"
+msgstr "المفاتيح المفردة"
+
+msgctxt "draw.2f4b14e71cad"
+msgid "Single keys"
+msgstr "المفاتيح المفردة"
+
+msgctxt "guest.799c26913574"
+msgid "Controls"
+msgstr "عناصر التحكم"
+
+msgctxt "draw.799c26913574"
+msgid "Controls"
+msgstr "عناصر التحكم"
+
+msgctxt "guest.3c02b1c45bba"
+msgid "Not available:"
+msgstr "غير متاح:"
+
+msgctxt "draw.3c02b1c45bba"
+msgid "Not available:"
+msgstr "غير متاح:"
+
+msgctxt "draw.16819ae4ffcd"
+msgid "Shows one input under the marks, on this device only."
+msgstr "يعرض مصدر إدخال واحدًا تحت العلامات، على هذا الجهاز فقط."
+
+msgctxt "web.b57d80ab8c1c"
+msgid "OMT address claimed by another"
+msgstr "جهة أخرى تعلن عنوان OMT نفسه"
+
+msgctxt "cli.14a9f49e7270"
+msgid "a strip group name must be 1 to 64 bytes without control characters"
+msgstr "يجب أن يكون اسم مجموعة القنوات من 1 إلى 64 بايت من دون أحرف تحكم"
+
+msgctxt "cli.199bb73db338"
+msgid "its controls need audio or operator. Patch edits, aux names and the names and"
+msgstr "عناصره إلى audio أو operator. وتحتاج تعديلات التوصيل وأسماء النواقل الإضافية وأسماء"
+
+msgctxt "cli.78aba1dcdd10"
+msgid "strips of a group need graphics or admin."
+msgstr "المجموعات وقنواتها إلى graphics أو admin."
+
+msgctxt "web.d8a4d650344e"
+msgid "Nothing was sent. Give the group a name of 1 to 64 bytes."
+msgstr "لم يُرسل شيء. أعطِ المجموعة اسمًا من 1 إلى 64 بايت."
+
+msgctxt "web.215d05e04a02"
+msgid "Nothing was changed: someone else changed this group first. This is how it is now."
+msgstr "لم يتغير شيء: غيّر شخص آخر هذه المجموعة أولًا. هذه حالتها الآن."
+
+msgctxt "web.da936058c242"
+msgid "Nothing was changed. The show is locked, or the groups are not what this page showed."
+msgstr "لم يتغير شيء. العرض مقفل، أو أن المجموعات ليست كما أظهرتها هذه الصفحة."
+
+msgctxt "web.d54289b2e89b"
+msgid "Group {group}"
+msgstr "المجموعة {group}"
+
+msgctxt "web.c7b595f9140c"
+msgid "No inputs yet"
+msgstr "لا مدخلات بعد"
+
+msgctxt "web.762ebb70ef0e"
+msgid "Group name"
+msgstr "اسم المجموعة"
+
+msgctxt "web.3475393dbebd"
+msgid "Leave group"
+msgstr "مغادرة المجموعة"
+
+msgctxt "web.48a2587a6cb2"
+msgid "Join group"
+msgstr "الانضمام إلى المجموعة"
+
+msgctxt "web.66a24c602438"
+msgid "Strip groups"
+msgstr "مجموعات القنوات"
+
+msgctxt "web.aef188b4032b"
+msgid "A group's fader is added to those of its inputs, which keep their own levels. An input is in one group at most."
+msgstr "يُضاف مستوى منزلق المجموعة إلى منزلقات مدخلاتها، وتحتفظ المدخلات بمستوياتها. لا يكون المدخل إلا في مجموعة واحدة على الأكثر."
+
+msgctxt "web.98d254a311d0"
+msgid "Rename group"
+msgstr "إعادة تسمية المجموعة"
+
+msgctxt "web.3f7374ac08ea"
+msgid "Delete group"
+msgstr "حذف المجموعة"
+
+msgctxt "web.35be9c541d68"
+msgid "Create group"
+msgstr "إنشاء المجموعة"
+
+msgctxt "web.c1722a1c55f2"
+msgid "Its inputs stay and sound at their own levels, also if the group is muted."
+msgstr "تبقى مدخلاتها وتُسمع بمستوياتها الخاصة، حتى إن كانت المجموعة مكتومة."
+
+msgctxt "web.5537472a8d25"
+msgid "Delete group now"
+msgstr "حذف المجموعة الآن"
+
+msgctxt "web.39c6d5df01cd"
+msgid "Delete this group?"
+msgstr "هل تريد حذف هذه المجموعة؟"
+
+msgctxt "web.2d2ed4d96d35"
+msgid "Takes this channel out of solo."
+msgstr "يخرج هذه القناة من العزل."
+
+msgctxt "web.4fb41275d07d"
+msgid "1 to 64 bytes on one line. Everyone who mixes sees it."
+msgstr "من 1 إلى 64 بايت في سطر واحد. يراه كل من يمزج الصوت."
+
+msgctxt "web.9436591b2a5d"
+msgid "The group whose fader, mute and solo will also apply here."
+msgstr "المجموعة التي سينطبق منزلقها وكتمها وعزلها هنا أيضًا."
+
+msgctxt "web.8f2d8ed7d4d4"
+msgid "Makes a group with this name. Then let inputs join it."
+msgstr "ينشئ مجموعة بهذا الاسم. بعد ذلك أضف إليها المدخلات."
+
+msgctxt "web.f56e2b18c98b"
+msgid "Changes only the name of the group."
+msgstr "يغيّر اسم المجموعة فقط."
+
+msgctxt "web.1f4384e0b2a1"
+msgid "Deletes the group, after asking. Its inputs stay."
+msgstr "يحذف المجموعة بعد السؤال. تبقى مدخلاتها."
+
+msgctxt "web.2e6eb112fd95"
+msgid "The group's fader, mute and solo apply to this input at once."
+msgstr "يسري منزلق المجموعة وكتمها وعزلها على هذا المدخل فورًا."
+
+msgctxt "web.a4b96275d412"
+msgid "This input then sounds at its own level, also if the group is muted."
+msgstr "يُسمع هذا المدخل بعدها بمستواه الخاص، حتى إن كانت المجموعة مكتومة."
+
+msgctxt "web.1d6a984ce7b5"
+msgid "Deletes this group now. Undo brings it back."
+msgstr "يحذف هذه المجموعة الآن. التراجع يعيدها."
+
+msgctxt "web.e825af222b85"
+msgid "Turns off every solo, on all pages."
+msgstr "يلغي كل عزل، في كل الصفحات."

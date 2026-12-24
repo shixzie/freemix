@@ -76,7 +76,7 @@ priv fn omt_input_health(s: freemix.network.OmtHubInputStatus) -> OmtInputHealth
     OmtInputHealth {
         connected: l.phase == .Connected, generation: l.generation,
         fault: if l.elsewhere { .Some(OMT_ELSEWHERE.clone()) } else if l.fault is .Some(f) { .Some(omt_fault_token(f)) } else { .None },
-        pictures: l.video_frames, sounds: l.audio_frames, dropped: l.dropped, corrupt: l.corrupt, unsupported: s.unsupported, waiting: s.waiting,
+        delisted: l.delisted, claimed: l.claimed, pictures: l.video_frames, sounds: l.audio_frames, dropped: l.dropped, corrupt: l.corrupt, unsupported: s.unsupported, waiting: s.waiting,
     }
 }
 

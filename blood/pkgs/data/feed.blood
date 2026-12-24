@@ -106,23 +106,7 @@ pub fn parse_feed(bytes: [u8], limits: ParseLimits) -> DataTable fails { FeedErr
 fn sorted_keys(fields: Map<str, DataValue>) -> Vec<str> {
     let keys: Vec<str> = []
     for key in fields.keys_view() { keys.push(key.clone()) }
-    // Insertion sort for deterministic column order.
-    let i: u64 = 1u64
-    while i < keys.len() {
-        let key = keys[i].clone()
-        let j = i
-        while j > 0u64 {
-            match std.text.cmp(keys[j - 1u64].clone(), key.clone()) {
-                .Greater => {
-                    keys[j] = keys[j - 1u64].clone()
-                    j -= 1u64
-                }
-                _ => break
-            }
-        }
-        keys[j] = key
-        i += 1u64
-    }
+    keys.sort()
     keys
 }
 

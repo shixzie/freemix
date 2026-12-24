@@ -1,0 +1,106 @@
+namespace freemix.data
+
+// Reads the chat file of a Zoom meeting while Zoom still adds to it. Zoom makes
+// one folder for each meeting, so a grant may name the folder above them.
+
+/// Folders of one grant that are looked at, the newest names first. Zoom starts
+/// each name with the date.
+priv const ZOOM_FOLDERS: u64 = 8
+priv const MAX_ZOOM_ENTRIES: u64 = 20_000
+
+/// The end of a chat file, from its first whole line on.
+pub struct ZoomFile {
+    pub bytes: Vec<u8>
+    /// The folder of the meeting, "" for the granted one itself.
+    pub meeting: str
+}
+
+priv struct ZoomFound { folder: str, path: str, changed: i64 }
+
+priv fn zoom_newest(root: str, folder: str, mut best: Option<ZoomFound>) needs { std.sys.Fs } {
+    for name in ZOOM_CHAT_NAMES {
+        let path = if folder.is_empty() { name.clone() } else { "${folder}/${name}" }
+        let .Ok(st) = (try std.sys.Fs.lstat("${root}/${path}")) else { continue }
+        if !(st.kind is .File) { continue }
+        if best is .Some(have) && have.changed >= st.modified.ns { continue }
+        best = .Some(ZoomFound { folder: folder.clone(), path, changed: st.modified.ns })
+    }
+}
+
+/// Which file below `root` is the newest chat.
+priv fn zoom_find(root: str) -> ZoomFound needs { std.sys.Fs } fails { ProviderFault } {
+    let entries = std.sys.Fs.list(root) catch { e => fail provider_io_fault(e) }
+    if entries.len() > MAX_ZOOM_ENTRIES { fail ProviderFault.TooLarge }
+    let folders: Vec<str> = []
+    for entry in entries {
+        // A project is never a meeting, and a link could lead anywhere.
+        if !(entry.kind is .Dir) || entry.name.starts_with(".") || std.text.ascii_lower_str(entry.name).ends_with(".freemix") { continue }
+        let at = folders.len()
+        while at > 0 && folders[at - 1] < entry.name { at -= 1 }
+        if at >= ZOOM_FOLDERS { continue }
+        let next: Vec<str> = []
+        for i in 0..folders.len() + 1 {
+            if next.len() >= ZOOM_FOLDERS { break }
+            next.push(if i < at { folders[i].clone() } else if i == at { entry.name.clone() } else { folders[i - 1].clone() })
+        }
+        folders = next
+    }
+    let best: Option<ZoomFound> = .None
+    zoom_newest(root, "", mut best)
+    for folder in folders {
+        if (try std.sys.Fs.exists("${root}/${folder}/project.json")) == .Ok(false) { zoom_newest(root, folder, mut best) }
+    }
+    best ?? fail ProviderFault.NotFound
+}
+
+/// The last `max_bytes` of the granted file. A longer file loses its start, and
+/// with it the line that was cut.
+pub fn read_zoom_chat(root: str, file: Option<str>, max_bytes: u64) -> ZoomFile needs { std.sys.Fs } fails { ProviderFault } {
+    let found = match file {
+        .Some(path) => ZoomFound { folder: "", path: path.clone(), changed: 0 }
+        .None => zoom_find(root)?
+    }
+    let full = try { resolve_file_path(root, found.path)? } catch { _ => fail ProviderFault.Denied }
+    let real = std.sys.Fs.resolve(full) catch { e => fail provider_io_fault(e) }
+    let base = std.sys.Fs.resolve(root) catch { e => fail provider_io_fault(e) }
+    let expected = try { resolve_file_path(base, found.path)? } catch { _ => fail ProviderFault.Denied }
+    if real != expected { fail ProviderFault.Denied }
+    let fd = std.sys.Fs.open(expected, .ReadNonBlockNoFollow) catch { e => fail provider_io_fault(e) }
+    let got: Result<Vec<u8>, ProviderFault> = try { Result.Ok(zoom_tail(fd, max_bytes)?) } catch { fault => Result.Err(fault) }
+    std.sys.Fs.close_quiet(move fd)
+    match got {
+        .Ok(bytes) => ZoomFile { bytes, meeting: found.folder.clone() }
+        .Err(fault) => fail fault
+    }
+}
+
+priv fn zoom_tail(fd: std.os.Fd, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { ProviderFault } {
+    let st = std.sys.Fs.stat_fd(fd) catch { e => fail provider_io_fault(e) }
+    if !(st.kind is .File) { fail ProviderFault.NotRegularFile }
+    let from = st.len.saturating_sub(max_bytes)
+    let mark = zoom_part(fd, 0, 2)?
+    let wide = mark.len() == 2 && ((mark[0] == 0xff && mark[1] == 0xfe) || (mark[0] == 0xfe && mark[1] == 0xff))
+    if wide && from % 2 != 0 { from += 1 }
+    let bytes = zoom_part(fd, from, std.num.min<u64>(st.len - from, max_bytes))?
+    if from == 0 { return bytes }
+    let out: Vec<u8> = if wide { mark.clone() } else { [] }
+    let step: u64 = if wide { 2 } else { 1 }
+    let at: u64 = 0
+    while at + step <= bytes.len() {
+        let line = if !wide { bytes[at] == '\n' } else if mark[0] == 0xff { bytes[at] == '\n' && bytes[at + 1] == 0 } else { bytes[at] == 0 && bytes[at + 1] == '\n' }
+        at += step
+        if line { break }
+    }
+    out.push_bytes(bytes[at..bytes.len()])
+    out
+}
+
+/// Up to `count` bytes from `at`: fewer when the file has just become shorter.
+priv fn zoom_part(fd: std.os.Fd, at: u64, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { ProviderFault } {
+    let into = std.bytes.Bytes.with_capacity(count)
+    while into.len() < count {
+        let got = std.sys.Fs.read_at(fd, at + into.len(), count - into.len(), mut into) catch { e => fail provider_io_fault(e) }
+        if got == 0 { break }
+    }
+    std.bytes.Bytes.into_vec(move into)
+}

@@ -52,8 +52,8 @@ test "daemon: loopback HTTP ControlApi mutates real authority and persists on ma
             } {
                 provide { http.Call.Loopback } {
                     let client = freemix.api.ControlApi.Client { base: "http://local" }
-                    let operator_header = Option<str>.Some("Bearer dev-token".clone())
-                    let viewer_header = Option<str>.Some("Bearer dev-viewer-token".clone())
+                    let operator_header = Option<str>.Some("Bearer test-operator-token".clone())
+                    let viewer_header = Option<str>.Some("Bearer test-viewer-token".clone())
                     let status = client.status(operator_header.clone())?
                     assert status.revision == 0u64
                     assert status.show_name == "Demo ShowState"
@@ -192,7 +192,7 @@ test "daemon: restart separates anonymous HTTP commands and replays explicit ret
         let ready = ensure_daemon_bundle(root)?
         let options = daemon_options(root)?
         let config = control_config_for(options, ready.project)
-        let auth = Option<str>.Some("Bearer dev-token")
+        let auth = Option<str>.Some("Bearer test-operator-token")
         let client = freemix.api.ControlApi.Client { base: "http://local" }
         let cut = freemix.api.ApiCutRequest { idempotency_key: .Some("take-a"), expected_revision: .Some(1) }
         provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
@@ -246,7 +246,7 @@ test "daemon: serving ticker settles a fade and publishes live overlay state wit
                     StaticTokens(options.keys), PublicTokens,
                 freemix.api.ControlApiLive,
             } {
-                let auth = Option<str>.Some("Bearer dev-token")
+                let auth = Option<str>.Some("Bearer test-operator-token")
                 let fade = freemix.api.ApiTransitionRequest { duration_ms: .Some(100) }
                 let _ = freemix.api.ControlApi.switch_transition(fade, auth)?
                 assert http.Ticker.on_tick(5034) is .Continue

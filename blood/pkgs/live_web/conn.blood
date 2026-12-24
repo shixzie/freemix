@@ -9,7 +9,7 @@ priv const LINGER_MS: u64 = 1_000
 priv const CONN_CHUNK: u64 = 65_536
 
 @derive(Copy, Eq)
-priv enum Phase { Reading, Sending, Lingering, Gone }
+priv enum Phase { Reading, Waiting, Sending, Lingering, Gone }
 
 // Descriptors are kept raw between polls. Each call restores the linear handle and gives it back.
 priv struct Conn {
@@ -31,7 +31,11 @@ priv struct Conn {
     target: str
     keep_alive: bool = false
     served: u64 = 0
+    wait: Option<Waiting> = .None
 }
+
+/// Requests that one connection may make. A low-latency viewer makes ten in a second, with a token in each.
+priv fn most_requests(lan: bool) -> u64 { if lan { 15 } else { 1000 } }
 
 priv fn new_conn(raw: i32, lan: bool, peer: std.sys.IpAddr, now: u64) -> Conn {
     Conn {
@@ -172,7 +176,7 @@ priv fn serve(mut c: Conn, root: Root, rung: Option<str>, leaf: str, kind: str, 
         status = 206
         extra.push("Content-Range: bytes ${start}-${end - 1}/${length}\r\n")
     }
-    c.keep_alive = request.keep_alive && c.served < 15
+    c.keep_alive = request.keep_alive && c.served < most_requests(c.lan)
     head(mut c, status, kind, c.length - c.offset, extra, now)
 }
 

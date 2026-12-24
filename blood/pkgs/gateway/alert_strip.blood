@@ -69,5 +69,6 @@ priv fn alert_name(es: bool, rule: freemix.protocol.HealthAlertRule) -> str {
         .InputStutter => tr(es, "Input stutters", "Una entrada va a saltos"),
         .TimecodeLost => tr(es, "Timecode lost", "Código de tiempo perdido"),
         .TimecodeJump => tr(es, "Timecode jumped", "El código de tiempo saltó"),
+        .OmtAddressClaimed => tr(es, "OMT address claimed by another", "Otro anuncia una dirección OMT"),
     }
 }

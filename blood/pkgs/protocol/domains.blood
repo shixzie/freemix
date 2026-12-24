@@ -1068,6 +1068,8 @@ priv fn uppercase_pairs(text: str) -> bool {
 pub struct WebAccessRequest {
     pub request_id: str,
     pub action: WebAccessAction,
+    /// Names a change, so that it acts once when it is sent again.
+    @std.Json(omit_empty: true) pub retry_key: Option<str> = .None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -2347,6 +2349,8 @@ pub enum InputOfflineReason {
     ToolUnavailable,
     DeviceUnavailable,
     NetworkUnavailable,
+    /// The file is only read by a server started with --native-media.
+    NeedsNativeMedia,
 }
 
 pub fn InputOfflineReason.token(reason: InputOfflineReason) -> str {
@@ -2358,6 +2362,7 @@ pub fn InputOfflineReason.token(reason: InputOfflineReason) -> str {
         .ToolUnavailable => "tool_unavailable",
         .DeviceUnavailable => "device_unavailable",
         .NetworkUnavailable => "network_unavailable",
+        .NeedsNativeMedia => "needs_native_media",
     }
 }
 

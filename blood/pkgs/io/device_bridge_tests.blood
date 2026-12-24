@@ -203,3 +203,26 @@ test "device bridge: a host without a common version is told so" {
     let back = s.take(100)
     assert back.len() == 33 && back[6] == 5 && back[32] == 1
 }
+
+test "device bridge: a picture ready for the show is agreed only with an adapter that offers it, and only without alpha" {
+    for (pixel, offers, alpha, ready) in [("nv12", true, "opaque", true), ("bgra", true, "opaque", true), ("nv12", false, "opaque", false), ("bgra", true, "straight", false)] {
+        let c = bridge_test_config("16x8@25:${pixel}:alpha=${alpha}")?
+        assert !c.ready
+        let port = bridge_sim_port("port", .Capture, [c.mode])
+        port.show_ready = offers
+        let h = BridgeHost.new(9, .Capture, "port", c)?
+        let s = BridgeSim { ports: [move port] }
+        assert bridge_settle(mut h, mut s, 33)?.is_empty() && h.phase == .Running && s.fault.is_none()
+        assert h.config.ready == ready && s.config == .Some(h.config)
+        assert bridge_record_bytes(h.config) == (if pixel == "nv12" && !ready { 192u64 } else { 512 })
+        let sent = BridgeMedia { frame: 3, picture: Vec.filled(bridge_record_bytes(h.config), 9u8) }
+        assert s.peer.capture(move sent)? == .Queued
+        let got = bridge_settle(mut h, mut s, 33)?
+        assert got.len() == 1 && got[0].frame == 3 && got[0].picture.len() == bridge_record_bytes(h.config)
+    }
+    let c = bridge_test_config("16x8@25:nv12")?
+    assert bridge_encode_config(c)?.len() == 19
+    c.ready = true
+    assert bridge_decode_config(bridge_encode_config(c)?)? == c && bridge_encode_config(c)?.len() == 20
+    assert bridge_unsupported(bridge_sim_port("port", .Capture, [c.mode]), c) == .Some(.Pixel)
+}

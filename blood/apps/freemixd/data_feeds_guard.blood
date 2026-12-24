@@ -27,8 +27,11 @@ priv fn feed_secret(name: str, minimum: u64, row: u64, mut used: FeedCredentials
     let missing = FeedManifestError.Source { row, problem: .SecretMissing }
     let .Some(value) = std.sys.Env.var(name) else { fail missing }
     if value.len() < minimum || value.len() > freemix.data.PROVIDER_MAX_PUSH_TOKEN_BYTES { fail missing }
+    // A database or chat login may be a phrase with spaces. A token never has
+    // one, and one at either end is a slip in the file that sets it.
+    let phrase = minimum == MIN_FEED_LOGIN_BYTES && value.byte(0) != ' ' && value.byte(value.len() - 1) != ' '
     for i in 0..value.len() {
-        if value.byte(i) <= ' ' || value.byte(i) >= 127 { fail missing }
+        if value.byte(i) < ' ' || value.byte(i) >= 127 || (value.byte(i) == ' ' && !phrase) { fail missing }
     }
     if used.values.contains(value) || used.logins.contains(freemix.auth.TokenDigest.from_token(value)) { fail reused }
     // Covers FREEMIX_*_TOKEN, FREEMIXD_HLS_TOKEN and feed names this file omits.
@@ -119,6 +122,10 @@ priv layer FeedFiles(launch: FeedLaunch): freemix.data.ProviderIo needs { freemi
         }
         let bytes = freemix.data.ProviderIo.read(target)?
         if feed_files_moved(launch) { fail freemix.data.ProviderFault.Denied }
+        // A file that was added while running is named by its job alone.
+        if target.file() is .Some((root, path)) {
+            if (try std.sys.Fs.resolve(root)) != .Ok(root.clone()) || (try inside_project("${root}/${path}", launch.project)) != .Ok(false) { fail freemix.data.ProviderFault.Denied }
+        }
         bytes
     }
 }

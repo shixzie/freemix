@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 CLI, CONTROL, DOCUMENT = sys.argv[1:]
 fails = 0
@@ -36,7 +37,21 @@ def write(method, key, **args):
     return call(method, dict(args, project=s["project"], log=s["log"], revision=s["revision"], retryKey=key), "--project", s["project"], "--grant", "edit")
 
 
-show = call("show.get")
+def settled():
+    """The show once nothing has changed it for a second. After a launch, data feeds still write into their titles."""
+    seen, since, end = call("show.get"), time.monotonic(), time.monotonic() + 30
+    while time.monotonic() - since < 1:
+        if time.monotonic() > end:
+            sys.exit("FAIL evaluation: the show does not come to rest")
+        time.sleep(0.1)
+        now = call("show.get")
+        if now["revision"] != seen["revision"]:
+            since = time.monotonic()
+        seen = now
+    return seen
+
+
+show = settled()
 inputs = call("inputs.list", {"limit": 64})["items"]
 print("the real show: %d inputs, revision %s, %d cue lists" % (len(inputs), show["revision"], len(call("cues.list")["lists"])))
 title = "90"
@@ -48,12 +63,13 @@ write("cuesheets.create", "ev.cues", list="1", name="Opener", cues=[
     {"cue": "2", "name": "B", "autoFollow": False, "steps": [{"kind": "wait", "frames": 90}, {"kind": "cut"}]},
     {"cue": "3", "name": "C", "autoFollow": False, "steps": [{"kind": "title_text", "input": title, "field": field, "text": "typed-marker-7f3a"}]}])
 
-show, inputs = call("show.get"), call("inputs.list", {"limit": 64})["items"]
+show, inputs = settled(), call("inputs.list", {"limit": 64})["items"]
 by = {i["id"]: i for i in inputs}
 lists, sheet = call("cues.list")["lists"], call("cues.get", {"list": "1"})
 iso, mixes, overlays = call("iso.status"), call("mixes.list")["items"], call("overlays.list")["items"]
 mixer, outputs = call("mixer.get"), call("outputs.get")
 sources, mappings = call("feeds.sources")["sources"], call("feeds.mappings")["mappings"]
+lane = iso["lanes"][0] if iso["lanes"] else None
 standby = next(l for l in lists if l["standby"] is not None)["standby"]
 edit = next(c for c in sheet["cues"] if c["needs"]["edit"])
 shown = {o["source"] for o in overlays if o["active"]}
@@ -63,7 +79,7 @@ want = {
     1: "%s replaces %s" % (by[show["preview"]]["name"], by[show["program"]]["name"]),
     2: "Cue %s: %s" % (standby, by[show["preview"]]["name"]),
     3: [edit["cue"], "+".join(edit["steps"])],
-    4: None if not iso["lanes"] else "a lane",
+    4: None if not iso["lanes"] else [by[lane["input"]]["name"], "program" if lane["input"] == show["program"] else "preview" if lane["input"] == show["preview"] else "idle", lane["state"]],
     5: sum(1 for t in mixer["strips"] if not t["muted"] and t["follow_video"] and t["input"] != show["program"] and t["input"] not in shown),
     6: [sum(r["requested"] for r in outputs["recorders"]), sum(r["state"] is not None for r in outputs["recorders"]), iso["state"]],
     7: [i["name"] for i in inputs if i["id"] not in used],

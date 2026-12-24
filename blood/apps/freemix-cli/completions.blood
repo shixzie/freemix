@@ -11,7 +11,7 @@ pub const MANUAL_USAGE: str = "manual [freemixd]"
 priv fn install_help() -> str {
     let out = "\nInstallation:\n"
     out.push("  freemix-cli ${DOCTOR_USAGE}\n")
-    out.push("  Checks this installation: programs, FFmpeg, languages, time zones, state folder and ports. It changes nothing.\n")
+    out.push("  Checks this installation: programs, FFmpeg, Chromium, LibreOffice, desktop, fonts, languages, time zones, state folder and ports. It changes nothing.\n")
     out.push("  --files also compares the content of every installed file. The exit status is 0, or 1 if there are faults.\n")
     out.push("  freemix-cli ${INSTALL_USAGE}\n")
     out.push("  Prints a script for that shell, so that Tab completes commands and options.\n")

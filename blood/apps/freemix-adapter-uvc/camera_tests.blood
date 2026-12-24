@@ -3,7 +3,7 @@ namespace freemix_adapter_uvc
 // A driver with two nodes, written after the kernel's headers. The answers of real drivers are in recorded_tests.blood.
 
 @derive(Copy, Eq)
-priv enum CtFault { None, Busy, OtherSize, Unplugged, Snow, NoRoom }
+priv enum CtFault { None, Busy, OtherSize, Unplugged, Snow, NoRoom, Mute, NoRates }
 
 priv struct CtState { fault: CtFault = .None, streaming: bool = false, queued: Vec<u64> = [], frame: u64 = 0, open: i64 = 0, maps: i64 = 0 }
 
@@ -39,6 +39,7 @@ priv fn ct_answer(mut s: CtState, fd: i32, request: u64, mut b: [u8]) -> i32 {
         return 0
     }
     if request == freemix.io.V4L2_ENUM_FRAMEINTERVALS {
+        if s.fault is .NoRates | .Mute { return 25 }
         if ct_get(b, 0) > 1 { return 22 }
         ct_put(mut b, 16, 1)
         ct_put(mut b, 20, 1)
@@ -47,11 +48,12 @@ priv fn ct_answer(mut s: CtState, fd: i32, request: u64, mut b: [u8]) -> i32 {
     }
     if request == freemix.io.V4L2_S_FMT || request == freemix.io.V4L2_G_FMT {
         if s.fault == .Busy { return 16 }
+        if request == freemix.io.V4L2_G_FMT { ct_put(mut b, 8, 128); ct_put(mut b, 12, 64); ct_put(mut b, 16, CT_YUYV) }
         if s.fault == .OtherSize { ct_put(mut b, 8, 16) }
         ct_put(mut b, 20, 1)
         ct_put(mut b, 24, ct_get(b, 8) * 2)
         ct_put(mut b, 28, ct_get(b, 8) * ct_get(b, 12) * 2)
-        ct_put(mut b, 40, 8)
+        ct_put(mut b, 32, 8)
         return 0
     }
     if request == freemix.io.V4L2_S_PARM {
@@ -66,12 +68,16 @@ priv fn ct_answer(mut s: CtState, fd: i32, request: u64, mut b: [u8]) -> i32 {
     if request == freemix.io.V4L2_STREAMON { if s.fault == .NoRoom { return 28 }; s.streaming = true; return 0 }
     if request == freemix.io.V4L2_STREAMOFF { s.streaming = false; return 0 }
     if request == freemix.io.V4L2_DQBUF {
+        if s.fault == .Mute { return 11 }
         let .Some(i) = s.queued.try_remove(0) else { return 11 }
         s.frame += 1
         ct_put(mut b, 0, i)
         ct_put(mut b, 8, 8192)
         ct_put(mut b, 12, if s.frame == 2 { 0x40 } else { 0 })
+        // Every second number is missing, and a picture comes every 40 ms.
         ct_put(mut b, 56, 100 + s.frame * 2)
+        ct_put(mut b, 24, s.frame * 40_000 / 1_000_000)
+        ct_put(mut b, 32, s.frame * 40_000 % 1_000_000)
         return 0
     }
     25
@@ -105,7 +111,7 @@ priv layer CtDoor: freemix.devices.V4l2Door, CtDriver {
     fn close(fd: i32) { state.with { mut s => s.open -= 1 } }
 }
 
-priv fn ct_open(now: u64) -> Camera needs { freemix.devices.V4l2Door } fails { freemix.adapter.AdapterEnd } {
+priv fn ct_open(now: u64) -> Camera needs { freemix.devices.V4l2Door, std.sys.Clock } fails { freemix.adapter.AdapterEnd } {
     let (found, _) = cameras()
     let fd = freemix.devices.V4l2Door.open(found[0].path) catch { _ => fail .Refused(.Missing) }
     let c = freemix.io.bridge_config("64x64@30:nv12") catch { _ => fail .Refused(.Mode) }
@@ -115,7 +121,7 @@ priv fn ct_open(now: u64) -> Camera needs { freemix.devices.V4l2Door } fails { f
 }
 
 test "adapter: a camera is found by its socket, offers whole modes once and prefers raw pictures" {
-    provide { CtDoor } {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, CtDoor } {
         let (found, denied) = cameras()
         assert denied && found.len() == 1 && found[0].device == "usb-0000:00:14.0-1" && found[0].card == "Test Cam"
         let formats = offered(10, found[0])
@@ -132,7 +138,7 @@ test "adapter: a camera is found by its socket, offers whole modes once and pref
 }
 
 test "adapter: frames keep the driver's numbers, a broken one is lost, snow is no signal and an unplug says so" {
-    provide { CtDoor } {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, CtDoor } {
         let c = ct_open(5)?
         let .Some((first, some)) = c.next(10, true)? else { fail freemix.adapter.AdapterEnd.Protocol }
         let .Some(data) = some else { fail freemix.adapter.AdapterEnd.Protocol }
@@ -157,7 +163,7 @@ test "adapter: frames keep the driver's numbers, a broken one is lost, snow is n
 
 test "adapter: a driver that is busy, answers with another size or has no bandwidth is refused and left closed" {
     for (fault, why) in [(CtFault.Busy, freemix.io.BridgeRefusal.Busy), (.OtherSize, .Mode), (.NoRoom, .Device)] {
-        provide { CtDoor } {
+        provide { std.sim.SimClockStore(), std.sim.SimClock, CtDoor } {
             let formats_first = cameras()
             CtDriver.set(fault)
             let got = try ct_open(0)
@@ -167,4 +173,39 @@ test "adapter: a driver that is busy, answers with another size or has no bandwi
             assert !formats_first.0.is_empty()
         }
     }
+}
+
+test "adapter: a device that names no rate is timed by its own clock, and one without pictures offers nothing" {
+    for (fault, some) in [(CtFault.NoRates, true), (.Mute, false)] {
+        provide { std.sim.SimClockStore(), std.sim.SimClock, CtDoor } {
+            let (found, _) = cameras()
+            CtDriver.set(fault)
+            let fd = freemix.devices.V4l2Door.open("/dev/video0")?
+            let modes = modes_of(offered(fd, found[0]))
+            assert modes.len() == (if some { 1 } else { 0 })
+            // Numbers run at 50 a second although only 25 pictures arrive.
+            if some { assert modes[0].width == 128 && modes[0].height == 64 && modes[0].rate == freemix.types.FPS_50 }
+            freemix.devices.V4l2Door.close(fd)
+            assert CtDriver.left() == (0i64, 0i64)
+        }
+    }
+    for (pictures, us, rate) in [(30u64, 1_000_900u64, (30u64, 1u64)), (15, 1_010_000, (15, 1)), (60, 1_001_000, (60, 1)), (13, 1_040_000, (25, 2)), (1, 1_000_000, (1, 1))] {
+        assert freemix.io.v4l2_measured_rate(pictures, us) == .Some(freemix.types.FrameRate { num: rate.0, den: rate.1 })
+    }
+    for (pictures, us) in [(0u64, 1_000_000u64), (1, 0), (1, 1_000_001), (1_000, 1_000_000), (18_446_744_073_709_551_615, 1)] {
+        assert freemix.io.v4l2_measured_rate(pictures, us).is_none()
+    }
+}
+
+test "uvc adapter: a driver's colour description is read from its own places" {
+    // struct v4l2_format: colorspace at 32, flags at 40, ycbcr_enc at 44, quantization at 48, xfer_func at 52.
+    let b: Vec<u8> = Vec.filled(208, 0u8)
+    ct_put(mut b, 40, 7)
+    ct_put(mut b, 52, 2)
+    assert freemix.io.v4l2_picture(b).coding == freemix.io.V4l2Coding { bt709: false, full: false }
+    ct_put(mut b, 32, 3)
+    assert freemix.io.v4l2_picture(b).coding == freemix.io.V4l2Coding { bt709: true, full: false }
+    ct_put(mut b, 44, 1)
+    ct_put(mut b, 48, 1)
+    assert freemix.io.v4l2_picture(b).coding == freemix.io.V4l2Coding { bt709: false, full: true }
 }

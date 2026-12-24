@@ -189,11 +189,13 @@ priv fn guide_bind_natives(mut g: GuideDesk, l: GuideLists, p: NativePanes) need
     for row in m.patch.buttons { guide_bind(mut g, l, page, [row.1]) }
     for mark in channel_patch_marks(m.patch) { guide_put(mut g, page, mark.0, guide_entry(l.fields, mark.1), mark.2) }
     for i in 0..m.sheets.len() {
-        // One sheet for each section of a strip, then the one of an aux.
-        let aux = i >= MIXER_SECTIONS.len()
-        let slots = if aux { mixer_slots(.Aux(1), .Level) } else { mixer_slots(.Strip(1), MIXER_SECTIONS[i]) }
+        // One sheet for each section of a strip, then those of an aux and a group.
+        let count = MIXER_SECTIONS.len()
+        let target: MixerTarget = if i < count { .Strip(1) } else if i == count { .Aux(1) } else { .Group(1) }
+        let section: MixerSection = if i < count { MIXER_SECTIONS[i] } else { .Level }
+        let slots = mixer_slots(target, section)
         for j in 0..std.num.min(slots.len(), m.sheets[i].controls.len()) {
-            let need: GuideNeed = if aux && j == MIXER_AUX_NAME { .Edit } else { .Audio }
+            let need: GuideNeed = if mixer_slot_renames(target, section, j) { .Edit } else { .Audio }
             guide_put(mut g, page, m.sheets[i].controls[j].1, .Some(guide_slot("audio.setting", need, slots[j].name, slots[j].help)))
         }
     }

@@ -10,9 +10,17 @@ priv const SRT_BUFFER_FRAMES: u64 = 8
 priv const SRT_BURST_FRAMES: u64 = 16
 priv const SRT_ROOM_BYTES: u64 = 268_435_456
 /// Whole pictures held before a connection starts to play. Each time an input runs dry it holds
-/// this many more before it plays on, up to five eighths of its room, if it has room for bursts.
+/// this many more before it plays on, up to five eighths of its room.
 priv const SRT_PRIME_FRAMES: u64 = 2
 priv const SRT_RATE: u64 = 48_000
+/// A connection begins with everything that came while FFmpeg looked at the stream, and a hiccup ends the same
+/// way. What then stays in the queue the whole time only makes the show late, so it goes after this many seconds.
+priv const SRT_SETTLE_FIRST_S: u64 = 1
+priv const SRT_SETTLE_S: u64 = 5
+/// A full queue is not read for this long before ticks are dropped. What comes meanwhile waits in the child, most
+/// of it compressed, so a burst that is longer than the room loses nothing. A show that is slower than the stream
+/// never gets its queue half empty, and after this time it drops as it must.
+priv const SRT_HOLD_MS: u64 = 500
 /// All queued pictures of all SRT inputs together.
 priv const SRT_MAX_BYTES: u64 = 1_073_741_824
 /// Reads of each input in one look after its first: 4 MiB, a few milliseconds.
@@ -95,6 +103,12 @@ priv struct SrtReader {
     /// This connection's clock, counting what has left the queues.
     frames_out: u64 = 0
     samples_out: u64 = 0
+    /// When the queue was last at most half full.
+    eased_ms: u64 = 0
+    /// The fewest pictures left after a tick since the last look, how many ticks ago that was, and whether it was the first.
+    least: u64 = SRT_BURST_FRAMES
+    ticks: u64 = 0
+    settled: bool = false
     pictures: u64 = 0
     sound_bytes: u64 = 0
     dropped: u64 = 0
@@ -116,7 +130,10 @@ priv fn srt_stride(p: SrtInputPlan) -> u64 { p.grant.channels * 4 }
 
 /// FFmpeg's complete arguments. The address, passphrase and stream ID are not among them.
 priv fn srt_decode_args(p: SrtInputPlan) -> Vec<str> {
-    let args: Vec<str> = ["-nostdin", "-hide_banner", "-nostats", "-filter_threads", "2"]
+    // Decoding by pictures side by side holds back one for each thread but the first, and FFmpeg takes a thread
+    // for every processor: half a second on a large machine. A UHD stream needs a few, others two.
+    let threads = if p.canvas.width * p.canvas.height > 1920 * 1200 { "4" } else { "2" }
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-nostats", "-filter_threads", "2", "-threads", threads]
     for a in freemix.network.srt_receive_stats_args() { args.push(a.clone()) }
     let more = freemix.network.srt_live_receive_args()
     for a in freemix.network.srt_receive_count_args(p.grant.video) { more.push(a.clone()) }
@@ -162,6 +179,7 @@ priv fn srt_flush(mut r: SrtReader) {
     r.sound = []
     r.debt = 0
     r.primed = false
+    srt_settle_anew(mut r, false)
     r.frames_out = 0
     r.samples_out = 0
 }
@@ -201,6 +219,7 @@ priv fn srt_launch_child(mut r: SrtReader, now_ms: u64) needs { freemix.process.
     r.stats.restart()
     r.child = .Some(id)
     r.moved_ms = now_ms
+    r.eased_ms = now_ms
     r.script = std.bytes.of_str(r.plan.link.receive_script())
     r.script_open = true
 }
@@ -243,6 +262,22 @@ priv fn srt_drop_tick(mut r: SrtReader) {
     if r.plan.grant.audio && until > r.samples_out { srt_skip_sound(mut r, until - r.samples_out) }
 }
 
+priv fn srt_settle_anew(mut r: SrtReader, settled: bool) {
+    r.least = SRT_BURST_FRAMES
+    r.ticks = 0
+    r.settled = settled
+}
+
+/// After each tick: lets go of what the queue never needed.
+priv fn srt_settle(mut r: SrtReader) {
+    r.least = std.num.min<u64>(r.least, r.frames.len())
+    r.ticks += 1
+    let rate = r.plan.canvas.rate
+    if r.ticks * rate.den < (if r.settled { SRT_SETTLE_S } else { SRT_SETTLE_FIRST_S }) * rate.num { return }
+    for _ in 0..r.least.saturating_sub(r.reserve) { srt_drop_tick(mut r) }
+    srt_settle_anew(mut r, true)
+}
+
 priv fn srt_alive(mut r: SrtReader, now_ms: u64) {
     r.moved_ms = now_ms
     r.life.media(now_ms)
@@ -252,6 +287,11 @@ priv fn srt_read_video(mut r: SrtReader, id: u64, now_ms: u64) needs { freemix.p
     fails { freemix.process.ProcError } {
     let size = srt_frame_bytes(r.plan)
     for _ in 0..r.room * 4 {
+        if r.frames.len() >= r.room && now_ms.saturating_sub(r.eased_ms) < SRT_HOLD_MS {
+            // Not a stall of the stream.
+            r.moved_ms = now_ms
+            return
+        }
         if r.partial.is_empty() { r.partial = Vec.zeroed_u8(size) }
         let .Moved { bytes } = freemix.process.Processes.read(id, .Stdout, mut r.partial[r.filled..])? else { return }
         srt_alive(mut r, now_ms)
@@ -324,6 +364,7 @@ priv fn srt_pump(mut r: SrtReader, mut dead: Vec<u64>, readers: u64, now_ms: u64
         }
     }
     let .Some(id) = r.child else { return }
+    if r.frames.len() <= r.room / 2 { r.eased_ms = now_ms }
     let result = try srt_step(mut r, id, now_ms)
     match result {
         .Ok(.None) => (),
@@ -373,8 +414,8 @@ priv fn srt_take(mut r: SrtReader, samples: u64) -> Option<SrtTick> {
     if (video && r.frames.len() < need) || !heard {
         // Also while the reserve fills up again: the show did want these ticks.
         if r.frames_out > 0 || r.primed { r.underruns += 1 }
-        // Without room for more than the least, a larger reserve would only overflow sooner.
-        if video && r.primed && r.room > SRT_BUFFER_FRAMES {
+        r.least = 0
+        if video && r.primed {
             r.primed = false
             r.reserve = std.num.min<u64>(r.reserve + SRT_PRIME_FRAMES, r.room * 5 / 8)
         }
@@ -396,6 +437,7 @@ priv fn srt_take(mut r: SrtReader, samples: u64) -> Option<SrtTick> {
             pts_ns: pts
             duration_ns: (c.rate.pts_ns(r.frames_out) - pts).to_u64()
         })
+        srt_settle(mut r)
     }
     .Some(tick)
 }

@@ -13,7 +13,7 @@ namespace freemix.capture_node
 // a stream the studio opened, and only at a length its format can have, so
 // every length is checked before memory is reserved for it.
 
-pub const RELAY_PROTOCOL: u32 = 2
+pub const RELAY_PROTOCOL: u32 = 3
 pub const RELAY_HEADER_BYTES: u64 = 40
 pub const RELAY_CONTROL_BYTES: u64 = 65_536
 /// One 3840x2160 BGRA picture.
@@ -158,7 +158,8 @@ priv enum RelayToNode {
     /// The studio holds every picture up to this one.
     Seen { stream: u64, sequence: u64 }
     Tally { stream: u64, preview: bool, program: bool }
-    Ping { id: u64 }
+    /// `trip_us` is the best way there and back so far, or 0 until there is one.
+    Ping { id: u64, trip_us: u64 }
 }
 
 // ---------------------------------------------------------------- records

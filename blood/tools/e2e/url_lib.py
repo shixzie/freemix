@@ -211,14 +211,19 @@ def beep_flash(path, seconds):
 
 
 def server(work, config):
+    """mediamtx with this configuration. Another one on the same port is not taken for it."""
+    port = int(re.search(r"^rtspAddress: .*:(\d+)$", config, re.M)[1])
     with open(f"{work}/mtx.yml", "w") as f:
         f.write(config)
     log = open(f"{work}/mtx.log", "w")
     child = subprocess.Popen([f"{work}/mediamtx/mediamtx", f"{work}/mtx.yml"], stdout=log, stderr=log)
     for _ in range(100):
         try:
-            socket.create_connection(("127.0.0.1", 8554), 0.2).close()
-            return child
+            socket.create_connection(("127.0.0.1", port), 0.2).close()
+            time.sleep(0.3)  # One that finds a port taken ends by itself.
+            if child.poll() is None:
+                return child
+            break
         except OSError:
             time.sleep(0.1)
     raise SystemExit("mediamtx did not start: " + open(f"{work}/mtx.log").read()[-400:])

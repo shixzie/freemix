@@ -68,7 +68,7 @@ priv struct GxTitle {
 priv fn gx_title_param() -> AgentParam { agent_param("title", .Id, "Input ID of the title.") }
 
 priv fn gx_title_specs(mut out: Vec<AgentSpec>) {
-    let base = agent_param("titleRevision", .Counter, "The titleRevision these values were read at.")
+    let base = agent_param("titleRevision", .Counter, "titleRevision from titles.get, read together with these values.")
     out.push(agent_spec("titles.list", "Lists titles with their title revisions.", .Graphics, GX_READ, false, gx_page_params([])))
     out.push(agent_spec("titles.get", "Reads a title's fields and values. An image is named but its asset is not shown.",
         .Graphics, GX_READ, false, gx_page_params([gx_title_param()])))

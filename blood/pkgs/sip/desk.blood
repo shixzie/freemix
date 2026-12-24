@@ -32,7 +32,7 @@ priv fn flush(outs: Vec<SipOut>) needs { SipWire } { for out in outs { SipWire.s
 
 /// The setup stays with the layer, so the state gets a copy.
 priv fn desk_state(setup: SipSetup, seed: Vec<u8>) -> std.sync.Mutex<SipSwitch> {
-    std.sync.Mutex.new(SipSwitch.new(SipSetup { agent: setup.agent.again(), silence_ms: setup.silence_ms }, seed.view_of()))
+    std.sync.Mutex.new(SipSwitch.new(SipSetup { agent: setup.agent.again(), silence_ms: setup.silence_ms, held_ms: setup.held_ms }, seed.view_of()))
 }
 
 /// `seed` is 32 random bytes.

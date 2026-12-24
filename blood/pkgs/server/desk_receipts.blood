@@ -1,7 +1,7 @@
 namespace freemix.server
 
 // Desks whose changes are not in the project's journal (capture nodes, alert
-// rules, data feeds, script modules, cameras) keep their receipts here. A
+// rules, data feeds, script modules, cameras, guests, paired browsers) keep their receipts here. A
 // change that names a `retry_key` and arrives again is answered with the first
 // answer and is not made again. The same key with another change is refused.
 // Only changes that were made leave a receipt: a refused one may be sent again.
@@ -42,6 +42,8 @@ priv fn desk_answer_for(answer: DeskAnswer, id: str) -> Option<DeskAnswer> {
         .Page(.HealthStatus(m)) => .Some(.Page(.HealthStatus(freemix.protocol.HealthStatusMessage { request_id: .Some(id.clone()), ..m.clone() }))),
         .Page(.FeedDesk(m)) => .Some(.Page(.FeedDesk(freemix.protocol.FeedDeskMessage { request_id: id.clone(), ..m.clone() }))),
         .Page(.ScriptDesk(m)) => .Some(.Page(.ScriptDesk(freemix.protocol.ScriptDeskMessage { request_id: id.clone(), ..m.clone() }))),
+        .Page(.GuestLobby(m)) => .Some(.Page(.GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: id.clone(), ..m.clone() }))),
+        .Page(.WebAccess(m)) => .Some(.Page(.WebAccess(freemix.protocol.WebAccessMessage { request_id: id.clone(), ..m.clone() }))),
         .Page(.SurfaceDesk(m)) => .Some(.Page(.SurfaceDesk(freemix.protocol.SurfaceDeskMessage { request_id: id.clone(), ..m.clone() }))),
         .Done(.Accepted { revision, scheduled_frame, outputs, .. }) => .Some(.Done(.Accepted { id: id.clone(), revision, scheduled_frame, outputs: outputs.clone() })),
         _ => .None,

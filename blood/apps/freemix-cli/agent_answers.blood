@@ -1,0 +1,114 @@
+namespace freemix_cli_main
+
+// `agent_returns` as JSON Schema and as an example, for a client that checks
+// or generates types from them. One text drives both.
+
+priv struct AgentShape { text: str, at: u64 }
+
+/// One field: its name, whether it is always there, its schema and an example.
+priv struct AgentShapeField { name: str, always: bool, schema: std.json.Value, example: std.json.Value }
+
+priv fn shape_eat(mut r: AgentShape, byte: u8) -> bool {
+    if r.at >= r.text.len() || std.text.byte(r.text, r.at) != byte { return false }
+    r.at += 1
+    true
+}
+
+priv fn shape_word(mut r: AgentShape) -> str {
+    let from = r.at
+    while r.at < r.text.len() {
+        let b = std.text.byte(r.text, r.at)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_') { break }
+        r.at += 1
+    }
+    "${r.text[from..r.at]}"
+}
+
+priv fn shape_fields(mut r: AgentShape) -> Vec<AgentShapeField> {
+    let out: Vec<AgentShapeField> = []
+    loop {
+        let name = shape_word(mut r)
+        if name.is_empty() { break }
+        let always = !shape_eat(mut r, '?')
+        let _ = shape_eat(mut r, ':')
+        let (schema, example) = shape_type(mut r, name)
+        out.push(AgentShapeField { name, always, schema, example })
+        if !shape_eat(mut r, ',') { break }
+        let _ = shape_eat(mut r, ' ')
+    }
+    out
+}
+
+priv fn shape_type(mut r: AgentShape, name: str) -> (std.json.Value, std.json.Value) {
+    let out = std.json.object()
+    let kind = "string"
+    let example: std.json.Value = .Null
+    if shape_eat(mut r, '[') {
+        let (items, one) = shape_type(mut r, name)
+        let _ = shape_eat(mut r, ']')
+        kind = "array"
+        out.push("items", items)
+        let rows = std.buf.new<std.json.Value>()
+        rows.push(one)
+        example = .List { items: move rows }
+    } else if shape_eat(mut r, '{') {
+        kind = "object"
+        let properties = std.json.object()
+        let required = std.buf.new<std.json.Value>()
+        let shown = std.json.object()
+        for f in shape_fields(mut r) {
+            properties.push(f.name, f.schema.clone())
+            shown.push(f.name, f.example.clone())
+            if f.always { required.push(agent_string(f.name)) }
+        }
+        let _ = shape_eat(mut r, '}')
+        out.push("properties", properties.finish())
+        out.push("required", .List { items: move required })
+        out.push("additionalProperties", .Bool { value: false })
+        example = shown.finish()
+    } else {
+        match shape_word(mut r) {
+            "int" => {
+                kind = "integer"
+                example = std.json.Value.from_u64(1)
+            }
+            "flag" => {
+                kind = "boolean"
+                example = .Bool { value: true }
+            }
+            "digits" => {
+                out.push("pattern", agent_string("^-?[0-9]+$"))
+                example = agent_string("1")
+            }
+            "text" => example = agent_string(match name { "name" => "Camera 1", "project" => "1", "log" => "log-1", _ => "text" }),
+            // Any JSON value.
+            _ => {
+                kind = ""
+                example = std.json.Value.from_u64(0)
+            }
+        }
+    }
+    let nullable = shape_eat(mut r, '?')
+    if nullable && !kind.is_empty() {
+        let kinds = std.buf.new<std.json.Value>()
+        kinds.push(agent_string(kind))
+        kinds.push(agent_string("null"))
+        out.push("type", .List { items: move kinds })
+    } else if !kind.is_empty() { out.push("type", agent_string(kind)) }
+    (out.finish(), example)
+}
+
+/// The whole answer of a method. The values of the example are placeholders.
+priv fn agent_answer_schema(spec: AgentSpec) -> (std.json.Value, std.json.Value) {
+    let own = agent_returns(spec)
+    // What ends at this console, in its own file or at its machine, names no show.
+    let who = if agent_keys_local(spec.path) || agent_doctor_owns(spec.path) { "" } else { "method:text, engine:text, project:text, log:text, epoch:digits, revision:digits, " }
+    let r = AgentShape { text: "{${who}${own}}", at: 0 }
+    let (schema, example) = shape_type(mut r, "")
+    if !who.is_empty() && example is .Object { keys, values } {
+        let shown = std.json.object()
+        for i in 0..keys.len() { shown.push(keys.get(i), if keys.get(i) == "method" { agent_string(spec.path) } else { values.get(i).clone() }) }
+        return (schema, shown.finish())
+    }
+    (schema, example)
+}

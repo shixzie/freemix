@@ -6,6 +6,7 @@ priv struct SimEnd { id: u64, other: u64, rx: Vec<u8> = [], open: bool = true, r
 priv struct SimDoor { id: u64, port: u16, waiting: Vec<OmtArrival> = [] }
 
 priv struct SimNet {
+    called: Vec<std.sys.SocketAddr> = []
     next: u64 = 1
     ends: Vec<SimEnd> = []
     doors: Vec<SimDoor> = []
@@ -45,6 +46,7 @@ priv shareable service SimWire {
     fn cut()
     fn reset(id: u64)
     fn dials() -> u64
+    fn dialled() -> Vec<std.sys.SocketAddr>
     fn open_ends() -> u64
     fn dial(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError }
     fn connected(id: u64) -> bool fails { OmtLinkError }
@@ -64,11 +66,13 @@ priv layer SimWire.Memory: SimWire {
     fn cut() { net.with { mut s => for e in mut s.ends { e.open = false } } }
     fn reset(id: u64) { net.with { mut s => for e in mut s.ends { if e.other == id { e.reset = true } } } }
     fn dials() -> u64 { net.with { s => s.dials } }
+    fn dialled() -> Vec<std.sys.SocketAddr> { net.with { s => s.called.clone() } }
     fn open_ends() -> u64 { net.with { s => s.ends.len() } }
 
     fn dial(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError } {
         net.with_try { mut s =>
             s.dials += 1
+            s.called.push(address)
             if s.down { fail OmtLinkError.Failed }
             for i in 0..s.doors.len() {
                 if s.doors[i].port != address.port() { continue }
@@ -529,14 +533,14 @@ test "omt peer: discovery lists sources but only an approval can choose one" {
         entry.addresses = ["192.168.1.66"]
         sim_say(server.id, entry.to_xml())?
         d.pump(5)
-        r.locate(d.sources())
+        r.locate(d.sources(), true)
         r.pump(5)
         assert d.sources().len() == 1 && SimWire.dials() == 1
         entry.addresses = ["192.168.1.66", "192.168.1.2"]
         sim_say(server.id, entry.to_xml())?
         d.pump(6)
         assert d.sources().len() == 1 && approval.resolve(d.sources()) == .Some(std.sys.SocketAddr.from_ip(sim_ip(2), 6_410))
-        r.locate(d.sources())
+        r.locate(d.sources(), true)
         r.pump(6)
         assert SimWire.dials() == 2
         entry.removed = true
@@ -555,13 +559,16 @@ priv fn pin_view(pin: OmtApproval, rows: Vec<OmtAddress>) -> (bool, bool) { (pin
 test "omt peer: a pinned name is taken only from its own address and port, and another sender of it is named" {
     let pin = OmtApproval { ip: sim_ip(2), port: .Some(6_410), name: .Some("cam (One)") }
     let own = OmtAddress { name: "cam (One)", port: 6_410, addresses: ["::ffff:192.168.1.2"], removed: false }
-    assert pin_view(pin, []) == (false, false) && pin_view(pin, [own.clone()]) == (true, false)
-    // The same port after another program took it.
-    assert pin_view(pin, [OmtAddress { name: "cam (Two)", ..own.clone() }]) == (false, false)
+    // Its own address needs no listing.
+    assert pin_view(pin, []) == (true, false) && !pin.is_listed([]) && pin_view(pin, [own.clone()]) == (true, false)
+    // Somebody lists its address and port under another name: said, and the pin stays.
+    let taker = OmtAddress { name: "cam (Two)", ..own.clone() }
+    assert pin_view(pin, [taker.clone()]) == (true, false) && pin.claimed([taker.clone()]) && pin.claimed([own.clone(), taker.clone()])
+    assert !pin.claimed([own.clone()]) && !pin.claimed([OmtAddress { removed: true, ..taker.clone() }]) && !pin.claimed([OmtAddress { port: 6_411, ..taker.clone() }])
     // The same name on another port of the machine, and on another machine.
     let moved = OmtAddress { port: 6_411, ..own.clone() }
     let other = OmtAddress { addresses: ["192.168.1.66"], ..own.clone() }
-    assert pin_view(pin, [moved.clone()]) == (false, true) && pin_view(pin, [other.clone()]) == (false, true)
+    assert pin_view(pin, [moved.clone()]) == (true, true) && pin_view(pin, [other.clone()]) == (true, true) && !pin.is_listed([moved.clone(), other.clone()])
     assert pin_view(pin, [other.clone(), own.clone()]) == (true, true)
     // The directory keeps both, whoever comes or goes first.
     let d = OmtDirectory.new(std.sys.SocketAddr.from_ip(sim_ip(3), OMT_DISCOVERY_PORT), OmtRetry {})?
@@ -569,10 +576,10 @@ test "omt peer: a pinned name is taken only from its own address and port, and a
     omt_directory_note(mut d, other)
     assert d.sources().len() == 2 && pin_view(pin, d.sources()) == (true, true)
     omt_directory_note(mut d, moved)
-    assert d.sources().len() == 2 && pin_view(pin, d.sources()) == (false, true)
+    assert d.sources().len() == 2 && pin_view(pin, d.sources()) == (true, true) && !pin.is_listed(d.sources())
     omt_directory_note(mut d, own)
     omt_directory_note(mut d, OmtAddress { removed: true, ..own.clone() })
-    assert d.sources().len() <= 1 && !pin_view(pin, d.sources()).0
+    assert d.sources().len() <= 1 && !pin.is_listed(d.sources())
 }
 
 test "omt peer: a hub finds a name once, and never dials another sender that uses it later" {
@@ -599,27 +606,59 @@ test "omt peer: a hub finds a name once, and never dials another sender that use
         sim_say(server.id, OmtAddress { addresses: ["192.168.1.4"], ..own.clone() }.to_xml())?
         for now in 10..14 { h.pump(now) }
         assert h.input_status(7) is .Some(s) && s.link.phase == .Connected && s.link.elsewhere && h.place("cam (One)") == .Several
-        // The first leaves. Only the other is listed now, for a long time,
-        // however often the list is asked for again.
+        // The first is taken off the list, by itself or by anybody, and its
+        // connection breaks. Its own address is dialled again, no other.
         sim_say(server.id, OmtAddress { removed: true, ..own.clone() }.to_xml())?
-        h.pump(14)
+        for now in 14..5_000 { if now % 100 == 0 { h.pump(now) } }
+        assert h.input_status(7) is .Some(s) && s.link.phase == .Connected && s.link.delisted && s.link.elsewhere && !s.link.claimed
         OmtLink.close(link.id)
-        let asked = 0u64
+        let back = false
         let last = server.id
-        for now in 15..600 {
+        for now in 50..600 {
             h.pump(now * 100)
-            if OmtLink.accept(door)? is .Some(again) { last = again.id; asked += 1; sim_say(last, OmtAddress { addresses: ["192.168.1.4"], ..own.clone() }.to_xml())? }
-            // Every dial to port 6410 of any machine would arrive here.
-            assert OmtLink.accept(own_door)? is .None
+            if OmtLink.accept(door)? is .Some(again) { last = again.id; sim_say(last, OmtAddress { addresses: ["192.168.1.4"], ..own.clone() }.to_xml())? }
+            if OmtLink.accept(own_door)? is .Some(_) { back = true }
+            for address in SimWire.dialled() { assert address == std.sys.SocketAddr.from_ip(sim_ip(2), 6_410) || address.port() == OMT_DISCOVERY_PORT }
         }
-        assert asked > 0
-        assert h.input_status(7) is .Some(s) && s.link.phase == .Waiting && s.link.elsewhere
-        // It comes back where it was, and is taken again.
+        assert back
+        assert h.input_status(7) is .Some(s) && s.link.phase == .Connected && s.link.delisted && s.link.elsewhere
         sim_say(last, own.to_xml())?
         for now in 60_000..60_010 { h.pump(now) }
-        assert OmtLink.accept(own_door)? is .Some(_)
-        assert h.input_status(7) is .Some(s) && s.link.phase == .Connected
+        assert h.input_status(7) is .Some(s) && s.link.phase == .Connected && !s.link.delisted
         h.close()
+    } }
+}
+
+test "omt peer: a pin needs no directory, and is dialled again while its address is listed under another name" {
+    provide { SimWire.Memory } { provide { SimLink } {
+        let own_door = OmtLink.listen(std.sys.SocketAddr.from_ip(sim_ip(2), 6_410))?
+        let pin = OmtApproval { ip: sim_ip(2), port: .Some(6_410), name: .Some("cam (One)") }
+        // No server answers.
+        let h = OmtHub.new()
+        h.discover(std.sys.SocketAddr.from_ip(sim_ip(3), OMT_DISCOVERY_PORT))?
+        h.receive(7, pin, OmtIntakeConfig {})?
+        for now in 0..4 { h.pump(now) }
+        assert OmtLink.accept(own_door)? is .Some(_) && h.input_status(7) is .Some(s) && s.link.phase == .Connected && !s.link.delisted
+        h.close()
+        // One answers, and gives the address to a stranger only.
+        let door = OmtLink.listen(std.sys.SocketAddr.from_ip(sim_ip(3), OMT_DISCOVERY_PORT))?
+        let g = OmtHub.new()
+        g.discover(std.sys.SocketAddr.from_ip(sim_ip(3), OMT_DISCOVERY_PORT))?
+        g.receive(7, pin, OmtIntakeConfig {})?
+        let stranger = OmtAddress { name: "cam (Two)", port: 6_410, addresses: ["192.168.1.2", "192.168.1.4"], removed: false }
+        let link: Option<u64> = .None
+        let backs: u64 = 0
+        for now in 0..400 {
+            g.pump(now * 100)
+            if OmtLink.accept(door)? is .Some(again) { sim_say(again.id, stranger.to_xml())? }
+            if OmtLink.accept(own_door)? is .Some(peer) { backs += 1; link = .Some(peer.id) }
+            // It breaks while the false listing stands, three times.
+            if now % 100 == 99 && link.take() is .Some(id) { OmtLink.close(id) }
+            for address in SimWire.dialled() { assert address == std.sys.SocketAddr.from_ip(sim_ip(2), 6_410) || address.port() == OMT_DISCOVERY_PORT }
+        }
+        assert backs >= 4
+        assert g.input_status(7) is .Some(s) && s.link.claimed && s.link.delisted && !s.link.elsewhere
+        g.close()
     } }
 }
 

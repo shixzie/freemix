@@ -90,6 +90,7 @@ pub fn engine_event_to_payload(
         | .LockChanged { .. }
         | .StripChanged { .. }
         | .BusChanged { .. }
+        | .StripGroupChanged { .. }
         | .MasterChanged
         | .MicAutomixChanged
         | .InputPluginsChanged { .. }
@@ -318,6 +319,7 @@ pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
         .LockChanged { .. } => "lock_changed".clone(),
         .StripChanged { .. } => "strip_changed".clone(),
         .BusChanged { .. } => "bus_changed".clone(),
+        .StripGroupChanged { .. } => "strip_group_changed".clone(),
         .MasterChanged => "master_changed".clone(),
         .MicAutomixChanged => "mic_automix_changed".clone(),
         .InputPluginsChanged { .. } => "plugin_desk_changed",

@@ -211,6 +211,8 @@ pub struct Project {
     pub reels: Vec<ReelSpec> = []
     pub alert_rules: Vec<AlertRuleSetting> = []
     pub scoreboards: Vec<TitleDocument> = []
+    /// True-peak limits of streams and recordings. Without a row they get the mix as it is, as before.
+    @std.Json(omit_empty: true) pub output_ceilings: Vec<OutputCeiling> = []
     pub production_clocks: Vec<ProductionClock> = []
     /// Timer presets, presentation and fixed UTC offsets. Live readings are
     /// deliberately absent: a recovered timer is stopped at its preset.
@@ -265,6 +267,7 @@ pub fn Project.new(id: freemix.types.ProjectId, name: str) -> Project fails { Mo
 /// A fresh operator show has four assignable project destinations. Only the
 /// first is routed initially. Unassigned pictures fall back to a black scene.
 /// This template never runs on load and grants no device or network access.
+/// Streams and recordings of a new show stay under -1 dBTP, as EBU R 128 asks.
 pub fn Project.add_starter_outputs(mut p: Project) {
     if !p.outputs.is_empty() || !p.logical_outputs.is_empty() || !p.scenes.is_empty() { return }
     if p.audio_buses.is_empty() { p.audio_buses.push(AudioBus { name: "Master" }) }
@@ -275,6 +278,7 @@ pub fn Project.add_starter_outputs(mut p: Project) {
         })
     }
     p.logical_outputs.push(LogicalOutputConfig { slot: 1 })
+    p.output_ceilings = [OutputCeiling { kind: .Stream }, OutputCeiling { kind: .Recording }].to_vec()
 }
 
 pub fn validate_project_name(name: str) -> () fails { ModelError } {

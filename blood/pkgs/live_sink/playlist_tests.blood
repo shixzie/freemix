@@ -70,7 +70,7 @@ priv fn broken_rules(mut w: Watched, text: str, dir: str) -> Vec<str> needs { st
         if parse_listed(old) is .Some(before) {
             if !numbers.is_empty() && numbers[0] < before.segments[0].number { bad.push("the media sequence went back") }
             // A segment may go only once the longest list that held it has been played.
-            for s in before.segments { if (try std.sys.Fs.lstat("${dir}/${segment_leaf(s.number)}")).is_err() { bad.push("${segment_leaf(s.number)} went too early") } }
+            for s in before.segments { if (try std.sys.Fs.lstat("${dir}/${list_leaf(before, s.number)}")).is_err() { bad.push("${segment_leaf(s.number)} went too early") } }
             if before.segments.len() >= 6 && total < 3 * target * 1_000_000 { bad.push("shorter than three target durations") }
         }
     }

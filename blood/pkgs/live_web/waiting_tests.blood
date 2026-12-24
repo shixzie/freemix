@@ -1,0 +1,74 @@
+namespace freemix.live_web
+
+priv const LOW_LIST: str = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:4\n#EXT-X-SERVER-CONTROL:HOLD-BACK=6.0,PART-HOLD-BACK=0.6\n#EXT-X-PART-INF:PART-TARGET=0.2\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init-000004.mp4\"\n#EXT-X-PART:DURATION=2.0,URI=\"part-000004-000.m4s\"\n#EXTINF:2.000000,\nseg-000004.m4s\n"
+
+priv fn low_list(parts: u64) -> str {
+    let out = LOW_LIST.clone()
+    for i in 0..parts { out.push("#EXT-X-PART:DURATION=0.2,URI=\"part-000005-00${i}.m4s\"\n") }
+    out.push("#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"part-000005-00${parts}.m4s\"\n")
+    out
+}
+
+test "hls continuity: a low-latency viewer's request waits for the part it names, and no longer than it should" {
+    assert reached(low_list(2)) == .Some(Reached { number: 5, parts: 2, target_ms: 2000 })
+    assert reached("${low_list(2)}#EXT-X-ENDLIST\n") is .None && reached(PLAYLIST) is .None
+    assert wanted("/x?a=1&_HLS_msn=7&_HLS_part=2") == .Until { number: 7, part: .Some(2) } && wanted("/x?_HLS_skip=YES") == .Newest
+    for bad in ["/x?_HLS_part=2", "/x?_HLS_msn=", "/x?_HLS_msn=1&_HLS_msn=2", "/x?_HLS_msn=-1"] { assert wanted(bad) == .Wrong }
+    provide { std.sys.Net.Live, std.os.Libc, std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/out/a")?
+        let list = "/out/a/index.m3u8"
+        std.sys.write_text(list, low_list(1))?
+        std.sys.write_text("/out/a/part-000005-000.m4s", "first")?
+        provide { LiveWeb.Live(both()) } {
+            let at = LiveWeb.open()?.hls
+            defer LiveWeb.close()
+            assert LiveWeb.set_hls([route("a", "/out/a")]) == []
+            let auth = "Authorization: Bearer ${TOKEN}\r\n"
+            let base = "/v1/hls/a/"
+            let now = ask(at, get("${base}index.m3u8", auth), 0)?
+            assert code(now) == "200" && now.contains("SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,HOLD-BACK=6.0") && now.contains("part-000005-000.m4s")
+            assert code(ask(at, get("${base}part-000005-000.m4s", auth), 0)?) == "200"
+            assert code(ask(at, get("${base}index.m3u8?_HLS_msn=4", auth), 0)?) == "200"
+            assert code(ask(at, get("${base}index.m3u8?_HLS_msn=5&_HLS_part=0", auth), 0)?) == "200"
+            assert code(ask(at, get("${base}index.m3u8?_HLS_msn=7", auth), 0)?) == "400" && code(ask(at, get("${base}index.m3u8?_HLS_part=1", auth), 0)?) == "400"
+            // Not announced: refused at once.
+            assert code(ask(at, get("${base}part-000005-002.m4s", auth), 0)?) == "404"
+            assert code(ask(at, get("${base}index.m3u8?_HLS_msn=5&_HLS_part=1", ""), 0)?) == "401"
+
+            let playlist = dial(at, get("${base}index.m3u8?_HLS_msn=5&_HLS_part=1", auth))?
+            let part = dial(at, get("${base}part-000005-001.m4s", auth))?
+            let segment = dial(at, get("${base}index.m3u8?_HLS_msn=5", auth))?
+            let leaver = dial(at, get("${base}index.m3u8?_HLS_msn=5", auth))?
+            let early = std.bytes.Bytes.new()
+            for _ in 0..2_000 { let _ = LiveWeb.poll_once(100) }
+            for raw in [playlist, part, segment] { assert receive(raw, mut early, 1024) == .Some(0) }
+            assert LiveWeb.status(100).connections == 4
+            close_raw(leaver)
+            std.sys.write_text("/out/a/part-000005-001.m4s", "second")?
+            std.sys.write_text(list, low_list(2))?
+            let got = std.text.from_utf8_lossy(answer(playlist, 200).view_of())
+            assert code(got) == "200" && got.contains("part-000005-001.m4s")
+            assert std.text.from_utf8_lossy(answer(part, 200).view_of()).ends_with("\r\n\r\nsecond")
+            // The segment never ends: three target durations, then an error that says so.
+            for _ in 0..2_000 { let _ = LiveWeb.poll_once(5_900) }
+            assert receive(segment, mut early, 1024) == .Some(0) && LiveWeb.status(5_900).connections == 1
+            assert code(std.text.from_utf8_lossy(answer(segment, 6_200).view_of())) == "503"
+            // A stream that ends answers whoever still waits.
+            let last = dial(at, get("${base}index.m3u8?_HLS_msn=5", auth))?
+            for _ in 0..2_000 { let _ = LiveWeb.poll_once(7_000) }
+            std.sys.write_text(list, "${LOW_LIST}#EXT-X-ENDLIST\n")?
+            assert std.text.from_utf8_lossy(answer(last, 7_100).view_of()).ends_with("#EXT-X-ENDLIST\n")
+        }
+    }
+}
+
+test "hls continuity: the state of a low-latency playlist counts its whole segments" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        let id = std.sys.Fs.lstat("/d")?.file_id()
+        for text in [low_list(0), low_list(2), "${LOW_LIST}#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:2026-12-24T10:11:12.345Z\n#EXT-X-PART:DURATION=0.2,URI=\"part-000005-000.m4s\"\n"] {
+            std.sys.write_text("/d/index.m3u8", text)?
+            assert playlist_health("/d", id) == .Some(PlaylistHealth { segments: 1, target_duration_ms: 2000 })
+        }
+    }
+}

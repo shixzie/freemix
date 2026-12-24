@@ -1,0 +1,2 @@
+if [ "$1" = 0 ] && [ -d /run/systemd/system ]; then systemctl --no-reload disable --now freemix.service || :; fi
+exit 0

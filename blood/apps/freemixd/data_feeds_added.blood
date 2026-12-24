@@ -1,0 +1,400 @@
+namespace freemixd_main
+
+// Data feeds that are added while the daemon runs. The launch file's
+// `additions` says from where: folders, public hosts and secrets by name. An
+// addition counts at once and is written to the `file` named there; without
+// one, a restart forgets it. Everything is checked again when it is loaded, so
+// what the operator no longer grants is left out.
+
+priv const MAX_FEED_ADDED_BYTES: u64 = 1_048_576
+priv const FEED_SAVE_AGAIN_MS: u64 = 5_000
+/// How long a read for a test may take before another may begin.
+priv const FEED_TRIAL_MS: u64 = 20_000
+/// Between two tests.
+priv const FEED_TRIAL_GAP_MS: u64 = 1_000
+/// Workbooks and SQLite files are larger than tables of text.
+priv const FEED_ADDED_BYTES: u64 = 262_144
+priv const FEED_ADDED_BOOK_BYTES: u64 = 4_194_304
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestAddFolder { name: str, path: str }
+
+/// The secret goes to this host and no other.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestAddSecret { name: str, secret_env: str, host: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestAdditions {
+    folders: Vec<ManifestAddFolder> = []
+    hosts: Vec<str> = []
+    secrets: Vec<ManifestAddSecret> = []
+    /// Sources of this file whose every column may be mapped to more titles.
+    sources: Vec<str> = []
+    /// Where additions are kept. Outside every project, for the owner only.
+    file: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+priv struct FeedAddedBind { bind: freemix.protocol.FeedDeskBind, template: str }
+
+/// What the file holds.
+@derive(Eq, std.Json)
+priv struct FeedAdded {
+    version: u64 = 1
+    project: str = ""
+    sources: Vec<freemix.protocol.FeedDeskSpec> = []
+    mappings: Vec<FeedAddedBind> = []
+}
+
+priv struct FeedAddSecret { name: str, id: freemix.data.SecretRefId, host: str }
+
+pub struct FeedAdditions {
+    on: bool = false
+    /// Name, and the folder with no links left in it.
+    folders: Vec<(str, str)> = []
+    hosts: Vec<str> = []
+    secrets: Vec<FeedAddSecret> = []
+    open: Vec<str> = []
+    file: Option<str> = .None
+    added: FeedAdded = FeedAdded {}
+    stored: str = ""
+}
+
+/// A number of the mailbox's table. A dropped one is used again only when
+/// neither the worker nor the show can still speak of it.
+@derive(Copy, Eq)
+priv enum FeedSpot { Used, Dropped, Told, Free }
+
+priv enum FeedNews { Source(freemix.data.ProviderGrant), NoSource(str), Link { at: u64, link: FeedLink }, NoLink { at: u64 } }
+
+priv struct FeedTrialRun { source: freemix.protocol.FeedDeskSpec, begun_ms: u64, done: Option<freemix.protocol.FeedDeskTest> = .None, told: bool = false }
+priv enum FeedTrialStep { Answer(freemix.protocol.FeedDeskTest), Read(freemix.data.ProviderJob) }
+
+// ------------------------------------------------------------------- at launch
+
+/// `None` when the section is not valid.
+priv fn plan_additions(given: ManifestAdditions, project: str, names: Vec<str>, mut used: FeedCredentials, mut secrets: Vec<FeedSecret>)
+    -> FeedAdditions needs { std.sys.Env, std.sys.Fs } fails { FeedManifestError } {
+    let out = FeedAdditions { on: true }
+    let bad = FeedManifestError.Additions
+    let most = freemix.protocol.MAX_FEED_GRANTS
+    if given.folders.len() > most || given.hosts.len() > most || given.secrets.len() > most { fail bad }
+    for folder in given.folders {
+        if !feed_name(folder.name) || !feed_absolute(folder.path) || (out.folders.any { f => f.0 == folder.name }) { fail bad }
+        let root = std.sys.Fs.resolve(folder.path) catch { _ => fail bad }
+        if (try inside_project(root, project)) != .Ok(false) { fail bad }
+        out.folders.push((folder.name.clone(), root))
+    }
+    for host in given.hosts {
+        let low = std.text.ascii_lower_str(host)
+        if !freemix.data.provider_public_host(low) || out.hosts.contains(low) { fail bad }
+        out.hosts.push(low)
+    }
+    for secret in given.secrets {
+        let host = std.text.ascii_lower_str(secret.host)
+        if !feed_name(secret.name) || !out.hosts.contains(host) || (out.secrets.any { s => s.name == secret.name }) { fail bad }
+        // Row 0 is no source: only that it failed is told.
+        let id = feed_secret_ref(secret.secret_env, 0, mut used, mut secrets, MIN_FEED_BEARER_BYTES) catch { _ => fail FeedManifestError.AdditionSecret }
+        out.secrets.push(FeedAddSecret { name: secret.name.clone(), id, host })
+    }
+    for name in given.sources {
+        if !names.contains(name) { fail bad }
+        out.open.push(name.clone())
+    }
+    if given.file is .Some(path) {
+        if !feed_absolute(path) { fail bad }
+        out.file = .Some(path.clone())
+        let there = std.sys.Fs.exists(path) catch { _ => fail FeedManifestError.AddedFile }
+        if !there {
+            // Made now, so that a folder that cannot be written is found now.
+            out.stored = std.json.encode(FeedAdded { project: project.clone() })
+            if !write_private(path, out.stored) { fail FeedManifestError.AddedFile }
+        }
+        let bytes = read_feed_file(path, project, MAX_FEED_ADDED_BYTES, 0o077) catch { _ => fail FeedManifestError.AddedFile }
+        let raw = std.json.decode_value_bytes(bytes.view_of(), 12) catch { _ => fail FeedManifestError.AddedFile }
+        if feed_repeats_name(raw) { fail FeedManifestError.AddedFile }
+        let kept = std.json.decode_bytes<FeedAdded>(bytes.view_of()) catch { _ => fail FeedManifestError.AddedFile }
+        if kept.version != 1 || kept.project != project || kept.sources.len() > freemix.data.PROVIDER_MAX_SOURCES || kept.mappings.len() > freemix.data.PROVIDER_MAX_LINKS { fail FeedManifestError.AddedFile }
+        out.stored = bytes.to_str() catch { _ => fail FeedManifestError.AddedFile }
+        out.added = kept
+    }
+    out.added.project = project.clone()
+    out
+}
+
+/// Puts what was kept back in force. What no longer passes is left out.
+priv fn restore_added(mut launch: FeedLaunch, social: Option<str>) {
+    let kept = launch.additions.added.clone()
+    launch.additions.added = FeedAdded { project: kept.project.clone() }
+    let names = launch.grants.ids()
+    for spec in kept.sources {
+        if (try spec.validate()).is_err() || names.contains(spec.id) { continue }
+        let .Ok(grant) = feed_added_grant(launch.additions, spec) else { continue }
+        launch.grants = launch.grants.with(grant) catch { _ => continue }
+        names.push(spec.id.clone())
+        launch.additions.added.sources.push(spec.clone())
+    }
+    for row in kept.mappings {
+        if launch.links.len() >= freemix.data.PROVIDER_MAX_LINKS || (try row.bind.validate()).is_err() || !names.contains(row.bind.source) { continue }
+        if !feed_may_map(launch.additions, launch.additions.added, row.bind.source) || (social == .Some(row.bind.source.clone()) && !row.bind.clear_when_missing) { continue }
+        let .Ok(link) = feed_added_link(row.bind, row.template) else { continue }
+        if (launch.links.any { l => l.spec.id == link.spec.id || l.input == link.input }) { continue }
+        launch.links.push(link)
+        launch.additions.added.mappings.push(row.clone())
+    }
+}
+
+// ---------------------------------------------------------------------- checks
+
+priv fn feed_may_map(additions: FeedAdditions, added: FeedAdded, source: str) -> bool {
+    additions.open.contains(source) || (added.sources.any { s => s.id == source })
+}
+
+/// A source as it was asked for, if the operator granted its place.
+priv fn feed_added_grant(additions: FeedAdditions, spec: freemix.protocol.FeedDeskSpec) -> Result<freemix.data.ProviderGrant, freemix.protocol.FeedDeskFault> {
+    if !additions.on { return .Err(.NoAdditions) }
+    let book = spec.format is "xlsx" | "ods" | "sqlite"
+    let shape = ManifestSource { id: spec.id.clone(), format: spec.format.clone(), sheet: spec.sheet.clone(), rows_xpath: spec.rows_xpath.clone()
+        table: match spec.table { .Some(name) => .Some(ManifestTable { name: name.clone() }), .None => .None } }
+    let .Some(format) = feed_format(shape) else { return .Err(.BadSource) }
+    let origin: freemix.data.ProviderOrigin = match (spec.folder, spec.path, spec.url) {
+        (.Some(folder), .Some(path), .None) => {
+            if !freemix.persistence.is_safe_relative(path) { return .Err(.BadSource) }
+            let root: Option<str> = .None
+            for (name, place) in additions.folders { if name == folder { root = .Some(place.clone()) } }
+            let .Some(found) = root else { return .Err(.NotAllowed) }
+            .File { root: found, path: path.clone() }
+        }
+        (.None, .None, .Some(url)) => {
+            if !std.text.ascii_lower_str(url).starts_with("https://") || feed_url_has_key(url) { return .Err(.BadSource) }
+            let .Some((host, port)) = freemix.data.provider_url_place(url) else { return .Err(.BadSource) }
+            if port != 443 || !additions.hosts.contains(host) { return .Err(.NotAllowed) }
+            let secret: Option<freemix.data.SecretRefId> = .None
+            if spec.secret is .Some(wanted) {
+                for s in additions.secrets { if s.name == wanted && s.host == host { secret = .Some(s.id.clone()) } }
+                if secret is .None { return .Err(.NotAllowed) }
+            }
+            .Https { url: url.clone(), secret }
+        }
+        _ => return .Err(.BadSource)
+    }
+    let grant = freemix.data.ProviderGrant {
+        id: spec.id.clone(), origin, format, redirect_host: .None, no_picture: .None
+        interval_ms: spec.interval_ms, stale_ttl_ms: std.num.max<u64>(30_000, spec.interval_ms.saturating_mul(3)), max_bytes: if book { FEED_ADDED_BOOK_BYTES } else { FEED_ADDED_BYTES }
+    }
+    if (try freemix.data.ProviderGrants.build([grant.clone()])).is_err() { return .Err(.BadSource) }
+    .Ok(grant)
+}
+
+priv fn feed_added_link(bind: freemix.protocol.FeedDeskBind, template: str) -> Result<FeedLink, freemix.protocol.FeedDeskFault> {
+    let fields: Vec<ManifestField> = []
+    for f in bind.fields { fields.push(ManifestField { field: f.field, column: f.column.clone(), kind: f.kind.clone() }) }
+    let key: Option<ManifestKey> = match (bind.key_column, bind.key) {
+        (.Some(column), .Some(value)) => .Some(ManifestKey { column: column.clone(), value: value.clone() })
+        _ => .None
+    }
+    let title = ManifestTitle { id: bind.id.clone(), source: bind.source.clone(), input: bind.input.value, template: template.clone(), fields, row: bind.row, key
+        when_missing: if bind.clear_when_missing { "clear" } else { "keep" } }
+    match (try feed_link(title, 0, [])) { .Ok(link) => .Ok(link), .Err(_) => .Err(.BadMapping) }
+}
+
+// ------------------------------------------------------------- in the mailbox
+
+priv fn feed_slot(m: FeedMail, mapping: str) -> Option<u64> {
+    for i in 0..m.table.len() { if m.spots[i] == .Used && m.table[i].spec.id == mapping { return .Some(i) } }
+    .None
+}
+
+/// Between two turns: a number the worker has been told of is free once no
+/// message still has it.
+priv fn settle_spots(mut m: FeedMail) {
+    for i in 0..m.spots.len() {
+        if m.spots[i] == .Dropped { m.spots[i] = .Told }
+        else if m.spots[i] == .Told && !(m.issued.any { x => x.link == i }) && !(m.settled.any { x => x.link == i }) && !(m.orders.any { x => x.link == i }) { m.spots[i] = .Free }
+    }
+}
+
+priv fn feed_grants_shown(m: FeedMail, launch: FeedLaunch) -> Result<freemix.protocol.FeedDeskGrants, freemix.protocol.FeedDeskFault> {
+    let a = launch.additions
+    if !a.on { return .Err(.NoAdditions) }
+    .Ok(freemix.protocol.FeedDeskGrants {
+        folders: a.folders.map { f => f.0.clone() }, hosts: a.hosts.clone(), secrets: a.secrets.map { s => s.name.clone() }, open: a.open.clone()
+        sources: m.added.sources.map { s => s.id.clone() }, mappings: m.added.mappings.map { b => b.bind.id.clone() }
+        saved: a.file is .Some(_) && m.saved == m.edits
+    })
+}
+
+priv fn change_additions(mut m: FeedMail, launch: FeedLaunch, ask: freemix.protocol.FeedDeskAsk, target: Option<FeedTarget>)
+    -> Result<str, freemix.protocol.FeedDeskFault> {
+    if !launch.additions.on { return .Err(.NoAdditions) }
+    if m.closed { return .Err(.Closing) }
+    if m.run == 0 { return .Err(.NotReady) }
+    let made: Result<str, freemix.protocol.FeedDeskFault> = match ask {
+        .Add { run, source } => if run != m.run { .Err(.Stale) } else { add_feed_source(mut m, launch, source) }
+        .Bind { run, mapping } => if run != m.run { .Err(.Stale) } else { add_feed_mapping(mut m, launch, mapping, target) }
+        .Drop { run, id, mapping } => if run != m.run { .Err(.Stale) } else if mapping { drop_feed_mapping(mut m, id) } else { drop_feed_source(mut m, id) }
+        _ => .Err(.Unknown)
+    }
+    if made.is_ok() { m.edits += 1 }
+    made
+}
+
+priv fn add_feed_source(mut m: FeedMail, launch: FeedLaunch, source: freemix.protocol.FeedDeskSpec) -> Result<str, freemix.protocol.FeedDeskFault> {
+    if m.names.contains(source.id) { return .Err(.IdTaken) }
+    if m.names.len() >= freemix.data.PROVIDER_MAX_SOURCES { return .Err(.Full) }
+    let grant = match feed_added_grant(launch.additions, source) { .Ok(g) => g, .Err(fault) => return .Err(fault) }
+    m.names.push(source.id.clone())
+    m.added.sources.push(source.clone())
+    m.news.push(.Source(grant))
+    .Ok(source.id.clone())
+}
+
+priv fn add_feed_mapping(mut m: FeedMail, launch: FeedLaunch, bind: freemix.protocol.FeedDeskBind, target: Option<FeedTarget>) -> Result<str, freemix.protocol.FeedDeskFault> {
+    if !m.names.contains(bind.source) { return .Err(.Unknown) }
+    if !feed_may_map(launch.additions, m.added, bind.source) { return .Err(.NotAllowed) }
+    if launch.social == .Some(bind.source.clone()) && !bind.clear_when_missing { return .Err(.BadMapping) }
+    let live: u64 = 0
+    let free: Option<u64> = .None
+    for i in 0..m.table.len() {
+        if m.spots[i] == .Free { free = .Some(i) }
+        else if m.spots[i] == .Used {
+            live += 1
+            if m.table[i].spec.id == bind.id { return .Err(.IdTaken) }
+            if m.table[i].input.value == bind.input.value { return .Err(.InputTaken) }
+        }
+        // The last write of the one just dropped may still be under way.
+        else if m.table[i].spec.id == bind.id || m.table[i].input.value == bind.input.value { return .Err(.Busy) }
+    }
+    if live >= freemix.data.PROVIDER_MAX_LINKS { return .Err(.Full) }
+    let .Some(found) = target else { return .Err(.BadMapping) }
+    let template = found.binding.template_uri.clone()
+    let link = match feed_added_link(bind, template) { .Ok(l) => l, .Err(fault) => return .Err(fault) }
+    let (state, revision) = bind_slot(link, .Waiting, .Some(found.clone()))
+    if state is .Sealed { .. } { return .Err(.NotReady) }
+    let .Some(base) = revision else { return .Err(.BadMapping) }
+    let at = free ?? m.table.len()
+    if at == m.table.len() {
+        // Dropped numbers that are not free yet do not add up without end.
+        if at >= freemix.data.PROVIDER_MAX_LINKS * 2 { return .Err(.Busy) }
+        m.table.push(link)
+        m.spots.push(.Used)
+        m.slots.push(state)
+        m.seats.push(FeedSeat {})
+    } else {
+        m.table[at] = link
+        m.spots[at] = .Used
+        m.slots[at] = state
+        m.seats[at] = FeedSeat {}
+    }
+    m.news.push(.Link { at, link: m.table[at].clone() })
+    m.attached.push(FeedAttach { link: at, revision: base })
+    m.added.mappings.push(FeedAddedBind { bind: bind.clone(), template: template.clone() })
+    .Ok(bind.id.clone())
+}
+
+priv fn drop_feed_mapping(mut m: FeedMail, id: str) -> Result<str, freemix.protocol.FeedDeskFault> {
+    let mine: Option<u64> = .None
+    for i in 0..m.added.mappings.len() { if m.added.mappings[i].bind.id == id { mine = .Some(i) } }
+    let (.Some(row), .Some(at)) = (mine, feed_slot(m, id)) else { return .Err(.NotAdded) }
+    let _ = m.added.mappings.try_remove(row)
+    withdraw_feed(mut m, at)
+    m.spots[at] = .Dropped
+    m.slots[at] = .Detached
+    m.settled = m.settled.filter { x => x.link != at }
+    m.attached = m.attached.filter { x => x.link != at }
+    m.orders = m.orders.filter { x => x.link != at }
+    m.resumed = m.resumed.filter { x => x.link != at }
+    m.looks = m.looks.filter { x => x.link != at }
+    m.news.push(.NoLink { at })
+    .Ok(id.clone())
+}
+
+priv fn drop_feed_source(mut m: FeedMail, id: str) -> Result<str, freemix.protocol.FeedDeskFault> {
+    let mine: Option<u64> = .None
+    for i in 0..m.added.sources.len() { if m.added.sources[i].id == id { mine = .Some(i) } }
+    let .Some(row) = mine else { return .Err(.NotAdded) }
+    for i in 0..m.table.len() { if m.spots[i] == .Used && m.table[i].spec.source_id == id { return .Err(.InUse) } }
+    let _ = m.added.sources.try_remove(row)
+    m.names = m.names.filter { n => n != id }
+    m.news.push(.NoSource(id.clone()))
+    .Ok(id.clone())
+}
+
+// ----------------------------------------------------------------- test a source
+
+priv fn feed_test_waiting(id: str) -> freemix.protocol.FeedDeskTest {
+    freemix.protocol.FeedDeskTest { id: id.clone(), ready: false, fault: .None, columns: [], more_columns: 0, rows: 0, sample: [] }
+}
+
+priv fn begin_feed_trial(mut m: FeedMail, launch: FeedLaunch, source: freemix.protocol.FeedDeskSpec) -> Result<FeedTrialStep, freemix.protocol.FeedDeskFault> {
+    if m.closed { return .Err(.Closing) }
+    let grant = match feed_added_grant(launch.additions, source) { .Ok(g) => g, .Err(fault) => return .Err(fault) }
+    if m.trial.clone() is .Some(t) {
+        if t.source == source && !t.told {
+            if t.done is .Some(found) {
+                let answer = found.clone()
+                m.trial = .Some(FeedTrialRun { source: source.clone(), begun_ms: t.begun_ms, done: .Some(answer.clone()), told: true })
+                return .Ok(.Answer(answer))
+            }
+            if m.now_ms < t.begun_ms + FEED_TRIAL_MS { return .Ok(.Answer(feed_test_waiting(source.id))) }
+        }
+        let wait = if t.done is .Some(_) { FEED_TRIAL_GAP_MS } else { FEED_TRIAL_MS }
+        if m.now_ms < t.begun_ms + wait { return .Err(.Busy) }
+    }
+    let job = freemix.data.trial_job(grant) catch { _ => return .Err(.BadSource) }
+    m.trial = .Some(FeedTrialRun { source: source.clone(), begun_ms: m.now_ms })
+    .Ok(.Read(job))
+}
+
+priv fn feed_test_shown(id: str, result: Result<freemix.data.DataTable, freemix.data.ProviderFault>) -> freemix.protocol.FeedDeskTest {
+    let out = feed_test_waiting(id)
+    out.ready = true
+    let table = match result {
+        .Ok(t) => t
+        .Err(fault) => {
+            out.fault = .Some(fault.code())
+            return out
+        }
+    }
+    out.rows = table.rows.len()
+    // Quotes and controls grow when they are written as JSON.
+    let room = freemix.protocol.MAX_FEED_DESK_BYTES - 2_048
+    for name in table.headers {
+        let short = feed_short(name)
+        let size = std.json.encode(short).len() + 1
+        if out.columns.len() >= freemix.protocol.FEED_TEST_COLUMNS || size + 1_024 > room { out.more_columns += 1 }
+        else {
+            room -= size
+            out.columns.push(short)
+        }
+    }
+    for row in table.rows {
+        if out.sample.len() >= freemix.protocol.FEED_TEST_ROWS { break }
+        let cells: Vec<str> = []
+        for i in 0..out.columns.len() { cells.push(if i < row.len() { feed_short(row[i].scalar_text() ?? "", 64) } else { "" }) }
+        let size = std.json.encode(cells).len() + 1
+        if size > room { break }
+        room -= size
+        out.sample.push(cells)
+    }
+    out
+}
+
+// -------------------------------------------------------------------- the file
+
+priv fn feed_unsaved(m: FeedMail, launch: FeedLaunch) -> Option<(u64, str, str)> {
+    if launch.additions.file is .None || m.saved == m.edits || m.now_ms < m.save_at { return .None }
+    .Some((m.edits, std.json.encode(m.added), m.stored.clone()))
+}
+
+/// Whoever changed the file by hand meant it: then it is left alone, and the
+/// grants go on saying that nothing is saved.
+priv fn save_added_feeds(launch: FeedLaunch) needs { DataFeeds, std.sys.Fs } {
+    let .Some(path) = launch.additions.file else { return }
+    let .Some((edits, text, stored)) = DataFeeds.unsaved() else { return }
+    let same = (try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FEED_ADDED_BYTES)) is .Ok(bytes) && (try bytes.to_str()) == .Ok(stored)
+    DataFeeds.saved(edits, if same && write_private(path, text) { .Some(text) } else { .None })
+}

@@ -40,6 +40,12 @@ pub enum ProviderFault {
     /// A database refused the query, with its packed SQLSTATE.
     Database { state: u32 }
     Unsupported
+    /// The process that tries a payload first ended badly on this one, ran out
+    /// of time, had no place free, or could not be started.
+    TrialFailed
+    TrialSlow
+    TrialBusy
+    TrialMissing
 }
 
 pub fn ProviderFault.code(f: ProviderFault) -> str {
@@ -64,6 +70,10 @@ pub fn ProviderFault.code(f: ProviderFault) -> str {
         .LoginUnsafe => "login_needs_tls"
         .Database { state } => "sql_${std.text.ascii_lower_str(pg_state_text(state))}"
         .Unsupported => "unsupported"
+        .TrialFailed => "checker_failed"
+        .TrialSlow => "checker_too_slow"
+        .TrialBusy => "checker_busy"
+        .TrialMissing => "checker_missing"
     }
 }
 
@@ -79,6 +89,8 @@ pub enum ProviderFormat {
     SheetAt { ods: bool, index: u64 }
     /// One table of an SQLite 3 file, with the commits still in its log.
     Sqlite(SqliteQuery)
+    /// The chat that Zoom's app saves: its newest `keep` messages.
+    ZoomChat { private: bool, keep: u64 }
     /// Rows that arrive typed: a database answer or a stream.
     Typed
 }
@@ -102,6 +114,9 @@ priv fn provider_push_key_matches(key: ProviderPushKey, digest: [u8; 32]) -> boo
 pub enum ProviderOrigin {
     /// `path` is relative to the absolute directory `root`.
     File { root: str, path: str }
+    /// The end of one text file that keeps growing. Without a name it is the
+    /// chat of the newest meeting in the folder.
+    ZoomChat { root: str, file: Option<str> }
     /// One exact HTTPS URL. A secret goes to this URL only, as a bearer token.
     Https { url: str, secret: Option<SecretRefId> }
     Push { key: ProviderPushKey }
@@ -228,7 +243,11 @@ pub fn provider_max_bytes(format: ProviderFormat) -> u64 {
 priv fn provider_fits(origin: ProviderOrigin, format: ProviderFormat) -> bool {
     match (origin, format) {
         (.Postgres { .. }, .Typed) | (.MySql { .. }, .Typed) | (.Stream { .. }, .Typed) | (.Local { .. }, .Typed) => true
+        // The host gathers what a push source of typed rows gives.
+        (.Push { .. }, .Typed) => true
         (.Postgres { .. }, _) | (.MySql { .. }, _) | (.Stream { .. }, _) | (.Local { .. }, _) | (_, .Typed) => false
+        (.ZoomChat { .. }, .ZoomChat { keep, .. }) => keep > 0 && keep <= MAX_STREAM_ROWS
+        (.ZoomChat { .. }, _) | (_, .ZoomChat { .. }) => false
         (.File { .. }, .Sqlite(_)) => true
         (_, .Sqlite(_)) => false
         _ => true
@@ -250,6 +269,11 @@ priv fn provider_grant_problem(grant: ProviderGrant) -> Option<str> {
         .File { root, path } => {
             if !root.starts_with("/") && !(root.len() > 2 && root.byte(1) == ':') { return .Some("the root must be absolute") }
             shape.kind = .File { path: path.clone() }
+            options.allowed_root = .Some(root.clone())
+        }
+        .ZoomChat { root, file } => {
+            if !root.starts_with("/") { return .Some("the root must be absolute") }
+            shape.kind = .File { path: (file ?? "chat.txt").clone() }
             options.allowed_root = .Some(root.clone())
         }
         .Https { url, secret } => {
@@ -297,6 +321,27 @@ priv fn provider_grant_problem(grant: ProviderGrant) -> Option<str> {
     .None
 }
 
+pub fn ProviderGrants.ids(grants: ProviderGrants) -> Vec<str> { grants.items.map { g => g.id.clone() } }
+
+/// A DNS name that is not of this machine or its network.
+pub fn provider_public_host(host: str) -> bool {
+    provider_host_ok(host) && host.contains(".") && host != "localhost" && !host.ends_with(".localhost") && !http.is_private(host)
+}
+
+/// The lower-case host and the port of an HTTPS address.
+pub fn provider_url_place(url: str) -> Option<(str, u16)> {
+    let parsed: http.Url = try { http.parse_url(url)? } catch { _ => return .None }
+    if !(parsed.scheme is .Https) { return .None }
+    .Some((std.text.ascii_lower_str(parsed.host), parsed.port))
+}
+
+/// These and one more.
+pub fn ProviderGrants.with(grants: ProviderGrants, grant: ProviderGrant) -> ProviderGrants fails { ProviderGrantError } {
+    let items = grants.items.clone()
+    items.push(grant.clone())
+    ProviderGrants.build(items)?
+}
+
 /// The most rows of a local source, or none for every other.
 pub fn ProviderGrants.local_rows(grants: ProviderGrants) -> u64 {
     for grant in grants.items { if grant.origin is .Local { rows } { return rows } }
@@ -319,6 +364,7 @@ pub fn ProviderGrants.build(move items: Vec<ProviderGrant>) -> ProviderGrants fa
 priv fn provider_origin_name(origin: ProviderOrigin) -> str {
     match origin {
         .File { .. } => "file"
+        .ZoomChat { .. } => "zoom"
         .Https { .. } => "https"
         .Push { .. } => "push"
         .Postgres { .. } => "postgres"
@@ -361,6 +407,7 @@ priv fn provider_parse(format: ProviderFormat, schema: Option<TableSchema>, byte
             let document = try { parse_xml(bytes, ParseLimits.default())? } catch { _ => fail ProviderFault.Parse }
             try { xml_rows(document, row_xpath)? } catch { _ => fail ProviderFault.Parse }
         }
+        .ZoomChat { private, keep } => zoom_table(zoom_messages(bytes, keep, private)?.view_of())
         .Text => {
             let text = try { std.text.from_utf8_slice(bytes)? } catch { _ => fail ProviderFault.Encoding }
             DataTable { headers: ["text"], rows: [[.String(std.text.trim(text))]] }

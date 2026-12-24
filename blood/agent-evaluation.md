@@ -41,6 +41,23 @@ reads. That show differs from the test show, so six answers do too:
 | 9 | `[]` | no data feeds were granted at launch |
 | 10 | `["Name strap",0]` | the title is the last input |
 
+### With real media
+
+`tools/e2e/agent_show.sh` gives agents a native `freemixd` with three FFmpeg cameras over RTSP, ISO files, replay, a
+data feed and a Program recording. An agent is one `freemix-cli mcp` session that sends Code Mode programs. The
+cameras draw their picture numbers and each has a tone, so the recorded files say what happened, not the agent.
+
+| Task | What decides |
+| --- | --- |
+| Recover from a refusal: capture an event without marks, read `reason: marks_missing`, mark, capture | the daemon has one event more |
+| Put that event on Program | the recording shows camera 101 again, moving, after its live picture |
+| Make an ISO take of its own | one whole file for each camera, with the pictures of that time |
+| Look at row 2 of a feed, then move the title to it | the title on Program looks like one that was typed by hand |
+| Lower a fader by 12 dB | the camera's tone in the recording is 12 dB lower |
+
+The ten questions are then put to this show too. There, question 4 has an ISO lane to name, and question 10 stops
+with `code_stopped`, because the inputs fill more than two pages.
+
 ## Questions
 
 ### 1. The next cut

@@ -1,0 +1,32 @@
+namespace freemixd_main
+
+// The door for Zoom's webhook, shared by data feeds and the social desk. Zoom
+// takes only 200 and 204 as an answer, within three seconds, and it sends a
+// request again after a 5xx. So nothing here waits for a worker, and a request
+// that can never be right gets a 4xx.
+
+pub enum ZoomPushAnswer {
+    /// The body that proves the address is ours.
+    Check(str)
+    Taken
+    Refused(freemix.data.ZoomRefusal)
+    Unavailable
+}
+
+priv fn zoom_clock() -> (u64, u64) needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns
+    (std.sys.Clock.now() / 1_000_000, if wall > 0 { (wall / 1_000_000).to_u64() } else { 0 })
+}
+
+priv fn zoom_reply(answer: ZoomPushAnswer) -> http.Response {
+    match answer {
+        .Check(body) => http.Response.text(200, body.clone()).with_content_type("application/json; charset=utf-8")
+            .with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff")
+        .Taken => feed_reply(200, "taken")
+        .Refused(.Unauthorized) => feed_reply(401, "unauthorized")
+        .Refused(.OutOfWindow) => feed_reply(409, "timestamp_out_of_window")
+        .Refused(.TooLarge) => feed_reply(413, "too_large")
+        .Refused(.Malformed) => feed_reply(400, "malformed")
+        .Unavailable => feed_reply(503, "unavailable")
+    }
+}

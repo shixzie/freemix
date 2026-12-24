@@ -1,0 +1,33 @@
+namespace freemixd_main
+
+// The chat file of a Zoom meeting as a source of the moderation desk.
+
+priv const SOCIAL_ZOOM_BYTES: u64 = 262_144
+
+priv fn social_zoom_fault(fault: freemix.data.ProviderFault) -> freemix.social.SocialFault {
+    match fault {
+        .Denied => .Denied
+        .TooLarge => .TooLarge
+        .Encoding | .Parse | .Unsupported => .Malformed
+        _ => .Unreachable
+    }
+}
+
+/// The cursor is what the last read saw. The newest message may still be half
+/// written, so it counts only when a second read finds the same file.
+priv fn social_zoom_read(root: str, file: Option<str>, account: str, cursor: Option<str>, now: freemix.social.Timestamp) -> freemix.social.SocialRead
+    needs { std.sys.Fs } fails { freemix.social.SocialFault } {
+    let found = freemix.data.read_zoom_chat(root, file, SOCIAL_ZOOM_BYTES) catch { e => fail social_zoom_fault(e) }
+    let digest = std.enc.hex_str(std.crypto.sha256(found.bytes))
+    if cursor == .Some("read:${digest}") { return freemix.social.SocialRead { cursor: cursor.clone() } }
+    let settled = cursor == .Some("seen:${digest}")
+    let list = freemix.data.zoom_messages(found.bytes.view_of(), freemix.social.SOCIAL_MAX_BATCH, false, found.meeting) catch { e => fail social_zoom_fault(e) }
+    let count = if settled || list.is_empty() { list.len() } else { list.len() - 1 }
+    let out = freemix.social.SocialRead { cursor: .Some("${if settled { "read" } else { "seen" }}:${digest}") }
+    for i in 0..count {
+        // The file has a clock time without a day or a zone, so ours counts. The order stays.
+        let at = now.ms.saturating_sub(count - i)
+        if freemix.social.zoom_incoming(account, list[i].id, list[i].name, list[i].text, at) is .Some(message) { out.messages.push(message.clone()) }
+    }
+    out
+}

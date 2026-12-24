@@ -108,7 +108,7 @@ test "alerts: Studio offers a viewer the numbers and nothing else" {
 
 priv fn stt_archive() -> str fails { freemix.observability.SupportError } {
     let draft = freemix.observability.SupportDraft.new(freemix.observability.SupportSecrets.new(), [], false)
-    draft.add("versions.json", "{\"protocol\":\"2.198\"}")
+    draft.add("versions.json", "{\"protocol\":\"2.199\"}")
     std.json.encode(draft.seal("2026-12-24T00:00:00Z")?)
 }
 

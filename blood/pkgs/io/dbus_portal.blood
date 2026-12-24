@@ -56,6 +56,9 @@ pub struct PortalWish {
     pub restore: str = ""
     /// Names this request among others of the same process.
     pub name: str = "freemix"
+    /// Whether the bus may start the portal for this. While a desktop starts it must not: a portal that
+    /// is up before its desktop serves none, and stays.
+    pub wake: bool = true
 }
 
 pub struct PortalClient {
@@ -82,11 +85,7 @@ pub struct PortalClient {
 /// Queues the greeting. `user` is the effective user of this process.
 pub fn portal_client(user: u64, wish: PortalWish) -> PortalClient {
     let c = PortalClient { wish: wish.clone() }
-    c.outbox.push(0)
-    c.outbox.push_bytes(std.bytes.of_str("AUTH EXTERNAL "))
-    let digits = "${user}"
-    for i in 0..digits.len() { c.outbox.push_bytes([('3'), digits.byte(i)]) }
-    c.outbox.push_bytes(std.bytes.of_str("\r\n"))
+    c.outbox = dbus_greeting(user)
     move c
 }
 
@@ -103,8 +102,10 @@ priv fn PortalClient.call(mut c: PortalClient, destination: str, path: str, inte
     body: Vec<DbusValue>) {
     c.serial += 1
     c.waiting = c.serial
-    c.outbox.push_bytes(dbus_encode(DbusMessage { kind: .Call, serial: c.serial, path: path.clone(), interface: interface.clone(),
-        member: member.clone(), destination: destination.clone(), signature: signature.clone(), body: body.clone() }))
+    let from = c.outbox.len()
+    c.outbox.push_bytes(dbus_call(c.serial, destination, path, interface, member, signature, body))
+    // The flag NO_AUTO_START.
+    if !c.wish.wake && c.outbox.len() > from + 2 { c.outbox[from + 2] = 2 }
 }
 
 priv fn PortalClient.bus(mut c: PortalClient, member: str, signature: str, body: Vec<DbusValue>) {
@@ -148,13 +149,7 @@ priv fn PortalClient.ask(mut c: PortalClient, stage: PortalStage) {
 /// Reads what has arrived. Any fault is final. `spare` gets descriptors nobody asked for.
 pub fn PortalClient.advance(mut c: PortalClient, mut spare: Vec<i32>) fails { PortalFault } {
     while c.stage is .Greeting | .Descriptors {
-        let end = std.bytes.find_byte(c.inbox.bytes, 0, c.inbox.bytes.len(), '\n')
-        if end >= c.inbox.bytes.len() {
-            if end > 4096 { fail PortalFault.Rejected }
-            return
-        }
-        let line = std.text.from_utf8_lossy(c.inbox.bytes[0..end]).trim()
-        c.inbox.bytes.consume(end + 1)
+        let .Some(line) = dbus_line(mut c.inbox)? else { return }
         if c.stage == .Greeting {
             if !line.starts_with("OK ") { fail PortalFault.Rejected }
             c.outbox.push_bytes(std.bytes.of_str("NEGOTIATE_UNIX_FD\r\n"))
@@ -182,9 +177,7 @@ priv fn PortalClient.handle(mut c: PortalClient, move m: DbusMessage) fails { Po
     if m.kind == .Call || c.waiting == 0 || m.reply_to != c.waiting { return }
     c.waiting = 0
     if m.kind == .Error {
-        if m.error == "org.freedesktop.DBus.Error.ServiceUnknown" || m.error == "org.freedesktop.DBus.Error.UnknownMethod" ||
-            m.error == "org.freedesktop.DBus.Error.UnknownInterface" || m.error == "org.freedesktop.DBus.Error.NameHasNoOwner" ||
-            m.error.starts_with("org.freedesktop.DBus.Error.Spawn.") { fail PortalFault.Missing }
+        if dbus_absent(m.error) { fail PortalFault.Missing }
         fail PortalFault.Refused { stage: c.stage }
     }
     match c.stage {

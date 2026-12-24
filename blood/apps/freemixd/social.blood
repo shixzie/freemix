@@ -31,6 +31,12 @@ priv struct ManifestTwitch { channel: str, login: str }
 @std.Json(deny_unknown_fields)
 priv struct ManifestIrc { url: str, channel: str, nick: str }
 
+/// With a folder, the chat that Zoom's app saves there. Without one, Zoom's
+/// webhook, whose secret token `secret_env` names. Private messages never count.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestSocialZoom { folder: Option<str> = .None, file: Option<str> = .None }
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct ManifestSocialSource {
@@ -40,6 +46,7 @@ priv struct ManifestSocialSource {
     facebook: Option<ManifestFacebook> = .None
     twitch: Option<ManifestTwitch> = .None
     irc: Option<ManifestIrc> = .None
+    zoom: Option<ManifestSocialZoom> = .None
     secret_env: Option<str> = .None
     /// Replaces the platform's own list of picture hosts. An empty list turns
     /// pictures off. `*.example.org` allows every host below that name.
@@ -88,7 +95,7 @@ pub enum SocialManifestError {
 pub enum SocialTitleProblem { Input, Taken, Template, Fields }
 
 @derive(Copy, Eq, Show)
-pub enum SocialSourceProblem { Id, Platform, Place, Interval, SecretName, SecretReused, SecretMissing, SecretUnused, PictureHosts }
+pub enum SocialSourceProblem { Id, Platform, Place, Interval, SecretName, SecretReused, SecretMissing, SecretUnused, PictureHosts, Folder }
 
 pub fn SocialManifestError.message(e: SocialManifestError) -> str {
     match e {
@@ -118,13 +125,14 @@ pub fn SocialManifestError.message(e: SocialManifestError) -> str {
         .Source { row, problem } => {
             let why = match problem {
                 .Id => "the id is not valid or is repeated"
-                .Platform => "give exactly one of youtube, bluesky, facebook, twitch or irc"
+                .Platform => "give exactly one of youtube, bluesky, facebook, twitch, irc or zoom"
                 .Place => "the chat, post, channel or login name is not valid"
                 .Interval => "interval_ms must be from ${freemix.social.SOCIAL_MIN_INTERVAL_MS} to ${freemix.social.SOCIAL_MAX_INTERVAL_MS}"
                 .SecretName => "a secret must name a FREEMIXD_SOCIAL_ environment variable"
                 .SecretReused => "its secret is already used by another source or a FreeMix login"
                 .SecretMissing => "its secret is not set or is not usable"
                 .SecretUnused => "this platform takes no secret"
+                .Folder => "the Zoom folder must be an absolute path that can be checked, outside every project"
                 .PictureHosts => "picture_hosts must list at most 16 host names"
             }
             "social source ${row}: ${why}"
@@ -192,6 +200,10 @@ priv fn social_place(source: ManifestSocialSource) -> Option<freemix.social.Soci
     if source.facebook is .Some(p) { found.push(.Facebook { object: p.object.clone(), version: p.version.clone() }) }
     if source.twitch is .Some(p) { found.push(.Twitch { channel: p.channel.clone(), login: p.login.clone() }) }
     if source.irc is .Some(p) { found.push(.Irc { url: p.url.clone(), channel: p.channel.clone(), nick: p.nick.clone() }) }
+    if source.zoom is .Some(p) {
+        if p.folder is .Some(folder) { found.push(.ZoomFile { root: folder.clone(), file: p.file.clone() }) }
+        else if p.file is .None { found.push(.ZoomHook) }
+    }
     if found.len() == 1 { .Some(found[0].clone()) } else { .None }
 }
 
@@ -256,7 +268,7 @@ priv fn plan_social(bytes: [u8], keys: StaticDigests, taken: [freemix.types.Inpu
             fail SocialManifestError.Source { row, problem: .PictureHosts }
         }
         if given.secret_env.is_none() && place.needs_secret() { fail SocialManifestError.Source { row, problem: .SecretMissing } }
-        if given.secret_env.is_some() && place is .Bluesky { .. } { fail SocialManifestError.Source { row, problem: .SecretUnused } }
+        if given.secret_env.is_some() && place is .Bluesky { .. } | .ZoomFile { .. } { fail SocialManifestError.Source { row, problem: .SecretUnused } }
         let secret: Option<str> = .None
         if given.secret_env is .Some(name) { secret = .Some(social_secret(name, row, mut used)?) }
         // A dropped chat reconnects soon; the interval is for polling.
@@ -282,5 +294,21 @@ pub fn load_social(path: str, bundle: str, keys: StaticDigests, taken: [freemix.
     needs { std.sys.Fs, std.sys.Env } fails { SocialManifestError } {
     if !feed_absolute(path) { fail SocialManifestError.File(.NotAbsolute) }
     let bytes = try { read_feed_file(path, feed_project_root(bundle)?)? } catch { e => fail SocialManifestError.File(e) }
-    plan_social(bytes.view_of(), keys, taken)?
+    let launch = plan_social(bytes.view_of(), keys, taken)?
+    let project = feed_project_root(bundle) catch { e => fail SocialManifestError.File(e) }
+    for i in 0..launch.sources.len() {
+        if launch.sources[i].place is .ZoomFile { root, file } {
+            launch.sources[i].place = .ZoomFile { root: social_zoom_root(root, file, project, i + 1)?, file: file.clone() }
+        }
+    }
+    launch
+}
+
+/// The folder without links, so that a later change of one leads nowhere.
+priv fn social_zoom_root(given: str, file: Option<str>, project: str, row: u64) -> str needs { std.sys.Fs } fails { SocialManifestError } {
+    let bad = SocialManifestError.Source { row, problem: .Folder }
+    if !feed_absolute(given) || !freemix.persistence.is_safe_relative(file ?? "chat.txt") { fail bad }
+    let root = std.sys.Fs.resolve(given) catch { _ => fail bad }
+    if (try inside_project("${root}/${file ?? "chat.txt"}", project)) != .Ok(false) { fail bad }
+    root
 }

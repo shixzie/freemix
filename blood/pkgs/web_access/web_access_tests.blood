@@ -305,16 +305,17 @@ test "admin TCP pairs over HTTP and revocation ends the device's live session" {
                     let phone = std.sys.Net.connect(addr, .None)?
                     defer std.sys.Net.close_quiet(move phone)
                     send_text(phone, "Bearer ${token}\n${hello(.Admin)?}")?
-                    let greeting = collect(phone, 4, 2)?.lines
-                    match freemix.protocol.decode_server_line(greeting[0])? {
-                        .HandshakeResponse(r) => assert r.granted_role == .Operator,
-                        _ => assert false,
-                    }
+                    // The control port does not know the web's devices.
+                    let refused = collect(phone, 4, 1)?
+                    assert refused.ended && refused.lines.len() == 0
+                    let live = freemix.server.SessionServer.connect_web(token, 4)?
+                    assert live.max_role == .Operator
                     send_text(admin, ask("r4", .Revoke { device: id.clone() })?)?
                     let gone = some(reply(collect(admin, 5, 1)?.lines[0]))?
                     assert gone.refusal is .None
                     assert some(gone.gateway)?.devices.len() == 0
-                    assert collect(phone, 5, 1)?.ended
+                    let _ = freemix.server.SessionServer.tick(5)
+                    assert freemix.server.SessionServer.take_outbound(live.session_id).closed
                     assert freemix.server.SessionServer.active_session_count() == 2
                     assert server.call(http.TestReq.get("/v1/whoami").bearer(token)).status == 401
                     assert server.call(http.TestReq.get("/api/status").bearer(token)).status == 401

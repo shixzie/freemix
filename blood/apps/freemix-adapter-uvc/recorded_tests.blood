@@ -84,7 +84,7 @@ priv layer RecDoor: freemix.devices.V4l2Door, RecTape {
 }
 
 test "adapter: the conversation with the kernel's uvcvideo driver goes as it was recorded" {
-    provide { RecDoor } {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, RecDoor } {
         let (found, denied) = cameras()
         assert !denied && found.len() == 2
         // The first one is `vivid`, still listed after its test unplugged it.
