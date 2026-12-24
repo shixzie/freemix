@@ -122,19 +122,22 @@ priv fn rt_count(args: [str], word: str) -> u64 {
 
 test "record tracks: a spec with tracks widens the pipe and one without keeps its arguments" {
     let plain = sink_args(rt_spec(.Mkv, .Some("/rec/a.wav"), .None), .None)?
-    assert rt_count(plain, "1:a:0") == 2 && rt_count(plain, "-ac") == 2 && has_pair(plain, "-ac", "2")
+    assert rt_count(plain, "1:a:0") == 2 && rt_count(plain, "-ac") == 1 && has_pair(plain, "-ac", "2")
     assert has_pair(plain, "-c:a", "aac") && has_pair(plain, "-b:a", "160k") && !plain.contains("-af")
     let spec = rt_spec(.Mkv, .Some("/rec/a.wav"), .Some(rt_tracks(.Pcm24, [2, 6])))
     let args = sink_args(spec, .None)?
+    // The sound pipe's own header says how many channels it has, and packets stay equally short.
+    assert has_pair(plain, "-max_size", "2048") && has_pair(args, "-max_size", "10240")
+    assert audio_header(2).len() == 44 && audio_header(10)[22] == 10 && audio_header(10)[32] == 40
     // The mix, two tracks and the WAV, which takes the mix alone.
-    assert rt_count(args, "1:a:0") == 4 && rt_count(args, "-ac") == 1 && has_pair(args, "-ac", "10")
+    assert rt_count(args, "1:a:0") == 4 && !args.contains("-ac")
     assert has_pair(args, "-filter:a:2", "pan=6c|c0=c4|c1=c5|c2=c6|c3=c7|c4=c8|c5=c9")
     assert has_pair(args, "-af", "pan=stereo|c0=c0|c1=c1") && args[args.len() - 1] == "file:/rec/a.wav"
     let managed = rt_spec(.Mp4, .Some("/rec/a.wav"), .Some(rt_tracks(.Aac, [2, 1])))
     managed.recording = .Some(RecordPlan {})
     check_sink_spec(managed)?
     let piped = sink_args(managed, .None)?
-    assert has_pair(piped, "-ac", "5") && !piped.contains("-af") && piped[piped.len() - 1] == "pipe:1"
+    assert !piped.contains("-ac") && !piped.contains("-af") && piped[piped.len() - 1] == "pipe:1"
     managed.tracks = .Some(rt_tracks(.Pcm24, [2]))
     assert refused(managed)
     let caps = SinkCaps {
@@ -181,7 +184,9 @@ test "record tracks: the queue takes whole wide blocks and its sidecar only the 
         assert push_tick(mut s, pixel, block, 0)? == .Queued
         total += due
     }
-    assert s.samples == total && s.accepted == 5 && s.dropped == 0 && s.audio.len() == total * 5 * 4
+    assert s.samples == total && s.accepted == 5 && s.dropped == 0 && s.audio.len() == audio_header(5).len() + total * 5 * 4
+    // One header, ahead of every sample.
+    assert s.audio[0..44].to_vec() == audio_header(5) && s.audio[44..48].to_vec() == [0u8, 0, 0, 63].to_vec()
     // 0.25 is the third channel of the last sample.
     let at = s.audio.len() - 12
     assert s.audio[at..at + 4].to_vec() == [0u8, 0, 128, 62].to_vec()
@@ -192,7 +197,7 @@ test "record tracks: the queue takes whole wide blocks and its sidecar only the 
     assert first[0..6].to_vec() == [0u8, 0, 64, 0, 0, 192].to_vec()
     let stereo = rt_sink(2)
     let own: Vec<f32> = Vec.filled(iso_due(0) * 2, 0.5f32)
-    assert push_tick(mut stereo, pixel, own, 0)? == .Queued && stereo.audio.len() == iso_due(0) * 8
+    assert push_tick(mut stereo, pixel, own, 0)? == .Queued && stereo.audio.len() == audio_header(2).len() + iso_due(0) * 8
 }
 
 test "record tracks: the service opens a sink with tracks only with the tools for them" {
@@ -213,7 +218,7 @@ test "record tracks: the service opens a sink with tracks only with the tools fo
                 assert (try Sinks.push(handle, frame, sound[0..3204])) is .Err(.BadFrame { .. })
                 assert Sinks.status(handle)?.accepted_samples == 1601
                 let args = Sinks.log(handle)?
-                assert args.contains("-ac 5") && args.contains("pan=mono|c0=c4") && args.contains("title=Track 2")
+                assert args.contains("-max_size 5120") && args.contains("pan=mono|c0=c4") && args.contains("title=Track 2")
             }
         }
     }

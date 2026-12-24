@@ -25,9 +25,13 @@ priv fn hidden_of(target: SinkTarget) -> Hidden {
 }
 
 /// The preset file's text. Some FFmpeg releases (9.1 among them) leave a preset's muxer and
-/// protocol options in a global that only `target` hands to the output, so the file ends with one.
-/// The size, rate and formats that sets are overridden by the arguments after `-fpre`.
-priv fn preset_text(lines: str) -> str { "${lines}target=film-dv\n" }
+/// protocol options in a global that only `target` hands to the output, so there the file ends with
+/// one. Others (7.1 and 8.0) hand the options over by themselves and refuse a preset that holds
+/// `target`. `probe_tools` finds out which kind is installed.
+/// The size, rate and formats that `target` sets are overridden by the arguments after `-fpre`.
+priv fn preset_text(lines: str, target: bool) -> str {
+    if target { "${lines}target=film-dv\n" } else { lines.clone() }
+}
 
 priv fn add(mut args: Vec<str>, more: [str]) {
     for a in more { args.push(a.clone()) }
@@ -102,6 +106,35 @@ priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
     }
 }
 
+/// The raw inputs are fully described by their options. Without this limit FFmpeg may read far into
+/// one input to analyse it before it opens or reads the other. Both pipes are fed in step, so that
+/// wait would never end.
+priv const RAW_PROBE: str = "32"
+
+/// FFmpeg reads audio in packets of this many samples, about 5 ms. Since 7.1 its headerless PCM reader
+/// waits for 85 ms at once and has no option for less. That is more than a short video queue lets the
+/// sink send ahead, while FFmpeg reads no more video until the sound has caught up: both sides would
+/// wait forever. The WAV reader takes a size, so the sound travels as an endless WAV.
+priv const AUDIO_PACKET_SAMPLES: u64 = 256
+
+/// The start of that WAV: 32-bit float at 48 kHz, with the lengths left open.
+priv fn audio_header(channels: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(0xffff_ffff)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(3)
+    b.push_u16_le(channels.to_u16())
+    b.push_u32_le(SINK_AUDIO_RATE.to_u32())
+    b.push_u32_le((SINK_AUDIO_RATE * channels * 4).to_u32())
+    b.push_u16_le((channels * 4).to_u16())
+    b.push_u16_le(32)
+    b.push_str("data")
+    b.push_u32_le(0xffff_ffff)
+    std.bytes.Bytes.into_vec(move b)
+}
+
 /// FFmpeg's complete argument list. `preset` is the private file's path when the target has secrets.
 priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkError } {
     let size = "${spec.width}x${spec.height}"
@@ -113,8 +146,9 @@ priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkE
     let args: Vec<str> = [
         "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", progress, "-stats_period", "0.5", "-y",
         "-f", "rawvideo", "-pixel_format", "rgb0", "-video_size", size,
-        "-framerate", rate.clone(), "-i", "pipe:0",
-        "-f", "f32le", "-ar", "48000", "-ac", "${sink_audio_channels(spec.tracks)}", "-i", "pipe:3",
+        "-framerate", rate.clone(), "-probesize", RAW_PROBE, "-i", "pipe:0",
+        "-f", "wav", "-ignore_length", "1", "-max_size", "${AUDIO_PACKET_SAMPLES * 4 * sink_audio_channels(spec.tracks)}",
+        "-probesize", RAW_PROBE, "-i", "pipe:3",
     ]
     if preset is .Some(p) { add(mut args, ["-fpre", p.clone()]) }
     add(mut args, ["-map", "0:v:0", "-map", "1:a:0"])

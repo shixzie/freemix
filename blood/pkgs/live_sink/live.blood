@@ -31,6 +31,8 @@ priv struct Sink {
     spare: Vec<Vec<u8>> = []
     audio: Vec<u8> = []
     audio_at: u64 = 0
+    /// The WAV header has been queued in front of the first samples.
+    headed: bool = false
     accepted: u64 = 0
     samples: u64 = 0
     dropped: u64 = 0
@@ -171,9 +173,10 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) ->
     check_sink_spec(spec)?
     if t.sinks.len() >= SINK_MAX { fail SinkError.TooManySinks }
     let hidden = hidden_of(spec.target)
-    check_caps(caps_of(mut t, config, dir)?, spec, hidden.values.len() > 0)?
+    let caps = caps_of(mut t, config, dir)?
+    check_caps(caps, spec, hidden.values.len() > 0)?
     let preset: Option<str> = if hidden.values.len() > 0 {
-        .Some(write_private(dir, preset_text(hidden.lines))?)
+        .Some(write_private(dir, preset_text(hidden.lines, caps.preset_target))?)
     } else { .None }
     let made: Vec<Output> = []
     let directory_id: Option<std.sys.FileId> = .None
@@ -232,6 +235,12 @@ priv fn caps_of(mut t: Table, config: SinkConfig, dir: str) -> SinkCaps
     caps
 }
 
+priv fn head_audio(mut s: Sink) {
+    if s.headed { return }
+    s.headed = true
+    s.audio.push_bytes(audio_header(s.channels).view_of())
+}
+
 priv fn push_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutcome fails { SinkError } {
     if s.stopping || s.ended || s.failure is .Some(_) { return .Ended }
     if rgba.len() != s.frame_bytes {
@@ -266,6 +275,7 @@ priv fn push_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutco
     frame.clear()
     frame.push_bytes(rgba)
     s.video.push_back(move frame)
+    head_audio(mut s)
     s.audio.reserve(master.len() * 4)
     for x in master {
         let bits: u32 = if std.f32.is_finite(x) { std.f32.to_bits(x) } else {
@@ -573,6 +583,8 @@ pub layer Sinks.Live(move config: SinkConfig): Sinks
             let i = index_of(t, handle)?
             if !t.sinks[i].stopping {
                 t.sinks[i].stopping = true
+                // A sink stopped before its first frame still gives FFmpeg a well-formed input.
+                if !t.sinks[i].ended && t.sinks[i].failure is .None { head_audio(mut t.sinks[i]) }
                 t.sinks[i].deadline = now + t.sinks[i].drain_ns
             }
         }

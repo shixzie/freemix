@@ -195,6 +195,8 @@ pub struct SinkCaps {
     pub srt: bool
     /// Options can be read from a private file. Without this, targets with secrets are refused.
     pub private_options: bool
+    /// That file must end with a `target` line. Other releases refuse one; see `preset_text`.
+    pub preset_target: bool = false
     pub x265: bool = false
     pub hevc_videotoolbox: bool = false
     /// The filters that encode another size than the one given.

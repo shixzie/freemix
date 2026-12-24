@@ -67,6 +67,11 @@ test "secrets stay out of arguments, Show and logs" {
     assert clean_log(tail, ["KEY-1"]) == "open [redacted] failed"
 }
 
+test "a preset holds a target line only for releases that need one" {
+    assert preset_text("rtmp_playpath=k\n", false) == "rtmp_playpath=k\n"
+    assert preset_text("rtmp_playpath=k\n", true) == "rtmp_playpath=k\ntarget=film-dv\n"
+}
+
 test "network targets verify TLS and enforce SRT encryption" {
     let args = sink_args(spec_for(rtmp_to("rtmps://live.example:443/app/inst", "k")), .Some("/p"))?
     assert has_pair(args.view_of(), "-tls_verify", "1")

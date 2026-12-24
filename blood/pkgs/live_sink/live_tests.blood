@@ -93,9 +93,12 @@ priv fn decoded_video(path: str) -> Vec<u8> needs { freemix.process.Processes } 
     ])?
 }
 
+/// Everything from time zero on. The AAC priming before it is part of the file, and FFmpeg 7.1 also
+/// decodes it from Matroska, where only its negative time marks it.
 priv fn decoded_audio(path: str) -> Vec<u8> needs { freemix.process.Processes } fails { freemix.process.ProcError } {
     tool("ffmpeg", [
-        "-nostdin", "-loglevel", "error", "-i", path.clone(), "-map", "0:a", "-f", "s16le", "pipe:1",
+        "-nostdin", "-loglevel", "error", "-copyts", "-i", path.clone(), "-map", "0:a", "-af", "atrim=start=0",
+        "-f", "s16le", "pipe:1",
     ])?
 }
 
@@ -153,6 +156,42 @@ test "recordings keep pixels, frame count and audio sync, with an exact WAV" {
             let before = std.sys.Fs.stat(path)?.len
             assert (try Sinks.open(spec)) is .Err(.Exists { .. })
             assert std.sys.Fs.stat(path)?.len == before
+        }
+    } } }
+}
+
+test "extra tracks reach their own streams through the sound pipe" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let tmp = std.test.TempDir.with_prefix("fmsink")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = "${std.test.TempDir.path(tmp)}/tracks.mkv"
+        let spec = spec_for(.File { path: path.clone(), container: .Mkv, wav: .None })
+        spec.tracks = .Some(rt_tracks(.Pcm24, [2, 1]))
+        spec.queue_frames = 1
+        let h = Sinks.open(spec)?
+        let samples: u64 = 0
+        for n in 0..40 {
+            for _ in 0..2000 {
+                if Sinks.status(h)?.queued_frames == 0 { break }
+                Sinks.pump(5000)?
+            }
+            // Channel `c` holds the constant c / 8.
+            let block: Vec<f32> = []
+            for _ in 0..block_len(n) / 2 { for c in 0..5 { block.push(c.to_f32() / 8.0) } }
+            assert Sinks.push(h, frame_of(n).view_of(), block.view_of())? == .Queued
+            samples += block_len(n) / 2
+        }
+        Sinks.stop(h)?
+        assert finish(h)?.status.phase == .Finished
+        for (stream, first, width) in [(1u64, 2u64, 2u64), (2, 4, 1)] {
+            let pcm = tool("ffmpeg", [
+                "-nostdin", "-loglevel", "error", "-i", path.clone(), "-map", "0:a:${stream}", "-f", "s16le", "pipe:1",
+            ])?
+            assert pcm.len() == samples * width * 2
+            for i in 0..samples * width {
+                assert std.bytes.load_i16_le(pcm.view_of(), i * 2).to_i64() == ((first + i % width) * 4096).to_i64()
+            }
         }
     } } }
 }
