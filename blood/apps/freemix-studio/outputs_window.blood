@@ -26,7 +26,7 @@ priv const TAG_STREAM: i64 = 20
 priv const CONFIRM_NS: u64 = 4_000_000_000
 
 @derive(Eq, Show)
-pub enum OutputsError { Unsupported, MainThreadRequired, WindowUnavailable, CheckFailed, NotLive(str), SnapshotFailed }
+pub enum OutputsError { Unsupported, MainThreadRequired, WindowUnavailable, CheckFailed, NotLive(str), SnapshotFailed, UnconfirmedChanges }
 
 priv struct TextLine { priv view: Ref, priv text: str }
 
@@ -75,6 +75,7 @@ priv struct Board {
     priv titles: Vec<str> = []
     priv armed: i64 = 0
     priv armed_until: u64 = 0
+    priv closing: BoardClose = BoardClose {}
     priv faces: Vec<Face>
     priv lang: freemix.ui.GuideLanguage = .En
 }
@@ -431,11 +432,13 @@ priv fn paint_board(mut b: Board, view: freemix.studio_admin.OutputView, now: u6
     }
     OutputKit.enable(b.undo, view.online && !view.busy && view.undo_refusal is .None)
     OutputKit.enable(b.redo, view.online && !view.busy && view.redo_refusal is .None)
-    put(mut b.note, view.note)
-    if b.tone != view.tone {
-        b.tone = view.tone
+    let closing = b.closing.notice != .None && now < b.closing.notice_until
+    put(mut b.note, if closing { closing_text(b.closing.notice, b.lang) } else { view.note.clone() })
+    let tone = if closing { freemix.studio_admin.OutputTone.Warn } else { view.tone }
+    if b.tone != tone {
+        b.tone = tone
         let color = OutputKit.color_class()
-        OutputKit.ink(b.note.view, match view.tone {
+        OutputKit.ink(b.note.view, match tone {
             .Quiet => OutputKit.plain_color(color), .Good => OutputKit.green(color),
             .Warn => OutputKit.orange(color), .Bad => OutputKit.red(color),
         })
@@ -656,8 +659,16 @@ priv fn check_board() -> bool needs { OutputKit } fails { OutputsError } {
     !OutputKit.enabled(b.enable) && !OutputKit.enabled(b.pin) && !OutputKit.enabled(b.recorders[0].button)
 }
 
-priv enum BoardJob { Act(freemix.studio_admin.OutputAction), Bar(freemix.studio_admin.BarRequest), Routing(bool), Native(NativeJob), Want(NativeWant),
-    Preview(Option<freemix.studio_admin.TitlePreviewWish>) }
+priv enum BoardJob {
+    Act { epoch: u64, action: freemix.studio_admin.OutputAction }
+    Bar { epoch: u64, request: freemix.studio_admin.BarRequest }
+    Routing(bool)
+    Native(NativeJob)
+    Want(NativeWant)
+    Preview(Option<freemix.studio_admin.TitlePreviewWish>)
+    Clip(freemix.studio_admin.ClipRequest)
+    Finish(u64)
+}
 
 // Intentionally not Show: this frame can contain an editor's screen names.
 @derive(Eq)
@@ -666,6 +677,9 @@ priv struct BoardFrame {
     inventory: Option<freemix.protocol.DisplayInventory> = .None
     problem: str = ""
     native: NativeFeed = NativeFeed {}
+    clips: freemix.studio_admin.ClipDesk = freemix.studio_admin.ClipDesk {}
+    changes: freemix.studio_admin.ChangeProgress = freemix.studio_admin.ChangeProgress {}
+    finished: u64 = 0
 }
 
 priv fn outputs_worker(target: freemix.studio_admin.AdminTarget, nonce: str,
@@ -676,21 +690,32 @@ priv fn outputs_worker(target: freemix.studio_admin.AdminTarget, nonce: str,
         defer s.close()
         let shown = BoardFrame {}
         let link = NativeLink {}
+        let clips = freemix.studio_admin.new_clip_link()
         let routing = false
         let inventory: Option<freemix.protocol.DisplayInventory> = .None
         let next_request = 0u64
         let last_requested: Option<u64> = .None
         let tick = 0u64
+        let finish = 0u64
+        let finished = 0u64
+        let stale = 0u64
+        let warned = 0u64
         loop {
+            // After a forced close, never start more changes.
+            if jobs.is_closed() { return }
             let now = std.sys.Clock.now() / 1_000_000
             s.step(target, now)
+            clips.follow(mut s, now)
             let acted = link_run(mut link, mut s, now)
             for _ in 0..8 {
+                if link.waiting.len() >= BOARD_WAITING || link.answers.len() >= BOARD_WAITING { break }
                 match jobs.try_recv() {
                     // Positions only replace each other. Take all that wait.
-                    .Ok(.Bar(request)) => s.drag(request),
-                    .Ok(.Act(action)) => {
-                        let _ = s.act(action, now)
+                    .Ok(.Bar { epoch, request }) => {
+                        if epoch == link.epoch { s.drag(request) } else { stale += 1 }
+                    }
+                    .Ok(.Act { epoch, action }) => {
+                        if epoch == link.epoch { let _ = s.act(action, now) } else { stale += 1 }
                         acted = true
                         break
                     }
@@ -702,10 +727,20 @@ priv fn outputs_worker(target: freemix.studio_admin.AdminTarget, nonce: str,
                         break
                     }
                     .Ok(.Native(job)) => link.waiting.push((job, now)),
+                    .Ok(.Clip(request)) => {
+                        clips.ask(request, now)
+                        acted = true
+                        break
+                    }
                     .Ok(.Preview(wish)) => link.wish = wish,
                     .Ok(.Want(want)) => {
                         link.want = want
                         acted = true
+                    }
+                    .Ok(.Finish(ticket)) => {
+                        finish = ticket
+                        acted = true
+                        break
                     }
                     .Err(.Closed) => return,
                     .Err(.Empty) => break,
@@ -715,7 +750,7 @@ priv fn outputs_worker(target: freemix.studio_admin.AdminTarget, nonce: str,
             link_collect(mut link, mut s)
             // While a session only refreshes its snapshot, the last picture
             // stays: going offline for a moment would break off drags.
-            if (acted || tick % 5 == 0) && (!link.up || s.project().is_some()) {
+            if (acted || tick % 5 == 0) && (!link.up || s.project().is_some() || finish != 0) {
                 let view = s.view()
                 let native = link_feed(link, s)
                 let reply = s.take_inventory()
@@ -733,10 +768,23 @@ priv fn outputs_worker(target: freemix.studio_admin.AdminTarget, nonce: str,
                     inventory = .None
                     last_requested = .None
                 }
-                if view != shown.view || inventory != shown.inventory || problem != shown.problem || native != shown.native {
-                    let frame = BoardFrame { view, inventory: inventory.clone(), problem, native }
+                let desk = clips.desk(s)
+                let changes = s.change_progress()
+                changes.refused = changes.refused.saturating_add(stale)
+                if stale != warned {
+                    view.note = "The connection changed. Check the show; a command was not sent."
+                    view.tone = .Warn
+                }
+                // A newer picture can be taken in the same pass as the one
+                // with the receipt. Keep the last answered ticket on both.
+                if finish != 0 { finished = finished_through(finish, changes, clips, link) }
+                if view != shown.view || inventory != shown.inventory || problem != shown.problem || native != shown.native ||
+                    desk != shown.clips || changes != shown.changes || finished != shown.finished {
+                    let frame = BoardFrame { view, inventory: inventory.clone(), problem, native, clips: desk, changes, finished }
                     if views.try_send(frame.clone()) is .Ok(_) {
                         shown = move frame
+                        warned = stale
+                        if finished != 0 { finish = 0 }
                         // Each answer and each picture is delivered once.
                         native_delivered(mut link, shown.native)
                         shown.native.answers.clear()
@@ -769,7 +817,8 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
     loop {
         let pool = OutputKit.pool()
         defer OutputKit.drain(pool)
-        let wait = 0.05
+        let draining = b.closing.until != 0
+        let wait = if draining { 0.01 } else { 0.05 }
         let quiet = false
         // What saved shortcuts ask for, and why one did not fire.
         let fired: Vec<freemix.studio_admin.OutputAction> = []
@@ -781,6 +830,9 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
                 break
             }
             wait = 0.0
+            // Continue to service the run loop without admitting edits after
+            // its final barrier. The close attempt ends within two seconds.
+            if draining { continue }
             if !offscreen && b.page == .Mixes && bar_event(mut b.mixes, b.win, app, frame.view, event) { continue }
             if !offscreen {
                 if native_event(mut panes, mut native, b.page, frame.view, b.win, app, event) { continue }
@@ -810,18 +862,14 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
             }
         } else { released = 0 }
         let now = std.sys.Clock.now()
-        let input = take_input(mut b, frame.view, now)
-        if input.quit { media_collect(mut panes.media, mut native, b.page) }
-        if input.quit && media_keep_open(mut native, now) is .Some(unsaved) {
-            input.quit = false
-            set_page(mut b, unsaved)
-            // Quit also works while the window is minimized or hidden, where
-            // nobody would see why it stays.
-            OutputKit.show(b.win, .None)
-            OutputKit.activate(app, true)
+        let input = if draining { BoardInput {} } else { take_input(mut b, frame.view, now) }
+        let missed = false
+        if clip_request(mut b.roster.clip) is .Some(request) && jobs.try_send(.Clip(request)) is .Err(_) {
+            clip_unsent(mut b.roster.clip)
+            missed = true
         }
-        let seen = media_window_seen(b, app, offscreen)
-        let sight = MediaSight { seen, focused: !offscreen && producer_window_focused(app, b.win), offscreen }
+        let seen = !draining && media_window_seen(b, app, offscreen)
+        let sight = MediaSight { seen, focused: !draining && !offscreen && producer_window_focused(app, b.win), offscreen }
         media_voice_turn(mut native, b.page, sight, now / 1_000_000, wires)
         guest_mount_pull(mut native.guests, frame.view, seen && !offscreen && b.page == .Guests, wires.guest_jobs, wires.guest_frames)
         for tag in input.natives {
@@ -835,18 +883,26 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         // The pointer never waits for the worker. What does not fit is
         // replaced by the next position or offered again.
         while bar_request(b.mixes.hand) is .Some(request) {
-            if jobs.try_send(.Bar(request)) is .Err(_) { break }
+            if jobs.try_send(.Bar { epoch: native.feed.epoch, request }) is .Err(_) { break }
             bar_sent(mut b.mixes.hand)
         }
-        let missed = false
         for action in input.actions {
-            if jobs.try_send(.Act(action.clone())) is .Err(_) { missed = true }
+            if jobs.try_send(.Act { epoch: native.feed.epoch, action: action.clone() }) is .Err(_) { missed = true }
         }
-        if input.quit { break }
+        let closed = !offscreen && !OutputKit.visible(b.win) && !OutputKit.minimized(b.win) && !OutputKit.hidden(app)
+        if !draining && (input.quit || closed) {
+            if request_close(mut b, mut panes, mut native, frame, now, missed) { break }
+            if b.closing.until == 0 {
+                // Show the warning even for Quit from a hidden window.
+                OutputKit.show(b.win, .None)
+                OutputKit.activate(app, true)
+            }
+        }
         let inspect = b.page == .Routing
         if inspect != routing && jobs.try_send(.Routing(inspect)) is .Ok(_) { routing = inspect }
         while views.try_recv() is .Ok(next) {
             native_take(mut native, next.view, next.native)
+            clip_heard(mut b.roster.clip, next.clips)
             frame = move next
         }
         if !unfired.is_empty() {
@@ -864,6 +920,15 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         media_pass(mut panes.media, mut native, b.page, view, b.win, sight, now, wires)
         paint_guidance(mut guide, b, panes, native, view, now)
         native_flush(mut native, b.page, jobs)
+        if b.closing.until != 0 {
+            let local = pending_native_changes(native) || b.roster.clip.sent.is_some() || bar_request(b.mixes.hand).is_some()
+            let uncertain = native.plugins.state.doubt.is_some() || native.devices.doubt.is_some()
+            if closing_advance(mut b.closing, frame, local, pending_media_changes(native), uncertain, now, jobs) { break }
+            if b.closing.until == 0 {
+                OutputKit.show(b.win, .None)
+                OutputKit.activate(app, true)
+            }
+        }
         OutputKit.update(app)
         if offscreen {
             let reported = if b.page == .Routing {
@@ -876,12 +941,6 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
             }
             let waited = now - started
             if (reported && waited > 300_000_000) || waited > 6_000_000_000 { break }
-        } else if !OutputKit.visible(b.win) && !OutputKit.minimized(b.win) && !OutputKit.hidden(app) {
-            media_collect(mut panes.media, mut native, b.page)
-            let .Some(unsaved) = media_keep_open(mut native, now) else { break }
-            // Closed with unsaved work. The window still exists.
-            set_page(mut b, unsaved)
-            OutputKit.show(b.win, .None)
         }
     }
     frame.view.clone()
@@ -971,6 +1030,7 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
         std.sync.Channel.release(move views)
         if !saved { fail OutputsError.SnapshotFailed }
         if offscreen && !last.online { fail OutputsError.NotLive(last.link) }
+        if !offscreen && (b.closing.forced || devices_unsettled(native.devices).is_some()) { fail OutputsError.UnconfirmedChanges }
     } else {
         fail OutputsError.Unsupported
     }

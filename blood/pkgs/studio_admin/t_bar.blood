@@ -168,6 +168,7 @@ priv fn bar_interval(rate: freemix.types.FrameRate) -> u64 {
 /// Hands one gesture step to the session, which sends it when it can.
 pub fn OutputSession.drag(mut s: OutputSession, req: BarRequest) {
     if s.phase == .Idle || !s.model.has_view {
+        s.refused_changes = s.refused_changes.saturating_add(1)
         s.bar.lose()
         s.bar.lost = std.num.max(s.bar.lost, req.grab)
         return
@@ -184,7 +185,10 @@ priv fn drive_bar(mut s: OutputSession, now_ms: u64) needs { freemix.client.Clie
     if !s.settled() { return }
     match s.bar.next(s.model.secondary_mix_states, now_ms >= s.bar_at + bar_interval(s.model.show_rate)) {
         .Wait => (),
-        .Lost(why) => say(mut s, .Warn, why),
+        .Lost(why) => {
+            s.refused_changes = s.refused_changes.saturating_add(1)
+            say(mut s, .Warn, why)
+        }
         .Send(operation) => {
             let quiet = operation is .SecondaryMixSetTBarPosition { .. }
             let note = s.note.clone()

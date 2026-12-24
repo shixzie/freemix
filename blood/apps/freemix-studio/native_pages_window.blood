@@ -99,7 +99,9 @@ priv fn native_token() -> u64 needs { std.sys.Random } fails { OutputsError } {
 priv fn native_menus() -> Vec<(str, Vec<MenuRow>)> {
     let titles = title_desk_menu()
     titles.push(menu_row("Show or Hide Draft Preview", NP_PREVIEW, "p", 0x140000))
-    [("Shortcuts", keymap_menu()), ("Layers", designer_menu()), ("Titles", titles), ("Mixer", mixer_desk_menu()), ("Cues", cue_board_menu()),
+    let mixer = mixer_desk_menu()
+    for row in channel_patch_menu() { mixer.push(row.clone()) }
+    [("Shortcuts", keymap_menu()), ("Layers", designer_menu()), ("Titles", titles), ("Mixer", mixer), ("Cues", cue_board_menu()),
         ("Keyframes", keyframes_menu()), ("Guests", guest_desk_menu()), ("Replay Angles", quad_menu()),
         // `guide_menu_title` has the Spanish rows, as for every menu.
         ("Virtual Set", virtual_set_menu(.En)), ("Plugins", plugin_desk_menu()), ("Devices", devices_menu())].to_vec()
@@ -166,6 +168,18 @@ priv fn native_press(mut p: NativePanes, mut n: NativeState, view: freemix.studi
     .None
 }
 
+/// Reads what was typed since the last pass. Call before `media_keep_open`, so
+/// that the question is about what is in the fields.
+priv fn native_collect(mut p: NativePanes, mut n: NativeState, page: WindowPage) needs { OutputKit } {
+    // The page of the last pass, also when the same pass chose another one.
+    if p.page == .Designer { designer_collect(mut p.designer, mut n.designer) }
+    if p.page == .Titles { title_desk_collect(mut p.titles, mut n.titles) }
+    if p.page == .Shortcuts { read_keymap(mut p.keymap) }
+    if p.page == .Mixer { mixer_desk_collect(mut p.mixer, mut n.mixer) }
+    if p.page == .Guests { guest_desk_collect(mut p.media.guests, mut n.guests.desk) }
+    media_collect(mut p.media, mut n, page)
+}
+
 /// Whether a pointer drag of these pages is still held.
 priv fn native_held(p: NativePanes, n: NativeState) -> bool { p.designer.held || n.mixer.drag.is_some() || n.keys.state.drag.is_some() }
 
@@ -185,7 +199,11 @@ priv fn native_pass(mut p: NativePanes, mut n: NativeState, page: WindowPage, vi
             designer_release(mut p.designer, mut n.designer)
             p.designer.focus = false
         }
-        if p.page == .Mixer { mixer_desk_let_go(mut n.mixer) }
+        if p.page == .Mixer {
+            // What was typed last is a draft before the page is hidden.
+            mixer_desk_collect(mut p.mixer, mut n.mixer)
+            mixer_desk_let_go(mut n.mixer)
+        }
         if p.page == .Shortcuts { leave_keymap(mut p.keymap) }
         // A second press must be made on the picture of the first.
         if p.page == .Cues { cue_board_calm(mut n.cues) }

@@ -1,0 +1,223 @@
+namespace freemix_studio_main
+
+// The channel patch editor in AppKit. It takes the whole mixer page while it
+// is open, and the faders come back when it closes.
+
+@derive(Copy)
+priv struct PatchCell { on: Ref, gain: Ref, invert: Ref }
+
+priv struct PatchRow { name: TextLine, left: PatchCell, right: PatchCell }
+
+priv struct ChannelPatchPane {
+    root: Ref
+    title: TextLine
+    input: Picker<u64>
+    channels: Picker<u64>
+    preset: Picker<PatchPreset>
+    captions: Vec<TextLine>
+    status: TextLine
+    rows: Vec<PatchRow>
+    buttons: Vec<(i64, Ref)>
+    titles: Vec<str>
+    hint: TextLine
+    // The hint as the desk wrote it. Translating it takes a while.
+    raw: str = ""
+    lang: Option<freemix.ui.GuideLanguage> = .None
+    // Which input the menu showed, whose fields the controls hold, and how
+    // they read right after.
+    shown: u64 = 0
+    held: Option<u64> = .None
+    painted: Vec<str> = []
+}
+
+priv fn build_patch_cell(root: Ref, picks: Ref, x: f64, top: f64) -> PatchCell needs { OutputKit } {
+    PatchCell { on: check_box(root, picks, "", spot(x, top, 92.0, 22.0)), gain: input_field(root, "", "", x + 94.0, top, 62.0),
+        invert: check_box(root, picks, "", spot(x + 166.0, top, 96.0, 22.0)) }
+}
+
+/// `root` must fill the window's content view. It starts hidden.
+priv fn build_channel_patch_pane(root: Ref, picks: Ref) -> ChannelPatchPane needs { OutputKit } {
+    let buttons: Vec<(i64, Ref)> = []
+    let titles: Vec<str> = []
+    let title = text_line(root, 20.0, 66.0, 640.0, true)
+    buttons.push((CP_CLOSE, push_button(root, picks, "", CP_CLOSE, spot(14.0, 87.0, 136.0, 28.0))))
+    let input = picker<u64>(root, "", "", 152.0, 88.0, 296.0)
+    buttons.push((CP_BACK, push_button(root, picks, "", CP_BACK, spot(450.0, 87.0, 108.0, 28.0))))
+    buttons.push((CP_NEXT, push_button(root, picks, "", CP_NEXT, spot(556.0, 87.0, 108.0, 28.0))))
+    let captions = [text_line(root, 20.0, 123.0, 128.0)].to_vec()
+    let channels = picker<u64>(root, "", "", 152.0, 118.0, 150.0)
+    let preset = picker<PatchPreset>(root, "", "", 306.0, 118.0, 234.0)
+    buttons.push((CP_PRESET, push_button(root, picks, "", CP_PRESET, spot(540.0, 117.0, 124.0, 28.0))))
+    let status = text_line(root, 20.0, 148.0, 640.0)
+    captions.push(text_line(root, 20.0, 168.0, 80.0, true))
+    captions.push(text_line(root, 106.0, 168.0, 262.0, true))
+    captions.push(text_line(root, 386.0, 168.0, 262.0, true))
+    let rows: Vec<PatchRow> = []
+    for i in 0..CP_CHANNELS {
+        let top = 187.0 + i.to_f64() * 23.0
+        let name = text_line(root, 20.0, top + 2.0, 80.0)
+        // The controls carry the channel in their own names.
+        OutputKit.spoken(name.view, false)
+        rows.push(PatchRow { name, left: build_patch_cell(root, picks, 104.0, top), right: build_patch_cell(root, picks, 384.0, top) })
+    }
+    buttons.push((CP_SAVE, push_button(root, picks, "", CP_SAVE, spot(14.0, 560.0, 150.0, 28.0))))
+    buttons.push((CP_DISCARD, push_button(root, picks, "", CP_DISCARD, spot(166.0, 560.0, 150.0, 28.0))))
+    buttons.push((CP_KEEP, push_button(root, picks, "", CP_KEEP, spot(318.0, 560.0, 130.0, 28.0))))
+    for _ in buttons { titles.push("") }
+    let hint = text_line(root, 20.0, 593.0, 640.0)
+    OutputKit.hide(root, true)
+    ChannelPatchPane { root, title, input, channels, preset, captions: move captions, status, rows: move rows, buttons: move buttons, titles: move titles, hint }
+}
+
+/// Every field without a tag, with its Help entry and channel, for `guide_put`.
+priv fn channel_patch_marks(p: ChannelPatchPane) -> Vec<(Ref, str, i64)> {
+    let out: Vec<(Ref, str, i64)> = [(p.input.view, "patch.input", 0i64), (p.channels.view, "patch.channels", 0), (p.preset.view, "patch.presets", 0)]
+    for i in 0..p.rows.len() {
+        let n = (i + 1).to_i64()
+        let row = p.rows[i]
+        out.push((row.left.on, "patch.left", n))
+        out.push((row.left.gain, "patch.left.gain", n))
+        out.push((row.left.invert, "patch.left.invert", n))
+        out.push((row.right.on, "patch.right", n))
+        out.push((row.right.gain, "patch.right.gain", n))
+        out.push((row.right.invert, "patch.right.invert", n))
+    }
+    out
+}
+
+priv fn channel_patch_relabel(mut p: ChannelPatchPane, language: freemix.ui.GuideLanguage) needs { OutputKit } {
+    if p.lang == .Some(language) { return }
+    p.lang = .Some(language)
+    // Written again in the new language.
+    p.raw = ""
+    for i in 0..p.titles.len() { p.titles[i] = "" }
+    let locale = freemix.ui.guide_locale(language)
+    let fields: Vec<GuideEntry> = []
+    channel_patch_fields(mut fields)
+    for mark in channel_patch_marks(p) {
+        let .Some(e) = guide_entry(fields, mark.1) else { continue }
+        OutputKit.speak(mark.0, words(guide_name(e, locale, mark.2)))
+        OutputKit.tip(mark.0, words(e.what.pick(language)))
+    }
+    let actions: Vec<GuideEntry> = []
+    channel_patch_entries(mut actions)
+    for row in p.buttons { if guide_tagged(actions, row.0) is .Some(found) { OutputKit.tip(row.1, words(found.0.what.pick(language))) } }
+    let heads = [freemix.ui.guide_text("Source channels", "Canales fuente"), freemix.ui.guide_text("Channel", "Canal"),
+        freemix.ui.guide_text("Left side   ·   gain in dB", "Izquierda   ·   ganancia en dB"), freemix.ui.guide_text("Right side   ·   gain in dB", "Derecha   ·   ganancia en dB")]
+    for i in 0..p.captions.len() { put(mut p.captions[i], heads[i].pick(language)) }
+    let invert = words(freemix.ui.guide_text("Invert", "Invertir").pick(language))
+    for i in 0..p.rows.len() {
+        put(mut p.rows[i].name, "${freemix.ui.guide_text("Channel", "Canal").pick(language)} ${i + 1}")
+        OutputKit.title(p.rows[i].left.on, words(freemix.ui.guide_text("Left", "Izquierda").pick(language)))
+        OutputKit.title(p.rows[i].right.on, words(freemix.ui.guide_text("Right", "Derecha").pick(language)))
+        OutputKit.title(p.rows[i].left.invert, invert)
+        OutputKit.title(p.rows[i].right.invert, invert)
+    }
+}
+
+priv fn read_channel_patch(p: ChannelPatchPane) -> Vec<str> needs { OutputKit } {
+    let out: Vec<str> = ["${selected(p.channels) ?? 0}"]
+    for right in [false, true] {
+        for row in p.rows {
+            let cell = if right { row.right } else { row.left }
+            out.push(designer_flag(OutputKit.state(cell.on) == 1))
+            out.push(exact_text(cell.gain))
+            out.push(designer_flag(OutputKit.state(cell.invert) == 1))
+        }
+    }
+    out
+}
+
+/// Takes what was typed since the last pass, for the input it was typed for,
+/// then follows the menus.
+priv fn channel_patch_collect(mut p: ChannelPatchPane, mut s: MixerDeskState) needs { OutputKit } {
+    if !s.patch.open { return }
+    if p.held is .Some(input) {
+        let read = read_channel_patch(p)
+        if read != p.painted {
+            let shown = channel_patch_values(s, input)
+            if shown.len() == read.len() {
+                channel_patch_typed(mut s, input, channel_patch_counted(shown, designer_retyped(shown, p.painted, read)))
+                s.patch.armed = .None
+            }
+            p.painted = move read
+        }
+    }
+    if selected(p.preset) is .Some(preset) && preset != s.patch.preset {
+        s.patch.preset = preset
+        s.patch.armed = .None
+    }
+    if selected(p.input) is .Some(input) && input != p.shown {
+        p.shown = input
+        channel_patch_say(mut s, "")
+        channel_patch_go(mut s, input)
+    }
+}
+
+priv fn paint_patch_cell(cell: PatchCell, values: [str], at: u64, open: bool, gone: bool) needs { OutputKit } {
+    for view in [cell.on, cell.gain, cell.invert] { OutputKit.hide(view, gone) }
+    OutputKit.set_state(cell.on, if values[at] == "on" { 1 } else { 0 })
+    put_field(cell.gain, values[at + 1])
+    OutputKit.set_state(cell.invert, if values[at + 2] == "on" { 1 } else { 0 })
+    OutputKit.enable(cell.on, open)
+    OutputKit.enable(cell.gain, open && values[at] == "on")
+    OutputKit.enable(cell.invert, open && values[at] == "on")
+}
+
+priv fn paint_channel_patch(mut p: ChannelPatchPane, s: MixerDeskState, data: MixerDeskData, language: freemix.ui.GuideLanguage) needs { OutputKit } {
+    OutputKit.hide(p.root, !s.patch.open)
+    if !s.patch.open {
+        p.held = .None
+        return
+    }
+    channel_patch_relabel(mut p, language)
+    tool_line(mut p.title, channel_patch_header(s, data).pick(language))
+    tool_line(mut p.status, channel_patch_status(s).pick(language))
+    // Numbered, because two inputs may share a name.
+    let inputs: Vec<(u64, str)> = []
+    for i in 0..data.view.catalogue.len() {
+        let row = data.view.catalogue[i]
+        inputs.push((row.input.value, "${if channel_patch_dirty(s, row.input.value) { "• " } else { "" }}${i + 1}. ${row.name}"))
+    }
+    fill_picker(mut p.input, inputs)
+    pick_value(p.input, s.patch.input)
+    p.shown = selected(p.input) ?? 0
+
+    let values = channel_patch_values(s, s.patch.input)
+    let count = channel_patch_count(values)
+    let open = channel_patch_blocked(s, data).is_empty()
+    let counts: Vec<(u64, str)> = [(0u64, freemix.ui.guide_text("Source layout", "Formato fuente").pick(language))]
+    for n in 1..=CP_CHANNELS { counts.push((n, "${n}")) }
+    fill_picker(mut p.channels, counts)
+    pick_value(p.channels, count)
+    OutputKit.enable(p.channels.view, open)
+    fill_picker(mut p.preset, channel_patch_presets(count).map { row => (row.0, row.1.pick(language)) })
+    for i in 0..p.rows.len() {
+        let gone = i >= count
+        OutputKit.hide(p.rows[i].name.view, gone)
+        if values.is_empty() {
+            for cell in [p.rows[i].left, p.rows[i].right] { for view in [cell.on, cell.gain, cell.invert] { OutputKit.hide(view, true) } }
+            continue
+        }
+        paint_patch_cell(p.rows[i].left, values, channel_patch_at(false, i), open, gone)
+        paint_patch_cell(p.rows[i].right, values, channel_patch_at(true, i), open, gone)
+    }
+    // Nothing is held while the map is missing.
+    p.held = if values.is_empty() { .None } else { .Some(s.patch.input) }
+    p.painted = if values.is_empty() { [] } else { read_channel_patch(p) }
+
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].0
+        let title = channel_patch_title(tag, s.patch.armed is .Some(a) && a.0 == tag).pick(language)
+        if p.titles[i] != title {
+            OutputKit.title(p.buttons[i].1, words(title))
+            p.titles[i] = title
+        }
+        OutputKit.enable(p.buttons[i].1, channel_patch_enabled(s, data, tag))
+    }
+    let raw = channel_patch_hint(s, data)
+    if raw != p.raw {
+        p.raw = raw.clone()
+        tool_line(mut p.hint, guide_say(raw).pick(language))
+    }
+}

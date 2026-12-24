@@ -269,6 +269,7 @@ priv fn guide_title_reason(s: TitleDeskState, data: TitleDeskData, tag: i64) -> 
 }
 
 priv fn guide_mixer_reason(s: MixerDeskState, data: MixerDeskData, tag: i64) -> str {
+    if tag >= CP_FIRST && tag <= CP_LAST { return channel_patch_reason(s, data, tag) }
     if tag == MD_BACK || tag == MD_NEXT { return GUIDE_LAST.clone() }
     if tag == MD_RELOAD { return GUIDE_SAVED.clone() }
     if tag == MD_SET { return match mixer_desk_plan(s, data) { .Ok(_) => GUIDE_NOT_NOW.clone(), .Err(why) => why } }
@@ -287,7 +288,8 @@ priv fn guide_input_reason(view: freemix.studio_admin.OutputView, form: InputFor
     let gate = guide_gate(.Open, view, .None)
     if !gate.is_empty() { return gate }
     if tag == IN_PREVIOUS || tag == IN_NEXT { return GUIDE_LAST.clone() }
-    if tag == IN_RELOAD { return GUIDE_SAVED.clone() }
+    if tag == IN_RELOAD || tag == IN_CLIP_KEEP { return GUIDE_SAVED.clone() }
+    if tag == IN_CLIP_SAVE { return GUIDE_NOT_NOW.clone() }
     match plan_input(view, form, tag) { .Err(why) => why, .Ok(_) => if current { GUIDE_NOT_NOW.clone() } else { "The inputs just changed. Check them and try again." } }
 }
 

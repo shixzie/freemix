@@ -1,0 +1,76 @@
+namespace freemix_studio_main
+
+priv const CT_MOVIE: u64 = 5000000000
+
+priv fn ct_desk(edit: u64) -> Option<freemix.studio_admin.ClipDesk> { .Some(freemix.studio_admin.ClipDesk { mark: .Some(clip_check_mark(edit)) }) }
+
+priv fn ct_why(result: Result<freemix.protocol.MediaSettingsPatch, freemix.ui.GuideText>) -> str {
+    match result { .Ok(_) => "", .Err(why) => why.en.clone() }
+}
+
+test "clip settings: only entered fields are sent, and zero is a value" {
+    let .Ok(none) = clip_patch(ClipDraft {}) else { assert false; return }
+    assert none == (freemix.protocol.MediaSettingsPatch {})
+    let .Ok(zero) = clip_patch(ClipDraft { trim_in: "0", start: "0", lead: "0", track: .At, stream: "0" }) else { assert false; return }
+    assert zero == (freemix.protocol.MediaSettingsPatch { trim_in: .Some(0), start_frame: .Some(0), end_trigger_lead_frames: .Some(0), audio_stream: .Some(0) })
+    let .Ok(reset) = clip_patch(ClipDraft { out: .End, end: .Some(.Hold), speed: "100", sound: .Some(.Mute), track: .Default }) else { assert false; return }
+    assert reset == (freemix.protocol.MediaSettingsPatch { clear_trim_out: true, end_action: .Some(.Hold), speed_basis_points: .Some(10_000),
+        audio_policy: .Some(.Mute), default_audio: true })
+    for patch in [zero, reset] {
+        assert (try patch.validate()).is_ok()
+        let text = clip_summary(patch)
+        assert !text.en.is_empty() && !text.es.is_empty() && text.en != text.es
+    }
+}
+
+test "clip settings: speeds and frames are exact, and bad text is refused in both languages" {
+    for row in [("25", 2_500u32), ("33.33", 3_333), ("33.3", 3_330), ("99,05 %", 9_905), ("400", 40_000)] { assert clip_speed(row.0) == .Some(row.1) }
+    for text in ["", "24.99", "400.01", "1.234", "-50", "+50", "fast", "50.", ".5", "1.2.3", "99999999999"] { assert clip_speed(text).is_none() }
+    assert clip_percent(3_305) == "33.05%" && clip_percent(10_000) == "100%"
+    for draft in [ClipDraft { trim_in: "-1" }, ClipDraft { trim_in: "1.5" }, ClipDraft { trim_in: "4294967296" }, ClipDraft { out: .At },
+        ClipDraft { out: .At, out_frame: "0" }, ClipDraft { trim_in: "90", out: .At, out_frame: "90" }, ClipDraft { start: "50", out: .At, out_frame: "50" },
+        ClipDraft { lead: "3601" }, ClipDraft { speed: "0" }, ClipDraft { track: .At }, ClipDraft { track: .At, stream: "4294967296" }] {
+        let .Err(why) = clip_patch(draft) else { assert false; return }
+        assert !why.en.is_empty() && !why.es.is_empty() && why.en != why.es
+    }
+}
+
+test "clip settings: roles, locks, other inputs and an unconnected window turn the panel off" {
+    let view = input_check_view()
+    let draft = ClipDraft { trim_in: "5" }
+    let mark: Option<freemix.studio_admin.ClipMark> = .Some(clip_check_mark(1))
+    assert clip_plan(view, CT_MOVIE, ct_desk(1), mark, draft) == .Ok(freemix.protocol.MediaSettingsPatch { trim_in: .Some(5) })
+    assert ct_why(clip_plan(view, CT_MOVIE, .None, mark, draft)).contains("not available")
+    assert ct_why(clip_plan(view, 2, ct_desk(1), mark, draft)).contains("movie")
+    assert ct_why(clip_plan(view, 77, ct_desk(1), mark, draft)).contains("Choose an input")
+    assert ct_why(clip_plan(view, CT_MOVIE, ct_desk(1), mark, ClipDraft {})).contains("cannot be shown")
+    for case in 0..5u64 {
+        let v = view.clone()
+        let desk = freemix.studio_admin.ClipDesk { mark: mark.clone() }
+        if case == 0 { v.online = false }
+        if case == 1 { v.edit_refusal = .Some("viewer") }
+        if case == 2 { v.locked_inputs = [CT_MOVIE] }
+        if case == 3 { v.busy = true }
+        if case == 4 { desk.refusal = .Some("viewer") }
+        assert clip_plan(v, CT_MOVIE, .Some(desk.clone()), mark, draft).is_err()
+        assert clip_block(v, CT_MOVIE, .Some(desk)).is_none() == (case == 3)
+    }
+}
+
+test "clip settings: a draft outlives revisions but not an unseen project edit" {
+    let view = input_check_view()
+    let draft = ClipDraft { end: .Some(.Loop) }
+    let mark: Option<freemix.studio_admin.ClipMark> = .Some(clip_check_mark(1))
+    view.revision = 40
+    assert clip_plan(view, CT_MOVIE, ct_desk(1), mark, draft).is_ok()
+    assert clip_stale(ct_desk(2), mark) && ct_why(clip_plan(view, CT_MOVIE, ct_desk(2), mark, draft)).contains("Keep draft")
+    // Keep draft starts from the newer edit.
+    assert clip_plan(view, CT_MOVIE, ct_desk(2), .Some(clip_check_mark(2)), draft).is_ok()
+    let refreshing: Option<freemix.studio_admin.ClipDesk> = .Some(freemix.studio_admin.ClipDesk {})
+    assert !clip_stale(refreshing, mark) && ct_why(clip_plan(view, CT_MOVIE, refreshing, mark, draft)).contains("refreshing")
+    let patch = freemix.protocol.MediaSettingsPatch { end_action: .Some(.Loop) }
+    assert clip_answer(.Accepted { revision: 41 }, patch).en == "Saved at revision 41: loop."
+    for outcome in [freemix.studio_admin.EditorOutcome.Stale, .Unconfirmed, .Refused { issue: "", reason: "no" }] {
+        assert clip_answer(outcome, patch).en.contains("draft") && !clip_answer(outcome, patch).en.contains("Saved at")
+    }
+}

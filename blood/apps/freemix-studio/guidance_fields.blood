@@ -14,6 +14,8 @@ priv const GUIDE_PLAYLIST_FIELDS: [str; 12] = ["list.when", "list.offset", "list
     "list.enabled", "list.effect", "list.fade", "list.follow"]
 priv const GUIDE_INPUT_FIELDS: [str; 12] = ["input.filter", "input.choice", "input.name", "input.group", "input.label", "input.groups", "input.group.name",
     "input.kind", "input.source", "input.new.name", "input.new.id", "input.files"]
+priv const GUIDE_CLIP_FIELDS: [str; 11] = ["input.panel", "clip.in", "clip.out", "clip.frame", "clip.start", "clip.end",
+    "clip.lead", "clip.speed", "clip.sound", "clip.track", "clip.stream"]
 priv const GUIDE_IMAGE_FIELDS: [str; 11] = ["image.fit", "image.rate", "image.gaps", "image.end", "image.hold", "image.change", "image.over", "image.order",
     "image.seed", "image.repeat", "image.motion"]
 priv const GUIDE_KEYMAP_FIELDS: [str; 14] = ["keys.name", "keys.enabled", "keys.key", "keys.scope", "keys.osc", "keys.mode", "keys.kind", "keys.target",
@@ -93,6 +95,17 @@ priv fn guide_input_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "input.new.name", .Edit, "New input name", "Nombre de la entrada nueva", "Required to add. Optional for a duplicate.", "Obligatorio al añadir. Opcional al duplicar.")
     guide_field(mut o, "input.new.id", .Edit, "New input ID", "ID de la entrada nueva", "Capture and network permissions use this ID.", "Los permisos de captura y red usan este ID.")
     guide_field(mut o, "input.files", .Edit, "Files to import", "Archivos que se importan", "One show file per line. Add a name after \" | \".", "Un archivo del proyecto por línea. Añade un nombre tras \" | \".")
+    guide_field(mut o, "input.panel", .Open, "Input panel", "Panel de entrada", "Shows sources and categories, or playback settings for a movie.", "Muestra fuentes y categorías o los ajustes de un vídeo.")
+    guide_field(mut o, "clip.in", .Edit, "Trim in frame", "Fotograma de entrada", "First frame to play, counting from zero.", "Primer fotograma que se reproduce, contando desde cero.")
+    guide_field(mut o, "clip.out", .Edit, "Trim out", "Salida", "Keep the current end, play to the end of the file or set a frame.", "Conserva la salida, reproduce hasta el final del archivo o fija un fotograma.")
+    guide_field(mut o, "clip.frame", .Edit, "Trim out frame", "Fotograma de salida", "The clip stops before this frame.", "El clip se detiene antes de este fotograma.")
+    guide_field(mut o, "clip.start", .Edit, "First cue", "Primer cue", "Sets the position to cue when the file opens.", "Fija el punto de inicio al abrir el archivo.")
+    guide_field(mut o, "clip.end", .Edit, "End action", "Acción final", "Stop, hold the last frame or loop at trim out.", "Detén el clip, mantén el último fotograma o vuelve al inicio.")
+    guide_field(mut o, "clip.lead", .Edit, "End trigger", "Aviso de fin", "Send the trigger up to 3600 frames early. Zero turns the early trigger off.", "Adelanta el aviso hasta 3600 fotogramas. Cero desactiva el adelanto.")
+    guide_field(mut o, "clip.speed", .Edit, "Speed", "Velocidad", "Enter 25 to 400 percent. Normal speed is 100.", "Escribe un porcentaje del 25 al 400. La velocidad normal es 100.")
+    guide_field(mut o, "clip.sound", .Edit, "Sound at other speeds", "Sonido a otra velocidad", "Mute or let the pitch follow the speed.", "Silencia el sonido o deja que el tono siga la velocidad.")
+    guide_field(mut o, "clip.track", .Edit, "Audio track", "Pista de audio", "Keep the current track, use the file default or choose a stream.", "Conserva la pista actual, usa la predeterminada del archivo o elige un flujo.")
+    guide_field(mut o, "clip.stream", .Edit, "Audio stream index", "Índice de audio", "Count all streams in the file from zero, including video.", "Cuenta desde cero todos los flujos del archivo, incluido el vídeo.")
     guide_field(mut o, "image.fit", .Edit, "Image fit", "Ajuste de imagen", "How each image fills the picture.", "Cómo llena el cuadro cada imagen.")
     guide_field(mut o, "image.rate", .Edit, "Sequence frame rate", "Velocidad de la secuencia", "1 to 1000 a second, such as 25, 29.97 or 30000/1001.", "De 1 a 1000 por segundo, como 25, 29.97 o 30000/1001.")
     guide_field(mut o, "image.gaps", .Edit, "Missing numbers", "Números que faltan", "What to do when an image number is missing.", "Qué hacer si falta un número de imagen.")
@@ -148,6 +161,7 @@ priv fn guide_fields() -> Vec<GuideEntry> {
     guide_input_fields(mut out)
     guide_keymap_fields(mut out)
     guide_desk_fields(mut out)
+    channel_patch_fields(mut out)
     guide_media_fields(mut out)
     guide_desk_page_fields(mut out)
     out

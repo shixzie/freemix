@@ -1,0 +1,422 @@
+namespace freemix_studio_main
+
+// A daemon in memory: the maps it holds, and the view of its newest revision.
+priv struct CptHost { data: MixerDeskData, maps: Vec<(u64, freemix.protocol.ChannelPatchMap)> = [] }
+
+priv fn cpt_host() -> CptHost {
+    let data = mixt_data(4)
+    data.patch_refusal = .None
+    data.project = "42"
+    CptHost { data }
+}
+
+priv fn cpt_map(h: CptHost, input: u64) -> Option<freemix.protocol.ChannelPatchMap> {
+    for row in h.maps { if row.0 == input { return .Some(row.1.clone()) } }
+    .None
+}
+
+/// Someone saves a map: a new revision of the show.
+priv fn cpt_save(mut h: CptHost, input: u64, map: Option<freemix.protocol.ChannelPatchMap>) {
+    h.maps = h.maps.filter { row => row.0 != input }
+    if map is .Some(m) { h.maps.push((input, m.clone())) }
+    mixt_step(mut h.data, [])
+}
+
+/// One pass: the session reads the map that the page wants.
+priv fn cpt_pass(mut h: CptHost, mut s: MixerDeskState, now: u64 = 20) {
+    let input = channel_patch_want(s)
+    h.data.patch = .None
+    if input != 0 && h.data.patch_refusal.is_none() {
+        h.data.patch = .Some(freemix.studio_admin.PatchView { state: freemix.protocol.ChannelPatchState { input: input_wire(input), map: cpt_map(h, input) },
+            revision: h.data.view.revision, current: true })
+    }
+    mixer_desk_sync(mut s, h.data, now)
+}
+
+/// What the daemon makes of a command.
+priv fn cpt_serve(mut h: CptHost, op: MixerSubmit) -> MixerDeskAnswer {
+    if op.expected_revision != .Some(h.data.view.revision) { return .Stale { token: op.token } }
+    if (try op.command.validate()).is_err() { return .Refused { token: op.token, issue: "invalid_channel_patch" } }
+    let .Patch { command } = op.command else { return .Refused { token: op.token, issue: "" } }
+    match command.change {
+        .Set { map } => cpt_save(mut h, command.input.value, .Some(map.clone())),
+        .Reset => cpt_save(mut h, command.input.value, .None),
+        _ => return .Refused { token: op.token, issue: "not_patched" },
+    }
+    .Accepted { token: op.token, revision: h.data.view.revision }
+}
+
+/// The editor on input `input`, read.
+priv fn cpt_open(mut h: CptHost, input: u64) -> MixerDeskState {
+    let s = MixerDeskState {}
+    cpt_pass(mut h, mut s)
+    s.chosen = .Strip(input)
+    mixt_press(mut s, h.data, CP_OPEN)
+    cpt_pass(mut h, mut s)
+    assert s.patch.open && s.patch.input == input && channel_patch_values(s, input).len() == CP_VALUES
+    s
+}
+
+priv fn cpt_type(mut s: MixerDeskState, at: u64, text: str) {
+    let values = channel_patch_values(s, s.patch.input)
+    values[at] = text.clone()
+    channel_patch_typed(mut s, s.patch.input, values)
+}
+
+priv fn cpt_preset(mut s: MixerDeskState, h: CptHost, preset: PatchPreset, now: u64 = 10) {
+    s.patch.preset = preset
+    mixt_press(mut s, h.data, CP_PRESET, 0, now)
+}
+
+priv fn cpt_why(s: MixerDeskState, h: CptHost) -> str { match channel_patch_plan(s, h.data) { .Ok(_) => "", .Err(why) => why } }
+
+test "channel patch native: fields carry every map from 1 to 16 channels and check each gain" {
+    for count in 1..=CP_CHANNELS {
+        let map = freemix.protocol.ChannelPatchMap { channels: count.to_u8() }
+        for side in [freemix.protocol.ChannelPatchSide.Left, .Right] {
+            for c in 0..count { map.routes.push(freemix.protocol.ChannelPatchRoute { source: c.to_u8(), side, gain_millidb: c.to_i32() * 1_125 - 95_999 + 80_000 * (c % 2).to_i32(), inverted: c % 3 == 0 }) }
+        }
+        let form = channel_patch_form(.Some(map.clone()))
+        assert channel_patch_goal(form) == .Ok(.Some(map)) && channel_patch_count(form) == count && !channel_patch_spare(form)
+        for row in channel_patch_presets(count) {
+            let made = channel_patch_made(row.0, count.to_u8())?
+            assert channel_patch_goal(channel_patch_form(made)) == .Ok(made.clone()) && row.1.en != row.1.es
+            if made is .Some(m) { m.validate()? }
+        }
+        // Pop-up items need unique titles.
+        let titles = channel_patch_presets(count).map { row => row.1.es.clone() }
+        for i in 0..titles.len() { for j in i + 1..titles.len() { assert titles[i] != titles[j] } }
+    }
+    assert channel_patch_goal(channel_patch_form(.None)) == .Ok(.None) && channel_patch_goal([]).is_err()
+    let form = channel_patch_form(.Some(freemix.protocol.ChannelPatchMap.pair(8, 6, 7)?))
+    let at = channel_patch_at(true, 7) + 1
+    for bad in ["", "loud", "12.001", "-96.001", "1e3", "0.0001"] {
+        form[at] = bad.clone()
+        assert channel_patch_goal(form) is .Err(why) && why.contains("Channel 8, right") && why.contains("Canal 8, derecha")
+    }
+    form[at] = "+1,5"
+    assert channel_patch_goal(form) is .Ok(goal) && goal is .Some(map) && map.routes[1].gain_millidb == 1_500
+    // A channel that is off, or above the count, cannot hold a save back.
+    form[at] = "loud"
+    form[at - 1] = "off"
+    assert channel_patch_goal(form).is_ok()
+    form[0] = "7"
+    assert channel_patch_goal(form) is .Ok(short) && short is .Some(map) && map.channels == 7 && map.routes.len() == 1
+}
+
+test "channel patch native: a save names what it replaces, and typing on survives it" {
+    let h = cpt_host()
+    cpt_save(mut h, 2, .Some(freemix.protocol.ChannelPatchMap.pair(8, 0, 1)?))
+    let s = cpt_open(mut h, 2)
+    assert cpt_why(s, h).contains("first") && !channel_patch_enabled(s, h.data, CP_SAVE) && channel_patch_unsaved(s) == 0
+    cpt_type(mut s, channel_patch_at(false, 0) + 1, "-6")
+    assert channel_patch_unsaved(s) == 1 && mixer_desk_pending(s) == 1 && channel_patch_enabled(s, h.data, CP_SAVE)
+    assert channel_patch_status(s).en.contains("Yours: ch 1+2 of 8, trimmed") && channel_patch_status(s).es.contains("Tuyo: canales 1+2 de 8")
+    // Nothing goes out before Save.
+    assert mixer_desk_next(mut s, h.data).is_none()
+    mixt_press(mut s, h.data, CP_SAVE)
+    let .Some(op) = mixer_desk_next(mut s, h.data) else { return assert false }
+    assert op.expected_revision == .Some(h.data.view.revision) && op.command is .Patch { command } && command.input.value == 2 &&
+        command.change is .Set { map } && map.routes[0].gain_millidb == -6_000 && map.routes[1].gain_millidb == 0
+    assert mixer_desk_next(mut s, h.data).is_none() && !channel_patch_enabled(s, h.data, CP_DISCARD) && !channel_patch_enabled(s, h.data, CP_PRESET)
+    cpt_type(mut s, channel_patch_at(true, 1) + 2, "on")
+    let answer = cpt_serve(mut h, op)
+    // The new map can arrive before its receipt, and is not a conflict.
+    cpt_pass(mut h, mut s)
+    assert mixer_desk_answer(mut s, answer) && !mixer_desk_answer(mut s, answer) && s.flight.is_none() && s.patch.send.is_none()
+    cpt_pass(mut h, mut s)
+    assert s.patch.drafts.len() == 1 && !s.patch.drafts[0].conflict && cpt_why(s, h).is_empty()
+    mixt_press(mut s, h.data, CP_SAVE)
+    let .Some(last) = mixer_desk_next(mut s, h.data) else { return assert false }
+    let old = h.data.clone()
+    let done = cpt_serve(mut h, last)
+    assert mixer_desk_answer(mut s, done) && s.patch.drafts.is_empty() && s.patch.note.contains("Saved") && !s.patch.warn
+    // The view from before our save must not bring the old map back.
+    mixer_desk_sync(mut s, old, 21)
+    assert channel_patch_values(s, 2)[channel_patch_at(true, 1) + 2] == "on"
+    cpt_pass(mut h, mut s)
+    assert channel_patch_values(s, 2) == channel_patch_form(cpt_map(h, 2)) && mixer_desk_pending(s) == 0
+    // Back to the source's layout is a save too.
+    cpt_type(mut s, 0, "0")
+    mixt_press(mut s, h.data, CP_SAVE)
+    let .Some(reset) = mixer_desk_next(mut s, h.data) else { return assert false }
+    assert reset.command is .Patch { command: change } && change.change is .Reset
+    assert mixer_desk_answer(mut s, cpt_serve(mut h, reset)) && cpt_map(h, 2).is_none()
+}
+
+test "channel patch native: another operator's map is a conflict that the operator settles" {
+    let h = cpt_host()
+    let s = cpt_open(mut h, 1)
+    cpt_preset(mut s, h, .Embedded(3))
+    assert cpt_why(s, h).is_empty()
+    cpt_save(mut h, 1, .Some(freemix.protocol.ChannelPatchMap.mono(4, 2)?))
+    cpt_pass(mut h, mut s)
+    assert s.patch.drafts[0].conflict && cpt_why(s, h).contains("Another operator") && channel_patch_enabled(s, h.data, CP_KEEP)
+    // Both maps are on screen, and neither was changed.
+    assert channel_patch_status(s).en == "Saved: mono ch 3 of 4   ·   Yours: SDI pair 3 (ch 5+6) of 16"
+    mixt_press(mut s, h.data, CP_SAVE)
+    assert s.patch.send.is_none() && s.patch.note.contains("Another operator")
+    mixt_press(mut s, h.data, CP_KEEP)
+    assert cpt_why(s, h).is_empty() && s.patch.send.is_none()
+    // One that slips in between Save and sending stops the save.
+    mixt_press(mut s, h.data, CP_SAVE)
+    cpt_save(mut h, 1, .Some(freemix.protocol.ChannelPatchMap.mono(4, 0)?))
+    cpt_pass(mut h, mut s)
+    assert mixer_desk_next(mut s, h.data).is_none() && s.patch.send.is_none() && s.patch.drafts[0].conflict && s.patch.note.contains("first")
+    // The same map from someone else leaves nothing to save.
+    cpt_save(mut h, 1, .Some(freemix.protocol.ChannelPatchMap.embedded(3)?))
+    cpt_pass(mut h, mut s)
+    assert s.patch.drafts.is_empty() && channel_patch_unsaved(s) == 0
+}
+
+test "channel patch native: a stale save waits for a new revision and gives up without losing the draft" {
+    let h = cpt_host()
+    let s = cpt_open(mut h, 1)
+    cpt_preset(mut s, h, .Downmix(.FiveOne))
+    mixt_press(mut s, h.data, CP_SAVE)
+    for i in 0..MIXER_TRIES {
+        let .Some(op) = mixer_desk_next(mut s, h.data) else { return assert false }
+        assert mixer_desk_answer(mut s, .Stale { token: op.token }) && mixer_desk_next(mut s, h.data).is_none()
+        assert s.patch.send.is_some() == (i + 1 < MIXER_TRIES)
+        mixt_step(mut h.data, [])
+        cpt_pass(mut h, mut s)
+    }
+    assert s.patch.note.contains("keeps changing") && channel_patch_unsaved(s) == 1 && cpt_why(s, h).is_empty()
+    // A map that is being read again is not saved over.
+    h.data.patch = if h.data.patch is .Some(v) { .Some(freemix.studio_admin.PatchView { state: v.state.clone(), revision: v.revision, current: false }) } else { .None }
+    mixer_desk_sync(mut s, h.data, 22)
+    assert cpt_why(s, h).contains("Reading it again") && !channel_patch_values(s, 1).is_empty()
+    cpt_pass(mut h, mut s)
+    for issue in ["input_locked", "invalid_channel_patch", "not_patched", "channel_count_changed", "unknown_input", "project_locked", "", "/private/x"] {
+        mixt_press(mut s, h.data, CP_SAVE)
+        let .Some(op) = mixer_desk_next(mut s, h.data) else { return assert false }
+        assert mixer_desk_answer(mut s, .Refused { token: op.token, issue: issue.clone() }) && s.patch.send.is_none() && s.patch.warn
+        assert freemix.ui.guide_split(s.patch.note).is_some() && !s.patch.note.contains("private") && channel_patch_unsaved(s) == 1
+    }
+}
+
+test "channel patch native: moving between inputs keeps every draft and finishes the save" {
+    let h = cpt_host()
+    let s = cpt_open(mut h, 1)
+    assert !channel_patch_enabled(s, h.data, CP_BACK)
+    cpt_preset(mut s, h, .Embedded(1))
+    mixt_press(mut s, h.data, CP_SAVE)
+    mixt_press(mut s, h.data, CP_NEXT)
+    // The save still needs the first input's map.
+    assert s.patch.input == 2 && s.chosen == .Strip(2) && channel_patch_want(s) == 1
+    let .Some(op) = mixer_desk_next(mut s, h.data) else { return assert false }
+    assert op.command is .Patch { command } && command.input.value == 1
+    assert mixer_desk_answer(mut s, cpt_serve(mut h, op)) && channel_patch_want(s) == 2 && channel_patch_values(s, 2).is_empty()
+    cpt_pass(mut h, mut s)
+    cpt_preset(mut s, h, .Downmix(.Quad))
+    mixt_press(mut s, h.data, CP_NEXT)
+    cpt_pass(mut h, mut s)
+    assert s.patch.input == 5_000_000_000 && channel_patch_unsaved(s) == 1 && channel_patch_header(s, h.data).en.contains("1 more unsaved")
+    cpt_preset(mut s, h, .Downmix(.SevenOne))
+    mixt_press(mut s, h.data, CP_NEXT)
+    cpt_pass(mut h, mut s)
+    assert s.patch.input == 4 && !channel_patch_enabled(s, h.data, CP_NEXT) && channel_patch_unsaved(s) == 2
+    // Closing keeps them as well, and the mixer is where it was.
+    mixt_press(mut s, h.data, CP_CLOSE)
+    assert !s.patch.open && channel_patch_want(s) == 0 && mixer_desk_pending(s) == 2 && s.chosen == .Strip(4)
+    s.chosen = .Strip(2)
+    mixt_press(mut s, h.data, CP_OPEN)
+    cpt_pass(mut h, mut s)
+    assert channel_patch_text(match channel_patch_goal(channel_patch_values(s, 2)) { .Ok(m) => m, .Err(_) => .None }).en == "quad downmix of 4"
+    // Master has no patch: the editor stays with the last input.
+    mixt_press(mut s, h.data, CP_CLOSE)
+    s.chosen = .Master
+    mixt_press(mut s, h.data, CP_OPEN)
+    assert s.patch.input == 2
+}
+
+test "channel patch native: losing a draft takes two presses on the same button in time" {
+    let h = cpt_host()
+    let s = cpt_open(mut h, 1)
+    cpt_preset(mut s, h, .Embedded(1))
+    let wait = CONFIRM_NS / 1_000_000
+    cpt_preset(mut s, h, .Source, 100)
+    assert channel_patch_unsaved(s) == 1 && channel_patch_hint(s, h.data).contains("Press again")
+    mixt_press(mut s, h.data, CP_DISCARD, 0, 101)
+    assert channel_patch_unsaved(s) == 1
+    mixt_press(mut s, h.data, CP_DISCARD, 0, 101 + wait)
+    assert channel_patch_unsaved(s) == 1
+    // Going to another input and back starts over.
+    mixt_press(mut s, h.data, CP_NEXT, 0, 102 + wait)
+    mixt_press(mut s, h.data, CP_BACK, 0, 103 + wait)
+    cpt_pass(mut h, mut s, 104 + wait)
+    mixt_press(mut s, h.data, CP_DISCARD, 0, 105 + wait)
+    assert channel_patch_unsaved(s) == 1
+    cpt_pass(mut h, mut s, 106 + wait)
+    assert s.patch.armed.is_some()
+    mixt_press(mut s, h.data, CP_DISCARD, 0, 107 + wait)
+    assert s.patch.drafts.is_empty() && s.patch.armed.is_none() && channel_patch_count(channel_patch_values(s, 1)) == 0
+}
+
+test "channel patch native: roles, padlocks and a missing desk decide what can be done" {
+    let h = cpt_host()
+    // An editor who may not mix has no desk, and still patches.
+    h.data.desk = .None
+    h.data.audio_refusal = .Some("this session lacks the control_audio permission")
+    let s = MixerDeskState {}
+    mixer_desk_sync(mut s, h.data, 1)
+    mixt_press(mut s, h.data, CP_OPEN)
+    cpt_pass(mut h, mut s)
+    assert !s.loaded && s.patch.input == 1
+    cpt_preset(mut s, h, .Embedded(2))
+    mixt_press(mut s, h.data, CP_SAVE)
+    assert mixer_desk_next(mut s, h.data) is .Some(op) && op.command is .Patch { .. } && mixer_desk_answer(mut s, .Refused { token: op.token, issue: "permission_denied" })
+    // The padlock closes between Save and sending.
+    mixt_press(mut s, h.data, CP_SAVE)
+    h.data.view.edit_refusal = .Some("the project is locked against edits")
+    assert mixer_desk_next(mut s, h.data).is_none() && s.patch.send.is_none() && s.patch.note.contains("Read-only") && channel_patch_unsaved(s) == 1
+    assert !channel_patch_enabled(s, h.data, CP_PRESET) && !channel_patch_enabled(s, h.data, CP_SAVE) && channel_patch_enabled(s, h.data, CP_DISCARD)
+    h.data.view.edit_refusal = .None
+    h.data.view.locked_inputs = [1]
+    assert cpt_why(s, h).contains("input is locked")
+    mixt_press(mut s, h.data, CP_NEXT)
+    cpt_pass(mut h, mut s)
+    assert cpt_why(s, h).contains("Change the patch first")
+    // No permission to read: nothing is shown and nothing is sent.
+    h.data.patch_refusal = .Some("this session lacks the edit_project permission")
+    let viewer = MixerDeskState {}
+    mixer_desk_sync(mut viewer, h.data, 1)
+    mixt_press(mut viewer, h.data, CP_OPEN)
+    cpt_pass(mut h, mut viewer)
+    cpt_preset(mut viewer, h, .Embedded(2))
+    assert channel_patch_values(viewer, 1).is_empty() && viewer.patch.drafts.is_empty() && viewer.patch.note.contains("cannot be read")
+    assert MixerDeskData {}.patch_refusal.is_some()
+    let loading = cpt_host()
+    let l = MixerDeskState {}
+    mixer_desk_sync(mut l, loading.data, 1)
+    mixt_press(mut l, loading.data, CP_OPEN)
+    assert channel_patch_blocked(l, loading.data).contains("Loading")
+    loading.data.patch_problem = "The daemon did not answer the channel map request in time."
+    assert channel_patch_blocked(l, loading.data).contains("Trying again")
+}
+
+test "channel patch native: drafts outlive a lost connection but not their input or show" {
+    let h = cpt_host()
+    let s = cpt_open(mut h, 1)
+    cpt_preset(mut s, h, .Embedded(1))
+    mixt_press(mut s, h.data, CP_SAVE)
+    let .Some(op) = mixer_desk_next(mut s, h.data) else { return assert false }
+    h.data.view.online = false
+    mixer_desk_sync(mut s, h.data, 21)
+    assert s.flight.is_none() && s.patch.send.is_none() && s.patch.note.contains("Connection lost") && channel_patch_unsaved(s) == 1
+    assert !mixer_desk_answer(mut s, .Accepted { token: op.token, revision: 99 })
+    // It had been saved after all.
+    h.data.view.online = true
+    let copy = h.clone()
+    assert cpt_serve(mut h, op) is .Accepted { .. }
+    cpt_pass(mut h, mut s)
+    assert s.patch.drafts.is_empty() && channel_patch_count(channel_patch_values(s, 1)) == 16
+    // Input 4 goes away with its patch, input 2 stays.
+    let t = cpt_open(mut copy, 2)
+    cpt_preset(mut t, copy, .Embedded(1))
+    mixt_press(mut t, copy.data, CP_NEXT)
+    mixt_press(mut t, copy.data, CP_NEXT)
+    cpt_pass(mut copy, mut t)
+    cpt_preset(mut t, copy, .Embedded(1))
+    mixt_press(mut t, copy.data, CP_SAVE)
+    copy.data.view.catalogue = copy.data.view.catalogue.filter { row => row.input.value != 4 }
+    cpt_pass(mut copy, mut t)
+    assert t.patch.note.contains("removed") && t.patch.send.is_none() && t.patch.input == 1 && channel_patch_unsaved(t) == 1 && mixer_desk_next(mut t, copy.data).is_none()
+    copy.data.project = "43"
+    cpt_pass(mut copy, mut t)
+    assert t.patch.drafts.is_empty() && t.patch.note.contains("Another show")
+}
+
+test "channel patch native: leaving the source layout starts with sound, and silence warns" {
+    let source = channel_patch_form(.None)
+    for count in 1..=CP_CHANNELS {
+        let after = source.clone()
+        after[0] = "${count}"
+        let .Ok(goal) = channel_patch_goal(channel_patch_counted(source, after)) else { return assert false }
+        assert goal is .Some(map) && map.channels == count.to_u8() && map.routes.len() == 2
+    }
+    let h = cpt_host()
+    let s = cpt_open(mut h, 1)
+    assert channel_patch_hint(s, h.data).contains("exact channel count")
+    cpt_preset(mut s, h, .Embedded(8))
+    // Fewer channels hide the pair, more bring it back.
+    let less = channel_patch_values(s, 1)
+    less[0] = "8"
+    less[channel_patch_at(false, 0)] = "on"
+    channel_patch_typed(mut s, 1, channel_patch_counted(channel_patch_values(s, 1), less))
+    assert channel_patch_spare(channel_patch_values(s, 1)) && channel_patch_hint(s, h.data).contains("left out")
+    cpt_type(mut s, 0, "16")
+    assert channel_patch_values(s, 1)[channel_patch_at(false, 14)] == "on" && !channel_patch_spare(channel_patch_values(s, 1))
+    cpt_preset(mut s, h, .Silent, 30)
+    cpt_preset(mut s, h, .Silent, 31)
+    assert channel_patch_hint(s, h.data).contains("SILENCES") && cpt_why(s, h).is_empty()
+}
+
+test "channel patch native: the faders go first, and their drafts and page are untouched" {
+    let h = cpt_host()
+    let s = cpt_open(mut h, 2)
+    mixt_type(mut s, .Level, 1, "25")
+    cpt_preset(mut s, h, .Embedded(1))
+    mixt_press(mut s, h.data, CP_SAVE)
+    mixer_desk_live(mut s, .Strip(1), .Mute, 1)
+    let .Some(first) = mixer_desk_next(mut s, h.data) else { return assert false }
+    assert first.command == mixer_mute_command(.Strip(1), true) && first.expected_revision.is_none() && mixer_desk_next(mut s, h.data).is_none()
+    assert mixer_desk_answer(mut s, .Accepted { token: first.token, revision: h.data.view.revision }) && s.patch.send.is_some()
+    let .Some(op) = mixer_desk_next(mut s, h.data) else { return assert false }
+    assert op.command is .Patch { .. } && op.token != first.token && mixer_desk_answer(mut s, cpt_serve(mut h, op))
+    cpt_pass(mut h, mut s)
+    assert s.drafts.len() == 1 && mixer_desk_values(s, .Strip(2), .Level)[1] == "25" && mixer_desk_pending(s) == 1
+}
+
+test "channel patch native: closing the window shows an unsaved patch or setting once before losing it" {
+    let h = cpt_host()
+    let s = cpt_open(mut h, 2)
+    assert !mixer_desk_keep_open(mut s, 5)
+    cpt_preset(mut s, h, .Embedded(1))
+    mixt_press(mut s, h.data, CP_NEXT)
+    mixt_press(mut s, h.data, CP_CLOSE)
+    assert mixer_desk_keep_open(mut s, 5) && s.patch.open && s.patch.input == 2 && s.patch.note.contains("close again")
+    assert !mixer_desk_keep_open(mut s, 6) && mixer_desk_keep_open(mut s, 5 + CONFIRM_NS)
+    s.patch.drafts = []
+    s.chosen = .Strip(1)
+    mixt_type(mut s, .Level, 1, "25")
+    s.chosen = .Master
+    assert mixer_desk_keep_open(mut s, 6 + 2 * CONFIRM_NS) && !s.patch.open && s.chosen == .Strip(1) && s.note.contains("close again")
+}
+
+test "channel patch native: every control has a free tag and help in both languages" {
+    let entries: Vec<GuideEntry> = []
+    channel_patch_entries(mut entries)
+    let taken = guide_actions()
+    for tag in CP_FIRST..=CP_LAST {
+        let .Some(found) = guide_tagged(entries, tag) else { return assert false }
+        assert native_tag_page(tag) == .Some(.Mixer) && tag > MD_SOLO + 9 && tag < MD_LAST
+        assert !(taken.any { e => e.count > 0 && tag >= e.first && tag < e.first + e.count && e.id != found.0.id })
+        assert !channel_patch_title(tag).en.is_empty() && !channel_patch_title(tag).es.is_empty()
+    }
+    let menu = channel_patch_menu()
+    assert menu.len() == entries.len()
+    for row in menu { assert guide_tagged(entries, row.tag).is_some() && row.key.is_empty() }
+    let fields: Vec<GuideEntry> = []
+    channel_patch_fields(mut fields)
+    assert fields.len() == CHANNEL_PATCH_FIELDS.len()
+    for id in CHANNEL_PATCH_FIELDS { assert guide_entry(fields, id).is_some() }
+    for e in fields { entries.push(e.clone()) }
+    for e in entries { assert e.what.en != e.what.es && e.what.en.ends_with(".") && e.what.es.ends_with(".") && gt_same_names(e.name.en, e.name.es) }
+    // Reasons in every state read in both languages.
+    let h = cpt_host()
+    let open = cpt_open(mut h, 1)
+    let off = h.data.clone()
+    off.view.online = false
+    let locked = h.data.clone()
+    locked.view.edit_refusal = .Some("the project is locked against edits")
+    for data in [h.data.clone(), off, locked, MixerDeskData { view: h.data.view.clone() }] {
+        for tag in CP_FIRST..=CP_LAST { assert gt_known(channel_patch_reason(open, data, tag)) }
+        assert gt_known(channel_patch_hint(open, data))
+    }
+    let maps: Vec<Option<freemix.protocol.ChannelPatchMap>> = [.Some(freemix.protocol.ChannelPatchMap.silent(4)?), .Some(freemix.protocol.ChannelPatchMap.mono(4, 1)?), .Some(freemix.protocol.ChannelPatchMap.pair(8, 2, 5)?),
+        .Some(freemix.protocol.ChannelPatchMap.embedded(4)?), .Some(freemix.protocol.ChannelPatchMap.downmix(.SevenOne)?), .None]
+    for map in maps {
+        assert channel_patch_text(map).en != channel_patch_text(map).es
+    }
+}

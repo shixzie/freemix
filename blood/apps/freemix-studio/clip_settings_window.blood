@@ -1,0 +1,218 @@
+namespace freemix_studio_main
+
+// The clip panel of the Inputs page. It shares the lower half with the
+// categories and new sources. Main thread only.
+
+priv struct ClipPanel {
+    root: Ref
+    trim_in: Ref
+    out: Picker<ClipOut>
+    out_frame: Ref
+    start: Ref
+    end: Picker<Option<freemix.protocol.WireMediaEndAction>>
+    lead: Ref
+    speed: Ref
+    sound: Picker<Option<freemix.protocol.WireMediaAudioPolicy>>
+    track: Picker<ClipTrack>
+    stream: Ref
+    save: Ref
+    keep: Ref
+    plan: TextLine
+    result: TextLine
+    lang: freemix.ui.GuideLanguage = .En
+    desk: Option<freemix.studio_admin.ClipDesk> = .None
+    // What the draft was started from.
+    mark: Option<freemix.studio_admin.ClipMark> = .None
+    last: Option<freemix.ui.GuideText> = .None
+    token: u64 = 0
+    // The request in flight. The fields are off until its answer.
+    sent: Option<freemix.studio_admin.ClipRequest> = .None
+    outbox: Option<freemix.studio_admin.ClipRequest> = .None
+    // The first of two presses for an input on Program.
+    confirm: u64 = 0
+    armed: Option<freemix.protocol.MediaSettingsPatch> = .None
+}
+
+/// A part of the page below `top` that can be hidden as a whole. It starts at
+/// the bottom of the window, so `spot` gives the same places inside it.
+priv fn lower_page(root: Ref, top: f64) -> Ref needs { OutputKit } {
+    let view = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.view_class()), Box { x: 0.0, y: 0.0, w: OUT_W, h: OUT_H - top }))
+    OutputKit.add(root, view)
+    view
+}
+
+// Replaces the words of a menu and keeps the chosen line.
+priv fn clip_menu<T: Clone + Eq>(mut m: Picker<T>, items: Vec<(T, freemix.ui.GuideText)>, lang: freemix.ui.GuideLanguage) needs { OutputKit } {
+    let at = std.num.max(OutputKit.chosen(m.view), 0)
+    OutputKit.clear_choices(m.view)
+    m.values.clear()
+    m.titles.clear()
+    for row in items {
+        OutputKit.add_choice(m.view, words(row.1.pick(lang)))
+        m.values.push(row.0.clone())
+        m.titles.push(row.1.en.clone())
+    }
+    OutputKit.choose(m.view, at)
+}
+
+priv fn label_clip(mut p: ClipPanel, mut views: Picker<bool>, lang: freemix.ui.GuideLanguage) needs { OutputKit } {
+    p.lang = lang
+    let same = clip_say("No change", "Sin cambios")
+    clip_menu(mut views, [(false, clip_say("Categories and sources", "Categorías y fuentes")), (true, clip_say("Clip settings", "Ajustes de clip"))].to_vec(), lang)
+    clip_menu(mut p.out, [(ClipOut.Keep, same.clone()), (.End, clip_say("End of file", "Fin del archivo")), (.At, clip_say("At frame", "En el fotograma"))].to_vec(), lang)
+    let ends: Vec<(Option<freemix.protocol.WireMediaEndAction>, freemix.ui.GuideText)> = [(.None, same.clone()), (.Some(.Stop), clip_say("Stop", "Parar")),
+        (.Some(.Hold), clip_say("Hold last frame", "Mantener el último")), (.Some(.Loop), clip_say("Loop", "Repetir"))]
+    clip_menu(mut p.end, ends, lang)
+    let sounds: Vec<(Option<freemix.protocol.WireMediaAudioPolicy>, freemix.ui.GuideText)> = [(.None, same.clone()), (.Some(.Mute), clip_say("Mute", "Silencio")),
+        (.Some(.Resample), clip_say("Play, pitch follows", "Sonar, cambia el tono"))]
+    clip_menu(mut p.sound, sounds, lang)
+    clip_menu(mut p.track, [(ClipTrack.Keep, same), (.Default, clip_say("File default", "La del archivo")), (.At, clip_say("Stream index", "Índice de pista"))].to_vec(), lang)
+    OutputKit.title(p.save, words(clip_say("Save clip", "Guardar clip").pick(lang)))
+}
+
+priv fn build_clip_panel(root: Ref, picks: Ref, mut faces: Vec<Face>) -> ClipPanel needs { OutputKit } {
+    heading(root, mut faces, 362.0, "Clip settings / Ajustes de clip")
+    face_at(root, mut faces, 20.0, 383.0, 640.0, "Frames count from the start of the file. Empty fields and No change keep the saved value. / Los fotogramas cuentan desde el inicio del archivo. Lo vacío no cambia.")
+    face_at(root, mut faces, 20.0, 412.0, 86.0, "Trim in / Entrada")
+    let trim_in = input_field(root, "Trim in frame", "First frame to play. 0 is the start of the file. / Primer fotograma. 0 es el inicio del archivo.", 108.0, 410.0, 90.0)
+    face_at(root, mut faces, 214.0, 412.0, 92.0, "Trim out / Salida")
+    let out = picker<ClipOut>(root, "Trim out", "Where the clip ends. / Dónde termina el clip.", 306.0, 409.0, 180.0)
+    let out_frame = input_field(root, "Trim out frame", "The clip ends before this frame. / El clip termina antes de este fotograma.", 492.0, 410.0, 90.0)
+    face_at(root, mut faces, 20.0, 440.0, 86.0, "First cue / Primer cue")
+    let start = input_field(root, "First cue frame", "Where the file is cued when it opens, but not before trim in. / Dónde se prepara el archivo al abrirse, nunca antes de la entrada.", 108.0, 438.0, 90.0)
+    face_at(root, mut faces, 214.0, 440.0, 92.0, "At the end / Al final")
+    let end = picker<Option<freemix.protocol.WireMediaEndAction>>(root, "At the end of the clip", "What the clip does at trim out. / Qué hace el clip en la salida.", 306.0, 437.0, 180.0)
+    face_at(root, mut faces, 492.0, 440.0, 90.0, "Trigger early / Aviso antes")
+    let lead = input_field(root, "End trigger lead frames", "0 to 3600 frames before the end. 0 turns the early trigger off. / De 0 a 3600 fotogramas antes. 0 lo desactiva.", 586.0, 438.0, 73.0)
+    face_at(root, mut faces, 20.0, 468.0, 86.0, "Speed % / Velocidad %")
+    let speed = input_field(root, "Speed in percent", "25 to 400. 100 is normal speed. / De 25 a 400. 100 es la velocidad normal.", 108.0, 466.0, 90.0)
+    face_at(root, mut faces, 214.0, 468.0, 92.0, "Other speeds / Otra velocidad")
+    let sound = picker<Option<freemix.protocol.WireMediaAudioPolicy>>(root, "Sound at other speeds", "Sound when the speed is not 100 percent. / Sonido cuando la velocidad no es 100 %.", 306.0, 465.0, 180.0)
+    face_at(root, mut faces, 214.0, 496.0, 92.0, "Audio track / Pista de audio")
+    let track = picker<ClipTrack>(root, "Audio track", "Which audio track of the file plays. / Qué pista de audio del archivo suena.", 306.0, 493.0, 180.0)
+    let stream = input_field(root, "Audio stream index", "Index in the file, from 0, counting video streams too. / Índice en el archivo, desde 0, contando también el video.", 492.0, 494.0, 90.0)
+    let plan = text_line(root, 20.0, 524.0, 380.0)
+    let save = push_button(root, picks, "Save clip", IN_CLIP_SAVE, spot(408.0, 520.0, 126.0, 28.0))
+    OutputKit.tip(save, words("Save only the values entered here. / Guarda solo lo que escribiste aquí."))
+    let keep = push_button(root, picks, "Clear", IN_CLIP_KEEP, spot(534.0, 520.0, 130.0, 28.0))
+    OutputKit.tip(keep, words("Clear the entered values, or keep them after the project was edited. / Borra lo escrito, o lo conserva si el proyecto cambió."))
+    let result = text_line(root, 20.0, 547.0, 640.0)
+    ClipPanel { root, trim_in, out, out_frame, start, end, lead, speed, sound, track, stream, save, keep, plan, result }
+}
+
+priv fn read_clip(p: ClipPanel) -> ClipDraft needs { OutputKit } {
+    let out = selected(p.out) ?? .Keep
+    let track = selected(p.track) ?? .Keep
+    ClipDraft {
+        trim_in: exact_text(p.trim_in).trim().clone(), out, out_frame: if out == .At { exact_text(p.out_frame).trim().clone() } else { "" }
+        start: exact_text(p.start).trim().clone(), end: selected(p.end) ?? .None, lead: exact_text(p.lead).trim().clone()
+        speed: exact_text(p.speed).trim().clone(), sound: selected(p.sound) ?? .None
+        track, stream: if track == .At { exact_text(p.stream).trim().clone() } else { "" }
+    }
+}
+
+/// Values that were entered and not saved. Also for the prompt before closing.
+priv fn clip_dirty(p: ClipPanel) -> bool needs { OutputKit } { read_clip(p) != (ClipDraft {}) }
+
+priv fn clear_clip(mut p: ClipPanel) needs { OutputKit } {
+    for view in [p.trim_in, p.out_frame, p.start, p.lead, p.speed, p.stream] { put_field(view, "") }
+    for view in [p.out.view, p.end.view, p.sound.view, p.track.view] { OutputKit.choose(view, 0) }
+    p.confirm = 0
+    p.armed = .None
+    if p.desk is .Some(d) { p.mark = d.mark.clone() }
+}
+
+/// Another input was chosen, or the page was reloaded.
+priv fn reset_clip(mut p: ClipPanel) needs { OutputKit } {
+    clear_clip(mut p)
+    p.last = .None
+}
+
+/// The session's side of the panel. Call on every pass with the newest one.
+priv fn clip_heard(mut p: ClipPanel, desk: freemix.studio_admin.ClipDesk) needs { OutputKit } {
+    p.desk = .Some(desk.clone())
+    if p.sent.clone() is .Some(request) && desk.answered == request.token && desk.outcome is .Some(outcome) {
+        // Our own save also moves the mark. The next draft starts after it.
+        if outcome is .Accepted { .. } && desk.mark.is_none() { return }
+        p.sent = .None
+        p.last = .Some(clip_answer(outcome, request.patch))
+        if outcome is .Accepted { .. } { clear_clip(mut p) }
+    }
+}
+
+/// The request to pass to the session, once.
+priv fn clip_request(mut p: ClipPanel) -> Option<freemix.studio_admin.ClipRequest> { p.outbox.take() }
+
+/// The request could not be queued, so nothing was sent.
+priv fn clip_unsent(mut p: ClipPanel) {
+    p.sent = .None
+    p.last = .Some(clip_say("Not sent: the control queue is full. Your draft is kept.", "No enviado: la cola de control está llena. Se conserva tu borrador."))
+}
+
+priv fn paint_clip(mut p: ClipPanel, view: freemix.studio_admin.OutputView, input: u64, now: u64) needs { OutputKit } {
+    let draft = read_clip(p)
+    let dirty = draft != (ClipDraft {})
+    // While nothing is entered, a draft would start from the newest edit.
+    if !dirty && p.desk is .Some(d) && d.mark.is_some() { p.mark = d.mark.clone() }
+    let plan = clip_plan(view, input, p.desk, p.mark, draft)
+    if now >= p.confirm || !(plan is .Ok(patch) && p.armed == .Some(patch)) {
+        p.confirm = 0
+        p.armed = .None
+    }
+    let edit = p.sent.is_none() && clip_block(view, input, p.desk).is_none()
+    for item in [p.trim_in, p.out.view, p.start, p.end.view, p.lead, p.speed, p.sound.view, p.track.view] { OutputKit.enable(item, edit) }
+    OutputKit.enable(p.out_frame, edit && draft.out == .At)
+    OutputKit.enable(p.stream, edit && draft.track == .At)
+    OutputKit.enable(p.save, p.sent.is_none() && plan.is_ok())
+    OutputKit.enable(p.keep, p.sent.is_none() && dirty)
+    let confirm = p.confirm > 0
+    OutputKit.title(p.save, words((if confirm { clip_say("Confirm", "Confirmar") } else { clip_say("Save clip", "Guardar clip") }).pick(p.lang)))
+    let stale = dirty && clip_stale(p.desk, p.mark)
+    OutputKit.title(p.keep, words((if stale { clip_say("Keep draft", "Conservar") } else { clip_say("Clear", "Borrar") }).pick(p.lang)))
+    let text = match (dirty, clip_patch(draft)) {
+        (true, .Ok(patch)) => clip_say("Changes: ${clip_summary(patch).en}", "Cambia: ${clip_summary(patch).es}"),
+        _ => clip_say("", ""),
+    }
+    tool_line(mut p.plan, text.pick(p.lang))
+    tool_line(mut p.result, if p.last is .Some(last) { last.pick(p.lang) } else { "" })
+}
+
+/// What the shared line at the bottom of the page says about the panel.
+priv fn clip_hint(p: ClipPanel, view: freemix.studio_admin.OutputView, input: u64) -> str needs { OutputKit } {
+    if p.sent.is_some() { return clip_say("Saving the clip settings.", "Guardando los ajustes de clip.").pick(p.lang) }
+    if p.confirm > 0 {
+        return clip_say("On Program now. Press Confirm to change the clip on air; picture or sound may jump.",
+            "Está en Programa. Pulsa Confirmar para cambiar el clip al aire; la imagen o el sonido pueden saltar.").pick(p.lang)
+    }
+    match clip_plan(view, input, p.desk, p.mark, read_clip(p)) {
+        .Err(why) => why.pick(p.lang),
+        .Ok(_) => clip_say("Save clip sends only these values. Undo Show Edit restores the earlier ones.",
+            "Guardar clip envía solo estos valores. Deshacer recupera los anteriores.").pick(p.lang),
+    }
+}
+
+/// `input` is the selected input, already on screen.
+priv fn clip_press(mut p: ClipPanel, view: freemix.studio_admin.OutputView, input: u64, tag: i64, now: u64) needs { OutputKit } {
+    if p.sent.is_some() { return }
+    let armed = p.armed.take()
+    let until = p.confirm
+    p.confirm = 0
+    if tag == IN_CLIP_KEEP {
+        // Keeping the draft accepts the newer project as its start.
+        if clip_dirty(p) && clip_stale(p.desk, p.mark) { if p.desk is .Some(d) { p.mark = d.mark.clone() } }
+        else { reset_clip(mut p) }
+        return
+    }
+    let .Ok(patch) = clip_plan(view, input, p.desk, p.mark, read_clip(p)) else { return }
+    if input == view.program && !(now < until && armed == .Some(patch)) {
+        p.armed = .Some(patch)
+        p.confirm = now.saturating_add(CONFIRM_NS)
+        return
+    }
+    let .Some(mark) = p.mark.clone() else { return }
+    p.token += 1
+    let request = freemix.studio_admin.ClipRequest { token: p.token, input, patch, mark }
+    p.last = .None
+    p.sent = .Some(request.clone())
+    p.outbox = .Some(request)
+}

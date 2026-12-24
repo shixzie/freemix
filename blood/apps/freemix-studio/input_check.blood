@@ -27,6 +27,39 @@ priv fn input_press(mut b: Board, view: freemix.studio_admin.OutputView, tag: i6
     actions
 }
 
+priv fn clip_check_mark(edit: u64) -> freemix.studio_admin.ClipMark {
+    freemix.studio_admin.ClipMark {
+        server: freemix.protocol.ServerIdentity { engine_id: "check", project_id: "1", state_epoch: 1, log_id: "log" }, catalogue: 6
+        history: freemix.protocol.EditHistoryStatus { undo_depth: 1, next_undo: .Some(edit), redo_depth: 0, next_redo: .None }
+    }
+}
+
+priv fn check_clip_panel(mut b: Board, view: freemix.studio_admin.OutputView) -> bool needs { OutputKit } {
+    pick_value(b.roster.selection, 5000000000)
+    pick_value(b.roster.views, true)
+    clip_heard(mut b.roster.clip, freemix.studio_admin.ClipDesk { mark: .Some(clip_check_mark(1)) })
+    paint_board(mut b, view, 24)
+    let save = b.roster.clip.save
+    if b.roster.loaded != 5000000000 || OutputKit.covered(save) || !OutputKit.covered(b.roster.source) || OutputKit.enabled(save) { return false }
+    OutputKit.set_text(b.roster.clip.trim_in, words("0"))
+    OutputKit.set_text(b.roster.clip.speed, words("50"))
+    // An edit by someone else needs one more press before the save.
+    clip_heard(mut b.roster.clip, freemix.studio_admin.ClipDesk { mark: .Some(clip_check_mark(2)) })
+    paint_board(mut b, view, 24)
+    if OutputKit.enabled(save) { return false }
+    OutputKit.click(b.roster.clip.keep, .None)
+    let _ = take_input(mut b, view, 24)
+    paint_board(mut b, view, 24)
+    if !OutputKit.enabled(save) { return false }
+    OutputKit.click(save, .None)
+    if !take_input(mut b, view, 24).actions.is_empty() { return false }
+    let .Some(request) = clip_request(mut b.roster.clip) else { return false }
+    if request.input != 5000000000 || request.patch != (freemix.protocol.MediaSettingsPatch { trim_in: .Some(0), speed_basis_points: .Some(5_000) }) { return false }
+    clip_heard(mut b.roster.clip, freemix.studio_admin.ClipDesk { mark: .Some(clip_check_mark(3)), answered: request.token, outcome: .Some(.Accepted { revision: 13 }) })
+    paint_board(mut b, view, 24)
+    !clip_dirty(b.roster.clip) && clip_request(mut b.roster.clip).is_none()
+}
+
 /// Presses the real controls of a private offscreen board with no session.
 priv fn check_input_page() -> bool needs { OutputKit } fails { OutputsError } {
     let b = build_board()?
@@ -78,6 +111,7 @@ priv fn check_input_page() -> bool needs { OutputKit } fails { OutputsError } {
     view.accepted_revision = 12
     paint_board(mut b, view, 23)
     if b.roster.loaded != 5000000001 || files_text(b.roster.files) != "b.txt | Notes" || b.roster.feedback.text.contains("Notes") { return false }
+    if !check_clip_panel(mut b, view) { return false }
     view.edit_refusal = .Some("viewer")
     paint_board(mut b, view, 24)
     for i in 2..b.roster.buttons.len() { if OutputKit.enabled(b.roster.buttons[i]) { return false } }

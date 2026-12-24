@@ -1,0 +1,118 @@
+namespace freemix.studio_admin
+
+priv fn cs_snapshot(revision: u64, depth: u16, locked: bool = false) -> freemix.protocol.ServerMessage {
+    let .Snapshot(data) = picture(revision, freemix.protocol.LiveLanEntry {}) else { return picture(revision, freemix.protocol.LiveLanEntry {}) }
+    let movie = es_input(1)
+    movie.movie = true
+    data.inputs = [movie, es_input(2)]
+    data.edit_history = es_history(depth)
+    if locked { data.edit_locks.inputs = [freemix.protocol.WireInputId { value: 1 }] }
+    .Snapshot(data)
+}
+
+// Live at revision 5 with movie 1 and camera 2.
+priv fn cs_start(role: freemix.protocol.Role, locked: bool = false) -> OutputSession needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let s = OutputSession.new("run1")
+    s.scrub = false
+    s.step(target()?, 1)
+    inject(hello(role, 5))?
+    inject(cs_snapshot(5, 1, locked))?
+    s.step(target()?, 2)
+    while freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    s
+}
+
+priv fn cs_request(s: OutputSession, token: u64, input: u64 = 1) -> ClipRequest fails { AdminError } {
+    let .Some(mark) = clip_mark(s) else { fail AdminError { message: "no mark" } }
+    ClipRequest { token, input, patch: freemix.protocol.MediaSettingsPatch { trim_in: .Some(0), end_action: .Some(.Loop) }, mark }
+}
+
+test "clip settings: one guarded patch is sent, and its commit starts a new mark" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = cs_start(.Graphics)?
+        let l = new_clip_link()
+        let first = l.desk(s)
+        assert first.mark.is_some() && first.refusal.is_none() && first.outcome.is_none()
+        let request = cs_request(s, 7)?
+        l.ask(request, 3)
+        l.follow(mut s, 3)
+        let cmd = last_command()?
+        assert cmd.payload == .ConfigureMedia { input: freemix.protocol.WireInputId { value: 1 }, patch: request.patch }
+        assert cmd.expected_revision == .Some(5) && s.view().busy && l.desk(s).outcome.is_none()
+        answer(.Accepted { id: cmd.id, revision: 6, scheduled_frame: .None })?
+        s.step(target()?, 4)
+        l.follow(mut s, 4)
+        assert l.desk(s).answered == 7 && l.desk(s).outcome == .Some(.Accepted { revision: 6 }) && l.desk(s).mark.is_none()
+        // The event carries no history, so the old mark stays invalid until the new snapshot.
+        inject(es_batch(6, [es_event("media_settings_changed", "{}")]))?
+        s.step(target()?, 5)
+        assert s.view().revision == 6 && l.desk(s).mark.is_none()
+        s.step(target()?, 2_000)
+        inject(hello(.Graphics, 6))?
+        inject(cs_snapshot(6, 2))?
+        s.step(target()?, 2_001)
+        let next = l.desk(s).mark
+        assert next.is_some() && next != first.mark && l.desk(s).answered == 7
+    }
+}
+
+test "clip settings: a project edit makes a request stale, while a take does not" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = cs_start(.Admin)?
+        let l = new_clip_link()
+        let request = cs_request(s, 1)?
+        inject(es_batch(6, [es_event("media_state_changed", "{}")]))?
+        s.step(target()?, 3)
+        assert s.view().revision == 6 && l.desk(s).mark == .Some(request.mark.clone())
+        inject(batch(7, .InputLifecycleChanged { change: .Added { rows: [freemix.protocol.InputUpdate { row: es_input(3) }], refused: [] }, history: es_history(2) }))?
+        s.step(target()?, 4)
+        l.ask(request, 5)
+        l.follow(mut s, 5)
+        assert l.desk(s).outcome == .Some(.Stale) && freemix.client.ClientTransport.outbound_len() == 0
+        l.ask(cs_request(s, 2)?, 6)
+        l.follow(mut s, 6)
+        assert last_command()?.expected_revision == .Some(7)
+    }
+}
+
+test "clip settings: roles, locks, other inputs and empty patches send nothing" {
+    for case in 0..5u64 {
+        provide { freemix.client.ClientTransport.Memory } {
+            let role: freemix.protocol.Role = if case == 0 { .Operator } else if case == 1 { .Viewer } else { .Admin }
+            let s = cs_start(role, case == 2)?
+            let l = new_clip_link()
+            assert l.desk(s).refusal.is_some() == (case < 2)
+            let request = cs_request(s, 4, if case == 3 { 2 } else { 1 })?
+            if case == 4 { request.patch = freemix.protocol.MediaSettingsPatch {} }
+            l.ask(request, 3)
+            l.follow(mut s, 3)
+            assert l.desk(s).answered == 4 && l.desk(s).outcome is .Some(.Refused { .. })
+            assert freemix.client.ClientTransport.outbound_len() == 0 && !s.view().busy
+        }
+    }
+}
+
+test "clip settings: a refusal and a lost connection are told apart" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = cs_start(.Admin)?
+        let l = new_clip_link()
+        l.ask(cs_request(s, 1)?, 3)
+        l.follow(mut s, 3)
+        let cmd = last_command()?
+        answer(.Rejected { id: cmd.id, code: "invalid_command", message: "the source has no such frames or audio track",
+            fields: [], current_revision: 5, retryable: false, reason: .None })?
+        s.step(target()?, 4)
+        l.follow(mut s, 4)
+        assert l.desk(s).outcome is .Some(.Refused { reason, .. }) && reason.contains("no such frames")
+        assert l.desk(s).mark.is_some()
+        l.ask(cs_request(s, 2)?, 5)
+        l.follow(mut s, 5)
+        assert last_command()?.expected_revision == .Some(5)
+        s.step(target()?, 6_000)
+        l.follow(mut s, 6_000)
+        assert l.desk(s).answered == 2 && l.desk(s).outcome == .Some(.Unconfirmed) && l.desk(s).mark.is_none()
+        l.follow(mut s, 6_001)
+        assert freemix.client.ClientTransport.outbound_len() == 0
+    }
+}

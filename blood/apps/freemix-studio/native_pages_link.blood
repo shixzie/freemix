@@ -21,6 +21,7 @@ priv fn link_show(mut s: freemix.studio_admin.OutputSession, want: NativeWant) {
     s.open_title(want.title)
     s.show_titles(want.titles)
     s.show_mixer(want.mixer)
+    s.show_patch(want.patch)
     if want.list != 0 { s.open_cue(want.list) }
     s.show_cues(want.cues)
 }
@@ -62,7 +63,21 @@ priv fn link_run(mut l: NativeLink, mut s: freemix.studio_admin.OutputSession, n
     ran
 }
 
-priv fn link_problem(s: freemix.studio_admin.OutputSession, page: WindowPage) -> str {
+// An editor who may not mix still patches channels on the Mixer page.
+priv fn link_mixer_problem(s: freemix.studio_admin.OutputSession, patch: u64) -> Option<str> {
+    if patch != 0 && s.patch_refusal().is_none() {
+        // The page itself says why a map is missing.
+        let problem = s.editors.patch.problem()
+        return .Some(if problem.is_empty() { "" } else { "Trying again: ${problem} / Reintentando." })
+    }
+    if s.patch_refusal().is_none() && s.editor_refusal(.Mixer) is .Some(why) {
+        return .Some("Only Channel patch works here: ${why}. / Aquí solo funciona el mapa de canales.")
+    }
+    .None
+}
+
+priv fn link_problem(s: freemix.studio_admin.OutputSession, page: WindowPage, patch: u64 = 0) -> str {
+    if page == .Mixer && link_mixer_problem(s, patch) is .Some(text) { return text }
     let desk: freemix.studio_admin.EditorDesk = match page { .Designer => .Scenes, .Titles => .Titles, .Mixer => .Mixer, .Cues => .Cue, _ => return "" }
     if s.editor_refusal(desk) is .Some(why) { return "This page cannot be read: ${why}. / No se puede leer esta página." }
     let problem = match desk {
@@ -81,9 +96,14 @@ priv fn link_cue(server: freemix.protocol.ServerIdentity, revision: u64, frame: 
 /// What the pages show, consistent with a view taken at the same time.
 priv fn link_feed(l: NativeLink, s: freemix.studio_admin.OutputSession) -> NativeFeed {
     let feed = NativeFeed { epoch: l.epoch, answers: l.answers.clone(), edit_denied: s.editor_refusal(.Scenes),
-        audio_denied: s.editor_refusal(.Mixer), problem: link_problem(s, l.want.page) }
+        audio_denied: s.editor_refusal(.Mixer), patch_denied: s.patch_refusal(), problem: link_problem(s, l.want.page, l.want.patch) }
     link_preview(l, mut feed, s)
     let .Some(server) = s.server_identity() else { return feed }
+    feed.project = server.project_id.clone()
+    if l.want.patch != 0 {
+        feed.patch = s.editors.patch.view()
+        feed.patch_problem = s.editors.patch.problem()
+    }
     if l.want.scenes {
         feed.scenes = s.editors.scenes.scenes()
         feed.scene_total = s.editors.scenes.total()

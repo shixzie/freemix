@@ -1,0 +1,153 @@
+namespace freemix.studio_admin
+
+// Saved playback settings of one movie input. The daemon does not report them,
+// so a request names only the fields the operator entered, and it is refused
+// if the project was edited since the draft began.
+
+priv const CLIP_WAIT_MS: u64 = 1_000
+priv const CLIP_LABEL: str = "Clip settings"
+
+/// What a draft was started from. Every project edit, undo and redo moves it.
+/// Takes and other live operation do not.
+@derive(Eq, Show)
+pub struct ClipMark {
+    pub server: freemix.protocol.ServerIdentity
+    pub catalogue: u64
+    pub history: freemix.protocol.EditHistoryStatus
+}
+
+/// `token` is not 0 and is new for each request. The answer repeats it.
+@derive(Eq, Show)
+pub struct ClipRequest {
+    pub token: u64
+    pub input: u64
+    pub patch: freemix.protocol.MediaSettingsPatch
+    pub mark: ClipMark
+}
+
+/// What the clip panel needs of the session. It has no saved settings,
+/// because the protocol has no way to read them.
+@derive(Eq, Show)
+pub struct ClipDesk {
+    /// None while offline or while the show refreshes after an edit.
+    pub mark: Option<ClipMark> = .None
+    pub refusal: Option<str> = .None
+    pub answered: u64 = 0
+    pub outcome: Option<EditorOutcome> = .None
+}
+
+/// Belongs to the thread that steps the session. Call `follow` after each step.
+pub struct ClipLink {
+    priv waiting: Option<ClipRequest> = .None
+    priv since: u64 = 0
+    priv token: u64 = 0
+    priv sent_id: str = ""
+    priv sent_revision: u64 = 0
+    priv answered: u64 = 0
+    priv outcome: Option<EditorOutcome> = .None
+}
+
+pub fn new_clip_link() -> ClipLink { ClipLink {} }
+
+priv fn clip_mark(s: OutputSession) -> Option<ClipMark> {
+    if s.phase != .Live || s.resync || !s.model.has_view || s.model.revision < s.accepted { return .None }
+    let .Some(server) = s.server.clone() else { return .None }
+    .Some(ClipMark { server, catalogue: s.catalogue_revision, history: s.model.edit_history })
+}
+
+priv fn clip_refusal(s: OutputSession) -> Option<str> {
+    if editor_gate(s, .EditProject) is .Some(why) { return .Some(why) }
+    if s.model.edit_locks_project { .Some(freemix.ui.PROJECT_LOCKED_REASON.clone()) } else { .None }
+}
+
+priv fn answer_clip(mut l: ClipLink, outcome: EditorOutcome) {
+    l.answered = l.token
+    l.outcome = .Some(outcome.clone())
+    l.waiting = .None
+    l.sent_id = ""
+}
+
+/// Takes one request. `follow` sends it as soon as the session is free.
+pub fn ClipLink.ask(mut l: ClipLink, request: ClipRequest, now_ms: u64) {
+    // The panel waits for each answer, so a second request is a mistake.
+    if l.waiting.is_some() || !l.sent_id.is_empty() { return }
+    l.token = request.token
+    l.waiting = .Some(request.clone())
+    l.since = now_ms
+}
+
+pub fn ClipLink.follow(mut l: ClipLink, mut s: OutputSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if !l.sent_id.is_empty() {
+        if s.sent is .Some(sent) && sent.id == l.sent_id { return }
+        // The daemon accepts it only at the revision it was sent with.
+        let revision = l.sent_revision + 1
+        let outcome: EditorOutcome = if s.accepted == revision { .Accepted { revision } }
+            else if s.phase == .Idle { .Unconfirmed }
+            else { .Refused { issue: "", reason: s.note.clone() } }
+        answer_clip(mut l, outcome)
+        return
+    }
+    let .Some(request) = l.waiting.clone() else { return }
+    if s.phase == .Live && (s.sent.is_some() || s.queued.is_some() || !s.settled()) {
+        // A T-bar position or a refresh takes a moment.
+        if now_ms.saturating_sub(l.since) < CLIP_WAIT_MS { return }
+        refuse_clip(mut l, mut s, "the show is busy; try again")
+        return
+    }
+    if s.phase != .Live {
+        refuse_clip(mut l, mut s, "the show is not connected")
+        return
+    }
+    if clip_mark(s) != .Some(request.mark.clone()) {
+        s.refused_changes = s.refused_changes.saturating_add(1)
+        say(mut s, .Warn, "${CLIP_LABEL}: not sent, the project was edited. Check the draft and try again.")
+        answer_clip(mut l, .Stale)
+        return
+    }
+    match send_clip(mut s, request, now_ms) {
+        .Ok((id, revision)) => {
+            l.waiting = .None
+            l.sent_id = id.clone()
+            l.sent_revision = revision
+        }
+        .Err(why) => refuse_clip(mut l, mut s, why),
+    }
+}
+
+priv fn refuse_clip(mut l: ClipLink, mut s: OutputSession, why: str) {
+    s.refused_changes = s.refused_changes.saturating_add(1)
+    let reason = "${CLIP_LABEL}: not sent, ${why}"
+    say(mut s, .Warn, reason)
+    answer_clip(mut l, .Refused { issue: "", reason })
+}
+
+pub fn ClipLink.desk(l: ClipLink, s: OutputSession) -> ClipDesk {
+    ClipDesk { mark: clip_mark(s), refusal: clip_refusal(s), answered: l.answered, outcome: l.outcome.clone() }
+}
+
+// The session is live and settled, and no command awaits its answer.
+priv fn send_clip(mut s: OutputSession, request: ClipRequest, now_ms: u64) -> Result<(str, u64), str>
+    needs { freemix.client.ClientTransport } {
+    if clip_refusal(s) is .Some(why) { return .Err(why) }
+    let movie = s.model.inputs.any { row => row.input.value == request.input && row.movie }
+    if !movie { return .Err("choose a movie input of this show") }
+    if s.model.edit_locks_inputs.any({ id => id.value == request.input }) { return .Err("this input is locked against edits") }
+    if (try request.patch.validate()).is_err() { return .Err("the clip settings are invalid") }
+    let payload = freemix.protocol.CommandPayload.ConfigureMedia {
+        input: freemix.protocol.WireInputId { value: request.input }, patch: request.patch,
+    }
+    let .Some(step) = editor_step(s, payload) else { return .Err("too many commands are waiting") }
+    let command = step.commands[0].clone()
+    let revision = s.model.revision
+    let id = "${s.nonce}-${command.id}"
+    command.id = id.clone()
+    command.idempotency_key = id.clone()
+    command.expected_revision = .Some(revision)
+    let line = freemix.protocol.encode_client_line(.Command(command)) catch { _ => return .Err("the command is invalid") }
+    s.model = step.model.clone()
+    s.sent = .Some(Sent { id: id.clone(), label: CLIP_LABEL.clone(), at: now_ms, plain: true })
+    say(mut s, .Quiet, "${CLIP_LABEL}: sending")
+    // The next `follow` reports a lost connection as unconfirmed.
+    if !deliver(mut s, line) { offline(mut s, "the control connection was lost", now_ms) }
+    .Ok((id, revision))
+}

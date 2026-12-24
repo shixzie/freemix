@@ -1,0 +1,185 @@
+namespace freemix_studio_main
+
+// Clip settings of a movie input, without AppKit. The daemon does not report
+// the saved values. Every field therefore starts empty or at "No change", and
+// only what the operator enters is sent. Zero is a value, not an empty field.
+
+priv const IN_CLIP_SAVE: i64 = 218
+priv const IN_CLIP_KEEP: i64 = 219
+
+@derive(Copy, Eq, Show)
+priv enum ClipOut { Keep, End, At }
+
+@derive(Copy, Eq, Show)
+priv enum ClipTrack { Keep, Default, At }
+
+/// The controls as they stand. A frame or stream typed beside another choice
+/// is read as empty.
+@derive(Eq, Show)
+priv struct ClipDraft {
+    trim_in: str = ""
+    out: ClipOut = ClipOut.Keep
+    out_frame: str = ""
+    start: str = ""
+    end: Option<freemix.protocol.WireMediaEndAction> = .None
+    lead: str = ""
+    speed: str = ""
+    sound: Option<freemix.protocol.WireMediaAudioPolicy> = .None
+    track: ClipTrack = ClipTrack.Keep
+    stream: str = ""
+}
+
+priv fn clip_say(en: str, es: str) -> freemix.ui.GuideText { freemix.ui.guide_text(en, es) }
+
+/// Digits only.
+priv fn clip_number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 10 { return .None }
+    for c in std.bytes.of_str(text).view_of() { if c < '0' || c > '9' { return .None } }
+    .Some(std.num.parse_u64(text) ?? 0)
+}
+
+/// A percentage with up to two decimals, as hundredths of a percent.
+priv fn clip_speed(text: str) -> Option<u32> {
+    let plain = text.replace("%", "").replace(",", ".").trim().clone()
+    let parts = plain.split(".")
+    if parts.len() > 2 { return .None }
+    let .Some(whole) = clip_number(parts[0]) else { return .None }
+    let part = 0u64
+    if parts.len() == 2 {
+        if parts[1].len() > 2 { return .None }
+        let .Some(digits) = clip_number(parts[1]) else { return .None }
+        part = if parts[1].len() == 1 { digits * 10 } else { digits }
+    }
+    if whole > 400 { return .None }
+    let speed = whole * 100 + part
+    if speed < 2_500 || speed > 40_000 { return .None }
+    .Some(speed.to_u32())
+}
+
+priv fn clip_frame(text: str, en: str, es: str) -> Result<Option<u64>, freemix.ui.GuideText> {
+    if text.is_empty() { return .Ok(.None) }
+    if clip_number(text) is .Some(frame) && frame <= freemix.protocol.MAX_MEDIA_FRAME { return .Ok(.Some(frame)) }
+    .Err(clip_say("${en}: enter a whole frame number from 0.", "${es}: escribe un número de fotograma entero desde 0."))
+}
+
+/// Only the entered fields. An empty patch means there is nothing to save.
+priv fn clip_patch(d: ClipDraft) -> Result<freemix.protocol.MediaSettingsPatch, freemix.ui.GuideText> {
+    let patch = freemix.protocol.MediaSettingsPatch { end_action: d.end, audio_policy: d.sound }
+    patch.trim_in = clip_frame(d.trim_in, "Trim in", "Entrada")?
+    match d.out {
+        .Keep => (),
+        .End => { patch.clear_trim_out = true }
+        .At => {
+            patch.trim_out = clip_frame(d.out_frame, "Trim out", "Salida")?
+            if patch.trim_out.is_none() { return .Err(clip_say("Enter the trim out frame.", "Escribe el fotograma de salida.")) }
+        }
+    }
+    patch.start_frame = clip_frame(d.start, "First cue", "Primer cue")?
+    if patch.trim_out is .Some(end) {
+        if patch.trim_in is .Some(first) && first >= end {
+            return .Err(clip_say("Trim out must come after trim in.", "La salida debe ir después de la entrada."))
+        }
+        if end == 0 || (patch.start_frame is .Some(cue) && cue >= end) {
+            return .Err(clip_say("Trim out must come after the first cue.", "La salida debe ir después del primer cue."))
+        }
+    }
+    if !d.lead.is_empty() {
+        let lead = clip_number(d.lead) ?? std.u64.MAX
+        if lead > 3_600 { return .Err(clip_say("The end trigger comes 0 to 3600 frames early.", "El aviso de fin se adelanta de 0 a 3600 fotogramas.")) }
+        patch.end_trigger_lead_frames = .Some(lead.to_u32())
+    }
+    if !d.speed.is_empty() {
+        patch.speed_basis_points = clip_speed(d.speed)
+        if patch.speed_basis_points.is_none() {
+            return .Err(clip_say("Speed is 25 to 400 percent, with up to two decimals.", "La velocidad va de 25 a 400 %, con hasta dos decimales."))
+        }
+    }
+    match d.track {
+        .Keep => (),
+        .Default => { patch.default_audio = true }
+        .At => {
+            let index = clip_number(d.stream) ?? std.u64.MAX
+            if index > std.u32.MAX.to_u64() {
+                return .Err(clip_say("Enter the stream index of the audio track.", "Escribe el índice de la pista de audio."))
+            }
+            patch.audio_stream = .Some(index.to_u32())
+        }
+    }
+    .Ok(patch)
+}
+
+priv fn clip_percent(speed: u32) -> str {
+    let part = speed % 100
+    if part == 0 { "${speed / 100}%" } else { "${speed / 100}.${part / 10}${part % 10}%" }
+}
+
+/// What a save changes, in words. Everything else keeps its unseen value.
+priv fn clip_summary(p: freemix.protocol.MediaSettingsPatch) -> freemix.ui.GuideText {
+    let en: Vec<str> = []
+    let es: Vec<str> = []
+    if p.trim_in is .Some(n) { en.push("trim in ${n}"); es.push("entrada ${n}") }
+    if p.trim_out is .Some(n) { en.push("trim out ${n}"); es.push("salida ${n}") }
+    if p.clear_trim_out { en.push("play to the end of the file"); es.push("hasta el final del archivo") }
+    if p.start_frame is .Some(n) { en.push("first cue ${n}"); es.push("primer cue ${n}") }
+    if p.end_action is .Some(action) {
+        en.push(match action { .Stop => "stop at the end", .Hold => "hold the last frame", .Loop => "loop" })
+        es.push(match action { .Stop => "parar al final", .Hold => "mantener el último fotograma", .Loop => "repetir" })
+    }
+    if p.end_trigger_lead_frames is .Some(n) { en.push("end trigger ${n} early"); es.push("aviso de fin ${n} antes") }
+    if p.speed_basis_points is .Some(n) { en.push("speed ${clip_percent(n)}"); es.push("velocidad ${clip_percent(n)}") }
+    if p.audio_policy is .Some(policy) {
+        en.push(if policy == .Mute { "mute at other speeds" } else { "sound at other speeds" })
+        es.push(if policy == .Mute { "silencio a otra velocidad" } else { "sonido a otra velocidad" })
+    }
+    if p.audio_stream is .Some(n) { en.push("audio stream ${n}"); es.push("pista de audio ${n}") }
+    if p.default_audio { en.push("the file's own audio track"); es.push("pista de audio del archivo") }
+    clip_say(std.text.join(en, ", "), std.text.join(es, ", "))
+}
+
+/// Why the fields are off, or None. `desk` is None until the window passes
+/// this panel the session's answers.
+priv fn clip_block(view: freemix.studio_admin.OutputView, input: u64, desk: Option<freemix.studio_admin.ClipDesk>) -> Option<freemix.ui.GuideText> {
+    let .Some(d) = desk else { return .Some(clip_say("Clip settings are not available in this window.", "Los ajustes de clip no están disponibles en esta ventana.")) }
+    if !view.online { return .Some(clip_say("Waiting for the daemon.", "Esperando al servidor.")) }
+    if view.edit_refusal is .Some(why) { return .Some(guide_say("Read-only: ${why}")) }
+    if d.refusal is .Some(why) { return .Some(guide_say("Read-only: ${why}")) }
+    let .Some(row) = catalogue_row(view, input) else { return .Some(clip_say("Choose an input.", "Elige una entrada.")) }
+    if !row.movie { return .Some(clip_say("Choose a movie or audio file. Other inputs have no clip settings.", "Elige un archivo de video o audio. Las demás entradas no tienen ajustes de clip.")) }
+    if view.locked_inputs.contains(input) { return .Some(clip_say("This input is locked.", "Esta entrada está bloqueada.")) }
+    .None
+}
+
+/// Whether the project was edited after the draft began. The edit may have
+/// changed these very settings, and nothing here can show that.
+priv fn clip_stale(desk: Option<freemix.studio_admin.ClipDesk>, mark: Option<freemix.studio_admin.ClipMark>) -> bool {
+    desk is .Some(d) && d.mark.is_some() && d.mark != mark
+}
+
+priv fn clip_plan(view: freemix.studio_admin.OutputView, input: u64, desk: Option<freemix.studio_admin.ClipDesk>,
+    mark: Option<freemix.studio_admin.ClipMark>, draft: ClipDraft) -> Result<freemix.protocol.MediaSettingsPatch, freemix.ui.GuideText> {
+    if clip_block(view, input, desk) is .Some(why) { return .Err(why) }
+    if draft == (ClipDraft {}) {
+        return .Err(clip_say("The present settings cannot be shown. Enter only what you want to change.",
+            "Los ajustes actuales no se pueden mostrar. Escribe solo lo que quieras cambiar."))
+    }
+    let patch = clip_patch(draft)?
+    if clip_stale(desk, mark) {
+        return .Err(clip_say("The project was edited since you began. Keep draft to use it anyway, or Reload to drop it.",
+            "El proyecto cambió desde que empezaste. Conserva el borrador para usarlo, o recarga para descartarlo."))
+    }
+    if view.busy { return .Err(clip_say("Waiting for the last command.", "Esperando el último comando.")) }
+    if desk is .Some(d) && d.mark.is_none() { return .Err(clip_say("The show is refreshing.", "El proyecto se está actualizando.")) }
+    if (try patch.validate()).is_err() { return .Err(clip_say("Check the clip settings.", "Revisa los ajustes de clip.")) }
+    .Ok(patch)
+}
+
+priv fn clip_answer(outcome: freemix.studio_admin.EditorOutcome, patch: freemix.protocol.MediaSettingsPatch) -> freemix.ui.GuideText {
+    let what = clip_summary(patch)
+    match outcome {
+        .Accepted { revision } => clip_say("Saved at revision ${revision}: ${what.en}.", "Guardado en la revisión ${revision}: ${what.es}."),
+        .Stale => clip_say("Not saved: the project was edited first. Your draft is kept.", "No guardado: el proyecto cambió antes. Se conserva tu borrador."),
+        .Refused { reason, .. } => clip_say("Not saved, draft kept. ${reason}", "No guardado; se conserva tu borrador. ${reason}"),
+        .Unconfirmed => clip_say("UNCONFIRMED: the connection was lost. It may have been saved. Your draft is kept.",
+            "SIN CONFIRMAR: se perdió la conexión. Puede haberse guardado. Se conserva tu borrador."),
+    }
+}

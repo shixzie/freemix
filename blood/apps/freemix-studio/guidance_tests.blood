@@ -40,8 +40,8 @@ test "operator guidance: every action and field has one complete entry in both l
 test "operator guidance: every list of page fields names real entries" {
     let fields = guide_fields()
     let lists: Vec<Vec<str>> = [GUIDE_WINDOW_FIELDS.to_vec(), GUIDE_LAN_FIELDS.to_vec(), GUIDE_ROUTE_FIELDS.to_vec(), GUIDE_SCREEN_FIELDS.to_vec(),
-        GUIDE_MIX_FIELDS.to_vec(), GUIDE_STINGER_FIELDS.to_vec(), GUIDE_PLAYLIST_FIELDS.to_vec(), GUIDE_INPUT_FIELDS.to_vec(), GUIDE_IMAGE_FIELDS.to_vec(),
-        GUIDE_KEYMAP_FIELDS.to_vec(), GUIDE_KEYFRAME_FIELDS.to_vec(), GUIDE_GUEST_FIELDS.to_vec(), GUIDE_PRODUCER_FIELDS.to_vec(), GUIDE_SET_MENUS.to_vec(), GUIDE_PLUGIN_FIELDS.to_vec()]
+        GUIDE_MIX_FIELDS.to_vec(), GUIDE_STINGER_FIELDS.to_vec(), GUIDE_PLAYLIST_FIELDS.to_vec(), GUIDE_INPUT_FIELDS.to_vec(), GUIDE_IMAGE_FIELDS.to_vec(), GUIDE_CLIP_FIELDS.to_vec(),
+        GUIDE_KEYMAP_FIELDS.to_vec(), GUIDE_KEYFRAME_FIELDS.to_vec(), GUIDE_GUEST_FIELDS.to_vec(), GUIDE_PRODUCER_FIELDS.to_vec(), GUIDE_SET_MENUS.to_vec(), GUIDE_PLUGIN_FIELDS.to_vec(), CHANNEL_PATCH_FIELDS.to_vec()]
     let used: Vec<str> = ["mix.target", "layer.scene", "layer.section", "matte.x", "matte.y", "matte.feather", "title.filter", "title.channel", "title.field",
         "audio.bank", "audio.section", "cue.list", "cue.input", "cue.wait"]
     for list in lists { for id in list { used.push(id.clone()) } }
@@ -173,7 +173,7 @@ test "operator guidance: every page explains each of its commands in both langua
         keys.edit_refusal = v.edit_refusal.clone()
         for e in actions {
             let why = if e.first >= TK_TITLES_BACK && e.first < TK_MORE + TK_FIELDS.to_i64() && !guide_tag(e.first) { guide_title_reason(open.0, data, e.first) }
-                else if e.id.starts_with("audio.") { guide_mixer_reason(open.1, mixer, e.first) }
+                else if e.id.starts_with("audio.") || e.id.starts_with("patch.") { guide_mixer_reason(open.1, mixer, e.first) }
                 else if e.id.starts_with("layer.") || e.id.starts_with("matte.") || e.id.starts_with("canvas.") { guide_designer_reason(open.2, scene, e.first) }
                 else if e.id.starts_with("keys.") { guide_keymap_reason(keys, t_loaded(t_source()), keymap_menu(), e.first) }
                 else { continue }
@@ -290,12 +290,12 @@ test "operator guidance: every button with words has a Spanish title" {
     }
     // Painted by their page, drawn as signs, sliders, or only in a menu. The
     // Guests page writes all its titles: see `media_guest_title`. So do the
-    // Virtual Set and Plugins pages, in both languages.
+    // Virtual Set and Plugins pages, the clip panel and the channel patch.
     let other = ["quit", "minimize", "record", "stream", "bar", "bar.less", "bar.more", "bar.less.far", "bar.more.far", "bar.zero", "bar.full", "input.row", "keys.leave",
         "keys.row", "canvas.out", "canvas.in", "canvas.keys", "layer.row", "matte.add", "matte.drop", "title.row", "title.take", "title.preview", "field.less", "field.more",
         "audio.mute.chosen", "audio.solo.chosen", "audio.louder", "audio.softer", "audio.row", "audio.fader", "cue.row", "anim.wider", "anim.closer", "anim.previous", "anim.next",
-        "anim.back", "anim.ahead", "quad.angle", "devices.row", "guide.language", "guide.here", "guide.next", "guide.back"].to_vec()
-    for e in actions { gt_check("${e.id}", guide_button_title(rows, e.first, .Es).is_empty() == (other.contains(e.id) || (["guest.", "virtual.", "plugin."].any { page => e.id.starts_with(page) }))) }
+        "anim.back", "anim.ahead", "quad.angle", "devices.row", "guide.language", "guide.here", "guide.next", "guide.back", "clip.save", "clip.keep"].to_vec()
+    for e in actions { gt_check("${e.id}", guide_button_title(rows, e.first, .Es).is_empty() == (other.contains(e.id) || (["guest.", "virtual.", "plugin.", "patch."].any { page => e.id.starts_with(page) }))) }
 }
 
 test "operator guidance: labels translate numbers and leave names alone" {

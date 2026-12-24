@@ -51,6 +51,15 @@ priv struct MixerDeskData {
     /// Why this session may not mix. `None` only with the audio permission.
     /// Renaming an aux follows `view.edit_refusal` instead, padlock included.
     audio_refusal: Option<str> = .Some("the audio permission is not known yet")
+    /// The channel map of the input that `channel_patch_want` names.
+    patch: Option<freemix.studio_admin.PatchView> = .None
+    /// Reading it failed, for this reason, and is being tried again.
+    patch_problem: str = ""
+    /// Why this session may not read channel maps. Editing one follows
+    /// `view.edit_refusal` and the padlock of its input.
+    patch_refusal: Option<str> = .Some("this window does not provide them")
+    /// The show's identity, for a session that cannot read the desk.
+    project: str = ""
 }
 
 /// A command to send. It is answered once through `mixer_desk_answer`, unless
@@ -85,7 +94,7 @@ priv struct MixerHold { live: MixerLive, landed: Option<u64> = .None }
 
 priv struct MixerDraft { target: MixerTarget, section: MixerSection, base: Vec<str>, mine: Vec<str>, conflict: bool = false }
 
-priv struct MixerFlight { token: u64, live: Option<MixerLive> = .None, step: Option<MixerStep> = .None }
+priv struct MixerFlight { token: u64, live: Option<MixerLive> = .None, step: Option<MixerStep> = .None, patch: bool = false }
 
 // A press takes hold without moving the fader, wherever it lands.
 @derive(Copy)
@@ -120,6 +129,8 @@ priv struct MixerDeskState {
     fresh: bool = false
     note: str = ""
     warn: bool = false
+    // The channel patch editor: see `channel_patch`.
+    patch: PatchDesk = PatchDesk {}
 }
 
 priv fn mixer_desk_say(mut s: MixerDeskState, text: str, warn: bool = true) {
@@ -244,6 +255,7 @@ priv fn mixer_desk_disconnect(mut s: MixerDeskState) {
     if s.flight.is_some() || !s.live.is_empty() || !s.steps.is_empty() {
         mixer_desk_say(mut s, "Connection lost. Check the last change. / Conexión perdida. Comprueba el último cambio.")
     }
+    channel_patch_disconnect(mut s)
     s.online = false
     s.loaded = false
     s.live = []
@@ -302,6 +314,7 @@ priv fn mixer_desk_sync(mut s: MixerDeskState, data: MixerDeskData, now_ms: u64)
     if s.confirm is .Some(c) && now_ms >= c.1 { s.confirm = .None }
     if data.meters is .Some(m) && !(s.heard is .Some(last) && last.0 == m.sequence) { s.heard = .Some((m.sequence, now_ms)) }
     s.fresh = data.meters.is_some() && s.heard is .Some(last) && now_ms.saturating_sub(last.1) < MIXER_SILENT_MS
+    channel_patch_sync(mut s, data, now_ms)
 }
 
 // ---- Drafts --------------------------------------------------------------
@@ -407,6 +420,10 @@ priv fn mixer_desk_solo(mut s: MixerDeskState, data: MixerDeskData, target: Mixe
 /// tag. Rows act on what the operator saw, never on what took its place.
 priv fn mixer_desk_press(mut s: MixerDeskState, data: MixerDeskData, tag: i64, value: i64, seen: MixerSeen, now_ms: u64) {
     if tag != MD_SOLO_CHOSEN && (tag < MD_SOLO || tag >= MD_SOLO + 10) { s.confirm = .None }
+    if tag >= CP_FIRST && tag <= CP_LAST {
+        channel_patch_press(mut s, data, tag, seen.chosen, now_ms)
+        return
+    }
     mixer_desk_say(mut s, "")
     if tag == MD_BACK { s.page = s.page.saturating_sub(1); return }
     if tag == MD_NEXT { s.page = std.num.min(s.page + 1, mixer_desk_last_page(s)); return }
@@ -476,6 +493,12 @@ priv fn mixer_desk_token(mut s: MixerDeskState) -> u64 {
 /// The next command, if one is due. Send it: it is out from this moment until
 /// it is answered.
 priv fn mixer_desk_next(mut s: MixerDeskState, data: MixerDeskData) -> Option<MixerSubmit> {
+    if mixer_desk_due(mut s, data) is .Some(op) { return .Some(op) }
+    // Needs no desk: a role that edits but does not mix has none.
+    channel_patch_next(mut s, data)
+}
+
+priv fn mixer_desk_due(mut s: MixerDeskState, data: MixerDeskData) -> Option<MixerSubmit> {
     if !data.view.online { return .None }
     if s.live.is_empty() && s.steps.is_empty() { return .None }
     // A permission or padlock that changed since the press drops what waits.
@@ -531,6 +554,10 @@ priv fn mixer_desk_answer(mut s: MixerDeskState, answer: MixerDeskAnswer) -> boo
     let ours = if s.flight is .Some(f) { f.token == token } else { false }
     if !ours { return false }
     let .Some(flight) = s.flight.take() else { return false }
+    if flight.patch {
+        channel_patch_answer(mut s, answer)
+        return true
+    }
     if flight.live is .Some(live) {
         let newer = s.live.any { v => v.target == live.target && v.control == live.control }
         if answer is .Accepted { revision, .. } {
@@ -637,6 +664,9 @@ priv fn mixer_desk_solo_text(s: MixerDeskState, data: MixerDeskData) -> (str, bo
 
 priv fn mixer_desk_unsaved(s: MixerDeskState, target: MixerTarget) -> bool { s.drafts.any { d => d.target == target } }
 
+/// Settings and patches that closing the window would lose.
+priv fn mixer_desk_pending(s: MixerDeskState) -> u64 { s.drafts.len() + channel_patch_unsaved(s) }
+
 priv fn mixer_desk_detail(s: MixerDeskState) -> str {
     let .Some(f) = mixer_desk_fader(s, s.chosen) else { return "No channel chosen" }
     let out = "${f.0}   ·   ${gain_text(mixer_desk_shown(s, s.chosen, .Gain))}"
@@ -645,6 +675,7 @@ priv fn mixer_desk_detail(s: MixerDeskState) -> str {
         if !row.master_send { out.push("   ·   not sent to Master") }
         if row.dsp.bypass { out.push("   ·   processing bypassed") }
         if row.group is .Some(g) { out.push("   ·   group ${g} also applies") }
+        if row.patch.is_some() { out.push("   ·   patch ${freemix.protocol.channel_patch_label(row.patch)}") }
     }
     if mixer_desk_unsaved(s, s.chosen) { out.push("   ·   unsaved settings") }
     out

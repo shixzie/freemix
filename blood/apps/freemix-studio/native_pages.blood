@@ -139,6 +139,13 @@ priv struct NativeFeed {
     // Without the edit or audio permission, whatever the padlock says.
     edit_denied: Option<str> = .None
     audio_denied: Option<str> = .None
+    // The channel map of the input that `NativeWant.patch` names, why it
+    // cannot be read right now, and why this session may not read any.
+    patch: Option<freemix.studio_admin.PatchView> = .None
+    patch_problem: str = ""
+    patch_denied: Option<str> = .None
+    // The show's identity, or "" while it is not known.
+    project: str = ""
     // Why the page on screen cannot be read, or what it leaves out.
     problem: str = ""
     answers: Vec<NativeReceipt> = []
@@ -154,6 +161,8 @@ priv struct NativeWant {
     titles: bool = false
     title: u64 = 0
     mixer: bool = false
+    // The input whose channel map to read, or 0.
+    patch: u64 = 0
     cues: bool = false
     list: u64 = 0
 }
@@ -212,7 +221,8 @@ priv fn native_title_data(view: freemix.studio_admin.OutputView, feed: NativeFee
 
 // The session does not tell how a solo is heard, so the page warns before each.
 priv fn native_mixer_data(view: freemix.studio_admin.OutputView, feed: NativeFeed) -> MixerDeskData {
-    MixerDeskData { view: view.clone(), desk: feed.mixer.clone(), failing: feed.mixer_failing, meters: feed.meters.clone(), audio_refusal: feed.audio_denied.clone() }
+    MixerDeskData { view: view.clone(), desk: feed.mixer.clone(), failing: feed.mixer_failing, meters: feed.meters.clone(), audio_refusal: feed.audio_denied.clone(),
+        patch: feed.patch.clone(), patch_problem: feed.patch_problem.clone(), patch_refusal: feed.patch_denied.clone(), project: feed.project.clone() }
 }
 
 /// `chosen` is the input open on the Inputs page, or 0.
@@ -356,8 +366,15 @@ priv fn native_preview_text(n: NativeState) -> (str, bool) {
     if !n.unwished.is_empty() { return (n.unwished.clone(), false) }
     if n.wish.is_none() { return ("Loading the title. / Cargando.", false) }
     if native_shown(n).is_some() && n.feed.pictured == n.wish {
-        let missing = if n.picture is .Some(held) && held.picture is .Some(p) { !p.warnings.is_empty() } else { false }
-        return (if missing { "Draft. A font or picture is missing. / Falta algo." } else { "Draft, not on air. / Borrador." }, true)
+        if n.picture is .Some(held) && held.picture is .Some(p) {
+            let missing = !p.warnings.is_empty() || p.warnings_truncated
+            if !p.text_warnings.is_empty() || p.text_warnings_truncated {
+                if missing { return ("Draft: check text and assets. / Revisa texto y recursos.", true) }
+                return ("Draft: check text shaping. / Revisa la forma del texto.", true)
+            }
+            if missing { return ("Draft: missing font or image. / Falta fuente o imagen.", true) }
+        }
+        return ("Draft, not on air. / Borrador.", true)
     }
     if !n.feed.picture_problem.is_empty() { return (n.feed.picture_problem.clone(), false) }
     (if native_shown(n).is_some() { "OLDER DRAFT. Drawing. / Borrador anterior." } else { "Drawing. / Dibujando." }, false)
@@ -415,12 +432,18 @@ priv fn native_hidden(mut n: NativeState, page: WindowPage, view: freemix.studio
     if page != .Cues { native_cues(mut n, view, now_ms) }
 }
 
+/// The channel map to read. An editor left open on a hidden page needs none,
+/// but a save goes on until it is answered.
+priv fn native_patch(s: MixerDeskState, page: WindowPage) -> u64 {
+    if page == .Mixer || s.patch.send.is_some() { channel_patch_want(s) } else { 0 }
+}
+
 priv fn native_want(n: NativeState, page: WindowPage) -> NativeWant {
     NativeWant {
         page
         scenes: page == .Designer || !designer_settled(n.designer), scene: n.designer.scene
         titles: page == .Titles || n.titles.flight.is_some(), title: n.titles.title
-        mixer: page == .Mixer || native_mixing(n.mixer)
+        mixer: page == .Mixer || native_mixing(n.mixer), patch: native_patch(n.mixer, page)
         cues: page == .Cues || n.cues.flight.is_some(), list: n.cues.list
     }
 }

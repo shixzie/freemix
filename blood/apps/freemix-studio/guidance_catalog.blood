@@ -107,6 +107,8 @@ priv fn guide_input_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "input.copy", IN_DUPLICATE, 1, .Edit, "Duplicate input", "Duplicar entrada", "Adds a copy of the selected input under this ID.", "Añade una copia de la entrada elegida con este ID.")
     guide_add(mut o, "input.replace", IN_REPLACE, 1, .Edit, "Replace source", "Reemplazar fuente", "Press twice to give the selected input this source.", "Pulsa dos veces para dar esta fuente a la entrada elegida.")
     guide_add(mut o, "input.import", IN_IMPORT, 1, .Edit, "Import files", "Importar archivos", "Adds every listed show file in one edit.", "Añade todos los archivos listados en una sola edición.")
+    guide_add(mut o, "clip.save", IN_CLIP_SAVE, 1, .Edit, "Save clip", "Guardar clip", "Applies only the settings you entered. Confirm twice on Program.", "Aplica solo los ajustes que escribiste. Confirma dos veces en Programa.")
+    guide_add(mut o, "clip.keep", IN_CLIP_KEEP, 1, .Open, "Clear or keep clip changes", "Borrar o conservar cambios", "Clears the draft, or keeps it as a new draft after someone edited the show.", "Borra el borrador o lo conserva como uno nuevo tras una edición del proyecto.")
     guide_add(mut o, "input.row", IN_ROW, IN_ROWS.to_i64(), .Open, "Input line {n}", "Línea de entrada {n}", "Selects this input to edit.", "Selecciona esta entrada para editarla.")
 }
 
@@ -215,6 +217,7 @@ priv fn guide_actions() -> Vec<GuideEntry> {
     guide_designer_entries(mut out)
     guide_title_entries(mut out)
     guide_mixer_entries(mut out)
+    channel_patch_entries(mut out)
     guide_cue_entries(mut out)
     guide_keyframe_entries(mut out)
     guide_guest_entries(mut out)

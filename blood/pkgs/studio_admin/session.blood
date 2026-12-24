@@ -104,6 +104,10 @@ pub struct OutputSession {
     queued: Option<OutputAction> = .None
     queued_tag: Option<EditorTag> = .None
     queued_at: u64 = 0
+    // The window can be blocked in a menu while the session disconnects
+    // and recovers. It must still learn about an unanswered command.
+    lost_changes: u64 = 0
+    refused_changes: u64 = 0
     meters: Option<freemix.protocol.AudioMetersMessage> = .None
     meters_at: u64 = 0
     /// Scenes, titles, mixer, cues and their receipts. See editor_session.
@@ -315,11 +319,13 @@ priv fn deliver(mut s: OutputSession, line: str) -> bool needs { freemix.client.
 priv fn offline(mut s: OutputSession, reason: str, now_ms: u64, slow: bool = false) needs { freemix.client.ClientTransport } {
     freemix.client.ClientTransport.close()
     if s.sent is .Some(sent) {
+        s.lost_changes = s.lost_changes.saturating_add(1)
         let text = "${sent.label} UNCONFIRMED: ${reason}. Check the state before repeating it."
         say(mut s, .Bad, text)
         file_receipt(mut s, sent.tag, .Unconfirmed)
     }
     if s.queued.take() is .Some(action) {
+        s.refused_changes = s.refused_changes.saturating_add(1)
         let text = "${label_of(action)}: not sent, ${reason}"
         say(mut s, .Bad, text)
         let tag = s.queued_tag
@@ -418,6 +424,7 @@ pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64
             let tag = s.queued_tag
             if s.queued.take() is .Some(action) {
                 if cue_too_late(action, s.queued_at, now_ms) {
+                    s.refused_changes = s.refused_changes.saturating_add(1)
                     let text = "${label_of(action)}: not sent, it had to wait too long"
                     say(mut s, .Warn, text)
                     file_receipt(mut s, tag, .Refused { issue: "", reason: text })
@@ -685,6 +692,7 @@ priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
                 s.bar.lose()
             }
             // The reducer showed the requested state. Restore the daemon's.
+            s.refused_changes = s.refused_changes.saturating_add(1)
             if !sent.plain { s.resync = true }
             let issue = if fields.is_empty() || fields[0].code.is_empty() { code.clone() } else { fields[0].code.clone() }
             let why = if code == "revision_conflict" { "the show changed; check it and try again" }
@@ -734,6 +742,7 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
 priv fn act_tagged(mut s: OutputSession, action: OutputAction, tag: Option<EditorTag>, now_ms: u64) -> bool
     needs { freemix.client.ClientTransport } {
     if send_action(mut s, action, tag, now_ms) { return true }
+    s.refused_changes = s.refused_changes.saturating_add(1)
     let reason = s.note.clone()
     file_receipt(mut s, tag, .Refused { issue: "", reason })
     false

@@ -114,6 +114,10 @@ priv fn guide_bind_board(mut g: GuideDesk, l: GuideLists, b: Board) needs { Outp
         i.source, i.new_name, i.new_id, i.files])
     guide_bind(mut g, l, page, i.buttons)
     for row in i.lines { guide_bind(mut g, l, page, [row.button]) }
+    let clip = i.clip
+    guide_pair(mut g, l, page, GUIDE_CLIP_FIELDS, [i.views.view, clip.trim_in, clip.out.view, clip.out_frame, clip.start, clip.end.view,
+        clip.lead, clip.speed, clip.sound.view, clip.track.view, clip.stream])
+    guide_bind(mut g, l, page, [clip.save, clip.keep])
     let k = i.images
     guide_pair(mut g, l, page, GUIDE_IMAGE_FIELDS, [k.fit.view, k.rate, k.gaps.view, k.end.view, k.hold, k.transition.view, k.over, k.order.view, k.seed,
         k.repeat.view, k.motion.view])
@@ -175,6 +179,12 @@ priv fn guide_bind_natives(mut g: GuideDesk, l: GuideLists, p: NativePanes) need
         if row.solo is .Some(box) { guide_bind(mut g, l, page, [box]) }
     }
     for row in m.buttons { guide_bind(mut g, l, page, [row.1]) }
+    // The page writes how many patches are unsaved into this one's tooltip.
+    let opener = g.controls.len()
+    guide_bind(mut g, l, page, [m.opener])
+    if opener < g.controls.len() { g.controls[opener].tip = false }
+    for row in m.patch.buttons { guide_bind(mut g, l, page, [row.1]) }
+    for mark in channel_patch_marks(m.patch) { guide_put(mut g, page, mark.0, guide_entry(l.fields, mark.1), mark.2) }
     for i in 0..m.sheets.len() {
         // One sheet for each section of a strip, then the one of an aux.
         let aux = i >= MIXER_SECTIONS.len()
@@ -241,6 +251,17 @@ priv fn guide_board_reason(b: Board, view: freemix.studio_admin.OutputView, page
             guide_playlist_reason(view, c.tag, s, p.hint.text)
         }
         .Inputs => {
+            if c.entry.id.starts_with("clip.") {
+                let panel = b.roster.clip
+                if panel.sent.is_some() { return "Waiting for the last command." }
+                if c.tag == IN_CLIP_KEEP { return GUIDE_SAVED.clone() }
+                if !gate.is_empty() { return gate }
+                if clip_block(view, b.roster.loaded, panel.desk) is .Some(why) { return "${why.en} / ${why.es}" }
+                if c.tag == IN_CLIP_SAVE && clip_plan(view, b.roster.loaded, panel.desk, panel.mark, read_clip(panel)) is .Err(why) {
+                    return "${why.en} / ${why.es}"
+                }
+                return other
+            }
             if c.tag != 0 { return guide_input_reason(view, read_input_form(b.roster), c.tag, b.roster.seen == .Some(view.catalogue_revision)) }
             if gate.is_empty() && view.locked_inputs.contains(b.roster.loaded) { "This input is locked." } else { other }
         }
@@ -258,6 +279,7 @@ priv fn guide_native_reason(b: Board, p: NativePanes, n: NativeState, view: free
         .Mixer => {
             // Whoever may edit can rename an aux without mixing.
             if c.entry.id == "audio.setting" && c.entry.need == .Edit { return mixer_desk_blocked(n.mixer, native_mixer_data(view, n.feed), true) }
+            if c.entry.id.starts_with("patch.") { return channel_patch_reason(n.mixer, native_mixer_data(view, n.feed), c.tag) }
             guide_mixer_reason(n.mixer, native_mixer_data(view, n.feed), c.tag)
         }
         _ => guide_cue_reason(n.cues, view, c.tag),

@@ -1,0 +1,38 @@
+namespace freemix.studio_admin
+
+test "window finish: an unanswered request and a queued edit survive a disconnect as separate counts" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = cs_start(.Graphics)?
+        let link = new_clip_link()
+        link.ask(cs_request(s, 1)?, 3)
+        assert link.pending() && !s.change_progress().pending
+        link.follow(mut s, 3)
+        assert link.pending() && s.change_progress().pending
+        s.queued = .Some(.Undo)
+        offline(mut s, "no answer", 4)
+        assert s.change_progress() == ChangeProgress { refused: 1, lost: 1 }
+        assert link.pending()
+        link.follow(mut s, 5)
+        assert !link.pending() && link.desk(s).outcome == .Some(.Unconfirmed)
+        offline(mut s, "still offline", 6)
+        assert s.change_progress() == ChangeProgress { refused: 1, lost: 1 }
+    }
+}
+
+test "window finish: unsent actions, coalesced positions and T-bar endings all keep the session busy" {
+    let s = OutputSession.new("finish")
+    assert s.change_progress() == ChangeProgress {}
+    s.queued = .Some(.Redo)
+    assert s.change_progress().pending
+    s.queued = .None
+    s.bar.target = .Some(0)
+    assert s.change_progress().pending
+    s.bar.target = .None
+    s.bar.finish = .Some(.Release)
+    assert s.change_progress().pending
+    s.bar.finish = .None
+    s.bar.sent = .Some(.Commit)
+    assert s.change_progress().pending
+    s.bar.accepted()
+    assert !s.change_progress().pending
+}

@@ -147,10 +147,11 @@ priv fn media_names(view: freemix.studio_admin.OutputView) -> Vec<(u64, str)> { 
 /// Show it: it says so. The next try counts for a few seconds, and then asks
 /// about the next page, so nothing is lost that was not on screen.
 priv fn media_keep_open(mut n: NativeState, now: u64) -> Option<WindowPage> {
-    let asked: WindowPage = if media_keep_keys(mut n, now) { .Keyframes } else if virtual_set_keep_open(mut n.virtual, now) { .VirtualSet }
+    let asked: WindowPage = if mixer_desk_keep_open(mut n.mixer, now) { .Mixer } else if media_keep_keys(mut n, now) { .Keyframes } else if virtual_set_keep_open(mut n.virtual, now) { .VirtualSet }
         else if media_keep_plugins(mut n, now) { .Plugins } else if media_keep_devices(mut n, now) { .Devices } else { return .None }
     // Whoever agreed for one page still agrees when the others are done.
     let until = now.saturating_add(CONFIRM_NS)
+    if now < n.mixer.patch.leave_until { n.mixer.patch.leave_until = until }
     if now < n.leave_until { n.leave_until = until }
     if now < n.virtual.leave_until { n.virtual.leave_until = until }
     if now < n.plugins_until { n.plugins_until = until }

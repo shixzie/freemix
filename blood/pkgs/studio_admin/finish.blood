@@ -1,0 +1,20 @@
+namespace freemix.studio_admin
+
+/// A connection can be refreshing while every change is already confirmed.
+/// Conversely, a live and settled session can still have a queued gesture.
+@derive(Copy, Eq, Show)
+pub struct ChangeProgress {
+    pub pending: bool = false
+    pub lost: u64 = 0
+    pub refused: u64 = 0
+}
+
+pub fn OutputSession.change_progress(s: OutputSession) -> ChangeProgress {
+    let bar = s.bar.target.is_some() || s.bar.finish.is_some() || s.bar.sent.is_some()
+    ChangeProgress {
+        pending: s.sent.is_some() || s.queued.is_some() || bar,
+        lost: s.lost_changes, refused: s.refused_changes,
+    }
+}
+
+pub fn ClipLink.pending(l: ClipLink) -> bool { l.waiting.is_some() || !l.sent_id.is_empty() }

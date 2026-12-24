@@ -1,0 +1,223 @@
+namespace freemix_studio_main
+
+// The channel patch as part of the window: feeds, commands and answers in
+// memory, with the daemon of `channel_patch_tests`. No window or socket.
+
+/// What the worker sends for `page`: only what the window asked it to read.
+priv fn npp_feed(h: CptHost, n: NativeState, page: WindowPage) -> NativeFeed {
+    let want = native_want(n, page)
+    let feed = NativeFeed { epoch: n.feed.epoch, audio_denied: h.data.audio_refusal.clone(), patch_denied: h.data.patch_refusal.clone(), project: h.data.project.clone() }
+    // The daemon gives the desk only to those who may mix.
+    if want.mixer && h.data.audio_refusal.is_none() { feed.mixer = h.data.desk.clone() }
+    if want.patch != 0 && h.data.patch_refusal.is_none() {
+        feed.patch = .Some(freemix.studio_admin.PatchView { state: freemix.protocol.ChannelPatchState { input: input_wire(want.patch), map: cpt_map(h, want.patch) },
+            revision: h.data.view.revision, current: true })
+    }
+    feed
+}
+
+/// One pass of the window without its controls.
+priv fn npp_pass(h: CptHost, mut n: NativeState, page: WindowPage, answers: Vec<NativeReceipt> = []) {
+    let feed = npp_feed(h, n, page)
+    feed.answers = answers.clone()
+    native_take(mut n, h.data.view, feed)
+    native_hidden(mut n, page, h.data.view, 20_000_000)
+    if page != .Mixer { return }
+    let data = native_mixer_data(h.data.view, n.feed)
+    mixer_desk_sync(mut n.mixer, data, 20)
+    if mixer_desk_next(mut n.mixer, data) is .Some(op) { n.out.push(native_mixer_op(op)) }
+}
+
+priv fn npp_press(h: CptHost, mut n: NativeState, tag: i64) { mixt_press(mut n.mixer, native_mixer_data(h.data.view, n.feed), tag) }
+
+/// The editor open on input 2 with its left side trimmed, not saved.
+priv fn npp_typed(h: CptHost, mut n: NativeState) {
+    npp_pass(h, mut n, .Mixer)
+    n.mixer.chosen = .Strip(2)
+    npp_press(h, mut n, CP_OPEN)
+    assert native_want(n, .Mixer).patch == 2
+    npp_pass(h, mut n, .Mixer)
+    cpt_type(mut n.mixer, channel_patch_at(false, 0) + 1, "-6")
+    assert channel_patch_unsaved(n.mixer) == 1 && n.out.is_empty()
+}
+
+/// The daemon's answer to the only command that is out.
+priv fn npp_serve(mut h: CptHost, mut n: NativeState) -> Vec<NativeReceipt> {
+    assert n.out.len() == 1
+    let .Some(.Act(.Mixer { operation, revision, token })) = n.out.try_remove(0) else { assert false; return [] }
+    match cpt_serve(mut h, MixerSubmit { token, command: operation, expected_revision: .Some(revision) }) {
+        .Accepted { revision: at, .. } => npt_said(.Mixer, token, .Accepted { revision: at }),
+        .Stale { .. } => npt_said(.Mixer, token, .Stale),
+        .Refused { issue, .. } => npt_said(.Mixer, token, .Refused { issue, reason: "" }),
+    }
+}
+
+test "native pages: a channel patch is saved once, also after its page was left" {
+    let pair = freemix.protocol.ChannelPatchMap.pair(8, 0, 1)?
+    let h = cpt_host()
+    cpt_save(mut h, 2, .Some(pair))
+    let n = npt_state()?
+    npp_typed(h, mut n)
+    // An editor left open on a hidden page reads nothing.
+    assert native_want(n, .Cues).patch == 0 && !native_want(n, .Cues).mixer
+    npp_press(h, mut n, CP_SAVE)
+    assert native_want(n, .Cues).patch == 2 && n.out.is_empty()
+    npp_pass(h, mut n, .Cues)
+    npp_pass(h, mut n, .Cues)
+    assert n.out.len() == 1 && n.out[0] is .Act(.Mixer { revision, .. }) && revision == h.data.view.revision
+    let answers = npp_serve(mut h, mut n)
+    npp_pass(h, mut n, .Cues, answers)
+    assert n.out.is_empty() && n.mixer.patch.note.contains("Saved") && channel_patch_unsaved(n.mixer) == 0
+    assert native_want(n, .Cues).patch == 0 && !native_want(n, .Cues).mixer
+    assert cpt_map(h, 2) is .Some(map) && map.routes[0].gain_millidb == -6_000 && map.routes[1].gain_millidb == 0
+    npp_pass(h, mut n, .Mixer)
+    assert channel_patch_values(n.mixer, 2) == channel_patch_form(cpt_map(h, 2))
+}
+
+test "native pages: a stale patch goes again, a refused or lost one stays a draft" {
+    let pair = freemix.protocol.ChannelPatchMap.pair(8, 0, 1)?
+    let h = cpt_host()
+    cpt_save(mut h, 2, .Some(pair.clone()))
+    let n = npt_state()?
+    npp_typed(h, mut n)
+    npp_press(h, mut n, CP_SAVE)
+    npp_pass(h, mut n, .Mixer)
+    // The show moves on before the command arrives.
+    cpt_save(mut h, 3, .Some(pair))
+    let stale = npp_serve(mut h, mut n)
+    npp_pass(h, mut n, .Mixer, stale)
+    assert n.out.len() == 1 && n.out[0] is .Act(.Mixer { revision, token, .. }) && revision == h.data.view.revision && token == 2
+    n.out.clear()
+    npp_pass(h, mut n, .Mixer, npt_said(.Mixer, 2, .Refused { issue: "input_locked", reason: "private words" }))
+    assert n.out.is_empty() && n.mixer.patch.note.contains("input is locked") && channel_patch_unsaved(n.mixer) == 1
+
+    npp_press(h, mut n, CP_SAVE)
+    npp_pass(h, mut n, .Mixer)
+    assert n.out.len() == 1
+    let feed = npp_feed(h, n, .Mixer)
+    feed.epoch = 1
+    feed.answers = npt_said(.Mixer, 3, .Unconfirmed)
+    native_take(mut n, h.data.view, feed)
+    assert n.out.is_empty() && n.mixer.flight.is_none() && n.mixer.patch.send.is_none() && n.mixer.patch.note.contains("Connection lost")
+    // Nothing is sent again by itself. The operator decides.
+    npp_pass(h, mut n, .Mixer)
+    assert n.out.is_empty() && channel_patch_unsaved(n.mixer) == 1
+    assert channel_patch_enabled(n.mixer, native_mixer_data(h.data.view, n.feed), CP_SAVE)
+}
+
+test "native pages: roles and another show reach the channel patch through the feed" {
+    let h = cpt_host()
+    // An editor who may not mix has no desk.
+    h.data.audio_refusal = .Some("this session lacks the control_audio permission")
+    let n = npt_state()?
+    npp_pass(h, mut n, .Mixer)
+    npp_press(h, mut n, CP_OPEN)
+    npp_pass(h, mut n, .Mixer)
+    assert n.feed.mixer.is_none() && n.mixer.desk.is_none()
+    cpt_preset(mut n.mixer, CptHost { data: native_mixer_data(h.data.view, n.feed) }, .Embedded(2))
+    npp_press(h, mut n, CP_SAVE)
+    npp_pass(h, mut n, .Mixer)
+    assert n.out.len() == 1
+    let answers = npp_serve(mut h, mut n)
+    npp_pass(h, mut n, .Mixer, answers)
+    assert cpt_map(h, 1).is_some() && channel_patch_unsaved(n.mixer) == 0
+    // Another show uses the same IDs, so its inputs must not get this draft.
+    cpt_type(mut n.mixer, 0, "4")
+    assert channel_patch_unsaved(n.mixer) == 1
+    h.data.project = "43"
+    npp_pass(h, mut n, .Cues)
+    assert channel_patch_unsaved(n.mixer) == 0 && n.mixer.patch.note.contains("Another show") && n.out.is_empty()
+
+    let viewer = npt_state()?
+    h.data.patch_refusal = .Some("this session lacks the edit_project permission")
+    npp_pass(h, mut viewer, .Mixer)
+    npp_press(h, mut viewer, CP_OPEN)
+    npp_pass(h, mut viewer, .Mixer)
+    assert channel_patch_blocked(viewer.mixer, native_mixer_data(h.data.view, viewer.feed)).contains("cannot be read") && viewer.feed.patch.is_none()
+}
+
+test "native media pages: closing asks about the mixer's patches in turn with the other pages" {
+    let pair = freemix.protocol.ChannelPatchMap.pair(8, 0, 1)?
+    let h = cpt_host()
+    cpt_save(mut h, 2, .Some(pair))
+    let n = npt_state()?
+    npp_typed(h, mut n)
+    npp_press(h, mut n, CP_CLOSE)
+    n.keys = mpt_keys()
+    assert n.keys.state.edit.set_key(1, .X, freemix.animation.KeyPoint { time: 30, value: 500 })
+    assert media_keep_open(mut n, 1_000) == .Some(.Mixer) && n.mixer.patch.open && n.mixer.patch.note.contains("close again")
+    assert media_keep_open(mut n, 2_000) == .Some(.Keyframes)
+    // Whoever agreed to lose the patch still agrees, for the same time.
+    assert media_keep_open(mut n, 1_999 + CONFIRM_NS).is_none()
+    assert media_keep_open(mut n, 2_000 + CONFIRM_NS) == .Some(.Mixer)
+    n.mixer.patch.drafts = []
+    assert media_keep_open(mut n, 3_000 + CONFIRM_NS) == .Some(.Keyframes) && media_keep_open(mut n, 4_000 + CONFIRM_NS).is_none()
+}
+
+test "operator guidance: the channel patch is in the Mixer menu and explained on the page" {
+    let menus = native_menus()
+    let es = freemix.ui.guide_locale(.Es)
+    let actions = guide_actions()
+    assert menus[page_index(.Mixer) - NATIVE_FIRST].0 == "Mixer"
+    for tag in CP_FIRST..=CP_LAST {
+        assert menus[page_index(.Mixer) - NATIVE_FIRST].1.any { row => row.tag == tag }
+        let .Some(found) = guide_tagged(actions, tag) else { assert false; return }
+        assert found.0.id.starts_with("patch.") && guide_menu_title(es, "x", tag) == found.0.name.es
+    }
+    let h = cpt_host()
+    let s = cpt_open(mut h, 1)
+    assert guide_mixer_reason(s, h.data, CP_SAVE).contains("Change the patch first") && guide_mixer_reason(s, h.data, CP_KEEP) == "No other operator changed this."
+    // A field has no tag.
+    assert gt_known(channel_patch_reason(s, h.data, 0)) && channel_patch_reason(s, h.data, 0).contains("Switch this channel on")
+}
+
+test "native pages: a real session reads one channel map, sends the patch and files its receipt" {
+    let pair = freemix.protocol.ChannelPatchMap.pair(8, 0, 1)?
+    let n = npt_state()?
+    let to = freemix.studio_admin.AdminTarget.session("127.0.0.1:9100", "local-secret")?
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = freemix.studio_admin.OutputSession.new("run1")
+        s.step(to, 1)
+        // This role edits, but does not mix.
+        td_hello(.Graphics)?
+        s.step(to, 2)
+        assert s.view().online
+        let l = NativeLink { want: NativeWant { page: .Mixer, mixer: true } }
+        assert !link_run(mut l, mut s, 3)
+        let closed = link_feed(l, s)
+        assert closed.project == "7" && closed.audio_denied.is_some() && closed.patch_denied.is_none() && gt_known(closed.problem) && closed.problem.contains("Only Channel patch")
+        native_take(mut n, s.view(), closed)
+        mixer_desk_sync(mut n.mixer, native_mixer_data(s.view(), n.feed), 3)
+        n.mixer.chosen = .Strip(1)
+        mixt_press(mut n.mixer, native_mixer_data(s.view(), n.feed), CP_OPEN)
+        l.want = native_want(n, .Mixer)
+        assert l.want.patch == 1 && !link_run(mut l, mut s, 4)
+        assert link_feed(l, s).patch.is_none() && link_feed(l, s).problem.is_empty()
+        s.step(to, 100)
+        td_inject(.MixerDesk(freemix.protocol.MixerDeskMessage { request_id: "run1-patch1", server: td_server(), revision: 5,
+            master: freemix.protocol.MixerMasterState { gain_millidb: 0, muted: false },
+            reply: .Patch { state: freemix.protocol.ChannelPatchState { input: deck_wire(1), map: .Some(pair.clone()) } } }))?
+        s.step(to, 101)
+        native_take(mut n, s.view(), link_feed(l, s))
+        assert n.feed.patch is .Some(read) && read.current && read.state.map == .Some(pair)
+        mixer_desk_sync(mut n.mixer, native_mixer_data(s.view(), n.feed), 101)
+        cpt_type(mut n.mixer, channel_patch_at(false, 0) + 1, "-6")
+        mixt_press(mut n.mixer, native_mixer_data(s.view(), n.feed), CP_SAVE)
+        let .Some(op) = mixer_desk_next(mut n.mixer, native_mixer_data(s.view(), n.feed)) else { assert false; return }
+        assert op.expected_revision == .Some(5)
+        l.waiting.push((NativeJob { epoch: l.epoch, op: native_mixer_op(op) }, 102))
+        assert link_run(mut l, mut s, 102) && s.view().busy && l.answers.is_empty()
+        td_answer(.Accepted { id: "run1-cmd-1", revision: 6, scheduled_frame: .None })?
+        td_inject(td_batch(6, .InputAudioChanged { input: deck_wire(1), gain_millidb: 0, muted: false, soloed: false }))?
+        s.step(to, 103)
+        let _ = link_run(mut l, mut s, 103)
+        let done = link_feed(l, s)
+        assert done.answers == npt_said(.Mixer, 1, .Accepted { revision: 6 })
+        native_take(mut n, s.view(), done.clone())
+        assert n.mixer.flight.is_none() && n.mixer.patch.send.is_none() && n.mixer.patch.note.contains("Saved") && channel_patch_unsaved(n.mixer) == 0
+        // Without a connection there is no map and no show to name.
+        s.close()
+        let gone = link_feed(l, s)
+        assert gone.patch.is_none() && gone.project.is_empty() && gone.answers == done.answers
+    }
+}

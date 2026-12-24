@@ -215,6 +215,15 @@ test "native pages: the draft's picture is trusted only for what is typed now" {
         input: input_wire(2), live_revision: 5, width: 480, height: 270, png: [1], warnings: [], warnings_truncated: false }) })
     native_take(mut n, data.view, feed)
     assert native_shown(n) == .Some(3) && native_preview_text(n).1
+    let text = freemix.protocol.TitlePreviewPicture {
+        input: input_wire(2), live_revision: 5, width: 480, height: 270, png: [1], warnings: [], warnings_truncated: false,
+        text_warnings: [.UnshapedText { element: 7 }, .DamagedFont { element: 1 }, .TextTooComplex { element: 3 }],
+    }
+    n.picture = .Some(NativePicture { version: 3, picture: .Some(text.clone()) })
+    assert native_preview_text(n).0.contains("shaping") && native_preview_text(n).0.contains("texto")
+    text.warnings_truncated = true
+    n.picture = .Some(NativePicture { version: 3, picture: .Some(text) })
+    assert native_preview_text(n).0.contains("assets") && native_preview_text(n).1
     // A frame without a picture keeps the one there is, but not its trust.
     feed.picture = .None
     feed.picture_problem = "The daemon is busy."

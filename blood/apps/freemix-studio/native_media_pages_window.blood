@@ -35,8 +35,7 @@ priv fn build_media_panes(b: Board) -> MediaPanes needs { OutputKit } {
     }
 }
 
-/// Reads what was typed since the last pass. Call before `media_keep_open`, so
-/// that the question is about what is in the fields.
+/// The part of `native_collect` for these pages.
 priv fn media_collect(mut p: MediaPanes, mut n: NativeState, page: WindowPage) needs { OutputKit } {
     if page == .VirtualSet { virtual_set_collect(mut p.virtual, mut n.virtual.state) }
     if page == .Plugins { plugin_desk_collect(mut p.plugins, mut n.plugins.state) }

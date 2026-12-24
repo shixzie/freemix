@@ -24,6 +24,7 @@ priv struct MixerLine {
 priv struct MixerSheet { controls: Vec<(bool, Ref)>, captions: Vec<Option<Ref>>, faces: Vec<Face> }
 
 priv struct MixerDeskPane {
+    // The faders and settings. The patch editor hides them while it is open.
     root: Ref
     summary: TextLine
     bank: Picker<MixerBank>
@@ -41,6 +42,10 @@ priv struct MixerDeskPane {
     // Which settings the controls hold, and how they read right after.
     held: Option<(MixerTarget, MixerSection)> = .None
     painted: Vec<str> = []
+    // Opens the patch editor.
+    opener: Ref
+    opened: str = ""
+    patch: ChannelPatchPane
 }
 
 priv fn mixer_desk_button(root: Ref, picks: Ref, title: str, spoken: str, tag: i64, x: f64, top: f64, w: f64) -> Ref needs { OutputKit } {
@@ -120,8 +125,9 @@ priv fn mixer_desk_hide(view: Ref, caption: Option<Ref>, hide: bool) needs { Out
     if caption is .Some(line) { OutputKit.hide(line, hide) }
 }
 
-/// Builds the page inside `root`, which must fill the window's content view.
-priv fn build_mixer_desk_pane(root: Ref, picks: Ref) -> MixerDeskPane needs { OutputKit } {
+/// Builds the page inside `page`, which must fill the window's content view.
+priv fn build_mixer_desk_pane(page: Ref, picks: Ref) -> MixerDeskPane needs { OutputKit } {
+    let root = board_page(page)
     let buttons: Vec<(i64, Ref)> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
     let bank = picker<MixerBank>(root, "Show channels / Mostrar canales", "Inputs, project buses or aux masters. / Entradas, buses o auxiliares.", 16.0, 88.0, 150.0)
@@ -141,11 +147,13 @@ priv fn build_mixer_desk_pane(root: Ref, picks: Ref) -> MixerDeskPane needs { Ou
     buttons.push((MD_RELOAD, mixer_desk_button(root, picks, "Reload", "Drop what you typed. / Descartar lo escrito.", MD_RELOAD, 304.0, 375.0, 90.0)))
     buttons.push((MD_KEEP, mixer_desk_button(root, picks, "Keep mine", "Keep your settings over another operator's. / Conservar los tuyos.",
         MD_KEEP, 392.0, 375.0, 110.0)))
+    let opener = push_button(root, picks, "", CP_OPEN, spot(500.0, 375.0, 164.0, 28.0))
     let sheets: Vec<MixerSheet> = []
     for row in MIXER_SECTIONS { sheets.push(mixer_desk_sheet(root, picks, .Strip(1), row)) }
     sheets.push(mixer_desk_sheet(root, picks, .Aux(1), .Level))
     let hint = text_line(root, 20.0, 598.0, 640.0)
-    MixerDeskPane { root, summary, bank, pages, solo, lines: move lines, detail, section, sheets: move sheets, buttons: move buttons, hint }
+    MixerDeskPane { root, summary, bank, pages, solo, lines: move lines, detail, section, sheets: move sheets, buttons: move buttons, hint,
+        opener, patch: build_channel_patch_pane(board_page(page), picks) }
 }
 
 // Buses and Master use the first field of a strip's Level sheet.
@@ -167,6 +175,7 @@ priv fn mixer_desk_read(p: MixerDeskPane, target: MixerTarget, section: MixerSec
 // Takes what was typed since the last pass, for the channel it was typed for,
 // then follows the menus.
 priv fn mixer_desk_collect(mut p: MixerDeskPane, mut s: MixerDeskState) needs { OutputKit } {
+    channel_patch_collect(mut p.patch, mut s)
     if p.held is .Some(held) {
         let read = mixer_desk_read(p, held.0, held.1, p.painted.len())
         if read != p.painted {
@@ -264,6 +273,17 @@ priv fn paint_mixer_settings(mut p: MixerDeskPane, s: MixerDeskState, data: Mixe
 }
 
 priv fn paint_mixer_desk(mut p: MixerDeskPane, s: MixerDeskState, data: MixerDeskData) needs { OutputKit } {
+    // Help writes the language of this page into its menus.
+    paint_channel_patch(mut p.patch, s, data, p.bank.lang)
+    OutputKit.hide(p.root, s.patch.open)
+    let unsaved = channel_patch_unsaved(s)
+    let title = "${if unsaved > 0 { "• " } else { "" }}${channel_patch_title(CP_OPEN).pick(p.bank.lang)}"
+    if p.opened != title {
+        p.opened = title.clone()
+        OutputKit.title(p.opener, words(title))
+        OutputKit.tip(p.opener, words(if unsaved > 0 { "Channel patches: ${unsaved} unsaved. / Mapas de canales: ${unsaved} sin guardar." }
+            else { "Choose which source channels an input hears. / Elegir qué canales de la fuente oye una entrada." }))
+    }
     let open = mixer_desk_blocked(s, data).is_empty()
     tool_line(mut p.summary, mixer_desk_header(s, data))
     let count = mixer_desk_listed(s).len()
@@ -330,7 +350,8 @@ priv fn mixer_desk_event(p: MixerDeskPane, mut s: MixerDeskState, data: MixerDes
         if kind == 2 { mixer_desk_let_go(mut s) }
         return true
     }
-    if !ours { return false }
+    // The faders are hidden behind the patch editor.
+    if !ours || s.patch.open { return false }
     let at = OutputKit.point(event)
     if at.x < MD_SLIDER_X || at.x > MD_SLIDER_X + MD_SLIDER_W { return false }
     for i in 0..p.lines.len() {

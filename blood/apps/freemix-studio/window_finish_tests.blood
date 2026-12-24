@@ -1,0 +1,89 @@
+namespace freemix_studio_main
+
+test "window finish: unsaved pages are reviewed in order, only within the confirmation interval" {
+    let c = BoardClose {}
+    let pages: [WindowPage; 3] = [.Inputs, .Mixer, .Designer]
+    assert closing_review(mut c, pages, 10) == .Some(.Inputs)
+    assert closing_review(mut c, pages, 20) == .Some(.Mixer)
+    assert closing_review(mut c, pages, 30) == .Some(.Designer)
+    assert closing_review(mut c, pages, 40).is_none()
+    assert closing_review(mut c, pages, CONFIRM_NS + 30) == .Some(.Inputs)
+    assert !closing_text(c.notice, .En).is_empty() && !closing_text(c.notice, .Es).is_empty()
+}
+
+test "window finish: wait behind local work and a full channel until the matching receipt" {
+    let jobs = std.sync.Channel.new<BoardJob>(1)
+    let c = BoardClose {}
+    let frame = BoardFrame {}
+    closing_begin(mut c, frame, 1, false)
+    assert !closing_advance(mut c, frame, true, false, false, 2, jobs) && !c.sent
+    assert jobs.try_send(.Routing(true)).is_ok()
+    assert !closing_advance(mut c, frame, false, false, false, 3, jobs) && !c.sent
+    assert jobs.try_recv() is .Ok(.Routing(true))
+    assert !closing_advance(mut c, frame, false, false, false, 4, jobs) && c.sent
+    assert jobs.try_recv() is .Ok(.Finish(1))
+    frame.finished = 1
+    assert !closing_advance(mut c, frame, false, true, false, 5, jobs)
+    assert !closing_advance(mut c, frame, true, false, false, 6, jobs) && !c.sent
+    assert !closing_advance(mut c, frame, false, false, false, 7, jobs) && c.sent
+    assert jobs.try_recv() is .Ok(.Finish(2))
+    frame.finished = 2
+    frame.changes.pending = true
+    assert !closing_advance(mut c, frame, false, false, false, 8, jobs)
+    frame.changes.pending = false
+    assert closing_advance(mut c, frame, false, false, false, 9, jobs)
+    std.sync.Channel.release(move jobs)
+}
+
+test "window finish: refused, lost and disconnected changes survive later good status" {
+    let jobs = std.sync.Channel.new<BoardJob>(1)
+    for reason in 0..5 {
+        let c = BoardClose {}
+        let frame = BoardFrame {}
+        frame.changes.lost = 2
+        closing_begin(mut c, frame, 10, reason == 0)
+        assert !closing_advance(mut c, frame, false, false, false, 20, jobs)
+        assert jobs.try_recv() is .Ok(.Finish(1))
+        if reason == 1 { frame.changes.refused += 1 }
+        if reason == 2 { frame.changes.lost += 1 }
+        if reason == 3 { frame.native.epoch += 1 }
+        frame.finished = 1
+        assert !closing_advance(mut c, frame, false, false, reason == 4, 30, jobs)
+        assert c.until == 0
+        if reason <= 1 { assert c.notice == .Refused } else { assert c.notice == .Unconfirmed }
+        assert closing_text(c.notice, .En) != closing_text(c.notice, .Es)
+    }
+    std.sync.Channel.release(move jobs)
+}
+
+test "window finish: a missing worker times out, its late answer cannot end a new close" {
+    let jobs = std.sync.Channel.new<BoardJob>(1)
+    let frame = BoardFrame {}
+    let c = BoardClose {}
+    closing_begin(mut c, frame, 0, false)
+    assert !closing_advance(mut c, frame, false, false, false, 1, jobs)
+    assert jobs.try_recv() is .Ok(.Finish(1))
+    assert !closing_advance(mut c, frame, false, false, false, BOARD_DRAIN_NS, jobs)
+    assert c.notice == .Unconfirmed && c.until == 0
+    frame.finished = 1
+    closing_begin(mut c, frame, BOARD_DRAIN_NS + CONFIRM_NS, false)
+    assert !closing_advance(mut c, frame, false, false, false, BOARD_DRAIN_NS + CONFIRM_NS + 1, jobs)
+    assert jobs.try_recv() is .Ok(.Finish(2))
+    std.sync.Channel.release(move jobs)
+}
+
+test "window finish: external reads can be outstanding but native edits and receipt queues must drain" {
+    let n = npt_state()?
+    assert !pending_native_changes(n) && !pending_media_changes(n)
+    n.out.push(.History { redo: true, token: 1 })
+    assert pending_native_changes(n)
+    let clips = freemix.studio_admin.new_clip_link()
+    let link = NativeLink {}
+    let changes = freemix.studio_admin.ChangeProgress {}
+    assert finished_through(7, changes, clips, link) == 7
+    changes.pending = true
+    assert finished_through(7, changes, clips, link) == 0
+    changes.pending = false
+    link.waiting.push((NativeJob { epoch: 0, op: .History { redo: false, token: 1 } }, 0))
+    assert finished_through(7, changes, clips, link) == 0
+}

@@ -1,0 +1,674 @@
+namespace freemix_studio_main
+
+// The channel patch editor of the mixer page, without AppKit: which channels
+// of a source each side of a strip hears. A patch is a draft of a whole map
+// until Save. It names the revision and the map it replaces, so it never
+// overwrites a map the operator has not seen. Drafts of other inputs stay.
+
+// Unused tags of the mixer page.
+priv const CP_FIRST: i64 = 951
+priv const CP_OPEN: i64 = 951
+priv const CP_CLOSE: i64 = 952
+priv const CP_BACK: i64 = 953
+priv const CP_NEXT: i64 = 954
+priv const CP_PRESET: i64 = 955
+priv const CP_SAVE: i64 = 956
+priv const CP_DISCARD: i64 = 957
+priv const CP_KEEP: i64 = 958
+priv const CP_LAST: i64 = 958
+
+priv const CP_CHANNELS: u64 = 16
+// The channel count, then for each side and channel: on, gain and inverted.
+priv const CP_VALUES: u64 = 97
+
+/// A ready-made map. Channels are zero-based, SDI pairs count from 1.
+@derive(Copy, Eq, Show)
+priv enum PatchPreset {
+    Source
+    Silent
+    Pair(u64)
+    Mono(u64)
+    Embedded(u64)
+    Downmix(freemix.types.ChannelLayout)
+}
+
+priv struct PatchDraft { input: u64, base: Option<freemix.protocol.ChannelPatchMap>, mine: Vec<str>, conflict: bool = false }
+
+/// A save on its way. `at` is the revision it was last sent for.
+priv struct PatchSend {
+    input: u64
+    base: Option<freemix.protocol.ChannelPatchMap>
+    goal: Option<freemix.protocol.ChannelPatchMap>
+    tries: u64 = 0
+    at: u64 = 0
+    stale: bool = false
+}
+
+/// The saved map of one input. Not `current` while a change is being read.
+priv struct PatchSeen { input: u64, map: Option<freemix.protocol.ChannelPatchMap>, current: bool }
+
+priv struct PatchDesk {
+    open: bool = false
+    input: u64 = 0
+    preset: PatchPreset = .Source
+    seen: Option<PatchSeen> = .None
+    drafts: Vec<PatchDraft> = []
+    send: Option<PatchSend> = .None
+    // Older maps than our own last save are not shown again.
+    floor: u64 = 0
+    // The button that needs a second press, until when.
+    armed: Option<(i64, u64)> = .None
+    project: str = ""
+    note: str = ""
+    warn: bool = false
+    // Until when closing the window again loses the mixer's drafts.
+    leave_until: u64 = 0
+}
+
+// ---- Maps as fields ------------------------------------------------------
+
+/// Where a crosspoint's switch is. Its gain and polarity follow.
+priv fn channel_patch_at(right: bool, channel: u64) -> u64 { 1 + 3 * (channel + (if right { CP_CHANNELS } else { 0 })) }
+
+priv fn channel_patch_form(map: Option<freemix.protocol.ChannelPatchMap>) -> Vec<str> {
+    let out: Vec<str> = ["0"]
+    for _ in 0..2 * CP_CHANNELS {
+        out.push("off")
+        out.push("0")
+        out.push("off")
+    }
+    if map is .Some(m) {
+        out[0] = "${m.channels}"
+        for r in m.routes {
+            let at = channel_patch_at(r.side is .Right, r.source.to_u64())
+            out[at] = "on"
+            out[at + 1] = designer_decimal(r.gain_millidb.to_i64(), 3)
+            out[at + 2] = designer_flag(r.inverted)
+        }
+    }
+    out
+}
+
+/// The source channels of a form. 0 goes by the source's own layout.
+priv fn channel_patch_count(form: [str]) -> u64 {
+    if form.is_empty() { 0 } else { std.num.min(std.num.parse_u64(form[0]) ?? 0, CP_CHANNELS) }
+}
+
+/// The map that the fields mean, or what is wrong with them.
+priv fn channel_patch_goal(form: [str]) -> Result<Option<freemix.protocol.ChannelPatchMap>, str> {
+    if form.len() != CP_VALUES { return .Err("Discard this patch and start again. / Descarta este mapa y empieza de nuevo.") }
+    let count = channel_patch_count(form)
+    if count == 0 { return .Ok(.None) }
+    let routes: Vec<freemix.protocol.ChannelPatchRoute> = []
+    for right in [false, true] {
+        for channel in 0..count {
+            let at = channel_patch_at(right, channel)
+            if form[at] != "on" { continue }
+            let gain = designer_parse(form[at + 1], 3) ?? std.i64.MAX
+            if gain < freemix.protocol.MIN_CHANNEL_PATCH_GAIN_MILLIDB.to_i64() || gain > freemix.protocol.MAX_CHANNEL_PATCH_GAIN_MILLIDB.to_i64() {
+                let (en, es) = if right { ("right", "derecha") } else { ("left", "izquierda") }
+                return .Err("Channel ${channel + 1}, ${en}: the gain must be from -96 to 12 dB. / Canal ${channel + 1}, ${es}: la ganancia debe estar entre -96 y 12 dB.")
+            }
+            routes.push(freemix.protocol.ChannelPatchRoute { source: channel.to_u8(), side: if right { .Right } else { .Left },
+                gain_millidb: gain.to_i32(), inverted: form[at + 2] == "on" })
+        }
+    }
+    match (try freemix.protocol.ChannelPatchMap.new(count.to_u8(), routes)) {
+        .Ok(map) => .Ok(.Some(map)),
+        .Err(_) => .Err("Check this patch. / Revisa este mapa."),
+    }
+}
+
+/// Whether channels above the chosen count are still switched on. They stay in
+/// the draft, but are not saved.
+priv fn channel_patch_spare(form: [str]) -> bool {
+    let count = channel_patch_count(form)
+    if count == 0 || form.len() != CP_VALUES { return false }
+    for channel in count..CP_CHANNELS {
+        if form[channel_patch_at(false, channel)] == "on" || form[channel_patch_at(true, channel)] == "on" { return true }
+    }
+    false
+}
+
+/// What a new channel count makes of the fields. A strip that leaves its
+/// source's layout starts with sound, not with silence.
+priv fn channel_patch_counted(before: [str], after: Vec<str>) -> Vec<str> {
+    let out = after.clone()
+    let count = channel_patch_count(after)
+    if channel_patch_count(before) != 0 || count == 0 { return out }
+    for i in 0..2 * CP_CHANNELS { if out[1 + 3 * i] == "on" { return out } }
+    out[channel_patch_at(false, 0)] = "on"
+    out[channel_patch_at(true, std.num.min(1, count - 1))] = "on"
+    out
+}
+
+// ---- Presets -------------------------------------------------------------
+
+priv fn channel_patch_made(preset: PatchPreset, count: u8) -> Option<freemix.protocol.ChannelPatchMap> fails { freemix.protocol.WireError } {
+    match preset {
+        .Source => .None,
+        .Silent => .Some(freemix.protocol.ChannelPatchMap.silent(count)?),
+        .Pair(left) => .Some(freemix.protocol.ChannelPatchMap.pair(count, left.to_u8(), left.to_u8() + 1)?),
+        .Mono(channel) => .Some(freemix.protocol.ChannelPatchMap.mono(count, channel.to_u8())?),
+        .Embedded(pair) => .Some(freemix.protocol.ChannelPatchMap.embedded(pair.to_u8())?),
+        .Downmix(layout) => .Some(freemix.protocol.ChannelPatchMap.downmix(layout)?),
+    }
+}
+
+/// The presets that fit a source with `count` channels, then those that bring
+/// a count of their own.
+priv fn channel_patch_presets(count: u64) -> Vec<(PatchPreset, freemix.ui.GuideText)> {
+    let out: Vec<(PatchPreset, freemix.ui.GuideText)> = []
+    out.push((.Source, freemix.ui.guide_text("Source layout", "Formato de la fuente")))
+    if count > 0 { out.push((.Silent, freemix.ui.guide_text("Silence", "Silencio"))) }
+    let left: u64 = 0
+    while left + 1 < count && count < CP_CHANNELS {
+        out.push((.Pair(left), freemix.ui.guide_text("Stereo ${left + 1} and ${left + 2}", "Estéreo ${left + 1} y ${left + 2}")))
+        left += 2
+    }
+    for c in 0..count { out.push((.Mono(c), freemix.ui.guide_text("Channel ${c + 1} on both sides", "Canal ${c + 1} en ambos lados"))) }
+    out.push((.Downmix(.Quad), freemix.ui.guide_text("Quad downmix, 4 channels", "Mezcla de quad, 4 canales")))
+    out.push((.Downmix(.FiveOne), freemix.ui.guide_text("5.1 downmix, 6 channels", "Mezcla de 5.1, 6 canales")))
+    out.push((.Downmix(.SevenOne), freemix.ui.guide_text("7.1 downmix, 8 channels", "Mezcla de 7.1, 8 canales")))
+    for pair in 1..=freemix.protocol.CHANNEL_PATCH_EMBEDDED_PAIRS.to_u64() {
+        out.push((.Embedded(pair), freemix.ui.guide_text("SDI/HDMI pair ${pair} (${2 * pair - 1} and ${2 * pair} of 16)", "Par SDI/HDMI ${pair} (${2 * pair - 1} y ${2 * pair} de 16)")))
+    }
+    out
+}
+
+// ---- State ---------------------------------------------------------------
+
+priv fn channel_patch_say(mut s: MixerDeskState, text: str, warn: bool = true) {
+    s.patch.note = text.clone()
+    s.patch.warn = warn
+}
+
+priv fn channel_patch_draft(s: MixerDeskState, input: u64) -> Option<u64> {
+    for i in 0..s.patch.drafts.len() { if s.patch.drafts[i].input == input { return .Some(i) } }
+    .None
+}
+
+/// The fields of an input: the draft over the saved map. Empty until read.
+priv fn channel_patch_values(s: MixerDeskState, input: u64) -> Vec<str> {
+    if channel_patch_draft(s, input) is .Some(i) { return s.patch.drafts[i].mine.clone() }
+    if s.patch.seen is .Some(seen) && seen.input == input { return channel_patch_form(seen.map) }
+    []
+}
+
+/// Whether an input has a patch that would be lost.
+priv fn channel_patch_dirty(s: MixerDeskState, input: u64) -> bool {
+    let .Some(i) = channel_patch_draft(s, input) else { return false }
+    let d = s.patch.drafts[i]
+    channel_patch_goal(d.mine) != .Ok(d.base.clone())
+}
+
+/// How many inputs have an unsaved patch.
+priv fn channel_patch_unsaved(s: MixerDeskState) -> u64 {
+    let count: u64 = 0
+    for d in s.patch.drafts { if channel_patch_dirty(s, d.input) { count += 1 } }
+    count
+}
+
+/// The input whose map the session should read, or 0. A save keeps its own
+/// input until it is answered, also after the operator went on to another.
+priv fn channel_patch_want(s: MixerDeskState) -> u64 {
+    if s.patch.send is .Some(send) { return send.input }
+    if s.patch.open { s.patch.input } else { 0 }
+}
+
+priv fn channel_patch_sending(s: MixerDeskState, input: u64) -> bool { s.patch.send is .Some(send) && send.input == input }
+
+priv fn channel_patch_place(data: MixerDeskData, input: u64) -> Option<u64> {
+    for i in 0..data.view.catalogue.len() { if data.view.catalogue[i].input.value == input { return .Some(i) } }
+    .None
+}
+
+/// Why the map of an input cannot be changed now, or "".
+priv fn channel_patch_denied(data: MixerDeskData, input: u64) -> str {
+    if !data.view.online { return "Waiting for the daemon. / Esperando al servidor." }
+    if data.patch_refusal is .Some(why) { return "Channel patches cannot be read: ${why}. / No se pueden leer los mapas de canales." }
+    if data.view.edit_refusal is .Some(why) { return "Read-only: ${why}. / Solo lectura." }
+    if data.view.locked_inputs.contains(input) { return "This input is locked. / Esta entrada está bloqueada." }
+    ""
+}
+
+/// The same for the input on screen, whose map must also have been read.
+priv fn channel_patch_blocked(s: MixerDeskState, data: MixerDeskData) -> str {
+    let why = channel_patch_denied(data, s.patch.input)
+    if !why.is_empty() { return why }
+    if s.patch.input == 0 { return "This show has no inputs. / Este proyecto no tiene entradas." }
+    if channel_patch_values(s, s.patch.input).is_empty() {
+        return if data.patch_problem.is_empty() { "Loading the channel patch. / Cargando el mapa de canales." }
+            else { "The channel patch cannot be read. Trying again. / No se puede leer el mapa de canales. Reintentando." }
+    }
+    ""
+}
+
+/// Records what the fields of an input now hold.
+priv fn channel_patch_typed(mut s: MixerDeskState, input: u64, values: Vec<str>) {
+    if values.len() != CP_VALUES { return }
+    if channel_patch_draft(s, input) is .Some(i) {
+        s.patch.drafts[i].mine = values.clone()
+        if values == channel_patch_form(s.patch.drafts[i].base) && !channel_patch_sending(s, input) { let _ = s.patch.drafts.try_remove(i) }
+        return
+    }
+    let .Some(seen) = s.patch.seen else { return }
+    if seen.input != input || values == channel_patch_form(seen.map) { return }
+    let base = seen.map.clone()
+    s.patch.drafts.push(PatchDraft { input, base, mine: values.clone() })
+}
+
+/// Shows another input. Drafts stay.
+priv fn channel_patch_go(mut s: MixerDeskState, input: u64) {
+    s.patch.input = input
+    s.patch.armed = .None
+    // The mixer comes back to the same channel.
+    if mixer_desk_fader(s, .Strip(input)).is_some() { s.chosen = .Strip(input) }
+}
+
+// A map is one thing: a mix of two operators' routes is nobody's patch. So any
+// other saved map is a conflict, unless it is the one that was typed.
+priv fn channel_patch_rebase(mut s: MixerDeskState) {
+    let .Some(seen) = s.patch.seen.clone() else { return }
+    if !seen.current || channel_patch_sending(s, seen.input) { return }
+    let .Some(i) = channel_patch_draft(s, seen.input) else { return }
+    if s.patch.drafts[i].base == seen.map { return }
+    if channel_patch_goal(s.patch.drafts[i].mine) == .Ok(seen.map.clone()) {
+        let _ = s.patch.drafts.try_remove(i)
+        return
+    }
+    s.patch.drafts[i].base = seen.map.clone()
+    s.patch.drafts[i].conflict = true
+}
+
+// ---- Server to screen ----------------------------------------------------
+
+/// The connection is gone. Drafts stay and are compared with the next map.
+priv fn channel_patch_disconnect(mut s: MixerDeskState) {
+    if s.patch.send.is_some() { channel_patch_say(mut s, "Connection lost. Check whether the patch was saved. / Conexión perdida. Comprueba si se guardó el mapa.") }
+    s.patch.send = .None
+    s.patch.floor = 0
+    s.patch.armed = .None
+    if s.patch.seen is .Some(seen) { s.patch.seen = .Some(PatchSeen { input: seen.input, map: seen.map.clone(), current: false }) }
+}
+
+// Another show may use the same IDs for other inputs.
+priv fn channel_patch_project(mut s: MixerDeskState, data: MixerDeskData) {
+    let project = if !data.project.is_empty() { data.project.clone() } else if data.desk is .Some(desk) { desk.server.project_id.clone() } else { "" }
+    if project.is_empty() || project == s.patch.project { return }
+    let first = s.patch.project.is_empty()
+    s.patch.project = project
+    if first { return }
+    let lost = channel_patch_unsaved(s) > 0
+    s.patch.drafts = []
+    s.patch.send = .None
+    s.patch.seen = .None
+    s.patch.input = 0
+    s.patch.floor = 0
+    if lost { channel_patch_say(mut s, "Another show was opened. Unsaved patches were dropped. / Se abrió otro proyecto. Se descartaron los mapas sin guardar.") }
+}
+
+priv fn channel_patch_prune(mut s: MixerDeskState, data: MixerDeskData) {
+    let list = data.view.catalogue
+    if list.is_empty() { return }
+    let kept: Vec<PatchDraft> = []
+    let lost = false
+    for d in s.patch.drafts {
+        if channel_patch_place(data, d.input).is_some() { kept.push(d.clone()) } else if channel_patch_dirty(s, d.input) { lost = true }
+    }
+    s.patch.drafts = move kept
+    // One that is out already gets its answer.
+    let out = s.flight is .Some(f) && f.patch
+    if !out && s.patch.send is .Some(send) && channel_patch_place(data, send.input).is_none() { s.patch.send = .None }
+    if s.patch.input != 0 && channel_patch_place(data, s.patch.input).is_none() { s.patch.input = 0 }
+    if s.patch.open && s.patch.input == 0 { s.patch.input = list[0].input.value }
+    if lost { channel_patch_say(mut s, "An input with an unsaved patch was removed. / Se quitó una entrada con un mapa sin guardar.") }
+}
+
+/// Takes the newest data. Only for a session that is online.
+priv fn channel_patch_sync(mut s: MixerDeskState, data: MixerDeskData, now_ms: u64) {
+    channel_patch_project(mut s, data)
+    channel_patch_prune(mut s, data)
+    if data.patch is .Some(v) && v.revision >= s.patch.floor {
+        s.patch.seen = .Some(PatchSeen { input: v.state.input.value, map: v.state.map.clone(), current: v.current })
+        channel_patch_rebase(mut s)
+    } else if s.patch.seen is .Some(seen) && seen.current {
+        s.patch.seen = .Some(PatchSeen { input: seen.input, map: seen.map.clone(), current: false })
+    }
+    if s.patch.armed is .Some(a) && now_ms >= a.1 { s.patch.armed = .None }
+}
+
+// ---- Buttons -------------------------------------------------------------
+
+/// The save behind Save patch, or why it is off.
+priv fn channel_patch_plan(s: MixerDeskState, data: MixerDeskData) -> Result<PatchSend, str> {
+    let why = channel_patch_blocked(s, data)
+    if !why.is_empty() { return .Err(why) }
+    if s.patch.send.is_some() { return .Err("Waiting for the last change. / Esperando el último cambio.") }
+    let .Some(i) = channel_patch_draft(s, s.patch.input) else { return .Err("Change the patch first. / Cambia primero el mapa.") }
+    let d = s.patch.drafts[i]
+    if d.conflict { return .Err("Another operator changed this patch. Discard yours or keep it. / Otro operador cambió este mapa. Descarta el tuyo o consérvalo.") }
+    let goal = channel_patch_goal(d.mine)?
+    if goal == d.base { return .Err("This patch is already saved. / Este mapa ya está guardado.") }
+    if !(s.patch.seen is .Some(seen) && seen.input == d.input && seen.current) {
+        return .Err("The saved patch may have changed. Reading it again. / El mapa guardado pudo cambiar. Leyéndolo otra vez.")
+    }
+    .Ok(PatchSend { input: d.input, base: d.base.clone(), goal })
+}
+
+/// Whether a button does anything now.
+priv fn channel_patch_enabled(s: MixerDeskState, data: MixerDeskData, tag: i64) -> bool {
+    let input = s.patch.input
+    let place = channel_patch_place(data, input)
+    match tag {
+        CP_OPEN => !s.patch.open,
+        CP_CLOSE => s.patch.open,
+        CP_BACK => s.patch.open && place is .Some(i) && i > 0,
+        CP_NEXT => s.patch.open && place is .Some(i) && i + 1 < data.view.catalogue.len(),
+        CP_PRESET => s.patch.open && channel_patch_blocked(s, data).is_empty() && !channel_patch_sending(s, input),
+        CP_SAVE => s.patch.open && channel_patch_plan(s, data).is_ok(),
+        // A draft can be dropped without a permission or a connection.
+        CP_DISCARD => s.patch.open && channel_patch_draft(s, input).is_some() && !channel_patch_sending(s, input),
+        CP_KEEP => s.patch.open && channel_patch_draft(s, input) is .Some(i) && s.patch.drafts[i].conflict,
+        _ => false,
+    }
+}
+
+/// Why `channel_patch_enabled` is false, for the Help line.
+priv fn channel_patch_reason(s: MixerDeskState, data: MixerDeskData, tag: i64) -> str {
+    match tag {
+        CP_BACK | CP_NEXT => GUIDE_LAST.clone(),
+        CP_KEEP => "No other operator changed this.",
+        CP_SAVE => match channel_patch_plan(s, data) { .Ok(_) => GUIDE_NOT_NOW.clone(), .Err(why) => why },
+        CP_DISCARD => if channel_patch_sending(s, s.patch.input) { "Waiting for the last change. / Esperando el último cambio." } else { GUIDE_SAVED.clone() },
+        CP_OPEN | CP_CLOSE => GUIDE_NOT_NOW.clone(),
+        _ => {
+            let why = channel_patch_blocked(s, data)
+            if !why.is_empty() { why }
+            else if channel_patch_sending(s, s.patch.input) { "Waiting for the last change. / Esperando el último cambio." }
+            else { "Switch this channel on first. / Activa primero este canal." }
+        }
+    }
+}
+
+// Whether a press that loses a draft was the second one in time.
+priv fn channel_patch_agreed(mut s: MixerDeskState, tag: i64, before: Option<(i64, u64)>, now_ms: u64) -> bool {
+    if !channel_patch_dirty(s, s.patch.input) || (before is .Some(a) && a.0 == tag && now_ms < a.1) { return true }
+    s.patch.armed = .Some((tag, now_ms.saturating_add(CONFIRM_NS / 1_000_000)))
+    false
+}
+
+/// Handles a tag from CP_FIRST to CP_LAST. `chosen` is the mixer's channel.
+priv fn channel_patch_press(mut s: MixerDeskState, data: MixerDeskData, tag: i64, chosen: MixerTarget, now_ms: u64) {
+    let before = s.patch.armed
+    s.patch.armed = .None
+    if tag == CP_OPEN && !s.patch.open {
+        s.patch.open = true
+        channel_patch_say(mut s, "")
+        if chosen is .Strip(id) && channel_patch_place(data, id).is_some() { s.patch.input = id }
+        else if channel_patch_place(data, s.patch.input).is_none() { s.patch.input = if data.view.catalogue.is_empty() { 0 } else { data.view.catalogue[0].input.value } }
+        return
+    }
+    // From the menu, with the editor closed.
+    if !s.patch.open { return }
+    channel_patch_say(mut s, "")
+    if !channel_patch_enabled(s, data, tag) {
+        if tag != CP_OPEN { channel_patch_say(mut s, channel_patch_reason(s, data, tag)) }
+        return
+    }
+    let input = s.patch.input
+    match tag {
+        CP_CLOSE => { s.patch.open = false }
+        CP_BACK | CP_NEXT => {
+            if channel_patch_place(data, input) is .Some(i) {
+                channel_patch_go(mut s, data.view.catalogue[if tag == CP_NEXT { i + 1 } else { i - 1 }].input.value)
+            }
+        }
+        CP_PRESET => {
+            let count = channel_patch_count(channel_patch_values(s, input))
+            match (try channel_patch_made(s.patch.preset, count.to_u8())) {
+                .Ok(map) => if channel_patch_agreed(mut s, tag, before, now_ms) { channel_patch_typed(mut s, input, channel_patch_form(map)) },
+                .Err(_) => channel_patch_say(mut s, "This preset does not fit the channel count. / Este ajuste no cabe en ese número de canales."),
+            }
+        }
+        CP_SAVE => match channel_patch_plan(s, data) {
+            .Ok(send) => { s.patch.send = .Some(send) }
+            .Err(why) => channel_patch_say(mut s, why),
+        },
+        CP_DISCARD => {
+            if channel_patch_agreed(mut s, tag, before, now_ms) && channel_patch_draft(s, input) is .Some(i) { let _ = s.patch.drafts.try_remove(i) }
+        }
+        // Keeping only settles the conflict. Save still sends it.
+        CP_KEEP => if channel_patch_draft(s, input) is .Some(i) { s.patch.drafts[i].conflict = false },
+        _ => {}
+    }
+}
+
+/// Whether closing the window must wait for a second try, because it would
+/// lose settings or patches of the Mixer page. The page then shows one of them
+/// and says so. `now` is in nanoseconds.
+priv fn mixer_desk_keep_open(mut s: MixerDeskState, now: u64) -> bool {
+    if mixer_desk_pending(s) == 0 || now < s.patch.leave_until { return false }
+    s.patch.leave_until = now.saturating_add(CONFIRM_NS)
+    let first: u64 = 0
+    for d in s.patch.drafts { if first == 0 && channel_patch_dirty(s, d.input) { first = d.input } }
+    s.patch.armed = .None
+    s.patch.open = first != 0
+    if first != 0 {
+        if !channel_patch_dirty(s, s.patch.input) { channel_patch_go(mut s, first) }
+        channel_patch_say(mut s, "Unsaved patch. Save it, or close again to lose it. / Mapa sin guardar. Guárdalo, o cierra otra vez para perderlo.")
+        return true
+    }
+    if !mixer_desk_unsaved(s, s.chosen) { s.chosen = s.drafts[0].target }
+    mixer_desk_say(mut s, "Unsaved settings. Set them, or close again to lose them. / Ajustes sin guardar. Aplícalos, o cierra otra vez para perderlos.")
+    true
+}
+
+// ---- Commands ------------------------------------------------------------
+
+// Gives up on a save. The draft stays.
+priv fn channel_patch_fail(mut s: MixerDeskState, reason: str) {
+    s.patch.send = .None
+    channel_patch_rebase(mut s)
+    channel_patch_say(mut s, reason)
+}
+
+/// The save, once the map it replaces was read at the newest revision.
+priv fn channel_patch_next(mut s: MixerDeskState, data: MixerDeskData) -> Option<MixerSubmit> {
+    if s.flight.is_some() || !data.view.online { return .None }
+    let .Some(send) = s.patch.send.clone() else { return .None }
+    // A permission or padlock may have changed since the press.
+    let denied = channel_patch_denied(data, send.input)
+    if !denied.is_empty() {
+        channel_patch_fail(mut s, denied)
+        return .None
+    }
+    if data.view.busy { return .None }
+    let .Some(v) = data.patch else { return .None }
+    if !v.current || v.state.input.value != send.input || v.revision < s.patch.floor { return .None }
+    if send.stale && v.revision == send.at { return .None }
+    if v.state.map != send.base {
+        channel_patch_fail(mut s, "Another operator changed this patch first. Yours was not saved. / Otro operador cambió antes este mapa. El tuyo no se guardó.")
+        return .None
+    }
+    let change: freemix.protocol.ChannelPatchChange = match send.goal { .Some(map) => .Set { map: map.clone() }, .None => .Reset }
+    let token = mixer_desk_token(mut s)
+    send.at = v.revision
+    send.stale = false
+    let input = input_wire(send.input)
+    s.patch.send = .Some(send)
+    s.flight = .Some(MixerFlight { token, patch: true })
+    .Some(MixerSubmit { token, command: .Patch { command: freemix.protocol.ChannelPatchCommand { input, change } }, expected_revision: .Some(v.revision) })
+}
+
+/// What became of the save. The flight has ended already.
+priv fn channel_patch_answer(mut s: MixerDeskState, answer: MixerDeskAnswer) {
+    let .Some(send) = s.patch.send.clone() else { return }
+    match answer {
+        .Accepted { revision, .. } => {
+            s.patch.send = .None
+            s.patch.floor = std.num.max(s.patch.floor, revision)
+            if s.patch.seen is .Some(seen) && seen.input == send.input { s.patch.seen = .Some(PatchSeen { input: send.input, map: send.goal.clone(), current: false }) }
+            // Typing on since then is a change to our own patch.
+            if channel_patch_draft(s, send.input) is .Some(i) {
+                s.patch.drafts[i].base = send.goal.clone()
+                if channel_patch_goal(s.patch.drafts[i].mine) == .Ok(send.goal.clone()) { let _ = s.patch.drafts.try_remove(i) }
+            }
+            channel_patch_say(mut s, "Saved. / Guardado.", false)
+        }
+        .Stale { .. } => {
+            // Something changed. Look again at the next revision.
+            send.tries += 1
+            send.stale = true
+            let tries = send.tries
+            s.patch.send = .Some(send)
+            if tries >= MIXER_TRIES { channel_patch_fail(mut s, "The show keeps changing. Save again. / El proyecto no deja de cambiar. Guarda otra vez.") }
+        }
+        .Refused { issue, .. } => channel_patch_fail(mut s, channel_patch_refused(issue)),
+    }
+}
+
+// ---- Words ---------------------------------------------------------------
+
+/// Fixed words for a refusal. The daemon's own text is never shown.
+priv fn channel_patch_refused(issue: str) -> str {
+    match issue {
+        "" => "The patch was not sent. Save again. / El mapa no se envió. Guarda otra vez.",
+        "input_locked" => "This input is locked. / Esta entrada está bloqueada.",
+        "invalid_channel_patch" => "The daemon does not accept this patch. / El servidor no acepta este mapa.",
+        "not_patched" | "channel_count_changed" => "The saved patch is another one by now. Check it and save again. / El mapa guardado ya es otro. Revísalo y guarda otra vez.",
+        _ => mixer_desk_reason(issue),
+    }
+}
+
+/// What a map amounts to.
+priv fn channel_patch_text(map: Option<freemix.protocol.ChannelPatchMap>) -> freemix.ui.GuideText {
+    let .Some(m) = map else { return freemix.ui.guide_text(freemix.protocol.channel_patch_label(.None), "formato de la fuente") }
+    let .Ok(sum) = (try m.summary()) else { return freemix.ui.guide_text("not valid", "no válido") }
+    let es = match sum.shape {
+        .Silent => "silencio",
+        .Mono { source } => "mono, canal ${source.to_u64() + 1}",
+        .Pair { left, right } => "canales ${left.to_u64() + 1}+${right.to_u64() + 1}",
+        .Embedded { pair } => "par SDI ${pair} (canales ${2 * pair.to_u64() - 1}+${2 * pair.to_u64()})",
+        .Downmix { layout } => "mezcla de ${freemix.protocol.channel_layout_text(layout)}",
+        .Custom => "a medida, ${sum.left} a la izquierda y ${sum.right} a la derecha",
+    }
+    es.push(" de ${sum.channels}")
+    if !(sum.shape is .Silent) {
+        if sum.left == 0 { es.push(", izquierda en silencio") }
+        if sum.right == 0 { es.push(", derecha en silencio") }
+    }
+    if sum.trimmed { es.push(", con ganancia") }
+    if sum.inverted { es.push(", con polaridad invertida") }
+    freemix.ui.guide_text(freemix.protocol.channel_patch_label(.Some(sum)), es)
+}
+
+priv fn channel_patch_title(tag: i64, again: bool = false) -> freemix.ui.GuideText {
+    if again { return freemix.ui.guide_text("Press again", "Pulsa otra vez") }
+    let (en, es) = match tag {
+        CP_OPEN => ("Channel patch…", "Canales…"),
+        CP_CLOSE => ("Back to mixer", "Al mezclador"),
+        CP_BACK => ("Previous", "Anterior"),
+        CP_NEXT => ("Next", "Siguiente"),
+        CP_PRESET => ("Use preset", "Usar ajuste"),
+        CP_SAVE => ("Save patch", "Guardar mapa"),
+        CP_DISCARD => ("Discard", "Descartar"),
+        _ => ("Keep mine", "Conservar"),
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+priv fn channel_patch_header(s: MixerDeskState, data: MixerDeskData) -> freemix.ui.GuideText {
+    let .Some(i) = channel_patch_place(data, s.patch.input) else { return freemix.ui.guide_text("Channel patch", "Mapa de canales") }
+    let en = "Channel patch   ·   Input ${i + 1} of ${data.view.catalogue.len()}: ${data.view.catalogue[i].name}"
+    let es = "Mapa de canales   ·   Entrada ${i + 1} de ${data.view.catalogue.len()}: ${data.view.catalogue[i].name}"
+    let mine = channel_patch_dirty(s, s.patch.input)
+    if mine {
+        en.push("   ·   unsaved")
+        es.push("   ·   sin guardar")
+    }
+    let others = channel_patch_unsaved(s) - (if mine { 1 } else { 0 })
+    if others > 0 {
+        en.push("   ·   ${others} more unsaved")
+        es.push("   ·   ${others} más sin guardar")
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+/// The saved map, and the one that Save would make.
+priv fn channel_patch_status(s: MixerDeskState) -> freemix.ui.GuideText {
+    let input = s.patch.input
+    let i = channel_patch_draft(s, input)
+    let saved: Option<freemix.protocol.ChannelPatchMap> = .None
+    if i is .Some(at) { saved = s.patch.drafts[at].base.clone() }
+    else if s.patch.seen is .Some(seen) && seen.input == input { saved = seen.map.clone() }
+    else { return freemix.ui.guide_text("", "") }
+    let old = channel_patch_text(saved)
+    let en = "Saved: ${old.en}"
+    let es = "Guardado: ${old.es}"
+    if channel_patch_dirty(s, input) && channel_patch_goal(channel_patch_values(s, input)) is .Ok(goal) {
+        let new = channel_patch_text(goal)
+        en.push("   ·   Yours: ${new.en}")
+        es.push("   ·   Tuyo: ${new.es}")
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+priv fn channel_patch_hint(s: MixerDeskState, data: MixerDeskData) -> str {
+    let input = s.patch.input
+    if s.patch.armed.is_some() { return "This drops your unsaved patch. Press again to do it. / Se perderá tu mapa sin guardar. Pulsa otra vez." }
+    if !s.patch.note.is_empty() && s.patch.warn { return s.patch.note.clone() }
+    let why = channel_patch_blocked(s, data)
+    if !why.is_empty() { return why }
+    if channel_patch_sending(s, input) { return "Saving the patch. / Guardando el mapa." }
+    if channel_patch_dirty(s, input) {
+        if channel_patch_plan(s, data) is .Err(reason) { return reason }
+        let values = channel_patch_values(s, input)
+        if channel_patch_spare(values) { return "Channels above the chosen count are left out when you save. / Al guardar se omiten los canales que superan el número elegido." }
+        if channel_patch_goal(values) is .Ok(goal) && goal is .Some(map) && !(map.routes.any { r => r.gain_millidb > freemix.protocol.MIN_CHANNEL_PATCH_GAIN_MILLIDB }) {
+            return "THIS SILENCES THE INPUT once you save. / ESTO SILENCIA LA ENTRADA al guardar."
+        }
+        return "Not live yet. Saving restarts the input's delay and filters, which can be audible. / Aún no suena. Guardar reinicia el retardo y los filtros, y puede oírse."
+    }
+    if !s.patch.note.is_empty() { return s.patch.note.clone() }
+    if channel_patch_count(channel_patch_values(s, input)) == 0 { return "Set the source's exact channel count, or use a preset. / Indica el número exacto de canales de la fuente o usa un ajuste." }
+    "The count must match the source exactly, or the input is silent. / El número debe coincidir con la fuente; si no, la entrada queda en silencio."
+}
+
+// ---- Help and menu -------------------------------------------------------
+
+/// For `guide_actions`.
+priv fn channel_patch_entries(mut o: Vec<GuideEntry>) {
+    guide_add(mut o, "patch.open", CP_OPEN, 1, .Open, "Channel patch", "Mapa de canales", "Shows which source channels the chosen input hears.", "Muestra qué canales de la fuente oye la entrada elegida.")
+    guide_add(mut o, "patch.close", CP_CLOSE, 1, .Open, "Back to mixer", "Volver al mezclador", "Shows the faders again. Unsaved patches stay.", "Muestra otra vez los faders. Los mapas sin guardar se conservan.")
+    guide_add(mut o, "patch.back", CP_BACK, 1, .Open, "Patch previous input", "Mapa de la entrada anterior", "Shows the input before. Unsaved patches stay.", "Muestra la entrada anterior. Los mapas sin guardar se conservan.")
+    guide_add(mut o, "patch.next", CP_NEXT, 1, .Open, "Patch next input", "Mapa de la entrada siguiente", "Shows the next input. Unsaved patches stay.", "Muestra la entrada siguiente. Los mapas sin guardar se conservan.")
+    guide_add(mut o, "patch.preset", CP_PRESET, 1, .Edit, "Use patch preset", "Usar mapa predefinido", "Fills in the chosen preset. Save makes it live.", "Rellena el ajuste elegido. Guardar lo pone en directo.")
+    guide_add(mut o, "patch.save", CP_SAVE, 1, .Edit, "Save channel patch", "Guardar mapa de canales", "Applies the patch to the live sound. Undo takes it back.", "Aplica el mapa al sonido en directo. Deshacer lo revierte.")
+    guide_add(mut o, "patch.discard", CP_DISCARD, 1, .Open, "Discard channel patch", "Descartar mapa de canales", "Press twice to go back to the saved patch.", "Pulsa dos veces para volver al mapa guardado.")
+    guide_add(mut o, "patch.keep", CP_KEEP, 1, .Edit, "Keep my channel patch", "Conservar mi mapa de canales", "Keeps your patch over another operator's. Then save.", "Conserva tu mapa frente al de otro operador. Luego guarda.")
+}
+
+/// The fields without a tag. The last six repeat for each channel.
+priv const CHANNEL_PATCH_FIELDS: [str; 9] = ["patch.input", "patch.channels", "patch.presets", "patch.left", "patch.left.gain", "patch.left.invert",
+    "patch.right", "patch.right.gain", "patch.right.invert"]
+
+/// For `guide_fields`.
+priv fn channel_patch_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "patch.input", .Open, "Input to patch", "Entrada del mapa", "A dot marks an input with an unsaved patch.", "Un punto marca una entrada con un mapa sin guardar.")
+    guide_field(mut o, "patch.channels", .Edit, "Source channels", "Canales de la fuente", "1 to 16, exactly as many as the source sends. Any other count is silent.", "De 1 a 16, exactamente los que envía la fuente. Con otro número no hay sonido.")
+    guide_field(mut o, "patch.presets", .Open, "Patch presets", "Mapas predefinidos", "Pairs, mono, downmixes and SDI pairs. Use preset fills it in.", "Pares, mono, mezclas y pares SDI. Usar ajuste lo rellena.")
+    guide_field(mut o, "patch.left", .Edit, "Channel {n} to left", "Canal {n} a la izquierda", "Sends this source channel to the left side.", "Envía este canal de la fuente al lado izquierdo.")
+    guide_field(mut o, "patch.left.gain", .Edit, "Channel {n} left gain in dB", "Ganancia izquierda del canal {n} en dB", "-96 to 12. -96 is silent.", "De -96 a 12. Con -96 no suena.")
+    guide_field(mut o, "patch.left.invert", .Edit, "Invert channel {n} on the left", "Invertir el canal {n} a la izquierda", "Flips the polarity on this side.", "Invierte la polaridad en este lado.")
+    guide_field(mut o, "patch.right", .Edit, "Channel {n} to right", "Canal {n} a la derecha", "Sends this source channel to the right side.", "Envía este canal de la fuente al lado derecho.")
+    guide_field(mut o, "patch.right.gain", .Edit, "Channel {n} right gain in dB", "Ganancia derecha del canal {n} en dB", "-96 to 12. -96 is silent.", "De -96 a 12. Con -96 no suena.")
+    guide_field(mut o, "patch.right.invert", .Edit, "Invert channel {n} on the right", "Invertir el canal {n} a la derecha", "Flips the polarity on this side.", "Invierte la polaridad en este lado.")
+}
+
+/// For the Mixer menu, after `mixer_desk_menu`.
+priv fn channel_patch_menu() -> Vec<MenuRow> {
+    [menu_row("Channel Patch", CP_OPEN), menu_row("Back to Mixer", CP_CLOSE), menu_row("Patch Previous Input", CP_BACK), menu_row("Patch Next Input", CP_NEXT),
+        menu_row("Use Patch Preset", CP_PRESET), menu_row("Save Channel Patch", CP_SAVE), menu_row("Discard Channel Patch", CP_DISCARD),
+        menu_row("Keep My Channel Patch", CP_KEEP)].to_vec()
+}
