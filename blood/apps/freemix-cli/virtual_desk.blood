@@ -195,7 +195,7 @@ priv fn virtual_desk_ask(fd: std.os.Fd, mut w: RemoteWire, query: freemix.protoc
     let line = freemix.protocol.encode_client_line(.VirtualDeskRequest(request.clone())) catch {
         _ => fail CliFailure.domain("invalid virtual set query")
     }
-    remote_write(fd, w, line)?
+    remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         if frame is .Server(.VirtualDesk(msg)) && msg.request_id == request.request_id {
             if !msg.answers(request) || w.server != .Some(msg.server.clone()) {

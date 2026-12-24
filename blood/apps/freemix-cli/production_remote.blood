@@ -50,7 +50,7 @@ priv fn script_ask(fd: std.os.Fd, mut w: RemoteWire, script: Option<u64>, page: 
     let line = freemix.protocol.encode_client_line(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest { request_id: id.clone(), script, page })) catch {
         _ => fail CliFailure.domain("invalid script query")
     }
-    remote_write(fd, w, line)?
+    remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         if frame is .Server(.ScriptDesk(msg)) && msg.request_id == id {
             let fits = match msg.reply {
@@ -158,7 +158,7 @@ priv fn clock_ask(fd: std.os.Fd, mut w: RemoteWire, offset: u64, until: u64) -> 
     let line = freemix.protocol.encode_client_line(.ClockDeskRequest(freemix.protocol.ClockDeskRequest {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(), offset,
     })) catch { _ => fail CliFailure.domain("invalid clock query") }
-    remote_write(fd, w, line)?
+    remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         if frame is .Server(.ClockDesk(msg)) && msg.request_id == id {
             if msg.offset != offset { fail CliFailure.domain("the daemon answered another clock query") }
@@ -225,7 +225,7 @@ priv fn feed_ask(fd: std.os.Fd, mut w: RemoteWire, ask: freemix.protocol.FeedDes
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     let request = freemix.protocol.FeedDeskRequest { request_id: remote_id()?, ask: ask.clone() }
     let line = freemix.protocol.encode_client_line(.FeedDeskRequest(request.clone())) catch { _ => fail CliFailure.domain("invalid feed query") }
-    remote_write(fd, w, line)?
+    remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         if frame is .Server(.FeedDesk(msg)) && msg.request_id == request.request_id {
             if !msg.answers(request) || w.server != .Some(msg.server.clone()) { fail CliFailure.domain("the daemon answered another feed query") }
@@ -256,7 +256,7 @@ priv fn feed_submit(fd: std.os.Fd, mut w: RemoteWire, order: freemix.protocol.Fe
     let request = freemix.protocol.FeedDeskRequest { request_id: remote_id()?, ask: .Change { order: order.clone() } }
     let line = freemix.protocol.encode_client_line(.FeedDeskRequest(request.clone())) catch { _ => fail CliFailure.domain("invalid feed change") }
     w.sent = true
-    remote_write(fd, w, line)?
+    remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         if frame is .Server(.FeedDesk(msg)) && msg.request_id == request.request_id {
             if !msg.answers(request) || w.server != .Some(msg.server.clone()) { fail remote_fault(w, "the daemon sent an answer that does not fit") }

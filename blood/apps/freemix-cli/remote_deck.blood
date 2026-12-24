@@ -109,7 +109,7 @@ priv fn deck_ask(fd: std.os.Fd, mut w: RemoteWire, reels: bool, until: u64) -> O
         .ReelStatusRequest(freemix.protocol.ReelStatusRequest { request_id: id.clone() })
     } else { .ReplayStatusRequest(freemix.protocol.ReplayStatusRequest { request_id: id.clone() }) }
     let line = freemix.protocol.encode_client_line(request) catch { _ => fail CliFailure.domain("invalid status request") }
-    remote_write(fd, w, line)?
+    remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         match frame {
             .Server(.ReplayStatus(s)) if !reels && s.request_id == .Some(id.clone()) =>

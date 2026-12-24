@@ -102,7 +102,7 @@ priv fn delay_ask(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> freemix.proto
     let line = freemix.protocol.encode_client_line(.LiveDelayStatusRequest(freemix.protocol.LiveDelayStatusRequest { request_id: id.clone() })) catch {
         _ => fail CliFailure.domain("invalid live delay query")
     }
-    remote_write(fd, w, line)?
+    remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         if frame is .Server(.LiveDelayStatus(status)) && status.request_id == id {
             if w.server != .Some(status.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
@@ -122,7 +122,7 @@ priv fn delay_send(fd: std.os.Fd, mut w: RemoteWire, req: freemix.protocol.LiveD
     let line = freemix.protocol.encode_client_line(.LiveDelayRequest(req.clone())) catch { _ => fail CliFailure.domain("invalid live delay order") }
     let lost = CliFailure { code: 3, message: "the live delay order was sent but not answered. ${repeat}" }
     w.sent = true
-    if (try remote_write(fd, w, line)).is_err() { fail lost.clone() }
+    if (try remote_write(fd, w, line, until)).is_err() { fail lost.clone() }
     loop {
         let next = remote_next(fd, mut w, until) catch { _ => fail lost.clone() }
         let .Some(frame) = next else { fail lost.clone() }

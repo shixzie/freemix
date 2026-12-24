@@ -1,0 +1,65 @@
+namespace freemix_cli_main
+
+// All network operations in these tests use DtNet's in-memory connection.
+priv layer RemoteBlocked: std.sys.Net needs { std.sys.Net } {
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _offset: u64) -> u64 fails { std.sys.IoError } {
+        fail dt_io(.WouldBlock)
+    }
+    ..
+}
+
+test "remote limits: a peer that stops reading cannot hold the CLI past the deadline" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        provide { DtNet } { provide { RemoteBlocked } {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            let wire = RemoteWire { rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .None, sent: false, secrets: [] }
+            let start = remote_now()
+            assert (try remote_write(fd, wire, "hello", start + 17)) is .Err(e) && e.code == 1
+            assert remote_now() == start + 17
+            wire.sent = true
+            assert (try remote_write(fd, wire, "second", start + 24)) is .Err(e) && e.code == 3
+            assert remote_now() == start + 24
+        } }
+        assert DtDaemon.counts() == (1, 1)
+    }
+}
+
+test "remote limits: short writes deliver a single complete preview and receipt" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, DtMemory(dt_show()) } {
+        provide { DtNet } {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            let wire = RemoteWire { rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .None, sent: false, secrets: [] }
+            let until = remote_now() + 500
+            let snapshot = remote_hello(fd, mut wire, "private", .Operator, until)?
+            let payload = freemix.protocol.CommandPayload.SelectPreview { input: freemix.protocol.WireInputId { value: 3 } }
+            assert remote_submit(fd, mut wire, payload, .Some(snapshot.revision), until)? == 6
+            assert DtDaemon.commands().len() == 1 && DtDaemon.commands()[0].payload == payload
+        }
+        assert DtDaemon.counts() == (1, 1)
+    }
+}
+
+test "remote limits: a silent reader reaches its deadline exactly and a foreign heartbeat ends the session" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        provide { DtNet } {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            let server = freemix.control.ControlConfig.default_server()
+            let wire = RemoteWire { rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .Some(server.clone()), sent: false, secrets: [] }
+            let start = remote_now()
+            assert remote_next(fd, mut wire, start + 23)?.is_none()
+            assert remote_now() == start + 23
+            server.log_id = "other-log"
+            let beat = freemix.protocol.HeartbeatMessage { server, sequence: 1, sent_at_ms: 3, last_applied: .None }
+            wire.lines = [dt_line(.Heartbeat(beat))]
+            // A call that has already expired must not consume a record
+            // belonging to the next poll.
+            assert remote_next(fd, mut wire, start + 23)?.is_none() && wire.lines.len() == 1
+            wire.sent = true
+            assert (try remote_next(fd, mut wire, start + 60)) is .Err(e) && e.code == 3 && e.message.contains("changed")
+            assert DtDaemon.commands().is_empty()
+        }
+    }
+}

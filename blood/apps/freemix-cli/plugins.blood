@@ -195,7 +195,7 @@ priv fn plugin_ask(fd: std.os.Fd, mut w: RemoteWire, query: freemix.protocol.Plu
     let line = freemix.protocol.encode_client_line(.PluginDeskRequest(freemix.protocol.PluginDeskRequest { request_id: id.clone(), query })) catch {
         _ => fail CliFailure.domain("invalid plugin query")
     }
-    remote_write(fd, w, line)?
+    remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         if frame is .Server(.PluginDesk(msg)) && msg.request_id == id {
             let fits = match (query, msg.reply) {
@@ -269,7 +269,7 @@ priv fn plugin_restart_send(fd: std.os.Fd, mut w: RemoteWire, chain: freemix.pro
     })) catch { _ => fail CliFailure.domain("invalid plugin restart") }
     let lost = CliFailure { code: 3, message: "the restart was sent but not answered. Read `plugins` before you restart it again" }
     w.sent = true
-    if (try remote_write(fd, w, line)).is_err() { fail lost.clone() }
+    if (try remote_write(fd, w, line, until)).is_err() { fail lost.clone() }
     loop {
         let next = remote_next(fd, mut w, until) catch { _ => fail lost.clone() }
         let .Some(frame) = next else { fail lost.clone() }

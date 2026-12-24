@@ -52,14 +52,29 @@ priv fn remote_text(w: RemoteWire, text: str) -> str {
     remote_clean(text)
 }
 
-priv fn remote_write(fd: std.os.Fd, w: RemoteWire, text: str) needs { std.sys.Net } fails { CliFailure } {
-    let bytes = std.bytes.of_str(text)
-    try {
-        std.sys.Net.set_nonblocking(fd, false)?
-        std.sys.Net.send(fd, bytes.view_of())?
-        std.sys.Net.set_nonblocking(fd, true)?
-    } catch {
-        _ => fail remote_fault(w, "the control connection was lost")
+/// A peer that stops reading cannot stall a command, a heartbeat or the
+/// agent's stdio loop. The same monotonic deadline covers every short write.
+priv fn remote_write(fd: std.os.Fd, w: RemoteWire, text: str, until: u64)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { CliFailure } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    let offset = 0u64
+    while offset < bytes.len() {
+        let now = remote_now()
+        if now >= until { fail remote_fault(w, "the control write timed out") }
+        match (try std.sys.Net.send_from(fd, bytes, offset)) {
+            .Ok(n) => {
+                if n == 0 || n > bytes.len() - offset { fail remote_fault(w, "the control connection was lost") }
+                offset += n
+            }
+            .Err(error) => {
+                if error.kind != .WouldBlock { fail remote_fault(w, "the control connection was lost") }
+                let left = until.saturating_sub(remote_now())
+                if left == 0 { fail remote_fault(w, "the control write timed out") }
+                let pause = std.num.min<u64>(REMOTE_POLL_MS.to_u64(), left)
+                std.tasks.sleep(std.time.millis(pause.to_i64())) catch { _ => fail remote_fault(w, "cancelled") }
+            }
+        }
     }
 }
 
@@ -67,17 +82,22 @@ priv fn remote_write(fd: std.os.Fd, w: RemoteWire, text: str) needs { std.sys.Ne
 priv fn remote_next(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> Option<freemix.client.InboundFrame>
     needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { CliFailure } {
     loop {
-        while w.lines.try_remove(0) is .Some(line) {
+        while !w.lines.is_empty() {
+            if remote_now() >= until { return .None }
+            let .Some(line) = w.lines.try_remove(0) else { break }
             let frame = freemix.client.decode_inbound_line(line) catch {
                 _ => fail remote_fault(w, "the daemon sent an invalid control record")
             }
             if frame is .Server(.Heartbeat(beat)) {
+                if w.server != .Some(beat.server.clone()) {
+                    fail remote_fault(w, "the control session changed")
+                }
                 let ack = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
                     freemix.protocol.HeartbeatAcknowledgementMessage {
                         server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: remote_now(),
                     },
                 )) catch { _ => fail remote_fault(w, "the daemon sent an invalid heartbeat") }
-                remote_write(fd, w, ack)?
+                remote_write(fd, w, ack, until)?
                 continue
             }
             return .Some(frame)
@@ -96,7 +116,10 @@ priv fn remote_next(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> Option<free
             }
             .Err(error) => {
                 if error.kind != .WouldBlock { fail remote_fault(w, "the control connection was lost") }
-                std.tasks.sleep(std.time.millis(REMOTE_POLL_MS)) catch { _ => fail remote_fault(w, "cancelled") }
+                let left = until.saturating_sub(remote_now())
+                if left == 0 { return .None }
+                let pause = std.num.min<u64>(REMOTE_POLL_MS.to_u64(), left)
+                std.tasks.sleep(std.time.millis(pause.to_i64())) catch { _ => fail remote_fault(w, "cancelled") }
             }
         }
     }
@@ -111,7 +134,8 @@ priv fn remote_hello(
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
         client_type: .Cli, desired_role: role, resume_cursor: .None,
     })) catch { _ => fail CliFailure.domain("invalid handshake") }
-    remote_write(fd, w, "Bearer ${token}\n${hello}")?
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => fail remote_fault(w, "could not set up the control connection") }
+    remote_write(fd, w, "Bearer ${token}\n${hello}", until)?
     let revision: Option<u64> = .None
     while remote_next(fd, mut w, until)? is .Some(frame) {
         match frame {
@@ -191,7 +215,7 @@ priv fn remote_submit(
         expected_revision: expected, deadline_ms: .None, payload: payload.clone(),
     })) catch { _ => fail CliFailure.domain("invalid command") }
     w.sent = true
-    remote_write(fd, w, line)?
+    remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         match frame {
             .CommandResult(.Accepted { id: got, revision, .. }) if got == id => {

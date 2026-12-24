@@ -66,7 +66,7 @@ priv fn mic_ask(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> freemix.protoco
     let line = freemix.protocol.encode_client_line(.MicDeskRequest(freemix.protocol.MicDeskRequest { request_id: id.clone() })) catch {
         _ => fail CliFailure.domain("invalid microphone query")
     }
-    remote_write(fd, w, line)?
+    remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         if frame is .Server(.MicDesk(msg)) && msg.request_id == id {
             if w.server != .Some(msg.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }

@@ -37,7 +37,7 @@ priv fn ptz_ask(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> freemix.protoco
     let line = freemix.protocol.encode_client_line(.PtzDeskRequest(freemix.protocol.PtzDeskRequest { request_id: id.clone() })) catch {
         _ => fail CliFailure.domain("invalid PTZ query")
     }
-    remote_write(fd, w, line)?
+    remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         if frame is .Server(.PtzDesk(status)) && status.request_id == id {
             if w.server != .Some(status.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
@@ -59,7 +59,7 @@ priv fn ptz_send(fd: std.os.Fd, mut w: RemoteWire, cmd: freemix.protocol.PtzComm
         request_id: id.clone(), expected_revision: expected, deadline_ms: .None, command: cmd,
     })) catch { _ => fail CliFailure.domain("invalid PTZ command") }
     w.sent = true
-    remote_write(fd, w, line)?
+    remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         match frame {
             .CommandResult(.Accepted { id: got, revision, .. }) if got == id => {

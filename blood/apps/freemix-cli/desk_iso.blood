@@ -60,7 +60,7 @@ priv fn iso_ask(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> freemix.protoco
     let line = freemix.protocol.encode_client_line(.IsoDeskRequest(freemix.protocol.IsoDeskRequest { request_id: id.clone() })) catch {
         _ => fail CliFailure.domain("invalid ISO query")
     }
-    remote_write(fd, w, line)?
+    remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         if frame is .Server(.IsoDesk(status)) && status.request_id == id {
             if w.server != .Some(status.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
@@ -79,7 +79,7 @@ priv fn iso_submit(fd: std.os.Fd, mut w: RemoteWire, req: freemix.protocol.IsoCo
     needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { CliFailure } {
     let line = freemix.protocol.encode_client_line(.IsoControlRequest(req.clone())) catch { _ => fail CliFailure.domain("invalid ISO command") }
     w.sent = true
-    remote_write(fd, w, line)?
+    remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         match frame {
             .CommandResult(.Accepted { id, revision, .. }) if id == req.request_id => {

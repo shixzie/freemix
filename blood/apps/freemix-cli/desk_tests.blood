@@ -99,7 +99,11 @@ priv fn DtState.command(mut s: DtState, c: freemix.protocol.CommandMessage) -> s
         return ""
     }
     // A repeated key gets its first receipt before anything else is checked.
-    for row in s.prod.done { if row.0 == c.idempotency_key { return pt_result(.Accepted { id: row.1.clone(), revision: row.2, scheduled_frame: .None }) } }
+    for row in s.prod.done {
+        if row.0 != c.idempotency_key { continue }
+        if row.1 != c.id { return pt_result(dt_refused(c.id, s.revision, "conflict", "key reused")) }
+        return pt_result(.Accepted { id: row.1.clone(), revision: row.2, scheduled_frame: .None })
+    }
     if s.race {
         s.race = false
         s.revision += 1
@@ -112,7 +116,7 @@ priv fn DtState.command(mut s: DtState, c: freemix.protocol.CommandMessage) -> s
             .Mixer { operation } => freemix.control.mixer_plan(operation, s.show),
             .MicAutomix { operation } => mt_plan(s.show, operation),
             .Plugins { operation } => pn_plan(s.show, s.role, operation),
-            _ => .Err(freemix.control.ControlRefusal.invalid("payload", "unexpected", "unexpected")),
+            _ => freemix.control.command_payload_to_engine_plan(c.payload, s.show, s.show.current_frame),
         }
         match plan {
             .Err(why) => dt_refused(c.id, s.revision, why.code, why.message),
@@ -332,7 +336,12 @@ priv layer DtNet: std.sys.Net needs { DtDaemon } {
     fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail dt_io(.Invalid) }
     fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail dt_io(.Invalid) }
     fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { fail dt_io(.Invalid) }
-    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { fail dt_io(.Invalid) }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError } {
+        if offset >= tx.len() { fail dt_io(.Invalid) }
+        let n = std.num.min<u64>(tx.len() - offset, 47)
+        DtDaemon.hear(tx.view_range(offset, offset + n))
+        n
+    }
     fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail dt_io(.Invalid) }
     fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }

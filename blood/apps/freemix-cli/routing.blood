@@ -138,7 +138,7 @@ priv fn remote_inventory(fd: std.os.Fd, mut w: RemoteWire, json: bool, until: u6
         freemix.protocol.DisplayInventoryRequest { request_id: id.clone() })) catch {
         _ => fail CliFailure.domain("invalid inventory request")
     }
-    remote_write(fd, w, line)?
+    remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         if frame is .Server(.DisplayInventory(answer)) && answer.request_id == id {
             if json { return "${std.json.encode(answer.inventory)}\n" }

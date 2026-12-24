@@ -104,7 +104,7 @@ priv fn guest_ask(fd: std.os.Fd, mut w: RemoteWire, action: freemix.protocol.Gue
     let line = freemix.protocol.encode_client_line(.GuestLobby(freemix.protocol.GuestLobbyRequest { request_id: id.clone(), action: action.clone() })) catch {
         _ => fail CliFailure.domain("invalid guest command")
     }
-    if (try remote_write(fd, w, line)).is_err() { fail lost.clone() }
+    if (try remote_write(fd, w, line, until)).is_err() { fail lost.clone() }
     loop {
         let next = remote_next(fd, mut w, until) catch { _ => fail lost.clone() }
         let .Some(frame) = next else { fail lost.clone() }
@@ -197,7 +197,7 @@ priv fn talk_ask(fd: std.os.Fd, mut w: RemoteWire, action: freemix.protocol.Talk
     let line = freemix.protocol.encode_client_line(.Talkback(freemix.protocol.TalkbackRequest { request_id: id.clone(), action: action.clone() })) catch {
         _ => fail CliFailure.domain("invalid talk command")
     }
-    if (try remote_write(fd, w, line)).is_err() { fail lost.clone() }
+    if (try remote_write(fd, w, line, until)).is_err() { fail lost.clone() }
     loop {
         let next = remote_next(fd, mut w, until) catch { _ => fail lost.clone() }
         let .Some(frame) = next else { fail lost.clone() }
