@@ -1,0 +1,168 @@
+namespace freemix.process
+
+// Simulated children and a simulated clock: no process, signal or descriptor exists here.
+
+@derive(Copy, Eq)
+priv enum SimEnds { AtOnce, OnTerm, OnKill, Never }
+
+priv struct SimKid {
+    pid: i32
+    ends: SimEnds
+    /// Passes it takes to die after its signal.
+    slow: u64 = 0
+    dying: bool = false
+    looks: u64 = 0
+    terms: u64 = 0
+    kills: u64 = 0
+    reaped: bool = false
+}
+
+priv struct SimHost {
+    kids: Vec<SimKid> = []
+    now_ns: u64 = 0
+    slept_ns: u64 = 0
+    naps: u64 = 0
+    /// What each sleep adds to the clock instead of its own length.
+    step: Option<u64> = .None
+    /// A reaped number was looked at or signalled again.
+    misused: bool = false
+}
+
+priv shareable service SimStage {
+    fn put(kids: Vec<SimKid>)
+    fn step(ns: u64)
+    fn look() -> SimHost
+    fn see(pid: i32) -> bool
+    fn hit(pid: i32, sig: i32)
+    fn now() -> u64
+    fn nap(ns: u64)
+}
+
+priv layer SimMemory: SimStage {
+    let state: std.sync.Mutex<SimHost> = std.sync.Mutex.new(SimHost {})
+    fn put(kids: Vec<SimKid>) { state.with { mut s => s.kids = kids.clone() } }
+    fn step(ns: u64) { state.with { mut s => s.step = .Some(ns) } }
+    fn look() -> SimHost { state.with { s => s.clone() } }
+    fn see(pid: i32) -> bool {
+        state.with { mut s =>
+            let gone = false
+            let misused = false
+            for k in mut s.kids {
+                if k.pid != pid { continue }
+                if k.reaped { misused = true }
+                k.looks += 1
+                if k.ends == .AtOnce || (k.dying && k.slow == 0) { k.reaped = true }
+                else if k.dying { k.slow -= 1 }
+                gone = k.reaped
+            }
+            if misused { s.misused = true }
+            gone
+        }
+    }
+    fn hit(pid: i32, sig: i32) {
+        state.with { mut s =>
+            let misused = false
+            for k in mut s.kids {
+                if k.pid != pid { continue }
+                if k.reaped { misused = true }
+                if sig == SIGTERM { k.terms += 1 } else { k.kills += 1 }
+                if (sig == SIGTERM && k.ends == .OnTerm) || (sig == std.sys.SIGKILL && k.ends != .Never) { k.dying = true }
+            }
+            if misused { s.misused = true }
+        }
+    }
+    fn now() -> u64 { state.with { s => s.now_ns } }
+    fn nap(ns: u64) {
+        state.with { mut s =>
+            s.naps += 1
+            s.slept_ns += ns
+            s.now_ns += s.step ?? ns
+        }
+    }
+}
+
+priv layer SimExits: ChildExits needs { SimStage } {
+    fn reap(pid: i32) -> bool { SimStage.see(pid) }
+    fn signal(pid: i32, sig: i32) { SimStage.hit(pid, sig) }
+}
+
+priv layer SimTime: std.sys.Clock needs { SimStage } {
+    fn now() -> u64 { SimStage.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { SimStage.nap(d.ns.to_u64()) }
+}
+
+priv fn sim_kids(count: u64, ends: SimEnds) -> Vec<SimKid> {
+    let kids: Vec<SimKid> = []
+    for i in 0..count { kids.push(SimKid { pid: (100 + i).to_i32(), ends }) }
+    kids
+}
+
+/// Closes `kids` and returns who is left.
+priv fn sim_close(kids: Vec<SimKid>) -> Vec<i32> needs { SimStage, ChildExits, std.sys.Clock } {
+    SimStage.put(kids)
+    let left: Vec<i32> = []
+    for k in kids { left.push(k.pid) }
+    close_all(mut left)
+    left
+}
+
+test "process close: willing children are reaped after SIGTERM alone, and ended ones get no signal" {
+    provide { SimMemory } { provide { SimExits, SimTime } {
+        assert sim_close([]).is_empty() && SimStage.look().naps == 0
+        let kids = sim_kids(3, .OnTerm)
+        kids[1].ends = .AtOnce
+        kids[2].slow = 4
+        assert sim_close(kids).is_empty()
+        let s = SimStage.look()
+        assert s.kids.all({ k => k.reaped && k.kills == 0 }) && !s.misused
+        assert s.kids[0].terms == 1 && s.kids[1].terms == 0 && s.kids[2].terms == 1
+        // The slow one needs five more passes; the others left after one and two.
+        assert s.kids[0].looks == 2 && s.kids[1].looks == 1 && s.kids[2].looks == 6 && s.naps == 5
+    } }
+}
+
+test "process close: children that ignore SIGTERM are killed together when its time is over" {
+    provide { SimMemory } { provide { SimExits, SimTime } {
+        let kids = sim_kids(PROC_MAX_CHILDREN, .OnKill)
+        kids[7].ends = .OnTerm
+        assert sim_close(kids).is_empty()
+        let s = SimStage.look()
+        assert !s.misused && s.kids.all({ k => k.reaped && k.terms == 1 })
+        assert s.kids[7].kills == 0 && s.kids[0].kills == 1 && s.kids[63].kills == 1
+        // One wait for all of them, not one each.
+        assert s.now_ns == CLOSE_TERM_NS + CLOSE_REST_NS
+    } }
+}
+
+test "process close: children the system cannot end share one deadline and hold up nobody" {
+    provide { SimMemory } { provide { SimExits, SimTime } {
+        let kids = sim_kids(PROC_MAX_CHILDREN, .Never)
+        kids[63].ends = .OnTerm
+        kids[62].ends = .OnKill
+        let left = sim_close(kids)
+        let s = SimStage.look()
+        assert left.len() == 62 && !left.contains(162) && !left.contains(163) && !s.misused
+        assert s.now_ns == CLOSE_TERM_NS + CLOSE_KILL_NS && s.kids[63].looks == 2 && s.kids[63].kills == 0
+        assert s.kids[62].reaped && s.kids[62].kills == 1
+        // Equal looks, and SIGKILL repeated for whoever is left.
+        assert s.kids[0].looks == s.kids[61].looks && s.kids[0].terms == 1 && s.kids[0].kills > 1
+    } }
+}
+
+test "process close: a clock that stands still or jumps changes neither the order nor the bound" {
+    provide { SimMemory } { provide { SimExits, SimTime } {
+        SimStage.step(0)
+        assert sim_close(sim_kids(2, .Never)).len() == 2
+        let still = SimStage.look()
+        assert still.now_ns == 0 && still.slept_ns == CLOSE_TERM_NS + CLOSE_KILL_NS && still.kids[1].kills > 1
+    } }
+    provide { SimMemory } { provide { SimExits, SimTime } {
+        // The first sleep takes an hour. SIGKILL still gets a pass to be answered in.
+        SimStage.step(3_600_000_000_000)
+        assert sim_close(sim_kids(2, .OnKill)).is_empty()
+        let s = SimStage.look()
+        assert s.naps == 2 && s.kids[0].terms == 1 && s.kids[0].kills == 1 && s.kids[1].reaped && !s.misused
+    } }
+}

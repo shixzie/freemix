@@ -1,0 +1,54 @@
+namespace freemix.process
+
+// Ending all children at once when their layer closes. One pass looks at every child without
+// waiting, so a child that hangs delays none of the others.
+
+priv const SIGTERM: i32 = 15
+/// How long all children together have after SIGTERM, and then after SIGKILL.
+priv const CLOSE_TERM_NS: u64 = 500_000_000
+priv const CLOSE_KILL_NS: u64 = 1_500_000_000
+priv const CLOSE_REST_NS: u64 = 5_000_000
+
+/// What `close_all` asks of the system. Neither operation waits.
+priv service ChildExits {
+    /// True once the child is reaped. Its number means nothing from then on.
+    fn reap(pid: i32) -> bool
+    /// Signals an unreaped child and its group.
+    fn signal(pid: i32, sig: i32)
+}
+
+/// Reaps every child in `left`: SIGTERM first, SIGKILL for those that outlast it. What remains in
+/// `left` could not be ended by the system in time.
+///
+/// Rests are counted as well as timed, so a clock that stands still cannot hold this up. SIGKILL's
+/// time starts with the first SIGKILL, so a clock that jumps cannot take it away.
+priv fn close_all(mut left: Vec<i32>) needs { ChildExits, std.sys.Clock } {
+    let force = false
+    let since = std.sys.Clock.now()
+    let rests: u64 = 0
+    while !left.is_empty() {
+        let i: u64 = 0
+        while i < left.len() {
+            // Reaped first: only a child still ours is ever signalled.
+            if ChildExits.reap(left[i]) {
+                let _ = left.try_remove(i)
+                continue
+            }
+            if force { ChildExits.signal(left[i], std.sys.SIGKILL) }
+            else if rests == 0 { ChildExits.signal(left[i], SIGTERM) }
+            i += 1
+        }
+        if left.is_empty() { return }
+        let window = if force { CLOSE_KILL_NS } else { CLOSE_TERM_NS }
+        let spent = std.num.max<u64>(std.sys.Clock.now().saturating_sub(since), rests * CLOSE_REST_NS)
+        if spent >= window {
+            if force { return }
+            force = true
+            since = std.sys.Clock.now()
+            rests = 0
+            continue
+        }
+        rests += 1
+        std.sys.Clock.sleep(std.time.nanos(std.num.min<u64>(CLOSE_REST_NS, window - spent)))
+    }
+}

@@ -5,7 +5,6 @@ priv const LIFT_MIN: i32 = 10
 priv const DUPFD_CLOEXEC: i32 = if std.os.linux() { 1030 } else { 67 }
 /// Darwin's POSIX_SPAWN_CLOEXEC_DEFAULT: the child keeps only descriptors its actions name.
 priv const SPAWN_CLOEXEC_DEFAULT: i16 = if std.os.linux() { 0 } else { 16384 }
-priv const SIGTERM: i32 = 15
 /// Syscalls one read or write may make, so a fast peer cannot hold the caller forever.
 priv const MAX_ROUNDS: u64 = 1024
 priv const STDERR_ROUNDS: u64 = 32
@@ -347,41 +346,50 @@ priv fn drain_stderr(mut c: Child) needs { std.os.Libc } {
 
 priv fn exited(c: Child) -> bool { c.phase is .Exited { .. } }
 
-/// Signals the child's group, or the child alone if that fails. The child is unreaped here, so
+/// Signals the group `pid` leads, or `pid` alone if that fails. The child must be unreaped, so
 /// neither number can have been reused.
-priv fn signal_group(c: Child, sig: i32) needs { std.sys.ProcSys } {
-    if exited(c) || c.pid <= 1 { return }
-    if std.sys.ProcSys.kill(0 - c.pid, sig) != 0 { let _ = std.sys.ProcSys.kill(c.pid, sig) }
+priv fn signal_pid(pid: i32, sig: i32) needs { std.sys.ProcSys } {
+    if pid <= 1 { return }
+    if std.sys.ProcSys.kill(0 - pid, sig) != 0 { let _ = std.sys.ProcSys.kill(pid, sig) }
 }
 
-/// Reaps the child if it has ended. Its group is killed while the unreaped leader still pins the
-/// group's number, so a helper it left behind can neither survive nor hold a pipe open.
-priv fn try_reap(mut c: Child) needs { std.sys.ProcSys } {
-    if exited(c) { return }
+priv fn signal_group(c: Child, sig: i32) needs { std.sys.ProcSys } {
+    if !exited(c) { signal_pid(c.pid, sig) }
+}
+
+/// Reaps `pid` if it has ended; None while it runs. Its group is killed while the unreaped leader
+/// still pins the group's number, so a helper it left behind can neither survive nor hold a pipe open.
+priv fn reap_pid(pid: i32) -> Option<ProcExit> needs { std.sys.ProcSys } {
     let info = std.sys.WaitSigInfo.zero()
     let options = std.sys.WEXITED | std.sys.WNOHANG | std.sys.WNOWAIT
-    let rc = try { std.sys.ProcSys.waitid(std.sys.P_PID, c.pid.to_u32(), mut info, options)? } catch {
-        std.os.Errno { code } => if code == std.os.ECHILD { -1 } else { return },
+    let rc = try { std.sys.ProcSys.waitid(std.sys.P_PID, pid.to_u32(), mut info, options)? } catch {
+        std.os.Errno { code } => if code == std.os.ECHILD { -1 } else { return .None },
     }
-    if rc < 0 {
-        c.phase = .Exited { exit: .Unknown }
-        return
-    }
-    if std.sys.decode_waitid_siginfo(std.os.linux(), info) is .None { return }
-    let _ = std.sys.ProcSys.kill(0 - c.pid, std.sys.SIGKILL)
+    if rc < 0 { return .Some(.Unknown) }
+    if std.sys.decode_waitid_siginfo(std.os.linux(), info) is .None { return .None }
+    let _ = std.sys.ProcSys.kill(0 - pid, std.sys.SIGKILL)
     let status = std.sys.SpawnStatus { value: 0 }
-    let pid = try { std.sys.ProcSys.wait(c.pid, mut status, std.sys.WNOHANG)? } catch {
+    let got = try { std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)? } catch {
         std.os.Errno { code } => if code == std.os.ECHILD { -1 } else { 0 },
     }
-    if pid == 0 { return }
-    let exit: ProcExit = if pid < 0 { .Unknown } else {
-        match std.sys.wait_exit(status.value) {
-            .Code { code } => .Code { code },
-            .Signal { number } => .Signal { number },
-            .Unknown => .Unknown,
-        }
+    if got == 0 { return .None }
+    if got < 0 { return .Some(.Unknown) }
+    match std.sys.wait_exit(status.value) {
+        .Code { code } => .Some(.Code { code }),
+        .Signal { number } => .Some(.Signal { number }),
+        .Unknown => .Some(.Unknown),
     }
-    c.phase = .Exited { exit }
+}
+
+priv fn try_reap(mut c: Child) needs { std.sys.ProcSys } {
+    if exited(c) { return }
+    if reap_pid(c.pid) is .Some(exit) { c.phase = .Exited { exit } }
+}
+
+/// The two system calls of `close_all`.
+priv layer PosixExits: ChildExits needs { std.sys.ProcSys } {
+    fn reap(pid: i32) -> bool { reap_pid(pid).is_some() }
+    fn signal(pid: i32, sig: i32) { signal_pid(pid, sig) }
 }
 
 priv fn close_inputs(mut c: Child) needs { std.os.Libc } {
@@ -441,12 +449,20 @@ priv fn end_child(mut c: Child) -> bool needs { std.os.Libc, std.sys.ProcSys, st
     }
 }
 
+/// Closes every pipe first, so each child sees its end of input at once, then ends all together.
 priv fn end_all(state: std.sync.Mutex<Table>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
     if !posix() { return }
-    state.with { mut t =>
-        for c in mut t.children { let _ = end_child(mut c) }
+    let left = state.with { mut t =>
+        let pids: Vec<i32> = []
+        for c in mut t.children {
+            close_child(mut c)
+            // The number of a reaped child may already belong to another process.
+            if !exited(c) { pids.push(c.pid) }
+        }
         t.children = []
+        pids
     }
+    provide { PosixExits } { close_all(mut left) }
 }
 
 priv fn tail_of(c: Child) -> StderrTail {
@@ -469,7 +485,8 @@ priv fn poll_set(c: Child, writes: bool) -> std.os.PollBatch {
     set
 }
 
-/// Children live in this layer. Leaving its scope kills and reaps whatever is still running.
+/// Children live in this layer. Leaving its scope ends and reaps whatever is still running, within
+/// CLOSE_TERM_NS + CLOSE_KILL_NS for all children together.
 pub layer Processes.Posix: Processes needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
     let state: std.sync.Mutex<Table> = std.sync.Mutex.new(Table { next: 1, children: [] })
     defer end_all(state)
