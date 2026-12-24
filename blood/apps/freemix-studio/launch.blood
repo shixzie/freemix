@@ -100,126 +100,359 @@ pub fn LaunchPlan.deck(plan: LaunchPlan) -> DeckTarget fails { freemix.studio_ad
 
 pub fn LaunchPlan.operator_key(plan: LaunchPlan) -> str { plan.keys.operator.clone() }
 
-// The end of the daemon's log, without this launch's keys.
-priv fn daemon_words(plan: LaunchPlan, id: u64) -> str needs { freemix.process.Processes } {
-    let tail = freemix.process.Processes.stderr(id) catch { _ => return "" }
+// ---- Diagnostics -----------------------------------------------------------
+
+priv const LAUNCH_WORDS: u64 = 2_000
+/// A shorter value is no credential and would only garble the text.
+priv const LAUNCH_SECRET_MIN: u64 = 4
+
+// Printable ASCII and line ends. Everything else, also escapes, is a space.
+priv fn launch_plain(bytes: [u8]) -> str {
     let raw = std.bytes.Bytes.new()
-    let from = if tail.bytes.len() > 2_000 { tail.bytes.len() - 2_000 } else { 0 }
-    for b in tail.bytes[from..] { raw.push_byte(if b == 10 || (b >= 32 && b < 127) { b } else { 32 }) }
-    let text = match (try raw.to_str()) { .Ok(value) => value.clone(), .Err(_) => "" }
-    for key in [plan.keys.operator.clone(), plan.keys.viewer.clone(), plan.keys.admin.clone()] { text = text.replace(key, "[key]") }
+    for b in bytes { raw.push_byte(if b == 10 || (b >= 32 && b < 127) { b } else { 32 }) }
+    match (try raw.to_str()) { .Ok(value) => value.clone(), .Err(_) => "" }
+}
+
+priv fn launch_secret_name(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    for mark in ["token", "secret", "pass", "key", "credential", "auth", "cookie"] { if low.contains(mark) { return true } }
+    false
+}
+
+// What the daemon was given and nobody may read: this launch's keys, and
+// what the inherited environment holds under a telling name or in an address.
+// The longest comes first, so that no secret leaves the rest of another.
+priv fn launch_secrets(plan: LaunchPlan) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in [plan.keys.operator.clone(), plan.keys.viewer.clone(), plan.keys.admin.clone()] {
+        if !key.is_empty() { out.push(launch_plain(std.bytes.of_str(key))) }
+    }
+    if plan.spec.env is .Some(env) {
+        for entry in env {
+            let at = std.text.find(entry, "=") ?? 0
+            if at == 0 { continue }
+            let value = entry[at + 1..].clone()
+            let hidden = launch_secret_name(entry[0..at].clone()) || (value.contains("://") && value.contains("@"))
+            if hidden && value.len() >= LAUNCH_SECRET_MIN { out.push(launch_plain(std.bytes.of_str(value))) }
+        }
+    }
+    out.sort_by(|a: str, b: str| -> std.Ordering {
+        if a.len() > b.len() { .Less } else if a.len() < b.len() { .Greater } else { .Equal }
+    })
+    out
+}
+
+priv fn launch_redact(plan: LaunchPlan, text: str) -> str {
+    let out = text.clone()
+    for secret in launch_secrets(plan) { out = out.replace(secret, "[key]") }
+    out
+}
+
+// The end of the daemon's log. Secrets are removed from the whole text before
+// it is cut: a cut through one would leave a part that no longer matches.
+priv fn launch_words(plan: LaunchPlan, tail: freemix.process.StderrTail) -> str {
+    let text = launch_plain(tail.bytes.view_of())
+    if tail.dropped > 0 {
+        // The first line lost its start, perhaps within a secret.
+        let .Ok(end) = (try std.text.find(text, "\n")) else { return "" }
+        text = text[end + 1..].clone()
+    }
+    text = launch_redact(plan, text)
+    if text.len() > LAUNCH_WORDS {
+        text = text[text.len() - LAUNCH_WORDS..].clone()
+        if (try std.text.find(text, "\n")) is .Ok(end) { text = text[end + 1..].clone() }
+    }
     std.text.trim(text)
 }
 
-/// Runs the daemon until `stop` closes or a signal arrives, then stops it and
-/// waits, so that recordings are finalized. Reports the first readiness.
-pub fn supervise_daemon(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports: std.sync.Channel<LaunchReport>)
-    needs { freemix.process.Processes, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.Stdio } {
-    provide { freemix.client.ClientTransport.Tcp } {
-        let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch {
-            _ => {
-                let _ = reports.try_send(.Failed("signals are unavailable"))
-                return
-            }
+priv fn daemon_words(plan: LaunchPlan, id: u64) -> str needs { freemix.process.Processes } {
+    let tail = freemix.process.Processes.stderr(id) catch { _ => return "" }
+    launch_words(plan, tail)
+}
+
+// ---- Outcome ---------------------------------------------------------------
+
+/// How the last daemon ended. Holds no text of the daemon.
+@derive(Copy, Eq, Show)
+pub enum LaunchOutcome {
+    /// It was asked to stop and exited with 0: files are finalized and saved.
+    Clean
+    /// It was asked to stop and ended in another way.
+    Unclean { exit: freemix.process.ProcExit }
+    /// It did not end in time and was killed.
+    Forced
+    /// It could not be killed, or not confirmed to have ended.
+    Stranded
+    /// None was running when the stop came, so none could save.
+    Down
+    /// The restart policy had given up.
+    GaveUp
+    /// Supervision could not begin. Nothing was started.
+    Unsupervised
+}
+
+pub fn LaunchOutcome.is_clean(outcome: LaunchOutcome) -> bool { outcome == .Clean }
+
+/// The program's exit code, given the one of its window or prompt.
+pub fn LaunchOutcome.exit_code(outcome: LaunchOutcome, session: u8) -> u8 {
+    if outcome.is_clean() || session != 0 { session } else { 1 }
+}
+
+priv fn launch_exit_text(exit: freemix.process.ProcExit) -> str {
+    match exit {
+        .Code { code } => "exit code ${code}",
+        .Signal { number } => "signal ${number}",
+        .Unknown => "unknown status",
+    }
+}
+
+// As a shell reports it.
+priv fn launch_exit_number(exit: freemix.process.ProcExit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128 + number.to_i32(),
+        .Unknown => -1,
+    }
+}
+
+// ---- Supervision -----------------------------------------------------------
+
+/// What supervision needs besides the child itself. A service, so that its
+/// tests use neither time, signals, sockets nor files.
+priv service LaunchHost {
+    fn now_ms() -> u64
+    /// Waits one turn. True once this task is cancelled. Pass that on: a
+    /// cancelled task still has to wait for the daemon to finish its files.
+    fn rest(cancelled: bool) -> bool
+    fn interrupted() -> bool
+    /// The command for the next start.
+    fn command(spec: freemix.process.ProcSpec) -> freemix.process.ProcSpec
+    fn begin_probe()
+    /// The project, once the daemon answers.
+    fn probe(now_ms: u64) -> Option<u64>
+    fn end_probe()
+    fn say(line: str)
+}
+
+priv const LAUNCH_TURN_MS: i64 = 15
+
+priv fn launch_probe() -> std.sync.Mutex<freemix.studio_admin.OutputSession> {
+    std.sync.Mutex.new(freemix.studio_admin.OutputSession.new("ready"))
+}
+
+priv layer LaunchHost.Live(target: freemix.studio_admin.AdminTarget, watcher: std.sys.SignalWatcher): LaunchHost
+    needs { freemix.client.ClientTransport, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    let session: std.sync.Mutex<freemix.studio_admin.OutputSession> = launch_probe()
+
+    fn now_ms() -> u64 { std.sys.Clock.now() / 1_000_000 }
+    fn rest(cancelled: bool) -> bool {
+        if cancelled {
+            std.sys.Clock.sleep(std.time.millis(LAUNCH_TURN_MS))
+            return true
         }
-        defer { std.sys.Signals.close(move watcher) ?? () }
-        let state = freemix.studio.StudioSupervisorState.NotStarted
-        let event = freemix.studio.StudioSuperviseEvent.Start
-        let child: Option<(u64, u64, u64)> = .None
-        let probe = freemix.studio_admin.OutputSession.new("ready")
-        let target = plan.target() catch { _ => return }
-        let announced = false
-        let interrupted = false
-        let stopping = false
-        loop {
-            let now = std.sys.Clock.now() / 1_000_000
-            // One event may cause actions whose results are the next events.
-            let queue = [event].to_vec()
-            let at = 0u64
-            while at < queue.len() {
-                let (next, actions) = freemix.studio.supervise_step(state, queue[at], now)
-                at += 1
-                state = next
-                for action in actions {
-                    match action {
-                        .SpawnDaemon { generation, .. } => {
-                            probe = freemix.studio_admin.OutputSession.new("ready")
-                            let started = try freemix.process.Processes.start(fresh_spec(plan.spec))
-                            match started {
+        (try std.tasks.sleep(std.time.millis(LAUNCH_TURN_MS))).is_err()
+    }
+    fn interrupted() -> bool { (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(_) }
+    fn command(spec: freemix.process.ProcSpec) -> freemix.process.ProcSpec { fresh_spec(spec) }
+    fn begin_probe() { session.with { mut s => { s = freemix.studio_admin.OutputSession.new("ready") } } }
+    fn probe(now_ms: u64) -> Option<u64> {
+        session.with { mut s =>
+            s.step(target, now_ms)
+            s.project()
+        }
+    }
+    fn end_probe() { session.with { mut s => s.close() } }
+    fn say(line: str) { std.sys.Stdio.eprintln("freemix-studio: ${line}") }
+}
+
+@derive(Copy)
+priv struct LaunchChild { id: u64, pid: u64, generation: u64 }
+
+// Kills and forgets a child. False if it may still be alive.
+priv fn launch_kill(id: u64) -> bool needs { freemix.process.Processes } {
+    match (try freemix.process.Processes.abort(id)) {
+        .Ok(_) => true,
+        .Err(.UnknownChild { .. }) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn launch_kill_all(mut strays: Vec<u64>) -> bool needs { freemix.process.Processes } {
+    let left: Vec<u64> = []
+    for id in strays { if !launch_kill(id) { left.push(id) } }
+    strays = move left
+    strays.is_empty()
+}
+
+// How the child ended, if it did. One that can no longer be watched is ended.
+priv fn launch_ended(id: u64) -> Option<freemix.process.ProcExit> needs { freemix.process.Processes } {
+    match (try freemix.process.Processes.poll_once(id)) {
+        .Ok(status) => if status.phase is .Exited { exit } { .Some(exit) } else { .None },
+        .Err(_) => if launch_kill(id) { .Some(.Unknown) } else { .None },
+    }
+}
+
+priv fn launch_tell(line: str, words: str) needs { LaunchHost } {
+    LaunchHost.say(if words.is_empty() { line.clone() } else { "${line}\n${words}" })
+}
+
+priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports: std.sync.Channel<LaunchReport>) -> LaunchOutcome
+    needs { LaunchHost, freemix.process.Processes } {
+    let state = freemix.studio.StudioSupervisorState.NotStarted
+    let event = freemix.studio.StudioSuperviseEvent.Start
+    let child: Option<LaunchChild> = .None
+    // Children given up by the policy that would not die. While one lives it
+    // holds the show and the ports, so no other is started.
+    let strays: Vec<u64> = []
+    let ending: Option<LaunchOutcome> = .None
+    let announced = false
+    let told = false
+    let interrupted = false
+    let cancelled = false
+    let stopping = false
+    loop {
+        let now = LaunchHost.now_ms()
+        // One event may cause actions whose results are the next events.
+        let queue = [event].to_vec()
+        let at = 0u64
+        while at < queue.len() {
+            let (next, actions) = freemix.studio.supervise_step(state, queue[at], now)
+            at += 1
+            state = next
+            for action in actions {
+                match action {
+                    .SpawnDaemon { generation, .. } => {
+                        LaunchHost.begin_probe()
+                        if !launch_kill_all(mut strays) {
+                            LaunchHost.say("the last freemixd has not ended, so no other was started")
+                            queue.push(.SpawnFailed { generation })
+                        } else {
+                            match (try freemix.process.Processes.start(LaunchHost.command(plan.spec))) {
                                 .Ok(id) => {
                                     let pid = match (try freemix.process.Processes.poll_once(id)) { .Ok(s) => s.pid.to_u64(), .Err(_) => id }
-                                    child = .Some((id, pid, generation))
+                                    child = .Some(LaunchChild { id, pid, generation })
                                     queue.push(.Spawned { pid, generation })
                                 }
                                 .Err(error) => {
-                                    std.sys.Stdio.eprintln("freemix-studio: could not start freemixd: ${error}")
+                                    LaunchHost.say("could not start freemixd: ${launch_redact(plan, "${error}")}")
                                     queue.push(.SpawnFailed { generation })
                                 }
                             }
                         }
-                        .StopDaemon { generation, force, .. } => {
-                            if child is .Some((id, pid, owner)) && owner == generation {
-                                if force {
-                                    std.sys.Stdio.eprintln("freemix-studio: freemixd did not respond and was ended")
-                                    freemix.process.Processes.abort(id) ?? ()
+                    }
+                    .StopDaemon { generation, force, .. } => {
+                        if child is .Some(c) && c.generation == generation {
+                            if force {
+                                // Killing it also forgets its words.
+                                let words = daemon_words(plan, c.id)
+                                let gone = launch_kill(c.id)
+                                launch_tell(if gone { "freemixd did not respond and was ended" }
+                                    else { "freemixd did not respond and has not ended yet" }, words)
+                                if stopping { ending = .Some(.Forced) }
+                                // The last one is still watched for a moment.
+                                if gone || !stopping {
+                                    if !gone { strays.push(c.id) }
                                     child = .None
-                                    queue.push(.Exited { pid, generation, code: -1 })
-                                } else {
-                                    // The supervisor owns the deadline for a forced stop.
-                                    let policy = freemix.process.StopPolicy { drain_ms: 0, terminate_ms: freemix.studio.STUDIO_STOP_GRACE_MS + 5_000 }
-                                    freemix.process.Processes.stop(id, policy) ?? ()
+                                    queue.push(.Exited { pid: c.pid, generation, code: -1 })
                                 }
+                            } else {
+                                // The supervisor owns the deadline for a forced stop.
+                                let policy = freemix.process.StopPolicy { drain_ms: 0, terminate_ms: freemix.studio.STUDIO_STOP_GRACE_MS + 5_000 }
+                                freemix.process.Processes.stop(c.id, policy) ?? ()
                             }
                         }
-                        .EmitReady { .. } => {
-                            probe.close()
-                            if announced { std.sys.Stdio.eprintln("freemix-studio: freemixd restarted") }
-                            else { let _ = reports.try_send(.Ready) }
-                            announced = true
-                        }
-                        .EmitFailed { reason } => {
-                            std.sys.Stdio.eprintln("freemix-studio: ${reason.message()}")
-                            if !announced { let _ = reports.try_send(.Failed(reason.message())) }
-                        }
-                        .EmitStopped | .IgnoreStaleChild { .. } => (),
                     }
-                }
-            }
-            let over = state is .Stopped { .. } || state is .Failed { .. }
-            if over && (stopping || !announced) { break }
-            if !stopping {
-                let caught = std.sys.Signals.try_recv(watcher) ?? .None
-                if caught is .Some(_) { interrupted = true }
-                if interrupted || stop.is_closed() {
-                    stopping = true
-                    event = .Stop
-                    if over { break }
-                    continue
-                }
-            }
-            event = .Tick
-            if child is .Some((id, pid, generation)) {
-                let status = try freemix.process.Processes.poll_once(id)
-                let ended: Option<str> = match status {
-                    .Ok(s) => if s.phase is .Exited { exit } { .Some("${exit}") } else { .None },
-                    .Err(error) => .Some("${error}"),
-                }
-                if ended is .Some(how) {
-                    if !stopping { std.sys.Stdio.eprintln("freemix-studio: freemixd ended (${how})\n${daemon_words(plan, id)}") }
-                    freemix.process.Processes.release(id) ?? ()
-                    child = .None
-                    event = .Exited { pid, generation, code: 0 }
-                } else if !stopping && state is .Starting { .. } {
-                    probe.step(target, now)
-                    if probe.project() is .Some(project) {
-                        event = .Ready { generation, project_id: freemix.types.ProjectId { value: project } }
+                    .EmitReady { .. } => {
+                        LaunchHost.end_probe()
+                        if announced { LaunchHost.say("freemixd restarted") }
+                        else { let _ = reports.try_send(.Ready) }
+                        announced = true
+                        told = true
                     }
+                    .EmitFailed { reason } => {
+                        LaunchHost.say(reason.message())
+                        if !announced { let _ = reports.try_send(.Failed(reason.message())) }
+                        told = true
+                    }
+                    .EmitStopped | .IgnoreStaleChild { .. } => (),
                 }
             }
-            if event == .Tick { std.tasks.sleep(std.time.millis(15)) catch { _ => stopping = true } }
         }
-        probe.close()
-        if child is .Some((id, _, _)) { freemix.process.Processes.abort(id) ?? () }
-        if interrupted { let _ = reports.try_send(.Interrupted) }
+        let over = state is .Stopped { .. } || state is .Failed { .. }
+        if over && (stopping || !announced) { break }
+        if !stopping {
+            if LaunchHost.interrupted() { interrupted = true }
+            if interrupted || cancelled || stop.is_closed() {
+                stopping = true
+                event = .Stop
+                if over { break }
+                continue
+            }
+        }
+        event = .Tick
+        if child is .Some(c) {
+            if launch_ended(c.id) is .Some(exit) {
+                let clean = exit == freemix.process.ProcExit.Code { code: 0 }
+                let how = launch_exit_text(exit)
+                if !stopping { launch_tell("freemixd ended (${how})", daemon_words(plan, c.id)) }
+                else if ending is .None {
+                    ending = .Some(if clean { LaunchOutcome.Clean } else { LaunchOutcome.Unclean { exit } })
+                    if !clean {
+                        launch_tell("freemixd did not shut down cleanly (${how}); check the recordings and the last save", daemon_words(plan, c.id))
+                    }
+                }
+                freemix.process.Processes.release(c.id) ?? ()
+                child = .None
+                event = .Exited { pid: c.pid, generation: c.generation, code: launch_exit_number(exit) }
+            } else if !stopping && state is .Starting { .. } {
+                if LaunchHost.probe(now) is .Some(project) {
+                    event = .Ready { generation: c.generation, project_id: freemix.types.ProjectId { value: project } }
+                }
+            }
+        }
+        // A cancelled task stops the daemon once, like a closed window, and
+        // keeps waiting for it. The supervisor's deadline bounds that.
+        if event == .Tick && LaunchHost.rest(cancelled) { cancelled = true }
     }
+    LaunchHost.end_probe()
+    if child is .Some(c) { strays.push(c.id) }
+    let outcome = ending ?? (if state is .Failed { .. } { LaunchOutcome.GaveUp } else { LaunchOutcome.Down })
+    if !launch_kill_all(mut strays) {
+        outcome = .Stranded
+        LaunchHost.say("freemixd could not be ended and may still hold the show")
+    } else if outcome == .Down { LaunchHost.say("freemixd was not running when it was asked to stop") }
+    if interrupted { let _ = reports.try_send(.Interrupted) }
+    else if !told { let _ = reports.try_send(.Failed("supervision was cancelled")) }
+    outcome
+}
+
+/// Runs the daemon until `stop` closes, a signal arrives or this task is
+/// cancelled. Then stops it and waits, so that recordings are finalized, and
+/// returns how it ended. Reports the first readiness.
+pub fn supervise_launch(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports: std.sync.Channel<LaunchReport>) -> LaunchOutcome
+    needs { freemix.process.Processes, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.Stdio } {
+    let target = plan.target() catch {
+        _ => {
+            let _ = reports.try_send(.Failed("the control address cannot be used"))
+            return .Unsupervised
+        }
+    }
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch {
+        _ => {
+            std.sys.Stdio.eprintln("freemix-studio: signals are unavailable")
+            let _ = reports.try_send(.Failed("signals are unavailable"))
+            return .Unsupervised
+        }
+    }
+    defer { std.sys.Signals.close(move watcher) ?? () }
+    provide { freemix.client.ClientTransport.Tcp } {
+        provide { LaunchHost.Live(target, watcher) } { supervise_child(plan, stop, reports) }
+    }
+}
+
+/// [[supervise_launch]] for a caller that does not use the outcome. What went
+/// wrong is still written to stderr.
+pub fn supervise_daemon(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports: std.sync.Channel<LaunchReport>)
+    needs { freemix.process.Processes, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.Stdio } {
+    let _ = supervise_launch(plan, stop, reports)
 }

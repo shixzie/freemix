@@ -92,9 +92,10 @@ priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
     let reports = std.sync.Channel.new<LaunchReport>(4)
     let code = scope {
         let child = fork {
-            supervise_daemon(plan, stop, reports)
+            let outcome = supervise_launch(plan, stop, reports)
             // The window or prompt may be waiting for input. The daemon has stopped.
             if !stop.is_closed() { std.sys.Process.exit(1) }
+            outcome
         }
         let first = reports.recv() catch { _ => LaunchReport.Failed("supervision ended") }
         let result = 1u8
@@ -105,8 +106,13 @@ priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
             result = run_modes(session, .Some(control.clone()), .Some(control), .Some(deck))
         }
         stop.close()
-        child.join_ok()
-        result
+        match std.tasks.Task.join(move child) {
+            .Ok(outcome) => outcome.exit_code(result),
+            .Err(_) => {
+                std.sys.Stdio.eprintln("freemix-studio: supervision failed; check the daemon, recordings and last save")
+                1u8
+            },
+        }
     }
     std.sync.Channel.release(move stop)
     std.sync.Channel.release(move reports)

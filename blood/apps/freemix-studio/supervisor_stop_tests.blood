@@ -1,0 +1,306 @@
+namespace freemix_studio_main
+
+// The whole supervision loop against a scripted child. Time passes only in
+// `rest`; there is no process, file, socket or signal.
+
+@derive(Copy)
+priv struct SstScript {
+    /// How a child ends after it was asked to stop. None: it never does.
+    on_stop: Option<freemix.process.ProcExit> = .Some(.Code { code: 0 })
+    /// The first `crashes` children end by themselves, with `crash`.
+    crashes: u64 = 0
+    crash: freemix.process.ProcExit = .Code { code: 7 }
+    ready: bool = true
+    /// The turn after which the window closes, a signal comes or the task is cancelled.
+    close_at: u64 = 1_000_000
+    signal_at: u64 = 1_000_000
+    cancel_at: u64 = 1_000_000
+    /// So many kills fail before one works.
+    tough: u64 = 0
+    /// Fail observation while running or immediately after a stop request.
+    blind_at_turn: u64 = 1_000_000
+    blind_after_stop: bool = false
+}
+
+priv struct SstChild { polls: u64 = 0, asked: Option<u64> = .None, exit: Option<freemix.process.ProcExit> = .None, gone: bool = false }
+
+priv struct SstSeen {
+    children: Vec<SstChild> = []
+    turns: u64 = 0
+    /// Turns spent waiting after the cancellation.
+    held: u64 = 0
+    now_ms: u64 = 0
+    stops: u64 = 0
+    kills: u64 = 0
+    probes_open: bool = false
+    said: Vec<str> = []
+}
+
+priv fn SstSeen.alive(s: SstSeen) -> u64 {
+    let n = 0u64
+    for c in s.children { if !c.gone { n += 1 } }
+    n
+}
+
+priv fn SstSeen.told(s: SstSeen, words: str) -> u64 {
+    let n = 0u64
+    for line in s.said { if line.contains(words) { n += 1 } }
+    n
+}
+
+priv service SstLook { fn seen() -> SstSeen }
+
+priv const SST_ADMIN: str = "0123456789abcdef0123456789abcdef"
+priv const SST_OPERATOR: str = "operator-credential-aaaaaaaaaaaa"
+priv const SST_VIEWER: str = "viewer-credential-bbbbbbbbbbbbbb"
+
+priv fn sst_plan() -> LaunchPlan {
+    let keys = freemix.studio.StudioDaemonKeys { operator: SST_OPERATOR, viewer: SST_VIEWER, admin: SST_ADMIN }
+    LaunchPlan {
+        spec: freemix.process.ProcSpec { program: "freemixd", env: .Some(freemix.studio.studio_daemon_env([("HOME", "/home/ana"),
+            ("SOCIAL_SECRET", "social-value-1"), ("https_proxy", "http://ana:pw@proxy:1"), ("STREAM_KEY", "abc")].to_vec(), keys)) },
+        keys: move keys, http_port: 9, control_port: 9,
+    }
+}
+
+priv layer SstWorld(script: SstScript, door: std.sync.Channel<bool>): LaunchHost, freemix.process.Processes, SstLook {
+    let world: std.sync.Mutex<SstSeen> = std.sync.Mutex.new(SstSeen {})
+
+    fn seen() -> SstSeen { world.with { w => w.clone() } }
+
+    fn now_ms() -> u64 { world.with { w => w.now_ms } }
+    fn rest(cancelled: bool) -> bool {
+        let turn = world.with { mut w =>
+            w.turns += 1
+            w.now_ms += 15
+            if cancelled { w.held += 1 }
+            w.turns
+        }
+        if turn == script.close_at { std.sync.Channel.close(door) }
+        cancelled || turn >= script.cancel_at
+    }
+    fn interrupted() -> bool { world.with { w => w.turns >= script.signal_at } }
+    fn command(spec: freemix.process.ProcSpec) -> freemix.process.ProcSpec { spec.clone() }
+    fn begin_probe() { world.with { mut w => { w.probes_open = true } } }
+    fn probe(_now_ms: u64) -> Option<u64> { if script.ready { .Some(7) } else { .None } }
+    fn end_probe() { world.with { mut w => { w.probes_open = false } } }
+    fn say(line: str) { world.with { mut w => w.said.push(line.clone()) } }
+
+    fn start(_spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } {
+        world.with { mut w =>
+            w.children.push(SstChild {})
+            w.children.len()
+        }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } {
+        let (gone, blind, exit) = world.with { mut w =>
+            let k = id - 1
+            w.children[k].polls += 1
+            let polls = w.children[k].polls
+            if w.children[k].exit.is_none() {
+                if w.children[k].asked is .Some(from) {
+                    if polls >= from + 3 { w.children[k].exit = script.on_stop }
+                } else if id <= script.crashes && polls > 5 { w.children[k].exit = .Some(script.crash) }
+            }
+            let blind = w.turns >= script.blind_at_turn || (script.blind_after_stop && w.children[k].asked.is_some())
+            (w.children[k].gone, blind, w.children[k].exit)
+        }
+        if gone { fail freemix.process.ProcError.UnknownChild { id } }
+        if blind { fail freemix.process.ProcError.Io { operation: "wait", code: 5 } }
+        freemix.process.ProcStatus {
+            id, pid: 100, phase: if exit is .Some(how) { .Exited { exit: how } } else { .Running },
+            stdin_open: false, stdout_open: false, extra_open: false, stderr_bytes: 0,
+        }
+    }
+    fn stop(id: u64, _policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } {
+        world.with { mut w =>
+            w.stops += 1
+            w.children[id - 1].asked = .Some(w.children[id - 1].polls)
+        }
+    }
+    fn release(id: u64) fails { freemix.process.ProcError } { world.with { mut w => { w.children[id - 1].gone = true } } }
+    fn abort(id: u64) fails { freemix.process.ProcError } {
+        let (known, done) = world.with { mut w =>
+            let known = !w.children[id - 1].gone
+            if known { w.kills += 1 }
+            let done = known && w.kills > script.tough
+            if done { w.children[id - 1].gone = true }
+            (known, done)
+        }
+        if !known { fail freemix.process.ProcError.UnknownChild { id } }
+        if !done { fail freemix.process.ProcError.StillRunning { id } }
+    }
+    fn stderr(id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } {
+        let gone = world.with { w => w.children[id - 1].gone }
+        if gone { fail freemix.process.ProcError.UnknownChild { id } }
+        sst_tail("media shutdown failed for ${SST_ADMIN}\n", 0)
+    }
+    fn write(_id: u64, _port: freemix.process.ProcPort, _bytes: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } { fail freemix.process.ProcError.WrongPort }
+    fn read(_id: u64, _port: freemix.process.ProcPort, mut _into: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } { fail freemix.process.ProcError.WrongPort }
+    fn close(_id: u64, _port: freemix.process.ProcPort) fails { freemix.process.ProcError } {}
+    fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } {
+        freemix.process.ProcReady {}
+    }
+}
+
+priv fn sst_tail(text: str, dropped: u64) -> freemix.process.StderrTail {
+    let bytes: Vec<u8> = []
+    for b in std.bytes.of_str(text) { bytes.push(b) }
+    freemix.process.StderrTail { bytes, dropped }
+}
+
+priv struct SstRun { outcome: LaunchOutcome, seen: SstSeen, reports: Vec<LaunchReport> }
+
+priv fn sst_run(script: SstScript) -> SstRun {
+    let stop = std.sync.Channel.new<bool>(1)
+    let reports = std.sync.Channel.new<LaunchReport>(4)
+    let (outcome, seen) = provide { SstWorld(script, stop) } {
+        let outcome = supervise_child(sst_plan(), stop, reports)
+        (outcome, SstLook.seen())
+    }
+    let got: Vec<LaunchReport> = []
+    while reports.try_recv() is .Ok(report) { got.push(report) }
+    std.sync.Channel.release(move stop)
+    std.sync.Channel.release(move reports)
+    SstRun { outcome, seen, reports: got }
+}
+
+priv fn sst_no_secret(seen: SstSeen) -> bool {
+    seen.told(SST_ADMIN) == 0 && seen.told(SST_OPERATOR) == 0 && seen.told(SST_VIEWER) == 0
+}
+
+test "supervisor stop: a daemon that saves and exits with 0 is clean and says nothing" {
+    let r = sst_run(SstScript { close_at: 20 })
+    assert r.outcome == .Clean && r.outcome.exit_code(0) == 0 && r.outcome.exit_code(3) == 3
+    assert r.reports == [LaunchReport.Ready].to_vec()
+    assert r.seen.stops == 1 && r.seen.kills == 0 && r.seen.alive() == 0 && r.seen.children.len() == 1
+    assert r.seen.said.is_empty() && !r.seen.probes_open
+}
+
+test "supervisor stop: a failing shutdown keeps its status and shows its words once, without keys" {
+    for exit in [freemix.process.ProcExit.Code { code: 1 }, .Signal { number: 11 }, .Unknown] {
+        let r = sst_run(SstScript { close_at: 20, on_stop: .Some(exit) })
+        assert r.outcome == LaunchOutcome.Unclean { exit }
+        assert r.outcome.exit_code(0) == 1 && r.outcome.exit_code(3) == 3
+        assert r.seen.told("did not shut down cleanly (${launch_exit_text(exit)})") == 1
+        assert r.seen.told("media shutdown failed for [key]") == 1 && sst_no_secret(r.seen)
+        assert r.seen.said.len() == 1 && r.seen.stops == 1 && r.seen.kills == 0 && r.seen.alive() == 0
+    }
+}
+
+test "supervisor stop: a daemon that ignores the stop is killed after the grace period" {
+    let r = sst_run(SstScript { close_at: 20, on_stop: .None })
+    assert r.outcome == .Forced && r.outcome.exit_code(0) == 1
+    assert r.seen.stops == 1 && r.seen.kills == 1 && r.seen.alive() == 0
+    assert r.seen.now_ms >= freemix.studio.STUDIO_STOP_GRACE_MS && r.seen.now_ms < freemix.studio.STUDIO_STOP_GRACE_MS + 1_000
+    assert r.seen.told("was ended") == 1 && r.seen.told("for [key]") == 1 && sst_no_secret(r.seen)
+}
+
+test "supervisor stop: a kill that fails is tried again and never called success" {
+    let late = sst_run(SstScript { close_at: 20, on_stop: .None, tough: 1 })
+    assert late.outcome == .Forced && late.seen.kills == 2 && late.seen.alive() == 0
+    let never = sst_run(SstScript { close_at: 20, on_stop: .None, tough: 1_000 })
+    assert never.outcome == .Stranded && never.outcome.exit_code(0) == 1 && never.seen.alive() == 1
+    assert never.seen.told("may still hold the show") == 1
+    assert never.seen.now_ms < freemix.studio.STUDIO_STOP_GRACE_MS + freemix.studio.STUDIO_PROCESS_CLEANUP_TIMEOUT_MS + 1_000
+}
+
+test "supervisor stop: cancellation asks the daemon once and waits for it" {
+    let r = sst_run(SstScript { cancel_at: 20 })
+    assert r.outcome == .Clean && r.reports == [LaunchReport.Ready].to_vec()
+    assert r.seen.stops == 1 && r.seen.kills == 0 && r.seen.alive() == 0
+    // Every turn after it waits in the way that cannot be cancelled.
+    assert r.seen.held > 0 && r.seen.turns < 30 && r.seen.held == r.seen.turns - 20
+    let failed = sst_run(SstScript { cancel_at: 20, on_stop: .Some(.Code { code: 1 }) })
+    assert failed.outcome == LaunchOutcome.Unclean { exit: .Code { code: 1 } }
+}
+
+test "supervisor stop: cancellation of a stuck daemon ends within the grace period" {
+    let r = sst_run(SstScript { cancel_at: 20, on_stop: .None })
+    assert r.outcome == .Forced && r.seen.stops == 1 && r.seen.kills == 1 && r.seen.alive() == 0
+    assert r.seen.now_ms < freemix.studio.STUDIO_STOP_GRACE_MS + 1_000
+    // It does not shorten or repeat a stop that is under way.
+    let both = sst_run(SstScript { close_at: 20, cancel_at: 40, on_stop: .None })
+    assert both.outcome == .Forced && both.seen.stops == 1 && both.seen.now_ms >= freemix.studio.STUDIO_STOP_GRACE_MS
+}
+
+test "supervisor stop: cancellation before readiness stops the child and leaves a report" {
+    let r = sst_run(SstScript { cancel_at: 5, ready: false })
+    assert r.outcome == .Clean && r.seen.stops == 1 && r.seen.alive() == 0 && r.seen.children.len() == 1
+    assert r.reports == [LaunchReport.Failed("supervision was cancelled")].to_vec()
+}
+
+test "supervisor stop: a signal stops cleanly and is reported" {
+    let r = sst_run(SstScript { signal_at: 20 })
+    assert r.outcome == .Clean && r.seen.stops == 1 && r.seen.alive() == 0
+    assert r.reports == [LaunchReport.Ready, LaunchReport.Interrupted].to_vec()
+}
+
+test "supervisor stop: closing during a restart pause is no clean end" {
+    // The first child ends at about turn 5 and the pause lasts 250 ms.
+    for script in [SstScript { crashes: 1, close_at: 10 }, SstScript { crashes: 1, cancel_at: 10 }] {
+        let r = sst_run(script)
+        assert r.outcome == .Down && r.outcome.exit_code(0) == 1
+        assert r.seen.children.len() == 1 && r.seen.stops == 0 && r.seen.alive() == 0
+        assert r.seen.told("ended (exit code 7)") == 1 && r.seen.told("was not running") == 1 && sst_no_secret(r.seen)
+    }
+}
+
+test "supervisor stop: a crash that was recovered does not spoil a clean end" {
+    let r = sst_run(SstScript { crashes: 1, close_at: 100 })
+    assert r.outcome == .Clean && r.seen.children.len() == 2 && r.seen.alive() == 0
+    assert r.seen.told("ended (exit code 7)") == 1 && r.seen.told("freemixd restarted") == 1
+    assert r.reports == [LaunchReport.Ready].to_vec()
+}
+
+test "supervisor stop: after the restart limit the window's exit code is not kept" {
+    let r = sst_run(SstScript { crashes: 1_000, close_at: 2_000 })
+    assert r.outcome == .GaveUp && r.outcome.exit_code(0) == 1 && r.seen.alive() == 0 && r.seen.stops == 0
+    assert r.reports == [LaunchReport.Ready].to_vec()
+    let never = sst_run(SstScript { crashes: 1_000, ready: false })
+    assert never.outcome == .GaveUp && never.seen.alive() == 0
+    assert never.reports.len() == 1 && never.reports[0] is .Failed(_)
+}
+
+test "supervisor stop: no second daemon starts while the last one lives" {
+    let r = sst_run(SstScript { ready: false, tough: 1_000 })
+    assert r.outcome == .Stranded && r.seen.children.len() == 1 && r.seen.alive() == 1
+    assert r.seen.told("no other was started") > 0
+}
+
+test "supervisor stop: losing contact while stopping reports an unknown exit" {
+    let r = sst_run(SstScript { close_at: 20, blind_after_stop: true })
+    std.test.assert_eq("lost during the stop", r.outcome, LaunchOutcome.Unclean { exit: .Unknown })
+    assert r.seen.stops == 1 && r.seen.kills == 1 && r.seen.alive() == 0
+}
+
+test "supervisor stop: losing contact before the stop ends the child before another may start" {
+    let early = sst_run(SstScript { close_at: 20, blind_at_turn: 19 })
+    std.test.assert_eq("lost before the stop", early.outcome, LaunchOutcome.Down)
+    assert early.seen.stops == 0 && early.seen.kills == 1 && early.seen.alive() == 0
+}
+
+test "supervisor stop: words lose every secret before they are cut" {
+    let plan = sst_plan()
+    assert launch_words(plan, sst_tail("a ${SST_OPERATOR} b ${SST_VIEWER} c ${SST_ADMIN}", 0)) == "a [key] b [key] c [key]"
+    assert launch_words(plan, sst_tail("social-value-1 via http://ana:pw@proxy:1 in /home/ana abc", 0)) == "[key] via [key] in /home/ana abc"
+    // Wherever the cut falls, no part of a key is left.
+    for n in 1_960..2_005 {
+        let out = launch_words(plan, sst_tail("${SST_ADMIN}${"x".repeat(n)}", 0))
+        assert out.len() <= LAUNCH_WORDS && !out.contains("cdef") && !out.contains("0123")
+    }
+    // The buffer dropped the start of its first line.
+    assert launch_words(plan, sst_tail("89abcdef\nlast words", 12)) == "last words" && launch_words(plan, sst_tail("89abcdef", 12)) == ""
+    // Terminal escapes and other bytes do not pass.
+    assert launch_plain([65u8, 27, 91, 10, 200, 66]) == "A [\n B"
+}
+
+test "supervisor stop: a longer secret is removed before one inside it" {
+    let plan = LaunchPlan {
+        spec: freemix.process.ProcSpec { program: "freemixd", env: .Some(["API_TOKEN=${SST_ADMIN}-and-more", "BROKEN"].to_vec()) },
+        keys: freemix.studio.StudioDaemonKeys { operator: SST_OPERATOR, viewer: "", admin: SST_ADMIN }, http_port: 9, control_port: 9,
+    }
+    assert launch_redact(plan, "x ${SST_ADMIN}-and-more y ${SST_ADMIN}") == "x [key] y [key]"
+}
