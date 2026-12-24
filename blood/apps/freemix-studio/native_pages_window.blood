@@ -102,7 +102,7 @@ priv fn native_menus() -> Vec<(str, Vec<MenuRow>)> {
     [("Shortcuts", keymap_menu()), ("Layers", designer_menu()), ("Titles", titles), ("Mixer", mixer_desk_menu()), ("Cues", cue_board_menu()),
         ("Keyframes", keyframes_menu()), ("Guests", guest_desk_menu()), ("Replay Angles", quad_menu()),
         // `guide_menu_title` has the Spanish rows, as for every menu.
-        ("Virtual Set", virtual_set_menu(.En)), ("Plugins", plugin_desk_menu())].to_vec()
+        ("Virtual Set", virtual_set_menu(.En)), ("Plugins", plugin_desk_menu()), ("Devices", devices_menu())].to_vec()
 }
 
 /// Offers an event to the page on screen before AppKit and before shortcuts.

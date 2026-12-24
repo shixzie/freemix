@@ -256,7 +256,7 @@ test "operator guidance: page tags have a range of their own" {
 
 test "operator guidance: the ranges of the pages with sessions of their own stay theirs" {
     assert PAGE_TAG_RANGES[0] == (1201, 1249) && PAGE_TAG_RANGES[1] == (1301, 1399) && PAGE_TAG_RANGES[2] == (1401, 1499)
-    assert PAGE_TAG_RANGES[3] == (1501, 1599) && PAGE_TAG_RANGES[4] == (1601, 1699)
+    assert PAGE_TAG_RANGES[3] == (1501, 1599) && PAGE_TAG_RANGES[4] == (1601, 1699) && PAGE_TAG_RANGES[5] == (1701, 1749)
     let ranges = PAGE_TAG_RANGES.to_vec()
     ranges.push((TAG_PAGE, TAG_PAGE_LAST))
     for i in 0..ranges.len() {
@@ -294,7 +294,7 @@ test "operator guidance: every button with words has a Spanish title" {
     let other = ["quit", "minimize", "record", "stream", "bar", "bar.less", "bar.more", "bar.less.far", "bar.more.far", "bar.zero", "bar.full", "input.row", "keys.leave",
         "keys.row", "canvas.out", "canvas.in", "canvas.keys", "layer.row", "matte.add", "matte.drop", "title.row", "title.take", "title.preview", "field.less", "field.more",
         "audio.mute.chosen", "audio.solo.chosen", "audio.louder", "audio.softer", "audio.row", "audio.fader", "cue.row", "anim.wider", "anim.closer", "anim.previous", "anim.next",
-        "anim.back", "anim.ahead", "quad.angle", "guide.language", "guide.here", "guide.next", "guide.back"].to_vec()
+        "anim.back", "anim.ahead", "quad.angle", "devices.row", "guide.language", "guide.here", "guide.next", "guide.back"].to_vec()
     for e in actions { gt_check("${e.id}", guide_button_title(rows, e.first, .Es).is_empty() == (other.contains(e.id) || (["guest.", "virtual.", "plugin."].any { page => e.id.starts_with(page) }))) }
 }
 

@@ -1,10 +1,10 @@
 namespace freemix_studio_main
 
-// The Keyframes, Guests, Replay Angles, Virtual Set and Plugins pages in the
-// Outputs window, without AppKit. Each has a connection of its own beside the window's session, so
+// The Keyframes, Guests, Replay Angles, Virtual Set, Plugins and Devices pages
+// in the Outputs window, without AppKit. Each has a connection of its own beside the window's session, so
 // each has its own worker and two channels.
 
-/// The channels of the six workers, all owned by `run_outputs_window`.
+/// The channels of the seven workers, all owned by `run_outputs_window`.
 priv struct MediaWires {
     key_jobs: std.sync.Channel<KeyframesJob>
     key_frames: std.sync.Channel<KeyframesFrame>
@@ -18,6 +18,8 @@ priv struct MediaWires {
     virtual_frames: std.sync.Channel<VsFrame>
     plugin_jobs: std.sync.Channel<PluginLinkJob>
     plugin_frames: std.sync.Channel<PluginLinkFrame>
+    device_jobs: std.sync.Channel<DevicesAsk>
+    device_replies: std.sync.Channel<DevicesReply>
 }
 
 priv fn new_media_wires() -> MediaWires {
@@ -28,6 +30,7 @@ priv fn new_media_wires() -> MediaWires {
         voice_jobs: std.sync.Channel.new<ProducerJob>(PRODUCER_JOB_ROOM), voice_frames: std.sync.Channel.new<ProducerFrame>(PRODUCER_FRAME_ROOM),
         virtual_jobs: std.sync.Channel.new<VsJob>(VIRTUAL_SET_JOB_ROOM), virtual_frames: std.sync.Channel.new<VsFrame>(VIRTUAL_SET_FRAME_ROOM),
         plugin_jobs: std.sync.Channel.new<PluginLinkJob>(PLUGIN_JOB_ROOM), plugin_frames: std.sync.Channel.new<PluginLinkFrame>(PLUGIN_FRAME_ROOM),
+        device_jobs: std.sync.Channel.new<DevicesAsk>(DP_ROOM), device_replies: std.sync.Channel.new<DevicesReply>(DP_ROOM),
     }
 }
 
@@ -45,20 +48,23 @@ priv fn media_hang_up(w: MediaWires) {
     w.quad_orders.close()
     w.virtual_jobs.close()
     w.plugin_jobs.close()
+    w.device_jobs.close()
 }
 
 /// Call after the workers have ended: drops the frames of the Virtual Set and
-/// Plugins pages that nobody took, and what the plugins said.
+/// Plugins pages that nobody took, and what the plugins said. The last answers
+/// of the Devices page still count: see `devices_unsettled`.
 priv fn media_desks_end(mut n: NativeState, w: MediaWires) {
     while w.virtual_frames.try_recv() is .Ok(_) {}
     plugin_mount_end(mut n.plugins, w.plugin_frames)
+    devices_end(mut n.devices, w.device_replies)
 }
 
 /// Call after the workers have ended, and `guest_mount_end` and
 /// `media_desks_end` took what was left.
 priv fn media_release(move w: MediaWires) {
     let MediaWires { key_jobs, key_frames, guest_jobs, guest_frames, quad_orders, quad_events, voice_jobs, voice_frames,
-        virtual_jobs, virtual_frames, plugin_jobs, plugin_frames } = move w
+        virtual_jobs, virtual_frames, plugin_jobs, plugin_frames, device_jobs, device_replies } = move w
     std.sync.Channel.release(move key_jobs)
     std.sync.Channel.release(move key_frames)
     std.sync.Channel.release(move guest_jobs)
@@ -71,6 +77,8 @@ priv fn media_release(move w: MediaWires) {
     std.sync.Channel.release(move virtual_frames)
     std.sync.Channel.release(move plugin_jobs)
     std.sync.Channel.release(move plugin_frames)
+    std.sync.Channel.release(move device_jobs)
+    std.sync.Channel.release(move device_replies)
 }
 
 // ---- Replay Angles -------------------------------------------------------
@@ -100,6 +108,16 @@ priv fn media_quad_follow(mut n: NativeState, now_ms: u64) {
     quad_view_take(mut n.quad, .Trouble { why, denied: true }, now_ms)
 }
 
+// ---- Devices -------------------------------------------------------------
+
+/// Call once per pass before `devices_frame`. Codes and devices of a project or
+/// connection that is gone must not stay.
+priv fn media_devices_follow(mut n: NativeState) {
+    if n.feed.epoch == n.devices_epoch { return }
+    n.devices_epoch = n.feed.epoch
+    devices_reset(mut n.devices)
+}
+
 // ---- Producer voice ------------------------------------------------------
 
 /// Whether the window can be seen, has the keyboard, and is no snapshot.
@@ -125,17 +143,18 @@ priv fn media_voice_press(mut n: NativeState, tag: i64, person: u64, gain: str, 
 
 priv fn media_names(view: freemix.studio_admin.OutputView) -> Vec<(u64, str)> { view.catalogue.map { row => (row.input.value, row.name.clone()) } }
 
-/// The page whose unsaved work closing would lose, if it was not asked about yet.
+/// The page whose unsaved or unconfirmed work closing would lose, if it was not asked about yet.
 /// Show it: it says so. The next try counts for a few seconds, and then asks
 /// about the next page, so nothing is lost that was not on screen.
 priv fn media_keep_open(mut n: NativeState, now: u64) -> Option<WindowPage> {
     let asked: WindowPage = if media_keep_keys(mut n, now) { .Keyframes } else if virtual_set_keep_open(mut n.virtual, now) { .VirtualSet }
-        else if media_keep_plugins(mut n, now) { .Plugins } else { return .None }
+        else if media_keep_plugins(mut n, now) { .Plugins } else if media_keep_devices(mut n, now) { .Devices } else { return .None }
     // Whoever agreed for one page still agrees when the others are done.
     let until = now.saturating_add(CONFIRM_NS)
     if now < n.leave_until { n.leave_until = until }
     if now < n.virtual.leave_until { n.virtual.leave_until = until }
     if now < n.plugins_until { n.plugins_until = until }
+    if now < n.devices_until { n.devices_until = until }
     .Some(asked)
 }
 
@@ -143,6 +162,14 @@ priv fn media_keep_plugins(mut n: NativeState, now: u64) -> bool {
     if !plugin_desk_unsaved(n.plugins.state) || now < n.plugins_until { return false }
     n.plugins_until = now.saturating_add(CONFIRM_NS)
     plugin_desk_say(mut n.plugins.state, "Unsaved value. Save it, or close again to lose it.", "Valor sin guardar. Guárdalo, o cierra otra vez para perderlo.")
+    true
+}
+
+// The page then asks the daemon, so the next try often has nothing to ask.
+priv fn media_keep_devices(mut n: NativeState, now: u64) -> bool {
+    if devices_unsettled(n.devices).is_none() || now < n.devices_until { return false }
+    n.devices_until = now.saturating_add(CONFIRM_NS)
+    devices_say(mut n.devices, "UNCONFIRMED change. Wait for the daemon, or close again to leave. / Cambio sin confirmar. Espera, o cierra otra vez para salir.")
     true
 }
 

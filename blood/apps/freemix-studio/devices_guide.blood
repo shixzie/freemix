@@ -1,0 +1,43 @@
+namespace freemix_studio_main
+
+// The explanations of the Devices page: what each control does and why it is
+// off. No text here names a device, an address or a code.
+
+priv fn guide_device_entries(mut o: Vec<GuideEntry>) {
+    let once = ("Makes a code that pairs one device, once. The daemon sets how long it lasts.", "Crea un código que empareja un dispositivo, una vez. El servidor fija cuánto dura.")
+    let rows = [("devices.viewer", "New Viewer Code", "Código de espectador"), ("devices.audio", "New Audio Code", "Código de audio"),
+        ("devices.replay", "New Replay Code", "Código de repetición"), ("devices.graphics", "New Graphics Code", "Código de gráficos"),
+        ("devices.operator", "New Operator Code", "Código de operador")]
+    for i in 0..rows.len() { guide_add(mut o, rows[i].0, DP_PAIR + i.to_i64(), 1, .HostAdmin, rows[i].1, rows[i].2, once.0, once.1) }
+    guide_add(mut o, "devices.show", DP_SHOW, 1, .HostAdmin, "Show or Hide Code", "Ver u ocultar código", "Whoever sees the code can pair. Check who sees this screen.", "Quien vea el código puede emparejarse. Mira antes quién ve esta pantalla.")
+    guide_add(mut o, "devices.cancel", DP_CANCEL, 1, .HostAdmin, "Cancel Code", "Anular código", "Makes the open code useless. Paired devices stay.", "Anula el código abierto. Los dispositivos emparejados siguen.")
+    guide_add(mut o, "devices.refresh", DP_REFRESH, 1, .HostAdmin, "Refresh Devices", "Actualizar dispositivos", "Asks the daemon again. Changes nothing.", "Vuelve a preguntar al servidor. No cambia nada.")
+    guide_add(mut o, "devices.revoke", DP_REVOKE, 1, .HostAdmin, "Revoke device", "Anular dispositivo", "Press twice. Ends the chosen device's session. It must pair again.", "Pulsa dos veces. Termina la sesión del dispositivo elegido, que deberá emparejarse otra vez.")
+    guide_add(mut o, "devices.back", DP_BACK, 1, .Open, "Previous devices", "Dispositivos anteriores", "Shows the devices before.", "Muestra los dispositivos anteriores.")
+    guide_add(mut o, "devices.next", DP_NEXT, 1, .Open, "Next devices", "Dispositivos siguientes", "Shows the next devices.", "Muestra los dispositivos siguientes.")
+    guide_add(mut o, "devices.row", DP_ROW, DP_ROWS.to_i64(), .Open, "Device line {n}", "Línea de dispositivo {n}", "Chooses this device. Nothing is revoked.", "Elige este dispositivo. No anula nada.")
+}
+
+/// Why a control of the Devices page is off.
+priv fn guide_devices_reason(s: DevicesState, tag: i64) -> str {
+    if s.snapshot || !s.enabled { return devices_summary(s) }
+    if tag == DP_REFRESH { return "Waiting for the daemon." }
+    if s.denied { return devices_summary(s) }
+    let .Some(gateway) = s.gateway else {
+        return if s.lost { "The devices cannot be read. The page says why. / No se pueden leer los dispositivos. La página dice por qué." } else { devices_summary(s) }
+    }
+    if tag == DP_BACK || tag == DP_NEXT { return GUIDE_LAST.clone() }
+    if tag >= DP_ROW { return "There is no device on this line. / No hay ningún dispositivo en esta línea." }
+    if (tag == DP_SHOW || tag == DP_CANCEL) && s.offer.is_none() { return "There is no open code. / No hay ningún código abierto." }
+    if tag == DP_REVOKE && s.device.is_empty() { return "Choose a device first. / Elige antes un dispositivo." }
+    if devices_changing(s) { return "Waiting for the last change." }
+    if tag < DP_SHOW {
+        if s.offer.is_some() { return "A code is already open. Cancel it first. / Ya hay un código abierto. Anúlalo antes." }
+        if gateway.devices.len() >= freemix.protocol.MAX_WEB_DEVICES { return "The device list is full. Revoke one first. / La lista está llena. Anula antes un dispositivo." }
+    }
+    GUIDE_NOT_NOW.clone()
+}
+
+priv fn guide_bind_devices(mut g: GuideDesk, l: GuideLists, p: DevicesPane) needs { OutputKit } {
+    for row in p.buttons { guide_bind(mut g, l, .Some(.Devices), [row.view]) }
+}

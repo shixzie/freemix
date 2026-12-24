@@ -1,0 +1,226 @@
+namespace freemix_studio_main
+
+// The Devices page against a scripted administrator link in memory: no window,
+// socket, daemon or file.
+
+priv struct DvtDesk {
+    open: Option<freemix.protocol.WebPairing> = .None
+    devices: Vec<freemix.protocol.WebDeviceEntry> = []
+    refusal: Option<freemix.protocol.WebAccessRefusal> = .None
+    down: bool = false
+}
+
+priv fn dvt_pairing(role: freemix.protocol.WebDeviceRole, link_code: str = "synthetic-link-code-0001") -> freemix.protocol.WebPairing {
+    freemix.protocol.WebPairing { code: "482913", link_code: link_code.clone(), role, expires_in_ms: 120_000 }
+}
+
+priv fn dvt_device(id: str, name: str) -> freemix.protocol.WebDeviceEntry {
+    freemix.protocol.WebDeviceEntry { id: id.clone(), name: name.clone(), role: .Audio, paired_at_ms: 1, last_seen_ms: .None }
+}
+
+priv fn dvt_status(desk: DvtDesk) -> freemix.protocol.WebGatewayStatus {
+    freemix.protocol.WebGatewayStatus {
+        url: "http://192.168.1.20:9000", tls: false, fingerprint: .None, trust: .Plain, ca_fingerprint: .None,
+        cert_not_after_ms: .None, cert_problem: .None, urls: [], mdns: .None, pairing: desk.open.clone(), devices: desk.devices.clone(),
+    }
+}
+
+priv fn dvt_state(desk: DvtDesk) -> std.sync.Mutex<DvtDesk> { std.sync.Mutex.new(desk.clone()) }
+
+// The scripted daemon.
+priv layer DvtLink(desk: DvtDesk): freemix.studio_admin.AdminLink {
+    let state: std.sync.Mutex<DvtDesk> = dvt_state(desk)
+    fn enabled() -> bool { true }
+    fn manage(action: freemix.protocol.WebAccessAction) -> freemix.protocol.WebGatewayStatus fails { freemix.studio_admin.AdminError } {
+        state.with_try { mut d =>
+            if d.down { fail freemix.studio_admin.AdminError { message: "no answer", sent: true } }
+            if d.refusal is .Some(why) { fail freemix.studio_admin.AdminError { message: "refused", sent: true, refusal: .Some(why) } }
+            match action {
+                .Pair { role } => d.open = .Some(dvt_pairing(role)),
+                .CancelPairing => d.open = .None,
+                .Revoke { device } => {
+                    let kept: Vec<freemix.protocol.WebDeviceEntry> = []
+                    for entry in d.devices { if entry.id != device { kept.push(entry.clone()) } }
+                    d.devices = move kept
+                }
+                .Status => {}
+            }
+            dvt_status(d)
+        }
+    }
+}
+
+// Sends what is due and takes the answer of a daemon in this state.
+priv fn dvt_step(mut s: DevicesState, desk: DvtDesk, now_ms: u64) -> Option<DevicesAsk> {
+    devices_turn(mut s, true, false, now_ms)
+    let .Some(ask) = devices_next(s, now_ms) else { return .None }
+    devices_sent(mut s, ask)
+    let result = provide { DvtLink(desk) } { try devices_manage(ask) }
+    devices_take(mut s, DevicesReply { ask: ask.clone(), result: move result, sent_ms: now_ms, wall_ms: 0 }, now_ms)
+    .Some(ask)
+}
+
+// A visible page showing its own Audio code, at 2000 ms.
+priv fn dvt_showing() -> DevicesState {
+    let s = DevicesState { enabled: true }
+    let _ = dvt_step(mut s, DvtDesk {}, 1_000)
+    devices_press(mut s, DP_PAIR + 1, 1_500)
+    let _ = dvt_step(mut s, DvtDesk {}, 2_000)
+    s
+}
+
+priv fn dvt_open(link_code: str = "synthetic-link-code-0001") -> DvtDesk { DvtDesk { open: .Some(dvt_pairing(.Audio, link_code)) } }
+
+priv fn dvt_bare(s: DevicesState) -> bool { s.secret.is_none() && s.picture.is_none() && devices_code_text(s).is_empty() }
+
+test "pairing qr: the page shows the issued link as a code that a reader understands" {
+    let s = dvt_showing()
+    let .Some(secret) = s.secret else { return assert false }
+    assert secret.link == "http://192.168.1.20:9000/operator#pair=synthetic-link-code-0001"
+    let .Some(code) = pairing_qr(secret.link) else { return assert false }
+    assert qt_read(qt_symbol(code)) == secret.link
+    assert s.picture.is_some() && devices_code_text(s) == "482 913"
+    // The state that stays has no secret, and neither do the other texts.
+    assert s.gateway is .Some(gateway) && gateway.pairing.is_none()
+    for text in [devices_summary(s), devices_address(s).0, devices_offer_text(s, 2_000), devices_cover(s), devices_chosen_text(s), s.note.clone()] {
+        assert !text.contains("482") && !text.contains("synthetic")
+    }
+    assert devices_offer_text(s, 2_000).contains("Audio device") && devices_offer_text(s, 2_000).contains("2:00")
+    // A second code would replace the first.
+    assert !devices_enabled(s, DP_PAIR)
+}
+
+test "pairing qr: a used, withdrawn or replaced code leaves the page at once" {
+    let used = dvt_showing()
+    let _ = dvt_step(mut used, DvtDesk { devices: [dvt_device("dev-1", "Floor phone")] }, 3_100)
+    assert dvt_bare(used) && !used.reveal && used.note.contains("Floor phone paired as Audio")
+
+    let withdrawn = dvt_showing()
+    devices_press(mut withdrawn, DP_CANCEL, 2_100)
+    // Gone before the daemon has answered.
+    assert dvt_bare(withdrawn)
+    let .Some(ask) = dvt_step(mut withdrawn, dvt_open(), 2_100) else { return assert false }
+    assert ask.action == .CancelPairing && dvt_bare(withdrawn) && withdrawn.offer.is_none()
+
+    let replaced = dvt_showing()
+    let _ = dvt_step(mut replaced, dvt_open("synthetic-link-code-0002"), 3_100)
+    assert dvt_bare(replaced) && !replaced.reveal && replaced.note.contains("replaced")
+    // It is still open, and shows when the operator asks.
+    assert devices_enabled(replaced, DP_SHOW)
+    devices_press(mut replaced, DP_SHOW, 3_200)
+    let _ = dvt_step(mut replaced, dvt_open("synthetic-link-code-0002"), 3_200)
+    assert replaced.secret is .Some(other) && other.link.contains("0002")
+    devices_press(mut replaced, DP_SHOW, 3_300)
+    assert dvt_bare(replaced)
+}
+
+test "pairing qr: a code goes at its expiry, counted from the request, and when the daemon falls silent" {
+    let s = dvt_showing()
+    // Confirmed until just before its end, which is at 2000 + 120000.
+    let near = dvt_open()
+    let .Some(open) = near.open else { return assert false }
+    open.expires_in_ms = 500
+    near.open = .Some(open)
+    let _ = dvt_step(mut s, near, 121_500)
+    assert s.secret.is_some()
+    devices_turn(mut s, true, false, 121_999)
+    assert s.secret.is_some()
+    devices_turn(mut s, true, false, 122_000)
+    assert dvt_bare(s) && s.offer.is_none() && s.note.contains("expired")
+
+    let silent = dvt_showing()
+    devices_turn(mut silent, true, false, 2_000 + DP_STALE_MS)
+    assert silent.secret.is_some()
+    devices_turn(mut silent, true, false, 2_001 + DP_STALE_MS)
+    assert dvt_bare(silent) && silent.offer.is_some()
+
+    // A late answer does not bring an expired code back.
+    let late = DevicesState { enabled: true }
+    devices_turn(mut late, true, false, 1_000)
+    let ask = DevicesAsk { turn: 0, action: .Pair { role: .Viewer }, reveal: true }
+    devices_take(mut late, DevicesReply { ask, result: .Ok(devices_strip(dvt_status(dvt_open()), true)), sent_ms: 1_000, wall_ms: 0 }, 121_000)
+    assert dvt_bare(late) && late.offer.is_none()
+}
+
+test "pairing qr: leaving the page, a new connection and a snapshot keep no code" {
+    let left = dvt_showing()
+    devices_turn(mut left, false, false, 2_100)
+    assert dvt_bare(left) && !left.reveal && devices_next(left, 9_000).is_none()
+    // Coming back shows that a code is open, but not the code.
+    let .Some(again) = dvt_step(mut left, dvt_open(), 9_000) else { return assert false }
+    assert !again.reveal && dvt_bare(left) && left.offer.is_some() && !devices_cover(left).is_empty()
+
+    // The page is left while the daemon makes the code.
+    let away = DevicesState { enabled: true }
+    let _ = dvt_step(mut away, DvtDesk {}, 1_000)
+    devices_press(mut away, DP_PAIR, 1_100)
+    let .Some(ask) = devices_next(away, 1_100) else { return assert false }
+    devices_sent(mut away, ask)
+    devices_turn(mut away, false, false, 1_200)
+    let answer = DevicesReply { ask: ask.clone(), result: .Ok(devices_strip(dvt_status(dvt_open()), true)), sent_ms: 1_100, wall_ms: 0 }
+    devices_take(mut away, answer, 1_300)
+    assert dvt_bare(away) && !away.reveal
+
+    let moved = dvt_showing()
+    let old = DevicesReply { ask: DevicesAsk { turn: moved.turn, action: .Status, reveal: true },
+        result: .Ok(devices_strip(dvt_status(dvt_open()), true)), sent_ms: 2_100, wall_ms: 0 }
+    devices_reset(mut moved)
+    devices_take(mut moved, old, 2_200)
+    assert dvt_bare(moved) && moved.gateway.is_none() && moved.offer.is_none()
+
+    let snapshot = dvt_showing()
+    devices_turn(mut snapshot, true, true, 2_100)
+    assert dvt_bare(snapshot) && devices_next(snapshot, 60_000).is_none() && !devices_enabled(snapshot, DP_PAIR)
+    assert devices_summary(snapshot).contains("snapshots")
+}
+
+test "pairing qr: only an administrator gets a code, and an open one is not replaced" {
+    let off = DevicesState {}
+    devices_turn(mut off, true, false, 1_000)
+    assert devices_next(off, 1_000).is_none() && !devices_enabled(off, DP_REFRESH) && devices_summary(off).contains("administrator")
+
+    let denied = dvt_showing()
+    let _ = dvt_step(mut denied, DvtDesk { refusal: .Some(.PermissionDenied) }, 3_100)
+    assert dvt_bare(denied) && denied.gateway.is_none() && !devices_enabled(denied, DP_PAIR)
+    // It does not keep trying.
+    assert devices_next(denied, 60_000).is_none()
+    devices_press(mut denied, DP_REFRESH, 60_000)
+    assert devices_next(denied, 60_000).is_some()
+
+    provide { DvtLink(dvt_open()) } {
+        let taken = try devices_manage(DevicesAsk { turn: 0, action: .Pair { role: .Operator }, reveal: true })
+        assert taken is .Err(why) && !why.sent && why.message.contains("already open")
+        // Without being asked for, the secrets do not leave the worker.
+        let quiet = devices_manage(DevicesAsk { turn: 0, action: .Status, reveal: false })?
+        assert quiet.secret.is_none() && quiet.gateway.pairing.is_none() && quiet.offer == .Some((.Audio, 120_000))
+    }
+}
+
+test "pairing qr: an unconfirmed change says so, and a revoke needs two presses on one device" {
+    let s = DevicesState { enabled: true }
+    let desk = DvtDesk { devices: [dvt_device("dev-1", "Floor phone"), dvt_device("dev-2", "Tablet")] }
+    let _ = dvt_step(mut s, desk, 1_000)
+    assert !devices_enabled(s, DP_REVOKE)
+    devices_press(mut s, DP_ROW + 1, 1_100)
+    devices_press(mut s, DP_REVOKE, 1_200)
+    assert s.next.is_none() && s.armed_until > 1_200
+    // Another choice disarms it, and so does time.
+    devices_press(mut s, DP_ROW, 1_300)
+    devices_press(mut s, DP_REVOKE, 1_400)
+    assert s.next.is_none()
+    devices_press(mut s, DP_REVOKE, 1_400 + DP_CONFIRM_MS)
+    assert s.next.is_none()
+    devices_press(mut s, DP_REVOKE, 1_500 + DP_CONFIRM_MS)
+    let .Some(ask) = dvt_step(mut s, desk, 1_500 + DP_CONFIRM_MS) else { return assert false }
+    assert ask.action == .Revoke { device: "dev-1" } && s.note.contains("Floor phone revoked") && s.device.is_empty()
+    assert s.gateway is .Some(gateway) && gateway.devices.len() == 1
+
+    devices_press(mut s, DP_ROW, 6_900)
+    devices_press(mut s, DP_REVOKE, 6_950)
+    devices_press(mut s, DP_REVOKE, 7_000)
+    let _ = dvt_step(mut s, DvtDesk { down: true }, 7_000)
+    assert s.note.starts_with("UNCONFIRMED") && dvt_bare(s)
+    // A failed refresh does not cover that.
+    let _ = dvt_step(mut s, DvtDesk { down: true }, 7_100)
+    assert s.note.starts_with("UNCONFIRMED")
+}

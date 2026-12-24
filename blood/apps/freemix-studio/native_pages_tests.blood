@@ -43,6 +43,8 @@ test "native pages: every page has its own tags, menu keys and shortcut scope" {
     // The pages from before keep the scopes that saved shortcuts name.
     for page in [OutputPage.Controls, .Routing, .Mixes, .Stingers, .Playlist, .Inputs] { assert native_scope(window_page(page)) == keymap_scope(page) }
     assert native_scope(.Mixer) == .Some("mixer") && native_scope(.Shortcuts).is_none()
+    // macOS looks up a word with Control-Command-D before a menu sees it.
+    assert !used.contains(("d", 0x140000u64)) && page_key(16) == ("c", 0x140000u64) && page_at(16) == .Devices
 }
 
 test "native pages: a layer edit leaves once and its answer ends the wait on any page" {

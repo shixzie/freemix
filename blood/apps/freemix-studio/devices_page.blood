@@ -1,0 +1,528 @@
+namespace freemix_studio_main
+
+// The Devices page of the Outputs window, without AppKit: pairs one phone or
+// tablet at a time with a QR code, and lists and revokes paired devices.
+//
+// The link and the typed code are secrets while they work. The page holds them
+// only while they are on screen: they go as soon as they are used, withdrawn,
+// replaced or expired, when the daemon stops confirming them, and when the page
+// is left. A snapshot never asks for them.
+
+priv const DP_FIRST: i64 = 1701
+// One for each role in DP_ROLES.
+priv const DP_PAIR: i64 = 1701
+priv const DP_SHOW: i64 = 1711
+priv const DP_CANCEL: i64 = 1712
+priv const DP_REFRESH: i64 = 1713
+priv const DP_REVOKE: i64 = 1714
+priv const DP_BACK: i64 = 1715
+priv const DP_NEXT: i64 = 1716
+priv const DP_ROW: i64 = 1721
+priv const DP_LAST: i64 = 1749
+priv const DP_ROWS: u64 = 8
+// Requests, and answers, that may wait at once.
+priv const DP_ROOM: u64 = 4
+priv const DP_ROLES: [freemix.protocol.WebDeviceRole; 5] = [.Viewer, .Audio, .Replay, .Graphics, .Operator]
+
+// Points on each side of the QR code's place.
+priv const DP_QR_ROOM: u64 = 300
+priv const DP_POLL_SHOWN_MS: u64 = 1_000
+priv const DP_POLL_MS: u64 = 2_500
+// A code that the daemon has not confirmed for this long may be used already.
+priv const DP_STALE_MS: u64 = 5_000
+priv const DP_CONFIRM_MS: u64 = 4_000
+priv const DP_DOUBT: str = "UNCONFIRMED. Look before you repeat it. / Sin confirmar. Mira antes de repetirlo."
+
+/// One request for the worker. `turn` tells answers of a lost connection
+/// apart. Without `reveal`, the worker drops the secrets of the answer.
+@derive(Eq)
+priv struct DevicesAsk { turn: u64, action: freemix.protocol.WebAccessAction, reveal: bool }
+
+/// Not Show: whoever has either can pair.
+@derive(Eq)
+priv struct DevicesSecret { link: str, code: str }
+
+/// An answer. `gateway.pairing` is always None: `offer` has what is public
+/// about it, the role and how long it lasts.
+priv struct DevicesSeen {
+    gateway: freemix.protocol.WebGatewayStatus
+    offer: Option<(freemix.protocol.WebDeviceRole, u64)>
+    secret: Option<DevicesSecret>
+}
+
+priv struct DevicesReply {
+    ask: DevicesAsk
+    result: Result<DevicesSeen, freemix.studio_admin.AdminError>
+    // When the request went out, so that a code never seems to last longer
+    // than it does, and the wall clock for the last-seen times.
+    sent_ms: u64
+    wall_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct DevicesOffer { role: freemix.protocol.WebDeviceRole, until_ms: u64 }
+
+/// Not Show: it can hold the secrets and the picture made of them.
+priv struct DevicesState {
+    // Whether Studio has an administrator credential. The host sets it.
+    enabled: bool = false
+    shown: bool = false
+    snapshot: bool = false
+    turn: u64 = 0
+    gateway: Option<freemix.protocol.WebGatewayStatus> = .None
+    fresh_ms: u64 = 0
+    wall_ms: u64 = 0
+    offer: Option<DevicesOffer> = .None
+    // The operator wants the code on screen.
+    reveal: bool = false
+    secret: Option<DevicesSecret> = .None
+    // A bitmap file of the QR code, and its count, by which the pane knows a
+    // new one.
+    picture: Option<Vec<u8>> = .None
+    serial: u64 = 0
+    busy: Option<DevicesAsk> = .None
+    next: Option<DevicesAsk> = .None
+    // A change that went out and whose answer was lost. The next good answer
+    // shows how things are, and ends the doubt.
+    doubt: Option<freemix.protocol.WebAccessAction> = .None
+    due_ms: u64 = 0
+    // The credential was refused. Only Refresh asks again.
+    denied: bool = false
+    device: str = ""
+    armed_until: u64 = 0
+    page: u64 = 0
+    note: str = ""
+    // The note reports a failed refresh, so the next good one clears it.
+    lost: bool = false
+}
+
+// ---- The worker ----------------------------------------------------------
+
+priv fn devices_strip(gateway: freemix.protocol.WebGatewayStatus, reveal: bool) -> DevicesSeen {
+    let offer: Option<(freemix.protocol.WebDeviceRole, u64)> = .None
+    let secret: Option<DevicesSecret> = .None
+    if gateway.pairing is .Some(open) {
+        offer = .Some((open.role, open.expires_in_ms.to_u64()))
+        if reveal && gateway.pairing_link() is .Some(link) { secret = .Some(DevicesSecret { link: link.clone(), code: open.code.clone() }) }
+    }
+    let public = gateway.clone()
+    public.pairing = .None
+    DevicesSeen { gateway: public, offer, secret }
+}
+
+/// Runs one request. The daemon decides about each one whether the credential
+/// is an administrator's.
+priv fn devices_manage(ask: DevicesAsk) -> DevicesSeen needs { freemix.studio_admin.AdminLink } fails { freemix.studio_admin.AdminError } {
+    // Issuing would silently replace a code that someone is handing out.
+    if ask.action is .Pair { .. } {
+        // If this fails, the change itself was never sent.
+        let now = freemix.studio_admin.AdminLink.manage(.Status) catch {
+            e => fail freemix.studio_admin.AdminError { message: e.message.clone(), refusal: e.refusal.clone() }
+        }
+        if now.pairing is .Some(_) {
+            fail freemix.studio_admin.AdminError { message: "Another code is already open. Cancel it first. / Ya hay un código abierto." }
+        }
+    }
+    devices_strip(freemix.studio_admin.AdminLink.manage(ask.action)?, ask.reveal)
+}
+
+/// Answers requests until `jobs` closes. Both channels need room for four.
+priv fn devices_worker(jobs: std.sync.Channel<DevicesAsk>, replies: std.sync.Channel<DevicesReply>)
+    needs { freemix.studio_admin.AdminLink, std.sys.Clock } {
+    while (try jobs.recv()) is .Ok(ask) {
+        let sent_ms = std.sys.Clock.now() / 1_000_000
+        let result = try devices_manage(ask)
+        let wall = std.sys.Clock.wall().ns
+        let wall_ms = if wall <= 0 { 0u64 } else { wall.to_u64() / 1_000_000 }
+        if replies.try_send(DevicesReply { ask: move ask, result: move result, sent_ms, wall_ms }) is .Err(_) { return }
+    }
+}
+
+/// The worker over the real control connection, one short session for each
+/// request. It needs nothing that the window's own session does not have.
+priv fn devices_link(target: freemix.studio_admin.AdminTarget, jobs: std.sync.Channel<DevicesAsk>, replies: std.sync.Channel<DevicesReply>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.studio_admin.AdminLink.Live(target.clone()) } { devices_worker(jobs, replies) }
+}
+
+// ---- Secrets -------------------------------------------------------------
+
+/// Drops the link, the typed code and the QR code. The pane follows at once.
+priv fn devices_forget(mut s: DevicesState) {
+    s.secret = .None
+    s.picture = .None
+}
+
+priv fn devices_say(mut s: DevicesState, text: str) {
+    s.note = text.clone()
+    s.lost = false
+}
+
+priv fn devices_adopt(mut s: DevicesState, secret: DevicesSecret) {
+    if s.secret is .Some(old) {
+        if old == secret { return }
+        // Another administrator replaced ours. Theirs shows only when asked.
+        devices_forget(mut s)
+        s.reveal = false
+        devices_say(mut s, "Another code replaced this one. / Otro código reemplazó a este.")
+        return
+    }
+    s.secret = .Some(secret.clone())
+    s.serial += 1
+    if pairing_qr(secret.link) is .Some(code) && pairing_qr_picture(code, DP_QR_ROOM) is .Some(pixels) {
+        if (try image.bmp_encode(pixels)) is .Ok(bitmap) { s.picture = .Some(bitmap) }
+    }
+}
+
+// ---- Answers -------------------------------------------------------------
+
+priv fn devices_named(gateway: freemix.protocol.WebGatewayStatus, id: str) -> Option<freemix.protocol.WebDeviceEntry> {
+    for device in gateway.devices { if device.id == id { return .Some(device.clone()) } }
+    .None
+}
+
+/// For texts in the language of the window.
+priv fn devices_role_text(role: freemix.protocol.WebDeviceRole, lang: freemix.ui.GuideLanguage) -> str {
+    if lang == .En { return devices_role(role) }
+    match role { .Viewer => "Espectador", .Audio => "Audio", .Replay => "Repetición", .Graphics => "Gráficos", .Operator => "Operador" }
+}
+
+priv fn devices_role(role: freemix.protocol.WebDeviceRole) -> str {
+    match role { .Viewer => "Viewer", .Audio => "Audio", .Replay => "Replay", .Graphics => "Graphics", .Operator => "Operator" }
+}
+
+priv fn devices_seen(mut s: DevicesState, ask: DevicesAsk, seen: DevicesSeen, sent_ms: u64, wall_ms: u64, now_ms: u64) {
+    let had = s.offer.is_some()
+    let joined = ""
+    if s.gateway is .Some(old) {
+        for device in seen.gateway.devices {
+            if devices_named(old, device.id).is_none() { joined = "${device.name} paired as ${devices_role(device.role)}. / Dispositivo emparejado." }
+        }
+    }
+    let gone = ""
+    if ask.action is .Revoke { device } {
+        let name = if s.gateway is .Some(old) && devices_named(old, device) is .Some(entry) { entry.name.clone() } else { "Device" }
+        gone = "${name} revoked. / Dispositivo revocado."
+    }
+    s.gateway = .Some(seen.gateway.clone())
+    s.fresh_ms = sent_ms
+    s.wall_ms = wall_ms
+    s.offer = .None
+    if seen.offer is .Some(open) {
+        let until_ms = sent_ms.saturating_add(open.1)
+        if now_ms < until_ms { s.offer = .Some(DevicesOffer { role: open.0, until_ms }) }
+    }
+    if s.lost { devices_say(mut s, "") }
+    if s.doubt.is_some() {
+        s.doubt = .None
+        devices_say(mut s, "Checked. This is how things are now. / Comprobado. Este es el estado actual.")
+    }
+    match ask.action {
+        .Pair { role } => {
+            // If the page was left meanwhile, the code stays unseen.
+            s.reveal = s.shown && s.offer.is_some()
+            devices_say(mut s, "${devices_role(role)} code ready. It works once. / Código listo. Funciona una vez.")
+        }
+        .CancelPairing => devices_say(mut s, "Code withdrawn. / Código anulado."),
+        .Revoke { .. } => devices_say(mut s, gone),
+        .Status => if !joined.is_empty() { devices_say(mut s, joined) }
+            else if had && s.offer.is_none() { devices_say(mut s, "The code no longer works. / El código ya no sirve.") },
+    }
+    if s.offer.is_none() {
+        s.reveal = false
+        devices_forget(mut s)
+    } else if s.reveal && s.shown && ask.reveal && seen.secret is .Some(secret) {
+        devices_adopt(mut s, secret)
+    }
+    if devices_named(seen.gateway, s.device).is_none() {
+        s.device = ""
+        s.armed_until = 0
+    }
+    let last = seen.gateway.devices.len().saturating_sub(1) / DP_ROWS
+    if s.page > last { s.page = last }
+}
+
+priv fn devices_failed(mut s: DevicesState, ask: DevicesAsk, error: freemix.studio_admin.AdminError) {
+    // Whatever went wrong, nobody can say now that the code still works. If it
+    // does, the next good answer brings it back.
+    devices_forget(mut s)
+    let refused = error.refusal == .Some(.PermissionDenied) || error.refusal == .Some(.WebSession)
+    if refused {
+        s.denied = true
+        s.reveal = false
+        s.next = .None
+    }
+    if refused || error.refusal.is_none() || error.refusal == .Some(.Unavailable) {
+        s.gateway = .None
+        s.offer = .None
+        s.device = ""
+        s.armed_until = 0
+    }
+    let status = ask.action is .Status
+    let doubt = !status && error.sent && error.refusal.is_none()
+    if doubt { s.doubt = .Some(ask.action.clone()) }
+    // A failed refresh must not cover the outcome of a change.
+    if status && !s.note.is_empty() && !s.lost && !refused { return }
+    s.note = if doubt { "UNCONFIRMED. Look before you repeat it. / Sin confirmar. ${error.message}" } else { error.message.clone() }
+    s.lost = status
+}
+
+/// Takes one answer. Call for every one.
+priv fn devices_take(mut s: DevicesState, reply: DevicesReply, now_ms: u64) {
+    if reply.ask.turn != s.turn { return }
+    s.busy = .None
+    match reply.result {
+        .Ok(seen) => devices_seen(mut s, reply.ask, seen, reply.sent_ms, reply.wall_ms, now_ms),
+        .Err(error) => devices_failed(mut s, reply.ask, error),
+    }
+    let wait = if s.reveal || s.offer.is_some() { DP_POLL_SHOWN_MS } else { DP_POLL_MS }
+    // The list again right after a change.
+    s.due_ms = if reply.ask.action is .Status { now_ms + wait } else { now_ms }
+}
+
+// ---- Each pass -----------------------------------------------------------
+
+/// Forgets everything, for another daemon, project or connection. A change that
+/// waits is not sent to the new one, and one that is out is in doubt.
+priv fn devices_reset(mut s: DevicesState) {
+    let dropped = s.next.is_some()
+    if s.busy is .Some(ask) { if !(ask.action is .Status) { s.doubt = .Some(ask.action.clone()) } }
+    s.turn += 1
+    devices_forget(mut s)
+    s.gateway = .None
+    s.offer = .None
+    s.reveal = false
+    s.busy = .None
+    s.next = .None
+    s.denied = false
+    s.device = ""
+    s.armed_until = 0
+    s.page = 0
+    s.due_ms = 0
+    devices_say(mut s, if s.doubt.is_some() { DP_DOUBT } else if dropped { "The connection changed. The last change was not sent. / La conexión cambió. No se envió." } else { "" })
+}
+
+/// Call before the window closes, and it is called when the page is left.
+priv fn devices_leave(mut s: DevicesState) {
+    s.shown = false
+    s.reveal = false
+    s.device = ""
+    s.armed_until = 0
+    devices_forget(mut s)
+    // A withdrawal or revocation still goes out. A new code would be unseen.
+    if s.next is .Some(ask) && ask.action is .Pair { .. } { s.next = .None }
+}
+
+/// Follows the page and the clock. `visible` is false on another page, while
+/// the window is hidden or minimized, and once it closes.
+priv fn devices_turn(mut s: DevicesState, visible: bool, snapshot: bool, now_ms: u64) {
+    s.snapshot = snapshot
+    let shown = visible && !snapshot
+    if s.shown && !shown { devices_leave(mut s) }
+    if shown && !s.shown {
+        s.shown = true
+        s.due_ms = 0
+        // What nobody has confirmed yet must still be read.
+        if devices_unsettled(s).is_none() { devices_say(mut s, "") }
+    }
+    if s.offer is .Some(open) && now_ms >= open.until_ms {
+        s.offer = .None
+        s.reveal = false
+        devices_forget(mut s)
+        if s.shown { devices_say(mut s, "The code expired. Make another. / El código caducó. Crea otro.") }
+    }
+    if s.secret.is_some() && now_ms.saturating_sub(s.fresh_ms) > DP_STALE_MS {
+        devices_forget(mut s)
+        s.note = "Hidden: the daemon does not answer. / Oculto: el servidor no responde."
+        s.lost = true
+    }
+    if now_ms >= s.armed_until { s.armed_until = 0 }
+}
+
+/// The request to send now, if any. Call `devices_sent` once it went out.
+priv fn devices_next(s: DevicesState, now_ms: u64) -> Option<DevicesAsk> {
+    if !s.enabled || s.snapshot || s.denied || s.busy.is_some() { return .None }
+    if s.next.is_some() { return s.next.clone() }
+    if s.shown && now_ms >= s.due_ms { return .Some(DevicesAsk { turn: s.turn, action: .Status, reveal: s.reveal }) }
+    .None
+}
+
+priv fn devices_sent(mut s: DevicesState, ask: DevicesAsk) {
+    s.busy = .Some(ask.clone())
+    s.next = .None
+}
+
+/// The change whose outcome Studio does not know: not sent yet, on its way, or
+/// with a lost answer. Ask before the window closes, and once more after
+/// `devices_end`. None: every change was confirmed or refused.
+priv fn devices_unsettled(s: DevicesState) -> Option<freemix.protocol.WebAccessAction> {
+    if s.next is .Some(ask) { return .Some(ask.action.clone()) }
+    if s.busy is .Some(ask) { if !(ask.action is .Status) { return .Some(ask.action.clone()) } }
+    s.doubt.clone()
+}
+
+/// Call after the worker has ended: takes the answers that came after the last
+/// pass. `devices_unsettled` stays true for what has none.
+priv fn devices_end(mut s: DevicesState, replies: std.sync.Channel<DevicesReply>) {
+    devices_leave(mut s)
+    while replies.try_recv() is .Ok(reply) { devices_take(mut s, reply, 0) }
+    devices_forget(mut s)
+}
+
+// ---- Presses -------------------------------------------------------------
+
+priv fn devices_ready(s: DevicesState) -> bool { s.enabled && s.shown && !s.denied && s.gateway.is_some() }
+
+// Whether a change is under way.
+priv fn devices_changing(s: DevicesState) -> bool {
+    if s.next.is_some() { return true }
+    if s.busy is .Some(ask) { !(ask.action is .Status) } else { false }
+}
+
+priv fn devices_row(s: DevicesState, row: u64) -> Option<freemix.protocol.WebDeviceEntry> {
+    let .Some(gateway) = s.gateway else { return .None }
+    gateway.devices.get_cloned(s.page * DP_ROWS + row)
+}
+
+priv fn devices_enabled(s: DevicesState, tag: i64) -> bool {
+    if tag == DP_REFRESH { return s.enabled && s.shown && s.busy.is_none() }
+    if !devices_ready(s) { return false }
+    let count = if s.gateway is .Some(gateway) { gateway.devices.len() } else { 0 }
+    if tag >= DP_PAIR && tag < DP_PAIR + DP_ROLES.len().to_i64() {
+        return !devices_changing(s) && s.offer.is_none() && count < freemix.protocol.MAX_WEB_DEVICES
+    }
+    if tag >= DP_ROW && tag < DP_ROW + DP_ROWS.to_i64() { return devices_row(s, (tag - DP_ROW).to_u64()).is_some() }
+    match tag {
+        DP_SHOW => s.offer.is_some(),
+        DP_CANCEL => s.offer.is_some() && !devices_changing(s),
+        DP_REVOKE => !s.device.is_empty() && !devices_changing(s),
+        DP_BACK => s.page > 0,
+        DP_NEXT => (s.page + 1) * DP_ROWS < count,
+        _ => false,
+    }
+}
+
+priv fn devices_press(mut s: DevicesState, tag: i64, now_ms: u64) {
+    if !devices_enabled(s, tag) { return }
+    // The second press of Revoke must follow the first.
+    let armed = s.armed_until > now_ms
+    s.armed_until = 0
+    if tag == DP_REFRESH {
+        s.denied = false
+        s.due_ms = 0
+        devices_say(mut s, "")
+    } else if tag == DP_SHOW {
+        s.reveal = !s.reveal
+        s.due_ms = 0
+        if !s.reveal { devices_forget(mut s) }
+    } else if tag == DP_CANCEL {
+        s.reveal = false
+        devices_forget(mut s)
+        s.next = .Some(DevicesAsk { turn: s.turn, action: .CancelPairing, reveal: false })
+        devices_say(mut s, "Withdrawing the code. / Anulando el código.")
+    } else if tag == DP_REVOKE {
+        if armed {
+            s.next = .Some(DevicesAsk { turn: s.turn, action: .Revoke { device: s.device.clone() }, reveal: false })
+            devices_say(mut s, "Revoking. / Revocando.")
+        } else {
+            s.armed_until = now_ms + DP_CONFIRM_MS
+            devices_say(mut s, "Press again to revoke it and end its session. / Pulsa otra vez para revocarlo.")
+        }
+    } else if tag == DP_BACK {
+        s.page -= 1
+    } else if tag == DP_NEXT {
+        s.page += 1
+    } else if tag >= DP_ROW {
+        if devices_row(s, (tag - DP_ROW).to_u64()) is .Some(device) { s.device = device.id.clone() }
+    } else {
+        s.next = .Some(DevicesAsk { turn: s.turn, action: .Pair { role: DP_ROLES[(tag - DP_PAIR).to_u64()] }, reveal: true })
+        devices_say(mut s, "Asking for a code. / Pidiendo un código.")
+    }
+}
+
+// ---- Texts ---------------------------------------------------------------
+
+priv fn devices_summary(s: DevicesState, lang: freemix.ui.GuideLanguage = .En) -> str {
+    if s.snapshot { return "Codes and devices are left out of snapshots. / Sin códigos ni dispositivos." }
+    if !s.enabled { return "Start Studio with an administrator key to pair devices. / Hace falta una clave de administrador." }
+    if s.denied { return "This credential may not manage devices. / Sin permiso para gestionar dispositivos." }
+    let .Some(gateway) = s.gateway else { return "Reading devices. / Leyendo dispositivos." }
+    let count = gateway.devices.len()
+    if lang == .Es { "Dispositivos emparejados: ${count} de ${freemix.protocol.MAX_WEB_DEVICES}" } else { "Paired devices: ${count} of ${freemix.protocol.MAX_WEB_DEVICES}" }
+}
+
+// Whether the address can only be opened on this very computer.
+priv fn devices_local(url: str) -> bool {
+    for start in ["http://localhost", "https://localhost", "http://127.", "https://127.", "http://[::1]", "https://[::1]"] {
+        if url.starts_with(start) { return true }
+    }
+    false
+}
+
+/// Where devices connect, and what is wrong with that, or "".
+priv fn devices_address(s: DevicesState) -> (str, str) {
+    let .Some(gateway) = s.gateway else { return ("", "") }
+    let warning = if devices_local(gateway.url) { "Only this computer can open this address. / Solo sirve en este equipo." }
+        else if gateway.cert_problem is .Some(.HostMismatch) { "The certificate does not match this address. / El certificado no coincide." }
+        else if gateway.cert_problem is .Some(.ReloadFailed) { "The new certificate could not be loaded. / No se pudo cargar el certificado." }
+        else if !gateway.tls { "Not encrypted: use it only on a network you trust. / Sin cifrar." }
+        else if gateway.cert_problem is .Some(.Expiring) { "The certificate expires soon. / El certificado caduca pronto." }
+        else if gateway.trust == .LocalCa { "Install this studio's certificate on the device first. / Instala antes el certificado." }
+        else { "" }
+    (gateway.url.clone(), warning)
+}
+
+priv fn devices_time(left_ms: u64) -> str {
+    let left = (left_ms + 999) / 1_000
+    let rest = left % 60
+    "${left / 60}:${if rest < 10 { "0" } else { "" }}${rest}"
+}
+
+/// The open code without its secrets: for which role and how long.
+priv fn devices_offer_text(s: DevicesState, now_ms: u64, lang: freemix.ui.GuideLanguage = .En) -> str {
+    let .Some(open) = s.offer else { return if devices_ready(s) { "No open code. Choose a role. / Elige un permiso." } else { "" } }
+    let role = devices_role_text(open.role, lang)
+    let left = devices_time(open.until_ms.saturating_sub(now_ms))
+    if lang == .Es { "Un dispositivo: ${role}   ·   ${left}" } else { "One ${role} device   ·   ${left}" }
+}
+
+/// The six digits to type instead of scanning. Secret.
+priv fn devices_code_text(s: DevicesState) -> str {
+    let .Some(secret) = s.secret else { return "" }
+    if secret.code.len() == 6 { "${secret.code[0..3]} ${secret.code[3..]}" } else { secret.code.clone() }
+}
+
+/// What the QR code's place says while it is empty.
+priv fn devices_cover(s: DevicesState) -> str {
+    if s.picture.is_some() { return "" }
+    if s.secret.is_some() { return "No QR code. Type the digits instead. / Escribe los dígitos." }
+    if s.reveal { return "Checking the code. / Comprobando." }
+    if s.offer.is_some() { return "Hidden. Press Show code. / Oculto." }
+    ""
+}
+
+priv fn devices_device_text(s: DevicesState, device: freemix.protocol.WebDeviceEntry, lang: freemix.ui.GuideLanguage = .En) -> str {
+    let es = lang == .Es
+    let used = if es { "sin usar" } else { "never used" }
+    if device.last_seen_ms is .Some(at) {
+        let minutes = s.wall_ms.saturating_sub(at) / 60_000
+        used = if minutes < 2 { if es { "activo ahora" } else { "active now" } }
+            else if minutes < 120 { if es { "hace ${minutes} min" } else { "${minutes} min ago" } }
+            else if minutes < 2_880 { if es { "hace ${minutes / 60} h" } else { "${minutes / 60} h ago" } }
+            else { if es { "hace ${minutes / 1_440} días" } else { "${minutes / 1_440} days ago" } }
+    }
+    "${device.name}   ·   ${devices_role_text(device.role, lang)}   ·   ${used}"
+}
+
+priv fn devices_chosen_text(s: DevicesState, lang: freemix.ui.GuideLanguage = .En) -> str {
+    if s.gateway is .Some(gateway) && devices_named(gateway, s.device) is .Some(device) {
+        return "${if lang == .Es { "Elegido" } else { "Chosen" }}: ${devices_device_text(s, device, lang)}"
+    }
+    if s.gateway.is_some() { "No device chosen. / Ningún dispositivo elegido." } else { "" }
+}
+
+priv fn devices_menu() -> Vec<MenuRow> {
+    [menu_row("New Viewer Code", DP_PAIR, "", 0), menu_row("New Audio Code", DP_PAIR + 1, "", 0), menu_row("New Replay Code", DP_PAIR + 2, "", 0),
+        menu_row("New Graphics Code", DP_PAIR + 3, "", 0), menu_row("New Operator Code", DP_PAIR + 4, "", 0),
+        menu_row("Show or Hide Code", DP_SHOW, "", 0), menu_row("Cancel Code", DP_CANCEL, "", 0), menu_row("Refresh Devices", DP_REFRESH, "", 0)].to_vec()
+}

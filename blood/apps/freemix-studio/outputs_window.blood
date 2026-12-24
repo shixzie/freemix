@@ -18,8 +18,8 @@ priv const TAG_MINIMIZE: i64 = 6
 priv const TAG_PAGE: i64 = 3001
 priv const TAG_PAGE_LAST: i64 = 3039
 // Tags that belong to one page each: Keyframes, Guests, Replay Quad, Virtual
-// Set and Plugins.
-priv const PAGE_TAG_RANGES: [(i64, i64); 5] = [(1201, 1249), (1301, 1399), (1401, 1499), (1501, 1599), (1601, 1699)]
+// Set, Plugins and Devices.
+priv const PAGE_TAG_RANGES: [(i64, i64); 6] = [(1201, 1249), (1301, 1399), (1401, 1499), (1501, 1599), (1601, 1699), (1701, 1749)]
 priv const TAG_RECORD: i64 = 10
 priv const TAG_STREAM: i64 = 20
 // A stop must be pressed again within this time.
@@ -915,6 +915,8 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
         let panes = build_native_panes(b)?
         let native = new_native_state()?
         if quad is .Err(why) { native.quad_problem = why.clone() }
+        // The daemon decides whether this key is an administrator's.
+        native.devices.enabled = !offscreen
         let guide = build_guidance(mut b, mut panes, locale)
         if offscreen && guide.unpaired > 0 { fail OutputsError.CheckFailed }
         set_page(mut b, window_page(page))
@@ -937,7 +939,11 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
             let angles = fork { if quad is .Ok(from) { quad_worker(from, wires.quad_orders, wires.quad_events) } }
             // Without this worker no microphone or loudspeaker can be opened.
             let voice = fork { if !offscreen && deck is .Some(to) { producer_worker(to, nonce.text(), wires.voice_jobs, wires.voice_frames) } }
+            // A snapshot has no worker, so nothing can ask for a code or a name.
+            let devices = fork { if !offscreen { devices_link(target, wires.device_jobs, wires.device_replies) } }
             let view = drive_board(mut b, mut panes, mut native, mut guide, app, offscreen, jobs, views, wires)
+            // No code may be in the picture or outlast the window.
+            devices_closing(mut panes.media.devices, mut native.devices, 0)
             if picture is .Some(path) { saved = capture_window(b.win, path) }
             // The clipboard gives up our link before the window is gone.
             guest_desk_closing(mut native.guests.desk)
@@ -953,10 +959,12 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
             angles.join_ok()
             sets.join_ok()
             plugins.join_ok()
+            devices.join_ok()
             view
         }
         guest_mount_end(mut native.guests, wires.guest_frames)
         producer_panel_end(mut native.voice, wires.voice_jobs, wires.voice_frames)
+        // From here `devices_unsettled` tells whether a change stayed open.
         media_desks_end(mut native, wires)
         media_release(move wires)
         std.sync.Channel.release(move jobs)

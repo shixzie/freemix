@@ -57,7 +57,7 @@ priv fn guide_permission(need: GuideNeed) -> Option<freemix.ui.ControlPermission
         .Host | .HostAdmin | .Angles => .None }
 }
 
-/// Guests and replay angles have rules of their own, outside the table.
+/// Guests, devices and replay angles have rules of their own, outside the table.
 priv fn guide_allows(need: GuideNeed, role: freemix.protocol.Role) -> bool {
     match need {
         .Host => guest_desk_operator(.Some(role)),
@@ -151,7 +151,7 @@ priv fn guide_menu_title(locale: freemix.ui.GuideLocale, title: str, tag: i64) -
     match title {
         "Edit" => "Edición", "Inputs" => "Entradas", "T-Bar" => "Palanca", "Shortcuts" => "Atajos", "Layers" => "Capas", "Titles" => "Títulos", "Mixer" => "Mezclador",
         "Outputs" => "Salidas", "Help" => "Ayuda", "Copy" => "Copiar", "Paste" => "Pegar", "Select All" => "Seleccionar todo", "Cues" => "Cues",
-        "Keyframes" => "Claves", "Guests" => "Invitados", "Replay Angles" => "Ángulos", "Virtual Set" => "Set virtual", "Plugins" => "Plugins",
+        "Keyframes" => "Claves", "Guests" => "Invitados", "Replay Angles" => "Ángulos", "Virtual Set" => "Set virtual", "Plugins" => "Plugins", "Devices" => "Dispositivos",
         _ => title.clone(),
     }
 }

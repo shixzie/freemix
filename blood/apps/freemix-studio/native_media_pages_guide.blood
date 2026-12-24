@@ -240,6 +240,7 @@ priv fn guide_media_reason(n: NativeState, page: WindowPage, c: GuideControl) ->
         .Quad => .Some(guide_quad_reason(n.quad, c.tag)),
         .VirtualSet => .Some(guide_set_reason(n.virtual, c.tag, c.entry.id)),
         .Plugins => .Some(guide_plugin_reason(n.plugins, c.tag, c.entry.id)),
+        .Devices => .Some(guide_devices_reason(n.devices, c.tag)),
         _ => .None,
     }
 }
@@ -285,6 +286,9 @@ priv fn guide_media_short(english: str) -> str {
         // Replay Angles
         "Replay A" => "Repetición A", "Replay B" => "Repetición B", "Follow" => "Seguir", "Live" => "Directo", "Recorded" => "Grabado", "Detail" => "Detalle",
         "Show angles" => "Mostrar", "Automatic" => "Automático", "Cameras" => "Cámaras", "Try again" => "Reintentar",
+        // Devices
+        "New Viewer" => "+ Espectador", "New Audio" => "+ Audio", "New Replay" => "+ Repetición", "New Graphics" => "+ Gráficos", "New Operator" => "+ Operador",
+        "Show code" => "Ver código", "Hide code" => "Tapar código", "Cancel code" => "Anular código", "Confirm revoke" => "Confirma anular",
         _ => "",
     }
 }
@@ -296,7 +300,9 @@ priv fn guide_media_buttons() -> Vec<(i64, i64, str)> {
         (KF_COPY, 1, "Copy"), (KF_PASTE, 1, "Paste"), (KF_TRACK, 1, "Track"), (KF_EVERY, 1, "All keys"), (KF_SET, 1, "Set"), (KF_PRESET, 1, "Apply preset"), (KF_RETIME, 1, "Retime"),
         (KF_TIMES, 1, "Set times"),
         (QV_DECK_A, 1, "Replay A"), (QV_DECK_B, 1, "Replay B"), (QV_FOLLOW, 1, "Follow"), (QV_LIVE, 1, "Live"), (QV_RECORDED, 1, "Recorded"), (QV_DETAIL, 1, "Detail"),
-        (QV_APPLY, 1, "Show angles"), (QV_AUTO, 1, "Automatic"), (QV_REVERT, 1, "Revert"), (QV_MORE, 1, "Cameras"), (QV_RETRY, 1, "Try again")].to_vec()
+        (QV_APPLY, 1, "Show angles"), (QV_AUTO, 1, "Automatic"), (QV_REVERT, 1, "Revert"), (QV_MORE, 1, "Cameras"), (QV_RETRY, 1, "Try again"),
+        (DP_PAIR, 1, "New Viewer"), (DP_PAIR + 1, 1, "New Audio"), (DP_PAIR + 2, 1, "New Replay"), (DP_PAIR + 3, 1, "New Graphics"), (DP_PAIR + 4, 1, "New Operator"),
+        (DP_SHOW, 1, "Show code"), (DP_CANCEL, 1, "Cancel code"), (DP_REFRESH, 1, "Refresh"), (DP_REVOKE, 1, "Revoke"), (DP_BACK, 1, "Previous"), (DP_NEXT, 1, "Next")].to_vec()
 }
 
 /// A title of the Guests page, which can carry a mark and a number.
@@ -333,6 +339,7 @@ priv fn guide_bind_media(mut g: GuideDesk, l: GuideLists, p: MediaPanes) needs {
     page = .Some(.Quad)
     for row in p.quad.buttons { guide_bind(mut g, l, page, [row.view]) }
     guide_bind_desks(mut g, l, p)
+    guide_bind_devices(mut g, l, p.devices)
 }
 
 priv fn guide_label_media(mut p: MediaPanes, l: freemix.ui.GuideLanguage, buttons: [(i64, i64, str)]) needs { OutputKit } {
@@ -354,4 +361,5 @@ priv fn guide_label_media(mut p: MediaPanes, l: freemix.ui.GuideLanguage, button
     guide_relist(mut p.guests.lifetime, l)
     virtual_set_language(mut p.virtual, l)
     plugin_desk_language(mut p.plugins, l)
+    devices_language(mut p.devices, l)
 }

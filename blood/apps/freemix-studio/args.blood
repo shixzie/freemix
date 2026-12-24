@@ -19,12 +19,13 @@ pub enum StudioCliCommand {
 }
 
 @derive(Copy, Eq, Show)
-pub enum OutputPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues, Keyframes, Guests, Quad, VirtualSet, Plugins }
+pub enum OutputPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues, Keyframes, Guests, Quad, VirtualSet, Plugins, Devices }
 
-// Each also has a `-snapshot` form with a PNG path.
-priv const OUTPUT_PAGE_FLAGS: [str; 16] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
+// Each also has a `-snapshot` form with a PNG path. The Devices page is
+// `--pairing`, because `--devices` opens the panel of the switcher window.
+priv const OUTPUT_PAGE_FLAGS: [str; 17] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
     "--shortcuts", "--designer", "--titles", "--mixer", "--cues", "--keyframes", "--guests", "--quad",
-    "--virtual-set", "--plugins"]
+    "--virtual-set", "--plugins", "--pairing"]
 
 priv fn output_flag(arg: str) -> bool { OUTPUT_PAGE_FLAGS.any { flag => flag == arg } }
 
@@ -47,6 +48,7 @@ priv fn output_page(arg: str) -> OutputPage {
         "--quad" | "--quad-snapshot" => .Quad,
         "--virtual-set" | "--virtual-set-snapshot" => .VirtualSet,
         "--plugins" | "--plugins-snapshot" => .Plugins,
+        "--pairing" | "--pairing-snapshot" => .Devices,
         _ => .Controls,
     }
 }
@@ -534,12 +536,16 @@ pub fn help_text() -> str {
     out.push("                     edit, an operator may move the camera, an administrator both\n")
     out.push("  --plugins          Order, switch, set and restart the audio plugins of inputs. Needs\n")
     out.push("                     an audio, operator or administrator key\n")
+    out.push("  --pairing          Pair phones and tablets with a QR code and revoke them, in the\n")
+    out.push("                     Outputs window. Needs an administrator key. --devices is the\n")
+    out.push("                     panel of the switcher window\n")
     out.push("  --shortcuts-snapshot <png> | --designer-snapshot <png> | --titles-snapshot <png>\n")
     out.push("  --mixer-snapshot <png> | --cues-snapshot <png>\n")
     out.push("  --keyframes-snapshot <png> | --guests-snapshot <png> | --quad-snapshot <png>\n")
-    out.push("  --virtual-set-snapshot <png> | --plugins-snapshot <png>\n")
+    out.push("  --virtual-set-snapshot <png> | --plugins-snapshot <png> | --pairing-snapshot <png>\n")
     out.push("                     Titles screenshots include the title text. A Guests screenshot\n")
-    out.push("                     stays offline and shows no guest\n")
+    out.push("                     stays offline and shows no guest. A Devices screenshot asks for\n")
+    out.push("                     nothing and shows no code, address or device\n")
     out.push("  --playlist-snapshot <png> | --inputs-snapshot <png>\n")
     out.push("  --mixes-snapshot <png> | --stingers-snapshot <png>\n")
     out.push("                     Save the chosen live page offscreen without sending commands\n")

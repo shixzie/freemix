@@ -1,0 +1,297 @@
+namespace freemix_studio_main
+
+// Pure checks. The reader below shares no code or table with the encoder: it
+// follows ISO/IEC 18004 with its own tables, and is itself checked against the
+// symbol that the standard prints in Annex I.
+
+// "01234567", version 1-M, mask 2.
+priv const QT_ANNEX: [str; 21] = [
+    "#######..#.##.#######",
+    "#.....#..####.#.....#",
+    "#.###.#.#.....#.###.#",
+    "#.###.#.##....#.###.#",
+    "#.###.#.#.###.#.###.#",
+    "#.....#.#...#.#.....#",
+    "#######.#.#.#.#######",
+    "........#..##........",
+    "#.#####..#..#.#####..",
+    "...#.#.##.#.#..#.##..",
+    "..#...##.#.#.#..#####",
+    "....#....#.....####..",
+    "...######..#.#..#....",
+    "........#.#####..##..",
+    "#######..##.#.##.....",
+    "#.....#.#.#####...#.#",
+    "#.###.#.#...#..#.##..",
+    "#.###.#.##..#..#.....",
+    "#.###.#.#.##.#..#.#..",
+    "#.....#........##.##.",
+    "#######.####.#..#.#..",
+]
+priv const QT_ANNEX_WORDS: [u64; 26] = [0x10, 0x20, 0x0c, 0x56, 0x61, 0x80, 0xec, 0x11, 0xec, 0x11, 0xec, 0x11, 0xec, 0x11, 0xec, 0x11,
+    0xa5, 0x24, 0xd4, 0xc1, 0xed, 0x36, 0xc7, 0x87, 0x2c, 0x55]
+
+// Level M by version: blocks and their data codewords, twice, then checks.
+priv const QT_LAYOUT: [[u64; 5]; 15] = [
+    [1, 16, 0, 0, 10], [1, 28, 0, 0, 16], [1, 44, 0, 0, 26], [2, 32, 0, 0, 18], [2, 43, 0, 0, 24],
+    [4, 27, 0, 0, 16], [4, 31, 0, 0, 18], [2, 38, 2, 39, 22], [3, 36, 2, 37, 22], [4, 43, 1, 44, 26],
+    [1, 50, 4, 51, 30], [6, 36, 2, 37, 22], [8, 37, 1, 38, 22], [4, 40, 5, 41, 24], [5, 41, 5, 42, 24],
+]
+priv const QT_CAPACITY: [u64; 15] = [14, 26, 42, 62, 84, 106, 122, 152, 180, 213, 251, 287, 331, 362, 412]
+priv const QT_FORMATS: [u64; 8] = [0x5412, 0x5125, 0x5e7c, 0x5b4b, 0x45f9, 0x40ce, 0x4f97, 0x4aa0]
+priv const QT_VERSIONS: [u64; 9] = [0x07c94, 0x085bc, 0x09a99, 0x0a4d3, 0x0bbf6, 0x0c762, 0x0d847, 0x0e60d, 0x0f928]
+
+priv fn qt_marks(version: u64) -> Vec<u64> {
+    match version {
+        1 => [],
+        2 => [6, 18], 3 => [6, 22], 4 => [6, 26], 5 => [6, 30], 6 => [6, 34],
+        7 => [6, 22, 38], 8 => [6, 24, 42], 9 => [6, 26, 46], 10 => [6, 28, 50], 11 => [6, 30, 54], 12 => [6, 32, 58], 13 => [6, 34, 62],
+        14 => [6, 26, 46, 66],
+        _ => [6, 26, 48, 70],
+    }
+}
+
+priv struct QtSymbol { n: u64, dark: Vec<bool> }
+
+priv fn qt_at(s: QtSymbol, row: u64, column: u64) -> bool { s.dark[row * s.n + column] }
+
+priv fn qt_annex() -> QtSymbol {
+    let dark: Vec<bool> = []
+    for line in QT_ANNEX { for b in std.bytes.of_str(line) { dark.push(b == '#') } }
+    QtSymbol { n: 21, dark }
+}
+
+priv fn qt_reserved(n: u64, version: u64, row: u64, column: u64) -> bool {
+    if row == 6 || column == 6 { return true }
+    if row < 9 && column < 9 { return true }
+    if row < 9 && column >= n - 8 { return true }
+    if row >= n - 8 && column < 9 { return true }
+    if version >= 7 {
+        if row < 6 && column >= n - 11 { return true }
+        if column < 6 && row >= n - 11 { return true }
+    }
+    let marks = qt_marks(version)
+    for a in marks {
+        for b in marks {
+            // Those in the finder corners do not exist.
+            if (a == 6 && b == 6) || (a == 6 && b == n - 7) || (a == n - 7 && b == 6) { continue }
+            if row + 2 >= a && row <= a + 2 && column + 2 >= b && column <= b + 2 { return true }
+        }
+    }
+    false
+}
+
+// Reads the mask from both copies, or fails the test with 9.
+priv fn qt_mask(s: QtSymbol) -> u64 {
+    let first = 0u64
+    let second = 0u64
+    // From the highest bit.
+    let rows = [8u64, 8, 8, 8, 8, 8, 8, 8, 7, 5, 4, 3, 2, 1, 0]
+    let columns = [0u64, 1, 2, 3, 4, 5, 7, 8, 8, 8, 8, 8, 8, 8, 8]
+    for i in 0..15 {
+        first = first * 2 + (if qt_at(s, rows[i], columns[i]) { 1u64 } else { 0u64 })
+        let bit = if i < 7 { qt_at(s, s.n - 1 - i, 8) } else { qt_at(s, 8, s.n - 15 + i) }
+        second = second * 2 + (if bit { 1u64 } else { 0u64 })
+    }
+    if first != second { return 9 }
+    for i in 0..8 { if QT_FORMATS[i] == first { return i } }
+    9
+}
+
+priv fn qt_flips(mask: u64, i: u64, j: u64) -> bool {
+    if mask == 0 { return (i + j) % 2 == 0 }
+    if mask == 1 { return i % 2 == 0 }
+    if mask == 2 { return j % 3 == 0 }
+    if mask == 3 { return (i + j) % 3 == 0 }
+    if mask == 4 { return (i / 2 + j / 3) % 2 == 0 }
+    if mask == 5 { return (i * j) % 2 + (i * j) % 3 == 0 }
+    if mask == 6 { return ((i * j) % 2 + (i * j) % 3) % 2 == 0 }
+    ((i + j) % 2 + (i * j) % 3) % 2 == 0
+}
+
+priv fn qt_words(s: QtSymbol) -> Vec<u64> {
+    let version = (s.n - 17) / 4
+    let mask = qt_mask(s)
+    let out: Vec<u64> = []
+    let word = 0u64
+    let bits = 0u64
+    let up = true
+    let column = s.n - 1
+    loop {
+        for step in 0..s.n {
+            let row = if up { s.n - 1 - step } else { step }
+            for c in [column, column - 1] {
+                if qt_reserved(s.n, version, row, c) { continue }
+                word = word * 2 + (if qt_at(s, row, c) != qt_flips(mask, row, c) { 1u64 } else { 0u64 })
+                bits += 1
+                if bits == 8 {
+                    out.push(word)
+                    word = 0
+                    bits = 0
+                }
+            }
+        }
+        up = !up
+        if column == 1 { break }
+        column = if column == 8 { 5 } else { column - 2 }
+    }
+    out
+}
+
+// Multiplies by adding logarithms, which a table gives.
+priv fn qt_powers() -> Vec<u64> {
+    let out: Vec<u64> = [1]
+    while out.len() < 255 {
+        let next = out[out.len() - 1] * 2
+        out.push(if next > 255 { next ^ 0x11d } else { next })
+    }
+    out
+}
+
+// Every syndrome of every block is zero, and the data in order. Empty: broken.
+priv fn qt_corrected(version: u64, words: Vec<u64>) -> Vec<u64> {
+    let row = QT_LAYOUT[version - 1]
+    let sizes: Vec<u64> = []
+    for _ in 0..row[0] { sizes.push(row[1]) }
+    for _ in 0..row[2] { sizes.push(row[3]) }
+    let blocks: Vec<Vec<u64>> = []
+    for _ in sizes { blocks.push([]) }
+    let at = 0u64
+    for i in 0..std.num.max(row[1], row[3]) {
+        for b in 0..sizes.len() {
+            if i < sizes[b] {
+                blocks[b].push(words[at])
+                at += 1
+            }
+        }
+    }
+    for _ in 0..row[4] {
+        for b in 0..sizes.len() {
+            blocks[b].push(words[at])
+            at += 1
+        }
+    }
+    if at != words.len() { return [] }
+    let powers = qt_powers()
+    let logs: Vec<u64> = Vec.filled(256, 0u64)
+    for i in 0..255 { logs[powers[i]] = i }
+    let out: Vec<u64> = []
+    for b in 0..sizes.len() {
+        for k in 0..row[4] {
+            let sum = 0u64
+            for value in blocks[b] { sum = (if sum == 0 { 0u64 } else { powers[(logs[sum] + k) % 255] }) ^ value }
+            if sum != 0 { return [] }
+        }
+        for i in 0..sizes[b] { out.push(blocks[b][i]) }
+    }
+    out
+}
+
+// The text of a byte mode symbol, or "" if anything is wrong with it.
+priv fn qt_read(s: QtSymbol) -> str {
+    let version = (s.n - 17) / 4
+    let data = qt_corrected(version, qt_words(s))
+    if data.is_empty() || data[0] / 16 != 4 { return "" }
+    let halves: Vec<u64> = []
+    for value in data {
+        halves.push(value / 16)
+        halves.push(value % 16)
+    }
+    let at = 1u64
+    let count = 0u64
+    for _ in 0..(if version < 10 { 2u64 } else { 4u64 }) {
+        count = count * 16 + halves[at]
+        at += 1
+    }
+    let out = std.bytes.Bytes.new()
+    for _ in 0..count {
+        out.push_byte((halves[at] * 16 + halves[at + 1]).to_u8())
+        at += 2
+    }
+    out.to_str() ?? ""
+}
+
+priv fn qt_symbol(code: QrCode) -> QtSymbol { QtSymbol { n: code.size, dark: code.dark.clone() } }
+
+priv fn qt_text(count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..count { out.push_byte((33 + i * 7 % 94).to_u8()) }
+    out.to_str() ?? ""
+}
+
+test "pairing qr: the symbol printed in the standard is read and drawn exactly" {
+    let annex = qt_annex()
+    assert annex.dark.len() == 441 && qt_mask(annex) == 2
+    let expected = QT_ANNEX_WORDS.to_vec()
+    assert qt_words(annex) == expected
+    assert qt_corrected(1, expected) == expected[0..16].to_vec()
+    // The same data and mask must give the same 441 modules.
+    let words = qr_interleave(1, expected[0..16].to_vec())
+    assert words == expected
+    assert qr_draw(1, words, 2).dark == annex.dark
+}
+
+test "pairing qr: check codewords, format and version bits match published values" {
+    // "HELLO WORLD" as 1-M, a widely published worked example.
+    let hello: [u64; 16] = [32, 91, 11, 120, 209, 114, 220, 77, 67, 64, 236, 17, 236, 17, 236, 17]
+    assert qr_checks(hello, 10) == [196u64, 35, 39, 119, 235, 215, 231, 226, 93, 23].to_vec()
+    for mask in 0..8 { assert qr_format(mask) == QT_FORMATS[mask] }
+    for i in 0..9 { assert qr_version_bits(i + 7) == QT_VERSIONS[i] }
+    for i in 0..15 {
+        assert qr_capacity(i + 1) == QT_CAPACITY[i]
+        assert qr_marks(i + 1) == qt_marks(i + 1)
+    }
+}
+
+test "pairing qr: every version is read back at its limit and just past the last one" {
+    for i in 0..15 {
+        let text = qt_text(QT_CAPACITY[i])
+        let .Some(code) = pairing_qr(text) else { return assert false }
+        assert code.version == i + 1 && code.size == 21 + 4 * i
+        assert qt_mask(qt_symbol(code)) == code.mask
+        assert qt_read(qt_symbol(code)) == text
+        if i >= 6 {
+            // Both copies of the version, lowest bit first.
+            let s = qt_symbol(code)
+            for bit in 0..18 {
+                let on = (QT_VERSIONS[i - 6] >> bit) % 2 == 1
+                assert qt_at(s, bit / 3, s.n - 11 + bit % 3) == on && qt_at(s, s.n - 11 + bit % 3, bit / 3) == on
+            }
+        }
+    }
+    assert pairing_qr(qt_text(1)) is .Some(small) && small.version == 1
+    assert pairing_qr(qt_text(413)).is_none() && pairing_qr("").is_none()
+    for bad in ["http://a b", "http://a\n", "http://ñ"] { assert pairing_qr(bad).is_none() }
+}
+
+test "pairing qr: a reader sees each mask, and one wrong module is noticed" {
+    let words = qr_interleave(2, qr_data(2, std.bytes.of_str("http://10.0.0.2/#a").view_of()))
+    for mask in 0..8 { assert qt_read(qt_symbol(qr_draw(2, words, mask))) == "http://10.0.0.2/#a" }
+    let broken = qt_symbol(qr_draw(2, words, 3))
+    broken.dark[24 * 25 + 24] = !broken.dark[24 * 25 + 24]
+    assert qt_read(broken).is_empty()
+}
+
+test "pairing qr: the picture has whole modules and a light border, or is refused" {
+    let .Some(code) = pairing_qr("https://192.168.1.20:8443/operator#pair=synthetic-link-code-0001") else { return assert false }
+    let .Some(picture) = pairing_qr_picture(code, 300) else { return assert false }
+    let across = code.size + 8
+    let scale = 300 / across
+    assert picture.w.to_u64() == across * scale && picture.h == picture.w
+    let w = picture.w.to_u64()
+    assert picture.pixels.len() == w * w * 4
+    for y in 0..w {
+        for x in 0..w {
+            let at = (y * w + x) * 4
+            let (row, column) = (y / scale, x / scale)
+            let inside = row >= 4 && row < 4 + code.size && column >= 4 && column < 4 + code.size
+            let dark = inside && code.dark[(row - 4) * code.size + column - 4]
+            let ink = if dark { 0u8 } else { 255u8 }
+            if picture.pixels[at] != ink || picture.pixels[at + 1] != ink || picture.pixels[at + 2] != ink || picture.pixels[at + 3] != 255 { return assert false }
+        }
+    }
+    assert pairing_qr_picture(code, across * 3 - 1).is_none()
+    // The longest link still fits on the page.
+    let .Some(longest) = pairing_qr(qt_text(412)) else { return assert false }
+    assert pairing_qr_picture(longest, DP_QR_ROOM).is_some()
+}

@@ -3,7 +3,7 @@ namespace freemix_studio_main
 // The Shortcuts, Layers, Titles, Mixer and Cues pages of the Outputs window,
 // without AppKit: which page a control belongs to, what each page reads from
 // the session, and how its commands and their answers travel. Keyframes,
-// Guests, Replay Angles, Virtual Set and Plugins are only listed here, because
+// Guests, Replay Angles, Virtual Set, Plugins and Devices are only listed here, because
 // they have sessions of their own: see `native_media_pages`. A page waits
 // for the answer to each command, so no command and no answer may be lost
 // while the connection holds. When it breaks, `epoch` moves on and the pages
@@ -11,10 +11,10 @@ namespace freemix_studio_main
 
 /// Every page of the window, in menu order.
 @derive(Copy, Eq, Show)
-priv enum WindowPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues, Keyframes, Guests, Quad, VirtualSet, Plugins }
+priv enum WindowPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues, Keyframes, Guests, Quad, VirtualSet, Plugins, Devices }
 
-priv const WINDOW_PAGES: [WindowPage; 16] = [.Controls, .Routing, .Mixes, .Stingers, .Playlist, .Inputs, .Shortcuts, .Designer, .Titles, .Mixer, .Cues,
-    .Keyframes, .Guests, .Quad, .VirtualSet, .Plugins]
+priv const WINDOW_PAGES: [WindowPage; 17] = [.Controls, .Routing, .Mixes, .Stingers, .Playlist, .Inputs, .Shortcuts, .Designer, .Titles, .Mixer, .Cues,
+    .Keyframes, .Guests, .Quad, .VirtualSet, .Plugins, .Devices]
 // The first one that `native_window` builds.
 priv const NATIVE_FIRST: u64 = 6
 // Shows or hides the draft's picture on the Titles page, after its own tags.
@@ -25,7 +25,7 @@ priv const NP_HEIGHT: u16 = 270
 
 priv fn page_titles() -> Vec<str> {
     ["Recorders & Streams", "Routing & Displays", "Secondary Mixes", "Stingers", "Playlist", "Inputs",
-        "Shortcuts", "Layer Designer", "Titles", "Audio Mixer", "Cues", "Keyframes", "Guests", "Replay Angles", "Virtual Set", "Audio Plugins"].to_vec()
+        "Shortcuts", "Layer Designer", "Titles", "Audio Mixer", "Cues", "Keyframes", "Guests", "Replay Angles", "Virtual Set", "Audio Plugins", "Devices"].to_vec()
 }
 
 priv fn page_at(index: u64) -> WindowPage { if index < WINDOW_PAGES.len() { WINDOW_PAGES[index] } else { .Controls } }
@@ -47,7 +47,7 @@ priv fn window_page(page: OutputPage) -> WindowPage {
     match page {
         .Controls => .Controls, .Routing => .Routing, .Mixes => .Mixes, .Stingers => .Stingers, .Playlist => .Playlist, .Inputs => .Inputs,
         .Shortcuts => .Shortcuts, .Designer => .Designer, .Titles => .Titles, .Mixer => .Mixer, .Cues => .Cues,
-        .Keyframes => .Keyframes, .Guests => .Guests, .Quad => .Quad, .VirtualSet => .VirtualSet, .Plugins => .Plugins,
+        .Keyframes => .Keyframes, .Guests => .Guests, .Quad => .Quad, .VirtualSet => .VirtualSet, .Plugins => .Plugins, .Devices => .Devices,
     }
 }
 
@@ -65,6 +65,7 @@ priv fn native_tag_page(tag: i64) -> Option<WindowPage> {
     if tag >= QV_FIRST && tag <= QV_LAST { return .Some(.Quad) }
     if tag >= VS_FIRST && tag <= VS_LAST { return .Some(.VirtualSet) }
     if tag >= PD_FIRST && tag <= PD_LAST { return .Some(.Plugins) }
+    if tag >= DP_FIRST && tag <= DP_LAST { return .Some(.Devices) }
     .None
 }
 
@@ -83,15 +84,16 @@ priv fn native_scope(page: WindowPage) -> Option<str> {
         .Keyframes => .Some("animation"),
         .Quad => .Some("replay"),
         // A saved shortcut has no name for these.
-        .Shortcuts | .Guests | .VirtualSet | .Plugins => .None,
+        .Shortcuts | .Guests | .VirtualSet | .Plugins | .Devices => .None,
     }
 }
 
 /// The menu key of a page and its modifiers. The new pages use Control with
 /// Command, which no saved shortcut can use.
 priv fn page_key(index: u64) -> (str, u64) {
-    // Control-Command-0 already fits the layer designer to the window.
-    let keys = ["o", "d", "k", "g", "p", "i", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a"]
+    // Control-Command-0 already fits the layer designer to the window, and
+    // macOS keeps Control-Command-D for looking up a word.
+    let keys = ["o", "d", "k", "g", "p", "i", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "c"]
     (keys[index].clone(), if index < NATIVE_FIRST { 0x100000 } else { 0x140000 })
 }
 
@@ -186,6 +188,9 @@ priv struct NativeState {
     quad: QuadView = QuadView {}
     virtual: VirtualSetPort
     plugins: PluginMount = PluginMount {}
+    devices: DevicesState = DevicesState {}
+    // The connection that `devices` belongs to.
+    devices_epoch: u64 = 0
     // The connection that `quad` belongs to, and why it has no worker, or "".
     quad_epoch: u64 = 0
     quad_problem: str = ""
@@ -193,6 +198,8 @@ priv struct NativeState {
     leave_until: u64 = 0
     // The same for an unsaved plugin value.
     plugins_until: u64 = 0
+    // The same for a pairing change that is not confirmed.
+    devices_until: u64 = 0
 }
 
 priv fn native_designer_data(view: freemix.studio_admin.OutputView, feed: NativeFeed) -> DesignerData {

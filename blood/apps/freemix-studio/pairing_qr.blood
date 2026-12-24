@@ -1,0 +1,345 @@
+namespace freemix_studio_main
+
+// QR codes for pairing links (ISO/IEC 18004): byte mode, error correction
+// level M, versions 1 to 15. That holds 412 bytes, which is more than the
+// longest pairing link: a 256-byte origin, its page, a 64-character code and a
+// certificate fingerprint. Pure code: nothing here keeps, logs or sends the
+// text.
+
+priv const QR_MAX_VERSION: u64 = 15
+/// Light modules that a scanner needs around the code.
+priv const QR_QUIET: u64 = 4
+/// Smaller modules than this are hard to scan from a screen.
+priv const QR_MIN_SCALE: u64 = 3
+// By version, from 1: error correction codewords in each block, and blocks.
+priv const QR_CHECKS: [u64; 15] = [10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24]
+priv const QR_BLOCKS: [u64; 15] = [1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10]
+
+/// A finished code. Not Show: whoever sees it can pair.
+@derive(Eq)
+priv struct QrCode { version: u64, mask: u64, size: u64, dark: Vec<bool> }
+
+// `fixed` marks the function patterns, which carry no data and no mask.
+priv struct QrGrid { size: u64, dark: Vec<bool>, fixed: Vec<bool> }
+
+priv fn qr_size(version: u64) -> u64 { version * 4 + 17 }
+
+priv fn qr_gap(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// Data and error correction codewords of a version, without remainder bits.
+priv fn qr_codewords(version: u64) -> u64 {
+    let modules = (16 * version + 128) * version + 64
+    if version >= 2 {
+        let marks = version / 7 + 2
+        modules = modules + 55 - (25 * marks - 10) * marks
+        if version >= 7 { modules -= 36 }
+    }
+    modules / 8
+}
+
+priv fn qr_data_codewords(version: u64) -> u64 { qr_codewords(version) - QR_CHECKS[version - 1] * QR_BLOCKS[version - 1] }
+
+/// Bytes that a version holds in byte mode.
+priv fn qr_capacity(version: u64) -> u64 { qr_data_codewords(version) - (if version < 10 { 2u64 } else { 3u64 }) }
+
+// ---- Data ----------------------------------------------------------------
+
+/// The data codewords: mode, count, text, terminator and padding.
+priv fn qr_data(version: u64, text: [u8]) -> Vec<u64> {
+    let total = qr_data_codewords(version)
+    let long = version >= 10
+    // Everything after the four mode bits sits half a byte later.
+    let plain: Vec<u64> = []
+    if long { plain.push(text.len() >> 8) }
+    plain.push(text.len() & 0xff)
+    for b in text { plain.push(b.to_u64()) }
+    let out: Vec<u64> = []
+    let carry = 4u64
+    for value in plain {
+        out.push((carry << 4) | (value >> 4))
+        carry = value & 15
+    }
+    // The terminator fills the last half byte exactly.
+    out.push(carry << 4)
+    let pad = 0xecu64
+    while out.len() < total {
+        out.push(pad)
+        pad = if pad == 0xec { 0x11 } else { 0xec }
+    }
+    out
+}
+
+// Multiplies in GF(256) modulo x^8 + x^4 + x^3 + x^2 + 1.
+priv fn qr_times(a: u64, b: u64) -> u64 {
+    let out = 0u64
+    for i in 0..8 {
+        out = (out << 1) ^ ((out >> 7) * 0x11d)
+        if ((b >> (7 - i)) & 1) == 1 { out = out ^ a }
+    }
+    out
+}
+
+/// The error correction codewords of one block.
+priv fn qr_checks(data: [u64], count: u64) -> Vec<u64> {
+    // The product of (x - 2^i), without its leading 1.
+    let divisor: Vec<u64> = Vec.filled(count, 0u64)
+    divisor[count - 1] = 1
+    let root = 1u64
+    for _ in 0..count {
+        for j in 0..count {
+            let next = if j + 1 < count { divisor[j + 1] } else { 0u64 }
+            divisor[j] = qr_times(divisor[j], root) ^ next
+        }
+        root = qr_times(root, 2)
+    }
+    let rest: Vec<u64> = Vec.filled(count, 0u64)
+    for value in data {
+        let factor = value ^ rest[0]
+        for j in 0..count {
+            let next = if j + 1 < count { rest[j + 1] } else { 0u64 }
+            rest[j] = next ^ qr_times(divisor[j], factor)
+        }
+    }
+    rest
+}
+
+/// Splits the data into blocks, adds their checks and interleaves them.
+priv fn qr_interleave(version: u64, data: Vec<u64>) -> Vec<u64> {
+    let count = QR_BLOCKS[version - 1]
+    let checks = QR_CHECKS[version - 1]
+    let short = data.len() / count
+    // The last blocks take one more codeword each.
+    let longer = data.len() % count
+    let blocks: Vec<Vec<u64>> = []
+    let sums: Vec<Vec<u64>> = []
+    let at = 0u64
+    for i in 0..count {
+        let size = if i >= count - longer { short + 1 } else { short }
+        let block = data[at..at + size].to_vec()
+        at += size
+        sums.push(qr_checks(block.view_of(), checks))
+        blocks.push(move block)
+    }
+    let out: Vec<u64> = []
+    for i in 0..short + 1 {
+        for block in blocks { if i < block.len() { out.push(block[i]) } }
+    }
+    for i in 0..checks {
+        for sum in sums { out.push(sum[i]) }
+    }
+    out
+}
+
+// ---- Drawing -------------------------------------------------------------
+
+priv fn qr_fix(mut g: QrGrid, x: u64, y: u64, dark: bool) {
+    g.dark[y * g.size + x] = dark
+    g.fixed[y * g.size + x] = true
+}
+
+priv fn qr_marks(version: u64) -> Vec<u64> {
+    if version < 2 { return [] }
+    let count = version / 7 + 2
+    let step = (version * 8 + count * 3 + 5) / (count * 4 - 4) * 2
+    let out: Vec<u64> = [6]
+    for i in 1..count { out.push(qr_size(version) - 7 - (count - 1 - i) * step) }
+    out
+}
+
+// Fifteen bits: level M, whose bits are 00, and the mask, with their check.
+priv fn qr_format(mask: u64) -> u64 {
+    let rest = mask
+    for _ in 0..10 { rest = (rest << 1) ^ ((rest >> 9) * 0x537) }
+    ((mask << 10) | rest) ^ 0x5412
+}
+
+// Eighteen bits, for version 7 and later.
+priv fn qr_version_bits(version: u64) -> u64 {
+    let rest = version
+    for _ in 0..12 { rest = (rest << 1) ^ ((rest >> 11) * 0x1f25) }
+    (version << 12) | rest
+}
+
+priv fn qr_draw_format(mut g: QrGrid, mask: u64) {
+    let bits = qr_format(mask)
+    let n = g.size
+    for i in 0..15 {
+        let dark = ((bits >> i) & 1) == 1
+        // Around the finder at the top left, past the timing lines.
+        if i < 6 { qr_fix(mut g, 8, i, dark) }
+        else if i < 8 { qr_fix(mut g, 8, i + 1, dark) }
+        else if i == 8 { qr_fix(mut g, 7, 8, dark) }
+        else { qr_fix(mut g, 14 - i, 8, dark) }
+        // Again, split between the other two.
+        if i < 8 { qr_fix(mut g, n - 1 - i, 8, dark) } else { qr_fix(mut g, 8, n - 15 + i, dark) }
+    }
+    qr_fix(mut g, 8, n - 8, true)
+}
+
+priv fn qr_patterns(version: u64) -> QrGrid {
+    let n = qr_size(version)
+    let g = QrGrid { size: n, dark: Vec.filled(n * n, false), fixed: Vec.filled(n * n, false) }
+    for i in 0..n {
+        qr_fix(mut g, 6, i, i % 2 == 0)
+        qr_fix(mut g, i, 6, i % 2 == 0)
+    }
+    // The finders with their light border.
+    for center in [(3u64, 3u64), (n - 4, 3), (3, n - 4)] {
+        for y in 0..n {
+            if qr_gap(y, center.1) > 4 { continue }
+            for x in 0..n {
+                let far = std.num.max(qr_gap(x, center.0), qr_gap(y, center.1))
+                if far <= 4 { qr_fix(mut g, x, y, far != 2 && far != 4) }
+            }
+        }
+    }
+    let marks = qr_marks(version)
+    let last = if marks.is_empty() { 0u64 } else { marks[marks.len() - 1] }
+    for cy in marks {
+        for cx in marks {
+            if (cx == 6 && cy == 6) || (cx == 6 && cy == last) || (cx == last && cy == 6) { continue }
+            for y in cy - 2..cy + 3 {
+                for x in cx - 2..cx + 3 { qr_fix(mut g, x, y, std.num.max(qr_gap(x, cx), qr_gap(y, cy)) != 1) }
+            }
+        }
+    }
+    if version >= 7 {
+        let bits = qr_version_bits(version)
+        for i in 0..18 {
+            let dark = ((bits >> i) & 1) == 1
+            qr_fix(mut g, n - 11 + i % 3, i / 3, dark)
+            qr_fix(mut g, i / 3, n - 11 + i % 3, dark)
+        }
+    }
+    // Reserves the places. Each mask then writes its own bits.
+    qr_draw_format(mut g, 0)
+    g
+}
+
+// Up and down in pairs of columns from the bottom right.
+priv fn qr_fill(mut g: QrGrid, words: Vec<u64>) {
+    let n = g.size
+    let at = 0u64
+    for pair in 0..(n - 1) / 2 {
+        let right = n - 1 - pair * 2
+        // The vertical timing line belongs to no pair.
+        if right <= 6 { right -= 1 }
+        for step in 0..n {
+            let y = if pair % 2 == 0 { n - 1 - step } else { step }
+            for side in 0..2 {
+                let i = y * n + right - side
+                if g.fixed[i] { continue }
+                // The few modules after the last codeword stay light.
+                if at < words.len() * 8 { g.dark[i] = ((words[at / 8] >> (7 - at % 8)) & 1) == 1 }
+                at += 1
+            }
+        }
+    }
+}
+
+priv fn qr_masked(mask: u64, x: u64, y: u64) -> bool {
+    match mask {
+        0 => (x + y) % 2 == 0,
+        1 => y % 2 == 0,
+        2 => x % 3 == 0,
+        3 => (x + y) % 3 == 0,
+        4 => (x / 3 + y / 2) % 2 == 0,
+        5 => x * y % 2 + x * y % 3 == 0,
+        6 => (x * y % 2 + x * y % 3) % 2 == 0,
+        _ => ((x + y) % 2 + x * y % 3) % 2 == 0,
+    }
+}
+
+/// The finished code for these interleaved codewords.
+priv fn qr_draw(version: u64, words: Vec<u64>, mask: u64) -> QrCode {
+    let g = qr_patterns(version)
+    qr_fill(mut g, words)
+    let n = g.size
+    for y in 0..n {
+        for x in 0..n {
+            let i = y * n + x
+            if !g.fixed[i] && qr_masked(mask, x, y) { g.dark[i] = !g.dark[i] }
+        }
+    }
+    qr_draw_format(mut g, mask)
+    QrCode { version, mask, size: n, dark: g.dark.clone() }
+}
+
+/// How hard a code is to scan: long runs, blocks, shapes like a finder and an
+/// uneven balance. The mask with the lowest value is used.
+priv fn qr_penalty(code: QrCode) -> u64 {
+    let n = code.size
+    let out = 0u64
+    let total = 0u64
+    for turned in [false, true] {
+        for a in 0..n {
+            let run = 0u64
+            let was = false
+            // The last eleven modules of the line, newest in bit 0.
+            let line = 0u64
+            for b in 0..n {
+                let dark = if turned { code.dark[b * n + a] } else { code.dark[a * n + b] }
+                if b > 0 && dark == was { run += 1 } else { run = 1 }
+                was = dark
+                if run == 5 { out += 3 } else if run > 5 { out += 1 }
+                line = ((line << 1) | (if dark { 1u64 } else { 0u64 })) & 0x7ff
+                if b >= 10 && (line == 0x5d0 || line == 0x05d) { out += 40 }
+                if dark && !turned { total += 1 }
+            }
+        }
+    }
+    for y in 1..n {
+        for x in 1..n {
+            let d = code.dark[y * n + x]
+            if code.dark[y * n + x - 1] == d && code.dark[(y - 1) * n + x] == d && code.dark[(y - 1) * n + x - 1] == d { out += 3 }
+        }
+    }
+    // Ten for each full 5% away from half dark.
+    out + qr_gap(total * 20, n * n * 10) / (n * n) * 10
+}
+
+/// Encodes a pairing link in the smallest version. None: it is empty, longer
+/// than 412 bytes or has something else than visible ASCII.
+priv fn pairing_qr(link: str) -> Option<QrCode> {
+    let bytes = std.bytes.of_str(link)
+    if bytes.is_empty() || bytes.len() > qr_capacity(QR_MAX_VERSION) { return .None }
+    for b in bytes { if b < 33 || b > 126 { return .None } }
+    let version = 1u64
+    while qr_capacity(version) < bytes.len() { version += 1 }
+    let words = qr_interleave(version, qr_data(version, bytes.view_of()))
+    let best = qr_draw(version, words, 0)
+    let least = qr_penalty(best)
+    for mask in 1..8 {
+        let next = qr_draw(version, words, mask)
+        let penalty = qr_penalty(next)
+        if penalty < least {
+            least = penalty
+            best = move next
+        }
+    }
+    .Some(best)
+}
+
+/// Black on white with its quiet zone, in whole pixels for each module and at
+/// most `room` pixels wide. None: the modules would be too small to scan.
+priv fn pairing_qr_picture(code: QrCode, room: u64) -> Option<image.Image> {
+    let across = code.size + QR_QUIET * 2
+    let scale = room / across
+    if scale < QR_MIN_SCALE { return .None }
+    let w = across * scale
+    let pixels: Vec<u8> = Vec.filled(w * w * 4, 255u8)
+    for y in 0..code.size {
+        for x in 0..code.size {
+            if !code.dark[y * code.size + x] { continue }
+            for row in 0..scale {
+                let at = (((y + QR_QUIET) * scale + row) * w + (x + QR_QUIET) * scale) * 4
+                for i in 0..scale {
+                    pixels[at + i * 4] = 0
+                    pixels[at + i * 4 + 1] = 0
+                    pixels[at + i * 4 + 2] = 0
+                }
+            }
+        }
+    }
+    .Some(image.Image { w: w.to_u32(), h: w.to_u32(), pixels })
+}

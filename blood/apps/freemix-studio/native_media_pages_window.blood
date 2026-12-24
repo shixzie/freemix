@@ -1,7 +1,7 @@
 namespace freemix_studio_main
 
-// The AppKit side of the Keyframes, Guests, Replay Angles, Virtual Set and
-// Plugins pages: builds them, hands them events and presses, and runs one pass of each. Main thread
+// The AppKit side of the Keyframes, Guests, Replay Angles, Virtual Set,
+// Plugins and Devices pages: builds them, hands them events and presses, and runs one pass of each. Main thread
 // only.
 
 priv struct MediaPanes {
@@ -11,6 +11,7 @@ priv struct MediaPanes {
     quad: QuadPane
     virtual: VirtualSetPane
     plugins: PluginDeskPane
+    devices: DevicesPane
     // Whether the last pass had the Guests page on screen.
     guests_shown: bool = false
     lang: freemix.ui.GuideLanguage = .En
@@ -19,7 +20,7 @@ priv struct MediaPanes {
     titled: Vec<str> = []
 }
 
-/// Fills the empty pages that `build_board` made for these five.
+/// Fills the empty pages that `build_board` made for these six.
 priv fn build_media_panes(b: Board) -> MediaPanes needs { OutputKit } {
     let first = page_index(.Keyframes) - NATIVE_FIRST
     let guests = build_guest_desk_pane(b.natives[first + 1], b.picks)
@@ -30,6 +31,7 @@ priv fn build_media_panes(b: Board) -> MediaPanes needs { OutputKit } {
         quad: build_quad_pane(b.natives[first + 2], b.picks),
         virtual: build_virtual_set_pane(b.natives[first + 3], b.picks),
         plugins: build_plugin_desk_pane(b.natives[first + 4], b.picks),
+        devices: build_devices_pane(b.natives[first + 5], b.picks),
     }
 }
 
@@ -62,12 +64,13 @@ priv fn media_press(mut p: MediaPanes, mut n: NativeState, tag: i64, now: u64, w
         .Quad => quad_view_press(mut n.quad, tag),
         .VirtualSet => virtual_set_button(mut p.virtual, mut n.virtual.state, tag, now),
         .Plugins => plugin_desk_pressed(mut p.plugins, mut n.plugins, tag, now / 1_000_000, w.plugin_jobs),
+        .Devices => devices_press(mut n.devices, tag, now / 1_000_000),
         _ => return false,
     }
     true
 }
 
-/// One pass of all five, after `guest_mount_pull` and `media_voice_turn`. A hidden page asks for
+/// One pass of all six, after `guest_mount_pull` and `media_voice_turn`. A hidden page asks for
 /// nothing new, but a save that is out goes on.
 priv fn media_pass(mut p: MediaPanes, mut n: NativeState, page: WindowPage, view: freemix.studio_admin.OutputView, win: Ref, sight: MediaSight, now: u64, w: MediaWires)
     needs { OutputKit, GuestClipboard } {
@@ -97,6 +100,9 @@ priv fn media_pass(mut p: MediaPanes, mut n: NativeState, page: WindowPage, view
 
     virtual_set_turn(mut p.virtual, mut n.virtual, seen && page == .VirtualSet, now, w.virtual_jobs, w.virtual_frames)
     plugin_desk_turn(mut p.plugins, mut n.plugins, seen && page == .Plugins, now_ms, w.plugin_jobs, w.plugin_frames)
+
+    media_devices_follow(mut n)
+    devices_frame(mut p.devices, mut n.devices, seen && page == .Devices, sight.offscreen, now_ms, w.device_jobs, w.device_replies)
 }
 
 /// Puts the titles that the Guests page wrote into the window's language, on

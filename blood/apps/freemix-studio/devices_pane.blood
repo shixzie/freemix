@@ -1,0 +1,162 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Devices page. Main thread only. The host builds it in
+// an empty page that fills the window and calls `devices_frame` once per pass,
+// also while another page is on screen.
+
+// `name` is the English title and `title` what the button shows, or "" to have
+// it written again. `help` has both languages.
+priv struct DevicesButton { tag: i64, view: Ref, name: str, help: str, title: str = "" }
+
+priv struct DevicesPane {
+    summary: TextLine
+    address: TextLine
+    warning: TextLine
+    offer: TextLine
+    // Written with `put` only, so that no tooltip repeats it.
+    code: TextLine
+    how: TextLine
+    picture: Ref
+    cover: TextLine
+    rows: Vec<TextLine>
+    chosen: TextLine
+    hint: TextLine
+    buttons: Vec<DevicesButton>
+    // The count of the QR code in `picture`.
+    drawn: Option<u64> = .None
+    // The last pass had the page on screen.
+    shown: bool = false
+    lang: freemix.ui.GuideLanguage = .En
+}
+
+priv fn devices_button(root: Ref, picks: Ref, mut buttons: Vec<DevicesButton>, title: str, help: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    let view = push_button(root, picks, title, tag, spot(x, top, w, 28.0))
+    // `guide_bind_devices` gives it its tooltip.
+    buttons.push(DevicesButton { tag, view, name: title.clone(), help: help.clone() })
+}
+
+/// Writes every title again in this language with the next painting.
+priv fn devices_language(mut p: DevicesPane, lang: freemix.ui.GuideLanguage) needs { OutputKit } {
+    p.lang = lang
+    for i in 0..p.buttons.len() {
+        p.buttons[i].title = ""
+        let name = p.buttons[i].name.clone()
+        devices_retitle(mut p, i, name)
+    }
+}
+
+// VoiceOver reads the title and what the button does.
+priv fn devices_retitle(mut p: DevicesPane, i: u64, english: str) needs { OutputKit } {
+    let title = guide_label(english, p.lang)
+    if p.buttons[i].title == title { return }
+    p.buttons[i].title = title.clone()
+    let view = p.buttons[i].view
+    OutputKit.title(view, words(title))
+    OutputKit.speak(view, words("${title}. ${guide_label_text(p.buttons[i].help).pick(p.lang)}"))
+}
+
+/// Builds the page inside `root`, which must fill the content view.
+priv fn build_devices_pane(root: Ref, picks: Ref) -> DevicesPane needs { OutputKit } {
+    let buttons: Vec<DevicesButton> = []
+    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    let address = text_line(root, 20.0, 88.0, 640.0)
+    let warning = text_line(root, 20.0, 108.0, 640.0)
+    OutputKit.ink(warning.view, OutputKit.orange(OutputKit.color_class()))
+    for i in 0..DP_ROLES.len() {
+        let role = devices_role(DP_ROLES[i])
+        devices_button(root, picks, mut buttons, "New ${role}", "Make a code that pairs one ${role} device, once. / Crear un código de un solo uso.",
+            DP_PAIR + i.to_i64(), 14.0 + 130.0 * i.to_f64(), 132.0, 132.0)
+    }
+    let picture = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.picture_class()), spot(20.0, 172.0, DP_QR_ROOM.to_f64(), DP_QR_ROOM.to_f64())))
+    // Never scaled: each module is a whole number of points.
+    OutputKit.scale(picture, 2)
+    OutputKit.speak(picture, words("QR code for pairing. The digits beside it do the same. / Código QR para emparejar."))
+    OutputKit.add(root, picture)
+    OutputKit.hide(picture, true)
+    let cover = text_line(root, 30.0, 312.0, 280.0)
+
+    let offer = text_line(root, 340.0, 172.0, 320.0, true)
+    let code = text_line(root, 340.0, 196.0, 320.0)
+    OutputKit.frame(code.view, spot(340.0, 196.0, 320.0, 36.0))
+    OutputKit.set_font(code.view, OutputKit.bold(OutputKit.font_class(), 28.0))
+    let how = text_line(root, 340.0, 238.0, 320.0)
+    devices_button(root, picks, mut buttons, "Show code", "Show or hide the open code. / Mostrar u ocultar el código.", DP_SHOW, 334.0, 260.0, 112.0)
+    devices_button(root, picks, mut buttons, "Cancel code", "Make the open code useless. / Anular el código.", DP_CANCEL, 444.0, 260.0, 118.0)
+    devices_button(root, picks, mut buttons, "Refresh", "Read the devices again. / Volver a leer.", DP_REFRESH, 560.0, 260.0, 106.0)
+    let rows: Vec<TextLine> = []
+    for i in 0..DP_ROWS {
+        let top = 298.0 + 22.0 * i.to_f64()
+        let view = push_button(root, picks, "${i + 1}", DP_ROW + i.to_i64(), spot(334.0, top, 48.0, 22.0))
+        buttons.push(DevicesButton { tag: DP_ROW + i.to_i64(), view, name: "${i + 1}", help: "Choose device ${i + 1}. / Elegir dispositivo ${i + 1}." })
+        rows.push(text_line(root, 386.0, top + 2.0, 274.0))
+    }
+    let chosen = text_line(root, 20.0, 492.0, 640.0, true)
+    devices_button(root, picks, mut buttons, "Revoke", "Press twice. Ends this device's session for good. / Pulsa dos veces para revocarlo.", DP_REVOKE, 14.0, 516.0, 160.0)
+    devices_button(root, picks, mut buttons, "Previous", "Previous devices. / Dispositivos anteriores.", DP_BACK, 474.0, 516.0, 98.0)
+    devices_button(root, picks, mut buttons, "Next", "Next devices. / Dispositivos siguientes.", DP_NEXT, 570.0, 516.0, 94.0)
+    let hint = text_line(root, 20.0, 598.0, 640.0)
+    DevicesPane { summary, address, warning, offer, code, how, picture, cover, rows: move rows, chosen, hint, buttons: move buttons }
+}
+
+// The picture comes from memory and goes with the last reference to it.
+priv fn paint_devices_picture(mut p: DevicesPane, s: DevicesState) needs { OutputKit } {
+    let shown: Option<u64> = if s.picture.is_some() { .Some(s.serial) } else { .None }
+    if p.drawn == shown { return }
+    p.drawn = shown
+    // The old code goes even if the new one cannot be loaded.
+    let made: Option<Ref> = .None
+    if s.picture is .Some(bitmap) {
+        let data = OutputKit.data(OutputKit.data_class(), bitmap, bitmap.len())
+        made = OutputKit.decode(OutputKit.alloc(OutputKit.image_class()), data)
+    }
+    OutputKit.set_image(p.picture, made)
+    OutputKit.hide(p.picture, made.is_none())
+    if made is .Some(one) { OutputKit.release(one) }
+}
+
+priv fn paint_devices(mut p: DevicesPane, s: DevicesState, now_ms: u64) needs { OutputKit } {
+    paint_devices_picture(mut p, s)
+    put(mut p.code, devices_code_text(s))
+    put(mut p.cover, devices_cover(s))
+    put(mut p.how, if s.secret.is_some() { "Scan it with the camera, or type the digits. / Escanéalo." } else { "" })
+    tool_line(mut p.summary, devices_summary(s, p.lang))
+    let (address, warning) = devices_address(s)
+    tool_line(mut p.address, address)
+    tool_line(mut p.warning, warning)
+    put(mut p.offer, devices_offer_text(s, now_ms, p.lang))
+    for i in 0..p.rows.len() {
+        tool_line(mut p.rows[i], if devices_row(s, i) is .Some(device) { devices_device_text(s, device, p.lang) } else { "" })
+    }
+    tool_line(mut p.chosen, devices_chosen_text(s, p.lang))
+    tool_line(mut p.hint, s.note)
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        OutputKit.enable(p.buttons[i].view, devices_enabled(s, tag))
+        if tag >= DP_ROW { OutputKit.hide(p.buttons[i].view, devices_row(s, (tag - DP_ROW).to_u64()).is_none()) }
+        let title = if tag == DP_SHOW { if s.reveal { "Hide code" } else { "Show code" } }
+            else if tag == DP_REVOKE { if s.armed_until > now_ms { "Confirm revoke" } else { "Revoke" } }
+            else { continue }
+        devices_retitle(mut p, i, title)
+    }
+}
+
+/// One pass: takes answers, follows the page and the clock, sends what is due
+/// and paints. `visible` is false on another page and while nobody can see the
+/// window. With `snapshot`, nothing is asked for and nothing private is drawn.
+priv fn devices_frame(mut p: DevicesPane, mut s: DevicesState, visible: bool, snapshot: bool, now_ms: u64,
+    jobs: std.sync.Channel<DevicesAsk>, replies: std.sync.Channel<DevicesReply>) needs { OutputKit } {
+    while replies.try_recv() is .Ok(reply) { devices_take(mut s, reply, now_ms) }
+    devices_turn(mut s, visible, snapshot, now_ms)
+    if devices_next(s, now_ms) is .Some(ask) {
+        if jobs.try_send(ask.clone()) is .Ok(_) { devices_sent(mut s, ask) }
+    }
+    // Once more after leaving, to take the code off the hidden page.
+    if visible || p.shown || p.drawn.is_some() { paint_devices(mut p, s, now_ms) }
+    p.shown = visible
+}
+
+/// Takes the code off the page. Call before the window closes or is captured.
+priv fn devices_closing(mut p: DevicesPane, mut s: DevicesState, now_ms: u64) needs { OutputKit } {
+    devices_leave(mut s)
+    paint_devices(mut p, s, now_ms)
+}

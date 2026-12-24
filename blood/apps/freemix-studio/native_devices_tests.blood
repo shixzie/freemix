@@ -1,0 +1,243 @@
+namespace freemix_studio_main
+
+// The Devices page as page 17 of the Outputs window: pages without AppKit,
+// channels in memory and the scripted link of `devices_page_tests`. No window,
+// socket, daemon, file or device.
+
+/// What the worker does with every waiting request, against this daemon.
+priv fn ndt_work(w: MediaWires, desk: DvtDesk, now_ms: u64) -> u64 {
+    let done = 0u64
+    while w.device_jobs.try_recv() is .Ok(ask) {
+        let result = provide { DvtLink(desk) } { try devices_manage(ask) }
+        assert w.device_replies.try_send(DevicesReply { ask: ask.clone(), result: move result, sent_ms: now_ms, wall_ms: 0 }) is .Ok(_)
+        done += 1
+    }
+    done
+}
+
+/// One pass of the page without its views, as `media_pass` and `devices_frame`
+/// do it.
+priv fn ndt_pass(mut n: NativeState, page: WindowPage, w: MediaWires, now_ms: u64, snapshot: bool = false) {
+    media_devices_follow(mut n)
+    while w.device_replies.try_recv() is .Ok(reply) { devices_take(mut n.devices, reply, now_ms) }
+    devices_turn(mut n.devices, page == .Devices, snapshot, now_ms)
+    if devices_next(n.devices, now_ms) is .Some(ask) { if w.device_jobs.try_send(ask.clone()) is .Ok(_) { devices_sent(mut n.devices, ask) } }
+}
+
+/// The page on screen with two devices, at 1000 ms.
+priv fn ndt_open(mut n: NativeState, w: MediaWires) {
+    n.devices.enabled = true
+    ndt_pass(mut n, .Devices, w, 1_000)
+    let _ = ndt_work(w, ndt_desk(), 1_000)
+    ndt_pass(mut n, .Devices, w, 1_010)
+}
+
+priv fn ndt_desk() -> DvtDesk { DvtDesk { devices: [dvt_device("dev-1", "Floor phone"), dvt_device("dev-2", "Tablet")] } }
+
+/// Presses Revoke for the first device, twice.
+priv fn ndt_revoke(mut n: NativeState, now_ms: u64) {
+    devices_press(mut n.devices, DP_ROW, now_ms)
+    devices_press(mut n.devices, DP_REVOKE, now_ms)
+    devices_press(mut n.devices, DP_REVOKE, now_ms + 1)
+}
+
+test "native pages: the Devices page asks only on screen, and its code goes with the page" {
+    let n = npt_state()?
+    let w = new_media_wires()
+    ndt_open(mut n, w)
+    assert n.devices.gateway is .Some(gateway) && gateway.devices.len() == 2 && gateway.pairing.is_none()
+    devices_press(mut n.devices, DP_PAIR + 1, 1_100)
+    ndt_pass(mut n, .Devices, w, 1_100)
+    assert ndt_work(w, ndt_desk(), 1_100) == 1
+    ndt_pass(mut n, .Devices, w, 1_110)
+    assert n.devices.secret.is_some() && n.devices.picture.is_some()
+    // Another page, or a hidden window: the code goes in the same pass, also
+    // when the daemon has just confirmed it.
+    assert ndt_work(w, dvt_open(), 1_115) == 1
+    ndt_pass(mut n, .Cues, w, 1_120)
+    assert dvt_bare(n.devices) && !n.devices.reveal && ndt_work(w, dvt_open(), 1_120) == 0
+    ndt_pass(mut n, .Cues, w, 60_000)
+    assert ndt_work(w, dvt_open(), 60_000) == 0
+    media_release(move w)
+}
+
+test "native pages: a Devices snapshot asks for nothing and says so" {
+    let n = npt_state()?
+    let w = new_media_wires()
+    for now_ms in [1_000u64, 5_000, 60_000] {
+        ndt_pass(mut n, .Devices, w, now_ms, true)
+        // Not even with a key and a press.
+        n.devices.enabled = true
+        devices_press(mut n.devices, DP_REFRESH, now_ms)
+        devices_press(mut n.devices, DP_PAIR, now_ms)
+        assert w.device_jobs.try_recv().is_err()
+    }
+    assert media_reported(n, .Devices) && dvt_bare(n.devices) && n.devices.gateway.is_none()
+    for lang in freemix.ui.GUIDE_LANGUAGES { assert devices_summary(n.devices, lang).contains("snapshots") }
+    assert devices_address(n.devices).0.is_empty() && devices_row(n.devices, 0).is_none() && devices_chosen_text(n.devices).is_empty()
+    assert help_text().contains("shows no code, address or device")
+    media_release(move w)
+}
+
+test "native pages: a new connection drops the code, and never repeats or hides a change" {
+    let n = npt_state()?
+    let out = npt_state()?
+    let kept = npt_state()?
+    let w = new_media_wires()
+    ndt_open(mut n, w)
+    devices_press(mut n.devices, DP_PAIR, 1_100)
+    ndt_pass(mut n, .Devices, w, 1_100)
+    let _ = ndt_work(w, ndt_desk(), 1_100)
+    ndt_pass(mut n, .Devices, w, 1_110)
+    assert n.devices.secret.is_some() && devices_unsettled(n.devices).is_none()
+    n.feed.epoch = 1
+    media_devices_follow(mut n)
+    assert dvt_bare(n.devices) && n.devices.gateway.is_none() && n.devices.offer.is_none() && n.devices.note.is_empty()
+    // The same connection resets it once only.
+    let turn = n.devices.turn
+    media_devices_follow(mut n)
+    assert n.devices.turn == turn
+    let _ = ndt_work(w, ndt_desk(), 1_120)
+    while w.device_replies.try_recv() is .Ok(_) {}
+
+    // A revocation that was out when the connection broke is in doubt.
+    ndt_open(mut out, w)
+    ndt_revoke(mut out, 2_000)
+    ndt_pass(mut out, .Devices, w, 2_010)
+    assert out.devices.busy is .Some(ask) && ask.action == .Revoke { device: "dev-1" }
+    out.feed.epoch = 1
+    media_devices_follow(mut out)
+    assert devices_unsettled(out.devices) == .Some(.Revoke { device: "dev-1" }) && out.devices.note == DP_DOUBT
+    // Its answer belongs to the old connection. The new reading ends the doubt.
+    assert ndt_work(w, ndt_desk(), 2_020) == 1
+    ndt_pass(mut out, .Devices, w, 2_030)
+    assert out.devices.gateway.is_none() && devices_unsettled(out.devices).is_some()
+    assert ndt_work(w, DvtDesk { devices: [dvt_device("dev-2", "Tablet")] }, 2_040) == 1
+    ndt_pass(mut out, .Devices, w, 2_050)
+    assert devices_unsettled(out.devices).is_none() && out.devices.note.starts_with("Checked.") && out.devices.gateway is .Some(now) && now.devices.len() == 1
+
+    // One that had not left is not sent to the new connection.
+    ndt_open(mut kept, w)
+    ndt_revoke(mut kept, 3_000)
+    kept.feed.epoch = 1
+    ndt_pass(mut kept, .Devices, w, 3_010)
+    assert kept.devices.note.contains("was not sent") && devices_unsettled(kept.devices).is_none()
+    assert w.device_jobs.try_recv() is .Ok(ask) && ask.action is .Status
+    media_release(move w)
+}
+
+test "native pages: closing asks once about a change that nobody confirmed" {
+    let n = npt_state()?
+    let w = new_media_wires()
+    ndt_open(mut n, w)
+    // A reading that is out is no reason to stay.
+    ndt_pass(mut n, .Devices, w, 60_000)
+    assert n.devices.busy.is_some() && media_keep_open(mut n, 1_000).is_none()
+    let _ = ndt_work(w, ndt_desk(), 60_000)
+    ndt_pass(mut n, .Devices, w, 60_010)
+    ndt_revoke(mut n, 60_100)
+    assert devices_unsettled(n.devices).is_some()
+    // The page was left. The change still goes out and closing shows the page.
+    ndt_pass(mut n, .Cues, w, 60_110)
+    assert n.devices.busy.is_some() && media_keep_open(mut n, 1_000) == .Some(.Devices)
+    ndt_pass(mut n, .Devices, w, 60_120)
+    assert n.devices.note.starts_with("UNCONFIRMED change.")
+    assert media_keep_open(mut n, 2_000).is_none() && media_keep_open(mut n, 1_000 + CONFIRM_NS) == .Some(.Devices)
+    // The answer settles it, and nothing asks any more.
+    assert ndt_work(w, ndt_desk(), 60_130) == 1
+    ndt_pass(mut n, .Devices, w, 60_140)
+    assert n.devices.note.contains("Floor phone revoked") && media_keep_open(mut n, 1_000 + 9 * CONFIRM_NS).is_none()
+
+    // It takes its turn after other unsaved work.
+    n.plugins = dpt_typed(pdt_data(.Admin))
+    n.devices_until = 0
+    ndt_revoke(mut n, 60_200)
+    assert media_keep_open(mut n, 1_000) == .Some(.Plugins) && media_keep_open(mut n, 2_000) == .Some(.Devices) && media_keep_open(mut n, 3_000).is_none()
+    media_release(move w)
+}
+
+test "native pages: after the end only an unanswered change is still unsettled" {
+    for answered in [true, false] {
+        let n = npt_state()?
+        let w = new_media_wires()
+        ndt_open(mut n, w)
+        ndt_revoke(mut n, 2_000)
+        ndt_pass(mut n, .Devices, w, 2_010)
+        // The answer comes after the last pass.
+        if answered { assert ndt_work(w, ndt_desk(), 2_020) == 1 }
+        media_hang_up(w)
+        media_desks_end(mut n, w)
+        assert devices_unsettled(n.devices).is_some() != answered && w.device_replies.try_recv().is_err()
+        media_release(move w)
+    }
+    // A code that arrives this late is never shown.
+    let n = npt_state()?
+    let w = new_media_wires()
+    ndt_open(mut n, w)
+    devices_press(mut n.devices, DP_PAIR, 2_000)
+    ndt_pass(mut n, .Devices, w, 2_000)
+    assert ndt_work(w, ndt_desk(), 2_010) == 1
+    media_desks_end(mut n, w)
+    assert dvt_bare(n.devices) && !n.devices.reveal && devices_unsettled(n.devices).is_none()
+    media_release(move w)
+
+    // The check before a new code failed, so no code was asked for.
+    let s = DevicesState { enabled: true }
+    let _ = dvt_step(mut s, DvtDesk {}, 1_000)
+    devices_press(mut s, DP_PAIR, 1_100)
+    let _ = dvt_step(mut s, DvtDesk { down: true }, 1_100)
+    assert devices_unsettled(s).is_none() && !s.note.starts_with("UNCONFIRMED") && !s.note.is_empty()
+}
+
+test "operator guidance: every device control says why it is off, in both languages" {
+    let full = DevicesState { enabled: true }
+    let many: Vec<freemix.protocol.WebDeviceEntry> = []
+    for i in 0..freemix.protocol.MAX_WEB_DEVICES { many.push(dvt_device("dev-${i}", "Phone")) }
+    let _ = dvt_step(mut full, DvtDesk { devices: many }, 1_000)
+    assert !devices_enabled(full, DP_PAIR) && guide_devices_reason(full, DP_PAIR).starts_with("The device list is full.")
+    let empty = DevicesState { enabled: true }
+    let _ = dvt_step(mut empty, DvtDesk {}, 1_000)
+    let denied = DevicesState { enabled: true }
+    let _ = dvt_step(mut denied, DvtDesk { refusal: .Some(.PermissionDenied) }, 1_000)
+    let down = DevicesState { enabled: true }
+    let _ = dvt_step(mut down, DvtDesk { down: true }, 1_000)
+    let waiting = dvt_showing()
+    devices_press(mut waiting, DP_CANCEL, 2_100)
+    for s in [DevicesState {}, DevicesState { enabled: true }, DevicesState { snapshot: true }, full, empty.clone(), denied.clone(), down.clone(), dvt_showing(), waiting.clone()] {
+        for e in guide_actions() {
+            if e.first < DP_FIRST || e.first > DP_LAST { continue }
+            let why = guide_devices_reason(s, e.first)
+            mpt_known(e.id, why)
+            assert !why.contains("482") && !why.contains("synthetic") && !why.contains("192.168")
+        }
+    }
+    assert guide_devices_reason(empty, DP_REVOKE).starts_with("Choose a device") && guide_devices_reason(empty, DP_SHOW).starts_with("There is no open code.")
+    assert guide_devices_reason(dvt_showing(), DP_PAIR).starts_with("A code is already open.") && guide_devices_reason(waiting, DP_CANCEL) == "Waiting for the last change."
+    assert guide_devices_reason(denied, DP_PAIR).contains("may not manage") && guide_devices_reason(down, DP_PAIR).contains("cannot be read")
+}
+
+test "operator guidance: device menus, titles and texts follow the language" {
+    let es = freemix.ui.guide_locale(.Es)
+    for row in devices_menu() { gt_check("${row.title}", guide_menu_title(es, row.title, row.tag) != row.title) }
+    assert guide_menu_title(es, "Devices", TAG_PAGE + page_index(.Devices).to_i64()) == "Dispositivos"
+    for title in ["Show code", "Hide code", "Revoke", "Confirm revoke"] { gt_check("${title}", guide_label(title, .Es) != title) }
+    let actions = guide_actions()
+    // Each role button explains its own code, in the order of the roles.
+    for i in 0..DP_ROLES.len() {
+        let .Some(found) = guide_tagged(actions, DP_PAIR + i.to_i64()) else { assert false; return }
+        assert found.0.name.en == "New ${devices_role(DP_ROLES[i])} Code" && found.0.need == .HostAdmin && guide_roles(found.0.need, .En) == "admin"
+        assert guide_button_title(guide_buttons(), DP_PAIR + i.to_i64(), .Es) == "+ ${devices_role_text(DP_ROLES[i], .Es)}"
+    }
+    let s = dvt_showing()
+    assert devices_offer_text(s, 2_000, .Es).starts_with("Un dispositivo: Audio") && devices_summary(s, .Es).starts_with("Dispositivos emparejados: 0 de")
+    let device = dvt_device("dev-1", "Floor phone")
+    assert devices_device_text(s, device, .Es).ends_with("sin usar") && devices_device_text(s, device).ends_with("never used")
+}
+
+test "operator guidance: the page has flags of its own beside the older Devices panel" {
+    let open = t_options(["--project", "a.freemix", "--pairing"].to_vec())?
+    assert open.outputs && open.page == .Devices && !open.devices
+    let old = t_options(["--project", "a.freemix", "--window", "--devices"].to_vec())?
+    assert old.devices && !old.outputs && help_text().contains("  --devices ")
+    assert t_parse_fails(["--pairing"].to_vec()) && t_parse_fails(["--project", "a.freemix", "--pairing", "--plugins"].to_vec())
+}
