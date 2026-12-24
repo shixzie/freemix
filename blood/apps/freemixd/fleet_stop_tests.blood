@@ -1,0 +1,261 @@
+namespace freemixd_main
+
+// Stopping the cameras and the feed readers. Everything here is simulated:
+// scripted services, virtual time and no file, socket or device.
+
+// ---------------------------------------------------------------- cameras
+
+@derive(Copy, Eq, Show)
+priv struct FsSeen { halts: u64 = 0, polls: u64 = 0, closes: u64 = 0, halted_ms: u64 = 0, closed_ms: u64 = 0 }
+
+/// What the scripted desk was asked for. `polls` counts from the first halt.
+priv shareable service FsLog {
+    fn halt(now_ms: u64)
+    fn poll()
+    fn close(now_ms: u64)
+    fn seen() -> FsSeen
+    fn answer(confirmed: bool)
+    fn answered() -> Option<bool>
+}
+
+priv layer FsLog.Memory: FsLog {
+    let state: std.sync.Mutex<FsSeen> = std.sync.Mutex.new(FsSeen {})
+    let result: std.sync.Mutex<Option<bool>> = std.sync.Mutex.new(Option<bool>.None)
+    fn halt(now_ms: u64) {
+        state.with { mut s =>
+            if s.halts == 0 { s.halted_ms = now_ms }
+            s.halts += 1
+        }
+    }
+    fn poll() { state.with { mut s => if s.halts > 0 { s.polls += 1 } } }
+    fn close(now_ms: u64) {
+        state.with { mut s =>
+            s.closes += 1
+            s.closed_ms = now_ms
+        }
+    }
+    fn seen() -> FsSeen { state.with { s => s } }
+    fn answer(confirmed: bool) { result.with { mut r => r = .Some(confirmed) } }
+    fn answered() -> Option<bool> { result.with { r => r } }
+}
+
+/// Confirms every stop on poll number `confirms` after the first halt.
+priv layer FsDesk(confirms: u64): freemix.ptz.PtzDesk needs { freemix.ptz.PtzDesk, FsLog } {
+    fn halt(now_ms: u64) { FsLog.halt(now_ms) }
+    fn poll_once(now_ms: u64) { FsLog.poll() }
+    fn settled() -> bool { FsLog.seen().polls >= confirms }
+    fn close(now_ms: u64) { FsLog.close(now_ms) }
+    ..
+}
+
+/// A clock that never moves and never waits.
+priv layer FsStalledClock: std.sys.Clock {
+    fn now() -> u64 { 7_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+/// The most turns one shutdown may take.
+priv const FS_TURNS: u64 = PTZ_SHUTDOWN_MS / PTZ_TURN_MS + 1
+
+test "fleet stop: a cancelled worker still waits for the cameras to confirm" {
+    let cases: Vec<(u64, bool)> = [(1, true), (8, true), (FS_TURNS, true), (FS_TURNS + 1, false)]
+    for (confirms, confirmed) in cases {
+        provide { FsLog.Memory, freemix.ptz.PtzDesk.Off, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+            provide { FsDesk(confirms) } {
+                let ending = std.sync.Atomic.new(false)
+                scope {
+                    let worker = fork { FsLog.answer(ptz_worker_result(ending)) }
+                    std.sys.Clock.sleep(std.time.millis(25))
+                    assert FsLog.seen().halts == 0
+                    std.tasks.Task.cancel(move worker)
+                }
+                let seen = FsLog.seen()
+                assert FsLog.answered() == .Some(confirmed)
+                assert seen.halts == 1 && seen.closes == 1
+                assert seen.polls == std.num.min<u64>(confirms, FS_TURNS)
+                assert seen.closed_ms - seen.halted_ms == (seen.polls - 1) * PTZ_TURN_MS
+            }
+        }
+    }
+}
+
+test "fleet stop: the worker's result reaches whoever joins it" {
+    let cases: Vec<(u64, bool)> = [(3, true), (FS_TURNS + 1, false)]
+    for (confirms, confirmed) in cases {
+        provide { FsLog.Memory, freemix.ptz.PtzDesk.Off, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+            provide { FsDesk(confirms) } {
+                let ending = std.sync.Atomic.new(false)
+                let joined = scope {
+                    let worker = fork { ptz_worker_result(ending) }
+                    std.sys.Clock.sleep(std.time.millis(25))
+                    ptz_end(ending)
+                    std.tasks.Task.join_ok(move worker)
+                }
+                assert joined == confirmed && FsLog.seen().closes == 1
+            }
+        }
+    }
+}
+
+test "fleet stop: a clock that stands still cannot hold up the shutdown" {
+    provide { FsLog.Memory, freemix.ptz.PtzDesk.Off, FsStalledClock } {
+        provide { FsDesk(1_000_000) } {
+            assert !ptz_shutdown()
+            assert FsLog.seen().polls == FS_TURNS && FsLog.seen().closes == 1
+        }
+    }
+}
+
+/// Drives the simulated camera, cancels the worker while the camera hears
+/// nothing, and lets it hear again after `back_ms` if that is given.
+priv fn fs_lost_stop(core: freemix.control.ControlCore, back_ms: Option<i64>) needs {
+    PhWire, FsLog, freemix.auth.AuthGate, freemix.ptz.PtzDesk, std.tasks.Tasks, std.sys.Clock, std.test.Asserts,
+} {
+    ptz_bind_show(core, ptz_now())
+    let ending = std.sync.Atomic.new(false)
+    scope {
+        let worker = fork { FsLog.answer(ptz_worker_result(ending)) }
+        std.sys.Clock.sleep(std.time.millis(100))
+        let driven = match ph_look(core, ptz_now()) {
+            .Some(camera) => ptz_control_show(core, ph_caller(.Operator), ph_drive(camera.target(5), 1), ptz_now()) is .Accepted { .. }
+            .None => false
+        }
+        assert driven
+        std.sys.Clock.sleep(std.time.millis(20))
+        assert PhWire.pan() == 24
+        PhWire.deaf(true)
+        std.tasks.Task.cancel(move worker)
+        if back_ms is .Some(ms) {
+            std.sys.Clock.sleep(std.time.millis(ms))
+            // The first stop was lost and the worker has not given up.
+            assert PhWire.pan() == 24 && PhWire.view().1 == 0
+            PhWire.deaf(false)
+        }
+    }
+}
+
+test "fleet stop: a camera that missed the first stop is stopped after a cancel" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { TestViscaNetwork, FsLog.Memory, freemix.auth.AuthGate.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        provide { freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(input) }) } {
+            assert freemix.ptz.PtzDesk.open()? == 1
+            fs_lost_stop(core, .Some(150))
+            assert FsLog.answered() == .Some(true)
+            assert PhWire.pan() == 0 && PhWire.view().1 == 1
+        }
+    }
+}
+
+test "fleet stop: a camera that stays silent after a cancel is reported" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { TestViscaNetwork, FsLog.Memory, freemix.auth.AuthGate.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        provide { freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(input) }) } {
+            assert freemix.ptz.PtzDesk.open()? == 1
+            fs_lost_stop(core, .None)
+            assert FsLog.answered() == .Some(false)
+            assert PhWire.pan() == 24 && PhWire.view().1 == 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- data feeds
+
+priv fn fs_launch() -> FeedLaunch {
+    FeedLaunch { grants: freemix.data.ProviderGrants.none(), links: [], keys: [], secrets: [], files: [], project: "" }
+}
+
+/// As many reads as the queue holds. Their paths are never opened.
+priv fn fs_jobs() -> Vec<freemix.data.ProviderJob> fails { freemix.data.ProviderGrantError } {
+    let grants: Vec<freemix.data.ProviderGrant> = []
+    for i in 0..freemix.data.PROVIDER_MAX_IN_FLIGHT {
+        grants.push(freemix.data.ProviderGrant { id: "s${i}", origin: .File { root: "/simulated", path: "${i}.txt" }, format: .Text })
+    }
+    let provider = freemix.data.DataProvider.new(freemix.data.ProviderGrants.build(move grants)?, 0)
+    provider.due(0, freemix.data.PROVIDER_MAX_IN_FLIGHT)
+}
+
+priv shareable service FsReads {
+    fn add() -> u64
+    fn count() -> u64
+}
+
+priv layer FsReads.Memory: FsReads {
+    let state: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn add() -> u64 {
+        state.with { mut n =>
+            n += 1
+            n
+        }
+    }
+    fn count() -> u64 { state.with { n => n } }
+}
+
+/// The daemon closes the feeds while read number `last` is still running.
+priv layer FsClosingIo(last: u64): freemix.data.ProviderIo needs { DataFeeds, FsReads } {
+    fn read(target: freemix.data.ProviderTarget) -> Vec<u8> fails { freemix.data.ProviderFault } {
+        if FsReads.add() == last { DataFeeds.close() }
+        b"ok".to_vec()
+    }
+}
+
+test "fleet stop: queued reads are not handed out after the close" {
+    provide { DataFeeds.Live(fs_launch()) } {
+        let queued: u64 = 0
+        for job in move fs_jobs()? { if DataFeeds.send_job(move job) { queued += 1 } }
+        assert queued == freemix.data.PROVIDER_MAX_IN_FLIGHT
+        assert DataFeeds.next_job().is_some()
+        DataFeeds.close()
+        for _ in 0..queued + 1 { assert DataFeeds.next_job().is_none() }
+        for job in move fs_jobs()? { assert !DataFeeds.send_job(move job) }
+        assert DataFeeds.next_job().is_none()
+    }
+}
+
+test "fleet stop: a reader finishes the read it has and starts no other" {
+    for last in 1..=freemix.data.PROVIDER_MAX_IN_FLIGHT {
+        provide { DataFeeds.Live(fs_launch()), FsReads.Memory } {
+            provide { FsClosingIo(last) } {
+                for job in move fs_jobs()? { assert DataFeeds.send_job(move job) }
+                feed_read_jobs()
+                assert FsReads.count() == last
+            }
+        }
+    }
+}
+
+test "fleet stop: a close wakes readers that wait for work" {
+    provide { DataFeeds.Live(fs_launch()), FsReads.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        provide { FsClosingIo(0) } {
+            scope {
+                let first = fork { feed_read_jobs() }
+                let second = fork { feed_read_jobs() }
+                std.sys.Clock.sleep(std.time.millis(5))
+                DataFeeds.close()
+                std.tasks.Task.join_ok(move first)
+                std.tasks.Task.join_ok(move second)
+            }
+            assert FsReads.count() == 0
+        }
+    }
+}
+
+test "fleet stop: a turn that ends after the close offers no title write" {
+    let launch = feed_launch("live")?
+    for closing in [false, true] {
+        provide { DataFeeds.Live(launch) } {
+            let desk = FeedDesk {}
+            let body = "name,score\nAna,3\n"
+            DataFeeds.open_pushes(0)
+            DataFeeds.bind(feed_targets(DataFeeds.wanted(), feed_show(4, 9)))
+            assert DataFeeds.push("live", 6_000, feed_sign("live", 6_000, body), std.bytes.of_str(body).view_of(), 0, 6_000) is .Queued
+            let .Some(work) = DataFeeds.next() else { assert false; return }
+            if closing { DataFeeds.close() }
+            feed_turn(mut desk, launch, move work)
+            assert DataFeeds.ready().is_none() == closing
+        }
+    }
+}

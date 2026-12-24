@@ -156,6 +156,7 @@ pub shareable service DataFeeds default DataFeeds.Off {
     fn report() -> FeedReport
     fn next() -> Option<FeedWork>
     fn send_job(move job: freemix.data.ProviderJob) -> bool
+    /// Waits for a read to do. `None` once closed, also when reads were queued.
     fn next_job() -> Option<freemix.data.ProviderJob>
     fn finish_job(move done: freemix.data.ProviderCompletion)
     fn publish(move batches: Vec<FeedBatch>, summary: freemix.data.ProviderSummary, move shot: FeedShot)
@@ -463,7 +464,12 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
     }
 
     fn send_job(move job: freemix.data.ProviderJob) -> bool { jobs.try_send(move job).is_ok() }
-    fn next_job() -> Option<freemix.data.ProviderJob> { (try jobs.recv()).ok() }
+    fn next_job() -> Option<freemix.data.ProviderJob> {
+        let .Ok(job) = (try jobs.recv()) else { return .None }
+        // A closed channel still hands out what it holds.
+        if (mail.with { m => m.closed }) { return .None }
+        .Some(move job)
+    }
 
     fn finish_job(move done: freemix.data.ProviderCompletion) {
         let slot: Option<freemix.data.ProviderCompletion> = .Some(move done)
@@ -478,7 +484,9 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
 
     fn publish(move batches: Vec<FeedBatch>, summary: freemix.data.ProviderSummary, move shot: FeedShot) {
         mail.with { mut m =>
+            // A turn that was running at the close has nobody left to write for.
             for batch in batches {
+                if m.closed { break }
                 for i in 0..launch.links.len() {
                     if launch.links[i].spec.id != batch.mapping { continue }
                     let .Attached { generation } = m.slots[i] else { continue }

@@ -74,14 +74,20 @@ priv fn ptz_start() needs { freemix.ptz.PtzDesk, std.sys.Stdio } fails { freemix
 
 /// Fork this beside the reactor. It carries the cameras' traffic and ends
 /// drives that are not repeated, also while a frame is late. Once `ending` is
-/// set it stops every camera and closes the sockets.
-priv fn ptz_worker(ending: std.sync.Atomic<bool>) needs { freemix.ptz.PtzDesk, std.sys.Clock, std.tasks.Tasks } {
+/// set, or its scope is cancelled, it stops every camera and closes the
+/// sockets. False if a camera never confirmed its stop: it may still move.
+priv fn ptz_worker_result(ending: std.sync.Atomic<bool>) -> bool needs { freemix.ptz.PtzDesk, std.sys.Clock, std.tasks.Tasks } {
     let running = true
     while running && !ending.load(.Acquire) {
         freemix.ptz.PtzDesk.poll_once(ptz_now())
         std.tasks.sleep(std.time.millis(PTZ_TURN_MS.to_i64())) catch { _ => running = false }
     }
-    let _ = ptz_shutdown()
+    ptz_shutdown()
+}
+
+/// [[ptz_worker_result]] for callers that cannot report an unconfirmed stop.
+priv fn ptz_worker(ending: std.sync.Atomic<bool>) needs { freemix.ptz.PtzDesk, std.sys.Clock, std.tasks.Tasks } {
+    let _ = ptz_worker_result(ending)
 }
 
 /// Call as soon as the reactor returns, then join the worker. The first stop
@@ -93,17 +99,20 @@ priv fn ptz_end(ending: std.sync.Atomic<bool>) needs { freemix.ptz.PtzDesk, std.
 
 /// Repeats the stops until every camera has confirmed, for 500 ms at most,
 /// then closes. False if one never confirmed: it was sent a last stop.
-priv fn ptz_shutdown() -> bool needs { freemix.ptz.PtzDesk, std.sys.Clock, std.tasks.Tasks } {
+/// Cancelling the caller does not shorten this, so it waits on the clock and
+/// not on the scope.
+priv fn ptz_shutdown() -> bool needs { freemix.ptz.PtzDesk, std.sys.Clock } {
     let started = ptz_now()
     freemix.ptz.PtzDesk.halt(started)
     let rested = false
-    // The count also ends it should the clock stand still.
-    for _ in 0..PTZ_SHUTDOWN_MS / PTZ_TURN_MS {
+    // The count also ends it should the clock stand still. The last turn only
+    // looks for answers to what the one before it sent.
+    for turn in 0..=PTZ_SHUTDOWN_MS / PTZ_TURN_MS {
+        if turn > 0 { std.sys.Clock.sleep(std.time.millis(PTZ_TURN_MS.to_i64())) }
         let now = ptz_now()
         freemix.ptz.PtzDesk.poll_once(now)
         rested = freemix.ptz.PtzDesk.settled()
         if rested || now.saturating_sub(started) >= PTZ_SHUTDOWN_MS { break }
-        std.tasks.sleep(std.time.millis(PTZ_TURN_MS.to_i64())) catch { _ => break }
     }
     freemix.ptz.PtzDesk.close(ptz_now())
     rested
