@@ -87,13 +87,13 @@ priv fn cue_over_budget(fields: Vec<freemix.protocol.FieldIssue>) -> bool {
 
 /// Runs the cue steps due on `core.now_frame`, earliest first and each list
 /// at most once. Call it right after the frame's tick and playlist boundary;
-/// that tick must leave cue timers to the host. `tick` and the show only
-/// change once `submit` has accepted a step; its `Err` is a failed append. After a failed append no later
-/// list may overtake the one that could not be saved.
-priv fn commit_cue_clock(mut core: ControlCore, mut tick: freemix.engine.TickResult, mut retries: CueClockRetries,
+/// that tick must leave cue timers to the host. The show only changes once
+/// `submit` has accepted a step; its `Err` is a failed append. After a failed
+/// append no later list may overtake the one that could not be saved.
+priv fn commit_cue_clock(mut core: ControlCore, mut tick: freemix.engine.FrameTick, mut retries: CueClockRetries,
     submit: (mut ControlCore, CueClockStep) -> Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) {
     let frame = core.now_frame
-    let due = freemix.engine.due_cue_lists(tick.show, frame)
+    let due = freemix.engine.due_cue_lists(freemix.engine.authority_show_view(core.engine), frame)
     let known: Vec<CueClockWait> = []
     for wait in retries.lists { if due.contains(wait.list) { known.push(wait) } }
     retries.lists = move known
@@ -105,7 +105,7 @@ priv fn commit_cue_clock(mut core: ControlCore, mut tick: freemix.engine.TickRes
     let tried: u64 = 0
     for list in due {
         // An earlier list may have stopped, fired or removed this one.
-        let .Some(at) = cue_clock_due(tick.show, list) else { continue }
+        let .Some(at) = cue_clock_due(freemix.engine.authority_show_view(core.engine), list) else { continue }
         if at > frame { continue }
         let before = retries.list_wait(list)
         if before is .Some(wait) && wait.holds(at, frame) { continue }
@@ -117,16 +117,15 @@ priv fn commit_cue_clock(mut core: ControlCore, mut tick: freemix.engine.TickRes
             .Ok(.Accepted { .. }) if core.revision() > revision => {
                 retries.journal = .None
                 retries.set_list(list, .None)
-                tick.show = core.show()
-                tick.runtime = core.runtime.clone()
-                if tick.show.cue_list_index(list) is .Some(i) && tick.show.cues[i].state.fault is .Some(fault) &&
-                    tick.show.cues[i].fault_issue is .Some(issue) {
+                let show = freemix.engine.authority_show_view(core.engine)
+                if show.cue_list_index(list) is .Some(i) && show.cues[i].state.fault is .Some(fault) &&
+                    show.cues[i].fault_issue is .Some(issue) {
                     tick.diagnostics.push(.RefusedWork { frame, detail: "cue list ${list} stopped at cue ${fault.cue}: ${issue}" })
                 }
             }
             .Ok(.Rejected { fields, .. }) if cue_over_budget(fields) => {
                 // Earlier lists used this frame's actions. Go first next time.
-                tick.diagnostics.push(.RunawayBudget { frame, used: tick.show.cue_budget_used,
+                tick.diagnostics.push(.RunawayBudget { frame, used: freemix.engine.authority_show_view(core.engine).cue_budget_used,
                     budget: freemix.engine.MAX_AUTOMATION_ACTIONS_PER_TICK })
                 return
             }

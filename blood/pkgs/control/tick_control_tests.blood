@@ -1,0 +1,129 @@
+namespace freemix.control
+
+priv bundle TickHost = { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory }
+
+/// Everything a frame may commit, close together: a playlist take on frame 5,
+/// two cue lists due on frame 5, a script due on 2, 6 and 11, and triggers.
+priv fn tc_core(edits: u64 = 0) -> ControlCore needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts }
+    fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let project = scheduled_project()?
+    project.shortcuts = [freemix.model.Shortcut { id: 1, name: "Mute 1",
+        action: .Actions { actions: [.AudioMute { input: cw_fix(1), muted: true }] } }]
+    project.cue_lists = [
+        freemix.model.CueList { id: 1, name: "One", cues: [cw_cue(1, [.Wait { frames: 4 }, .AudioMute { input: cw_fix(2), muted: true }])] },
+        freemix.model.CueList { id: 2, name: "Two", cues: [cw_cue(1, [.Wait { frames: 4 }, .Overlay { channel: 3, input: cw_fix(2) }])] },
+    ]
+    let core = ControlCore.from_project(pc_config("mount.freemix").with_checkpoint_cadence(0, 0), project)?
+    core.engine.runtime_update { mut show =>
+        for _ in 0..edits { show = freemix.engine.step(show, .SetShowName { name: "Fresh, with a name too long to sit inline" }).show }
+    }
+    let _ = save_control_project(mut core)?
+    assert core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: [
+        it_rule(1, 3, .TransitionIn, 1, 2), it_rule(2, 2, .TransitionIn, 1),
+    ] }).is_ok()
+    let _ = tick_control(mut core, 1, 33)
+    for list in [1u64, 2] { assert cc_cue(mut core, list, .Go { cue: .None })? }
+    let start = pl_command("start", .Start { at: .At { frame: 5 }, from: .None })
+    assert control_submit_at(mut core, pc_caller(.Operator), start, 33)? is .Accepted { .. }
+    sp_start(mut core, 1, "wait 4\nunmute 1\nwait 5\npreview 2\n")?
+    core
+}
+
+/// One frame in a line: number, revision, journal, Program, Preview, takes,
+/// waiting scripts, trigger reports, and a digest of what the tick returned.
+priv fn tc_line(core: ControlCore, frame: u64, events: Vec<freemix.engine.EngineEvent>,
+    diagnostics: Vec<freemix.engine.EngineDiagnostic>) -> str {
+    let show = core.show()
+    let preview: u64 = if show.current_preview() is .Some(id) { id.value } else { 0 }
+    let digest = freemix.persistence.sha256_text("${std.json.encode(events)}${std.json.encode(diagnostics)}")
+    "${frame} r${core.revision()} j${core.journal_sequence} ${cc_program(show)}/${preview} t${show.playlist.next_take} s${show.script_runs.len()} f${core.input_triggers.reports().len()} e${events.len()} d${diagnostics.len()} ${digest[0..8]}"
+}
+
+/// Appends fail on these frames.
+priv fn tc_broken(frame: u64) -> bool { frame == 5 || frame == 6 || frame == 15 }
+
+/// Frames 2 to 30 of the busy show: `frame:revision:program` wherever a
+/// revision lands, then a digest over the full line of every frame.
+priv fn tc_trace(in_place: bool) -> str
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts }
+    fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let core = tc_core()?
+    let lines = ""
+    let marks = ""
+    for frame in 2..=30u64 {
+        let revision = core.revision()
+        if in_place {
+            let tick = if tc_broken(frame) {
+                provide { NoReturnWrites } { tick_control_in_place(mut core, frame, frame * 33) }
+            } else { tick_control_in_place(mut core, frame, frame * 33) }
+            lines.push(tc_line(core, frame, tick.events, tick.diagnostics))
+        } else {
+            let tick = if tc_broken(frame) {
+                provide { NoReturnWrites } { tick_control(mut core, frame, frame * 33) }
+            } else { tick_control(mut core, frame, frame * 33) }
+            assert tick.show == core.show() && tick.runtime.frame == frame
+            lines.push(tc_line(core, frame, tick.events, tick.diagnostics))
+        }
+        lines.push("|")
+        assert core.runtime.frame == frame && core.now_frame == frame && core.now_ms == frame * 33
+        if core.revision() != revision { marks.push("${frame}:${core.revision()}:${cc_program(core.show())} ") }
+    }
+    "${marks}${freemix.persistence.sha256_text(lines)}"
+}
+
+// Recorded from the tick that still copied the show for every step.
+priv const TC_TRACE: str = "2:6:1 7:10:3 9:11:3 12:12:3 16:13:3 23:14:4 0166efdc7d48897dbbe6037b68042720f13e0a8a22e1d86f520f83702c8f728c"
+
+test "tick mount: a busy show commits its work on the recorded frames" {
+    provide { TickHost } { assert tc_trace(false)? == TC_TRACE }
+}
+
+test "tick mount: the tick in place commits what the copying one does" {
+    let copied = ""
+    provide { TickHost } { copied = tc_trace(false)? }
+    provide { TickHost } { assert tc_trace(true)? == copied }
+}
+
+/// Heap blocks, heap bytes and buffer copies of one frame with everything
+/// armed and nothing due. Setting the script up leaves one undo entry.
+priv fn tc_cost(edits: u64, in_place: bool) -> Vec<u64>
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts }
+    fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let core = tc_core(edits)?
+    let _ = tick_control(mut core, 2, 66)
+    let revision = core.revision()
+    let undo = std.num.min(edits + 1, freemix.engine.MAX_EDIT_HISTORY)
+    let blocks = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    let copies = std.perf.buffer_copies()
+    if in_place {
+        let tick = tick_control_in_place(mut core, 3, 99)
+        assert tick.diagnostics.is_empty()
+    } else {
+        let tick = tick_control(mut core, 3, 99)
+        assert tick.show.history.undo.len() == undo
+    }
+    let cost: Vec<u64> = [std.perf.heap_allocs() - blocks, std.perf.heap_bytes() - bytes, std.perf.buffer_copies() - copies]
+    let show = core.show()
+    assert show.history.undo.len() == undo && core.revision() == revision
+    assert !show.cues.is_empty() && show.script_runs.len() == 1 && !core.input_watch.is_off()
+    cost
+}
+
+priv fn tc_sum(cost: Vec<u64>) -> u64 { cost[0] + cost[1] + cost[2] }
+
+test "tick mount: a copy of a full undo list shows in the counters" {
+    let one: Vec<u64> = []
+    let full: Vec<u64> = []
+    provide { TickHost } { one = tc_cost(0, false)? }
+    provide { TickHost } { full = tc_cost(freemix.engine.MAX_EDIT_HISTORY, false)? }
+    assert tc_sum(full) >= tc_sum(one) + freemix.engine.MAX_EDIT_HISTORY
+}
+
+test "tick mount: a frame with nothing due never copies the undo list" {
+    let one: Vec<u64> = []
+    let full: Vec<u64> = []
+    provide { TickHost } { one = tc_cost(0, true)? }
+    provide { TickHost } { full = tc_cost(freemix.engine.MAX_EDIT_HISTORY, true)? }
+    assert one == full
+}

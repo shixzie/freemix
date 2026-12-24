@@ -1,0 +1,16 @@
+namespace freemix.control
+
+test "owned tick: the control core ticks in place exactly as its copying tick" {
+    let config = pc_config("ticks.freemix")
+    let copied = ControlCore.demo(config)
+    let live = ControlCore.demo(config)
+    for frame in [1u64, 2, 2, 9, 1] {
+        let want = copied.tick(frame, frame * 33)
+        let got = live.tick_in_place(frame, frame * 33)
+        assert freemix.engine.authority_show_view(live.engine) == want.show && want.show == copied.show()
+        assert got.events == want.events && got.diagnostics == want.diagnostics && got.script_work == want.script_work
+        assert live.runtime.frame == want.runtime.frame && live.runtime.last_tick_ms == want.runtime.last_tick_ms
+        assert live.now_frame == frame && live.now_ms == frame * 33 && live.revision() == 0 && live.event_sequence() == 0
+        assert live.runtime_events == copied.runtime_events
+    }
+}

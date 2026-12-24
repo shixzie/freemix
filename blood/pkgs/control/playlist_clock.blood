@@ -9,7 +9,7 @@ priv struct PlaylistRetry {
     next_frame: u64
 }
 
-priv fn refused_boundary(mut core: ControlCore, mut tick: freemix.engine.TickResult, again: bool, detail: str) {
+priv fn refused_boundary(mut core: ControlCore, mut tick: freemix.engine.FrameTick, again: bool, detail: str) {
     let revision = core.revision()
     let frame = core.now_frame
     let attempts = if core.playlist_retry is .Some(r) && r.revision == revision {
@@ -22,16 +22,16 @@ priv fn refused_boundary(mut core: ControlCore, mut tick: freemix.engine.TickRes
     tick.diagnostics.push(.RefusedWork { frame, detail: detail.clone() })
 }
 
-priv fn commit_playlist_boundary(mut core: ControlCore, mut tick: freemix.engine.TickResult)
+priv fn commit_playlist_boundary(mut core: ControlCore, mut tick: freemix.engine.FrameTick)
     needs { freemix.persistence.ProjectPersistence } {
     let frame = core.now_frame
-    let .Some(op) = freemix.engine.playlist_due(tick.show, frame) else {
+    let .Some(op) = freemix.engine.playlist_due(freemix.engine.authority_show_view(core.engine), frame) else {
         core.playlist_retry = .None
         return
     }
     // Don't journal a missed transition or touch the T-bar. The following
     // frame rechecks this before taking the entry at its scheduled offset.
-    if !tick.show.main_settled() { return }
+    if !freemix.engine.authority_show_view(core.engine).main_settled() { return }
     let revision = core.revision()
     let id = "playlist-clock-${revision}-${frame}"
     if core.playlist_retry is .Some(retry) && retry.revision == revision {
@@ -47,8 +47,6 @@ priv fn commit_playlist_boundary(mut core: ControlCore, mut tick: freemix.engine
     match (try submit_plan(mut core, intent, plan, now)) {
         .Ok(.Accepted { .. }) => {
             core.playlist_retry = .None
-            tick.show = core.show()
-            tick.runtime = core.runtime.clone()
         }
         .Ok(.Rejected { code, message, retryable, .. }) => {
             let again = retryable || code == "conflict" || code == "resource_exhausted"

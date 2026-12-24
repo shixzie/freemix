@@ -337,21 +337,14 @@ pub fn ControlCore.receipt_exists(core: ControlCore, key: str) -> bool {
 
 /// Advances durable-free runtime work one frame. Never bumps the durable
 /// revision or event sequence; observer events land in `runtime_events`.
+/// The result carries a copy of the show; `tick_in_place` makes none.
 pub fn ControlCore.tick(
     mut core: ControlCore,
     frame: u64,
     now_ms: u64,
 ) -> freemix.engine.TickResult {
-    // Automatic takes must follow the same append-before-publication rule
-    // as peer commands. tick_control commits both clocks on this frame.
-    let result = freemix.engine.tick_authority(mut core.engine, core.runtime, frame, now_ms, false, false)
-    core.input_watch.observe_tick(result.show, result.events, frame)
-    observe_program(mut core)
-    core.runtime = result.runtime.clone()
-    core.now_frame = frame
-    core.now_ms = now_ms
-    core.retain_runtime_events(result.runtime_events.clone())
-    result
+    let tick = core.tick_in_place(frame, now_ms)
+    freemix.engine.FrameTick.with_show(move tick, core.show(), core.runtime.clone())
 }
 
 pub fn ControlCore.set_now(mut core: ControlCore, now_ms: u64) {

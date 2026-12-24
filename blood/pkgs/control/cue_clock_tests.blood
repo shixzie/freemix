@@ -174,7 +174,7 @@ test "cue clock: a refused list waits by itself and a failing step is saved as a
         for list in [1u64, 2, 3] { assert cc_cue(mut core, list, .Go { cue: .None })? }
         let asked: Vec<u64> = []
         for frame in 2..40u64 {
-            let tick = cc_frame(mut core, frame)
+            let tick = core.tick_in_place(frame, frame * 33)
             commit_cue_clock(mut core, mut tick, mut retries, { mut c, step =>
                 if step.list == 1 {
                     asked.push(step.frame)
@@ -182,7 +182,7 @@ test "cue clock: a refused list waits by itself and a failing step is saved as a
                 } else { try cc_commit(mut c, cue_step_key(step), cue_step_plan(step).commands[0]) }
             })
             // The refused list, and on frame 2 the fault as well.
-            if frame == 2 { assert tick.diagnostics.len() == 2 && cc_program(tick.show) == 4 }
+            if frame == 2 { assert tick.diagnostics.len() == 2 && cc_program(core.show()) == 4 }
         }
         assert asked == [2, 3, 4, 5, 6, 31] && core.revision() == 5
         let back = cc_recover()?

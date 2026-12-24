@@ -1,0 +1,15 @@
+namespace freemix.control
+
+/// `ControlCore.tick` without a copy of the show. Read the show afterwards
+/// with `freemix.engine.authority_show_view(core.engine)`.
+pub fn ControlCore.tick_in_place(mut core: ControlCore, frame: u64, now_ms: u64) -> freemix.engine.FrameTick {
+    // Automatic takes must follow the same append-before-publication rule
+    // as peer commands, so neither clock commits here.
+    let tick = freemix.engine.tick_authority_in_place(mut core.engine, mut core.runtime, frame, now_ms, false, false)
+    core.input_watch.observe_tick(freemix.engine.authority_show_view(core.engine), tick.events, frame)
+    observe_program(mut core)
+    core.now_frame = frame
+    core.now_ms = now_ms
+    core.retain_runtime_events(tick.runtime_events)
+    move tick
+}

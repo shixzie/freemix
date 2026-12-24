@@ -229,24 +229,39 @@ fn scheduled_frame_of_outcomes(outcomes: Vec<freemix.engine.EngineOutcome>) -> O
     outcomes[0].scheduled_frame
 }
 
+/// `tick_control_in_place` with a copy of the show and runtime as they are
+/// after everything the frame committed.
 pub fn tick_control(
     mut core: ControlCore,
     frame: u64,
     now_ms: u64,
 ) -> freemix.engine.TickResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
-    let result = ControlCore.tick(mut core, frame, now_ms)
-    commit_playlist_boundary(mut core, mut result)
-    if !result.show.cues.is_empty() || !core.cue_retries.lists.is_empty() || core.cue_retries.journal.is_some() {
+    let tick = tick_control_in_place(mut core, frame, now_ms)
+    freemix.engine.FrameTick.with_show(move tick, core.show(), core.runtime.clone())
+}
+
+/// Advances the show one frame and commits what falls due on it. A frame
+/// that commits nothing never copies the show: read it afterwards with
+/// `freemix.engine.authority_show_view(core.engine)`.
+pub fn tick_control_in_place(
+    mut core: ControlCore,
+    frame: u64,
+    now_ms: u64,
+) -> freemix.engine.FrameTick needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let tick = core.tick_in_place(frame, now_ms)
+    commit_playlist_boundary(mut core, mut tick)
+    let has_cues = !freemix.engine.authority_show_view(core.engine).cues.is_empty()
+    if has_cues || !core.cue_retries.lists.is_empty() || core.cue_retries.journal.is_some() {
         let retries = std.mem.replace(mut core.cue_retries, CueClockRetries {})
-        commit_cue_clock(mut core, mut result, mut retries, { mut c, step =>
+        commit_cue_clock(mut core, mut tick, mut retries, { mut c, step =>
             try submit_plan(mut c, cue_step_submission(step, .CueClock { list: step.list, frame: step.frame }),
                 cue_step_plan(step), step.now_ms)
         })
         core.cue_retries = move retries
     }
-    commit_script_clock(mut core, mut result)
-    commit_input_triggers(mut core, mut result)
-    move result
+    commit_script_clock(mut core, mut tick)
+    commit_input_triggers(mut core, mut tick)
+    move tick
 }
 
 /// A durable append is the commit point. A failed compaction must not

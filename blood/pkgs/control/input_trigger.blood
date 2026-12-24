@@ -120,12 +120,12 @@ pub fn ControlCore.recorded_deck_ended(mut core: ControlCore, input: freemix.typ
 /// The authority owns the watch during submission. Actions caused by that
 /// submission go back to the scheduler as children, even when their rule
 /// has no delay. This keeps cycles bounded across frames.
-priv fn commit_input_triggers(mut core: ControlCore, mut result: freemix.engine.TickResult)
+priv fn commit_input_triggers(mut core: ControlCore, mut tick: freemix.engine.FrameTick)
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     if core.input_watch.is_off() { return }
     let triggers = std.mem.replace(mut core.input_triggers, InputTriggers.off())
     triggers.ingest(core.input_watch.drain(), core.now_frame)
-    run_input_triggers(mut core, mut triggers, mut result, { mut c, cmd =>
+    run_input_triggers(mut core, mut triggers, mut tick, { mut c, cmd =>
         let now = c.now_ms
         let answer = try control_submit_at(mut c, input_trigger_caller(), cmd, now)
         InputTriggerReply { result: answer, signals: c.input_watch.drain() }
@@ -251,9 +251,9 @@ priv fn input_trigger_command(item: InputTriggerPending, frame: u64, revision: u
 /// Fires what is due on `core.now_frame`. Call it last in the tick, after
 /// `ingest`. `submit` must send the command through `control_submit_at` for
 /// `input_trigger_caller()` and return the matches of its commit; those wait
-/// at least until the next frame. `tick` only changes once a command is
+/// at least until the next frame. The show only changes once a command is
 /// accepted. After a failed append nothing overtakes the unsaved action.
-pub fn run_input_triggers(mut core: ControlCore, mut triggers: InputTriggers, mut tick: freemix.engine.TickResult,
+pub fn run_input_triggers(mut core: ControlCore, mut triggers: InputTriggers, mut tick: freemix.engine.FrameTick,
     submit: (mut ControlCore, freemix.protocol.CommandMessage) -> InputTriggerReply) {
     if triggers.pending.is_empty() { return }
     let frame = core.now_frame
@@ -273,8 +273,6 @@ pub fn run_input_triggers(mut core: ControlCore, mut triggers: InputTriggers, mu
                 triggers.journal_failures = 0
                 let _ = triggers.pending.try_remove(at)
                 triggers.note(item.rule, frame, .Fired { revision: saved })
-                tick.show = core.show()
-                tick.runtime = core.runtime.clone()
             },
             .Ok(.Rejected { code, retryable, .. }) => {
                 triggers.journal_failures = 0

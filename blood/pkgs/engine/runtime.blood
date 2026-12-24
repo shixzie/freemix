@@ -320,11 +320,7 @@ priv fn tick_cue_sheet(mut draft: ShowState, index: u64, frame: u64, mut events:
     }
 }
 
-/// Advances every frame-driven subsystem by one output frame. The tick is a
-/// pure function: frame and now_ms are provided by the outer authority; the
-/// durable revision does not move (runtime_update), and volatile observations
-/// are returned separately. With `local_cues` false no cue timer fires here:
-/// the authority plans each due list with `plan_cue` and records it first.
+/// `tick_show` on copies: `show` and `runtime` stay as they were.
 pub fn tick_frame(
     show: ShowState,
     runtime: EngineRuntime,
@@ -335,8 +331,27 @@ pub fn tick_frame(
 ) -> TickResult {
     let draft = show.clone()
     let next_runtime = runtime.clone()
-    next_runtime.frame = frame
-    next_runtime.last_tick_ms = now_ms
+    let tick = tick_show(mut draft, mut next_runtime, frame, now_ms, local_playlist, local_cues)
+    FrameTick.with_show(move tick, move draft, move next_runtime)
+}
+
+/// Advances every frame-driven subsystem by one output frame, in place. No
+/// clock or host service is read: frame and now_ms are provided by the outer
+/// authority; the durable revision does not move, and volatile observations
+/// are returned separately. With `local_cues` false no cue timer fires here:
+/// the authority plans each due list with `plan_cue` and records it first.
+pub fn tick_show(
+    mut draft: ShowState,
+    mut engine_runtime: EngineRuntime,
+    frame: u64,
+    now_ms: u64,
+    local_playlist: bool = true,
+    local_cues: bool = true,
+) -> FrameTick {
+    // The production clocks count from the frame before this one.
+    let last_frame = draft.current_frame
+    engine_runtime.frame = frame
+    engine_runtime.last_tick_ms = now_ms
     let events: Vec<EngineEvent> = []
     let diagnostics: Vec<EngineDiagnostic> = []
     let script_work: Vec<ScriptWork> = []
@@ -361,12 +376,10 @@ pub fn tick_frame(
             i += 1
             continue
         }
-        let runtime = draft.titles[i].runtime.clone()
-        let before = runtime.playback.state
-        runtime.advance(frame_ms)
-        let after = runtime.playback.state
+        let before = draft.titles[i].runtime.playback.state
+        let _ = draft.titles[i].runtime.advance(frame_ms)
+        let after = draft.titles[i].runtime.playback.state
         let channel = draft.titles[i].on_air_channel
-        draft.titles[i].runtime = runtime
         if before != after {
             let input = draft.titles[i].input
             events.push(EngineEvent.TitlePlaybackChanged {
@@ -405,11 +418,9 @@ pub fn tick_frame(
             m += 1
             continue
         }
-        let playback = draft.media[m].playback.clone()
-        let before = playback.state
-        let tick = playback.tick()
+        let before = draft.media[m].playback.state
+        let tick = draft.media[m].playback.tick()
         let input = draft.media[m].input
-        draft.media[m].playback = playback
         let cue = draft.media[m].cue_generation
         observe_playlist_media(mut draft, input, cue, tick.events)
         if before != tick.state {
@@ -450,12 +461,12 @@ pub fn tick_frame(
             c += 1
             continue
         }
-        let stack = draft.cues[c].stack.clone()
-        let state = draft.cues[c].state.clone()
-        match freemix.automation.CueStack.due(state.clone()) {
+        match freemix.automation.CueStack.due(draft.cues[c].state) {
             .Some(pair) => {
                 let due = pair.0
                 if due <= frame {
+                    let stack = draft.cues[c].stack.clone()
+                    let state = draft.cues[c].state.clone()
                     let advanced = try {
                         stack.advance(state.clone(), frame)?
                     } catch {
@@ -464,7 +475,7 @@ pub fn tick_frame(
                             continue
                         }
                     }
-                    let commands = match firing_actions_to_commands(draft.clone(), advanced.clone(), frame) {
+                    let commands = match firing_actions_to_commands(draft, advanced, frame) {
                         .Ok(value) => value,
                         .Err(rejection) => {
                             diagnostics.push(EngineDiagnostic.RefusedWork {
@@ -551,15 +562,8 @@ pub fn tick_frame(
 
     // 8. Production clocks.
     // A late host skips frames; the clocks still count them.
-    let clock_frames = if frame > show.current_frame { frame - show.current_frame } else { 1 }
+    let clock_frames = if frame > last_frame { frame - last_frame } else { 1 }
     tick_production_clocks(mut draft, clock_frames, mut events)
 
-    TickResult {
-        show: draft
-        runtime: next_runtime
-        events
-        diagnostics
-        script_work
-        runtime_events
-    }
+    FrameTick { events, diagnostics, script_work, runtime_events }
 }

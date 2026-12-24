@@ -1,0 +1,16 @@
+namespace freemix.engine
+
+/// What one frame produced beside the show and runtime it changed in place.
+@derive(Eq, Show)
+pub struct FrameTick {
+    pub events: Vec<EngineEvent> = []
+    pub diagnostics: Vec<EngineDiagnostic> = []
+    pub script_work: Vec<ScriptWork> = []
+    pub runtime_events: Vec<EngineRuntimeEvent> = []
+}
+
+/// Adds the show and runtime for callers that take them by value.
+pub fn FrameTick.with_show(move tick: FrameTick, move show: ShowState, move runtime: EngineRuntime) -> TickResult {
+    let FrameTick { events, diagnostics, script_work, runtime_events } = tick
+    TickResult { show, runtime, events, diagnostics, script_work, runtime_events }
+}

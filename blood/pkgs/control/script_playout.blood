@@ -9,17 +9,18 @@ priv const MAX_SCRIPT_ATTEMPTS: u64 = 8
 
 /// The authority owns the run, the grant and the revision throughout this
 /// turn. New automatic runs can only see publicly exposed title fields.
-priv fn commit_script_clock(mut core: ControlCore, mut tick: freemix.engine.TickResult)
+priv fn commit_script_clock(mut core: ControlCore, mut tick: freemix.engine.FrameTick)
     needs { freemix.persistence.ProjectPersistence } {
-    if tick.show.script_runs.is_empty() && core.script_grants.rows.is_empty() && tick.script_work.is_empty() { return }
-    if !tick.script_work.is_empty() || tick.show.script_runs.len() != core.script_grants.rows.len() {
-        core.script_grants.capture(tick.show, true)
+    let runs = freemix.engine.authority_show_view(core.engine).script_runs.len()
+    if runs == 0 && core.script_grants.rows.is_empty() && tick.script_work.is_empty() { return }
+    if !tick.script_work.is_empty() || runs != core.script_grants.rows.len() {
+        core.script_grants.capture(freemix.engine.authority_show_view(core.engine), true)
     }
     if tick.script_work.is_empty() { return }
     // Keep the original grants available to the pending project projection.
     // Otherwise an append by one run could silently erase every other wait.
     let grants = core.script_grants.clone()
-    let work = freemix.engine.script_work_order(tick.show, tick.script_work)
+    let work = freemix.engine.script_work_order(freemix.engine.authority_show_view(core.engine), tick.script_work)
     for i in 0..work.len() {
         let .Some(step) = begin_script_step(mut core, mut grants, work[i], i) else { continue }
         let intent = Submission {
@@ -31,9 +32,7 @@ priv fn commit_script_clock(mut core: ControlCore, mut tick: freemix.engine.Tick
             try submit_plan(mut core, intent, step.plan, now)
         finish_script_step(mut core, mut grants, step, result, mut tick)
     }
-    // Work beyond the frame budget was made due again without a revision.
-    script_tick_refresh(core, mut tick)
-    grants.capture(tick.show, true)
+    grants.capture(freemix.engine.authority_show_view(core.engine), true)
     core.script_grants = move grants
     tick.script_work.clear()
 }
@@ -58,14 +57,13 @@ pub fn begin_script_step(mut core: ControlCore, mut grants: freemix.engine.Scrip
         grants.frame = frame
         grants.used = 0
     }
-    let show = core.show()
-    let .Some(at) = show.script_run_index(work.run) else {
+    let .Some(at) = freemix.engine.authority_show_view(core.engine).script_run_index(work.run) else {
         grants.forget(work.run)
         return .None
     }
-    let before = show.script_runs[at].clone()
+    let before = freemix.engine.authority_show_view(core.engine).script_runs[at].clone()
     let planned = if position >= freemix.engine.MAX_SCRIPT_PARTS_PER_FRAME { freemix.engine.ScriptPlan.Later } else {
-        freemix.engine.plan_script_part(show, grants, work.run, frame, grants.used)
+        freemix.engine.plan_script_part(freemix.engine.authority_show_view(core.engine), grants, work.run, frame, grants.used)
     }
     let part = match planned {
         .Part(part) => part,
@@ -87,10 +85,10 @@ pub fn begin_script_step(mut core: ControlCore, mut grants: freemix.engine.Scrip
     })
 }
 
-/// Settles the run by what the authority said, and refreshes `tick` so the
-/// picture shows exactly what was saved.
+/// Settles the run by what the authority said, so the show is exactly what
+/// was saved.
 pub fn finish_script_step(mut core: ControlCore, mut grants: freemix.engine.ScriptGrants, step: ScriptStep,
-    result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>, mut tick: freemix.engine.TickResult) {
+    result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>, mut tick: freemix.engine.FrameTick) {
     let run = step.part.run
     let frame = step.part.frame
     let again = match result {
@@ -104,7 +102,6 @@ pub fn finish_script_step(mut core: ControlCore, mut grants: freemix.engine.Scri
                     grants.forget(run)
                 },
             }
-            script_tick_refresh(core, mut tick)
             return
         },
         .Ok(.Rejected { code, retryable, .. }) => retryable || code == "conflict" || code == "resource_exhausted",
@@ -133,12 +130,6 @@ pub fn finish_script_step(mut core: ControlCore, mut grants: freemix.engine.Scri
         grants.forget(run)
     }
     tick.diagnostics.push(.RefusedWork { frame, detail: "script run ${run} could not be saved" })
-    script_tick_refresh(core, mut tick)
-}
-
-priv fn script_tick_refresh(core: ControlCore, mut tick: freemix.engine.TickResult) {
-    tick.show = core.show()
-    tick.runtime = core.runtime.clone()
 }
 
 priv fn script_wire_failure(token: str) -> freemix.protocol.ScriptFailureKind {

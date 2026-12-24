@@ -304,7 +304,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn tick(frame: u64, now_ms: u64) -> DaemonTickSummary {
         state.with { mut core =>
             update_inputs(media, mut core)
-            let result = freemix.control.tick_control(mut core, frame, now_ms)
+            let result = freemix.control.tick_control_in_place(mut core, frame, now_ms)
             if (media.with { live => live.ptz_granted }) { ptz_bind_show(core, now_ms) }
             let failures = tick_feeds(mut core, now_ms, SocialDesk.enabled())
             failures += tick_social(mut core, now_ms)

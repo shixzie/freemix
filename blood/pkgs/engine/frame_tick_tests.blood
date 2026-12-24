@@ -1,0 +1,112 @@
+namespace freemix.engine
+
+/// A show with work for every step of the tick: a fade and a fade to black,
+/// a title on its way in, a short clip, a playlist, both kinds of cue timer,
+/// a waiting script, a replay near its end and a countdown.
+priv fn ft_show(edits: u64 = 0, backwards: bool = false) -> ShowState {
+    let show = ShowState.demo()
+    let wait = freemix.automation.StackCue.new(1, "Timed", [
+        freemix.automation.CueStep.Wait(3u32),
+        .Action(.AudioGain { bus: freemix.switcher.bus(1), gain_millidb: -3000 }),
+    ], false)
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Title", 1280u32, 720u32,
+        freemix.titles.COLOR_BLACK)
+    show = r_ok(show, .AddTitle { input: r_input(6), name: "Title", template })
+    show = r_ok(show, .AddInput { input: r_input(5), name: "Clip", source: .Media { asset_uri: "a.mp4" } })
+    show = r_ok(show, .MediaConfigure { input: r_input(5), config: freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_30, output_rate: freemix.types.FPS_30, available_frames: 4, complete: true,
+        audio_tracks: [], selected_audio: .None,
+    } })
+    show = r_ok(show, .SetPlaylist { loop_mode: .All, entries: [
+        freemix.model.PlaylistEntry { id: 1, input: r_input(3), duration_frames: 6 },
+        freemix.model.PlaylistEntry { id: 2, input: r_input(4), duration_frames: 5 },
+    ] })
+    show.cues = restore_cue_sheets(show, [cs_list(2, [cs_cue(1, [.Wait { frames: 4 }, .Overlay { channel: 3, input: cs_fix(3) }])])], [])
+    show = r_ok(show, .SetCueList { list: 1, cues: [wait] })
+    show = r_ok(show, .SetScript { script: 1, name: "s", source: "preview 3\n" })
+    show.clocks = restore_production_clocks([pk_def(1, "T")],
+        [freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 200 }])
+    for n in 0..edits { show = r_ok(show, .SetShowName { name: "Evening show number ${n} with a long name" }) }
+
+    show = r_ok(show, .TitleTake { input: r_input(6), channel: 1 })
+    show = r_ok(show, .MediaControl { input: r_input(5), operation: .Play })
+    show = r_ok(show, .RunScript { script: 1, frame: 2 })
+    show = r_ok(show, .CueControl { list: 1, operation: .Go { cue: .None }, frame: 0 })
+    show = r_ok(show, .CueControl { list: 2, operation: .Go { cue: .None }, frame: 0 })
+    show = r_ok(show, .PlaylistControl { operation: .Schedule { start_frame: 5, from: .None }, frame: 0 })
+    show = r_ok(show, .ControlClock { name: "T", operation: .Start })
+    show = r_ok(show, .Fade { duration_frames: 2 })
+    show = r_ok(show, .SetFadeToBlack { active: true, duration_frames: 3 })
+    show.replay = ShowReplay { mode: .ReplayOutput, position_ms: if backwards { 90 } else { 410 }, duration_ms: 500,
+        speed_permille: if backwards { -1000 } else { 1000 }, playing: true }
+    show
+}
+
+/// Repeats, a skipped stretch and a host that starts its frames again.
+priv fn ft_frames() -> Vec<u64> { [1, 2, 3, 4, 5, 5, 6, 7, 8, 30, 31, 32, 60, 61, 1, 2, 3] }
+
+test "owned tick: one show ticked in place stays equal to a fresh copy per frame" {
+    for backwards in [false, true] {
+        for local in [false, true] {
+            let live = ft_show(3, backwards)
+            let runtime = EngineRuntime.new()
+            let state = new_authority(live.clone(), freemix.command.StateEpoch.new(1))
+            let kept = EngineRuntime.new()
+            let copied = live.clone()
+            for frame in ft_frames() {
+                let before = copied.clone()
+                let want = tick_frame(copied, EngineRuntime.new(), frame, frame * 33, local, local)
+                // The copying form leaves its argument alone.
+                assert copied == before
+                let got = tick_show(mut live, mut runtime, frame, frame * 33, local, local)
+                let held = tick_authority_in_place(mut state, mut kept, frame, frame * 33, local, local)
+                assert live == want.show && authority_show_view(state) == want.show && held == got
+                assert got == FrameTick { events: want.events.clone(), diagnostics: want.diagnostics.clone(),
+                    script_work: want.script_work.clone(), runtime_events: want.runtime_events.clone() }
+                assert runtime.frame == frame && runtime.last_tick_ms == frame * 33 && kept.frame == frame
+                copied = want.show.clone()
+            }
+            assert authority_revision(state) == 0 && authority_event_sequence(state) == 0
+            assert live.history == ft_show(3, backwards).history
+        }
+    }
+}
+
+test "owned tick: clocks count from the frame before, once for a repeated or earlier frame" {
+    let show = pk_show(freemix.model.ProductionClockSetup { clock: 1 }, freemix.types.FPS_25)
+    show.current_frame = 10
+    assert pk_do(mut show, .Start) == "ok"
+    let runtime = EngineRuntime.new()
+    let value: i64 = 0
+    for (frame, passed) in [(15u64, 5i64), (15, 1), (1, 1), (2, 1), (100, 98)] {
+        let _ = tick_show(mut show, mut runtime, frame, 0)
+        value += passed * 40
+        assert show.clocks[0].value_ms == value && show.current_frame == frame
+    }
+}
+
+test "owned tick: the authority keeps the runtime it was lent and its copying form does not" {
+    let state = new_authority(ft_show(), freemix.command.StateEpoch.new(1))
+    let runtime = EngineRuntime.new()
+    let _ = runtime_begin(mut runtime, 4, [EngineDomain.Audio], 0)
+    let out = tick_authority(mut state, runtime, 1, 33)
+    assert runtime.frame == 0 && out.runtime.frame == 1 && out.show == authority_show_view(state)
+    let _ = tick_authority_in_place(mut state, mut runtime, 2, 66)
+    assert runtime.frame == 2 && runtime.last_tick_ms == 66 && runtime.snapshot == out.runtime.snapshot
+    assert runtime.snapshot is .Some(_) && authority_show_view(state).current_frame == 2
+}
+
+/// Heap blocks one frame of the authority takes with `edits` undo entries.
+priv fn ft_blocks(edits: u64) -> u64 {
+    let state = new_authority(ft_show(edits), freemix.command.StateEpoch.new(1))
+    let runtime = EngineRuntime.new()
+    let before = std.perf.heap_allocs()
+    let _ = tick_authority_in_place(mut state, mut runtime, 1, 33, false, false)
+    std.perf.heap_allocs() - before
+}
+
+test "owned tick: a full undo list costs a frame nothing" {
+    let show = ft_show(MAX_EDIT_HISTORY)
+    assert show.history.undo.len() == MAX_EDIT_HISTORY
+    assert ft_blocks(MAX_EDIT_HISTORY) == ft_blocks(0)
+}

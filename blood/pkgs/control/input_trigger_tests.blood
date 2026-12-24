@@ -78,15 +78,15 @@ priv fn it_do(mut rig: ItRig, tag: str, payload: freemix.protocol.CommandPayload
 /// The tick as the host composes it.
 priv fn it_tick(mut rig: ItRig, frame: u64) -> freemix.engine.TickResult
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
-    let tick = rig.core.tick(frame, frame * 33)
-    rig.watch.observe_tick(tick.show, tick.events, frame)
+    let tick = rig.core.tick_in_place(frame, frame * 33)
+    rig.watch.observe_tick(rig.core.show(), tick.events, frame)
     rig.triggers.ingest(rig.watch.drain(), frame)
     let watch = std.mem.replace(mut rig.watch, freemix.engine.InputTriggerWatch.off())
     run_input_triggers(mut rig.core, mut rig.triggers, mut tick, { mut core, cmd =>
         it_send(mut core, mut watch, input_trigger_caller(), cmd)
     })
     rig.watch = move watch
-    move tick
+    freemix.engine.FrameTick.with_show(move tick, rig.core.show(), rig.core.runtime.clone())
 }
 
 priv fn it_program(rig: ItRig) -> u64 { if rig.core.show().current_program() is .Some(id) { id.value } else { 0 } }
@@ -426,17 +426,17 @@ test "input trigger: a failed append keeps the action, and refusals end" {
         let _ = it_tick(mut rig, 1)
         assert it_do(mut rig, "cut", .Cut)
         let keys: Vec<str> = []
-        let tick = rig.core.tick(2, 66)
-        let shown = tick.show.clone()
+        let tick = rig.core.tick_in_place(2, 66)
+        let shown = rig.core.show()
         run_input_triggers(mut rig.core, mut rig.triggers, mut tick, { mut core, cmd =>
             keys.push(cmd.id.clone())
             InputTriggerReply { result: .Err(.Internal { detail: "disk" }), signals: [] }
         })
         // Rule 2 did not overtake rule 1, and the picture did not move.
-        assert keys == ["input-trigger-1-2-1-1"] && tick.show == shown && tick.diagnostics.len() == 1
+        assert keys == ["input-trigger-1-2-1-1"] && rig.core.show() == shown && tick.diagnostics.len() == 1
         assert rig.triggers.pending_len() == 2
         for frame in 3..=9u64 {
-            let next = rig.core.tick(frame, frame * 33)
+            let next = rig.core.tick_in_place(frame, frame * 33)
             run_input_triggers(mut rig.core, mut rig.triggers, mut next, { mut core, cmd =>
                 keys.push(cmd.id.clone())
                 InputTriggerReply { result: .Err(.Internal { detail: "disk" }), signals: [] }
@@ -453,7 +453,7 @@ test "input trigger: a failed append keeps the action, and refusals end" {
         let _ = rig.triggers.cancel(.Some(2), 40)
         keys.clear()
         for frame in 41..=50u64 {
-            let next = rig.core.tick(frame, frame * 33)
+            let next = rig.core.tick_in_place(frame, frame * 33)
             run_input_triggers(mut rig.core, mut rig.triggers, mut next, { mut core, cmd =>
                 keys.push(cmd.id.clone())
                 InputTriggerReply { result: .Ok(simple_rejected(cmd.id, "busy", "busy", core.revision(), true, .None)), signals: [] }

@@ -53,11 +53,10 @@ priv fn sr_commit(mut core: ControlCore, held: freemix.engine.ScriptHeld, key: s
 priv fn sr_frame(mut core: ControlCore, held: freemix.engine.ScriptHeld, frame: u64) -> freemix.engine.TickResult
     needs { freemix.persistence.ProjectPersistence } {
     let now = frame * 33
-    let tick = freemix.engine.tick_authority(mut core.engine, core.runtime, frame, now, false, false)
-    core.runtime = tick.runtime.clone()
+    let tick = freemix.engine.tick_authority_in_place(mut core.engine, mut core.runtime, frame, now, false, false)
     core.now_frame = frame
     core.now_ms = now
-    let work = freemix.engine.script_work_order(tick.show, tick.script_work)
+    let work = freemix.engine.script_work_order(core.show(), tick.script_work)
     for i in 0..work.len() {
         let grants = core.script_grants.clone()
         let .Some(step) = begin_script_step(mut core, mut grants, work[i], i) else { continue }
@@ -65,7 +64,7 @@ priv fn sr_frame(mut core: ControlCore, held: freemix.engine.ScriptHeld, frame: 
         finish_script_step(mut core, mut grants, step, result, mut tick)
         core.script_grants = grants
     }
-    tick
+    freemix.engine.FrameTick.with_show(move tick, core.show(), core.runtime.clone())
 }
 
 priv fn sr_start(mut core: ControlCore, held: freemix.engine.ScriptHeld, script: u64, web: bool = false)
