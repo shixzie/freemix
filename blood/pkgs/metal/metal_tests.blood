@@ -173,6 +173,7 @@ test "a missing GPU and a rejected shader are typed failures" {
 }
 
 priv fn device_memory() -> u64 needs { MetalSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
     let .Some(gpu) = MetalSys.default_device() else { return 0 }
     defer MetalSys.release(gpu)
     MetalSys.allocated(gpu)
@@ -223,5 +224,13 @@ test "1080p timing" {
             assert gpu > 0 && gpu <= wall
             std.sys.Stdio.eprintln("${MetalCompositor.device_name()} 1080p x60, two uploads and readback: ${wall / 60_000} us per frame, GPU ${gpu / 60_000} us")
         }
+    }
+}
+
+test "off macOS the Metal layer refuses to open with a typed error" {
+    if !(std.os.target() is .MacOs) {
+        let opened = try { provide { MetalSys, MetalCompositor.Live(MetalConfig {}) } { MetalCompositor.device_name() } }
+        assert opened is .Err(.Unsupported)
+        provide { MetalSys } { assert (try open_engine(.Some(Obj { raw: 1 }), MetalConfig {}, COMPOSE_MSL)) is .Err(.Unsupported) }
     }
 }

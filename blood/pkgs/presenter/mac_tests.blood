@@ -3,6 +3,7 @@ namespace freemix.presenter
 // Draws the layer into memory. No window is on screen and no screen is read.
 priv fn drawn(frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling, w: u64, h: u64) -> Vec<u8>
     needs { PresenterSys } fails { PresenterError } {
+    if !(std.os.target() is .MacOs) { fail PresenterError.Unsupported }
     let pool = PresenterSys.pool()
     defer PresenterSys.drain(pool)
     let layer = new_layer()
@@ -130,6 +131,22 @@ test "the native presenter starts, polls and stops whatever displays are awake" 
                 Presenter.shutdown()
                 assert !Presenter.status().enabled
             } }
+        }
+    }
+}
+
+test "off macOS the native stage refuses every display and closes quietly" {
+    if !(std.os.target() is .MacOs) {
+        provide { PresenterSys, freemix.devices.Displays } {
+            provide { Stage.Mac(true) } {
+                assert error_of(try Stage.begin()) == .Some(.Unsupported)
+                assert (try Stage.displays()) is .Err(.Unsupported)
+                assert error_of(try Stage.paint(0, halves(), .Fit)) == .Some(.Unsupported)
+                assert !Stage.pump()
+                Stage.blank(0)
+                Stage.detach(0)
+                Stage.end()
+            }
         }
     }
 }

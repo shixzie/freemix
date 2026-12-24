@@ -271,16 +271,19 @@ priv fn mail_put(mail: std.ffi.MutPtr<u64>, kind: u64, a: u64, b: u64) -> bool n
 }
 
 priv fn mail_of(this: u64) -> std.ffi.MutPtr<u64> needs { std.Unsafe, WebkitSys } {
+    if !(std.os.target() is .MacOs) { return std.ffi.MutPtr.null() }
     std.ffi.MutPtr.from_raw<u64>(WebkitSys.kit_extra(this).read())
 }
 
 /// Calls a block that takes one integer. Its code address is its third word.
 priv fn block_answer(block: u64, answer: i64) needs { std.Unsafe, WebkitSys } {
+    if !(std.os.target() is .MacOs) { return }
     WebkitSys.kit_answer(std.ffi.Ptr.from_raw<u64>(block).read_at(2), block, answer)
 }
 
 /// Keeps the question and its handler until the verdict.
 priv fn mail_question(this: u64, kind: u64, subject: u64, handler: u64) needs { std.Unsafe, WebkitSys } {
+    if !(std.os.target() is .MacOs) { return }
     let kept = WebkitSys.kit_retain(subject)
     let block = WebkitSys.kit_block_copy(handler)
     if !mail_put(mail_of(this), kind, kept, block) {

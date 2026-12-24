@@ -90,3 +90,16 @@ test "surface midi: a device that was replugged or overran its queue starts over
         assert MidiSystem.lost() == 76 && SurfaceMidi.connection(0).is_none()
     } }
 }
+
+test "surface midi: off macOS the CoreMIDI layer stays closed and touches nothing" {
+    if !(std.os.target() is .MacOs) {
+        provide { CoreMidiSys, std.os.Libc } { provide { MidiSystem.CoreMidi } {
+            assert !MidiSystem.open()
+            MidiSystem.pump()
+            assert MidiSystem.endpoints().is_empty() && MidiSystem.take().is_empty() && MidiSystem.lost() == 0
+            assert !MidiSystem.connect(1, 2) && !MidiSystem.send(1, [0x90u8, 60, 1])
+            MidiSystem.disconnect(1)
+            MidiSystem.close()
+        } }
+    }
+}

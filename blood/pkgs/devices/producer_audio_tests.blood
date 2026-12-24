@@ -50,3 +50,15 @@ test "producer audio: the native layer links without being entered" {
         provide { KitSys, ProducerSys } { assert !producer_native(false) }
     }
 }
+
+test "producer audio: off macOS the native layer opens, refuses with a typed error and closes" {
+    if !(std.os.target() is .MacOs) {
+        provide { std.Unsafe } { provide { KitSys, ProducerSys } { provide { ProducerAudio.Mac } {
+            assert ProducerAudio.access() == .Unsupported
+            assert (try ProducerAudio.ask_access()) is .Err(.Unsupported)
+            assert (try ProducerAudio.devices()).is_err()
+            assert (try ProducerAudio.open(.Monitor, "coreaudio:x")) is .Err(.Unsupported)
+            ProducerAudio.close(.Microphone)
+        } } }
+    }
+}

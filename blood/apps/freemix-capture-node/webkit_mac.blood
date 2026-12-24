@@ -68,7 +68,11 @@ pub layer WebkitRig: freemix.browser.WebkitEngine, freemix.browser.WebkitNet, fr
     fn show(html: str) -> u64 { kit.with { mut k => kit_show(mut k, html) } }
     fn configure(setup: freemix.browser.WebkitSetup) { kit.with { mut k => kit_configure(mut k, setup) } }
     fn load(url: str) -> u64 { kit.with { mut k => kit_load(mut k, url) } }
-    fn stop() { kit.with { mut k => if k.parts is .Some(p) { WebkitSys.stop_loading(p.view) } } }
+    fn stop() {
+        kit.with { mut k =>
+            if std.os.target() is .MacOs { if k.parts is .Some(p) { WebkitSys.stop_loading(p.view) } }
+        }
+    }
     fn snapshot(width: u64, height: u64) -> bool { kit.with { mut k => kit_snapshot(mut k, width, height) } }
     fn input(event: freemix.browser.WebkitInput) { kit.with { mut k => kit_input(mut k, event) } }
 
@@ -97,11 +101,11 @@ pub layer WebkitRig: freemix.browser.WebkitEngine, freemix.browser.WebkitNet, fr
     }
     fn finish(socket: u64) {
         let fd = net.with { mut n => n.sockets.lookup(socket) ?? -1 }
-        let _ = try WebkitSys.net_shutdown(fd, 1)
+        if std.os.target() is .MacOs { let _ = try WebkitSys.net_shutdown(fd, 1) }
     }
     fn close(socket: u64) {
         let fd = net.with { mut n => n.sockets.remove(socket) ?? -1 }
-        if fd >= 0 { let _ = WebkitSys.net_close(fd) }
+        if std.os.target() is .MacOs && fd >= 0 { let _ = WebkitSys.net_close(fd) }
     }
 
     fn receive(mut into: [u8]) -> freemix.process.Transfer { fd_read(0, mut into) }
@@ -113,6 +117,7 @@ pub layer WebkitRig: freemix.browser.WebkitEngine, freemix.browser.WebkitNet, fr
 priv fn net_start() -> std.sync.Mutex<KitNet> needs { WebkitSys, std.os.Libc } { std.sync.Mutex.new(net_open()) }
 
 priv fn kit_start() -> std.sync.Mutex<KitState> needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return std.sync.Mutex.new(KitState { mail: std.ffi.MutPtr.null() }) }
     std.sync.Mutex.new(KitState { mail: WebkitSys.kit_memory(MAIL_WORDS, 8) })
 }
 
@@ -126,12 +131,14 @@ priv fn ks(text: str) -> KitObj needs { WebkitSys } {
 }
 
 priv fn ks_bytes(bytes: [u8]) -> KitObj needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return KitObj { raw: 0 } }
     let cls = kit_need(c"NSString")
     WebkitSys.autorelease(WebkitSys.string(WebkitSys.alloc(cls), bytes, bytes.len(), KIT_UTF8))
 }
 
 /// A class every supported macOS has. A missing one ends the process.
 priv fn kit_need(name: std.ffi.CStr) -> KitObj needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return KitObj { raw: 0 } }
     let found = WebkitSys.kit_class(name)
     kit_require(found.is_some())
     found ?? KitObj { raw: 0 }
@@ -140,6 +147,7 @@ priv fn kit_need(name: std.ffi.CStr) -> KitObj needs { WebkitSys } {
 priv fn kit_require(ok: bool) requires ok {}
 
 priv fn kit_text(s: KitObj, most: u64) -> Option<str> needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return .None }
     let n = WebkitSys.string_length(s, KIT_UTF8)
     if n == 0 || n > most { return .None }
     let buffer: Vec<u8> = Vec.zeroed_u8(n + 1)
@@ -149,6 +157,7 @@ priv fn kit_text(s: KitObj, most: u64) -> Option<str> needs { WebkitSys } {
 }
 
 priv fn kit_can(obj: KitObj, name: std.ffi.CStr) -> bool needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return false }
     WebkitSys.responds(obj, WebkitSys.kit_selector(name))
 }
 
@@ -156,6 +165,7 @@ priv fn kit_size(w: u64, h: u64) -> KitArea { KitArea { x: 0.0, y: 0.0, w: w.to_
 
 /// The delegate: a class of our own, whose instance holds the mail address.
 priv fn kit_delegate(mail: std.ffi.MutPtr<u64>) -> Option<KitObj> needs { std.Unsafe, WebkitSys } {
+    if !(std.os.target() is .MacOs) { return .None }
     let .Some(cls) = WebkitSys.kit_new_class(kit_need(c"NSObject"), c"FreeMixBrowserDelegate", 0) else { return .None }
     let ok: u8 = 1
     ok = ok & WebkitSys.kit_add_method(cls, WebkitSys.kit_selector(c"webView:decidePolicyForNavigationAction:decisionHandler:"), WebkitSys.kit_on_action().raw(), c"v@:@@@?")
@@ -176,6 +186,7 @@ priv fn kit_delegate(mail: std.ffi.MutPtr<u64>) -> Option<KitObj> needs { std.Un
 }
 
 priv fn kit_window(area: KitArea) -> Option<KitObj> needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return .None }
     let .Some(cls) = WebkitSys.kit_new_class(kit_need(c"NSWindow"), c"FreeMixBrowserWindow", 0) else { return .None }
     let yes = WebkitSys.kit_on_yes().raw()
     let ok: u8 = 1
@@ -198,6 +209,7 @@ priv fn kit_window(area: KitArea) -> Option<KitObj> needs { WebkitSys } {
 /// The only way out: a SOCKS proxy on this machine, without a fallback. The
 /// functions exist from macOS 14, so they are looked up and not linked.
 priv fn kit_proxy(store: KitObj, port: u16, secret: str) -> bool needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return false }
     if !kit_can(store, c"setProxyConfigurations:") { return false }
     let any = 0xFFFF_FFFF_FFFF_FFFEu64
     let endpoint_code = WebkitSys.kit_symbol(any, c"nw_endpoint_create_host")
@@ -236,6 +248,7 @@ priv fn kit_proxy(store: KitObj, port: u16, secret: str) -> bool needs { WebkitS
 /// A completion block in C memory that is never freed. Its four standard words
 /// are followed by where and what to report.
 priv fn kit_done_block(mail: std.ffi.MutPtr<u64>, kind: u64) -> u64 needs { std.Unsafe, WebkitSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
     let words = WebkitSys.kit_memory(8, 8)
     if words.is_null() { return 0 }
     // The descriptor: a zero word, then the block's size.
@@ -252,11 +265,13 @@ priv fn kit_done_block(mail: std.ffi.MutPtr<u64>, kind: u64) -> u64 needs { std.
 
 /// Runs in every frame, before any script of the page.
 priv fn kit_guard(content: KitObj) needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return }
     let made = WebkitSys.script(WebkitSys.alloc(kit_need(c"WKUserScript")), ks(freemix.browser.WEBKIT_GUARD_SCRIPT), 0, false)
     WebkitSys.add_script(content, WebkitSys.autorelease(made))
 }
 
 priv fn kit_begin(mut k: KitState, port: u16, secret: str) -> bool needs { std.Unsafe, WebkitSys } {
+    if !(std.os.target() is .MacOs) { return false }
     if WebkitSys.kit_main_thread() == 0 || port == 0 || k.mail.is_null() { return false }
     // RTLD_NOW. WebKit brings AppKit and Network with it.
     if WebkitSys.kit_open(c"/System/Library/Frameworks/WebKit.framework/WebKit", 2) == 0 { return false }
@@ -316,6 +331,7 @@ priv fn kit_begin(mut k: KitState, port: u16, secret: str) -> bool needs { std.U
 }
 
 priv fn kit_turn(k: KitState, wait_ms: u64) needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return }
     let .Some(p) = k.parts else { return }
     let pool = WebkitSys.kit_pool()
     defer WebkitSys.kit_drain(pool)
@@ -335,6 +351,7 @@ priv fn kit_ticket(mut k: KitState, block: u64, document: bool) -> u64 {
 }
 
 priv fn kit_decide(mut k: KitState, ticket: u64, allow: bool) needs { std.Unsafe, WebkitSys } {
+    if !(std.os.target() is .MacOs) { return }
     for i in 0..k.tickets.len() {
         let t = k.tickets[i]
         if t.id != ticket { continue }
@@ -347,6 +364,7 @@ priv fn kit_decide(mut k: KitState, ticket: u64, allow: bool) needs { std.Unsafe
 }
 
 priv fn kit_drop_folder(mut k: KitState) needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return }
     if k.rules_folder.take() is .Some(folder) {
         let _ = WebkitSys.remove(WebkitSys.files(kit_need(c"NSFileManager")), folder, 0)
         WebkitSys.kit_release(folder.raw)
@@ -356,6 +374,7 @@ priv fn kit_drop_folder(mut k: KitState) needs { WebkitSys } {
 /// Answers every open question with no, and removes the rules folder.
 priv fn kit_end(move state: std.sync.Mutex<KitState>) needs { std.Unsafe, WebkitSys } {
     let k = std.sync.Mutex.into_inner(move state)
+    if !(std.os.target() is .MacOs) { return }
     let pool = WebkitSys.kit_pool()
     defer WebkitSys.kit_drain(pool)
     while !k.tickets.is_empty() {
@@ -366,6 +385,7 @@ priv fn kit_end(move state: std.sync.Mutex<KitState>) needs { std.Unsafe, Webkit
 }
 
 priv fn kit_action(mut k: KitState, action: KitObj, block: u64) -> freemix.browser.WebkitEvent needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return .Unfit }
     let url = ""
     if WebkitSys.request_url(WebkitSys.action_request(action)) is .Some(address) {
         if WebkitSys.url_text(address) is .Some(text) { url = kit_text(text, 65_536) ?? "" }
@@ -377,6 +397,7 @@ priv fn kit_action(mut k: KitState, action: KitObj, block: u64) -> freemix.brows
 }
 
 priv fn kit_response(mut k: KitState, navigation: KitObj, block: u64) -> freemix.browser.WebkitEvent needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return .Unfit }
     let response = WebkitSys.response(navigation)
     let status: i64 = if kit_can(response, c"statusCode") { WebkitSys.status(response) } else { 0 }
     freemix.browser.WebkitEvent.Response {
@@ -385,9 +406,13 @@ priv fn kit_response(mut k: KitState, navigation: KitObj, block: u64) -> freemix
     }
 }
 
-priv fn kit_let_go(obj: u64) needs { WebkitSys } { if obj != 0 { WebkitSys.kit_release(obj) } }
+priv fn kit_let_go(obj: u64) needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return }
+    if obj != 0 { WebkitSys.kit_release(obj) }
+}
 
 priv fn kit_event(mut k: KitState) -> Option<freemix.browser.WebkitEvent> needs { std.Unsafe, WebkitSys } {
+    if !(std.os.target() is .MacOs) { return .None }
     if k.unfit { return .Some(freemix.browser.WebkitEvent.Unfit) }
     let read = k.mail.read_at(1)
     if k.mail.read_at(2) != 0 { return .Some(freemix.browser.WebkitEvent.Unfit) }
@@ -423,6 +448,7 @@ priv fn kit_event(mut k: KitState) -> Option<freemix.browser.WebkitEvent> needs 
 
 /// Keeps the new page's address in use, and the old one's no longer.
 priv fn kit_keep(mut k: KitState, page: Option<KitObj>) -> u64 needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
     let .Some(made) = page else { return 0 }
     let kept = WebkitSys.kit_retain(made.raw)
     if k.page != 0 { WebkitSys.kit_release(k.page) }
@@ -431,6 +457,7 @@ priv fn kit_keep(mut k: KitState, page: Option<KitObj>) -> u64 needs { WebkitSys
 }
 
 priv fn kit_show(mut k: KitState, html: str) -> u64 needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
     let .Some(p) = k.parts else { return 0 }
     let pool = WebkitSys.kit_pool()
     defer WebkitSys.kit_drain(pool)
@@ -438,6 +465,7 @@ priv fn kit_show(mut k: KitState, html: str) -> u64 needs { WebkitSys } {
 }
 
 priv fn kit_load(mut k: KitState, url: str) -> u64 needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
     let .Some(p) = k.parts else { return 0 }
     let pool = WebkitSys.kit_pool()
     defer WebkitSys.kit_drain(pool)
@@ -446,6 +474,7 @@ priv fn kit_load(mut k: KitState, url: str) -> u64 needs { WebkitSys } {
 }
 
 priv fn kit_configure(mut k: KitState, setup: freemix.browser.WebkitSetup) needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return }
     let .Some(p) = k.parts else { return }
     let pool = WebkitSys.kit_pool()
     defer WebkitSys.kit_drain(pool)
@@ -469,6 +498,7 @@ priv fn kit_configure(mut k: KitState, setup: freemix.browser.WebkitSetup) needs
 }
 
 priv fn kit_snapshot(mut k: KitState, width: u64, height: u64) -> bool needs { std.Unsafe, WebkitSys } {
+    if !(std.os.target() is .MacOs) { return false }
     let .Some(p) = k.parts else { return false }
     let pool = WebkitSys.kit_pool()
     defer WebkitSys.kit_drain(pool)
@@ -493,6 +523,7 @@ priv fn kit_snapshot(mut k: KitState, width: u64, height: u64) -> bool needs { s
 
 /// Draws the picture at the page's own size, whatever the display's scale.
 priv fn kit_pixels(k: KitState, image: KitObj) -> Option<Vec<u8>> needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return .None }
     let .Some(canvas) = k.canvas else { return .None }
     let .Some(picture) = WebkitSys.cg_image(image, 0, .None, .None) else { return .None }
     let area = kit_size(k.canvas_width, k.canvas_height)
@@ -513,23 +544,27 @@ priv fn kit_spot(k: KitState, x: i64, y: i64) -> KitSpot { KitSpot { x: x.to_f64
 /// The same place for an event without a window, whose location AppKit takes
 /// to be on the screen and turns upside down again.
 priv fn kit_screen_spot(k: KitState, x: i64, y: i64) -> KitSpot needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return KitSpot { x: 0.0, y: 0.0 } }
     let screen = WebkitSys.cg_bounds(WebkitSys.cg_main_display())
     KitSpot { x: x.to_f64(), y: screen.h - k.height + y.to_f64() }
 }
 
 priv fn kit_mouse(k: KitState, p: KitView, kind: u64, at: KitSpot, clicks: i64) -> Option<KitObj> needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return .None }
     let time = WebkitSys.uptime(WebkitSys.process(kit_need(c"NSProcessInfo")))
     WebkitSys.mouse(kit_need(c"NSEvent"), kind, at, 0, time, WebkitSys.window_number(p.win), .None, 0, clicks,
         if clicks > 0 { 1.0 } else { 0.0 })
 }
 
 priv fn kit_middle(k: KitState, x: i64, y: i64, kind: u32) -> Option<KitObj> needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return .None }
     let .Some(raw) = WebkitSys.cg_mouse(0, kind, kit_screen_spot(k, x, y), 2) else { return .None }
     defer WebkitSys.cf_release(raw)
     WebkitSys.event_of(kit_need(c"NSEvent"), raw)
 }
 
 priv fn kit_button(mut k: KitState, p: KitView, x: i64, y: i64, button: u32, down: bool, clicks: i64) needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return }
     k.pressed = if down { .Some(button) } else { .None }
     if button == 1 {
         let .Some(event) = kit_middle(k, x, y, if down { 25 } else { 26 }) else { return }
@@ -547,6 +582,7 @@ priv fn kit_button(mut k: KitState, p: KitView, x: i64, y: i64, button: u32, dow
 }
 
 priv fn kit_key(k: KitState, p: KitView, key: freemix.browser.WebkitKey, down: bool, flags: u64) needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return }
     let kind: u64 = if key.flag != 0 { 12 } else if down { 10 } else { 11 }
     let char = if flags & 0x2_0000 != 0 { key.shifted } else { key.plain }
     let text = if key.flag != 0 { ks("") } else { ks_bytes(freemix.browser.webkit_key_text(char)) }
@@ -562,6 +598,7 @@ priv fn kit_key(k: KitState, p: KitView, key: freemix.browser.WebkitKey, down: b
 
 /// Events go straight to the view. None is posted to the system.
 priv fn kit_input(mut k: KitState, event: freemix.browser.WebkitInput) needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return }
     let .Some(p) = k.parts else { return }
     let pool = WebkitSys.kit_pool()
     defer WebkitSys.kit_drain(pool)
@@ -605,6 +642,7 @@ priv fn fd_ready(fd: i32, events: i16, wait_ms: i32) -> bool needs { std.os.Libc
 priv fn fd_again(e: std.os.Errno) -> bool { e.code == std.os.EAGAIN || e.code == std.os.EINTR }
 
 priv fn fd_read(fd: i32, mut into: [u8]) -> freemix.process.Transfer needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return .Closed }
     match (try WebkitSys.net_read(fd, mut into)) {
         .Ok(n) => if n > 0 { .Moved { bytes: n.to_u64() } } else { .Closed },
         .Err(e) => if fd_again(e) { .Blocked } else { .Closed },
@@ -612,6 +650,7 @@ priv fn fd_read(fd: i32, mut into: [u8]) -> freemix.process.Transfer needs { Web
 }
 
 priv fn fd_write(fd: i32, bytes: [u8]) -> freemix.process.Transfer needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return .Closed }
     match (try WebkitSys.net_write(fd, bytes)) {
         .Ok(n) => .Moved { bytes: n.to_u64() },
         .Err(e) => if fd_again(e) { .Blocked } else { .Closed },
@@ -620,6 +659,7 @@ priv fn fd_write(fd: i32, bytes: [u8]) -> freemix.process.Transfer needs { Webki
 
 /// Never waits, and never raises a signal when the other end has gone.
 priv fn net_prepare(fd: i32) -> bool needs { WebkitSys, std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return false }
     let one = [1i32]
     let ok = try {
         std.os.fcntl_nonblocking(fd, true)?
@@ -634,6 +674,7 @@ priv fn net_prepare(fd: i32) -> bool needs { WebkitSys, std.os.Libc } {
 /// Listens on this machine only, on a port the system picks. Port zero in the
 /// result means that it failed, and then the engine never starts.
 priv fn net_open() -> KitNet needs { WebkitSys, std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return KitNet {} }
     let n = KitNet {}
     let fd = std.os.socket_of(std.os.SOCK_STREAM) catch { std.os.Errno { .. } => return n }
     let port = try {
@@ -664,6 +705,7 @@ priv fn net_keep(mut n: KitNet, fd: i32) -> u64 {
 }
 
 priv fn net_accept(mut n: KitNet) -> Option<u64> needs { WebkitSys, std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return .None }
     if n.listener < 0 { return .None }
     let fd = WebkitSys.net_accept(n.listener, 0, 0) catch { std.os.Errno { .. } => return .None }
     if !net_prepare(fd) { return .None }
@@ -671,6 +713,7 @@ priv fn net_accept(mut n: KitNet) -> Option<u64> needs { WebkitSys, std.os.Libc 
 }
 
 priv fn net_dial(mut n: KitNet, address: std.sys.IpAddr, port: u16) -> Option<u64> needs { WebkitSys, std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return .None }
     let opened = if address.family() is .V4 { try std.os.socket_of(std.os.SOCK_STREAM) } else { try std.os.socket_of_v6(std.os.SOCK_STREAM) }
     let .Ok(fd) = opened else { return .None }
     if !net_prepare(fd) { return .None }
@@ -687,6 +730,7 @@ priv fn net_dial(mut n: KitNet, address: std.sys.IpAddr, port: u16) -> Option<u6
 }
 
 priv fn net_dialed(fd: i32) -> freemix.browser.WebkitDial needs { WebkitSys, std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return .Failed }
     if fd < 0 { return .Failed }
     if !fd_ready(fd, std.os.POLLOUT, 0) { return .Pending }
     let value = [1i32]
@@ -702,6 +746,7 @@ priv fn net_dialed(fd: i32) -> freemix.browser.WebkitDial needs { WebkitSys, std
 
 /// The system's own resolver, which answers through a socket and never waits.
 priv fn net_resolve(mut n: KitNet, host: str, now: u64) -> Option<u64> needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return .None }
     let memory = WebkitSys.kit_memory(ADDRESS_WORDS, 8)
     if memory.is_null() { return .None }
     let out: [u64; 1] = [0u64; 1]
@@ -735,6 +780,7 @@ priv fn net_addresses(memory: std.ffi.MutPtr<u64>) -> Vec<std.sys.IpAddr> needs 
 }
 
 priv fn net_resolved(mut n: KitNet, id: u64, now: u64) -> freemix.browser.WebkitLookup needs { std.Unsafe, WebkitSys, std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return .Failed }
     let .Some(l) = n.lookups.lookup(id) else { return .Failed }
     if fd_ready(WebkitSys.dns_socket(l.service), std.os.POLLIN, 0) && WebkitSys.dns_process(l.service) != 0 { return .Failed }
     let count = l.memory.read()
@@ -751,6 +797,7 @@ priv fn net_resolved(mut n: KitNet, id: u64, now: u64) -> freemix.browser.Webkit
 }
 
 priv fn net_forget(mut n: KitNet, id: u64) needs { WebkitSys } {
+    if !(std.os.target() is .MacOs) { return }
     if n.lookups.remove(id) is .Some(l) {
         // No callback can come after this, so the memory may go.
         WebkitSys.dns_end(l.service)

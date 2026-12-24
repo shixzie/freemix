@@ -99,3 +99,15 @@ test "screenkit: the native layer links without being entered" {
         provide { KitSys, Displays } { assert !kit_native(false) }
     }
 }
+
+test "screenkit: off macOS the native layer opens, refuses with a typed error and closes" {
+    if !(std.os.target() is .MacOs) {
+        provide { std.Unsafe } { provide { KitSys, Displays } { provide { ScreenKit.Mac } {
+            assert (try ScreenKit.ready()) == .Err(DeviceError.Unsupported)
+            assert (try ScreenKit.refresh()) == .Err(DeviceError.Unsupported)
+            assert (try ScreenKit.inventory()).is_err()
+            ScreenKit.stop(1)
+            assert (try displays()).is_err()
+        } } }
+    }
+}

@@ -350,3 +350,15 @@ test "Bonjour answers read-only queries and refuses an impossible service type" 
         }
     }
 }
+
+test "off macOS the Bonjour responder refuses with a typed error" {
+    if !(std.os.target() is .MacOs) {
+        provide { BonjourSys, std.os.Libc } { provide { Responder.Bonjour } {
+            assert (try Responder.local_host()) is .Err(.Unavailable { .. })
+            let record = ServiceRecord { instance: "FreeMix test", kind: "_http._tcp", port: 9, txt: ["path=/"] }
+            assert (try Responder.register(record)) is .Err(.Unavailable { .. })
+            assert (try Responder.poll_once(1)) is .Err(.Unavailable { .. })
+            assert (try bonjour_version()) is .Err(.Unavailable { .. })
+        } }
+    }
+}

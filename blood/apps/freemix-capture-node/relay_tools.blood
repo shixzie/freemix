@@ -37,7 +37,7 @@ pub service ScreenAccess {
 }
 
 pub layer ScreenAccess.Mac: ScreenAccess needs { ScreenSys } {
-    fn allowed() -> bool { if std.os.macos() { ScreenSys.preflight() != 0 } else { false } }
+    fn allowed() -> bool { if std.os.target() is .MacOs { ScreenSys.preflight() != 0 } else { false } }
 }
 
 @derive(Eq)
