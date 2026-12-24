@@ -1,0 +1,104 @@
+namespace freemix_verify
+
+// Reads the header of a compiled macOS executable, so that a bundle never
+// carries one that cannot start on another Mac. Everything here is untrusted
+// input: each offset is checked before it is used.
+
+priv const MACHO_HEADER: u64 = 32
+/// Real executables need a few KiB.
+priv const MACHO_COMMANDS_MOST: u64 = 1024 * 1024
+
+@derive(Copy, Eq, Show)
+priv enum MachoCpu { Arm64, X86_64 }
+
+@derive(Copy, Eq, Show)
+priv struct MachoInfo {
+    cpu: MachoCpu
+    /// The oldest macOS it runs on, as 0xXXXXYYZZ.
+    oldest: u64
+}
+
+priv fn macho_u32(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+}
+
+/// Bytes to read before `macho_info`: the header and its load commands.
+priv fn macho_size(header: [u8]) -> u64 fails { Invalid } {
+    if header.len() < MACHO_HEADER || macho_u32(header, 0) != 0xFEED_FACF {
+        fail Invalid { detail: "is not a macOS executable for one architecture" }
+    }
+    let commands = macho_u32(header, 20)
+    if commands > MACHO_COMMANDS_MOST { fail Invalid { detail: "has a damaged header" } }
+    MACHO_HEADER + commands
+}
+
+/// `head` has exactly `macho_size` bytes.
+priv fn macho_info(head: [u8]) -> MachoInfo fails { Invalid } {
+    let damaged = Invalid { detail: "has a damaged header" }
+    let end = macho_size(head)?
+    if head.len() != end { fail damaged }
+    let cpu: MachoCpu = match macho_u32(head, 4) {
+        0x0100_000C => .Arm64,
+        0x0100_0007 => .X86_64,
+        _ => fail Invalid { detail: "is for an unknown processor" },
+    }
+    if macho_u32(head, 12) != 2 { fail Invalid { detail: "is a library or object file, not a program" } }
+    let oldest = 0u64
+    let at = MACHO_HEADER
+    for _ in 0..macho_u32(head, 16) {
+        if end - at < 8 { fail damaged }
+        let kind = macho_u32(head, at)
+        let size = macho_u32(head, at + 4)
+        if size < 8 || size % 8 != 0 || size > end - at { fail damaged }
+        match kind {
+            // LC_BUILD_VERSION: platform 1 is macOS.
+            0x32 => {
+                if size < 24 { fail damaged }
+                if macho_u32(head, at + 8) != 1 { fail Invalid { detail: "is not built for macOS" } }
+                oldest = macho_u32(head, at + 12)
+            },
+            // LC_VERSION_MIN_MACOSX.
+            0x24 => {
+                if size < 16 { fail damaged }
+                oldest = macho_u32(head, at + 8)
+            },
+            // Every command that loads a library: plain, weak, re-exported,
+            // lazy and upward.
+            0x0C | 0x8000_0018 | 0x8000_001F | 0x20 | 0x8000_0023 => macho_library(head, at, size)?,
+            _ => {},
+        }
+        at += size
+    }
+    if at != end { fail damaged }
+    if oldest >> 16 == 0 { fail Invalid { detail: "does not name its oldest macOS version" } }
+    MachoInfo { cpu, oldest }
+}
+
+/// Only libraries that every Mac has. The bundle carries no others.
+priv fn macho_library(head: [u8], at: u64, size: u64) fails { Invalid } {
+    let damaged = Invalid { detail: "has a damaged header" }
+    if size < 24 { fail damaged }
+    let from = macho_u32(head, at + 8)
+    if from < 24 || from >= size { fail damaged }
+    let path: Vec<u8> = []
+    let closed = false
+    for i in from..size {
+        let b = head[at + i]
+        if b == 0 {
+            closed = true
+            break
+        }
+        if b < 32 || b > 126 { fail damaged }
+        path.push(b)
+    }
+    if !closed { fail damaged }
+    let name = std.text.from_utf8_lossy(path.view_of())
+    if (!name.starts_with("/usr/lib/") && !name.starts_with("/System/Library/")) || name.contains("..") {
+        fail Invalid { detail: "needs ${name}, which is not part of macOS" }
+    }
+}
+
+priv fn macho_version(v: u64) -> str {
+    let (major, minor, patch) = (v >> 16, (v >> 8) & 255, v & 255)
+    if patch == 0 { "${major}.${minor}" } else { "${major}.${minor}.${patch}" }
+}

@@ -48,3 +48,56 @@ Dependency checks follow `pkgs/*` and `apps/*`. New libraries need a tier in
 `Dep` conventions; Blood remains responsible for syntax, external package
 resolution and capability grants. Test dependencies must resolve but may
 point back to higher layers. Production dependencies must be acyclic.
+
+## macOS Studio release
+
+`studio-bundle` turns two compiled executables into a release folder. It
+starts no other program, changes no existing file and does not sign.
+
+1. In `blood/`, build both executables into one folder under these names:
+
+   ```sh
+   mkdir -p dist
+   blood build --db "$TMPDIR/studio-db" freemix_studio_main.main -o dist/freemix-studio
+   blood build --db "$TMPDIR/studio-db" freemixd_main.main -o dist/freemixd
+   ```
+
+2. Assemble. Add `--dry-run` to only check:
+
+   ```sh
+   "$TMPDIR/freemix-verify" studio-bundle --from dist --identifier org.example.studio \
+     --version 1.4.0 --build 42 --output dist/studio-1.4.0
+   ```
+
+   Use your own identifier and never change it: macOS ties the microphone
+   permission to it. Raise `--build` for every release.
+
+3. Set `IDENTITY` to your Developer ID Application certificate and run the
+   three `codesign` commands it prints. `Studio.entitlements` allows Studio the
+   microphone; do not ship that file.
+
+4. Notarize with your saved `notarytool` profile, then staple:
+
+   ```sh
+   cd dist/studio-1.4.0
+   ditto -c -k --keepParent "FreeMix Studio.app" upload.zip
+   xcrun notarytool submit upload.zip --keychain-profile PROFILE --wait
+   xcrun stapler staple "FreeMix Studio.app"
+   ```
+
+5. Start it with a show. Use absolute paths:
+
+   ```sh
+   open -n "FreeMix Studio.app" --args --project "/path/to/show.freemix" --guests
+   ```
+
+   Started without options, as by a double click, Studio has no window to
+   show and ends. Running the executable inside the bundle from a terminal
+   asks for the terminal's microphone permission, not Studio's.
+
+Both programs must be for the same processor, use only libraries that come
+with macOS, and not be writable by others. The folder for the release must
+exist and be writable only by you. After a crash, remove the `.partial`
+folder that the next run names. FFmpeg is not included. Applications started
+with `open` do not get your shell's `PATH`; if native media needs a FFmpeg
+that is installed elsewhere, add `--env PATH="$PATH"` before `--args`.

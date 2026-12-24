@@ -36,9 +36,10 @@ priv fn check(root: str, mode: str) -> str needs { std.sys.Fs } fails { Invalid 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     let mode = args.get_cloned(0) ?? "check"
+    if mode == "studio-bundle" { return studio_bundle(args[1..]) }
     if (mode == "run" && (args.len() < 4 || args.len() > 19)) ||
         (mode != "run" && (args.len() > 2 || (mode != "check" && mode != "matrix" && mode != "deps"))) {
-        std.sys.Stdio.eprintln("usage: freemix-verify [check|matrix|deps] [repository-root]\n       freemix-verify run repository-root absolute-db-path FEATURE-ID... (1 to 16)")
+        std.sys.Stdio.eprintln("usage: freemix-verify [check|matrix|deps] [repository-root]\n       freemix-verify run repository-root absolute-db-path FEATURE-ID... (1 to 16)\n       freemix-verify studio-bundle (without options, shows its usage)")
         return 2
     }
     let root = args.get_cloned(1) ?? "."

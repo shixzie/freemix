@@ -1,0 +1,322 @@
+namespace freemix_verify
+
+// `studio-bundle`: puts two compiled executables into a macOS application.
+// It starts no program and signs nothing. The release folder is built under
+// another name and appears at its own name complete, or not at all.
+
+priv const BUNDLE_APP: str = "FreeMix Studio.app"
+priv const BUNDLE_STUDIO: str = "freemix-studio"
+/// Studio looks for the daemon beside its own executable.
+priv const BUNDLE_DAEMON: str = "freemixd"
+priv const BUNDLE_RIGHTS: str = "Studio.entitlements"
+priv const BUNDLE_PROGRAM_MOST: u64 = 1024 * 1024 * 1024
+priv const BUNDLE_CHUNK: u64 = 1024 * 1024
+priv const BUNDLE_USAGE: str = "usage: freemix-verify studio-bundle --from DIR --identifier ID --version X.Y.Z --build N --output NEW-DIR [--dry-run]"
+
+@derive(Eq, Show)
+priv struct BundleOptions {
+    from: str = ""
+    identifier: str = ""
+    version: str = ""
+    build: str = ""
+    output: str = ""
+    dry: bool = false
+}
+
+@derive(Eq, Show)
+priv struct BundleProgram {
+    path: str
+    stat: std.sys.Stat
+    info: MachoInfo
+}
+
+/// All that was checked before anything is written.
+@derive(Eq, Show)
+priv struct BundlePlan {
+    options: BundleOptions
+    studio: BundleProgram
+    daemon: BundleProgram
+    /// Resolved, so a link that changes later does not move the output.
+    parent: str
+    output: str
+    stage: str
+}
+
+priv fn bundle_bad(detail: str) -> Invalid { Invalid { detail: detail.clone() } }
+
+// ---- Command line --------------------------------------------------------
+
+priv fn bundle_digits(text: str, most: u64) -> bool {
+    if text.is_empty() || text.len() > most || (text.len() > 1 && text.starts_with("0")) { return false }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    true
+}
+
+/// A reverse-DNS name. macOS binds the microphone permission to it.
+priv fn bundle_identifier(text: str) -> bool {
+    let parts = text.split(".")
+    if text.len() > 155 || parts.len() < 2 { return false }
+    for part in parts {
+        if part.is_empty() || part.starts_with("-") || part.ends_with("-") { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-') { return false }
+        }
+    }
+    true
+}
+
+priv fn bundle_path(text: str) -> bool {
+    if text.is_empty() || text.len() > 1024 || text.starts_with("-") { return false }
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return false } }
+    true
+}
+
+priv fn bundle_options(args: [str]) -> BundleOptions fails { Invalid } {
+    let o = BundleOptions {}
+    let seen: Vec<str> = []
+    let at = 0u64
+    while at < args.len() {
+        let name = args[at].clone()
+        if seen.contains(name) { fail bundle_bad("${name} was given twice") }
+        seen.push(name.clone())
+        at += 1
+        if name == "--dry-run" {
+            o.dry = true
+            continue
+        }
+        if !["--from", "--identifier", "--version", "--build", "--output"].any({ known => known == name }) {
+            fail bundle_bad("unknown option ${name}")
+        }
+        if at >= args.len() { fail bundle_bad("${name} needs a value") }
+        let value = args[at].clone()
+        at += 1
+        match name {
+            "--from" => o.from = value,
+            "--identifier" => o.identifier = value,
+            "--version" => o.version = value,
+            "--build" => o.build = value,
+            _ => o.output = value,
+        }
+    }
+    if !bundle_path(o.from) { fail bundle_bad("--from needs the folder that has ${BUNDLE_STUDIO} and ${BUNDLE_DAEMON}") }
+    if !bundle_identifier(o.identifier) { fail bundle_bad("--identifier needs a name such as org.example.studio") }
+    let parts = o.version.split(".")
+    if parts.len() != 3 || !(parts.all { part => bundle_digits(part, 4) }) { fail bundle_bad("--version needs three numbers such as 1.4.0") }
+    if !bundle_digits(o.build, 9) || o.build == "0" { fail bundle_bad("--build needs a number above 0; raise it for every release") }
+    let (_, leaf) = bundle_split(o.output)
+    if !bundle_path(o.output) || leaf.is_empty() || leaf.starts_with(".") || leaf.len() > 200 || leaf.ends_with(".app") {
+        fail bundle_bad("--output needs the name of a new release folder, not of the .app in it")
+    }
+    o
+}
+
+priv fn bundle_split(path: str) -> (str, str) {
+    let .Ok(slash) = (try std.text.rfind(path, "/")) else { return (".", path.clone()) }
+    (if slash == 0 { "/" } else { path[0..slash].clone() }, path[slash + 1..].clone())
+}
+
+// ---- Checks --------------------------------------------------------------
+
+/// Only a clear "not found" counts as free.
+priv fn bundle_free(path: str) needs { std.sys.Fs } fails { Invalid } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(_) => fail bundle_bad("${path} already exists; nothing was changed"),
+        .Err(e) => if e.kind != .NotFound { fail bundle_bad("cannot look at ${path}") },
+    }
+}
+
+/// Opens exactly the file that `stat` describes.
+priv fn bundle_open(path: str, stat: std.sys.Stat) -> std.os.Fd needs { std.sys.Fs } fails { Invalid } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail bundle_bad("cannot open ${path}") }
+    if (try std.sys.Fs.stat_fd(fd)) != .Ok(stat) {
+        std.sys.Fs.close_quiet(move fd)
+        fail bundle_bad("${path} changed while it was opened")
+    }
+    move fd
+}
+
+priv fn bundle_read(path: str, fd: std.os.Fd, at: u64, count: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Invalid } {
+    into.clear()
+    let got = std.sys.Fs.read_at(fd, at, count, mut into) catch { _ => fail bundle_bad("cannot read ${path}") }
+    if got != count || into.len() != count { fail bundle_bad("${path} changed while it was read") }
+}
+
+priv fn bundle_program(dir: str, name: str) -> BundleProgram needs { std.sys.Fs } fails { Invalid } {
+    let path = "${dir}/${name}"
+    let stat = std.sys.Fs.lstat(path) catch { _ => fail bundle_bad("${path} is missing") }
+    if stat.kind != .File || stat.file_id().is_none() { fail bundle_bad("${path} must be a file, not a link or folder") }
+    if stat.mode & 0o100 == 0 { fail bundle_bad("${path} is not executable") }
+    if stat.mode & 0o6022 != 0 { fail bundle_bad("${path} can be changed by other users or has a set-ID bit") }
+    if stat.len < MACHO_HEADER || stat.len > BUNDLE_PROGRAM_MOST { fail bundle_bad("${path} has an unlikely size") }
+    let fd = bundle_open(path, stat)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    bundle_read(path, fd, 0, MACHO_HEADER, mut head)?
+    let size = macho_size(head.view_of()) catch { e => fail bundle_bad("${path} ${e.detail}") }
+    if size > stat.len { fail bundle_bad("${path} is cut off") }
+    bundle_read(path, fd, 0, size, mut head)?
+    let info = macho_info(head.view_of()) catch { e => fail bundle_bad("${path} ${e.detail}") }
+    BundleProgram { path, stat, info }
+}
+
+priv fn bundle_plan(options: BundleOptions) -> BundlePlan needs { std.sys.Fs } fails { Invalid } {
+    let from = std.sys.Fs.resolve(options.from) catch { _ => fail bundle_bad("${options.from} is missing") }
+    let studio = bundle_program(from, BUNDLE_STUDIO)?
+    let daemon = bundle_program(from, BUNDLE_DAEMON)?
+    if studio.stat.file_id() == daemon.stat.file_id() { fail bundle_bad("${BUNDLE_STUDIO} and ${BUNDLE_DAEMON} are the same file") }
+    if studio.info.cpu != daemon.info.cpu { fail bundle_bad("${BUNDLE_STUDIO} and ${BUNDLE_DAEMON} are for different processors") }
+    let (folder, leaf) = bundle_split(options.output)
+    let parent = std.sys.Fs.resolve(folder) catch { _ => fail bundle_bad("${folder} is missing; create it first") }
+    let about = std.sys.Fs.stat(parent) catch { _ => fail bundle_bad("cannot look at ${parent}") }
+    if about.kind != .Dir { fail bundle_bad("${parent} is not a folder") }
+    if about.mode & 0o022 != 0 { fail bundle_bad("${parent} can be changed by other users; choose a private folder") }
+    let base = if parent == "/" { "" } else { parent.clone() }
+    let plan = BundlePlan { options: options.clone(), studio, daemon, parent, output: "${base}/${leaf}", stage: "${base}/.${leaf}.partial" }
+    bundle_free(plan.output)?
+    if (try bundle_free(plan.stage)).is_err() {
+        fail bundle_bad("${plan.stage} is left from another run; if none is running, remove it")
+    }
+    plan
+}
+
+// ---- Texts ---------------------------------------------------------------
+
+/// Every value was checked to need no XML escape.
+priv fn bundle_info(plan: BundlePlan) -> str {
+    let (a, b) = (plan.studio.info.oldest, plan.daemon.info.oldest)
+    let oldest = macho_version(if a > b { a } else { b })
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n"
+    for (key, value) in [
+        ("CFBundleDevelopmentRegion", "en"),
+        ("CFBundleExecutable", BUNDLE_STUDIO),
+        ("CFBundleIdentifier", plan.options.identifier.clone()),
+        ("CFBundleInfoDictionaryVersion", "6.0"),
+        ("CFBundleName", "FreeMix Studio"),
+        ("CFBundlePackageType", "APPL"),
+        ("CFBundleShortVersionString", plan.options.version.clone()),
+        ("CFBundleVersion", plan.options.build.clone()),
+        ("LSMinimumSystemVersion", oldest),
+        // Without this text macOS ends Studio when it asks for the microphone.
+        ("NSMicrophoneUsageDescription", "FreeMix Studio uses the microphone when you switch it on to talk to remote guests."),
+    ] { out.push("\t<key>${key}</key>\n\t<string>${value}</string>\n") }
+    out.push("\t<key>NSHighResolutionCapable</key>\n\t<true/>\n</dict>\n</plist>\n")
+    out
+}
+
+/// For Studio only. The daemon opens no microphone and gets no rights.
+priv fn bundle_rights() -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>com.apple.security.device.audio-input</key>\n\t<true/>\n</dict>\n</plist>\n"
+}
+
+priv fn bundle_quote(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// The daemon is signed first, because the application's signature seals it.
+priv fn bundle_signing(plan: BundlePlan) -> str {
+    let app = "${plan.output}/${BUNDLE_APP}"
+    let sign = "codesign --force --timestamp --options runtime --sign \"$$IDENTITY\""
+    "${sign} --identifier ${plan.options.identifier}.freemixd ${bundle_quote("${app}/Contents/MacOS/${BUNDLE_DAEMON}")}\n${sign} --entitlements ${bundle_quote("${plan.output}/${BUNDLE_RIGHTS}")} ${bundle_quote(app)}\ncodesign --verify --deep --strict --verbose=2 ${bundle_quote(app)}\n"
+}
+
+priv fn bundle_summary(plan: BundlePlan) -> str {
+    let cpu = if plan.studio.info.cpu == .Arm64 { "Apple silicon" } else { "Intel" }
+    let o = plan.options
+    "FreeMix Studio ${o.version} (${o.build}), ${o.identifier}, ${cpu}\n  ${plan.studio.path}\n  ${plan.daemon.path}\n  -> ${plan.output}\n"
+}
+
+// ---- Assembly ------------------------------------------------------------
+
+/// A umask that takes rights away would make an application that others
+/// cannot start.
+priv fn bundle_mode(path: str, stat: std.sys.Stat, mode: u32) fails { Invalid } {
+    if stat.mode & 0o7777 != mode { fail bundle_bad("${path} did not get its access rights; run `umask 022` first") }
+}
+
+priv fn bundle_dir(path: str) needs { std.sys.Fs } fails { Invalid } {
+    std.sys.Fs.create_dir_mode(path, 0o755) catch { _ => fail bundle_bad("cannot create ${path}") }
+    let stat = std.sys.Fs.lstat(path) catch { _ => fail bundle_bad("cannot look at ${path}") }
+    bundle_mode(path, stat, 0o755)?
+}
+
+priv fn bundle_text(path: str, text: str) needs { std.sys.Fs } fails { Invalid } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o644) catch { _ => fail bundle_bad("cannot create ${path}") }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of()) catch { _ => fail bundle_bad("cannot write ${path}") }
+    bundle_finish(path, fd, text.len(), 0o644)?
+}
+
+priv fn bundle_finish(path: str, fd: std.os.Fd, len: u64, mode: u32) needs { std.sys.Fs } fails { Invalid } {
+    std.sys.Fs.sync(fd, .Stable) catch { _ => fail bundle_bad("cannot write ${path}") }
+    let stat = std.sys.Fs.stat_fd(fd) catch { _ => fail bundle_bad("cannot look at ${path}") }
+    if stat.len != len { fail bundle_bad("${path} is not complete") }
+    bundle_mode(path, stat, mode)?
+}
+
+priv fn bundle_copy(program: BundleProgram, path: str) needs { std.sys.Fs } fails { Invalid } {
+    let source = bundle_open(program.path, program.stat)?
+    defer std.sys.Fs.close_quiet(move source)
+    let target = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o755) catch { _ => fail bundle_bad("cannot create ${path}") }
+    defer std.sys.Fs.close_quiet(move target)
+    let buffer = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < program.stat.len {
+        bundle_read(program.path, source, at, std.num.min<u64>(program.stat.len - at, BUNDLE_CHUNK), mut buffer)?
+        let count = std.sys.Fs.write_at(target, at, buffer.view_of()) catch { _ => fail bundle_bad("cannot write ${path}") }
+        if count != buffer.len() { fail bundle_bad("cannot write ${path}") }
+        at += count
+    }
+    bundle_finish(path, target, program.stat.len, 0o755)?
+    // What was checked is what was copied.
+    if (try std.sys.Fs.stat_fd(source)) != .Ok(program.stat) { fail bundle_bad("${program.path} changed while it was copied") }
+}
+
+priv fn bundle_fill(plan: BundlePlan) needs { std.sys.Fs } fails { Invalid } {
+    let contents = "${plan.stage}/${BUNDLE_APP}/Contents"
+    for dir in ["${plan.stage}/${BUNDLE_APP}", contents.clone(), "${contents}/MacOS"] { bundle_dir(dir)? }
+    bundle_copy(plan.studio, "${contents}/MacOS/${BUNDLE_STUDIO}")?
+    bundle_copy(plan.daemon, "${contents}/MacOS/${BUNDLE_DAEMON}")?
+    bundle_text("${contents}/Info.plist", bundle_info(plan))?
+    bundle_text("${plan.stage}/${BUNDLE_RIGHTS}", bundle_rights())?
+    for dir in ["${contents}/MacOS", contents.clone(), "${plan.stage}/${BUNDLE_APP}", plan.stage.clone()] {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { _ => fail bundle_bad("cannot write ${dir}") }
+    }
+    bundle_free(plan.output)?
+    // Should a folder appear here this very moment, the rename fails, unless
+    // that folder is empty. Nobody else may write to the parent.
+    std.sys.Fs.rename(plan.stage, plan.output) catch { _ => fail bundle_bad("cannot publish ${plan.output}") }
+}
+
+priv fn bundle_build(plan: BundlePlan) needs { std.sys.Fs } fails { Invalid } {
+    // Creating it also keeps a second run away.
+    std.sys.Fs.create_dir_mode(plan.stage, 0o700) catch { _ => fail bundle_bad("cannot create ${plan.stage}") }
+    if (try bundle_fill(plan)) is .Err(e) {
+        let left = if (try std.sys.Fs.remove_tree(plan.stage)).is_ok() { "" } else { "; also remove ${plan.stage}" }
+        fail bundle_bad("${e.detail}${left}")
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(plan.parent)) catch {
+        _ => fail bundle_bad("${plan.output} is complete, but the disk did not confirm it; check the disk")
+    }
+}
+
+priv fn bundle_run(options: BundleOptions) -> str needs { std.sys.Fs } fails { Invalid } {
+    let plan = bundle_plan(options)?
+    if options.dry { return "${bundle_summary(plan)}Checked. Nothing was written.\n" }
+    bundle_build(plan)?
+    "${bundle_summary(plan)}Not signed yet. Set IDENTITY to your Developer ID Application certificate, then run:\n\n${bundle_signing(plan)}"
+}
+
+priv fn studio_bundle(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let options = bundle_options(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("${e.detail}\n${BUNDLE_USAGE}")
+            return 2
+        }
+    }
+    match (try bundle_run(options)) {
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.detail)
+            1
+        },
+        .Ok(text) => if (try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())).is_ok() { 0 } else { 1 },
+    }
+}

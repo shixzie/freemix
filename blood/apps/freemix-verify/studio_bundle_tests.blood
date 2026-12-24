@@ -1,0 +1,239 @@
+namespace freemix_verify
+
+// The executables are hand-made headers and every file is in MemFs. Nothing
+// is started, signed or written to a disk.
+
+priv fn sbt_u32(mut out: Vec<u8>, v: u64) { for i in 0..4u32 { out.push(((v >> (i * 8)) & 255).to_u8()) } }
+
+priv fn sbt_macho(cpu: u64, oldest: u64, library: str) -> Vec<u8> {
+    let commands: Vec<u8> = []
+    for v in [0x32u64, 24, 1, oldest, oldest, 0] { sbt_u32(mut commands, v) }
+    let size = (24 + library.len() + 8) / 8 * 8
+    for v in [0x0Cu64, size, 24, 0, 0, 0] { sbt_u32(mut commands, v) }
+    for i in 0..size - 24 { commands.push(if i < library.len() { library.byte(i) } else { 0 }) }
+    let out: Vec<u8> = []
+    for v in [0xFEED_FACFu64, cpu, 0, 2, 2, commands.len(), 0, 0] { sbt_u32(mut out, v) }
+    for b in commands { out.push(b) }
+    out
+}
+
+priv const SBT_ARM: u64 = 0x0100_000C
+priv const SBT_INTEL: u64 = 0x0100_0007
+priv const SBT_SYSTEM: str = "/usr/lib/libSystem.B.dylib"
+
+priv fn sbt_bits(rows: [(u64, u16)], stat: std.sys.Stat) -> std.sys.Stat {
+    let out = stat.clone()
+    for (inode, mode) in rows { if inode == stat.inode { out.mode = mode } }
+    out
+}
+
+/// MemFs has no permission bits, so this one remembers them as a disk would.
+priv layer SbtDisk(umask: u32): std.sys.Fs needs { std.sys.Fs } {
+    let bits: std.sync.Mutex<Vec<(u64, u16)>> = std.sync.Mutex.new([])
+
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        if how is .ReadWriteCreateNew && (try std.sys.Fs.stat_fd(fd)) is .Ok(st) {
+            bits.with { mut b => b.push((st.inode, (mode & (0o777 ^ umask)).to_u16())) }
+        }
+        move fd
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode(path, mode)?
+        let st = std.sys.Fs.lstat(path)?
+        bits.with { mut b => b.push((st.inode, (mode & (0o777 ^ umask)).to_u16())) }
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        bits.with { mut b => sbt_bits(b, st) }
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_os(path)?
+        bits.with { mut b => sbt_bits(b, st) }
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        bits.with { mut b => sbt_bits(b, st) }
+    }
+    ..
+}
+
+priv fn sbt_put(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn sbt_disk() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode("/bin", 0o755)?
+    std.sys.Fs.create_dir_mode("/out", 0o755)?
+    let studio = sbt_macho(SBT_ARM, 0x000D_0000, SBT_SYSTEM)
+    // More than one chunk, so that the copy has a seam.
+    for i in 0..BUNDLE_CHUNK + 77 { studio.push((i % 251).to_u8()) }
+    sbt_put("/bin/freemix-studio", studio.view_of(), 0o755)?
+    sbt_put("/bin/freemixd", sbt_macho(SBT_ARM, 0x000D_0302, SBT_SYSTEM).view_of(), 0o755)?
+}
+
+priv fn sbt_args() -> Vec<str> {
+    ["--from", "/bin", "--identifier", "org.example.studio", "--version", "1.4.0", "--build", "42", "--output", "/out/release"].to_vec()
+}
+
+priv fn sbt_with(name: str, value: str) -> Vec<str> {
+    let out = sbt_args()
+    for i in 0..out.len() { if out[i] == name { out[i + 1] = value.clone() } }
+    out
+}
+
+priv fn sbt_refused(why: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let refused = (try bundle_run(bundle_options(sbt_args())?)) is .Err(e) && e.detail.contains(why)
+    refused && std.sys.Fs.list("/out")?.is_empty()
+}
+
+test "studio bundle: the command line is complete, strict and has no defaults for a release" {
+    let good = bundle_options(sbt_args())?
+    assert good.identifier == "org.example.studio" && good.output == "/out/release" && !good.dry
+    let dry = sbt_args()
+    dry.push("--dry-run")
+    assert bundle_options(dry)?.dry
+    for at in 0..5 {
+        let short = sbt_args()
+        for _ in 0..2 { let _ = short.try_remove(at * 2) }
+        assert (try bundle_options(short)).is_err()
+    }
+    for (name, value) in [
+        ("--identifier", "studio"), ("--identifier", "org..studio"), ("--identifier", "org.example.</string>"), ("--identifier", "org.-x"),
+        ("--version", "1.4"), ("--version", "1.4.0-beta"), ("--version", "1.04.0"), ("--build", "0"), ("--build", "4 2"), ("--build", ""),
+        ("--output", ""), ("--output", "/out/"), ("--output", "/out/.."), ("--output", "/out/FreeMix Studio.app"), ("--output", "--from"),
+        ("--from", ""), ("--from", "/bin\n"),
+    ] { assert (try bundle_options(sbt_with(name, value))).is_err() }
+    for extra in ["--dry-run=1", "--version", "sign"] {
+        let more = sbt_args()
+        more.push(extra.clone())
+        assert (try bundle_options(more)).is_err()
+    }
+}
+
+test "studio bundle: a release appears complete, with the daemon where Studio looks for it" {
+    provide { std.sys.MemFs } { provide { SbtDisk(0) } {
+        sbt_disk()?
+        let said = bundle_run(bundle_options(sbt_args())?)?
+        let app = "/out/release/FreeMix Studio.app/Contents"
+        for name in ["freemix-studio", "freemixd"] {
+            assert std.sys.Fs.read("${app}/MacOS/${name}")? == std.sys.Fs.read("/bin/${name}")?
+            assert std.sys.Fs.lstat("${app}/MacOS/${name}")?.mode & 0o777 == 0o755
+        }
+        let info = std.sys.Fs.read_text("${app}/Info.plist")?
+        for text in ["<key>CFBundleExecutable</key>\n\t<string>freemix-studio</string>", "<string>org.example.studio</string>",
+            "<key>CFBundleShortVersionString</key>\n\t<string>1.4.0</string>", "<key>CFBundleVersion</key>\n\t<string>42</string>",
+            // The newer need of the two programs.
+            "<key>LSMinimumSystemVersion</key>\n\t<string>13.3.2</string>", "<key>NSMicrophoneUsageDescription</key>\n\t<string>FreeMix Studio uses"] {
+            assert info.contains(text)
+        }
+        let rights = std.sys.Fs.read_text("/out/release/Studio.entitlements")?
+        assert rights.contains("<key>com.apple.security.device.audio-input</key>\n\t<true/>") && rights.split("<key>").len() == 2
+        assert said.contains("Not signed yet") && said.contains("--entitlements '/out/release/Studio.entitlements'")
+        assert std.sys.Fs.list("/out")?.len() == 1 && std.sys.Fs.list("${app}/MacOS")?.len() == 2 && std.sys.Fs.list(app)?.len() == 2
+    } }
+}
+
+test "studio bundle: a dry run writes nothing, and nothing that exists is replaced" {
+    provide { std.sys.MemFs } { provide { SbtDisk(0) } {
+        sbt_disk()?
+        let args = sbt_args()
+        args.push("--dry-run")
+        assert bundle_run(bundle_options(args)?)?.contains("Nothing was written") && std.sys.Fs.list("/out")?.is_empty()
+        std.sys.Fs.create_dir_mode("/out/release", 0o755)?
+        assert (try bundle_run(bundle_options(sbt_args())?)) is .Err(e) && e.detail.contains("already exists")
+        assert std.sys.Fs.list("/out/release")?.is_empty()
+        std.sys.Fs.remove_tree("/out/release")?
+        // Also a link that leads nowhere.
+        std.sys.Fs.symlink("/nowhere", "/out/release")?
+        assert (try bundle_run(bundle_options(sbt_args())?)) is .Err(e) && e.detail.contains("already exists")
+        std.sys.Fs.remove("/out/release")?
+        // Another run's work is neither used nor removed.
+        std.sys.Fs.create_dir_mode("/out/.release.partial", 0o700)?
+        sbt_put("/out/.release.partial/keep", b"x", 0o600)?
+        assert (try bundle_run(bundle_options(sbt_args())?)) is .Err(e) && e.detail.contains("another run")
+        assert std.sys.Fs.exists("/out/.release.partial/keep")? && !std.sys.Fs.exists("/out/release")?
+    } }
+}
+
+test "studio bundle: a failure after the start leaves no release and no remains" {
+    provide { std.sys.MemFs } { provide { SbtDisk(0) } {
+        sbt_disk()?
+        let plan = bundle_plan(bundle_options(sbt_args())?)?
+        // The daemon is built again between the check and the copy.
+        std.sys.Fs.remove("/bin/freemixd")?
+        sbt_put("/bin/freemixd", sbt_macho(SBT_ARM, 0x000D_0302, "/System/Library/Frameworks/AppKit.framework/AppKit").view_of(), 0o755)?
+        assert (try bundle_build(plan)) is .Err(e) && e.detail.contains("changed")
+        assert std.sys.Fs.list("/out")?.is_empty()
+    } }
+}
+
+test "studio bundle: a umask that hides the application from others is refused" {
+    provide { std.sys.MemFs } { provide { SbtDisk(0o077) } {
+        sbt_disk()?
+        assert sbt_refused("umask 022")?
+    } }
+}
+
+test "studio bundle: programs that could not run, or could be tampered with, are refused" {
+    for (cpu, library, mode, why) in [
+        (SBT_INTEL, SBT_SYSTEM, 0o755u32, "different processors"),
+        (7u64, SBT_SYSTEM, 0o755u32, "unknown processor"),
+        (SBT_ARM, "/opt/homebrew/lib/libx.dylib", 0o755u32, "not part of macOS"),
+        (SBT_ARM, "@rpath/libx.dylib", 0o755u32, "not part of macOS"),
+        (SBT_ARM, "/usr/lib/../../opt/libx.dylib", 0o755u32, "not part of macOS"),
+        (SBT_ARM, SBT_SYSTEM, 0o644u32, "not executable"),
+        (SBT_ARM, SBT_SYSTEM, 0o777u32, "other users"),
+    ] {
+        provide { std.sys.MemFs } { provide { SbtDisk(0) } {
+            sbt_disk()?
+            std.sys.Fs.remove("/bin/freemixd")?
+            assert sbt_refused("missing")?
+            sbt_put("/bin/freemixd", sbt_macho(cpu, 0x000D_0000, library).view_of(), mode)?
+            assert sbt_refused(why)?
+        } }
+    }
+    provide { std.sys.MemFs } { provide { SbtDisk(0) } {
+        sbt_disk()?
+        std.sys.Fs.remove("/bin/freemixd")?
+        std.sys.Fs.symlink("/bin/freemix-studio", "/bin/freemixd")?
+        assert sbt_refused("not a link")?
+        std.sys.Fs.remove("/bin/freemixd")?
+        sbt_put("/bin/freemixd", b"#!/bin/sh\necho this is not a program\n", 0o755)?
+        assert sbt_refused("not a macOS executable")?
+    } }
+}
+
+test "studio bundle: a damaged header never reads outside itself" {
+    let good = sbt_macho(SBT_ARM, 0x000D_0000, SBT_SYSTEM)
+    assert macho_info(good.view_of())? == MachoInfo { cpu: .Arm64, oldest: 0x000D_0000 }
+    assert macho_version(0x000D_0000) == "13.0" && macho_version(0x000E_0201) == "14.2.1"
+    for n in 0..good.len() { assert (try macho_info(good[0..n])).is_err() }
+    // Command counts and sizes, the library's name offset, no version, and a
+    // library instead of a program.
+    for (at, value) in [(16u64, 1u64), (16, 3), (16, 0xFFFF_FFFF), (20, 0xFFFF_FFFF), (36, 0), (36, 7), (36, 0xFFFF_FFF8), (60, 0),
+        (64, 0), (64, 0xFFFF_FFFF), (44, 0), (40, 2), (12, 6)] {
+        let bad = good.clone()
+        let bytes: Vec<u8> = []
+        sbt_u32(mut bytes, value)
+        for i in 0..4 { bad[at + i] = bytes[i] }
+        assert (try macho_info(bad.view_of())).is_err()
+    }
+    // A name that has no end.
+    let open = good.clone()
+    for i in 80..open.len() { open[i] = 'a' }
+    assert (try macho_info(open.view_of())).is_err()
+}
+
+test "studio bundle: printed commands keep a path in one word, and the daemon is signed first" {
+    provide { std.sys.MemFs } { provide { SbtDisk(0) } {
+        sbt_disk()?
+        let text = bundle_signing(bundle_plan(bundle_options(sbt_with("--output", "/out/it's $$(new)"))?)?)
+        assert text.contains("--entitlements '/out/it'\\''s $$(new)/Studio.entitlements'")
+        let lines = text.trim().split("\n")
+        assert lines.len() == 3 && lines[0].contains("freemixd'") && !lines[0].contains("--entitlements")
+        assert lines[0].contains("--options runtime") && lines[1].contains("--options runtime") && lines[1].ends_with("FreeMix Studio.app'")
+    } }
+}
