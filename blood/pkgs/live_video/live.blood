@@ -168,7 +168,7 @@ priv fn render_on(
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
 ) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     if cache.linear.enabled {
-        match (try render_float(mut cache, show, project, sources, bus, width, height, FloatOptions {})) {
+        match (try render_float(mut cache, show, project, sources, bus, width, height, live_float())) {
             .Ok(frame) => {
                 cache.linear.pictures = cache.linear.pictures.saturating_add(1)
                 return move frame
@@ -214,10 +214,26 @@ priv fn program_graded(
     mut cache: Cache, show: freemix.engine.ShowState, move out: freemix.types.RawVideo,
 ) -> freemix.types.RawVideo fails { VideoError } {
     let .Some(g) = show.grading.program else { return move out }
-    let grades = freemix.render.GradeSet.new()
-    grades.set_program(resolve_grade(show.grading, g)?, 0)
-    try { freemix.render.grade_program_frame(mut cache.grades, grades, out)? }
-        catch { e => fail VideoError.Render(e) }
+    graded(mut cache, GRADE_PROGRAM, 0, resolve_grade(show.grading, g)?, move out)?
+}
+
+// The scopes and owners of `freemix.render.grade_*_frame`, so both share the
+// same compiled tables.
+priv const GRADE_PROGRAM: u8 = 0
+priv const GRADE_INPUT: u8 = 1
+priv const GRADE_LAYER: u8 = 2
+
+/// Grade straight RGBA in the buffer it arrived in. An identity grade returns
+/// the frame untouched and compiles nothing.
+priv fn graded(
+    mut cache: Cache, scope: u8, owner: u64, grade: freemix.color.Grade, move f: freemix.types.RawVideo,
+) -> freemix.types.RawVideo fails { VideoError } {
+    let spec = freemix.render.GradeSpec.new(grade, 0)
+    if spec.is_identity() { return move f }
+    let key = freemix.render.grade_cache_key(scope, owner, spec)
+    let compiled = cache.grades.get_or_compile(key, spec) catch { e => fail VideoError.Render(freemix.render.RenderError.Grade(e)) }
+    compiled.apply_rgba8_in_place(mut f.data)
+    move f
 }
 
 pub fn monitor_png(
@@ -406,10 +422,7 @@ priv fn grade_source(mut cache: Cache, show: freemix.engine.ShowState, id: freem
     move raw: freemix.types.RawVideo) -> freemix.types.RawVideo fails { VideoError } {
     for item in show.grading.inputs {
         if item.input == id {
-            let grades = freemix.render.GradeSet.new()
-            grades.set_input(id.value, resolve_grade(show.grading, item.source)?, 0)
-            return try { freemix.render.grade_input_frame(mut cache.grades, grades, id.value, raw, false)? }
-                catch { e => fail VideoError.Render(e) }
+            return graded(mut cache, GRADE_INPUT, id.value, resolve_grade(show.grading, item.source)?, move raw)?
         }
     }
     move raw

@@ -102,23 +102,47 @@ priv fn cropped(f: freemix.types.RawVideo, crop: Option<freemix.compositor.CropR
     for y in 0..r.height {
         let from = (r.y + y) * stride + r.x * 4
         let to = y * r.width * 4
-        for i in 0..r.width * 4 { data[to + i] = f.data[from + i] }
+        data.copy_from_slice(to, f.data, from, r.width * 4)
     }
     let format = f.format
     format.dims = freemix.types.VideoDimensions { width: r.width, height: r.height }
     freemix.types.RawVideo { data: move data, format, pts_ns: f.pts_ns, duration_ns: f.duration_ns }
 }
 
-// Crop, key with its refinement and mask, garbage matte, then ordered
-// effects, all on straight RGBA before any raster sees the frame, so every
-// Raster layer draws the same matte. The layer grade follows, as in the reference compositor.
+// As `cropped`, for a frame the caller is done with: no crop is no copy.
+priv fn cropped_owned(move f: freemix.types.RawVideo, crop: Option<freemix.compositor.CropRect>) -> freemix.types.RawVideo {
+    if crop is .None { return move f }
+    cropped(f, crop)
+}
+
+// `prepared_owned` for a caller that still needs its source.
 priv fn prepared_layer(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], layer: freemix.model.Layer, source: freemix.types.RawVideo, depth: u64,
 ) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     let area = layer_area(c, show, layer)?
     let crop = crop_rect(area, layer)?
-    let f = cropped(source, crop)
+    prepared_pixels(mut cache, c, show, project, sources, layer, area, crop, cropped(source, crop), depth)?
+}
+
+priv fn prepared_owned(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], layer: freemix.model.Layer, move source: freemix.types.RawVideo, depth: u64,
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    let area = layer_area(c, show, layer)?
+    let crop = crop_rect(area, layer)?
+    prepared_pixels(mut cache, c, show, project, sources, layer, area, crop, cropped_owned(move source, crop), depth)?
+}
+
+// After the crop: key with its refinement and mask, garbage matte, then
+// ordered effects, all on straight RGBA before any raster sees the frame, so
+// every Raster layer draws the same matte. The layer grade follows, as in the
+// reference compositor. `f` is already cropped; `crop` cuts a fill key to match.
+priv fn prepared_pixels(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], layer: freemix.model.Layer, area: Canvas,
+    crop: Option<freemix.compositor.CropRect>, move f: freemix.types.RawVideo, depth: u64,
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     let w = f.format.dims.width
     let h = f.format.dims.height
     let mask = mask_rect(area, layer)
@@ -151,7 +175,7 @@ priv fn prepared_layer(
             }
             .Fill(k) => {
                 // A key input without a frame refuses like any other source.
-                let picture = cropped(
+                let picture = cropped_owned(
                     source_frame(mut cache, c, show, project, sources, k.key_input, depth + 1)?, crop)
                 let spec: freemix.compositor.KeySpec =
                     .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high))
@@ -182,10 +206,8 @@ priv fn graded_layer(
 ) -> freemix.types.RawVideo fails { VideoError } {
     for item in show.grading.layers {
         if item.target.scene == id && item.target.layer == layer {
-            let grades = freemix.render.GradeSet.new()
-            grades.set_layer(id.value, layer.value, resolve_grade(show.grading, item.source)?, 0)
-            return try { freemix.render.grade_layer_frame(mut cache.grades, grades, id.value, layer.value, f)? }
-                catch { e => fail VideoError.Render(e) }
+            let owner = id.value.wrapping_mul(0x9e37_79b9u64) ^ layer.value
+            return graded(mut cache, GRADE_LAYER, owner, resolve_grade(show.grading, item.source)?, move f)?
         }
     }
     move f
@@ -210,14 +232,14 @@ priv fn draw_order(layers: [freemix.model.Layer]) -> Vec<u64> {
 // bleed the composed background into its edge, then blend at its opacity.
 priv fn wrap_layer(
     c: Canvas, move below: freemix.types.RawVideo, layer: freemix.compositor.LayerSpec,
-    frame: freemix.types.RawVideo, amount: u8, width: u64,
+    move frame: freemix.types.RawVideo, amount: u8, width: u64,
 ) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     let alone = new_scene(c, freemix.compositor.Rgba8.transparent())?
     let spec = layer
     spec.source_slot = 0
     spec.opacity_bp = 10_000
     alone.push_layer(spec)
-    let placed = compose(alone, [frame.clone()])?
+    let placed = compose(alone, [move frame])?
     let wrapped = freemix.compositor.apply_light_wrap(placed.data, below.data, c.width, c.height, amount, width)
     let out = move below
     blend_premultiplied(mut out.data, wrapped, freemix.compositor.opacity_u8(layer.opacity_bp))
@@ -251,7 +273,7 @@ priv fn scene_frame(
             spec.crop = crop_rect(area, layer)?
             spec.mask = mask_rect(area, layer)
         } else {
-            f = prepared_layer(mut cache, c, show, project, sources, layer, f, depth)?
+            f = prepared_owned(mut cache, c, show, project, sources, layer, move f, depth)?
         }
         f = graded_layer(mut cache, show, id, layer.id, move f)?
         if layer.key is .Some(key) {
@@ -259,7 +281,7 @@ priv fn scene_frame(
             if r.light_wrap > 0 {
                 let below = compose(scene, frames)?
                 let width = std.num.max(1u64, radius(c, r.light_wrap_width.to_u64()))
-                let base = wrap_layer(c, move below, spec, f, r.light_wrap, width)?
+                let base = wrap_layer(c, move below, spec, move f, r.light_wrap, width)?
                 // Later layers draw over this result as a full-canvas base.
                 scene = new_scene(c, freemix.compositor.Rgba8.transparent())?
                 scene.push_layer(freemix.compositor.LayerSpec {

@@ -34,3 +34,99 @@ test "linear live: bounded fallback does not hide ordinary rendering errors" {
     assert (try linear_fallback(mut stats, .InvalidFrame(4))) is .Err(.InvalidFrame(4))
     assert stats.fallbacks == 2 && stats.pictures == 0
 }
+
+priv const HLG_2020: freemix.types.ColorMetadata = freemix.types.ColorMetadata {
+    primaries: .Rec2020, transfer: .Hlg, matrix: .Bt2020Ncl, range: .Limited
+}
+
+// A flat 2x2 P010 grey.
+priv fn hf_grey(luma: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for code in [luma, luma, luma, luma, 512u32, 512] {
+        out.push(((code << 6) & 255).to_u8())
+        out.push((code >> 2).to_u8())
+    }
+    out
+}
+
+test "hdr float: an HLG source is drawn as display light and written back unchanged" {
+    let (show, project) = fl_rig(box(0, 0, 64, 32))
+    // 75% of 64..940 is code 721: diffuse white, 203 cd/m2.
+    let sources = [fl_frame(2, .P010, 2, 2, HLG_2020, hf_grey(721))]
+    let light = render_light(mut Cache.new(), show, project, sources, .Preview, W, H, FloatOptions {})?
+    for i in 0..3 { assert (light.data[i] - 2.0315).abs() < 0.002 }
+    let hlg = FloatOptions { pixel: .P010, color: HLG_2020 }
+    for code in [64u32, 65, 200, 502, 721, 940, 1019] {
+        let frame = [fl_frame(2, .P010, 2, 2, HLG_2020, hf_grey(code))]
+        assert render_float(mut Cache.new(), show, project, frame, .Preview, 2, 2, hlg)?.data == hf_grey(code)
+    }
+    // A 20% layer is 20% of the light, not of the scene light.
+    show.scenes[0].layers[0].opacity = 51
+    let faint = render_light(mut Cache.new(), show, project, sources, fl_scene1(), W, H, FloatOptions {})?
+    assert (faint.data[0] - 0.4063).abs() < 0.001
+    // On an SDR output white clips unless the caller asks for a tone map.
+    let mapped = FloatOptions { tone_map: .HdrToSdr { source: .Hlg, source_peak_nits: 1000.0, target_peak_nits: 100.0 } }
+    assert fl_px(fl_draw(show, project, sources, .Preview, FloatOptions {})?, 0, 0) == [255u8, 255, 255, 255]
+    let white = fl_px(fl_draw(show, project, sources, .Preview, mapped)?, 0, 0)
+    assert white[0] > 230 && white[0] < 255 && white[0] == white[1] && white[1] == white[2]
+}
+
+test "hdr float: dithered 8-bit writes keep untouched pictures and recover levels between codes" {
+    let (show, project) = fl_rig(box(0, 0, 64, 32))
+    let data: Vec<u8> = []
+    for i in 0..W * H {
+        for k in 0..3 { data.push(if i < 256 { ((i * (2 * k + 1)) % 256).to_u8() } else { ((i * 2_654_435_761 + k * 40_503) >> 9 & 255).to_u8() }) }
+        data.push(255)
+    }
+    let sources = [fl_frame(2, .Rgba8, W, H, FULL_709, data.clone())]
+    let same = render_light(mut Cache.new(), show, project, sources, .Preview, W, H, FloatOptions {})?
+    assert encode_float(show, same, live_float())?.data == data
+    let worst = 0.0
+    let plain = 0.0
+    for n in 0..16 {
+        // A dark ramp far finer than one code.
+        let level = 0.01 + n.to_f64() * 0.00005
+        let flat = freemix.compositor.FloatPicture.solid(W, H, [level.to_f32(), level.to_f32(), level.to_f32(), 1.0])
+        let out = encode_float(show, flat, live_float())?
+        let sum: u64 = 0
+        for i in 0..W * H {
+            sum += out.data[i * 4].to_u64()
+            assert out.data[i * 4] == out.data[i * 4 + 1] && out.data[i * 4 + 1] == out.data[i * 4 + 2] && out.data[i * 4 + 3] == 255
+        }
+        let want = level * 4.5 * 255.0
+        worst = std.f64.max(worst, (sum.to_f64() / (W * H).to_f64() - want).abs())
+        plain = std.f64.max(plain, (std.f64.floor(want + 0.5) - want).abs())
+    }
+    assert worst <= 1.0 / 64.0 + 0.001 && plain > 0.4
+}
+
+test "hdr float: live SDR mixes map each HDR transfer once before the fade and preserve raw light" {
+    let (show, project) = out_rig([(.Preview, .Clean), (.Program, .Clean)])
+    show.inputs[0].source = .Color { r: 255, g: 255, b: 255, a: 255 }
+    show.inputs[1].source = .Device { stable_key: "synthetic" }
+    let run = freemix.switcher.TransitionRun.for_mix(.Fade, .Input(freemix.switcher.input(1)), .Input(freemix.switcher.input(2)), 30)
+    run.elapsed_frames = 15
+    show.switcher.mixes[0].transition = .Some(run)
+    let cache = Cache.new()
+    cache.linear.enabled = true
+    let pq = freemix.types.ColorMetadata { transfer: .Pq, range: .Full, ..HLG_2020 }
+    for frame in [fl_frame(2, .Rgba8, 1, 1, pq, [148u8, 148, 148, 255]), fl_frame(2, .P010, 2, 2, HLG_2020, hf_grey(721))] {
+        let transfer = frame.frame.format.color.transfer
+        let sources = [frame.clone()]
+        let light = render_light(mut cache, show, project, sources, .Preview, W, H, live_float())?
+        assert light.data[0] > 1.9 && light.data[0] < 2.1
+        let mapped = FloatOptions { tone_map: .HdrToSdr { source: transfer, source_peak_nits: 1000.0, target_peak_nits: 100.0 }, ..live_float() }
+        let preview = render(mut cache, show, project, sources, .Preview, W, H)?
+        assert preview == encode_float(show, light, mapped)?
+        assert preview == fl_draw(show, project, sources, .Preview, mapped)?
+        assert preview == render_output(mut cache, show, project, sources, oid(1), W, H)?
+        let program = render(mut cache, show, project, sources, .Program, W, H)?
+        assert program == render_output(mut cache, show, project, sources, oid(2), W, H)?
+        assert program.data[0] > preview.data[0] && program.data[0] < 255
+        assert program.data != fl_draw(show, project, sources, .Program, mapped)?.data
+        let hdr = FloatOptions { color: frame.frame.format.color, pixel: frame.frame.format.pixel, ..live_float() }
+        let d = frame.frame.format.dims
+        assert render_float(mut cache, show, project, sources, .Preview, d.width, d.height, hdr)?.data == frame.frame.data
+    }
+    assert cache.linear.pictures == 8 && cache.linear.fallbacks == 0
+}

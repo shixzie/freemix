@@ -151,7 +151,7 @@ priv fn switched(
     if geometric(kind) is .Some(shape) {
         let left = bus_source(mut cache, c, show, project, sources, from, depth + 1)?
         let right = bus_source(mut cache, c, show, project, sources, to, depth + 1)?
-        left.data = geometric_frame(c, shape, left.data.clone(), move right.data, num, den)?
+        left.data = geometric_frame(c, shape, std.mem.take(mut left.data), move right.data, num, den)?
         // Premultiplied over black: only coverage changes.
         let i: u64 = 3
         while i < left.data.len() {
@@ -237,6 +237,44 @@ priv fn paint_overlay(
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn all_opaque(data: [u8]) -> bool {
+    let i: u64 = 0
+    let least = std.simd.u8x16.splat(255)
+    while i + 16 <= data.len() {
+        least = std.simd.u8x16.min(least, std.simd.u8x16.load(data, i))
+        i += 16
+    }
+    let a = least.to_array()
+    if a[3] != 255 || a[7] != 255 || a[11] != 255 || a[15] != 255 { return false }
+    while i + 4 <= data.len() {
+        if data[i+3] != 255 { return false }
+        i += 4
+    }
+    true
+}
+
+// Whether every canvas pixel reads the source pixel at its own position, at
+// full strength: nothing scaled, moved, masked, bordered or dimmed.
+priv fn covers_canvas(c: Canvas, layer: freemix.compositor.LayerSpec, alpha: u8) -> bool {
+    alpha == 255 && layer.translation_x == 0 && layer.translation_y == 0 &&
+        layer.scale_width == c.width && layer.scale_height == c.height &&
+        layer.inset_border_width == 0 && layer.mask is .None
+}
+
+// `paint_overlay`, vectorised for a full-canvas graphic. key_over_opaque
+// writes opaque pixels, so it only stands in where the bus already is opaque.
+@budget(max_heap_allocs: 0)
+priv fn paint_on_bus(
+    mut dst: [u8], src: [u8], c: Canvas, layer: freemix.compositor.LayerSpec, alpha: u8,
+) {
+    if covers_canvas(c, layer, alpha) && dst.len() == c.width * c.height * 4 && src.len() == dst.len() && all_opaque(dst) {
+        key_over_opaque(mut dst, src)
+    } else {
+        paint_overlay(mut dst, src, c, layer, alpha)
+    }
+}
+
 // Preserve straight alpha until the last blend. Reading an input through
 // bus_source here would put opaque black behind a transparent graphic.
 priv fn keyed(
@@ -254,7 +292,7 @@ priv fn keyed(
             .Input(id) => source_frame(mut cache, c, show, project, sources, id, depth + 1)?
             .Mix(_) => bus_source(mut cache, c, show, project, sources, key.source, depth + 1)?
         }
-        paint_overlay(mut base.data, frame.data, c, layer, key.opacity)
+        paint_on_bus(mut base.data, frame.data, c, layer, key.opacity)
     }
     move base
 }
@@ -311,7 +349,7 @@ priv fn overlays(
             }
         }
         let frame = source_frame(mut cache, c, show, project, sources, id, 0)?
-        paint_overlay(mut base.data, frame.data, c, layer, ch.opacity)
+        paint_on_bus(mut base.data, frame.data, c, layer, ch.opacity)
     }
     move base
 }

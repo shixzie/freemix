@@ -39,8 +39,8 @@ test "float pipeline: decoding reaches published light levels" {
         (.Linear, 0.5, 0.5),
         // BT.2408: 58.1% PQ is 203 cd/m2 and 50.8% is 100 cd/m2; full code is 10 000.
         (.Pq, 0.5807, 2.03), (.Pq, 1.0, 100.0),
-        // HLG: 0.5 is 1/12 scene light and 75% is 0.2650 (BT.2408 reference white).
-        (.Hlg, 0.5, 0.0833333), (.Hlg, 0.75, 0.26496)]
+        // HLG on the 1000 cd/m2 display: 0.5 is 50.7 and 75% is 203 cd/m2 (BT.2408).
+        (.Hlg, 0.5, 0.50697), (.Hlg, 0.75, 2.0315)]
     for case in cases {
         let row: [f32; 4] = [case.1, case.1, case.1, 1.0]
         FloatSignal.new(fp_meta(.Rec709, case.0), .Straight).decode_row(mut row)
@@ -187,4 +187,55 @@ test "float pipeline: tone mapping is a no-op when off and brings a peak to whit
     assert same == row
     tone_map_working_row(.Reinhard { source_peak_nits: 1000.0, target_peak_nits: 100.0 }, mut row)?
     for i in 0..3 { assert fp_near(row[i], 1.0, 1.0e-5) && fp_near(row[4 + i], 0.5, 1.0e-5) }
+}
+
+test "hdr float: the HLG OOTF follows luminance, keeps hue and ignores coverage" {
+    let s = FloatSignal.new(fp_meta(.Rec2020, .Hlg), .Straight)
+    // Peak white, black, pure red, pure blue. A per-channel gamma would give 10 for the last two.
+    let row: [f32; 16] = [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0]
+    s.decode_row(mut row)
+    for i in 0..3 { assert fp_near(row[i], 10.0, 1.0e-4) && row[4 + i] == 0.0 }
+    assert fp_near(row[8], 7.654063, 1.0e-4) && row[9] == 0.0 && row[10] == 0.0
+    assert fp_near(row[14], 10.0 * std.f64.pow(0.0593, 0.2), 1.0e-4) && row[12] == 0.0 && row[13] == 0.0
+    // Quarter coverage is a quarter of the same light, stored either way.
+    let full: [f32; 4] = [0.8, 0.6, 0.3, 1.0]
+    let part: [f32; 4] = [0.8, 0.6, 0.3, 0.25]
+    let stored: [f32; 4] = [0.2, 0.15, 0.075, 0.25]
+    s.decode_row(mut full)
+    s.decode_row(mut part)
+    FloatSignal.new(fp_meta(.Rec2020, .Hlg), .Premultiplied).decode_row(mut stored)
+    for i in 0..3 {
+        assert fp_near(part[i] * 4.0, full[i].to_f64(), 1.0e-5)
+        assert fp_near(stored[i], part[i].to_f64(), 1.0e-5)
+    }
+    // One colour in other primaries is one light: BT.709 HLG red has BT.709 red's hue.
+    let red: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+    FloatSignal.new(fp_meta(.Rec709, .Hlg), .Straight).decode_row(mut red)
+    let gain = 10.0 * std.f64.pow(0.2126, 0.2)
+    assert fp_near(red[0], 0.6274 * gain, 1.0e-3) && fp_near(red[1], 0.0691 * gain, 1.0e-3) && fp_near(red[2], 0.0164 * gain, 1.0e-3)
+}
+
+test "hdr float: PQ and HLG agree on nits, and HLG excursions stay finite and reversible" {
+    let hlg = FloatSignal.new(fp_meta(.Rec2020, .Hlg), .Straight)
+    let pq = FloatSignal.new(fp_meta(.Rec2020, .Pq), .Straight)
+    // BT.2408: diffuse white is 75% HLG and 58% PQ; both peaks here are 1000 cd/m2.
+    for case in [(0.75f32, 0.5807f64), (1.0f32, 0.7518f64)] {
+        let row: [f32; 4] = [case.0, case.0, case.0, 1.0]
+        hlg.decode_row(mut row)
+        pq.encode_row(mut row)
+        for i in 0..3 { assert fp_near(row[i], case.1, 1.0e-3) }
+    }
+    // Superwhite and a slightly negative channel come back.
+    let wide: [f32; 4] = [1.09, 0.9, -0.05, 1.0]
+    let back = wide
+    hlg.decode_row(mut back)
+    assert back[0] > 10.0 && back[2] < 0.0
+    hlg.encode_row(mut back)
+    for i in 0..4 { assert (back[i] - wide[i]).abs() < 1.0e-5 }
+    let wild: [f32; 8] = [1.0e30, -1.0e30, 5.0, 1.0, std.f32.NAN, std.f32.INFINITY, 0.0, 1.0]
+    hlg.decode_row(mut wild)
+    for i in 0..8 { assert std.f32.is_finite(wild[i]) }
+    assert wild[4] == 0.0 && wild[5] == 0.0
+    hlg.encode_row(mut wild)
+    for i in 0..8 { assert std.f32.is_finite(wild[i]) }
 }

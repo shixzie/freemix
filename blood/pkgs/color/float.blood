@@ -1,11 +1,14 @@
 /// Row kernels between a declared signal and the canonical working light:
 /// linear BT.2020 RGB, premultiplied alpha, interleaved `f32` RGBA. Working
-/// value 1.0 is reference white, 100 cd/m2 for PQ.
+/// value 1.0 is reference white, 100 cd/m2 for PQ and HLG. HLG is read and
+/// written as the BT.2100 1000 cd/m2 display shows it, so its 75% white and
+/// PQ's 58% are the same 203 cd/m2.
 ///
 /// Signals here are range-expanded (0 black, 1 white; chroma centred on 0).
 /// Nothing clips: codes beyond nominal black and white, wide-gamut negatives
 /// and highlights all survive until a code is finally written. Only PQ, which
-/// is undefined past its ends, is held to [0, 1].
+/// is undefined past its ends, is held to [0, 1], and HLG, which is
+/// exponential, to twice its nominal range.
 namespace freemix.color
 
 /// Row-major 3x3 matrix in `f64`, so a round trip stays inside `f32` rounding.
@@ -96,6 +99,7 @@ pub struct FloatSignal {
     /// Working light per unit of the transfer function's own linear light.
     priv scale: f64
     priv bounded: bool
+    priv hlg: bool
     priv to_working: FloatMatrix
     priv from_working: FloatMatrix
     priv premultiplied: bool
@@ -109,6 +113,7 @@ pub fn FloatSignal.new(meta: freemix.types.ColorMetadata, alpha: freemix.types.A
         transfer: to_color_transfer(meta.transfer)
         scale: if pq { 100.0 } else { 1.0 }
         bounded: pq
+        hlg: meta.transfer == .Hlg
         to_working: float_primaries_matrix(meta.primaries, .Rec2020)
         from_working: float_primaries_matrix(.Rec2020, meta.primaries)
         premultiplied: alpha == .Premultiplied
@@ -127,7 +132,8 @@ priv fn float_alpha(a: f32) -> f32 {
 
 @inline @budget(max_heap_allocs: 0)
 priv fn signal_light(s: FloatSignal, v: f64) -> f64 {
-    let x = if s.bounded { std.f64.clamp(v, 0.0, 1.0) } else { v }
+    let x = if s.bounded { std.f64.clamp(v, 0.0, 1.0) }
+        else if s.hlg && std.f64.is_finite(v) { std.f64.clamp(v, -2.0, 2.0) } else { v }
     s.transfer.decode(x) * s.scale
 }
 
@@ -137,10 +143,32 @@ priv fn light_signal(s: FloatSignal, v: f64) -> f64 {
     s.transfer.encode(v)
 }
 
+// BT.2100 HLG reference OOTF, black at zero: display light = 1000 cd/m2 x
+// Ys^(1.2 - 1) x scene light. Ys is luminance, so one gain serves all three
+// channels and hue is kept; it commutes with the primaries matrix, so both
+// directions work on BT.2020. Mirrored through zero for wide-gamut negatives.
+priv const HLG_PEAK: f64 = 10.0
+priv const HLG_GAMMA: f64 = 1.2
+
+@inline @budget(max_heap_allocs: 0)
+priv fn working_luminance(r: f64, g: f64, b: f64) -> f64 { (0.2627 * r + 0.6780 * g + 0.0593 * b).abs() }
+
+/// Display light per unit of scene light.
+@inline @budget(max_heap_allocs: 0)
+priv fn hlg_gain(r: f64, g: f64, b: f64) -> f64 { HLG_PEAK * std.f64.pow(working_luminance(r, g, b), HLG_GAMMA - 1.0) }
+
+/// Scene light per unit of display light.
+@inline @budget(max_heap_allocs: 0)
+priv fn hlg_inverse_gain(r: f64, g: f64, b: f64) -> f64 {
+    let y = working_luminance(r, g, b) / HLG_PEAK
+    if y > 0.0 { std.f64.pow(y, 1.0 / HLG_GAMMA - 1.0) / HLG_PEAK } else { 0.0 }
+}
+
 @inline @budget(max_heap_allocs: 0)
 priv fn store_working(s: FloatSignal, mut row: [f32], i: u64, r: f64, g: f64, b: f64, a: f32) {
     let (x, y, z) = s.to_working.apply(r, g, b)
-    let k = a.to_f64()
+    // On straight light: coverage must not reach the OOTF.
+    let k = if s.hlg { a.to_f64() * hlg_gain(x, y, z) } else { a.to_f64() }
     row[i] = (x * k).to_f32()
     row[i + 1] = (y * k).to_f32()
     row[i + 2] = (z * k).to_f32()
@@ -185,7 +213,16 @@ pub fn FloatSignal.encode_row(s: FloatSignal, mut row: [f32]) {
             clear_pixel(mut row, i)
         } else {
             let k = a.to_f64()
-            let (r, g, b) = s.from_working.apply(row[i].to_f64() / k, row[i + 1].to_f64() / k, row[i + 2].to_f64() / k)
+            let x = row[i].to_f64() / k
+            let y = row[i + 1].to_f64() / k
+            let z = row[i + 2].to_f64() / k
+            if s.hlg {
+                let gain = hlg_inverse_gain(x, y, z)
+                x *= gain
+                y *= gain
+                z *= gain
+            }
+            let (r, g, b) = s.from_working.apply(x, y, z)
             let m: f64 = if s.premultiplied { k } else { 1.0 }
             row[i] = (light_signal(s, r) * m).to_f32()
             row[i + 1] = (light_signal(s, g) * m).to_f32()

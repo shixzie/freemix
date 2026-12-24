@@ -107,7 +107,7 @@ priv fn output_frame(
         }
     }
     if cache.linear.enabled {
-        match (try render_output_float(mut cache, show, project, sources, id, width, height, FloatOptions {})) {
+        match (try render_output_float(mut cache, show, project, sources, id, width, height, live_float())) {
             .Ok(frame) => {
                 cache.linear.pictures = cache.linear.pictures.saturating_add(1)
                 return move frame

@@ -100,7 +100,7 @@ priv fn set_picture(
         .Input { id } => source_frame(mut cache, c, show, project, sources, id, depth + 1)?
         .Scene { id } => scene_frame(mut cache, c, show, project, sources, id, depth + 1)?
     }
-    let ready = prepared_layer(mut cache, c, show, project, sources, layer, source, depth)?
+    let ready = prepared_owned(mut cache, c, show, project, sources, layer, move source, depth)?
     let f = graded_layer(mut cache, show, scene, layer.id, move ready)?
     if corners is .Some(at) { return .Some(SetPicture { plane: freemix.virtualset.saved_plane(at), frame: move f }) }
     let g = layer.geometry

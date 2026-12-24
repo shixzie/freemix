@@ -23,11 +23,27 @@ pub struct FloatOptions {
         primaries: .Rec709, transfer: .Rec709, matrix: .Bt709, range: .Full
     }
     pub tone_map: freemix.color.ToneMapPolicy = .None
+    /// For an SDR mix, bring PQ and HLG sources into the same display
+    /// range as the graphics before blending. An explicit whole-picture
+    /// curve takes precedence. `render_light` always keeps the raw light.
+    pub map_hdr_sources: bool = false
+    /// Ordered rounding on integer output, stable from tick to tick.
+    pub dither: bool = false
     pub siting: freemix.video.ChromaSiting = .Left
     /// The readers in this app label full-range RGBA8 as `BT709_LIMITED`.
     /// Leave this off to read exactly that label as full range. Every other
     /// label, and every other pixel format, is always believed.
     pub trust_rgba8_range: bool = false
+}
+
+priv fn live_float() -> FloatOptions { FloatOptions { map_hdr_sources: true, dither: true } }
+
+/// In the absence of mastering metadata assume a 1000-nit display for
+/// both HDR transfers. SDR reference white in working space is 100 nits.
+priv fn source_curve(options: FloatOptions, source: freemix.types.TransferFunction) -> freemix.color.ToneMapPolicy {
+    if !options.map_hdr_sources || !(options.tone_map is .None) || !(source is .Pq | .Hlg) { return .None }
+    if options.color.transfer is .Pq | .Hlg | .Linear { return .None }
+    .HdrToSdr { source, source_peak_nits: 1000.0, target_peak_nits: 100.0 }
 }
 
 /// Peak bytes of working pictures one render may hold.
@@ -89,6 +105,7 @@ priv fn float_decode(
     let mislabelled = eight && !run.options.trust_rgba8_range && format.color == freemix.types.BT709_LIMITED
     let range = if (own && eight) || mislabelled { freemix.types.SignalRange.Full } else { format.color.range }
     let signal = freemix.color.FloatSignal.new(format.color, .Straight)
+    let curve = source_curve(run.options, format.color.transfer)
     let out = freemix.compositor.FloatPicture.solid(width, height, [0.0, 0.0, 0.0, 0.0])
     let stride = width * 4
     let picked: Vec<u8> = []
@@ -114,17 +131,20 @@ priv fn float_decode(
                 for k in 0..4 { picked[x * 4 + k] = f.data[from + k] }
             }
             signal.decode_codes(table, picked, bytes, mut out.data[at..at + stride])
-            continue
+        } else {
+            freemix.video.float_signal_row(f, sy, range, run.options.siting, mut line) catch { e => fail float_video_failure(e) }
+            for x in 0..width {
+                let from = (r.x + std.num.min(x * r.width / width, r.width - 1)) * 4
+                for k in 0..4 { out.data[at + x * 4 + k] = line[from + k] }
+            }
+            if freemix.video.float_is_ycbcr(format.pixel) {
+                freemix.color.ycbcr_row_to_rgb(mut out.data[at..at + stride], format.color.matrix)
+            }
+            signal.decode_row(mut out.data[at..at + stride])
         }
-        freemix.video.float_signal_row(f, sy, range, run.options.siting, mut line) catch { e => fail float_video_failure(e) }
-        for x in 0..width {
-            let from = (r.x + std.num.min(x * r.width / width, r.width - 1)) * 4
-            for k in 0..4 { out.data[at + x * 4 + k] = line[from + k] }
+        if !(curve is .None) {
+            freemix.color.tone_map_working_row(curve, mut out.data[at..at + stride]) catch { _ => fail VideoError.Encode }
         }
-        if freemix.video.float_is_ycbcr(format.pixel) {
-            freemix.color.ycbcr_row_to_rgb(mut out.data[at..at + stride], format.color.matrix)
-        }
-        signal.decode_row(mut out.data[at..at + stride])
     }
     move out
 }
@@ -653,6 +673,7 @@ priv fn float_write(
         freemix.color.tone_map_working_row(options.tone_map, mut line) catch { _ => fail VideoError.Encode }
         signal.encode_row(mut line)
         if freemix.video.float_is_ycbcr(options.pixel) { freemix.color.rgb_row_to_ycbcr(mut line, options.color.matrix) }
+        if options.dither { freemix.color.dither_signal_row(mut line, y, options.pixel, options.color.range) }
         writer.push(line) catch { e => fail float_video_failure(e) }
     }
     (move writer).finish(c.rate.pts_ns(c.frame), freemix.sim.sim_frame_duration_ns(c.rate, c.frame)) catch { e => fail float_video_failure(e) }
@@ -669,13 +690,15 @@ pub fn render_float(
     float_write(c, options, p)?
 }
 
-/// The same picture before output encoding: linear BT.2020, for scopes and
-/// for writing one render in several formats with `encode_float`.
+/// Linear BT.2020 without display mapping, for scopes and for writing one
+/// render in several formats with `encode_float`. Source-specific curves
+/// require separate renders because they precede the blend.
 pub fn render_light(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64, options: FloatOptions,
 ) -> freemix.compositor.FloatPicture fails { VideoError } {
-    let (p, _) = float_bus(mut cache, options, show, project, sources, bus, width, height)?
+    let raw = FloatOptions { map_hdr_sources: false, ..options }
+    let (p, _) = float_bus(mut cache, raw, show, project, sources, bus, width, height)?
     move p
 }
 

@@ -1,0 +1,208 @@
+namespace freemix.live_video
+
+// The owned and vectorised paths must give the bytes of the borrowed and
+// scalar ones. Everything here is in memory, on the CPU raster.
+
+priv fn owned_canvas(w: u64, h: u64) -> Canvas {
+    Canvas { width: w, height: h, design: freemix.types.VideoDimensions { width: w, height: h },
+        rate: freemix.types.FPS_30, frame: 0 }
+}
+
+priv fn owned_noise(id: u64, w: u64, h: u64) -> freemix.types.RawVideo { noise_frame(id, w, h, false).frame.clone() }
+
+priv fn owned_grades() -> Vec<freemix.model.GradeValues> {
+    [freemix.model.GradeValues {},
+        freemix.model.GradeValues { exposure_millistops: 700 },
+        freemix.model.GradeValues { saturation_milli: 300, contrast_milli: 1400, temperature_kelvin: 4000 }].to_vec()
+}
+
+test "owned video: full-canvas overlays equal the scalar painter over any bus" (seed: u64, mut t: std.Tape) {
+    for w in 1..10 {
+        for h in 1..4 {
+            let c = owned_canvas(w, h)
+            let src: Vec<u8> = []
+            let bus: Vec<u8> = []
+            for _ in 0..w * h {
+                for _ in 0..3 { src.push(t.uint_span(0, 255).to_u8()) }
+                // Both ends of alpha as often as everything between them.
+                let kind = t.uint_span(0, 2)
+                src.push(if kind == 0 { 0u8 } else if kind == 1 { 255u8 } else { t.uint_span(0, 255).to_u8() })
+                for _ in 0..3 { bus.push(t.uint_span(0, 255).to_u8()) }
+                bus.push(255)
+            }
+            let full = freemix.compositor.LayerSpec { scale_width: w, scale_height: h }
+            assert covers_canvas(c, full, 255) && all_opaque(bus)
+            let expected = bus.clone()
+            paint_overlay(mut expected, src, c, full, 255)
+            let actual = bus.clone()
+            paint_on_bus(mut actual, src, c, full, 255)
+            assert actual == expected
+            // One transparent bus pixel, in the vector part or the tail.
+            let hole = t.uint_span(0, w * h - 1) * 4 + 3
+            bus[hole] = t.uint_span(0, 254).to_u8()
+            assert !all_opaque(bus)
+            expected = bus.clone()
+            paint_overlay(mut expected, src, c, full, 255)
+            actual = bus.clone()
+            paint_on_bus(mut actual, src, c, full, 255)
+            assert actual == expected
+        }
+    }
+}
+
+test "owned video: placed, bordered, masked and dimmed overlays stay on the scalar painter" {
+    let c = owned_canvas(9, 5)
+    let src = owned_noise(3, 9, 5)
+    let bus = owned_noise(4, 9, 5)
+    over_black(mut bus.data)
+    let full = freemix.compositor.LayerSpec { scale_width: 9, scale_height: 5 }
+    assert covers_canvas(c, full, 255) && !covers_canvas(c, full, 254) && !covers_canvas(c, full, 0)
+    let layers: Vec<freemix.compositor.LayerSpec> = [
+        freemix.compositor.LayerSpec { translation_x: 1, ..full.clone() },
+        freemix.compositor.LayerSpec { translation_y: -1, ..full.clone() },
+        freemix.compositor.LayerSpec { scale_width: 8, ..full.clone() },
+        freemix.compositor.LayerSpec { scale_height: 6, ..full.clone() },
+        freemix.compositor.LayerSpec { inset_border_width: 1, ..full.clone() },
+        freemix.compositor.LayerSpec { mask: .Some(freemix.compositor.RectMask.new(0, 0, 4, 5)), ..full.clone() },
+    ].to_vec()
+    for layer in layers {
+        assert !covers_canvas(c, layer, 255)
+        let expected = bus.data.clone()
+        paint_overlay(mut expected, src.data, c, layer, 255)
+        let actual = bus.data.clone()
+        paint_on_bus(mut actual, src.data, c, layer, 255)
+        assert actual == expected
+    }
+    let expected = bus.data.clone()
+    paint_overlay(mut expected, src.data, c, full, 131)
+    let actual = bus.data.clone()
+    paint_on_bus(mut actual, src.data, c, full, 131)
+    assert actual == expected
+}
+
+test "owned video: Program draws a full-frame graphic as the scalar painter does" {
+    let (show, project) = rig([])
+    let sources = [noise_frame(1, W, H, true), noise_frame(2, W, H, false)].to_vec()
+    for i in 0..2 { show.inputs[i].source = .Device { stable_key: "synthetic" } }
+    show.switcher.mixes[0].program = .Input(freemix.switcher.input(1))
+    show.switcher.overlays[0].take(freemix.switcher.input(2))
+    for strength in [255u8, 254u8] {
+        show.switcher.overlays[0].opacity = strength
+        let expected = sources[0].frame.data.clone()
+        let layer = freemix.compositor.LayerSpec { scale_width: W, scale_height: H }
+        paint_overlay(mut expected, sources[1].frame.data, owned_canvas(W, H), layer, strength)
+        assert render(mut Cache.new(), show, project, sources, .Program, W, H)?.data == expected
+    }
+}
+
+test "owned video: grades in place equal the copying grades and share their compiled tables" {
+    let id = freemix.types.InputId { value: 2 }
+    let scene = freemix.types.SceneId { value: 5 }
+    let layer = freemix.types.LayerId { value: 3 }
+    let source = owned_noise(2, 33, 7)
+    for values in owned_grades() {
+        let show = test_show()
+        let choice: freemix.model.GradeSource = .Inline { values }
+        show.grading.program = .Some(choice)
+        show.grading.inputs.push(freemix.model.InputGradeAssignment { input: id, source: choice })
+        show.grading.layers.push(freemix.model.LayerGradeAssignment {
+            target: freemix.model.SceneLayerRef { scene, layer }, source: choice })
+        let grade = resolve_grade(show.grading, choice)?
+        let grades = freemix.render.GradeSet.new()
+        grades.set_program(grade, 0)
+        grades.set_input(id.value, grade, 0)
+        grades.set_layer(scene.value, layer.value, grade, 0)
+        let cache = Cache.new()
+        let program = program_graded(mut cache, show, source.clone())?
+        let input = grade_source(mut cache, show, id, source.clone())?
+        let own = graded_layer(mut cache, show, scene, layer, source.clone())?
+        let compiled: u64 = if grade.is_identity() { 0 } else { 3 }
+        assert cache.grades.compiles == compiled && cache.grades.reuses == 0
+        assert program == freemix.render.grade_program_frame(mut cache.grades, grades, source)?
+        assert input == freemix.render.grade_input_frame(mut cache.grades, grades, id.value, source, false)?
+        assert own == freemix.render.grade_layer_frame(mut cache.grades, grades, scene.value, layer.value, source)?
+        assert cache.grades.compiles == compiled && cache.grades.reuses == compiled
+        assert (program == source) == grade.is_identity()
+        for i in 0..231u64 { assert program.data[i * 4 + 3] == source.data[i * 4 + 3] }
+    }
+}
+
+test "owned video: crops copy exact rows and an uncropped frame passes through whole" {
+    let source = owned_noise(6, 13, 9)
+    source.keyframe = false
+    source.pts_ns = 77
+    assert cropped(source, .None) == source && cropped_owned(source.clone(), .None) == source
+    for r in [freemix.compositor.CropRect.new(0, 0, 13, 9), freemix.compositor.CropRect.new(12, 8, 1, 1),
+        freemix.compositor.CropRect.new(3, 2, 7, 5)] {
+        let cut = cropped(source, .Some(r))
+        assert cut == cropped_owned(source.clone(), .Some(r))
+        assert cut.format.dims == freemix.types.VideoDimensions { width: r.width, height: r.height }
+        assert cut.pts_ns == 77 && cut.data.len() == r.width * r.height * 4
+        for y in 0..r.height {
+            for x in 0..r.width {
+                assert freemix.compositor.pixel_at(cut.data, (y * r.width + x) * 4) ==
+                    freemix.compositor.pixel_at(source.data, ((r.y + y) * 13 + r.x + x) * 4)
+            }
+        }
+    }
+}
+
+test "owned video: keyed, masked and effect layers prepare alike from a borrowed or an owned source" {
+    let (show, project) = rig([box(0, 0, 64, 32)].to_vec())
+    show.inputs[2].source = .Device { stable_key: "key" }
+    let sources = [noise_frame(3, W, H, false)].to_vec()
+    let source = owned_noise(2, W, H)
+    let before = source.clone()
+    let c = begin(mut Cache.new(), show, project, W, H)?
+    let plain = show.scenes[0].layers[0].clone()
+    let looks: Vec<freemix.model.Layer> = []
+    let chroma = plain.clone()
+    chroma.key = .Some(.Chroma(freemix.model.ChromaLayerKey { refinement: freemix.model.KeyRefinement { choke: 1 } }))
+    looks.push(move chroma)
+    let fill = plain.clone()
+    fill.key = .Some(.Fill(freemix.model.FillLayerKey { key_input: freemix.switcher.input(3) }))
+    looks.push(move fill)
+    let shaped = plain.clone()
+    shaped.mask = .Some(freemix.model.RectMask { x: 8, y: 4, width: 30, height: 20, invert: true })
+    shaped.effects = [freemix.model.LayerEffect { name: "brightness_contrast", parameters: [-100, 0] }].to_vec()
+    looks.push(move shaped)
+    provide { Raster.Cpu } {
+        for look in looks {
+            for crop in [Option<freemix.model.CropRect>.None, .Some(freemix.model.CropRect { x: 5, y: 3, width: 41, height: 23 })] {
+                let layer = look.clone()
+                layer.crop = crop
+                let cache = Cache.new()
+                let _ = begin(mut cache, show, project, W, H)?
+                let kept = prepared_layer(mut cache, c, show, project, sources, layer, source, 0)?
+                assert source == before && kept.data != source.data
+                assert kept == prepared_owned(mut cache, c, show, project, sources, layer, source.clone(), 0)?
+            }
+        }
+    }
+}
+
+test "owned video: moving transitions equal the renderer fed separate copies" {
+    let (show, project) = rig([])
+    let sources = [noise_frame(1, W, H, false), noise_frame(2, W, H, false)].to_vec()
+    for i in 0..2 { show.inputs[i].source = .Device { stable_key: "synthetic" } }
+    let left = sources[0].frame.data.clone()
+    let right = sources[1].frame.data.clone()
+    over_black(mut left)
+    over_black(mut right)
+    let a = freemix.switcher.MixSource.Input(freemix.switcher.input(1))
+    let b = freemix.switcher.MixSource.Input(freemix.switcher.input(2))
+    let kinds: [freemix.switcher.TransitionKind; 5] = [.Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom]
+    let cache = Cache.new()
+    for kind in kinds {
+        let .Some(shape) = geometric(kind) else { assert false; return }
+        let run = freemix.switcher.TransitionRun.for_mix(kind, a, b, 7)
+        for step in [1u32, 4u32, 6u32] {
+            run.elapsed_frames = step
+            show.switcher.mixes[0].transition = .Some(run)
+            let expected = geometric_frame(owned_canvas(W, H), shape, left.clone(), right.clone(),
+                run.mix_numerator(), run.duration_frames)?
+            for i in 0..W * H { expected[i * 4 + 3] = 255 }
+            assert render(mut cache, show, project, sources, .Program, W, H)?.data == expected
+        }
+    }
+}

@@ -1,0 +1,40 @@
+/// Ordered dither for the final reduction to integer codes.
+///
+/// Each pixel is nudged by less than half a code, by a fixed 8x8 pattern whose
+/// mean is zero. A level between two codes becomes the right mix of both, so
+/// slow ramps do not band. A level already on a code stays on it, so 8-bit
+/// pictures that were not changed still pass through unchanged.
+namespace freemix.color
+
+/// Offset in codes at (x, y): 64 even steps inside +-0.4922 (Bayer order).
+@inline @budget(max_heap_allocs: 0)
+pub fn dither_offset(x: u64, y: u64) -> f64 {
+    let a = (x ^ y) & 7
+    let b = y & 7
+    let rank = ((a & 1) << 5) | ((b & 1) << 4) | ((a & 2) << 2) | ((b & 2) << 1) | ((a & 4) >> 1) | ((b & 4) >> 2)
+    (rank.to_f64() + 0.5) / 64.0 - 0.5
+}
+
+/// Dithers one straight-alpha signal row for `format` and `range`, in place.
+/// Call it last, just before the codes are rounded. `y` is the picture line.
+///
+/// Red, green and blue share an offset, so a grey stays grey. YCbCr formats
+/// are dithered in luma only: 4:2:0 averages chroma after this. Alpha,
+/// transparent pixels and float formats are left alone. The pattern does not
+/// move between frames, so a still picture stays still.
+@budget(max_heap_allocs: 0)
+pub fn dither_signal_row(mut row: [f32], y: u64, format: freemix.types.PixelFormat, range: freemix.types.SignalRange) {
+    if format is .Rgba16F | .Rgba32F { return }
+    let ten = format == .P010
+    // Codes from black to white.
+    let steps: f64 = if range == .Full { if ten { 1023.0 } else { 255.0 } } else if ten { 876.0 } else { 219.0 }
+    let channels: u64 = if format is .Rgba8 | .Bgra8 | .Argb8 { 3 } else { 1 }
+    let i: u64 = 0
+    while i + 4 <= row.len() {
+        if row[i + 3] > 0.0 {
+            let nudge = dither_offset(i / 4, y) / steps
+            for k in 0..channels { row[i + k] = (row[i + k].to_f64() + nudge).to_f32() }
+        }
+        i += 4
+    }
+}

@@ -1,0 +1,70 @@
+namespace freemix.color
+
+// Nearest code, halves up, as the writer rounds.
+priv fn dt_code(v: f32, black: f64, steps: f64) -> i64 { std.f64.floor(v.to_f64() * steps + black + 0.5).to_i64() }
+
+test "hdr float: the dither pattern is 64 distinct centred steps below half a code" {
+    let seen: [bool; 64] = [false; 64]
+    let sum = 0.0
+    for y in 0..8 {
+        for x in 0..8 {
+            let d = dither_offset(x, y)
+            assert d.abs() < 0.4923 && d == dither_offset(x + 8, y + 16)
+            let rank = ((d + 0.5) * 64.0).to_i64().to_u64()
+            assert !seen[rank]
+            seen[rank] = true
+            sum += d
+        }
+    }
+    assert sum == 0.0
+    // The first Bayer row, in 64ths.
+    let first: [f64; 4] = [0.5, 32.5, 8.5, 40.5]
+    for x in 0..4 { assert dither_offset(x, 0) == first[x] / 64.0 - 0.5 }
+}
+
+test "hdr float: dither keeps every exact code and averages the levels between them" {
+    let cases: [(freemix.types.PixelFormat, freemix.types.SignalRange, f64, f64); 4] = [
+        (.Rgba8, .Full, 0.0, 255.0), (.Bgra8, .Limited, 16.0, 219.0), (.P010, .Limited, 64.0, 876.0), (.P010, .Full, 0.0, 1023.0)]
+    for case in cases {
+        let steps = case.3
+        for code in 0..=steps.to_i64().to_u64() {
+            for y in 0..8 {
+                let row: Vec<f32> = Vec.filled(32, (code.to_f64() / steps).to_f32())
+                dither_signal_row(mut row, y, case.0, case.1)
+                for x in 0..8 { assert dt_code(row[x * 4], case.2, steps) == code.to_i64() + case.2.to_i64() }
+            }
+        }
+        // Rounding alone misses these by up to half a code.
+        for part in 0..=16 {
+            let level = 100.0 + part.to_f64() / 16.0
+            let sum = 0i64
+            for y in 0..8 {
+                let row: Vec<f32> = Vec.filled(32, (level / steps).to_f32())
+                dither_signal_row(mut row, y, case.0, case.1)
+                for x in 0..8 { sum += dt_code(row[x * 4], case.2, steps) }
+            }
+            assert (sum.to_f64() / 64.0 - case.2 - level).abs() <= 1.0 / 64.0
+        }
+    }
+}
+
+test "hdr float: dither leaves alpha, chroma, transparent pixels and float formats alone" {
+    let start: [f32; 8] = [0.4, 0.4, 0.4, 0.5, 0.3, 0.2, 0.1, 0.0]
+    for format in [freemix.types.PixelFormat.Rgba8, freemix.types.PixelFormat.Bgra8, freemix.types.PixelFormat.Argb8] {
+        let row = start
+        dither_signal_row(mut row, 3, format, .Full)
+        assert row[0] != 0.4 && row[0] == row[1] && row[1] == row[2] && row[3] == 0.5
+        for i in 4..8 { assert row[i] == start[i] }
+    }
+    for format in [freemix.types.PixelFormat.Nv12, freemix.types.PixelFormat.I420, freemix.types.PixelFormat.P010, freemix.types.PixelFormat.Gray8] {
+        let row = start
+        dither_signal_row(mut row, 3, format, .Limited)
+        assert row[0] != 0.4
+        for i in 1..8 { assert row[i] == start[i] }
+    }
+    for format in [freemix.types.PixelFormat.Rgba16F, freemix.types.PixelFormat.Rgba32F] {
+        let row = start
+        dither_signal_row(mut row, 3, format, .Full)
+        assert row == start
+    }
+}
