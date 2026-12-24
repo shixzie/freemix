@@ -314,8 +314,9 @@ priv fn audit_effect(kind: str) -> Option<AuditEffect> {
         "switcher_event" | "strip_changed" | "bus_changed" | "master_changed" | "media_changed" | "media_state_changed"
             | "media_list_item_changed" | "clock_changed" | "cue_fired" | "cue_state_changed" | "cue_budget_exhausted"
             | "title_taken" | "title_off_air" | "title_playback_changed" | "input_frozen_changed" | "shortcut_fired"
-            | "script_started" | "script_fault" | "script_budget_exhausted" | "script_stopped" | "outcome" => .Some(.Live),
-        "grade_changed" | "cue_list_set" | "media_configured" | "media_settings_changed" | "input_video_delay_changed" => .Some(.Edit),
+            | "script_started" | "script_fault" | "script_budget_exhausted" | "script_stopped" | "overlay_queue_changed"
+            | "outcome" => .Some(.Live),
+        "cue_list_set" | "media_configured" | "media_settings_changed" | "input_video_delay_changed" => .Some(.Edit),
         "scene_layer_changed" | "scene_flatten_changed" => .Some(.Scenes),
         // The last one of a title in a batch has a public payload, and an
         // added title comes with its input, which has the edit history.
@@ -374,7 +375,10 @@ priv fn note_payload(mut b: EditorBatch, payload: freemix.protocol.EventPayload)
             b.titles.push(.Inputs { change: change.clone() })
         }
         .SceneLayoutChanged { change, .. } => b.scenes.push(.Layout { change: change.clone() }),
-        .VirtualSetChanged { .. } | .AnimationChanged { owner: .Scene { .. }, .. } => note_audit(mut b, .Scenes),
+        .VirtualSetChanged { .. } | .SceneLifecycleChanged { .. } | .AnimationChanged { owner: .Scene { .. }, .. } =>
+            note_audit(mut b, .Scenes),
+        .DspChanged { .. } => { b.mixer.reread = true }
+        .GradeChanged { .. } | .TriggerEditChanged { .. } => { b.edited = true }
         .AnimationChanged { owner: .Title { input }, .. } => b.animated_titles.push(input),
         .TitleChanged { change, .. } => b.titles.push(.Fields { change: change.clone() }),
         .ShortcutChanged { change, .. } => { if !(change is .Fired { .. }) { b.shortcuts = true } }
@@ -382,7 +386,7 @@ priv fn note_payload(mut b: EditorBatch, payload: freemix.protocol.EventPayload)
             | .SecondaryMixChanged { .. } | .StingerSlotsChanged { .. } | .ScriptChanged { .. } | .ScriptRemoved { .. }
             | .ReelChanged { .. } | .ReelRemoved { .. } => { b.edited = true }
         .CueChanged { status: .Some(row), frame } => b.cues.push(.Status { status: row.clone(), frame })
-        // The lists themselves were edited, and the event has no history.
+        // A changed definition needs a fresh index, even if it no longer exists.
         .CueChanged { status: .None, .. } => {
             b.edited = true
             b.cues.push(.Lists)

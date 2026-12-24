@@ -225,8 +225,8 @@ test "editor session: live, audio, script and audit events do not reconnect" {
             [es_public(.MixerChanged { change: mixer, history: es_history(1) }), es_event("strip_changed", "{}")],
             [es_public(.ScriptRunChanged { script: 1, frame: 4, run: .Idle }), es_event("script_fault", "{}"), es_event("cue_budget_exhausted", "{}")],
             [es_event("script_stopped", "{}")], [es_event("script_budget_exhausted", "{}")], [es_event("input_frozen_changed", "{}")],
-            // An edit that names no history of its own, beside one that does.
-            [es_event("grade_changed", "{}"), es_public(.ShortcutChanged { change: .Set { row: es_shortcut(4) }, total: 2, history: es_history(3) })],
+            [es_public(.GradeChanged { change: freemix.protocol.GradeDeskChange { target: .Program }, history: es_history(3) }),
+                es_public(.ShortcutChanged { change: .Set { row: es_shortcut(4) }, total: 2, history: es_history(3) })],
         ]
         for i in 0..quiet.len() {
             inject(es_batch(6 + i, quiet[i].clone()))?
@@ -240,7 +240,7 @@ test "editor session: live, audio, script and audit events do not reconnect" {
         s.step(target()?, 9_000)
         assert s.view().online && s.editors.scenes.revision() == 13 && s.editors.titles.revision() == 13
     }
-    for kind in ["grade_changed", "undo", "lock_changed", "something_new", "script_changed"] {
+    for kind in ["cue_list_set", "undo", "lock_changed", "something_new", "script_changed"] {
         provide { freemix.client.ClientTransport.Memory } {
             let s = es_start(.Admin)?
             let row = if kind == "script_changed" { es_public(.ScriptChanged { script: 1, script_name: "A", source: "" }) } else { es_event(kind, "{}") }

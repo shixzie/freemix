@@ -1,0 +1,30 @@
+namespace freemix.ui
+
+// Needs `UiInputEntry.frozen` and the live gate in `queue_input_edit`.
+test "input freeze: Studio gates it as live control, sends the seen revision and reads the held state back" {
+    let model = t_studio_ready()
+    let id = wire_input(input_from_u64(2))
+    let freeze = StudioMsg.Inputs(.Freeze { input: id, frozen: true })
+    assert update(update(model, .RoleGranted { role: .Graphics }).model, freeze).refused
+    // Padlocks stop edits, not live control.
+    model.edit_locks_project = true
+    model.edit_locks_inputs = [input_from_wire(id)]
+    let sent = update(model, freeze)
+    assert !sent.refused && sent.commands.len() == 1 && sent.commands[0].expected_revision == .Some(3)
+    assert !sent.model.inputs[1].frozen
+    let row = t_input_status(2, "Cam 2")
+    let held = apply_server_message(sent.model, input_event(4, .Updated {
+        row: freemix.protocol.InputUpdate { row: row.clone(), frozen: true }, replaced: false }), 10).model
+    assert held.inputs[1].frozen && !held.inputs[0].frozen && !held.inputs[1].lifecycle.paused
+    // A change to another row must not lose it.
+    let other = apply_server_message(held, input_event(5, .Renamed { input: wire_input(input_from_u64(1)), name: "Wide" }), 11).model
+    assert other.inputs[0].name == "Wide" && other.inputs[1].frozen
+    row.lifecycle.closed = true
+    let closed = apply_server_message(other, input_event(6, .Updated {
+        row: freemix.protocol.InputUpdate { row }, replaced: false }), 12).model
+    assert !closed.inputs[1].frozen && update(closed, freeze).refused
+    let snapshot = t_snapshot(7)
+    snapshot.frozen_inputs = [wire_input(input_from_u64(3))]
+    let fresh = apply_server_message(closed, .Snapshot(snapshot), 13).model
+    assert fresh.inputs[2].frozen && !fresh.inputs[1].frozen
+}

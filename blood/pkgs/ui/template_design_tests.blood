@@ -1,0 +1,91 @@
+namespace freemix.ui
+
+priv fn tdu_white() -> freemix.protocol.WireDesignColor { freemix.protocol.WireDesignColor { red: 255, green: 255, blue: 255, alpha: 255 } }
+
+priv fn tdu_box(id: u64, x: i32, y: i32, width: u32, height: u32, z: i32) -> freemix.protocol.WireDesignElement {
+    freemix.protocol.WireDesignElement { id, name: "Box ${id}", x, y, width, height, z, visible: true, opacity: 255,
+        style: freemix.protocol.WireDesignStyle { family: "Sans", weight: .Regular, size: 20, color: tdu_white(), spacing: 0,
+            line_height: 0, horizontal: .Start, vertical: .Start, fit_min: 0, width_permille: 1_000, max_lines: 0, ellipsis: "" },
+        kind: .Shape { shape: .Rectangle, fill: tdu_white(), stroke: tdu_white(), stroke_width: 0, radius: 10 } }
+}
+
+/// Boxes 1 and 2 overlap; 2 is on top and alone in group 1.
+priv fn tdu_designer() -> TitleDesigner {
+    let sheet = freemix.protocol.TitleDesignSheet.new(freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "42",
+        state_epoch: 1, log_id: "log-1" }, freemix.protocol.WireInputId { value: 3 })
+    sheet.elements = [tdu_box(1, 100, 100, 100, 40, 0), tdu_box(2, 150, 110, 100, 40, 5), tdu_box(3, 500, 300, 20, 20, 1)]
+    sheet.groups = [freemix.protocol.WireDesignGroup { id: 1, name: "Top", elements: [2], visible: true, opacity: 255 }]
+    sheet.overview = .Some(freemix.protocol.TitleDesignOverview { name: "Lower", width: 640, height: 360, background: tdu_white(),
+        fonts: [], elements: 3, fields: 0, groups: 1 })
+    TitleDesigner.new(sheet)
+}
+
+priv fn tdu_put(edits: [freemix.protocol.WireDesignEdit], i: u64) -> freemix.protocol.WireDesignElement {
+    if i < edits.len() && edits[i] is .PutElement { element } { return element.clone() }
+    tdu_box(0, 0, 0, 0, 0, 0)
+}
+
+test "title author: a click finds the topmost shown element" {
+    let d = tdu_designer()
+    assert d.hit(160, 120) == .Some(2) && d.hit(110, 105) == .Some(1) && d.hit(10, 10).is_none()
+    d.sheet.groups[0].visible = false
+    assert d.hit(160, 120) == .Some(1)
+    d.pick(.Some(1), false)
+    d.pick(.Some(2), true)
+    d.pick(.Some(99), true)
+    assert d.selected == [1u64, 2].to_vec() && d.frame() == .Some(DesignerBox { x: 100, y: 100, width: 150, height: 50 })
+    d.pick(.Some(1), true)
+    assert d.selected == [2u64].to_vec()
+    d.pick(.None, false)
+    assert d.selected.is_empty() && d.frame().is_none()
+}
+
+test "title author: a drag moves or stretches the selection and snaps to the canvas" {
+    let d = tdu_designer()
+    d.pick(.Some(1), false)
+    d.drag = .Some(DesignerDrag { handle: .Move, dx: -95, dy: 30 })
+    let free = d.clone()
+    let moved = tdu_put(free.drop_drag(false), 0)
+    assert moved.x == 5 && moved.y == 130 && moved.width == 100 && free.drag.is_none()
+    let snapped = tdu_put(d.drop_drag(true), 0)
+    assert snapped.x == 0 && snapped.y == 130
+    d.pick(.Some(2), true)
+    d.drag = .Some(DesignerDrag { handle: .BottomRight, dx: 150, dy: -40 })
+    let edits = d.drop_drag(false)
+    assert edits.len() == 2
+    let a = tdu_put(edits, 0)
+    let b = tdu_put(edits, 1)
+    assert a.x == 100 && a.width == 200 && b.x == 200 && b.width == 200 && a.y == 100 && a.height == 8
+    // Corners stay round only as far as the smaller box allows.
+    assert a.kind is .Shape { radius: 4, .. }
+    d.drag = .Some(DesignerDrag { handle: .TopLeft, dx: 9_999, dy: 9_999 })
+    assert d.dragged(false) == .Some(DesignerBox { x: 249, y: 149, width: 1, height: 1 })
+    d.drag = .Some(DesignerDrag { handle: .Move, dx: 0, dy: 0 })
+    assert d.drop_drag(false).is_empty()
+}
+
+test "title author: aligning, stacking, copying, grouping and deleting make valid commands" {
+    let d = tdu_designer()
+    d.pick(.Some(3), false)
+    assert tdu_put(d.align(.Center), 0).x == 310 && tdu_put(d.align(.Bottom), 0).y == 340
+    d.pick(.Some(1), true)
+    let left = d.align(.Left)
+    assert left.len() == 1 && tdu_put(left, 0).id == 3 && tdu_put(left, 0).x == 100
+    let front = d.restack(true)
+    assert tdu_put(front, 0).id == 1 && tdu_put(front, 0).z == 6 && tdu_put(front, 1).id == 3 && tdu_put(front, 1).z == 7
+    let back = d.restack(false)
+    assert tdu_put(back, 0).z == 3 && tdu_put(back, 1).z == 4
+    assert d.duplicate_selected() == [freemix.protocol.WireDesignEdit.CopyElement { id: 3, new_id: 4 }, .CopyElement { id: 1, new_id: 5 }].to_vec()
+    assert d.group_selected("Pair")[0] is .PutGroup { group } && group.id == 2 && group.elements == [3u64, 1].to_vec()
+    assert d.delete_selected().len() == 2
+    let none: Vec<freemix.protocol.WireDesignEdit> = []
+    assert d.send(none).is_none() && d.send(front).is_some() && d.waiting
+    // One command at a time; an answer or a new sheet opens the canvas again.
+    assert d.delete_selected().is_empty() && d.send(front).is_none()
+    d.refused()
+    assert d.can_edit()
+    let next = d.sheet.clone()
+    next.elements = [next.elements[0].clone()]
+    d.show_sheet(next)
+    assert d.selected == [1u64].to_vec() && !d.can_edit()
+}

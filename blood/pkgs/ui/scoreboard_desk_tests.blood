@@ -1,0 +1,63 @@
+namespace freemix.ui
+
+priv fn sbu_state() -> freemix.protocol.TitleState {
+    let fields: Vec<freemix.protocol.TitleFieldState> = []
+    let values: [(str, freemix.protocol.WireTitleValue); 4] = [("Home score", .Number { value: 4 }), ("Away score", .Text { text: "2" }),
+        ("Logo", .Image { asset: .None }), ("Clock", .Text { text: "" })]
+    for i in 0..values.len() {
+        fields.push(freemix.protocol.TitleFieldState { field: freemix.protocol.WireTitleFieldId { value: i + 1 }, name: values[i].0.clone(),
+            exposed: true, revision: i, value: values[i].1.clone() })
+    }
+    freemix.protocol.TitleState { input: freemix.protocol.WireInputId { value: 2 }, name: "Score", field_revision: 9, offset: 0, total: 4, fields }
+}
+
+priv fn sbu_row(kind: freemix.protocol.ClockDeskKind, state: freemix.protocol.ProductionClockState) -> freemix.protocol.ClockDeskRow {
+    let definition = freemix.protocol.ClockDeskDefinition { clock: 3, name: "Game", kind }
+    freemix.protocol.ClockDeskRow { fingerprint: definition.fingerprint(), definition, state, value_ms: .Some(60_000), text: "00:01:00" }
+}
+
+test "scoreboard desk: an edit names the revision that was read and where the title is shown" {
+    let state = sbu_state()
+    let actions = [freemix.titles.ScoreboardAction.AdjustScore { side: .Home, delta: 2 }]
+    let .Ok(.Fields { input, base_revision, require, fields }) = scoreboard_desk_command(state, ScoreboardAir { channels: 1 }, .Soccer, actions) else { return assert false }
+    assert input.value == 2 && base_revision == 9 && require == .OnAir && fields.len() == 1 && fields[0].value == .Number { value: 6 }
+    let .Ok(.Fields { require: rest, .. }) = scoreboard_desk_command(state, ScoreboardAir {}, .Soccer, actions) else { return assert false }
+    assert rest == .OffAir
+    assert scoreboard_desk_command(state, ScoreboardAir { program: true }, .Soccer, actions).is_err()
+    assert scoreboard_desk_command(state, ScoreboardAir { channels: 2 }, .Soccer, actions).is_err()
+    let .Ok(.Fields { fields: bound, .. }) = scoreboard_desk_bind(state, ScoreboardAir {}, "Game") else { return assert false }
+    assert bound[0].field.value == 4 && bound[0].value == .Text { text: "Game" }
+    // Half a title is never edited from.
+    state.total = 5
+    assert scoreboard_desk_command(state, ScoreboardAir {}, .Soccer, actions).is_err()
+}
+
+test "scoreboard desk: refusals have words in both languages" {
+    let whys: Vec<freemix.titles.ScoreboardDeskError> = [.Unchanged { limit: true }, .Unchanged { limit: false }, .ClockElsewhere, .Rules { why: .ControlCharacter },
+        .Rules { why: .TextTooLong { maximum: 64 } }, .Rules { why: .InvalidRules }, .Rules { why: .PeriodOutOfRange { period: 9, maximum: 4 } }]
+    for part in freemix.titles.SCOREBOARD_PARTS {
+        whys.push(.Missing { part })
+        whys.push(.Doubled { part })
+        whys.push(.Unreadable { part })
+        // The name in a refusal is one that the title may use.
+        assert freemix.titles.scoreboard_part(scoreboard_part_name(part).en) == .Some(part)
+        assert freemix.titles.scoreboard_part(scoreboard_part_name(part).es) == .Some(part)
+    }
+    for why in whys {
+        let words = scoreboard_desk_words(why)
+        assert !words.en.is_empty() && !words.es.is_empty() && words.en != words.es
+    }
+}
+
+test "scoreboard desk: clock commands carry the fingerprint and respect the timer" {
+    let down = freemix.protocol.ClockDeskKind.CountDown { preset_ms: 600_000 }
+    let row = sbu_row(down, .Paused)
+    assert scoreboard_clock_command(row, .Start) == .Ok(.Operate { clock: 3, fingerprint: row.fingerprint, operation: .Start })
+    assert scoreboard_clock_command(row, .Pause).is_err() && scoreboard_clock_command(sbu_row(down, .Running), .Start).is_err()
+    assert scoreboard_clock_command(sbu_row(down, .Expired), .Start).is_err() && scoreboard_clock_command(sbu_row(down, .Expired), .Reset).is_ok()
+    assert scoreboard_clock_command(row, .Set { value_ms: -1 }).is_err()
+    assert scoreboard_clock_command(sbu_row(.CountUp { preset_ms: 0, limit_ms: .Some(90_000) }, .Paused), .Set { value_ms: 90_001 }).is_err()
+    assert scoreboard_clock_command(sbu_row(.TimeOfDay { utc_offset_minutes: 0 }, .Running), .Pause).is_err()
+    assert scoreboard_time("12:30") == .Some(750_000) && scoreboard_time("0:09,5") == .Some(9_500) && scoreboard_time("1:05:00") == .Some(3_900_000)
+    for bad in ["", "1:60", ":", "-5", "1:2:3:4", "1.2.3", "9999999", "é"] { assert scoreboard_time(bad).is_none() }
+}

@@ -1,0 +1,60 @@
+namespace freemix.ui
+
+priv fn teu_rule(rule: u64, enabled: bool = true) -> freemix.protocol.TriggerEditRule {
+    freemix.protocol.TriggerEditRule { rule, event: .TransitionIn, shortcut: 3, enabled }
+}
+
+priv fn teu_view(rules: Vec<freemix.protocol.TriggerEditRule>) -> TriggerDeskView {
+    let sheet = freemix.protocol.TriggerEditSheet { input: 2, generation: 4, fingerprint: freemix.protocol.trigger_edit_fingerprint(rules.view_of()),
+        locked: false, next_rule: 9, rows: rules.map { rule =>
+            freemix.protocol.TriggerEditRow { rule: rule.clone(), state: if rule.enabled { .Held } else { .Disabled } }
+        } }
+    let server = freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "log" }
+    let msg = freemix.protocol.TriggerEditMessage { request_id: "q1", server: server.clone(), revision: 7, reply: .Sheet { sheet: sheet.clone() } }
+    let .Some(view) = TriggerDeskView.from_message(msg) else {
+        assert false
+        return TriggerDeskView { server, revision: 0, sheet }
+    }
+    view
+}
+
+priv fn teu_gate(role: freemix.protocol.Role) -> ControlGate { ControlGate.new(.Ready, true, session_permissions_for_role(role)) }
+
+test "trigger edit: Studio commands name what was read and refuse what cannot be sent" {
+    let view = teu_view([teu_rule(1), teu_rule(2, false)])
+    let editor = teu_gate(.Graphics)
+    let .Ok(add) = trigger_desk_send(view, editor, .Add { event: .Completed, shortcut: 5 }) else { assert false; return }
+    assert add.revision == 7 && add.command.generation == 4 && add.command.fingerprint == view.sheet.fingerprint && add.command.rule() == 9
+    let .Ok(on) = trigger_desk_send(view, editor, .Enable { rule: 2, enabled: true }) else { assert false; return }
+    assert on.command.operation == .Replace { rule: teu_rule(2) }
+    let bad: Vec<TriggerDeskIntent> = [
+        .Save { rule: teu_rule(1) }, .Save { rule: teu_rule(5) }, .Enable { rule: 1, enabled: true }, .Move { rule: 1, index: 0 },
+        .Move { rule: 1, index: 2 }, .Remove { rule: 5 }, .Add { event: .PlaybackTime { frames: 0 }, shortcut: 5 },
+    ]
+    for intent in bad { assert trigger_desk_send(view, editor, intent).is_err() }
+    assert trigger_desk_send(view, teu_gate(.Operator), .Remove { rule: 1 }).is_err()
+    view.sheet.locked = true
+    assert trigger_desk_send(view, editor, .Remove { rule: 1 }).is_err()
+    view.sheet.locked = false
+    view.sheet.next_rule = 0
+    assert trigger_desk_send(view, editor, .Add { event: .Completed, shortcut: 5 }).is_err()
+}
+
+test "trigger edit: Studio arms only for an operator and only rules without an issue" {
+    let view = teu_view([teu_rule(1), teu_rule(2, false)])
+    let operator = teu_gate(.Operator)
+    let .Ok(.Arm { input, revision, fingerprint, .. }) = trigger_arm_action(view, operator) else { assert false; return }
+    assert input == 2 && revision == 7 && fingerprint == view.sheet.fingerprint
+    assert trigger_arm_action(view, teu_gate(.Graphics)).is_err() && trigger_disarm_action(view, teu_gate(.Graphics)).is_err()
+    // An issue of a rule that is off holds nothing up.
+    view.sheet.rows[1].issue = .Some("unknown_shortcut")
+    assert trigger_arm_action(view, operator).is_ok()
+    view.sheet.rows[0].issue = .Some("shortcut_forbidden")
+    assert trigger_arm_action(view, operator).is_err() && trigger_disarm_action(view, operator) == .Ok(.Disarm { input: 2 })
+    view.sheet.rows[0].issue = .None
+    view.sheet.rows[0].state = .Armed
+    assert trigger_arm_action(view, operator).is_err()
+    view.sheet.rows[0].state = .Stopped
+    assert trigger_arm_action(view, operator).is_ok()
+    assert trigger_arm_action(teu_view([teu_rule(2, false)]), operator).is_err()
+}

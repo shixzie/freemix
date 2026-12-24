@@ -1,0 +1,176 @@
+namespace freemix.ui
+
+priv fn gdu_values() -> freemix.protocol.GradeDeskValues {
+    freemix.protocol.GradeDeskValues { exposure: 200, contrast: 1_100, saturation: 900, temperature: 7_203, tint: -20 }
+}
+
+priv fn gdu_own(values: freemix.protocol.GradeDeskValues) -> Option<freemix.protocol.GradeDeskState> {
+    .Some(freemix.protocol.GradeDeskState { values: .Some(values) })
+}
+
+priv fn gdu_row(state: Option<freemix.protocol.GradeDeskState>, input: u64 = 3, locked: bool = false) -> freemix.protocol.GradeDeskRow {
+    freemix.protocol.GradeDeskRow { target: .Input { input }, name: "Camera", locked, state }
+}
+
+priv fn gdu_library(grade: u64) -> freemix.protocol.GradeDeskGrade {
+    freemix.protocol.GradeDeskGrade { grade, name: "Stage", values: gdu_values(), uses: 0, locked: false }
+}
+
+priv fn gdu_set(editor: GradeDeskEditor, param: GradeEditorParam, value: i32) -> GradeDeskEditor {
+    let .Ok(next) = editor.take(grade_set_param(editor.document, param, value)) else { assert false; return editor.clone() }
+    next
+}
+
+priv fn gdu_sends(command: Option<freemix.protocol.GradeDeskCommand>, operation: freemix.protocol.GradeDeskOperation) -> bool {
+    command == .Some(freemix.protocol.GradeDeskCommand { operation: operation.clone() })
+}
+
+test "grade desk: every value the wire takes makes a picture the colour engine takes" {
+    let edges: Vec<freemix.protocol.GradeDeskValues> = []
+    for exposure in [-4_000i32, 4_000] {
+        for contrast in [0u32, 2_000] {
+            for saturation in [0u32, 3_000] {
+                for temperature in [2_000u32, 6_499, 6_500, 12_000] {
+                    for tint in [-1_000i32, 1_000] {
+                        edges.push(freemix.protocol.GradeDeskValues { exposure, contrast, saturation, temperature, tint })
+                    }
+                }
+            }
+        }
+    }
+    for v in edges {
+        v.validate()?
+        let grade = grade_desk_picture(v)
+        grade.validate()?
+        assert grade_desk_saved(grade, v) == .Some(v)
+    }
+    assert grade_desk_picture(freemix.protocol.GradeDeskValues.neutral()).is_identity()
+}
+
+test "grade desk: temperature survives the panel's coarser scale" {
+    let neutral = freemix.protocol.GradeDeskValues.neutral()
+    for i in 0..=2_000i32 {
+        let grade = freemix.color.Grade.identity()
+        grade.white_balance.temperature = (i - 1_000).to_i16()
+        let .Some(v) = grade_desk_saved(grade, neutral) else { assert false; return }
+        assert v.drawable() && grade_desk_picture(v) == grade
+    }
+    // An edit of something else leaves the exact Kelvin alone.
+    let editor = gdu_set(GradeDeskEditor.open(gdu_row(gdu_own(gdu_values())), 7), .Exposure, 900)
+    assert editor.values() == freemix.protocol.GradeDeskValues { exposure: 900, ..gdu_values() }
+}
+
+test "grade desk: the draft refuses what a show cannot hold" {
+    let editor = GradeDeskEditor.open(gdu_row(gdu_own(gdu_values())), 7)
+    let doc = editor.document.clone()
+    let lut = freemix.color.GradeLut { asset_uri: "asset://luts/3.cube", strength_permille: 500 }
+    assert editor.take(grade_set_lut(doc, .Some(lut))) is .Err(.Invalid)
+    assert editor.take(grade_set_wheel(doc, .Lift, freemix.color.Wheel.new(1, 2, 3))) is .Err(.Invalid)
+    assert editor.take(grade_set_param(doc, .Pivot, 4_000)) is .Err(.Invalid)
+    assert editor.take(grade_set_bypass(doc, true)) is .Err(.Invalid)
+    assert editor.take(grade_undo(doc)) is .Err(.NothingToUndo)
+    for param in GRADE_SIMPLE_PARAMS {
+        let range = grade_param_range(param)
+        assert gdu_set(editor, param, range.0).values().drawable() && gdu_set(editor, param, range.1).values().drawable()
+    }
+}
+
+test "grade desk: a draft is sent once, comes back clean and keeps its undo" {
+    let start = GradeDeskEditor.open(gdu_row(gdu_own(gdu_values())), 7)
+    assert !start.is_dirty() && start.apply().is_none()
+    let edited = gdu_set(start, .Saturation, 400)
+    let wanted = freemix.protocol.GradeDeskValues { saturation: 400, ..gdu_values() }
+    assert edited.is_dirty() && gdu_sends(edited.apply(), .Set { target: .Input { input: 3 }, values: wanted })
+    let saved = edited.observe(gdu_row(gdu_own(wanted)), 8)
+    assert !saved.is_dirty() && !saved.conflict && saved.revision == 8 && saved.apply().is_none()
+    let .Ok(back) = saved.take(grade_undo(saved.document)) else { assert false; return }
+    assert gdu_sends(back.apply(), .Set { target: .Input { input: 3 }, values: gdu_values() })
+    let .Ok(moving) = start.take(grade_begin_gesture(start.document)) else { assert false; return }
+    let .Ok(moved) = moving.take(grade_update_gesture_param(moving.document, .Tint, 100)) else { assert false; return }
+    assert moved.apply().is_none() && moved.bypass().is_none()
+    let .Ok(done) = moved.take(grade_commit_gesture(moved.document)) else { assert false; return }
+    assert done.apply().is_some()
+}
+
+test "grade desk: another operator's change waits for the owner of a draft" {
+    let start = GradeDeskEditor.open(gdu_row(gdu_own(gdu_values())), 7)
+    let theirs = gdu_own(freemix.protocol.GradeDeskValues.neutral())
+    let followed = start.observe(gdu_row(theirs), 8)
+    assert !followed.conflict && !followed.is_dirty() && followed.values() == freemix.protocol.GradeDeskValues.neutral()
+    let mine = gdu_set(start, .Exposure, 1_000)
+    let same = mine.observe(gdu_row(gdu_own(gdu_values())), 8)
+    assert !same.conflict && same.revision == 8 && same.values() == mine.values()
+    let both = mine.observe(gdu_row(theirs), 8)
+    assert both.conflict && both.apply().is_none() && both.values().exposure == 1_000
+    assert both.keep().apply().is_some() && both.keep().revision == 8
+    assert both.reload().apply().is_none() && !both.reload().is_dirty()
+    assert both.observe(gdu_row(gdu_own(both.values())), 9).conflict == false
+    // Older rows and other targets do nothing.
+    assert mine.observe(gdu_row(theirs), 6) == mine && mine.observe(gdu_row(theirs, 4), 9) == mine
+}
+
+test "grade desk: compare shows either slot and never loses the draft" {
+    let start = GradeDeskEditor.open(gdu_row(gdu_own(gdu_values())), 7)
+    assert start.compare(0).is_none() && start.compare(2).is_none()
+    let .Ok(a) = start.take(grade_save_slot(start.document, 0)) else { assert false; return }
+    let edited = gdu_set(a, .Exposure, 1_500)
+    let .Ok(b) = edited.take(grade_save_slot(edited.document, 1)) else { assert false; return }
+    let bright = b.values()
+    let .Some((shown, none)) = b.compare(0) else { assert false; return }
+    assert none.is_none() && shown.values() == gdu_values() && shown.document.active_slot == 0
+    let .Some((other, command)) = shown.compare(1) else { assert false; return }
+    assert gdu_sends(command, .Set { target: .Input { input: 3 }, values: bright })
+    let live = other.observe(gdu_row(gdu_own(bright)), 8)
+    assert !live.conflict && !live.is_dirty()
+    let .Some((again, back)) = live.compare(0) else { assert false; return }
+    assert gdu_sends(back, .Set { target: .Input { input: 3 }, values: gdu_values() }) && again.revision == 8
+    let .Ok(undone) = again.take(grade_undo(again.document)) else { assert false; return }
+    assert undone.values() == bright
+}
+
+test "grade desk: bypass takes the grade off and puts the same one back" {
+    let follows = freemix.protocol.GradeDeskState { library: .Some(7), values: .Some(gdu_values()) }
+    let start = GradeDeskEditor.open(gdu_row(.Some(follows)), 7)
+    assert gdu_sends(start.bypass(), .Clear { target: .Input { input: 3 } }) && !start.is_bypassed()
+    let off = start.observe(gdu_row(.None), 8)
+    assert off.is_bypassed() && !off.is_dirty() && gdu_sends(off.bypass(), .Use { target: .Input { input: 3 }, grade: 7 })
+    let own = GradeDeskEditor.open(gdu_row(gdu_own(gdu_values())), 7).observe(gdu_row(.None), 8)
+    assert gdu_sends(own.bypass(), .Set { target: .Input { input: 3 }, values: gdu_values() })
+    assert GradeDeskEditor.open(gdu_row(.None), 7).bypass().is_none()
+}
+
+test "grade desk: looks and library grades wait for a draft and for padlocks" {
+    let start = GradeDeskEditor.open(gdu_row(gdu_own(gdu_values())), 7)
+    let target: freemix.protocol.GradeDeskTarget = .Input { input: 3 }
+    assert gdu_sends(start.preset(.Warm), .Preset { target, preset: .Warm }) && gdu_sends(start.follow(gdu_library(7)), .Use { target, grade: 7 })
+    let drafted = gdu_set(start, .Tint, 5)
+    assert drafted.preset(.Warm).is_none() && drafted.follow(gdu_library(7)).is_none() && drafted.bypass().is_none()
+    let locked = gdu_set(GradeDeskEditor.open(gdu_row(gdu_own(gdu_values()), 3, true), 7), .Tint, 5)
+    assert locked.apply().is_none() && locked.compare(0).is_none()
+    assert gdu_sends(locked.store(.Some("Night"), .None), .LibraryAdd { name: "Night", values: locked.values() })
+    assert gdu_sends(drafted.store(.None, .Some(gdu_library(7))), .LibraryEdit { grade: 7, name: .None, values: .Some(drafted.values()) })
+    assert drafted.store(.None, .None).is_none()
+    let wild = gdu_library(8)
+    wild.values.contrast = 3_000
+    assert start.follow(wild).is_none()
+}
+
+test "grade desk: a saved grade that cannot be drawn opens repaired and unsent" {
+    let hot = freemix.protocol.GradeDeskValues { exposure: 9_000, contrast: 4_000, ..gdu_values() }
+    let editor = GradeDeskEditor.open(gdu_row(gdu_own(hot)), 7)
+    let near = freemix.protocol.GradeDeskValues { exposure: 4_000, contrast: 2_000, ..gdu_values() }
+    assert editor.is_dirty() && gdu_sends(editor.apply(), .Set { target: .Input { input: 3 }, values: near })
+    assert editor.preset(.Neutral).is_some() && editor.bypass().is_some()
+    // It is never put back after a bypass.
+    assert editor.observe(gdu_row(.None), 8).bypass().is_none()
+}
+
+test "grade desk: a copied grade pastes on another target" {
+    let start = GradeDeskEditor.open(gdu_row(gdu_own(gdu_values())), 7)
+    let .Ok(copied) = start.take(.Ok(grade_copy(start.document))) else { assert false; return }
+    let other = copied.switch(gdu_row(.None, 4), 7)
+    assert !other.is_dirty() && other.last.is_none()
+    let .Ok(pasted) = other.take(grade_paste(other.document)) else { assert false; return }
+    assert pasted.apply() is .Some(command) && command.operation is .Set { target, values } && target == .Input { input: 4 } &&
+        grade_desk_picture(values) == grade_desk_picture(gdu_values())
+}

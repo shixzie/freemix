@@ -1,0 +1,28 @@
+namespace freemix.ui
+
+test "freeze state: Studio keeps a requested freeze apart from a held and a refused one" {
+    let model = t_studio_ready()
+    let id = wire_input(input_from_u64(2))
+    let row = t_input_status(2, "Cam 2")
+    let freeze = freemix.protocol.InputChange.Updated { row: freemix.protocol.InputUpdate { row: row.clone(), frozen: true }, replaced: false }
+    model = apply_server_message(model, input_event(4, freeze), 10).model
+    assert model.inputs[1].frozen && model.inputs[1].freeze == .Requested && model.inputs[0].freeze == .Live
+    let msg = freemix.protocol.InputAvailabilityMessage { server: t_server(), revision: 4, frame: 90, issues: [],
+        freezes: [freemix.protocol.InputFreezeStatus { input: id, refusal: .Some(.Revoked) }] }
+    model = apply_server_message(model, .InputAvailability(msg.clone()), 11).model
+    assert model.inputs[1].freeze == .Declined(.Revoked) && model.inputs[1].frozen
+    msg.frame += 1
+    msg.freezes[0].refusal = .None
+    model = apply_server_message(model, .InputAvailability(msg), 12).model
+    assert model.inputs[1].freeze == .Held
+    // Renaming another input rebuilds the roster, not the report.
+    model = apply_server_message(model, input_event(5, .Renamed { input: wire_input(input_from_u64(1)), name: "Wide" }), 13).model
+    assert model.inputs[1].freeze == .Held
+    model = apply_server_message(model, input_event(6, .Updated {
+        row: freemix.protocol.InputUpdate { row }, replaced: false }), 14).model
+    assert !model.inputs[1].frozen && model.inputs[1].freeze == .Live
+    let snapshot = t_snapshot(7)
+    snapshot.frozen_inputs = [id]
+    snapshot.freeze_states = [freemix.protocol.InputFreezeStatus { input: id, refusal: .Some(.OverBudget) }]
+    assert apply_server_message(model, .Snapshot(snapshot), 15).model.inputs[1].freeze == .Declined(.OverBudget)
+}

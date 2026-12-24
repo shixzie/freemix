@@ -1,0 +1,15 @@
+namespace freemix.ui
+
+test "scene input: Studio sends a new one with its revision and refuses a replacement" {
+    let model = update(t_studio_ready(), .RoleGranted { role: .Admin }).model
+    let source: freemix.protocol.WireInputSource = .Scene { scene: freemix.protocol.WireSceneId { value: 2 } }
+    let id = wire_input(input_from_u64(10))
+    let sent = update(model, .Inputs(.Create { input: id, name: "Inner view", source: source.clone() }))
+    assert !sent.refused && sent.commands.len() == 1 && sent.commands[0].expected_revision == .Some(model.revision)
+    let used = wire_input(model.inputs[0].input)
+    assert update(model, .Inputs(.Create { input: used, name: "Inner view", source: source.clone() })).refused
+    let swap = update(model, .Inputs(.Replace { input: wire_input(input_from_u64(2)), source: source.clone() }))
+    assert swap.refused && swap.commands.is_empty() && swap.notices[0].contains("cannot replace")
+    model.edit_locks_project = true
+    assert update(model, .Inputs(.Create { input: id, name: "Inner view", source })).refused
+}

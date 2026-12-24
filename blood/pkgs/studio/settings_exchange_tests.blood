@@ -1,0 +1,119 @@
+namespace freemix.studio
+
+priv fn sxs_spec(name: str, key: str, token: str) -> freemix.preset.ShortcutSpec {
+    freemix.preset.ShortcutSpec { name: name.clone(), enabled: true, osc: .None, action: .Actions { tokens: [token.clone()] },
+        key: .Some(freemix.preset.ShortcutKey.stroke(key, false, false, false)) }
+}
+
+priv fn sxs_file(shortcuts: Vec<freemix.preset.ShortcutSpec>) -> freemix.preset.SettingsFile {
+    freemix.preset.SettingsFile { name: "A", console: [], shortcuts: shortcuts.clone() }
+}
+
+priv fn sxs_row(id: u64, name: str, key: str) -> freemix.protocol.ShortcutEntry {
+    freemix.protocol.ShortcutEntry { id, name: name.clone(), key: freemix.protocol.parse_shortcut_key(key), run: .Script { script: 1 } }
+}
+
+test "settings exchange: steps keep their meaning on the wire, and unsupported ones are named without their text" {
+    for token in ["take.-.cut.0", "take.4.fade.12", "overlay_on.8.selected", "title_text.program.3.c3b16f", "media_play.2", "media_pause.preview",
+        "media_restart.2", "media_seek.2.99", "run_script.5"] {
+        let spec = sxs_spec("S", "F4", token)
+        let .Ok(wire) = settings_wire_spec(spec) else { assert false; return }
+        assert settings_file_spec(wire) == .Some(spec)
+    }
+    for token in ["preview.1", "take.1.wipe.10", "overlay_off.1", "fade_to_black.1.10", "page.1.next", "record.1.1", "title_text.1.2.hidden"] {
+        let .Err(why) = settings_wire_spec(sxs_spec("S", "F4", token)) else { assert false; return }
+        assert why.contains(token.split(".")[0]) && !why.contains("hidden")
+    }
+    let chord = sxs_spec("S", "F4", "take.-.cut.0")
+    chord.key = .Some(freemix.preset.ShortcutKey { key: "K", command: true, shift: false, alt: false, scope: .None,
+        then: .Some(freemix.preset.ShortcutStroke.new("1", false, false, false)) })
+    assert settings_wire_spec(chord).is_err()
+    let panel = sxs_spec("S", "k", "take.-.cut.0")
+    assert settings_wire_spec(panel) is .Ok(wire) && wire.key is .Some(k) && k.key == "K"
+    panel.key = .Some(freemix.preset.ShortcutKey { key: "K", command: false, shift: false, alt: false, then: .None, scope: .Some("replay") })
+    assert settings_wire_spec(panel).is_err()
+}
+
+test "settings exchange: only listed console settings leave or enter the preferences" {
+    let prefs = StudioPreferences { language: .Some(.Es), hour_cycle: .Some(.H12), ui_scale_percent: .Some(120), high_contrast: .Some(true), timeline_snapping: .Some(false),
+        default_transition_frames: 30, default_title_duration_frames: 90, crawl_speed_permille: 2_000, title_safe_guides: false,
+        last_server_url: .Some("10.0.0.9:7000"), last_project_path: .Some("/Users/ana/a.freemix"), midi_device: .Some("Launch"), osc_listen: .Some("0.0.0.0"),
+        workspace_name: .Some("Ana"), shortcut_profile: .Some("mine"), monitor_volume_percent: 11 }
+    let entries = settings_console(prefs)
+    assert entries.len() == freemix.preset.SETTINGS_FIELDS.len()
+    let (text, left) = settings_export_text("Console", entries, [])?
+    assert left.is_empty() && settings_read(text)?.console == entries
+    for word in ["10.0.0.9", "ana", "Ana", "Launch", "0.0.0.0", "mine", "monitor"] { assert !text.contains(word) }
+    let mine = StudioPreferences { last_server_url: .Some("keep"), osc_port: 9_100 }
+    let after = settings_console_apply(mine, entries)
+    assert settings_console(after) == entries && after.last_server_url == .Some("keep") && after.osc_port == 9_100
+    assert settings_console(StudioPreferences {}).is_empty() && settings_console_apply(prefs, []) == prefs
+    // The file's limits are the console's own.
+    for limit in [("ui_scale_percent", STUDIO_UI_SCALE_MIN_PERCENT.to_u64(), STUDIO_UI_SCALE_MAX_PERCENT.to_u64()),
+        ("transition_frames", STUDIO_DEFAULT_TRANSITION_FRAMES_MIN.to_u64(), STUDIO_DEFAULT_TRANSITION_FRAMES_MAX.to_u64()),
+        ("title_frames", STUDIO_TITLE_DURATION_FRAMES_MIN.to_u64(), STUDIO_TITLE_DURATION_FRAMES_MAX.to_u64()),
+        ("crawl_speed_permille", STUDIO_CRAWL_SPEED_PERMILLE_MIN.to_u64(), STUDIO_CRAWL_SPEED_PERMILLE_MAX.to_u64())] {
+        for (n, ok) in [(limit.1 - 1, false), (limit.1, true), (limit.2, true), (limit.2 + 1, false)] {
+            assert freemix.preset.settings_entry_is_valid(freemix.preset.SettingsEntry { field: limit.0.clone(), value: .Number(n) }) == ok
+        }
+    }
+}
+
+test "settings exchange: a live import gives ordered edits, and none while there are conflicts" {
+    let mine: Vec<freemix.preset.SettingsShortcut> = [settings_mine(sxs_row(4, "Go", "F1"), .None), settings_mine(sxs_row(7, "Old", "F2"), .None)]
+    let file = sxs_file([sxs_spec("Go", "F2", "take.1.cut.0"), sxs_spec("Wipe", "F5", "take.1.wipe.9")])
+    let stop = settings_import(file, .Stop, mine, [], [1])
+    assert !stop.ready && stop.commands.is_empty() && stop.text().contains("Nothing is changed")
+    let keep = settings_import(file, .KeepMine, mine, [], [1])
+    assert keep.ready && keep.changes() == 0 && keep.text().contains("2 skipped")
+    let take = settings_import(file, .TakeFile, mine, [], [2])
+    assert take.ready && take.commands.len() == 2 && take.warnings.len() == 1
+    assert take.commands[0] == .Update { shortcut: 7, patch: freemix.protocol.ShortcutPatch { key: .Some(.Clear) } }
+    assert take.commands[1] is .Update { shortcut: 4, patch } && patch.action.is_some() && patch.osc == .Some(.Clear)
+    for command in take.commands { assert (try command.validate()).is_ok() }
+    // Where the show's own spec is known, the same file finds nothing to do.
+    let .Ok(spec) = settings_wire_spec(sxs_spec("Go", "F1", "take.1.cut.0")) else { assert false; return }
+    let same = settings_import(sxs_file([sxs_spec("Go", "F1", "take.1.cut.0")]), .Stop, [settings_mine(sxs_row(4, "Go", "F1"), .Some(spec))], [], [1])
+    assert same.ready && same.changes() == 0
+}
+
+test "settings exchange: edits wait for each other, pass live commands and stop at a rival edit" {
+    let commands: Vec<freemix.protocol.ShortcutCommand> = [.Remove { shortcut: 1 }, .Remove { shortcut: 2 }]
+    let run = SettingsRun.new(commands, 5)
+    let link = SettingsLink { online: true, revision: 9, changed_at: 5 }
+    assert run.next(link, 0) == .Some((commands[0].clone(), 9))
+    assert run.next(link, 1).is_none()
+    link.busy = true
+    assert run.next(link, 2).is_none()
+    // A take came first: the daemon refused, and the edit is sent again.
+    link.busy = false
+    link.revision = 10
+    assert run.next(link, 3) == .Some((commands[0].clone(), 10))
+    link.busy = true
+    assert run.next(link, 4).is_none()
+    link = SettingsLink { online: true, revision: 11, changed_at: 5, accepted: 11 }
+    assert run.next(link, 5).is_none() && run.done == 0
+    link = SettingsLink { online: true, revision: 12, changed_at: 11, accepted: 11 }
+    assert run.next(link, 6) == .Some((commands[1].clone(), 12)) && run.done == 1
+    let rival = run.clone()
+    link.changed_at = 13
+    link.revision = 13
+    link.accepted = 13
+    assert run.next(link, 7).is_none() && run.state == .Done && run.done == 2
+    link.accepted = 11
+    assert rival.next(link, 7).is_none() && rival.state == .Changed && rival.text().contains("1 of 2")
+
+    let refused = SettingsRun.new(commands, 5)
+    let still = SettingsLink { online: true, revision: 9, changed_at: 5 }
+    let _ = refused.next(still, 0)
+    still.busy = true
+    let _ = refused.next(still, 1)
+    still.busy = false
+    assert refused.next(still, 2).is_none() && refused.state == .Refused
+    let silent = SettingsRun.new(commands, 5)
+    let _ = silent.next(still, 0)
+    assert silent.next(still, SETTINGS_ANSWER_MS).is_none() && silent.state == .Lost
+    let gone = SettingsRun.new(commands, 5)
+    assert gone.next(SettingsLink {}, 0).is_none() && gone.state == .Lost
+    assert SettingsRun.new([], 5).state == .Done
+}

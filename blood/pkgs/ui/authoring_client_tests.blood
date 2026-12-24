@@ -1,0 +1,122 @@
+namespace freemix.ui
+
+priv fn au_scene(value: u64) -> freemix.protocol.WireSceneId { freemix.protocol.WireSceneId { value } }
+
+priv fn au_history() -> freemix.protocol.EditHistoryStatus {
+    freemix.protocol.EditHistoryStatus { undo_depth: 2, next_undo: .Some(3), redo_depth: 1, next_redo: .Some(2) }
+}
+
+/// One change of each kind; those of zero are invalid.
+priv fn au_changes(id: u64) -> Vec<freemix.protocol.EventPayload> {
+    let history = au_history()
+    let change = freemix.protocol.SceneLifecycleRecord { kind: .Removed, scene: au_scene(id) }
+    [.SceneLifecycleChanged { change, history },
+        .GradeChanged { change: freemix.protocol.GradeDeskChange { target: .Input { input: id } }, history },
+        .DspChanged { change: freemix.protocol.DspDeskChange { input: freemix.protocol.WireInputId { value: id } }, history },
+        .TriggerEditChanged { change: freemix.protocol.TriggerEditChange { input: id }, history }]
+}
+
+priv fn au_event(revision: u64, payload: freemix.protocol.EventPayload) -> freemix.protocol.EventMessage {
+    let event = t_event(revision, payload)
+    event.edit_history = au_history()
+    event
+}
+
+priv fn au_commands(input: u64) -> Vec<freemix.protocol.CommandPayload> {
+    let wire = freemix.protocol.WireInputId { value: input }
+    let channel = freemix.protocol.WireOverlayChannelId { number: if input == 0 { 9 } else { 2 } }
+    [.SceneLifecycle { request: .Remove { scene: au_scene(input) } },
+        .Grade { operation: freemix.protocol.GradeDeskCommand { operation: .Clear { target: .Input { input } } } },
+        .Dsp { operation: freemix.protocol.DspDeskCommand { input: wire, generation: 1, fingerprint: 2, operation: .Eq { enabled: true } } },
+        .TriggerEdit { operation: freemix.protocol.TriggerEditCommand { input, generation: 1, fingerprint: 2, operation: .Remove { rule: 1 } } },
+        .CueEdit { operation: .Remove { list: input } },
+        .ListEdit { operation: freemix.protocol.ListEditCommand { input, operation: .Select { item: 1 } } },
+        .TitleDesign { operation: .Edit { input: wire, edits: [.Rename { name: "Lower third" }] } },
+        .OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel, operation: .Off { cut: true } } }]
+}
+
+test "authoring client: Studio accepts only the next valid change of its engine and takes its undo history" {
+    let model = t_studio_ready()
+    let bad = au_changes(0)
+    let good = au_changes(2)
+    assert good.len() == 4
+    for i in 0..good.len() {
+        let foreign = au_event(4, good[i])
+        foreign.cursor.engine.log_id = "other"
+        let split = t_event(4, good[i])
+        for event in [au_event(3, good[i]), au_event(5, good[i]), au_event(4, bad[i]), foreign, split].to_vec() {
+            let refused = apply_server_message(model, .Event(event.clone()), 1_000)
+            assert !refused.handled && refused.model == model && refused.notices == ["Invalid editor update"].to_vec()
+        }
+        let next = apply_server_message(model, .Event(au_event(4, good[i])), 1_000)
+        assert next.handled && next.model.revision == 4 && next.model.edit_history == au_history()
+        assert next.model.tracker.known_revision == 4 && next.model.inputs == model.inputs && next.model.grade == model.grade
+        assert !apply_server_message(next.model, .Event(au_event(4, good[i])), 1_001).handled
+    }
+}
+
+test "authoring client: Studio names the revision seen and never moves a waiting command to a newer one" {
+    let model = t_studio_ready()
+    let removed = au_event(4, au_changes(5)[0])
+    let good = au_commands(2)
+    assert good.len() == 8
+    for payload in good {
+        let .Ok((queued, command)) = model.tracker.queue(payload, .None) else { assert false; return }
+        assert command.expected_revision == .Some(3) && command.payload == payload
+        let (sent, message) = queued.send_next()
+        assert message == .Some(command.clone())
+        let waiting = model.clone()
+        waiting.tracker = sent
+        let after = apply_server_message(waiting, .Event(removed.clone()), 1_000).model
+        assert after.tracker.entries.len() == 1 && after.tracker.entries[0].expected_revision == .Some(3)
+        let refused = apply_command_result(after, .Rejected { id: command.id.clone(), code: "revision_conflict", message: "Read it again",
+            fields: [], current_revision: 4, retryable: true, reason: .None }, 1_001)
+        assert refused.model.tracker.entries.is_empty() && refused.model.revision == 4
+        let (_, retry) = refused.model.tracker.retry_last()
+        assert retry is .Some(again) && again.expected_revision == .Some(3) && again.idempotency_key == command.idempotency_key
+        let .Ok((_, fresh)) = refused.model.tracker.queue(payload, .None) else { assert false; return }
+        assert fresh.expected_revision == .Some(4)
+    }
+    for payload in au_commands(0) { assert (model.tracker.queue(payload, .None)) is .Err(.InvalidCommand) }
+}
+
+test "authoring client: an accepted command waits for its own change" {
+    let model = t_studio_ready()
+    let changes = au_changes(2)
+    let commands = au_commands(2)
+    for i in 0..changes.len() {
+        let .Ok((queued, command)) = model.tracker.queue(commands[i], .None) else { assert false; return }
+        let (sent, _) = queued.send_next()
+        let waiting = model.clone()
+        waiting.tracker = sent
+        let accepted = apply_command_result(waiting, .Accepted { id: command.id.clone(), revision: 4, scheduled_frame: .None }, 1_000)
+        assert accepted.model.tracker.active_ids() == [command.id.clone()].to_vec() && accepted.model.revision == 3
+        let done = apply_server_message(accepted.model, .Event(au_event(4, changes[i])), 1_001)
+        assert done.reconciled == [command.id.clone()].to_vec() && done.model.tracker.entries.is_empty()
+    }
+}
+
+test "authoring client: private replies never enter the shared Studio model" {
+    let model = t_studio_ready()
+    let input = freemix.protocol.WireInputId { value: 2 }
+    let state = freemix.protocol.DspDeskState { input, name: "SECRET", generation: 1, fingerprint: 2, locked: false, switched_live: false,
+        rack: freemix.protocol.DspDeskRack.neutral() }
+    let channel = freemix.protocol.WireOverlayChannelId { number: 2 }
+    for revision in [2u64, 3u64, 9u64] {
+        let replies: Vec<freemix.protocol.ServerMessage> = [
+            .GradeDesk(freemix.protocol.GradeDeskMessage { request_id: "r", server: t_server(), revision, reply: .UnknownScene { scene: 5 } }),
+            .DspDesk(freemix.protocol.DspDeskMessage { request_id: "r", server: t_server(), revision, state: state.clone() }),
+            .TriggerEdit(freemix.protocol.TriggerEditMessage { request_id: "r", server: t_server(), revision,
+                reply: .UnknownInput { input: 2 } }),
+            .CueEdit(freemix.protocol.CueEditMessage { request_id: "r", server: t_server(), revision, reply: .Unknown { list: 3 } }),
+            .ListEdit(freemix.protocol.ListEditMessage { request_id: "r", server: t_server(), revision,
+                reply: .M3u { input: 2, text: "SECRET.mov" } }),
+            .TitleDesign(freemix.protocol.TitleDesignMessage { request_id: "r", server: t_server(), input, revision, reply: .UnknownTitle }),
+            .OverlayDesk(freemix.protocol.OverlayDeskMessage { request_id: "r", server: t_server(), revision,
+                reply: .Queue { channel, offset: 0, total: 0, inputs: [] } })]
+        for reply in replies {
+            let result = apply_server_message(model, reply, 1_000)
+            assert !result.handled && result.model == model && result.notices.is_empty() && result.reconciled.is_empty()
+        }
+    }
+}

@@ -1,0 +1,157 @@
+namespace freemix.ui
+
+// The trigger desk of Studio (IN-027): what a session may do to the rules of
+// one input, and the exact message for it. Saving and arming are separate
+// steps on purpose. Everything is read from the daemon's answer and every
+// message names what that answer said.
+
+/// One sheet, with what a message made from it must name.
+@derive(Eq, Show)
+pub struct TriggerDeskView {
+    pub server: freemix.protocol.ServerIdentity
+    pub revision: u64
+    pub sheet: freemix.protocol.TriggerEditSheet
+}
+
+@derive(Eq, Show)
+pub enum TriggerDeskIntent {
+    /// Adds a rule at the end, under a number the daemon proposed.
+    Add { event: freemix.protocol.TriggerEditEvent, shortcut: u64 }
+    Save { rule: freemix.protocol.TriggerEditRule }
+    Enable { rule: u64, enabled: bool }
+    Move { rule: u64, index: u32 }
+    Remove { rule: u64 }
+}
+
+/// A command and the revision that it must name.
+@derive(Eq, Show)
+pub struct TriggerDeskSend {
+    pub command: freemix.protocol.TriggerEditCommand
+    pub revision: u64
+}
+
+pub fn TriggerDeskView.from_message(msg: freemix.protocol.TriggerEditMessage) -> Option<TriggerDeskView> {
+    if (try msg.validate()).is_err() { return .None }
+    let .Sheet { sheet } = msg.reply else { return .None }
+    .Some(TriggerDeskView { server: msg.server.clone(), revision: msg.revision, sheet: sheet.clone() })
+}
+
+priv fn TriggerDeskView.place(view: TriggerDeskView, rule: u64) -> Option<u64> {
+    for i in 0..view.sheet.rows.len() { if view.sheet.rows[i].rule.rule == rule { return .Some(i) } }
+    .None
+}
+
+// ------------------------------- words -------------------------------
+
+pub fn trigger_event_text(event: freemix.protocol.TriggerEditEvent) -> str {
+    match event {
+        .TransitionIn => "goes to Program", .TransitionOut => "leaves Program",
+        .OverlayIn => "goes on an overlay", .OverlayOut => "leaves an overlay",
+        .Completed => "plays to its end", .ReplayCompleted => "replay ends",
+        .PlaybackTime { frames } => "${frames} frames after its start", .PlaybackRemaining { frames } => "${frames} frames before its end",
+        .CountdownCompleted { clock } => "${clock} completes",
+        .CountdownTime { clock, value_ms } => "${clock} reaches ${value_ms} ms",
+        .CountdownRemaining { clock, remaining_ms } => "${clock} has ${remaining_ms} ms left",
+    }
+}
+
+pub fn trigger_state_text(state: freemix.protocol.TriggerEditState) -> str {
+    match state { .Disabled => "OFF", .Held => "NOT ARMED", .Armed => "ARMED", .Stopped => "STOPPED" }
+}
+
+/// Why the daemon will not arm. An unknown token is no reason to guess.
+pub fn trigger_issue_text(issue: str) -> str {
+    match issue {
+        "unknown_shortcut" => "its shortcut does not exist",
+        "shortcut_disabled" => "its shortcut is disabled",
+        "shortcut_forbidden" => "its shortcut does something that triggers may not do",
+        "shortcut_blocked" => "its shortcut cannot run now",
+        "wrong_input" => "this input has no such event",
+        "wrong_clock" => "its clock is not a timer",
+        "input_closed" => "the input is closed; reopen it first",
+        "id_in_use" => "a trigger file already uses this rule's number",
+        "nothing_to_arm" => "no rule is switched on",
+        "input_changed" | "triggers_changed" | "revision_conflict" => "the show changed; check the rules again",
+        "unknown_input" => "the input no longer exists",
+        "permission_denied" => "this session cannot arm triggers",
+        _ => "the rule cannot be armed",
+    }
+}
+
+/// The public name of a rule's shortcut.
+pub fn trigger_shortcut_text(shortcuts: [freemix.protocol.ShortcutEntry], shortcut: u64) -> str {
+    for row in shortcuts { if row.id == shortcut { return row.name.clone() } }
+    "Shortcut ${shortcut}"
+}
+
+// ------------------------------- saving -------------------------------
+
+/// The command for a control, or why it is disabled. A page asks this both to
+/// draw a control and to use it, so the two cannot differ.
+pub fn trigger_desk_send(view: TriggerDeskView, gate: ControlGate, intent: TriggerDeskIntent) -> Result<TriggerDeskSend, str> {
+    if gate.control_refusal(.EditProject) is .Some(why) { return .Err(switching_refusal_text(why)) }
+    if view.sheet.locked { return .Err("a padlock holds the triggers of this input") }
+    let operation: freemix.protocol.TriggerEditOperation = match intent {
+        .Add { event, shortcut } => {
+            if view.sheet.next_rule == 0 { return .Err("the show already has 64 trigger rules") }
+            .Add { rule: freemix.protocol.TriggerEditRule { rule: view.sheet.next_rule, event: event.clone(), shortcut }, index: .None }
+        },
+        .Save { rule } => {
+            let .Some(at) = view.place(rule.rule) else { return .Err("the rule no longer exists") }
+            if view.sheet.rows[at].rule == rule { return .Err("nothing was changed") }
+            .Replace { rule: rule.clone() }
+        },
+        .Enable { rule, enabled } => {
+            let .Some(at) = view.place(rule) else { return .Err("the rule no longer exists") }
+            let next = view.sheet.rows[at].rule.clone()
+            if next.enabled == enabled { return .Err("nothing was changed") }
+            next.enabled = enabled
+            .Replace { rule: next }
+        },
+        .Move { rule, index } => {
+            let .Some(at) = view.place(rule) else { return .Err("the rule no longer exists") }
+            if index.to_u64() >= view.sheet.rows.len() || index.to_u64() == at { return .Err("the list has no such place") }
+            .Move { rule, index }
+        },
+        .Remove { rule } => {
+            if view.place(rule).is_none() { return .Err("the rule no longer exists") }
+            .Remove { rule }
+        },
+    }
+    let command = freemix.protocol.TriggerEditCommand {
+        input: view.sheet.input, generation: view.sheet.generation, fingerprint: view.sheet.fingerprint, operation,
+    }
+    if (try command.validate()).is_err() { return .Err("check the event, the clock and the times of the rule") }
+    .Ok(TriggerDeskSend { command, revision: view.revision })
+}
+
+// ------------------------------- arming -------------------------------
+
+/// Arming is a live control. A transition on the way does not hold it.
+priv fn trigger_arm_gate(gate: ControlGate) -> Option<str> {
+    if OverlayGate.from_control(gate).base_refusal() is .Some(why) { .Some(switching_refusal_text(why)) } else { .None }
+}
+
+/// Arms every enabled rule of the sheet, or says why it cannot. Show the
+/// operator the rules first: this names exactly the ones in `view`.
+pub fn trigger_arm_action(view: TriggerDeskView, gate: ControlGate) -> Result<freemix.protocol.TriggerEditAction, str> {
+    if trigger_arm_gate(gate) is .Some(why) { return .Err(why) }
+    let waiting = false
+    let enabled = false
+    for row in view.sheet.rows {
+        if row.state is .Disabled { continue }
+        enabled = true
+        if row.issue is .Some(issue) { return .Err("rule ${row.rule.rule}: ${trigger_issue_text(issue)}") }
+        if !(row.state is .Armed) { waiting = true }
+    }
+    if !enabled { return .Err(trigger_issue_text("nothing_to_arm")) }
+    if !waiting { return .Err("the triggers are already armed") }
+    .Ok(.Arm { input: view.sheet.input, generation: view.sheet.generation, fingerprint: view.sheet.fingerprint, revision: view.revision,
+        server: view.server.clone() })
+}
+
+/// Works from any sheet, however old.
+pub fn trigger_disarm_action(view: TriggerDeskView, gate: ControlGate) -> Result<freemix.protocol.TriggerEditAction, str> {
+    if trigger_arm_gate(gate) is .Some(why) { return .Err(why) }
+    .Ok(.Disarm { input: view.sheet.input })
+}

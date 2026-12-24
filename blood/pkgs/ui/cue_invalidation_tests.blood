@@ -1,0 +1,20 @@
+namespace freemix.ui
+
+test "authoring client: a change of the saved cue lists drops the list shown, and a status does not" {
+    let model = update(t_studio_ready(), .CueAddRow { id: 1, name: "Open", duration_frames: 50 }).model
+    model = update(model, .CueAddRow { id: 2, name: "Close", duration_frames: 50 }).model
+    model = update(model, .CueSelect(2)).model
+    model.cues.armed = true
+    assert model.cues.rows.len() == 2 && model.cues != CueListPanel.new()
+
+    let status = freemix.protocol.CueDeskStatus { list: 3, name: "Show", cues: 2, unavailable: .None, standby: .Some(1), live: .None,
+        played: [], waiting: .None, armed: .None, targets: .None, armed_targets: .None, fault: .None, confirm: .None }
+    let ran = apply_server_message(model, .Event(t_event(4, .CueChanged { status: .Some(status), frame: 73 })), 1_000)
+    assert ran.handled && ran.model.revision == 4 && ran.model.cues == model.cues
+
+    let skipped = apply_server_message(model, .Event(t_event(5, .CueChanged { status: .None, frame: 73 })), 1_000)
+    assert !skipped.handled && skipped.model == model
+    let edited = apply_server_message(model, .Event(t_event(4, .CueChanged { status: .None, frame: 73 })), 1_000)
+    assert edited.handled && edited.model.revision == 4 && edited.model.cues == CueListPanel.new()
+    assert edited.model.inputs == model.inputs && edited.model.program == model.program
+}

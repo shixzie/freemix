@@ -1,0 +1,215 @@
+/// The grade panel's draft tied to one target on the server (SW-019). Drafts,
+/// undo, gestures, clipboard and the two compare slots are the panel's own.
+/// This adds what a show can hold, what to send, and what to do when the
+/// server's grade changes under a draft.
+namespace freemix.ui
+
+/// The same picture settings as the server draws `values` with.
+pub fn grade_desk_picture(values: freemix.protocol.GradeDeskValues) -> freemix.color.Grade {
+    let kelvin = values.temperature.to_i64()
+    let span: i64 = if kelvin < 6_500 { 4_500 } else { 5_500 }
+    let grade = freemix.color.Grade.identity()
+    grade.white_balance = freemix.color.WhiteBalance.new(((kelvin - 6_500) * 1_000 / span).to_i16(), values.tint.to_i16())
+    grade.contrast = freemix.color.Contrast.new((values.contrast.to_i64() - 1_000).to_i16(), 5_000)
+    grade.saturation_permille = values.saturation.to_u16()
+    grade.exposure_millistops = values.exposure.to_i16()
+    grade
+}
+
+/// What to save for `grade`, or `None` if it uses what a show cannot hold:
+/// wheels, curves, a LUT, another pivot or a bypass. The panel's temperature
+/// is coarser than Kelvin, so an untouched one stays as it is in `near`.
+pub fn grade_desk_saved(grade: freemix.color.Grade, near: freemix.protocol.GradeDeskValues) -> Option<freemix.protocol.GradeDeskValues> {
+    if (try grade.validate()).is_err() { return .None }
+    let warm = grade.white_balance.temperature.to_i64()
+    let kelvin: i64 = if warm < 0 { 6_500 - (-warm * 45 + 9) / 10 } else { 6_500 + (warm * 55 + 9) / 10 }
+    if grade_desk_picture(near).white_balance.temperature.to_i64() == warm { kelvin = near.temperature.to_i64() }
+    let out = freemix.protocol.GradeDeskValues {
+        exposure: grade.exposure_millistops.to_i32(), contrast: (grade.contrast.amount.to_i64() + 1_000).to_u32(),
+        saturation: grade.saturation_permille.to_u32(), temperature: kelvin.to_u32(), tint: grade.white_balance.tint.to_i32(),
+    }
+    if grade_desk_picture(out) == grade { .Some(out) } else { .None }
+}
+
+priv fn grade_desk_drawable(v: freemix.protocol.GradeDeskValues) -> freemix.protocol.GradeDeskValues {
+    let reach = freemix.protocol.MAX_GRADE_DESK_EXPOSURE
+    freemix.protocol.GradeDeskValues {
+        exposure: ui_clamp_i32(v.exposure, -reach, reach), contrast: std.num.min(v.contrast, freemix.protocol.MAX_GRADE_DESK_CONTRAST),
+        saturation: std.num.min(v.saturation, freemix.protocol.MAX_GRADE_DESK_SATURATION), temperature: v.temperature, tint: v.tint,
+    }
+}
+
+/// Not `Show`: a draft is the operator's own until it is sent.
+@derive(Eq)
+pub struct GradeDeskEditor {
+    pub target: freemix.protocol.GradeDeskTarget
+    /// The revision that commands must name.
+    pub revision: u64
+    pub locked: bool
+    /// The target's grade on the server.
+    pub state: Option<freemix.protocol.GradeDeskState>
+    /// The last grade seen on the target, to put back after a bypass.
+    pub last: Option<freemix.protocol.GradeDeskState>
+    /// The server's grade changed under a draft. Nothing is sent until
+    /// `reload` or `keep` settles it.
+    pub conflict: bool
+    pub document: GradeEditorDocument
+}
+
+/// Where a draft starts: the saved grade, as near as it can be drawn.
+priv fn grade_desk_start(state: Option<freemix.protocol.GradeDeskState>) -> freemix.protocol.GradeDeskValues {
+    if state is .Some(s) && s.values is .Some(v) { return grade_desk_drawable(v) }
+    freemix.protocol.GradeDeskValues.neutral()
+}
+
+pub fn GradeDeskEditor.open(row: freemix.protocol.GradeDeskRow, revision: u64) -> GradeDeskEditor {
+    GradeDeskEditor {
+        target: row.target, revision, locked: row.locked, state: row.state, last: row.state, conflict: false,
+        document: GradeEditorDocument.new(grade_desk_picture(grade_desk_start(row.state)), revision),
+    }
+}
+
+/// Opens another target and keeps the clipboard, to paste a grade there.
+pub fn GradeDeskEditor.switch(editor: GradeDeskEditor, row: freemix.protocol.GradeDeskRow, revision: u64) -> GradeDeskEditor {
+    let next = GradeDeskEditor.open(row, revision)
+    next.document.clipboard = editor.document.clipboard.clone()
+    next
+}
+
+/// Installs the result of a grade panel function on `document`, for example
+/// `editor.take(grade_undo(editor.document))`. Refuses what a show cannot hold.
+pub fn GradeDeskEditor.take(editor: GradeDeskEditor, next: Result<GradeEditorDocument, GradePanelError>)
+    -> Result<GradeDeskEditor, GradePanelError> {
+    let document = next?
+    if grade_desk_saved(document.draft, grade_desk_start(editor.state)).is_none() { return .Err(.Invalid) }
+    .Ok(GradeDeskEditor { document: document.clone(), ..editor.clone() })
+}
+
+/// The draft as it would be saved.
+pub fn GradeDeskEditor.values(editor: GradeDeskEditor) -> freemix.protocol.GradeDeskValues {
+    let start = grade_desk_start(editor.state)
+    grade_desk_saved(editor.document.draft, start) ?? start
+}
+
+/// Whether the draft differs from the server's grade. That is so from the
+/// start for a saved grade that cannot be drawn, so that it can be repaired.
+pub fn GradeDeskEditor.is_dirty(editor: GradeDeskEditor) -> bool {
+    let saved = match editor.state {
+        .Some(s) => s.values,
+        .None => Option.Some(freemix.protocol.GradeDeskValues.neutral()),
+    }
+    saved != .Some(editor.values())
+}
+
+/// Whether the operator has changed the draft.
+priv fn GradeDeskEditor.drafted(editor: GradeDeskEditor) -> bool {
+    editor.document.gesture is .Some(_) || editor.values() != grade_desk_start(editor.state)
+}
+
+priv fn GradeDeskEditor.ready(editor: GradeDeskEditor) -> bool {
+    !editor.locked && !editor.conflict && editor.document.gesture is .None
+}
+
+priv fn grade_desk_send(move operation: freemix.protocol.GradeDeskOperation) -> Option<freemix.protocol.GradeDeskCommand> {
+    .Some(freemix.protocol.GradeDeskCommand { operation: move operation })
+}
+
+/// Saves the draft as the target's own grade. This and every command below is
+/// `None` while there is nothing to do, a gesture runs, a padlock is engaged
+/// or a conflict is open. Send it with `revision`.
+pub fn GradeDeskEditor.apply(editor: GradeDeskEditor) -> Option<freemix.protocol.GradeDeskCommand> {
+    if !editor.ready() || !editor.is_dirty() { return .None }
+    grade_desk_send(.Set { target: editor.target, values: editor.values() })
+}
+
+/// The server's looks. The panel's own presets of the same names differ. This,
+/// `follow` and `bypass` replace the grade, so they wait until a draft is
+/// applied or reloaded.
+pub fn GradeDeskEditor.preset(editor: GradeDeskEditor, preset: freemix.protocol.GradeDeskPreset) -> Option<freemix.protocol.GradeDeskCommand> {
+    if !editor.ready() || editor.drafted() { return .None }
+    grade_desk_send(.Preset { target: editor.target, preset })
+}
+
+/// Ties the target to a library grade by its id.
+pub fn GradeDeskEditor.follow(editor: GradeDeskEditor, row: freemix.protocol.GradeDeskGrade) -> Option<freemix.protocol.GradeDeskCommand> {
+    if !editor.ready() || editor.drafted() || !row.values.drawable() { return .None }
+    if editor.state is .Some(s) && s.library == .Some(row.grade) { return .None }
+    grade_desk_send(.Use { target: editor.target, grade: row.grade })
+}
+
+pub fn GradeDeskEditor.is_bypassed(editor: GradeDeskEditor) -> bool { editor.state.is_none() && editor.last.is_some() }
+
+/// Shows the picture without its grade, and with it again the next time.
+pub fn GradeDeskEditor.bypass(editor: GradeDeskEditor) -> Option<freemix.protocol.GradeDeskCommand> {
+    if !editor.ready() || editor.drafted() { return .None }
+    if editor.state.is_some() { return grade_desk_send(.Clear { target: editor.target }) }
+    let last = editor.last?
+    let values = last.values?
+    if !values.drawable() { return .None }
+    if last.library is .Some(grade) { return grade_desk_send(.Use { target: editor.target, grade }) }
+    grade_desk_send(.Set { target: editor.target, values })
+}
+
+/// Puts compare slot 0 or 1 in the draft and shows it on the target. Panel
+/// undo returns to the draft before. There is no command if it is shown
+/// already, and `None` if the slot is empty or nothing can be sent.
+pub fn GradeDeskEditor.compare(editor: GradeDeskEditor, slot: u8) -> Option<(GradeDeskEditor, Option<freemix.protocol.GradeDeskCommand>)> {
+    if !editor.ready() || slot > 1 { return .None }
+    let document = editor.document.clone()
+    let clipboard = document.clipboard.clone()
+    document.clipboard = .Some(document.slots[slot.to_u64()].clone()?)
+    let .Ok(next) = editor.take(grade_paste(document)) else { return .None }
+    next.document.clipboard = move clipboard
+    next.document.active_slot = slot
+    let command = next.apply()
+    .Some((move next, move command))
+}
+
+/// Saves the draft to the library, as a new grade or over an old one. A
+/// padlock on this target does not matter there.
+pub fn GradeDeskEditor.store(editor: GradeDeskEditor, name: Option<str>, over: Option<freemix.protocol.GradeDeskGrade>)
+    -> Option<freemix.protocol.GradeDeskCommand> {
+    if editor.document.gesture is .Some(_) { return .None }
+    if over is .Some(row) {
+        if row.locked { return .None }
+        return grade_desk_send(.LibraryEdit { grade: row.grade, name: name.clone(), values: .Some(editor.values()) })
+    }
+    grade_desk_send(.LibraryAdd { name: name.clone()?, values: editor.values() })
+}
+
+priv fn GradeDeskEditor.restarted(editor: GradeDeskEditor) -> GradeDeskEditor {
+    let next = editor.clone()
+    next.document = GradeEditorDocument.new(grade_desk_picture(grade_desk_start(editor.state)), editor.revision)
+    next.document.clipboard = editor.document.clipboard.clone()
+    next.document.slots = editor.document.slots.clone()
+    next.conflict = false
+    next
+}
+
+/// Takes a row read from the server again. A draft survives a change made
+/// elsewhere and is then in conflict. Older rows and other targets do nothing.
+pub fn GradeDeskEditor.observe(editor: GradeDeskEditor, row: freemix.protocol.GradeDeskRow, revision: u64) -> GradeDeskEditor {
+    if row.target != editor.target || revision < editor.revision { return editor.clone() }
+    let untouched = !editor.drafted()
+    let next = editor.clone()
+    next.revision = revision
+    next.locked = row.locked
+    next.state = row.state
+    if row.state.is_some() { next.last = row.state }
+    if row.state == editor.state { return next }
+    if untouched { return next.restarted() }
+    // What was sent is what the server now has: keep the panel's undo.
+    if !next.drafted() {
+        next.document = grade_mark_saved(next.document, revision)
+        next.conflict = false
+        return next
+    }
+    next.conflict = true
+    next
+}
+
+/// Settles a conflict with the server's grade.
+pub fn GradeDeskEditor.reload(editor: GradeDeskEditor) -> GradeDeskEditor { editor.restarted() }
+
+/// Settles a conflict with the draft, which `apply` may then send.
+pub fn GradeDeskEditor.keep(editor: GradeDeskEditor) -> GradeDeskEditor { GradeDeskEditor { conflict: false, ..editor.clone() } }

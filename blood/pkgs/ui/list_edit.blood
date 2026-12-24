@@ -1,0 +1,97 @@
+namespace freemix.ui
+
+// The media list desk (IN-006), without drawing. It collects the pages of one
+// revision and turns gestures into commands for exactly that revision.
+
+@derive(Eq, Show)
+pub struct ListEditDesk {
+    pub input: u64
+    pub search: str = ""
+    pub revision: Option<u64> = .None
+    /// The last page read. Its `rows` are those of `rows`.
+    pub sheet: Option<freemix.protocol.ListEditSheet> = .None
+    pub rows: Vec<freemix.protocol.ListEditRow> = []
+}
+
+pub fn ListEditDesk.open(input: u64) -> ListEditDesk { ListEditDesk { input } }
+
+/// Another search starts over; the rows shown belonged to the old one.
+pub fn ListEditDesk.set_search(mut desk: ListEditDesk, search: str) {
+    if desk.search == search { return }
+    desk.search = search.clone()
+    desk.revision = .None
+    desk.rows.clear()
+}
+
+pub fn ListEditDesk.complete(desk: ListEditDesk) -> bool {
+    if desk.sheet is .Some(sheet) { desk.revision.is_some() && desk.rows.len() == sheet.matches.to_u64() } else { false }
+}
+
+/// The page to ask for next, or none when all rows are here.
+pub fn ListEditDesk.request(desk: ListEditDesk, request_id: str) -> Option<freemix.protocol.ListEditRequest> {
+    if desk.complete() { return .None }
+    .Some(freemix.protocol.ListEditRequest {
+        request_id: request_id.clone(), part: .Items { input: desk.input, search: desk.search.clone() },
+        offset: desk.rows.len().to_u32(), at: desk.revision,
+    })
+}
+
+/// Takes the answer to the last request. False if it does not fit; ask again.
+pub fn ListEditDesk.receive(mut desk: ListEditDesk, message: freemix.protocol.ListEditMessage) -> bool {
+    let .Items { sheet } = message.reply else { return false }
+    if sheet.input != desk.input { return false }
+    if desk.revision != .Some(message.revision) || sheet.offset == 0 {
+        if sheet.offset != 0 { return false }
+        desk.rows.clear()
+    }
+    if sheet.offset.to_u64() != desk.rows.len() { return false }
+    for row in sheet.rows { desk.rows.push(row.clone()) }
+    desk.revision = .Some(message.revision)
+    desk.sheet = .Some(sheet.clone())
+    true
+}
+
+priv fn ListEditDesk.command(desk: ListEditDesk, operation: freemix.protocol.ListEditOperation)
+    -> Option<(u64, freemix.protocol.ListEditCommand)> {
+    let .Some(revision) = desk.revision else { return .None }
+    let command = freemix.protocol.ListEditCommand { input: desk.input, operation: operation.clone() }
+    if (try command.validate()).is_err() { return .None }
+    .Some((revision, command))
+}
+
+/// Any edit but `Select`, with the revision it must name. None while the desk
+/// is locked, out of date or the edit is not valid.
+pub fn ListEditDesk.edit(desk: ListEditDesk, operation: freemix.protocol.ListEditOperation) -> Option<(u64, freemix.protocol.ListEditCommand)> {
+    if !operation.is_live() && desk.sheet is .Some(sheet) && sheet.locked { return .None }
+    desk.command(operation)
+}
+
+/// Moves an item to a position in the saved order. Needs every item of the
+/// list: a search hides some, and their places must not be guessed.
+pub fn ListEditDesk.move_to(desk: ListEditDesk, item: u32, index: u64) -> Option<(u64, freemix.protocol.ListEditCommand)> {
+    let .Some(sheet) = desk.sheet else { return .None }
+    if !desk.complete() || desk.rows.len() != sheet.total.to_u64() || index >= desk.rows.len() { return .None }
+    let .Some(from) = desk.rows.find_index { row => row.item == item } else { return .None }
+    if from == index { return .None }
+    let items = desk.rows.map { row => row.item }
+    let _ = items.try_remove(from)
+    if (try items.insert(index, item)).is_err() { return .None }
+    desk.edit(.Reorder { items })
+}
+
+priv fn list_two_digits(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// `1:02:03`, or `2:03` under an hour. Rounds to whole seconds.
+pub fn list_time_label(ms: u64) -> str {
+    let all = ms / 1_000 + (if ms % 1_000 >= 500 { 1 } else { 0 })
+    let hours = all / 3_600
+    let minutes = all / 60 % 60
+    if hours > 0 { "${hours}:${list_two_digits(minutes)}:${list_two_digits(all % 60)}" } else { "${minutes}:${list_two_digits(all % 60)}" }
+}
+
+/// The whole list's playing time. `+` marks a sum without the unknown items.
+pub fn ListEditDesk.total_label(desk: ListEditDesk) -> str {
+    let .Some(sheet) = desk.sheet else { return "--:--" }
+    if sheet.unknown == sheet.total { return "--:--" }
+    "${list_time_label(sheet.known_ms)}${if sheet.unknown > 0 { "+" } else { "" }}"
+}

@@ -1,0 +1,119 @@
+namespace freemix.ui
+
+priv fn dspu_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" }
+}
+
+priv fn dspu_message(rack: freemix.protocol.DspDeskRack, revision: u64) -> freemix.protocol.DspDeskMessage {
+    freemix.protocol.DspDeskMessage {
+        request_id: "r", server: dspu_server(), revision,
+        state: freemix.protocol.DspDeskState {
+            input: freemix.protocol.WireInputId { value: 2 }, name: "Vocal", generation: 3, fingerprint: revision.to_u32(),
+            locked: false, switched_live: false, rack: rack.clone(),
+        },
+    }
+}
+
+priv fn dspu_open() -> DspDeskEditor { DspDeskEditor.open(dspu_message(freemix.protocol.DspDeskRack.neutral(), 7)) }
+
+priv fn dspu_set(editor: DspDeskEditor, field: DspDeskField, value: i64) -> DspDeskEditor {
+    let .Ok(next) = editor.set(field, value) else { assert false; return editor.clone() }
+    next
+}
+
+priv fn dspu_fields() -> Vec<DspDeskField> {
+    let out: Vec<DspDeskField> = [
+        .DelayTime, .HighPassFrequency, .GateThreshold, .GateRange, .GateAttack, .GateHold, .GateRelease, .ExpanderThreshold,
+        .ExpanderRatio, .ExpanderAttack, .ExpanderRelease, .ExpanderRange, .CompressorThreshold, .CompressorRatio, .CompressorAttack,
+        .CompressorRelease, .CompressorKnee, .CompressorMakeup, .LimiterCeiling, .LimiterRelease,
+    ]
+    for band in 0..5 {
+        out.push(.BandFrequency { band })
+        out.push(.BandGain { band })
+        out.push(.BandQ { band })
+    }
+    out
+}
+
+test "dsp desk: every number reaches both ends of its range as one valid command" {
+    let start = dspu_open()
+    for field in dspu_fields() {
+        let range = field.range()
+        for want in [range.0, range.1] {
+            let next = dspu_set(start, field, if want == range.0 { want - 1_000_000 } else { want + 100_000_000 })
+            assert field.read(next.draft) == .Some(want)
+            for other in dspu_fields() { if other != field { assert other.read(next.draft) == other.read(start.draft) } }
+            if field.read(start.draft) == .Some(want) {
+                assert next == start && next.command().is_none()
+                continue
+            }
+            let .Some(command) = next.command() else { assert false; return }
+            command.validate()?
+            assert command.fingerprint == 7 && command.generation == 3 && !(command.operation is .Rack { .. })
+            assert start.state.rack.with(command.operation) == next.draft
+        }
+    }
+    assert start.set(.BandGain { band: 5 }, 0) is .Err(.Invalid)
+}
+
+test "dsp desk: several stages are sent as one rack and come back clean" {
+    let edited = dspu_set(dspu_set(dspu_open(), .CompressorRatio, 4_000), .BandGain { band: 2 }, -3_000)
+    assert edited.command() is .Some(c) && c.operation == .Rack { rack: edited.draft.clone() }
+    let saved = edited.observe(dspu_message(edited.draft, 8))
+    assert !saved.is_dirty() && !saved.conflict && saved.revision == 8 && saved.command().is_none()
+    let .Ok(flat) = saved.edit(.Rack { rack: freemix.protocol.DspDeskRack.neutral() }) else { assert false; return }
+    assert flat.command() is .Some(c) && c.fingerprint == 8 && c.operation is .Rack { .. }
+    assert flat.reload() == saved && saved.edit(.Delay { enabled: true, delay_us: 500_001 }) is .Err(.Invalid)
+}
+
+test "dsp desk: another operator's stage is taken in, and the same one is a conflict" {
+    let mine = dspu_set(dspu_open(), .LimiterCeiling, -3_000)
+    let theirs = freemix.protocol.DspDeskRack.neutral()
+    theirs.eq_enabled = true
+    let merged = mine.observe(dspu_message(theirs, 8))
+    assert !merged.conflict && merged.draft.eq_enabled && merged.draft.limiter.ceiling_millidb == -3_000
+    assert merged.command() is .Some(c) && c.operation is .Limiter { .. } && c.fingerprint == 8
+    theirs.limiter.ceiling_millidb = -9_000
+    let both = merged.observe(dspu_message(theirs, 9))
+    assert both.conflict && both.command().is_none() && both.draft.limiter.ceiling_millidb == -3_000
+    assert both.keep().command() is .Some(c) && c.operation is .Limiter { .. }
+    assert both.reload().command().is_none() && both.reload().draft == theirs
+    // The conflict is over when everybody has the same.
+    assert !both.observe(dspu_message(both.draft, 10)).conflict
+    let replaced = dspu_message(freemix.protocol.DspDeskRack.neutral(), 8)
+    replaced.state.generation = 4
+    assert mine.observe(replaced).conflict && !dspu_open().observe(replaced).conflict
+    let other = dspu_message(theirs, 9)
+    other.state.input.value = 3
+    let foreign = dspu_message(theirs, 9)
+    foreign.server.log_id = "log-2"
+    assert mine.observe(other) == mine && mine.observe(foreign) == mine && mine.observe(dspu_message(theirs, 6)) == mine
+}
+
+test "dsp desk: nothing is sent from an old reading or through a padlock" {
+    let mine = dspu_set(dspu_open(), .DelayTime, 250)
+    let next = mine.follow(dspu_server(), 8, false)
+    assert next.revision == 8 && next.command().is_some()
+    assert mine.follow(dspu_server(), 8, true).command().is_none() && mine.follow(dspu_server(), 9, false).stale
+    assert next.follow(dspu_server(), 8, true) == next
+    let again = mine.follow(dspu_server(), 8, true).observe(dspu_message(freemix.protocol.DspDeskRack.neutral(), 8))
+    assert !again.stale && again.command() is .Some(c) && c.fingerprint == 8
+    let locked = dspu_message(freemix.protocol.DspDeskRack.neutral(), 8)
+    locked.state.locked = true
+    let held = mine.observe(locked)
+    assert held.is_dirty() && held.command().is_none() && held.set(.DelayTime, 1) is .Err(.Locked) && held.repair() is .Err(.Locked)
+}
+
+test "dsp desk: a saved rack that cannot be played waits for a repair" {
+    let odd = freemix.protocol.DspDeskRack.neutral()
+    odd.gate.attack_us = 0
+    odd.limiter.release_us = 0
+    let editor = DspDeskEditor.open(dspu_message(odd, 7))
+    // Another stage alone can still be sent.
+    assert dspu_set(editor, .DelayTime, 5).command().is_some()
+    let two = dspu_set(dspu_set(editor, .DelayTime, 5), .GateHold, 10)
+    assert two.command().is_none()
+    let .Ok(fixed) = two.repair() else { assert false; return }
+    assert fixed.command() is .Some(c) && c.operation is .Rack { .. } && (try c.validate()).is_ok()
+    assert fixed.draft.gate.attack_us == 100 && fixed.draft.delay_us == 5 && dspu_open().repair() is .Ok(same) && same == dspu_open()
+}

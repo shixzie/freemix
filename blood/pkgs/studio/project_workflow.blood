@@ -1,0 +1,338 @@
+namespace freemix.studio
+
+// The project launcher as a pure state machine. It decides which offline
+// operation may run and when a daemon may start; it opens no file. The desk
+// that does the work is a service, so that windows, the command line and tests
+// share these rules.
+
+/// One operation, with only paths and names that the operator gave.
+@derive(Eq, Show)
+pub enum LauncherTask {
+    New { destination: str, name: str }
+    NewFromTemplate { template: str, destination: str, name: Option<str> }
+    Open { project: str }
+    SaveAs { project: str, destination: str, name: Option<str> }
+    SaveTemplate { project: str, destination: str, name: Option<str> }
+    /// Replaces every use of one asset by a file that is copied in.
+    RelinkFile { project: str, from: str, file: str }
+    /// The same by a file that is already in the bundle.
+    RelinkAsset { project: str, from: str, to: str }
+    ListRecent
+    /// Puts a project first in the recent list.
+    Remember { project: str, name: str }
+    Forget { project: str }
+    PruneRecent
+}
+
+/// The bundle a task opens. A daemon that serves it holds its writer lock.
+pub fn LauncherTask.source(task: LauncherTask) -> Option<str> {
+    match task {
+        .NewFromTemplate { template, .. } => .Some(template.clone()),
+        .Open { project } | .SaveAs { project, .. } | .SaveTemplate { project, .. } | .RelinkFile { project, .. } | .RelinkAsset { project, .. } => .Some(project.clone()),
+        .New { .. } | .ListRecent | .Remember { .. } | .Forget { .. } | .PruneRecent => .None,
+    }
+}
+
+priv fn LauncherTask.lists(task: LauncherTask) -> bool {
+    match task { .ListRecent | .Remember { .. } | .Forget { .. } | .PruneRecent => true, _ => false }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LauncherMediaState { Missing, Linked, WrongKind }
+
+@derive(Eq, Show)
+pub struct LauncherMedia {
+    pub uri: str
+    /// Zero for media of the whole show, such as a LUT.
+    pub input: u64
+    pub state: LauncherMediaState
+}
+
+/// A bundle that was opened, checked and closed again.
+@derive(Eq, Show)
+pub struct LauncherProject {
+    pub path: str
+    pub name: str
+    pub inputs: u64
+    pub revision: u64
+    pub interrupted: bool = false
+    pub missing: Vec<LauncherMedia> = []
+}
+
+/// How much a copy did. `private_settings` counts the credentials, addresses
+/// and tokens that a template dropped or that a save-as still contains.
+@derive(Copy, Eq, Show, Default)
+pub struct LauncherCopy {
+    pub files: u64 = 0
+    pub bytes: u64 = 0
+    pub left_out: u64 = 0
+    pub private_settings: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum LauncherPresence { Available, Missing, NotAProject }
+
+@derive(Eq, Show)
+pub struct LauncherRecent {
+    pub path: str
+    pub name: str
+    pub opened_at_unix_ms: u64
+    pub presence: LauncherPresence
+}
+
+@derive(Eq, Show)
+pub enum LauncherDone {
+    Checked { project: LauncherProject }
+    Created { project: LauncherProject, copy: LauncherCopy }
+    Relinked { project: LauncherProject, uri: str, replaced: u64 }
+    Recent { entries: Vec<LauncherRecent> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LauncherFaultKind { Refused, Busy, Cancelled, Failed }
+
+@derive(Eq, Show)
+pub struct LauncherFault {
+    pub kind: LauncherFaultKind
+    pub message: str
+    /// False when files of the failed operation may remain on disk.
+    pub clean: bool = true
+}
+
+/// Performs one task and returns with every lock released.
+pub service ProjectDesk {
+    fn run(task: LauncherTask) -> LauncherDone fails { LauncherFault }
+}
+
+// ---- State -----------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum LauncherPhase {
+    Idle
+    Working { ticket: u64, task: LauncherTask, cancelling: bool }
+    /// A daemon was asked to start on this project, or runs it.
+    Live { project: str }
+}
+
+@derive(Eq, Show)
+pub enum LauncherNotice {
+    Created { copy: LauncherCopy }
+    TemplateSaved { path: str, copy: LauncherCopy }
+    Relinked { uri: str, replaced: u64 }
+    MediaMissing { count: u64 }
+    Failed { fault: LauncherFault }
+    /// The project is ready, but the recent list was not changed.
+    NotRemembered { fault: LauncherFault }
+    Refused { refusal: LauncherRefusal }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LauncherRefusal {
+    /// One operation at a time.
+    Working
+    /// A daemon has this project. Stop it first.
+    ProjectLive
+    AnotherLive
+    NothingChosen
+    /// The operator has not accepted that media is missing.
+    MediaMissing
+    /// No recent list was named.
+    NoRecentList
+    SameProject
+}
+
+pub fn LauncherRefusal.message(refusal: LauncherRefusal) -> str {
+    match refusal {
+        .Working => "another project operation is running",
+        .ProjectLive => "this project is live; stop it first",
+        .AnotherLive => "a project is live; stop it first",
+        .NothingChosen => "open or create a project first",
+        .MediaMissing => "media files are missing; relink them or accept that",
+        .NoRecentList => "no recent list was named",
+        .SameProject => "the destination is the project itself",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Launcher {
+    pub phase: LauncherPhase = LauncherPhase.Idle
+    /// The last project that was checked and has not changed since.
+    pub chosen: Option<LauncherProject> = .None
+    pub recent: Vec<LauncherRecent> = []
+    pub notice: Option<LauncherNotice> = .None
+    /// The operator named a recent list. Without one nothing is remembered.
+    pub recent_list: bool = false
+    priv tickets: u64 = 0
+}
+
+pub fn Launcher.new(recent_list: bool) -> Launcher { Launcher { recent_list } }
+
+@derive(Eq, Show)
+pub enum LauncherEvent {
+    Ask { task: LauncherTask }
+    /// The answer to the `Run` with the same ticket. Any other is dropped.
+    Finished { ticket: u64, result: Result<LauncherDone, LauncherFault> }
+    Cancel
+    /// Start a daemon on the chosen project.
+    Launch { accept_missing: bool }
+    /// The daemon ended and its writer lock is free.
+    Stopped
+    Dismiss
+}
+
+@derive(Eq, Show)
+pub enum LauncherEffect {
+    /// Run this on a worker and answer once, also after a cancellation.
+    Run { ticket: u64, task: LauncherTask }
+    Cancel { ticket: u64 }
+    Launch { project: str }
+}
+
+priv fn Launcher.refuse(move state: Launcher, refusal: LauncherRefusal) -> (Launcher, Vec<LauncherEffect>) {
+    state.notice = .Some(.Refused { refusal })
+    (state, [])
+}
+
+priv fn Launcher.start(move state: Launcher, task: LauncherTask) -> (Launcher, Vec<LauncherEffect>) {
+    state.tickets += 1
+    let ticket = state.tickets
+    state.phase = .Working { ticket, task: task.clone(), cancelling: false }
+    (state, [LauncherEffect.Run { ticket, task: task.clone() }].to_vec())
+}
+
+// A trailing slash, which shell completion adds, names the same bundle.
+priv fn launcher_path(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+priv fn launcher_same(a: str, b: str) -> bool { launcher_path(a) == launcher_path(b) }
+
+priv fn launcher_destination(task: LauncherTask) -> Option<str> {
+    match task {
+        .New { destination, .. } | .NewFromTemplate { destination, .. } | .SaveAs { destination, .. } | .SaveTemplate { destination, .. } => .Some(destination.clone()),
+        _ => .None,
+    }
+}
+
+priv fn launcher_ask(move state: Launcher, task: LauncherTask) -> (Launcher, Vec<LauncherEffect>) {
+    if task.lists() && !state.recent_list { return Launcher.refuse(move state, .NoRecentList) }
+    let from = task.source()
+    if from is .Some(a) && launcher_destination(task) is .Some(b) && launcher_same(a, b) { return Launcher.refuse(move state, .SameProject) }
+    match state.phase.clone() {
+        .Working { .. } => return Launcher.refuse(move state, .Working),
+        // Copying media would compete with the show for the disk.
+        .Live { project } => {
+            if from is .Some(path) && launcher_same(path, project) { return Launcher.refuse(move state, .ProjectLive) }
+            return Launcher.refuse(move state, .AnotherLive)
+        },
+        .Idle => (),
+    }
+    state.notice = .None
+    Launcher.start(move state, task)
+}
+
+priv fn launcher_choose(move state: Launcher, project: LauncherProject, notice: Option<LauncherNotice>) -> (Launcher, Vec<LauncherEffect>) {
+    state.chosen = .Some(project.clone())
+    state.notice = notice.clone()
+    if !project.missing.is_empty() && state.notice is .None { state.notice = .Some(.MediaMissing { count: project.missing.len() }) }
+    if !state.recent_list { return (state, []) }
+    Launcher.start(move state, .Remember { project: project.path.clone(), name: project.name.clone() })
+}
+
+priv fn launcher_finished(move state: Launcher, task: LauncherTask, result: Result<LauncherDone, LauncherFault>) -> (Launcher, Vec<LauncherEffect>) {
+    state.phase = .Idle
+    match result {
+        .Err(fault) => {
+            if task is .Remember { .. } { state.notice = .Some(.NotRemembered { fault: fault.clone() }) }
+            else {
+                state.notice = .Some(.Failed { fault: fault.clone() })
+                // A failed relink may have reached the journal, and a failed
+                // check says that the last one no longer holds.
+                let stale = state.chosen is .Some(p) && task.source() is .Some(path) && launcher_same(p.path, path)
+                if stale { state.chosen = .None }
+            }
+            (state, [])
+        },
+        .Ok(.Recent { entries }) => {
+            state.recent = entries.clone()
+            (state, [])
+        },
+        .Ok(.Checked { project }) => launcher_choose(move state, project, .None),
+        .Ok(.Created { project, copy }) => {
+            if task is .SaveTemplate { .. } {
+                // The operator goes on with the show, not with its template.
+                state.notice = .Some(.TemplateSaved { path: project.path.clone(), copy })
+                return (state, [])
+            }
+            launcher_choose(move state, project, .Some(.Created { copy }))
+        },
+        .Ok(.Relinked { project, uri, replaced }) => {
+            state.chosen = .Some(project.clone())
+            state.notice = .Some(.Relinked { uri: uri.clone(), replaced })
+            (state, [])
+        },
+    }
+}
+
+pub fn launcher_step(state: Launcher, event: LauncherEvent) -> (Launcher, Vec<LauncherEffect>) {
+    let next = state.clone()
+    match event {
+        .Ask { task } => launcher_ask(move next, task),
+        .Finished { ticket, result } => match state.phase {
+            .Working { ticket: open, task, .. } if open == ticket => launcher_finished(move next, task, result),
+            _ => (next, []),
+        },
+        .Cancel => match state.phase {
+            .Working { ticket, task, cancelling } if !cancelling => {
+                next.phase = .Working { ticket, task: task.clone(), cancelling: true }
+                (next, [LauncherEffect.Cancel { ticket }].to_vec())
+            },
+            _ => (next, []),
+        },
+        .Launch { accept_missing } => {
+            if state.phase is .Working { .. } { return Launcher.refuse(move next, .Working) }
+            if state.phase is .Live { .. } { return Launcher.refuse(move next, .AnotherLive) }
+            let .Some(project) = state.chosen else { return Launcher.refuse(move next, .NothingChosen) }
+            if !accept_missing && !project.missing.is_empty() { return Launcher.refuse(move next, .MediaMissing) }
+            next.phase = .Live { project: project.path.clone() }
+            next.notice = .None
+            (next, [LauncherEffect.Launch { project: project.path.clone() }].to_vec())
+        },
+        .Stopped => {
+            if state.phase is .Live { .. } {
+                next.phase = .Idle
+                // The show was edited while it was live.
+                next.chosen = .None
+            }
+            (next, [])
+        },
+        .Dismiss => {
+            next.notice = .None
+            (next, [])
+        },
+    }
+}
+
+/// Runs `event` and all that follows from it on the calling thread. For the
+/// command line; a window runs each effect on a worker instead. Returns the
+/// project to launch, if the event asked for that.
+pub fn launcher_drive(mut state: Launcher, event: LauncherEvent) -> Option<str> needs { ProjectDesk } {
+    let launch: Option<str> = .None
+    let queue: Vec<LauncherEvent> = [event.clone()].to_vec()
+    let at = 0u64
+    while at < queue.len() {
+        let (next, effects) = launcher_step(state, queue[at])
+        at += 1
+        state = next
+        for effect in effects {
+            match effect {
+                .Run { ticket, task } => queue.push(.Finished { ticket, result: try ProjectDesk.run(task) }),
+                .Launch { project } => launch = .Some(project.clone()),
+                .Cancel { .. } => (),
+            }
+        }
+    }
+    launch
+}

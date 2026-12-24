@@ -1,0 +1,178 @@
+namespace freemix.studio_admin
+
+// Pure: no transport, clock, storage or tasks.
+
+priv fn ods_input(id: u64) -> freemix.protocol.OverlayDeskInput {
+    freemix.protocol.OverlayDeskInput { input: freemix.protocol.WireInputId { value: id }, generation: 0, name: "Camera ${id}", closed: false }
+}
+
+/// What a daemon says at `revision`. Channel 1 shows input 1. A queue holds
+/// the inputs 1 to its channel's number.
+priv fn ods_reply(query: freemix.protocol.OverlayDeskQuery, air: freemix.protocol.OverlayDeskAir) -> freemix.protocol.OverlayDeskReply {
+    match query.part {
+        .Channels => {
+            let rows: Vec<freemix.protocol.OverlayDeskChannel> = []
+            for n in 1..=8u8 {
+                rows.push(freemix.protocol.OverlayDeskChannel { channel: freemix.protocol.WireOverlayChannelId { number: n },
+                    source: if n == 1 { .Some(ods_input(1)) } else { .None }, air: if n == 1 { air } else { .Off },
+                    transition: .Fade, duration_frames: 10, position: .FullFrame, border: .None, queued: n.to_u32(), locked: false })
+            }
+            // Two pages.
+            let from = query.offset.to_u64()
+            let end: u64 = if from == 0 { 5 } else { 8 }
+            .Channels { offset: query.offset, total: 8, channels: rows.view_of()[from..end].to_vec() }
+        },
+        .Queue { channel } => {
+            let rows: Vec<freemix.protocol.OverlayDeskInput> = []
+            for n in 1..=channel.number.to_u64() { rows.push(ods_input(n)) }
+            .Queue { channel, offset: 0, total: rows.len().to_u32(), inputs: rows }
+        },
+        .Sources => .Sources { offset: 0, total: 2, inputs: [ods_input(1), ods_input(2)] },
+        .Outputs => .Outputs { offset: 0, total: 1, outputs: [freemix.protocol.OverlayDeskOutput {
+            output: freemix.protocol.WireOutputId { value: 4 }, name: "Venue", routed: true }] },
+    }
+}
+
+priv fn ods_answer(request: freemix.protocol.OverlayDeskRequest, revision: u64, air: freemix.protocol.OverlayDeskAir = .On)
+    -> freemix.protocol.OverlayDeskMessage {
+    let query = request.query
+    if query.at != .Some(revision) { query.offset = 0 }
+    freemix.protocol.OverlayDeskMessage { request_id: request.request_id.clone(), server: mt_server(), revision, reply: ods_reply(query, air) }
+}
+
+/// Answers all that is asked at `now` and returns how much it was.
+priv fn ods_serve(mut s: OverlayDeskSync, now: u64, revision: u64, air: freemix.protocol.OverlayDeskAir = .On) -> u64 {
+    let count: u64 = 0
+    while count < 20 && s.next(now) is .Some(request) {
+        assert (try request.validate()).is_ok() && s.next(now).is_none()
+        assert s.receive(ods_answer(request, revision, air), now) == .Applied
+        count += 1
+    }
+    count
+}
+
+/// Complete at revision 5 with the queue of channel 3.
+priv fn ods_ready() -> OverlayDeskSync fails { freemix.protocol.WireError } {
+    let s = OverlayDeskSync.new("run1")?
+    s.connect(mt_server(), 5)
+    assert s.next(0).is_none() && s.open(3) && ods_serve(mut s, 0, 5) == 4 && s.rows().is_some()
+    s
+}
+
+priv fn ods_kind(kind: str) -> OverlayDeskBatch {
+    let b = OverlayDeskBatch {}
+    b.note(kind, .None)
+    b
+}
+
+priv fn ods_switcher(source: u64) -> OverlayDeskBatch {
+    let overlays = freemix.protocol.OverlayStatus.empty_channels()
+    overlays[0].source = .Some(freemix.protocol.WireInputId { value: source })
+    OverlayDeskBatch { overlays: .Some(overlays) }
+}
+
+test "overlay desk: sync reads everything once and shows only a whole desk" {
+    let s = OverlayDeskSync.new("run1")?
+    assert s.open(3) && !s.open(0) && !s.open(9) && s.next(0).is_none()
+    s.connect(mt_server(), 5)
+    let .Some(first) = s.next(0) else { assert false; return }
+    assert first.query.part == .Channels && s.receive(ods_answer(first, 5), 0) == .Applied && s.rows().is_none()
+    assert ods_serve(mut s, 0, 5) == 3 && s.next(60_000).is_none()
+    let .Some(rows) = s.rows() else { assert false; return }
+    assert rows.revision == 5 && rows.channels.len() == 8 && rows.sources.len() == 2 && rows.channel == 3 && rows.queue.len() == 3
+    assert (try OverlayDeskSync.new("no spaces")).is_err()
+}
+
+test "overlay desk: sync keeps its rows through changes that leave the overlays alone" {
+    let s = ods_ready()?
+    let version = s.version()
+    assert s.commit(mt_server(), 6, ods_kind("mixer_changed")) && !s.commit(mt_server(), 6, ods_kind("mixer_changed"))
+    assert s.rows() is .Some(rows) && rows.revision == 6 && s.version() == version && s.next(0).is_none()
+    // The first list of channels is not known to be the same. After it, cuts are.
+    assert s.commit(mt_server(), 7, ods_switcher(1)) && s.rows().is_none() && ods_serve(mut s, 0, 7) == 4
+    assert s.commit(mt_server(), 8, ods_switcher(1)) && s.rows() is .Some(rows) && rows.revision == 8
+    assert s.commit(mt_server(), 9, ods_switcher(2)) && s.rows().is_none() && ods_serve(mut s, 0, 9) == 4
+    for kind in ["overlay_changed", "input_lifecycle_changed", "undo", "lock_changed", "scene_layout_changed", "something_new"] {
+        let next = ods_ready()?
+        assert next.commit(mt_server(), 6, ods_kind(kind)) && next.rows().is_none()
+    }
+    assert !s.commit(mt_server(2), 10, ods_kind("undo")) && s.rows().is_some()
+    // A missed revision may have been about anything.
+    assert s.commit(mt_server(), 11, ods_kind("mixer_changed")) && s.rows().is_none()
+}
+
+test "overlay desk: sync never shows an answer from before a change or before its revision" {
+    let s = ods_ready()?
+    let _ = s.commit(mt_server(), 6, ods_kind("undo"))
+    let .Some(old) = s.next(0) else { assert false; return }
+    let _ = s.commit(mt_server(), 7, ods_kind("undo"))
+    assert s.receive(ods_answer(old, 6), 0) == .Ignored
+    let .Some(early) = s.next(0) else { assert false; return }
+    assert s.receive(ods_answer(early, 8), 0) == .Held && s.next(0).is_none()
+    let _ = s.commit(mt_server(), 8, ods_kind("undo"))
+    assert ods_serve(mut s, 0, 8) == 3 && s.rows() is .Some(rows) && rows.revision == 8
+    // Someone else's answer, and one of a daemon that was left.
+    let _ = s.commit(mt_server(), 9, ods_kind("undo"))
+    let .Some(request) = s.next(0) else { assert false; return }
+    let foreign = ods_answer(request, 9)
+    foreign.server = mt_server(2)
+    assert s.receive(foreign, 0) == .Ignored
+    s.disconnect()
+    assert s.receive(ods_answer(request, 9), 0) == .Ignored && s.rows().is_none() && s.next(0).is_none()
+}
+
+test "overlay desk: sync changes queues without reading the rest again" {
+    let s = ods_ready()?
+    assert s.open(5)
+    let .Some(request) = s.next(0) else { assert false; return }
+    assert request.query.part is .Queue { channel } && channel.number == 5 && s.rows().is_none()
+    // Another channel was chosen before the answer came.
+    assert s.open(7) && s.receive(ods_answer(request, 5), 0) == .Ignored
+    assert ods_serve(mut s, 0, 5) == 1 && s.rows() is .Some(rows) && rows.channel == 7 && rows.queue.len() == 7 && s.selected() == 7
+    s.close()
+    assert s.rows().is_none() && s.next(0).is_none() && s.commit(mt_server(), 6, ods_kind("undo"))
+    assert s.open(7) && ods_serve(mut s, 0, 6) == 4
+}
+
+test "overlay desk: sync follows a transition to its end without a revision" {
+    let s = OverlayDeskSync.new("run1")?
+    s.connect(mt_server(), 5)
+    assert s.open(1) && ods_serve(mut s, 1_000, 5, .Entering) == 4 && s.next(1_499).is_none()
+    let .Some(request) = s.next(1_500) else { assert false; return }
+    assert request.query.part == .Channels && s.rows() is .Some(rows) && rows.channels[0].air == .Entering
+    assert s.receive(ods_answer(request, 5, .On), 1_500) == .Applied && s.rows() is .Some(half) && half.channels[0].air == .Entering
+    assert ods_serve(mut s, 1_500, 5, .On) == 1 && s.rows() is .Some(done) && done.channels[0].air == .On && s.next(99_000).is_none()
+}
+
+test "overlay desk: sync backs off after silence, refusals and nonsense" {
+    let s = OverlayDeskSync.new("run1")?
+    s.connect(mt_server(), 5)
+    assert s.open(1) && s.next(0).is_some() && s.next(4_999).is_none() && s.next(5_000).is_none() && s.problem() != ""
+    let .Some(second) = s.next(5_500) else { assert false; return }
+    assert !s.refuse("other", "no", true, 5_500) && s.refuse(second.request_id, "Not for this role.", false, 5_500)
+    assert s.problem() == "Not for this role." && s.next(35_499).is_none()
+    s.retry_now()
+    let .Some(third) = s.next(5_501) else { assert false; return }
+    let wrong = ods_answer(third, 5)
+    wrong.reply = .Sources { offset: 0, total: 0, inputs: [] }
+    assert s.receive(wrong, 5_501) == .Rejected && s.next(5_502).is_none()
+    s.retry_now()
+    assert ods_serve(mut s, 6_000, 5) == 4 && s.problem() == "" && s.rows().is_some()
+}
+
+test "overlay desk: sync shows the desk before its outputs and reads them again after a route changed" {
+    let s = OverlayDeskSync.new("run1")?
+    s.connect(mt_server(), 5)
+    s.read_outputs(true)
+    assert s.open(1)
+    for _ in 0..4 {
+        let .Some(request) = s.next(0) else { assert false; return }
+        assert request.query.part != .Outputs && s.receive(ods_answer(request, 5), 0) == .Applied
+    }
+    assert s.rows() is .Some(early) && early.outputs.is_none()
+    assert ods_serve(mut s, 0, 5) == 1 && s.rows() is .Some(rows) && rows.outputs is .Some(outputs) && outputs.len() == 1 && outputs[0].routed
+    assert s.commit(mt_server(), 6, ods_kind("logical_output_changed")) && s.rows().is_none() && ods_serve(mut s, 0, 6) == 5
+    // Nobody who may not assign them asks for them.
+    s.read_outputs(false)
+    assert s.rows() is .Some(plain) && plain.outputs.is_none() && s.next(0).is_none()
+}

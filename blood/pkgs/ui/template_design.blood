@@ -1,0 +1,315 @@
+namespace freemix.ui
+
+// The title designer's canvas: what is selected, what a drag would do, and
+// the edits it sends. The design itself stays the authority's. A gesture is
+// drawn from here until its command is answered, then the sheet is read again.
+
+/// How close, in title pixels, a dragged edge jumps to a guide.
+pub const DESIGNER_SNAP_PX: i64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum DesignerHandle { Move, TopLeft, TopRight, BottomLeft, BottomRight }
+
+@derive(Copy, Eq, Show)
+pub struct DesignerBox { pub x: i64, pub y: i64, pub width: i64, pub height: i64 }
+
+@derive(Copy, Eq, Show)
+pub struct DesignerDrag { pub handle: DesignerHandle, pub dx: i64, pub dy: i64 }
+
+@derive(Copy, Eq, Show)
+pub enum DesignerAlign { Left, Center, Right, Top, Middle, Bottom }
+
+@derive(Eq, Show)
+pub struct TitleDesigner {
+    pub sheet: freemix.protocol.TitleDesignSheet
+    /// Elements in the order they were picked.
+    pub selected: Vec<u64> = []
+    pub drag: Option<DesignerDrag> = .None
+    /// A command is on its way; no other edit starts before its answer.
+    pub waiting: bool = false
+}
+
+pub fn TitleDesigner.new(sheet: freemix.protocol.TitleDesignSheet) -> TitleDesigner {
+    TitleDesigner { sheet: sheet.clone() }
+}
+
+/// Shows a newly read sheet. The selection keeps what still exists.
+pub fn TitleDesigner.show_sheet(mut d: TitleDesigner, sheet: freemix.protocol.TitleDesignSheet) {
+    d.sheet = sheet.clone()
+    d.selected = d.selected.filter { id => sheet.elements.any { e => e.id == id } }
+    d.drag = .None
+    d.waiting = false
+}
+
+pub fn TitleDesigner.can_edit(d: TitleDesigner) -> bool { d.sheet.is_complete() && !d.waiting }
+
+priv fn design_element(d: TitleDesigner, id: u64) -> Option<freemix.protocol.WireDesignElement> {
+    for e in d.sheet.elements { if e.id == id { return .Some(e.clone()) } }
+    .None
+}
+
+/// Whether the element and all of its groups are shown.
+priv fn designer_shows(d: TitleDesigner, element: freemix.protocol.WireDesignElement) -> bool {
+    if !element.visible { return false }
+    let at: Option<u64> = .None
+    for g in d.sheet.groups { if g.elements.contains(element.id) { at = .Some(g.id) } }
+    // Never more steps than groups, whatever the sheet says.
+    for _ in 0..d.sheet.groups.len() {
+        let .Some(id) = at else { return true }
+        at = .None
+        for g in d.sheet.groups {
+            if g.id == id {
+                if !g.visible { return false }
+                at = g.parent
+            }
+        }
+    }
+    true
+}
+
+/// The topmost shown element at a point of the title.
+pub fn TitleDesigner.hit(d: TitleDesigner, x: i64, y: i64) -> Option<u64> {
+    let best: Option<(i32, u64)> = .None
+    for e in d.sheet.elements {
+        let left = e.x.to_i64()
+        let top = e.y.to_i64()
+        if x < left || y < top || x >= left + e.width.to_i64() || y >= top + e.height.to_i64() || !designer_shows(d, e) { continue }
+        // Equal heights: the later one was drawn last.
+        if best is .Some(b) && b.0 > e.z { continue }
+        best = .Some((e.z, e.id))
+    }
+    let .Some(found) = best else { return .None }
+    .Some(found.1)
+}
+
+/// Picks an element, or with `add` puts it in or takes it out.
+pub fn TitleDesigner.pick(mut d: TitleDesigner, id: Option<u64>, add: bool) {
+    d.drag = .None
+    let .Some(one) = id else {
+        if !add { d.selected = [] }
+        return
+    }
+    if !(d.sheet.elements.any { e => e.id == one }) { return }
+    if !add {
+        d.selected = [one]
+    } else if d.selected.contains(one) {
+        d.selected = d.selected.filter { s => s != one }
+    } else { d.selected.push(one) }
+}
+
+/// The box around everything selected.
+pub fn TitleDesigner.frame(d: TitleDesigner) -> Option<DesignerBox> {
+    let edges: Option<(i64, i64, i64, i64)> = .None
+    for id in d.selected {
+        let .Some(e) = design_element(d, id) else { continue }
+        let x = e.x.to_i64()
+        let y = e.y.to_i64()
+        let right = x + e.width.to_i64()
+        let bottom = y + e.height.to_i64()
+        edges = match edges {
+            .None => .Some((x, y, right, bottom)),
+            .Some(o) => .Some((std.num.min(o.0, x), std.num.min(o.1, y), std.num.max(o.2, right), std.num.max(o.3, bottom))),
+        }
+    }
+    let .Some(o) = edges else { return .None }
+    .Some(DesignerBox { x: o.0, y: o.1, width: o.2 - o.0, height: o.3 - o.1 })
+}
+
+/// The smallest shift that puts one of `edges` on one of `guides`, or zero.
+priv fn snap_shift(edges: [i64], guides: [i64]) -> i64 {
+    let best: i64 = 0
+    let least = DESIGNER_SNAP_PX + 1
+    for edge in edges {
+        for guide in guides {
+            let shift = guide - edge
+            let size = if shift < 0 { -shift } else { shift }
+            if size < least {
+                least = size
+                best = shift
+            }
+        }
+    }
+    best
+}
+
+/// Where the drag leaves the frame. A corner moves alone and never passes
+/// the opposite one. `snap` holds edges to the canvas and its middle.
+pub fn TitleDesigner.dragged(d: TitleDesigner, snap: bool) -> Option<DesignerBox> {
+    let from = d.frame()?
+    let .Some(drag) = d.drag else { return .Some(from) }
+    let .Some(o) = d.sheet.overview else { return .None }
+    let across: Vec<i64> = [0, (o.width / 2).to_i64(), o.width.to_i64()]
+    let down: Vec<i64> = [0, (o.height / 2).to_i64(), o.height.to_i64()]
+    let left = from.x
+    let top = from.y
+    let right = from.x + from.width
+    let bottom = from.y + from.height
+    if drag.handle is .Move {
+        left += drag.dx
+        top += drag.dy
+        if snap {
+            left += snap_shift([left, left + from.width / 2, left + from.width], across)
+            top += snap_shift([top, top + from.height / 2, top + from.height], down)
+        }
+        return .Some(DesignerBox { x: left, y: top, width: from.width, height: from.height })
+    }
+    if drag.handle is .TopLeft | .BottomLeft {
+        left += drag.dx
+        if snap { left += snap_shift([left], across) }
+        left = std.num.min(left, right - 1)
+    } else {
+        right += drag.dx
+        if snap { right += snap_shift([right], across) }
+        right = std.num.max(right, left + 1)
+    }
+    if drag.handle is .TopLeft | .TopRight {
+        top += drag.dy
+        if snap { top += snap_shift([top], down) }
+        top = std.num.min(top, bottom - 1)
+    } else {
+        bottom += drag.dy
+        if snap { bottom += snap_shift([bottom], down) }
+        bottom = std.num.max(bottom, top + 1)
+    }
+    .Some(DesignerBox { x: left, y: top, width: right - left, height: bottom - top })
+}
+
+priv fn designer_scale(at: i64, from: i64, old: i64, to: i64, new: i64) -> i64 {
+    // Never negative: every element lies inside the frame.
+    to + (at - from) * new / old
+}
+
+priv fn fit_i32(value: i64) -> i32 { std.num.max(std.num.min(value, 32_768), -32_768).to_i32() }
+priv fn fit_side(value: i64) -> u32 { std.num.max(std.num.min(value, 32_768), 1).to_u32() }
+
+/// Radius and stroke still have to fit a smaller shape.
+priv fn placed_element(e: freemix.protocol.WireDesignElement, x: i64, y: i64, width: i64, height: i64)
+    -> freemix.protocol.WireDesignElement {
+    let out = e.clone()
+    out.x = fit_i32(x)
+    out.y = fit_i32(y)
+    out.width = fit_side(width)
+    out.height = fit_side(height)
+    if e.kind is .Shape { shape, fill, stroke, stroke_width, radius } {
+        out.kind = .Shape { shape, fill, stroke, stroke_width: std.num.min(stroke_width, std.num.max(out.width, out.height)),
+            radius: std.num.min(radius, std.num.min(out.width, out.height) / 2) }
+    }
+    out
+}
+
+/// Ends the drag and returns its edits; none when nothing moved.
+pub fn TitleDesigner.drop_drag(mut d: TitleDesigner, snap: bool) -> Vec<freemix.protocol.WireDesignEdit> {
+    let from = d.frame()
+    let to = d.dragged(snap)
+    d.drag = .None
+    if !d.can_edit() { return [] }
+    let .Some(a) = from else { return [] }
+    let .Some(b) = to else { return [] }
+    if a == b { return [] }
+    let out: Vec<freemix.protocol.WireDesignEdit> = []
+    for id in d.selected {
+        let .Some(e) = design_element(d, id) else { continue }
+        let left = designer_scale(e.x.to_i64(), a.x, a.width, b.x, b.width)
+        let top = designer_scale(e.y.to_i64(), a.y, a.height, b.y, b.height)
+        let right = designer_scale(e.x.to_i64() + e.width.to_i64(), a.x, a.width, b.x, b.width)
+        let bottom = designer_scale(e.y.to_i64() + e.height.to_i64(), a.y, a.height, b.y, b.height)
+        out.push(.PutElement { element: placed_element(e, left, top, right - left, bottom - top) })
+    }
+    out
+}
+
+/// Lines the selection up: with the canvas when one element is selected,
+/// otherwise with the selection's own frame.
+pub fn TitleDesigner.align(d: TitleDesigner, to: DesignerAlign) -> Vec<freemix.protocol.WireDesignEdit> {
+    if !d.can_edit() { return [] }
+    let .Some(o) = d.sheet.overview else { return [] }
+    let .Some(own) = d.frame() else { return [] }
+    let area = if d.selected.len() == 1 { DesignerBox { x: 0, y: 0, width: o.width.to_i64(), height: o.height.to_i64() } } else { own }
+    let out: Vec<freemix.protocol.WireDesignEdit> = []
+    for id in d.selected {
+        let .Some(e) = design_element(d, id) else { continue }
+        let width = e.width.to_i64()
+        let height = e.height.to_i64()
+        let x = match to {
+            .Left => area.x,
+            .Center => area.x + (area.width - width) / 2,
+            .Right => area.x + area.width - width,
+            _ => e.x.to_i64(),
+        }
+        let y = match to {
+            .Top => area.y,
+            .Middle => area.y + (area.height - height) / 2,
+            .Bottom => area.y + area.height - height,
+            _ => e.y.to_i64(),
+        }
+        if x != e.x.to_i64() || y != e.y.to_i64() { out.push(.PutElement { element: placed_element(e, x, y, width, height) }) }
+    }
+    out
+}
+
+/// Puts the selection above everything else, or below it, in its own order.
+pub fn TitleDesigner.restack(d: TitleDesigner, front: bool) -> Vec<freemix.protocol.WireDesignEdit> {
+    if !d.can_edit() || d.selected.is_empty() { return [] }
+    let others = d.sheet.elements.filter { e => !d.selected.contains(e.id) }
+    if others.is_empty() { return [] }
+    let edge = others[0].z.to_i64()
+    for e in others { edge = if front { std.num.max(edge, e.z.to_i64()) } else { std.num.min(edge, e.z.to_i64()) } }
+    let rows = d.sheet.elements.filter { e => d.selected.contains(e.id) }
+    rows.sort_by_key { e => e.z }
+    let out: Vec<freemix.protocol.WireDesignEdit> = []
+    for i in 0..rows.len() {
+        let step = if front { i.to_i64() + 1 } else { i.to_i64() - rows.len().to_i64() }
+        let z = edge + step
+        if z > 2_147_483_647 || z < -2_147_483_648 { return [] }
+        let moved = rows[i].clone()
+        moved.z = z.to_i32()
+        out.push(.PutElement { element: moved })
+    }
+    out
+}
+
+pub fn TitleDesigner.delete_selected(d: TitleDesigner) -> Vec<freemix.protocol.WireDesignEdit> {
+    if !d.can_edit() { return [] }
+    d.selected.map { id => freemix.protocol.WireDesignEdit.RemoveElement { id } }
+}
+
+priv fn free_number(used: Vec<u64>, from: u64) -> u64 {
+    let id = from
+    while used.contains(id) { id += 1 }
+    id
+}
+
+/// Copies keep their place, group and motion-free state.
+pub fn TitleDesigner.duplicate_selected(d: TitleDesigner) -> Vec<freemix.protocol.WireDesignEdit> {
+    if !d.can_edit() { return [] }
+    let used = d.sheet.elements.map { e => e.id }
+    let out: Vec<freemix.protocol.WireDesignEdit> = []
+    for id in d.selected {
+        let new_id = free_number(used, 1)
+        used.push(new_id)
+        out.push(.CopyElement { id, new_id })
+    }
+    out
+}
+
+/// A new group of the selection, at the top level.
+pub fn TitleDesigner.group_selected(d: TitleDesigner, name: str) -> Vec<freemix.protocol.WireDesignEdit> {
+    if !d.can_edit() || d.selected.is_empty() { return [] }
+    let id = free_number(d.sheet.groups.map { g => g.id }, 1)
+    [.PutGroup { group: freemix.protocol.WireDesignGroup { id, name: name.clone(), elements: d.selected.clone(),
+        visible: true, opacity: 255 } }]
+}
+
+/// The command for some edits, and the wait for its answer. `None` when there
+/// is nothing to send, too much for one command, or an answer still due.
+pub fn TitleDesigner.send(mut d: TitleDesigner, edits: Vec<freemix.protocol.WireDesignEdit>)
+    -> Option<freemix.protocol.TitleDesignCommand> {
+    if !d.can_edit() || edits.is_empty() { return .None }
+    let command = freemix.protocol.TitleDesignCommand.Edit { input: d.sheet.input, edits: edits.clone() }
+    if (try command.validate()).is_err() { return .None }
+    d.waiting = true
+    .Some(move command)
+}
+
+/// The authority refused: the sheet still holds and editing may go on.
+pub fn TitleDesigner.refused(mut d: TitleDesigner) { d.waiting = false }

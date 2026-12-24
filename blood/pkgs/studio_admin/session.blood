@@ -172,6 +172,9 @@ pub struct OutputView {
     pub streams: Vec<StreamRow> = []
     pub inputs: Vec<OutputChoice> = []
     pub catalogue: Vec<freemix.protocol.InputStatus> = []
+    pub frozen_inputs: Vec<u64> = []
+    /// What became of those freezes; no row until the daemon reports one.
+    pub freezes: Vec<freemix.protocol.InputFreezeStatus> = []
     pub input_categories: Vec<freemix.protocol.InputCategoryStatus> = []
     pub import_refusals: Vec<freemix.protocol.WireImportRefusal> = []
     /// The last revision that may have changed an input or category.
@@ -274,6 +277,17 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
             for row in mut streams { if row.target == sample.target.value { row.sample = .Some(sample.clone()) } }
         }
     }
+    let frozen_inputs: Vec<u64> = []
+    let freezes: Vec<freemix.protocol.InputFreezeStatus> = []
+    for row in m.inputs {
+        if row.frozen { frozen_inputs.push(row.input.value) }
+        let input = freemix.ui.wire_input(row.input)
+        match row.freeze {
+            .Held => freezes.push(freemix.protocol.InputFreezeStatus { input }),
+            .Declined(reason) => freezes.push(freemix.protocol.InputFreezeStatus { input, refusal: .Some(reason) }),
+            .Live | .Requested => {},
+        }
+    }
     OutputView {
         online, link: s.link.clone(), role: s.role.clone(), show: m.show_name.clone(), revision: m.revision,
         live_lan: m.live_lan.clone(), live_lan_status: m.live_lan_status.clone(),
@@ -290,7 +304,7 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         catalogue: m.inputs.map { row => freemix.protocol.InputStatus {
             input: freemix.ui.wire_input(row.input), name: row.name.clone(), movie: row.movie, lifecycle: row.lifecycle.clone(),
         } },
-        input_categories: m.input_categories.clone(), import_refusals: m.import_refusals.clone(),
+        frozen_inputs, freezes, input_categories: m.input_categories.clone(), import_refusals: m.import_refusals.clone(),
         catalogue_revision: s.catalogue_revision, accepted_revision: s.accepted,
         locked_inputs: m.edit_locks_inputs.map { id => id.value }, program: m.program.value, preview: m.preview.value,
         shortcuts: m.project_shortcuts.clone(), shortcut_count: m.project_shortcut_count,
@@ -650,6 +664,7 @@ priv fn commit(mut s: OutputSession, batch: freemix.protocol.DurableEventBatch, 
             }
         }
     }
+    if batch.edit_history is .Some(summary) { work.history = .Some(summary) }
     if work.history is .Some(history) { next.edit_history = history }
     if work.reload || (work.edited && work.history.is_none()) { s.resync = true }
     let (tracker, _) = freemix.ui.CommandTracker.reconcile_revision(next.tracker, revision)

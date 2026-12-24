@@ -1,0 +1,101 @@
+namespace freemix.ui
+
+priv fn odu_input(id: u64, closed: bool = false) -> freemix.protocol.OverlayDeskInput {
+    freemix.protocol.OverlayDeskInput { input: freemix.protocol.WireInputId { value: id }, generation: id * 10, name: "Camera ${id}", closed }
+}
+
+/// Channel 2 shows input 1 and its queue holds 2, 3 and 2.
+priv fn odu_rows(air: freemix.protocol.OverlayDeskAir = .On) -> OverlayDeskRows {
+    let channels: Vec<freemix.protocol.OverlayDeskChannel> = []
+    for n in 1..=8u8 {
+        channels.push(freemix.protocol.OverlayDeskChannel { channel: freemix.protocol.WireOverlayChannelId { number: n }, air: .Off,
+            transition: .Fade, duration_frames: 30, position: .TopLeft, border: .ThinWhite, queued: 0, locked: n == 8 })
+    }
+    channels[1].air = air
+    channels[1].source = .Some(odu_input(1))
+    channels[1].queued = 3
+    OverlayDeskRows { revision: 12, channels, sources: [odu_input(1), odu_input(2), odu_input(3, true)], channel: 2,
+        queue: [odu_input(2), odu_input(3), odu_input(2)] }
+}
+
+priv fn odu_gate(transition: bool = true, edit: bool = true) -> ControlGate {
+    ControlGate.new(UiConnectionStatus.Ready, true, SessionPermissions { select_preview: false, transition, control_audio: false, edit_project: edit })
+}
+
+priv fn odu_sent(rows: OverlayDeskRows, channel: u8, intent: OverlayDeskIntent) -> Option<freemix.protocol.OverlayDeskOperation> {
+    let .Ok(send) = overlay_desk_send(rows, odu_gate(), channel, intent) else { return .None }
+    assert send.revision == rows.revision && send.command.channel.number == channel
+    .Some(send.command.operation)
+}
+
+test "overlay desk: commands name the generation and the queue place that were on screen" {
+    let rows = odu_rows()
+    let source = freemix.protocol.OverlayDeskSource { input: freemix.protocol.WireInputId { value: 2 }, generation: 20 }
+    let place = freemix.protocol.OverlayDeskPlace { at: 2, input: freemix.protocol.WireInputId { value: 2 } }
+    assert odu_sent(rows, 1, .Take { input: input_from_u64(2), cut: true }) == .Some(.Take { source, cut: true })
+    assert odu_sent(rows, 2, .Update { input: input_from_u64(2) }) == .Some(.Update { source })
+    assert odu_sent(rows, 2, .Enqueue { input: input_from_u64(2), at: .Some(3) }) == .Some(.Enqueue { source, at: .Some(3) })
+    assert odu_sent(rows, 2, .Next) == .Some(.Next { input: source.input })
+    assert odu_sent(rows, 2, .Dequeue { at: 2 }) == .Some(.Dequeue { place })
+    assert odu_sent(rows, 2, .Move { at: 2, to: 0 }) == .Some(.Move { place, to: 0 })
+    assert odu_sent(rows, 2, .ClearQueue) == .Some(.ClearQueue)
+    // One half of the look does not reset the other.
+    assert odu_sent(rows, 5, .Position { position: .BottomRight }) == .Some(.Appearance { position: .BottomRight, border: .ThinWhite })
+    assert odu_sent(rows, 5, .Border { border: .None }) == .Some(.Appearance { position: .TopLeft, border: .None })
+    assert odu_sent(rows, 5, .Transition { kind: .Cube, duration_frames: 12 }) == .Some(.Transition { kind: .Cube, duration_frames: 12 })
+}
+
+test "overlay desk: controls that cannot work are off" {
+    let rows = odu_rows()
+    let refused: Vec<(u8, OverlayDeskIntent)> = [(1, .Off { cut: true }), (1, .Next), (1, .ClearQueue), (1, .Update { input: input_from_u64(2) }),
+        (1, .Dequeue { at: 0 }), (2, .Take { input: input_from_u64(1), cut: false }), (2, .Update { input: input_from_u64(1) }),
+        (1, .Take { input: input_from_u64(3), cut: false }), (1, .Take { input: input_from_u64(9), cut: false }), (2, .Dequeue { at: 3 }),
+        (2, .Move { at: 0, to: 3 }), (2, .Move { at: 1, to: 1 }), (2, .Enqueue { input: input_from_u64(1), at: .Some(4) }), (9, .Off { cut: false }),
+        (0, .ClearQueue), (3, .Transition { kind: .Fade, duration_frames: 0 }), (3, .Transition { kind: .Fade, duration_frames: 3_601 }),
+        (8, .Border { border: .None }), (8, .Transition { kind: .Cut, duration_frames: 1 })]
+    for row in refused { assert odu_sent(rows, row.0, row.1).is_none() }
+    // A padlock leaves the playing alone.
+    assert odu_sent(rows, 8, .Take { input: input_from_u64(1), cut: false }).is_some()
+    rows.queue[0].closed = true
+    assert odu_sent(rows, 2, .Next).is_none()
+    rows.channels[1].queued = 64
+    assert odu_sent(rows, 2, .Enqueue { input: input_from_u64(1), at: .None }).is_none()
+}
+
+test "overlay desk: a channel going off may be called back or cut off" {
+    let leaving = odu_rows(.Leaving)
+    assert odu_sent(leaving, 2, .Off { cut: false }).is_none() && odu_sent(leaving, 2, .Off { cut: true }).is_some()
+    assert odu_sent(leaving, 2, .Take { input: input_from_u64(1), cut: false }).is_some()
+    assert odu_sent(leaving, 2, .Update { input: input_from_u64(2) }).is_none()
+    let entering = odu_rows(.Entering)
+    assert odu_sent(entering, 2, .Take { input: input_from_u64(1), cut: false }).is_none() && odu_sent(entering, 2, .Off { cut: false }).is_some()
+    assert overlay_desk_air_label(.Leaving) == "GOING OFF" && overlay_desk_air_label(.On) == "ON AIR"
+}
+
+test "overlay desk: each kind of control needs its own permission and a T-bar holds neither" {
+    let rows = odu_rows()
+    let play: OverlayDeskIntent = .Off { cut: false }
+    let look: OverlayDeskIntent = .Border { border: .None }
+    let operator = odu_gate(true, false).with_manual_transition_in_flight(true)
+    let editor = odu_gate(false, true)
+    assert overlay_desk_send(rows, operator, 2, play).is_ok() && overlay_desk_send(rows, operator, 2, look).is_err()
+    assert overlay_desk_send(rows, editor, 2, play).is_err() && overlay_desk_send(rows, editor, 2, look).is_ok()
+    let lost = ControlGate.new(UiConnectionStatus.Disconnected, true, SessionPermissions.all())
+    assert overlay_desk_send(rows, lost, 2, play).is_err() && overlay_desk_send(rows, lost, 2, look).is_err()
+}
+
+test "overlay desk: an output is assigned by an editor, once, and only if the show has it" {
+    let rows = odu_rows()
+    let on: OverlayDeskIntent = .Output { output: freemix.types.OutputId { value: 4 }, included: true }
+    let off: OverlayDeskIntent = .Output { output: freemix.types.OutputId { value: 4 }, included: false }
+    assert odu_sent(rows, 2, on).is_none()
+    let wire = freemix.protocol.WireOutputId { value: 4 }
+    rows.outputs = .Some([freemix.protocol.OverlayDeskOutput { output: wire, name: "Venue", routed: false }])
+    assert odu_sent(rows, 2, on) == .Some(.Output { output: wire, included: true }) && odu_sent(rows, 2, off).is_none()
+    rows.channels[1].outputs = [wire]
+    assert odu_sent(rows, 2, on).is_none() && odu_sent(rows, 2, off) == .Some(.Output { output: wire, included: false })
+    assert odu_sent(rows, 2, .Output { output: freemix.types.OutputId { value: 5 }, included: true }).is_none()
+    // Channel 8 has a padlock, and playing rights are not enough.
+    assert odu_sent(rows, 8, on).is_none() && overlay_desk_send(rows, odu_gate(true, false), 2, off).is_err()
+    assert overlay_desk_send(rows, odu_gate(false, true), 2, off).is_ok()
+}

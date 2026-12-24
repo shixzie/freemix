@@ -1,9 +1,36 @@
 namespace freemix.ui
 
-priv fn ui_input(row: freemix.protocol.InputStatus) -> UiInputEntry {
+priv fn ui_input(row: freemix.protocol.InputStatus, freeze: freemix.protocol.InputFreeze = .Live) -> UiInputEntry {
     UiInputEntry {
         input: input_from_wire(row.input), name: row.name.clone(), movie: row.movie, lifecycle: row.lifecycle.clone(),
+        frozen: freeze != .Live, freeze,
     }
+}
+
+/// The frozen inputs after `change`. A wire row has no freeze of its own, so
+/// rebuilding the roster from rows alone would release every other input.
+priv fn frozen_after(model: StudioModel, change: freemix.protocol.InputChange) -> Vec<freemix.protocol.WireInputId> {
+    let held: Vec<freemix.protocol.WireInputId> = []
+    for row in model.inputs { if row.frozen { held.push(wire_input(row.input)) } }
+    match change {
+        .Updated { row, .. } => {
+            let id = row.row.input
+            held.retain { other => other != id }
+            if row.frozen { held.push(id) }
+        },
+        .Added { rows, .. } => for item in rows { if item.frozen { held.push(item.row.input) } },
+        _ => {},
+    }
+    held
+}
+
+/// The last report stands while the same freeze lasts. A new one has none.
+priv fn freeze_after(model: StudioModel, change: freemix.protocol.InputChange, id: freemix.protocol.WireInputId, frozen: bool)
+    -> freemix.protocol.InputFreeze {
+    if !frozen { return .Live }
+    if change is .Updated { row, replaced: true } && row.row.input == id { return .Requested }
+    for row in model.inputs { if row.frozen && wire_input(row.input) == id { return row.freeze } }
+    .Requested
 }
 
 priv fn input_closed(model: StudioModel, input: freemix.types.InputId) -> bool {
@@ -16,7 +43,10 @@ priv fn install_catalogue(mut model: StudioModel, change: freemix.protocol.Input
     } }
     if (try change.apply(mut rows, mut model.input_categories)).is_err() ||
         !model.playlist_status.references_exist(rows) { return false }
-    model.inputs = rows.map { row => ui_input(row) }
+    let held = frozen_after(model, change)
+    let inputs: Vec<UiInputEntry> = []
+    for row in rows { inputs.push(ui_input(row, freeze_after(model, change, row.input, held.contains(row.input)))) }
+    model.inputs = move inputs
     if !valid_bank_view(model, model.secondary_mix_states, model.stingers) ||
         !studio_routes_valid(model, model.logical_outputs) { return false }
     if change is .Removed { inputs } {
@@ -40,24 +70,32 @@ priv fn install_catalogue(mut model: StudioModel, change: freemix.protocol.Input
 /// transitions and resource admission remain the authority's responsibility.
 priv fn queue_input_edit(model: StudioModel, operation: freemix.protocol.InputCommand) -> UiStep {
     let gate = ControlGate.new(model.connection, model.has_view, model.permissions)
-    if gate.control_refusal(.EditProject) is .Some(reason) {
+    // A live operation is switching, not editing: no padlock covers it.
+    let live = operation.is_live()
+    if gate.control_refusal(if live { .Transition } else { .EditProject }) is .Some(reason) {
         return studio_step_refused(model, [switching_refusal_text(reason)])
     }
-    if model.edit_locks_project { return studio_step_refused(model, [PROJECT_LOCKED_REASON]) }
+    if !live && model.edit_locks_project { return studio_step_refused(model, [PROJECT_LOCKED_REASON]) }
+    if operation is .Replace { source: .Scene { .. }, .. } {
+        return studio_step_refused(model, ["A scene cannot replace an input. Add it as a new one."])
+    }
     if (try operation.validate()).is_err() { return studio_step_refused(model, ["Check the input settings."]) }
     let targets: Vec<freemix.protocol.WireInputId> = match operation {
         .Duplicate { source, .. } => [source],
         .Rename { input, .. } | .Replace { input, .. } | .Color { input, .. } | .Category { input, .. } |
-        .Pause { input, .. } | .Close { input, .. } => [input],
+        .Pause { input, .. } | .Close { input, .. } | .Freeze { input, .. } => [input],
         .Remove { inputs } | .Reorder { inputs } => inputs.clone(),
         _ => [],
     }
     for target in targets {
         let id = input_from_wire(target)
-        if model.edit_locks_inputs.contains(id) { return studio_step_refused(model, [INPUT_LOCKED_REASON]) }
+        if !live && model.edit_locks_inputs.contains(id) { return studio_step_refused(model, [INPUT_LOCKED_REASON]) }
         if !(model.inputs.any { row => row.input == id }) { return studio_step_refused(model, ["The input was removed."]) }
         if operation is .Pause { .. } && input_closed(model, id) {
             return studio_step_refused(model, ["Reopen this input before changing its pause state."])
+        }
+        if operation is .Freeze { frozen: true, .. } && input_closed(model, id) {
+            return studio_step_refused(model, ["Reopen this input before freezing it."])
         }
         if id == model.program && operation is .Replace { .. } | .Close { closed: true, .. } | .Remove { .. } {
             return studio_step_refused(model, ["Take this input off Program first."])

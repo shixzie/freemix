@@ -1,0 +1,479 @@
+namespace freemix.studio
+
+// Settings files between a console and a show (RC-013, RC-004). The document
+// and the merge rules are `freemix.preset`'s. This turns them into the
+// shortcut edits every session already has, so that each change is journalled,
+// guarded by its revision and undone like any other.
+
+/// A checked import. Not `ready` means conflicts: nothing may be sent.
+@derive(Eq)
+pub struct SettingsImport {
+    pub name: str
+    pub rows: Vec<freemix.preset.SettingsRow>
+    pub warnings: Vec<str>
+    pub commands: Vec<freemix.protocol.ShortcutCommand>
+    pub console: Vec<freemix.preset.SettingsEntry>
+    pub ready: bool
+}
+
+// ---- Shortcuts -----------------------------------------------------------
+
+priv fn exchange_input(text: str) -> Option<freemix.protocol.WireInputTarget> { freemix.protocol.WireInputTarget.from_token(text) }
+
+priv fn exchange_number(text: str) -> Option<u64> { freemix.preset.parse_canonical_u64(text) }
+
+priv fn exchange_unhex(text: str) -> Option<str> {
+    if text.len() % 2 != 0 { return .None }
+    let out: Vec<u8> = []
+    let high: u8 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit: u8 = if b >= '0' && b <= '9' { b - 48 } else if b >= 'a' && b <= 'f' { b - 87 } else { return .None }
+        if i % 2 == 0 { high = digit * 16 } else { out.push(high + digit) }
+    }
+    try { .Some(std.text.from_utf8(out)?) } catch { _ => .None }
+}
+
+priv fn exchange_hex(text: str) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..text.len() {
+        let b = text.byte(i).to_u32()
+        out.push_byte(freemix.preset.hex_digit(b / 16))
+        out.push_byte(freemix.preset.hex_digit(b % 16))
+    }
+    out.to_str()
+}
+
+// Only the steps an edit can save. The daemon refuses the others too, but one
+// refused half way would leave an import half done.
+priv fn exchange_wire_step(token: str) -> Option<freemix.protocol.WireCueAction> {
+    let p = token.split(".")
+    let n = p.len()
+    match p[0] {
+        "take" if n == 4 => {
+            let input: Option<freemix.protocol.WireInputTarget> = if p[1] == "-" { .None } else { .Some(exchange_input(p[1])?) }
+            let effect = freemix.protocol.TransitionFavoriteEffect.from_token(p[2])?
+            if !(effect is .Cut | .Mix(.Fade)) { return .None }
+            .Some(.Take { input, effect, duration_frames: exchange_number(p[3])?.to_u32() })
+        }
+        "overlay_on" if n == 3 => {
+            let channel = exchange_number(p[1])?
+            if channel < 1 || channel > 8 { return .None }
+            .Some(.OverlayOn { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() }, input: exchange_input(p[2])? })
+        }
+        "title_text" if n == 4 && p[3] != freemix.protocol.HIDDEN_TITLE_VALUE => .Some(.TitleText {
+            input: exchange_input(p[1])?, field: freemix.protocol.WireTitleFieldId { value: exchange_number(p[2])? }, text: exchange_unhex(p[3])?,
+        }),
+        "media_play" if n == 2 => .Some(.Media { input: exchange_input(p[1])?, operation: .Play }),
+        "media_pause" if n == 2 => .Some(.Media { input: exchange_input(p[1])?, operation: .Pause }),
+        "media_restart" if n == 2 => .Some(.Media { input: exchange_input(p[1])?, operation: .Restart }),
+        "media_seek" if n == 3 => .Some(.Media { input: exchange_input(p[1])?, operation: .Seek { frame: exchange_number(p[2])? } }),
+        "run_script" if n == 2 => .Some(.RunScript { script: exchange_number(p[1])? }),
+        _ => .None,
+    }
+}
+
+priv fn exchange_scope(scope: str) -> bool {
+    scope is "preview" | "program" | "mixer" | "outputs" | "titles" | "playlist" | "media" | "cues"
+        | "color-window" | "animation-window" | "designer-window" | "scopes-window"
+}
+
+/// The edit command's form of a shortcut in a file, or why a show cannot save it.
+pub fn settings_wire_spec(spec: freemix.preset.ShortcutSpec) -> Result<freemix.protocol.ShortcutSpec, str> {
+    let key: Option<freemix.protocol.WireShortcutKey> = .None
+    if spec.key is .Some(k) {
+        if k.then.is_some() { return .Err("a show cannot save a key of two strokes") }
+        if k.scope is .Some(scope) && !exchange_scope(scope) { return .Err("a show cannot save keys for the ${scope} panel") }
+        let saved = freemix.protocol.WireShortcutKey { key: k.key.clone(), command: k.command, shift: k.shift, alt: k.alt, scope: k.scope.clone() }
+        key = .Some(saved.normalized())
+    }
+    let action: freemix.protocol.WireShortcutAction = match spec.action {
+        .Actions { tokens } => {
+            let steps: Vec<freemix.protocol.WireCueAction> = []
+            for i in 0..tokens.len() {
+                let .Some(step) = exchange_wire_step(tokens[i]) else {
+                    // The first word only: the rest can be private.
+                    return .Err("step ${i + 1}, ${tokens[i].split(".")[0]}, cannot be saved in a shortcut")
+                }
+                steps.push(step)
+            }
+            .Actions(steps)
+        }
+        .Cue { list, operation } => .Cue { list, operation: match operation {
+            .Go { cue } => .Go { cue }, .Stop => .Stop, .Back => .Back, .Skip => .Skip, .Reset => .Reset,
+        } },
+        .Script { script } => .Script { script },
+    }
+    let out = freemix.protocol.ShortcutSpec { name: spec.name.clone(), enabled: spec.enabled, key, osc: spec.osc.clone(), action }
+    if (try (freemix.protocol.ShortcutCommand.Create { shortcut: 1, spec: out.clone() }).validate()).is_err() { return .Err("its name, key or steps are out of range") }
+    .Ok(out)
+}
+
+priv fn exchange_key(key: freemix.protocol.WireShortcutKey) -> freemix.preset.ShortcutKey {
+    let k = key.normalized()
+    freemix.preset.ShortcutKey { key: k.key.clone(), command: k.command, shift: k.shift, alt: k.alt, then: .None, scope: k.scope.clone() }
+}
+
+priv fn exchange_token(step: freemix.protocol.WireCueAction) -> Option<str> {
+    match step {
+        .Take { input, effect, duration_frames } => {
+            let target = if input is .Some(t) { t.token() } else { "-" }
+            .Some("take.${target}.${effect.token()}.${duration_frames}")
+        }
+        .OverlayOn { channel, input } => .Some("overlay_on.${channel.number}.${input.token()}"),
+        .TitleText { input, field, text } => .Some("title_text.${input.token()}.${field.value}.${exchange_hex(text)}"),
+        .Media { input, operation } => .Some(match operation {
+            .Play => "media_play.${input.token()}", .Pause => "media_pause.${input.token()}",
+            .Restart => "media_restart.${input.token()}", .Seek { frame } => "media_seek.${input.token()}.${frame}",
+        }),
+        .RunScript { script } => .Some("run_script.${script}"),
+        _ => .None,
+    }
+}
+
+/// The file form of a shortcut read from a show, or None for a step that no
+/// file can hold.
+pub fn settings_file_spec(spec: freemix.protocol.ShortcutSpec) -> Option<freemix.preset.ShortcutSpec> {
+    let action: freemix.preset.ShortcutAction = match spec.action {
+        .Actions(steps) => {
+            let tokens: Vec<str> = []
+            for step in steps { tokens.push(exchange_token(step)?) }
+            .Actions { tokens }
+        }
+        .Cue { list, operation } => .Cue { list, operation: match operation {
+            .Go { cue } => .Go { cue }, .Stop => .Stop, .Back => .Back, .Skip => .Skip, .Reset => .Reset,
+        } },
+        .Script { script } => .Script { script },
+    }
+    .Some(freemix.preset.ShortcutSpec {
+        name: spec.name.clone(), enabled: spec.enabled, osc: spec.osc.clone(), action,
+        key: if spec.key is .Some(k) { .Some(exchange_key(k)) } else { .None },
+    })
+}
+
+/// A shortcut of the show. Pass its spec where it is known: without it the
+/// merge cannot tell an identical shortcut from a different one.
+pub fn settings_mine(row: freemix.protocol.ShortcutEntry, spec: Option<freemix.protocol.ShortcutSpec>) -> freemix.preset.SettingsShortcut {
+    if spec is .Some(known) && settings_file_spec(known) is .Some(full) {
+        return freemix.preset.SettingsShortcut { id: row.id, spec: full }
+    }
+    freemix.preset.SettingsShortcut { id: row.id, known: false, spec: freemix.preset.ShortcutSpec {
+        name: row.name.clone(), enabled: row.enabled, osc: row.osc.clone(), action: .Script { script: 1 },
+        key: if row.key is .Some(k) { .Some(exchange_key(k)) } else { .None },
+    } }
+}
+
+// ---- Console preferences -------------------------------------------------
+
+/// The preferences a file may hold that differ from a new console's.
+pub fn settings_console(prefs: StudioPreferences) -> Vec<freemix.preset.SettingsEntry> {
+    let p = prefs.clamped()
+    let base = studio_default_preferences()
+    let out: Vec<freemix.preset.SettingsEntry> = []
+    if p.language is .Some(v) { out.push(freemix.preset.SettingsEntry { field: "language", value: .Word(v.code()) }) }
+    if p.hour_cycle is .Some(v) { out.push(freemix.preset.SettingsEntry { field: "hour_cycle", value: .Word(v.flag()) }) }
+    if p.ui_scale_percent is .Some(v) { out.push(freemix.preset.SettingsEntry { field: "ui_scale_percent", value: .Number(v.to_u64()) }) }
+    if p.high_contrast is .Some(v) { out.push(freemix.preset.SettingsEntry { field: "high_contrast", value: .Flag(v) }) }
+    if p.timeline_snapping is .Some(v) { out.push(freemix.preset.SettingsEntry { field: "timeline_snapping", value: .Flag(v) }) }
+    if p.default_transition_frames != base.default_transition_frames {
+        out.push(freemix.preset.SettingsEntry { field: "transition_frames", value: .Number(p.default_transition_frames.to_u64()) })
+    }
+    if p.default_title_duration_frames != base.default_title_duration_frames {
+        out.push(freemix.preset.SettingsEntry { field: "title_frames", value: .Number(p.default_title_duration_frames.to_u64()) })
+    }
+    if p.crawl_speed_permille != base.crawl_speed_permille {
+        out.push(freemix.preset.SettingsEntry { field: "crawl_speed_permille", value: .Number(p.crawl_speed_permille.to_u64()) })
+    }
+    if p.title_safe_guides != base.title_safe_guides {
+        out.push(freemix.preset.SettingsEntry { field: "title_safe_guides", value: .Flag(p.title_safe_guides) })
+    }
+    out
+}
+
+/// The preferences after an import. Everything a file cannot hold is kept.
+pub fn settings_console_apply(prefs: StudioPreferences, entries: Vec<freemix.preset.SettingsEntry>) -> StudioPreferences {
+    let out = prefs.clone()
+    for entry in entries {
+        if !freemix.preset.settings_entry_is_valid(entry) { continue }
+        match (entry.field, entry.value) {
+            ("language", .Word(w)) => out.language = StudioLanguage.from_tag(w),
+            ("hour_cycle", .Word(w)) => out.hour_cycle = StudioHourCycle.from_flag(w),
+            ("ui_scale_percent", .Number(n)) => out.ui_scale_percent = .Some(n.to_u16()),
+            ("high_contrast", .Flag(on)) => out.high_contrast = .Some(on),
+            ("timeline_snapping", .Flag(on)) => out.timeline_snapping = .Some(on),
+            ("transition_frames", .Number(n)) => out.default_transition_frames = n.to_u32(),
+            ("title_frames", .Number(n)) => out.default_title_duration_frames = n.to_u32(),
+            ("crawl_speed_permille", .Number(n)) => out.crawl_speed_permille = n.to_u32(),
+            ("title_safe_guides", .Flag(on)) => out.title_safe_guides = on,
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---- Import and export ---------------------------------------------------
+
+/// Plans an import. Shortcuts that no show can save are conflicts under
+/// `Stop` and are skipped otherwise.
+pub fn settings_import(file: freemix.preset.SettingsFile, merge: freemix.preset.SettingsMerge, mine: Vec<freemix.preset.SettingsShortcut>,
+    console: Vec<freemix.preset.SettingsEntry>, inputs: Vec<u64>) -> SettingsImport {
+    let kept = freemix.preset.SettingsFile { name: file.name.clone(), console: file.console.clone(), shortcuts: [] }
+    let refused: Vec<freemix.preset.SettingsRow> = []
+    for spec in file.shortcuts {
+        match settings_wire_spec(spec) {
+            .Err(why) => refused.push(freemix.preset.SettingsRow { change: if merge == .Stop { .Conflict } else { .Skip }, name: spec.name.clone(), detail: why }),
+            // In one spelling, as the show's own are.
+            .Ok(wire) => if settings_file_spec(wire) is .Some(same) { kept.shortcuts.push(same) },
+        }
+    }
+    let plan = freemix.preset.plan_settings(mine, console, kept, merge)
+    let ready = plan.ready && (merge != .Stop || refused.is_empty())
+    let out = SettingsImport { name: file.name.clone(), rows: plan.rows.clone(), warnings: freemix.preset.settings_warnings(kept, inputs), commands: [], console: [], ready }
+    for row in refused { out.rows.push(row.clone()) }
+    if !ready { return out }
+    out.console = plan.console.clone()
+    for edit in plan.edits {
+        match edit {
+            .Release { id, key, osc } => out.commands.push(.Update { shortcut: id, patch: freemix.protocol.ShortcutPatch {
+                key: if key { .Some(.Clear) } else { .None }, osc: if osc { .Some(.Clear) } else { .None },
+            } }),
+            .Create { id, spec } => if settings_wire_spec(spec) is .Ok(wire) { out.commands.push(.Create { shortcut: id, spec: wire }) },
+            .Replace { id, spec } => if settings_wire_spec(spec) is .Ok(wire) {
+                out.commands.push(.Update { shortcut: id, patch: freemix.protocol.ShortcutPatch {
+                    name: .Some(wire.name.clone()), enabled: .Some(wire.enabled), action: .Some(wire.action.clone()),
+                    key: .Some(if wire.key is .Some(k) { .Bind(k.clone()) } else { .Clear }),
+                    osc: .Some(if wire.osc is .Some(o) { .Bind(o.clone()) } else { .Clear }),
+                } })
+            },
+        }
+    }
+    out
+}
+
+pub fn SettingsImport.changes(plan: SettingsImport) -> u64 { plan.commands.len() + plan.console.len() }
+
+/// The report an operator reads before anything is changed.
+pub fn SettingsImport.text(plan: SettingsImport) -> str {
+    let out = "Settings file: ${plan.name}\n"
+    for row in plan.rows { out.push("  ${row.text()}\n") }
+    for text in plan.warnings { out.push("  note ${text}\n") }
+    let skipped = plan.rows.filter({ row => row.change == .Skip }).len()
+    let conflicts = plan.rows.filter({ row => row.change == .Conflict }).len()
+    out.push(if !plan.ready { "${conflicts} conflicts. Nothing is changed. Keep yours or take the file's to go on.\n" }
+        else if plan.changes() == 0 { "Nothing to change. ${skipped} skipped.\n" }
+        else { "${plan.commands.len()} shortcut edits and ${plan.console.len()} console settings. ${skipped} skipped.\n" })
+    out
+}
+
+/// Text for a file, and what had to stay behind. A row without a spec comes
+/// with the reason, as `freemix.control` gives it.
+pub fn settings_export_text(name: str, console: Vec<freemix.preset.SettingsEntry>, rows: Vec<(str, Option<freemix.protocol.ShortcutSpec>, str)>)
+    -> (str, Vec<str>) fails { freemix.preset.PresetError } {
+    let specs: Vec<freemix.preset.ShortcutSpec> = []
+    let left: Vec<str> = []
+    for row in rows {
+        let made: Option<freemix.preset.ShortcutSpec> = if row.1 is .Some(spec) { settings_file_spec(spec) } else { .None }
+        if made is .Some(spec) { specs.push(spec) }
+        else { left.push("skip ${row.0}: ${if row.2.is_empty() { "a settings file cannot hold it" } else { row.2.clone() }}") }
+    }
+    let export = freemix.preset.settings_export(name, console, specs)?
+    for row in export.left_out { left.push(row.text()) }
+    (freemix.preset.encode_settings_file(export.file)?, left)
+}
+
+pub fn settings_read(source: str) -> freemix.preset.SettingsFile fails { freemix.preset.PresetError } { freemix.preset.decode_settings_source(source)? }
+
+/// Reads a settings file after checking that it is one, and small enough.
+/// Errors never repeat the path.
+pub fn settings_load(path: str) -> freemix.preset.SettingsFile needs { std.sys.Fs } fails { freemix.preset.PresetError } {
+    let info = std.sys.Fs.stat(path) catch { _ => fail freemix.preset.PresetError.Io { detail: "the file cannot be opened" } }
+    if !(info.kind is .File) { fail freemix.preset.PresetError.Io { detail: "it is not a file" } }
+    if info.len > freemix.preset.MAX_SETTINGS_FILE_BYTES {
+        fail freemix.preset.PresetError.TooLarge { bytes: info.len, maximum: freemix.preset.MAX_SETTINGS_FILE_BYTES }
+    }
+    let source = freemix.preset.read_preset_text(path, freemix.preset.MAX_SETTINGS_FILE_BYTES) catch {
+        freemix.preset.PresetError.Io { .. } => fail freemix.preset.PresetError.Io { detail: "the file cannot be read" },
+        e => fail e,
+    }
+    settings_read(source)?
+}
+
+pub fn settings_path_is_valid(path: str) -> bool {
+    path.ends_with(".${freemix.preset.SETTINGS_EXTENSION}") && !freemix.preset.path_file_stem(path).is_empty()
+}
+
+/// Writes a new file. An existing one is kept unless `replace`.
+pub fn settings_store(path: str, text: str, replace: bool) needs { std.sys.Fs } fails { freemix.preset.PresetError } {
+    if !settings_path_is_valid(path) { fail freemix.preset.PresetError.Invalid { message: "the file name must end in .${freemix.preset.SETTINGS_EXTENSION}" } }
+    let there = std.sys.Fs.exists(path) catch { _ => fail freemix.preset.PresetError.Io { detail: "the folder cannot be read" } }
+    if there && !replace { fail freemix.preset.PresetError.Invalid { message: "that file exists; confirm to replace it" } }
+    freemix.preset.write_preset_text(path, text) catch { _ => fail freemix.preset.PresetError.Io { detail: "the file cannot be written" } }
+}
+
+// ---- Sending -------------------------------------------------------------
+
+/// What the session says now. `changed_at` is the last revision that may have
+/// changed a shortcut, `accepted` that of the last accepted command.
+@derive(Copy, Eq, Show)
+pub struct SettingsLink {
+    pub online: bool = false
+    pub busy: bool = false
+    pub revision: u64 = 0
+    pub changed_at: u64 = 0
+    pub accepted: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsRunState { Running, Done, Refused, Changed, Lost }
+
+priv const SETTINGS_ANSWER_MS: u64 = 10_000
+priv const SETTINGS_TRIES: u64 = 4
+
+/// Sends the edits of one import, each after the last was saved. A take or
+/// another live command between two is no obstacle; another shortcut edit is.
+@derive(Eq)
+pub struct SettingsRun {
+    pub commands: Vec<freemix.protocol.ShortcutCommand>
+    pub done: u64 = 0
+    pub state: SettingsRunState = .Running
+    priv known: u64
+    // The revision the command in flight was sent with.
+    priv sent: Option<u64> = .None
+    priv saw_busy: bool = false
+    priv sent_at: u64 = 0
+    priv tries: u64 = 0
+}
+
+/// `changed_at` is the one the plan was made at.
+pub fn SettingsRun.new(commands: Vec<freemix.protocol.ShortcutCommand>, changed_at: u64) -> SettingsRun {
+    SettingsRun { commands: commands.clone(), known: changed_at, state: if commands.is_empty() { .Done } else { .Running } }
+}
+
+/// Call on every pass. An answer is the next edit to queue at that revision.
+pub fn SettingsRun.next(mut run: SettingsRun, link: SettingsLink, now_ms: u64) -> Option<(freemix.protocol.ShortcutCommand, u64)> {
+    if run.state != .Running { return .None }
+    if !link.online {
+        run.state = .Lost
+        return .None
+    }
+    if run.sent is .Some(revision) {
+        if link.changed_at == revision + 1 && link.accepted == revision + 1 {
+            run.done += 1
+            run.known = revision + 1
+            run.sent = .None
+            run.tries = 0
+            if run.done == run.commands.len() {
+                run.state = .Done
+                return .None
+            }
+        } else if link.changed_at != run.known {
+            run.state = .Changed
+            return .None
+        } else if link.busy {
+            run.saw_busy = true
+            return .None
+        } else if link.accepted > revision {
+            // Accepted, and its event is still on the way.
+            if now_ms.saturating_sub(run.sent_at) >= SETTINGS_ANSWER_MS { run.state = .Lost }
+            return .None
+        } else if run.saw_busy {
+            // Refused. If only a live command came first, it may be sent again.
+            if link.revision == revision || run.tries >= SETTINGS_TRIES {
+                run.state = .Refused
+                return .None
+            }
+            run.sent = .None
+        } else {
+            if now_ms.saturating_sub(run.sent_at) >= SETTINGS_ANSWER_MS { run.state = .Lost }
+            return .None
+        }
+    }
+    if link.changed_at != run.known {
+        run.state = .Changed
+        return .None
+    }
+    if link.busy { return .None }
+    run.sent = .Some(link.revision)
+    run.sent_at = now_ms
+    run.saw_busy = false
+    run.tries += 1
+    .Some((run.commands[run.done].clone(), link.revision))
+}
+
+/// The queue had no room, so the last answer of `next` was not sent.
+pub fn SettingsRun.unsent(mut run: SettingsRun) {
+    run.sent = .None
+    run.tries = run.tries.saturating_sub(1)
+}
+
+pub fn SettingsRun.text(run: SettingsRun) -> str {
+    let part = "${run.done} of ${run.commands.len()} shortcut edits saved"
+    match run.state {
+        .Running => "${part}.",
+        .Done => "${part}. Undo takes them back one at a time.",
+        .Refused => "Stopped: the show refused an edit. ${part}. Preview again to see what is left.",
+        .Changed => "Stopped: someone else edited the shortcuts. ${part}. Preview again to see what is left.",
+        .Lost => "Stopped: the connection gave no answer. ${part}, the next one may be. Preview again to see what is left.",
+    }
+}
+
+// ---- For the apps --------------------------------------------------------
+//
+// The same in plain words, so an app needs no preset types. Every error is one
+// line for the operator.
+
+/// A settings file or starter set that was read and checked.
+@derive(Eq)
+pub struct SettingsSource { pub file: freemix.preset.SettingsFile }
+
+pub fn settings_parse(source: str) -> Result<SettingsSource, str> {
+    try { .Ok(SettingsSource { file: settings_read(source)? }) } catch { e => .Err(e.message()) }
+}
+
+pub fn settings_open(path: str) -> Result<SettingsSource, str> needs { std.sys.Fs } {
+    try { .Ok(SettingsSource { file: settings_load(path)? }) } catch { e => .Err(e.message()) }
+}
+
+/// `take`, `fade`, `fade:FRAMES`, `overlays` or `media`, for these inputs in
+/// the order of the show.
+pub fn settings_starter(word: str, inputs: Vec<u64>) -> Result<SettingsSource, str> {
+    let .Some(kind) = freemix.preset.SettingsTemplate.from_word(word) else {
+        return .Err("choose take, fade, fade:FRAMES, overlays or media")
+    }
+    if inputs.is_empty() { return .Err("the show has no inputs") }
+    try { .Ok(SettingsSource { file: freemix.preset.expand_settings_template(kind, inputs)? }) } catch { e => .Err(e.message()) }
+}
+
+/// Without console settings, for a program that has none of its own.
+pub fn SettingsSource.shortcuts_only(source: SettingsSource) -> SettingsSource {
+    let file = source.file.clone()
+    file.console = []
+    SettingsSource { file }
+}
+
+/// `merge` is `stop`, `mine` or `file`. A row comes with its spec where that is
+/// known. Pass the preferences of this console, or None to leave them alone.
+pub fn SettingsSource.plan(source: SettingsSource, merge: str, rows: Vec<(freemix.protocol.ShortcutEntry, Option<freemix.protocol.ShortcutSpec>)>,
+    prefs: Option<StudioPreferences>, inputs: Vec<u64>) -> Result<SettingsImport, str> {
+    let .Some(how) = freemix.preset.SettingsMerge.from_word(merge) else { return .Err("a merge is stop, mine or file") }
+    let mine = rows.map { row => settings_mine(row.0, row.1) }
+    let from: SettingsSource = if prefs.is_some() { source.clone() } else { source.shortcuts_only() }
+    let console: Vec<freemix.preset.SettingsEntry> = if prefs is .Some(p) { settings_console(p) } else { [] }
+    .Ok(settings_import(from.file, how, mine, console, inputs))
+}
+
+/// The preferences after an import that is ready.
+pub fn SettingsImport.preferences(plan: SettingsImport, prefs: StudioPreferences) -> StudioPreferences {
+    if plan.ready { settings_console_apply(prefs, plan.console) } else { prefs.clone() }
+}
+
+/// The text of a new file, and the lines about what stays behind.
+pub fn settings_export_lines(name: str, prefs: Option<StudioPreferences>, rows: Vec<(str, Option<freemix.protocol.ShortcutSpec>, str)>)
+    -> Result<(str, Vec<str>), str> {
+    let console: Vec<freemix.preset.SettingsEntry> = if prefs is .Some(p) { settings_console(p) } else { [] }
+    try { .Ok(settings_export_text(name, console, rows)?) } catch { e => .Err(e.message()) }
+}
+
+pub fn settings_write(path: str, text: str, replace: bool) -> Result<(), str> needs { std.sys.Fs } {
+    try { settings_store(path, text, replace)?; .Ok(()) } catch { e => .Err(e.message()) }
+}

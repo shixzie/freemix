@@ -1,0 +1,141 @@
+namespace freemix.ui
+
+// The overlay desk of Studio (SW-005): what an operator may do to a channel
+// and the exact command for it. It keeps no guess of its own: a control works
+// from the daemon's rows, and the command names what those rows said.
+
+/// Rows of one show revision. `queue` is of `channel`.
+@derive(Eq, Show)
+pub struct OverlayDeskRows {
+    pub revision: u64
+    pub channels: Vec<freemix.protocol.OverlayDeskChannel>
+    pub sources: Vec<freemix.protocol.OverlayDeskInput>
+    pub channel: u8
+    pub queue: Vec<freemix.protocol.OverlayDeskInput>
+    /// The project's outputs, or `None` while they are read.
+    pub outputs: Option<Vec<freemix.protocol.OverlayDeskOutput>> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum OverlayDeskIntent {
+    Take { input: freemix.types.InputId, cut: bool }
+    Update { input: freemix.types.InputId }
+    Off { cut: bool }
+    Next
+    Enqueue { input: freemix.types.InputId, at: Option<u32> }
+    Dequeue { at: u32 }
+    Move { at: u32, to: u32 }
+    ClearQueue
+    Transition { kind: freemix.protocol.OverlayTransitionKind, duration_frames: u32 }
+    Position { position: freemix.protocol.OverlayPositionPreset }
+    Border { border: freemix.protocol.OverlayBorderPreset }
+    /// Whether an output that routes its own overlays shows the channel.
+    Output { output: freemix.types.OutputId, included: bool }
+}
+
+/// A command and the revision that it must name.
+@derive(Copy, Eq, Show)
+pub struct OverlayDeskSend {
+    pub command: freemix.protocol.OverlayDeskCommand
+    pub revision: u64
+}
+
+pub fn OverlayDeskRows.row(rows: OverlayDeskRows, channel: u8) -> Option<freemix.protocol.OverlayDeskChannel> {
+    for row in rows.channels { if row.channel.number == channel { return .Some(row.clone()) } }
+    .None
+}
+
+pub fn overlay_desk_air_label(air: freemix.protocol.OverlayDeskAir) -> str {
+    match air { .Off => "OFF", .Entering => "COMING ON", .On => "ON AIR", .Leaving => "GOING OFF" }
+}
+
+/// Why the session cannot do this kind of thing at all.
+priv fn overlay_desk_gate(gate: ControlGate, live: bool) -> Option<str> {
+    // A T-bar in hand does not hold the overlays.
+    let refusal = if live { OverlayGate.from_control(gate).base_refusal() } else { gate.control_refusal(.EditProject) }
+    if refusal is .Some(why) { .Some(switching_refusal_text(why)) } else { .None }
+}
+
+priv fn overlay_desk_pick(rows: OverlayDeskRows, input: freemix.types.InputId) -> Result<freemix.protocol.OverlayDeskSource, str> {
+    for row in rows.sources {
+        if row.input.value != input.value { continue }
+        if row.closed { return .Err("the input is closed; reopen it first") }
+        return .Ok(freemix.protocol.OverlayDeskSource { input: row.input, generation: row.generation })
+    }
+    .Err("the input no longer exists")
+}
+
+priv fn overlay_desk_queued(rows: OverlayDeskRows, channel: u8, at: u32) -> Result<freemix.protocol.OverlayDeskPlace, str> {
+    if rows.channel != channel { return .Err("the queue of this channel is not open") }
+    if at.to_u64() >= rows.queue.len() { return .Err("the queue has no such place") }
+    .Ok(freemix.protocol.OverlayDeskPlace { at, input: rows.queue[at.to_u64()].input })
+}
+
+/// The command for a control, or why it is disabled. A page asks this both to
+/// draw a control and to use it, so the two cannot differ.
+pub fn overlay_desk_send(rows: OverlayDeskRows, gate: ControlGate, channel: u8, intent: OverlayDeskIntent)
+    -> Result<OverlayDeskSend, str> {
+    let live = !(intent is .Transition { .. } | .Position { .. } | .Border { .. } | .Output { .. })
+    if overlay_desk_gate(gate, live) is .Some(why) { return .Err(why) }
+    let .Some(row) = rows.row(channel) else { return .Err("there is no such overlay channel") }
+    if !live && row.locked { return .Err("a padlock holds the settings of this channel") }
+    let wanted = row.air is .Entering | .On
+    let shown: Option<u64> = if row.source is .Some(source) { .Some(source.input.value) } else { .None }
+    let operation: freemix.protocol.OverlayDeskOperation = match intent {
+        .Take { input, cut } => {
+            let source = overlay_desk_pick(rows, input)?
+            if wanted && shown == .Some(input.value) { return .Err("the channel already shows this input") }
+            .Take { source, cut }
+        },
+        .Update { input } => {
+            let source = overlay_desk_pick(rows, input)?
+            if !wanted { return .Err("the channel is off; take the input instead") }
+            if shown == .Some(input.value) { return .Err("the channel already shows this input") }
+            .Update { source }
+        },
+        .Off { cut } => {
+            // A second press may end a slow transition.
+            if !wanted && !(cut && row.air is .Leaving) { return .Err("this overlay channel is already off") }
+            .Off { cut }
+        },
+        .Next => {
+            if row.queued == 0 { return .Err("this overlay queue is empty") }
+            let first = overlay_desk_queued(rows, channel, 0)?
+            if rows.queue[0].closed { return .Err("the next input is closed; reopen it first") }
+            .Next { input: first.input }
+        },
+        .Enqueue { input, at } => {
+            let source = overlay_desk_pick(rows, input)?
+            if row.queued.to_u64() >= freemix.protocol.MAX_OVERLAY_DESK_QUEUE { return .Err("the overlay queue is full") }
+            if at is .Some(to) && to > row.queued { return .Err("the queue has no such place") }
+            .Enqueue { source, at }
+        },
+        .Dequeue { at } => .Dequeue { place: overlay_desk_queued(rows, channel, at)? },
+        .Move { at, to } => {
+            let place = overlay_desk_queued(rows, channel, at)?
+            if to.to_u64() >= rows.queue.len() || to == at { return .Err("the queue has no such place") }
+            .Move { place, to }
+        },
+        .ClearQueue => {
+            if row.queued == 0 { return .Err("this overlay queue is empty") }
+            .ClearQueue
+        },
+        .Transition { kind, duration_frames } => {
+            if !overlay_transition_duration_valid(duration_frames) { return .Err("the transition duration is out of range") }
+            .Transition { kind, duration_frames }
+        },
+        // The other half stays as the daemon has it.
+        .Position { position } => .Appearance { position, border: row.border },
+        .Border { border } => .Appearance { position: row.position, border },
+        .Output { output, included } => {
+            let .Some(outputs) = rows.outputs else { return .Err("the outputs are not read yet") }
+            let wire = freemix.protocol.WireOutputId { value: output.value }
+            if !outputs.any({ known => known.output == wire }) { return .Err("the output no longer exists") }
+            if row.outputs.any({ id => id == wire }) == included { return .Err("the output already has this setting") }
+            .Output { output: wire, included }
+        },
+    }
+    let command = freemix.protocol.OverlayDeskCommand { channel: row.channel, operation }
+    if (try command.validate()).is_err() { return .Err("the overlay command is invalid") }
+    .Ok(OverlayDeskSend { command, revision: rows.revision })
+}

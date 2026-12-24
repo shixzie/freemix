@@ -1,0 +1,268 @@
+/// The processing pane's draft of one strip (AU-005). The draft is the
+/// operator's own until `command` is sent. Another operator's edit of a part
+/// that the draft leaves alone is taken in; one of the same part is a conflict.
+namespace freemix.ui
+
+/// Every number of the rack, for sliders and text fields. A band counts from
+/// zero.
+@derive(Copy, Eq, Show)
+pub enum DspDeskField {
+    DelayTime
+    HighPassFrequency
+    BandFrequency { band: u64 }
+    BandGain { band: u64 }
+    BandQ { band: u64 }
+    GateThreshold
+    GateRange
+    GateAttack
+    GateHold
+    GateRelease
+    ExpanderThreshold
+    ExpanderRatio
+    ExpanderAttack
+    ExpanderRelease
+    ExpanderRange
+    CompressorThreshold
+    CompressorRatio
+    CompressorAttack
+    CompressorRelease
+    CompressorKnee
+    CompressorMakeup
+    LimiterCeiling
+    LimiterRelease
+}
+
+@derive(Copy, Eq, Show)
+pub enum DspDeskFault {
+    /// The value cannot be saved, or there is no such band.
+    Invalid
+    /// A padlock holds the strip.
+    Locked
+}
+
+/// Lowest and highest value, in the unit of the wire.
+pub fn DspDeskField.range(field: DspDeskField) -> (i64, i64) {
+    let quick = freemix.protocol.MIN_DSP_DESK_TIME_US.to_i64()
+    let slow = freemix.protocol.MAX_DSP_DESK_TIME_US.to_i64()
+    let gate = freemix.protocol.MAX_DSP_DESK_GATE_RELEASE_US.to_i64()
+    let band = freemix.protocol.MAX_DSP_DESK_BAND_MILLIDB.to_i64()
+    match field {
+        .DelayTime => (0, freemix.protocol.MAX_MIXER_DSP_DELAY_US.to_i64()),
+        .HighPassFrequency => (freemix.protocol.MIN_MIXER_HIGH_PASS_HZ.to_i64(), freemix.protocol.MAX_MIXER_HIGH_PASS_HZ.to_i64()),
+        .BandFrequency { .. } => (freemix.protocol.MIN_DSP_DESK_BAND_HZ.to_i64(), freemix.protocol.MAX_DSP_DESK_BAND_HZ.to_i64()),
+        .BandGain { .. } => (-band, band),
+        .BandQ { .. } => (freemix.protocol.MIN_DSP_DESK_Q_MILLI.to_i64(), freemix.protocol.MAX_DSP_DESK_Q_MILLI.to_i64()),
+        .GateThreshold | .ExpanderThreshold => (freemix.protocol.MIN_MIXER_GATE_MILLIDB.to_i64(), 0),
+        .GateRange | .ExpanderRange => (0, freemix.protocol.MAX_DSP_DESK_RANGE_MILLIDB.to_i64()),
+        .GateHold => (0, slow),
+        .GateRelease | .ExpanderRelease => (quick, gate),
+        .GateAttack | .ExpanderAttack | .CompressorAttack | .CompressorRelease | .LimiterRelease => (quick, slow),
+        .ExpanderRatio | .CompressorRatio =>
+            (freemix.protocol.MIN_DSP_DESK_RATIO_MILLI.to_i64(), freemix.protocol.MAX_DSP_DESK_RATIO_MILLI.to_i64()),
+        .CompressorThreshold => (freemix.protocol.MIN_DSP_DESK_COMPRESSOR_MILLIDB.to_i64(), 0),
+        .CompressorKnee | .CompressorMakeup => (0, freemix.protocol.MAX_DSP_DESK_KNEE_MILLIDB.to_i64()),
+        .LimiterCeiling => (freemix.protocol.MIN_MIXER_CEILING_MILLIDB.to_i64(), 0),
+    }
+}
+
+/// `None` for a band there is not.
+pub fn DspDeskField.read(field: DspDeskField, rack: freemix.protocol.DspDeskRack) -> Option<i64> {
+    match field {
+        .DelayTime => .Some(rack.delay_us.to_i64()),
+        .HighPassFrequency => .Some(rack.high_pass_hz.to_i64()),
+        .BandFrequency { band } => if band < rack.bands.len() { .Some(rack.bands[band].frequency_hz.to_i64()) } else { .None },
+        .BandGain { band } => if band < rack.bands.len() { .Some(rack.bands[band].gain_millidb.to_i64()) } else { .None },
+        .BandQ { band } => if band < rack.bands.len() { .Some(rack.bands[band].q_milli.to_i64()) } else { .None },
+        .GateThreshold => .Some(rack.gate.threshold_millidb.to_i64()),
+        .GateRange => .Some(rack.gate.range_millidb.to_i64()),
+        .GateAttack => .Some(rack.gate.attack_us.to_i64()),
+        .GateHold => .Some(rack.gate.hold_us.to_i64()),
+        .GateRelease => .Some(rack.gate.release_us.to_i64()),
+        .ExpanderThreshold => .Some(rack.expander.threshold_millidb.to_i64()),
+        .ExpanderRatio => .Some(rack.expander.ratio_milli.to_i64()),
+        .ExpanderAttack => .Some(rack.expander.attack_us.to_i64()),
+        .ExpanderRelease => .Some(rack.expander.release_us.to_i64()),
+        .ExpanderRange => .Some(rack.expander.range_millidb.to_i64()),
+        .CompressorThreshold => .Some(rack.compressor.threshold_millidb.to_i64()),
+        .CompressorRatio => .Some(rack.compressor.ratio_milli.to_i64()),
+        .CompressorAttack => .Some(rack.compressor.attack_us.to_i64()),
+        .CompressorRelease => .Some(rack.compressor.release_us.to_i64()),
+        .CompressorKnee => .Some(rack.compressor.knee_millidb.to_i64()),
+        .CompressorMakeup => .Some(rack.compressor.makeup_millidb.to_i64()),
+        .LimiterCeiling => .Some(rack.limiter.ceiling_millidb.to_i64()),
+        .LimiterRelease => .Some(rack.limiter.release_us.to_i64()),
+    }
+}
+
+/// The part of the rack that holds the field, with the value in it. The value
+/// is moved into the field's range first.
+priv fn dsp_field_operation(field: DspDeskField, rack: freemix.protocol.DspDeskRack, value: i64)
+    -> Option<freemix.protocol.DspDeskOperation> {
+    let range = field.range()
+    let v = ui_clamp_i64(value, range.0, range.1)
+    let g = rack.gate
+    let e = rack.expander
+    let c = rack.compressor
+    let l = rack.limiter
+    match field {
+        .DelayTime => return .Some(.Delay { enabled: rack.delay_enabled, delay_us: v.to_u32() }),
+        .HighPassFrequency => return .Some(.HighPass { enabled: rack.high_pass_enabled, frequency_hz: v.to_u32() }),
+        .BandFrequency { band } | .BandGain { band } | .BandQ { band } => {
+            if band >= rack.bands.len() { return .None }
+            let b = rack.bands[band]
+            if field is .BandGain { .. } { b.gain_millidb = v.to_i32() }
+            else if field is .BandQ { .. } { b.q_milli = v.to_u32() }
+            else { b.frequency_hz = v.to_u32() }
+            return .Some(.Band { band: band.to_u32(), settings: b })
+        },
+        .GateThreshold => g.threshold_millidb = v.to_i32(),
+        .GateRange => g.range_millidb = v.to_u32(),
+        .GateAttack => g.attack_us = v.to_u32(),
+        .GateHold => g.hold_us = v.to_u32(),
+        .GateRelease => g.release_us = v.to_u32(),
+        .ExpanderThreshold => e.threshold_millidb = v.to_i32(),
+        .ExpanderRatio => e.ratio_milli = v.to_u32(),
+        .ExpanderAttack => e.attack_us = v.to_u32(),
+        .ExpanderRelease => e.release_us = v.to_u32(),
+        .ExpanderRange => e.range_millidb = v.to_u32(),
+        .CompressorThreshold => c.threshold_millidb = v.to_i32(),
+        .CompressorRatio => c.ratio_milli = v.to_u32(),
+        .CompressorAttack => c.attack_us = v.to_u32(),
+        .CompressorRelease => c.release_us = v.to_u32(),
+        .CompressorKnee => c.knee_millidb = v.to_u32(),
+        .CompressorMakeup => c.makeup_millidb = v.to_u32(),
+        .LimiterCeiling => l.ceiling_millidb = v.to_i32(),
+        .LimiterRelease => l.release_us = v.to_u32(),
+    }
+    if g != rack.gate { return .Some(.Gate { settings: g }) }
+    if e != rack.expander { return .Some(.Expander { settings: e }) }
+    if c != rack.compressor { return .Some(.Compressor { settings: c }) }
+    if l != rack.limiter { return .Some(.Limiter { settings: l }) }
+    // The value is there already, so any part says so.
+    .Some(.Bypass { bypass: rack.bypass })
+}
+
+@derive(Eq)
+pub struct DspDeskEditor {
+    pub server: freemix.protocol.ServerIdentity
+    /// The revision that `command` must be sent with.
+    pub revision: u64
+    /// The strip as last read.
+    pub state: freemix.protocol.DspDeskState
+    pub draft: freemix.protocol.DspDeskRack
+    /// The strip changed since it was read. Nothing is sent until it is read again.
+    pub stale: bool
+    /// Somebody changed what the draft changes, or replaced the input. Nothing
+    /// is sent until `reload` or `keep` settles it.
+    pub conflict: bool
+}
+
+pub fn DspDeskEditor.open(message: freemix.protocol.DspDeskMessage) -> DspDeskEditor {
+    DspDeskEditor {
+        server: message.server.clone(), revision: message.revision, state: message.state.clone(),
+        draft: message.state.rack.clone(), stale: false, conflict: false,
+    }
+}
+
+pub fn DspDeskEditor.is_dirty(editor: DspDeskEditor) -> bool { editor.draft != editor.state.rack }
+
+/// Puts one part, or with `.Rack` a pasted rack or a reset, in the draft.
+pub fn DspDeskEditor.edit(editor: DspDeskEditor, operation: freemix.protocol.DspDeskOperation) -> Result<DspDeskEditor, DspDeskFault> {
+    if editor.state.locked { return .Err(.Locked) }
+    if (try operation.validate()).is_err() { return .Err(.Invalid) }
+    .Ok(DspDeskEditor { draft: editor.draft.with(operation), ..editor.clone() })
+}
+
+/// Moves one number of the draft, as far as its range goes.
+pub fn DspDeskEditor.set(editor: DspDeskEditor, field: DspDeskField, value: i64) -> Result<DspDeskEditor, DspDeskFault> {
+    if editor.state.locked { return .Err(.Locked) }
+    let .Some(operation) = dsp_field_operation(field, editor.draft, value) else { return .Err(.Invalid) }
+    // Not `edit`: another number of the same stage may still need repair.
+    .Ok(DspDeskEditor { draft: editor.draft.with(operation), ..editor.clone() })
+}
+
+/// The parts of the draft that differ from what the server has.
+priv fn DspDeskEditor.changes(editor: DspDeskEditor) -> Vec<freemix.protocol.DspDeskOperation> {
+    let out: Vec<freemix.protocol.DspDeskOperation> = []
+    for at in 0..freemix.protocol.DSP_DESK_PARTS {
+        let mine = editor.draft.part(at)
+        if mine == editor.state.rack.part(at) { continue }
+        if mine is .Some(operation) { out.push(operation.clone()) }
+    }
+    move out
+}
+
+/// The one command that saves the draft: a single part, or the whole rack so
+/// that several parts are one undo step. `None` while there is nothing to
+/// send, a value needs repair, a padlock is engaged, or the strip has to be
+/// read again.
+pub fn DspDeskEditor.command(editor: DspDeskEditor) -> Option<freemix.protocol.DspDeskCommand> {
+    if editor.state.locked || editor.stale || editor.conflict { return .None }
+    let changes = editor.changes()
+    if changes.is_empty() { return .None }
+    let operation: freemix.protocol.DspDeskOperation = if changes.len() == 1 { changes[0].clone() } else { .Rack { rack: editor.draft.clone() } }
+    if (try operation.validate()).is_err() { return .None }
+    .Some(freemix.protocol.DspDeskCommand {
+        input: editor.state.input, generation: editor.state.generation, fingerprint: editor.state.fingerprint, operation,
+    })
+}
+
+/// Takes an answer for the strip. Older ones, those of another server and
+/// those for another strip do nothing.
+pub fn DspDeskEditor.observe(editor: DspDeskEditor, message: freemix.protocol.DspDeskMessage) -> DspDeskEditor {
+    if message.server != editor.server || message.revision < editor.revision || message.state.input != editor.state.input {
+        return editor.clone()
+    }
+    let next = DspDeskEditor.open(message)
+    if !editor.is_dirty() { return next }
+    let replaced = message.state.generation != editor.state.generation
+    next.conflict = editor.conflict || replaced
+    for at in 0..freemix.protocol.DSP_DESK_PARTS {
+        let before = editor.state.rack.part(at)
+        let mine = editor.draft.part(at)
+        let theirs = message.state.rack.part(at)
+        if mine == before || mine == theirs { continue }
+        if mine is .Some(operation) { next.draft = next.draft.with(operation) }
+        if theirs != before { next.conflict = true }
+    }
+    // What was in dispute may be what everybody has now.
+    if !next.is_dirty() { next.conflict = false }
+    next
+}
+
+/// Call it for every durable revision. `touched` says whether it names this
+/// strip: its processing, a mixer change of it, its padlock or the input. After
+/// a skipped revision nobody knows, so the strip has to be read again.
+pub fn DspDeskEditor.follow(editor: DspDeskEditor, server: freemix.protocol.ServerIdentity, revision: u64, touched: bool) -> DspDeskEditor {
+    if server != editor.server || revision <= editor.revision { return editor.clone() }
+    DspDeskEditor { stale: editor.stale || touched || revision - editor.revision != 1, revision, ..editor.clone() }
+}
+
+/// Drops the draft for what the server has.
+pub fn DspDeskEditor.reload(editor: DspDeskEditor) -> DspDeskEditor {
+    DspDeskEditor { draft: editor.state.rack.clone(), conflict: false, ..editor.clone() }
+}
+
+/// Settles a conflict with the draft, which `command` may then send.
+pub fn DspDeskEditor.keep(editor: DspDeskEditor) -> DspDeskEditor { DspDeskEditor { conflict: false, ..editor.clone() } }
+
+/// Moves every number that cannot be saved into its range. A show made
+/// elsewhere can hold such values, and the draft then waits for this.
+pub fn DspDeskEditor.repair(editor: DspDeskEditor) -> Result<DspDeskEditor, DspDeskFault> {
+    let fields: Vec<DspDeskField> = [
+        .DelayTime, .HighPassFrequency, .GateThreshold, .GateRange, .GateAttack, .GateHold, .GateRelease,
+        .ExpanderThreshold, .ExpanderRatio, .ExpanderAttack, .ExpanderRelease, .ExpanderRange,
+        .CompressorThreshold, .CompressorRatio, .CompressorAttack, .CompressorRelease, .CompressorKnee, .CompressorMakeup,
+        .LimiterCeiling, .LimiterRelease,
+    ]
+    for band in 0..editor.draft.bands.len() {
+        fields.push(.BandFrequency { band })
+        fields.push(.BandGain { band })
+        fields.push(.BandQ { band })
+    }
+    let next = editor.clone()
+    for field in fields {
+        if field.read(next.draft) is .Some(value) { next = next.set(field, value)? }
+    }
+    .Ok(move next)
+}

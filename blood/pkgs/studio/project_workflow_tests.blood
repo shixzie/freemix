@@ -1,0 +1,110 @@
+namespace freemix.studio
+
+priv fn lw_project(path: str, missing: u64) -> LauncherProject {
+    let p = LauncherProject { path: path.clone(), name: "Friday", inputs: 4, revision: 2 }
+    for i in 0..missing { p.missing.push(LauncherMedia { uri: "asset://${i}.png", input: 1, state: .Missing }) }
+    move p
+}
+
+priv fn lw_open(path: str) -> LauncherEvent { .Ask { task: .Open { project: path.clone() } } }
+
+priv fn lw_fault(message: str) -> LauncherFault { LauncherFault { kind: .Failed, message: message.clone() } }
+
+test "project workflow: only the answer to the running operation counts" {
+    let (a, run) = launcher_step(Launcher.new(false), lw_open("/s/a.freemix"))
+    assert run == [LauncherEffect.Run { ticket: 1, task: .Open { project: "/s/a.freemix" } }].to_vec()
+    let (busy, none) = launcher_step(a, lw_open("/s/b.freemix"))
+    assert none.is_empty() && busy.notice == .Some(.Refused { refusal: .Working }) && busy.phase == a.phase
+    let done = LauncherDone.Checked { project: lw_project("/s/a.freemix", 0) }
+    let (same, _) = launcher_step(a, .Finished { ticket: 9, result: .Ok(done.clone()) })
+    assert same == a
+    let (ready, quiet) = launcher_step(a, .Finished { ticket: 1, result: .Ok(done) })
+    assert quiet.is_empty() && ready.phase == .Idle && ready.chosen == .Some(lw_project("/s/a.freemix", 0))
+    let (twice, _) = launcher_step(ready, .Finished { ticket: 1, result: .Err(lw_fault("late")) })
+    assert twice == ready
+}
+
+test "project workflow: a cancelled operation still ends with its own answer" {
+    let (a, _) = launcher_step(Launcher.new(false), .Ask { task: .New { destination: "/s/a.freemix", name: "A" } })
+    let (b, stop) = launcher_step(a, .Cancel)
+    assert stop == [LauncherEffect.Cancel { ticket: 1 }].to_vec()
+    let (c, again) = launcher_step(b, .Cancel)
+    assert again.is_empty() && c == b && c.phase is .Working { .. }
+    // The copy may have finished first. Then the project exists and is shown.
+    let (won, _) = launcher_step(b, .Finished { ticket: 1, result: .Ok(.Created { project: lw_project("/s/a.freemix", 0), copy: LauncherCopy {} }) })
+    assert won.chosen.is_some() && won.phase == .Idle
+    let fault = LauncherFault { kind: .Cancelled, message: "cancelled", clean: false }
+    let (lost, _) = launcher_step(b, .Finished { ticket: 1, result: .Err(fault.clone()) })
+    assert lost.chosen.is_none() && lost.notice == .Some(.Failed { fault })
+}
+
+test "project workflow: a daemon starts only on a checked project and never twice" {
+    let (none, no) = launcher_step(Launcher.new(false), .Launch { accept_missing: true })
+    assert no.is_empty() && none.notice == .Some(.Refused { refusal: .NothingChosen })
+    let (a, _) = launcher_step(Launcher.new(false), lw_open("/s/a.freemix"))
+    let (early, wait) = launcher_step(a, .Launch { accept_missing: true })
+    assert wait.is_empty() && early.notice == .Some(.Refused { refusal: .Working })
+    let (b, _) = launcher_step(a, .Finished { ticket: 1, result: .Ok(.Checked { project: lw_project("/s/a.freemix", 2) }) })
+    assert b.notice == .Some(.MediaMissing { count: 2 })
+    let (held, kept) = launcher_step(b, .Launch { accept_missing: false })
+    assert kept.is_empty() && held.phase == .Idle && held.notice == .Some(.Refused { refusal: .MediaMissing })
+    let (live, go) = launcher_step(held, .Launch { accept_missing: true })
+    assert go == [LauncherEffect.Launch { project: "/s/a.freemix" }].to_vec() && live.phase == .Live { project: "/s/a.freemix" }
+    let (still, twice) = launcher_step(live, .Launch { accept_missing: true })
+    assert twice.is_empty() && still.phase == live.phase
+    let (own, x) = launcher_step(live, .Ask { task: .RelinkFile { project: "/s/a.freemix/", from: "asset://a.png", file: "/b.png" } })
+    assert x.is_empty() && own.notice == .Some(.Refused { refusal: .ProjectLive }) && own.phase == live.phase
+    let (other, y) = launcher_step(live, lw_open("/s/b.freemix"))
+    assert y.is_empty() && other.notice == .Some(.Refused { refusal: .AnotherLive })
+    // The live show changed, so it has to be checked again.
+    let (over, _) = launcher_step(live, .Stopped)
+    assert over.phase == .Idle && over.chosen.is_none()
+}
+
+test "project workflow: failures forget the project they concern and no other" {
+    let state = Launcher { chosen: .Some(lw_project("/s/a.freemix", 1)) }
+    let (a, _) = launcher_step(state, .Ask { task: .RelinkFile { project: "/s/a.freemix", from: "asset://0.png", file: "/x.png" } })
+    let (b, _) = launcher_step(a, .Finished { ticket: 1, result: .Err(lw_fault("disk")) })
+    assert b.chosen.is_none()
+    let (c, _) = launcher_step(state, lw_open("/s/b.freemix"))
+    let (d, _) = launcher_step(c, .Finished { ticket: 1, result: .Err(lw_fault("disk")) })
+    assert d.chosen == state.chosen
+    let (e, none) = launcher_step(state, .Ask { task: .SaveAs { project: "/s/a.freemix", destination: "/s/a.freemix/", name: .None } })
+    assert none.is_empty() && e.notice == .Some(.Refused { refusal: .SameProject })
+    // Saving a template leaves the show chosen.
+    let (f, _) = launcher_step(state, .Ask { task: .SaveTemplate { project: "/s/a.freemix", destination: "/s/t.freemix", name: .None } })
+    let (g, _) = launcher_step(f, .Finished { ticket: 1, result: .Ok(.Created { project: lw_project("/s/t.freemix", 0), copy: LauncherCopy {} }) })
+    assert g.chosen == state.chosen && g.notice is .Some(.TemplateSaved { path, .. }) && path == "/s/t.freemix"
+}
+
+priv layer LwDesk(broken_list: bool): ProjectDesk {
+    fn run(task: LauncherTask) -> LauncherDone fails { LauncherFault } {
+        match task {
+            .Open { project } => .Checked { project: lw_project(project, 0) },
+            .Remember { project, name } => {
+                if broken_list { fail lw_fault("damaged list") }
+                .Recent { entries: [LauncherRecent { path: project.clone(), name: name.clone(), opened_at_unix_ms: 5, presence: .Available }].to_vec() }
+            },
+            _ => fail lw_fault("not scripted"),
+        }
+    }
+}
+
+test "project workflow: recent projects need a named list and never block an open" {
+    let (refused, none) = launcher_step(Launcher.new(false), .Ask { task: .ListRecent })
+    assert none.is_empty() && refused.notice == .Some(.Refused { refusal: .NoRecentList })
+    provide { LwDesk(false) } {
+        let state = Launcher.new(true)
+        assert launcher_drive(mut state, lw_open("/s/a.freemix")) is .None
+        assert state.phase == .Idle && state.recent.len() == 1 && state.recent[0].path == "/s/a.freemix"
+        assert launcher_drive(mut state, .Launch { accept_missing: false }) == .Some("/s/a.freemix")
+        let quiet = Launcher.new(false)
+        let _ = launcher_drive(mut quiet, lw_open("/s/a.freemix"))
+        assert quiet.recent.is_empty() && quiet.chosen.is_some()
+    }
+    provide { LwDesk(true) } {
+        let state = Launcher.new(true)
+        let _ = launcher_drive(mut state, lw_open("/s/a.freemix"))
+        assert state.chosen.is_some() && state.notice is .Some(.NotRemembered { .. })
+    }
+}

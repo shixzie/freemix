@@ -1,0 +1,186 @@
+namespace freemix.ui
+
+// The scoreboard desk between a title's public state and the commands the
+// daemon already guards (GX-003): a field edit names the title's field
+// revision, a clock operation the fingerprint of the clock's definition. Every
+// refusal is in both languages and repeats no saved text.
+
+/// Where the title is shown now.
+@derive(Copy, Eq, Show)
+pub struct ScoreboardAir { pub program: bool = false, pub channels: u64 = 0 }
+
+/// The title's fields as the title engine holds them. `None` for one page of
+/// a longer title.
+pub fn scoreboard_desk_fields(state: freemix.protocol.TitleState) -> Option<freemix.titles.TitleFieldSet> {
+    if !state.is_complete() { return .None }
+    let out = freemix.titles.TitleFieldSet { definitions: [], values: [], field_revisions: [], revision: state.field_revision }
+    for f in state.fields {
+        let value: freemix.titles.FieldValue = match f.value {
+            .Text { text } => .Text(text.clone()),
+            .Number { value } => .Number(value),
+            .Color { red, green, blue, alpha } => .Color(freemix.titles.Color.new(red, green, blue, alpha)),
+            .Image { asset } => .Image(asset.clone() ?? ""),
+        }
+        let definition = freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(f.field.value), f.name, value)
+        definition.exposed = f.exposed
+        out.definitions.push(move definition)
+        out.values.push(value)
+        out.field_revisions.push(f.revision)
+    }
+    .Some(move out)
+}
+
+pub fn scoreboard_part_name(part: freemix.titles.ScoreboardPart) -> GuideText {
+    match part {
+        .HomeName => guide_text("Home name", "Nombre local"), .AwayName => guide_text("Away name", "Nombre visitante"),
+        .HomeShort => guide_text("Home short name", "Siglas local"), .AwayShort => guide_text("Away short name", "Siglas visitante"),
+        .HomeScore => guide_text("Home score", "Puntos local"), .AwayScore => guide_text("Away score", "Puntos visitante"),
+        .Period => guide_text("Period", "Periodo"), .Clock => guide_text("Clock", "Reloj"),
+    }
+}
+
+pub fn scoreboard_preset_name(preset: freemix.titles.ScoreboardPreset) -> GuideText {
+    match preset {
+        .Basketball => guide_text("Basketball", "Baloncesto"), .AmericanFootball => guide_text("American football", "Fútbol americano"),
+        .IceHockey => guide_text("Ice hockey", "Hockey sobre hielo"), .Soccer => guide_text("Soccer", "Fútbol"),
+    }
+}
+
+/// Why an edit cannot be made.
+pub fn scoreboard_desk_words(why: freemix.titles.ScoreboardDeskError) -> GuideText {
+    match why {
+        .Missing { part } => {
+            let name = scoreboard_part_name(part)
+            guide_text("This title has no field named \"${name.en}\". Add one to its template.", "Este título no tiene un campo \"${name.es}\". Añádelo a su plantilla.")
+        }
+        .Doubled { part } => {
+            let name = scoreboard_part_name(part)
+            guide_text("Several fields of this title mean \"${name.en}\". Rename all but one.", "Varios campos de este título significan \"${name.es}\". Deja solo uno.")
+        }
+        .Unreadable { part } => {
+            let name = scoreboard_part_name(part)
+            guide_text("${name.en} is not a number now. Type a new value and save.", "${name.es} no es un número ahora. Escribe un valor nuevo y guarda.")
+        }
+        .Unchanged { limit: true } => guide_text("This is the limit for the chosen sport.", "Es el límite del deporte elegido.")
+        .Unchanged { .. } => guide_text("The title shows this already.", "El título ya muestra esto.")
+        .ClockElsewhere => guide_text("Use the clock controls for the time.", "Usa los controles del reloj para el tiempo.")
+        .Rules { why: .ScoreOutOfRange { maximum, .. } } =>
+            guide_text("The chosen sport allows at most ${maximum} points.", "El deporte elegido admite ${maximum} puntos como máximo.")
+        .Rules { why: .PeriodOutOfRange { maximum, .. } } =>
+            guide_text("The chosen sport has periods 1 to ${maximum}.", "El deporte elegido tiene periodos del 1 al ${maximum}.")
+        .Rules { why: .TextTooLong { maximum } } => guide_text("Use at most ${maximum} characters for a name.", "Usa ${maximum} caracteres como máximo para un nombre.")
+        .Rules { why: .ControlCharacter } => guide_text("A name must be one line of plain text.", "Un nombre debe ser una sola línea de texto.")
+        .Rules { .. } => guide_text("The scoreboard cannot be changed this way.", "El marcador no se puede cambiar así.")
+    }
+}
+
+/// Why the title's fields cannot be edited where it is shown, if they cannot.
+pub fn scoreboard_air_refusal(air: ScoreboardAir) -> Option<GuideText> {
+    if air.program { return .Some(guide_text("The title is on the Program bus. Show it on an overlay instead.", "El título está en Programa. Muéstralo en un canal superpuesto.")) }
+    if air.channels > 1 { return .Some(guide_text("The title is on several overlays. Turn the extra ones off.", "El título está en varios canales. Apaga los que sobran.")) }
+    .None
+}
+
+priv fn scoreboard_fields_command(state: freemix.protocol.TitleState, air: ScoreboardAir, updates: [freemix.titles.FieldUpdate])
+    -> Result<freemix.protocol.TitleCommand, GuideText> {
+    if scoreboard_air_refusal(air) is .Some(why) { return .Err(why) }
+    let fields: Vec<freemix.protocol.WireTitleField> = []
+    for u in updates {
+        fields.push(freemix.protocol.WireTitleField { field: freemix.protocol.WireTitleFieldId { value: u.field.value }, value: match u.value {
+            .Text(text) => .Text { text: text.clone() },
+            .Number(value) => .Number { value },
+            .Color(c) => .Color { red: c.r, green: c.g, blue: c.b, alpha: c.a },
+            .Image(uri) => .Image { asset: .Some(uri.clone()) },
+        } })
+    }
+    let command = freemix.protocol.TitleCommand.Fields {
+        input: state.input, base_revision: state.field_revision, require: if air.channels == 0 { .OffAir } else { .OnAir }, fields: move fields,
+    }
+    if (try command.validate()).is_err() { return .Err(guide_text("The server does not take these values.", "El servidor no admite estos valores.")) }
+    .Ok(command)
+}
+
+/// One guarded edit of the title for all `actions` together.
+pub fn scoreboard_desk_command(state: freemix.protocol.TitleState, air: ScoreboardAir, preset: freemix.titles.ScoreboardPreset,
+    actions: [freemix.titles.ScoreboardAction]) -> Result<freemix.protocol.TitleCommand, GuideText> {
+    let .Some(fields) = scoreboard_desk_fields(state) else { return .Err(guide_text("Loading the title.", "Cargando el título.")) }
+    match (try freemix.titles.scoreboard_desk_edit(fields, preset, actions)) {
+        .Ok(edit) => scoreboard_fields_command(state, air, edit.updates),
+        .Err(why) => .Err(scoreboard_desk_words(why)),
+    }
+}
+
+/// Notes the clock's name in the title's clock field.
+pub fn scoreboard_desk_bind(state: freemix.protocol.TitleState, air: ScoreboardAir, clock: str) -> Result<freemix.protocol.TitleCommand, GuideText> {
+    let .Some(fields) = scoreboard_desk_fields(state) else { return .Err(guide_text("Loading the title.", "Cargando el título.")) }
+    match (try freemix.titles.scoreboard_desk_clock(fields, clock)) {
+        .Ok(edit) => scoreboard_fields_command(state, air, edit.updates),
+        .Err(why) => .Err(scoreboard_desk_words(why)),
+    }
+}
+
+// ---- The clock -----------------------------------------------------------
+
+/// Only a timer can run a game. Times of day and media only show a time.
+pub fn scoreboard_clock_fits(row: freemix.protocol.ClockDeskRow) -> bool { row.definition.kind is .CountUp { .. } | .CountDown { .. } }
+
+/// The live command for the clock on screen, or why the timer refuses it.
+pub fn scoreboard_clock_command(row: freemix.protocol.ClockDeskRow, operation: freemix.protocol.ClockDeskOperation)
+    -> Result<freemix.protocol.ClockDeskCommand, GuideText> {
+    if !scoreboard_clock_fits(row) { return .Err(guide_text("This clock only shows a time. Choose a timer.", "Este reloj solo muestra una hora. Elige un temporizador.")) }
+    let running = row.state is .Running
+    match operation {
+        .Start => {
+            if running { return .Err(guide_text("The clock is running already.", "El reloj ya está en marcha.")) }
+            if row.state is .Expired { return .Err(guide_text("The clock has run out. Reset or set it first.", "El reloj terminó. Reinícialo o ajústalo antes.")) }
+        }
+        .Pause => if !running { return .Err(guide_text("The clock is not running.", "El reloj no está en marcha.")) },
+        .Reset => if row.state is .Idle { return .Err(guide_text("The clock is at its start already.", "El reloj ya está al inicio.")) },
+        .Set { value_ms } => {
+            let past = match row.definition.kind {
+                .CountDown { overrun, .. } => !overrun && value_ms < 0,
+                .CountUp { limit_ms: .Some(limit), overrun, .. } => !overrun && value_ms > limit,
+                _ => false,
+            }
+            if past { return .Err(guide_text("That is past the end of this clock.", "Eso supera el final de este reloj.")) }
+        }
+        .Adjust { .. } => {},
+    }
+    let command = freemix.protocol.ClockDeskCommand.Operate { clock: row.definition.clock, fingerprint: row.fingerprint, operation }
+    if (try command.validate()).is_err() { return .Err(guide_text("A clock holds at most 100 hours.", "Un reloj admite 100 horas como máximo.")) }
+    .Ok(command)
+}
+
+/// `90`, `12:30`, `1:05:00` or `0:09.5`, in milliseconds. A comma may divide
+/// the decimals.
+pub fn scoreboard_time(text: str) -> Option<i64> {
+    let halves = text.trim().clone().replace(",", ".").split(".")
+    if halves.len() > 2 { return .None }
+    let parts = halves[0].split(":")
+    if parts.len() > 3 { return .None }
+    let seconds: i64 = 0
+    for i in 0..parts.len() {
+        let .Some(n) = scoreboard_digits(parts[i], if i == 0 { 6 } else { 2 }) else { return .None }
+        if i > 0 && n > 59 { return .None }
+        seconds = seconds * 60 + n
+    }
+    let ms = seconds * 1_000
+    if halves.len() == 2 {
+        let .Some(rest) = scoreboard_digits(halves[1], 3) else { return .None }
+        for _ in halves[1].len()..3 { rest *= 10 }
+        ms += rest
+    }
+    if ms > freemix.protocol.MAX_CLOCK_DESK_MS { .None } else { .Some(ms) }
+}
+
+/// At most `most` digits and nothing else.
+pub fn scoreboard_digits(text: str, most: u64) -> Option<i64> {
+    if text.is_empty() || text.len() > most { return .None }
+    let value: i64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        value = value * 10 + (c - '0').to_i64()
+    }
+    .Some(value)
+}

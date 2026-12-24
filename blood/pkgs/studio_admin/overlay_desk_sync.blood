@@ -1,0 +1,310 @@
+namespace freemix.studio_admin
+
+// What the overlay desk knows of the daemon's eight channels (SW-005). It does
+// no I/O and reads no clock. The host feeds it every durable revision and every
+// answer, and sends the request that `next` returns. The rows are current or
+// absent, never outdated.
+
+priv const OD_ANSWER_MS: u64 = 5_000
+priv const OD_RETRY_MS: u64 = 500
+priv const OD_RETRY_MAX_MS: u64 = 8_000
+priv const OD_REFUSED_MS: u64 = 30_000
+/// The end of a transition is no revision, so a moving channel is read again.
+priv const OD_MOVING_MS: u64 = 500
+
+/// What one durable batch says about the overlays.
+@derive(Eq, Show)
+pub struct OverlayDeskBatch {
+    pub touched: bool = false
+    /// The channels as the batch leaves them, if it tells.
+    pub overlays: Option<Vec<freemix.protocol.OverlayStatus>> = .None
+}
+
+/// Adds one event by its public payload, or by its kind when it has none. An
+/// event that is not known to leave the overlays and inputs alone counts.
+pub fn OverlayDeskBatch.note(mut b: OverlayDeskBatch, kind: str, payload: Option<freemix.protocol.EventPayload>) {
+    if payload is .Some(.DesiredSwitcher { overlays, .. }) {
+        b.overlays = .Some(overlays.clone())
+        return
+    }
+    match kind {
+        "mixer_changed" | "mic_automix_changed" | "plugin_desk_changed" | "animation_changed" | "virtual_set_changed" | "cue_changed"
+            | "shortcut_changed" | "shortcut_fired" | "audio_mixer_changed" | "strip_changed" | "bus_changed" | "master_changed"
+            | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed" | "display_output_changed"
+            | "title_changed" | "title_fields_updated" | "title_playback_changed" | "media_state_changed" => {},
+        _ => b.touched = true,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OverlayDeskReceipt {
+    Applied
+    /// Ahead of the durable stream. It is used when the stream gets there.
+    Held
+    /// Not the answer to the request in flight, or a newer change made it useless.
+    Ignored
+    /// An answer that cannot be right. The desk is read again after a delay.
+    Rejected
+}
+
+@derive(Eq)
+priv struct OdFlight { request: freemix.protocol.OverlayDeskRequest, at: u64 }
+
+@derive(Eq)
+priv struct OdHeld { message: freemix.protocol.OverlayDeskMessage, at: u64 }
+
+pub struct OverlayDeskSync {
+    nonce: str
+    serial: u64 = 0
+    online: bool = false
+    wanted: bool = false
+    version: u64 = 0
+    server: freemix.protocol.ServerIdentity
+    revision: u64 = 0
+    // The last revision that may have changed a row.
+    touched: u64 = 0
+    seen: Option<Vec<freemix.protocol.OverlayStatus>> = .None
+    channel: u8 = 1
+    channels: freemix.protocol.OverlayDeskView
+    queue: freemix.protocol.OverlayDeskView
+    sources: freemix.protocol.OverlayDeskView
+    outputs: freemix.protocol.OverlayDeskView
+    // Whether the outputs are read at all.
+    assigns: bool = false
+    // The channels being read again while the last ones stay on screen.
+    again: Option<freemix.protocol.OverlayDeskView> = .None
+    read_at: u64 = 0
+    // At most one of these two.
+    flight: Option<OdFlight> = .None
+    held: Option<OdHeld> = .None
+    failures: u64 = 0
+    retry_at: u64 = 0
+    problem: str = ""
+}
+
+priv fn od_queue(channel: u8) -> freemix.protocol.OverlayDeskPart {
+    .Queue { channel: freemix.protocol.WireOverlayChannelId { number: channel } }
+}
+
+/// `nonce` must be unique per process and fit a request id.
+pub fn OverlayDeskSync.new(nonce: str) -> OverlayDeskSync fails { freemix.protocol.WireError } {
+    freemix.protocol.validate_request_id("${nonce}-overlay${std.u64.MAX}")?
+    let nobody = freemix.protocol.ServerIdentity { engine_id: "", project_id: "", state_epoch: 0, log_id: "" }
+    OverlayDeskSync {
+        nonce: nonce.clone(), server: nobody.clone(),
+        channels: freemix.protocol.OverlayDeskView.new(nobody, .Channels),
+        queue: freemix.protocol.OverlayDeskView.new(nobody, od_queue(1)),
+        sources: freemix.protocol.OverlayDeskView.new(nobody, .Sources),
+        outputs: freemix.protocol.OverlayDeskView.new(nobody, .Outputs),
+    }
+}
+
+/// Changes whenever `rows` or `problem` may have, except for the revision.
+pub fn OverlayDeskSync.version(s: OverlayDeskSync) -> u64 { s.version }
+/// Why the desk cannot be read right now, or empty. Requests continue.
+pub fn OverlayDeskSync.problem(s: OverlayDeskSync) -> str { s.problem.clone() }
+pub fn OverlayDeskSync.selected(s: OverlayDeskSync) -> u8 { s.channel }
+
+/// The whole desk at the newest revision, or `None` while any of it is read.
+/// The outputs come last and may still be missing: playing does not wait for
+/// them. Without `read_outputs` they always are.
+pub fn OverlayDeskSync.rows(s: OverlayDeskSync) -> Option<freemix.ui.OverlayDeskRows> {
+    if !s.online || !s.wanted || !s.channels.is_complete() || !s.queue.is_complete() || !s.sources.is_complete() { return .None }
+    .Some(freemix.ui.OverlayDeskRows { revision: s.revision, channels: s.channels.channels.clone(), sources: s.sources.inputs.clone(),
+        channel: s.channel, queue: s.queue.inputs.clone(), outputs: if s.outputs.is_complete() { .Some(s.outputs.outputs.clone()) } else { .None } })
+}
+
+priv fn od_forget(mut s: OverlayDeskSync) {
+    s.channels = freemix.protocol.OverlayDeskView.new(s.server, .Channels)
+    s.queue = freemix.protocol.OverlayDeskView.new(s.server, od_queue(s.channel))
+    s.sources = freemix.protocol.OverlayDeskView.new(s.server, .Sources)
+    s.outputs = freemix.protocol.OverlayDeskView.new(s.server, .Outputs)
+    s.again = .None
+    s.version += 1
+}
+
+priv fn od_quiet(mut s: OverlayDeskSync) {
+    s.flight = .None
+    s.held = .None
+    s.failures = 0
+    s.retry_at = 0
+    s.problem = ""
+}
+
+/// Call with every installed snapshot. It starts over.
+pub fn OverlayDeskSync.connect(mut s: OverlayDeskSync, server: freemix.protocol.ServerIdentity, revision: u64) {
+    s.server = server.clone()
+    s.revision = revision
+    s.touched = revision
+    s.seen = .None
+    s.online = true
+    od_quiet(mut s)
+    od_forget(mut s)
+}
+
+pub fn OverlayDeskSync.disconnect(mut s: OverlayDeskSync) {
+    if !s.online { return }
+    s.online = false
+    od_quiet(mut s)
+    od_forget(mut s)
+}
+
+/// Opens the desk with the queue of `channel`, or shows another queue. Safe to
+/// call on every pass. False for a channel that does not exist.
+pub fn OverlayDeskSync.open(mut s: OverlayDeskSync, channel: u8) -> bool {
+    if channel < 1 || channel.to_u64() > freemix.protocol.OVERLAY_DESK_CHANNELS { return false }
+    if s.wanted && s.channel == channel { return true }
+    s.wanted = true
+    if s.channel != channel {
+        s.channel = channel
+        s.queue = freemix.protocol.OverlayDeskView.new(s.server, od_queue(channel))
+    }
+    s.version += 1
+    true
+}
+
+/// Whether to read the project's outputs too. Only an editor has a use for them.
+pub fn OverlayDeskSync.read_outputs(mut s: OverlayDeskSync, wanted: bool) {
+    if s.assigns == wanted { return }
+    s.assigns = wanted
+    s.outputs = freemix.protocol.OverlayDeskView.new(s.server, .Outputs)
+    s.version += 1
+}
+
+/// Stops asking and frees the rows. Keep calling `commit`.
+pub fn OverlayDeskSync.close(mut s: OverlayDeskSync) {
+    if !s.wanted { return }
+    s.wanted = false
+    od_quiet(mut s)
+    od_forget(mut s)
+}
+
+/// Ends any delay after a failure, for a Retry button.
+pub fn OverlayDeskSync.retry_now(mut s: OverlayDeskSync) { s.retry_at = 0 }
+
+/// Call once for every durable batch, also while closed, together with
+/// advancing the session's own revision. False if it was not a new one.
+pub fn OverlayDeskSync.commit(mut s: OverlayDeskSync, server: freemix.protocol.ServerIdentity, revision: u64,
+    batch: OverlayDeskBatch) -> bool {
+    if !s.online || server != s.server || revision <= s.revision { return false }
+    let changed = batch.touched || revision - s.revision > 1
+    if batch.overlays is .Some(now) {
+        // A cut or a T-bar sends the same channels again.
+        if s.seen != .Some(now.clone()) { changed = true }
+        s.seen = .Some(now.clone())
+    } else if changed { s.seen = .None }
+    s.revision = revision
+    if changed {
+        s.touched = revision
+        od_forget(mut s)
+    }
+    if s.held.take() is .Some(h) {
+        if h.message.revision > revision { s.held = .Some(h) } else { let _ = od_land(mut s, h.message, h.at) }
+    }
+    true
+}
+
+priv fn od_moving(s: OverlayDeskSync) -> bool {
+    s.channels.channels.any { row => row.air is .Entering | .Leaving }
+}
+
+/// What is missing, in the order in which it is useful.
+priv fn od_query(s: OverlayDeskSync) -> Option<freemix.protocol.OverlayDeskQuery> {
+    if s.channels.next_query() is .Some(query) { return .Some(query) }
+    if s.queue.next_query() is .Some(query) { return .Some(query) }
+    if s.sources.next_query() is .Some(query) { return .Some(query) }
+    if s.assigns && s.outputs.next_query() is .Some(query) { return .Some(query) }
+    if s.again is .Some(view) { return view.next_query() }
+    .None
+}
+
+/// The next request, at most one at a time. It counts as sent from here on.
+pub fn OverlayDeskSync.next(mut s: OverlayDeskSync, now_ms: u64) -> Option<freemix.protocol.OverlayDeskRequest> {
+    if !s.online || !s.wanted { return .None }
+    if s.flight is .Some(f) {
+        if now_ms.saturating_sub(f.at) < OD_ANSWER_MS { return .None }
+        s.flight = .None
+        od_fail(mut s, "The daemon did not answer the overlay request in time.", now_ms, false)
+    }
+    if s.held is .Some(h) {
+        if now_ms.saturating_sub(h.at) < OD_ANSWER_MS { return .None }
+        s.held = .None
+        od_fail(mut s, "The overlays are ahead of the show.", now_ms, false)
+    }
+    if now_ms < s.retry_at { return .None }
+    if s.again.is_none() && od_query(s).is_none() && od_moving(s) && now_ms.saturating_sub(s.read_at) >= OD_MOVING_MS {
+        s.again = .Some(freemix.protocol.OverlayDeskView.new(s.server, .Channels))
+    }
+    let .Some(query) = od_query(s) else { return .None }
+    s.serial += 1
+    let request = freemix.protocol.OverlayDeskRequest { request_id: "${s.nonce}-overlay${s.serial}", query }
+    s.flight = .Some(OdFlight { request: request.clone(), at: now_ms })
+    .Some(request)
+}
+
+/// The daemon refused a request. False when it is not the one in flight.
+pub fn OverlayDeskSync.refuse(mut s: OverlayDeskSync, request_id: str, reason: str, retryable: bool, now_ms: u64) -> bool {
+    let .Some(f) = s.flight.clone() else { return false }
+    if f.request.request_id != request_id { return false }
+    s.flight = .None
+    od_fail(mut s, reason, now_ms, !retryable)
+    true
+}
+
+/// Takes an answer. Everything but the one to the request in flight, from the
+/// connected server, is ignored.
+pub fn OverlayDeskSync.receive(mut s: OverlayDeskSync, message: freemix.protocol.OverlayDeskMessage, now_ms: u64) -> OverlayDeskReceipt {
+    let .Some(f) = s.flight.clone() else { return .Ignored }
+    if f.request.request_id != message.request_id || message.server != s.server { return .Ignored }
+    s.flight = .None
+    if !message.answers(f.request) || (try message.validate()).is_err() { return od_reject(mut s, now_ms) }
+    if message.revision > s.revision {
+        s.held = .Some(OdHeld { message: message.clone(), at: now_ms })
+        return .Held
+    }
+    od_land(mut s, message, now_ms)
+}
+
+priv fn od_land(mut s: OverlayDeskSync, message: freemix.protocol.OverlayDeskMessage, now_ms: u64) -> OverlayDeskReceipt {
+    // From before a change, or of a queue no longer shown.
+    if message.revision < s.touched { return .Ignored }
+    if message.reply is .Queue { channel, .. } && channel.number != s.channel { return .Ignored }
+    let fresh = message.reply is .Channels { .. } && s.channels.is_complete()
+    let used: Result<bool, freemix.protocol.WireError> = match message.reply {
+        .Queue { .. } => try s.queue.install(message),
+        .Sources { .. } => try s.sources.install(message),
+        .Outputs { .. } => try s.outputs.install(message),
+        .Channels { .. } => {
+            if fresh {
+                let .Some(view) = s.again.take() else { return .Ignored }
+                let out = try view.install(message)
+                if out == .Ok(true) && view.is_complete() { s.channels = view } else { s.again = .Some(view) }
+                out
+            } else { try s.channels.install(message) }
+        },
+    }
+    if used is .Err(_) { return od_reject(mut s, now_ms) }
+    if used != .Ok(true) { return .Ignored }
+    if s.channels.is_complete() && message.reply is .Channels { .. } { s.read_at = now_ms }
+    // One good page must not hurry the next try of one that never is.
+    if od_query(s).is_none() {
+        s.failures = 0
+        s.problem = ""
+    }
+    s.version += 1
+    .Applied
+}
+
+priv fn od_reject(mut s: OverlayDeskSync, now_ms: u64) -> OverlayDeskReceipt {
+    od_forget(mut s)
+    od_fail(mut s, "The daemon sent overlays Studio cannot use.", now_ms, false)
+    .Rejected
+}
+
+priv fn od_fail(mut s: OverlayDeskSync, reason: str, now_ms: u64, slow: bool) {
+    let wait = std.num.min(OD_RETRY_MS << std.num.min(s.failures, 4).to_u32(), OD_RETRY_MAX_MS)
+    s.failures = s.failures.saturating_add(1)
+    s.retry_at = now_ms.saturating_add(if slow { OD_REFUSED_MS } else { wait })
+    if s.problem != reason { s.version += 1 }
+    s.problem = reason.clone()
+}
