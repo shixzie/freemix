@@ -57,6 +57,8 @@ pub fn plan_launch(project: str, daemon: Option<str>, grants: freemix.studio.Stu
         spec: freemix.process.ProcSpec {
             program, args: freemix.studio.studio_daemon_argv(bundle, http_port, control_port, grants),
             env: .Some(freemix.studio.studio_daemon_env(std.sys.Env.vars(), keys)),
+            // The show must stay on air if Studio dies: the daemon outlives it.
+            orphan: .Keep,
         },
         keys: move keys, http_port, control_port,
     }

@@ -9,14 +9,35 @@ priv const SPAWN_CLOEXEC_DEFAULT: i16 = if std.os.linux() { 0 } else { 16384 }
 priv const MAX_ROUNDS: u64 = 1024
 priv const STDERR_ROUNDS: u64 = 32
 priv const NS_PER_MS: u64 = 1_000_000
-/// Linux descriptors below this are checked for being inheritable. The numbers a parent process
-/// hands down are low ones.
-priv const INHERIT_SCAN: u64 = 1024
+/// How far to look for inheritable descriptors on a Linux without /proc.
+priv const INHERIT_SCAN: u64 = 65_536
 priv const F_GETFD: i32 = 1
+
+/// Milliseconds the end of a table waits for killed guards.
+priv const GUARD_LOOKS: u64 = 250
+
+/// HUP, INT, QUIT, PIPE, ALRM and TERM: bit n - 1 for signal n.
+priv const ASKING_SIGNALS: u64 = 28679
+
+/// The guard of one child, run by /bin/sh. It leads the child's process group and holds nothing but
+/// the lifeline, whose other end only this process has. Whatever ends this process closes that end.
+///
+/// The first line is the child's number, missing if this process died in between. After it the guard
+/// sleeps until end of file, asks the group to end, and kills it, itself included, once the child
+/// has gone or `$1` tenths of a second are over. Being the leader, it keeps the group's number from
+/// being reused for as long as it lives. It ignores the asking signals. They are also
+/// blocked when it starts, for a shell that keeps its mask (dash does not) until the trap is set.
+priv const GUARD: str = "trap '' HUP INT QUIT PIPE ALRM TERM; read -r p; read -r x; kill -s TERM 0; i=0; while [ $$i -lt $$1 ]; do [ -z \"$$p\" ] || kill -0 $$p || break; sleep 0.1 || sleep 1; i=$$((i+1)); done; kill -s KILL 0"
 
 priv struct Child {
     id: u64
     pid: i32
+    /// The child's process group: its guard, or itself without one.
+    group: i32 = 0
+    /// Our child too, until it is reaped; -1 for none. Never reaped before the child it guards.
+    guard: i32 = -1
+    /// Our end of the guard's lifeline.
+    line: i32 = -1
     stdin: i32 = -1
     stdout: i32 = -1
     errors: i32 = -1
@@ -36,6 +57,8 @@ priv struct Table {
     next: u64
     children: Vec<Child>
     ending: Ending = Ending {}
+    /// Killed guards of forgotten children, not reaped yet.
+    guards: Vec<i32> = []
 }
 
 /// Both ends of every pipe one spawn needs, `-1` where there is none.
@@ -128,14 +151,24 @@ priv fn checked(rc: i32) fails { std.os.Errno } {
 /// open in every child. Descriptors 0 to 2 are replaced in the child and stay as they are.
 priv fn keep_private() needs { std.os.Libc } fails { std.os.Errno } {
     if !std.os.linux() { return }
-    for n in 3..INHERIT_SCAN {
-        let fd = n.to_i32()
-        let flags = try { std.os.Libc.fcntl(fd, F_GETFD, 0)? } catch { _ => continue }
-        if flags & std.os.FD_CLOEXEC != 0 { continue }
-        // Another thread may have closed it since.
-        try { std.sys.close_on_exec(fd)? } catch {
-            std.os.Errno { code } => if code != std.os.EBADF { fail std.os.Errno { code } },
+    let open: Vec<std.sys.DirEntry> = try { std.os.list_dir("/proc/self/fd")? } catch {
+        _ => {
+            for n in 3..std.num.min<u64>(INHERIT_SCAN, std.os.nofile_soft_limit()) { keep_one(n.to_i32())? }
+            return
         }
+    }
+    for e in open {
+        let n = std.num.parse_u64(e.name) ?? 0
+        if n >= 3 { keep_one(n.to_i32())? }
+    }
+}
+
+priv fn keep_one(fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = try { std.os.Libc.fcntl(fd, F_GETFD, 0)? } catch { _ => return }
+    if flags & std.os.FD_CLOEXEC != 0 { return }
+    // Another thread may have closed it since.
+    try { std.sys.close_on_exec(fd)? } catch {
+        std.os.Errno { code } => if code != std.os.EBADF { fail std.os.Errno { code } },
     }
 }
 
@@ -151,28 +184,33 @@ priv fn fill_actions(spec: ProcSpec, e: Ends, mut a: std.sys.SpawnActions)
     } else {
         checked(std.sys.ProcSys.actions_open(mut a, 1, "/dev/null", std.os.O_WRONLY, 0))?
     }
-    checked(std.sys.ProcSys.actions_dup(mut a, e.err_child, 2))?
+    if e.err_child >= 0 {
+        checked(std.sys.ProcSys.actions_dup(mut a, e.err_child, 2))?
+    } else {
+        checked(std.sys.ProcSys.actions_open(mut a, 2, "/dev/null", std.os.O_WRONLY, 0))?
+    }
     if e.extra_child >= 0 { checked(std.sys.ProcSys.actions_dup(mut a, e.extra_child, 3))? }
     if spec.cwd is .Some(dir) { checked(std.sys.ProcSys.actions_dir(mut a, dir)?)? }
 }
 
-/// The child leads its own process group with default signal dispositions and an empty mask.
-priv fn fill_attrs(mut attrs: std.sys.SpawnAttrs) needs { std.sys.ProcSys } fails { std.os.Errno } {
+/// The child joins `group`, or leads its own for 0, with default signal dispositions. Its mask is
+/// empty, except that `blocked` holds the asking signals back.
+priv fn fill_attrs(mut attrs: std.sys.SpawnAttrs, group: i32, blocked: bool) needs { std.sys.ProcSys } fails { std.os.Errno } {
     let flags = std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK | SPAWN_CLOEXEC_DEFAULT
     checked(std.sys.ProcSys.attrs_flags(mut attrs, flags))?
-    checked(std.sys.ProcSys.attrs_pgroup(mut attrs, 0))?
-    // HUP, INT, QUIT, PIPE, ALRM and TERM: bit n - 1 for signal n.
+    checked(std.sys.ProcSys.attrs_pgroup(mut attrs, group))?
     let defaults = std.sys.SigSet { words: [0; 16] }
-    defaults.words[0] = 28679
+    defaults.words[0] = ASKING_SIGNALS
     checked(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults))?
     let mask = std.sys.SigSet { words: [0; 16] }
+    if blocked { mask.words[0] = ASKING_SIGNALS }
     checked(std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask))?
 }
 
-priv fn spawn_with(spec: ProcSpec, e: Ends, mut actions: std.sys.SpawnActions, mut attrs: std.sys.SpawnAttrs) -> i32
+priv fn spawn_with(spec: ProcSpec, e: Ends, group: i32, blocked: bool, mut actions: std.sys.SpawnActions, mut attrs: std.sys.SpawnAttrs) -> i32
     needs { std.sys.ProcSys } fails { std.os.Errno } {
     fill_actions(spec, e, mut actions)?
-    fill_attrs(mut attrs)?
+    fill_attrs(mut attrs, group, blocked)?
     let argv: Vec<str> = [spec.program.clone()]
     for a in spec.args { argv.push(a.clone()) }
     let env: Vec<str> = if spec.env is .Some(given) { given.clone() } else { std.sys.inherited_env() }
@@ -184,7 +222,7 @@ priv fn spawn_with(spec: ProcSpec, e: Ends, mut actions: std.sys.SpawnActions, m
     pid.value
 }
 
-priv fn spawn_child(spec: ProcSpec, e: Ends) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+priv fn spawn_child(spec: ProcSpec, e: Ends, group: i32, blocked: bool) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
     let actions = std.sys.SpawnActions { words: [0; 12] }
     let attrs = std.sys.SpawnAttrs { words: [0; 48] }
     checked(std.sys.ProcSys.actions_init(mut actions))?
@@ -193,7 +231,7 @@ priv fn spawn_child(spec: ProcSpec, e: Ends) -> i32 needs { std.sys.ProcSys } fa
         let _ = std.sys.ProcSys.actions_destroy(mut actions)
         fail std.os.Errno { code: ready }
     }
-    let got: Result<i32, i32> = try { .Ok(spawn_with(spec, e, mut actions, mut attrs)?) } catch {
+    let got: Result<i32, i32> = try { .Ok(spawn_with(spec, e, group, blocked, mut actions, mut attrs)?) } catch {
         std.os.Errno { code } => .Err(code),
     }
     let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
@@ -204,6 +242,67 @@ priv fn spawn_child(spec: ProcSpec, e: Ends) -> i32 needs { std.sys.ProcSys } fa
     }
 }
 
+/// Starts the guard of a child that is yet to come, so that no moment is left without one.
+priv fn spawn_guard(terminate_ms: u64, mut line: i32) -> i32
+    needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let mine = -1
+    let theirs = -1
+    let tenths = (std.num.min<u64>(terminate_ms, 86_400_000) + 99) / 100
+    let spec = ProcSpec {
+        program: "/bin/sh", args: ["-c", GUARD, "freemix-guard", "${tenths}"], env: .Some(["PATH=/usr/bin:/bin"])
+    }
+    let got: Result<i32, i32> = try {
+        open_pipe(mut theirs, mut mine, false)?
+        .Ok(spawn_child(spec, Ends { in_child: theirs }, 0, true)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    shut(mut theirs)
+    match got {
+        .Ok(pid) => {
+            line = mine
+            pid
+        }
+        .Err(code) => {
+            shut(mut mine)
+            fail std.os.Errno { code }
+        }
+    }
+}
+
+/// Kills `guard`, our own unreaped child, and leaves it to `sweep`.
+priv fn drop_guard(mut t: Table, guard: i32) needs { std.sys.ProcSys } {
+    if guard <= 1 || !ours(guard) { return }
+    let _ = std.sys.ProcSys.kill(guard, std.sys.SIGKILL)
+    t.guards.push(guard)
+}
+
+/// Reaps the killed guards that have ended, without waiting.
+priv fn sweep(mut t: Table) needs { std.sys.ProcSys } {
+    let i: u64 = 0
+    while i < t.guards.len() {
+        if collected(t.guards[i]) { let _ = t.guards.try_remove(i) } else { i += 1 }
+    }
+}
+
+/// Reaps `pid` without waiting: whether it is no child of ours any more.
+priv fn collected(pid: i32) -> bool needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    try { std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)? != 0 } catch {
+        std.os.Errno { code } => code == std.os.ECHILD,
+    }
+}
+
+/// Takes child `i`, which has ended, out of the table.
+priv fn forget(mut t: Table, i: u64) needs { std.os.Libc, std.sys.ProcSys } {
+    close_child(mut t.children[i])
+    shut(mut t.children[i].line)
+    let guard = t.children[i].guard
+    let _ = t.children.try_remove(i)
+    drop_guard(mut t, guard)
+    sweep(mut t)
+}
+
 priv fn start_child(mut t: Table, spec: ProcSpec) -> u64
     needs { std.os.Libc, std.sys.ProcSys } fails { ProcError } {
     if !posix() { fail ProcError.Unsupported }
@@ -212,25 +311,39 @@ priv fn start_child(mut t: Table, spec: ProcSpec) -> u64
     if t.children.len() >= PROC_MAX_CHILDREN { fail ProcError.TooManyChildren }
     // A write to a child that has gone must answer EPIPE, not end this process.
     let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.sys.SIG_IGN)
+    sweep(mut t)
     let e = Ends {}
+    let guard = -1
+    let line = -1
+    let guarding = false
     let got: Result<i32, i32> = try {
         keep_private()?
         open_ends(spec, mut e)?
-        .Ok(spawn_child(spec, e)?)
+        if spec.orphan is .End { terminate_ms } {
+            guarding = true
+            guard = spawn_guard(terminate_ms, mut line)?
+            guarding = false
+        }
+        .Ok(spawn_child(spec, e, if guard > 0 { guard } else { 0 }, false)?)
     } catch {
         std.os.Errno { code } => .Err(code),
     }
     match got {
         .Err(code) => {
             close_ends(mut e)
-            fail ProcError.SpawnFailed { program: spec.program.clone(), code }
+            shut(mut line)
+            drop_guard(mut t, guard)
+            let program = if guarding { "/bin/sh" } else { spec.program.clone() }
+            fail ProcError.SpawnFailed { program, code }
         }
         .Ok(pid) => {
             close_child_ends(mut e)
+            // An empty pipe takes this at once. Without it the guard only waits longer.
+            if line >= 0 { let _ = try std.os.Libc.write(line, std.bytes.of_str("${pid}\n")) }
             let id = t.next
             t.next += 1
             t.children.push(Child {
-                id, pid, stdin: e.in_parent, stdout: e.out_parent, errors: e.err_parent, extra: e.extra_parent,
+                id, pid, group: if guard > 0 { guard } else { pid }, guard, line, stdin: e.in_parent, stdout: e.out_parent, errors: e.err_parent, extra: e.extra_parent,
                 has_stdin: spec.stdin, has_stdout: spec.stdout, extra_kind: spec.extra, limit: spec.stderr_limit
             })
             id
@@ -277,6 +390,11 @@ priv fn close_ports(mut c: Child) needs { std.os.Libc } {
 priv fn close_child(mut c: Child) needs { std.os.Libc } {
     close_ports(mut c)
     shut(mut c.errors)
+}
+
+/// For an ended child: the guard was killed with its group, so the lifeline has nobody to tell.
+priv fn close_line(mut c: Child) needs { std.os.Libc } {
+    if exited(c) { shut(mut c.line) }
 }
 
 priv fn write_port(mut c: Child, port: ProcPort, bytes: [u8]) -> Transfer
@@ -372,28 +490,43 @@ priv fn drain_stderr(mut c: Child) needs { std.os.Libc } {
 
 priv fn exited(c: Child) -> bool { c.phase is .Exited { .. } }
 
-/// Signals the group `pid` leads, or `pid` alone if that fails. The child must be unreaped, so
-/// neither number can have been reused.
-priv fn signal_pid(pid: i32, sig: i32) needs { std.sys.ProcSys } {
-    if pid <= 1 { return }
-    if std.sys.ProcSys.kill(0 - pid, sig) != 0 { let _ = std.sys.ProcSys.kill(pid, sig) }
+/// Signals `group`, or `pid` alone if that fails. The child must be unreaped: it or its guard then
+/// belongs to the group, so neither number can have been reused.
+priv fn signal_pid(pid: i32, group: i32, sig: i32) needs { std.sys.ProcSys } {
+    if pid <= 1 || group <= 1 { return }
+    if std.sys.ProcSys.kill(0 - group, sig) != 0 { let _ = std.sys.ProcSys.kill(pid, sig) }
 }
 
 priv fn signal_group(c: Child, sig: i32) needs { std.sys.ProcSys } {
-    if !exited(c) { signal_pid(c.pid, sig) }
+    if !exited(c) { signal_pid(c.pid, c.group, sig) }
 }
 
-/// Reaps `pid` if it has ended; None while it runs. Its group is killed while the unreaped leader
+/// Whether `pid` is a child of this process that nobody has reaped, alive or not.
+priv fn ours(pid: i32) -> bool needs { std.sys.ProcSys } {
+    let info = std.sys.WaitSigInfo.zero()
+    try {
+        let _ = std.sys.ProcSys.waitid(std.sys.P_PID, pid.to_u32(), mut info, std.sys.WEXITED | std.sys.WNOHANG | std.sys.WNOWAIT)?
+        true
+    } catch {
+        std.os.Errno { code } => code != std.os.ECHILD,
+    }
+}
+
+/// Reaps `pid` if it has ended; None while it runs. Its group is killed while the unreaped child
 /// still pins the group's number, so a helper it left behind can neither survive nor hold a pipe open.
-priv fn reap_pid(pid: i32) -> Option<ProcExit> needs { std.sys.ProcSys } {
+priv fn reap_pid(pid: i32, group: i32) -> Option<ProcExit> needs { std.sys.ProcSys } {
     let info = std.sys.WaitSigInfo.zero()
     let options = std.sys.WEXITED | std.sys.WNOHANG | std.sys.WNOWAIT
     let rc = try { std.sys.ProcSys.waitid(std.sys.P_PID, pid.to_u32(), mut info, options)? } catch {
         std.os.Errno { code } => if code == std.os.ECHILD { -1 } else { return .None },
     }
-    if rc < 0 { return .Some(.Unknown) }
+    if rc < 0 {
+        // Collected elsewhere. Only an unreaped guard still vouches for the group's number.
+        if group != pid && ours(group) { let _ = std.sys.ProcSys.kill(0 - group, std.sys.SIGKILL) }
+        return .Some(.Unknown)
+    }
     if std.sys.decode_waitid_siginfo(std.os.linux(), info) is .None { return .None }
-    let _ = std.sys.ProcSys.kill(0 - pid, std.sys.SIGKILL)
+    let _ = std.sys.ProcSys.kill(0 - group, std.sys.SIGKILL)
     let status = std.sys.SpawnStatus { value: 0 }
     let got = try { std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)? } catch {
         std.os.Errno { code } => if code == std.os.ECHILD { -1 } else { 0 },
@@ -409,13 +542,19 @@ priv fn reap_pid(pid: i32) -> Option<ProcExit> needs { std.sys.ProcSys } {
 
 priv fn try_reap(mut c: Child) needs { std.sys.ProcSys } {
     if exited(c) { return }
-    if reap_pid(c.pid) is .Some(exit) { c.phase = .Exited { exit } }
+    if reap_pid(c.pid, c.group) is .Some(exit) { c.phase = .Exited { exit } }
 }
 
-/// The two system calls of `close_all`.
-priv layer PosixExits: ChildExits needs { std.sys.ProcSys } {
-    fn reap(pid: i32) -> Option<ProcExit> { reap_pid(pid) }
-    fn signal(pid: i32, sig: i32) { signal_pid(pid, sig) }
+/// The group of `pid` among pairs of child and group.
+priv fn group_in(groups: Vec<(i32, i32)>, pid: i32) -> i32 {
+    for g in groups { if g.0 == pid { return g.1 } }
+    pid
+}
+
+/// The two system calls of `close_all`, for children with their groups.
+priv layer PosixExits(groups: Vec<(i32, i32)>): ChildExits needs { std.sys.ProcSys } {
+    fn reap(pid: i32) -> Option<ProcExit> { reap_pid(pid, group_in(groups, pid)) }
+    fn signal(pid: i32, sig: i32) { signal_pid(pid, group_in(groups, pid), sig) }
 }
 
 priv fn close_inputs(mut c: Child) needs { std.os.Libc } {
@@ -442,6 +581,7 @@ priv fn poll_child(mut c: Child) -> ProcStatus needs { std.os.Libc, std.sys.Proc
     drain_stderr(mut c)
     if exited(c) {
         close_inputs(mut c)
+        close_line(mut c)
     } else if c.phase is .Draining || c.phase is .Terminating {
         let now = std.sys.Clock.now()
         if now >= c.deadline {
@@ -466,7 +606,8 @@ priv fn end_child(mut c: Child, mut ending: Ending) -> bool needs { std.os.Libc,
     close_child(mut c)
     if exited(c) { return true }
     c.phase = .Killing
-    let got = provide { PosixExits } { abort_pid(mut ending, c.pid) }
+    let groups: Vec<(i32, i32)> = [(c.pid, c.group)]
+    let got = provide { PosixExits(groups) } { abort_pid(mut ending, c.pid) }
     let .Some(exit) = got else { return false }
     c.phase = .Exited { exit }
     true
@@ -477,21 +618,24 @@ priv fn end_child(mut c: Child, mut ending: Ending) -> bool needs { std.os.Libc,
 /// file on SIGTERM would otherwise die of SIGPIPE before the file is complete.
 priv fn finish_table(mut t: Table) -> u64 needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
     let left: Vec<i32> = []
+    let groups: Vec<(i32, i32)> = []
     for c in mut t.children {
         // The number of a reaped child may already belong to another process.
         if exited(c) { continue }
         drain_stderr(mut c)
         close_ports(mut c)
         left.push(c.pid)
+        groups.push((c.pid, c.group))
     }
     let ended: Vec<(i32, ProcExit)> = []
-    provide { PosixExits } { finish_all(mut t.ending, mut left, mut ended) }
+    provide { PosixExits(groups) } { finish_all(mut t.ending, mut left, mut ended) }
     for c in mut t.children {
         if exited(c) { continue }
         c.phase = .Killing
         for e in ended { if e.0 == c.pid { c.phase = .Exited { exit: e.1 } } }
         drain_stderr(mut c)
         shut(mut c.errors)
+        close_line(mut c)
     }
     left.len()
 }
@@ -500,8 +644,22 @@ priv fn end_all(state: std.sync.Mutex<Table>) needs { std.os.Libc, std.sys.ProcS
     if !posix() { return }
     state.with { mut t =>
         let _ = finish_table(mut t)
-        for c in mut t.children { close_child(mut c) }
+        for c in mut t.children {
+            close_child(mut c)
+            // The guard of a child that could not be ended goes on: it closes its line only with us.
+            if exited(c) && c.guard > 1 && ours(c.guard) {
+                shut(mut c.line)
+                let _ = std.sys.ProcSys.kill(c.guard, std.sys.SIGKILL)
+                t.guards.push(c.guard)
+            }
+        }
         t.children = []
+        // A killed shell ends within a few milliseconds.
+        for _ in 0..GUARD_LOOKS {
+            sweep(mut t)
+            if t.guards.is_empty() { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
     }
 }
 
@@ -638,8 +796,7 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
         state.with_try { mut t =>
             let i = index_of(t, id)?
             if !exited(t.children[i]) { fail ProcError.StillRunning { id } }
-            close_child(mut t.children[i])
-            let _ = t.children.try_remove(i)
+            forget(mut t, i)
         }
     }
 
@@ -648,7 +805,7 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
         state.with_try { mut t =>
             let i = index_of(t, id)?
             if !end_child(mut t.children[i], mut t.ending) { fail ProcError.StillRunning { id } }
-            let _ = t.children.try_remove(i)
+            forget(mut t, i)
         }
     }
 }

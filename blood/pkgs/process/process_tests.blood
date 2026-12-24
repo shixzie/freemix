@@ -260,3 +260,8 @@ test "repeated children leak no descriptors" {
         assert again < LIFT_MIN + 20
     } }
 }
+
+test "a shown spec keeps its arguments and environment values to itself" {
+    let spec = ProcSpec { program: "tool", args: ["rtmp://host/live/KEY"], env: .Some(["PATH=/bin", "FM_TOKEN=KEY=1", "KEY"]) }
+    assert "${spec}" == "ProcSpec { program: tool, args: 1 hidden, env: PATH FM_TOKEN  }"
+}

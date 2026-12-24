@@ -32,14 +32,27 @@ pub enum ExtraPipe { Off, ToChild, FromChild }
 @derive(Copy, Eq, Show)
 pub enum ProcPort { Stdin, Stdout, Extra }
 
+/// What becomes of a child whose owner dies without ending it: killed, crashed or out of memory.
+@derive(Copy, Eq, Show)
+pub enum OrphanRule {
+    /// SIGTERM at once, and SIGKILL for the whole group once the child is gone or `terminate_ms` have
+    /// passed. The child's pipes to its owner are broken by then, so one that logs while it finishes
+    /// must ignore SIGPIPE, as FFmpeg does.
+    End { terminate_ms: u64 }
+    /// It goes on alone. Only for a program that is meant to outlive its owner.
+    Keep
+}
+
+pub const PROC_ORPHAN_MS: u64 = 2000
+
 /// `program` is a path or a `PATH` name and `args` follow it verbatim; no shell is involved.
 /// An unrequested stdin or stdout is `/dev/null`, and no other descriptor of this process is passed
 /// on. Every user of the machine can read `args`, so secrets belong in `env` or on a pipe.
 ///
-/// The child leads a process group. Whatever ends the child also kills what is left of that group,
+/// The child has a process group of its own. Whatever ends the child also kills what is left of that group,
 /// at once and by SIGKILL, so a program with work to finish must be the child itself and not a
 /// shell's. A grandchild that moves to another group or session (`setsid`) is out of reach.
-@derive(Eq, Show)
+@derive(Eq)
 pub struct ProcSpec {
     pub program: str
     pub args: Vec<str> = []
@@ -51,6 +64,19 @@ pub struct ProcSpec {
     pub extra: ExtraPipe = .Off
     /// How much of the end of stderr is kept, 1..=PROC_MAX_STDERR.
     pub stderr_limit: u64 = 65_536
+    pub orphan: OrphanRule = OrphanRule.End { terminate_ms: PROC_ORPHAN_MS }
+}
+
+/// Arguments and environment values may be secrets, so only their number and the names are shown.
+impl std.Show for ProcSpec {
+    fn show(x: Self, mut s: str) {
+        s.push("ProcSpec { program: ${x.program}, args: ${x.args.len()} hidden, env:")
+        match x.env {
+            .None => s.push(" inherited"),
+            .Some(env) => for e in env { s.push(" ${e[0..std.text.find(e, "=") ?? 0]}") }
+        }
+        s.push(" }")
+    }
 }
 
 /// One nonblocking transfer. `Closed` is end of file on a read and a departed reader on a write.
