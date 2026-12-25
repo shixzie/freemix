@@ -171,3 +171,11 @@ test "deep: a 10-bit key and fill are drawn in the room, with the bytes of one t
         }
     }
 }
+
+test "picture room: who comes back for work after it closed does not open it again" {
+    provide { PictureRoom.Live } {
+        PictureRoom.close()
+        assert PictureRoom.next().is_none()
+        assert !PictureRoom.open()
+    }
+}

@@ -102,12 +102,15 @@ pub layer PictureRoom.Live: PictureRoom {
     }
     fn next() -> Option<PictureJob> {
         staffed.store(true, std.sync.Ordering.Release)
+        // `close` may have come between the last picture and this line.
+        if std.sync.Channel.is_closed(jobs) { staffed.store(false, std.sync.Ordering.Release) }
         (try jobs.recv()).ok()
     }
     fn finish(move job: PictureJob) { let _ = answers.try_send(move job) }
     fn close() {
-        staffed.store(false, std.sync.Ordering.Release)
+        // In this order, or `next` could open a room that is being closed.
         std.sync.Channel.close(jobs)
+        staffed.store(false, std.sync.Ordering.Release)
         std.sync.Channel.close(answers)
     }
 }
