@@ -6,8 +6,7 @@ vMix 29 Pro/Max feature surface, frozen at protocol **2.200** and project/preset
 (Anomaly, pre-alpha). The Rust implementation this tree was ported from has been removed from the
 repository; its last commit is `40aeab3a`.
 
-For architecture, crate mapping, end-to-end flows, verification evidence, and honest
-coverage/security boundaries, see [`../docs/blood-architecture.md`](../docs/blood-architecture.md).
+For the architecture, the end-to-end flows and what is and is not covered, see [`../docs/blood-architecture.md`](../docs/blood-architecture.md).
 
 What only people and real devices can prove is in [CERTIFICATION.md](CERTIFICATION.md); an outside security review starts from [SECURITY_REVIEW.md](SECURITY_REVIEW.md).
 
@@ -31,12 +30,18 @@ Run all commands below from this `blood/` directory.
 blood/
   workspace.blood     Workspace { members: ["pkgs/*", "apps/*"] } + http grants
   package.lock        locked external Blood deps (20 verified dependencies)
-  pkgs/               ~58 library packages (freemix.*)
+  pkgs/               93 library packages (freemix.*)
     _deps/            anchor package: keeps package.lock and http grants valid
-  apps/               executable composition roots (6 app packages)
+  apps/               32 programs; tools/package/programs.tsv lists the 14 of a release, 18 are probes for tests
   tools/iso_test.sh   isolated test runner for one or more members
+  tools/e2e/          scripts that run the real programs; MANIFEST.tsv says what each needs
+  tools/package/      release builds, Linux packages, the macOS app, INSTALL.md
+  tools/ci/           CI tools
+  native/macos/       the two Swift capture helpers
+  locale/             translation files
+  features.toml, roadmap.toml, coverage.md   the feature list, its ledger and the table made from them
   AGENTS.md           Blood language and agent playbook (syntax, deps, patterns)
-  INTEGRATION_NOTES.md  orchestrator ledger of package APIs and verification results
+  INTEGRATION_NOTES.md  dated notes from the port; history, not the present state
 ```
 
 **Do not delete `pkgs/_deps`.** It is a non-library anchor package that keeps
@@ -54,20 +59,20 @@ recommended way to work in parallel without parsing unfinished sibling packages.
 
 ```sh
 # Single package
-blood/tools/iso_test.sh switcher switcher
+tools/iso_test.sh switcher switcher
 
-# Multi-package (Wave 2): pass the transitive closure of internal folders
-blood/tools/iso_test.sh control-stack control engine persistence auth model switcher \
-  command protocol ingress script automation titles playback
+# Several packages: pass every internal package they depend on, directly or not
+tools/iso_test.sh control-stack control animation auth automation client clock color \
+  command engine ingress model persistence playback protocol script switcher titles virtualset wasm
 
 # An app plus its closure (external deps like http come from _deps automatically)
-blood/tools/iso_test.sh studio-app freemix-studio api ingress ui protocol color titles
+tools/iso_test.sh plugin-host freemix-plugin-host install plugin_api plugins
 
 # VM-only deterministic fiber tests: pass extra args after `--`
-blood/tools/iso_test.sh scheduler scheduler clock -- --engine vm
+tools/iso_test.sh scheduler scheduler clock -- --engine vm
 
 # Disable verdict caching when re-verifying verify.Model verdicts
-BLOOD_NO_VERDICT_CACHE=1 blood/tools/iso_test.sh server server protocol ingress
+BLOOD_NO_VERDICT_CACHE=1 tools/iso_test.sh server server clock color ingress model protocol
 ```
 
 Notes:
@@ -83,82 +88,75 @@ Always pass explicit package paths and a `--db` unique to you:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-cd blood
 
-blood check --db /tmp/blood-db-local pkgs/engine pkgs/control pkgs/persistence
-blood test  --db /tmp/blood-db-local pkgs/engine
-blood test  --engine vm --db /tmp/blood-db-local pkgs/scheduler
+blood check --db "$TMPDIR/db-me" pkgs/engine pkgs/control pkgs/persistence
+blood test  --db "$TMPDIR/db-me" pkgs/engine
+blood test  --engine vm --db "$TMPDIR/db-me" pkgs/scheduler
 ```
 
 - **Do not run bare `blood check` or `blood test`** with no package target: the workspace
   loads all members and fails if any sibling package is WIP or empty. Avoid
   `--all-reaching` on a bare target.
 - Run **both** `blood check` and `blood test`. Tests only execute tested code; full `check`
-  also catches type/effect faults in public helpers that no test calls (it found three such
-  faults in this rewrite).
+  also catches type/effect faults in public helpers that no test calls.
 - Never run `blood pkg add`, `lock`, `fetch`, `remove`, or `update` in this shared
   workspace. External deps are already locked in `package.lock`; add only `Dep { ... }`
   lines to your own `package.blood` (see `AGENTS.md`).
 
 ## Build and run native executables
 
-Build from `blood/` with each app's exact `entry`:
+Build from `blood/` with each app's exact `entry`; `tools/package/programs.tsv` lists the entries of all release
+programs. The daemon build needs about 10 GiB of memory. Linking `freemix-studio` with its windows needs a Mac.
 
 ```sh
-blood build --db /tmp/blood-build-db freemix_cli_main.main -o /tmp/freemix-cli-blood
-blood build --db /tmp/blood-build-db freemixd_main.main -o /tmp/freemixd-blood
-blood build --db /tmp/blood-build-db freemix_studio_main.main -o /tmp/freemix-studio-blood
-blood build --db /tmp/blood-build-db freemix_capture_node.main -o /tmp/freemix-capture-node-blood
-blood build --db /tmp/blood-build-db freemix_dsp_host_main.main -o /tmp/freemix-dsp-host-blood
-blood build --db /tmp/blood-build-db freemix_plugin_host_main.main -o /tmp/freemix-plugin-host-blood
+mkdir -p dist      # gitignored
+blood build --db "$TMPDIR/db-build" freemix_cli_main.main -o dist/freemix-cli
+blood build --db "$TMPDIR/db-build" freemixd_main.main -o dist/freemixd
+blood build --db "$TMPDIR/db-build" freemix_studio_main.main -o dist/freemix-studio
+blood build --db "$TMPDIR/db-build" freemix_capture_node.main -o dist/freemix-capture-node
+blood build --db "$TMPDIR/db-build" freemix_dsp_host_main.main -o dist/freemix-dsp-host
+blood build --db "$TMPDIR/db-build" freemix_plugin_host_main.main -o dist/freemix-plugin-host
 ```
 
-Verified smoke commands:
+Commands to try the programs:
 
 ```sh
 # freemix-cli — local show lifecycle, persisted across separate processes
-/tmp/freemix-cli-blood demo demo.freemix program.ppm
-/tmp/freemix-cli-blood new studio.freemix --name "Studio Show"
-/tmp/freemix-cli-blood preview studio.freemix 2
-/tmp/freemix-cli-blood cut studio.freemix
-/tmp/freemix-cli-blood fade studio.freemix 30
-/tmp/freemix-cli-blood status studio.freemix --json
-/tmp/freemix-cli-blood render studio.freemix program.ppm --width 640 --height 360
-# Outputs P6 PPM (verified 691,215-byte 640x360 75% bars) or PNG.
+dist/freemix-cli demo demo.freemix program.ppm
+dist/freemix-cli new studio.freemix --name "Studio Show"
+dist/freemix-cli preview studio.freemix 2
+dist/freemix-cli cut studio.freemix
+dist/freemix-cli fade studio.freemix 30
+dist/freemix-cli status studio.freemix --json
+dist/freemix-cli render studio.freemix program.ppm --width 640 --height 360
+# Writes P6 PPM (691,215 bytes at 640x360) or PNG.
 
-# freemix-studio — operator console over freemix.ui + HTTP ControlApi
-/tmp/freemix-studio-blood --demo
-# -> demo verified: 12 HTTP calls, 4 accepted commands, 1 rejected command,
-#    1 gate refusal, final rev 7
-FREEMIX_OPERATOR_TOKEN=... /tmp/freemix-studio-blood --url http://127.0.0.1:9000 --once status
-/tmp/freemix-studio-blood --help
+# freemix-studio — AppKit windows on a Mac (--window, --outputs, --projects ...), and a text console over HTTP
+dist/freemix-studio --demo
+FREEMIX_OPERATOR_TOKEN=... dist/freemix-studio --url http://127.0.0.1:19090 --once status   # needs a running daemon, see below
+dist/freemix-studio --help
 
 # freemix-capture-node — capture node, broker wire, camera/audio routing
-/tmp/freemix-capture-node-blood --help
-/tmp/freemix-capture-node-blood version
-/tmp/freemix-capture-node-blood serve --session-id demo --endpoint local.sock --sim
-# -> 30/30 frames delivered, health=healthy
+dist/freemix-capture-node --help
+dist/freemix-capture-node version
+dist/freemix-capture-node serve --session-id demo --endpoint local.sock --sim
 
 # freemix-dsp-host — FMDH binary audio DSP host
-/tmp/freemix-dsp-host-blood --self-test
-# JSON peak matches reference rack: 0.27051791548728943
-/tmp/freemix-dsp-host-blood --demo
-/tmp/freemix-dsp-host-blood --help
+dist/freemix-dsp-host --self-test
+# runs a fixed session and prints a JSON summary; --demo is the same
+dist/freemix-dsp-host --demo
+dist/freemix-dsp-host --help
 
 # freemix-plugin-host — FMPI framed plugin child host over stdio
-/tmp/freemix-plugin-host-blood --demo
-/tmp/freemix-plugin-host-blood --help
-/tmp/freemix-plugin-host-blood --version
+dist/freemix-plugin-host --demo
+dist/freemix-plugin-host --help
+dist/freemix-plugin-host --version
 # exit codes: 0 ok, 2 usage, 3 protocol/truncated or lifecycle conflict, 4 stdio
 
-# Prebuilt local macOS arm64 binaries (gitignored) are also staged in ./dist/:
-./dist/freemix-cli demo dist-show.freemix dist-program.ppm
-./dist/freemix-studio --demo
-
-# freemixd — headless daemon (HTTP ControlApi + vMix compatibility, bundle persistence)
-# Run with bounded lifetime so it checkpoints and exits 0 after 10s:
+# freemixd — the daemon that runs the show. Here with simulated media, for 10 seconds;
+# leave out the last option to keep it running:
 export FREEMIX_OPERATOR_TOKEN=$(openssl rand -hex 32) FREEMIX_VIEWER_TOKEN=$(openssl rand -hex 32)
-./dist/freemixd serve /tmp/blood-show.freemix --sim --port 19090 --diagnostic-stop-after 10s
+dist/freemixd serve studio.freemix --sim --port 19090 --diagnostic-stop-after 10s
 # Without these variables the daemon makes its own tokens and prints the path of the file that holds them
 # (access-tokens.json in the web state directory, readable by its owner only). `--token-file FILE` reads such a
 # file. The old example tokens `dev-token` and `dev-viewer-token` are refused.
@@ -169,7 +167,7 @@ export FREEMIX_OPERATOR_TOKEN=$(openssl rand -hex 32) FREEMIX_VIEWER_TOKEN=$(ope
 # secrets, host names and key-like words masked. Read a bundle before you send it.
 # While it is running, from another shell with the same variables:
 #   curl -H "Authorization: Bearer $FREEMIX_OPERATOR_TOKEN" http://127.0.0.1:19090/api/status
-#   ./dist/freemix-studio --url http://127.0.0.1:19090
+#   dist/freemix-studio --url http://127.0.0.1:19090
 #     (interactive operator console: `status`, `preview 4`, `cut`, `fade 200`, `quit`)
 # Restart on the same bundle to verify persisted program/revision recovery.
 ```
@@ -212,7 +210,7 @@ MCP client entry (the token comes from the client's environment, never from a to
 
 - **Read-only by default.** Writes need `--project ID` (the ID from `show.get`) and one `--grant` per
   area: `switch`, `edit`, `media`, `audio`, `plugins`, `clocks`, `automation`, `record`, `stream`,
-  `replay`, `history`, `station`, `pairing`; `graphics-read` adds private graphics reads, and `script:ID`
+  `replay`, `history`, `station`, `pairing`, `calls`; `graphics-read` adds private graphics reads, and `script:ID`
   runs and stops that one script. `--keymap /FILE` names the console key file it may read. There are no wildcards and no role
   overrides, and nothing an agent sends can change the endpoint, project, token or grants. A grant does not
   widen the token: project edits also need a token with the `graphics` role, and a refusal names the role.
@@ -253,11 +251,12 @@ MCP client entry (the token comes from the client's environment, never from a to
   over path, words of the name, description and fields). `namespace: "titles"` lists one area.
 - `agent-evaluation.md` has ten read-only questions with exact answers for checking an agent.
 
-Besides the in-memory tests, four scripts run the real `freemix-cli` against a real `freemixd --sim` over TCP:
+Besides the in-memory tests, five scripts run the real `freemix-cli` against a real `freemixd --sim` over TCP:
 `tools/e2e/agent_smoke.sh` (search, calls, a guarded write and its retry), `mcp_smoke.sh`, `mcp_conformance.sh`
 (an independent Python client for the protocol, every method's schema and example, programs that must not run,
-cancellation and secrets) and `agent_evaluation.sh` (the ten questions). No third-party MCP client has been
-tried, and replay, ISO lanes and data feeds are not covered, because `--sim` does not have them.
+cancellation and secrets), `mcp_sdk_clients.sh` (the official TypeScript and Python SDKs and the Inspector) and
+`agent_evaluation.sh` (the ten questions). Replay, ISO lanes and data feeds are not covered, because `--sim` does
+not have them.
 
 ## Build the Wasm web UI
 
@@ -266,7 +265,7 @@ blood build freemix.webui --target wasm32-unknown-unknown --emit cdylib -o freem
 ```
 
 - Requires `wasm-ld` (`/usr/bin/wasm-ld` on Linux, or `BLOOD_WASM_LD=<path-to-wasm-ld>`).
-- Only `wasm32-unknown-unknown` is supported. The verified artifact is ~1.5 MB with **zero
+- Only `wasm32-unknown-unknown` is supported. The module has **no
   host imports** and exports `memory`, `blood_alloc`, `blood_free`, `fm_web_version`,
   `fm_web_initial_state`, `fm_web_reduce_json`, `fm_web_encode_command`,
   `fm_web_tally_light`, `fm_web_fade_phase`, `fm_web_duration_frames`, `fm_web_mix_gain`.
@@ -274,7 +273,7 @@ blood build freemix.webui --target wasm32-unknown-unknown --emit cdylib -o freem
   (`-1` invalid UTF-8, `-2` JSON decode, `-3` buffer too small, `-4` invalid command).
   `[u8]` arguments pass `(ptr, size)`. Rebuild typed-array views after memory growth.
 
-Minimal Node host loop (see `docs/blood-architecture.md` §6 for the full sketch):
+Minimal Node host loop:
 
 ```js
 const bytes = require("fs").readFileSync("freemix_webui.wasm");
@@ -292,4 +291,4 @@ const stateJson = new TextDecoder().decode(
 // Release allocations with blood_free (match the exported signature) when finished.
 ```
 
-No other toolchain is involved anywhere in this directory.
+Besides Blood, this directory holds shell and Python scripts under `tools/` and the two Swift helpers under `native/macos/`.

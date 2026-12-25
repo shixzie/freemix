@@ -1,5 +1,10 @@
 # FreeMix Blood Rewrite — Integration Ledger (orchestrator working notes)
 
+> Note of 25 December 2026: these are dated notes from the port, kept as they were written. They do not describe the present tree:
+> "in flight", "not yet ported", test counts, command counts and "no production layer" were true on the day of their section only.
+> The Rust sources they name are gone from the tree (last commit `40aeab3a`). For the present state read
+> `../docs/blood-architecture.md` and `roadmap.toml`.
+
 ## Environment
 
 - Worktree: a checkout of branch `blood-rewrite` (based on `origin/master` `251ef365`, the last commit before the rewrite).
@@ -12,7 +17,7 @@
 
 ## Daytona farm
 
-- Sandbox ID: `sbx_N8t6yPcHqSARBAWmqsuKt3-us-east-ric-1` (name `freemix-blood-farm`, Linux x86-64 Debian 13, 32 vCPUs visible, 8 GiB RAM, idle timeout 3600s, lifetime 14400s).
+- One sandbox: Linux x86-64 Debian 13, 32 vCPUs visible, 8 GiB RAM, idle timeout 3600s, lifetime 14400s.
 - Installed: `clang` 19.1.7 at `/usr/bin/clang`, `wasm-ld` at `/usr/bin/wasm-ld`, Blood 0.0.19 Linux at `/root/.blood/default/blood` symlinked to `/root/.blood/bin/blood` (store vintage `#c0ae8ad1` matches Mac).
 - Sync pattern (works and verified):
   1. `COPYFILE_DISABLE=1 tar -czf seed.tar.gz <selected pkgs dirs and workspace.blood>` (exclude `.blood` and `package.lock` — or include `_deps` + `package.lock` for full syncs).
@@ -378,7 +383,7 @@ Files: `types.blood`, `mixer.blood`, `gain_smoother.blood`, `ring_delay.blood`, 
   - `demo <show.freemix> [out.ppm|png]` (refuses existing bundle per source; save->reload->preview 2->cut->preview 3->fade 4->reload->render Program)
   - `help`/`--help`/`-h`. Exit codes 0 / 1 domain / 2 usage.
 - Cross-invocation persistence: `project.json` schema 118 (`main_mix` synced with committed Program/Preview) + `journal/journal.log` (`append_accepted` for accepted mutations, `append_refusal` for refusals); load via `recover_bundle` -> `ShowState.from_project` -> `restore_authority` -> `prepare` -> `commit`. (NOTE: engine revision comes from journal `last_revision` via restore.)
-- Binary at `/tmp/freemix-cli-blood`; demo artifacts at `/private/var/folders/zp/83tmvztn43xcts8tgmg17ybw0000gn/T/cli-smoke/` (`demo.freemix/project.json` 19,184 B, `journal/journal.log`, `program.ppm` 691,215 B = `P6\n640 360\n255\n` + 640*360*3 RGB bytes).
+- Binary at `/tmp/freemix-cli-blood`; demo artifacts of that run (`demo.freemix/project.json` 19,184 B, `journal/journal.log`, `program.ppm` 691,215 B = `P6\n640 360\n255\n` + 640*360*3 RGB bytes).
 
 ### `freemix.control` (COMPLETE — 24 own tests, 534 closure tests green)
 - Layers (in `pkgs/control/authority_layer.blood`) implementing `freemix.ingress.Authority` and declaring `needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }`:

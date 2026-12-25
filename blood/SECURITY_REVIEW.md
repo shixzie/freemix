@@ -2,7 +2,8 @@
 
 24 December 2026. For a reviewer who has not seen the code. All paths are relative to `blood/`.
 It describes the shared tree of 24 December, 18:50Z: commit `40ba30ca` and the uncommitted work of that day.
-It builds on the brief of slot `g3-stats`.
+That work was landed the same day in `20dc4c21` and `4ed56e06`. On 25 December the paths and names of constants below were
+compared with `45d55f57`; the attacks of section 7 were not repeated on it.
 "Tested" means a script against a running daemon on Linux, unless it says otherwise.
 
 FreeMix mixes live video. One daemon, `freemixd`, runs the show; people use it from browsers, Studio, the command line,
@@ -38,7 +39,7 @@ control surfaces and phones. It runs for hours, and a crash is seen by the audie
 5. **Files.** Media, fonts, slides, templates, playlists, data and Wasm modules are hostile. Most are tried in a child
    process with hard limits first: see section 5.
 
-Roles are Viewer, Graphics, Operator and Admin. A token is the person; the daemon does not know who holds it. An agent key
+Roles are Viewer, Graphics, Audio, Replay, Operator and Admin. A token is the person; the daemon does not know who holds it. An agent key
 has the role of the token it was made from. The *grants* of `freemix-cli mcp` are checked in that program and not in the
 daemon: they hold back a mistaken agent and not a hostile one that has the key.
 
@@ -68,7 +69,7 @@ faults in FFmpeg, LibreOffice, Chromium, OpenSSL or the kernel.
 | SRT listeners | as configured | passphrase if the input has one | connect to an input without a passphrase |
 | OMT outputs and inputs | the network | **none, the protocol has no sign-in** | watch a shared output |
 | Guests (WebRTC, UDP) | the network | invitation or 6-digit PIN, then ICE and DTLS with a fingerprint | try 5 PINs |
-| Phones, `--sip-listen` | the network or a registrar | the registrar, or `--sip-allow` | ring; an uninvited caller waits in the lobby |
+| Phones, `--sip-listen`, and with `--sip-tls` also over TLS | the network or a registrar | the registrar, or `--sip-allow` | ring; an uninvited caller waits in the lobby |
 | Capture nodes (relay) | the network | pairing code, then a key per node | hold one of 40 silent connections for 1 s |
 | OSC, UDP | loopback | Operator token in each packet | nothing |
 | Data push `/v1/data`, Zoom hook | as the web door | a signature (HMAC-SHA-256) over time and body, with a secret per source; no replay | nothing |
@@ -257,7 +258,8 @@ State on 24 December, 18:50Z. "Commit" is what the message of `195882b6` names a
 1. Take a fixed commit. `sh tools/e2e/package_linux.sh` builds a release (Linux x86-64, 16 GiB of memory);
    `tools/package/INSTALL.md` installs it. For scripts, put the programs into one folder, `FM_BIN`; `FM_WORK` is an empty one.
 2. Repeat the attacks: `hostile_access.sh`, `hostile_tokens.sh`, `hostile_sources.sh`, `hostile_ports.sh` (`HOSTILE_SECONDS=600` for longer),
-   `hostile_text.sh`, `vet_daemon.sh`, `relay_crowd.sh`, all in `tools/e2e/`. Tests in the code: `blood test 'hostile:'`.
+   `hostile_text.sh`, `vet_daemon.sh`, `relay_crowd.sh`, all in `tools/e2e/`. Tests in the code, for each package:
+   `blood test --db "$TMPDIR/db-review" pkgs/network -k 'hostile:'`.
 3. Read in this order:
    1. `apps/freemixd/guest_gate.blood`, `pkgs/web_access`, `pkgs/gateway/gateway.blood`: everything a stranger reaches;
    2. `pkgs/network/dtls_*.blood`, `srtp*.blood`, `ice_lite.blood`: our own cryptographic protocols on an open UDP port;

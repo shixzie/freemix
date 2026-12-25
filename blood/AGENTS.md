@@ -5,7 +5,7 @@ Read this whole file before writing a single `.blood` line. Everything in the sn
 ## Non-negotiable rules
 
 1. **Pure Blood only.** There is no Rust in this repository any more. Comments that say "ported from `crates/...`" name files of the retired Rust tree (last present in commit `40aeab3a`); read them there with `git show` if you need the original state machine or algorithm, and do not bring Rust back.
-2. **Stay inside your assigned package directories.** Only create/edit files inside the `blood/pkgs/<yours>/` folders listed in your prompt. Never touch `blood/workspace.blood`, `blood/package.lock`, `blood/.blood/`, `pkgs/_deps`, or another agent's package (including `freemix.types` and `freemix.caps`, which are frozen and green).
+2. **Stay inside your assigned package directories.** Only create/edit files inside the `blood/pkgs/<yours>/` folders listed in your prompt. Never touch `blood/workspace.blood`, `blood/package.lock`, `blood/.blood/`, `pkgs/_deps`, or another agent's package (including `freemix.types` and `freemix.caps`, which `iso_test.sh` copies into every run).
 3. **Never run `blood pkg add`, `lock`, `fetch`, `remove`, or `update`.** All external `.Blood` packages you may use are already fetched in `blood/.blood/pkgs` and recorded in `blood/package.lock`. Just add `Dep { ... }` lines to your own `package.blood` per the cheat sheet below.
 4. **Namespace hygiene.** Every file (including `*_tests.blood`) starts with `namespace <your.package.name>` matching `Package { name }` exactly (dot names like `freemix.switcher`). One namespace per package — never share a namespace with another package. Internal subfolders inherit the parent namespace (do not add child `package.blood` unless you own that subpackage boundary). Prefix public type names by subdomain when a package covers several protocols (e.g. `OmtHeader`, `WebrtcSdp`) so names never collide within your namespace.
 5. **Visibility.** Write `pub` on exported types, functions, fields, services, layers, bundles; `priv` on internal helpers. Public names must be unique across the package. Note: `priv fn` free helpers are callable from sibling files in the same package+namespace; `priv fn T.method` is file-only. Avoid `priv` on struct fields you construct in sibling files of the same package (struct literal construction with private fields is restricted to the type's home namespace — sibling same-namespace files ARE fine, other packages are not).
@@ -15,11 +15,12 @@ Read this whole file before writing a single `.blood` line. Everything in the sn
 Shared-workspace `blood check` and `blood test` load workspace members, so another agent's half-written file or empty package directory (`'pkgs/x/' matched no files`, parse errors in another package) can refuse your run. NEVER edit other agents' files to fix that. Use:
 
 ```sh
-blood/tools/iso_test.sh <unique-slug> <pkg-folder-name> [more-pkg-folder-names...]
+# from blood/
+tools/iso_test.sh <unique-slug> <pkg-folder-name> [more-pkg-folder-names...]
 # append `-- --engine vm` after `--` to pass extra flags to `blood test`
 ```
 
-It copies `_deps`, `types`, `caps`, and your requested `pkgs/<name>` folders into an isolated private workspace `${TMPDIR}/blood-iso-<slug>`, generates a private `package.lock` and store DB there, and runs `blood test` on your packages. If you depend on another `freemix.*` package (only when explicitly assigned, e.g. Wave 2), pass that package's folder name as an extra argument too.
+It copies `_deps`, `types`, `caps`, and your requested `pkgs/<name>` folders into an isolated private workspace `${TMPDIR}/blood-iso-<slug>`, generates a private `package.lock` and store DB there, and runs `blood test` on your packages. Pass the folder names of all other `freemix.*` packages yours depends on, directly or not, as extra arguments too.
 
 ## Syntax reminders that bit first drafts
 
@@ -29,13 +30,12 @@ It copies `_deps`, `types`, `caps`, and your requested `pkgs/<name>` folders int
 - `string` concatenation: `"${a}${b}"` interpolation or `std.bytes.Bytes` — `+` is numeric only.
 - Keep statements one per line; never use `/* */` comments; no `;` needed.
 
-## How to run Blood directly in the shared workspace (for single-agent runs or Wave 2 integration)
+## How to run Blood directly in the shared workspace (for single-agent runs or integration)
 
 Always run from `blood/` (this directory) and ALWAYS pass a `--db` unique to YOU so parallel agents never share an incremental store:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-cd blood
 
 # Check just your package(s):
 blood check --db /tmp/blood-db-<your-slug> pkgs/<pkg1> pkgs/<pkg2>
@@ -58,8 +58,7 @@ blood show --docs verify.Spec.try_explore
 blood guide language               # offline reference cards: language, ownership, effects, concurrency, testing, ffi, perf, traps, style, naming, bytes
 ```
 
-Full Blood source checkout (READ ONLY reference, never edit, never run builds in):
-`/private/var/folders/zp/83tmvztn43xcts8tgmg17ybw0000gn/T/blood-ref`
+If you have a checkout of Blood's own source, use it as a READ ONLY reference (never edit it, never run builds in it). It is not part of this repository. Paths inside it:
 - Skill references: `skills/blood/references/{language,errors,traps}.md`
 - Working examples you can copy patterns from: `pkg/verify/*_tests.blood`, `std/json_derive_tests.blood`, `std/cli/cli_tests.blood`, `std/tasks_*_tests.blood`, `std/draw_tests.blood`, `pkg/http/derive_api_tests.blood`.
 
@@ -78,7 +77,7 @@ Package {
     ]
 }
 ```
-- Workspace internal deps: `Dep { name: "freemix.types" }`, `Dep { name: "freemix.caps" }` (no `source`, no `caps`). Do NOT add deps on other `freemix.*` packages being built in Wave 1 — they are unfinished right now.
+- Workspace internal deps: `Dep { name: "freemix.types" }`, `Dep { name: "freemix.caps" }` (no `source`, no `caps`). Some other `freemix.*` packages need `caps` on the edge, for example `freemix.api`; copy the line from a package that already depends on it.
 - Leave `caps` OFF your own `Package` header (so your `needs` are unrestricted) — only `Dep` edges need the exact `caps`/`allow_ffi` shown below.
 - Plain external deps (no `caps` field!):
   `color`, `gpu`, `timeline`, `motion`, `math`, `rational`, `graph`, `cache`, `pool`, `ratelimit`, `metrics`, `toml`
@@ -315,7 +314,7 @@ priv layer ItemsLive: Items {
 // In *_tests.blood (needs http in deps and matching Dep caps):
 // provide { ItemsLive, Items.App } { provide { http.Call.Loopback } { assert Items.Client { base: "http://local" }.get(42)?.id == 42 } }
 ```
-- For POST bodies see `pkg/http/derive_api_tests.blood` in the Blood reference checkout. `@http.get(path: "/...")` path params bind from `{id}`.
+- For POST bodies see `pkg/http/derive_api_tests.blood` in Blood's own source. `@http.get(path: "/...")` path params bind from `{id}`.
 
 ## Engineering bar
 

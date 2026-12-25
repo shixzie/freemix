@@ -4,9 +4,8 @@
 keeps lamp state from the XML and sends functions. It was written from vMix's
 public pages only, without sight of any program it may be used to test.
 
-**`fake_vmix.py` is the author's own fake.** It comes from the same reading of
-the same pages, so passing against it proves only that the client works as
-intended. The client has never been run against real vMix.
+The client has never been run against real vMix. `vmix_clients.sh` runs it
+against the real `freemixd`.
 
 ## Running it
 
@@ -16,8 +15,6 @@ Python 3, standard library only.
 python3 vmix_http_poller.py --url http://HOST:8088 --seconds 10
 python3 vmix_http_poller.py --url http://HOST:8088 send Fade --input 2 --duration 1000
 python3 vmix_http_poller.py --url http://HOST:8088 selftest
-python3 fake_vmix.py check          # the client against every mode of the fake
-python3 fake_vmix.py serve --port 8088 --mode normal
 ```
 
 | Option | Meaning |

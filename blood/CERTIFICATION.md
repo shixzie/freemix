@@ -1,6 +1,8 @@
 # FreeMix: certification by people, devices and other systems
 
-This document lists the evidence for `blood/roadmap.toml` that a sandbox cannot give. It is written so that a person can do each test from this text alone. It describes commit `40ba30ca` plus the uncommitted working tree of 2026-12-24, 18:00Z.
+This document lists the evidence for `blood/roadmap.toml` that a sandbox cannot give. It is written so that a person can do each test from this text alone. It was written for commit `40ba30ca` plus the uncommitted working tree of 2026-12-24, 18:00Z.
+
+**Note of 25 December 2026.** The statuses, the known limits and the "engineering work" entries were brought in line with `roadmap.toml` at `45d55f57`. No sitting was held and no script was run for that. Results with a date are of that date, on the tree of that day. Where this text and the `gap` of a row differ, the ledger is newer.
 
 Contents: 0 How to work. Sittings 1 to 12. Index of all 106 rows. Contradictions found. Not found.
 
@@ -75,7 +77,7 @@ freemixd serve show.freemix --native-media --listen 127.0.0.1:8870 --control-lis
   --locale-dir "$PWD/blood/locale"
 ```
 
-Replace `192.0.2.10` by the machine's address. The daemon prints `FREEMIXD_WEB_TLS ... ca_fingerprint=...`. `blood/apps/freemixd/WEB_HTTPS.md` tells how each kind of device trusts that authority. Compare the fingerprint before you trust it. Pair a device in Studio, page Devices (`freemix-studio --outputs --pairing --control 127.0.0.1:8871`).
+Start it in the root of the repository; in `blood/` the last option is `--locale-dir "$PWD/locale"`. Replace `192.0.2.10` by the machine's address. The daemon prints `FREEMIXD_WEB_TLS ... ca_fingerprint=...`. `blood/apps/freemixd/WEB_HTTPS.md` tells how each kind of device trusts that authority. Compare the fingerprint before you trust it. Pair a device in Studio, page Devices (`freemix-studio --outputs --pairing --control 127.0.0.1:8871`).
 
 ### 0.5 What to write down each time
 
@@ -91,9 +93,9 @@ Do not write a person's name, an address or an account into the evidence.
 
 ### 0.6 Known faults that would spoil a judgement
 
-- **Replay at 100 % repeats and skips pictures** in `828aee5d`: 61 of 183 pictures shown twice and 61 never shown, in a dev build. The cause is confirmed in the code. Slot `g1-iso` works on a fix. Do not judge replay motion before it is in.
+- **Replay at 100 % repeated and skipped pictures** in `828aee5d`. The ledger now records 108 exact plays at 50, 100 and 200 % (`replay_speed.sh`, three passes on an optimised daemon). Judge replay motion with an optimised build only.
 - **An RTMPS or HTTPS input given by IP address, through an FFmpeg built with OpenSSL,** is not checked against its certificate. Use names.
-- **The capture node's `--speaker` works on Linux only.**
+- **The capture node's `--speaker`** has run on Linux only. On a Mac it is type-checked and met a simulated device.
 
 ---
 
@@ -161,7 +163,7 @@ This opens the Outputs window. Each page is in the menu **Outputs**. Its own com
 4. *Keyboard.* Turn on full keyboard access. Tab goes through all controls in reading order. The focus is always visible. No control traps it.
 5. *VoiceOver.* Every button and field has a name, a value and, when it is off, the reason, in the language of Studio.
 6. *Hover.* Every control says what it does, its key, and why it is off.
-7. *Spanish.* Choose Español in Help, repeat 2, 5 and 6. Studio has Spanish for 6,490 of 6,979 texts; write down each English text you still see.
+7. *Spanish.* Choose Español in Help, repeat 2, 5 and 6. At the last count 148 of 7,325 texts of Studio had no Spanish; write down each English text you still see.
 8. *Right to left.* Studio's own windows are not in `ar.po`, so its texts stay English. Start with `--lang ar --locale-dir blood/locale` and check only that the page is mirrored or stays usable. **Do not claim an Arabic Studio.**
 9. *Loss.* Stop the daemon with Control-C while the page is open. The page must say that it is not connected, and must not show old values as live. Start the daemon again; the page returns.
 
@@ -501,7 +503,7 @@ Rows: RC-001, RC-002, RC-003, IN-029.
 
 **Already proven.** Real Chromium and Firefox, up to eight guests (`rtc_daemon.sh`), behind symmetric routers with coturn, over TCP and with loss (`rtc_nat.sh`). Separation of channels, guest to guest in 280 to 365 ms (`intercom_daemon.sh`). Real SIP phones baresip and linphonec, and kamailio (`sip_daemon.sh`, passed three times). Safari never.
 
-**Known not to be met.** A return of 1080p at 4 Mbit/s: guests get about six small pictures a second. No adapting bandwidth, no simulcast, no retransmission, no TURN over TLS. This is engineering work; a phone cannot close RC-001.
+**Known not to be met.** There is no simulcast, and a guest's camera reaches the show with at most 12 pictures a second. This is engineering work. The return reaches 1080p30 at 4 Mbit/s for up to eight guests over loopback (`rtc_return.sh`, three passes).
 
 **Steps**
 
@@ -515,7 +517,7 @@ Rows: RC-001, RC-002, RC-003, IN-029.
 8. Take a phone call, put the browser in the background, lock the phone, change from Wi-Fi to mobile data. After each the page must recover or say what to do.
 9. Lobby and chat: private and group messages, `$R guest say all "TEXT"`, remove a guest. The removed one cannot come back with the same link.
 10. Eight phones at once for 30 minutes. Write down heat, battery and stops.
-11. A telephone: `--sip-listen 192.0.2.10:5060 --sip-allow 192.0.2.0/24`, then `$R sip list`, `$R sip answer CALL 5`. Use a desk phone of a known maker. Nothing of the call is encrypted.
+11. A telephone: `--sip-listen 192.0.2.10:5060 --sip-allow 192.0.2.0/24`, then `$R sip list`, `$R sip answer CALL 5`. Use a desk phone of a known maker. The call is encrypted only with `--sip-tls PORT` and a phone that asks for it; `--sip-encrypted` refuses all others.
 
 **Pass.** RC-002: never its own voice, no echo loop, no other guest's private channel. RC-003: the state shown for each device is true. The index proposes a limit for the delay. **Script.** `rtc_daemon.sh`, `rtc_nat.sh`, `sip_daemon.sh` cover the logic; none a phone.
 
@@ -536,7 +538,7 @@ Rows: OR-017, OR-007.
 7. On the Mac, run Apple's `mediastreamvalidator` on the playlist. It is not part of FreeMix.
 8. In Safari, throttle the network in the developer tools. The picture must go down and up again.
 
-**Pass.** OR-017: the delay is in the class of about ten seconds, the reported bandwidth is right, Program is not affected. OR-007: no error of the validator, and the rendition changes without a stop. Low-latency HLS, CMAF and DASH do not exist. LiveLAN is not encrypted; do not use it on a network you do not trust. **Script.** `hls_player.sh`; none for Safari.
+**Pass.** OR-017: the delay is in the class of about ten seconds, the reported bandwidth is right, Program is not affected. OR-007: no error of the validator, and the rendition changes without a stop. Low-latency HLS (`--low-latency-hls ID`) is a single stream and was played by hls.js only; try it in Safari too. There is no DASH. LiveLAN is not encrypted; do not use it on a network you do not trust. **Script.** `hls_player.sh`; none for Safari.
 
 ---
 
@@ -834,7 +836,7 @@ Rows: RC-001, IN-029, GX-010 (IPv6 pictures).
 1. Forward one UDP port. Start with `--guest-voice 5,6 --guest-rtc 192.0.2.10:8445 --guest-rtc-public PUBLIC-IP:8445 --guest-rtc-stun STUN-IP:3478`.
 2. For TURN set `FREEMIX_GUEST_TURN_SECRET` and add `--guest-rtc-turn IP:3478`, then `--guest-rtc-turn tcp:IP:3478`.
 3. Join from carrier A, carrier B, a hotel or office network that blocks UDP, and home Wi-Fi.
-4. **TURN over TLS (port 443) does not exist.** A network that lets only TLS out is expected to fail. Write down whether the page says why.
+4. TURN over TLS: add `--guest-rtc-turn-tls NAME[:PORT]`, port 443 if none is given. It needs `FREEMIX_GUEST_TURN_SECRET` and a certificate that is valid for NAME. Join from a network that lets only TLS out.
 5. IPv6-only phone network: the options take IPv4 addresses. Write down whether the guest gets in by the carrier's translation.
 6. Walk from Wi-Fi to mobile data while speaking.
 7. With `tc netem`: loss 1, 3 and 5 %, delay 100 and 300 ms, 1 Mbit/s.
@@ -868,7 +870,7 @@ Rows: IN-015, IN-017, IN-018, IN-019, OR-009, OR-005 (path).
 
 **Already proven.** `url_impair.sh`: return within 5.1 s, 7.8 s for a stalled SRT listener, sound within 20 ms, with a proxy instead of a kernel. `srt_daemon.sh` with srt-live-transmit, MediaMTX and FFmpeg. `omt_daemon.sh` and `omt_rates.sh` with libomtnet over loopback; at most 6 of 1,913 pictures missed in an optimised build.
 
-**Known not to be met.** SRT rendezvous needs an FFmpeg with a change that no release has (`srt_rendezvous.sh` shows why). UHD over SRT reached 25.2 to 26.7 of 30 pictures a second.
+**Known not to be met.** SRT rendezvous needs an FFmpeg with a change that no release has (`srt_rendezvous.sh` shows why). A link that loses packets is not usable for a capture node: at 80 ms round trip and 1 % loss 0.6 pictures a second arrive.
 
 **Steps**
 
@@ -907,7 +909,7 @@ Rows: RC-014, OR-017, RC-006.
 
 Row: RC-009.
 
-**Already proven.** Real programs: `vmix_daemon.sh`, `vmix_compat.sh`, `vmix_clients.sh` and `vmix_desks.sh` passed three times in a row: Companion's module, node-vmix, a client written from the public pages, and vMix's own example scripts. 555 of 775 function names are mapped, 220 have no equivalent and say why. Not one comparison with a real vMix.
+**Already proven.** Real programs: `vmix_daemon.sh`, `vmix_compat.sh`, `vmix_clients.sh` and `vmix_desks.sh` passed three times in a row: Companion's module, node-vmix, a client written from the public pages, and vMix's own example scripts. 662 of 775 function names are mapped, 113 are refused with a reason; some of the mapped ones ran only against a probe. Not one comparison with a real vMix.
 
 **Steps**
 
@@ -969,7 +971,7 @@ Rows: GX-010, GX-003, GX-004.
 6. A Google sheet that is published as CSV, through `--data-feeds FILE`. Change a cell; time it to the title. A sheet that needs a login: no evidence was found that it works.
 7. The vendor scoreboard: whichever of file, HTTPS, push or line stream it offers. `$R feed preview ID 0`, `$R feed resume ID revision:N`.
 
-**Pass.** Nothing reaches a title without approval. No secret in the log, the project or a support bundle. Zoom chat has no adapter: engineering work. **Script.** As above.
+**Pass.** Nothing reaches a title without approval. No secret in the log, the project or a support bundle. Zoom meeting chat is read from the file that Zoom saves or from signed web requests; it met only a stand-in (`zoom_chat.sh`). Try it with a real meeting. **Script.** As above.
 
 ## 8.6 Editing programs and drawing programs
 
@@ -1003,7 +1005,7 @@ Row: RC-016. Also RC-018 (every control explains itself in every shipped languag
 
 **Time-independent preparation.** Print the word list of the trade that you want to use (Program, Preview, cue, take, overlay, bus, tally). Decide each once. Then judge every page against the list.
 
-**Already proven.** `catalogs_smoke.sh` and `cli_languages_smoke.sh`: files are whole, programs do not see the translation. `catalogs_layout.sh`, `catalogs_layout_daemon.sh` and `web_engines.sh`: nothing is cut off, right to left, in Chromium, Firefox and WebKitGTK; for the last script no result was found. **They judge boxes and not words.** `blood/locale/ar.po` says of itself: "MACHINE-DRAFTED, NOT REVIEWED". It holds 908 texts of the CLI, 711 of the web pages, 84 of the guest page, 63 of the drawing page. No person has reviewed the Spanish either.
+**Already proven.** `catalogs_smoke.sh` and `cli_languages_smoke.sh`: files are whole, programs do not see the translation. `catalogs_layout.sh`, `catalogs_layout_daemon.sh` and `web_engines.sh`: nothing is cut off, right to left, in Chromium, Firefox and WebKitGTK; for the last script no result was found. **They judge boxes and not words.** `blood/locale/ar.po` says of itself: "MACHINE-DRAFTED, NOT REVIEWED". It holds 1,168 texts of the CLI, 970 of the web pages, 118 of the guest page, 109 of the drawing page and 34 of Studio. No person has reviewed the Spanish either.
 
 ## 9.1 What both reviewers check, on every surface
 
@@ -1039,7 +1041,7 @@ Row: RC-016. Also RC-018 (every control explains itself in every shipped languag
 | Drawing | `/draw` | yes | yes | Each tool, clear, no permission. |
 | Social | `/social` | yes | yes | Approve, hide, a platform that fails. |
 | Viewer | the LiveLAN address | yes | yes | Wrong PIN, full, ended. |
-| Studio, 40 pages and windows | table in 1.1, `--lang es` | yes | **no** | Step 7 of 1.1; about 489 texts are still English. |
+| Studio, 40 pages and windows | table in 1.1, `--lang es` | yes | **no** | Step 7 of 1.1; 148 of 7,325 texts were still English at the last count. |
 | Help of a control | hover, Help menu, `?` list on pages | yes | web only | Every control that is off. |
 
 For each line write: surface, language, the English text, the present text, the better text, why.
@@ -1058,7 +1060,7 @@ dist/freemix-verify catalogs check /tmp/texts ..      # every .po against the so
 msgfmt --check -o /dev/null locale/ar.po
 ```
 
-The export covers the CLI, the pages and Studio. `ar.po` leaves Studio out, and says so in its header.
+The export covers the CLI, the pages and Studio. `ar.po` leaves Studio's windows out, and says so in its header.
 
 **Pass.** `catalogs check` accepts the file with all texts translated. Both reviewers have gone through every line of 9.2, and every correction is in or answered. **Script.** The layout and catalogue scripts; after corrections run them again. None judges meaning.
 
@@ -1200,7 +1202,7 @@ Where a limit names something that is still engineering work, the row cannot pas
 | IN-002 | Vendor capture adapters through the FreeMix capture SDK: Blackmagic, A | adapter | 3.1, 3.2, 3.3; AJA and Bluefish444 adapters are engineering work | P: 5 of 5 pulled cables are reported within 2 s and come back within 10 s; every unsupported feature refused by name |
 | IN-003 | Video files and growing files | exercised | 12.3 (growing files); end triggers are engineering work | S: position exact to the frame, in 20 of 20 seeks; no skipped picture while the file grows for 4 h |
 | IN-004 | Common containers/codecs: MP4, MOV, MKV, MXF, MPEG-TS, AVI and license | exercised | needs no sitting: engineering work left (AAC start, AVI with MP3, range and transfer metadata) | S: size, rate, colour, rotation, channels and interlace of every golden file as `ffprobe` tells them, 0 differences |
-| IN-005 | Audio files and multichannel audio-only devices | adapter | 5.1, 1.6 | S: every channel where the map says, 0 mixed; C: gap 0 samples in `audio_patch.sh`; P: drift below 1 ms over 2 h |
+| IN-005 | Audio files and multichannel audio-only devices | exercised | 5.1, 1.6 | S: every channel where the map says, 0 mixed; C: gap 0 samples in `audio_patch.sh`; P: drift below 1 ms over 2 h |
 | IN-006 | Media List input | exercised | 1.1 page 28; lengths and search in Studio are engineering work | P: lengths within one frame; 50 automatic changes in order, none black |
 | IN-007 | DVD/menu input where platform and licensing allow | exercised | 8.7 | P: 3 discs of 3, every menu button reached; judge Operator for subtitles and aspect |
 | IN-008 | Still image and solid color/bars | exercised | 1.4 | S: 0 uploads for each frame of a still; P: PSNR to the Linux picture 45 dB or more |
@@ -1212,7 +1214,7 @@ Where a limit names something that is still engineering work, the row cannot pas
 | IN-014 | Presentation input | exercised | 1.1 page 38, 2.2 | P: turn on Program within 500 ms; judge Operator compares 20 slides with the original |
 | IN-015 | IP stream input | exercised | 7.3 | P: back within 10 s after 10 of 10 cuts; delay after 2 h within 100 ms of the delay at the start |
 | IN-016 | RTMP input | exercised | 8.4, 12.3; RTMPS ingest is engineering work | P: back within 10 s; S: sound within 20 ms after 8 h; every wrong key refused |
-| IN-017 | SRT caller/listener/rendezvous | adapter | 7.3; rendezvous and UHD speed are engineering work | P: 0 damaged pictures at 2 % loss with 4 round trips of latency; back within 10 s |
+| IN-017 | SRT caller/listener/rendezvous | adapter | 7.3; rendezvous is engineering work | P: 0 damaged pictures at 2 % loss with 4 round trips of latency; back within 10 s |
 | IN-018 | Open media transport (OMT) send/receive and discovery | exercised | 7.3, 8.2 | P: found within 10 s; tally within 200 ms; other senders 0 skipped pictures when one is lost |
 | IN-019 | OMT send/receive | exercised | 7.3, 8.2; recording without re-encoding is engineering work | S: 0 changed bytes when recorded without encoding (engineering work); else as IN-018 |
 | IN-020 | Scene/layer input | exercised | 3.4, 1.4, 12.2 | S: background and ten layers at 1080p60, 0 skipped pictures in 10 min |
@@ -1223,7 +1225,7 @@ Where a limit names something that is still engineering work, the row cannot pas
 | IN-025 | Virtual inputs/aliases | exercised | 3.1 | S: 0 effects of a change in one alias on the other, for each of the five properties |
 | IN-026 | Input lifecycle | exercised | 1.1 page 39, 3.1, 12.3 | S: each of the 11 actions done and undone once on air; 0 pictures of another source |
 | IN-027 | Per-input triggers | exercised | 1.1 page 24 | S: each of the 12 triggers fires exactly once, within 1 frame of its moment |
-| IN-028 | PTZ cameras | exercised | 3.5 | P: stops within 200 ms of the order; preset within 0.5 degrees in 10 of 10; `unknown` after a lost answer |
+| IN-028 | PTZ cameras | adapter | 3.5; presets as inputs and control by joystick or mouse are engineering work | P: stops within 200 ms of the order; preset within 0.5 degrees in 10 of 10; `unknown` after a lost answer |
 | IN-029 | Open meeting guests | adapter | 2.4, 7.1 | S: each way of joining, 5 of 5; P: back within 15 s after a change of network |
 | IN-030 | Archived-format inputs | exercised | needs no sitting: engineering work left (SWF and FLV are only reported) | S: 0 silent losses: every part left out is in the report |
 | SW-001 | Main preview/program switcher | exercised | 1.3, 4 | S: every cut on one frame, 100 of 100; four surfaces show the same state within 200 ms |
@@ -1233,22 +1235,22 @@ Where a limit names something that is still engineering work, the row cannot pas
 | SW-005 | Eight overlay channels | exercised | 1.1 page 25 | S: 8 channels at once, 0 skipped; each output holds only its own, 0 errors |
 | SW-006 | Layer designer | exercised | 1.1 page 8 | S: number and picture agree within 1 pixel; judge Operator for the mouse and the trackpad |
 | SW-007 | Video effects | exercised | 3.4; controls in Studio are engineering work | S: every control changes the picture as its number says, C: within 2 of 255 of FFmpeg's; judge Colour |
-| SW-008 | Keying | exercised | 3.4; estimate and polygon matte controls are engineering work | 0 skipped pictures at 1080p30; judge Graphics for hair, glass and shadow |
+| SW-008 | Keying | adapter | 3.4; estimate and polygon matte controls are engineering work | 0 skipped pictures at 1080p30; judge Graphics for hair, glass and shadow |
 | SW-009 | 4:4:4 32-bit-class processing parity; canonical float FreeMix pipeline | adapter | 6.3, 1.4, 12.2; 8-bit paths are engineering work | S: 0 unintended changes; P: within 1 of 255 (8 bits) and 2 of 1,023 (10 bits) on bars and ramps; Metal to CPU PSNR 45 dB or more |
 | SW-010 | Color monitoring | exercised | 6.3; full-raster analysis is engineering work | P: within 2 % of a calibrated scope on bars at 100 % and 75 %; judge Colour |
 | SW-011 | Two independent multiviews | exercised | 6.2; meter choice is engineering work | S: 2 walls with their own order; P: tally on the wall within 100 ms; labels read at 3 m by judge Operator |
 | SW-012 | Four independent logical outputs and clean feeds | exercised | 3.2, 6.1 | S: 4 outputs for 1 h, 0 pictures of another source |
 | SW-013 | Production clocks | exercised | 1.1 page 18 | P: within 1 frame of a reference clock after 24 h, and over a change to summer time |
-| SW-014 | Safe areas and aspect guides | exercised | needs no sitting: engineering work left (guides on multiview and browser monitors, routing) | S: 0 guides on Program or a recording; the guides within 1 pixel of SMPTE ST 2046-1 |
+| SW-014 | Safe areas and aspect guides | adapter | needs no sitting: engineering work left (custom guides, guides on multiview and browser monitors, routing) | S: 0 guides on Program or a recording; the guides within 1 pixel of SMPTE ST 2046-1 |
 | SW-015 | Vertical and arbitrary canvas production | exercised | 12.2; responsive scenes are engineering work | S: 1080x1920 at 60 pictures, 0 skipped in 10 min; judge Operator for the crop |
-| SW-016 | Snapshot and freeze/live-pause | exercised | needs no sitting: engineering work left (lossless snapshot command, proof of resumed sound) | S: the still equals the picture on air, 0 bytes of difference; sound within 20 ms after the end of a freeze |
+| SW-016 | Snapshot and freeze/live-pause | adapter | needs no sitting: engineering work left (lossless snapshot command, proof of resumed sound) | S: the still equals the picture on air, 0 bytes of difference; sound within 20 ms after the end of a freeze |
 | SW-017 | Undo/redo and padlock | exercised | needs no sitting: engineering work left (test of all edits over a reconnection) | S: 100 random edits undone to the same project, 0 differences; 0 edits of a locked input |
-| SW-018 | Flatten layers | exercised | needs no sitting: engineering work left (report of memory and quality cost) | S: the flattened picture within 1 of 255 of the layers; its cost shown |
+| SW-018 | Flatten layers | model | needs no sitting: engineering work left (no renderer reads the mark; report of memory and quality cost) | S: the flattened picture within 1 of 255 of the layers; its cost shown |
 | SW-019 | Color grading suite | exercised | 1.2 | C: within the limits of `grade_daemon.sh`; judge Colour for wheels, curves and the split view |
 | GX-001 | Text/image/shape title templates | exercised | 1.1 pages 9 and 29 | S: 0 texts cut off in 20 titles with long names; judge Graphics |
 | GX-002 | Animated title designer | exercised | 1.1 page 29, 1.4 | S: every key on its frame; 0 skipped pictures; judge Graphics for easing |
 | GX-003 | Scoreboards and tickers | exercised | 8.5, 4 | S: 200 of 200 key presses counted, once each; crawl moves by the same step each frame |
-| GX-004 | Data sources | adapter | 8.5; Zoom chat is engineering work | S: 0 lost or doubled rows in 1 h; P: a change on the title within its interval and 1 s |
+| GX-004 | Data sources | adapter | 8.5 | S: 0 lost or doubled rows in 1 h; P: a change on the title within its interval and 1 s |
 | GX-005 | Data-to-title mapping | exercised | 1.1 page 31 | S: 0 wrong cells in 100 steps; the preview equals the air |
 | GX-006 | Browser title/editor control | exercised | 2.2 | S: of two editors at once exactly one wins, 20 of 20; P: on air within 500 ms |
 | GX-007 | Telestrator | exercised | 2.3 | P: a stroke on Program within 150 ms (median) and 300 ms (worst); 0 lost strokes; ten buttons work |
@@ -1261,7 +1263,7 @@ Where a limit names something that is still engineering work, the row cannot pas
 | AU-003 | Multichannel audio | exercised | 5.1 | S: each of 8 channels alone in its place, others below -90 dBFS |
 | AU-004 | Sample-rate conversion and sync | exercised | 5.1, 12.3 | S: 0 gaps in 4 h; sound within 20 ms; P: a 1 kHz tone keeps its pitch within 0.1 cent |
 | AU-005 | Native DSP | exercised | 5.2 | S: loudness within 0.1 LU of EBU Tech 3341, true peak within +0.2 and -0.4 dB; judge Sound for the rest |
-| AU-006 | FreeMix plugins through the in-tree plugin SDK | exercised | 5.2, 12.3 | S: a killed plugin costs its own effect only, 10 of 10; P: back within 5 s; latency made up to the sample |
+| AU-006 | FreeMix plugins through the in-tree plugin SDK | adapter | 5.2, 12.3 | S: a killed plugin costs its own effect only, 10 of 10; P: back within 5 s; latency made up to the sample |
 | AU-007 | Audio follow/auto-mixing | exercised | 5.2 | S: sum of the shares 0 dB within 0.5 dB; judge Sound with four people |
 | AU-008 | Monitoring and talkback | exercised | 5.3, 1.6; hardware talkback connectors are engineering work | S: 0 talkback on Program (below -90 dBFS); C: `/listen` within 250 ms; P: talkback within 150 ms; judge Sound for echo |
 | AU-009 | Fader/controller feedback | exercised | 4 | P: feedback within 100 ms; no step above 1 dB while a fader moves |
@@ -1273,18 +1275,18 @@ Where a limit names something that is still engineering work, the row cannot pas
 | OR-004 | MultiCorder/ISO | exercised | 8.6; source timecode is engineering work | S: all files start on the same frame, 0 drift after 4 h |
 | OR-005 | Streaming destinations | exercised | 8.3, 7.3 | P: back within 10 s after 10 of 10 cuts; backup address in use within 10 s; 8 h on each service |
 | OR-006 | Five simultaneous destinations and independent control | exercised | 8.3, 1.1 page 1 | S: 5 destinations; stop and start of each touches 0 frames of the others |
-| OR-007 | Multi-bitrate/ABR | exercised | 2.5, 8.3; low latency, CMAF and DASH are engineering work | S: 0 errors of Apple's validator; rendition changes without a stop, 10 of 10 |
+| OR-007 | Multi-bitrate/ABR | exercised | 2.5, 8.3; a low-latency ladder and DASH are engineering work | S: 0 errors of Apple's validator; rendition changes without a stop, 10 of 10 |
 | OR-008 | Four physical external outputs through the FreeMix output SDK | adapter | 3.2, 3.3 | S: 4 connectors, own picture and sound, for 2 h; 0 repeated pictures with genlock |
 | OR-009 | OMT/SRT outputs | exercised | 7.3, 8.2 | S: 4 outputs for 2 h, 0 skipped; alpha within 1 of 255 |
 | OR-010 | Four virtual camera outputs and virtual audio | exercised | 5.4, 1.6; signed drivers are engineering work | S: 4 cameras at once in two other programs; 0 gaps in 30 min |
 | OR-011 | Two fullscreen/display outputs | exercised | 6.1 | S: right picture on the right display after 10 of 10 replugs; P: within 5 s; 0 desktop pictures on air |
-| OR-012 | Instant replay, up to eight cameras | exercised | 12.2; storage roots, rates and four channels are engineering work | S: 8 cameras for 2 h, 0 lost pictures; angles within 1 frame; at 100 % 0 skipped or repeated |
+| OR-012 | Instant replay, up to eight cameras | adapter | 12.2; storage roots, rates and four channels are engineering work | S: 8 cameras for 2 h, 0 lost pictures; angles within 1 frame; at 100 % 0 skipped or repeated |
 | OR-013 | Replay playlists/highlights | adapter | 8.6; unlimited lists are engineering work | S: every edit on the same picture in the editing program, 0 off; 0 skipped while exporting |
 | OR-014 | Replay multiview/quad view and controllers | exercised | 4, 1.1 page 14 | S: 4 angles within 1 frame of each other; judge Operator with a jog wheel |
 | OR-015 | Playlist automation | exercised | 12.3, 4 | C: joined at most 0.20 s late; 200 of 200 items in 24 h in order |
 | OR-016 | Direct network-source recording | adapter | 8.6; OMT without re-encoding is engineering work | S: 0 changed bytes between the source's and the recorded packets |
 | OR-017 | LiveLAN | exercised | 2.5, 7.4, 12.2; a protected transport is engineering work | S: delay 10 s, P: at most 15 s; reported bandwidth within 10 %; Program 0 skipped with full seats |
-| RC-001 | Up to eight encrypted browser guests | adapter | 2.4, 7.1, 11; 1080p return, adapting bandwidth and TURN over TLS are engineering work | S: 8 guests for 2 h; P: delay below 400 ms one way; back within 15 s; judge Security |
+| RC-001 | Up to eight encrypted browser guests | adapter | 2.4, 7.1, 11; simulcast and a guest camera above 12 pictures a second are engineering work | S: 8 guests for 2 h; P: delay below 400 ms one way; back within 15 s; judge Security |
 | RC-002 | Guest audio/return/talkback | exercised | 2.4, 5.3 | S: own voice below -60 dBFS in the return; judge Sound for echo |
 | RC-003 | Guest manager and chat | exercised | 2.4; kept chat history is engineering work | S: 0 messages to the wrong person in 100; device state true, 10 of 10 |
 | RC-004 | Keyboard and mouse shortcuts | exercised | 1.3 | S: 100 of 100 presses act once; 0 while typing in a field |
@@ -1292,13 +1294,13 @@ Where a limit names something that is still engineering work, the row cannot pas
 | RC-006 | Activators/tally feedback | exercised | 4, 7.4; GPIO is engineering work | P: light within 100 ms; right again within 2 s after a cable is pulled |
 | RC-007 | Web controller | exercised | 2.2, 11 | P: each action seen on the page within 500 ms; judges Operator and Security |
 | RC-008 | HTTP/WebSocket API | exercised | 12.2 (scene `sockets`); otherwise engineering work (independent clients) | S: two clients by other authors, 0 lost events in 1 h, repeated keys act once |
-| RC-009 | vMix API compatibility adapter | adapter | 8.1; 220 functions without an equivalent | S: 100 % of the mapped functions act or refuse with a reason; judge Operator, who knows vMix |
-| RC-010 | Macros and scripts | exercised | 1.1 page 35 | S: 0 steps out of order in 100 runs; stop within 1 s |
+| RC-009 | vMix API compatibility adapter | adapter | 8.1; 113 functions are refused | S: 100 % of the mapped functions act or refuse with a reason; judge Operator, who knows vMix |
+| RC-010 | Macros and scripts | adapter | 1.1 page 35 | S: 0 steps out of order in 100 runs; stop within 1 s |
 | RC-011 | Sandboxed scripting | exercised | 11 | judge Security; C: 0 failed checks in `wasm_spec.sh` |
 | RC-012 | Project presets and bundles | exercised | 1.1 project picker; append is engineering work | S: a bundle opens on another machine with 0 missing files; judge Operator for the picker |
 | RC-013 | Import/export settings | exercised | 1.1 page 21 | S: 0 secrets in the file; the preview names every change |
 | RC-014 | Tally and web monitor | exercised | 2.1, 7.4 | P: tally within 200 ms (median) and 1 s (worst); 0 wrong lights in 1 h |
-| RC-015 | Statistics and alerts | exercised | 1.8, 1.1 page 34; GPU counters and macOS notifications are engineering work | P: an alert within 5 s; 0 secrets in the bundle; numbers within 5 % of the system's own |
+| RC-015 | Statistics and alerts | adapter | 1.8, 1.1 page 34; GPU counters and macOS notifications are engineering work | P: an alert within 5 s; 0 secrets in the bundle; numbers within 5 % of the system's own |
 | RC-016 | Localized UI | exercised | 9, 1.1 | judges Language Spanish and Language Arabic: 0 open faults of meaning; 0 cut texts |
 | RC-017 | Per-input programmable GO | exercised | 1.1 pages 11 and 27; otherwise engineering work (previewable GO buttons) | S: the preview equals what then happens, 20 of 20 |
 | RC-018 | Discoverable operator UI | adapter | 1.1, 2.2, 9 | S: 100 % of the controls have an explanation in each language; judges Screen reader and Operator |
@@ -1307,43 +1309,16 @@ Where a limit names something that is still engineering work, the row cannot pas
 
 # Contradictions found
 
-Left: words of `gap` in `roadmap.toml`. Right: what newer notes or the tree say. "Exists" means that code or a script is there, not that it passed. Nothing in `roadmap.toml` was changed.
+An earlier version of this document listed 28 places where `gap` in `roadmap.toml` was behind the tree. The ledger was rewritten on 24 December (`40ec0db4`, `fb48288b`), and the words quoted there are gone from it, with these exceptions:
 
-| Row | `roadmap.toml` says | Notes or tree say |
+| Row | `roadmap.toml` says | The tree says |
 |---|---|---|
-| IN-002, OR-008 | "No Blackmagic, AJA, Magewell or Bluefish444 adapter program exists" | `apps/freemix-adapter-uvc` and `apps/freemix-adapter-decklink` exist, with `adapter_daemon.sh` and `uvc_kernel.sh`. True for AJA and Bluefish444, which only refuse. |
-| IN-006 | "exercise M3U imports end to end" | `list_files.sh` does that with a real daemon; `$R list import` exists. |
-| IN-010 / SW-003 | SW-003: "Arm numbered image sequences". IN-010: "Numbered sequences and slideshows arm Stingers" | The two rows contradict each other. `stinger_paging.sh` also measures eight 1080p slots. |
-| IN-011 | "the portal was scripted: no GNOME, KDE or wlroots portal" | `portal_gnome.sh` and `portal_wlroots.sh` use the real ones. Both passed on 24 December; KDE is still missing. |
-| IN-012 | "The daemon does not tell callers apart by address" | Slot `g2-social`, 12:49Z: `RelayPeers` is in, with `relay_crowd.sh`. |
-| IN-013 | "Page sound is missing on Linux" | Slot `f-apps` describes page sound through `parec` and sinks named `freemix-page-...`. **Neither name is in the present tree**; only the state `no_page_sound` is. Not decided here. |
-| IN-014 | "There is no presenter page, the safeguard against macros was not proven by itself" | `/presenter` with `web_presenter.sh`, Studio page Presenter, `macro_safeguards.sh`. |
-| IN-026 | "Studio has no form for admitting" | Studio page Admitted Sources (`--sources`), slot `g1-surf` round 4. |
-| IN-029 | "The SIP gateway is not mounted in the daemon" | Slot `titles`, 13:04Z: "SIP MOUNTED"; `--sip-listen`; `sip_daemon.sh` passed three times. |
-| SW-009 | "1080p60 skipped 3 %" | Slot `g2-float`: 0 of 3,753 skipped with the grade patch, which slot `g1-keys` took in. |
-| SW-016 | "Add freeze and lossless snapshot commands" | `$R input freeze ID` and `unfreeze` exist. No snapshot command was found. |
-| SW-019 | "Hue-against-saturation curves are missing, the new values cannot be keyed ... has not run on a real disk or in a built daemon" | `pkgs/color/grade_depth.blood` has `hue_saturation`; `grade_daemon.sh` runs keyed curves in the built daemon. |
-| GX-004 | "There is no MySQL source ... the moderated chat queue is not a data source" | `data_mysql.sh` and the source `social` in `--data-feeds` (`social_feed.sh`). |
-| GX-006, GX-007, RC-014, RC-018 | "That ran through a probe" | `web_daemon_http.sh`, `web_daemon_https.sh`, `web_guidance_daemon.sh`, `telestrator_daemon.sh` use the real daemon. |
-| GX-007 | "the daemon's page still polls until its stream is mounted" | `telestrator_daemon.sh` proves that the page does not poll; three passes (slot `mem`). |
-| AU-001 | "add the Studio mixer page" | Studio page Audio Mixer (`--mixer`) and `$R mixer` exist. |
-| AU-007 | "Wire microphone priorities, automatic gain sharing and telemetry to live strips" | `$R mic ...`, `--mic-automix` and Studio page Mic Mix exist. The live strips were not judged here. |
-| AU-008 | "The listen-only page is missing ... a speaker at a capture node and Studio buttons for the monitor are missing" | `/listen`, `--speaker` with `node_return.sh`, Studio page Headphones; slot `g2-script`, 13:09Z and 13:34Z. |
-| OR-004, OR-013 | "neither OpenTimelineIO nor an editing program has imported the list" | `replay_edl.sh` imports it with OpenTimelineIO. Still true for editing programs. |
-| OR-005 | "Exercise RTMPS and SRT delivery" | `tls_daemon.sh` and `srt_daemon.sh` do; backup failover and profiles not found. |
-| OR-007 | "no discontinuity sequence number, and hls.js and Safari were not run" | `pkgs/live_sink/playlist.blood` writes `#EXT-X-DISCONTINUITY-SEQUENCE`; `hls_player.sh` runs hls.js. Still true for Safari. |
-| OR-013, OR-016 | "usable only after 0.6 to 1.65 s" | `replay_now.sh` holds "now" events to 0.7 s at the 95th percentile by default. It passed on 24 December. |
-| OR-015 | "The restart tests run the journal over in-memory files without media" | `schedule_restart.sh` kills the built daemon on real media. Late join: up to 0.20 s (slot `g1-clock`). |
-| RC-004 | "system-wide keys are missing on Linux" | `keys_x11.sh`, `keys_gnome.sh`, `freemix-cli keymap FILE listen`. |
-| RC-005 | "HUI is left out" | Profile `hui` and `hui_reference.sh`; slot `g1-surf` says that the ledger is out of date. |
-| RC-007 | "Add title editing, shortcuts and audio controls to the browser ... Audio levels are read-only" | `/room`, `/titles`, `/mixer` with `web_room.sh` and `web_room_show.sh`. |
-| RC-009 | "the daemon runs were made when 479 were mapped ... Companion is the only third-party client tried" | Slot `g3-vmixd`: daemon runs with 555; `vmix_clients.sh` adds node-vmix and vMix's own scripts. |
-| RC-017 | "Cue status and commands over the control session ... remain" | `$R cues`, `cue go`, `cue preview`; `schedule_cues.sh`. |
+| GX-006, RC-014 | "That ran through a probe" | `web_daemon_http.sh` and `web_daemon_https.sh` use the real daemon. |
 
 Two more, not in `roadmap.toml`:
 
 - `adapter_daemon.sh` proves that the AJA and Bluefish444 programs only shake hands and refuse with the word `driver`; the release leaves both out.
-- `blood/tools/package/macos/layout.tsv` lists 12 other files besides the three that `studio-bundle` writes; nothing puts them into the app yet, and the LaunchAgent needs one of them (`Contents/Resources/start`).
+- `blood/tools/package/macos/layout.tsv` lists 12 other files besides the three that `studio-bundle` writes. `package.py app` adds them (step 2 of 1.9); it was never tried on a Mac.
 
 # Not found
 
@@ -1380,7 +1355,7 @@ Built with `tools/package/build.sh` from the tree of 24 December, 19:45Z, on Deb
 
 | Script | Result | Runs |
 |---|---|---|
-| `package_linux.sh` | pass: 10 programs, archive, `.deb`, `.rpm`, bill of materials | 1 |
+| `package_linux.sh` | pass: 10 programs (`programs.tsv` now lists 11 for Linux), archive, `.deb`, `.rpm`, bill of materials | 1 |
 | `rebuild_compare.sh` | pass: every program and every package again byte for byte, in another folder, with other caches, time zone and number of jobs | 1 |
 | `oldest_kernel.sh` | pass: Linux 5.4, glibc 2.34, Intel Haswell; a processor without AVX2 is refused in words | 1 |
 | `install_smoke.sh` | pass on Debian 13: install, start, upgrade, crash, doctor, removal and purge under systemd 257 | 3 |
