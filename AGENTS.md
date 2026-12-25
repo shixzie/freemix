@@ -1,25 +1,50 @@
 # Repository Guide
 
+FreeMix is written in Blood. There is no Rust in this repository: do not add any, and do not run `cargo`. The Rust tree it was
+ported from is in history (last commit `40aeab3a`).
+
+## Layout
+
+- `blood/` is the whole product: `workspace.blood` (members `pkgs/*` and `apps/*`), `package.lock`, libraries in `pkgs/`,
+  programs in `apps/`, real-daemon scripts in `tools/e2e/`, packaging in `tools/package/`, CI tools in `tools/ci/`, and the
+  two Swift capture helpers for macOS in `native/macos/`.
+- `blood/AGENTS.md` is the Blood playbook (syntax, effects, package rules). Read it before writing a `.blood` line.
+  `blood/README.md` has the build, test and run commands.
+- `docs/spec/` is the draft product contract, not proof of implementation. Parts of it still describe the retired Rust
+  implementation; `docs/spec/README.md` says which. `docs/blood-architecture.md` describes the Blood implementation.
+- `parity.toml` and `docs/spec/feature-parity.md` are the feature list and its acceptance criteria. `freemix-verify` reads
+  both. The `cargo` commands and `crates/` paths inside `parity.toml` belong to the retired tree and are not run by anything.
+
 ## Toolchain And Checks
 
-- `rust-toolchain.toml` pins Rust 1.97.0 for local builds and CI; the workspace uses edition 2024.
-- A bare root Cargo command covers only the curated `default-members`. Use `-p <package>` while iterating and `--workspace` for repository-wide verification.
-- Match CI with `cargo fmt --all --check`, `cargo check --workspace --all-targets --all-features`, `cargo test --workspace --all-targets --all-features`, and `cargo clippy --workspace --all-targets --all-features -- -D warnings`. Pull requests run these on Linux only; macOS and Windows run on merge, nightly, and manual dispatch.
-- Long-running tests run in the scheduled `soak` job: `cargo test -p freemixd --test native_soak --all-features -- --ignored` and the process target.
-- Run policy gates with `cargo run -p xtask -- parity check`, `cargo run -p xtask -- deps check`, and `cargo run -p xtask -- matrix check`; `cargo run -p xtask -- matrix write` regenerates the capability matrix after ledger changes.
-- Focus an integration target with `cargo test -p <package> --test <target>`; append `<test-name> -- --exact` for one named test. Acceptance commands are recorded in `parity.toml` as `[FM_REQUIRE_<CAPABILITY>=1 ...] cargo test -p <package> [--features <a,b>] --test <target>`: `parity check` requires every crate-level feature gate of the target to be enabled, at least one `#[test]`, and the capability variables its features or source use. `cargo run -p xtask -- parity run <FEATURE-ID>...` executes them without a shell and fails on zero cases; `--lenient` drops the capability variables for general CI and reports skip notices.
+- Blood 0.0.19 and Clang 16 or newer. Run everything from `blood/`.
+- Always give `blood` explicit package paths and your own `--db`; a bare `blood check` loads every member:
+  `blood check --db "$TMPDIR/db-me" pkgs/engine apps/freemixd`, then `blood test --db "$TMPDIR/db-me" pkgs/engine`.
+  Run both: `check` finds faults in code no test calls.
+- Never run `blood pkg add`, `lock`, `fetch`, `remove` or `update`; add `Dep { ... }` lines to your own `package.blood`.
+- Build a program by its entry: `blood build --db "$TMPDIR/db-me" freemixd_main.main -o dist/freemixd`. The daemon build
+  peaks near 10 GiB; `tools/e2e/mem_daemon.sh` is the guarded build (limit 11,264 MiB).
+- Ledger gate: build `freemix_verify.main`, then `freemix-verify check ..` and `freemix-verify deps ..`. After changing a
+  cited test, moving lines, adding a package or editing `roadmap.toml`, regenerate `coverage.md` with
+  `freemix-verify matrix ..`. `freemix-verify run .. DB FEATURE-ID...` executes a row's evidence.
+- Real-daemon scripts are listed in `tools/e2e/MANIFEST.tsv` with the programs each needs and its time limit.
+- Quality gate: `tools/e2e/quality.sh` (bandage and `blood lint` against the checked-in baselines).
 
-## Boundaries And Entrypoints
+## CI
 
-- `apps/` contains composition roots; reusable code is layered under `crates/{foundation,media,gpu,io,features,services,ui}`. `xtask deps check` is the executable dependency-direction policy, including special rules for `fm-sim` and `fm-client`.
-- The runnable dependency-light path is `freemix-cli`: local commands restore/mutate/save the simulated engine. `cargo run -p freemix-cli -- demo demo.freemix program.ppm` exercises that flow.
-- `freemixd` is the headless authority/server and `freemix-studio` supervises or connects to it. Native daemon execution requires both compilation with `--features native-media` and the runtime `--native-media` option.
-- Treat `docs/spec/` as the draft product contract, not proof of implementation. Check source, tests, and `parity.toml` status before claiming a feature exists.
+- `.github/workflows/blood.yml` judges a change to `blood/**` with `fmci` (`blood/tools/ci`) on boat machines. It needs the
+  `BOAT_API_KEY` secret described in `blood/tools/ci/README.md` and fails without it.
+- `.github/workflows/tools.yml` needs no secret: it runs the CI tools' own tests and fails if a Rust file comes back.
+- From any computer with Python 3.11 and the `boat` command line: `python3 blood/tools/ci/fmci help`.
 
 ## Contracts And Test Quirks
 
-- Keep `parity.toml` and `docs/spec/feature-parity.md` synchronized. `xtask parity check` validates ledger structure and local evidence but does not execute acceptance commands (`xtask parity run` does); `--phase N` additionally enforces phase completion.
-- A `.freemix` project path is a directory bundle containing `project.json`, not a single extension file.
-- Protocol and persistence tests cover only the exact current wire and project contracts. Do not add old-version fixtures or migration paths during current development.
-- FFmpeg integration tests skip when `ffmpeg`/`ffprobe` are unavailable; set `FM_REQUIRE_FFMPEG=1` when their absence must fail verification.
-- On macOS, full-workspace/all-feature builds compile `crates/io/fm-io-macos/native/CameraHelper.swift` through `xcrun`; Xcode Command Line Tools and a macOS 13+ deployment target are required.
+- Keep `blood/roadmap.toml` and `blood/coverage.md` in step; a row counts evidence only for code that is in the tree and
+  reached by a program.
+- A `.freemix` project path is a directory bundle containing `project.json`, not a single file.
+- Protocol and persistence tests cover only the exact current wire and project contracts. Do not add old-version fixtures or
+  migration paths during current development.
+- FFmpeg tests skip when `ffmpeg`/`ffprobe` are missing; set `FM_REQUIRE_FFMPEG=1` when their absence must fail.
+- Six tests are refused on Linux by design: three AppKit tests of `pkgs/desktop` and three that need native execution.
+- Linux x64 is the only system built and tested so far. macOS programs compile but linking needs a Mac; the Swift helpers
+  build with `xcrun` (commands in `blood/CERTIFICATION.md`).

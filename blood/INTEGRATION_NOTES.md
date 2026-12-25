@@ -2,7 +2,7 @@
 
 ## Environment
 
-- Worktree: `/Users/shixzie/.local/share/opencode/worktree/f3bda3/blood-rewrite` (branch `blood-rewrite`, based on `origin/master` `251ef365`).
+- Worktree: a checkout of branch `blood-rewrite` (based on `origin/master` `251ef365`, the last commit before the rewrite).
 - Blood workspace root: `<worktree>/blood` (`workspace.blood` members `pkgs/*` and `apps/*`).
 - Frozen foundation packages (do not modify during waves):
   - `pkgs/types` (`freemix.types`): `InputId/OutputId/BusId/ProjectId/SceneId/LayerId/CueId { pub value: u64 }` (`InputId.from_u64`, etc.), `Percent` (0..100), `BasisPoints` (0..10000), `GainMilliDb` (-96000..12000), `FrameRate { num, den }` + `FrameRate.make` / `.fps` / `.pts_ns` / `.frame_ns` / `.ns_to_frame` / `.is_drop_frame` + consts `FPS_25/30/50/60/2398/2997/5994`, `MediaTimestamp{ns}`, `MediaDuration{ns}`, `Timecode` + `from_frames`/`to_frames`/`format` (drop-frame SMPTE supported), `PixelFormat` + `.bytes_per_pixel`/`.frame_bytes`, `ScanMode`, `VideoDimensions`, `ColorPrimaries/TransferFunction/MatrixCoefficients/SignalRange/ColorMetadata` + `BT709_LIMITED`, `VideoFormat`, `SampleFormat`, `ChannelLayout`, `AudioFormat`, `RawVideo { data, format, pts_ns, duration_ns, keyframe }`, `RawAudio { samples: Vec<f32>, channels, sample_rate, pts_ns }`, `FadeToBlackCurve`, `OutputScaling`, `SceneFlattenMode`, `validate_input_order`, `gcd_u64`, `Error` (non-Copy).

@@ -4,7 +4,16 @@ Status: draft baseline
 Last updated: 2026-12-17
 
 Target: vMix-class live production, not binary or UI compatibility with vMix  
-Primary implementation language: Rust
+Primary implementation language: Blood (the tree under `blood/`)
+
+> **Status of these documents.** They were written for the Rust implementation, which has been
+> removed from the repository (last commit `40aeab3a`). The product contract stands. Passages
+> that name crates, Cargo features, `wgpu`, egui, files under `crates/` or `apps/*/src`, or
+> screenshots under `docs/progress/` describe that retired implementation and have not been
+> rewritten yet. What the Blood implementation does today is in
+> [blood-architecture.md](../blood-architecture.md), its ledger
+> [roadmap.toml](../../blood/roadmap.toml) and the generated
+> [coverage table](../../blood/coverage.md).
 
 ## 1. Product statement
 
@@ -14,7 +23,7 @@ control surfaces, and extension APIs. A production can run entirely on one
 workstation or be controlled remotely without changing its state model.
 
 All first-party application, service, domain, UI, and adapter code is written in
-Rust. External codec, browser, and driver libraries may be used through narrow
+Blood. External codec, browser, and driver libraries may be used through narrow
 FFI/process boundaries where reimplementing them would be unsafe or
 counterproductive. Vendor capture, output, AV-over-IP, and plugin SDKs are not
 required: FreeMix's own SDKs and OMT implementation cover those surfaces.
@@ -100,8 +109,8 @@ server. Crashing or restarting the UI must not stop an on-air production.
    acceptance criteria.
 3. [System architecture](architecture.md) — processes, state, clocks, graph,
    scheduling, and failure boundaries.
-4. [Rust workspace and crates](crates.md) — crate ownership, dependency rules,
-   feature flags, and compilation strategy.
+4. [Blood architecture](../blood-architecture.md) — packages, dependency rules,
+   effects and grants, and how the retired Rust crates map onto them.
 5. [SDKs](sdk.md) — FreeMix's own plugin, device I/O, and OMT transport SDKs,
    why no vendor SDK or license is required, and how optional vendor adapters
    load at run time.
@@ -119,12 +128,12 @@ server. Crashing or restarting the UI must not stop an on-air production.
     secrets, recovery, isolation, and on-air safety.
 12. [Testing and performance](testing-and-performance.md) — quality gates,
     fixtures, benchmarks, latency budgets, and soak tests.
-13. [Implementation roadmap](implementation-roadmap.md) — vertical slices,
-    phase exit criteria, dependencies, and team guidance.
+13. [Roadmap ledger](../../blood/roadmap.toml) — one row per feature with its
+    status, evidence and stated gaps.
 14. [Sources and constraints](sources.md) — feature baseline and relevant
     technical references.
-15. [Capability matrix](capability-matrix.md) — generated per-profile ledger
-    status and acceptance-test evidence.
+15. [Coverage table](../../blood/coverage.md) — generated from the ledger by
+    `freemix-verify matrix`, with links to the tests each row cites.
 16. [Console contract](console-contract.md) — captured Studio control
     inventory: permissions, payloads, gates, realized state, EN/ES labels,
     keyboard profiles, MIDI/HID/OSC ingress, hover-audit and screenshot

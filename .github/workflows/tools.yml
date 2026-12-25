@@ -1,0 +1,26 @@
+# What can be judged without a build machine or a secret: the CI tools' own tests, and that no Rust comes back.
+# The Blood tree itself is built and tested by blood.yml on boat machines.
+name: Tools
+on:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The CI tools' own tests
+        working-directory: blood
+        run: |
+          python3 -P tools/ci/test_ci.py
+          python3 -P tools/ci/test_jobserver.py
+      - name: No Rust in the tree
+        run: |
+          found=$(git ls-files -- '*.rs' 'Cargo.toml' 'Cargo.lock' 'rust-toolchain.toml' '**/Cargo.toml' '**/Cargo.lock')
+          if [ -n "$found" ]; then echo "Rust files are back:"; echo "$found"; exit 1; fi

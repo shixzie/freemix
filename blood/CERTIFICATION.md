@@ -121,10 +121,10 @@ Do not write a person's name, an address or an account into the evidence.
    ```
 
    Build `freemix-cli`, `freemix-capture-node` and `freemix-verify` into the same folder in the same way. Put `dist` first in the `PATH`.
-2. Build the two Swift helpers. The commands are those of `crates/io/fm-io-macos/build.rs`:
+2. Build the two Swift helpers from `native/macos` (run from `blood/`):
 
    ```sh
-   N=../crates/io/fm-io-macos/native
+   N=native/macos
    xcrun --sdk macosx swiftc -O -target arm64-apple-macosx13.0 $N/CameraHelper.swift -o dist/freemix-camera-helper \
      -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker $N/Info.plist \
      -framework AVFoundation -framework AudioToolbox -framework CoreMedia -framework CoreVideo

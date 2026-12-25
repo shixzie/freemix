@@ -4,7 +4,7 @@ Read this whole file before writing a single `.blood` line. Everything in the sn
 
 ## Non-negotiable rules
 
-1. **Pure Blood only.** NEVER run `cargo`, `rustc`, `xtask`, or build/test any Rust. Rust files under `../crates` and `../apps` are read-only domain references: mine them for state machines, algorithms, wire formats, invariants, and constants.
+1. **Pure Blood only.** There is no Rust in this repository any more. Comments that say "ported from `crates/...`" name files of the retired Rust tree (last present in commit `40aeab3a`); read them there with `git show` if you need the original state machine or algorithm, and do not bring Rust back.
 2. **Stay inside your assigned package directories.** Only create/edit files inside the `blood/pkgs/<yours>/` folders listed in your prompt. Never touch `blood/workspace.blood`, `blood/package.lock`, `blood/.blood/`, `pkgs/_deps`, or another agent's package (including `freemix.types` and `freemix.caps`, which are frozen and green).
 3. **Never run `blood pkg add`, `lock`, `fetch`, `remove`, or `update`.** All external `.Blood` packages you may use are already fetched in `blood/.blood/pkgs` and recorded in `blood/package.lock`. Just add `Dep { ... }` lines to your own `package.blood` per the cheat sheet below.
 4. **Namespace hygiene.** Every file (including `*_tests.blood`) starts with `namespace <your.package.name>` matching `Package { name }` exactly (dot names like `freemix.switcher`). One namespace per package — never share a namespace with another package. Internal subfolders inherit the parent namespace (do not add child `package.blood` unless you own that subpackage boundary). Prefix public type names by subdomain when a package covers several protocols (e.g. `OmtHeader`, `WebrtcSdp`) so names never collide within your namespace.
@@ -15,7 +15,7 @@ Read this whole file before writing a single `.blood` line. Everything in the sn
 Shared-workspace `blood check` and `blood test` load workspace members, so another agent's half-written file or empty package directory (`'pkgs/x/' matched no files`, parse errors in another package) can refuse your run. NEVER edit other agents' files to fix that. Use:
 
 ```sh
-/Users/shixzie/.local/share/opencode/worktree/f3bda3/blood-rewrite/blood/tools/iso_test.sh <unique-slug> <pkg-folder-name> [more-pkg-folder-names...]
+blood/tools/iso_test.sh <unique-slug> <pkg-folder-name> [more-pkg-folder-names...]
 # append `-- --engine vm` after `--` to pass extra flags to `blood test`
 ```
 
@@ -35,7 +35,7 @@ Always run from `blood/` (this directory) and ALWAYS pass a `--db` unique to YOU
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-cd /Users/shixzie/.local/share/opencode/worktree/f3bda3/blood-rewrite/blood
+cd blood
 
 # Check just your package(s):
 blood check --db /tmp/blood-db-<your-slug> pkgs/<pkg1> pkgs/<pkg2>
@@ -319,7 +319,7 @@ priv layer ItemsLive: Items {
 
 ## Engineering bar
 
-- Port REAL logic from the corresponding FreeMix Rust crates — real state transitions, validation rules, codecs, formats, math, and edge cases. Do not write hollow stubs or hardcoded constant-return functions.
+- Write REAL logic — real state transitions, validation rules, codecs, formats, math, and edge cases. Do not write hollow stubs or hardcoded constant-return functions.
 - Aim for well-structured multi-file packages (e.g. `types.blood`, `state.blood`, `codec.blood`, `engine.blood`, `*_tests.blood` — all in your package folder, same namespace) with substantial domain coverage (typically ~2,000–5,000 lines per package group including rich tests).
 - Use Blood's strengths naturally: refinement types `where` at API boundaries, `needs`/`provide` service contracts with `.Memory`/`.Sim` layers instead of mock frameworks, `verify` model checking + `std.Tape` properties for core invariants, `std.Json` derives for wire/persistence records, zero-copy `view`/slice borrowing and SIMD/budgets where hot.
 - Verify your own packages with `blood check` and `blood test` (targeted at your `pkgs/<...>` directories with your unique `--db`) until green. Fix compiler diagnostics methodically (`--all-errors` and `blood show` help). Do NOT run full-workspace checks or `cargo`.

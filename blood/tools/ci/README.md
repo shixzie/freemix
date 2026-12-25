@@ -10,7 +10,7 @@ on any computer. `fmci help` lists the commands; every one takes `--json`.
 | `onhost.py` | runs the steps on the machine, each attempt in a new container |
 | `quarantine.tsv` | failures that do not block, 14 days at most; only the coordinator lands a line |
 | `image/` | the image: `build.sh` makes and saves one, `selftest.sh` proves it, `machine.sh` brings up a machine that serves `fm-sbx` |
-| `github/freemix-ci.yml` | the workflow, not active: GitHub reads only `.github/workflows/` |
+| `.github/workflows/blood.yml` (repository root) | the workflow; it fails until the secret below exists |
 | `test_ci.py`, `test_jobserver.py` | tests that need no machine: `python3 -P tools/ci/test_ci.py` |
 
 **Results.** Each run is a folder in `FMCI_RUNS`: `report.txt` (the first screen), `report.json`, `results.jsonl` (one line for each start and
@@ -24,7 +24,9 @@ the provider's or the budget's. 4 is never green.
 **A new image:** a section in `image/CHANGELOG.md`, `image/build.sh NUMBER OUT_DIR`, the new lock files beside it, then `image =` in the pipeline. An image is
 never built while a pipeline waits for it.
 
-**To switch the workflow on** (the repository's owner): `boat ci connect`; `boat ci public OWNER on --users "..."`; a key from `boat api-key create freemix-ci
---preset evals --ttl 90d` as the secret `BOAT_API_KEY` of two environments, `freemix-ci` and `freemix-ci-outside` (with a required reviewer), both limited
-to the default branch; then copy the file to `.github/workflows/`. To run the dispatcher on GitHub's own runner instead, set the variable `FMCI_DISPATCHER` to
-`ubuntu-latest`; the first two steps are then not needed.
+**To make the workflow work** (the repository's owner): a key from `boat api-key create freemix-ci --preset evals --ttl 90d` as the secret
+`BOAT_API_KEY` of two environments, `freemix-ci` and `freemix-ci-outside` (with a required reviewer), both limited to the default branch. The
+dispatcher job runs on GitHub's own runner. To run it on a boat runner instead: `boat ci connect`; `boat ci public OWNER on --users "..."`; then set
+the repository variable `FMCI_DISPATCHER` to `boat-small`.
+
+Not proven yet: a machine started from image 4, which `pipelines/change.toml` names, and the workflow itself on GitHub.

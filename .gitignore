@@ -1,2 +1,4 @@
-target/
-*.profraw
+# Blood compiler stores and build outputs (see also blood/.gitignore)
+.blood/
+dist/
+__pycache__/

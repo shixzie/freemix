@@ -3,8 +3,8 @@
 This directory is the pure-Blood rewrite of FreeMix: a live production system targeting the
 vMix 29 Pro/Max feature surface, frozen at protocol **2.200** and project/preset schema
 **118** (exact current versions, no legacy migrations). Everything here is Blood `0.0.19`
-(Anomaly, pre-alpha). **No Cargo, rustc, or Rust builds/tests are used**; the original Rust
-tree at the repository root is read-only domain reference only.
+(Anomaly, pre-alpha). The Rust implementation this tree was ported from has been removed from the
+repository; its last commit is `40aeab3a`.
 
 For architecture, crate mapping, end-to-end flows, verification evidence, and honest
 coverage/security boundaries, see [`../docs/blood-architecture.md`](../docs/blood-architecture.md).
@@ -20,7 +20,7 @@ What only people and real devices can prove is in [CERTIFICATION.md](CERTIFICATI
   ```
 - Clang 16+ (platform linker/toolchain requirement).
 - `wasm-ld` only for the Wasm build: `/usr/bin/wasm-ld` on Linux, or set `BLOOD_WASM_LD`
-  to an LLVM `wasm-ld` driver (on macOS a linker-only shim was used; no Rust is compiled).
+  to an LLVM `wasm-ld` driver (on macOS a linker-only shim was used).
 - `bash`, `rsync` for the isolated test runner.
 
 Run all commands below from this `blood/` directory.
@@ -292,4 +292,4 @@ const stateJson = new TextDecoder().decode(
 // Release allocations with blood_free (match the exported signature) when finished.
 ```
 
-No Cargo/Rust tooling is involved anywhere in this directory.
+No other toolchain is involved anywhere in this directory.

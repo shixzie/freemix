@@ -9,9 +9,9 @@ Compatibility contract: protocol **2.200**, project/preset schema **118**, exact
 ## 1. Overview and status
 
 FreeMix is a GPU-first live production system targeting the vMix 29 Pro/Max feature surface.
-This rewrite implements the system in **pure Blood** under `blood/`. The original Rust tree
-(`crates/`, `apps/`, `Cargo.toml`) remains untouched on the branch as a read-only domain
-reference: **no `cargo`, `rustc`, Rust tests, or Rust builds were executed** for this work.
+This rewrite implements the system in **pure Blood** under `blood/`. The Rust tree it was
+ported from (`crates/`, `apps/`, `Cargo.toml`) has been removed from the repository; its last
+commit is `40aeab3a`. The crate tables below name its crates so that a port can be traced.
 
 A `.freemix` project is always a **directory bundle** containing `project.json` (schema 118)
 plus `journal/journal.log`, `autosave/`, `assets/`, and `titles/`. The wire protocol is frozen

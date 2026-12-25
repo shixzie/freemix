@@ -1,34 +1,56 @@
 # FreeMix
 
-FreeMix is a cross-platform, GPU-first, Rust live production system
-targeting the complete public vMix 29 Pro/Max feature surface.
+FreeMix is a cross-platform, GPU-first live production system written in
+[Blood](blood/README.md), targeting the complete public vMix 29 Pro/Max
+feature surface.
 
 ## Current development
 
-- `freemixd` owns the production. Native media requires both the
-  `native-media` Cargo feature and the `--native-media` runtime option.
-- `freemix-studio` supervises or connects to the daemon with its native
-  egui/eframe console. The daemon keeps its wgpu video compositor.
-- `freemix-cli` runs simulated shows and supports remote control.
+- `freemixd` owns the production: the show, the mixers, recording, streaming
+  and the control protocol (currently 2.200, project schema 118).
+- `freemix-studio` supervises or connects to the daemon.
+- `freemix-cli` runs simulated shows, controls a daemon remotely, and is the
+  MCP server for agents (two tools, `search` and `execute`).
+- Helpers such as `freemix-capture-node`, `freemix-browser`,
+  `freemix-dsp-host` and `freemix-plugin-host` run beside the daemon as
+  separate processes.
 
-Start with the [active plan](docs/spec/implementation-roadmap.md#whats-next)
-and [capability matrix](docs/spec/capability-matrix.md). No production
-profile is certified.
+Everything lives under [`blood/`](blood/). The status of each feature, with
+the tests that prove it and what is still missing, is in the
+[coverage table](blood/coverage.md), generated from
+[`blood/roadmap.toml`](blood/roadmap.toml). No production profile is
+certified; what only people and real devices can prove is in
+[CERTIFICATION.md](blood/CERTIFICATION.md).
+
+Linux x64 is the only system the tree is built and tested on today. Windows,
+macOS and arm64 builds are in progress, and nothing has run on a graphics
+card yet.
 
 ## Simulated quick start
 
-Run a complete simulated show, restart it, and render Program to a PPM image:
+With the Blood toolchain 0.0.19 on `PATH`:
 
 ```sh
-cargo run -p freemix-cli -- demo demo.freemix program.ppm
-cargo run -p freemix-cli -- status demo.freemix
+cd blood
+blood build --db "$TMPDIR/freemix-db" freemix_cli_main.main -o dist/freemix-cli
+dist/freemix-cli demo demo.freemix program.ppm
+dist/freemix-cli status demo.freemix
 ```
 
-Use `cargo run -p freemix-cli -- help` for the individual `new`, `preview`,
-`cut`, `fade`, `status`, and `render` commands.
+`dist/freemix-cli help` lists the commands. The daemon build needs about
+10 GiB of memory.
 
 ## Development
 
-See [repository checks](AGENTS.md#toolchain-and-checks) for the pinned Rust
-toolchain and full workspace commands. The [specification index](docs/spec/README.md)
-links the architecture, product contracts and platform requirements.
+See the [repository guide](AGENTS.md) for the layout, checks and CI, and the
+[Blood workspace guide](blood/README.md) for building and testing. The
+[specification index](docs/spec/README.md) links the product contract; the
+[Blood architecture](docs/blood-architecture.md) describes the
+implementation.
+
+The Rust implementation this project started as was removed; its last commit
+is `40aeab3a`.
+
+## License
+
+MIT OR Apache-2.0, at your choice.
