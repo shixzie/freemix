@@ -536,7 +536,7 @@ Protocol 2.29 edits, replicates, and previews title animations (`GX-011`):
     `slide-from-right`, `slide-from-top`, `slide-from-bottom`, `pop`,
     `wipe`, `drop`).
   - `title_animation_stretch` (`phase`, `frames`): `stretch_animation`.
-  `frames` is at most `freemix.preset.MAX_PHASE_FRAMES`. Every applied edit,
+  `frames` is at most `freemix.animation.MAX_PHASE_FRAMES`. Every applied edit,
   undo and redo included, advances the animation revision by exactly one;
   undo and redo restore the whole previous clip (the journal records them as
   revision-checked `title_animation_set` commands). An edit (undo and redo
