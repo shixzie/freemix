@@ -368,9 +368,8 @@ of them. Most crates `fm-NAME` became `freemix.NAME`. The others:
 
 ### 7.4 Repository hygiene
 
-- The original Rust tree is removed; its last commit is `40aeab3a`. The feature list it kept is
-  the root `parity.toml`, which `freemix-verify` still reads; the Rust test commands and paths
-  inside it are not run by anything.
+- The original Rust tree is removed; its last commit is `40aeab3a`. The feature list is
+  `blood/features.toml`, which `freemix-verify` reads.
 - `blood/.gitignore` ignores `.blood/`, `*.wasm`, `*.o`, `*.dll`, `*.exe`. `.blood/` is a
   local compiler store/package-mount cache: never commit it, especially an untrusted store
   (security boundary per Blood docs). Keep `pkgs/_deps` committed — it anchors

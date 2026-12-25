@@ -98,7 +98,7 @@ priv fn run_features(root: str, db: str, ids: [str]) -> str
     let base = "${root}/blood"
     let index = workspace(base)?
     let ledger = document("${base}/roadmap.toml")?
-    let _ = report(document("${root}/parity.toml")?, ledger, read("${root}/docs/spec/feature-parity.md")?, extension(root)?, index, false)?
+    let _ = report(product_contract(root)?, ledger, read("${root}/docs/spec/feature-parity.md")?, extension(root)?, index, false)?
     let selection = select_tests(ledger, index.tests, ids)?
     let .Some(compiler) = std.sys.which("blood", .BinaryOnly) else { fail Invalid { detail: "blood is missing from PATH" } }
     let cmd = std.sys.command(compiler)

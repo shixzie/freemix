@@ -19,6 +19,11 @@ priv fn document(path: str) -> toml.Value needs { std.sys.Fs } fails { Invalid }
     }
 }
 
+/// The product contract: every feature row, and the owners and profiles that rows may name.
+priv fn product_contract(root: str) -> toml.Value needs { std.sys.Fs } fails { Invalid } {
+    document("${root}/blood/features.toml")?
+}
+
 /// The rows FreeMix adds to the product contract. Both files or neither.
 priv fn extension(root: str) -> Option<Extension> needs { std.sys.Fs } fails { Invalid } {
     let there: Vec<bool> = []
@@ -34,16 +39,16 @@ priv fn extension(root: str) -> Option<Extension> needs { std.sys.Fs } fails { I
 priv fn check(root: str, mode: str) -> str needs { std.sys.Fs } fails { Invalid } {
     let index = workspace("${root}/blood")?
     if mode == "deps" { return "Checked ${index.packages.len()} Blood manifests.\n" }
-    let parity = document("${root}/parity.toml")?
+    let product = product_contract(root)?
     let ledger = document("${root}/blood/roadmap.toml")?
     let spec = read("${root}/docs/spec/feature-parity.md")?
     let added = extension(root)?
-    let matrix = report(parity, ledger, spec, added, index, true)?
+    let matrix = report(product, ledger, spec, added, index, true)?
     if mode == "matrix" { return matrix }
     if read("${root}/blood/coverage.md")? != matrix {
         fail Invalid { detail: "stale blood/coverage.md; regenerate with freemix-verify matrix" }
     }
-    report(parity, ledger, spec, added, index, false)?
+    report(product, ledger, spec, added, index, false)?
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {

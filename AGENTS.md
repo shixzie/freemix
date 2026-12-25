@@ -12,8 +12,8 @@ ported from is in history (last commit `40aeab3a`).
   `blood/README.md` has the build, test and run commands.
 - `docs/spec/` is the draft product contract, not proof of implementation. Its protocol document lags the code in details
   (`docs/spec/README.md` says how); `blood/pkgs/protocol` decides. `docs/blood-architecture.md` describes the implementation.
-- `parity.toml` and `docs/spec/feature-parity.md` are the feature list and its acceptance criteria. `freemix-verify` reads
-  both. The `cargo` commands and `crates/` paths inside `parity.toml` belong to the retired tree and are not run by anything.
+- `blood/features.toml` and `docs/spec/feature-parity.md` are the feature list and its acceptance criteria. `freemix-verify`
+  reads both and refuses a `blood/roadmap.toml` that differs from them.
 
 ## Toolchain And Checks
 

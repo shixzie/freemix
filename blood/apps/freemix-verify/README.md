@@ -29,23 +29,26 @@ Use a trusted checkout and toolchain: selected tests execute local code and
 can exercise FFmpeg, temporary files and loopback sockets. Exit codes: 0
 success, 1 validation or execution failure, 2 usage error.
 
-Each `[[features]]` in `blood/roadmap.toml` carries the exact upstream
-`[features.contract]` from `parity.toml`, plus the capability and acceptance
-cells from `docs/spec/feature-parity.md`. Keep upstream status separate from
-the local `status`. Each `evidence` item names an owning package and a test,
-separated by `#`. Use `model` for a subset, `adapter` for a boundary,
-`exercised` for behavior directly covered by the named tests, or `blocked`
-when the tests cover prerequisites. Every row has a `gap` describing remaining
-work. All nine phases must be represented.
+`blood/features.toml` is the product contract: one row per feature, and the
+owners and profiles that rows may name. Each `[[features]]` in
+`blood/roadmap.toml` repeats that row exactly as its `[features.contract]`,
+plus the capability and acceptance cells from `docs/spec/feature-parity.md`.
+A feature that one of the three files lacks is refused. Keep the contract's
+status separate from the local `status`. Each `evidence` item names an
+owning package and a test, separated by `#`. Use `model` for a subset,
+`adapter` for a boundary, `exercised` for behavior directly covered by the
+named tests, or `blocked` when the tests cover prerequisites. Every row has
+a `gap` describing remaining work. All nine phases must be represented.
 
-Rows that FreeMix adds to the product contract live in `blood/extension.toml`,
-in the format of `parity.toml`, with their capability and acceptance cells in
-`blood/extension.md`. Their local rows stand in `roadmap.toml` beside the
-others. The same rules hold, and the counts are given apart. An extension row
-may depend on product rows, never the other way round, and must not use a
-product ID. Its owner, profiles, kind and status must be ones the product
-contract has, so that a row can move there as a copy. Both files or neither
-must exist.
+Rows that FreeMix adds to the product contract live in
+`blood/extension.toml`, in the format of `features.toml`, plus a `[[tests]]`
+entry with an `id` for each name in their `tests`, with their capability and
+acceptance cells in `blood/extension.md`. Their local rows stand in
+`roadmap.toml` beside the others. The same rules hold, and the counts are
+given apart. An extension row may depend on product rows, never the other
+way round, and must not use a product ID. Its owner, profiles, kind and
+status must be ones the product contract has, so that a row can move there
+as a copy. Both files or neither must exist.
 
 The verifier indexes literal `test "name" {` and seeded `test "name" (`
 declarations in local Blood sources. Only `run` executes tests. A test can

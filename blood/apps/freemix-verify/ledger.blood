@@ -116,12 +116,12 @@ priv fn has_value(product: Map<str, toml.Value>, field: str, value: str) -> bool
 
 /// The extension's rows, in the form of the product contract, so that a row
 /// can move there as a copy: its owners, profiles and kinds, and tests that are declared.
-priv fn extended(extension: toml.Value, parity: toml.Value, product: Map<str, toml.Value>) -> Map<str, toml.Value> fails { Invalid } {
-    if extension.get_int("schema_version") != parity.get_int("schema_version") {
+priv fn extended(extension: toml.Value, contract: toml.Value, product: Map<str, toml.Value>) -> Map<str, toml.Value> fails { Invalid } {
+    if extension.get_int("schema_version") != contract.get_int("schema_version") {
         fail Invalid { detail: "the extension contract needs the product contract's schema version" }
     }
     let source = contracts(extension, "extension")?
-    let .Some(registry) = parity.get_table("registry") else { fail Invalid { detail: "missing parity registry" } }
+    let .Some(registry) = contract.get_table("registry") else { fail Invalid { detail: "missing product registry" } }
     let declared: Vec<str> = []
     for item in extension.get_array("tests") ?? [] {
         let id = item.get_str("id") ?? ""
@@ -187,18 +187,18 @@ priv fn join(source: Map<str, toml.Value>, docs: Map<str, Requirement>, rows: [t
     Section { total: rows.len(), counts, detail }
 }
 
-priv fn report(parity: toml.Value, ledger: toml.Value, spec: str, extension: Option<Extension>, index: Index, matrix: bool) -> str fails { Invalid } {
-    if parity.get_int("schema_version") != .Some(3) || ledger.get_int("schema_version") != .Some(1) {
+priv fn report(product_file: toml.Value, ledger: toml.Value, spec: str, extension: Option<Extension>, index: Index, matrix: bool) -> str fails { Invalid } {
+    if product_file.get_int("schema_version") != .Some(3) || ledger.get_int("schema_version") != .Some(1) {
         fail Invalid { detail: "unsupported schema version" }
     }
     let docs = requirements(spec)?
-    let source = contracts(parity, "parity")?
+    let source = contracts(product_file, "product")?
     let .Some(rows) = ledger.get_array("features") else { fail Invalid { detail: "missing roadmap features" } }
     let nothing: Map<str, toml.Value> = Map.new()
     resolved(source, source, nothing)?
     let more = nothing.clone()
     if extension is .Some(e) {
-        more = extended(e.contract, parity, source)?
+        more = extended(e.contract, product_file, source)?
         resolved(more, more, source)?
     }
     let own: Vec<toml.Value> = []
