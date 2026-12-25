@@ -2,6 +2,8 @@
 
 [Specification index](README.md)
 
+Last updated: 2026-12-25
+
 ## vMix parity baseline
 
 The parity ledger is based on the public vMix 29 material available on
@@ -29,10 +31,13 @@ ongoing parity.
 
 ## Technical references
 
-- [wgpu supported backends](https://docs.rs/wgpu/latest/wgpu/struct.Backends.html)
+- [Vulkan specification](https://registry.khronos.org/vulkan/)
+- [SPIR-V specification](https://registry.khronos.org/SPIR-V/)
+- [MoltenVK, Vulkan on Metal](https://github.com/KhronosGroup/MoltenVK)
 - [WebRTC specifications](https://www.w3.org/TR/webrtc/)
 - [SRT protocol project](https://github.com/Haivision/srt)
-- [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/)
+- [Open Media Transport](https://github.com/openmediatransport)
+- [Model Context Protocol](https://modelcontextprotocol.io/)
 - [Semantic Versioning](https://semver.org/)
 
 ## Decision constraints
@@ -40,7 +45,13 @@ ongoing parity.
 1. A cited library is a candidate, not a commitment to its latest version.
 2. Vendor SDK access, redistributability, and platform support must be verified
    before scheduling its adapter.
-3. Public protocol types must not expose FFmpeg, wgpu, OS, or vendor SDK types.
+3. Public protocol types must not expose FFmpeg, Vulkan, Metal, OS, or vendor SDK types.
 4. The project must retain a software fallback for essential format conversion,
    but not necessarily for every high-resolution encode workload.
-5. The exact media stack choice is gated by Phase 0 benchmarks and licensing.
+5. The media stack in the tree is FFmpeg as child processes, plus the protocols
+   that are written in Blood ([media-pipeline.md](media-pipeline.md) section 11).
+   Codec licensing is not settled; see [product-scope.md](product-scope.md)
+   section 9.
+6. The GPU path is one Vulkan compute implementation
+   ([gpu-and-rendering.md](gpu-and-rendering.md)). It has not run on a real
+   graphics card.

@@ -486,7 +486,7 @@ Protocol 2.28 edits and replicates project colour grading (`SW-019`):
   and 64 KiB line limits). That covers 1D LUTs and 3D LUTs up to roughly
   edge 17. Larger LUTs (up to the 16 MiB project limit) are imported offline
   with `freemix-cli grade-import-lut`. The engine parses and validates the
-  text (`fm_grade::parse_cube`); `kind` and `size` come from the parse.
+  text (`freemix.color.parse_cube`); `kind` and `size` come from the parse.
   The daemon writes the exact text to `assets/luts/<lut id>.cube` before
   the command's journal batch, so a durable import always finds its file.
   Removing a LUT is not undoable (a project-loaded LUT may exceed what one
@@ -531,12 +531,12 @@ Protocol 2.29 edits, replicates, and previews title animations (`GX-011`):
   `revision_conflict` (optimistic concurrency, nothing applied):
   - `title_animation_set` (`clip`): replaces the whole clip.
   - `title_animation_preset` (`element`, `phase=in|out`, `preset`,
-    `frames`): `fm_titles` `apply_animation_preset`. `preset` is an
-    `fm_animation::AnimationPreset` id (`fade`, `slide-from-left`,
+    `frames`): applies an animation preset. `preset` is an
+    animation preset id (`fade`, `slide-from-left`,
     `slide-from-right`, `slide-from-top`, `slide-from-bottom`, `pop`,
     `wipe`, `drop`).
   - `title_animation_stretch` (`phase`, `frames`): `stretch_animation`.
-  `frames` is at most `fm_animation::MAX_PHASE_FRAMES`. Every applied edit,
+  `frames` is at most `freemix.preset.MAX_PHASE_FRAMES`. Every applied edit,
   undo and redo included, advances the animation revision by exactly one;
   undo and redo restore the whole previous clip (the journal records them as
   revision-checked `title_animation_set` commands). An edit (undo and redo
@@ -549,13 +549,13 @@ Protocol 2.29 edits, replicates, and previews title animations (`GX-011`):
   56 KiB field limit). Integers are minimal LEB128 varints, signed values zigzag-mapped:
   `clip = rate_num rate_den in_frames out_frames track_count track*`;
   `track = element(nonzero) phase(byte 0 in, 1 out) property(byte, index in
-  fm_animation::Property::ALL) key_count key*`; `key = frame value easing`
+  the property list) key_count key*`; `key = frame value easing`
   with `value` four `r g b a` bytes for colour and a zigzag varint
-  otherwise, and `easing` a tag in `fm_animation::Easing` declaration order
+  otherwise, and `easing` a tag in declaration order
   (`8` is a cubic bezier followed by `x1 y1 x2 y2` in Q16, `y` zigzag).
   Tracks are strictly ascending by (element, phase, property) and keys by
   frame, so each clip has exactly one encoding; decoding enforces every
-  `fm_animation` bound (`MAX_CLIP_TRACKS`, `MAX_TRACK_KEYS`, `MAX_CLIP_KEYS`,
+  clip bound (`MAX_CLIP_TRACKS`, `MAX_TRACK_KEYS`, `MAX_CLIP_KEYS`,
   `MAX_PHASE_FRAMES`, property ranges) and a lowest-terms frame rate.
 - Every accepted animation command publishes
   `event=title_animation_changed` with `inputs` (every title input sharing
@@ -576,7 +576,7 @@ Protocol 2.29 edits, replicates, and previews title animations (`GX-011`):
   animation) needs `EditProject` and is rate limited per session (default 10
   per second, `title_previews`); over the limit it is refused with
   `resource_exhausted`. The server renders the input with its persisted
-  field values through `fm_titles` `render_sampled` at the template size,
+  field values through the title renderer at the template size,
   nearest-neighbour scaled, straight alpha. The answer is one four-channel
   QOI stream of straight RGBA8 split into `kind=title_preview_frame`
   records (server identity, `request_id`, `input`, `animation_revision`,
@@ -627,15 +627,15 @@ element, animated or not:
   and may be empty. Bounds, opacity, and fill are the element's static
   design values (`style.fill`, `style.opacity`) in template canvas pixels;
   templates carry no static rotation. The worst-case layout fits one line.
-- The server derives each layout from the `fm_titles` template
-  (`fm_control::title_layout_to_wire`): element names have control
+- The server derives each layout from the title template:
+  element names have control
   characters replaced by spaces and are cut at a character boundary, and a
   template with more elements lists its first 192 in template order.
 - 2.29 is refused.
 
 Protocol 2.31 animates scene layers with the title animation model
 (`GX-011` stage 5, project schema 32): every scene carries one
-`fm_animation` clip keyed by stable layer id (`fm_model::LayerId`, unique
+animation clip keyed by stable layer id (unique
 within its scene and kept by every layer edit), with the same In and Out
 phases, presets, and animation revision as a title template:
 
@@ -648,7 +648,7 @@ phases, presets, and animation revision as a title template:
   - `scene_animation_set` (`input`, `base_revision`, `clip`): replaces the
     whole clip.
   - `scene_animation_preset` (`layer`, `phase=in|out`, `preset`, `frames`):
-    `fm_model::Scene::apply_animation_preset` with the title presets.
+    applies the title presets to a layer.
     Off-canvas distances and the wipe extent come from the layer's static
     on-screen footprint and the project canvas.
   - `scene_animation_stretch` (`phase`, `frames`): scales every key of the
@@ -687,7 +687,7 @@ phases, presets, and animation revision as a title template:
   characters by spaces and cuts at a character boundary). `x`/`y` are the
   top-left of the layer's on-screen footprint and `width`/`height` its box
   before the quarter turns, in project canvas pixels.
-- Posing (`fm_model::Scene::posed`, integer arithmetic rounded once, half
+- Posing (integer arithmetic rounded once, half
   up, identical in every renderer): position moves the footprint; scale
   scales the box about the footprint's centre; rotation (millidegrees,
   positive clockwise) is added to the static quarter turn and realized at
@@ -2190,7 +2190,7 @@ Protocol 2.63 says why a deferred part failed (RC-011, RC-017).
   keeps the step's `script_failed:<failure>:<line>:<column>` reason and the
   script's message, which names the refused action.
 - The message is one line of 1 to 256 UTF-8 bytes
-  (`fm_command::MAX_FAULT_MESSAGE_BYTES`) without control characters or
+  without control characters or
   surrounding whitespace: the authority replaces control characters with
   spaces, trims, and cuts a longer text at a character boundary; a message
   that bounds to nothing falls back to the reason's English text.
@@ -2743,7 +2743,7 @@ input plays a list of video and audio files one at a time.
   most 16 KiB.
 - The play order is the list order, or with `shuffle_seed` a SplitMix64
   Fisher-Yates shuffle of it seeded by the seed and the loop cycle (the same
-  function as `fm-playback`'s list player), so a journal replay reaches the
+  function as the list player), so a journal replay reaches the
   same items on the same frames.
 - `event=media_list_changed` carries `frame`, `operation`, `created` (the new
   input's name for `create`, else `-`), and the list's status: `input`,
@@ -2852,7 +2852,7 @@ drift-correcting resampler and keeps its pictures following that audio.
 - `diagnostics_response` gains the required `source_sync` field: the same
   sample list, current when the daemon answers (empty on the simulated
   daemon or without live sources).
-- `fm-client` validates and retains the latest record like
+- The client validates and retains the latest record like
   `recorder_status` (a foreign identity or a non-increasing sequence
   disconnects; disconnect forgets it). Studio shows a `SYNC` lamp in the
   health strip (the largest drift, or the fault count once any source has
@@ -2898,7 +2898,7 @@ shows a PDF or a presentation one page at a time, stepped with the generic
   `page.<input>.<action>` steps a document the same way when its cue fires,
   and an input a cue steps must stay a slideshow or a document.
 - The page count, title, and notes come from the asset's bytes only (a PDF
-  is parsed by the pure-Rust renderer; a presentation package's XML is
+  is parsed; a presentation package's XML is
   read, counting hidden slides), so journal replay resolves every page step
   where it first landed. A presentation renders through a PDF conversion by
   LibreOffice when the server has it (headless, on its own thread, in a
@@ -3053,7 +3053,7 @@ Protocol 2.80 gives every media list item its own thumbnail (IN-006).
   is sent once per file and in mark, and again only to a peer that just
   subscribed; it is never kept alive, so `age_ms` is 0 and clients do not
   age item pictures.
-- `fm-client` keeps the latest item picture per list input and item (at
+- The client keeps the latest item picture per list input and item (at
   most 1024), sequence-checked per item, only for items the replicated
   list has, and forgets them on unsubscribe, disconnect, or when the item
   leaves its list. Studio subscribes while a media list card is drawn and
@@ -4828,14 +4828,14 @@ so a client keeps its placeholder instead of seeing invented video:
   the monitor size.
 - A realized Preview or Program title input renders its persisted field
   values: the stored template is instantiated, the input's field values are
-  applied, the frame is rendered at the template size by the `fm_titles`
+  applied, the frame is rendered at the template size by the title
   reference renderer, scaled nearest-neighbor onto the fitted monitor size,
   and shown over black. Templates and their fonts load once at daemon
   startup; a template that does not load renders nothing, and a family whose
   font does not load draws no text. Image assets load on demand when a render
   first needs them, including an image URI first set at runtime: at most
-  32 MiB encoded and the `fm_titles` decoded-image bound, PNG or JPEG decoded
-  by `fm-codec-image`, at most 64 kept per template (a new one past that
+  32 MiB encoded and the title decoded-image bound, PNG or JPEG decoded
+  first, at most 64 kept per template (a new one past that
   evicts the least recently drawn image the render does not need, which
   reloads when drawn again). A field image URI may be a bundle `asset://`
   reference, an absolute host path, a validated host `file://` URL, or a
@@ -4848,13 +4848,13 @@ so a client keeps its placeholder instead of seeing invented video:
   within the 32 MiB encoded bound. Remote image URIs are fetched through the
   daemon's bounded
   HTTP client: three-second connect and five-second read timeouts,
-  four-megabyte response cap, at most three redirects, rustls HTTPS with
+  four-megabyte response cap, at most three redirects, HTTPS with
   Mozilla roots, and refusal of non-public destination addresses on every
   hop; a decoded remote image is cached on disk under the project bundle's
   `cache/title-images` directory (SHA-256 URL key, atomic best-effort write,
   at most 128 entries and 64 MiB) and reused by later renders or a restarted
   daemon. Failed or refused images draw the placeholder. `freemixd` enables
-  `fm-title-render`'s `images` feature in both simulated and native builds;
+  title images in both simulated and native builds;
   any other build, and any image that does not resolve, read, fetch, or
   decode within those bounds, draws the renderer's image placeholder. Renders are cached per title input, template, field revision, and field
   values; the frame cursor joins the key only for templates with clock,
@@ -5266,7 +5266,7 @@ Scene input), at most once per cadence bucket and readback tick, with
 `origin=native`. The client validates identity, strict sequence, and grid
 shapes, retains only the latest report, and clears it on disconnect. The
 operator Web page validates the same settings, origin, and canonical grids
-with a JavaScript codec checked against the Rust wire codec under Node.js,
+with a JavaScript codec that must agree with the daemon's wire codec,
 and paints only the selected scopes with platform, frame, origin, and
 sequence metadata. No scope subscription command exists yet.
 
@@ -5505,7 +5505,7 @@ low-latency encoded preview on any incompatibility.
 
 ## 8. Compatibility API
 
-An optional `fm-vmix-compat` service maps the documented vMix HTTP function and
+An optional vMix compatibility service maps the documented vMix HTTP function and
 persistent TCP/tally model to FreeMix commands/events. It:
 
 - resolves input ordinals/names to stable IDs at command time;
@@ -5525,7 +5525,7 @@ the compatibility surface.
 Generate supported clients from the transport schema, then wrap them with
 handwritten domain-friendly APIs:
 
-- Rust client for studio, CLI, plugins, and integrators;
+- Blood client (`freemix.client`) for studio, CLI, plugins, and integrators;
 - TypeScript client for browser integrations; the shipped web surface is four
   self-contained HTML pages served by `freemixd`, not a Wasm application;
 - small C ABI for hardware controllers;

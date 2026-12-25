@@ -2,122 +2,101 @@
 
 [Specification index](README.md)
 
-FreeMix ships its own versioned SDKs instead of depending on licensed
-vendor SDKs. The portable workspace builds, tests, and runs their reference
-paths without any third-party SDK, header, or runtime library. Optional vendor
-adapters (section 2) open their vendor's runtime only at run time.
+Last updated: 2026-12-25
+
+FreeMix has its own interfaces for plugins, for capture and output devices, and for
+media over a network. None of them needs a vendor SDK, header or licence to build,
+test or run. All are Blood packages under `blood/pkgs`.
 
 ## 1. Plugin SDK
 
-| Crate/app | Role |
+| Package or program | Role |
 |---|---|
-| `fm-plugin-api` | Dependency-free, `no_std` records for the manifest, status codes, bounded values, handles, and ABI version negotiation. Every record has fixed-width fields so a generated WIT or C ABI carries the same model. |
-| `fm-plugin-host-api` | Engine-side lifecycle and command-only mutation: `PluginHost`, manifest validation, capability grants, state snapshots, crash reports, quarantine, and the plugin-to-engine exchange protocol. |
-| `fm-plugin-host` | Process supervisor: discovery, IPC, sandboxing, and crash quarantine. |
-| `freemix-plugin-host` | Standalone host process a plugin runs inside. |
+| `freemix.plugin_api` | Records for the manifest, status codes, bounded values, chains and permissions, and the reference processors. |
+| `freemix.plugins` | Finds installed plugins, talks to their process and supervises it. |
+| `freemix-plugin-host` | The process that a plugin runs in. |
+| `freemix-dsp-host` | The process for real-time audio plugins. |
 
-A plugin declares a `PluginManifest` with an `ApiVersion`, requests
-capabilities, and exchanges bounded `DataMessage`/`EventMessage` batches. The
-engine applies mutations only as ordinary commands with idempotency keys,
-revisions, and durable events; it never links a plugin into its address space.
-A failed or quarantined plugin is reported and restarted without taking the
-show down.
+A plugin is a folder with a manifest, `plugin.ini`. The manifest states its
+identity, version and the capabilities it asks for. Messages between the host and
+the engine are bounded. A plugin shall change the show only through ordinary
+commands, and is never loaded into the daemon's process. A plugin that fails is
+reported and bypassed, and its process is started again. The show goes on.
 
-A plugin chain (`PluginChain`, `PluginSlot`) is the ordered processing path of
-one audio or video bus: up to eight unique plugins, each bypassable, each
-reporting up to 60,000 frames of latency, and each holding its plugin's last
-`StateSnapshot`. `effective_latency_frames` sums the active slots so the
-engine can delay parallel paths to match; bypassing a slot drops its latency
-and removes it from `active_plugins`. Insert, move, remove, bypass, latency,
-and snapshot edits are typed and bounded, and a snapshot from another plugin
-is refused. A chain is project state: setting one is padlocked and undoable,
-and the show persists every strip's and Master's chain at the current schema (since 91), so the
-chain survives a save, a restart, and a journal replay.
+A plugin chain is the ordered processing path of one bus:
 
-The in-tree reference processors are `freemix.reference.trim` (a fader whose
-snapshot is a little-endian `i32` in millidB), `freemix.reference.polarity`,
-and `freemix.reference.softclip` (a cubic knee whose snapshot is its
-threshold in millidB). `ReferenceRack` builds one chain's processors, reports
-its latency, and processes planar blocks; the native daemon runs input-strip
-racks before the mixer and the Master rack inside it after the Master DSP
-chain, before clipping and the Master meter.
+- up to eight plugins, each of which can be bypassed;
+- up to 60,000 frames of latency for each plugin;
+- the engine can add up the latency of the active plugins and delay parallel paths.
 
-VST3, AU, and LV2 are not part of the contract and no VST3 license or host is
-required. The plugin ABI is the supported extension surface; a future adapter
-may host another format out of tree without changing the portable crates.
+The reference processors are `freemix.reference.trim` (a fader),
+`freemix.reference.polarity` and `freemix.reference.softclip`.
+
+Limits today:
+
+- Audio plugins only, and stereo only.
+- The plugins that may run are named in a file given at launch.
+- **A native plugin is trusted code.** Its process has a memory limit, a deadline
+  and a clean environment, but no sandbox. It can do what the account can do.
+- Signatures are not checked.
+
+VST3, AU and LV2 are not part of this contract. No VST3 licence or host is needed.
+
+Automation that must not be trusted belongs in a WebAssembly script, not in a
+plugin. Scripts run in an interpreter with fuel, memory and size limits
+([security-reliability.md](security-reliability.md) section 5).
 
 ## 2. Device I/O SDK
 
-`fm-io-api` is the contract every capture, output, and network media adapter
-implements: discovery, formats, clocks, health, hot-plug, source/sink
-factories, and bounded error reporting. Platform crates implement it directly
-(`fm-io-linux`, `fm-io-macos`, `fm-io-network`, `fm-io-srt`, `fm-io-webrtc`).
+A device adapter is a program of its own. It speaks the protocol of
+`freemix.adapter` with the daemon, whose side is in `freemix.io`. The contract covers
+discovery, formats, clocks, health, hot-plug, capture, output and bounded errors.
+The adapter converts pictures in its own process, so a fault in a driver does not
+end the show.
 
-Vendor adapters (NDI, Blackmagic, AJA, Bluefish444, and similar) are
-optional: each implements the same `fm-io-api` contracts in its own crate.
-An adapter may live in this workspace when it opens the vendor's shared
-library at run time
-([platform-portability.md](platform-portability.md) section 4), so the
-build needs no vendor SDK and a missing runtime reports the capability
-unsupported; otherwise it lives out of tree in its own runner. Either way
-vendor types and runtime dependencies stay out of the core crates. The
-capability matrix records which adapter paths are built and certified; a
-missing vendor adapter or runtime never prevents a build.
+| Adapter | State |
+|---|---|
+| `freemix-adapter-uvc` | USB cameras on Linux. Run with real kernel drivers in an emulated machine and software cameras. No physical camera was used. |
+| `freemix-adapter-decklink` | Drives FFmpeg's DeckLink device. Has met only a scripted stand-in. No card was connected. |
+| `freemix-adapter-aja`, `freemix-adapter-bluefish` | Refuse with a reason. They are not in a release. |
+
+There is no NDI adapter. One may be added under the rules of
+[platform-portability.md](platform-portability.md) section 4.
+
+A missing adapter or vendor runtime must never prevent a build. It is reported as
+an unavailable capability. Vendor types stay inside the adapter.
 
 ## 3. OMT transport
 
-`fm-io-omt` is FreeMix's own implementation of Open Media Transport (OMT) 1.0,
-written from the published protocol (the protocol reference is MIT licensed):
-fully open, royalty-free, and in-tree.
+Open Media Transport (OMT) is written in Blood, in `freemix.network`, from the
+published protocol. It needs no licence. It covers:
 
-- **Frames:** the 16-byte header, 32-byte video and 24-byte audio extended
-  headers, little-endian fields, bounded payloads, and the raw `UYVY`, `YUY2`,
-  `BGRA`, `NV12`, `YV12`, `UYVA`, `P216`, and `PA16` codecs with alpha,
-  premultiplied alpha, high-bit-depth, preview, and interlaced flags; planar
-  32-bit float `FPA1` audio; UTF-8 null-terminated per-frame metadata.
-- **Control metadata:** the exact `OMTSubscribe`, `OMTSettings Preview`,
-  `OMTSettings Quality`, `OMTInfo`, and `OMTTally` strings, including the
-  historical `Program=="false"` spelling the protocol keeps for compatibility.
-- **Discovery:** `_omt._tcp` names of the form
-  `HOSTNAME (Source Name)._omt._tcp.local` advertised over DNS-SD
-  (`OmtAdvertiser` and `browse`), `OMTAddress` register/removal records, and
-  a discovery server that replaces reported addresses with the observed
-  client address, repeats every registration to every client, and sends
-  removals on deregistration or disconnect.
-- **Sender:** one TCP listener, a session per receiver, subscription gating,
-  receiver-requested one-eighth preview frames, the combined tally from every
-  receiver, the strongest suggested quality, and sender information.
-- **Receiver:** subscribe, preview, tally, quality, and frame reception with
-  timeouts.
-- **Device I/O adapters:** `OmtSink` implements `fm_io_api::MediaSink`,
-  advertising one concrete `video.omt` format and converting CPU YUV 4:2:2,
-  BGRA, or NV12 frames and planar audio to the OMT frames a subscribed
-  receiver sees. `OmtSource` implements `fm_io_api::MediaSource`, subscribes
-  to the same format, and converts received frames back to CPU payloads and
-  planar audio with 100 ns-derived timing. Lifecycle, health, tally, quality,
-  and write errors follow the shared `fm-io-api` contract.
+- **Frames:** headers, uncompressed picture formats, 32-bit float audio, metadata,
+  alpha and interlaced flags.
+- **VMX pictures:** a decoder and an encoder. The encoder's output is byte for byte
+  the same as that of the reference library.
+- **Control messages:** subscribe, preview, quality, tally and camera control.
+- **Discovery:** DNS-SD on the local network, and a discovery server.
+- **Sending:** Program, outputs, inputs, guests and buses, with one session for
+  each receiver.
+- **Receiving:** as an input of the show.
 
-Every decode checks its version, frame type, lengths, extended headers, codec,
-alpha flags, channel count, active-channel mask, and null termination before
-returning data. The loopback tests cover two receivers, gated video and audio,
-combined tally, quality, preview selection, discovery registration/removal, and
-malformed frames.
+Every length, type, flag and channel count is checked before data is used.
 
-The daemon registers the sink as an `omt://` stream destination (Protocol
-2.122): the shared output set packs the same raw RGBA/audio pair as every
-stream and the OMT transport converts it to BGRA and planar audio for
-subscribed receivers. Not yet wired: a discovery catalogue entry, the
-VMX-compressed codec, corrupt-frame recovery statistics, and hardware
-certification. The roadmap tracks them under `IN-018`/`IN-019`.
+The built daemon has exchanged pictures, sound, tally and camera control with the
+reference implementation in both directions, on one machine. It has not been tried
+with vMix or OBS, real cameras, a physical network, macOS or Windows.
 
-## 4. Versioning and change policy
+**The protocol has no sign-in.** Anybody who can reach a shared output can watch it.
+The daemon does not send interlaced video.
 
-- One current contract per SDK: no compatibility projections, old-version
-  fixtures, or migration paths during current development.
-- Breaking a record replaces it in place and bumps its schema or ABI version;
-  every consumer updates together.
-- SDK records are bounded and validated at every boundary; unknown or oversized
-  input is refused with a typed status, never truncated silently.
-- Vendor adapters implement these contracts in-tree (runtime-loaded) or out of
-  tree, but never leak vendor types, headers, or link-time runtime
-  dependencies into portable crates.
+## 4. Versions and changes
+
+- One current contract for each SDK. There are no older versions, conversion paths
+  or fixtures for them during current development.
+- A breaking change replaces the record in place and raises its version. Every user
+  of it changes in the same commit.
+- Records are bounded and checked at every boundary. Input that is unknown or too
+  large is refused with a status, and never cut short in silence.
+- An adapter keeps vendor types, headers and link-time dependencies out of all other
+  packages.

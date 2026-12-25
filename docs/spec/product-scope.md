@@ -2,6 +2,12 @@
 
 [Specification index](README.md)
 
+Last updated: 2026-12-25
+
+This document says what FreeMix is for and what it must do. It does not say what
+works today. That is in the [roadmap ledger](../../blood/roadmap.toml), row by
+row. Linux x64 is the only system on which FreeMix has been built and tested.
+
 ## 1. Users
 
 | Persona | Primary needs |
@@ -31,22 +37,34 @@
 
 ### 3.1 Native all-in-one
 
-The studio app starts a supervised engine child process, pairs automatically
-through an ephemeral local credential, and presents a unified operator
-experience. The project remains on air if the studio UI restarts.
+The studio app shall start a supervised engine child process, sign in through a
+local credential made for that start, and present one operator interface. The
+project shall remain on air if the studio restarts.
+
+Studio is a macOS program today, and its windows have only been type-checked. No
+person has used one. On Linux the start, the crash and the return were tested
+without a window.
 
 ### 3.2 Headless engine
 
-The engine runs as a console process or OS service. It exposes health/readiness,
-the control API, WebRTC previews, metrics, and optional browser control. It must
+The engine shall run as a console process or OS service. It shall expose
+health/readiness, the control API, remote previews, metrics, and optional browser
+control. It must
 not require a logged-in graphical session except for OS APIs that explicitly
 need one, such as desktop capture.
 
 ### 3.3 Remote client
 
-Native and web clients discover or connect to an engine, authenticate, download
-a capability-filtered snapshot, subscribe to events, and request only the
-preview feeds currently visible.
+Native and web clients shall discover or connect to an engine, authenticate,
+download a snapshot limited to their role, subscribe to events, and request only
+the preview feeds currently visible.
+
+### 3.5 Agents
+
+AI agents are clients like any other. They connect through the Model Context
+Protocol (`freemix-cli mcp`), which offers two tools: `search` finds the
+operations, and `execute` runs a short program that calls them. An agent has the
+role of the token it was given and must not gain more by using this path.
 
 ### 3.4 Distributed contribution
 
@@ -70,7 +88,8 @@ overlay channels, eight stinger slots, and up to eight-camera replay.
 
 ## 5. Platform contract
 
-Engine and studio targets:
+Engine and studio targets. These are aims, not support claims: only Linux x64 has
+been built and tested, and Windows, macOS and arm64 are in progress.
 
 - Windows 11 and supported Windows Server editions;
 - current and previous two major macOS releases on Apple silicon;
@@ -117,24 +136,29 @@ must provide these cross-cutting behaviors:
 
 - The compositor uses the output clock, not UI cadence.
 - Audio callbacks must not allocate, lock a contended mutex, perform filesystem
-  I/O, log synchronously, or wait on the async runtime.
+  I/O, log synchronously, or wait on control work.
 - Queues are bounded and have an explicit late-frame/drop policy.
+- Pictures are drawn on the GPU. The CPU renderer is the reference and the
+  fallback. Today every picture on air is drawn by the CPU renderer
+  ([gpu-and-rendering.md](gpu-and-rendering.md) section 1).
 - The engine reports measured glass-to-glass components; it never promises a
   universal latency independent of capture and display hardware.
 
 ### Availability
 
-- UI loss does not interrupt media.
+- UI loss must not interrupt media.
 - A source, encoder, plugin, or client failure is isolated when practical.
 - Recorders use fragmented/fault-tolerant containers or periodic finalization.
-- The project journal can restore the last acknowledged command sequence.
+- The project journal can restore the last acknowledged command sequence. The
+  journal is written on the thread that runs the show, so a disk that stalls also
+  stalls the picture. This is a known fault.
 
 ### Portability
 
 - Core domain, protocol, project, graph planning, and most DSP contain no OS
   types.
-- Platform SDK code lives behind capability-oriented adapter traits.
-- OS/vendor features compile only in their owning crates.
+- Platform SDK code lives behind capability-oriented service interfaces.
+- OS and vendor code stays in the packages that own it.
 
 ### Operability
 
@@ -150,8 +174,10 @@ must provide these cross-cutting behaviors:
 - All critical commands are keyboard reachable.
 - Colors are supplemented with labels/icons; tally colors are configurable.
 - The browser client uses semantic DOM controls.
-- User-facing text is localized through message catalogs, not embedded in
-  domain code.
+- User-facing text shall be localized through message catalogs, not embedded in
+  domain code. English and Spanish are shipped. At the last count 148 of 7,325
+  Studio texts had no Spanish. The Arabic catalog is a machine draft without
+  Studio's texts. No native speaker has reviewed either.
 
 ## 8. Parity policy
 
@@ -182,7 +208,7 @@ runtime-loaded adapters (section 9); they never replace the open path.
   vendor adapters ([platform-portability.md](platform-portability.md)
   section 4): the vendor's shared library is opened at run time, so no vendor
   SDK, header package, or runtime is needed to build, test, or run the
-  portable workspace, and a machine without the runtime reports the
+  workspace, and a machine without the runtime reports the
   capability unsupported. An adapter whose SDK cannot be loaded this way, or
   whose license forbids it, stays out of tree. Vendor types never cross an
   adapter's public API.
@@ -191,8 +217,8 @@ runtime-loaded adapters (section 9); they never replace the open path.
   (for NDI: a link to ndi.video where NDI is used and the "NDI® is a
   registered trademark of Vizrt NDI AB" notice). Bundled vendor runtimes go
   in the application's own directory and in the third-party notice/SBOM.
-- FreeMix's own OMT transport, plugin ABI, and I/O contracts are in-tree and
-  license-free and remain the default, so no NDI, VST3, or AV-over-IP license
+- FreeMix's own OMT transport, plugin interface, and I/O contracts are in the
+  tree, need no third-party license, and remain the default, so no NDI, VST3, or AV-over-IP license
   is required for any core workflow.
 - H.264, HEVC, AAC, MPEG-2, and other patent-encumbered formats require a
   distribution and territory assessment.

@@ -2,6 +2,11 @@
 
 [Specification index](README.md)
 
+Last updated: 2026-12-25
+
+Sections 1 to 10 are requirements. Section 11 says how the present tree does it and
+what is missing.
+
 ## 1. End-to-end flow
 
 ```mermaid
@@ -34,9 +39,9 @@ memory domain, and readiness/release synchronization.
 
 Storage variants:
 
-- pooled CPU planes;
-- portable GPU texture;
-- native external image handle wrapped by an adapter token.
+- planes in main memory, from a pool;
+- an image in the renderer's GPU memory;
+- a shared surface of the system, named by a token.
 
 `AudioBlock` contains planar `f32`, sample rate, channel layout, timing, clock
 domain, sequence, and discontinuity. Internal audio defaults to 48 kHz planar
@@ -56,20 +61,15 @@ safe support.
 Frames are immutable after publication. Pools own recycling. Every queue
 documents whether producers transfer, share, or retain ownership.
 
-`fm-frame` does not contain wgpu or OS handle types. A GPU/native frame owns an
-erased `ResourceLease` with memory-domain metadata, opaque bridge/resource IDs,
-ready/release synchronization tokens, and a crash-safe release owner. At process
-composition, a platform bridge registers the producer and selected GPU consumer.
-The GPU backend allocates or imports bridge-compatible surfaces and returns an
-`ImageLease`; concrete D3D12/IOSurface/DMA-BUF objects never cross the portable
-API. Unsupported producer/consumer pairs negotiate one explicit copy.
+The frame types (`freemix.frame`) hold no Vulkan or system handle. A frame outside
+main memory carries a lease: its memory domain, opaque IDs, tokens for ready and
+release, and the owner that must give it back. A producer and a consumer that cannot
+share a surface shall agree on one explicit copy.
 
-For a local studio preview, the IPC lease protocol additionally carries engine
-instance/generation, GPU adapter identity, duplicated OS-handle reference, ready
-fence value, frame sequence, resize generation, and release acknowledgement.
-The engine reclaims every lease on client death or timeout. Adapter mismatch,
-daemon restart, or handle-transfer failure falls back to an encoded loopback
-preview.
+A local preview through a shared surface shall also carry the engine's identity, the
+GPU, the frame number and an answer when it is released. The engine shall take back
+every lease when a client dies or is late. If anything does not match, the preview
+goes over the control connection instead.
 
 ## 3. Source lifecycle
 
@@ -117,8 +117,8 @@ Per bus:
 sum -> bus DSP/plugins -> limiter/meter -> destinations
 ```
 
-The audio execution plan is flat and preallocated. Parameter changes use atomic
-or lock-free ramps. Gain changes interpolate over a configured sample window.
+The audio plan shall be flat and preallocated. Parameter changes must not wait on a
+lock. Gain changes interpolate over a configured sample window.
 Plugin latency contributes to delay compensation. A plugin that cannot complete
 within its budget is bypassed and reported.
 
@@ -160,7 +160,7 @@ ISO recording taps normalized sources before composition, ideally before
 unnecessary decode/re-encode when the transport and container are compatible.
 Its manifest records shared clock mapping and source discontinuities for post.
 
-Packet passthrough is a separate planned branch:
+Packets can also be recorded as they arrive:
 
 ```text
 network/demux -> validate codec config/timestamps -> optional bitstream filter
@@ -214,5 +214,34 @@ The engine timestamps:
 - sink write/send; and
 - presentation feedback where an API provides it.
 
-Operator statistics show median, p95, and worst recent values by stage. Optional
+Operator statistics shall show median, p95, and worst recent values by stage. Optional
 QR/audio-loop measurement fixtures validate true glass-to-glass latency.
+
+## 11. Present implementation
+
+| Part | How it is done | Limits |
+|---|---|---|
+| Files, most streams, encoding | FFmpeg child processes (`freemix.live_source`, `freemix.live_sink`) | The children have no sandbox of their own |
+| SRT | FFmpeg | Rendezvous mode is refused. FFmpeg gives no round-trip time |
+| RTMP ingest | Written in Blood | No RTMPS. In 3 of 10 starts the pictures ran unevenly |
+| OMT with VMX | Written in Blood | Tried on one machine only |
+| Guests (WebRTC) | Written in Blood, with FFmpeg for the codecs | No simulcast. Safari untested. The cryptography was not audited |
+| Telephones (SIP) | Written in Blood | No video calls |
+| Linux screens and sound | X11 and PipeWire, written in Blood | KDE's portal not tried |
+| Slides | LibreOffice, with poppler or MuPDF | The programs must be installed |
+| macOS cameras and screens | AVFoundation and ScreenCaptureKit helpers | Type-checked only |
+| Windows capture | Missing | |
+| Hardware codecs and zero-copy paths | No evidence | Pictures go through main memory |
+
+- **Pictures** are 8-bit RGBA by default. `--linear-video` asks for the linear float
+  path. Both run on the CPU ([gpu-and-rendering.md](gpu-and-rendering.md) section 5).
+- **Replay** stores uncompressed RGBA8 and stereo sound, in one folder for all
+  cameras. The separate storage roots and four audio channels of section 8 are
+  missing. Eight cameras at once were not measured.
+- **Recording** survived 200 simulated power cuts on ext4. The recorder writes on the
+  show's thread: when only the recording disk stalled, the show stood still for up to
+  1.49 s.
+- **Network cameras** can be recorded as they arrive (H.264). OMT cannot, because its
+  pictures fit no standard file.
+
+The [ledger](../../blood/roadmap.toml) has the evidence and the gap of each feature.

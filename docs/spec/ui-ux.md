@@ -2,9 +2,20 @@
 
 [Specification index](README.md)
 
+Last updated: 2026-12-25
+
+These are the workflows FreeMix shall offer. Studio's controls are listed in
+[console-contract.md](console-contract.md).
+
+**State.** Studio is an AppKit program for macOS. Its windows have only been
+type-checked, and no person has used one. Its page models are tested without a
+window. There is no Studio window for Linux or Windows. The browser pages of the
+daemon were tested on Linux in Chromium, Firefox and WebKitGTK.
+
 ## 1. UI technology boundary
 
-Use immediate mode where the screen is dense, live, and operator-driven:
+These parts are dense and live. They are drawn from the newest state and must keep up
+with the picture:
 
 - input tiles and categories;
 - preview/program monitors and tally;
@@ -14,7 +25,7 @@ Use immediate mode where the screen is dense, live, and operator-driven:
 - multiview layout;
 - scopes, statistics, shortcuts, and diagnostics.
 
-Use retained/semantic form UI where accessibility and text interaction dominate:
+These parts are forms. Native controls, text entry and accessibility matter most:
 
 - first-run setup;
 - device/output configuration;
@@ -23,8 +34,9 @@ Use retained/semantic form UI where accessibility and text interaction dominate:
 - title/data-source editors;
 - browser and phone control.
 
-Studio uses egui/eframe over the replicated model. The daemon
-serves separate HTML/JavaScript controls. Production state belongs to the daemon.
+Gates, drafts and refusals are in `freemix.ui`, which knows no toolkit. The windows
+are in `freemix.desktop`. The daemon serves its own HTML pages. Production state
+belongs to the daemon.
 
 ## 2. Main studio workspace
 
@@ -43,11 +55,13 @@ serves separate HTML/JavaScript controls. Production state belongs to the daemon
 └──────────────────────────────────────┴─────────────────────────────┘
 ```
 
-Panels are dockable and saved per client, not in the shared project. Critical
+Panels shall be movable and saved per client, not in the shared project. Today Studio
+has a switcher window and 40 pages, each opened by a menu item, a key or an option.
+Critical
 live status—Program, Preview, recording, streaming, replay record, FTB,
-device/output failure—is always available even when panels are hidden.
+device/output failure—shall always be available even when panels are hidden.
 
-Input tiles show:
+Input tiles shall show:
 
 - name, color/category, ordinal, thumbnail;
 - program/preview/overlay tally;
@@ -57,9 +71,9 @@ Input tiles show:
 - loop/pause/GO state;
 - warnings without covering essential picture.
 
-## 3. Immediate-mode data flow
+## 3. Data flow in a client
 
-Each UI frame:
+For each update:
 
 1. Drain ordered state events into the replicated read model.
 2. Apply latest coalesced telemetry.
@@ -67,10 +81,10 @@ Each UI frame:
 4. Draw from an immutable client snapshot.
 5. Translate interactions into typed intents.
 6. Coalesce continuous values; send discrete commands immediately.
-7. Never wait synchronously for engine response on the render thread.
+7. Never wait for the engine on the thread that draws.
 
-Fader and T-bar movement appears locally at UI cadence, sends rate-limited
-updates, and commits a final value on release. A rejected update snaps to
+Fader and T-bar movement shall appear at once, send rate-limited
+updates, and commit a final value on release. A rejected update returns to
 authoritative state with an explanation.
 
 ## 4. Core workflows
@@ -165,14 +179,14 @@ settings.
 
 ## 5. Shortcuts and controllers
 
-The shortcut editor uses intent names, not raw protocol strings. Learn mode
-captures keyboard, MIDI, OSC, HID, or supported controller input. It shows
+The shortcut editor shall use the names of actions, not protocol strings. Learn mode
+shall capture keyboard, MIDI, OSC, HID, or supported controller input. It shall show
 conflicts, local/global scope, value transforms, dynamic target, and activator
 feedback.
 
 Programmed GO is an ordered, cancellable command sequence attached to an input.
 It may set Preview, transition, start playback, fire overlays, update data, and
-schedule follow-up commands. The UI displays the resulting steps before
+schedule follow-up commands. The UI shall display the resulting steps before
 enabling it.
 
 ## 6. Safety and accessibility

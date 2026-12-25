@@ -10,8 +10,8 @@ ported from is in history (last commit `40aeab3a`).
   two Swift capture helpers for macOS in `native/macos/`.
 - `blood/AGENTS.md` is the Blood playbook (syntax, effects, package rules). Read it before writing a `.blood` line.
   `blood/README.md` has the build, test and run commands.
-- `docs/spec/` is the draft product contract, not proof of implementation. Parts of it still describe the retired Rust
-  implementation; `docs/spec/README.md` says which. `docs/blood-architecture.md` describes the Blood implementation.
+- `docs/spec/` is the draft product contract, not proof of implementation. Its protocol document lags the code in details
+  (`docs/spec/README.md` says how); `blood/pkgs/protocol` decides. `docs/blood-architecture.md` describes the implementation.
 - `parity.toml` and `docs/spec/feature-parity.md` are the feature list and its acceptance criteria. `freemix-verify` reads
   both. The `cargo` commands and `crates/` paths inside `parity.toml` belong to the retired tree and are not run by anything.
 

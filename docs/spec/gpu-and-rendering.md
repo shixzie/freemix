@@ -2,142 +2,173 @@
 
 [Specification index](README.md)
 
-## 1. Backend strategy
+Last updated: 2026-12-25
 
-The portable compositor uses wgpu:
+## 1. Decision and present state
 
-- D3D12 on Windows;
-- Metal on macOS/iOS;
-- Vulkan on Linux/Android;
-- browser WebGPU only for client-side UI/preview helpers, not the authoritative
-  production compositor.
+FreeMix is GPU-first: every picture that goes on air shall be drawn on the GPU.
 
-OpenGL/GLES is a compatibility tier, not the professional baseline. Adapter
-startup publishes feature/limit information and chooses a tested capability
-profile rather than assuming backend equivalence.
+- There is one GPU implementation. It uses Vulkan compute shaders.
+- There is one set of compiled shaders (SPIR-V), and it is checked in. Linux,
+  Windows and macOS use the same set. On macOS it runs through MoltenVK.
+- The renderer is a process of its own, `freemix-gpu`. Each show has one.
+- The CPU renderer is the reference that the GPU renderer is judged against, and
+  the fallback when no usable GPU is present.
 
-## 2. GPU ownership
+**This is a decision, not a finished product.** Today:
 
-One `GpuContext` owns the production adapter, device, queue, caches, and memory
-budget. The render thread records/submits work. Other components request
-resources and enqueue declarative work; they do not submit independently.
+| Part | State |
+|---|---|
+| Picture on air | Drawn by the CPU renderer (`freemix.compositor`, `freemix.live_video`). |
+| `freemix.vulkan` | Finds a device, runs compute shaders, reads the result back. Two shaders exist: invert and a 3D LUT. |
+| `freemix-gpu-probe` | Runs both shaders on one 1920x1080 picture and compares the result with the CPU. It is a test program and not part of a release. |
+| `freemix-gpu` | Not in the tree. |
+| Link between the GPU renderer and `freemixd` | None. |
+| Real graphics cards | **Nothing has run on one.** The probe has run on a software Vulkan device only. |
+| `freemix.gpu` | A simulated device model with tests. No program uses it. |
+| `freemix.metal` | An older Metal path. `freemixd` still chooses it on a Mac outside simulation. It is only type-checked. It contradicts the one-implementation decision, and it shall be removed or replaced when `freemix-gpu` exists. |
+
+No timing measured so far says anything about a graphics card.
+
+Browser WebGPU may be used for client-side previews. It is never the renderer of
+the show. OpenGL is not supported.
+
+## 2. The renderer process
+
+`freemix-gpu` shall own the Vulkan device, its queues, caches and memory budget.
+The daemon shall send it pictures and a description of what to draw, and shall
+never submit GPU work itself. A driver crash then ends the renderer and not the
+show: the daemon shall go on with the CPU renderer and start the renderer again.
 
 Resource classes:
 
-- persistent source and output textures;
-- in-flight transient render targets from descriptor-keyed pools;
-- immutable samplers, bind layouts, and pipelines;
-- upload/readback staging rings;
-- native imported/exported surfaces with explicit fences.
+- persistent source and output images;
+- images for frames in flight, from pools keyed by size and format;
+- immutable pipelines, layouts and samplers;
+- upload and readback buffers;
+- imported and exported platform surfaces with explicit fences.
 
-All allocations are budgeted. Cache eviction is fence-aware. The engine refuses
-a graph plan whose guaranteed allocation exceeds the configured safe budget.
+All allocations shall be budgeted. A cached image shall not be freed while the GPU
+may still use it. The renderer shall refuse a plan whose certain memory use is over
+the budget.
 
-## 3. Render graph
+## 3. Work for one output tick
 
-For each output tick:
+1. Wait for the sources that are needed, up to their deadline.
+2. Import or upload the chosen frames.
+3. Convert them to the working colour space.
+4. Run source effects, keys, masks and transforms.
+5. Composite scenes that several outputs share.
+6. Draw the Preview/Program transition.
+7. Composite the chosen overlay channels.
+8. Derive the output sizes, colours and clean feeds that are needed.
+9. Draw multiview and scopes at their own rates.
+10. Hand pictures to displays, hardware outputs and encoders.
+11. Signal the release fences and report GPU times.
 
-1. Wait only on required source readiness fences up to their deadline.
-2. Import or upload selected frames.
-3. Normalize sampling and color into the chosen working space.
-4. Run source effects, keys, masks, and transforms.
-5. Composite reusable scene inputs.
-6. Execute preview/program transition.
-7. Composite selected overlay channels.
-8. Derive unique output sizes/colors/clean feeds.
-9. Render multiview and scopes at their requested cadences.
-10. Export textures to displays, hardware outputs, and encoders.
-11. Signal release fences and emit GPU timing.
+Independent outputs shall share intermediate pictures. Scopes and thumbnails run
+at a lower rate and must not delay Program.
 
-Independent outputs share intermediate textures. Scopes and thumbnails run at a
-lower configurable cadence and cannot delay Program.
+## 4. Shaders
 
-## 4. Shader library
+The shader set shall cover:
 
-Standard WGSL modules cover:
-
-- scale/filter, crop, transform, perspective, opacity and blend;
-- chroma key, luma key, key/fill, premultiply/unpremultiply;
+- scale, crop, transform, perspective, opacity and blend;
+- chroma key, luma key, key/fill, premultiply and unpremultiply;
 - lift/gamma/gain, hue/saturation, levels, LUT, range and transfer conversion;
-- sharpen, blur, deinterlace building blocks, masks, borders and shadows;
-- cut, fade, wipe, slide, zoom, fly, cube, merge, AlphaFade, and stingers;
-- text/image/shape composition and title animation;
-- waveform, parade, vectorscope, histogram, false color, and pixel sampling.
+- sharpen, blur, deinterlace, masks, borders and shadows;
+- cut, fade, wipe, slide, zoom, fly, cube, merge, alpha fade and stingers;
+- text, image and shape composition and title animation;
+- waveform, parade, vectorscope, histogram, false colour and pixel sampling.
 
-`xtask shaders` validates WGSL, checks binding contracts, generates reflection
-metadata, and compiles representative pipelines in CI. Shader packages declare
-bounded resources and cannot access arbitrary buffers.
+Only invert and the 3D LUT exist as shaders today. The rest exists, where the
+[ledger](../../blood/roadmap.toml) says so, in the CPU renderer.
 
-## 5. Color pipeline
+Shader sources are in `blood/pkgs/vulkan/shaders`. `blood/tools/vulkan_shaders.py`
+compiles them and writes the result into the package. A build of FreeMix needs no
+shader compiler. A changed shader and its compiled form shall be committed
+together.
 
-Every frame carries explicit color metadata. Unknown metadata is resolved by
-configurable format defaults and reported. The pipeline supports:
+Shader packages from third parties are a requirement for later. They shall state
+their resources and shall not reach other buffers. No such loader exists.
 
-- limited/full range YUV and RGB;
-- common 8/10/12/16-bit source formats;
-- Rec.601, Rec.709, Display-P3, Rec.2020-class primaries;
-- SDR gamma, sRGB, PQ, and HLG transfer functions;
+## 5. Colour pipeline
+
+Every frame carries its colour description. Unknown values are filled from
+defaults, and the operator can see that. The pipeline shall support:
+
+- limited and full range YUV and RGB;
+- common 8, 10, 12 and 16-bit source formats;
+- Rec.601, Rec.709, Display-P3 and Rec.2020 primaries;
+- SDR gamma, sRGB, PQ and HLG;
 - straight and premultiplied alpha;
-- configurable linear-light or broadcast-compatible transition behavior;
-- SDR/HDR tone mapping and gamut mapping per output.
+- SDR/HDR tone mapping and gamut mapping for each output.
 
-The compositor uses a high-precision 4:4:4 working representation. The exact
-canonical representation is linear-light Rec.2020 RGB with premultiplied alpha
-in RGBA16F textures. Chroma is reconstructed before the working transform using
-the source chroma siting and the configured quality filter. Composition and
-transitions blend in linear light; a separately named legacy/broadcast
-compatibility mode may reproduce non-linear behavior but is project-visible and
-tested identically on every OS.
+The canonical working form is linear-light Rec.2020 RGB with premultiplied alpha,
+at full chroma resolution, in 16-bit float or better. Chroma is reconstructed
+before the conversion, with the siting of the source. Composition and transitions
+blend in linear light. A mode that blends as older equipment does may exist, but
+it must be named, be visible in the project and behave alike on every system.
 
-Output transforms apply gamut mapping, optional HDR-to-SDR/SDR-to-HDR tone
-mapping, transfer function, range conversion, chroma subsampling, quantization,
-and deterministic dither in that order. Mastering/CLL metadata is preserved or
-regenerated according to the output policy. A GPU unable to provide RGBA16F
-render/filter/blend semantics does not qualify for the production profile; it
-may use a clearly labeled low-resolution compatibility profile, never silently
-change compositor semantics.
+An output conversion does its steps in this order: gamut mapping, tone mapping if
+needed, transfer function, range, chroma subsampling, quantization, dither.
+Mastering metadata is kept or rebuilt by the policy of the output.
 
-Golden image tests use tolerance-aware comparisons in linear light plus
-metadata assertions. Scopes are calculated from the signal presented at the
-selected monitoring point.
+Today two paths exist, both on the CPU:
 
-## 6. Zero-copy interop
+- **Default:** 8-bit RGBA. This is not the canonical form.
+- **`--linear-video`:** linear Rec.2020, premultiplied, 32-bit float. The show has
+  to ask for it. Pictures that this path cannot handle fall back to 8 bits and are
+  counted. Capture devices, ISO files and saved delay clips stay at 8 bits.
 
-Portable wgpu alone is insufficient for all professional zero-copy paths.
-Target-specific crates may use audited low-level wgpu/native API access:
+Known faults of the present pictures: Fade to Black runs backwards in 8-bit shows,
+and 4:2:0 chroma is sited about half a pixel off.
 
-| Platform | Intended paths |
+Picture tests compare within a stated numerical tolerance, and check the colour
+description too. Scopes shall be computed from the full signal at the chosen
+point. Today they use monitor pictures.
+
+## 6. Shared surfaces
+
+A picture shall stay on the GPU from its source to its output where the system
+allows it.
+
+| System | Intended paths |
 |---|---|
-| Windows | D3D12 shared resources/fences with Media Foundation, vendor capture, NVENC/QSV/AMF |
-| macOS | IOSurface/CoreVideo pixel buffers with Metal, AVFoundation, VideoToolbox |
-| Linux | DMA-BUF and explicit sync with Vulkan, PipeWire/V4L2, VA-API and vendor codecs |
+| Linux | DMA-BUF with explicit fences, for PipeWire, V4L2 and VA-API |
+| Windows | Shared D3D12 resources and fences, for Media Foundation, capture and encoders |
+| macOS | IOSurface through MoltenVK, for AVFoundation and VideoToolbox |
 
-The graph compiler chooses a memory domain end to end. If any node cannot
-consume it, the plan inserts one explicit transfer and reports the reason.
-Correct synchronization outranks a nominal “zero-copy” label.
+None of these paths exists. `freemix.frame` can describe a frame in GPU memory and
+its lease, but no program passes one. Pictures are copied through main memory.
 
-## 7. GPU encode/decode
+If a step cannot take a GPU picture, the plan shall contain one copy and report the
+reason. Correct fences matter more than the words “zero copy”.
 
-Codec discovery lists hardware implementation, formats, maximum resolution,
-bit depth, chroma modes, reference-frame/GOP constraints, session limits,
-external-memory compatibility, and measured warm-up. The scheduler may share
-encodes but never silently changes a requested output profile to fit a hardware
-session limit.
+## 7. GPU encode and decode
 
-Software fallback is available for functional continuity at supported loads.
-The UI predicts capacity from benchmarked cost and active sessions; it does not
-hardcode one vendor-wide session count.
+Discovery shall list each hardware codec with its formats, largest size, bit depth,
+chroma modes, session limit and measured start time. Encodes may be shared. The
+requested profile must never be changed in silence to fit a session limit.
+
+A software codec shall take over at loads it can carry. Capacity shown to the
+operator shall come from measurements, not from a fixed number for each vendor.
+Today there is no reader for GPU counters and no inventory of hardware encoder
+sessions.
 
 ## 8. Device loss and fallback
 
-On device loss:
+When the device or the renderer process is lost, the daemon shall:
 
-1. Stop new GPU submissions and mark video outputs degraded.
-2. Keep audio running if its clock remains valid.
-3. Finalize or pause affected encoders safely.
-4. Recreate adapter/device, caches, pools, imports, and execution plan once.
-5. Preroll sources and resume on a clean boundary.
-6. Require operator action after repeated loss.
+1. stop sending GPU work and mark the video outputs as degraded;
+2. keep audio running if its clock is valid;
+3. go on with the CPU renderer, or hold the last picture if the CPU is too slow;
+4. start `freemix-gpu` again once and load its images and pipelines;
+5. go back to the GPU at a frame boundary;
+6. ask the operator after repeated losses.
 
-A CPU compositor is a conformance/reference tool and emergency low-resolution
-fallback, not the normal production path.
+This is untested, because the renderer process does not exist.
+
+The CPU renderer must stay correct, since it is the reference. Its speed is not the
+target. The ledger records where it misses the frame time; many effects at 1080p do.
+See [testing-and-performance.md](testing-and-performance.md) section 3.

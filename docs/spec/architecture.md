@@ -2,27 +2,36 @@
 
 [Specification index](README.md)
 
+Last updated: 2026-12-25
+
+This document gives the design that FreeMix shall have. Section 7.1 lists where the
+present tree differs.
+
 ## 1. Process model
 
 FreeMix uses one authoritative engine process per production.
 
 | Process | Owns | Must not own |
 |---|---|---|
-| `freemixd` | Devices, clocks, graph, GPU, audio, recorders, streams, replay, durable production state | Operator window state |
+| `freemixd` | Devices, clocks, routing, audio, recorders, streams, replay, web pages, durable production state | Operator window state |
+| `freemix-gpu` (not in the tree) | The Vulkan device and all drawing for one show | Project state, devices, outputs |
 | `freemix-studio` | Native windows, panel layout, selection, drafts, local key handling, preview presentation | Source devices or authoritative state |
-| `freemix-web` | Browser layout, role-scoped commands, remote previews | Production media graph |
-| `freemix-plugin-host` | Wasm and native device/codec plugin lifecycle and IPC | Global project state |
-| `freemix-dsp-host` | Deadline-bound real-time audio plugin chain over shared rings | Device/project authority |
-| `freemix-capture-node` | User-session camera, screen/window, and application-audio access unavailable to an OS service | Authoritative project state or final composition |
-| `freemix-cli` | Administrative and automation commands | Long-lived state |
+| Web pages, served by `freemixd` | Browser layout, commands of the user's role, previews | Production media |
+| `freemix-plugin-host` | The life of a native plugin | Global project state |
+| `freemix-dsp-host` | Real-time audio plugins with a deadline | Device/project authority |
+| `freemix-adapter-*` | One capture or output device | Project state |
+| `freemix-browser` | One web page used as an input | Project state |
+| FFmpeg, LibreOffice | Decoding, encoding, drawing slides | Anything of the show's state |
+| `freemix-capture-node` | Screen, window and sound of another user session or machine | Authoritative project state or final composition |
+| `freemix-cli` | Administrative and automation commands; the MCP server for agents | Long-lived state |
 
-The studio launches and supervises `freemixd` in all-in-one mode. A production
-engine may instead run as an OS service. Only one engine instance can claim a
+The studio launches and supervises `freemixd` in all-in-one mode. The engine may
+instead run as an OS service. Only one engine instance can claim a
 device unless an adapter explicitly supports sharing.
 
-The capture node is a trusted per-user-session broker. It pairs with the engine,
-publishes capabilities, transfers timed media through authenticated local
-IPC/shared surfaces, and reports the additional clock and latency boundary.
+The capture node is a trusted helper in a user's session. It pairs with the engine
+by a code that both sides show, sends timed media over TLS 1.3, and reports the
+extra clock and latency boundary. It runs on Linux with X11 screens today.
 This is required for macOS privacy controls, Windows session isolation, and
 Linux desktop portals when a system service cannot capture the logged-in
 session directly.
@@ -31,11 +40,11 @@ session directly.
 
 ```mermaid
 flowchart TB
-    Clients["Studio / Web / CLI / controllers"] -->|"typed commands"| Control["Control service"]
+    Clients["Studio / Web / CLI / agents / controllers"] -->|"typed commands"| Control["Control service"]
     Control -->|"validate + append"| State["Authoritative state machine"]
     State -->|"desired graph revision"| Compiler["Graph compiler"]
     Compiler -->|"immutable execution plan"| Runtime["Real-time graph runtime"]
-    Runtime --> GPU["GPU compositor"]
+    Runtime --> GPU["Renderer process (freemix-gpu)"]
     Runtime --> Audio["Audio mixer / DSP"]
     Runtime --> IO["Sources and sinks"]
     Runtime -->|"observed health + telemetry"| Telemetry["Ephemeral telemetry"]
@@ -43,11 +52,9 @@ flowchart TB
     Telemetry --> Clients
 ```
 
-The control plane may allocate and perform storage I/O. It runs on synchronous
-`std` threads with bounded polling, never on an async executor. The media plane
-uses preallocated pools, bounded queues, dedicated threads, and immutable
-plans. The two planes communicate through lock-free or short-held,
-non-real-time-owned structures. The UI never calls a device SDK directly.
+The control plane may allocate and perform storage I/O. The media plane shall use
+preallocated pools, bounded queues, dedicated workers and plans that do not change.
+The control plane must not make the media plane wait. The UI never calls a device SDK directly.
 
 ## 3. State model
 
@@ -105,12 +112,10 @@ A project is a directory or portable bundle:
 ```text
 show.freemix/
   project.json             # versioned declarative manifest
-  journal/                 # checksummed replayable mutation batches
-  receipts/                # idempotency and irreversible-action outcomes
-  assets/                  # optional bundled, content-addressed media
-  thumbnails/              # disposable cache
-  plugin-state/            # namespaced, versioned plugin data
-  recovery/                # recorder and replay recovery metadata
+  journal/journal.log      # checksummed changes and receipts
+  autosave/                # earlier saved states
+  assets/                  # media in the bundle, LUTs, title templates
+  titles/                  # title designs
 ```
 
 External media references store a stable asset ID, original URI, relative path
@@ -126,7 +131,8 @@ running” are separate fields with explicit restart policy. Recovery restores
 configuration, reconciles safe desired states, and never repeats an irreversible
 action merely because its acknowledgement was lost.
 
-During current development, loading accepts the exact current schema only.
+The project file is at schema 118. During current development, loading accepts the
+exact current schema only.
 Breaking schema changes replace the contract and its current-state coverage in
 place; old-version loading is outside this development contract.
 
@@ -146,7 +152,7 @@ Graph compilation:
 1. Validate IDs, ports, cycles, and requested capabilities.
 2. Propagate format and clock constraints backward from outputs.
 3. Select source modes and shared conversion nodes.
-4. Select CPU, portable GPU, or native external memory domains.
+4. Select where each picture lives: main memory, GPU memory or a shared surface.
 5. Deduplicate common decode, scale, color, and composite work.
 6. Allocate bounded pools and queues from a declared budget.
 7. Produce an immutable execution plan and a human-readable decision report.
@@ -181,52 +187,38 @@ error and correction rate are visible.
 
 ## 7. Threading model
 
-- One render submission thread owns the production GPU queue.
+- Only the renderer process submits GPU work.
 - Each low-latency audio device has a real-time callback connected to a
   precomputed audio plan.
 - Capture callbacks perform minimal ownership transfer into bounded queues.
-- Decode and encode use workload-class worker pools, not the general async pool.
+- Decode and encode run in processes or workers of their own.
 - Mux, recorder, replay index, and disk flush have bounded dedicated workers.
-- Control, discovery, persistence coordination, telemetry fan-out, and
-  non-real-time network control run on synchronous `std` threads with bounded
-  polling and deadlines. There is no Tokio (or any other async executor) in
-  the workspace.
+- Control, discovery, saving, telemetry and network control run apart from the media
+  work, with deadlines.
 
 No hot-path component may create an unbounded task, channel, frame queue, or
 cache. Each overflow policy is declared in the graph plan and counted.
 
-### 7.1 Runtime decisions recorded during implementation
+### 7.1 Where the present tree differs
 
-The following spec-era proposals were replaced by simpler decisions. They are
-recorded here so the rest of the specification does not read as a promise:
+- **The renderer is inside the daemon.** `freemixd` draws on the CPU. `freemix-gpu`
+  does not exist, and nothing has run on a real graphics card
+  ([gpu-and-rendering.md](gpu-and-rendering.md)).
+- **The journal is written on the thread that runs the show.** A disk that stalls
+  stalls the picture. The recorder also writes there.
+- **There is no graph compiler in the daemon that chooses GPU memory or shared
+  surfaces.** Pictures are copied through main memory.
+- **Workers draw rows of a picture in parallel.** They may touch pixels only. The
+  effects system of Blood refuses a worker that could reach a device or a window.
+- **Browser pages are HTML with JavaScript**, served by `freemixd`. `freemix.webui`
+  is a model of a web client in WebAssembly. No page uses it.
+- **Studio is AppKit on macOS.** Its state is in packages without a toolkit:
+  `freemix.ui` for gates and drafts, `freemix.studio_admin` for sessions with the
+  daemon, `freemix.studio` for starting and watching the daemon. `freemix.desktop`
+  holds the windows. There is no Studio window for Linux or Windows.
 
-- **No async runtime.** Every service is synchronous: control sessions, the
-  WebSocket gateway, HTTP, LAN discovery, and persistence use `std` threads
-  and bounded polling. `cargo tree` contains no Tokio.
-- **No Rust/Wasm web client.** `freemixd` serves four self-contained HTML pages
-  (`/operator`, `/tally`, `/titles`, and the live-LAN page) with inline
-  JavaScript over its WebSocket control transport. There is no `wasm32`
-  target, no SPA build, and no WebRTC preview in the shipped web surface.
-- **No `fm-ui-widgets` crate.** Shared view state lives in `fm-ui-model`;
-  `fm-ui-egui` owns the presentation. The worker (`freemix-studio`'s
-  `worker.rs`), device bindings and supervisor stay in Studio; Preview, Cut
-  and Fade already use
-  `fm-ui-model::switching`, Fade to Black and the manual T-bar use
-  `fm-ui-model::fade_to_black` and `fm-ui-model::manual_transition`, mixer
-  and output models live in `fm-ui-model::mixer` and
-  `fm-ui-model::output_workflow`, monitor picture freshness/upload accounting
-  lives in `fm-ui-model::monitor_frames`, the input/overlay/playback/title and
-  cue/script/device slices live in `fm-ui-model::{input_workflow,
-  overlay_workflow, playback_workflow, title_workflow, cue_workflow,
-  script_workflow, device_workflow}`, and the pending FIFO is
-  `fm-ui-model::command_queue`. Shell wakeups pass through
-  the narrow `notify::RepaintSignal` trait rather than an `egui::Context`.
-  Only one shell runs per process. UI rendering must remain independent of
-  production GPU submission, audio timing and project durability.
-- **One portable wgpu backend.** There are no `fm-gpu-dx12`, `fm-gpu-metal`,
-  or `fm-gpu-vulkan` crates. Platform interop is limited to the portable
-  `wgpu` backend plus the optional display-surface presenter; hardware encode
-  and zero-copy paths remain future work (see the roadmap's structural list).
+Package boundaries, effects and grants are described in
+[Blood architecture](../blood-architecture.md).
 
 ## 8. Failure boundaries
 
@@ -236,7 +228,7 @@ recorded here so the rest of the specification does not read as a promise:
 | Input loss | Hold/fallback slate according to policy; preserve routing; retry with backoff |
 | Encoder failure | Other outputs continue; affected sink restarts or fails visibly |
 | Disk slow/full | Warn before exhaustion; split/finalize safely; stop only affected recorders |
-| GPU device loss | Freeze/fallback outputs, recreate device and graph once, preserve audio if possible |
+| GPU device or renderer loss | Go on with the CPU renderer or hold the picture, restart the renderer once, preserve audio if possible |
 | Native plugin crash | Host restarts; graph substitutes bypass/fallback; engine survives |
 | Network control loss | No implicit state change; client resumes events from revision |
 | Corrupt project | Refuse transactional load; keep current production unchanged |
@@ -250,16 +242,15 @@ requirements are matched before activation.
 Example keys:
 
 ```text
-gpu.compositor.wgpu
+gpu.compositor.vulkan
 gpu.interop.dmabuf
 codec.h264.decode.nvdec
 codec.h265.encode.videotoolbox
 capture.decklink.sdi
 output.decklink.key_fill
-network.ndi.v6.receive
-audio.plugin.vst3
 clock.ptp
 ```
 
-The UI is generated from capabilities rather than OS-name conditionals. A
-missing adapter is a normal, explainable state.
+The UI shall decide by capabilities and not by the name of the system. A missing
+adapter is a normal state with a reason. The names above are examples of the form;
+they are not a list of what exists.

@@ -1,49 +1,46 @@
 # FreeMix product and architecture specification
 
 Status: draft baseline  
-Last updated: 2026-12-17
+Last updated: 2026-12-25
 
 Target: vMix-class live production, not binary or UI compatibility with vMix  
-Primary implementation language: Blood (the tree under `blood/`)
+Implementation language: Blood (the tree under `blood/`)
 
-> **Status of these documents.** They were written for the Rust implementation, which has been
-> removed from the repository (last commit `40aeab3a`). The product contract stands. Passages
-> that name crates, Cargo features, `wgpu`, egui, files under `crates/` or `apps/*/src`, or
-> screenshots under `docs/progress/` describe that retired implementation and have not been
-> rewritten yet. What the Blood implementation does today is in
-> [blood-architecture.md](../blood-architecture.md), its ledger
-> [roadmap.toml](../../blood/roadmap.toml) and the generated
-> [coverage table](../../blood/coverage.md).
+> **What still needs care.** Two documents were not brought in line with the
+> present code:
+>
+> - [server-client-protocol.md](server-client-protocol.md) describes an earlier
+>   implementation in its details. At the last count 250 of the 696 field and
+>   message names in it do not occur in the code, and it calls 2.130 the current
+>   version. The code speaks 2.200, and `blood/pkgs/protocol` decides.
+> - [feature-parity.md](feature-parity.md) is the list of requirements. It does not
+>   say what works. The [ledger](../../blood/roadmap.toml) does.
 
 ## 1. Product statement
 
-FreeMix is a portable, GPU-first live production system. It combines a real-time
-media engine, a native studio application, a headless server, browser and mobile
-control surfaces, and extension APIs. A production can run entirely on one
-workstation or be controlled remotely without changing its state model.
+FreeMix is a portable, GPU-first live production system. It has a real-time media
+engine, a native studio application, a server that runs without a screen, control
+from browsers and phones, and interfaces for extensions. A production shall run on
+one workstation or be controlled from elsewhere with the same state model.
 
-All first-party application, service, domain, UI, and adapter code is written in
-Blood. External codec, browser, and driver libraries may be used through narrow
-FFI/process boundaries where reimplementing them would be unsafe or
-counterproductive. Vendor capture, output, AV-over-IP, and plugin SDKs are not
-required: FreeMix's own SDKs and OMT implementation cover those surfaces.
+All FreeMix code is written in Blood, except two Swift helpers for macOS capture,
+the shaders, and the JavaScript in the web pages. FFmpeg, LibreOffice and Chromium
+are used as separate processes. No vendor SDK is required.
 
-“All vMix features” means functional coverage of the vMix 29 public feature
-surface documented in [feature-parity.md](feature-parity.md). It does not mean
-copying vMix source code, branding, proprietary templates, undocumented
-behavior, or third-party SDKs without permission. FreeMix ships its own
-license-free SDKs for media transport (`fm-io-omt`), device I/O
-(`fm-io-api`), and plugins (`fm-plugin-api`); see [sdk.md](sdk.md). Vendor
-SDKs such as NDI and DeckLink are optional adapters loaded at run time, never
-build requirements.
+“All vMix features” means functional coverage of the public vMix 29 features listed
+in [feature-parity.md](feature-parity.md). It does not mean copying vMix source
+code, branding, templates, undocumented behaviour or third-party SDKs without
+permission. FreeMix has its own interfaces for media transport, devices and plugins;
+see [sdk.md](sdk.md). Adapters for vendor hardware are optional and never needed for
+a build.
 
 ## 2. Product contract
 
 FreeMix shall:
 
-1. Switch, composite, mix, monitor, stream, and record live audio/video with a
-   predictable latency budget.
-2. keep decoded video on the GPU whenever the active platform APIs permit it;
+1. switch, composite, mix, monitor, stream, and record live audio/video with a
+   predictable latency budget;
+2. draw on the GPU, and keep decoded video there whenever the platform permits it;
 3. run the production engine on Windows, macOS, and Linux;
 4. offer a native operator app, a headless server, a browser control client, and
    a versioned control API;
@@ -59,87 +56,94 @@ FreeMix shall:
 10. remain usable without a cloud service, while allowing optional cloud
     rendezvous and collaboration services.
 
-## 3. Architecture decisions at a glance
+## 3. What exists today
 
-| Concern | Baseline decision |
-|---|---|
-| GPU API | `wgpu`, using D3D12 on Windows, Metal on Apple platforms, and Vulkan on Linux |
-| Native studio UI | egui/eframe over the replicated model and shared `fm-ui-model` state |
-| Browser control UI | Server-rendered HTML pages from `freemixd` (operator, tally, titles, live LAN) with inline JavaScript; no Wasm client build |
-| Media interoperability | FFmpeg-backed codec/demux/mux adapter behind narrow Rust traits |
-| Real-time scheduling | Dedicated media threads; no async executor on render/audio hot paths |
-| Service runtime | Synchronous `std` threads with bounded polling; no async executor or Tokio |
-| Control protocol | Versioned commands plus ordered events over WebSocket; HTTP for resources |
-| Remote media | WebRTC for guests/previews, SRT/RIST-class adapters for contribution, RTMP/SRT/HLS for delivery |
-| State | Single-writer engine authority, immutable client snapshots, monotonic revisions |
-| Projects | Versioned manifest plus content-addressed media references and autosave journal |
-| Plugins | Validated shader packages; sandboxed Wasm automation/data; class-specific native device/codec and real-time DSP hosts. The current plugin host loads native child processes; the Wasm sandbox is not implemented |
+- **Linux x64 is the only system built and tested.** Windows, macOS and arm64 are in
+  progress.
+- **Nothing has run on a real graphics card.** The GPU renderer is not connected to
+  the daemon. The CPU renderer draws every picture on air.
+- No physical capture or output card, camera, controller or display wall was used.
+- Studio is a macOS program. No person has used its windows.
+- The ledger has 106 rows, and each states what is missing.
 
-Dependencies are architectural candidates, not permanently pinned choices.
-Phase 0 prototypes must validate GPU texture interop, codec licensing, and
-capture/output SDK behavior before the public API is frozen.
+Faults known on the present tree:
 
-## 4. Deployment shapes
+- Fade to Black runs backwards in 8-bit shows.
+- 4:2:0 chroma is sited about half a pixel off.
+- The journal is written on the show's thread. When the project's disk stalls, the
+  picture stalls.
+- The true-peak meter always runs and costs time. The smallest show falls behind on
+  a loaded machine.
+- Local commands on a project are slower than before.
+- Page sound can be silent with a real PulseAudio server.
+
+## 4. Architecture decisions at a glance
+
+| Concern | Decision | State |
+|---|---|---|
+| GPU | One Vulkan compute implementation and one checked-in SPIR-V set on all three systems, through MoltenVK on macOS | Two shaders and a probe |
+| Renderer | A process of its own, `freemix-gpu`, one per show | Not in the tree |
+| CPU renderer | Reference and fallback | Draws everything today |
+| Studio | Native windows over a UI model without a toolkit (`freemix.ui`) | AppKit on macOS, type-checked |
+| Browser control | HTML pages served by `freemixd` | Works on Linux |
+| Agents | MCP with two tools, `search` and `execute` (Code Mode), in `freemix-cli mcp` | Works on Linux |
+| Codecs and containers | FFmpeg as child processes | Works on Linux |
+| Network media | OMT with VMX, WebRTC, RTMP ingest and SIP written in Blood; SRT and the rest through FFmpeg | Works on Linux |
+| Control protocol | Version 2.200: commands and ordered events; no other version is accepted | In use |
+| State | One writer, revisions that only grow, snapshots for clients | In use |
+| Projects | A `.freemix` folder at schema 118 with a journal | In use |
+| Scripts | WebAssembly in an interpreter with fuel, memory and size limits | Works on Linux |
+| Plugins | Separate processes; native plugins are trusted code | Stereo audio only |
+
+## 5. Deployment shapes
 
 ```mermaid
 flowchart LR
     subgraph Workstation["Single workstation"]
         Studio["Native studio app"]
         Engine["Engine service"]
-        Studio <-->|"commands, events, preview handles"| Engine
+        Studio <-->|"commands, events, pictures"| Engine
     end
 
-    Web["Browser / tablet control"] <-->|"HTTPS + WebSocket + WebRTC"| Engine
-    CLI["CLI / automation"] <-->|"HTTPS + WebSocket"| Engine
+    Web["Browser / tablet control"] <-->|"HTTPS + WebSocket"| Engine
+    CLI["CLI / agents / automation"] <-->|"control protocol"| Engine
     Guest["Remote guest"] <-->|"WebRTC"| Engine
     Sources["Cameras, files, network sources"] --> Engine
     Engine --> Outputs["Displays, hardware outputs, records, streams"]
 ```
 
-The desktop app launches an engine child process by default. It communicates
-through the same authenticated protocol as a remote client, with an optimized
-local preview transport. A headless deployment launches only the engine and
-server. Crashing or restarting the UI must not stop an on-air production.
+The studio app starts the engine as a child process. It uses the same authenticated
+protocol as a remote client. Without a studio, only the engine runs. A UI that
+crashes or restarts must not stop the show.
 
-## 5. Specification map
+## 6. Specification map
 
-1. [Product scope](product-scope.md) — users, use cases, requirements, scope,
-   terminology, and parity rules.
-2. [Feature parity](feature-parity.md) — the vMix-class feature inventory and
-   acceptance criteria.
-3. [System architecture](architecture.md) — processes, state, clocks, graph,
-   scheduling, and failure boundaries.
-4. [Blood architecture](../blood-architecture.md) — packages, dependency rules,
-   effects and grants, and how the retired Rust crates map onto them.
-5. [SDKs](sdk.md) — FreeMix's own plugin, device I/O, and OMT transport SDKs,
-   why no vendor SDK or license is required, and how optional vendor adapters
-   load at run time.
-6. [Media pipeline](media-pipeline.md) — ingest, synchronization, audio/video
-   graphs, backpressure, replay, recording, and output.
-7. [GPU and rendering](gpu-and-rendering.md) — surfaces, color, compositing,
-   effects, zero-copy paths, and capability tiers.
-8. [Server/client protocol](server-client-protocol.md) — API semantics,
-   discovery, authentication, commands, events, previews, and compatibility.
-9. [UI and operator workflows](ui-ux.md) — immediate-mode UI boundaries and
-   step-by-step production workflows.
-10. [Platform portability](platform-portability.md) — OS and hardware adapters,
-    packaging, and capability reporting.
-11. [Security and reliability](security-reliability.md) — threat boundaries,
-    secrets, recovery, isolation, and on-air safety.
-12. [Testing and performance](testing-and-performance.md) — quality gates,
-    fixtures, benchmarks, latency budgets, and soak tests.
-13. [Roadmap ledger](../../blood/roadmap.toml) — one row per feature with its
-    status, evidence and stated gaps.
-14. [Sources and constraints](sources.md) — feature baseline and relevant
-    technical references.
-15. [Coverage table](../../blood/coverage.md) — generated from the ledger by
-    `freemix-verify matrix`, with links to the tests each row cites.
-16. [Console contract](console-contract.md) — captured Studio control
-    inventory: permissions, payloads, gates, realized state, EN/ES labels,
-    keyboard profiles, MIDI/HID/OSC ingress, hover-audit and screenshot
-    evidence, shared fixtures, and current failures/gaps.
+1. [Product scope](product-scope.md): users, use cases, requirements, terms.
+2. [Feature parity](feature-parity.md): the features and their acceptance criteria.
+3. [System architecture](architecture.md): processes, state, clocks, graph and
+   failure boundaries.
+4. [Blood architecture](../blood-architecture.md): packages, dependency rules,
+   effects and grants. Where it differs from the ledger, the ledger is newer.
+5. [SDKs](sdk.md): plugins, device adapters and OMT.
+6. [Media pipeline](media-pipeline.md): inputs, synchronization, audio, replay,
+   recording and output.
+7. [GPU and rendering](gpu-and-rendering.md): the renderer, colour and shaders.
+8. [Server/client protocol](server-client-protocol.md): see the note above.
+9. [UI and operator workflows](ui-ux.md): step-by-step production workflows.
+10. [Console contract](console-contract.md): Studio's controls, their permissions,
+    commands, states and refusals.
+11. [Platform portability](platform-portability.md): systems, adapters, packages.
+12. [Security and reliability](security-reliability.md): trust boundaries, secrets,
+    recovery.
+13. [Testing and performance](testing-and-performance.md): gates, reference shows
+    and targets.
+14. [Sources and constraints](sources.md): the vMix baseline and references.
+15. [Roadmap ledger](../../blood/roadmap.toml): one row per feature with status,
+    evidence and gap.
+16. [Coverage table](../../blood/coverage.md): generated from the ledger by
+    `freemix-verify matrix`.
 
-## 6. Definition of done
+## 7. Definition of done
 
 FreeMix reaches “vMix-class parity” only when:
 
@@ -151,12 +155,15 @@ FreeMix reaches “vMix-class parity” only when:
 - a reference production can run for 24 hours without A/V drift, unbounded
   memory growth, a corrupted recording, or operator-control loss;
 - engine upgrades preserve the preceding two project schema versions and one
-  protocol major version;
+  protocol major version (this starts with the first release; current development
+  accepts only the exact current versions);
 - the baseline 1080p60 and 2160p60 performance profiles in
   [testing-and-performance.md](testing-and-performance.md) pass; and
 - the compatibility ledger contains no unclassified vMix 29 public feature.
 
-## 7. Deliberate non-goals
+None of these is met.
+
+## 8. Deliberate non-goals
 
 - Pixel-identical reproduction of the vMix interface.
 - Loading vMix proprietary project files, titles, or scripts in the first

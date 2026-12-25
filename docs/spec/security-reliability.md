@@ -2,6 +2,12 @@
 
 [Specification index](README.md)
 
+Last updated: 2026-12-25
+
+This document gives the rules. What was built, attacked and left open is in the
+[security review brief](../../blood/SECURITY_REVIEW.md). No outsider has reviewed
+FreeMix yet.
+
 ## 1. Assets and trust boundaries
 
 Protected assets:
@@ -19,44 +25,39 @@ media parser, native SDK, plugin, project bundle, and update package.
 ## 2. Secure defaults
 
 - Bind control services to loopback until remote access is enabled.
-- Use TLS for all non-loopback control and signaling.
-- Pair explicitly; no default password.
+- Use TLS for all non-loopback control and signaling. LiveLAN is an exception today:
+  it has no TLS, and without a PIN anybody on the network can watch.
+- Pair explicitly; no default password. The daemon makes its own tokens when none are
+  given.
 - Use short-lived scoped access tokens.
 - Store secrets in OS credential storage or an encrypted service vault.
 - Redact secrets and private media paths from logs/support bundles.
 - Disable browser input navigation to local files/internal networks by default.
 - Treat media files, captions, fonts, title packages, and project bundles as
   untrusted input.
-- Verify signed updates and plugins before load.
+- Verify signed updates and plugins before load. Neither is done today.
 
-The Web gateway's per-install local root CA (`--web-tls`) carries critical
-X.509 name constraints that permit only the private, carrier-grade NAT,
-link-local, and loopback address ranges, the `.local`, `localhost`,
-`home.arpa`, and `.internal` names, and the host names and addresses the
-gateway had when the root was made. A phone that installed the root
-therefore rejects any certificate a stolen root key mints for a public site
-(WebPKI-verified in unit tests). Roots made before the constraints are kept,
-never silently replaced, and stay unconstrained until the operator removes
-them. Over HTTPS the gateway sends a one-week `Strict-Transport-Security`
-(this host only, no `includeSubDomains` or `preload`) for DNS names its
-certificate names, never for addresses, `localhost`, or plain HTTP, and its
-pages forbid framing, MIME sniffing, and referrers.
+With `--web-tls` the daemon makes its own certificate authority. Each device has to
+trust it once ([instructions](../../blood/apps/freemixd/WEB_HTTPS.md)). The authority
+is not limited to local names, so whoever steals its key can make a certificate that
+those devices accept for any site. Keep its folder private.
 
-Network-facing listeners bound their abuse. An RTMP ingest listener locks out
-a peer address (an IPv6 peer by its `/64` prefix) that presents a wrong stream
-key three times in a row, for 1 s doubling per further failure up to 300 s,
-closes a locked-out connection before starting any decoder, remembers at most
-1024 addresses, and logs each lockout (`FREEMIXD_NETWORK_LOCKOUT`) without the
-key tried. The Web gateway lets one non-loopback peer address hold at most 8
-of its 24 connection threads at once and closes the next connection before any
-handshake.
+Every door that a network can reach shall have limits that hold before sign-in. The
+[review brief](../../blood/SECURITY_REVIEW.md) lists them all. Some examples:
 
-Stream keys, SRT stream IDs, and SRT passphrases never appear on a media
-child's command line on Unix, where any local user can read it
-(`/proc/<pid>/cmdline`, `ps`): network input children read their URL from a
-`concat` script on stdin, and stream output children read the secret protocol
-options from a preset on stdin (`-fpre /dev/stdin`). Windows, which does not
-show other users' command lines, still passes the output key in argv.
+- The web door with TLS takes 96 connections: 64 from one address, and 16 from one
+  address that have said nothing.
+- Five different wrong tokens a minute from one address make it wait.
+- RTMP publishing takes 16 connections, 8 of them without a proven key.
+- Wrong LiveLAN PINs lead to a lockout of 60 s that grows to an hour.
+
+OMT and vMix over TCP have no sign-in in their protocols. vMix TCP is open on the
+local machine only. OMT outputs can be watched by anybody who reaches them.
+
+Stream keys, camera logins and SRT passphrases shall never appear in a process's
+arguments, a log, the project, the journal or a support bundle. FFmpeg gets them on
+standard input. Access tokens can be given as arguments, where every user of the
+machine can read them; the daemon warns about it.
 
 ## 3. Roles and dangerous actions
 
@@ -76,26 +77,20 @@ Dangerous actions include:
 They require both permission and the configured confirmation policy. Automation
 can receive narrowly scoped preauthorization; it is auditable and revocable.
 
-Automation never escalates a session's authority. Running a project script
-(`RC-011`) or firing a cue (`RC-017`) requires, besides its own `transition`
-permission, the permission every action it will perform would need as a
-direct command, checked before anything is applied and refused
-`permission_denied` naming the missing permission. A script is checked
-against the run planned on a copy of the show, so its dynamic branches are
-covered; a cue GO is checked for the whole chain it arms (waits and
-auto-follows), which the daemon's cue clock later runs on that up-front
-authority; and an edit to a list whose chain is armed needs whatever
-permission it adds to that chain. A cue step that runs a script may run on a
-later frame whose show (and so the script's branches) is unknown when the
-chain is armed, so the GO needs the permission of every action verb the
-script holds in any branch; an edit of a script an armed chain runs needs
-whatever permission its new verbs add, and a script a cue runs cannot be
-removed. A script that waits (Protocol 2.62) runs its later parts on the
-authority's clock against a show unknown when it starts, so a direct run of
-it likewise needs the permission of every action verb its source holds, up
-front; a running script cannot be edited until its run ends or is stopped.
-Scripts cannot fire cues or other scripts, so automation never
-nests deeper than a cue running one script.
+Automation never raises a session's authority. Running a script, firing a cue or
+firing a shortcut needs the `transition` permission, and also the permission that
+each of its actions would need as a direct command. This is checked before anything
+is applied. A refusal is `permission_denied`.
+
+- For a script, all actions in its source count, also those in a branch that will not
+  run.
+- For a cue, the waits, follow-ups and cues that its GO sets off count.
+- Timers that were running before a restart come back held. They run with the rights
+  of whoever confirms them.
+
+The limits that an operator sets for an agent (`freemix-cli mcp` grants) are checked
+in that program and not in the daemon. They stop a mistaken agent, not a hostile one
+that holds the token.
 
 ## 4. Guest and browser isolation
 
@@ -110,31 +105,35 @@ explicitly allowed.
 
 ## 5. Plugin isolation
 
-Plugin classes:
+Extension classes:
 
-1. Wasm components for automation/data/control with declared filesystem,
-   network, clock, and command capabilities; memory, fuel, and deadline limits.
-2. Validated WGSL shader packages with bounded resources and no arbitrary native
-   GPU API.
-3. Native device/codec plugins behind a versioned C ABI, out of process by
-   default, with platform shared-surface bridges when zero-copy is required.
-4. Real-time DSP plugins in a dedicated shared-memory host with a fixed
-   one-audio-block latency, preallocated rings, deadline reporting, crash bypass
-   ramp, and plugin-latency compensation. Audited built-in DSP may run in
-   process; third-party in-process mode is an explicit unsafe low-latency
-   deployment profile, never the default.
+1. WebAssembly scripts for automation. They declare what they need and run in an
+   interpreter written in Blood, with limits on fuel, memory and size. This exists.
+   Nobody outside has reviewed it.
+2. Shader packages with bounded resources and no other access to the GPU. This does
+   not exist.
+3. Device adapters, each in a process of its own.
+4. Real-time audio plugins in a host process with a deadline, a bypass when they
+   crash, and compensation of their latency. Built-in audio processing runs inside
+   the daemon. Third-party code never does.
 
 Plugins submit commands; they cannot mutate engine state directly. Plugin state
 is namespaced and versioned. A crash, timeout, protocol violation, or excessive
 resource use quarantines only that plugin and activates bypass/fallback.
+
+**Processes are separated, but most are not sandboxed.** A native plugin is trusted
+code. FFmpeg runs as the daemon's own account, also for the video of guests, and can
+read what the daemon can read, the access tokens included. `freemix.confine` can
+limit a process with Landlock and passes its tests, but no program uses it yet. This
+is the most important open item.
 
 ## 6. Project and media safety
 
 - Project manifests and journals are checksummed and size-limited.
 - Bundle extraction rejects traversal, symlink escape, device files, and zip
   bombs.
-- Media probing/decoding runs with resource limits; risky parsers may run out of
-  process.
+- Files are read first by a child process with limits on time and memory. If the
+  child dies, the file is refused. The daemon then reads the same bytes itself.
 - Fonts and title packages are validated before production use.
 - Asset URLs have allowlists, timeouts, response-size limits, and cache policy.
 - Database/data-source credentials remain secret references.
@@ -152,7 +151,7 @@ resource use quarantines only that plugin and activates bypass/fallback.
 
 ## 8. Watchdogs and recovery
 
-Internal heartbeats monitor audio callback progress, render ticks, encoder
+Internal heartbeats shall monitor audio callback progress, render ticks, encoder
 progress, recorder write progress, and control responsiveness. A process
 supervisor restarts a dead engine only under explicit service policy; it does
 not blindly restart-loop into device contention.
@@ -162,7 +161,7 @@ Recovery levels:
 1. restart failed source/sink;
 2. bypass failed effect/plugin;
 3. rebuild graph plan;
-4. recreate GPU device;
+4. restart the renderer process and its GPU device, with the CPU renderer meanwhile;
 5. controlled engine restart with project journal;
 6. manual intervention after a bounded attempt count.
 
@@ -177,7 +176,7 @@ telemetry leaves the machine and keeps it disabled without consent.
 
 ## 10. Security release gate
 
-Before public release:
+Before public release (none of these is complete):
 
 - threat model updated for the release surface;
 - dependency and license audit complete;

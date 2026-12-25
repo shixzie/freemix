@@ -2,27 +2,31 @@
 
 [Specification index](README.md)
 
-## 1. Quality model
+Last updated: 2026-12-25
 
-Testing is layered:
+Sections 1 to 7 are requirements. Section 8 says which tools exist and section 9
+what was measured.
 
-1. Pure domain tests for commands, revisions, routing, and graph
-   validation.
-2. Deterministic simulated-clock tests for scheduling, transitions, playback,
-   drift, and replay.
-3. Signal tests with generated video/audio/timecode patterns.
-4. Backend contract tests shared by every source, sink, codec, and GPU adapter.
-5. Golden image/audio tests for composition, color, effects, and DSP.
-6. Hardware-in-the-loop certification.
-7. End-to-end operator scenarios.
-8. Long-running soak, impairment, and recovery tests.
+## 1. Kinds of test
 
-Every parity item links to at least one test ID and applicable capability
-profile.
+1. Tests of commands, revisions, routing and plans without devices.
+2. Tests with a simulated clock for scheduling, transitions, playback, drift and
+   replay.
+3. Signal tests with generated video, audio and timecode.
+4. One contract test for each kind of source, sink, codec and GPU renderer.
+5. Picture and sound tests against a reference, for composition, colour, effects
+   and audio processing.
+6. Tests of the built daemon with real files, protocols and other programs.
+7. Tests with real hardware.
+8. Tests by people who operate a show.
+9. Long runs, damaged networks and recovery.
 
-## 2. Reference performance profiles
+Every row of the feature list shall name at least one test. Such a test is evidence
+for a part of the row. It is not acceptance of the row.
 
-These are acceptance workloads, not minimum hardware claims.
+## 2. Reference shows
+
+These are loads for acceptance, not minimum requirements. No machine has passed one.
 
 ### Profile A: HD studio
 
@@ -35,9 +39,9 @@ These are acceptance workloads, not minimum hardware claims.
 - four ISO recordings;
 - native studio UI and one remote multiview.
 
-Pass: zero Program audio discontinuities, no sustained A/V sync error above
-20 ms, no output frame drops caused by FreeMix after warm-up, and bounded memory
-over a 4-hour run on certified reference hardware.
+Pass: zero Program audio discontinuities, no sustained A/V sync error above 20 ms,
+no output frame drops caused by FreeMix after warm-up, and bounded memory over a
+4-hour run on certified reference hardware.
 
 ### Profile B: UHD production
 
@@ -47,8 +51,8 @@ over a 4-hour run on certified reference hardware.
 - UHD Program record, UHD external output, HD stream rendition;
 - scopes at reduced cadence.
 
-Pass thresholds are certified per GPU/codec/device combination. The UI must
-report if the chosen machine cannot meet the profiled budget before air.
+Pass thresholds are certified for each combination of GPU, codec and device. The UI
+must say before air if the machine cannot meet the budget.
 
 ### Profile C: replay
 
@@ -58,15 +62,20 @@ report if the chosen machine cannot meet the profiled budget before air.
 - simultaneous event creation, variable-speed playback, highlight export;
 - separate storage groups.
 
-Pass: recording remains continuous during playback/export; event marks remain
-within one source frame of intended timestamps; storage backpressure is visible
-before loss.
+Pass: recording stays continuous during playback and export; event marks stay within
+one source frame of the intended time; storage pressure is visible before loss.
 
-## 3. Latency budgets
+## 3. Frame time and latency
 
-For a directly captured 1080p60 camera to display on certified hardware, the
-engine target is approximately two output frames excluding source and display
-latency. Budget:
+**The frame-time targets are targets for the GPU renderer.** A frame has 33.3 ms at
+30 pictures a second and 16.7 ms at 60. The GPU renderer is not connected to the
+daemon and has never run on a real graphics card, so no target is met or missed yet.
+
+Every frame time in the ledger comes from the CPU renderer. Those are figures of the
+fallback. They must be named so wherever they are quoted.
+
+For a 1080p60 camera to a display on certified hardware, the target is about two
+output frames, without the latency of the camera and the display:
 
 | Stage | Target |
 |---|---:|
@@ -74,103 +83,140 @@ latency. Budget:
 | GPU effects/composition | <= 0.5 frame GPU execution |
 | Output queue/presentation | <= 1 frame typical |
 
-Remote, browser, decode, deinterlace, frame-rate conversion, plugin, and encode
-paths add explicit measured latency. Test results report median, p95, p99, and
-max rather than one average.
+Remote, browser, decode, deinterlace, rate conversion, plugin and encode paths add
+latency, which shall be measured. Results give the median, p95, p99 and maximum, not
+one average.
 
-Audio round-trip and video-to-audio sync are measured separately. Audio target
-block size is adapter/capability dependent; the engine must remain stable under
-the smallest certified buffer.
+Audio round trip and audio-to-video sync are measured apart. The audio block size
+depends on the device. The engine must be stable at the smallest certified size.
 
-## 4. Deterministic media fixtures
+## 4. Generated test media
 
-Fixture generators produce:
+Generators shall produce:
 
-- frame number, timestamp, cadence, color bars, ramps, gamut/range patches;
-- alpha/key edges and premultiplication traps;
+- frame number, timestamp, cadence, colour bars, ramps, gamut and range patches;
+- key edges and premultiplication traps;
 - interlaced moving wedges and field-order markers;
 - HDR metadata and transfer ramps;
-- per-channel audio impulses, sweeps, phase, silence, loudness, and drift;
-- corrupt timestamps, missing frames, clock jumps, and discontinuities;
-- replay camera slates with common event flash/audio pop.
+- audio impulses, sweeps, phase, silence, loudness and drift for each channel;
+- damaged timestamps, missing frames, clock jumps and discontinuities;
+- camera slates with a common flash and pop, for replay.
 
-Tests compare frame hashes only for bit-stable paths; GPU/color tests use
-well-defined numerical tolerances and structural metrics.
+Frames are compared by hash only where the path is bit-exact. Other pictures use a
+stated tolerance.
 
-## 5. Backend conformance suite
+## 5. Contract tests
 
-Every source adapter must pass enumerate/open/start/stop/reopen, format
-negotiation, timestamps, signal loss/recovery, hot-plug, queue overflow, and
-resource-leak tests.
+Every source shall pass: list, open, start, stop, reopen, format choice, timestamps,
+signal loss and return, hot-plug, queue overflow and leak tests.
 
-Every sink must pass start, backpressure, drain, stop, restart, format rejection,
-device loss, timestamp continuity, and error-reporting tests.
+Every sink shall pass: start, backpressure, drain, stop, restart, refused format,
+device loss, timestamp continuity and error reports.
 
-Every codec must pass capability truthfulness, flush, seek/discontinuity,
-color/audio metadata, hardware session exhaustion, and software fallback tests.
+Every codec shall pass: true capability reports, flush, seek, colour and audio
+metadata, used-up hardware sessions and software fallback.
 
-## 6. Network impairment
+The GPU renderer shall pass: the same picture as the CPU renderer within the stated
+tolerance, for every shader, on each of the three systems.
 
-Automated tests inject latency, jitter, reordering, duplication, packet loss,
-bandwidth reduction, disconnect, DNS change, NAT/TURN, and certificate expiry.
-They assert:
+## 6. Damaged networks
 
-- control commands are idempotent and ordered;
-- SRT/WebRTC/RTMP behavior matches configured recovery;
-- previews degrade without affecting Program;
-- guests preserve identity and mix-minus on reconnect; and
-- stream/record sinks fail independently.
+Tests shall add delay, jitter, reordering, duplicates, loss, less bandwidth,
+disconnects, DNS changes, NAT/TURN and expired certificates. They check that:
 
-## 7. Reliability and soak
+- control commands are ordered, and a repeated one acts once;
+- SRT, WebRTC and RTMP recover as configured;
+- previews get worse without harm to Program;
+- guests keep their identity and mix-minus after a reconnect; and
+- streams and recordings fail independently.
 
-- 24-hour baseline show with periodic switching, title/data updates, and
-  destination reconnects.
-- 72-hour headless idle/on-air cycle for release candidates.
-- Repeated 1,000 project loads/graph swaps in simulation.
-- Repeated UI and plugin-host crashes while engine stays on air.
-- GPU device-loss injection where backend permits.
-- Crash injection before/after journal append, command acknowledgement,
-  preparation, scheduling, and per-domain realization; irreversible actions
-  never repeat.
-- Multi-clock graph activation where one domain realizes late or fails.
-- Local shared-handle preview resize, client death, daemon restart, lease
-  timeout, and GPU-adapter mismatch.
-- External-image import/export fence correctness under producer and consumer
-  cancellation.
-- Real-time allocation, blocking lock, syscall, and deadline detectors on audio
-  and render paths.
-- DSP/native plugin missed-deadline and crash tests with click-free bypass and
-  correct delay compensation.
-- Long-run reconciliation where desired revision and realized generations
-  intentionally diverge, supersede, recover, and converge.
-- Disk slow/full/unplug and process-kill during every recording container.
-- Hot-plug loops for displays, audio, cameras, and controllers.
-- Memory, handle, thread, GPU allocation, and journal growth remain bounded.
+## 7. Reliability
 
-## 8. Performance tooling
+- A 24-hour show with switching, title and data updates and reconnects.
+- A 72-hour run without a UI for a release candidate.
+- 1,000 project loads in simulation.
+- Repeated crashes of the UI and the plugin host while the show is on air.
+- Loss of the GPU device and of the renderer process.
+- A crash before and after each step of a command. An action that cannot be undone
+  must never run twice.
+- Outputs of several clocks, where one starts late or fails.
+- No allocation, waiting lock or blocking system call in an audio callback.
+- A plugin that is late or crashes, with a bypass that does not click.
+- A slow, full or removed disk, and a killed process, for every recording format.
+- Hot-plug loops for displays, audio, cameras and controllers.
+- Memory, handles, threads and the journal stay bounded.
 
-Release builds include low-overhead counters for:
+The longest recorded run of the built daemon is two hours, on an earlier version.
 
-- per-node CPU time and queue depth;
-- GPU pass time and memory pools;
-- capture/decode/render/encode/sink timestamps;
-- audio callback max time, underruns, drift correction;
-- recorder throughput/fsync and projected capacity;
-- network queue/loss/retransmit/RTT;
-- UI command-to-accept and command-to-realize time.
+## 8. Gates and tools
 
-Support traces are ring-buffered and can be frozen on an alert without doing
-blocking work on media threads.
+Run these from `blood/`. They need Blood 0.0.19 and Clang 16 or newer. Always name
+the packages and a compiler database of your own.
 
-## 9. CI and release gates
+| Gate | What it judges |
+|---|---|
+| `blood check --db DB PACKAGE...` | Types, effects and dependencies, also in code that no test calls. |
+| `blood test --db DB PACKAGE` | The tests of a package. |
+| `freemix-verify check ..` | The ledger: manifests, roadmap and coverage table agree. |
+| `freemix-verify deps ..` | The dependency rules between packages. |
+| `freemix-verify matrix ..` | Writes the [coverage table](../../blood/coverage.md) again. |
+| `freemix-verify run .. DB ID...` | Runs the tests that a feature row cites, for 1 to 16 rows. |
+| `tools/e2e/*.sh` | Scripts against built programs. [MANIFEST.tsv](../../blood/tools/e2e/MANIFEST.tsv) lists each with its programs, packages, time and needs. |
+| `tools/e2e/quality.sh` | bandage and `blood lint`. A finding that is not in the baselines fails. |
+| `tools/e2e/mem_daemon.sh` | Builds the daemon within a memory limit of 11,264 MiB. |
 
-- Formatting, lint, docs, dependency-policy, unsafe-audit, and license jobs.
-- Foundation tests on every PR.
-- Simulated engine and GPU reference tests on every PR.
-- Native GPU/backend matrix nightly.
-- Vendor hardware lab before release.
-- Feature-powerset and minimal-build checks weekly.
-- Exact-current project/protocol contract coverage.
-- Installer, update, rollback, signing, and SBOM checks.
-- No known P0/P1 parity loss, unexplained performance degradation over 5%,
-  or untriaged soak failure at release.
+Rules for reading results:
+
+- A script that lacks something prints `NEEDS` and ends with 77. That is not a pass.
+- FFmpeg tests skip without `ffmpeg` and `ffprobe`. Set `FM_REQUIRE_FFMPEG=1` when
+  that must fail.
+- Six tests are refused on Linux by design.
+- Tests cover only the current protocol (2.200) and project schema (118).
+- Some scripts have no recorded pass on the present tree. The ledger names them.
+
+**CI.** `.github/workflows/blood.yml` judges a change with `fmci`
+([README](../../blood/tools/ci/README.md)) on boat machines. It needs a secret, and
+it has never run. `.github/workflows/tools.yml` needs no secret. It runs the tests of
+the CI tools and refuses Rust files.
+
+## 9. State of the evidence
+
+Linux x64 is the only system built and tested. Windows, macOS and arm64 are in
+progress: macOS code is type-checked, and there is no evidence for the others.
+
+In one run of the frozen tree 8,554 of 8,561 tests passed. The seven others passed
+when run alone. The quality gate was red shortly before that freeze.
+
+The ledger has 106 rows: 85 `exercised`, 20 `adapter`, 1 `model`. No row is accepted
+as finished. Each states its gap.
+
+Not done at all: a real graphics card, a physical capture or output card, a Studio
+window used by a person, and an independent security review.
+
+## 10. Counters
+
+The daemon shall measure, at low cost:
+
+- time and queue depth of each stage;
+- GPU pass times and memory;
+- capture, decode, render, encode and sink times;
+- longest audio callback, underruns and drift correction;
+- recorder throughput and time until the disk is full;
+- network queue, loss, retransmission and round trip;
+- time from command to acceptance and to effect.
+
+Frame times, alerts and machine counters exist on Linux. GPU counters do not. FFmpeg
+does not give the round trip of an SRT link.
+
+## 11. Release gates
+
+Before a public release:
+
+- all gates of section 8 pass on the released commit;
+- `fmci` runs on every change;
+- the GPU renderer passes on real cards on each supported system;
+- capture and output hardware is tested in a lab;
+- the profiles of section 2 that the release claims have passed;
+- installer, update, rollback, signing and the list of components are checked;
+- licences are complete, and the independent security review is done; and
+- no known loss of a P0 or P1 feature and no unexplained slowdown over 5 % is open.
