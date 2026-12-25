@@ -29,7 +29,10 @@ DEPS = '/opt/fm/deps'
 JOBS = {}
 SLOTS = {}
 SLOTS_LOCK = threading.Lock()
-ENV = dict(os.environ, PATH='/root/.blood/bin:' + os.environ['PATH'], HOME='/root', BLOOD_JOBS=os.environ.get('FM_BLOOD_JOBS', '12'))
+ENV = dict(os.environ, PATH='/root/.blood/bin:' + os.environ['PATH'], HOME='/root', BLOOD_JOBS=os.environ.get('FM_BLOOD_JOBS', '12'),
+           BLOOD_TOOLCHAIN_AUTO='0')   # Otherwise `blood` downloads any version that is asked for.
+TOOLCHAINS = '/root/.blood/toolchains'
+VERSION = re.compile(r'^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$')
 NAME = re.compile(r'^[a-z0-9][a-z0-9_-]{0,40}$')
 MEMBER = re.compile(r'^(pkgs|apps)/[a-z0-9_-]+$')
 EXTRA = {'--engine vm', '--engine native', '--all-errors', ''}
@@ -172,8 +175,40 @@ def sh(cmd, cwd, timeout, env=ENV):
     return p.returncode, p.stdout.decode('utf-8', 'replace')
 
 
-def fetch_packages(base, work):
+def compiler(asked, base, work):
+    """The Blood version of a job and its environment. The caller's choice (blood=X.Y.Z), else the tree's own pin (`toolchain:` in workspace.blood),
+    else the image's default. It is then fixed for the whole job, so that a script which leaves the tree does not fall back to the default."""
+    env = dict(ENV, BLOOD_CACHE_DIR=os.path.join(base, 'cache'), BLOOD_CACHE_MAX_GB='8')
+    if asked:
+        env['BLOOD_TOOLCHAIN'] = asked
+    code, out = sh(['blood', '--version'], work, 60, env)
+    found = re.search(r'^blood ([0-9.]+) ', out, re.M)
+    if code != 0 or not found or (asked and found.group(1) != asked) or not os.path.isdir(os.path.join(TOOLCHAINS, 'v' + found.group(1))):
+        raise RuntimeError('Blood %s is not on this machine (here: %s). %s' % (asked or 'of the pin', ', '.join(sorted(os.listdir(TOOLCHAINS))), out[-300:]))
+    env['BLOOD_TOOLCHAIN'] = found.group(1)
+    return found.group(1), env
+
+
+def store(base, version):
+    """One database for each compiler: a store of another version is built again from nothing at every change."""
+    return os.path.join(base, 'db' if version == '0.0.19' else 'db-' + version)
+
+
+def fetch_packages(base, work, version, env):
     """The packages that package.lock names: from the image if it has them, else fetched. Again whenever the lock file changes."""
+    if version != '0.0.19':   # Since 0.0.23 they are read from the cache folder, no longer from .blood/pkgs.
+        with open(os.path.join(work, 'package.lock'), 'rb') as f:
+            want = version + ' ' + hashlib.sha256(f.read()).hexdigest()
+        mark = os.path.join(base, 'fetched-%s.lock' % version)
+        shutil.rmtree(os.path.join(work, '.blood'), ignore_errors=True)
+        if os.path.isfile(mark) and open(mark).read() == want and os.path.isdir(os.path.join(env['BLOOD_CACHE_DIR'], 'v1', 'pkgs')):
+            return
+        code, out = sh(['blood', 'pkg', 'fetch'], work, 600, env)
+        if code != 0:
+            raise RuntimeError('pkg fetch failed: ' + out[-800:])
+        with open(mark, 'w') as f:
+            f.write(want)
+        return
     with open(os.path.join(work, 'package.lock'), 'rb') as f:
         want = hashlib.sha256(f.read()).hexdigest()
     mark, pkgs = os.path.join(base, 'fetched.lock'), os.path.join(work, '.blood', 'pkgs')
@@ -192,7 +227,7 @@ def fetch_packages(base, work):
         f.write(want)
 
 
-def run(job, slot, mode, members, filters, extra, body, declared=0, port=0):
+def run(job, slot, mode, members, filters, extra, body, declared=0, port=0, asked=''):
     with slot_lock(slot):
         base = os.path.join(ROOT, slot)
         work = os.path.join(base, 'blood')
@@ -216,24 +251,27 @@ def run(job, slot, mode, members, filters, extra, body, declared=0, port=0):
             if code != 0:
                 raise RuntimeError('rsync failed: ' + out[-400:])
             shutil.rmtree(fresh, ignore_errors=True)
-            fetch_packages(base, work)
+            version, env = compiler(asked, base, work)
+            JOBS[job]['blood'] = version
+            db = store(base, version)
+            fetch_packages(base, work, version, env)
             whole = not members
             if not members and mode in ('check', 'test'):
                 members = sorted(d for k in ('pkgs', 'apps') for d in (k + '/' + n for n in os.listdir(os.path.join(work, k)))
                                  if os.path.isdir(os.path.join(work, d)) and not d.endswith('/_deps'))
-            env = dict(ENV, FM_JOB=job)
+            env['FM_JOB'] = job
             bindir = os.path.join(base, 'bin')
             os.makedirs(bindir, exist_ok=True)
             if mode == 'build':
                 # members[0] is the entry symbol, filters[0] the output name.
-                cmd = ['blood', 'build', '--db', os.path.join(base, 'db'), *os.environ.get('FM_BUILD_FLAGS', '').split(), members[0], '-o', os.path.join(bindir, filters[0])]
+                cmd = ['blood', 'build', '--db', db, *os.environ.get('FM_BUILD_FLAGS', '').split(), members[0], '-o', os.path.join(bindir, filters[0])]
             elif mode == 'script':
                 cmd = ['sh', members[0]]
-                ENV_RUN = dict(env, FM_BIN=bindir, FM_WORK=os.path.join(base, 'scratch'))
+                ENV_RUN = dict(env, FM_BIN=bindir, FM_WORK=os.path.join(base, 'scratch'), QUALITY_DB=db)
                 shutil.rmtree(ENV_RUN['FM_WORK'], ignore_errors=True)
                 os.makedirs(ENV_RUN['FM_WORK'])
             else:
-                cmd = ['blood', mode, '--db', os.path.join(base, 'db'), *members]
+                cmd = ['blood', mode, '--db', db, *members]
                 for f in filters:
                     cmd += ['-k', f]
                 if extra:
@@ -334,6 +372,8 @@ class H(http.server.BaseHTTPRequestHandler):
             bad = bad or len(members) != 1 or not SCRIPT_FILE.match(members[0])
         else:
             bad = True
+        asked = q.get('blood', [''])[0]
+        bad = bad or bool(asked and not VERSION.match(asked))
         declared = q.get('weight', ['0'])[0]
         bad = bad or not re.fullmatch(r'[0-9]{1,6}', declared)
         if bad:
@@ -347,7 +387,7 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(400, {'error': 'upload damaged on the way (size or checksum differs); send the command again'})
         job = uuid.uuid4().hex
         JOBS[job] = {'state': 'unpacking', 'code': None, 'seconds': 0, 'output': '', 'port': self.server.server_port}
-        threading.Thread(target=run, args=(job, slot, mode, members, filters, extra, body, int(declared), self.server.server_port), daemon=True).start()
+        threading.Thread(target=run, args=(job, slot, mode, members, filters, extra, body, int(declared), self.server.server_port, asked), daemon=True).start()
         self.reply(200, {'job': job})
 
 

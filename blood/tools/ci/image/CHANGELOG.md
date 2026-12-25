@@ -2,6 +2,11 @@
 
 A new image is a new number, a line here and new lock files, reviewed like code. An image is never changed in place.
 
+## Laid over image 4 by `machine.sh` (25 Dec 2026), to be part of image 5
+- Blood 0.0.23 next to 0.0.19 (`toolchains`, `toolchain.sh`). 0.0.19 stays the default.
+- `jobserver.py`: a job chooses its compiler (`blood=X.Y.Z`), else the tree's pin decides. Each version has its own database and packages in the slot's
+  folder. A version that is not on the machine is an error; `blood` no longer downloads it by itself.
+
 ## 4 (25 Dec 2026)
 - `jobserver.py`: image 3 answered 502 to every `script` job, because one name stood for two things. Now each kind of job is sent over HTTP in `test_jobserver.py`,
   and the self-test starts the image's own server and gives it scripts before anything is saved.

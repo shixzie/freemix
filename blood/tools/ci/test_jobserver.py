@@ -101,9 +101,9 @@ class Requests(unittest.TestCase):
                     return error.code
 
             try:
-                for query in ("mode=check&pkgs=", "mode=test&pkgs=pkgs/clock", "mode=build&pkgs=freemixd_main.main&k=freemixd", "mode=script&pkgs=tools/e2e/quality.sh"):
+                for query in ("mode=check&pkgs=", "mode=test&pkgs=pkgs/clock", "mode=build&pkgs=freemixd_main.main&k=freemixd", "mode=script&pkgs=tools/e2e/quality.sh&blood=0.0.23"):
                     self.assertEqual(send(query), 200, query)
-                for query in ("mode=script&pkgs=/etc/passwd", "mode=script&pkgs=tools/e2e/../x.sh", "mode=shell&pkgs=x"):
+                for query in ("mode=script&pkgs=/etc/passwd", "mode=script&pkgs=tools/e2e/../x.sh", "mode=shell&pkgs=x", "mode=check&pkgs=&blood=latest"):
                     self.assertEqual(send(query), 400, query)
                 self.assertEqual(send("mode=check&pkgs=", "wrong"), 403)
             finally:
@@ -111,6 +111,30 @@ class Requests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
         self.assertEqual(sorted(taken), ["build", "check", "script", "test"])
+
+
+class Compilers(unittest.TestCase):
+    def test_the_choice_the_pin_and_a_version_that_is_not_there(self):
+        with tempfile.TemporaryDirectory() as base:
+            os.makedirs(os.path.join(base, "bin"))
+            js.TOOLCHAINS, path, old = os.path.join(base, "t"), os.path.join(base, "bin", "blood"), js.ENV
+            for v in ("v0.0.19", "v0.0.23"):
+                os.makedirs(os.path.join(js.TOOLCHAINS, v))
+            with open(path, "w") as file:   # Like the real one: the variable, else the pin.
+                file.write("#!/bin/sh\necho \"blood ${BLOOD_TOOLCHAIN:-$(cat pin)} (#0)\"\n")
+            os.chmod(path, 0o755)
+            js.ENV = dict(old, PATH=os.path.join(base, "bin") + ":" + old["PATH"])
+            try:
+                for pin, asked, want in (("0.0.19", "", "0.0.19"), ("0.0.23", "", "0.0.23"), ("0.0.19", "0.0.23", "0.0.23"), ("0.0.23", "0.0.19", "0.0.19")):
+                    with open(os.path.join(base, "pin"), "w") as file:
+                        file.write(pin)
+                    version, env = js.compiler(asked, base, base)
+                    self.assertEqual((version, env["BLOOD_TOOLCHAIN"]), (want, want))
+                with self.assertRaisesRegex(RuntimeError, "0.0.21 is not on this machine"):
+                    js.compiler("0.0.21", base, base)
+            finally:
+                js.ENV = old
+        self.assertNotEqual(js.store("x", "0.0.19"), js.store("x", "0.0.23"))
 
 
 class Keys(unittest.TestCase):

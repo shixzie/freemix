@@ -26,5 +26,11 @@ start() {
 # After a resume the provider makes the old container again, at a moment of its own: it may come between these two commands, so they are repeated.
 # The label keeps the provider from restarting the new one while it restores volumes.
 n=0; until docker rm -f fm >/dev/null 2>&1; start; do n=$((n + 1)); [ "$n" -lt 12 ] || { cat $H/run.log >&2; exit 1; }; sleep 5; done
+# Newer than the image: the job server that machine.sh sent along, and Blood releases (`VERSION SHA256` on a line) next to the image's own.
+if [ -s $H/jobserver.py ]; then docker cp -q $H/jobserver.py fm:/opt/fm/jobserver.py; fi
+if [ -s $H/toolchains ]; then
+    docker cp -q $H/toolchain.sh fm:/opt/fm/toolchain.sh
+    while read -r version sum; do docker exec fm sh /opt/fm/toolchain.sh "$version" "$sum" </dev/null; done <$H/toolchains
+fi
 docker exec -i fm sh /opt/fm/serve.sh "$flags" "$most" <"$key"
 rm -f "$key"

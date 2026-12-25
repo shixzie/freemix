@@ -30,9 +30,9 @@ for l in open(sys.argv[1]):
     echo "machine $id"
 else say boat network set "$id" --inbound open --wait; fi
 on 60 'umask 077; : >fm/key'
-say boat files put "$id" "$here/up.sh" /home/user/fm/up.sh   # The tree's own, which may be newer than the image.
+for f in up.sh jobserver.py toolchain.sh toolchains; do say boat files put "$id" "$here/$f" "/home/user/fm/$f"; done   # The tree's own, which may be newer than the image.
 say boat files put "$id" "$key" /home/user/fm/key
-on 300 "sh fm/up.sh '$flags' $most"
+on 600 "sh fm/up.sh '$flags' $most"
 say boat network set "$id" --inbound boat-only --wait
 for port in 8791 8792; do
     say boat host "$id" "$port" --localhost --public --json
