@@ -22,6 +22,8 @@ pub const DTLS_FINISHED: u8 = 20
 
 pub const DTLS_SUITE: u16 = 0xc02b
 priv const DTLS_SIGNATURE: u16 = 0x0403
+/// rsa_pkcs1_sha256, only from them.
+priv const DTLS_SIGNATURE_RSA: u16 = 0x0401
 
 /// Fatal alert descriptions this side sends (RFC 5246 §7.2).
 @derive(Copy, Eq, Show)
@@ -357,14 +359,24 @@ pub fn dtls_server_key_exchange(identity: DtlsIdentity, client: [u8; 32], server
     params.into_vec()
 }
 
-/// Asks for an ECDSA certificate and a P-256/SHA-256 signature, from any issuer.
-pub fn dtls_certificate_request() -> Vec<u8> { [1, 64, 0, 2, 0x04, 0x03, 0, 0] }
+/// Asks for an ECDSA certificate with a P-256/SHA-256 signature, or for an RSA one with PKCS #1 and SHA-256, from any issuer.
+pub fn dtls_certificate_request() -> Vec<u8> { [2, 64, 1, 0, 4, 0x04, 0x03, 0x04, 0x01, 0, 0] }
 
 pub fn dtls_client_point(b: [u8]) -> Vec<u8> fails { DtlsFault } {
     if b.len != 66 || b[0] != 65 { fail DtlsFault.DecodeError }
     let point = b[1..66].to_vec()
     if !tls.ec_point_valid(tls.Curve.P256, point.view_of()) { fail DtlsFault.IllegalParameter }
     point
+}
+
+/// The same as `dtls_check_verify` with an RSA key.
+pub fn dtls_check_verify_rsa(b: [u8], key: DtlsRsaKey, messages: [u8]) -> () fails { DtlsFault } {
+    let c = DtlsCursor { at: 0, end: b.len }
+    if dtls_u16(mut c, b)? != DTLS_SIGNATURE_RSA { fail DtlsFault.IllegalParameter }
+    let len = dtls_u16(mut c, b)?.to_u64()
+    let at = dtls_take(mut c, len)?
+    if c.at != c.end { fail DtlsFault.DecodeError }
+    try { tls.rsa_pkcs1_verify(key.modulus.view_of(), key.exponent.view_of(), tls.HashAlg.Sha256, std.crypto.sha256(messages), b[at..at + len])? } catch { _ => fail DtlsFault.DecryptError }
 }
 
 /// Checks a CertificateVerify body over the handshake messages so far.

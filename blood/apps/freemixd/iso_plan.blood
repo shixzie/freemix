@@ -143,6 +143,7 @@ priv fn plan_iso(
         used.push(move place)
         let spec = sink_spec(p, config, file_target(grant.path, launch.wav == .Some(true), 1)?,
             (launch.kbps ?? 6000).to_u32(), 160)
+        limit_sink(mut spec, p, .Iso, grant.input)
         spec.queue_frames = queue
         // The file grows by one key frame's pictures at a time. Replay gets them sooner, in short pieces.
         spec.keyframe_s = 1

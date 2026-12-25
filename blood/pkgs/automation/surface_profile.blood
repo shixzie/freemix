@@ -30,14 +30,17 @@ pub enum SurfaceProfile {
     /// Mackie HUI, or a controller in its HUI mode: eight faders, knobs, four
     /// letters for each strip, transport and jog. It has no Master fader.
     Hui
+    /// Elgato Stream Deck, Linux only: a key for each input with its name and
+    /// tally. The dials of a Plus are the levels of the first four inputs.
+    StreamDeck
 }
 
-pub const SURFACE_PROFILES: [SurfaceProfile; 8] = [SurfaceProfile.Mackie, .MackieExtender, .XTouch, .ApcMini, .Launchpad, .DjJog, .Shuttle, .Hui]
+pub const SURFACE_PROFILES: [SurfaceProfile; 9] = [SurfaceProfile.Mackie, .MackieExtender, .XTouch, .ApcMini, .Launchpad, .DjJog, .Shuttle, .Hui, .StreamDeck]
 
 pub fn SurfaceProfile.token(p: SurfaceProfile) -> str {
     match p {
         .Mackie => "mackie-control", .MackieExtender => "mackie-extender", .XTouch => "x-touch",
-        .ApcMini => "apc-mini", .Launchpad => "launchpad", .DjJog => "dj-jog", .Shuttle => "shuttle", .Hui => "hui",
+        .ApcMini => "apc-mini", .Launchpad => "launchpad", .DjJog => "dj-jog", .Shuttle => "shuttle", .Hui => "hui", .StreamDeck => "stream-deck",
     }
 }
 
@@ -79,6 +82,24 @@ priv fn ProfileRows.pads(mut p: ProfileRows, u: SurfaceProfileUse, notes: Vec<u8
         let note = "note.1.${notes[i]}"
         if i < u.inputs.len() { p.file.pads.push(SurfaceFilePad { device: p.id.clone(), output: note.clone(), input: u.inputs[i].value, program, preview }) }
         if u.operator && i < u.shortcuts.len() { p.button(note, "shortcut.${u.shortcuts[i]}") }
+    }
+}
+
+/// The profile again leaves a Stream Deck as bright as it is.
+priv fn ProfileRows.kept_brightness(p: ProfileRows, u: SurfaceProfileUse) -> Option<u8> {
+    if !(u.profile is .StreamDeck) { return .None }
+    let .Some(old) = p.file.devices.find({ r => r.id == u.id }) else { return .None }
+    if old.stream_deck == .Some(true) { old.brightness } else { .None }
+}
+
+priv fn ProfileRows.stream_deck(mut p: ProfileRows, u: SurfaceProfileUse) {
+    let notes: Vec<u8> = []
+    for key in 1..=DECK_MAX_KEYS { notes.push(key) }
+    p.pads(u, notes, DECK_PROGRAM, DECK_PREVIEW)
+    for i in 0..4u64 {
+        if i >= u.inputs.len() { break }
+        p.file.encoders.push(SurfaceFileEncoder { device: p.id.clone(), control: "cc.1.${i + 1}", target: "strip.${u.inputs[i].value}", style: "twos-complement" })
+        p.button("note.1.${DECK_PUSH_NOTE.to_u64() + i + 1}", "mute.strip.${u.inputs[i].value}")
     }
 }
 
@@ -176,7 +197,8 @@ priv fn ProfileRows.hui(mut p: ProfileRows, u: SurfaceProfileUse) {
 pub fn SurfaceDocument.use_profile(mut d: SurfaceDocument, u: SurfaceProfileUse) fails { SurfacePlanError } {
     let p = ProfileRows { file: d.file.clone(), id: u.id.clone() }
     let role: str = if u.operator { "operator" } else if u.profile is .DjJog | .Shuttle { "replay" } else { "audio" }
-    let made = SurfaceFileDevice { id: u.id.clone(), midi: .Some(u.midi.clone()), role: role.clone(), launchpad: u.profile is .Launchpad, hui: u.profile is .Hui }
+    let made = SurfaceFileDevice { id: u.id.clone(), midi: .Some(u.midi.clone()), role: role.clone(), launchpad: u.profile is .Launchpad, hui: u.profile is .Hui,
+        stream_deck: if u.profile is .StreamDeck { .Some(true) } else { .None }, brightness: p.kept_brightness(u) }
     saved_without(mut p.file, u.id)
     if p.file.devices.find_index({ r => r.id == u.id }) is .Some(i) { p.file.devices[i] = move made } else { p.file.devices.push(move made) }
     match u.profile {
@@ -207,6 +229,7 @@ pub fn SurfaceDocument.use_profile(mut d: SurfaceDocument, u: SurfaceProfileUse)
             p.lamp("note.1.11", "replay.playing.selected")
             p.lamp("note.1.12", "replay.mark-in")
         }
+        .StreamDeck => p.stream_deck(u)
         .Shuttle => {
             p.file.wheels.push(SurfaceFileWheel { device: p.id.clone(), control: "cc.1.1", does: "jog", style: "twos-complement" })
             p.file.wheels.push(SurfaceFileWheel { device: p.id.clone(), control: "cc.1.2", does: "shuttle", style: "absolute" })

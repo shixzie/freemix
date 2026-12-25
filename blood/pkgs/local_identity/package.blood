@@ -1,6 +1,3 @@
 Package {
     name: "freemix.local_identity"
-    deps: [
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    ]
 }

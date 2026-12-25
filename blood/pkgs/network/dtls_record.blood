@@ -13,6 +13,7 @@ pub const DTLS_GCM_OVERHEAD: u64 = 24
 pub const DTLS_CHANGE_CIPHER_SPEC: u8 = 20
 pub const DTLS_ALERT: u8 = 21
 pub const DTLS_HANDSHAKE: u8 = 22
+pub const DTLS_APPLICATION: u8 = 23
 pub const DTLS_APPLICATION_DATA: u8 = 23
 
 /// A record found in a datagram. `body` starts at `at`.

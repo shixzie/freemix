@@ -61,7 +61,7 @@ await until('connects and reads the document', () => instance.connected && insta
 const data = instance.data
 const list = data.inputs.find((item) => item.list)
 const title = data.inputs.find((item) => item.type === 'GT')
-if (data.majorVersion !== 29 || data.inputs.length !== (mode === 'probe' ? 9 : 5) || data.overlays.length !== 8 || data.transitions.length !== 4) fail('the document it read', data)
+if (data.majorVersion !== 29 || data.inputs.length !== (mode === 'probe' ? 11 : 5) || data.overlays.length !== 8 || data.transitions.length !== 4) fail('the document it read', data)
 if (mode === 'probe' && (list?.list.length !== 3 || !list.list[0].selected || Number.isNaN(list.totalDuration))) fail('the list it read', list)
 if (!title?.text?.[0]?.name.endsWith('.Text') || !input(1).audioBusses?.M || !data.getAudioBus('master')) fail('the inputs it read', data.inputs)
 console.log(`PASS Companion reads FreeMix as vMix ${data.version}: ${data.inputs.length} inputs, ${list ? 'a list, ' : ''}a title, buses, transitions`)

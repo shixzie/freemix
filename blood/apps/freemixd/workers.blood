@@ -1,0 +1,185 @@
+namespace freemixd_main
+
+// The daemon's workers that serve the show for as long as it runs. Each has a thread of its own, so a
+// stalled one holds up nobody else, and all of them start at the one `fork` in `crew_from`.
+//
+// That is what keeps the build going: the compiler solves every `fork` together with all that its
+// function can reach. `run_reactor` can reach the whole show and stops building at 19 of them, with
+// "the request is invalid". A lane here costs an enum value and an arm.
+//
+// A new worker:
+// 1. a value in `CrewLane`, and its arms in `crew_lane`, `crew_watch` and `crew_problem`: the compiler asks for them;
+// 2. a line in `crew_lanes` that says when it runs. One that is off starts no thread;
+// 3. its queue is a `pub shareable` layer, `.Off` by default, provided in `serve_approved` or above;
+// 4. the queue is closed in `close_crew`. That is how the worker learns that it has to end.
+// It may need its queue, files, clocks and processes, and never `ControlSurface`, `TimecodeLine`,
+// `freemix.ingress.Authority` or another host of the show.
+
+@derive(Copy, Eq, Show)
+priv enum CrewLane {
+    Camera, Direct, Publisher, Progress, Scripts, Inputs, Images, Stingers, Titles, Rooms, Grades,
+    Luts, FirstTrial, SecondTrial, Decks, GuestPictures, Phones, Imports
+}
+
+priv struct CrewPlan {
+    root: str
+    native: bool = false
+    cameras: bool = false
+    guests: bool = false
+    imports: bool = false
+    direct: DirectJob
+    publisher: RtmpRecordJob
+    decks: Vec<DeckLaunch> = []
+    sockets: Option<freemix.sip.SipSockets> = .None
+    phones: PhoneLaunch
+    gateway: Gateway
+}
+
+/// The lanes this launch has work for.
+priv fn crew_lanes(plan: CrewPlan) -> Vec<CrewLane> {
+    let lanes: Vec<CrewLane> = [CrewLane.Progress, CrewLane.Scripts, CrewLane.Inputs, CrewLane.Titles, CrewLane.Rooms, CrewLane.Grades, CrewLane.Luts,
+        // Two, so that input which keeps its child busy holds up nobody else's.
+        CrewLane.FirstTrial, CrewLane.SecondTrial].to_vec()
+    if plan.cameras { lanes.push(.Camera) }
+    if !plan.direct.plans.is_empty() { lanes.push(.Direct) }
+    if !plan.publisher.plans.is_empty() { lanes.push(.Publisher) }
+    if plan.native {
+        lanes.push(.Images)
+        lanes.push(.Stingers)
+    }
+    if !plan.decks.is_empty() { lanes.push(.Decks) }
+    if plan.guests { lanes.push(.GuestPictures) }
+    if plan.sockets.is_some() { lanes.push(.Phones) }
+    if plan.imports { lanes.push(.Imports) }
+    lanes
+}
+
+/// What the watch calls a worker that is gone while the show still runs.
+priv fn crew_watch(lane: CrewLane) -> DaemonWorker {
+    match lane {
+        .Camera => .Camera,
+        .Direct => .Direct,
+        .Publisher => .Publisher,
+        .Progress | .Scripts => .Progress,
+        .Inputs => .Input,
+        .Images | .Stingers => .Image,
+        .Titles | .Rooms | .Grades => .Preview,
+        .Luts | .FirstTrial | .SecondTrial | .Decks | .Imports => .Import,
+        .GuestPictures | .Phones => .Guest,
+    }
+}
+
+/// What the daemon ends with when a lane did not end well, and what it says on the way.
+priv fn crew_problem(lane: CrewLane) -> (str, str) {
+    match lane {
+        // A drive may still be active.
+        .Camera => ("PTZ stop unconfirmed", "PTZ stop unconfirmed; check that all cameras stopped"),
+        .Direct => ("direct recording worker failed", "direct recording did not finish cleanly"),
+        .Publisher => ("RTMP recording worker failed", "incoming RTMP recording did not finish cleanly"),
+        .Imports => ("media import cleanup failed", "media import cleanup incomplete; check bundle assets"),
+        .Progress => ("progress writer failed", ""),
+        .Scripts => ("script file writer failed", ""),
+        .Inputs => ("input preparation worker failed", ""),
+        .Images => ("timed image worker failed", ""),
+        .Stingers => ("Stinger worker failed", ""),
+        .Titles => ("title preview worker failed", ""),
+        .Rooms => ("control room picture worker failed", ""),
+        .Grades => ("grade preview worker failed", ""),
+        .Luts => ("LUT worker failed", ""),
+        .FirstTrial | .SecondTrial => ("checking worker failed", ""),
+        .Decks => ("presentation worker failed", ""),
+        .GuestPictures => ("guest picture worker failed", ""),
+        .Phones => ("guest SIP worker failed", ""),
+    }
+}
+
+/// One worker, from start to end. False when it left something undone.
+// lint-ignore unused_needs -- `Env.Snapshot` below needs `std.sys.Env`: the compiler refuses this function without it
+priv fn crew_lane(lane: CrewLane, plan: CrewPlan, resting: std.sync.Atomic<bool>, hanging_up: std.sync.Atomic<bool>) -> bool
+    needs { WorkerWatch, Vetting, freemix.ptz.PtzDesk, DirectControl, RtmpTape, ProgressQueue, ScriptDisk, InputQueue, TimedImageQueue,
+        StingerPasses, TitlePreviewQueue, RoomPictures, GradePreviewQueue, LutQueue, VetDesk, DeckQueue, GuestPictureQueue, ImportQueue,
+        TlsRotation, PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.live_sink.VolumeSys, std.tasks.Tasks,
+        std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    defer WorkerWatch.left(crew_watch(lane))
+    match lane {
+        .Camera => { return ptz_worker_result(resting) },
+        .Direct => { return provide { std.sys.Env.Snapshot } { direct_host(plan.direct) } },
+        .Publisher => { return provide { std.sys.Env.Snapshot } { rtmp_record_host(plan.publisher) } },
+        .Imports => { return provide { freemix.live_sink.Volume.Posix } { import_worker(plan.root) } },
+        .Progress => progress_worker(plan.root),
+        .Scripts => script_disk_worker(plan.root),
+        .Inputs => provide { std.sys.Env.Snapshot, freemix.live_source.FileBirths.System } { input_worker() },
+        .Images => timed_image_worker(),
+        .Stingers => provide { std.sys.Env.Snapshot, freemix.live_source.FileBirths.System, freemix.process.Processes.Posix } {
+            provide { freemix.live_source.Sources.Ffmpeg } { stinger_worker() }
+        },
+        .Titles => title_preview_worker(),
+        .Rooms => room_worker(),
+        .Grades => grade_preview_worker(),
+        .Luts => lut_worker(plan.root),
+        .FirstTrial | .SecondTrial => vet_worker(plan.root),
+        .Decks => provide { std.sys.Env.Snapshot, freemix.process.Processes.Posix, freemix.live_sink.Volume.Posix } { deck_worker(plan.root, plan.decks) },
+        .GuestPictures => guest_picture_worker(),
+        .Phones => {
+            if plan.sockets is .Some(sockets) {
+                provide { std.sys.Env.Snapshot } { phone_worker(sockets, plan.phones, plan.gateway, hanging_up) }
+            }
+        },
+    }
+    true
+}
+
+/// Runs the lanes from `at` on, each on its own thread, until all have ended. Answers with those that failed.
+priv fn crew_from(lanes: [CrewLane], at: u64, plan: CrewPlan, resting: std.sync.Atomic<bool>, hanging_up: std.sync.Atomic<bool>) -> Vec<CrewLane>
+    needs { WorkerWatch, Vetting, freemix.ptz.PtzDesk, DirectControl, RtmpTape, ProgressQueue, ScriptDisk, InputQueue, TimedImageQueue,
+        StingerPasses, TitlePreviewQueue, RoomPictures, GradePreviewQueue, LutQueue, VetDesk, DeckQueue, GuestPictureQueue, ImportQueue,
+        TlsRotation, PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.live_sink.VolumeSys, std.tasks.Tasks,
+        std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    if at >= lanes.len() { return [] }
+    let lane = lanes[at]
+    scope {
+        let one = fork { crew_lane(lane, plan, resting, hanging_up) }
+        let failed = crew_from(lanes, at + 1, plan, resting, hanging_up)
+        if !(std.tasks.Task.join(move one) is .Ok(true)) { failed.push(lane) }
+        failed
+    }
+}
+
+/// Tells every worker that nothing more comes: each finishes what it has and ends.
+priv fn close_crew(resting: std.sync.Atomic<bool>, hanging_up: std.sync.Atomic<bool>, cameras: bool)
+    needs { OmtPeers, DaemonMaintenance, freemix.ptz.PtzDesk, DirectControl, RtmpTape, ProgressQueue, ScriptDisk, InputQueue, TimedImageQueue,
+        StingerPasses, TitlePreviewQueue, RoomPictures, GradePreviewQueue, LutQueue, VetDesk, DeckQueue, GuestPictureQueue, ImportQueue, std.sys.Clock } {
+    RtmpTape.close()
+    DirectControl.close()
+    if cameras {
+        ptz_end(resting)
+        omt_let_cameras_rest()
+    }
+    ImportQueue.close()
+    InputQueue.close()
+    TimedImageQueue.close()
+    StingerPasses.close()
+    TitlePreviewQueue.close()
+    GradePreviewQueue.close()
+    RoomPictures.close()
+    LutQueue.close()
+    VetDesk.close()
+    DeckQueue.close()
+    GuestPictureQueue.close()
+    hanging_up.store(true, .Release)
+    ProgressQueue.close()
+    if DaemonMaintenance.script_files(true) is .Some(work) { ScriptDisk.offer(move work) }
+    ScriptDisk.close()
+}
+
+/// The worst news first: what the daemon reports of the lanes that failed.
+priv fn crew_verdict(result: Result<(), str>, failed: [CrewLane]) -> Result<(), str> needs { std.sys.Stdio } {
+    let verdict = result.clone()
+    for lane in failed {
+        let (why, said) = crew_problem(lane)
+        // Said even if another failure already owns the exit code.
+        if !said.is_empty() { std.sys.Stdio.eprintln("freemixd: ${said}") }
+        if verdict.is_ok() { verdict = .Err(why) }
+    }
+    verdict
+}

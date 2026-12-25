@@ -518,7 +518,7 @@ priv fn title_desk_press(mut s: TitleDeskState, data: TitleDeskData, tag: i64) -
         title_desk_say(mut s, "")
         s.tokens += 1
         s.flight = .Some(TitleDeskFlight { token: s.tokens, input: s.title, tag })
-        let fields = match command { .Fields { fields, .. } => fields.clone(), .Take { fields, .. } => fields.clone(), .OffAir { .. } => [] }
+        let fields = match command { .Fields { fields, .. } => fields.clone(), .Take { fields, .. } => fields.clone(), .OffAir { .. } | .Animate { .. } => [] }
         if !fields.is_empty() {
             let input = s.title
             s.sent = s.sent.filter { row => row.input != input }

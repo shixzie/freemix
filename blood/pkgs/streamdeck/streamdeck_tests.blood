@@ -1,0 +1,195 @@
+namespace freemix.streamdeck
+
+// Against the descriptions named in model.blood. No unit was tried.
+
+priv fn sdt_next(mut seed: u64) -> u64 {
+    seed = seed ^ ((seed << 13) & 0xFFFF_FFFF_FFFF_FFFF)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ ((seed << 17) & 0xFFFF_FFFF_FFFF_FFFF)
+    seed
+}
+
+/// A report with one key down, as the model sends it.
+priv fn sdt_keys(m: DeckModel, down: Vec<u64>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(match m { .Original => 17, .Mini => 65, _ => 512 }, 0u8)
+    out[0] = 1
+    let at: u64 = 1
+    if !(m is .Original | .Mini) { out[2] = m.keys().to_u8(); at = 4 }
+    for key in down { out[at + m.wire_key(key)] = 1 }
+    out
+}
+
+test "stream deck: every model's key report gives presses and releases by place, from the top left" {
+    for m in DECK_MODELS {
+        let d = DeckInput.new(m)
+        for key in 0..m.keys() {
+            assert d.feed(sdt_keys(m, [key]).view_of()) == [DeckEvent.Key { key, down: true }].to_vec()
+            assert d.feed(sdt_keys(m, [key]).view_of()).is_empty()
+            assert d.feed(sdt_keys(m, []).view_of()) == [DeckEvent.Key { key, down: false }].to_vec()
+        }
+        assert d.feed(sdt_keys(m, [0, 1]).view_of()).len() == 2 && d.bad == 0
+    }
+    // The first model counts from the right.
+    let d = DeckInput.new(.Original)
+    let raw = sdt_keys(.Original, [])
+    raw[5] = 1
+    assert d.feed(raw.view_of()) == [DeckEvent.Key { key: 0, down: true }].to_vec()
+}
+
+test "stream deck: the dials of a Plus turn and press, and its window is passed over" {
+    let d = DeckInput.new(.Plus)
+    assert d.feed([1u8, 3, 5, 0, 1, 2, 0, 0xFD, 0]) == [DeckEvent.Turn { dial: 0, steps: 2 }, .Turn { dial: 2, steps: -3 }].to_vec()
+    assert d.feed([1u8, 3, 5, 0, 0, 0, 1, 0, 0]) == [DeckEvent.Push { dial: 1, down: true }].to_vec()
+    assert d.feed([1u8, 3, 5, 0, 0, 0, 0, 0, 0]) == [DeckEvent.Push { dial: 1, down: false }].to_vec()
+    assert d.feed([1u8, 2, 10, 0, 1, 0, 9, 0, 9, 0, 0, 0, 0, 0]).is_empty() && d.bad == 0
+    // Another model has neither.
+    let xl = DeckInput.new(.Xl)
+    assert xl.feed([1u8, 3, 5, 0, 1, 2, 0, 0, 0]).is_empty() && xl.bad == 1
+}
+
+test "stream deck: hostile reports, short, long and wrongly numbered, never trap, press nothing false and are counted" {
+    let seed: u64 = 0x5EED_1234
+    for m in DECK_MODELS {
+        let d = DeckInput.new(m)
+        let bad: u64 = 0
+        for round in 0..10_000u64 {
+            let whole = sdt_keys(m, [sdt_next(mut seed) % m.keys()])
+            let bytes: Vec<u8> = []
+            let wrong = true
+            match round % 5 {
+                0 => bytes = whole.view_of()[0..sdt_next(mut seed) % (1 + m.keys())].to_vec()
+                1 => { bytes = whole.clone(); while bytes.len() <= DECK_READ_BYTES { bytes.push(0) } }
+                2 => { bytes = whole.clone(); bytes[0] = (2 + sdt_next(mut seed) % 254).to_u8() }
+                3 => { bytes = whole.clone(); bytes[(if m is .Original | .Mini { 1u64 } else { 4 }) + sdt_next(mut seed) % m.keys()] = (2 + sdt_next(mut seed) % 254).to_u8() }
+                _ => {
+                    for _ in 0..sdt_next(mut seed) % 600 { bytes.push((sdt_next(mut seed) & 0xFF).to_u8()) }
+                    if !bytes.is_empty() && round % 2 == 0 { bytes[0] = 1 }
+                    wrong = false
+                }
+            }
+            let events = d.feed(bytes.view_of())
+            if wrong {
+                bad += 1
+                assert events.is_empty()
+            } else if !events.is_empty() { bad = d.bad } else { bad = std.num.max(bad, d.bad) }
+            assert d.bad >= bad && events.len() <= m.keys()
+            for e in events { if e is .Key { key, .. } { assert key < m.keys() } }
+        }
+        // It still works, and holds no key.
+        let _ = d.feed(sdt_keys(m, []).view_of())
+        assert d.feed(sdt_keys(m, [1]).view_of()) == [DeckEvent.Key { key: 1, down: true }].to_vec()
+    }
+}
+
+test "stream deck: orders come back whole from any cut, and 10,000 broken streams never trap" {
+    let bytes: Vec<u8> = []
+    for part in [freemix.automation.deck_brightness_message(40), freemix.automation.deck_words_message(3, "Cámara 1"), [0x90u8, 3, freemix.automation.DECK_PROGRAM].to_vec(), [0x90u8, 1, 0].to_vec(), freemix.automation.deck_words_message(15, "")] {
+        for b in part { bytes.push(b) }
+    }
+    let want: Vec<DeckOrder> = [.Brightness { percent: 40 }, .Words { key: 2, text: "Cámara 1" }, .Color { key: 2, color: .Program }, .Color { key: 0, color: .Dark }, .Words { key: 14, text: "" }]
+    for cut in 1..=bytes.len() {
+        let d = DeckOrders.new(.Classic)
+        let got: Vec<DeckOrder> = []
+        let at: u64 = 0
+        while at < bytes.len() {
+            let end = std.num.min(at + cut, bytes.len())
+            for o in d.feed(bytes.view_of()[at..end]) { got.push(o.clone()) }
+            at = end
+        }
+        assert got == want && d.bad == 0
+    }
+    // A long name loses its end and never half a letter.
+    let long = "ñ".repeat(80)
+    let d = DeckOrders.new(.Mini)
+    assert d.feed(freemix.automation.deck_words_message(1, long).view_of()) == [DeckOrder.Words { key: 0, text: "ñ".repeat(48) }].to_vec()
+    assert freemix.automation.deck_words_message(1, long).len() <= 256
+    let seed: u64 = 99
+    for _ in 0..10_000 {
+        let junk: Vec<u8> = []
+        for _ in 0..sdt_next(mut seed) % 40 { junk.push(if sdt_next(mut seed) % 4 == 0 { bytes[sdt_next(mut seed) % bytes.len()] } else { (sdt_next(mut seed) & 0xFF).to_u8() }) }
+        for o in d.feed(junk.view_of()) { let key: u64 = match o { .Color { key, .. } => key, .Words { key, .. } => key, _ => 0 }; assert key < 6 }
+        assert d.part.len() <= DECK_MAX_MESSAGE
+    }
+    let _ = d.feed([0xF7u8])
+    assert d.feed([0x90u8, 6, 1]) == [DeckOrder.Color { key: 5, color: .Preview }].to_vec()
+}
+
+test "stream deck: events are the notes and controllers that a binding names" {
+    assert deck_event_bytes(.Key { key: 0, down: true }) == [0x90u8, 1, 127].to_vec() && deck_event_bytes(.Key { key: 31, down: false }) == [0x90u8, 32, 0].to_vec()
+    assert deck_event_bytes(.Push { dial: 3, down: true }) == [0x90u8, 104, 127].to_vec()
+    assert deck_event_bytes(.Turn { dial: 1, steps: -2 }) == [0xB0u8, 2, 126].to_vec()
+    assert deck_event_bytes(.Turn { dial: 0, steps: 100 }) == [0xB0u8, 1, 63, 0xB0, 1, 37].to_vec()
+}
+
+test "stream deck: brightness, reset and pictures are cut into the reports each model takes" {
+    assert deck_brightness(.Xl, 200)[0..4] == [3u8, 8, 100, 0] && deck_brightness(.Xl, 5).len() == 32
+    assert deck_brightness(.Mini, 70)[0..6] == [5u8, 0x55, 0xAA, 0xD1, 1, 70] && deck_brightness(.Original, 70).len() == 17
+    assert deck_reset(.Plus)[0..2] == [3u8, 2] && deck_reset(.Mini)[0..3] == [0x0Bu8, 0x63, 0]
+    let picture: Vec<u8> = []
+    for i in 0..2_500u64 { picture.push((i % 251).to_u8()) }
+    for m in DECK_MODELS {
+        let last = m.keys() - 1
+        let reports = deck_picture_reports(m, last, picture.view_of())
+        let head: u64 = if m is .Original | .Mini { 16 } else { 8 }
+        assert reports.len() == if m is .Original { 2 } else { 3 }
+        let joined: Vec<u8> = []
+        for i in 0..reports.len() {
+            let r = reports[i].view_of()
+            assert r.len == (if m is .Original { 8_191 } else { 1_024 }) && r[0] == 2
+            let done: u8 = if i + 1 == reports.len() { 1 } else { 0 }
+            let count: u64 = if m is .Original { 1_250 } else { std.num.min(1_024 - head, picture.len() - joined.len()) }
+            if m is .Original | .Mini {
+                assert r[1] == 1 && r[4] == done && r[2].to_u64() == i + (if m is .Original { 1u64 } else { 0 })
+                assert r[5].to_u64() == (if m is .Original { 11u64 } else { 6 })
+            } else {
+                assert r[1] == 7 && r[2].to_u64() == last && r[3] == done && r[4].to_u64() + 256 * r[5].to_u64() == count && r[6].to_u64() == i && r[7] == 0
+            }
+            for j in 0..count { joined.push(r[head + j]) }
+        }
+        assert joined == picture
+        assert deck_picture_reports(m, m.keys(), picture.view_of()).is_empty() && deck_picture_reports(m, 0, []).is_empty()
+    }
+}
+
+/// The colour in the middle of the top row and near the left edge, for a tile whose corners differ.
+priv fn sdt_marked(side: u64) -> Vec<u8> {
+    let tile: Vec<u8> = Vec.filled(side * side * 3, 0u8)
+    // Red to the right in the upper half, blue at the lower left.
+    for y in 0..side { for x in 0..side {
+        if y < side / 2 && x >= side / 2 { tile[(y * side + x) * 3] = 255 }
+        if y >= side / 2 && x < side / 2 { tile[(y * side + x) * 3 + 2] = 255 }
+    } }
+    tile
+}
+
+test "stream deck: a tile has the tally's colour and the name, and is turned and packed for its model" {
+    for m in DECK_MODELS {
+        let side = m.side()
+        let p = DeckPainter.new(m, [])
+        let blank = p.tile("", .Program)
+        for i in 0..side * side { assert blank[i * 3] == 196 && blank[i * 3 + 1] == 16 && blank[i * 3 + 2] == 24 }
+        let named = p.tile("Camera 1", .Program)
+        let ink: u64 = 0
+        for i in 0..side * side { if named[i * 3 + 1] > 200 { ink += 1 } }
+        assert ink > 40 && ink < side * side / 3
+        assert p.tile("Camera 2", .Program) != named && p.tile("Camera 1", .Preview) != named && p.tile("Camera 1", .Program) == named
+        // Far too much text stays inside.
+        assert p.tile("Avery long name with many words that no key can ever hold at once", .Dark).len() == side * side * 3
+        let packed = deck_picture(m, sdt_marked(side).view_of())
+        if m is .Original | .Mini {
+            assert packed.len() == 54 + side * side * 3 && packed[0] == 'B' && packed[1] == 'M'
+            // The file's first row is the bottom one. Turned half round, red lies at the lower left.
+            let first = packed.view_of()[54..57]
+            assert first == (if m is .Original { [0u8, 0, 255] } else { [0u8, 0, 255] })
+        } else {
+            let back = image.jpeg_decode(packed.view_of(), image.Caps.default(), 8)?
+            assert back.w == side && back.h == side
+            let x = if m is .Plus { side - 8 } else { 8 }
+            let y = if m is .Plus { 8u64 } else { side - 8 }
+            let at = (y * side + x) * 4
+            assert back.pixels[at] > 200 && back.pixels[at + 2] < 60
+        }
+        assert deck_picture(m, [1u8, 2, 3]).is_empty()
+        assert packed.len() < DECK_MAX_PICTURE && !deck_picture_reports(m, 0, packed.view_of()).is_empty()
+    }
+}

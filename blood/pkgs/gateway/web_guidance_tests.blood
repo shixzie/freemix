@@ -260,7 +260,7 @@ test "guidance web: a control that is off says why" {
             }
             // Input 2 is locked, so neither it nor its neighbors can trade places with it.
             assert reasons == ["Undo last edit: g_why.undo", "Redo: g_why.redo", "Move up: g_why.end", "Move down: g_why.order", "Close input: g_why.air", "Move up: g_why.order", "Move down: g_why.order",
-                "Close input: g_why.input", "Replace source: g_why.input", "Rename: g_why.input", "Move up: g_why.order", "Move down: g_why.end"].to_vec()
+                "Close input: g_why.input", "Replace source: g_why.input", "Set delay: g_why.input", "Rename: g_why.input", "Move up: g_why.order", "Move down: g_why.end"].to_vec()
             let key = csrf_value(server.call(get("/inputs", editor)))
             // The page tells the truth: the show refuses each of these too.
             for body in ["op=down&input=1", "op=up&input=2", "op=rename&input=2&name=X", "op=up&input=3", "op=up&input=1",
@@ -371,7 +371,7 @@ test "guidance web: the help lists exactly the keys that the scripts handle" {
     // The live tally page has its own keys: what its script compares is what its buttons and its help say.
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Live, WebPreviews.Live } {
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Live, WebPreviews.Live } {
         provide { PairedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)

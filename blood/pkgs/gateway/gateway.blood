@@ -88,7 +88,7 @@ priv fn sign_out(move res: http.Response, paired: bool) -> http.Response {
 
 priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>, room: std.sync.Mutex<RoomDesk>, deck: bool) -> http.Response
     needs { http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random, std.sys.Clock,
-        freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ReplayHost, TallyDesk, WebPreviews } {
+        freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ShowHost, TallyDesk, WebPreviews } {
     if path == ICON_PATH { return http.Response.ok(ICON.clone()).with_content_type("image/svg+xml") }
     let paired = freemix.web_access.WebAccess.enabled()
     let query = std.bytes.to_str(req.query()) ?? ""
@@ -177,7 +177,7 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>,
 }
 
 priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerContext, form: str, posting: bool) -> http.Response
-    needs { http.App, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random, std.sys.Clock, freemix.server.ReplayHost, TallyDesk } {
+    needs { http.App, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random, std.sys.Clock, freemix.server.ShowHost, TallyDesk } {
     let es = ctx.es
     let back = if posting { origin_page(form, ctx.deck) } else { "/" }
     let auth = Option<str>.Some("Bearer ${session.token}")
@@ -255,7 +255,7 @@ pub layer Browser: http.App needs {
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
         if browser_path(path) {
-            provide { freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, freemix.ingress.Editors.Unavailable,
+            provide { freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable,
                 TallyDesk.Off, WebPreviews.Off } {
                 return protect(spoken(serve(req, path, store, room, false), page_spanish(req)), false)
             }
@@ -282,13 +282,13 @@ priv fn paired_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 
 /// `Browser` with device pairing: codes on the sign-in page, `#pair=` links,
 /// and devices that stay signed in. It also serves the replay page, which
-/// needs the daemon's ReplayHost, and the title and mixer pages, which need
+/// needs the daemon's ShowHost, and the title and mixer pages, which need
 /// its Editors. Mount it instead of `Browser`, with
 /// `freemix.web_access.DeviceTokens` as the TokenAuthenticator.
 pub layer PairedBrowser: http.App needs {
     http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi,
     freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock, std.sys.Random,
-    freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ReplayHost, TallyDesk, WebPreviews
+    freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ShowHost, TallyDesk, WebPreviews
 } {
     let store: std.sync.Mutex<Vec<Session>> = std.sync.Mutex.new([])
     let room: std.sync.Mutex<RoomDesk> = room_desk()

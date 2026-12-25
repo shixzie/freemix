@@ -188,6 +188,8 @@ priv fn next_timed_job(mut timed: TimedImages) -> Option<freemix.live_source.Ima
             }
         }
     }
+    // A paused show is kept current as well, so it is right when it comes on air.
+    for item in mut timed.inputs { if item.reel.plan_check() is .Some(job) { return .Some(move job) } }
     // Presenters' pictures wait for everything on air, one at a time for the whole show.
     if timed.inputs.any({ item => item.reel.making_large() }) { return .None }
     for item in mut timed.inputs { if item.reel.plan_large() is .Some(job) { return .Some(move job) } }

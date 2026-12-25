@@ -25,13 +25,19 @@ priv fn keys_read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
     .Ok(text.clone())
 }
 
+/// Why a text from the disk must not be read here.
+priv fn keys_refused(text: str) -> Option<str> needs { freemix.vetting.FileTrial } {
+    if text.is_empty() { return .None }
+    freemix.vetting.FileTrial.refuse("keys", std.bytes.of_str(text).view_of()).map({ move fault => fault.message() })
+}
+
 priv fn keys_read(text: str) -> Result<freemix.automation.Keymap, str> {
     if text.is_empty() { return .Ok(freemix.automation.Keymap {}) }
     match (try freemix.automation.Keymap.read(text)) { .Ok(map) => .Ok(map), .Err(why) => .Err(why.message()) }
 }
 
 /// One job. `seen` is the text that the worker last read or wrote.
-priv fn keys_work(path: str, mut seen: str, job: KeysJob) -> KeysReply needs { std.sys.Fs } {
+priv fn keys_work(path: str, mut seen: str, job: KeysJob) -> KeysReply needs { freemix.vetting.FileTrial, std.sys.Fs } {
     match job {
         .Save { text, base } => {
             let now = match keys_read_text(path) { .Ok(now) => now, .Err(why) => return .Failed(why) }
@@ -45,7 +51,8 @@ priv fn keys_work(path: str, mut seen: str, job: KeysJob) -> KeysReply needs { s
             .Saved
         }
         .Import(from) => match keys_read_text(from) {
-            .Ok(text) => if text.is_empty() { .Imported(.Err("there is no such file, or it is empty")) } else { .Imported(keys_read(text)) }
+            .Ok(text) => if text.is_empty() { .Imported(.Err("there is no such file, or it is empty")) }
+                else if keys_refused(text) is .Some(why) { .Imported(.Err(why)) } else { .Imported(keys_read(text)) }
             .Err(why) => .Imported(.Err(why))
         }
         .Export { path: to, text } => {
@@ -57,7 +64,7 @@ priv fn keys_work(path: str, mut seen: str, job: KeysJob) -> KeysReply needs { s
 }
 
 /// Without a path it only answers imports and exports.
-priv fn keys_worker(path: Option<str>, jobs: std.sync.Channel<KeysJob>, replies: std.sync.Channel<KeysReply>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn keys_worker(path: Option<str>, jobs: std.sync.Channel<KeysJob>, replies: std.sync.Channel<KeysReply>) needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let seen = ""
     let told = false
     let look: u64 = 0
@@ -77,7 +84,7 @@ priv fn keys_worker(path: Option<str>, jobs: std.sync.Channel<KeysJob>, replies:
                     let read = keys_read_text(file)
                     let text = match read { .Ok(whole) => whole.clone(), .Err(why) => "\u{0}${why}" }
                     if !told || text != seen {
-                        let reply: KeysReply = .Loaded(match read { .Ok(whole) => keys_read(whole), .Err(why) => .Err(why) })
+                        let reply: KeysReply = .Loaded(match read { .Ok(whole) => if keys_refused(whole) is .Some(why) { .Err(why) } else { keys_read(whole) }, .Err(why) => .Err(why) })
                         if replies.try_send(reply) is .Ok(_) {
                             told = true
                             seen = text

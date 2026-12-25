@@ -62,6 +62,8 @@ priv fn aut_calls() -> Vec<(str, str)> {
         ("overlayDesk.take", "{'channel':3,'input':'4','generation':'0','cut':true}"),
         ("overlayDesk.update", "{'channel':3,'input':'4','generation':'18446744073709551615'}"),
         ("overlayDesk.off", "{'channel':3}"),
+        ("overlayDesk.preview", "{'channel':3,'input':'4'}"),
+        ("overlayDesk.previewOff", "{'channel':3}"),
         ("overlayDesk.next", "{'channel':3,'input':'4'}"),
         ("overlayDesk.enqueue", "{'channel':3,'input':'4','generation':'1'}"),
         ("overlayDesk.dequeue", "{'channel':3,'index':0,'input':'4'}"),

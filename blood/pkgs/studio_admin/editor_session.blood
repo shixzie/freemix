@@ -311,7 +311,7 @@ priv enum AuditEffect {
 
 priv fn audit_effect(kind: str) -> Option<AuditEffect> {
     match kind {
-        "switcher_event" | "strip_changed" | "bus_changed" | "master_changed" | "media_changed" | "media_state_changed"
+        "switcher_event" | "strip_changed" | "bus_changed" | "master_changed" | "output_ceilings_changed" | "media_changed" | "media_state_changed"
             | "media_list_item_changed" | "clock_changed" | "cue_fired" | "cue_state_changed" | "cue_budget_exhausted"
             | "title_taken" | "title_off_air" | "title_playback_changed" | "input_frozen_changed" | "shortcut_fired"
             | "script_started" | "script_fault" | "script_budget_exhausted" | "script_stopped" | "overlay_queue_changed"

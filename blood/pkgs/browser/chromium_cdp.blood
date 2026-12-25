@@ -13,7 +13,8 @@ priv enum CdpNote {
     /// A request held before it is sent, or a document's response when `status` is given.
     Paused { request: str, url: str, frame: str, document: bool, redirected: bool, status: Option<u64> }
     /// `data` is a range of the message: base64 of a PNG.
-    Screen { ack: u64, from: u64, to: u64 }
+    /// It was drawn at `epoch_ms`, in milliseconds since 1970, or zero when unsaid.
+    Screen { ack: u64, from: u64, to: u64, epoch_ms: u64 }
     Navigated { frame: str, loader: str, url: str }
     Loaded { session: str }
     /// A frame or worker of the page in another process.
@@ -132,7 +133,9 @@ priv fn cdp_note(message: [u8]) -> CdpNote fails { BrowserFault } {
         "Page.screencastFrame" => {
             let .Some(ack) = cdp_number(p, "sessionId") else { return .Other }
             let .Some((from, to)) = cdp_picture(message, p) else { return .Other }
-            .Screen { ack, from, to }
+            let epoch_ms: u64 = 0
+            if p.get("metadata") is .Some(m) && m.get("timestamp") is .Some(t) && t.as_f64() is .Some(s) && s > 0.0 && s < 100_000_000_000.0 { epoch_ms = (s * 1000.0).to_u64() }
+            .Screen { ack, from, to, epoch_ms }
         }
         "Fetch.requestPaused" => {
             let request = cdp_text(p, "requestId")

@@ -209,7 +209,7 @@ test "alerts: agent methods declare their roles, act only with the station grant
 
 test "support bundle: the command writes one checked archive to a real disk, or nothing" {
     let archive = std.json.encode(sbt_archive()?)
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.Host, std.tasks.PoolTasks } {
         let dir = "${std.sys.temp_dir()}/fm-support-${std.sys.Process.pid()}"
         std.sys.Fs.create_dir_mode(dir, 0o700)?
         // A closed project with a stream key and names of people.
@@ -221,7 +221,7 @@ test "support bundle: the command writes one checked archive to a real disk, or 
         p.inputs[0].name = "Camara de Marta"
         save_session_manifest(project, p)?
         let wall = std.time.Timestamp { ns: 1_766_534_400_000_000_000 }
-        provide { SbtMemory(bt_core()?, archive), std.sys.Env.Test } {
+        provide { freemix.vetting.FileTrial.Off, SbtMemory(bt_core()?, archive), std.sys.Env.Test } {
             std.sys.Env.Test.set(REMOTE_TOKEN_ENV, OPERATOR)
             provide { DtNet } {
                 let zip = "${dir}/a.zip"

@@ -1,13 +1,6 @@
 namespace freemix.model
 
 
-priv fn report_has_kind(report: ValidationReport, kind: ValidationErrorKind) -> bool {
-    for error in report.errors {
-        if error.kind == kind { return true }
-    }
-    false
-}
-
 priv fn report_has_field_kind(report: ValidationReport, field: str, kind: ValidationErrorKind) -> bool {
     for error in report.errors {
         if error.field == field && error.kind == kind { return true }
@@ -182,7 +175,7 @@ test "layer, effect and ownership bounds are reported" {
     p.audio_groups.groups[0].parent = Option.Some(1)
     p.display_outputs[0].slot = DisplayOutputSlot(1)
     p.display_outputs.push(DisplayOutputEntry { slot: DisplayOutputSlot(1), config: DisplayOutputConfig { display: DisplaySelector.Id { id: "42" }, ..DisplayOutputConfig {} } })
-    p.input_video_delays[0].frames = 601
+    p.input_video_delays[0].frames = MAX_INPUT_VIDEO_DELAY_FRAMES + 1
     p.scope_monitor.cadence_frames = 0
     p.grading.luts[0].size = 1
     let report = p.validate()

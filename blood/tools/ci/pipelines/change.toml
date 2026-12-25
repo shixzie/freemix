@@ -1,0 +1,12 @@
+# One change, one machine, an answer in under 15 minutes. plan.py turns this into steps; the order here is the order they run in.
+image = 4
+minutes = 15
+# These paths, below blood/, select everything.
+everything = ["workspace.blood", "package.lock", "tools/ci/"]
+# Built, and only then its smoke scripts run, when the program links a changed package.
+programs = ["freemix-cli", "freemixd", "freemix-capture-node", "freemix-verify"]
+smoke = ["cli_languages_smoke.sh", "daemon_smoke.sh", "agent_smoke.sh", "mcp_smoke.sh", "capture_node_smoke.sh", "catalogs_smoke.sh"]
+# Runs when freemixd is built, after it: its own build from nothing, against the memory budget.
+guard = "mem_daemon.sh"
+# Exit 77 of these is no failure here.
+expected_skips = []

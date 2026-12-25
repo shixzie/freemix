@@ -1,0 +1,147 @@
+namespace freemix.color
+
+priv struct GbDice { seed: u64 }
+
+/// From `low` to `high`.
+priv fn GbDice.next(mut d: GbDice, low: i64, high: i64) -> i64 {
+    d.seed = d.seed ^ (d.seed << 13)
+    d.seed = d.seed ^ (d.seed >> 7)
+    d.seed = d.seed ^ (d.seed << 17)
+    low + ((d.seed >> 11) % (high - low + 1).to_u64()).to_i64()
+}
+
+/// Like an operator's: every step, none of them far. `reach` 1 is a usual look, 3 a loud one.
+priv fn gb_look(mut d: GbDice, reach: i64) -> Grade {
+    let out = Grade.identity()
+    out.exposure_millistops = d.next(-300 * reach, 300 * reach).to_i16()
+    out.contrast = Contrast.new(d.next(-100 * reach, 100 * reach).to_i16(), 5_000)
+    out.saturation_permille = d.next(1_000 - 150 * reach, 1_000 + 150 * reach).to_u16()
+    let wheels = GradeWheels.neutral()
+    wheels.lift = GradeWheel { master: d.next(-10_000 * reach, 10_000 * reach).to_i32(), red: d.next(-5_000, 5_000).to_i32(), green: 0, blue: d.next(-5_000, 5_000).to_i32() }
+    wheels.power = GradeWheel { master: d.next(1_000_000 - 80_000 * reach, 1_000_000 + 120_000 * reach).to_i32(), red: d.next(950_000, 1_050_000).to_i32(), green: 1_000_000, blue: d.next(950_000, 1_050_000).to_i32() }
+    wheels.gain = GradeWheel { master: d.next(1_000_000 - 80_000 * reach, 1_000_000 + 80_000 * reach).to_i32(), red: d.next(950_000, 1_050_000).to_i32(), green: 1_000_000, blue: d.next(950_000, 1_050_000).to_i32() }
+    wheels.saturation = d.next(1_000_000 - 100_000 * reach, 1_000_000 + 100_000 * reach).to_i32()
+    let own = GradeCurveSet { master: grade_curve("0,${d.next(0, 200 * reach)} 2500,${d.next(2_500 - 400 * reach, 2_500 + 400 * reach)} 7500,${d.next(7_500 - 400 * reach, 7_500 + 400 * reach)} 10000,10000"),
+        blue: grade_curve("0,0 5000,${d.next(5_000 - 300 * reach, 5_000 + 300 * reach)} 10000,10000") }
+    let hues = GradeHueCurves { hue_hue: grade_hue_curve("0,0 1200,${d.next(-60 * reach, 60 * reach)} 2400,0"),
+        hue_saturation: grade_hue_curve("300,${d.next(-150 * reach, 150 * reach)} 2100,${d.next(-150 * reach, 150 * reach)}"),
+        luma_saturation: grade_hue_curve("0,${d.next(-300 * reach, 0)} 3000,0 10000,${d.next(-300 * reach, 0)}") }
+    out.depth = .Some(GradeDepth { wheels: .Some(wheels), curves: .Some(own), hues: .Some(hues), lut: .Some(GradeLutUse { lut: 1, mix: d.next(300, 1_000).to_u32() }) })
+    out
+}
+
+priv fn gb_film() -> LutTable fails { CubeError } {
+    LutTable.new(gd_cube(33, |r, g, b| color.Rgb.new(std.f64.pow(r.to_f64(), 0.95).to_f32() * 0.95 + 0.03 * b, g * g * 0.3 + g * 0.7, std.f64.pow(b.to_f64(), 1.05).to_f32() * 0.9 + 0.05))?)
+}
+
+/// Loud in every step: half of all colours lie in marked cells.
+priv fn gb_loud() -> Grade {
+    let out = Grade.identity()
+    out.exposure_millistops = 300
+    out.contrast = Contrast.new(150, 5_000)
+    out.saturation_permille = 1_200
+    let wheels = GradeWheels.neutral()
+    wheels.gain.red = 1_100_000
+    wheels.power.blue = 900_000
+    wheels.saturation = 1_200_000
+    out.depth = .Some(GradeDepth { wheels: .Some(wheels), curves: .Some(GradeCurveSet { master: grade_curve("0,0 4000,3000 10000,10000"), red: grade_curve("0,100 10000,9800") }),
+        hues: .Some(GradeHueCurves { hue_hue: grade_hue_curve("0,0 1200,-300 2400,0"), hue_saturation: grade_hue_curve("300,400 2100,-300"), luma_saturation: grade_hue_curve("0,-1000 2000,0 10000,-200") }),
+        lut: .Some(GradeLutUse { lut: 1, mix: 1_000 }) })
+    out
+}
+
+/// How far the codes of a graded picture are from the steps: at worst beyond
+/// the rounding that those have too, and on average.
+priv fn gb_far(deep: DeepGrade, table: LutTable, raw: [u8], got: [u8]) -> (f64, f64) {
+    let (worst, sum) = (0.0f64, 0.0f64)
+    for p in 0..raw.len() / 4 {
+        let i = p * 4
+        let v = deep.evaluate(table, color.Rgb.new(normalize_code(raw[i]), normalize_code(raw[i + 1]), normalize_code(raw[i + 2])), true)
+        for (k, want) in [(0u64, v.r), (1u64, v.g), (2u64, v.b)] {
+            let off = std.f64.max((got[i + k].to_f64() - (want * 255.0).to_f64()).abs() - 0.5, 0.0)
+            worst = std.f64.max(worst, off)
+            sum += off
+        }
+    }
+    (worst, sum / (raw.len() / 4 * 3).to_f64())
+}
+
+test "grade bake: random grades, usual, loud and extreme, stay within one code of the steps" {
+    let film = gb_film()?
+    let d = GbDice { seed: 88_172_645_463_325_252 }
+    let grades: Vec<Grade> = [gb_loud()].to_vec()
+    for n in 0..24i64 { grades.push(gb_look(mut d, 1 + n % 3)) }
+    for grade in gr_grades() { grades.push(grade.clone()) }
+    let used: u64 = 0
+    for grade in grades {
+        let deep = DeepGrade.new(grade)?
+        if !deep.bakes(film) { continue }
+        used += 1
+        let plan = deep.bake_plan(film)
+        let samples: Vec<f32> = Vec.filled(plan.samples(), 0.0f32)
+        deep.bake_rows(film, plan, 0, mut samples)
+        let raw: Vec<u8> = []
+        for _ in 0..12_003u64 { for _ in 0..4 { raw.push(d.next(0, 255).to_u8()) } }
+        let seen: Vec<u32> = Vec.filled(samples.len() / 4, 0u32)
+        // 46 times one run of 64 in 256, and one of the 227 that are left.
+        assert plan.look(raw, mut seen) == 47 * 64 / 4
+        for whole in [true, false] {
+            let marks: Vec<u8> = Vec.filled(samples.len() / 4, BAKE_UNTRIED)
+            deep.bake_marks(film, plan, samples, 0, seen, whole, mut marks)
+            let pixels = raw.clone()
+            deep.apply_baked(film, plan, samples, marks, mut pixels)
+            let (worst, mean) = gb_far(deep, film, raw, pixels)
+            assert worst < 1.0 && mean < 0.01
+            for p in 0..raw.len() / 4 { assert pixels[p * 4 + 3] == raw[p * 4 + 3] }
+        }
+    }
+    assert used >= 30
+}
+
+test "grade bake: the table is the same from any cut into rows, and exact at its nodes" {
+    let film = gb_film()?
+    let deep = DeepGrade.new(gb_loud())?
+    let plan = deep.bake_plan(film)
+    assert plan.nodes.len() == GRADE_BAKE_EDGE && plan.nodes[0] == 0 && plan.nodes[GRADE_BAKE_EDGE - 1] == 255
+    for i in 1..plan.nodes.len() { assert plan.nodes[i] > plan.nodes[i - 1] }
+    let whole: Vec<f32> = Vec.filled(plan.samples(), 0.0f32)
+    let cut = whole.clone()
+    deep.bake_rows(film, plan, 0, mut whole)
+    let line = plan.edge * 4
+    for n in 0..plan.edge * plan.edge / 11 + 1 {
+        let to = std.num.min((n + 1) * 11 * line, cut.len())
+        if n * 11 * line < to { deep.bake_rows(film, plan, n * 11, mut cut[n * 11 * line..to]) }
+    }
+    assert whole == cut
+    let raw: Vec<u8> = []
+    for b in plan.nodes { for r in plan.nodes { for v in [r, b, plan.nodes[(r + b) % GRADE_BAKE_EDGE], 255] { raw.push(v.to_u8()) } } }
+    let marks: Vec<u8> = Vec.filled(whole.len() / 4, 0u8)
+    let pixels = raw.clone()
+    deep.apply_baked(film, plan, whole, marks, mut pixels)
+    assert gb_far(deep, film, raw, pixels).0 < 0.01
+}
+
+priv fn gb_steps(d: DeepGrade) -> (bool, bool, bool, bool) { (d.has_cdl, d.has_curves, d.has_hues, d.mix != 0.0) }
+
+test "grade cost: each step at rest is left out, alone and beside others that work" {
+    let film = gb_film()?
+    let flat = GradeCurveSet { master: grade_curve("0,0 10000,10000"), red: grade_curve("0,0 5000,5000 10000,10000") }
+    let level = GradeHueCurves { hue_hue: grade_hue_curve("0,0 1200,0"), hue_saturation: grade_hue_curve("300,0"), luma_saturation: grade_hue_curve("0,0 10000,0") }
+    let loud = gb_loud()
+    let .Some(all) = loud.clone().depth else { fail GradeError.Saturation(0) }
+    assert gb_steps(DeepGrade.new(loud)?) == (true, true, true, true)
+    for n in 0..5u64 {
+        let own = all
+        match n {
+            0 => { own.wheels = .Some(GradeWheels.neutral()) }
+            1 => { own.curves = .Some(flat) }
+            2 => { own.hues = .Some(level) }
+            3 => { own.lut = .Some(GradeLutUse { lut: 1, mix: 0 }) }
+            _ => { own = GradeDepth { wheels: .Some(GradeWheels.neutral()), curves: .Some(flat), hues: .Some(level), lut: .Some(GradeLutUse { lut: 1, mix: 0 }) } }
+        }
+        let deep = DeepGrade.new(Grade { depth: .Some(own), ..loud.clone() })?
+        assert gb_steps(deep) == (n != 0 && n < 4, n != 1 && n < 4, n != 2 && n < 4, n < 3)
+        // Nothing is baked for the basic values alone.
+        if n == 4 { assert !deep.bakes(film) }
+    }
+}

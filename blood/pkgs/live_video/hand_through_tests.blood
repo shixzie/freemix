@@ -1,0 +1,130 @@
+namespace freemix.live_video
+
+/// A compositor that draws nothing: what is seen without it was handed through.
+priv layer NoRaster: Raster {
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+        fails { freemix.compositor.CompositorError } {
+        fail freemix.compositor.CompositorError.ConflictingKeys { layer: 0 }
+    }
+    fn transition(plan: freemix.compositor.TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> freemix.types.RawVideo
+        fails { freemix.compositor.TransitionError } {
+        freemix.compositor.execute_transition(plan, from, to)?
+    }
+}
+
+priv fn ht_picture(c: Canvas, seed: u64) -> freemix.types.RawVideo {
+    let data: Vec<u8> = []
+    for i in 0..c.width * c.height { for v in [(i * 73 + seed) % 256, i * 151 % 251, (i * 199 + seed * 7) % 241, 255] { data.push(v.to_u8()) } }
+    freemix.types.RawVideo { data: move data, format: freemix.sim.sim_video_format(c.width, c.height, c.rate), pts_ns: 77, duration_ns: 5 }
+}
+
+priv fn ht_canvas() -> Canvas {
+    Canvas { width: W, height: H, design: freemix.types.VideoDimensions { width: W, height: H }, rate: freemix.types.FPS_30, frame: 9 }
+}
+
+test "hand through: each thing done to a layer, its place or its picture alone sends it to the compositor" {
+    let c = ht_canvas()
+    let plain = freemix.compositor.LayerSpec { scale_width: W, scale_height: H }
+    let layer = box(0, 0, 64, 32)
+    let f = ht_picture(c, 0)
+    assert is_whole_canvas(c, layer, plain, f)
+    provide { Raster.Cpu, Bands.Inline } {
+        for background in [freemix.compositor.Rgba8.new(9, 80, 200, 255), freemix.compositor.Rgba8.transparent()] {
+            let scene = new_scene(c, background)?
+            scene.push_layer(plain)
+            assert handed_through(f.clone()) == compose(scene, [f.clone()])?
+        }
+    }
+    let crop = freemix.compositor.CropRect.new(0, 0, 32, 32)
+    let mask = freemix.compositor.RectMask { x: 0, y: 0, width: 8, height: 8, invert: false }
+    for spec in [
+        freemix.compositor.LayerSpec { translation_x: 1, ..plain }, freemix.compositor.LayerSpec { translation_y: -1, ..plain },
+        freemix.compositor.LayerSpec { scale_width: 63, ..plain }, freemix.compositor.LayerSpec { scale_height: 33, ..plain },
+        freemix.compositor.LayerSpec { rotation: .Deg180, ..plain }, freemix.compositor.LayerSpec { rotation_millidegrees: 1, ..plain },
+        freemix.compositor.LayerSpec { opacity_bp: 9_999, ..plain }, freemix.compositor.LayerSpec { crop: .Some(crop), ..plain },
+        freemix.compositor.LayerSpec { mask: .Some(mask), ..plain }, freemix.compositor.LayerSpec { inset_border_width: 1, ..plain },
+        freemix.compositor.LayerSpec { enabled: false, ..plain }] { assert !is_whole_canvas(c, layer, spec, f) }
+
+    let cut = layer.clone()
+    cut.crop = .Some(freemix.model.CropRect {})
+    let masked = layer.clone()
+    masked.mask = .Some(freemix.model.RectMask {})
+    let keyed = layer.clone()
+    keyed.key = .Some(.Chroma(freemix.model.ChromaLayerKey {}))
+    let matted = layer.clone()
+    matted.matte = .Some(freemix.model.LayerMatte {})
+    let changed = layer.clone()
+    changed.effects.push(freemix.model.LayerEffect { name: "saturation", parameters: [0i32].to_vec() })
+    for other in [cut, masked, keyed, matted, changed] { assert !is_whole_canvas(c, other, plain, f) }
+
+    let glass = f.clone()
+    glass.data[4 * 700 + 3] = 254
+    let wide = f.clone()
+    wide.format.color.primaries = .Rec2020
+    let full = f.clone()
+    full.format.color.range = .Full
+    let fields = f.clone()
+    fields.format.rate = freemix.types.FPS_25
+    for other in [glass, wide, full, fields] { assert !is_whole_canvas(c, layer, plain, other) }
+    assert !is_whole_canvas(Canvas { width: H, height: W, ..c }, layer, plain, f)
+}
+
+test "hand through: a plain full-size layer is byte for byte the composed scene, in 8 bits and in linear light" {
+    let c = ht_canvas()
+    let (show, project) = rig([box(0, 0, 64, 32)].to_vec())
+    show.frame_rate = freemix.types.FPS_30
+    show.inputs[1].source = .Device { stable_key: "synthetic" }
+    // Under a layer that is clear all over it is composed, and nothing is seen of the upper one.
+    let twice = show.clone()
+    twice.inputs[2].source = .Color { r: 0, g: 0, b: 0, a: 0 }
+    twice.scenes[0].layers.push(freemix.model.Layer { id: freemix.types.LayerId { value: 2 }, z_order: 9, source: .Input { id: freemix.switcher.input(3) }, ..box(0, 0, 64, 32) })
+    let bus: Bus = .Scene(freemix.types.SceneId { value: 1 })
+    for seed in 0..6u64 {
+        let own = ht_picture(c, seed * 37)
+        let sources = [freemix.render.SourceFrame.new(2, own.clone())].to_vec()
+        let one = render(mut Cache.new(), show, project, sources, bus, W, H)?
+        let two = render(mut Cache.new(), twice, project, sources, bus, W, H)?
+        assert one == two && one.data == own.data
+        let light = render_float(mut Cache.new(), show, project, sources, bus, W, H, FloatOptions {})?
+        let both = render_float(mut Cache.new(), twice, project, sources, bus, W, H, FloatOptions {})?
+        assert light == both
+    }
+}
+
+test "hand through: a graded picture that is opaque and whole is byte for byte the composed one, keyed or not" {
+    let c = ht_canvas()
+    let hues = freemix.color.GradeHueCurves { hue_saturation: freemix.color.grade_hue_curve("300,200 2100,-200") }
+    let (show, project) = gkl_show(freemix.model.GradeValues { exposure_millistops: 300, contrast_milli: 1_100, saturation_milli: 1_200,
+        depth: .Some(freemix.color.GradeDepth { hues: .Some(hues), lut: .Some(freemix.color.GradeLutUse { lut: 3, mix: 400 }) }) })
+    show.inputs[1].source = .Device { stable_key: "synthetic" }
+    let bus: Bus = .Scene(freemix.types.SceneId { value: 1 })
+    for keyed in [false, true] {
+        if keyed { show.scenes[0].animation.tracks = [gkl_track("grade_exposure", [(0, -500, .None), (30, 700, .None)])] }
+        // Under a layer that is clear all over the graded one is composed.
+        let twice = show.clone()
+        twice.inputs[2].source = .Color { r: 0, g: 0, b: 0, a: 0 }
+        twice.scenes[0].layers.push(freemix.model.Layer { id: freemix.types.LayerId { value: 2 }, z_order: 9, source: .Input { id: freemix.switcher.input(3) }, ..box(0, 0, 64, 32) })
+        for seed in 0..6u64 {
+            let own = ht_picture(c, seed * 37)
+            let glass = own.clone()
+            glass.data[4 * 700 + 3] = 100
+            for picture in [own, glass] {
+                let sources = [freemix.render.SourceFrame.new(2, picture.clone())].to_vec()
+                let (first, second) = (Cache.new(), Cache.new())
+                let _ = first.luts.install(GLT_FILE, glt_table()?)
+                let _ = second.luts.install(GLT_FILE, glt_table()?)
+                let one = render(mut first, show, project, sources, bus, W, H)?
+                let two = render(mut second, twice, project, sources, bus, W, H)?
+                let third = Cache.new()
+                let _ = third.luts.install(GLT_FILE, glt_table()?)
+                provide { NoRaster, Bands.Inline } {
+                    let alone = try render_on(mut third, show, project, sources, bus, W, H)
+                    assert (try render_on(mut Cache.new(), twice, project, sources, bus, W, H)).is_err()
+                    if picture.data[4 * 700 + 3] == 255 { assert alone is .Ok(same) && same == one } else { assert alone is .Err(_) }
+                }
+                assert one.format == two.format && one.data != picture.data
+                for i in 0..W * H * 4 { assert one.data[i] == two.data[i] || (i / 4 == 700 && picture.data[4 * 700 + 3] != 255) }
+            }
+        }
+    }
+}

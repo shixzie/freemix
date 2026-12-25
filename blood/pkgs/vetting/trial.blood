@@ -1,0 +1,63 @@
+namespace freemix.vetting
+
+// For the programs beside the daemon. Each has readers of its own, and so its own words for them: see `try_input.blood` there.
+
+/// May block its caller for as long as a child may take.
+pub shareable service FileTrial default FileTrial.Off {
+    /// None: a child of this program read these bytes and ended well, so the program may read them too. That includes
+    /// bytes that its reader refuses in the ordinary way, which then does so here, with its own message.
+    fn refuse(word: str, bytes: [u8]) -> Option<VetFault>
+}
+
+/// Trusts everything. For tests.
+pub layer FileTrial.Off: FileTrial {
+    fn refuse(word: str, bytes: [u8]) -> Option<VetFault> { .None }
+}
+
+pub layer FileTrial.Live(launch: VetLaunch): FileTrial needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Fs } {
+    fn refuse(word: str, bytes: [u8]) -> Option<VetFault> {
+        provide { freemix.process.Processes.Posix } { vet_child(launch, word, bytes, if vet_is_whole(word) { 30_000 } else { 10_000 }) }.err()
+    }
+}
+
+/// Words of the readers that get the larger limits, in every program.
+pub const VET_PROJECT: str = "project"
+pub fn vet_is_whole(word: str) -> bool { word is "project" | "psd" | "archived" }
+
+/// Every opening of a project that someone else may have written comes through here first.
+pub fn refuse_project(root: str) -> Option<VetFault> needs { FileTrial, std.sys.Fs } {
+    // What cannot be read whole is refused by the reader, with its own words.
+    let .Ok(.Some(pack)) = (try vet_pack(root)) else { return .None }
+    FileTrial.refuse(VET_PROJECT, pack.view_of())
+}
+
+/// For readers that open the file themselves. What cannot be read is left to them.
+pub fn refuse_file(word: str, path: str, most: u64) -> Option<VetFault> needs { FileTrial, std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, most) catch { _ => return .None }
+    FileTrial.refuse(word, bytes.view_of())
+}
+
+/// `freemix.catalog_files.load_catalogs`, for a folder that the operator named.
+pub fn load_foreign_catalogs(dir: str) -> (Vec<freemix.catalog.Catalog>, Vec<freemix.catalog.CatalogProblem>) needs { FileTrial, std.sys.Fs } {
+    let out: Vec<freemix.catalog.Catalog> = []
+    let (texts, bad) = freemix.catalog_files.catalog_texts(dir)
+    for row in texts {
+        if FileTrial.refuse("catalogue", std.bytes.of_str(row.text).view_of()) is .Some(fault) {
+            bad.push(freemix.catalog.CatalogProblem { file: row.file.clone(), detail: fault.message() })
+            continue
+        }
+        let (loaded, problems) = freemix.catalog.catalog_from_po(row.file, row.tag, row.text)
+        for p in problems { bad.push(p.clone()) }
+        if loaded is .Some(c) { out.push(move c) }
+    }
+    (out, bad)
+}
+
+/// The reader of a language file, in the language that its header names: with any other it would stop there.
+pub fn vet_catalogue(bytes: [u8]) -> Option<u64> {
+    let text = vet_text(bytes)?
+    let .Ok(file) = (try freemix.catalog.read_po(text)) else { return .None }
+    freemix.catalog.catalog_from_po("checked", freemix.catalog.catalog_tag(file.field("Language")), text).0.map({ move c => c.count })
+}
+
+pub fn vet_text(bytes: [u8]) -> Option<str> { (try std.text.from_utf8_slice(bytes)).ok() }

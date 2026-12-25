@@ -161,9 +161,10 @@ priv fn store_psd_asset(path: str, bytes: [u8]) -> str needs { std.sys.Fs } fail
     stored.uri.clone()
 }
 
-pub fn run_psd_cli(call: PsdCli) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+pub fn run_psd_cli(call: PsdCli) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     // Read and check the whole document before touching the project.
     let bytes = read_psd_source(call.source, call.max_bytes)?
+    if freemix.vetting.FileTrial.refuse("psd", bytes.view_of()) is .Some(fault) { fail CliFailure.domain(fault.message()) }
     let digest = freemix.persistence.asset_digest(bytes.view_of())
     let title = freemix.titles.import_psd(bytes.view_of(), freemix.titles.PsdOptions {
         id: freemix.titles.TemplateId.new(1), name: "PSD",

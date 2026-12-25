@@ -21,23 +21,29 @@ pub fn list_edit_action(command: freemix.protocol.ListEditCommand) -> freemix.au
 
 // ------------------------------- records -------------------------------
 
+priv fn list_edit_wire_transition(own: freemix.model.MediaListTransition) -> freemix.protocol.MediaListTransitionSpec {
+    freemix.protocol.MediaListTransitionSpec {
+        kind: match own.kind { .Cut => .Cut, .Fade => .Fade, .Dip => .Dip, .Wipe => .Wipe }, duration_frames: own.duration_frames,
+    }
+}
+
+priv fn list_edit_model_transition(own: freemix.protocol.MediaListTransitionSpec) -> freemix.model.MediaListTransition {
+    freemix.model.MediaListTransition {
+        kind: match own.kind { .Cut => .Cut, .Fade => .Fade, .Dip => .Dip, .Wipe => .Wipe }, duration_frames: own.duration_frames,
+    }
+}
+
 priv fn list_edit_wire_options(options: freemix.model.MediaListOptions) -> freemix.protocol.MediaListOptionsSpec {
     freemix.protocol.MediaListOptionsSpec {
         auto_next: options.auto_next, auto_first: options.auto_first, loop_list: options.loop_list, shuffle_seed: options.shuffle_seed,
-        transition: freemix.protocol.MediaListTransitionSpec {
-            kind: match options.transition.kind { .Cut => .Cut, .Fade => .Fade, .Dip => .Dip, .Wipe => .Wipe },
-            duration_frames: options.transition.duration_frames,
-        },
+        transition: list_edit_wire_transition(options.transition),
     }
 }
 
 priv fn list_edit_model_options(options: freemix.protocol.MediaListOptionsSpec) -> freemix.model.MediaListOptions {
     freemix.model.MediaListOptions {
         auto_next: options.auto_next, auto_first: options.auto_first, loop_list: options.loop_list, shuffle_seed: options.shuffle_seed,
-        transition: freemix.model.MediaListTransition {
-            kind: match options.transition.kind { .Cut => .Cut, .Fade => .Fade, .Dip => .Dip, .Wipe => .Wipe },
-            duration_frames: options.transition.duration_frames,
-        },
+        transition: list_edit_model_transition(options.transition),
     }
 }
 
@@ -113,6 +119,7 @@ pub fn list_edit_plan(show: freemix.engine.ShowState, caller: freemix.ingress.Ca
         .Replace { item, uri, title } => .Replace { item, asset_uri: uri.clone(), title: title.clone() },
         .Trim { item, mark_in, mark_out } => .Trim { item, mark_in, mark_out },
         .Rename { item, title } => .Rename { item, title: title.clone() },
+        .Transition { item, transition } => .Transition { item, transition: if transition is .Some(own) { .Some(list_edit_model_transition(own)) } else { .None } },
         .Options { options } => .Options { options: list_edit_model_options(options) },
         .Select { item } => .Select { item },
     }
@@ -125,7 +132,7 @@ pub fn list_edit_audit(command: freemix.protocol.ListEditCommand) -> str {
     match command.operation {
         .Create { items, .. } | .Insert { items, .. } => head.push(",\"count\":${items.len()}"),
         .Remove { items } => head.push(",\"items\":${std.json.encode(items)}"),
-        .Replace { item, .. } | .Trim { item, .. } | .Rename { item, .. } | .Select { item } => head.push(",\"item\":${item}"),
+        .Replace { item, .. } | .Trim { item, .. } | .Rename { item, .. } | .Transition { item, .. } | .Select { item } => head.push(",\"item\":${item}"),
         .ImportM3u { .. } | .Reorder { .. } | .Options { .. } => {},
     }
     head.push("}")

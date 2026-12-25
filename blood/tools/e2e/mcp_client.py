@@ -81,12 +81,12 @@ send(b'{"jsonrpc":"2.0","method":"notifications/initialized"}')
 
 answer = request("list", "tools/list", {})
 tools = {t["name"]: t for t in answer.get("result", {}).get("tools", [])}
-check("tools/list", set(tools) == {"freemix_search", "freemix_call", "freemix_execute"}
+check("tools/list", set(tools) == {"search", "execute"}
       and all(t["inputSchema"]["type"] == "object" and t["annotations"]["readOnlyHint"] for t in tools.values()), answer)
 
-result = tool(3, "freemix_search", {"query": "show.get"})
-check("freemix_search", result.get("isError") is False
-      and any(i["method"] == "show.get" for i in result["structuredContent"]["items"]), result)
+result = tool(3, "search", {"query": "show.get"})
+check("search", result.get("isError") is False
+      and any(i["path"] == "show.get" and i["signature"].startswith("tools.show.get(") for i in result["structuredContent"]["items"]), result)
 
 send(b'{"jsonrpc":"2.0","id":4,"method":')
 answer = receive()
@@ -94,21 +94,21 @@ check("a malformed line is a parse error", answer.get("error", {}).get("code") =
 check("the session survives a malformed line", request(5, "ping", {}).get("result") == {})
 check("an unknown method is refused", request(6, "tools/none", {}).get("error", {}).get("code") == -32601)
 
-program = "const s = await fm.show.get({}); const l = await fm.inputs.list({ limit: 1 }); return { r: s.revision, n: l.items.length };"
+program = "const s = await tools.show.get({}); const l = await tools.inputs.list({ limit: 1 }); return { r: s.revision, n: l.items.length };"
 if phase == "offline":
-    result = tool(7, "freemix_call", {"method": "show.get"})
+    result = tool(7, "execute", {"code": "return await tools.show.get({})"})
     check("an absent daemon is a tool error", result.get("isError") is True
           and result["structuredContent"]["code"] == "unavailable" and result["structuredContent"]["retryable"] is True, result)
 else:
-    result = tool(7, "freemix_call", {"method": "show.get"})
-    show = result.get("structuredContent", {})
-    check("freemix_call show.get", result.get("isError") is False and show.get("method") == "show.get"
+    result = tool(7, "execute", {"code": "return await tools.show.get({})"})
+    show = result.get("structuredContent", {}).get("result", {})
+    check("one method", result.get("isError") is False and show.get("method") == "show.get"
           and show.get("revision", "").isdigit(), result)
-    result = tool(8, "freemix_execute", {"code": program})
+    result = tool(8, "execute", {"code": program})
     done = result.get("structuredContent", {})
-    check("freemix_execute", result.get("isError") is False and int(done["calls"]) == 2 and done["completed"] == []
+    check("execute", result.get("isError") is False and int(done["calls"]) == 2 and done["completed"] == []
           and done["result"] == {"r": show["revision"], "n": 1}, result)
-    result = tool(9, "freemix_call", {"method": "switcher.cut", "args": {}})
+    result = tool(9, "execute", {"code": "return await tools.switcher.cut({})"})
     check("a write without a grant is a tool error", result.get("isError") is True
           and result["structuredContent"]["code"] == "grant_required", result)
 

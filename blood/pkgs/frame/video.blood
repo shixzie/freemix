@@ -31,7 +31,7 @@ pub fn VideoFrameMetadata.validate_for(meta: VideoFrameMetadata, pixel_format: f
                 .None => fail VideoFrameMetadataError.RgbAlphaModeRequired { pixel_format },
             }
         },
-        .Nv12 | .I420 | .P010 => {
+        .Nv12 | .I420 | .P010 | .P210 => {
             match meta.alpha_mode {
                 .Some(alpha_mode) => fail VideoFrameMetadataError.YuvAlphaModeNotAllowed { pixel_format, alpha_mode },
                 .None => {},
@@ -128,6 +128,12 @@ priv fn plane_layouts(format: freemix.types.PixelFormat, dimensions: freemix.typ
             let row_bytes: u64 = checked_row_bytes(width, 2u64)?
             layouts.push(PlaneLayout { row_bytes, rows: height })
             layouts.push(PlaneLayout { row_bytes, rows: height / 2u64 })
+        },
+        .P210 => {
+            if width % 2u64 != 0u64 { fail VideoPayloadError.SubsampledDimensionsMustBeEven }
+            let row_bytes: u64 = checked_row_bytes(width, 2u64)?
+            layouts.push(PlaneLayout { row_bytes, rows: height })
+            layouts.push(PlaneLayout { row_bytes, rows: height })
         },
         .I420 => {
             if width % 2u64 != 0u64 || height % 2u64 != 0u64 {

@@ -6,7 +6,6 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "freemix.auth" }
-        Dep { name: "freemix.command" }
         Dep { name: "freemix.control" }
         Dep { name: "freemix.engine" }
         Dep { name: "freemix.ingress" }

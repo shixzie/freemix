@@ -33,7 +33,7 @@ priv fn german() -> Vec<freemix.catalog.Catalog> {
 test "catalogs: served pages are right to left in the pseudo-locale and keep their language" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, freemix.ingress.Editors.Unavailable,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable,
         freemix.catalog.Catalogs.Loaded(german()) } {
         provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
@@ -109,7 +109,7 @@ priv fn arabic() -> Vec<freemix.catalog.Catalog> {
 test "catalogs: a browser without a chosen language is sent to its own, once" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, freemix.ingress.Editors.Unavailable,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable,
         freemix.catalog.Catalogs.Loaded(arabic()) } {
         provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
@@ -131,7 +131,7 @@ test "catalogs: a browser without a chosen language is sent to its own, once" {
 test "catalogs: the light gets its words beside a script that keeps its hash" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, freemix.ingress.Editors.Unavailable,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable,
         freemix.catalog.Catalogs.Loaded(arabic()) } {
         provide { TallyDesk.Live, WebPreviews.Off, LocalizedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?

@@ -603,13 +603,6 @@ priv fn dsp_mount_send(mut m: DspMount, operation: Option<DspBoardOperation>, jo
     }
 }
 
-/// Call after the worker has ended: drops frames nobody took.
-priv fn dsp_mount_end(mut m: DspMount, frames: std.sync.Channel<DspLinkFrame>) {
-    while frames.try_recv() is .Ok(_) {}
-    m.data = DspBoardData {}
-    dsp_board_blank(mut m.state)
-}
-
 /// Whether a snapshot of the page has what it will show.
 priv fn dsp_mount_reported(m: DspMount) -> bool {
     if !m.data.problem.en.is_empty() { return true }

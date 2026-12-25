@@ -1,0 +1,69 @@
+namespace freemix.guest_media
+
+priv fn gp_offer(places: [str]) -> str {
+    let lines = ""
+    for at in places { lines.push("a=candidate:${lines.len() + 1} 1 udp 1686052607 ${at} typ host generation 0\r\n") }
+    "${GD_OFFER}${lines}"
+}
+
+test "hostile: an offer makes the daemon send only to where the guest is" {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        let offer = gp_offer(["203.0.113.7 5000", "127.0.0.1 22", "169.254.169.254 80", "10.0.0.1 53", "::1 22", "::ffff:127.0.0.1 22", "198.51.100.9 9", "255.255.255.255 9", "203.0.113.7 0"])
+        let turn = freemix.network.RtcAddress.v4(198, 51, 100, 9, 3478)
+        let guest = freemix.network.RtcAddress.v4(203, 0, 113, 7, 5000)
+        let near = freemix.network.RtcAddress.v4(10, 0, 0, 1, 53)
+        let relayed = freemix.network.RtcAddress.v4(198, 51, 100, 9, 9)
+        for (from, ours, to) in [("203.0.113.7", false, [guest].to_vec()), ("10.0.0.1", false, [near].to_vec()), ("::ffff:10.0.0.1", false, [near].to_vec()),
+            ("unattributed", false, []), ("", false, []), ("203.0.113.8", true, [relayed].to_vec())] {
+            let (_, key) = gd_join(lobby, "Ana")?
+            let _ = GuestRtc.offer(key, offer, from)?
+            // Another at once is refused, so nothing begins again with it.
+            assert (try { let _ = GuestRtc.offer(key, offer, from)?; false } catch { freemix.guest.LobbyRefusal.RateLimited => true, _ => false })
+            let room = RtcRoom.new()
+            let now = rtc_now()
+            let _ = room.step(now)
+            let relays: Vec<freemix.network.RtcAddress> = if ours { [turn] } else { [] }
+            let sent: u64 = 0
+            for i in 0..1_500u64 {
+                for x in room.pokes(now + i * 10, relays.view_of()) {
+                    assert to.contains(x.to)
+                    sent += 1
+                }
+            }
+            assert if to.is_empty() { sent == 0 } else { sent > 20 && sent < 60 }
+            let _ = room.close(now)
+        }
+    } } } }
+}
+
+test "hostile: many addresses and many guests stay within what the daemon sends in a second" {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        let places: Vec<str> = []
+        for i in 0..14u64 { places.push("203.0.113.7 ${5000 + i}") }
+        let offer = gp_offer(places.view_of())
+        for name in ["Ana", "Ben", "Cid", "Dee", "Eva", "Fay", "Gus", "Hal"] {
+            let (_, key) = gd_join(lobby, name)?
+            let _ = GuestRtc.offer(key, offer, "203.0.113.7")?
+        }
+        let room = RtcRoom.new()
+        let now = rtc_now()
+        let _ = room.step(now)
+        assert room.len() == 8
+        for second in 0..10u64 {
+            let all: u64 = 0
+            let ports: Vec<u16> = []
+            for i in 0..100u64 {
+                for x in room.pokes(now + second * 1_000 + i * 10, []) {
+                    all += 1
+                    if !ports.contains(x.to.port) { ports.push(x.to.port) }
+                }
+            }
+            assert all > 0 && all <= 100 && ports.len() <= 8
+        }
+        let _ = room.close(now)
+    } } } }
+}

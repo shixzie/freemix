@@ -205,14 +205,26 @@ priv fn graded_layer(
     mut cache: Cache, show: freemix.engine.ShowState, id: freemix.types.SceneId, layer: freemix.types.LayerId,
     move f: freemix.types.RawVideo, now: Option<Canvas> = .None,
 ) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
+    grade_now(mut cache, show.grading, asked_grade(show, id, layer, now)?, move f)?
+}
+
+priv fn grade_now(mut cache: Cache, grading: freemix.model.ProjectGrading, ask: Option<AskedGrade>, move f: freemix.types.RawVideo)
+    -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
+    let .Some(own) = ask else { return move f }
+    graded(mut cache, grading, GRADE_LAYER, own.owner, own.grade, move f)?
+}
+
+/// The grade of a layer, at this moment if `now` is given.
+priv fn asked_grade(show: freemix.engine.ShowState, id: freemix.types.SceneId, layer: freemix.types.LayerId, now: Option<Canvas>)
+    -> Option<AskedGrade> fails { VideoError } {
     for item in show.grading.layers {
         if item.target.scene == id && item.target.layer == layer {
             let owner = id.value.wrapping_mul(0x9e37_79b9u64) ^ layer.value
             let source = if now is .Some(c) { keyed_layer_grade(c, show, id, layer, item.source)? } else { item.source }
-            return graded(mut cache, show.grading, GRADE_LAYER, owner, resolve_grade(show.grading, source)?, move f)?
+            return .Some(AskedGrade { owner, grade: resolve_grade(show.grading, source)? })
         }
     }
-    move f
+    .None
 }
 
 // Stable back-to-front order.
@@ -276,6 +288,8 @@ priv fn scene_frame(
     let frames: Vec<freemix.types.RawVideo> = []
     let lent: Vec<(u64, freemix.types.InputId)> = []
     let titles: Vec<(u64, freemix.compositor.PictureKey)> = []
+    let asked: Vec<Option<AskedGrade>> = []
+    let top: Option<freemix.model.Layer> = .None
     let at: Option<freemix.animation.ClipPosition> =
         if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
     for n in draw_order(show.scenes[index].layers) {
@@ -297,10 +311,12 @@ priv fn scene_frame(
         } else {
             f = prepared_owned(mut cache, c, show, project, sources, layer, move f, depth)?
         }
-        f = graded_layer(mut cache, show, id, layer.id, move f, .Some(c))?
+        let ask = asked_grade(show, id, layer.id, .Some(c))?
         if layer.key is .Some(key) {
             let r = key.refinement()
             if r.light_wrap > 0 {
+                f = grade_now(mut cache, show.grading, ask, move f)?
+                settle_layers(mut cache, c, show.grading, mut scene, mut frames, mut asked)?
                 let below = compose(scene, frames)?
                 let width = std.num.max(1u64, radius(c, r.light_wrap_width.to_u64()))
                 let base = wrap_layer(c, move below, spec, move f, r.light_wrap, width)?
@@ -310,6 +326,7 @@ priv fn scene_frame(
                     scale_width: c.width, scale_height: c.height, alpha_mode: .Premultiplied
                 })
                 frames = []
+                asked = [.None]
                 lent.clear()
                 titles.clear()
                 frames.push(move base)
@@ -322,6 +339,12 @@ priv fn scene_frame(
         }
         if spec.content is .Some(known) { titles.push((frames.len(), known)) }
         frames.push(move f)
+        asked.push(move ask)
+        top = .Some(move layer)
+    }
+    settle_layers(mut cache, c, show.grading, mut scene, mut frames, mut asked)?
+    if lent.is_empty() && titles.is_empty() && top is .Some(only) && top_is_all(c, only, scene, frames) {
+        if (try frames.pop()) is .Ok(whole) { return handed_through(move whole) }
     }
     let result = compose(scene, frames)?
     for (place, known) in titles {

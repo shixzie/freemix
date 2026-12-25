@@ -10,6 +10,7 @@ priv fn web_tally_rows(show: freemix.engine.ShowState) -> Vec<freemix.gateway.Ta
             if source is .Input(id) && !on_air.contains(id.value) { on_air.push(id.value) }
         }
         if main.preview is .Some(.Input(id)) && !cued.contains(id.value) { cued.push(id.value) }
+        for ch in show.switcher.overlays { if ch.preview is .Some(id) && !cued.contains(id.value) { cued.push(id.value) } }
     }
     show.inputs.map { input => freemix.gateway.TallyRow {
         input: input.id.value, name: input.name.clone(),

@@ -189,6 +189,24 @@ async function start(host){
     try{
       const a=mine.addTransceiver('audio',{direction:'sendrecv'}),v=mine.addTransceiver('video',{direction:'sendrecv'});
       const d=mine.addTransceiver('video',{direction:'sendonly'});
+      // The studio cut its sound: what the browser still holds must not be heard. Its message names the last
+      // packet from before; sound returns once a later one is played.
+      const line=mine.createDataChannel('studio',{negotiated:true,id:0});
+      let hush=0;
+      line.onmessage=e=>{
+        const m=/^cut (\d{1,10})$/.exec(e.data);
+        if(!m)return;
+        const until=Number(m[1]),mark=++hush,from=performance.now();
+        host.view.muted=true;
+        const look=()=>{
+          if(mark!==hush||over)return;
+          const s=a.receiver.getSynchronizationSources()[0];
+          // It has left the jitter buffer then, not the loudspeaker: that takes another tenth of a second.
+          if((s&&((s.rtpTimestamp-until-960)|0)>0)||performance.now()-from>5000)setTimeout(()=>{if(mark===hush&&!over)host.view.muted=false;},250);
+          else setTimeout(look,10);
+        };
+        look();
+      };
       const stream=new MediaStream();
       mine.ontrack=e=>stream.addTrack(e.track);
       await mine.setLocalDescription(await mine.createOffer());

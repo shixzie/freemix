@@ -26,18 +26,23 @@ priv struct DoorState {
     next_ticket: u64 = 1
     tickets: Vec<DoorTicket> = []
     callers: Vec<DoorCaller> = []
+    /// Taken since the last look: in a session by now, perhaps, which `room` does not know yet.
+    /// The server may knock from another thread at any moment.
+    seating: u64 = 0
 }
 
 /// Mount it beside `SessionIo`, with the same token authenticator, and call
 /// `seat_callers` before every `SessionIo.poll_once` and after `SessionIo.close`.
-pub service ControlDoor {
+pub shareable service ControlDoor {
     /// Answers an upgrade request like `SessionIo.upgrade`.
     fn knock(request: freemix.api.GatewayRequest, origin: WebOrigin, now_ms: u64) -> WebSocketAccept fails { WebSocketRefusal }
     /// Takes the socket. False when the ticket is unknown or too old; close it then.
     fn hand(ticket: u64, raw: i32, early: [u8], now_ms: u64) -> bool
+    /// The next caller. It counts as inside until `keep` or `set_room`.
     fn take() -> Option<DoorCaller>
     /// Puts back a caller there is no session for yet.
     fn keep(move caller: DoorCaller)
+    /// Room left once everybody who was taken has a session or none.
     fn set_room(sessions: u64)
 }
 
@@ -49,7 +54,7 @@ pub layer ControlDoor.Live: ControlDoor needs { freemix.api.TokenAuthenticator }
         if !token_shape(offer.token) || freemix.api.TokenAuthenticator.authenticate(offer.token) is .None { fail unauthorized() }
         let ticket = state.with { mut s =>
             s.tickets.retain { t => now_ms.saturating_sub(t.since_ms) < PATIENCE_MS }
-            if s.tickets.len() + s.callers.len() >= s.room { 0u64 } else {
+            if s.tickets.len() + s.callers.len() + s.seating >= s.room { 0u64 } else {
                 let ticket = s.next_ticket
                 s.next_ticket += 1
                 s.tickets.push(DoorTicket { ticket, token: offer.token.clone(), since_ms: now_ms })
@@ -72,11 +77,27 @@ pub layer ControlDoor.Live: ControlDoor needs { freemix.api.TokenAuthenticator }
         }
     }
 
-    fn take() -> Option<DoorCaller> { state.with { mut s => s.callers.try_remove(0) } }
+    fn take() -> Option<DoorCaller> {
+        state.with { mut s =>
+            let caller = s.callers.try_remove(0)
+            if caller.is_some() { s.seating += 1 }
+            caller
+        }
+    }
 
-    fn keep(move caller: DoorCaller) { state.with { mut s => s.callers.push(caller.clone()) } }
+    fn keep(move caller: DoorCaller) {
+        state.with { mut s =>
+            s.seating = s.seating.saturating_sub(1)
+            s.callers.push(caller.clone())
+        }
+    }
 
-    fn set_room(sessions: u64) { state.with { mut s => s.room = sessions } }
+    fn set_room(sessions: u64) {
+        state.with { mut s =>
+            s.room = sessions
+            s.seating = 0
+        }
+    }
 }
 
 @derive(Copy, Eq, Show)

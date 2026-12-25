@@ -75,6 +75,11 @@ priv fn input_command(form: str, state: freemix.api.ApiStatusView) -> freemix.pr
             let .Some(source) = input_source_of(form) else { fail bad_form() }
             .Replace { input, source }
         }
+        "input-delay" => {
+            let frames = std.num.parse_u64(std.text.trim(field(form, "delay"))) ?? std.u64.MAX
+            if frames > freemix.protocol.MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES.to_u64() { fail bad_form() }
+            .Delay { input, frames: frames.to_u32() }
+        }
         "input-close" | "input-open" => .Close { input, closed: op == "input-close" },
         _ => fail bad_form(),
     }
@@ -93,15 +98,20 @@ priv fn input_adder(es: bool, start: str, state: freemix.api.ApiStatusView, choi
 priv fn input_changer(es: bool, begin: str, state: freemix.api.ApiStatusView, item: freemix.api.ApiInputView, choices: [InputChoice]) -> str {
     let (op, label) = if item.closed { ("input-open", tr(es, "Open input", "Abrir entrada")) } else { ("input-close", tr(es, "Close input", "Cerrar entrada")) }
     let kept = rename_off(state, item.id)
-    if !kept.is_empty() { return "${off_button("op.${op}", label, kept)}${off_button("op.input-replace", tr(es, "Replace source", "Reemplazar fuente"), kept)}" }
+    if !kept.is_empty() { return "${off_button("op.${op}", label, kept)}${off_button("op.input-replace", tr(es, "Replace source", "Reemplazar fuente"), kept)}${off_button("op.input-delay", tr(es, "Set delay", "Fijar retardo"), kept)}" }
     let shut = if on_air(state, item.id) && !item.closed { off_button("op.${op}", label, "air") } else { "${begin}${button(op, label)}</form>" }
-    "${shut}<details><summary data-guide='more.replace'>${tr(es, "Replace source", "Reemplazar fuente")}</summary>${begin}${input_select(es, choices)}${button("input-replace", tr(es, "Replace", "Reemplazar"))}</form></details>"
+    let most = freemix.protocol.MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES
+    let late = "<label>${tr(es, "Delay in frames", "Retardo en fotogramas")} <input name='delay' type='number' min='0' max='${most}' required value='${item.delay_frames}' data-guide='input.delay'></label>"
+    let delay = "${begin}${late}${button("input-delay", tr(es, "Set delay", "Fijar retardo"))}</form>"
+    "${shut}<details><summary data-guide='more.replace'>${tr(es, "Replace source", "Reemplazar fuente")}</summary>${begin}${input_select(es, choices)}${button("input-replace", tr(es, "Replace", "Reemplazar"))}</form></details>${delay}"
 }
 
 priv fn guide_input_texts(mut o: Vec<freemix.catalog.PageGuide>) {
     web_guide(mut o, "input.source", "What the input shows. Cameras and streams appear here once an administrator admits them in Studio.", "Lo que muestra la entrada. Las cámaras y transmisiones aparecen aquí cuando un administrador las admite en Studio.")
     web_guide(mut o, "op.input-add", "Adds this input at the end of the show. Undo takes it away again.", "Añade esta entrada al final de la producción. Deshacer la quita de nuevo.")
     web_guide(mut o, "op.input-replace", "Gives this input the chosen source. Its name, sound and place stay.", "Da a esta entrada la fuente elegida. Su nombre, sonido y lugar se conservan.")
+    web_guide(mut o, "input.delay", "How many frames late this input is shown and heard. 0 is no delay.", "Con cuántos fotogramas de retardo se ve y se oye esta entrada. 0 es sin retardo.")
+    web_guide(mut o, "op.input-delay", "Saves this delay. It is refused if the station keeps less than that of this input.", "Guarda este retardo. Se rechaza si la estación conserva menos de esta entrada.")
     web_guide(mut o, "op.input-close", "Stops this input and frees its source. It stays in the show.", "Detiene esta entrada y libera su fuente. Sigue en la producción.")
     web_guide(mut o, "op.input-open", "Starts this input again from its source.", "Vuelve a iniciar esta entrada desde su fuente.")
     web_guide(mut o, "more.replace", "Shows or hides the sources that this input can change to.", "Muestra u oculta las fuentes a las que puede cambiar esta entrada.")

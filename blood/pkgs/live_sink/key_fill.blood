@@ -2,8 +2,8 @@ namespace freemix.live_sink
 
 // Two encoders that carry one graphic to a downstream keyer (GX-009). A key
 // without its own fill is worse than no graphic, so every rule here treats
-// the two as one output: they open together, take the same ticks, drop the
-// same ticks, and the loss of either one ends both.
+// the two as one output: they open together, take the same ticks, repeat and
+// drop the same ticks, and the loss of either one ends both.
 //
 // Frame n of the key is always frame n of the fill. The encoders are still two
 // processes and, on a network, two connections: the receiver has to line them
@@ -37,7 +37,9 @@ pub enum KeyFillRefusal {
 pub enum KeyFillOffer {
     /// Both encoders took the pair.
     Queued
-    /// One queue was full, so neither encoder got this pair.
+    /// One picture queue was full, so both took the tick and its sound with the pair before it.
+    Repeated
+    /// One encoder is `SINK_BACKLOG_S` behind, so neither got this tick.
     Dropped
     /// Nothing was sent. The pair stays open.
     Refused(KeyFillRefusal)
@@ -77,10 +79,12 @@ pub struct KeyFillStatus {
     pub first_tick: Option<u64>
     /// Pairs both encoders took.
     pub pairs: u64
-    /// Pairs neither encoder took because a queue was full.
+    /// Of `pairs`: ticks for which both show the pair before them again.
+    pub repeated: u64
+    /// Ticks neither encoder took because one was too far behind.
     pub dropped: u64
     pub refused: u64
-    /// Ticks the caller never offered. Both outputs lack them equally.
+    /// Ticks the caller never offered. Both made up for at most `SINK_MADE_UP_S` of each gap with silent repeats.
     pub skipped: u64
     /// Pairs whose sound did not fit the frame rate and became silence.
     pub silent: u64
@@ -115,6 +119,7 @@ pub struct KeyFillSink {
     first: Option<u64> = .None
     last: Option<KeyFillStamp> = .None
     pairs: u64 = 0
+    repeated: u64 = 0
     dropped: u64 = 0
     refused: u64 = 0
     skipped: u64 = 0
@@ -224,15 +229,18 @@ priv fn kf_samples(s: KeyFillSink, given: u64) -> u64 {
     low
 }
 
-/// Whether the encoder can take one more frame, or why it never will.
-priv fn kf_room(s: KeyFillSink, lane: KeyFillLane) -> Result<bool, KeyFillEnd> needs { Sinks } {
+@derive(Copy, Eq)
+priv enum KeyFillRoom { Picture, Repeat, Full }
+
+/// What the encoder can take, or why it never will take anything again.
+priv fn kf_room(s: KeyFillSink, lane: KeyFillLane) -> Result<KeyFillRoom, KeyFillEnd> needs { Sinks } {
     let .Some(handle) = lane.handle else { return .Err(.Stopped) }
     match (try Sinks.status(handle)) {
         .Err(error) => .Err(.Encoder { plane: lane.plane, error }),
         .Ok(st) => match st.phase {
             .Failed { reason } => .Err(.Failed { plane: lane.plane, reason }),
             .Draining | .Finished => .Err(.Failed { plane: lane.plane, reason: .Aborted }),
-            _ => .Ok(st.queued_frames < s.queue_frames),
+            _ => .Ok(if !st.room { .Full } else if st.queued_frames < s.queue_frames { .Picture } else { .Repeat }),
         },
     }
 }
@@ -244,7 +252,8 @@ priv fn kf_refuse(mut s: KeyFillSink, why: KeyFillRefusal) -> KeyFillOffer {
 
 /// Offers one pair. `master` is the interleaved stereo that goes with the
 /// fill, or empty for silence; the key is always silent. Both queues are
-/// checked before either is given anything, so overload loses whole pairs.
+/// checked before either is given anything: if one has no room for a picture,
+/// both repeat their last one, so a key never meets another tick's fill.
 pub fn KeyFillSink.offer(
     mut s: KeyFillSink, fill: [u8], fill_stamp: KeyFillStamp, key: [u8], key_stamp: KeyFillStamp, master: [f32],
 ) -> KeyFillOffer needs { Sinks } {
@@ -255,13 +264,27 @@ pub fn KeyFillSink.offer(
         return kf_refuse(mut s, .NotLater)
     }
     if fill.len() != s.frame_bytes || key.len() != s.frame_bytes { return kf_refuse(mut s, .BadPicture) }
-    if s.last is .Some(old) { s.skipped += fill_stamp.tick - old.tick - 1 }
+    let missed = if s.last is .Some(old) { fill_stamp.tick - old.tick - 1 } else { 0 }
+    s.skipped += missed
     s.last = .Some(fill_stamp)
+    if s.pairs > 0 {
+        for _ in 0..std.num.min<u64>(missed, SINK_MADE_UP_S * s.num / s.den) {
+            if kf_tick(mut s, fill_stamp.tick, [], [], []) != .Repeated { break }
+        }
+    }
+    kf_tick(mut s, fill_stamp.tick, fill, key, master)
+}
 
+/// Gives both encoders one tick. Empty pictures repeat the last pair.
+priv fn kf_tick(mut s: KeyFillSink, tick: u64, fill: [u8], key: [u8], master: [f32]) -> KeyFillOffer needs { Sinks } {
+    if s.end is .Some(_) { return .Ended }
     let full = false
+    let again = fill.is_empty()
     for lane in [s.fill.clone(), s.key.clone()] {
         match kf_room(s, lane) {
-            .Ok(room) => if !room { full = true },
+            .Ok(.Picture) => (),
+            .Ok(.Repeat) => again = true,
+            .Ok(.Full) => full = true,
             .Err(end) => {
                 kf_finish(mut s, end)
                 return .Ended
@@ -279,21 +302,27 @@ pub fn KeyFillSink.offer(
     let heard = !master.is_empty() && master.len() == samples * 2
     let .Some(first) = s.fill.handle else { return .Ended }
     let .Some(second) = s.key.handle else { return .Ended }
-    let sent = if heard { try Sinks.push(first, fill, master) } else { try Sinks.push(first, fill, s.quiet) }
-    if !(sent is .Ok(.Queued)) {
+    let due: PushOutcome = if again { .Repeated } else { .Queued }
+    let none: Vec<u8> = []
+    let sent = try Sinks.push(first, if again { none.view_of() } else { fill }, if heard { master } else { s.quiet.view_of() })
+    if sent != .Ok(due) {
         // The key has not been touched, so the two are still level.
         return kf_unsent(mut s, .Fill, sent)
     }
-    let matched = try Sinks.push(second, key, s.quiet)
-    if !(matched is .Ok(.Queued)) {
-        s.end = .Some(.Torn { plane: .Key, tick: fill_stamp.tick })
+    let matched = try Sinks.push(second, if again { none.view_of() } else { key }, s.quiet)
+    if matched != .Ok(due) {
+        s.end = .Some(.Torn { plane: .Key, tick })
         kf_kill(s)
         return .Ended
     }
     s.skew += (samples * s.num).to_i64() - (SINK_AUDIO_RATE * s.den).to_i64()
     if !master.is_empty() && !heard { s.silent += 1 }
-    if s.first is .None { s.first = .Some(fill_stamp.tick) }
+    if s.first is .None { s.first = .Some(tick) }
     s.pairs += 1
+    if again {
+        s.repeated += 1
+        return .Repeated
+    }
     .Queued
 }
 
@@ -369,12 +398,15 @@ priv fn kf_whole(lane: KeyFillLane, pairs: u64) -> bool {
     lane.sink is .Some(st) && st.phase == .Finished && st.accepted_frames == pairs && st.encoded_frames == pairs
 }
 
+/// Pairs both encoders took, and how many of them were repeats.
+pub fn KeyFillSink.repeats(s: KeyFillSink) -> (u64, u64) { (s.pairs, s.repeated) }
+
 pub fn KeyFillSink.status(s: KeyFillSink) -> KeyFillStatus {
     let phase: KeyFillPhase = if s.finished() { .Ended } else if s.end is .Some(_) { .Draining } else { .Running }
     KeyFillStatus {
         phase, end: s.end.clone(),
         complete: phase == .Ended && s.pairs > 0 && kf_whole(s.fill, s.pairs) && kf_whole(s.key, s.pairs),
-        generation: s.generation, first_tick: s.first, pairs: s.pairs, dropped: s.dropped, refused: s.refused,
+        generation: s.generation, first_tick: s.first, pairs: s.pairs, repeated: s.repeated, dropped: s.dropped, refused: s.refused,
         skipped: s.skipped, silent: s.silent, fill: s.fill.sink, key: s.key.sink,
         fill_outputs: s.fill.outputs.clone(), key_outputs: s.key.outputs.clone(),
     }

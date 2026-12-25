@@ -1,0 +1,36 @@
+#version 450
+// A 3D table of edge^3 colours, red fastest, read by tetrahedra as pkgs/color/lut.blood does.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer Source { uint source[]; };
+layout(std430, binding = 1) writeonly buffer Result { uint result[]; };
+layout(std430, binding = 2) readonly buffer Table { vec4 table[]; };
+layout(push_constant) uniform Size { uint width; uint height; uint edge; };
+
+void main() {
+    uvec2 at = gl_GlobalInvocationID.xy;
+    if (at.x >= width || at.y >= height) return;
+    uint i = at.y * width + at.x;
+    uint code = source[i];
+    // The cell comes from whole numbers, so no rounding can choose another one.
+    uvec3 scaled = uvec3(code & 255u, code >> 8 & 255u, code >> 16 & 255u) * (edge - 1u);
+    uvec3 cell = min(scaled / 255u, uvec3(edge - 2u));
+    precise vec3 f = vec3(scaled - cell * 255u) / 255.0;
+    uvec3 axis = uvec3(1u, edge, edge * edge);
+    uint low = cell.x + cell.y * axis.y + cell.z * axis.z;
+    uint high = low + axis.x + axis.y + axis.z;
+    // Along the axis with the largest part first, then the middle one.
+    uint first, last;
+    float a, b, c;
+    if (f.x >= f.y) {
+        if (f.y >= f.z) { first = axis.x; last = axis.z; a = f.x; b = f.y; c = f.z; }
+        else if (f.x >= f.z) { first = axis.x; last = axis.y; a = f.x; b = f.z; c = f.y; }
+        else { first = axis.z; last = axis.y; a = f.z; b = f.x; c = f.y; }
+    } else {
+        if (f.z >= f.y) { first = axis.z; last = axis.x; a = f.z; b = f.y; c = f.x; }
+        else if (f.z >= f.x) { first = axis.y; last = axis.x; a = f.y; b = f.z; c = f.x; }
+        else { first = axis.y; last = axis.z; a = f.y; b = f.x; c = f.z; }
+    }
+    precise vec3 v = table[low].rgb * (1.0 - a) + table[low + first].rgb * (a - b) + table[high - last].rgb * (b - c) + table[high].rgb * c;
+    uvec3 q = uvec3(clamp(v, 0.0, 1.0) * 255.0 + 0.5);
+    result[i] = q.r | q.g << 8 | q.b << 16 | (code & 0xff000000u);
+}

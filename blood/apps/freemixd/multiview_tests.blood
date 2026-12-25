@@ -10,9 +10,9 @@ priv fn test_wall() -> freemix.protocol.WireMultiviewDefinition {
 }
 
 priv fn request_wall(role: freemix.protocol.Role, id: str, op: freemix.protocol.MultiviewOperation)
-    -> freemix.server.MultiviewAnswer needs { freemix.server.MultiviewHost } fails { MediaError } {
+    -> freemix.server.MultiviewAnswer needs { freemix.server.ShowHost } fails { MediaError } {
     let caller = freemix.ingress.CallerContext { principal_id: 8, session_id: 4, role }
-    freemix.server.MultiviewHost.request(caller, freemix.protocol.MultiviewRequest {
+    freemix.server.ShowHost.request(caller, freemix.protocol.MultiviewRequest {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(), operation: op.clone(),
     }) ?? fail MediaError { message: "missing multiview host" }
 }
@@ -32,17 +32,17 @@ test "multiview: the authority resolves clicks against committed cells and withd
         let core = freemix.control.recover_control_core(config, root)?
         provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
             let frame = sample_request()
-            assert freemix.server.MultiviewHost.picture(frame) is .None
+            assert freemix.server.ShowHost.picture(frame) is .None
             let command = freemix.protocol.MultiviewOperation.Set { slot: 2, definition: test_wall() }
             assert request_wall(.Operator, "edit", command)?.response.error.is_some()
             assert request_wall(.Admin, "edit", command)?.revision == 1
             assert request_wall(.Admin, "edit", command)?.revision == 1
             let status = request_wall(.Viewer, "read", .Status)?
             assert status.response.slots[0].definition == test_wall()
-            let .Some(pixels) = freemix.server.MultiviewHost.picture(frame) else { assert false; return }
+            let .Some(pixels) = freemix.server.ShowHost.picture(frame) else { assert false; return }
             let picture = image.decode(pixels.qoi, image.Caps.default())?
             assert picture.w == 160 && picture.h == 90 && pixels.qoi[12] == 3
-            assert freemix.server.MultiviewHost.picture(frame) is .Some(again) && again.qoi == pixels.qoi
+            assert freemix.server.ShowHost.picture(frame) is .Some(again) && again.qoi == pixels.qoi
             let bad = freemix.protocol.MultiviewOperation.Preview {
                 slot: 2, view: .Multiview, x: 2, y: 2, width: 160, height: 90,
             }
@@ -56,7 +56,7 @@ test "multiview: the authority resolves clicks against committed cells and withd
             assert freemix.ingress.Authority.snapshot()?.desired_preview.value == 3
             let clear = request_wall(.Graphics, "clear", .Clear { slot: 2 })?
             assert clear.response.slots.is_empty() && clear.revision == 3
-            assert freemix.server.MultiviewHost.picture(frame) is .None
+            assert freemix.server.ShowHost.picture(frame) is .None
             assert DaemonMaintenance.checkpoint()? == 3
         }
         let restored = freemix.control.recover_control_core(config, root)?
@@ -71,7 +71,7 @@ test "multiview: display and confidence share input providers but preserve view-
         let path = "${std.test.TempDir.path(tmp)}/inventory"
         std.sys.Fs.write_atomic(path, b"id=cg:44\tname=Left\tmode=128x72\nid=cg:45\tmode=128x72\n")?
         provide { DiagnosticStage(path), freemix.presenter.Presenter.Live, freemix.process.Processes.Posix,
-            freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             let options = opt_serve(["serve", "a.freemix", "--native-media", "--port", "8111",
                 "--diagnostic-display-inventory", path.clone()])?
             let p = default_demo_project()?

@@ -64,7 +64,7 @@ priv fn dsp_model_compressor(c: freemix.protocol.DspDeskCompressor) -> freemix.m
 }
 
 priv fn dsp_model_limiter(l: freemix.protocol.DspDeskLimiter) -> freemix.model.StripLimiter {
-    freemix.model.StripLimiter { enabled: l.enabled, ceiling_millidb: l.ceiling_millidb, release_us: l.release_us }
+    freemix.model.StripLimiter { enabled: l.enabled, ceiling_millidb: l.ceiling_millidb, release_us: l.release_us, true_peak: if l.true_peak == .Some(true) { .Some(true) } else { .None } }
 }
 
 /// A rack for the wire, with every value as it is.
@@ -89,7 +89,7 @@ pub fn dsp_desk_rack(d: freemix.model.StripDsp) -> freemix.protocol.DspDeskRack 
             release_us: c.release_us, knee_millidb: c.knee_millidb, makeup_millidb: c.makeup_millidb,
         },
         limiter: freemix.protocol.DspDeskLimiter {
-            enabled: d.limiter.enabled, ceiling_millidb: d.limiter.ceiling_millidb, release_us: d.limiter.release_us,
+            enabled: d.limiter.enabled, ceiling_millidb: d.limiter.ceiling_millidb, release_us: d.limiter.release_us, true_peak: d.limiter.true_peak,
         },
     }
 }

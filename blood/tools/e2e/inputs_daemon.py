@@ -3,6 +3,7 @@ import json, os, subprocess, sys, time, urllib.error, urllib.request
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
+from inputs_daemon_kit import runs
 from schedule_media import H, W, picture, read_pictures
 from schedule_restart import check, note, ports
 
@@ -60,17 +61,6 @@ class Daemon(show.Daemon):
             # The last cut may have left it there.
             note("preview %d: %d %s" % (number, e.code, e.read().decode()[:160]))
         self.switch("cut")
-
-
-def runs(pictures):
-    """[what, how many pictures] for each unbroken row of equal pictures."""
-    out = []
-    for p in pictures:
-        if out and out[-1][0] == p:
-            out[-1][1] += 1
-        else:
-            out.append([p, 1])
-    return out
 
 
 def main():

@@ -28,7 +28,7 @@ priv fn managed(path: str, fallback: Option<str>) -> SinkSpec {
 
 test "managed MP4: a torn write retries the complete A/V fragment and exact sidecar on the second disk" {
     provide { HostRig } { provide { TornFragment, freemix.process.Processes.Posix } {
-      provide { Sinks.Live(SinkConfig {}) } {
+      provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
         if !has_ffmpeg() { return }
         let tmp = std.test.TempDir.with_prefix("record failover")?
         defer std.test.TempDir.close_quiet(move tmp)

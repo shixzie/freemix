@@ -722,11 +722,26 @@ priv fn mixer_heard_words(desk: freemix.protocol.MixerDeskView, input: freemix.p
     out
 }
 
+/// What gain sharing does to a microphone behind its fader.
+priv fn mixer_share_words(desk: freemix.protocol.MixerDeskView, input: freemix.protocol.WireInputId) -> str {
+    let .Some(row) = desk.share_row(input.clone()) else { return "" }
+    let how = match row.state() {
+        "open" => freemix.ui.guide_text("speaking", "hablando"),
+        "ducked" => freemix.ui.guide_text("held back by a higher priority", "frenado por una prioridad mayor"),
+        "waiting" => freemix.ui.guide_text("waiting", "en espera"),
+        "silent" => freemix.ui.guide_text("silent on Master", "sin sonido en Máster"),
+        _ => freemix.ui.guide_text("not sharing", "sin reparto"),
+    }
+    let level = if row.now is .Some(now) { " ${gain_text(now.gain_millidb)}" } else { "" }
+    "   ·   ${freemix.ui.guide_text("mic group", "grupo de micrófonos").en} ${row.number}${level}, ${how.en}"
+}
+
 priv fn mixer_desk_detail(s: MixerDeskState) -> str {
     let .Some(f) = mixer_desk_fader(s, s.chosen) else { return "No channel chosen" }
     let out = "${f.0}   ·   ${gain_text(mixer_desk_shown(s, s.chosen, .Gain))}"
     if s.chosen is .Strip(id) && s.desk is .Some(desk) && mixer_strip_row(desk, id) is .Some(row) {
         out.push(mixer_heard_words(desk, row.input))
+        out.push(mixer_share_words(desk, row.input))
         if row.follow_video { out.push("   ·   follows video") }
         if !row.master_send { out.push("   ·   not sent to Master") }
         if row.dsp.bypass { out.push("   ·   processing bypassed") }

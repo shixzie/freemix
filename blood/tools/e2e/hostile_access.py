@@ -128,11 +128,10 @@ def cli(words, role, wait=30):
 CONTROL = ["--control", "127.0.0.1:%d" % show.port["control"]]
 methods, at = [], 0
 while True:
-    _, got = cli(["agent", "search", "--all", "--limit", "20", "--offset", str(at)], "VIEWER")
-    rows = got.get("items", [])
-    methods += rows
-    at += len(rows)
-    if not rows or at >= got.get("total", 0): break
+    _, got = cli(["agent", "search", "--all", "--schema", "--limit", "20", "--offset", str(at)], "VIEWER")
+    methods += [dict(row["schema"], method=row["path"], inputSchema=row["schema"]["input"]) for row in got.get("items", [])]
+    if not got.get("next"): break
+    at = got["next"]["offset"]
 _, seen = cli(["agent", "call", "show.get", "{}"] + CONTROL, "OPERATOR")
 
 
@@ -166,7 +165,7 @@ def try_one(m, tries=20):
     example = (schema.get("examples") or [None])[0]
     args = {k: sample(k, v) for k, v in schema.get("properties", {}).items() if k in schema.get("required", [])}
     if isinstance(example, dict): args = dict(example, **{k: v for k, v in args.items() if k in ("project", "log", "revision", "retryKey") or k not in example})
-    code, got = cli(["agent", "call", m["method"], json.dumps(args)] + CONTROL + ["--project", str(seen.get("project")), "--grant", "graphics-read,switch,edit,media,audio,plugins,clocks,automation,record,stream,replay,history,station"], "VIEWER")
+    code, got = cli(["agent", "call", m["method"], json.dumps(args)] + CONTROL + ["--project", str(seen.get("project")), "--grant", "graphics-read,switch,edit,media,audio,plugins,clocks,automation,record,stream,replay,history,station,pairing,calls"], "VIEWER")
     if got.get("code") == "connection_failed" and tries:
         why[json.dumps(got.get("message"))[:200]] = why.get(json.dumps(got.get("message"))[:200], 0) + 1
         time.sleep(0.3)

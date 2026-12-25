@@ -71,7 +71,7 @@ test "hls continuity: a low-latency stream keeps every rule for parts, through a
         let dir = "${base}/web"
         let w = Watched {}
         let cut = ""
-        provide { Sinks.Live(SinkConfig {}) } {
+        provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
             let h = Sinks.open(low_spec(dir, .None, 30_000, 1001))?
             // Six pictures to a part, ten parts to a segment.
             let seen = low_run(h, dir, 1_100, mut w)?
@@ -88,7 +88,7 @@ test "hls continuity: a low-latency stream keeps every rule for parts, through a
         assert hls_directory_ours(dir)
         let again = resume_hls([dir.clone()])?
         assert again == HlsResume { next: begun.number + 1, joined: true }
-        provide { Sinks.Live(SinkConfig {}) } {
+        provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
             let h = Sinks.open(low_spec(dir, .Some(again), 30_000, 1001))?
             assert low_run(h, dir, 400, mut w)? > 10
             Sinks.stop(h)?

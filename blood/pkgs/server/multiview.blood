@@ -10,20 +10,6 @@ pub struct MultiviewPixels {
     pub qoi: Vec<u8>
 }
 
-/// The host resolves clicks and submits the resulting command under the
-/// same authority lock. The session supplies the caller, never the client.
-pub service MultiviewHost default MultiviewHost.Unavailable {
-    fn request(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest)
-        -> Option<MultiviewAnswer>
-    fn picture(request: freemix.protocol.MultiviewFrameRequest) -> Option<MultiviewPixels>
-}
-
-pub layer MultiviewHost.Unavailable: MultiviewHost {
-    fn request(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest)
-        -> Option<MultiviewAnswer> { .None }
-    fn picture(request: freemix.protocol.MultiviewFrameRequest) -> Option<MultiviewPixels> { .None }
-}
-
 priv fn media_refusal(
     mut core: ServerCore, index: u64, session_id: u64, id: str, code: str, detail: str, now_ms: u64,
 ) -> SubmitReport {
@@ -34,7 +20,7 @@ priv fn media_refusal(
 
 priv fn dispatch_multiview(
     mut core: ServerCore, index: u64, session_id: u64, request: freemix.protocol.MultiviewRequest, now_ms: u64,
-) -> SubmitReport needs { MultiviewHost } {
+) -> SubmitReport needs { ShowHost } {
     let id = request.request_id
     if charge_request(mut core, index, id, now_ms) is .Some(refusal) {
         return dispatch_report(core, session_id, refusal, false)
@@ -50,7 +36,7 @@ priv fn dispatch_multiview(
     if !allowed {
         return media_refusal(mut core, index, session_id, id, "permission_denied", "multiview operation denied", now_ms)
     }
-    let .Some(answer) = MultiviewHost.request(caller, request) else {
+    let .Some(answer) = ShowHost.request(caller, request) else {
         return media_refusal(mut core, index, session_id, id, "unavailable", "no multiview service", now_ms)
     }
     core.sessions[index].current_revision = answer.revision
@@ -91,7 +77,7 @@ priv fn queue_multiview(
 
 priv fn dispatch_multiview_frame(
     mut core: ServerCore, index: u64, session_id: u64, request: freemix.protocol.MultiviewFrameRequest, now_ms: u64,
-) -> SubmitReport needs { MultiviewHost } {
+) -> SubmitReport needs { ShowHost } {
     let id = request.request_id
     if charge_request(mut core, index, id, now_ms) is .Some(refusal) {
         return dispatch_report(core, session_id, refusal, false)
@@ -110,7 +96,7 @@ priv fn dispatch_multiview_frame(
         enqueue_error_message(mut core, index, .Some(id.clone()), "resource_exhausted", "picture rate exceeded", true, now_ms)
         return dispatch_report(core, session_id, .RateLimited { retryable: true }, false)
     }
-    let .Some(pixels) = MultiviewHost.picture(request) else {
+    let .Some(pixels) = ShowHost.picture(request) else {
         return media_refusal(mut core, index, session_id, id, "unavailable", "multiview picture unavailable", now_ms)
     }
     match queue_multiview(mut core, index, server, request, pixels) {

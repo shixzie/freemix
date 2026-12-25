@@ -51,7 +51,6 @@ priv enum SpawnOutcome { Pid { pid: u64 }, Failed { detail: str } }
 priv enum SendOutcome { Ok, Missing, Failed { detail: str } }
 priv enum RecvOutcome { Chunk { bytes: Vec<u8> }, Empty, Missing }
 priv enum ExitOutcome { Status { status: i64 }, None, Missing }
-priv enum MutateOutcome { Ok, Missing, Failed { detail: str } }
 
 priv fn fake_table_new() -> FakeChildTable {
     FakeChildTable {

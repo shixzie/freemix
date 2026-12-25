@@ -252,6 +252,8 @@ priv fn event_weight(e: Option<ReplayEvent>) -> u64 {
     let .Some(x) = e else { return 0 }
     let out = 200 + x.name.len() + x.note.len() + (x.angles.len() + x.folders.len()) * 16
     for t in x.tags { out += 8 + t.len() }
+    for n in x.angle_texts { out += 16 + n.text.len() }
+    out += x.more_angles.len() * 8
     out
 }
 
@@ -466,6 +468,8 @@ pub fn ReplayState.apply_step(mut s: ReplayState, forward: bool) fails { StepRef
     // Restored events are protected again; `hold_deleted` drops those that are gone now.
     for x in step.events {
         let .Some(e) = EventDatabase.event(s.events, x.id) else { continue }
+        // Another range may have been protected until now.
+        RollingSegmentCatalog.release_reference(mut s.catalog, ProtectionRef.Event(e.id))
         for angle in e.angles { let _ = RollingSegmentCatalog.protect_range(mut s.catalog, angle, e.timeline, ProtectionRef.Event(e.id)) }
     }
     if !step.events.is_empty() { ReplayState.hold_deleted(mut s) }

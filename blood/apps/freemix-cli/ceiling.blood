@@ -9,12 +9,19 @@ pub const CEILING_WORD: str = "output-ceiling"
 pub struct CeilingCli {
     pub path: str
     /// `None` only shows them.
-    pub change: Option<freemix.model.OutputCeiling> = .None
+    pub change: Option<CeilingEdit> = .None
 }
 
+@derive(Copy, Eq, Show)
+pub struct CeilingEdit { pub target: freemix.protocol.OutputCeilingTarget, pub change: freemix.protocol.OutputCeilingChange }
+
+pub const CEILING_OUTPUTS: str = "stream|stream:ID|recording|recording:1|recording:2|iso|iso:INPUT|replay"
+
 priv fn ceiling_help() -> str {
-    let out: str = "  freemix-cli output-ceiling <show.freemix> [stream|stream:ID|recording|recording:N DBTP|off]\n"
-    out.push("  No true peak of a stream or recording goes over it, from the next start of freemixd. A new show has -1 dBTP.\n")
+    let out: str = "  freemix-cli output-ceiling <show.freemix> [OUTPUT DBTP|off|follow]\n"
+    out.push("  OUTPUT = ${CEILING_OUTPUTS}. replay is exported and live-delay clips; follow gives one output its kind's limit again.\n")
+    out.push("  No true peak of the output's sound goes over it before the codec, from the next start of freemixd. A running show: remote mixer ceiling. A new show has -1 dBTP, ISO recordings none.\n")
+    out.push("  A lossy codec can add peaks to a stream or recording. freemixd reads a finished recording again and logs FREEMIXD_RECORDER_PEAK.\n")
     out
 }
 
@@ -35,46 +42,43 @@ priv fn parse_ceiling(args: [str]) -> CeilingCli fails { CliUsageError } {
     if args.len() < 2 { fail CliUsageError { message: "missing project path" } }
     if args.len() == 2 { return CeilingCli { path: args[1].clone() } }
     if args.len() != 4 { fail CliUsageError { message: "output-ceiling needs an output and its limit" } }
-    let parts = args[2].split(":")
-    let number: Option<u64> = .None
-    let kind: Option<freemix.model.CeilingKind> = match parts[0] { "stream" => .Some(.Stream), "recording" => .Some(.Recording), _ => .None }
-    let known = parts.len() == 1
-    if parts.len() == 2 && mixer_digits(parts[1]) is .Some(n) && n > 0 && (kind == .Some(.Stream) || n <= 2) {
-        number = .Some(n.to_u64())
-        known = true
-    }
-    let .Some(chosen) = kind else { fail CliUsageError { message: "the output is stream, stream:ID, recording, recording:1 or recording:2" } }
-    if !known { fail CliUsageError { message: "the output is stream, stream:ID, recording, recording:1 or recording:2" } }
-    let millidb: Option<i64> = if args[3] == "off" { .None } else { ceiling_value(args[3]) }
-    if args[3] != "off" && millidb.is_none() { fail CliUsageError { message: "the limit is off or -20 to 0 dBTP" } }
-    CeilingCli { path: args[1].clone(), change: .Some(freemix.model.OutputCeiling { kind: chosen, number, millidb }) }
+    CeilingCli { path: args[1].clone(), change: .Some(ceiling_edit(args[2..])?) }
 }
 
-priv fn ceiling_text(p: freemix.model.Project) -> str {
-    let out: str = ""
-    for kind in [freemix.model.CeilingKind.Stream, freemix.model.CeilingKind.Recording] {
-        let name: str = if kind == .Stream { "stream" } else { "recording" }
-        let general = false
-        for row in p.output_ceilings {
-            if row.kind != kind { continue }
-            if row.number.is_none() { general = true }
-            out.push(name)
-            if row.number is .Some(n) { out.push(":${n}") }
-            if row.millidb is .Some(v) { out.push("=${ceiling_db(v)} dBTP\n") } else { out.push("=off\n") }
+/// An output and its limit, `off` or `follow`.
+priv fn ceiling_edit(words: [str]) -> CeilingEdit fails { CliUsageError } {
+    let .Some(target) = freemix.protocol.output_ceiling_target(words[0]) else { fail CliUsageError { message: "the output is stream, stream:ID, recording, recording:1, recording:2, iso, iso:INPUT or replay" } }
+    let change: freemix.protocol.OutputCeilingChange = match words[1] {
+        "off" => .Off,
+        "follow" => .Follow,
+        _ => {
+            let .Some(v) = ceiling_value(words[1]) else { fail CliUsageError { message: "the limit is off, follow or -20 to 0 dBTP" } }
+            .Limit { millidb: v.to_i32() }
         }
-        if !general { out.push("${name}=off\n") }
+    }
+    if change is .Follow && target.number.is_none() { fail CliUsageError { message: "only one output, such as stream:2, can follow its kind" } }
+    CeilingEdit { target, change }
+}
+
+priv fn ceiling_rows_text(rows: [freemix.protocol.OutputCeilingState], prefix: str = "") -> str {
+    let out: str = ""
+    for row in freemix.protocol.output_ceiling_rows(rows) {
+        out.push("${prefix}${row.target.word()}=")
+        if row.millidb is .Some(v) { out.push("${ceiling_db(v.to_i64())} dBTP\n") } else { out.push("off\n") }
     }
     out
 }
 
-priv fn run_ceiling(call: CeilingCli) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
-    let .Some(row) = call.change else { return CliOutcome.success(ceiling_text(load_session(call.path)?.project)) }
+priv fn ceiling_text(p: freemix.model.Project) -> str { ceiling_rows_text(freemix.control.ceiling_states(p.output_ceilings)) }
+
+priv fn run_ceiling(call: CeilingCli) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
+    let .Some(edit) = call.change else { return CliOutcome.success(ceiling_text(load_session(call.path)?.project)) }
     let writer = begin_local(call.path, false)?
     defer std.sys.Fs.close_quiet(move writer)
     let session = load_session(call.path, true)?
     if session.project.locked { fail CliFailure.domain("the project's padlock is closed; nothing was changed") }
     let next = session.project.clone()
-    next.set_ceiling(row)
+    next.output_ceilings = freemix.control.ceilings_after(edit.target, edit.change, next.output_ceilings)
     if next.output_ceilings != session.project.output_ceilings {
         let key = "cli-r${session.revision}-s${session.head_sequence + 1}"
         let done = freemix.persistence.append_project(call.path, session.revision, key, "command-${key}", "output ceiling",

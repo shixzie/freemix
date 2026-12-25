@@ -89,6 +89,9 @@ priv fn store_text(e: freemix.replay_io.ReplayIoError) -> str {
 
 /// Which camera lacks how much of a range that none has whole.
 priv fn missing_text(w: Worker, range: freemix.replay.TimelineRange) -> str {
+    if w.full_ns is .Some(at) && at >= range.start_ns && at < range.end_ns + 1_000_000_000 {
+        return "the replay store is full of events that are kept, so nothing new is recorded: delete events or give it more room"
+    }
     let text = "no camera recorded all of that time"
     let n = 0u64
     for camera in w.recording {
@@ -223,7 +226,7 @@ priv fn export_reel(mut w: Worker, id: freemix.replay.ReelId, path: str, wanted:
         // The oldest finished job makes room; its file stays.
         if ended is .Some(old) { let _ = try freemix.replay.RecordExportQueue.forget(mut w.store.state.exports, old) }
     }
-    note_job(mut w, job, id)?
+    note_job(mut w, job, id)
     if (try w.store.submit_reel(job, path, reel.timeline, reel.music, .Some(reel_label(w, reel)))) is .Err(e) { refuse("store_failed", store_text(e))? }
     .Export(job)
 }
@@ -232,6 +235,8 @@ priv fn export_reel(mut w: Worker, id: freemix.replay.ReelId, path: str, wanted:
 /// Otherwise a second cue at the same time can suppress its first picture.
 priv fn reset_output(mut w: Worker, deck: freemix.replay.ReplayChannelId) needs { ReplayFeed } {
     ReplayFeed.clear(deck)
+    // The desk forgot what was ahead.
+    if deck == .A { w.led_a = false } else { w.led_b = false }
     if deck == .A {
         w.a = Player {}
         w.voice_a.stop()

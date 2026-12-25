@@ -6,16 +6,16 @@ namespace freemix_cli_main
 priv fn agt_run(args: Vec<str>, input: str = "", token: str = OPERATOR) -> CliOutcome
     needs { DtDaemon, std.tasks.Tasks, std.sys.Clock } fails { std.Malformed } {
     let env = std.sys.EnvMap.from([(REMOTE_TOKEN_ENV, token.clone()), (REMOTE_PIN_ENV, PIN)])?
-    provide { std.sys.MemFs, VsSteps(AGT_POLL_NS), DtNet, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs, VsSteps(AGT_POLL_NS), DtNet, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Random.Fixed } {
         std.sys.Stdio.Capture.feed_text(input)
         // `installation.check` finds a machine without any program here.
-        let exit_code = provide { std.sys.Process.Test } { agent_cli(args) }
+        let exit_code = provide { freemix.vetting.FileTrial.Off, std.sys.Process.Test } { agent_cli(args) }
         CliOutcome { exit_code, stdout: std.sys.Stdio.Capture.stdout_text()?, stderr: std.sys.Stdio.Capture.stderr_text()? }
     }
 }
 
 test "agent session: a run keeps its session, and opens another when the daemon ended it" {
-    let ask = r#"{"jsonrpc":"2.0","id":ID,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"freemix_call","arguments":{"method":"PATH"}}}"#
+    let ask = r#"{"jsonrpc":"2.0","id":ID,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"execute","arguments":{"code":"await tools.PATH({})"}}}"#
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
         let lines: Vec<str> = []
         for i in 0..200u64 { lines.push(ask.replace("ID", "${i + 1}").replace("PATH", if i % 2 == 0 { "show.get" } else { "cues.list" })) }
@@ -23,7 +23,7 @@ test "agent session: a run keeps its session, and opens another when the daemon 
         assert out.stdout.trim().split("\n").len() == 200 && !out.stdout.contains("\"isError\":true")
         assert DtDaemon.counts() == (1, 1)
         // `mixer.buses` needs another role, and this daemon has one session at a time.
-        let code = agt_ok(agt_code("const a = await fm.show.get({}); await fm.mixer.buses({}); const b = await fm.show.get({}); return a.revision === b.revision;")?)?
+        let code = agt_ok(agt_code("const a = await tools.show.get({}); await tools.mixer.buses({}); const b = await tools.show.get({}); return a.revision === b.revision;")?)?
         assert code.get("result")?.encode() == "true" && DtDaemon.counts() == (4, 4)
     }
 }
@@ -180,7 +180,7 @@ test "agent session: catalogue has one schema and one grant per method, with no 
     }
     for grant in AGENT_GRANTS { assert names.contains(grant) }
     let page = agent_search(catalogue, AgentAccess {}, asw_json("{}")?)?
-    assert page.get("total")?.as_u64() == .Some(reads)
+    assert mw_total(page) == reads
     assert catalogue.len() >= 160 && reads >= 20
 }
 
@@ -201,14 +201,16 @@ test "agent session: launch authority and offline search require no connection o
     assert ok.access.grants.len() == 3 && ok.mode == .Mcp
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
         let found = agt_ok(agt_run(["agent", "search", "switcher.preview", "--all"], "", "")?)?
-        assert agent_bool(found, "readOnly")? && !agent_bool(found.get("items")?.at(0)?, "enabled")?
+        assert agent_text(found.get("items")?.at(0)?, "disabled")?.contains("switch")
+        let space = agt_ok(agt_run(["agent", "search", "--namespace", "ptz", "--schema"], "", "")?)?.get("items")?.at(0)?
+        assert agent_text(space, "path")?.starts_with("ptz.") && space.get("schema")?.get("input")?.is_object()
         let missing = agt_run(["agent", "call", "show.get", "--control", AGT_LOCAL], "", "")?
         let _ = agt_err(missing, "credential")?
         let _ = agt_err(agt_call("switcher.preview", AGT_PREVIEW)?, "grant_required")?
         let _ = agt_err(agt_call("switcher.preview", AGT_PREVIEW, "audio")?, "grant_required")?
         let _ = agt_err(agt_call("inputs.get", r#"{"input":"1","input":"2"}"#)?, "duplicate_field")?
         let _ = agt_err(agt_call("inputs.get", r#"{"input":1}"#)?, "invalid_argument")?
-        let _ = agt_err(agt_code(std.text.repeat("x", 16_385))?, "too_large")?
+        let _ = agt_err(agt_code(std.text.repeat("x", 65_537))?, "too_large")?
         assert DtDaemon.counts() == (0, 0)
     }
 }
@@ -254,12 +256,12 @@ test "agent session: lost answer stays unknown, identical retry reads the receip
 
 test "agent session: all static calls preflight together and later failures preserve accepted receipts" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
-        let first = r#"const s = await fm.show.get({});
-            const receipt = await fm.switcher.preview({ project:s.project, log:s.log, revision:s.revision, input:'3', retryKey:'b.1' });"#
-        let _ = agt_err(agt_code("${first} if(false) { await fm.history.undo({}); } return 2;", "switch")?, "grant_required")?
-        let _ = agt_err(agt_code("${first} return await fm.inputs.get({});", "switch")?, "missing_field")?
+        let first = r#"const s = await tools.show.get({});
+            const receipt = await tools.switcher.preview({ project:s.project, log:s.log, revision:s.revision, input:'3', retryKey:'b.1' });"#
+        let _ = agt_err(agt_code("${first} if(false) { await tools.history.undo({}); } return 2;", "switch")?, "grant_required")?
+        let _ = agt_err(agt_code("${first} return await tools.inputs.get({});", "switch")?, "missing_field")?
         assert DtDaemon.counts() == (0, 0)
-        let second = r#"return await fm.switcher.cut({project:s.project,log:s.log,revision:s.revision,retryKey:'b.2'});"#
+        let second = r#"return await tools.switcher.cut({project:s.project,log:s.log,revision:s.revision,retryKey:'b.2'});"#
         let error = agt_err(agt_code("${first}${second}", "switch")?, "revision_conflict")?
         let completed = error.get("completed")?
         assert completed.len() == 1 && agent_text(completed.at(0)?, "method")? == "switcher.preview"
@@ -271,10 +273,10 @@ test "agent session: all static calls preflight together and later failures pres
 
 test "agent session: a receipt can guard the next command and readback confirms the actual cut" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
-        let run = agt_ok(agt_code(r#"const {project,log,revision} = await fm.show.get({});
-            const p = await fm.switcher.preview({project,log,revision,input:'4',retryKey:'run.preview'});
-            await fm.switcher.cut({project,log,revision:p.revision,retryKey:'run.cut'});
-            const after = await fm.show.get({});
+        let run = agt_ok(agt_code(r#"const {project,log,revision} = await tools.show.get({});
+            const p = await tools.switcher.preview({project,log,revision,input:'4',retryKey:'run.preview'});
+            await tools.switcher.cut({project,log,revision:p.revision,retryKey:'run.cut'});
+            const after = await tools.show.get({});
             return [after.program,after.preview];"#, "switch")?)?
         assert run.get("calls")?.as_u64() == .Some(4)
         assert run.get("completed")?.len() == 2 && run.get("result")?.encode() == r#"["4","1"]"#
@@ -304,10 +306,10 @@ test "agent session: MCP uses the same catalogue, grants and Code Mode over capt
     let input = r#"{"jsonrpc":"2.0","id":"hello","method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"client","version":"1"},"capabilities":{}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":1,"method":"tools/list"}
-{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"freemix_search","arguments":{"query":"show.get"}}}
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"freemix_execute","arguments":{"code":"const s = await fm.show.get({}); return s.program;"}}}
-{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"freemix_call","arguments":{"method":"switcher.cut","args":{}}}}
-{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"freemix_call","arguments":{"method":"show.get"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":{"query":"show.get"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"execute","arguments":{"code":"const s = await tools.show.get({}); return s.program;"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"execute","arguments":{"code":"await tools.switcher.cut({})"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"execute","arguments":{"code":"await tools.show.get({})"}}}
 "#
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
         let out = agt_run(["mcp", "--control", AGT_LOCAL], input)?
@@ -315,15 +317,15 @@ test "agent session: MCP uses the same catalogue, grants and Code Mode over capt
         let lines = out.stdout.trim().split("\n")
         assert lines.len() == 6
         let tools = asw_json(lines[1])?.get("result")?.get("tools")?
-        assert tools.len() == 3
+        assert tools.len() == 2 && agent_text(tools.at(0)?, "name")? == "execute" && agent_text(tools.at(1)?, "name")? == "search"
         for i in 0..tools.len() { assert agent_bool(tools.at(i)?.get("annotations")?, "readOnlyHint")? }
         let rows = asw_json(lines[2])?.get("result")?.get("structuredContent")?.get("items")?
-        assert rows.len() == 1 && agent_text(rows.at(0)?, "method")? == "show.get"
+        assert rows.len() == 1 && agent_text(rows.at(0)?, "path")? == "show.get"
         let result = asw_json(lines[3])?.get("result")?.get("structuredContent")?
         assert agent_text(result, "result")? == "1"
         assert agent_bool(asw_json(lines[4])?.get("result")?, "isError")? && lines[4].contains("grant_required")
         let modern = asw_json(lines[5])?.get("result")?
-        assert agent_text(modern, "resultType")? == "complete" && agent_text(modern.get("structuredContent")?, "preview")? == "2"
+        assert agent_text(modern, "resultType")? == "complete" && agent_text(modern.get("structuredContent")?.get("result")?, "preview")? == "2"
         assert DtDaemon.counts() == (1, 1) && DtDaemon.commands().is_empty()
     }
 }

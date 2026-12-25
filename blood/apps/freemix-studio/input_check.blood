@@ -21,7 +21,7 @@ priv fn input_check_view() -> freemix.studio_admin.OutputView {
 
 priv fn input_press(mut b: Board, view: freemix.studio_admin.OutputView, tag: i64, now: u64) -> Vec<freemix.studio_admin.OutputAction> needs { OutputKit, StudioWords } {
     paint_board(mut b, view, now)
-    let button = if tag == IN_FREEZE { b.roster.freeze } else { b.roster.buttons[(tag - IN_FIRST).to_u64()] }
+    let button = if tag == IN_FREEZE { b.roster.freeze } else if tag == IN_DELAY { b.roster.set_delay } else { b.roster.buttons[(tag - IN_FIRST).to_u64()] }
     OutputKit.click(button, .None)
     let actions = take_input(mut b, view, now + 1).actions
     paint_board(mut b, view, now + 2)

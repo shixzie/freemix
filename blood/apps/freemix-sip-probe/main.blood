@@ -100,6 +100,7 @@ priv fn show_event(e: freemix.sip.SipEvent) -> str {
         .Ringing { id } => "\"event\":\"ringing\",\"call\":${id}",
         .Talking { id } => "\"event\":\"talking\",\"call\":${id}",
         .TheirHold { id, on } => "\"event\":\"their_hold\",\"call\":${id},\"on\":${on}",
+        .Taken { id } => "\"event\":\"taken_over\",\"call\":${id}",
         .Digit { id, digit } => "\"event\":\"digit\",\"call\":${id},\"digit\":\"${digit}\"",
         .Ended { id, why } => "\"event\":\"ended\",\"call\":${id},\"why\":\"${std.text.show(why)}\"",
         .Registered { expires_s } => "\"event\":\"registered\",\"expires\":${expires_s}",

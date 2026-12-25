@@ -262,8 +262,8 @@ test "private desks: revoking a principal ends only that session's talkback" {
 }
 
 priv fn pds_once(mut core: ServerCore, session: u64, name: str, command: freemix.protocol.GuestLobbyCommand) -> str
-    needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, MultiviewHost, ReplayHost, ImportHost,
-        freemix.ingress.Editors, IsoHost, TitlePreviewHost, GradePreviewHost, ProductionHost, PtzHost, PhoneHost } {
+    needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, ShowHost, ImportHost,
+        freemix.ingress.Editors, TitlePreviewHost, ProductionHost, PhoneHost } {
     let ask = freemix.protocol.GuestLobbyRequest { request_id: name.clone(), retry_key: .Some("key-1"), action: .Run { lobby: 1, command: command.clone() } }
     let _ = dispatch_managed_line(mut core, session, encode_client_or_fail(.GuestLobby(ask)), 1)
     take_outbound(mut core, session).lines[0].clone()

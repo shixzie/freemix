@@ -1,0 +1,140 @@
+namespace freemix.live_replay
+
+/// Does the writer's work, as far as it has any, and lets the worker see it.
+priv fn write_all(mut w: Worker) -> u64
+    needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    let n: u64 = 0
+    while ReplayFeed.disk_next(0) is .Some(job) {
+        ReplayFeed.disk_done(job.run())
+        n += 1
+    }
+    let _ = take_turn(mut w)
+    n
+}
+
+test "a deck plays every picture and an event is saved while the disk stands still" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/still")
+        c.fps_num = 30
+        let rate = TickRate { num: 30, den: 1 }
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            ReplayFeed.disk_writer(true)
+            let _ = take_turn(mut w)
+            assert w.away
+            for n in 0u64..60 {
+                let one = picture(1, n, tick_ns(rate, n))
+                one.duration_ns = tick_ns(rate, n + 1) - tick_ns(rate, n)
+                one.audio.truncate(3200)
+                ReplayFeed.captured(cam(1), record_frame(mut w, one))
+            }
+            // Segments ended, and nothing of that has reached the disk.
+            assert w.store.unmarked() >= 2
+            let saved = ReplayDesk.submit(.SaveLast { seconds: 2, name: "goal", angles: [cam(1)] })?
+            let _ = take_turn(mut w)
+            assert ReplayDesk.answer(saved) == .Pending && ReplayDesk.library().events.len() == 1
+            let cue = ReplayDesk.submit(.Cue { deck: .A, event: freemix.replay.EventId { value: 1 } })?
+            let play = ReplayDesk.submit(.Play { deck: .A, permille: 1000 })?
+            let _ = take_turn(mut w)
+            let got: Vec<u64> = []
+            let want: Vec<u64> = []
+            for n in 0u64..30 {
+                if ReplayDesk.playout().a is .Some(o) && o.picture is .Some(p) { got.push(p.frame.observation.source_frame) }
+                want.push(n)
+                play_decks(mut w, tick_ns(rate, n + 1))
+                lead_decks(mut w)
+                let _ = take_turn(mut w)
+            }
+            assert got == want
+            // Nothing was promised meanwhile that a power cut could have broken.
+            for t in [saved, cue] { assert ReplayDesk.answer(t) == .Pending }
+            // Playing changes nothing that is kept.
+            assert ReplayDesk.answer(play) == .Done(.Done)
+            assert write_all(mut w) > 0
+            assert ReplayDesk.answer(saved) == .Done(.Event(freemix.replay.EventId { value: 1 }))
+            assert ReplayDesk.answer(cue) == .Done(.Done)
+            assert w.store.unmarked() == 0 && w.disk.held.is_empty()
+            // The writer ends first here; the worker does the rest by itself.
+            ReplayFeed.disk_writer(false)
+            stop_worker(mut w)?
+            let back = freemix.replay_io.mount_replay(c.store)?
+            assert back.store.state.events.events.len() == 1 && back.report.repaired.is_empty()
+        }
+    }
+}
+
+test "a save that the disk refused is answered so and done again, and a slow disk is told once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/bad")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            ReplayFeed.disk_writer(true)
+            let _ = take_turn(mut w)
+            feed(mut w, 0, 20)
+            let saved = ReplayDesk.submit(.SaveLast { seconds: 1, name: "goal", angles: [] })?
+            let _ = take_turn(mut w)
+            let before = ReplayDesk.health().faults
+            for _ in 0..3 { follow_disk(mut w, std.sys.Clock.now() + DISK_LATE_NS) }
+            assert ReplayDesk.health().faults == before + 1 && ReplayDesk.health().last_fault.contains("disk is slow")
+            while ReplayFeed.disk_next(0) is .Some(job) {
+                ReplayFeed.disk_done(freemix.replay_io.DiskDone { id: job.id, error: .Some(.State { detail: "no room" }) })
+            }
+            follow_disk(mut w, 0)
+            assert ReplayDesk.answer(saved) is .Failed(.Unsaved { done: .Event(_), .. })
+            assert w.unsaved || w.decks_unsaved
+            // The next turn tries again, and then everything is there.
+            w.retry_ns = 0
+            w.decks_ns = 0
+            let _ = take_turn(mut w)
+            let _ = write_all(mut w)
+            assert !w.unsaved && !w.decks_unsaved
+            assert freemix.replay_io.mount_replay(c.store)?.store.state.events.events.len() == 1
+            ReplayFeed.disk_writer(false)
+            stop_worker(mut w)?
+        }
+    }
+}
+
+test "all that the writer says of a job reaches the worker, and what it could not undo is told" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/told")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            let before = ReplayDesk.health().faults
+            // The folder of the undo step cannot be removed, and the first step has nothing to name.
+            std.sys.Fs.make_dir_all("/told/full/of")?
+            let job = freemix.replay_io.DiskJob { id: 9_000, steps: [.Remove { path: "/told/none" }, .Name { partial: "/told/none", output: "/told/a" }]
+                undo: [.Remove { path: "/told/full" }] }
+            ReplayFeed.disk_done(job.run())
+            let got = ReplayFeed.disk_results()
+            assert got.len() == 1 && got[0].steps == 1 && got[0].error.is_some() && got[0].left.len() == 1
+            ReplayFeed.disk_done(job.run())
+            follow_disk(mut w, 0)
+            assert ReplayDesk.health().faults == before + 2 && ReplayDesk.health().last_fault.contains("/told/full")
+            stop_worker(mut w)?
+        }
+    }
+}
+
+test "a capture that a full store left nothing for says that the store is full" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/full")
+        c.store.max_bytes = 4_000_000
+        c.store.segment_bytes = 400_000
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 20)
+            assert did(mut w, .CaptureLast { seconds: 10 }) || did(mut w, .SaveLast { seconds: 1, name: "a", angles: [] })
+            // Everything that is there belongs to an event, and more keeps coming.
+            for n in 1u64..40 {
+                feed(mut w, 20 * n, 20)
+                let got = try act_on(mut w, .SaveLast { seconds: 1, name: "b", angles: [] })
+                if got is .Err(.Refused { detail, .. }) {
+                    assert detail.contains("replay store is full")
+                    return
+                }
+            }
+            assert false
+        }
+    }
+}

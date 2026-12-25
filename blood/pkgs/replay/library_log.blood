@@ -96,42 +96,96 @@ priv fn read_line(bytes: [u8]) -> Option<LibraryLine> {
     match (try std.json.decode<LibraryLine>(text)) { .Ok(x) => .Some(x), .Err(_) => .None }
 }
 
-/// Appends lines and waits until they are on the disk. After a failure nothing counts as written.
-pub fn LibraryLog.append(mut log: LibraryLog, records: Vec<LibraryRecord>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if records.is_empty() { return }
+/// Lines that are ready to be written by whoever may wait for the disk. Only one at a time for a log.
+pub struct LibraryWrite {
+    path: str
+    at: u64
+    /// Something behind `at` has to be cut first.
+    cut: bool
+    text: Vec<u8>
+}
+
+/// What a log has once a `LibraryWrite` is on the disk.
+@derive(Copy, Eq, Show)
+pub struct LibraryMade {
+    bytes: u64
+    lines: u64
+    lists: u32
+    /// So many of the oldest unsaved records are in it.
+    records: u64
+}
+
+/// Waits until the lines are on the disk.
+pub fn LibraryWrite.run(w: LibraryWrite) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.text.is_empty() { return }
+    let fd = std.sys.Fs.open(w.path, .ReadWriteNoFollow)?
+    let done = try {
+        if w.cut { std.sys.Fs.truncate(fd, w.at)? }
+        let _ = std.sys.Fs.write_at(fd, w.at, w.text.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+        Result<(), std.sys.IoError>.Ok(())
+    } catch { e => Result<(), std.sys.IoError>.Err(e) }
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(e) { fail e.clone() }
+}
+
+priv fn LibraryLog.lay_out(log: LibraryLog, records: Vec<LibraryRecord>) -> (LibraryWrite, u64) {
     let text = std.bytes.Bytes.new()
     let lines = log.lines
     for r in records {
         text.push_bytes(std.bytes.of_str(library_line(lines, r)))
         lines += 1
     }
-    let fd = std.sys.Fs.open(log.path, .ReadWriteNoFollow)?
-    let was_torn = log.torn
-    let at = log.bytes
-    let done = try {
-        if was_torn { std.sys.Fs.truncate(fd, at)? }
-        let _ = std.sys.Fs.write_at(fd, at, text.view_of())?
-        std.sys.Fs.sync(fd, .Stable)?
-        Result<(), std.sys.IoError>.Ok(())
-    } catch { e => Result<(), std.sys.IoError>.Err(e) }
-    std.sys.Fs.close_quiet(move fd)
-    if done is .Err(e) {
+    (LibraryWrite { path: log.path.clone(), at: log.bytes, cut: log.torn, text: std.bytes.Bytes.into_vec(move text) }, lines)
+}
+
+/// Appends lines and waits until they are on the disk. After a failure nothing counts as written.
+pub fn LibraryLog.append(mut log: LibraryLog, records: Vec<LibraryRecord>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if records.is_empty() { return }
+    let (write, lines) = log.lay_out(records)
+    if (try write.run()) is .Err(e) {
         log.torn = true
         fail e.clone()
     }
     log.torn = false
-    log.bytes += text.len()
+    log.bytes += write.text.len()
     log.lines = lines
 }
 
-/// Appends what changed since the last call. Events of lists that somebody made count as changed too.
-pub fn LibraryLog.save(mut log: LibraryLog, mut s: ReplayState) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// What changed since the last save, for `LibraryWrite.run` anywhere, and `made` afterwards. Events of
+/// lists that somebody made count as changed too.
+pub fn LibraryLog.prepare(log: LibraryLog, s: ReplayState) -> (LibraryWrite, LibraryMade) {
     let lists = lists_sum(s.events)
     let more = s.unsaved.clone()
+    let records = more.len()
     if lists != log.lists { more.push(LibraryRecord { entry: .Lists { lists: s.events.lists.clone(), overrides: s.events.overrides.clone() } }) }
-    log.append(more)?
-    log.lists = lists
-    s.unsaved = []
+    let (write, lines) = log.lay_out(more)
+    let made = LibraryMade { bytes: log.bytes + write.text.len(), lines, lists, records }
+    (move write, made)
+}
+
+/// The mark of a log once that write is on the disk.
+pub fn LibraryLog.mark_after(log: LibraryLog, m: LibraryMade) -> LibraryMark { LibraryMark { generation: log.generation, line: m.lines - 1 } }
+
+/// Takes note of how the write went. Records that came after `prepare` stay unsaved.
+pub fn LibraryLog.made(mut log: LibraryLog, mut s: ReplayState, m: LibraryMade, ok: bool) {
+    if !ok {
+        log.torn = true
+        return
+    }
+    if m.bytes > log.bytes { log.torn = false }
+    log.bytes = m.bytes
+    log.lines = m.lines
+    log.lists = m.lists
+    s.unsaved = s.unsaved[m.records..].to_vec()
+}
+
+/// Appends what changed since the last call, and waits for the disk.
+pub fn LibraryLog.save(mut log: LibraryLog, mut s: ReplayState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (write, m) = log.prepare(s)
+    let done = try write.run()
+    log.made(mut s, m, done.is_ok())
+    if done is .Err(e) { fail e.clone() }
 }
 
 /// Writes a whole library to a new file of its generation. It counts once a document names it.

@@ -41,6 +41,10 @@ priv fn bank_plan(payload: freemix.protocol.BankCommand) -> Result<ControlComman
         return .Err(ControlRefusal.invalid("mix", "invalid_mix_command", "invalid mix, source, slot or transition"))
     }
     let command: freemix.engine.EngineCommand = match payload {
+        .SecondaryMixStartTBar { number, kind } if number.number == 1 => .StartManualTransition { kind: auto_transition_kind(kind) },
+        .SecondaryMixSetTBarPosition { number, position } if number.number == 1 => .MoveManualTransition { basis_points: position.basis_points.to_u64() },
+        .SecondaryMixCommitTBar { number } if number.number == 1 => .CommitManualTransition,
+        .SecondaryMixCancelTBar { number } if number.number == 1 => .CancelManualTransition,
         .SetSecondaryMix { config, .. } => set_bank(config)?,
         .ClearSecondaryMix { number } => .SetSecondaryMix { number: bank_number(number)?, config: .None },
         .SecondaryMixSelectPreview { number, source } => operate(number, .Preview(live_source(source)))?,

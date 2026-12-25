@@ -118,6 +118,7 @@ priv layer VettedImages: freemix.live_source.ImageAssets needs { freemix.live_so
         }
         move file
     }
+    fn look(uri: str) -> std.sys.Stat fails { freemix.live_source.ImagesFault } { freemix.live_source.ImageAssets.look(uri)? }
     fn verify(uri: str, original: std.sys.Stat) fails { freemix.live_source.ImagesFault } {
         freemix.live_source.ImageAssets.verify(uri, original)?
     }

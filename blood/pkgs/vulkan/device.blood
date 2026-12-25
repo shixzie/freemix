@@ -1,0 +1,521 @@
+namespace freemix.vulkan
+
+// One device, one compute queue, buffers the CPU can write and read, and one submission at a time.
+
+@derive(Eq, Show)
+pub enum VulkanError {
+    /// The system has no Vulkan loader under any of its names.
+    NoLoader
+    NoEntry { name: str }
+    /// A loader, and no driver that shows a device with a compute queue.
+    NoDevice
+    OutOfMemory { name: str }
+    DeviceLost { name: str }
+    /// The work was not done by its cut-off. It still runs, so its buffers may not be touched.
+    TimedOut
+    Refused { name: str, code: i32 }
+    Invalid { detail: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VulkanKind { Other, Integrated, Discrete, Virtual, Software }
+
+@derive(Eq, Show)
+pub struct VulkanCard {
+    pub name: str
+    pub kind: VulkanKind
+    pub vendor: u32
+    /// Major, minor, patch.
+    pub api: (u32, u32, u32)
+    pub driver: u32
+    pub most_storage: u64
+}
+
+/// Native memory for the structures of one call; taken back whole.
+priv struct VkPad { at: u64, used: u64 }
+
+priv const VK_PAD: u64 = 16_384
+
+priv fn VkPad.put(mut p: VkPad, bytes: [u8]) -> u64 needs { VulkanSys } fails { VulkanError } {
+    let at = (p.used + 7) / 8 * 8
+    if bytes.len() > VK_PAD || at > VK_PAD - bytes.len() { fail VulkanError.Invalid { detail: "a call needs more than ${VK_PAD} bytes" } }
+    let _ = VulkanSys.vs_put(p.at + at, bytes, bytes.len())
+    p.used = at + bytes.len()
+    p.at + at
+}
+
+/// Room for an answer.
+priv fn VkPad.room(mut p: VkPad, bytes: u64) -> u64 needs { VulkanSys } fails { VulkanError } { p.put(Vec.zeroed_u8(bytes))? }
+
+/// sType, padding and an empty pNext.
+priv fn vk_head(kind: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(kind)
+    out.push_u32_le(0)
+    out.push_u64_le(0)
+    out
+}
+
+@derive(Copy)
+priv struct VkCalls {
+    devices: u64, properties: u64, memory_kinds: u64, families: u64, device: u64, queue: u64, end_instance: u64, end_device: u64,
+    buffer: u64, end_buffer: u64, needs_of: u64, allocate: u64, free: u64, bind: u64, map: u64,
+    module: u64, end_module: u64, set_layout: u64, end_set_layout: u64, layout: u64, end_layout: u64, pipelines: u64, end_pipeline: u64,
+    pool: u64, end_pool: u64, sets: u64, update: u64, command_pool: u64, end_command_pool: u64, commands: u64,
+    begin: u64, end: u64, use_pipeline: u64, use_sets: u64, push: u64, dispatch: u64, barrier: u64,
+    fence: u64, end_fence: u64, submit: u64, wait: u64, reset: u64, idle: u64,
+}
+
+pub struct VulkanGpu {
+    pub card: VulkanCard
+    priv calls: VkCalls
+    priv pad: VkPad
+    priv instance: u64
+    priv device: u64
+    priv queue: u64
+    priv command_pool: u64
+    priv commands: u64
+    priv fence: u64
+    /// Flags of each memory type.
+    priv kinds: Vec<u32>
+    /// A submission passed its cut-off and may still run.
+    priv busy: bool
+}
+
+@derive(Copy)
+pub struct VulkanBuffer {
+    priv handle: u64
+    priv memory: u64
+    /// Where the CPU sees it.
+    priv at: u64
+    pub size: u64
+}
+
+@derive(Copy)
+pub struct VulkanKernel {
+    priv set_layout: u64
+    priv layout: u64
+    priv pipeline: u64
+    priv pool: u64
+    priv set: u64
+    priv buffers: u64
+    priv push: u64
+}
+
+priv fn vk_ok(name: str, code: i32) fails { VulkanError } {
+    match code {
+        0 => { }
+        -1 | -2 => fail VulkanError.OutOfMemory { name: name.clone() }
+        -4 => fail VulkanError.DeviceLost { name: name.clone() }
+        _ => fail VulkanError.Refused { name: name.clone(), code }
+    }
+}
+
+priv fn vk_name(name: std.ffi.CStr) -> str {
+    let text: Option<str> = try name.to_str()
+    text ?? "?"
+}
+
+priv fn vk_find(proc_: u64, instance: u64, name: std.ffi.CStr) -> u64 needs { VulkanSys } fails { VulkanError } {
+    let at = VulkanSys.vs_proc(proc_, instance, name)
+    if at == 0 { fail VulkanError.NoEntry { name: vk_name(name) } }
+    at
+}
+
+/// The loader's entry point. It stays loaded: drivers keep threads, so unloading one is not safe.
+priv fn vk_loader(library: Option<std.ffi.CStr>) -> u64 needs { VulkanSys } fails { VulkanError } {
+    let names: Vec<std.ffi.CStr> = []
+    if library is .Some(only) { names.push(only.clone()) } else {
+        if std.os.target() is .MacOs {
+            names.push(c"libvulkan.1.dylib")
+            names.push(c"libMoltenVK.dylib")
+        } else {
+            names.push(c"libvulkan.so.1")
+            names.push(c"libvulkan.so")
+        }
+    }
+    for name in names {
+        // RTLD_NOW, and local on both systems.
+        let image = VulkanSys.vs_open(name.clone(), 2)
+        if image == 0 { continue }
+        let at = VulkanSys.vs_symbol(image, c"vkGetInstanceProcAddr")
+        if at != 0 { return at }
+    }
+    fail VulkanError.NoLoader
+}
+
+priv fn vk_calls(p: u64, i: u64) -> VkCalls needs { VulkanSys } fails { VulkanError } {
+    VkCalls {
+        devices: vk_find(p, i, c"vkEnumeratePhysicalDevices")?, properties: vk_find(p, i, c"vkGetPhysicalDeviceProperties")?,
+        memory_kinds: vk_find(p, i, c"vkGetPhysicalDeviceMemoryProperties")?, families: vk_find(p, i, c"vkGetPhysicalDeviceQueueFamilyProperties")?,
+        device: vk_find(p, i, c"vkCreateDevice")?, queue: vk_find(p, i, c"vkGetDeviceQueue")?,
+        end_instance: vk_find(p, i, c"vkDestroyInstance")?, end_device: vk_find(p, i, c"vkDestroyDevice")?,
+        buffer: vk_find(p, i, c"vkCreateBuffer")?, end_buffer: vk_find(p, i, c"vkDestroyBuffer")?, needs_of: vk_find(p, i, c"vkGetBufferMemoryRequirements")?,
+        allocate: vk_find(p, i, c"vkAllocateMemory")?, free: vk_find(p, i, c"vkFreeMemory")?, bind: vk_find(p, i, c"vkBindBufferMemory")?, map: vk_find(p, i, c"vkMapMemory")?,
+        module: vk_find(p, i, c"vkCreateShaderModule")?, end_module: vk_find(p, i, c"vkDestroyShaderModule")?,
+        set_layout: vk_find(p, i, c"vkCreateDescriptorSetLayout")?, end_set_layout: vk_find(p, i, c"vkDestroyDescriptorSetLayout")?,
+        layout: vk_find(p, i, c"vkCreatePipelineLayout")?, end_layout: vk_find(p, i, c"vkDestroyPipelineLayout")?,
+        pipelines: vk_find(p, i, c"vkCreateComputePipelines")?, end_pipeline: vk_find(p, i, c"vkDestroyPipeline")?,
+        pool: vk_find(p, i, c"vkCreateDescriptorPool")?, end_pool: vk_find(p, i, c"vkDestroyDescriptorPool")?,
+        sets: vk_find(p, i, c"vkAllocateDescriptorSets")?, update: vk_find(p, i, c"vkUpdateDescriptorSets")?,
+        command_pool: vk_find(p, i, c"vkCreateCommandPool")?, end_command_pool: vk_find(p, i, c"vkDestroyCommandPool")?, commands: vk_find(p, i, c"vkAllocateCommandBuffers")?,
+        begin: vk_find(p, i, c"vkBeginCommandBuffer")?, end: vk_find(p, i, c"vkEndCommandBuffer")?,
+        use_pipeline: vk_find(p, i, c"vkCmdBindPipeline")?, use_sets: vk_find(p, i, c"vkCmdBindDescriptorSets")?, push: vk_find(p, i, c"vkCmdPushConstants")?,
+        dispatch: vk_find(p, i, c"vkCmdDispatch")?, barrier: vk_find(p, i, c"vkCmdPipelineBarrier")?,
+        fence: vk_find(p, i, c"vkCreateFence")?, end_fence: vk_find(p, i, c"vkDestroyFence")?,
+        submit: vk_find(p, i, c"vkQueueSubmit")?, wait: vk_find(p, i, c"vkWaitForFences")?, reset: vk_find(p, i, c"vkResetFences")?, idle: vk_find(p, i, c"vkDeviceWaitIdle")?,
+    }
+}
+
+priv fn vk_read(from: u64, bytes: u64) -> Vec<u8> needs { VulkanSys } {
+    let out: Vec<u8> = Vec.zeroed_u8(bytes)
+    if bytes > 0 { let _ = VulkanSys.vs_get(mut out, from, bytes) }
+    out
+}
+
+priv fn vk_card(calls: VkCalls, mut pad: VkPad, device: u64) -> VulkanCard needs { VulkanSys } fails { VulkanError } {
+    let at = pad.room(1_024)?
+    VulkanSys.vs_describe(calls.properties, device, at)
+    let raw = vk_read(at, 824)
+    let n: u64 = 0
+    while n < 256 && raw[20 + n] != 0 { n += 1 }
+    let api = std.bytes.load_u32_le(raw, 0)
+    VulkanCard {
+        name: std.text.from_utf8_slice(raw[20..20 + n]) ?? "unnamed device"
+        kind: match std.bytes.load_u32_le(raw, 16) { 1 => .Integrated, 2 => .Discrete, 3 => .Virtual, 4 => .Software, _ => .Other }
+        vendor: std.bytes.load_u32_le(raw, 8)
+        api: (api >> 22 & 0x7f, api >> 12 & 0x3ff, api & 0xfff)
+        driver: std.bytes.load_u32_le(raw, 4)
+        most_storage: std.bytes.load_u32_le(raw, 324).to_u64()
+    }
+}
+
+/// The family of a compute queue, if the device has one.
+priv fn vk_family(calls: VkCalls, mut pad: VkPad, device: u64) -> Option<u32> needs { VulkanSys } fails { VulkanError } {
+    let count: [u32; 1] = [32u32]
+    let at = pad.room(32 * 24)?
+    VulkanSys.vs_families(calls.families, device, mut count, at)
+    let raw = vk_read(at, 32 * 24)
+    for i in 0..std.num.min<u64>(count[0].to_u64(), 32) { if std.bytes.load_u32_le(raw, i * 24) & 2 != 0 { return .Some(i.to_u32()) } }
+    .None
+}
+
+priv fn vk_rank(kind: VulkanKind) -> u64 { match kind { .Discrete => 4, .Integrated => 3, .Virtual => 2, .Other => 1, .Software => 0 } }
+
+/// Opens the best device: a card before a built-in one, and a software device last. `library` names another loader.
+pub fn vulkan_open(library: Option<std.ffi.CStr> = .None) -> VulkanGpu needs { VulkanSys } fails { VulkanError } {
+    let entry = vk_loader(library)?
+    let memory = VulkanSys.vs_memory(1, VK_PAD)
+    if memory == 0 { fail VulkanError.OutOfMemory { name: "calloc" } }
+    errdefer VulkanSys.vs_free(memory)
+    let pad = VkPad { at: memory, used: 0 }
+
+    let app = vk_head(0)
+    app.push_u64_le(0)
+    app.push_u64_le(0)
+    app.push_u64_le(0)
+    app.push_u32_le(0)
+    // Vulkan 1.1.
+    app.push_u32_le(1 << 22 | 1 << 12)
+    let info = vk_head(1)
+    info.push_u64_le(0)
+    info.push_u64_le(pad.put(app)?)
+    for _ in 0..4 { info.push_u64_le(0) }
+    let made: [u64; 1] = [0u64]
+    let code = VulkanSys.vs_instance(vk_find(entry, 0, c"vkCreateInstance")?, pad.put(info)?, 0, mut made)
+    // A loader without any driver.
+    if code == -9 { fail VulkanError.NoDevice }
+    vk_ok("vkCreateInstance", code)?
+    let instance = made[0]
+    let end_instance = vk_find(entry, instance, c"vkDestroyInstance")?
+    errdefer VulkanSys.vs_end(end_instance, instance, 0)
+    let calls = vk_calls(entry, instance)?
+
+    let count: [u32; 1] = [16u32]
+    let list = pad.room(16 * 8)?
+    let found = VulkanSys.vs_devices(calls.devices, instance, mut count, list)
+    // VK_INCOMPLETE: there are more, and sixteen are enough.
+    if found != 5 { vk_ok("vkEnumeratePhysicalDevices", found)? }
+    let raw = vk_read(list, 16 * 8)
+    let best: Option<(u64, u32, VulkanCard)> = .None
+    for i in 0..count[0].to_u64() {
+        let one = std.bytes.load_u64_le(raw, i * 8)
+        pad.used = 0
+        let .Some(family) = vk_family(calls, mut pad, one)? else { continue }
+        let card = vk_card(calls, mut pad, one)?
+        let better = if best is .Some(held) { vk_rank(card.kind) > vk_rank(held.2.kind) } else { true }
+        if better { best = .Some((one, family, move card)) }
+    }
+    let .Some((physical, family, card)) = best else { fail VulkanError.NoDevice }
+
+    pad.used = 0
+    let at = pad.room(520)?
+    VulkanSys.vs_describe(calls.memory_kinds, physical, at)
+    let table = vk_read(at, 520)
+    let kinds: Vec<u32> = []
+    for i in 0..std.num.min<u64>(std.bytes.load_u32_le(table, 0).to_u64(), 32) { kinds.push(std.bytes.load_u32_le(table, 4 + i * 8)) }
+
+    let one: Vec<u8> = []
+    one.push_u32_le(std.f32.to_bits(1.0))
+    let line = vk_head(2)
+    line.push_u32_le(0)
+    line.push_u32_le(family)
+    line.push_u64_le(1)
+    line.push_u64_le(pad.put(one)?)
+    let ask = vk_head(3)
+    ask.push_u32_le(0)
+    ask.push_u32_le(1)
+    ask.push_u64_le(pad.put(line)?)
+    for _ in 0..5 { ask.push_u64_le(0) }
+    vk_ok("vkCreateDevice", VulkanSys.vs_create(calls.device, physical, pad.put(ask)?, 0, mut made))?
+    let device = made[0]
+    errdefer VulkanSys.vs_end(calls.end_device, device, 0)
+    VulkanSys.vs_queue(calls.queue, device, family, 0, mut made)
+    let queue = made[0]
+
+    let pool = vk_head(39)
+    // Its one buffer is written anew for each submission.
+    pool.push_u32_le(2)
+    pool.push_u32_le(family)
+    vk_ok("vkCreateCommandPool", VulkanSys.vs_create(calls.command_pool, device, pad.put(pool)?, 0, mut made))?
+    let command_pool = made[0]
+    errdefer VulkanSys.vs_destroy(calls.end_command_pool, device, command_pool, 0)
+    let lot = vk_head(40)
+    lot.push_u64_le(command_pool)
+    lot.push_u32_le(0)
+    lot.push_u32_le(1)
+    vk_ok("vkAllocateCommandBuffers", VulkanSys.vs_allocate(calls.commands, device, pad.put(lot)?, mut made))?
+    let commands = made[0]
+    let gate = vk_head(8)
+    gate.push_u64_le(0)
+    vk_ok("vkCreateFence", VulkanSys.vs_create(calls.fence, device, pad.put(gate)?, 0, mut made))?
+    VulkanGpu { card, calls, pad, instance, device, queue, command_pool, commands, fence: made[0], kinds, busy: false }
+}
+
+/// A buffer for shaders that the CPU sees as well. `reads` prefers memory that is quick for the CPU to read.
+pub fn VulkanGpu.buffer(mut g: VulkanGpu, size: u64, reads: bool) -> VulkanBuffer needs { VulkanSys } fails { VulkanError } {
+    if size == 0 || size % 4 != 0 { fail VulkanError.Invalid { detail: "a buffer of ${size} bytes" } }
+    if size > g.card.most_storage { fail VulkanError.OutOfMemory { name: "a buffer of ${size} bytes, the device takes ${g.card.most_storage}" } }
+    g.pad.used = 0
+    let info = vk_head(12)
+    info.push_u64_le(0)
+    info.push_u64_le(size)
+    // Storage.
+    info.push_u32_le(0x20)
+    info.push_u32_le(0)
+    info.push_u64_le(0)
+    info.push_u64_le(0)
+    let made: [u64; 1] = [0u64]
+    vk_ok("vkCreateBuffer", VulkanSys.vs_create(g.calls.buffer, g.device, g.pad.put(info)?, 0, mut made))?
+    let handle = made[0]
+    errdefer VulkanSys.vs_destroy(g.calls.end_buffer, g.device, handle, 0)
+    let wants: [u64; 3] = [0u64; 3]
+    VulkanSys.vs_needs(g.calls.needs_of, g.device, handle, mut wants)
+    // Seen by the CPU without flushes; then also cached, where it is read back.
+    let kind: Option<u32> = .None
+    for i in 0..g.kinds.len() {
+        if wants[2] >> i & 1 == 0 || g.kinds[i] & 6 != 6 { continue }
+        if kind.is_none() || (reads && g.kinds[i] & 8 != 0) { kind = .Some(i.to_u32()) }
+    }
+    let .Some(index) = kind else { fail VulkanError.Invalid { detail: "no memory that both sides see" } }
+    let ask = vk_head(5)
+    ask.push_u64_le(wants[0])
+    ask.push_u32_le(index)
+    ask.push_u32_le(0)
+    vk_ok("vkAllocateMemory", VulkanSys.vs_create(g.calls.allocate, g.device, g.pad.put(ask)?, 0, mut made))?
+    let memory = made[0]
+    errdefer VulkanSys.vs_destroy(g.calls.free, g.device, memory, 0)
+    vk_ok("vkBindBufferMemory", VulkanSys.vs_bind(g.calls.bind, g.device, handle, memory, 0))?
+    vk_ok("vkMapMemory", VulkanSys.vs_map(g.calls.map, g.device, memory, 0, size, 0, mut made))?
+    VulkanBuffer { handle, memory, at: made[0], size }
+}
+
+pub fn VulkanGpu.write(g: VulkanGpu, to: VulkanBuffer, bytes: [u8]) needs { VulkanSys } fails { VulkanError } {
+    if bytes.len() > to.size { fail VulkanError.Invalid { detail: "${bytes.len()} bytes into a buffer of ${to.size}" } }
+    if g.busy { fail VulkanError.TimedOut }
+    if bytes.len() > 0 { let _ = VulkanSys.vs_put(to.at, bytes, bytes.len()) }
+}
+
+pub fn VulkanGpu.read(g: VulkanGpu, from: VulkanBuffer, mut out: [u8]) needs { VulkanSys } fails { VulkanError } {
+    if out.len() > from.size { fail VulkanError.Invalid { detail: "${out.len()} bytes from a buffer of ${from.size}" } }
+    if g.busy { fail VulkanError.TimedOut }
+    if out.len() > 0 { let _ = VulkanSys.vs_get(mut out, from.at, out.len()) }
+}
+
+/// A shader whose bindings 0 to `buffers` - 1 are storage buffers, with `push` 32-bit parameters.
+pub fn VulkanGpu.kernel(mut g: VulkanGpu, code: [u8], buffers: u64, push: u64) -> VulkanKernel needs { VulkanSys } fails { VulkanError } {
+    if code.len() < 20 || code.len() % 4 != 0 || std.bytes.load_u32_le(code, 0) != 0x0723_0203 { fail VulkanError.Invalid { detail: "not SPIR-V" } }
+    if buffers == 0 || buffers > 16 || push > 32 { fail VulkanError.Invalid { detail: "${buffers} buffers and ${push} parameters" } }
+    let (c, d) = (g.calls, g.device)
+    let made: [u64; 1] = [0u64]
+    // Only while the module is made: larger than the pad.
+    let words = VulkanSys.vs_memory(1, code.len())
+    if words == 0 { fail VulkanError.OutOfMemory { name: "calloc" } }
+    defer VulkanSys.vs_free(words)
+    let _ = VulkanSys.vs_put(words, code, code.len())
+    g.pad.used = 0
+    let info = vk_head(16)
+    info.push_u64_le(0)
+    info.push_u64_le(code.len())
+    info.push_u64_le(words)
+    vk_ok("vkCreateShaderModule", VulkanSys.vs_create(c.module, d, g.pad.put(info)?, 0, mut made))?
+    let module_ = made[0]
+    defer VulkanSys.vs_destroy(c.end_module, d, module_, 0)
+
+    let rows: Vec<u8> = []
+    for i in 0..buffers {
+        rows.push_u32_le(i.to_u32())
+        // Storage buffer, one, for compute.
+        rows.push_u32_le(7)
+        rows.push_u32_le(1)
+        rows.push_u32_le(0x20)
+        rows.push_u64_le(0)
+    }
+    let shape = vk_head(32)
+    shape.push_u32_le(0)
+    shape.push_u32_le(buffers.to_u32())
+    shape.push_u64_le(g.pad.put(rows)?)
+    vk_ok("vkCreateDescriptorSetLayout", VulkanSys.vs_create(c.set_layout, d, g.pad.put(shape)?, 0, mut made))?
+    let set_layout = made[0]
+    errdefer VulkanSys.vs_destroy(c.end_set_layout, d, set_layout, 0)
+
+    let one: Vec<u8> = []
+    one.push_u64_le(set_layout)
+    let range: Vec<u8> = []
+    range.push_u32_le(0x20)
+    range.push_u32_le(0)
+    range.push_u32_le((push * 4).to_u32())
+    let plan = vk_head(30)
+    plan.push_u32_le(0)
+    plan.push_u32_le(1)
+    let list = g.pad.put(one)?
+    plan.push_u64_le(list)
+    plan.push_u64_le(if push > 0 { 1 } else { 0 })
+    plan.push_u64_le(if push > 0 { g.pad.put(range)? } else { 0 })
+    vk_ok("vkCreatePipelineLayout", VulkanSys.vs_create(c.layout, d, g.pad.put(plan)?, 0, mut made))?
+    let layout = made[0]
+    errdefer VulkanSys.vs_destroy(c.end_layout, d, layout, 0)
+
+    let pipe = vk_head(29)
+    pipe.push_u64_le(0)
+    let stage = vk_head(18)
+    stage.push_u32_le(0)
+    stage.push_u32_le(0x20)
+    stage.push_u64_le(module_)
+    stage.push_u64_le(g.pad.put(std.bytes.of_str("main\0"))?)
+    stage.push_u64_le(0)
+    pipe.push_bytes(stage)
+    pipe.push_u64_le(layout)
+    pipe.push_u64_le(0)
+    pipe.push_u64_le(0)
+    vk_ok("vkCreateComputePipelines", VulkanSys.vs_pipelines(c.pipelines, d, 0, 1, g.pad.put(pipe)?, 0, mut made))?
+    let pipeline = made[0]
+    errdefer VulkanSys.vs_destroy(c.end_pipeline, d, pipeline, 0)
+
+    let sizes: Vec<u8> = []
+    sizes.push_u32_le(7)
+    sizes.push_u32_le(buffers.to_u32())
+    let ask = vk_head(33)
+    ask.push_u32_le(0)
+    ask.push_u32_le(1)
+    ask.push_u64_le(1)
+    ask.push_u64_le(g.pad.put(sizes)?)
+    vk_ok("vkCreateDescriptorPool", VulkanSys.vs_create(c.pool, d, g.pad.put(ask)?, 0, mut made))?
+    let pool = made[0]
+    errdefer VulkanSys.vs_destroy(c.end_pool, d, pool, 0)
+    let lot = vk_head(34)
+    lot.push_u64_le(pool)
+    lot.push_u64_le(1)
+    lot.push_u64_le(list)
+    vk_ok("vkAllocateDescriptorSets", VulkanSys.vs_allocate(c.sets, d, g.pad.put(lot)?, mut made))?
+    VulkanKernel { set_layout, layout, pipeline, pool, set: made[0], buffers, push }
+}
+
+/// Runs a kernel over `groups` and waits for it, at most `limit_ns`.
+pub fn VulkanGpu.run(mut g: VulkanGpu, k: VulkanKernel, buffers: [VulkanBuffer], push: [u32], groups: (u32, u32), limit_ns: u64)
+    needs { VulkanSys } fails { VulkanError } {
+    if g.busy { fail VulkanError.TimedOut }
+    if buffers.len() != k.buffers || push.len() != k.push { fail VulkanError.Invalid { detail: "${buffers.len()} buffers and ${push.len()} parameters" } }
+    g.pad.used = 0
+    let writes: Vec<u8> = []
+    for i in 0..buffers.len() {
+        let place: Vec<u8> = []
+        place.push_u64_le(buffers[i].handle)
+        place.push_u64_le(0)
+        place.push_u64_le(buffers[i].size)
+        writes.push_bytes(vk_head(35))
+        writes.push_u64_le(k.set)
+        writes.push_u32_le(i.to_u32())
+        writes.push_u32_le(0)
+        writes.push_u32_le(1)
+        writes.push_u32_le(7)
+        writes.push_u64_le(0)
+        writes.push_u64_le(g.pad.put(place)?)
+        writes.push_u64_le(0)
+    }
+    let (c, d) = (g.calls, g.device)
+    VulkanSys.vs_update(c.update, d, buffers.len().to_u32(), g.pad.put(writes)?, 0, 0)
+
+    let start = vk_head(42)
+    // Submitted once.
+    start.push_u64_le(1)
+    start.push_u64_le(0)
+    vk_ok("vkBeginCommandBuffer", VulkanSys.vs_begin(c.begin, g.commands, g.pad.put(start)?))?
+    VulkanSys.vs_use(c.use_pipeline, g.commands, 1, k.pipeline)
+    let set: Vec<u8> = []
+    set.push_u64_le(k.set)
+    VulkanSys.vs_sets(c.use_sets, g.commands, 1, k.layout, 0, 1, g.pad.put(set)?, 0, 0)
+    if push.len() > 0 {
+        let values: Vec<u8> = []
+        for v in push { values.push_u32_le(v) }
+        VulkanSys.vs_push(c.push, g.commands, k.layout, 0x20, 0, values.len().to_u32(), g.pad.put(values)?)
+    }
+    VulkanSys.vs_dispatch(c.dispatch, g.commands, groups.0, groups.1, 1)
+    let seen = vk_head(46)
+    // What shaders wrote, before the CPU reads it.
+    seen.push_u32_le(0x40)
+    seen.push_u32_le(0x2000)
+    VulkanSys.vs_barrier(c.barrier, g.commands, 0x800, 0x4000, 0, 1, g.pad.put(seen)?, 0, 0, 0, 0)
+    vk_ok("vkEndCommandBuffer", VulkanSys.vs_plain(c.end, g.commands))?
+
+    let list: Vec<u8> = []
+    list.push_u64_le(g.commands)
+    let job = vk_head(4)
+    for _ in 0..3 { job.push_u64_le(0) }
+    job.push_u64_le(1)
+    job.push_u64_le(g.pad.put(list)?)
+    job.push_u64_le(0)
+    job.push_u64_le(0)
+    let gate: Vec<u8> = []
+    gate.push_u64_le(g.fence)
+    let fences = g.pad.put(gate)?
+    vk_ok("vkQueueSubmit", VulkanSys.vs_submit(c.submit, g.queue, 1, g.pad.put(job)?, g.fence))?
+    g.busy = true
+    let done = VulkanSys.vs_wait(c.wait, d, 1, fences, 1, limit_ns)
+    if done == 2 { fail VulkanError.TimedOut }
+    vk_ok("vkWaitForFences", done)?
+    g.busy = false
+    vk_ok("vkResetFences", VulkanSys.vs_reset(c.reset, d, 1, fences))?
+}
+
+pub fn VulkanGpu.end_buffer(mut g: VulkanGpu, b: VulkanBuffer) needs { VulkanSys } {
+    VulkanSys.vs_destroy(g.calls.end_buffer, g.device, b.handle, 0)
+    VulkanSys.vs_destroy(g.calls.free, g.device, b.memory, 0)
+}
+
+pub fn VulkanGpu.end_kernel(mut g: VulkanGpu, k: VulkanKernel) needs { VulkanSys } {
+    VulkanSys.vs_destroy(g.calls.end_pool, g.device, k.pool, 0)
+    VulkanSys.vs_destroy(g.calls.end_pipeline, g.device, k.pipeline, 0)
+    VulkanSys.vs_destroy(g.calls.end_layout, g.device, k.layout, 0)
+    VulkanSys.vs_destroy(g.calls.end_set_layout, g.device, k.set_layout, 0)
+}
+
+/// Waits until the device is idle, then gives everything back. Buffers and kernels are ended before.
+pub fn VulkanGpu.close(move g: VulkanGpu) needs { VulkanSys } {
+    let _ = VulkanSys.vs_plain(g.calls.idle, g.device)
+    VulkanSys.vs_destroy(g.calls.end_fence, g.device, g.fence, 0)
+    VulkanSys.vs_destroy(g.calls.end_command_pool, g.device, g.command_pool, 0)
+    VulkanSys.vs_end(g.calls.end_device, g.device, 0)
+    VulkanSys.vs_end(g.calls.end_instance, g.instance, 0)
+    VulkanSys.vs_free(g.pad.at)
+}

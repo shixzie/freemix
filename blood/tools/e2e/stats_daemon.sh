@@ -82,6 +82,9 @@ for f in manifest["files"]:
 everything = b"".join(z.read(n) for n in z.namelist())
 for planted in os.environ["FM_PLANTED"].split():
     assert planted.encode() not in everything, "a planted secret or path"
+log = z.read("daemon.log").decode()
+assert "freemixd" in log, log
+print("log lines", log.count("\n"))
 print("files", " ".join(z.namelist()))
 print("launch", z.read("launch.json").decode())
 P
@@ -94,7 +97,7 @@ grep -q '"memory_high"' "$RULES" || fail "the edited rule is in the station's fi
 run_daemon
 sleep 3
 cli alerts
-check "the rule survives a restart and the history does not" "$OUT" 'any(r["rule"] == "MemoryHigh" and r["trigger_milli"] == 1 for r in d["rules"]) and all(n["at_ms"] < 20000 for n in d["history"])'
+check "the rule and the alerts of the first run survive a restart, with the time of day" "$OUT" 'any(r["rule"] == "MemoryHigh" and r["trigger_milli"] == 1 for r in d["rules"]) and all(n["at_ms"] < 20000 for n in d["history"]) and any(p["rule"] == "MemoryHigh" and p["kind"] == "Firing" and 0 < __import__("time").time() * 1000 - p["at_unix_ms"] < 600000 for p in d["past"])'
 
 # A receiver that is gone costs the show nothing.
 kill "$GUARD"; wait "$GUARD" 2>/dev/null || true; GUARD=""

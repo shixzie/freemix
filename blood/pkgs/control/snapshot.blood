@@ -126,6 +126,7 @@ pub fn overlay_statuses_from_show(show: freemix.engine.ShowState) -> Vec<freemix
             border: overlay_border_wire(channel.border.clone())
             queued_sources: queued
             included_outputs: included
+            preview: if channel.preview is .Some(id) { .Some(snapshot_wire_input(id)) } else { .None }
         })
         i += 1
     }
@@ -411,7 +412,7 @@ pub fn snapshot_from_show(
     let frozen_values: Vec<u64> = Vec.new()
     for input in show.inputs {
         inputs.push(public_input(show, input))
-        let frames: u32 = if input.video_delay_frames > 600 { 600 } else { input.video_delay_frames }
+        let frames = std.num.min<u32>(input.video_delay_frames, freemix.protocol.MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES)
         delays.push(freemix.protocol.WireInputVideoDelay {
             input: snapshot_wire_input(input.id)
             frames

@@ -1,0 +1,598 @@
+#!/usr/bin/env python3
+"""CI for the Blood tree on boat machines. Every command takes --json.
+
+  fmci change [--src DIR] [--base REF | --base-src DIR]  the change pipeline: what the changed files can break. The base is a commit (HEAD), or a folder
+                                                       that holds blood/; what fails there too is not blamed on the change
+              [--untrusted]                            on a new machine that is deleted afterwards
+  fmci plan   [--src DIR] [--base REF | --base-src DIR]  what `change` would run; starts nothing. --files a,b names the changed files itself
+  fmci SLOT check|test MEMBERS|- [FILTERS] [EXTRA]     the four verbs of fm-sbx and fm-sbx-app, with their arguments
+  fmci SLOT build SYMBOL OUTNAME
+  fmci SLOT script tools/e2e/NAME.sh
+  fmci green  [RUN | --src DIR]   is it green? For a run, or for exactly the files in SRC as they are now; names what stands in the way
+  fmci status [RUN]          the last runs, or one run
+  fmci why RUN STEP          verdict, reason and the end of the log of one step
+  fmci budget                hours, starts and machines
+  fmci stop                  stops the CI machines that are idle (they also stop by themselves)
+
+SRC is a folder that holds blood/ (FM_SRC, or this tree). Runs are kept in FMCI_RUNS (default ~/.cache/freemix-ci).
+FMCI_MAX is the number of CI machines alive at once (default 2). FMCI_KEEP is how many seconds an idle machine stays (default 600).
+Exit: 0 green, 1 the change fails, 2 a wrong call, 4 the machine, the provider or the budget failed; 4 never means the change is good."""
+import datetime
+import gzip
+import hashlib
+import io
+import itertools
+import json
+import os
+import re
+import secrets
+import shlex
+import signal
+import subprocess
+import sys
+import tarfile
+import time
+from xml.sax.saxutils import escape, quoteattr
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import plan  # noqa: E402
+
+RUNS = os.environ.get("FMCI_RUNS") or os.path.expanduser("~/.cache/freemix-ci")
+MOST, KEEP = int(os.environ.get("FMCI_MAX", "2")), int(os.environ.get("FMCI_KEEP", "600"))
+RESERVE_HOURS, STARTS_A_DAY, LABEL = 80, 60, "project=freemix-ci"
+RATE = {"small": 0.5, "default": 1, "large": 2}
+ACTIVE = ("provisioned", "cloning", "ready", "idle", "running")
+SKIP = {".blood", "dist", "__pycache__", ".DS_Store"}
+
+
+class Infra(Exception):
+    """The machine, the provider or the budget: nothing about the change."""
+
+
+def say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def boat(*args, timeout=300, tries=1):
+    """The JSON that the provider's command line prints: its last line. Only reads may be tried again."""
+    for left in reversed(range(tries)):
+        try:
+            done = subprocess.run(["boat", *args, "--json"], capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            trouble = str(error)
+        else:
+            lines = [l for l in done.stdout.splitlines() if l.startswith("{")]
+            if done.returncode == 0 and lines:
+                return json.loads(lines[-1])
+            trouble = (done.stdout + done.stderr).strip()[-600:]
+            if lines:   # Of a command that ran and failed: what it said, not the frame around it.
+                last = json.loads(lines[-1])
+                trouble = str(last.get("error") or "exit %s: %s" % (last.get("exitCode"), (last.get("stderr") or last.get("stdout") or "").strip()[-400:]))
+        if left:
+            time.sleep(3)
+    raise Infra("boat %s: %s" % (args[0], trouble))
+
+
+def on(machine, command, timeout=60, tries=3):
+    """A command on the machine: its output. Its commands must bear being run twice."""
+    for left in reversed(range(tries)):
+        try:
+            got = boat("exec", machine, "--timeout", str(timeout), "--", "bash", "-c", command, timeout=timeout + 60)
+            break
+        except Infra as error:
+            # The command line ends with the command's own exit code, so a refusal of the command looks like this too.
+            if not left:
+                raise Infra("%s on %s" % (error, machine)) from None
+            time.sleep(3)
+    return got["stdout"]
+
+
+# ---- the source tree ---------------------------------------------------------
+
+def pack(src):
+    """A tar of src/blood that is the same for the same files, and the checksum that names the tree."""
+    root = os.path.join(src, "blood")
+    if not os.path.isfile(os.path.join(root, "workspace.blood")):
+        raise plan.Wrong("%s holds no blood/ tree" % src)
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.GNU_FORMAT) as tar:
+        for folder, inside, files in os.walk(root):
+            inside[:] = sorted(d for d in inside if d not in SKIP)
+            for name in sorted(files):
+                path = os.path.join(folder, name)
+                if name in SKIP or not (os.path.isfile(path) or os.path.islink(path)):
+                    continue
+                info = tar.gettarinfo(path, os.path.relpath(path, src))
+                info.uid = info.gid = info.mtime = 0
+                info.uname = info.gname = ""
+                info.mode = 0o755 if info.mode & 0o100 else 0o644
+                if info.isreg():
+                    with open(path, "rb") as file:
+                        body = file.read()   # Read once: the size in the header is the size of these bytes, also if somebody is saving.
+                    info.size = len(body)
+                    tar.addfile(info, io.BytesIO(body))
+                else:
+                    tar.addfile(info)
+    data = raw.getvalue()
+    return gzip.compress(data, 6, mtime=0), hashlib.sha256(data).hexdigest()
+
+
+def differing(src, other):
+    """The files below blood/ that are not the same in two folders."""
+    both = []
+    for top in (src, other):
+        data = gzip.decompress(pack(top)[0])
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            both.append({m.name: (m.mode, m.linkname, hashlib.sha256(tar.extractfile(m).read()).digest() if m.isreg() else b"") for m in tar.getmembers()})
+    return sorted(n[len("blood/"):] for n in both[0].keys() | both[1].keys() if both[0].get(n) != both[1].get(n))
+
+
+def before(src, base, base_src, files):
+    """A tar of the changed files as the base has them; a file that the base lacks is not in it."""
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.GNU_FORMAT) as tar:
+        for name in files:
+            if base_src:
+                path = os.path.join(base_src, "blood", name)
+                if not os.path.isfile(path):
+                    continue
+                with open(path, "rb") as file:
+                    body = file.read()
+            else:
+                got = subprocess.run(["git", "-C", os.path.join(src, "blood"), "show", "%s:./%s" % (base, name)], capture_output=True)
+                if got.returncode:
+                    continue
+                body = got.stdout
+            info = tarfile.TarInfo("blood/" + name)
+            info.size, info.mode = len(body), 0o755 if name == "tools/ci/fmci" else 0o644
+            tar.addfile(info, io.BytesIO(body))
+    return gzip.compress(raw.getvalue(), 6, mtime=0)
+
+
+def changed_files(src, base):
+    git = lambda *a: subprocess.run(["git", "-C", os.path.join(src, "blood"), *a], capture_output=True, text=True)
+    differ, new = git("diff", "--name-only", "--relative", base, "--", "."), git("ls-files", "--others", "--exclude-standard", "--", ".")
+    if differ.returncode or new.returncode:
+        raise plan.Wrong("cannot compare %s with %s; give --files: %s" % (src, base, (differ.stderr + new.stderr).strip()[:200]))
+    return sorted(set(differ.stdout.splitlines() + new.stdout.splitlines()))
+
+
+# ---- machines ----------------------------------------------------------------
+
+def machines():
+    return boat("list", "--label", LABEL, tries=3)["sandboxes"]
+
+
+def alive(all_machines):
+    return [m for m in all_machines if m["state"] in ACTIVE]
+
+
+def budget():
+    limits, known = boat("limits", tries=3), machines()
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    try:
+        with open(os.path.join(RUNS, "starts.log"), encoding="utf-8") as file:
+            own = sum(line.startswith(day) for line in file)
+    except OSError:
+        own = 0
+    own = max(own, sum(m["createdAt"].startswith(day) for m in known))   # A runner of GitHub has no starts.log of earlier jobs.
+    return dict(hours_left=limits["planIncluded"]["vmHoursRemaining"], hours=limits["planIncluded"]["vmHours"], reserve=RESERVE_HOURS,
+                period_end=limits["planIncluded"]["periodEnd"], starts_left=limits["starts"]["day"]["remaining"], own_starts=own, own_starts_most=STARTS_A_DAY,
+                machines=[dict(id=m["id"], name=m["name"], state=m["state"]) for m in alive(known)], machines_most=MOST)
+
+
+def may_start():
+    now = budget()
+    if now["hours_left"] < RESERVE_HOURS:
+        raise Infra("budget: %.0f VM-hours are left and %d are kept back; nothing was started" % (now["hours_left"], RESERVE_HOURS))
+    if now["starts_left"] < 10 or now["own_starts"] >= STARTS_A_DAY:
+        raise Infra("budget: %d starts are left today, %d of %d are used by CI; nothing was started" % (now["starts_left"], now["own_starts"], STARTS_A_DAY))
+    if len(now["machines"]) >= MOST:
+        raise Infra("budget: %d CI machines are alive and %d are allowed; nothing was started" % (len(now["machines"]), MOST))
+
+
+PREPARE = r"""set -e
+mkdir -p ~/fm/runs ~/.cache
+[ ! -e ~/fm/key ] || rm -f ~/fm/key
+for f in .config/gh/hosts.yml .git-credentials .codex/auth.json .claude/.credentials.json; do [ ! -e ~/$f ] || { echo "LOGIN ~/$f"; exit 0; }; done
+! boat --no-update list --json >/dev/null 2>&1 || { echo "LOGIN boat"; exit 0; }
+n=0; until docker info >/dev/null 2>&1; do n=$((n+1)); [ $n -lt 100 ] || { echo NODOCKER; exit 0; }; sleep 1; done
+docker image inspect "$(cat ~/fm/image)" >/dev/null 2>&1 || { cd ~/fm && sha256sum -c --quiet image.sum && docker load -q -i image.tar >/dev/null; } || { echo NOIMAGE; exit 0; }
+S=~/.cache/fm-swap; swapon --show=NAME --noheadings | grep -qx $S || { sudo fallocate -l 16G $S; sudo chmod 600 $S; sudo mkswap $S >/dev/null; sudo swapon $S; }
+mtu=$(cat /sys/class/net/$(ip route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)/mtu)
+docker network inspect fm >/dev/null 2>&1 || docker network create --subnet 10.201.0.0/24 -o com.docker.network.driver.mtu=$mtu fm >/dev/null
+echo READY"""
+
+
+def prepare(machine):
+    """Docker, our image, swap and a network. Does nothing where all that is there; a machine that cannot be prepared is stopped."""
+    try:
+        said = on(machine, PREPARE, 500)
+    except Infra as error:
+        said = str(error)
+    if "READY" not in said:
+        boat("stop", machine)
+        raise Infra("machine %s cannot be used and was stopped: %s" % (machine, said.strip()[:300]))
+
+
+def lease(kind, image, slot, untrusted=False):
+    """A machine of the pool for this run: one that is idle, best the one that knows the slot, else a new one."""
+    small_enough = [] if untrusted else [m for m in alive(machines()) if m["labels"].get("role") == "pool" and m["labels"].get("image") == str(image)
+                    and (kind != "large" or m["type"] == "large") and m["state"] in ("ready", "idle", "running")]
+    owner = secrets.token_hex(4)
+    idle = []
+    for m in small_enough:
+        out = on(m["id"], "[ -d ~/fm/lease ] && [ $(( $(date +%%s) - $(stat -c %%Y ~/fm/lease) )) -gt 5400 ] && rm -rf ~/fm/lease; [ -d ~/fm/lease ] && echo HELD; "
+                 "grep -qx %s ~/fm/slots 2>/dev/null && echo KNOWS; true" % slot)
+        if "HELD" not in out:
+            idle.append(("KNOWS" not in out, m["id"]))
+    for _, machine in sorted(idle):
+        # mkdir is atomic: of two runs that want this machine one gets it. The name inside makes a repeated call harmless.
+        if "MINE" in on(machine, "mkdir ~/fm/lease 2>/dev/null && echo %s >~/fm/lease/owner; grep -qx %s ~/fm/lease/owner && echo MINE; true" % (owner, owner)):
+            boat("extend", machine, "--ttl", "3600")
+            prepare(machine)
+            say("machine %s" % machine)
+            return machine, False
+    may_start()
+    os.makedirs(RUNS, exist_ok=True)
+    with open(os.path.join(RUNS, "starts.log"), "a", encoding="utf-8") as file:
+        file.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "\n")
+    begin = time.time()
+    made = boat("new", "--no-env", "--from", "fm-ci-build-%s" % image, "--type", kind, "--ttl", "3600", "--inbound", "boat-only",
+                "--name", "fm-ci-pool-" + owner, "--label", LABEL, "--label", "role=untrusted" if untrusted else "role=pool", "--label", "image=%s" % image, timeout=900)
+    machine = made.get("id") or made.get("sandbox", {}).get("id")
+    if not machine:
+        raise Infra("boat new answered without a machine: " + json.dumps(made)[:300])
+    on(machine, "mkdir -p ~/fm/lease; echo %s >~/fm/lease/owner" % owner)
+    prepare(machine)
+    say("machine %s, new, ready after %.0f s" % (machine, time.time() - begin))
+    return machine, True
+
+
+def release(machine, untrusted=False):
+    try:
+        if untrusted:
+            boat("delete", machine, "--yes")
+            return
+        on(machine, "rm -rf ~/fm/lease")
+        if KEEP:
+            boat("extend", machine, "--ttl", str(KEEP))
+        else:
+            boat("stop", machine)
+    except Infra as error:
+        say("release of %s: %s (it stops by itself within an hour)" % (machine, error))
+
+
+# ---- a run -------------------------------------------------------------------
+
+def execute(kind, slot, src, steps, image, once=False, why=None, minutes=None, untrusted=False, base=None):
+    """Runs the steps on one machine and returns the report. The report is on disk after every step."""
+    data, tree = pack(src)
+    held = plan.quarantine(datetime.datetime.now(datetime.timezone.utc).date())
+    run = time.strftime("%m%dT%H%M%S-", time.gmtime()) + secrets.token_hex(2)
+    folder = os.path.join(RUNS, run)
+    os.makedirs(os.path.join(folder, "logs"))
+    members = sorted(f for f, _ in plan.packages(os.path.join(src, "blood")).values())
+    job = dict(run=run, slot=slot, tree=tree, image="freemix-ci:%s" % image, steps=steps, once=once, members=members)
+    report = dict(run=run, kind=kind, slot=slot, tree=tree, image=image, why=why, machine=None, type=None, exit=None, minutes=minutes, seconds=0, vm_hours=0,
+                  quarantine=held, steps=[])
+    keep(folder, "run.json", json.dumps(job, indent=1))
+    keep(folder, "report.json", json.dumps(report, indent=1))
+    with open(os.path.join(folder, "tree.tgz"), "wb") as file:
+        file.write(data)
+    if base:   # The changed files, and what they were.
+        keep(folder, "base.files", "\n".join("blood/" + f for f in base[0]))
+        with open(os.path.join(folder, "base.tgz"), "wb") as file:
+            file.write(base[1])
+    begin, machine, lines, trouble = time.time(), None, [], ""
+    size = "large" if any(s.get("program") == "freemixd" or "freemixd" in " ".join(s["argv"]) for s in steps) else "default"
+    say("run %s, tree %s, %d steps" % (run, tree[:12], len(steps)))
+    try:
+        machine, _ = lease(size, image, slot, untrusted)
+        report.update(machine=machine, type=size)
+        there = "/home/user/fm/runs/" + run
+        on(machine, "mkdir -p %s; grep -qx %s ~/fm/slots 2>/dev/null || echo %s >>~/fm/slots" % (there, slot, slot))
+        # `boat files put` is refused by a closed machine. It is open for this upload only.
+        boat("network", "set", machine, "--inbound", "open", "--wait")
+        try:
+            for name in ["tree.tgz", "run.json", "onhost.py"] + (["base.tgz", "base.files"] if base else []):
+                path = os.path.join(HERE if name == "onhost.py" else folder, name)
+                boat("files", "put", machine, path, there + "/" + name, timeout=600, tries=3)
+        finally:
+            boat("network", "set", machine, "--inbound", "boat-only", "--wait", tries=3)
+        say("uploaded %.1f MB after %.0f s" % (len(data) / 1e6, time.time() - begin))
+        on(machine, "cd %s && { [ -e started ] || { : >started; setsid -f python3 -I onhost.py . >runner.log 2>&1 </dev/null; }; }" % there)
+        lines = follow(machine, there, sum(s["limit"] for s in steps) * 2 + 900)
+        fetch(machine, there, folder, [l for l in lines if l.get("event") == "result"])
+    except Infra as error:
+        trouble = str(error)
+    except KeyboardInterrupt:
+        trouble = "interrupted"
+        if machine:
+            # [o]: the pattern must not find the command that holds it.
+            try:
+                on(machine, "pkill -f [o]nhost.py; docker ps -q --filter name=fm-step | xargs -r docker rm -f >/dev/null 2>&1; true")
+            except Infra as error:
+                trouble += "; " + str(error)
+    finally:
+        if machine:
+            release(machine, untrusted)
+    ended = [l for l in lines if l.get("event") == "end"]
+    trouble = trouble or (ended[0].get("error", "") if ended else "the runner did not finish")
+    conf = plan.pipeline(kind) if kind == "change" else {}
+    for step in [dict(name="unpack", kind="setup", limit=600)] + steps:
+        tries = [l for l in lines if l.get("event") == "result" and l["step"] == step["name"]]
+        verdict, reason = plan.judge(step, tries, held, conf.get("expected_skips", []))
+        if step["kind"] == "setup" and verdict == "pass":
+            continue
+        report["steps"].append(dict(name=step["name"], kind=step["kind"], verdict=verdict, reason=reason, attempts=tries))
+    seconds = round(time.time() - begin)
+    code = plan.overall([s["verdict"] for s in report["steps"]])
+    report.update(seconds=seconds, vm_hours=round(seconds / 3600 * RATE[size], 2) if machine else 0, trouble=trouble, exit=4 if trouble and code == 0 else code)
+    os.remove(os.path.join(folder, "tree.tgz"))
+    keep(folder, "report.json", json.dumps(report, indent=1))
+    keep(folder, "results.jsonl", "".join(json.dumps(l) + "\n" for l in lines))
+    keep(folder, "junit.xml", junit(report))
+    keep(folder, "report.txt", screen(report))
+    return report
+
+
+def follow(machine, there, most):
+    """The result lines, as they come. A lost connection loses nothing: the file on the machine is read again."""
+    seen, misses, begin = [], 0, time.time()
+    while time.time() - begin < most:
+        try:
+            text = on(machine, "cat %s/results.jsonl 2>/dev/null; pgrep -f [o]nhost.py >/dev/null || echo GONE" % there, 40)
+            misses = 0
+        except Infra:
+            misses += 1
+            if misses > 5:
+                raise
+            time.sleep(10)
+            continue
+        whole = [l for l in text.splitlines() if l.startswith("{") and l.endswith("}")]
+        for line in map(json.loads, whole[len(seen):]):
+            seen.append(line)
+            if line["event"] == "result":
+                say("  %-7s %7.1f s  %s%s" % ("ok" if line["state"] == "done" and not line["code"] else line["state"] if line["state"] != "done" else "exit %d" % line["code"],
+                                              line["seconds"], line["step"], " (again)" if line["attempt"] > 1 else ""))
+        if seen and seen[-1]["event"] == "end":
+            return seen
+        if "GONE" in text.splitlines():
+            return seen
+        if (time.time() - begin) % 1200 > 1100:
+            boat("extend", machine, "--ttl", "3600", tries=3)
+        time.sleep(3 if time.time() - begin < 60 else 8)
+    raise Infra("the run took longer than all its limits together")
+
+
+def fetch(machine, there, folder, results):
+    """The logs, each compared with the checksum that the runner wrote down when the step ended."""
+    if not results:
+        return
+    on(machine, "cd %s && tar czf logs.tgz logs" % there)
+    size = int(on(machine, "stat -c %%s %s/logs.tgz" % there))
+    data = b""
+    import base64
+    while len(data) < size:   # In pieces, because a command's output is cut at some length; commands work on a closed machine.
+        part = base64.b64decode(on(machine, "tail -c +%d %s/logs.tgz | head -c 300000 | base64 -w0" % (len(data) + 1, there)))
+        if not part:
+            raise Infra("the logs came incomplete")
+        data += part
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        for member in tar.getmembers():
+            if member.isreg() and re.fullmatch(r"logs/[A-Za-z0-9_.-]+\.log", member.name):
+                body = tar.extractfile(member).read()
+                with open(os.path.join(folder, member.name), "wb") as file:
+                    file.write(body)
+    for r in results:
+        for log, digest in ((r.get("log"), r.get("log_sha256")), (r.get("base_log"), r.get("base_log_sha256"))):
+            path = os.path.join(folder, log or "")
+            if log and (not os.path.isfile(path) or hashlib.sha256(open(path, "rb").read()).hexdigest() != digest):
+                raise Infra("the log of %s is not the one the runner wrote" % r["step"])
+
+
+def keep(folder, name, text):
+    path = os.path.join(folder, name)
+    with open(path + ".new", "w", encoding="utf-8") as file:
+        file.write(text + ("" if text.endswith("\n") else "\n"))
+    os.replace(path + ".new", path)
+
+
+def junit(report):
+    cases = []
+    for s in report["steps"]:
+        seconds = sum(a["seconds"] for a in s["attempts"])
+        inside = "" if s["verdict"] in ("pass", "flaky") else "<skipped message=%s/>" % quoteattr(s["reason"]) if s["verdict"] in ("skipped", "quarantined", "inherited") else \
+            "<%s message=%s/>" % (("failure" if s["verdict"] in ("fail", "timeout") else "error",) + (quoteattr(s["reason"]),))
+        cases.append('<testcase classname=%s name=%s time="%.1f">%s</testcase>' % (quoteattr(s["kind"]), quoteattr(s["name"]), seconds, inside))
+    return '<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name=%s tests="%d">\n%s\n</testsuite>' % (quoteattr("fmci " + escape(report["kind"])), len(cases), "\n".join(cases))
+
+
+def screen(report):
+    """The first screen: the answer, what stands in its way, and always the quarantine."""
+    word = {0: "GREEN", 1: "RED: the change", 4: "NO ANSWER: machine, provider or budget", None: "NOT FINISHED"}[report["exit"]]
+    out = ["%s   run %s, %d s, %.2f VM-hours, tree %s, image %s" % (word, report["run"], report["seconds"], report["vm_hours"], report["tree"][:12], report["image"])]
+    if report.get("trouble"):
+        out.append("trouble: " + report["trouble"])
+    if report["why"]:
+        w = report["why"]
+        out.append("%d files, %d changed packages, tests of %d of %d packages" % (w["files"], len(w["changed"]), w["members"], w["of"]))
+    if report["minutes"] and report["seconds"] > 60 * report["minutes"]:
+        out.append("SLOW: the target is %d minutes" % report["minutes"])
+    for s in report["steps"]:
+        last = s["attempts"][-1] if s["attempts"] else {}
+        extra = ", %d tests" % s["attempts"][0]["tests"]["executed"] if last and s["attempts"][0].get("tests") else ""
+        out.append("  %-11s %7.1f s  %s%s%s" % (s["verdict"], sum(a["seconds"] for a in s["attempts"]), s["name"], extra, "  " + s["reason"] if s["reason"] else ""))
+        out += ["                of this change: " + n for n in last.get("new", [])[:20]]
+        for name in last.get("failed", [])[:20]:
+            out.append("                failed: " + name)
+    if report["quarantine"]:
+        out.append("QUARANTINE, %d items:" % len(report["quarantine"]))
+        out += ["  %s: %s, until %s: %s" % (n, q["owner"], q["until"], q["reason"]) for n, q in sorted(report["quarantine"].items())]
+    else:
+        out.append("QUARANTINE: empty")
+    return "\n".join(out)
+
+
+# ---- commands ----------------------------------------------------------------
+
+SLOT, MEMBER = re.compile(r"[a-z0-9][a-z0-9_-]{0,40}"), re.compile(r"(pkgs|apps)/[a-z0-9_-]+")
+EXTRA = {"": [], "--engine vm": ["--engine", "vm"], "--engine native": ["--engine", "native"], "--all-errors": ["--all-errors"]}
+
+
+def verb(slot, mode, args):
+    """The step for one of the slots' four verbs."""
+    args = (args + ["", "", ""])[:3]
+    if not SLOT.fullmatch(slot):
+        raise plan.Wrong("bad slot name: " + slot)
+    if mode in ("check", "test"):
+        members = [] if args[0] in ("", "-") else args[0].split(",")
+        if not all(MEMBER.fullmatch(m) for m in members) or args[2] not in EXTRA:
+            raise plan.Wrong("members are pkgs/NAME or apps/NAME; EXTRA is one of " + ", ".join(filter(None, EXTRA)))
+        step = dict(kind=mode, argv=["blood", mode], members=members, extra=EXTRA[args[2]], limit=2400)
+        if args[1]:
+            step["filters"] = [f for f in args[1].split(";;") if f]
+        return dict(step, name=mode)
+    if mode == "build":
+        if not re.fullmatch(r"[a-z0-9_.]+", args[0]) or not re.fullmatch(r"[a-z0-9-]+", args[1]):
+            raise plan.Wrong("build SYMBOL OUTNAME")
+        return dict(name="build", kind="build", argv=["blood", "build", "--dev", args[0], "-o", "$FM_BIN/" + args[1]], limit=3000, program=args[1])
+    if not re.fullmatch(r"tools/[a-z0-9_/]+\.sh", args[0]):
+        raise plan.Wrong("script tools/e2e/NAME.sh")
+    return dict(name="script", kind="script", argv=["sh"] + args[:1], limit=2400 if args[0].endswith("/quality.sh") else 900)
+
+
+def load(run):
+    if not re.fullmatch(r"[0-9T]+-[0-9a-f]+", run) or not os.path.isfile(os.path.join(RUNS, run, "report.json")):
+        raise plan.Wrong("no run " + run)
+    with open(os.path.join(RUNS, run, "report.json"), encoding="utf-8") as file:
+        return json.load(file)
+
+
+def reports():
+    for run in sorted(os.listdir(RUNS) if os.path.isdir(RUNS) else [], reverse=True):
+        if os.path.isfile(os.path.join(RUNS, run, "report.json")):
+            yield load(run)
+
+
+def green(run, src):
+    """A short answer for an agent. `green` is true only if a whole change run of exactly this tree passed; no run is null, not false."""
+    if run:
+        report, tree = load(run), None
+    else:
+        tree = pack(src)[1]
+        report = next((r for r in reports() if r["tree"] == tree and r["kind"] == "change"), None)
+    if not report:
+        return dict(green=None, tree=tree, say="no change run of these files; start one with `fmci change`"), 4
+    bad = [dict(step=s["name"], verdict=s["verdict"], reason=s["reason"], ask="fmci why %s %s --json" % (report["run"], shlex.quote(s["name"])))
+           for s in report["steps"] if s["verdict"] not in plan.GREEN]
+    code = 4 if report["exit"] is None else report["exit"]
+    whole = report["kind"] == "change"
+    said = {0: "nothing of this change stands in the way" if whole else "this one command passed; that is not the change pipeline", 1: "steps in the way: %d" % len(bad),
+            4: "the machine, the provider or the budget failed; this says nothing about the change" if report["exit"] is not None else "the run has not finished"}[code]
+    return dict(green=(code == 0 and whole) if code != 4 else None, run=report["run"], tree=report["tree"], say=said, in_the_way=bad, trouble=report.get("trouble", ""),
+                inherited=[s["name"] for s in report["steps"] if s["verdict"] == "inherited"],
+                flaky=[s["name"] for s in report["steps"] if s["verdict"] == "flaky"], quarantined=[s["name"] for s in report["steps"] if s["verdict"] == "quarantined"]), code
+
+
+def options(args):
+    """The named options, and what is left."""
+    got, rest, args = dict(src=os.environ.get("FM_SRC") or os.path.dirname(os.path.dirname(os.path.dirname(HERE))), base="HEAD", base_src=None, files=None, untrusted=False), [], list(args)
+    while args:
+        word = args.pop(0)
+        if word in ("--src", "--base", "--base-src", "--files") and args:
+            got[word[2:].replace("-", "_")] = args.pop(0)
+        elif word == "--untrusted":
+            got["untrusted"] = True
+        elif word.startswith("--") and word not in EXTRA and " " not in word:
+            raise plan.Wrong("unknown option " + word)
+        else:
+            rest.append(word)
+    return got, rest
+
+
+def main(args):
+    as_json = "--json" in args
+    show = lambda value, text: print(json.dumps(value) if as_json else text)
+    opt, rest = options([a for a in args if a != "--json"])
+    if not rest or rest[0] == "help":
+        print(__doc__)
+        return 0 if rest else 2
+    what = rest[0]
+    if what in ("plan", "change") and len(rest) == 1:
+        conf = plan.pipeline("change")
+        files = [f for f in opt["files"].split(",") if f] if opt["files"] is not None else differing(opt["src"], opt["base_src"]) if opt["base_src"] else changed_files(opt["src"], opt["base"])
+        steps, why = plan.change(os.path.join(opt["src"], "blood"), files, conf)
+        if what == "plan":
+            show(dict(why=why, steps=steps), "%d files, changed: %s\ntests of %d of %d packages\n%s" % (
+                why["files"], ", ".join(why["changed"]) or "no package", why["members"], why["of"], "\n".join("  " + s["name"] for s in steps)))
+            return 0
+        report = execute("change", "change", opt["src"], steps, conf["image"], why=why, minutes=conf["minutes"], untrusted=opt["untrusted"], base=(files, before(opt["src"], opt["base"], opt["base_src"], files)) if files else None)
+        show(report, screen(report))
+        return report["exit"]
+    if what == "budget" and len(rest) == 1:
+        now = budget()
+        show(now, "%.1f of %.0f VM-hours left until %s (%d kept back); %d starts left today, %d of %d used by CI\nCI machines alive: %s" % (
+            now["hours_left"], now["hours"], now["period_end"][:10], RESERVE_HOURS, now["starts_left"], now["own_starts"], STARTS_A_DAY,
+            ", ".join("%(name)s %(id)s %(state)s" % m for m in now["machines"]) or "none"))
+        return 0
+    if what == "green" and len(rest) <= 2:
+        answer, code = green(rest[1] if len(rest) == 2 else None, opt["src"])
+        show(answer, "%s: %s\n%s" % ({True: "GREEN", False: "RED", None: "UNKNOWN"}[answer["green"]], answer["say"],
+                                    "\n".join("  %(step)s: %(verdict)s: %(reason)s" % b for b in answer.get("in_the_way", []))))
+        return code
+    if what == "status" and len(rest) <= 2:
+        if len(rest) == 2:
+            report = load(rest[1])
+            show(report, screen(report))
+            return 0
+        runs = list(itertools.islice(reports(), 20))
+        show([{k: r[k] for k in ("run", "kind", "slot", "exit", "seconds", "vm_hours", "tree")} for r in runs],
+             "\n".join("%s  exit %-4s %6d s  %5.2f VMh  %s %s" % (r["run"], r["exit"], r["seconds"], r["vm_hours"], r["kind"], r["slot"]) for r in runs) or "no runs")
+        return 0
+    if what == "why" and len(rest) == 3:
+        step = next((s for s in load(rest[1])["steps"] if s["name"] == rest[2]), None)
+        if not step:
+            raise plan.Wrong("run %s has no step %s" % (rest[1], rest[2]))
+        logs = [open(os.path.join(RUNS, rest[1], a["log"]), encoding="utf-8", errors="replace").read()[-6000:] for a in step["attempts"] if a.get("log")]
+        show(dict(step, end_of_logs=logs), "%s: %s %s\n%s" % (step["name"], step["verdict"], step["reason"], "\n---- again ----\n".join(logs)))
+        return 0
+    if what == "stop" and len(rest) == 1:
+        ended = []
+        for m in alive(machines()):
+            if m["labels"].get("role") == "pool" and "HELD" not in on(m["id"], "[ -d ~/fm/lease ] && echo HELD; true"):
+                boat("stop", m["id"])
+                ended.append(m["id"])
+        show(ended, "stopped: " + (", ".join(ended) or "none"))
+        return 0
+    if len(rest) >= 2 and rest[1] in ("check", "test", "build", "script"):
+        step = verb(what, rest[1], rest[2:])
+        report = execute("slot", what, opt["src"], [step], plan.pipeline("change")["image"], once=True)
+        last = report["steps"][-1]["attempts"][-1] if report["steps"] and report["steps"][-1]["attempts"] else {}
+        text = open(os.path.join(RUNS, report["run"], last["log"]), encoding="utf-8", errors="replace").read() if last.get("log") and not report["trouble"] else ""
+        lines = text.splitlines()
+        if len(lines) > 400:
+            lines = lines[:250] + ["... %d lines cut; all of it in %s ..." % (len(lines) - 400, os.path.join(RUNS, report["run"], last["log"]))] + lines[-150:]
+        show(report, "\n".join(lines + [("trouble: " + report["trouble"])] * bool(report["trouble"]) + ["[fmci %s] exit=%s seconds=%s run=%s" % (rest[1], last.get("code"), last.get("seconds"), report["run"])]))
+        return report["exit"]
+    raise plan.Wrong("not a command: %s; `fmci help` lists them" % shlex.join(rest))
+
+
+def interrupt(*_):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt)   # GitHub cancels a job this way: the machine is released first.
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(4)
+    except plan.Wrong as error:
+        say("fmci: %s" % error)
+        sys.exit(2)
+    except Infra as error:
+        say("fmci: %s" % error)
+        sys.exit(4)

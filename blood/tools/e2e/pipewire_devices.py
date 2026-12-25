@@ -5,6 +5,8 @@ clicks CHANNELS          one second: channel 0 has a 5 ms burst at its start, th
 levels FILE N EXPECTED   which tone is on which channel; EXPECTED is Python, {channel: [Hz, ...]}, each at 0.1
 delay FILE SECONDS       FILE has the input's click, the output's click, the output's steady tone and the input's
 unbroken FILE N C        whether channel C of N holds a tone of 1 kHz without a break
+misses OUT               the cycles that nodes missed, from `pw-profiler -J`
+blame MISSES STALLS DELAY START  whether each miss lies by a stall of the machine
 stalls SECONDS           when each processor did not run a thread of the highest priority in time
 again FILE               FILE again and again, for a player
 changes FILE DELAY       the rows of the daemon's counters in which something was lost
@@ -49,7 +51,8 @@ def delay(path, seconds):
     late, k = [], next(i for i, v in enumerate(one) if abs(v) > 0.2)
     # The first click whose answer is in the file.
     while k + RATE < len(one) and len(late) < seconds:
-        near = next((i for i in range(k, k + RATE - 480) if abs(two[i]) > 0.2), None)
+        # In the control the recorder may lose a block of the first tone alone, and the answer is then the earlier one.
+        near = next((i for i in range(max(0, k - 4800), min(len(two), k + RATE - 9600)) if abs(two[i]) > 0.2), None)
         late.append(None if near is None else near - k)
         k += RATE
     good = [v for v in late if v is not None]
@@ -115,23 +118,86 @@ def unbroken(path, n, c):
     if len(x) < 5 * RATE or max(map(abs, x[RATE:2 * RATE])) < 0.15 or runs: sys.exit('   not a whole tone')
 
 def stalls(seconds):
-    # Nothing here has to do with sound. A thread above PipeWire's own wakes every 3 ms on each processor;
-    # when it comes more than 2 ms late, the machine itself stood still there.
-    import os, time
-    start = time.time(); end = time.monotonic() + seconds
+    # Nothing here has to do with sound. A thread above PipeWire's own wakes every 2 ms on each processor;
+    # when it comes more than 1 ms late, the machine itself stood still there. One row each: from, to, processor.
+    import os
+    end = time.monotonic() + seconds
     for cpu in sorted(os.sched_getaffinity(0)):
         if os.fork(): continue
         os.sched_setaffinity(0, [cpu]); os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(95))
         due = time.monotonic()
         while due < end:
-            due += 0.003; now = time.monotonic()
+            due += 0.002; now = time.monotonic()
             if due > now: time.sleep(due - now)
-            late = time.monotonic() - due
-            if late > 0.002: os.write(1, b'%.3f s cpu %d late %.1f ms\n' % (time.time() - start - late, cpu, late * 1000)); due = time.monotonic()
+            now = time.monotonic()
+            if now - due > 0.001: os.write(1, b'%.6f %.6f %d\n' % (due, now, cpu)); due = now
         os._exit(0)
     try:
         while True: os.wait()
     except ChildProcessError: pass
+
+def misses(out):
+    # From `pw-profiler -J`: each cycle that a node missed, as: when it was signalled, name, ms until it woke, ms it worked.
+    import json, re
+    was, last, slow, cycles = {}, {}, {}, 0
+    f = open(out, 'w', buffering=1)
+    for row in sys.stdin:
+        if '"type": "clock"' in row: cycles += 1
+        if '"driver"' not in row and '"follower"' not in row: continue
+        try: r = json.loads(row.strip().lstrip('[').rstrip(',]'))
+        except ValueError: continue
+        # Two programs may have the same name, each with its own count.
+        n, x = '%s#%s' % (r['name'], r['id']), r['xrun_count']
+        woke = (r['awake'] - r['signal']) / 1e6; worked = (r['finish'] - r['awake']) / 1e6
+        if n in was and x > was[n]:
+            # The row of the miss and the one before it: whichever tells the late cycle.
+            a = max([v for v in (last.get(n), (r['signal'] / 1e9, woke, worked)) if v], key=lambda v: abs(v[1]) + abs(v[2]))
+            f.write('miss %.6f %s %.3f %.3f %d\n' % (a[0], n, a[1], a[2], x - was[n]))
+        # PipeWire counts no miss when a program that nobody waits for is late, or has not run at all (a time before its signal).
+        elif not (0 <= woke < 1.5 and 0 <= worked < 1.5): f.write('late %.6f %s %.3f %.3f 0\n' % (r['signal'] / 1e9, n, woke, worked))
+        was[n] = x; last[n] = (r['signal'] / 1e9, woke, worked)
+        if worked > slow.get(n, (0,))[0]: slow[n] = (worked, r['awake'] / 1e9); f.write('slow %.6f %s %.3f\n' % (r['awake'] / 1e9, n, worked))
+        if cycles % 1000 == 0 and '"driver"' in row: f.write('cycles %d %.6f\n' % (cycles, r['signal'] / 1e9))
+
+def blame(missed, stood, delay, started):
+    # Every missed cycle must lie within one cycle of a stall of the machine, and every gap and jump that the
+    # recorder heard must lie by a missed cycle. The recorder's own clock is only known to a quarter of a second.
+    import re
+    S = sorted((float(a), float(b)) for a, b, _ in (r.split() for r in open(stood) if len(r.split()) == 3))
+    rows = [r.split() for r in open(missed)]
+    M = [(float(r[1]), r[2], float(r[3]), float(r[4])) for r in rows if r[0] == 'miss']; M = [m for m in M if m[0] >= float(started)]
+    late = [(float(r[1]), r[2], float(r[3]), float(r[4])) for r in rows if r[0] == 'late' and float(r[1]) >= float(started)]
+    C = 0.00534; cover, end = 0.0, 0.0
+    for a, b in S:
+        a, b = max(a - C, end), b + C
+        if b > a: cover += b - a; end = b
+    span = S[-1][1] - S[0][0] if S else 1
+    print('   %d stalls over 1 ms, longest %.1f ms; with one cycle around each they cover %.1f%% of the time, so many matches would be chance' % (len(S), max([b - a for a, b in S] or [0]) * 1000, 100 * cover / span))
+    ours = others = 0
+    # A program that has not run for some cycles was held up that much earlier.
+    near = lambda m: [b - a for a, b in S if a - C <= m[0] + (max(m[2], 0) + max(m[3], 0)) / 1000 and b + C >= m[0] + min(m[2], m[3], 0) / 1000]
+    for m in M:
+        t, n, woke, worked = m; hit = near(m)
+        if not hit: ours += n.startswith('freemix-'); others += not n.startswith('freemix-')
+        print('   missed at %.3f by %s: woke after %.2f ms, worked %.2f ms; %s' % (t - float(started), n, woke, worked, 'stall of %.1f ms' % (max(hit) * 1000) if hit else 'NO STALL'))
+    top = {}
+    for r in rows:
+        if r[0] == 'slow' and float(r[1]) >= float(started): top[r[2]] = r[3]
+    print('   longest work in one cycle, ms:', ' '.join('%s=%s' % v for v in sorted(top.items())))
+    text = open(delay).read() if delay != '-' else ''
+    heard = [float(v) for v in re.findall(r'(\d+(?:\.\d+)?) s\b', ' '.join(l for l in text.split('\n') if 'begins' in l or 'jumps' in l or 'itself' in l))]
+    by = lambda h, rows: [m for m in rows if abs(m[0] - float(started) - h) < (1.3 if h == int(h) else 0.3)]
+    lone = []
+    for h in heard:
+        if by(h, M): continue
+        slow = by(h, late); held = [m for m in slow if near(m)]
+        print('   heard at %.3f without a counted miss; %d late cycles there, %d by a stall:' % (h, len(slow), len(held)))
+        for t, n, woke, worked in slow[:12]: print('      %.3f %s woke after %.2f ms, worked %.2f ms' % (t - float(started), n, woke, worked))
+        if not held: lone.append(h)
+    print('   late without a counted miss: %d cycles, %d of them by no stall' % (len(late), sum(not near(m) for m in late)))
+    c = re.search(r'(\d+) clicks in, (\d+) out', text)
+    if ours or lone or (c and c.group(1) != c.group(2)): sys.exit('   %d of %d missed cycles are ours and have no stall; gaps by nothing at all: %s' % (ours, len(M), lone))
+    print('   %d missed cycles: all of FreeMix lie by a stall of this machine; %d of other programs do not' % (len(M), others))
 
 def again(path):
     # One process with a pipe of 1 MiB, so that a busy machine does not break the tone.
@@ -157,5 +223,7 @@ elif job == 'delay': delay(rest[0], int(rest[1]))
 elif job == 'changes': changes(rest[0], rest[1])
 elif job == 'again': again(rest[0])
 elif job == 'unbroken': unbroken(rest[0], int(rest[1]), int(rest[2]))
+elif job == 'misses': misses(rest[0])
+elif job == 'blame': blame(*rest)
 elif job == 'stalls': stalls(float(rest[0]))
 elif job == 'loop': loop(rest[0], rest[1], int(rest[2]))

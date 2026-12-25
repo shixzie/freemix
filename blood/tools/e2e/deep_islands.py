@@ -88,8 +88,8 @@ def run(codec, linear):
         kept = kind == "yuv420p10le" and count >= 860 and worst <= 3 if linear else 150 <= count <= 256
         good &= kept
         print("%s %s %s: %s, %d levels of 877, largest error %d%s" % (codec, "linear" if linear else "8-bit control", name, kind, count, worst, "" if kept else "  <-- WRONG"), flush=True)
-    # The history is full, so its size tells whether pictures kept 8 or 4 bytes a pixel.
-    picture = W * H * (8 if linear else 4)
+    # The history is full, so its size tells what pictures kept: 10-bit 4:2:0 takes 3 bytes a pixel, RGBA8 takes 4.
+    picture = W * H * (3 if linear else 4)
     held = lane.get("used_bytes", 0) / 25 / picture
     delayed = lane.get("delay") == DELAY and lane.get("behind") == DELAY and 0.95 < held < 1.3
     print("  exit %s, live delay of %s frames, on air %s behind, %.2f pictures of %d bytes for each frame of history%s" % (

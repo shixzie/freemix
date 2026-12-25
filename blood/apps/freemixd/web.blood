@@ -135,8 +135,12 @@ priv fn prepare_gateway(options: DaemonRuntimeOptions) -> Gateway
 
 priv fn serve_web(options: DaemonRuntimeOptions, gateway: Gateway, watcher: std.sys.SignalWatcher)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, freemix.web_access.WebAccess, freemix.discovery.Discovery,
-        std.sys.Net, std.sys.Poll, std.sys.Signals, SecureSockets, http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane }
+        std.sys.Net, std.sys.Poll, std.sys.Signals, SecureSockets, http.App, http.Ticker, std.tasks.Tasks, PageDoor,
+        freemix.gateway.TallyDesk, TelestratorDesk, freemix.session_io.ControlDoor, freemix.guest.MediaLinks,
+        freemix.api.TokenAuthenticator, freemix.web_access.ClientAddress }
     fails { WebError, std.sys.IoError, http.RouteConflict } {
+    let routes = http.RouterBuilder.new()
+    http.App.routes(mut routes)?
     let (server, handle) = if gateway.reach.tls() {
         let identity = read_identity(gateway.chain.view_of(), gateway.key_path, gateway.covered)?
         bind_secure(serve_options_for(options), move identity)?
@@ -168,5 +172,55 @@ priv fn serve_web(options: DaemonRuntimeOptions, gateway: Gateway, watcher: std.
         if gateway.advertised_host is .Some(host) { start_advert(options, host, !gateway.ca.is_empty()) }
         std.sys.Stdio.eprintln("freemixd: serving HTTPS ${line}")
     }
-    server.run_on_signals(watcher)?
+    // A worker takes a value that must be used up only from a channel.
+    let bound = std.sync.Channel.new<http.BoundServer>(1)
+    if bound.try_send(move server) is .Err(.Full(back) | .Closed(back)) { back.close() }
+    let served = serve_apart(options, gateway, routes, bound, watcher)
+    std.sync.Channel.close_drain(move bound, |move left: http.BoundServer| left.close())
+    if served is .Err(message) { fail WebError { message: message.clone() } }
+}
+
+/// Runs the server and the show side by side until the server has ended.
+priv fn serve_apart(options: DaemonRuntimeOptions, gateway: Gateway, routes: http.RouterBuilder,
+    bound: std.sync.Channel<http.BoundServer>, watcher: std.sys.SignalWatcher)
+    -> Result<(), str> needs { PageDoor, std.tasks.Tasks, http.App, http.Ticker, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
+        freemix.gateway.TallyDesk, TelestratorDesk, freemix.session_io.ControlDoor, freemix.guest.MediaLinks,
+        freemix.api.TokenAuthenticator, freemix.web_access.WebAccess, freemix.web_access.ClientAddress } {
+    scope {
+        let web = fork { serve_connections(options, gateway, routes, bound) }
+        serve_door(watcher)
+        match std.tasks.Task.join(move web) {
+            .Ok(served) => served,
+            .Err(_) => .Err("the HTTP server ended unexpectedly"),
+        }
+    }
+}
+
+/// The HTTP server, on its own worker. What looks at a request before the pages do, or keeps its
+/// connection, goes here: a new `http.Exchange` layer. It may need small desks only, see page_door.blood.
+priv fn serve_connections(options: DaemonRuntimeOptions, gateway: Gateway, routes: http.RouterBuilder,
+    bound: std.sync.Channel<http.BoundServer>) -> Result<(), str>
+    needs { PageDoor, std.sys.Clock, std.sys.Net, std.sys.Poll,
+        freemix.gateway.TallyDesk, TelestratorDesk, freemix.session_io.ControlDoor, freemix.guest.MediaLinks,
+        freemix.api.TokenAuthenticator, freemix.web_access.WebAccess, freemix.web_access.ClientAddress } {
+    let guests = guest_enabled(options.guests) && gateway.reach.tls()
+    let .Ok(server) = bound.try_recv() else {
+        PageDoor.leave()
+        return .Err("the HTTP server was not handed over")
+    }
+    let served: Result<(), str> = try {
+        provide { PagesBehindDoor(routes), DoorTicker } {
+            provide { http.Exchange.FromApp, freemix.gateway.TallyPush, TelestratorInk, freemix.telestrator_web.InkPush,
+                ControlUpgrade(gateway.hosts, options.port, gateway.reach.tls()),
+                GuestGate(guests, gateway.hosts, options.port),
+                http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } { server.run()? }
+        }
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => Result.Err("I/O error: ${kind.message()} (${path})"),
+        // Any `http.RouteConflict`.
+        _ => Result.Err("ControlApi route conflict"),
+    }
+    PageDoor.leave()
+    served
 }

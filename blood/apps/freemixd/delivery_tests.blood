@@ -20,7 +20,7 @@ test "LiveLAN and local HLS require grants and a separate bearer with no port co
 
 test "LiveLAN access stays unavailable without a listener and status omits secrets and destinations" {
     provide { NativeTestHost } {
-        provide { freemix.process.Processes.Posix, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
+        provide { freemix.process.Processes.Posix, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
             freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
             let live = new_media()
             let project = default_demo_project()?
@@ -61,8 +61,8 @@ test "LiveLAN reports source withdrawal to status readers before the next video 
     provide { NativeTestHost, std.sys.Stdio.Capture } {
         let config = freemix.live_web.LiveWebConfig { live_lan: .Some(std.sys.SocketAddr.localhost(0)) }
         provide { freemix.process.Processes.Posix, freemix.live_web.LiveWeb.Live(config) } { provide {
-            freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {})
-        } { provide { InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected } {
+            freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {})
+        } { provide { InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, MediaDriver.Connected } {
             let live = new_media()
             let p = default_demo_project()?
             let delivery = open_delivery(freemix.live_web.LiveWeb.open()?)?

@@ -64,7 +64,7 @@ test "browser control: a console sees the page it drives, and nobody else does" 
     }
 }
 
-test "browser host: profiles lie beside the show, forget starts the page anew, and a silent page says so" {
+test "browser host: profiles lie outside the show, forget starts the page anew, and a silent page says so" {
     provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, PagePipes } { provide { PageDisk } {
         page_files()?
         let p = page_project()?
@@ -72,13 +72,14 @@ test "browser host: profiles lie beside the show, forget starts the page anew, a
         let show = freemix.engine.from_project(p)?
         let launch = page_launch(p, ["--browser-options", "${id.value}=audio,keep", "--browser-memory", "700"])?
         assert browser_warning(launch).is_none()
-        let desk = prepare_browser(launch, show, p, .Some(page_config(p)))?
+        let desk = prepare_browser(launch, show, p, .Some(page_config(p)), page_places())?
         let frames: Vec<freemix.render.SourceFrame> = []
         let blocks: Vec<freemix.live_audio.SourceBlock> = []
         browser_tick(mut desk, show, [], 1_600, 0, mut frames, mut blocks)
         page_turns(mut desk, 0)
         let env = PageStage.child(1).spec.env ?? []
-        for row in ["${freemix.browser.BROWSER_ENV_SPACE}=/show.freemix/browser-profiles", "${freemix.browser.BROWSER_ENV_PROFILE}=keep",
+        assert env.any { row => row.starts_with("${freemix.browser.BROWSER_ENV_SPACE}=/state/pages/show") }
+        for row in ["${freemix.browser.BROWSER_ENV_SOUND}=unix:/run/user/7/pulse/native", "${freemix.browser.BROWSER_ENV_PROFILE}=keep",
             "${freemix.browser.BROWSER_ENV_MEMORY}=700", "${freemix.browser.BROWSER_ENV_INPUT}=${id.value}"] { assert env.contains(row) }
         // Everything but sound.
         PageStage.say(1, freemix.browser.browser_record(freemix.browser.BROWSER_IN_READY, 0, page_words([1, 31 - freemix.browser.BROWSER_CAN_AUDIO.to_u64()])))

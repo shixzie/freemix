@@ -37,8 +37,9 @@ pub struct ChromiumPlan {
     pub renew: bool = false
     pub sandbox: bool = true
     pub memory_mib: u64 = BROWSER_MEMORY_DEFAULT
-    /// The only names that may be looked up.
     pub hosts: Vec<str> = []
+    /// The sound server, for a page with sound.
+    pub sound: Option<str> = .None
 }
 
 /// Reads the plan from the host's environment. None when it is not one of ours.
@@ -50,6 +51,7 @@ pub fn chromium_plan(value: |str| -> Option<str>) -> Option<ChromiumPlan> {
     plan.renew = profile == "renew"
     plan.sandbox = value(BROWSER_ENV_SANDBOX) != .Some("off")
     plan.hosts = browser_lookup_hosts(value(BROWSER_ENV_HOSTS))
+    plan.sound = value(BROWSER_ENV_SOUND)
     if value(BROWSER_ENV_MEMORY) is .Some(text) { plan.memory_mib = parse_u64_opt(text) ?? 0 }
     let placed = plan.space.starts_with("/") && !plan.space.contains("/../") && plan.input > 0
     let sized = plan.memory_mib >= BROWSER_MEMORY_LEAST && plan.memory_mib <= BROWSER_MEMORY_MOST
@@ -63,6 +65,7 @@ pub fn ChromiumPlan.profile(p: ChromiumPlan) -> str { "${p.space}/input-${p.inpu
 /// Room above the limit, so that the watch, which can say what happened, comes first.
 priv const CHROMIUM_SPARE_MIB: u64 = 2_048
 
+/// Out-of-memory scores are Chromium's own: it sets those of its processes itself.
 /// Descriptors 3 and 4 are the DevTools pipe, and no page can name them. The
 /// words after the script are passed on as they are.
 priv const CHROMIUM_SHELL: str = "umask 077; mkdir -p \"$$HOME\" || exit 1; exec 3<&0 4>&1 </dev/null >/dev/null; c=$$1; m=$$2; shift 2; ulimit -d \"$$m\" 2>/dev/null; if [ -n \"$$c\" ] && command -v taskset >/dev/null 2>&1; then exec nice -n 5 taskset -c \"$$c\" \"$$@\"; fi; exec nice -n 5 \"$$@\""
@@ -133,18 +136,18 @@ priv fn chromium_spec(plan: ChromiumPlan, engine: str, proxy_port: u16, cores: s
     // Chromium puts a socket there, 46 bytes further down, and a socket's path
     // ends at 107. With a longer one it does not start.
     if home.len() <= 60 { env.push("TMPDIR=${home}") }
-    if sound is .Some(config) {
-        env.push("ALSA_CONFIG_PATH=${config}")
-        env.push("PULSE_SERVER=unix:/nonexistent")
-    }
+    if plan.sound is .Some(server) && sound is .Some(output) { for row in sound_environment(server, output) { env.push(row.clone()) } }
+    // A closed door, should Chromium ever look for a server by itself.
+    else { env.push("PULSE_SERVER=unix:/nonexistent") }
     freemix.process.ProcSpec {
         program: "/bin/sh", args, cwd: .Some("/"), env: .Some(env), stdin: true, stdout: true, stderr_limit: 16_384,
     }
 }
 
-/// `chromium_spec` on the cores this input may use, without sound.
-pub fn chromium_start(plan: ChromiumPlan, engine: str, proxy_port: u16, allowed: Vec<u64>) -> freemix.process.ProcSpec {
-    chromium_spec(plan, engine, proxy_port, chromium_core_list(allowed, plan.input), .None)
+/// `chromium_spec` on the cores this input may use. Without the name of an output
+/// for its sound the page is mute.
+pub fn chromium_start(plan: ChromiumPlan, engine: str, proxy_port: u16, allowed: Vec<u64>, sound: Option<str> = .None) -> freemix.process.ProcSpec {
+    chromium_spec(plan, engine, proxy_port, chromium_core_list(allowed, plan.input), sound)
 }
 
 /// What Chromium writes when it finds neither user namespaces nor its set-id

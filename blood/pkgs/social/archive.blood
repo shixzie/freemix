@@ -133,7 +133,7 @@ pub fn SocialArchive.from_document(text: str, base: ModerationDesk) -> SocialArc
         let end = at
         while end < text.len() && text.byte(end) != '\n' { end += 1 }
         if end >= text.len() { fail DeskDocumentError.State }
-        let line: str = text[at..end].clone()
+        let line: str = freemix.types.text_between(text, at, end)
         if first {
             if line != ARCHIVE_HEADER { fail DeskDocumentError.Header }
             first = false
@@ -141,7 +141,7 @@ pub fn SocialArchive.from_document(text: str, base: ModerationDesk) -> SocialArc
             if title.is_some() || !pictures.is_empty() { fail DeskDocumentError.State }
             title = .Some(archive_title(line)?)
         } else if line.starts_with("picture ") {
-            let tokens = doc_tokens(line[8..].clone())
+            let tokens = doc_tokens(freemix.types.text_from(line, 8))
             let account = message_identity(mut tokens)?
             let .Some(source) = take_picture(mut tokens)? else { fail DeskDocumentError.State }
             let key = take_message(mut tokens)?
@@ -150,7 +150,7 @@ pub fn SocialArchive.from_document(text: str, base: ModerationDesk) -> SocialArc
         } else { break }
         at = end + 1
     }
-    let desk = ModerationDesk.from_document(text[at..].clone(), base.social)?
+    let desk = ModerationDesk.from_document(freemix.types.text_from(text, at), base.social)?
     if desk.rotation.len() > base.config.rotation_capacity { fail DeskDocumentError.TooManyRotation }
     desk.config = base.config
     desk.operators = base.operators.clone()

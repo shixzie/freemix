@@ -1,0 +1,29 @@
+namespace freemix.live_sink
+
+// How a stream leaves over SRT: MPEG-TS at a constant rate, filled up with null packets, as contribution
+// receivers expect it, and a connection that notices a silent receiver.
+//
+// libsrt itself waits 5 s for a silent peer, and FFmpeg has no option for that. So the send buffer holds only
+// what is on its way in good times, nothing is dropped from it, and a write that finds no room for
+// 350 ms ends the stream. An interruption of 0.6 s is survived; with 200 ms it was not.
+
+/// Pictures, sound and what MPEG-TS adds: at most 6 % for headers, and its tables.
+pub fn srt_mux_kbps(spec: SinkSpec) -> u64 {
+    let sound = spec.audio_kbps + if spec.tracks is .Some(t) { t.kbps(spec.audio_kbps) } else { 0 }
+    (spec.video_kbps + sound) * 110 / 100 + 100
+}
+
+/// A larger key picture would not fit into a constant rate in time.
+priv fn srt_burst_kbits(spec: SinkSpec) -> u64 { std.num.max<u64>(spec.video_kbps / 2, 1) }
+
+/// libsrt counts a packet of 1316 bytes as 1456.
+priv fn srt_send_bytes(spec: SinkSpec, latency_ms: u64) -> u64 {
+    let ms = std.num.max<u64>(latency_ms, 200) + 250
+    std.num.max<u64>(srt_mux_kbps(spec) * ms / 8 * 1456 / 1316, 65_536)
+}
+
+priv const SRT_WRITE_WAIT_US: u64 = 350_000
+
+priv fn srt_send_query(spec: SinkSpec, latency_ms: u64) -> str {
+    "&snddropdelay=-1&sndbuf=${srt_send_bytes(spec, latency_ms)}&timeout=${SRT_WRITE_WAIT_US}"
+}

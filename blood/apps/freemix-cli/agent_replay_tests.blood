@@ -109,7 +109,7 @@ test "agent replay: methods ask for the least role and grant" {
         assert rt_refusal(s.path, "{}") != "unknown_method"
         for p in s.params { assert p.name != "show" && p.name != "revision" && p.name != "key" }
     }
-    assert seen.len() == 44
+    assert seen.len() == 48
 }
 
 test "agent replay: reads ask for one correlated status" {
@@ -352,7 +352,7 @@ test "agent replay: a refused capture says why" {
         let input = """
 {"jsonrpc":"2.0","id":"hello","method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"client","version":"1"},"capabilities":{}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"freemix_call","arguments":{"method":"replay.captureMarks","args":{"project":"1","log":"log-1","revision":"5","retryKey":"take.5"}}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"execute","arguments":{"code":"await tools.replay.captureMarks({project:'1',log:'log-1',revision:'5',retryKey:'take.5'})"}}}
 
 """
         let mcp = agt_run(["mcp", "--control", AGT_LOCAL, "--project", "1", "--grant", "replay"], input)?

@@ -1,0 +1,117 @@
+namespace freemix.confine
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Profile {
+    /// Runs programs of agents: pipes to its parent and nothing else. No file, no network, no other process.
+    Program
+    /// Loads native plug-ins of others: reads its folders and the graphics stack, writes its scratch folder. No network.
+    Effects
+    /// Becomes FFmpeg, or another tool that cannot confine itself: starts that one program and no other, reads and writes
+    /// only what is named, and reaches the network only when `network` says so. See `become_confined`.
+    Tool
+}
+
+/// What one helper may use. The parent makes it and hands it over as one argument, `word`; there are no secrets in it.
+@derive(Eq, Show, std.Json)
+pub struct Confinement {
+    pub profile: Profile
+    /// Files and folders it may read, whole paths. Each must exist. Not for `Program`.
+    pub shown: Vec<str> = []
+    /// Folders it may read, write and delete in. Each must exist. Not for `Program`.
+    pub written: Vec<str> = []
+    /// Device files it may read, write and control. Not for `Program`.
+    pub devices: Vec<str> = []
+    /// The graphics devices of the system, for hardware encoders and decoders. `Effects` always has them.
+    pub graphics: bool = false
+    /// `Tool` only: internet sockets. Never those of programs on this machine.
+    pub network: bool = false
+    /// Processor time of its whole life; zero for no limit.
+    pub cpu_seconds: u64 = 0
+    /// Memory it may write to. A graphics driver counts in here too, but not the memory of the graphics card.
+    pub memory_mib: u64 = 1_024
+    /// The largest file it may write; None for no limit, as a recording needs it.
+    pub file_mib: Option<u64> = .Some(0)
+    /// `Program` may start threads only with this. `Effects` always may, since drivers do.
+    pub threads: bool = false
+    /// Descriptors it keeps beside 0, 1 and 2.
+    pub keep: Vec<i32> = []
+}
+
+pub fn Confinement.word(c: Confinement) -> str { std.json.encode(c) }
+pub fn confinement_of(word: str) -> Option<Confinement> { (try std.json.decode<Confinement>(word)).ok() }
+
+/// What the kernel holds against the helper, whatever code runs in it.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Rule {
+    /// Only the named files can be opened.
+    Files
+    Network
+    /// Other processes cannot be started, read, traced, signalled or slowed down.
+    Processes
+    /// Memory, processor time, file size, open files, and no core dump.
+    Limits
+}
+
+pub fn Rule.message(rule: Rule) -> str {
+    match rule {
+        .Files => "it can open every file that you can"
+        .Network => "it can use the network"
+        .Processes => "it can start, read and stop your other programs"
+        .Limits => "its use of memory and processor time is not limited"
+    }
+}
+
+/// What a confined helper says before it does anything else.
+@derive(Eq, Show, std.Json)
+pub struct Report {
+    pub version: u64 = CONFINE_VERSION
+    pub profile: Profile
+    /// Empty when every rule of the profile holds.
+    pub missing: Vec<Rule> = []
+    /// The kernel's Landlock version, zero without it.
+    pub landlock: u64 = 0
+    /// Whether the kernel checks each system call of this process.
+    pub calls: bool = false
+}
+
+pub const CONFINE_VERSION: u64 = 1
+priv const CONFINE_WORD: str = "FREEMIX_CONFINED "
+
+/// One line, for the helper's first output.
+pub fn Report.line(r: Report) -> str { "${CONFINE_WORD}${std.json.encode(r)}" }
+
+/// Why a helper could not confine itself. It ends then, and reads nothing.
+@derive(Eq, Show)
+pub struct Failure { pub message: str }
+
+/// Why a parent gives a helper no work.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// Its first line was not the report.
+    Silent
+    /// It confined itself for something else.
+    OtherProfile
+    /// It says that the kernel checks it, and the kernel says no.
+    NotHeld
+    /// The kernel's own word could not be read.
+    Unknown
+}
+
+pub fn Refusal.message(refusal: Refusal) -> str {
+    match refusal {
+        .Silent => "the helper did not say that it is confined; it was given no work"
+        .OtherProfile => "the helper confined itself for other work; it was given none"
+        .NotHeld => "the helper says it is confined, but the system says it is not; it was given no work"
+        .Unknown => "the system does not tell whether the helper is confined; it was given no work"
+    }
+}
+
+/// Which rule a signal that ended the helper stands for, as far as it can be told.
+pub fn confine_ended_by(signal: u8) -> Option<str> {
+    match signal {
+        31 => .Some("it made a system call that its profile forbids")
+        24 => .Some("it used up its processor time")
+        25 => .Some("it wrote a larger file than it may")
+        _ => .None
+    }
+}

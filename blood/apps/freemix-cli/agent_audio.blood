@@ -44,7 +44,7 @@ priv fn agent_audio_mixer_specs(mut out: Vec<AgentSpec>) {
     let sides = "Hundredths of a percent: -${side} is left, 0 the centre, ${side} right."
     let restarts = "Restarts the strip's filters and plugins, so avoid it while the strip is audible."
 
-    out.push(agent_spec("mixer.get", "Read input strips with faders, mutes, solos, aux sends and processing switches, the strip groups, and the Master and aux bus faders. A muted strip says in still_heard where its sound still goes: solo, headphones, iso, track, intercom, producer or alias.",
+    out.push(agent_spec("mixer.get", "Read input strips with faders, mutes, solos, aux sends and processing switches, the strip groups, the Master and aux bus faders, and the true-peak ceilings of the outputs. A muted strip says in still_heard where its sound still goes: solo, headphones, iso, track, intercom, producer or alias.",
         .Audio, "inspect", false, agent_audio_page("strip")))
     out.push(agent_spec("mixer.buses", "Read the project's audio buses with their faders and mutes, and the Master and aux bus faders.",
         .Audio, "inspect", false, agent_audio_page("bus")))
@@ -64,6 +64,12 @@ priv fn agent_audio_mixer_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_audio_strip_spec("delay", "Set the delay of an input strip. The change is briefly audible.",
         [agent_param("delay_samples", .Int { low: 0, high: freemix.protocol.MAX_MIXER_DELAY_SAMPLES.to_i64() }, "Samples at 48 kHz: 48 are one millisecond.")]))
     out.push(agent_audio_strip_spec("master_send", "Send an input strip to Master, or stop sending it there.", [enabled.clone()]))
+    out.push(agent_audio_strip_spec("master_level", "Set how loud an input strip goes to Master, beside its fader and the aux sends.",
+        [agent_audio_gain_param("level_millidb", "Level in thousandths of a dB. 0 is unity.", freemix.protocol.MAX_MIXER_SEND_MILLIDB)]))
+    let most = freemix.protocol.MAX_MIXER_INPUT_GAIN_MILLIDB.to_i64()
+    out.push(agent_audio_strip_spec("input_gain", "Set the gain of an input before its processing and fader, for each side.", [
+        agent_param("left_millidb", .Int { low: -most, high: most }, "Gain of the left side in thousandths of a dB. 0 is unity."),
+        agent_param("right_millidb", .Int { low: -most, high: most }, "Gain of the right side in thousandths of a dB. 0 is unity.")]))
     out.push(agent_audio_strip_spec("aux_send", "Turn the send from an input strip to an aux bus on or off.", [aux.clone(), enabled.clone()]))
     out.push(agent_audio_strip_spec("aux_level", "Set the level of the send from an input strip to an aux bus.", [aux.clone(),
         agent_audio_gain_param("level_millidb", "Level in thousandths of a dB. 0 is unity.", freemix.protocol.MAX_MIXER_SEND_MILLIDB)]))
@@ -93,6 +99,16 @@ priv fn agent_audio_mixer_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("mixer.aux_mute", "Mute or unmute an aux bus.", .Audio, "audio", true, [aux.clone(), muted]))
     out.push(agent_spec("mixer.aux_name", "Rename an aux bus. A project edit.", .Graphics, "edit", true, [aux,
         agent_param("name", .Text { bytes: freemix.protocol.MAX_MIXER_AUX_NAME_BYTES }, "New name, without control characters.")]))
+
+    let output = agent_param("output", .Choice(["stream", "recording", "replay", "iso"]), "Kind of output. replay is exported and live-delay clips.")
+    let number = "a stream target's ID, recorder 1 or 2, or for iso the input ID."
+    let only = agent_param("number", .Id, "Only this one: ${number} Without it, every output of the kind that has no ceiling of its own.", true)
+    out.push(agent_spec("mixer.ceiling_set", "Set the true-peak ceiling of outputs, also on air: it glides there within 250 ms. See ceilings in mixer.get. It holds for the sound given to the codec; a lossy codec can decode to peaks above it. destinations[].decoded in the daemon's media status says so for finished recordings.",
+        .Audio, "audio", true, [output.clone(), only.clone(),
+            agent_param("ceiling_millidb", .Int { low: freemix.protocol.LOWEST_OUTPUT_CEILING_MILLIDB.to_i64(), high: 0 }, "Thousandths of a dBTP. -1000 is usual.")]))
+    out.push(agent_spec("mixer.ceiling_off", "Turn the true-peak ceiling of outputs off, also on air. Loud peaks can then clip.", .Audio, "audio", true, [output.clone(), only]))
+    out.push(agent_spec("mixer.ceiling_follow", "Remove one output's own ceiling, so that it follows its kind again.", .Audio, "audio", true,
+        [output, agent_param("number", .Id, "Which one: ${number}")]))
 
     agent_audio_group_specs(mut out)
 
@@ -132,6 +148,8 @@ priv fn agent_audio_mic_specs(mut out: Vec<AgentSpec>) {
         agent_param("threshold_millidb", level, "Level that opens a microphone, in thousandths of a dB. -50000 is usual."),
         agent_param("priority_duck_millidb", level, "How far lower priorities are turned down, in thousandths of a dB. -20000 is usual, -96000 closes them."),
         agent_param("hold_last", .Flag, "In silence, true keeps the last shares and false shares evenly."),
+        agent_param("attack_us", .Int { low: 0, high: freemix.protocol.MAX_MIC_DESK_RESPONSE_US.to_i64() },
+            "How quickly a microphone opens, in microseconds, 1000 or more. 5000 is usual and taken if this is absent; 0 opens at response_us.", true),
         agent_param("members", .Array { limit: freemix.protocol.MAX_MIC_DESK_MEMBERS },
             "Every member as {input, weight_milli, priority, enabled}, as mic.get returns them. An input can be in one group only."),
     ]))
@@ -334,6 +352,8 @@ priv fn agent_audio_strip_change(name: str, args: std.json.Value) -> freemix.pro
         "pan" => .Pan { pan_bp: agent_audio_int(args, "pan_bp", -side, side)?.to_i32() },
         "balance" => .Balance { balance_bp: agent_audio_int(args, "balance_bp", -side, side)?.to_i32() },
         "delay" => .Delay { delay_samples: agent_audio_int(args, "delay_samples", 0, freemix.protocol.MAX_MIXER_DELAY_SAMPLES.to_i64())?.to_u32() },
+        "master_level" => .MasterLevel { level_millidb: agent_audio_gain(args, "level_millidb", freemix.protocol.MAX_MIXER_SEND_MILLIDB)? },
+        "input_gain" => .InputGain { left_millidb: agent_audio_int(args, "left_millidb", -freemix.protocol.MAX_MIXER_INPUT_GAIN_MILLIDB.to_i64(), freemix.protocol.MAX_MIXER_INPUT_GAIN_MILLIDB.to_i64())?.to_i32(), right_millidb: agent_audio_int(args, "right_millidb", -freemix.protocol.MAX_MIXER_INPUT_GAIN_MILLIDB.to_i64(), freemix.protocol.MAX_MIXER_INPUT_GAIN_MILLIDB.to_i64())?.to_i32() },
         "master_send" => .MasterSend { enabled: agent_bool(args, "enabled")? },
         "aux_send" => .AuxSend { aux: agent_audio_aux(args)?, change: .Enabled { enabled: agent_bool(args, "enabled")? } },
         "aux_level" => .AuxSend {
@@ -349,6 +369,17 @@ priv fn agent_audio_mixer_command(name: str, args: std.json.Value) -> freemix.pr
     let top = freemix.protocol.MAX_MIXER_GAIN_MILLIDB
     match name {
         "clear_solo" => return .ClearSolo,
+        "ceiling_set" | "ceiling_off" | "ceiling_follow" => {
+            let kind: freemix.protocol.OutputCeilingKind = match agent_text(args, "output")? {
+                "stream" => .Stream, "recording" => .Recording, "iso" => .Iso, "replay" => .Replay, _ => fail agent_bad("output"),
+            }
+            let change: freemix.protocol.OutputCeilingChange = match name {
+                "ceiling_set" => .Limit { millidb: agent_audio_int(args, "ceiling_millidb", freemix.protocol.LOWEST_OUTPUT_CEILING_MILLIDB.to_i64(), 0)?.to_i32() },
+                "ceiling_off" => .Off,
+                _ => .Follow,
+            }
+            return .Ceiling { target: freemix.protocol.OutputCeilingTarget { kind, number: agent_optional_id(args, "number")? }, change }
+        }
         "group_create" | "group_name" | "group_add" | "group_remove" | "group_delete" | "group_gain" | "group_mute" | "group_solo" =>
             return agent_audio_group_command(name, args)?,
         "bus_gain" => return .Bus {
@@ -440,11 +471,18 @@ priv fn agent_audio_mic_operation(name: str, args: std.json.Value) -> freemix.pr
                 hold_us: agent_audio_int(args, "hold_us", 0, freemix.protocol.MAX_MIC_DESK_HOLD_US.to_i64())?.to_u64(),
                 threshold_millidb: agent_audio_int(args, "threshold_millidb", low, 0)?,
                 priority_duck_millidb: agent_audio_int(args, "priority_duck_millidb", low, 0)?,
-                hold_last: agent_bool(args, "hold_last")?, members: move members,
+                hold_last: agent_bool(args, "hold_last")?, attack_us: agent_audio_attack(args)?, members: move members,
             } }
         }
         _ => fail agent_unsupported(),
     }
+}
+
+priv fn agent_audio_attack(args: std.json.Value) -> Option<u64> fails { AgentError } {
+    if !agent_has(args, "attack_us") { return .Some(freemix.protocol.NEW_MIC_DESK_ATTACK_US) }
+    let us = agent_audio_int(args, "attack_us", 0, freemix.protocol.MAX_MIC_DESK_RESPONSE_US.to_i64())?.to_u64()
+    if us > 0 && us < freemix.protocol.MIN_MIC_DESK_RESPONSE_US { fail agent_bad("attack_us") }
+    if us == 0 { .None } else { .Some(us) }
 }
 
 priv fn agent_audio_plugin_operation(name: str, args: std.json.Value) -> freemix.protocol.PluginDeskOperation fails { AgentError } {

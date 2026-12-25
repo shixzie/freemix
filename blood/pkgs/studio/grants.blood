@@ -29,6 +29,7 @@ priv fn grant_kind(option: str) -> Option<GrantKind> {
         "--hls-listen" => .Some(.Loopback),
         "--orphan-stop-after" => .Some(.Number(1, 604_800)),
         "--record-segment-seconds" | "--record-segment-seconds-2" => .Some(.Number(1, 86_400)),
+        "--record-keyframe-seconds" => .Some(.Number(1, 2)),
         "--record-bitrate-kbps" | "--record-bitrate-kbps-2" => .Some(.Number(1_000, 100_000)),
         "--record-audio-bitrate-kbps" | "--record-audio-bitrate-kbps-2" => .Some(.Number(8, 1_024)),
         _ => .None,
@@ -108,7 +109,7 @@ pub fn StudioDaemonGrants.validate(grants: StudioDaemonGrants) fails { StudioGra
         }
     }
     let records = grants.has("--record-program") || grants.has("--record-program-2")
-    for option in ["--record-wav", "--record-on-start", "--record-fallback-dir"] {
+    for option in ["--record-wav", "--record-on-start", "--record-fallback-dir", "--record-keyframe-seconds"] {
         if grants.has(option) && !records { fail StudioGrantError { message: "${option} requires --record-program" } }
     }
 }

@@ -1,0 +1,60 @@
+namespace freemixd_main
+
+/// A machine on which every kind of picture has a price, in microseconds.
+priv struct ShedCosts { always: u64, wall: u64, preview: u64 }
+
+/// Runs `ticks` of a 30 fps show whose work costs that much. Returns ticks later than the clock forgives.
+priv fn shed_play(mut shed: Shed, mut frame: u64, mut behind: u64, costs: ShedCosts, ticks: u64, mut steps: Vec<u64>) -> u64 {
+    let budget: u64 = 33_333_333
+    let lost: u64 = 0
+    for _ in 0..ticks {
+        frame += 1
+        let work = costs.always
+        for (kind, cost, place) in [(ShedKind.Wall, costs.wall, 0u64), (.Preview, costs.preview, 1)] {
+            if cost > 0 && shed_due(mut shed, kind, frame, place) {
+                shed.drew = true
+                work += cost
+            }
+        }
+        behind = (behind + work * 1000).saturating_sub(budget)
+        if behind > budget * MAX_CATCH_UP_FRAMES { lost += 1; behind = 0 }
+        let step = shed.step
+        shed_tick(mut shed, work * 1000, behind, budget)
+        if shed.step != step { steps.push(shed.step) }
+    }
+    lost
+}
+
+test "deep: shedding neither swings nor starts where it cannot help" {
+    let (shed, frame, behind) = (Shed {}, 0u64, 0u64)
+    let steps: Vec<u64> = []
+    // Time enough: nothing gives way.
+    assert shed_play(mut shed, mut frame, mut behind, ShedCosts { always: 20_000, wall: 6000, preview: 4000 }, 3000, mut steps) == 0
+    assert steps.is_empty() && shed_report(shed) is .None
+    // One late tick in a while is not a lack of time.
+    for _ in 0..20 {
+        assert shed_play(mut shed, mut frame, mut behind, ShedCosts { always: 90_000, wall: 0, preview: 0 }, 1, mut steps) == 0
+        assert shed_play(mut shed, mut frame, mut behind, ShedCosts { always: 20_000, wall: 6000, preview: 4000 }, 90, mut steps) == 0
+    }
+    assert steps.is_empty()
+    // Half the walls fit and all of them do not: it stays at half, and does not try again and again.
+    assert shed_play(mut shed, mut frame, mut behind, ShedCosts { always: 20_000, wall: 15_000, preview: 0 }, 9000, mut steps) == 0
+    assert steps == [1u64].to_vec()
+    // A show without anything to shed is late as before, and says nothing.
+    let (plain, at, late) = (Shed {}, 0u64, 0u64)
+    let none: Vec<u64> = []
+    assert shed_play(mut plain, mut at, mut late, ShedCosts { always: 40_000, wall: 0, preview: 0 }, 500, mut none) > 0
+    assert none.is_empty() && plain.step == 0
+    // Without a MultiView it starts with Preview.
+    let small = Shed {}
+    let some: Vec<u64> = []
+    assert shed_play(mut small, mut at, mut late, ShedCosts { always: 28_000, wall: 0, preview: 8000 }, 500, mut some) == 0
+    assert some == [4u64].to_vec() && shed_line(small).contains("Preview is drawn on 1 frame in 2")
+    // A kept picture of another size is not repeated.
+    let route: PictureRoute = .Bus(.Preview)
+    shed_keep(mut small, .Preview, route, .None, iso_picture(16, 3))
+    let dims = iso_picture(16, 3).format.dims
+    assert shed_repeat(mut small, .Preview, route, .None, 1, 0, dims) is .Some(_) && shed_repeat(mut small, .Preview, route, .None, 2, 0, dims) is .None
+    assert shed_repeat(mut small, .Preview, route, .None, 1, 0, freemix.types.VideoDimensions { width: 32, height: 16 }) is .None
+    assert shed_repeat(mut small, .Always, .Bus(.Program), .None, 1, 0, dims) is .None
+}

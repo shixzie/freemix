@@ -991,7 +991,7 @@ priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.C
 /// Shows the window until it closes. With `picture`, it stays offscreen, checks
 /// its own controls, writes the live view as a PNG and returns. Main thread only.
 pub fn run_wall_window(target: freemix.studio_admin.AdminTarget, picture: Option<str>)
-    needs { OutputKit, StudioWords, KeyKit, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
+    needs { freemix.vetting.FileTrial, OutputKit, StudioWords, KeyKit, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
         let nonce = std.Uuid.v4() catch { _ => fail OutputsError.WindowUnavailable }

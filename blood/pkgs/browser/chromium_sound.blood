@@ -1,0 +1,142 @@
+namespace freemix.browser
+
+// A page's sound on Linux. Each run of a page plays into an output of its own
+// on the user's sound server, which no loudspeaker hears, and the helper listens
+// to that output. Pictures and sound then share the helper's clock.
+//
+// The first output on a system without one becomes the output of every program,
+// and their sound would go on air. So each run brings a second, idle output of
+// a higher priority, which nobody listens to.
+
+/// The address of the user's sound server, given only for a page with sound.
+pub const BROWSER_ENV_SOUND: str = "FREEMIX_BROWSER_SOUND"
+
+priv const PAGE_OUTPUT: str = "freemix-page-"
+priv const IDLE_OUTPUT: str = "freemix-idle-"
+/// Real outputs have several hundred.
+priv const PAGE_PRIORITY: u64 = 1
+priv const IDLE_PRIORITY: u64 = 2
+/// Stops a stream when its device goes. Without these it moves to another one,
+/// which could be the loudspeakers or a microphone.
+priv const STAY_PUT: str = "node.dont-reconnect=true node.dont-fallback=true node.dont-move=true"
+
+/// Bytes of one stereo frame of 32-bit samples.
+priv const SOUND_FRAME: u64 = 8
+priv const SOUND_RATE: u64 = 48_000
+/// How long after Chromium meant it to be heard a sample is read here. Measured
+/// with `tools/e2e/browser_sound.sh` on PipeWire: a flash and a tone of one
+/// video meet on Program.
+priv const SOUND_AGE_NS: u64 = 130_000_000
+/// A clock this far off is set anew. Smaller errors are worn away.
+priv const SOUND_SLIP_NS: u64 = 60_000_000
+priv const SOUND_WEAR: u64 = 32
+/// A sound server that has sent nothing for this long is stuck.
+priv const SOUND_STALL_NS: u64 = 1_000_000_000
+/// More than this has waited too long to be of use.
+priv const SOUND_WAITING: u64 = 9_600
+
+/// The outputs of the run of `input` whose helper is process `helper`.
+pub fn page_outputs(helper: u64, input: u64) -> [str; 2] { ["${IDLE_OUTPUT}${helper}-${input}", "${PAGE_OUTPUT}${helper}-${input}"] }
+
+/// `pactl` arguments that make one output. It prints the number of the module.
+pub fn output_arguments(name: str) -> Vec<str> {
+    let priority = if name.starts_with(IDLE_OUTPUT) { IDLE_PRIORITY } else { PAGE_PRIORITY }
+    ["load-module", "module-null-sink", "sink_name=${name}", "rate=${SOUND_RATE}", "channels=2", "channel_map=front-left,front-right",
+        "sink_properties=priority.session=${priority} node.description=${name}"].to_vec()
+}
+
+/// `parec` arguments that hear what `output` plays, as the wire wants it.
+pub fn listen_arguments(output: str) -> Vec<str> {
+    let out = ["--raw", "--format=float32le", "--rate=${SOUND_RATE}", "--channels=2", "--channel-map=front-left,front-right", "--latency-msec=20", "--client-name=FreeMix"].to_vec()
+    for word in split_char(STAY_PUT, 32) { out.push("--property=${word}") }
+    out.push("--device=${output}.monitor")
+    out
+}
+
+/// What makes Chromium play into `output` and nowhere else.
+priv fn sound_environment(server: str, output: str) -> Vec<str> {
+    ["PULSE_SERVER=${server}", "PULSE_SINK=${output}", "PULSE_PROP=${STAY_PUT}"].to_vec()
+}
+
+/// An output that a helper made, from the list of modules.
+@derive(Copy, Eq, Show)
+pub struct OutputModule { pub module: u64, pub helper: u64 }
+
+/// `NUMBER<tab>module-null-sink<tab>sink_name=NAME ...` for each module.
+pub fn output_modules(list: str) -> Vec<OutputModule> {
+    let out: Vec<OutputModule> = []
+    for line in split_char(list, 10) {
+        let words = split_char(line, 9)
+        if words.len() < 3 || words[1] != "module-null-sink" { continue }
+        let .Some(module) = parse_u64_opt(words[0]) else { continue }
+        let name = strip_prefix_opt(split_char(words[2], 32)[0], "sink_name=") ?? ""
+        let rest = strip_prefix_opt(name, PAGE_OUTPUT) ?? strip_prefix_opt(name, IDLE_OUTPUT) ?? ""
+        if parse_u64_opt(split_char(rest, 45)[0]) is .Some(helper) && helper > 0 { out.push(OutputModule { module, helper }) }
+    }
+    out
+}
+
+/// Turns what `parec` writes into blocks with a time. Its pipe has no clock, so
+/// samples are counted and compared with when they came.
+priv struct SoundTap {
+    waiting: Vec<u8> = []
+    /// When the last sample passed on was played.
+    played_ns: Option<u64> = .None
+    /// When bytes last came, or listening began.
+    heard_ns: u64 = 0
+    /// It ended, or is silent where silence too would be sent.
+    lost: bool = false
+    /// It ended for good.
+    ended: bool = false
+}
+
+priv fn tap_lose(mut t: SoundTap) { t.ended = true }
+
+/// Everything whole that has come by `now_ns`, or nothing.
+priv fn tap_take(mut t: SoundTap, now_ns: u64) -> Option<WebkitEvent> {
+    let frames = t.waiting.len() / SOUND_FRAME
+    if frames == 0 {
+        if t.heard_ns == 0 { t.heard_ns = now_ns }
+        if t.lost || (!t.ended && now_ns.saturating_sub(t.heard_ns) < SOUND_STALL_NS) { return .None }
+        t.lost = true
+        t.played_ns = .None
+        return .Some(.SoundLost)
+    }
+    t.heard_ns = now_ns
+    t.lost = false
+    if frames > SOUND_WAITING {
+        t.waiting.consume((frames - SOUND_WAITING) * SOUND_FRAME)
+        frames = SOUND_WAITING
+        t.played_ns = .None
+    }
+    let heard = now_ns.saturating_sub(SOUND_AGE_NS)
+    let end = heard
+    if t.played_ns is .Some(last) {
+        let counted = last + frames * 1_000_000_000 / SOUND_RATE
+        let off = if counted > heard { counted - heard } else { heard - counted }
+        if off <= SOUND_SLIP_NS { end = if counted > heard { counted - off / SOUND_WEAR } else { counted + off / SOUND_WEAR } }
+    }
+    t.played_ns = .Some(end)
+    let samples = t.waiting[0..frames * SOUND_FRAME].to_vec()
+    t.waiting.consume(frames * SOUND_FRAME)
+    // Pages can play what is not a number. The host would end the helper for it.
+    for i in 0..samples.len() / 4 { if !std.f32.is_finite(std.f32.from_bits(std.bytes.load_u32_le(samples, i * 4))) { for k in 0..4 { samples[i * 4 + k] = 0 } } }
+    .Some(.Sound { samples: move samples, end_ns: end })
+}
+
+/// Records for the host, each no longer than it takes.
+priv fn sound_records(mut out: Vec<u8>, generation: u64, samples: [u8], end_ns: u64, mut sequence: u64) {
+    let from: u64 = 0
+    while from < samples.len() {
+        let to = std.num.min<u64>(from + MAX_BLOCK_FRAMES * SOUND_FRAME, samples.len())
+        let body: Vec<u8> = []
+        sequence += 1
+        body.push_u64_le(sequence)
+        body.push_u64_le(end_ns.saturating_sub((samples.len() - from) / SOUND_FRAME * 1_000_000_000 / SOUND_RATE))
+        body.push_u32_le(SOUND_RATE.to_u32())
+        body.push_u32_le(2)
+        body.push_bytes(samples[from..to])
+        out.push_bytes(browser_record(BROWSER_IN_AUDIO, generation, body))
+        from = to
+    }
+}

@@ -35,6 +35,17 @@ pub fn DeepReader.new(color: freemix.types.ColorMetadata, yuv: bool) -> DeepRead
     }
 }
 
+/// For `P010` and `P210`: ten bits in the upper end of each sample, so that full
+/// range ends at 1023 << 6 and not at 65535.
+pub fn DeepReader.planar(color: freemix.types.ColorMetadata) -> DeepReader {
+    let d = DeepReader.new(color, true)
+    if color.range == .Full {
+        d.unit = 1.0 / 65_472.0
+        d.chroma = 1.0 / 65_472.0
+    }
+    d
+}
+
 /// Two packed pixels, at byte offsets `a` and `b`, as light.
 @inline(always)
 priv fn DeepReader.pair(d: DeepReader, light: bool, m: LaneMatrix, line: [u8], a: u64, b: u64) -> simd<f32, 8> {
@@ -188,4 +199,96 @@ priv fn DeepReader.fill_row(d: DeepReader, light: bool, line: [u8], start: u64, 
 @inline(always)
 priv fn deep_pick(start: u64, span: u64, width: u64, x: u64) -> u64 {
     (start + (if span == width { x } else { std.num.min<u64>(x * span / width, span - 1) })) * 8
+}
+
+// ---------------------------------------------------------------------------
+// 4:2:0 and 4:2:2. Chroma is as wide as half a line and sits on the even pixels.
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn sample_at(line: [u8], i: u64) -> i32 { (line[i * 2].to_u32() | (line[i * 2 + 1].to_u32() << 8)).to_i32() }
+
+/// Eight times the chroma sample `k` (0 Cb, 1 Cr) of pixel `x`: three quarters
+/// from the near line and one from the far one, and half of each neighbour on an odd pixel.
+@inline(always) @overflow(wrap)
+priv fn chroma_at(near: [u8], far: [u8], x: u64, k: u64) -> i32 {
+    let c = x / 2
+    let next = if x % 2 == 1 && (c + 1) * 4 < near.len() { c + 1 } else { c }
+    3 * (sample_at(near, c * 2 + k) + sample_at(near, next * 2 + k)) + sample_at(far, c * 2 + k) + sample_at(far, next * 2 + k)
+}
+
+/// Samples 0 to 4 of plane `k`, as eight pixels see them on the left and on the right.
+@inline(always)
+priv fn chroma_left(v: simd<u16, 16>, k: u64) -> simd<i32, 8> {
+    std.simd.i32x8.from_array([v.lane(k).to_i32(), v.lane(k).to_i32(), v.lane(k + 2).to_i32(), v.lane(k + 2).to_i32(),
+        v.lane(k + 4).to_i32(), v.lane(k + 4).to_i32(), v.lane(k + 6).to_i32(), v.lane(k + 6).to_i32()])
+}
+
+@inline(always)
+priv fn chroma_right(v: simd<u16, 16>, k: u64) -> simd<i32, 8> {
+    std.simd.i32x8.from_array([v.lane(k).to_i32(), v.lane(k + 2).to_i32(), v.lane(k + 2).to_i32(), v.lane(k + 4).to_i32(),
+        v.lane(k + 4).to_i32(), v.lane(k + 6).to_i32(), v.lane(k + 6).to_i32(), v.lane(k + 8).to_i32()])
+}
+
+/// Eight pixels from their luma and eight times their chroma.
+@inline(always)
+priv fn DeepReader.planar8(d: DeepReader, light: bool, m: LaneRows, y: simd<i32, 8>, cb8: simd<i32, 8>, cr8: simd<i32, 8>) -> LanePixels {
+    let l = (lane_whole(y) - lanes(d.black)) * lanes(d.unit)
+    let cb = (lane_whole(cb8) * lanes(0.125) - lanes(32_768.0)) * lanes(d.chroma)
+    let cr = (lane_whole(cr8) * lanes(0.125) - lanes(32_768.0)) * lanes(d.chroma)
+    d.finish8(light, m, LanePixels { r: l + cr * lanes(d.red_cr), g: l + cb * lanes(d.green_cb) + cr * lanes(d.green_cr),
+        b: l + cb * lanes(d.blue_cb), a: lanes(1.0) })
+}
+
+/// `read_row`, or `signal_row` when `light` is false, for a line of luma and the
+/// two lines of Cb Cr around it, `near` counting three times as much as `far`. In
+/// 4:2:2 both are the line's own.
+@budget(max_heap_allocs: 0) @overflow(wrap)
+pub fn DeepReader.planar_row(d: DeepReader, light: bool, luma: [u8], near: [u8], far: [u8], start: u64, span: u64, mut row: [f32]) {
+    let width = row.len() / 4
+    let m = lane_rows(d.signal.to_working)
+    let x: u64 = 0
+    if span == width && start % 2 == 0 {
+        // Eight pixels need five pairs of chroma; a vector has eight.
+        while x + 16 <= width && (start + x) * 2 + 32 <= near.len() {
+            let at = (start + x) * 2
+            let l = std.simd.u16x16.load(luma, at)
+            let (n, f) = (std.simd.u16x16.load(near, at), std.simd.u16x16.load(far, at))
+            let y = std.simd.i32x8.from_array([l.lane(0).to_i32(), l.lane(1).to_i32(), l.lane(2).to_i32(), l.lane(3).to_i32(),
+                l.lane(4).to_i32(), l.lane(5).to_i32(), l.lane(6).to_i32(), l.lane(7).to_i32()])
+            let three = std.simd.i32x8.splat(3)
+            let cb = (chroma_left(n, 0) + chroma_right(n, 0)) * three + chroma_left(f, 0) + chroma_right(f, 0)
+            let cr = (chroma_left(n, 1) + chroma_right(n, 1)) * three + chroma_left(f, 1) + chroma_right(f, 1)
+            lane_put(d.planar8(light, m, y, cb, cr), mut row, x * 4)
+            x += 8
+        }
+    }
+    let (step, more) = if width == 0 { (0u64, 0u64) } else { (span / width, span % width) }
+    let (pick, left) = (x * step, 0u64)
+    while x < width {
+        let (y, cb, cr) = ([0i32; 8], [0i32; 8], [0i32; 8])
+        let count = std.num.min(width - x, 8)
+        for k in 0..count {
+            let at = start + pick
+            y[k] = sample_at(luma, at)
+            cb[k] = chroma_at(near, far, at, 0)
+            cr[k] = chroma_at(near, far, at, 1)
+            pick += step
+            left += more
+            if left >= width {
+                left -= width
+                pick += 1
+            }
+        }
+        let p = d.planar8(light, m, std.simd.i32x8.from_array(y), std.simd.i32x8.from_array(cb), std.simd.i32x8.from_array(cr))
+        if count == 8 { lane_put(p, mut row, x * 4) } else {
+            for k in 0..count {
+                row[(x + k) * 4] = p.r.lane(k)
+                row[(x + k) * 4 + 1] = p.g.lane(k)
+                row[(x + k) * 4 + 2] = p.b.lane(k)
+                row[(x + k) * 4 + 3] = p.a.lane(k)
+            }
+        }
+        x += count
+    }
 }

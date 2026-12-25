@@ -1,0 +1,319 @@
+namespace freemix.api
+
+// Functions of `vmix_execute` that go to desks which Studio and the agent
+// use too: headphones, guests, title designs, admitted sources.
+
+// ---- Headphones ------------------------------------------------------------------------
+
+fn VmixJob.monitor(mut job: VmixJob, edit: freemix.protocol.MonitorEdit) needs { freemix.ingress.Authority } fails { ApiError } {
+    if !freemix.protocol.audio_routes_allowed(job.caller.role, job.caller.web) { fail vmix_denied("not authorized to change the headphones") }
+    job.send(.AudioRoute { operation: .Monitor { edit } })?
+}
+
+priv fn vmix_monitor_desk(job: VmixJob) -> freemix.protocol.MonitorDesk needs { freemix.server.ProductionHost } fails { ApiError } {
+    if !freemix.protocol.audio_routes_allowed(job.caller.role, job.caller.web) { fail vmix_denied("not authorized to change the headphones") }
+    let .Some(.Ok(page)) = freemix.server.ProductionHost.audio_routes(job.caller, freemix.protocol.AudioRoutesRequest { request_id: VMIX_READ.clone() })
+        else { fail vmix_unavailable("the headphones cannot be read") }
+    match page.monitor { .Some(desk) => desk.clone(), .None => fail vmix_unavailable("the headphones cannot be read") }
+}
+
+/// PFL on hears cues before the fader.
+priv fn vmix_pfl(mut job: VmixJob, want: VmixWant) needs { freemix.ingress.Authority, freemix.server.ProductionHost } fails { ApiError } {
+    let on = !vmix_monitor_desk(job)?.after_fader
+    let next = want.after(on)
+    if next != on { job.monitor(.AfterFader { on: !next })? }
+}
+
+/// A solo bus is the only thing in the headphones. The show does not change.
+priv fn vmix_bus_solo(mut job: VmixJob, want: VmixWant) needs { freemix.ingress.Authority, freemix.server.ProductionHost } fails { ApiError } {
+    let bus = vmix_bus_of(job.value()?)?
+    let source: freemix.protocol.MonitorSource = if bus == 0 { .Master } else { .Aux { number: bus } }
+    let on = vmix_monitor_desk(job)?.source == .Some(source)
+    let next = want.after(on)
+    if next != on { job.monitor(.Source { source: if next { source } else { .Program } })? }
+}
+
+// ---- Guests ----------------------------------------------------------------------------
+
+/// What the guest on an input sees or hears of the show.
+priv fn vmix_guest_return(mut job: VmixJob, sound: bool) needs { freemix.server.ProductionHost } fails { ApiError } {
+    if job.caller.web || !(job.caller.role is .Admin | .Operator) { fail vmix_denied("not authorized to direct guests") }
+    let input = job.input()?
+    let named = vmix_ascii_lower(vmix_trim(job.value()?))
+    let guest: Option<u64> = .None
+    for row in freemix.server.ProductionHost.show_facts().guests { if row.1 == input { guest = .Some(row.0) } }
+    let .Some(id) = guest else { fail vmix_unavailable("the input has no guest") }
+    let .Some(page) = freemix.server.ProductionHost.guest_lobby(job.caller,
+        freemix.protocol.GuestLobbyRequest { request_id: VMIX_READ.clone(), action: .Status { after: 0 } }) else { fail vmix_unavailable("guests are switched off") }
+    let .Status { status } = page.reply else { fail vmix_unavailable("the guests cannot be read") }
+    let .Some(lobby) = status.lobby else { fail vmix_unavailable("the guest lobby is closed") }
+    for person in status.people {
+        if person.guest != id { continue }
+        let (video, audio) = (person.video, person.audio)
+        if sound { audio = vmix_return_sound(named)? } else { video = vmix_return_picture(job, named)? }
+        if (video, audio) == (person.video, person.audio) { return }
+        let request = freemix.protocol.GuestLobbyRequest { request_id: job.next_id(),
+            action: .Run { lobby, command: .Return { guest: id, video, audio } } }
+        let .Some(answer) = freemix.server.ProductionHost.guest_lobby(job.caller, request) else { fail vmix_unavailable("guests are switched off") }
+        match answer.reply {
+            .Refused { refusal } => fail vmix_unavailable("the guest lobby refused it: ${refusal}"),
+            _ => return,
+        }
+    }
+    fail vmix_unavailable("the guest has left")
+}
+
+priv fn vmix_return_sound(named: str) -> freemix.protocol.GuestReturnSound fails { ApiError } {
+    match named {
+        "master" => .Master, "headphones" => .Headphones,
+        _ => {
+            if named.starts_with("bus") {
+                let bus = vmix_bus_of(named[3..].clone())?
+                if bus > 0 { return .Aux { number: bus } }
+            }
+            fail vmix_bad("a guest hears Master, Headphones or BusA to BusG")
+        }
+    }
+}
+
+/// A guest gets pictures and not outputs, so an output stands for what it shows.
+priv fn vmix_return_picture(job: VmixJob, named: str) -> freemix.protocol.GuestReturnPicture fails { ApiError } {
+    if !named.starts_with("output") { fail vmix_bad("a guest sees Output1 to Output4") }
+    let slot = vmix_whole(named[6..].clone(), 1, 4)?
+    for row in job.snapshot.logical_outputs {
+        if row.slot.number.to_u64() != slot { continue }
+        return match row.source {
+            .Program => .Program, .Preview => .Preview, .Input(input) => .Input { input },
+            _ => fail vmix_unavailable("output ${slot} shows neither Program nor Preview nor an input"),
+        }
+    }
+    if slot == 1 { .Program } else { fail vmix_unavailable("output ${slot} is not set up") }
+}
+
+// ---- Holding a picture --------------------------------------------------------------------
+
+priv fn vmix_hold(mut job: VmixJob, want: VmixWant) needs { freemix.ingress.Authority } fails { ApiError } {
+    if !job.caller.role.allows_transition() { fail vmix_denied("not authorized to hold a picture") }
+    let input = job.input()?
+    let on = job.snapshot.frozen_inputs.contains(input)
+    let next = want.after(on)
+    if next != on { job.send(.Inputs { operation: .Freeze { input, frozen: next } })? }
+}
+
+/// GO runs the input's own shortcut, which may start a cue list, or else the
+/// one that is for every input.
+priv fn vmix_go(mut job: VmixJob) needs { freemix.ingress.Authority } fails { ApiError } {
+    let input = job.input()?
+    let title = ""
+    for row in job.state.inputs { if row.id == input { title = row.title.clone() } }
+    let common: Option<u64> = .None
+    for row in job.snapshot.shortcuts {
+        if !row.enabled { continue }
+        let selected: Option<freemix.protocol.WireInputId> = if row.needs_selection { .Some(input) } else { .None }
+        if row.name == "GO ${title}" { return job.send(.Shortcut { operation: .Invoke { shortcut: row.id, selected } })? }
+        if row.name == "GO" && row.needs_selection { common = .Some(row.id) }
+    }
+    let .Some(shortcut) = common else { fail vmix_unavailable("no shortcut is named \"GO ${title}\", and none named GO acts on the selected input") }
+    job.send(.Shortcut { operation: .Invoke { shortcut, selected: .Some(input) } })?
+}
+
+// ---- Title designs ------------------------------------------------------------------------
+
+priv fn vmix_design(job: VmixJob, input: freemix.protocol.WireInputId) -> freemix.protocol.TitleDesignSheet
+    needs { freemix.server.ProductionHost } fails { ApiError } {
+    let sheet: Option<freemix.protocol.TitleDesignSheet> = .None
+    let query = freemix.protocol.TitleDesignQuery { input, part: .Overview, offset: 0 }
+    for _ in 0..VMIX_PAGES {
+        let .Some(.Ok(page)) = freemix.server.ProductionHost.title_design(job.caller,
+            freemix.protocol.TitleDesignRequest { request_id: VMIX_READ.clone(), query }) else { fail vmix_unavailable("the title cannot be read") }
+        let now = match sheet { .Some(old) => old.clone(), .None => freemix.protocol.TitleDesignSheet.new(page.server, input) }
+        let taken = now.install(page) catch { _ => false }
+        if now.refused { fail vmix_unavailable("the input is no title with a design of its own") }
+        if !taken { break }
+        let .Some(next) = now.next() else { return now }
+        query = next
+        sheet = .Some(now)
+    }
+    fail vmix_unavailable("the title cannot be read")
+}
+
+priv fn vmix_element_field(row: freemix.protocol.WireDesignElement) -> Option<u64> {
+    match row.kind { .Text { field, .. } => field, .Image { field, .. } | .Ticker { field, .. } => .Some(field), _ => .None }
+}
+
+/// The element that a name or an index means. Indexes count as for SetText:
+/// first the elements that show a field, in the order of the fields.
+priv fn vmix_element(job: VmixJob, sheet: freemix.protocol.TitleDesignSheet) -> freemix.protocol.WireDesignElement fails { ApiError } {
+    let fits: Vec<freemix.protocol.WireDesignElement> = []
+    let plain: Vec<freemix.protocol.WireDesignElement> = []
+    for row in sheet.elements {
+        let right = match job.call.op {
+            .TickerSpeed => row.kind is .Ticker { .. },
+            .TitleVisible(true, _) => row.kind is .Image { .. } | .Drawing { .. },
+            _ => row.kind is .Text { .. } | .Ticker { .. } | .Clock { .. },
+        }
+        if right && vmix_element_field(row) is .None { plain.push(row.clone()) }
+        if !right || vmix_element_field(row) is .None { continue }
+        fits.push(row.clone())
+    }
+    let ordered: Vec<freemix.protocol.WireDesignElement> = []
+    for field in sheet.fields { for row in fits { if vmix_element_field(row) == .Some(field.id) { ordered.push(row.clone()) } } }
+    for row in plain { ordered.push(row.clone()) }
+    if job.text("SelectedName") is .Some(given) && !given.is_empty() {
+        for name in [given.clone(), vmix_field_name(given)] {
+            for row in ordered { if row.name == name { return row.clone() } }
+            for field in sheet.fields {
+                if field.name != name { continue }
+                for row in ordered { if vmix_element_field(row) == .Some(field.id) { return row.clone() } }
+            }
+        }
+        fail vmix_bad("the title has no such part")
+    }
+    let index = vmix_whole(job.text("SelectedIndex") ?? "0", 0, 1_000)?
+    if index >= ordered.len() { fail vmix_bad("the title has no such part") }
+    ordered[index].clone()
+}
+
+priv fn vmix_title_part(mut job: VmixJob) needs { freemix.ingress.Authority, freemix.ingress.Editors, freemix.server.ProductionHost } fails { ApiError } {
+    if job.caller.web || !job.caller.role.allows_edit() { fail vmix_denied("not authorized to design titles") }
+    let input = job.input()?
+    let row = vmix_element(job, vmix_design(job, input)?)?
+    let next = row.clone()
+    match job.call.op {
+        .TitleVisible(_, want) => next.visible = want.after(row.visible),
+        .TickerSpeed => if row.kind is .Ticker { field, right, gap, at_ms, .. } {
+            next.kind = .Ticker { field, right, speed: vmix_whole(job.value()?, 0, 1_000)?.to_u32(), gap, at_ms }
+        },
+        _ => {
+            let (red, green, blue, alpha) = vmix_color(job.value()?)?
+            if row.color_field is .Some(field) { return vmix_title_color(mut job, input, field, .Color { red, green, blue, alpha })? }
+            let color = freemix.protocol.WireDesignColor { red, green, blue, alpha }
+            next.style.color = color
+            if row.kind is .Text { field, runs } {
+                let painted: Vec<freemix.protocol.WireDesignRun> = []
+                for run in runs { painted.push(freemix.protocol.WireDesignRun { color, ..run.clone() }) }
+                next.kind = .Text { field, runs: painted }
+            }
+        }
+    }
+    if next == row { return }
+    job.send(.TitleDesign { operation: .Edit { input, edits: [.PutElement { element: next }] } })?
+}
+
+/// A color that the design takes from a field is a value and not a design.
+priv fn vmix_title_color(mut job: VmixJob, input: freemix.protocol.WireInputId, field: u64, move value: freemix.protocol.WireTitleValue)
+    needs { freemix.ingress.Authority, freemix.ingress.Editors } fails { ApiError } {
+    let .Some(title) = vmix_read_title(job.caller, input) else { fail vmix_unavailable("the title cannot be read") }
+    for row in title.fields {
+        if row.field.value != field { continue }
+        if row.value == value { return }
+        let on_air = job.state.overlays.contains(.Some(input))
+        return job.send(.Title { operation: .Fields { input, base_revision: title.field_revision, require: if on_air { .OnAir } else { .OffAir },
+            fields: [freemix.protocol.WireTitleField { field: row.field, value }] } })?
+    }
+    fail vmix_unavailable("the title has no field for the color of this part")
+}
+
+/// A FreeMix title has two animations. vMix names more of them.
+priv fn vmix_animate_title(mut job: VmixJob) needs { freemix.ingress.Authority } fails { ApiError } {
+    let input = job.input()?
+    let out = match vmix_ascii_lower(vmix_trim(job.value()?)) {
+        "transitionin" | "in" => false, "transitionout" | "out" => true,
+        _ => fail vmix_unavailable("a title has the animations TransitionIn and TransitionOut"),
+    }
+    job.send(.Title { operation: .Animate { input, out } })?
+}
+
+/// Lamps, displays and motors of the controllers get their state again.
+priv fn vmix_refresh_surfaces(mut job: VmixJob) needs { freemix.server.ProductionHost } fails { ApiError } {
+    let request = freemix.protocol.SurfaceDeskRequest { request_id: job.next_id(), action: .Refresh }
+    match freemix.server.ProductionHost.surface_desk(job.caller, request, job.now_ms) {
+        .Some(.Ok(_)) => return,
+        .Some(.Err(result)) => job.settle(result)?,
+        .None => fail vmix_unavailable("this server has no control surfaces"),
+    }
+}
+
+// ---- Files ---
+
+/// A plain file name with this ending. Where it goes was said at launch.
+priv fn vmix_file_name(given: str, usual: str, ending: str) -> str fails { ApiError } {
+    let name = vmix_trim(given).clone()
+    if name.is_empty() { return "${usual}${ending}" }
+    if name.len() > 100 || name.starts_with(".") { fail vmix_bad("Value is a plain file name of up to 100 bytes") }
+    // Bytes, because a letter of more than one is no reason to refuse.
+    for b in std.bytes.of_str(name) {
+        if b < 32 || b == 127 || b == '/' || b == '\\' || b == ':' || b == '{' || b == '}' { fail vmix_bad("Value is a file name without a folder or a date pattern") }
+    }
+    if vmix_ascii_lower(name).ends_with(ending) { return name }
+    for other in [".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".png", ".m3u8", ".txt"] {
+        if vmix_ascii_lower(name).ends_with(other) { fail vmix_bad("this file is written as ${ending}") }
+    }
+    "${name}${ending}"
+}
+
+fn VmixJob.keep(job: VmixJob, name: str, move body: freemix.server.KeptFileBody) needs { freemix.server.ProductionHost } fails { ApiError } {
+    match freemix.server.ProductionHost.keep_file(freemix.server.KeptFile { name: name.clone(), body: move body }) {
+        .Some(.Ok(_)) => {},
+        .Some(.Err(why)) => fail vmix_unavailable(why),
+        .None => fail vmix_unavailable("the server was given no folder for this (--vmix-files)"),
+    }
+}
+
+priv fn vmix_snapshot(mut job: VmixJob, of_input: bool) needs { freemix.server.ProductionHost } fails { ApiError } {
+    if job.caller.web || !job.caller.role.allows_transition() { fail vmix_denied("not authorized to save pictures of the show") }
+    let input: Option<freemix.protocol.WireInputId> = if of_input { .Some(job.input()?) } else { .None }
+    let name = vmix_file_name(job.text("Value") ?? "", "snapshot", ".png")?
+    job.keep(name, .Picture { input })?
+}
+
+/// The text names files of the studio, so only who may edit the list gets it.
+priv fn vmix_export_list(mut job: VmixJob) needs { freemix.server.ProductionHost } fails { ApiError } {
+    if job.caller.web || !job.caller.role.allows_edit() { fail vmix_denied("not authorized to export lists") }
+    let input = job.input()?
+    let name = vmix_file_name(job.text("Value") ?? "", "list", ".m3u")?
+    let request = freemix.protocol.ListEditRequest { request_id: VMIX_READ.clone(), part: .M3u { input: input.value } }
+    let .Some(.Ok(page)) = freemix.server.ProductionHost.list_edit(job.caller, request) else { fail vmix_unavailable("the list cannot be read") }
+    let .M3u { text, .. } = page.reply else { fail vmix_unavailable("the input is no list") }
+    job.keep(name, .Text { text: text.clone() })?
+}
+
+priv fn vmix_log_duration(mut job: VmixJob) needs { freemix.server.ProductionHost } fails { ApiError } {
+    if job.caller.web || !job.caller.role.allows_transition() { fail vmix_denied("not authorized to write the recording log") }
+    if !job.state.recording { fail vmix_unavailable("nothing is recorded now") }
+    let tag = job.text("Value") ?? ""
+    if tag.len() > 200 { fail vmix_bad("a tag has up to 200 bytes") }
+    for b in std.bytes.of_str(tag) { if b < 32 || b == 127 { fail vmix_bad("a tag is one line") } }
+    let seconds = job.state.recording_ms / 1_000
+    let clock: Vec<str> = []
+    for n in [seconds / 3_600, seconds / 60 % 60, seconds % 60] { clock.push(if n < 10 { "0${n}" } else { "${n}" }) }
+    job.keep("recording-log.txt", .Line { text: "${std.text.join(clock, ":")}\t${tag}" })?
+}
+
+// ---- Sources --------------------------------------------------------------------------------
+
+/// Only a source that this station's Admin has admitted. Indexes count from 0.
+priv fn vmix_omt_source(mut job: VmixJob, named: bool) needs { freemix.ingress.Authority, freemix.server.ProductionHost } fails { ApiError } {
+    if job.caller.web || !job.caller.role.allows_edit() { fail vmix_denied("not authorized to change the source of an input") }
+    let input = job.input()?
+    let value = vmix_trim(job.value()?)
+    let index: Option<u64> = if named { .None } else { .Some(vmix_whole(value, 0, 100)?) }
+    let seen: u64 = 0
+    let from: u32 = 0
+    for _ in 0..VMIX_PAGES {
+        let .Some(.Ok(page)) = freemix.server.ProductionHost.admissions(job.caller,
+            freemix.protocol.AdmissionRequest { request_id: VMIX_READ.clone(), action: .List { from } }, job.now_ms)
+            else { fail vmix_unavailable("this server admits no sources") }
+        for row in page.rows {
+            if row.kind != "omt" { continue }
+            let right = match index { .Some(at) => at == seen, .None => row.name == value || (row.source is .Some(.OmtSender { sender, .. }) && sender == value) }
+            seen += 1
+            if !right { continue }
+            if row.state != "ready" { fail vmix_unavailable("the OMT source ${row.name} is not ready") }
+            return job.send(.Inputs { operation: .Replace { input, source: .Admitted { admission: row.id } } })?
+        }
+        from += page.rows.len().to_u32()
+        if page.rows.is_empty() || from >= page.total { break }
+    }
+    fail vmix_unavailable("no such OMT source is admitted; an Admin has to admit it first")
+}

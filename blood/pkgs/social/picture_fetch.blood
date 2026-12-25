@@ -102,7 +102,7 @@ pub fn twitch_picture_url(user: str, secret: Option<str>, mut client_id: str, de
     needs { http.Client, std.sys.Clock } fails { PictureFault } {
     if !social_digits(user) || user.len() > 20 { fail PictureFault.NotAllowed }
     let .Some(given) = secret else { fail PictureFault.Denied }
-    let token: str = if given.starts_with("oauth:") { given[6..].clone() } else { given.clone() }
+    let token: str = if given.starts_with("oauth:") { freemix.types.text_from(given, 6) } else { given.clone() }
     if client_id.is_empty() {
         let found = picture_get(TWITCH_VALIDATE_URL, [("Authorization", "OAuth ${token}")], .None, 65_536, deadline)?
         if found.status != 200 { fail PictureFault.Denied }

@@ -110,11 +110,13 @@ priv fn build_list_board_pane(root: Ref, picks: Ref) -> ListBoardPane needs { Ou
     lb_cell(mut c, root, "list.out", 222.0, 453.0, 92.0)
     lb_caption(mut t, root, "frames", "fotogramas", 322.0, 455.0, 80.0)
     lb_push(mut b, root, picks, LB_SAVE_MARKS, 405.0, 450.0, 130.0)
+    lb_push(mut b, root, picks, LB_ITEM_PLAIN, 533.0, 450.0, 130.0)
 
     lb_check(mut b, root, picks, LB_AUTO_NEXT, 20.0, 483.0, 104.0)
     lb_check(mut b, root, picks, LB_AUTO_FIRST, 126.0, 483.0, 136.0)
     lb_check(mut b, root, picks, LB_LOOP, 264.0, 483.0, 70.0)
     lb_check(mut b, root, picks, LB_SHUFFLE, 336.0, 483.0, 94.0)
+    lb_push(mut b, root, picks, LB_ITEM_FADE, 433.0, 478.0, 102.0)
     lb_push(mut b, root, picks, LB_RESHUFFLE, 533.0, 478.0, 130.0)
     lb_caption(mut t, root, "Transition", "Transición", 20.0, 511.0, 70.0)
     let kinds = picker<u64>(root, "Transition", "", 90.0, 506.0, 160.0)

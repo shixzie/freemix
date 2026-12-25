@@ -184,7 +184,7 @@ priv fn prepare_grade_still(core: freemix.control.ControlCore, media: std.sync.M
     media.with { mut live => take_grade_still(core, mut live, move job, caller, request) }
 }
 
-/// `GradePreviewHost.begin_grade_preview` of the layer that owns both locks.
+/// `ShowHost.begin_grade_preview` of the layer that owns both locks.
 /// None: the worker has it, and `finish_grade_previews` answers exactly once.
 priv fn queue_grade_preview(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>,
     caller: freemix.ingress.CallerContext, request: freemix.protocol.GradePreviewRequest, now_ms: u64)
@@ -236,7 +236,7 @@ priv fn wire_grade_preview(made: freemix.live_video.GradePreview, ticket: GradeP
     }
 }
 
-/// `GradePreviewHost.finished_grade_previews` of the layer that owns both locks.
+/// `ShowHost.finished_grade_previews` of the layer that owns both locks.
 priv fn finish_grade_previews(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>)
     -> Vec<freemix.server.GradePreviewAnswer> needs { GradePreviewQueue } {
     let out: Vec<freemix.server.GradePreviewAnswer> = []

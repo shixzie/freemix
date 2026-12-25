@@ -34,8 +34,10 @@ priv fn read_edge(path: str) -> Option<i64> needs { std.sys.Fs } fails { LiveRep
     .Some(record.reserved_ns)
 }
 
+priv fn edge_text(at_ns: i64) -> str { std.json.encode<EdgeRecord>(EdgeRecord { version: EDGE_VERSION, reserved_ns: at_ns }) }
+
 priv fn write_edge(path: str, at_ns: i64) needs { std.sys.Fs } fails { LiveReplayError } {
-    let text = std.json.encode<EdgeRecord>(EdgeRecord { version: EDGE_VERSION, reserved_ns: at_ns })
+    let text = edge_text(at_ns)
     if (try std.sys.Fs.write_durable(path, std.bytes.of_str(text), std.os.SyncMode.Stable)) is .Err(e) { fail edge_failed(e) }
 }
 

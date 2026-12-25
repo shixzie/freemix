@@ -73,7 +73,7 @@ fn valid_local_directory(path: str) -> bool {
     if path.ends_with("/") || path.contains("//") || path.contains("%") || !text_is_ascii_printable_no_space(path) {
         return false
     }
-    let rest = path[1..].clone()
+    let rest = freemix.types.text_from(path, 1)
     let segments = rest.split("/")
     for segment in segments {
         if segment == "." || segment == ".." { return false }

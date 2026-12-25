@@ -404,7 +404,11 @@ test "guest triggers: the page writes calls, speakers and places, and reads them
             assert tb_event_text(event).en != tb_event_text(event).es
         }
     }
-    for form in [TbForm { event: 15, shortcut: 3 }, TbForm { event: 16, shortcut: 3 }, TbForm { event: 1, shortcut: 3, place: 1 }] {
+    for key in ["1", "*", "#", "A"] {
+        let rule = freemix.protocol.TriggerEditRule { event: .KeyPressed { key: key.clone() }, ..tbt_rule(7) }
+        assert tb_rule(tb_form(rule), 7) == .Ok(rule.clone()) && tb_event_text(rule.event).es.contains(key)
+    }
+    for form in [TbForm { event: 17, shortcut: 3 }, TbForm { event: 17, shortcut: 3, amount: "12" }, TbForm { event: 15, shortcut: 3 }, TbForm { event: 16, shortcut: 3 }, TbForm { event: 1, shortcut: 3, place: 1 }] {
         let .Err(why) = tb_rule(form, 1) else { assert false; return }
         assert !why.en.is_empty() && why.en != why.es
     }

@@ -204,7 +204,8 @@ priv fn guide_slot_phrases() -> Vec<(str, str)> {
         ("Effect {n} first value", "Efecto {n}, primer valor"), ("Effect {n} second value", "Efecto {n}, segundo valor"), ("Effect {n}", "Efecto {n}"),
         ("New layer name", "Nombre de la capa nueva"), ("New layer source", "Fuente de la capa nueva"), ("Snapping", "Ajuste al arrastrar"), ("Canvas edges", "Bordes del lienzo"),
         ("Center", "Centro"), ("Safe areas", "Áreas seguras"), ("Other layers", "Otras capas"), ("Grid", "Cuadrícula"), ("Reach", "Alcance"), ("Guides", "Guías"),
-        ("Gain dB", "Ganancia dB"), ("Aux name", "Nombre del auxiliar"), ("Group name", "Nombre del grupo"), ("Group 0-4", "Grupo 0-4"), ("Pan %", "Panorama %"), ("Balance %", "Balance %"), ("Delay samples", "Retardo en muestras"),
+        ("Gain dB", "Ganancia dB"), ("Aux name", "Nombre del auxiliar"), ("Group name", "Nombre del grupo"), ("Group 0-4", "Grupo 0-4"),
+        ("Streams dBTP", "Transmisiones dBTP"), ("Recordings dBTP", "Grabaciones dBTP"), ("ISO dBTP", "ISO dBTP"), ("Replay clips dBTP", "Repeticiones dBTP"), ("Pan %", "Panorama %"), ("Balance %", "Balance %"), ("Delay samples", "Retardo en muestras"),
         ("Follow video", "Seguir vídeo"), ("To Master", "Al Máster"), ("Send {n}", "Envío {n}"), ("Pre {n}", "Pre {n}"), ("Level {n} dB", "Nivel {n} dB"),
         ("Bypass", "Omitir proceso"), ("Invert polarity", "Invertir polaridad"), ("Delay ms", "Retardo ms"), ("High pass", "Paso alto"), ("High pass Hz", "Paso alto Hz"),
         ("Equalizer", "Ecualizador"), ("Gate", "Puerta"), ("Gate dB", "Puerta dB"), ("Compressor", "Compresor"), ("Limiter", "Limitador"), ("Ceiling dB", "Techo dB")].to_vec()

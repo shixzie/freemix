@@ -16,6 +16,9 @@ priv struct ChromeState {
     complaint: bool = false
     ends: u64 = 0
     sizes: Vec<(u64, u64)> = []
+    /// What the page plays next, and whether its output is gone.
+    played: Vec<u8> = []
+    unheard: bool = false
 }
 
 priv service Chrome {
@@ -47,6 +50,19 @@ priv layer FakeChrome: ChromiumLink, ChromiumPixels, Chrome {
     }
     fn pause(wait_ms: u64) { state.with { mut s => s.now_ms += wait_ms } }
     fn now_ms() -> u64 { state.with { s => s.now_ms } }
+    /// This Chromium's 1970 is its helper's start.
+    fn then_ns(epoch_ms: u64) -> u64 { state.with { s => std.num.min<u64>(epoch_ms, s.now_ms) * 1_000_000 } }
+    fn hear(mut into: [u8]) -> freemix.process.Transfer {
+        let room = into.len()
+        let (bytes, gone) = state.with { mut s =>
+            let n = std.num.min<u64>(room, s.played.len())
+            let part = s.played[0..n].to_vec()
+            s.played.consume(n)
+            (part, s.unheard)
+        }
+        for i in 0..bytes.len() { into[i] = bytes[i] }
+        if !bytes.is_empty() { .Moved { bytes: bytes.len() } } else if gone { .Closed } else { .Blocked }
+    }
     fn health(page: bool) -> ChromiumHealth {
         state.with { mut s =>
             s.looks.push(page)
@@ -168,8 +184,8 @@ test "browser linux: hostile messages end the engine or are passed over, never t
     let held = cdp_note(std.bytes.of_str("{\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":\"r\",\"request\":{\"url\":\"${long}\"}}}"))?
     assert held is .Paused { url, .. } && url.is_empty()
     let text = "{\"method\":\"Page.screencastFrame\",\"params\":{\"data\":\"QUJD\",\"sessionId\":3}}"
-    let .Screen { ack, from, to } = cdp_note(std.bytes.of_str(text))? else { assert false; return }
-    assert ack == 3 && text[from..to] == "QUJD"
+    let .Screen { ack, from, to, epoch_ms } = cdp_note(std.bytes.of_str(text))? else { assert false; return }
+    assert ack == 3 && epoch_ms == 0 && text[from..to] == "QUJD"
     // Quotes in what a page chose cannot leave their string.
     assert std.text.from_utf8_lossy(cdp_command(5, "Page.navigate", "{\"url\":${cdp_quote("a\"},\"x\":{\"")}}", "S")) ==
         "{\"id\":5,\"method\":\"Page.navigate\",\"params\":{\"url\":\"a\\\"},\\\"x\\\":{\\\"\"},\"sessionId\":\"S\"}\0"
@@ -181,7 +197,7 @@ test "browser linux: every request of any frame waits for a decision, and a refu
         WebkitEngine.turn(1)
         let first = told()
         // Nothing can load before requests are held.
-        assert methods(first) == ["Fetch.enable", "Browser.setDownloadBehavior", "Target.createTarget"].to_vec() && first[0].params.contains("\"urlPattern\":\"*\"")
+        assert methods(first) == ["Fetch.enable", "Browser.setDownloadBehavior", "Browser.grantPermissions", "Target.createTarget"].to_vec() && first[2].params == "{\"permissions\":[]}" && first[0].params.contains("\"urlPattern\":\"*\"")
         chrome_answers(first, "Target.createTarget", "{\"targetId\":\"T\"}")
         WebkitEngine.turn(1)
         chrome_answers(told(), "Target.attachToTarget", "{\"sessionId\":\"S\"}")
@@ -258,7 +274,7 @@ test "browser linux: pages commit in order, other windows are closed and dialogs
 }
 
 priv fn cast_frame(data: str, ack: u64) -> str {
-    "{\"method\":\"Page.screencastFrame\",\"sessionId\":\"S\",\"params\":{\"data\":\"${data}\",\"metadata\":{},\"sessionId\":${ack}}}"
+    "{\"method\":\"Page.screencastFrame\",\"sessionId\":\"S\",\"params\":{\"data\":\"${data}\",\"metadata\":{\"timestamp\":0.9504},\"sessionId\":${ack}}}"
 }
 
 test "browser linux: a picture is taken only when asked for, at the asked size, and never kept as old" {
@@ -274,7 +290,7 @@ test "browser linux: a picture is taken only when asked for, at the asked size, 
         assert engine_events().is_empty() && Chrome.look().sizes.is_empty() && !(told().any { r => r.method == "Page.screencastFrameAck" })
         assert !WebkitEngine.snapshot(9, 9) && WebkitEngine.snapshot(2, 1)
         // Chromium's colours are already multiplied by alpha; the show takes them straight.
-        assert engine_events() == [WebkitEvent.Straight { pixels: [0u8, 85, 170, 3, 146, 182, 219, 7].to_vec() }]
+        assert engine_events() == [WebkitEvent.Straight { pixels: [0u8, 85, 170, 3, 146, 182, 219, 7].to_vec(), drawn_ns: 950_000_000 }]
         WebkitEngine.turn(1)
         assert told().any { r => r.method == "Page.screencastFrameAck" && r.params == "{\"sessionId\":1}" }
         // One of another size, or no base64 at all, is no picture.
@@ -355,7 +371,28 @@ test "browser linux: a request open when the next page arrives ends, so its only
         chrome_says(cast_frame("AAECAwQFBgc=", 9))
         WebkitEngine.turn(1)
         assert engine_events().is_empty() && WebkitEngine.snapshot(2, 1)
-        assert engine_events() == [WebkitEvent.Straight { pixels: [0u8, 85, 170, 3, 146, 182, 219, 7].to_vec() }]
+        let seen = engine_events()
+        assert seen.len() == 1 && seen[0] is .Straight { pixels, .. } && pixels == [0u8, 85, 170, 3, 146, 182, 219, 7].to_vec()
+    } }
+}
+
+test "browser linux: a server that never answers is a failed load and no hung page" {
+    provide { FakeChrome } { provide { ChromiumEngineLayer } {
+        chrome_ready()
+        let page = WebkitEngine.load("https://a.example/")
+        let _ = engine_events()
+        for _ in 0..290 { WebkitEngine.turn(100) }
+        let asked = told()
+        assert ChromiumState.ended().is_none() && !(asked.any { r => r.method == "Page.stopLoading" })
+        let id: u64 = 0
+        for r in asked { if r.method == "Page.navigate" { id = r.id } }
+        for _ in 0..20 { WebkitEngine.turn(100) }
+        assert told().any { r => r.method == "Page.stopLoading" } && id > 0
+        chrome_says("{\"id\":${id},\"result\":{\"frameId\":\"F\",\"loaderId\":\"L1\",\"errorText\":\"net::ERR_ABORTED\"}}")
+        WebkitEngine.turn(1)
+        // This machine has no sound server, which is said as well.
+        let said = engine_events().filter { e => !(e is .SoundLost) }
+        assert said.len() == 1 && said[0] is .Failed { page: which } && which == page
     } }
 }
 
@@ -478,6 +515,15 @@ test "browser linux: Chromium starts without a port, with its sandbox, and with 
     let bare = plan.clone()
     bare.sandbox = false
     assert chromium_start(bare, "/opt/chromium", 1, []).args.contains("--no-sandbox")
+    // Sound goes to the page's own output, and stops when that is gone.
+    let loud = plan.clone()
+    loud.sound = .Some("unix:/run/user/7/pulse/native")
+    let output = page_outputs(42, 7)[1].clone()
+    let sounding = chromium_start(loud, "/opt/chromium", 1, [], .Some(output))
+    let heard = sounding.env ?? []
+    assert !sounding.args.contains("--mute-audio") && heard.contains("PULSE_SINK=freemix-page-42-7") && heard.contains("PULSE_SERVER=unix:/run/user/7/pulse/native")
+    assert heard.any { row => row.starts_with("PULSE_PROP=") && row.contains("node.dont-fallback=true") }
+    assert env.contains("PULSE_SERVER=unix:/nonexistent") && !(env.any { row => row.starts_with("PULSE_SINK=") })
     // What is wrong in the environment stops the helper.
     for wrong in [("FREEMIX_BROWSER_SPACE", "relative"), ("FREEMIX_BROWSER_SPACE", "/a/../b"), ("FREEMIX_BROWSER_INPUT", "0"), ("FREEMIX_BROWSER_MEMORY_MIB", "1"),
         ("FREEMIX_BROWSER_MEMORY_MIB", "x"), ("FREEMIX_BROWSER_ENGINE", "chromium")] {
@@ -528,7 +574,7 @@ test "browser linux: with every request held, the host's word opens private plac
             painted[i * 4] = painted[i * 4 + 2]
             painted[i * 4 + 2] = blue
         }
-        happen(.Straight { pixels: painted })
+        happen(.Straight { pixels: painted, drawn_ns: 1 })
         step(mut h, 1)?
         let ready = said()?
         assert ready.len() == 1 && ready[0].kind == BROWSER_IN_READY && std.bytes.load_u32_le(ready[0].body, 4) & BROWSER_CAN_ASK != 0

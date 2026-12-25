@@ -517,6 +517,88 @@ def encrypted():
     hand.close()
 
 
+class Shaker:
+    """The DTLS side of a telephone: openssl with a certificate of its own, whose fingerprint may be told wrong."""
+    def __init__(self, name):
+        self.base = S.folder(name) + "/phone"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", self.base + ".key", "-out", self.base + ".pem", "-days", "3", "-subj", "/CN=phone"], check=True, capture_output=True)
+        self.print = subprocess.run(["openssl", "x509", "-in", self.base + ".pem", "-noout", "-fingerprint", "-sha256"], check=True, capture_output=True, text=True).stdout.strip().split("=")[1]
+
+    def shake(self, port, to):
+        """What openssl says of a handshake from `port`."""
+        p = subprocess.Popen(["openssl", "s_client", "-dtls1_2", "-connect", "%s:%d" % to, "-bind", "127.0.0.1:%d" % port, "-cert", self.base + ".pem", "-key", self.base + ".key",
+                              "-use_srtp", "SRTP_AES128_CM_SHA1_80"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(3)
+        p.kill()
+        return p.communicate()[0]
+
+
+def dtls():
+    """Keys from DTLS: baresip calls and is called, over TLS and without; a telephone with a certificate that it did not promise."""
+    port = S.free_port()
+    d = Desk("dtls", "--sip-tls", str(port))
+    tap = Tap([port, *ports(d)])
+    row = '"%s" <sip:%s@127.0.0.1%s>;regint=0;audio_codecs=PCMU/8000/1;mediaenc=dtls_srtp'
+    ana = keep(Baresip("dtls-ana", row % ("Ana", "ana", ";transport=tls"), ANA, ca=d.ca, dtls="own", mute=True))
+    ana.do("dial", "sip:9@127.0.0.1:%d;transport=tls" % port)
+    c = d.call("Ana")
+    d.cli("sip", "answer", c["call"], 5)
+    began = time.monotonic()
+    got = d.call("Ana", lambda c: c["live"] and c["state"] == "talking" and c["input"] == "done" and c["received"] > 20)
+    check("baresip calls with DTLS: encrypted, and heard %.1f s after the answer" % (time.monotonic() - began), got["encrypted"], got)
+    # Without TLS the handshake protects from whoever listens, not from whoever changes the signalling.
+    bo = keep(Baresip("dtls-bo", row % ("Bo", "bo", ""), BO, ca=d.ca, dtls="mux", mute=True))
+    bo.do("dial", "sip:9@" + d.sip)
+    e = d.call("Bo")
+    d.cli("sip", "answer", e["call"], 6)
+    got = d.call("Bo", lambda c: c["live"] and c["state"] == "talking" and c["input"] == "done" and c["received"] > 20)
+    check("without TLS it is not called encrypted", not got["encrypted"], got)
+    d.begin()
+    span = d.span(4)
+    d.cli("sip", "hold", c["call"])
+    time.sleep(2)
+    d.cli("sip", "resume", c["call"])
+    time.sleep(1.5)
+    again = d.span(3)
+    d.finish()
+    for what, hz in (("Ana", ANA), ("Bo", BO)):
+        (f, a), (g, b) = d.heard(span, hz), d.heard(again, hz)
+        check("%s is on Program (%.1f Hz), and after a hold just as loud (%.2f dB off)" % (what, f, S.db(b / a)), abs(f / hz - 1) < 0.006 and abs(g / hz - 1) < 0.006 and a > 0.1 and abs(S.db(b / a)) < 1, (f, a, g, b))
+    check("and still encrypted", d.call("Ana")["encrypted"])
+    ana.do("hangup")
+    bo.do("hangup")
+    d.gone(c["call"])
+    d.gone(e["call"])
+    tap.close()
+    sound = [p for p in tap.udp if len(p) > 100 and p[0] == 128]
+    kinds = set().union(*(p[12:] for p in sound))
+    check("all sound on the wire is sealed: %d packets, none of 172 bytes, %d different bytes" % (len(sound), len(kinds)), len(sound) > 500 and len(kinds) > 250 and not any(len(p) == 172 for p in sound))
+    # Certificates by hand.
+    trust = ssl.create_default_context(cafile=d.ca)
+    for name, true in (("honest", True), ("liar", False)):
+        phone, hand = Shaker("dtls-" + name), Hand(("127.0.0.1", port), via=trust)
+        told = phone.print if true else ":".join(reversed(phone.print.split(":")))
+        hand.ask("INVITE", name, sdp=hand.offer("a=setup:actpass\r\na=fingerprint:SHA-256 %s\r\n" % told, "UDP/TLS/RTP/SAVP"))
+        hand.until(180, name)
+        h = d.call(name)
+        d.cli("sip", "answer", h["call"])
+        ok = hand.until(200, name)
+        hand.ask("ACK", name, to=tag(ok))
+        there = "127.0.0.1", int(re.search(r"m=audio (\d+) UDP/TLS/RTP/SAVP", ok)[1])
+        near = hand.sound.getsockname()[1]
+        hand.sound.close()
+        text = phone.shake(near, there)
+        locked = d.call(name)["encrypted"]
+        if true:
+            shown = subprocess.run(["openssl", "x509", "-noout", "-fingerprint", "-sha256"], input=text, capture_output=True, text=True).stdout.strip().split("=")[-1]
+            check("openssl agrees with the studio, whose certificate is the one it promised", locked and "SRTP_AES128_CM_SHA1_80" in text and shown in ok, (locked, shown, text[-600:]))
+        else:
+            check("a telephone with another certificate than it promised gets no keys", not locked and "alert" in text.lower(), (locked, text[-600:]))
+        d.cli("sip", "hangup", h["call"])
+        d.gone(h["call"])
+    d.close()
+
+
 def pbx():
     """Through a phone system over TLS: linphonec speaks an older TLS than the studio, which goes no lower than 1.3."""
     lab, other = Lab("pbx-lab"), Lab("other-lab")
@@ -568,6 +650,38 @@ def pbx():
     check("linphonec hears baresip as loud as Program has it (%.2f dB off), and not itself (%.0f dB)" % (S.db(h / a), S.db(own / 0.25)), abs(S.db(h / a)) < 1.5 and S.db(own / 0.25) < -40, (h, a, own, len(samples)))
     d.cli("sip", "hangup", one)
     check("the password is in no log", "wonder" not in d.text())
+    d.close()
+
+
+def pbx_dtls():
+    """A telephone behind a phone system that takes nothing but DTLS, in a studio that takes nothing in clear. Both call."""
+    lab = Lab("dtls-lab")
+    k = keep(Kamailio("dtls-pbx", tls=lab.make("pbx", "DNS:pbx.test,IP:127.0.0.1")))
+    d = Desk("pbx_dtls", "--sip-tls", str(S.free_port()), "--sip-encrypted", "--sip-registrar", "100@127.0.0.1:%d,domain=pbx.test,tls,ca=%s" % (k.tls, lab.ca), secret="wonder")
+    until("the registration", 10, lambda: d.calls()["registration"] == "registered")
+    b = keep(Baresip("dtls-200", "\"Ana\" <sip:200@pbx.test;transport=tls>;outbound=\"sip:127.0.0.1:%d;transport=tls\";auth_user=200;auth_pass=wonder;regint=60;audio_codecs=PCMA/8000/1;mediaenc=dtls_srtp" % k.tls,
+                     ANA, ca=lab.ca, own=lab.make("phone", "IP:127.0.0.1"), dtls="own", mute=True))
+    b.wait("registration", 8, lambda l: "200 OK" in l)
+    call = d.calls("dial", "200", "5")["call"]
+    d.call("200", lambda c: c["state"] == "ringing_there")
+    b.do("accept")
+    row = d.call("200", lambda c: c["live"] and c["state"] == "talking" and c["input"] == "done" and c["received"] > 20)
+    check("called through the phone system: encrypted", row["encrypted"], row)
+    d.begin()
+    span = d.span(4)
+    d.finish()
+    f, a = d.heard(span, ANA)
+    check("and on Program (%.1f Hz)" % f, abs(f / ANA - 1) < 0.006 and a > 0.1, (f, a))
+    d.cli("sip", "hangup", call)
+    d.gone(call)
+    time.sleep(1)
+    b.do("dial", "sip:100@pbx.test")
+    c = d.call("200", lambda c: c["incoming"])
+    d.cli("sip", "answer", c["call"], 6)
+    row = d.call("200", lambda c: c["live"] and c["state"] == "talking" and c["received"] > 20)
+    check("calling through the phone system: encrypted", row["encrypted"], row)
+    b.do("hangup")
+    d.gone(c["call"])
     d.close()
 
 
@@ -687,7 +801,195 @@ def renew():
     d.close()
 
 
-STORIES = {"limits": limits, "tolls": tolls, "caller": caller, "studio": studio, "encrypted": encrypted, "pbx": pbx, "only": only, "renew": renew, "password": password, "patience": patience}
+# ------------------------- calls that change while they last -------------------------
+
+CODECS = {"PCMU": ("0", "", ["-c:a", "pcm_mulaw", "-ar", "8000", "-ac", "1"]), "PCMA": ("8", "", ["-c:a", "pcm_alaw", "-ar", "8000", "-ac", "1"]),
+          "opus": ("107", "a=rtpmap:107 opus/48000/2\r\n", ["-c:a", "libopus", "-ar", "48000", "-ac", "2", "-payload_type", "107"])}
+
+
+class Talker(Hand):
+    """A telephone by hand that FFmpeg gives a voice: a tone in a codec, from a port."""
+    voice = None
+
+    def sdp(self, codec, way="sendrecv"):
+        self.port_of_sound = S.free_port()
+        kind, more, _ = CODECS[codec]
+        return ("v=0\r\no=- 1 1 IN IP4 {0}\r\ns=-\r\nc=IN IP4 {0}\r\nt=0 0\r\nm=audio {1} RTP/AVP {2}\r\n{3}a={4}\r\n").format(self.at, self.port_of_sound, kind, more, way)
+
+    def say(self, codec, hz, to):
+        self.quiet()
+        self.voice = subprocess.Popen(["ffmpeg", "-v", "error", "-re", "-f", "lavfi", "-i", "sine=f=%d:r=48000" % hz, "-af", "volume=2" + (",pan=stereo|c0=c0|c1=c0" if codec == "opus" else ""), *CODECS[codec][2], "-f", "rtp",
+                                       "rtp://127.0.0.1:%d?localrtpport=%d&localaddr=%s" % (to, self.port_of_sound, self.at)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        held.append(self.quiet)
+
+    def quiet(self):
+        if self.voice:
+            self.voice.kill()
+            self.voice.wait()
+            self.voice = None
+
+    def call(self, d, name, codec, hz, place, more=""):
+        """Calls, is answered and talks."""
+        self.name, self.cseq = name, 1
+        self.ask("INVITE", name, sdp=self.sdp(codec), more=more)
+        self.until(180, name)
+        self.id = d.call(name)["call"]
+        d.cli("sip", "answer", self.id, place)
+        self.ok = self.until(200, name)
+        self.tag = tag(self.ok)
+        self.ask("ACK", name, to=self.tag)
+        self.there = int(re.search(r"m=audio (\d+)", self.ok)[1])
+        self.say(codec, hz, self.there)
+        return d.call(name, lambda c: c["live"] and c["state"] == "talking" and c["input"] == "done" and c["received"] > 20)
+
+    def again(self, sdp, method="INVITE", more=""):
+        """Agrees anew, and gives the answer."""
+        self.cseq += 1
+        self.hear()
+        self.ask(method, self.name, self.cseq, sdp, self.tag, more)
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            for status, text in self.hear(0.1):
+                if status in range(200, 700) and "CSeq: %d %s" % (self.cseq, method) in text:
+                    if method == "INVITE":
+                        self.ask("ACK", self.name, self.cseq, to=self.tag)
+                    return status, text
+        raise Failed("no answer to %s %d" % (method, self.cseq))
+
+
+def holds():
+    """Phones that hold the studio: what they send then stays off the air unless an operator wants it."""
+    d = Desk("holds")
+    t = Talker(door(d))
+    t.call(d, "holder", "PCMU", ANA, 5)
+    bo = keep(Baresip("holds-bo", account("Bo", "PCMU/8000/1"), BO, mute=True))
+    bo.do("dial", "sip:1@" + d.sip)
+    e = d.call("Bo")
+    d.cli("sip", "answer", e["call"], 6)
+    d.call("Bo", lambda c: c["live"] and c["state"] == "talking" and c["input"] == "done" and c["received"] > 20)
+    d.begin()
+    first = d.span(2)
+    music = 440
+    check("a phone holds the studio", t.again(t.sdp("PCMU", "sendonly"))[0] == 200)
+    t.say("PCMU", music, t.there)
+    bo.do("hold")
+    row = d.call("holder", lambda c: c["held_there"] and not c["music"])
+    d.call("Bo", lambda c: c["held_there"])
+    before, heard = row["received"], d.span(3)
+    got = d.call("holder")["received"] - before
+    check("and goes on sending (%d packets)" % got, got > 100)
+    d.cli("sip", "music", t.id, "on")
+    check("an operator may want it", d.call("holder")["music"] and " held_there music" in d.cli("sip"))
+    wanted = d.span(2)
+    d.cli("sip", "music", t.id, "off")
+    t.again(t.sdp("PCMU"))
+    t.say("PCMU", ANA, t.there)
+    bo.do("resume")
+    d.call("holder", lambda c: not c["held_there"])
+    d.call("Bo", lambda c: not c["held_there"])
+    back = d.span(2)
+    status, got, why = d.agent("sip.music", {"call": str(t.id), "on": True, "retryKey": "m1"}, "--grant", "calls", "--project", str(deep(d.seen, "project")))
+    check("an agent may ask for it too", status == 0 and d.call("holder")["music"], (got, why))
+    d.finish()
+    right("before the hold the caller", d, first, ANA)
+    silent("its music is not on Program", d, heard, music)
+    silent("nor is its voice", d, heard, ANA)
+    silent("nor what baresip sends on hold", d, heard, BO)
+    right("music that is wanted", d, wanted, music)
+    right("after the hold the caller", d, back, ANA)
+    silent("without the music", d, back, music)
+    (f, a), (g, b) = d.heard(first, BO), d.heard(back, BO)
+    check("baresip is back as loud as before (%.2f dB off)" % S.db(b / a), abs(f / BO - 1) < 0.006 and abs(g / BO - 1) < 0.006 and abs(S.db(b / a)) < 1, (f, a, g, b))
+    d.close()
+
+
+def moves():
+    """Calls that are agreed anew with another codec, port or address, and one that another phone takes over."""
+    d = Desk("moves")
+    t = Talker(door(d))
+    row = t.call(d, "mover", "PCMU", ANA, 5)
+    guest = row["guest"]
+    d.cli("sip", "keys", t.id, "anyone")
+    d.begin()
+    spans = [("in PCMU", d.span(2), ANA)]
+    for codec, hz, method in (("PCMA", 500, "INVITE"), ("opus", 900, "INVITE"), ("PCMU", 600, "UPDATE")):
+        status, text = t.again(t.sdp(codec), method)
+        check("%s to %s and another port is agreed" % (method, codec), status == 200 and "m=audio %d RTP/AVP %s" % (t.there, CODECS[codec][0]) in text, text)
+        t.say(codec, hz, t.there)
+        d.call("mover", lambda c: c["codec"] == codec.lower())
+        spans.append(("after a change to %s by %s" % (codec, method), d.span(2), hz))
+    check("something that the studio does not know changes nothing", t.again(t.sdp("PCMU").replace("RTP/AVP 0", "RTP/AVP 18"))[0] == 488 and d.call("mover")["codec"] == "pcmu")
+    # Carl has the names of the call from the phone that hands it over.
+    carl = Talker(door(d), "127.0.0.9")
+    which = "%s;to-tag=%s;from-tag=t%s" % (t.name, t.tag, t.name)
+    carl.ask("INVITE", "thief", sdp=carl.sdp("PCMU"), more="Replaces: %s\r\n" % which.replace(t.tag, "guessed"))
+    carl.until(481, "thief")
+    check("whoever does not know the call gets nothing", len(d.calls()["calls"]) == 1 and d.call("mover")["call"] == t.id)
+    carl.name = "carl"
+    carl.ask("INVITE", "carl", sdp=carl.sdp("PCMA"), more="Require: replaces\r\nReplaces: %s\r\n" % which)
+    ok = carl.until(200, "carl")
+    carl.ask("ACK", "carl", to=tag(ok))
+    carl.say("PCMA", 1500, int(re.search(r"m=audio (\d+)", ok)[1]))
+    now = d.call("carl", lambda c: c["state"] == "talking" and c["received"] > 20)
+    check("the phone from before is told goodbye", any(kind == "BYE" for kind, _ in t.hear(1)))
+    t.quiet()
+    check("the call goes on under its number, in its seat, on its input", now["call"] == t.id and now["guest"] == guest and now["live"] and now["input"] == "done" and len(d.calls()["calls"]) == 1, now)
+    check("what was allowed to the caller before is not allowed to this one", not now["keys"] and not now["invited"])
+    check("and the operator is told", any(e["event"] == "taken_over" and e["call"] == t.id for e in d.calls()["events"]))
+    spans.append(("after the transfer the other phone", d.span(2), 1500))
+    d.finish()
+    for what, span, hz in spans:
+        right(what, d, span, hz)
+    silent("of the phone from before nothing", d, spans[-1][1], 600)
+    carl.ask("BYE", "carl", 2, to=tag(ok))
+    check("it ends when the new phone hangs up", d.gone(t.id) == "they_hung_up" and not d.people())
+    d.close()
+
+
+def timers():
+    """Sessions with an end (RFC 4028): renewed by whoever has to, and over when nobody does."""
+    d = Desk("timers", inputs=(5, 6, 7))
+    dead, lively, ours = Talker(door(d)), Talker(door(d), "127.0.0.7"), Talker(door(d), "127.0.0.8")
+    dead.ask("INVITE", "short", sdp=dead.sdp("PCMU"), more="Supported: timer\r\nSession-Expires: 20\r\n")
+    check("a session of 20 s is refused, with the least there may be", "Min-SE: 90" in dead.until(422, "short"))
+    began = time.monotonic()
+    theirs = "Supported: timer\r\nRequire: timer\r\nSession-Expires: 90;refresher=uac\r\n"
+    for phone, name, place, more in ((dead, "dead", 5, theirs), (lively, "lively", 6, theirs)):
+        phone.call(d, name, "PCMU", ANA, place, more)
+        check("%s: the studio agrees to the timer" % name, "Session-Expires: 90;refresher=uac" in phone.ok and "Require: timer" in phone.ok)
+    ours.call(d, "ours", "PCMU", BO, 7, "Supported: timer\r\nSession-Expires: 90;refresher=uas\r\n")
+    over, asked, renewed = None, None, 0
+
+    def serve(phone):
+        nonlocal over, asked
+        for kind, text in phone.hear():
+            if kind in ("INVITE", "OPTIONS"):
+                lines = [l for l in text.split("\r\n") if re.match("Via|From|To|Call-ID|CSeq", l)]
+                body = phone.sdp("PCMU").replace("m=audio %d" % phone.port_of_sound, "m=audio %d" % phone.first) if kind == "INVITE" else ""
+                more = "Contact: <sip:hand@%s:%d>\r\nContent-Type: application/sdp\r\nRequire: timer\r\nSession-Expires: 90;refresher=uac\r\n" % (phone.at, phone.port) if body else ""
+                phone.s.sendall(("SIP/2.0 200 OK\r\n%s\r\n%sContent-Length: %d\r\n\r\n%s" % ("\r\n".join(lines), more, len(body), body)).encode())
+                if kind == "INVITE" and phone is ours:
+                    asked = asked or time.monotonic() - began
+            if kind == "BYE" and phone is dead:
+                over = over or time.monotonic() - began
+    for phone in (dead, lively, ours):
+        phone.first = phone.port_of_sound
+    while time.monotonic() < began + 80:
+        for phone in (dead, lively, ours):
+            serve(phone)
+        if time.monotonic() > began + 40 * (renewed + 1) and renewed < 1:
+            renewed += 1
+            status, text = lively.again("", "UPDATE", theirs.replace("Require: timer\r\n", ""))
+            check("a renewal by UPDATE is answered", status == 200 and "Session-Expires: 90;refresher=uac" in text and "m=audio" not in text, text)
+        time.sleep(0.05)
+    names = [c["name"] for c in d.calls()["calls"]]
+    check("the phone that did not renew was told goodbye after %.0f s" % (over or 0), over and 58 < over < 66, over)
+    check("the one that did is still there, and so is the one that the studio renewed after %.0f s" % (asked or 0), sorted(names) == ["lively", "ours"] and asked and 42 < asked < 52, (names, asked))
+    check("the call that ended was lost", d.gone(dead.id) == "lost")
+    d.close()
+
+
+STORIES = {"limits": limits, "tolls": tolls, "caller": caller, "studio": studio, "encrypted": encrypted, "dtls": dtls, "pbx": pbx, "pbx_dtls": pbx_dtls, "only": only, "renew": renew, "holds": holds, "moves": moves, "timers": timers, "password": password, "patience": patience}
 QUICK = [n for n in STORIES if n not in ("password", "patience")]
 
 if __name__ == "__main__":

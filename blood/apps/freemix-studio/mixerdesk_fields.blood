@@ -85,6 +85,30 @@ priv fn mixer_slot_renames(target: MixerTarget, section: MixerSection, at: u64) 
     match target { .Aux(_) => at == MIXER_AUX_NAME, .Group(_) => at == MIXER_GROUP_NAME, .Strip(_) => at == MIXER_GROUP_OF, _ => false }
 }
 
+// The Level slots of Master after its gain. One output's own ceiling is set by CLI, web or agent.
+priv const MIXER_CEILINGS: [freemix.protocol.OutputCeilingKind; 4] = [.Stream, .Recording, .Iso, .Replay]
+
+priv fn mixer_ceiling_name(kind: freemix.protocol.OutputCeilingKind) -> str {
+    match kind { .Stream => "Streams dBTP", .Recording => "Recordings dBTP", .Iso => "ISO dBTP", .Replay => "Replay clips dBTP" }
+}
+
+priv fn mixer_ceiling_text(desk: freemix.protocol.MixerDeskView, kind: freemix.protocol.OutputCeilingKind) -> str {
+    let .Some(rows) = desk.ceilings else { return "off" }
+    for row in rows { if row.target.kind == kind && row.target.number.is_none() && row.millidb is .Some(v) { return designer_decimal(v.to_i64(), 3) } }
+    "off"
+}
+
+priv fn mixer_ceiling_command(kind: freemix.protocol.OutputCeilingKind, text: str) -> Option<freemix.protocol.MixerCommand> {
+    let word = std.text.trim(text)
+    let change: freemix.protocol.OutputCeilingChange = .Off
+    if word != "off" {
+        let v = designer_parse(word, 3)?
+        if v > 0 || v < freemix.protocol.LOWEST_OUTPUT_CEILING_MILLIDB.to_i64() { return .None }
+        change = .Limit { millidb: v.to_i32() }
+    }
+    .Some(.Ceiling { target: freemix.protocol.OutputCeilingTarget { kind }, change })
+}
+
 priv fn mixer_slots(target: MixerTarget, section: MixerSection) -> Vec<MixerSlot> {
     let gain = mixer_number("Gain dB", "-96 to 12. / De -96 a 12.", 3, -96_000, 12_000)
     if target is .Aux(_) && section == .Level {
@@ -94,6 +118,14 @@ priv fn mixer_slots(target: MixerTarget, section: MixerSection) -> Vec<MixerSlot
     if target is .Group(_) && section == .Level {
         return [gain, MixerSlot { name: "Group name", help: "A name makes the group; an empty one deletes it. 1 to 64 bytes on one line. / Un nombre crea el grupo; vacío, lo borra. De 1 a 64 bytes.",
             check: false, places: 0, low: 0, high: 0, text: true }].to_vec()
+    }
+    if target is .Master && section == .Level {
+        let out: Vec<MixerSlot> = [gain]
+        for kind in MIXER_CEILINGS {
+            out.push(MixerSlot { name: mixer_ceiling_name(kind), help: "True-peak ceiling: off, or -20 to 0 dBTP. / Techo de pico real: off, o de -20 a 0 dBTP.",
+                check: false, places: 0, low: 0, high: 0, text: true })
+        }
+        return out
     }
     if !(target is .Strip(_)) { return if section == .Level { [gain].to_vec() } else { [] } }
     match section {
@@ -185,6 +217,11 @@ priv fn mixer_values(desk: freemix.protocol.MixerDeskView, target: MixerTarget, 
     if target is .Group(id) && section == .Level {
         let .Some(row) = mixer_group_row(desk, id) else { return .None }
         return .Some([gain, if row.used { row.name.clone() } else { "" }].to_vec())
+    }
+    if target is .Master && section == .Level {
+        let out: Vec<str> = [gain]
+        for kind in MIXER_CEILINGS { out.push(mixer_ceiling_text(desk, kind)) }
+        return .Some(out)
     }
     let .Strip(id) = target else { return .Some(if section == .Level { [gain].to_vec() } else { [] }) }
     let .Some(s) = mixer_strip_row(desk, id) else { return .None }
@@ -332,6 +369,10 @@ priv fn mixer_steps(target: MixerTarget, section: MixerSection, saved: [str], va
             let command: freemix.protocol.MixerCommand = match target {
                 .Strip(id) => .Strip { input: input_wire(id), change: mixer_strip_change(section, at, numbers) },
                 .Aux(id) if mixer_slot_renames(target, section, at) => .Aux { aux: id.to_u8(), change: .Name { name: values[at].clone() } },
+                .Master if at > 0 => {
+                    let .Some(ceiling) = mixer_ceiling_command(MIXER_CEILINGS[at - 1], values[at]) else { return .Err("${slots[at].name}: ${slots[at].help}") }
+                    ceiling
+                }
                 _ => mixer_gain_command(target, numbers[0].to_i32()),
             }
             if (try command.validate()).is_err() && slots[at].text { return .Err("${slots[at].name}: ${slots[at].help}") }

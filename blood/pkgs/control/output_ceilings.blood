@@ -1,0 +1,42 @@
+namespace freemix.control
+
+// The true-peak ceilings of the outputs between the wire and the engine (AU-005).
+
+priv fn ceiling_kind(kind: freemix.protocol.OutputCeilingKind) -> freemix.model.CeilingKind {
+    match kind { .Stream => .Stream, .Recording => .Recording, .Iso => .Iso, .Replay => .Replay }
+}
+
+pub fn ceiling_states(rows: [freemix.model.OutputCeiling]) -> Vec<freemix.protocol.OutputCeilingState> {
+    let out: Vec<freemix.protocol.OutputCeilingState> = []
+    for row in rows {
+        let kind: freemix.protocol.OutputCeilingKind = match row.kind { .Stream => .Stream, .Recording => .Recording, .Iso => .Iso, .Replay => .Replay }
+        out.push(freemix.protocol.OutputCeilingState {
+            target: freemix.protocol.OutputCeilingTarget { kind, number: row.number }, millidb: if row.millidb is .Some(v) { .Some(v.to_i32()) } else { .None },
+        })
+    }
+    move out
+}
+
+/// The saved rows after one change.
+pub fn ceilings_after(target: freemix.protocol.OutputCeilingTarget, change: freemix.protocol.OutputCeilingChange, rows: [freemix.model.OutputCeiling])
+    -> Vec<freemix.model.OutputCeiling> {
+    let kind = ceiling_kind(target.kind)
+    match change {
+        .Follow => freemix.model.forget_ceiling(rows, kind, target.number),
+        .Off => freemix.model.with_ceiling(rows, freemix.model.OutputCeiling { kind, number: target.number, millidb: .None }),
+        .Limit { millidb } => freemix.model.with_ceiling(rows, freemix.model.OutputCeiling { kind, number: target.number, millidb: .Some(millidb.to_i64()) }),
+    }
+}
+
+/// All ceilings after one change. The saved rows are taken from `show`.
+priv fn ceiling_plan(target: freemix.protocol.OutputCeilingTarget, change: freemix.protocol.OutputCeilingChange, show: freemix.engine.ShowState)
+    -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    let known = match target.kind {
+        .Stream => target.number is .None || (show.switcher.streams.any { s => target.number == .Some(s.target) }),
+        .Iso => target.number is .None || (show.inputs.any { i => target.number == .Some(i.id.value) }),
+        _ => true,
+    }
+    // What is left of an output that is gone can still be taken away.
+    if !known && !(change is .Follow) { return .Err(mixer_refusal(.NotFound, "number", "unknown_output", "the show has no such output")) }
+    .Ok(.SetOutputCeilings { rows: ceilings_after(target, change, show.output_ceilings) })
+}

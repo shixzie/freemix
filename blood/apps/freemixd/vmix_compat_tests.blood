@@ -47,7 +47,7 @@ test "vmix compat: the daemon's own show answers vMix functions and fills the st
                 let shown = freemix.server.ProductionHost.show_facts()
                 assert shown.displays.is_empty() && shown.srt.is_empty() && shown.headphones == .Some(0)
                 // Without a replay desk there is nobody to take a wheel's order.
-                assert freemix.server.ReplayHost.deck_order(viewer, .ClearMarks) is .None
+                assert freemix.server.ShowHost.deck_order(viewer, .ClearMarks) is .None
             }
         }
     }

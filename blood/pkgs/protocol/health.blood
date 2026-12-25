@@ -37,11 +37,15 @@ pub enum HealthAlertRule {
     TimecodeJump,
     /// Admitted OMT senders whose address the discovery server gives to another name too.
     OmtAddressClaimed,
+    /// Seconds of a recording that wait for a slow disk. Past ten, frames are left out.
+    RecordingBehind,
+    /// Frames that the takes now in their slots lost to a slow disk.
+    RecordingGap,
 }
 
-pub const HEALTH_ALERT_RULE_COUNT: u64 = 22
+pub const HEALTH_ALERT_RULE_COUNT: u64 = 24
 
-pub fn HealthAlertRule.all() -> [HealthAlertRule; 22] {
+pub fn HealthAlertRule.all() -> [HealthAlertRule; 24] {
     [
         .CpuSaturated,
         .DiskLow,
@@ -65,6 +69,8 @@ pub fn HealthAlertRule.all() -> [HealthAlertRule; 22] {
         .TimecodeLost,
         .TimecodeJump,
         .OmtAddressClaimed,
+        .RecordingBehind,
+        .RecordingGap,
     ]
 }
 
@@ -92,6 +98,8 @@ pub fn HealthAlertRule.token(rule: HealthAlertRule) -> str {
         .TimecodeLost => "timecode_lost",
         .TimecodeJump => "timecode_jump",
         .OmtAddressClaimed => "omt_address_claimed",
+        .RecordingBehind => "recording_behind",
+        .RecordingGap => "recording_gap",
     }
 }
 

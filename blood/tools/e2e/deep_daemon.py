@@ -1,5 +1,5 @@
 """The runs behind deep_daemon.sh. Linux only."""
-import glob, json, os, re, signal, socket, subprocess, sys, time, urllib.request
+import collections, glob, json, os, re, signal, socket, subprocess, sys, time, urllib.request
 
 DAEMON, WORK, SECONDS = sys.argv[1], sys.argv[2], int(sys.argv[3])
 CPUS, CASES = sys.argv[4].split(), sys.argv[5:]
@@ -135,6 +135,25 @@ def still(path, lead):
     return frames, same
 
 
+def profile(path, pid):
+    """Where the show thread, and the others together, spend their processor time."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import perf_names
+    with open("/proc/%d/maps" % pid) as f:
+        base = min(int(l.split("-")[0], 16) for l in f if l.rstrip().endswith("/freemixd"))
+    names, places = perf_names.Names(DAEMON), {True: collections.Counter(), False: collections.Counter()}
+    text = subprocess.run(["perf", "script", "-i", path, "-F", "tid,ip,sym,dso"], capture_output=True, text=True).stdout
+    for l in text.splitlines():
+        m = re.match(r"\s*(\d+)\s+([0-9a-f]+)\s+(.*?)\s*\((.*)\)", l)
+        if m:
+            places[int(m[1]) == pid][names.name(int(m[2], 16) - base) if m[4].endswith("/freemixd") else os.path.basename(m[4]) + " " + m[3]] += 1
+    for show in (True, False):
+        total = sum(places[show].values())
+        print("  profile, %s: %.2f cores" % ("the show thread" if show else "all other threads", total / 4990))
+        for name, n in places[show].most_common(24):
+            print("    %5.1f%% %s" % (100 * n / max(1, total), name[:230]))
+
+
 def run(w, h, fps, cpus):
     d = "%s/deep-%dx%d-%d-%d" % (WORK, w, h, fps, len(cpus))
     os.makedirs(d + "/home", 0o700)
@@ -161,7 +180,8 @@ def run(w, h, fps, cpus):
             if first is None and len(taken) == 2 and min(taken) > fps * 2:
                 first, begin, before, limit = taken, time.time(), usage(p.pid), time.time() + SECONDS
                 if perf:
-                    subprocess.Popen(["perf", "record", "-q", "-g", "-F", "499", "-o", perf, "-p", str(p.pid), "--", "sleep", "4"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    # Every thread; the one named like the process is the show.
+                    subprocess.Popen(["perf", "record", "-q", "-F", "499", "-o", perf, "-p", str(p.pid), "--", "sleep", "10"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             peak = max(peak, sum(x[1] for x in usage(p.pid).values()))
         if first is None or p.poll() is not None:
             print("FAILED to run %dx%d@%d: exit %s\n%s\n%s" % (w, h, fps, p.poll(), json.dumps(now)[:1500], open(d + "/log").read()[-2500:]))
@@ -172,6 +192,8 @@ def run(w, h, fps, cpus):
         if os.environ.get("DEEP_INPUTS"):
             print("  metrics:", " ".join(sorted(set(re.findall(r'"metric":"([a-z0-9_.]+)"', pace.stdout)))))
             print("  status:", json.dumps({k: v for k, v in now.items() if k not in ("destinations", "displays") and v})[:3500])
+        if perf:
+            profile(perf, p.pid)
         print("  ticks:", tick_words(pace.stdout) or (pace.stdout + pace.stderr)[:600])
     finally:
         if p.poll() is None:
@@ -193,7 +215,10 @@ def run(w, h, fps, cpus):
         ", ".join("%d of %d" % (same, n) for n, same in files), *[cores[k] for k in ("daemon", "decoders", "encoders")],
         *[after[k][1] for k in ("daemon", "decoders", "encoders")], peak, probe.get("codec_name"), probe.get("pix_fmt"), "exit %s %s" % (code, linear)), flush=True)
     late = [r["value"] for r in stats_rows(pace.stdout) if r["metric"] == "show.skipped"]
-    kept = code == 0 and late == [0] and not lost and not any(same for _, same in files) and probe.get("pix_fmt") == "yuv420p10le"
+    # A MultiView may repeat pictures, but only where the daemon says that it draws fewer.
+    shed = now.get("shedding") or {}
+    print("  gives way: %s | %s" % (shed or "nothing", "; ".join(re.findall(r"freemixd: (the show (?:is short|has time).*)", text)) or "said nothing"))
+    kept = code == 0 and late == [0] and not lost and not files[0][1] and (not files[1][1] or shed.get("taken", 0) > 0) and probe.get("pix_fmt") == "yuv420p10le"
     print("%s %dx%d@%d on %d CPUs" % ("kept" if kept else "NOT KEPT", w, h, fps, len(cpus)), flush=True)
     return kept
 

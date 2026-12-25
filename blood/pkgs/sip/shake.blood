@@ -1,0 +1,130 @@
+/// Keys for sound that two sides agree on the way of the sound itself (DTLS-SRTP, RFC 5763, 5764). Only fingerprints
+/// travel in SDP, so whoever reads the signalling learns nothing. We are always the DTLS server: the stack is the one
+/// that browser guests use, and it has no client.
+namespace freemix.sip
+
+/// Handshakes that one call may begin: they cost more than anything else a caller can ask for.
+priv const MAX_SHAKES: u64 = 32
+
+/// The lines that say how to reach us with DTLS.
+priv fn shake_lines(print: str, mux: bool) -> str { "a=fingerprint:${print}\r\na=setup:passive\r\n${if mux { "a=rtcp-mux\r\n" } else { "" }}" }
+
+priv fn shake_identity(seed: [u8], now_s: u64) -> Option<freemix.network.DtlsIdentity> {
+    let raw = seed.to_vec()
+    for b in sip_raw("certificate") { raw.push(b) }
+    let key = std.crypto.sha256(raw.view_of())
+    let serial: [u8; 8] = [0; 8]
+    let more = std.crypto.sha256(key)
+    for i in 0..8 { serial[i] = more[i] }
+    // Nobody looks at the days: the fingerprint is what counts.
+    freemix.network.DtlsIdentity.from_key(key, serial, now_s.saturating_sub(86_400), now_s + 3_650 * 86_400)
+}
+
+priv fn shake_place(a: std.sys.SocketAddr) -> freemix.network.RtcAddress {
+    match a {
+        .V4 { ip, port } => freemix.network.RtcAddress { v6: false, hi: 0, lo: ip.addr.to_u64(), port },
+        .V6 { ip, port, .. } => freemix.network.RtcAddress.v6(ip.hi, ip.lo, port),
+    }
+}
+
+/// The handshakes of one call at one port. Without `Show`: it holds keys.
+priv struct SipShake {
+    identity: freemix.network.DtlsIdentity
+    /// The certificate that their SDP promised.
+    print: freemix.network.WebrtcFingerprint
+    seed: Vec<u8>
+    made: u64 = 0
+    now: Option<freemix.network.DtlsServer> = .None
+    /// They begin anew, for instance after a hold. Until that is done the old keys go on.
+    next: Option<freemix.network.DtlsServer> = .None
+    guard: Option<SipGuard> = .None
+}
+
+/// `seed` is of this call and this port alone.
+priv fn shake_new(identity: freemix.network.DtlsIdentity, print: freemix.network.WebrtcFingerprint, seed: [u8]) -> SipShake {
+    SipShake { identity: identity.clone(), print: print.clone(), seed: seed.to_vec() }
+}
+
+/// Their certificate is another one from now on.
+priv fn shake_expect(mut s: SipShake, print: freemix.network.WebrtcFingerprint) {
+    s.print = print.clone()
+    s.now = .None
+    s.next = .None
+}
+
+priv fn shake_draw(mut s: SipShake, what: str) -> [u8; 32] {
+    let raw = s.seed.clone()
+    for k in 0..8 { raw.push((s.made >> (8 * k) & 255).to_u8()) }
+    for b in sip_raw(what) { raw.push(b) }
+    std.crypto.sha256(raw.view_of())
+}
+
+priv fn shake_server(mut s: SipShake) -> Option<freemix.network.DtlsServer> {
+    if s.made >= MAX_SHAKES { return .None }
+    s.made += 1
+    let random = shake_draw(mut s, "random")
+    let key = shake_draw(mut s, "exchange")
+    let cookie = shake_draw(mut s, "cookie")
+    let entropy = freemix.network.DtlsEntropy.from_bytes(random, key, cookie)?
+    .Some(freemix.network.DtlsServer.new(s.identity.clone(), s.print, move entropy))
+}
+
+/// A ClientHello in clear, which begins a handshake.
+priv fn shake_hello(bytes: [u8]) -> bool { bytes.len > 13 && bytes[0] == 22 && bytes[3] == 0 && bytes[4] == 0 && bytes[13] == 1 }
+
+/// DTLS and not RTP (RFC 7983).
+priv fn shake_is(bytes: [u8]) -> bool { bytes.len > 0 && bytes[0] >= 20 && bytes[0] <= 63 }
+
+priv fn shake_keys(server: freemix.network.DtlsServer) -> Option<SipGuard> {
+    let (back, out) = server.srtp()?
+    .Some(SipGuard { out: move out, back: move back })
+}
+
+priv fn shake_spent(server: Option<freemix.network.DtlsServer>) -> bool {
+    match server { .Some(s) => s.state() is .Failed | .Closed, .None => true }
+}
+
+/// Takes one datagram and says what to answer. `true` when new keys are there.
+priv fn shake_take(mut s: SipShake, now_ms: u64, from: std.sys.SocketAddr, bytes: [u8]) -> (Vec<Vec<u8>>, bool) {
+    let out: Vec<Vec<u8>> = []
+    let done = false
+    if shake_hello(bytes) {
+        let idle = match s.now { .Some(n) => n.state() == .Connected, .None => false }
+        if shake_spent(s.now) { s.now = shake_server(mut s) }
+        else if idle && shake_spent(s.next) { s.next = shake_server(mut s) }
+    }
+    let at = shake_place(from)
+    if s.now.take() is .Some(server) {
+        let got = server.receive(now_ms, at, bytes)
+        for d in got.datagrams { out.push(d.clone()) }
+        if got.event is .Connected { .. } {
+            s.guard = shake_keys(server)
+            done = true
+        }
+        s.now = .Some(move server)
+    }
+    if s.next.take() is .Some(server) {
+        let got = server.receive(now_ms, at, bytes)
+        for d in got.datagrams { out.push(d.clone()) }
+        if got.event is .Connected { .. } {
+            s.guard = shake_keys(server)
+            done = true
+            s.now = .Some(move server)
+        } else { s.next = .Some(move server) }
+    }
+    (out, done)
+}
+
+/// What is to be repeated.
+priv fn shake_tick(mut s: SipShake, now_ms: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if s.now.take() is .Some(server) {
+        for d in server.tick(now_ms).datagrams { out.push(d.clone()) }
+        s.now = .Some(move server)
+    }
+    if s.next.take() is .Some(server) {
+        for d in server.tick(now_ms).datagrams { out.push(d.clone()) }
+        s.next = .Some(move server)
+    }
+    out
+}

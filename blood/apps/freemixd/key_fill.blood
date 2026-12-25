@@ -74,6 +74,8 @@ pub struct KeyFillReport {
     pub reconnects: u64 = 0
     /// Counted over all takes; each is one fill and one key.
     pub pairs: u64 = 0
+    /// Of `pairs`: those that show the one before them again.
+    pub repeated: u64 = 0
     pub dropped: u64 = 0
     pub gaps: u64 = 0
     /// Of the current or last take.
@@ -115,6 +117,7 @@ priv struct KeyFillDesk {
     frame: Option<u64> = .None
     source_fault: Option<str> = .None
     pairs: u64 = 0
+    repeated: u64 = 0
     dropped: u64 = 0
     gaps: u64 = 0
 }
@@ -257,11 +260,11 @@ priv fn feed_key_fill(
             // Each stamp comes from its own picture, so the sink really checks them.
             let fill = freemix.live_sink.KeyFillStamp { generation: pair.generation, tick: pair.frame, pts_ns: pair.fill.pts_ns }
             let key = freemix.live_sink.KeyFillStamp { generation: pair.generation, tick: pair.frame, pts_ns: pair.key.pts_ns }
-            match s.offer(pair.fill.data, fill, pair.key.data, key, master) {
-                .Queued => desk.pairs += 1,
-                .Dropped => desk.dropped += 1,
-                _ => (),
-            }
+            let (sent, again) = s.repeats()
+            if s.offer(pair.fill.data, fill, pair.key.data, key, master) == .Dropped { desk.dropped += 1 }
+            let (now_sent, now_again) = s.repeats()
+            desk.pairs += now_sent - sent
+            desk.repeated += now_again - again
         },
         // Not even an empty pair fits this show's canvas or clock.
         .Err(_) => s.abort(),
@@ -365,7 +368,7 @@ priv fn describe_key_fill(desk: KeyFillDesk) -> Option<KeyFillReport> {
     let r = KeyFillReport {
         input: plan.source.input.value, state: kf_state(desk), reason: desk.fault.clone(), plane: desk.plane.clone(),
         source_fault: desk.source_fault.clone(), take: desk.take, reconnects: desk.reconnects, pairs: desk.pairs,
-        dropped: desk.dropped, gaps: desk.gaps,
+        repeated: desk.repeated, dropped: desk.dropped, gaps: desk.gaps,
     }
     if plan.matte is .Some(matte) { r.matte = .Some(matte.input.value) }
     let st = if desk.sink is .Some(s) { Option.Some(s.status()) } else { desk.last.clone() }

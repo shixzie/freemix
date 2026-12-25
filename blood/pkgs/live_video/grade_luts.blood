@@ -14,9 +14,29 @@ priv struct LutRow {
     table: freemix.color.LutTable
 }
 
+/// Pixels from which a grade's table is worth making: twice its tests. Stills
+/// and monitors are smaller, and always drawn step by step.
+priv const BAKE_LEAST: u64 = 400_000
+
+/// After so many pictures the grade is one that stays, and all cells are tried.
+priv const BAKE_SETTLES: u64 = 30
+
+priv struct BakedGrade {
+    plan: freemix.color.GradeBake
+    table: Vec<f32>
+    marks: Vec<u8>
+    /// Most of the picture lies in marked cells, so the steps alone are faster.
+    useless: bool
+    /// Pictures graded with it.
+    uses: u64
+    /// Of the tables of LUTs that it was made from.
+    generation: u64
+}
+
 priv struct DeepRow {
     grade: freemix.color.Grade
     made: freemix.color.DeepGrade
+    baked: Option<BakedGrade>
     used: u64
 }
 
@@ -91,7 +111,7 @@ priv fn GradeLuts.compiled(mut g: GradeLuts, grade: freemix.color.Grade) -> u64 
     }
     let made = freemix.color.DeepGrade.new(grade) catch { e => fail VideoError.Render(freemix.render.RenderError.Grade(e)) }
     g.compiles += 1
-    let row = DeepRow { grade: grade.clone(), made: move made, used: g.clock }
+    let row = DeepRow { grade: grade.clone(), made: move made, baked: .None, used: g.clock }
     if g.grades.len() < MAX_DEEP_GRADES {
         g.grades.push(move row)
         return g.grades.len() - 1
@@ -106,8 +126,44 @@ fn GradeLuts.grade_rgba8(mut g: GradeLuts, grading: freemix.model.ProjectGrading
     needs { Bands } fails { VideoError } {
     let at = g.compiled(grade)?
     let line = f.format.dims.width * 4
-    if g.place(grading, grade) is .Some(n) { let _ = Bands.codes(mut f.data, line, .DeepGrade { by: g.grades[at].made, lut: g.luts[n].table }) }
+    let place = g.place(grading, grade)
+    if f.data.len() / 4 >= BAKE_LEAST {
+        let known: Option<BakedGrade> = g.grades[at].baked.take()
+        if known is .Some(own) && own.generation != g.generation { known = .None }
+        g.grades[at].baked = if place is .Some(n) { baked_grade(g.grades[at].made, g.luts[n].table, g.generation, f.data, move known) }
+            else { baked_grade(g.grades[at].made, g.empty, g.generation, f.data, move known) }
+        if g.grades[at].baked is .Some(own) && !own.useless {
+            if place is .Some(n) { let _ = Bands.codes(mut f.data, line, .Baked { by: g.grades[at].made, lut: g.luts[n].table, plan: own.plan, table: own.table, marks: own.marks }) }
+            else { let _ = Bands.codes(mut f.data, line, .Baked { by: g.grades[at].made, lut: g.empty, plan: own.plan, table: own.table, marks: own.marks }) }
+            return
+        }
+    }
+    if place is .Some(n) { let _ = Bands.codes(mut f.data, line, .DeepGrade { by: g.grades[at].made, lut: g.luts[n].table }) }
     else { let _ = Bands.codes(mut f.data, line, .DeepGrade { by: g.grades[at].made, lut: g.empty }) }
+}
+
+/// The table of the whole grade, made by all workers. None if the grade is
+/// faster without one. `last` is what an earlier picture with this grade left:
+/// its table is kept, and only cells that no picture has used yet are tried.
+priv fn baked_grade(by: freemix.color.DeepGrade, lut: freemix.color.LutTable, generation: u64, pixels: [u8], move last: Option<BakedGrade>)
+    -> Option<BakedGrade> needs { Bands } {
+    if last is .Some(own) && own.uses > BAKE_SETTLES { return move last }
+    if !by.bakes(lut) { return .None }
+    let out = if last.take() is .Some(own) { move own } else {
+        let plan = by.bake_plan(lut)
+        let table: Vec<f32> = Vec.filled(plan.samples(), 0.0f32)
+        let _ = Bands.rows(mut table, plan.edge, .Bake { by, lut, plan })
+        BakedGrade { marks: Vec.filled(plan.samples() / 4, freemix.color.BAKE_UNTRIED), plan, table, useless: false, uses: 0, generation }
+    }
+    out.uses += 1
+    let seen: Vec<u32> = Vec.filled(out.marks.len(), 0u32)
+    let looked = out.plan.look(pixels, mut seen)
+    let whole = out.uses > BAKE_SETTLES
+    let _ = Bands.codes(mut out.marks, out.plan.edge, .BakeMarks { by, lut, plan: out.plan, table: out.table, seen, whole })
+    let marked: u64 = 0
+    for i in 0..seen.len() { if out.marks[i] != 0 { marked += seen[i].to_u64() } }
+    out.useless = marked * 10 > looked * 6
+    .Some(move out)
 }
 
 fn GradeLuts.grade_working(mut g: GradeLuts, grading: freemix.model.ProjectGrading, grade: freemix.color.Grade,

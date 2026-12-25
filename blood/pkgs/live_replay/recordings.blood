@@ -135,8 +135,9 @@ priv fn readable(mut w: Worker, r: freemix.replay.RecordingRef, frame: u64, run_
     let .Some(now) = freemix.record.now_file("${w.config.store.dir}/${NOW_DIR}", r.path) else { return whole }
     let .Ok(st) = (try std.sys.Fs.lstat(r.path)) else { return whole }
     if follow_movie(mut w, r.path, st) is .Some(movie) {
-        if movie.frames >= r.frames() + EDGE_FRAMES { return whole }
-        if movie.frames > frame + EDGE_FRAMES { return (movie_part(r, movie.at, movie.frames - EDGE_FRAMES), frame - run_in, 0) }
+        let have = movie.span(r.fps_num, r.fps_den)
+        if have >= r.frames() + EDGE_FRAMES { return whole }
+        if have > frame + EDGE_FRAMES { return (movie_part(r, movie.at, have - EDGE_FRAMES), frame - run_in, 0) }
     }
     let .Ok(at) = (try std.sys.Fs.lstat(now.path)) else { return whole }
     let .Some(id) = at.file_id() else { return whole }
@@ -179,7 +180,8 @@ priv fn recorded_file(mut w: Worker, m: freemix.record.SessionManifest, dir: str
     let frames = f.frames ?? 0
     let bytes = st.len
     if follow_movie(mut w, path, st) is .Some(movie) && movie.frames > 0 {
-        frames = if f.end is .Some(_) { std.num.min<u64>(movie.frames, f.frames ?? movie.frames) } else { movie.frames }
+        let have = movie.span(m.fps_num, m.fps_den)
+        frames = if f.end is .Some(_) { std.num.min<u64>(have, f.frames ?? have) } else { have }
         bytes = movie.at
         if !movie.codec.is_empty() { codec = movie.codec.clone() }
     } else if f.end is .None { bytes = 1 }
@@ -406,6 +408,7 @@ priv fn serve_captures(mut w: Worker, now_ns: u64)
     w.captures_ns = now_ns + RECORDED_RETRY_NS
     let waiting = std.mem.take(mut w.captures)
     for c in move waiting {
+        let before = disk_before(w)
         let got = try act_on(mut w, .CaptureRecorded { event: c.event.clone() })
         if got is .Err(.NotYet { .. }) && now_ns < c.until_ns {
             w.captures.push(move c)
@@ -413,7 +416,7 @@ priv fn serve_captures(mut w: Worker, now_ns: u64)
         }
         w.stale = true
         report_view(mut w, now_ns, true)
-        ReplayFeed.finish(c.ticket, match got { .Ok(d) => .Done(d), .Err(e) => .Failed(e) })
+        answer(mut w, c.ticket, match got { .Ok(d) => .Done(d), .Err(e) => .Failed(e) }, before)
     }
 }
 

@@ -90,7 +90,13 @@ priv struct AgentReplayEvent {
     @std.Json(omit_empty: true) bins: Vec<str> = []
     /// Angles whose place in time is only known to within some frames.
     @std.Json(omit_empty: true) approximate: Vec<AgentLooseAngle> = []
+    /// Those that play after the main one.
+    @std.Json(omit_empty: true) then_angles: Vec<str> = []
+    @std.Json(omit_empty: true) angle_texts: Vec<AgentAngleText> = []
 }
+
+@derive(std.Json)
+priv struct AgentAngleText { angle: str, text: str }
 
 @derive(std.Json)
 priv struct AgentLooseAngle { angle: str, frames: u32 }
@@ -617,6 +623,7 @@ priv fn agent_replay_events_data(s: freemix.protocol.ReplayStatusMessage, args: 
             main_angle: agent_replay_input_text(e.main_angle), tags: e.tags.map { t => remote_clean(t) }, rating: e.rating
             colour: if e.colour is .Some(c) { .Some(c.token()) } else { .None }, keeper: e.keeper, bins: e.bins.map { b => "${b}" }
             approximate: e.loose.map { x => AgentLooseAngle { angle: "${x.angle.value}", frames: x.frames } }
+            then_angles: agent_replay_inputs(e.more_angles), angle_texts: e.angle_texts.map { n => AgentAngleText { angle: "${n.angle.value}", text: remote_clean(n.text) } }
         })
     }
     agent_value(AgentReplayEvents { events, total: part.events, next: agent_replay_id(part.next_event) })?

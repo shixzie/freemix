@@ -107,7 +107,7 @@ priv const HZ_SIP_WORDS: [str; 20] = ["", "0", "1", "2", "3", "5", "7", "-1", "1
 
 test "hostile: a length that ends inside a character is refused, and so is a challenge with one in its name" {
     let text = "INVITE sip:a@b SIP/2.0\r\nVia: SIP/2.0/UDP h\r\nFrom: <sip:a@b>;tag=1\r\nTo: <sip:c@d>\r\nCall-ID: 1\r\nCSeq: 1 INVITE\r\nContent-Length: 1\r\n\r\né"
-    assert (try freemix.network.SipMessage.parse(sip_raw(text).view_of())) is .Err(.Malformed)
+    assert (try sip_read(sip_raw(text).view_of())) is .Err(.Malformed)
     assert SipChallenge.parse("Digesté realm=\"x\"") is .None
 }
 
@@ -119,10 +119,9 @@ test "hostile: 24000 damaged SIP messages are read or refused by the agent, the 
         let whole = sip_raw(sample)
         for n in 0..whole.len() {
             let _ = try sip_read(whole.view_of()[..n])
-            let _ = try freemix.network.SipMessage.parse(whole.view_of()[..n])
             // Every length for the same body.
             let lied = sample.replace("Content-Length: ", "Content-Length: ${n}\r\nX: ")
-            let _ = try freemix.network.SipMessage.parse(sip_raw(lied).view_of())
+            let _ = try sip_read(sip_raw(lied).view_of())
         }
     }
     let u = sq_agent(true)
@@ -132,12 +131,11 @@ test "hostile: 24000 damaged SIP messages are read or refused by the agent, the 
         let bytes = if round % 3 == 0 { hz_bend(mut m, sip_raw(text).view_of()) } else { sip_raw(text) }
         hz_begin(mut m)
         let ok = false
-        if (try freemix.network.SipMessage.parse(bytes.view_of())) is .Ok(read) {
+        if (try sip_read(bytes.view_of())) is .Ok(read) {
             ok = true
-            let _ = try freemix.network.PhoneOffer.parse(read.body)
             let _ = try SipSound.parse(read.body)
-            let _ = freemix.network.sip_display_name(read.header("from") ?? "")
-            let _ = SipUri.parse(freemix.network.sip_address(read.header("contact") ?? ""))
+            let _ = sip_display_name(read.header("from") ?? "")
+            let _ = SipUri.parse(sip_address(read.header("contact") ?? ""))
         }
         u.receive(round * 200, SipFlow { tcp: false, at: tk_at(if round % 5 == 0 { 9 } else { 1 }) }, bytes.view_of())
         let s = SipStream.new()
@@ -166,8 +164,8 @@ test "hostile: 20000 damaged challenges, addresses and sound descriptions are re
             1 => SipUri.parse(text) is .Some(_),
             2 => (try SipSound.parse(text)).is_ok(),
             _ => {
-                for one in sip_list(text) { let _ = freemix.network.sip_param(one, "tag"); let _ = freemix.network.sip_display_name(one); let _ = freemix.network.sip_user(one) }
-                freemix.network.sip_param(text, "expires") is .Some(_)
+                for one in sip_list(text) { let _ = sip_param(one, "tag"); let _ = sip_display_name(one); let _ = sip_user(one) }
+                sip_param(text, "expires") is .Some(_)
             }
         }
         hz_end(mut m, ok, 256 * 1024)

@@ -21,6 +21,12 @@ test "recorder routing: each armed slot gets its own format without exposing a p
     assert a.source_width == b.source_width && a.source_height == b.source_height
     assert a.container == "mp4" && b.container == "mkv"
     assert live.destinations[0].spec.recording.is_some() && live.destinations[1].spec.recording.is_none()
+    for slot in live.destinations { assert slot.spec.keyframe_s == 1 }
+    args.push("--record-keyframe-seconds=2")
+    let .Some(slower) = opt_serve(args)?.native else { assert false; return }
+    let other = new_media()
+    for n in 1..=2 { prepare_recorder(mut other, mut show, project, slower, n, "/takes", launch.recorder_formats, launch.record_tracks)? }
+    for slot in other.destinations { assert slot.spec.keyframe_s == 2 }
     let text = std.json.encode(status)
     assert !text.contains("hidden") && !text.contains("second.mkv") && !text.contains("/takes")
 }

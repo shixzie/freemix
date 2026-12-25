@@ -63,6 +63,8 @@ pub struct ImagesSpec {
     pub repeat: bool = true
     /// Slide `n` uses entry `n % len`. Empty keeps every slide still. Not for sequences.
     pub motions: Vec<ImageMotion> = []
+    /// Small pictures of the slides for whoever presents. None: only for a show that is not large.
+    pub thumbnails: Option<bool> = .None
     pub limits: ImageLimits = ImageLimits {}
 }
 
@@ -79,6 +81,7 @@ pub fn ImagesSpec.slideshow(config: freemix.model.SlideshowConfig, canvas: Canva
         transition: config.transition, transition_frames: config.transition_frames.to_u64()
         order: if config.random_order { .Random { seed: config.seed ?? seed } } else { .Ordered }
         repeat: config.loop_list, motions: config.motions.map { m => ImageMotion { from: image_focus(m.from), to: image_focus(m.to) } }
+        thumbnails: config.thumbnails, limits: ImageLimits { files: MAX_IMAGE_FILES }
     }
     let _ = image_geometry(spec)?
     spec

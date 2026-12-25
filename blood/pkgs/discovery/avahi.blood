@@ -56,7 +56,7 @@ priv fn avahi_state(log: str, exit: Option<freemix.process.ProcExit>, instance: 
         } else if line.starts_with("Server version: ") {
             let mark = "; Host name: "
             let at = std.text.find(line, mark) ?? line.len()
-            if at < line.len() { host = .Some(line[at + mark.len()..].clone()) }
+            if at < line.len() { host = .Some(freemix.types.text_from(line, at + mark.len())) }
         }
     }
     let .Some(code) = exit else {
@@ -99,7 +99,7 @@ priv fn avahi_host() -> str needs { std.sys.Env } fails { DiscoveryError } {
     let name = try { std.sys.Env.hostname()? } catch { _ => fail DiscoveryError.HostUnknown }
     let end = std.text.find(name, ".") ?? name.len()
     if end == 0 || name == "localhost" { fail DiscoveryError.HostUnknown }
-    "${name[0..end]}.local"
+    "${freemix.types.text_between(name, 0, end)}.local"
 }
 
 /// Avahi through its command-line publisher, `tool` being an absolute path or a name in

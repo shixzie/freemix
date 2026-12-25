@@ -2,6 +2,7 @@
 Package {
     name: "freemix.sip"
     deps: [
+        Dep { name: "freemix.types" }
         Dep { name: "freemix.network" }
     ]
     test_deps: [

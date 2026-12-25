@@ -45,6 +45,12 @@ pub fn WallLabelPainter.new(assets: TitleAssets, size_px: u32) -> Option<WallLab
     .Some(WallLabelPainter { metrics: TextMetrics.new(size), faces, masks: Map.new() })
 }
 
+/// The same with only the built-in letters when there is no face.
+pub fn WallLabelPainter.with_builtin(assets: TitleAssets, size_px: u32) -> WallLabelPainter {
+    if WallLabelPainter.new(assets, size_px) is .Some(made) { return move made }
+    WallLabelPainter { metrics: TextMetrics.new(std.num.max(8u32, std.num.min(32u32, size_px))), faces: [BUILTIN_FACE], masks: Map.new() }
+}
+
 /// The part of a label worth shaping, and whether anything was left out.
 fn wall_label_text(text: str) -> (str, bool) {
     let out: str = ""

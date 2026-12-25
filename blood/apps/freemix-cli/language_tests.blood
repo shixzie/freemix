@@ -2,10 +2,10 @@ namespace freemix_cli_main
 
 priv const LOCALE_HEAD: str = "msgid \"\"\nmsgstr \"\"\n\"Language: de\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\n"
 
-priv fn cli_run_in(tag: str, args: [str]) -> CliOutcome needs { std.sys.Fs, freemix.catalog.Catalogs } { cli_localized(args, run_cli(args.to_vec()), tag) }
+priv fn cli_run_in(tag: str, args: [str]) -> CliOutcome needs { std.sys.Fs, freemix.catalog.Catalogs } { provide { freemix.vetting.FileTrial.Off } { cli_localized(args, run_cli(args.to_vec()), tag) } }
 
 test "catalogs: every sentence of the CLI help is in Spanish" {
-    provide { freemix.catalog.Catalogs.BuiltIn, std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, freemix.catalog.Catalogs.BuiltIn, std.sys.MemFs } {
         let english = run_cli(["help"].to_vec())
         assert cli_run_in("en", ["help"]) == english
         let spanish = cli_run_in("es", ["help"]).stdout
@@ -82,7 +82,7 @@ test "catalogs: the CLI language comes from the option, then the environment" {
 }
 
 test "catalogs: JSON is the same bytes in every language" {
-    provide { freemix.catalog.Catalogs.BuiltIn, std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, freemix.catalog.Catalogs.BuiltIn, std.sys.MemFs } {
         assert run_cli(["new", "/s.freemix"].to_vec()).exit_code == 0
         for args in [["status", "/s.freemix", "--json"], ["status", "/none.freemix", "--json"], ["logical-output-list", "/s.freemix", "--json"]] {
             let plain = run_cli(args.to_vec())

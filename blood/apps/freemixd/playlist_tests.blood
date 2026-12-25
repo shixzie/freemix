@@ -75,7 +75,7 @@ test "native playlist: a clean decoder end follows the matching take once, after
 test "native playlist: re-cue an ended movie twice, hold on pause and advance only on delivered end triggers" {
     provide { NativeTestHost } {
         provide { freemix.process.Processes.Posix, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
-            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
                 if (try freemix.live_sink.Sinks.probe()).is_err() {
                     assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
                     return
@@ -104,7 +104,7 @@ test "native playlist: re-cue an ended movie twice, hold on pause and advance on
                 assert core.snapshot().inputs[0].movie
                 let media = std.sync.Mutex.new(move live)
                 defer { let _ = std.sync.Mutex.into_inner(move media) }
-                provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected } {
+                provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, MediaDriver.Connected } {
                     let held = 0u64
                     let delivered = [0u64, 0u64, 0u64].to_vec()
                     let start = 0u64

@@ -422,6 +422,35 @@ test "browser mixer: an absent or foreign authority shows no desk" {
     }
 }
 
+test "browser mixer: a microphone joins a group, shares, pauses and leaves, each time once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(3, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        let ctx = mix_ctx("/mixer")
+        let html = mix_text(mix_open(ctx, .Audio)?)
+        assert !mix_part(html, "strip-1").contains("mixer-share-out") && mix_part(html, "strip-1").contains("name='mic-group'") && !mix_part(html, "master").contains("name='mic-group'")
+        // The first makes the group, the second joins it.
+        assert mix_send(ctx, "${mix_body(html, "strip-1", "mixer-share-in")}&mic-group=2")?.status == 303
+        assert mix_send(ctx, "${mix_body(html, "strip-3", "mixer-share-in")}&mic-group=2")?.status == 303
+        let .Some(groups) = MixerProbe.show().mic_automix else { assert false; return }
+        assert groups.groups.len() == 1 && groups.groups[0].number == 2 && groups.groups[0].attack_us == .Some(5_000) && groups.groups[0].members.len() == 2
+        let shared = mix_text(mix_open(ctx, .Audio)?)
+        assert mix_part(shared, "strip-1").contains("mixer-share-off") && mix_part(shared, "strip-1").contains(" 2 · ") && !mix_part(shared, "strip-1").contains("name='mic-group'")
+        assert mix_send(ctx, mix_body(shared, "strip-1", "mixer-share-off"))?.status == 303
+        // The same press again finds it done.
+        let sent = MixerProbe.sent().len()
+        assert mix_send(ctx, mix_body(shared, "strip-1", "mixer-share-off"))?.status == 303 && MixerProbe.sent().len() == sent
+        assert MixerProbe.show().mic_automix is .Some(off) && !off.groups[0].members[0].enabled && off.groups[0].members[1].enabled
+        assert mix_send(ctx, mix_body(shared, "strip-1", "mixer-share-out"))?.status == 303
+        assert MixerProbe.show().mic_automix is .Some(left) && left.groups[0].members.len() == 1
+        // Out already, no group, a wrong group and Master.
+        assert mix_send(ctx, mix_body(shared, "strip-1", "mixer-share-on"))?.status == 409
+        for bad in ["${mix_body(html, "strip-2", "mixer-share-in")}&mic-group=9", mix_body(html, "strip-2", "mixer-share-in"), "${mix_body(html, "master", "mixer-share-in")}&mic-group=1"] {
+            assert mix_send(ctx, bad)?.status == 400
+        }
+        assert MixerProbe.show().mic_automix is .Some(end) && end.groups[0].members.len() == 1
+    }
+}
+
 test "browser mixer: groups are made, filled, played and deleted, each by the role that may" {
     provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(3, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
@@ -463,5 +492,35 @@ test "browser mixer: groups are made, filled, played and deleted, each by the ro
         assert mix_edit(ctx, "${gone}&confirm=yes")?.status == 409 && MixerProbe.show().strip_groups.groups[0].name == "Brass"
         assert mix_edit(ctx, "${std.text.replace(gone, "was=Band", "was=Brass")}&confirm=yes")?.status == 303
         assert freemix.engine.strip_group_members(MixerProbe.show(), 1).is_empty() && !mix_read(mix_open(ctx, .Admin)?).contains("<section id='group-1'")
+    }
+}
+
+priv fn mix_ceiling(html: str, op: str, more: str) -> str { "${std.text.replace(mix_body(html, "desk", op), "seen=", "seen=0")}${more}" }
+
+test "browser mixer: whoever mixes sets, lifts and gives back the ceilings of the outputs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(3, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        let ctx = mix_ctx("/mixer")
+        let html = mix_read(mix_open(ctx, .Audio)?)
+        assert html.contains("Output ceilings") && html.contains("id='ceiling-iso'") && html.contains("id='new-ceiling'")
+        let set = mix_ceiling(html, "mixer-ceiling-set", "&output=stream&was=off&ceiling=-1,5")
+        assert mix_send(ctx, set)?.header("Location") == .Some("/mixer?lang=en&live=0&done=1#ceiling-stream")
+        assert freemix.model.ceiling_of(MixerProbe.show().output_ceilings, .Stream, 1) == .Some(-1_500)
+        // Pressed twice it acts once, and another value from the old page is refused.
+        let sent = MixerProbe.sent().len()
+        assert mix_send(ctx, set)?.status == 303 && MixerProbe.sent().len() == sent
+        assert mix_send(ctx, mix_ceiling(html, "mixer-ceiling-set", "&output=stream&was=off&ceiling=-9"))?.status == 409
+        // An input's own one, and back to that of its kind.
+        assert mix_send(ctx, mix_ceiling(html, "mixer-ceiling-set", "&output-kind=iso&output-number=2&ceiling=-3"))?.status == 303
+        html = mix_read(mix_open(ctx, .Audio)?)
+        assert html.contains("ISO of input 2") && html.contains("-1.5 dBTP")
+        assert mix_send(ctx, mix_ceiling(html, "mixer-ceiling-follow", "&output=iso:2&was=-3000"))?.status == 303
+        assert mix_send(ctx, mix_ceiling(html, "mixer-ceiling-off", "&output=stream&was=-1500"))?.status == 303
+        assert freemix.model.ceiling_of(MixerProbe.show().output_ceilings, .Stream, 1).is_none() && freemix.model.ceiling_of(MixerProbe.show().output_ceilings, .Iso, 2).is_none()
+        for bad in ["&output=stream&was=off&ceiling=1", "&output=stream&was=off&ceiling=", "&output-kind=iso&output-number=x&ceiling=-1"] {
+            assert mix_send(ctx, mix_ceiling(html, "mixer-ceiling-set", bad))?.status == 422
+        }
+        assert mix_send(ctx, mix_ceiling(html, "mixer-ceiling-set", "&output=tape&was=off&ceiling=-1"))?.status == 400
+        assert mix_read(mix_open(Context { live: true, ..ctx }, .Audio)?).contains("id='ceiling-stream'")
     }
 }

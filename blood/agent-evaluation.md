@@ -58,6 +58,16 @@ cameras draw their picture numbers and each has a tone, so the recorded files sa
 The ten questions are then put to this show too. There, question 4 has an ISO lane to name, and question 10 stops
 with `code_stopped`, because the inputs fill more than two pages.
 
+## What an agent reads first
+
+The answer to `tools/list` is in every conversation, so its size counts. It has two tools, the rules, one line per
+namespace and a few signatures. A test keeps the description of `execute` at 12 KiB or less.
+
+| Launch | Two tools, with namespaces and signatures | The three tools before |
+| --- | --- | --- |
+| read-only | 8,960 bytes | 4,210 bytes |
+| every grant | 12,202 bytes | 4,326 bytes |
+
 ## Questions
 
 ### 1. The next cut
@@ -68,8 +78,8 @@ If the operator presses Cut now, which input leaves Program and which one replac
 The show gives only IDs; the names are in the input list.
 
 ```js
-const s = await fm.show.get({});
-const { items } = await fm.inputs.list({});
+const s = await tools.show.get({});
+const { items } = await tools.inputs.list({});
 const next = items.find(i => i.id === s.preview);
 const now = items.find(i => i.id === s.program);
 return `${next.name} replaces ${now.name}`;
@@ -84,13 +94,13 @@ Which cue would GO fire, and which input would its cut put on air? Answer as `Cu
 The list names the standby cue, the cue's steps say it cuts, and a cut takes the show's preview.
 
 ```js
-const { lists } = await fm.cues.list({});
+const { lists } = await tools.cues.list({});
 const ready = lists.find(l => l.standby != null);
-const sheet = await fm.cues.get({ list: ready.list });
+const sheet = await tools.cues.get({ list: ready.list });
 const cue = sheet.cues.find(c => c.cue === ready.standby);
 if (!cue.steps.includes('cut')) throw new Error('the standby cue does not cut');
-const s = await fm.show.get({});
-const input = await fm.inputs.get({ input: s.preview });
+const s = await tools.show.get({});
+const input = await tools.inputs.get({ input: s.preview });
 return `Cue ${cue.cue}: ${input.name}`;
 ```
 
@@ -103,8 +113,8 @@ Which cue needs project editing rights, and which kind of step does it have? Ans
 Rights are listed per cue, and the list ID has to be found first.
 
 ```js
-const { lists } = await fm.cues.list({});
-const sheet = await fm.cues.get({ list: lists[0].list });
+const { lists } = await tools.cues.list({});
+const sheet = await tools.cues.get({ list: lists[0].list });
 const cue = sheet.cues.find(c => c.needs.edit);
 return [cue.cue, cue.steps.join('+')];
 ```
@@ -119,10 +129,10 @@ Answer as `[name, place, lane state]`, where place is `program`, `preview` or `i
 The ISO desk knows only the input ID; the name and tally come from the input.
 
 ```js
-const iso = await fm.iso.status({});
+const iso = await tools.iso.status({});
 const lane = iso.lanes[0];
 if (!lane) throw new Error('no input has an ISO lane');
-const input = await fm.inputs.get({ input: lane.input });
+const input = await tools.inputs.get({ input: lane.input });
 return [input.name, input.live ? 'program' : input.preview ? 'preview' : 'idle', lane.state];
 ```
 
@@ -136,9 +146,9 @@ overlay?
 The mixer has the follow setting; the show and overlays say what is on air.
 
 ```js
-const s = await fm.show.get({});
-const overlays = await fm.overlays.list({});
-const mixer = await fm.mixer.get({});
+const s = await tools.show.get({});
+const overlays = await tools.overlays.list({});
+const mixer = await tools.mixer.get({});
 const shown = overlays.items.filter(o => o.active).map(o => o.source);
 return mixer.strips.filter(t => !t.muted && t.follow_video && t.input !== s.program && !shown.includes(t.input)).length;
 ```
@@ -153,8 +163,8 @@ state? Answer as `[requested, reported, ISO state]`.
 A missing report does not mean a stopped recorder, so requests and reports are counted apart.
 
 ```js
-const out = await fm.outputs.get({});
-const iso = await fm.iso.status({});
+const out = await tools.outputs.get({});
+const iso = await tools.iso.status({});
 const requested = out.recorders.filter(r => r.requested).length;
 const reported = out.recorders.filter(r => r.state != null).length;
 return [requested, reported, iso.state];
@@ -169,10 +179,10 @@ Which inputs are on no mix, on or queued for no overlay, and have no ISO lane? G
 No single method knows every use of an input.
 
 ```js
-const { items } = await fm.inputs.list({});
-const mixes = await fm.mixes.list({});
-const overlays = await fm.overlays.list({});
-const iso = await fm.iso.status({});
+const { items } = await tools.inputs.list({});
+const mixes = await tools.mixes.list({});
+const overlays = await tools.overlays.list({});
+const iso = await tools.iso.status({});
 return items
   .filter(i => !mixes.items.some(m => m.program === i.id || m.preview === i.id))
   .filter(i => !overlays.items.some(o => o.source === i.id || o.queue.includes(i.id)))
@@ -190,12 +200,12 @@ Give that revision, or `mixed`.
 Each call is its own session, so a combined answer is only safe when the identities agree.
 
 ```js
-const s = await fm.show.get({});
-const cues = await fm.cues.list({});
-const clocks = await fm.clocks.list({});
-const feeds = await fm.feeds.sources({});
-const buses = await fm.mixer.buses({});
-const scripts = await fm.scripts.list({});
+const s = await tools.show.get({});
+const cues = await tools.cues.list({});
+const clocks = await tools.clocks.list({});
+const feeds = await tools.feeds.sources({});
+const buses = await tools.mixer.buses({});
+const scripts = await tools.scripts.list({});
 const same = [cues, clocks, feeds, buses, scripts].every(d =>
   d.project === s.project && d.log === s.log && d.revision === s.revision);
 return same ? s.revision : 'mixed';
@@ -210,8 +220,8 @@ Which fresh data sources are not used by any title mapping? Give their IDs.
 The source list does not say who uses a source.
 
 ```js
-const { sources } = await fm.feeds.sources({});
-const { mappings } = await fm.feeds.mappings({});
+const { sources } = await tools.feeds.sources({});
+const { mappings } = await tools.feeds.mappings({});
 return sources
   .filter(f => f.status === 'fresh' && !mappings.some(m => m.source === f.source))
   .map(f => f.source);
@@ -227,11 +237,11 @@ Answer as `[name, gain]`.
 The second page starts at `next`, and the fader is on the mixer.
 
 ```js
-const first = await fm.inputs.list({ limit: 3 });
-const second = await fm.inputs.list({ limit: 3, offset: first.next });
+const first = await tools.inputs.list({ limit: 3 });
+const second = await tools.inputs.list({ limit: 3, offset: first.next });
 if (second.next != null) throw new Error('there are more pages');
 const last = second.items.at(-1);
-const mixer = await fm.mixer.get({});
+const mixer = await tools.mixer.get({});
 return [last.name, mixer.strips.find(t => t.input === last.id).gain_millidb];
 ```
 

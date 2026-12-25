@@ -457,7 +457,7 @@ pub struct WebrtcSdpCandidate {
 
 pub fn WebrtcSdpCandidate.parse(text: str) -> WebrtcSdpCandidate fails { WebrtcSdpError } {
     if !text.starts_with("candidate:") { fail WebrtcSdpError.InvalidCandidate }
-    WebrtcSdpCandidate.parse_value(text[10..])?
+    WebrtcSdpCandidate.parse_value(freemix.types.text_from(text, 10))?
 }
 
 pub fn WebrtcSdpCandidate.parse_value(value: str) -> WebrtcSdpCandidate fails { WebrtcSdpError } {
@@ -1185,12 +1185,12 @@ priv fn webrtc_split_spaces(text: str) -> Vec<str> {
     let i: u64 = 0
     while i < text.len() {
         if std.text.byte(text, i) == ' ' {
-            out.push(text[start..i].clone())
+            out.push(freemix.types.text_between(text, start, i))
             start = i + 1
         }
         i += 1
     }
-    out.push(text[start..text.len()].clone())
+    out.push(freemix.types.text_between(text, start, text.len()))
     out
 }
 
@@ -1231,7 +1231,7 @@ priv fn webrtc_ipv6_valid(text: str) -> bool {
 pub fn webrtc_validate_address(address: str) -> () fails { WebrtcSdpError } {
     if webrtc_ipv4_valid(address) || webrtc_ipv6_valid(address) { return }
     if address.ends_with(".local") && address.len() <= WEBRTC_MAX_HOSTNAME_BYTES {
-        let label = address[..address.len() - 6]
+        let label = freemix.types.text_between(address, 0, address.len() - 6)
         if !label.is_empty() {
             let ok = true
             let i: u64 = 0
@@ -1318,7 +1318,7 @@ pub fn WebrtcSdpParser.parse_root(text: str) -> WebrtcSdp fails { WebrtcSdpError
         fail WebrtcSdpError.TooLarge { actual: text.len(), maximum: WEBRTC_MAX_SDP_BYTES }
     }
     if !text.ends_with("\r\n") { fail WebrtcSdpError.MissingFinalCrlf }
-    let body = text[..text.len() - 2].clone()
+    let body = freemix.types.text_between(text, 0, text.len() - 2)
     let lines = body.split("\r\n")
     if lines.len() > WEBRTC_MAX_SDP_LINES {
         fail WebrtcSdpError.TooManyLines { maximum: WEBRTC_MAX_SDP_LINES }
@@ -1359,7 +1359,7 @@ pub fn WebrtcSdpParser.parse_root(text: str) -> WebrtcSdp fails { WebrtcSdpError
         if bad { fail WebrtcSdpError.MalformedLine { line: number } }
         let kind = bytes[0].to_u32()
         let kind_str = std.text.from_scalar(kind)
-        let value = line[2..].clone()
+        let value = freemix.types.text_from(line, 2)
         stage = parser.line(stage, number, kind_str, value)?
     }
     if !(stage is .MediaConnection || stage is .MediaBandwidth || stage is .MediaAttributes) {
@@ -1767,7 +1767,7 @@ priv fn webrtc_parse_bandwidth(value: str) -> u64 fails { WebrtcSdpError } {
 priv fn webrtc_trim_leading_spaces(text: str) -> str {
     let i: u64 = 0
     while i < text.len() && std.text.byte(text, i) == ' ' { i += 1 }
-    text[i..text.len()].clone()
+    freemix.types.text_between(text, i, text.len())
 }
 
 priv fn webrtc_parse_fmtp(params: str) -> Vec<WebrtcFmtpParam> fails { WebrtcSdpError } {

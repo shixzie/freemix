@@ -37,10 +37,14 @@ pub enum SurfaceDeskAction {
     /// Learning ends by itself when nobody has asked for a while.
     Learn { midi: str }
     LearnEnd
+    /// Sends every lamp, display and motor its state again.
+    Refresh
     Bind { version: str, row: SurfaceDeskRow }
     Unbind { version: str, device: str, kind: str, control: str }
     /// Adds a MIDI device, or changes the one with this id.
     Device { version: str, id: str, midi: str, role: str }
+    /// Of a Stream Deck, 1 to 100 percent.
+    Brightness { version: str, id: str, percent: u8 }
     /// Removes a device with all its rows.
     Remove { version: str, id: str }
     /// Replaces a device by a ready-made layout. `skip` leaves out the first
@@ -121,7 +125,7 @@ pub fn SurfaceDeskRequest.validate(req: SurfaceDeskRequest) fails { WireError } 
     validate_request_id(req.request_id)?
     validate_retry_key(req.retry_key)?
     match req.action {
-        .List { .. } | .LearnEnd => (),
+        .List { .. } | .LearnEnd | .Refresh => (),
         .Learn { midi } => surface_word(midi, "midi", MAX_SURFACE_DESK_NAME)?,
         .Bind { version, row } => {
             surface_word(version, "version", 16)?
@@ -138,6 +142,11 @@ pub fn SurfaceDeskRequest.validate(req: SurfaceDeskRequest) fails { WireError } 
             surface_word(id, "id", 64)?
             surface_word(midi, "midi", MAX_SURFACE_DESK_NAME)?
             surface_word(role, "role", 16)?
+        },
+        .Brightness { version, id, percent } => {
+            surface_word(version, "version", 16)?
+            surface_word(id, "id", 64)?
+            if percent < 1 || percent > 100 { fail bad_surfaces("percent") }
         },
         .Remove { version, id } => {
             surface_word(version, "version", 16)?

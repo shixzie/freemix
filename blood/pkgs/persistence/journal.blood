@@ -1002,11 +1002,18 @@ pub fn recover_bundle(root: str, heal: bool = true) -> RecoveredState needs { st
     for i in 0..scan.warnings.len() {
         warnings.push(scan.warnings[i].clone())
     }
+    let later: u64 = 0
+    for record in scan.records { if record.sequence > manifest.applied_sequence { later += 1 } }
     for i in 0..scan.records.len() {
         let record = scan.records[i]
         if record.sequence > manifest.applied_sequence {
             if record.project_delta is .Some(delta) {
-                project = apply_project_delta(project, delta)?
+                project = apply_project_delta(project, delta) catch {
+                    _ => fail PersistenceError.JournalStep {
+                        sequence: record.sequence, revision: record.revision,
+                        checkpoint: manifest.applied_revision ?? scan.checkpoint_revision, later,
+                    }
+                }
             } else if record.progress is .Some(mark) {
                 if project_digest(project)? != mark.project_sha256 { fail invalid_progress() }
                 verify_progress(project, mark)?

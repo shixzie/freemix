@@ -4,13 +4,13 @@ namespace freemixd_main
 
 /// Real FFmpeg for every output. The one for `web2` ignores SIGTERM and SIGINT, and when FFmpeg is done
 /// it stays with all its pipes open, as a child stuck on a dead disk or network does.
-priv const OGH_ENCODER: str = "#!/bin/sh\ncase \"$$PWD\" in\n*/web2) trap '' TERM INT HUP; ffmpeg \"$$@\"; sleep 98765 ;;\n*) exec ffmpeg \"$$@\" ;;\nesac\n"
+priv const OGH_ENCODER: str = "#!/bin/sh\ncase \"$$PWD\" in\n*/web2) trap '' TERM INT HUP; ffmpeg \"$$@\"; sleep 98765.OGH ;;\n*) exec ffmpeg \"$$@\" ;;\nesac\n"
 
 /// `state arguments` of every process that is ours by its arguments or is our dead child.
-priv const OGH_LOOK: str = "for p in /proc/[0-9]*; do s=$$(sed 's/.*) //' $$p/stat 2>/dev/null) || continue; set -- $$s; a=$$(tr '\\0' ' ' < $$p/cmdline 2>/dev/null); case \"$$1 $$a\" in *98765*) echo \"$$1 $$a\" ;; Z*) [ \"$$2\" = \"$$PPID\" ] && echo \"zombie of ours\" ;; esac; done; true"
+priv const OGH_LOOK: str = "for p in /proc/[0-9]*; do s=$$(sed 's/.*) //' $$p/stat 2>/dev/null) || continue; set -- $$s; a=$$(tr '\\0' ' ' < $$p/cmdline 2>/dev/null); case \"$$1 $$a\" in *98765.OGH*) echo \"$$1 $$a\" ;; Z*) [ \"$$2\" = \"$$PPID\" ] && echo \"zombie of ours\" ;; esac; done; true"
 
-priv fn ogh_look() -> str needs { std.sys.Process } fails { std.sys.IoError } {
-    let out = av_tool("sh", ["-c", OGH_LOOK].to_vec(), 65_536)?
+priv fn ogh_look(mine: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = av_tool("sh", ["-c", std.text.replace(OGH_LOOK, "OGH", mine)].to_vec(), 65_536)?
     let lines: Vec<str> = []
     for line in std.text.split(std.text.from_utf8_lossy(out.stdout), "\n") {
         // The looking shell has the number in its own arguments.
@@ -26,9 +26,11 @@ test "output group: a stop ends an encoder that ignores signals at its deadline,
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
         let encoder = "${dir}/encoder"
-        std.sys.Fs.write(encoder, std.bytes.of_str(OGH_ENCODER))?
+        // The look goes over the whole machine, where this test may run more than once at a time.
+        let mine = "${std.sys.Clock.now()}"
+        std.sys.Fs.write(encoder, std.bytes.of_str(std.text.replace(OGH_ENCODER, "OGH", mine)))?
         let _ = av_tool("chmod", ["755", encoder.clone()].to_vec(), 64)?
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig { ffmpeg: encoder.clone() }) } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig { ffmpeg: encoder.clone() }) } {
             let caps = try freemix.live_sink.Sinks.probe()
             if !(caps is .Ok(c) && c.hls && c.x264) {
                 assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
@@ -63,7 +65,7 @@ test "output group: a stop ends an encoder that ignores signals at its deadline,
                 }
                 if busy == [2] && others == 0 {
                     others = took
-                    hung = ogh_look()?.contains("sleep 98765")
+                    hung = ogh_look(mine)?.contains("sleep 98765.${mine}")
                 }
                 if busy.is_empty() { last = took; break }
                 std.sys.Clock.sleep(std.time.millis(5))
@@ -82,7 +84,7 @@ test "output group: a stop ends an encoder that ignores signals at its deadline,
             // What swept behind an ended child is itself reaped when the next one starts or ends.
             std.sys.Clock.sleep(std.time.millis(300))
             let _ = freemix.process.Processes.start(freemix.process.ProcSpec { program: "/bin/sleep", args: ["9"] })?
-            assert ogh_look()? == ""
+            assert ogh_look(mine)? == ""
         }
     } }
 }

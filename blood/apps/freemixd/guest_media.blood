@@ -81,7 +81,7 @@ priv fn guest_media_exchange(req: http.Request, sound: bool) -> Vec<u8>
     freemix.guest.media_picture_answer(back)
 }
 
-priv fn guest_media_route(path: str, req: http.Request) -> http.Response needs { freemix.guest.MediaLinks, freemix.guest_media.GuestRtc } {
+priv fn guest_media_route(path: str, req: http.Request) -> http.Response needs { freemix.guest.MediaLinks, freemix.guest_media.GuestRtc, freemix.web_access.ClientAddress } {
     if path.starts_with(GUEST_RTC_PATH) { return guest_rtc_route(path, req) }
     if path == "/v1/guest/media/open" || path == "/v1/guest/media/close" {
         if guest_blocked(req) is .Some(answer) { return answer }
@@ -116,7 +116,7 @@ priv fn guest_audio_file(req: http.Request) -> http.Response {
 /// Serves the media. Mount it outside `GuestPage(tls)`, which needs
 /// `GuestMediaHost`, and directly inside `WebBoundary`. Without TLS it answers
 /// 503 and reads nothing.
-priv layer GuestMediaRoutes(tls: bool): http.App needs { http.App, freemix.guest.MediaLinks, freemix.guest_media.GuestRtc } {
+priv layer GuestMediaRoutes(tls: bool): http.App needs { http.App, freemix.guest.MediaLinks, freemix.guest_media.GuestRtc, freemix.web_access.ClientAddress } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         b.add(.Get, GUEST_AUDIO_PATH, b.len().to_u32())?

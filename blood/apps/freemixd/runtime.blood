@@ -19,6 +19,14 @@ pub struct DaemonTickSummary {
 /// `freemix.ingress.Authority`, so shutdown checkpointing saves the exact
 /// mutated state without a second in-memory copy.
 pub service DaemonMaintenance {
+    /// The four calls of `Authority`, for the layer that wraps it: needing both services costs the compiler twice.
+    fn show_handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest)
+        -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError }
+    fn show_submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError }
+    fn show_snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError }
+    fn show_events(after_revision: u64, max_batches: u64)
+        -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError }
     fn revision() -> u64
     fn plan_files(files: [ImportFile], caller: freemix.ingress.CallerContext,
         request: freemix.protocol.CommandMessage, now: u64) -> Result<ImportRequest, freemix.protocol.CommandResult>
@@ -30,6 +38,7 @@ pub service DaemonMaintenance {
     /// What of a client's message a child should read before this process does.
     fn input_trial(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage) -> Option<freemix.control.InputTrial>
     fn offer_input_fault(fault: Option<freemix.control.InputFault>)
+    fn offer_stored_module(_sha256: Option<str>) {}
     fn append_uncertain() -> bool
     fn progress() -> Option<ProgressWork>
     fn script_files(last: bool) -> Option<freemix.control.ScriptDiskWork>
@@ -51,11 +60,15 @@ pub service DaemonMaintenance {
     fn page_view(input: u64) -> Option<PageView>
     /// Puts a guest on an input, as a producer's order would.
     fn place_guest(guest: u64, input: u64) -> bool
+    /// A telephone key of a guest whose keys an operator allowed, for the triggers of the guest's input.
+    fn guest_key(guest: u64, key: str)
     fn meters() -> AudioStatus
     fn media_status() -> MediaStatus
     fn display_settings() -> freemix.protocol.DisplaySettings
     fn replay_sample(reels: bool) -> Option<freemix.protocol.ServerMessage>
     fn mix_sample() -> Option<freemix.protocol.ServerMessage>
+    /// Whether a recorder has begun a take, opened its files or been refused since the last call.
+    fn recorder_news() -> bool
     fn meter_sample() -> Option<freemix.protocol.ServerMessage>
     fn availability_sample() -> Option<freemix.protocol.ServerMessage>
     fn service_media(draining: bool) -> bool
@@ -68,9 +81,34 @@ pub service DaemonMaintenance {
 /// Production single-writer authority layer over a recovered/created
 /// `ControlCore` with the real persistence journal + `AuthGate` policy, plus
 /// the maintenance operations used for bounded graceful shutdown.
+priv fn show_handshake_of(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>,
+    caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest)
+    -> freemix.ingress.HandshakeReply {
+    state.with { core =>
+        let reply = freemix.control.control_handshake_core(core, caller, req)
+        if reply.initial is .Some(.SnapshotData(data)) {
+            let snapshot = data.clone()
+            apply_output_status(mut snapshot, media.with { live => describe_media(live) })
+            snapshot.set_freezes(read_freezes(core, media))
+            reply.initial = .Some(.SnapshotData(move snapshot))
+        }
+        move reply
+    }
+}
+
+priv fn show_snapshot_of(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>)
+    -> freemix.protocol.SnapshotMessage {
+    state.with { core =>
+        let snapshot = core.snapshot()
+        apply_output_status(mut snapshot, media.with { live => describe_media(live) })
+        snapshot.set_freezes(read_freezes(core, media))
+        move snapshot
+    }
+}
+
 pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: MediaState):
-    freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
-    freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.GradePreviewHost, freemix.server.ProductionHost, freemix.server.PtzHost, SurfaceShow, SurfaceReplay, TimecodeLine,
+    freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.ShowHost,
+    freemix.server.TitlePreviewHost, freemix.server.ProductionHost, SurfaceShow, SurfaceReplay, TimecodeLine,
     freemix.gateway.TallySource
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk,
         TitlePreviewQueue, GradePreviewQueue, LutQueue, DeckQueue, DataFeeds, SocialDesk, DiscFeeds, GuestStudio, freemix.ptz.PtzDesk, freemix.playback.LiveClips, ZoneFiles, StatisticsDesk, TelestratorDesk, SurfaceBook, Admissions, Vetting } {
@@ -104,7 +142,23 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { core => freemix.api.vmix_show_playlist(freemix.engine.authority_show_view(core.engine)) }
     }
 
-    fn show_facts() -> freemix.server.ShowFacts { state.with { core => vmix_show_facts(core) } }
+    fn show_facts() -> freemix.server.ShowFacts {
+        state.with { core =>
+            let out = vmix_show_facts(core)
+            out.guests = media.with { live => vmix_guest_inputs(live) }
+            move out
+        }
+    }
+
+    fn keep_file(file: freemix.server.KeptFile) -> Option<Result<(), str>> {
+        let room = StatisticsDesk.takes_file()?
+        if !room { return .Some(.Err("the last file is still being written")) }
+        let made = state.with { core => station_file(media, core, file) }
+        match move made {
+            .Ok(made) => .Some(if StatisticsDesk.keep_file(move made) { .Ok(()) } else { .Err("the last file is still being written") }),
+            .Err(why) => .Some(.Err(why)),
+        }
+    }
 
     fn deck_order(caller: freemix.ingress.CallerContext, order: freemix.server.ReplayDeckOrder) -> Option<freemix.server.ReplayDeckStart> {
         state.with { core => vmix_deck_order(media, core, caller, order) }
@@ -127,21 +181,10 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn motion_result(ticket: u64) -> freemix.live_replay.ReplayMotionResult { freemix.live_replay.motion_result(ticket) }
 
-    fn handshake(
-        caller: freemix.ingress.CallerContext,
-        req: freemix.protocol.HandshakeRequest,
-    ) -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
-        state.with { core =>
-            let reply = freemix.control.control_handshake_core(core, caller, req)
-            if reply.initial is .Some(.SnapshotData(data)) {
-                let snapshot = data.clone()
-                apply_output_status(mut snapshot, media.with { live => describe_media(live) })
-                snapshot.set_freezes(read_freezes(core, media))
-                reply.initial = .Some(.SnapshotData(move snapshot))
-            }
-            move reply
-        }
-    }
+    fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest)
+        -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } { show_handshake_of(state, media, caller, req) }
+    fn show_handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest)
+        -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } { show_handshake_of(state, media, caller, req) }
 
     fn submit(
         caller: freemix.ingress.CallerContext,
@@ -150,19 +193,18 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         submit_peer(state, media, caller, cmd, .None)?
     }
 
-    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
-        state.with { core =>
-            let snapshot = core.snapshot()
-            apply_output_status(mut snapshot, media.with { live => describe_media(live) })
-            snapshot.set_freezes(read_freezes(core, media))
-            move snapshot
-        }
-    }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { show_snapshot_of(state, media) }
+    fn show_snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { show_snapshot_of(state, media) }
 
     fn events_page(
         after_revision: u64,
         max_batches: u64,
     ) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        freemix.control.control_events_page(state, after_revision, max_batches)
+    }
+    fn show_submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { submit_peer(state, media, caller, cmd, .None)? }
+    fn show_events(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
         freemix.control.control_events_page(state, after_revision, max_batches)
     }
 
@@ -180,10 +222,11 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         -> Option<freemix.protocol.MixerDeskMessage> {
         state.with { core =>
             let reply = freemix.control.editor_mixer(core, caller, request)
-            if reply is .Some(page) && !page.heard.is_empty() {
+            if reply is .Some(page) && (!page.heard.is_empty() || page.shares.is_some()) {
                 let rows = page.heard.clone()
-                media.with { live => note_heard(live, freemix.engine.authority_show_view(core.engine), mut rows) }
-                reply = .Some(freemix.protocol.MixerDeskMessage { heard: move rows, ..page.clone() })
+                let shares = page.shares.clone()
+                media.with { live => note_strips(live, freemix.engine.authority_show_view(core.engine), mut rows, mut shares) }
+                reply = .Some(freemix.protocol.MixerDeskMessage { heard: move rows, shares: move shares, ..page.clone() })
             }
             reply
         }
@@ -362,6 +405,11 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { core => media.with { mut live => .Some(answer_page_desk(mut live, core, caller, request)) } }
     }
 
+    fn slides_page(caller: freemix.ingress.CallerContext, request: freemix.protocol.SlideshowSlidesRequest)
+        -> Option<Result<freemix.protocol.SlideshowSlidesMessage, freemix.protocol.CommandResult>> {
+        state.with { core => media.with { live => .Some(answer_slides(live, core, caller, request)) } }
+    }
+
     fn page_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
         -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> {
         state.with { core => media.with { mut live => .Some(answer_page_desk(mut live, core, caller, request)) } }
@@ -532,6 +580,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn offer_input_fault(fault: Option<freemix.control.InputFault>) { state.with { mut core => core.offer_input_fault(fault) } }
+    fn offer_stored_module(sha256: Option<str>) { state.with { mut core => core.offer_stored_module(sha256) } }
 
     fn append_uncertain() -> bool { state.with { core => core.append_uncertain() } }
 
@@ -594,6 +643,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn page_view(input: u64) -> Option<PageView> { read_page_view(media, input) }
     fn room_sheet() -> RoomSheet { state.with { core => read_room(media, core) } }
     fn place_guest(guest: u64, input: u64) -> bool { media.with { mut live => GuestStudio.place(mut live, guest, input) } }
+    fn guest_key(guest: u64, key: str) { state.with { mut core => media.with { live => observe_trigger_key(mut core, live, guest, key) } } }
 
     fn room_desk(caller: freemix.ingress.CallerContext, recall: Option<freemix.protocol.PtzCommand>, now_ms: u64) -> RoomDeskPage {
         state.with { core => room_desk_page(core, caller, recall, now_ms) }
@@ -638,6 +688,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn meter_sample() -> Option<freemix.protocol.ServerMessage> {
         state.with { core => meter_report(core, media) }
     }
+
+    fn recorder_news() -> bool { media.with { mut live => recorder_news(mut live) } }
 
     fn mix_sample() -> Option<freemix.protocol.ServerMessage> {
         state.with { core =>
@@ -805,6 +857,13 @@ priv fn start_sockets(ports: freemix.session_io.Ports, role: VmixTcpRole = .Oper
     let _ = freemix.server.SessionServer.mark_ready()?
 }
 
+/// Once a second, and at once when there is news.
+priv fn report_due(mut next: u64, now_ms: u64, news: bool) -> bool {
+    if now_ms < next && !news { return false }
+    next = now_ms.saturating_add(1000)
+    true
+}
+
 priv layer SessionTicker(server: freemix.protocol.ServerIdentity): http.Ticker needs { http.Ticker, freemix.session_io.ControlDoor, freemix.session_io.SessionIo, DaemonMaintenance } {
     let next_report: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     let next_mix: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
@@ -829,12 +888,9 @@ priv layer SessionTicker(server: freemix.protocol.ServerIdentity): http.Ticker n
             if mix_due && DaemonMaintenance.meter_sample() is .Some(sample) {
                 freemix.session_io.SessionIo.publish_status(sample, now_ms)
             }
-            let due = peers > 0 && next_report.with { mut next =>
-                if now_ms < next { false } else {
-                    next = now_ms.saturating_add(1000)
-                    true
-                }
-            }
+            // Whoever started a recording waits for its outcome.
+            let news = DaemonMaintenance.recorder_news()
+            let due = peers > 0 && next_report.with { mut next => report_due(mut next, now_ms, news) }
             if due {
                 let media = DaemonMaintenance.media_status()
                 publish_outputs(server, media, now_ms)

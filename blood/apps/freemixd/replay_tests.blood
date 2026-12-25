@@ -73,28 +73,28 @@ test "replay: the daemon drains a disconnected operator's disk command before ch
         let op = freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role: .Operator }
         let mark = replay_call("replay-in", .MarkIn)
         provide { freemix.process.Processes.Posix, freemix.live_replay.ReplayDesk.Live(c.clone()) } {
-            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
                 freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
                 let live = prepare_media(mut core, options)?
                 live.replay = .Some(move session)
-                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
+                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
                     let end = scope {
                         let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }
                         assert replay_ready()
                         let now = std.sys.Clock.now() / 1_000_000
                         for i in 1..=6 { let _ = DaemonMaintenance.tick(i, now + i * 33) }
-                        assert freemix.server.ReplayHost.execute(op, mark, now + 201) is .Pending
+                        assert freemix.server.ShowHost.execute(op, mark, now + 201) is .Pending
                         freemix.live_replay.ReplayDesk.shutdown()
                         assert DaemonMaintenance.service_media(true)
                         std.tasks.Task.join(move worker)
                     }
                     assert end.is_ok()
-                    let replies = freemix.server.ReplayHost.completed(std.sys.Clock.now() / 1_000_000)
+                    let replies = freemix.server.ShowHost.completed(std.sys.Clock.now() / 1_000_000)
                     assert replies.len() == 1 && replies[0].caller == op && replies[0].result is .Accepted { revision: 0, .. }
                     let status = DaemonMaintenance.media_status()
                     assert status.replay is .Some(info) && info.stored_frames == 12 && info.pending_commands == 0 && info.phase == "stopped"
                     assert !std.json.encode(status).contains(dir)
-                    let report = freemix.server.ReplayHost.status("after", false)
+                    let report = freemix.server.ShowHost.status("after", false)
                     assert report is .Some(.ReplayStatus(r)) && r.request_id == .Some("after") && r.mark_in.is_some() && r.storage.is_some()
                     assert DaemonMaintenance.replay_sample(true) is .Some(.ReelStatus(r)) && r.request_id.is_none()
                     assert DaemonMaintenance.checkpoint()? == 0

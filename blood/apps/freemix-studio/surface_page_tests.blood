@@ -173,7 +173,7 @@ test "surface profiles: Studio's page has a tag, title, help and reason for ever
 }
 
 test "surface profiles: Studio starts the daemon with this console's file, but never with one that would stop the show" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs, std.sys.Stdio.Capture } {
         let vars: Vec<(str, str)> = [("HOME", "/home/op")]
         let path = "/home/op/Library/Application Support/FreeMix/control-surfaces.json"
         assert studio_surface_file(vars, true) == .Some(path.clone()) && studio_surface_file([], true).is_none()

@@ -32,7 +32,7 @@ priv fn test_list_project() -> freemix.model.Project fails { BootError } {
 test "native list: crossfade two readers, journal automatic steps, cue first paused, then navigate manually" {
     provide { NativeTestHost } {
         provide { freemix.process.Processes.Posix, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
-            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
                 if (try freemix.live_sink.Sinks.probe()).is_err() {
                     assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
                     return
@@ -53,7 +53,7 @@ test "native list: crossfade two readers, journal automatic steps, cue first pau
                 assert freemix.live_source.Sources.list().len() == 2
                 let media = std.sync.Mutex.new(move live)
                 defer { let _ = std.sync.Mutex.into_inner(move media) }
-                provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected } {
+                provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, MediaDriver.Connected } {
                     let purple = false
                     let blue = false
                     let red = false

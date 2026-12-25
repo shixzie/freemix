@@ -3,6 +3,7 @@
 Package {
     name: "freemix.discovery"
     deps: [
+        Dep { name: "freemix.types" }
         Dep { name: "freemix.process", allow_ffi: true }
     ]
     ffi: Ffi {

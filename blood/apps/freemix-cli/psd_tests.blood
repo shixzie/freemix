@@ -57,17 +57,21 @@ priv fn psd_fixture(names: [str], blend: str) -> Vec<u8> {
 
 /// Runs the command the way `run_cli` will once it is mounted.
 priv fn psd_run(args: [str]) -> CliOutcome needs { std.sys.Fs } {
-    match (try parse_psd_cli(args)) {
-        .Err(e) => CliOutcome.failure(2, e.message),
-        .Ok(call) => try { run_psd_cli(call)? } catch { e => CliOutcome.failure(e.code, e.message) },
+    provide { freemix.vetting.FileTrial.Off } {
+        match (try parse_psd_cli(args)) {
+            .Err(e) => CliOutcome.failure(2, e.message),
+            .Ok(call) => try { run_psd_cli(call)? } catch { e => CliOutcome.failure(e.code, e.message) },
+        }
     }
 }
 
 priv fn psd_rig() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    assert run_cli(["new", "Show.freemix"]).exit_code == 0
-    std.sys.Fs.make_dir_all("/art")?
-    std.sys.Fs.write_atomic("/art/Lower Third.psd", psd_fixture(["Bar", "Logo"], "norm"))?
-    "Show.freemix"
+    provide { freemix.vetting.FileTrial.Off } {
+        assert run_cli(["new", "Show.freemix"]).exit_code == 0
+        std.sys.Fs.make_dir_all("/art")?
+        std.sys.Fs.write_atomic("/art/Lower Third.psd", psd_fixture(["Bar", "Logo"], "norm"))?
+        "Show.freemix"
+    }
 }
 
 priv fn psd_asset(root: str, uri: str) -> Vec<u8> needs { std.sys.Fs }
@@ -101,7 +105,7 @@ test "psd cli: arguments are bounded, unrepeated and complete" {
 }
 
 test "psd cli: a real title lands in the bundle and draws after reopening" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let p = psd_rig()?
         let out = psd_run(["psd-import", p.clone(), "/art/Lower Third.psd", "--expect", "0"])
         assert out.stderr == "" && out.exit_code == 0
@@ -135,7 +139,7 @@ test "psd cli: a real title lands in the bundle and draws after reopening" {
 }
 
 test "psd cli: retries save once and reused keys, names and numbers collide" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let p = psd_rig()?
         let first = ["psd-import", p.clone(), "/art/Lower Third.psd", "--key", "one", "--json"].to_vec()
         let report = std.json.decode<PsdCliReport>(psd_run(first).stdout)?
@@ -159,7 +163,7 @@ test "psd cli: retries save once and reused keys, names and numbers collide" {
 }
 
 test "psd cli: padlocks refuse before any asset is stored" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let p = psd_rig()?
         let project = load_session(p)?.project
         project.locked = true
@@ -168,7 +172,7 @@ test "psd cli: padlocks refuse before any asset is stored" {
         assert held.exit_code == 1 && held.stderr.contains("the project padlock is engaged")
         assert !std.sys.Fs.exists("${p}/assets")? && load_session(p)?.project.inputs.len() == 4
     }
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let p = psd_rig()?
         let project = load_session(p)?.project
         // Unrelated padlocks do not matter while one input is unlocked.
@@ -180,7 +184,7 @@ test "psd cli: padlocks refuse before any asset is stored" {
 }
 
 test "psd cli: the added input is one undoable edit" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let show = load_session(psd_rig()?)?.show
         let command = psd_command(show, input_id(7), "Bar", "asset://aa/bb")?
         let added = freemix.engine.step(show, command)
@@ -191,7 +195,7 @@ test "psd cli: the added input is one undoable edit" {
 }
 
 test "psd cli: bad sources and busy projects change nothing" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let p = psd_rig()?
         std.sys.Fs.write_atomic("/art/bad.psd", b"8BPS")?
         std.sys.Fs.write_atomic("/art/empty.psd", [])?

@@ -148,7 +148,7 @@ priv fn fn_peak(pcm: [u8], from: u64, to: u64) -> i64 {
 
 test "a two-camera reel exports to a real MP4 and only then frees its media" {
     provide { HostRig } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+        provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             if (try freemix.live_sink.Sinks.probe()).is_err() { return }
             let tmp = std.test.TempDir.with_prefix("fmreplay")?
             defer std.test.TempDir.close_quiet(move tmp)
@@ -183,7 +183,7 @@ test "a two-camera reel exports to a real MP4 and only then frees its media" {
             let names: Vec<str> = []
             for f in std.sys.Fs.list(dir)? { names.push(f.name.clone()) }
             names.sort()
-            assert names == ["goal.mp4", "goal.mp4.clips.json", "goal.mp4.edl", "replay"]
+            assert names == ["goal.mp4", "goal.mp4.clips.json", "goal.mp4.edl", "goal.mp4.otio", "replay"]
         }
     } }
 }
@@ -195,7 +195,7 @@ test "an export killed halfway starts over after a restart" {
         let dir = std.test.TempDir.path(tmp)
         let out = "${dir}/goal.mkv"
         let partial = "${out}.replay-1.partial"
-        provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+        provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             if (try freemix.live_sink.Sinks.probe()).is_err() { return }
             let s = mount_replay(host_config(dir))?.store
             record(mut s, 0, 46)?
@@ -211,7 +211,7 @@ test "an export killed halfway starts over after a restart" {
         assert !std.sys.Fs.exists(out)?
         // The sink tidied up an output that was still empty; a real crash leaves it.
         std.sys.Fs.write(partial, b"stale")?
-        provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+        provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             let m = mount_replay(host_config(dir))?
             assert m.report.repaired.len() == 2
             assert m.report.state.failed_exports.len() == 0

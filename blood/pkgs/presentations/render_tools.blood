@@ -138,7 +138,9 @@ pub fn office_settings() -> str {
 /// then replaced by the program; the arguments are passed on untouched. Not every system can limit
 /// memory this way.
 priv const RENDER_SHELL: str = "umask 077; ulimit -c 0; ulimit -f 2097152 || exit 126; ulimit -t 600 || exit 126; ulimit -v 8388608 2>/dev/null; exec \"$@\""
-priv const SEATBELT_RULES: str = "(version 1)(allow default)(deny network-outbound (remote ip))(deny network-inbound (local ip))(deny network-bind (local ip))"
+/// The last rule is for names: macOS looks them up through this socket, for a program that has no network too, and a
+/// name that is looked up tells its server something.
+priv const SEATBELT_RULES: str = "(version 1)(allow default)(deny network-outbound (remote ip))(deny network-inbound (local ip))(deny network-bind (local ip))(deny network-outbound (literal \"/private/var/run/mDNSResponder\"))"
 
 /// The words before the program itself.
 pub fn wall_args(wall: NetworkWall) -> Vec<str> {

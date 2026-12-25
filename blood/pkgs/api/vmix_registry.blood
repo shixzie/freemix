@@ -15,6 +15,11 @@ pub fn VmixWant.after(want: VmixWant, now: bool) -> bool {
     match want { .On => true, .Off => false, .Toggle => !now }
 }
 
+/// A virtual input and the place of its camera: a new one where the camera
+/// stands, the place set anew, or the camera moved there.
+@derive(Copy, Eq, Show)
+pub enum VmixPtzPlace { New, Keep, Go }
+
 @derive(Copy, Eq, Show)
 pub enum VmixOverlayAct { Toggle, In, Out, Off, Last }
 
@@ -34,10 +39,13 @@ pub enum VmixCountdown { Start, Stop, PauseOrResume, Suspend, SetLength, Change,
 pub enum VmixPlace { PanX, PanY, Zoom, X, Y, Width, Height, Rectangle, Crop, CropX1, CropX2, CropY1, CropY2 }
 
 @derive(Copy, Eq, Show)
+pub enum VmixFilter { Mirror, Sharpen, Deinterlace }
+
+@derive(Copy, Eq, Show)
 pub enum VmixTint { Master, Red, Green, Blue }
 
 @derive(Copy, Eq, Show)
-pub enum VmixGrade { Lift(VmixTint), Gamma(VmixTint), Gain(VmixTint), Saturation }
+pub enum VmixGrade { Lift(VmixTint), Gamma(VmixTint), Gain(VmixTint), Saturation, Hue }
 
 @derive(Copy, Eq, Show)
 pub enum VmixListRun { Start, Stop, Next, Previous }
@@ -95,6 +103,17 @@ pub enum VmixReplay {
     Swap
     Recording(VmixWant)
     OwnSpeed(VmixOwnSpeed)
+    /// Whether a camera of the event plays. Camera 0 is named by `Value`.
+    EventCamera(bool, VmixWant, u8)
+    /// The text of a camera, added to the one it has if the second is true.
+    CameraText(bool, bool)
+    Duplicate(bool)
+    /// The in point, or the out point if the first is true, goes to the deck's
+    /// position if the second is true, or else moves by `Value` frames.
+    Retime(bool, bool)
+    /// Towards the oldest event if true.
+    Reorder(bool)
+    MarkRecorded
 }
 
 /// What a mapped function does. Bus 0 is Master, 1 to 7 are A to G.
@@ -108,6 +127,8 @@ pub enum VmixOp {
     Stinger(u8)
     PreviewStep(bool)
     Overlay(u8, VmixOverlayAct)
+    /// Over Preview only, or away again.
+    OverlayPreview(u8)
     OverlayAllOff
     OverlayZoom(u8)
     Play, Pause, PlayPause, Restart, Position, Rate
@@ -163,24 +184,49 @@ pub enum VmixOp {
     DelayRecord(VmixWant)
     DynamicInput(u8)
     DynamicValue(u8)
+    HeadphoneVolume
+    PreFader(VmixWant)
+    BusSolo(VmixWant)
+    /// What a guest gets back: the sound if true, or else the picture.
+    GuestReturn(bool)
+    Hold(VmixWant)
+    Go
+    /// The picture parts of a title if true, or else its texts.
+    TitleVisible(bool, VmixWant)
+    TitleTextColor, TickerSpeed
+    TitleRow(VmixPage)
+    /// By its name if true, or else by its number.
+    OmtSource(bool)
+    /// These act on the picture of a virtual input.
+    InputPlace(VmixPlace)
+    InputAlpha
+    Effect(u8, VmixWant)
+    EffectStrength(u8)
+    Filter(VmixFilter, bool)
+    VideoDelay
+    SlideEffect, SlideEffectTime, SlideTime
+    Fader
+    /// None is both sides, or the left (0) or right one.
+    InputGain(Option<u8>)
+    /// Of Program, or of the input if true.
+    Snapshot(bool)
+    ListExport, DurationLog
+    TitleAnimate, PtzHome, RefreshSurfaces
+    PtzVirtual(VmixPtzPlace)
 }
 
 /// Why FreeMix has nothing that the function could act on. The listing groups by it.
 @derive(Copy, Eq, Show)
 pub enum VmixAbsence {
-    Window, Product, Unsafe, Preset, Secret, External, Fader, StingerTitle, Still, PreviewOverlay, BusPlugin, Bus, Gain,
-    MasterSend, Headphones, ChannelPreset, InputPicture, GradeLuma, Slides, Delay, Unstated, TitlePart, TitleAnimation,
-    EmptyList, ListFile, ListHighlight, OnePlayList, Deck, ReplayAngles, ReplayText, ReplayOrder, ReplayMarks,
-    ReplayQuad, ReplayAudio, ReplayClock, PtzVirtual, DataPlay, OmtPick, BrowserInput, ScriptOnly, OneStudio, Refresh,
-    Setting
+    Window, Product, Unsafe, Preset, Secret, External, StingerTitle, BusPlugin, Bus, ChannelPreset,
+    InputPicture, GradeLuma, Unstated, EmptyList, ListHighlight, OnePlayList, Deck, ReplayQuad, ReplayAudio,
+    ReplayClock, DataPlay, BrowserInput, ScriptOnly, OneStudio
 }
 
-pub const VMIX_ABSENCES: [VmixAbsence; 43] = [
-    VmixAbsence.Window, .Product, .Unsafe, .Preset, .Secret, .External, .Fader, .StingerTitle, .Still, .PreviewOverlay,
-    .BusPlugin, .Bus, .Gain, .MasterSend, .Headphones, .ChannelPreset, .InputPicture, .GradeLuma, .Slides, .Delay,
-    .Unstated, .TitlePart, .TitleAnimation, .EmptyList, .ListFile, .ListHighlight, .OnePlayList, .Deck, .ReplayAngles,
-    .ReplayText, .ReplayOrder, .ReplayMarks, .ReplayQuad, .ReplayAudio, .ReplayClock, .PtzVirtual, .DataPlay, .OmtPick,
-    .BrowserInput, .ScriptOnly, .OneStudio, .Refresh, .Setting,
+pub const VMIX_ABSENCES: [VmixAbsence; 24] = [
+    VmixAbsence.Window, .Product, .Unsafe, .Preset, .Secret, .External, .StingerTitle, .BusPlugin,
+    .Bus, .ChannelPreset, .InputPicture, .GradeLuma, .Unstated, .EmptyList, .ListHighlight, .OnePlayList, .Deck,
+    .ReplayQuad, .ReplayAudio, .ReplayClock, .DataPlay, .BrowserInput, .ScriptOnly, .OneStudio,
 ]
 
 pub fn VmixAbsence.reason(why: VmixAbsence) -> str {
@@ -191,43 +237,24 @@ pub fn VmixAbsence.reason(why: VmixAbsence) -> str {
         .Preset => "projects are not opened or saved over this API",
         .Secret => "stream destinations and their secrets are not set over this API",
         .External => "FreeMix has no external renderer output",
-        .Fader => "the main T-bar has no control command",
         .StingerTitle => "a FreeMix stinger plays a movie or pictures, not a title",
-        .Still => "no control command saves a still picture",
-        .PreviewOverlay => "FreeMix does not preview an overlay channel",
         .BusPlugin => "only the audio plugins of inputs can be switched, not those of buses",
-        .Bus => "FreeMix buses have no solo and never feed Master",
-        .Gain => "a FreeMix strip has one fader and no input gain beside it",
-        .MasterSend => "the Master send of an input has no level of its own",
-        .Headphones => "headphones and their pre-fader listening belong to each listener, not to the show",
+        .Bus => "FreeMix buses never feed Master",
         .ChannelPreset => "FreeMix keeps no named channel presets",
-        .InputPicture => "an input has no crop, place, transparency or effects of its own; a layer of a scene has",
-        .GradeLuma => "the FreeMix grade has no luma-only wheels and no hue",
-        .Slides => "how a slideshow changes its pictures is set when the input is made",
-        .Delay => "the video delay of an input has no control command",
+        .InputPicture => "FreeMix does not correct colors by itself",
+        .GradeLuma => "the FreeMix grade has no luma-only wheels",
         .Unstated => "the vMix reference does not say what this does",
-        .TitlePart => "only the values of title fields change; what is shown, and how, belongs to the design",
-        .TitleAnimation => "a title plays its animations as it goes on and off air, not by itself",
         .EmptyList => "a media list keeps at least one item",
-        .ListFile => "no control command writes a playlist to a file",
         .ListHighlight => "this plays the item highlighted in the vMix window, and FreeMix has no such window",
         .OnePlayList => "a show has one playlist",
         .Deck => "FreeMix has two replay decks",
-        .ReplayAngles => "the cameras of a replay event are fixed when it is made",
-        .ReplayText => "a replay event has one name, not one for each camera",
-        .ReplayOrder => "a replay event is not doubled, and events stay in the order they were made",
-        .ReplayMarks => "the in and out points of a replay event are fixed when it is made",
         .ReplayQuad => "each viewer opens the four-camera view for itself",
         .ReplayAudio => "a replay deck plays the sound of the camera that it shows",
         .ReplayClock => "replay positions are frames and have no time of day",
-        .PtzVirtual => "PTZ cameras recall presets and have no home position or virtual inputs here",
         .DataPlay => "a data source moves when it is told to and does not play by itself",
-        .OmtPick => "an OMT source is chosen by its address when the input is made",
         .BrowserInput => "whether a page takes keys and clicks is approved when the server starts",
         .ScriptOnly => "this makes only a vMix script wait",
         .OneStudio => "the category shown is a choice of each Studio window",
-        .Refresh => "FreeMix has no controller lights of its own to refresh",
-        .Setting => "FreeMix has no such setting or log",
     }
 }
 

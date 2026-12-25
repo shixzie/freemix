@@ -72,6 +72,7 @@ class Daemon:
         self.dir = f"{WORK}/{name}"
         os.makedirs(self.dir + "/rec")
         os.makedirs(self.dir + "/home")
+        os.makedirs(self.dir + "/files")
         self.native, self.log, self.p, self.starts = native, self.dir + "/log", None, 0
         self.http, self.control, self.tcp, self.web, self.status = ports(5)
         vmix.HTTP, vmix.TCP = self.web, self.tcp
@@ -94,7 +95,7 @@ class Daemon:
         begun = time.monotonic()
         with open(self.log, "a") as log:
             self.p = subprocess.Popen([BIN + "/freemixd", "serve", self.dir + "/show.freemix", "--port", str(self.http), "--control-listen", at(self.control),
-                                       "--vmix-listen", at(self.tcp), "--vmix-http-listen", at(self.web), "--status-listen", at(self.status), *media, *more],
+                                       "--vmix-listen", at(self.tcp), "--vmix-http-listen", at(self.web), "--status-listen", at(self.status), "--vmix-files", self.dir + "/files", *media, *more],
                                       stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, start_new_session=True)
         RUNNING.append(self.p)
         while self.health() is None:
@@ -248,6 +249,15 @@ def recorded(daemon):
     lines[0].ask("UNSUBSCRIBE ACTS", b"UNSUBSCRIBE OK ACTS Unsubscribed\r\n")
     first, last = vmix.follow(lines[0], lines, CUTS, b"TALLY OK 12000\r\n", b"TALLY OK 21000\r\n")
     check(vmix.state(OPERATOR).findtext("recording") == "True", "still recording", daemon.recorders(), daemon.text()[-500:])
+    path, written = daemon.dir + "/files/recording-log.txt", lambda: open(path, encoding="utf-8").read().splitlines() if os.path.exists(path) else []
+    for place, tag in enumerate(("&Value=First half", "&Value=Zweite Hälfte", "")):
+        marked = time.monotonic() - begun
+        lines[0].ask("FUNCTION WriteDurationToRecordingLog" + (" " + tag[1:] if tag else ""), DONE)
+        until("a line in the log", lambda: len(written()) == place + 1)
+    log = [line.split("\t") for line in written()]
+    h, m, s = map(int, log[-1][1].split(":"))
+    check([row[2] for row in log] == ["First half", "Zweite Hälfte", ""] and abs(h * 3600 + m * 60 + s - marked) < 2.5 and all(row[0].endswith("Z") for row in log),
+          "the recording log", log, marked)
     lines[0].ask("FUNCTION StopRecording", DONE)
     seconds = time.monotonic() - begun
 
@@ -262,6 +272,7 @@ def recorded(daemon):
     for line in [extra, *lines]:
         line.sock.close()
     passed(f"subscribers: {CUTS} cuts by one of {PLACES} subscribers, each got every change once, client 33 waited without a word and was served once one had left")
+    passed(f"recording log: three lines with the time, how long it has recorded ({log[-1][1]}) and the text")
     passed(f"recording: started and stopped over vMix TCP around all cuts, {movie['nb_read_packets']} frames in {float(movie['duration']):.1f} s of {WIDTH}x{HEIGHT} H.264 from --native-media")
     print(f"LATENCY cut to tally while recording, the client that cuts: {show(first)}; until all {PLACES} had it: {show(last)}", flush=True)
 

@@ -1,0 +1,58 @@
+namespace freemixd_main
+
+priv fn peak_test_file(take: u64) -> WrittenFile {
+    WrittenFile { handle: freemix.live_sink.SinkHandle { id: 1 }, slot: 1, take, ceiling_millidb: -1_000 }
+}
+
+test "decoded peak: the last peak of FFmpeg's summary counts, silence is no peak and other text is no answer" {
+    let log = "Peak: 9.0 dBFS\n  True peak:\n    Peak:        0.4 dBFS\n"
+    assert peak_said(log) == .Some(.Some(0.4))
+    assert peak_said("  True peak:\n    Peak:       -inf dBFS\n") == .Some(.None)
+    assert peak_said("  True peak:\n    Peak:       -1.0 dBFS") == .Some(.Some(-1.0))
+    for text in ["", "Invalid data found", "Peak:", "Peak: loud dBFS"] { assert peak_said(text) == .None }
+    let args = peak_args("/takes/-odd: name.mp4")
+    assert args.contains("file:/takes/-odd: name.mp4") && args[2] == "ffmpeg"
+}
+
+test "decoded peak: a file is judged by the highest ceiling it had, and not at all once it had none" {
+    let d = local_test_recorder(1, "/safe", false)?
+    d.spec.ceiling_millidb = .Some(-1_000)
+    begin_peak_file(mut d)
+    note_peak_ceiling(mut d, .Some(-6_000))
+    assert d.file_ceiling == .Some(-1_000)
+    note_peak_ceiling(mut d, .Some(-500))
+    assert d.file_ceiling == .Some(-500)
+    note_peak_ceiling(mut d, .None)
+    note_peak_ceiling(mut d, .Some(-3_000))
+    assert d.file_ceiling == .None
+}
+
+test "decoded peak: each file of a take counts, one that cannot be read is told, and an old take changes nothing" {
+    let d = local_test_recorder(1, "/safe", false)?
+    d.take = 2
+    provide { std.sys.Stdio.Capture } {
+        peak_result(mut d, peak_test_file(2), .Some(.Some(-0.9)))
+        assert d.status.decoded is .Some(a) && a.files == 1 && a.over == 0
+        peak_result(mut d, peak_test_file(2), .Some(.Some(0.3)))
+        peak_result(mut d, peak_test_file(2), .Some(.None))
+        peak_result(mut d, peak_test_file(2), .None)
+        peak_result(mut d, peak_test_file(1), .Some(.Some(5.0)))
+    }
+    assert d.status.decoded == .Some(DecodedPeak { files: 4, over: 1, unread: 1, highest_dbtp: .Some(0.3) })
+    new_record_take(mut d)
+    assert d.status.decoded == .None
+}
+
+test "decoded peak: only a finished file with a picture waits to be read" {
+    let d = local_test_recorder(1, "/safe", false)?
+    let (one, two) = (freemix.live_sink.SinkHandle { id: 1 }, freemix.live_sink.SinkHandle { id: 2 })
+    end_peak_file(mut d, one)
+    assert d.written.is_empty()
+    d.file_ceiling = .Some(-1_000)
+    end_peak_file(mut d, one)
+    end_peak_file(mut d, two)
+    settle_peak_file(mut d, two, ["/safe/b.wav", "/safe/b.mkv"])
+    assert d.written.len() == 2 && d.written[0].path.is_empty() && d.written[1].path == "/safe/b.mkv"
+    settle_peak_file(mut d, one, [])
+    assert d.written.len() == 1 && d.written[0].handle == two
+}

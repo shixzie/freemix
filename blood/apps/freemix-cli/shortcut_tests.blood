@@ -1,7 +1,7 @@
 namespace freemix_cli_main
 
 test "shortcut control: the CLI saves, lists and rehearses shortcuts without printing title text" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let p = "keys.freemix"
         assert run_cli(["new", p.clone()]).exit_code == 0
         let before = load_session(p)?

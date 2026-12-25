@@ -60,16 +60,17 @@ priv fn settings_wires_release(move w: SettingsWires) {
 }
 
 /// Answers jobs until `jobs` closes. Never fork it for a snapshot.
-priv fn settings_worker(jobs: std.sync.Channel<SettingsAsk>, replies: std.sync.Channel<SettingsReply>) needs { std.sys.Fs, std.os.Libc } {
+priv fn settings_worker(jobs: std.sync.Channel<SettingsAsk>, replies: std.sync.Channel<SettingsReply>) needs { freemix.vetting.FileTrial, std.sys.Fs, std.os.Libc } {
     while (try jobs.recv()) is .Ok(ask) {
         if replies.try_send(SettingsReply { id: ask.id, answer: settings_io(ask.task) }) is .Err(_) { return }
     }
 }
 
-priv fn settings_io(task: SettingsTask) -> SettingsAnswer needs { std.sys.Fs, std.os.Libc } {
+priv fn settings_io(task: SettingsTask) -> SettingsAnswer needs { freemix.vetting.FileTrial, std.sys.Fs, std.os.Libc } {
     match task {
         .Load { path } => .Loaded(settings_io_load(path)),
-        .Open { path } => .Opened(freemix.studio.settings_open(path)),
+        .Open { path } => .Opened(if freemix.vetting.refuse_file("settings", path, freemix.preset.MAX_SETTINGS_FILE_BYTES) is .Some(fault) { .Err(fault.message()) }
+            else { freemix.studio.settings_open(path) }),
         .Create { path, text } => match settings_io_place(path) {
             .Ok(target) => .Wrote(settings_io_create(target, text)),
             .Err(why) => .Wrote(.Refused(why)),

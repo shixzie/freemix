@@ -2,8 +2,8 @@ namespace freemixd_main
 
 test "hostile: a stranger's call to the guest's WebRTC routes is refused before its body" {
     provide { std.sys.Clock.Test, GuestDice, GuestBodyNeighbour, GuestDeskProbe } { provide { freemix.guest.GuestLobby.Live } {
-        provide { freemix.guest.MediaLinks.Live } { provide { freemix.guest_media.GuestRtc.Off, GuestRoutes(true), GuestMediaRoutes(true) } {
-            provide { freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443) } {
+        provide { freemix.guest.MediaLinks.Live } { provide { freemix.guest_media.GuestRtc.Off, GuestRoutes(true), freemix.web_access.ClientAddress.Shared, GuestMediaRoutes(true) } {
+            provide { freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443) } {
                 let server = http.TestServer.new()?
                 let paths = [GUEST_RTC_PATH, GUEST_RTC_SERVERS_PATH, GUEST_RTC_STATE_PATH]
                 for path in paths {

@@ -10,6 +10,8 @@ pub const MAX_REPLAY_BINS: u64 = 32
 /// Most bins that one event or reel is in.
 pub const MAX_REPLAY_PLACES: u64 = 32
 pub const MAX_REPLAY_RATING: u8 = 5
+/// Most angles of one event.
+pub const MAX_REPLAY_ANGLES: u64 = 8
 /// Longest music fade.
 pub const MAX_REEL_FADE_MS: u32 = 60_000
 /// Music files play from at most two hours in.
@@ -65,6 +67,14 @@ pub enum ReplayLibraryChange {
     Mark { events: Vec<u32>, rating: Option<u8>, colour: Option<ReplayColourChange>, keeper: Option<bool> }
     /// The angle that plays unless another one is asked for.
     MainAngle { event: u32, angle: WireInputId }
+    /// The angles that play one after the other, the first of them as the main one.
+    Angles { event: u32, angles: Vec<WireInputId> }
+    /// A note to one angle. Without a text it has none.
+    AngleText { event: u32, angle: WireInputId, text: str }
+    /// A second event with the same angles, over the same time or `[in_frame, out_frame)`.
+    Copy { event: u32, range: Option<ReplayFrames> }
+    /// Every angle has to be recorded over all of it. A deck goes on with the range that it was cued with.
+    Retime { event: u32, range: ReplayFrames }
     AddBin { name: str }
     RenameBin { bin: u32, name: str }
     /// Its events and reels stay.
@@ -73,6 +83,13 @@ pub enum ReplayLibraryChange {
     Place { bin: u32, from: Option<u32>, events: Vec<u32>, reels: Vec<u64> }
     Take { bin: u32, events: Vec<u32>, reels: Vec<u64> }
 }
+
+/// Show frames, the end exclusive, counted as those of an event are.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReplayFrames { pub in_frame: u64, pub out_frame: u64 }
+
+@derive(Eq, Show, std.Json)
+pub struct ReplayAngleText { pub angle: WireInputId, pub text: str }
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum ReplayColourChange {
@@ -117,6 +134,17 @@ pub fn ReplayLibraryChange.is_valid(c: ReplayLibraryChange) -> bool {
         .Mark { events, rating, colour, keeper } =>
             library_events(events, 1) && (rating ?? 0) <= MAX_REPLAY_RATING && (rating is .Some(_) || colour is .Some(_) || keeper is .Some(_)),
         .MainAngle { event, angle } => event != 0 && angle.value != 0,
+        .Angles { event, angles } => {
+            if event == 0 || angles.is_empty() || angles.len() > MAX_REPLAY_ANGLES { return false }
+            for i in 0..angles.len() {
+                if angles[i].value == 0 { return false }
+                for j in 0..i { if angles[i] == angles[j] { return false } }
+            }
+            true
+        }
+        .AngleText { event, angle, text } => event != 0 && angle.value != 0 && (text.is_empty() || replay_event_name_is_valid(text)),
+        .Copy { event, range } => event != 0 && (range.is_none() || (range is .Some(r) && r.in_frame < r.out_frame)),
+        .Retime { event, range } => event != 0 && range.in_frame < range.out_frame,
         .AddBin { name } => replay_bin_name_is_valid(name),
         .RenameBin { bin, name } => bin != 0 && replay_bin_name_is_valid(name),
         .DeleteBin { bin } => bin != 0,
@@ -131,6 +159,10 @@ pub fn ReplayLibraryChange.token(c: ReplayLibraryChange) -> str {
         .Tag { .. } => "replay_tag"
         .Mark { .. } => "replay_mark"
         .MainAngle { .. } => "replay_main_angle"
+        .Angles { .. } => "replay_angles"
+        .AngleText { .. } => "replay_angle_text"
+        .Copy { .. } => "replay_event_copy"
+        .Retime { .. } => "replay_event_retime"
         .AddBin { .. } => "replay_bin_add"
         .RenameBin { .. } => "replay_bin_rename"
         .DeleteBin { .. } => "replay_bin_delete"
@@ -188,7 +220,8 @@ pub fn ReplayEventFilter.pick(f: ReplayEventFilter, events: Vec<ReplayEventStatu
     out
 }
 
-/// A new reel with one whole clip for each event that matches now, oldest first.
+/// A new reel with one whole clip for each event that matches now, oldest first,
+/// or one for each angle that the event plays.
 /// The daemon looks once, so nothing can change between looking and making it.
 @derive(Eq, Show, std.Json)
 pub struct ReelBuild {

@@ -128,6 +128,12 @@ test "deck clocks: recording time runs, holds its length when it stops, and star
     observe_recordings(mut show, [RecordingSample { elapsed_ms: .Some(40), ..one }, RecordingSample { source: .Iso }])
     assert zk_read(show) == (.Running, .Some(40), "00:00:00")
     assert zk_edit(mut show, zk_put(.IsoTake)) == "ok" && zk_read(show) == (.Stopped, .Some(5_000), "00:00:05")
+    // A stream is on air until the host says that it is not.
+    assert zk_edit(mut show, zk_put(.Stream { target: 7 })) == "ok" && zk_read(show).0 == .Unavailable
+    observe_recordings(mut show, [one, RecordingSample { source: .Stream(7), elapsed_ms: .Some(3_600_000) }])
+    assert zk_read(show) == (.Running, .Some(3_600_000), "01:00:00")
+    observe_recordings(mut show, [one, RecordingSample { source: .Stream(7) }])
+    assert zk_read(show) == (.Stopped, .Some(3_600_000), "01:00:00") && zk_edit(mut show, zk_put(.Stream { target: 0 })) == "out_of_range"
     // A recorder that is gone has no time.
     observe_recordings(mut show, [])
     assert zk_read(show).0 == .Unavailable

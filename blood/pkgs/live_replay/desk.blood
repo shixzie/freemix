@@ -67,6 +67,28 @@ pub shareable service ReplayFeed {
     fn clear(deck: freemix.replay.ReplayChannelId)
     /// Drops queued frames, answers queued actions `NotRunning` and accepts nothing more.
     fn abandon()
+    /// The disk writer is there, or leaves.
+    fn disk_writer(there: bool)
+    fn has_disk_writer() -> bool
+    fn disk_put(move jobs: Vec<freemix.replay_io.DiskJob>)
+    /// The oldest job. Waits for one up to `timeout_ns`.
+    fn disk_next(timeout_ns: u64) -> Option<freemix.replay_io.DiskJob>
+    fn disk_done(done: freemix.replay_io.DiskDone)
+    fn disk_results() -> Vec<freemix.replay_io.DiskDone>
+    /// The worker has left and puts no more jobs.
+    fn disk_close()
+    fn disk_closed() -> bool
+}
+
+priv struct DiskQueue {
+    writer: bool = false
+    closed: bool = false
+    jobs: std.VecDeque<freemix.replay_io.DiskJob>
+    done: Vec<freemix.replay_io.DiskDone> = []
+}
+
+priv fn new_disk_queue() -> std.sync.Mutex<DiskQueue> {
+    std.sync.Mutex.new(DiskQueue { jobs: std.VecDeque.new<freemix.replay_io.DiskJob>() })
 }
 
 priv struct Inbox {
@@ -114,7 +136,8 @@ pub struct ReplayPlayout {
 /// Ticks of a deck that the show has not had yet. Worker and show tick at the same rate, but by clocks that
 /// begin at different moments: when they lie close together, one show tick finds nothing and the next finds two.
 /// So each show tick takes one, with its own picture, sound and position, and the other waits its turn.
-priv const WAITING_TICKS: u64 = 3
+/// The worker is some ticks ahead, see `lead_decks`; a show that stalls finds no more than these.
+priv const WAITING_TICKS: u64 = 8
 
 priv struct WaitingTick {
     out: ReplayOutput
@@ -282,7 +305,10 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
     let outputs: std.sync.Mutex<Outputs> = std.sync.Mutex.new(Outputs {})
     let reports: std.sync.Mutex<Reports> = empty_reports()
     let wake: std.sync.Channel<u64> = new_wake()
+    let disk: std.sync.Mutex<DiskQueue> = new_disk_queue()
+    let disk_wake: std.sync.Channel<u64> = new_wake()
     defer release_wake(move wake)
+    defer release_wake(move disk_wake)
 
     fn offer(move frame: ReplayInput) -> ReplayOffer {
         let got = inbox.with { mut b => admit(mut b, settings, move frame) }
@@ -428,6 +454,36 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
             }
         }
     }
+
+    fn disk_writer(there: bool) { disk.with { mut d => { d.writer = there } } }
+
+    fn has_disk_writer() -> bool { disk.with { d => d.writer } }
+
+    fn disk_put(move jobs: Vec<freemix.replay_io.DiskJob>) {
+        disk.with { mut d => for j in move jobs { d.jobs.push_back(move j) } }
+        let _ = disk_wake.try_send(1)
+    }
+
+    fn disk_next(timeout_ns: u64) -> Option<freemix.replay_io.DiskJob> {
+        let first = disk.with { mut d => d.jobs.pop_front() }
+        if first is .Some(_) { return move first }
+        let _ = disk_wake.recv_timeout(timeout_ns)
+        disk.with { mut d => d.jobs.pop_front() }
+    }
+
+    fn disk_done(done: freemix.replay_io.DiskDone) {
+        disk.with { mut d => d.done.push(freemix.replay_io.DiskDone { id: done.id, error: done.error.clone(), steps: done.steps, left: done.left.clone() }) }
+        let _ = wake.try_send(1)
+    }
+
+    fn disk_results() -> Vec<freemix.replay_io.DiskDone> { disk.with { mut d => std.mem.take(mut d.done) } }
+
+    fn disk_close() {
+        disk.with { mut d => { d.closed = true } }
+        let _ = disk_wake.try_send(1)
+    }
+
+    fn disk_closed() -> bool { disk.with { d => d.closed && d.jobs.is_empty() } }
 
     fn abandon() {
         inbox.with { mut b =>

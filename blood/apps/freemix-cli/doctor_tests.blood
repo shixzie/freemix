@@ -7,6 +7,7 @@ priv fn doctor_called(words: str) -> DoctorCli fails { CliUsageError } { parse_d
 test "install: doctor takes its options and refuses others" {
     let call = doctor_called("doctor --state-dir /s --port 80 --port 8871 --files --json")?
     assert call == DoctorCli { state: .Some("/s"), ports: [80u16, 8871u16].to_vec(), files: true, json: true }
+    assert doctor_called("doctor --recordings /rec")?.recordings == .Some("/rec")
     for bad in ["doctor --port", "doctor --port 0", "doctor --port 65536", "doctor --state-dir /a --state-dir /b", "doctor now"] {
         assert (try doctor_called(bad)).is_err()
     }
@@ -82,7 +83,7 @@ test "install: the answer has an exit status, and JSON for programs" {
     assert fine.exit_code == 0 && fine.stdout.contains("WARNING  port 80")
     let bad = doctor_answer([DoctorRow { id: "media.ffmpeg", state: .Failed, word: "lacks", text: "x \"y\"", fix: "z" }], true)
     assert bad.exit_code == 1
-    assert bad.stdout == "{\"ok\":false,\"release\":\"${freemix.install.RELEASE}\",\"failed\":1,\"warnings\":0,\"checks\":[{\"check\":\"media.ffmpeg\",\"state\":\"failed\",\"finding\":\"lacks\",\"detail\":\"x \\\"y\\\"\",\"fix\":\"z\"}]}\n"
+    assert bad.stdout == "{\"ok\":false,\"release\":\"${freemix.install.RELEASE}\",\"failed\":1,\"warnings\":0,\"next\":\"z\",\"checks\":[{\"check\":\"media.ffmpeg\",\"state\":\"failed\",\"finding\":\"lacks\",\"detail\":\"x \\\"y\\\"\",\"fix\":\"z\"}]}\n"
 }
 
 test "install: Tab offers commands, then their words and options" {
@@ -92,7 +93,7 @@ test "install: Tab offers commands, then their words and options" {
     for name in first { assert is_typed(name) }
     assert complete_words(help, ["comp"]) == ["completions"].to_vec()
     assert complete_words(help, ["completions", ""]) == ["bash", "fish", "zsh"].to_vec()
-    assert complete_words(help, ["doctor", "--"]) == ["--files", "--json", "--port", "--state-dir"].to_vec()
+    assert complete_words(help, ["doctor", "--"]) == ["--files", "--json", "--port", "--recordings", "--state-dir"].to_vec()
     // A file belongs here, so the shell offers files.
     assert complete_words(help, ["status", ""]).is_empty()
     let remote = complete_words(help, ["remote", "127.0.0.1:8871", "rec"])
@@ -118,7 +119,7 @@ test "install: every sentence of doctor has Spanish" {
             doctor_program("freemixd", "/b/freemixd", true, true, .None, .Some("freemixd 9\n")),
             doctor_program("freemix-desktop", "/b/freemix-desktop", true, true, daemon, .Some("freemix-desktop ${freemix.install.RELEASE}\nx 2\n")),
         ].to_vec()
-        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        provide { freemix.vetting.FileTrial.Off, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
             doctor_data(false, mut rows)
             doctor_state(DoctorCli {}, mut rows)
             doctor_state(DoctorCli { state: .Some("/none") }, mut rows)
@@ -195,7 +196,9 @@ test "install: Chromium counts only when a page comes out of its sandbox" {
     assert browser_word(good, said(1, "", "Running as root without --no-sandbox is not supported")) == "blocked"
     assert browser_word(good, said(0, "<html></html>")) == "silent"
     assert browser_word(said(0, "Chromium 90.0.4430.212\n"), page) == "old"
-    assert browser_word(said(10, "", "Command requires the chromium snap to be installed."), page) == "silent"
+    assert browser_word(said(10, "", "Command requires the chromium snap to be installed."), page) == "snap"
+    assert browser_word(said(46, "", "cmd_run.go:1861: The user fm cannot run snap applications on this system."), page) == "snap"
+    assert browser_word(said(10, "", "Segmentation fault"), page) == "silent"
 }
 
 test "install: PipeWire, portals and fonts are told apart by stable words" {
@@ -273,4 +276,37 @@ test "doctor: only the ordinary priority of sound is a warning, and unknown word
     for word in ["realtime", "realtime_kit", "high"] { assert doctor_priority("priority ${word}\n") is .Some(DoctorRow { state: .Fine, .. }) }
     let .Some(row) = doctor_priority("priority normal\n") else { assert false; return }
     assert row.state == .Warning && !row.fix.is_empty() && doctor_priority("usage: x") is .None
+}
+
+test "install: the next step is the first fault, then a daemon of before, then the show" {
+    let fine = doctor_fine("place", "x")
+    let bad = DoctorRow { id: "media.ffmpeg", state: .Failed, word: "missing", text: "x", fix: "get it" }
+    let warning = DoctorRow { id: "fonts.ja", state: .Warning, word: "lacks", text: "x", fix: "fonts" }
+    let stale = DoctorRow { id: "daemon.running", state: .Warning, word: "stale", text: "x", fix: "restart" }
+    let runs = doctor_fine("daemon.running", "x")
+    assert doctor_next([warning.clone(), stale.clone(), bad]) == "get it" && doctor_next([warning.clone(), stale]) == "restart"
+    assert doctor_next([warning.clone(), runs]).contains("agent call show.get --control")
+    assert doctor_next([fine.clone(), warning], "/opt/freemix/lib/freemix/start").contains("/opt/freemix/lib/freemix/start FOLDER --native-media")
+    assert doctor_next([fine]).contains("freemixd serve")
+}
+
+test "install: doctor names a list of recordings that is full or damaged, and only then" {
+    provide { std.sys.MemFs } {
+        let rows: Vec<DoctorRow> = []
+        doctor_recordings("/none", mut rows)
+        assert rows.len() == 1 && rows[0].word == "unreadable"
+        std.sys.Fs.make_dir_all("/rec")?
+        let log = freemix.record.SessionLog.begin("long", 0, 0, 0, 30, 1) ?? { assert false; return }
+        freemix.record.save_session(log.manifest("/rec", true), "/rec")?
+        rows = []
+        doctor_recordings("/rec", mut rows)
+        assert rows.len() == 1 && rows[0].state == .Fine
+        log.leave_out(7)
+        freemix.record.save_session(log.manifest("/rec", true), "/rec")?
+        std.sys.Fs.write_atomic("/rec/${freemix.record.session_leaf("torn")}", b"{")?
+        rows = []
+        doctor_recordings("/rec", mut rows)
+        assert rows.len() == 2 && rows[0].word == "incomplete" && rows[1].word == "damaged"
+        assert (rows.all { r => r.state == .Warning })
+    }
 }

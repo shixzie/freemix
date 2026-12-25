@@ -1,0 +1,275 @@
+# FreeMix (Blood): hand-over for an independent security review
+
+24 December 2026. For a reviewer who has not seen the code. All paths are relative to `blood/`.
+It describes the shared tree of 24 December, 18:50Z: commit `40ba30ca` and the uncommitted work of that day.
+It builds on the brief of slot `g3-stats`.
+"Tested" means a script against a running daemon on Linux, unless it says otherwise.
+
+FreeMix mixes live video. One daemon, `freemixd`, runs the show; people use it from browsers, Studio, the command line,
+control surfaces and phones. It runs for hours, and a crash is seen by the audience.
+
+## 1. Assets, in the order of their worth
+
+| Asset | Where it is | What its loss means |
+|---|---|---|
+| The running show: Program picture and sound, streams, recordings | memory of `freemixd`, its FFmpeg children, the recording folders | the audience sees it at once |
+| Control of the show | an Operator or Admin token, a paired device, an agent key | a stranger is on air |
+| Access tokens, device keys, the station's own certificate authority | the state folder (0700; files 0600), the environment of the daemon | as above, until they are replaced |
+| Stream keys, logins of cameras, data feeds, telephone and social accounts | files and variables that the operator names; never in the project | somebody streams or calls in the station's name |
+| Guests' pictures, voices and chat; callers' numbers | memory, recordings, the archive of the social desk | people's privacy |
+| The project and its journal | the `.freemix` folder | the show cannot be repeated or restored |
+| Unreleased material: files, slides, scripts, Preview | the media folders, the capture nodes | it leaks before its time |
+
+## 2. Trust boundaries
+
+```
+ network ----(1)---->  freemixd  ----(3)---->  helper processes ----(4)----> network, devices, files
+ same machine --(2)->  (one process: show, web, control, WebRTC, SIP, OMT, RTMP)
+ files, plugins, modules --(5)--^
+```
+
+1. **Network to daemon.** Everybody is a stranger until a token, pairing code, invitation or key proves otherwise.
+   A stranger may cost some work, but must not stop the show, read it, change it or lock the crew out.
+2. **Same machine to daemon.** Other users of the machine reach the loopback doors. They need tokens there too, except at
+   vMix TCP, whose protocol has none: every local process is an Operator there, or what `--vmix-tcp-role` says.
+3. **Daemon to helpers.** Helpers get a fixed environment without tokens. What they send back is read as hostile. But
+   **most run as the daemon's own account without a sandbox**: see section 6.
+4. **Helpers to the outside.** FFmpeg, Chromium and LibreOffice read what strangers made.
+5. **Files.** Media, fonts, slides, templates, playlists, data and Wasm modules are hostile. Most are tried in a child
+   process with hard limits first: see section 5.
+
+Roles are Viewer, Graphics, Operator and Admin. A token is the person; the daemon does not know who holds it. An agent key
+has the role of the token it was made from. The *grants* of `freemix-cli mcp` are checked in that program and not in the
+daemon: they hold back a mistaken agent and not a hostile one that has the key.
+
+**Trusted:** the account and the machine that run the daemon, and the operator's choice of helpers and plugins.
+**Not defended:** root or the daemon's own account; a flood that fills the line; a stolen token before it is replaced;
+faults in FFmpeg, LibreOffice, Chromium, OpenSSL or the kernel.
+
+## 3. Doors and limits
+
+### 3.1 Every door
+
+"Loopback" cannot be changed for that door. The web door is always open. mDNS goes with `--web-listen` unless
+`--no-web-mdns` is given. Every other door is off until an option or the project opens it.
+
+| Door | Reachable from | Proof | A stranger can |
+|---|---|---|---|
+| Web and HTTP API, `--port`/`--listen` | loopback | token, or paired device | load the sign-in page and public files; send 4,096 bytes per request |
+| Web and HTTP API, `--web-listen` | the network, TLS | token of 32+ bytes, or paired device | the same, and try 5 pairing codes a minute |
+| Control over WebSocket | as the web door | token among the protocols, right `Origin` | nothing before the token |
+| Control TCP, `--control-listen` | loopback | token in the handshake; the only door for the fixed Admin token | hold a place for 250 ms when others wait, else 5 s |
+| vMix TCP, `--vmix-listen` | loopback | **none** | (any local process) act as Operator |
+| vMix HTTP, `--vmix-http-listen` | loopback | token per request | get 401 |
+| Status, `--status-listen` | loopback | none for health; no show data | read health |
+| HLS, `--hls-listen` | loopback | its own token of 32–256 bytes | get 401 |
+| LiveLAN, `--live-lan-listen` | the network, **no TLS** | PIN of 4 to 12 digits, **if one is set** | watch, without a PIN; else load the PIN page and try 5 PINs, then a lockout of 60 s that grows to 1 h |
+| RTMP publishing | as configured | key of the publisher (only its SHA-256 is stored) | hold a connection for 10 s |
+| SRT listeners | as configured | passphrase if the input has one | connect to an input without a passphrase |
+| OMT outputs and inputs | the network | **none, the protocol has no sign-in** | watch a shared output |
+| Guests (WebRTC, UDP) | the network | invitation or 6-digit PIN, then ICE and DTLS with a fingerprint | try 5 PINs |
+| Phones, `--sip-listen` | the network or a registrar | the registrar, or `--sip-allow` | ring; an uninvited caller waits in the lobby |
+| Capture nodes (relay) | the network | pairing code, then a key per node | hold one of 40 silent connections for 1 s |
+| OSC, UDP | loopback | Operator token in each packet | nothing |
+| Data push `/v1/data`, Zoom hook | as the web door | a signature (HMAC-SHA-256) over time and body, with a secret per source; no replay | nothing |
+| Web stream gate, TCP | loopback | password drawn at each start | get 407 |
+| mDNS | the local network | none | read the station's name and port |
+
+Outgoing: network inputs (addresses the operator typed), web streams, stream destinations, alert
+webhooks (HTTPS only; private addresses only with `allow_private`), data feeds, STUN/TURN, mDNS.
+
+### 3.2 Limits of each door
+
+| Door | Limit | Constant |
+|---|---|---|
+| Web without TLS (loopback) | 10,000 connections; a request must arrive within 60 s, the answer be read within 30 s; body 1 MiB where a route names no smaller one | `MAX_CONNS`, `Config` in Blood's `http` package |
+| Web with TLS | 96 connections, 64 per address, 16 per address that have said nothing; handshake 5 s, first request 10 s; 80 new ones at once per address, then 8 a second; a connection ends after 1 h, a dead session after 10 min | `SecureLimits`, `apps/freemixd/tls_limits.blood` |
+| Web, before sign-in | body 4,096 bytes and not chunked. Title forms (98,304) and the desk form (8,192) may be larger, see 8 | `STRANGER_BODY_BYTES`, `apps/freemixd/guest_gate.blood`; `form_limit`, `pkgs/gateway/gateway.blood` |
+| Web sign-in | 5 different wrong tokens per address (IPv6: per /64) a minute, then 429 even for a right one. A token that already worked from there goes on. 1,024 guesses are remembered | `ATTEMPTS_PER_CLIENT`, `MAX_GUESSES`, `pkgs/web_access` |
+| Pairing | 5 a minute per address, 100 from everybody; a code has six digits and lives two minutes | `ATTEMPTS_TOTAL`, `pkgs/web_access/limits.blood` |
+| Web sessions | 64, of them 32 per token | `LIMIT`, `pkgs/gateway/session.blood` |
+| Control sessions | 24 in all: 2 for Admin only, 4 more for Operator or Admin; 8 handshakes at once; handshake 5 s; idle 15 s; 32 new sessions a second and 100 commands a second per token | `ServerConfig`, `pkgs/server/config.blood`; `places_for`, `shares.blood` |
+| Control and vMix sockets | 64; vMix may take 32; a nameless control connection gives way after 250 ms | `Config`, `NAMELESS_MS`, `pkgs/session_io/service.blood` |
+| vMix TCP | 60 s to the first line, 10 min between lines. When full, the longest-quiet client that is not subscribed gives way (after 4 s if it never spoke, else 10 s) | `pkgs/session_io/vmix_limits.blood` |
+| HLS, LiveLAN | 32 and 64 connections, 16 per address; head 8,192 bytes in 5 s; answer 30 s; 128 viewers | `pkgs/live_web/service.blood`, `conn.blood`, `access.blood` |
+| RTMP publishing | 16 connections, 8 of them unproven; handshake 10 s | `pkgs/network/rtmp_publish_door.blood` |
+| Guests | 16 invitations, 8 waiting, 4 walk-ins, 5 wrong PINs; seat 12 h at most; ICE remembers 4,096 requests; DTLS 30 s | `pkgs/guest/lobby_types.blood`, `pkgs/network/ice_lite.blood`, `dtls_server.blood` |
+| Phones | per address 4 calls, 3 ringing, 10 invitations at once then one per 3 s; 30 for everybody, then one a second; 32 TCP connections; message 8,192 bytes | `pkgs/sip/limits.blood`, `wire.blood` |
+| Capture nodes | 128 sockets; 40 silent ones, 8 per address, 1 s each; proof 3 s | `pkgs/capture_node/relay_door.blood`, `relay_link.blood` |
+| OSC | packet 768 bytes, 20 commands a second, 256 sequence numbers against replay | `apps/freemixd/osc.blood` |
+| Web stream gate | 128 connections, head 16,384 bytes in 5 s, dialling 3 s, idle 610 s, 32 allowed servers | `apps/freemixd/stream_gate.blood` |
+| Slide conversion | no network, 8 GiB memory, 600 s processor time, 1 GiB on disk | `RENDER_SHELL`, `render_tools.blood`; `RenderLimits`, `render_run.blood` (`pkgs/presentations`) |
+| Wasm modules | 256 KiB, vetted for up to 10 s in a process of its own | `MAX_WASM_SCRIPT_BYTES`, `pkgs/script` |
+
+## 4. Secrets
+
+- Without tokens the daemon makes its own: `access-tokens.json`, mode 0600 in a folder of mode 0700. It prints the
+  path, never the value. The old example tokens `dev-token` and `dev-viewer-token` are refused everywhere.
+- Tokens come from the environment, from `--token-file` (mode 0600 is required) or from arguments. Arguments are
+  visible to every user of the machine through `ps`; the daemon warns. It starts no child with a token argument.
+- Logins of network inputs live in files of their own. A project holds only their names, an address with a login in
+  it is refused, and a login is sent only to the address it belongs to. FFmpeg gets it on standard input.
+- The support bundle leaves out registered secrets, masks host names and long key-like words, and drops lines it is
+  unsure about. That is a filter: a secret in an unexpected form can pass. Read a bundle before sending it.
+- Recordings get the modes of the station's umask. The packaged Linux service sets `UMask=0077`.
+
+## 5. Outside data that is parsed inside the show's process
+
+Blood checks bounds and has no `unsafe` block in these packages, so damaged input is not expected to corrupt memory. But an
+unexpected index, overflow or failed assertion **ends the whole process, and with it the show**. This is the main reason
+to look at every parser here. It has happened: a malformed SIP message ended the daemon (fixed in `195882b6`).
+
+### 5.1 For each packet or line, while on air
+
+| Data | Who can send it | Code | Damaged-input cases in each test run |
+|---|---|---|--:|
+| STUN, ICE | anybody who reaches the guests' UDP port | `pkgs/network/stun.blood`, `ice_lite.blood` | 30,000 with RTP and RTCP; 20,000 signed |
+| DTLS 1.2 | the same, before any proof | `pkgs/network/dtls_record.blood`, `dtls_messages.blood`, `dtls_server.blood` | 10,000 handshakes, 20,000 first messages |
+| SRTP, RTP, RTCP | a guest; others are dropped by the seal | `pkgs/network/srtp.blood`, `rtp*.blood`, `rtcp.blood` | 20,000 with a foreign key |
+| SDP of a guest | an admitted invitation | `pkgs/network/webrtc_sdp.blood` | 12,000 |
+| TURN answers | the relay server | `pkgs/network/turn_client.blood` | 12,000 |
+| IVF, FLV, Ogg, JPEG out of the guests' decoders | a guest, through FFmpeg | `pkgs/guest_media/container.blood` | 20,000 |
+| SIP, its SDP, G.711, telephone RTP | anybody whom `--sip-allow` or the registrar lets through | `pkgs/sip/read.blood`, `message.blood`, `sdp.blood`, `playout.blood` | 30,000 datagrams, 24,000 messages, 30,000 sound packets |
+| RTMP chunks and AMF | anybody who reaches the publishing port | `pkgs/network/rtmp_chunk.blood`, `rtmp_amf.blood`, `rtmp_publish_session.blood` | 12,000 publishers, 20,000 commands |
+| OMT frames **and the VMX picture decoder** | the OMT sender; for outputs, any receiver | `pkgs/network/omt_wire.blood`, `omt_vmx.blood`, `omt_metadata.blood` | 12,000 |
+| OMT names in DNS-SD | the local network | `pkgs/network/omt_dns.blood` | 20,000 |
+| Capture node relay: TLS 1.3, then our own messages | anybody who reaches the port, then a paired node | `pkgs/capture_node/relay_seal.blood`, `relay_link.blood`, `wire.blood` | 10,000 handshakes, 12,000 first flights, 20,000 messages |
+| TLS, HTTP and WebSocket of the web door | anybody on the network | Blood's packages `tls` and `http`; `apps/freemixd/websocket_tls.blood`, `tls_limits.blood` | 12,000 streams, 20,000 offers |
+| Forms and JSON of the web door | the same; signed in, except the first 4,096 bytes and two forms | `pkgs/gateway`, `apps/freemixd/guest_gate.blood` | 24,000 |
+| LiveLAN and HLS requests | viewers on the network | `pkgs/live_web/conn.blood` | 20,000 |
+| Control lines and commands | a token | `pkgs/session_io`, `pkgs/protocol`, `pkgs/transport` | 20,000 streams, 20,000 lines |
+| vMix lines and XML | local processes | `pkgs/api`, `pkgs/session_io` | see `vmix_hostile_tests.blood` |
+| OSC | local processes, with a token in each packet | `pkgs/automation/osc.blood` | 60,000 |
+| MIDI, HID, control surfaces | a plugged device | `pkgs/automation/midi.blood`, `surface*.blood` | 40,000 |
+| VISCA answers | a camera | `pkgs/ptz/visca.blood`, `visca_ip.blood` | 30,000 |
+| Linear and MIDI timecode | a sound input or MIDI port | `pkgs/timecode_ltc`, `pkgs/protocol` | 10,000 and 30,000 |
+| Chat of Twitch, YouTube, Facebook, Bluesky | the platform, and whoever writes there | `pkgs/social/irc.blood`, `platforms.blood` | 40,000 |
+| PostgreSQL and MySQL answers, JSON, CSV | the server of a feed | `pkgs/data/postgres.blood`, `mysql.blood`, `parse.blood` | 20,000 sessions each, 50,000 payloads |
+| HLS playlists of an input | the web server | `pkgs/network/hls.blood` | 12,000 |
+| D-Bus, PipeWire, X11 | the desktop of the same user | `pkgs/io`, `pkgs/devices` | 52,000 |
+| Records of capture and output adapters | our own child programs | `pkgs/io` | 20,000 |
+
+The last column counts what the test names state. The seeds are fixed: a run repeats the same cases and finds no new ones.
+
+### 5.2 Files
+
+These are read first in a child, `freemixd try-input` (`apps/freemixd/vetting*.blood`): projects, title edits and
+templates, M3U playlists, LUTs, PDF, PPTX, ODP, fonts, pictures, Wasm modules, scripts, language files, and the
+workbooks, databases, XML, HTML and RSS of feeds. The child has an empty environment, no core file, 5 s of processor time
+(20 s for a project), 3 GiB of memory (6 GiB) and cannot open a file or socket. If it dies, the file is refused. If it
+lives, **the daemon parses the same bytes again in its own process.** Questions for the reviewer: is there a way in that
+skips the child, and can the two readings differ?
+
+It is not a sandbox against code execution: the child keeps the daemon's account and has no system call filter.
+
+## 6. Helper processes and what each may reach
+
+All run as the daemon's account. "Clean environment" means a fixed list without tokens. Each program file is checked for
+being replaced before every start, except those found through `PATH` (FFmpeg, ffprobe, LibreOffice, poppler, avahi).
+
+| Helper | Reads from strangers | May reach | Held back by |
+|---|---|---|---|
+| FFmpeg, ffprobe for inputs (`pkgs/live_source`) | every media file and stream | network, all files of the account | protocol list per input; clean environment, with `HOME` and the session bus. **No sandbox** |
+| FFmpeg for recordings and streams (`pkgs/live_sink`) | our own pictures and sound | network, recording folders | clean environment. No sandbox |
+| FFmpeg for guests (`pkgs/guest_media/child.blood`) | **the video and sound of guests** | network, all files of the account | reads and writes pipes only; clean environment. **No sandbox** |
+| `freemix-browser` and Chromium (`pkgs/browser`) | web pages | hosts granted to the page, through our own SOCKS proxy; one profile folder | Chromium's sandbox (`--browser-sandbox off` removes it, with a warning), memory limit, no name lookups of its own |
+| LibreOffice, pdftoppm, mutool (`pkgs/presentations`) | slides | all files of the account | no network where the system allows a namespace, macros off, 8 GiB, 600 s, 1 GiB on disk |
+| `freemix-plugin-host`, `freemix-dsp-host` | plugins from third parties | what the account may | clean environment, memory limit, deadline. A native plugin is **trusted code** |
+| `freemix-adapter-uvc`, `-decklink` | a capture device | the device, all files of the account | clean environment, identity on standard input |
+| `freemix-desktop`, PipeWire tools | screens and sound of the desktop | the desktop session | the portal asks the person |
+| `freemixd try-input` | files, see 5.2 | nothing new can be opened | limits of processor time, memory and descriptors |
+| `avahi-publish` | nothing | the local network | - |
+| Camera and screen helpers (macOS) | devices | the devices | the system asks the person. Never run |
+
+The packaged system service narrows all of them together: `NoNewPrivileges`, no capabilities, `ProtectSystem=strict`,
+`ProtectHome`, `PrivateTmp`, no other kernel modules, clocks or logs (`tools/package/systemd/system.service`). It has no
+`SystemCallFilter`, and FFmpeg still reads `/var/lib/freemix`, **where the access tokens are**. The service of a desktop
+user has much less of this. A decoder fault in FFmpeg is therefore the shortest way from a guest's video to an Admin token.
+
+## 7. What was attacked, for how long, and the result
+
+Everything in this table ran on 24 December on the shared tree of 18:10Z, development builds, Debian 13 on kernel 7.0, unless
+a line says otherwise.
+
+| What | How | For how long | Result |
+|---|---|---|---|
+| Damaged traffic at 12 doors, while the show plays and records | `hostile_ports.sh` | 60 s at each door | all pass; the frame number stood still for 0.16 s at most (vMix), 0.05 s at the others; memory 84 to 96 MiB; 9,713 of about 9,720 and 9,709 of about 9,718 frames in the recordings |
+| - of these the guests' UDP port | | 60 s | 4,287,226 datagrams |
+| - OSC | | 60 s | 3,170,496 packets |
+| - OMT, vMix TCP, RTMP | | 60 s each | 20,687, 19,042 and 16,707 connections or messages |
+| - TLS, web, WebSocket, control, LiveLAN, vMix HTTP, status | | 60 s each | 1,106 to 4,295 each |
+| Roles, sign-in limits, shares of sessions, large bodies, secrets in process list and log | `hostile_access.sh` | 90 s | 55 of 55. **It has no expected failure any more**; those it once had are the closed lines of section 8 |
+| Tokens: default, made, file, arguments, modes | `hostile_tokens.sh` | 130 s | 24 of 24 |
+| Texts that try to break pages, titles and drawings | `hostile_text.sh` | 35 s | 12 of 12 |
+| Files that trap, stall or fill the child that tries them | `vet_daemon.sh` | 88 s | pass |
+| Logins of cameras in arguments, status, project, journal, bundle | `url_secret_daemon.sh` | 21 s | pass |
+| Three false servers against each FFmpeg and TLS library | `tls_verify_matrix.sh` | 130 s | pass |
+| Sealed capture nodes over the network address | `relay_seal.sh` | 29 s | pass; 67 pictures whole, no key in a log |
+| A flood of handshakes while a paired node reconnects | `relay_crowd.sh` | 54 s and 90 s | **fails**: 28 of 30 reconnections within 0.6 s, two not within 25 s; section 8 |
+| Readers of outside data with damaged input | tests named `hostile:`, most of them in 63 files `*hostile_tests.blood` | 138 s, 204 tests with those of other files | about 1.4 million cases with fixed seeds, by the numbers in the test names |
+| Macros in slides | `macro_safeguards.sh` | 110 s | 3 of 3: each safeguard stops the macro by itself |
+| The slide converter's wall on a Mac | `SEATBELT_RULES` around a small program, macOS 27.3, by `g3-stats` | once | TCP, UDP, listening and name lookups denied |
+| Playlists and redirects that point inwards | `hostile_sources.sh`, by `g3-stats`, on the tree of 17:53Z with its gate | once | 12 of 12; without the gate 3 |
+
+Found by earlier rounds and fixed: names of pages looked up before the request was judged; a page's memory limit without
+effect; relay handshakes of one address that kept others out; the SIP message above; a Wasm module that took 540 ms to
+compile (now 9 ms).
+
+## 8. Open findings
+
+State on 24 December, 18:50Z. "Commit" is what the message of `195882b6` names as open.
+
+| Finding | Source | State |
+|---|---|---|
+| Well-known default tokens | commit | **closed** in the tree: refused, the daemon makes its own |
+| A paired device's web token works at the control port | commit | **closed** in the tree: a wrong token there |
+| vMix TCP has no sign-in | commit | **open by design**: loopback only, limits, `--vmix-tcp-role` |
+| Web routes hold bodies of 1 MiB before sign-in | commit | **mostly closed**: 4,096 bytes; forms of `/titles/action` and `/titles/preview` up to 98,304 |
+| A guest's offer can aim small UDP probes at addresses of the guest's choice, every 400 ms for 15 s | commit | **closed** in the tree since about 18:30Z, by `g2-rtc`: `pkgs/guest_media/guest_probe_hostile_tests.blood`. Not in the builds that section 7 attacked |
+| A playlist or redirect of a web stream can point at inner addresses, cloud metadata among them | `g3-stats` | **closed** in the tree since 18:22Z: `apps/freemixd/stream_gate.blood` judges each connection. RTSP redirects do not pass it, and a playlist can still make FFmpeg send a bare `CONNECT` line to an inner address |
+| FFmpeg decodes strangers' media as the daemon's account | this document | **open**, no owner |
+| A paired capture node can connect during a flood and never be asked for its camera again; 2 of 30 reconnections | `relay_crowd.sh`, this document | **open**; reported to slot `g2-social` |
+| Grants of an agent are not checked by the daemon | this document | **open by design**; say so to whoever gives out keys |
+| LiveLAN and OMT are readable by anybody on their network | `g3-stats` | open by design |
+| The slide converter has the network where the system forbids namespaces, as Ubuntu 24.04 does by default | `g3-stats`, seen on Ubuntu 24.04.5 | open; LibreOffice's own settings remain, and `doctor` says so |
+| `--vmix-files DIR`: any local process may create files there without limit | `g3-stats` | open, read in the source |
+| One router's colleagues share five wrong tokens a minute | `g3-stats` | open by design |
+| Tokens as arguments are visible in `ps` | `g3-stats` | open by design, with a warning |
+
+## 9. Never reviewed or tried
+
+- **Nobody outside the project has reviewed anything.** The same people wrote the code, the attacks and this page.
+- **The cryptography:** DTLS, SRTP, the relay's seal, SIP digests, token comparison. Tested against OpenSSL, Chromium and
+  FFmpeg only. No timing was measured. Blood's `tls` and `http` packages call themselves unaudited and pre-alpha, and
+  stand in front of every network door.
+- **Fuzzing guided by coverage:** none. All mutations are blind and most have fixed seeds. The longest continuous attack
+  on one door is one minute.
+- **The VMX decoder and the G.711, FLV and Ogg readers against valid but extreme streams.**
+- **macOS:** no daemon, Keychain, permission or signing; only the converter's rule was tried. **Windows:** nothing runs.
+- **Real networks:** no Wi-Fi, NAT, routers or attackers with many addresses.
+- **The programs FreeMix starts,** the Blood compiler, its libraries and its code generation.
+- **Supply chain:** releases can be rebuilt to the same bytes by ourselves (`tools/e2e/rebuild_compare.sh`), never by
+  others. Packages are not signed, and the maintainer's address is a placeholder.
+- **Several people with different roles attacking each other** beyond the role table of `hostile_access.sh`.
+
+## 10. How to start
+
+1. Take a fixed commit. `sh tools/e2e/package_linux.sh` builds a release (Linux x86-64, 16 GiB of memory);
+   `tools/package/INSTALL.md` installs it. For scripts, put the programs into one folder, `FM_BIN`; `FM_WORK` is an empty one.
+2. Repeat the attacks: `hostile_access.sh`, `hostile_tokens.sh`, `hostile_sources.sh`, `hostile_ports.sh` (`HOSTILE_SECONDS=600` for longer),
+   `hostile_text.sh`, `vet_daemon.sh`, `relay_crowd.sh`, all in `tools/e2e/`. Tests in the code: `blood test 'hostile:'`.
+3. Read in this order:
+   1. `apps/freemixd/guest_gate.blood`, `pkgs/web_access`, `pkgs/gateway/gateway.blood`: everything a stranger reaches;
+   2. `pkgs/network/dtls_*.blood`, `srtp*.blood`, `ice_lite.blood`: our own cryptographic protocols on an open UDP port;
+   3. `pkgs/capture_node/relay_*.blood`: our own sealed protocol;
+   4. `apps/freemixd/websocket_tls.blood`, `tls_limits.blood`: our handling around TLS;
+   5. `pkgs/live_source/args.blood`, `pkgs/browser/isolate.blood`, `chromium_launch.blood`: what helpers may do;
+   6. `apps/freemixd/vetting*.blood`: the child that tries files;
+   7. `apps/freemixd/stream_gate.blood`: which addresses count as inner ones;
+   8. `pkgs/observability/support.blood`: what leaves the station in a support bundle.
+4. Hand in for each finding: the door or file, the role needed, the steps or bytes, what happened to Program, how bad it
+   is, and the commit. Questions worth an answer even without a finding: may our own DTLS and SRTP stay, or must they give
+   way to a reviewed library? Which helper needs a sandbox first?
+
+**The review is passed** when a written report has no open finding of high severity, each other finding has an answer, and
+the first question of step 4 is answered for IN-012, RC-001, RC-007 and RC-011.

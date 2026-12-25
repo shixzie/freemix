@@ -75,7 +75,7 @@ priv fn need_space(mut w: Worker, action: ReplayAction) needs { ReplayFeed, free
     if minimum == 0 { return }
     match action {
         .SaveMarked { .. } | .SaveLast { .. } | .CaptureMarks { .. } | .CaptureLast { .. } | .ProtectReel { .. } | .SetReel { .. } |
-        .SetReelMusic { .. } | .BuildReel { .. } |
+        .SetReelMusic { .. } | .BuildReel { .. } | .Library { change: .Copy { .. } } | .Library { change: .Retime { .. } } |
         .EditReel { .. } => {
             measure_store(mut w)
             if !above(w.floor.free, minimum, 0) { refuse("storage_full", "replay storage is low: ${space_text(w.floor.free, minimum)}")? }
@@ -103,7 +103,7 @@ priv fn exports_fit(mut w: Worker) -> bool
     if !w.floor.exports_low { ReplayFeed.fault("export storage is low: ${space_text(free, minimum)}") }
     w.floor.exports_low = true
     if w.export is .Rendering { .. } {
-        w.exporter.close()
+        w.exporter.close(mut w.store)
         let _ = freemix.replay.RecordExportQueue.recover(mut w.store.state.exports, mut w.store.state.catalog)
         w.export = .Idle
         w.stale = true

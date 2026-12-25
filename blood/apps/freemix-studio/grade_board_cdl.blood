@@ -119,7 +119,7 @@ priv fn gb_cdl_take(mut s: GbState, done: GbCdlDone) {
 
 priv fn gb_cdl_failed(why: str) -> GbCdlDone { GbCdlDone { why: why.clone() } }
 
-priv fn gb_cdl_read(path: str) -> GbCdlDone needs { std.sys.Fs } {
+priv fn gb_cdl_read(path: str) -> GbCdlDone needs { freemix.vetting.FileTrial, std.sys.Fs } {
     let first = std.sys.Fs.lstat(path) catch { _ => return gb_cdl_failed(GB_CDL_OPEN_FAILED) }
     if first.kind != .File || first.len == 0 { return gb_cdl_failed(GB_CDL_OPEN_FAILED) }
     if first.len > freemix.color.MAX_CDL_FILE_BYTES { return gb_cdl_failed("A CDL file is at most 1 MB. / Un archivo CDL ocupa 1 MB como máximo.") }
@@ -129,6 +129,7 @@ priv fn gb_cdl_read(path: str) -> GbCdlDone needs { std.sys.Fs } {
     let bytes = std.bytes.Bytes.with_capacity(first.len)
     let count = std.sys.Fs.read_at(fd, 0, first.len, mut bytes) catch { _ => return gb_cdl_failed(GB_CDL_OPEN_FAILED) }
     if count != first.len { return gb_cdl_failed(GB_CDL_OPEN_FAILED) }
+    if freemix.vetting.FileTrial.refuse("cdl", bytes.view_of()) is .Some(fault) { return gb_cdl_failed(trial_words(fault)) }
     let broken = "This is not a CDL file that a grade can use. / Este no es un archivo CDL que un color pueda usar."
     let text = bytes.to_str() catch { _ => return gb_cdl_failed(broken) }
     let found = freemix.color.read_cdl_file(text) catch { _ => return gb_cdl_failed(broken) }
@@ -147,6 +148,6 @@ priv fn gb_cdl_write(path: str, text: str) -> GbCdlDone needs { std.sys.Fs } {
     GbCdlDone {}
 }
 
-priv fn gb_cdl_work(path: str, text: Option<str>) -> GbCdlDone needs { std.sys.Fs } {
+priv fn gb_cdl_work(path: str, text: Option<str>) -> GbCdlDone needs { freemix.vetting.FileTrial, std.sys.Fs } {
     if text is .Some(whole) { gb_cdl_write(path, whole) } else { gb_cdl_read(path) }
 }

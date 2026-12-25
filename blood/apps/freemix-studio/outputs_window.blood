@@ -522,7 +522,24 @@ priv fn paint_controls(mut b: Board, view: freemix.studio_admin.OutputView, now:
         else if view.streams.is_empty() && view.recorders.is_empty() { "This show has no recorders or streams." }
         else if view.streams.is_empty() { "This show has no streams." }
         else if view.recorders.is_empty() { "This daemon has no recorders." } else { "" }
-    put(mut b.more, extra)
+    // The first stream in trouble says what to do; else the first that names its service.
+    let said = false
+    for failing in [true, false] {
+        for row in view.streams {
+            if said || !view.online || !extra.is_empty() { continue }
+            let .Some(sample) = row.sample else { continue }
+            if sample.failure.is_some() != failing { continue }
+            let advice = freemix.ui.stream_row_advice(sample).pick(b.lang)
+            if advice.is_empty() { continue }
+            let name = if row.name.len() > 0 { row.name.clone() } else { guide_label("Stream ${row.target}", b.lang) }
+            let line = "${name}: ${StudioWords.say(advice)}"
+            // The line is one row high; the whole of it is in its tip.
+            if b.more.text != line { OutputKit.tip(b.more.view, given(line)) }
+            put(mut b.more, line)
+            said = true
+        }
+    }
+    if !said { put(mut b.more, extra) }
 }
 
 // Pressing Stop only arms it. The second press in time sends it.
@@ -1029,7 +1046,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
 priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Option<DeckTarget>, quad: Result<QuadTarget, str>, picture: Option<str>,
     locale: freemix.ui.GuideLocale, page: OutputPage = OutputPage.Controls, preferences: Option<str> = .None, chosen: bool = false,
     move files: GuideFiles = GuideFiles {}, keys_path: Option<str> = .None)
-    needs { OutputKit, StudioWords, ProjectPanelKit, KeyKit, GuestClipboard, freemix.devices.ProducerAudio, http.Client, freemix.desktop.AppKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { OutputsError } {
+    needs { freemix.vetting.FileTrial, OutputKit, StudioWords, ProjectPanelKit, KeyKit, GuestClipboard, freemix.devices.ProducerAudio, http.Client, freemix.desktop.AppKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
         let nonce = std.Uuid.v4() catch { _ => fail OutputsError.WindowUnavailable }

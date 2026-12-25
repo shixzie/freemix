@@ -14,7 +14,7 @@ priv fn gs_red(frame: freemix.render.SourceFrame) -> u8 {
 }
 
 test "guest screen: it covers the camera on the same input, and the camera comes back" {
-    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueueAlone } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
         let rig = tb_rig()?
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         let (link, seat) = gm_join(lobby, "Ana")?
@@ -54,7 +54,7 @@ test "guest screen: it covers the camera on the same input, and the camera comes
 }
 
 test "guest screen: only inputs that are open to guests take one, and the lower slot has it" {
-    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueueAlone } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
         let rig = tb_rig()?
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         let (ana, seat) = gm_join(lobby, "Ana")?

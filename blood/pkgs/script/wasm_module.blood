@@ -168,6 +168,9 @@ pub struct WasmScript {
     priv entry: u32
 }
 
+/// Imported ones too.
+pub fn WasmScript.functions(s: WasmScript) -> u64 { s.program.funcs.len() }
+
 /// Caps of a script's module, however it is written.
 pub fn wasm_script_limits() -> freemix.wasm.WasmLimits {
     freemix.wasm.WasmLimits {

@@ -94,7 +94,7 @@ pub fn DataPath.parse(text: str) -> DataPath fails { DataPathError } {
             if p == start || p >= bytes_n || std.text.byte(text, p) != ']' {
                 fail DataPathError.Invalid(text.clone())
             }
-            let digits = text[start..p].clone()
+            let digits = freemix.types.text_between(text, start, p)
             let index: u64 = try {
                 std.num.parse_u64(digits)?
             } catch {
@@ -108,7 +108,7 @@ pub fn DataPath.parse(text: str) -> DataPath fails { DataPathError } {
                 cursor += 1u64
             }
             if cursor == start { fail DataPathError.Invalid(text.clone()) }
-            segments.push(.Field(text[start..cursor].clone()))
+            segments.push(.Field(freemix.types.text_between(text, start, cursor)))
         }
         if cursor < bytes_n {
             if std.text.byte(text, cursor) == '[' { continue }
@@ -505,7 +505,7 @@ fn parse_decimal_cell(trimmed: str, mode: CoercionMode) -> Option<DataDecimal> {
     if trimmed.len() == 0u64 { return .None }
     let text = trimmed.clone()
     if mode == .Lenient && text.len() > 0u64 && std.text.byte(text, 0u64) == '+' {
-        text = text[1u64..text.len()].clone()
+        text = freemix.types.text_between(text, 1u64, text.len())
     }
     let parsed: Option<DataDecimal> = try {
         .Some(DataDecimal.parse(text)?)

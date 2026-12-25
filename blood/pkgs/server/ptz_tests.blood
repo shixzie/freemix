@@ -1,6 +1,6 @@
 namespace freemix.server
 
-priv layer PtzSessionRig: PtzHost {
+priv layer PtzSessionRig: ShowHost {
     fn ptz_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzControlRequest, now_ms: u64)
         -> freemix.protocol.CommandResult {
         assert caller.role.allows_transition() && caller.session_id != 0 && now_ms >= 10
@@ -81,7 +81,7 @@ test "ptz sessions: an empty rate limit holds back motion but never an operator'
 
 test "ptz sessions: without a desk both requests are refused" {
     provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
-        provide { PtzHost.Off } {
+        provide { ShowHost.Unavailable } {
             let core = ready_core(test_config())?
             let id = admit_and_activate(mut core, .Operator, .Operator, 0)?
             for line in [ptz_desk_line("move")?, ptz_order_line(true)?] {

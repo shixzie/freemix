@@ -11,29 +11,29 @@ namespace freemix.color
 priv const GRADE_RUN: u64 = 4_096
 
 @derive(Copy)
-priv struct Rgb8 { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8> }
+struct Rgb8 { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8> }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap)
 priv fn lane_hold(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.min(std.simd.f32x8.max(v, lanes(0.0)), lanes(1.0)) }
 
-@inline @budget(max_heap_allocs: 0)
-priv fn Rgb8.hold(v: Rgb8, clamped: bool) -> Rgb8 {
+@inline(always) @overflow(wrap)
+fn Rgb8.hold(v: Rgb8, clamped: bool) -> Rgb8 {
     if clamped { Rgb8 { r: lane_hold(v.r), g: lane_hold(v.g), b: lane_hold(v.b) } } else { v }
 }
 
-@inline @budget(max_heap_allocs: 0)
-priv fn Rgb8.luma(v: Rgb8) -> simd<f32, 8> { lanes(LUMA_R) * v.r + lanes(LUMA_G) * v.g + lanes(LUMA_B) * v.b }
+@inline(always) @overflow(wrap)
+fn Rgb8.luma(v: Rgb8) -> simd<f32, 8> { lanes(LUMA_R) * v.r + lanes(LUMA_G) * v.g + lanes(LUMA_B) * v.b }
 
 /// `v` with its distance from the grey of its luma times `by`.
-@inline @budget(max_heap_allocs: 0)
-priv fn Rgb8.saturate(v: Rgb8, by: simd<f32, 8>) -> Rgb8 {
+@inline(always) @overflow(wrap)
+fn Rgb8.saturate(v: Rgb8, by: simd<f32, 8>) -> Rgb8 {
     let y = v.luma()
     Rgb8 { r: y + by * (v.r - y), g: y + by * (v.g - y), b: y + by * (v.b - y) }
 }
 
 /// `signed_gain` on eight lanes. `root` is the gain to the power of 1 / 2.4:
 /// between two values above the toe the powers of 2.4 and 1 / 2.4 cancel.
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn lane_gain(v: simd<f32, 8>, gain: f32, root: f32) -> simd<f32, 8> {
     let a = lane_abs(v)
     let fast = lane_fma(a + lanes(0.055), lanes(root), -0.055)
@@ -50,7 +50,7 @@ priv fn lane_toe(a: simd<f32, 8>, gain: f32) -> simd<f32, 8> {
 }
 
 /// The five basic values in light above white too.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap)
 fn CompiledGrade.lanes_basic(g: CompiledGrade, v: Rgb8) -> Rgb8 {
     let out = v
     if g.gains_active { out = Rgb8 { r: lane_gain(v.r, g.gains[0], g.roots[0]), g: lane_gain(v.g, g.gains[1], g.roots[1]), b: lane_gain(v.b, g.gains[2], g.roots[2]) } }
@@ -67,7 +67,7 @@ fn CompiledGrade.lanes_basic(g: CompiledGrade, v: Rgb8) -> Rgb8 {
 /// step by step path knows.
 fn CompiledGrade.simple(g: CompiledGrade) -> bool { !g.wheels_active && !g.curves_active && !g.hue_active && !g.lut_active }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap)
 priv fn DeepGrade.lane_sop(d: DeepGrade, i: u64, v: simd<f32, 8>, clamped: bool) -> simd<f32, 8> {
     let x = v * lanes(d.cdl.slope[i].to_f32()) + lanes(d.cdl.offset[i].to_f32())
     if clamped { x = lane_hold(x) }
@@ -78,11 +78,19 @@ priv fn DeepGrade.lane_sop(d: DeepGrade, i: u64, v: simd<f32, 8>, clamped: bool)
     std.simd.f32x8.select(x > least, lane_pow(std.simd.f32x8.max(x, least), d.cdl.power[i].to_f32()), x)
 }
 
+/// The whole part of numbers from 0 to 2^22. The library's own conversion takes
+/// one lane after the other.
+@inline(always) @overflow(wrap)
+priv fn lane_floor(v: simd<f32, 8>) -> simd<i32, 8> {
+    let near = lane_bits(v + lanes(12_582_912.0)) - std.simd.i32x8.splat(0x4b40_0000)
+    near - std.simd.i32x8.select(lane_whole(near) > v, std.simd.i32x8.splat(1), std.simd.i32x8.splat(0))
+}
+
 /// What eight places of a table hold, each mixed with the next. `at` is within
 /// it. Two arrays, because nothing here can load eight places at once.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap)
 priv fn lane_table(table: [f32], base: u64, last: i32, at: simd<f32, 8>) -> simd<f32, 8> {
-    let n = std.simd.i32x8.min(at.to_i32(), std.simd.i32x8.splat(last - 1))
+    let n = std.simd.i32x8.min(lane_floor(at), std.simd.i32x8.splat(last - 1))
     let low: [f32; 8] = [0.0; 8]
     let high: [f32; 8] = [0.0; 8]
     let places = n.to_array()
@@ -92,25 +100,25 @@ priv fn lane_table(table: [f32], base: u64, last: i32, at: simd<f32, 8>) -> simd
         high[k] = table[p + 1]
     }
     let from = std.simd.f32x8.from_array(low)
-    from + (std.simd.f32x8.from_array(high) - from) * (at - n.to_f32())
+    from + (std.simd.f32x8.from_array(high) - from) * (at - lane_whole(n))
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap)
 priv fn DeepGrade.lane_curve(d: DeepGrade, i: u64, v: simd<f32, 8>, clamped: bool) -> simd<f32, 8> {
     let inside = lane_hold(v)
     let out = lane_table(d.curves, i * (CURVE_STEPS + 1), CURVE_STEPS.to_i32(), inside * lanes(CURVE_STEPS.to_f32()))
     if clamped { out } else { out + (v - inside) }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap)
 priv fn lane_pure(at: simd<f32, 8>, shift: f32) -> simd<f32, 8> {
     let x = at + lanes(shift)
     x = std.simd.f32x8.select(x >= lanes(6.0), x - lanes(6.0), x)
-    lane_hold(std.simd.f32x8.abs(x - lanes(3.0)) - lanes(1.0))
+    lane_hold(lane_abs(x - lanes(3.0)) - lanes(1.0))
 }
 
 /// `DeepGrade.hues` on eight colours.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap)
 priv fn DeepGrade.lane_hues(d: DeepGrade, c: Rgb8) -> Rgb8 {
     let high = std.simd.f32x8.max(std.simd.f32x8.max(c.r, c.g), c.b)
     let span = high - std.simd.f32x8.min(std.simd.f32x8.min(c.r, c.g), c.b)
@@ -142,19 +150,19 @@ priv fn DeepGrade.lane_hues(d: DeepGrade, c: Rgb8) -> Rgb8 {
 
 /// `LutTable.sample` on eight colours. Which corners of a cell count is chosen
 /// without a branch, since neighbours seldom agree on it.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap)
 priv fn LutTable.lane_sample(t: LutTable, c: Rgb8) -> Rgb8 {
     let last = lanes((t.size - 1).to_f32())
     let x = std.simd.f32x8.min(std.simd.f32x8.max((c.r - lanes(t.low[0].to_f32())) * lanes(t.scale[0].to_f32()), lanes(0.0)), last)
     let y = std.simd.f32x8.min(std.simd.f32x8.max((c.g - lanes(t.low[1].to_f32())) * lanes(t.scale[1].to_f32()), lanes(0.0)), last)
     let z = std.simd.f32x8.min(std.simd.f32x8.max((c.b - lanes(t.low[2].to_f32())) * lanes(t.scale[2].to_f32()), lanes(0.0)), last)
     let end = std.simd.i32x8.splat((t.size - 2).to_i32())
-    let nx = std.simd.i32x8.min(x.to_i32(), end)
-    let ny = std.simd.i32x8.min(y.to_i32(), end)
-    let nz = std.simd.i32x8.min(z.to_i32(), end)
-    let fx = x - nx.to_f32()
-    let fy = y - ny.to_f32()
-    let fz = z - nz.to_f32()
+    let nx = std.simd.i32x8.min(lane_floor(x), end)
+    let ny = std.simd.i32x8.min(lane_floor(y), end)
+    let nz = std.simd.i32x8.min(lane_floor(z), end)
+    let fx = x - lane_whole(nx)
+    let fy = y - lane_whole(ny)
+    let fz = z - lane_whole(nz)
     let red: [f32; 8] = [0.0; 8]
     let green: [f32; 8] = [0.0; 8]
     let blue: [f32; 8] = [0.0; 8]
@@ -209,8 +217,8 @@ priv fn LutTable.lane_sample(t: LutTable, c: Rgb8) -> Rgb8 {
 }
 
 /// `DeepGrade.rest` on eight colours.
-@inline @budget(max_heap_allocs: 0)
-priv fn DeepGrade.lane_rest(d: DeepGrade, lut: LutTable, value: Rgb8, done: u64, clamped: bool) -> Rgb8 {
+@inline(always) @overflow(wrap)
+fn DeepGrade.lane_rest(d: DeepGrade, lut: LutTable, value: Rgb8, done: u64, clamped: bool) -> Rgb8 {
     let v = value
     if d.has_cdl {
         if done < 1 { v = Rgb8 { r: d.lane_sop(0, v.r, clamped), g: d.lane_sop(1, v.g, clamped), b: d.lane_sop(2, v.b, clamped) } }
@@ -225,12 +233,12 @@ priv fn DeepGrade.lane_rest(d: DeepGrade, lut: LutTable, value: Rgb8, done: u64,
 }
 
 /// `quantize_channel` of eight values, none of which is a NaN.
-@inline @budget(max_heap_allocs: 0)
-priv fn grade_lane_codes(v: simd<f32, 8>) -> [i32; 8] { (lane_hold(v) * lanes(255.0) + lanes(0.5)).to_i32().to_array() }
+@inline(always) @overflow(wrap)
+fn grade_lane_codes(v: simd<f32, 8>) -> [i32; 8] { lane_floor(lane_hold(v) * lanes(255.0) + lanes(0.5)).to_array() }
 
 /// The codes of up to eight pixels from `at`, looked up in `codes`: 256 values
 /// of red, then of green and of blue. Places without a pixel are black.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap)
 priv fn lanes_read(codes: [f32], pixels: [u8], at: u64, count: u64) -> Rgb8 {
     let r: [f32; 8] = [0.0; 8]
     let g: [f32; 8] = [0.0; 8]
@@ -244,7 +252,7 @@ priv fn lanes_read(codes: [f32], pixels: [u8], at: u64, count: u64) -> Rgb8 {
     Rgb8 { r: std.simd.f32x8.from_array(r), g: std.simd.f32x8.from_array(g), b: std.simd.f32x8.from_array(b) }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap)
 priv fn lanes_write(v: Rgb8, mut pixels: [u8], at: u64, count: u64) {
     let r = grade_lane_codes(v.r)
     let g = grade_lane_codes(v.g)
@@ -258,7 +266,7 @@ priv fn lanes_write(v: Rgb8, mut pixels: [u8], at: u64, count: u64) {
 }
 
 /// The basic values on 8-bit pixels: tables, then the saturation.
-@budget(max_heap_allocs: 0)
+@overflow(wrap) @budget(max_heap_allocs: 0)
 fn CompiledGrade.lanes_rgba8(g: CompiledGrade, mut pixels: [u8]) {
     let by = lanes(g.saturation_permille.to_f32() / GRADE_PER_MILLE)
     let count = pixels.len() / 4
@@ -270,7 +278,7 @@ fn CompiledGrade.lanes_rgba8(g: CompiledGrade, mut pixels: [u8]) {
     }
 }
 
-@budget(max_heap_allocs: 0)
+@overflow(wrap) @budget(max_heap_allocs: 0)
 fn DeepGrade.lanes_rgba8(d: DeepGrade, lut: LutTable, mut pixels: [u8]) {
     let by = lanes(d.basic.saturation_permille.to_f32() / GRADE_PER_MILLE)
     let count = pixels.len() / 4
@@ -284,7 +292,7 @@ fn DeepGrade.lanes_rgba8(d: DeepGrade, lut: LutTable, mut pixels: [u8]) {
     }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap)
 priv fn lanes_pick(row: [f32], at: u64, count: u64) -> Rgb8 {
     let r: [f32; 8] = [0.0; 8]
     let g: [f32; 8] = [0.0; 8]
@@ -297,7 +305,7 @@ priv fn lanes_pick(row: [f32], at: u64, count: u64) -> Rgb8 {
     Rgb8 { r: std.simd.f32x8.from_array(r), g: std.simd.f32x8.from_array(g), b: std.simd.f32x8.from_array(b) }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap)
 priv fn lanes_put(v: Rgb8, mut row: [f32], at: u64, count: u64) {
     let r = v.r.to_array()
     let g = v.g.to_array()
@@ -311,7 +319,7 @@ priv fn lanes_put(v: Rgb8, mut row: [f32], at: u64, count: u64) {
 
 /// The basic values on working light. A pixel without coverage is cleared by
 /// the way back, whatever the grade makes of it.
-@budget(max_heap_allocs: 0)
+@overflow(wrap) @budget(max_heap_allocs: 0)
 fn CompiledGrade.lanes_working(g: CompiledGrade, signal: FloatSignal, mut row: [f32]) {
     let from: u64 = 0
     while from + 4 <= row.len() {
@@ -328,7 +336,7 @@ fn CompiledGrade.lanes_working(g: CompiledGrade, signal: FloatSignal, mut row: [
     }
 }
 
-@budget(max_heap_allocs: 0)
+@overflow(wrap) @budget(max_heap_allocs: 0)
 fn DeepGrade.lanes_working(d: DeepGrade, lut: LutTable, signal: FloatSignal, mut row: [f32]) {
     let from: u64 = 0
     while from + 4 <= row.len() {

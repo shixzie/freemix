@@ -114,9 +114,10 @@ priv fn parse_source_desk(endpoint: str, args: Vec<str>) -> RemoteInvocation fai
     RemoteInvocation { endpoint: endpoint.clone(), action: .Source { call }, json: o.json, timeout_ms: o.timeout_ms, expect_revision: o.expected, retry_key: o.key }
 }
 
-priv fn load_input_list(call: RemoteInvocation) -> RemoteInvocation needs { std.sys.Fs } fails { CliFailure } {
+priv fn load_input_list(call: RemoteInvocation) -> RemoteInvocation needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let .Source { call: .Batch { path, .. } } = call.action else { return call.clone() }
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, freemix.routing.MAX_INPUT_LIST_BYTES) catch { _ => fail CliFailure { code: 2, message: "cannot read the list; it must be a regular file of at most 256 KiB" } }
+    if freemix.vetting.FileTrial.refuse("inputs", bytes.view_of()) is .Some(fault) { fail CliFailure { code: 2, message: fault.message() } }
     let text = bytes.to_str() catch { _ => fail CliFailure { code: 2, message: "the list is not UTF-8 text" } }
     let rows = freemix.routing.parse_input_list(text) catch { e => fail CliFailure { code: 2, message: e.message.clone() } }
     // An exact repeat must ask for the same inputs.

@@ -190,6 +190,20 @@ priv fn sample_playlist(mut slot: Destination, now_ms: u64) needs { std.sys.Fs }
     }
 }
 
+priv fn report_all_unfinished(mut live: MediaState) needs { std.sys.Stdio } {
+    for slot in mut live.destinations { report_unfinished(mut slot) }
+}
+
+/// A stop ended before the disk had everything. The writer goes on; what it leaves, the next launch mends.
+priv fn report_unfinished(mut slot: Destination) needs { std.sys.Stdio } {
+    if !slot.unfinished || slot.unfinished_told { return }
+    let .Some(take) = slot.status.recording else { return }
+    slot.unfinished_told = true
+    let name = "?"
+    if slot.spec.target is .File { path, wav, .. } && (try file_target(path, wav is .Some(_), slot.used + slot.status.generation)) is .Ok(.File { path: own, .. }) { name = own.clone() }
+    std.sys.Stdio.eprintln("FREEMIXD_RECORDER_UNFINISHED\tv=1\tslot=${slot.status.id}\ttake=${take.number}\tsynced_ms=${take.synced_ms}\tunsynced_ms=${take.unsynced_ms}\tfile=${name}")
+}
+
 /// Missing samples retain the last reading. In particular, losing a low
 /// volume must not let a second, healthy volume clear the warning.
 priv fn monitor_storage(mut live: MediaState, now_ms: u64)
@@ -203,6 +217,7 @@ priv fn monitor_storage(mut live: MediaState, now_ms: u64)
             let kind = if slot.status.backup { "FAILOVER" } else { "RESTORED" }
             std.sys.Stdio.eprintln("FREEMIXD_RECORDER_${kind}\tv=1\tslot=${slot.status.id}\tcommitted_frames=${slot.status.committed_frames}")
         }
+        report_unfinished(mut slot)
         if (due || switched) && storage_directory(slot) is .Some(dir) {
             if freemix.live_sink.Volume.available(dir) is .Some(free) {
                 set_free(mut slot, free)

@@ -1,6 +1,6 @@
 namespace freemix.gateway
 
-// The replay page. Commands go to the same ReplayHost as control sessions,
+// The replay page. Commands go to the same ShowHost as control sessions,
 // which records each outcome before the disk worker's answer is forgotten.
 
 priv fn small_number(form: str, key: str) -> u32 fails { freemix.api.ApiError } {
@@ -66,7 +66,7 @@ priv fn deck_anchor(form: str) -> str {
 /// an unrelated live socket for this principal. Reserve session zero for
 /// replies that can only be observed through a browser status refresh.
 priv fn submit_deck(caller: freemix.ingress.CallerContext, operation: freemix.protocol.ReplayOperation, id: str, revision: u64)
-    needs { freemix.server.ReplayHost, std.sys.Clock } fails { freemix.api.ApiError } {
+    needs { freemix.server.ShowHost, std.sys.Clock } fails { freemix.api.ApiError } {
     let returning = operation is .Return { .. }
     let allowed = if returning { caller.role.allows_transition() } else { caller.role.allows_replay() }
     if !allowed { fail freemix.api.ApiError.Forbidden { detail: "not authorized for this replay action" } }
@@ -78,7 +78,7 @@ priv fn submit_deck(caller: freemix.ingress.CallerContext, operation: freemix.pr
         payload: .Replay { operation: operation.clone() },
     }
     let browser = freemix.ingress.CallerContext { session_id: 0, ..caller }
-    match freemix.server.ReplayHost.execute(browser, cmd, std.sys.Clock.now() / 1_000_000) {
+    match freemix.server.ShowHost.execute(browser, cmd, std.sys.Clock.now() / 1_000_000) {
         .Pending | .Answer(.Accepted { .. }) => (),
         .Answer(.Rejected { code, message, current_revision, retryable, .. }) => fail freemix.api.ApiError.CommandRejected {
             code: code.clone(), message: message.clone(), current_revision, retryable,
@@ -222,9 +222,9 @@ priv fn events(es: bool, state: freemix.api.ApiStatusView, desk: freemix.protoco
 
 /// Never shows the status's storage root, whatever a host puts there.
 priv fn replay_page(ctx: Context, state: freemix.api.ApiStatusView, role: freemix.protocol.Role) -> http.Response
-    needs { freemix.server.ReplayHost } {
+    needs { freemix.server.ShowHost } {
     let es = ctx.es
-    let .Some(.ReplayStatus(desk)) = freemix.server.ReplayHost.status("web-replay", false) else {
+    let .Some(.ReplayStatus(desk)) = freemix.server.ShowHost.status("web-replay", false) else {
         return shell(ctx, "<section><h2>${tr(es, "Replay is not enabled on this server.", "La repetición no está activada en este servidor.")}</h2></section>")
     }
     let start = form_start(ctx, state.revision)

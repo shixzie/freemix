@@ -114,12 +114,17 @@ priv fn reel_rows(s: ReplayStore, reel: freemix.replay.CompiledReel) -> Vec<free
 
 pub fn export_list_path(output: str) -> str { "${output}.edl" }
 
+/// The same rows for OpenTimelineIO, which keeps every speed and has no limit of rows or rates.
+pub fn export_timeline_path(output: str) -> str { "${output}.otio" }
+
 /// Lies beside the movie, as the record does. A rate that CMX lists cannot say has none.
-priv fn write_export_list(s: ReplayStore, j: freemix.replay.RecordExportJob, output: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn export_list(s: ReplayStore, j: freemix.replay.RecordExportJob, output: str) -> (Option<str>, Option<str>) {
     let title = std.path.file_name(output) ?? ""
     if j.library is .Some(l) { if !l.name.is_empty() { title = l.name.clone() } }
-    let text: Option<str> = try freemix.record.cut_list(title, reel_rows(s, j.reel), j.reel.frame_rate.numerator, j.reel.frame_rate.denominator)
-    if text is .Some(t) { std.sys.Fs.write_durable(export_list_path(output), std.bytes.of_str(t), std.os.SyncMode.Stable)? }
+    let rows = reel_rows(s, j.reel)
+    let list: Option<str> = try freemix.record.cut_list(title, rows, j.reel.frame_rate.numerator, j.reel.frame_rate.denominator)
+    let timeline: Option<str> = try freemix.record.cut_timeline(title, rows, j.reel.frame_rate.numerator, j.reel.frame_rate.denominator)
+    (list, timeline)
 }
 
 @derive(Eq, Show, std.Json)

@@ -166,6 +166,7 @@ test "native media, recording, and window options enforce their relationships" {
         "--record-wav",
         "--record-segment-seconds", "60",
         "--record-segment-seconds-2=120",
+        "--record-keyframe-seconds", "2",
         "--record-bitrate-kbps", "5000",
         "--record-bitrate-kbps-2=6000",
         "--record-audio-bitrate-kbps", "128",
@@ -175,7 +176,11 @@ test "native media, recording, and window options enforce their relationships" {
     assert recording.record_program == .Some("out.mp4")
     assert recording.record_output == .Some(7) && recording.record_output_2 == .Some(8)
     assert recording.record_segment_seconds == .Some(60u32)
-    assert recording.record_segment_seconds_2 == .Some(120u32)
+    assert recording.record_segment_seconds_2 == .Some(120u32) && recording.record_keyframe_seconds == .Some(2u32)
+    for bad in ["0", "3"] {
+        assert error_of(serve_words(["--native-media", "--record-program", "out.mp4", "--record-keyframe-seconds", bad.clone()].to_vec())).contains("1..=2")
+    }
+    assert error_of(serve_words(["--native-media", "--record-keyframe-seconds", "1"].to_vec())).contains("requires --record-program")
     assert recording.record_bitrate_kbps == .Some(5000u32)
     assert recording.record_audio_bitrate_kbps_2 == .Some(192u32)
     assert error_of(serve_words(["--record-program", "out.mp4"].to_vec())).contains("requires --native-media")

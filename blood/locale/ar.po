@@ -113,6 +113,10 @@ msgctxt "cli.7764cb5d610f"
 msgid "--transition must be cut or fade:FRAMES"
 msgstr "يجب أن تكون قيمة --transition إما cut أو fade:FRAMES"
 
+msgctxt "cli.23c3a6e91daa"
+msgid "Choose a folder on another disk, or let no other program write there."
+msgstr "اختر مجلدًا على قرص آخر، أو لا تدع برنامجًا آخر يكتب فيه."
+
 msgctxt "cli.743c7e81f72f"
 msgid "PNG encode failed: {a}"
 msgstr "فشل ترميز PNG: {a}"
@@ -485,6 +489,10 @@ msgctxt "cli.39f7a104dc37"
 msgid "invalid {a} `{b}`: expected a non-negative integer"
 msgstr "قيمة {a} غير صالحة `{b}`: المتوقع عدد صحيح غير سالب"
 
+msgctxt "cli.bd4c1f2fdd47"
+msgid "journal record {a} (revision {b}) does not fit the project before it; nothing was changed. The last checkpoint, revision {c}, opens with `freemixd serve PROJECT --recover-to-checkpoint`: the {d} records after it are then not in the show, and the whole journal is kept in the project's journal folder"
+msgstr "السجل {a} في اليومية (المراجعة {b}) لا يطابق المشروع الذي قبله؛ لم يتغير شيء. تُفتح آخر نقطة حفظ، المراجعة {c}، بالأمر `freemixd serve PROJECT --recover-to-checkpoint`: عندئذ لا تكون السجلات اللاحقة وعددها {d} في العرض، وتُحفظ اليومية كاملة في مجلد journal داخل المشروع"
+
 msgctxt "cli.cb391d10df56"
 msgid "journal sequence or revision exhausted"
 msgstr "نفد تسلسل السجل أو أرقام المراجعة"
@@ -577,9 +585,9 @@ msgctxt "cli.0b77de02d1c3"
 msgid "only live delay orders take --key or --repeat"
 msgstr "لا يقبل --key أو --repeat إلا أوامر التأخير المباشر"
 
-msgctxt "cli.295b2a49ca69"
-msgid "only ptz nudge, recall and focus take --expect"
-msgstr "لا يقبل --expect إلا ptz nudge وrecall وfocus"
+msgctxt "cli.bf85066efdfe"
+msgid "only ptz nudge, recall, home, goto and focus take --expect"
+msgstr "لا يقبل --expect إلا ptz nudge وrecall وhome وgoto وfocus"
 
 msgctxt "cli.6b0cadeab82a"
 msgid "outputs needs start, stop or retry"
@@ -880,6 +888,14 @@ msgstr "رفض الخادم حالة PTZ ‏({a}): {b}"
 msgctxt "cli.55ffce43c069"
 msgid "the daemon refused the browser status ({a}): {b}"
 msgstr "رفض الخادم حالة المتصفح ({a}): {b}"
+
+msgctxt "cli.41967a253448"
+msgid "the disk of the state folder {a} takes only short file names; no project can be kept there"
+msgstr "لا يقبل قرص مجلد الحالة {a} إلا أسماء ملفات قصيرة؛ لا يمكن حفظ أي مشروع فيه"
+
+msgctxt "cli.8c8b0b1fbc37"
+msgid "this disk cannot replace a file safely; another program writing the same name at the same moment can lose its file"
+msgstr "لا يستطيع هذا القرص استبدال ملف بأمان؛ قد يفقد برنامج آخر ملفه إذا كتب الاسم نفسه في اللحظة نفسها"
 
 msgctxt "cli.7eabb1e4f75c"
 msgid "this freemix-cli speaks protocol {a} and the daemon {b}; nothing was changed, install both from the same release"
@@ -1369,9 +1385,9 @@ msgctxt "cli.c8aa2369b459"
 msgid "unknown language `{a}`"
 msgstr "لغة غير معروفة `{a}`"
 
-msgctxt "cli.d4e8769a7e08"
-msgid "page show only reads; it takes no --key or --expect-revision"
-msgstr "يقرأ page show فقط؛ ولا يقبل --key أو --expect-revision"
+msgctxt "cli.971e88c390c1"
+msgid "page show and page list only read; they take no --key or --expect-revision"
+msgstr "يقرأ page show و page list فقط؛ ولا يقبلان --key أو --expect-revision"
 
 msgctxt "cli.1d560879f548"
 msgid "a page read changes nothing"
@@ -2025,6 +2041,10 @@ msgctxt "cli.dc880c44cf49"
 msgid "learn listens while you move one control and prints its name; meanwhile that device moves nothing."
 msgstr "ينصت learn أثناء تحريك عنصر تحكم واحد ويطبع اسمه؛ وفي هذه الأثناء لا يحرك ذلك الجهاز شيئًا."
 
+msgctxt "cli.ee9d7491d1ba"
+msgid "brightness is that of a Stream Deck, whose program freemix-surface-streamdeck stands beside freemixd."
+msgstr "brightness هو سطوع Stream Deck، وبرنامجه freemix-surface-streamdeck موجود بجانب freemixd."
+
 msgctxt "cli.3e48f9defacb"
 msgid "KIND is fader, button, lamp, encoder, wheel, pad or screen. A profile replaces the device with this ID."
 msgstr "قيمة KIND هي fader أو button أو lamp أو encoder أو wheel أو pad أو screen. يستبدل الملف التعريفي الجهاز بهذا المعرّف."
@@ -2488,6 +2508,10 @@ msgstr "أو admin؛ وreplay return إلى operator؛ والباقي إلى rep
 msgctxt "cli.fcee969f9d16"
 msgid "INPUT is a Replay input; ANGLE is a recorded input."
 msgstr "‏INPUT مدخل إعادة؛ وANGLE مدخل مسجَّل."
+
+msgctxt "cli.a75003f0db68"
+msgid "A running deck works ahead: pause, speed and angle changes show about 0.1 s later. Play and cue show at once."
+msgstr "المشغّل الجاري يعمل مسبقًا: يظهر الإيقاف المؤقت وتغيير السرعة والزاوية بعد نحو 0.1 ثانية، أمّا play وcue ففورًا."
 
 msgctxt "cli.db3bc95f710a"
 msgid "replay set keeps what is not named and applies only if the show did not change meanwhile."
@@ -2981,21 +3005,17 @@ msgctxt "cli.3a58dc560bf3"
 msgid "Rules belong to this station. Without --alerts FILE at the daemon's launch, edits last until it ends."
 msgstr "تخص القواعد هذه المحطة. من دون --alerts FILE عند تشغيل الخادم تدوم التعديلات حتى ينتهي."
 
-msgctxt "cli.d9a76563556c"
-msgid "sequence:asset://DIR/F_0001.png[:rate=N[/D]][:gaps=hold|skip|reject][:end=loop|once|hold][:fit=FIT] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...] with OPTION = hold=FRAMES | transition=fade|cut|wipe|slide | over=FRAMES | shuffle[=SEED] | loop=on|off | fit=FIT | motion=X/Y/SIZE-X/Y/SIZE,... (1/10000 of the canvas), FIT = fit|fill|stretch|1:1"
-msgstr "sequence:asset://DIR/F_0001.png[:rate=N[/D]][:gaps=hold|skip|reject][:end=loop|once|hold][:fit=FIT] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...] حيث OPTION = hold=FRAMES | transition=fade|cut|wipe|slide | over=FRAMES | shuffle[=SEED] | loop=on|off | fit=FIT | motion=X/Y/SIZE-X/Y/SIZE,... (1/10000 من اللوحة)، FIT = fit|fill|stretch|1:1"
+msgctxt "cli.a782241e3c80"
+msgid "sequence:asset://DIR/F_0001.png[:rate=N[/D]][:gaps=hold|skip|reject][:end=loop|once|hold][:fit=FIT] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...] with OPTION = hold=FRAMES | transition=fade|cut|wipe|slide | over=FRAMES | shuffle[=SEED] | loop=on|off | thumbnails=auto|on|off | fit=FIT | motion=X/Y/SIZE-X/Y/SIZE,... (1/10000 of the canvas), FIT = fit|fill|stretch|1:1"
+msgstr "sequence:asset://DIR/F_0001.png[:rate=N[/D]][:gaps=hold|skip|reject][:end=loop|once|hold][:fit=FIT] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...] حيث OPTION = hold=FRAMES | transition=fade|cut|wipe|slide | over=FRAMES | shuffle[=SEED] | loop=on|off | thumbnails=auto|on|off | fit=FIT | motion=X/Y/SIZE-X/Y/SIZE,... (1/10000 من اللوحة)، FIT = fit|fill|stretch|1:1"
 
 msgctxt "cli.1c829498810d"
 msgid "START = [YYYY-MM-DDT]HH:MM[:SS],ZONE[,OPTION...], such as 20:00,Europe/Madrid,mon+wed,wait. OPTION = entry=ID (else the whole playlist), days such as mon+fri, skip (when late) or grace=SECONDS (else join within 300), cut|wait|overlap (item on air; else cut), id=ID, off"
 msgstr "START = [YYYY-MM-DDT]HH:MM[:SS],ZONE[,OPTION...] مثل 20:00,Europe/Madrid,mon+wed,wait. ‏OPTION = entry=ID (وإلا فقائمة التشغيل كلها)، أو أيام مثل mon+fri، أو skip (عند التأخر) أو grace=SECONDS (وإلا فالالتحاق خلال 300)، أو cut|wait|overlap (العنصر الذي على الهواء؛ وإلا cut)، أو id=ID، أو off"
 
-msgctxt "cli.796c5ac864c2"
-msgid "KIND = up|down|day|media|until|since|replay|rec. TIME = [-][[H:]M:]S[.mmm]. OPTION = from=TIME (up, down), to=TIME (up), overrun (up, down), utc=+HH:MM or zone=Europe/Madrid (day), zone=ZONE and at=[YYYY-MM-DDT]HH:MM[:SS] (until, since), overrun (until with a date), deck=a|b and left (replay), recorder=1|2|iso (rec), input=ID (media, else Program), format=hms|hms.t|ms|hm|12h"
-msgstr "KIND = up|down|day|media|until|since|replay|rec. ‏TIME = [-][[H:]M:]S[.mmm]. ‏OPTION = from=TIME (up, down)، to=TIME (up)، overrun (up, down)، utc=+HH:MM أو zone=Europe/Madrid (day)، zone=ZONE وat=[YYYY-MM-DDT]HH:MM[:SS] (until, since)، overrun (until مع تاريخ)، deck=a|b وleft (replay)، recorder=1|2|iso (rec)، input=ID (media، وإلا فالبرنامج)، format=hms|hms.t|ms|hm|12h"
-
-msgctxt "cli.a08cb3eaf2af"
-msgid "OPTION = name=TEXT, response=MS (1..2000), hold=MS (0..5000), threshold=DB (-96..0), duck=DB (-96..0, -96 closes), silence=hold|even. Group numbers are 1..8 and weights 0.001..16"
-msgstr "OPTION = name=TEXT, response=MS (1..2000), hold=MS (0..5000), threshold=DB (-96..0), duck=DB (-96..0، و-96 تغلق), silence=hold|even. أرقام المجموعات 1..8 والأوزان 0.001..16"
+msgctxt "cli.fc41be02043c"
+msgid "KIND = up|down|day|media|until|since|replay|rec|stream. TIME = [-][[H:]M:]S[.mmm]. OPTION = from=TIME (up, down), to=TIME (up), overrun (up, down), utc=+HH:MM or zone=Europe/Madrid (day), zone=ZONE and at=[YYYY-MM-DDT]HH:MM[:SS] (until, since), overrun (until with a date), deck=a|b and left (replay), recorder=1|2|iso (rec), target=ID (stream), input=ID (media, else Program), format=hms|hms.t|ms|hm|12h"
+msgstr "KIND = up|down|day|media|until|since|replay|rec|stream. ‏TIME = [-][[H:]M:]S[.mmm]. ‏OPTION = from=TIME (up, down)، to=TIME (up)، overrun (up, down)، utc=+HH:MM أو zone=Europe/Madrid (day)، zone=ZONE وat=[YYYY-MM-DDT]HH:MM[:SS] (until, since)، overrun (until مع تاريخ)، deck=a|b وleft (replay)، recorder=1|2|iso (rec)، target=ID (stream)، input=ID (media، وإلا فالبرنامج)، format=hms|hms.t|ms|hm|12h"
 
 msgctxt "cli.64c5fd277b20"
 msgid "ENTRY = ID:INPUT:FRAMES[:cut|fade:N|alpha-fade:N|wipe:N|slide:N|zoom:N|stinger:SLOT:N][:media][:disabled]. N is the transition length in frames."
@@ -6729,6 +6749,34 @@ msgctxt "cli.a9cb8f2268c6"
 msgid "the folder of this program is unknown"
 msgstr "مجلد هذا البرنامج غير معروف"
 
+msgctxt "cli.5730039ec131"
+msgid "the recordings folder {a} cannot be read"
+msgstr "لا يمكن قراءة مجلد التسجيلات {a}"
+
+msgctxt "cli.664e7d0d4c4e"
+msgid "Name the folder with the recordings, and run doctor as a user that may read it."
+msgstr "حدّد المجلد الذي يحوي التسجيلات، وشغّل doctor بمستخدم يمكنه قراءته."
+
+msgctxt "cli.9654b76e3911"
+msgid "the list of recording session {a} is full, so later recordings are not in it"
+msgstr "قائمة جلسة التسجيل {a} ممتلئة، لذا لا تتضمن التسجيلات اللاحقة"
+
+msgctxt "cli.5d68c981e053"
+msgid "The files are whole. Stop all recorders for a moment now and then: that begins a new list."
+msgstr "الملفات سليمة. أوقف كل التسجيلات لحظة من حين إلى آخر، فتبدأ قائمة جديدة."
+
+msgctxt "cli.78b3722e7b30"
+msgid "the list of recording session {a} cannot be read"
+msgstr "لا يمكن قراءة قائمة جلسة التسجيل {a}"
+
+msgctxt "cli.e2012e6d21d5"
+msgid "Keep the file. The recordings beside it are not affected."
+msgstr "احتفظ بالملف. لم تتأثر التسجيلات الموجودة بجانبه."
+
+msgctxt "cli.e5d954048d9a"
+msgid "lists of recording sessions, all whole: {a}"
+msgstr "قوائم جلسات التسجيل، كلها كاملة: {a}"
+
 msgctxt "cli.63099ee2da45"
 msgid "this is a folder of builds and no installation: it has no list of files"
 msgstr "هذا مجلد بناء وليس تثبيتًا: ليست فيه قائمة ملفات"
@@ -6973,6 +7021,14 @@ msgctxt "web.295cbc74e915"
 msgid "Timecode jumped"
 msgstr "قفز الرمز الزمني"
 
+msgctxt "web.6b76c8d33e0c"
+msgid "Recording waits for its disk"
+msgstr "التسجيل ينتظر القرص"
+
+msgctxt "web.c3deffc92f39"
+msgid "Frames missing in a recording"
+msgstr "إطارات مفقودة في تسجيل"
+
 msgctxt "web.fd59aea7e944"
 msgid "Running on without timecode for"
 msgstr "يعمل دون رمز زمني منذ"
@@ -7196,6 +7252,42 @@ msgstr "لا يوجد اتصال. تجري إعادة المحاولة…"
 msgctxt "web.232cba90736c"
 msgid "Intercom"
 msgstr "الاتصال الداخلي"
+
+msgctxt "cli.7461f69b8469"
+msgid "a virtual input cannot replace an input; use input add ID NAME virtual:INPUT_ID"
+msgstr "لا يمكن أن يحل دخل افتراضي محل دخل آخر؛ استخدم input add ID NAME virtual:INPUT_ID"
+
+msgctxt "cli.8562e3bf1682"
+msgid "angles needs an event ID and INPUT,... in the order in which they play"
+msgstr "يحتاج angles إلى معرّف حدث وإلى INPUT,... بترتيب تشغيلها"
+
+msgctxt "cli.3db634fb3b04"
+msgid "angle-text needs an event ID, an input ID and a text, or none to clear it"
+msgstr "يحتاج angle-text إلى معرّف حدث ومعرّف دخل ونص، أو بلا نص لمسحه"
+
+msgctxt "cli.762c1abad6b3"
+msgid "copy needs an event ID, and may have an in and an out frame"
+msgstr "يحتاج copy إلى معرّف حدث، ويقبل إطار بداية وإطار نهاية"
+
+msgctxt "cli.b2e0fa7a27ca"
+msgid "retime needs an event ID, an in frame and an out frame"
+msgstr "يحتاج retime إلى معرّف حدث وإطار بداية وإطار نهاية"
+
+msgctxt "cli.9e2396d6bff3"
+msgid "a camera place is PAN and TILT from -32768 to 32767 and ZOOM from 0 to 65535"
+msgstr "موضع الكاميرا هو PAN وTILT من -32768 إلى 32767 وZOOM من 0 إلى 65535"
+
+msgctxt "cli.fcac80aaf412"
+msgid "input look ID [crop=X,Y,WIDTH,HEIGHT|none] [place=X,Y,WIDTH,HEIGHT|none] [mask=X,Y,WIDTH,HEIGHT|none] [camera=PAN,TILT[,ZOOM]|none] [opacity=0..255] [effects=EFFECT[,EFFECT...]|none], only for a virtual input, in project pixels. EFFECT is levels:BLACK:WHITE, brightness_contrast:BRIGHTNESS:CONTRAST, saturation:AMOUNT, sharpen:AMOUNT, flip:0|1:0|1, deinterlace:0..3 or blur:PIXELS"
+msgstr "input look ID [crop=X,Y,WIDTH,HEIGHT|none] [place=X,Y,WIDTH,HEIGHT|none] [mask=X,Y,WIDTH,HEIGHT|none] [camera=PAN,TILT[,ZOOM]|none] [opacity=0..255] [effects=EFFECT[,EFFECT...]|none], للدخل الافتراضي فقط، ببكسلات المشروع. EFFECT هو levels:BLACK:WHITE, brightness_contrast:BRIGHTNESS:CONTRAST, saturation:AMOUNT, sharpen:AMOUNT, flip:0|1:0|1, deinterlace:0..3 أو blur:PIXELS"
+
+msgctxt "cli.2e8bd60fbd6a"
+msgid "input slide-pace ID [transition=cut|fade|wipe|slide] [transition-frames=N] [slide-frames=N] [thumbnails=auto|on|off], only for a slideshow"
+msgstr "input slide-pace ID [transition=cut|fade|wipe|slide] [transition-frames=N] [slide-frames=N] [thumbnails=auto|on|off], لعرض الشرائح فقط"
+
+msgctxt "cli.cdce6e3b7c3e"
+msgid "refresh sends every lamp, display and motor its state again."
+msgstr "يعيد refresh إرسال الحالة إلى كل مصباح وشاشة ومحرك."
 
 msgctxt "web.04caf48d48d7"
 msgid "Color bars"
@@ -7661,10 +7753,6 @@ msgctxt "cli.35b3d3fe7531"
 msgid "With a project, compares its stream targets with that. The exit status is 1 if one of them differs."
 msgstr "مع مشروع، يقارن وجهات البث فيه بذلك. تكون حالة الخروج 1 إذا اختلفت إحداها."
 
-msgctxt "cli.5bcad0d8463d"
-msgid "{a}, read on {b}: {c}"
-msgstr "{a}، قُرئ في {b}: {c}"
-
 msgctxt "cli.5d26a22adbd8"
 msgid "server: {a}"
 msgstr "الخادم: {a}"
@@ -7761,21 +7849,9 @@ msgctxt "web.6a03885c2bd8"
 msgid "This title's file is read only when the server runs with --native-media."
 msgstr "لا يُقرأ ملف هذا العنوان إلا عندما يعمل الخادم مع --native-media."
 
-msgctxt "cli.795ca2653fff"
-msgid "No true peak of a stream or recording goes over it, from the next start of freemixd. A new show has -1 dBTP."
-msgstr "لا تتجاوزه أي ذروة حقيقية في بث أو تسجيل، ابتداءً من التشغيل التالي لـ freemixd. للعرض الجديد ‎-1 dBTP."
-
 msgctxt "cli.50b8dba16784"
 msgid "output-ceiling needs an output and its limit"
 msgstr "يحتاج output-ceiling إلى مخرج وحدّه"
-
-msgctxt "cli.8a9f78af2024"
-msgid "the output is stream, stream:ID, recording, recording:1 or recording:2"
-msgstr "المخرج هو stream أو stream:ID أو recording أو recording:1 أو recording:2"
-
-msgctxt "cli.f8651db9b332"
-msgid "the limit is off or -20 to 0 dBTP"
-msgstr "الحد هو off أو من ‎-20 إلى 0 dBTP"
 
 msgctxt "cli.f18d4fddb12f"
 msgid "script try ID tells what a script would do if it were started now. It runs on a copy: nothing goes on air or is saved."
@@ -8224,10 +8300,6 @@ msgstr "يرمّز FFmpeg الصورة والصوت"
 msgctxt "cli.9f61312b14bf"
 msgid "FFmpeg cannot encode a short test of picture and sound"
 msgstr "لا يستطيع FFmpeg ترميز اختبار قصير للصورة والصوت"
-
-msgctxt "cli.b4ff15a11a47"
-msgid "Install Chromium from the system's packages. A version from a snap does not work."
-msgstr "ثبّت Chromium من حزم النظام. لا تعمل نسخة snap."
 
 msgctxt "cli.f2e4d6b7983a"
 msgid "Chromium does not start: {a}"
@@ -8932,3 +9004,619 @@ msgstr "يحذف هذه المجموعة الآن. التراجع يعيدها."
 msgctxt "web.e825af222b85"
 msgid "Turns off every solo, on all pages."
 msgstr "يلغي كل عزل، في كل الصفحات."
+
+msgctxt "cli.ec2d341c0531"
+msgid "{a}, as published {b}: {c}"
+msgstr "{a}، كما نُشر في {b}: {c}"
+
+msgctxt "cli.31e373835d02"
+msgid "unverified: its own pages disagree about the time between keyframes"
+msgstr "غير مؤكد: صفحاته نفسها تختلف في المدة بين الإطارات الرئيسية"
+
+msgctxt "cli.78f32bf0303e"
+msgid "unverified: the time between keyframes is quoted by others and not on its own page"
+msgstr "غير مؤكد: المدة بين الإطارات الرئيسية ينقلها آخرون وليست في صفحته"
+
+msgctxt "web.7fe29b992c67"
+msgid "The server did not accept the connection. Check the address and that the event is open there."
+msgstr "لم يقبل الخادم الاتصال. تحقق من العنوان ومن أن الحدث مفتوح هناك."
+
+msgctxt "web.9f259e7ebced"
+msgid "Nothing listens at this address and port. Check both, and that the server is running."
+msgstr "لا أحد يستمع على هذا العنوان والمنفذ. تحقق منهما ومن أن الخادم يعمل."
+
+msgctxt "web.827483d48081"
+msgid "The server does not answer. Check the address, the port and whether a firewall blocks it."
+msgstr "الخادم لا يجيب. تحقق من العنوان والمنفذ ومن أن جدار الحماية لا يحجبه."
+
+msgctxt "web.3878306955e0"
+msgid "This computer has no way to the server. Check its network connection."
+msgstr "لا طريق من هذا الجهاز إلى الخادم. تحقق من اتصاله بالشبكة."
+
+msgctxt "web.3dafcdafeb5a"
+msgid "No server has this name. Check the spelling of the address and the name server."
+msgstr "لا خادم بهذا الاسم. تحقق من كتابة العنوان ومن خادم الأسماء."
+
+msgctxt "web.b6f28921223b"
+msgid "The server's certificate is not valid for this address. Do not send the key there; check the address."
+msgstr "شهادة الخادم غير صالحة لهذا العنوان. لا ترسل المفتاح إليه، وتحقق من العنوان."
+
+msgctxt "web.054ae6ebd9d9"
+msgid "The server refused the stream key or passphrase. Copy it again from the service's page."
+msgstr "رفض الخادم مفتاح البث أو عبارة المرور. انسخه مجددًا من صفحة الخدمة."
+
+msgctxt "web.cff2ea70aad5"
+msgid "The connection broke while sending. It is tried again by itself; check the network if it repeats."
+msgstr "انقطع الاتصال أثناء الإرسال. تُعاد المحاولة تلقائيًا، وتحقق من الشبكة إن تكرر ذلك."
+
+msgctxt "web.6e2cf95f244b"
+msgid "The server stopped taking data. Lower the bitrate if the upload is too slow for it."
+msgstr "توقف الخادم عن استقبال البيانات. اخفض معدل البت إن كان الرفع أبطأ من اللازم."
+
+msgctxt "web.61069b3be1d4"
+msgid "The server answered in a way that is not understood. Check that the address is for streaming."
+msgstr "أجاب الخادم بما لا يُفهم. تحقق من أن العنوان مخصص للبث."
+
+msgctxt "web.b07c62709f00"
+msgid "All attempts are used up. Solve the cause and press Retry."
+msgstr "نفدت المحاولات. عالج السبب ثم اضغط إعادة المحاولة."
+
+msgctxt "web.1959d4028796"
+msgid "FFmpeg is missing or cannot do this. Run freemix-cli doctor on the server."
+msgstr "برنامج FFmpeg غير موجود أو لا يستطيع ذلك. شغّل freemix-cli doctor على الخادم."
+
+msgctxt "web.8a12bbfeea78"
+msgid "The encoder ended without saying why. Press Retry, and collect a support report if it repeats."
+msgstr "انتهى المرمّز دون ذكر السبب. اضغط إعادة المحاولة، واجمع تقرير دعم إن تكرر ذلك."
+
+msgctxt "web.a77cc038e2a1"
+msgid "The disk is full. Free some space, or record to another folder."
+msgstr "القرص ممتلئ. أفرغ مساحة أو سجّل في مجلد آخر."
+
+msgctxt "web.5a0ac61a3c75"
+msgid "The server may not write into this folder. Change its permissions."
+msgstr "لا يُسمح للخادم بالكتابة في هذا المجلد. غيّر أذوناته."
+
+msgctxt "web.22e43bfbce2b"
+msgid "The folder does not exist. Check that its disk is connected."
+msgstr "المجلد غير موجود. تحقق من أن قرصه متصل."
+
+msgctxt "web.c913889b2c58"
+msgid "Writing the file failed. Check the disk and its connection."
+msgstr "فشلت كتابة الملف. تحقق من القرص ومن اتصاله."
+
+msgctxt "web.2474bef77e71"
+msgid "The encoder did not start in time. The computer may be too busy; press Retry."
+msgstr "لم يبدأ المرمّز في الوقت المناسب. قد يكون الجهاز مشغولًا جدًا، اضغط إعادة المحاولة."
+
+msgctxt "web.5289f12a54b7"
+msgid "The computer is too slow for this output. Lower the picture size or stop another output."
+msgstr "الجهاز أبطأ من أن يتحمل هذا الخرج. اخفض حجم الصورة أو أوقف خرجًا آخر."
+
+msgctxt "web.b81e23d87202"
+msgid "The source of this output failed. Check the input it shows."
+msgstr "تعطل مصدر هذا الخرج. تحقق من الدخل الذي يعرضه."
+
+msgctxt "web.e6cab2648383"
+msgid "The server made an error. Press Retry, and collect a support report if it repeats."
+msgstr "أخطأ الخادم. اضغط إعادة المحاولة، واجمع تقرير دعم إن تكرر ذلك."
+
+msgctxt "web.3a37db6b51f7"
+msgid "The cause is not known. Press Retry, and collect a support report if it repeats."
+msgstr "السبب غير معروف. اضغط إعادة المحاولة، واجمع تقرير دعم إن تكرر ذلك."
+
+msgctxt "web.63678af269c0"
+msgid "{name}, as published {day}, unverified"
+msgstr "{name}، كما نُشر في {day}، غير مؤكد"
+
+msgctxt "web.a2a7fbed97b0"
+msgid "{name}, as published {day}"
+msgstr "{name}، كما نُشر في {day}"
+
+msgctxt "web.84f02d205cd8"
+msgid "The service takes rtmps:// only."
+msgstr "لا تقبل الخدمة إلا rtmps://."
+
+msgctxt "web.67b4ac5759a9"
+msgid "The end of the address is not the published one."
+msgstr "نهاية العنوان ليست النهاية المنشورة."
+
+msgctxt "web.fb418ff62b45"
+msgid "Nothing is published for {first}p at {second} pictures a second."
+msgstr "لم يُنشر شيء عن {first}p بمعدل {second} صورة في الثانية."
+
+msgctxt "web.f0b63d0aef83"
+msgid "{first} kbit/s is below the {second} it asks for."
+msgstr "{first} كيلوبت/ث أقل من {second} التي تطلبها."
+
+msgctxt "web.163a0c44c483"
+msgid "{first} kbit/s is above the {second} it takes."
+msgstr "{first} كيلوبت/ث أكثر من {second} التي تقبلها."
+
+msgctxt "web.7c615151a726"
+msgid "{first} kbit/s is above the {second} it advises."
+msgstr "{first} كيلوبت/ث أكثر من {second} التي تنصح بها."
+
+msgctxt "web.246d820ca124"
+msgid "Key pictures come every {first} s; it wants them every {second} s."
+msgstr "تأتي الصور الرئيسية كل {first} ث، وهي تريدها كل {second} ث."
+
+msgctxt "web.f7de8f71d2a5"
+msgid "Sound of {first} kbit/s is above the {second} it takes."
+msgstr "صوت بمعدل {first} كيلوبت/ث أكثر من {second} التي تقبلها."
+
+msgctxt "web.4669597c0f15"
+msgid "The service asks for a constant bitrate."
+msgstr "تطلب الخدمة معدل بت ثابتًا."
+
+msgctxt "web.83e51306d7b3"
+msgid "It differs from what the service publishes."
+msgstr "يختلف عما تنشره الخدمة."
+
+msgctxt "web.e358f48ff7b4"
+msgid "as published"
+msgstr "كما نُشر في"
+
+msgctxt "web.97b7e2db799e"
+msgid "unverified"
+msgstr "غير مؤكد"
+
+msgctxt "web.d5e6a754c78c"
+msgid "This stream differs from what the service publishes."
+msgstr "يختلف هذا البث عما تنشره الخدمة."
+
+msgctxt "studio.7fe29b992c67"
+msgid "The server did not accept the connection. Check the address and that the event is open there."
+msgstr "لم يقبل الخادم الاتصال. تحقق من العنوان ومن أن الحدث مفتوح هناك."
+
+msgctxt "studio.9f259e7ebced"
+msgid "Nothing listens at this address and port. Check both, and that the server is running."
+msgstr "لا أحد يستمع على هذا العنوان والمنفذ. تحقق منهما ومن أن الخادم يعمل."
+
+msgctxt "studio.827483d48081"
+msgid "The server does not answer. Check the address, the port and whether a firewall blocks it."
+msgstr "الخادم لا يجيب. تحقق من العنوان والمنفذ ومن أن جدار الحماية لا يحجبه."
+
+msgctxt "studio.3878306955e0"
+msgid "This computer has no way to the server. Check its network connection."
+msgstr "لا طريق من هذا الجهاز إلى الخادم. تحقق من اتصاله بالشبكة."
+
+msgctxt "studio.3dafcdafeb5a"
+msgid "No server has this name. Check the spelling of the address and the name server."
+msgstr "لا خادم بهذا الاسم. تحقق من كتابة العنوان ومن خادم الأسماء."
+
+msgctxt "studio.b6f28921223b"
+msgid "The server's certificate is not valid for this address. Do not send the key there; check the address."
+msgstr "شهادة الخادم غير صالحة لهذا العنوان. لا ترسل المفتاح إليه، وتحقق من العنوان."
+
+msgctxt "studio.054ae6ebd9d9"
+msgid "The server refused the stream key or passphrase. Copy it again from the service's page."
+msgstr "رفض الخادم مفتاح البث أو عبارة المرور. انسخه مجددًا من صفحة الخدمة."
+
+msgctxt "studio.cff2ea70aad5"
+msgid "The connection broke while sending. It is tried again by itself; check the network if it repeats."
+msgstr "انقطع الاتصال أثناء الإرسال. تُعاد المحاولة تلقائيًا، وتحقق من الشبكة إن تكرر ذلك."
+
+msgctxt "studio.6e2cf95f244b"
+msgid "The server stopped taking data. Lower the bitrate if the upload is too slow for it."
+msgstr "توقف الخادم عن استقبال البيانات. اخفض معدل البت إن كان الرفع أبطأ من اللازم."
+
+msgctxt "studio.61069b3be1d4"
+msgid "The server answered in a way that is not understood. Check that the address is for streaming."
+msgstr "أجاب الخادم بما لا يُفهم. تحقق من أن العنوان مخصص للبث."
+
+msgctxt "studio.b07c62709f00"
+msgid "All attempts are used up. Solve the cause and press Retry."
+msgstr "نفدت المحاولات. عالج السبب ثم اضغط إعادة المحاولة."
+
+msgctxt "studio.1959d4028796"
+msgid "FFmpeg is missing or cannot do this. Run freemix-cli doctor on the server."
+msgstr "برنامج FFmpeg غير موجود أو لا يستطيع ذلك. شغّل freemix-cli doctor على الخادم."
+
+msgctxt "studio.8a12bbfeea78"
+msgid "The encoder ended without saying why. Press Retry, and collect a support report if it repeats."
+msgstr "انتهى المرمّز دون ذكر السبب. اضغط إعادة المحاولة، واجمع تقرير دعم إن تكرر ذلك."
+
+msgctxt "studio.a77cc038e2a1"
+msgid "The disk is full. Free some space, or record to another folder."
+msgstr "القرص ممتلئ. أفرغ مساحة أو سجّل في مجلد آخر."
+
+msgctxt "studio.5a0ac61a3c75"
+msgid "The server may not write into this folder. Change its permissions."
+msgstr "لا يُسمح للخادم بالكتابة في هذا المجلد. غيّر أذوناته."
+
+msgctxt "studio.22e43bfbce2b"
+msgid "The folder does not exist. Check that its disk is connected."
+msgstr "المجلد غير موجود. تحقق من أن قرصه متصل."
+
+msgctxt "studio.c913889b2c58"
+msgid "Writing the file failed. Check the disk and its connection."
+msgstr "فشلت كتابة الملف. تحقق من القرص ومن اتصاله."
+
+msgctxt "studio.2474bef77e71"
+msgid "The encoder did not start in time. The computer may be too busy; press Retry."
+msgstr "لم يبدأ المرمّز في الوقت المناسب. قد يكون الجهاز مشغولًا جدًا، اضغط إعادة المحاولة."
+
+msgctxt "studio.5289f12a54b7"
+msgid "The computer is too slow for this output. Lower the picture size or stop another output."
+msgstr "الجهاز أبطأ من أن يتحمل هذا الخرج. اخفض حجم الصورة أو أوقف خرجًا آخر."
+
+msgctxt "studio.b81e23d87202"
+msgid "The source of this output failed. Check the input it shows."
+msgstr "تعطل مصدر هذا الخرج. تحقق من الدخل الذي يعرضه."
+
+msgctxt "studio.e6cab2648383"
+msgid "The server made an error. Press Retry, and collect a support report if it repeats."
+msgstr "أخطأ الخادم. اضغط إعادة المحاولة، واجمع تقرير دعم إن تكرر ذلك."
+
+msgctxt "studio.3a37db6b51f7"
+msgid "The cause is not known. Press Retry, and collect a support report if it repeats."
+msgstr "السبب غير معروف. اضغط إعادة المحاولة، واجمع تقرير دعم إن تكرر ذلك."
+
+msgctxt "studio.63678af269c0"
+msgid "{name}, as published {day}, unverified"
+msgstr "{name}، كما نُشر في {day}، غير مؤكد"
+
+msgctxt "studio.a2a7fbed97b0"
+msgid "{name}, as published {day}"
+msgstr "{name}، كما نُشر في {day}"
+
+msgctxt "studio.84f02d205cd8"
+msgid "The service takes rtmps:// only."
+msgstr "لا تقبل الخدمة إلا rtmps://."
+
+msgctxt "studio.67b4ac5759a9"
+msgid "The end of the address is not the published one."
+msgstr "نهاية العنوان ليست النهاية المنشورة."
+
+msgctxt "studio.fb418ff62b45"
+msgid "Nothing is published for {first}p at {second} pictures a second."
+msgstr "لم يُنشر شيء عن {first}p بمعدل {second} صورة في الثانية."
+
+msgctxt "studio.f0b63d0aef83"
+msgid "{first} kbit/s is below the {second} it asks for."
+msgstr "{first} كيلوبت/ث أقل من {second} التي تطلبها."
+
+msgctxt "studio.163a0c44c483"
+msgid "{first} kbit/s is above the {second} it takes."
+msgstr "{first} كيلوبت/ث أكثر من {second} التي تقبلها."
+
+msgctxt "studio.7c615151a726"
+msgid "{first} kbit/s is above the {second} it advises."
+msgstr "{first} كيلوبت/ث أكثر من {second} التي تنصح بها."
+
+msgctxt "studio.246d820ca124"
+msgid "Key pictures come every {first} s; it wants them every {second} s."
+msgstr "تأتي الصور الرئيسية كل {first} ث، وهي تريدها كل {second} ث."
+
+msgctxt "studio.f7de8f71d2a5"
+msgid "Sound of {first} kbit/s is above the {second} it takes."
+msgstr "صوت بمعدل {first} كيلوبت/ث أكثر من {second} التي تقبلها."
+
+msgctxt "studio.4669597c0f15"
+msgid "The service asks for a constant bitrate."
+msgstr "تطلب الخدمة معدل بت ثابتًا."
+
+msgctxt "studio.83e51306d7b3"
+msgid "It differs from what the service publishes."
+msgstr "يختلف عما تنشره الخدمة."
+
+msgctxt "cli.f03e087add67"
+msgid "OPTION = name=TEXT, response=MS (1..2000), attack=MS (1..2000, 0 none), hold=MS (0..5000), threshold=DB (-96..0), duck=DB (-96..0, -96 closes), silence=hold|even. Group numbers are 1..8 and weights 0.001..16"
+msgstr "OPTION = name=TEXT, response=MS (1..2000)، attack=MS (1..2000، 0 بلا), hold=MS (0..5000), threshold=DB (-96..0), duck=DB (-96..0، و-96 تغلق), silence=hold|even. أرقام المجموعات 1..8 والأوزان 0.001..16"
+
+msgctxt "web.875c34e615c2"
+msgid "speaking"
+msgstr "يتحدث"
+
+msgctxt "web.890718a9f2c4"
+msgid "held back by a higher priority"
+msgstr "مخفَّض بسبب أولوية أعلى"
+
+msgctxt "web.304e2b9ec52a"
+msgid "silent on Master"
+msgstr "صامت على الماستر"
+
+msgctxt "web.02d6999055a1"
+msgid "not sharing"
+msgstr "لا يشارك الكسب"
+
+msgctxt "web.22533c8f93c7"
+msgid "Shared gain, group"
+msgstr "الكسب المشترك، المجموعة"
+
+msgctxt "web.c7647716384c"
+msgid "Stop sharing gain"
+msgstr "إيقاف مشاركة الكسب"
+
+msgctxt "web.811c2d092c88"
+msgid "Share gain"
+msgstr "مشاركة الكسب"
+
+msgctxt "web.f1681481862d"
+msgid "Leave microphone group"
+msgstr "مغادرة مجموعة الميكروفونات"
+
+msgctxt "web.184328f209ff"
+msgid "Microphone group"
+msgstr "مجموعة الميكروفونات"
+
+msgctxt "web.854a00361c62"
+msgid "Join microphone group"
+msgstr "الانضمام إلى مجموعة الميكروفونات"
+
+msgctxt "web.7b48a096751e"
+msgid "Nothing was changed: this input is in no microphone group now."
+msgstr "لم يتغير شيء: هذا الإدخال ليس في أي مجموعة ميكروفونات الآن."
+
+msgctxt "web.051e19720cb4"
+msgid "Lets this microphone share its group's gain, or play at its own fader."
+msgstr "يجعل هذا الميكروفون يشارك كسب مجموعته أو يعمل حسب مستواه الخاص."
+
+msgctxt "web.2db41279d9ac"
+msgid "The microphone group that this input joins."
+msgstr "مجموعة الميكروفونات التي ينضم إليها هذا الإدخال."
+
+msgctxt "web.e60cc0852e5d"
+msgid "This microphone shares its group's gain: whoever speaks is loud, the others step back."
+msgstr "يشارك هذا الميكروفون كسب مجموعته: من يتحدث يكون مسموعًا بوضوح ويتراجع الآخرون."
+
+msgctxt "web.24b19a1d59b1"
+msgid "This microphone plays at its own fader and stays in its group."
+msgstr "يعمل هذا الميكروفون حسب مستواه الخاص ويبقى في مجموعته."
+
+msgctxt "web.9fb4a0009c6d"
+msgid "Puts this input into the chosen microphone group, which is made if there is none."
+msgstr "يضع هذا الإدخال في مجموعة الميكروفونات المختارة، وتُنشأ إن لم تكن موجودة."
+
+msgctxt "web.94fcf3451583"
+msgid "Takes this input out of its microphone group."
+msgstr "يُخرج هذا الإدخال من مجموعة الميكروفونات."
+
+msgctxt "cli.57890b533046"
+msgid "Build it as well, or install a release."
+msgstr "ابنِه أيضًا، أو ثبّت إصدارًا منشورًا."
+
+msgctxt "cli.5129331a58d1"
+msgid "Set FREEMIX_LOCALE_DIR to the folder with the language files, or install a release."
+msgstr "اضبط FREEMIX_LOCALE_DIR على المجلد الذي يحوي ملفات اللغات، أو ثبّت إصدارًا منشورًا."
+
+msgctxt "cli.c6cc3f446ec7"
+msgid "Start FreeMix once, which makes the folder, or name another one with --state-dir DIR."
+msgstr "شغّل FreeMix مرة واحدة لينشئ المجلد، أو حدّد مجلدًا آخر باستخدام --state-dir DIR."
+
+msgctxt "cli.0d8093f959ae"
+msgid "If freemixd has the port, nothing needs doing. If another program has it, end that one, or start freemixd with other ports."
+msgstr "إذا كان freemixd يستخدم المنفذ فلا يلزم شيء. وإذا كان برنامج آخر يستخدمه فأنهِه، أو شغّل freemixd بمنافذ أخرى."
+
+msgctxt "cli.f955034c8702"
+msgid "Run freemix-cli by its full path."
+msgstr "شغّل freemix-cli بمساره الكامل."
+
+msgctxt "cli.867cc97bc415"
+msgid "For trials nothing needs doing. For a show, install a release."
+msgstr "للتجارب لا يلزم شيء. وللعرض ثبّت إصدارًا منشورًا."
+
+msgctxt "cli.feac3f43dbe6"
+msgid "Install an FFmpeg that has it. On Fedora that is the package ffmpeg from RPM Fusion."
+msgstr "ثبّت نسخة FFmpeg تتضمنه. في Fedora هي الحزمة ffmpeg من RPM Fusion."
+
+msgctxt "cli.0838271df71f"
+msgid "Make room there, or set TMPDIR to a folder that this user can write."
+msgstr "أفسح مساحة هناك، أو اضبط TMPDIR على مجلد يستطيع هذا المستخدم الكتابة فيه."
+
+msgctxt "cli.6f6462a5b9fc"
+msgid "Allow this user network namespaces, or open only presentations that you trust."
+msgstr "اسمح لهذا المستخدم بنطاقات أسماء الشبكة، أو لا تفتح إلا العروض التقديمية التي تثق بها."
+
+msgctxt "cli.28dbc1c87990"
+msgid "Restart it as that user: systemctl --user restart pipewire"
+msgstr "أعد تشغيله بحساب ذلك المستخدم: systemctl --user restart pipewire"
+
+msgctxt "cli.7f6d4deec0ce"
+msgid "Run freemixd in the desktop session of the user: systemctl --user start freemix"
+msgstr "شغّل freemixd في جلسة سطح المكتب للمستخدم: systemctl --user start freemix"
+
+msgctxt "cli.d5651fbde651"
+msgid "Upgrade the system, or rehearse here before a show."
+msgstr "حدّث النظام، أو تدرّب هنا قبل العرض."
+
+msgctxt "cli.f8145ec5c498"
+msgid "Stop it if this installation is to run: both use the same ports."
+msgstr "أوقفه إذا كان المطلوب تشغيل هذا التثبيت: كلاهما يستخدم المنافذ نفسها."
+
+msgctxt "cli.c685978232e5"
+msgid "freemixd runs. Read its show with: freemix-cli agent call show.get --control 127.0.0.1:8871 (or the port of its --control-listen)"
+msgstr "يعمل freemixd. اقرأ عرضه بالأمر: freemix-cli agent call show.get --control 127.0.0.1:8871 (أو منفذ --control-listen الخاص به)"
+
+msgctxt "cli.1a6a53784643"
+msgid "Start a show with freemixd serve; freemixd help lists the options."
+msgstr "ابدأ عرضًا باستخدام freemixd serve؛ يعرض freemixd help الخيارات."
+
+msgctxt "cli.4879c596c267"
+msgid "Start a show, with a folder for its state: {a} FOLDER --native-media --listen 127.0.0.1:8870 --control-listen 127.0.0.1:8871"
+msgstr "ابدأ عرضًا مع مجلد لحالته: {a} FOLDER --native-media --listen 127.0.0.1:8870 --control-listen 127.0.0.1:8871"
+
+msgctxt "cli.3967159112cf"
+msgid "Install Chromium from the system's packages. Ubuntu has only a snap, which does not work: install the .deb file of Google Chrome there, from google.com/chrome."
+msgstr "ثبّت Chromium من حزم النظام. لا يوجد في Ubuntu إلا snap، وهو لا يعمل: ثبّت هناك ملف .deb الخاص بـ Google Chrome من google.com/chrome."
+
+msgctxt "cli.877beb6db603"
+msgid "Install the .deb file of Google Chrome, from google.com/chrome. FreeMix finds it by itself, and the snap can stay."
+msgstr "ثبّت ملف .deb الخاص بـ Google Chrome من google.com/chrome. يجده FreeMix بنفسه، ويمكن أن تبقى نسخة snap."
+
+msgctxt "cli.3949d8fbfbc6"
+msgid "this Chromium is a snap, which cannot run as FreeMix starts it; web pages cannot be inputs"
+msgstr "نسخة Chromium هذه snap، ولا يمكن أن تعمل بالطريقة التي يشغّلها بها FreeMix؛ لا يمكن أن تكون صفحات الويب مداخل"
+
+msgctxt "cli.c7a3a4925a59"
+msgid "keys on lets the telephone keys of an invited caller set off the armed triggers of the caller's input, until the"
+msgstr "يسمح keys on لمفاتيح هاتف المتصل المدعوّ بتشغيل المشغّلات المسلّحة لمدخله، حتى"
+
+msgctxt "cli.6625c39af3ca"
+msgid "call ends. It is off for every new call. A caller who was not invited needs keys CALL anyone."
+msgstr "تنتهي المكالمة. وهو متوقف في كل مكالمة جديدة. ومن لم يُدعَ يحتاج إلى keys CALL anyone."
+
+msgctxt "cli.765b3209e25a"
+msgid "live-delay-estimate needs a project and FRAMES[+HOLD]"
+msgstr "يحتاج live-delay-estimate إلى مشروع وإلى FRAMES[+HOLD]"
+
+msgctxt "cli.f2b50a986e67"
+msgid "FRAMES is at least 2, and with HOLD at most {a}"
+msgstr "‏FRAMES لا يقل عن 2، ومع HOLD لا يزيد على {a}"
+
+msgctxt "cli.c1755e214868"
+msgid "The memory that one input with freemixd --live-delay ID=FRAMES[+HOLD] takes at most in this show. Changes nothing."
+msgstr "أقصى ذاكرة يشغلها مدخل واحد مع freemixd --live-delay ID=FRAMES[+HOLD] في هذا المشروع. لا يغيّر شيئًا."
+
+msgctxt "web.a316decedb59"
+msgid "How many frames late this input is shown and heard. 0 is no delay."
+msgstr "عدد الإطارات التي يتأخر بها عرض هذا المدخل وصوته. 0 يعني بلا تأخير."
+
+msgctxt "web.58676198ee5c"
+msgid "Saves this delay. It is refused if the station keeps less than that of this input."
+msgstr "يحفظ هذا التأخير. يُرفض إن كانت المحطة لا تحتفظ بهذا القدر من هذا المدخل."
+
+msgctxt "web.1c726642c52d"
+msgid "Set delay"
+msgstr "ضبط التأخير"
+
+msgctxt "web.2d07e29ceb3e"
+msgid "Delay in frames"
+msgstr "التأخير بالإطارات"
+
+msgctxt "cli.7eeae2f27e73"
+msgid "options changes only what it names. shuffle=SEED plays every item once per pass, in an order that the seed fixes."
+msgstr "‏options يغيّر ما يذكره فقط. shuffle=SEED يشغّل كل عنصر مرة واحدة في كل دورة، بترتيب تحدده البذرة."
+
+msgctxt "cli.ca61f460b935"
+msgid "transition says how one item comes in; list goes back to the list's own. select cues an item now and needs an Operator token."
+msgstr "‏transition يحدد كيف يدخل عنصر واحد؛ list يعيد انتقال القائمة. select يجهّز عنصرًا الآن ويحتاج إلى رمز Operator."
+
+msgctxt "cli.a578875c9b00"
+msgid "OUTPUT = stream|stream:ID|recording|recording:1|recording:2|iso|iso:INPUT|replay. replay is exported and live-delay clips; follow gives one output its kind's limit again."
+msgstr "OUTPUT = stream|stream:ID|recording|recording:1|recording:2|iso|iso:INPUT|replay. replay هي المقاطع المصدّرة ومقاطع التأخير المباشر؛ وfollow يعيد إلى مخرج واحد حدّ نوعه."
+
+msgctxt "cli.4bda042e0e55"
+msgid "No true peak of the output's sound goes over it before the codec, from the next start of freemixd. A running show: remote mixer ceiling. A new show has -1 dBTP, ISO recordings none."
+msgstr "لا تتجاوزه أي ذروة حقيقية في صوت المخرج قبل الترميز، ابتداءً من التشغيل التالي لـ freemixd. لعرض قيد التشغيل: remote mixer ceiling. للعرض الجديد ‎-1 dBTP، ولا حدّ لتسجيلات ISO."
+
+msgctxt "cli.392d190ec11e"
+msgid "the output is stream, stream:ID, recording, recording:1, recording:2, iso, iso:INPUT or replay"
+msgstr "المخرج هو stream أو stream:ID أو recording أو recording:1 أو recording:2 أو iso أو iso:INPUT أو replay"
+
+msgctxt "cli.6f2430dbf714"
+msgid "the limit is off, follow or -20 to 0 dBTP"
+msgstr "الحدّ هو off أو follow أو من ‎-20 إلى 0 dBTP"
+
+msgctxt "cli.431a7acf3036"
+msgid "only one output, such as stream:2, can follow its kind"
+msgstr "يمكن لمخرج واحد فقط، مثل stream:2، أن يتبع نوعه"
+
+msgctxt "web.bfd297afbf9e"
+msgid "Streams"
+msgstr "البث"
+
+msgctxt "web.60c56d66a128"
+msgid "Recordings"
+msgstr "التسجيلات"
+
+msgctxt "web.018f1dd5250c"
+msgid "ISO recordings"
+msgstr "تسجيلات ISO"
+
+msgctxt "web.18706343c3e5"
+msgid "Replay clips"
+msgstr "مقاطع الإعادة"
+
+msgctxt "web.21e013d129ff"
+msgid "ISO of input"
+msgstr "تسجيل ISO للإدخال"
+
+msgctxt "web.b4dc66dde806"
+msgid "off"
+msgstr "بلا حدّ"
+
+msgctxt "web.d6074184d71b"
+msgid "Ceiling (dBTP)"
+msgstr "السقف (dBTP)"
+
+msgctxt "web.e4e565549f44"
+msgid "Output ceilings"
+msgstr "سقوف المخارج"
+
+msgctxt "web.e6aa6e144190"
+msgid "Set ceiling"
+msgstr "تعيين السقف"
+
+msgctxt "web.bad57fc4e0da"
+msgid "Ceiling off"
+msgstr "إزالة السقف"
+
+msgctxt "web.005dcd5e1643"
+msgid "Follow all of its kind"
+msgstr "اتباع باقي نوعه"
+
+msgctxt "web.b9019aa2d09b"
+msgid "One output of its own"
+msgstr "مخرج له سقفه الخاص"
+
+msgctxt "web.bd82cf16699b"
+msgid "Number"
+msgstr "الرقم"
+
+msgctxt "web.984d2e5805f9"
+msgid "Nothing was sent. Enter the output's number and a ceiling from -20 to 0 dBTP."
+msgstr "لم يُرسل شيء. أدخل رقم المخرج وسقفًا من ‎-20 إلى 0 dBTP."
+
+msgctxt "web.9a74e4f989cf"
+msgid "Nothing was changed: someone else changed this ceiling first. This is how it is now."
+msgstr "لم يتغير شيء: غيّر شخص آخر هذا السقف قبلك. هذه حالته الآن."
+
+msgctxt "web.7339d4525e07"
+msgid "Nothing was changed. The show is locked, or it has no such output."
+msgstr "لم يتغير شيء. العرض مقفل أو ليس فيه هذا المخرج."
+
+msgctxt "web.db3f2a06d62d"
+msgid "The highest true peak that goes to the codec: -20 to 0 dBTP. -1 is usual."
+msgstr "أعلى ذروة حقيقية تصل إلى الترميز: من ‎-20 إلى 0 dBTP. المعتاد ‎-1."
+
+msgctxt "web.09bee1c4c201"
+msgid "The kind of output that gets a ceiling of its own."
+msgstr "نوع المخرج الذي يحصل على سقف خاص به."
+
+msgctxt "web.05d93070346e"
+msgid "The number of the stream target or recorder, or for ISO that of the input."
+msgstr "رقم وجهة البث أو المسجّل، ولتسجيل ISO رقم الإدخال."
+
+msgctxt "web.30de8750dc81"
+msgid "Moves this ceiling to the typed level, also on air."
+msgstr "ينقل هذا السقف إلى المستوى المكتوب، حتى على الهواء."
+
+msgctxt "web.f18804ca95d2"
+msgid "Lets every peak pass as it is."
+msgstr "يترك كل الذروات تمر كما هي."
+
+msgctxt "web.2d0cf73b8ab7"
+msgid "Removes this output's own ceiling. It then has that of its kind."
+msgstr "يزيل السقف الخاص بهذا المخرج، فيأخذ سقف نوعه."
+
+msgctxt "cli.b1284bdc7f36"
+msgid "A caller whose phone holds the call is not heard, for most phones send music then; music CALL on lets it on air."
+msgstr "لا يُسمع المتصل الذي وضع هاتفه المكالمة في الانتظار، فمعظم الهواتف ترسل موسيقى عندئذ؛ ويسمح music CALL on ببثّها."
+
+msgctxt "cli.e172dc971c13"
+msgid "`page INPUT list` names the slides in list order, a folder's files as it is played now, at most 64 at a time."
+msgstr "‏`page INPUT list` يسمّي الشرائح بترتيب القائمة، وملفات المجلد كما يُعرض الآن، بحد أقصى 64 في كل مرة."
+
+msgctxt "web.79ea9df1df40"
+msgid "No true peak goes over it before the codec. A change glides in within a quarter of a second, also on air. AAC can add up to about 1 dB in ordinary sound: a finished recording is read again, and the control room says if it went over."
+msgstr "لا تتجاوزه أي ذروة حقيقية قبل الترميز. ويدخل التغيير تدريجيًا خلال ربع ثانية، حتى على الهواء. قد يضيف AAC نحو 1 ديسيبل إلى الصوت العادي: يُقرأ التسجيل المكتمل مرة أخرى، وتنبّه غرفة التحكم إن تجاوز السقف."
+
+msgctxt "web.d7f68e13cadc"
+msgid "Peaks after the codec go over the ceiling"
+msgstr "الذروات بعد الترميز تتجاوز السقف"
+
+msgctxt "cli.ef9ded55061f"
+msgid "A lossy codec can add peaks to a stream or recording. freemixd reads a finished recording again and logs FREEMIXD_RECORDER_PEAK."
+msgstr "قد يضيف الترميز الفاقد ذروات إلى البث أو التسجيل. يقرأ freemixd التسجيل المكتمل مرة أخرى ويسجّل FREEMIXD_RECORDER_PEAK."

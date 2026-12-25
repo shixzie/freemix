@@ -82,7 +82,7 @@ pass "Cancel is a refusal"
 "$DESK" screen portal 1 "${W}x$H" 30 bare >"$FM_WORK/cut.raw" 2>"$FM_WORK/cut.err" & S=$!; PIDS="$PIDS $S"
 sleep 3; [ -s "$FM_WORK/cut.raw" ] || fail "no picture before the end of the desktop"
 stop "$SHELL_"; CODE=0; wait "$S" || CODE=$?
-[ "$CODE" = 9 ] || { cat "$FM_WORK/cut.err" >&2; fail "the end of the desktop gave exit $CODE"; }
+[ "$CODE" = 9 ] || { cat "$FM_WORK/cut.err" >&2; "$DESK" --version >&2 || true; portals_now || true; fail "the end of the desktop gave exit $CODE"; }
 end_portals; desktop
 operator quiet 5 & Q=$!
 show 5 again bare

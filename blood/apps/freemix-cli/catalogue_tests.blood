@@ -1,7 +1,7 @@
 namespace freemix_cli_main
 
 test "CLI inputs: guarded edits, private source data, exact retries, partial imports and ordered metadata survive reload" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let p = "Local.freemix"
         assert run_cli(["new", p.clone()]).exit_code == 0
         let create = ["input-add", p.clone(), "5", "Opening", "media:asset://private/intro.mp4",

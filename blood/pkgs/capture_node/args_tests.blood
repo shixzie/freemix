@@ -1,9 +1,5 @@
 namespace freemix.capture_node
 
-priv fn at_words(values: Vec<str>) -> Vec<str> {
-    values.clone()
-}
-
 priv fn at_error_of(words: Vec<str>) -> str {
     try {
         let _ = parse_args(words)?

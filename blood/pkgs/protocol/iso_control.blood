@@ -145,6 +145,8 @@ pub struct IsoDeskLane {
     pub backup: bool
     /// Only when there was too little space, and only for sessions that may record.
     pub space: Option<IsoLaneSpace>
+    /// How far its files are on the disk, once the take has begun.
+    @std.Json(omit_empty: true) pub disk: Option<RecordingTake> = .None
 }
 
 @derive(Eq, Show, std.Json)

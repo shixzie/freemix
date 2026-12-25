@@ -1,0 +1,59 @@
+namespace freemixd_main
+
+priv fn sf_write(session: str, frames: u64, done: bool) -> SessionWrite {
+    let out = SessionWrite { session: session.clone(), copies: [], done }
+    if freemix.record.SessionLog.begin("20261224T100000Z-1-1", 0, 0, 0, 30, 1) is .Some(log) { out.copies.push(("/rec-${frames}", log.manifest("/rec", done))) }
+    move out
+}
+
+test "session files: only the newest manifest of a session waits, and what waits outlives the close" {
+    provide { SessionFiles.Live } {
+        SessionFiles.offer(sf_write("a", 1, false))
+        SessionFiles.offer(sf_write("b", 2, false))
+        SessionFiles.offer(sf_write("a", 3, true))
+        assert SessionFiles.next() is .Some(first) && first.session == "a" && first.done && first.copies[0].0 == "/rec-3"
+        // The write failed, and nothing newer came.
+        assert SessionFiles.again(sf_write("a", 3, true))
+        // Here something newer waits already.
+        assert SessionFiles.again(sf_write("b", 1, false))
+        SessionFiles.close()
+        assert SessionFiles.next() is .Some(second) && second.session == "b" && second.copies[0].0 == "/rec-2"
+        assert SessionFiles.next() is .Some(third) && third.session == "a" && SessionFiles.next().is_none()
+        assert !SessionFiles.again(sf_write("a", 3, true)) && SessionFiles.next().is_none()
+    }
+}
+
+test "session files: sessions that nobody can write are bounded, the oldest goes first" {
+    provide { SessionFiles.Live } {
+        for i in 0..MAX_WAITING_SESSIONS + 2 { SessionFiles.offer(sf_write("s${i}", i, false)) }
+        assert SessionFiles.next() is .Some(first) && first.session == "s2"
+        SessionFiles.close()
+        let left: u64 = 0
+        while SessionFiles.next().is_some() { left += 1 }
+        assert left == MAX_WAITING_SESSIONS - 1
+    }
+}
+
+test "session files: the 1,025th recording is stored, counted once and told once" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let log = freemix.record.SessionLog.begin("full", 0, 0, 0, 30, 1) ?? { assert false; return }
+        let desk = SessionDesk {}
+        let spec = freemix.live_sink.SinkSpec {
+            target: .File { path: "/rec/a.mp4", container: .Mp4, wav: .None }, width: 96, height: 64, fps_num: 30, fps_den: 1, encoder: .X264, video_kbps: 2000, queue_frames: 8,
+        }
+        for i in 0..freemix.record.MAX_SESSION_TAKES { open_session_slot(mut desk, mut log, .Recorder { slot: 0, handle: i }, .Program { recorder: 1 }, spec, "Program", i) }
+        assert desk.unlisted == 0 && log.manifest("/rec", false).unlisted.is_none()
+        // A recorder without a slot asks again with every tick.
+        for frame in 2000u64..2005 { open_session_slot(mut desk, mut log, .Recorder { slot: 0, handle: 2000 }, .Program { recorder: 1 }, spec, "Program", frame) }
+        assert desk.unlisted == 1 && desk.slots.len() == freemix.record.MAX_SESSION_TAKES
+        open_session_slot(mut desk, mut log, .Recorder { slot: 1, handle: 2001 }, .Program { recorder: 2 }, spec, "Program", 2005)
+        open_session_slot(mut desk, mut log, .Recorder { slot: 0, handle: 2002 }, .Program { recorder: 1 }, spec, "Program", 2006)
+        assert desk.unlisted == 3 && desk.left_out.len() == 2
+        assert log.manifest("/rec", false).unlisted == .Some(freemix.record.SessionUnlisted { recordings: 3, since: .Some(2000) })
+        let work = SessionWrite { session: "full", copies: [("/rec", log.manifest("/rec", false))].to_vec(), done: false }
+        let told = ""
+        say_unlisted(work, mut told)
+        say_unlisted(work, mut told)
+        assert std.sys.Stdio.Capture.stderr_text()?.split("status=incomplete").len() == 2
+    }
+}

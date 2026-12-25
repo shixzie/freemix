@@ -218,7 +218,7 @@ test "guest routing: a second mix after a rebuild takes no sound twice, and a ti
 }
 
 test "guest routing: a closed or replaced input ends its guest for good and keeps the new picture" {
-    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } {
+    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueueAlone } { provide { freemix.guest.GuestLobby.Live } {
         provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
             let s = gs_stage()?
             let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
@@ -262,7 +262,7 @@ test "guest routing: a closed or replaced input ends its guest for good and keep
 }
 
 test "guest routing: a picture stays only with permission, and closing takes everything away" {
-    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } {
+    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueueAlone } { provide { freemix.guest.GuestLobby.Live } {
         provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
             let s = gs_stage()?
             let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?

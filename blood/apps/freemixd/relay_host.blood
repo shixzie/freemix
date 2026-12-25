@@ -445,6 +445,7 @@ priv fn network_tallies(show: freemix.engine.ShowState) -> (Vec<u64>, Vec<u64>) 
     let on_air = relay_reach(show, relay_mix_sources(show, main))
     let next: Vec<freemix.switcher.MixSource> = []
     if main.preview is .Some(source) { next.push(source) }
+    for ch in show.switcher.overlays { if ch.preview is .Some(id) { next.push(.Input(id)) } }
     (relay_reach(show, next), move on_air)
 }
 

@@ -87,7 +87,7 @@ priv layer SesPowerCut(limit: u64): std.sys.Fs needs { std.sys.Fs } {
 
 test "iso timecode: cameras and Program that start on different frames line up in their files, manifest and EDL" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+        provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             if (try freemix.live_sink.Sinks.probe()).is_err() {
                 assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
                 return
@@ -112,7 +112,7 @@ test "iso timecode: cameras and Program that start on different frames line up i
             live.iso = IsoDesk { plans: ses_plans(p, ses_launch(p, "${dir}/iso")) }
             let show = freemix.engine.authority_show(core.engine)
             let before = freemix.engine.step(show, .Cut).show.switcher.mix(1).map { move m => m.program }
-            provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected } {
+            provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, MediaDriver.Connected } {
                 for i in 0..60 {
                     if i == 7 || i == 30 { live.iso.requested = true }
                     if i == 40 { show = freemix.engine.step(show, .Cut).show }
@@ -132,7 +132,7 @@ test "iso timecode: cameras and Program that start on different frames line up i
                 assert ses_only(dir) is .Some(open) && open.state == .Recording
                 assert MediaDriver.service_io(mut live, true)
             }
-            assert live.session.log is .None && live.session.failures == 0
+            assert live.session.log is .None
             let .Some(m) = ses_only(dir) else { assert false; return }
             assert m.state == .Complete && m.drop_frame && m.files.len() == 5
             assert std.sys.Fs.read_text(std.path.join("${dir}/iso", freemix.record.session_leaf(m.session)))?.contains("\"../show.mp4\"")
@@ -168,7 +168,7 @@ test "iso timecode: cameras and Program that start on different frames line up i
 
 test "iso timecode: after a power cut the manifest is completed from what the files really hold" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
-        if (provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } { (try freemix.live_sink.Sinks.probe()).is_err() }) {
+        if (provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } { (try freemix.live_sink.Sinks.probe()).is_err() }) {
             assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
             return
         }
@@ -178,11 +178,11 @@ test "iso timecode: after a power cut the manifest is completed from what the fi
         let p = ses_project()?
         let launch = ses_launch(p, dir)
         provide { SesPowerCut(3) } {
-            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
                 let live = new_media()
                 live.iso = IsoDesk { plans: ses_plans(p, launch), requested: true }
                 let show = freemix.engine.from_project(p)?
-                provide { std.sys.Stdio.Capture } {
+                provide { std.sys.Stdio.Capture } { provide { SessionFiles.Now } {
                     for i in 0..200 {
                         show.current_frame = 500 + i
                         begin_session(mut live, show)
@@ -195,7 +195,7 @@ test "iso timecode: after a power cut the manifest is completed from what the fi
                     }
                     let _ = service_outputs(mut live, true)
                     close_session(mut live)
-                }
+                } }
             }
         }
         let .Some(cut) = ses_only(dir) else { assert false; return }

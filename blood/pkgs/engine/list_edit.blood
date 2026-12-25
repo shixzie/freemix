@@ -24,6 +24,8 @@ pub enum MediaListChange {
     Replace { item: u32, asset_uri: str, title: Option<str> = .None }
     Trim { item: u32, mark_in: u64, mark_out: Option<u64> = .None }
     Rename { item: u32, title: Option<str> }
+    /// How the item comes in; none goes back to the list's transition.
+    Transition { item: u32, transition: Option<freemix.model.MediaListTransition> }
     Options { options: freemix.model.MediaListOptions }
     /// Cues an item, like Next. A live operation without an undo step.
     Select { item: u32 }
@@ -90,6 +92,10 @@ pub fn list_source_problem(uri: str) -> Option<freemix.command.Rejection> {
     .None
 }
 
+priv fn list_transition_refusal() -> freemix.command.Rejection {
+    reject_invalid("transition", "out_of_range", "a transition lasts 1 to ${freemix.model.MAX_MEDIA_LIST_TRANSITION_FRAMES} frames")
+}
+
 priv fn check_list_items(items: [freemix.model.MediaListItem]) -> Result<(), freemix.command.Rejection> {
     for item in items {
         if list_source_problem(item.asset_uri) is .Some(why) { return .Err(why) }
@@ -101,6 +107,7 @@ priv fn check_list_items(items: [freemix.model.MediaListItem]) -> Result<(), fre
             return .Err(reject_invalid("mark_out", "invalid_marks", "the out mark must come after the in mark"))
         }
     }
+    for item in items { if item.transition is .Some(own) && !own.is_valid() { return .Err(list_transition_refusal()) } }
     if (try freemix.model.validate_media_list_items(items)) is .Err(why) {
         return .Err(match why {
             .EmptyName { .. } => reject_invalid("items", "empty_list", "a media list needs at least one item"),
@@ -177,7 +184,7 @@ pub fn edited_media_list(old: freemix.model.MediaList, change: MediaListChange)
         .Reorder { items } => next.items = list_reordered(old.items, items)?,
         .Replace { item, asset_uri, title } => {
             let i = require_list_item(old, item)?
-            next.items[i] = freemix.model.MediaListItem { id: item, asset_uri: asset_uri.clone(), title: title.clone() }
+            next.items[i] = freemix.model.MediaListItem { id: item, asset_uri: asset_uri.clone(), title: title.clone(), transition: old.items[i].transition }
         },
         .Trim { item, mark_in, mark_out } => {
             let i = require_list_item(old, item)?
@@ -187,6 +194,10 @@ pub fn edited_media_list(old: freemix.model.MediaList, change: MediaListChange)
         .Rename { item, title } => {
             let i = require_list_item(old, item)?
             next.items[i].title = title.clone()
+        },
+        .Transition { item, transition } => {
+            let i = require_list_item(old, item)?
+            next.items[i].transition = transition
         },
         .Options { options } => next.options = options,
         .Select { item } => {
@@ -200,9 +211,7 @@ pub fn edited_media_list(old: freemix.model.MediaList, change: MediaListChange)
         .Create { .. } | .Dissolve => return .Err(reject_invalid("change", "not_a_list_edit", "this changes the input, not its list")),
     }
     check_list_items(next.items)?
-    if !next.options.transition.is_valid() {
-        return .Err(reject_invalid("transition", "out_of_range", "a transition lasts 1 to ${freemix.model.MAX_MEDIA_LIST_TRANSITION_FRAMES} frames"))
-    }
+    if !next.options.transition.is_valid() { return .Err(list_transition_refusal()) }
     if list_item_index(next.items, next.active).is_none() { next.active = list_successor(old, next.items) }
     .Ok(move next)
 }

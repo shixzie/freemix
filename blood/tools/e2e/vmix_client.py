@@ -123,7 +123,7 @@ def document():
     check(len(root.find("transitions")) == 4 and len(root.find("overlays")) == 8, "transitions and overlays")
     # What a role may not open at the desk, it does not get here either.
     texts = [[field.get("name") for field in who.iter("text")] for who in (root, state())]
-    check(texts == [[], ["Name.Text"]], "title fields of a viewer and an operator", texts)
+    check(texts == [[], ["Name.Text", "Crawl.Text"]], "title fields of a viewer and an operator", texts)
     line = Line()
     line.say("XML")
     head = line.line()
@@ -154,8 +154,8 @@ def names():
 def transcript():
     line = Line()
     line.ask("VERSION", HELLO)
-    line.ask("TALLY", b"TALLY OK 120000000\r\n")
-    line.ask("SUBSCRIBE TALLY", b"SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 120000000\r\n")
+    line.ask("TALLY", b"TALLY OK 12000000000\r\n")
+    line.ask("SUBSCRIBE TALLY", b"SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 12000000000\r\n")
     line.ask("SUBSCRIBE ACTS", b"SUBSCRIBE OK ACTS Subscribed\r\n")
     line.ask("XMLTEXT vmix/active", b"XMLTEXT OK 1\r\n")
     line.ask("XMLTEXT vmix/inputs/input[1]/@title", b"XMLTEXT OK Camera 1\r\n")
@@ -165,7 +165,7 @@ def transcript():
     line.ask("FUNCTION NoSuchFunction", b"FUNCTION ER unknown function: NoSuchFunction\r\n")
     line.silent()
     line.say("FUNCTION PreviewInput Input=5")
-    check(set(line.line() for _ in range(4)) == {b"FUNCTION OK Completed\r\n", b"TALLY OK 100020000\r\n", b"ACTS OK InputPreview 2 0\r\n",
+    check(set(line.line() for _ in range(4)) == {b"FUNCTION OK Completed\r\n", b"TALLY OK 10002000000\r\n", b"ACTS OK InputPreview 2 0\r\n",
           b"ACTS OK InputPreview 5 1\r\n"}, "preview of input 5")
     line.silent()
     line.ask("UNSUBSCRIBE ACTS", b"UNSUBSCRIBE OK ACTS Unsubscribed\r\n")
@@ -264,12 +264,12 @@ def subscribers():
     extra = Line(greet=False)
     extra.silent()
     for watcher in watchers:
-        watcher.ask("SUBSCRIBE TALLY", b"SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 120000000\r\n")
-    first, last = follow(deck, watchers, CUTS, b"TALLY OK 120000000\r\n", b"TALLY OK 210000000\r\n")
+        watcher.ask("SUBSCRIBE TALLY", b"SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 12000000000\r\n")
+    first, last = follow(deck, watchers, CUTS, b"TALLY OK 12000000000\r\n", b"TALLY OK 21000000000\r\n")
     print(f"PASS subscribers: {CUTS} cuts, 31 watching clients each got every change once, client 33 waited")
     print(f"LATENCY cut to tally, one client: {show(first)}; until all 31 had it: {show(last)}")
     deck.sock.close()
-    extra.ask("TALLY", HELLO + b"TALLY OK 120000000\r\n")
+    extra.ask("TALLY", HELLO + b"TALLY OK 12000000000\r\n")
     print("PASS full listener: client 33 heard nothing, and was served once a place was free")
     for line in [extra, *watchers]:
         line.sock.close()
@@ -279,7 +279,7 @@ def slow():
     """A client that asks and never reads is dropped, and disturbs nobody."""
     time.sleep(0.2)
     stuck, quick, deck = Line(buffer=4096), Line(), Line()
-    quick.ask("SUBSCRIBE TALLY", b"SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 120000000\r\n")
+    quick.ask("SUBSCRIBE TALLY", b"SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 12000000000\r\n")
     stuck.sock.settimeout(0.2)
     start, gone, cuts, worst = time.monotonic(), None, 0, 0.0
     while time.monotonic() - start < 40 and gone is None:
@@ -292,7 +292,7 @@ def slow():
         began = time.perf_counter()
         deck.ask("FUNCTION Cut", b"FUNCTION OK Completed\r\n")
         cuts += 1
-        quick.expect(b"TALLY OK 210000000\r\n" if cuts % 2 else b"TALLY OK 120000000\r\n")
+        quick.expect(b"TALLY OK 21000000000\r\n" if cuts % 2 else b"TALLY OK 12000000000\r\n")
         worst = max(worst, (time.perf_counter() - began) * 1000)
         time.sleep(0.05)
     check(gone is not None, "a client that never reads is dropped")
@@ -303,14 +303,14 @@ def slow():
 
 def fade():
     line = Line()
-    line.ask("SUBSCRIBE TALLY", b"SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 120000000\r\n")
+    line.ask("SUBSCRIBE TALLY", b"SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 12000000000\r\n")
     began = time.perf_counter()
     line.ask("FUNCTION Fade Duration=500", b"FUNCTION OK Completed\r\n")
-    seen = line.until(b"TALLY OK 210000000\r\n")
+    seen = line.until(b"TALLY OK 21000000000\r\n")
     took = (time.perf_counter() - began) * 1000
-    check(seen[0] == b"TALLY OK 110000000\r\n" and 400 < took < 700, "tally through a fade", seen, took)
+    check(seen[0] == b"TALLY OK 11000000000\r\n" and 400 < took < 700, "tally through a fade", seen, took)
     line.ask("FUNCTION Cut", b"FUNCTION OK Completed\r\n")
-    line.expect(b"TALLY OK 120000000\r\n")
+    line.expect(b"TALLY OK 12000000000\r\n")
     print(f"PASS fade: both cameras on air during a 500 ms fade, one after {took:.0f} ms")
 
 

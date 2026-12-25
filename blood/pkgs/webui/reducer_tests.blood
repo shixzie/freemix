@@ -88,10 +88,6 @@ priv fn ru_first(result: UpdateResult) -> Option<Effect> {
     result.effects.get_cloned(0)
 }
 
-priv fn ru_only_effect(result: UpdateResult) -> Option<Effect> {
-    result.effects.get_cloned(0)
-}
-
 priv fn ru_apply_command(effect: Option<Effect>, command_id: u64, key: str, command: DaemonCommand) -> bool {
     effect == .Some(.Send { payload: .Command { command_id, idempotency_key: key.clone(), command: command.clone() } })
 }

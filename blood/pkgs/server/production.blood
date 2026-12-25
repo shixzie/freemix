@@ -60,6 +60,9 @@ pub service ProductionHost default ProductionHost.Unavailable {
     /// One page of a slideshow with its notes. `None` where nothing plays pages.
     fn paged_page(_caller: freemix.ingress.CallerContext, _request: freemix.protocol.PagedPageRequest)
         -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> { .None }
+    /// The slides of a slideshow as it plays now. `None` where nothing plays pages.
+    fn slides_page(_caller: freemix.ingress.CallerContext, _request: freemix.protocol.SlideshowSlidesRequest)
+        -> Option<Result<freemix.protocol.SlideshowSlidesMessage, freemix.protocol.CommandResult>> { .None }
     fn grade_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradeDeskRequest)
         -> Option<Result<freemix.protocol.GradeDeskMessage, freemix.protocol.CommandResult>>
     fn dsp_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.DspDeskRequest)
@@ -86,6 +89,9 @@ pub service ProductionHost default ProductionHost.Unavailable {
     /// What the project says and no snapshot does. Only for code of this
     /// process: it names displays, which clients without the grant never see.
     fn show_facts() -> ShowFacts { ShowFacts {} }
+    /// Writes a file soon, and never over another one. `None` if no folder was
+    /// granted. The caller's role was checked by whoever asks.
+    fn keep_file(_file: KeptFile) -> Option<Result<(), str>> { .None }
 }
 
 pub layer ProductionHost.Unavailable: ProductionHost {

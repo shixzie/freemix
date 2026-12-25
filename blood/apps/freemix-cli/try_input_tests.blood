@@ -1,0 +1,39 @@
+namespace freemix_cli_main
+
+/// A checker that fails on every file.
+layer TrialBad(fault: freemix.vetting.VetFault): freemix.vetting.FileTrial {
+    fn refuse(word: str, bytes: [u8]) -> Option<freemix.vetting.VetFault> { .Some(fault) }
+}
+
+test "foreign files: what the checker failed on is refused by every command, and nothing is written" {
+    provide { std.sys.MemFs } {
+        provide { freemix.vetting.FileTrial.Off } {
+            assert run_cli(["new", "/s/a.freemix"]).exit_code == 0
+            assert run_cli(["status", "/s/a.freemix"]).exit_code == 0
+        }
+        std.sys.Fs.write_atomic("/s/a.svg", "<svg/>")?
+        std.sys.Fs.write_atomic("/s/keys.json", "{}")?
+        let before = std.sys.Fs.read("/s/a.freemix/project.json")?
+        for fault in [freemix.vetting.VetFault.Crashed, .TooSlow, .Busy, .NoChecker] {
+            provide { TrialBad(fault) } {
+                for args in [["status", "/s/a.freemix"].to_vec(), ["cut", "/s/a.freemix"].to_vec(), ["stream-services", "/s/a.freemix"].to_vec(),
+                    ["svg-import", "/s/a.freemix", "/s/a.svg"].to_vec(), ["keymap", "/s/keys.json", "list"].to_vec()] {
+                    let out = if args[0] == "stream-services" { run_stream_services(args.view_of()) } else { run_cli(args) }
+                    assert out.exit_code == 1 && out.stdout.is_empty() && out.stderr.contains(fault.message())
+                }
+            }
+        }
+        assert std.sys.Fs.read("/s/a.freemix/project.json")? == before
+    }
+}
+
+test "foreign files: every word has a reader, and an unknown one has none" {
+    provide { std.sys.MemFs } {
+        for word in ["project", "psd", "svg", "archived", "inputs", "playlist", "keys", "shortcuts", "settings", "catalogue"] {
+            assert !trial_unit(word).is_empty()
+            for text in ["{}", "<", "\u{0}", "8BPS"] { let _ = trial_read(word, std.bytes.of_str(text).view_of()) }
+        }
+        assert trial_unit("").is_empty() && trial_unit("lut").is_empty()
+        assert trial_read("inputs", std.bytes.of_str("name,source\nTruck,admission:1\nVan,admission:2\n").view_of()) == .Some(2)
+    }
+}

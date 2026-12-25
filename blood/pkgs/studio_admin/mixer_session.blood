@@ -68,7 +68,7 @@ priv struct MixerBatch {
 
 priv fn note_mixer_kind(mut b: MixerBatch, kind: str) {
     match kind {
-        "strip_changed" | "bus_changed" | "master_changed" => { b.raw = true }
+        "strip_changed" | "bus_changed" | "master_changed" | "output_ceilings_changed" => { b.raw = true }
         "undo" | "redo" => { b.reread = true }
         _ => {}
     }

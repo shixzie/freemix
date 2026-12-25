@@ -86,6 +86,8 @@ priv fn gx_title_specs(mut out: Vec<AgentSpec>) {
         gx_title_param(), base, agent_param("channel", .Int { low: 1, high: 8 }, "Overlay channel."),
     ]))
     out.push(agent_spec("titles.takeOff", "Takes a title off air.", .Operator, GX_SWITCH, true, [gx_title_param()]))
+    out.push(agent_spec("titles.animate", "Plays the animation of a title once: the one it comes in with, wherever it is shown, or the one it leaves its overlay with. Refused if the title has none.", .Operator, GX_SWITCH, true, [
+        gx_title_param(), agent_param("out", .Flag, "True to go out, false to come in again.")]))
 }
 
 priv fn gx_title_input(args: std.json.Value) -> freemix.protocol.WireInputId fails { AgentError } {
@@ -108,6 +110,7 @@ priv fn gx_title_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fai
             base_revision: agent_counter(args, "titleRevision")?, fields: [],
         })?,
         "titles.takeOff" => gx_title_change(.OffAir { input: gx_title_input(args)? })?,
+        "titles.animate" => gx_title_change(.Animate { input: gx_title_input(args)?, out: agent_bool(args, "out")? })?,
         _ => fail agent_unsupported(),
     }
 }

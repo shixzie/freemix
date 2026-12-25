@@ -114,7 +114,35 @@ priv struct DecodeLane {
     next: u64 = 0
     /// From here on `source` gives whole sound.
     whole: u64 = 0
+    /// How many samples later than the frames before `whole` its sound came, and the end of what came last.
+    slip: i64 = 0
+    tail: Vec<f32> = []
     moved_ns: u64
+}
+
+/// The sound of a direct recording has the sender's times in whole milliseconds, so two decoders may place it
+/// this much apart.
+priv const SLIP_SAMPLES: i64 = 96
+
+/// Samples by which `fresh` lies later than `known`, both the stereo sound of the same frame.
+priv fn sound_slip(known: [f32], fresh: [f32]) -> i64 {
+    let n = (std.num.min<u64>(known.len(), fresh.len()) / 2).to_i64()
+    if n < 4 * SLIP_SAMPLES { return 0 }
+    let loud = 0.0f32
+    for i in SLIP_SAMPLES..n - SLIP_SAMPLES { loud += known[(2 * i).to_u64()].abs() }
+    let best = 0i64
+    let least = loud
+    // The nearest of places that fit alike.
+    for step in 0i64..=2 * SLIP_SAMPLES {
+        let slip = if step % 2 == 0 { step / 2 } else { -(step + 1) / 2 }
+        let cost = 0.0f32
+        for i in SLIP_SAMPLES..n - SLIP_SAMPLES { cost += (known[(2 * i).to_u64()] - fresh[(2 * (i + slip)).to_u64()]).abs() }
+        if cost < least * 0.9 {
+            least = cost
+            best = slip
+        }
+    }
+    if least * 2.0 > loud { 0 } else { best }
 }
 
 priv struct Decoding {
@@ -204,6 +232,13 @@ priv fn decode_turn(mut w: Worker, now_ns: u64) -> bool needs { RecordingReader,
         }
         if lanes[i].source is .None {
             lanes[i].whole = frame
+            lanes[i].slip = 0
+            // What another decoder read ahead of here would not join on exactly.
+            if r.loose.is_some() && !lanes[i].reverse {
+                let others: Vec<(freemix.replay.SegmentId, u64, u64)> = []
+                for k in 0..keep.len() { if k != i { others.push(keep[k]) } }
+                w.store.forget_decoded(lanes[i].segment, frame, others)
+            }
             let (file, from, before) = readable(mut w, r, frame, run_in(r, frame))
             lanes[i].next = before + from
             lanes[i].source = RecordingReader.open(file, from)
@@ -218,11 +253,25 @@ priv fn decode_turn(mut w: Worker, now_ns: u64) -> bool needs { RecordingReader,
             let .Some(missing) = lane_missing(w.store, lanes[i], files[i]) else { break }
             if missing < lanes[i].next { break }
             let frame = lanes[i].next
-            match RecordingReader.read(id, freemix.replay_io.recorded_samples(files[i], frame)) {
-                .Frame { rgba, audio } => {
+            let slip = if frame == lanes[i].whole { lanes[i].slip } else { 0i64 }
+            let samples = (freemix.replay_io.recorded_samples(files[i], frame).to_i64() + slip).to_u64()
+            match RecordingReader.read(id, samples) {
+                .Frame { rgba, audio: heard } => {
                     lanes[i].next += 1
                     lanes[i].moved_ns = now_ns
-                    if frame < lanes[i].whole { continue }
+                    if frame < lanes[i].whole {
+                        if frame + 1 == lanes[i].whole && files[i].loose.is_some() && w.store.decoded_sound(files[i].segment, frame) is .Some(known) {
+                            lanes[i].slip = sound_slip(known, heard)
+                            lanes[i].tail = heard.clone()
+                        }
+                        continue
+                    }
+                    let audio: Vec<f32> = []
+                    if slip < 0 {
+                        let tail = std.mem.take(mut lanes[i].tail)
+                        for x in tail[tail.len() - (-slip).to_u64() * 2..] { audio.push(x) }
+                    }
+                    for x in heard[if slip > 0 { slip.to_u64() * 2 } else { 0u64 }..] { audio.push(x) }
                     if rgba.len() != files[i].width * files[i].height * 4 {
                         w.store.undecodable(lanes[i].segment, frame, now_ns)
                     } else {

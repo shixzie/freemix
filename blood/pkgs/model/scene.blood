@@ -32,6 +32,40 @@ pub struct CropRect {
     pub height: u32 = 0
 }
 
+/// Where the picture of a virtual input lies in the frame, in pixels of the
+/// project. What lies outside is not seen, and what it leaves free is clear.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PicturePlace {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+pub const MAX_PICTURE_PLACE: u32 = 65_536
+
+/// Where the camera behind a virtual input stands for it (IN-028), in the
+/// camera's own units.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CameraPlace {
+    pub pan: i32 = 0
+    pub tilt: i32 = 0
+    /// Absent for a camera that does not tell its zoom.
+    @std.Json(omit_empty: true) pub zoom: Option<i32> = .None
+}
+
+/// VISCA carries sixteen bits, signed for pan and tilt.
+pub fn CameraPlace.is_valid(p: CameraPlace) -> bool {
+    if p.pan < -32_768 || p.pan > 32_767 || p.tilt < -32_768 || p.tilt > 32_767 { return false }
+    if p.zoom is .Some(z) { z >= 0 && z <= 65_535 } else { true }
+}
+
+pub fn PicturePlace.is_valid(p: PicturePlace) -> bool {
+    let most = MAX_PICTURE_PLACE.to_i32()
+    p.width >= 1 && p.height >= 1 && p.width <= MAX_PICTURE_PLACE && p.height <= MAX_PICTURE_PLACE &&
+        p.x >= -most && p.x <= most && p.y >= -most && p.y <= most
+}
+
 impl std.Default for CropRect {
     fn default() -> Self { CropRect { x: 0, y: 0, width: 0, height: 0 } }
 }

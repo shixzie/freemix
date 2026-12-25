@@ -119,7 +119,7 @@ pub fn join_daemon(bundle: str) -> JoinOutcome needs { DaemonDoor, RejoinChoice 
 /// What Studio does with `--project`: joins the daemon that serves it, or plans
 /// a new one. None if the operator gave up; nothing was changed then.
 pub fn open_launch(project: str, daemon: Option<str>, grants: freemix.studio.StudioDaemonGrants) -> Option<LaunchPlan>
-    needs { DaemonDoor, RejoinChoice, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { StudioUsageError } {
+    needs { freemix.vetting.FileTrial, DaemonDoor, RejoinChoice, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { StudioUsageError } {
     match join_daemon(launch_bundle(project)?) {
         .Quit => .None,
         .Start => .Some(plan_launch(project, daemon, grants)?),

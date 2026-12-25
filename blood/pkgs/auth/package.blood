@@ -1,8 +1,6 @@
 Package {
     name: "freemix.auth"
     deps: [
-        Dep { name: "freemix.types" }
-        Dep { name: "freemix.caps" }
         Dep { name: "ratelimit", source: .Blood }
     ]
     test_deps: [

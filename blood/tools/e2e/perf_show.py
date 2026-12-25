@@ -121,7 +121,7 @@ class Show:
         end = time.time() + 90
         while time.time() < end:
             if self.child.poll() is not None:
-                raise RuntimeError("the daemon ended: " + self.said())
+                raise RuntimeError("the daemon ended with %d: %s" % (self.child.returncode, " / ".join(self.said().split("\n")) or "it wrote nothing"))
             if self.api("/api/status"):
                 break
             time.sleep(0.1)

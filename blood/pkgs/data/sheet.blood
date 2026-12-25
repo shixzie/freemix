@@ -424,7 +424,7 @@ priv fn find_attr(node: XmlNode, name: str) -> Option<str> {
 priv fn resolve_xlsx_target(target: str) -> Option<str> {
     let raw: str = ""
     if target.len() > 0u64 && std.text.byte(target, 0u64) == '/' {
-        raw = target[1u64..target.len()].clone()
+        raw = freemix.types.text_between(target, 1u64, target.len())
     } else {
         raw = "xl/${target}"
     }
@@ -439,7 +439,7 @@ priv fn resolve_xlsx_target(target: str) -> Option<str> {
             pos += 1u64
             continue
         }
-        let segment = raw[start..pos].clone()
+        let segment = freemix.types.text_between(raw, start, pos)
         if segment == ".." {
             if stack.len() == 0u64 { return .None }
             let last = stack.len() - 1u64
@@ -488,8 +488,8 @@ priv fn parse_cell_ref(reference: str) -> Option<(u64, u64)> {
         split += 1u64
     }
     if split == 0u64 || split == n { return .None }
-    let col = match column_from_letters(reference[0..split].clone()) { .Some(v) => v, .None => return .None }
-    let row_text = reference[split..n].clone()
+    let col = match column_from_letters(freemix.types.text_between(reference, 0, split)) { .Some(v) => v, .None => return .None }
+    let row_text = freemix.types.text_between(reference, split, n)
     let row_1: u64 = try { std.num.parse_u64(row_text)? } catch { _ => return .None }
     if row_1 == 0u64 { return .None }
     .Some((col, row_1 - 1u64))
@@ -539,7 +539,7 @@ priv fn format_is_date(code: str) -> bool {
         else if b == '[' {
             let start = i + 1
             while i < lower.len() && lower.byte(i) != ']' { i += 1 }
-            let inner = lower[start..i].clone()
+            let inner = freemix.types.text_between(lower, start, i)
             if inner == "h" || inner == "hh" || inner == "m" || inner == "mm" || inner == "s" || inner == "ss" { return true }
         } else if b == 'y' || b == 'm' || b == 'd' || b == 'h' || b == 's' { return true }
         i += 1

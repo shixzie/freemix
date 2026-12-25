@@ -681,6 +681,7 @@ pub fn payload_required_action(
         .Title { operation: .Fields { .. } } => .SetTitleFields,
         .Title { operation: .Take { fields, .. } } => if fields.is_empty() { .TakeTitle } else { .TakeTitleWithFields },
         .Title { operation: .OffAir { .. } } => .TitleOffAir,
+        .Title { operation: .Animate { out, .. } } => if out { .TitleOffAir } else { .TakeTitle },
         .Mixer { operation } => mixer_action(operation),
         .MicAutomix { operation } => mic_desk_action(operation),
         .ProductionClock { operation } => clock_desk_action(operation),

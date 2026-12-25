@@ -387,6 +387,7 @@ pub fn output_reaches(state: SwitcherState, start: u8, target: u8) -> bool {
 
 /// An on-air use always outranks Preview, including when the same input is
 /// cued on Main and live on another bank. Preview alone permits closing.
+// bandage-ignore-next-line high-complexity -- the order of the places decides the answer, so it reads as one list
 pub fn input_usage_of(state: SwitcherState, input: freemix.types.InputId) -> Option<InputUsage> {
     let preview = false
     for mix in state.mixes {
@@ -419,6 +420,7 @@ pub fn input_usage_of(state: SwitcherState, input: freemix.types.InputId) -> Opt
         if channel.shows(input) {
             return .Some(.Overlay(number))
         }
+        if channel.preview == .Some(input) { preview = true }
         for queued in channel.queue {
             if queued == input {
                 return .Some(.OverlayQueue(number))
@@ -467,6 +469,7 @@ pub fn config_source_uses_input(source: OutputSource, input: freemix.types.Input
 
 /// Walks every state safety invariant and appends each violation. Used by the
 /// verify model checker and property tests without depending on `verify`.
+// bandage-ignore-next-line high-complexity -- a flat list of rules, one line each
 pub fn invariant_violations(state: SwitcherState) -> Vec<InvariantViolation> {
     let broken: Vec<InvariantViolation> = []
     // Input inventory.
@@ -675,6 +678,7 @@ pub fn invariant_violations(state: SwitcherState) -> Vec<InvariantViolation> {
             }
             .None => {},
         }
+        if channel.preview is .Some(input) && !input_known(state, input) { broken.push(.OverlayUnknownInput) }
         for queued in channel.queue {
             if !input_known(state, queued) {
                 broken.push(.OverlayUnknownInput)

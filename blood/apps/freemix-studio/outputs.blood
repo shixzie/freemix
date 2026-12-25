@@ -177,7 +177,13 @@ pub fn outputs_text(view: freemix.studio_admin.OutputView) -> str {
     if view.recorders.is_empty() { out.push("Recorders: none configured\n") }
     for row in view.recorders { out.push("Recorder ${row.slot}: ${recorder_text(row)}\n") }
     if view.streams.is_empty() { out.push("Streams: none in this show\n") }
-    for row in view.streams { out.push("Stream ${row.target} \"${row.name}\": ${stream_text(row)}\n") }
+    for row in view.streams {
+        out.push("Stream ${row.target} \"${row.name}\": ${stream_text(row)}\n")
+        if row.sample is .Some(sample) {
+            let advice = freemix.ui.stream_row_advice(sample).en.clone()
+            if !advice.is_empty() { out.push("  ${advice}\n") }
+        }
+    }
     out.push(freemix.routing.routes_text(view.routes))
     out.push(freemix.routing.displays_text(view.displays, view.signals))
     out
@@ -263,7 +269,7 @@ pub fn run_output_command(command: OutputCommand, control: Option<freemix.studio
         .Routing(.Routes) => return StudioRunResult { exit_code: 0, stdout: route_choices(view), stderr: "" },
         .Routing(.Catalogue) => {
             let text = freemix.routing.catalogue_text(view.catalogue, view.input_categories, view.frozen_inputs.map { id => input_wire(id) },
-                view.freezes.clone())
+                view.freezes.clone(), view.input_delays.map { d => freemix.protocol.WireInputVideoDelay { input: input_wire(d.0), frames: d.1 } })
             return StudioRunResult { exit_code: 0, stdout: "Revision ${view.revision}\n${text}", stderr: "" }
         }
         .Routing(.Shortcuts) => return StudioRunResult {

@@ -3,50 +3,55 @@ namespace freemix_cli_main
 // Process entrypoint: pass argv[1..] to `run_cli`, emit captured stdout and
 // stderr, and return the exit status (0 ok, 1 domain/IO error, 2 usage).
 pub fn main() -> u8 needs { std.sys.Host } {
-    // `std.os.args()` already excludes the program name.
-    let options = language_options(std.os.args().view_of()) catch {
-        e => {
-            std.sys.Stdio.eprintln("error: ${e.message}")
-            return 2u8
-        }
-    }
-    let args = options.rest.clone()
-    // Answers for agents are the same in every language.
-    if is_agent_command(args) {
-        return provide { std.tasks.PoolTasks } { agent_cli(args) }
-    }
-    let files: Vec<freemix.catalog.Catalog> = []
-    if freemix.catalog_files.locale_dir(options.dir, std.sys.Env.var("FREEMIX_LOCALE_DIR")) is .Some(dir) {
-        let (loaded, problems) = freemix.catalog_files.load_catalogs(dir)
-        for problem in problems { std.sys.Stdio.eprintln("warning: ${problem.message()}") }
-        files = loaded
-    }
-    let environment: Vec<str> = []
-    for name in LANGUAGE_VARIABLES { environment.push(std.sys.Env.var(name) ?? "") }
-    provide { freemix.catalog.Catalogs.Loaded(move files) } {
-        let tag = language_tag(options.wanted, environment.view_of()) catch {
-            e => {
-                std.sys.Stdio.eprintln("error: ${e.message}")
-                return 2u8
+    if provide { freemix.vetting.VetSys } { try_input_command(std.os.args()) } is .Some(code) { return code }
+    provide { std.os.Libc, std.sys.ProcSys } { provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch()) } {
+            // `std.os.args()` already excludes the program name.
+            let options = language_options(std.os.args().view_of()) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 2u8
+                }
             }
-        }
-        // The manual is made from the help in that language, and is then done.
-        if is_install_word(args.view_of()) { return print_outcome(run_install_word(args.view_of(), cli_localized(["help"], CliOutcome.success(help_text()), tag).stdout)) }
-        let outcome = if !args.is_empty() && args[0] == "doctor" {
-            run_doctor(args.view_of())
-        } else if !args.is_empty() && args[0] == "support-bundle" {
-            provide { std.tasks.PoolTasks } { run_support(args) }
-        } else if !args.is_empty() && args[0] == "stream-services" {
-            run_stream_services(args.view_of())
-        } else if is_keymap_listen(args.view_of()) {
-            provide { std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { provide { freemix.process.Processes.Posix } { run_keymap_listen(args) } }
-        } else if is_keymap_press(args.view_of()) {
-            provide { std.tasks.PoolTasks } { run_keymap_press(args) }
-        } else if remote_command_line(args) is .Some(remote) {
-            provide { std.tasks.PoolTasks } { run_remote_files(remote) }
-        } else { run_cli(args) }
-        print_outcome(cli_localized(args.view_of(), outcome, tag))
-    }
+            let args = options.rest.clone()
+            // Answers for agents are the same in every language.
+            if is_agent_command(args) {
+                return provide { std.tasks.PoolTasks } { agent_cli(args) }
+            }
+            let files: Vec<freemix.catalog.Catalog> = []
+            if freemix.catalog_files.locale_dir(options.dir, std.sys.Env.var("FREEMIX_LOCALE_DIR")) is .Some(dir) {
+                // The installation's own files came with this program.
+                let named = options.dir.is_some() || std.sys.Env.var("FREEMIX_LOCALE_DIR").is_some()
+                let (loaded, problems) = if named { freemix.vetting.load_foreign_catalogs(dir) } else { freemix.catalog_files.load_catalogs(dir) }
+                for problem in problems { std.sys.Stdio.eprintln("warning: ${problem.message()}") }
+                files = loaded
+            }
+            let environment: Vec<str> = []
+            for name in LANGUAGE_VARIABLES { environment.push(std.sys.Env.var(name) ?? "") }
+            provide { freemix.catalog.Catalogs.Loaded(move files) } {
+                let tag = language_tag(options.wanted, environment.view_of()) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("error: ${e.message}")
+                        return 2u8
+                    }
+                }
+                // The manual is made from the help in that language, and is then done.
+                if is_install_word(args.view_of()) { return print_outcome(run_install_word(args.view_of(), cli_localized(["help"], CliOutcome.success(help_text()), tag).stdout)) }
+                let outcome = if !args.is_empty() && args[0] == "doctor" {
+                    run_doctor(args.view_of())
+                } else if !args.is_empty() && args[0] == "support-bundle" {
+                    provide { std.tasks.PoolTasks } { run_support(args) }
+                } else if !args.is_empty() && args[0] == "stream-services" {
+                    run_stream_services(args.view_of())
+                } else if is_keymap_listen(args.view_of()) {
+                    provide { std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { provide { freemix.process.Processes.Posix } { run_keymap_listen(args) } }
+                } else if is_keymap_press(args.view_of()) {
+                    provide { std.tasks.PoolTasks } { run_keymap_press(args) }
+                } else if remote_command_line(args) is .Some(remote) {
+                    provide { std.tasks.PoolTasks } { run_remote_files(remote) }
+                } else { run_cli(args) }
+                print_outcome(cli_localized(args.view_of(), outcome, tag))
+            }
+    } }
 }
 
 priv fn print_outcome(outcome: CliOutcome) -> u8 needs { std.sys.Stdio } {

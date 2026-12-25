@@ -43,6 +43,9 @@ pub shareable service GuestPictureQueue default GuestPictureQueue.Off {
     fn finish(move done: GuestPictureDone) -> bool
     fn take() -> Option<GuestPictureDone>
     fn close()
+    // The show's side of `ReturnDesk`.
+    fn return_asks(width: u64, height: u64, now_ms: u64) -> freemix.guest_media.ReturnAsks
+    fn return_offer(move drawn: freemix.guest_media.ReturnDrawn) -> bool
 }
 
 pub layer GuestPictureQueue.Off: GuestPictureQueue {
@@ -51,6 +54,10 @@ pub layer GuestPictureQueue.Off: GuestPictureQueue {
     fn finish(move done: GuestPictureDone) -> bool { false }
     fn take() -> Option<GuestPictureDone> { .None }
     fn close() {}
+    fn return_asks(_width: u64, _height: u64, _now_ms: u64) -> freemix.guest_media.ReturnAsks {
+        freemix.guest_media.ReturnAsks { draw: [], guests: [], tallies: freemix.guest_media.ReturnTallies {} }
+    }
+    fn return_offer(move drawn: freemix.guest_media.ReturnDrawn) -> bool { false }
 }
 
 priv fn guest_picture_jobs() -> std.sync.Channel<GuestPictureWork> { std.sync.Channel.new<GuestPictureWork>(MAX_GUEST_PICTURE_JOBS) }
@@ -58,7 +65,7 @@ priv fn guest_picture_answers() -> std.sync.Channel<GuestPictureDone> { std.sync
 priv fn release_guest_jobs(move ch: std.sync.Channel<GuestPictureWork>) { std.sync.Channel.release(move ch) }
 priv fn release_guest_answers(move ch: std.sync.Channel<GuestPictureDone>) { std.sync.Channel.release(move ch) }
 
-pub layer GuestPictureQueue.Live: GuestPictureQueue {
+pub layer GuestPictureQueue.Live(desk: freemix.guest_media.ReturnDesk): GuestPictureQueue {
     let closed: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
     let jobs: std.sync.Channel<GuestPictureWork> = guest_picture_jobs()
     let answers: std.sync.Channel<GuestPictureDone> = guest_picture_answers()
@@ -74,6 +81,8 @@ pub layer GuestPictureQueue.Live: GuestPictureQueue {
     }
     fn finish(move done: GuestPictureDone) -> bool { answers.try_send(move done).is_ok() }
     fn take() -> Option<GuestPictureDone> { answers.try_recv().ok() }
+    fn return_asks(width: u64, height: u64, now_ms: u64) -> freemix.guest_media.ReturnAsks { desk.asks(width, height, now_ms) }
+    fn return_offer(move drawn: freemix.guest_media.ReturnDrawn) -> bool { desk.offer(move drawn) }
     fn close() {
         closed.with { mut c => { c = true } }
         std.sync.Channel.close(jobs)
@@ -222,6 +231,8 @@ priv struct GuestScreen {
 /// Belongs to the media state, under its lock.
 priv struct GuestPictures {
     rasters: freemix.live_video.Cache
+    /// The same for guests over WebRTC, in their size.
+    returns: freemix.live_video.Cache
     photos: Vec<GuestPhoto> = []
     places: Vec<GuestPlace> = []
     /// The inputs that may show guests now, as `confirm_guest_inputs` left them.
@@ -236,9 +247,13 @@ priv struct GuestPictures {
     revoked: Vec<u64> = []
     /// The lobby's rows as of the last `guest_pictures_out`, for OMT.
     views: Vec<freemix.guest.LobbyMedia> = []
+    /// Rounds of `guest_returns_out`.
+    rounds: u64 = 0
+    /// What the encoders of returns did, for the statistics.
+    tallies: freemix.guest_media.ReturnTallies = freemix.guest_media.ReturnTallies {}
 }
 
-priv fn new_guest_pictures() -> GuestPictures { GuestPictures { rasters: freemix.live_video.Cache.new() } }
+priv fn new_guest_pictures() -> GuestPictures { GuestPictures { rasters: freemix.live_video.Cache.new(), returns: freemix.live_video.Cache.new() } }
 
 /// The canvas in small, with its shape.
 priv fn guest_box(canvas: freemix.types.VideoDimensions, side: u64) -> freemix.types.VideoDimensions {
@@ -435,6 +450,41 @@ priv fn next_guest_screen(mut g: GuestPictures, lines: [freemix.guest.LobbyMedia
     if working >= MAX_GUEST_ENCODES { .None } else { best }
 }
 
+/// Every how many of the show's frames one is drawn, for at most `rate` a second at even distances:
+/// 50 become 25, and 59.94 become 29.97.
+priv fn guest_return_every(show: freemix.types.FrameRate, rate: u64) -> u64 {
+    let per_s = std.num.max((show.num + show.den / 2) / std.num.max(show.den, 1), 1)
+    std.num.max((per_s + rate - 1) / std.num.max(rate, 1), 1)
+}
+
+/// Draws each source that guests over WebRTC see, for `GuestReturns`, which encodes it once for all of them.
+/// Gives back who is served that way and needs no JPEG.
+priv fn guest_returns_out(mut g: GuestPictures, mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState,
+    project: freemix.model.Project, frames: [freemix.render.SourceFrame], lines: [freemix.guest.LobbyMedia], now_ms: u64)
+    -> Vec<freemix.guest.GuestId> needs { GuestPictureQueue } {
+    let canvas = project.settings.video.dims
+    let asked = GuestPictureQueue.return_asks(canvas.width, canvas.height, now_ms)
+    g.rounds += 1
+    g.tallies = asked.tallies.clone()
+    for ask in asked.draw {
+        if g.rounds % guest_return_every(show.frame_rate, ask.rate) != 0 { continue }
+        let viewers: Vec<freemix.guest_media.ReturnViewer> = []
+        for m in lines {
+            if m.return_video == ask.source { viewers.push(freemix.guest_media.ReturnViewer { guest: m.guest, generation: m.generation, term: m.return_video_term }) }
+        }
+        if viewers.is_empty() { continue }
+        let .Some(bus) = guest_bus(ask.source) else { continue }
+        let (width, height) = freemix.guest_media.return_box(ask.long, ask.short, canvas.width, canvas.height)
+        cache.swap_rasters(mut g.returns)
+        let drawn = try freemix.live_video.render(mut cache, show, project, frames, bus, width, height)
+        cache.swap_rasters(mut g.returns)
+        let .Ok(frame) = move drawn else { continue }
+        let clear = ask.source is .Input { .. }
+        let _ = GuestPictureQueue.return_offer(freemix.guest_media.ReturnDrawn { source: ask.source, at_ms: now_ms, width, height, rgba: move frame.data, clear, viewers })
+    }
+    asked.guests
+}
+
 /// After the mix. Draws at most one small picture in a tick, whatever the
 /// number of guests, and only of a source a connected guest may see.
 priv fn guest_pictures_out(mut g: GuestPictures, mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState,
@@ -442,6 +492,8 @@ priv fn guest_pictures_out(mut g: GuestPictures, mut cache: freemix.live_video.C
     needs { freemix.guest.MediaLinks, GuestPictureQueue } {
     let lines = freemix.guest.MediaLinks.lines()
     g.views = lines.clone()
+    let served = guest_returns_out(mut g, mut cache, show, project, frames, lines, now_ms)
+    lines.retain { m => !served.contains(m.guest) }
     let .Some(i) = next_guest_screen(mut g, lines, now_ms) else { return }
     g.screens[i].due_ms = now_ms + GUEST_SCREEN_MS
     let .Some(bus) = guest_bus(g.screens[i].source) else { return }

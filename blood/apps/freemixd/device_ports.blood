@@ -26,6 +26,8 @@ priv struct DeviceInputPort {
     status: FeedStatus
     /// Due by show tick, since a device can be slower than the show.
     pending: Vec<DelayedPicture> = []
+    /// Memory of the last picture that was replaced, on its way back to the reader.
+    freed: Vec<u8> = []
     delay: u64 = 0
     live: bool = false
     gone: bool = false
@@ -218,6 +220,10 @@ priv fn port_shape(move s: freemix.live_audio.SourceBlock, width: u64) -> freemi
 }
 
 /// False if the delayed pictures would not fit in memory.
+priv fn port_show(mut port: DeviceInputPort, mut frames: Vec<freemix.render.SourceFrame>, id: u64, move next: freemix.types.RawVideo) {
+    if trade_picture(mut frames, id, move next) is .Some(old) { std.mem.swap(mut port.freed, mut old.data) }
+}
+
 priv fn port_deliver(mut port: DeviceInputPort, mut frames: Vec<freemix.render.SourceFrame>, input: freemix.engine.ShowInput,
     tick: u64, move picture: Option<freemix.types.RawVideo>) -> bool {
     let delay = input.video_delay_frames.to_u64()
@@ -227,7 +233,7 @@ priv fn port_deliver(mut port: DeviceInputPort, mut frames: Vec<freemix.render.S
     }
     if picture.take() is .Some(next) {
         if delay == 0 {
-            put_picture(mut frames, input.id.value, move next)
+            port_show(mut port, mut frames, input.id.value, move next)
             return true
         }
         if input.video_delay_frames > freemix.engine.MAX_VIDEO_DELAY_FRAMES ||
@@ -238,7 +244,7 @@ priv fn port_deliver(mut port: DeviceInputPort, mut frames: Vec<freemix.render.S
         port.pending.push(DelayedPicture { due: tick.saturating_add(delay), picture: move next })
     }
     while !port.pending.is_empty() && port.pending[0].due <= tick {
-        if port.pending.try_remove(0) is .Some(ready) { put_picture(mut frames, input.id.value, move ready.picture) }
+        if port.pending.try_remove(0) is .Some(ready) { port_show(mut port, mut frames, input.id.value, move ready.picture) }
     }
     true
 }
@@ -311,6 +317,7 @@ priv fn device_ports_tick(mut desk: DevicePorts, show: freemix.engine.ShowState,
             port.status.state = "failed"
             port.status.fault = .Some("delay_capacity")
         }
+        if !port.freed.is_empty() { recycle_device_picture(mut desk.bridge, id.value, std.mem.take(mut port.freed)) }
     }
 }
 

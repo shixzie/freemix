@@ -87,6 +87,13 @@ pub struct BridgeReader {
     most: u64 = 0
     /// Bytes that a record of sound alone leaves out.
     picture: u64 = 0
+    /// Memory of an earlier picture, for the next one: every byte is written again.
+    spare: Vec<u8> = []
+}
+
+/// Takes back a picture that nobody shows any more. One of another size, or a second one, is let go.
+pub fn BridgeReader.recycle(mut r: BridgeReader, move old: Vec<u8>) {
+    if r.picture > 0 && old.len() == r.picture && r.spare.is_empty() { std.mem.swap(mut r.spare, mut old) }
 }
 
 /// Admits media records of exactly this configuration.
@@ -110,7 +117,12 @@ pub fn BridgeReader.advance(mut r: BridgeReader, n: u64) -> Option<BridgeRecord>
         } else if h.length > BRIDGE_CONTROL_BYTES { fail BridgeFault.Size }
         r.header = .Some(h)
         r.filled = 0
-        r.buffer = Vec.zeroed_u8(h.length)
+        if h.kind == .Media && !r.spare.is_empty() {
+            r.buffer.clear()
+            std.mem.swap(mut r.buffer, mut r.spare)
+            // It kept the room of the record's tail and sound.
+            while r.buffer.len() < h.length { r.buffer.push(0) }
+        } else { r.buffer = Vec.zeroed_u8(h.length) }
         if h.length > 0 { return .None }
     }
     let .Some(header) = r.header else { fail BridgeFault.Header }

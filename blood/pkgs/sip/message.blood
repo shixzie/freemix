@@ -22,7 +22,7 @@ pub struct SipMessage {
 priv fn sip_name(text: str) -> str {
     let name = std.text.ascii_lower_str(std.text.trim(text))
     match name {
-        "v" => "via", "f" => "from", "t" => "to", "i" => "call-id", "m" => "contact", "l" => "content-length", "c" => "content-type",
+        "v" => "via", "f" => "from", "t" => "to", "i" => "call-id", "m" => "contact", "l" => "content-length", "c" => "content-type", "x" => "session-expires", "k" => "supported",
         _ => name,
     }
 }
@@ -31,11 +31,11 @@ pub fn SipMessage.parse(bytes: [u8]) -> SipMessage fails { SipError } {
     if bytes.len > SIP_MAX_BYTES { fail SipError.TooLarge }
     let text = std.text.from_utf8_slice(bytes) catch { _ => fail SipError.Malformed }
     let cut = std.text.find(text, "\r\n\r\n") catch { _ => fail SipError.Malformed }
-    let head = text[..cut].clone()
+    let head = freemix.types.text_between(text, 0, cut)
     for i in 0..head.len() { if head.byte(i) < 32 && !(head.byte(i) is 9 | 10 | 13) { fail SipError.Malformed } }
     let lines = head.split("\r\n")
     if lines.len() > SIP_MAX_HEADERS { fail SipError.TooLarge }
-    let out = SipMessage { method: "", uri: "", status: 0, headers: [], body: text[cut + 4..].clone() }
+    let out = SipMessage { method: "", uri: "", status: 0, headers: [], body: freemix.types.text_from(text, cut + 4) }
     let first = lines[0].split(" ")
     if first.len() >= 2 && first[0] == "SIP/2.0" {
         out.status = std.num.parse_u64(first[1]) catch { _ => fail SipError.Malformed }
@@ -56,7 +56,7 @@ pub fn SipMessage.parse(bytes: [u8]) -> SipMessage fails { SipError } {
             continue
         }
         let colon = std.text.find(line, ":") catch { _ => fail SipError.Malformed }
-        out.headers.push((sip_name(line[..colon].clone()), std.text.trim(line[colon + 1..].clone())))
+        out.headers.push((sip_name(freemix.types.text_between(line, 0, colon)), std.text.trim(freemix.types.text_from(line, colon + 1))))
     }
     if out.header("content-length") is .Some(said) {
         let n = std.num.parse_u64(said) catch { _ => fail SipError.Malformed }
@@ -82,32 +82,32 @@ pub fn SipMessage.every(m: SipMessage, name: str) -> Vec<str> {
 /// The address inside `"Name" <sip:…>;tag=…`, or the text without its parameters.
 pub fn sip_address(text: str) -> str {
     if (try std.text.find(text, "<")) is .Ok(open) {
-        let rest = text[open + 1..].clone()
-        return rest[..std.text.find(rest, ">") catch { _ => rest.len() }].clone()
+        let rest = freemix.types.text_from(text, open + 1)
+        return freemix.types.text_between(rest, 0, std.text.find(rest, ">") catch { _ => rest.len() })
     }
-    text[..std.text.find(text, ";") catch { _ => text.len() }].clone()
+    freemix.types.text_between(text, 0, std.text.find(text, ";") catch { _ => text.len() })
 }
 
 /// The part before `@`, as in `sip:NAME@host`.
 pub fn sip_user(uri: str) -> str {
     let from = std.text.find(uri, ":") catch { _ => return "" }
     let at = std.text.find(uri, "@") catch { _ => return "" }
-    if at <= from { "" } else { uri[from + 1..at].clone() }
+    if at <= from { "" } else { freemix.types.text_between(uri, from + 1, at) }
 }
 
 /// The name a caller gives, or the user part of the address. Nothing vouches for it.
 pub fn sip_display_name(from: str) -> str {
     let end = std.text.find(from, "<") catch { _ => 0 }
-    let name = std.text.trim(from[..end].clone())
-    if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") { name = name[1..name.len() - 1].clone() }
+    let name = std.text.trim(freemix.types.text_between(from, 0, end))
+    if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") { name = freemix.types.text_between(name, 1, name.len() - 1) }
     if name.is_empty() { sip_user(sip_address(from)) } else { name }
 }
 
 pub fn sip_param(text: str, name: str) -> Option<str> {
-    let tail = if (try std.text.rfind(text, ">")) is .Ok(end) { text[end + 1..].clone() } else { text.clone() }
+    let tail = if (try std.text.rfind(text, ">")) is .Ok(end) { freemix.types.text_from(text, end + 1) } else { text.clone() }
     for part in tail.split(";") {
         let p = std.text.trim(part)
-        if p.starts_with("${name}=") { return .Some(p[name.len() + 1..].clone()) }
+        if p.starts_with("${name}=") { return .Some(freemix.types.text_from(p, name.len() + 1)) }
     }
     .None
 }
@@ -125,14 +125,14 @@ pub fn sip_answer(m: SipMessage, status: u64, reason: str, source: str, tag: str
         if name == "via" {
             let via = value.clone()
             if first && (try std.text.rfind(source, ":")) is .Ok(cut) {
-                let host = source[..cut].clone()
-                if host.starts_with("[") { host = host[1..host.len() - 1].clone() }
+                let host = freemix.types.text_between(source, 0, cut)
+                if host.starts_with("[") { host = freemix.types.text_between(host, 1, host.len() - 1) }
                 let kept = ""
                 let asked = false
                 for p in via.split(";") {
                     if std.text.trim(p) == "rport" { asked = true } else { kept = if kept.is_empty() { p.clone() } else { "${kept};${p}" } }
                 }
-                via = if asked { "${kept};rport=${source[cut + 1..]};received=${host}" } else { "${kept};received=${host}" }
+                via = if asked { "${kept};rport=${freemix.types.text_from(source, cut + 1)};received=${host}" } else { "${kept};received=${host}" }
             }
             first = false
             out = "${out}Via: ${via}\r\n"

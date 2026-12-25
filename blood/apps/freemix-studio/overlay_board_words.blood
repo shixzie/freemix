@@ -260,6 +260,7 @@ priv fn ob_command_text(command: freemix.protocol.OverlayDeskCommand) -> freemix
         .Take { .. } => ob_text("Take", "Sacar"),
         .Update { .. } => ob_text("Swap picture", "Cambiar imagen"),
         .Off { .. } => ob_text("Off", "Quitar"),
+        .Preview { input } => if input.is_some() { ob_text("Show over Preview", "Ver sobre Preview") } else { ob_text("Take off Preview", "Quitar de Preview") },
         .Next { .. } => ob_text("Next", "Siguiente"),
         .Enqueue { .. } => ob_text("Add to queue", "Añadir a la cola"),
         .Dequeue { .. } => ob_text("Remove from queue", "Quitar de la cola"),

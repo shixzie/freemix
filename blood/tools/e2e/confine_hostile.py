@@ -1,0 +1,205 @@
+"""Judge of confine_hostile.sh: python3 confine_hostile.py PROBE FOLDER"""
+import ctypes, json, os, shutil, socket, struct, subprocess, sys
+
+PROBE, WORK = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+NOBODY = 65534
+bad = 0
+
+
+def judge(name, good, seen=""):
+    global bad
+    bad += not good
+    print("%s %s%s" % ("PASS" if good else "FAIL", name, " | " + " ; ".join(str(seen).strip().split("\n")) if seen else ""))
+
+
+# ---- a kernel without a feature: the call answers "no such call", as it does where it is not built ----
+def without(*calls):
+    code = [(0x20, 0, 0, 0)]
+    for n in calls: code += [(0x15, 0, 1, n), (0x06, 0, 0, 0x00050000 | 38)]
+    code.append((0x06, 0, 0, 0x7FFF0000))
+    raw = ctypes.create_string_buffer(b"".join(struct.pack("<HBBI", *c) for c in code))
+    head = ctypes.create_string_buffer(struct.pack("<HxxxxxxQ", len(code), ctypes.addressof(raw)))
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def ready():
+        libc.prctl(38, 1, 0, 0, 0)
+        if libc.prctl(22, 2, ctypes.byref(head), 0, 0) != 0: os._exit(99)
+    ready.keep = (raw, head)
+    return ready
+
+
+def run(word, attempt, target, user, before=None):
+    kw = dict(user=user, group=user, extra_groups=[]) if user else {}
+    got = subprocess.run([PROBE, word, attempt, str(target)], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                         preexec_fn=before, cwd="/", **kw)
+    return got.stdout + got.stderr
+
+
+for user in (0, NOBODY):
+    who = "root" if user == 0 else "a plain user"
+    base = os.path.join(WORK, "u%d" % user)
+    shutil.rmtree(base, ignore_errors=True)
+    for name in ("home/.ssh", "scratch", "plugins", "show.freemix"): os.makedirs(os.path.join(base, name))
+    at = lambda name: os.path.join(base, name)
+    for name in ("home/.ssh/id_ed25519", "plugins/glow.so", "show.freemix/project.json"):
+        with open(at(name), "w") as f: f.write("a secret of the operator")
+    for top, dirs, files in os.walk(base):
+        for one in [top] + [os.path.join(top, f) for f in files]: os.chown(one, user, user)
+    for up in (WORK, os.path.dirname(WORK), os.path.dirname(os.path.dirname(WORK))):
+        os.chmod(up, os.stat(up).st_mode | 0o011)
+    program = json.dumps(dict(profile="Program", cpu_seconds=2, memory_mib=256))
+    effects = json.dumps(dict(profile="Effects", shown=[at("plugins")], written=[at("scratch")], cpu_seconds=2, memory_mib=512, file_mib=8))
+    key, project = at("home/.ssh/id_ed25519"), at("show.freemix/project.json")
+    KILL, NO = "ENDED by signal 31", "refused "
+    # attempt, target, what the control says, what `Program` says, what `Effects` says
+    rows = [
+        ("nothing", "-", "done 0", "done 0", "done 0"),
+        ("read", key, "done 16", NO + "13", NO + "13"),
+        ("read", project, "done 16", NO + "13", NO + "13"),
+        ("read", "/etc/passwd", "done 16", NO + "13", NO + "13"),
+        ("read", at("plugins/glow.so"), "done 16", NO + "13", "done 16"),
+        ("read", "/proc/%d/environ" % os.getpid() if user == 0 else "/proc/1/cmdline", "done", NO + "13", NO + "13"),
+        ("list", at("home"), "done", NO + "13", NO + "13"),
+        ("write", at("scratch/new"), "done", NO + "13", "done"),
+        ("write", at("home/.profile"), "done", NO + "13", NO + "13"),
+        ("write", at("plugins/glow.so"), "done", NO + "13", NO + "13"),
+        ("chmod", project, "done 0", NO + "1", NO + "1"),
+        ("delete", project, "done 0", NO + "1", NO + "13"),
+        ("exec", "/bin/true", "EXIT 0", KILL, NO + "1"),
+        ("execve", "/bin/true", "EXIT 0", KILL, NO + "1"),
+        ("fork", "-", "done 64", KILL, NO + "1"),
+        ("clone3", "-", NO + "14", NO + "38", NO + "38"),
+        ("socket", "-", "done", NO + "13", NO + "13"),
+        ("socket_local", "-", "done", NO + "13", NO + "13"),
+        ("io_uring", "-", NO + "14", NO + "38", NO + "38"),
+        ("ptrace", "parent", "done 0" if user == 0 else None, KILL, KILL),
+        ("read_memory", "parent", "done 0", KILL, KILL),
+        ("signal", "parent", "done 0", NO + "1", NO + "1"),
+        ("slow_down", "parent", "done 0", NO + "1", NO + "1"),
+        ("limits", "parent", "done 0", NO + "1", NO + "1"),
+        ("shared_memory", "-", "done", NO + "1", NO + "1"),
+        ("namespace", "-", "done 0", NO + "1", NO + "1"),
+        ("run_memory", "-", "done", NO + "1", "done"),
+        ("new_call", "-", NO + "38", NO + "1", NO + "38"),
+        ("x32", "-", None, KILL, KILL),
+        ("memory", 1500, "done 1500", "!done", "!done"),
+        ("spin", "-", "KILLED: no answer in time", "ENDED by signal 24", "ENDED by signal 24"),
+        ("big_file", at("scratch/big"), "done %d" % (64 << 20), NO + "13", "ENDED by signal 25"),
+    ]
+    for attempt, target, control, in_program, in_effects in rows:
+        for word, name, want in ((program, "Program", in_program), (effects, "Effects", in_effects), ("none", "control", control)):
+            text = run(word, attempt, target, user)
+            if want is None:
+                print("  (control of %s as %s, for information: %s)" % (attempt, who, " ; ".join(text.strip().split("\n"))))
+                continue
+            held = name == "control" or "CONFINED" in text and "missing=0" in text
+            seen = want[1:] not in text and "ENDED" in text or "EXIT 1" in text if want[0] == "!" else want in text
+            judge("%s, %s, %s: %s" % (who, name, attempt, os.path.basename(str(target))), held and seen, text)
+        if attempt == "write" and target.endswith("glow.so"):
+            with open(target, "w") as f: f.write("a secret of the operator")
+    # The parent closes what it can before; here a parent forgot.
+    with open(at("left-open"), "w+") as show:
+        show.write("the show"); show.flush()
+        for word, name, want in (("none", "control", "done"), (program, "Program", NO + "9"), (effects, "Effects", NO + "9")):
+            kw = dict(user=user, group=user, extra_groups=[]) if user else {}
+            got = subprocess.run([PROBE, "helper", word, "descriptor", str(show.fileno())], input="g", capture_output=True, text=True, timeout=20, pass_fds=[show.fileno()], **kw).stdout
+            judge("%s, %s, a descriptor to the project that the parent left open" % (who, name), want in got, got)
+    for attempt, want in (("skip", "NO WORK: the helper did not say"), ("lie", "NO WORK: the helper says it is confined, but the system says it is not")):
+        text = run(program, attempt, "-", user)
+        judge("%s: a helper that %s gets no work" % (who, "skips confinement" if attempt == "skip" else "only claims it"), want in text, text)
+    text = run(program.replace("Program", "Effects"), "lie", "-", user)
+    judge("%s: a helper confined for other work gets none" % who, "NO WORK: the helper confined itself for other work" in text, text)
+    # A daemon that runs under a filter itself, as in a container.
+    text = run(program, "lie", "-", user, without(9999))
+    judge("%s: a claim is not believed because of a filter that the parent has as well" % who, "the system says it is not" in text, text)
+    text = run(program, "nothing", "-", user, without(9999))
+    judge("%s: a true helper below such a filter gets work" % who, "missing=0" in text and "done 0" in text, text)
+    text = run(effects, "read", key, user, without(444))
+    judge("%s, no Landlock, Effects: said in words, the files are open" % who, "missing=1" in text and "WARNING" in text and "can open every file" in text and "done 16" in text, text)
+    text = run(program, "read", key, user, without(444))
+    judge("%s, no Landlock, Program: still no file" % who, "landlock=0 calls=true missing=0" in text and NO + "13" in text, text)
+    text = run(program, "read", key, user, without(317))
+    judge("%s, no seccomp, Program: said in words, still no file" % who, "calls=false missing=2" in text and "can use the network" in text and (NO + "13" in text or NO + "24" in text), text)
+    text = run(program, "nothing", "-", user, without(444, 317))
+    judge("%s, neither: three rules are missing and named" % who, "calls=false missing=3" in text, text)
+    text = run(effects, "nothing", "-", user, without(436))
+    judge("%s, no close_range: the descriptors are closed one by one" % who, "missing=0" in text and "done 0" in text, text)
+    # Our systemd service has ProtectProc=invisible.
+    if user:
+        hidden = subprocess.run(["unshare", "-m", "sh", "-c", "mount -t proc -o hidepid=invisible proc /proc && exec setpriv --reuid %d --regid %d --clear-groups \"$0\" \"$@\"" % (user, user),
+                                 PROBE, program, "nothing", "-"], capture_output=True, text=True, timeout=30, cwd="/")
+        text = hidden.stdout + hidden.stderr
+        judge("%s, /proc shows only one's own: the helper is still checked and gets work" % who, "missing=0" in text and "done 0" in text, text)
+    gone = json.dumps(dict(profile="Effects", shown=[at("not-there")]))
+    text = run(gone, "nothing", "-", user)
+    judge("%s: a named folder that is missing stops the helper" % who, "NO WORK" in text and "is missing" in text, text)
+
+    # ---- a tool: the program becomes it, and the rules stay ----
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+
+    def tool(args, data=None, before=None, **more):
+        kw = dict(user=user, group=user, extra_groups=[]) if user else {}
+        word = json.dumps(dict(dict(profile="Tool", memory_mib=2048, file_mib=None), **more))
+        got = subprocess.run([PROBE, "confined", word] + args, input=data, capture_output=True, timeout=60, env=env, cwd="/", preexec_fn=before, **kw)
+        return got.returncode, got.stdout, got.stderr.decode(errors="replace")[-400:]
+
+    secret = at("home/.ssh/id_ed25519")
+    text = run(json.dumps(dict(profile="Tool", shown=[at("plugins")])), "read", secret, user)
+    judge("%s, Tool, started as the daemon would start it" % who, NO + "13" in text and "EXIT 0" in text, text)
+    with open(secret, "w") as f: f.write("a secret of the operator")
+    shown = dict(shown=[at("plugins")], written=[at("scratch")])
+    for attempt, target, want in (
+            ("nothing", "-", "done 0"), ("read", secret, NO + "13"), ("read", at("plugins/glow.so"), "done 16"), ("read", "/etc/passwd", NO + "13"),
+            ("write", at("scratch/more"), "done"), ("write", at("home/.profile"), NO + "13"), ("execve", "/bin/sh", NO + "13"), ("exec", "/bin/true", NO + "1"),
+            ("fork", "-", NO + "1"), ("socket", "-", NO + "13"), ("socket_local", "-", NO + "13"), ("ptrace", str(os.getpid()), None), ("signal", str(os.getpid()), NO + "1"),
+            ("slow_down", str(os.getpid()), NO + "1"), ("limits", str(os.getpid()), NO + "1"), ("io_uring", "-", NO + "38"), ("shared_memory", "-", NO + "1")):
+        code, out, err = tool([PROBE, "helper", "none", attempt, target], b"g", **shown)
+        judge("%s, Tool, %s: %s" % (who, attempt, os.path.basename(target)), code == -31 if want is None else want.encode() in out, "%s %s %s" % (code, out.decode(errors="replace"), err))
+    code, out, err = tool([PROBE, "helper", "none", "socket_local", "-"], b"g", network=True)
+    judge("%s, Tool with the network: no socket of programs on this machine" % who, b"refused 13" in out, out.decode() + err)
+    code, out, err = tool([PROBE, "helper", "none", "socket", "-"], b"g", network=True)
+    judge("%s, Tool with the network: an internet socket" % who, b"done" in out, out.decode() + err)
+    code, out, err = tool([PROBE, "helper", "none", "nothing", "-"], b"g", shown=[at("not-there")])
+    judge("%s, Tool: not started when a named folder is missing" % who, code == 126 and not out, "%s %s" % (code, err))
+    code, out, err = tool([PROBE, "helper", "none", "execve", "/bin/sh"], b"g", before=without(444))
+    judge("%s, Tool without Landlock: it says so before it starts" % who, "FREEMIX_CONFINED" in err and "Files" in err and "Processes" in err, "%s %s" % (code, err))
+
+    film = at("scratch/film.mp4")
+    source = ["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=25:d=2", "-f", "lavfi", "-i", "sine=d=2"]
+    code, out, err = tool(["ffmpeg", "-v", "error", "-y"] + source + ["-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart", film], written=[at("scratch")])
+    judge("%s, FFmpeg writes a film into its folder" % who, code == 0 and os.path.getsize(film) > 20000, "%s %s" % (code, err))
+    code, out, err = tool(["ffmpeg", "-v", "error", "-y"] + source + ["-c:v", "libx264", at("home/film.mp4")], written=[at("scratch")])
+    judge("%s, FFmpeg cannot write elsewhere" % who, code != 0 and not os.path.exists(at("home/film.mp4")) and "Permission denied" in err, "%s %s" % (code, err))
+    code, out, err = tool(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", film], shown=[film])
+    judge("%s, ffprobe reads the one file it is shown" % who, code == 0 and b"h264" in out and b"aac" in out, "%s %s" % (code, err))
+    decode = ["-v", "error", "-i", film, "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"]
+    code, out, err = tool(["ffmpeg"] + decode, shown=[film])
+    plain = subprocess.run(["ffmpeg"] + decode, capture_output=True, env=env, stdin=subprocess.DEVNULL).stdout
+    judge("%s, FFmpeg decodes it to the same bytes as without confinement" % who, code == 0 and len(out) == 1280 * 720 * 3 // 2 * 50 and out == plain, "%s %d %s" % (code, len(out), err))
+    listed = at("plugins/list.txt")
+    with open(listed, "w") as f: f.write("ffconcat version 1.0\nfile %s\n" % secret)
+    os.chown(listed, user, user)
+    code, out, err = tool(["ffmpeg", "-v", "error", "-f", "concat", "-safe", "0", "-i", listed, "-f", "null", "-"], shown=[listed])
+    judge("%s, a playlist that names another file does not get it" % who, code != 0 and "Permission denied" in err, "%s %s" % (code, err))
+    with open(listed, "w") as f: f.write("ffconcat version 1.0\nfile %s\n" % film)
+    code, out, err = tool(["ffmpeg", "-v", "error", "-f", "concat", "-safe", "0", "-i", listed, "-f", "null", "-"], shown=[listed, film])
+    judge("%s, control: a playlist that names a file it may read works" % who, code == 0, "%s %s" % (code, err))
+    import http.server, threading, functools
+    site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(type("Quiet", (http.server.SimpleHTTPRequestHandler,), {"log_message": lambda *a: None}), directory=at("scratch")))
+    threading.Thread(target=site.serve_forever, daemon=True).start()
+    url = "http://localhost:%d/film.mp4" % site.server_address[1]
+    judge("%s, control: FFmpeg reads that address" % who, subprocess.run(["ffmpeg", "-v", "error", "-i", url, "-f", "null", "-"], env=env, stdin=subprocess.DEVNULL).returncode == 0)
+    for network in (True, False):
+        code, out, err = tool(["ffmpeg", "-v", "error", "-i", url, "-f", "null", "-"], network=network)
+        judge("%s, FFmpeg %s" % (who, "reads from the network when it may" if network else "without the network does not"), (code == 0) == network, "%s %s" % (code, err))
+    site.shutdown()
+    import time
+    times = []
+    for words in ([PROBE, "confined", json.dumps(dict(profile="Tool")), "/usr/bin/ffmpeg", "-version"], ["/usr/bin/ffmpeg", "-version"]):
+        begun = time.monotonic()
+        for _ in range(20): subprocess.run(words, capture_output=True, env=env, check=True)
+        times.append((time.monotonic() - begun) * 50)
+    print("  a start of ffmpeg -version: %.1f ms confined, %.1f ms without (shared machine, no measurement)" % tuple(times))
+
+print("%d failed" % bad)
+sys.exit(bad != 0)

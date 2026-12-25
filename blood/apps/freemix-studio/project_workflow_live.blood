@@ -6,8 +6,9 @@ namespace freemix_studio_main
 /// `recent` is the list the operator named, if any. Closing `stop` cancels a
 /// copy at its next MiB. The caller releases the channel after the last task.
 pub layer ProjectDisk(recent: Option<str>, max_bytes: u64, stop: std.sync.Channel<bool>): freemix.studio.ProjectDesk
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Clock } {
     fn run(task: freemix.studio.LauncherTask) -> freemix.studio.LauncherDone fails { freemix.studio.LauncherFault } {
+        project_trusted(task)?
         match task {
             .New { destination, name } => project_create(destination, .Some(name.clone()), .Starter, max_bytes, stop)?,
             .NewFromTemplate { template, destination, name } => project_create(destination, name, .Template { source: template.clone() }, max_bytes, stop)?,
@@ -26,6 +27,18 @@ pub layer ProjectDisk(recent: Option<str>, max_bytes: u64, stop: std.sync.Channe
             .PruneRecent => project_change_recent(recent, .Prune)?,
         }
     }
+}
+
+/// A project that this task reads is read by a child first.
+priv fn project_trusted(task: freemix.studio.LauncherTask) needs { std.sys.Fs, freemix.vetting.FileTrial } fails { freemix.studio.LauncherFault } {
+    let foreign: Option<str> = match task {
+        .NewFromTemplate { template, .. } => .Some(template.clone()),
+        .SaveAs { project, .. } | .SaveTemplate { project, .. } | .Open { project } | .RelinkFile { project, .. } | .RelinkAsset { project, .. } => .Some(project.clone()),
+        _ => .None,
+    }
+    let .Some(root) = foreign else { return }
+    let .Some(fault) = freemix.vetting.refuse_project(root) else { return }
+    fail freemix.studio.LauncherFault { kind: if fault.passes_later() { .Failed } else { .Refused }, message: fault.message(), clean: true }
 }
 
 priv fn project_now_ms() -> u64 needs { std.sys.Clock } {
@@ -117,7 +130,7 @@ priv fn project_relink(project: str, from: str, source: freemix.persistence.Reli
 }
 
 /// Runs a parsed `project` command against the disk.
-pub fn run_project_disk(command: ProjectCommand) -> ProjectOutcome needs { std.sys.Fs, std.sys.Clock } {
+pub fn run_project_disk(command: ProjectCommand) -> ProjectOutcome needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Clock } {
     let stop = std.sync.Channel.new<bool>(1)
     let outcome = provide { ProjectDisk(command.recent.clone(), command.max_mib * 1024 * 1024, stop) } { run_project_command(command) }
     std.sync.Channel.release(move stop)

@@ -46,6 +46,7 @@ priv fn gxt_calls() -> Vec<(str, str)> {
         ("titles.setFields", "{'title':'3','titleRevision':'0','fields':[{'field':'1','text':'Ada'}]}"),
         ("titles.take", "{'title':'3','titleRevision':'4','channel':2}"),
         ("titles.takeOff", "{'title':'3'}"),
+        ("titles.animate", "{'title':'3','out':true}"),
         ("scenes.list", "{}"),
         ("scenes.layers", "{'scene':'9'}"),
         ("scenes.setFlatten", "{'scene':'9','mode':'precompose'}"),
@@ -117,7 +118,7 @@ test "agent graphics: every method is described once and plans what it describes
             .Ask(_) => { assert !s.write && s.grant == GX_READ },
             .Change(payload) => {
                 assert s.write
-                let live = payload is .Title { operation: .Take { .. } } | .Title { operation: .OffAir { .. } } ||
+                let live = payload is .Title { operation: .Take { .. } } | .Title { operation: .OffAir { .. } | .Animate { .. } } ||
                     (payload is .VirtualSet { operation } && operation.operation.is_live())
                 assert s.grant == (if live { GX_SWITCH } else { GX_EDIT })
                 assert s.role == (if live { freemix.protocol.Role.Operator } else { freemix.protocol.Role.Graphics })

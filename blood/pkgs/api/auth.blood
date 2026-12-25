@@ -2,7 +2,7 @@ namespace freemix.api
 
 /// Maps an HTTP bearer token to an authenticated caller context. The auth
 /// package can replace these layers with its device/session store later.
-pub service TokenAuthenticator default TokenAuthenticator.DenyAll {
+pub shareable service TokenAuthenticator default TokenAuthenticator.DenyAll {
     fn authenticate(token: str) -> Option<freemix.ingress.CallerContext>
 }
 

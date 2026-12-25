@@ -1,0 +1,77 @@
+namespace freemix.network
+
+// A scripted browser. `tools/e2e/rtc_mute.sh` has a real one.
+
+priv fn tl_from(tag: u32, chunks: Vec<Vec<u8>>) -> Vec<u8> { tell_packet(tag, chunks) }
+
+priv fn tl_init(tag: u32, number: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u32_be(tag); b.push_u32_be(1_000_000); b.push_u16_be(65_535); b.push_u16_be(65_535); b.push_u32_be(number)
+    tl_from(0, [tell_chunk(1, 0, b.view_of())])
+}
+
+priv fn tl_ack(number: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_u32_be(number); b.push_u32_be(1_000_000); b.push_u32_be(0)
+    tell_chunk(3, 0, b.view_of())
+}
+
+priv fn tl_up() -> TellLine {
+    let t = TellLine.new(77)
+    let _ = t.receive(0, tl_init(9, 500).view_of())
+    let _ = t.receive(0, tl_from(77, [tell_chunk(10, 0, TELL_COOKIE)]).view_of())
+    t
+}
+
+test "data channel: the browser opens the line, and what was said before comes with the answer" {
+    let t = TellLine.new(77)
+    assert t.say(0, "cut 5") == (true, .None) && !t.open()
+    let .Some(answer) = t.receive(1, tl_init(9, 500).view_of()) else { assert false; return }
+    assert std.bytes.load_u32_be(answer.view_of(), 4) == 9 && answer[12] == 2 && std.bytes.load_u32_be(answer.view_of(), 16) == 77
+    assert std.bytes.load_u32_be(answer.view_of(), 28) == 77 && std.bytes.eq(answer.view_of()[36..44], TELL_COOKIE)
+    // Lost on the way: it asks again and gets the same.
+    assert t.receive(2, tl_init(9, 500).view_of()) == .Some(answer)
+    let .Some(opened) = t.receive(3, tl_from(77, [tell_chunk(10, 0, TELL_COOKIE)]).view_of()) else { assert false; return }
+    assert t.open() && opened[12] == 11 && opened[16] == 0 && std.bytes.eq(opened.view_of()[32..37], b"cut 5")
+    assert t.receive(4, tl_init(9, 500).view_of()) is .None
+}
+
+test "data channel: a message is said again until the browser has it, and only then forgotten" {
+    let t = tl_up()
+    let (_, first) = t.say(100, "one")
+    let (_, second) = t.say(110, "two")
+    assert first is .Some(_) && second is .Some(_) && t.tick(150) is .None
+    let .Some(both) = t.tick(160) else { assert false; return }
+    assert std.bytes.eq(both.view_of()[28..31], b"one") && std.bytes.eq(both.view_of()[48..51], b"two")
+    assert t.receive(170, tl_from(77, [tl_ack(77)]).view_of()) is .None
+    let .Some(rest) = t.tick(300) else { assert false; return }
+    assert std.bytes.eq(rest.view_of()[28..31], b"two")
+    // Numbers that were never sent say nothing.
+    let _ = t.receive(310, tl_from(77, [tl_ack(5_000)]).view_of())
+    assert t.waiting.len() == 1
+    let _ = t.receive(310, tl_from(77, [tl_ack(78)]).view_of())
+    assert t.waiting.is_empty() && t.tick(9_000) is .None
+}
+
+test "data channel: the guest's own messages and heartbeats are answered, and damaged or strange packets are not" {
+    let t = tl_up()
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u32_be(500); b.push_u32_be(0); b.push_u32_be(51); b.push_str("hi")
+    let .Some(got) = t.receive(5, tl_from(77, [tell_chunk(0, 3, b.view_of())]).view_of()) else { assert false; return }
+    assert got[12] == 3 && std.bytes.load_u32_be(got.view_of(), 16) == 500
+    let .Some(beat) = t.receive(6, tl_from(77, [tell_chunk(4, 0, [0, 1, 0, 8, 1, 2, 3, 4])]).view_of()) else { assert false; return }
+    assert beat[12] == 5 && beat[23] == 4
+    let broken = tl_from(77, [tell_chunk(4, 0, [0, 1, 0, 8, 1, 2, 3, 4])])
+    broken[20] = 9
+    assert t.receive(7, broken.view_of()) is .None && t.receive(7, tl_from(78, [tell_chunk(4, 0, [])]).view_of()) is .None
+    // Whatever arrives, it neither fails nor grows.
+    let x: u64 = 88_172_645_463_325_252
+    for n in 0..400u64 {
+        let noise: Vec<u8> = []
+        for _ in 0..n % 70 { x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17); noise.push((x & 0xff).to_u8()) }
+        let _ = t.receive(8, noise.view_of())
+        let _ = t.receive(8, tl_from(77, [noise]).view_of())
+    }
+    for _ in 0..40 { let _ = t.say(10, "x") }
+    assert t.waiting.len() <= TELL_WAITING && t.say(11, "") == (false, .None)
+}

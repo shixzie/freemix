@@ -67,10 +67,10 @@ priv fn agent_switch_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("playlist.setTimes", "Replace every start at a wall time. An empty array clears them. Also while the playlist runs. playlist.get lists them with the next one.", .Graphics, "edit", true, [
         agent_param("starts", .Array { limit: freemix.protocol.MAX_TIMED_STARTS }, "Texts such as 20:00,Europe/Madrid,mon+wed,wait. ${freemix.routing.PLAYLIST_START_USAGE}"),
     ]))
-    out.push(agent_spec("recorders.set", "Request program recording or stop it. Confirm the actual recorder state with outputs.get.", .Operator, "record", true, [
+    out.push(agent_spec("recorders.set", "Start or stop recording Program to a file. A start answers `recording`, `starting` or `refused` with the reason. After `starting`, read `start` of the same take in outputs.get.", .Operator, "record", true, [
         agent_param("slot", .Int { low: 1, high: 2 }, "Recorder slot."), agent_param("active", .Flag, "True starts recording; false stops it."),
     ]))
-    out.push(agent_spec("streams.set", "Request publishing or stop a configured destination. Confirm with outputs.get.", .Operator, "stream", true, [
+    out.push(agent_spec("streams.set", "Start or stop streaming to a configured destination. Confirm with outputs.get.", .Operator, "stream", true, [
         agent_param("target", .Id, "Stream target ID from outputs.get."), agent_param("active", .Flag, "True starts publishing; false stops it."),
     ]))
     out.push(output_group_spec())
@@ -135,7 +135,8 @@ priv fn agent_switch_plan(path: str, args: std.json.Value) -> AgentPlan fails { 
     if path.starts_with("switcher.") { return .Change(agent_switch_bus(path, args)?) }
     match path {
         "show.get" | "inputs.list" | "inputs.get" | "overlays.list" | "mixes.list" | "playlist.get" => .Snapshot,
-        "outputs.get" => .Outputs,
+        "outputs.get" | "streams.compare" => .Outputs,
+        "streams.services" => .Snapshot,
         "inputs.rename" => {
             let name = agent_text(args, "name")?
             if name.trim().is_empty() || name != remote_clean(name) { fail agent_bad("name") }

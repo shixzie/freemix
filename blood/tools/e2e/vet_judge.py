@@ -184,6 +184,79 @@ def costs():
     check(one("nonsense", b"")[0] == 2, "an unknown kind is refused")
 
 
+def report(kind, data):
+    """What the child says it did: bytes, unit, count, verdict; or None."""
+    code, ms, mib, said = one(kind, data)
+    rows = [l.split("\t") for l in said.decode("utf-8", "replace").split("\n") if l.startswith("FREEMIX_TRIED\t")]
+    if code != 0 or len(rows) != 1: return None
+    r = dict(c.split("=", 1) for c in rows[0][1:])
+    return int(r["bytes"]), r["unit"], int(r["walked"]), r["verdict"]
+
+
+def functions(n):
+    part = lambda kind, body: bytes([kind]) + leb(len(body)) + body
+    return b"\0asm\1\0\0\0" + part(1, b"\1\x60\0\0") + part(3, leb(n) + b"\0" * n) + part(7, b"\1\3run\0\0") + part(10, leb(n) + b"\2\0\x0b" * n)
+
+
+def odp(slides):
+    out = io.BytesIO()
+    names = " ".join('xmlns:%s="urn:oasis:names:tc:opendocument:xmlns:%s:1.0"' % (a, b) for a, b in (("office", "office"), ("draw", "drawing"), ("text", "text"), ("style", "style")))
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("mimetype", "application/vnd.oasis.opendocument.presentation", zipfile.ZIP_STORED)
+        z.writestr("content.xml", '<?xml version="1.0" encoding="UTF-8"?><office:document-content %s><office:body><office:presentation>%s</office:presentation></office:body></office:document-content>' %
+                   (names, "".join('<draw:page draw:name="p%d"/>' % i for i in range(slides))))
+    return out.getvalue()
+
+
+def glyphs(font):
+    """Of the first face, as its maxp table says."""
+    start = struct.unpack(">I", font[12:16])[0] if font[:4] == b"ttcf" else 0
+    for i in range(struct.unpack(">H", font[start + 4:start + 6])[0]):
+        row = font[start + 12 + 16 * i:start + 28 + 16 * i]
+        if row[:4] == b"maxp":
+            at = struct.unpack(">I", row[8:12])[0]
+            return struct.unpack(">H", font[at + 4:at + 6])[0]
+
+
+def feed(kind, body, **more):
+    note = json.dumps(dict({"kind": kind, "text": None, "index": 0, "columns": [], "column": None, "equals": "", "limit": 0}, **more)).encode()
+    return struct.pack(">I", len(note)) + note + body
+
+
+def whole():
+    """The child says how far it read, so a reader that gives up early cannot pass for one that read it all."""
+    print("== the checker read the whole file")
+    known = {("lut", 0): 33 ** 3, ("lut", 1): 65 ** 3, ("picture", 0): 1920 * 1080, ("picture", 1): 3840 * 2160, ("pdf", 0): 200, ("pptx", 0): 200}
+    rows, seen = [], {}
+    for kind, data in samples():
+        n = seen[kind] = seen.get(kind, -1) + 1
+        if (kind, n) in known: rows.append((kind, data, known[(kind, n)]))
+        elif kind == "project":
+            shown = json.load(open(WORK + "/show.freemix/project.json"))
+            rows.append((kind, data, len(shown.get("project", shown)["inputs"])))
+        elif kind == "catalogue": rows.append((kind, data, data.count(b"\nmsgctxt ")))
+        elif kind == "edit": rows.append((kind, data, 1))
+    for kind, data, name in real_samples():
+        if kind == "font": rows.append((kind, data, glyphs(data)))
+        elif name.startswith("slides200"): rows.append((kind, data, 200))
+    script = "\n".join('let x%d = 1' % i for i in range(200)).encode()
+    rows += [("odp", odp(120), 120), ("module", functions(400), 400), ("playlist", ("#EXTM3U\n" + "C:\\États.mp4\n" * 250).encode(), 250), ("script", struct.pack("<Q", len(script)) + script, 200),
+             ("script", struct.pack("<Q", len(script)) + script + functions(50), 250), ("template", open("tools/e2e/vet_scorebug.fmtitle", "rb").read(), 1),
+             ("feed", feed("html", b"<table><tr><th>a</th></tr>" + b"<tr><td>1</td></tr>" * 250 + b"</table>"), 250),
+             ("feed", feed("xml", b"<r>" + b"<i><v>1</v></i>" * 250 + b"</r>", text="/r/i"), 250)]
+    # Only what a file of that kind cannot tell: how many layers a template makes, and how long a journal is.
+    least = ("project", "edit", "template")
+    for kind, data, wanted in rows:
+        got = report(kind, data)
+        good = got is not None and got[0] == len(data) and got[3] == "taken" and (got[2] >= wanted if kind in least else got[2] == wanted)
+        check(good, "%s: %s of %d wanted, said %s" % (kind, got and got[1], wanted, got))
+        half = report(kind, data[:len(data) // 2])
+        # Of a PDF only the tree of its pages is read here, and that may lie in the first half; `pdftoppm` or `mutool` draws them.
+        less = half is not None and got is not None and (half[3] == "refused" or half[2] < got[2] or kind == "pdf")
+        check(less and half[0] == len(data) // 2, "%s: half of the file: %s" % (kind, half))
+        print("   %-10s %8d bytes: %s %s; half of it: %s %s" % (kind, len(data), got and got[2], got and got[1], half and half[3], half and half[2]))
+
+
 # ------------------------------------------------------------------ commands of a running show
 
 SAID = "this file made the checker fail; it was not loaded"
@@ -569,6 +642,7 @@ try:
     commands()
     decks()
     costs()
+    whole()
 except Exception as e:
     import traceback
     traceback.print_exc()

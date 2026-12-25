@@ -284,6 +284,62 @@ pub fn SupportDraft.add(mut d: SupportDraft, name: str, text: str) {
     d.omitted.push(omitted)
 }
 
+/// Adds what a program wrote, line by line. Nobody checked its wording, so on
+/// top of [[SupportDraft.clean]] it loses every host name and every long run
+/// that could be a key. A line that still looks like a secret is left out: it
+/// must not cost the whole bundle.
+pub fn SupportDraft.add_log(mut d: SupportDraft, name: str, lines: [str], lost: u64) {
+    let out = if lost == 0 { "" } else { "${lost} older lines are not kept\n" }
+    for line in lines {
+        let plain = d.clean(std.text.replace(std.text.replace(line, "\r", " "), "\n", " "))
+        let kept = hide_words(plain, d.keep_addresses)
+        out.push(if suspicious(kept).is_some() { "[LINE LEFT OUT]" } else { kept })
+        out.push("\n")
+    }
+    d.add(name, out)
+}
+
+/// The least letters and digits of a run that may be a key.
+priv const KEY_RUN: u64 = 20
+
+/// Runs of letters, digits, `-` and `_` that hold both a letter and a digit,
+/// and names with a dot that stand before a port or after `://`.
+priv fn hide_words(text: str, keep_addresses: bool) -> str {
+    let bytes: [u8] = text
+    let out = ""
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = at
+        let dot = false
+        let letter = false
+        let digit = false
+        let run: u64 = 0
+        let longest: u64 = 0
+        while end < bytes.len && is_name_char(bytes[end]) {
+            let b = bytes[end]
+            if b == '.' {
+                dot = true
+                run = 0
+            } else { run += 1 }
+            longest = std.num.max<u64>(longest, run)
+            if b >= '0' && b <= '9' { digit = true } else if is_alnum(b) { letter = true }
+            end += 1
+        }
+        if end == at {
+            let next = at + 1
+            while next < bytes.len && !text.is_char_boundary(next) { next += 1 }
+            out.push(text[at..next].clone())
+            at = next
+            continue
+        }
+        let ported = end + 1 < bytes.len && bytes[end] == ':' && bytes[end + 1] >= '0' && bytes[end + 1] <= '9'
+        let host = letter && ((ported && dot) || (at >= 3 && starts_at(bytes, at - 3, "://")))
+        out.push(if longest >= KEY_RUN && letter && digit { SECRET_MARKER.clone() } else if host && !keep_addresses { "<host>" } else { text[at..end].clone() })
+        at = end
+    }
+    out
+}
+
 @derive(Eq, Show, std.Json)
 pub struct SupportArchive {
     pub files: Vec<SupportFile>

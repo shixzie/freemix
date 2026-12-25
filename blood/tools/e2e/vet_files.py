@@ -1,0 +1,232 @@
+"""See vet_files.sh."""
+import json, os, shutil, struct, subprocess, sys, time
+
+CLI, PROBE, WORK, MARK = os.environ["FM_BIN"] + "/freemix-cli", os.environ["FM_BIN"] + "/freemix-rejoin-probe", os.environ["FM_WORK"], "vet-files-word"
+CRASHED, SLOW = "this file made the checker fail; it was not loaded", "this file took the checker too long; it was not loaded"
+faults = []
+
+
+def check(good, what):
+    if not good:
+        faults.append(what)
+        print("   ! " + what)
+    return good
+
+
+def run(args, marked=False, stdin=None, slow=60):
+    env = dict(os.environ, HOME=WORK)
+    env.pop("FREEMIX_LOCALE_DIR", None)
+    if marked: env["FREEMIX_VET_SELFTEST"] = MARK
+    p = subprocess.run(args, input=stdin, stdin=subprocess.DEVNULL if stdin is None else None, capture_output=True, env=env, timeout=slow)
+    return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+
+def tree(folder):
+    """Every file of a project with its bytes; the lock file has none."""
+    return {os.path.join(at, n): open(os.path.join(at, n), "rb").read() for at, _, names in os.walk(folder) for n in names}
+
+
+def write(name, data):
+    path = WORK + "/" + name
+    with open(path, "wb") as f: f.write(data)
+    return path
+
+
+def pack(folder):
+    out = b""
+    names = ["project.json"] + ["journal/" + n for n in sorted(os.listdir(folder + "/journal"))] if os.path.isdir(folder + "/journal") else ["project.json"]
+    for name in names:
+        data = open(folder + "/" + name, "rb").read()
+        out += struct.pack("<Q", len(name)) + name.encode() + struct.pack("<Q", len(data)) + data
+    return out
+
+
+def report(program, word, data):
+    code, _, said = run([program, "try-input", word], stdin=data)
+    rows = [l.split("\t") for l in said.split("\n") if l.startswith("FREEMIX_TRIED\t")]
+    if code != 0 or len(rows) != 1: return None
+    r = dict(c.split("=", 1) for c in rows[0][1:])
+    return int(r["bytes"]), r["unit"], int(r["walked"]), r["verdict"]
+
+
+def svg(n): return ('<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080">%s</svg>' % "".join('<rect x="%d" y="9" width="7" height="7" fill="#abcdef"/>' % (i * 20) for i in range(n))).encode()
+
+
+def psd(): return b"8BPS" + struct.pack(">HxxxxxxHIIHH", 1, 3, 32, 48, 8, 3) + struct.pack(">III", 0, 0, 0) + b"\0\0" + b"\x40" * (3 * 32 * 48)
+
+
+def xaml(n): return ('<Canvas xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Width="400" Height="200">%s</Canvas>' % "".join('<Rectangle Canvas.Left="%d" Width="9" Height="9" Fill="#FF102030"/>' % (i * 10) for i in range(n))).encode()
+
+
+def vmix(n):
+    one = "<Shortcut><DisplayType>Default</DisplayType><ID>8c95891c-f0b1-45c1-b5d2-d6353d72%04x</ID><ExpandedKey>%s</ExpandedKey><Key>None</Key><Function>Cut</Function></Shortcut>"
+    return ('<?xml version="1.0" encoding="utf-8"?><ShortcutsTemplate><Name>Desk</Name><Shortcuts>%s</Shortcuts></ShortcutsTemplate>' % "".join(one % (i, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[i]) for i in range(n))).encode()
+
+
+def cdl(n): return ("<ColorCorrectionCollection>%s</ColorCorrectionCollection>" % "".join('<ColorCorrection id="c%d"><SOPNode><Slope>1 1.1 0.9</Slope><Offset>0 0 0.01</Offset><Power>1 1 1</Power></SOPNode><SatNode><Saturation>0.9</Saturation></SatNode></ColorCorrection>' % i for i in range(n))).encode()
+
+
+def show(name="show"):
+    path = WORK + "/" + name + ".freemix"
+    code, out, err = run([CLI, "new", path])
+    assert code == 0, err
+    return path
+
+
+def make_samples():
+    base = show("samples")
+    keys = WORK + "/keys-sample.json"
+    for key in ("F1", "F2", "F3"):
+        code, _, err = run([CLI, "keymap", keys, "set", key, "cut"])
+        assert code == 0, err
+    for args in (["starter", "take", "apply"], ["export", WORK + "/desk.fmsettings"]):
+        code, out, err = run([CLI, "settings", base] + args)
+        assert code == 0, out + err
+    read = lambda p: open(p, "rb").read()
+    inputs = len(json.load(open(base + "/project.json")).get("project", json.load(open(base + "/project.json")))["inputs"])
+    words = read("locale/ar.po")
+    return {
+        "project": (pack(base), inputs), "svg": (svg(40), 40), "psd": (psd(), 1), "archived": (xaml(30), 30),
+        "inputs": (("name,source\n" + "".join("Truck %d,admission:%d\n" % (i, i + 1) for i in range(40))).encode(), 40),
+        "playlist": (("#EXTM3U\n" + "/m/clip.mp4\n" * 200).encode(), len("#EXTM3U\n" + "/m/clip.mp4\n" * 200)), "keys": (read(keys), 3), "shortcuts": (vmix(20), 20),
+        "settings": (read(WORK + "/desk.fmsettings"), 1), "catalogue": (words, words.count(b"\nmsgctxt ")), "cdl": (cdl(50), 50),
+        "surface": (json.dumps(SURFACE).encode(), 1),
+    }
+
+
+# A file of each kind, how much is in it, and which program reads it.
+SURFACE = {"version": 1, "devices": [{"id": "desk", "midi": "Desk"}], "faders": [{"device": "desk", "control": "bend.1", "target": "strip.1"}]}
+CLI_WORDS = ("project", "svg", "psd", "archived", "inputs", "playlist", "keys", "shortcuts", "settings", "catalogue")
+STUDIO_WORDS = ("project", "svg", "cdl", "surface", "keys", "settings", "catalogue")
+
+
+def whole(samples):
+    print("== the checker read the whole file")
+    for program, words in ((CLI, CLI_WORDS), (PROBE, STUDIO_WORDS)):
+        for word in words:
+            data, wanted = samples[word]
+            got, half = report(program, word, data), report(program, word, data[:len(data) // 2])
+            # How many records or console settings there are, the file does not say outright.
+            good = got is not None and got[0] == len(data) and got[3] == "taken" and (got[2] >= wanted if word in ("project", "settings", "surface") else got[2] == wanted)
+            check(good, "%s %s: %d wanted, said %s" % (os.path.basename(program), word, wanted, got))
+            check(half is not None and half[0] == len(data) // 2 and (half[3] == "refused" or got is None or half[2] < got[2]), "%s: half of it: %s" % (word, half))
+            print("   %-22s %-10s %7d bytes: %s %s; half of it: %s %s" % (os.path.basename(program), word, len(data), got and got[2], got and got[1], half and half[3], half and half[2]))
+
+
+def marked(word, data, end):
+    """The same file with the word in it that makes the checker's child fail. Without the variable it is an ordinary file."""
+    tag = (MARK + "-" + end).encode()
+    if word in ("svg", "cdl"): return data + b"<!-- " + tag + b" -->"
+    if word == "archived" or word == "shortcuts": return data + b"<!-- " + tag + b" -->"
+    if word == "inputs": return data + b"%s,admission:500\n" % tag
+    if word == "playlist": return data + b"/m/" + tag + b".mp4\n"
+    if word == "catalogue": return data + b"\n# " + tag + b"\n"
+    return data + b"\n" + tag
+
+
+def cli_calls(word, path, target):
+    c = [CLI]
+    return {
+        "project": [c + ["status", path], c + ["cut", path], c + ["stream-services", path], c + ["render", path, WORK + "/p.ppm"], c + ["settings", path, "export", WORK + "/x.fmsettings"]],
+        "svg": [c + ["svg-import", target, path]], "psd": [c + ["psd-import", target, path]], "archived": [c + ["archived-import", target, path], c + ["archived-report", path]],
+        "inputs": [c + ["remote", "127.0.0.1:9", "input", "batch", path]], "playlist": [c + ["remote", "127.0.0.1:9", "list", "import", "1", path]],
+        "keys": [c + ["keymap", path, "list"]], "shortcuts": [c + ["keymap", WORK + "/own-keys.json", "import-vmix", path]], "settings": [c + ["settings", target, "import", path]],
+    }[word]
+
+
+def crashes(samples):
+    print("== a reader that fails is a refusal, and nothing has changed")
+    target = show("target")
+    for word in CLI_WORDS:
+        for end, says in (("trap", CRASHED), ("slow", SLOW)):
+            if word == "catalogue":
+                folder = WORK + "/words-" + end
+                os.makedirs(folder, exist_ok=True)
+                write("words-%s/ar.po" % end, marked(word, samples[word][0], end))
+                path, calls = folder, [[CLI, "--locale-dir", folder, "status", target]]
+            elif word == "project":
+                path = show("foreign-" + end)
+                body = json.load(open(path + "/project.json"))
+                body.get("project", body)["name"] = MARK + "-" + end
+                json.dump(body, open(path + "/project.json", "w"))
+                calls = cli_calls(word, path, target)
+            else:
+                path = write("foreign-%s.%s" % (end, {"archived": "xaml", "settings": "fmsettings", "inputs": "csv", "playlist": "m3u", "keys": "json", "shortcuts": "xml"}.get(word, word)), marked(word, samples[word][0], end))
+                calls = cli_calls(word, path, target)
+            for call in calls if end == "trap" else calls[:1]:
+                before = (tree(target), tree(path) if os.path.isdir(path) else open(path, "rb").read())
+                started = time.monotonic()
+                code, out, err = run(call, marked=True)
+                took = time.monotonic() - started
+                kept = before == (tree(target), tree(path) if os.path.isdir(path) else open(path, "rb").read())
+                # A language that cannot be used is left out, with a warning; the command itself goes on.
+                wanted = (0,) if word == "catalogue" else (1, 2)
+                check(code in wanted and says in err, "%s %s, %s: status %d, %r" % (word, end, call[1:3], code, (out + err)[-300:]))
+                check(kept, "%s %s, %s: something changed" % (word, end, call[1:3]))
+                if call is calls[0]: print("   cli    %-10s %s: status %d after %.2f s: %s" % (word, end, code, took, err.strip().split("\n")[-1 if word != "catalogue" else 0][:110]))
+            plain = run(calls[0])
+            check(says not in plain[2] and plain[0] >= 0, "%s: without the variable it is an ordinary file: %s" % (word, plain[2][-200:]))
+    for word in STUDIO_WORDS:
+        for end, says in (("trap", CRASHED), ("slow", SLOW)):
+            path = {"project": WORK + "/foreign-%s.freemix" % end, "catalogue": WORK + "/words-" + end}.get(word) or write("studio-%s.%s" % (end, word), marked(word, samples[word][0], end))
+            before = tree(path) if os.path.isdir(path) else open(path, "rb").read()
+            code, out, err = run([PROBE, "opens", word, path], marked=True)
+            text = out + err
+            check(code == 0 and "opened" not in out and (says in text or says[0].upper() + says[1:] in text), "studio %s %s: status %d, %r" % (word, end, code, text[-300:]))
+            check(before == (tree(path) if os.path.isdir(path) else open(path, "rb").read()), "studio %s %s: something changed" % (word, end))
+            print("   studio %-10s %s: %s" % (word, end, (err if word == "catalogue" else out).strip().split("\n")[0][:110]))
+        if word in ("project", "catalogue", "keys", "settings", "surface"): continue
+        good = write("studio-good." + word, samples[word][0])
+        code, out, err = run([PROBE, "opens", word, good])
+        check(out.strip() == "opened", "studio opens a good %s: %s" % (word, out + err))
+    code, out, err = run([PROBE, "opens", "project", target])
+    check(out.strip() == "opened", "studio opens a good project: %s" % (out + err))
+
+
+def bench():
+    """What the check adds: the child's whole life, which includes a reading of its own."""
+    print("== a project with 256 inputs, the most a show takes")
+    print("   " + next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "?"))
+    path = show("large")
+    rows = json.load(open(path + "/project.json"))
+    project = rows.get("project", rows)
+    first, strip = project["inputs"][0], project["input_audio_strips"][0]
+    for i in range(len(project["inputs"]), 256):
+        row = json.loads(json.dumps(first))
+        row["id"] = i + 1 if not isinstance(first["id"], dict) else {"value": i + 1}
+        row["name"] = "Input %d" % (i + 1)
+        project["inputs"].append(row)
+        project["input_audio_strips"].append(dict(json.loads(json.dumps(strip)), input={"value": i + 1}))
+    json.dump(rows, open(path + "/project.json", "w"))
+    size = os.path.getsize(path + "/project.json")
+    data = pack(path)
+    small = show("small")
+
+    def times(call, n=40, stdin=None):
+        out = []
+        for _ in range(n):
+            t = time.perf_counter()
+            code, _, err = run(call, stdin=stdin)
+            out.append((time.perf_counter() - t) * 1000)
+            assert code == 0, err[-300:]
+        out.sort()
+        return out[n // 2], out[-1]
+
+    for name, folder in (("4 inputs", small), ("256 inputs", path)):
+        rows = [("status", times([CLI, "status", folder])), ("of that, the checker's child", times([CLI, "try-input", "project"], stdin=pack(folder)))]
+        for what, (mid, worst) in rows: print("   %-11s %-30s median %6.1f ms, worst %6.1f ms" % (name, what, mid, worst))
+    print("   project.json of 256 inputs: %d bytes; %s" % (size, report(CLI, "project", data)))
+
+
+try:
+    if sys.argv[1:2] == ["bench"]: bench()
+    else:
+        found = make_samples()
+        whole(found)
+        crashes(found)
+except Exception as e:
+    import traceback
+    traceback.print_exc()
+    faults.append(repr(e))
+print("faults=%d" % len(faults))
+sys.exit(1 if faults else 0)

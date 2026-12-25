@@ -191,7 +191,9 @@ test "sip: a call is answered, both hear the other's tone at its level and pitch
 
 test "sip: hold silences the caller but not the studio, and both come back" {
     let w = tk_world()
-    let (here, _) = tk_call(mut w)
+    let (here, there) = tk_call(mut w)
+    // A telephone plays what it is sent on hold; the other side is one of ours, which has to be told.
+    let _ = tk_do(mut w, 1, .Music { id: there, on: true })
     let _ = tk_do(mut w, 0, .Hold { id: here, on: true })
     tk_run(mut w, 1_000)
     let (_, silent, _) = tk_level(w.heard[0], 200, 1_000.0)
@@ -373,5 +375,44 @@ test "sip: the service answers a scripted call by the simulated clock, and the d
             SipDesk.close()
             assert SipDesk.status(0).calls.is_empty()
         }
+    }
+}
+
+priv fn digit_packet(stamp: u32, code: u8, end: bool, sequence: u16) -> Vec<u8> {
+    let packet = freemix.network.RtpPacket { marker: false, payload_type: 101, sequence, timestamp: stamp, ssrc: 9, csrc: [], extension: .None, payload: [code, if end { 0x8a } else { 0x0a }, 3, 32] }
+    packet.build() catch { _ => [] }
+}
+
+test "sip: digits: repeated and late packets of a digit count once, and the same key again counts again" {
+    let media = SipMedia { codec: .Pcmu, kind: 0, at: tk_at(1).with_port(6_000), digits: .Some(101), sends: true, hears: true }
+    let l = SipLine.new(media, tk_at(1), [5u8; 32][..], 0)
+    // 1, then 5 5, each eight times; the last packets of each come after the next one began.
+    let order: Vec<(u32, u8, bool)> = [(800, 1, false), (800, 1, false), (2_400, 5, false), (800, 1, true), (800, 1, true), (2_400, 5, true), (4_000, 5, false), (2_400, 5, true), (800, 1, true), (4_000, 5, true), (4_000, 5, true)]
+    let got = ""
+    for i in 0..order.len() {
+        let (stamp, code, end) = order[i]
+        l.packet(i * 20, media.at, digit_packet(stamp, code, end, i.to_u16()).view_of())
+        for d in l.take_digits() { got = "${got}${d}" }
+    }
+    assert got == "155"
+    // The hook, which is no key, and a packet cut short.
+    l.packet(900, media.at, digit_packet(9_000, 16, true, 40).view_of())
+    let short = freemix.network.RtpPacket { marker: false, payload_type: 101, sequence: 41, timestamp: 9_900, ssrc: 9, csrc: [], extension: .None, payload: [1, 2] }
+    l.packet(920, media.at, short.build()?.view_of())
+    assert l.take_digits().is_empty()
+}
+
+test "sip: digits: a key that comes as an event and as INFO is one key" {
+    for (path, want) in [("eiei", "55"), ("eeii", "55"), ("ieie", "55"), ("ee", "55"), ("ii", "55"), ("e.i", "55")] {
+        let w = tk_world()
+        let (here, _) = tk_call(mut w)
+        let now: u64 = 10_000
+        let got: u64 = 0
+        for i in 0..path.len() {
+            let c = path.byte(i)
+            now += if c == '.' { 2_000 } else { 100 }
+            if c != '.' && key_is_new(mut w.sides[0], now, here, "5", c == 'i') { got += 1 }
+        }
+        assert got == want.len()
     }
 }

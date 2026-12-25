@@ -1,8 +1,11 @@
 namespace freemix.routing
 
-pub const INPUT_USAGE: str = "input list | add ID NAME SOURCE | duplicate ID NEW_ID [NAME] | replace ID SOURCE | rename ID NAME | reorder ID... | remove ID... | pause ID | resume ID | close ID | reopen ID | freeze ID | unfreeze ID"
+pub const INPUT_USAGE: str = "input list | add ID NAME SOURCE | duplicate ID NEW_ID [NAME] | replace ID SOURCE | rename ID NAME | reorder ID... | remove ID... | pause ID | resume ID | close ID | reopen ID | freeze ID | unfreeze ID | look ID WHAT... | delay ID FRAMES | slide-pace ID WHAT..."
 pub const INPUT_GROUP_USAGE: str = "input categories ID~NAME... | categories - | category ID CATEGORY_ID|- | color ID red|orange|yellow|green|teal|blue|purple|pink|- | import ID~NAME_OR_DASH~URI..."
-pub const SOURCE_USAGE: str = "SOURCE = solid:RRGGBBAA[:HZ] | bars[:HZ] | media:asset://FILE | image:asset://FILE | device:KEY | system-audio:KEY | network:URL | replay | program-feed | preview-feed (that bus one picture earlier) | scene:SCENE_ID (add only) | admission:ID (from remote sources) | sequence:asset://DIR/F_0001.png[:OPTION...] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...]"
+pub const SOURCE_USAGE: str = "SOURCE = solid:RRGGBBAA[:HZ] | bars[:HZ] | media:asset://FILE | image:asset://FILE | device:KEY | system-audio:KEY | network:URL | replay | program-feed | preview-feed (that bus one picture earlier) | scene:SCENE_ID (add only) | virtual:INPUT_ID (add only) | admission:ID (from remote sources) | sequence:asset://DIR/F_0001.png[:OPTION...] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...]"
+
+pub const INPUT_LOOK_USAGE: str = "input look ID [crop=X,Y,WIDTH,HEIGHT|none] [place=X,Y,WIDTH,HEIGHT|none] [mask=X,Y,WIDTH,HEIGHT|none] [camera=PAN,TILT[,ZOOM]|none] [opacity=0..255] [effects=EFFECT[,EFFECT...]|none], only for a virtual input, in project pixels. EFFECT is levels:BLACK:WHITE, brightness_contrast:BRIGHTNESS:CONTRAST, saturation:AMOUNT, sharpen:AMOUNT, flip:0|1:0|1, deinterlace:0..3 or blur:PIXELS"
+pub const SLIDE_PACE_USAGE: str = "input slide-pace ID [transition=cut|fade|wipe|slide] [transition-frames=N] [slide-frames=N] [thumbnails=auto|on|off], only for a slideshow"
 
 priv fn nibble(byte: u8) -> u8 fails { Usage } {
     if byte >= '0' && byte <= '9' { return byte - '0' }
@@ -39,6 +42,7 @@ pub fn input_source(text: str) -> freemix.protocol.WireInputSource fails { Usage
     let value = pair.after.clone()
     // Before the shared check below, which asks whether it can replace.
     if pair.before == "scene" { return .Scene { scene: freemix.protocol.WireSceneId { value: positive(value, "scene ID")? } } }
+    if pair.before == "virtual" { return .Virtual { input: input_id(value)? } }
     if pair.before == "admission" { return .Admitted { admission: positive(value, "admission ID")? } }
     let src: freemix.protocol.WireInputSource = match pair.before {
         "media" => .Media { uri: value },
@@ -124,6 +128,7 @@ priv fn input_edit(verb: str, args: [str]) -> freemix.protocol.InputCommand fail
         "replace" if count == 2 => {
             let source = input_source(args[1])?
             if source is .Scene { .. } { fail problem("a scene cannot replace an input; use input add ID NAME scene:SCENE_ID") }
+            if source is .Virtual { .. } { fail problem("a virtual input cannot replace an input; use input add ID NAME virtual:INPUT_ID") }
             .Replace { input, source }
         },
         "category" if count == 2 => .Category { input,
@@ -132,6 +137,9 @@ priv fn input_edit(verb: str, args: [str]) -> freemix.protocol.InputCommand fail
         "pause" | "resume" if count == 1 => .Pause { input, paused: verb == "pause" },
         "close" | "reopen" if count == 1 => .Close { input, closed: verb == "close" },
         "freeze" | "unfreeze" if count == 1 => .Freeze { input, frozen: verb == "freeze" },
+        "look" if count > 1 => .Look { input, look: input_look(args[1..])? },
+        "delay" if count == 2 => .Delay { input, frames: bounded(args[1], "delay in frames", 0, freemix.protocol.MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES.to_u64())?.to_u32() },
+        "slide-pace" if count > 1 => .Slides { input, pace: slide_pace(args[1..])? },
         _ => fail problem(INPUT_USAGE),
     }
 }
@@ -147,7 +155,8 @@ priv fn parse_input(words: [str]) -> Action fails { Usage } {
 /// `frozen` is the snapshot's `frozen_inputs`; a freeze is not a lifecycle state.
 /// `states` tells which of those the daemon holds, and why it does not.
 pub fn catalogue_text(inputs: [freemix.protocol.InputStatus], groups: [freemix.protocol.InputCategoryStatus],
-    frozen: Vec<freemix.protocol.WireInputId> = [], states: Vec<freemix.protocol.InputFreezeStatus> = []) -> str {
+    frozen: Vec<freemix.protocol.WireInputId> = [], states: Vec<freemix.protocol.InputFreezeStatus> = [],
+    delays: Vec<freemix.protocol.WireInputVideoDelay> = []) -> str {
     let out = ""
     for group in groups { out.push("category id=${group.id} name=${std.json.encode(group.name)}\n") }
     for row in inputs {
@@ -159,6 +168,8 @@ pub fn catalogue_text(inputs: [freemix.protocol.InputStatus], groups: [freemix.p
         if frozen.contains(row.input) {
             out.push(" frozen=true freeze=${freemix.protocol.input_freeze(true, states, row.input).token()}")
         }
+        if row.look is .Some(look) { out.push(" virtual=true ${input_look_text(look)}") }
+        for d in delays { if d.input == row.input && d.frames > 0 { out.push(" delay=${d.frames}") } }
         if s.offline is .Some(reason) { out.push(" offline=${reason}") }
         if s.preparing { out.push(" preparing=true") }
         out.push("\n")

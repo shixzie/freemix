@@ -261,10 +261,11 @@ def show(p):
     if "m-xlsx" not in d.feed("feeds", key="operator") or "xlsx" not in d.feed("feeds", "sources"): d.bad("the lists of feeds")
     if d.cli("remote", "127.0.0.1:%d" % d.control, "feed", "row", "m-json", "1", key="operator", ok=False).strip(): d.bad("an operator may change a feed")
     p.passed("CLI: feeds, feed preview, row and previous work over --control, and an operator's token changes nothing")
+    d.state("m-json", "current")  # The title has the row a moment before its feed has the receipt.
     now = d.agent("show.get", {})
-    code = """const page = await fm.feeds.mappings({});
+    code = """const page = await tools.feeds.mappings({});
 const row = page.mappings.find(r => r.mapping === "m-json");
-const seen = await fm.data.preview({ mapping: "m-json", row: 1 });
+const seen = await tools.data.preview({ mapping: "m-json", row: 1 });
 return { states: page.mappings.map(r => r.mapping + " " + r.state), fields: seen };"""
     got = json.loads(d.cli("code", "--grant", "graphics-read", "--control", "127.0.0.1:%d" % d.control, "--eval", code))["result"]
     if "m-json current" not in got["states"]: d.bad("agent session: %r" % got)

@@ -18,6 +18,8 @@ pub struct ScriptFiles {
     /// Modules whose file is missing or bad. Not looked for again until a new
     /// upload or opening.
     priv lost: Vec<LostModule> = []
+    /// See [[ControlCore.offer_stored_module]].
+    priv stored: Option<str> = .None
 }
 
 /// `issue` is `script_module_missing` or `script_module_damaged`.
@@ -187,7 +189,8 @@ priv fn take_module_piece(mut core: ControlCore, piece: freemix.protocol.ScriptM
     match freemix.script.load_wasm_script(upload.data) {
         .Err(why) => state.problem = .Some(script_log_text(why)),
         .Ok(script) => {
-            if (try freemix.persistence.ProjectPersistence.repair_asset(root, upload.data)).is_err() {
+            if core.script_files.stored != .Some(piece.sha256.clone()) &&
+                (try freemix.persistence.ProjectPersistence.repair_asset(root, upload.data)).is_err() {
                 state.problem = .Some("the project folder did not take the module")
                 return state
             }

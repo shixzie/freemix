@@ -120,16 +120,16 @@ pub fn RtmpDestination.parse(url: str) -> RtmpDestination fails { RtmpDestinatio
     let rest: str = ""
     if url.starts_with("rtmp://") {
         kind = .Rtmp
-        rest = url[7..].clone()
+        rest = freemix.types.text_from(url, 7)
     } else if url.starts_with("rtmps://") {
         kind = .Rtmps
-        rest = url[8..].clone()
+        rest = freemix.types.text_from(url, 8)
     } else if url.starts_with("srt://") {
         kind = .Srt
-        rest = url[6..].clone()
+        rest = freemix.types.text_from(url, 6)
     } else if url.starts_with("hls://") {
         kind = .Hls
-        rest = url[6..].clone()
+        rest = freemix.types.text_from(url, 6)
     } else {
         fail RtmpDestinationError.UnsupportedScheme
     }
@@ -149,14 +149,14 @@ pub fn RtmpDestination.parse(url: str) -> RtmpDestination fails { RtmpDestinatio
     let redacted = if key.is_empty() {
         url.clone()
     } else {
-        "${url[..key_offset]}****"
+        "${freemix.types.text_between(url, 0, key_offset)}****"
     }
     RtmpDestination { url: url.clone(), redacted, key_offset, kind }
 }
 
 priv fn rtmp_split_once(text: str, needle: str) -> Option<(str, str)> {
     let .Some(at) = omt_find(text, needle) else { return .None }
-    .Some((text[..at].clone(), text[at + needle.len()..].clone()))
+    .Some((freemix.types.text_between(text, 0, at), freemix.types.text_from(text, at + needle.len())))
 }
 
 priv fn rtmp_extract_rtmp_key(rest: str) -> str fails { RtmpDestinationError } {
@@ -169,12 +169,12 @@ priv fn rtmp_extract_rtmp_key(rest: str) -> str fails { RtmpDestinationError } {
         .Some(at) => at,
         .None => path.len(),
     }
-    let before_query = path[..path_end].clone()
+    let before_query = freemix.types.text_between(path, 0, path_end)
     let key_start = match text_rfind(before_query, "/") {
         .Some(at) => at + 1,
         .None => fail RtmpDestinationError.MissingStreamKey,
     }
-    let found_key = path[key_start..].clone()
+    let found_key = freemix.types.text_from(path, key_start)
     if found_key.len() < RTMP_MIN_STREAM_KEY_BYTES { fail RtmpDestinationError.StreamKeyTooShort }
     found_key
 }
@@ -223,9 +223,9 @@ priv fn rtmp_validate_hls_directory(rest: str) -> () fails { RtmpDestinationErro
 pub fn RtmpDestination.kind(d: RtmpDestination) -> RtmpDestinationKind { d.kind }
 pub fn RtmpDestination.redacted(d: RtmpDestination) -> str { d.redacted.clone() }
 pub fn RtmpDestination.local_directory(d: RtmpDestination) -> Option<str> {
-    if d.kind == .Hls { .Some(d.url[6..].clone()) } else { .None }
+    if d.kind == .Hls { .Some(freemix.types.text_from(d.url, 6)) } else { .None }
 }
-pub fn RtmpDestination.key(d: RtmpDestination) -> str { d.url[d.key_offset..].clone() }
+pub fn RtmpDestination.key(d: RtmpDestination) -> str { freemix.types.text_from(d.url, d.key_offset) }
 
 impl std.Show for RtmpDestination {
     fn show(d: Self, mut out: str) {
@@ -253,21 +253,21 @@ pub fn rtmp_app_and_playpath(path: str) -> (str, str) {
     let name: Option<str> = .None
     if path.starts_with("/ondemand/") {
         app = "ondemand"
-        name = .Some(path[10..].clone())
+        name = .Some(freemix.types.text_from(path, 10))
     } else if path.len() >= 1 {
-        let next = path[1..].clone()
+        let next = freemix.types.text_from(path, 1)
         match omt_find(next, "/") {
             .None => { app = next }
             .Some(slash) => {
-                let after = next[slash + 1..].clone()
+                let after = freemix.types.text_from(next, slash + 1)
                 let colon = omt_find(after, ":")
                 match omt_find(after, "/") {
                     .Some(second) if match colon { .None => true, .Some(c) => c > second } => {
-                        app = next[..slash + 1 + second].clone()
-                        name = .Some(after[second + 1..].clone())
+                        app = freemix.types.text_between(next, 0, slash + 1 + second)
+                        name = .Some(freemix.types.text_from(after, second + 1))
                     }
                     _ => {
-                        app = next[..slash].clone()
+                        app = freemix.types.text_between(next, 0, slash)
                         name = .Some(after)
                     }
                 }
@@ -277,11 +277,11 @@ pub fn rtmp_app_and_playpath(path: str) -> (str, str) {
     let .Some(playpath) = name else { return (app, "") }
     let result = playpath.clone()
     if result.ends_with(".flv") {
-        result = result[..result.len() - 4].clone()
+        result = freemix.types.text_between(result, 0, result.len() - 4)
     } else if result.ends_with(".mp4") {
-        result = "mp4:${result[..result.len() - 4]}"
+        result = "mp4:${freemix.types.text_between(result, 0, result.len() - 4)}"
     } else if result.ends_with(".f4v") {
-        result = "mp4:${result[..result.len() - 4]}"
+        result = "mp4:${freemix.types.text_between(result, 0, result.len() - 4)}"
     }
     (app, result)
 }
@@ -294,16 +294,16 @@ pub fn RtmpUrlParts.parse(url: str) -> RtmpUrlParts fails { RtmpDestinationError
     let rest: str = ""
     if url.starts_with("rtmp://") {
         scheme = "rtmp"
-        rest = url[7..].clone()
+        rest = freemix.types.text_from(url, 7)
     } else if url.starts_with("rtmps://") {
         scheme = "rtmps"
-        rest = url[8..].clone()
+        rest = freemix.types.text_from(url, 8)
     } else {
         fail RtmpDestinationError.UnsupportedScheme
     }
     let slash = omt_find(rest, "/")
     let (authority, path) = match slash {
-        .Some(at) => (rest[..at].clone(), rest[at..].clone()),
+        .Some(at) => (freemix.types.text_between(rest, 0, at), freemix.types.text_from(rest, at)),
         .None => (rest.clone(), ""),
     }
     if authority.is_empty() { fail RtmpDestinationError.MissingHost }

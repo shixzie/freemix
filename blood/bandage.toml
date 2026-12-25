@@ -1,0 +1,319 @@
+# Settings of bandage, run by tools/e2e/quality.sh. Every rule is on; what the tree still breaks is in bandage-baseline.json.
+# The tiers of the packages are enforced by `freemix-verify deps` on the manifests (apps/freemix-verify/packages.blood).
+# `unlisted-dependency` below closes its gap: Blood compiles a use of a package that the manifest does not list.
+
+# Third-party source. It is not ours to edit, so it is not judged; what it uses still counts as used.
+ignore = ["vendor/**"]
+
+[rules]
+unused-service = "error"
+unused-export = "error"
+test-only-definition = "error"
+unused-variant = "error"
+unused-field = "error"
+test-only-dependency = "error"
+namespace-cycle = "error"
+internal-use = "error"
+code-duplication = "error"
+high-complexity = "error"
+stale-suppression = "error"
+missing-suppression-reason = "error"
+
+[complexity]
+max = 25
+
+# What follows holds today without one exception. A package that is named beside the apps is one that already does it:
+# adding a name is a decision, not a formality.
+
+[[boundary]]
+to = "std.sys.Process"
+only_from = [
+    "freemix.process", "freemix.devices", "freemix.local_identity", "freemix.install",
+    "freemix.catalog_files", "freemix.live_source", "freemix.host", "freemix_adapter_aja",
+    "freemix_adapter_bluefish", "freemix_adapter_decklink", "freemix_adapter_uvc", "freemix_browser",
+    "freemix_capture_node", "freemix_cli_main", "freemix_desktop", "freemix_dsp_host_main",
+    "freemix_grade_probe", "freemix_journal_probe", "freemix_ltc_probe", "freemix_omt_probe",
+    "freemix_plugin_host_main", "freemix_confine_probe", "freemix_rejoin_probe", "freemix_relay_probe", "freemix_rtc_probe",
+    "freemix_screen_probe", "freemix_sip_probe", "freemix_source_probe", "freemix_studio_main",
+    "freemix_surface_probe", "freemix_svg_probe", "freemix_tele_probe", "freemix_verify",
+    "freemix_vmix_probe", "freemix_web_probe", "freemixd_main",
+]
+reason = "a child process has an owner that ends it: use freemix.process"
+
+[[boundary]]
+to = "std.os.Libc"
+only_from = [
+    "freemix.process", "freemix.raw_midi", "freemix.live_web", "freemix.discovery", "freemix.live_source",
+    "freemix.adapter", "freemix.sip", "freemix_adapter_aja", "freemix_adapter_bluefish",
+    "freemix_adapter_decklink", "freemix_adapter_uvc", "freemix_browser", "freemix_surface_streamdeck", "freemix_capture_node",
+    "freemix_cli_main", "freemix_desktop", "freemix_dsp_host_main", "freemix_grade_probe",
+    "freemix_journal_probe", "freemix_ltc_probe", "freemix_omt_probe", "freemix_plugin_host_main",
+    "freemix_confine_probe", "freemix_rejoin_probe", "freemix_relay_probe", "freemix_rtc_probe", "freemix_screen_probe",
+    "freemix_sip_probe", "freemix_source_probe", "freemix_studio_main", "freemix_surface_probe",
+    "freemix_svg_probe", "freemix_tele_probe", "freemix_verify", "freemix_vmix_probe", "freemix_web_probe",
+    "freemixd_main",
+]
+reason = "system calls stay in the packages that wrap them"
+
+[[boundary]]
+to = "freemix.process"
+only_from = [
+    "freemix.live_source", "freemix.guest_media", "freemix.live_sink", "freemix.browser", "freemix.discovery",
+    "freemix.presentations", "freemix.live_replay", "freemix_adapter_aja", "freemix_adapter_bluefish",
+    "freemix_adapter_decklink", "freemix_adapter_uvc", "freemix_browser", "freemix_capture_node",
+    "freemix_cli_main", "freemix_desktop", "freemix_dsp_host_main", "freemix_grade_probe",
+    "freemix_journal_probe", "freemix_ltc_probe", "freemix_omt_probe", "freemix_plugin_host_main",
+    "freemix_confine_probe", "freemix_rejoin_probe", "freemix_relay_probe", "freemix_rtc_probe", "freemix_screen_probe",
+    "freemix_sip_probe", "freemix_source_probe", "freemix_studio_main", "freemix_surface_probe",
+    "freemix_svg_probe", "freemix_tele_probe", "freemix_verify", "freemix_vmix_probe", "freemix_web_probe",
+    "freemixd_main",
+]
+reason = "only media helpers and apps start programs"
+
+[[boundary]]
+to = "freemix.engine"
+only_from = [
+    "freemix.control", "freemix.live_video", "freemix.live_audio", "freemix.live_replay", "freemix.api",
+    "freemix_adapter_aja", "freemix_adapter_bluefish", "freemix_adapter_decklink", "freemix_adapter_uvc",
+    "freemix_browser", "freemix_capture_node", "freemix_cli_main", "freemix_desktop", "freemix_dsp_host_main",
+    "freemix_grade_probe", "freemix_journal_probe", "freemix_ltc_probe", "freemix_omt_probe",
+    "freemix_plugin_host_main", "freemix_confine_probe", "freemix_rejoin_probe", "freemix_relay_probe", "freemix_rtc_probe",
+    "freemix_screen_probe", "freemix_sip_probe", "freemix_source_probe", "freemix_studio_main",
+    "freemix_surface_probe", "freemix_svg_probe", "freemix_tele_probe", "freemix_verify",
+    "freemix_vmix_probe", "freemix_web_probe", "freemixd_main",
+]
+reason = "the show changes through freemix.control"
+
+[[boundary]]
+to = "freemix.control"
+only_from = [
+    "freemix.live_replay", "freemix_adapter_aja", "freemix_adapter_bluefish", "freemix_adapter_decklink",
+    "freemix_adapter_uvc", "freemix_browser", "freemix_capture_node", "freemix_cli_main", "freemix_desktop",
+    "freemix_dsp_host_main", "freemix_grade_probe", "freemix_journal_probe", "freemix_ltc_probe",
+    "freemix_omt_probe", "freemix_plugin_host_main", "freemix_confine_probe", "freemix_rejoin_probe", "freemix_relay_probe",
+    "freemix_rtc_probe", "freemix_screen_probe", "freemix_sip_probe", "freemix_source_probe",
+    "freemix_studio_main", "freemix_surface_probe", "freemix_svg_probe", "freemix_tele_probe",
+    "freemix_verify", "freemix_vmix_probe", "freemix_web_probe", "freemixd_main",
+]
+reason = "the authority is composed by an app"
+
+[[boundary]]
+to = "freemix.persistence"
+only_from = [
+    "freemix.control", "freemix.presentations", "freemix.capture_node", "freemix.live_replay",
+    "freemix.replay_io", "freemix_adapter_aja", "freemix_adapter_bluefish", "freemix_adapter_decklink",
+    "freemix_adapter_uvc", "freemix_browser", "freemix_capture_node", "freemix_cli_main", "freemix_desktop",
+    "freemix_dsp_host_main", "freemix_grade_probe", "freemix_journal_probe", "freemix_ltc_probe",
+    "freemix_omt_probe", "freemix_plugin_host_main", "freemix_confine_probe", "freemix_rejoin_probe", "freemix_relay_probe",
+    "freemix_rtc_probe", "freemix_screen_probe", "freemix_sip_probe", "freemix_source_probe",
+    "freemix_studio_main", "freemix_surface_probe", "freemix_svg_probe", "freemix_tele_probe",
+    "freemix_verify", "freemix_vmix_probe", "freemix_web_probe", "freemixd_main",
+]
+reason = "the project and its journal have one writer"
+
+[[boundary]]
+to = "freemix.session_io"
+only_from = [
+    "freemix_adapter_aja", "freemix_adapter_bluefish", "freemix_adapter_decklink", "freemix_adapter_uvc",
+    "freemix_browser", "freemix_capture_node", "freemix_cli_main", "freemix_desktop", "freemix_dsp_host_main",
+    "freemix_grade_probe", "freemix_journal_probe", "freemix_ltc_probe", "freemix_omt_probe",
+    "freemix_plugin_host_main", "freemix_confine_probe", "freemix_rejoin_probe", "freemix_relay_probe", "freemix_rtc_probe",
+    "freemix_screen_probe", "freemix_sip_probe", "freemix_source_probe", "freemix_studio_main",
+    "freemix_surface_probe", "freemix_svg_probe", "freemix_tele_probe", "freemix_verify",
+    "freemix_vmix_probe", "freemix_web_probe", "freemixd_main",
+]
+reason = "sessions are mounted by an app"
+
+[[boundary]]
+to = "freemix.sim"
+only_from = [
+    "freemix.live_video", "freemix_adapter_aja", "freemix_adapter_bluefish", "freemix_adapter_decklink",
+    "freemix_adapter_uvc", "freemix_browser", "freemix_capture_node", "freemix_cli_main", "freemix_desktop",
+    "freemix_dsp_host_main", "freemix_grade_probe", "freemix_journal_probe", "freemix_ltc_probe",
+    "freemix_omt_probe", "freemix_plugin_host_main", "freemix_confine_probe", "freemix_rejoin_probe", "freemix_relay_probe",
+    "freemix_rtc_probe", "freemix_screen_probe", "freemix_sip_probe", "freemix_source_probe",
+    "freemix_studio_main", "freemix_surface_probe", "freemix_svg_probe", "freemix_tele_probe",
+    "freemix_verify", "freemix_vmix_probe", "freemix_web_probe", "freemixd_main",
+]
+reason = "simulated media never stands in for a real source"
+
+[[boundary]]
+to = "freemix.client"
+only_from = [
+    "freemix.ui", "freemix.webui", "freemix.studio", "freemix.studio_admin", "freemix.desktop",
+    "freemix.integration", "freemix.transport", "freemix_adapter_aja", "freemix_adapter_bluefish",
+    "freemix_adapter_decklink", "freemix_adapter_uvc", "freemix_browser", "freemix_capture_node",
+    "freemix_cli_main", "freemix_desktop", "freemix_dsp_host_main", "freemix_grade_probe",
+    "freemix_journal_probe", "freemix_ltc_probe", "freemix_omt_probe", "freemix_plugin_host_main",
+    "freemix_confine_probe", "freemix_rejoin_probe", "freemix_relay_probe", "freemix_rtc_probe", "freemix_screen_probe",
+    "freemix_sip_probe", "freemix_source_probe", "freemix_studio_main", "freemix_surface_probe",
+    "freemix_svg_probe", "freemix_tele_probe", "freemix_verify", "freemix_vmix_probe", "freemix_web_probe",
+    "freemixd_main",
+]
+reason = "a client speaks to the daemon; the daemon's own packages do not"
+
+[[boundary]]
+to = "freemix.ui"
+only_from = [
+    "freemix.ui", "freemix.webui", "freemix.studio", "freemix.studio_admin", "freemix.desktop",
+    "freemix.gateway", "freemix_adapter_aja", "freemix_adapter_bluefish", "freemix_adapter_decklink",
+    "freemix_adapter_uvc", "freemix_browser", "freemix_capture_node", "freemix_cli_main", "freemix_desktop",
+    "freemix_dsp_host_main", "freemix_grade_probe", "freemix_journal_probe", "freemix_ltc_probe",
+    "freemix_omt_probe", "freemix_plugin_host_main", "freemix_confine_probe", "freemix_rejoin_probe", "freemix_relay_probe",
+    "freemix_rtc_probe", "freemix_screen_probe", "freemix_sip_probe", "freemix_source_probe",
+    "freemix_studio_main", "freemix_surface_probe", "freemix_svg_probe", "freemix_tele_probe",
+    "freemix_verify", "freemix_vmix_probe", "freemix_web_probe", "freemixd_main",
+]
+reason = "pages and windows are the top of the tree"
+
+[[boundary]]
+to = "freemix.webui"
+only_from = [
+    "freemix.ui", "freemix.webui", "freemix.studio", "freemix.studio_admin", "freemix.desktop",
+    "freemix.gateway", "freemix_adapter_aja", "freemix_adapter_bluefish", "freemix_adapter_decklink",
+    "freemix_adapter_uvc", "freemix_browser", "freemix_capture_node", "freemix_cli_main", "freemix_desktop",
+    "freemix_dsp_host_main", "freemix_grade_probe", "freemix_journal_probe", "freemix_ltc_probe",
+    "freemix_omt_probe", "freemix_plugin_host_main", "freemix_confine_probe", "freemix_rejoin_probe", "freemix_relay_probe",
+    "freemix_rtc_probe", "freemix_screen_probe", "freemix_sip_probe", "freemix_source_probe",
+    "freemix_studio_main", "freemix_surface_probe", "freemix_svg_probe", "freemix_tele_probe",
+    "freemix_verify", "freemix_vmix_probe", "freemix_web_probe", "freemixd_main",
+]
+reason = "pages and windows are the top of the tree"
+
+[[boundary]]
+to = "freemix.studio"
+only_from = [
+    "freemix.ui", "freemix.webui", "freemix.studio", "freemix.studio_admin", "freemix.desktop",
+    "freemix_adapter_aja", "freemix_adapter_bluefish", "freemix_adapter_decklink", "freemix_adapter_uvc",
+    "freemix_browser", "freemix_capture_node", "freemix_cli_main", "freemix_desktop", "freemix_dsp_host_main",
+    "freemix_grade_probe", "freemix_journal_probe", "freemix_ltc_probe", "freemix_omt_probe",
+    "freemix_plugin_host_main", "freemix_confine_probe", "freemix_rejoin_probe", "freemix_relay_probe", "freemix_rtc_probe",
+    "freemix_screen_probe", "freemix_sip_probe", "freemix_source_probe", "freemix_studio_main",
+    "freemix_surface_probe", "freemix_svg_probe", "freemix_tele_probe", "freemix_verify",
+    "freemix_vmix_probe", "freemix_web_probe", "freemixd_main",
+]
+reason = "pages and windows are the top of the tree"
+
+[[boundary]]
+to = "freemix.studio_admin"
+only_from = [
+    "freemix.ui", "freemix.webui", "freemix.studio", "freemix.studio_admin", "freemix.desktop",
+    "freemix_adapter_aja", "freemix_adapter_bluefish", "freemix_adapter_decklink", "freemix_adapter_uvc",
+    "freemix_browser", "freemix_capture_node", "freemix_cli_main", "freemix_desktop", "freemix_dsp_host_main",
+    "freemix_grade_probe", "freemix_journal_probe", "freemix_ltc_probe", "freemix_omt_probe",
+    "freemix_plugin_host_main", "freemix_confine_probe", "freemix_rejoin_probe", "freemix_relay_probe", "freemix_rtc_probe",
+    "freemix_screen_probe", "freemix_sip_probe", "freemix_source_probe", "freemix_studio_main",
+    "freemix_surface_probe", "freemix_svg_probe", "freemix_tele_probe", "freemix_verify",
+    "freemix_vmix_probe", "freemix_web_probe", "freemixd_main",
+]
+reason = "pages and windows are the top of the tree"
+
+[[boundary]]
+to = "freemix.desktop"
+only_from = [
+    "freemix.ui", "freemix.webui", "freemix.studio", "freemix.studio_admin", "freemix.desktop",
+    "freemix_adapter_aja", "freemix_adapter_bluefish", "freemix_adapter_decklink", "freemix_adapter_uvc",
+    "freemix_browser", "freemix_capture_node", "freemix_cli_main", "freemix_desktop", "freemix_dsp_host_main",
+    "freemix_grade_probe", "freemix_journal_probe", "freemix_ltc_probe", "freemix_omt_probe",
+    "freemix_plugin_host_main", "freemix_confine_probe", "freemix_rejoin_probe", "freemix_relay_probe", "freemix_rtc_probe",
+    "freemix_screen_probe", "freemix_sip_probe", "freemix_source_probe", "freemix_studio_main",
+    "freemix_surface_probe", "freemix_svg_probe", "freemix_tele_probe", "freemix_verify",
+    "freemix_vmix_probe", "freemix_web_probe", "freemixd_main",
+]
+reason = "pages and windows are the top of the tree"
+
+[[boundary]]
+from = "freemix.codec"
+deny = [
+    "freemix.engine", "freemix.control", "freemix.server", "freemix.session_io", "freemix.transport",
+    "freemix.gateway", "freemix.persistence",
+]
+reason = "a reader of untrusted bytes knows nothing of the show"
+
+[[boundary]]
+from = "freemix.network"
+deny = [
+    "freemix.engine", "freemix.control", "freemix.server", "freemix.session_io", "freemix.transport",
+    "freemix.gateway", "freemix.persistence",
+]
+reason = "a reader of untrusted bytes knows nothing of the show"
+
+[[boundary]]
+from = "freemix.sip"
+deny = [
+    "freemix.engine", "freemix.control", "freemix.server", "freemix.session_io", "freemix.transport",
+    "freemix.gateway", "freemix.persistence",
+]
+reason = "a reader of untrusted bytes knows nothing of the show"
+
+[[boundary]]
+from = "freemix.data"
+deny = [
+    "freemix.engine", "freemix.control", "freemix.server", "freemix.session_io", "freemix.transport",
+    "freemix.gateway", "freemix.persistence",
+]
+reason = "a reader of untrusted bytes knows nothing of the show"
+
+[[boundary]]
+from = "freemix.titles"
+deny = [
+    "freemix.engine", "freemix.control", "freemix.server", "freemix.session_io", "freemix.transport",
+    "freemix.gateway", "freemix.persistence",
+]
+reason = "a reader of untrusted bytes knows nothing of the show"
+
+[[boundary]]
+from = "freemix.wasm"
+deny = [
+    "freemix.engine", "freemix.control", "freemix.server", "freemix.session_io", "freemix.transport",
+    "freemix.gateway", "freemix.persistence",
+]
+reason = "a reader of untrusted bytes knows nothing of the show"
+
+[[boundary]]
+from = "freemix.timecode_ltc"
+deny = [
+    "freemix.engine", "freemix.control", "freemix.server", "freemix.session_io", "freemix.transport",
+    "freemix.gateway", "freemix.persistence",
+]
+reason = "a reader of untrusted bytes knows nothing of the show"
+
+[[boundary]]
+from = "freemix.guest_media"
+deny = [
+    "freemix.engine", "freemix.control", "freemix.server", "freemix.session_io", "freemix.transport",
+    "freemix.gateway", "freemix.persistence",
+]
+reason = "a reader of untrusted bytes knows nothing of the show"
+
+[[boundary]]
+from = "freemix.video"
+deny = [
+    "freemix.engine", "freemix.control", "freemix.server", "freemix.session_io", "freemix.transport",
+    "freemix.gateway", "freemix.persistence",
+]
+reason = "a reader of untrusted bytes knows nothing of the show"
+
+[[boundary]]
+from = "freemix.io"
+deny = [
+    "freemix.engine", "freemix.control", "freemix.server", "freemix.session_io", "freemix.transport",
+    "freemix.gateway", "freemix.persistence",
+]
+reason = "a reader of untrusted bytes knows nothing of the show"
+
+[[boundary]]
+from = "freemix.playback"
+deny = [
+    "freemix.engine", "freemix.control", "freemix.server", "freemix.session_io", "freemix.transport",
+    "freemix.gateway", "freemix.persistence",
+]
+reason = "a reader of untrusted bytes knows nothing of the show"
+
+[[boundary]]
+from = "freemix.presentations"
+deny = [
+    "freemix.engine", "freemix.control", "freemix.server", "freemix.session_io", "freemix.transport",
+    "freemix.gateway",
+]
+reason = "a reader of untrusted bytes knows nothing of the show"

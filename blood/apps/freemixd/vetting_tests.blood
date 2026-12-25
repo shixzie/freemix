@@ -6,7 +6,11 @@ namespace freemixd_main
 priv const VT_CHECKER: str = "#!/bin/sh
 echo \"$$1 $$2\" >> \"$${0%/*}/starts\"
 sleep 0.05
-case \"$$(cat)\" in *trap*) exit 101 ;; *killed*) kill -9 $$$$ ;; *slow*) exec sleep 30 ;; esac
+cat > \"$$0.$$$$\"
+case \"$$(cat \"$$0.$$$$\")\" in *trap*) exit 101 ;; *killed*) kill -9 $$$$ ;; *slow*) exec sleep 30 ;; *early*) exit 0 ;; esac
+n=$$(wc -c < \"$$0.$$$$\")
+case \"$$(cat \"$$0.$$$$\")\" in *short*) n=1 ;; esac
+printf 'FREEMIX_TRIED\\tbytes=%d\\tunit=entries\\twalked=1\\tverdict=taken\\n' \"$$n\" >&2
 exit 0
 "
 
@@ -21,7 +25,7 @@ priv fn vt_checker(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError
     path
 }
 
-priv fn vt_check(text: str) -> Option<VetFault> needs { Vetting } { Vetting.check(.Playlist, std.bytes.of_str(text).view_of()) }
+priv fn vt_check(text: str) -> Option<freemix.vetting.VetFault> needs { Vetting } { Vetting.check(.Playlist, std.bytes.of_str(text).view_of()) }
 
 test "vetting: a child that ends badly refuses its input, and the same input needs no second child" {
     provide { VtRig } {
@@ -29,15 +33,17 @@ test "vetting: a child that ends badly refuses its input, and the same input nee
         defer std.test.TempDir.close_quiet(move dir)
         let place = std.test.TempDir.path(dir).clone()
         let program = vt_checker(place)?
-        provide { Vetting.Live(VetLaunch { program }) } {
+        provide { Vetting.Live(freemix.vetting.VetLaunch { program }) } {
         assert vt_check("fine") == .None && vt_check("fine") == .None
         assert vt_check("a trap") == .Some(.Crashed) && vt_check("a trap") == .Some(.Crashed)
         assert vt_check("killed") == .Some(.Crashed)
+        // It ends well but does not say that it read, or says that it read less.
+        assert vt_check("early") == .Some(.Crashed) && vt_check("short") == .Some(.Crashed)
         // The kind belongs to the question.
         assert Vetting.check(.Lut, std.bytes.of_str("fine").view_of()) == .None
-        assert Vetting.counts() == VetCounts { tried: 4, known: 2, refused: 2, most_at_once: 1 }
+        assert Vetting.counts() == VetCounts { tried: 6, known: 2, refused: 4, most_at_once: 1 }
         let starts = std.sys.Fs.read_text("${place}/starts")?
-        assert starts == "try-input playlist\ntry-input playlist\ntry-input playlist\ntry-input lut\n"
+        assert starts == "try-input playlist\ntry-input playlist\ntry-input playlist\ntry-input playlist\ntry-input playlist\ntry-input lut\n"
     }
     }
 }
@@ -48,7 +54,7 @@ test "vetting: a child past its deadline is ended, and is tried again the next t
         defer std.test.TempDir.close_quiet(move dir)
         let place = std.test.TempDir.path(dir).clone()
         let program = vt_checker(place)?
-        provide { Vetting.Live(VetLaunch { program, deadline_ms: .Some(300) }) } {
+        provide { Vetting.Live(freemix.vetting.VetLaunch { program, deadline_ms: .Some(300) }) } {
         let before = std.sys.Clock.now()
         assert vt_check("slow") == .Some(.TooSlow) && vt_check("slow") == .Some(.TooSlow)
         assert std.sys.Clock.now() - before < 5_000_000_000 && Vetting.counts().tried == 2
@@ -57,10 +63,10 @@ test "vetting: a child past its deadline is ended, and is tried again the next t
 }
 
 test "vetting: without a checker nothing is trusted, and nothing is remembered" {
-    provide { VtRig } { provide { Vetting.Live(VetLaunch { program: "/nowhere/freemixd" }) } {
+    provide { VtRig } { provide { Vetting.Live(freemix.vetting.VetLaunch { program: "/nowhere/freemixd" }) } {
         assert vt_check("fine") == .Some(.NoChecker) && vt_check("fine") == .Some(.NoChecker)
     } }
-    assert VetFault.NoChecker.passes_later() && VetFault.Busy.passes_later() && !VetFault.Crashed.passes_later()
+    assert freemix.vetting.VetFault.NoChecker.passes_later() && freemix.vetting.VetFault.Busy.passes_later() && !freemix.vetting.VetFault.Crashed.passes_later()
 }
 
 test "vetting: of twenty callers two are served at a time, eight wait and the others are told so" {
@@ -69,10 +75,10 @@ test "vetting: of twenty callers two are served at a time, eight wait and the ot
         defer std.test.TempDir.close_quiet(move dir)
         let place = std.test.TempDir.path(dir).clone()
         let program = vt_checker(place)?
-        provide { Vetting.Live(VetLaunch { program }) } {
-        let answers: Vec<Option<VetFault>> = []
+        provide { Vetting.Live(freemix.vetting.VetLaunch { program }) } {
+        let answers: Vec<Option<freemix.vetting.VetFault>> = []
         scope {
-            let tasks: Vec<std.tasks.Task<Option<VetFault>, std.tasks.NoError>> = []
+            let tasks: Vec<std.tasks.Task<Option<freemix.vetting.VetFault>, std.tasks.NoError>> = []
             for i in 0..20u64 { tasks.push(fork { vt_check("caller ${i}") }) }
             for task in move tasks {
                 answers.push(match std.tasks.Task.join(move task) { .Ok(answer) => answer, .Err(_) => .Some(.Crashed) })
@@ -98,7 +104,7 @@ test "vetting: every kind has a word of its own, and only this command is taken"
         seen.push(vet_word(kind))
     }
     assert vet_kind("Project") == .None && vet_kind("") == .None
-    assert vet_contains(b"xxword-trapyy", "word-trap") && !vet_contains(b"word-tra", "word-trap") && !vet_contains(b"", "a")
+    assert freemix.vetting.vet_contains(b"xxword-trapyy", "word-trap") && !freemix.vetting.vet_contains(b"word-tra", "word-trap") && !freemix.vetting.vet_contains(b"", "a")
 }
 
 test "vetting: the child reads each kind to its end, whatever is in it" {
@@ -106,7 +112,7 @@ test "vetting: the child reads each kind to its end, whatever is in it" {
         for kind in VET_KINDS {
             if kind == .SelftestTrap { continue }
             for text in ["", "{}", "#EXTM3U\nC:\\États.mp4\n", "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n", "<svg fill='#abé'/>", "\u{0}asm"] {
-                try_input(kind, std.bytes.of_str(text).view_of())
+                let _ = try_input(kind, std.bytes.of_str(text).view_of())
             }
         }
     }
@@ -121,31 +127,31 @@ priv fn vt_project(root: str) needs { std.sys.Fs, freemix.persistence.ProjectPer
 
 test "vetting: a packed project opens in the child as it does here" {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
-        assert vet_pack("none.freemix")? is .None
+        assert freemix.vetting.vet_pack("none.freemix")? is .None
         vt_project("show.freemix")?
         freemix.persistence.ensure_dir("show.freemix/journal")?
         std.sys.Fs.write_atomic("show.freemix/journal/.stage", b"left over")?
         let module = std.bytes.of_str("\u{0}asm not much of a module")
         let kept = freemix.persistence.store_asset("show.freemix", module.view_of())?
         let _ = freemix.persistence.store_asset("show.freemix", b"a picture")?
-        let .Some(pack) = vet_pack("show.freemix")? else { assert false; return }
-        vet_unpack(pack.view_of())?
+        let .Some(pack) = freemix.vetting.vet_pack("show.freemix")? else { assert false; return }
+        assert freemix.vetting.vet_unpack(pack.view_of())?
         for name in ["project.json", kept.key.clone()] {
-            assert std.sys.Fs.read("${VET_ROOT}/${name}")?.view_of() == std.sys.Fs.read("show.freemix/${name}")?.view_of()
+            assert std.sys.Fs.read("${freemix.vetting.VET_ROOT}/${name}")?.view_of() == std.sys.Fs.read("show.freemix/${name}")?.view_of()
         }
-        assert freemix.persistence.list_assets(VET_ROOT)?.len() == 1 && !std.sys.Fs.exists("${VET_ROOT}/journal/.stage")?
-        assert ensure_daemon_bundle(VET_ROOT)?.project == ensure_daemon_bundle("show.freemix")?.project
+        assert freemix.persistence.list_assets(freemix.vetting.VET_ROOT)?.len() == 1 && !std.sys.Fs.exists("${freemix.vetting.VET_ROOT}/journal/.stage")?
+        assert ensure_daemon_bundle(freemix.vetting.VET_ROOT)?.project == ensure_daemon_bundle("show.freemix")?.project
         // Cut anywhere, it is only shorter.
-        for len in [0u64, 7, 8, 20, pack.len() - 1] { vet_unpack(pack.view_of()[0..len])? }
+        for len in [0u64, 7, 8, 20, pack.len() - 1] { assert freemix.vetting.vet_unpack(pack.view_of()[0..len])? == (len == 0) }
     }
 }
 
 // ---- The start ---------------------------------------------------------------
 
 /// Fails the project files with one of these words in them.
-priv layer VtJudge(bad: Vec<str>, fault: VetFault): Vetting {
-    fn check(kind: VetKind, bytes: [u8]) -> Option<VetFault> {
-        for word in bad { if kind == .Project && vet_contains(bytes, word) { return .Some(fault) } }
+priv layer VtJudge(bad: Vec<str>, fault: freemix.vetting.VetFault): Vetting {
+    fn check(kind: VetKind, bytes: [u8]) -> Option<freemix.vetting.VetFault> {
+        for word in bad { if kind == .Project && freemix.vetting.vet_contains(bytes, word) { return .Some(fault) } }
         .None
     }
     fn counts() -> VetCounts { VetCounts {} }
@@ -195,8 +201,8 @@ test "vetting: a project that fails the checker is left alone, and a stand-in ru
 // ---- Where the daemon reads ---------------------------------------------------
 
 /// Fails everything of one kind.
-priv layer VtBad(bad: VetKind, fault: VetFault): Vetting {
-    fn check(kind: VetKind, bytes: [u8]) -> Option<VetFault> { if kind == bad { .Some(fault) } else { .None } }
+priv layer VtBad(bad: VetKind, fault: freemix.vetting.VetFault): Vetting {
+    fn check(kind: VetKind, bytes: [u8]) -> Option<freemix.vetting.VetFault> { if kind == bad { .Some(fault) } else { .None } }
     fn counts() -> VetCounts { VetCounts {} }
 }
 
@@ -211,14 +217,14 @@ test "vetting: the daemon reads no LUT, language file or picture that its checke
             import_lut(LUT_SHOW, "asset://looks/film.cube")?.0.clone()
         }
         provide { VtBad(.Lut, .Crashed) } {
-            assert (try import_lut(LUT_SHOW, "asset://looks/film.cube")) is .Err(.Malformed { detail }) && detail == VetFault.Crashed.message()
-            assert load_lut_table(LUT_SHOW, "${kept}.cube") is .Err(why) && why == VetFault.Crashed.message()
+            assert (try import_lut(LUT_SHOW, "asset://looks/film.cube")) is .Err(.Malformed { detail }) && detail == freemix.vetting.VetFault.Crashed.message()
+            assert load_lut_table(LUT_SHOW, "${kept}.cube") is .Err(why) && why == freemix.vetting.VetFault.Crashed.message()
         }
         provide { VtBad(.Catalogue, .Crashed) } { assert page_catalogs(.Some("/words")).is_empty() }
         assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("de.po")
         dtl_store("logo.png", 9)?
-        for (kind, fault, reason) in [(VetKind.Picture, VetFault.Crashed, freemix.protocol.InputOfflineReason.DecodeFailed),
-            (VetKind.Picture, VetFault.Busy, freemix.protocol.InputOfflineReason.ToolUnavailable)] {
+        for (kind, fault, reason) in [(VetKind.Picture, freemix.vetting.VetFault.Crashed, freemix.protocol.InputOfflineReason.DecodeFailed),
+            (VetKind.Picture, freemix.vetting.VetFault.Busy, freemix.protocol.InputOfflineReason.ToolUnavailable)] {
             provide { VtBad(kind, fault) } {
                 let set = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
                 match (try load_title(mut set, "show", dtl_input(), dtl_spec(dtl_design(5, "asset://logo.png"))?, 9)) {

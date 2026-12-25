@@ -12,7 +12,9 @@ namespace freemix.true_peak
 // The sound leaves OUTPUT_LIMITER_DELAY samples late. The caller drops as
 // many at the start and asks `tail` for them at the end, and so stays with
 // its pictures. While nothing is over the ceiling the samples are the same
-// bit for bit.
+// bit for bit, and so they are without a ceiling.
+//
+// Another ceiling comes in over a quarter of a second, also from and to none.
 
 /// 73 samples, 1.52 ms at 48 kHz: half of the interpolator, then the window and the guard.
 pub const OUTPUT_LIMITER_DELAY: u64 = 73
@@ -23,11 +25,21 @@ priv const LIMITER_MARGIN_DB: f64 = 0.1
 priv const LIMITER_HOLD: u64 = 480
 /// Peaks that one gain looks at.
 priv const LIMITER_REACH: u64 = LIMITER_WINDOW + 2 * LIMITER_GUARD + LIMITER_HOLD
+/// Samples in which another ceiling comes in.
+pub const OUTPUT_LIMITER_GLIDE: u64 = 12_000
+/// +24 dBFS, where a glide from or to no ceiling begins or ends.
+priv const LIMITER_FAR: f64 = 15.848_931_924_611_1
+priv const LIMITER_NONE: f64 = 1.0e30
 /// exp(-1 / (0.2 s * 48 kHz)).
 priv const LIMITER_RELEASE: f64 = 0.999_895_838_758_7
 
 pub struct OutputLimiter {
     ceiling: f64
+    /// Where the ceiling is going, by which factor for each sample, and for how many more.
+    goal: f64
+    pace: f64 = 1.0
+    gliding: u64 = 0
+    release: f64 = LIMITER_RELEASE
     channels: u64
     /// Channels from the front that are limited; the others are only delayed.
     limited: u64
@@ -54,8 +66,32 @@ pub struct OutputLimiter {
     least: f64 = 1.0
 }
 
+priv fn limiter_linear(ceiling_dbtp: Option<f64>) -> f64 {
+    if ceiling_dbtp is .Some(db) { std.f64.pow(10.0, (db - LIMITER_MARGIN_DB) / 20.0) } else { LIMITER_NONE }
+}
+
+/// Goes to another ceiling, or to none, without a step.
+pub fn OutputLimiter.set_ceiling(mut l: OutputLimiter, ceiling_dbtp: Option<f64>) {
+    let goal = limiter_linear(ceiling_dbtp)
+    if goal == l.goal { return }
+    l.goal = goal
+    l.ceiling = std.num.min<f64>(l.ceiling, LIMITER_FAR)
+    l.pace = std.f64.pow(std.num.min<f64>(goal, LIMITER_FAR) / l.ceiling, 1.0 / OUTPUT_LIMITER_GLIDE.to_f64())
+    l.gliding = OUTPUT_LIMITER_GLIDE
+}
+
+/// How fast it lets go after a peak; 200 ms unless this is called.
+pub fn OutputLimiter.set_release(mut l: OutputLimiter, us: u64) {
+    l.release = std.f64.exp(-1.0 / (std.num.max<u64>(us, 1).to_f64() * 0.048))
+}
+
+/// Nothing to find and nothing still on its way: the samples only wait.
+priv fn limiter_rests(l: OutputLimiter) -> bool {
+    l.ceiling == LIMITER_NONE && l.gliding == 0 && l.calm >= LIMITER_WINDOW && l.gain == 1.0 && (l.low_count == 0 || l.low[l.low_from] == 1.0)
+}
+
 /// `limited` of the `channels` in each frame, from the front, are held under the ceiling.
-pub fn OutputLimiter.new(ceiling_dbtp: f64, channels: u64 = 2, limited: u64 = 2) -> OutputLimiter {
+pub fn OutputLimiter.new(ceiling_dbtp: Option<f64>, channels: u64 = 2, limited: u64 = 2) -> OutputLimiter {
     let window: [f64; 48] = [0.0f64; 48]
     let sum: f64 = 0.0
     for i in 0..LIMITER_WINDOW {
@@ -64,8 +100,9 @@ pub fn OutputLimiter.new(ceiling_dbtp: f64, channels: u64 = 2, limited: u64 = 2)
     }
     for i in 0..LIMITER_WINDOW { window[i] = window[i] / sum }
     let kept = std.num.min<u64>(limited, channels)
+    let ceiling = limiter_linear(ceiling_dbtp)
     OutputLimiter {
-        ceiling: std.f64.pow(10.0, (ceiling_dbtp - LIMITER_MARGIN_DB) / 20.0), channels, limited: kept,
+        ceiling, goal: ceiling, channels, limited: kept,
         taps: true_peak_taps(), window, history: Vec.filled(kept * 2 * TRUE_PEAK_TAPS, 0.0f32),
         held: Vec.filled(OUTPUT_LIMITER_DELAY * channels, 0.0f32),
         low: Vec.filled(LIMITER_REACH + 1, 1.0f64), low_time: Vec.filled(LIMITER_REACH + 1, 0u64),
@@ -110,7 +147,13 @@ pub fn OutputLimiter.process(mut l: OutputLimiter, block: [f32], mut out: Vec<f3
     out.clear()
     out.reserve(block.len())
     let frames = block.len() / l.channels
+    let open = l.ceiling == LIMITER_NONE
     for f in 0..frames {
+        let rests = open && limiter_rests(l)
+        if l.gliding > 0 {
+            l.gliding -= 1
+            l.ceiling = if l.gliding == 0 { l.goal } else { l.ceiling * l.pace }
+        }
         let peak: f64 = 0.0
         for c in 0..l.limited {
             let raw = block[f * l.channels + c]
@@ -118,17 +161,20 @@ pub fn OutputLimiter.process(mut l: OutputLimiter, block: [f32], mut out: Vec<f3
             let base = c * 2 * TRUE_PEAK_TAPS
             l.history[base + l.at] = x
             l.history[base + l.at + TRUE_PEAK_TAPS] = x
+            if rests { continue }
             let p = true_peak_simd(l.taps, l.history, base + l.at + TRUE_PEAK_TAPS)
             if p > peak { peak = p }
         }
         l.at = (l.at + 1) % TRUE_PEAK_TAPS
-        let low = limiter_low(mut l, if peak > l.ceiling { l.ceiling / peak } else { 1.0 })
-        l.gain = if low <= l.gain { low } else { low - (low - l.gain) * LIMITER_RELEASE }
-        if low == 1.0 && l.gain > 0.999_99 { l.gain = 1.0 }
-        l.steps[l.steps_at] = l.gain
-        l.steps[l.steps_at + LIMITER_WINDOW] = l.gain
-        l.steps_at = (l.steps_at + 1) % LIMITER_WINDOW
-        l.calm = if l.gain < 1.0 { 0 } else { l.calm + 1 }
+        if !rests {
+            let low = limiter_low(mut l, if peak > l.ceiling { l.ceiling / peak } else { 1.0 })
+            l.gain = if low <= l.gain { low } else { low - (low - l.gain) * l.release }
+            if low == 1.0 && l.gain > 0.999_99 { l.gain = 1.0 }
+            l.steps[l.steps_at] = l.gain
+            l.steps[l.steps_at + LIMITER_WINDOW] = l.gain
+            l.steps_at = (l.steps_at + 1) % LIMITER_WINDOW
+            l.calm = if l.gain < 1.0 { 0 } else { l.calm + 1 }
+        }
         let gain: f64 = if l.calm >= LIMITER_WINDOW { 1.0 } else { limiter_smooth(l.window, l.steps, l.steps_at) }
         if gain < l.least { l.least = gain }
         let old = l.held_at * l.channels
@@ -136,7 +182,7 @@ pub fn OutputLimiter.process(mut l: OutputLimiter, block: [f32], mut out: Vec<f3
             let raw = block[f * l.channels + c]
             let was = l.held[old + c]
             out.push(if c < l.limited && gain != 1.0 { (was.to_f64() * gain).to_f32() } else { was })
-            l.held[old + c] = if c >= l.limited || std.f32.is_finite(raw) { raw } else { 0.0f32 }
+            l.held[old + c] = if c >= l.limited || open || std.f32.is_finite(raw) { raw } else { 0.0f32 }
         }
         l.held_at = (l.held_at + 1) % OUTPUT_LIMITER_DELAY
     }

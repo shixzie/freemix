@@ -72,6 +72,8 @@ pub struct SurfaceDevice {
     pub launchpad: bool = false
     /// A Mackie HUI, spoken to through `HuiLink`.
     pub hui: bool = false
+    /// The brightness of a Stream Deck, whose keys also show names.
+    pub stream_deck: Option<u8> = .None
 }
 
 /// Whether it may drive the replay desk and be told about it.
@@ -113,7 +115,7 @@ pub struct SurfaceLayout {
 }
 
 @derive(Copy, Eq, Show)
-pub enum SurfaceProblem { Id, Link, Role, Device, Control, Taken, Target, Range, Output, Permission }
+pub enum SurfaceProblem { Id, Link, Role, Device, Control, Taken, Target, Range, Output, Permission, Brightness }
 
 /// Rows are numbered from 1. No message repeats anything from the file.
 @derive(Copy, Eq, Show)
@@ -141,6 +143,7 @@ pub fn SurfaceProblem.message(p: SurfaceProblem) -> str {
         .Range => "the level range is not valid"
         .Output => "the output is not valid for this device"
         .Permission => "the role of the device does not allow this"
+        .Brightness => "the brightness must be 1 to 100, and only a Stream Deck has one"
     }
 }
 
@@ -173,6 +176,9 @@ priv struct SurfaceFileDevice {
     deck: Option<str> = .None
     launchpad: bool = false
     hui: bool = false
+    @std.Json(omit_empty: true) stream_deck: Option<bool> = .None
+    /// Percent, of a Stream Deck.
+    @std.Json(omit_empty: true) brightness: Option<u8> = .None
 }
 
 @derive(std.Json)
@@ -370,6 +376,22 @@ priv fn surface_device_index(rows: [SurfaceFileDevice], id: str) -> Option<u64> 
     .None
 }
 
+/// The brightness of a Stream Deck, None for any other device.
+priv fn surface_deck_light(row: SurfaceFileDevice) -> Result<Option<u8>, SurfaceProblem> {
+    let is_deck = row.stream_deck == .Some(true)
+    if is_deck && (row.midi.is_none() || row.launchpad || row.hui) { return .Err(.Link) }
+    if row.brightness is .Some(percent) && (!is_deck || percent < 1 || percent > 100) { return .Err(.Brightness) }
+    .Ok(if is_deck { .Some(row.brightness ?? DECK_BRIGHTNESS) } else { .None })
+}
+
+/// Exactly one way to reach it, and what goes with that way.
+priv fn surface_one_link(row: SurfaceFileDevice) -> bool {
+    let given: u64 = if row.send_to.is_empty() { 0 } else { 1 }
+    if row.midi.is_some() { given += 1 }
+    if row.osc.is_some() { given += 1 }
+    given == 1 && !(row.group && row.send_to.is_empty()) && !((row.launchpad || row.hui) && row.midi.is_none()) && !(row.launchpad && row.hui)
+}
+
 priv fn surface_device(row: SurfaceFileDevice) -> Result<SurfaceDevice, SurfaceProblem> {
     if !surface_name(row.id, SURFACE_MAX_ADDRESS_BYTES) { return .Err(.Id) }
     if row.role != "audio" && row.role != "replay" && row.role != "operator" { return .Err(.Role) }
@@ -381,13 +403,12 @@ priv fn surface_device(row: SurfaceFileDevice) -> Result<SurfaceDevice, SurfaceP
         if !operator && !replay { return .Err(.Permission) }
         deck = found
     }
-    let given: u64 = if row.send_to.is_empty() { 0 } else { 1 }
-    if row.midi.is_some() { given += 1 }
-    if row.osc.is_some() { given += 1 }
-    if given != 1 || (row.group && row.send_to.is_empty()) || ((row.launchpad || row.hui) && row.midi.is_none()) || (row.launchpad && row.hui) { return .Err(.Link) }
+    let light = match surface_deck_light(row) { .Ok(light) => light, .Err(why) => return .Err(why) }
+    if !surface_one_link(row) { return .Err(.Link) }
     if row.midi is .Some(name) {
         if !surface_name(name, SURFACE_MAX_NAME_BYTES) { return .Err(.Link) }
-        return .Ok(SurfaceDevice { link: .Midi { name: name.clone() }, operator, replay, deck, launchpad: row.launchpad, hui: row.hui })
+        return .Ok(SurfaceDevice { link: .Midi { name: name.clone() }, operator, replay, deck, launchpad: row.launchpad, hui: row.hui,
+            stream_deck: light })
     }
     if row.osc is .Some(text) {
         let host = "127.0.0.1:"

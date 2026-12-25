@@ -1,0 +1,428 @@
+/// How fast to send to a guest, and what to tell a guest who sends to us.
+///
+///   guest's camera --packets--> `ArrivalLog` --transport-wide feedback--> the browser's own estimate
+///   our return --packets--> browser --feedback--> `SendRate` --> which step of the ladder it gets
+///
+/// `SendRate` follows the published design of Google's congestion control (draft-ietf-rmcat-gcc-02): the trend of
+/// queueing delay says when the line is full, loss limits it as well, and a short burst of repeated packets finds
+/// out whether more would fit than is being sent. Pure; the caller gives the time.
+namespace freemix.network
+
+/// Sixteen bits on the wire, counted on here. Starts high, so that the first may be followed by an earlier one.
+priv const WIDE_START: u64 = 65_536
+
+priv fn wide_index(highest: u64, sequence: u16) -> u64 {
+    let ahead = (sequence.to_u64() + 65_536 - (highest & 0xffff)) & 0xffff
+    if ahead < 32_768 { highest + ahead } else { highest.saturating_sub(65_536 - ahead) }
+}
+
+// ---- What arrived ----------------------------------------------------------
+
+/// Feedback goes out this often while packets come.
+pub const ARRIVALS_EVERY_MS: u64 = 60
+priv const ARRIVALS_MOST: u64 = 400
+
+@derive(Copy)
+priv struct Arrival { index: u64, at_ms: u64 }
+
+pub struct ArrivalLog {
+    priv highest: Option<u64>
+    priv waiting: Vec<Arrival>
+    /// The first index the next feedback tells about.
+    priv next: u64
+    priv number: u8
+    priv due_ms: u64
+}
+
+pub fn ArrivalLog.new() -> ArrivalLog { ArrivalLog { highest: .None, waiting: [], next: 0, number: 0, due_ms: 0 } }
+
+pub fn ArrivalLog.packet(mut l: ArrivalLog, now_ms: u64, sequence: u16) -> () {
+    let index = match l.highest {
+        .Some(h) => wide_index(h, sequence),
+        .None => {
+            let first = WIDE_START + sequence.to_u64()
+            l.next = first
+            first
+        }
+    }
+    l.highest = .Some(std.num.max(l.highest ?? index, index))
+    // Told as lost already, or a second copy.
+    if index < l.next || (l.waiting.any { a => a.index == index }) { return }
+    if l.waiting.len() >= ARRIVALS_MOST { l.waiting.drop_front(1) }
+    let at = l.waiting.len()
+    while at > 0 && l.waiting[at - 1].index > index { at -= 1 }
+    let _ = try l.waiting.insert(at, Arrival { index, at_ms: now_ms })
+}
+
+/// The next feedback, when it is due and there is something to tell.
+pub fn ArrivalLog.take(mut l: ArrivalLog, now_ms: u64, sender: u32, media: u32) -> Option<RtcpPacket> {
+    if now_ms < l.due_ms || l.waiting.is_empty() { return .None }
+    l.due_ms = now_ms + ARRIVALS_EVERY_MS
+    let last = l.waiting[l.waiting.len() - 1].index
+    // After a long hole only what came behind it is of interest.
+    let base = if last - l.next >= ARRIVALS_MOST { l.waiting[0].index } else { l.next }
+    if last - base >= ARRIVALS_MOST { base = last + 1 - ARRIVALS_MOST }
+    l.waiting.retain { a => a.index >= base }
+    let reference = l.waiting[0].at_ms / 64
+    let before = (reference * 64).to_i64()
+    let deltas: Vec<Option<i64>> = []
+    let k: u64 = 0
+    for index in base..last + 1 {
+        if k < l.waiting.len() && l.waiting[k].index == index {
+            let at = l.waiting[k].at_ms.to_i64()
+            let step = (at - before) * 4
+            deltas.push(.Some(if step > 0x7fff { 0x7fff } else if step < -0x8000 { -0x8000 } else { step }))
+            before = at
+            k += 1
+        } else { deltas.push(.None) }
+    }
+    let number = l.number
+    l.number = number.wrapping_add(1)
+    l.next = last + 1
+    l.waiting = []
+    .Some(.Arrivals { sender, media, base: (base & 0xffff).to_u16(), reference: (reference & 0xff_ffff).to_u32(), number, deltas })
+}
+
+// ---- How fast to send ------------------------------------------------------
+
+pub const SEND_RATE_LEAST_BPS: u64 = 100_000
+pub const SEND_RATE_MOST_BPS: u64 = 6_000_000
+priv const SENT_KEPT: u64 = 2_048
+/// Packets sent within this long count as one, as they left in one burst.
+priv const GROUP_MS: u64 = 5
+priv const TREND_POINTS: u64 = 20
+priv const TREND_GAIN: f64 = 4.0
+/// What arrived is measured over this long.
+priv const ACKED_MS: u64 = 500
+priv const LOSS_MS: u64 = 1_000
+/// No decrease follows another sooner, unless the line is still full.
+priv const DECREASE_EVERY_MS: u64 = 200
+priv const FEEDBACK_LOST_MS: u64 = 1_500
+/// The clock on the wire goes round after this many units of 250 us.
+priv const ARRIVAL_ROUND: i64 = 0x1_0000_0000
+
+@derive(Copy)
+priv struct WideSent { index: u64, at_ms: u64, bytes: u64, probe: u64, told: bool }
+
+@derive(Copy)
+priv struct WideGroup { sent_ms: u64, last_sent_ms: u64, last_arrived: i64 }
+
+@derive(Copy)
+priv struct WideAcked { arrived_ms: i64, bytes: u64 }
+
+@derive(Copy)
+priv struct WideTold { at_ms: u64, arrived: u64, lost: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum LineUse { Normal, Over, Under }
+
+@derive(Copy)
+priv struct WideProbe { id: u64, bps: u64, begun_ms: u64, sent: u64, bytes: u64, first_sent: u64, last_sent: u64, first: Option<i64>, last: i64, got: u64, first_bytes: u64, tail_bytes: u64, whole: bool }
+
+pub struct SendRate {
+    priv next: u64
+    priv sent: Vec<WideSent>
+    // Delay.
+    priv group: Option<WideGroup>
+    priv before: Option<WideGroup>
+    priv arrived_base: Option<i64>
+    priv delay: f64
+    priv smooth: f64
+    priv points: Vec<(f64, f64)>
+    priv deltas: u64
+    priv trend: f64
+    priv threshold: f64
+    priv over_ms: f64
+    priv line: LineUse
+    priv judged_ms: u64
+    // Rate.
+    priv delay_bps: u64
+    priv loss_bps: u64
+    priv acked: Vec<WideAcked>
+    priv told: Vec<WideTold>
+    priv raised_ms: u64
+    priv lowered_ms: Option<u64>
+    priv heard_ms: Option<u64>
+    /// What the line carried when it was last full.
+    priv capacity_bps: Option<u64>
+    // Probing.
+    priv probe: Option<WideProbe>
+    priv probes: u64
+    priv probed_ms: u64
+    priv probe_wait_ms: u64
+    /// What was sent before is no sign of a full line: a burst was on its way.
+    priv calm_ms: u64
+}
+
+pub fn SendRate.new(start_bps: u64) -> SendRate {
+    SendRate {
+        next: WIDE_START, sent: [], group: .None, before: .None, arrived_base: .None, delay: 0.0, smooth: 0.0, points: [], deltas: 0, trend: 0.0,
+        threshold: 12.5, over_ms: 0.0, line: .Normal, judged_ms: 0, delay_bps: start_bps, loss_bps: start_bps, acked: [], told: [], raised_ms: 0,
+        lowered_ms: .None, heard_ms: .None, capacity_bps: .None, probe: .None, probes: 0, probed_ms: 0, probe_wait_ms: 200, calm_ms: 0,
+    }
+}
+
+/// What may be sent now, all sections together.
+pub fn SendRate.bps(r: SendRate) -> u64 { std.num.min(r.delay_bps, r.loss_bps) }
+/// Whether the guest's browser ever answered. Without that `bps` is only the start.
+pub fn SendRate.heard(r: SendRate) -> bool { r.heard_ms is .Some(_) }
+/// Of the last second, in thousandths.
+pub fn SendRate.loss_permille(r: SendRate) -> u64 {
+    let arrived: u64 = 0
+    let lost: u64 = 0
+    for t in r.told { arrived += t.arrived; lost += t.lost }
+    if arrived + lost == 0 { 0 } else { lost * 1000 / (arrived + lost) }
+}
+/// What arrived in the last half second.
+pub fn SendRate.acked_bps(r: SendRate) -> Option<u64> {
+    if r.acked.len() < 2 { return .None }
+    let bytes: u64 = 0
+    for a in r.acked { bytes += a.bytes }
+    let span = r.acked[r.acked.len() - 1].arrived_ms - r.acked[0].arrived_ms
+    if span < 100 { return .None }
+    // The first one opened the span and is not part of what filled it.
+    .Some((bytes - r.acked[0].bytes) * 8 * 1000 / span.to_u64())
+}
+
+/// The number for a packet that leaves now. `probe`: it belongs to the burst that `wants_probe` asked for. What else
+/// leaves during that burst counts too, for it takes its part of the line.
+pub fn SendRate.stamp(mut r: SendRate, now_ms: u64, bytes: u64, probe: bool) -> u16 {
+    let index = r.next
+    r.next += 1
+    let id: u64 = 0
+    if r.probe is .Some(p) && !p.whole && (probe || p.sent > 0) {
+        id = p.id
+        p.sent += 1
+        p.bytes += bytes
+        if p.sent == 1 { p.first_sent = now_ms }
+        p.last_sent = now_ms
+        p.tail_bytes = bytes
+        r.probe = .Some(p)
+    }
+    if r.sent.len() >= SENT_KEPT { r.sent.drop_front(SENT_KEPT / 4) }
+    r.sent.push(WideSent { index, at_ms: now_ms, bytes, probe: id, told: false })
+    (index & 0xffff).to_u16()
+}
+
+/// Queueing delay from one burst to the next, in milliseconds, into the line through the last ones.
+priv fn rate_delay(mut r: SendRate, sent_delta: f64, arrived_delta: f64, arrived_ms: f64, now_ms: u64) {
+    let change = arrived_delta - sent_delta
+    r.deltas = std.num.min(r.deltas + 1, 1000)
+    r.delay += change
+    r.smooth = 0.9 * r.smooth + 0.1 * r.delay
+    r.points.push((arrived_ms, r.smooth))
+    if r.points.len() > TREND_POINTS { r.points.drop_front(1) }
+    let slope = r.trend
+    if r.points.len() == TREND_POINTS {
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        for p in r.points { x += p.0; y += p.1 }
+        x = x / TREND_POINTS.to_f64()
+        y = y / TREND_POINTS.to_f64()
+        let up: f64 = 0.0
+        let down: f64 = 0.0
+        for p in r.points { up += (p.0 - x) * (p.1 - y); down += (p.0 - x) * (p.0 - x) }
+        if down > 0.0 { slope = up / down }
+    }
+    let scaled = std.num.min(r.deltas, 60).to_f64() * slope * TREND_GAIN
+    if scaled > r.threshold {
+        r.over_ms += sent_delta
+        // One late burst is not a full line, and neither is a queue that already shrinks.
+        if r.over_ms > 10.0 && slope >= r.trend {
+            r.over_ms = 0.0
+            r.line = .Over
+        }
+    } else {
+        r.over_ms = 0.0
+        r.line = if scaled < 0.0 - r.threshold { .Under } else { .Normal }
+    }
+    r.trend = slope
+    // The bar follows what the line does anyway, quickly down and slowly up, so that a phone's own jitter does not count.
+    let size = if scaled < 0.0 { 0.0 - scaled } else { scaled }
+    if size <= r.threshold + 15.0 {
+        let k = if size < r.threshold { 0.039 } else { 0.0087 }
+        let since = std.num.min(now_ms.saturating_sub(r.judged_ms), 100).to_f64()
+        let next = r.threshold + k * (size - r.threshold) * since
+        r.threshold = if next < 6.0 { 6.0 } else if next > 600.0 { 600.0 } else { next }
+    }
+    r.judged_ms = now_ms
+}
+
+priv fn rate_group(mut r: SendRate, sent_ms: u64, arrived: i64, now_ms: u64) {
+    let .Some(g) = r.group else {
+        r.group = .Some(WideGroup { sent_ms, last_sent_ms: sent_ms, last_arrived: arrived })
+        return
+    }
+    if sent_ms < g.sent_ms { return }
+    if sent_ms - g.sent_ms <= GROUP_MS {
+        r.group = .Some(WideGroup { sent_ms: g.sent_ms, last_sent_ms: std.num.max(g.last_sent_ms, sent_ms), last_arrived: std.num.max(g.last_arrived, arrived) })
+        return
+    }
+    if r.before is .Some(b) {
+        let sent_delta = (g.last_sent_ms - b.last_sent_ms).to_f64()
+        let arrived_delta = (g.last_arrived - b.last_arrived).to_f64() / 4.0
+        // The guest's clock jumped, or it slept.
+        if arrived_delta < -1000.0 || arrived_delta > 3000.0 {
+            r.points = []
+            r.delay = 0.0
+            r.smooth = 0.0
+            r.trend = 0.0
+        } else { rate_delay(mut r, sent_delta, arrived_delta, g.last_arrived.to_f64() / 4.0, now_ms) }
+    }
+    r.before = .Some(g)
+    r.group = .Some(WideGroup { sent_ms, last_sent_ms: sent_ms, last_arrived: arrived })
+}
+
+/// What the browser says arrived.
+pub fn SendRate.feedback(mut r: SendRate, now_ms: u64, base: u16, reference: u32, deltas: Vec<Option<i64>>) -> () {
+    if r.sent.is_empty() { return }
+    r.heard_ms = .Some(now_ms)
+    let first = wide_index(r.next - 1, base)
+    let clock = reference.to_i64() * 256
+    if r.arrived_base is .Some(last) {
+        // 24 bits of 64 ms: once in 12 days.
+        while clock + ARRIVAL_ROUND / 2 < last { clock += ARRIVAL_ROUND }
+    }
+    r.arrived_base = .Some(clock)
+    let arrived: u64 = 0
+    let lost: u64 = 0
+    for i in 0..deltas.len() {
+        let index = first + i
+        if deltas[i] is .Some(d) { clock += d }
+        if r.sent.is_empty() || index < r.sent[0].index || index >= r.next { continue }
+        let at = index - r.sent[0].index
+        if at >= r.sent.len() || r.sent[at].told { continue }
+        r.sent[at].told = true
+        let one = r.sent[at]
+        if deltas[i] is .None {
+            lost += 1
+            continue
+        }
+        arrived += 1
+        r.acked.push(WideAcked { arrived_ms: clock / 4, bytes: one.bytes })
+        if one.probe > 0 && r.probe is .Some(p) && p.id == one.probe {
+            if p.first is .None {
+                p.first = .Some(clock)
+                p.first_bytes = one.bytes
+            }
+            p.last = clock
+            p.got += one.bytes
+            r.probe = .Some(p)
+        }
+        // A burst makes a queue on purpose, and is judged by itself.
+        if r.probe is .None && one.at_ms >= r.calm_ms { rate_group(mut r, one.at_ms, clock, now_ms) }
+    }
+    if !r.acked.is_empty() {
+        let newest = r.acked[r.acked.len() - 1].arrived_ms
+        r.acked.retain { a => a.arrived_ms + ACKED_MS.to_i64() >= newest }
+    }
+    r.told.push(WideTold { at_ms: now_ms, arrived, lost })
+    r.told.retain { t => t.at_ms + LOSS_MS >= now_ms }
+    rate_probed(mut r, now_ms)
+    rate_adjust(mut r, now_ms)
+}
+
+/// A finished burst says at least how much fits, when it came through as fast as it was sent.
+priv fn rate_probed(mut r: SendRate, now_ms: u64) {
+    let .Some(p) = r.probe else { return }
+    if !p.whole && now_ms < p.begun_ms + 1_000 { return }
+    let done = p.got * 10 >= p.bytes * 8
+    if !done && now_ms < p.begun_ms + 1_000 { return }
+    r.probe = .None
+    r.probed_ms = now_ms
+    r.calm_ms = now_ms
+    r.group = .None
+    r.before = .None
+    r.points = []
+    r.delay = 0.0
+    r.smooth = 0.0
+    r.trend = 0.0
+    r.over_ms = 0.0
+    let .Some(from) = p.first else {
+        r.probe_wait_ms = std.num.min(r.probe_wait_ms * 2, 8_000)
+        return
+    }
+    let came = std.num.max(p.last - from, 4).to_u64()
+    let went = std.num.max(p.last_sent - p.first_sent, 1)
+    if !done || p.got <= p.first_bytes { r.probe_wait_ms = std.num.min(r.probe_wait_ms * 2, 8_000); return }
+    let in_bps = (p.got - p.first_bytes) * 8 * 4_000 / came
+    // The last one left at the end of that time, as the first one came at the start of the other.
+    let out_bps = (p.bytes - p.tail_bytes) * 8 * 1_000 / went
+    let fits = std.num.min(in_bps, out_bps)
+    // Squeezed: the line carries what came through and no more.
+    if in_bps * 10 < out_bps * 9 { fits = in_bps * 95 / 100 }
+    if fits > r.delay_bps && r.line != .Over {
+        r.delay_bps = std.num.min(fits, SEND_RATE_MOST_BPS)
+        r.loss_bps = std.num.max(r.loss_bps, r.delay_bps)
+        r.probe_wait_ms = 1_000
+        r.capacity_bps = .None
+    } else { r.probe_wait_ms = std.num.min(r.probe_wait_ms * 2, 8_000) }
+}
+
+priv fn rate_adjust(mut r: SendRate, now_ms: u64) {
+    let since = std.num.min(now_ms.saturating_sub(r.raised_ms), 1_000)
+    r.raised_ms = now_ms
+    let acked = r.acked_bps()
+    let settled = r.lowered_ms is .None || (r.lowered_ms is .Some(at) && now_ms >= at + DECREASE_EVERY_MS)
+    if r.line == .Over && settled {
+        let carried = acked ?? r.delay_bps
+        r.capacity_bps = .Some(carried)
+        r.delay_bps = std.num.max(std.num.min(carried * 85 / 100, r.delay_bps), SEND_RATE_LEAST_BPS)
+        r.lowered_ms = .Some(now_ms)
+        r.line = .Normal
+        r.probe = .None
+        r.probed_ms = now_ms
+        r.probe_wait_ms = 2_000
+    } else if r.line == .Normal {
+        // Near what filled the line last time only a little at once; otherwise 8 % in a second.
+        let near = r.capacity_bps is .Some(c) && r.delay_bps * 100 > c * 80 && r.delay_bps * 100 < c * 120
+        let step = if near { std.num.max(r.delay_bps * 2 / 100, 4_000) } else { r.delay_bps * 8 / 100 }
+        let more = r.delay_bps + step * since / 1000
+        // Nothing is known about rates far above what is being sent.
+        if acked is .Some(a) { more = std.num.min(more, std.num.max(a * 3 / 2 + 10_000, r.delay_bps)) }
+        r.delay_bps = std.num.min(more, SEND_RATE_MOST_BPS)
+    }
+    let loss = r.loss_permille()
+    let told: u64 = 0
+    for t in r.told { told += t.arrived + t.lost }
+    // Few packets say nothing about a share.
+    if told < 20 { return }
+    if loss > 100 {
+        if settled {
+            r.loss_bps = std.num.max(std.num.min(r.loss_bps, r.delay_bps) * (2_000 - loss) / 2_000, SEND_RATE_LEAST_BPS)
+            r.lowered_ms = .Some(now_ms)
+        }
+    } else if loss < 20 {
+        r.loss_bps = std.num.min(std.num.max(r.loss_bps + r.loss_bps * 8 / 100 * since / 1000, r.delay_bps), SEND_RATE_MOST_BPS)
+    }
+}
+
+/// The whole burst has left.
+pub fn SendRate.probe_sent(mut r: SendRate) -> () {
+    if r.probe is .Some(p) {
+        p.whole = true
+        r.probe = .Some(p)
+    }
+}
+
+/// Call often. A browser that stops answering while packets go out is behind a line that is gone or full.
+pub fn SendRate.tick(mut r: SendRate, now_ms: u64) -> () {
+    let .Some(heard) = r.heard_ms else { return }
+    if r.sent.is_empty() || r.sent[r.sent.len() - 1].at_ms < heard { return }
+    if now_ms < heard + FEEDBACK_LOST_MS { return }
+    r.heard_ms = .Some(now_ms)
+    r.delay_bps = std.num.max(r.bps() / 2, SEND_RATE_LEAST_BPS)
+    r.lowered_ms = .Some(now_ms)
+}
+
+/// Bytes to send, and how fast, to learn whether `want_bps` fits. Stamp them as probes, and then call `probe_sent`.
+pub fn SendRate.wants_probe(mut r: SendRate, now_ms: u64, want_bps: u64) -> Option<(u64, u64)> {
+    if !r.heard() || r.probe is .Some(_) || r.line != .Normal || now_ms < r.probed_ms + r.probe_wait_ms { return .None }
+    if r.bps() >= want_bps || r.loss_permille() > 20 { return .None }
+    r.probes += 1
+    // No more than three times what is known to fit, so that a slow line is not flooded.
+    let bps = std.num.min(want_bps * 11 / 10, std.num.max(r.bps() * 3, 600_000))
+    r.probe = .Some(WideProbe { id: r.probes, bps, begun_ms: now_ms, sent: 0, bytes: 0, first_sent: now_ms, last_sent: now_ms, first: .None, last: 0, got: 0, first_bytes: 0, tail_bytes: 0, whole: false })
+    // 25 ms of it, and never fewer than eight packets.
+    .Some((std.num.max(bps / 8 * 25 / 1000, 9_600), bps))
+}

@@ -33,6 +33,8 @@ pub struct DestinationStatus {
     pub muxed_bytes: u64 = 0
     pub bitrate_kbps: u32 = 0
     pub elapsed_ms: u64 = 0
+    /// Since a stream first went on air after it was started. A reconnect does not end it.
+    pub on_air_ms: Option<u64> = .None
     pub committed_frames: u64 = 0
     pub storage_switches: u64 = 0
     /// Requested encoding, independent of the raw picture and of other slots.
@@ -44,12 +46,18 @@ pub struct DestinationStatus {
     pub srt: Option<freemix.protocol.StreamSrtStatus> = .None
     /// Only for an adaptive stream; `renditions` in the media status says more.
     pub renditions: Vec<freemix.protocol.StreamRendition> = []
+    /// Only for a server of a streaming service that is known here.
+    pub service: Option<freemix.protocol.StreamServiceStatus> = .None
     /// Only for a recorder that has written sound, of its current or last take.
     pub loudness: Option<RecordingLoudness> = .None
     /// An earlier launch left output here: the number of this launch's first file or HLS segment.
     @std.Json(omit_empty: true) pub continues: Option<u64> = .None
+    /// Only for a recorder that has been started.
+    @std.Json(omit_empty: true) pub recording: Option<freemix.protocol.RecordingTake> = .None
     /// The true-peak limit of its sound, in thousandths of a dBTP, if it has one.
     @std.Json(omit_empty: true) pub ceiling_millidb: Option<i64> = .None
+    /// What a player hears of the take's finished files, once they were read again.
+    @std.Json(omit_empty: true) pub decoded: Option<DecodedPeak> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -91,8 +99,25 @@ priv struct Destination {
     completed_bytes: u64 = 0
     completed_commits: u64 = 0
     completed_switches: u64 = 0
+    /// The files of the newest encoder are there, or why they never were.
+    opened: bool = false
+    refused: Option<str> = .None
+    /// `completed_commits` when the take began.
+    commits_before: u64 = 0
+    unsynced: u64 = 0
+    lost: u64 = 0
+    /// Of the take's finished files.
+    completed_lost: u64 = 0
+    /// What sessions have been told of the start.
+    told_take: u64 = 0
+    told_open: bool = false
+    told_refused: bool = false
+    /// The disk did not take the last file within the time of a stop.
+    unfinished: bool = false
+    unfinished_told: bool = false
     observed_backup: bool = false
     started_ms: Option<u64> = .None
+    on_air_from_ms: Option<u64> = .None
     sampled_ms: u64 = 0
     sampled_bytes: u64 = 0
     next_playlist_ms: u64 = 0
@@ -107,6 +132,9 @@ priv struct Destination {
     /// Present exactly when `spec.tracks` is. Opened once, at launch.
     tracks: Option<RecordTrackDesk> = .None
     loudness: Option<RecordMeter> = .None
+    /// See `note_peak_ceiling`.
+    file_ceiling: Option<i64> = .None
+    written: Vec<WrittenFile> = []
 }
 
 priv fn destination_error(id: u64, reason: str) -> MediaError {
@@ -217,13 +245,15 @@ priv fn prepare_recorder(
     let route = picture_route(p, output)?
     let target = file_target(output_path(path, cwd)?, config.record_wav, 1)?
     let spec = sink_spec(p, config, target, video ?? 6000, audio ?? 160)
+    // Whole fragments survive a crash, and each begins with a keyframe.
+    spec.keyframe_s = (config.record_keyframe_seconds ?? freemix.daemon_arguments.RECORD_KEYFRAME_SECONDS).to_u64()
     if target is .File { container: .Mp4, .. } {
         spec.recording = .Some(freemix.live_sink.RecordPlan {
             fallback: recording_fallback(config, cwd), minimum_free: SPACE_FLOOR,
         })
     }
     spec.tracks = record_sink_tracks(tracks.slot(id))
-    spec.ceiling_millidb = p.ceiling(.Recording, id)
+    limit_sink(mut spec, p, .Recording, id)
     apply_recorder_format(mut spec, id, formats, config.video_toolbox, p.settings.video.color)?
     let desk: Option<RecordTrackDesk> = .None
     let reports: Vec<RecordTrackReport> = []
@@ -265,6 +295,8 @@ priv fn publishing_spec(p: freemix.model.Project, config: freemix.daemon_argumen
     t: freemix.model.StreamTarget, srt: SrtLaunch) -> freemix.live_sink.SinkSpec fails { MediaError } {
     let spec = sink_spec(p, config, stream_target(t, t.endpoint)?, t.video_bitrate_kbps, 160)
     if srt_output_spec(srt, t, spec)? is .Some(approved) { return move approved }
+    // A connection that takes nothing for this long is dead. Its own buffers hide the first seconds.
+    if spec.target is .Rtmp { .. } { spec.stall_ms = 6_000 }
     move spec
 }
 
@@ -276,6 +308,7 @@ priv fn prepare_destinations(
     if show.recording_desired.len() != 2 || show.switcher.recorders.len() != 2 {
         fail MediaError { message: "expected two recorder slots" }
     }
+    sync_ceilings(mut live, p.output_ceilings)
     for id in 1..=2 { prepare_recorder(mut live, mut show, p, config, id, cwd, formats, tracks)? }
     for id in config.stream_targets {
         if !(p.stream_targets.any { target => target.id == id }) {
@@ -302,12 +335,13 @@ priv fn prepare_destinations(
         } else { .None }
         if formats.stream_depth == .Some(10) { deepen_stream(mut spec, t.id, p.settings.video.color)? }
         let (sound, reports) = open_stream_tracks(tracks, t.id, mut spec)?
-        spec.ceiling_millidb = p.ceiling(.Stream, t.id)
+        limit_sink(mut spec, p, .Stream, t.id)
         let hls_base: Option<str> = if spec.target is .Hls { dir, .. } { .Some(std.path.trim_dir_in(.Posix, dir)) } else { .None }
         let starts = if show.switcher.stream_state(t.id) is .Some(s) { s.starts } else { 0 }
         live.destinations.push(Destination {
             status: DestinationStatus {
                 kind: "stream", id: t.id, output, desired: active, tracks: move reports, srt: srt_stream_status(spec),
+                service: stream_service_status(t, spec),
                 ceiling_millidb: spec.ceiling_millidb,
             },
             tracks: move sound, spec, route, recorder: false, alternate: backup, hls_base: move hls_base, starts,
@@ -319,9 +353,9 @@ priv fn prepare_destinations(
         let spec = sink_spec(p, config, .Cmaf { dir: "${root.path}/1" }, 4000, 128)
         spec.keyframe_s = 1
         // The page on the local network is a stream without a number.
-        spec.ceiling_millidb = p.ceiling(.Stream, 0)
+        limit_sink(mut spec, p, .Stream)
         live.destinations.push(Destination {
-            status: DestinationStatus { kind: "live_lan", id: 0, output: .None },
+            status: DestinationStatus { kind: "live_lan", id: 0, output: .None, ceiling_millidb: spec.ceiling_millidb },
             spec, route: .Bus(.Program), recorder: false,
         })
     }

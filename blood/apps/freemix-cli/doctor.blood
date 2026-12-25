@@ -4,7 +4,7 @@ namespace freemix_cli_main
 // people and with --json for programs. It changes nothing: it writes one empty
 // file into the state folder and takes it away again.
 
-pub const DOCTOR_USAGE: str = "doctor [--state-dir DIR] [--port N ...] [--files] [--json]"
+pub const DOCTOR_USAGE: str = "doctor [--state-dir DIR] [--recordings DIR] [--port N ...] [--files] [--json]"
 
 /// The ports of the packaged service: control over HTTP, and the control link.
 pub const SERVICE_PORTS: [u16; 2] = [8870, 8871]
@@ -13,7 +13,7 @@ priv const DOCTOR_MANIFEST: u64 = 1_048_576
 priv const DOCTOR_FILE: u64 = 1_073_741_824
 
 @derive(Eq, Show)
-priv struct DoctorCli { state: Option<str> = .None, ports: Vec<u16> = [], files: bool = false, json: bool = false }
+priv struct DoctorCli { state: Option<str> = .None, recordings: Option<str> = .None, ports: Vec<u16> = [], files: bool = false, json: bool = false }
 
 @derive(Copy, Eq, Show)
 priv enum DoctorState { Fine, Warning, Failed }
@@ -25,7 +25,7 @@ priv struct DoctorRow { id: str, state: DoctorState, word: str = "ok", text: str
 @derive(std.Json)
 priv struct DoctorJsonRow { check: str, state: str, finding: str, detail: str, fix: str }
 @derive(std.Json)
-priv struct DoctorJson { ok: bool, release: str, failed: u64, warnings: u64, checks: Vec<DoctorJsonRow> }
+priv struct DoctorJson { ok: bool, release: str, failed: u64, warnings: u64, next: str, checks: Vec<DoctorJsonRow> }
 
 /// `args[0]` is `doctor`.
 priv fn parse_doctor(args: [str]) -> DoctorCli fails { CliUsageError } {
@@ -36,13 +36,18 @@ priv fn parse_doctor(args: [str]) -> DoctorCli fails { CliUsageError } {
         at += 1
         if name == "--json" { out.json = true; continue }
         if name == "--files" { out.files = true; continue }
-        if name != "--state-dir" && name != "--port" { fail CliUsageError { message: "unknown option `${name}`" } }
+        if name != "--state-dir" && name != "--recordings" && name != "--port" { fail CliUsageError { message: "unknown option `${name}`" } }
         if at >= args.len || args[at].is_empty() { fail CliUsageError { message: "missing value for ${name}" } }
         let value = args[at].clone()
         at += 1
         if name == "--state-dir" {
             if out.state.is_some() { fail CliUsageError { message: "--state-dir is repeated" } }
             out.state = .Some(value)
+            continue
+        }
+        if name == "--recordings" {
+            if out.recordings.is_some() { fail CliUsageError { message: "--recordings is repeated" } }
+            out.recordings = .Some(value)
             continue
         }
         let port: Option<u16> = try std.num.parse_u16(value)
@@ -68,7 +73,7 @@ priv fn doctor_program(name: str, path: str, there: bool, whole: bool, daemon: O
     if !there {
         // A folder of builds may hold only some of them.
         let state: DoctorState = if whole || name == "freemixd" { .Failed } else { .Warning }
-        return DoctorRow { id, state, word: "missing", text: "${name} is not in ${freemix.install.dir_of(path) ?? "/"}", fix: if state == .Failed { "Install FreeMix again. All its programs lie in one folder." } else { "" } }
+        return DoctorRow { id, state, word: "missing", text: "${name} is not in ${freemix.install.dir_of(path) ?? "/"}", fix: if state == .Failed { "Install FreeMix again. All its programs lie in one folder." } else { "Build it as well, or install a release." } }
     }
     let known: Option<freemix.install.VersionAnswer> = if answer is .Some(text) { freemix.install.read_version(text) } else { .None }
     let .Some(said) = known else {
@@ -96,17 +101,42 @@ priv fn doctor_programs(own: str, whole: bool, mut out: Vec<DoctorRow>) needs { 
     }
 }
 
-priv fn doctor_data(whole: bool, mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn doctor_data(whole: bool, mut out: Vec<DoctorRow>) needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Process, std.sys.Env } {
     if freemix.catalog_files.locale_dir(.None, std.sys.Env.var("FREEMIX_LOCALE_DIR")) is .Some(dir) {
-        let (files, problems) = freemix.catalog_files.load_catalogs(dir)
-        for problem in problems { out.push(DoctorRow { id: "data.languages", state: .Failed, word: "changed", text: "a language file cannot be used: ${problem.message()}" }) }
+        let (files, problems) = if std.sys.Env.var("FREEMIX_LOCALE_DIR").is_some() { freemix.vetting.load_foreign_catalogs(dir) } else { freemix.catalog_files.load_catalogs(dir) }
+        for problem in problems { out.push(DoctorRow { id: "data.languages", state: .Failed, word: "changed", text: "a language file cannot be used: ${problem.message()}", fix: "Install FreeMix again. All its programs lie in one folder." }) }
         if problems.is_empty() { out.push(doctor_fine("data.languages", "language files beside English and Spanish: ${files.len()}")) }
     } else {
-        out.push(DoctorRow { id: "data.languages", state: if whole { .Failed } else { .Warning }, word: "missing", text: "no language files; there are only English and Spanish" })
+        out.push(DoctorRow { id: "data.languages", state: if whole { .Failed } else { .Warning }, word: "missing", text: "no language files; there are only English and Spanish", fix: "Set FREEMIX_LOCALE_DIR to the folder with the language files, or install a release." })
     }
     let zones = std.sys.Env.var("TZDIR") ?? "/usr/share/zoneinfo"
     if std.sys.Fs.exists("${zones}/Europe/Madrid") ?? false { out.push(doctor_fine("data.zones", "time zones are in ${zones}")) }
     else { out.push(DoctorRow { id: "data.zones", state: .Warning, word: "missing", text: "no time zones in ${zones}; clocks and schedules know only UTC", fix: "Install the system's package tzdata." }) }
+}
+
+/// Whether the lists of the recordings in `dir` are whole: replay, cut lists and recovery know only what they name.
+priv fn doctor_recordings(dir: str, mut out: Vec<DoctorRow>) needs { std.sys.Fs } {
+    let id: str = "recordings.lists"
+    if (try std.sys.Fs.list(dir)).is_err() {
+        out.push(DoctorRow { id: id.clone(), state: .Failed, word: "unreadable", text: "the recordings folder ${dir} cannot be read", fix: "Name the folder with the recordings, and run doctor as a user that may read it." })
+        return
+    }
+    let whole = 0u64
+    let bad = 0u64
+    for session in freemix.record.list_sessions(dir) {
+        let row: Option<DoctorRow> = match freemix.record.load_session(dir, session) {
+            .Loaded { manifest } => if manifest.unlisted is .Some(_) {
+                .Some(DoctorRow { id: id.clone(), state: .Warning, word: "incomplete", text: "the list of recording session ${session} is full, so later recordings are not in it", fix: "The files are whole. Stop all recorders for a moment now and then: that begins a new list." })
+            } else { .None },
+            .Damaged => .Some(DoctorRow { id: id.clone(), state: .Warning, word: "damaged", text: "the list of recording session ${session} cannot be read", fix: "Keep the file. The recordings beside it are not affected." }),
+            // Taken away since the folder was read.
+            .Missing => .None,
+        }
+        let .Some(found) = row else { whole += 1; continue }
+        bad += 1
+        if bad <= 8 { out.push(move found) }
+    }
+    if bad == 0 { out.push(doctor_fine(id, "lists of recording sessions, all whole: ${whole}")) }
 }
 
 /// Where the state of a daemon is when nobody names it, as the service has it.
@@ -126,15 +156,20 @@ priv fn doctor_state(call: DoctorCli, mut out: Vec<DoctorRow>) needs { std.sys.F
     }
     if !(std.sys.Fs.exists(dir) ?? false) {
         // The service makes its own at the first start.
-        if call.state.is_some() { out.push(DoctorRow { id, state: .Failed, word: "missing", text: "there is no state folder ${dir}" }) }
+        if call.state.is_some() { out.push(DoctorRow { id, state: .Failed, word: "missing", text: "there is no state folder ${dir}", fix: "Start FreeMix once, which makes the folder, or name another one with --state-dir DIR." }) }
         else { out.push(doctor_fine(id, "the state folder ${dir} is made at the first start")) }
         return
     }
     let trial = "${dir}/.freemix-doctor-${std.sys.Process.pid()}"
     let wrote = (try std.sys.Fs.write_atomic(trial, b"")).is_ok()
     let _ = try std.sys.Fs.remove(trial)
+    if freemix.persistence.replaces_safely(dir, false) == .Some(false) {
+        out.push(DoctorRow { id: "state.disk", state: .Warning, word: "unsafe", text: freemix.persistence.DISK_UNSAFE, fix: "Choose a folder on another disk, or let no other program write there." })
+    }
     if wrote { out.push(doctor_fine(id, "the state folder ${dir} can be written")) }
-    else { out.push(DoctorRow { id, state: .Failed, word: "unwritable", text: "this user cannot write the state folder ${dir}", fix: "Run doctor as the user that runs freemixd, or correct the owner of the folder." }) }
+    else if freemix.persistence.replaces_safely(dir, false) is .Some(_) {
+        out.push(DoctorRow { id, state: .Failed, word: "names", text: "the disk of the state folder ${dir} takes only short file names; no project can be kept there", fix: "Choose a folder on another disk, or let no other program write there." })
+    } else { out.push(DoctorRow { id, state: .Failed, word: "unwritable", text: "this user cannot write the state folder ${dir}", fix: "Run doctor as the user that runs freemixd, or correct the owner of the folder." }) }
 }
 
 priv fn doctor_ports(call: DoctorCli, mut out: Vec<DoctorRow>) needs { std.sys.Net } {
@@ -148,7 +183,7 @@ priv fn doctor_ports(call: DoctorCli, mut out: Vec<DoctorRow>) needs { std.sys.N
                 std.sys.Net.close_quiet(move fd)
                 out.push(doctor_fine(id, "port ${port} is free"))
             }
-            .Err(_) => out.push(DoctorRow { id, state: if asked { .Failed } else { .Warning }, word: "taken", text: "port ${port} is taken, by a running freemixd or by another program" })
+            .Err(_) => out.push(DoctorRow { id, state: if asked { .Failed } else { .Warning }, word: "taken", text: "port ${port} is taken, by a running freemixd or by another program", fix: "If freemixd has the port, nothing needs doing. If another program has it, end that one, or start freemixd with other ports." })
         }
     }
 }
@@ -200,17 +235,17 @@ priv fn doctor_files(call: DoctorCli, manifest: str, prefix: str, mut out: Vec<D
     if bad == 0 { out.push(doctor_fine("files", if call.files { "installed files as released, contents compared: ${seen}" } else { "installed files present, sizes compared: ${seen}" })) }
 }
 
-priv fn doctor_look(call: DoctorCli) -> Vec<DoctorRow> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net } {
+priv fn doctor_look(call: DoctorCli) -> Vec<DoctorRow> needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net } {
     let out: Vec<DoctorRow> = []
     let .Some(own) = freemix.install.own_dir() else {
-        out.push(DoctorRow { id: "place", state: .Failed, word: "missing", text: "the folder of this program is unknown" })
+        out.push(DoctorRow { id: "place", state: .Failed, word: "missing", text: "the folder of this program is unknown", fix: "Run freemix-cli by its full path." })
         return out
     }
     out.push(doctor_fine("place", "FreeMix ${freemix.install.RELEASE} in ${own}"))
     let manifest = freemix.install.data_place("manifest.tsv", .None, .None)
     // Only a released installation has a list of its files, and only there all must be present.
     if manifest is .Some(path) { doctor_files(call, path, freemix.install.dir_of(own) ?? "", mut out) }
-    else { out.push(DoctorRow { id: "files", state: .Warning, word: "builds", text: "this is a folder of builds and no installation: it has no list of files" }) }
+    else { out.push(DoctorRow { id: "files", state: .Warning, word: "builds", text: "this is a folder of builds and no installation: it has no list of files", fix: "For trials nothing needs doing. For a show, install a release." }) }
     doctor_programs(own, manifest.is_some(), mut out)
     doctor_system(own, mut out)
     doctor_media(mut out)
@@ -221,11 +256,36 @@ priv fn doctor_look(call: DoctorCli) -> Vec<DoctorRow> needs { std.sys.Fs, std.s
     doctor_sound(own, mut out)
     doctor_data(manifest.is_some(), mut out)
     doctor_state(call, mut out)
+    if call.recordings is .Some(dir) { doctor_recordings(dir, mut out) }
     doctor_ports(call, mut out)
     out
 }
 
-priv fn doctor_json(rows: [DoctorRow]) -> DoctorJson {
+/// The one thing to do now, for whoever installs FreeMix without a person beside them.
+/// Warnings do not hold up a show, so they are not a next step.
+priv fn doctor_next(rows: [DoctorRow], starter: str = "") -> str {
+    let runs = false
+    for row in rows { if row.state == .Failed { return row.fix.clone() } }
+    for row in rows {
+        if row.id == "daemon.running" {
+            if row.word == "stale" { return row.fix.clone() }
+            if row.state == .Fine { runs = true }
+        }
+    }
+    if runs { return "freemixd runs. Read its show with: freemix-cli agent call show.get --control 127.0.0.1:8871 (or the port of its --control-listen)" }
+    if starter.is_empty() { return "Start a show with freemixd serve; freemixd help lists the options." }
+    "Start a show, with a folder for its state: ${starter} FOLDER --native-media --listen 127.0.0.1:8870 --control-listen 127.0.0.1:8871"
+}
+
+/// The program that starts a show from an installation, or "" in a folder of builds.
+priv fn doctor_starter() -> str needs { std.sys.Fs, std.sys.Process } {
+    let .Some(own) = freemix.install.own_dir() else { return "" }
+    let prefix = freemix.install.dir_of(own) ?? ""
+    for place in ["lib/freemix/start", "Resources/start"] { if std.sys.Fs.exists("${prefix}/${place}") ?? false { return "${prefix}/${place}" } }
+    ""
+}
+
+priv fn doctor_json(rows: [DoctorRow], starter: str = "") -> DoctorJson {
     let failed: u64 = 0
     let warnings: u64 = 0
     let checks: Vec<DoctorJsonRow> = []
@@ -234,10 +294,10 @@ priv fn doctor_json(rows: [DoctorRow]) -> DoctorJson {
         if row.state == .Warning { warnings += 1 }
         checks.push(DoctorJsonRow { check: row.id.clone(), state: match row.state { .Fine => "ok", .Warning => "warning", .Failed => "failed" }, finding: row.word.clone(), detail: row.text.clone(), fix: row.fix.clone() })
     }
-    DoctorJson { ok: failed == 0, release: freemix.install.RELEASE, failed, warnings, checks }
+    DoctorJson { ok: failed == 0, release: freemix.install.RELEASE, failed, warnings, next: doctor_next(rows, starter), checks }
 }
 
-priv fn doctor_answer(rows: [DoctorRow], json: bool) -> CliOutcome {
+priv fn doctor_answer(rows: [DoctorRow], json: bool, starter: str = "") -> CliOutcome {
     let failed: u64 = 0
     let warnings: u64 = 0
     let text = ""
@@ -249,26 +309,26 @@ priv fn doctor_answer(rows: [DoctorRow], json: bool) -> CliOutcome {
         if !row.fix.is_empty() { text.push("      ${row.fix}\n") }
     }
     text.push(if failed > 0 { "This installation has faults.\n" } else if warnings > 0 { "This installation works, with the warnings above.\n" } else { "This installation is in order.\n" })
-    let shown = if json { "${std.json.encode(doctor_json(rows))}\n" } else { text }
+    let shown = if json { "${std.json.encode(doctor_json(rows, starter))}\n" } else { text }
     CliOutcome { exit_code: if failed > 0 { 1 } else { 0 }, stdout: shown, stderr: "" }
 }
 
-priv fn run_doctor(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net } {
+priv fn run_doctor(args: [str]) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net } {
     let call = parse_doctor(args) catch {
         e => return CliOutcome { exit_code: 2, stdout: "", stderr: "error: ${e.message}\nrun `freemix-cli help` for usage" }
     }
-    doctor_answer(doctor_look(call).view_of(), call.json)
+    doctor_answer(doctor_look(call).view_of(), call.json, doctor_starter())
 }
 
 // -------------------------------------------------------------------- agents
 
 /// It looks at the machine this program runs on, which may be another than the daemon's.
 priv fn agent_doctor_specs(mut out: Vec<AgentSpec>) {
-    out.push(agent_spec("installation.check", "Checks the FreeMix installation on the machine of this console: its programs, FFmpeg, Chromium, LibreOffice, PipeWire, portals, fonts, languages and state folder. check and finding are stable words; detail and fix are for people. It changes nothing, but may take half a minute.", .Viewer, "inspect", false))
+    out.push(agent_spec("installation.check", "Checks the FreeMix installation on the machine of this console: its programs, FFmpeg, Chromium, LibreOffice, PipeWire, portals, fonts, languages and state folder. next is the one thing to do now. check and finding are stable words; detail and fix are for people. It changes nothing, but may take half a minute.", .Viewer, "inspect", false))
 }
 
 priv fn agent_doctor_owns(path: str) -> bool { path == "installation.check" }
 
-priv fn agent_doctor() -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net } fails { AgentError } {
-    agent_value(doctor_json(doctor_look(DoctorCli {}).view_of()))?
+priv fn agent_doctor() -> std.json.Value needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net } fails { AgentError } {
+    agent_value(doctor_json(doctor_look(DoctorCli {}).view_of(), doctor_starter()))?
 }

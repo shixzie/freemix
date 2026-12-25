@@ -21,7 +21,7 @@ priv fn vp_gain(input: u64) -> i32 needs { freemix.ingress.Editors } {
 }
 
 test "vmix compat: a fade moves the fader over its time and leaves it to another hand" {
-    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
         let presets = freemix.api.VmixPresets.new()
         let operator = vp_caller(3, .Operator)
         assert vp_gain(1) == 0
@@ -56,7 +56,7 @@ priv fn vp_layers() -> Vec<freemix.api.VmixInputLayer> needs { freemix.api.VmixH
 }
 
 test "vmix compat: two layers take each other's place, and one undo step holds each layer's way" {
-    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
         let presets = freemix.api.VmixPresets.new()
         let editor = vp_caller(2, .Graphics)
         for (i, call) in [(0u64, "SetLayer2Zoom&Input=7&Value=0.5"), (1, "SetLayer2PanX&Input=7&Value=0.5"), (2, "SetLayer2CropX1&Input=7&Value=0.5")] {
@@ -89,7 +89,7 @@ test "vmix compat: two layers take each other's place, and one undo step holds e
 }
 
 test "vmix compat: a clip plays by itself once its rule is saved by an editor and armed by an operator" {
-    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
         let presets = freemix.api.VmixPresets.new()
         let (editor, operator) = (vp_caller(2, .Graphics), vp_caller(3, .Operator))
         let revision = freemix.ingress.Authority.snapshot()?.revision
@@ -115,7 +115,7 @@ test "vmix compat: a clip plays by itself once its rule is saved by an editor an
 }
 
 test "vmix compat: recordings of a live delay and events into the future end by themselves" {
-    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
         let presets = freemix.api.VmixPresets.new()
         // Each look at the delay finds a second more in it.
         assert vp_asked("VideoDelayStartRecording&Input=1", mut presets) == ""
@@ -142,7 +142,7 @@ test "vmix compat: recordings of a live delay and events into the future end by 
 }
 
 test "vmix compat: event lists, speeds of events and backward play" {
-    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
         let presets = freemix.api.VmixPresets.new()
         let a = vp_wire(DECK)
         // List 3 is the second bin of the library, and starts empty.

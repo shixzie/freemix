@@ -145,7 +145,7 @@ priv fn rig_open(outputs: Vec<str>, input: Option<str>, rate: freemix.types.Fram
         let (output, id) = match grant.target { .Input(n) => (false, n), .Output(n) => (true, n) }
         let config = freemix.io.bridge_config(grant.settings) catch { _ => fail MediaError { message: "fixture" } }
         b.lanes.push(BridgeLane {
-            output, id, key: grant.key(), config, sync: lane_sync(config, rate),
+            output, id, key: grant.key(), config, sync: lane_sync(config, rate), spare: lane_spares(config, rate),
             program: HelperProgram { path: "/adapter", stamp: std.sys.Fs.lstat("/adapter")? },
         })
     }
@@ -396,4 +396,28 @@ test "device bridge: grants are checked against the show and the adapter file be
         }
         assert open_device_bridge(freemix.devices.BridgeGrants {}, freemix.types.FPS_50)?.lanes.is_empty()
     }
+}
+
+test "device bridge: pictures that arrive unevenly around the tick are each shown once, and a faster device stays current" {
+    let rate = freemix.types.FPS_50
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(rig_ports(rate)) } {
+        let b = rig_open([], .Some("16x8@50:bgra"), rate)?
+        let format = freemix.model.default_video_format()
+        pump_device_bridge(mut b, 0)
+        pump_device_bridge(mut b, 1)
+        let shown: Vec<u64> = []
+        // One, two, none, two, none and so on: as many as ticks, never evenly.
+        for n in 0..20u64 {
+            for _ in 0..(if n == 0 { 1u64 } else { n % 2 * 2 }) {
+                BridgeRig.tick(1)
+                pump_device_bridge(mut b, n * 20 + 2)
+            }
+            if pull_device_input(mut b, 42, format, 960).picture is .Some(p) { shown.push(p.pts_ns.to_u64() / rate.frame_ns()) }
+        }
+        assert shown.len() == 20 && rig_status(b, 0).lost == 0
+        for i in 1..shown.len() { assert shown[i] == shown[i - 1] + 1 }
+    }
+    // Never more than one waits, and a device faster than the show leaves none.
+    assert lane_due(0, true) == 0 && lane_due(1, true) == 1 && lane_due(2, true) == 1 && lane_due(3, true) == 2
+    assert lane_due(2, false) == 2
 }

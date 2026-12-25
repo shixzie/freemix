@@ -1,0 +1,63 @@
+namespace freemix.vulkan
+
+/// The loader and the C library. Every `@indirect` call goes to an address that Vulkan's own `vkGetInstanceProcAddr`
+/// gave for that name; handles are 64 bits wide on every target we build for.
+pub extern service VulkanSys {
+    priv fn vs_open(path: std.ffi.CStr, mode: i32) -> u64 = "dlopen";
+    priv fn vs_symbol(image: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn vs_memory(count: u64, size: u64) -> u64 = "calloc";
+    priv fn vs_free(at: u64) = "free";
+    priv fn vs_put(to: u64, @ptr from: [u8], count: u64) -> u64 = "memcpy";
+    priv fn vs_get(@ptr mut out: [u8], from: u64, count: u64) -> u64 = "memmove";
+
+    /// vkGetInstanceProcAddr.
+    @indirect priv fn vs_proc(code: u64, instance: u64, name: std.ffi.CStr) -> u64;
+    /// vkCreateInstance.
+    @indirect priv fn vs_instance(code: u64, info: u64, allocator: u64, @ptr mut out: [u64]) -> i32;
+    /// vkEnumeratePhysicalDevices.
+    @indirect priv fn vs_devices(code: u64, instance: u64, @ptr mut count: [u32], out: u64) -> i32;
+    /// vkGetPhysicalDeviceProperties and ...MemoryProperties.
+    @indirect priv fn vs_describe(code: u64, device: u64, out: u64);
+    /// vkGetPhysicalDeviceQueueFamilyProperties.
+    @indirect priv fn vs_families(code: u64, device: u64, @ptr mut count: [u32], out: u64);
+    /// Every vkCreate..., and vkAllocateMemory: (parent, info, allocator, out).
+    @indirect priv fn vs_create(code: u64, parent: u64, info: u64, allocator: u64, @ptr mut out: [u64]) -> i32;
+    /// vkAllocateDescriptorSets and vkAllocateCommandBuffers.
+    @indirect priv fn vs_allocate(code: u64, device: u64, info: u64, @ptr mut out: [u64]) -> i32;
+    /// Every vkDestroy... of a child, and vkFreeMemory.
+    @indirect priv fn vs_destroy(code: u64, parent: u64, child: u64, allocator: u64);
+    /// vkDestroyInstance and vkDestroyDevice.
+    @indirect priv fn vs_end(code: u64, handle: u64, allocator: u64);
+    /// vkGetDeviceQueue.
+    @indirect priv fn vs_queue(code: u64, device: u64, family: u32, index: u32, @ptr mut out: [u64]);
+    /// vkGetBufferMemoryRequirements.
+    @indirect priv fn vs_needs(code: u64, device: u64, buffer: u64, @ptr mut out: [u64]);
+    /// vkBindBufferMemory.
+    @indirect priv fn vs_bind(code: u64, device: u64, buffer: u64, memory: u64, offset: u64) -> i32;
+    /// vkMapMemory.
+    @indirect priv fn vs_map(code: u64, device: u64, memory: u64, offset: u64, size: u64, flags: u32, @ptr mut out: [u64]) -> i32;
+    /// vkCreateComputePipelines.
+    @indirect priv fn vs_pipelines(code: u64, device: u64, cache: u64, count: u32, infos: u64, allocator: u64, @ptr mut out: [u64]) -> i32;
+    /// vkUpdateDescriptorSets.
+    @indirect priv fn vs_update(code: u64, device: u64, writes: u32, write: u64, copies: u32, copy: u64);
+    /// vkBeginCommandBuffer.
+    @indirect priv fn vs_begin(code: u64, commands: u64, info: u64) -> i32;
+    /// vkEndCommandBuffer and vkDeviceWaitIdle.
+    @indirect priv fn vs_plain(code: u64, handle: u64) -> i32;
+    /// vkCmdBindPipeline.
+    @indirect priv fn vs_use(code: u64, commands: u64, point: u32, pipeline: u64);
+    /// vkCmdBindDescriptorSets.
+    @indirect priv fn vs_sets(code: u64, commands: u64, point: u32, layout: u64, first: u32, count: u32, sets: u64, dynamic: u32, offsets: u64);
+    /// vkCmdPushConstants.
+    @indirect priv fn vs_push(code: u64, commands: u64, layout: u64, stages: u32, offset: u32, size: u32, values: u64);
+    /// vkCmdDispatch.
+    @indirect priv fn vs_dispatch(code: u64, commands: u64, x: u32, y: u32, z: u32);
+    /// vkCmdPipelineBarrier.
+    @indirect priv fn vs_barrier(code: u64, commands: u64, from: u32, to: u32, flags: u32, count: u32, barriers: u64, buffers: u32, buffer: u64, images: u32, image: u64);
+    /// vkQueueSubmit.
+    @indirect priv fn vs_submit(code: u64, queue: u64, count: u32, submits: u64, fence: u64) -> i32;
+    /// vkWaitForFences.
+    @indirect priv fn vs_wait(code: u64, device: u64, count: u32, fences: u64, all: u32, timeout_ns: u64) -> i32;
+    /// vkResetFences.
+    @indirect priv fn vs_reset(code: u64, device: u64, count: u32, fences: u64) -> i32;
+}

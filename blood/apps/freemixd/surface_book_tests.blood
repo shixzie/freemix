@@ -32,7 +32,7 @@ test "surface profiles: a first controller is learned and bound in a running dae
                 std.sys.Clock.Test.advance(std.time.millis(500))
                 su_turn(1)
                 let first = sb_ask(.List { from: 0 }, 34)?
-                assert first.ports == .Some(["X-Touch"]) && first.profiles.len() == 8 && first.devices.is_empty() && first.file == "saved"
+                assert first.ports == .Some(["X-Touch"]) && first.profiles.len() == 9 && first.devices.is_empty() && first.file == "saved"
                 // Moving a control tells what it is, and moves nothing.
                 let before = SuStage.view().revision
                 assert sb_ask(.Learn { midi: "X-Touch" }, 35)?.learning == .Some("X-Touch")
@@ -63,6 +63,18 @@ test "surface profiles: a first controller is learned and bound in a running dae
                 su_turn(61)
                 su_turn(62)
                 assert su_master().gain_millidb == freemix.automation.surface_gain(100 * 128, 16_383, -60_000, 12_000)
+                // Let go, the fader stands where the show has it. It is told again only when asked for.
+                MidiSim.play(1, [0x90u8, 105, 0])
+                for frame in 63u64..75 {
+                    std.sys.Clock.Test.advance(std.time.millis(100))
+                    su_turn(frame)
+                }
+                let _ = MidiSim.sent()
+                su_turn(75)
+                assert MidiSim.sent().is_empty()
+                let _ = sb_ask(.Refresh, 1_990)?
+                su_turn(76)
+                assert !MidiSim.sent().is_empty()
                 // The worker writes what the next start reads.
                 assert SurfaceBook.store() && !SurfaceBook.store()
                 assert sb_ask(.List { from: 0 }, 2_000)?.file == "saved"

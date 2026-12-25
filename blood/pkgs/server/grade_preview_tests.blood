@@ -27,7 +27,7 @@ priv fn gph_answer(core: ServerCore, index: u64, id: str, bytes: u64) -> GradePr
 }
 
 /// Accepts everything but the request "busy".
-priv layer GradeHostStub: GradePreviewHost {
+priv layer GradeHostStub: ShowHost {
     fn begin_grade_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradePreviewRequest, now_ms: u64)
         -> Option<freemix.protocol.GradePreviewFault> {
         if request.request_id == "busy" { .Some(.Busy) } else { .None }

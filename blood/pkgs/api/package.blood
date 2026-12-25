@@ -7,7 +7,6 @@ Package {
         Dep { name: "freemix.server" }
         Dep { name: "freemix.color" }
         Dep { name: "freemix.model" }
-        Dep { name: "freemix.playback" }
         Dep { name: "freemix.engine" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

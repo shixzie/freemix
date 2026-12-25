@@ -144,6 +144,7 @@ pub fn title_plan(show: freemix.engine.ShowState, cmd: freemix.protocol.TitleCom
             }
             .Ok(ControlCommandPlan { commands: [.OverlayOff { channel }] })
         },
+        .Animate { out, .. } => .Ok(ControlCommandPlan { commands: [.TitleAnimate { input, out }] }),
     }
 }
 

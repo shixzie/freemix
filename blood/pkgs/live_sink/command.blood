@@ -107,9 +107,9 @@ priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
         }
         .Srt { host, port, mode, latency_ms, passphrase, .. } => {
             let role = match mode { .Caller => "caller", .Listener => "listener", .Rendezvous => "rendezvous" }
-            let url = "srt://${host}:${port}?mode=${role}&transtype=live&pkt_size=1316&latency=${latency_ms * 1000}"
+            let url = "srt://${host}:${port}?mode=${role}&transtype=live&pkt_size=1316&latency=${latency_ms * 1000}${srt_send_query(spec, latency_ms)}"
             if passphrase is .Some(_) { url.push("&pbkeylen=${spec.srt_key_bytes}&enforced_encryption=1") }
-            add(mut args, ["-f", "mpegts", url])
+            add(mut args, ["-muxrate", "${srt_mux_kbps(spec)}k", "-f", "mpegts", url])
         }
     }
 }
@@ -171,7 +171,7 @@ priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkE
     add_deep_tags(mut args, spec)
     add(mut args, [
         "-b:v", "${spec.video_kbps}k", "-maxrate:v", "${spec.video_kbps}k",
-        "-bufsize:v", "${spec.video_kbps * 2}k", "-g", "${gop}",
+        "-bufsize:v", "${if spec.target is .Srt { .. } { srt_burst_kbits(spec) } else { spec.video_kbps * 2 }}k", "-g", "${gop}",
         "-force_key_frames", "expr:gte(t,n_forced*${spec.keyframe_s})",
     ])
     if spec.tracks is .Some(tracks) { add_track_codecs(mut args, tracks, spec.audio_kbps) } else {

@@ -64,10 +64,16 @@ pub struct AlertLaunch {
     priv webhook: Option<AlertWebhook> = .None
     /// As the file has it, to write it back.
     priv saved_webhook: Option<AlertFileWebhook> = .None
+    /// Alerts of earlier runs, oldest first.
+    priv past: Vec<freemix.protocol.PastAlert> = []
     /// Names of the options this daemon was started with, never their values.
     pub options: Vec<str> = []
+    /// Secrets of the environment, for the search through a support bundle.
+    priv secrets: Vec<str> = []
     /// What the installed FFmpeg was found to do, as JSON, with native media.
     pub tools: str = ""
+    /// Where vMix functions may write, if anywhere.
+    pub files: Option<str> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -140,7 +146,9 @@ pub fn load_alerts(path: str, bundle: str, keys: StaticDigests) -> AlertLaunch n
         FeedManifestError.TooLarge => fail AlertFileError.TooLarge
         _ => fail AlertFileError.Unreadable
     }
-    plan_alerts(path, bytes.view_of(), keys)?
+    let launch = plan_alerts(path, bytes.view_of(), keys)?
+    launch.past = load_alert_history(path)
+    launch
 }
 
 /// Only what differs from the defaults, so later versions can improve those.
@@ -159,4 +167,29 @@ priv fn save_alerts(launch: AlertLaunch, rules: [freemix.protocol.AlertRuleConfi
     let .Some(path) = launch.path else { return false }
     let text = alert_file_text(launch, rules)
     (try std.sys.Fs.write_durable(path, text, .Stable)).is_ok()
+}
+
+/// Beside the alert file. It names rules and times only.
+priv const ALERT_HISTORY_SUFFIX: str = ".history"
+priv const MAX_ALERT_HISTORY_BYTES: u64 = 64 * 1_024
+
+@derive(std.Json)
+priv struct AlertHistoryFile { version: u32 = 1, alerts: Vec<freemix.protocol.PastAlert> = [] }
+
+/// The newest ones. A missing or damaged file is an empty history: it must not keep the show from starting.
+priv fn load_alert_history(path: str) -> Vec<freemix.protocol.PastAlert> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("${path}${ALERT_HISTORY_SUFFIX}", MAX_ALERT_HISTORY_BYTES) catch { _ => return [] }
+    let file = std.json.decode_bytes<AlertHistoryFile>(bytes.view_of()) catch { _ => return [] }
+    if file.version != 1 { return [] }
+    let from = file.alerts.len().saturating_sub(freemix.protocol.MAX_PAST_ALERTS)
+    file.alerts[from..].to_vec()
+}
+
+/// Replaces the file with the newest alerts of all runs; an error leaves the old one.
+priv fn save_alert_history(launch: AlertLaunch, now: [freemix.protocol.PastAlert]) -> bool needs { std.sys.Fs } {
+    let .Some(path) = launch.path else { return false }
+    let all = launch.past.clone()
+    for a in now { all.push(a) }
+    let from = all.len().saturating_sub(freemix.protocol.MAX_PAST_ALERTS)
+    (try std.sys.Fs.write_durable("${path}${ALERT_HISTORY_SUFFIX}", "${std.json.encode(AlertHistoryFile { alerts: all[from..].to_vec() })}\n", .Stable)).is_ok()
 }

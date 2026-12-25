@@ -1,0 +1,30 @@
+namespace freemix.protocol
+
+// The streaming service a target belongs to, as far as its host tells, and where the target differs from
+// what that service publishes. It never holds the address: that stays in the project.
+
+@derive(Eq, Show, std.Json)
+pub struct StreamServiceStatus {
+    /// `youtube`, `twitch` and so on.
+    pub id: str
+    pub name: str
+    /// The day the service's page was read, as 2026-12-24.
+    pub published: str
+    /// Its pages disagree, or only others say it.
+    pub unverified: bool = false
+    /// `too_slow:2500:5000` and the like, from `freemix.model.StreamServiceNote.token`.
+    pub differs: Vec<str> = []
+}
+
+pub const MAX_STREAM_SERVICE_NOTES: u64 = 16
+
+pub fn StreamServiceStatus.is_valid(s: StreamServiceStatus) -> bool {
+    if s.id.is_empty() || s.id.len() > 32 || s.name.is_empty() || s.name.len() > 64 || s.published.len() != 10 { return false }
+    if !no_control_bytes(s.id) || !no_control_bytes(s.name) || !no_control_bytes(s.published) { return false }
+    if s.differs.len() > MAX_STREAM_SERVICE_NOTES { return false }
+    for note in s.differs {
+        if note.is_empty() || note.len() > 64 { return false }
+        for b in std.bytes.of_str(note) { if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == ':') { return false } }
+    }
+    true
+}

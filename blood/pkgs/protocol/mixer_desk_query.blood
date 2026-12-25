@@ -49,6 +49,12 @@ pub struct MixerDeskMessage {
     /// Every silenced strip of the desk, in input order, also in every page.
     /// Not beside a patch.
     @std.Json(omit_empty: true) pub heard: Vec<MixerHeard> = []
+    /// Microphone gain sharing, also in every page. Absent without groups and
+    /// beside a patch.
+    @std.Json(omit_empty: true) pub shares: Option<MixerShares> = Option.None
+    /// The true-peak ceilings of the outputs, also in every page. Absent beside
+    /// a patch. An output without a row has none.
+    @std.Json(omit_empty: true) pub ceilings: Option<Vec<OutputCeilingState>> = Option.None
     pub reply: MixerReply
 }
 
@@ -78,6 +84,8 @@ pub fn MixerDeskMessage.validate(msg: MixerDeskMessage) fails { WireError } {
         if msg.groups[i].group.to_u64() != i + 1 { fail bad_mixer("groups") }
     }
     check_heard(msg.heard)?
+    if msg.shares is .Some(shares) { shares.validate()? }
+    if msg.ceilings is .Some(rows) { check_ceilings(rows)? }
     match msg.reply {
         .Strips { offset, total, soloed, strips } => {
             check_mixer_page("strips", offset, total, strips.len(), MAX_MIXER_STRIPS)?
@@ -119,6 +127,9 @@ pub struct MixerDeskView {
     pub buses: Vec<MixerBusState> = []
     /// As the newest page said. No event carries it: see `heed`.
     pub heard: Vec<MixerHeard> = []
+    pub shares: Option<MixerShares> = .None
+    /// `None` until a page said.
+    pub ceilings: Option<Vec<OutputCeilingState>> = .None
     priv strip_total: Option<u32> = .None
     priv bus_total: Option<u32> = .None
 }
@@ -147,6 +158,8 @@ priv fn MixerDeskView.reset(mut view: MixerDeskView, revision: u64) {
     view.strips = []
     view.buses = []
     view.heard = []
+    view.shares = .None
+    view.ceilings = .None
     view.strip_total = .None
     view.bus_total = .None
 }
@@ -205,6 +218,7 @@ pub fn MixerDeskView.observe(mut view: MixerDeskView, server: ServerIdentity, re
             .Master { state } => if view.master.is_some() { view.master = .Some(state) },
             .Aux { state } => for row in mut view.auxiliary { if row.aux == state.aux { row = state.clone() } },
             .Group { state } => for row in mut view.groups { if row.group == state.group { row = state.clone() } },
+            .Ceilings { rows } => if view.ceilings.is_some() { view.ceilings = .Some(rows.clone()) },
             .Stale => {
                 view.reset(revision)
                 return true
@@ -247,5 +261,7 @@ pub fn MixerDeskView.install(mut view: MixerDeskView, message: MixerDeskMessage)
     view.auxiliary = message.auxiliary.clone()
     view.groups = message.groups.clone()
     view.heard = message.heard.clone()
+    view.shares = message.shares.clone()
+    view.ceilings = message.ceilings.clone()
     true
 }

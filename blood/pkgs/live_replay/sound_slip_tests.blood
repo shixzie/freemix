@@ -1,0 +1,28 @@
+namespace freemix.live_replay
+
+/// Two tones that together repeat only after a long time.
+priv fn wave(at: i64) -> f32 { (at.to_f64() * 0.1152).sin().to_f32() * 0.2 + (at.to_f64() * 0.0211).sin().to_f32() * 0.1 }
+
+test "a second decoder's sound is laid onto the first one's, to the sample" {
+    for slip in [0i64, 1, -1, 31, -32, 48, -70, 96] {
+        let known: Vec<f32> = []
+        let fresh: Vec<f32> = []
+        for i in 0i64..1600 { for _ in 0..2 {
+            known.push(wave(i + 500))
+            fresh.push(wave(i + 500 - slip))
+        } }
+        assert sound_slip(known, fresh) == slip
+    }
+    // Silence and other sound stay where they are.
+    let quiet: Vec<f32> = Vec.filled(3200, 0.0f32)
+    assert sound_slip(quiet, quiet) == 0
+    let other: Vec<f32> = []
+    let seed = 7u64
+    for _ in 0..3200 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        other.push((seed % 1000).to_f32() / 1000.0 - 0.5)
+    }
+    let known: Vec<f32> = []
+    for i in 0i64..1600 { for _ in 0..2 { known.push(wave(i)) } }
+    assert sound_slip(known, other) == 0
+}

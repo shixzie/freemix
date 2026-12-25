@@ -256,10 +256,13 @@ pub struct StreamStatusSample {
     @std.Json(omit_empty: true) pub srt: Option<StreamSrtStatus> = .None,
     /// Only for an adaptive stream.
     @std.Json(omit_empty: true) pub renditions: Vec<StreamRendition> = [],
+    /// Only for a server of a streaming service that is known here.
+    @std.Json(omit_empty: true) pub service: Option<StreamServiceStatus> = .None,
 }
 
 pub fn StreamStatusSample.is_valid(sample: StreamStatusSample) -> bool {
     if !stream_renditions_valid(sample.renditions) { return false }
+    if sample.service is .Some(service) && !service.is_valid() { return false }
     match sample.local {
         .None => true,
         .Some(local) => StreamLocalStatus.is_valid(local),
@@ -330,6 +333,22 @@ pub fn RecorderRealizedState.from_token(token: str) -> Option<RecorderRealizedSt
     }
 }
 
+/// How far a take is on its disk. The encoder hands over whole fragments, and only what is synced counts.
+@derive(Eq, Show, std.Json)
+pub struct RecordingTake {
+    /// Counts from the daemon's launch.
+    pub number: u64
+    /// Its files are there. Until then the start can still be refused.
+    pub opened: bool = false
+    /// Why the start was refused: `file_exists`, `no_permission`, `no_space` or `storage`.
+    @std.Json(omit_empty: true) pub refused: Option<str> = .None
+    pub synced_ms: u64 = 0
+    /// Waits for the disk.
+    pub unsynced_ms: u64 = 0
+    /// Frames that the disk was too slow for. They are missing in the files, whose time runs on.
+    pub lost_frames: u64 = 0
+}
+
 /// One recorder slot's realized state.
 @derive(Eq, Show, std.Json)
 pub struct RecorderStatusSample {
@@ -341,6 +360,7 @@ pub struct RecorderStatusSample {
     pub remaining_seconds: Option<u64>,
     /// Pictures this take has lost so far. The file repeats the one before, so its length is right.
     pub dropped_frames: u64 = 0,
+    @std.Json(omit_empty: true) pub take: Option<RecordingTake> = .None,
 }
 
 pub fn RecorderStatusSample.is_valid(sample: RecorderStatusSample) -> bool {
@@ -664,7 +684,7 @@ pub fn DocumentFormat.from_token(token: str) -> Option<DocumentFormat> {
 /// Most `paged_state` records that follow one snapshot.
 pub const MAX_PAGED_STATES: u16 = 64
 /// Most pages a paged source may report.
-pub const MAX_PAGED_PAGES: u32 = 10_000
+pub const MAX_PAGED_PAGES: u32 = 16_384
 /// Longest document title, in UTF-8 bytes.
 pub const MAX_PAGED_TITLE_BYTES: u64 = 128
 /// Longest presenter notes text for one page, in UTF-8 bytes.

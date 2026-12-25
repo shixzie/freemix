@@ -7,14 +7,16 @@ namespace freemix_cli_main
 
 priv const AGENT_CODE_HELP: str = r#"Write a short program in this subset of JavaScript. Send statements, not a function.
 
-const show = await fm.show.get({});
+const show = await tools.show.get({});
 if (show.program === null) throw new Error("no program");
-const { items } = await fm.inputs.list({ limit: 5 });
+const { items } = await tools.inputs.list({ limit: 5 });
 return { program: show.program, live: items.filter(i => i.live).map(i => i.name) };
 
 statement   const NAME = value;  const { a, b: c } = value;  let NAME = value;  NAME = value;
             if (value) ... else ...   return value;   throw new Error(text);   { ... }
-call        await fm.domain.method({ field: value })   One object, written in place. Not in callbacks.
+call        await tools.namespace.method({ field: value })   One object, written in place. Not in callbacks.
+            await search("words") or search({ query, namespace, limit, offset, all, schema })
+result      return value, or the value of the last line
 value       "text"  'text'  `text ${value}`  12.5  true  false  null  undefined
             { a: value, name }   [value, value]   (value)
 member      value.name   value["name"]   list[0]   value?.name   list.length   text.length
@@ -29,7 +31,7 @@ A field that is undefined stops the call before it is sent.
 Calls run one at a time, in order, and are never retried. A failure stops the program and lists
 the changes already accepted in "completed". Do not send those again.
 Answers {"result": returned value, "completed": [receipts of accepted changes], "calls": count}.
-Limits: 16 KiB of code, 16 calls written out, 64 KiB of arguments per call, 256 KiB of result."#
+Limits: 64 KiB of code, 16 calls written out, 64 KiB of arguments per call, 256 KiB of result."#
 
 priv fn agent_code_help() -> str { AGENT_CODE_HELP }
 

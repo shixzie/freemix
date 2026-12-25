@@ -21,7 +21,7 @@ priv fn recorder_sample(d: DestinationStatus) -> freemix.protocol.RecorderStatus
         recorder: freemix.protocol.WireRecorderSlot { value: d.id.to_u8() },
         realized, elapsed_ms: if realized == .Recording { d.elapsed_ms } else { 0 },
         failure: if realized == .Failed { .Some(d.failure ?? freemix.protocol.OutputFailure.new(.Unknown)) } else { .None },
-        free_bytes: d.free_bytes, remaining_seconds: d.remaining_seconds, dropped_frames: d.dropped + d.repeated,
+        free_bytes: d.free_bytes, remaining_seconds: d.remaining_seconds, dropped_frames: d.dropped + d.repeated, take: d.recording.clone(),
     }
 }
 
@@ -35,6 +35,7 @@ priv fn stream_sample(d: DestinationStatus) -> freemix.protocol.StreamStatusSamp
         uptime_ms: if connected { d.elapsed_ms } else { 0 },
         bitrate_kbps: if connected { d.bitrate_kbps } else { 0 },
         failure: d.failure, local: d.local, srt: d.srt, renditions: d.renditions.clone(),
+        service: d.service.clone(),
     }
 }
 
@@ -80,6 +81,34 @@ priv fn publish_outputs(server: freemix.protocol.ServerIdentity, media: MediaSta
     }
 }
 
+priv fn recorder_news(mut live: MediaState) -> bool {
+    let news = false
+    for i in 0..live.destinations.len() {
+        let (take, open, refused) = {
+            let d = live.destinations[i]
+            if !d.recorder { continue }
+            // The status is made after the encoder's pump, so it may not know yet.
+            let .Some(shown) = d.status.recording else { continue }
+            if shown.number != d.take || shown.opened != d.opened || shown.refused.is_some() != d.refused.is_some() { continue }
+            if d.take == d.told_take && d.opened == d.told_open && d.refused.is_some() == d.told_refused { continue }
+            (d.take, d.opened, d.refused.is_some())
+        }
+        live.destinations[i].told_take = take
+        live.destinations[i].told_open = open
+        live.destinations[i].told_refused = refused
+        news = true
+    }
+    news
+}
+
+/// What a clock of this stream shows: nothing before its first connection, nor once it is given up.
+priv fn account_on_air(mut d: Destination, now_ms: u64) {
+    if d.status.kind != "stream" { return }
+    if d.status.state == "failed" { d.on_air_from_ms = .None }
+    else if d.on_air_from_ms.is_none() && d.status.state is "live" | "congested" { d.on_air_from_ms = .Some(now_ms) }
+    d.status.on_air_ms = if d.on_air_from_ms is .Some(from) { .Some(now_ms.saturating_sub(from)) } else { .None }
+}
+
 priv fn account_progress(mut d: Destination, now_ms: u64) {
     let .Some(started) = d.started_ms else { return }
     d.status.elapsed_ms = now_ms.saturating_sub(started)
@@ -97,6 +126,10 @@ priv fn failure_for(reason: freemix.live_sink.SinkFailure) -> freemix.protocol.O
         .Exited { .. } => .FfmpegExited,
         .Stalled => .StreamStalled,
         .Incomplete | .DrainTimeout | .Pipe | .Storage => .WriteError,
+        .DiskFull => .DiskFull,
+        .Exists => .Unknown,
+        .NoPermission => .FolderNotWritable,
+        .DiskBehind => .FellBehind,
         .Aborted => .InternalError,
     }
     let failure = freemix.protocol.OutputFailure.new(code)

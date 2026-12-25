@@ -44,6 +44,7 @@ priv fn list_edit_rows(slot: freemix.engine.ShowMediaList, lengths: [ListEditLen
             item: item.id, index: i.to_u32(), order: place.to_u32(), label: fallback.clone(), title: item.title.clone(), uri: .None,
             mark_in: item.mark_in, mark_out: item.mark_out,
             length: list_edit_file_length(lengths, slot.input, item.asset_uri), played_ms: .None,
+            transition: if item.transition is .Some(own) { .Some(list_edit_wire_transition(own)) } else { .None },
         }
         if editor {
             let name = freemix.model.media_input_name(item.asset_uri)

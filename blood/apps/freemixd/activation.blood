@@ -19,6 +19,7 @@ priv struct InputRoster {
     aliases: Vec<AliasBinding> = []
     /// Read once at launch.
     secrets: Vec<NetworkSecret> = []
+    gate: StreamGate = StreamGate {}
     admitted: AdmissionMount = AdmissionMount {}
 }
 

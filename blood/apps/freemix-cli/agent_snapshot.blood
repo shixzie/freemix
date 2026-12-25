@@ -65,12 +65,18 @@ priv struct AgentInputView {
     frozen: bool
     freeze: str
     freezeReason: Option<str>
+    /// Only of a virtual input.
+    look: Option<str>
     reload: bool
+    delayFrames: u32
 }
 
 priv fn agent_input_view(s: freemix.protocol.SnapshotMessage, row: freemix.protocol.InputStatus) -> AgentInputView {
     let frozen = s.frozen_inputs.contains(row.input)
+    let delayFrames = 0u32
+    for d in s.input_video_delays { if d.input == row.input { delayFrames = d.frames } }
     let freeze = freemix.protocol.input_freeze(frozen, s.freeze_states, row.input)
+    let look: Option<str> = if row.look is .Some(own) { .Some(freemix.routing.input_look_text(own)) } else { .None }
     let freezeReason: Option<str> = if freeze is .Declined(reason) { .Some(reason.token()) } else { .None }
     AgentInputView {
         id: "${row.input.value}", name: agent_display_name(row.name), category: agent_display_name(row.lifecycle.category),
@@ -78,7 +84,7 @@ priv fn agent_input_view(s: freemix.protocol.SnapshotMessage, row: freemix.proto
         preview: row.input == s.realized_preview, locked: s.edit_locks.project || s.edit_locks.is_input_locked(row.input),
         paused: row.lifecycle.paused, closed: row.lifecycle.closed, offline: row.lifecycle.offline.is_some(),
         preparing: row.lifecycle.preparing, frozen,
-        freeze: if freeze is .Declined(_) { "declined" } else { freeze.token() }, freezeReason, reload: s.media_reload.contains(row.input),
+        freeze: if freeze is .Declined(_) { "declined" } else { freeze.token() }, freezeReason, look, reload: s.media_reload.contains(row.input), delayFrames,
     }
 }
 
@@ -249,6 +255,7 @@ priv fn agent_snapshot_data(path: str, args: std.json.Value, s: freemix.protocol
             agent_value(AgentInputPage { items, total: s.inputs.len(), next })?
         },
         "overlays.list" => agent_value(agent_overlay_list(s))?,
+        "streams.services" => agent_value(agent_services())?,
         "mixes.list" => agent_value(agent_mix_list(s))?,
         "shortcuts.list" => agent_value(agent_shortcuts(s))?,
         "outputs.routes" => agent_value(agent_routes(s))?,
@@ -267,6 +274,15 @@ priv struct AgentRecorderView {
     remainingSeconds: Option<str> = .None
     /// Pictures lost in this take; its sound is whole.
     dropped: Option<str> = .None
+    /// The take, as `recorders.set` numbers it, and how its start went: `starting`, `recording` or `refused`.
+    take: Option<str> = .None
+    start: Option<str> = .None
+    /// Why the start was refused: `file_exists`, `no_permission`, `no_space` or `storage`.
+    refused: Option<str> = .None
+    /// What is safe on the disk, what waits for it, and the frames it was too slow for.
+    syncedMs: Option<str> = .None
+    unsyncedMs: Option<str> = .None
+    lostFrames: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -279,6 +295,11 @@ priv struct AgentStreamView {
     dropped: Option<str> = .None
     reconnects: Option<str> = .None
     bitrateKbps: Option<u32> = .None
+    /// Why it does not send, as a word, and what to do about it.
+    failure: Option<str> = .None
+    advice: Option<str> = .None
+    /// "YouTube, as published 2026-12-24".
+    service: Option<str> = .None
     renditions: Vec<AgentRenditionView> = []
 }
 
@@ -297,18 +318,30 @@ priv struct AgentRenditionView {
 @derive(std.Json)
 priv struct AgentOutputView { recorders: Vec<AgentRecorderView>, streams: Vec<AgentStreamView> }
 
+priv fn agent_recorder(mut r: AgentRecorderView, sample: freemix.protocol.RecorderStatusSample) {
+    r.state = .Some(sample.realized.token())
+    r.elapsedMs = .Some("${sample.elapsed_ms}")
+    r.remainingSeconds = agent_wide(sample.remaining_seconds)
+    r.dropped = .Some("${sample.dropped_frames}")
+    if sample.take is .Some(take) { agent_take(mut r, take) }
+}
+
+priv fn agent_take(mut r: AgentRecorderView, take: freemix.protocol.RecordingTake) {
+    let start = recording_start(take)
+    r.take = .Some("${start.take}")
+    r.start = .Some(start.state.clone())
+    r.refused = start.reason.clone()
+    r.syncedMs = .Some("${take.synced_ms}")
+    r.unsyncedMs = .Some("${take.unsynced_ms}")
+    r.lostFrames = .Some("${take.lost_frames}")
+}
+
 priv fn agent_output_data(s: freemix.protocol.SnapshotMessage, reports: RemoteReports) -> std.json.Value fails { AgentError } {
     let recorders: Vec<AgentRecorderView> = []
     let streams: Vec<AgentStreamView> = []
     for row in s.recordings {
         let r = AgentRecorderView { slot: row.recorder.value, requested: row.desired_active }
-        for sample in reports.recorders {
-            if sample.recorder != row.recorder { continue }
-            r.state = .Some(sample.realized.token())
-            r.elapsedMs = .Some("${sample.elapsed_ms}")
-            r.remainingSeconds = agent_wide(sample.remaining_seconds)
-            r.dropped = .Some("${sample.dropped_frames}")
-        }
+        for sample in reports.recorders { if sample.recorder == row.recorder { agent_recorder(mut r, sample) } }
         recorders.push(r)
     }
     for row in s.streams {
@@ -320,6 +353,11 @@ priv fn agent_output_data(s: freemix.protocol.SnapshotMessage, reports: RemoteRe
             r.dropped = .Some("${sample.dropped_pairs}")
             r.reconnects = .Some("${sample.reconnects}")
             r.bitrateKbps = .Some(sample.bitrate_kbps)
+            if sample.failure is .Some(failure) {
+                r.failure = .Some(failure.token())
+                r.advice = .Some(freemix.ui.output_failure_advice(failure.code).en.clone())
+            }
+            if sample.service is .Some(service) { r.service = .Some(freemix.ui.stream_service_words(service).en.clone()) }
             for x in sample.renditions {
                 r.renditions.push(AgentRenditionView {
                     size: if x.width == 0 { "sound" } else { "${x.width}x${x.height}" }, state: x.state.token(), published: x.published,

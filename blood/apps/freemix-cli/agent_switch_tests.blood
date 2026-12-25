@@ -76,20 +76,21 @@ test "agent switch: local search follows launch grants and advertises all mandat
     let empty = AgentAccess {}
     let args = asw_json(r#"{"query":"SWITCHER.CUT"}"#)?
     let hidden = agent_search(specs, empty, args)?
-    assert hidden.get("total")?.as_u64() == .Some(0)
-    let all = agent_search(specs, empty, asw_json(r#"{"query":"switcher.cut","all":true}"#)?)?
-    assert all.get("total")?.as_u64() == .Some(1)
+    assert mw_total(hidden) == 0
+    let all = agent_search(specs, empty, asw_json(r#"{"query":"switcher.cut","all":true,"schema":true}"#)?)?
+    assert mw_total(all) == 1
     let row = all.get("items")?.at(0)?
-    assert !agent_bool(row, "enabled")? && agent_bool(row, "write")?
-    let schema = row.get("inputSchema")?
+    let full = row.get("schema")?
+    assert agent_text(row, "disabled")?.contains("switch") && agent_bool(full, "write")?
+    let schema = full.get("input")?
     assert schema.get("required")?.encode() == r#"["project","log","revision","retryKey"]"#
     assert !agent_bool(schema, "additionalProperties")?
     let granted = AgentAccess { project: "1", grants: ["switch"] }
     let available = agent_search(specs, granted, args)?
-    assert agent_bool(available.get("items")?.at(0)?, "enabled")? && !agent_bool(available, "readOnly")?
+    assert available.get("items")?.at(0)?.get_view("disabled").is_none()
     let page = agent_search(specs, empty, asw_json(r#"{"limit":2}"#)?)?
-    assert page.get("next")?.as_u64() == .Some(2) && page.get("items")?.len() == 2
-    assert page.get("total")?.as_u64() == .Some(7)
+    assert page.get("next")?.get("offset")?.as_u64() == .Some(2) && page.get("items")?.len() == 2
+    assert mw_total(page) == 7
 }
 
 test "agent switch: duplicates even inside an array of objects and oversized input are refused" {

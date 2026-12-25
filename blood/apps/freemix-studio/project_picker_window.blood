@@ -261,7 +261,7 @@ priv fn drive_project_picker(mut d: ProjectPickerDrive, mut w: ProjectPickerWind
 /// nothing is remembered. When this returns, no project is locked, no file work
 /// runs and the window is closed. Main thread only.
 priv fn run_project_picker(recent: Option<str>) -> Option<Vec<str>>
-    needs { OutputKit, StudioWords, ProjectPanelKit, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { OutputsError } {
+    needs { freemix.vetting.FileTrial, OutputKit, StudioWords, ProjectPanelKit, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
         let pool = OutputKit.pool()

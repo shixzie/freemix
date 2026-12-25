@@ -18,8 +18,6 @@ priv struct AskWire { cut_sound: bool, cut_picture: bool }
 @derive(std.Json)
 priv struct StateWire { flags: u8, sound_term: u64, picture_term: u64, connected: bool, ended: bool }
 
-priv const PHASES: u64 = 4
-
 priv struct Producer {
     guest: freemix.guest.GuestId
     lobby: u64
@@ -35,6 +33,9 @@ priv struct Producer {
     last: Vec<u8> = []
     sounds: u64 = 0
     screens: u64 = 0
+    /// When the next picture for WebRTC is due, and how many there were.
+    draw_ms: u64 = 0
+    drawn: u64 = 0
     listed: bool = false
     /// From the removal to the last line.
     gone_ms: Option<u64> = .None
@@ -65,10 +66,40 @@ priv fn producer_allow(p: Producer, on: bool) needs { freemix.guest.GuestLobby }
         .Allow { guest: p.guest, allows: freemix.guest.LobbyAllows { audio: on, video: on } })
 }
 
+/// 25 pictures a second with a bar that moves, for guests over WebRTC. Gives back who gets them.
+priv fn producer_draw(mut p: Producer, returns: freemix.guest_media.ReturnDesk, lines: [freemix.guest.LobbyMedia], now_ms: u64) -> Vec<freemix.guest.GuestId> needs { std.sys.Clock } {
+    let (width, height) = (640u64, 360u64)
+    let asked = returns.asks(width, height, now_ms)
+    if now_ms < p.draw_ms { return asked.guests }
+    p.draw_ms = now_ms + 38
+    for ask in asked.draw {
+        let viewers: Vec<freemix.guest_media.ReturnViewer> = []
+        for m in lines {
+            if m.return_video == ask.source { viewers.push(freemix.guest_media.ReturnViewer { guest: m.guest, generation: m.generation, term: m.return_video_term }) }
+        }
+        if viewers.is_empty() { continue }
+        let rgba: Vec<u8> = Vec.filled<u8>(width * height * 4, 255)
+        let bar = p.drawn * 6 % width
+        for y in 0..height {
+            for x in 0..width {
+                let i = (y * width + x) * 4
+                rgba[i] = (x * 255 / width).to_u8()
+                rgba[i + 1] = (y * 255 / height).to_u8()
+                rgba[i + 2] = if x >= bar && x < bar + 24 { 255 } else { 40 }
+            }
+        }
+        p.drawn += 1
+        if returns.offer(freemix.guest_media.ReturnDrawn { source: ask.source, at_ms: std.sys.Clock.now() / 1_000_000, width, height, rgba, viewers }) { p.screens += 1 }
+    }
+    asked.guests
+}
+
 /// Every 10 ms or later: what the daemon does with a guest in its tick.
-priv fn producer_step(mut p: Producer, source: Source, now_ms: u64) needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.process.Processes } {
+priv fn producer_step(mut p: Producer, returns: freemix.guest_media.ReturnDesk, source: Source, now_ms: u64)
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Clock } {
     // The page asks for its link even now and then, so the seat stays taken by hand.
     let lines = freemix.guest.MediaLinks.lines()
+    let served = producer_draw(mut p, returns, lines, now_ms)
     let loud: u64 = 0
     let photo: Option<Vec<u8>> = .None
     for m in lines {
@@ -95,7 +126,7 @@ priv fn producer_step(mut p: Producer, source: Source, now_ms: u64) needs { free
                 let one = p.jpegs.view_of()[0..at + 2].to_vec()
                 p.jpegs.drop_front(at + 2)
                 at = 0
-                if freemix.guest.MediaLinks.give_screen(m.guest, m.generation, m.return_video_term, .Program, one) { p.screens += 1 }
+                if !served.contains(m.guest) && freemix.guest.MediaLinks.give_screen(m.guest, m.generation, m.return_video_term, .Program, one) { p.screens += 1 }
             }
             at += 1
         }
@@ -150,7 +181,7 @@ priv fn lobby_answer(mut p: Producer, asked: Asked) -> Reply
         "/v1/guest/media/rtc" => {
             let wire: Option<OfferWire> = (try std.json.decode<OfferWire>(asked.body)).ok()
             let .Some(w) = wire else { fail bad }
-            reply_json(std.json.encode(AnswerWire { answer: freemix.guest_media.GuestRtc.offer(key, w.offer)? }))
+            reply_json(std.json.encode(AnswerWire { answer: freemix.guest_media.GuestRtc.offer(key, w.offer, "127.0.0.1")? }))
         }
         "/v1/guest/media/rtc/state" => {
             let wire: Option<AskWire> = (try std.json.decode<AskWire>(asked.body)).ok()
@@ -230,7 +261,7 @@ priv const LOBBY_PAGE: str = """
     """
 
 /// Runs until the browser reported, or `seconds` passed. `udp` is closed by the worker.
-priv fn lobby_serve(options: Options, mut http: HttpSide, port: u16, ending: std.sync.Atomic<bool>) -> u8
+priv fn lobby_serve(options: Options, mut http: HttpSide, port: u16, ending: std.sync.Atomic<bool>, returns: freemix.guest_media.ReturnDesk) -> u8
     needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.guest_media.GuestRtc, freemix.process.Processes, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Fs } {
     let script = std.sys.Fs.read_text(options.script) catch { _ => { std.sys.Stdio.eprintln("probe: no script"); return 2 } }
     let worklet = std.sys.Fs.read_text(options.worklet) catch { _ => { std.sys.Stdio.eprintln("probe: no worklet"); return 2 } }
@@ -263,7 +294,7 @@ priv fn lobby_serve(options: Options, mut http: HttpSide, port: u16, ending: std
         }
         if now >= next {
             next = if next == 0 { now + 10 } else { next + 10 }
-            producer_step(mut p, source, now)
+            producer_step(mut p, returns, source, now)
             if now / 1000 != (now - std.num.min(now, 10)) / 1000 { print_line("{\"status\":${producer_line(p)}}") }
         }
         std.sys.Clock.sleep(std.time.millis(1))
@@ -285,19 +316,30 @@ priv fn lobby_main(options: Options, mut http: HttpSide, move fd: std.os.Fd, por
     needs { std.os.Libc, std.sys.ProcSys, freemix.process.Processes, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let ending = std.sync.Atomic.new(false)
     let raw = std.os.into_raw(move fd)
-    provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { freemix.guest_media.GuestRtc.Live } {
+    let returns = freemix.guest_media.ReturnDesk.new()
+    defer freemix.guest_media.ReturnDesk.release(move returns)
+    lobby_rooms(options, mut http, raw, port, ending, returns)
+}
+
+priv fn lobby_rooms(options: Options, mut http: HttpSide, raw: i32, port: u16, ending: std.sync.Atomic<bool>, returns: freemix.guest_media.ReturnDesk) -> u8
+    needs { std.os.Libc, std.sys.ProcSys, freemix.process.Processes, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { freemix.guest_media.GuestReturns.On(returns), freemix.guest_media.GuestRtc.Live } {
         scope {
             let worker = fork {
                 provide { std.sys.Env.Snapshot } { provide { freemix.process.Processes.Posix } { lobby_worker(raw, port, options.no_rtc, ending) } }
             }
-            let code = lobby_serve(options, mut http, port, ending)
-            if std.tasks.Task.join(move worker).is_err() { 4 } else { code }
+            let encoder = fork {
+                provide { std.sys.Env.Snapshot } { provide { freemix.process.Processes.Posix } { freemix.guest_media.guest_returns_serve(ending) } }
+            }
+            let code = lobby_serve(options, mut http, port, ending, returns)
+            let encoded = std.tasks.Task.join(move encoder).is_ok()
+            if std.tasks.Task.join(move worker).is_err() || !encoded { 4 } else { code }
         }
     } } }
 }
 
 priv fn lobby_worker(raw: i32, port: u16, off: bool, ending: std.sync.Atomic<bool>)
-    needs { freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    needs { freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let fd: std.os.Fd = std.os.from_raw(raw)
     if off {
         std.sys.Net.close_quiet(move fd)

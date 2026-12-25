@@ -1,13 +1,15 @@
 namespace freemix.routing
 
 pub const MIC_DESK_USAGE: str = "mic show | config | group NUMBER NAME [OPTION...] | set NUMBER OPTION... | on|off|delete NUMBER | assign INPUT NUMBER [weight=X] [priority=0..255] [on|off] | unassign INPUT | reset"
-pub const MIC_DESK_OPTION_USAGE: str = "OPTION = name=TEXT, response=MS (1..2000), hold=MS (0..5000), threshold=DB (-96..0), duck=DB (-96..0, -96 closes), silence=hold|even. Group numbers are 1..8 and weights 0.001..16"
+pub const MIC_DESK_OPTION_USAGE: str = "OPTION = name=TEXT, response=MS (1..2000), attack=MS (1..2000, 0 none), hold=MS (0..5000), threshold=DB (-96..0), duck=DB (-96..0, -96 closes), silence=hold|even. Group numbers are 1..8 and weights 0.001..16"
 
 /// Settings that were typed; the others keep what the group has.
 @derive(Eq, Show)
 pub struct MicGroupOptions {
     pub name: Option<str> = .None
     pub response_us: Option<u64> = .None
+    /// Zero for none.
+    pub attack_us: Option<u64> = .None
     pub hold_us: Option<u64> = .None
     pub threshold_millidb: Option<i64> = .None
     pub priority_duck_millidb: Option<i64> = .None
@@ -36,6 +38,7 @@ pub fn MicDeskAction.reads(action: MicDeskAction) -> bool { action is .Show | .C
 priv fn with_mic_options(group: freemix.protocol.MicDeskGroup, o: MicGroupOptions) -> freemix.protocol.MicDeskGroup {
     freemix.protocol.MicDeskGroup {
         name: if o.name is .Some(name) { name.clone() } else { group.name.clone() },
+        attack_us: if o.attack_us is .Some(us) { if us == 0 { Option.None } else { Option.Some(us) } } else { group.attack_us },
         response_us: o.response_us ?? group.response_us, hold_us: o.hold_us ?? group.hold_us,
         threshold_millidb: o.threshold_millidb ?? group.threshold_millidb,
         priority_duck_millidb: o.priority_duck_millidb ?? group.priority_duck_millidb,
@@ -51,7 +54,7 @@ pub fn MicDeskAction.command(action: MicDeskAction, seen: freemix.protocol.MicDe
         .Show | .Config => return .None,
         .Create { number, options } => {
             if seen.group(number).is_some() { fail problem("microphone group ${number} exists; use `mic set`") }
-            .SetGroup { group: with_mic_options(freemix.protocol.MicDeskGroup { number }, options) }
+            .SetGroup { group: with_mic_options(freemix.protocol.MicDeskGroup { number, attack_us: .Some(freemix.protocol.NEW_MIC_DESK_ATTACK_US) }, options) }
         },
         .Set { number, options } => .SetGroup { group: with_mic_options(mic_seen(seen, number)?, options) },
         .Enable { number, enabled } => {
@@ -114,6 +117,11 @@ priv fn mic_options(args: [str]) -> MicGroupOptions fails { Usage } {
         match pair.before {
             "name" if o.name.is_none() => o.name = .Some(value),
             "response" if o.response_us.is_none() => o.response_us = .Some(mic_milli(value, "response in ms", 1, 2000)?.to_u64()),
+            "attack" if o.attack_us.is_none() => {
+                let us = mic_milli(value, "attack in ms", 0, 2000)?.to_u64()
+                if us > 0 && us < freemix.protocol.MIN_MIC_DESK_RESPONSE_US { fail problem(MIC_DESK_OPTION_USAGE) }
+                o.attack_us = .Some(us)
+            },
             "hold" if o.hold_us.is_none() => o.hold_us = .Some(mic_milli(value, "hold in ms", 0, 5000)?.to_u64()),
             "threshold" if o.threshold_millidb.is_none() => o.threshold_millidb = .Some(mic_milli(value, "threshold in dB", -96, 0)?),
             "duck" if o.priority_duck_millidb.is_none() => o.priority_duck_millidb = .Some(mic_milli(value, "duck in dB", -96, 0)?),
@@ -194,7 +202,7 @@ pub fn mic_desk_text(message: freemix.protocol.MicDeskMessage) -> str {
     let out = ""
     for g in message.config.groups {
         out.push("mic group ${g.number} ${std.json.encode(g.name)} ${if g.enabled { "on" } else { "off" }}")
-        out.push(" response=${mic_milli_text(g.response_us.to_i64())} hold=${mic_milli_text(g.hold_us.to_i64())}")
+        out.push(" response=${mic_milli_text(g.response_us.to_i64())}${if g.attack_us is .Some(us) { " attack=${mic_milli_text(us.to_i64())}" } else { "" }} hold=${mic_milli_text(g.hold_us.to_i64())}")
         out.push(" threshold=${mic_milli_text(g.threshold_millidb)} duck=${mic_milli_text(g.priority_duck_millidb)}")
         out.push(" silence=${if g.hold_last { "hold" } else { "even" }}")
         if message.live is .Some(live) {

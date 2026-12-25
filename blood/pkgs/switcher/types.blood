@@ -513,6 +513,7 @@ pub enum SwitcherEvent {
     OverlayTaken { channel: u8, source: freemix.types.InputId }
     OverlayUpdated { channel: u8, source: freemix.types.InputId }
     OverlayTurnedOff { channel: u8 }
+    OverlayPreviewed { channel: u8, source: Option<freemix.types.InputId> }
     OverlayTransitionConfigured { channel: u8, transition: OverlayTransitionKind, duration_frames: u32 }
     OverlayAppearanceConfigured { channel: u8, position: OverlayPositionPreset, border: OverlayBorderPreset }
     OverlayQueued { channel: u8, source: freemix.types.InputId, depth: u64 }
@@ -573,6 +574,8 @@ pub enum SwitcherCommand {
     RequestOverlayTake { channel: u8, source: freemix.types.InputId }
     UpdateOverlay { channel: u8, source: freemix.types.InputId }
     OverlayOff { channel: u8 }
+    /// Over the Preview picture only. None takes it away.
+    PreviewOverlay { channel: u8, source: Option<freemix.types.InputId> }
     RequestOverlayOff { channel: u8 }
     RequestOverlayOffAfter { channel: u8, frames: u32 }
     ConfigureOverlayTransition { channel: u8, transition: OverlayTransitionKind, duration_frames: u32 }

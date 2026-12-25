@@ -1,0 +1,74 @@
+namespace freemixd_main
+
+priv const GATE_KEY: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn gate_ip(text: str) -> std.sys.IpAddr fails { std.Malformed } { std.sys.IpAddr.parse(text)? }
+
+priv fn gate_login(own: str, key: str = GATE_KEY) -> str {
+    let plain = "freemix:${key}${std.enc.hex_str(std.bytes.of_str(own).view_of())}"
+    "Proxy-Authorization: Basic ${std.enc.base64_str(std.bytes.of_str(plain).view_of(), .Standard)}\r\n"
+}
+
+test "hostile: a stream leads only to its own server, public ones and those the operator allowed" {
+    let own = "cam.example:80"
+    for bad in ["127.0.0.1", "0.0.0.0", "169.254.169.254", "10.0.0.8", "172.16.0.1", "192.168.1.1", "100.64.0.1", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "64:ff9b::7f00:1", "224.0.0.1"] {
+        assert gate_allows("other.example:80", own, [], [gate_ip(bad)?]).is_empty()
+        // One private address among public ones refuses the name.
+        assert gate_allows("other.example:80", own, [], [gate_ip("93.184.216.34")?, gate_ip(bad)?]).is_empty()
+    }
+    assert gate_allows("other.example:80", own, [], [gate_ip("93.184.216.34")?]).len() == 1
+    assert gate_allows("other.example:80", own, [], []).is_empty()
+    assert gate_allows("nas:8080", own, ["nas:8080"], [gate_ip("10.0.0.8")?]).len() == 1
+    assert gate_allows("nas:8081", own, ["nas:8080"], [gate_ip("10.0.0.8")?]).is_empty()
+    // The input's own server may be on the station's network, on its own port.
+    assert gate_allows(own, own, [], [gate_ip("192.168.1.9")?]).len() == 1
+    assert gate_allows("cam.example:22", own, [], [gate_ip("192.168.1.9")?]).is_empty()
+    assert gate_allows("127.0.0.1:80", "127.0.0.1:80", [], [gate_ip("127.0.0.1")?]).len() == 1
+    assert gate_allows("[::1]:80", "[::1]:80", [], [gate_ip("::1")?]).len() == 1
+    // But the owner of a name must not turn it to this computer later.
+    for near in ["127.0.0.1", "169.254.169.254", "::1", "fe80::1", "::ffff:169.254.169.254"] {
+        assert gate_allows(own, own, [], [gate_ip(near)?]).is_empty()
+    }
+}
+
+test "hostile: the stream gate opens nothing without its password, and only GET and CONNECT" {
+    let own = "cam.example:80"
+    let line = "GET http://cam.example/live/a.m3u8 HTTP/1.1\r\nHost: cam.example\r\n"
+    assert gate_ask("${line}\r\n", GATE_KEY) == .No(407)
+    assert gate_ask("${line}${gate_login(own, "f${GATE_KEY[1..]}")}\r\n", GATE_KEY) == .No(407)
+    assert gate_ask("${line}${gate_login(own)}\r\n", "") == .No(407)
+    assert gate_ask("${line}Proxy-Authorization: Basic !!\r\n\r\n", GATE_KEY) == .No(407)
+    assert gate_ask(line, GATE_KEY) == .More
+    assert gate_ask(std.text.repeat("x", GATE_HEAD_BYTES), GATE_KEY) == .No(431)
+    for (ask, status) in [("POST http://a/ HTTP/1.1", 405u16), ("GET ftp://a/ HTTP/1.1", 405), ("GET /x HTTP/1.1", 405), ("GET http://a b/ HTTP/1.1", 400), ("CONNECT a HTTP/1.1", 400),
+        ("CONNECT a:0 HTTP/1.1", 400), ("CONNECT a:65536 HTTP/1.1", 400), ("GET http://u@a/ HTTP/1.1", 400), ("GET http://a%2e/ HTTP/1.1", 400)] {
+        assert gate_ask("${ask}\r\n${gate_login(own)}\r\n", GATE_KEY) == .No(status)
+    }
+}
+
+test "hostile: the server of a stream never sees the gate's password, and gets one request" {
+    let own = "cam.example:8080"
+    let asked = gate_ask("GET http://CAM.example:8080/a?b=c HTTP/1.1\r\nHost: cam.example:8080\r\nAuthorization: Bearer t\r\nConnection: keep-alive\r\n${gate_login(own)}\r\n", GATE_KEY)
+    assert asked == .Go { host: "cam.example", port: 8080, own: own.clone(), head: "GET /a?b=c HTTP/1.1\r\nHost: cam.example:8080\r\nAuthorization: Bearer t\r\nConnection: close\r\n\r\n" }
+    let tunnel = gate_ask("CONNECT [2001:db8::1]:443 HTTP/1.1\r\n${gate_login(own)}\r\n", GATE_KEY)
+    assert tunnel == .Go { host: "[2001:db8::1]", port: 443, own: own.clone(), head: "" }
+}
+
+test "hostile: every http address of an input goes through the gate" {
+    let gate = StreamGate { raw: 3, port: 4000, secret: GATE_KEY.clone() }
+    for (url, own) in [("http://cam/a.m3u8", "cam:80"), ("https://Cam.example", "cam.example:443"), ("http://[::1]:81/x", "[::1]:81"), ("http://c%61m/a", "")] {
+        let way = gate.way(url) ?? "none"
+        assert way == "http://freemix:${GATE_KEY}${std.enc.hex_str(std.bytes.of_str(own).view_of())}@127.0.0.1:4000"
+    }
+    assert gate.way("rtsp://cam/1").is_none()
+    // An unreadable server is named to the gate, which refuses it.
+    assert gate_ask("GET http://c%61m/a HTTP/1.1\r\n${gate_login("")}\r\n", GATE_KEY) == .No(400)
+}
+
+test "hostile: --allow-stream-host takes only whole places" {
+    let (rest, hosts) = take_stream_host_options(["a", "--allow-stream-host", "NAS:8080", "--allow-stream-host=[fd00::8]:80", "b"])?
+    assert rest == ["a", "b"] && hosts == ["nas:8080", "[fd00::8]:80"]
+    for bad in ["", "nas", "nas:", "nas:0", "nas:65536", "http://nas:80", "*:80", "nas:80/x", "u@nas:80", "[::1"] {
+        assert (try take_stream_host_options(["--allow-stream-host", bad.clone()])).is_err()
+    }
+}

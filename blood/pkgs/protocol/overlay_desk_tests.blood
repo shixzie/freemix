@@ -31,7 +31,8 @@ priv fn odt_channels(from: u8, to: u8) -> OverlayDeskMessage {
 
 priv fn odt_operations() -> Vec<(OverlayDeskOperation, str, bool)> {
     [(.Take { source: odt_source(2), cut: true }, "overlay_desk_take", true), (.Update { source: odt_source(2) }, "overlay_desk_update", true),
-        (.Off { cut: false }, "overlay_desk_off", true), (.Next { input: odt_input(2) }, "overlay_desk_next", true),
+        (.Off { cut: false }, "overlay_desk_off", true), (.Preview { input: .Some(odt_input(2)) }, "overlay_desk_preview", true),
+        (.Preview { input: .None }, "overlay_desk_preview", true), (.Next { input: odt_input(2) }, "overlay_desk_next", true),
         (.Enqueue { source: odt_source(2), at: .Some(3) }, "overlay_desk_enqueue", true),
         (.Enqueue { source: odt_source(2), at: .None }, "overlay_desk_enqueue", true),
         (.Dequeue { place: odt_place(63) }, "overlay_desk_dequeue", true), (.Move { place: odt_place(0), to: 63 }, "overlay_desk_move", true),
@@ -61,7 +62,7 @@ test "overlay desk: every operation round trips on every channel and has one kin
 
 test "overlay desk: values outside the channel's limits are refused" {
     let refused: Vec<OverlayDeskOperation> = [.Take { source: odt_source(0), cut: false }, .Update { source: odt_source(0) },
-        .Next { input: odt_input(0) }, .Enqueue { source: odt_source(0), at: .None }, .Enqueue { source: odt_source(1), at: .Some(64) },
+        .Next { input: odt_input(0) }, .Preview { input: .Some(odt_input(0)) }, .Enqueue { source: odt_source(0), at: .None }, .Enqueue { source: odt_source(1), at: .Some(64) },
         .Dequeue { place: odt_place(64) }, .Dequeue { place: odt_place(0, 0) }, .Move { place: odt_place(0), to: 64 },
         .Move { place: odt_place(64), to: 0 }, .Transition { kind: .Cut, duration_frames: 0 }, .Transition { kind: .Fade, duration_frames: 3_601 },
         .Output { output: WireOutputId { value: 0 }, included: true }]

@@ -32,6 +32,7 @@ test "hostile: silent connections of two addresses do not keep a third out, and 
             let guest = sa_dial(1)?
             defer sa_hang_up(move guest)
             let .Some(served) = sa_accept() else { assert false; return }
+            SecureSockets.watch(served, .Some(std.sys.Token { raw: 1 }), std.sys.Interest.empty())
             assert sa_talks(mut guest, served)
             // Inside a handler the client is the one that was read last.
             provide { GatewayClient } { assert freemix.web_access.ClientAddress.current() == "0.0.0.3" }

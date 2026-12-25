@@ -223,11 +223,21 @@ pub fn SurfaceDocument.unbind(mut d: SurfaceDocument, device: str, kind: Surface
 pub fn SurfaceDocument.device(mut d: SurfaceDocument, id: str, midi: str, role: str) fails { SurfacePlanError } {
     let next = d.file.clone()
     let made = SurfaceFileDevice { id: id.clone(), midi: .Some(midi.clone()), role: role.clone(), launchpad: d.file.devices.any({ r => r.id == id && r.launchpad }), hui: d.file.devices.any({ r => r.id == id && r.hui }) }
+    if next.devices.find({ r => r.id == id }) is .Some(old) { made.stream_deck = old.stream_deck; made.brightness = old.brightness }
     if next.devices.find_index({ r => r.id == id }) is .Some(i) {
         if role != "audio" { made.deck = next.devices[i].deck.clone() }
         next.devices[i] = move made
     } else { next.devices.push(move made) }
     document_keep(mut d, next)?
+}
+
+/// 1 to 100 percent, of a Stream Deck. False without such a device.
+pub fn SurfaceDocument.brightness(mut d: SurfaceDocument, id: str, percent: u8) -> bool fails { SurfacePlanError } {
+    let next = d.file.clone()
+    let .Some(i) = next.devices.find_index({ r => r.id == id }) else { return false }
+    next.devices[i].brightness = .Some(percent)
+    document_keep(mut d, next)?
+    true
 }
 
 priv fn saved_without(mut f: SurfaceSaved, id: str) {

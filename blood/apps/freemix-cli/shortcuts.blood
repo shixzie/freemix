@@ -33,7 +33,7 @@ priv fn rehearsal_frames(action: freemix.model.ShortcutAction) -> Option<u32> {
 /// Runs every step on a copy of the saved show, all or nothing. Like other
 /// local live actions, it saves nothing.
 priv fn rehearse_shortcut(path: str, shortcut: u64, selected: Option<freemix.protocol.WireInputId>,
-    expected: Option<u64>, json: bool) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    expected: Option<u64>, json: bool) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let session = load_session(path)?
     if expected is .Some(n) && session.revision != n {
         fail CliFailure.domain("expected revision ${n}, found ${session.revision}")

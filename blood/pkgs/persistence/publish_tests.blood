@@ -224,3 +224,77 @@ test "finished file: without links too, no file is replaced, also not one that c
         assert md_read(part)? == "movie" && md_names(dir)? == ["goal.partial"]
     }
 }
+
+/// A disk like `msdos`: names of 8 and 3 letters, no links, no exchange.
+priv layer ShortDisk(): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, mode: std.sys.OpenHow, bits: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let name = std.path.file_name(path.to_str() ?? "") catch { _ => "" }
+        if name.starts_with(".") || name.len() > 12 { fail std.sys.io(.Denied, name) }
+        std.sys.Fs.open_mode_os(path, mode, bits)?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, "no links") }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, "no exchange") }
+    ..
+}
+
+test "replace unchanged: a disk with short names saves too, and keeps the old file when it cannot" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("fm-short")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let path = std.path.join(dir, "desk.jsn")
+        let old = std.bytes.of_str("old")
+        let new = std.bytes.of_str("newer text")
+        provide { ShortDisk() } {
+            assert create_new_file(path, old)? && !create_new_file(path, new)?
+            assert replace_unchanged(path, old, new) == .Done
+            assert replace_unchanged(path, old, new) == .Changed
+        }
+        assert md_read(path)? == "newer text" && md_names(dir)? == ["desk.jsn"]
+        // Every short name is taken: nothing is written over, the old file stays.
+        for n in 0..100u64 { std.sys.Fs.write(std.path.join(dir, "fmtmp${n}.tmp"), std.bytes.of_str("mine"))? }
+        provide { ShortDisk() } { assert replace_unchanged(path, new, old) == .Failed && replaces_safely(dir, true) == .None }
+        assert md_read(path)? == "newer text" && md_names(dir)?.len() == 101 && md_read(std.path.join(dir, "fmtmp7.tmp"))? == "mine"
+    }
+}
+
+/// Like the exFAT driver for FUSE: it renames where it was asked to exchange, and says that all went well.
+priv layer RenamingDisk(): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, "no links") }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)? }
+    ..
+}
+
+test "unsafe disk: a driver that renames where it should exchange is found out, and saving and naming still work" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("fm-rename")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let path = std.path.join(dir, "desk.json")
+        let part = std.path.join(dir, "goal.partial")
+        let out = std.path.join(dir, "goal.mp4")
+        std.sys.Fs.write(path, std.bytes.of_str("old"))?
+        std.sys.Fs.write(part, std.bytes.of_str("movie"))?
+        provide { RenamingDisk() } {
+            assert replaces_safely(dir, false) == .Some(false) && replaces_safely(dir, true) == .Some(false)
+            assert replace_unchanged(path, std.bytes.of_str("old"), std.bytes.of_str("newer text")) == .Done
+            assert !name_finished_file(part, out)?
+        }
+        assert md_read(path)? == "newer text" && md_read(out)? == "movie" && md_names(dir)? == ["desk.json", "goal.mp4"]
+    }
+}
+
+test "unsafe disk: one without links and exchange is known, and the trial leaves nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("fm-trial")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        for (links, swaps, saving, naming) in [(true, true, true, true), (true, false, false, true), (false, true, true, true), (false, false, false, false)] {
+            provide { MeddledDisk(.Nobody, links, swaps) } {
+                assert replaces_safely(dir, false) == .Some(saving) && replaces_safely(dir, true) == .Some(naming)
+            }
+        }
+        provide { ShortDisk() } { assert replaces_safely(dir, true) == .Some(false) }
+        assert replaces_safely(std.path.join(dir, "absent"), true) == .None && md_names(dir)?.is_empty()
+    }
+}

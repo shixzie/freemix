@@ -158,7 +158,9 @@ def screen(held):
     ana.grant("mic,camera,chat,screen=6")
     wait("the page offers it", 5, lambda: ana.look()["offer"], 0.1)
     time.sleep(1)
-    check("the permission alone sends nothing", "screen" not in ana.look()["note"] and "out_video2" not in {k for k, v in ana.look().items() if isinstance(v, dict) and v.get("packets")})
+    # Packets without a picture may come: the browser measures the line with them.
+    alone = ana.look()
+    check("the permission alone sends nothing", "screen" not in alone["note"] and not alone.get("out_video2", {}).get("frames"), "%s %s" % (alone["note"], alone.get("out_video2")))
 
     def seen(name, number, seconds=3):
         """Input `number` on Program for some seconds."""
@@ -346,7 +348,7 @@ def crowd(held):
     lost = sum(y["in_" + k]["lost"] - x["in_" + k]["lost"] for x, y in zip(a, b) for k in ("audio", "video"))
     dropped = sum(y["in_video"]["dropped"] - x["in_video"]["dropped"] for x, y in zip(a, b))
     heard = [y["in_audio"]["packets"] - x["in_audio"]["packets"] for x, y in zip(a, b)]
-    check("every guest gets the return", min(back) > 6 and min(heard) > 45 * seconds, "%.1f to %.1f pictures/s of 8, %d packets lost, %d pictures dropped" % (min(back), max(back), lost, dropped))
+    check("every guest gets the return", min(back) > 6 and min(heard) > 45 * seconds, "%.1f to %.1f pictures/s, %d packets lost, %d pictures dropped" % (min(back), max(back), lost, dropped))
     check("every camera is sent", min(sent) > 10, "%.1f to %.1f pictures/s" % (min(sent), max(sent)))
     lines = {row["guest"]["slot"]: row for row in guests[0].lines()}
     check("every voice has its input", len(lines) == count)

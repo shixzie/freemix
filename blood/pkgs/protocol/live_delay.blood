@@ -2,7 +2,7 @@ namespace freemix.protocol
 
 // Transient control of the live delays granted when the daemon was launched.
 // How long a delay is belongs to the project and changes with
-// `SetInputVideoDelay`. No message here can name a file, and none is saved.
+// `InputCommand.Delay`. No message here can name a file, and none is saved.
 
 pub const MAX_LIVE_DELAY_LANES: u64 = 8
 

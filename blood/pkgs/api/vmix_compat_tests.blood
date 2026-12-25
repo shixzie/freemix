@@ -7,7 +7,7 @@ namespace freemix.api
 priv fn vc_id(value: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value } }
 
 test "vmix compat: the function table holds every documented name once and says what became of it" {
-    assert vmix_function_counts() == (555, 220)
+    assert vmix_function_counts() == (673, 102)
     let documented: u64 = 0
     for i in 0..VMIX_FUNCTIONS.len() {
         let row = VMIX_FUNCTIONS[i]
@@ -44,7 +44,7 @@ test "vmix compat: a function without support never succeeds, and says why over 
             .Dispatch(_) => assert false,
         }
     }
-    assert refused == 220 && !session.function_pending()
+    assert refused == 102 && !session.function_pending()
 }
 
 test "vmix compat: every function without an equivalent is listed under its reason" {
@@ -60,7 +60,7 @@ test "vmix compat: every function without an equivalent is listed under its reas
         for j in i + 1..VMIX_ABSENCES.len() { assert VMIX_ABSENCES[j].reason() != why.reason() }
         assert parts[1].contains("${names.len()} without an equivalent, ${why.reason()}: ${std.text.join(names, " ")}\n")
     }
-    assert total == 220
+    assert total == 102
 }
 
 /// One of each thing that the document can hold.

@@ -68,6 +68,9 @@ priv fn db_clip(id: u64, p: freemix.types.PixelFormat, w: u64, h: u64, color: fr
     } else if p == .P010 {
         for y in 0..h { for x in 0..w { dp_push(mut data, (64 + (x + y * 3) % 877).to_u32()) } }
         for i in 0..w * h / 2 { dp_push(mut data, (448 + i % 128).to_u32()) }
+    } else if p == .P210 {
+        for y in 0..h { for x in 0..w { dp_push(mut data, (64 + (x + y * 3) % 877).to_u32()) } }
+        for i in 0..w * h { dp_push(mut data, (448 + i % 128).to_u32()) }
     } else if p == .Rgba64 {
         for y in 0..h { for x in 0..w {
             for k in 0..3u64 { dp_push(mut data, ((x + y * 3 + k * 200) % 1024).to_u32()) }
@@ -139,7 +142,7 @@ priv fn db_run(mut b: DeepBench) needs { Raster, Bands } fails { VideoError, fre
 
     for (name, p, color, size) in [("in RGBA8 BT.709", freemix.types.PixelFormat.Rgba8, sdr, 4u64), ("in AYUV64 BT.709", .Ayuv64, sdr, 8),
         ("in AYUV64 HLG", .Ayuv64, DEEP_HLG, 8), ("in AYUV64 PQ", .Ayuv64, DEEP_PQ, 8), ("in RGBA64 BT.709", .Rgba64, sdr, 8),
-        ("in P010 BT.709 (peer)", .P010, sdr, 3)] {
+        ("in P010 BT.709", .P010, sdr, 3), ("in P010 HLG", .P010, DEEP_HLG, 3), ("in P210 BT.709", .P210, sdr, 4)] {
         let f = db_clip(2, p, w, h, color)
         while b.more(name, n * (size + 16)) { float_done(float_decode(run, f.frame, .None, w, h, false)?) }
     }

@@ -277,6 +277,7 @@ priv fn float_virtual_set(
     pixel.width = 1
     pixel.height = 1
     let pictures: Vec<freemix.virtualset.LightSource> = []
+    let titles: Vec<(u64, freemix.compositor.PictureKey)> = []
     push_light(mut pictures, one, float_solid(run, pixel, bg.red, bg.green, bg.blue, bg.alpha)?)?
     let at: Option<freemix.animation.ClipPosition> =
         if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
@@ -288,6 +289,18 @@ priv fn float_virtual_set(
         let row = set.layer(layer.id)
         let corners: Option<freemix.model.VirtualSetCorners> = if row is .Some(r) { r.corners } else { .None }
         run.held += 1
+        if set_whole(c, layer, corners) is .Some(plane) {
+            if title_light(mut cache, run, c, show, sources, set.scene, layer)? is .Some(title) {
+                let number = parts.len() + 1
+                parts.push(set_part(c, number, layer, row, plane))
+                let name = freemix.types.InputId { value: number }
+                let .Some(key) = title.key else { push_light(mut pictures, name, move title.picture)?; continue }
+                let one_title = freemix.virtualset.LightSource.sparse(name, c.width, c.height, move title.picture.data, move title.ink) catch { _ => fail set_refused() }
+                pictures.push(move one_title)
+                titles.push((pictures.len() - 1, key))
+                continue
+            }
+        }
         let drawn = try set_light(mut cache, mut run, c, show, project, sources, set.scene, layer, corners, depth)
         match move drawn {
             .Ok(.Some((plane, picture))) => {
@@ -306,8 +319,29 @@ priv fn float_virtual_set(
     let ready = freemix.virtualset.LightPlan.new(plan, pictures) catch { _ => fail set_refused() }
     let out = float_blank(c.width, c.height)
     let _ = Bands.rows(mut out.data, c.width, .Set { plan: ready, sources: pictures })
-    while !pictures.is_empty() { Bands.give((pictures.pop() catch { _ => break }).into_pixels()) }
+    while !pictures.is_empty() {
+        let (pixels, ink) = (pictures.pop() catch { _ => break }).into_parts()
+        let place = pictures.len()
+        let known: Option<freemix.compositor.PictureKey> = .None
+        for (at, key) in titles { if at == place { known = .Some(key) } }
+        if known is .None { Bands.give(move pixels); continue }
+        title_light_back(mut cache, run.options, LentTitle {
+            key: known, picture: freemix.compositor.FloatPicture { width: c.width, height: c.height, data: move pixels }, ink: move ink
+        })
+    }
     move out
+}
+
+/// Where a layer goes that shows its whole canvas-sized picture, upright.
+priv fn set_whole(c: Canvas, layer: freemix.model.Layer, corners: Option<freemix.model.VirtualSetCorners>) -> Option<freemix.virtualset.NormalizedPlane> {
+    if corners is .Some(at) { return .Some(freemix.virtualset.saved_plane(at)) }
+    let g = layer.geometry
+    if g.rotation != .Deg0 || g.tilt_millidegrees != 0 { return .None }
+    let .Some(x) = set_span(g.translation_x.to_i64(), g.width.to_u64(), c.design.width, c.width) else { return .None }
+    let .Some(y) = set_span(g.translation_y.to_i64(), g.height.to_u64(), c.design.height, c.height) else { return .None }
+    if x.0 != 0 || y.0 != 0 || x.1 != c.width || y.1 != c.height { return .None }
+    let plane = freemix.virtualset.NormalizedPlane.rectangle(x.2, y.2, x.3, y.3)
+    if plane.is_valid() { .Some(plane) } else { .None }
 }
 
 priv fn push_light(

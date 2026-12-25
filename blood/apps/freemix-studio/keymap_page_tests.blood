@@ -148,7 +148,7 @@ test "keymap: a system-wide key is asked for once, and only then" {
 }
 
 test "keymap: the file is this console's own, and nobody's change is lost" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let vars = [("HOME", "/home/ana")].to_vec()
         let .Some(path) = studio_keys_file(.None, vars, true) else { assert false; return }
         assert path.starts_with("/home/ana/") && path.ends_with("/keymap.json") && studio_keys_file(.Some("/console/prefs.json"), [], true) == .Some("/console/keymap.json")

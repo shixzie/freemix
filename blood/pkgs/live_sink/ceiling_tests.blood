@@ -28,7 +28,7 @@ priv fn ct_send(h: SinkHandle, from: u64, count: u64) needs { Sinks } fails { Si
 }
 
 test "a ceiling keeps the sound with its pictures, and two files are one limited recording" {
-    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig {}) } {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
         if !has_ffmpeg() { return }
         let tmp = std.test.TempDir.with_prefix("fmceiling")?
         defer std.test.TempDir.close_quiet(move tmp)
@@ -39,6 +39,7 @@ test "a ceiling keeps the sound with its pictures, and two files are one limited
         let ext: str = if managed { "mp4" } else { "mkv" }
         let after: Option<SinkHandle> = .None
         let open: Vec<SinkHandle> = []
+        let heard: Vec<Vec<f32>> = []
         for part in 0..2u64 {
             let spec = spec_for(.File { path: "${dir}/${kind}-${part}.${ext}", container: if managed { .Mp4 } else { .Mkv }, wav: .Some("${dir}/${kind}-${part}.wav") })
             spec.ceiling_millidb = .Some(-6_000)
@@ -46,6 +47,10 @@ test "a ceiling keeps the sound with its pictures, and two files are one limited
             if managed { spec.recording = .Some(RecordPlan {}) }
             let h = Sinks.open(spec)?
             ct_send(h, part * 15, 15)?
+            // What a meter reads is the last tick after the limiter, also where one file goes on from another.
+            let read: Vec<f32> = []
+            assert Sinks.limited(h, mut read)
+            heard.push(move read)
             Sinks.stop(h)?
             after = .Some(h)
             open.push(h)
@@ -55,13 +60,14 @@ test "a ceiling keeps the sound with its pictures, and two files are one limited
             assert report.status.phase == .Finished
         }
         // What the whole must be.
-        let l = freemix.true_peak.OutputLimiter.new(-6.0)
+        let l = freemix.true_peak.OutputLimiter.new(.Some(-6.0))
         let whole: Vec<f32> = []
         let part: Vec<f32> = []
         let join: u64 = 0
         for n in 0..30u64 {
             if n < 15 { join += block_len(n) / 2 }
             l.process(ct_sound(n), mut part)
+            if n % 15 == 14 { assert heard[n / 15] == part }
             for v in part { whole.push(v) }
         }
         for v in l.tail() { whole.push(v) }
@@ -80,6 +86,55 @@ test "a ceiling keeps the sound with its pictures, and two files are one limited
         }
         // 0.68 at each sample was too much, though 0.68 / sqrt(2) = 0.48 is under -6 dB of 0.501.
         assert peak < 13_500 && peak > 11_000
+        }
+    } } }
+}
+
+test "a ceiling set while a file is written glides in, and without one the samples are what was given" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let tmp = std.test.TempDir.with_prefix("fmceiling")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let key = SinkCeilingKey { kind: .Recording, number: 1 }
+        // Before the first call the spec's own holds; the second sink has none of its own.
+        let open: Vec<SinkHandle> = []
+        for number in 1..=2u64 {
+            let spec = spec_for(.File { path: "${dir}/${number}.mkv", container: .Mkv, wav: .Some("${dir}/${number}.wav") })
+            spec.ceiling_for = .Some(SinkCeilingKey { number, ..key })
+            open.push(Sinks.open(spec)?)
+        }
+        for h in open { ct_send(h, 0, 10)? }
+        Sinks.set_ceilings([SinkCeiling { kind: .Recording, millidb: .Some(-9_000) }, SinkCeiling { kind: .Recording, number: .Some(2) }, SinkCeiling { kind: .Stream, millidb: .Some(-20_000) }])
+        for h in open {
+            ct_send(h, 10, 20)?
+            Sinks.stop(h)?
+        }
+        for h in open { assert finish(h)?.status.phase == .Finished }
+        let given: Vec<f32> = []
+        for n in 0..30u64 { for v in ct_sound(n) { given.push(v) } }
+        let l = freemix.true_peak.OutputLimiter.new(.None)
+        let whole: Vec<f32> = []
+        let part: Vec<f32> = []
+        for n in 0..30u64 {
+            if n == 10 { l.set_ceiling(.Some(-9.0)) }
+            l.process(ct_sound(n), mut part)
+            for v in part { whole.push(v) }
+        }
+        for v in l.tail() { whole.push(v) }
+        let late = freemix.true_peak.OUTPUT_LIMITER_DELAY * 2
+        for number in 1..=2u64 {
+            let got = decoded_audio("${dir}/${number}.wav")?
+            assert got.len() == given.len() * 2
+            let peak: i64 = 0
+            for i in 0..given.len() {
+                let v: i64 = std.bytes.load_i16_le(got.view_of(), i * 2).to_i64()
+                let want: f64 = if number == 1 { whole[i + late].to_f64() } else { given[i].to_f64() }
+                assert std.f64.abs(v.to_f64() - want * 32_768.0) <= 1.5
+                // The last loud pictures are past the glide.
+                if i > given.len() * 2 / 3 && i < given.len() * 4 / 5 { peak = std.num.max<i64>(peak, std.i64.abs(v)) }
+            }
+            if number == 1 { assert peak < 9_300 } else { assert peak > 20_000 }
         }
     } } }
 }

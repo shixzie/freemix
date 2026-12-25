@@ -1,6 +1,6 @@
 namespace freemix.engine
 
-// The replay decks and recordings that production clocks follow (SW-013).
+// The replay decks, recordings and streams that production clocks follow (SW-013).
 // Only the host knows them. It reports them each frame, as it does the place
 // in a media list, and nothing here is saved or undone.
 
@@ -34,9 +34,9 @@ priv const DECK_DRIFT_US: i64 = 250_000
 priv struct DeckRun { report: ReplayDeckTiming, speed: i64, frame: u64, place_us: i64, drift_us: i64 = 0 }
 
 @derive(Copy, Eq, Show)
-pub enum RecordingSource { Recorder(u8), Iso }
+pub enum RecordingSource { Recorder(u8), Iso, Stream(u64) }
 
-/// `elapsed_ms` is only there while it records.
+/// `elapsed_ms` is only there while it records, or for a stream from its first connection until it is stopped or given up.
 @derive(Copy, Eq, Show)
 pub struct RecordingSample { pub source: RecordingSource, pub elapsed_ms: Option<u64> = .None }
 
@@ -119,7 +119,7 @@ pub fn observe_replay_decks(mut show: ShowState, decks: Option<Vec<ReplayDeckTim
     show.clock_sources.decks = decks.clone()
 }
 
-/// Every recording the host could make. One that stops keeps its length until
+/// Every recording and stream the host could make. One that stops keeps its length until
 /// the next one begins. One that is no longer listed is forgotten.
 pub fn observe_recordings(mut show: ShowState, samples: [RecordingSample]) {
     let next: Vec<RecordingTiming> = []

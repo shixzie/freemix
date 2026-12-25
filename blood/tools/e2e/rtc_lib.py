@@ -46,7 +46,7 @@ class Studio:
         """`inputs` carry guests: silent colour inputs, made here. `web` is where the page is served, with a
         certificate of the daemon's own, or with `tls`, the files of one and its key."""
         self.name, self.inputs = name, inputs
-        self.web, self.control = free_port(), free_port()
+        self.web, self.control = int(os.environ.get("FM_RTC_WEB_PORT", 0)) or free_port(), free_port()
         self.rtc = free_port(socket.SOCK_DGRAM)
         self.bundle, self.state = "%s/%s.freemix" % (WORK, name), "%s/%s.state" % (WORK, name)
         self.record = "%s/%s.mkv" % (WORK, name)
@@ -85,9 +85,10 @@ class Studio:
         with open(path) as f:
             whole = json.load(f)
         p = whole["project"]
-        rate = {"num": 25, "den": 1}
+        rate = {"num": int(os.environ.get("FM_RTC_FPS", "25")), "den": 1}
         p["settings"]["frame_rate"] = rate
-        p["settings"]["video"].update(dims={"width": 640, "height": 360}, rate=rate)
+        size = os.environ.get("FM_RTC_CANVAS", "640x360").split("x")
+        p["settings"]["video"].update(dims={"width": int(size[0]), "height": int(size[1])}, rate=rate)
         self.shape(p)
         with open(path, "w") as f:
             json.dump(whole, f)
@@ -116,8 +117,28 @@ class Studio:
         done = subprocess.run([BIN + "/freemix-cli", "remote", "127.0.0.1:%d" % self.control, *map(str, words)], stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=40, env=dict(self.env, FREEMIX_CONTROL_TOKEN=self.keys[role]))
         if done.returncode:
-            raise Failed("freemix-cli %s: %s" % (" ".join(map(str, words)), (done.stderr or done.stdout)[-500:]))
+            told = (done.stderr or done.stdout)[-500:]
+            raise Failed("freemix-cli %s: %s%s" % (" ".join(map(str, words)), told, self.door() if "cannot reach" in told else ""))
         return done.stdout
+
+    def door(self):
+        """Why the control port cannot be reached: the CLI does not say. Asked from the same network, just after."""
+        out = ["  the daemon: %s" % ("runs" if self.child.poll() is None else "ended with %s" % self.child.returncode)]
+        for _ in range(3):
+            began = time.monotonic()
+            try:
+                socket.create_connection(("127.0.0.1", self.control), 5).close()
+                said = "opens"
+            except OSError as error:
+                said = repr(error)
+            out.append("  port %d now: %s after %.3f s" % (self.control, said, time.monotonic() - began))
+            time.sleep(0.2)
+        for words in (["ss", "-Htan", "( sport = :%d or dport = :%d )" % (self.control, self.control)], ["ip", "-br", "address"], ["uptime"]):
+            try:
+                out.append("  %s: %s" % (words[0], subprocess.run(words, capture_output=True, text=True, timeout=10).stdout.strip().replace("\n", "\n    ")[:1500]))
+            except (OSError, subprocess.SubprocessError) as error:
+                out.append("  %s: %r" % (words[0], error))
+        return "\n" + "\n".join(out)
 
     def program(self):
         """What freemix-cli says of the show."""
@@ -136,10 +157,10 @@ class Studio:
             # Choosing what is chosen already is refused.
             self.program()
             ready = "const p = s;" if deep(self.seen, "preview") == str(number) else \
-                "const p = await fm.switcher.preview({project: s.project, log: s.log, revision: s.revision, input: '%d', retryKey: 'p%d'});" % (number, time.monotonic_ns())
-            code = """const s = await fm.show.get({});
+                "const p = await tools.switcher.preview({project: s.project, log: s.log, revision: s.revision, input: '%d', retryKey: 'p%d'});" % (number, time.monotonic_ns())
+            code = """const s = await tools.show.get({});
 %s
-await fm.switcher.cut({project: s.project, log: s.log, revision: p.revision, retryKey: 'c%d'});
+await tools.switcher.cut({project: s.project, log: s.log, revision: p.revision, retryKey: 'c%d'});
 return 'taken';
 """ % (ready, time.monotonic_ns())
             done = subprocess.run([BIN + "/freemix-cli", "code", "--control", "127.0.0.1:%d" % self.control, "--project", str(deep(self.seen, "project")), "--grant", "switch"],
@@ -264,7 +285,7 @@ SPY = """
 globalThis.__peers=[];globalThis.__path=[];globalThis.__asked=[];
 {const plain=fetch;globalThis.fetch=async(u,o)=>{const r=await plain(u,o);if(/media.rtc($|.)/.test(String(u))){__asked.push([r.status,(o.body||'')+'',await r.clone().text()]);}return r;};}
 if(globalThis.RTCPeerConnection){const Real=RTCPeerConnection;
-globalThis.RTCPeerConnection=class extends Real{constructor(...a){super(...a);__peers.push(this);this.addEventListener('iceconnectionstatechange',()=>__path.push(Math.round(performance.now())+' '+this.iceConnectionState));this.addEventListener('connectionstatechange',()=>__path.push(Math.round(performance.now())+' ='+this.connectionState));}
+globalThis.RTCPeerConnection=class extends Real{constructor(...a){super(...a);__peers.push(this);{const made=this.createDataChannel.bind(this);this.createDataChannel=(...b)=>{const c=made(...b);c.addEventListener('message',e=>{if(/^cut /.test(e.data)&&(globalThis.__said=e.data))(globalThis.__cuts=globalThis.__cuts||[]).push(performance.timeOrigin+performance.now());});return c;};}this.addEventListener('iceconnectionstatechange',()=>__path.push(Math.round(performance.now())+' '+this.iceConnectionState));this.addEventListener('connectionstatechange',()=>__path.push(Math.round(performance.now())+' ='+this.connectionState));}
   async setRemoteDescription(d){globalThis.__answer=d.sdp;try{return await super.setRemoteDescription(d);}catch(e){globalThis.__why=String(e);throw e;}}};}
 globalThis.__look=async()=>{
   const pc=__peers.at(-1),out={why:globalThis.__why,path:__path.join(' '),tries:__peers.length,state:pc?pc.connectionState:'none',note:document.getElementById('media').textContent,status:document.getElementById('status').textContent};

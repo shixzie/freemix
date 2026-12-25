@@ -117,9 +117,10 @@ pub fn parse_svg_cli(args: [str]) -> SvgCli fails { CliUsageError } {
     call
 }
 
-pub fn run_svg_cli(call: SvgCli) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+pub fn run_svg_cli(call: SvgCli) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     // Read and check the whole document before touching the project.
     let bytes = read_psd_source(call.source, freemix.titles.MAX_SVG_FILE_BYTES, "SVG")?
+    if freemix.vetting.FileTrial.refuse("svg", bytes.view_of()) is .Some(fault) { fail CliFailure.domain(fault.message()) }
     let digest = freemix.persistence.asset_digest(bytes.view_of())
     let title = freemix.titles.import_svg(bytes.view_of(), freemix.titles.SvgOptions {
         id: freemix.titles.TemplateId.new(1), name: "SVG", canvas: call.canvas, layering: if call.single { .One } else { .PerObject },

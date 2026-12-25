@@ -3,7 +3,7 @@ namespace freemixd_main
 /// Statistics run in every daemon; only the webhook and saved rules need the
 /// operator's file. The workers outlive the show, so its last alert is still tried
 /// once, which a receiver that is gone can delay by ten seconds at most.
-priv fn serve_statistics(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { Vetting, SocialDesk,
+priv fn serve_statistics(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { freemix.live_sink.RecordDesk, Vetting, SocialDesk,
     freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, std.sys.TlsRoots, std.sys.Dns,
@@ -21,28 +21,60 @@ priv fn serve_statistics(options: DaemonRuntimeOptions, delivery: Delivery) -> u
             }
         }
     }
+    if options.vmix_files is .Some(folder) {
+        match open_vmix_files(folder, options.bundle) {
+            .Ok(real) => launch.files = .Some(real),
+            .Err(why) => {
+                std.sys.Stdio.eprintln("freemixd: ${why}")
+                return 1
+            }
+        }
+    }
     launch.options = option_names(std.os.args())
     if options.native.is_some() {
         // Kept by the sinks, which ask the same before the first output opens.
         launch.tools = match (try freemix.live_sink.Sinks.probe()) { .Ok(caps) => tool_facts(caps), .Err(_) => "{\"missing\":\"probe_failed\"}" }
     }
+    launch.secrets = launch_secrets()
     let run = new_desk_run() ?? 1
     let homes: Vec<str> = [options.bundle.clone()].to_vec()
     if std.sys.Env.var("HOME") is .Some(home) { homes.push(home) }
+    let gated = with_stream_gate(options) catch {
+        error => {
+            std.sys.Stdio.eprintln("freemixd: ${error.message}")
+            return 1
+        }
+    }
+    let streams_ending = std.sync.Atomic.new(false)
     let client = http.ClientFetchConfig { allow_http: false, allow_private_ips: launch.webhook is .Some(hook) && hook.allow_private }
     provide { http.DnsLookup, http.ClientFetch(client) } { provide { freemix.daemon_statistics.CounterFiles.Linux, AlertSender.Https } {
         provide { StatisticsDesk.Live(launch, run, homes) } {
             scope {
                 let measuring = fork { statistics_worker() }
                 let running = fork { errand_worker() }
-                let status = serve_admissions(options, delivery)
+                // Here because `serve_approved` has no room for another worker: the compiler ends without a reason.
+                let streams = fork { if gated.stream_gate.raw >= 0 { watched_stream_gate(gated.stream_gate, streams_ending) } }
+                let status = provide { StderrKept } { serve_admissions(gated, delivery) }
+                // After the last FFmpeg, which would otherwise wait for its proxy.
+                streams_ending.store(true, .Release)
                 StatisticsDesk.close()
                 let ended = std.tasks.Task.join(move measuring).is_ok()
                 if std.tasks.Task.join(move running).is_err() { ended = false }
+                if std.tasks.Task.join(move streams).is_err() { std.sys.Stdio.eprintln("freemixd: the gate for web streams failed") }
                 // The show is over and saved; this is worth a line, not an error.
                 if !ended { std.sys.Stdio.eprintln("freemixd: a statistics worker failed") }
                 status
             }
         }
     } }
+}
+
+/// Values of the environment that a message must not carry into a support bundle.
+priv fn launch_secrets() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        let hidden = ["TOKEN", "SECRET", "PASSWORD", "PASSPHRASE", "_KEY", "CREDENTIAL"].any { word => name.contains(word) }
+        if hidden || name.starts_with(ALERT_SECRET_PREFIX) { out.push(value.clone()) }
+    }
+    out
 }

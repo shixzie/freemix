@@ -8,7 +8,7 @@ namespace freemix_cli_main
 priv const CODE_MAX_CALLS: u64 = 16
 priv const CODE_MAX_NAMES: u64 = 256
 priv const CODE_MAX_MEMBERS: u64 = 64
-priv const CODE_MAX_ITEMS: u64 = 256
+priv const CODE_MAX_ITEMS: u64 = 4_096
 /// How deep the parser may recurse. One pair of brackets takes two levels.
 priv const CODE_MAX_NEST: u64 = 96
 /// How deep one expression may be. A chain of operators counts each one.
@@ -153,7 +153,7 @@ priv fn code_refused(word: str) -> str {
         "function" | "async" | "class" | "yield" | "arguments" | "this" | "super" => "functions and classes are not available; write the statements directly",
         "Promise" => "Promise is not available; await one call at a time",
         "try" | "catch" | "finally" => "errors cannot be caught; the program stops and reports what it had finished",
-        "import" | "export" | "require" | "eval" | "Function" | "process" | "globalThis" | "window" | "fetch" | "console" => "${word} is not available; a program can only use fm and its own data",
+        "import" | "export" | "require" | "eval" | "Function" | "process" | "globalThis" | "window" | "fetch" | "console" => "${word} is not available; a program can only use tools, search and its own data",
         "var" => "use const or let",
         "new" | "typeof" | "instanceof" | "delete" | "void" | "in" | "of" | "with" | "switch" | "case" | "default" | "debugger" | "enum" | "extends" | "static" | "interface" | "as" => "${word} is not available",
         _ => "",
@@ -179,7 +179,7 @@ priv fn code_declare(mut p: CodeParser, from: u64, fixed: bool, ready: bool) -> 
     let name = code_word(p)
     if name == "" { fail code_wrong(p, "expected a name") }
     let taken = match name {
-        "fm" | "undefined" | "null" | "true" | "false" | "await" | "return" | "throw" | "if" | "else" | "const" | "let" => true,
+        "tools" | "fm" | "search" | "undefined" | "null" | "true" | "false" | "await" | "return" | "throw" | "if" | "else" | "const" | "let" => true,
         _ => code_refused(name) != "",
     }
     if taken { fail code_wrong(p, "${name} cannot be used as a name") }
@@ -347,13 +347,31 @@ priv fn code_unary(mut p: CodeParser) -> u64 fails { AgentError } {
 }
 
 priv fn code_await(mut p: CodeParser) -> u64 fails { AgentError } {
-    let at = code_place(p)
     if p.callbacks > 0 { fail code_wrong(p, "await cannot be used in a callback; write out each call") }
     code_step_on(mut p)
     if code_word(p) == "Promise" { fail code_wrong(p, code_refused("Promise")) }
-    if code_word(p) != "fm" { fail code_wrong(p, "await needs a call such as fm.show.get({})") }
+    if !code_calls(p) {
+        // JavaScript awaits any value; one that is there already stays as it is.
+        return code_postfix(mut p)?
+    }
+    code_postfix(mut p)?
+}
+
+/// `tools.` before a method, `fm.` for the same, or search itself.
+priv fn code_calls(p: CodeParser) -> bool { code_word(p) is "tools" | "fm" || code_word(p) == AGENT_FIND && code_sign_at(p, 1, "(") }
+
+/// One call. Without `await` it is awaited all the same: nothing here can use a promise.
+priv fn code_call(mut p: CodeParser) -> u64 fails { AgentError } {
+    let at = code_place(p)
+    if p.callbacks > 0 { fail code_wrong(p, "a call cannot stand in a callback; write out each call") }
+    let root = code_word(p)
     code_step_on(mut p)
+    if root == AGENT_FIND { return code_search(mut p, at)? }
     code_expect(mut p, ".")?
+    if code_word(p) == AGENT_FIND && code_sign_at(p, 1, "(") {
+        code_step_on(mut p)
+        return code_search(mut p, at)?
+    }
     let domain = code_take_word(mut p, "a name such as show")?
     code_expect(mut p, ".")?
     let method = code_take_word(mut p, "a method name")?
@@ -372,9 +390,29 @@ priv fn code_await(mut p: CodeParser) -> u64 fails { AgentError } {
         let _ = code_accept(mut p, ",")
     }
     code_expect(mut p, ")")?
-    if code_sees(p, ".") || code_sees(p, "?.") || code_sees(p, "[") {
-        fail code_wrong(p, "put brackets around the await: (await fm.${domain}.${method}({})).field")
+    code_add(mut p, .Call(call), at, under)?
+}
+
+/// search("words") or search({ query, namespace, limit, offset, all, schema }).
+priv fn code_search(mut p: CodeParser, at: u64) -> u64 fails { AgentError } {
+    code_expect(mut p, "(")?
+    if p.plan.calls.len() >= CODE_MAX_CALLS { fail code_syntax(p.plan.code, at, "a program can have at most ${CODE_MAX_CALLS} calls") }
+    let call = p.plan.calls.len()
+    p.plan.calls.push(CodeCall { path: AGENT_FIND, fields: [], values: [], at })
+    let under: u64 = 0
+    if code_accept(mut p, "{") {
+        let (fields, values) = code_members(mut p)?
+        under = code_deepest(p, values)
+        p.plan.calls[call].fields = move fields
+        p.plan.calls[call].values = move values
+    } else if !code_sees(p, ")") {
+        let query = code_expression(mut p)?
+        under = code_deep(p, query)
+        p.plan.calls[call].fields = ["query"]
+        p.plan.calls[call].values = [query]
     }
+    let _ = code_accept(mut p, ",")
+    code_expect(mut p, ")")?
     code_add(mut p, .Call(call), at, under)?
 }
 
@@ -421,11 +459,11 @@ priv fn code_name_value(mut p: CodeParser) -> u64 fails { AgentError } {
         code_step_on(mut p)
         return code_add(mut p, .Cell(id), at, 0)?
     }
-    if word == "fm" { fail code_wrong(p, "write await before a call to fm") }
+    if code_calls(p) { return code_call(mut p)? }
     let why = code_refused(word)
     if why != "" { fail code_wrong(p, why) }
     let .Some(i) = code_find_name(p, word) else {
-        fail code_wrong(p, "${word} is not defined; a program has fm and the names it declares")
+        fail code_wrong(p, "${word} is not defined; a program has tools, search and the names it declares")
     }
     if !p.names[i].ready { fail code_wrong(p, "${word} is used before it has a value") }
     let slot = p.names[i].slot
@@ -514,7 +552,7 @@ priv fn code_postfix(mut p: CodeParser) -> u64 fails { AgentError } {
         }
         let tagged = if p.tokens[p.next].tok is .Piece { first, .. } { first } else { false }
         if tagged || code_sees(p, "(") {
-            fail code_wrong(p, "only fm calls and list and text methods can be called")
+            fail code_wrong(p, "only methods of tools, search, and list and text methods can be called")
         }
         if !maybe && !code_accept(mut p, ".") { break }
         let name = code_take_word(mut p, "a member name")?
@@ -749,6 +787,12 @@ priv fn code_plan(code: str) -> CodePlan fails { AgentError } {
     let root: Vec<u64> = []
     while !code_ended(p) {
         if code_statement(mut p, true)? is .Some(id) { root.push(id) }
+    }
+    // The value of a last expression is the result, as in a console.
+    if !root.is_empty() {
+        let last = root[root.len() - 1]
+        let value: Option<u64> = match p.plan.steps[last] { .Run(id) => .Some(id), _ => .None }
+        if value is .Some(id) { p.plan.steps[last] = .Return(id) }
     }
     p.plan.root = move root
     p.plan

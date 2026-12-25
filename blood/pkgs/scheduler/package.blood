@@ -2,10 +2,10 @@ Package {
     name: "freemix.scheduler"
     deps: [
         Dep { name: "freemix.types" }
-        Dep { name: "freemix.clock" }
         Dep { name: "timeline", source: .Blood }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }
+        Dep { name: "freemix.clock" }
     ]
 }

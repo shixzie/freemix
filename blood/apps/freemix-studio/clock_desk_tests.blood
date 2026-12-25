@@ -76,13 +76,13 @@ test "zone clocks: the Studio form keeps zones, wall times, decks and recordings
     let dated = freemix.protocol.ClockDeskWall { date: .Some(freemix.protocol.ClockDeskDate { year: 2028, month: 2, day: 29 }), ..at }
     let kinds: Vec<freemix.protocol.ClockDeskKind> = [freemix.protocol.ClockDeskKind.ZoneTime { zone: "Europe/Madrid" }, .ZoneTarget { zone: "UTC+05:30", at },
         .ZoneTarget { zone: "UTC", at: dated, overrun: true }, .ZoneTarget { zone: "UTC", at: dated, up: true }, .ReplayDeck {}, .ReplayDeck { deck: .Some(1) },
-        .ReplayDeck { deck: .Some(2), remaining: true }, .Recorder { slot: 1 }, .Recorder { slot: 2 }, .IsoTake].to_vec()
+        .ReplayDeck { deck: .Some(2), remaining: true }, .Recorder { slot: 1 }, .Recorder { slot: 2 }, .IsoTake, .Stream { target: 2 }, .Stream { target: 40 }].to_vec()
     for kind in kinds {
         let d = ckt_def(3, "A", kind)
         let form = clock_form_of(d)
         assert clock_form_read(form, 3) is .Ok(back) && back == d
         // The menu has what the form holds.
-        if form.kind == .Replay || form.kind == .Record { assert clock_form_sources(form.kind, .En).any { row => row.0 == form.source } }
+        if form.kind is .Replay | .Record | .Stream { assert clock_form_sources(form.kind, form.source, .En).any { row => row.0 == form.source } }
     }
     for form in [ClockForm { name: "A", kind: .Zone, zone: "../x" }, ClockForm { name: "A", kind: .Until, target: "8pm" }, ClockForm { name: "A", kind: .Until, overrun: true }] {
         let .Err(why) = clock_form_read(form, 3) else { assert false; return }
@@ -92,7 +92,7 @@ test "zone clocks: the Studio form keeps zones, wall times, decks and recordings
     assert clock_form_read(ClockForm { name: "A", kind: .Zone, zone: " America/New York " }, 3) is .Ok(d) && d.kind == .ZoneTime { zone: "America/New_York" }
     // Turning through every kind always leaves a form that can be saved.
     let form = ClockForm { name: "A", preset: "5:00", overrun: true, format: .MinutesSeconds }
-    for kind in [ClockFormKind.Until, .Replay, .Record, .Zone, .Since, .Media, .Record, .Replay, .Up] {
+    for kind in [ClockFormKind.Until, .Replay, .Stream, .Record, .Zone, .Since, .Media, .Record, .Replay, .Up] {
         form = clock_form_turned(form, kind)
         assert clock_form_read(form, 3).is_ok()
     }

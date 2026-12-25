@@ -49,6 +49,7 @@ priv fn trigger_saved_event(event: freemix.protocol.TriggerEditEvent) -> freemix
         .CallConnected => .CallConnected, .CallDisconnected => .CallDisconnected,
         .SpeakerStarted => .SpeakerStarted, .SpeakerStopped => .SpeakerStopped,
         .Entered { place } => .Entered { place: trigger_saved_place(place) }, .Left { place } => .Left { place: trigger_saved_place(place) },
+        .KeyPressed { key } => .KeyPressed { key: key.clone() },
     }
 }
 
@@ -63,6 +64,7 @@ priv fn trigger_wire_event(event: freemix.model.InputTriggerEvent) -> freemix.pr
         .CallConnected => .CallConnected, .CallDisconnected => .CallDisconnected,
         .SpeakerStarted => .SpeakerStarted, .SpeakerStopped => .SpeakerStopped,
         .Entered { place } => .Entered { place: trigger_wire_place(place) }, .Left { place } => .Left { place: trigger_wire_place(place) },
+        .KeyPressed { key } => .KeyPressed { key: key.clone() },
     }
 }
 

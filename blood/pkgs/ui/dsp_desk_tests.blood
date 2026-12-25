@@ -25,7 +25,7 @@ priv fn dspu_fields() -> Vec<DspDeskField> {
     let out: Vec<DspDeskField> = [
         .DelayTime, .HighPassFrequency, .GateThreshold, .GateRange, .GateAttack, .GateHold, .GateRelease, .ExpanderThreshold,
         .ExpanderRatio, .ExpanderAttack, .ExpanderRelease, .ExpanderRange, .CompressorThreshold, .CompressorRatio, .CompressorAttack,
-        .CompressorRelease, .CompressorKnee, .CompressorMakeup, .LimiterCeiling, .LimiterRelease,
+        .CompressorRelease, .CompressorKnee, .CompressorMakeup, .LimiterCeiling, .LimiterRelease, .LimiterTruePeak,
     ]
     for band in 0..5 {
         out.push(.BandFrequency { band })

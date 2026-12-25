@@ -195,7 +195,7 @@ priv fn serve(port: u16, state_dir: str) -> u8 needs { std.sys.Host, std.tasks.T
     for b in random.view_of() { run_id = (run_id << 8) | b.to_u64() }
     provide { DrawEasel(run_id), OrderQueue, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         freemix.web_access.WebAccess.Live(seed), freemix.web_access.ClientAddress.Shared,
-        freemix.server.ReplayHost.Unavailable, freemix.ingress.Editors.Unavailable, freemix.gateway.WebPreviews.Live,
+        freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable, freemix.gateway.WebPreviews.Live,
         freemix.gateway.TallyDesk.Live, freemix.api.TokenAuthenticator.Memory([]) } {
         provide { ProbeShow(core), freemix.web_access.DeviceTokens } {
             provide { freemix.gateway.TallySource.Snapshot, freemix.api.ControlApiLive, freemix.api.ControlApi.App } {

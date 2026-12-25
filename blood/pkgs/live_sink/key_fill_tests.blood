@@ -20,6 +20,8 @@ priv struct KfScript {
     dying: u64 = 0
     /// Says it has room, then refuses its third frame.
     lying: u64 = 0
+    /// Is 8 seconds behind once it holds five ticks.
+    stuck: u64 = 0
 }
 
 priv fn kf_answer(c: KfCall, handle: SinkHandle, script: KfScript) -> SinkStatus {
@@ -29,7 +31,7 @@ priv fn kf_answer(c: KfCall, handle: SinkHandle, script: KfScript) -> SinkStatus
     SinkStatus {
         handle, phase, ended: dead || c.aborted || c.stopped, accepted_frames: c.pushed, accepted_samples: c.values / 2,
         dropped_frames: 0, repaired_values: 0, queued_frames: c.queued, queued_bytes: 0, encoded_frames: c.pushed,
-        encoded_us: 0, output_bytes: 0,
+        encoded_us: 0, output_bytes: 0, room: handle.id != script.stuck || c.queued < 5,
     }
 }
 
@@ -51,18 +53,22 @@ priv layer KfEncoders(script: KfScript): Sinks {
             let i = handle.id - 1
             if all[i].stopped || all[i].aborted { return .Ended }
             if handle.id == script.lying && all[i].pushed == 2 { return .Dropped }
+            let again = rgba.is_empty() || all[i].queued >= 3
             all[i].pushed += 1
             all[i].queued += 1
             all[i].values += master.len()
-            all[i].pixel = rgba[0]
             all[i].left = master[0]
+            if again { return .Repeated }
+            all[i].pixel = rgba[0]
             .Queued
         }
     }
+    fn limited(handle: SinkHandle, mut into: Vec<f32>) -> bool { false }
+    fn set_ceilings(rows: [SinkCeiling]) {}
     fn pump(_budget_us: u64) fails { SinkError } {
         calls.with { mut all =>
             for i in 0..all.len() {
-                if i + 1 != script.slow { all[i].queued = 0 } else if all[i].queued > 0 { all[i].queued -= 1 }
+                if i + 1 != script.slow && i + 1 != script.stuck { all[i].queued = 0 } else if all[i].queued > 0 { all[i].queued -= 1 }
             }
         }
     }
@@ -179,30 +185,64 @@ test "key fill: pictures of different instants, sources or sizes are refused bef
         assert s.offer(f, back, f, back, []) == .Refused(.NotLater)
         assert s.offer(f, kf_at(11), f[0..1020], kf_at(11), []) == .Refused(.BadPicture)
         // None of that used up tick 11.
-        assert kf_send(mut s, 11) == .Queued && kf_send(mut s, 14) == .Queued
+        assert kf_send(mut s, 11) == .Queued && kf_send(mut s, 12) == .Queued
         s.poll()
         let r = s.status()
-        assert r.refused == 7 && r.pairs == 3 && r.skipped == 2 && r.phase == .Running && kf_level(r)
+        assert r.refused == 7 && r.pairs == 3 && r.skipped == 0 && r.phase == .Running && kf_level(r)
     }
 }
 
-test "key fill: one slow encoder drops whole pairs and the two stay level" {
+test "key fill: with one slow encoder both repeat the same pair and keep every tick" {
     for slow in [1u64, 2] {
         provide { KfEncoders(KfScript { slow }) } {
             let s = kf_open()?
             // Nothing is pumped, so three frames fill the queue.
             for n in 0..3 { assert kf_send(mut s, n) == .Queued }
-            for n in 3..6 { assert kf_send(mut s, n) == .Dropped }
-            Sinks.pump(0)?
-            assert kf_send(mut s, 6) == .Queued && kf_send(mut s, 7) == .Dropped
+            for n in 3..5 { assert s.offer(kf_flat(77), kf_at(n), kf_flat(78), kf_at(n), []) == .Repeated }
             s.poll()
             let r = s.status()
-            assert r.pairs == 4 && r.dropped == 4 && r.end is .None && kf_level(r)
+            assert r.pairs == 5 && r.repeated == 2 && r.dropped == 0 && r.end is .None && kf_level(r)
+            // Neither plane took a picture the other could not.
+            s.stop()
+            s.poll()
+            assert s.status().fill_outputs == ["9 ${0.0f32}"] && s.status().key_outputs == ["200 ${0.0f32}"]
         }
     }
 }
 
-test "key fill: dropped ticks never bend the sound past one sample of the picture" {
+test "key fill: only an encoder that is seconds behind costs ticks, and then both lose the same" {
+    for stuck in [1u64, 2] {
+        provide { KfEncoders(KfScript { stuck }) } {
+            let s = kf_open()?
+            for n in 0..5 { let _ = kf_send(mut s, n) }
+            for n in 5..8 { assert kf_send(mut s, n) == .Dropped }
+            Sinks.pump(0)?
+            assert kf_send(mut s, 8) == .Repeated && kf_send(mut s, 9) == .Dropped
+            let r = s.status()
+            assert r.pairs == 6 && r.dropped == 4 && r.end is .None
+            s.poll()
+            assert kf_level(s.status())
+        }
+    }
+}
+
+test "key fill: ticks the show left out become silent repeats of the last pair, up to four seconds" {
+    provide { KfEncoders(KfScript {}) } {
+        let s = kf_open()?
+        assert kf_send(mut s, 900) == .Queued
+        Sinks.pump(0)?
+        assert kf_send(mut s, 903) == .Queued
+        s.poll()
+        let r = s.status()
+        assert r.pairs == 4 && r.skipped == 2 && r.repeated == 2 && kf_level(r)
+        Sinks.pump(0)?
+        let _ = kf_send(mut s, 903 + 1801)
+        s.poll()
+        assert s.status().pairs == 4 + 119 + 1 && s.status().skipped == 1802 && kf_level(s.status())
+    }
+}
+
+test "key fill: repeated ticks never bend the sound past one sample of the picture" {
     provide { KfEncoders(KfScript { slow: 2 }) } {
         let s = kf_open()?
         let total = 0u64
@@ -219,7 +259,7 @@ test "key fill: dropped ticks never bend the sound past one sample of the pictur
             assert kf_level(r) && st.accepted_samples + 1 >= exact && st.accepted_samples <= exact + 1
         }
         let r = s.status()
-        assert r.dropped > 100 && r.pairs + r.dropped == 400 && r.silent < r.pairs
+        assert r.repeated > 100 && r.dropped == 0 && r.pairs == 400 && r.silent == 0
     }
 }
 

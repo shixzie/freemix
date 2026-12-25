@@ -1,0 +1,48 @@
+namespace freemixd_main
+
+priv fn rs_slot(id: u64) -> Destination fails { MediaError } {
+    let d = local_test_recorder(id, "/rec", false)?
+    d.status.desired = true
+    d.take = 1
+    d
+}
+
+priv fn rs_value(rows: Vec<freemix.control.HealthReading>, rule: freemix.protocol.HealthAlertRule) -> i64 {
+    for r in rows { if r.rule == rule { return r.milli } }
+    -1
+}
+
+test "recorder desk: a refused start keeps the words of today, and only a real write fault is one" {
+    for (reason, words, token) in [
+        (freemix.live_sink.SinkFailure.Exists, "destination already exists", "file_exists"),
+        (.NoPermission, "destination I/O error", "no_permission"), (.DiskFull, "storage:low_space", "no_space"),
+        (.Storage, "destination I/O error", "storage"),
+    ] {
+        let d = rs_slot(1)?
+        record_failed(mut d, reason, false, 10)
+        assert d.status.fault == .Some(words.clone()) && d.refused == .Some(token.clone()) && d.latched && d.status.state == "failed"
+    }
+    let d = rs_slot(1)?
+    record_failed(mut d, .DiskBehind, true, 10)
+    assert d.unfinished && d.refused is .None && d.status.fault == .Some("disk_did_not_finish")
+    assert iso_reason(.Failed { reason: .Exists }) == "file_exists" && iso_reason(.Failed { reason: .DiskBehind }) == "disk_did_not_finish"
+}
+
+test "recorder desk: a slow disk is a warning, lost frames are an alert, and an unfinished stop is a write fault" {
+    let watch = new_diagnostics()
+    let slot = DestinationStatus { kind: "recorder", id: 1, output: .None, state: "recording" }
+    slot.recording = .Some(freemix.protocol.RecordingTake { number: 1, opened: true, synced_ms: 9_000, unsynced_ms: 4_500 })
+    let status = describe_media(new_media())
+    status.destinations = [slot.clone()]
+    let rows = show_readings(mut watch, status, false, 0, 1_000)
+    assert rs_value(rows, .RecordingBehind) == 4_500 && rs_value(rows, .RecordingGap) == 0 && rs_value(rows, .DiskWriteFailed) == 0
+    slot.recording = .Some(freemix.protocol.RecordingTake { number: 1, opened: true, unsynced_ms: 4_500, lost_frames: 60 })
+    slot.state = "failed"
+    slot.fault = .Some("disk_did_not_finish")
+    slot.failure = .Some(freemix.protocol.OutputFailure.new(.FellBehind))
+    status.destinations = [slot.clone()]
+    let after = show_readings(mut watch, status, false, 0, 2_000)
+    assert rs_value(after, .RecordingBehind) == 0 && rs_value(after, .RecordingGap) == 60_000 && rs_value(after, .DiskWriteFailed) == 1_000
+    let sample = recorder_sample(slot)
+    assert sample.is_valid() && sample.take is .Some(take) && take.lost_frames == 60
+}

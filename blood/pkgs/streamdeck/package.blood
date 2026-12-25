@@ -1,0 +1,9 @@
+/// `freemix.streamdeck`: the reports of Elgato's Stream Deck and the pictures on its keys. No I/O.
+Package {
+    name: "freemix.streamdeck"
+    deps: [
+        Dep { name: "freemix.automation" }
+        Dep { name: "freemix.titles" }
+        Dep { name: "image", source: .Blood, allow_ffi: true }
+    ]
+}

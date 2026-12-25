@@ -1,0 +1,18 @@
+namespace freemix.types
+
+test "text cut: every pair of bounds of a mixed text gives whole characters and never stops the program" {
+    let text = "a\u{e9}\u{20ac}\u{1f600}z\u{0}"
+    let whole = std.bytes.of_str(text)
+    for from in 0..text.len() + 3 {
+        for to in 0..text.len() + 3 {
+            let got = text_between(text, from, to)
+            assert text.contains(got) && got.len() <= text.len()
+            if from <= to && to <= text.len() && std.text.is_char_boundary(text, from) && std.text.is_char_boundary(text, to) {
+                assert std.bytes.of_str(got) == whole.view_of()[from..to].to_vec()
+            }
+        }
+        assert text_from(text, from) == text_between(text, from, text.len())
+    }
+    assert text_between(text, 2, 6) == "\u{e9}\u{20ac}" && text_between(text, 0, 2) == "a"
+    assert text_between(text, 5, 1) == "" && text_from(text, 0xffffffffffffffff) == "" && text_between("", 0, 9) == ""
+}

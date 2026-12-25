@@ -301,7 +301,7 @@ test "input video delay, freeze and docs bounds" {
     let s = ShowState.demo()
     let out = ok(s, .SetInputVideoDelay { input: input3(), frames: 12 })
     assert match out.show.input_by_id(input3()) { .Some(v) => v.video_delay_frames, .None => 0u32 } == 12
-    let _ = refused(out.show, .SetInputVideoDelay { input: input3(), frames: 601 })
+    let _ = refused(out.show, .SetInputVideoDelay { input: input3(), frames: MAX_VIDEO_DELAY_FRAMES + 1 })
     let out = ok(out.show, .FreezeInput { input: input3(), frozen: true })
     assert match out.show.input_by_id(input3()) { .Some(v) => v.frozen, .None => false }
 }

@@ -162,7 +162,10 @@ priv fn read_job(
     ReadJob {
         options: run.options, area: r, width, height, range, signal, curve: source_curve(run.options, format.color.transfer), order
         table: if order is .Some(_) { signal.code_table(freemix.video.float_code_levels(range)) } else { [] }
-        deep: if packed_deep(format.pixel) { .Some(freemix.color.DeepReader.new(format.color, format.pixel == .Ayuv64)) } else { .None }
+        deep: if format.pixel is .P010 | .P210 {
+            // Other siting is rare, and read the general way.
+            if run.options.siting == .Left { .Some(freemix.color.DeepReader.planar(format.color)) } else { .None }
+        } else if packed_deep(format.pixel) { .Some(freemix.color.DeepReader.new(format.color, format.pixel == .Ayuv64)) } else { .None }
     }
 }
 
@@ -275,7 +278,7 @@ priv fn alias_region(
 priv fn float_alias_look(
     run: FloatRun, c: Canvas, row: freemix.engine.ShowInput, move p: freemix.compositor.FloatPicture,
 ) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
-    let .Some(.Alias { effects, opacity: level, mask, .. }) = row.saved_kind else { return move p }
+    let .Some(.Alias { effects, opacity: level, mask, place, .. }) = row.saved_kind else { return move p }
     let area = c
     if alias_crop(c, row)? is .Some(r) {
         area.design = freemix.types.VideoDimensions { width: r.width.to_u64(), height: r.height.to_u64() }
@@ -285,9 +288,12 @@ priv fn float_alias_look(
         looked(mut p, LookPass { from_light: true, signal: run.signal }, [], [], steps)
     }
     let shape = mask_area(area, mask)
-    if shape is .None && level == 255 { return move p }
-    let _ = Bands.rows(mut p.data, c.width, .Veil { level, mask: shape })
-    move p
+    if shape is .Some(_) || level != 255 { let _ = Bands.rows(mut p.data, c.width, .Veil { level, mask: shape }) }
+    let .Some(at) = place else { return move p }
+    let out = float_solid(run, c, 0, 0, 0, 0)?
+    float_paint(c, mut out, place_layer(c, row, at, .Premultiplied)?, p, 1.0)?
+    float_done(move p)
+    move out
 }
 
 /// `source_frame` in light. The result is premultiplied and canvas sized.
@@ -431,6 +437,19 @@ priv fn float_scene(
         if !show.scenes[index].layers[n].enabled { continue }
         let area = layer_area(c, show, show.scenes[index].layers[n])?
         let .Some(layer) = posed_layer(area, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
+        if title_light(mut cache, run, c, show, sources, id, layer)? is .Some(title) {
+            let spec = layer_spec(c, 0, layer)
+            let below = if out.take() is .Some(drawn) { move drawn } else {
+                let clear = float_blank(c.width, c.height)
+                let _ = Bands.rows(mut clear.data, c.width, .Fill(ground))
+                move clear
+            }
+            let gain = layer.opacity.to_f32() / 255.0
+            paint_title(c, mut below, spec, title, gain)?
+            title_light_back(mut cache, run.options, move title)
+            out = .Some(move below)
+            continue
+        }
         run.held += 1
         let p = match layer.source {
             .Input { id: input } => float_source(mut cache, mut run, c, show, project, sources, input, depth + 1)?
@@ -599,23 +618,8 @@ priv fn float_keyed(
         let ch = show.switcher.overlays[n]
         let .Some(id) = ch.source else { continue }
         if !ch.shows(id) || ch.opacity == 0 { continue }
-        let position: freemix.render.OverlayPosition = match ch.position {
-            .FullFrame => .FullFrame
-            .TopLeft => .TopLeft
-            .TopRight => .TopRight
-            .BottomLeft => .BottomLeft
-            .BottomRight => .BottomRight
-        }
-        let border: freemix.render.OverlayBorder = match ch.border {
-            .None => .None
-            .ThinWhite => .ThinWhite
-            .ThickWhite => .ThickWhite
-        }
-        let (x, y, w, h) = freemix.render.overlay_geometry(c.width, c.height, position)
-        let layer = freemix.compositor.LayerSpec {
-            translation_x: x, translation_y: y, scale_width: w, scale_height: h, alpha_mode: .Premultiplied,
-            inset_border_width: freemix.render.overlay_border_px(border, w, h)
-        }
+        let layer = overlay_layer(c, ch)
+        layer.alpha_mode = .Premultiplied
         if ch.motion() is .Some(m) {
             if overlay_geometric(m.kind) is .Some(shape) {
                 if m.denominator == 0 || m.numerator > m.denominator { fail VideoError.InvalidTime }
@@ -642,8 +646,45 @@ priv fn float_keyed(
                 continue
             }
         }
+        let gain = ch.opacity.to_f32() / 255.0
+        if plain_title(show, id) {
+            if title_input_light(mut cache, run, c, show, sources, id)? is .Some(title) {
+                paint_title(c, mut base, layer, title, gain)?
+                title_light_back(mut cache, run.options, move title)
+                continue
+            }
+        }
         let p = float_source(mut cache, mut run, c, show, project, sources, id, 0)?
-        float_paint(c, mut base, layer, p, ch.opacity.to_f32() / 255.0)?
+        float_paint(c, mut base, layer, p, gain)?
+        float_done(move p)
+    }
+    run.held -= 1
+    move base
+}
+
+/// `preview_picture` in light.
+priv fn float_preview(
+    mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState,
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
+    let .Some(source) = mix.preview else { fail VideoError.MissingBus }
+    let base = float_bus_source(mut cache, mut run, c, show, project, sources, source, 0)?
+    float_previewed(mut cache, mut run, c, show, project, sources, .None, move base)?
+}
+
+/// `previewed` in light.
+priv fn float_previewed(
+    mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], only: Option<Vec<bool>>, move base: freemix.compositor.FloatPicture,
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
+    run.held += 1
+    for n in 0..show.switcher.overlays.len() {
+        if only is .Some(chosen) && (n >= chosen.len() || !chosen[n]) { continue }
+        let .Some(id) = show.switcher.overlays[n].preview else { continue }
+        let layer = overlay_layer(c, show.switcher.overlays[n])
+        layer.alpha_mode = .Premultiplied
+        let p = float_source(mut cache, mut run, c, show, project, sources, id, 0)?
+        float_paint(c, mut base, layer, p, 1.0)?
         float_done(move p)
     }
     run.held -= 1
@@ -674,10 +715,7 @@ priv fn float_bus(
             move p
         }
         .Input(id) => float_bus_source(mut cache, mut run, c, show, project, sources, .Input(id), 0)?
-        .Preview => {
-            let .Some(source) = mix.preview else { fail VideoError.MissingBus }
-            float_bus_source(mut cache, mut run, c, show, project, sources, source, 0)?
-        }
+        .Preview => float_preview(mut cache, mut run, c, show, project, sources, mix)?
         .Program | .Mix(_) => {
             let number = if bus is .Mix(n) { n } else { 1u8 }
             let .Some(selected) = show.switcher.mix(number) else { fail VideoError.MissingBus }
@@ -707,12 +745,13 @@ priv fn float_write(
     let data: Vec<u8> = []
     if options.pixel == .P010 {
         let (line, chroma) = (c.width * 2, (c.width + 1) / 2 * 4)
-        let pairs = Vec.zeroed_u8((line * 2 + chroma) * ((c.height + 1) / 2))
+        let pairs = Bands.take_bytes((line * 2 + chroma) * ((c.height + 1) / 2))
         done = Bands.codes(mut pairs, line * 2 + chroma, .Pairs { job, from: p })
         data = Vec.zeroed_u8(count * 2 + chroma * ((c.height + 1) / 2))
         let _ = Bands.codes(mut data[0..count * 2], line, .Luma { pairs, line, chroma })
         let end = data.len()
         let _ = Bands.codes(mut data[count * 2..end], chroma, .Chroma { pairs, line, chroma })
+        Bands.give_bytes(move pairs)
     } else {
         let pixel = options.pixel.bytes_per_pixel()
         data = Vec.zeroed_u8(count * pixel)
@@ -865,7 +904,9 @@ priv fn float_feed(
         .Input(input) => float_bus_source(mut cache, mut run, c, show, project, sources, .Input(input), 0)?
         .Scene(_) => fail VideoError.InvalidOutput(id.value)
     }
-    out = float_keyed(mut cache, mut run, c, show, project, sources, mix, .Some(move channels), move out)?
+    let on_air = if bus is .Preview { without_previewed(show, channels) } else { channels.clone() }
+    out = float_keyed(mut cache, mut run, c, show, project, sources, mix, .Some(move on_air), move out)?
+    if bus is .Preview { out = float_previewed(mut cache, mut run, c, show, project, sources, .Some(move channels), move out)? }
     out = float_program_look(mut cache, run, show, move out, black, true)?
     float_written(c, options, move out)?
 }

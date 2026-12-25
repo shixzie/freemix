@@ -101,6 +101,17 @@ priv fn strip_command(row: freemix.engine.ShowInput, change: freemix.protocol.Mi
         .Balance { balance_bp } => .Ok(.SetStripBalance { input, balance_bp: balance_bp.to_i64() }),
         .Delay { delay_samples } => .Ok(.SetStripDelay { input, delay_samples }),
         .MasterSend { enabled } => .Ok(.SetStripMasterSend { input, enabled }),
+        .MasterLevel { level_millidb } => {
+            let levels = row.strip.levels
+            levels.master_millidb = level_millidb
+            .Ok(.SetStripLevels { input, levels })
+        },
+        .InputGain { left_millidb, right_millidb } => {
+            let levels = row.strip.levels
+            levels.left_millidb = left_millidb
+            levels.right_millidb = right_millidb
+            .Ok(.SetStripLevels { input, levels })
+        },
         .AuxSend { aux, change: part } => {
             let send = row.strip.aux_send(aux) ?? freemix.engine.EngineStripSend.default()
             match part {
@@ -176,6 +187,7 @@ pub fn mixer_plan(operation: freemix.protocol.MixerCommand, show: freemix.engine
             }
             .Ok(ControlCommandPlan { commands })
         },
+        .Ceiling { target, change } => .Ok(ControlCommandPlan { commands: [ceiling_plan(target, change, show)?] }),
         .Patch { command } => channel_patch_plan(command, show),
     }
 }
@@ -223,6 +235,9 @@ priv fn mixer_strip(row: freemix.engine.ShowInput) -> freemix.protocol.MixerStri
             limiter_ceiling_millidb: dsp.limiter_ceiling_millidb,
         },
         patch: channel_patch_summary(row),
+        levels: if strip.levels.is_unity() { .None } else { .Some(freemix.protocol.MixerStripLevels {
+            master_millidb: strip.levels.master_millidb, left_millidb: strip.levels.left_millidb, right_millidb: strip.levels.right_millidb,
+        }) },
     }
 }
 
@@ -286,6 +301,7 @@ pub fn mixer_changes_from_events(show: freemix.engine.ShowState, events: Vec<fre
     let auxiliary: Vec<freemix.types.BusId> = []
     let groups: Vec<u8> = []
     let master = false
+    let ceilings = false
     let last: Option<u64> = .None
     let bytes: u64 = 0
     let at = events.len()
@@ -321,6 +337,11 @@ pub fn mixer_changes_from_events(show: freemix.engine.ShowState, events: Vec<fre
                 if master { continue }
                 master = true
                 .Master { state: mixer_master(show) }
+            },
+            .OutputCeilingsChanged => {
+                if ceilings { continue }
+                ceilings = true
+                .Ceilings { rows: ceiling_states(show.output_ceilings) }
             },
             _ => continue,
         }
@@ -388,8 +409,9 @@ pub fn mixer_query_reply(show: freemix.engine.ShowState, server: freemix.protoco
     }
     let auxiliary: Vec<freemix.protocol.MixerAuxState> = if reply is .Patch { .. } { [] } else { mixer_auxiliary(show) }
     let groups: Vec<freemix.protocol.MixerGroupState> = if reply is .Patch { .. } { [] } else { mixer_groups(show) }
+    let ceilings: Option<Vec<freemix.protocol.OutputCeilingState>> = if reply is .Patch { .. } { .None } else { .Some(ceiling_states(show.output_ceilings)) }
     .Ok(freemix.protocol.MixerDeskMessage {
-        groups,
+        groups, ceilings,
         request_id: request.request_id.clone(), server: server.clone(), revision, master: mixer_master(show), auxiliary, reply,
     })
 }

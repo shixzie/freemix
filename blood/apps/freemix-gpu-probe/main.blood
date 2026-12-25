@@ -1,0 +1,173 @@
+namespace freemix_gpu_probe
+
+// Evidence, not product: one 1920x1080 picture through two shaders and back, compared with the CPU.
+// Its times say nothing about a graphics card when the device is a software one.
+
+priv const WIDTH: u64 = 1920
+priv const HEIGHT: u64 = 1080
+priv const EDGE: u64 = 33
+priv const LIMIT_NS: u64 = 20_000_000_000
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))
+}
+
+/// The upper half holds ramps, so that every code of each channel is there; the lower half is noise.
+@overflow(wrap)
+priv fn picture() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(WIDTH * HEIGHT * 4)
+    let seed = 88_172_645_463_325_252u64
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            if y < HEIGHT / 2 {
+                out.push((x & 255).to_u8())
+                out.push((y & 255).to_u8())
+                out.push(((x / 8 + y) & 255).to_u8())
+                out.push((x / 8 & 255).to_u8())
+            } else {
+                seed = seed ^ (seed << 13)
+                seed = seed ^ (seed >> 7)
+                seed = seed ^ (seed << 17)
+                out.push_u32_le((seed >> 16 & 0xffff_ffff).to_u32())
+            }
+        }
+    }
+    out
+}
+
+/// A bent table with colours that mix, so that a wrong order of axes or a wrong tetrahedron shows.
+priv fn film() -> freemix.color.CubeLut fails { freemix.color.CubeError } {
+    let entries: Vec<color.Rgb> = Vec.with_capacity(EDGE * EDGE * EDGE)
+    let most = (EDGE - 1).to_f64()
+    for b in 0..EDGE {
+        for g in 0..EDGE {
+            for r in 0..EDGE {
+                let (x, y, z) = (r.to_f64() / most, g.to_f64() / most, b.to_f64() / most)
+                entries.push(color.Rgb.new(
+                    (std.f64.pow(x, 0.8) * 0.9 + 0.1 * z).to_f32(),
+                    (y * y * 0.4 + y * 0.5 + 0.1 * x * z).to_f32(),
+                    (std.f64.pow(z, 1.3) * 1.1 - 0.05 * y).to_f32(),
+                ))
+            }
+        }
+    }
+    freemix.color.new_3d(EDGE, move entries, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))?
+}
+
+priv struct Compared { most: u64, different: u64, sum: u64, alpha: u64 }
+
+priv fn compare(want: [u8], got: [u8]) -> Compared {
+    let out = Compared { most: 0, different: 0, sum: 0, alpha: 0 }
+    for i in 0..want.len() {
+        let off = (want[i].to_i64() - got[i].to_i64()).abs().to_u64()
+        if off == 0 { continue }
+        if i % 4 == 3 { out.alpha += 1 }
+        out.different += 1
+        out.sum += off
+        out.most = std.num.max(out.most, off)
+    }
+    out
+}
+
+priv fn shown(name: str, c: Compared, samples: u64) needs { std.sys.Stdio } {
+    say("${name}: ${c.different} of ${samples} bytes differ, largest ${c.most} codes, sum ${c.sum}, alpha ${c.alpha}")
+}
+
+/// `leak` keeps one buffer to the end, which a validation layer must notice.
+priv fn probe(library: Option<std.ffi.CStr>, leak: bool) -> u8
+    needs { freemix.vulkan.VulkanSys, std.sys.Stdio, std.sys.Clock } fails { freemix.vulkan.VulkanError } {
+    let start = std.sys.Clock.now()
+    let gpu = freemix.vulkan.vulkan_open(library)?
+    defer gpu.close()
+    let api = gpu.card.api
+    say("device: ${gpu.card.name}, kind ${gpu.card.kind}, vendor ${gpu.card.vendor}, Vulkan ${api.0}.${api.1}.${api.2}, opened in ${(std.sys.Clock.now() - start) / 1_000} us")
+    let raw = picture()
+    let size = raw.len()
+    let source = gpu.buffer(size, false)?
+    defer gpu.end_buffer(source)
+    let result = gpu.buffer(size, true)?
+    defer gpu.end_buffer(result)
+    let table = gpu.buffer(EDGE * EDGE * EDGE * 16, false)?
+    defer gpu.end_buffer(table)
+    let invert = gpu.kernel(freemix.vulkan.vulkan_invert_code(), 2, 2)?
+    defer gpu.end_kernel(invert)
+    let lut = gpu.kernel(freemix.vulkan.vulkan_lut_code(), 3, 3)?
+    defer gpu.end_kernel(lut)
+    if leak { let _ = gpu.buffer(4, false)? }
+    say("kernels: 2")
+
+    let groups = ((WIDTH / 8).to_u32(), (HEIGHT / 8).to_u32())
+    let got: Vec<u8> = Vec.zeroed_u8(size)
+    let from = std.sys.Clock.now()
+    gpu.write(source, raw)?
+    gpu.run(invert, [source, result], [WIDTH.to_u32(), HEIGHT.to_u32()], groups, LIMIT_NS)?
+    gpu.read(result, mut got)?
+    let took = std.sys.Clock.now() - from
+    let want: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size { want.push(if i % 4 == 3 { raw[i] } else { 255 - raw[i] }) }
+    let whole = compare(want, got)
+    shown("invert", whole, size)
+    say("invert: ${took / 1_000} us there and back")
+
+    let cube = film() catch { _ => fail freemix.vulkan.VulkanError.Invalid { detail: "the table" } }
+    let bytes: Vec<u8> = Vec.with_capacity(table.size)
+    for e in cube.entries_view() {
+        for v in [e.r, e.g, e.b, 0.0f32] { bytes.push_u32_le(std.f32.to_bits(v)) }
+    }
+    gpu.write(table, bytes)?
+    let from = std.sys.Clock.now()
+    gpu.run(lut, [source, result, table], [WIDTH.to_u32(), HEIGHT.to_u32(), EDGE.to_u32()], groups, LIMIT_NS)?
+    gpu.read(result, mut got)?
+    let took = std.sys.Clock.now() - from
+    for p in 0..size / 4 {
+        let i = p * 4
+        let v = cube.sample(color.Rgb.new(raw[i].to_f32() / 255.0, raw[i + 1].to_f32() / 255.0, raw[i + 2].to_f32() / 255.0), .Tetrahedral)
+        want[i] = freemix.color.quantize_channel(v.r)
+        want[i + 1] = freemix.color.quantize_channel(v.g)
+        want[i + 2] = freemix.color.quantize_channel(v.b)
+        want[i + 3] = raw[i + 3]
+    }
+    let graded = compare(want, got)
+    shown("lut", graded, size)
+    say("lut: ${took / 1_000} us there and back")
+    let moved = compare(raw, got)
+    if moved.different < size / 4 {
+        say("FAILED: the table changed almost nothing, so the comparison proves nothing")
+        return 1
+    }
+    if whole.different != 0 || graded.most > 1 || graded.alpha != 0 {
+        say("FAILED")
+        return 1
+    }
+    say("ok")
+    0
+}
+
+priv fn answer(library: Option<std.ffi.CStr>, leak: bool) -> u8 needs { freemix.vulkan.VulkanSys, std.sys.Stdio, std.sys.Clock } {
+    let done = try probe(library, leak)
+    match done {
+        .Ok(code) => code
+        .Err(freemix.vulkan.VulkanError.NoLoader) => {
+            say("no GPU: this machine has no Vulkan loader")
+            3
+        }
+        .Err(freemix.vulkan.VulkanError.NoDevice) => {
+            say("no GPU: Vulkan is installed and shows no device that computes")
+            3
+        }
+        .Err(e) => {
+            say("FAILED: ${std.text.show(e)}")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() > 1 || (args.len() == 1 && args[0] != "missing" && args[0] != "leak") {
+        std.sys.Stdio.eprintln("usage: freemix-gpu-probe [missing | leak]")
+        return 2
+    }
+    let library: Option<std.ffi.CStr> = if args.len() == 1 && args[0] == "missing" { .Some(c"libvulkan-that-is-not-there.so.1") } else { .None }
+    provide { std.Unsafe } { provide { freemix.vulkan.VulkanSys } { answer(library, args.len() == 1 && args[0] == "leak") } }
+}

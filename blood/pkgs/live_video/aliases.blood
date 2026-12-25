@@ -124,8 +124,8 @@ priv fn alias_picture(
 }
 
 priv fn alias_look(c: Canvas, row: freemix.engine.ShowInput, move f: freemix.types.RawVideo)
-    -> freemix.types.RawVideo fails { VideoError } {
-    let .Some(.Alias { effects, opacity: level, mask, .. }) = row.saved_kind else { return move f }
+    -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
+    let .Some(.Alias { effects, opacity: level, mask, place, .. }) = row.saved_kind else { return move f }
     if effects.len() > freemix.model.MAX_EFFECTS_PER_LAYER { fail VideoError.InvalidAlias(row.id.value) }
     // Radii and masks are authored in the pixels of the cropped picture.
     let area = c
@@ -140,15 +140,36 @@ priv fn alias_look(c: Canvas, row: freemix.engine.ShowInput, move f: freemix.typ
         f.data = freemix.compositor.apply_video_effect(f.data, c.width, c.height, parsed)
     }
     let shape = mask_area(area, mask)
-    if shape is .None && level == 255 { return move f }
-    for y in 0..c.height {
-        for x in 0..c.width {
-            let i = (y * c.width + x) * 4 + 3
-            f.data[i] = freemix.video.multiply_u8(f.data[i],
-                freemix.video.multiply_u8(level, freemix.compositor.mask_factor(x, y, shape)))
+    if shape is .Some(_) || level != 255 {
+        for y in 0..c.height {
+            for x in 0..c.width {
+                let i = (y * c.width + x) * 4 + 3
+                f.data[i] = freemix.video.multiply_u8(f.data[i],
+                    freemix.video.multiply_u8(level, freemix.compositor.mask_factor(x, y, shape)))
+            }
         }
     }
-    move f
+    let .Some(p) = place else { return move f }
+    let scene = new_scene(c, freemix.compositor.Rgba8.transparent())?
+    scene.push_layer(place_layer(c, row, p, .Straight)?)
+    let out = compose(scene, [move f])?
+    // Whoever reads an input takes straight pixels.
+    out.data = try { freemix.video.unpremultiply_rgba8(out.data, c.width.to_u32(), c.height.to_u32())? }
+        catch { e => fail VideoError.Render(freemix.render.RenderError.Video(e)) }
+    move out
+}
+
+/// The finished picture of an alias as one layer of an otherwise clear canvas.
+priv fn place_layer(c: Canvas, row: freemix.engine.ShowInput, p: freemix.model.PicturePlace, alpha: freemix.types.AlphaMode)
+    -> freemix.compositor.LayerSpec fails { VideoError } {
+    if !p.is_valid() { fail VideoError.InvalidAlias(row.id.value) }
+    freemix.compositor.LayerSpec {
+        translation_x: p.x.to_i64() * c.width.to_i64() / c.design.width.to_i64(),
+        translation_y: p.y.to_i64() * c.height.to_i64() / c.design.height.to_i64(),
+        scale_width: std.num.max(1u64, p.width.to_u64() * c.width / c.design.width),
+        scale_height: std.num.max(1u64, p.height.to_u64() * c.height / c.design.height),
+        alpha_mode: alpha, sampling: .Bilinear
+    }
 }
 
 /// Layer crops and masks address the picture the layer draws. Over a cropped

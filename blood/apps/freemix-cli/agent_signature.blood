@@ -1,0 +1,79 @@
+namespace freemix_cli_main
+
+// A method as TypeScript writes it. This is what a model reads before it calls
+// something, so it is short, and it leaves out nothing that the JSON Schema of
+// the method checks: tools/e2e/mcp_conformance.sh and the tests read every
+// signature back and compare the two.
+
+/// Said once in the description of `execute`.
+priv const AGENT_TYPES: str = r#"type Id = string /* whole number above 0, as text */; type Counter = string /* whole number, as text */; type Digits = string /* whole number, may be negative, as text */
+type Show = { method: string, engine: string, project: string, log: string, epoch: Digits, revision: Digits }
+number is always a whole number. @maxBytes counts UTF-8."#
+
+/// The guards of a change, whose meaning the description of `execute` gives.
+priv const AGENT_GUARDS: [str; 4] = ["project", "log", "revision", "retryKey"]
+
+priv fn sig_kind(kind: AgentKind) -> (str, str) {
+    match kind {
+        .Id => ("Id", ""),
+        .Counter => ("Counter", ""),
+        .Int { low, high } => ("number", "@minimum ${low} @maximum ${high}"),
+        .Text { bytes } => ("string", "@maxBytes ${bytes}"),
+        .Flag => ("boolean", ""),
+        .Choice(choices) => (std.text.join(choices.map { c => std.json.encode(c) }, " | "), ""),
+        .Object => ("object", ""),
+        .Array { limit } => ("unknown[]", "@maxItems ${limit}"),
+    }
+}
+
+priv fn agent_signature_input(spec: AgentSpec) -> str {
+    let params = agent_parameters(spec)
+    if params.is_empty() { return "" }
+    let own = spec.params.len()
+    let rows: Vec<str> = []
+    for i in 0..params.len() {
+        let p = params[i]
+        let (kind, rule) = sig_kind(p.kind)
+        // The words of a comment must not end it.
+        let about = if i >= own && AGENT_GUARDS.to_vec().contains(p.name) { "" } else { p.about.replace("*/", "* /") }
+        let notes = std.text.join([about, rule].to_vec().filter { t => !t.is_empty() }, " ")
+        rows.push("${if notes.is_empty() { "" } else { "/** ${notes} */ " }}${p.name}${if p.optional { "?" } else { "" }}: ${kind}")
+    }
+    "{ ${std.text.join(rows, ", ")} }"
+}
+
+/// One type of the notation of `agent_returns.blood`.
+priv fn sig_type(mut r: AgentShape) -> str {
+    let out = ""
+    if shape_eat(mut r, '[') {
+        let item = sig_type(mut r)
+        let _ = shape_eat(mut r, ']')
+        out = if item.contains(" | ") && !item.starts_with("{") { "(${item})[]" } else if item.ends_with("} | null") { "(${item})[]" } else { "${item}[]" }
+    } else if shape_eat(mut r, '{') {
+        let rows: Vec<str> = []
+        loop {
+            let name = shape_word(mut r)
+            if name.is_empty() { break }
+            let maybe = if shape_eat(mut r, '?') { "?" } else { "" }
+            let _ = shape_eat(mut r, ':')
+            rows.push("${name}${maybe}: ${sig_type(mut r)}")
+            if !shape_eat(mut r, ',') { break }
+            let _ = shape_eat(mut r, ' ')
+        }
+        let _ = shape_eat(mut r, '}')
+        out = if rows.is_empty() { "{}" } else { "{ ${std.text.join(rows, ", ")} }" }
+    } else {
+        out = match shape_word(mut r) { "int" => "number", "flag" => "boolean", "digits" => "Digits", "text" => "string", _ => "unknown" }
+    }
+    if shape_eat(mut r, '?') { "${out} | null" } else { out }
+}
+
+/// What ends at this console, in its own file or at its machine, names no show.
+priv fn agent_names_show(path: str) -> bool { !agent_keys_local(path) && !agent_doctor_owns(path) }
+
+priv fn agent_signature(spec: AgentSpec) -> str {
+    let r = AgentShape { text: "{${agent_returns(spec)}}", at: 0 }
+    let answer = sig_type(mut r)
+    let who = if agent_names_show(spec.path) { "Show & " } else { "" }
+    "tools.${spec.path}(${agent_signature_input(spec)}): Promise<${who}${answer}>"
+}

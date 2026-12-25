@@ -191,7 +191,7 @@ priv fn authorize_with_state(
 /// The authority gate every command handler uses. Authorization is enforced
 /// inside this service (and its `.Memory` layer), never left to optional
 /// outer middleware; wrapping layers only delegate or add further denials.
-pub service AuthGate default AuthGate.Memory {
+pub shareable service AuthGate default AuthGate.Memory {
     fn authenticate(token: str) -> Principal fails { AuthError }
     fn authorize(p: Principal, action: Action) -> () fails { AuthError }
 }

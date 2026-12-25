@@ -78,6 +78,7 @@ priv fn tb_event_title(event: u64) -> freemix.ui.GuideText {
         11 => tb_text("Guest connects", "Se conecta el invitado"), 12 => tb_text("Guest disconnects", "Se desconecta el invitado"),
         13 => tb_text("Becomes the active speaker", "Pasa a ser quien habla"), 14 => tb_text("Stops being the active speaker", "Deja de ser quien habla"),
         15 => tb_text("Goes to a mix or output", "Va a una mezcla o salida"), 16 => tb_text("Leaves a mix or output", "Sale de una mezcla o salida"),
+        17 => tb_text("Caller presses a key", "Quien llama pulsa una tecla"),
         _ => tb_text("Replay ends", "Termina la repetición"),
     }
 }
@@ -108,6 +109,7 @@ priv fn tb_event_text(event: freemix.protocol.TriggerEditEvent) -> freemix.ui.Gu
         .CallConnected => tb_event_title(11), .CallDisconnected => tb_event_title(12), .SpeakerStarted => tb_event_title(13), .SpeakerStopped => tb_event_title(14),
         .Entered { place } => tb_text("Goes to ${tb_place_name(place).en}", "Va a ${tb_place_name(place).es}"),
         .Left { place } => tb_text("Leaves ${tb_place_name(place).en}", "Sale de ${tb_place_name(place).es}"),
+        .KeyPressed { key } => tb_text("Caller presses ${key}", "Quien llama pulsa ${key}"),
     }
 }
 
@@ -234,7 +236,7 @@ priv fn tb_arm_text(s: TbState) -> freemix.ui.GuideText {
 }
 
 priv fn tb_unit_text(event: u64) -> freemix.ui.GuideText {
-    match tb_unit(event) { .Frames => tb_text("frames", "fotogramas"), .Seconds => tb_text("seconds", "segundos"), .None => tb_fine() }
+    match tb_unit(event) { .Frames => tb_text("frames", "fotogramas"), .Seconds => tb_text("seconds", "segundos"), .Key => tb_text("key", "tecla"), .None => tb_fine() }
 }
 
 priv fn tb_doubt_text(s: TbState, data: TbData, doubt: TbFlight) -> freemix.ui.GuideText {

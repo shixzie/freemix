@@ -1,0 +1,40 @@
+namespace freemixd_main
+
+// The slides of a running slideshow in list order (IN-009): a folder as it is played now, not as
+// it was saved. Only for operators: a line names a file of the show.
+
+/// What the names of one answer may take, below the longest line.
+priv const SLIDE_NAMES_BYTES: u64 = 24_000
+
+priv fn slide_label(images: TimedImages, input: freemix.types.InputId, slide: u64) -> str {
+    let .Some(k) = page_reel(images, input) else { return "" }
+    let rows = images.inputs[k].reel.slides(slide, 1)
+    if rows.is_empty() { "" } else { presenter_words(rows[0].caption, freemix.protocol.MAX_PAGED_TITLE_BYTES, false) }
+}
+
+priv fn answer_slides(live: MediaState, core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.SlideshowSlidesRequest) -> Result<freemix.protocol.SlideshowSlidesMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    let revision = core.revision()
+    let id = request.request_id
+    if !freemix.control.allows_media_transport(caller) { return .Err(import_refusal(id, revision, .PermissionDenied, "the slides need an operator")) }
+    let input = freemix.types.InputId { value: request.input.value }
+    if !(saved_pages(core, input) is .Some(.Some(_))) { return .Err(import_refusal(id, revision, .InvalidCommand, "this input is no slideshow")) }
+    let at = page_position(live.images, input)
+    let k = page_reel(live.images, input)
+    if at.is_none() || k.is_none() { return .Err(import_refusal(id, revision, .Unavailable, "the pages are not ready yet", true)) }
+    let total: u64 = if at is .Some(place) { place.count.to_u64() } else { 0 }
+    if request.offset.to_u64() > total { return .Err(import_refusal(id, revision, .InvalidCommand, "there are only ${total} pages")) }
+    let slides: Vec<freemix.protocol.SlideshowSlide> = []
+    let listing: u64 = 0
+    if k is .Some(i) {
+        listing = live.images.inputs[i].reel.listing()
+        let bytes: u64 = 0
+        for row in live.images.inputs[i].reel.slides(request.offset.to_u64(), request.limit.to_u64()) {
+            let caption = presenter_words(row.caption, 256, false)
+            bytes += row.uri.len() + caption.len()
+            if bytes > SLIDE_NAMES_BYTES && !slides.is_empty() { break }
+            slides.push(freemix.protocol.SlideshowSlide { asset_uri: row.uri.clone(), caption: .Some(caption) })
+        }
+    }
+    .Ok(freemix.protocol.SlideshowSlidesMessage { request_id: id.clone(), input: request.input, generation: listing, offset: request.offset, total: total.to_u32(), slides: move slides })
+}

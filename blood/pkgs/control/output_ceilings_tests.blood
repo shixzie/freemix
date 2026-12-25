@@ -1,0 +1,36 @@
+namespace freemix.control
+
+priv fn oct_set(kind: freemix.protocol.OutputCeilingKind, number: Option<u64>, change: freemix.protocol.OutputCeilingChange) -> freemix.protocol.MixerCommand {
+    .Ceiling { target: freemix.protocol.OutputCeilingTarget { kind, number }, change }
+}
+
+test "output ceilings: a command changes one row, the answer and the event carry all, and a save keeps them" {
+    let show = freemix.engine.ShowState.demo()
+    let events: Vec<freemix.engine.EngineEvent> = []
+    for cmd in [oct_set(.Stream, .None, .Limit { millidb: -1_500 }), oct_set(.Recording, .Some(2), .Off), oct_set(.Iso, .Some(show.inputs[0].id.value), .Limit { millidb: -3_000 }),
+        oct_set(.Recording, .Some(2), .Follow)] {
+        let (next, more) = mk_run(show, cmd)
+        show = next
+        for event in more { events.push(event.clone()) }
+    }
+    assert show.output_ceilings.len() == 2
+    let changes = mixer_changes_from_events(show, events)
+    // Only the last of one batch counts.
+    assert changes.len() == 4 && changes[2].is_none() && changes[3] is .Some(.Ceilings { rows }) && rows.len() == 2 && rows[0].millidb == .Some(-1_500)
+    let request = freemix.protocol.MixerDeskRequest { request_id: "q1", query: .Strips { offset: 0 } }
+    let .Ok(msg) = mixer_query_reply(show, mk_server(), 4, request) else { assert false; return }
+    msg.validate()?
+    assert msg.ceilings is .Some(rows) && rows == ceiling_states(show.output_ceilings)
+    let template = freemix.model.Project.new(freemix.types.ProjectId { value: 9 }, "Ceilings")?
+    let project = std.json.decode<freemix.model.Project>(std.json.encode(project_from_show(template, show)))?
+    assert project.output_ceilings == show.output_ceilings && freemix.engine.from_project(project)?.output_ceilings == show.output_ceilings
+}
+
+test "output ceilings: an output that is not there and wrong values are refused" {
+    let show = freemix.engine.ShowState.demo()
+    for cmd in [oct_set(.Iso, .Some(4_000), .Off), oct_set(.Stream, .Some(4_000), .Limit { millidb: -1_000 }), oct_set(.Recording, .Some(3), .Off),
+        oct_set(.Replay, .Some(1), .Off), oct_set(.Stream, .None, .Follow), oct_set(.Stream, .None, .Limit { millidb: 1 }), oct_set(.Stream, .None, .Limit { millidb: -20_001 })] {
+        assert mixer_plan(cmd, show) is .Err(_)
+    }
+    assert mixer_action(oct_set(.Stream, .None, .Off)) == .AudioMixer
+}

@@ -252,3 +252,30 @@ test "virtual alias: tally reaches the shared source and a scene behind an alias
     mark_scenes(c, show, mut feeds)
     assert feeds.contains(.Input(vid(1)))
 }
+
+priv fn placed_alias(place: freemix.model.PicturePlace) -> freemix.model.InputKind {
+    .Alias { target: vid(20), crop: .None, effects: [], opacity: 255, mask: .None, place: .Some(place) }
+}
+
+test "virtual alias: a place moves and scales the finished picture, the same in both renderers" {
+    let (show, project) = camera_show()
+    let cache = Cache.new()
+    let frames = [camera(20, 200)].to_vec()
+    let whole = look(mut cache, show, project, frames, 20)?
+    // The whole canvas is the same as no place.
+    show.inputs[at(show, 21)].saved_kind = .Some(placed_alias(freemix.model.PicturePlace { x: 0, y: 0, width: 8, height: 4 }))
+    assert look(mut cache, show, project, frames, 21)? == whole
+    // Moved half out: the left half is black and the right one has the left half of the camera.
+    show.inputs[at(show, 21)].saved_kind = .Some(placed_alias(freemix.model.PicturePlace { x: 4, y: 0, width: 8, height: 4 }))
+    let moved = look(mut cache, show, project, frames, 21)?
+    assert px(moved, 3, 1) == (0u8, 0u8, 0u8) && px(moved, 4, 1) == (0u8, 10u8, 200u8) && px(moved, 7, 3) == (30u8, 30u8, 200u8)
+    // An alias of it shows the camera, as with its crop, and the camera is as it was.
+    assert look(mut cache, show, project, frames, 22)? == whole && look(mut cache, show, project, frames, 20)? == whole
+    show.inputs[at(show, 21)].saved_kind = .Some(placed_alias(freemix.model.PicturePlace { x: 2, y: 1, width: 4, height: 2 }))
+    let small = look(mut cache, show, project, frames, 21)?
+    assert px(small, 1, 1) == (0u8, 0u8, 0u8) && px(small, 2, 0) == (0u8, 0u8, 0u8) && px(small, 3, 1).2 == 200 && px(small, 6, 2) == (0u8, 0u8, 0u8)
+    let deep = Cache.new()
+    deep.linear.enabled = true
+    let light = render_light(mut deep, show, project, frames, .Input(vid(21)), 8, 4, FloatOptions {})?
+    for y in 0..4 { for x in 0..8 { assert (light.data[(y * 8 + x) * 4 + 2] > 0.01) == (px(small, x, y).2 > 20) } }
+}

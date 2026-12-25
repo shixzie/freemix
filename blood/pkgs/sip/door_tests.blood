@@ -250,9 +250,9 @@ test "sip encrypted: a line of keys is read exactly, and nothing that would weak
     // Encrypted when offered, in either way of saying it, and never by accident.
     for profile in ["RTP/SAVP", "RTP/AVP"] {
         let sdp = "${SQ_SDP.replace("RTP/AVP", profile)}${DR_LOCK}"
-        assert SipSound.parse(sdp, true)?.crypto is .Some(_) && SipSound.parse(sdp, true)?.answer("10.0.0.1", 4_000, 1, 1, .Pcma, true, c.keys.line("7")).contains("m=audio 4000 ${profile} 8 101\r\na=crypto:7 ")
+        assert SipSound.parse(sdp, .Sdes)?.crypto is .Some(_) && SipSound.parse(sdp, .Sdes)?.answer("10.0.0.1", 4_000, 1, 1, .Pcma, true, c.keys.line("7")).contains("m=audio 4000 ${profile} 8 101\r\na=crypto:7 ")
     }
-    assert (try SipSound.parse(SQ_SDP, true)).is_err() && (try SipSound.parse(SQ_SDP.replace("RTP/AVP", "RTP/SAVP"), true)).is_err() && (try SipSound.parse("${SQ_SDP.replace("RTP/AVP", "RTP/SAVP")}${DR_LOCK}")).is_err()
+    assert (try SipSound.parse(SQ_SDP, .Sdes)).is_err() && (try SipSound.parse(SQ_SDP.replace("RTP/AVP", "RTP/SAVP"), .Sdes)).is_err() && (try SipSound.parse("${SQ_SDP.replace("RTP/AVP", "RTP/SAVP")}${DR_LOCK}")).is_err()
 }
 
 test "sip encrypted: a call over TLS is heard both ways, on hold and back, and is not readable" {

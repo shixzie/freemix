@@ -43,6 +43,11 @@ pub fn ControlCore.wants_trigger_levels(core: ControlCore) -> bool {
     core.input_watch.wants_levels(freemix.engine.authority_show_view(core.engine))
 }
 
+/// A key that a caller pressed on a telephone, once each. The host has checked that an operator allowed it.
+pub fn ControlCore.observe_trigger_key(mut core: ControlCore, input: freemix.types.InputId, generation: u64, key: str) {
+    core.input_watch.observe_key(freemix.engine.authority_show_view(core.engine), input, generation, key, core.now_frame)
+}
+
 /// `levels` is None for a tick that was not mixed: that is no silence.
 pub fn ControlCore.observe_trigger_people(mut core: ControlCore, calls: [freemix.engine.InputTriggerCall],
     levels: Option<Vec<freemix.engine.InputTriggerLevel>>) {

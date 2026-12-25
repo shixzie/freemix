@@ -168,7 +168,7 @@ test "recorder format: two sinks take the same frames and start different encode
     let filters = " .. crop V->V x\n .. scale V->V x\n .. format V->V x\n .. pad V->V x\n .. setsar V->V x\n .. setparams V->V x\n"
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, Volume.Unavailable, PicTools(encoders, filters) } {
         std.sys.Fs.make_dir_all("/rec")?
-        provide { Sinks.Live(SinkConfig { secret_dir: .Some("/rec") }) } {
+        provide { RecordDesk.Off, Sinks.Live(SinkConfig { secret_dir: .Some("/rec") }) } {
             let caps = Sinks.probe()?
             assert caps.x265 && caps.scaling && !caps.hevc_videotoolbox
             let one = pic_spec(.None, .X264)

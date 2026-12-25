@@ -32,7 +32,10 @@ async function connect(...more) {
 const tool = async (c, name, args, options) => line === 'v2'
   ? await c.callTool({ name, arguments: args }, options)
   : await c.callTool({ name, arguments: args }, undefined, options)
-const call = (c, method, args = {}) => tool(c, 'freemix_call', { method, args })
+const call = async (c, method, args = {}) => {
+  const got = await tool(c, 'execute', { code: `return await tools.${method}(${JSON.stringify(args)})` })
+  return got.isError ? got : { ...got, structuredContent: got.structuredContent.result }
+}
 
 const [c, wrong] = await connect()
 const version = line === 'v2' ? c.getNegotiatedProtocolVersion() : c.transport._protocolVersion ?? '2025-11-25'
@@ -44,14 +47,15 @@ check('it offers tools, resources and prompts', can.tools && can.resources && ca
 
 // The SDK validates each list against its own schemas, and each tool's output schema when it is called.
 const tools = (await c.listTools()).tools
-check('there are three tools', tools.map(t => t.name).sort().join() === 'freemix_call,freemix_execute,freemix_search', tools.map(t => t.name))
+check('there are two tools', tools.map(t => t.name).join() === 'execute,search', tools.map(t => t.name))
 check('each tool has a schema and hints', tools.every(t => t.inputSchema.type === 'object' && t.annotations), tools)
 
-const found = await tool(c, 'freemix_search', { query: 'show.get' })
-check('search finds the method with the schema of its answer', found.structuredContent.items[0].method === 'show.get' && found.structuredContent.items[0].outputSchema, found)
+const found = await tool(c, 'search', { query: 'show.get', schema: true })
+check('search finds the method with its signature and the schema of its answer', found.structuredContent.items[0].path === 'show.get'
+  && found.structuredContent.items[0].signature.startsWith('tools.show.get(') && found.structuredContent.items[0].schema.output, found)
 const show = (await call(c, 'show.get')).structuredContent
 check('a call answers', /^\d+$/.test(show.revision) && show.project, show)
-const ran = await tool(c, 'freemix_execute', { code: 'const a = await fm.show.get({}); const b = await fm.inputs.list({}); return {r: a.revision, n: b.items.length};' })
+const ran = await tool(c, 'execute', { code: 'const a = await tools.show.get({}); const b = await tools.inputs.list({}); return {r: a.revision, n: b.items.length};' })
 check('a program answers', ran.structuredContent.result.r === show.revision && ran.structuredContent.result.n > 0, ran)
 
 const listed = await c.listResources()
@@ -82,16 +86,16 @@ check('a page says how many there are', first.total >= first.items.length, first
 const denied = await call(c, 'switcher.cut', { project: show.project, log: show.log, revision: show.revision, retryKey: 'sdk.denied' })
 check('a change without its grant is a tool error with a code', denied.isError === true && denied.structuredContent.code === 'grant_required', denied)
 await fails('an unknown tool', -32602, () => tool(c, 'freemix_nothing', {}))
-const odd = await tool(c, 'freemix_call', { method: 'show.get', extra: 1 }).catch(e => ({ isError: true, structuredContent: { code: String(e.code) } }))
+const odd = await tool(c, 'search', { query: 'show.get', extra: 1 }).catch(e => ({ isError: true, structuredContent: { code: String(e.code) } }))
 check('an unknown argument is refused', odd.isError === true, odd)
-const large = await tool(c, 'freemix_execute', { code: 'return 1;' + ' '.repeat(70_000) }).catch(e => ({ isError: true, structuredContent: { code: String(e.code) } }))
+const large = await tool(c, 'execute', { code: 'return 1;' + ' '.repeat(70_000) }).catch(e => ({ isError: true, structuredContent: { code: String(e.code) } }))
 check('a program over 64 KiB is refused', large.isError === true, large)
 check('and the server goes on', (await call(c, 'show.get')).structuredContent.revision === show.revision)
 
 // Progress and cancellation.
-const program = Array.from({ length: 12 }, (_, i) => `const v${i} = await fm.show.get({});`).join('') + 'return v11.revision;'
+const program = Array.from({ length: 12 }, (_, i) => `const v${i} = await tools.show.get({});`).join('') + 'return v11.revision;'
 const steps = []
-await tool(c, 'freemix_execute', { code: program }, { onprogress: p => steps.push(p.progress) })
+await tool(c, 'execute', { code: program }, { onprogress: p => steps.push(p.progress) })
 await new Promise(done => setTimeout(done, 50))
 // The TypeScript SDK hands a notification on one step later than an answer. Progress that arrives in the same read as the
 // answer finds its handler gone, and the SDK gives it to onerror instead. Nothing may be missing from the two together.
@@ -102,7 +106,7 @@ wrong.splice(0, wrong.length, ...wrong.filter(m => !m.startsWith(LATE)))
 const stop = new AbortController()
 setTimeout(() => stop.abort('enough'), 1)
 let answered = false
-try { await tool(c, 'freemix_execute', { code: program }, { signal: stop.signal }); answered = true } catch { }
+try { await tool(c, 'execute', { code: program }, { signal: stop.signal }); answered = true } catch { }
 check('after a cancelled call the server goes on', (await call(c, 'show.get')).structuredContent.revision === show.revision, answered)
 // Progress that was on its way when the call was cancelled is allowed by the protocol.
 const unread = wrong.filter(m => !m.startsWith(LATE))

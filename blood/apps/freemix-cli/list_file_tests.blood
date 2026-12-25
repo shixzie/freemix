@@ -12,11 +12,32 @@ test "playlist files: the words, the options and what is refused" {
 }
 
 test "playlist files: a Windows-1252 list becomes text, and a file that is none is refused" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         std.sys.Fs.write_atomic("w.m3u", [0x43, 0x61, 0x66, 0xe9, 0x2e, 0x6d, 0x70, 0x34, 0x0d, 0x0a])?
         let call = parse_remote(["127.0.0.1:9", "list", "import", "4", "w.m3u"].to_vec())?
         let loaded = load_playlist_file(call)?
         assert loaded.action is .ListFile { call: .Import { text, .. } } && text.contains("Café.mp4")
         assert (try load_playlist_file(parse_remote(["127.0.0.1:9", "list", "import", "4", "none.m3u"].to_vec())?)) is .Err(e) && e.code == 2
     }
+}
+
+test "media list words: options change only what they name, and an item can have its own transition" {
+    let own = freemix.protocol.MediaListTransitionSpec { kind: .Dip, duration_frames: 8 }
+    assert parse_list_words(["show", "4"])? == .Show { input: 4 }
+    assert parse_list_words(["transition", "4", "2", "dip:8"])? == .Edit { input: 4, operation: .Transition { item: 2, transition: .Some(own) } }
+    assert parse_list_words(["transition", "4", "2", "list"])? == .Edit { input: 4, operation: .Transition { item: 2, transition: .None } }
+    assert parse_list_words(["trim", "4", "2", "5"])? == .Edit { input: 4, operation: .Trim { item: 2, mark_in: 5, mark_out: .None } }
+    assert parse_list_words(["trim", "4", "2", "5", "9"])? == .Edit { input: 4, operation: .Trim { item: 2, mark_in: 5, mark_out: .Some(9) } }
+    assert parse_list_words(["options", "4", "loop=on"])? == .Options { input: 4, words: ["loop=on"] }
+    let before = freemix.protocol.MediaListOptionsSpec { auto_next: true, auto_first: false, loop_list: false, shuffle_seed: .Some(7), transition: own }
+    let after = list_options_from(before, ["loop=on", "shuffle=off", "transition=fade"])?
+    assert after == freemix.protocol.MediaListOptionsSpec { auto_next: true, auto_first: false, loop_list: true, shuffle_seed: .None,
+        transition: freemix.protocol.MediaListTransitionSpec { kind: .Fade, duration_frames: 15 } }
+    for bad in ["show", "options 4", "options 4 loop", "options 4 loop=yes", "options 4 loop=on loop=off", "options 4 size=3", "transition 4 2", "transition 4 2 spin",
+        "transition 4 2 fade:0", "transition 4 2 fade:601", "trim 4 2 5 5", "select 4", "select 4 0"] {
+        assert (try parse_list_words(bad.split(" "))).is_err()
+    }
+    assert remote_role(parse_remote(["127.0.0.1:9", "list", "select", "4", "2"].to_vec())?.action) == .Operator
+    assert remote_role(parse_remote(["127.0.0.1:9", "list", "trim", "4", "2", "5"].to_vec())?.action) == .Graphics
+    assert (try parse_remote(["127.0.0.1:9", "list", "show", "4", "--key", "a"].to_vec())).is_err()
 }

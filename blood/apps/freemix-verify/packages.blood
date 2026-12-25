@@ -9,15 +9,15 @@ priv fn tier(name: str) -> Tier fails { Invalid } {
     match name[8..name.len()] {
         "types" | "caps" | "capabilities" | "command" | "model" | "protocol" | "ingress" | "observability" | "plugin_api" | "graph" | "catalog" | "install" | "wasm" | "clock" | "color" => .Foundation
         "audio" | "true_peak" | "video" | "scheduler" | "frame" | "playback" | "compositor" | "timecode_ltc" => .Media
-        "gpu" | "metal" => .Gpu
-        "io" | "adapter" | "network" | "sip" | "codec" | "devices" | "process" | "discovery" | "routing" | "live_source" => .Io
-        "animation" | "automation" | "data" | "guest" | "plugins" | "preset" | "ptz" | "record" | "replay" | "script" | "social" | "switcher" | "telestrator" | "titles" | "virtualset" => .Feature
+        "gpu" | "metal" | "vulkan" => .Gpu
+        "io" | "adapter" | "network" | "sip" | "codec" | "devices" | "process" | "confine" | "discovery" | "routing" | "live_source" | "sound_port" => .Io
+        "animation" | "automation" | "data" | "guest" | "plugins" | "preset" | "ptz" | "record" | "replay" | "script" | "social" | "streamdeck" | "switcher" | "telestrator" | "titles" | "virtualset" => .Feature
         "sim" => .Sim
         "client" => .Client
         "ui" | "webui" | "studio" | "studio_admin" | "desktop" => .Ui
         "api" | "auth" | "capture_node" | "control" | "daemon_arguments" | "daemon_journal" | "daemon_statistics"
         | "engine" | "gateway" | "host" | "integration" | "live_audio" | "live_video" | "persistence" | "render"
-        | "server" | "session_io" | "transport" | "local_identity" | "web_access" | "live_sink" | "live_replay"
+        | "server" | "vetting" | "session_io" | "transport" | "local_identity" | "web_access" | "live_sink" | "live_replay"
         | "replay_io" | "live_web" | "presenter" | "browser" | "presentations" | "raw_midi" | "guest_media" | "catalog_files" | "telestrator_web" => .Service
         _ => fail Invalid { detail: "unclassified package ${name}" }
     }

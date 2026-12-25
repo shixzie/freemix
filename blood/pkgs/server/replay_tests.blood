@@ -1,6 +1,6 @@
 namespace freemix.server
 
-priv layer PendingReplay: ReplayHost {
+priv layer PendingReplay: ShowHost {
     fn execute(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64)
         -> ReplaySubmission { .Pending }
     fn completed(now_ms: u64) -> Vec<ReplayReply> { [] }

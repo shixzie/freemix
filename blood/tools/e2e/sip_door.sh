@@ -1,7 +1,7 @@
 #!/bin/sh
 # What keeps the door of the telephone gateway, at the real daemon: floods against each limit, routers with address
 # translation on either side, encrypted calls with baresip and linphonec, and keys that turn up nowhere. Needs root and iptables.
-#   FM_SIP_RUNS (3) times over; FM_DOOR_STORIES: which ones, of `limits tolls caller studio encrypted pbx only renew`,
+#   FM_SIP_RUNS (3) times over; FM_DOOR_STORIES: which ones, of `limits tolls caller studio encrypted dtls pbx pbx_dtls only renew holds moves timers`,
 #   and the slow ones `password` (2 minutes) and `patience` (11 minutes)
 . tools/e2e/web_lib.sh
 for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || { echo "FAIL $name is not built"; exit 1; }; done

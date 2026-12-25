@@ -118,8 +118,8 @@ priv fn doctor_media(mut out: Vec<DoctorRow>) needs { std.sys.Process } {
         if has { continue }
         lacking += 1
         let what = need.0[1..need.0.len() - 1].clone()
-        if need.2.is_empty() { out.push(DoctorRow { id: "media.${what}.${need.1}", state: .Failed, word: "lacks", text: "this FFmpeg lacks the ${what} ${need.1}, which every show with media needs", fix: fix.clone() }) }
-        else { out.push(DoctorRow { id: "media.${what}.${need.1}", state: .Warning, word: "lacks", text: "this FFmpeg lacks the ${what} ${need.1}, needed for ${need.2}" }) }
+        if need.2.is_empty() { out.push(DoctorRow { id: "media.${what}.${need.1}", state: .Failed, word: "lacks", text: "this FFmpeg lacks the ${what} ${need.1}, which every show with media needs", fix: "Install an FFmpeg that has it. On Fedora that is the package ffmpeg from RPM Fusion." }) }
+        else { out.push(DoctorRow { id: "media.${what}.${need.1}", state: .Warning, word: "lacks", text: "this FFmpeg lacks the ${what} ${need.1}, needed for ${need.2}", fix: "Install an FFmpeg that has it. On Fedora that is the package ffmpeg from RPM Fusion." }) }
     }
     if lacking == 0 { out.push(doctor_fine("media.codecs", "FFmpeg has every codec that FreeMix uses")) }
     // The way of a recording, in small: options, both encoders and a muxer.
@@ -140,7 +140,11 @@ priv fn doctor_browser(engine: str, version: DoctorSaid, page: DoctorSaid) -> Do
     let id = "web.chromium"
     let release = ""
     for word in version.out.trim().split(" ") { if doctor_version(word) is .Some(v) && v.0 > 0 && release.is_empty() { release = word.clone() } }
-    let fix = "Install Chromium from the system's packages. A version from a snap does not work."
+    let fix = "Install Chromium from the system's packages. Ubuntu has only a snap, which does not work: install the .deb file of Google Chrome there, from google.com/chrome."
+    // Ubuntu puts a script in the place of Chromium. It asks for the snap or starts it, and snap refuses a closed environment.
+    if version.code != .Some(0) && (version.err.contains(" snap ") || version.out.contains(" snap ")) {
+        return DoctorRow { id, state: .Warning, word: "snap", text: "this Chromium is a snap, which cannot run as FreeMix starts it; web pages cannot be inputs", fix: "Install the .deb file of Google Chrome, from google.com/chrome. FreeMix finds it by itself, and the snap can stay." }
+    }
     if version.code != .Some(0) || release.is_empty() {
         return DoctorRow { id, state: .Warning, word: "silent", text: "Chromium does not start: ${engine}", fix }
     }
@@ -159,12 +163,12 @@ priv fn doctor_web(mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process,
     let engine = ""
     for path in freemix.browser.CHROMIUM_PLACES { if engine.is_empty() && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() { engine = path.clone() } }
     if engine.is_empty() {
-        out.push(DoctorRow { id: "web.chromium", state: .Warning, word: "missing", text: "no Chromium found; web pages cannot be inputs", fix: "Install Chromium from the system's packages. A version from a snap does not work." })
+        out.push(DoctorRow { id: "web.chromium", state: .Warning, word: "missing", text: "no Chromium found; web pages cannot be inputs", fix: "Install Chromium from the system's packages. Ubuntu has only a snap, which does not work: install the .deb file of Google Chrome there, from google.com/chrome." })
         return
     }
     let home = "${std.sys.temp_dir()}/freemix-doctor-${std.sys.Process.pid()}"
     if (try std.sys.Fs.create_dir_mode(home, 0o700)).is_err() {
-        out.push(DoctorRow { id: "web.chromium", state: .Warning, word: "unwritable", text: "the folder for temporary files cannot be written: ${home}" })
+        out.push(DoctorRow { id: "web.chromium", state: .Warning, word: "unwritable", text: "the folder for temporary files cannot be written: ${home}", fix: "Make room there, or set TMPDIR to a folder that this user can write." })
         return
     }
     let env: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", "HOME=${home}", "XDG_CONFIG_HOME=${home}", "XDG_CACHE_HOME=${home}", "XDG_RUNTIME_DIR=${home}", "DBUS_SESSION_BUS_ADDRESS=disabled:"]
@@ -204,7 +208,7 @@ priv fn doctor_slides(mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Proce
         }
     }
     if walled { out.push(doctor_fine("slides.wall", "converters run without any network")) }
-    else { out.push(DoctorRow { id: "slides.wall", state: .Warning, word: "blocked", text: "this system forbids network namespaces; only the converters' own settings keep them off the network" }) }
+    else { out.push(DoctorRow { id: "slides.wall", state: .Warning, word: "blocked", text: "this system forbids network namespaces; only the converters' own settings keep them off the network", fix: "Allow this user network namespaces, or open only presentations that you trust." }) }
 }
 
 priv fn doctor_runs(path: str) -> bool needs { std.sys.Fs } {
@@ -225,7 +229,7 @@ priv fn doctor_pipewire(said: DoctorSaid) -> DoctorRow {
     if said.code == .Some(3) {
         return DoctorRow { id, state: .Warning, word: "unreachable", text: "no PipeWire for this user; there are no virtual cameras, desktop sound or Wayland screens", fix: "Run freemixd in the desktop session of the user, with PipeWire installed." }
     }
-    DoctorRow { id, state: .Warning, word: "silent", text: "PipeWire does not answer as expected" }
+    DoctorRow { id, state: .Warning, word: "silent", text: "PipeWire does not answer as expected", fix: "Restart it as that user: systemctl --user restart pipewire" }
 }
 
 priv fn doctor_portals(said: DoctorSaid) -> Vec<DoctorRow> {
@@ -233,7 +237,7 @@ priv fn doctor_portals(said: DoctorSaid) -> Vec<DoctorRow> {
     let fix = "Install xdg-desktop-portal with the part for this desktop: GNOME, KDE or wlroots."
     let asked = [("org.freedesktop.portal.ScreenCast", "desktop.portal.screens"), ("org.freedesktop.portal.GlobalShortcuts", "desktop.portal.keys")]
     if said.code != .Some(0) {
-        return [DoctorRow { id: "desktop.portal", state: .Warning, word: "unreachable", text: "no desktop session for this user; Wayland screens and system-wide keys need one" }]
+        return [DoctorRow { id: "desktop.portal", state: .Warning, word: "unreachable", text: "no desktop session for this user; Wayland screens and system-wide keys need one", fix: "Run freemixd in the desktop session of the user: systemctl --user start freemix" }]
     }
     for (interface, id) in asked {
         let version = ""
@@ -291,7 +295,7 @@ priv fn doctor_small_file(path: str) -> str needs { std.sys.Fs } {
 priv fn doctor_kernel(release: str) -> DoctorRow {
     let oldest = freemix.install.OLDEST_KERNEL
     if doctor_version(release) is .Some(v) && !doctor_older(v, oldest) { return doctor_fine("system.kernel", "Linux ${release}") }
-    DoctorRow { id: "system.kernel", state: .Warning, word: "old", text: "Linux ${release} is older than ${oldest.0}.${oldest.1}, the oldest that FreeMix was tried on" }
+    DoctorRow { id: "system.kernel", state: .Warning, word: "old", text: "Linux ${release} is older than ${oldest.0}.${oldest.1}, the oldest that FreeMix was tried on", fix: "Upgrade the system, or rehearse here before a show." }
 }
 
 /// A freemixd that runs now. `path` is where its program lies, None if this user may not see it,
@@ -314,7 +318,7 @@ priv fn doctor_running(own: str, daemons: Vec<DoctorDaemon>) -> Vec<DoctorRow> {
         } else if path.ends_with(" (deleted)") {
             rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "stale", text: "the running freemixd, process ${d.process}, is from before the last installation", fix: restart.clone() })
         } else if path != freemix.install.beside(own, "freemixd") {
-            rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "elsewhere", text: "another freemixd runs, process ${d.process}: ${path}" })
+            rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "elsewhere", text: "another freemixd runs, process ${d.process}: ${path}", fix: "Stop it if this installation is to run: both use the same ports." })
         } else { rows.push(doctor_fine(id, "freemixd runs from this installation, process ${d.process}")) }
     }
     rows

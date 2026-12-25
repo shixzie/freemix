@@ -12,6 +12,14 @@ priv fn slide_window(f: freemix.protocol.WireSlideFocus) -> freemix.model.Slides
     freemix.model.SlideshowFocus { x: f.x, y: f.y, size: f.size }
 }
 
+priv fn slide_style(s: freemix.protocol.WireSlideTransition) -> freemix.model.SlideTransitionStyle {
+    match s { .Cut => .Cut, .Fade => .Fade, .Wipe => .Wipe, .Slide => .Slide }
+}
+
+priv fn slide_thumbnails(t: freemix.protocol.WireSlideThumbnails) -> Option<bool> {
+    match t { .Auto => .None, .On => .Some(true), .Off => .Some(false) }
+}
+
 priv fn slideshow_settings(c: freemix.protocol.WireSlideshow) -> freemix.model.SlideshowConfig {
     let seed: Option<u64> = if c.order is .Shuffle { seed } { seed } else { .None }
     freemix.model.SlideshowConfig {
@@ -20,8 +28,9 @@ priv fn slideshow_settings(c: freemix.protocol.WireSlideshow) -> freemix.model.S
             .List { uris } => .List { items: uris.map { uri => freemix.model.SlideshowItem { asset_uri: uri.clone() } } },
         }
         slide_frames: c.slide_frames, transition_frames: c.transition_frames
-        transition: match c.transition { .Cut => .Cut, .Fade => .Fade, .Wipe => .Wipe, .Slide => .Slide }
+        transition: slide_style(c.transition)
         fit: c.fit, random_order: c.order is .Shuffle { .. }, loop_list: c.repeat, seed
         motions: c.moves.map { m => freemix.model.SlideshowMotion { from: slide_window(m.from), to: slide_window(m.to) } }
+        thumbnails: slide_thumbnails(c.thumbnails)
     }
 }

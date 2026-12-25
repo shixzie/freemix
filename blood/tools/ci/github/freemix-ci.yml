@@ -1,0 +1,74 @@
+# CI for the Blood tree. NOT ACTIVE here: GitHub reads only .github/workflows/ of the default branch. The user copies it there (steps: README.md).
+#
+# One small job drives `fmci`, which builds and tests on a pool of boat machines. WHERE THE JOB ITSELF RUNS IS ONE LINE, `runs-on` below:
+#   boat-small      the default. Costs VM-hours while it waits; needs `boat ci connect` and `boat ci public`.
+#   ubuntu-latest   GitHub's own runner, free for a public repository; needs neither.
+# Without an edit: set the repository variable FMCI_DISPATCHER to the other name.
+#
+# pull_request_target takes this file, fmci and the pipelines from the default branch, never from the change. The change is checked out as data beside
+# it: this job packs its files and runs nothing of it. Its code runs only on the build machine, which holds no login and no key.
+name: Blood
+on:
+  pull_request_target:
+    paths: ["blood/**"]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: The commit to judge
+        required: true
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: blood-${{ github.event.pull_request.number || inputs.commit }}
+  cancel-in-progress: true
+jobs:
+  change:
+    runs-on: ${{ vars.FMCI_DISPATCHER || 'boat-small' }}
+    timeout-minutes: 60
+    # Both environments hold BOAT_API_KEY and allow the default branch only. The second one also asks a maintainer before each run.
+    environment: ${{ (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) && 'freemix-ci' || 'freemix-ci-outside' }}
+    env:
+      OUTSIDE: ${{ github.event_name != 'workflow_dispatch' && github.event.pull_request.head.repo.full_name != github.repository }}
+      FMCI_RUNS: ${{ github.workspace }}/runs
+      FMCI_MAX: "8"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || inputs.commit }}
+          path: change
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The boat command line
+        env:
+          BOAT_API_KEY: ${{ secrets.BOAT_API_KEY }}
+        run: |
+          if ! command -v boat >/dev/null; then
+            mkdir -p "$HOME/.local/bin"
+            curl -fsSL --retry 5 -o "$HOME/.local/bin/boat" "https://boat.dev/api/boat/cli/download?platform=linux-x64&channel=prod"
+            chmod +x "$HOME/.local/bin/boat"; echo "$HOME/.local/bin" >>"$GITHUB_PATH"; export PATH="$HOME/.local/bin:$PATH"
+          fi
+          printf '%s' "$BOAT_API_KEY" | boat login --key-stdin --json >/dev/null
+      - name: Judge the change
+        run: |
+          since=$(git -C change merge-base HEAD "$(git -C base rev-parse HEAD)") || { echo "the change has no common commit with the default branch"; exit 2; }
+          code=0
+          python3 base/blood/tools/ci/fmci change --src "$GITHUB_WORKSPACE/change" --base "$since" $([ "$OUTSIDE" = false ] || echo --untrusted) >report.txt || code=$?
+          { echo '```'; tr -d '`' <report.txt; echo '```'; } | tee "$GITHUB_STEP_SUMMARY" >comment.md
+          exit "$code"
+      - name: One comment, kept up to date
+        if: always() && github.event_name == 'pull_request_target' && hashFiles('comment.md') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr comment "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --edit-last --create-if-none --body-file comment.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: runs
+          path: runs/*/
+          if-no-files-found: ignore

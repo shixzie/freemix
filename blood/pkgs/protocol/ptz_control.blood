@@ -32,6 +32,11 @@ pub enum PtzCommand {
     Drive { target: PtzTarget, serial: u64, pan: i32, tilt: i32, zoom: i32, focus: i32, hold_ms: u64 }
     Recall { target: PtzTarget, slot: u16 }
     Focus { target: PtzTarget, auto: bool }
+    /// To the middle, which the camera itself knows.
+    Home { target: PtzTarget }
+    /// To a place in the camera's own units, as a status reported it. Without
+    /// `zoom` the zoom stays.
+    Place { target: PtzTarget, pan: i32, tilt: i32, zoom: Option<i32> }
     /// Always refused: a camera cannot say what a slot holds before it is lost.
     Store { target: PtzTarget, slot: u16 }
     Clear { target: PtzTarget, slot: u16 }
@@ -40,7 +45,7 @@ pub enum PtzCommand {
 pub fn PtzCommand.token(cmd: PtzCommand) -> str {
     match cmd {
         .Stop { .. } => "ptz_stop", .Drive { .. } => "ptz_drive", .Recall { .. } => "ptz_recall",
-        .Focus { .. } => "ptz_focus", .Store { .. } => "ptz_store", .Clear { .. } => "ptz_clear",
+        .Focus { .. } => "ptz_focus", .Home { .. } => "ptz_home", .Place { .. } => "ptz_place", .Store { .. } => "ptz_store", .Clear { .. } => "ptz_clear",
     }
 }
 
@@ -50,6 +55,8 @@ pub fn PtzCommand.input(cmd: PtzCommand) -> WireInputId {
         .Drive { target, .. } => target.input,
         .Recall { target, .. } => target.input,
         .Focus { target, .. } => target.input,
+        .Home { target } => target.input,
+        .Place { target, .. } => target.input,
         .Store { target, .. } => target.input,
         .Clear { target, .. } => target.input,
     }
@@ -130,7 +137,12 @@ pub struct PtzDeskRequest { pub request_id: str }
 
 /// In the camera's own units.
 @derive(Copy, Eq, Show, std.Json)
-pub struct PtzDeskPosition { pub pan: i32, pub tilt: i32 }
+pub struct PtzDeskPosition {
+    pub pan: i32
+    pub tilt: i32
+    /// Absent if the camera does not tell it.
+    @std.Json(omit_empty: true) pub zoom: Option<i32> = .None
+}
 
 @derive(Eq, Show, std.Json)
 pub struct PtzDeskCamera {
@@ -151,6 +163,8 @@ pub struct PtzDeskCamera {
     pub position: Option<PtzDeskPosition>
     /// The latest problem or finished preset, as a fixed token.
     pub last: Option<str>
+    /// It rests at `position`: two looks in a row found it there.
+    @std.Json(omit_empty: true) pub settled: Option<bool> = .None
 }
 
 pub fn PtzDeskCamera.target(c: PtzDeskCamera, run: u64) -> PtzTarget {
@@ -171,6 +185,12 @@ pub struct PtzDeskStatus {
 
 priv fn bad_ptz(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid PTZ control" } }
 
+/// VISCA carries sixteen bits, signed for pan and tilt.
+pub fn ptz_place_valid(pan: i32, tilt: i32, zoom: Option<i32>) -> bool {
+    if pan < -32_768 || pan > 32_767 || tilt < -32_768 || tilt > 32_767 { return false }
+    if zoom is .Some(z) { z >= 0 && z <= 65_535 } else { true }
+}
+
 priv fn ptz_target_valid(t: PtzTarget) fails { WireError } {
     if t.input.value == 0 { fail bad_ptz("input") }
     if t.run == 0 { fail bad_ptz("run") }
@@ -189,6 +209,11 @@ pub fn PtzCommand.validate(cmd: PtzCommand) fails { WireError } {
         },
         .Recall { target, .. } => ptz_target_valid(target)?,
         .Focus { target, .. } => ptz_target_valid(target)?,
+        .Home { target } => ptz_target_valid(target)?,
+        .Place { target, pan, tilt, zoom } => {
+            ptz_target_valid(target)?
+            if !ptz_place_valid(pan, tilt, zoom) { fail bad_ptz("place") }
+        },
         .Store { target, .. } => ptz_target_valid(target)?,
         .Clear { target, .. } => ptz_target_valid(target)?,
     }

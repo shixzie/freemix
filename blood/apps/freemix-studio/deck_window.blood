@@ -20,6 +20,9 @@ priv const TAG_TAG: i64 = 321
 priv const TAG_REEL_OF_TAG: i64 = 322
 priv const TAG_DECK_UNDO: i64 = 323
 priv const TAG_DECK_REDO: i64 = 324
+priv const TAG_OLDER: i64 = 325
+priv const TAG_NEWER: i64 = 326
+priv const TAG_NEWEST: i64 = 327
 // Export row i ends or forgets its job.
 priv const TAG_JOB: i64 = 340
 // Player i uses 400 + 100 * i and one of these.
@@ -70,6 +73,10 @@ priv struct DeckBoard {
     priv capture: Vec<Ref>
     priv name: Ref
     priv events: IdMenu
+    priv listed: TextLine
+    priv older: Ref
+    priv newer: Ref
+    priv newest: Ref
     priv event: TextLine
     priv rename: Ref
     priv drop_event: Ref
@@ -182,7 +189,10 @@ priv fn build_deck() -> DeckBoard needs { OutputKit, StudioWords } fails { Outpu
     ].to_vec()
     let _ = deck_line(root, 20.0, 198.0, 50.0, "Name")
     let name = deck_field(root, "Name for a captured event, renamed event or new reel", 72.0, 196.0, 300.0)
-    let _ = deck_line(root, 510.0, 86.0, 300.0, "Events", true)
+    let listed = deck_line(root, 510.0, 86.0, 230.0, "Events", true)
+    let older = deck_button(root, picks, "Older", "Older events", TAG_OLDER, 738.0, 77.0, 84.0)
+    let newer = deck_button(root, picks, "Newer", "Newer events", TAG_NEWER, 818.0, 77.0, 84.0)
+    let newest_page = deck_button(root, picks, "Newest", "Newest events", TAG_NEWEST, 898.0, 77.0, 86.0)
     let events = id_menu(root, "Event", 507.0, 104.0, 476.0)
     let event = deck_line(root, 510.0, 134.0, 470.0)
     let rename = deck_button(root, picks, "Rename Event", "", TAG_RENAME, 504.0, 158.0, 140.0)
@@ -209,7 +219,7 @@ priv fn build_deck() -> DeckBoard needs { OutputKit, StudioWords } fails { Outpu
     let settings = deck_line(root, 20.0, 632.0, 960.0)
     let _ = deck_line(root, 20.0, 652.0, 960.0, "Change them with `replay settings` in the Studio console.")
     let note = deck_line(root, 20.0, 684.0, 960.0)
-    DeckBoard { win, picks, header, link, storage, marks, capture, name, events, event, rename, drop_event, keep, tag, reel_of_tag, players, join, reels, reel,
+    DeckBoard { win, picks, header, link, storage, marks, capture, name, events, listed, older, newer, newest: newest_page, event, rename, drop_event, keep, tag, reel_of_tag, players, join, reels, reel,
         file, export, drop_reel, jobs, settings, note }
 }
 
@@ -236,6 +246,8 @@ priv fn build_deck_menus(picks: Ref) -> Ref needs { OutputKit, StudioWords } {
             _ => {
                 item(menu, "Undo Replay Change", "addObject:", "z", command, .Some(picks), TAG_DECK_UNDO)
                 item(menu, "Redo Replay Change", "addObject:", "Z", command | shift, .Some(picks), TAG_DECK_REDO)
+                item(menu, "Older Events", "addObject:", "[", command, .Some(picks), TAG_OLDER)
+                item(menu, "Newer Events", "addObject:", "]", command, .Some(picks), TAG_NEWER)
                 item(menu, "Mark In", "addObject:", "i", command, .Some(picks), TAG_MARK_IN)
                 item(menu, "Mark Out", "addObject:", "o", command, .Some(picks), TAG_MARK_OUT)
                 item(menu, "Capture Marks", "addObject:", "k", command, .Some(picks), TAG_CAPTURE)
@@ -291,6 +303,7 @@ priv fn deck_typed(view: Ref) -> Option<str> needs { OutputKit } {
 
 priv fn deck_event(view: DeckView, id: u64) -> Option<freemix.protocol.ReplayEventStatus> {
     let .Some(status) = view.status else { return .None }
+    if view.page is .Some(p) { for event in p.events { if event.id.to_u64() == id { return .Some(event.clone()) } } }
     for event in status.events { if event.id.to_u64() == id { return .Some(event.clone()) } }
     .None
 }
@@ -307,8 +320,9 @@ priv fn paint_menus(mut b: DeckBoard, view: DeckView, status: freemix.protocol.R
     // Newest first. A new capture is chosen if the newest event was.
     let ids: Vec<u64> = []
     let titles: Vec<str> = []
-    for i in 0..status.events.len() {
-        let event = status.events[status.events.len() - 1 - i].clone()
+    let listed = deck_listed(view, status)
+    for i in 0..listed.len() {
+        let event = listed[listed.len() - 1 - i].clone()
         ids.push(event.id.to_u64())
         titles.push("${event.id}: ${event.name} (${deck_span(view.rate, event.out_frame - event.in_frame)})")
     }
@@ -352,6 +366,17 @@ priv fn paint_menus(mut b: DeckBoard, view: DeckView, status: freemix.protocol.R
     }
 }
 
+priv fn paint_pages(mut b: DeckBoard, view: DeckView, ready: bool) needs { OutputKit, StudioWords } {
+    let turns = [false, false, false]
+    if view.status is .Some(status) {
+        put(mut b.listed, deck_events_title(view, status))
+        turns = [deck_turns(view, status, .Older), deck_turns(view, status, .Newer), deck_turns(view, status, .Newest)]
+    } else { put(mut b.listed, "Events") }
+    OutputKit.enable(b.older, ready && turns[0])
+    OutputKit.enable(b.newer, ready && turns[1])
+    OutputKit.enable(b.newest, ready && turns[2])
+}
+
 priv fn paint_deck(mut b: DeckBoard, view: DeckView, now: u64) needs { OutputKit, StudioWords } {
     put(mut b.header, if view.show.len() > 0 { view.show.clone() } else { "No show" })
     put(mut b.link, deck_reason(view))
@@ -383,6 +408,7 @@ priv fn paint_deck(mut b: DeckBoard, view: DeckView, now: u64) needs { OutputKit
         OutputKit.title(b.keep, words(if e.keeper == .Some(true) { "Do Not Keep" } else { "Keep" }))
     }
     put(mut b.event, detail)
+    paint_pages(mut b, view, ready)
     OutputKit.enable(b.rename, run && event > 0)
     OutputKit.enable(b.drop_event, run && event > 0)
     OutputKit.enable(b.keep, run && event > 0)
@@ -439,6 +465,7 @@ priv fn paint_deck(mut b: DeckBoard, view: DeckView, now: u64) needs { OutputKit
         OutputKit.hide(b.jobs[i].button, text.is_empty())
         OutputKit.enable(b.jobs[i].button, run)
         OutputKit.title(b.jobs[i].button, words(if ended { "Forget" } else { "Cancel" }))
+        if i == 0 && view.reels is .Some(reels) && reels.unsafe_disk == .Some(true) { text = "${if text.is_empty() { "No exports" } else { text }}, WARNING: ${freemix.persistence.DISK_UNSAFE}" }
         put(mut b.jobs[i].text, if text.is_empty() && i == 0 && ready { "No exports" } else { text })
     }
     if b.local.len() > 0 && b.local_for != view.note { b.local = "" }
@@ -474,7 +501,7 @@ priv fn playlist_reel(view: DeckView, p: freemix.protocol.ReplayPlayerStatus, na
     if !freemix.protocol.reel_name_is_valid(name) { return .Err("enter a name of 1 to 64 bytes") }
     let clips: Vec<freemix.protocol.ReelClip> = []
     for entry in p.playlist {
-        let .Some(event) = deck_event(view, entry.event.to_u64()) else { return .Err("event ${entry.event} no longer exists") }
+        let .Some(event) = deck_event(view, entry.event.to_u64()) else { return .Err("event ${entry.event} is not on this page of events") }
         let angle = match entry.angle {
             .Some(id) => id,
             .None => if event.angles.is_empty() { return .Err("event ${entry.event} has no angle") } else { event.angles[0] },
@@ -582,6 +609,9 @@ priv fn press_deck(mut b: DeckBoard, view: DeckView, tag: i64, now: u64) -> Pres
                 reel: deck_new_reel(reels), name: typed.clone(), filter: freemix.protocol.ReplayEventFilter { tags: [typed.clone()] }
             } }))
         }
+        TAG_OLDER => .Act(.Turn(.Older)),
+        TAG_NEWER => .Act(.Turn(.Newer)),
+        TAG_NEWEST => .Act(.Turn(.Newest)),
         TAG_DECK_UNDO => .Act(.Reel(.Undo)),
         TAG_DECK_REDO => .Act(.Reel(.Redo)),
         TAG_LINK => {
@@ -706,6 +736,16 @@ priv fn check_deck() -> bool needs { OutputKit, StudioWords } fails { OutputsErr
         .Reel(.Build { build: freemix.protocol.ReelBuild { reel: 1, name: "goal", filter: freemix.protocol.ReplayEventFilter { tags: ["goal"] } } }),
     ]
     if take_deck(mut b, view, 5).actions != organised { return false }
+    // An older page is shown and used like the newest one, and stays while new events come.
+    let paged = view.clone()
+    let old = freemix.protocol.ReplayEventStatus { id: 1, name: "Kick-off", in_frame: 5, out_frame: 40, angles: [deck_wire(1)], complete: true }
+    paged.page = .Some(DeckPage { events: [old] })
+    paint_deck(mut b, paged, 5)
+    if menu_id(b.events) != 1 || !OutputKit.enabled(b.newest) || OutputKit.enabled(b.older) || b.listed.text != "Events 1 to 1, of 2" { return false }
+    OutputKit.click(b.newest, .None)
+    if take_deck(mut b, paged, 5).actions != [DeckAction.Turn(.Newest)].to_vec() { return false }
+    paint_deck(mut b, view, 5)
+    if menu_id(b.events) != 3 || OutputKit.enabled(b.newest) { return false }
     OutputKit.click(b.players[1].cue, .None)
     let cue = DeckAction.Replay(.Cue { input: deck_wire(6), event: 3, angle: .Some(deck_wire(2)) })
     if take_deck(mut b, view, 5).actions != [cue].to_vec() { return false }

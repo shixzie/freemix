@@ -1,0 +1,86 @@
+namespace freemix.sound_port
+
+@derive(Copy, Eq, Show)
+pub enum Side { Input, Output }
+
+/// One device in one direction. A device with both has two of these.
+@derive(Eq, Show)
+pub struct Endpoint {
+    /// Of this watch only, and never given twice: two devices may share an `id`.
+    pub number: u64
+    /// What a show may keep: the system's own name for the device, the same after a restart as far as the system keeps it.
+    pub id: str
+    pub side: Side
+    pub label: str
+    /// None: this system tells it only once the device is open.
+    pub channels: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub enum Change {
+    Appeared(Endpoint)
+    Vanished { number: u64, id: str }
+    /// What programs get that name no device. None: there is none now. The id may be of a device that is not listed, and
+    /// for `Input` of an `Output`: Linux without a microphone then records what that output plays.
+    Default { side: Side, id: Option<str> }
+    /// Everything that was there at the start has been told.
+    Settled
+}
+
+/// Why nothing can be said about the devices. Never read one of these as "no devices".
+@derive(Copy, Eq, Show)
+pub enum NoSound {
+    /// This program has no implementation for the system it runs on.
+    NotImplemented
+    /// The system's sound service does not run, or refuses us.
+    NoService
+    /// The service ended. All that was told is void: close, and open again.
+    Lost
+    /// The system refused; its own error number.
+    Refused { code: u32 }
+    /// The service said something that makes no sense.
+    Nonsense
+}
+
+/// One listener's view. Its owner calls `turn` and at the end `close`; it holds a connection until then.
+pub struct Watch {
+    linux: Option<LinuxWatch> = .None
+    /// Devices left out because their name is empty, too long or not plain text.
+    pub unnamed: u64 = 0
+}
+
+/// Discovery is not for the thread that carries sound: `turn` waits, and it allocates. Not `shareable`, because
+/// `std.sys.Unix` is not: one task owns a watch and tells the others.
+pub service SoundPorts {
+    fn open() -> Watch fails { NoSound }
+    /// Adds what has changed since the last turn to `out`. Waits at most `wait_ms` for the first change.
+    fn turn(mut w: Watch, wait_ms: u64, mut out: Vec<Change>) fails { NoSound }
+    fn close(mut w: Watch)
+}
+
+pub layer SoundPorts.System: SoundPorts needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock } {
+    fn open() -> Watch fails { NoSound } {
+        match std.os.target() {
+            .Linux => linux_open()?,
+            _ => fail NoSound.NotImplemented,
+        }
+    }
+    fn turn(mut w: Watch, wait_ms: u64, mut out: Vec<Change>) fails { NoSound } {
+        match std.os.target() {
+            .Linux => linux_turn(mut w, wait_ms, mut out)?,
+            _ => fail NoSound.NotImplemented,
+        }
+    }
+    fn close(mut w: Watch) { linux_close(mut w) }
+}
+
+/// For `main` and tests: the only places that may hand out a raw service.
+pub bundle Native = { freemix.devices.PipewireSys, SoundPorts.System }
+
+priv fn plain(text: str) -> bool {
+    if text.is_empty() || text.len() > 512 { return false }
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return false } }
+    true
+}
+
+priv fn labelled(label: str, id: str) -> str { if plain(label) { label.clone() } else { id.clone() } }

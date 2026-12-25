@@ -44,7 +44,7 @@ priv fn source_step(mut s: Source, mut call: freemix.guest_media.GuestCall, now_
     drain(s.sound, mut s.samples)
     let size = WIDTH * HEIGHT * 4
     while s.pictures.len() >= size {
-        call.give_picture(now_ms, s.pictures.view_of()[0..size])
+        call.give_picture(now_ms, freemix.guest_media.picture_planes(s.pictures.view_of()[0..size], WIDTH, HEIGHT).view_of())
         s.pictures.drop_front(size)
     }
     let n = s.samples.len() / 4 * 2

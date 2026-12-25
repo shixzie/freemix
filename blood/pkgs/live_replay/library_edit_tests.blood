@@ -1,0 +1,52 @@
+namespace freemix.live_replay
+
+test "replay events: angles, a copy and new points outlast a restart, and each is one step back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            lib_events(mut w)
+            // Until all of the last event's media is written, it is listed as incomplete.
+            feed(mut w, 100, 10)
+            let first = status_now(mut w)?.events[0].clone()
+            let half = freemix.protocol.ReplayFrames { in_frame: first.in_frame + 5, out_frame: first.out_frame - 5 }
+            assert tell(mut w, lib(.Angles { event: 1, angles: [wid(2), wid(1)] })) == .Done(.Done)
+            assert tell(mut w, lib(.AngleText { event: 1, angle: wid(1), text: "Wide" })) == .Done(.Done)
+            assert tell(mut w, lib(.Copy { event: 1, range: .None })) is .Done(.Event(_))
+            assert tell(mut w, lib(.Retime { event: 1, range: half })) == .Done(.Done)
+            for bad in [lib(.Angles { event: 1, angles: [wid(9)] }), lib(.Angles { event: 9, angles: [wid(1)] }), lib(.AngleText { event: 1, angle: wid(9), text: "x" }),
+                lib(.Copy { event: 9, range: .None }), lib(.Retime { event: 1, range: freemix.protocol.ReplayFrames { in_frame: 9_000, out_frame: 9_010 } })] {
+                assert refused(tell(mut w, bad))
+            }
+            let whole = status_now(mut w)?.events
+            stop_worker(mut w)?
+
+            let again = mount_worker(c)?
+            let kept = lib_status(mut again)?.events
+            assert kept == whole && kept.len() == 4
+            assert kept[0].main_angle == .Some(wid(2)) && kept[0].more_angles == [wid(1)] && kept[0].angle_texts.len() == 1 && kept[0].angle_texts[0].text == "Wide"
+            assert (kept[0].in_frame, kept[0].out_frame) == (half.in_frame, half.out_frame)
+            assert (kept[3].in_frame, kept[3].out_frame) == (first.in_frame, first.out_frame) && kept[3].angles == first.angles && kept[3].id != 1
+            assert act_on(mut again, .ReelHistory { forward: false })? == .Done
+            assert lib_status(mut again)?.events[0].in_frame == first.in_frame
+            assert act_on(mut again, .ReelHistory { forward: false })? == .Done && lib_status(mut again)?.events.len() == 3
+            for _ in 0..2 { assert act_on(mut again, .ReelHistory { forward: false })? == .Done }
+            assert lib_status(mut again)?.events[0] == first
+            // And forward to what it was.
+            for _ in 0..4 { assert act_on(mut again, .ReelHistory { forward: true })? == .Done }
+            assert lib_status(mut again)?.events == whole
+        }
+    }
+}
+
+test "replay status: a deck that was moved by frames says the frame that it shows, at every rate" {
+    for (num, den) in [(30u64, 1u64), (30_000, 1_001), (60_000, 1_001), (24, 1), (25, 1)] {
+        let r = TickRate { num, den }
+        for tick in 53_944_110_186u64..53_944_110_286 {
+            for by in [0u64, 1, 10, 600] {
+                assert cursor_frame(r, (tick_ns(r, tick) + tick_ns(r, by)).to_i64()) == tick + by
+                assert cursor_frame(r, (tick_ns(r, tick) - tick_ns(r, by)).to_i64()) == tick - by
+            }
+        }
+    }
+}

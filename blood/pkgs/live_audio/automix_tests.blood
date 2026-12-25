@@ -264,3 +264,88 @@ test "live automix: mix-minus outputs keep the shares of the full group" {
     let one = 0.5 * std.f32.sqrt(0.5)
     assert all_near(left(a, 1), [2.0 * one; 4]) && all_near(left(a, 2), [one; 4])
 }
+
+/// As `mics`, with an attack: 30 ms response, 5 ms attack, 300 ms hold.
+priv fn quick_mics(members: [freemix.model.MicAutomixMember]) -> freemix.model.MicAutomix {
+    freemix.model.MicAutomix { groups: [freemix.model.MicAutomixGroup { attack_us: .Some(5_000), members: members.to_vec() }] }
+}
+
+test "live automix: with an attack a new talker is there within 20 ms, though the last one is held" {
+    for quick in [true, false] {
+        let show = left_show()
+        let a = LiveAudio.new(freemix.model.Project {}, show)?
+        let c = quick_mics([mic(1), mic(2)])
+        if !quick { c.groups[0].attack_us = .None }
+        a.set_automix(c)?
+        // Four samples each: 12 blocks are one millisecond. The room is at -60 dB.
+        run(mut a, show, [constant(1, 0.25), constant(2, 0.001)], 1_200)?
+        assert gain_of(a, 1) > 0.99 && gain_of(a, 2) < 0.01
+        run(mut a, show, [constant(1, 0.001), constant(2, 0.25)], 240)?
+        // -1 dB is 0.891. Without an attack both are held as open.
+        assert if quick { gain_of(a, 2) > 0.891 } else { gain_of(a, 2) < 0.6 }
+        // A pause of the only talker opens nobody else.
+        run(mut a, show, [constant(1, 0.001), constant(2, 0.001)], 1_200)?
+        assert !quick || (gain_of(a, 2) > 0.99 && gain_of(a, 1) < 0.05)
+    }
+}
+
+test "live automix: with an attack a held priority still ducks a new talker" {
+    let show = left_show()
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    a.set_automix(quick_mics([mic(1, 5), mic(2)]))?
+    run(mut a, show, [constant(1, 0.25)], 1_200)?
+    run(mut a, show, [constant(2, 0.25)], 1_200)?
+    assert a.automix_strip(iid(2)) is .Some(s) && s.ducked && gain_of(a, 2) < 0.2
+    run(mut a, show, [constant(2, 0.25)], 3_600)?
+    assert a.automix_strip(iid(2)) is .Some(free) && !free.ducked && gain_of(a, 2) > 0.99
+}
+
+/// A small generator, so that a failure repeats.
+priv fn next_level(mut seed: u64) -> f32 {
+    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    // -72 dB to full scale.
+    std.f64.pow(10.0, -((seed >> 40) % 3_600).to_f64() / 1_000.0).to_f32()
+}
+
+test "live automix: whatever the levels, a group's powers never add up to more than one microphone" {
+    let seed: u64 = 11
+    for round in 0..60 {
+        let show = left_show()
+        let a = LiveAudio.new(freemix.model.Project {}, show)?
+        let c = quick_mics([mic(1, round % 3), mic(2, round % 2), mic(3)])
+        c.groups[0].members[1].weight_milli = 250 + (seed >> 33) % 8_000
+        c.groups[0].hold_last = round % 5 != 0
+        c.groups[0].hold_us = (round % 4) * 2_000
+        if round % 7 == 0 { c.groups[0].attack_us = .None }
+        a.set_automix(c)?
+        for step in 0..80 {
+            let blocks = [constant(1, next_level(mut seed)), constant(2, next_level(mut seed)), constant(3, next_level(mut seed))]
+            show.inputs[2].strip.muted = step % 29 > 24
+            run(mut a, show, blocks, 1 + step % 9)?
+            let sum = 0.0f64
+            for id in 1..=3u64 {
+                let g = gain_of(a, id).to_f64()
+                assert g >= 0.0 && g <= 1.000001
+                sum += g * g
+            }
+            assert sum < 1.00001
+            // All of it is in use, as long as nobody was muted meanwhile.
+            assert step >= 25 || sum > 0.99999
+        }
+    }
+}
+
+test "live automix: with an attack the room behind a soft voice stays down" {
+    let show = left_show()
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let c = quick_mics([mic(1), mic(2)])
+    // The threshold is -50 dB: a voice at -46 dB, a room at -60 dB.
+    let blocks = [constant(1, 0.005), constant(2, 0.001)]
+    a.set_automix(c)?
+    run(mut a, show, blocks, 1_200)?
+    assert gain_of(a, 1) > 0.99 && gain_of(a, 2) < 0.07
+    c.groups[0].attack_us = .None
+    a.set_automix(c)?
+    run(mut a, show, blocks, 6_000)?
+    assert gain_of(a, 2) > 0.19
+}

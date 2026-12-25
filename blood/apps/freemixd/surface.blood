@@ -305,6 +305,13 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     }
     if !waiting { s.late = false }
     if changed { view = surface_with_replay(SurfaceShow.read_surface(s.targets), replay) }
+    if SurfaceBook.refresh() {
+        for i in 0..parts.desk.layout.devices.len() {
+            parts.desk.unsent(i)
+            parts.screens.unsent(i)
+        }
+        for i in 0..parts.tallies.rows.len() { parts.tallies.unsent(i) }
+    }
     let failed: Vec<u64> = []
     for message in parts.desk.feedback(view, now_ms) {
         if failed.contains(message.device) { continue }

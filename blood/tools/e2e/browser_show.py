@@ -1,7 +1,8 @@
-"""What browser_input.py stands on: a page server, a canary, the daemon and picture checks."""
-import http.server, json, os, re, secrets, signal, socket, subprocess, sys, threading, time, urllib.error, urllib.request
+"""What the browser_*.py scripts stand on: a page server, a canary, the daemon and picture checks."""
+import http.server, json, os, re, secrets, signal, socket, struct, subprocess, sys, threading, time, urllib.error, urllib.request
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
+STATE = os.environ["XDG_STATE_HOME"] + "/freemix/pages"
 OPERATOR, VIEWER = secrets.token_hex(32), secrets.token_hex(32)
 FAILED, NUMBERS = [], []
 W, H = 1920, 1080
@@ -55,7 +56,7 @@ class Canary:
 class Pages:
     """The web server of the pages. `asked` lists every request it saw."""
 
-    def __init__(self, bodies):
+    def __init__(self, bodies, address="127.0.0.1", port=0):
         pages = self
         self.bodies, self.asked = bodies, []
 
@@ -73,19 +74,31 @@ class Pages:
                     status, body = 404, "nothing here"
                 if isinstance(body, tuple):
                     status, head, body = body
-                body = body.encode()
+                kind = "text/html; charset=utf-8"
+                if isinstance(body, bytes):
+                    kind = "video/webm"
+                    span = re.match(r"bytes=(\d+)-(\d*)$", self.headers.get("Range") or "")
+                    if span:
+                        first, last = int(span[1]), int(span[2] or len(body) - 1)
+                        status, head = 206, {"Content-Range": "bytes %d-%d/%d" % (first, last, len(body)), "Accept-Ranges": "bytes"}
+                        body = body[first:last + 1]
+                else:
+                    body = body.encode()
                 self.send_response(status)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Type", head.pop("Content-Type", kind))
                 self.send_header("Content-Length", str(len(body)))
                 for k, v in head.items():
                     self.send_header(k, v)
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass
 
             def log_message(self, *a):
                 pass
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = http.server.ThreadingHTTPServer((address, port), Handler)
         self.server.daemon_threads = True
         self.port = self.server.server_port
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -97,16 +110,24 @@ class Pages:
         return [a for a in self.asked if a[0].split("?")[0] == path]
 
 
-def bundle(name, pages):
-    """A new 1080p30 project: `pages` maps an input ID to its address."""
+def bundle(name, pages, rate=30):
+    """A new 1080p project: `pages` maps an input ID to its address."""
     path = "%s/%s.freemix" % (WORK, name)
     subprocess.run([BIN + "/freemix-cli", "new", path], check=True, stdout=subprocess.DEVNULL)
     with open(path + "/project.json") as f:
         whole = json.load(f)
     p = whole["project"]
-    rate = {"num": 30, "den": 1}
+    rate = {"num": rate, "den": 1}
     p["settings"]["frame_rate"] = rate
     p["settings"]["video"].update(dims={"width": W, "height": H}, rate=rate)
+    here = {row["id"]["value"] for row in p["inputs"]}
+    for number in sorted(set(pages) - here):
+        row = json.loads(json.dumps(p["inputs"][0]))
+        row.update(id={"value": number}, name="Page %d" % number)
+        p["inputs"].append(row)
+        strip = json.loads(json.dumps(p["input_audio_strips"][0]))
+        strip["input"] = {"value": number}
+        p["input_audio_strips"].append(strip)
     for row in p["inputs"]:
         number = row["id"]["value"]
         if number in pages:
@@ -122,9 +143,16 @@ def bundle(name, pages):
 class Daemon:
     count = 0
 
-    def __init__(self, path, pages, *words, options="interactive,private"):
+    def __init__(self, path, pages, *words, options="interactive,private", build=None):
+        """With `build` the ports are known at once, and `begin` starts it."""
         Daemon.count += 1
-        self.path, self.http, self.control, self.keys = path, free_port(), free_port(), 0
+        self.http, self.control, self.keys = free_port(), free_port(), 0
+        self.begin = lambda: self.start(*(build(self) if build else (path, pages)), words, options)
+        if not build:
+            self.begin()
+
+    def start(self, path, pages, words, options):
+        self.path = path
         env = dict(os.environ, FREEMIX_OPERATOR_TOKEN=OPERATOR, FREEMIX_VIEWER_TOKEN=VIEWER)
         line = [BIN + "/freemixd", "serve", path, "--port", str(self.http), "--control-listen", "127.0.0.1:%d" % self.control,
                 "--native-media", "--browser-helper", BIN + "/freemix-browser"]
@@ -213,6 +241,45 @@ class Daemon:
             return None
 
 
+RUN = WORK + "/run"
+SESSION = {"XDG_RUNTIME_DIR": RUN, "DBUS_SESSION_BUS_ADDRESS": "unix:path=" + RUN + "/bus"}
+HUM = "<!doctype html><body style='margin:0;background:#0000ff'><script>const c=new AudioContext(),o=c.createOscillator(),g=c.createGain();g.gain.value=.5;o.frequency.value=440;o.connect(g).connect(c.destination);o.start()</script>"
+
+
+def pactl(*words):
+    r = subprocess.run(["pactl", *words], capture_output=True, text=True, timeout=10)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def outputs():
+    return [r.split("\t")[1] for r in pactl("list", "short", "sinks").splitlines() if "\t" in r]
+
+
+def hears(name):
+    """Starts to listen to a source; the result stops and gives its samples, 48,000 a second"""
+    p = subprocess.Popen(["parec", "--raw", "--format=float32le", "--rate=48000", "--channels=1", "--latency-msec=20", "--device=" + name], stdout=subprocess.PIPE)
+
+    def end():
+        p.terminate()
+        got = p.stdout.read()
+        p.wait()
+        return struct.unpack("<%df" % (len(got) // 4), got[:len(got) // 4 * 4])
+    return end
+
+
+def session():
+    os.makedirs(RUN, 0o700, exist_ok=True)
+    os.environ.update(SESSION)
+    out = []
+    for words, ready in ((["dbus-daemon", "--session", "--nofork", "--address=unix:path=" + RUN + "/bus"], RUN + "/bus"),
+                         (["pipewire"], RUN + "/pipewire-0"), (["wireplumber"], None), (["pipewire-pulse"], RUN + "/pulse/native")):
+        out.append(subprocess.Popen(words, stdout=open("%s/%s.log" % (WORK, words[0]), "w"), stderr=subprocess.STDOUT))
+        if ready:
+            until(lambda: os.path.exists(ready), 10)
+    check("a sound server runs", until(lambda: "Server Name" in pactl("info"), 10), pactl("info")[-200:])
+    return out
+
+
 def near(a, b, off=24):
     return a is not None and all(abs(x - y) <= off for x, y in zip(a, b))
 
@@ -250,9 +317,20 @@ def engine(number, table=None):
     """(helper, Chromium, renderers) of an input, by its profile folder"""
     table = table or processes()
     for pid, row in table.items():
-        if "--type=" not in row[4] and "/browser-profiles/input-%d " % number in row[4] and "--remote-debugging-pipe" in row[4] and table.get(row[0], (0, 0, 0, 0, ""))[4].count("--freemix-browser-protocol"):
+        if "--type=" not in row[4] and STATE in row[4] and "/input-%d " % number in row[4] and "--remote-debugging-pipe" in row[4] and table.get(row[0], (0, 0, 0, 0, ""))[4].count("--freemix-browser-protocol"):
             return row[0], pid, [p for p in below(table, pid) if "--type=renderer" in table[p][4]]
     return None
+
+
+def profiles():
+    """The folder of every page that has one now"""
+    return [os.path.join(STATE, a, b) for a in (os.listdir(STATE) if os.path.isdir(STATE) else []) for b in os.listdir(os.path.join(STATE, a))]
+
+
+def browser_files(root):
+    """Files under `root` that only a browser makes"""
+    marks = ("Cookies", "Local State", "Login Data", "Preferences", "Local Storage", "Service Worker", "SingletonLock")
+    return [os.path.join(at, n) for at, folders, files in os.walk(root) for n in folders + files if n in marks]
 
 
 def finish(*daemons):

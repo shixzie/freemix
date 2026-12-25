@@ -258,3 +258,38 @@ test "ptz host: shutdown repeats stops for a bounded time" {
         }
     }
 }
+
+test "ptz host: a virtual input in Preview names its camera, and every way that is on air" {
+    let show = freemix.engine.ShowState.demo()
+    let ids = show.inputs.map { row => row.id }
+    let place = freemix.model.CameraPlace { pan: 5, tilt: -6, zoom: .Some(7) }
+    assert ptz_cue(show) is .None
+    let (camera, other) = (ids[3], ids[0])
+    let shot = ids[1]
+    show.inputs[1].saved_kind = .Some(.Alias { target: camera })
+    show.switcher.mixes[0].program = .Input(other)
+    show.switcher.mixes[0].preview = .Some(.Input(shot))
+    // One without a place moves nothing.
+    assert ptz_cue(show) is .None
+    show.inputs[1].saved_kind = .Some(.Alias { target: camera, camera: .Some(place) })
+    let off: freemix.ptz.CameraCue = freemix.ptz.CameraCue { input: shot.value, camera: camera.value, on_air: false,
+        place: freemix.ptz.CameraStand { pan: 5, tilt: -6, zoom: .Some(7) } }
+    let on = freemix.ptz.CameraCue { on_air: true, ..off }
+    assert ptz_cue(show) == .Some(off)
+    let own = show.clone()
+    own.switcher.mixes[0].program = .Input(camera)
+    assert ptz_cue(own) == .Some(on)
+    // Another virtual input of the same camera.
+    let twin = show.clone()
+    twin.inputs[2].saved_kind = .Some(.Alias { target: camera })
+    twin.switcher.mixes[0].program = .Input(ids[2])
+    assert ptz_cue(twin) == .Some(on)
+    let key = show.clone()
+    key.switcher.overlays[3].take(camera)
+    assert ptz_cue(key) == .Some(on)
+    let bank = show.clone()
+    bank.switcher.mixes.push(freemix.switcher.MixState.new(2, .OutputOnly { program: .Input(camera) }))
+    assert ptz_cue(bank) == .Some(on)
+    show.switcher.mixes[0].preview = .Some(.Input(camera))
+    assert ptz_cue(show) is .None
+}

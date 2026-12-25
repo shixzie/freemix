@@ -124,6 +124,36 @@ priv fn mute_fade(last: Option<f32>, muted: bool) -> Ramp {
     Ramp { from: last ?? to, to }
 }
 
+/// The gain of each side before a strip's processing. Call once a block.
+priv fn trim_ride(mut ch: Channel, strip: freemix.engine.EngineStrip) -> Ride {
+    let l = strip.levels
+    let to = Level { left: linear(l.left_millidb.to_i64()), right: linear(l.right_millidb.to_i64()) }
+    let glide = ride(ch.trim, to)
+    ch.trim = .Some(to)
+    glide
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trim_block(mut block: [f32], g: Ride) {
+    let one = Level { left: 1.0, right: 1.0 }
+    if g.from == one && g.to == one { return }
+    let frames = block.len() / 2
+    for (side, from, to) in [(0u64, g.from.left, g.to.left), (1, g.from.right, g.to.right)] {
+        let step = (to - from) / frames.to_f32()
+        for f in 0..frames { block[2*f + side] *= if f + 1 == frames { to } else { from + step * (f + 1).to_f32() } }
+    }
+}
+
+/// The level to Master, which has a switch of its own. One that is off
+/// forgets it, and is heard at the present level when it is back.
+priv fn master_glide(mut ch: Channel, strip: freemix.engine.EngineStrip) -> Ramp {
+    if !strip.master_send { ch.master = .None; return Ramp {} }
+    let to = linear(strip.levels.master_millidb.to_i64())
+    let g = Ramp { from: ch.master ?? to, to }
+    ch.master = .Some(to)
+    g
+}
+
 /// The aux sends of a strip. One that is off has the level zero.
 priv fn send_glides(last: Option<[f32; 7]>, strip: freemix.engine.EngineStrip) -> [Ramp; 7] {
     let out: [Ramp; 7] = [Ramp { from: 0.0, to: 0.0 }; 7]

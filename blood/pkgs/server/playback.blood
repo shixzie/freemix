@@ -19,6 +19,21 @@ pub struct InputPlayback {
     pub item: Option<u64> = .None
 }
 
+/// A file for a vMix client, in the folder granted for these at launch.
+pub struct KeptFile {
+    /// Without any folder.
+    pub name: str
+    pub body: KeptFileBody
+}
+
+pub enum KeptFileBody {
+    /// Program, or one input, as a PNG in the size of the show.
+    Picture { input: Option<freemix.protocol.WireInputId> }
+    Text { text: str }
+    /// One line at the end of the file, after the time.
+    Line { text: str }
+}
+
 /// See `ProductionHost.show_facts`.
 @derive(Eq, Show)
 pub struct ShowFacts {
@@ -29,4 +44,8 @@ pub struct ShowFacts {
     pub headphones: Option<i32> = .None
     /// The name of the project's folder, without where it is.
     pub project: Option<str> = .None
+    /// The guests who are on an input, each with that input.
+    pub guests: Vec<(u64, freemix.protocol.WireInputId)> = []
+    /// Width and height of the show's picture.
+    pub picture: Option<(u32, u32)> = .None
 }

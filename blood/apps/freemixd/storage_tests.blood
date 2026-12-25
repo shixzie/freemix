@@ -70,7 +70,7 @@ test "storage: only MP4 can fail over and a healthy reserve replaces a low initi
 test "storage: five second samples retain lost measurements, apply hysteresis and isolate low volumes" {
     provide { NativeTestHost } {
         provide { freemix.process.Processes.Posix, std.sys.Stdio.Capture,
-            freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
+            freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
             StorageReadings([.Some(SPACE_FLOOR * 2), .None, .Some(SPACE_FLOOR * 3), .Some(SPACE_FLOOR * 4), .Some(1)]) } {
             let live = new_media()
             live.destinations = [local_test_recorder(1, "/primary", false)?, local_test_recorder(2, "/safe", false)?]

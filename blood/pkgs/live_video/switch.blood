@@ -297,6 +297,62 @@ priv fn keyed(
     move base
 }
 
+/// Where a channel sits at rest, with its border.
+priv fn overlay_layer(c: Canvas, ch: freemix.switcher.OverlayChannelState) -> freemix.compositor.LayerSpec {
+    let position: freemix.render.OverlayPosition = match ch.position {
+        .FullFrame => .FullFrame
+        .TopLeft => .TopLeft
+        .TopRight => .TopRight
+        .BottomLeft => .BottomLeft
+        .BottomRight => .BottomRight
+    }
+    let border: freemix.render.OverlayBorder = match ch.border {
+        .None => .None
+        .ThinWhite => .ThinWhite
+        .ThickWhite => .ThickWhite
+    }
+    let (x, y, w, h) = freemix.render.overlay_geometry(c.width, c.height, position)
+    freemix.compositor.LayerSpec {
+        translation_x: x, translation_y: y, scale_width: w, scale_height: h,
+        inset_border_width: freemix.render.overlay_border_px(border, w, h)
+    }
+}
+
+/// The channels of `chosen` that a picture of Preview does not show as they
+/// are on air, because they show something else there.
+priv fn without_previewed(show: freemix.engine.ShowState, chosen: [bool]) -> Vec<bool> {
+    let out = chosen.to_vec()
+    for n in 0..std.num.min(out.len(), show.switcher.overlays.len()) {
+        if show.switcher.overlays[n].preview.is_some() { out[n] = false }
+    }
+    out
+}
+
+/// Main's Preview picture: its source, and over it what the overlay channels
+/// show in Preview only.
+priv fn preview_picture(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState,
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
+    let .Some(source) = mix.preview else { fail VideoError.MissingBus }
+    let base = bus_source(mut cache, c, show, project, sources, source, 0)?
+    previewed(mut cache, c, show, project, sources, .None, move base)?
+}
+
+/// `only` picks channels by position; none means every channel.
+priv fn previewed(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], only: Option<Vec<bool>>, move base: freemix.types.RawVideo,
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
+    for n in 0..show.switcher.overlays.len() {
+        if only is .Some(chosen) && (n >= chosen.len() || !chosen[n]) { continue }
+        let .Some(id) = show.switcher.overlays[n].preview else { continue }
+        let frame = source_frame(mut cache, c, show, project, sources, id, 0)?
+        paint_on_bus(mut base.data, frame.data, c, overlay_layer(c, show.switcher.overlays[n]), 255)
+    }
+    move base
+}
+
 // `only` picks channels by position; none means every channel.
 priv fn overlays(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
@@ -309,23 +365,7 @@ priv fn overlays(
         let ch = show.switcher.overlays[n]
         let .Some(id) = ch.source else { continue }
         if !ch.shows(id) || ch.opacity == 0 { continue }
-        let position: freemix.render.OverlayPosition = match ch.position {
-            .FullFrame => .FullFrame
-            .TopLeft => .TopLeft
-            .TopRight => .TopRight
-            .BottomLeft => .BottomLeft
-            .BottomRight => .BottomRight
-        }
-        let border: freemix.render.OverlayBorder = match ch.border {
-            .None => .None
-            .ThinWhite => .ThinWhite
-            .ThickWhite => .ThickWhite
-        }
-        let (x, y, w, h) = freemix.render.overlay_geometry(c.width, c.height, position)
-        let layer = freemix.compositor.LayerSpec {
-            translation_x: x, translation_y: y, scale_width: w, scale_height: h,
-            inset_border_width: freemix.render.overlay_border_px(border, w, h)
-        }
+        let layer = overlay_layer(c, ch)
         if ch.motion() is .Some(m) {
             if overlay_geometric(m.kind) is .Some(shape) {
                 if m.denominator == 0 || m.numerator > m.denominator { fail VideoError.InvalidTime }

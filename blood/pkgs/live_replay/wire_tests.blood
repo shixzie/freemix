@@ -413,7 +413,7 @@ test "a client's export writes the file and reports its size" {
         let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
         std.sys.Fs.make_dir_all("${dir}/out")?
         let c = test_config(dir)
-        provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), ReplayDesk.Live(c.clone()) } {
+        provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), ReplayDesk.Live(c.clone()) } {
             if (try freemix.live_sink.Sinks.probe()) is .Err(_) {
                 assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
                 return
@@ -451,7 +451,7 @@ test "an export waits for an encoder that takes pictures at once and sound only 
         let wrote = try file.write_all(std.bytes.of_str(text))
         std.sys.AtomicFile.commit(move file)?
         assert wrote is .Ok(_)
-        provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig { ffmpeg: slow }), ReplayDesk.Live(c.clone()) } {
+        provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig { ffmpeg: slow }), ReplayDesk.Live(c.clone()) } {
             if (try freemix.live_sink.Sinks.probe()) is .Err(_) {
                 assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
                 return

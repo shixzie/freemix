@@ -128,6 +128,9 @@ pub struct SourceSpec {
     pub rtsp_transport: RtspTransport = .Auto
     /// The login of a URL.
     pub access: Option<Access> = .None
+    /// For http and https: the proxy FFmpeg opens everything through, with its login
+    /// (`http://user:password@127.0.0.1:port`). It decides where playlists and redirects may lead.
+    pub web_proxy: Option<str> = .None
     /// Wait for the sender on the URL's address instead of calling it.
     pub srt_listener: bool = false
     pub device_mode: Option<freemix.devices.VideoMode> = .None

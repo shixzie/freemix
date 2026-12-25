@@ -30,7 +30,7 @@ priv fn gc_key(link: freemix.guest.LobbyLink, seat: str) -> str
 
 test "guest consent: an upload from before the permission ended is refused by its number" {
     provide { std.sys.Clock.Test, GuestDice, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
-        provide { freemix.guest_media.GuestRtc.Off, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+        provide { freemix.guest_media.GuestRtc.Off, freemix.web_access.ClientAddress.Shared, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
             let (link, seat) = gm_join(lobby, "Ana")?
@@ -120,7 +120,7 @@ test "guest consent: a return that was mixed before the source changed is droppe
 }
 
 test "guest consent: a picture at the worker or in the show does not outlive an off and on" {
-    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueueAlone } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         let (link, seat) = gm_join(lobby, "Ana")?
         let key = gc_key(link, seat)?
@@ -154,7 +154,7 @@ test "guest consent: a picture at the worker or in the show does not outlive an 
 }
 
 test "guest consent: a return picture goes only to those who could see it when it was drawn" {
-    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueueAlone } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
         let rig = tb_rig()?
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         let keys: Vec<str> = []

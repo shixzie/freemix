@@ -1,0 +1,52 @@
+namespace freemix.automation
+
+// A Stream Deck as a control surface. The program freemix-surface-streamdeck
+// holds the device; the daemon and it speak as over a MIDI cable, so that a
+// deck is learned, bound and followed like any other surface.
+//
+// To the daemon, on channel 1:
+//   note N          key N, from 1 at the top left, 127 down and 0 up
+//   note 100 + N    the push of dial N
+//   controller N    steps of dial N in twos-complement
+// To the device:
+//   note N          the colour of key N, a `DeckColor`
+//   F0 7D 46 4D 01 KEY TEXT.. F7    the words on a key, UTF-8 as two nibbles a byte
+//   F0 7D 46 4D 02 PERCENT F7       the brightness
+// 7D is the number that MIDI leaves free for use within one program.
+
+/// The longest words on a key, in bytes.
+pub const DECK_MAX_WORDS: u64 = 96
+pub const DECK_MARK: [u8; 5] = [0xF0u8, 0x7D, 0x46, 0x4D, 0x00]
+/// The colours of the two tallies.
+pub const DECK_PREVIEW: u8 = 1
+pub const DECK_PROGRAM: u8 = 3
+/// The push of dial N is this and N.
+pub const DECK_PUSH_NOTE: u8 = 100
+/// The keys of the largest model.
+pub const DECK_MAX_KEYS: u8 = 32
+/// Without `brightness` in the file.
+pub const DECK_BRIGHTNESS: u8 = 70
+
+/// The message that writes on key `note`. Words that are too long lose their end.
+pub fn deck_words_message(note: u8, text: str) -> Vec<u8> {
+    let out = DECK_MARK.to_vec()
+    out[4] = 1
+    out.push(note & 0x7F)
+    let end = std.num.min(text.len(), DECK_MAX_WORDS)
+    // Never half a letter.
+    while end > 0 && end < text.len() && (text.byte(end) & 0xC0) == 0x80 { end -= 1 }
+    for i in 0..end {
+        out.push(text.byte(i) >> 4)
+        out.push(text.byte(i) & 0x0F)
+    }
+    out.push(0xF7)
+    out
+}
+
+pub fn deck_brightness_message(percent: u8) -> Vec<u8> {
+    let out = DECK_MARK.to_vec()
+    out[4] = 2
+    out.push(std.num.min(percent, 100u8))
+    out.push(0xF7)
+    out
+}

@@ -32,6 +32,13 @@ priv fn ivf_header(fourcc: str, width: u64, height: u64) -> Vec<u8> requires fou
     b.into_vec()
 }
 
+priv fn ivf_frame_head(at_ms: u64, length: u64) -> Vec<u8> requires length <= 0xffff_ffff {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_u32_le(length.to_u32())
+    b.push_u64_le(at_ms)
+    b.into_vec()
+}
+
 priv fn ivf_frame(at_ms: u64, frame: [u8]) -> Vec<u8> requires frame.len <= 0xffff_ffff {
     let b = std.bytes.Bytes.with_capacity(12 + frame.len)
     b.push_u32_le(frame.len.to_u32())

@@ -1,0 +1,31 @@
+# Debian packages of the job container. Every name a script in tools/e2e installs or MANIFEST.tsv lists is here;
+# needs.py compares them. Not here on purpose: a second LLVM (tools/package/build.sh refuses a system with two).
+# compiler and linker
+clang lld gcc g++ make pkg-config libc6-dev python3-dev git
+# base tools
+ca-certificates curl rsync zstd xz-utils unzip file procps psmisc strace util-linux kmod iproute2 iptables conntrack netcat-openbsd openssl socat
+python3 python3-pip python3-venv python3-yaml tzdata faketime gettext man-db sqlite3 cpio rpm e2fsprogs dosfstools exfat-fuse linux-perf
+# pictures, sound and documents
+ffmpeg srt-tools libsrt-openssl-dev libasound2-dev libsndfile1-dev poppler-utils mupdf-tools imagemagick libtiff-tools librsvg2-bin
+libreoffice-impress libreoffice-calc python3-uno python3-lxml python3-numpy python3-pil python3-tifffile python3-openpyxl
+liblcms2-2 icc-profiles-free colord-data python3-pyopencolorio
+libgif7 libfreetype6 libjpeg62-turbo libmp3lame0 libxslt1.1 libxml2 libpng16-16t64
+fontconfig fonts-dejavu-core fonts-noto-core fonts-noto-mono fonts-noto-cjk fonts-noto-color-emoji fonts-lklug-sinhala fonts-cantarell
+# Vulkan with the software driver
+libvulkan1 mesa-vulkan-drivers vulkan-tools vulkan-validationlayers glslang-tools spirv-tools
+# browsers
+chromium chromium-driver firefox-esr libnss3-tools libwebkit2gtk-4.1-0 webkitgtk-webdriver nodejs npm wabt
+# desktop sessions
+dbus dbus-x11 systemd rtkit polkitd xauth xvfb xterm x11-utils x11-xkb-utils xkb-data x11-xserver-utils xfonts-base openbox xdotool python3-xlib
+pipewire pipewire-bin pipewire-pulse wireplumber pulseaudio pulseaudio-utils
+gstreamer1.0-pipewire gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+gnome-shell gnome-control-center dconf-gsettings-backend kwin-wayland kglobalacceld sway swaybg grim weston adwaita-icon-theme
+xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-kde xdg-desktop-portal-wlr python3-dbusmock python3-dbus-next python3-gi
+# servers and phones the scripts talk to
+avahi-daemon avahi-utils libavahi-client3 nginx libnginx-mod-rtmp libnginx-mod-stream coturn
+kamailio kamailio-tls-modules baresip-core linphone-cli sip-tester sipsak inspircd ngircd
+postgresql mariadb-server-core mariadb-client-core libaio1t64 libmecab2 libnuma1 libtirpc3t64
+# the release for other systems (tools/package/alpha.sh)
+libc6-dev-arm64-cross libgcc-14-dev-arm64-cross qemu-user mingw-w64-x86-64-dev libclang-rt-19-dev wine wine64
+# other systems
+qemu-system-x86 qemu-utils busybox-static v4l-utils libasound2t64 debootstrap systemd-container debian-archive-keyring ubuntu-keyring

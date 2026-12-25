@@ -20,11 +20,11 @@ priv fn normalize_cell(raw: str, base_offset: u64, text: str) -> str fails { Par
         let open = html_find_char(raw, pos, raw.len(), '<')
         match open {
             .None => {
-                stripped.push(raw[pos..raw.len()].clone())
+                stripped.push(freemix.types.text_between(raw, pos, raw.len()))
                 pos = raw.len()
             }
             .Some(tag_open) => {
-                stripped.push(raw[pos..tag_open].clone())
+                stripped.push(freemix.types.text_between(raw, pos, tag_open))
                 match html_find_char(raw, tag_open + 1u64, raw.len(), '>') {
                     .Some(tag_close) => { pos = tag_close + 1u64 }
                     .None => { fail error_at(text, base_offset + tag_open, .InvalidXml { reason: "unterminated tag in table cell" }) }
@@ -43,7 +43,7 @@ priv fn normalize_cell(raw: str, base_offset: u64, text: str) -> str fails { Par
         if out.len() > 0u64 { out.push(" ") }
         let start = i
         while i < n && !is_ws_byte(std.text.byte(decoded, i)) { i += 1u64 }
-        out.push(decoded[start..i].clone())
+        out.push(freemix.types.text_between(decoded, start, i))
     }
     out
 }
@@ -105,7 +105,7 @@ pub fn parse_html_table(bytes: [u8], limits: ParseLimits) -> DataTable fails { P
                         }
                         .None => { fail error_at(text, tag_end, .InvalidXml { reason: "unterminated table cell" }) }
                     }
-                    let raw = text[tag_end..close].clone()
+                    let raw = freemix.types.text_between(text, tag_end, close)
                     let normalized = normalize_cell(raw, tag_end, text)?
                     if normalized.len() > limits.max_field_bytes {
                         fail error_at(text, tag_end, .FieldTooLarge { limit: limits.max_field_bytes })

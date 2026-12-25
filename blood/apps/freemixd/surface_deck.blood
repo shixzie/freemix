@@ -1,0 +1,394 @@
+namespace freemixd_main
+
+// Stream Decks. The daemon never opens one: a USB device that hangs would
+// hang whoever talks to it. It starts freemix-surface-streamdeck for each deck
+// that the control surface file names, and that program looks to the daemon
+// like a MIDI device (freemix.automation, surface_deck.blood). If it ends or
+// stops taking what it is sent, it is started again after a pause.
+//
+// The programs belong to a worker of their own (`deck_holder`). The show's
+// thread meets it only at `DeckLine`, whose calls move values and wait for
+// nothing. Without process control in reach of MidiSystem the daemon also
+// stays within what the compiler can build.
+
+/// Above every id of freemix.raw_midi. The output of a deck has the next one.
+priv const DECK_FIRST_ID: u32 = 20_001
+pub const DECK_PROGRAM_NAME: str = "freemix-surface-streamdeck"
+priv const DECK_WAITING_BYTES: u64 = 65_536
+/// The program says something each second. The kernel itself gives up on a USB
+/// device after five, so that one that is silent for longer is stuck.
+priv const DECK_STUCK_NS: u64 = 10_000_000_000
+/// The pause after a failure, doubled with each one in a row.
+priv const DECK_PAUSE_NS: u64 = 1_000_000_000
+priv const DECK_LONG_PAUSE_NS: u64 = 30_000_000_000
+/// After running this long an end is the first failure again.
+priv const DECK_GOOD_NS: u64 = 10_000_000_000
+/// Time to put the maker's sign back on the keys.
+priv const DECK_STOP: freemix.process.StopPolicy = freemix.process.StopPolicy { drain_ms: 1_000, terminate_ms: 500 }
+priv const DECK_READS: u64 = 4
+priv const DECK_LOOK_NS: u64 = 500_000_000
+/// How long the worker sleeps, with and without a deck in use.
+priv const DECK_REST_MS: i64 = 4
+priv const DECK_IDLE_MS: i64 = 100
+/// CoreMIDI numbers its objects as it likes, but there are no decks on a Mac.
+priv fn deck_id(id: u32) -> bool { std.os.target() is .Linux && id >= DECK_FIRST_ID }
+
+priv struct DeckLink {
+    id: u32
+    tag: u64
+    child: u64
+    parser: freemix.automation.MidiParser
+    waiting: Vec<u8> = []
+    born_ns: u64
+    /// When the program last said something.
+    heard_ns: u64
+}
+
+@derive(Copy)
+priv struct DeckPause { id: u32, failures: u64, until_ns: u64 }
+
+priv struct DeckDesk {
+    /// Empty when the program is not part of this installation.
+    program: str = ""
+    found: Vec<freemix.raw_midi.RawHid> = []
+    links: Vec<DeckLink> = []
+    pauses: Vec<DeckPause> = []
+    ending: Vec<u64> = []
+    gone: Vec<u32> = []
+    looked_ns: Option<u64> = .None
+    /// For whoever reads the log: the first failure of several in a row.
+    notes: Vec<str> = []
+}
+
+priv enum DeckOrder {
+    Connect { id: u32, tag: u64 }
+    Disconnect { id: u32 }
+    Send { id: u32, bytes: Vec<u8> }
+}
+
+priv struct DeckNews {
+    here: Option<Vec<MidiEndpoint>> = .None
+    /// Not to be started yet, by the id of the input.
+    paused: Vec<u32> = []
+    events: Vec<MidiEvent> = []
+}
+
+priv struct DeckMail {
+    wanted: bool = false
+    finished: bool = false
+    here: Vec<MidiEndpoint> = []
+    paused: Vec<u32> = []
+    linked: Vec<u32> = []
+    orders: Vec<DeckOrder> = []
+    /// Of all orders to send.
+    held: u64 = 0
+    events: Vec<MidiEvent> = []
+}
+
+/// What the worker finds: whether surfaces are in use, whether this is the end, and what to do.
+priv struct DeckWork { wanted: bool, finished: bool, orders: Vec<DeckOrder> }
+
+priv shareable service DeckLine {
+    fn want()
+    fn here() -> Vec<MidiEndpoint>
+    fn connect(id: u32, tag: u64) -> bool
+    fn disconnect(id: u32)
+    fn send(id: u32, bytes: [u8]) -> bool
+    fn take() -> Vec<MidiEvent>
+    /// Nothing more comes from the show.
+    fn finish()
+    fn orders() -> DeckWork
+    fn tell(news: DeckNews)
+}
+
+priv fn deck_mail() -> std.sync.Mutex<DeckMail> { std.sync.Mutex.new(DeckMail {}) }
+
+priv fn mail_connect(mut m: DeckMail, id: u32, tag: u64) -> bool {
+    if m.finished || m.paused.contains(id) || !m.here.any({ e => e.id == id && e.input }) { return false }
+    m.linked.retain { l => l != id }
+    m.linked.push(id)
+    m.orders.push(.Connect { id, tag })
+    true
+}
+
+priv fn mail_disconnect(mut m: DeckMail, id: u32) {
+    m.linked.retain { l => l != id }
+    m.orders.push(.Disconnect { id })
+}
+
+priv fn mail_send(mut m: DeckMail, id: u32, bytes: [u8]) -> bool {
+    if m.finished || !m.linked.contains(id - 1) || m.held + bytes.len > DECK_WAITING_BYTES { return false }
+    m.held += bytes.len
+    m.orders.push(.Send { id, bytes: bytes.to_vec() })
+    true
+}
+
+priv fn mail_events(mut m: DeckMail) -> Vec<MidiEvent> { std.mem.replace<Vec<MidiEvent>>(mut m.events, []) }
+
+priv fn mail_work(mut m: DeckMail) -> DeckWork {
+    m.held = 0
+    let orders = std.mem.replace<Vec<DeckOrder>>(mut m.orders, [])
+    DeckWork { wanted: m.wanted, finished: m.finished, orders: move orders }
+}
+
+priv fn mail_tell(mut m: DeckMail, news: DeckNews) {
+    if news.here is .Some(rows) { m.here = rows.clone() }
+    m.paused = news.paused.clone()
+    for event in news.events {
+        if event is .Changed { object } { m.linked.retain { l => l != object } }
+        if m.events.len() < 4 * MIDI_TAKE_EVENTS { m.events.push(event) }
+    }
+}
+
+priv layer LiveDeckLine: DeckLine {
+    let state: std.sync.Mutex<DeckMail> = deck_mail()
+    fn want() { state.with { mut m => m.wanted = true } }
+    fn here() -> Vec<MidiEndpoint> { state.with { mut m => m.here.clone() } }
+    fn connect(id: u32, tag: u64) -> bool { state.with { mut m => mail_connect(mut m, id, tag) } }
+    fn disconnect(id: u32) { state.with { mut m => mail_disconnect(mut m, id) } }
+    fn send(id: u32, bytes: [u8]) -> bool { state.with { mut m => mail_send(mut m, id, bytes) } }
+    fn take() -> Vec<MidiEvent> { state.with { mut m => mail_events(mut m) } }
+    fn finish() { state.with { mut m => m.finished = true } }
+    fn orders() -> DeckWork { state.with { mut m => mail_work(mut m) } }
+    fn tell(news: DeckNews) { state.with { mut m => mail_tell(mut m, news) } }
+}
+
+/// The system's MIDI devices and the decks beside them.
+priv layer MidiWithDecks: MidiSystem needs { MidiSystem, DeckLine } {
+    fn open() -> bool {
+        DeckLine.want()
+        MidiSystem.open()
+    }
+    fn pump() { MidiSystem.pump() }
+    fn endpoints() -> Vec<MidiEndpoint> {
+        let out = MidiSystem.endpoints()
+        for row in DeckLine.here() { if out.len() < MIDI_MAX_ENDPOINTS { out.push(row.clone()) } }
+        out
+    }
+    fn connect(source: u32, tag: u64) -> bool { if deck_id(source) { DeckLine.connect(source, tag) } else { MidiSystem.connect(source, tag) } }
+    fn disconnect(source: u32) { if deck_id(source) { DeckLine.disconnect(source) } else { MidiSystem.disconnect(source) } }
+    fn take() -> Vec<MidiEvent> {
+        let out = MidiSystem.take()
+        for event in DeckLine.take() { out.push(event) }
+        out
+    }
+    fn lost() -> u64 { MidiSystem.lost() }
+    fn send(destination: u32, bytes: [u8]) -> bool { if deck_id(destination) { DeckLine.send(destination, bytes) } else { MidiSystem.send(destination, bytes) } }
+    fn close() { MidiSystem.close() }
+}
+
+/// `beside`: the folder of the daemon's programs, or empty for its own.
+priv fn deck_program(beside: str) -> str needs { std.os.Libc, std.sys.Fs } {
+    let folder: str = beside.clone()
+    if folder.is_empty() {
+        // lint-ignore silent_catch -- without its own path the daemon has no program for decks, which `deck_holder` says
+        let path = std.os.self_path() catch { _ => return "" }
+        folder = freemix.install.dir_of(path) ?? ""
+    }
+    let program = "${folder}/${DECK_PROGRAM_NAME}"
+    if !folder.is_empty() && (std.sys.Fs.exists(program) ?? false) { program } else { "" }
+}
+
+/// Why the program ended, in its own words if it left any.
+priv fn deck_why(child: u64) -> str needs { freemix.process.Processes } {
+    // lint-ignore silent_catch -- the answer is itself the report: without words of the program the general ones are used
+    let tail = freemix.process.Processes.stderr(child) catch { _ => return "its program ended or said nothing for ten seconds" }
+    let words = std.text.from_utf8_lossy(tail.bytes.view_of()).trim().clone()
+    if words.is_empty() { "its program ended or said nothing for ten seconds" } else { words }
+}
+
+priv fn deck_failed(mut d: DeckDesk, id: u32, lived_ns: u64, now: u64, why: str) {
+    let failures: u64 = 1
+    if d.pauses.find_index({ p => p.id == id }) is .Some(i) {
+        if lived_ns < DECK_GOOD_NS { failures = d.pauses[i].failures.saturating_add(1) }
+        let _ = d.pauses.try_remove(i)
+    }
+    let pause = std.num.min(DECK_LONG_PAUSE_NS, DECK_PAUSE_NS << std.num.min(failures - 1, 5u64).to_u32())
+    if failures == 1 {
+        let name: str = match d.found.find({ r => DECK_FIRST_ID + r.node * 2 == id }) { .Some(row) => row.name.clone(), .None => "Stream Deck" }
+        d.notes.push("${name}: ${why}; it is started again")
+    }
+    d.pauses.push(DeckPause { id, failures, until_ns: now.saturating_add(pause) })
+}
+
+/// Lets the program put the keys right and end by itself.
+priv fn deck_end(mut d: DeckDesk, id: u32) needs { freemix.process.Processes } {
+    let .Some(i) = d.links.find_index({ l => l.id == id }) else { return }
+    let child = d.links[i].child
+    let _ = d.links.try_remove(i)
+    // lint-ignore silent_try_discard -- it fails only for a child that is gone already, which `deck_reap` settles
+    let _ = try freemix.process.Processes.stop(child, DECK_STOP)
+    d.ending.push(child)
+}
+
+priv fn deck_reap(mut d: DeckDesk) needs { freemix.process.Processes } {
+    let i: u64 = 0
+    while i < d.ending.len() {
+        let done = match (try freemix.process.Processes.poll_once(d.ending[i])) {
+            .Ok(status) => status.phase is .Exited { .. } && (try freemix.process.Processes.release(d.ending[i])).is_ok()
+            .Err(.UnknownChild { .. }) => true
+            .Err(_) => false
+        }
+        if done { let _ = d.ending.try_remove(i) } else { i += 1 }
+    }
+}
+
+/// The decks that are plugged in. What was pulled out ends, and may start at once when it is back.
+priv fn deck_endpoints(mut d: DeckDesk, place: freemix.raw_midi.RawPlace) -> Vec<MidiEndpoint> needs { std.sys.Fs, freemix.process.Processes } {
+    let out: Vec<MidiEndpoint> = []
+    deck_reap(mut d)
+    if d.program.is_empty() { return out }
+    d.found = freemix.raw_midi.hid_products(place, freemix.streamdeck.DECK_VENDOR)
+    d.found.retain { r => freemix.streamdeck.deck_model(r.product).is_some() }
+    let here: Vec<u32> = []
+    for row in d.found {
+        let id = DECK_FIRST_ID + row.node * 2
+        here.push(id)
+        out.push(MidiEndpoint { id, name: row.name.clone(), input: true })
+        out.push(MidiEndpoint { id: id + 1, name: row.name.clone(), input: false })
+    }
+    d.pauses.retain { p => here.contains(p.id) }
+    let lost: Vec<u32> = []
+    for l in d.links { if !here.contains(l.id) { lost.push(l.id) } }
+    for id in lost { deck_end(mut d, id) }
+    out
+}
+
+priv fn deck_connect(mut d: DeckDesk, id: u32, tag: u64, now: u64) -> bool needs { freemix.process.Processes } {
+    deck_end(mut d, id)
+    let .Some(i) = d.found.find_index({ r => DECK_FIRST_ID + r.node * 2 == id }) else { return false }
+    if d.program.is_empty() || (d.pauses.any { p => p.id == id && now < p.until_ns }) { return false }
+    // The one before still has the device.
+    if d.ending.len() >= 2 * freemix.automation.SURFACE_MAX_DEVICES { return false }
+    let child = freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: d.program.clone(), args: ["run", d.found[i].path.clone()], stdin: true, stdout: true, stderr_limit: 4_096, env: .Some(["LC_ALL=C"]),
+    }) catch {
+        why => {
+            deck_failed(mut d, id, 0, now, "its program cannot be started: ${why}")
+            return false
+        }
+    }
+    let policy: freemix.automation.SysExPolicy = .Capture { max_bytes: 16 }
+    // lint-ignore silent_catch -- the policy is a constant that the parser takes, and its default reads keys just as well
+    let parser = freemix.automation.MidiParser.new(policy) catch { _ => freemix.automation.MidiParser.default_parser() }
+    d.links.push(DeckLink { id, tag, child, parser, born_ns: now, heard_ns: now })
+    true
+}
+
+/// False once the program is of no more use.
+priv fn deck_pump(mut l: DeckLink, now: u64, mut out: Vec<MidiEvent>) -> bool needs { freemix.process.Processes } {
+    while !l.waiting.is_empty() {
+        match (try freemix.process.Processes.write(l.child, .Stdin, l.waiting.view_of())) {
+            .Ok(.Moved { bytes }) if bytes > 0 => l.waiting.drop_front(bytes)
+            .Ok(.Moved { .. }) | .Ok(.Blocked) => break
+            _ => return false
+        }
+    }
+    let bytes: [u8; 512] = [0u8; 512]
+    for _ in 0..DECK_READS {
+        if out.len() >= MIDI_TAKE_EVENTS { break }
+        let got = match (try freemix.process.Processes.read(l.child, .Stdout, mut bytes)) {
+            .Ok(.Moved { bytes: count }) => count
+            .Ok(.Blocked) => break
+            _ => return false
+        }
+        if got == 0 { break }
+        l.heard_ns = now
+        for item in l.parser.feed(bytes[0..got]) {
+            let .Ok(message) = item else { continue }
+            let .Ok(raw) = (try message.encode()) else { continue }
+            if raw.len() != 3 || raw[0] >= 0xF0 { continue }
+            out.push(.Short { tag: l.tag, count: 3, first: raw[0], second: raw[1], third: raw[2] })
+        }
+    }
+    if now.saturating_sub(l.heard_ns) > DECK_STUCK_NS { return false }
+    match (try freemix.process.Processes.poll_once(l.child)) { .Ok(status) => status.phase is .Running, .Err(_) => false }
+}
+
+priv fn deck_take(mut d: DeckDesk, now: u64, mut out: Vec<MidiEvent>) needs { freemix.process.Processes } {
+    let gone = std.mem.replace<Vec<u32>>(mut d.gone, [])
+    let ages: Vec<(u32, u64, str)> = []
+    for i in 0..d.links.len() {
+        if !gone.contains(d.links[i].id) && deck_pump(mut d.links[i], now, mut out) { continue }
+        ages.push((d.links[i].id, now.saturating_sub(d.links[i].born_ns), deck_why(d.links[i].child)))
+    }
+    for (id, lived, why) in ages {
+        deck_end(mut d, id)
+        deck_failed(mut d, id, lived, now, why)
+        out.push(.Changed { object: id })
+    }
+}
+
+/// `id` is that of the output.
+priv fn deck_send(mut d: DeckDesk, id: u32, bytes: [u8]) -> bool {
+    let .Some(i) = d.links.find_index({ l => l.id + 1 == id }) else { return false }
+    if d.links[i].waiting.len() + bytes.len > DECK_WAITING_BYTES {
+        d.gone.push(id - 1)
+        return false
+    }
+    for b in bytes { d.links[i].waiting.push(b) }
+    true
+}
+
+priv fn deck_close(mut d: DeckDesk) needs { freemix.process.Processes } {
+    let all: Vec<u32> = []
+    for l in d.links { all.push(l.id) }
+    for id in all {
+        // What was said last, such as dark keys.
+        if d.links.find_index({ l => l.id == id }) is .Some(i) && !d.links[i].waiting.is_empty() {
+            // lint-ignore silent_try_discard -- the last words before the end; the program resets the keys by itself
+            let _ = try freemix.process.Processes.write(d.links[i].child, .Stdin, d.links[i].waiting.view_of())
+        }
+        deck_end(mut d, id)
+    }
+    d.found = []
+    deck_reap(mut d)
+}
+
+/// What the show asked for, what the programs said, and now and then which decks are there.
+priv fn deck_turn(mut d: DeckDesk, orders: Vec<DeckOrder>, place: freemix.raw_midi.RawPlace, now: u64) -> DeckNews needs { std.sys.Fs, freemix.process.Processes } {
+    let news = DeckNews {}
+    for order in orders {
+        match order {
+            .Connect { id, tag } => if !deck_connect(mut d, id, tag, now) { news.events.push(.Changed { object: id }) }
+            .Disconnect { id } => deck_end(mut d, id)
+            .Send { id, bytes } => { let _ = deck_send(mut d, id, bytes.view_of()) }
+        }
+    }
+    deck_take(mut d, now, mut news.events)
+    if d.looked_ns.is_none() || now.saturating_sub(d.looked_ns ?? 0) >= DECK_LOOK_NS {
+        d.looked_ns = .Some(now)
+        news.here = .Some(deck_endpoints(mut d, place))
+    }
+    for p in d.pauses { if now < p.until_ns { news.paused.push(p.id) } }
+    news
+}
+
+priv fn deck_start(mut d: DeckDesk, place: freemix.raw_midi.RawPlace) needs { std.os.Libc, std.sys.Fs } {
+    d.program = deck_program(place.programs)
+    if d.program.is_empty() && (freemix.raw_midi.hid_products(place, freemix.streamdeck.DECK_VENDOR).any { r => freemix.streamdeck.deck_model(r.product).is_some() }) {
+        d.notes.push("a Stream Deck is plugged in, but ${DECK_PROGRAM_NAME} is not beside freemixd")
+    }
+}
+
+/// The worker. It ends after `DeckLine.finish`, when the decks have been put right.
+priv fn deck_holder(place: freemix.raw_midi.RawPlace) needs { DeckLine, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, freemix.process.Processes } {
+    if !(std.os.target() is .Linux) { return }
+    let d = DeckDesk {}
+    while true {
+        let work = DeckLine.orders()
+        if work.wanted {
+            if d.looked_ns.is_none() { deck_start(mut d, place) }
+            DeckLine.tell(deck_turn(mut d, work.orders, place, std.sys.Clock.now()))
+            for note in std.mem.replace<Vec<str>>(mut d.notes, []) { std.sys.Stdio.eprintln("freemixd: ${note}") }
+        }
+        if work.finished { break }
+        std.sys.Clock.sleep(std.time.millis(if d.links.is_empty() { DECK_IDLE_MS } else { DECK_REST_MS }))
+    }
+    deck_close(mut d)
+    for _ in 0..200 {
+        if d.ending.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+        deck_reap(mut d)
+    }
+}

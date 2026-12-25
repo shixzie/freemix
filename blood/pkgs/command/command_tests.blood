@@ -100,8 +100,6 @@ priv fn tx_envelope(key: str, move commands: Vec<BatchCommand>) -> CommandEnvelo
     )
 }
 
-priv fn empty_test_state() -> TestState { TestState { value: 0 } }
-
 // ---------------------------------------------------------------------------
 // Counters, envelope, receipts, JSON.
 // ---------------------------------------------------------------------------

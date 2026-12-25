@@ -10,6 +10,15 @@ priv fn bind_delay_sources(mut desk: LiveDelayDesk, show: freemix.engine.ShowSta
     }
 }
 
+/// What the authority may allow: a delay within the history of its source.
+priv fn live_delay_rooms(desk: LiveDelayDesk) -> Vec<freemix.control.DelayRoom> {
+    let rooms: Vec<freemix.control.DelayRoom> = []
+    for row in desk.rows {
+        if row.owner is .Some(generation) { rooms.push(freemix.control.DelayRoom { input: row.input, generation, window: row.ring.spec().window }) }
+    }
+    move rooms
+}
+
 priv fn retire_delays(mut desk: LiveDelayDesk, show: freemix.engine.ShowState, mut frames: Vec<freemix.render.SourceFrame>) {
     for row in mut desk.rows {
         if row.retired { continue }

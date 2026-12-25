@@ -70,5 +70,7 @@ priv fn alert_name(es: bool, rule: freemix.protocol.HealthAlertRule) -> str {
         .TimecodeLost => tr(es, "Timecode lost", "Código de tiempo perdido"),
         .TimecodeJump => tr(es, "Timecode jumped", "El código de tiempo saltó"),
         .OmtAddressClaimed => tr(es, "OMT address claimed by another", "Otro anuncia una dirección OMT"),
+        .RecordingBehind => tr(es, "Recording waits for its disk", "La grabación espera al disco"),
+        .RecordingGap => tr(es, "Frames missing in a recording", "Faltan fotogramas en una grabación"),
     }
 }

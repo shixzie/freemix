@@ -87,7 +87,7 @@ fn concat_template_impl(template: str, root: DataValue) -> str fails { Transform
                 }
             }
             if found {
-                let name = template[pos + 1u64..close].clone()
+                let name = freemix.types.text_between(template, pos + 1u64, close)
                 match root.clone() {
                     .Object(fields) => {
                         match fields.get_cloned_str(name.clone()) {
@@ -119,7 +119,7 @@ fn concat_template_impl(template: str, root: DataValue) -> str fails { Transform
                 if c == '{' || c == '}' { break }
                 pos += 1u64
             }
-            out.push(template[start..pos].clone())
+            out.push(freemix.types.text_between(template, start, pos))
         }
     }
     out

@@ -1,0 +1,102 @@
+namespace freemix.protocol
+
+// Microphone gain sharing beside the strips of the mixer (AU-007): why a
+// microphone is quieter than its fader says, and what an edit must name.
+
+/// What the mixer did in its last block.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MixerShareNow {
+    /// The applied gain. -96000 is closed.
+    pub gain_millidb: i32
+    /// Can be heard on Master, so it has a share.
+    pub eligible: bool
+    /// At or above the threshold, or held since.
+    pub open: bool
+    /// A higher priority is open.
+    pub ducked: bool
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MixerShareStrip {
+    /// Its microphone group.
+    pub number: u64
+    pub member: MicDeskMember
+    /// Absent while it or its group is off, and until the mixer has run with
+    /// these groups.
+    @std.Json(omit_empty: true) pub now: Option<MixerShareNow> = Option.None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MixerShareGroup {
+    pub number: u64
+    pub name: str
+    pub enabled: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MixerShares {
+    /// Of the groups, for a `MicDeskCommand`.
+    pub fingerprint: u32
+    pub groups: Vec<MixerShareGroup> = []
+    /// Every member of every group.
+    pub strips: Vec<MixerShareStrip> = []
+}
+
+pub fn MixerShares.of(config: MicDeskConfig) -> MixerShares {
+    let out = MixerShares { fingerprint: config.fingerprint() }
+    for g in config.groups {
+        out.groups.push(MixerShareGroup { number: g.number, name: g.name.clone(), enabled: g.enabled })
+        for member in g.members { out.strips.push(MixerShareStrip { number: g.number, member }) }
+    }
+    out
+}
+
+/// -96000 for a closed one, and never above zero.
+pub fn share_millidb(gain_millionths: u32) -> i32 {
+    if gain_millionths == 0 { return MIN_MIC_DESK_MILLIDB.to_i32() }
+    let db = std.f64.round(20_000.0 * std.f64.log10(gain_millionths.to_f64() / 1_000_000.0))
+    std.f64.max(MIN_MIC_DESK_MILLIDB.to_f64(), std.f64.min(0.0, db)).to_i32()
+}
+
+/// Adds the mixer's telemetry, if it is of these very groups.
+pub fn MixerShares.note(mut s: MixerShares, live: MicDeskStatus) {
+    if live.fingerprint != s.fingerprint { return }
+    for row in mut s.strips {
+        for l in live.strips {
+            if l.input != row.member.input || l.number != row.number { continue }
+            row.now = .Some(MixerShareNow { gain_millidb: share_millidb(l.gain_millionths), eligible: l.eligible, open: l.open, ducked: l.ducked })
+        }
+    }
+}
+
+pub fn MixerShares.strip(s: MixerShares, input: WireInputId) -> Option<MixerShareStrip> {
+    for row in s.strips { if row.member.input == input { return .Some(row) } }
+    .None
+}
+
+pub fn MixerShares.validate(s: MixerShares) fails { WireError } {
+    if s.groups.len() > MAX_MIC_DESK_GROUPS || s.strips.len() > MAX_MIC_DESK_MEMBERS { fail bad_mixer("shares") }
+    for i in 0..s.groups.len() {
+        check_mic_number(s.groups[i].number)?
+        if !valid_label(s.groups[i].name, MAX_MIC_DESK_NAME_BYTES) { fail bad_mixer("shares") }
+        for j in 0..i { if s.groups[j].number == s.groups[i].number { fail bad_mixer("shares") } }
+    }
+    for i in 0..s.strips.len() {
+        let row = s.strips[i]
+        row.member.validate()?
+        if !(s.groups.any { g => g.number == row.number }) { fail bad_mixer("shares") }
+        if row.now is .Some(now) && (now.gain_millidb > 0 || now.gain_millidb.to_i64() < MIN_MIC_DESK_MILLIDB) { fail bad_mixer("shares") }
+        for j in 0..i { if s.strips[j].member.input == row.member.input { fail bad_mixer("shares") } }
+    }
+}
+
+/// The strip's row, or `None` for one in no group.
+pub fn MixerDeskView.share_row(view: MixerDeskView, input: WireInputId) -> Option<MixerShareStrip> {
+    if view.shares is .Some(s) { s.strip(input) } else { .None }
+}
+
+/// One stable word for how a member stands.
+pub fn MixerShareStrip.state(row: MixerShareStrip) -> str {
+    let .Some(now) = row.now else { return "off" }
+    if !now.eligible { "silent" } else if now.ducked { "ducked" } else if now.open { "open" } else { "waiting" }
+}

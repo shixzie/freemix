@@ -188,7 +188,7 @@ priv fn irc_word(text: str, mut at: u64) -> str {
     while at < text.len() && text.byte(at) == ' ' { at += 1 }
     let from = at
     while at < text.len() && text.byte(at) != ' ' { at += 1 }
-    text[from..at].clone()
+    freemix.types.text_between(text, from, at)
 }
 
 /// `None` when it is not an IRC message.
@@ -198,18 +198,18 @@ pub fn irc_line(text: str) -> Option<IrcLine> {
     let nick: str = ""
     if text.starts_with("@") {
         let word = irc_word(text, mut at)
-        let body = word[1..word.len()].clone()
+        let body = freemix.types.text_between(word, 1, word.len())
         for part in body.split(";") {
             if part.is_empty() || tags.len() >= 64 { continue }
             let cut = part.find("=") ?? part.len()
-            let value = if cut < part.len() { irc_unescape(part[cut + 1..part.len()]) } else { "" }
-            tags.push((part[0..cut].clone(), value))
+            let value = if cut < part.len() { irc_unescape(freemix.types.text_between(part, cut + 1, part.len())) } else { "" }
+            tags.push((freemix.types.text_between(part, 0, cut), value))
         }
     }
     let command = irc_word(text, mut at)
     if command.starts_with(":") {
         let end = command.find("!") ?? command.len()
-        nick = command[1..end].clone()
+        nick = freemix.types.text_between(command, 1, end)
         command = irc_word(text, mut at)
     }
     if command.is_empty() || command.len() > 16 { return .None }
@@ -223,7 +223,7 @@ pub fn irc_line(text: str) -> Option<IrcLine> {
         if at >= text.len() { break }
         if text.byte(at) == ':' || params.len() == 14 {
             let from = if text.byte(at) == ':' { at + 1 } else { at }
-            params.push(text[from..text.len()].clone())
+            params.push(freemix.types.text_between(text, from, text.len()))
             break
         }
         params.push(irc_word(text, mut at))
@@ -317,7 +317,7 @@ priv fn irc_message(mut c: IrcClient, line: IrcLine, now_ms: u64) {
     let text = line.params[1].clone()
     if text.starts_with("\x01") {
         if !text.starts_with("\x01ACTION ") { return }
-        text = text[8..text.len()].clone()
+        text = freemix.types.text_between(text, 8, text.len())
     }
     let clean = std.text.trim(chat_clean(text)).clone()
     if clean.is_empty() { return }

@@ -1,0 +1,36 @@
+namespace freemix.live_video
+
+// A layer that is the whole scene. An opaque picture laid over the canvas pixel
+// for pixel hides the background and is blended with nothing, so the picture
+// itself is the scene's, and neither a canvas nor a second copy is needed.
+
+/// Whether `f` is what the canvas shows once the scene's only `layer` is drawn
+/// by `spec`: nothing is left to do to the picture. It covers the canvas one to
+/// one, is opaque and is described as the canvas is. The layer's grade is in it
+/// already, for `scene_frame` grades before it places. Keys, mattes and effects
+/// are too, but a layer with any of them is always composed.
+priv fn is_whole_canvas(
+    c: Canvas, layer: freemix.model.Layer, spec: freemix.compositor.LayerSpec, f: freemix.types.RawVideo,
+) -> bool {
+    if layer.key.is_some() || layer.matte.is_some() || layer.mask.is_some() || layer.crop.is_some() || !layer.effects.is_empty() { return false }
+    // A title's picture goes back to its cache.
+    if spec.content.is_some() { return false }
+    let plain = freemix.compositor.LayerSpec { source_slot: spec.source_slot, scale_width: c.width, scale_height: c.height }
+    spec == plain && f.format == freemix.sim.sim_video_format(c.width, c.height, c.rate) &&
+        f.data.len() == c.width * c.height * 4 && all_opaque(f.data)
+}
+
+/// Whether the scene shows its top `layer` alone, by itself or because it hides
+/// the others. The compositor describes its result as its first picture is.
+priv fn top_is_all(c: Canvas, layer: freemix.model.Layer, scene: freemix.compositor.SceneSpec, frames: [freemix.types.RawVideo]) -> bool {
+    let last = frames.len() - 1
+    for l in scene.layers[0..last] { if l.enabled { return false } }
+    let first = frames[0].format
+    first.dims = frames[last].format.dims
+    first == frames[last].format && is_whole_canvas(c, layer, scene.layers[last], frames[last])
+}
+
+/// The picture with the fields that `compose` gives its result.
+priv fn handed_through(move f: freemix.types.RawVideo) -> freemix.types.RawVideo {
+    freemix.types.RawVideo { data: move f.data, format: f.format, pts_ns: 0, duration_ns: f.format.rate.frame_ns() }
+}

@@ -1,0 +1,22 @@
+namespace freemix.protocol
+
+test "mixer shares: rows carry the gain of their own groups only, and bad ones are refused" {
+    let member = MicDeskMember { input: WireInputId { value: 4 }, priority: 2 }
+    let config = MicDeskConfig { groups: [MicDeskGroup { number: 3, name: "Panel", members: [member, MicDeskMember { input: WireInputId { value: 5 }, enabled: false }] }] }
+    let s = MixerShares.of(config)
+    s.validate()?
+    assert s.strips.len() == 2 && s.strip(WireInputId { value: 4 }) is .Some(row) && row.number == 3 && row.state() == "off"
+    let live = MicDeskStatus { fingerprint: config.fingerprint() + 1, frame: 1, strips: [MicDeskStripStatus { input: member.input, number: 3,
+        level_millionths: 1, eligible: true, open: true, ducked: false, share_millionths: 250_000, gain_millionths: 500_000 }] }
+    s.note(live)
+    assert s.strips[0].now is .None
+    live.fingerprint = config.fingerprint()
+    s.note(live)
+    s.validate()?
+    assert s.strips[0].now is .Some(now) && now.gain_millidb == -6_021 && s.strips[0].state() == "open" && s.strips[1].now is .None
+    assert share_millidb(0) == -96_000 && share_millidb(1_000_000) == 0 && share_millidb(1) == -96_000
+    let text = std.json.encode(s)
+    assert std.json.decode<MixerShares>(text)? == s && !text.contains("null")
+    s.strips[1].number = 1
+    assert (try s.validate()).is_err()
+}

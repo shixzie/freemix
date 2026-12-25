@@ -1,0 +1,355 @@
+namespace freemix.color
+
+// A whole grade as one table, for 8-bit pictures larger than the table is.
+//
+// The table has a node for each of `edge` codes of red, of green and of blue,
+// and holds there what the steps one by one make of that colour. Between nodes
+// it is read like a cube, by tetrahedra. Two things keep it close to the steps:
+// the nodes are set where this grade bends most, and a code's place between two
+// nodes is that of its value after the steps that need one channel alone, so
+// that those bend nothing.
+
+pub const GRADE_BAKE_EDGE: u64 = 33
+/// Nodes that are there before the bends are looked at: every sixteenth code.
+priv const BAKE_FIXED: u64 = 17
+/// Ways through the colours along which the bends are measured: grey, and each
+/// channel alone while the others are both low, half or high.
+priv const BAKE_WAYS: u64 = 10
+/// Codes of 8 bits that a cell may be off.
+pub const BAKE_MOST: f32 = 0.5
+/// Every how many pixels one is looked at for the cells that a picture uses.
+priv const BAKE_LOOK: u64 = 4
+/// They are taken from one run of so many pixels in four: most of the time goes
+/// into fetching the picture, not into counting.
+priv const BAKE_RUN: u64 = 64
+/// The mark of a cell that nobody has compared with the steps yet.
+pub const BAKE_UNTRIED: u8 = 2
+
+/// Where each code lies in the table. The table itself is the caller's.
+pub struct GradeBake {
+    pub edge: u64
+    priv nodes: Vec<u64>
+    /// For 256 codes of red, then green and blue: the place of the lower node in
+    /// the table, and how far it is to the next one.
+    priv places: Vec<u32>
+    priv parts: Vec<f32>
+}
+
+/// Samples of the table: red, green, blue in codes and a zero, red fastest.
+pub fn GradeBake.samples(b: GradeBake) -> u64 { b.edge * b.edge * b.edge * 4 }
+
+/// Whether the steps can be baked, and are slow enough to be worth it. The
+/// weights are what a step costs a 1080p picture, in milliseconds of one thread;
+/// reading the table costs 8, and making it for one picture 4.
+pub fn DeepGrade.bakes(d: DeepGrade, lut: LutTable) -> bool {
+    if !d.basic.simple() { return false }
+    let cost: u64 = 0
+    if d.has_hues { cost += 11 }
+    if d.mix != 0.0 && !lut.is_empty() { cost += 9 }
+    if d.has_cdl && d.folded < 1 { cost += 8 }
+    if d.has_curves && d.folded < 2 { cost += 5 }
+    cost >= 16
+}
+
+/// Eight colours after the first tables, through the steps that are left.
+@inline(always) @overflow(wrap)
+priv fn DeepGrade.lane_finish(d: DeepGrade, lut: LutTable, value: Rgb8) -> Rgb8 {
+    let v = value
+    if d.mixes { v = v.saturate(lanes(d.basic.saturation_permille.to_f32() / GRADE_PER_MILLE)) }
+    d.lane_rest(lut, v, d.folded, true).hold(true)
+}
+
+priv fn bake_way(way: u64, channel: u64, n: u64) -> u64 {
+    if way == 0 || (way - 1) / 3 == channel { return n }
+    ([0u64, 128, 255])[(way - 1) % 3]
+}
+
+/// How far the straight line from code `a` to `b` is from the steps at worst,
+/// and where.
+@budget(max_heap_allocs: 0)
+priv fn bake_bend(ways: [f32], codes: [f32], a: u64, b: u64) -> (f32, u64) {
+    let worst: f32 = 0.0
+    let at = (a + b) / 2
+    for way in 0..BAKE_WAYS {
+        let own = if way == 0 { 1u64 } else { (way - 1) / 3 }
+        let from = codes[own * 256 + a]
+        let span = codes[own * 256 + b] - from
+        for n in a + 1..b {
+            let part = if span > 0.0 { (codes[own * 256 + n] - from) / span } else { (n - a).to_f32() / (b - a).to_f32() }
+            for k in 0..3 {
+                let base = (way * 3 + k) * 256
+                let off = (ways[base + a] + (ways[base + b] - ways[base + a]) * part - ways[base + n]).abs()
+                if off > worst {
+                    worst = off
+                    at = n
+                }
+            }
+        }
+    }
+    (worst, at)
+}
+
+priv fn put_in<T>(mut list: Vec<T>, at: u64, move item: T) {
+    list.push(move item)
+    let i = list.len() - 1
+    while i > at {
+        list.swap(i - 1, i)
+        i -= 1
+    }
+}
+
+/// Sets the nodes for this grade and this LUT.
+pub fn DeepGrade.bake_plan(d: DeepGrade, lut: LutTable, edge: u64 = GRADE_BAKE_EDGE) -> GradeBake {
+    let ways: Vec<f32> = Vec.filled(BAKE_WAYS * 768, 0.0f32)
+    for way in 0..BAKE_WAYS {
+        for i in 0..32 {
+            let r: [f32; 8] = [0.0; 8]
+            let g: [f32; 8] = [0.0; 8]
+            let b: [f32; 8] = [0.0; 8]
+            for k in 0..8 {
+                r[k] = d.codes[bake_way(way, 0, i * 8 + k)]
+                g[k] = d.codes[256 + bake_way(way, 1, i * 8 + k)]
+                b[k] = d.codes[512 + bake_way(way, 2, i * 8 + k)]
+            }
+            let v = d.lane_finish(lut, Rgb8 { r: std.simd.f32x8.from_array(r), g: std.simd.f32x8.from_array(g), b: std.simd.f32x8.from_array(b) })
+            v.r.store_slice(mut ways, way * 768 + i * 8)
+            v.g.store_slice(mut ways, way * 768 + 256 + i * 8)
+            v.b.store_slice(mut ways, way * 768 + 512 + i * 8)
+        }
+    }
+    let nodes: Vec<u64> = []
+    for i in 0..BAKE_FIXED { nodes.push(std.num.min(i * 256 / (BAKE_FIXED - 1), 255)) }
+    let bends: Vec<(f32, u64)> = []
+    for i in 0..nodes.len() - 1 { bends.push(bake_bend(ways, d.codes, nodes[i], nodes[i + 1])) }
+    while nodes.len() < edge {
+        // The worst bend; among straight ones the widest gap.
+        let best: u64 = 0
+        for i in 1..bends.len() {
+            let (gap, held) = (nodes[i + 1] - nodes[i], nodes[best + 1] - nodes[best])
+            if gap > 1 && (held <= 1 || bends[i].0 > bends[best].0 || (bends[i].0 == bends[best].0 && gap > held)) { best = i }
+        }
+        let at = bends[best].1
+        put_in(mut nodes, best + 1, at)
+        bends[best] = bake_bend(ways, d.codes, nodes[best], at)
+        put_in(mut bends, best + 1, bake_bend(ways, d.codes, at, nodes[best + 2]))
+    }
+    let places: Vec<u32> = Vec.with_capacity(768)
+    let parts: Vec<f32> = Vec.with_capacity(768)
+    let step: u64 = 4
+    for channel in 0..3 {
+        let cell: u64 = 0
+        for n in 0..256 {
+            while cell + 2 < edge && nodes[cell + 1] <= n { cell += 1 }
+            let (a, b) = (nodes[cell], nodes[cell + 1])
+            let from = d.codes[channel * 256 + a]
+            let span = d.codes[channel * 256 + b] - from
+            let part = if span > 0.0 { (d.codes[channel * 256 + n] - from) / span } else { (n - a).to_f32() / (b - a).to_f32() }
+            places.push((cell * step).to_u32())
+            parts.push(std.f32.clamp(part, 0.0, 1.0))
+        }
+        step *= edge
+    }
+    GradeBake { edge, nodes: move nodes, places: move places, parts: move parts }
+}
+
+/// Fills rows of `edge` nodes from row `first` on. Every row alone, so any cut
+/// gives the same table.
+@budget(max_heap_allocs: 0)
+pub fn DeepGrade.bake_rows(d: DeepGrade, lut: LutTable, plan: GradeBake, first: u64, mut out: [f32]) {
+    let edge = plan.edge
+    for y in 0..out.len() / (edge * 4) {
+        let green = lanes(d.codes[256 + plan.nodes[(first + y) % edge]])
+        let blue = lanes(d.codes[512 + plan.nodes[(first + y) / edge]])
+        let x: u64 = 0
+        while x < edge {
+            let count = std.num.min(edge - x, 8)
+            let red: [f32; 8] = [0.0; 8]
+            for k in 0..count { red[k] = d.codes[plan.nodes[x + k]] }
+            let v = d.lane_finish(lut, Rgb8 { r: std.simd.f32x8.from_array(red), g: green, b: blue })
+            let r = (v.r * lanes(255.0)).to_array()
+            let g = (v.g * lanes(255.0)).to_array()
+            let b = (v.b * lanes(255.0)).to_array()
+            for k in 0..count {
+                let i = (y * edge + x + k) * 4
+                out[i] = r[k]
+                out[i + 1] = g[k]
+                out[i + 2] = b[k]
+                out[i + 3] = 0.0
+            }
+            x += count
+        }
+    }
+}
+
+/// The orders in which the three parts of a place can fall, one a tetrahedron:
+/// how far its middle is along red, green and blue.
+priv const BAKE_MIDDLES: [[f32; 3]; 6] = [[0.75, 0.5, 0.25], [0.75, 0.25, 0.5], [0.5, 0.75, 0.25], [0.25, 0.75, 0.5], [0.5, 0.25, 0.75], [0.25, 0.5, 0.75]]
+
+/// How many of the pixels looked at lie in each cell, and how many there were.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn GradeBake.look(b: GradeBake, pixels: [u8], mut seen: [u32]) -> u64 {
+    let count: u64 = 0
+    let run: u64 = 0
+    while run < pixels.len() {
+        let end = std.num.min(run + BAKE_RUN * 4, pixels.len())
+        let i = run
+        while i + 4 <= end {
+            let q = b.places[pixels[i].to_u64()] + b.places[256 + pixels[i + 1].to_u64()] + b.places[512 + pixels[i + 2].to_u64()]
+            seen[(q >> 2).to_u64()] += 1
+            count += 1
+            i += BAKE_LOOK * 4
+        }
+        run += BAKE_RUN * 16
+    }
+    count
+}
+
+/// A bit for each of up to eight cells that are to be tried now; their marks are
+/// cleared for it.
+@inline(always)
+priv fn bake_wanted(seen: [u32], whole: bool, mut marks: [u8]) -> u64 {
+    let wanted: u64 = 0
+    for k in 0..marks.len() {
+        if marks[k] == BAKE_UNTRIED && (whole || seen[k] != 0) {
+            wanted = wanted | (1u64 << k)
+            marks[k] = 0
+        }
+    }
+    wanted
+}
+
+/// Marks the cells that the table draws too far from the steps, in the middle of
+/// any of its tetrahedra. `out` has a byte for each node, that of a cell being
+/// its lowest corner's, in rows of `edge` from row `first` on. Only cells that say
+/// `BAKE_UNTRIED` are tried, and unless `whole`, only those that are `seen`.
+@budget(max_heap_allocs: 0)
+pub fn DeepGrade.bake_marks(d: DeepGrade, lut: LutTable, plan: GradeBake, table: [f32], first: u64, seen: [u32], whole: bool, mut out: [u8], most: f32 = BAKE_MOST) {
+    let edge = plan.edge
+    let steps: [u64; 3] = [4, edge * 4, edge * edge * 4]
+    let far = steps[0] + steps[1] + steps[2]
+    for y in 0..out.len() / edge {
+        let (g, b) = ((first + y) % edge, (first + y) / edge)
+        let row = (first + y) * edge
+        if g + 1 == edge || b + 1 == edge { continue }
+        let (g0, g1) = (d.codes[256 + plan.nodes[g]], d.codes[256 + plan.nodes[g + 1]])
+        let (b0, b1) = (d.codes[512 + plan.nodes[b]], d.codes[512 + plan.nodes[b + 1]])
+        let x: u64 = 0
+        while x + 1 < edge {
+            let count = std.num.min(edge - 1 - x, 8)
+            let wanted = bake_wanted(seen[row + x..row + x + count], whole, mut out[y * edge + x..y * edge + x + count])
+            if wanted == 0 {
+                x += count
+                continue
+            }
+            let low: [f32; 8] = [0.0; 8]
+            let high: [f32; 8] = [0.0; 8]
+            for k in 0..count {
+                low[k] = d.codes[plan.nodes[x + k]]
+                high[k] = d.codes[plan.nodes[x + k + 1]]
+            }
+            let (r0, r1) = (std.simd.f32x8.from_array(low), std.simd.f32x8.from_array(high))
+            for part in BAKE_MIDDLES {
+                let v = d.lane_finish(lut, Rgb8 { r: r0 + (r1 - r0) * lanes(part[0]), g: lanes(g0 + (g1 - g0) * part[1]), b: lanes(b0 + (b1 - b0) * part[2]) })
+                let want = [(v.r * lanes(255.0)).to_array(), (v.g * lanes(255.0)).to_array(), (v.b * lanes(255.0)).to_array()]
+                let one = if part[0] == 0.75 { steps[0] } else if part[1] == 0.75 { steps[1] } else { steps[2] }
+                let last = if part[0] == 0.25 { steps[0] } else if part[1] == 0.25 { steps[1] } else { steps[2] }
+                for k in 0..count {
+                    if wanted & (1u64 << k) == 0 { continue }
+                    let q = ((b * edge + g) * edge + x + k) * 4
+                    let near = std.simd.f32x4.load_slice(table, q) + std.simd.f32x4.load_slice(table, q + one) +
+                        std.simd.f32x4.load_slice(table, q + far - last) + std.simd.f32x4.load_slice(table, q + far)
+                    let got = near * std.simd.f32x4.splat(0.25)
+                    if (got.lane(0) - want[0][k]).abs() > most || (got.lane(1) - want[1][k]).abs() > most || (got.lane(2) - want[2][k]).abs() > most { out[y * edge + x + k] = 1 }
+                }
+            }
+            x += count
+        }
+    }
+}
+
+/// So many pixels wait for the steps at most.
+priv const BAKE_STRIP: u64 = 64
+
+/// The steps for the pixels that wait in `strip`, and each back to its place.
+@inline(never) @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn DeepGrade.exact_strip(d: DeepGrade, lut: LutTable, mut pixels: [u8], mut strip: [u8], places: [u64]) {
+    d.apply_rgba8(lut, mut strip)
+    for k in 0..places.len() {
+        let i = places[k]
+        pixels[i] = strip[k * 4]
+        pixels[i + 1] = strip[k * 4 + 1]
+        pixels[i + 2] = strip[k * 4 + 2]
+    }
+}
+
+/// Grades straight RGBA in place and leaves alpha alone: by the table, and a
+/// pixel in a marked cell by the steps. Nothing in the loop is decided by a
+/// branch, for in a real picture the choice cannot be foreseen: eight pixels
+/// choose their corners at once, and one in a marked cell is drawn twice, by the
+/// table and, once enough of them wait in a strip, by the steps.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn DeepGrade.apply_baked(d: DeepGrade, lut: LutTable, b: GradeBake, table: [f32], marks: [u8], mut pixels: [u8]) {
+    let strip: [u8; 256] = [0u8; 256]
+    let places: [u64; 64] = [0; 64]
+    let held: u64 = 0
+    // Adding this rounds to a whole number and leaves it in the lowest byte.
+    let up = std.simd.f32x4.splat(12_582_912.0)
+    let dx = std.simd.i32x8.splat(4)
+    let dy = std.simd.i32x8.splat((b.edge * 4).to_i32())
+    let dz = std.simd.i32x8.splat((b.edge * b.edge * 4).to_i32())
+    let whole = dx + dy + dz
+    let far = 4 + b.edge * 4 + b.edge * b.edge * 4
+    let count = pixels.len() / 4
+    let p: u64 = 0
+    while p < count {
+        let n = std.num.min(count - p, 8)
+        let x: [f32; 8] = [0.0; 8]
+        let y: [f32; 8] = [0.0; 8]
+        let z: [f32; 8] = [0.0; 8]
+        let at: [u64; 8] = [0; 8]
+        for k in 0..n {
+            let i = (p + k) * 4
+            let (red, green, blue) = (pixels[i].to_u64(), 256 + pixels[i + 1].to_u64(), 512 + pixels[i + 2].to_u64())
+            x[k] = b.parts[red]
+            y[k] = b.parts[green]
+            z[k] = b.parts[blue]
+            let q = (b.places[red] + b.places[green] + b.places[blue]).to_u64()
+            at[k] = q
+            strip[held * 4] = pixels[i]
+            strip[held * 4 + 1] = pixels[i + 1]
+            strip[held * 4 + 2] = pixels[i + 2]
+            places[held] = i
+            held += if marks[q >> 2] != 0 { 1 } else { 0 }
+        }
+        let (fx, fy, fz) = (std.simd.f32x8.from_array(x), std.simd.f32x8.from_array(y), std.simd.f32x8.from_array(z))
+        let xy = std.simd.f32x8.max(fx, fy)
+        let yx = std.simd.f32x8.min(fx, fy)
+        let f1 = std.simd.f32x8.max(xy, fz)
+        let f3 = std.simd.f32x8.min(yx, fz)
+        let f2 = std.simd.f32x8.max(yx, std.simd.f32x8.min(xy, fz))
+        let one = std.simd.i32x8.select(fz > xy, dz, std.simd.i32x8.select(fx >= fy, dx, dy)).to_array()
+        let two = (whole - std.simd.i32x8.select(fz <= yx, dz, std.simd.i32x8.select(fx >= fy, dy, dx))).to_array()
+        let w0 = (lanes(1.0) - f1).to_array()
+        let w1 = (f1 - f2).to_array()
+        let w2 = (f2 - f3).to_array()
+        let w3 = f3.to_array()
+        for k in 0..n {
+            let q = at[k]
+            let v = std.simd.f32x4.load_slice(table, q) * std.simd.f32x4.splat(w0[k]) +
+                std.simd.f32x4.load_slice(table, q + one[k].to_u64()) * std.simd.f32x4.splat(w1[k]) +
+                std.simd.f32x4.load_slice(table, q + two[k].to_u64()) * std.simd.f32x4.splat(w2[k]) +
+                std.simd.f32x4.load_slice(table, q + far) * std.simd.f32x4.splat(w3[k]) + up
+            let i = (p + k) * 4
+            pixels[i] = (std.f32.to_bits(v.lane(0)) & 255).to_u8()
+            pixels[i + 1] = (std.f32.to_bits(v.lane(1)) & 255).to_u8()
+            pixels[i + 2] = (std.f32.to_bits(v.lane(2)) & 255).to_u8()
+        }
+        p += n
+        // Room for the next eight.
+        if held > BAKE_STRIP - 8 {
+            d.exact_strip(lut, mut pixels, mut strip[0..held * 4], places[0..held])
+            held = 0
+        }
+    }
+    d.exact_strip(lut, mut pixels, mut strip[0..held * 4], places[0..held])
+}

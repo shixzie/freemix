@@ -18,7 +18,11 @@ pub struct VetDone {
     session: u64
     line: str
     about: str
-    fault: Option<VetFault>
+    fault: Option<freemix.vetting.VetFault>
+    /// The digest of a module that is safely in the project now.
+    stored: Option<str> = .None
+    /// The module is fine, but the project folder did not take it.
+    unstored: bool = false
 }
 
 /// One foreground producer, and workers that take a job at a time.
@@ -79,11 +83,19 @@ pub layer VetDesk.Live: VetDesk {
     }
 }
 
-/// Runs until `VetDesk.close`.
-priv fn vet_worker() needs { VetDesk, Vetting } {
+/// Runs until `VetDesk.close`. A module goes into the project from here, so
+/// that its answer waits for the disk and the show does not.
+priv fn vet_worker(root: str) needs { VetDesk, Vetting, std.sys.Fs } {
     while VetDesk.next() is .Some(job) {
         let fault = Vetting.check(job.kind, job.bytes.view_of())
-        VetDesk.finish(VetDone { session: job.session, line: job.line.clone(), about: job.about.clone(), fault })
+        let done = VetDone { session: job.session, line: job.line.clone(), about: job.about.clone(), fault }
+        if job.kind == .Module && fault.is_none() && freemix.script.load_wasm_script(job.bytes).is_ok() {
+            match (try freemix.persistence.repair_asset(root, job.bytes.view_of())) {
+                .Ok(asset) => done.stored = .Some(asset.hash.clone()),
+                .Err(_) => done.unstored = true,
+            }
+        }
+        VetDesk.finish(move done)
     }
 }
 
@@ -120,11 +132,19 @@ priv layer VetLines: freemix.server.LineGate needs { VetDesk, DaemonMaintenance 
     fn released() -> Option<freemix.server.HeldLine> {
         let .Some(done) = VetDesk.take() else { return .None }
         if done.fault is .Some(fault) { DaemonMaintenance.offer_input_fault(.Some(vet_input_fault(done.about, fault))) }
+        if done.unstored {
+            DaemonMaintenance.offer_input_fault(.Some(freemix.control.InputFault { about: done.about.clone(), code: "module_not_stored",
+                message: "the project folder did not take the module; try again", retryable: true }))
+        }
+        DaemonMaintenance.offer_stored_module(done.stored)
         .Some(freemix.server.HeldLine { session: done.session, line: done.line.clone() })
     }
-    fn submitted() { DaemonMaintenance.offer_input_fault(.None) }
+    fn submitted() {
+        DaemonMaintenance.offer_input_fault(.None)
+        DaemonMaintenance.offer_stored_module(.None)
+    }
 }
 
-priv fn vet_input_fault(about: str, fault: VetFault) -> freemix.control.InputFault {
+priv fn vet_input_fault(about: str, fault: freemix.vetting.VetFault) -> freemix.control.InputFault {
     freemix.control.InputFault { about: about.clone(), code: fault.code(), message: fault.message(), retryable: fault.passes_later() }
 }

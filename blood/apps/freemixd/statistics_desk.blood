@@ -10,6 +10,8 @@ pub struct ShowFacts {
     pub encoders: Vec<freemix.daemon_statistics.EncoderCounters> = []
     /// Folders of recordings, the same order from one second to the next.
     pub volumes: Vec<str> = []
+    /// The studio's pictures for guests over WebRTC; `None` without guests.
+    pub returns: Option<freemix.guest_media.ReturnTallies> = .None
     /// How well each input that delivers pictures keeps up.
     pub inputs: Vec<freemix.daemon_statistics.InputPace> = []
     /// With a timecode source: whole seconds without it, and jumps since it was chosen.
@@ -43,6 +45,8 @@ pub struct SupportFacts {
     pub project: freemix.model.Project
     pub files: Vec<freemix.observability.SupportFile> = []
     pub keep_addresses: bool = false
+    /// Logins and keys that are not in the project.
+    pub secrets: Vec<str> = []
 }
 
 priv struct SupportJob { id: u64, facts: SupportFacts }
@@ -65,11 +69,19 @@ pub shareable service StatisticsDesk default StatisticsDesk.Off {
     /// Whether edits of the rules outlive this run.
     fn keeps() -> bool
     fn announce(notices: [freemix.protocol.HealthNotification], wall_ms: u64)
+    /// Alerts of earlier runs.
+    fn past() -> Vec<freemix.protocol.PastAlert>
+    /// A line this daemon wrote to its standard error, for a support bundle.
+    fn wrote(line: str)
     fn test_webhook(wall_ms: u64) -> bool
     fn webhook() -> freemix.protocol.AlertWebhookStatus
     /// The number of the bundle; the running one while it is being made.
     fn start_support(move facts: SupportFacts) -> u64
     fn read_support(bundle: u64, offset: u64) -> Option<freemix.protocol.SupportPart>
+
+    /// Whether a file for a vMix client can be taken now. `None` without a folder.
+    fn takes_file() -> Option<bool>
+    fn keep_file(move file: StationFile) -> bool
 
     // For the workers.
     fn closed() -> bool
@@ -90,10 +102,14 @@ pub layer StatisticsDesk.Off: StatisticsDesk {
     fn keep_rules(rules: [freemix.protocol.AlertRuleConfig]) -> bool { false }
     fn keeps() -> bool { false }
     fn announce(notices: [freemix.protocol.HealthNotification], wall_ms: u64) {}
+    fn past() -> Vec<freemix.protocol.PastAlert> { [] }
+    fn wrote(line: str) {}
     fn test_webhook(wall_ms: u64) -> bool { false }
     fn webhook() -> freemix.protocol.AlertWebhookStatus { freemix.protocol.AlertWebhookStatus {} }
     fn start_support(move facts: SupportFacts) -> u64 { 0 }
     fn read_support(bundle: u64, offset: u64) -> Option<freemix.protocol.SupportPart> { .None }
+    fn takes_file() -> Option<bool> { .None }
+    fn keep_file(move file: StationFile) -> bool { false }
     fn closed() -> bool { true }
     fn measure() {}
     fn errand() -> bool { false }
@@ -134,6 +150,10 @@ priv const TREND_STEP_MS: u64 = 10_000
 priv const TREND_ROWS: u64 = 60
 /// A page older than this no longer speaks for the machine.
 priv const PAGE_FRESH_NS: u64 = 5_000_000_000
+/// Lines of standard error kept for a bundle, and the most of one line.
+priv const LOG_LINES: u64 = 300
+priv const LOG_LINE_BYTES: u64 = 600
+priv const ALERT_FILE_STEP_NS: u64 = 5_000_000_000
 /// A bundle nobody fetches is forgotten.
 priv const SUPPORT_KEEP_NS: u64 = 600_000_000_000
 
@@ -155,10 +175,18 @@ priv struct DeskBoard {
     run: u64
     tests: u64 = 0
     unsaved: Option<Vec<freemix.protocol.AlertRuleConfig>> = .None
+    /// This run's announcements for the file, and when it was last written.
+    alerts: Vec<freemix.protocol.PastAlert> = []
+    alerts_unsaved: bool = false
+    alerts_ns: Option<u64> = .None
+    log: Vec<str> = []
+    log_lost: u64 = 0
     bundles: u64 = 0
     job: Option<SupportJob> = .None
     building: Option<u64> = .None
     done: Option<FinishedBundle> = .None
+    /// One at a time: a picture is large.
+    file: Option<StationFile> = .None
     closed: bool = false
 }
 
@@ -244,6 +272,16 @@ pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.da
     out
 }
 
+/// Per step of the ladder, whoever watches it: pictures and kilobits in the last second.
+priv fn return_rows(r: freemix.guest_media.ReturnTallies, mut out: Vec<freemix.protocol.StatisticsRow>) {
+    if out.len() < freemix.protocol.MAX_STATISTICS_ROWS { out.push(stat_row("guest.return.dropped", "count", .Value(r.dropped))) }
+    for t in r.steps {
+        if out.len() + 2 > freemix.protocol.MAX_STATISTICS_ROWS { break }
+        out.push(stat_row("guest.return.fps", "per_second", .Value(t.pictures), t.key.label()))
+        out.push(stat_row("guest.return.kbps", "count", .Value(t.bits / 1_000), t.key.label()))
+    }
+}
+
 priv fn encoder_rows(rows: [freemix.daemon_statistics.EncoderCapacity]) -> Vec<freemix.protocol.EncoderRow> {
     let out: Vec<freemix.protocol.EncoderRow> = []
     for c in rows {
@@ -283,7 +321,7 @@ priv fn alert_body(run: u64, notice: freemix.protocol.HealthNotification, wall_m
 }
 
 pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): StatisticsDesk
-    needs { freemix.daemon_statistics.CounterFiles, AlertSender, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    needs { freemix.daemon_statistics.CounterFiles, AlertSender, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let board: std.sync.Mutex<DeskBoard> = desk_board(run)
     /// Used by one worker only; never locked together with the board.
     let sampler: std.sync.Mutex<SamplerState> = sampler_state()
@@ -330,7 +368,30 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
 
     fn keeps() -> bool { launch.path.is_some() }
 
+    fn past() -> Vec<freemix.protocol.PastAlert> { launch.past.clone() }
+
+    fn wrote(line: str) {
+        let end = std.num.min<u64>(line.len(), LOG_LINE_BYTES)
+        while end > 0 && !line.is_char_boundary(end) { end -= 1 }
+        board.with { mut b =>
+            if b.log.len() >= LOG_LINES {
+                let _ = b.log.try_remove(0)
+                b.log_lost += 1
+            }
+            b.log.push(line[..end].clone())
+        }
+    }
+
     fn announce(notices: [freemix.protocol.HealthNotification], wall_ms: u64) {
+        if launch.path.is_some() {
+            board.with { mut b =>
+                for n in notices {
+                    if b.alerts.len() >= freemix.protocol.MAX_PAST_ALERTS { let _ = b.alerts.try_remove(0) }
+                    b.alerts.push(freemix.protocol.PastAlert { at_unix_ms: wall_ms, rule: n.rule, severity: n.severity, kind: n.kind, value_milli: n.value_milli })
+                    b.alerts_unsaved = true
+                }
+            }
+        }
         let .Some(hook) = launch.webhook else { return }
         board.with { mut b =>
             for n in notices { if n.severity >= hook.severity { let _ = b.outbox.push("${run}-${n.sequence}", alert_body(run, n, wall_ms)) } }
@@ -379,11 +440,26 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
         }
     }
 
+    fn takes_file() -> Option<bool> {
+        if launch.files.is_none() { return .None }
+        .Some(board.with { b => b.file.is_none() })
+    }
+
+    fn keep_file(move file: StationFile) -> bool {
+        let kept: Option<StationFile> = .Some(move file)
+        if launch.files.is_none() { return false }
+        board.with { mut b =>
+            let free = b.file.is_none()
+            if free { b.file = move kept }
+            free
+        }
+    }
+
     fn closed() -> bool { board.with { b => b.closed } }
 
     fn measure() {
         let began = std.sys.Clock.now()
-        let (thread, facts, pace) = board.with { b => (b.show_thread, ShowFacts { encoders: b.facts.encoders.clone(), volumes: b.facts.volumes.clone(), inputs: b.facts.inputs.clone(), timecode: b.facts.timecode }, b.pacer.clone()) }
+        let (thread, facts, pace) = board.with { b => (b.show_thread, ShowFacts { encoders: b.facts.encoders.clone(), volumes: b.facts.volumes.clone(), returns: b.facts.returns.clone(), inputs: b.facts.inputs.clone(), timecode: b.facts.timecode }, b.pacer.clone()) }
         let show = pace.pace()
         let (host, report) = sampler.with { mut s =>
             s.host.follow(thread)
@@ -392,8 +468,10 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
             (host, report)
         }
         let done = std.sys.Clock.now()
+        let rows = statistics_rows(host, show, facts.inputs, facts.timecode)
+        if facts.returns is .Some(r) { return_rows(r, mut rows) }
         let page = freemix.protocol.StatisticsPage {
-            at_ms: 0, cost_us: (done - began) / 1_000, rows: statistics_rows(host, show, facts.inputs, facts.timecode), encoders: encoder_rows(report.encoders),
+            at_ms: 0, cost_us: (done - began) / 1_000, rows, encoders: encoder_rows(report.encoders),
             extra: freemix.protocol.ExtraEncodeRow { answer: report.extra.answer.token(), reason: report.extra.reason.token(),
                 cost_permille: report.extra.cost_permille.get(), idle_permille: report.extra.idle_permille.get(),
                 encoded_pixels_per_second: report.extra.encoded_pixels_per_second },
@@ -415,20 +493,32 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
 
     fn errand() -> bool {
         let now = std.sys.Clock.now()
-        let (unsaved, job, message) = board.with { mut b =>
+        let (unsaved, job, message, file) = board.with { mut b =>
             if b.done is .Some(old) && now.saturating_sub(old.at_ns) > SUPPORT_KEEP_NS { b.done = .None }
-            (b.unsaved.take(), b.job.take(), b.outbox.take(now / 1_000_000))
+            (b.unsaved.take(), b.job.take(), b.outbox.take(now / 1_000_000), b.file.take())
         }
-        let busy = unsaved.is_some() || job.is_some() || message.is_some()
+        let busy = unsaved.is_some() || job.is_some() || message.is_some() || file.is_some()
+        if file is .Some(kept) && launch.files is .Some(folder) {
+            if !write_station_file(folder, move kept, std.sys.Clock.wall()) { std.sys.Stdio.eprintln("freemixd: a file could not be written to the folder of --vmix-files") }
+        }
+        // An alert that comes and goes writes the file every few seconds at most, and once more at the end.
+        let alerts: Option<Vec<freemix.protocol.PastAlert>> = board.with { mut b =>
+            let due = b.closed || (if b.alerts_ns is .Some(at) { now.saturating_sub(at) >= ALERT_FILE_STEP_NS } else { true })
+            if !b.alerts_unsaved || !due { return Option.None }
+            b.alerts_unsaved = false
+            b.alerts_ns = .Some(now)
+            Option.Some(b.alerts.clone())
+        }
+        if alerts is .Some(rows) && !save_alert_history(launch, rows) { board.with { mut b => b.alerts_unsaved = true } }
         if unsaved is .Some(rules) && !save_alerts(launch, rules) {
             // Tried again until it works; the rules apply in the meantime.
             board.with { mut b => if b.unsaved.is_none() { b.unsaved = .Some(rules.clone()) } }
             busy = false
         }
         if job is .Some(work) {
-            let trend = board.with { b => b.trend.clone() }
+            let (trend, log, lost) = board.with { b => (b.trend.clone(), b.log.clone(), b.log_lost) }
             let secret = if launch.webhook is .Some(hook) { hook.secret.clone() } else { "" }
-            let made = build_support(work.facts, trend, secret, homes, launch, std.sys.Clock.wall())
+            let made = build_support(work.facts, trend, log, lost, secret, homes, launch, std.sys.Clock.wall())
             board.with { mut b =>
                 b.building = .None
                 b.done = .Some(match made {
@@ -472,4 +562,13 @@ pub fn errand_worker() needs { StatisticsDesk, std.sys.Clock } {
 priv fn owned_bytes(text: str) -> Vec<u8> {
     let bytes: [u8] = text
     bytes.to_vec()
+}
+
+/// Standard error as before, and a copy of the last lines for a support bundle.
+priv layer StderrKept: std.sys.Stdio needs { std.sys.Stdio, StatisticsDesk } {
+    fn eprintln(s: str) {
+        StatisticsDesk.wrote(s)
+        std.sys.Stdio.eprintln(s)
+    }
+    ..
 }

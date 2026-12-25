@@ -336,9 +336,9 @@ priv fn give_picture(mut r: LiveDelayRing, black: bool) -> LiveDelayPicture {
 /// A smaller picture than the canvas is kept as it is; diagnostic cameras send one pixel.
 priv fn accepts_picture(r: LiveDelayRing, image: freemix.types.RawVideo) -> bool {
     let d = image.format.dims
-    let kept = image.format.pixel == .Rgba8 || (r.spec.deep && image.format.pixel is .Ayuv64 | .Rgba64)
+    let kept = image.format.pixel == .Rgba8 || (r.spec.deep && image.format.pixel is .Ayuv64 | .Rgba64 | .P010 | .P210)
     kept && d.width > 0 && d.height > 0 && d.width <= r.spec.width && d.height <= r.spec.height &&
-        image.data.len() == d.width * d.height * image.format.pixel.bytes_per_pixel()
+        image.data.len() == image.format.pixel.frame_bytes(d)
 }
 
 /// `frames` is within a sample of the tick's exact length.

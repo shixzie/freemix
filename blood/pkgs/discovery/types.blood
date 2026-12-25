@@ -136,11 +136,11 @@ priv fn valid_page(page: WebPage) -> bool {
 pub fn default_instance(host: str) -> str {
     let end = std.text.find(host, ".") ?? host.len()
     if end == 0 { return "FreeMix" }
-    let name = "FreeMix on ${host[0..end]}"
+    let name = "FreeMix on ${freemix.types.text_between(host, 0, end)}"
     let cut = std.num.min<u64>(name.len(), MAX_INSTANCE_BYTES)
     // Never split a UTF-8 sequence.
     while cut < name.len() && name.byte(cut) & 0xc0 == 0x80 { cut -= 1 }
-    name[0..cut].clone()
+    freemix.types.text_between(name, 0, cut)
 }
 
 /// Validates `ad` and describes its two services: `_freemix._tcp`, then `_https._tcp`.

@@ -218,9 +218,14 @@ pub struct SurfaceScreens {
     /// Launchpads that still have to be put into programmer mode.
     priv launchpads: Vec<bool>
     priv unready: Vec<bool>
+    /// The brightness of Stream Decks, and which still have to hear it.
+    priv decks: Vec<Option<u8>>
+    priv unlit: Vec<bool>
     priv cells: Vec<SurfaceCellState>
     priv rings: Vec<SurfaceRingState>
     priv shown: Vec<Option<u8>>
+    /// The name on each pad of a Stream Deck.
+    priv written: Vec<Option<str>>
     priv names: Vec<SurfaceNamed>
     priv named_ms: Option<u64> = .None
     priv levels_ms: Option<u64> = .None
@@ -239,7 +244,13 @@ priv fn launchpad_mode(programmer: bool) -> [Vec<u8>; 2] {
 
 pub fn SurfaceScreens.new(plan: SurfacePlan) -> SurfaceScreens {
     let launchpads: Vec<bool> = []
-    for device in plan.layout.devices { launchpads.push(device.launchpad) }
+    let decks: Vec<Option<u8>> = []
+    let unlit: Vec<bool> = []
+    for device in plan.layout.devices {
+        launchpads.push(device.launchpad)
+        decks.push(device.stream_deck)
+        unlit.push(device.stream_deck.is_some())
+    }
     let cells: Vec<SurfaceCellState> = []
     let names: Vec<SurfaceNamed> = []
     let rings: Vec<SurfaceRingState> = []
@@ -252,7 +263,9 @@ pub fn SurfaceScreens.new(plan: SurfacePlan) -> SurfaceScreens {
             if plan.screens[row].cells[cell] is .Some(.Strip(input)) && !names.any({ n => n.input == input }) { names.push(SurfaceNamed { input }) }
         }
     }
+    for pad in plan.pads { if decks[pad.device].is_some() && !names.any({ n => n.input == pad.input }) { names.push(SurfaceNamed { input: pad.input }) } }
     SurfaceScreens {
+        decks, unlit, written: Vec.filled(plan.pads.len(), .None),
         screens: plan.screens.clone(), pads: plan.pads.clone(), generations: Vec.filled(plan.layout.devices.len(), .None),
         unready: launchpads.clone(), launchpads,
         cells, rings, shown: Vec.filled(plan.pads.len(), .None), names, dials,
@@ -286,7 +299,11 @@ pub fn SurfaceScreens.name(mut s: SurfaceScreens, names: [Option<str>], now_ms: 
 }
 
 priv fn SurfaceScreens.forget(mut s: SurfaceScreens, device: u64) {
-    if device < s.launchpads.len() { s.unready[device] = s.launchpads[device] }
+    if device < s.launchpads.len() {
+        s.unready[device] = s.launchpads[device]
+        s.unlit[device] = s.decks[device].is_some()
+    }
+    for i in 0..s.pads.len() { if s.pads[i].device == device { s.written[i] = .None } }
     for i in 0..s.cells.len() { if s.screens[s.cells[i].row].device == device { s.cells[i].sent = [.None, .None] } }
     for i in 0..s.rings.len() { if s.screens[s.rings[i].row].device == device { s.rings[i].sent = .None } }
     for i in 0..s.pads.len() { if s.pads[i].device == device { s.shown[i] = .None } }
@@ -368,8 +385,8 @@ pub fn SurfaceScreens.feedback(mut s: SurfaceScreens, view: SurfaceView, now_ms:
     out
 }
 
-priv fn SurfaceScreens.letters(mut s: SurfaceScreens, view: SurfaceView, now_ms: u64) -> Vec<SurfaceMessage> {
-    let out: Vec<SurfaceMessage> = []
+/// What a device that was just connected needs before all else.
+priv fn SurfaceScreens.wake(mut s: SurfaceScreens, mut out: Vec<SurfaceMessage>) {
     // First of all, since the change of mode puts every pad out.
     for device in 0..s.unready.len() {
         let .Some(generation) = s.generations[device] else { continue }
@@ -377,6 +394,33 @@ priv fn SurfaceScreens.letters(mut s: SurfaceScreens, view: SurfaceView, now_ms:
         for bytes in launchpad_mode(true) { out.push(SurfaceMessage { device, generation, bytes: bytes.clone() }) }
         s.unready[device] = false
     }
+    for device in 0..s.decks.len() {
+        let .Some(generation) = s.generations[device] else { continue }
+        if !s.unlit[device] { continue }
+        out.push(SurfaceMessage { device, generation, bytes: deck_brightness_message(s.decks[device] ?? DECK_BRIGHTNESS) })
+        s.unlit[device] = false
+    }
+}
+
+/// The names on the keys of Stream Decks. False when the frame is full.
+priv fn SurfaceScreens.pad_words(mut s: SurfaceScreens, mut out: Vec<SurfaceMessage>) -> bool {
+    for i in 0..s.pads.len() {
+        let pad = s.pads[i]
+        let .Some(generation) = s.generations[pad.device] else { continue }
+        if s.decks[pad.device].is_none() { continue }
+        let name: str = ""
+        for row in s.names { if row.input == pad.input { name = row.name.clone() ?? "" } }
+        if s.written[i] == .Some(name.clone()) { continue }
+        if out.len() >= SURFACE_SCREEN_MESSAGES { return false }
+        out.push(SurfaceMessage { device: pad.device, generation, bytes: deck_words_message(pad.note, name) })
+        s.written[i] = .Some(name)
+    }
+    true
+}
+
+priv fn SurfaceScreens.letters(mut s: SurfaceScreens, view: SurfaceView, now_ms: u64) -> Vec<SurfaceMessage> {
+    let out: Vec<SurfaceMessage> = []
+    s.wake(mut out)
     for i in 0..s.pads.len() {
         let pad = s.pads[i]
         let .Some(generation) = s.generations[pad.device] else { continue }
@@ -386,6 +430,7 @@ priv fn SurfaceScreens.letters(mut s: SurfaceScreens, view: SurfaceView, now_ms:
         s.shown[i] = .Some(color)
         out.push(SurfaceMessage { device: pad.device, generation, bytes: [0x90 | pad.channel.index, pad.note, color] })
     }
+    if !s.pad_words(mut out) { return out }
     for i in 0..s.rings.len() {
         let device = s.screens[s.rings[i].row].device
         let .Some(generation) = s.generations[device] else { continue }

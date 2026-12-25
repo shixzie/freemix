@@ -303,6 +303,8 @@ pub struct StripLimiter {
     pub enabled: bool = false
     pub ceiling_millidb: i32 = -1000
     pub release_us: u32 = 50_000
+    /// Holds the peaks between the samples too, 1.5 ms later than without. Absent is no.
+    @std.Json(omit_empty: true) pub true_peak: Option<bool> = Option.None
 }
 
 impl std.Default for StripLimiter {

@@ -109,7 +109,7 @@ test "template board mask: every setting of a mask is explained in both language
 priv const TPLM_SVG: str = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100'><rect id='bar' width='100' height='100' fill='red'/><circle id='dot' cx='150' cy='50' r='40' fill='blue'/><switch>Hi</switch></svg>"
 
 test "template board svg: a chosen file becomes one group in one change" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/art")?
         std.sys.Fs.write_atomic("/art/Club logo.svg", std.bytes.of_str(TPLM_SVG))?
         let s = tplt_page()
@@ -139,7 +139,7 @@ test "template board svg: a chosen file becomes one group in one change" {
 }
 
 test "template board svg: cancel, bad files and a changed page add nothing" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/art")?
         let rows: Vec<(str, str)> = [("<svg", "not a whole SVG"), ("<svg><script/></svg>", "scripts or links"), ("<html/>", "not a whole SVG")]
         for row in rows {

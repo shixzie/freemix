@@ -112,7 +112,7 @@ priv fn agent_contains_secret(data: std.json.Value, token: str) -> bool {
 }
 
 /// Method data and guard fields are siblings, so Code Mode can use
-/// `s.program` and `s.revision` from the same `fm.show.get({})` result.
+/// `s.program` and `s.revision` from the same `tools.show.get({})` result.
 priv fn agent_annotate(path: str, server: freemix.protocol.ServerIdentity, revision: u64,
     data: std.json.Value) -> std.json.Value fails { AgentError } {
     let .Object { keys, values } = data else { fail agent_error("internal", "Invalid result shape.") }
@@ -165,7 +165,7 @@ priv fn agent_sample(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protoc
 
 /// Methods whose answers carry no show revision.
 priv fn agent_without_revision(path: str) -> bool {
-    path == "pages.get" || agent_family(path) is .Replay | .Station | .Surface | .Relay | .Phones | .Live | .Extra
+    path is "pages.get" | "pages.list" || agent_family(path) is .Replay | .Station | .Surface | .Relay | .Phones | .Live | .Extra
 }
 
 priv fn agent_read_page(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity,
@@ -229,6 +229,32 @@ priv fn agent_command(payload: freemix.protocol.CommandPayload, args: std.json.V
     }
 }
 
+/// How far a recording that was just started is, and where to read the rest.
+priv fn agent_started(fd: std.os.Fd, mut wire: RemoteWire, payload: freemix.protocol.CommandPayload, until: u64) -> Option<std.json.Value>
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let .RecordStart { recorder } = payload else { return .None }
+    let .Some(s) = await_recording(fd, mut wire, recorder.value, std.num.min<u64>(until, remote_now() + RECORD_START_MS)) else { return .None }
+    let row = std.json.object()
+    row.push("take", agent_string("${s.take}"))
+    row.push("state", agent_string(s.state))
+    if s.reason is .Some(why) { row.push("reason", agent_string(why)) }
+    row.push("read", agent_string("outputs.get"))
+    .Some(row.finish())
+}
+
+priv fn agent_receipt(id: str, retry_key: str, scheduled_frame: Option<u64>, outputs: Vec<freemix.protocol.OutputGroupResult>, started: Option<std.json.Value>)
+    -> std.json.Value {
+    let receipt = std.json.object()
+    receipt.push("accepted", .Bool { value: true })
+    receipt.push("command", agent_string(id))
+    receipt.push("retryKey", agent_string(retry_key))
+    if scheduled_frame is .Some(frame_no) { receipt.push("scheduledFrame", agent_string("${frame_no}")) }
+    else { receipt.push("scheduledFrame", .Null) }
+    if !outputs.is_empty() { receipt.push("outputs", agent_group_outcomes(outputs)) }
+    if started is .Some(row) { receipt.push("recording", row) }
+    receipt.finish()
+}
+
 priv fn agent_change(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity,
     path: str, args: std.json.Value, payload: freemix.protocol.CommandPayload, basis: u64, until: u64)
     -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
@@ -249,14 +275,9 @@ priv fn agent_change(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protoc
             .CommandResult(.Accepted { id, revision, scheduled_frame, outputs }) => {
                 if id != command.id { fail agent_unknown() }
                 wire.sent = false
-                let receipt = std.json.object()
-                receipt.push("accepted", .Bool { value: true })
-                receipt.push("command", agent_string(id))
-                receipt.push("retryKey", agent_string(agent_text(args, "retryKey")?))
-                if scheduled_frame is .Some(frame_no) { receipt.push("scheduledFrame", agent_string("${frame_no}")) }
-                else { receipt.push("scheduledFrame", .Null) }
-                if !outputs.is_empty() { receipt.push("outputs", agent_group_outcomes(outputs)) }
-                return agent_annotate(path, server, revision, receipt.finish())?
+                let started = agent_started(fd, mut wire, payload, until)
+                let receipt = agent_receipt(id, agent_text(args, "retryKey")?, scheduled_frame, outputs, started)
+                return agent_annotate(path, server, revision, receipt)?
             }
             .CommandResult(.Rejected { id, code, message, current_revision, retryable, reason, fields }) => {
                 if id != command.id || remote_outcome_unknown(payload, code, retryable, message) { fail agent_unknown() }
@@ -323,7 +344,7 @@ priv fn agent_answer(fd: std.os.Fd, mut wire: RemoteWire, access: AgentAccess, s
         .Snapshot => AgentReply { revision: snapshot.revision, data: agent_snapshot_data(spec.path, args, snapshot, wire.playlist)? },
         .Outputs => {
             let reports = agent_sample(fd, mut wire, server, until)?
-            AgentReply { revision: snapshot.revision, data: agent_output_data(snapshot, reports)? }
+            AgentReply { revision: snapshot.revision, data: if spec.path == "streams.compare" { agent_value(agent_stream_compared(args, snapshot, reports)?)? } else { agent_output_data(snapshot, reports)? } }
         },
         .Ask(request) => {
             let first = agent_read_page(fd, mut wire, server, spec.path, args, id, request, snapshot.revision, until)?

@@ -116,6 +116,7 @@ priv fn url_options(url: str, spec: SourceSpec, allowed: str, playlist: bool) ->
     let secure = url.starts_with("https://") || url.starts_with("rtmps://") || url.starts_with("rtsps://")
     // Newer FFmpegs know it for rtsps too.
     if secure { out.push(("tls_verify".clone(), "1".clone())) }
+    if spec.web_proxy is .Some(p) { out.push(("http_proxy".clone(), p.clone())) }
     match spec.rtsp_transport {
         .Auto => (),
         .Tcp => out.push(("rtsp_transport".clone(), "tcp".clone())),
@@ -167,7 +168,7 @@ priv fn graph_word(value: str, levels: u64) -> str {
 /// `concat` would download every quality. `listed` says that the address is one whatever its name.
 priv fn url_script(spec: SourceSpec, listed: bool = false) -> Option<str> {
     let .Url(url) = spec.input else { return .None }
-    let .Some(allowed) = protocols(url) else { return .None }
+    let .Some(allowed) = protocols(url, spec.web_proxy) else { return .None }
     let address = full_url(url, spec.access)
     let playlist = listed || is_playlist(url)
     let options = url_options(url, spec, allowed, playlist)

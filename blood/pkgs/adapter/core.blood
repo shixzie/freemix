@@ -52,6 +52,8 @@ pub struct AdapterCore {
     pub status: freemix.io.BridgeStatus = freemix.io.BridgeStatus { signal: false }
     since: u64 = 0
     reported: u64 = 0
+    /// An overdue report waits behind a picture. Never more than one, or a daemon that reads nothing would collect them.
+    behind: bool = false
     told: freemix.io.BridgeStatus = freemix.io.BridgeStatus { signal: false }
 }
 
@@ -97,6 +99,7 @@ pub fn AdapterCore.opened(mut a: AdapterCore, now_ns: u64) fails { AdapterEnd } 
 /// numbers belong to the device's clock, so the daemon sees the gap. The picture is in the agreed pixel
 /// format and is converted here if the daemon wants it ready; `ready`: it is opaque RGBA8 already.
 pub fn AdapterCore.capture(mut a: AdapterCore, move m: freemix.io.BridgeMedia, ready: bool = false) -> bool fails { AdapterEnd } {
+    if a.peer.outbox.is_empty() { a.behind = false }
     if a.config is .Some(c) && c.ready && !ready && a.peer.outbox.is_empty() {
         let data: Vec<u8> = []
         std.mem.swap(mut data, mut m.picture)
@@ -130,15 +133,20 @@ pub fn AdapterCore.finished(mut a: AdapterCore, frame: u64, shown: bool) {
     if shown { a.status.presented += 1 } else { a.status.dropped += 1 }
 }
 
-/// Reports a finished frame or a change of the signal at once, and otherwise twice a second.
+/// Reports a finished frame or a change of the signal at once, and otherwise twice a second. A pipe that is never
+/// empty, as with large pictures, gets the overdue report behind the picture that is on its way.
 pub fn AdapterCore.report(mut a: AdapterCore, now_ns: u64) fails { AdapterEnd } {
     if a.peer.phase == .Opening && a.config.is_some() && now_ns > a.since + ADAPTER_OPEN_NS { fail AdapterEnd.Refused(.Device) }
-    if a.peer.phase != .Running || !a.peer.outbox.is_empty() { return }
+    if a.peer.phase != .Running { return }
+    let free = a.peer.outbox.is_empty()
+    if free { a.behind = false }
+    if !free && (a.behind || now_ns < a.reported + ADAPTER_REPORT_NS) { return }
     let s = a.status
     let news = s.signal != a.told.signal || s.lock != a.told.lock || s.completed != a.told.completed
     if !news && now_ns < a.reported + ADAPTER_REPORT_NS { return }
     a.peer.report(s) catch { _ => fail AdapterEnd.Protocol }
     a.told = s
+    a.behind = !free
     a.reported = now_ns
 }
 

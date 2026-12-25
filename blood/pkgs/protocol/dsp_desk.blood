@@ -75,6 +75,8 @@ pub struct DspDeskLimiter {
     pub enabled: bool
     pub ceiling_millidb: i32
     pub release_us: u32
+    /// Holds the peaks between the samples too, 1.5 ms later than without. Absent is no.
+    @std.Json(omit_empty: true) pub true_peak: Option<bool> = Option.None
 }
 
 /// In the order the sound passes: delay, polarity, high-pass, EQ, gate,

@@ -79,7 +79,7 @@ test "output limiter: a high-ratio interpolation finds nothing over the ceiling 
     let bound: u64 = 0
     for round in 0..72u64 {
         let ceiling = -1.0 - (round % 4).to_f64() * 2.5
-        let l = OutputLimiter.new(ceiling)
+        let l = OutputLimiter.new(.Some(ceiling))
         let left = ol_signal(round % 6, mut seed, 1_600)
         let right = ol_signal((round / 6) % 6, mut seed, 1_600)
         let out: Vec<f32> = []
@@ -110,7 +110,7 @@ test "output limiter: sound under the ceiling passes bit for bit, 73 samples lat
         x.push((ol_next(mut seed) * 4.0).to_f32())
         x.push(3.0f32)
     }
-    let l = OutputLimiter.new(-1.0, 4)
+    let l = OutputLimiter.new(.Some(-1.0), 4)
     let all: Vec<f32> = []
     let part: Vec<f32> = []
     let from = 0u64
@@ -135,7 +135,7 @@ test "output limiter: a loud bass note is not pumped, both sides move together a
         x.push(v.to_f32())
         x.push((v * 0.25).to_f32())
     }
-    let l = OutputLimiter.new(-1.0)
+    let l = OutputLimiter.new(.Some(-1.0))
     let out: Vec<f32> = []
     l.process(x, mut out)
     let least: f64 = 9.0
@@ -159,7 +159,7 @@ test "output limiter: a loud bass note is not pumped, both sides move together a
 }
 
 test "output limiter: what is no number does not come out, and the sound after it does" {
-    let l = OutputLimiter.new(-1.0)
+    let l = OutputLimiter.new(.Some(-1.0))
     let x: Vec<f32> = Vec.filled(4_000, 0.25f32)
     x[100] = 0.0f32 / 0.0f32
     x[101] = 1.0f32 / 0.0f32
@@ -170,7 +170,7 @@ test "output limiter: what is no number does not come out, and the sound after i
 }
 
 test "output limiter: the vector smoothing is the scalar one, bit for bit" {
-    let l = OutputLimiter.new(-1.0)
+    let l = OutputLimiter.new(.Some(-1.0))
     let seed: u64 = 3
     let steps: [f64; 96] = [0.0f64; 96]
     for _ in 0..500u64 {
@@ -178,5 +178,72 @@ test "output limiter: the vector smoothing is the scalar one, bit for bit" {
         for from in 0..48u64 {
             assert limiter_smooth(l.window, steps, from).to_bits() == limiter_smooth_scalar(l.window, steps, from).to_bits()
         }
+    }
+}
+
+test "output limiter: without a ceiling everything passes bit for bit, also what is far over 0 dBFS" {
+    let seed: u64 = 9
+    let x: Vec<f32> = []
+    for _ in 0..8_000u64 { x.push((ol_next(mut seed) * 6.0).to_f32()) }
+    let l = OutputLimiter.new(.None)
+    let out: Vec<f32> = []
+    l.process(x, mut out)
+    for v in l.tail() { out.push(v) }
+    for i in 0..x.len() { assert out[i + OUTPUT_LIMITER_DELAY * 2].to_bits() == x[i].to_bits() }
+}
+
+test "output limiter: another ceiling comes in gently, from none, from another and to none" {
+    // A steady tone at full scale, whose level at the output shows the gain.
+    let tone = 480u64
+    let x: Vec<f32> = []
+    for i in 0..tone * 2 {
+        let v = std.f64.sin(std.f64.TAU * (i % tone).to_f64() * 10.0 / tone.to_f64()).to_f32()
+        x.push(v)
+        x.push(v)
+    }
+    let l = OutputLimiter.new(.None)
+    let first: Vec<f32> = []
+    l.process(x, mut first)
+    let level: f64 = 1.0
+    let steps: Vec<Option<f64>> = [.Some(-3.0), .Some(-12.0), .Some(-6.0), .None]
+    for want in steps {
+        l.set_ceiling(want)
+        // The same again starts no second glide.
+        l.set_ceiling(want)
+        let out: Vec<f32> = []
+        let from = level
+        let quietest = level
+        for _ in 0..100u64 {
+            l.process(x, mut out)
+            // Each millisecond holds one whole wave.
+            for part in 0..20u64 {
+                let peak: f64 = 0.0
+                for f in 0..48u64 { peak = std.f64.max(peak, std.f64.abs(out[(part * 48 + f) * 2].to_f64())) }
+                // At most 0.6 dB in a millisecond.
+                assert peak / level < 1.072 && peak / level > 0.933
+                level = peak
+                quietest = std.f64.min(quietest, peak)
+            }
+        }
+        let goal = if want is .Some(db) { std.f64.pow(10.0, (db - LIMITER_MARGIN_DB) / 20.0) } else { 1.0 }
+        assert std.f64.abs(level / goal - 1.0) < 0.004
+        assert quietest > std.f64.min(goal, from) * 0.99
+    }
+    // Off again, the samples are what came in.
+    let last: Vec<f32> = []
+    for _ in 0..200u64 { l.process(x, mut last) }
+    for i in 0..x.len() { assert last[i].to_bits() == x[(i + x.len() - OUTPUT_LIMITER_DELAY * 2) % x.len()].to_bits() }
+}
+
+test "output limiter: the new ceiling holds from the end of its glide on, on hostile sound too" {
+    let taps = ol_reference()
+    let seed: u64 = 21
+    for kind in 0..6u64 {
+        let l = OutputLimiter.new(.Some(-1.0))
+        let out: Vec<f32> = []
+        let x = ol_signal(kind, mut seed, 16_000)
+        l.set_ceiling(.Some(-9.0))
+        l.process(ol_pairs(x, x), mut out)
+        assert ol_peak_db(taps, ol_side(out[(OUTPUT_LIMITER_GLIDE + 200) * 2..], 0)) < -9.0
     }
 }

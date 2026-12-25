@@ -116,6 +116,13 @@ priv fn decode_decks(raw: std.bytes.Bytes) -> Option<SavedDecks> {
 
 priv fn write_decks(mut w: Worker, now: SavedDecks, mode: std.os.SyncMode) needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = std.json.encode<DeckBook>(DeckBook { version: DECKS_VERSION, crc32c: decks_crc(now), decks: now.clone() })
+    if w.away {
+        let path = decks_path(w)
+        w.disk.decks = .Some(replace_job(mut w, move path, move text))
+        w.decks_unsaved = false
+        w.decks_saved = now.clone()
+        return
+    }
     if (try std.sys.Fs.write_durable(decks_path(w), std.bytes.of_str(text), mode)) is .Err(e) {
         w.decks_unsaved = true
         fail e

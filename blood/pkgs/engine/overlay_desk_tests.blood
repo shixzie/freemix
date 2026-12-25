@@ -224,3 +224,32 @@ test "overlay desk: any order of edits keeps the bounds and touches one channel"
         odk_tick(mut show, t.uint_span(0, 2))
     }
 }
+
+test "overlay desk: a channel shows an input in Preview only until it is taken or taken away" {
+    let show = ShowState.demo()
+    let was = show.clone()
+    let events: Vec<EngineEvent> = []
+    let id = freemix.switcher.input(3)
+    assert odk_do(mut show, 2, .Preview { input: .Some(id) }, mut events) == "ok"
+    assert events == [EngineEvent.Switcher(.OverlayPreviewed { channel: 2, source: .Some(id) })].to_vec()
+    assert show.switcher.overlays[1].preview == .Some(id) && !show.switcher.overlays[1].active && show.switcher.mixes[0] == was.switcher.mixes[0]
+    // Said again, it tells nothing.
+    assert odk_do(mut show, 2, .Preview { input: .Some(id) }, mut events) == "ok" && events.len() == 1
+    // Being on air with something else, or leaving the air, does not touch it.
+    assert odk_quiet(mut show, 2, .Take { source: odk_source(4), cut: true }) == "ok" && odk_quiet(mut show, 2, .Off { cut: true }) == "ok"
+    assert show.switcher.overlays[1].preview == .Some(id)
+    assert odk_quiet(mut show, 2, .Take { source: odk_source(3), cut: true }) == "ok"
+    assert show.switcher.overlays[1].preview.is_none() && show.switcher.overlays[1].shows(id)
+    assert odk_quiet(mut show, 5, .Preview { input: .Some(id) }) == "ok" && odk_quiet(mut show, 5, .Preview { input: .None }) == "ok"
+    assert show.switcher.overlays[4].preview.is_none()
+    assert odk_quiet(mut show, 9, .Preview { input: .None }) == "invalid_channel"
+    assert odk_quiet(mut show, 1, .Preview { input: .Some(freemix.switcher.input(99)) }) != "ok"
+    // An input in Preview has to leave it before it can be removed, on a channel as on the bus.
+    let more = ok(show, .Catalogue { edit: .Create { input: input5(), name: "Bug", source: .Alias { target: input1() } } }).show
+    assert odk_quiet(mut more, 6, .Preview { input: .Some(input5()) }) == "ok"
+    assert freemix.switcher.input_usage_of(more.switcher, input5()) == .Some(.Preview)
+    let _ = refused(more, .Catalogue { edit: .Remove { inputs: [input5()] } })
+    assert odk_quiet(mut more, 6, .Preview { input: .None }) == "ok"
+    let gone = ok(more, .Catalogue { edit: .Remove { inputs: [input5()] } }).show
+    assert gone.switcher.overlays[5].preview.is_none() && freemix.switcher.invariant_violations(gone.switcher).is_empty()
+}

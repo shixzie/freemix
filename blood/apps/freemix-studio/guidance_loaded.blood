@@ -60,9 +60,11 @@ priv fn guide_loaded_lines(f: GuideFiles, e: GuideEntry, locale: freemix.ui.Guid
 
 /// Reads the files at start. A file with mistakes is reported and what is
 /// right in it is used.
-priv fn guidance_files(dir: Option<str>, quiet: bool = false) -> GuideFiles needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn guidance_files(dir: Option<str>, quiet: bool = false) -> GuideFiles needs { freemix.vetting.FileTrial, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let .Some(path) = freemix.catalog_files.locale_dir(dir, std.sys.Env.var("FREEMIX_LOCALE_DIR")) else { return GuideFiles {} }
-    let (files, problems) = freemix.catalog_files.load_catalogs(path)
+    // The installation's own files came with this program.
+    let named = dir.is_some() || std.sys.Env.var("FREEMIX_LOCALE_DIR").is_some()
+    let (files, problems) = if named { freemix.vetting.load_foreign_catalogs(path) } else { freemix.catalog_files.load_catalogs(path) }
     if !quiet { for problem in problems { std.sys.Stdio.eprintln("freemix-studio: language file ${problem.message()}") } }
     GuideFiles { files: move files }
 }
@@ -88,7 +90,7 @@ priv fn guide_environment() -> Vec<str> needs { std.sys.Env } {
 
 /// The files, with the one in use, for these launch options.
 priv fn guide_files_for(built_in: bool, option: Option<str>, dir: Option<str>, quiet: bool) -> GuideFiles
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    needs { freemix.vetting.FileTrial, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let files = guidance_files(dir, quiet)
     if guide_file_tag(files, built_in, option, guide_environment().view_of()) is .Some(tag) { guide_files_use(mut files, freemix.catalog.catalog_tag(tag)) }
     files

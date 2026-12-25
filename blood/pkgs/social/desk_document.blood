@@ -586,7 +586,7 @@ priv fn parse_command(mut tokens: DocTokens) -> DeskCommand fails { DeskDocument
 
 priv fn parse_audit_entry(line: str) -> AuditEntry fails { DeskDocumentError } {
     if !std.text.starts_with(line, "audit ") { fail DeskDocumentError.Audit }
-    let rest = line[6..].clone()
+    let rest = freemix.types.text_from(line, 6)
     let tokens = DocTokens.new(rest)
     let sequence = audit_u64(mut tokens)?
     let at = Timestamp.new(audit_u64(mut tokens)?)
@@ -622,7 +622,7 @@ priv fn parse_audit_entry(line: str) -> AuditEntry fails { DeskDocumentError } {
 
 priv fn parse_message(line: str) -> SocialMessage fails { DeskDocumentError } {
     if !std.text.starts_with(line, "message ") { fail DeskDocumentError.Message }
-    let rest = line[8..].clone()
+    let rest = freemix.types.text_from(line, 8)
     let tokens = DocTokens.new(rest)
     let key = message_key_parse(mut tokens)?
     let author_id = AuthorId.new(message_identity(mut tokens)?)
@@ -696,7 +696,7 @@ priv fn parse_message(line: str) -> SocialMessage fails { DeskDocumentError } {
 
 priv fn parse_blocked_author(line: str) -> BlockedAuthor fails { DeskDocumentError } {
     if !std.text.starts_with(line, "blocked-author ") { fail DeskDocumentError.Message }
-    let rest = line[15..].clone()
+    let rest = freemix.types.text_from(line, 15)
     let parts = rest.split(" ")
     if parts.len() != 3 { fail DeskDocumentError.Message }
     let provider = match identity_text(parts[0].clone()) { .Some(v) => v, .None => fail DeskDocumentError.Message }
@@ -711,7 +711,7 @@ priv fn parse_blocked_author(line: str) -> BlockedAuthor fails { DeskDocumentErr
 
 priv fn parse_key_triple(line: str, prefix: str) -> MessageKey fails { DeskDocumentError } {
     if !std.text.starts_with(line, prefix) { fail DeskDocumentError.State }
-    let rest = line[prefix.len()..].clone()
+    let rest = freemix.types.text_from(line, prefix.len())
     let parts = rest.split(" ")
     if parts.len() != 3 { fail DeskDocumentError.State }
     let provider = match identity_text(parts[0].clone()) { .Some(v) => v, .None => fail DeskDocumentError.State }
@@ -750,7 +750,7 @@ pub fn ModerationDesk.from_document(
     let have_previous = false
     while index < lines.len() && std.text.starts_with(lines[index], "operator ") {
         if !std.text.starts_with(lines[index], "operator ") { fail DeskDocumentError.Operator }
-        let rest = lines[index][9..].clone()
+        let rest = freemix.types.text_from(lines[index], 9)
         let parts = rest.split(" ")
         if parts.len() != 2 { fail DeskDocumentError.Operator }
         let id_text = match desk_unhex_text(parts[0].clone()) { .Some(v) => v, .None => fail DeskDocumentError.Operator }
@@ -827,7 +827,7 @@ pub fn ModerationDesk.from_document(
     let on_air_generation: u64 = 0
     if index < lines.len() && std.text.starts_with(lines[index], "on-air ") {
         if !std.text.starts_with(lines[index], "on-air ") { fail DeskDocumentError.State }
-        let rest = lines[index][7..].clone()
+        let rest = freemix.types.text_from(lines[index], 7)
         let parts = rest.split(" ")
         if parts.len() != 6 { fail DeskDocumentError.OnAir }
         let key = MessageKey.new(

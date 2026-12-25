@@ -210,7 +210,6 @@ test "phone options: a listener needs guests, one address and good networks, and
     }
     let .Some(plain) = phone_setup(PhoneLaunch { listen: .Some("127.0.0.1:5060") }, "") else { return assert false }
     check_phone_launch(launch, GuestLaunch { inputs: [5] })?
-    assert (try check_phone_launch(launch, GuestLaunch { inputs: [5], sip: .Some(PG_US) })).is_err()
     assert (try check_phone_launch(launch, GuestLaunch {})).is_err() && (try check_phone_launch(PhoneLaunch { allow: ["10.0.0.0/8"] }, GuestLaunch { inputs: [5] })).is_err()
     assert phone_setup(PhoneLaunch {}, "") is .None && plain.agent.allow == freemix.sip.sip_loopback()
     for bad in [["--sip-listen"].to_vec(), ["--sip-listen", "0.0.0.0:5060"], ["--sip-listen", "studio:5060"], ["--sip-listen", "10.0.0.1:65001"], ["--sip-listen", PG_US, "--sip-listen", PG_US],
@@ -222,4 +221,73 @@ test "phone options: a listener needs guests, one address and good networks, and
 test "phone gate: names that callers write are shortened and lose what could disguise them" {
     assert phone_label("José ☎", "", "phone") == "José ☎ (phone)" && phone_label("", "sip:a@b", "phone") == "sip:a@b (phone)" && phone_label("\u{202e}", "", "phone") == "Phone (phone)"
     assert phone_label("Ana\u{202e}anA", "", "phone") == "AnaanA (phone)" && phone_label("é".repeat(200), "", "x") == "Phone (x)" && phone_label("a".repeat(200), "", "x").len() == 44
+}
+
+priv fn pg_press(mut p: PgPhone, id: u64, digits: str) needs { std.sys.Clock } { let _ = try p.phone.run(phone_now(), .Press { id, digits: digits.clone() }) }
+
+test "phone gate: keys are told once each with the seat, and act only when an operator allowed it for that caller" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { PhoneGate.Live(pg_launch(), "", [9u8; 32].to_vec()) } {
+        let grants = freemix.guest.lobby_admin_grants()
+        let lobby = freemix.guest.GuestLobby.open(grants)?
+        let invite = freemix.guest.GuestLobby.invite(grants, lobby, "Ana", .None, 60_000, false)?
+        let p = pg_phone(2)
+        pg_dial(mut p, invite.code)
+        pg_run(mut p, 60, 20)
+        let _ = pg_ok(.Answer { call: pg_list().calls[0].call, input: .None }, "ana")
+        pg_run(mut p, 120, 20)
+        let ana = pg_list().calls[0].clone()
+        assert ana.invited && !ana.keys
+        // The other telephones' own number of this call.
+        let theirs = p.phone.status(~0u64).calls.map { c => c.call.id }
+        pg_press(mut p, theirs[0], "12")
+        pg_run(mut p, 360, 20)
+        assert phone_pressed().is_empty() && pg_list().calls[0].digits == "12"
+        let told = pg_list().events.filter { e => e.event == "digit" }
+        assert told.len() == 2 && told[0].detail == "1" && told[1].detail == "2" && told.all({ e => e.guest == ana.guest && e.call == .Some(ana.call) })
+        // What was pressed before is not made up for.
+        assert pg_ok(.Keys { call: ana.call, on: true, anyone: false }, "k3").calls[0].keys
+        pg_run(mut p, 40, 20)
+        assert phone_pressed().is_empty()
+        pg_press(mut p, theirs[0], "3")
+        pg_run(mut p, 200, 20)
+        assert phone_pressed() == [PhoneKey { guest: pg_guest(ana), key: "3" }].to_vec() && phone_pressed().is_empty()
+    } } } }
+}
+
+test "phone gate: only a person may let the keys of a stranger act" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { PhoneGate.Live(pg_launch(), "", [9u8; 32].to_vec()) } {
+        let _ = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let p = pg_phone(2)
+        pg_dial(mut p, "200")
+        pg_run(mut p, 60, 20)
+        let eve = pg_list().calls[0].clone()
+        assert pg_no(.Keys { call: eve.call, on: true, anyone: false }, "k1") == "permission_denied" && !pg_list().calls[0].keys
+        let bold = freemix.protocol.PhoneRequest { request_id: "r", key: .Some("k2"), action: .Keys { call: eve.call, on: true, anyone: true }, agent: .Some(true) }
+        let .Some(.Err(why)) = phone_request(gs_server(), "3", bold) else { return assert false }
+        assert why.code == "permission_denied" && !pg_list().calls[0].keys
+    } } } }
+}
+
+test "phone gate: keys of a stranger act once a person allows it, and rest on hold" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { PhoneGate.Live(pg_launch(), "", [9u8; 32].to_vec()) } {
+        let _ = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let p = pg_phone(2)
+        pg_dial(mut p, "200")
+        pg_run(mut p, 60, 20)
+        let _ = pg_ok(.Answer { call: pg_list().calls[0].call, input: .None }, "eve")
+        pg_run(mut p, 120, 20)
+        let eve = pg_list().calls[0].clone()
+        let theirs = p.phone.status(~0u64).calls.map { c => c.call.id }
+        let _ = pg_ok(.Keys { call: eve.call, on: true, anyone: true }, "k4")
+        pg_press(mut p, theirs[0], "6")
+        pg_run(mut p, 260, 20)
+        assert phone_pressed() == [PhoneKey { guest: pg_guest(eve), key: "6" }].to_vec()
+        // A held caller is not in the show, so the keys rest too.
+        let _ = pg_ok(.Hold { call: eve.call, on: true }, "k6")
+        pg_run(mut p, 60, 20)
+        pg_press(mut p, theirs[0], "7")
+        pg_run(mut p, 260, 20)
+        assert phone_pressed().is_empty()
+        assert pg_no(.Keys { call: 99, on: true, anyone: false }, "k7") == "not_found"
+    } } } }
 }

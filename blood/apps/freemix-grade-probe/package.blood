@@ -4,7 +4,6 @@ Package {
     src: "."
     entry: "freemix_grade_probe.main"
     deps: [
-        Dep { name: "freemix.types" }
         Dep { name: "freemix.color" }
     ]
 }

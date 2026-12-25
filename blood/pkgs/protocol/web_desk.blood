@@ -9,7 +9,7 @@ namespace freemix.protocol
 
 /// List edits that name no file.
 priv fn web_page_list_edit(operation: ListEditOperation) -> bool {
-    operation is .Remove { .. } | .Reorder { .. } | .Trim { .. } | .Rename { .. } | .Options { .. } | .Select { .. }
+    operation is .Remove { .. } | .Reorder { .. } | .Trim { .. } | .Rename { .. } | .Options { .. } | .Transition { .. } | .Select { .. }
 }
 
 /// Not opening, closing, inviting or revoking, whatever the role: a browser

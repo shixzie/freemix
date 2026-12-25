@@ -39,7 +39,7 @@ test "keymap: vmix template: functions of a key run in order as the caller of th
         let .Some(.Rejected { id: bad, message, current_revision, .. }) = result_of(operator, 3)? else { assert false; return }
         let last = freemix.ingress.Authority.snapshot()?
         assert bad == "k2" && message.starts_with("PreviewInput: ") && current_revision == last.revision && last.desired_program != after.desired_program
-        for (text, code) in [("Nonsense", "invalid_argument"), ("Cut Value=%zz", "invalid_argument"), ("SetFader Value=3", "unsupported"), ("PreviewInput Input=%C3%B1%0A", "rejected")] {
+        for (text, code) in [("Nonsense", "invalid_argument"), ("Cut Value=%zz", "invalid_argument"), ("ReplaySetAudioSource Value=3", "unsupported"), ("PreviewInput Input=%C3%B1%0A", "rejected")] {
             send_text(operator, ask_functions("k3", [text.clone()].to_vec())?)?
             assert result_of(operator, 4)? is .Some(.Rejected { code: said, .. }) && said == code
         }

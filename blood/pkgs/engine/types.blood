@@ -17,7 +17,7 @@ pub const MIN_SEND_MILLIDB: i64 = -96_000
 pub const MAX_SEND_MILLIDB: i64 = 24_000
 pub const MAX_BALANCE_BP: i64 = 10_000
 pub const MAX_DELAY_SAMPLES: u32 = 48_000
-pub const MAX_VIDEO_DELAY_FRAMES: u32 = 600
+pub const MAX_VIDEO_DELAY_FRAMES: u32 = 3600
 pub const MAX_TRANSITION_FRAMES: u32 = 3_600
 pub const MAX_MEDIA_LIST_ITEMS: u64 = 256
 pub const MAX_TITLE_FIELDS_UPDATES: u64 = 128
@@ -171,6 +171,7 @@ pub struct EngineStrip {
     pub follow_video: bool = true
     pub master_send: bool = true
     pub aux_sends: Vec<EngineStripSend> = []
+    pub levels: freemix.model.MixerStripLevels = freemix.model.MixerStripLevels {}
     pub dsp: EngineStripDsp = EngineStripDsp {}
 }
 
@@ -202,7 +203,7 @@ pub fn EngineStrip.validate(strip: EngineStrip) -> bool {
     if strip.balance_bp < -MAX_BALANCE_BP || strip.balance_bp > MAX_BALANCE_BP { return false }
     if strip.pan_bp < -MAX_BALANCE_BP || strip.pan_bp > MAX_BALANCE_BP { return false }
     if strip.delay_samples > MAX_DELAY_SAMPLES { return false }
-    if strip.aux_sends.len() > MAX_AUX_SENDS { return false }
+    if strip.aux_sends.len() > MAX_AUX_SENDS || !strip.levels.in_range() { return false }
     for send in strip.aux_sends {
         if !send.validate() { return false }
     }
@@ -248,6 +249,7 @@ pub fn EngineStrip.validate_update(strip: EngineStrip) -> () fails { Reason } {
     if strip.delay_samples > MAX_DELAY_SAMPLES {
         fail Reason.Bounds { field: "strip.delay_samples" }
     }
+    if !strip.levels.in_range() { fail Reason.Bounds { field: "strip.levels" } }
     if strip.aux_sends.len() > MAX_AUX_SENDS {
         fail Reason.Bounds { field: "strip.sends" }
     }
@@ -682,6 +684,8 @@ pub enum EngineCommand {
     SetStripFollowVideo { input: freemix.types.InputId, follow_video: bool }
     SetStripDelay { input: freemix.types.InputId, delay_samples: u32 }
     SetStripMasterSend { input: freemix.types.InputId, enabled: bool }
+    /// The Master send's level and the gain before the processing.
+    SetStripLevels { input: freemix.types.InputId, levels: freemix.model.MixerStripLevels }
     SetStripSend { input: freemix.types.InputId, aux: u8, send: EngineStripSend }
     ConfigureStripDsp { input: freemix.types.InputId, dsp: EngineStripDsp }
     /// The saved rack: a padlocked, undoable project edit.
@@ -699,6 +703,8 @@ pub enum EngineCommand {
     Monitor { edit: MonitorEdit }
     /// What the multichannel playback device carries.
     SetAudioPatch { patch: Option<freemix.model.AudioPatch> }
+    /// Every true-peak ceiling of streams, recordings and clips.
+    SetOutputCeilings { rows: Vec<freemix.model.OutputCeiling> }
     /// All microphone groups; `None` clears them. A padlocked, undoable
     /// project edit, though an audio operator's.
     SetMicAutomix { config: Option<freemix.model.MicAutomix> }
@@ -757,6 +763,8 @@ pub enum EngineCommand {
     SetTitleAnimation { input: freemix.types.InputId, animation: Option<freemix.titles.TitleAnimation> }
     TitleTake { input: freemix.types.InputId, channel: u8 }
     TitleOffAir { input: freemix.types.InputId }
+    /// Out ends the title on its overlay once the animation is over.
+    TitleAnimate { input: freemix.types.InputId, out: bool }
     TitlePlay { input: freemix.types.InputId }
     TitlePause { input: freemix.types.InputId }
     TitleSeek { input: freemix.types.InputId, time_ms: u64 }
@@ -840,6 +848,7 @@ pub enum EngineEvent {
     MasterChanged
     /// Also when an input leaves its group because it was removed.
     MicAutomixChanged
+    OutputCeilingsChanged
     /// A channel or a key of it, by number.
     IntercomChanged { channel: u8 }
     AudioPatchChanged
@@ -971,6 +980,8 @@ pub struct ShowState {
     pub bus_dsp: Vec<freemix.model.StripDsp> = default_bus_dsp()
     /// Never an empty record. Every member is an input of the show.
     pub mic_automix: Option<freemix.model.MicAutomix> = .None
+    /// As in the project: an output without a row has no ceiling.
+    pub output_ceilings: Vec<freemix.model.OutputCeiling> = []
     /// By number. See `intercom.blood`.
     pub intercom: Vec<freemix.model.IntercomChannel> = []
     /// Strips that talk now. Never saved: after a restart every key is up.

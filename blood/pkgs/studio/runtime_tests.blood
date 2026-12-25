@@ -36,17 +36,6 @@ priv fn t_wa_connect_url(actions: Vec<StudioWorkerAction>) -> Option<str> {
     Option.None
 }
 
-priv fn t_wa_connect_urls(actions: Vec<StudioWorkerAction>) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
-    for action in actions {
-        match action {
-            .Connect { url } => out.push(url.clone()),
-            _ => (),
-        }
-    }
-    out
-}
-
 priv fn t_wa_stop_forces(actions: Vec<StudioWorkerAction>) -> Vec<bool> {
     let out: Vec<bool> = Vec.new()
     for action in actions {

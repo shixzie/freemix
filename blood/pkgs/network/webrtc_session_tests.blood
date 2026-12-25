@@ -69,9 +69,10 @@ test "dtls: a session answers a browser-shaped offer as the passive, lite side" 
     assert text.contains("a=ice-lite\r\n") && text.contains("a=setup:passive\r\n") && !text.contains("a=setup:act")
     assert text.contains("a=fingerprint:${dtls_t_identity(7).fingerprint()?.format()}\r\n")
     assert text.contains("a=candidate:1 1 udp 2130706431 192.0.2.1 40000 typ host\r\na=candidate:2 1 udp 2130706175 2001:db8::1 40000 typ host\r\na=end-of-candidates\r\n")
-    assert text.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n") && text.contains("m=video 9 UDP/TLS/RTP/SAVPF 96\r\n")
+    assert text.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n") && text.contains("m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n") && text.contains("a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n")
+    assert text.contains("a=ssrc-group:FID 1001 1257\r\n") && !text.contains("transport-cc")
     // Each of our sources is named, and none where we only receive.
-    assert text.split("a=ssrc:").len() == 3 && !ws_session(ws_offer(dtls_t_identity(9).fingerprint()?.format(), "actpass", "").replace("a=sendrecv", "a=sendonly"))?.answer().contains("a=ssrc:")
+    assert text.split("a=ssrc:").len() == 4 && !ws_session(ws_offer(dtls_t_identity(9).fingerprint()?.format(), "actpass", "").replace("a=sendrecv", "a=sendonly"))?.answer().contains("a=ssrc:")
     // Without the lite line it is a description this package reads back.
     assert WebrtcSdp.parse(text.replace("a=ice-lite\r\n", ""))?.media.len() == 2
 
@@ -130,7 +131,9 @@ test "srtp: a session carries media, reports, resends and keyframe requests both
     // The guest lost one and asks for a keyframe.
     let ask = rtcp_build([.ReceiverReport { ssrc: 88, reports: [] }, .Nack { sender: 88, media: 1001, lost: [65_535] }, .PictureLoss { sender: 88, media: 1001 }])?
     let answered = s.receive(30, from, keys[0].protect_rtcp(ask.view_of())?.view_of())
-    assert ws_datagrams(answered) == [sent[1].clone()]
+    assert answered.sends.len() == 1
+    let again = RtpPacket.parse(keys[1].unprotect(answered.sends[0].bytes.view_of())?.view_of())?
+    assert again.payload_type == 97 && again.ssrc == 1257 && again.sequence == 0 && again.timestamp == 3000 && again.payload == [255, 255, 9, 1]
     assert answered.events == [WebrtcSessionEvent.KeyframeWanted { mid: "1" }]
 
     // Our report names what arrived and what was sent.
@@ -234,7 +237,7 @@ test "guest screen: camera and screen share a payload type, and each packet's MI
     let cut = two.split("m=video")
     let offer = "${cut[0].replace("BUNDLE 0 1", "BUNDLE 0 1 2")}m=video${cut[1]}m=video${cut[1].replace("a=mid:1", "a=mid:2").replace("a=sendrecv", "a=sendonly")}"
     let s = ws_session(offer)?
-    assert s.answer().split("a=extmap:4 ").len() == 4 && s.answer().split("a=ssrc:").len() == 3
+    assert s.answer().split("a=extmap:4 ").len() == 4 && s.answer().split("a=ssrc:").len() == 4
     let g = dtls_t_guest(DtlsAsk {})
     let ours = ws_connect(mut s, mut g)?
     let seen: Vec<str> = []
@@ -254,4 +257,122 @@ test "turn: candidates this side cannot use are left out, and the others say whe
     let s = ws_session(ws_offer(dtls_t_identity(9).fingerprint()?.format(), "actpass", more))?
     let at = s.offered_at()
     assert at.len() >= 2 && (at.any { a => a.address == "198.51.100.4" && a.port == 50_001 }) && (at.any { a => a.address == "203.0.113.9" }) && !(at.any { a => a.port == 9 })
+}
+
+/// The offer with the transport-wide header extension under number 3 in both sections.
+priv fn ws_wide_offer() -> str fails { WebrtcSdpError } {
+    let line = "a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n"
+    ws_offer(dtls_t_identity(9).fingerprint()?.format(), "actpass", "").replace("a=mid:0\r\n", "a=mid:0\r\n${line}").replace("a=mid:1\r\n", "a=mid:1\r\n${line}")
+}
+
+test "twcc: a session numbers what it sends, follows the answer, and reports what it got" {
+    let s = ws_session(ws_wide_offer()?)?
+    let text = s.answer()
+    assert text.split("a=extmap:3 ").len() == 3 && text.contains("a=rtcp-fb:96 transport-cc\r\n") && text.contains("a=rtcp-rsize\r\n")
+    let g = dtls_t_guest(DtlsAsk {})
+    let from = dtls_t_peer()
+    let keys = ws_connect(mut s, mut g)?
+
+    // Sound and pictures share one row of numbers.
+    let numbers: Vec<u16> = []
+    for i in 0..30 {
+        let (mid, kind) = if i % 3 == 0 { ("0", 111u8) } else { ("1", 96u8) }
+        let .Some(x) = s.send(20 + i * 10, mid, kind, 0, false, Vec.filled<u8>(100, 7)) else { assert false; return }
+        numbers.push(webrtc_wide_number(RtpPacket.parse(keys[1].unprotect(x.bytes.view_of())?.view_of())?, 3) ?? 9999)
+    }
+    for i in 1..30 { assert numbers[i] == numbers[0] + i.to_u16() }
+    assert s.stats().bandwidth_bps is .None
+    // Every third one was lost.
+    let deltas: Vec<Option<i64>> = []
+    for i in 0..30 { deltas.push(if i % 3 == 2 { .None } else { .Some(40) }) }
+    let told = rtcp_build([.Arrivals { sender: 88, media: 1001, base: numbers[0], reference: 5, number: 0, deltas }])?
+    let _ = s.receive(400, from, keys[0].protect_rtcp(told.view_of())?.view_of())
+    assert s.stats().sent_loss_permille == 333 && (s.stats().bandwidth_bps ?? 0) < WEBRTC_START_BPS
+
+    // The other way: a picture, its repeat of a lost one, and padding that only measures the line.
+    for (kind, ssrc, sequence, wide, payload) in [(96u8, 88u32, 50u16, 7u8, [1u8, 2, 3]), (97, 89, 1, 9, [0u8, 49, 5]), (97, 89, 2, 10, [0u8, 49, 5])] {
+        let p = ws_packet(kind, ssrc, sequence)
+        p.payload = if wide == 10 { [] } else { payload[0..3].to_vec() }
+        p.extension = .Some(RtpExtension { profile: 0xbede, data: [0x31, 0, wide, 0] })
+        let events = s.receive(500 + wide.to_u64(), from, keys[0].protect(p.build()?.view_of())?.view_of()).events
+        if wide == 10 { assert events.is_empty() }
+        else {
+            assert events.len() == 1 && events[0] is .Media { mid, packet } && mid == "1" && packet.ssrc == 88 && packet.payload_type == 96
+                && packet.sequence == (if wide == 7 { 50u16 } else { 49 }) && packet.payload == (if wide == 7 { [1u8, 2, 3].to_vec() } else { [5u8].to_vec() })
+        }
+    }
+    assert s.stats().repaired == 1
+    let due = s.tick(520)
+    let back = rtcp_parse(keys[1].unprotect_rtcp(due.sends[0].bytes.view_of())?.view_of(), true)?
+    assert back.len() == 1 && back[0] is .Arrivals { base, deltas: seen, media, .. } && base == 7 && media == 88 && seen.len() == 4 && seen[1] is .None && seen[3] is .Some(_)
+}
+
+test "twcc: a session that wants more than it knows to fit repeats old packets, at a set speed" {
+    let s = ws_session(ws_wide_offer()?)?
+    let g = dtls_t_guest(DtlsAsk {})
+    let from = dtls_t_peer()
+    let keys = ws_connect(mut s, mut g)?
+    s.aim(4_000_000)
+    let first: u16 = 0
+    for i in 0..10 {
+        let .Some(x) = s.send(200 + i * 5, "1", 96, 0, false, Vec.filled<u8>(1000, 7)) else { assert false; return }
+        if i == 0 { first = webrtc_wide_number(RtpPacket.parse(keys[1].unprotect(x.bytes.view_of())?.view_of())?, 3) ?? 0 }
+    }
+    // Nobody answers yet, so nothing is tried.
+    assert s.tick(260).sends.is_empty()
+    let told = rtcp_build([.Arrivals { sender: 88, media: 1001, base: first, reference: 5, number: 0, deltas: Vec.filled<Option<i64>>(10, .Some(20)) }])?
+    let _ = s.receive(270, from, keys[0].protect_rtcp(told.view_of())?.view_of())
+    let sizes: Vec<u64> = []
+    for i in 0..30 {
+        let n: u64 = 0
+        for x in s.tick(300 + i * 2).sends {
+            let p = RtpPacket.parse(keys[1].unprotect(x.bytes.view_of())?.view_of())?
+            assert p.payload_type == 97 && p.ssrc == 1257
+            n += x.bytes.len()
+        }
+        sizes.push(n)
+    }
+    let sum: u64 = 0
+    for n in sizes { sum += n; assert n <= 2_500 }
+    assert sum >= 7_200 && sum < 12_000 && s.stats().probed == sum && sizes[29] == 0
+}
+
+/// What the page hears through DTLS.
+priv fn ws_told(g: DtlsGuest, datagrams: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for d in datagrams {
+        if d[0] != DTLS_APPLICATION { continue }
+        for r in dtls_records(d.view_of()) { if g.read is .Some(c) && c.open(r, d.view_of()) is .Some(p) { out.push(p) } }
+    }
+    out
+}
+
+test "data channel: the offer's last section is answered in the bundle, and messages go through DTLS" {
+    let offer = ws_offer(dtls_t_identity(9).fingerprint()?.format(), "actpass", "")
+    assert webrtc_without_channel(offer).1 is .None
+    let more = offer.replace("BUNDLE 0 1", "BUNDLE 0 1 2")
+    more.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:2\r\na=sctp-port:5000\r\n")
+    let other = more.clone()
+    other.push("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n")
+    // Not the last section, or another port: not taken out.
+    assert webrtc_without_channel(other).1 is .None && webrtc_without_channel(more.replace("port:5000", "port:5001")).1 is .None
+    let s = ws_session(more)?
+    let answer = s.answer()
+    assert answer.contains("a=group:BUNDLE 0 1 2\r\n") && answer.contains("a=mid:2\r\na=sctp-port:5000\r\n") && answer.split("a=ice-ufrag:FMix").len() == 4
+    assert s.sections().len() == 2
+    let g = dtls_t_guest(DtlsAsk {})
+    let from = dtls_t_peer()
+    assert s.tell(0, "cut 5").is_empty()
+    let _ = ws_connect(mut s, mut g)?
+    let up = ws_told(g, ws_datagrams(s.receive(20, from, dtls_t_sealed(mut g, DTLS_APPLICATION, tl_init(9, 500).view_of()).view_of())))
+    assert up.len() == 1 && up[0][12] == 2
+    let tag = std.bytes.load_u32_be(up[0].view_of(), 16)
+    let _ = s.receive(21, from, dtls_t_sealed(mut g, DTLS_APPLICATION, tl_from(tag, [tell_chunk(10, 0, TELL_COOKIE)]).view_of()).view_of())
+    let sent = s.tell(22, "cut 5")
+    assert sent.len() == 1
+    let told = ws_told(g, [sent[0].bytes.clone()])
+    assert told.len() == 1 && std.bytes.eq(told[0].view_of()[28..33], b"cut 5") && s.sent_until("0") is .None
+    // Without the section nothing is sent.
+    let plain = ws_good()?
+    assert !plain.answer().contains("application")
 }

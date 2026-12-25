@@ -1,0 +1,191 @@
+namespace freemix.confine
+
+// System calls by number: x86-64 first, AArch64 second, -1 where that processor has none.
+
+priv const CALL_KILL: u32 = 0x8000_0000
+priv const CALL_ALLOW: u32 = 0x7fff_0000
+priv const CALL_ERRNO: u32 = 0x0005_0000
+priv const NOT_PERMITTED: u32 = 0x0005_0001
+priv const NO_ACCESS: u32 = 0x0005_000d
+priv const NO_SUCH_CALL: u32 = 0x0005_0026
+
+/// All that a program without files needs, beside the calls that are judged by their arguments.
+priv const PROGRAM_CALLS: [(i32, i32); 53] = [
+    // read, write, readv, writev, close, fstat, lseek, fcntl, dup
+    (0, 63), (1, 64), (19, 65), (20, 66), (3, 57), (5, 80), (8, 62), (72, 25), (32, 23),
+    // poll, ppoll, epoll_create, epoll_create1, epoll_ctl, epoll_wait, epoll_pwait, eventfd2
+    (7, -1), (271, 73), (213, -1), (291, 20), (233, 21), (232, -1), (281, 22), (290, 19),
+    // munmap, brk, mremap, madvise, membarrier
+    (11, 215), (12, 214), (25, 216), (28, 233), (324, 283),
+    // rt_sigaction, rt_sigprocmask, rt_sigreturn, sigaltstack, restart_syscall
+    (13, 134), (14, 135), (15, 139), (131, 132), (219, 128),
+    // futex, futex_waitv, set_robust_list, rseq, set_tid_address, sched_yield, sched_getaffinity
+    (202, 98), (449, 449), (273, 99), (334, 293), (218, 96), (24, 124), (204, 123),
+    // nanosleep, clock_gettime, clock_getres, clock_nanosleep, gettimeofday, time
+    (35, 101), (228, 113), (229, 114), (230, 115), (96, 169), (201, -1),
+    // getpid, gettid, getppid, getuid, geteuid, getgid, getegid, getrusage, sysinfo, uname, getrandom
+    (39, 172), (186, 178), (110, 173), (102, 174), (107, 175), (104, 176), (108, 177), (98, 165), (99, 179), (63, 160), (318, 278),
+    // exit, exit_group
+    (60, 93), (231, 94),
+]
+
+/// No helper has an honest use for these. They end it at once.
+priv const HOSTILE_CALLS: [(i32, i32); 27] = [
+    // ptrace, process_vm_readv, process_vm_writev, pidfd_getfd, kcmp, bpf, perf_event_open, userfaultfd
+    (101, 117), (310, 270), (311, 271), (438, 438), (312, 272), (321, 280), (298, 241), (323, 282),
+    // add_key, request_key, keyctl, setns, pivot_root, chroot, mount, umount2, open_by_handle_at
+    (248, 217), (249, 218), (250, 219), (308, 268), (155, 41), (161, 51), (165, 40), (166, 39), (304, 265),
+    // init_module, finit_module, delete_module, kexec_load, kexec_file_load, reboot
+    (175, 105), (313, 273), (176, 106), (246, 104), (320, 294), (169, 142),
+    // swapon, swapoff, settimeofday, clock_settime
+    (167, 224), (168, 225), (164, 170), (227, 112),
+]
+
+/// Refused with EPERM to a helper that runs the libraries of others: some ask and go on without.
+priv const REFUSED_CALLS: [(i32, i32); 53] = [
+    // execveat, fork, vfork, unshare, personality, pidfd_open, pidfd_send_signal, acct, quotactl
+    (322, 281), (57, -1), (58, -1), (272, 97), (135, 92), (434, 434), (424, 424), (163, 89), (179, 60),
+    // chmod, fchmod, fchmodat, fchmodat2, chown, fchown, lchown, fchownat: Landlock does not judge these
+    (90, -1), (91, 52), (268, 53), (452, 452), (92, -1), (93, 55), (94, -1), (260, 54),
+    // utime, utimes, futimesat, utimensat, setxattr, lsetxattr, fsetxattr, removexattr, lremovexattr, fremovexattr
+    (132, -1), (235, -1), (261, -1), (280, 88), (188, 5), (189, 6), (190, 7), (197, 14), (198, 15), (199, 16),
+    // inotify_init, inotify_init1, inotify_add_watch, fanotify_init, fanotify_mark
+    (253, -1), (294, 26), (254, 27), (300, 262), (301, 263),
+    // shmget, shmat, shmctl, msgget, msgsnd, msgrcv, semget, semop: shared with every program of the user
+    (29, 194), (30, 196), (31, 195), (68, 186), (69, 189), (70, 188), (64, 190), (65, 193),
+    // mq_open, setpriority, sched_setscheduler, sched_setparam, sched_setattr, ioprio_set, migrate_pages, move_pages
+    (240, 180), (141, 140), (144, 119), (142, 118), (314, 274), (251, 30), (256, 238), (279, 239),
+    // tkill, setpgid, setsid, msgctl, process_madvise
+    (200, 130), (109, 154), (112, 157), (71, 187), (440, 440),
+]
+
+/// bind, connect, listen, accept, accept4, sendto, sendmmsg: for sockets that came from elsewhere.
+priv const NETWORK_CALLS: [(i32, i32); 7] = [(49, 200), (42, 203), (50, 201), (43, 202), (288, 242), (44, 206), (307, 269)]
+
+/// EPERM for whatever tries to open a file by name in a helper that has none: open, openat, openat2, creat, stat, lstat,
+/// newfstatat, statx, access, faccessat, faccessat2, readlink, readlinkat, socket, socketpair.
+priv const FILE_CALLS: [(i32, i32); 15] = [
+    (2, -1), (257, 56), (437, 437), (85, -1), (4, -1), (6, -1), (262, 79), (332, 291), (21, -1), (269, 48), (439, 439), (89, -1), (267, 78), (41, 198), (53, 199),
+]
+
+/// clone3, io_uring_setup, io_uring_enter, io_uring_register.
+priv const HIDDEN_CALLS: [(i32, i32); 4] = [(435, 435), (425, 425), (426, 426), (427, 427)]
+/// execve, execveat, fork, vfork.
+priv const STARTING_CALLS: [(i32, i32); 4] = [(59, 221), (322, 281), (57, -1), (58, -1)]
+
+/// The last call that was looked at. Later kernels have more, and what they do is unknown here.
+priv const LAST_CALL: u32 = 462
+
+priv struct CallFilter { arm: bool, out: std.bytes.Bytes }
+
+/// One instruction of the kernel's packet filter language.
+priv fn CallFilter.put(mut f: CallFilter, code: u32, yes: u32, no: u32, value: u32) {
+    // struct sock_filter: 16 bits of code, 8 and 8 bits of jumps, 32 bits of value.
+    f.out.push_u32_le(code | yes << 16 | no << 24)
+    f.out.push_u32_le(value)
+}
+
+priv const BPF_LOAD: u32 = 0x20
+priv const BPF_EQUAL: u32 = 0x15
+priv const BPF_AT_LEAST: u32 = 0x35
+priv const BPF_ANY_BIT: u32 = 0x45
+priv const BPF_RETURN: u32 = 0x06
+
+priv fn CallFilter.number(f: CallFilter, call: (i32, i32)) -> Option<u32> {
+    let n = if f.arm { call.1 } else { call.0 }
+    if n < 0 { .None } else { .Some(n.to_u32()) }
+}
+
+priv fn CallFilter.answer(mut f: CallFilter, call: (i32, i32), action: u32) {
+    let .Some(n) = f.number(call) else { return }
+    f.put(BPF_EQUAL, 0, 1, n)
+    f.put(BPF_RETURN, 0, 0, action)
+}
+
+/// Allows a call when the low half of argument `at` is `value`.
+priv fn CallFilter.only(mut f: CallFilter, call: (i32, i32), at: u32, value: u32, otherwise: u32) {
+    let .Some(n) = f.number(call) else { return }
+    f.put(BPF_EQUAL, 0, 4, n)
+    f.put(BPF_LOAD, 0, 0, 16 + 8 * at)
+    f.put(BPF_EQUAL, 0, 1, value)
+    f.put(BPF_RETURN, 0, 0, CALL_ALLOW)
+    f.put(BPF_RETURN, 0, 0, otherwise)
+}
+
+/// `set` when argument `at` has one of the bits in `mask`, `clear` when it has none.
+priv fn CallFilter.bits(mut f: CallFilter, call: (i32, i32), at: u32, mask: u32, set: u32, clear: u32) {
+    let .Some(n) = f.number(call) else { return }
+    f.put(BPF_EQUAL, 0, 4, n)
+    f.put(BPF_LOAD, 0, 0, 16 + 8 * at)
+    f.put(BPF_ANY_BIT, 0, 1, mask)
+    f.put(BPF_RETURN, 0, 0, set)
+    f.put(BPF_RETURN, 0, 0, clear)
+}
+
+/// socket: IPv4, IPv6, and netlink, which looking up a name needs. Not the sockets of other programs here.
+priv fn CallFilter.internet(mut f: CallFilter) {
+    let .Some(n) = f.number((41, 198)) else { return }
+    f.put(BPF_EQUAL, 0, 6, n)
+    f.put(BPF_LOAD, 0, 0, 16)
+    f.put(BPF_EQUAL, 3, 0, 2)
+    f.put(BPF_EQUAL, 2, 0, 10)
+    f.put(BPF_EQUAL, 1, 0, 16)
+    f.put(BPF_RETURN, 0, 0, NO_ACCESS)
+    f.put(BPF_RETURN, 0, 0, CALL_ALLOW)
+}
+
+/// The filter of a profile for the process `pid`, as the kernel takes it.
+fn confine_filter(want: Confinement, arm: bool, pid: u32) -> std.bytes.Bytes {
+    let f = CallFilter { arm, out: std.bytes.Bytes.with_capacity(2_048) }
+    // A process can call by the numbers of another processor type.
+    f.put(BPF_LOAD, 0, 0, 4)
+    f.put(BPF_EQUAL, 1, 0, if arm { 0xC000_00B7 } else { 0xC000_003E })
+    f.put(BPF_RETURN, 0, 0, CALL_KILL)
+    f.put(BPF_LOAD, 0, 0, 0)
+    if !arm {
+        // The x32 numbers.
+        f.put(BPF_AT_LEAST, 0, 1, 0x4000_0000)
+        f.put(BPF_RETURN, 0, 0, CALL_KILL)
+    }
+    for call in HOSTILE_CALLS { f.answer(call, CALL_KILL) }
+    // clone3 hides its flags behind a pointer, and io_uring makes calls that no filter sees. Libraries do without both.
+    for call in HIDDEN_CALLS { f.answer(call, NO_SUCH_CALL) }
+    let profile = want.profile
+    let refused = if profile is .Program { CALL_KILL } else { NOT_PERMITTED }
+    // kill and tgkill reach the process itself, for abort().
+    f.only((62, 129), 0, pid, NOT_PERMITTED)
+    f.only((234, 131), 0, pid, NOT_PERMITTED)
+    // clone: threads, and no processes.
+    if !(profile is .Program) || want.threads { f.bits((56, 220), 0, 0x0001_0000, CALL_ALLOW, refused) } else { f.answer((56, 220), refused) }
+    // prlimit64 and sched_setaffinity, which reach other processes too, for this one.
+    f.only((302, 261), 0, 0, NOT_PERMITTED)
+    f.only((203, 122), 0, 0, NOT_PERMITTED)
+    match profile {
+        .Program => {
+            for call in PROGRAM_CALLS { f.answer(call, CALL_ALLOW) }
+            // mmap and mprotect, without memory that can be run.
+            f.bits((9, 222), 2, 4, NOT_PERMITTED, CALL_ALLOW)
+            f.bits((10, 226), 2, 4, NOT_PERMITTED, CALL_ALLOW)
+            // ioctl: "not a terminal".
+            f.answer((16, 29), CALL_ERRNO | 25)
+            for call in FILE_CALLS { f.answer(call, NO_ACCESS) }
+            for call in STARTING_CALLS { f.answer(call, CALL_KILL) }
+            f.put(BPF_RETURN, 0, 0, NOT_PERMITTED)
+        }
+        .Effects | .Tool => {
+            if profile is .Tool && want.network { f.internet() } else {
+                f.answer((41, 198), NO_ACCESS)
+                for call in NETWORK_CALLS { f.answer(call, NOT_PERMITTED) }
+            }
+            // A tool is started by execve after this. Which program that can be is for Landlock to say.
+            if profile is .Effects { f.answer((59, 221), NOT_PERMITTED) }
+            for call in REFUSED_CALLS { f.answer(call, NOT_PERMITTED) }
+            // prctl: names of threads only. PR_SET_NAME is 15.
+            f.only((157, 167), 0, 15, NOT_PERMITTED)
+            f.put(BPF_AT_LEAST, 0, 1, LAST_CALL + 1)
+            f.put(BPF_RETURN, 0, 0, NO_SUCH_CALL)
+            f.put(BPF_RETURN, 0, 0, CALL_ALLOW)
+        }
+    }
+    move f.out
+}

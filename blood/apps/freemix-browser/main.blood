@@ -7,10 +7,10 @@ pub const HELP: str = "freemix-browser shows one web page of a FreeMix show with
 
 pub fn helper_asked(args: Vec<str>) -> bool { args.len() == 1 && args[0] == freemix.browser.BROWSER_WIRE_ARGUMENT }
 
-priv fn serve(sandbox: bool) -> u8
+priv fn serve(sandbox: bool, sound: bool) -> u8
     needs { freemix.browser.WebkitEngine, freemix.browser.ChromiumState, freemix.browser.WebkitNet, freemix.browser.WebkitHost,
         std.sys.Random, std.sys.Stdio } {
-    let reason = freemix.browser.run_webkit_helper(freemix.browser.WebkitWays { holds: true, sandbox })
+    let reason = freemix.browser.run_webkit_helper(freemix.browser.WebkitWays { holds: true, sandbox, sound })
     let ended = freemix.browser.ChromiumState.ended()
     freemix.browser.ChromiumState.finish()
     if reason == .Done { return 0 }
@@ -45,9 +45,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let sandbox = ready.sandbox
     provide { std.os.Libc, std.sys.ProcSys } {
         provide { freemix.process.Processes.Posix } {
-            provide { ChromiumRig(ready, engine), HostPipes, PngPixels } {
-                provide { freemix.browser.ChromiumEngineLayer } { serve(sandbox) }
+            let output = open_output(ready)
+            let sound = output.is_some()
+            let code = provide { ChromiumRig(ready, engine, output), HostPipes, PngPixels } {
+                provide { freemix.browser.ChromiumEngineLayer } { serve(sandbox, sound) }
             }
+            // Only now has Chromium stopped playing into it.
+            if output is .Some(o) { close_output(o) }
+            code
         }
     }
 }

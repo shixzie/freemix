@@ -1,0 +1,49 @@
+namespace freemix.control
+
+priv fn dlr_cmd(tag: str, input: u64, frames: u32) -> freemix.protocol.CommandMessage {
+    pc_cmd(tag, tag, .Inputs { operation: .Delay { input: pc_id(input), frames } })
+}
+
+test "input delay: an editor sets it, replicas follow, and undo takes it back" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo().with_server(pc_server()), pc_new_project()?)?
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(core.snapshot())
+        assert refusal_of(control_submit_at(mut core, pc_caller(.Operator), dlr_cmd("o", 3, 5), 1)?) == "forbidden"
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Graphics), dlr_cmd("a", 3, 900), 2)?) == 1
+        let batch = core.events_page(0, 1).batches[0].clone()
+        assert batch.events[0].event_type == "input_lifecycle_changed"
+        replica.apply_durable_batch(batch)?
+        let .Some(view) = replica.snapshot else { assert false; return }
+        assert view.input_video_delays == core.snapshot().input_video_delays
+        assert view.input_video_delays.any { d => d.input == pc_id(3) && d.frames == 900 }
+        let .Some(edit) = core.snapshot().edit_history.next_undo else { assert false; return }
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Graphics), pc_cmd("u", "u", .Undo { expected_edit: edit }), 3)?) == 2
+        assert !(core.snapshot().input_video_delays.any { d => d.frames > 0 })
+    }
+}
+
+test "input delay: a playing daemon refuses what it keeps no history for, also by redo" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+        let admin = pc_caller(.Admin)
+        // Saved before, by a daemon that kept more.
+        assert pc_accepted_revision(control_submit_at(mut core, admin, dlr_cmd("old", 1, 700), 1)?) == 1
+        let show = freemix.engine.authority_show(core.engine)
+        let .Some(i) = show.input_index(freemix.types.InputId { value: 3 }) else { assert false; return }
+        assert core.bind_delay_rooms([DelayRoom { input: show.inputs[i].id, generation: show.inputs[i].generation, window: 151 }])
+        assert !core.bind_delay_rooms([])
+        assert pc_accepted_revision(control_submit_at(mut core, admin, dlr_cmd("a", 3, 150), 2)?) == 2
+        for (input, frames, words) in [(3u64, 151u32, "at most 150 frames"), (2, 17, "at most 16 frames"), (1, 701, "--live-delay 1=FRAMES")] {
+            let answer = control_submit_at(mut core, admin, dlr_cmd("x${input}", input, frames), 3)?
+            assert answer is .Rejected { message, .. } && message.contains(words)
+        }
+        assert core.revision() == 2
+        // A picture alone may wait for as long as the reader's queue lasts.
+        assert pc_accepted_revision(control_submit_at(mut core, admin, dlr_cmd("q", 2, 16), 3)?) == 3
+        // Shorter is always possible, and what was refused left nothing behind.
+        assert pc_accepted_revision(control_submit_at(mut core, admin, dlr_cmd("s", 1, 0), 4)?) == 4
+        let .Some(edit) = core.snapshot().edit_history.next_undo else { assert false; return }
+        assert refusal_of(control_submit_at(mut core, admin, pc_cmd("u", "u", .Undo { expected_edit: edit }), 5)?) == "unavailable"
+    }
+}

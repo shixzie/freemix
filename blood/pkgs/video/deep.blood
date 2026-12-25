@@ -26,6 +26,8 @@ pub struct DeepSignal {
     /// R'G'B' and not Y'CbCr.
     pub rgb: bool
     pub color: freemix.types.ColorMetadata
+    /// The pictures come as this and not as four samples of 16 bits a pixel. See `deep_tight`.
+    pub tight: Option<freemix.types.PixelFormat> = .None
 }
 
 /// Bits of one component and whether it is RGB, from FFmpeg's name of a pixel
@@ -88,7 +90,27 @@ pub fn DeepSignal.of(tags: DeepTags) -> Option<DeepSignal> {
     .Some(DeepSignal { bits, rgb, color: freemix.types.ColorMetadata { primaries, transfer, matrix, range } })
 }
 
-pub fn DeepSignal.pixel(s: DeepSignal) -> freemix.types.PixelFormat { if s.rgb { .Rgba64 } else { .Ayuv64 } }
+pub fn DeepSignal.pixel(s: DeepSignal) -> freemix.types.PixelFormat { s.tight ?? (if s.rgb { freemix.types.PixelFormat.Rgba64 } else { .Ayuv64 }) }
+
+/// Bytes of one picture as it is handed over.
+pub fn DeepSignal.bytes(s: DeepSignal, width: u64, height: u64) -> u64 {
+    match s.tight {
+        .Some(.P010) => width * height * 2 + (width + 1) / 2 * ((height + 1) / 2) * 4
+        .Some(.P210) => width * height * 2 + (width + 1) / 2 * height * 4
+        _ => width * height * 8
+    }
+}
+
+/// The format that holds all a stream of this FFmpeg pixel format has, in less
+/// than 4:4:4 with alpha. None for alpha, for 4:4:4, for RGB and for more than 10 bits.
+pub fn deep_tight(name: str) -> Option<freemix.types.PixelFormat> {
+    let base = if name.ends_with("le") || name.ends_with("be") { name[..name.len() - 2] } else { name }
+    match base {
+        "yuv420p10" | "p010" => .Some(.P010)
+        "yuv422p10" | "p210" | "nv20" | "y210" => .Some(.P210)
+        _ => .None
+    }
+}
 
 /// Full-range Y'CbCr of fewer than 16 bits ends at `(2^bits - 1) << (16 - bits)`
 /// after FFmpeg's shift, not at 65535. This makes white and the ends of chroma
@@ -120,9 +142,9 @@ pub fn deep_video(
     move data: Vec<u8>, dims: freemix.types.VideoDimensions, rate: freemix.types.FrameRate, signal: DeepSignal,
     pts_ns: i64, duration_ns: u64, samples_wide: bool = false,
 ) -> freemix.types.RawVideo fails { VideoError } {
-    let expected = dims.pixels() * 8
+    let expected = signal.bytes(dims.width, dims.height)
     if data.len() != expected { fail VideoError.BufferLengthMismatch { expected, actual: data.len() } }
-    if !samples_wide && !signal.rgb && signal.color.range == .Full { widen_full_range(mut data, signal.bits) }
+    if signal.tight.is_none() && !samples_wide && !signal.rgb && signal.color.range == .Full { widen_full_range(mut data, signal.bits) }
     freemix.types.RawVideo {
         data: move data
         format: freemix.types.VideoFormat { dims, rate, pixel: signal.pixel(), scan: .Progressive, color: signal.color }

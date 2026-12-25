@@ -50,8 +50,8 @@ pub fn srt_live_loopback(ip: std.sys.IpAddr) -> bool {
 /// multicast and scoped addresses are refused.
 pub fn SrtLiveRoute.parse(text: str) -> SrtLiveRoute fails { SrtLiveError } {
     let at = std.text.find(text, ":") ?? 0
-    let .Some(mode) = SrtModeToken.from_str(text[0..at].clone()) else { fail SrtLiveError.Route }
-    let address = std.sys.SocketAddr.parse(text[at + 1..]) catch { _ => fail SrtLiveError.Route }
+    let .Some(mode) = SrtModeToken.from_str(freemix.types.text_between(text, 0, at)) else { fail SrtLiveError.Route }
+    let address = std.sys.SocketAddr.parse(freemix.types.text_from(text, at + 1)) catch { _ => fail SrtLiveError.Route }
     if address.port() == 0 || address.scope_id() != 0 || !srt_live_machine(address.ip()) { fail SrtLiveError.Route }
     SrtLiveRoute { mode, address }
 }

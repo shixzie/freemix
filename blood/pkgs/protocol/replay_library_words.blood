@@ -24,13 +24,18 @@ priv fn word_id(words: Vec<str>, at: u64) -> u32 {
     if n > std.u32.MAX.to_u64() { 0 } else { n.to_u32() }
 }
 
+/// Not valid unless both are numbers.
+priv fn word_frames(words: Vec<str>) -> ReplayFrames {
+    ReplayFrames { in_frame: std.num.parse_u64(words[2]) ?? std.u64.MAX, out_frame: std.num.parse_u64(words[3]) ?? 0 }
+}
+
 /// The value of `name=value`.
 priv fn word_value(word: str, name: str) -> Option<str> {
     if !word.starts_with("${name}=") { return .None }
     .Some(word[name.len() + 1..].clone())
 }
 
-/// A change from the words after `replay`: `tag`, `mark`, `main-angle` or `bin`. `.None` for
+/// A change from the words after `replay`: `tag`, `mark`, `main-angle`, `angles`, `angle-text`, `copy`, `retime` or `bin`. `.None` for
 /// another command, and an error that says how it is written.
 pub fn replay_library_words(words: Vec<str>) -> Option<Result<ReplayLibraryChange, str>> {
     if words.is_empty() { return .None }
@@ -38,6 +43,10 @@ pub fn replay_library_words(words: Vec<str>) -> Option<Result<ReplayLibraryChang
         "tag" => "tag needs EVENT,... and +TAG or -TAG",
         "mark" => "mark needs EVENT,... and rating=0-5, colour=NAME|none or keeper=on|off",
         "main-angle" => "main-angle needs an event ID and an input ID",
+        "angles" => "angles needs an event ID and INPUT,... in the order in which they play",
+        "angle-text" => "angle-text needs an event ID, an input ID and a text, or none to clear it",
+        "copy" => "copy needs an event ID, and may have an in and an out frame",
+        "retime" => "retime needs an event ID, an in frame and an out frame",
         "bin" => "bin needs add NAME, rename BIN NAME, delete BIN, or place|take BIN with events=ID,... or reels=ID,...",
         _ => return .None,
     }
@@ -46,6 +55,19 @@ pub fn replay_library_words(words: Vec<str>) -> Option<Result<ReplayLibraryChang
         "mark" => mark_words(words),
         "main-angle" => if words.len() == 3 {
             Option.Some(ReplayLibraryChange.MainAngle { event: word_id(words, 1), angle: WireInputId { value: std.num.parse_u64(words[2]) ?? 0 } })
+        } else { Option<ReplayLibraryChange>.None },
+        "angles" => if words.len() == 3 && word_ids(words[2], std.u64.MAX) is .Some(ids) {
+            Option.Some(ReplayLibraryChange.Angles { event: word_id(words, 1), angles: ids.map { x => WireInputId { value: x } } })
+        } else { Option<ReplayLibraryChange>.None },
+        "angle-text" => if words.len() == 3 || words.len() == 4 {
+            Option.Some(ReplayLibraryChange.AngleText { event: word_id(words, 1), angle: WireInputId { value: std.num.parse_u64(words[2]) ?? 0 },
+                text: if words.len() == 4 { words[3].clone() } else { "" } })
+        } else { Option<ReplayLibraryChange>.None },
+        "copy" => if words.len() == 2 { Option.Some(ReplayLibraryChange.Copy { event: word_id(words, 1), range: .None }) }
+            else if words.len() == 4 { Option.Some(ReplayLibraryChange.Copy { event: word_id(words, 1), range: .Some(word_frames(words)) }) }
+            else { Option<ReplayLibraryChange>.None },
+        "retime" => if words.len() == 4 {
+            Option.Some(ReplayLibraryChange.Retime { event: word_id(words, 1), range: word_frames(words) })
         } else { Option<ReplayLibraryChange>.None },
         _ => bin_words(words),
     }

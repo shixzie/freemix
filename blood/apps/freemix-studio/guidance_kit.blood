@@ -113,9 +113,9 @@ priv fn guide_bind_board(mut g: GuideDesk, l: GuideLists, b: Board) needs { Outp
     page = .Some(.Inputs)
     let i = b.roster
     guide_pair(mut g, l, page, GUIDE_INPUT_FIELDS, [i.filter.view, i.selection.view, i.name, i.category.view, i.color.view, i.group.view, i.group_name, i.kind.view,
-        i.source, i.new_name, i.new_id, i.files])
+        i.source, i.new_name, i.new_id, i.files, i.delay])
     guide_bind(mut g, l, page, i.buttons)
-    guide_bind(mut g, l, page, [i.freeze])
+    guide_bind(mut g, l, page, [i.freeze, i.set_delay])
     for row in i.lines { guide_bind(mut g, l, page, [row.button]) }
     let clip = i.clip
     guide_pair(mut g, l, page, GUIDE_CLIP_FIELDS, [i.views.view, clip.trim_in, clip.out.view, clip.out_frame, clip.start, clip.end.view,

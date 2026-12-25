@@ -1,6 +1,6 @@
 namespace freemix.server
 
-priv layer IsoSessionRig: IsoHost {
+priv layer IsoSessionRig: ShowHost {
     fn read_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoDeskRequest)
         -> Option<Result<freemix.protocol.IsoDeskStatus, freemix.protocol.CommandResult>> {
         let server = test_server_identity()

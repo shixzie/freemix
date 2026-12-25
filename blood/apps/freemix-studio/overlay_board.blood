@@ -470,6 +470,7 @@ priv fn ob_verdict(s: OverlayBoardState, data: OverlayBoardData) -> ObVerdict {
     let looks = match command.operation {
         .Take { source, .. } | .Update { source } => ob_wanted(row.air) && shown == source.input.value,
         .Off { .. } => !ob_wanted(row.air),
+        .Preview { input } => input == (if row.preview is .Some(on) { Option.Some(on.input) } else { Option.None }),
         .Next { input } => ob_wanted(row.air) && shown == input.value,
         .ClearQueue => row.queued == 0,
         .Transition { kind, duration_frames } => row.transition == kind && row.duration_frames == duration_frames,

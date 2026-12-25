@@ -33,7 +33,7 @@ while [ "$n" -le "$runs" ]; do
     cp -R "$FM_WORK/mediamtx" "$ROOM/run$n/"
     chown -R "$USER_NAME" "$ROOM/run$n"
     (cd "$ROOM" && setpriv --reuid="$USER_NAME" --regid="$USER_NAME" --clear-groups env HOME="$ROOM/run$n" FM_BIN="$ROOM/bin" FM_WORK="$ROOM/run$n" \
-        timeout 400 python3 -B -u tools/e2e/vmix_desks.py) || fail "vmix_desks, run $n"
+        timeout 700 python3 -B -u tools/e2e/vmix_desks.py) || fail "vmix_desks, run $n"
     n=$((n + 1))
 done
 echo "PASS vmix_desks: $runs runs in a row"

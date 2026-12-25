@@ -291,3 +291,87 @@ test "replay: a playlist becomes a new reel with a named angle for each clip" {
     assert spec.id == 5 && spec.clips.len() == 1 && spec.clips[0].angle == deck_wire(1) && spec.clips[0].speed_percent == 50
     assert playlist_reel(view, status.players[0], "Best") is .Err(_) && playlist_reel(view, status.players[1], "") is .Err(_)
 }
+
+priv fn td_library(ids: Vec<u32>, after: u32, limit: u64, id: str) -> freemix.protocol.ReplayStatusMessage {
+    let status = check_status(td_server())
+    let rest = ids.filter { n => n > after }
+    let page = if after == 0 && limit == 0 { ids[ids.len().saturating_sub(64)..].to_vec() } else { rest[0..std.num.min<u64>(limit, rest.len())].to_vec() }
+    status.events = page.map { n => freemix.protocol.ReplayEventStatus { id: n, name: "Event ${n}", in_frame: 0, out_frame: 90, angles: [deck_wire(1)], complete: true } }
+    let next: Option<u32> = if limit > 0 && rest.len() > page.len() { .Some(page[page.len() - 1]) } else { .None }
+    status.library = .Some(freemix.protocol.ReplayLibraryPart { events: ids.len(), bins: 0, reels: 0, next_event: next })
+    status.request_id = .Some(id.clone())
+    status
+}
+
+/// Answers every question about events as the daemon does. Returns how many there were.
+priv fn td_serve(mut s: DeckSession, ids: Vec<u32>, now: u64) -> u64
+    needs { freemix.client.ClientTransport } fails { freemix.protocol.WireError, freemix.client.ClientTransportError, freemix.studio_admin.AdminError } {
+    let asked: u64 = 0
+    for _ in 0..64 {
+        let more = false
+        for message in td_sent()? {
+            let .ReplayStatusRequest(ask) = message else { continue }
+            asked += 1
+            more = true
+            let answer = if ask.page is .Some(p) { td_library(ids, p.after, p.limit.to_u64(), ask.request_id) } else { td_library(ids, 0, 0, ask.request_id) }
+            answer.sequence = 1_000 + now
+            td_inject(.ReplayStatus(answer))?
+        }
+        if !more { break }
+        s.step(td_target()?, now)
+    }
+    asked
+}
+
+priv fn td_shown(s: DeckSession) -> Vec<u32> {
+    let view = s.view()
+    if view.status is .Some(status) { deck_listed(view, status).map { e => e.id } } else { [] }
+}
+
+test "replay: ten thousand events are turned page by page, also where many were deleted" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = td_start(.Operator)?
+        let ids: Vec<u32> = []
+        // A hole of six thousand IDs, and every seventh event is gone.
+        for n in 1u32..18_000 { if n % 7 != 0 && !(n > 4_000 && n < 10_000) { ids.push(n) } }
+        assert ids.len() > 10_000
+        deck_ask_one(mut s, false, 10)
+        let _ = td_serve(mut s, ids, 10)?
+        let newest = td_shown(s)
+        assert newest == ids[ids.len() - 64..].to_vec()
+        // Every event is seen on the way down, once and in order.
+        let seen: Vec<u32> = newest.clone()
+        let pages: u64 = 0
+        while pages < 400 && deck_turns(s.view(), s.view().status ?? check_status(td_server()), .Older) {
+            assert s.act(.Turn(.Older), 20)
+            assert td_serve(mut s, ids, 20)? <= 16
+            let page = td_shown(s)
+            assert page.len() <= 64
+            if !s.view().oldest || page[0] < seen[0] {
+                for x in seen { page.push(x) }
+                seen = page
+            }
+            pages += 1
+        }
+        assert seen == ids && s.view().oldest
+        assert deck_events_title(s.view(), s.view().status ?? check_status(td_server())).ends_with("of ${ids.len()}")
+        // A regular report reads the page again; it stays, without what was deleted.
+        let kept = ids.filter { n => n != 3 }
+        deck_ask_one(mut s, false, 30)
+        let _ = td_serve(mut s, kept, 30)?
+        assert td_shown(s).contains(2) && !td_shown(s).contains(3)
+        // And up again to the newest ones.
+        for _ in 0..400 {
+            if s.view().page.is_none() { break }
+            let before = td_shown(s)
+            assert s.act(.Turn(.Newer), 40)
+            let _ = td_serve(mut s, kept, 40)?
+            let after = td_shown(s)
+            assert after[after.len() - 1] > before[before.len() - 1]
+        }
+        assert s.view().page.is_none() && td_shown(s) == newest
+        assert s.act(.Turn(.Older), 50)
+        let _ = td_serve(mut s, kept, 50)?
+        assert s.view().page.is_some() && s.act(.Turn(.Newest), 51) && td_shown(s) == newest
+    }
+}

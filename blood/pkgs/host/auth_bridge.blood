@@ -131,6 +131,7 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
         .Title { operation: .Fields { .. } } => .SetTitleFields,
         .Title { operation: .Take { fields, .. } } => if fields.is_empty() { .TakeTitle } else { .TakeTitleWithFields },
         .Title { operation: .OffAir { .. } } => .TitleOffAir,
+        .Title { operation: .Animate { out, .. } } => if out { .TitleOffAir } else { .TakeTitle },
         .MicAutomix { .. } => .AudioMixer,
         .Mixer { operation } => match operation {
             .Patch { .. } => .EditProject,

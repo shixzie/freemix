@@ -23,6 +23,12 @@ namespace freemix.live_audio
 // place narrows this for Master alone, which has its own shares, so listening
 // never changes an aux. Program and Preview feed strips are never shared.
 
+/// A new talker takes a held share over once its power reaches this part of
+/// it (-18 dB). The room behind a pause stays below.
+priv const TAKES_OVER: f64 = 0.015_625
+/// A share that must grow by more than this (0.25 dB) grows at the attack.
+priv const OPENS: f64 = 1.06
+
 /// Shares this close to their target land on it (-100 dB).
 priv const SETTLED: f64 = 0.0000000001
 
@@ -65,6 +71,8 @@ priv struct AutoStrip {
     /// Mean square, held for `left` more samples.
     level: f64 = 0.0
     left: u64 = 0
+    /// Mean square of this very block.
+    now: f64 = 0.0
     /// Audio-follow-video power, so a crossfade hands over gradually.
     gate: f64 = 0.0
     views: [AutoView; 2] = [AutoView {}; 2]
@@ -76,6 +84,9 @@ priv struct AutoGroup {
     threshold: f64
     duck: f64
     hold_last: bool
+    /// Time constants per sample: always, and while somebody opens.
+    slow: f64
+    quick: Option<f64>
     status: AutomixGroupStatus
 }
 
@@ -121,6 +132,8 @@ priv fn power_of(millidb: i64) -> f64 {
     if millidb <= -96_000 { 0.0 } else { std.f64.pow(10.0, millidb.to_f64() / 10_000.0) }
 }
 
+priv fn rate_of(us: u64) -> f64 { 1_000_000.0 / (us.to_f64() * RATE.to_f64()) }
+
 /// All storage is allocated here. `capacity` is the mixer's block length.
 priv fn make_automix(config: freemix.model.MicAutomix, channels: [Channel], capacity: u64, primed: bool) -> Automix {
     let m = Automix { config: config.clone(), primed }
@@ -129,16 +142,18 @@ priv fn make_automix(config: freemix.model.MicAutomix, channels: [Channel], capa
     for g in config.groups {
         if !g.enabled { continue }
         let at = m.groups.len()
+        let slow = rate_of(g.response_us)
         m.groups.push(AutoGroup {
             number: g.number, threshold: std.f64.pow(10.0, g.threshold_millidb.to_f64() / 10_000.0),
-            duck: power_of(g.priority_duck_millidb), hold_last: g.hold_last, status: AutomixGroupStatus { group: g.number },
+            duck: power_of(g.priority_duck_millidb), hold_last: g.hold_last, slow,
+            quick: g.attack_us.map { move us => std.f64.max(slow, rate_of(us)) }, status: AutomixGroupStatus { group: g.number },
         })
         for member in g.members {
             if !member.enabled { continue }
             for k in 0..channels.len() {
                 if channels[k].id != member.input || channels[k].feed { continue }
                 // A new microphone fades in; `keep_share` overrides this.
-                let glide = Glide { from: 0.0, target: 0.0, to: 0.0, rate: 1_000_000.0 / (g.response_us.to_f64() * RATE.to_f64()) }
+                let glide = Glide { from: 0.0, target: 0.0, to: 0.0, rate: slow }
                 m.strips[k] = AutoStrip {
                     group: .Some(at), number: g.number, slot: slots, weight: member.weight_milli.to_f64() / 1000.0,
                     priority: member.priority, hold: g.hold_us * RATE / 1_000_000, views: [AutoView { glide }; 2],
@@ -192,11 +207,13 @@ priv fn rest_strip(mut s: AutoStrip) {
     s.ready = false
     s.level = 0.0
     s.left = 0
+    s.now = 0.0
     for v in 0..2 { s.views[v].eligible = false }
 }
 
 priv fn hear_strip(mut s: AutoStrip, power: f64, gate: f64, frames: u64, master: bool) {
     let p = if std.f64.is_finite(power) { power } else { 0.0 }
+    s.now = p
     if p >= s.level || s.left == 0 {
         s.level = p
         s.left = s.hold
@@ -215,6 +232,7 @@ priv fn plan_automix(mut m: Automix, frames: u64) {
             s.views[v].glide.target = if s.group.is_some() { s.views[v].glide.to } else { 1.0 }
         }
     }
+    drop_held(mut m)
     for g in 0..m.groups.len() {
         for v in 0..2 { share_group(mut m, g, v) }
     }
@@ -229,6 +247,27 @@ priv fn plan_automix(mut m: Automix, frames: u64) {
         }
     }
     m.primed = true
+}
+
+/// A hold bridges a pause, but in a group with an attack it does not stand in
+/// the way of a new talker: once one of the same or a higher priority speaks
+/// up, the held level is dropped for good.
+@budget(max_heap_allocs: 0)
+priv fn drop_held(mut m: Automix) {
+    for k in 0..m.strips.len() {
+        let s = m.strips[k]
+        if s.now >= s.level { continue }
+        let .Some(g) = s.group else { continue }
+        if m.groups[g].quick.is_none() { continue }
+        let needs = std.f64.max(m.groups[g].threshold, s.level * TAKES_OVER)
+        for i in 0..m.strips.len() {
+            let t = m.strips[i]
+            if i == k || t.group != s.group || !t.views[AUX_VIEW].eligible || t.priority < s.priority || t.now < needs { continue }
+            m.strips[k].level = s.now
+            m.strips[k].left = 0
+            break
+        }
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -246,22 +285,30 @@ priv fn share_group(mut m: Automix, g: u64, v: u64) {
     }
     let total: f64 = 0.0
     let last: f64 = 0.0
-    for s in mut m.strips {
+    for k in 0..m.strips.len() {
+        let s = m.strips[k]
         if s.group != .Some(g) { continue }
-        s.views[v].share = 0.0
-        s.views[v].ducked = false
-        if !s.views[v].eligible { continue }
-        s.views[v].ducked = open > 0 && s.priority < top
-        let duck = if s.views[v].ducked { group.duck } else { 1.0 }
-        s.views[v].share = s.weight * s.level * s.gate * duck
-        total += s.views[v].share
-        last += s.views[v].last
+        let view = s.views[v]
+        view.share = 0.0
+        view.ducked = false
+        if view.eligible {
+            view.ducked = open > 0 && s.priority < top
+            let duck = if view.ducked { group.duck } else { 1.0 }
+            // Beside an open microphone, one under the threshold is only room:
+            // as far as it is under it, it counts that much less again.
+            let room = if group.quick.is_some() && open > 0 && s.level < group.threshold { s.level / group.threshold } else { 1.0 }
+            view.share = s.weight * s.level * s.gate * duck * room
+            total += view.share
+            last += view.last
+        }
+        m.strips[k].views[v] = view
     }
     let held = open == 0 && group.hold_last && last > 0.0
     if v == MASTER_VIEW {
         m.groups[g].status = AutomixGroupStatus { group: group.number, eligible: count, open, held: held && count > 0 }
     }
     if count == 0 { return }
+    let opens = false
     for s in mut m.strips {
         if s.group != .Some(g) { continue }
         if s.views[v].eligible {
@@ -272,7 +319,11 @@ priv fn share_group(mut m: Automix, g: u64, v: u64) {
         }
         if open > 0 { s.views[v].last = s.views[v].share }
         s.views[v].glide.target = s.views[v].share
+        if open > 0 && s.now >= group.threshold && s.views[v].share > s.views[v].glide.to * OPENS { opens = true }
     }
+    // One rate for the whole group, so that its powers keep their sum.
+    let rate = if opens { group.quick ?? group.slow } else { group.slow }
+    for s in mut m.strips { if s.group == .Some(g) { s.views[v].glide.rate = rate } }
 }
 
 priv fn same_glide(a: Glide, b: Glide) -> bool { a.from == b.from && a.target == b.target && a.rate == b.rate }

@@ -94,10 +94,7 @@ priv fn capture_light(
                     let base = float_switched(mut cache, mut run, c, show, project, sources, main, 0)?
                     float_keyed(mut cache, mut run, c, show, project, sources, main, .None, move base)?
                 }
-                .Preview => {
-                    let .Some(shown) = main.preview else { fail VideoError.MissingBus }
-                    float_bus_source(mut cache, mut run, c, show, project, sources, shown, 0)?
-                }
+                .Preview => float_preview(mut cache, mut run, c, show, project, sources, main)?
             }
         }
         .Mix(number) => {

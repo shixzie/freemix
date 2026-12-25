@@ -154,7 +154,11 @@ try:
         if state == "playing" and reader:
             break
         time.sleep(0.05)
-    served = "is reading from path 'live'" in open(f"{WORK}/mtx.log").read()
+    # The server writes its line a moment after the daemon has its first picture.
+    served, end = False, time.time() + 5
+    while not served and time.time() < end:
+        served = "is reading from path 'live'" in open(f"{WORK}/mtx.log").read()
+        time.sleep(0.05)
     check("the daemon plays the protected camera", state == "playing" and served, f"state={state} served={served} {'' if state == 'playing' else media[:600]}")
     status = json.loads(api("GET", "/api/status")[1])
     other = [i["id"] for i in status["inputs"] if i["id"] not in (status["desired_program"], status["desired_preview"])][0]

@@ -235,8 +235,8 @@ priv fn reconcile_stingers(mut live: MediaState, show: freemix.engine.ShowState)
 
 /// Read at most four ready blocks per turn. A complete immutable clip lets
 /// simultaneous takes re-cue to any ordinal without a seek on the deadline.
-/// Reserve the retained RGBA and PCM together with the live decoder queues.
-priv fn load_blocks(mut clip: StingerLoad, mut bytes: u64, rolling: u64, id: u64) -> bool
+/// Reserve the retained RGBA and PCM; what running passes hold has a limit of its own.
+priv fn load_blocks(mut clip: StingerLoad, mut bytes: u64, id: u64) -> bool
     needs { freemix.live_source.Sources, StingerPasses } fails { freemix.live_source.SourceError } {
     for _ in 0..4 {
         let next = (clip.report.frames + 1) * 48_000 * clip.rate.den / clip.rate.num
@@ -264,7 +264,7 @@ priv fn load_blocks(mut clip: StingerLoad, mut bytes: u64, rolling: u64, id: u64
         if clip.report.frames >= 3600 || bytes + charge > freemix.live_video.STINGER_PICTURE_LIMIT {
             fail freemix.live_source.SourceError.Capacity
         }
-        freemix.live_source.Sources.reserve_stinger_bytes(bytes + rolling + charge)?
+        freemix.live_source.Sources.reserve_stinger_bytes(bytes + charge)?
         bytes += charge
         clip.report.bytes += charge
         clip.report.frames += 1
@@ -289,7 +289,7 @@ priv fn pump_stingers(mut pool: StingerPool, mut video: freemix.live_video.Cache
     needs { freemix.live_source.Sources, StingerPasses, std.sys.Fs } {
     for clip in mut pool.loads {
         let .Some(id) = clip.reader else { continue }
-        let result = try load_blocks(mut clip, mut pool.bytes, pool.roll.bytes, id)
+        let result = try load_blocks(mut clip, mut pool.bytes, id)
         if result is .Ok(false) { return }
         close_clip_reader(mut clip)
         if result is .Ok(true) && !current_movie(feeds, clip) { result = .Err(.NotFound) }
@@ -311,7 +311,7 @@ priv fn pump_stingers(mut pool: StingerPool, mut video: freemix.live_video.Cache
             }
         }
         pool.bytes -= clip.report.bytes
-        let _ = try freemix.live_source.Sources.reserve_stinger_bytes(pool.bytes + pool.roll.bytes)
+        let _ = try freemix.live_source.Sources.reserve_stinger_bytes(pool.bytes)
         clip.frames = []
         clip.samples = []
         clip.report = StingerBuffer { input: clip.input.value, generation: clip.report.generation,

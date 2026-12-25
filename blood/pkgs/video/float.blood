@@ -11,7 +11,7 @@ namespace freemix.video
 pub enum ChromaSiting { Left, Center }
 
 /// Whether rows of this format are Y'CbCr. Gray is luma with neutral chroma.
-pub fn float_is_ycbcr(p: freemix.types.PixelFormat) -> bool { p is .Nv12 | .I420 | .P010 | .Gray8 | .Ayuv64 }
+pub fn float_is_ycbcr(p: freemix.types.PixelFormat) -> bool { p is .Nv12 | .I420 | .P010 | .P210 | .Gray8 | .Ayuv64 }
 
 priv fn float_subsampled(p: freemix.types.PixelFormat) -> bool { p is .Nv12 | .I420 | .P010 }
 
@@ -21,6 +21,10 @@ priv fn float_bytes(f: freemix.types.VideoFormat) -> u64 fails { VideoError } {
     if w == 0 { fail VideoError.ZeroWidth }
     if h == 0 { fail VideoError.ZeroHeight }
     if w > 16_384 || h > 16_384 { fail VideoError.InvalidDimensions { width: w, height: h } }
+    if f.pixel == .P210 {
+        if f.scan != .Progressive { fail VideoError.UnsupportedFormat { detail: "interlaced 4:2:2 float conversion" } }
+        return (w * h + (w + 1) / 2 * h * 2) * 2
+    }
     if !float_subsampled(f.pixel) { return w * h * f.pixel.bytes_per_pixel() }
     // Interlaced 4:2:0 sites chroma per field.
     if f.scan != .Progressive { fail VideoError.UnsupportedFormat { detail: "interlaced 4:2:0 float conversion" } }
@@ -89,7 +93,7 @@ priv fn chroma_code(data: [u8], p: freemix.types.PixelFormat, luma: u64, cw: u64
     let at = y * cw + x
     match p {
         .I420 => data[luma + plane * plane_len + at].to_f32()
-        .P010 => (u16_at(data, luma + at * 2 + plane) >> 6).to_f32()
+        .P010 | .P210 => (u16_at(data, luma + at * 2 + plane) >> 6).to_f32()
         _ => data[luma + at * 2 + plane].to_f32()
     }
 }
@@ -163,14 +167,15 @@ pub fn float_signal_row(
         }
         return
     }
-    let bits: u32 = if p == .P010 { 10 } else { 8 }
+    let ten = p is .P010 | .P210
+    let bits: u32 = if ten { 10 } else { 8 }
     let luma = w * h
     let cw = (w + 1) / 2
-    let ch = (h + 1) / 2
-    let (y0, y1, ty) = chroma_taps(y, ch, false)
+    let ch = if p == .P210 { h } else { (h + 1) / 2 }
+    let (y0, y1, ty) = if p == .P210 { (y, y, 0.0f32) } else { chroma_taps(y, ch, false) }
     for i in 0..w {
         let at = y * w + i
-        let code = if p == .P010 { (u16_at(data, at) >> 6).to_f32() } else { data[at].to_f32() }
+        let code = if ten { (u16_at(data, at) >> 6).to_f32() } else { data[at].to_f32() }
         row[i * 4] = level_of(code, bits, range)
         let (x0, x1, tx) = chroma_taps(i, cw, siting == .Left)
         for plane in 0..2 {

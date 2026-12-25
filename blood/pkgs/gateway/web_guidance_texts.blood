@@ -127,18 +127,29 @@ priv fn guide_title_texts(mut o: Vec<freemix.catalog.PageGuide>) {
 }
 
 priv fn guide_mixer_texts(mut o: Vec<freemix.catalog.PageGuide>) {
+    web_guide(mut o, "field.mic-group", "The microphone group that this input joins.", "El grupo de micrófonos en el que entra esta entrada.")
     web_guide(mut o, "field.gain", "From -96 to 12 dB. Nothing changes until you press Set or Enter.", "De -96 a 12 dB. Nada cambia hasta que pulses Fijar o Intro.")
     web_guide(mut o, "op.mixer-set", "Sends the typed level to the live sound.", "Envía el nivel escrito al sonido en directo.")
     web_guide(mut o, "op.mixer-unmute", "Lets this channel sound again at once.", "Vuelve a activar el sonido de este canal al instante.")
     web_guide(mut o, "op.mixer-unsolo", "Takes this channel out of solo.", "Quita este canal del solo.")
     web_guide(mut o, "field.group-name", "1 to 64 bytes on one line. Everyone who mixes sees it.", "De 1 a 64 bytes en una línea. Lo ven todos los que mezclan.")
     web_guide(mut o, "field.group", "The group whose fader, mute and solo will also apply here.", "El grupo cuyo fader, silencio y solo también se aplicarán aquí.")
+    web_guide(mut o, "field.ceiling", "The highest true peak that goes to the codec: -20 to 0 dBTP. -1 is usual.", "El pico real más alto que llega al códec: de -20 a 0 dBTP. Lo habitual es -1.")
+    web_guide(mut o, "field.output-kind", "The kind of output that gets a ceiling of its own.", "El tipo de salida que recibe un techo propio.")
+    web_guide(mut o, "field.output-number", "The number of the stream target or recorder, or for ISO that of the input.", "El número del destino o del grabador; para ISO, el de la entrada.")
+    web_guide(mut o, "op.mixer-ceiling-set", "Moves this ceiling to the typed level, also on air.", "Lleva este techo al nivel escrito, también al aire.")
+    web_guide(mut o, "op.mixer-ceiling-off", "Lets every peak pass as it is.", "Deja pasar todos los picos tal como son.")
+    web_guide(mut o, "op.mixer-ceiling-follow", "Removes this output's own ceiling. It then has that of its kind.", "Quita el techo propio de esta salida. Entonces tiene el de su tipo.")
     web_guide(mut o, "op.mixer-group-create", "Makes a group with this name. Then let inputs join it.", "Crea un grupo con este nombre. Después une entradas a él.")
     web_guide(mut o, "op.mixer-group-name", "Changes only the name of the group.", "Cambia solo el nombre del grupo.")
     web_guide(mut o, "op.mixer-group-delete", "Deletes the group, after asking. Its inputs stay.", "Elimina el grupo, tras preguntar. Sus entradas se quedan.")
     web_guide(mut o, "op.mixer-group-join", "The group's fader, mute and solo apply to this input at once.", "El fader, el silencio y el solo del grupo se aplican a esta entrada al instante.")
     web_guide(mut o, "op.mixer-group-leave", "This input then sounds at its own level, also if the group is muted.", "Esta entrada suena entonces a su propio nivel, también si el grupo está silenciado.")
     web_guide(mut o, "op.mixer-follow", "This input sounds only while it is on air.", "Esta entrada suena solo mientras está al aire.")
+    web_guide(mut o, "op.mixer-share-on", "This microphone shares its group's gain: whoever speaks is loud, the others step back.", "Este micrófono comparte la ganancia de su grupo: quien habla suena fuerte y los demás se retiran.")
+    web_guide(mut o, "op.mixer-share-off", "This microphone plays at its own fader and stays in its group.", "Este micrófono suena según su propio fader y sigue en su grupo.")
+    web_guide(mut o, "op.mixer-share-in", "Puts this input into the chosen microphone group, which is made if there is none.", "Pone esta entrada en el grupo de micrófonos elegido, que se crea si no existe.")
+    web_guide(mut o, "op.mixer-share-out", "Takes this input out of its microphone group.", "Saca esta entrada de su grupo de micrófonos.")
     web_guide(mut o, "op.mixer-unfollow", "This input sounds also while it is off air.", "Esta entrada suena también cuando no está al aire.")
 }
 

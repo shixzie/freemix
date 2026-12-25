@@ -1,7 +1,7 @@
 namespace freemix_cli_main
 
 test "CLI mix settings, retry receipts and Stinger slots persist while rehearsed takes stay transient" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let p = "mix.freemix"
         assert run_cli(["new", p.clone()]).exit_code == 0
         let set = ["secondary-mix-set", p.clone(), "3", "Side screen", "preview_program", "input:3", "input:2",

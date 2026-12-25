@@ -4,6 +4,11 @@ namespace freemix.sip
 
 /// Events kept for whoever asks later.
 priv const MAX_LOG: u64 = 128
+/// Some phones send a key twice, with the sound and as an INFO request. Within this time it is one.
+priv const SAME_KEY_MS: u64 = 1_500
+priv const MAX_KEYS: u64 = 32
+
+priv struct SipKey { info: bool, digit: str, at_ms: u64 }
 
 pub struct SipSetup {
     pub agent: SipConfig
@@ -11,6 +16,8 @@ pub struct SipSetup {
     pub silence_ms: u64 = 30_000
     /// The same while they hold us, when they may be silent.
     pub held_ms: u64 = 600_000
+    /// The time in Unix seconds, for the certificate of DTLS. Without it keys only come in SDP.
+    pub now_s: Option<u64> = .None
 }
 
 pub enum SipArrival {
@@ -37,6 +44,8 @@ pub struct SipCallReport {
     /// What the caller dialled to get here.
     pub dialled: str
     pub sound: Option<SipLineStats>
+    /// See `SipCommand.Music`.
+    pub music: bool = false
 }
 
 @derive(Eq, Show)
@@ -63,14 +72,21 @@ pub enum SipCommand {
     Hold { id: u64, on: bool }
     Dial { target: str }
     Press { id: u64, digits: str }
+    /// Whether what they send while they hold us may be heard. It is mostly music, and off at first.
+    Music { id: u64, on: bool }
 }
 
 priv struct SipLeg {
     id: u64
+    /// Of the phone; after a transfer it is another.
+    phone: u64
     place: u64
     held: bool = false
     /// Many phones send nothing while they hold us: only the agent's OPTIONS tells whether they are there.
     quiet: bool = false
+    music: bool = false
+    /// Keys that came one way and may still come the other.
+    keys: Vec<SipKey> = []
     line: SipLine
 }
 
@@ -88,7 +104,10 @@ pub struct SipSwitch {
 pub fn SipSwitch.new(move setup: SipSetup, seed: [u8]) -> SipSwitch {
     let silence_ms = setup.silence_ms
     let held_ms = setup.held_ms
-    SipSwitch { agent: SipAgent.new(move setup.agent, seed), silence_ms, held_ms, seed: seed.to_vec() }
+    let now_s = setup.now_s
+    let config = move setup.agent
+    config.now_s = now_s
+    SipSwitch { agent: SipAgent.new(move config, seed), silence_ms, held_ms, seed: seed.to_vec() }
 }
 
 priv fn note(mut s: SipSwitch, now_ms: u64, event: SipEvent) {
@@ -102,17 +121,42 @@ priv fn leg_of(s: SipSwitch, id: u64) -> Option<u64> {
     .None
 }
 
+/// Whether the key is a new one, and not one that came the other way already.
+priv fn key_is_new(mut s: SipSwitch, now_ms: u64, id: u64, digit: str, info: bool) -> bool {
+    let .Some(i) = leg_of(s, id) else { return true }
+    let kept: Vec<SipKey> = []
+    let fresh = true
+    for k in std.mem.replace(mut s.legs[i].keys, []) {
+        if now_ms >= k.at_ms + SAME_KEY_MS { continue }
+        if fresh && k.info != info && k.digit == digit { fresh = false } else { kept.push(SipKey { info: k.info, digit: k.digit.clone(), at_ms: k.at_ms }) }
+    }
+    if fresh { kept.push(SipKey { info, digit: digit.clone(), at_ms: now_ms }) }
+    if kept.len() > MAX_KEYS { kept.drop_front(1) }
+    s.legs[i].keys = move kept
+    fresh
+}
+
+/// Gives a line the keys of its call, or what it needs to agree on them.
+priv fn arm(s: SipSwitch, id: u64, phone: u64, media: SipMedia, mut line: SipLine) {
+    if media.dtls {
+        let seed = s.seed.clone()
+        for b in sip_raw("dtls ${phone} ${media.keys}") { seed.push(b) }
+        if s.agent.prints(id) is .Some((own, print)) { line.expect(own, print, seed.view_of()) }
+    } else if s.agent.keys(id) is .Some((ours, theirs)) { line.lock(ours, theirs) }
+}
+
 /// Brings the lines in step with the calls and gathers what is to be sent.
 priv fn settle(mut s: SipSwitch, now_ms: u64) {
     let calls = s.agent.calls()
     let i: u64 = 0
     while i < s.legs.len() {
         let id = s.legs[i].id
-        if (calls.any { c => c.id == id }) {
+        let phone = s.legs[i].phone
+        if (calls.any { c => c.id == id && c.line == phone }) {
             i += 1
             continue
         }
-        if s.legs[i].line.goodbye() is .Some(d) { s.outs.push(.Sound { place: s.legs[i].place, rtcp: true, to: d.to, bytes: d.bytes.clone() }) }
+        if s.legs[i].line.goodbye() is .Some(d) { s.outs.push(.Sound { place: s.legs[i].place, rtcp: d.rtcp, to: d.to, bytes: d.bytes.clone() }) }
         let _ = s.legs.try_remove(i)
     }
     for c in calls {
@@ -121,23 +165,35 @@ priv fn settle(mut s: SipSwitch, now_ms: u64) {
         match leg_of(s, c.id) {
             .Some(i) => {
                 s.legs[i].held = c.our_hold
+                if s.legs[i].quiet && !c.their_hold && !s.legs[i].music { s.legs[i].line.drop_sound() }
                 s.legs[i].quiet = c.their_hold
                 let before = s.legs[i].line.media()
                 if before != media { s.legs[i].line.change(media, now_ms) }
-                if before.keys != media.keys && s.agent.keys(c.id) is .Some((ours, theirs)) { s.legs[i].line.lock(ours, theirs) }
+                if before.keys != media.keys {
+                    let leg = s.legs.try_remove(i) ?? { continue }
+                    arm(s, c.id, c.line, media, mut leg.line)
+                    // The order means nothing.
+                    s.legs.push(move leg)
+                }
             }
             .None => {
                 let raw = s.seed.clone()
-                for k in 0..8 { raw.push((c.id >> (8 * k) & 255).to_u8()) }
+                for k in 0..8 { raw.push((c.line >> (8 * k) & 255).to_u8()) }
                 let random = std.crypto.sha256(raw.view_of())
                 let line = SipLine.new(media, s.agent.source(c.id) ?? media.at, random[..], now_ms)
-                if s.agent.keys(c.id) is .Some((ours, theirs)) { line.lock(ours, theirs) }
-                s.legs.push(SipLeg { id: c.id, place: c.place, held: c.our_hold, quiet: c.their_hold, line: move line })
+                arm(s, c.id, c.line, media, mut line)
+                s.legs.push(SipLeg { id: c.id, phone: c.line, place: c.place, held: c.our_hold, quiet: c.their_hold, line: move line })
             }
         }
     }
-    for i in 0..s.legs.len() { for digit in s.legs[i].line.take_digits() { note(mut s, now_ms, .Digit { id: s.legs[i].id, digit: digit.clone() }) } }
-    for event in s.agent.take_events() { note(mut s, now_ms, event) }
+    for i in 0..s.legs.len() {
+        let id = s.legs[i].id
+        for digit in s.legs[i].line.take_digits() { if key_is_new(mut s, now_ms, id, digit, false) { note(mut s, now_ms, .Digit { id, digit: digit.clone() }) } }
+    }
+    for event in s.agent.take_events() {
+        if event is .Digit { id, digit } && !key_is_new(mut s, now_ms, id, digit, true) { continue }
+        note(mut s, now_ms, event)
+    }
     for send in s.agent.take_sends() { s.outs.push(.Signal { flow: send.flow, bytes: send.bytes.clone() }) }
 }
 
@@ -192,23 +248,31 @@ pub fn SipSwitch.run(mut s: SipSwitch, now_ms: u64, command: SipCommand) -> u64 
             s.legs[i].line.press(digits)
             id
         }
+        .Music { id, on } => {
+            let .Some(i) = leg_of(s, id) else { fail if (s.agent.calls().any { c => c.id == id }) { SipRefusal.NotNow } else { SipRefusal.NoCall } }
+            s.legs[i].music = on
+            id
+        }
     }
     settle(mut s, now_ms)
     id
 }
 
-/// The caller at 48 kHz mono, or silence while we hold the call. Empty without such a call.
+/// Nobody is to hear this caller now: we hold the call, or they do and nobody asked for their music.
+priv fn leg_mute(l: SipLeg) -> bool { l.held || (l.quiet && !l.music) }
+
+/// The caller at 48 kHz mono, or silence while the call is on hold. Empty without such a call.
 pub fn SipSwitch.hear(mut s: SipSwitch, id: u64, frames: u64) -> Vec<f32> {
     let .Some(i) = leg_of(s, id) else { return [] }
     let out = s.legs[i].line.hear(frames)
-    if s.legs[i].held { Vec.filled(out.len(), 0.0f32) } else { out }
+    if leg_mute(s.legs[i]) { Vec.filled(out.len(), 0.0f32) } else { out }
 }
 
-/// Opus frames from the caller since the last time, none while we hold the call.
+/// Opus frames from the caller since the last time, none while the call is on hold.
 pub fn SipSwitch.take_frames(mut s: SipSwitch, id: u64) -> Vec<SipFrame> {
     let .Some(i) = leg_of(s, id) else { return [] }
     let out = s.legs[i].line.take_frames()
-    if s.legs[i].held { [] } else { move out }
+    if leg_mute(s.legs[i]) { [] } else { move out }
 }
 
 pub fn SipSwitch.give_frame(mut s: SipSwitch, id: u64, samples: u64, payload: [u8]) { if leg_of(s, id) is .Some(i) { s.legs[i].line.give_frame(samples, payload) } }
@@ -222,9 +286,13 @@ pub fn SipSwitch.hush(mut s: SipSwitch, id: u64) { if leg_of(s, id) is .Some(i) 
 pub fn SipSwitch.status(s: SipSwitch, after: u64) -> SipStatus {
     let (_, remembered) = s.agent.sizes()
     let out = SipStatus { on: true, registration: s.agent.registration(), last: s.last, refused: s.agent.refused + s.agent.limited, malformed: s.agent.malformed, remembered }
-    for call in s.agent.calls() {
+    for one in s.agent.calls() {
+        let call = one.clone()
         let sound: Option<SipLineStats> = match leg_of(s, call.id) { .Some(i) => .Some(s.legs[i].line.stats()), .None => .None }
-        out.calls.push(SipCallReport { dialled: s.agent.dialled(call.id), call: call.clone(), sound })
+        // Agreed is not enough: with DTLS the keys come after the call was answered.
+        let dtls = match call.media { .Some(m) => m.dtls, .None => false }
+        if dtls { call.encrypted = call.encrypted && (match leg_of(s, call.id) { .Some(i) => s.legs[i].line.locked(), .None => false }) }
+        out.calls.push(SipCallReport { dialled: s.agent.dialled(call.id), call: call.clone(), sound, music: match leg_of(s, call.id) { .Some(i) => s.legs[i].music, .None => false } })
     }
     for row in s.log { if row.number > after { out.events.push(row.clone()) } }
     out

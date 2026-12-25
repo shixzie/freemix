@@ -1,6 +1,6 @@
 namespace freemix.routing
 
-pub const MIX_USAGE: str = "mix list | set N NAME preview_program|output_only SOURCE [PREVIEW] | clear N | preview N SOURCE | cut N | cut-to N SOURCE | transition N KIND FRAMES | transition-to N SOURCE KIND FRAMES | fade-to-black N live|black FRAMES | tbar-start N KIND | tbar-position N 0..10000 | tbar-commit N | tbar-cancel N"
+pub const MIX_USAGE: str = "mix list | set N NAME preview_program|output_only SOURCE [PREVIEW] | clear N | preview N SOURCE | cut N | cut-to N SOURCE | transition N KIND FRAMES | transition-to N SOURCE KIND FRAMES | fade-to-black N live|black FRAMES | tbar-start 1|N KIND | tbar-position 1|N 0..10000 | tbar-commit 1|N | tbar-cancel 1|N"
 pub const EFFECT_USAGE: str = "mix overlay TARGETS CHANNEL SOURCE|off [FRAMES] | mix stinger TARGETS SLOT FRAMES"
 pub const STINGER_USAGE: str = "stinger list | configure SLOT INPUT true|false CUT_FRAME muted|stinger-only|mix-with-program cut|fade|keep-program | remove SLOT | fire SLOT FRAMES"
 
@@ -77,7 +77,7 @@ priv fn parse_mix(w: [str]) -> freemix.protocol.BankCommand fails { Usage } {
             duration_frames: if w.len() == 6 { bounded(w[5], "duration in frames", 0, 3600)?.to_u32() } else { 0 },
         }
     }
-    let number = freemix.protocol.WireMixNumber { number: bounded(w[2], "secondary mix", 2, 16)?.to_u8() }
+    let number = freemix.protocol.WireMixNumber { number: (if w[1].starts_with("tbar-") { bounded(w[2], "mix", 1, 16)? } else { bounded(w[2], "secondary mix", 2, 16)? }).to_u8() }
     match w[1] {
         "set" if w.len() == 6 || w.len() == 7 => .SetSecondaryMix {
             number, config: freemix.protocol.WireSecondaryMixConfig {

@@ -77,7 +77,7 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .StripDsp { .. } | .BusDsp { .. } => .ProjectEdit,
         .EditMediaList { edit } => if edit.is_live() { .LiveOperation } else { .ProjectEdit },
         .OverlayQueue { .. } => .ProjectEdit,
-        .SetAudioPatch { .. } => .ProjectEdit,
+        .SetAudioPatch { .. } | .SetOutputCeilings { .. } => .ProjectEdit,
         .Monitor { .. } => .LiveOperation,
         .Intercom { edit } => if edit is .Key { .. } { .LiveOperation } else { .ProjectEdit },
         .OverlayDesk { edit } => if edit.is_live() { .LiveOperation } else { .ProjectEdit },
@@ -139,6 +139,7 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
         | .SetStripFollowVideo { input: id, .. }
         | .SetStripDelay { input: id, .. }
         | .SetStripMasterSend { input: id, .. }
+        | .SetStripLevels { input: id, .. }
         | .SetStripSend { input: id, .. }
         | .SetInputAudioStrip { input: id, .. }
         | .ConfigureStripDsp { input: id, .. }
@@ -215,7 +216,11 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
             .Some(EngineCommand.ReorderInputs { inputs: old })
         }
         .AddInput { input, .. } => .Some(EngineCommand.RemoveInput { input }),
-        .Catalogue { edit: .Replace { input, .. } | .Restore { input, .. } } => {
+        .Catalogue { edit: .Look { input, .. } } => {
+            let i = show.input_index(input)?
+            .Some(.Catalogue { edit: .Look { input, look: look_of(show.inputs[i])? } })
+        },
+        .Catalogue { edit: .Replace { input, .. } | .Restore { input, .. } | .Slides { input, .. } } => {
             let .Some(i) = show.input_index(input) else { return .None }
             .Some(.Catalogue { edit: .Restore { input, definition: source_definition(show.inputs[i]) } })
         }
@@ -272,6 +277,7 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
         .SetDrawBoard { board } => .Some(.SetDrawBoard { board: freemix.model.draw_board_of(show.draw_boards, board.input) }),
         .StripDsp { edit } => .Some(.StripDsp { edit: strip_dsp_inverse(show, edit)? }),
         .BusDsp { edit } => .Some(.BusDsp { edit: bus_dsp_inverse(show, edit)? }),
+        .SetOutputCeilings { .. } => .Some(.SetOutputCeilings { rows: show.output_ceilings.clone() }),
         .SetAudioPatch { .. } => .Some(.SetAudioPatch { patch: show.audio_patch.clone() }),
         .Intercom { edit } => .Some(.Intercom { edit: intercom_inverse(show, edit)? }),
         .EditMediaList { edit } => .Some(.EditMediaList { edit: media_list_inverse(show, edit)? }),

@@ -85,6 +85,21 @@ test "browser host: only an accepted loss of the sandbox runs a bare page, and a
     }
 }
 
+test "browser host: a helper learns which hosts its page may use, and of the sound server only with sound" {
+    for audio in [false, true] {
+        provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+            let grant = test_grant(7)
+            grant.audio = audio
+            grant.hosts = ["*.cdn.example", "10.0.0.5"]
+            let b = linux_isolates(grant, BrowserSettings { sound: .Some("unix:/run/native") })?
+            turns(mut b, 0)
+            assert setting(1, BROWSER_ENV_HOSTS) == .Some("overlay.example,*.cdn.example,10.0.0.5")
+            assert setting(1, BROWSER_ENV_SOUND) == (if audio { .Some("unix:/run/native") } else { .None })
+            assert b.shutdown()
+        }
+    }
+}
+
 test "browser host: private opens the page's own port and named places, never the rest of the machine" {
     provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
         let grant = test_grant(7)

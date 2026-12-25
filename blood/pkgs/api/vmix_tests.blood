@@ -130,3 +130,26 @@ test "vMix parser bounds are enforced at and above boundaries" {
     let too_long_query = "x".repeat(MAX_HTTP_QUERY_BYTES + 1)
     assert parse_error_eq(too_long_query, VmixParseError.QueryTooLong)
 }
+
+test "vMix replay: an event that was just changed is read as changed until the status shows it, for one second" {
+    let row = freemix.protocol.ReplayEventStatus { id: 3, name: "Goal", in_frame: 1, out_frame: 9, angles: [freemix.protocol.WireInputId { value: 1 }], complete: true }
+    let other = freemix.protocol.ReplayEventStatus { id: 4, ..row.clone() }
+    let next = freemix.protocol.ReplayEventStatus { name: "Goal 2", ..row.clone() }
+    let presets = VmixPresets.new()
+    presets.expect(next.clone(), 100)
+    let seen = [row.clone(), other.clone()].to_vec()
+    presets.look_ahead(mut seen, 1_099)
+    assert seen == [next.clone(), other.clone()] && presets.replay_ahead.len() == 1
+    // The status has it: nothing is kept.
+    presets.look_ahead(mut seen, 1_099)
+    assert presets.replay_ahead.is_empty()
+    // It was refused by the desk, or the event is gone.
+    presets.expect(next.clone(), 100)
+    let late = [row.clone()].to_vec()
+    presets.look_ahead(mut late, 1_100)
+    assert late == [row.clone()] && presets.replay_ahead.is_empty()
+    presets.expect(next.clone(), 100)
+    let gone = [other.clone()].to_vec()
+    presets.look_ahead(mut gone, 101)
+    assert gone == [other] && presets.replay_ahead.is_empty()
+}

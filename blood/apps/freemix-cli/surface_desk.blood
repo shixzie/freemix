@@ -15,7 +15,7 @@ pub enum SurfaceCall {
     Edit(freemix.protocol.SurfaceDeskAction)
 }
 
-pub const SURFACE_USAGE: str = "surface [list] | surface learn MIDI-NAME [SECONDS] | surface profile NAME ID MIDI-NAME [operator] [skip=N] | surface device ID MIDI-NAME audio|replay|operator | surface remove ID | surface bind ID KIND CONTROL TARGET [touch=C] [motor] [style=S] [on=N] [preview=N] [off=N] | surface unbind ID KIND CONTROL"
+pub const SURFACE_USAGE: str = "surface [list] | surface learn MIDI-NAME [SECONDS] | surface refresh | surface profile NAME ID MIDI-NAME [operator] [skip=N] | surface device ID MIDI-NAME audio|replay|operator | surface brightness ID 1-100 | surface remove ID | surface bind ID KIND CONTROL TARGET [touch=C] [motor] [style=S] [on=N] [preview=N] [off=N] | surface unbind ID KIND CONTROL"
 
 priv const SURFACE_LEARN_SECONDS: u64 = 5
 
@@ -60,7 +60,9 @@ pub fn parse_surface_words(words: [str]) -> SurfaceCall fails { CliUsageError } 
             }
             .Profile { version, profile: words[1].clone(), id: words[2].clone(), midi: words[3].clone(), operator, skip }
         }
+        "refresh" if count == 1 => .Refresh,
         "device" if count == 4 => .Device { version, id: words[1].clone(), midi: words[2].clone(), role: words[3].clone() },
+        "brightness" if count == 3 => .Brightness { version, id: words[1].clone(), percent: remote_number(words[2], "the brightness", 1, 100)?.to_u8() },
         "remove" if count == 2 => .Remove { version, id: words[1].clone() },
         "bind" => .Bind { version, row: surface_bind_words(words[1..])? },
         "unbind" if count == 4 => .Unbind { version, device: words[1].clone(), kind: words[2].clone(), control: words[3].clone() },
@@ -77,9 +79,10 @@ priv fn surface_versioned(action: freemix.protocol.SurfaceDeskAction, version: s
         .Bind { row, .. } => .Bind { version: v, row: row.clone() }
         .Unbind { device, kind, control, .. } => .Unbind { version: v, device: device.clone(), kind: kind.clone(), control: control.clone() }
         .Device { id, midi, role, .. } => .Device { version: v, id: id.clone(), midi: midi.clone(), role: role.clone() }
+        .Brightness { id, percent, .. } => .Brightness { version: v, id: id.clone(), percent }
         .Remove { id, .. } => .Remove { version: v, id: id.clone() }
         .Profile { profile, id, midi, operator, skip, .. } => .Profile { version: v, profile: profile.clone(), id: id.clone(), midi: midi.clone(), operator, skip }
-        .List { .. } | .Learn { .. } | .LearnEnd => action.clone()
+        .List { .. } | .Learn { .. } | .LearnEnd | .Refresh => action.clone()
     }
 }
 
@@ -206,7 +209,9 @@ priv fn surface_remote_help() -> str {
     let out: str = "\nControl surfaces of a running daemon, after freemix-cli remote <127.0.0.1:PORT>:\n"
     out.push("  ${SURFACE_USAGE}\n")
     out.push("  All need operator access and a daemon started with --control-surface FILE, where edits are kept.\n")
+    out.push("  refresh sends every lamp, display and motor its state again.\n")
     out.push("  learn listens while you move one control and prints its name; meanwhile that device moves nothing.\n")
+    out.push("  brightness is that of a Stream Deck, whose program freemix-surface-streamdeck stands beside freemixd.\n")
     out.push("  KIND is fader, button, lamp, encoder, wheel, pad or screen. A profile replaces the device with this ID.\n")
     out
 }
@@ -223,6 +228,7 @@ priv fn agent_surface_specs(mut out: Vec<AgentSpec>) {
         .Operator, "inspect", false, [agent_param("from", .Int { low: 0, high: 1_000 }, "First binding to return. Default 0.", true)]))
     out.push(agent_spec("surfaces.learn", "Listen to one device while the operator moves a control; read the result with surfaces.list. That device moves nothing until surfaces.learn with stop, or 30 seconds without a question.",
         .Operator, "media", true, [midi.clone(), agent_param("stop", .Flag, "True ends learning.", true)]))
+    out.push(agent_spec("surfaces.refresh", "Sends every lamp, display and motor of the controllers its state again, for one that was switched off or shows something wrong.", .Operator, "media", true, []))
     out.push(agent_spec("surfaces.bind", "Bind a control, or change what it does. Not in the project and not undoable.", .Operator, "media", true, [version.clone(), device.clone(), kind.clone(), control.clone(),
         agent_param("target", .Text { bytes: freemix.protocol.MAX_SURFACE_DESK_TEXT }, "Fader and encoder: strip.INPUT, bus.BUS, aux.1 to aux.7, group.1 to group.4 or master. Button: mute.master, mute.group.1, shortcut.ID or replay.play-pause. Lamp: on-air.INPUT, mute.strip.INPUT or recording. Wheel: jog or shuttle. Pad: input.INPUT."),
         agent_param("touch", .Text { bytes: 32 }, "Touch sensor of a fader.", true), agent_param("motor", .Flag, "The fader has a motor.", true),
@@ -230,6 +236,8 @@ priv fn agent_surface_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("surfaces.unbind", "Remove one binding.", .Operator, "media", true, [version.clone(), device.clone(), kind, control]))
     out.push(agent_spec("surfaces.device", "Add a MIDI device, or change the name or role of one.", .Operator, "media", true, [version.clone(), device.clone(), midi.clone(),
         agent_param("access", .Choice(["audio", "replay", "operator"]), "What its controls may reach: the mixer, the replay decks, or both and shortcuts.")]))
+    out.push(agent_spec("surfaces.brightness", "Set the brightness of a Stream Deck.", .Operator, "media", true, [version.clone(), device.clone(),
+        agent_param("percent", .Int { low: 1, high: 100 }, "Percent of full brightness.")]))
     out.push(agent_spec("surfaces.remove", "Remove a device with all its bindings.", .Operator, "media", true, [version.clone(), device.clone()]))
     out.push(agent_spec("surfaces.profile", "Set a device up with a ready-made layout for the show's first inputs. Replaces everything bound on this device ID.", .Operator, "media", true, [version, device, midi,
         agent_param("profile", .Text { bytes: 32 }, "Name from profiles of surfaces.list."), agent_param("operator", .Flag, "Also transport, jog and shortcuts.", true),
@@ -245,11 +253,13 @@ priv fn agent_surface_plan(path: str, args: std.json.Value, id: str) -> AgentPla
     }
     let action: freemix.protocol.SurfaceDeskAction = match path {
         "surfaces.learn" => if agent_optional_flag(args, "stop")? { .LearnEnd } else { .Learn { midi: agent_text(args, "midi")? } }
+        "surfaces.refresh" => .Refresh
         "surfaces.bind" => .Bind { version: agent_text(args, "version")?, row: freemix.protocol.SurfaceDeskRow {
             device: agent_text(args, "device")?, kind: agent_text(args, "kind")?, control: agent_text(args, "control")?, target: agent_text(args, "target")?,
             touch: agent_optional_text(args, "touch")?, motor: agent_optional_flag(args, "motor")?, style: agent_optional_text(args, "style")? } }
         "surfaces.unbind" => .Unbind { version: agent_text(args, "version")?, device: agent_text(args, "device")?, kind: agent_text(args, "kind")?, control: agent_text(args, "control")? }
         "surfaces.device" => .Device { version: agent_text(args, "version")?, id: agent_text(args, "device")?, midi: agent_text(args, "midi")?, role: agent_text(args, "access")? }
+        "surfaces.brightness" => .Brightness { version: agent_text(args, "version")?, id: agent_text(args, "device")?, percent: agent_small(args, "percent")?.to_u8() }
         "surfaces.remove" => .Remove { version: agent_text(args, "version")?, id: agent_text(args, "device")? }
         "surfaces.profile" => .Profile { version: agent_text(args, "version")?, profile: agent_text(args, "profile")?, id: agent_text(args, "device")?, midi: agent_text(args, "midi")?,
             operator: agent_optional_flag(args, "operator")?, skip: if agent_has(args, "skip") { agent_small(args, "skip")? } else { 0 } }

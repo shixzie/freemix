@@ -84,8 +84,13 @@ priv fn vmix_audio(mut job: VmixJob) needs { freemix.ingress.Authority, freemix.
                 bus = vmix_bus_of(level[0..at].clone())?
                 level = level[at + 1..level.len()].clone()
             }
-            if bus == 0 { fail vmix_bad("the Master send has no level of its own") }
+            if bus == 0 { return job.set_strip(input, .MasterLevel { level_millidb: vmix_volume(level)? })? }
             job.set_strip(input, .AuxSend { aux: bus, change: .Level { level_millidb: vmix_volume(level)? } })?
+        }
+        .InputGain(side) => {
+            let gain = (vmix_number(job.value()?, 0, 24)? / 1_000).to_i32()
+            let now = job.strip(input)?.levels ?? freemix.protocol.MixerStripLevels {}
+            job.set_strip(input, .InputGain { left_millidb: if side == .Some(1) { now.left_millidb } else { gain }, right_millidb: if side == .Some(0) { now.right_millidb } else { gain } })?
         }
         _ => fail ApiError.Internal { detail: "not an audio function" },
     }
@@ -167,9 +172,9 @@ priv fn vmix_stream(mut job: VmixJob, want: VmixWant) needs { freemix.ingress.Au
     vmix_outputs(mut job, want, outputs, running)?
 }
 
-priv fn vmix_iso(mut job: VmixJob, want: VmixWant) needs { freemix.server.IsoHost } fails { ApiError } {
+priv fn vmix_iso(mut job: VmixJob, want: VmixWant) needs { freemix.server.ShowHost } fails { ApiError } {
     if !(job.caller.role is .Admin | .Operator) { fail vmix_denied("not authorized to record") }
-    let .Some(.Ok(status)) = freemix.server.IsoHost.read_iso(job.caller, freemix.protocol.IsoDeskRequest { request_id: VMIX_READ.clone() })
+    let .Some(.Ok(status)) = freemix.server.ShowHost.read_iso(job.caller, freemix.protocol.IsoDeskRequest { request_id: VMIX_READ.clone() })
         else { fail vmix_unavailable("no camera is granted for ISO recording") }
     let on = status.pending || status.state is .Recording
     let next = want.after(on)
@@ -179,7 +184,7 @@ priv fn vmix_iso(mut job: VmixJob, want: VmixWant) needs { freemix.server.IsoHos
     }
     let id = job.next_id()
     let request = freemix.protocol.IsoControlRequest { request_id: id.clone(), idempotency_key: id, expected_revision: .None, deadline_ms: .None, command }
-    match freemix.server.IsoHost.control_iso(job.caller, request, job.now_ms) {
+    match freemix.server.ShowHost.control_iso(job.caller, request, job.now_ms) {
         .Some(result) => job.settle(result)?,
         .None => fail vmix_unavailable("no ISO service"),
     }
@@ -516,6 +521,13 @@ priv fn vmix_grade(mut job: VmixJob, part: VmixGrade) needs { freemix.ingress.Au
     match part {
         // -1 is grey and 0 the original in vMix.
         .Saturation => values.saturation = ((vmix_number(text, -1, 1)? + 1_000_000) / 1_000).to_u32(),
+        // -1 to 1 is half a turn of the color circle either way.
+        .Hue => {
+            let turn = (vmix_number(text, -1, 1)? * freemix.color.MAX_DEPTH_HUE_TURN.to_i64() / 1_000_000).to_i16()
+            let hues = depth.hues ?? freemix.color.GradeHueCurves {}
+            hues.hue_hue = if turn == 0 { .None } else { freemix.color.GradeHueCurve.new([freemix.color.HuePoint { position: 0, value: turn }]) }
+            depth.hues = if hues == (freemix.color.GradeHueCurves {}) { .None } else { .Some(hues) }
+        }
         .Lift(tint) => wheels.lift = vmix_tinted(wheels.lift, tint, vmix_number(text, -1, 1)?.to_i32()),
         .Gain(tint) => wheels.gain = vmix_tinted(wheels.gain, tint, vmix_number(text, 0, 2)?.to_i32()),
         // Our wheel is an exponent: brighter midtones are a smaller one.
@@ -559,6 +571,20 @@ priv fn vmix_data_row(mut job: VmixJob, step: VmixPage) needs { freemix.server.P
         if parts.len() < 2 { fail vmix_bad("Value ends with a row, from 0") }
         row = vmix_whole(parts[parts.len() - 1], 0, 1_000_000)?
     }
+    vmix_move_row(mut job, .Some(parts[0].clone()), .None, step, row)?
+}
+
+/// The prepared texts of a title are the rows of the data source that fills it.
+priv fn vmix_title_row(mut job: VmixJob, step: VmixPage) needs { freemix.server.ProductionHost } fails { ApiError } {
+    if job.caller.web || !job.caller.role.allows_edit() { fail vmix_denied("not authorized to change data rows") }
+    let input = job.input()?
+    let row = if step is .Select { vmix_whole(job.value()?, 0, 1_000_000)? } else { 0u64 }
+    vmix_move_row(mut job, .None, .Some(input), step, row)?
+}
+
+/// The mapping with this name or for this title.
+priv fn vmix_move_row(mut job: VmixJob, name: Option<str>, input: Option<freemix.protocol.WireInputId>, step: VmixPage, row: u64)
+    needs { freemix.server.ProductionHost } fails { ApiError } {
     let id = job.next_id()
     let start: u32 = 0
     for _ in 0..VMIX_PAGES {
@@ -566,7 +592,8 @@ priv fn vmix_data_row(mut job: VmixJob, step: VmixPage) needs { freemix.server.P
             freemix.protocol.FeedDeskRequest { request_id: VMIX_READ.clone(), ask: .Mappings { start } }) else { fail vmix_unavailable("there is no data source") }
         let .Mappings { total, rows, .. } = page.reply else { fail vmix_unavailable("there is no data source") }
         for found in rows {
-            if found.id != parts[0] && found.source != parts[0] { continue }
+            let right = match name { .Some(wanted) => found.id == wanted || found.source == wanted, .None => input == .Some(found.input) }
+            if !right { continue }
             let .Some(detail) = found.detail else { fail vmix_unavailable("the data source cannot be read") }
             let .Some(generation) = detail.generation else { fail vmix_unavailable("the data source is not ready") }
             let change: freemix.protocol.FeedDeskChange = match step {
@@ -584,7 +611,10 @@ priv fn vmix_data_row(mut job: VmixJob, step: VmixPage) needs { freemix.server.P
         start += rows.len().to_u32()
         if rows.is_empty() || start >= total { break }
     }
-    fail vmix_bad("there is no data source named ${parts[0]}")
+    match name {
+        .Some(wanted) => fail vmix_bad("there is no data source named ${wanted}"),
+        .None => fail vmix_unavailable("no data source fills this title"),
+    }
 }
 
 priv fn vmix_browser(mut job: VmixJob, act: VmixBrowserAct) needs { freemix.server.ProductionHost } fails { ApiError } {
@@ -612,8 +642,8 @@ priv fn vmix_browser(mut job: VmixJob, act: VmixBrowserAct) needs { freemix.serv
 // ---- Cameras -------------------------------------------------------------------------------
 
 fn VmixJob.camera(job: VmixJob, input: freemix.protocol.WireInputId) -> (freemix.protocol.PtzTarget, u64)
-    needs { freemix.server.PtzHost } fails { ApiError } {
-    let status = match freemix.server.PtzHost.ptz_read(job.caller, freemix.protocol.PtzDeskRequest { request_id: VMIX_READ.clone() }, job.now_ms) {
+    needs { freemix.server.ShowHost } fails { ApiError } {
+    let status = match freemix.server.ShowHost.ptz_read(job.caller, freemix.protocol.PtzDeskRequest { request_id: VMIX_READ.clone() }, job.now_ms) {
         .Ok(status) => status,
         .Err(_) => fail vmix_unavailable("there is no PTZ camera"),
     }
@@ -621,15 +651,15 @@ fn VmixJob.camera(job: VmixJob, input: freemix.protocol.WireInputId) -> (freemix
     fail vmix_unavailable("the input has no PTZ camera")
 }
 
-fn VmixJob.move_camera(mut job: VmixJob, command: freemix.protocol.PtzCommand) needs { freemix.server.PtzHost } fails { ApiError } {
+fn VmixJob.move_camera(mut job: VmixJob, command: freemix.protocol.PtzCommand) needs { freemix.server.ShowHost } fails { ApiError } {
     if !job.caller.role.allows_transition() { fail vmix_denied("not authorized to move cameras") }
     let request = freemix.protocol.PtzControlRequest { request_id: job.next_id(), expected_revision: .None, deadline_ms: .None, command }
-    job.settle(freemix.server.PtzHost.ptz_control(job.caller, request, job.now_ms))?
+    job.settle(freemix.server.ShowHost.ptz_control(job.caller, request, job.now_ms))?
 }
 
 /// A camera stops by itself after a second, so that a lost client cannot leave
 /// it turning. A longer move needs the function again.
-priv fn vmix_ptz_drive(mut job: VmixJob, axes: [i32; 4]) needs { freemix.server.PtzHost } fails { ApiError } {
+priv fn vmix_ptz_drive(mut job: VmixJob, axes: [i32; 4]) needs { freemix.server.ShowHost } fails { ApiError } {
     let input = job.input()?
     let speed = (vmix_number(job.text("Value") ?? "1", 0, 1)? / 1_000).to_i32()
     let (target, serial) = job.camera(input)?
@@ -637,12 +667,54 @@ priv fn vmix_ptz_drive(mut job: VmixJob, axes: [i32; 4]) needs { freemix.server.
         focus: axes[3] * speed, hold_ms: freemix.protocol.PTZ_MAX_HOLD_MS })?
 }
 
-priv fn vmix_ptz(mut job: VmixJob) needs { freemix.server.PtzHost } fails { ApiError } {
+priv fn vmix_ptz(mut job: VmixJob) needs { freemix.server.ShowHost } fails { ApiError } {
     let input = job.input()?
     if job.call.op is .PtzStop { return job.move_camera(.Stop { input })? }
     let (target, _) = job.camera(input)?
+    if job.call.op is .PtzHome { return job.move_camera(.Home { target })? }
     if job.call.op is .PtzFocus(auto) { return job.move_camera(.Focus { target, auto })? }
     job.move_camera(.Recall { target, slot: vmix_whole(job.value()?, 0, 100)?.to_u16() })?
+}
+
+/// Where the camera stands. It must have come to rest: a place read on the way
+/// would not be the one that the operator sees.
+fn VmixJob.camera_place(job: VmixJob, input: freemix.protocol.WireInputId) -> freemix.protocol.WireCameraPlace
+    needs { freemix.server.ShowHost } fails { ApiError } {
+    let status = match freemix.server.ShowHost.ptz_read(job.caller, freemix.protocol.PtzDeskRequest { request_id: VMIX_READ.clone() }, job.now_ms) {
+        .Ok(status) => status,
+        .Err(_) => fail vmix_unavailable("there is no PTZ camera"),
+    }
+    for row in status.cameras {
+        if row.input != input { continue }
+        if row.position is .Some(at) && row.settled == .Some(true) { return .At { pan: at.pan, tilt: at.tilt, zoom: at.zoom } }
+        fail vmix_unavailable(if row.state is .Ready { "the PTZ camera is still moving" } else { "the PTZ camera is not answering" })
+    }
+    fail vmix_unavailable("the input has no PTZ camera")
+}
+
+/// The camera belongs to the input that the virtual one shows in the end.
+priv fn vmix_ptz_place(mut job: VmixJob, act: VmixPtzPlace) needs { freemix.ingress.Authority, freemix.server.ShowHost } fails { ApiError } {
+    let named = job.input()?
+    let camera = named
+    let kept: Option<freemix.protocol.WireCameraPlace> = .None
+    for row in job.snapshot.inputs {
+        if row.input != named { continue }
+        if row.shows is .Some(source) { camera = source }
+        if row.look is .Some(look) { kept = look.camera }
+    }
+    if act is .Go {
+        let .Some(.At { pan, tilt, zoom }) = kept else { fail vmix_unavailable("the input has no camera position; make one with PTZCreateVirtualInput") }
+        let (target, _) = job.camera(camera)?
+        return job.move_camera(.Place { target, pan, tilt, zoom })?
+    }
+    vmix_may_edit(job)?
+    let place = job.camera_place(camera)?
+    let input = named
+    if act is .New {
+        input = vmix_free_input(job)?
+        job.send(.Inputs { operation: .Create { input, name: vmix_free_name(job, camera, "Position"), source: .Virtual { input: camera } } })?
+    } else if camera == named { fail vmix_unavailable("only a virtual input keeps a camera position") }
+    job.send(.Inputs { operation: .Look { input, look: freemix.protocol.WireInputLook { camera: .Some(place) } } })?
 }
 
 /// Fires the shortcut that has this key without a modifier. Nothing is typed.

@@ -701,6 +701,7 @@ pub fn help_text() -> str {
     out.push("    --native-media, --live-lan-listen <address:port>, --hls-listen <127.0.0.1:port>,\n")
     out.push("    --record-program[-2] <movie>, --record-output[-2] <id>,\n")
     out.push("    --record-segment-seconds[-2] <n>, --record-bitrate-kbps[-2] <n>,\n")
+    out.push("    --record-keyframe-seconds <1 or 2>,\n")
     out.push("    --record-audio-bitrate-kbps[-2] <n>, --record-wav, --record-on-start,\n")
     out.push("    --record-fallback-dir <dir>, --allow-stream <id>, --allow-capture <id>,\n")
     out.push("    --allow-network-input <id>, --videotoolbox, --web-state-dir <dir>,\n")

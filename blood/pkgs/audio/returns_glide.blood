@@ -495,10 +495,6 @@ pub fn StripChainGlide.progress_millionths(g: StripChainGlide) -> u64 {
     (g.elapsed_frames * 1_000_000) / g.ramp_frames
 }
 
-priv fn glide_lerp_f64(a: f64, b: f64, t: f64) -> f64 {
-    a + (b - a) * t
-}
-
 priv fn glide_lerp_hz(a: u64, b: u64, t: f64) -> u64 {
     if a == b { return a }
     let af = if a < 1 { 1.0f64 } else { a.to_f64() }

@@ -1,0 +1,11 @@
+/// `freemix-confine-probe`: hostile helpers for `freemix.confine`, and the parent that starts them. For evidence only.
+Package {
+    name: "freemix-confine-probe"
+    src: "."
+    entry: "freemix_confine_probe.main"
+    ffi: Ffi { symbols: ["syscall"] }
+    deps: [
+        Dep { name: "freemix.confine", allow_ffi: true }
+        Dep { name: "freemix.process", allow_ffi: true }
+    ]
+}

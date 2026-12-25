@@ -290,6 +290,9 @@ pub struct ReplayEventStatus {
     @std.Json(omit_empty: true) pub keeper: Option<bool> = .None,
     @std.Json(omit_empty: true) pub bins: Vec<u32> = [],
     @std.Json(omit_empty: true) pub loose: Vec<ReplayLooseAngle> = [],
+    /// Those that play after the main one.
+    @std.Json(omit_empty: true) pub more_angles: Vec<WireInputId> = [],
+    @std.Json(omit_empty: true) pub angle_texts: Vec<ReplayAngleText> = [],
 }
 
 /// One server event list as clients see it.
@@ -882,6 +885,8 @@ pub struct ReelStatusMessage {
     pub reels: Vec<ReelStatus>,
     pub exports: Vec<ReelExportStatus>,
     @std.Json(omit_empty: true) pub library: Option<ReelLibraryPart> = .None,
+    /// The disk for exports cannot replace a file safely: another program that writes the same name at the same moment can lose its file.
+    @std.Json(omit_empty: true) pub unsafe_disk: Option<bool> = .None,
 }
 
 pub fn ReelStatusMessage.validate(msg: ReelStatusMessage) -> () fails { WireError } {

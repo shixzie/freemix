@@ -1,0 +1,44 @@
+namespace freemix.record
+
+priv fn sg_log() -> SessionLog {
+    let log = SessionLog.begin("20261224T101112Z-7-1", 100, 1_000_000, 0, 30, 1) ?? { assert false; return sg_log() }
+    let take = log.open(SessionOpening { role: .Program { recorder: 1 }, path: "/rec/a.mp4" }, 100, true)
+    // Show frames 110 and 111 never reached the recorder.
+    for n in 0u64..40 { if n != 10 && n != 11 { log.note(take, 100 + n, false, false) } }
+    log
+}
+
+test "session gaps: what a slow disk left out is named, and moves nothing else" {
+    let log = sg_log()
+    let piece = SessionPiece { path: "/rec/a.mp4", frames: .Some(38), size: .Some(9) }
+    // A recording is not listed before its file is there.
+    assert log.directories().is_empty() && log.manifest("/rec", false).files.is_empty() && !log.is_empty()
+    log.show(0)
+    assert log.directories() == ["/rec"]
+    log.close(0, "stopped")
+    // Eight frames of the recording's own time are missing after its first six.
+    log.found(0, [piece], true, false, [(6u64, 8u64)])
+    let m = log.manifest("/rec", true)
+    check_session(m)?
+    let f = m.files[0]
+    assert f.state == .Incomplete && f.reason == .Some("recording_gap") && f.frames == .Some(38) && f.end == .Some(40)
+    assert f.gaps.contains(SessionGap { kind: .FramesMissing, start: 10, end: 12 })
+    // Places 6 to 13 of the file are session frames 6 to 9 and 12 to 15.
+    assert f.gaps.contains(SessionGap { kind: .RecordingGap, start: 6, end: 16 })
+    assert decode_session(encode_session(m))? == m
+}
+
+test "session gaps: after a kill the gaps come from the disk" {
+    let log = sg_log()
+    log.show(0)
+    log.found(0, [SessionPiece { path: "/rec/a.mp4", frames: .Some(20) }], false, false, [(3u64, 2u64)])
+    let m = log.manifest("/rec", false)
+    check_session(m)?
+    assert m.files[0].state == .Recording && m.files[0].gaps.contains(SessionGap { kind: .RecordingGap, start: 3, end: 5 })
+    let found = SessionTakeFound { take: 1, pieces: [SessionPiece { path: "/rec/a.mp4", frames: .Some(38) }], holes: [(3u64, 2u64), (20u64, 4u64)] }
+    let fixed = repair_session(m, [found], "/rec")
+    check_session(fixed)?
+    let gaps = fixed.files[0].gaps.clone()
+    gaps.retain { g => g.kind == .RecordingGap }
+    assert gaps == [SessionGap { kind: .RecordingGap, start: 3, end: 5 }, SessionGap { kind: .RecordingGap, start: 22, end: 26 }]
+}

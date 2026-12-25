@@ -395,11 +395,13 @@ pub struct MediaListItem {
     pub title: Option<str> = Option.None
     pub mark_in: u64 = 0
     pub mark_out: Option<u64> = Option.None
+    /// How this item comes in. Without it, as the list's options say.
+    @std.Json(omit_empty: true) pub transition: Option<MediaListTransition> = Option.None
 }
 
 impl std.Default for MediaListItem {
     fn default() -> Self {
-        MediaListItem { id: 1, asset_uri: "", title: Option.None, mark_in: 0, mark_out: Option.None }
+        MediaListItem { id: 1, asset_uri: "", title: Option.None, mark_in: 0, mark_out: Option.None, transition: Option.None }
     }
 }
 
@@ -466,29 +468,45 @@ pub fn splitmix64_next(state: u64) -> u64 {
 }
 
 @overflow(wrap)
-pub fn media_list_play_order(len: u64, seed: Option<u64>, cycle: u64) -> Vec<u64>
+priv fn media_list_shuffle(len: u64, seed: u64, cycle: u64) -> Vec<u64>
     ensures { result => result.len() == len } {
     let order: Vec<u64> = []
     for i in 0..len { order.push(i) }
-    match seed {
-        .None => order,
-        .Some(seed_value) => {
-            let state = seed_value ^ (cycle * 0xD1B5_4A32_D192_ED03)
-            let s = state
-            let index = len
-            while index > 1 {
-                index -= 1
-                // The generator advances its counter by the Weyl increment;
-                // the mixed output selects an item but is never the next seed.
-                let pick = splitmix64_next(s) % (index + 1)
-                s += 0x9E37_79B9_7F4A_7C15
-                let a = order[index]
-                order[index] = order[pick]
-                order[pick] = a
-            }
-            order
-        },
+    let s = seed ^ (cycle * 0xD1B5_4A32_D192_ED03)
+    let index = len
+    while index > 1 {
+        index -= 1
+        // The generator advances its counter by the Weyl increment;
+        // the mixed output selects an item but is never the next seed.
+        let pick = splitmix64_next(s) % (index + 1)
+        s += 0x9E37_79B9_7F4A_7C15
+        let a = order[index]
+        order[index] = order[pick]
+        order[pick] = a
     }
+    order
+}
+
+/// Every place once. A shuffled pass never starts with what ended the pass
+/// before it, and depends only on the seed and the cycle, so that a restart
+/// goes on in the same order.
+pub fn media_list_play_order(len: u64, seed: Option<u64>, cycle: u64) -> Vec<u64>
+    ensures { result => result.len() == len } {
+    let .Some(value) = seed else {
+        let order: Vec<u64> = []
+        for i in 0..len { order.push(i) }
+        return order
+    }
+    // Two items can only alternate.
+    if len <= 2 { return media_list_shuffle(len, value, 0) }
+    let order = media_list_shuffle(len, value, cycle)
+    // Trading the first two leaves the last alone, so the pass before needs no look at its own.
+    if cycle > 0 && media_list_shuffle(len, value, cycle - 1)[len - 1] == order[0] {
+        let first = order[0]
+        order[0] = order[1]
+        order[1] = first
+    }
+    order
 }
 
 pub fn MediaList.active_item(list: MediaList) -> Option<MediaListItem> {
@@ -496,6 +514,12 @@ pub fn MediaList.active_item(list: MediaList) -> Option<MediaListItem> {
         if item.id == list.active { return Option.Some(item.clone()) }
     }
     Option.None
+}
+
+/// How an item comes in: its own transition, or else the list's.
+pub fn MediaList.transition_into(list: MediaList, item: u32) -> MediaListTransition {
+    for row in list.items { if row.id == item { return row.transition ?? list.options.transition } }
+    list.options.transition
 }
 
 pub fn MediaList.play_order(list: MediaList) -> Vec<u32> {
@@ -542,7 +566,10 @@ pub fn MediaList.forward(list: MediaList, automatic: bool) -> Option<MediaListSt
             return .Some(MediaListStep { item: list.items[next[0]].id, cycle, playing: true })
         }
         if automatic && list.options.auto_first {
-            return .Some(MediaListStep { item: order[0], cycle: list.cycle, playing: false })
+            // A shuffled list waits at the start of another pass, not of the same one.
+            let cycle = if list.options.shuffle_seed.is_some() { list.cycle.wrapping_add(1) } else { list.cycle }
+            let next = media_list_play_order(order.len(), list.options.shuffle_seed, cycle)
+            return .Some(MediaListStep { item: list.items[next[0]].id, cycle, playing: false })
         }
         return .None
     }
@@ -621,6 +648,9 @@ pub fn validate_media_list_items(items: [MediaListItem]) -> () fails { ModelErro
             if out <= item.mark_in || out > 4_294_967_295u64 {
                 fail ModelError.OutOfRange { field: "media_lists.items" }
             }
+        }
+        if item.transition is .Some(own) && !own.is_valid() {
+            fail ModelError.OutOfRange { field: "media_lists.transition" }
         }
         i += 1
     }
@@ -1596,6 +1626,8 @@ pub enum ProductionClockKind {
     ReplayDeck { deck: Option<u8> = Option.None, remaining: bool = false }
     Recorder { slot: u8 }
     IsoTake
+    /// Time on air of a stream target, reconnects included.
+    Stream { target: u64 }
 }
 
 impl std.Default for ProductionClockKind {

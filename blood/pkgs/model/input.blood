@@ -125,7 +125,7 @@ pub fn CaptureConfig.validate(capture: CaptureConfig) -> () fails { ModelError }
     }
     if pixel_format_subsampled(capture.pixel_format) {
         match capture.pixel_format {
-            .Nv12 | .I420 | .P010 => {
+            .Nv12 | .I420 | .P010 | .P210 => {
                 if capture.width % 2 != 0 || capture.height % 2 != 0 {
                     fail ModelError.FormatMismatch { field: "kind.device.capture.format" }
                 }
@@ -450,6 +450,8 @@ pub struct SlideshowConfig {
     pub seed: Option<u64> = Option.None
     /// Ken Burns moves, taken in turn by the slides. Empty keeps them still.
     @std.Json(omit_empty: true) pub motions: Vec<SlideshowMotion> = []
+    /// Small pictures for whoever presents. None: names instead when there are very many slides.
+    @std.Json(omit_empty: true) pub thumbnails: Option<bool> = Option.None
 }
 
 impl std.Default for SlideshowConfig {
@@ -464,6 +466,7 @@ impl std.Default for SlideshowConfig {
             loop_list: true,
             seed: Option.None,
             motions: [],
+            thumbnails: Option.None,
         }
     }
 }
@@ -787,6 +790,8 @@ pub enum InputKind {
         effects: Vec<LayerEffect> = []
         opacity: u8 = 255
         mask: Option<RectMask> = Option.None
+        @std.Json(omit_empty: true) place: Option<PicturePlace> = Option.None
+        @std.Json(omit_empty: true) camera: Option<CameraPlace> = Option.None
     }
     MixFeed(MixFeed)
     Title {
@@ -996,6 +1001,8 @@ pub enum InputSourceSpec {
     ScreenCapture { @std.Json(default: true) config: ScreenCaptureConfig }
     Replay
     MixFeed { feed: MixFeed = MixFeed.Program }
+    /// Shows another input of the show with a look of its own.
+    Alias { target: freemix.types.InputId = freemix.types.InputId { value: 1 } }
 }
 
 impl std.Default for InputSourceSpec {
@@ -1057,7 +1064,7 @@ pub fn InputSourceSpec.validate(spec: InputSourceSpec) -> () fails { ModelError 
             }
         },
         .ScreenCapture { config } => { config.validate()? },
-        .Replay | .MixFeed { .. } => {},
+        .Replay | .MixFeed { .. } | .Alias { .. } => {},
     }
 }
 

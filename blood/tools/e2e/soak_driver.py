@@ -324,8 +324,8 @@ class Operator:
         to = self.pick()
         now = ask("show.get") if self.dice.random() < 0.3 else None
         if now and str(now.get("desiredPreview")) != str(to):
-            done = program("const s = await fm.show.get({}); const a = await fm.switcher.preview({ input: \"%d\", project: s.project, log: s.log, revision: s.revision, retryKey: \"KEYa\" }); "
-                           "const b = await fm.switcher.cut({ project: s.project, log: s.log, revision: a.revision, retryKey: \"KEYb\" }); return b.revision;" % to)
+            done = program("const s = await tools.show.get({}); const a = await tools.switcher.preview({ input: \"%d\", project: s.project, log: s.log, revision: s.revision, retryKey: \"KEYa\" }); "
+                           "const b = await tools.switcher.cut({ project: s.project, log: s.log, revision: a.revision, retryKey: \"KEYb\" }); return b.revision;" % to)
         else:
             done = arm(to) and act("switch", "switcher.cut")
         if done:

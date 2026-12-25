@@ -35,12 +35,18 @@ pub struct MicDeskGroup {
     pub name: str = "Microphones"
     pub enabled: bool = true
     pub response_us: u64 = 30_000
+    /// How quickly a microphone opens. `None` is a group from before there
+    /// was an attack: it opens at `response_us`.
+    @std.Json(omit_empty: true) pub attack_us: Option<u64> = Option.None
     pub hold_us: u64 = 300_000
     pub threshold_millidb: i64 = -50_000
     pub priority_duck_millidb: i64 = -20_000
     pub hold_last: bool = true
     pub members: Vec<MicDeskMember> = []
 }
+
+/// The attack of a new group.
+pub const NEW_MIC_DESK_ATTACK_US: u64 = 5_000
 
 /// Also the daemon's launch setting, as JSON.
 @derive(Eq, Show, std.Json)
@@ -66,6 +72,7 @@ pub fn MicDeskGroup.validate(g: MicDeskGroup) fails { WireError } {
     check_mic_number(g.number)?
     if !valid_label(g.name, MAX_MIC_DESK_NAME_BYTES) { fail bad_mic_desk("name") }
     if g.response_us < MIN_MIC_DESK_RESPONSE_US || g.response_us > MAX_MIC_DESK_RESPONSE_US { fail bad_mic_desk("response_us") }
+    if g.attack_us is .Some(us) && (us < MIN_MIC_DESK_RESPONSE_US || us > MAX_MIC_DESK_RESPONSE_US) { fail bad_mic_desk("attack_us") }
     if g.hold_us > MAX_MIC_DESK_HOLD_US { fail bad_mic_desk("hold_us") }
     if g.threshold_millidb < MIN_MIC_DESK_MILLIDB || g.threshold_millidb > 0 { fail bad_mic_desk("threshold_millidb") }
     if g.priority_duck_millidb < MIN_MIC_DESK_MILLIDB || g.priority_duck_millidb > 0 { fail bad_mic_desk("priority_duck_millidb") }

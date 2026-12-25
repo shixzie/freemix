@@ -72,6 +72,12 @@ for k, (what, processors, tones) in enumerate(STRIPS):
 file("burst.wav", "0.1*sin(2*PI*%d*t)*lt(mod(t,0.5),0.02)" % BURST)
 add(80, "Burst", {"Media": {"asset_uri": "asset://burst.wav"}}, {})
 add(81, "Echo", {"Alias": {"target": {"value": 80}, "crop": None, "effects": [], "opacity": 255}}, {"delay": {"enabled": True, "delay_us": DELAY_MS * 1000}})
+# One tone through two strips: alike they add up, and with the second one's polarity turned over nothing is left.
+ALIKE, TURNED = 3700, 4300
+for number, hz, turned in ((82, ALIKE, False), (84, TURNED, True)):
+    file("pair%d.wav" % number, "0.05*sin(2*PI*%d*t)" % hz)
+    add(number, "Pair %d" % number, {"Media": {"asset_uri": "asset://pair%d.wav" % number}}, {})
+    add(number + 1, "Other half %d" % number, {"Alias": {"target": {"value": number}, "crop": None, "effects": [], "opacity": 255}}, {"invert_polarity": turned})
 p["main_mix"] = {"desired_program": {"value": 1}, "desired_preview": {"value": 2}}
 p["settings"]["video"]["dims"] = {"width": 320, "height": 180}
 with open(bundle + "/project.json", "w") as f:
@@ -101,6 +107,10 @@ for what, _, tones in STRIPS:
         found[hz] = level(part, hz)
         check("%s: %d Hz of %.1f dB comes out at %.1f dB" % (what, hz, db, want), abs(found[hz] - want) <= off, "%.2f dB" % found[hz])
 check("8 dB more into the compressor are 2 dB more out of it", abs(found[1900] - found[2300] - 2) < 0.1, "%.2f dB" % (found[1900] - found[2300]))
+both, none = level(part, ALIKE), level(part, TURNED)
+one = 20 * math.log10(0.05)
+check("two strips of one tone add up to 6 dB more", abs(both - one - 6.02) <= 0.1, "%.2f dB" % (both - one))
+check("with the polarity of one turned over they cancel", none <= one - 60, "%.1f dB, one alone is %.1f dB" % (none, one))
 # The bursts, in steps of a millisecond through a window of two.
 piece = left[-4 * RATE:-1 * RATE]
 strength = [math.hypot(sum(piece[a + i] * math.sin(2 * math.pi * BURST * i / RATE) for i in range(96)), sum(piece[a + i] * math.cos(2 * math.pi * BURST * i / RATE) for i in range(96))) / 48 for a in range(0, len(piece) - 96, 48)]

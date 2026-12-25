@@ -1,0 +1,439 @@
+namespace freemixd_main
+
+// Where a web stream may lead. FFmpeg fetches whatever a playlist, a key line
+// or a redirect names, so a stranger's stream could ask this computer's other
+// services, its network or a cloud's metadata address for something. FFmpeg
+// therefore reaches http and https only through this proxy. It opens the
+// server that the input names, any public address, and what the operator
+// allowed with `--allow-stream-host`. A name is judged by what it resolves
+// to, and exactly that address is dialled.
+//
+// The proxy listens on this computer only. Its password is drawn at each start
+// and goes to FFmpeg's standard input with the address, never to an argument.
+
+pub const STREAM_HOST_HELP: str = "  --allow-stream-host HOST:PORT  another server on a private network that a web stream's playlist or redirect\n                                may name (repeat up to 32). Public servers and the input's own need no permission\n"
+
+priv const MAX_STREAM_HOSTS: u64 = 32
+priv const GATE_CONNECTIONS: u64 = 128
+priv const GATE_HEAD_BYTES: u64 = 16_384
+priv const GATE_PIPE_BYTES: u64 = 262_144
+/// From a connection to its whole request.
+priv const GATE_HEAD_MS: u64 = 5_000
+/// For one address. A name may have several.
+priv const GATE_DIAL_S: i64 = 3
+/// Neither side sent anything: longer than any input waits.
+priv const GATE_IDLE_MS: u64 = 610_000
+
+/// `raw` is the listener, or -1 without a gate.
+@derive(Eq)
+pub struct StreamGate {
+    raw: i32 = -1
+    port: u16 = 0
+    secret: str = ""
+    hosts: Vec<str> = []
+}
+
+/// Takes `--allow-stream-host` out of `args`.
+pub fn take_stream_host_options(args: Vec<str>) -> (Vec<str>, Vec<str>) fails { freemix.daemon_arguments.ArgError } {
+    let name = "--allow-stream-host"
+    let rest: Vec<str> = []
+    let hosts: Vec<str> = []
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at]
+        at += 1
+        if raw != name && !raw.starts_with("${name}=") { rest.push(raw.clone()); continue }
+        let value = if raw == name { at += 1; args.get_cloned(at - 1) ?? "" } else { raw[name.len() + 1..].clone() }
+        let .Some((host, port)) = gate_place(value, 0) else {
+            fail freemix.daemon_arguments.ArgError { message: "${name} needs HOST:PORT, such as 10.0.0.8:8080 or [fd00::8]:8080" }
+        }
+        if hosts.len() >= MAX_STREAM_HOSTS { fail freemix.daemon_arguments.ArgError { message: "${name} accepts ${MAX_STREAM_HOSTS} servers" } }
+        hosts.push("${host}:${port}")
+    }
+    (rest, hosts)
+}
+
+/// `HOST:PORT` in lower case. Without a port it is `usual`, unless that is 0.
+priv fn gate_place(text: str, usual: u16) -> Option<(str, u16)> {
+    let whole = std.text.ascii_lower_str(text)
+    let end = whole.len()
+    if whole.starts_with("[") {
+        let close: Option<u64> = (try std.text.find(whole, "]")).ok()
+        let .Some(at) = close else { return .None }
+        end = at + 1
+    } else {
+        for i in 0..whole.len() { if whole.byte(i) == ':' { end = i; break } }
+    }
+    let host = whole[..end].clone()
+    if host.is_empty() || host.len() > 255 { return .None }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_'
+        if !plain && !(host.starts_with("[") && (b == '[' || b == ']' || b == ':')) { return .None }
+    }
+    if end == whole.len() { return if usual == 0 { .None } else { .Some((host, usual)) } }
+    if whole.byte(end) != ':' { return .None }
+    let port = std.num.parse_u64(whole[end + 1..]) ?? 0
+    if port == 0 || port > 65_535 { return .None }
+    .Some((host, port.to_u16()))
+}
+
+/// Opens the gate if this launch may play network inputs.
+priv fn with_stream_gate(options: DaemonRuntimeOptions) -> DaemonRuntimeOptions needs { std.sys.Net, std.sys.Random } fails { WebError } {
+    let out = options.clone()
+    let wanted = options.admissions.file.is_some() || (options.native is .Some(native) && !native.network_inputs.is_empty())
+    if options.native.is_some() && wanted { out.stream_gate = open_stream_gate(options.stream_gate.hosts)? }
+    out
+}
+
+priv fn open_stream_gate(hosts: Vec<str>) -> StreamGate needs { std.sys.Net, std.sys.Random } fails { WebError } {
+    let broken = WebError { message: "could not open the gate for web streams" }
+    let bytes = std.sys.Random.bytes(32) catch { _ => fail broken }
+    if bytes.len() != 32 { fail broken }
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 }) catch { _ => fail broken }
+    let port: Option<u16> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        Option.Some(std.sys.Net.local_port(fd)?)
+    } catch { _ => Option.None }
+    let .Some(port) = port else {
+        std.sys.Net.close_quiet(move fd)
+        fail broken
+    }
+    StreamGate { raw: std.os.into_raw(move fd), port, secret: std.enc.hex_str(bytes.view_of()), hosts: hosts.clone() }
+}
+
+/// The proxy FFmpeg gets for this address; None for other protocols. It names
+/// the input's own server beside the password.
+pub fn StreamGate.way(g: StreamGate, url: str) -> Option<str> {
+    if g.raw < 0 { return .None }
+    let (rest, usual): (str, u16) = if url.starts_with("http://") { (url[7..].clone(), 80) } else if url.starts_with("https://") { (url[8..].clone(), 443) } else { return .None }
+    let slash: Option<u64> = (try std.text.find(rest, "/")).ok()
+    // A server the gate cannot read is refused there, never opened around it.
+    let place = if gate_place(rest[..slash ?? rest.len()].clone(), usual) is .Some((host, port)) { "${host}:${port}" } else { "" }
+    let own = std.enc.hex_str(std.bytes.of_str(place).view_of())
+    .Some("http://freemix:${g.secret}${own}@127.0.0.1:${g.port}")
+}
+
+@derive(Eq)
+priv enum GateAsk {
+    More
+    /// Answer with this status and hang up.
+    No(u16)
+    /// `head` is what the server gets first; empty for a tunnel.
+    Go { host: str, port: u16, own: str, head: str }
+}
+
+/// Reads one request to the proxy.
+priv fn gate_ask(text: str, secret: str) -> GateAsk {
+    let found: Option<u64> = (try std.text.find(text, "\r\n\r\n")).ok()
+    let .Some(end) = found else { return if text.len() >= GATE_HEAD_BYTES { .No(431) } else { .More } }
+    let lines = std.text.split(text[..end].clone(), "\r\n")
+    let words = std.text.split(lines[0], " ")
+    if words.len() != 3 { return .No(400) }
+    let own: Option<str> = .None
+    let head = ""
+    for i in 1..lines.len() {
+        let low = std.text.ascii_lower_str(lines[i])
+        if low.starts_with("proxy-authorization:") { own = gate_proof(lines[i][20..].clone(), secret); continue }
+        if low.starts_with("proxy-") || low.starts_with("connection:") { continue }
+        head.push(lines[i])
+        head.push("\r\n")
+    }
+    let .Some(own) = own else { return .No(407) }
+    if words[0] == "CONNECT" {
+        let .Some((host, port)) = gate_place(words[1], 0) else { return .No(400) }
+        return .Go { host, port, own, head: "" }
+    }
+    if words[0] != "GET" || !words[1].starts_with("http://") { return .No(405) }
+    let rest = words[1][7..].clone()
+    let slash: Option<u64> = (try std.text.find(rest, "/")).ok()
+    let cut = slash ?? rest.len()
+    let .Some((host, port)) = gate_place(rest[..cut].clone(), 80) else { return .No(400) }
+    let path = if cut == rest.len() { "/" } else { rest[cut..].clone() }
+    .Go { host, port, own, head: "GET ${path} HTTP/1.1\r\n${head}Connection: close\r\n\r\n" }
+}
+
+/// The input's own server, if the password is right.
+priv fn gate_proof(value: str, secret: str) -> Option<str> {
+    let text = std.text.trim(value)
+    if !text.starts_with("Basic ") || secret.len() != 64 { return .None }
+    let plain = std.enc.base64_decode_vec(std.bytes.of_str(text[6..]).view_of(), .Standard) catch { _ => return .None }
+    let said = std.text.from_utf8_slice(plain.view_of()) catch { _ => return .None }
+    let user = "freemix:"
+    if said.len() < user.len() + 64 || !said.starts_with(user) || !said.is_char_boundary(user.len() + 64) { return .None }
+    let off: u8 = 0
+    for i in 0..64 { off |= std.text.byte(said, user.len() + i) ^ std.text.byte(secret, i) }
+    if off != 0 { return .None }
+    let own = std.enc.hex_decode_vec(said[user.len() + 64..]) catch { _ => return .None }
+    let place = std.text.from_utf8(own) catch { _ => return .None }
+    .Some(place)
+}
+
+/// The addresses FFmpeg may open for `place`; empty refuses it.
+///
+/// What the input or the operator names may be on a private network. A name is
+/// not trusted with this computer itself or its link, though: whoever owns the
+/// name decides where it leads. For every other server one private address
+/// refuses them all.
+priv fn gate_allows(place: str, own: str, hosts: Vec<str>, addresses: Vec<std.sys.IpAddr>) -> Vec<std.sys.IpAddr> {
+    let named = place == own || (hosts.any { h => h == place })
+    let sure = place.starts_with("[") || place.starts_with("localhost:") || (try std.sys.IpAddr.parse(place[..std.text.find(place, ":") ?? 0])).is_ok()
+    let out: Vec<std.sys.IpAddr> = []
+    for ip in addresses {
+        if named && (sure || !gate_near(ip)) { out.push(ip); continue }
+        if named { continue }
+        if freemix.browser.is_private_ip(ip) { return [] }
+        out.push(ip)
+    }
+    out
+}
+
+/// This computer, or its link, where a cloud keeps its metadata.
+priv fn gate_near(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => gate_near_v4(a.octets()[0], a.octets()[1]),
+        .V6(a) => {
+            let o = a.octets()
+            let zero = true
+            for i in 0..10 { if o[i] != 0 { zero = false } }
+            if zero && ((o[10] == 0 && o[11] == 0) || (o[10] == 255 && o[11] == 255)) { return gate_near_v4(o[12], o[13]) }
+            o[0] == 254 && (o[1] & 192) == 128
+        },
+    }
+}
+
+priv fn gate_near_v4(a: u8, b: u8) -> bool { a == 0 || a == 127 || (a == 169 && b == 254) }
+
+priv struct GateJob { id: u64, host: str, port: u16, own: str }
+/// `raw` is a socket, or -1 for a refusal and -2 for a server that did not answer.
+priv struct GateDone { id: u64, raw: i32 }
+
+priv fn gate_dial(job: GateJob, hosts: Vec<str>) -> i32 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let bare = if job.host.starts_with("[") { job.host[1..job.host.len() - 1].clone() } else { job.host.clone() }
+    let found = std.sys.Dns.resolve(bare) catch { _ => return -2 }
+    let addresses: Vec<std.sys.IpAddr> = []
+    for text in found { if (try std.sys.IpAddr.parse(text)) is .Ok(ip) { addresses.push(ip) } }
+    let open = gate_allows("${job.host}:${job.port}", job.own, hosts, addresses)
+    if open.is_empty() {
+        // The server only: a path may be a key.
+        std.sys.Stdio.eprintln("freemixd: a web stream was kept from ${job.host}:${job.port}, which is not a public server (see --allow-stream-host)")
+        return -1
+    }
+    for i in 0..std.num.min(open.len(), 4u64) {
+        let made: Option<i32> = try {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.from_ip(open[i], job.port), .Some(std.os.Timespec { sec: GATE_DIAL_S, nsec: 0 }))?
+            Option.Some(std.os.into_raw(move fd))
+        } catch { _ => Option.None }
+        if made is .Some(raw) { return raw }
+    }
+    -2
+}
+
+priv fn gate_dialler(jobs: std.sync.Channel<GateJob>, done: std.sync.Channel<GateDone>, hosts: Vec<str>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    while (try jobs.recv()).ok() is .Some(job) {
+        let raw = gate_dial(job, hosts)
+        if done.try_send(GateDone { id: job.id, raw }).is_err() { gate_close(raw) }
+    }
+}
+
+priv struct GatePipe {
+    id: u64
+    near: i32
+    far: i32 = -1
+    since_ms: u64
+    moved_ms: u64
+    asked: bool = false
+    open: bool = false
+    tunnel: bool = false
+    head: str = ""
+    up: std.bytes.Bytes
+    down: std.bytes.Bytes
+    near_ended: bool = false
+    far_ended: bool = false
+    told: bool = false
+    leaving: bool = false
+    /// The server it asked for, and whose the input is.
+    job: Option<GateJob> = .None
+}
+
+/// Bytes read into `into`; None once the socket is finished.
+priv fn gate_read(raw: i32, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    if into.len() >= GATE_PIPE_BYTES { return .Some(0) }
+    let fd = std.os.from_raw(raw)
+    let got = try std.sys.Net.recv_upto(fd, mut into, std.num.min(65_536, GATE_PIPE_BYTES - into.len()))
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(0) => .None,
+        .Ok(n) => .Some(n),
+        .Err(e) => if e.kind is .WouldBlock { .Some(0) } else { .None },
+    }
+}
+
+priv fn gate_write(raw: i32, mut from: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    if from.is_empty() { return .Some(0) }
+    let fd = std.os.from_raw(raw)
+    let sent = try std.sys.Net.send_from(fd, from, 0)
+    let _ = std.os.into_raw(move fd)
+    match sent {
+        .Ok(n) => {
+            from.consume(n)
+            .Some(n)
+        },
+        .Err(e) => if e.kind is .WouldBlock { .Some(0) } else { .None },
+    }
+}
+
+priv fn gate_answer(mut p: GatePipe, status: u16) {
+    let more = if status == 407 { "Proxy-Authenticate: Basic realm=\"freemix\"\r\n" } else { "" }
+    p.down.push_str("HTTP/1.1 ${status} Refused\r\n${more}Content-Length: 0\r\nConnection: close\r\n\r\n")
+    p.leaving = true
+}
+
+/// Moves one connection along. False ends it. `moved` rises with every byte.
+priv fn gate_step(mut p: GatePipe, secret: str, now_ms: u64, mut moved: u64) -> bool needs { std.sys.Net } {
+    let before = moved
+    if !p.near_ended && !p.leaving {
+        if p.asked && !p.tunnel {
+            // One request for each connection. A second one would carry the password to the server.
+            let more = std.bytes.Bytes.new()
+            match gate_read(p.near, mut more) { .Some(n) => if n > 0 { return false }, .None => p.near_ended = true }
+        } else {
+            match gate_read(p.near, mut p.up) { .Some(n) => moved += n, .None => p.near_ended = true }
+        }
+    }
+    if !p.asked && !p.leaving {
+        if p.near_ended || now_ms.saturating_sub(p.since_ms) >= GATE_HEAD_MS { return false }
+        match gate_ask(std.text.from_utf8_lossy(p.up.view_of()), secret) {
+            .More => (),
+            .No(status) => gate_answer(mut p, status),
+            .Go { host, port, own, head } => {
+                p.asked = true
+                p.tunnel = head.is_empty()
+                p.head = head
+                // FFmpeg waits for the answer before it says more.
+                p.up.clear()
+                p.job = .Some(GateJob { id: p.id, host, port, own })
+            }
+        }
+    }
+    if p.open {
+        if gate_write(p.far, mut p.up) is .Some(n) { moved += n } else { return false }
+        if !p.far_ended { match gate_read(p.far, mut p.down) { .Some(n) => moved += n, .None => p.far_ended = true } }
+        if p.near_ended && p.up.is_empty() && !p.told {
+            p.told = true
+            // Without a tunnel FFmpeg has gone; nobody reads the rest.
+            if !p.tunnel { return false }
+            let fd = std.os.from_raw(p.far)
+            let _ = try std.sys.Net.shutdown_write(fd)
+            let _ = std.os.into_raw(move fd)
+        }
+    } else if p.asked && p.near_ended { return false }
+    if gate_write(p.near, mut p.down) is .Some(n) { moved += n } else { return false }
+    if moved != before { p.moved_ms = now_ms }
+    if p.down.is_empty() && (p.leaving || p.far_ended) { return false }
+    now_ms.saturating_sub(p.moved_ms) < GATE_IDLE_MS
+}
+
+priv fn gate_close(raw: i32) needs { std.sys.Net } { if raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(raw)) } }
+
+priv fn gate_quick(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let ok = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+/// The next connection of FFmpeg's, or -1.
+priv fn gate_accept(raw: i32) -> i32 needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw)
+    let got: i32 = try {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        std.os.into_raw(move fd)
+    } catch { _ => -1 }
+    let _ = std.os.into_raw(move listener)
+    got
+}
+
+priv fn gate_pump(gate: StreamGate, jobs: std.sync.Channel<GateJob>, done: std.sync.Channel<GateDone>, ending: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Clock } {
+    let pipes: Vec<GatePipe> = []
+    // The servers being dialled. A silent one holds up one dialler, not all.
+    let busy: Vec<(u64, str)> = []
+    let next: u64 = 1
+    while !ending.load(.Acquire) {
+        let now = std.sys.Clock.now() / 1_000_000
+        let moved: u64 = 0
+        while pipes.len() < GATE_CONNECTIONS {
+            let near = gate_accept(gate.raw)
+            if near < 0 { break }
+            pipes.push(GatePipe { id: next, near, since_ms: now, moved_ms: now, up: std.bytes.Bytes.new(), down: std.bytes.Bytes.new() })
+            next += 1
+            moved += 1
+        }
+        while done.try_recv().ok() is .Some(got) {
+            busy.retain { b => b.0 != got.id }
+            moved += 1
+            let at: Option<u64> = .None
+            for i in 0..pipes.len() { if pipes[i].id == got.id { at = .Some(i) } }
+            let .Some(i) = at else { gate_close(got.raw); continue }
+            if got.raw < 0 || !gate_quick(got.raw) {
+                gate_close(got.raw)
+                gate_answer(mut pipes[i], if got.raw == -1 { 403 } else { 502 })
+                continue
+            }
+            pipes[i].far = got.raw
+            pipes[i].open = true
+            pipes[i].moved_ms = now
+            if pipes[i].tunnel { pipes[i].down.push_str("HTTP/1.1 200 Connection established\r\n\r\n") } else {
+                let head = pipes[i].head.clone()
+                pipes[i].up.push_str(head)
+            }
+        }
+        let i: u64 = 0
+        while i < pipes.len() {
+            if !gate_step(mut pipes[i], gate.secret, now, mut moved) {
+                if pipes.try_remove(i) is .Some(gone) { gate_close(gone.near); gate_close(gone.far) }
+                continue
+            }
+            if pipes[i].job is .Some(job) {
+                let place = "${job.host}:${job.port}"
+                if !(busy.any { b => b.1 == place }) && jobs.try_send(GateJob { id: job.id, host: job.host.clone(), port: job.port, own: job.own.clone() }).is_ok() {
+                    busy.push((job.id, place))
+                    pipes[i].job = .None
+                }
+            }
+            i += 1
+        }
+        if moved == 0 { std.sys.Clock.sleep(std.time.millis(if pipes.is_empty() { 20 } else { 2 })) }
+    }
+    for p in pipes { gate_close(p.near); gate_close(p.far) }
+    gate_close(gate.raw)
+}
+
+/// Without the gate no web stream plays, so its loss ends the show like that of any worker.
+priv fn watched_stream_gate(gate: StreamGate, ending: std.sync.Atomic<bool>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, WorkerWatch } {
+    defer WorkerWatch.left(.Input)
+    stream_gate_worker(gate, ending)
+}
+
+/// Runs until `ending`.
+priv fn stream_gate_worker(gate: StreamGate, ending: std.sync.Atomic<bool>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock } {
+    let jobs: std.sync.Channel<GateJob> = std.sync.Channel.new<GateJob>(GATE_CONNECTIONS)
+    let done: std.sync.Channel<GateDone> = std.sync.Channel.new<GateDone>(GATE_CONNECTIONS)
+    scope {
+        let first = fork { gate_dialler(jobs, done, gate.hosts) }
+        let second = fork { gate_dialler(jobs, done, gate.hosts) }
+        let third = fork { gate_dialler(jobs, done, gate.hosts) }
+        gate_pump(gate, jobs, done, ending)
+        std.sync.Channel.close(jobs)
+        let _ = std.tasks.Task.join(move first)
+        let _ = std.tasks.Task.join(move second)
+        let _ = std.tasks.Task.join(move third)
+    }
+    while done.try_recv().ok() is .Some(late) { gate_close(late.raw) }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+}

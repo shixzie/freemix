@@ -17,6 +17,8 @@ test "web inputs: graphics adds, replaces and closes; undo takes it back; an ope
                 let id = added.inputs[count].input.value
                 assert act(server, editor, key, "revision=1&op=input-replace&source=black&input=${id}").status == 303
                 assert act(server, editor, key, "revision=2&op=input-close&input=${id}").status == 303
+                // A refused form changes nothing, so the revision stays.
+                for bad in ["delay=", "delay=3601", "delay=-1", "delay=x"] { assert act(server, editor, key, "revision=3&op=input-delay&input=${id}&${bad}").status != 303 }
                 assert page_text(server, "/inputs", editor).contains("Open input")
                 assert act(server, editor, key, "revision=3&op=undo").status == 303
                 // Stale, unknown, unnamed and unadmitted ones change nothing.
@@ -31,6 +33,9 @@ test "web inputs: graphics adds, replaces and closes; undo takes it back; an ope
                 assert !page_text(server, "/inputs", jar).contains("value='input-add'")
                 let other = csrf_value(server.call(get("/inputs", jar)))
                 assert act(server, jar, other, "revision=${before.revision}&op=input-close&input=${id}").status == 403
+                assert act(server, editor, key, "revision=${before.revision}&op=input-delay&input=${id}&delay=30").status == 303
+                assert page_text(server, "/inputs", editor).contains("value='30'")
+                assert freemix.ingress.Authority.snapshot()?.input_video_delays.any { d => d.input.value == id && d.frames == 30 }
             }
         }
     }

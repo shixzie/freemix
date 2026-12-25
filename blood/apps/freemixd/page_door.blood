@@ -1,0 +1,104 @@
+namespace freemixd_main
+
+// The way from the HTTP server to the pages.
+//
+// The server runs on a worker. Pages, tickers and everything of the show stay on the thread that
+// made them: there the pages answer one request at a time, between two ticks. A request goes through
+// this door as a value and the server waits for the reply, so it has at most one under way.
+//
+// The door is also what keeps the build small. The compiler solves the server's large functions once
+// for every way to every stateful layer in reach of its Exchange and its Ticker. A layer needed by
+// two others counts twice, and so on down: 12 such layers take 4 GiB, 14 take 30. So the Exchange
+// layers in `serve_connections` may only need small desks, and never the show.
+
+/// How long the show thread waits for a request before it looks at the clock again.
+priv const DOOR_WAIT_MS: u64 = DEFAULT_TICK_MS
+
+pub shareable service PageDoor {
+    /// The server's side: waits for the page. 503 once the door is closed.
+    fn ask(move req: http.Request) -> http.Response
+    /// The server's side: true when the show wants the server to stop.
+    fn stopping() -> bool
+    /// The server's side: it has ended and asks nothing more.
+    fn leave()
+    /// The show's side: the next request, if one comes in time.
+    fn next(wait_ms: u64) -> Option<http.Request>
+    fn answer(move response: http.Response)
+    fn stop()
+    fn left() -> bool
+}
+
+priv fn door_requests() -> std.sync.Channel<http.Request> { std.sync.Channel.new<http.Request>(1) }
+priv fn door_answers() -> std.sync.Channel<http.Response> { std.sync.Channel.new<http.Response>(1) }
+priv fn release_door(move requests: std.sync.Channel<http.Request>, move answers: std.sync.Channel<http.Response>) {
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move answers)
+}
+
+// `pub`: the compiler refuses to provide a private layer that holds channels.
+pub layer PageDoor.Live: PageDoor {
+    let requests: std.sync.Channel<http.Request> = door_requests()
+    let answers: std.sync.Channel<http.Response> = door_answers()
+    let ending: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    defer release_door(move requests, move answers)
+
+    fn ask(move req: http.Request) -> http.Response {
+        if requests.send(move req).is_err() { return http.Response.status(503) }
+        let .Some(response) = (try answers.recv()).ok() else { return http.Response.status(503) }
+        move response
+    }
+    fn stopping() -> bool { ending.load(.Acquire) }
+    fn leave() {
+        std.sync.Channel.close(requests)
+        std.sync.Channel.close(answers)
+    }
+    fn next(wait_ms: u64) -> Option<http.Request> { requests.recv_timeout(wait_ms * 1_000_000).ok() }
+    fn answer(move response: http.Response) { let _ = answers.send(move response) }
+    fn stop() { ending.store(true, .Release) }
+    fn left() -> bool { requests.is_closed() }
+}
+
+/// The pages as the server sees them. `built` has their routes: a conflict shows before the server runs.
+priv layer PagesBehindDoor(built: http.RouterBuilder): http.App needs { PageDoor } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b = built.clone() }
+    fn handle(mut req: http.Request) -> http.Response { PageDoor.ask(req.clone()) }
+}
+
+priv layer DoorTicker: http.Ticker needs { PageDoor } {
+    fn on_tick(now_ms: u64) -> http.TickAction { if PageDoor.stopping() { .Stop } else { .Continue } }
+}
+
+/// Ticks and pages on the show thread until the server has ended. As in the server's own loop, a tick
+/// that is due comes before the next request, and ticks go on while the server drains. A signal is read
+/// here, because its watcher belongs to this thread.
+priv fn serve_door(watcher: std.sys.SignalWatcher) needs { http.App, http.Ticker, PageDoor, std.sys.Clock, std.sys.Signals } {
+    let due: u64 = 0
+    while !PageDoor.left() {
+        // The watcher has only the signals that end the daemon. One that cannot be read ends it too.
+        match (try std.sys.Signals.try_recv(watcher)) {
+            .Ok(.None) => (),
+            _ => PageDoor.stop(),
+        }
+        let now = std.sys.Clock.now() / 1_000_000
+        if now >= due {
+            door_tick(now)
+            due = now + DEFAULT_TICK_MS
+        }
+        let wait = std.num.min(due.saturating_sub(std.sys.Clock.now() / 1_000_000), DOOR_WAIT_MS)
+        if PageDoor.next(wait) is .Some(request) {
+            door_page(request)
+        }
+    }
+}
+
+// Apart, and never inlined: together in one function they cost the build another GiB.
+@inline(never)
+priv fn door_tick(now_ms: u64) needs { http.Ticker, PageDoor } {
+    if http.Ticker.on_tick(now_ms) is .Stop { PageDoor.stop() }
+}
+
+@inline(never)
+priv fn door_page(request: http.Request) needs { http.App, PageDoor } {
+    let req = request.clone()
+    PageDoor.answer(http.App.handle(mut req))
+}

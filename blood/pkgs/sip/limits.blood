@@ -78,7 +78,7 @@ pub fn SipMeters.take(mut m: SipMeters, who: std.sys.SocketAddr, rate: Option<Si
 /// Whether `number` is one of `list`: the whole number, or its beginning before a `*`.
 pub fn sip_listed(list: [str], number: str) -> bool {
     for one in list {
-        if one == number || (one.ends_with("*") && number.starts_with(one[..one.len() - 1].clone())) { return true }
+        if one == number || (one.ends_with("*") && number.starts_with(freemix.types.text_between(one, 0, one.len() - 1))) { return true }
     }
     false
 }

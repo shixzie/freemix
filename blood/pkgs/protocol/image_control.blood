@@ -43,6 +43,11 @@ pub enum WireSlideOrder {
     Shuffle { seed: Option<u64> }
 }
 
+/// Small pictures of the slides for whoever presents. Without them there are captions and file
+/// names, as `Auto` has it for a very large show.
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireSlideThumbnails { Auto, On, Off }
+
 /// A canvas-shaped window, in ten-thousandths of the canvas.
 @derive(Copy, Eq, Show, std.Json)
 pub struct WireSlideFocus {
@@ -69,6 +74,7 @@ pub struct WireSlideshow {
     pub fit: freemix.types.OutputScaling = freemix.types.OutputScaling.Fit
     /// Taken in turn by the slides. Empty keeps them still.
     pub moves: Vec<WireSlideMove> = []
+    pub thumbnails: WireSlideThumbnails = WireSlideThumbnails.Auto
 }
 
 /// Strict `asset://` syntax: a relative path in the show, never a host path.

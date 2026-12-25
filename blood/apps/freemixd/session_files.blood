@@ -1,0 +1,128 @@
+namespace freemixd_main
+
+// The manifests of recording sessions, written by a worker of their own: a
+// recording disk that hesitates holds up the manifest and not the show. Only
+// the newest manifest of a session waits, so what waits stays small however
+// long the disk takes.
+
+/// Sessions whose manifest may wait. Each needs a recording started by hand.
+priv const MAX_WAITING_SESSIONS: u64 = 16
+
+pub struct SessionWrite {
+    session: str
+    /// One for each folder with files of the session.
+    copies: Vec<(str, freemix.record.SessionManifest)>
+    /// Nothing records any more: the cut list goes beside the manifest.
+    done: bool
+}
+
+pub shareable service SessionFiles default SessionFiles.Now {
+    /// Never waits when a worker writes.
+    fn offer(move work: SessionWrite)
+    /// Waits. None once it is closed and empty.
+    fn next() -> Option<SessionWrite>
+    /// After a write that failed. A newer manifest of the session is better. False once closed.
+    fn again(move work: SessionWrite) -> bool
+    fn close()
+}
+
+/// Writes at once. For tests and hosts without the worker.
+pub layer SessionFiles.Now: SessionFiles needs { std.sys.Fs, std.sys.Stdio } {
+    fn offer(move work: SessionWrite) { if !write_session(work) { say_session_files("failed") } }
+    fn next() -> Option<SessionWrite> { .None }
+    fn again(move work: SessionWrite) -> bool { false }
+    fn close() {}
+}
+
+priv struct SessionWaiting { rows: Vec<SessionWrite> = [], closed: bool = false }
+
+priv fn session_waiting() -> std.sync.Mutex<SessionWaiting> { std.sync.Mutex.new(SessionWaiting {}) }
+
+/// The place of the session's older manifest, if one still waits.
+priv fn waiting_session(held: SessionWaiting, session: str) -> Option<u64> {
+    for i in 0..held.rows.len() { if held.rows[i].session == session { return .Some(i) } }
+    .None
+}
+
+pub layer SessionFiles.Live: SessionFiles {
+    let waiting: std.sync.Mutex<SessionWaiting> = session_waiting()
+    let wake: std.sync.Channel<u8> = progress_wake()
+    defer release_progress_wake(move wake)
+
+    fn offer(move work: SessionWrite) {
+        waiting.with { mut held =>
+            if waiting_session(held, work.session) is .Some(i) { held.rows[i] = work.clone() } else {
+                if held.rows.len() >= MAX_WAITING_SESSIONS { let _ = held.rows.try_remove(0) }
+                held.rows.push(work.clone())
+            }
+        }
+        let _ = wake.try_send(1)
+    }
+
+    fn next() -> Option<SessionWrite> {
+        loop {
+            let found = waiting.with { mut held => held.rows.try_remove(0) }
+            if found.is_some() { return found }
+            // A word sent since is still in the channel, also after its end.
+            if (try wake.recv()).is_err() { return waiting.with { mut held => held.rows.try_remove(0) } }
+        }
+    }
+
+    fn again(move work: SessionWrite) -> bool {
+        waiting.with { mut held =>
+            if held.closed { return false }
+            if waiting_session(held, work.session).is_none() { held.rows.push(work.clone()) }
+            true
+        }
+    }
+
+    fn close() {
+        waiting.with { mut held => { held.closed = true } }
+        std.sync.Channel.close(wake)
+    }
+}
+
+/// A copy goes beside the files in every folder they use, so the loss of one
+/// disk does not lose the manifest. False if no folder took it.
+priv fn write_session(work: SessionWrite) -> bool needs { std.sys.Fs } {
+    let saved = work.copies.is_empty()
+    for (dir, manifest) in work.copies {
+        if (try freemix.record.save_session(manifest, dir)).is_err() { continue }
+        saved = true
+        // lint-ignore silent_try_discard -- open defect of g3-commit: a failed EDL is told to nobody
+        if work.done { let _ = try freemix.record.save_session_edl(manifest, dir) }
+    }
+    saved
+}
+
+/// Prints no path.
+priv fn say_session_files(status: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("FREEMIXD_SESSION_MANIFEST\tv=1\tstatus=${status}") }
+
+/// Says once for each session that its manifest is incomplete. `told` is the last session it was said of.
+priv fn say_unlisted(work: SessionWrite, mut told: str) needs { std.sys.Stdio } {
+    if told == work.session { return }
+    for (_, manifest) in work.copies {
+        if manifest.unlisted.is_some() {
+            told = work.session.clone()
+            std.sys.Stdio.eprintln("FREEMIXD_SESSION_MANIFEST\tv=1\tstatus=incomplete\tsession=${work.session}\tlimit=${freemix.record.MAX_SESSION_TAKES}")
+            return
+        }
+    }
+}
+
+/// Until `SessionFiles.close`, and then what still waits, once.
+priv fn session_files_worker() needs { SessionFiles, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let failed = false
+    let told = ""
+    while SessionFiles.next() is .Some(work) {
+        say_unlisted(work, mut told)
+        if write_session(work) {
+            if failed { say_session_files("restored") }
+            failed = false
+            continue
+        }
+        if !failed { say_session_files("failed") }
+        failed = true
+        if SessionFiles.again(move work) { std.sys.Clock.sleep(std.time.millis(1_000)) }
+    }
+}

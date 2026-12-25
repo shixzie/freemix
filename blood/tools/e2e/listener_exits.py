@@ -82,7 +82,10 @@ def run(case, number):
     d = "%s/%s-%d" % (WORK, case.replace(" ", "-"), number)
     os.makedirs(d + "/home", 0o700)
     env = dict(os.environ, HOME=d + "/home", FREEMIX_OPERATOR_TOKEN=TOKEN)
-    ports = {name: port() for name in ("http", "control", "vmix", "osc")}
+    names = ("http", "control", "vmix", "osc")
+    ports = {}
+    while len(set(ports.values())) < len(names):  # the system may hand out the same one twice
+        ports = {name: port() for name in names}
     bad, taken = [], None
     if case in WORDS:
         # OSC is UDP, the others TCP.

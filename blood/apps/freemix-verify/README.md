@@ -38,6 +38,15 @@ separated by `#`. Use `model` for a subset, `adapter` for a boundary,
 when the tests cover prerequisites. Every row has a `gap` describing remaining
 work. All nine phases must be represented.
 
+Rows that FreeMix adds to the product contract live in `blood/extension.toml`,
+in the format of `parity.toml`, with their capability and acceptance cells in
+`blood/extension.md`. Their local rows stand in `roadmap.toml` beside the
+others. The same rules hold, and the counts are given apart. An extension row
+may depend on product rows, never the other way round, and must not use a
+product ID. Its owner, profiles, kind and status must be ones the product
+contract has, so that a row can move there as a copy. Both files or neither
+must exist.
+
 The verifier indexes literal `test "name" {` and seeded `test "name" (`
 declarations in local Blood sources. Only `run` executes tests. A test can
 return early when a device or operating system is absent. Inspect its

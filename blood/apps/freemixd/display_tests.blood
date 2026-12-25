@@ -57,7 +57,7 @@ test "display: saved secondary slot needs a grant and presents clean and individ
         let path = "${std.test.TempDir.path(tmp)}/screens"
         std.sys.Fs.write_atomic(path, b"id=32\tname=Desk\tmode=64x32\n")?
         provide { DiagnosticStage(path), freemix.presenter.Presenter.Live, freemix.process.Processes.Posix,
-            freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             let p = default_demo_project()?
             p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
             let output = freemix.types.OutputId { value: 1 }
@@ -121,13 +121,13 @@ test "display: live edits from empty, undo and hot-plug keep physical identifier
         let set = bun_command("screen", "screen", .SetDisplayOutput { slot: .Secondary, config: config.clone() })
         let clear = bun_command("off", "off", .ClearDisplayOutput { slot: .Secondary })
         provide { DiagnosticStage(path), freemix.presenter.Presenter.Live, freemix.process.Processes.Posix,
-            freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
+            freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
             freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
             let live = prepare_media(mut core, options)?
             let started = start_displays(options, p)?
             assert started && freemix.presenter.Presenter.routes().is_empty()
             track_displays(mut live, options, p, started)
-            provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected, DaemonControlLayer(core, move live), ScreenCatalog(true, true), ConfiguredCatalog } {
+            provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, MediaDriver.Connected, DaemonControlLayer(core, move live), ScreenCatalog(true, true), ConfiguredCatalog } {
                 let before = freemix.server.DisplayCatalog.inventory(0)
                 assert before.presenter && before.settings is .Some(s) && s.saved.is_empty() && s.revision == 0
                 assert freemix.ingress.Authority.submit(bun_operator(), set)? is .Rejected { .. }
@@ -217,7 +217,7 @@ test "routes: a missing input blanks its own output without starving the other d
         let path = "${std.test.TempDir.path(tmp)}/inventory"
         std.sys.Fs.write_atomic(path, b"id=a\tmode=96x54\nid=b\tmode=96x54\n")?
         provide { DiagnosticStage(path), freemix.presenter.Presenter.Live, freemix.process.Processes.Posix,
-            freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             let options = opt_serve(["serve", "a.freemix", "--native-media", "--port", "8111",
                 "--diagnostic-display-inventory", path.clone(), "--display-output", "display=id:a,source=output:1",
                 "--display-output", "display=id:b,source=output:2"])?

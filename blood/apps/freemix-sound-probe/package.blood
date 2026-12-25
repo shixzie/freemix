@@ -1,0 +1,11 @@
+/// `freemix-sound-probe`: what `freemix.sound_port` says about this machine, for evidence and hardware checks only.
+Package {
+    name: "freemix-sound-probe"
+    src: "."
+    entry: "freemix_sound_probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.sound_port", allow_ffi: true }
+        Dep { name: "freemix.devices", allow_ffi: true }
+    ]
+}

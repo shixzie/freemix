@@ -222,3 +222,42 @@ test "output: local renders equal the reference with a GPU and without one" {
         }
     }
 }
+
+test "output: an overlay in Preview only is drawn over every picture of Preview and no picture of Program" {
+    for light in [false, true] {
+        let (show, project) = out_rig([(.Program, .All), (.Preview, .All), (.Preview, .Clean)])
+        let program = pvo_draw(show, project, .Program, light)?
+        let plain = pvo_draw(show, project, .Preview, light)?
+        show.switcher.overlays[1].preview = .Some(freemix.switcher.input(3))
+        show.switcher.overlays[1].position = .TopLeft
+        let green = rgb(pvo_draw(show, project, .Input(freemix.switcher.input(3)), light)?, 4, 4)
+        let lined = pvo_draw(show, project, .Preview, light)?
+        assert rgb(lined, 4, 4) == green && rgb(lined, 60, 28) == rgb(plain, 60, 28) && rgb(plain, 4, 4) != green
+        assert pvo_draw(show, project, .Program, light)?.data == program.data
+        assert pvo_out(show, project, 1, light)?.data == program.data
+        // An output of Preview shows it unless it shows no overlays at all.
+        assert rgb(pvo_out(show, project, 2, light)?, 4, 4) == green && rgb(pvo_out(show, project, 3, light)?, 4, 4) == rgb(plain, 4, 4)
+        // The channel may have something else on air. Preview shows what it waits with.
+        show.switcher.overlays[1].take(freemix.switcher.input(1))
+        assert rgb(pvo_out(show, project, 2, light)?, 4, 4) == green && show.switcher.overlays[1].preview.is_some()
+        let feeds: Vec<freemix.switcher.MixSource> = []
+        mark_preview(show, show.switcher.mixes[0], mut feeds)
+        assert feeds.contains(.Input(freemix.switcher.input(3)))
+        // Taken, it is on Program and waits no longer.
+        show.switcher.overlays[1].take(freemix.switcher.input(3))
+        assert show.switcher.overlays[1].preview.is_none() && rgb(pvo_draw(show, project, .Program, light)?, 4, 4) == green
+        assert pvo_draw(show, project, .Preview, light)?.data == plain.data
+    }
+}
+
+priv fn pvo_draw(show: freemix.engine.ShowState, project: freemix.model.Project, bus: Bus, light: bool) -> freemix.types.RawVideo fails { VideoError } {
+    let cache = Cache.new()
+    cache.linear.enabled = light
+    render(mut cache, show, project, [], bus, W, H)?
+}
+
+priv fn pvo_out(show: freemix.engine.ShowState, project: freemix.model.Project, n: u64, light: bool) -> freemix.types.RawVideo fails { VideoError } {
+    let cache = Cache.new()
+    cache.linear.enabled = light
+    render_output(mut cache, show, project, [], oid(n), W, H)?
+}

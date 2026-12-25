@@ -1,7 +1,7 @@
 namespace freemix_cli_main
 
 test "CLI playlists: idle progress survives read-only status, a refused command and an unrelated edit" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         for refusal in [false, true] {
             let p = if refusal { "held.freemix" } else { "idle.freemix" }
             assert run_cli(["new", p.clone()]).exit_code == 0
@@ -28,7 +28,7 @@ test "CLI playlists: idle progress survives read-only status, a refused command 
 }
 
 test "offline fades cannot fire an armed playlist or move its saved show clock" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let path = "armed.freemix"
         assert run_cli(["new", path.clone()]).exit_code == 0
         assert run_cli(["playlist-set", path.clone(), "off", "1:4:60"]).exit_code == 0
@@ -44,7 +44,7 @@ test "offline fades cannot fire an armed playlist or move its saved show clock" 
 }
 
 test "CLI playlists persist settings, scheduling, destination and paused navigation at the saved frame" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let p = "rundown.freemix"
         assert run_cli(["new", p.clone()]).exit_code == 0
         let old = load_session(p)?

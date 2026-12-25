@@ -5,7 +5,10 @@ namespace freemix.record
 pub struct SessionPiece {
     pub path: str
     pub wav: Option<str> = .None
+    /// Its length, with the frames that are missing inside it.
     pub frames: Option<u64>
+    /// Frames that no file has, between the one before and this one.
+    pub skipped: u64 = 0
     pub size: Option<u64> = .None
     pub sha256: Option<str> = .None
 }
@@ -28,6 +31,10 @@ priv struct SessionTake {
     next: u64
     frames: u64 = 0
     gaps: Vec<SessionGap> = []
+    /// What the disk was too slow for: places on the recording's own time line, and frames.
+    holes: Vec<(u64, u64)> = []
+    /// Not in the manifest before its file is there.
+    hidden: bool = false
     /// Set when the gap list is full; nothing after it is known.
     full_at: Option<u64> = .None
     open: bool = true
@@ -59,11 +66,19 @@ pub struct SessionLog {
     pub continues: Option<str> = .None
     /// Inputs and real paths of the direct recordings made meanwhile.
     copies: Vec<(u64, str)> = []
+    /// What came when the log was full.
+    unlisted: Option<SessionUnlisted> = .None
 }
 
 /// Names a direct recording whose sheet says that it belongs to this session.
 pub fn SessionLog.copied(mut log: SessionLog, input: u64, path: str) {
-    if log.copies.len() < MAX_SESSION_TAKES && !(log.copies.any { c => c.1 == path }) { log.copies.push((input, path.clone())) }
+    if log.has_copy(path) { return }
+    if log.copies.len() < MAX_SESSION_TAKES { log.copies.push((input, path.clone())) }
+    else {
+        let known = log.unlisted ?? SessionUnlisted { recordings: 0 }
+        known.copies = true
+        log.unlisted = .Some(known)
+    }
 }
 
 pub fn SessionLog.has_copy(log: SessionLog, path: str) -> bool { log.copies.any { c => c.1 == path } }
@@ -91,10 +106,19 @@ pub fn SessionLog.settled(log: SessionLog) -> bool { log.takes.all { t => t.sett
 
 pub fn SessionLog.is_full(log: SessionLog) -> bool { log.takes.len() >= MAX_SESSION_TAKES }
 
+/// Counts a recording that began at show frame `frame` when the log was full.
+pub fn SessionLog.leave_out(mut log: SessionLog, frame: u64) {
+    let known = log.unlisted ?? SessionUnlisted { recordings: 0 }
+    known.recordings += 1
+    if known.since.is_none() { known.since = .Some(frame.saturating_sub(log.first)) }
+    log.unlisted = .Some(known)
+}
+
 /// Real directories that hold a file of this session, in order of first use.
 pub fn SessionLog.directories(log: SessionLog) -> Vec<str> {
     let out: Vec<str> = []
     for t in log.takes {
+        if t.hidden { continue }
         let own = [t.opening.path.clone()].to_vec()
         for p in t.pieces { own.push(p.path.clone()) }
         for path in own {
@@ -131,7 +155,7 @@ priv fn reel_name(path: str, used: Vec<str>) -> str {
 }
 
 /// A recorder whose first frame is `frame`. Answers the take's index.
-pub fn SessionLog.open(mut log: SessionLog, opening: SessionOpening, frame: u64) -> u64 {
+pub fn SessionLog.open(mut log: SessionLog, opening: SessionOpening, frame: u64, hidden: bool = false) -> u64 {
     let start = frame.saturating_sub(log.first)
     let used: Vec<str> = []
     let before: Option<u64> = .None
@@ -141,7 +165,7 @@ pub fn SessionLog.open(mut log: SessionLog, opening: SessionOpening, frame: u64)
     }
     let gaps: Vec<SessionGap> = []
     if before is .Some(end) && end < start { gaps.push(SessionGap { kind: .Restarted, start: end, end: start }) }
-    log.takes.push(SessionTake { opening: opening.clone(), reel: reel_name(opening.path, used), start, next: start, gaps: move gaps })
+    log.takes.push(SessionTake { opening: opening.clone(), reel: reel_name(opening.path, used), start, next: start, gaps: move gaps, hidden })
     log.takes.len() - 1
 }
 
@@ -190,16 +214,21 @@ pub fn SessionLog.close(mut log: SessionLog, take: u64, reason: str) {
     log.takes[take].reason = .Some(reason.clone())
 }
 
+/// The file of a take that was opened as hidden is there.
+pub fn SessionLog.show(mut log: SessionLog, take: u64) { if take < log.takes.len() { log.takes[take].hidden = false } }
+
 pub fn SessionLog.frames(log: SessionLog, take: u64) -> u64 { log.takes[take].frames }
 
 /// Replaces what is known about the take's files. The last call is `settled`:
 /// `complete` then says that they were finalized as one whole recording.
-pub fn SessionLog.found(mut log: SessionLog, take: u64, pieces: Vec<SessionPiece>, settled: bool, complete: bool) {
+pub fn SessionLog.found(mut log: SessionLog, take: u64, pieces: Vec<SessionPiece>, settled: bool, complete: bool, holes: Vec<(u64, u64)> = []) {
     if take >= log.takes.len() || log.takes[take].settled { return }
     log.takes[take].pieces = pieces.clone()
+    log.takes[take].holes = holes.clone()
     if !settled { return }
     log.close(take, "stopped")
     log.takes[take].settled = true
+    if !holes.is_empty() && log.takes[take].reason is .Some("stopped" | "next_file") { log.takes[take].reason = .Some("recording_gap") }
     log.takes[take].complete = complete
 }
 
@@ -260,6 +289,24 @@ priv fn gaps_within(gaps: [SessionGap], from: u64, to: u64, first: bool) -> Vec<
     out
 }
 
+/// Holes of a file as gaps of the session.
+priv fn hole_gaps(start: u64, gaps: [SessionGap], holes: [(u64, u64)]) -> Vec<SessionGap> {
+    let out: Vec<SessionGap> = []
+    for (at, frames) in holes {
+        if frames == 0 || out.len() >= MAX_SESSION_GAPS { continue }
+        out.push(SessionGap { kind: .RecordingGap, start: offset_of(start, gaps, at), end: end_of(start, gaps, at + frames) })
+    }
+    out
+}
+
+/// The gaps with the holes that the files have now instead of those noted before.
+priv fn with_holes(start: u64, gaps: Vec<SessionGap>, holes: [(u64, u64)]) -> Vec<SessionGap> {
+    let out = gaps.clone()
+    out.retain { g => g.kind != .RecordingGap }
+    for g in hole_gaps(start, out.clone(), holes) { out.push(g) }
+    out
+}
+
 /// Shared by the running log and by recovery, so both describe a file alike.
 priv struct TakeFacts {
     number: u64
@@ -283,7 +330,8 @@ priv fn take_files(facts: TakeFacts, pieces: [SessionPiece], state: SessionFileS
     let before: Option<u64> = .Some(0)
     for i in 0..pieces.len() {
         let piece = pieces[i]
-        let .Some(begin) = before else { break }
+        let .Some(from) = before else { break }
+        let begin = from + piece.skipped
         // Frames may have been skipped before a part whose first frame was
         // never observed, so its place in the session is unknown.
         let start: Option<u64> = if i == 0 { .Some(facts.start) }
@@ -321,6 +369,9 @@ pub fn SessionLog.manifest(log: SessionLog, root: str, finished: bool) -> Sessio
     let files: Vec<SessionFile> = []
     for i in 0..log.takes.len() {
         let t = log.takes[i]
+        if t.hidden { continue }
+        let gaps = t.gaps.clone()
+        for g in hole_gaps(t.start, t.gaps, t.holes) { gaps.push(g) }
         let pieces = t.pieces.clone()
         if pieces.is_empty() {
             // A settled take without a file never stored anything.
@@ -329,7 +380,7 @@ pub fn SessionLog.manifest(log: SessionLog, root: str, finished: bool) -> Sessio
         }
         let known = t.full_at ?? t.next
         let facts = TakeFacts {
-            number: i + 1, opening: t.opening.clone(), reel: t.reel.clone(), start: t.start, gaps: t.gaps.clone(), known,
+            number: i + 1, opening: t.opening.clone(), reel: t.reel.clone(), start: t.start, gaps: move gaps, known,
             counted: if t.full_at is .Some(full) { full - t.start - session_missing(t.gaps, t.start, full) } else { t.frames },
             reason: t.reason.clone(),
         }
@@ -343,6 +394,7 @@ pub fn SessionLog.manifest(log: SessionLog, root: str, finished: bool) -> Sessio
         start_unix_ms: .Some(log.start_ms), utc_offset_s: .Some(log.zone), files: move files,
         switches: log.switches.clone(), switches_known_to: log.switches_full ?? log.next, continues: log.continues.clone(),
         copies: log.copies.map { c => SessionCopy { input: c.0, file: relative_path(root, c.1), sheet: relative_path(root, arrival_sheet_path(c.1)) } },
+        unlisted: log.unlisted,
     }
 }
 
@@ -354,6 +406,8 @@ pub struct SessionTakeFound {
     pub pieces: Vec<SessionPiece>
     /// The recorder itself had finalized the take.
     pub complete: bool = false
+    /// As `SessionLog.found` takes them.
+    pub holes: Vec<(u64, u64)> = []
 }
 
 priv fn or_interrupted(reason: Option<str>) -> Option<str> { .Some(reason.clone() ?? "interrupted") }
@@ -381,6 +435,7 @@ pub fn repair_session(m: SessionManifest, found: [SessionTakeFound], root: str) 
         for f in found { if f.take == head.take { disk = .Some(f.clone()) } }
         let open = m.files[i..last].any { f => f.state == .Recording }
         if open && disk is .Some(have) {
+            gaps = with_holes(start, gaps, have.holes)
             let facts = TakeFacts {
                 number: head.take, reel: head.reel.clone(), start, known,
                 opening: SessionOpening { role: head.role.clone(), path: "", video: head.video.clone(), audio: head.audio.clone() },

@@ -76,7 +76,9 @@ priv fn feed_frame(
         .Input(input) => bus_source(mut cache, c, show, project, sources, .Input(input), 0)?
         .Scene(_) => fail VideoError.InvalidOutput(id.value)
     }
-    out = keyed(mut cache, c, show, project, sources, mix, .Some(move channels), move out, 0)?
+    let on_air = if bus is .Preview { without_previewed(show, channels) } else { channels.clone() }
+    out = keyed(mut cache, c, show, project, sources, mix, .Some(move on_air), move out, 0)?
+    if bus is .Preview { out = previewed(mut cache, c, show, project, sources, .Some(move channels), move out)? }
     out = program_graded(mut cache, show, move out)?
     fade(mut out, black)?
     stamp(c, mut out)

@@ -51,65 +51,184 @@ priv fn evidence(id: str, row: toml.Value, index: Index) -> str fails { Invalid 
     links
 }
 
-priv fn report(parity: toml.Value, ledger: toml.Value, spec: str, index: Index, matrix: bool) -> str fails { Invalid } {
-    if parity.get_int("schema_version") != .Some(3) || ledger.get_int("schema_version") != .Some(1) {
-        fail Invalid { detail: "unsupported schema version" }
-    }
-    let docs = requirements(spec)?
-    let .Some(features) = parity.get_array("features") else { fail Invalid { detail: "missing parity features" } }
-    let .Some(rows) = ledger.get_array("features") else { fail Invalid { detail: "missing roadmap features" } }
+/// Rows FreeMix adds to the product contract: `blood/extension.toml` and the table of `blood/extension.md`.
+priv struct Extension { contract: toml.Value, spec: str }
+
+/// The joined rows of one contract.
+priv struct Section { total: u64, counts: Map<str, u64>, detail: str }
+
+priv fn Section.count(s: Section, key: str) -> u64 { s.counts.lookup(key) ?? 0 }
+
+/// The features of one contract by ID.
+priv fn contracts(doc: toml.Value, name: str) -> Map<str, toml.Value> fails { Invalid } {
+    let .Some(features) = doc.get_array("features") else { fail Invalid { detail: "missing ${name} features" } }
     let source: Map<str, toml.Value> = Map.new()
     for feature in features {
         let id = feature.get_str("id") ?? ""
-        if id.is_empty() || source.contains(id) { fail Invalid { detail: "missing or duplicate parity ID: ${id}" } }
+        if id.is_empty() || source.contains(id) { fail Invalid { detail: "missing or duplicate ${name} ID: ${id}" } }
         source.insert(id, feature.clone())
     }
+    source
+}
+
+/// The words of a list, empty when it is absent; anything but text is refused.
+priv fn words(id: str, table: toml.Value, field: str) -> Vec<str> fails { Invalid } {
+    let out: Vec<str> = []
+    for item in table.get_array(field) ?? [] {
+        let .Str(word) = item else { fail Invalid { detail: "${id}: ${field} must list text" } }
+        out.push(word.clone())
+    }
+    out
+}
+
+/// Every dependency must be a row of `known`, and never the row itself.
+priv fn resolved(source: Map<str, toml.Value>, known: Map<str, toml.Value>, wider: Map<str, toml.Value>) fails { Invalid } {
+    for id in source.keys_view() {
+        let .Some(feature) = source.lookup(id) else { continue }
+        for target in words(id, feature, "dependencies")? {
+            if target == id || (!known.contains(target) && !wider.contains(target)) {
+                fail Invalid { detail: "${id}: unknown dependency ${target}" }
+            }
+        }
+    }
+}
+
+/// A row uses only owners, profiles and kinds that the product contract has.
+priv fn borrowed(id: str, feature: toml.Value, registry: toml.Value, product: Map<str, toml.Value>) fails { Invalid } {
+    let owner = feature.get_str("owner") ?? ""
+    if !words("registry", registry, "workstreams")?.contains(owner) { fail Invalid { detail: "${id}: unknown owner ${owner}" } }
+    let profiles = words("registry", registry, "profiles")?
+    for profile in words(id, feature, "capability_profiles")? {
+        if !profiles.contains(profile) { fail Invalid { detail: "${id}: unknown profile ${profile}" } }
+    }
+    for field in ["kind", "status", "substitution_policy"] {
+        let value = feature.get_str(field) ?? ""
+        if !has_value(product, field, value) { fail Invalid { detail: "${id}: the product contract has no ${field} ${value}" } }
+    }
+}
+
+priv fn has_value(product: Map<str, toml.Value>, field: str, value: str) -> bool {
+    for id in product.keys_view() {
+        if product.lookup(id) is .Some(known) && known.get_str(field) == .Some(value.clone()) { return true }
+    }
+    false
+}
+
+/// The extension's rows, in the form of the product contract, so that a row
+/// can move there as a copy: its owners, profiles and kinds, and tests that are declared.
+priv fn extended(extension: toml.Value, parity: toml.Value, product: Map<str, toml.Value>) -> Map<str, toml.Value> fails { Invalid } {
+    if extension.get_int("schema_version") != parity.get_int("schema_version") {
+        fail Invalid { detail: "the extension contract needs the product contract's schema version" }
+    }
+    let source = contracts(extension, "extension")?
+    let .Some(registry) = parity.get_table("registry") else { fail Invalid { detail: "missing parity registry" } }
+    let declared: Vec<str> = []
+    for item in extension.get_array("tests") ?? [] {
+        let id = item.get_str("id") ?? ""
+        if id.is_empty() || declared.contains(id) { fail Invalid { detail: "missing or duplicate extension test: ${id}" } }
+        declared.push(id)
+    }
+    for id in source.keys_view() {
+        let .Some(feature) = source.lookup(id) else { continue }
+        if product.contains(id) {
+            fail Invalid { detail: "${id}: the extension uses an ID of the product contract; give the extension row another one" }
+        }
+        borrowed(id, feature, registry, product)?
+        for name in words(id, feature, "tests")? {
+            if !declared.contains(name) { fail Invalid { detail: "${id}: undeclared test ${name}" } }
+        }
+    }
+    source
+}
+
+/// The phase of a row, its status and the work that remains.
+priv fn progress(id: str, contract: toml.Value, row: toml.Value) -> (i64, str, str) fails { Invalid } {
+    let phase = contract.get_int("phase") ?? 0
+    if phase < 1 || phase > 9 { fail Invalid { detail: "${id}: invalid phase ${phase}" } }
+    let status = row.get_str("status") ?? ""
+    if status != "model" && status != "adapter" && status != "exercised" && status != "blocked" {
+        fail Invalid { detail: "${id}: invalid status ${status}" }
+    }
+    let gap = row.get_str("gap") ?? ""
+    let .Table(fields) = row else { fail Invalid { detail: "invalid feature ${id}" } }
+    if gap.trim().is_empty() { fail Invalid { detail: "${id}: describe the remaining work" } }
+    if fields.len() != 6 || gap.contains("|") || gap.contains("\n") {
+        fail Invalid { detail: "${id}: unknown field or malformed gap" }
+    }
+    (phase, status, gap)
+}
+
+priv fn join(source: Map<str, toml.Value>, docs: Map<str, Requirement>, rows: [toml.Value], index: Index, matrix: bool) -> Section fails { Invalid } {
+    let seen: Map<str, bool> = Map.new()
     let counts: Map<str, u64> = Map.new()
     let detail = "\n| ID | Phase | Priority | Capability | Blood | Evidence | Remaining work |\n|---|---:|---|---|---|---|---|\n"
     for row in rows {
         let .Some(contract) = row.get_table("contract") else { fail Invalid { detail: "missing contract" } }
         let id = contract.get_str("id") ?? ""
-        let .Some(original) = source.remove(id) else { fail Invalid { detail: "unknown or duplicate roadmap ID: ${id}" } }
+        let .Some(original) = source.lookup(id) else { fail Invalid { detail: "unknown or duplicate roadmap ID: ${id}" } }
+        if seen.contains(id) { fail Invalid { detail: "unknown or duplicate roadmap ID: ${id}" } }
+        seen.insert(id.clone(), true)
         metadata(id, original, contract)?
         let .Some(doc) = docs.lookup(id) else { fail Invalid { detail: "${id}: missing specification" } }
         if doc.priority != (contract.get_str("priority") ?? "") || doc.capability != (row.get_str("capability") ?? "") || doc.acceptance != (row.get_str("acceptance") ?? "") {
             fail Invalid { detail: "${id}: specification mismatch" }
         }
-        let phase = contract.get_int("phase") ?? 0
-        if phase < 1 || phase > 9 { fail Invalid { detail: "${id}: invalid phase ${phase}" } }
-        let status = row.get_str("status") ?? ""
-        if status != "model" && status != "adapter" && status != "exercised" && status != "blocked" {
-            fail Invalid { detail: "${id}: invalid status ${status}" }
-        }
-        let gap = row.get_str("gap") ?? ""
-        let .Table(fields) = row else { fail Invalid { detail: "invalid feature ${id}" } }
-        if gap.trim().is_empty() { fail Invalid { detail: "${id}: describe the remaining work" } }
-        if fields.len() != 6 || gap.contains("|") || gap.contains("\n") {
-            fail Invalid { detail: "${id}: unknown field or malformed gap" }
-        }
+        let (phase, status, gap) = progress(id, contract, row)?
         let refs = evidence(id, row, index)?
-        let key = "${phase}:${status}"
-        let count = counts.lookup(key) ?? 0
-        counts.insert(key, count + 1)
+        for key in ["${phase}:${status}", status.clone()] { counts.insert(key.clone(), (counts.lookup(key) ?? 0) + 1) }
         if matrix {
             detail.push("| ${id} | ${phase} | ${doc.priority} | ${doc.capability} | ${status} | ${refs} | ${gap} |\n")
         }
     }
-    for id in source.keys_view() { fail Invalid { detail: "missing roadmap ID: ${id}" } }
+    for id in source.keys_view() {
+        if !seen.contains(id) { fail Invalid { detail: "missing roadmap ID: ${id}" } }
+    }
     if docs.len() != rows.len() { fail Invalid { detail: "extra specification rows" } }
-    let out = "# Blood coverage: ${rows.len()} features, ${index.packages.len()} packages\n\n"
+    Section { total: rows.len(), counts, detail }
+}
+
+priv fn report(parity: toml.Value, ledger: toml.Value, spec: str, extension: Option<Extension>, index: Index, matrix: bool) -> str fails { Invalid } {
+    if parity.get_int("schema_version") != .Some(3) || ledger.get_int("schema_version") != .Some(1) {
+        fail Invalid { detail: "unsupported schema version" }
+    }
+    let docs = requirements(spec)?
+    let source = contracts(parity, "parity")?
+    let .Some(rows) = ledger.get_array("features") else { fail Invalid { detail: "missing roadmap features" } }
+    let nothing: Map<str, toml.Value> = Map.new()
+    resolved(source, source, nothing)?
+    let more = nothing.clone()
+    if extension is .Some(e) {
+        more = extended(e.contract, parity, source)?
+        resolved(more, more, source)?
+    }
+    let own: Vec<toml.Value> = []
+    let added: Vec<toml.Value> = []
+    for row in rows {
+        let id = match row.get_table("contract") { .Some(contract) => contract.get_str("id") ?? "", .None => "" }
+        if more.contains(id) { added.push(row.clone()) } else { own.push(row.clone()) }
+    }
+    let product = join(source, docs, own, index, matrix)?
+    let features = if extension is .Some(_) { "${own.len()} contract, ${added.len()} extension features" } else { "${own.len()} features" }
+    let out = "# Blood coverage: ${features}, ${index.packages.len()} packages\n\n"
     out.push("Generated from [roadmap.toml](roadmap.toml). See [acceptance criteria](../docs/spec/feature-parity.md) and [how to run the linked tests](apps/freemix-verify/README.md).\n\n")
     out.push("**Model** covers an algorithm or state machine. **Adapter** connects a boundary. **Exercised** identifies behavior under test. **Blocked** links to prerequisites. The links identify source declarations; release acceptance requires separate evidence.\n\n")
     out.push("| Phase | Model | Adapter | Exercised | Blocked | Total |\n|---:|---:|---:|---:|---:|---:|\n")
     for phase in 1..=9 {
-        let m = counts.lookup("${phase}:model") ?? 0
-        let a = counts.lookup("${phase}:adapter") ?? 0
-        let e = counts.lookup("${phase}:exercised") ?? 0
-        let b = counts.lookup("${phase}:blocked") ?? 0
+        let m = product.count("${phase}:model")
+        let a = product.count("${phase}:adapter")
+        let e = product.count("${phase}:exercised")
+        let b = product.count("${phase}:blocked")
         let total = m + a + e + b
         if total == 0 { fail Invalid { detail: "missing phase ${phase}" } }
         out.push("| ${phase} | ${m} | ${a} | ${e} | ${b} | ${total} |\n")
     }
-    if matrix { out.push(detail) }
+    if matrix { out.push(product.detail) }
+    if extension is .Some(e) {
+        let section = join(more, requirements(e.spec)?, added, index, matrix)?
+        out.push("\n## Extension\n\nThese rows are FreeMix's own and no part of the product contract. See [their acceptance criteria](extension.md) and [their contract](extension.toml).\n\n")
+        out.push("| Model | Adapter | Exercised | Blocked | Total |\n|---:|---:|---:|---:|---:|\n")
+        out.push("| ${section.count("model")} | ${section.count("adapter")} | ${section.count("exercised")} | ${section.count("blocked")} | ${section.total} |\n")
+        if matrix { out.push(section.detail) }
+    }
     out
 }

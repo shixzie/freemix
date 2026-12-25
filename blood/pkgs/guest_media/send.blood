@@ -15,7 +15,22 @@ pub struct Outgoing {
 pub struct VoiceOut {
     priv codec: Codec
     priv samples: u64
+    /// Of this run of the encoder: what went in and came out, and up to where it is not to be sent.
+    priv given: u64 = 0
+    priv coded: u64 = 0
+    priv skip: u64 = 0
+    /// How much of the first run is not sent. Known when its first packet comes.
+    priv late: Option<u64> = .None
 }
+
+/// The encoder is this far behind its input (6.5 ms), and its frames overlap by 2.5 ms.
+priv const VOICE_BEHIND: u64 = 432
+
+/// How far behind its input the encoder may be when the stream begins: 60 ms, about what it always is.
+priv const VOICE_START_BEHIND: u64 = 2_880
+
+/// 20 ms of stereo without any sound, in Opus.
+priv const SILENT_PACKET: [u8; 3] = [0xfc, 0xff, 0xfe]
 
 pub fn VoiceOut.new() -> VoiceOut {
     VoiceOut { codec: Codec { args: [
@@ -35,11 +50,14 @@ pub fn VoiceOut.give(mut v: VoiceOut, now_ms: u64, samples: [f32]) -> () {
         let held = if x > 1.0 { 1.0 } else if x < -1.0 { -1.0 } else { x }
         b.push_u16_le(((held * 32_767.0).to_i32() & 0xffff).to_u16())
     }
-    let _ = codec_offer(mut v.codec, now_ms, b.view_of())
+    if codec_offer(mut v.codec, now_ms, b.view_of()) { v.given += samples.len / 2 }
 }
 
 pub fn VoiceOut.pump(mut v: VoiceOut, now_ms: u64) -> Vec<Outgoing> needs { freemix.process.Processes, std.sys.Env } {
     if codec_start(mut v.codec, now_ms) {
+        v.given = 0
+        v.coded = 0
+        v.skip = 0
         let _ = codec_offer(mut v.codec, now_ms, wav_header().view_of())
         v.codec.owed_ms = .None
     }
@@ -47,8 +65,21 @@ pub fn VoiceOut.pump(mut v: VoiceOut, now_ms: u64) -> Vec<Outgoing> needs { free
     let out: Vec<Outgoing> = []
     let good = try {
         while read_ogg(mut v.codec.out)? is .Some(packet) {
-            out.push(Outgoing { timestamp: (v.samples & 0xffff_ffff).to_u32(), marker: v.samples == 0, payload: packet.clone() })
-            v.samples += freemix.network.opus_samples(packet.view_of()) ?? 960
+            let long = freemix.network.opus_samples(packet.view_of()) ?? 960
+            // What gathered while the first encoder started is late already, and the guest would hear everything after
+            // it as late as that. The stream begins where the present is.
+            let late = v.late ?? v.given.saturating_sub(VOICE_START_BEHIND)
+            v.late = .Some(late)
+            if v.samples == 0 && v.coded + long <= late {
+                v.coded += long
+                continue
+            }
+            let heard = v.skip == 0 || v.coded >= v.skip + VOICE_BEHIND
+            // Nothing in its place would have the guest's player make up sound for it.
+            let payload = if heard || long != 960 { packet.clone() } else { SILENT_PACKET.to_vec() }
+            if heard || long == 960 { out.push(Outgoing { timestamp: (v.samples & 0xffff_ffff).to_u32(), marker: v.samples == 0, payload }) }
+            v.samples += long
+            v.coded += long
         }
         true
     } catch { _ => false }
@@ -57,16 +88,19 @@ pub fn VoiceOut.pump(mut v: VoiceOut, now_ms: u64) -> Vec<Outgoing> needs { free
     out
 }
 
-/// Drops what is on its way through the encoder.
-pub fn VoiceOut.flush(mut v: VoiceOut) -> () needs { freemix.process.Processes } { codec_flush(mut v.codec) }
+/// Has silence sent for what is on its way through the encoder. It runs on: a new one would need a tenth of a second, and the
+/// guest's player takes such a hole for a bad line and holds everything back from then on.
+pub fn VoiceOut.flush(mut v: VoiceOut) { v.skip = v.given }
 pub fn VoiceOut.close(mut v: VoiceOut) -> () needs { freemix.process.Processes } { codec_close(mut v.codec) }
 
 /// What the caller gives as pictures.
 @derive(Copy, Eq, Show)
 pub enum PictureFeed {
-    /// RGBA of exactly this size.
-    Rgba { width: u64, height: u64 }
+    /// The planes of exactly this size, see `picture_planes`. Even sides.
+    Planes { width: u64, height: u64 }
     Jpeg
+    /// None: the caller sends what `GuestReturns` encoded once for everybody.
+    Shared
 }
 
 /// How the return is encoded.
@@ -98,10 +132,12 @@ priv const FORCE_KEYFRAME: str = "expr:eq(mod(round(t*1000),2),1)"
 
 priv fn picture_args(kind: freemix.network.WebrtcCodecName, feed: PictureFeed, q: PictureQuality) -> Vec<str> {
     let args: Vec<str> = ["-probesize", "32", "-analyzeduration", "0", "-threads", "1", "-c:v", if feed == .Jpeg { "mjpeg" } else { "rawvideo" }]
+    // Constant, or a quiet picture saves up bits that a busy one then sends in one go.
+    let steady = if kind == .Vp8 { "${q.bitrate_bps}" } else { "0" }
     args.append_cloned([
         "-f", "ivf", "-i", "pipe:0", "-an", "-fps_mode", "passthrough", "-enc_time_base", "1:1000",
         "-vf", "scale=${q.width}:${q.height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${q.width}:${q.height}:-1:-1,setsar=1,format=yuv420p",
-        "-force_key_frames", FORCE_KEYFRAME, "-g", "300", "-b:v", "${q.bitrate_bps}", "-maxrate", "${q.bitrate_bps}", "-bufsize", "${q.bitrate_bps / 2}",
+        "-force_key_frames", FORCE_KEYFRAME, "-g", "300", "-b:v", "${q.bitrate_bps}", "-minrate", steady, "-maxrate", "${q.bitrate_bps}", "-bufsize", "${q.bitrate_bps / 2}",
     ])
     if kind == .H264 {
         // zerolatency also turns off B-frames and lookahead. The profile is the one we answer with.
@@ -109,7 +145,7 @@ priv fn picture_args(kind: freemix.network.WebrtcCodecName, feed: PictureFeed, q
         // one a thousandth of the bitrate.
         args.append_cloned(["-c:v", "libx264", "-x264-params", "fps=${q.rate}", "-profile:v", "baseline", "-preset", "veryfast", "-tune", "zerolatency", "-bf", "0", "-sc_threshold", "0", "-threads", "2", "-f", "flv"])
     } else {
-        args.append_cloned(["-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", "-lag-in-frames", "0", "-auto-alt-ref", "0", "-threads", "2", "-f", "ivf"])
+        args.append_cloned(["-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", "-lag-in-frames", "0", "-auto-alt-ref", "0", "-max-intra-rate", "600", "-threads", "2", "-f", "ivf"])
     }
     args.append_cloned(["-flush_packets", "1", "pipe:1"])
     args
@@ -121,10 +157,10 @@ priv fn quality_fits(q: PictureQuality) -> bool {
 }
 
 pub fn PictureOut.new(kind: freemix.network.WebrtcCodecName, feed: PictureFeed, quality: PictureQuality) -> PictureOut fails { freemix.network.RtpError } {
-    if kind == .Opus || !quality_fits(quality) { fail freemix.network.RtpError.BadField }
-    if feed is .Rgba { width, height } && (width == 0 || height == 0 || width > 1920 || height > 1920) { fail freemix.network.RtpError.BadField }
+    if kind == .Opus || feed == .Shared || !quality_fits(quality) { fail freemix.network.RtpError.BadField }
+    if feed is .Planes { width, height } && (width % 2 != 0 || height % 2 != 0 || width < 16 || height < 16 || width > 1920 || height > 1920) { fail freemix.network.RtpError.BadField }
     PictureOut {
-        codec: Codec { args: picture_args(kind, feed, quality) }, kind, feed, quality, begun: false, sets: [],
+        codec: Codec { args: picture_args(kind, feed, quality), pipe: if feed is .Planes { width, height } { std.num.min(width * height * 3 / 2, 1_048_576) } else { 0 } }, kind, feed, quality, begun: false, sets: [],
         started_ms: .None, last_ms: 0, force: false, keyframes: 0, encoded: 0,
     }
 }
@@ -140,37 +176,48 @@ pub fn PictureOut.set_quality(mut v: PictureOut, q: PictureQuality) -> () needs 
 }
 
 /// One picture shown now. Dropped while no encoder runs, or when it is not what `feed` says.
-pub fn PictureOut.give(mut v: PictureOut, now_ms: u64, picture: [u8]) -> () {
-    if v.feed is .Rgba { width, height } && picture.len != width * height * 4 { return }
+pub fn PictureOut.give(mut v: PictureOut, now_ms: u64, picture: [u8]) -> bool {
+    if v.feed is .Planes { width, height } && picture.len != width * height * 3 / 2 { return false }
     let started = v.started_ms ?? now_ms
     v.started_ms = .Some(started)
     // Even stamps for ordinary pictures, the odd one after for a keyframe.
     let at = std.num.max((now_ms.saturating_sub(started)) / 2 * 2, v.last_ms / 2 * 2 + 2)
     if v.force { at += 1 }
-    if codec_offer(mut v.codec, now_ms, ivf_frame(at, picture).view_of()) {
+    if codec_offer_both(mut v.codec, now_ms, ivf_frame_head(at, picture.len).view_of(), picture) {
         v.last_ms = at
         v.force = false
+        return true
     }
+    false
 }
 
 pub fn PictureOut.pump(mut v: PictureOut, now_ms: u64) -> Vec<Outgoing> needs { freemix.process.Processes, std.sys.Env } {
+    let out: Vec<Outgoing> = []
+    for frame in v.frames(now_ms) {
+        for i in 0..frame.payloads.len() {
+            out.push(Outgoing {
+                timestamp: ((frame.at_ms * 90) & 0xffff_ffff).to_u32(), marker: i + 1 == frame.payloads.len(), payload: frame.payloads[i].clone(),
+            })
+        }
+    }
+    out
+}
+
+/// The same as whole pictures, in the order they were given.
+pub fn PictureOut.frames(mut v: PictureOut, now_ms: u64) -> Vec<EncodedFrame> needs { freemix.process.Processes, std.sys.Env } {
     if codec_start(mut v.codec, now_ms) {
         v.begun = false
         v.sets = []
-        let (fourcc, w, h) = match v.feed { .Jpeg => ("MJPG", 640u64, 360u64), .Rgba { width, height } => ("RGBA", width, height) }
+        let (fourcc, w, h) = match v.feed { .Jpeg | .Shared => ("MJPG", 640u64, 360u64), .Planes { width, height } => ("I420", width, height) }
         let _ = codec_offer(mut v.codec, now_ms, ivf_header(fourcc, w, h).view_of())
         v.codec.owed_ms = .None
     }
     codec_pump(mut v.codec, now_ms)
-    let out: Vec<Outgoing> = []
+    let out: Vec<EncodedFrame> = []
     let good = try {
         while encoded_next(mut v)? is .Some(frame) {
             v.encoded += 1
-            for i in 0..frame.bytes.len() {
-                out.push(Outgoing {
-                    timestamp: ((frame.at_ms * 90) & 0xffff_ffff).to_u32(), marker: i + 1 == frame.bytes.len(), payload: frame.bytes[i].clone(),
-                })
-            }
+            out.push(frame.clone())
         }
         true
     } catch { _ => false }
@@ -178,21 +225,24 @@ pub fn PictureOut.pump(mut v: PictureOut, now_ms: u64) -> Vec<Outgoing> needs { 
     out
 }
 
-priv struct Encoded {
-    at_ms: u64
-    bytes: Vec<Vec<u8>>
+/// One picture, cut for RTP.
+pub struct EncodedFrame {
+    pub at_ms: u64
+    pub keyframe: bool
+    pub payloads: Vec<Vec<u8>>
 }
 
-priv fn encoded_next(mut v: PictureOut) -> Option<Encoded> fails { BadStream } {
+priv fn encoded_next(mut v: PictureOut) -> Option<EncodedFrame> fails { BadStream } {
     let most = freemix.network.WEBRTC_MAX_PAYLOAD_BYTES
     if v.kind == .H264 {
         let .Some(p) = read_flv(mut v.codec.out, mut v.begun, mut v.sets)? else { return .None }
         if p.keyframe { v.keyframes += 1 }
-        return .Some(Encoded { at_ms: p.at_ms, bytes: freemix.network.rtp_h264_payloads(p.units, most) })
+        return .Some(EncodedFrame { at_ms: p.at_ms, keyframe: p.keyframe, payloads: freemix.network.rtp_h264_payloads(p.units, most) })
     }
     let .Some(f) = read_ivf(mut v.codec.out, mut v.begun)? else { return .None }
-    if f.bytes.len() > 0 && f.bytes[0] & 1 == 0 { v.keyframes += 1 }
-    .Some(Encoded { at_ms: f.at_ms, bytes: freemix.network.rtp_vp8_payloads(f.bytes.view_of(), most) })
+    let keyframe = f.bytes.len() > 0 && f.bytes[0] & 1 == 0
+    if keyframe { v.keyframes += 1 }
+    .Some(EncodedFrame { at_ms: f.at_ms, keyframe, payloads: freemix.network.rtp_vp8_payloads(f.bytes.view_of(), most) })
 }
 
 /// Drops what is on its way through the encoder. The next picture is a keyframe.

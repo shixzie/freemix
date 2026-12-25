@@ -15,11 +15,13 @@ priv struct RenditionTrouble {
     absent: u64 = 0
     /// Fails after its first frame.
     dying: u64 = 0
-    /// Never has room again after its second frame.
+    /// Is 8 seconds behind for good after its second frame.
     slow: u64 = 0
+    /// Has no room for a picture from its third to its sixth frame.
+    late: u64 = 0
     /// Reports room but drops its third frame.
     torn: u64 = 0
-    /// Every sink is full for this many questions after its second frame.
+    /// Every sink is 8 seconds behind for this many questions after its second frame.
     jam: u64 = 0
 }
 
@@ -30,8 +32,8 @@ priv fn rendition_answer(c: RenditionSeen, handle: SinkHandle, t: RenditionTroub
         else if c.stopped { .Finished } else { .Running }
     SinkStatus {
         handle, phase, ended: dead || c.aborted || c.stopped, accepted_frames: c.frames, accepted_samples: c.values / 2,
-        dropped_frames: 0, repaired_values: 0, queued_frames: if full && t.jam + t.slow > 0 { 4 } else { 0 }, queued_bytes: 0,
-        encoded_frames: c.frames, encoded_us: 0, output_bytes: 0,
+        dropped_frames: 0, repaired_values: 0, queued_frames: 0, queued_bytes: 0,
+        encoded_frames: c.frames, encoded_us: 0, output_bytes: 0, room: !full || t.jam + t.slow == 0,
     }
 }
 
@@ -47,7 +49,7 @@ priv layer RenditionScript(trouble: RenditionTrouble): Sinks {
         if id == trouble.absent { fail .TooManySinks }
         SinkHandle { id }
     }
-    fn push(handle: SinkHandle, _rgba: [u8], master: [f32]) -> PushOutcome fails { SinkError } {
+    fn push(handle: SinkHandle, rgba: [u8], master: [f32]) -> PushOutcome fails { SinkError } {
         seen.with { mut all =>
             let i = handle.id - 1
             if all[i].stopped || all[i].aborted { return .Ended }
@@ -55,9 +57,12 @@ priv layer RenditionScript(trouble: RenditionTrouble): Sinks {
             all[i].frames += 1
             all[i].values += master.len()
             all[i].asked = 0
+            if rgba.is_empty() || (handle.id == trouble.late && all[i].frames > 2 && all[i].frames < 7) { return .Repeated }
             .Queued
         }
     }
+    fn limited(handle: SinkHandle, mut into: Vec<f32>) -> bool { false }
+    fn set_ceilings(rows: [SinkCeiling]) {}
     fn pump(_budget_us: u64) fails { SinkError } {}
     fn status(handle: SinkHandle) -> SinkStatus fails { SinkError } {
         seen.with { mut all =>
@@ -180,17 +185,17 @@ test "renditions live: every rung gets every tick and the same sound" {
         let picture: Vec<u8> = Vec.filled(128 * 128 * 4, 0u8)
         assert g.offer(29, picture, []) == .Refused
         assert g.offer(30, picture[0..8], []) == .Refused
-        // Two show ticks are missing, and this one has no sound.
+        // Two show ticks are missing and become silent stills. This one has no sound either.
         assert g.offer(32, picture, []) == .Queued
-        assert g.counts() == (RenditionCounts { ticks: 31, skipped: 2, refused: 2, silent: 1 })
+        assert g.counts() == (RenditionCounts { ticks: 33, repeated: 2, skipped: 2, refused: 2, silent: 3 })
         g.stop()
         assert g.offer(33, picture, []) == .Ended
         g.poll()
         assert g.finished()
         let rows = g.status()
         for r in rows {
-            assert r.complete && r.ticks == 31 && r.end == .Some(.Stopped)
-            assert r.sink is .Some(st) && st.accepted_samples * 30_000 / (48_000 * 1001) >= 30
+            assert r.complete && r.ticks == 33 && r.end == .Some(.Stopped)
+            assert r.sink is .Some(st) && st.accepted_samples * 30_000 / (48_000 * 1001) >= 32
             assert r.sink is .Some(a) && rows[0].sink is .Some(b) && a.accepted_samples == b.accepted_samples
         }
     }
@@ -214,7 +219,28 @@ test "renditions live: a rung that dies, tears or never opens leaves the others 
     }
 }
 
-test "renditions live: a short jam costs all rungs the same ticks, a lasting one costs only the slow rung" {
+test "renditions live: a rung that is behind repeats pictures, and no rung loses a tick or its sound" {
+    provide { RenditionScript(RenditionTrouble { late: 3 }) } {
+        let g = RenditionGroup.start(rendition_ladder())?
+        assert rendition_run(mut g, 0, 20) == 20
+        g.poll()
+        assert g.live() == 3 && g.counts() == (RenditionCounts { ticks: 20, repeated: 4 })
+        let rows = g.status()
+        for r in rows {
+            assert r.ticks == 20 && r.sink is .Some(a) && rows[0].sink is .Some(b) && a.accepted_samples == b.accepted_samples
+        }
+        // A show that stood still for a minute makes up for four seconds of it.
+        assert rendition_run(mut g, 1820, 1) == 1
+        assert g.counts().ticks == 20 + 119 + 1 && g.counts().skipped == 1800
+    }
+    // Nothing is made up before the first picture.
+    provide { RenditionScript(RenditionTrouble {}) } {
+        let g = RenditionGroup.start(rendition_ladder())?
+        assert rendition_run(mut g, 500, 2) == 2 && g.counts().ticks == 2
+    }
+}
+
+test "renditions live: when all are seconds behind they lose the same ticks, and one alone is ended" {
     provide { RenditionScript(RenditionTrouble { jam: 3 }) } {
         let g = RenditionGroup.start(rendition_ladder())?
         assert rendition_run(mut g, 0, 20) == 17
@@ -223,12 +249,11 @@ test "renditions live: a short jam costs all rungs the same ticks, a lasting one
     }
     provide { RenditionScript(RenditionTrouble { slow: 3 }) } {
         let g = RenditionGroup.start(rendition_ladder())?
-        // Two ticks, then 14 of patience (half of 29.97), then the others go on.
-        assert rendition_run(mut g, 0, 30) == 16
+        assert rendition_run(mut g, 0, 30) == 30
         g.poll()
         let rows = g.status()
-        assert rows[2].end == .Some(.Lagging { tick: 16 }) && rows[2].ticks == 2
-        assert rows[0].ticks == 16 && rows[1].ticks == 16 && g.counts().dropped == 14
+        assert rows[2].end == .Some(.Lagging { tick: 2 }) && rows[2].ticks == 2
+        assert rows[0].ticks == 30 && rows[1].ticks == 30 && g.counts().dropped == 0
     }
 }
 

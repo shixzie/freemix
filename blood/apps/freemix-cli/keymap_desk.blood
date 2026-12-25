@@ -150,9 +150,10 @@ pub fn keymap_edited(old: freemix.automation.Keymap, edit: KeymapEdit, on: freem
 }
 
 /// An absent file has no keys yet.
-priv fn keymap_load(path: str) -> Result<freemix.automation.Keymap, str> needs { std.sys.Fs } {
+priv fn keymap_load(path: str) -> Result<freemix.automation.Keymap, str> needs { freemix.vetting.FileTrial, std.sys.Fs } {
     if !(std.sys.Fs.exists(path) catch { _ => return .Err("the key file cannot be read") }) { return .Ok(freemix.automation.Keymap {}) }
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, freemix.automation.KEYMAP_MAX_FILE_BYTES) catch { _ => return .Err("the key file cannot be read, or is too large") }
+    if freemix.vetting.FileTrial.refuse("keys", bytes.view_of()) is .Some(fault) { return .Err(fault.message()) }
     let text = bytes.to_str() catch { _ => return .Err("the key file is not text") }
     match (try freemix.automation.Keymap.read(text)) { .Ok(map) => .Ok(map), .Err(why) => .Err("the key file cannot be used: ${why.message()}") }
 }
@@ -179,7 +180,7 @@ priv fn keymap_listing(map: freemix.automation.Keymap, on: freemix.automation.Ke
     out
 }
 
-pub fn run_keymap(call: KeymapCli) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+pub fn run_keymap(call: KeymapCli) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let map = match keymap_load(call.file) { .Ok(map) => map, .Err(why) => fail CliFailure.domain(why) }
     let edit: KeymapEdit = match call.verb {
         .List => return CliOutcome.success(keymap_listing(map, call.platform)),
@@ -271,7 +272,7 @@ priv fn agent_key_receipt(key: str, version: str) -> std.json.Value {
     out.finish()
 }
 
-priv fn agent_keys_file(file: str, path: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { AgentError } {
+priv fn agent_keys_file(file: str, path: str, args: std.json.Value) -> std.json.Value needs { freemix.vetting.FileTrial, std.sys.Fs } fails { AgentError } {
     if file.is_empty() { fail agent_error("unavailable", "The operator has to name this console's file with --keymap at launch.") }
     let map = match keymap_load(file) { .Ok(map) => map, .Err(why) => fail agent_error("unavailable", why) }
     if path == "keys.list" { return agent_value(agent_keys_page(map))? }

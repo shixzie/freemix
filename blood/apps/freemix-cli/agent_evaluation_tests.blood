@@ -26,8 +26,8 @@ priv fn aev_answer(code: str, calls: u64, want: str)
 // If the operator presses Cut now, which input leaves Program and which one replaces it?
 test "agent evaluation: the next cut" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
-        aev_answer(r#"const s = await fm.show.get({});
-const { items } = await fm.inputs.list({});
+        aev_answer(r#"const s = await tools.show.get({});
+const { items } = await tools.inputs.list({});
 const next = items.find(i => i.id === s.preview);
 const now = items.find(i => i.id === s.program);
 return `${next.name} replaces ${now.name}`;"#, 2, r#""Camera 2 replaces Camera 1""#)?
@@ -37,13 +37,13 @@ return `${next.name} replaces ${now.name}`;"#, 2, r#""Camera 2 replaces Camera 1
 // Which cue would GO fire, and which input would its cut put on air?
 test "agent evaluation: the standby cue" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
-        aev_answer(r#"const { lists } = await fm.cues.list({});
+        aev_answer(r#"const { lists } = await tools.cues.list({});
 const ready = lists.find(l => l.standby != null);
-const sheet = await fm.cues.get({ list: ready.list });
+const sheet = await tools.cues.get({ list: ready.list });
 const cue = sheet.cues.find(c => c.cue === ready.standby);
 if (!cue.steps.includes('cut')) throw new Error('the standby cue does not cut');
-const s = await fm.show.get({});
-const input = await fm.inputs.get({ input: s.preview });
+const s = await tools.show.get({});
+const input = await tools.inputs.get({ input: s.preview });
 return `Cue ${cue.cue}: ${input.name}`;"#, 4, r#""Cue 1: Camera 2""#)?
     }
 }
@@ -51,8 +51,8 @@ return `Cue ${cue.cue}: ${input.name}`;"#, 4, r#""Cue 1: Camera 2""#)?
 // Which cue needs project editing rights, and which kind of step does it have?
 test "agent evaluation: a cue that edits the project" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
-        aev_answer(r#"const { lists } = await fm.cues.list({});
-const sheet = await fm.cues.get({ list: lists[0].list });
+        aev_answer(r#"const { lists } = await tools.cues.list({});
+const sheet = await tools.cues.get({ list: lists[0].list });
 const cue = sheet.cues.find(c => c.needs.edit);
 return [cue.cue, cue.steps.join('+')];"#, 2, r#"["3","title-text"]"#)?
     }
@@ -61,10 +61,10 @@ return [cue.cue, cue.steps.join('+')];"#, 2, r#"["3","title-text"]"#)?
 // Which input has an ISO recording lane, where is it, and what is the lane doing?
 test "agent evaluation: the ISO camera" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
-        aev_answer(r#"const iso = await fm.iso.status({});
+        aev_answer(r#"const iso = await tools.iso.status({});
 const lane = iso.lanes[0];
 if (!lane) throw new Error('no input has an ISO lane');
-const input = await fm.inputs.get({ input: lane.input });
+const input = await tools.inputs.get({ input: lane.input });
 return [input.name, input.live ? 'program' : input.preview ? 'preview' : 'idle', lane.state];"#, 2, r#"["Camera 2","preview","off"]"#)?
     }
 }
@@ -72,9 +72,9 @@ return [input.name, input.live ? 'program' : input.preview ? 'preview' : 'idle',
 // How many unmuted strips are closed only because they follow video and are not on air?
 test "agent evaluation: strips closed by follow video" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
-        aev_answer(r#"const s = await fm.show.get({});
-const overlays = await fm.overlays.list({});
-const mixer = await fm.mixer.get({});
+        aev_answer(r#"const s = await tools.show.get({});
+const overlays = await tools.overlays.list({});
+const mixer = await tools.mixer.get({});
 const shown = overlays.items.filter(o => o.active).map(o => o.source);
 return mixer.strips.filter(t => !t.muted && t.follow_video && t.input !== s.program && !shown.includes(t.input)).length;"#, 3, "3")?
     }
@@ -83,8 +83,8 @@ return mixer.strips.filter(t => !t.muted && t.follow_video && t.input !== s.prog
 // How many recorders are requested, how many have a fresh report, and what is the ISO state?
 test "agent evaluation: what recording can be confirmed" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
-        aev_answer(r#"const out = await fm.outputs.get({});
-const iso = await fm.iso.status({});
+        aev_answer(r#"const out = await tools.outputs.get({});
+const iso = await tools.iso.status({});
 const requested = out.recorders.filter(r => r.requested).length;
 const reported = out.recorders.filter(r => r.state != null).length;
 return [requested, reported, iso.state];"#, 2, r#"[0,0,"off"]"#)?
@@ -94,10 +94,10 @@ return [requested, reported, iso.state];"#, 2, r#"[0,0,"off"]"#)?
 // Which inputs are on no mix, on or queued for no overlay, and have no ISO lane?
 test "agent evaluation: inputs that are free" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
-        aev_answer(r#"const { items } = await fm.inputs.list({});
-const mixes = await fm.mixes.list({});
-const overlays = await fm.overlays.list({});
-const iso = await fm.iso.status({});
+        aev_answer(r#"const { items } = await tools.inputs.list({});
+const mixes = await tools.mixes.list({});
+const overlays = await tools.overlays.list({});
+const iso = await tools.iso.status({});
 return items
   .filter(i => !mixes.items.some(m => m.program === i.id || m.preview === i.id))
   .filter(i => !overlays.items.some(o => o.source === i.id || o.queue.includes(i.id)))
@@ -109,12 +109,12 @@ return items
 // Do six desks describe the same revision of the same project?
 test "agent evaluation: one revision across the desks" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
-        aev_answer(r#"const s = await fm.show.get({});
-const cues = await fm.cues.list({});
-const clocks = await fm.clocks.list({});
-const feeds = await fm.feeds.sources({});
-const buses = await fm.mixer.buses({});
-const scripts = await fm.scripts.list({});
+        aev_answer(r#"const s = await tools.show.get({});
+const cues = await tools.cues.list({});
+const clocks = await tools.clocks.list({});
+const feeds = await tools.feeds.sources({});
+const buses = await tools.mixer.buses({});
+const scripts = await tools.scripts.list({});
 const same = [cues, clocks, feeds, buses, scripts].every(d =>
   d.project === s.project && d.log === s.log && d.revision === s.revision);
 return same ? s.revision : 'mixed';"#, 6, r#""5""#)?
@@ -124,8 +124,8 @@ return same ? s.revision : 'mixed';"#, 6, r#""5""#)?
 // Which fresh data sources are not used by any title mapping?
 test "agent evaluation: a feed that nothing uses" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
-        aev_answer(r#"const { sources } = await fm.feeds.sources({});
-const { mappings } = await fm.feeds.mappings({});
+        aev_answer(r#"const { sources } = await tools.feeds.sources({});
+const { mappings } = await tools.feeds.mappings({});
 return sources
   .filter(f => f.status === 'fresh' && !mappings.some(m => m.source === f.source))
   .map(f => f.source);"#, 2, r#"["scores"]"#)?
@@ -135,11 +135,11 @@ return sources
 // Reading inputs three at a time, what is the last one called, and where is its fader?
 test "agent evaluation: the last input by page" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
-        aev_answer(r#"const first = await fm.inputs.list({ limit: 3 });
-const second = await fm.inputs.list({ limit: 3, offset: first.next });
+        aev_answer(r#"const first = await tools.inputs.list({ limit: 3 });
+const second = await tools.inputs.list({ limit: 3, offset: first.next });
 if (second.next != null) throw new Error('there are more pages');
 const last = second.items.at(-1);
-const mixer = await fm.mixer.get({});
+const mixer = await tools.mixer.get({});
 return [last.name, mixer.strips.find(t => t.input === last.id).gain_millidb];"#, 3, r#"["Camera 4",0]"#)?
     }
 }
@@ -153,8 +153,9 @@ test "agent evaluation: every method used is found offline, enabled and read onl
         for method in methods {
             let found = agt_ok(agt_run(["agent", "search", method.clone()], "", "")?)?
             let items = found.get("items")?
-            assert items.len() == 1 && agent_text(items.at(0)?, "method")? == method
-            assert agent_bool(items.at(0)?, "enabled")? && !agent_bool(items.at(0)?, "write")?
+            assert items.len() == 1 && agent_text(items.at(0)?, "path")? == method
+            // This launch has no grants, and a change would be `disabled`.
+            assert items.at(0)?.get_view("disabled").is_none()
         }
         assert DtDaemon.counts() == (0, 0)
     }

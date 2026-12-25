@@ -55,6 +55,7 @@ pub fn trigger_event_text(event: freemix.protocol.TriggerEditEvent) -> str {
         .CallConnected => "its guest connects", .CallDisconnected => "its guest disconnects",
         .SpeakerStarted => "becomes the active speaker", .SpeakerStopped => "stops being the active speaker",
         .Entered { place } => "goes to ${trigger_place_text(place)}", .Left { place } => "leaves ${trigger_place_text(place)}",
+        .KeyPressed { key } => "its caller presses ${key}",
     }
 }
 

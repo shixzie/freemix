@@ -35,6 +35,8 @@ priv struct MixerSeat {
     follow: bool
     /// Only of a strip that is silenced now.
     heard: Option<freemix.protocol.MixerHeard> = .None
+    /// Only of a strip in a microphone group.
+    share: Option<freemix.protocol.MixerShareStrip> = .None
     /// Aux A to G of a strip.
     sends: Vec<freemix.protocol.MixerSendState> = []
     /// Of a strip that is in a group: that one's name.
@@ -58,12 +60,15 @@ priv struct MixerPage {
     first: u64
     total: u64
     rows: Vec<MixerSeat>
+    shares: freemix.protocol.MixerShares
+    /// The kinds of output, each before its own outputs.
+    ceilings: Vec<freemix.protocol.OutputCeilingState> = []
     /// Whether who asked may also edit the project.
     edit: bool = false
 }
 
 priv enum MixerFind {
-    Found { server: str, revision: u64, soloed: u32, seat: MixerSeat }
+    Found { server: str, revision: u64, soloed: u32, seat: MixerSeat, shares: freemix.protocol.MixerShares }
     Missing { server: str }
     Down
 }
@@ -76,6 +81,11 @@ priv enum MixerWish {
     Solo(bool)
     Follow(bool)
     ClearSolo
+    /// Gain sharing of a member of a microphone group.
+    Share(bool)
+    /// Into this microphone group, which is made if there is none.
+    ShareIn(u64)
+    ShareOut
 }
 
 priv struct MixerForm {
@@ -88,6 +98,8 @@ priv struct MixerForm {
     seen: i32
     /// The typed level.
     gain: str
+    /// The chosen microphone group, or 0.
+    group: u64
 }
 
 // ---------------------------------- names ----------------------------------
@@ -204,6 +216,8 @@ priv fn mixer_ask(caller: freemix.ingress.CallerContext, query: freemix.protocol
         server: title_seal("p", std.json.encode(message.server)), revision: message.revision,
         master: mixer_fixed(.Master, "Master", message.master.gain_millidb, message.master.muted),
         auxiliary: [], groups: [], soloed: 0, first: 0, total: 0, rows: [],
+        ceilings: if message.ceilings is .Some(rows) { freemix.protocol.output_ceiling_rows(rows) } else { [] },
+        shares: message.shares.clone() ?? freemix.protocol.MixerShares.of(freemix.protocol.MicDeskConfig {}),
     }
     for bus in message.auxiliary { page.auxiliary.push(mixer_fixed(.Aux(bus.aux), bus.name, bus.gain_millidb, bus.muted)) }
     for g in message.groups {
@@ -223,6 +237,7 @@ priv fn mixer_ask(caller: freemix.ingress.CallerContext, query: freemix.protocol
                     gain: s.gain_millidb, muted: s.muted, soloed: s.soloed, follow: s.follow_video, sends: s.sends.clone(),
                     over: if s.group is .Some(g) && message.groups.get_cloned((g - 1).to_u64()) is .Some(row) { row.name.clone() } else { "" },
                     heard: message.heard.find { row => row.input == s.input },
+                    share: if message.shares is .Some(desk) { desk.strip(s.input) } else { Option.None },
                 })
             }
         }
@@ -276,7 +291,7 @@ priv fn mixer_find(caller: freemix.ingress.CallerContext, target: MixerTarget, h
     for _ in 0..MIXER_READS {
         let .Some(page) = mixer_ask(caller, mixer_query(buses, offset)) else { return .Down }
         if mixer_pick(page, target) is .Some(seat) {
-            return .Found { server: page.server.clone(), revision: page.revision, soloed: page.soloed, seat }
+            return .Found { server: page.server.clone(), revision: page.revision, soloed: page.soloed, seat, shares: page.shares.clone() }
         }
         let next = page.first + page.rows.len()
         if restart {
@@ -301,7 +316,8 @@ priv fn mixer_form(form: str) -> Option<MixerForm> {
     let known: Option<i32> = try std.num.parse_i32(field(form, "seen"))
     let seen = known?
     if seen < freemix.protocol.MIN_MIXER_GAIN_MILLIDB || seen > freemix.protocol.MAX_MIXER_SEND_MILLIDB { return .None }
-    .Some(MixerForm { server, once, target, op: field(form, "op"), seen, gain: field(form, "gain") })
+    .Some(MixerForm { server, once, target, op: field(form, "op"), seen, gain: field(form, "gain"),
+        group: std.num.parse_u64(field(form, "mic-group")) ?? 0 })
 }
 
 priv fn mixer_command(target: MixerTarget, wish: MixerWish) -> Option<freemix.protocol.MixerCommand> {
@@ -312,7 +328,7 @@ priv fn mixer_command(target: MixerTarget, wish: MixerWish) -> Option<freemix.pr
                 .Mute(on) => .Mute { muted: on },
                 .Solo(on) => .Solo { soloed: on },
                 .Follow(on) => .FollowVideo { follow_video: on },
-                .ClearSolo => return .None,
+                .ClearSolo | .Share(_) | .ShareIn(_) | .ShareOut => return .None,
             }
             .Some(.Strip { input: freemix.protocol.WireInputId { value: id }, change })
         }
@@ -344,6 +360,28 @@ priv fn mixer_fader(wish: MixerWish) -> Option<freemix.protocol.MixerFaderChange
     }
 }
 
+/// Gain sharing of one strip, from the groups as they are now.
+priv fn mixer_share_command(target: MixerTarget, wish: MixerWish, shares: freemix.protocol.MixerShares) -> Option<freemix.protocol.MicDeskCommand> {
+    let .Strip(id) = target else { return .None }
+    let input = freemix.protocol.WireInputId { value: id }
+    let operation: freemix.protocol.MicDeskOperation = match wish {
+        .Share(on) => {
+            let row = shares.strip(input)?
+            .SetMember { number: row.number, member: freemix.protocol.MicDeskMember { enabled: on, ..row.member } }
+        }
+        .ShareIn(number) => {
+            let member = freemix.protocol.MicDeskMember { input }
+            if (shares.groups.any { g => g.number == number }) { .SetMember { number, member } }
+            else { .SetGroup { group: freemix.protocol.MicDeskGroup {
+                number, name: "Microphones ${number}", attack_us: .Some(freemix.protocol.NEW_MIC_DESK_ATTACK_US), members: [member] } } }
+        }
+        .ShareOut => .RemoveMember { input },
+        _ => return .None,
+    }
+    let command = freemix.protocol.MicDeskCommand { fingerprint: shares.fingerprint, operation }
+    if (try command.validate()).is_err() { .None } else { .Some(command) }
+}
+
 /// Whether the desk already is as wished, by an earlier tap or someone else.
 priv fn mixer_holds(seat: MixerSeat, soloed: u32, wish: MixerWish) -> bool {
     match wish {
@@ -352,5 +390,8 @@ priv fn mixer_holds(seat: MixerSeat, soloed: u32, wish: MixerWish) -> bool {
         .Solo(on) => seat.soloed == on,
         .Follow(on) => seat.follow == on,
         .ClearSolo => soloed == 0,
+        .Share(on) => seat.share is .Some(row) && row.member.enabled == on,
+        .ShareIn(number) => seat.share is .Some(row) && row.number == number && row.member.enabled,
+        .ShareOut => seat.share.is_none(),
     }
 }

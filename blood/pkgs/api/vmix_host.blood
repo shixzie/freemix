@@ -4,8 +4,8 @@ namespace freemix.api
 // Studio reads, with the caller's own role.
 
 pub bundle VmixHost = {
-    freemix.ingress.Authority, freemix.ingress.Editors, freemix.server.ProductionHost, freemix.server.PtzHost,
-    freemix.server.ReplayHost, freemix.server.IsoHost,
+    freemix.ingress.Authority, freemix.ingress.Editors, freemix.server.ProductionHost, freemix.server.ShowHost,
+
 }
 
 /// The transition buttons, dynamic slots and replay selection of vMix. FreeMix saves none of
@@ -32,18 +32,54 @@ pub struct VmixPresets {
     pub replay_back: Vec<bool>
     /// The speeds that events keep for themselves.
     pub replay_speeds: Vec<(u32, freemix.protocol.ReplaySpeed)> = []
+    /// The order in which events are listed here, once one was moved. Others follow.
+    pub replay_order: Vec<u32> = []
+    /// Events as they will be once the desk's status shows what was asked for here.
+    pub replay_ahead: Vec<VmixEventAhead> = []
     /// What replay recorded before it was stopped here.
     pub replay_sources: Vec<freemix.protocol.WireInputId> = []
     /// The display outputs that were turned off here.
     pub displays: Vec<freemix.protocol.DisplayBinding> = []
     /// Where the recordings of live delays began.
     pub delays: Vec<VmixDelayMark> = []
+    /// The effects of virtual inputs that were turned off here.
+    pub effects_off: Vec<VmixEffectMemory> = []
     /// Work that goes on after its function was answered; see `vmix_tick`.
     pub timed: Vec<VmixTimed> = []
     /// Deck orders whose answer is still out.
     pub tickets: Vec<u64> = []
     /// False where nothing outlives one request, so that setting is refused.
     pub kept: bool = true
+}
+
+/// A replay desk answers a change of its library later than the function that asked for it is
+/// answered. The next function reads the event from here until then.
+@derive(Eq, Show)
+pub struct VmixEventAhead {
+    pub event: freemix.protocol.ReplayEventStatus
+    pub until_ms: u64
+}
+
+/// How long a change is taken for granted that the status does not show. A refused one ends so too.
+const VMIX_AHEAD_MS: u64 = 1_000
+
+fn VmixPresets.expect(mut p: VmixPresets, move event: freemix.protocol.ReplayEventStatus, now_ms: u64) {
+    let id = event.id
+    p.replay_ahead.retain { row => row.event.id != id }
+    p.replay_ahead.push(VmixEventAhead { event, until_ms: now_ms.saturating_add(VMIX_AHEAD_MS) })
+}
+
+/// Puts the expected events into a status.
+fn VmixPresets.look_ahead(mut p: VmixPresets, mut events: Vec<freemix.protocol.ReplayEventStatus>, now_ms: u64) {
+    if p.replay_ahead.is_empty() { return }
+    for row in std.mem.take(mut p.replay_ahead) {
+        if now_ms >= row.until_ms { continue }
+        for i in 0..events.len() {
+            if events[i].id != row.event.id || events[i] == row.event { continue }
+            events[i] = row.event.clone()
+            p.replay_ahead.push(row.clone())
+        }
+    }
 }
 
 pub fn VmixPresets.new() -> VmixPresets {

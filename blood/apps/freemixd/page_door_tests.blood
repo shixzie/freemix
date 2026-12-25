@@ -1,0 +1,100 @@
+namespace freemixd_main
+
+priv shareable service DoorSeen { fn note(what: str)
+    fn all() -> Vec<str> }
+priv layer DoorSeen.Live: DoorSeen {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn note(what: str) { seen.with { mut s => s.push(what.clone()) } }
+    fn all() -> Vec<str> { seen.with { s => s.clone() } }
+}
+
+priv layer DoorSite: http.App needs { DoorSeen } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/a", 7)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        DoorSeen.note("page")
+        // The server hands on what no route matches, and the pages answer it.
+        if req.match_status == 404 { return http.Response.status(404) }
+        http.Response.text(200, std.bytes.to_str(req.body_bytes()) ?? "")
+    }
+}
+
+/// Stops the server on the third tick.
+priv layer DoorClock: http.Ticker needs { DoorSeen } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        DoorSeen.note("tick")
+        let ticks: u64 = 0
+        for what in DoorSeen.all() { if what == "tick" { ticks += 1 } }
+        if ticks == 3 { .Stop } else { .Continue }
+    }
+}
+
+test "page door: the show thread answers pages between ticks, with the request's own body, and stops the server" {
+    provide { std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.PoolTasks, DoorSeen.Live, PageDoor.Live } { provide { DoorSite, DoorClock } {
+        let routes = http.RouterBuilder.new()
+        http.App.routes(mut routes)?
+        let watcher = std.sys.Signals.open([std.sys.Signal.Term])?
+        let said = std.sync.Mutex.new("")
+        scope {
+            let web = fork {
+                door_client(routes, said)
+                // As the server does: it looks on every turn whether the show wants it to stop.
+                while !PageDoor.stopping() { std.sys.Clock.sleep(std.time.millis(1)) }
+                PageDoor.leave()
+            }
+            serve_door(watcher)
+            assert std.tasks.Task.join(move web).is_ok()
+        }
+        let heard = std.sync.Mutex.into_inner(move said)
+        watcher.close()?
+        assert heard == "200 first|200 second|404 "
+        let seen = DoorSeen.all()
+        let pages: u64 = 0
+        let ticks: u64 = 0
+        for what in seen { if what == "page" { pages += 1 } else { ticks += 1 } }
+        assert pages == 3 && ticks >= 3
+        // Ticks begin before the first page.
+        assert seen[0] == "tick"
+    } }
+}
+
+priv fn door_client(routes: http.RouterBuilder, said: std.sync.Mutex<str>) needs { PageDoor } {
+    provide { PagesBehindDoor(routes) } { provide { http.Exchange.FromApp } {
+        let .Ok(server) = (try http.TestServer.new()) else { return }
+        let first = server.call(http.TestReq.post("/a").body_text("first"))
+        let second = server.call(http.TestReq.post("/a").body_text("second"))
+        let third = server.call(http.TestReq.get("/b"))
+        said.with { mut s => s = "${first.status} ${first.body_text() ?? "?"}|${second.status} ${second.body_text() ?? "?"}|${third.status} " }
+    } }
+}
+
+test "page door: a closed door answers 503 and nobody waits" {
+    provide { PageDoor.Live } {
+        PageDoor.leave()
+        assert PageDoor.left() && PageDoor.next(1) is .None
+        let routes = http.RouterBuilder.new()
+        routes.add(.Post, "/a", 7)?
+        provide { PagesBehindDoor(routes) } { provide { http.Exchange.FromApp } {
+            assert http.TestServer.new()?.call(http.TestReq.post("/a").body_text("late")).status == 503
+        } }
+    }
+}
+
+/// Never stops by itself.
+priv layer DoorIdle: http.Ticker { fn on_tick(now_ms: u64) -> http.TickAction { .Continue } }
+
+test "page door: a signal stops the server, and ticks go on until it has ended" {
+    provide { std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.PoolTasks, DoorSeen.Live, PageDoor.Live } { provide { DoorSite, DoorIdle } {
+        let watcher = std.sys.Signals.open([std.sys.Signal.Term])?
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        scope {
+            let web = fork {
+                while !PageDoor.stopping() { std.sys.Clock.sleep(std.time.millis(1)) }
+                PageDoor.leave()
+            }
+            serve_door(watcher)
+            assert std.tasks.Task.join(move web).is_ok()
+        }
+        watcher.close()?
+        assert PageDoor.stopping()
+    } }
+}

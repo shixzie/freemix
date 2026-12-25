@@ -1,7 +1,7 @@
 namespace freemixd_main
 
 // What production clocks need from this host (SW-013): the system's time zone
-// files, and the running replay decks and recordings.
+// files, and the running replay decks, recordings and streams.
 
 /// Where Linux and macOS keep the zone files.
 priv const ZONE_ROOT: str = "/usr/share/zoneinfo"
@@ -56,6 +56,7 @@ priv fn checked_authority(core: freemix.control.ControlCore, live: MediaState) -
 priv fn recording_samples(outputs: [DestinationStatus], iso: IsoDesk) -> Vec<freemix.engine.RecordingSample> {
     let out: Vec<freemix.engine.RecordingSample> = []
     for d in outputs {
+        if d.kind == "stream" && d.id != 0 { out.push(freemix.engine.RecordingSample { source: .Stream(d.id), elapsed_ms: d.on_air_ms }) }
         if d.kind != "recorder" || d.id < 1 || d.id > 2 { continue }
         let elapsed_ms: Option<u64> = .None
         if d.state == "recording" || d.state == "congested" { elapsed_ms = .Some(d.elapsed_ms) }

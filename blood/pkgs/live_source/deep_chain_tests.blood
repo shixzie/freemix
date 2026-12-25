@@ -22,11 +22,11 @@ test "containers: ten bits survive deinterlacing, turning and scaling, and only 
                     let b = Sources.read(id, 0)?
                     if b.state is .Failed { .. } { break }
                     let .Some(f) = b.image else { continue }
-                    assert deep == (f.format.pixel == .Ayuv64)
+                    assert deep == (f.format.pixel == .P210)
                     for y in 0..256u64 {
-                        let at = (y * 64 + 32) * (if deep { 8 } else { 4 })
+                        let at = (y * 64 + 32) * (if deep { 2 } else { 4 })
                         // A deep picture keeps ten bits in the upper part of sixteen.
-                        let level = if deep { (f.data[at + 2].to_u64() + f.data[at + 3].to_u64() * 256 + 32) / 64 } else { f.data[at].to_u64() }
+                        let level = if deep { (f.data[at].to_u64() + f.data[at + 1].to_u64() * 256) / 64 } else { f.data[at].to_u64() }
                         if !levels.contains(level) { levels.push(level) }
                     }
                     break

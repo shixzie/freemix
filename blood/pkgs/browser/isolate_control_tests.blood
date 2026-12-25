@@ -120,14 +120,14 @@ test "browser control: reloads merge until the helper has read one, and drop wha
 test "browser control: mute silences the page's sound and keeps its place" {
     provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
         let b = control_page()?
-        HelperDesk.say(1, test_sound(1, 0, 0, 4_000))
-        for _ in 0..200 { turns(mut b, 20) }
+        for n in 0..2 { HelperDesk.say(1, test_sound(1, n, n * 83_333_333, 4_000)) }
+        for _ in 0..400 { turns(mut b, 20) }
         assert b.mute(7, true)? && b.page(7)?.muted
         let .Some(quiet) = b.pull(7, 800)?.audio else { assert false; return }
         assert quiet.len() == 1_600 && !(quiet.any { v => v != 0.0 })
         assert b.mute(7, false)?
         let .Some(heard) = b.pull(7, 800)?.audio else { assert false; return }
-        assert heard.len() == 1_600 && heard[0] == 0.25 && b.rows[0].sound.len() / 2 == 4_000 - 1_600
+        assert heard.len() == 1_600 && heard[0] == 0.25 && b.rows[0].sound.len() / 2 == 8_000 - 1_600
         let silent = test_grant(8)
         silent.audio = false
         b.admit(silent)?

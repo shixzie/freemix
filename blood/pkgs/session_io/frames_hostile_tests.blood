@@ -103,7 +103,7 @@ priv fn hz_text(mut m: HzMeter, whole: str, words: [str]) -> str {
     out
 }
 
-test "hostile: 6000 damaged WebSocket streams run nothing, end their own session and leave none behind" {
+test "hostile: 12000 damaged WebSocket streams run nothing, end their own session and leave none behind" {
     let m = HzMeter { state: 0x5eed_0201 }
     let whole = client_frame(false, 1, "{\"Client\":")
     whole.push_bytes(client_frame(true, 9, "are you there").view_of())
@@ -113,7 +113,7 @@ test "hostile: 6000 damaged WebSocket streams run nothing, end their own session
     provide { WebRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
         freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config {}) } {
         let _ = freemix.server.SessionServer.mark_ready()?
-        for round in 0..6_000u64 {
+        for round in 0..12_000u64 {
             let now = 100 * (round + 1)
             let bytes = hz_bend(mut m, whole.view_of())
             let ticket = started("operator", now)

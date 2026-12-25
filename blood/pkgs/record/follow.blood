@@ -14,11 +14,22 @@ pub struct MovieFollower {
     pub tracks: Vec<Fmp4TrackInfo> = []
     /// Pictures in whole fragments.
     pub frames: u64 = 0
+    /// Time without a picture between two fragments, in units of `clock`: what a slow disk left out.
+    pub absent: u64 = 0
+    pub clock: u64 = 1
+    /// When the next fragment should begin.
+    pub due: Option<u64> = .None
     pub fragments: u64 = 0
     /// Sample entry of the picture track, such as `avc1` or `hvc1`.
     pub codec: str = ""
     /// How long after the movie's start its first picture comes, in milliseconds. Sound may begin before it.
     pub lead_ms: u64 = 0
+}
+
+/// Length of the movie in frames, the ones that are missing inside it included.
+pub fn MovieFollower.span(f: MovieFollower, fps_num: u64, fps_den: u64) -> u64 {
+    let unit = f.clock * fps_den
+    f.frames + (f.absent * fps_num + unit / 2) / unit
 }
 
 /// When a track begins in the movie, by the empty edit in front of it.
@@ -83,12 +94,38 @@ pub fn MovieFollower.advance(mut f: MovieFollower, path: str) -> bool
     follow_open(mut f, fd)?
 }
 
+/// The pictures of one fragment: how many, when the first begins and how long they last.
+priv fn picture_run(mut f: MovieFollower, moof: [u8], header: BoxHeader) -> (u64, u64, u64) fails { RecError } {
+    let count = 0u64
+    let begin = 0u64
+    let length = 0u64
+    for run in parse_moof(moof, header)?.tracks {
+        for t in f.tracks {
+            if t.track_id != run.track_id || t.handler != "vide" { continue }
+            if count == 0 { begin = run.base_decode_time }
+            count += run.sample_count.to_u64()
+            for d in run.sample_durations { length += d.to_u64() }
+            if t.timescale > 0 { f.clock = t.timescale.to_u64() }
+        }
+    }
+    (count, begin, length)
+}
+
+priv fn follow_fragment(mut f: MovieFollower, count: u64, begin: u64, length: u64) {
+    f.fragments += 1
+    if count == 0 { return }
+    // Less than half a frame is rounding.
+    if f.due is .Some(due) && begin > due && (begin - due) * count * 2 >= length { f.absent += begin - due }
+    f.due = .Some(begin + length)
+    f.frames += count
+}
+
 priv fn follow_open(mut f: MovieFollower, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError, RecError } {
     let size = std.sys.Fs.stat_fd(fd)?.len
     if size < f.at { fail RecError.Corrupt { offset: size, detail: "the recording became shorter" } }
     let raw = std.bytes.Bytes.new()
     let before = f.at
-    let pending: Option<u64> = .None
+    let pending: Option<(u64, u64, u64)> = .None
     let at = f.at
     let seen = 0u64
     while seen < FOLLOW_MAX_FRAGMENTS && at + 16 <= size {
@@ -106,19 +143,14 @@ priv fn follow_open(mut f: MovieFollower, fd: std.os.Fd) -> bool needs { std.sys
                 f.codec = follow_codec(raw.view_of())
                 f.lead_ms = follow_lead(raw.view_of(), header, f.tracks)?
             } else {
-                let count = 0u64
-                for run in parse_moof(raw.view_of(), header)?.tracks {
-                    for t in f.tracks { if t.track_id == run.track_id && t.handler == "vide" { count += run.sample_count.to_u64() } }
-                }
-                pending = .Some(count)
+                pending = .Some(picture_run(mut f, raw.view_of(), header)?)
             }
         }
         at += len
         if kind == "mdat" {
             // Only its media makes a fragment playable.
-            if pending is .Some(count) {
-                f.frames += count
-                f.fragments += 1
+            if pending is .Some((count, begin, length)) {
+                follow_fragment(mut f, count, begin, length)
                 seen += 1
             }
             pending = .None

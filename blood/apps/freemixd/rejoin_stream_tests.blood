@@ -110,7 +110,7 @@ priv fn rst_pair(role: freemix.protocol.WebDeviceRole) -> str needs { freemix.we
 priv fn rst_story(state: std.sync.Mutex<RejoinState>)
     needs { Browsers, Pipes, Story, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.r#test.Asserts, freemix.ingress.Authority, freemix.ingress.Editors,
         freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.api.TokenAuthenticator, freemix.api.ControlApi, http.App,
-        freemix.server.ReplayHost, freemix.server.SessionServer, freemix.session_io.ControlDoor, freemix.session_io.SessionIo, freemix.gateway.TallyDesk, freemix.gateway.TallySource, freemix.gateway.WebPreviews } fails { std.sys.IoError, http.RouteConflict, freemix.web_access.InvalidReach, freemix.web_access.PairRefusal } {
+        freemix.server.ShowHost, freemix.server.SessionServer, freemix.session_io.ControlDoor, freemix.session_io.SessionIo, freemix.gateway.TallyDesk, freemix.gateway.TallySource, freemix.gateway.WebPreviews } fails { std.sys.IoError, http.RouteConflict, freemix.web_access.InvalidReach, freemix.web_access.PairRefusal } {
     let device = rst_pair(.Operator)?
     provide { freemix.gateway.PairedBrowser } {
         provide { http.Exchange.FromApp, freemix.gateway.TallyPush, ControlUpgrade(["example.test"].to_vec(), 8443, true),

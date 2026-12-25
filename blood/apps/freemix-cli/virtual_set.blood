@@ -425,7 +425,7 @@ priv fn vset_answer(session: CliSession, call: VirtualSetCli) -> str fails { Cli
     virtual_set_text(session.show.virtual_sets, session.show.scenes, scene, session.revision, call.json)?
 }
 
-pub fn run_virtual_set(call: VirtualSetCli) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+pub fn run_virtual_set(call: VirtualSetCli) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let .Some(number) = call.action.scene() else { return CliOutcome.success(vset_answer(load_session(call.path)?, call)?) }
     if !call.action.changes() { return CliOutcome.success(vset_answer(load_session(call.path)?, call)?) }
 

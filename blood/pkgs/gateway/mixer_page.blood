@@ -75,6 +75,54 @@ priv fn mixer_heard_terms(es: bool) -> str {
     "${out}</div>"
 }
 
+priv fn mixer_share_word(es: bool, state: str) -> str {
+    match state {
+        "open" => tr(es, "speaking", "hablando"),
+        "ducked" => tr(es, "held back by a higher priority", "frenado por una prioridad mayor"),
+        "waiting" => tr(es, "waiting", "en espera"),
+        "silent" => tr(es, "silent on Master", "sin sonido en Máster"),
+        _ => tr(es, "not sharing", "sin reparto"),
+    }
+}
+
+priv fn mixer_share_name(es: bool) -> str { tr(es, "Shared gain, group", "Ganancia compartida, grupo") }
+
+/// Why a microphone is quieter than its fader says.
+priv fn mixer_share_note(es: bool, seat: MixerSeat) -> str {
+    let .Some(row) = seat.share else { return "" }
+    let level = if row.now is .Some(now) { ": ${mixer_db(es, share_tenths(now.gain_millidb))} dB" } else { "" }
+    " <span class='badge'>${mixer_share_name(es)} ${row.number}${level} · ${mixer_share_word(es, row.state())}</span>"
+}
+
+/// To a tenth of a dB: these move with every word.
+priv fn share_tenths(millidb: i32) -> i32 { (millidb - 50) / 100 * 100 }
+
+/// The same words for a page whose script writes them.
+priv fn mixer_share_terms(es: bool) -> str {
+    let out = "<div id='share-terms' hidden><i data-word='name'>${mixer_share_name(es)}</i>"
+    for state in ["open", "ducked", "waiting", "silent", "off"] { out.push("<i data-word='${state}'>${mixer_share_word(es, state)}</i>") }
+    "${out}</div>"
+}
+
+/// Joining, leaving and pausing gain sharing.
+priv fn mixer_share_controls(ctx: Context, seat: MixerSeat, name: str, groups: [freemix.protocol.MixerShareGroup]) -> str {
+    let es = ctx.es
+    if seat.share is .Some(row) {
+        let first = if row.member.enabled { mixer_button("mixer-share-off", tr(es, "Stop sharing gain", "Dejar de compartir ganancia"), name) }
+            else { mixer_button("mixer-share-on", tr(es, "Share gain", "Compartir ganancia"), name) }
+        return "${first}${mixer_button("mixer-share-out", tr(es, "Leave microphone group", "Salir del grupo de micrófonos"), name)}"
+    }
+    // A page that reloads itself would drop the choice.
+    if ctx.live { return "" }
+    let out = "<label>${tr(es, "Microphone group", "Grupo de micrófonos")} <select name='mic-group'>"
+    for number in 1..=freemix.protocol.MAX_MIC_DESK_GROUPS {
+        let title = "${number}"
+        for g in groups { if g.number == number { title = "${number} · ${esc(g.name)}" } }
+        out.push("<option value='${number}'>${title}</option>")
+    }
+    "${out}</select></label>${mixer_button("mixer-share-in", tr(es, "Join microphone group", "Entrar en el grupo de micrófonos"), name)}"
+}
+
 /// A button that ignores what is typed in the level field.
 priv fn mixer_button(op: str, label: str, name: str) -> str {
     "<button name='op' value='${op}' formnovalidate aria-label='${label}: ${name}'>${label}</button>"
@@ -86,7 +134,7 @@ priv fn mixer_start(ctx: Context, page: MixerPage, once: str) -> str {
 }
 
 priv fn mixer_seat(ctx: Context, state: freemix.api.ApiStatusView, seat: MixerSeat, start: str, draft: Option<MixerDraft>,
-    peak: Option<f64>, tail: str = "") -> str {
+    peak: Option<f64>, groups: [freemix.protocol.MixerShareGroup], tail: str = "") -> str {
     let es = ctx.es
     let key = mixer_key(seat.target)
     let name = mixer_name(es, seat)
@@ -98,6 +146,7 @@ priv fn mixer_seat(ctx: Context, state: freemix.api.ApiStatusView, seat: MixerSe
     out.push("<span class='value'>${tr(es, mixer_db(false, seat.gain), mixer_db(true, seat.gain))} dB</span>")
     if seat.muted { out.push(" <span class='hot'>${tr(es, "Muted", "Silenciado")}</span>") }
     out.push(mixer_heard_note(es, seat))
+    out.push(mixer_share_note(es, seat))
     if seat.soloed { out.push(" <span class='hot'>${tr(es, "Solo", "Solo")}</span>") }
     if strip && seat.follow { out.push(" <span class='badge'>${tr(es, "Follows video", "Sigue al vídeo")}</span>") }
     if seat.group is .Some(group) {
@@ -140,6 +189,7 @@ priv fn mixer_seat(ctx: Context, state: freemix.api.ApiStatusView, seat: MixerSe
     if strip {
         out.push(if seat.follow { mixer_button("mixer-unfollow", tr(es, "Stop following video", "Dejar de seguir al vídeo"), name) }
             else { mixer_button("mixer-follow", tr(es, "Follow video", "Seguir al vídeo"), name) })
+        out.push(mixer_share_controls(ctx, seat, name, groups))
     }
     out.push("</form>${tail}</section>")
     out
@@ -180,7 +230,7 @@ priv fn mixer_groups_part(ctx: Context, state: freemix.api.ApiStatusView, page: 
             let name = mixer_name(es, seat)
             tail = "${start}${hidden("target", mixer_key(seat.target))}${hidden("seen", "0")}${hidden("was", seat.name)}${mixer_group_name(es, seat.name)}<button name='op' value='mixer-group-name' aria-label='${tr(es, "Rename group", "Cambiar nombre del grupo")}: ${name}'>${tr(es, "Rename group", "Cambiar nombre del grupo")}</button>${mixer_button("mixer-group-delete", tr(es, "Delete group", "Eliminar grupo"), name)}</form>"
         }
-        out.push(mixer_seat(ctx, state, seat, start, draft, .None, tail))
+        out.push(mixer_seat(ctx, state, seat, start, draft, .None, page.shares.groups, tail))
     }
     out.push("</div>")
     if edit && spare is .Some(id) {
@@ -228,7 +278,7 @@ priv fn mixer_page(ctx: Context, caller: freemix.ingress.CallerContext, state: f
 
 /// `note` is shown above the controls and must already be escaped.
 priv fn mixer_desk(base: Context, state: freemix.api.ApiStatusView, page: MixerPage, levels: Option<AudioLevels>,
-    draft: Option<MixerDraft>, note: str, status: u16) -> http.Response needs { std.sys.Random } {
+    draft: Option<MixerDraft>, note: str, status: u16, ceiling: Option<(str, str)> = .None) -> http.Response needs { std.sys.Random } {
     // Links lead to the rows shown, also when the asked ones were gone.
     let ctx = Context { offset: page.first, ..base.clone() }
     let es = ctx.es
@@ -253,7 +303,7 @@ priv fn mixer_desk(base: Context, state: freemix.api.ApiStatusView, page: MixerP
         out.push("<p>${tr(es, "Pause updates to type a level.", "Pausa las actualizaciones para escribir un nivel.")}</p>")
     }
     let program: Option<f64> = if levels is .Some(sound) { .Some(sound.peak_dbfs) } else { .None }
-    out.push("<div class='grid'>${mixer_seat(ctx, state, page.master, start, draft, program)}</div>")
+    out.push("<div class='grid'>${mixer_seat(ctx, state, page.master, start, draft, program, page.shares.groups)}</div>")
 
     let heading = if buses { tr(es, "Project buses", "Buses del proyecto") } else { title("/inputs", es) }
     out.push("<h2>${heading} · ${page.total}</h2>")
@@ -276,14 +326,15 @@ priv fn mixer_desk(base: Context, state: freemix.api.ApiStatusView, page: MixerP
             for row in sound.inputs { if row.input == id { peak = .Some(row.peak_dbfs) } }
         }
         let tail = if edit && !buses { mixer_member(es, seat, page.groups, start) } else { "" }
-        out.push(mixer_seat(ctx, state, seat, start, draft, peak, tail))
+        out.push(mixer_seat(ctx, state, seat, start, draft, peak, page.shares.groups, tail))
     }
     out.push("</div>${mixer_pages(ctx, page)}")
     if !buses && !page.groups.is_empty() { out.push(mixer_groups_part(ctx, state, page, start, draft, edit)) }
     if !page.auxiliary.is_empty() {
         out.push("<h2>${tr(es, "Auxiliary buses", "Buses auxiliares")}</h2><div class='grid'>")
-        for seat in page.auxiliary { out.push(mixer_seat(ctx, state, seat, start, draft, .None)) }
+        for seat in page.auxiliary { out.push(mixer_seat(ctx, state, seat, start, draft, .None, page.shares.groups)) }
         out.push("</div>")
     }
+    out.push(mixer_ceilings_part(ctx, page, start, ceiling))
     shell(ctx, out, status)
 }

@@ -14,29 +14,44 @@ pub struct RecordingLoudness {
 /// The integrated value goes over the whole take, so it is not made anew for every tick.
 priv const RECORD_LOUDNESS_HOPS: u64 = 10
 
-/// With a ceiling, the meter hears what the sink writes: the same limiter on the same sound.
+/// With a ceiling, the meter hears what the sink writes. Its own limiter works only where the sink has no plain stereo.
 priv struct RecordMeter {
     meter: freemix.audio.LoudnessMeter
-    limiter: Option<freemix.true_peak.OutputLimiter> = .None
+    limiter: freemix.true_peak.OutputLimiter
     limited: Vec<f32> = []
     read_at: u64 = 0
 }
 
-/// `block` was accepted by the recorder. 48 kHz stereo.
-priv fn record_loudness(mut d: Destination, block: [f32]) {
-    if d.loudness.is_none() {
-        let made: Option<freemix.audio.LoudnessMeter> = try freemix.audio.LoudnessMeter.new(48_000, .Stereo, 2)
-        let .Some(meter) = made else { return }
-        let limiter: Option<freemix.true_peak.OutputLimiter> = .None
-        if d.spec.ceiling_millidb is .Some(v) { limiter = .Some(freemix.true_peak.OutputLimiter.new(v.to_f64() / 1000.0)) }
-        d.loudness = .Some(RecordMeter { meter, limiter: move limiter })
-    }
+priv fn ceiling_level(millidb: Option<i64>) -> Option<f64> { if millidb is .Some(v) { .Some(v.to_f64() / 1000.0) } else { .None } }
+
+/// As the sink glides to another ceiling.
+priv fn limit_record_loudness(mut d: Destination, millidb: Option<i64>) {
     let .Some(m) = d.loudness.take() else { return }
-    if m.limiter.take() is .Some(l) {
-        l.process(block, mut m.limited)
-        m.limiter = .Some(move l)
-        let _ = try m.meter.push_interleaved(m.limited, 2, 48_000)
-    } else { let _ = try m.meter.push_interleaved(block, 2, 48_000) }
+    m.limiter.set_ceiling(ceiling_level(millidb))
+    d.loudness = .Some(move m)
+}
+
+priv fn open_record_meter(mut d: Destination) -> bool {
+    if d.loudness.is_some() { return true }
+    let made: Option<freemix.audio.LoudnessMeter> = try freemix.audio.LoudnessMeter.new(48_000, .Stereo, 2)
+    let .Some(meter) = made else { return false }
+    d.loudness = .Some(RecordMeter { meter, limiter: freemix.true_peak.OutputLimiter.new(ceiling_level(d.spec.ceiling_millidb)) })
+    true
+}
+
+/// `block` was accepted by the recorder. 48 kHz stereo. The recorder has limited it already, unless it has more tracks.
+priv fn record_loudness(mut d: Destination, block: [f32]) needs { freemix.live_sink.Sinks } {
+    let fresh = d.loudness.is_none()
+    if !open_record_meter(mut d) { return }
+    let .Some(m) = d.loudness.take() else { return }
+    let done = false
+    if d.handle is .Some(handle) { done = freemix.live_sink.Sinks.limited(handle, mut m.limited) }
+    // A file that follows another begins with the end of that one's sound, which is not of this take.
+    if done && fresh {
+        for i in 0..std.num.min<u64>(m.limited.len(), 2 * freemix.true_peak.OUTPUT_LIMITER_DELAY) { m.limited[i] = 0.0 }
+    }
+    if !done { m.limiter.process(block, mut m.limited) }
+    let _ = try m.meter.push_interleaved(m.limited, 2, 48_000)
     let due = m.meter.measured_hops >= m.read_at + RECORD_LOUDNESS_HOPS
     d.loudness = .Some(move m)
     if due { read_record_loudness(mut d) }
@@ -54,4 +69,5 @@ priv fn read_record_loudness(mut d: Destination) {
 priv fn new_record_take(mut d: Destination) {
     d.loudness = .None
     d.status.loudness = .None
+    d.status.decoded = .None
 }

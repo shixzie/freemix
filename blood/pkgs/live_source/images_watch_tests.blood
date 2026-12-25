@@ -1,0 +1,93 @@
+namespace freemix.live_source
+
+// MemFs only.
+
+/// Ticks until the next check is due, does it, and says how many jobs that made.
+priv fn watch_turn(mut r: ImageReel) -> u64 needs { ImageAssets } fails { ImagesFault } {
+    for _ in 0..200 { if r.watch.age >= check_frames(r) { break }; let _ = r.tick() }
+    let .Some(job) = r.plan_check() else { fail ImagesFault.Empty }
+    assert r.plan_check().is_none()
+    let _ = r.install(job.run())
+    drain_jobs(mut r)
+}
+
+test "image watch: a folder that changes on air keeps its slide and shows the change next" {
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            put_png("b.png", RED)?
+            put_png("d.png", GREEN)?
+            let r = ImageReel.new(1, folder_spec(400, 4))?
+            let _ = drain_jobs(mut r)
+            assert r.plan_check().is_none() && r.listing() == 1
+            let _ = watch_turn(mut r)?
+            // Nothing new: nothing is disturbed.
+            assert r.listing() == 1 && r.status().generation == 2
+            put_png("a.png", BLUE)?
+            put_png("c.png", BLUE)?
+            let at = r.status().frame
+            let _ = watch_turn(mut r)?
+            assert r.listing() == 2 && r.status().slides == 4 && r.status().slide == 1 && first_pixel(r.tick()) == RED
+            assert r.status().frame > 404 + at
+            // The slide on air leaves the folder: it stays for its time, then the next one cuts in.
+            std.sys.Fs.remove("show/assets/pics/b.png")?
+            let _ = watch_turn(mut r)?
+            assert r.listing() == 2 && first_pixel(r.tick()) == RED
+            let left: u64 = 0
+            while r.listing() == 2 && left < 500 {
+                assert first_pixel(r.tick()) != GREEN
+                left += 1
+                let _ = drain_jobs(mut r)
+            }
+            assert left > 10 && r.status().slides == 3 && r.slides(r.status().slide, 1)[0].caption == "c"
+            // An emptied folder is no show: the old one goes on.
+            for name in ["a", "c", "d"] { std.sys.Fs.remove("show/assets/pics/${name}.png")? }
+            let _ = watch_turn(mut r)?
+            assert r.status().slides == 3 && r.status().last_fault == .Some(.Empty)
+        }
+    }
+}
+
+test "image watch: a half copied file is tried again, a broken one only when it changes" {
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            put_png("a.png", RED)?
+            std.sys.Fs.write("show/assets/pics/b.png", [1u8, 2u8, 3u8])?
+            let r = ImageReel.new(1, folder_spec(1000, 0))?
+            let _ = drain_jobs(mut r)
+            assert r.status().failed_files == 1
+            // Once more in any case, as it may have been whole a moment later.
+            assert watch_turn(mut r)? == 1 && r.status().failed_files == 1
+            assert watch_turn(mut r)? == 0 && r.status().failed_files == 1
+            put_png("b.png", GREEN)?
+            assert watch_turn(mut r)? == 1 && r.status().failed_files == 0 && r.status().last_fault.is_none()
+            // A replaced file is decoded again, but not the one on air.
+            put_png("b.png", BLUE)?
+            std.sys.Fs.write("show/assets/pics/b.png", png_of(0x8012_3456)?)?
+            assert watch_turn(mut r)? <= 1
+            r.seek_slide(1)?
+            let _ = drain_jobs(mut r)
+            assert first_pixel(r.tick()) != GREEN
+        }
+    }
+}
+
+test "image watch: ten thousand names, and small pictures only when wanted" {
+    let names: Vec<str> = []
+    for i in 0..10_000u64 { names.push("p${i}.png") }
+    let c = folder_catalogue("asset://pics", names)?
+    assert c.files.len() == 10_000 && lists_file(c, "asset://pics/p9999.png") && lists_file(c, "asset://pics/p0.png") && !lists_file(c, "asset://pics/p10000.png")
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            put_png("a.png", RED)?
+            let spec = folder_spec(5, 0)
+            let r = ImageReel.new(1, spec)?
+            let _ = drain_jobs(mut r)
+            assert r.thumbnails() && r.thumbnail(0, 4, 4).is_some() && r.slides(0, 9)[0].thumbnail
+            spec.thumbnails = .Some(false)
+            r.reconfigure(spec)?
+            assert r.thumbnail(0, 4, 4).is_none() && r.picture_of(0).is_none() && r.slides(0, 9)[0].caption == "a" && !r.slides(0, 9)[0].thumbnail
+        }
+    }
+    let show = ImagesSpec.slideshow(freemix.model.SlideshowConfig { source: .Folder { folder: "asset://pics" } }, TINY, 1)?
+    assert show.limits.files == MAX_IMAGE_FILES
+}

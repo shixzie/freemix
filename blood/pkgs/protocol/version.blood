@@ -2,7 +2,7 @@ namespace freemix.protocol
 
 /// The only protocol accepted by a current-development client or server.
 pub const PROTOCOL_MAJOR: u16 = 2
-pub const PROTOCOL_MINOR: u16 = 199
+pub const PROTOCOL_MINOR: u16 = 200
 pub const CURRENT_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion {
     major: PROTOCOL_MAJOR,
     minor: PROTOCOL_MINOR,

@@ -20,6 +20,10 @@ need_binary freemixd
 need_binary freemix-cli
 [ ! -e "$HOME_OF/running" ] || ! kill -0 "$(cat "$HOME_OF/running")" 2>/dev/null || fail "a run goes on in $HOME_OF"
 mkdir -p "$HOME_OF/media"
+# Two runs in one place delete each other's shows, whether they were detached or not.
+command -v flock >/dev/null || fail "flock is missing"
+exec 9>"$HOME_OF/lock"
+flock -n 9 || fail "another run uses $HOME_OF; wait for it or set PERF_DIR"
 rm -rf "$HOME_OF/bin" "$HOME_OF/tools"; mkdir "$HOME_OF/bin" "$HOME_OF/tools"
 cp "$FM_BIN/freemixd" "$FM_BIN/freemix-cli" "$HOME_OF/bin/"
 cp tools/e2e/perf_*.py tools/e2e/soak_media.py "$HOME_OF/tools/"

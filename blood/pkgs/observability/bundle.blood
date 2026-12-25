@@ -156,13 +156,6 @@ priv fn push_opt_u64(mut out: str, value: Option<u64>) {
     }
 }
 
-priv fn push_opt_string(mut out: str, value: Option<str>) {
-    match value {
-        Option.Some(v) => push_json_string(mut out, v),
-        Option.None => out.push("null"),
-    }
-}
-
 priv fn compare_config(a: ConfigEntry, b: ConfigEntry) -> std.Ordering {
     let c = std.text.cmp(a.key, b.key)
     if c != .Equal { return c }

@@ -18,6 +18,10 @@ priv fn mixer_wish(sent: MixerForm) -> Option<MixerWish> {
         "mixer-follow" => .Follow(true),
         "mixer-unfollow" => .Follow(false),
         "mixer-clear-solo" => .ClearSolo,
+        "mixer-share-on" => .Share(true),
+        "mixer-share-off" => .Share(false),
+        "mixer-share-out" => .ShareOut,
+        "mixer-share-in" if sent.group >= 1 && sent.group <= freemix.protocol.MAX_MIC_DESK_GROUPS => .ShareIn(sent.group),
         _ => return .None,
     }
     .Some(wish)
@@ -43,19 +47,27 @@ priv fn mixer_action(base: Context, caller: freemix.ingress.CallerContext, token
     if !caller.role.allows_audio() { return problem(403, es, path) }
     let .Some(sent) = mixer_form(form) else { return problem(400, es, path) }
     if sent.op.starts_with("mixer-group-") { return mixer_group_action(ctx, caller, token, sent, form)? }
+    if sent.op.starts_with("mixer-ceiling-") { return mixer_ceiling_action(ctx, caller, token, sent, form)? }
     let draft = MixerDraft { target: sent.target, gain: if sent.op == "mixer-set" { sent.gain.clone() } else { "" }, invalid: false, confirm: false }
     let .Some(wish) = mixer_wish(sent) else {
         if sent.op != "mixer-set" { return problem(400, es, path) }
         return mixer_again(ctx, caller, token, .Some(MixerDraft { invalid: true, ..draft.clone() }), 422,
             tr(es, "Nothing was sent. Enter a level from -96 to 12 dB, with at most three decimals.", "No se envió nada. Escribe un nivel de -96 a 12 dB, con tres decimales como máximo."))?
     }
-    let .Some(operation) = mixer_command(sent.target, wish) else { return problem(400, es, path) }
-    if (try operation.validate()).is_err() { return problem(400, es, path) }
+    let sharing = wish is .Share(_) | .ShareIn(_) | .ShareOut
+    let fixed: Option<freemix.protocol.CommandPayload> = .None
+    if sharing {
+        if !(sent.target is .Strip(_)) { return problem(400, es, path) }
+    } else {
+        let .Some(operation) = mixer_command(sent.target, wish) else { return problem(400, es, path) }
+        if (try operation.validate()).is_err() { return problem(400, es, path) }
+        fixed = .Some(.Mixer { operation })
+    }
     if unconfirmed(form) { return confirm_solos(ctx, form) }
 
     for _ in 0..MIXER_TRIES {
-        let (server, revision, soloed, seat) = match mixer_find(caller, sent.target, ctx.offset) {
-            .Found { server, revision, soloed, seat } => (server, revision, soloed, seat),
+        let (server, revision, soloed, seat, shares) = match mixer_find(caller, sent.target, ctx.offset) {
+            .Found { server, revision, soloed, seat, shares } => (server, revision, soloed, seat, shares),
             .Missing { server } => {
                 if server != sent.server { return mixer_moved(ctx) }
                 return mixer_again(ctx, caller, token, .None, 409,
@@ -80,7 +92,16 @@ priv fn mixer_action(base: Context, caller: freemix.ingress.CallerContext, token
                 "Not soloed yet. Depending on the project, this can silence every other input on Program. Press Confirm solo to go on.",
                 "Aún no está en solo. Según el proyecto, esto puede silenciar todas las demás entradas en Programa. Pulsa Confirmar solo para continuar."))?
         }
-        match mixer_submit(caller, sent, operation, revision) {
+        let payload = fixed.clone()
+        if sharing {
+            let .Some(operation) = mixer_share_command(sent.target, wish, shares) else {
+                return mixer_again(ctx, caller, token, .Some(draft), 409,
+                    tr(es, "Nothing was changed: this input is in no microphone group now.", "No se cambió nada: esta entrada ya no está en ningún grupo de micrófonos."))?
+            }
+            payload = .Some(.MicAutomix { operation })
+        }
+        let .Some(ready) = payload else { return problem(400, es, path) }
+        match mixer_submit(caller, sent, ready, revision) {
             .Ok(_) => return mixer_done(ctx, sent.target),
             .Err(error) => {
                 let status = http.status_of(error)
@@ -143,7 +164,7 @@ priv fn mixer_group_action(ctx: Context, caller: freemix.ingress.CallerContext, 
             return mixer_again(ctx, caller, token, .None, 409,
                 tr(es, "Nothing was changed: someone else changed this group first. This is how it is now.", "No se cambió nada: otra persona cambió antes este grupo. Así está ahora."))?
         }
-        match mixer_submit(caller, sent, operation, revision) {
+        match mixer_submit(caller, sent, .Mixer { operation: operation.clone() }, revision) {
             .Ok(_) => return mixer_done(ctx, if change is .Delete { .Desk } else if change is .Create { .. } { .Group(group) } else { sent.target }),
             .Err(error) => {
                 let status = http.status_of(error)
@@ -169,10 +190,10 @@ priv fn mixer_moved(ctx: Context) -> http.Response {
 
 /// The command names the revision it was checked against. Taps of one page
 /// that meet at the same revision are the same command, which acts once.
-priv fn mixer_submit(caller: freemix.ingress.CallerContext, sent: MixerForm, operation: freemix.protocol.MixerCommand, revision: u64)
+priv fn mixer_submit(caller: freemix.ingress.CallerContext, sent: MixerForm, payload: freemix.protocol.CommandPayload, revision: u64)
     -> Result<(), freemix.api.ApiError> needs { freemix.ingress.Authority } {
-    let digest = std.crypto.sha256("${sent.once}\n${caller.principal_id}\n${revision}\n${std.json.encode(operation)}")
-    match (try freemix.api.submit_api_command(caller, .Mixer { operation: operation.clone() }, "web-${std.enc.hex_32(digest)}", .Some(revision))) {
+    let digest = std.crypto.sha256("${sent.once}\n${caller.principal_id}\n${revision}\n${std.json.encode(payload)}")
+    match (try freemix.api.submit_api_command(caller, payload, "web-${std.enc.hex_32(digest)}", .Some(revision))) {
         .Ok(_) => .Ok(()),
         .Err(error) => .Err(error),
     }

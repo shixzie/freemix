@@ -266,7 +266,7 @@ priv fn pt_files(line: str) -> CliOutcome
     let args: Vec<str> = ["127.0.0.1:9"].to_vec()
     for word in line.split(" ") { args.push(word.clone()) }
     let env = std.sys.EnvMap.from([(REMOTE_TOKEN_ENV, OPERATOR)])?
-    provide { std.sys.Env.Fixed(move env) } { run_remote_files(args) }
+    provide { freemix.vetting.FileTrial.Off, std.sys.Env.Fixed(move env) } { run_remote_files(args) }
 }
 
 /// The options an unanswered change printed for its exact repeat.

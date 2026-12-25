@@ -24,7 +24,7 @@ test "admission: every kind has its words, and an address with a login in it is 
 test "admission: listing needs the desk, a change the Admin, and a list with files of this computer too" {
     let call = parse_remote(["127.0.0.1:9000", "source", "revoke", "4"].to_vec())?
     assert remote_role(call.action) == .Admin && remote_role(parse_remote(["127.0.0.1:9000", "source"].to_vec())?.action) == .Operator
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         std.sys.Fs.write_durable("list.csv", "name,source\nTruck,admission:3\n", .Stable)?
         std.sys.Fs.write_durable("files.json", r#"[{"name":"Clip","source":"/media/a.mov"}]"#, .Stable)?
         std.sys.Fs.write_durable("bad.csv", "name,source\nTruck,nothing\n", .Stable)?

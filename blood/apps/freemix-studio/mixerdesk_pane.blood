@@ -93,7 +93,7 @@ priv fn mixer_desk_sheet(root: Ref, picks: Ref, target: MixerTarget, section: Mi
         let slot = slots[i]
         let x = 20.0 + (i % 4).to_f64() * 161.0
         let top = 434.0 + (i / 4).to_f64() * 48.0
-        let w: f64 = if slot.text { 309.0 } else { 148.0 }
+        let w: f64 = if slot.text && slots.len() == 2 { 309.0 } else { 148.0 }
         if section == .Sends {
             // Four sends on the left, three on the right.
             x = 20.0 + (i / 12).to_f64() * 325.0 + (if i % 3 == 0 { 0.0 } else if i % 3 == 1 { 84.0 } else { 156.0 })

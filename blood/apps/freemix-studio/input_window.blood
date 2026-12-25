@@ -43,12 +43,16 @@ priv struct InputPage {
     // In tag order from IN_FIRST to IN_IMPORT.
     buttons: Vec<Ref>
     freeze: Ref
+    delay: Ref
+    set_delay: Ref
     feedback: TextLine
     hint: TextLine
     shown: Vec<u64> = []
     seen: Option<u64> = .None
     loaded: u64 = 0
     base: InputDraft = InputDraft {}
+    // The saved delay as text; the field keeps what the operator typed over it.
+    delay_base: str = "0"
     conflict: bool = false
     source_stale: bool = false
     group_loaded: u64 = 0
@@ -87,7 +91,9 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit, 
             name: text_line(root, 76.0, y, 234.0), group: text_line(root, 316.0, y, 104.0),
             color: text_line(root, 426.0, y, 70.0), state: text_line(root, 500.0, y, 160.0) })
     }
-    let detail = text_line(root, 20.0, 271.0, 520.0, true)
+    let detail = text_line(root, 20.0, 271.0, 350.0, true)
+    let delay = input_field(root, "Input delay", "Frames that this input is shown and heard late. / Fotogramas de retardo de imagen y sonido.", 376.0, 268.0, 56.0)
+    let set_delay = push_button(root, picks, "Set delay", IN_DELAY, spot(436.0, 265.0, 105.0, 28.0))
     let freeze = push_button(root, picks, "Freeze", IN_FREEZE, spot(543.0, 265.0, 121.0, 28.0))
     let name = input_field(root, "Input name", "Name shown to every operator. / Nombre visible para todos.", 20.0, 295.0, 228.0)
     made.push((IN_RENAME, push_button(root, picks, "Rename", IN_RENAME, spot(250.0, 292.0, 90.0, 28.0))))
@@ -112,7 +118,7 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit, 
     fill_picker(mut kind, [("bars", "Color bars"), ("solid", "Solid color"), ("media", "Movie or audio"), ("image", "Still image"),
         ("device", "Capture device"), ("system-audio", "System audio"), ("network", "Network stream"), ("admission", "Admitted source"), ("replay", "Replay deck"),
         ("sequence", "Image sequence"), ("slideshow", "Slideshow: folder"), ("slides", "Slideshow: images"),
-        ("program-feed", "Program feed"), ("preview-feed", "Preview feed"), ("scene", "Scene")].to_vec())
+        ("program-feed", "Program feed"), ("preview-feed", "Preview feed"), ("scene", "Scene"), ("virtual", "Virtual input / Entrada virtual")].to_vec())
     let source = input_field(lower, "Source value", "File, folder, device key, stream address, color or tone. / Archivo, carpeta, dispositivo, dirección, color o tono.",
         198.0, 443.0, 461.0)
     let new_name = input_field(lower, "New input name", "Required to add. Optional for a duplicate. / Obligatorio al añadir.", 20.0, 474.0, 208.0)
@@ -147,7 +153,7 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit, 
     OutputKit.speak(replace, words("Replace source of selected input"))
     OutputKit.speak(buttons[(IN_GROUP_REMOVE - IN_FIRST).to_u64()], words("Remove category"))
     InputPage { faces, root, summary, filter, selection, lines, detail, name, category, color, group, group_name, kind, source,
-        new_name, new_id, files, images, lower, views, clip, buttons, freeze, feedback, hint }
+        new_name, new_id, files, images, lower, views, clip, buttons, freeze, delay, set_delay, feedback, hint }
 }
 
 // Text too long for the buffer becomes a line break, which no setting accepts.
@@ -198,7 +204,7 @@ priv fn read_source(p: InputPage) -> str needs { OutputKit } {
 priv fn read_input_form(p: InputPage) -> InputForm needs { OutputKit } {
     let files = files_text(p.files)
     InputForm {
-        chosen: p.loaded, filter: selected(p.filter) ?? .All, draft: read_details(p), conflict: p.conflict,
+        chosen: p.loaded, filter: selected(p.filter) ?? .All, draft: read_details(p), delay: exact_text(p.delay), conflict: p.conflict,
         kind: selected(p.kind) ?? "bars", source: read_source(p), images: read_images(p.images), source_stale: p.source_stale,
         new_name: exact_text(p.new_name), new_id: exact_text(p.new_id).trim().clone(), files,
         group: p.group_loaded, group_name: exact_text(p.group_name), group_conflict: p.group_conflict,
@@ -222,8 +228,10 @@ priv fn load_input(mut p: InputPage, view: freemix.studio_admin.OutputView, id: 
     p.conflict = false
     p.source_stale = false
     p.confirm = 0
+    p.delay_base = "${input_delay_of(view, p.loaded)}"
     pick_value(p.selection, p.loaded)
     put_details(p, p.base)
+    put_field(p.delay, p.delay_base)
     reset_clip(mut p.clip)
 }
 
@@ -308,6 +316,9 @@ priv fn sync_catalogue(mut p: InputPage, view: freemix.studio_admin.OutputView) 
         p.conflict = p.conflict || conflict
         p.base = saved
         put_details(p, draft)
+        let late = "${input_delay_of(view, p.loaded)}"
+        if exact_text(p.delay) == p.delay_base { put_field(p.delay, late) }
+        p.delay_base = late
     } else if mine != p.base { p.conflict = true }
     if group_label(view, p.group_loaded) is .Some(saved) {
         let (name, conflict) = merge_field(p.group_base, group_name, saved)
@@ -456,11 +467,12 @@ priv fn paint_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView, no
     let frozen = view.frozen_inputs.contains(p.loaded)
     OutputKit.title(p.freeze, words(guide_label(if frozen { "Unfreeze" } else { "Freeze" }, p.lang)))
     OutputKit.enable(p.freeze, current && plan_input(view, form, IN_FREEZE).is_ok())
+    OutputKit.enable(p.set_delay, current && plan_input(view, form, IN_DELAY).is_ok())
     OutputKit.title(p.buttons[(IN_REMOVE - IN_FIRST).to_u64()], words(guide_label(if p.confirm > 0 && !replacing { "Confirm" } else { "Remove" }, p.lang)))
     OutputKit.title(p.buttons[(IN_REPLACE - IN_FIRST).to_u64()], words(guide_label(if replacing { "Confirm" } else { "Replace" }, p.lang)))
     OutputKit.title(p.buttons[(IN_GROUP_SAVE - IN_FIRST).to_u64()], words(guide_label(if form.group == 0 { "Add category" } else { "Rename" }, p.lang)))
     let locked = view.locked_inputs.contains(p.loaded)
-    for item in [p.name, p.category.view, p.color.view] { OutputKit.enable(item, edit && !locked && row.is_some()) }
+    for item in [p.name, p.category.view, p.color.view, p.delay] { OutputKit.enable(item, edit && !locked && row.is_some()) }
     for item in [p.group.view, p.group_name, p.kind.view, p.new_name, p.new_id, p.files] { OutputKit.enable(item, edit) }
     paint_images(p.images, form, edit)
     OutputKit.hide(p.files, is_image_kind(form.kind))
@@ -510,6 +522,7 @@ priv fn input_hint(p: InputPage, view: freemix.studio_admin.OutputView, form: In
         if form.draft.name != p.base.name && plan_input(view, form, IN_RENAME) is .Err(why) { return why }
         return "Rename, Set category and Set color each save one change. Reload discards them."
     }
+    if form.delay != p.delay_base && plan_input(view, form, IN_DELAY) is .Err(why) { return why }
     if refused is .Some(why) { return why.pick(p.lang) }
     if selected(p.views) == .Some(true) { return clip_hint(p.clip, view, p.loaded) }
     if form.group_conflict { return "This category changed. Reload before editing it." }
@@ -528,7 +541,7 @@ priv fn input_button(mut p: InputPage, view: freemix.studio_admin.OutputView, ta
     let armed = p.confirm_for.take()
     p.confirm = 0
     // Selection is applied by the next sync, which protects unsaved changes.
-    if tag >= IN_ROW && tag != IN_FREEZE {
+    if tag >= IN_ROW && tag != IN_FREEZE && tag != IN_DELAY {
         if p.shown.get_cloned((tag - IN_ROW).to_u64()) is .Some(id) { pick_value(p.selection, id) }
         return .None
     }

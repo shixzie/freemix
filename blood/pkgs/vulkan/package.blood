@@ -1,0 +1,6 @@
+/// Vulkan compute through the system's own loader, opened by name when it is first asked for: a program that depends on
+/// this package starts on a machine without Vulkan and says so.
+Package {
+    name: "freemix.vulkan"
+    ffi: Ffi { symbols: ["@indirect", "dlopen", "dlsym", "calloc", "free", "memcpy", "memmove"] }
+}

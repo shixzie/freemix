@@ -49,7 +49,7 @@ priv fn agent_clock_definition(replace: bool) -> Vec<AgentParam> {
     let params = if replace { agent_clock_target() } else { [agent_param("clock", .Id, "An ID that no clock in clocks.list has.")] }
     params.push(agent_param("name", .Text { bytes: freemix.protocol.MAX_CLOCK_DESK_NAME_BYTES }, "Name without outer spaces."))
     params.push(agent_param("kind", .Choice(["count_up", "count_down", "time_of_day", "media_remaining", "zone_time", "until_time", "since_time",
-        "replay_deck", "recorder", "iso_recording"]), "What the clock shows. zone_time is local time in a zone; until_time and since_time count to and from a wall time."))
+        "replay_deck", "recorder", "iso_recording", "stream"]), "What the clock shows. stream is the time a stream has been on air; it goes on through a reconnect. zone_time is local time in a zone; until_time and since_time count to and from a wall time."))
     params.push(agent_param("format", .Choice(["hms", "hms.t", "ms", "hm", "12h"]),
         "Default hms. time_of_day and zone_time take hms, hm or 12h; the others take hms, hms.t or ms.", true))
     params.push(agent_param("preset_ms", .Int { low: 0, high: most }, "Start value. count_down needs it, above 0; count_up starts at 0 without it.", true))
@@ -64,6 +64,7 @@ priv fn agent_clock_definition(replace: bool) -> Vec<AgentParam> {
     params.push(agent_param("deck", .Int { low: 1, high: 2 }, "replay_deck only: 1 is deck A, 2 is deck B. Without it, whichever deck plays.", true))
     params.push(agent_param("remaining", .Flag, "replay_deck only: show how long the clip still plays instead of how far it is.", true))
     params.push(agent_param("recorder", .Int { low: 1, high: 2 }, "recorder only, and needed there: the program recorder.", true))
+    params.push(agent_param("stream", .Id, "stream only, and needed there: target of the stream in outputs.get.", true))
     params
 }
 
@@ -221,10 +222,11 @@ priv fn agent_clock_kind(args: std.json.Value) -> freemix.protocol.ClockDeskKind
         "replay_deck" => ["deck", "remaining"],
         "recorder" => ["recorder"],
         "iso_recording" => [],
+        "stream" => ["stream"],
         _ => fail agent_bad("kind"),
     }
     // A setting the clock would drop is a mistake, not a detail.
-    for name in ["preset_ms", "limit_ms", "overrun", "utc_offset_minutes", "input", "zone", "at", "deck", "remaining", "recorder"] {
+    for name in ["preset_ms", "limit_ms", "overrun", "utc_offset_minutes", "input", "zone", "at", "deck", "remaining", "recorder", "stream"] {
         if agent_has(args, name) && !takes.contains(name) { fail agent_bad(name) }
     }
     let most = freemix.protocol.MAX_CLOCK_DESK_MS
@@ -245,6 +247,7 @@ priv fn agent_clock_kind(args: std.json.Value) -> freemix.protocol.ClockDeskKind
         }
         "recorder" => return .Recorder { slot: agent_ranged(args, "recorder", 1, 2)?.to_u8() },
         "iso_recording" => return .IsoTake,
+        "stream" => return .Stream { target: agent_id(args, "stream")? },
         _ => {}
     }
     if word == "time_of_day" {

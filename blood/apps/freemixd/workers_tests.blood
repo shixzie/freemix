@@ -1,0 +1,23 @@
+namespace freemixd_main
+
+test "crew: every lane has a name for the watch and words of its own, and only those with work run" {
+    let plan = CrewPlan { root: "/show", direct: DirectJob {}, publisher: RtmpRecordJob {}, phones: PhoneLaunch {},
+        gateway: Gateway { hosts: [], reach: freemix.web_access.WebReach { url: "http://127.0.0.1", trust: .Plain } } }
+    assert crew_lanes(plan).len() == 9
+    plan.native = true
+    plan.cameras = true
+    plan.guests = true
+    plan.imports = true
+    let all = crew_lanes(plan)
+    assert all.len() == 14 && all.contains(.Camera) && all.contains(.Imports) && !all.contains(.Phones)
+    for lane in all { assert !crew_problem(lane).0.is_empty() }
+}
+
+test "crew: the first failure is the daemon's, and cameras are always spoken of" {
+    provide { std.sys.Stdio.Capture } {
+        assert crew_verdict(.Ok(()), []).is_ok()
+        assert crew_verdict(.Err("listener"), [CrewLane.Camera]) is .Err(why) && why == "listener"
+        assert (std.sys.Stdio.CaptureControl.stderr_text()?).contains("check that all cameras stopped")
+        assert crew_verdict(.Ok(()), [CrewLane.Luts, CrewLane.Imports]) is .Err(why) && why == "LUT worker failed"
+    }
+}

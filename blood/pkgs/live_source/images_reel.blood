@@ -65,8 +65,9 @@ priv struct CachedImage {
 @derive(Copy, Eq)
 priv struct PendingImage {
     serial: u64
-    /// None for a directory scan.
+    /// None for a directory scan and a check.
     file: Option<u64>
+    check: bool = false
 }
 
 /// A file that keeps changing under the reader is given up after this many attempts.
@@ -99,6 +100,8 @@ pub struct ImageReel {
     underruns: u64 = 0
     fault: Option<ImagesFault> = .None
     large: LargeShelf = LargeShelf {}
+    watch: ImageWatch = ImageWatch {}
+    listing: u64 = 0
 }
 
 priv fn cached(r: ImageReel, file: u64) -> Option<u64> {
@@ -227,10 +230,12 @@ priv fn adopt(mut r: ImageReel, move spec: ImagesSpec, g: ImageGeometry, move ca
     let held: Vec<CachedImage> = []
     std.mem.swap(mut held, mut r.cache)
     if same {
-        let index: Map<str, u64> = Map.new()
-        for i in 0..catalogue.files.len() { index.insert(catalogue.files[i].clone(), i) }
+        // Only the few decoded files are looked up: the folder can have thousands.
+        let index: Map<str, Option<u64>> = Map.new()
+        for item in held { index.insert(item.uri.clone(), .None) }
+        for i in 0..catalogue.files.len() { if index.lookup(catalogue.files[i]).is_some() { index.insert(catalogue.files[i].clone(), .Some(i)) } }
         for item in move held {
-            if r.cache.len() < g.slots && index.lookup(item.uri) is .Some(file) {
+            if r.cache.len() < g.slots && index.lookup(item.uri) is .Some(.Some(file)) {
                 item.file = file
                 r.cache.push(move item)
             }
@@ -246,6 +251,8 @@ priv fn adopt(mut r: ImageReel, move spec: ImagesSpec, g: ImageGeometry, move ca
     r.spec = move spec
     r.geometry = g
     r.jobs = []
+    r.watch = ImageWatch {}
+    r.listing += 1
     r.fault = .None
     move_reel(mut r, r.frame)
 }
@@ -337,7 +344,8 @@ priv fn take_pending(mut r: ImageReel, ticket: ImageTicket) -> Option<PendingIma
 /// Gives a job back undone, to be planned again.
 pub fn ImageReel.cancel(mut r: ImageReel, ticket: ImageTicket) {
     if take_large_job(mut r, ticket).is_some() { return }
-    if take_pending(mut r, ticket) is .Some(job) && job.file.is_none() { r.scan = true }
+    let .Some(job) = take_pending(mut r, ticket) else { return }
+    if job.check { r.watch.age = check_frames(r) } else if job.file.is_none() { r.scan = true }
 }
 
 /// Makes room for one picture. The window never exceeds the slots, so only a picture nobody
@@ -360,7 +368,7 @@ pub fn ImageReel.install(mut r: ImageReel, move reply: ImageReply) -> bool needs
             false
         }
         .Ok(.Catalogue(found)) => {
-            if job.file.is_some() { return false }
+            if job.file.is_some() || job.check { return false }
             let spec = if r.next is .Some(next) { next.clone() } else { r.spec.clone() }
             r.next = .None
             let g = image_geometry(spec) catch {
@@ -373,6 +381,11 @@ pub fn ImageReel.install(mut r: ImageReel, move reply: ImageReply) -> bool needs
             true
         }
         .Ok(.Large(_)) => false
+        .Ok(.Checked(check)) => {
+            if !job.check { return false }
+            apply_check(mut r, move check)
+            true
+        }
         .Ok(.Picture(p)) => {
             let .Some(file) = job.file else { return false }
             let uri = r.catalogue.files[file].clone()
@@ -396,7 +409,7 @@ priv fn refuse_image(mut r: ImageReel, job: PendingImage, e: ImagesFault) {
     r.fault = .Some(e)
     let .Some(file) = job.file else {
         // A failed listing leaves the old show on air.
-        r.next = .None
+        if !job.check { r.next = .None }
         return
     }
     r.health[file] = if e == .Replaced { r.health[file] + 1 } else { DEAD }
@@ -411,7 +424,7 @@ priv fn shot_ready(r: ImageReel, shot: ImageShot) -> bool {
 
 priv fn reel_state(r: ImageReel) -> ImagesState {
     if r.catalogue.slides.is_empty() {
-        if r.fault is .Some(fault) && !r.scan && r.jobs.is_empty() { return .Failed { fault } }
+        if r.fault is .Some(fault) && !r.scan && !(r.jobs.any { j => !j.check }) { return .Failed { fault } }
         return .Loading
     }
     let .Some(shot) = r.now else { return .Failed { fault: r.fault ?? .Corrupt } }
@@ -469,7 +482,7 @@ pub fn ImageReel.render(r: ImageReel) -> Option<freemix.types.RawVideo> {
 /// A small opaque picture of a slide, at most `width` by `height` and in its shape, over black.
 /// None unless the slide is decoded: it asks for nothing and moves nothing.
 pub fn ImageReel.thumbnail(r: ImageReel, slide: u64, width: u32, height: u32) -> Option<freemix.video.FrameBuffer> {
-    if slide >= r.catalogue.slides.len() { return .None }
+    if slide >= r.catalogue.slides.len() || !r.thumbnails() { return .None }
     let .Some(at) = cached(r, r.catalogue.slides[slide]) else { return .None }
     shrink_image(r.cache[at].frame, r.geometry.premultiplied, width, height)
 }
@@ -496,6 +509,8 @@ pub fn ImageReel.tick(mut r: ImageReel) -> ImageTick { r.tick_after(true, .None)
 /// As `tick`, but leaves `image` empty when not asked to `draw`, or when the frame is the still
 /// the caller already `shown`. A held slide then costs nothing.
 pub fn ImageReel.tick_after(mut r: ImageReel, draw: bool, shown: Option<u64>) -> ImageTick {
+    r.watch.age += 1
+    take_found(mut r)
     let state = reel_state(r)
     let still = still_picture(r)
     let repeated = still.is_some() && still == shown
@@ -592,7 +607,7 @@ pub fn ImageReel.spec(r: ImageReel) -> ImagesSpec { if r.next is .Some(coming) {
 
 /// A page of the show in list order, whatever order it plays in.
 pub fn ImageReel.slides(r: ImageReel, offset: u64, limit: u64) -> Vec<ImageLabel> {
-    catalogue_page(r.catalogue, offset, limit)
+    catalogue_page(r.catalogue, offset, limit, r.thumbnails())
 }
 
 /// The most decoded data the reel and its jobs' replies can hold. A running job needs its

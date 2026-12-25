@@ -135,7 +135,7 @@ priv fn normalize_relative_path(relative: str) -> str fails { SourceSpecError } 
             pos += 1u64
             continue
         }
-        let segment = relative[start..pos].clone()
+        let segment = freemix.types.text_between(relative, start, pos)
         if segment.len() == 0u64 {
             if pos == n && start == n { scanning = false; break }
             if pos == n {
@@ -182,7 +182,7 @@ pub fn resolve_file_path(root: str, relative: str) -> str fails { SourceSpecErro
     let normalized = normalize_relative_path(relative)?
     let trimmed_root = root.clone()
     while trimmed_root.len() > 1u64 && std.text.byte(trimmed_root, trimmed_root.len() - 1u64) == '/' {
-        trimmed_root = trimmed_root[0..trimmed_root.len() - 1u64].clone()
+        trimmed_root = freemix.types.text_between(trimmed_root, 0, trimmed_root.len() - 1u64)
     }
     if trimmed_root == "/" { "/${normalized}" } else { "${trimmed_root}/${normalized}" }
 }
@@ -221,13 +221,13 @@ priv fn validate_http_url(url: str, allow_http: bool, allow_https: bool) -> () f
         .None => { fail SourceSpecError.InvalidUrl(url.clone()) }
     }
     if sep_pos == 0u64 { fail SourceSpecError.InvalidUrl(url.clone()) }
-    let scheme = std.text.ascii_lower_str(url[0..sep_pos].clone())
+    let scheme = std.text.ascii_lower_str(freemix.types.text_between(url, 0, sep_pos))
     let is_http = scheme == "http"
     let is_https = scheme == "https"
     if !is_http && !is_https { fail SourceSpecError.SchemeNotAllowed(scheme.clone()) }
     if is_http && !allow_http { fail SourceSpecError.SchemeNotAllowed(scheme.clone()) }
     if is_https && !allow_https { fail SourceSpecError.SchemeNotAllowed(scheme.clone()) }
-    let rest = url[sep_pos + 3u64..url.len()].clone()
+    let rest = freemix.types.text_between(url, sep_pos + 3u64, url.len())
     if rest.len() == 0u64 { fail SourceSpecError.InvalidUrl(url.clone()) }
     // Authority ends at the first '/', '?' or '#'.
     let auth_end = rest.len()
@@ -237,7 +237,7 @@ priv fn validate_http_url(url: str, allow_http: bool, allow_https: bool) -> () f
         if b == '/' || b == '?' || b == '#' { auth_end = j; break }
         j += 1u64
     }
-    let authority = rest[0..auth_end].clone()
+    let authority = freemix.types.text_between(rest, 0, auth_end)
     if authority.len() == 0u64 { fail SourceSpecError.InvalidUrl(url.clone()) }
     let at = find_sub(authority, "@", 0u64)
     match at {
@@ -250,10 +250,10 @@ priv fn validate_http_url(url: str, allow_http: bool, allow_https: bool) -> () f
     if std.text.byte(authority, 0u64) == '[' {
         match find_sub(authority, "]", 1u64) {
             .Some(close) => {
-                host = authority[1u64..close].clone()
+                host = freemix.types.text_between(authority, 1u64, close)
                 if close + 1u64 < authority.len() {
                     if std.text.byte(authority, close + 1u64) != ':' { fail SourceSpecError.InvalidUrl(url.clone()) }
-                    port = authority[close + 2u64..authority.len()].clone()
+                    port = freemix.types.text_between(authority, close + 2u64, authority.len())
                 }
             }
             .None => { fail SourceSpecError.InvalidUrl(url.clone()) }
@@ -261,8 +261,8 @@ priv fn validate_http_url(url: str, allow_http: bool, allow_https: bool) -> () f
     } else {
         match find_sub(authority, ":", 0u64) {
             .Some(colon) => {
-                host = authority[0..colon].clone()
-                port = authority[colon + 1u64..authority.len()].clone()
+                host = freemix.types.text_between(authority, 0, colon)
+                port = freemix.types.text_between(authority, colon + 1u64, authority.len())
             }
             .None => { host = authority.clone() }
         }

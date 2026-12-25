@@ -70,6 +70,7 @@ priv fn adt_calls() -> Vec<(str, str, str)> {
         ("medialists.reorder", "{'input':'5','items':['2','1']}", "media_list_reorder"),
         ("medialists.trim", "{'input':'5','item':'1','markIn':2,'markOut':9}", "media_list_trim"),
         ("medialists.rename", "{'input':'5','item':'1','title':'Ana'}", "media_list_rename"),
+        ("medialists.setTransition", "{'input':'5','item':'1','transition':'dip','transitionFrames':8}", "media_list_transition"),
         ("medialists.setOptions", "{'input':'5','autoNext':true,'autoFirst':false,'loopList':true,'transition':'fade','transitionFrames':25}", "media_list_options"),
         ("medialists.select", "{'input':'5','item':'1'}", "media_list_select"),
         ("triggers.list", "{}", ""),
@@ -243,6 +244,7 @@ test "agent definition: media list edits refuse unclear arguments" {
     for text in ["{'input':'5','item':'1'}", "{'input':'5','item':'1','clear':true,'title':'a'}", "{'input':'5','item':'1','title':' '}"] {
         assert adt_refusal("medialists.rename", text) == "invalid_argument"
     }
+    assert adt_refusal("medialists.setTransition", "{'input':'5','item':'1','transition':'dip'}") == "invalid_argument"
     assert adt_refusal("medialists.trim", "{'input':'5','item':'1','markIn':9,'markOut':9}") == "invalid_argument"
     assert adt_refusal("medialists.remove", "{'input':'5','items':[]}") == "invalid_argument"
     assert adt_refusal("medialists.reorder", "{'input':'5','items':['1','1']}") == "invalid_argument"
@@ -305,6 +307,7 @@ test "guest triggers: the agent writes and reads calls, speakers and places" {
         ("'event':'speaker_stopped','place':'output','placeNumber':4", .SpeakerStopped, .Some(.Output { output: 4 })),
         ("'event':'entered','place':'program'", .Entered { place: .Program }, .None),
         ("'event':'left','place':'output','placeNumber':1", .Left { place: .Output { output: 1 } }, .None),
+        ("'event':'key_pressed','key':'*','place':'program'", .KeyPressed { key: "*" }, .Some(.Program)),
     ]
     for (text, event, place) in cases {
         let .Some(.TriggerEdit { operation }) = adt_change("triggers.replace", "{${head},${text}}") else { assert false; return }
@@ -315,6 +318,7 @@ test "guest triggers: the agent writes and reads calls, speakers and places" {
     }
     for text in ["'event':'entered'", "'event':'left','placeNumber':2", "'event':'entered','place':'mix'", "'event':'entered','place':'mix','placeNumber':1",
         "'event':'entered','place':'output','placeNumber':5", "'event':'call_connected','place':'program','placeNumber':2",
+        "'event':'key_pressed'", "'event':'key_pressed','key':'x'", "'event':'call_connected','key':'1'",
         "'event':'transition_out','place':'program'", "'event':'speaker_started','place':'preview'"] {
         assert adt_refusal("triggers.add", "{${head},${text}}") == "invalid_argument"
     }

@@ -9,6 +9,10 @@ pub struct RecordedPiece {
     pub path: str
     pub wav: Option<str>
     pub frames: u64
+    /// Length in frames: `frames` and those that a slow disk left out between them.
+    pub span: u64
+    /// Left out between the file before and this one.
+    pub before: u64 = 0
     /// Whole file, with an index if it has been finalized.
     pub size: u64
     pub sha256: Option<str>
@@ -23,6 +27,30 @@ pub struct RecordedMovie {
     pub pieces: Vec<RecordedPiece>
     /// Frames in files that are gone or were replaced.
     pub lost: u64 = 0
+    /// Where frames were left out, as places on the recording's own time line, and how many.
+    pub gaps: Vec<(u64, u64)> = []
+}
+
+/// On the recording's own time line, where the frames left out before a gap count too.
+priv fn gap_places(book: RecordBook) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let passed = 0u64
+    for g in book.gaps {
+        out.push((g.after + passed, g.frames))
+        passed += g.frames
+    }
+    out
+}
+
+/// Frames left out right before a file with the frames `first..end`, and within it.
+priv fn gaps_around(book: RecordBook, first: u64, end: u64) -> (u64, u64) {
+    let before = 0u64
+    let inside = 0u64
+    for g in book.gaps {
+        if g.after == first { before += g.frames }
+        if g.after > first && g.after < end { inside += g.frames }
+    }
+    (before, inside)
 }
 
 /// `path` is the first file's name. Later files may be in any of `others`.
@@ -43,8 +71,13 @@ pub fn recorded_movie(path: str, others: [str]) -> Option<RecordedMovie> needs {
     }
     let .Some(book) = best else { return .None }
     let movie = RecordedMovie { finished: book.finished, fps_num: book.fps_num, fps_den: book.fps_den, pieces: [] }
+    movie.gaps = gap_places(book)
+    let first = 0u64
     for part in book.parts {
         if part.frames == 0 { continue }
+        let end = first + part.frames
+        let (before, inside) = gaps_around(book, first, end)
+        first = end
         let found = false
         for (dir, id) in dirs {
             if id != part.directory { continue }
@@ -54,7 +87,7 @@ pub fn recorded_movie(path: str, others: [str]) -> Option<RecordedMovie> needs {
             found = true
             movie.pieces.push(RecordedPiece {
                 path: file.clone(), wav: if book.wav { .Some(wav_path(file)) } else { .None },
-                frames: part.frames, size: st.len, sha256: part.sha256.clone(),
+                frames: part.frames, span: part.frames + inside, before, size: st.len, sha256: part.sha256.clone(),
             })
         }
         if !found { movie.lost += part.frames }

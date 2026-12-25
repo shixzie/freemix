@@ -1,0 +1,133 @@
+/// Keys from DTLS: what is said about them in SDP, and who gets a handshake.
+namespace freemix.sip
+
+priv const SH_PRINT: str = "sha-256 AB:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F"
+priv const SH_LINES: str = "a=fingerprint:sha-256 AB:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\na=setup:actpass\r\n"
+
+priv fn sh_switch() -> SipSwitch {
+    let config = tk_config(0)
+    config.tls_port = .Some(5_061)
+    SipSwitch.new(SipSetup { agent: move config, now_s: .Some(1_800_000_000) }, [7u8; 32][..])
+}
+
+priv fn sh_sdp(protocol: str) -> str { "${SQ_SDP.replace("RTP/AVP", protocol)}${SH_LINES}" }
+
+/// The first ClientHello of a phone, without a cookie.
+priv fn sh_hello() -> Vec<u8> {
+    let x: Vec<u8> = [0, 10, 0, 4, 0, 2, 0, 23, 0, 11, 0, 2, 1, 0, 0, 13, 0, 4, 0, 2, 4, 3, 0, 14, 0, 5, 0, 2, 0, 1, 0, 0, 23, 0, 0]
+    let body: Vec<u8> = [0xfe, 0xfd]
+    for _ in 0..32 { body.push(0x11) }
+    for b in [0u8, 0, 0, 2, 0xc0, 0x2b, 1, 0, 0, x.len().to_u8()] { body.push(b) }
+    for b in x { body.push(b) }
+    let size = body.len().to_u8()
+    let out: Vec<u8> = [22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, size + 12, 1, 0, 0, size, 0, 0, 0, 0, 0, 0, 0, size]
+    for b in body { out.push(b) }
+    out
+}
+
+priv fn sh_said(mut s: SipSwitch) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in s.take_outs() { if o is .Signal { flow: _, bytes } { out.push(std.text.from_utf8_lossy(bytes.view_of())) } }
+    out
+}
+
+priv fn sh_sounds(mut s: SipSwitch) -> Vec<(std.sys.SocketAddr, bool, Vec<u8>)> {
+    let out: Vec<(std.sys.SocketAddr, bool, Vec<u8>)> = []
+    for o in s.take_outs() { if o is .Sound { place: _, rtcp, to, bytes } { out.push((to, rtcp, bytes.clone())) } }
+    out
+}
+
+test "sip dtls: a fingerprint is taken in every way of saying it, before keys in SDP, and never when both sides would wait" {
+    for protocol in ["UDP/TLS/RTP/SAVP", "UDP/TLS/RTP/SAVPF", "RTP/SAVP", "RTP/AVP"] {
+        let sound = SipSound.parse(sh_sdp(protocol), .Dtls)?
+        assert sound.print is .Some(p) && p.format() == SH_PRINT && sound_protocol(sound) == protocol && sound.crypto is .None
+    }
+    // For the whole session, with keys next to it, and with reports on the same port.
+    let above = sh_sdp("RTP/SAVP").replace("m=audio", "${SH_LINES}m=audio")
+    assert SipSound.parse(above, .Dtls)?.print is .Some(_)
+    let both = read_sound("${sh_sdp("RTP/SAVP")}${DR_LOCK}a=rtcp-mux\r\n", .Any, true)?
+    assert both.print is .Some(_) && both.media(.Pcmu, tk_at(1)).mux && both.media(.Pcmu, tk_at(1)).dtls
+    assert read_sound("${sh_sdp("RTP/SAVP")}${DR_LOCK}", .Any, false)?.crypto is .Some(_)
+    for bad in [sh_sdp("RTP/SAVP").replace("actpass", "passive"), sh_sdp("RTP/SAVP").replace("sha-256", "sha-1"), sh_sdp("RTP/SAVP").replace("AB:", ""), sh_sdp("RTP/SAVP").replace("AB:", "XY:"), sh_sdp("TCP/TLS/RTP/SAVP"), SQ_SDP] {
+        if (try SipSound.parse(bad, .Dtls)).is_ok() { std.test.fail_msg(bad) }
+    }
+    // A plain section is never taken for an encrypted one, nor the other way round.
+    assert (try read_sound(sh_sdp("UDP/TLS/RTP/SAVP"), .Open, true)).is_err() && (try read_sound(SQ_SDP, .Locked, true)).is_err() && (try read_sound("${SQ_SDP}${DR_LOCK}", .Dtls, true)).is_err()
+}
+
+test "sip dtls: a phone that offers it gets our fingerprint, and a handshake only from its own place" {
+    let s = sh_switch()
+    let safe = SipFlow { tcp: true, at: tk_at(1), tls: true }
+    s.receive(0, .Signal { flow: safe, bytes: sip_raw(sq_invite(1, "a", "${sh_sdp("UDP/TLS/RTP/SAVP")}${DR_LOCK}")) })
+    let id = s.status(0).calls[0].call.id
+    let _ = sh_said(mut s)
+    let _ = s.run(0, .Answer { id })?
+    let ok = sh_said(mut s)[0].clone()
+    assert ok.contains(" UDP/TLS/RTP/SAVP ") && ok.contains("a=fingerprint:sha-256 ") && ok.contains("a=setup:passive\r\n") && !ok.contains("a=crypto") && !ok.contains("rtcp-mux")
+    // Agreed, but there are no keys yet: nothing goes out in clear and nothing comes in.
+    let there = s.status(0).calls[0].call.media ?? SipMedia { codec: .Pcmu, kind: 0, at: tk_at(1), digits: .None, sends: true, hears: true }
+    assert !s.status(0).calls[0].call.encrypted && there.dtls
+    s.receive(10, .Sound { place: 0, rtcp: false, from: there.at, bytes: dr_packet(1) })
+    s.speak(id, Vec.filled(9_600, 0.5f32).view_of())
+    s.tick(20)
+    assert sh_sounds(mut s).is_empty()
+    // From somewhere else a hello gets nothing; from the phone it gets a cookie, and leaves no state for a second.
+    s.receive(30, .Sound { place: 0, rtcp: false, from: tk_at(5).with_port(9), bytes: sh_hello() })
+    s.tick(40)
+    assert sh_sounds(mut s).is_empty()
+    for (rtcp, port) in [(false, there.at.port()), (true, there.at.port() + 1)] {
+        s.receive(50, .Sound { place: 0, rtcp, from: there.at.with_port(port), bytes: sh_hello() })
+        s.tick(60)
+        let said = sh_sounds(mut s)
+        assert said.len() == 1 && said[0].0 == there.at.with_port(port) && said[0].1 == rtcp && said[0].2[0] == 22 && said[0].2[13] == 3
+    }
+    let .Some(sound) = s.status(0).calls[0].sound else { return assert false }
+    assert sound.received == 0 && sound.sent == 0 && !s.status(0).calls[0].call.encrypted
+}
+
+test "sip dtls: what we dial offers both, and a phone that wants it said otherwise is asked once more" {
+    let s = sh_switch()
+    let safe = SipFlow { tcp: true, at: tk_at(1).with_port(5_061), tls: true }
+    let _ = s.run(0, .Dial { target: "sip:x@10.0.0.2:5061;transport=tls" })?
+    let asked = sh_said(mut s)[0].clone()
+    assert asked.contains(" RTP/SAVP ") && asked.contains("a=crypto:1 ") && asked.contains("a=fingerprint:sha-256 ") && asked.contains("a=setup:passive\r\n") && asked.contains("a=rtcp-mux\r\n")
+    s.receive(10, .Signal { flow: safe, bytes: sip_raw(sq_reply(asked, "488 Not Acceptable Here", "")) })
+    let said = sh_said(mut s)
+    assert said.len() == 2 && said[0].starts_with("ACK ") && said[1].starts_with("INVITE ") && said[1].contains(" UDP/TLS/RTP/SAVP ") && !said[1].contains("a=crypto")
+    // It does not go on for ever.
+    s.receive(20, .Signal { flow: safe, bytes: sip_raw(sq_reply(said[1], "488 Not Acceptable Here", "")) })
+    let last = sh_said(mut s)
+    assert last.len() == 1 && last[0].starts_with("ACK ") && s.status(0).calls.is_empty()
+    // An answer with keys in SDP is taken as well, and one without any ends the call.
+    for (sdp, good) in [("${SQ_SDP.replace("RTP/AVP", "RTP/SAVP")}${DR_LOCK}", true), (sh_sdp("RTP/SAVP").replace("actpass", "active"), true), (SQ_SDP.clone(), false)].to_vec() {
+        let t = sh_switch()
+        let _ = t.run(0, .Dial { target: "sip:x@10.0.0.2:5061;transport=tls" })?
+        let asked = sh_said(mut t)[0].clone()
+        t.receive(10, .Signal { flow: safe, bytes: sip_raw(sq_reply(asked, "200 OK", "Contact: <sip:x@10.0.0.2;transport=tls>\r\nContent-Type: application/sdp\r\n", sdp)) })
+        assert (t.status(0).calls.len() == 1) == good
+    }
+}
+
+test "hostile: 20000 damaged handshake packets never open a call, and a call begins only so many" {
+    let identity = shake_identity([1u8; 32][..], 1_800_000_000) ?? { return assert false }
+    let print = freemix.network.WebrtcFingerprint.parse(SH_PRINT)?
+    let shake = shake_new(identity, print, [2u8; 32][..])
+    let m = HsMeter { state: 0x5eed_0302 }
+    for n in 0..20_000u64 {
+        let bytes = sh_hello()
+        for _ in 0..1 + hs_next(mut m, 4) { bytes[hs_next(mut m, bytes.len())] = hs_next(mut m, 256).to_u8() }
+        if hs_next(mut m, 3) == 0 { bytes = bytes[..hs_next(mut m, bytes.len() + 1)].to_vec() }
+        let (answers, done) = shake_take(mut shake, n, tk_at(1), bytes.view_of())
+        assert !done && answers.len() <= 1
+        let _ = shake_tick(mut shake, n)
+    }
+    assert shake.made == 1 && shake.guard is .None
+    // Every new certificate starts over, until there were enough.
+    let given: u64 = 0
+    for n in 0..100u64 {
+        shake_expect(mut shake, print)
+        let (answers, _) = shake_take(mut shake, 30_000 + n, tk_at(1), sh_hello().view_of())
+        given += answers.len()
+    }
+    assert given == MAX_SHAKES - 1
+}

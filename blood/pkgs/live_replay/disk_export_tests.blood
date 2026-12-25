@@ -1,0 +1,202 @@
+namespace freemix.live_replay
+
+/// An encoder on paper: it makes the partial file and is ended as soon as it is stopped.
+priv struct PaperJob { path: str, frames: u64 = 0, stopped: bool = false }
+
+priv fn paper_status(j: PaperJob, handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus {
+    freemix.live_sink.SinkStatus {
+        handle, phase: if j.stopped { .Finished } else { .Running }, ended: j.stopped, accepted_frames: j.frames, accepted_samples: 0
+        dropped_frames: 0, repaired_values: 0, queued_frames: 0, queued_bytes: 0, encoded_frames: j.frames, encoded_us: 0, output_bytes: 5
+    }
+}
+
+priv layer PaperSinks: freemix.live_sink.Sinks needs { std.sys.Fs } {
+    let jobs: std.sync.Mutex<Vec<PaperJob>> = std.sync.Mutex.new([])
+
+    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+    fn open(spec: freemix.live_sink.SinkSpec) -> freemix.live_sink.SinkHandle fails { freemix.live_sink.SinkError } {
+        let .File { path, .. } = spec.target else { fail .TooManySinks }
+        if (try std.sys.Fs.write(path, b"movie")).is_err() { fail .TooManySinks }
+        jobs.with { mut t =>
+            t.push(PaperJob { path: path.clone() })
+            freemix.live_sink.SinkHandle { id: t.len() }
+        }
+    }
+    fn push(handle: freemix.live_sink.SinkHandle, _rgba: [u8], _master: [f32]) -> freemix.live_sink.PushOutcome fails { freemix.live_sink.SinkError } {
+        jobs.with { mut t => t[handle.id - 1].frames += 1 }
+        .Queued
+    }
+    fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
+    fn limited(handle: freemix.live_sink.SinkHandle, mut into: Vec<f32>) -> bool { false }
+    fn set_ceilings(rows: [freemix.live_sink.SinkCeiling]) {}
+    fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
+        jobs.with { t => paper_status(t[handle.id - 1], handle) }
+    }
+    fn log(_handle: freemix.live_sink.SinkHandle) -> str fails { freemix.live_sink.SinkError } { "" }
+    fn stop(handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } { jobs.with { mut t => t[handle.id - 1].stopped = true } }
+    fn abort(handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } { jobs.with { mut t => t[handle.id - 1].stopped = true } }
+    fn reap(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkReport fails { freemix.live_sink.SinkError } {
+        freemix.live_sink.SinkReport { status: jobs.with { t => paper_status(t[handle.id - 1], handle) }, log: "", outputs: [] }
+    }
+}
+
+/// A worker with an event, a reel of it and a writer that has done everything so far.
+priv fn export_worker(c: LiveReplayConfig) -> Worker
+    needs { ReplayDesk, ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume, std.test.Asserts }
+    fails { LiveReplayError, freemix.replay.ReelError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(c.export_dir)?
+    let w = mount_worker(c)?
+    ReplayFeed.disk_writer(true)
+    let _ = take_turn(mut w)
+    feed(mut w, 0, 20)
+    let _ = ReplayDesk.submit(.SaveLast { seconds: 1, name: "goal", angles: [cam(1)] })?
+    let _ = take_turn(mut w)
+    let _ = ReplayDesk.submit(.ProtectReel { id: .None, name: "Best", timeline: reel_of(1)? })?
+    let _ = take_turn(mut w)
+    while write_all(mut w) > 0 {}
+    assert w.disk.held.is_empty()
+    w
+}
+
+priv fn turns(mut w: Worker, n: u64)
+    needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    for _ in 0..n { let _ = take_turn(mut w) }
+}
+
+priv fn told_state(mut w: Worker) -> freemix.replay.RecordExportState needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
+    report_view(mut w, 0, true)
+    let all = ReplayDesk.library().exports
+    all[all.len() - 1].state.clone()
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
+
+test "an export begins once it is saved and is told as completed once everything is on the disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } { provide { PaperSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/still")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = export_worker(c)?
+            let out = "/still/out/a.mp4"
+            let partial = "${out}.replay-1.partial"
+            let asked = ReplayDesk.submit(.Export { reel: freemix.replay.ReelId { value: 1 }, path: out.clone() })?
+            turns(mut w, 50)
+            assert ReplayDesk.answer(asked) == .Pending && told_state(mut w) == .Queued && !there(partial)
+            assert write_all(mut w) > 0
+            assert ReplayDesk.answer(asked) is .Done(.Export(_))
+            assert there("/still/replay/jobs.json")
+            // Every picture is with the encoder, and the disk stands still.
+            turns(mut w, 50)
+            assert there(partial) && !there(out) && told_state(mut w) == .Running && w.export is .Finishing { .. }
+            // The movie has its name, but nothing says yet that it is this job's.
+            assert write_all(mut w) > 0
+            assert there(out) && there("${out}.clips.json") && there(partial) && told_state(mut w) == .Running
+            // Killed here, the next run finds that it is, without an encoder.
+            assert freemix.replay_io.mount_replay(c.store)?.store.state.exports.jobs[0].state != .Completed
+            assert write_all(mut w) > 0
+            turns(mut w, 2)
+            assert told_state(mut w) == .Completed && w.export is .Completed { .. } && !there(partial)
+            assert freemix.replay_io.mount_replay(c.store)?.store.state.exports.jobs[0].state == .Completed
+            ReplayFeed.disk_writer(false)
+            stop_worker(mut w)?
+        }
+    } }
+}
+
+test "an export killed after its movie got its name is completed by the next run" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } { provide { PaperSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/killed")
+        let out = "/killed/out/a.mp4"
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = export_worker(c)?
+            let _ = ReplayDesk.submit(.Export { reel: freemix.replay.ReelId { value: 1 }, path: out.clone() })?
+            turns(mut w, 2)
+            let _ = write_all(mut w)
+            turns(mut w, 50)
+            let _ = write_all(mut w)
+            assert there(out)
+        }
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            turns(mut w, 3)
+            assert told_state(mut w) == .Completed && !there("${out}.replay-1.partial")
+            assert std.sys.Fs.read(out)?.view_of() == b"movie"
+            stop_worker(mut w)?
+        }
+    } }
+}
+
+test "an export that the disk refused was never there" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } { provide { PaperSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/refused")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = export_worker(c)?
+            let asked = ReplayDesk.submit(.Export { reel: freemix.replay.ReelId { value: 1 }, path: "/refused/out/a.mp4" })?
+            turns(mut w, 3)
+            while ReplayFeed.disk_next(0) is .Some(job) {
+                ReplayFeed.disk_done(freemix.replay_io.DiskDone { id: job.id, error: .Some(.State { detail: "no room" }) })
+            }
+            follow_disk(mut w, 0)
+            assert ReplayDesk.answer(asked) is .Failed(.Refused { code: "store_failed", .. })
+            assert w.store.state.exports.jobs.is_empty() && w.unsaved
+            w.retry_ns = 0
+            turns(mut w, 2)
+            while write_all(mut w) > 0 {}
+            assert !w.unsaved && !there("/refused/out/a.mp4")
+            ReplayFeed.disk_writer(false)
+            stop_worker(mut w)?
+        }
+    } }
+}
+
+test "a movie that cannot get its name fails its export and leaves the other file alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } { provide { PaperSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/taken")
+        let out = "/taken/out/a.mp4"
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = export_worker(c)?
+            let _ = ReplayDesk.submit(.Export { reel: freemix.replay.ReelId { value: 1 }, path: out.clone() })?
+            turns(mut w, 2)
+            let _ = write_all(mut w)
+            turns(mut w, 50)
+            std.sys.Fs.write(out, b"somebody else")?
+            while write_all(mut w) > 0 {}
+            assert told_state(mut w) is .Failed(_) && w.export is .Failed { .. }
+            assert std.sys.Fs.read(out)?.view_of() == b"somebody else"
+            assert !there("${out}.replay-1.partial") && !there("${out}.clips.json") && !there("${out}.edl") && !there("${out}.otio")
+            ReplayFeed.disk_writer(false)
+            stop_worker(mut w)?
+        }
+    } }
+}
+
+test "a cancel is told at once however slow the disk is, and leaves nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } { provide { PaperSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/cancel")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = export_worker(c)?
+            let out = "/cancel/out/a.mp4"
+            // Before it is saved, while it renders, and while its movie gets its name.
+            for stage in 0u64..3 {
+                let asked = ReplayDesk.submit(.Export { reel: freemix.replay.ReelId { value: 1 }, path: out.clone() })?
+                let _ = take_turn(mut w)
+                if stage > 0 { let _ = write_all(mut w) }
+                turns(mut w, if stage == 2 { 50 } else { 1 })
+                let job = freemix.replay.ExportJobId { value: stage + 1 }
+                let cancel = ReplayDesk.submit(.CancelExport { job })?
+                let _ = take_turn(mut w)
+                assert told_state(mut w) == .Cancelled
+                assert ReplayDesk.answer(cancel) == .Pending
+                while write_all(mut w) > 0 {}
+                assert ReplayDesk.answer(cancel) == .Done(.Done) && ReplayDesk.answer(asked) != .Pending
+                turns(mut w, 2)
+                assert told_state(mut w) == .Cancelled && std.sys.Fs.list("/cancel/out")?.is_empty() && !w.exporter.is_landing()
+            }
+            // The same name is free again.
+            let _ = ReplayDesk.submit(.Export { reel: freemix.replay.ReelId { value: 1 }, path: out.clone() })?
+            for _ in 0..60 { let _ = write_all(mut w) }
+            assert told_state(mut w) == .Completed && there(out)
+            ReplayFeed.disk_writer(false)
+            stop_worker(mut w)?
+        }
+    } }
+}

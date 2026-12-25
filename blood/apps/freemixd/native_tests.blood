@@ -105,9 +105,10 @@ test "native: output routes, stream grant isolation, backoff and secret-free sta
         spec, route, recorder: false, alternate: .Some(stream_target(t, t.backup_endpoint ?? "")?), retries: 2, delay: 500,
     }
     output_failed(mut d, "disconnected", 100)
-    assert d.status.backup && d.retry_at == 600 && !d.latched
+    // The backup is tried at once, and the pause grows from the second change on.
+    assert d.status.backup && d.retry_at == 100 && !d.latched
     output_failed(mut d, "disconnected", 700)
-    assert !d.status.backup && d.retry_at == 1700 && d.status.state == "waiting_to_reconnect"
+    assert !d.status.backup && d.retry_at == 1200 && d.status.state == "waiting_to_reconnect"
     output_failed(mut d, "disconnected", 1800)
     assert d.latched && d.status.state == "failed" && d.status.reconnects == 2
     let text = std.json.encode(d.status)
@@ -128,7 +129,7 @@ priv fn av_tool(program: str, args: Vec<str>, limit: u64) -> std.sys.BytesOutput
 test "native: an occupied rotation path latches only its recorder and leaves existing data intact" {
     provide { NativeTestHost } {
         provide { freemix.process.Processes.Posix } {
-            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
                 if (try freemix.live_sink.Sinks.probe()).is_err() {
                     assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
                     return
@@ -154,7 +155,7 @@ test "native: an occupied rotation path latches only its recorder and leaves exi
                 assert !std.sys.Fs.exists("${dir}/stream")?
                 live.destinations[0].segment_frames = 4
                 std.sys.Fs.write_atomic("${dir}/first-002.mkv", b"do not replace")?
-                provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected } {
+                provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, MediaDriver.Connected } {
                     for i in 1..=12 {
                         if i == 7 { show = freemix.engine.step(show, .RecordStop { recorder: 2 }).show }
                         if i == 9 { show = freemix.engine.step(show, .RecordStart { recorder: 2 }).show }
@@ -182,7 +183,7 @@ test "native: an occupied rotation path latches only its recorder and leaves exi
 test "native: decode a clip, switch program, rotate paired MP4 and WAV files and drain all encoders" {
     provide { NativeTestHost } {
         provide { freemix.process.Processes.Posix } {
-            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
                 if (try freemix.live_sink.Sinks.probe()).is_err() {
                     assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
                     return
@@ -218,7 +219,7 @@ test "native: decode a clip, switch program, rotate paired MP4 and WAV files and
                     freemix.live_source.Sources.poll(10)
                     if freemix.live_source.Sources.status(handle)?.buffered_frames >= 4 { break }
                 }
-                provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected } {
+                provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, MediaDriver.Connected } {
                     for i in 0..40 {
                         if i == 20 {
                             let switch = freemix.engine.step(show, .Cut)

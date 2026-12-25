@@ -1,0 +1,168 @@
+namespace freemix.live_video
+
+// Titles that stand still, kept as light.
+//
+// A lower third covers a few per cent of the canvas and stays for seconds,
+// but as a picture of light it is as large as a clip. It is turned into light
+// once for as long as `TitleRenderCache.picture_key` names the same pixels,
+// and its empty lines and columns are skipped where it is drawn. Nothing else
+// changes: a kept title has the bits of a fresh one.
+
+/// Samples of all kept titles together: one of 2160p and a few smaller ones.
+priv const TITLE_LIGHT_SAMPLES: u64 = 48 * 1024 * 1024
+priv const TITLE_LIGHTS: u64 = 8
+
+priv struct TitleLight {
+    key: freemix.compositor.PictureKey
+    /// The only option that a title's light depends on.
+    trust: bool
+    width: u64
+    height: u64
+    /// Empty while it is lent.
+    pixels: Vec<f32>
+    ink: Vec<(u32, u32)>
+    /// The frame at which it was lent.
+    lent: Option<u64> = .None
+}
+
+pub struct TitleLights {
+    priv kept: Vec<TitleLight> = []
+    /// How often a title was turned into light, for tests.
+    pub made: u64 = 0
+}
+
+/// A whole-canvas title. `ink` has, for every line, the first column with anything in it and the one after the last.
+priv struct LentTitle {
+    /// None for a picture that nobody keeps, such as one that moves. It has no ink either.
+    key: Option<freemix.compositor.PictureKey>
+    picture: freemix.compositor.FloatPicture
+    ink: Vec<(u32, u32)>
+}
+
+/// The columns of each line that are not clear.
+priv fn title_ink(p: freemix.compositor.FloatPicture) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for y in 0..p.height {
+        let line = p.data[y * p.width * 4..(y + 1) * p.width * 4]
+        let first: u64 = 0
+        while first + 8 <= p.width && clear_eight(line, first) { first += 8 }
+        while first < p.width && clear_one(line, first) { first += 1 }
+        let end = p.width
+        if first == p.width { end = 0; first = 0 }
+        while end >= first + 8 && clear_eight(line, end - 8) { end -= 8 }
+        while end > first && clear_one(line, end - 1) { end -= 1 }
+        out.push((first.to_u32(), end.to_u32()))
+    }
+    move out
+}
+
+@inline
+priv fn clear_one(line: [f32], x: u64) -> bool {
+    line[x * 4] == 0.0 && line[x * 4 + 1] == 0.0 && line[x * 4 + 2] == 0.0 && line[x * 4 + 3] == 0.0
+}
+
+@inline
+priv fn clear_eight(line: [f32], x: u64) -> bool {
+    let sum = std.simd.f32x8.splat(0.0)
+    for k in 0..4u64 { sum = sum + std.simd.f32x8.load_slice(line, x * 4 + k * 8).abs() }
+    let total: f32 = 0.0
+    for k in 0..8u64 { total += sum.lane(k) }
+    total == 0.0
+}
+
+/// The lines from the first with ink to the last.
+priv fn ink_lines(ink: [(u32, u32)]) -> (u64, u64) {
+    let (top, bottom) = (ink.len(), 0u64)
+    for y in 0..ink.len() {
+        if ink[y].1 == 0 { continue }
+        if top == ink.len() { top = y }
+        bottom = y + 1
+    }
+    if bottom == 0 { (0, 0) } else { (top, bottom) }
+}
+
+/// The title of a layer that shows nothing but it, once its picture was used before. None: read it like
+/// any other source. What is lent goes back through `title_light_back`.
+priv fn title_light(
+    mut cache: Cache, run: FloatRun, c: Canvas, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame],
+    scene: freemix.types.SceneId, layer: freemix.model.Layer,
+) -> Option<LentTitle> needs { Bands } fails { VideoError } {
+    if c.shared || !shows_title(show, scene, layer) || layer.crop.is_some() || layer.mask.is_some() { return .None }
+    let .Input { id } = layer.source else { return .None }
+    title_input_light(mut cache, run, c, show, sources, id)?
+}
+
+/// `title_light` of a `plain_title`.
+priv fn title_input_light(
+    mut cache: Cache, run: FloatRun, c: Canvas, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame], id: freemix.types.InputId,
+) -> Option<LentTitle> needs { Bands } fails { VideoError } {
+    if c.shared { return .None }
+    let (.Some(index), .Some(t)) = (show.input_index(id), show.title_index(id)) else { return .None }
+    let row = show.inputs[index]
+    if row.lifecycle.closed || row.lifecycle.paused || float_provided(sources, id)? is .Some(_) { return .None }
+    for n in 0..cache.lights.kept.len() {
+        // Shown twice on one frame: the second is read afresh. Not given back after an error: forget it.
+        if cache.lights.kept[n].lent is .Some(at) && at != c.frame {
+            let _ = cache.lights.kept.try_remove(n)
+            break
+        }
+    }
+    float_room(run, c)?
+    cache.titles.picture_key = .None
+    cache.titles.lend = true
+    let drawn = live_title_picture(mut cache, c, show, t, show.titles[t].runtime.playback)?
+    let .Some(key) = cache.titles.picture_key else { return .Some(LentTitle { key: .None, picture: float_own(run, c, drawn)?, ink: [] }) }
+    let twice = false
+    for item in mut cache.lights.kept {
+        if item.key != key || item.width != c.width || item.height != c.height || item.trust != run.options.trust_rgba8_range { continue }
+        if item.lent.is_some() { twice = true; break }
+        cache.titles.give_back(key, move drawn)
+        item.lent = .Some(c.frame)
+        let picture = freemix.compositor.FloatPicture { width: c.width, height: c.height, data: std.mem.replace(mut item.pixels, []) }
+        return .Some(LentTitle { key: .Some(key), picture: move picture, ink: std.mem.replace(mut item.ink, []) })
+    }
+    let picture = float_own(run, c, drawn)?
+    cache.titles.give_back(key, move drawn)
+    if twice { return .Some(LentTitle { key: .None, picture: move picture, ink: [] }) }
+    cache.lights.made += 1
+    let ink = title_ink(picture)
+    keep_title_light(mut cache.lights, TitleLight { key, trust: run.options.trust_rgba8_range, width: c.width, height: c.height, pixels: [], ink: [], lent: .Some(c.frame) })
+    .Some(LentTitle { key: .Some(key), picture: move picture, ink: move ink })
+}
+
+/// The oldest go first.
+priv fn keep_title_light(mut lights: TitleLights, move item: TitleLight) needs { Bands } {
+    lights.kept.push(move item)
+    loop {
+        let samples: u64 = 0
+        for row in lights.kept { samples += row.width * row.height * 4 }
+        if lights.kept.len() < 2 || (lights.kept.len() <= TITLE_LIGHTS && samples <= TITLE_LIGHT_SAMPLES) { return }
+        let old = lights.kept.try_remove(0)
+        if old.take() is .Some(gone) { Bands.give(move gone.pixels) }
+    }
+}
+
+/// `float_paint` of a title, without its empty lines where they can be skipped.
+priv fn paint_title(
+    c: Canvas, mut out: freemix.compositor.FloatPicture, layer: freemix.compositor.LayerSpec, title: LentTitle, gain: f32,
+) needs { Bands } fails { VideoError } {
+    if title.ink.is_empty() || !freemix.compositor.float_covers(layer, title.picture, c.width, c.height) {
+        return float_paint(c, mut out, layer, title.picture, gain)?
+    }
+    let (top, bottom) = ink_lines(title.ink)
+    let _ = Bands.rows(mut out.data, c.width, .PaintLines { layer, from: title.picture, gain, height: c.height, top, bottom })
+}
+
+priv fn title_light_back(mut cache: Cache, options: FloatOptions, move title: LentTitle) needs { Bands } {
+    let (width, height) = (title.picture.width, title.picture.height)
+    if title.key is .Some(key) {
+        for item in mut cache.lights.kept {
+            if item.key != key || item.width != width || item.height != height || item.trust != options.trust_rgba8_range || item.lent.is_none() { continue }
+            item.lent = .None
+            item.pixels = move title.picture.data
+            item.ink = move title.ink
+            return
+        }
+    }
+    float_done(move title.picture)
+}

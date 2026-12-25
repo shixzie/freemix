@@ -12,7 +12,7 @@ priv layer QuietTicker: http.Ticker { fn on_tick(now_ms: u64) -> http.TickAction
 test "alerts: the browser's status and operator pages name what is wrong, in both languages and without numbers" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live, FiringSource } {
         provide { PairedBrowser } { provide { http.Exchange.FromApp, QuietTicker } { provide { TallyTicker } {
             let server = http.TestServer.new()?

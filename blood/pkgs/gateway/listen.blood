@@ -62,10 +62,10 @@ priv const LISTEN_STYLE: str = "#listen meter{width:100%;height:1.5rem}#listen #
 priv const LISTEN_SCRIPT: str = r##"(()=>{'use strict';
 const es=document.documentElement.lang==='es',W=JSON.parse((document.getElementById('page-words')||{}).textContent||'{}'),t=(en,sp)=>W[en+'|'+sp]||(es?sp:en),$=id=>document.getElementById(id);
 const root=$('listen'),pick=$('channel'),start=$('start'),volume=$('volume'),level=$('level'),note=$('say');
-// Seconds. LEAD grows when the line is late, and the sound never lags more than FAR. What is in hand and was not
-// needed for LOOK seconds, beyond SPARE, is given back: a packet that nobody can hear is left out.
-const RATE=48000,PACKET=960,HEAD=16,EVERY=.04,MOST=.2,FAR=.3,SPARE=.03,LOOK=2,HUSH=.003,SILENCE=2500;
-let ctx=null,gain=null,run=0,after=0,next=0,lead=.08,least=1,since=0,extra=0,frame=-1,late=0,heard=0,kept='';
+// Seconds. The sound never lags more than FAR. What is in hand and was not needed for LOOK seconds, beyond `spare`, is
+// given back: a packet that nobody can hear is left out. `lead` and `spare` grow with each time the line was late.
+const RATE=48000,PACKET=960,HEAD=16,EVERY=.02,LEAD=.04,MOST=.2,FAR=.3,SPARE=.01,LOOK=2,HUSH=.003,SILENCE=2500;
+let ctx=null,gain=null,run=0,after=0,next=0,lead=LEAD,spare=SPARE,least=1,since=0,extra=0,frame=-1,late=0,heard=0,kept='';
 const text=(n,s)=>{if(n.textContent!==s)n.textContent=s;};
 function say(state,s){root.dataset.link=state;text(note,s);if(state!=='live')level.value=-60;}
 const get=q=>fetch('/listen/sound'+q,{cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(SILENCE)});
@@ -79,7 +79,7 @@ const wait=s=>new Promise(done=>{
 function play(view,at){
   const first=Number(view.getBigUint64(at+8,true)),now=ctx.currentTime;
   // Behind: start again with more in hand. Too far ahead: this packet is left out.
-  if(next<now+.005){if(next)lead=Math.min(MOST,lead+.02);next=now+lead;least=1;since=now;extra=0;}
+  if(next<now+.005){if(next){lead=Math.min(MOST,lead+.02);spare=Math.min(MOST/2,spare+.01);}next=now+lead;least=1;since=now;extra=0;}
   else if(next>now+FAR){late++;root.dataset.late=late;return;}
   const b=ctx.createBuffer(1,PACKET,RATE),d=b.getChannelData(0);
   let peak=0;
@@ -102,7 +102,7 @@ async function follow(mine){
       if(got){
         const view=new DataView(got);
         const size=HEAD+2*PACKET,count=Math.floor(got.byteLength/size),now=ctx.currentTime;
-        if(next>now){least=Math.min(least,next-now);if(now-since>LOOK){extra=Math.floor((least-SPARE)/(PACKET/RATE));least=1;since=now;}}
+        if(next>now){least=Math.min(least,next-now);if(now-since>LOOK){extra=Math.floor((least-spare)/(PACKET/RATE));least=1;since=now;}}
         // At the start only the newest is wanted: the older ones would be a delay for good.
         for(let at=next?0:Math.max(0,count-1)*size;at<count*size;at+=size){after=Number(view.getBigUint64(at,true));play(view,at);}
       }
@@ -132,7 +132,7 @@ function stop(){
 async function go(){
   // Only a press may start sound in a browser. At the channel's own rate the packets join without a seam.
   ctx=new AudioContext({latencyHint:'interactive',sampleRate:RATE});gain=ctx.createGain();gain.gain.value=volume.value/100;gain.connect(ctx.destination);
-  const mine=++run;fresh();lead=.08;
+  const mine=++run;fresh();lead=LEAD;spare=SPARE;
   start.setAttribute('aria-pressed','true');text(start,t('Stop','Detener'));
   try{await ctx.resume();}catch(e){}
   if(run===mine)follow(mine);

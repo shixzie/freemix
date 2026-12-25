@@ -120,7 +120,7 @@ priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Aut
         let applied = stage.with { mut s =>
             match operation {
                 .Fields { base_revision, fields, .. } | .Take { base_revision, fields, .. } => stage_apply(mut s, base_revision, fields.view_of()),
-                .OffAir { .. } => true,
+                .OffAir { .. } | .Animate { .. } => true,
             }
         }
         if !applied { return refused }
@@ -133,7 +133,7 @@ priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Aut
             .OffAir { .. } => .SetOverlay {
                 channel: freemix.protocol.WireOverlayChannelId { number: 2 }, source: .None, active: false, duration_frames: 1,
             },
-            .Fields { .. } => return accepted,
+            .Fields { .. } | .Animate { .. } => return accepted,
         }
         freemix.ingress.Authority.submit(caller, freemix.protocol.CommandMessage { payload: overlay, ..cmd.clone() })?
     }
@@ -273,7 +273,7 @@ test "browser title: values, digests and forms are strict" {
 test "browser title: pages list titles and show only exposed fields in both languages" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
         provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
@@ -326,7 +326,7 @@ test "browser title: pages list titles and show only exposed fields in both lang
 test "browser title: an edit sends only changed fields and a conflict keeps the draft" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
         provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
@@ -384,7 +384,7 @@ test "browser title: an edit sends only changed fields and a conflict keeps the 
 test "browser title: invalid values, hidden fields and other projects send nothing" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
         provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
@@ -431,7 +431,7 @@ test "browser title: invalid values, hidden fields and other projects send nothi
 test "browser title: take, live update and off air follow role and show state" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
         provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
@@ -496,7 +496,7 @@ test "browser title: sessions, origins and unsafe authorities are refused" {
     for (mode, status) in [("", 200u16), ("leak", 503u16), ("down", 503u16)] {
         provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(mode),
             freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-            freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
+            freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
             provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
                 provide { http.Exchange.FromApp } {
                     let server = http.TestServer.new()?

@@ -31,10 +31,12 @@ pub fn snapshot_compat_state(snapshot: freemix.protocol.SnapshotMessage) -> Vmix
     }
     let overlays = VmixCompatState.empty_channels()
     let previous = VmixCompatState.empty_channels()
+    let previewed = VmixCompatState.empty_channels()
     for overlay in snapshot.overlays {
         let channel = overlay.channel.number.to_u64()
         if channel >= 1 && channel <= overlays.len() {
             previous[channel - 1] = overlay.source
+            previewed[channel - 1] = overlay.preview
             if overlay.active { overlays[channel - 1] = overlay.source }
         }
     }
@@ -56,6 +58,7 @@ pub fn snapshot_compat_state(snapshot: freemix.protocol.SnapshotMessage) -> Vmix
         preview: snapshot.realized_preview,
         overlays,
         previous_overlays: previous,
+        preview_overlays: previewed,
         outputs: vmix_outputs_of(snapshot),
         recording,
         streaming: streams.contains(true),
@@ -137,7 +140,7 @@ pub fn vmix_state(caller: freemix.ingress.CallerContext, snapshot: freemix.proto
         if sample.realized is .Failed | .Unavailable { state.recording = false }
         state.recording_ms = sample.elapsed_ms
     }
-    if freemix.server.IsoHost.read_iso(caller, freemix.protocol.IsoDeskRequest { request_id: VMIX_READ.clone() }) is .Some(.Ok(iso)) {
+    if freemix.server.ShowHost.read_iso(caller, freemix.protocol.IsoDeskRequest { request_id: VMIX_READ.clone() }) is .Some(.Ok(iso)) {
         state.multicorder = iso.pending || iso.state is .Recording
     }
     vmix_add_kinds(mut state, desks)
@@ -179,6 +182,7 @@ priv fn vmix_add_audio(mut state: VmixCompatState, desks: VmixDesks, live: VmixL
         let audio = VmixInputAudio {
             muted: strip.muted, gain_millidb: strip.gain_millidb, balance_bp: strip.balance_bp, solo: strip.soloed,
             auto: strip.follow_video, buses,
+            input_gain_millidb: if strip.levels is .Some(levels) { std.num.max(levels.left_millidb, levels.right_millidb) } else { 0 },
         }
         if live.meters is .Some(meters) {
             for row in meters.inputs { if row.input == strip.input { audio.meter = vmix_meter(row.channels) } }
@@ -193,8 +197,8 @@ priv fn vmix_add_audio(mut state: VmixCompatState, desks: VmixDesks, live: VmixL
     for row in mixer.auxiliary { state.buses.push(VmixBusLevel { bus: row.aux, gain_millidb: row.gain_millidb, muted: row.muted }) }
 }
 
-priv fn vmix_add_replay(mut state: VmixCompatState) needs { freemix.server.ReplayHost } {
-    let .Some(.ReplayStatus(status)) = freemix.server.ReplayHost.status(VMIX_READ, false) else { return }
+priv fn vmix_add_replay(mut state: VmixCompatState) needs { freemix.server.ShowHost } {
+    let .Some(.ReplayStatus(status)) = freemix.server.ShowHost.status(VMIX_READ, false) else { return }
     state.replay_recording = status.live_frame is .Some(_) && !status.settings.sources.is_empty()
     for player in status.players {
         let deck = VmixReplayDeck {

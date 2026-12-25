@@ -35,6 +35,11 @@ pub struct MicAutomixGroup {
     /// Time constant of every gain change. One value for the whole group
     /// keeps the summed power of its gains constant during the change too.
     pub response_us: u64 = 30_000
+    /// Time constant while a microphone opens. It also lets a new talker take
+    /// over at once from one that is only held. `None`, as in every group
+    /// saved before there was one, opens at `response_us` and shares with
+    /// held microphones to the end of their hold. New groups get 5 ms.
+    @std.Json(omit_empty: true) pub attack_us: Option<u64> = Option.None
     /// A microphone keeps its level this long after it stops, so a pause
     /// between words neither opens the others nor ends a priority.
     pub hold_us: u64 = 300_000
@@ -100,6 +105,9 @@ priv fn check_mic_group(g: MicAutomixGroup) fails { ModelError } {
     for c in g.name.chars() { if c < 32 || c == 127 { fail ModelError.OutOfRange { field: "mic_automix.name" } } }
     if g.response_us < MIN_MIC_AUTOMIX_RESPONSE_US || g.response_us > MAX_MIC_AUTOMIX_RESPONSE_US {
         fail ModelError.OutOfRange { field: "mic_automix.response_us" }
+    }
+    if g.attack_us is .Some(us) && (us < MIN_MIC_AUTOMIX_RESPONSE_US || us > MAX_MIC_AUTOMIX_RESPONSE_US) {
+        fail ModelError.OutOfRange { field: "mic_automix.attack_us" }
     }
     if g.hold_us > MAX_MIC_AUTOMIX_HOLD_US { fail ModelError.OutOfRange { field: "mic_automix.hold_us" } }
     if g.threshold_millidb < -96_000 || g.threshold_millidb > 0 {

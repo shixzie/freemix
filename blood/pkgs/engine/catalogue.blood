@@ -29,7 +29,7 @@ pub struct ImportRefusal {
 }
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum CatalogueOperation { Create, Duplicate, Replace, Import, Remove, Categories }
+pub enum CatalogueOperation { Create, Duplicate, Replace, Import, Remove, Categories, Look }
 
 /// Only source configuration belongs in a replacement inverse. Fader moves,
 /// live switcher state and decoder cursors must never be rolled back with it.
@@ -53,6 +53,27 @@ pub struct InputCopy {
     pub triggers: Vec<freemix.model.InputTriggerRule> = []
 }
 
+/// What is `None` stays as it is; an inner `None` is a picture without it.
+@derive(Eq, Show)
+pub struct InputLook {
+    pub crop: Option<Option<freemix.model.CropRect>> = .None
+    pub place: Option<Option<freemix.model.PicturePlace>> = .None
+    pub mask: Option<Option<freemix.model.RectMask>> = .None
+    pub effects: Option<Vec<freemix.model.LayerEffect>> = .None
+    pub opacity: Option<u8> = .None
+    pub camera: Option<Option<freemix.model.CameraPlace>> = .None
+}
+
+/// What is `None` stays as it is.
+@derive(Copy, Eq, Show)
+pub struct SlidePace {
+    pub transition: Option<freemix.model.SlideTransitionStyle> = .None
+    pub transition_frames: Option<u32> = .None
+    pub slide_frames: Option<u32> = .None
+    /// The setting itself can be None.
+    pub thumbnails: Option<Option<bool>> = .None
+}
+
 @derive(Eq, Show)
 pub enum CatalogueEdit {
     Create { input: freemix.types.InputId, name: str, source: freemix.model.InputSourceSpec }
@@ -65,6 +86,10 @@ pub enum CatalogueEdit {
     /// All rows or none.
     Batch { items: Vec<BatchInput> }
     Remove { inputs: Vec<freemix.types.InputId> }
+    /// How a virtual input shows its source. May be done on air.
+    Look { input: freemix.types.InputId, look: InputLook }
+    /// How a slideshow goes from slide to slide. May be done on air.
+    Slides { input: freemix.types.InputId, pace: SlidePace }
     /// Internal history operations. These are deliberately absent on the wire.
     Restore { input: freemix.types.InputId, definition: SourceDefinition }
     RestoreCopy { source: freemix.types.InputId, copy: InputCopy }
@@ -73,7 +98,7 @@ pub enum CatalogueEdit {
 fn CatalogueEdit.edits_existing(edit: CatalogueEdit, id: freemix.types.InputId) -> bool {
     match edit {
         .Duplicate { source, .. } | .RestoreCopy { source, .. } => source == id,
-        .Replace { input, .. } | .Restore { input, .. } => input == id,
+        .Replace { input, .. } | .Restore { input, .. } | .Look { input, .. } | .Slides { input, .. } => input == id,
         .Remove { inputs } => inputs.contains(id),
         _ => false,
     }
@@ -120,6 +145,10 @@ priv fn checked_source(show: ShowState, spec: freemix.model.InputSourceSpec)
         .SystemAudio { config } => .SystemAudio { config: config.clone() },
         .Replay => .Replay,
         .MixFeed { feed } => .MixFeed(feed),
+        .Alias { target } => {
+            let _ = require_input_index(show, target)?
+            .Alias { target, crop: .None, effects: [], opacity: 255, mask: .None, place: .None, camera: .None }
+        },
         _ => return .Err(reject_unavailable("source", "runtime_unsupported", "this input type cannot be created live")),
     }
     let source = source_from_kind(kind)
@@ -167,6 +196,79 @@ priv fn replace_definition(mut show: ShowState, input: freemix.types.InputId, de
     if !edits_show { show.inputs[i].frozen = false }
     set_definition(mut show.inputs[i], definition)
     events.push(.CatalogueChanged { operation: .Replace, inputs: [input], refused: [] })
+    .Ok(())
+}
+
+priv fn look_refusal(field: str, message: str) -> freemix.command.Rejection { reject_invalid(field, "invalid_look", message) }
+
+/// The mask lies in the cropped picture.
+priv fn check_look_mask(canvas: freemix.types.VideoDimensions, crop: Option<freemix.model.CropRect>, mask: Option<freemix.model.RectMask>) -> Result<(), freemix.command.Rejection> {
+    let .Some(m) = mask else { return .Ok(()) }
+    let (width, height): (u64, u64) = match crop { .Some(c) => (c.width.to_u64(), c.height.to_u64()), .None => (canvas.width, canvas.height) }
+    if m.x.to_u64() + m.width.to_u64() > width || m.y.to_u64() + m.height.to_u64() > height {
+        return .Err(reject_conflict("mask", "mask_outside", "the mask would lie outside the picture that the crop leaves"))
+    }
+    .Ok(())
+}
+
+/// Nothing is opened or closed, so a virtual input may be on air.
+priv fn apply_look(mut show: ShowState, input: freemix.types.InputId, look: InputLook, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let i = require_input_index(show, input)?
+    let .Some(.Alias { target, crop, effects, opacity, mask, place, camera }) = show.inputs[i].saved_kind.clone() else {
+        return .Err(reject_invalid("input", "not_virtual", "only a virtual input has a look of its own; make one of this input first"))
+    }
+    let canvas = show.canvas
+    if look.crop is .Some(next) {
+        if next is .Some(c) && (c.width == 0 || c.height == 0 || c.x.to_u64() + c.width.to_u64() > canvas.width ||
+            c.y.to_u64() + c.height.to_u64() > canvas.height) { return .Err(look_refusal("crop", "the crop does not fit the picture")) }
+        crop = next
+    }
+    if look.place is .Some(next) {
+        if next is .Some(p) && !p.is_valid() { return .Err(look_refusal("place", "the place is out of range")) }
+        place = next
+    }
+    if look.effects is .Some(next) {
+        if next.len() > freemix.model.MAX_EFFECTS_PER_LAYER { return .Err(look_refusal("effects", "too many effects")) }
+        for effect in next { if (try effect.validate()).is_err() { return .Err(look_refusal("effects", "an effect has an unknown name or a value out of range")) } }
+        effects = next.clone()
+    }
+    if look.opacity is .Some(next) { opacity = next }
+    if look.camera is .Some(next) {
+        if next is .Some(p) && !p.is_valid() { return .Err(look_refusal("camera", "the camera place is out of range")) }
+        camera = next
+    }
+    if look.mask is .Some(next) { mask = next }
+    check_look_mask(canvas, crop, mask)?
+    let next: freemix.model.InputKind = .Alias { target, crop, effects, opacity, mask, place, camera }
+    if show.inputs[i].saved_kind == .Some(next.clone()) { return .Ok(()) }
+    show.inputs[i].saved_kind = .Some(move next)
+    events.push(.CatalogueChanged { operation: .Look, inputs: [input], refused: [] })
+    .Ok(())
+}
+
+priv fn look_of(row: ShowInput) -> Option<InputLook> {
+    let .Some(.Alias { crop, effects, opacity, place, mask, camera, .. }) = row.saved_kind else { return .None }
+    .Some(InputLook { crop: .Some(crop), place: .Some(place), mask: .Some(mask), effects: .Some(effects.clone()), opacity: .Some(opacity), camera: .Some(camera) })
+}
+
+/// The running show takes the new pace over as it takes over new pages.
+priv fn apply_pace(mut show: ShowState, input: freemix.types.InputId, pace: SlidePace, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let i = require_input_index(show, input)?
+    let definition = source_definition(show.inputs[i])
+    let .Some(.Slideshow { config }) = definition.kind else { return .Err(reject_invalid("input", "not_a_slideshow", "this input is no slideshow")) }
+    let next = config.clone()
+    if pace.transition is .Some(style) { next.transition = style }
+    if pace.transition_frames is .Some(frames) { next.transition_frames = frames }
+    if pace.slide_frames is .Some(frames) { next.slide_frames = frames }
+    if pace.thumbnails is .Some(shown) { next.thumbnails = shown }
+    if next == config { return .Ok(()) }
+    if (try freemix.model.InputSourceSpec.Slideshow { config: next.clone() }.validate()).is_err() {
+        return .Err(reject_invalid("slides", "out_of_range", "a slide or its transition is too long"))
+    }
+    definition.kind = .Some(.Slideshow { config: move next })
+    replace_definition(mut show, input, definition, mut events)?
     .Ok(())
 }
 
@@ -302,6 +404,8 @@ priv fn apply_catalogue(mut show: ShowState, edit: CatalogueEdit, mut events: Ve
             replace_definition(mut show, input, definition, mut events)?
         },
         .Restore { input, definition } => replace_definition(mut show, input, definition, mut events)?,
+        .Look { input, look } => apply_look(mut show, input, look, mut events)?,
+        .Slides { input, pace } => apply_pace(mut show, input, pace, mut events)?,
         .Batch { items } => add_input_batch(mut show, items, mut events)?,
         .Import { items } => {
             check_batch_size(items.len())?

@@ -1,0 +1,37 @@
+namespace freemix.session_io
+
+priv fn dr_knock(now_ms: u64) -> Result<u64, u16> needs { ControlDoor } {
+    let request = freemix.api.GatewayRequest { method: "GET", path: freemix.api.CONTROL_PATH, query: .None, headers: [
+        header("host", "example.test"), header("upgrade", "websocket"), header("connection", "Upgrade"),
+        header("sec-websocket-version", "13"), header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        header("sec-websocket-protocol", freemix.server.WEB_CONTROL_SUBPROTOCOL), header("authorization", "Bearer operator"),
+    ].to_vec() }
+    match (try ControlDoor.knock(request, WebOrigin { hosts: ["example.test"].to_vec(), tls: false }, now_ms)) {
+        .Ok(accept) => .Ok(accept.ticket),
+        .Err(no) => .Err(no.status),
+    }
+}
+
+test "control door: whoever is being seated still counts, so a knock from another thread meanwhile gets 503" {
+    let tokens = [freemix.api.TokenBinding { token: "operator",
+        caller: freemix.ingress.CallerContext { principal_id: 7, session_id: 7, role: .Operator } }].to_vec()
+    provide { freemix.api.TokenAuthenticator.Memory(tokens) } { provide { ControlDoor.Live } {
+        ControlDoor.set_room(1)
+        let .Ok(ticket) = dr_knock(1) else { assert false; return }
+        assert dr_knock(1) == .Err(503)
+        assert ControlDoor.hand(ticket, 40, [], 1)
+        assert dr_knock(1) == .Err(503)
+        // The show has taken the caller and has not said yet how much room is left.
+        let .Some(caller) = ControlDoor.take() else { assert false; return }
+        assert ControlDoor.take().is_none()
+        assert dr_knock(1) == .Err(503)
+        ControlDoor.keep(move caller)
+        assert dr_knock(1) == .Err(503)
+        assert ControlDoor.take().is_some()
+        ControlDoor.set_room(0)
+        assert dr_knock(1) == .Err(503)
+        // The session has ended.
+        ControlDoor.set_room(1)
+        assert dr_knock(1).is_ok()
+    } }
+}

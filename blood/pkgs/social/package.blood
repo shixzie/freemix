@@ -1,6 +1,7 @@
 Package {
     name: "freemix.social"
     deps: [
+        Dep { name: "freemix.types" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [

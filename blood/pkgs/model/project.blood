@@ -278,7 +278,7 @@ pub fn Project.add_starter_outputs(mut p: Project) {
         })
     }
     p.logical_outputs.push(LogicalOutputConfig { slot: 1 })
-    p.output_ceilings = [OutputCeiling { kind: .Stream }, OutputCeiling { kind: .Recording }].to_vec()
+    p.output_ceilings = [OutputCeiling { kind: .Stream }, OutputCeiling { kind: .Recording }, OutputCeiling { kind: .Replay }].to_vec()
 }
 
 pub fn validate_project_name(name: str) -> () fails { ModelError } {

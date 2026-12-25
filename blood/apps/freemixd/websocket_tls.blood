@@ -38,9 +38,10 @@ priv shareable service SecureSockets {
     fn holds(raw: i32) -> bool
     fn admit(raw: i32) -> bool
     fn read(raw: i32, max: u64) -> SecureIo
-    /// Where the connection that was read last comes from. The HTTP reactor
-    /// answers a request straight after reading its end, on the same thread,
-    /// so inside a handler this is the client.
+    /// Where the connection that the HTTP server read last comes from. The
+    /// server reads nothing else until that request is answered, also when the
+    /// answer comes from another thread, so inside a handler this is the client.
+    /// What a session reads meanwhile does not count.
     fn reader() -> PeerAddress
     fn write(raw: i32, tx: std.bytes.Bytes, from: u64) -> SecureIo
     /// Both answer false for a descriptor that is not one of ours.
@@ -97,7 +98,7 @@ priv struct SecureState {
     limits: SecureLimits = SecureLimits {}
     budgets: Vec<AddressBudget> = []
     until_ms: Option<u64> = .None
-    /// Whose bytes were read last.
+    /// Whose bytes the HTTP server read last.
     reader: PeerAddress = .Unknown
 }
 
@@ -599,7 +600,8 @@ priv layer TlsSockets(table: std.sync.Shared<std.sync.Mutex<SecureState>>): Secu
             match st.by_fd.get_cloned(raw) {
                 .Some(i) => {
                     let limits = st.limits
-                    st.reader = st.slots[i].peer_address
+                    // Sessions read on another thread, and never have a token.
+                    if st.slots[i].token.is_some() { st.reader = st.slots[i].peer_address }
                     secure_read_or_retire(mut st.slots[i], max, limits, now)
                 }
                 .None => SecureIo.Pass,

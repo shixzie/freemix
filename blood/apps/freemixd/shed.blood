@@ -1,0 +1,216 @@
+namespace freemixd_main
+
+// What gives way when a machine cannot draw a whole show in time: first the
+// rate of every MultiView, then that of the Preview pictures. Program, the
+// other buses and whatever is recorded or sent from them are drawn on every
+// tick, always. A picture that is not drawn repeats the last one, so a
+// recording of a MultiView still has every tick.
+//
+// Decided once in a block of ticks from the time they took, or at once when the
+// show falls behind its clock. A rate goes up again only when the block that
+// was measured, with the added drawing, would leave time over.
+
+/// How often each kind is drawn, one tick in so many, from the whole show down.
+priv const SHED_STEPS: [(u64, u64); 6] = [(1, 1), (2, 1), (4, 1), (8, 1), (8, 2), (8, 4)]
+priv const SHED_BLOCK: u64 = 32
+/// Ticks between two steps while the show falls behind. The clock forgives `MAX_CATCH_UP_FRAMES`.
+priv const SHED_HURRY: u64 = 4
+priv const SHED_MOST_CALM: u64 = 64
+
+@derive(Copy, Eq)
+priv enum ShedKind { Always, Wall, Preview }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ShedReport {
+    /// 0 draws everything on every tick.
+    pub step: u64
+    /// One tick in so many draws a MultiView, and a Preview picture.
+    pub multiview_every: u64
+    pub preview_every: u64
+    /// Times that a step was taken since the start, to notice one that comes and goes.
+    pub taken: u64
+}
+
+/// One kind of picture that may give way, as it was last drawn.
+priv struct ShedKept {
+    route: PictureRoute
+    deep: Option<freemix.live_sink.SinkDeep>
+    picture: freemix.types.RawVideo
+}
+
+priv struct Shed {
+    step: u64 = 0
+    taken: u64 = 0
+    /// Of this block: its ticks, their time, and that of the ticks which drew something that may give way.
+    ticks: u64 = 0
+    work_ns: u64 = 0
+    full: u64 = 0
+    full_ns: u64 = 0
+    drew: bool = false
+    walls: bool = false
+    previews: bool = false
+    walls_shown: bool = false
+    since: u64 = 0
+    /// How far behind the show was at the last step. Only more than that asks for another at once.
+    behind_ns: u64 = 0
+    /// Blocks in a row with time over, and how many of them it takes.
+    calm: u64 = 0
+    patience: u64 = 3
+    /// Blocks since a rate last went up.
+    raised: u64 = 1000
+    kept: Vec<ShedKept> = []
+}
+
+priv fn shed_report(shed: Shed) -> Option<ShedReport> {
+    if shed.taken == 0 { return .None }
+    let (walls, previews) = SHED_STEPS[shed.step]
+    .Some(ShedReport { step: shed.step, multiview_every: walls, preview_every: previews, taken: shed.taken })
+}
+
+priv fn shed_kind(route: PictureRoute, p: freemix.model.Project) -> ShedKind {
+    match route {
+        .Wall(_) => .Wall
+        .Bus(.Preview) => .Preview
+        .Bus(_) => .Always
+        .Output(id) => {
+            for row in p.logical_outputs {
+                if row.output != id { continue }
+                return match row.source { .MultiView { .. } => .Wall, .Preview => .Preview, _ => .Always }
+            }
+            .Always
+        }
+    }
+}
+
+/// Whether this kind is drawn on this tick. Several of a kind take turns.
+priv fn shed_due(mut shed: Shed, kind: ShedKind, frame: u64, place: u64) -> bool {
+    let (walls, previews) = SHED_STEPS[shed.step]
+    let every = match kind {
+        .Always => return true
+        .Wall => { shed.walls = true; walls }
+        .Preview => { shed.previews = true; previews }
+    }
+    (frame + place) % every == 0
+}
+
+/// The last picture of a route that is not due. None: draw it, and hand it to `shed_keep`.
+priv fn shed_repeat(mut shed: Shed, kind: ShedKind, route: PictureRoute, deep: Option<freemix.live_sink.SinkDeep>, frame: u64, place: u64,
+    dims: freemix.types.VideoDimensions) -> Option<freemix.types.RawVideo> {
+    if kind == .Always { return .None }
+    if !shed_due(mut shed, kind, frame, place) {
+        for row in shed.kept {
+            if row.route == route && row.deep == deep && row.picture.format.dims == dims { return .Some(row.picture.clone()) }
+        }
+    }
+    shed.drew = true
+    .None
+}
+
+/// Keeps a picture that a later tick may repeat. Nothing is kept while nothing gives way.
+priv fn shed_keep(mut shed: Shed, kind: ShedKind, route: PictureRoute, deep: Option<freemix.live_sink.SinkDeep>, picture: freemix.types.RawVideo) {
+    if shed.step == 0 || kind == .Always { return }
+    for i in 0..shed.kept.len() {
+        if shed.kept[i].route == route && shed.kept[i].deep == deep {
+            shed.kept[i].picture = picture.clone()
+            return
+        }
+    }
+    // Four walls and a few outputs of Preview; more than that are drawn.
+    if shed.kept.len() < 8 { shed.kept.push(ShedKept { route, deep, picture: picture.clone() }) }
+}
+
+/// The share of ticks that draw what may give way.
+priv fn shed_share(step: u64) -> f64 {
+    let (walls, previews) = SHED_STEPS[step]
+    if step > 3 { 1.0 / previews.to_f64() } else { 1.0 / walls.to_f64() }
+}
+
+/// The step after this one that would save something, or None.
+priv fn shed_next(shed: Shed) -> Option<u64> {
+    let next = if shed.walls { shed.step + 1 } else { std.num.max<u64>(shed.step + 1, 4) }
+    if next >= SHED_STEPS.len() || (next > 3 && !shed.previews) { return .None }
+    .Some(next)
+}
+
+priv fn shed_down(mut shed: Shed) {
+    let .Some(next) = shed_next(shed) else { return }
+    // A rate that went up too early waits twice as long the next time.
+    if shed.raised < 8 { shed.patience = std.num.min<u64>(shed.patience * 2, SHED_MOST_CALM) }
+    shed.step = next
+    shed.taken = shed.taken.saturating_add(1)
+    shed_restart(mut shed)
+    shed.calm = 0
+}
+
+priv fn shed_restart(mut shed: Shed) {
+    shed.walls_shown = shed.walls
+    shed.ticks = 0
+    shed.work_ns = 0
+    shed.full = 0
+    shed.full_ns = 0
+    shed.since = 0
+    shed.walls = false
+    shed.previews = false
+}
+
+/// After every tick: what it took, and how far the show was behind its clock when it ended.
+priv fn shed_tick(mut shed: Shed, work_ns: u64, behind_ns: u64, budget_ns: u64) {
+    if budget_ns == 0 { return }
+    shed.ticks += 1
+    shed.since += 1
+    shed.work_ns = shed.work_ns.saturating_add(work_ns)
+    if shed.drew {
+        shed.full += 1
+        shed.full_ns = shed.full_ns.saturating_add(work_ns)
+    }
+    shed.drew = false
+    // A clock that is seconds away is not this show's.
+    if behind_ns > budget_ns * 3 && behind_ns < budget_ns * 256 && behind_ns > shed.behind_ns && shed.since >= SHED_HURRY && shed.work_ns / shed.ticks > budget_ns / 4 * 3 {
+        shed_down(mut shed)
+        shed.behind_ns = behind_ns
+        return
+    }
+    if shed.ticks < SHED_BLOCK { return }
+    shed.behind_ns = std.num.min(shed.behind_ns, behind_ns)
+    let mean = shed.work_ns.to_f64() / shed.ticks.to_f64()
+    let budget = budget_ns.to_f64()
+    shed.raised = shed.raised.saturating_add(1)
+    if mean > budget * 0.97 {
+        shed_down(mut shed)
+        shed_restart(mut shed)
+        return
+    }
+    if shed.step > 0 {
+        // What one drawing costs: ticks with one against ticks without.
+        let lean = shed.ticks - shed.full
+        let extra = if shed.full == 0 || lean == 0 { 0.0 } else {
+            shed.full_ns.to_f64() / shed.full.to_f64() - (shed.work_ns - shed.full_ns).to_f64() / lean.to_f64()
+        }
+        let before = shed_up(shed)
+        let then = mean + std.num.max(extra, 0.0) * (if before == 0 { 1.0 } else { shed_share(before) } - shed_share(shed.step))
+        if then < budget * 0.85 { shed.calm += 1 } else { shed.calm = 0 }
+        if shed.calm >= shed.patience {
+            shed.step = before
+            shed.calm = 0
+            shed.raised = 0
+            if shed.step == 0 { shed.kept.clear() }
+        }
+        if shed.raised > 300 { shed.patience = 3 }
+    }
+    shed_restart(mut shed)
+}
+
+/// The step before this one that draws more of what this show has.
+priv fn shed_up(shed: Shed) -> u64 {
+    if shed.step == 4 && !shed.walls { return 0 }
+    shed.step - 1
+}
+
+/// For the operator, when the step changes.
+priv fn shed_line(shed: Shed) -> str {
+    let (walls, previews) = SHED_STEPS[shed.step]
+    if shed.step == 0 { return "freemixd: the show has time again; every picture is drawn on every frame" }
+    let words = if shed.walls_shown && walls > 1 { "MultiView is drawn on 1 frame in ${walls}" } else { "" }
+    if previews > 1 { words = if words == "" { "Preview is drawn on 1 frame in ${previews}" } else { "${words} and Preview on 1 in ${previews}" } }
+    "freemixd: the show is short of time; ${words}; Program and recordings keep every frame"
+}

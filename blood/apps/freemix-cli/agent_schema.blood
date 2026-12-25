@@ -63,7 +63,9 @@ priv fn agent_validate_names(params: Vec<AgentParam>, names: Vec<str>) fails { A
     for i in 0..names.len() {
         let found = false
         for p in params { if p.name == names[i] { found = true; break } }
-        if !found { fail agent_error("unknown_field", if params.is_empty() { "This takes no arguments." } else { "Use only ${std.text.join(params.map { p => p.name.clone() }, ", ")}." }) }
+        // The name is the agent's own, but it can be anything.
+        let wrong = if names[i].len() <= 64 && agent_identifier(names[i]) { "no field ${names[i]}" } else { "no such field" }
+        if !found { fail agent_error("unknown_field", if params.is_empty() { "There is ${wrong}: this takes no arguments." } else { "There is ${wrong}. Use only ${std.text.join(params.map { p => p.name.clone() }, ", ")}." }) }
         for k in 0..i {
             if names[k] == names[i] { fail agent_error("duplicate_field", "Each field may appear only once.") }
         }
@@ -191,79 +193,95 @@ priv fn agent_method_schema(spec: AgentSpec) -> std.json.Value {
 
 priv fn agent_search_params() -> Vec<AgentParam> {
     [
-        agent_param("query", .Text { bytes: 128 }, "What you want to do, in an operator's words, or words of a method path, description, grant or parameter. Best matches first. An exact path returns only that method.", true),
-        agent_param("offset", .Int { low: 0, high: 65_535 }, "Pass next to continue a page.", true),
-        agent_param("limit", .Int { low: 1, high: 20 }, "Maximum methods on a page, default 8.", true),
-        agent_param("all", .Flag, "Include methods disabled at launch. This does not enable them.", true),
-    ]
-}
-
-priv fn agent_call_params() -> Vec<AgentParam> {
-    [
-        agent_param("method", .Text { bytes: 96 }, "Exact path, e.g. inputs.list, without the fm. prefix."),
-        agent_param("args", .Object, "Arguments from that method's schema. Defaults to {}.", true),
+        agent_param("query", .Text { bytes: 128 }, "What you want to do, in an operator's words, or an exact path such as mixer.mute. Best matches first.", true),
+        agent_param("namespace", .Text { bytes: 32 }, "Only methods of this namespace, such as titles.", true),
+        agent_param("limit", .Int { low: 1, high: 20 }, "Most methods to answer, default 8.", true),
+        agent_param("offset", .Int { low: 0, high: 65_535 }, "Where to go on: offset of next.", true),
+        agent_param("all", .Flag, "Also what this launch may not call; disabled then says why.", true),
+        agent_param("schema", .Flag, "Also the JSON Schemas, with an example of each.", true),
     ]
 }
 
 priv fn agent_program_params() -> Vec<AgentParam> {
-    [agent_param("code", .Text { bytes: 16_384 }, "A finite FreeMix Code Mode program. End with return.")]
+    [agent_param("code", .Text { bytes: CODE_MAX_BYTES }, "The program: statements, not a function.")]
 }
 
+/// One method with its JSON Schema, for the resources.
 @derive(std.Json)
 priv struct AgentListing {
     method: str
     description: str
+    signature: str
     grant: str
     role: str
     enabled: bool
     write: bool
     annotations: std.json.Value
     inputSchema: std.json.Value
-    /// The answer's own fields; `agent_returns.blood` has the notation.
-    returns: str
-    /// Only when the query was the exact path.
-    @std.Json(omit_empty: true) outputSchema: Option<std.json.Value> = .None
-    @std.Json(omit_empty: true) answerExample: Option<std.json.Value> = .None
+}
+
+priv fn agent_listing(access: AgentAccess, spec: AgentSpec) -> AgentListing {
+    AgentListing {
+        method: spec.path.clone(), description: spec.about.clone(), signature: agent_signature(spec), grant: spec.grant.clone(), role: spec.role.token(),
+        enabled: agent_enabled(access, spec), write: spec.write, annotations: agent_annotations(spec), inputSchema: agent_method_schema(spec),
+    }
 }
 
 @derive(std.Json)
-priv struct AgentResults {
-    items: Vec<AgentListing>
-    total: u64
-    next: Option<u64>
-    readOnly: bool
+priv struct AgentFoundSchema { grant: str, role: str, write: bool, annotations: std.json.Value, input: std.json.Value, output: std.json.Value, answerExample: std.json.Value }
+
+@derive(std.Json)
+priv struct AgentFound {
+    path: str
+    description: str
+    signature: str
+    /// Why this launch may not call it.
+    @std.Json(omit_empty: true) disabled: Option<str> = .None
+    @std.Json(omit_empty: true) schema: Option<AgentFoundSchema> = .None
 }
 
+@derive(std.Json)
+priv struct AgentNext { offset: u64 }
+
+@derive(std.Json)
+priv struct AgentResults { items: Vec<AgentFound>, remaining: u64, next: Option<AgentNext> }
+
+/// The path without the root that a program writes before it.
+priv fn agent_bare(text: str) -> str {
+    for root in ["tools.", "fm."] { if text.starts_with(root) { return text[root.len()..].clone() } }
+    text.clone()
+}
+
+/// The same for the tool, for `search()` in a program and on the command line.
 priv fn agent_search(catalogue: Vec<AgentSpec>, access: AgentAccess, args: std.json.Value) -> std.json.Value fails { AgentError } {
     agent_validate(agent_search_params(), args)?
-    let query = if agent_has(args, "query") { freemix.model.ascii_lowercase(agent_text(args, "query")?.trim()) } else { "" }
+    let query = if agent_has(args, "query") { agent_bare(freemix.model.ascii_lowercase(agent_text(args, "query")?.trim())) } else { "" }
+    let space = if agent_has(args, "namespace") { agent_bare(freemix.model.ascii_lowercase(agent_text(args, "namespace")?.trim())) } else { "" }
     let all = agent_has(args, "all") && agent_bool(args, "all")?
+    let full = agent_has(args, "schema") && agent_bool(args, "schema")?
     let offset = if agent_has(args, "offset") { agent_int(args, "offset")?.to_u64() } else { 0u64 }
     let limit = if agent_has(args, "limit") { agent_int(args, "limit")?.to_u64() } else { 8u64 }
+    let known = catalogue.any { s => freemix.model.ascii_lowercase(s.path) == query }
     let listed: Vec<AgentSpec> = []
-    for spec in catalogue { if all || agent_enabled(access, spec) { listed.push(spec.clone()) } }
-    let at: Vec<u64> = []
-    let exact = false
-    for i in 0..listed.len() { if freemix.model.ascii_lowercase(listed[i].path) == query { at.push(i) } }
-    exact = !at.is_empty()
-    // An exact path that is off at launch finds nothing rather than its neighbors.
-    if at.is_empty() && !(catalogue.any { s => freemix.model.ascii_lowercase(s.path) == query }) { at = agent_find(listed, query) }
-    let total = at.len()
-    let items: Vec<AgentListing> = []
-    for k in offset..std.num.min<u64>(total, offset + limit) {
+    for spec in catalogue {
+        if !all && !agent_enabled(access, spec) || !space.is_empty() && freemix.model.ascii_lowercase(mcp_domain(spec)) != space { continue }
+        // An exact path that is off at launch finds nothing rather than its neighbors.
+        if !known || freemix.model.ascii_lowercase(spec.path) == query { listed.push(spec.clone()) }
+    }
+    let at = agent_find(listed, query)
+    let items: Vec<AgentFound> = []
+    for k in offset..std.num.min<u64>(at.len(), offset + limit) {
         let spec = listed[at[k]]
-        let row = AgentListing {
-            method: spec.path.clone(), description: spec.about.clone(), grant: spec.grant.clone(), role: spec.role.token(),
-            enabled: agent_enabled(access, spec), write: spec.write, annotations: agent_annotations(spec), inputSchema: agent_method_schema(spec), returns: agent_returns(spec),
-        }
-        if exact {
-            let (schema, example) = agent_answer_schema(spec)
-            row.outputSchema = .Some(schema)
-            row.answerExample = .Some(example)
+        let row = AgentFound { path: spec.path.clone(), description: spec.about.clone(), signature: agent_signature(spec) }
+        if !agent_enabled(access, spec) { row.disabled = .Some("Needs the ${spec.grant} grant, which only the operator can give at launch.") }
+        if full {
+            let (output, answerExample) = agent_answer_schema(spec)
+            row.schema = .Some(AgentFoundSchema { grant: spec.grant.clone(), role: spec.role.token(), write: spec.write, annotations: agent_annotations(spec),
+                input: agent_method_schema(spec), output, answerExample })
         }
         items.push(row)
     }
     let end = offset + items.len()
-    let next: Option<u64> = if end < total { .Some(end) } else { .None }
-    agent_value(AgentResults { items, total, next, readOnly: !agent_writable(access) })?
+    let remaining = at.len().saturating_sub(end)
+    agent_value(AgentResults { items, remaining, next: if remaining > 0 && !at.is_empty() { .Some(AgentNext { offset: end }) } else { .None } })?
 }

@@ -3,7 +3,7 @@ namespace freemixd_main
 /// Only this foreground layer can turn a file grant into an ordinary
 /// catalogue command. The wrapped authority has no host path operation.
 priv layer ImportDesk(files: Vec<ImportFile>): freemix.server.ImportHost, freemix.ingress.Authority
-    needs { DaemonMaintenance, freemix.ingress.Authority, ImportQueue, LutQueue, Admissions, std.sys.Fs } {
+    needs { DaemonMaintenance, ImportQueue, LutQueue, Admissions, std.sys.Fs } {
     fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
         -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
         if cmd.payload is .Inputs { operation } && operation.requests_import() {
@@ -13,7 +13,7 @@ priv layer ImportDesk(files: Vec<ImportFile>): freemix.server.ImportHost, freemi
         if ImportQueue.conflicts(caller, cmd) {
             return import_busy(cmd.id)
         }
-        freemix.ingress.Authority.submit(caller, cmd)?
+        DaemonMaintenance.show_submit(caller, cmd)?
     }
     fn begin_import(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,
         now_ms: u64) -> Option<freemix.protocol.CommandResult> {
@@ -40,14 +40,14 @@ priv layer ImportDesk(files: Vec<ImportFile>): freemix.server.ImportHost, freemi
     }
     fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest)
         -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
-        freemix.ingress.Authority.handshake(caller, req)?
+        DaemonMaintenance.show_handshake(caller, req)?
     }
     fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
-        freemix.ingress.Authority.snapshot()?
+        DaemonMaintenance.show_snapshot()?
     }
     fn events_page(after_revision: u64, max_batches: u64)
         -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
-        freemix.ingress.Authority.events_page(after_revision, max_batches)?
+        DaemonMaintenance.show_events(after_revision, max_batches)?
     }
 }
 
@@ -85,7 +85,7 @@ priv fn copy_refusal(id: str, revision: u64, failure: freemix.persistence.Import
 /// The foreground is the only producer of commands. It keeps the originating
 /// session pinned through this check and submit. `wait` is for tests only.
 priv fn finish_files(active: bool, now: u64, wait: bool) -> Option<freemix.protocol.CommandResult>
-    needs { DaemonMaintenance, freemix.ingress.Authority, ImportQueue, std.sys.Fs } {
+    needs { DaemonMaintenance, ImportQueue, std.sys.Fs } {
     let .Some(owner) = ImportQueue.owner() else { return .None }
     let revision = DaemonMaintenance.revision()
     let expired = owner.deadline is .Some(limit) && now > limit

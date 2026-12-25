@@ -65,10 +65,7 @@ priv fn capture_bus(
             let base = switched(mut cache, c, show, project, sources, main, 0)?
             keyed(mut cache, c, show, project, sources, main, .None, move base, 0)?
         }
-        .Preview => {
-            let .Some(source) = main.preview else { fail VideoError.MissingBus }
-            bus_source(mut cache, c, show, project, sources, source, 0)?
-        }
+        .Preview => preview_picture(mut cache, c, show, project, sources, main)?
     }
     stamp(c, mut out)
     move out
@@ -87,7 +84,7 @@ priv fn bus_tally(c: Canvas, show: freemix.engine.ShowState, feed: freemix.model
     let .Some(main) = show.switcher.mix(1) else { return move out }
     match feed {
         .Program => mark_program(show, main, mut out)
-        .Preview => { if main.preview is .Some(source) { mark_feed(source, mut out) } }
+        .Preview => mark_preview(show, main, mut out)
     }
     mark_scenes(c, show, mut out)
     move out

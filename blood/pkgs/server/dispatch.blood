@@ -137,8 +137,8 @@ pub fn dispatch_managed_line(
     session_id: u64,
     line: str,
     now_ms: u64,
-) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, MultiviewHost, ReplayHost, ImportHost,
-    freemix.ingress.Editors, IsoHost, TitlePreviewHost, GradePreviewHost, ProductionHost, PtzHost, PhoneHost } {
+) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, ShowHost, ImportHost,
+    freemix.ingress.Editors, TitlePreviewHost, ProductionHost, PhoneHost } {
     let index = match find_session_index(core, session_id) {
         .Some(value) => value,
         .None => {
@@ -366,15 +366,7 @@ pub fn dispatch_managed_line(
             refuse_unsupported(mut core, index, session_id, Option.None, now_ms)
         }
         .PagedPageRequest(request) => dispatch_paged_page(mut core, index, session_id, request, now_ms),
-        .SlideshowSlidesRequest(request) => {
-            refuse_unsupported(
-                mut core,
-                index,
-                session_id,
-                Option.Some(request.request_id.clone()),
-                now_ms,
-            )
-        }
+        .SlideshowSlidesRequest(request) => dispatch_slides_page(mut core, index, session_id, request, now_ms),
         .ReplayStatusRequest(request) => {
             let page: Option<ReplayAsk> = if request.page is .Some(p) { .Some(.Events(p.clone())) } else { .None }
             dispatch_replay_status(mut core, index, session_id, request.request_id, false, now_ms, page)

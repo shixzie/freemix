@@ -33,12 +33,23 @@ test "replay bins: filters, builds and music are read from words" {
 test "replay bins: messages without the new fields keep their bytes, and new changes cross the wire whole" {
     let e = ReplayEventStatus { id: 1, name: "Goal", in_frame: 1, out_frame: 2, angles: [WireInputId { value: 1 }], complete: true }
     let text = std.json.encode<ReplayEventStatus>(e)
-    for word in ["tags", "rating", "colour", "keeper", "bins", "loose", "main_angle"] { assert !text.contains(word) }
+    for word in ["tags", "rating", "colour", "keeper", "bins", "loose", "main_angle", "more_angles", "angle_texts"] { assert !text.contains(word) }
     let m = std.json.encode<ReelMusic>(ReelMusic { path: "/music/a.wav", level_percent: 50, duck_percent: 50 })
     for word in ["id", "in_ms", "out_ms", "fade", "repeat"] { assert !m.contains(word) }
     let ops: Vec<CommandPayload> = [
         .Replay { operation: .Library { change: .Tag { events: [1], add: ["goal"], remove: [] } } }
         .Replay { operation: .Library { change: .Place { bin: 1, from: .Some(2), events: [1], reels: [3] } } }
+        .Replay { operation: .Library { change: .Angles { event: 1, angles: [WireInputId { value: 2 }, WireInputId { value: 1 }] } } }
+        .Replay { operation: .Library { change: .AngleText { event: 1, angle: WireInputId { value: 2 }, text: "Wide" } } }
+        .Replay { operation: .Library { change: .Copy { event: 1, range: .None } } }
+        .Replay { operation: .Library { change: .Retime { event: 1, range: ReplayFrames { in_frame: 1, out_frame: 2 } } } }
+        .Inputs { operation: .Look { input: WireInputId { value: 5 }, look: WireInputLook { opacity: .Some(9), place: .Some(WirePicturePlace { x: -5, y: 0, width: 8, height: 9 }),
+            effects: .Some([WireLayerEffect { name: "blur", parameters: [4] }]) } } }
+        .Inputs { operation: .Delay { input: WireInputId { value: 5 }, frames: 3 } }
+        .Inputs { operation: .Slides { input: WireInputId { value: 5 }, pace: WireSlidePace { slide_frames: .Some(9) } } }
+        .Mixer { operation: .Strip { input: WireInputId { value: 5 }, change: .InputGain { left_millidb: -1, right_millidb: 24_000 } } }
+        .Mixer { operation: .Strip { input: WireInputId { value: 5 }, change: .MasterLevel { level_millidb: -96_000 } } }
+        .Title { operation: .Animate { input: WireInputId { value: 5 }, out: true } }
         .Reel { operation: .Build { build: ReelBuild { reel: 1, name: "x", filter: ReplayEventFilter { tags: ["goal"], keeper: .Some(true) } } } }
         .Reel { operation: .Music { edit: ReelMusicEdit { reel: 1, fingerprint: 7, music: .None } } }
     ]

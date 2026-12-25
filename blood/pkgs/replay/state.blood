@@ -160,8 +160,7 @@ pub fn ReplayState.source_prune_cutoff(state: ReplayState, requested_ns: i64) ->
     }
 }
 
-priv fn write_document(path: str, state: ReplayState, library: Option<LibraryMark>)
-    needs { std.sys.Fs } fails { std.sys.IoError, ReplayError } {
+priv fn document_text(state: ReplayState, library: Option<LibraryMark>) -> str fails { ReplayError } {
     let document = ReplayDocument {
         version: if library is .Some(_) { REPLAY_DOCUMENT_VERSION } else { 1 },
         catalog: CatalogDocument.from_catalog(state.catalog),
@@ -183,7 +182,7 @@ priv fn write_document(path: str, state: ReplayState, library: Option<LibraryMar
     if text.len() > MAX_REPLAY_DOCUMENT_BYTES {
         fail ReplayError.DocumentTooLarge { bytes: text.len(), maximum: MAX_REPLAY_DOCUMENT_BYTES }
     }
-    std.sys.Fs.write_durable(path, std.bytes.of_str(text), std.os.SyncMode.Stable)?
+    text
 }
 
 /// Validates the state, then durably replaces `path` with one document that has all of it. The previous
@@ -193,29 +192,25 @@ pub fn save_replay_state(
     state: ReplayState,
 ) -> () needs { std.sys.Fs } fails { std.sys.IoError, ReplayError, ReelError, RecordExportError, BindingError } {
     ReplayState.validate(state)?
-    write_document(path, state, .None)?
+    std.sys.Fs.write_durable(path, std.bytes.of_str(document_text(state, .None)?), std.os.SyncMode.Stable)?
 }
 
-/// Durably replaces `path` with everything but the library, whose lines have to be on the disk already.
-/// Protection by events is left out: `ReplayState.recover` makes it from the events themselves.
-pub fn save_replay_document(
-    path: str,
-    state: ReplayState,
-    library: LibraryMark,
-) -> () needs { std.sys.Fs } fails { std.sys.IoError, ReplayError, ReelError, RecordExportError, BindingError } {
+/// The document with everything but the library, whose lines have to be on the disk before it. Protection by events
+/// is left out: `ReplayState.recover` makes it from the events themselves.
+pub fn replay_document_text(state: ReplayState, library: LibraryMark) -> str
+    fails { ReplayError, ReelError, RecordExportError, BindingError } {
     check_document(state)?
     let catalog = state.catalog.clone()
-    for i in 0..catalog.segments.len() {
-        let kept: Vec<ProtectionRef> = []
-        for p in catalog.segments[i].protections { if !(p is .Event(_)) { kept.push(p) } }
-        catalog.segments[i].protections = kept
+    for segment in mut catalog.segments {
+        let kept = segment.protections.clone().filter { p => !(p is .Event(_)) }
+        segment.protections = move kept
     }
     let rest = ReplayState {
         exports: state.exports.clone(), controllers: state.controllers.clone(), recordings: state.recordings.clone()
         last_event: state.last_event, last_clip: state.last_clip, last_bin: state.last_bin, last_cue: state.last_cue
         playlist: state.playlist.clone(), ..ReplayState.new(catalog)
     }
-    write_document(path, rest, .Some(library))?
+    document_text(rest, .Some(library))?
 }
 
 /// The checks of `validate` that do not go through the library, which was checked change by change.

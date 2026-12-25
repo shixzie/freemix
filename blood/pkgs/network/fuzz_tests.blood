@@ -38,10 +38,6 @@ priv fn fuzz_sdp_parse(text: str) -> bool {
     }
 }
 
-priv fn fuzz_srt_parse(text: str) -> bool {
-    try { let _ = SrtUrlOptions.parse(text)?; true } catch { _ => false }
-}
-
 test "omt frame decode fuzz never traps" (seed: u64, mut t: std.Tape) {
     for _ in 0..24 {
         let bytes = t.bytes(96)

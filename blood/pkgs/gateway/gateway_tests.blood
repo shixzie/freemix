@@ -173,3 +173,9 @@ test "gateway: editor, overlay, outputs and fade through control policy" {
         }
     }
 }
+
+test "the pages name the protocol that the daemon speaks" {
+    // `freemix.webui` is built for the browser without `freemix.protocol`, so its number is a copy.
+    assert freemix.webui.PROTOCOL_MAJOR == freemix.protocol.PROTOCOL_MAJOR.to_u32()
+    assert freemix.webui.PROTOCOL_MINOR == freemix.protocol.PROTOCOL_MINOR.to_u32()
+}

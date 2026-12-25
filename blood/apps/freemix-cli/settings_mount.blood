@@ -108,7 +108,7 @@ priv fn settings_plan(session: CliSession, source: freemix.studio.SettingsSource
     (plan, steps)
 }
 
-priv fn settings_load_session(path: str, heal: bool) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
+priv fn settings_load_session(path: str, heal: bool) -> CliSession needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     load_session(path, heal) catch { e => fail settings_failure(e.message, path) }
 }
 
@@ -137,7 +137,7 @@ priv fn settings_import_on(session: CliSession, call: SettingsCli, read: Option<
     CliOutcome.success(report)
 }
 
-pub fn run_settings(call: SettingsCli) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+pub fn run_settings(call: SettingsCli) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     if (try freemix.persistence.require_bundle_root(call.path)).is_err() { fail CliFailure.domain("the project must be a .freemix folder") }
     match call.action {
         .Export { file, name, replace } => {
@@ -159,10 +159,13 @@ pub fn run_settings(call: SettingsCli) -> CliOutcome needs { std.sys.Fs } fails 
             let read: Option<freemix.studio.SettingsSource> = .None
             let starter = ""
             match source {
-                .File(file) => match freemix.studio.settings_open(file) {
-                    .Ok(found) => read = .Some(found),
-                    .Err(why) => fail settings_failure(why, file),
-                },
+                .File(file) => {
+                    if freemix.vetting.refuse_file("settings", file, freemix.preset.MAX_SETTINGS_FILE_BYTES) is .Some(fault) { fail settings_failure(fault.message(), file) }
+                    match freemix.studio.settings_open(file) {
+                        .Ok(found) => read = .Some(found),
+                        .Err(why) => fail settings_failure(why, file),
+                    }
+                }
                 .Starter(word) => starter = word.clone(),
             }
             if !apply { return settings_import_on(settings_load_session(call.path, false)?, call, read, starter, merge, false)? }

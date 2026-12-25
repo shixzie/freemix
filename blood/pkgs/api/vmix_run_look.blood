@@ -1,0 +1,248 @@
+namespace freemix.api
+
+// Functions about the picture of an input itself. Only a virtual input has a
+// picture of its own; any other shows its source as it is, wherever it is used.
+
+priv fn vmix_may_edit(job: VmixJob) fails { ApiError } {
+    if job.caller.web || !job.caller.role.allows_edit() { fail vmix_denied("not authorized to change how an input is shown") }
+}
+
+/// The look as it is, whole, and the size of the show's picture.
+priv fn vmix_look(job: VmixJob, input: freemix.protocol.WireInputId) -> (freemix.protocol.WireInputLook, u32, u32)
+    needs { freemix.server.ProductionHost } fails { ApiError } {
+    vmix_may_edit(job)?
+    let .Some((width, height)) = freemix.server.ProductionHost.show_facts().picture else { fail vmix_unavailable("the size of the show cannot be read") }
+    for row in job.snapshot.inputs {
+        if row.input != input { continue }
+        if row.look is .Some(look) { return (look.clone(), width, height) }
+    }
+    fail vmix_unavailable("only a virtual input has a picture of its own to change; make one with CreateVirtualInput")
+}
+
+priv fn vmix_set_look(mut job: VmixJob, input: freemix.protocol.WireInputId, move look: freemix.protocol.WireInputLook)
+    needs { freemix.ingress.Authority } fails { ApiError } {
+    job.send(.Inputs { operation: .Look { input, look } })?
+}
+
+priv fn vmix_look_place(mut job: VmixJob, what: VmixPlace) needs { freemix.ingress.Authority, freemix.server.ProductionHost } fails { ApiError } {
+    let input = job.input()?
+    let (look, width, height) = vmix_look(job, input)?
+    let text = job.value()?
+    if what is .Crop | .CropX1 | .CropX2 | .CropY1 | .CropY2 {
+        // vMix hides the edges and leaves the rest where it was, as a mask does.
+        // A mask lies in the picture that the crop of the look leaves.
+        let (wide, high) = match look.crop { .Some(c) if c.width > 0 => (c.width, c.height), _ => (width, height) }
+        let was: Option<freemix.protocol.WireLayerCrop> = match look.mask {
+            .Some(m) if m.width > 0 && !m.invert => .Some(freemix.protocol.WireLayerCrop { x: m.x, y: m.y, width: m.width, height: m.height }), _ => .None,
+        }
+        let next = vmix_cropped(was, wide, high, what, text)?
+        if next == was { return }
+        let c = next ?? freemix.protocol.WireLayerCrop { x: 0, y: 0, width: 0, height: 0 }
+        return vmix_set_look(mut job, input, freemix.protocol.WireInputLook {
+            mask: .Some(freemix.protocol.WireLayerMask { x: c.x, y: c.y, width: c.width, height: c.height, invert: false }) })?
+    }
+    let full = freemix.protocol.WireLayerGeometry { x: 0, y: 0, width, height, quarter_turns: 0, tilt_millidegrees: 0, anchor_x: 5_000, anchor_y: 5_000 }
+    let was = full
+    if look.place is .Some(p) && p.width > 0 { was = freemix.protocol.WireLayerGeometry { x: p.x, y: p.y, width: p.width, height: p.height, ..full } }
+    let g = vmix_placed(was, width, height, what, text)?
+    if g == was { return }
+    let place = if g == full { freemix.protocol.WirePicturePlace { x: 0, y: 0, width: 0, height: 0 } }
+        else { freemix.protocol.WirePicturePlace { x: g.x, y: g.y, width: g.width, height: g.height } }
+    vmix_set_look(mut job, input, freemix.protocol.WireInputLook { place: .Some(place) })?
+}
+
+priv fn vmix_alpha(mut job: VmixJob) needs { freemix.ingress.Authority, freemix.server.ProductionHost } fails { ApiError } {
+    let input = job.input()?
+    let (look, _, _) = vmix_look(job, input)?
+    let opacity = vmix_whole(job.value()?, 0, 255)?.to_u8()
+    if look.opacity != .Some(opacity) { vmix_set_look(mut job, input, freemix.protocol.WireInputLook { opacity: .Some(opacity) })? }
+}
+
+// ---- Effects ---------------------------------------------------------------------------
+
+/// What an effect was before it was turned off here, for turning it on again.
+@derive(Eq, Show)
+pub struct VmixEffectMemory {
+    pub input: freemix.protocol.WireInputId
+    /// Its place in the input's list, from 0.
+    pub index: u64
+    pub effect: freemix.protocol.WireLayerEffect
+}
+
+/// Its settings when it does nothing. A deinterlacer has none.
+priv fn vmix_neutral(name: str) -> Option<Vec<i32>> {
+    match name {
+        "levels" => .Some([0, 255]), "brightness_contrast" | "flip" => .Some([0, 0]),
+        "saturation" | "sharpen" | "blur" => .Some([0]), _ => .None,
+    }
+}
+
+/// The largest setting. An effect without a strength has none.
+priv fn vmix_strongest(name: str) -> Option<i64> {
+    match name {
+        "levels" => .Some(127), "brightness_contrast" | "saturation" => .Some(100), "sharpen" => .Some(1_000), "blur" => .Some(16), _ => .None,
+    }
+}
+
+priv fn vmix_effect_on(effect: freemix.protocol.WireLayerEffect) -> bool { vmix_neutral(effect.name) != .Some(effect.parameters.clone()) }
+
+/// Holds the place of an effect, so that the numbers of the others stay.
+priv fn vmix_effect_off(effect: freemix.protocol.WireLayerEffect) -> freemix.protocol.WireLayerEffect {
+    match vmix_neutral(effect.name) {
+        .Some(parameters) => freemix.protocol.WireLayerEffect { name: effect.name.clone(), parameters },
+        .None => freemix.protocol.WireLayerEffect { name: "sharpen", parameters: [0] },
+    }
+}
+
+priv fn vmix_effect(mut job: VmixJob, mut presets: VmixPresets, number: u8, want: Option<VmixWant>)
+    needs { freemix.ingress.Authority, freemix.server.ProductionHost } fails { ApiError } {
+    if !presets.kept { fail vmix_unavailable("the settings of effects are not kept on this address") }
+    let input = job.input()?
+    let (look, _, _) = vmix_look(job, input)?
+    let effects = look.effects ?? []
+    let index = number.to_u64() - 1
+    if index >= effects.len() { fail vmix_bad("the input has no effect ${number}") }
+    let now = effects[index].clone()
+    let memory: Option<freemix.protocol.WireLayerEffect> = .None
+    for row in presets.effects_off { if row.input == input && row.index == index { memory = .Some(row.effect.clone()) } }
+    let on = vmix_effect_on(now)
+    let next = now.clone()
+    if want is .Some(switch) {
+        if switch.after(on) == on { return }
+        if on { next = vmix_effect_off(now) } else {
+            let .Some(kept) = memory else { fail vmix_unavailable("effect ${number} was not turned off here; set its strength instead") }
+            next = kept
+        }
+    } else {
+        // The settings keep their directions and their proportions.
+        let strength = vmix_number(job.value()?, 0, 1)?
+        let shape = if on { now.clone() } else { memory ?? now.clone() }
+        let (.Some(rest), .Some(most)) = (vmix_neutral(shape.name), vmix_strongest(shape.name)) else { fail vmix_unavailable("effect ${number} is on or off and has no strength") }
+        let away: Vec<i64> = []
+        let largest: i64 = 0
+        for i in 0..rest.len() {
+            let d = shape.parameters[i].to_i64() - rest[i].to_i64()
+            away.push(d)
+            largest = std.num.max(largest, if d < 0 { -d } else { d })
+        }
+        if largest == 0 {
+            away[0] = 1
+            largest = 1
+        }
+        next = shape.clone()
+        for i in 0..rest.len() { next.parameters[i] = (rest[i].to_i64() + away[i] * most * strength / (largest * 1_000_000)).to_i32() }
+    }
+    if next == now { return }
+    effects[index] = next.clone()
+    vmix_set_look(mut job, input, freemix.protocol.WireInputLook { effects: .Some(effects) })?
+    if on && !vmix_effect_on(next) || next.name != now.name {
+        presets.effects_off.retain({ row => row.input != input || row.index != index })
+        if on {
+            if presets.effects_off.len() >= 64 { let _ = try presets.effects_off.remove(0) }
+            presets.effects_off.push(VmixEffectMemory { input, index, effect: now })
+        }
+    }
+}
+
+/// Mirror, sharpen and deinterlace are switches in vMix and effects here.
+priv fn vmix_filter(mut job: VmixJob, what: VmixFilter, on: bool) needs { freemix.ingress.Authority, freemix.server.ProductionHost } fails { ApiError } {
+    let input = job.input()?
+    let (look, _, _) = vmix_look(job, input)?
+    let effects = look.effects ?? []
+    let (name, strong): (str, Vec<i32>) = match what { .Mirror => ("flip", [1, 0]), .Sharpen => ("sharpen", [500]), .Deinterlace => ("deinterlace", [3]) }
+    let at: Option<u64> = .None
+    for i in 0..effects.len() {
+        if effects[i].name != name { continue }
+        if at is .None || vmix_effect_on(effects[i]) { at = .Some(i) }
+    }
+    if at is .Some(i) {
+        let now = effects[i].clone()
+        let next = now.clone()
+        match what {
+            // An upside-down picture stays upside down.
+            .Mirror => next.parameters[0] = if on { 1 } else { 0 },
+            _ => if on { if !vmix_effect_on(now) { next.parameters = strong } } else { next = vmix_effect_off(now) },
+        }
+        if next == now { return }
+        effects[i] = next
+    } else {
+        if !on { return }
+        effects.push(freemix.protocol.WireLayerEffect { name: name.clone(), parameters: strong })
+    }
+    // What stands last and does nothing holds no other effect's number.
+    while !effects.is_empty() && !on && !vmix_effect_on(effects[effects.len() - 1]) { let _ = try effects.pop() }
+    vmix_set_look(mut job, input, freemix.protocol.WireInputLook { effects: .Some(effects) })?
+}
+
+/// "Camera Virtual", "Camera Virtual 2" and so on, whichever is free.
+priv fn vmix_free_name(job: VmixJob, source: freemix.protocol.WireInputId, what: str) -> str {
+    let title = ""
+    for row in job.snapshot.inputs { if row.input == source { title = row.name.clone() } }
+    let name = "${title} ${what}"
+    for n in 2..freemix.protocol.MAX_LIST_ITEMS + 2 {
+        if !(job.snapshot.inputs.any { row => row.name == name }) { break }
+        name = "${title} ${what} ${n}"
+    }
+    move name
+}
+
+/// The new input shows the one named, with a picture of its own to change.
+priv fn vmix_virtual_input(mut job: VmixJob) needs { freemix.ingress.Authority } fails { ApiError } {
+    let source = job.input()?
+    let input = vmix_free_input(job)?
+    let name = vmix_free_name(job, source, "Virtual")
+    job.send(.Inputs { operation: .Create { input, name, source: .Virtual { input: source } } })?
+}
+
+// ---- The rest of an input's settings -----------------------------------------------------
+
+priv fn vmix_video_delay(mut job: VmixJob) needs { freemix.ingress.Authority } fails { ApiError } {
+    vmix_may_edit(job)?
+    let input = job.input()?
+    let frames = vmix_whole(job.value()?, 0, freemix.protocol.MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES.to_u64())?.to_u32()
+    let now: u32 = 0
+    for row in job.snapshot.input_video_delays { if row.input == input { now = row.frames } }
+    if now != frames { job.send(.Inputs { operation: .Delay { input, frames } })? }
+}
+
+priv fn vmix_slides(mut job: VmixJob) needs { freemix.ingress.Authority } fails { ApiError } {
+    vmix_may_edit(job)?
+    let input = job.input()?
+    let pace = freemix.protocol.WireSlidePace {}
+    match job.call.op {
+        .SlideEffect => pace.transition = .Some(match vmix_ascii_lower(vmix_trim(job.value()?)) {
+            "cut" | "none" => .Cut, "fade" => .Fade, "wipe" => .Wipe, "slide" => .Slide,
+            _ => fail vmix_unavailable("a slideshow goes on with Cut, Fade, Wipe or Slide"),
+        }),
+        .SlideEffectTime => {
+            let ms = vmix_whole(job.value()?, 0, 120_000)?
+            let rate = job.snapshot.frame_rate
+            pace.transition_frames = .Some(((ms * rate.num + rate.den * 500) / (rate.den * 1_000)).to_u32())
+        }
+        _ => {
+            let micros = vmix_number(job.value()?, 0, 86_400)?.to_u64()
+            let rate = job.snapshot.frame_rate
+            let frames = (micros * rate.num + rate.den * 500_000) / (rate.den * 1_000_000)
+            pace.slide_frames = .Some(std.num.max(frames, 1u64).to_u32())
+        }
+    }
+    job.send(.Inputs { operation: .Slides { input, pace } })?
+}
+
+/// 0 is Program, 255 takes Preview, and in between the two are mixed.
+priv fn vmix_tbar(mut job: VmixJob) needs { freemix.ingress.Authority } fails { ApiError } {
+    let value = vmix_whole(job.value()?, 0, 255)?
+    let number = vmix_wire_mix(1)
+    let held = job.snapshot.desired_manual_transition is .Active { .. }
+    if value == 0 {
+        if held { job.send(.Bank { operation: .SecondaryMixCancelTBar { number } })? }
+        return
+    }
+    if !held {
+        if value == 255 { return job.send(.Cut)? }
+        job.send(.Bank { operation: .SecondaryMixStartTBar { number, kind: .Fade } })?
+    }
+    if value == 255 { return job.send(.Bank { operation: .SecondaryMixCommitTBar { number } })? }
+    job.send(.Bank { operation: .SecondaryMixSetTBarPosition { number,
+        position: freemix.protocol.ManualTransitionPosition { basis_points: (value * 10_000 / 255).to_u16() } } })?
+}

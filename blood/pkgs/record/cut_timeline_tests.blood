@@ -1,0 +1,14 @@
+namespace freemix.record
+
+test "a cut list as a timeline says that a clip runs backwards at full speed" {
+    let a = CutRow { reel: "CAM3", source_in: 100, source_out: 130, record_in: 0, record_out: 30, clip: "Goal \"1\"", file: "cam 3é.mp4", marker: .Some(("GREEN", "x")), notes: ["n"] }
+    let b = CutRow { reel: "CAM4", source_in: 200, source_out: 230, record_in: 30, record_out: 60, clip: "Back", file: "cam4.mp4", speed: -100, dissolve: 10 }
+    let c = CutRow { reel: "AX", source_in: 0, source_out: 1, record_in: 60, record_out: 70, speed: 0 }
+    let slow = CutRow { reel: "AX", source_in: 0, source_out: 1, record_in: 70, record_out: 80, speed: 75 }
+    let text = cut_timeline("Best", [a, b, c, slow], 30_000, 1001)?
+    assert (try std.json.Value.parse(text)).is_ok()
+    assert text.contains("\"time_scalar\":-1.00") && text.contains("\"FreezeFrame.1\"") && text.contains("\"time_scalar\":0.75")
+    assert text.contains("\"target_url\":\"cam%203%C3%A9.mp4\"") && text.contains("Goal \\\"1\\\"") && text.contains("\"MissingReference.1\"")
+    assert text.contains("\"rate\":29.97") && text.contains("\"out_offset\":{\"OTIO_SCHEMA\":\"RationalTime.1\",\"rate\":29.97")
+    assert (try cut_timeline("Best", [], 25, 1)).is_err()
+}

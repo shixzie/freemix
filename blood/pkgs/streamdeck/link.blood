@@ -1,0 +1,96 @@
+namespace freemix.streamdeck
+
+// What the daemon and the program that holds the device say to each other: the
+// bytes of a MIDI cable, as freemix.automation describes them.
+
+/// The longest message: words of `DECK_MAX_WORDS`.
+priv const DECK_MAX_MESSAGE: u64 = 7 + 2 * freemix.automation.DECK_MAX_WORDS
+
+/// The colours of a key, by velocity.
+@derive(Copy, Eq, Show)
+pub enum DeckColor { Dark, Preview, Program, Lit }
+
+pub fn deck_color(velocity: u8) -> DeckColor {
+    match velocity { 0 => .Dark, 1 => .Preview, 3 => .Program, _ => .Lit }
+}
+
+@derive(Eq, Show)
+pub enum DeckOrder {
+    Color { key: u64, color: DeckColor }
+    Words { key: u64, text: str }
+    Brightness { percent: u8 }
+}
+
+/// One event as the daemon reads it.
+pub fn deck_event_bytes(e: DeckEvent) -> Vec<u8> {
+    match e {
+        .Key { key, down } => [0x90u8, (key + 1).to_u8(), if down { 127 } else { 0 }].to_vec()
+        .Push { dial, down } => [0x90u8, freemix.automation.DECK_PUSH_NOTE + (dial + 1).to_u8(), if down { 127 } else { 0 }].to_vec()
+        .Turn { dial, steps } => {
+            let out: Vec<u8> = []
+            let left = std.num.max(-128, std.num.min(steps, 127))
+            while left != 0 {
+                let now = std.num.max(-63, std.num.min(left, 63))
+                left -= now
+                for b in [0xB0u8, (dial + 1).to_u8(), (if now > 0 { now } else { 128 + now }).to_u8()] { out.push(b) }
+            }
+            out
+        }
+    }
+}
+
+/// Reads the daemon's orders from any cut of the bytes. What is no order is
+/// passed over.
+pub struct DeckOrders {
+    priv keys: u64
+    priv part: Vec<u8> = []
+    pub bad: u64 = 0
+}
+
+pub fn DeckOrders.new(m: DeckModel) -> DeckOrders { DeckOrders { keys: m.keys() } }
+
+pub fn DeckOrders.feed(mut d: DeckOrders, bytes: [u8]) -> Vec<DeckOrder> {
+    let out: Vec<DeckOrder> = []
+    for b in bytes {
+        if b == 0xF7 && !d.part.is_empty() && d.part[0] == 0xF0 {
+            if d.whole() is .Some(order) { out.push(move order) } else { d.bad = d.bad.saturating_add(1) }
+            d.part.clear()
+            continue
+        }
+        if b >= 0x80 {
+            if !d.part.is_empty() { d.bad = d.bad.saturating_add(1) }
+            d.part.clear()
+            d.part.push(b)
+            continue
+        }
+        if d.part.is_empty() { d.bad = d.bad.saturating_add(1); continue }
+        if d.part.len() >= DECK_MAX_MESSAGE {
+            d.bad = d.bad.saturating_add(1)
+            d.part.clear()
+            continue
+        }
+        d.part.push(b)
+        if d.part[0] == 0x90 && d.part.len() == 3 {
+            let key = d.part[1].to_u64()
+            if key >= 1 && key <= d.keys { out.push(.Color { key: key - 1, color: deck_color(d.part[2]) }) }
+            d.part.clear()
+        }
+    }
+    out
+}
+
+priv fn DeckOrders.whole(d: DeckOrders) -> Option<DeckOrder> {
+    if d.part.len() < 6 { return .None }
+    for i in 0..4 { if d.part[i] != freemix.automation.DECK_MARK[i] { return .None } }
+    if d.part[4] == 2 { return if d.part.len() == 6 && d.part[5] <= 100 { .Some(.Brightness { percent: d.part[5] }) } else { .None } }
+    let key = d.part[5].to_u64()
+    if d.part[4] != 1 || key < 1 || key > d.keys || d.part.len() % 2 != 0 { return .None }
+    let words: Vec<u8> = []
+    let at: u64 = 6
+    while at + 1 < d.part.len() {
+        if d.part[at] > 15 || d.part[at + 1] > 15 { return .None }
+        words.push((d.part[at] << 4) | d.part[at + 1])
+        at += 2
+    }
+    .Some(.Words { key: key - 1, text: std.text.from_utf8_lossy(words.view_of()) })
+}

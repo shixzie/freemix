@@ -6,6 +6,5 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "freemix.sip" }
-        Dep { name: "freemix.network" }
     ]
 }

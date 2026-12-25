@@ -5,8 +5,6 @@ namespace freemix_plugin_host_main
 // in, framed reply bytes come out, and the binary main is a thin stdin/stdout
 // adapter around `SessionProcessor`.
 
-pub const PLUGIN_HOST_VERSION: str = freemix.install.RELEASE
-
 /// The answer to `--version`.
 pub fn plugin_host_version() -> str {
     freemix.install.version_answer("freemix-plugin-host", [("plugin-ipc", "${freemix.plugins.IPC_PROTOCOL_VERSION}")])
@@ -116,16 +114,6 @@ priv fn clone_args(args: [str]) -> Vec<str> {
         i += 1
     }
     out
-}
-
-pub fn join_words(parts: [str]) -> str {
-    let out: Vec<str> = Vec.new()
-    let i: u64 = 0
-    while i < parts.len() {
-        out.push(parts[i].clone())
-        i += 1
-    }
-    std.text.join(out, " ")
 }
 
 // ---------------------------------------------------------------------------
@@ -296,10 +284,6 @@ pub fn SessionProcessor.require_capability(
 
 pub fn SessionProcessor.host(processor: SessionProcessor) -> freemix.plugin_api.PluginHost {
     processor.state.host.clone()
-}
-
-pub fn SessionProcessor.rack_stage_count(processor: SessionProcessor) -> u64 {
-    processor.state.rack_stages.len()
 }
 
 priv fn emit_fatal_reply(

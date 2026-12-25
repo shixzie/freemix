@@ -105,7 +105,7 @@ priv fn author_release(move w: AuthorChannels) {
 // say that this build cannot, so it is provided here and not by the window.
 
 priv fn author_grade_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<GbJob>, frames: std.sync.Channel<GbFrame>)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    needs { freemix.vetting.FileTrial, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     provide { GradeWireLive } { grade_board_worker(target, nonce, jobs, frames) }
 }
 
@@ -115,7 +115,7 @@ priv fn author_trigger_worker(target: DeckTarget, nonce: str, jobs: std.sync.Cha
 }
 
 priv fn author_template_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<TplJob>, frames: std.sync.Channel<TplFrame>)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    needs { freemix.vetting.FileTrial, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     provide { TemplateWireLive } { template_board_worker(target, nonce, jobs, frames) }
 }
 

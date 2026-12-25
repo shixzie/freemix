@@ -279,10 +279,10 @@ test "browser isolate: a granted helper delivers alpha pictures and sound and ta
         assert first.audio.is_none() && b.status(7)?.state == .Live
         assert b.pull(7, 0)?.image.is_none()
 
-        HelperDesk.say(1, test_sound(1, 0, 40_000_000, 2_000))
+        HelperDesk.say(1, test_sound(1, 0, 40_000_000, 3_400))
         turns(mut b, 30)
         assert b.pull(7, 1_600)?.audio.is_none()
-        HelperDesk.say(1, test_sound(1, 1, 81_666_666, 1_000))
+        HelperDesk.say(1, test_sound(1, 1, 110_833_333, 4_000))
         // Due with the first tick of sound, which ends 33 ms after 40 ms.
         HelperDesk.say(1, test_frame(1, 1, 60_000_000, [1, 2, 3, 255], 0))
         HelperDesk.say(1, test_frame(1, 3, 100_000_000, [4, 5, 6, 255], 0))
@@ -290,9 +290,11 @@ test "browser isolate: a granted helper delivers alpha pictures and sound and ta
         let tick = b.pull(7, 1_600)?
         assert tick.audio is .Some(s) && s.len() == 3_200 && s[0] == 0.25 && s[1] == -0.5
         assert tick.image is .Some(f) && f.pts_ns == 60_000_000
+        let next = b.pull(7, 1_600)?
+        assert next.image is .Some(f) && f.data[0] == 4
+        for _ in 0..2 { let _ = b.pull(7, 1_600)? }
         let short = b.pull(7, 1_600)?
-        assert short.audio is .Some(s) && s.len() == 3_200 && s[2_798] == 0.25 && s[2_800] == 0.0
-        assert short.image is .Some(f) && f.data[0] == 4
+        assert short.audio is .Some(s) && s.len() == 3_200 && s[1_998] == 0.25 && s[2_000] == 0.0
         assert b.status(7)?.dropped == 1 && b.status(7)?.underruns == 1
 
         HelperDesk.say(1, test_ask(1, 2, "https://overlay.example/early.js", ["93.184.216.34"])?)
@@ -328,6 +330,39 @@ test "browser isolate: a granted helper delivers alpha pictures and sound and ta
         let public = std.json.encode(b.status(7)?)
         assert !public.contains("secret") && !public.contains("overlay") && !public.contains("helper")
         assert b.shutdown() && HelperDesk.live() == 0
+    }
+}
+
+test "browser isolate: pictures that arrive right at the tick are each shown once" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        for with_sound in [false, true] {
+            let b = test_isolates(test_grant(7))?
+            turns(mut b, 0)
+            let child = HelperDesk.count()
+            say_ready(child, 31)
+            turns(mut b, 10)
+            if with_sound { HelperDesk.say(child, test_sound(1, 0, 0, 4_000)) }
+            let (empty, next, shown): (u64, u64, i64) = (0, 0, -1)
+            for tick in 0u64..120 {
+                // By turns a little early and a little late for its tick.
+                // Sound is stamped in the past, so with it the pictures are here one tick ahead.
+                let due = if with_sound { tick + 2 } else if tick % 2 == 0 { tick + 1 } else { tick }
+                while next < due {
+                    // Beside the end of the sound of this tick, on either side of it.
+                    let at = 33_333_333 * (next.to_i64() + 1) + if next % 2 == 0 { 3_000_000 } else { -3_000_000 }
+                    HelperDesk.say(child, test_frame(1, next, at.to_u64(), [1, 2, 3, 255], 0))
+                    next += 1
+                }
+                if with_sound { HelperDesk.say(child, test_sound(1, tick + 1, (4_000 + tick * 1_600) * 1_000_000_000 / 48_000, 1_600)) }
+                turns(mut b, 20 + tick * 33)
+                if b.pull(7, if with_sound { 1_600 } else { 0 })?.image is .Some(f) {
+                    assert f.pts_ns > shown
+                    shown = f.pts_ns
+                } else { empty += 1 }
+            }
+            assert empty <= 1 && b.status(7)?.dropped == 0
+            assert b.shutdown()
+        }
     }
 }
 

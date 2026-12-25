@@ -13,7 +13,7 @@ priv fn probe_event(id: u32, name: str) -> freemix.protocol.ReplayEventStatus {
     }
 }
 
-priv layer ProbeReplay: freemix.server.ReplayHost {
+priv layer ProbeReplay: freemix.server.ShowHost {
     let events: std.sync.Mutex<Vec<freemix.protocol.ReplayEventStatus>> = std.sync.Mutex.new([probe_event(1, "Goal"), probe_event(2, "Save")])
 
     fn execute(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64) -> freemix.server.ReplaySubmission {

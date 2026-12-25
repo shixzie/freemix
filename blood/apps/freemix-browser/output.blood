@@ -1,0 +1,92 @@
+namespace freemix_browser
+
+// The page's own output on the sound server, made and heard with the server's
+// tools, `pactl` and `parec`.
+
+/// A server that takes longer is stuck. It costs a page this much once.
+priv const SERVER_MS: u64 = 2_000
+/// The host gives a helper half a second more than its engine needs to end.
+priv const LEAVE_MS: u64 = 200
+
+pub struct PageOutput { name: str, server: str, modules: Vec<u64>, listener: u64 }
+
+priv fn sound_spec(server: str, program: str, args: Vec<str>) -> freemix.process.ProcSpec {
+    freemix.process.ProcSpec {
+        program: program.clone(), args: args.clone(), cwd: .Some("/"), stdout: true, stderr_limit: 1_024,
+        env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "PULSE_SERVER=${server}"]),
+    }
+}
+
+/// What `pactl` prints, or none after an error or `limit_ms`.
+priv fn pactl(server: str, args: Vec<str>, limit_ms: u64 = SERVER_MS) -> Option<str> needs { freemix.process.Processes, std.sys.Clock } {
+    let child = freemix.process.Processes.start(sound_spec(server, "pactl", args)) catch { _ => return .None }
+    let out: Vec<u8> = []
+    let part: [u8; 4096] = [0u8; 4096]
+    let until = now_ms() + limit_ms
+    let good = false
+    while now_ms() < until && out.len() < 1_048_576 {
+        match (try freemix.process.Processes.read(child, .Stdout, mut part[0..])) {
+            .Ok(.Moved { bytes }) => {
+                out.push_bytes(part[0..bytes])
+                continue
+            }
+            .Ok(.Blocked) => (),
+            _ => {
+                if (try freemix.process.Processes.poll_once(child)) is .Ok(status) && status.phase is .Exited { exit } {
+                    good = exit is .Code { code } && code == 0
+                    break
+                }
+            }
+        }
+        let _ = try freemix.process.Processes.wait(child, false, 5)
+    }
+    let _ = try freemix.process.Processes.abort(child)
+    if good { .Some(std.text.from_utf8_lossy(out)) } else { .None }
+}
+
+/// Removes outputs of helpers that were killed. Those of a running one stay.
+/// False when the server does not answer.
+priv fn sweep_outputs(server: str) -> bool needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs } {
+    let .Some(list) = pactl(server, ["list", "short", "modules"]) else { return false }
+    for row in freemix.browser.output_modules(list) {
+        let line = proc_text("/proc/${row.helper}/cmdline") ?? ""
+        if !line.contains(freemix.browser.BROWSER_WIRE_ARGUMENT) { let _ = pactl(server, ["unload-module", "${row.module}"]) }
+    }
+    true
+}
+
+priv fn drop_outputs(server: str, modules: Vec<u64>) needs { freemix.process.Processes, std.sys.Clock } {
+    // The page's own first: the idle one keeps others' sound away to the end.
+    for i in 0..modules.len() { let _ = pactl(server, ["unload-module", "${modules[modules.len() - 1 - i]}"], LEAVE_MS) }
+}
+
+/// None when the page has no sound to give: none was granted, there is no sound
+/// server, or its tools are missing. The page is mute then and the host says so.
+pub fn open_output(plan: freemix.browser.ChromiumPlan) -> Option<PageOutput>
+    needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs } {
+    let .Some(server) = plan.sound else { return .None }
+    let .Some(own) = freemix.browser.process_row(proc_text("/proc/self/stat") ?? "") else { return .None }
+    if !sweep_outputs(server) { return .None }
+    let names = freemix.browser.page_outputs(own.id, plan.input)
+    let modules: Vec<u64> = []
+    for name in names {
+        let said = pactl(server, freemix.browser.output_arguments(name)) ?? ""
+        let .Some(module) = freemix.browser.parse_u64_opt(said.trim().clone()) else {
+            drop_outputs(server, modules)
+            return .None
+        }
+        modules.push(module)
+    }
+    let listener = freemix.process.Processes.start(sound_spec(server, "parec", freemix.browser.listen_arguments(names[1]))) catch {
+        _ => {
+            drop_outputs(server, modules)
+            return .None
+        }
+    }
+    .Some(PageOutput { name: names[1].clone(), server: server.clone(), modules, listener })
+}
+
+pub fn close_output(o: PageOutput) needs { freemix.process.Processes, std.sys.Clock } {
+    let _ = try freemix.process.Processes.abort(o.listener)
+    drop_outputs(o.server, o.modules)
+}

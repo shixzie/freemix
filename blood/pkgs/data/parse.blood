@@ -248,7 +248,7 @@ pub fn parse_csv(bytes: [u8], options: CsvOptions) -> RawCsv fails { ParseError 
                 if pos - start > limits.max_field_bytes {
                     fail error_at(text, start, .FieldTooLarge { limit: limits.max_field_bytes })
                 }
-                field = text[start..pos].clone()
+                field = freemix.types.text_between(text, start, pos)
             }
             if record.len() == limits.max_columns {
                 fail error_at(text, field_offset, .TooManyColumns { limit: limits.max_columns })
@@ -681,7 +681,7 @@ priv fn JsonParser.number(mut p: JsonParser) -> DataValue fails { ParseError } {
         p.pos += exp_len
         is_integer = false
     }
-    let slice = p.text[start..p.pos].clone()
+    let slice = freemix.types.text_between(p.text, start, p.pos)
     if is_integer {
         let parsed: i64 = try {
             std.num.parse_i64(slice.clone())?

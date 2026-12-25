@@ -267,6 +267,11 @@ test "ptz control: presets are bounded, run once and are never changed" {
                     }
                 }
                 assert recalls == 1 && PdWire.slots(pd_at(7)) == 1
+                // Home needs no preset, and is a move like one.
+                assert pd_ask(PD_OP, .Home { target: next }, 220) == "ok" && !pd_look(PD_OP).cameras[0].resting
+                pd_turns(PD_SHOW, 230, 320)
+                assert pd_look(PD_OP).cameras[0].resting && PdWire.said().any { command => command is .PanTiltHome }
+                assert pd_ask(PD_OP, .Home { target: next }, 330) == freemix.protocol.PtzFault.Stale.message()
             }
         }
     }
@@ -350,6 +355,65 @@ test "ptz control: shutdown stops every camera and closes every socket" {
             provide { PtzDesk.Off } {
                 assert PtzDesk.open()? == 0 && PtzDesk.settled() && pd_look(PD_OP).cameras.is_empty()
                 assert pd_ask(PD_OP, .Stop { input: freemix.protocol.WireInputId { value: 3 } }, 1) == freemix.protocol.PtzFault.NotGranted.message()
+            }
+        }
+    }
+}
+
+/// The places that camera 7 was sent to.
+priv fn pd_places() -> Vec<(i32, i32)> needs { PdWire } {
+    let out: Vec<(i32, i32)> = []
+    for command in PdWire.said() { if command is .PanTiltAbsolute { pan, tilt, .. } { out.push((pan, tilt)) } }
+    out
+}
+
+priv fn pd_follow(cue: Option<CameraCue>, from: u64, to: u64) needs { PtzDesk } {
+    let now = from
+    while now <= to {
+        PtzDesk.bind(PD_SHOW, now)
+        PtzDesk.follow(cue, now)
+        PtzDesk.poll_once(now)
+        now += 10
+    }
+}
+
+test "ptz control: a camera follows the virtual input that comes to Preview, once, and never on air" {
+    provide { PdWire.Memory } {
+        provide { PdNet } {
+            provide { PtzDesk.Live(pd_config()) } {
+                PdWire.plug(pd_at(7))
+                PdWire.plug(pd_at(8))
+                let _ = PtzDesk.open()?
+                let near = CameraCue { input: 21, camera: 3, place: CameraStand { pan: 100, tilt: 5, zoom: .Some(7) }, on_air: false }
+                let far = CameraCue { input: 22, camera: 3, place: CameraStand { pan: -200, tilt: 6 }, on_air: true }
+                // What stands there at the start moves nothing.
+                pd_follow(.Some(near), 0, 700)
+                assert pd_places().is_empty()
+                pd_follow(.None, 710, 720)
+                pd_follow(.Some(near), 730, 1_500)
+                assert pd_places() == [(100i32, 5i32)].to_vec()
+                let there = pd_look(PD_OP).cameras[0]
+                assert there.settled == .Some(true) && there.position == .Some(freemix.protocol.PtzDeskPosition { pan: 100, tilt: 5, zoom: .Some(7) }) && !there.held
+                // On air it waits until it is not.
+                pd_follow(.Some(far), 1_510, 2_000)
+                assert pd_places().len() == 1
+                pd_follow(.Some(CameraCue { on_air: false, ..far }), 2_010, 2_600)
+                assert pd_places() == [(100i32, 5i32), (-200i32, 6i32)].to_vec()
+                // One that left Preview while it waited is forgotten.
+                pd_follow(.Some(CameraCue { on_air: true, ..near }), 2_610, 2_700)
+                pd_follow(.None, 2_710, 2_800)
+                assert pd_places().len() == 2
+                // Whoever drives it by hand keeps it.
+                assert pd_ask(PD_OP, pd_drive(pd_look(PD_OP).cameras[0].target(5), 1, 1000), 2_800) == "ok"
+                pd_follow(.Some(near), 2_810, 2_900)
+                assert PdWire.pan(pd_at(7)) == 24 && pd_places().len() == 2
+                pd_follow(.Some(near), 2_910, 3_500)
+                // An order for a place needs the state it was made for.
+                let target = pd_look(PD_OP).cameras[0].target(5)
+                assert pd_ask(PD_OP, .Place { target, pan: 1, tilt: 2, zoom: .None }, 3_500) == "ok" && pd_places().len() == 3
+                assert pd_ask(PD_OP, .Place { target, pan: 1, tilt: 2, zoom: .None }, 3_510) == freemix.protocol.PtzFault.Stale.message()
+                assert pd_ask(PD_OP, .Place { target, pan: 40_000, tilt: 2, zoom: .None }, 3_510) == freemix.protocol.PtzFault.Invalid.message()
+                assert pd_ask(PD_VIEWER, .Place { target, pan: 1, tilt: 2, zoom: .None }, 3_510).contains("role")
             }
         }
     }

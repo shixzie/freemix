@@ -99,13 +99,6 @@ test "bus return graph rejects self-feedback, invalid gains and cycles without m
     assert BusReturnGraph.route_count(graph) == 0
 }
 
-priv fn bus_return_validate_ok(g: BusReturnGraph) -> bool {
-    try {
-        BusReturnGraph.validate(g)?
-        true
-    } catch { _ => false }
-}
-
 priv fn glide_test_bus_return_validate_ok(g: BusReturnGraph) -> bool {
     try {
         BusReturnGraph.validate(g)?

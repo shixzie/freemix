@@ -7,22 +7,6 @@ pub struct GradePreviewAnswer {
     pub result: Result<freemix.protocol.GradePreviewPicture, freemix.protocol.GradePreviewFault>
 }
 
-/// Draws grade previews away from the session thread.
-pub service GradePreviewHost default GradePreviewHost.Unavailable {
-    /// None means a worker has the request, and `finished_grade_previews` will
-    /// answer it exactly once. The host checks the caller's rights and the draft.
-    fn begin_grade_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradePreviewRequest, now_ms: u64)
-        -> Option<freemix.protocol.GradePreviewFault>
-    /// Never waits for a drawing. Each picture may still be shown.
-    fn finished_grade_previews() -> Vec<GradePreviewAnswer>
-}
-
-pub layer GradePreviewHost.Unavailable: GradePreviewHost {
-    fn begin_grade_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradePreviewRequest, now_ms: u64)
-        -> Option<freemix.protocol.GradePreviewFault> { .Some(.Unavailable) }
-    fn finished_grade_previews() -> Vec<GradePreviewAnswer> { [] }
-}
-
 priv fn grade_preview_lines(picture: freemix.protocol.GradePreviewPicture, server: freemix.protocol.ServerIdentity, id: str)
     -> Vec<str> fails { freemix.protocol.WireError } {
     let out: Vec<str> = []
@@ -37,7 +21,7 @@ priv fn refuse_grade_preview(mut core: ServerCore, index: u64, id: str, fault: f
 
 /// Costs one command of the session's budget. Browsers are always refused.
 priv fn dispatch_grade_preview(mut core: ServerCore, index: u64, session_id: u64,
-    request: freemix.protocol.GradePreviewRequest, now_ms: u64) -> SubmitReport needs { GradePreviewHost } {
+    request: freemix.protocol.GradePreviewRequest, now_ms: u64) -> SubmitReport needs { ShowHost } {
     let id = request.request_id
     if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
         return dispatch_report(core, session_id, outcome, false)
@@ -45,7 +29,7 @@ priv fn dispatch_grade_preview(mut core: ServerCore, index: u64, session_id: u64
     let fault: Option<freemix.protocol.GradePreviewFault> = .Some(.Denied)
     if core.sessions[index].caller is .Some(caller) && !core.sessions[index].web &&
         freemix.protocol.grade_desk_allowed(caller.role, caller.web) {
-        fault = GradePreviewHost.begin_grade_preview(caller, request, now_ms)
+        fault = ShowHost.begin_grade_preview(caller, request, now_ms)
     }
     let .Some(why) = fault else { return dispatch_report(core, session_id, .Handled, true) }
     refuse_grade_preview(mut core, index, id, why, now_ms)

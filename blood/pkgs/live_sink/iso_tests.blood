@@ -44,6 +44,8 @@ priv layer IsoScript(full: u64, dead: u64): Sinks {
             .Queued
         }
     }
+    fn limited(handle: SinkHandle, mut into: Vec<f32>) -> bool { false }
+    fn set_ceilings(rows: [SinkCeiling]) {}
     fn pump(_budget_us: u64) fails { SinkError } {}
     fn status(handle: SinkHandle) -> SinkStatus fails { SinkError } {
         calls.with { mut all =>

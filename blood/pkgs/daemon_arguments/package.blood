@@ -3,7 +3,4 @@ Package {
     deps: [
         Dep { name: "freemix.install" }
     ]
-    test_deps: [
-        Dep { name: "verify", source: .Blood }
-    ]
 }

@@ -11,6 +11,8 @@ pub struct UiInputEntry {
     pub frozen: bool = false,
     /// What the media side made of `frozen`.
     pub freeze: freemix.protocol.InputFreeze = .Live,
+    /// Frames that this input is shown and heard late.
+    pub delay: u32 = 0,
     pub lifecycle: freemix.protocol.InputLifecycleStatus = freemix.protocol.InputLifecycleStatus {
         category: "", color_label: "none", paused: false, closed: false, offline: .None,
     },
@@ -436,7 +438,7 @@ fn studio_apply_snapshot(
         slot: row.recorder.value, desired_active: row.desired_active,
     } }
     next.inputs = snapshot.inputs.map { row => ui_input(row, freemix.protocol.input_freeze(
-        snapshot.frozen_inputs.contains(row.input), snapshot.freeze_states, row.input)) }
+        snapshot.frozen_inputs.contains(row.input), snapshot.freeze_states, row.input), snapshot_delay(snapshot, row.input)) }
     next.input_categories = snapshot.input_categories.clone()
     next.top_input = snapshot.top_input
     next.import_refusals.clear()

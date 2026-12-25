@@ -1,0 +1,274 @@
+namespace freemix.confine
+
+// The helper's side. It runs before the first byte from outside is read and before the first thread is started.
+
+pub shareable extern service Kernel {
+    /// Soft and hard limit, 64 bits each on every system we run on.
+    priv fn cfs_limit(what: i32, @ptr mut pair: [u64]) -> i32 = "setrlimit";
+    /// Linux only.
+    priv fn cfs_call(number: i64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 fails { std.os.Errno } = "syscall";
+    priv fn cfs_memory(count: u64, size: u64) -> u64 = "calloc";
+    priv fn cfs_free(at: u64) = "free";
+    priv fn cfs_put(to: u64, @ptr from: [u8], count: u64) -> u64 = "memcpy";
+}
+
+priv const MIB: u64 = 1_048_576
+/// Runtimes and drivers set much more aside than they use.
+priv const PROGRAM_SPACE: u64 = 4_294_967_296
+priv const LIBRARY_DESCRIPTORS: u64 = 512
+
+/// What libraries, graphics drivers and their loaders read. What a machine lacks is left out.
+priv const SYSTEM_SHOWN: [str; 20] = [
+    "/usr", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/alternatives", "/etc/glvnd", "/etc/vulkan", "/etc/OpenCL", "/etc/drirc", "/etc/fonts",
+    "/etc/localtime", "/opt/amdgpu", "/sys/dev/char", "/sys/devices", "/sys/class/drm", "/sys/bus/pci", "/proc/self", "/proc/cpuinfo", "/proc/meminfo",
+    "/proc/driver/nvidia",
+]
+/// What looking up names and checking certificates reads.
+priv const NETWORK_SHOWN: [str; 9] = [
+    "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/gai.conf", "/etc/services", "/etc/ssl", "/etc/pki", "/etc/ca-certificates", "/etc/crypto-policies",
+]
+/// The kernel starts these to start a program.
+priv const LOADERS: [str; 4] = ["/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1", "/lib/ld-musl-x86_64.so.1", "/lib/ld-musl-aarch64.so.1"]
+priv const PLAIN_DEVICES: [str; 4] = ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"]
+priv const GRAPHICS_DEVICES: [str; 7] = [
+    "/dev/dri", "/dev/nvidia0", "/dev/nvidia1", "/dev/nvidiactl", "/dev/nvidia-modeset", "/dev/nvidia-uvm", "/dev/kfd",
+]
+
+priv fn no_way(what: str, code: i32) -> Failure { Failure { message: "cannot confine this helper: ${what} (error ${code})" } }
+
+/// Takes the rights away. After it, only what `want` names is left. Fails when the helper must not go on.
+pub fn confine(want: Confinement) -> Report
+    needs { Kernel, std.sys.Fs } fails { Failure } {
+    if want.profile is .Tool { fail Failure { message: "a tool is confined by become_confined" } }
+    take_away(want, "")?
+}
+
+priv fn take_away(want: Confinement, program: str) -> Report
+    needs { Kernel, std.sys.Fs } fails { Failure } {
+    let report = Report { profile: want.profile }
+    if want.profile is .Program && (!want.shown.is_empty() || !want.written.is_empty() || !want.devices.is_empty()) {
+        fail Failure { message: "a helper for programs has no files" }
+    }
+    if !std.os.linux() {
+        // Closing is the parent's there, see `freemix.process`.
+        if !confine_limits(want) { report.missing.push(.Limits) }
+        for rule in [Rule.Files, .Network, .Processes] { report.missing.push(rule) }
+        return report
+    }
+    // The rules below are for the thread that sets them and for those it starts.
+    if status_number("/proc/self/status", "Threads:") != .Some(1) { fail Failure { message: "cannot confine this helper: it has threads already, or /proc is missing" } }
+    close_others(want.keep)?
+    // PR_SET_NO_NEW_PRIVS: no program that it could start would have more rights.
+    let _ = linux_call((157, 167), 38, 1, 0, 0)?
+    drop_capabilities()?
+    report.landlock = confine_files(want, program)?
+    if !(want.profile is .Program) && report.landlock == 0 {
+        report.missing.push(.Files)
+        // Only Landlock knows which program a tool may start.
+        if want.profile is .Tool { report.missing.push(.Processes) }
+    }
+    // PR_SET_DUMPABLE is left alone: it would hide this process from its parent's check where /proc shows only what one
+    // may trace, as in our own systemd service. The core limit stops dumps.
+    if !confine_limits(want) { fail Failure { message: "cannot confine this helper: its limits were refused" } }
+    report.calls = confine_calls(want)?
+    if !report.calls {
+        // Landlock alone keeps the files of `Program` closed as well.
+        if want.profile is .Program && report.landlock == 0 { report.missing.push(.Files) }
+        report.missing.push(.Network)
+        if !report.missing.contains(.Processes) { report.missing.push(.Processes) }
+    }
+    report
+}
+
+priv fn linux_call(number: (i32, i32), a: u64, b: u64, c: u64, d: u64) -> i64 needs { Kernel } fails { Failure } {
+    match (try linux_try(number, a, b, c, d)) {
+        .Ok(got) => got
+        .Err(std.os.Errno { code }) => fail no_way("system call ${number.0}", code)
+    }
+}
+
+priv fn linux_try(number: (i32, i32), a: u64, b: u64, c: u64, d: u64) -> i64 needs { Kernel } fails { std.os.Errno } {
+    let n = if std.os.host_cpu() is .Aarch64 { number.1 } else { number.0 }
+    Kernel.cfs_call(n.to_i64(), a, b, c, d, 0)?
+}
+
+/// One call with the address of a copy of `bytes` as argument `at`. ENOMEM when there is no memory for the copy.
+priv fn call_with(number: (i32, i32), bytes: [u8], at: u64, args: [u64; 4]) -> Result<i64, i32> needs { Kernel } {
+    let copy = Kernel.cfs_memory(1, bytes.len() + 8)
+    if copy == 0 { return .Err(12) }
+    let _ = Kernel.cfs_put(copy, bytes, bytes.len())
+    let a = args
+    a[at] = copy
+    let got = try linux_try(number, a[0], a[1], a[2], a[3])
+    Kernel.cfs_free(copy)
+    match got {
+        .Ok(n) => .Ok(n)
+        .Err(std.os.Errno { code }) => .Err(code)
+    }
+}
+
+/// Closes every descriptor but 0 to 2 and those in `keep`.
+priv fn close_others(keep: Vec<i32>) needs { Kernel, std.sys.Fs } fails { Failure } {
+    let from: u64 = 3
+    let kept: Vec<u64> = []
+    for fd in keep { if fd >= 3 { kept.push(fd.to_u64()) } }
+    kept.sort()
+    kept.push(0xffff_ffff)
+    for fd in kept {
+        if fd > from {
+            let last = if fd == 0xffff_ffff { fd } else { fd - 1 }
+            // close_range, Linux 5.9.
+            let done = try linux_try((436, 436), from, last, 0, 0)
+            if done is .Err(_) { close_listed(from, last)? }
+        }
+        from = fd + 1
+    }
+}
+
+priv fn close_listed(from: u64, last: u64) needs { Kernel, std.sys.Fs } fails { Failure } {
+    let open = std.sys.Fs.list("/proc/self/fd") catch { _ => fail Failure { message: "cannot confine this helper: its open files are unknown" } }
+    for entry in open {
+        let n = std.num.parse_u64(entry.name) catch { _ => fail Failure { message: "cannot confine this helper: its open files are unknown" } }
+        // lint-ignore silent_try_discard -- the descriptor of the list itself is closed by now, and close leaves nothing open when it fails
+        if n >= from && n <= last { let _ = try linux_try((3, 57), n, 0, 0, 0) }
+    }
+}
+
+/// Matters where FreeMix runs as root, as in a container. No new privileges and no program to start: they cannot come back.
+priv fn drop_capabilities() needs { Kernel } fails { Failure } {
+    let bytes = std.bytes.Bytes.with_capacity(32)
+    // Version 3, this process; then 24 bytes of empty sets, which are the second argument.
+    bytes.push_u32_le(0x2008_0522)
+    for _ in 0..7 { bytes.push_u32_le(0) }
+    let copy = Kernel.cfs_memory(1, 32)
+    if copy == 0 { fail no_way("no memory", 12) }
+    let _ = Kernel.cfs_put(copy, bytes.view_of(), 32)
+    let done = try linux_try((126, 91), copy, copy + 8, 0, 0)
+    Kernel.cfs_free(copy)
+    if done is .Err(std.os.Errno { code }) { fail no_way("its capabilities stay", code) }
+}
+
+priv fn confine_limits(want: Confinement) -> bool needs { Kernel } {
+    let linux = std.os.linux()
+    // A core limit of 1 also stops the dump on systems that send it to a program, where 0 does not.
+    let rows: Vec<(i32, u64)> = [(4, if linux { 1 } else { 0 }), (2, want.memory_mib.saturating_mul(MIB))]
+    if want.file_mib is .Some(most) { rows.push((1, most.saturating_mul(MIB))) }
+    if want.cpu_seconds > 0 { rows.push((0, want.cpu_seconds)) }
+    if want.profile is .Program { rows.push((if linux { 9 } else { 5 }, PROGRAM_SPACE)) }
+    let most: u64 = 3
+    for fd in want.keep { if fd >= 3 { most = std.num.max<u64>(most, fd.to_u64() + 1) } }
+    if !(want.profile is .Program) { most += LIBRARY_DESCRIPTORS }
+    rows.push((if linux { 7 } else { 8 }, most))
+    let good = true
+    for row in rows {
+        // The hard limit of processor time kills. A second above it, the soft one says what happened.
+        let pair: [u64; 2] = [row.1, if row.0 == 0 { row.1 + 1 } else { row.1 }]
+        // macOS refuses a limit of the address space.
+        if Kernel.cfs_limit(row.0, mut pair) != 0 && (linux || row.0 != 5) { good = false }
+    }
+    good
+}
+
+/// Landlock: from here on only the named files open. Gives its version, zero where the kernel has none.
+priv fn confine_files(want: Confinement, program: str) -> u64 needs { Kernel } fails { Failure } {
+    let version: u64 = match (try linux_try((444, 444), 0, 0, 1, 0)) {
+        .Ok(n) => n.to_u64()
+        // ENOSYS and EOPNOTSUPP: not built, or switched off.
+        .Err(std.os.Errno { code }) => if code == 38 || code == 95 { return 0 } else { fail no_way("Landlock", code) }
+    }
+    // Rights by version: 13 at first, then linking elsewhere, truncating, and controlling devices.
+    let all: u64 = 0x1fff | (if version >= 2 { 0x2000 } else { 0 }) | (if version >= 3 { 0x4000 } else { 0 }) | (if version >= 5 { 0x8000 } else { 0 })
+    let bytes = std.bytes.Bytes.with_capacity(24)
+    push_u64(mut bytes, all)
+    // TCP, version 4; signals and abstract sockets to processes outside, version 6.
+    push_u64(mut bytes, if version >= 4 && !want.network { 3 } else { 0 })
+    push_u64(mut bytes, if version >= 6 { 3 } else { 0 })
+    let size: u64 = if version >= 6 { 24 } else if version >= 4 { 16 } else { 8 }
+    let rules: u64 = match call_with((444, 444), bytes.view_of(), 0, [0, size, 0, 0]) {
+        .Ok(fd) => fd.to_u64()
+        .Err(code) => fail no_way("Landlock's rules", code)
+    }
+    if !(want.profile is .Program) { show_paths(rules, want, program, all)? }
+    let _ = linux_call((446, 446), rules, 0, 0, 0)?
+    let _ = linux_call((3, 57), rules, 0, 0, 0)?
+    version
+}
+
+/// All that `want` names, and what every program needs. `all` is what this kernel can judge.
+priv fn show_paths(rules: u64, want: Confinement, program: str, all: u64) needs { Kernel } fails { Failure } {
+    // Reading a file and listing a folder.
+    let read: u64 = 0xc
+    show_some(rules, SYSTEM_SHOWN, read)?
+    show_some(rules, PLAIN_DEVICES, 0x6)?
+    if want.profile is .Effects || want.graphics { show_some(rules, GRAPHICS_DEVICES, all & 0x800e)? }
+    if want.network { show_some(rules, NETWORK_SHOWN, read)? }
+    // Reading and running, for one program and what the kernel loads it with.
+    if want.profile is .Tool {
+        show_all(rules, [program.clone()], 0x5)?
+        show_some(rules, LOADERS, 0x5)?
+    }
+    show_all(rules, want.devices, all & 0x800e)?
+    show_all(rules, want.shown, read)?
+    // Everything but running programs and making or controlling devices.
+    show_all(rules, want.written, all & 0x77be)?
+}
+
+/// Those that this machine has.
+priv fn show_some(rules: u64, paths: [str], rights: u64) needs { Kernel } fails { Failure } {
+    for path in paths { let _ = show_path(rules, path, rights)? }
+}
+
+priv fn show_all(rules: u64, paths: Vec<str>, rights: u64) needs { Kernel } fails { Failure } {
+    for path in paths {
+        if !show_path(rules, path, rights)? { fail Failure { message: "cannot confine this helper: ${path} is missing" } }
+    }
+}
+
+/// Allows `rights` at `path` and below. False if there is nothing.
+priv fn show_path(rules: u64, path: str, rights: u64) -> bool needs { Kernel } fails { Failure } {
+    let name = std.bytes.Bytes.with_capacity(path.len() + 1)
+    name.push_str(path)
+    name.push_str("\0")
+    // openat with O_PATH and O_CLOEXEC, for a whole path.
+    let fd: u64 = match call_with((257, 56), name.view_of(), 1, [0xffff_ffff_ffff_ff9c, 0, 0x0028_0000, 0]) {
+        .Ok(n) => n.to_u64()
+        .Err(code) => if code == 2 || code == 20 || code == 13 { return false } else { fail no_way(path, code) }
+    }
+    let done = add_rule(rules, fd, rights)
+    // A single file takes only the rights that a file can have.
+    if done is .Err(22) { done = add_rule(rules, fd, rights & 0xc007) }
+    let _ = linux_call((3, 57), fd, 0, 0, 0)?
+    if done is .Err(code) { fail no_way(path, code) }
+    true
+}
+
+priv fn add_rule(rules: u64, fd: u64, rights: u64) -> Result<i64, i32> needs { Kernel } {
+    let bytes = std.bytes.Bytes.with_capacity(12)
+    push_u64(mut bytes, rights)
+    bytes.push_u32_le(fd.to_u32())
+    call_with((445, 445), bytes.view_of(), 2, [rules, 1, 0, 0])
+}
+
+priv fn push_u64(mut bytes: std.bytes.Bytes, value: u64) {
+    bytes.push_u32_le((value & 0xffff_ffff).to_u32())
+    bytes.push_u32_le((value >> 32).to_u32())
+}
+
+/// The last step: it also forbids the calls that the others need. False where the kernel has no filters.
+priv fn confine_calls(want: Confinement) -> bool needs { Kernel } fails { Failure } {
+    let filter = confine_filter(want, std.os.host_cpu() is .Aarch64, linux_call((39, 172), 0, 0, 0, 0)?.to_u32())
+    let count = filter.len() / 8
+    let code = Kernel.cfs_memory(1, filter.len())
+    if code == 0 { fail no_way("no memory", 12) }
+    let _ = Kernel.cfs_put(code, filter.view_of(), filter.len())
+    // struct sock_fprog: how many, and where.
+    let head = std.bytes.Bytes.with_capacity(16)
+    push_u64(mut head, count)
+    push_u64(mut head, code)
+    let done = call_with((317, 277), head.view_of(), 2, [1, 0, 0, 0])
+    match done {
+        .Ok(_) => true
+        // ENOSYS, and EINVAL from a kernel that has the call without filters.
+        .Err(why) => if why == 38 || why == 22 { false } else { fail no_way("its filter of system calls", why) }
+    }
+}

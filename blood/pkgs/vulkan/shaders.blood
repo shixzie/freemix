@@ -1,0 +1,29 @@
+namespace freemix.vulkan
+
+// The words of the shaders lie in shaders_spv.blood, which tools/vulkan_shaders.py writes from shaders/*.comp.
+// No shader is compiled while the program runs.
+
+priv fn vk_digit(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+/// Lines of hexadecimal bytes. A sign that does not belong there leaves nothing, which `kernel` refuses.
+priv fn vk_words(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let half: Option<u8> = .None
+    for b in std.bytes.of_str(text) {
+        if b == 10 { continue }
+        let .Some(d) = vk_digit(b) else { return [] }
+        if half is .Some(h) {
+            out.push(h << 4 | d)
+            half = .None
+        } else { half = .Some(d) }
+    }
+    if half is .Some(_) { return [] }
+    out
+}
+
+pub fn vulkan_invert_code() -> Vec<u8> { vk_words(INVERT_SPV) }
+pub fn vulkan_lut_code() -> Vec<u8> { vk_words(LUT_SPV) }

@@ -21,6 +21,9 @@ priv enum Turn {
     AntiTranspose
 }
 
+/// Whether rows become columns.
+priv fn Turn.sideways(t: Turn) -> bool { t is .Clockwise | .CounterClockwise | .Transpose | .AntiTranspose }
+
 priv fn turn_filter(t: Turn) -> str {
     match t {
         .Auto => "",
@@ -111,6 +114,9 @@ priv struct Picture {
 priv fn layout_filter(p: Picture, size: str) -> str {
     let bars = "pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0"
     let .Some(deep) = p.deep else { return "format=rgba,${bars}" }
+    // Bars are only there when a file changes its size halfway: `fills` saw none.
+    if deep.tight == .Some(.P010) { return "format=yuv420p10le,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black,format=p010le" }
+    if deep.tight == .Some(.P210) { return "format=yuv422p10le,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black,format=p210le" }
     if deep.rgb { "format=gbrap16le,${bars},format=rgba64le" } else { "format=yuva444p16le,${bars},format=ayuv64le" }
 }
 
@@ -130,7 +136,24 @@ priv fn picture_of(found: Streams, c: Canvas, tool: Deinterlacer) -> Picture {
     // FFmpeg's own turn would come first and spoil the fields.
     let fields: Fields = if found.turn == .Auto && found.turned { .Whole } else { found.fields }
     Picture { turn: found.turn, fields, deinterlacer: tool, both: doubled(c, found.frame_rate),
-        deep: if c.deep { found.deep } else { .None } }
+        deep: if c.deep { deep_of(found, c) } else { .None } }
+}
+
+/// What the pipe carries: no more than the stream has, unless the bars around the picture need alpha.
+priv fn deep_of(found: Streams, c: Canvas) -> Option<freemix.video.DeepSignal> {
+    let .Some(signal) = found.deep else { return .None }
+    if fills(found, c) { signal.tight = found.tight }
+    .Some(signal)
+}
+
+/// Whether the upright picture covers the canvas to the last pixel. An odd canvas has half a chroma sample.
+priv fn fills(found: Streams, c: Canvas) -> bool {
+    if found.width == 0 || found.height == 0 || c.width % 2 == 1 || c.height % 2 == 1 { return false }
+    if found.turned && found.turn == .Auto { return false }
+    let wide = found.width * found.sar_num
+    if wide % found.sar_den != 0 { return false }
+    let (w, h) = if found.turn.sideways() { (found.height, wide / found.sar_den) } else { (wide / found.sar_den, found.height) }
+    w * c.height == h * c.width
 }
 
 /// Every picture of an interlaced stream is treated, because not every decoder flags its frames.

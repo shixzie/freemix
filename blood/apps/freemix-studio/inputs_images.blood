@@ -20,6 +20,7 @@ priv struct ImageOptions {
     seed: str = ""
     repeat: bool = true
     motion: SlideMotion = SlideMotion.Still
+    thumbnails: freemix.protocol.WireSlideThumbnails = freemix.protocol.WireSlideThumbnails.Auto
 }
 
 priv fn is_image_kind(kind: str) -> bool { kind == "sequence" || is_slides_kind(kind) }
@@ -115,7 +116,7 @@ priv fn composed_images(kind: str, value: str, o: ImageOptions) -> Result<freemi
         .List { uris }
     }
     let config = freemix.protocol.WireSlideshow { images, slide_frames, transition: o.transition, transition_frames
-        order: if o.shuffle { .Shuffle { seed } } else { .Listed }, repeat: o.repeat, fit: o.fit, moves: slide_moves(o.motion) }
+        order: if o.shuffle { .Shuffle { seed } } else { .Listed }, repeat: o.repeat, fit: o.fit, moves: slide_moves(o.motion), thumbnails: o.thumbnails }
     if config.is_valid() { .Ok(.Slideshow { config }) } else { .Err(image_help(kind)) }
 }
 
@@ -146,6 +147,7 @@ priv fn source_summary(source: freemix.protocol.WireInputSource) -> str {
         .Replay => "Replay deck / repetición",
         .ProgramFeed => "Program, previous frame / Programa, fotograma anterior",
         .PreviewFeed => "Preview, previous frame / Previo, fotograma anterior",
+        .Virtual { input } => "virtual input of ${input.value} / entrada virtual de ${input.value}",
         .Scene { scene } => "scene ${scene.value} / escena ${scene.value}",
         .Admitted { admission } => "admitted source ${admission} / fuente admitida ${admission}",
     }

@@ -143,6 +143,8 @@ pub struct ControlCore {
     /// Process-local capability and tally. Neither belongs in a project file.
     priv recorded_replay: Option<RecordedReplay> = .None
     priv native_inputs: Option<Vec<freemix.types.InputId>> = .None
+    /// The histories that the host keeps for delays. None where it plays no media.
+    priv delay_rooms: Option<Vec<DelayRoom>> = .None
     /// What this station admitted while it runs.
     priv admitted: Vec<AdmittedSource> = []
     /// What the host last read for a clock command's time zone.

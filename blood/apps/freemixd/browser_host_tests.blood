@@ -83,6 +83,8 @@ priv fn page_launch(p: freemix.model.Project, more: Vec<str>) -> freemix.browser
     take_browser_options(words)?.1
 }
 
+priv fn page_places() -> BrowserPlaces { BrowserPlaces { space: "/state/pages/show", sound: .Some("unix:/run/user/7/pulse/native") } }
+
 priv fn page_files() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/tools")?
     std.sys.Fs.make_dir_all("/show.freemix")?
@@ -104,7 +106,7 @@ priv fn page_config(p: freemix.model.Project) -> freemix.daemon_arguments.Daemon
 priv fn page_refusal(launch: freemix.browser.BrowserLaunch, p: freemix.model.Project,
     c: freemix.daemon_arguments.DaemonConfig) -> str needs { std.sys.Fs } fails { freemix.engine.EngineLoadError } {
     let show = freemix.engine.from_project(p)?
-    match (try prepare_browser(launch, show, p, .Some(c.clone()))) {
+    match (try prepare_browser(launch, show, p, .Some(c.clone()), page_places())) {
         .Ok(_) => "",
         .Err(e) => e.message.clone(),
     }
@@ -125,14 +127,24 @@ priv fn page_frame(sequence: u64, red: u8) -> Vec<u8> {
     freemix.browser.browser_record(freemix.browser.BROWSER_IN_FRAME, 1, body)
 }
 
+/// Records of at most 4,000 frames, as a helper sends them.
 priv fn page_sound(frames: u64) -> Vec<u8> {
-    let body: Vec<u8> = []
-    body.push_u64_le(0)
-    body.push_u64_le(0)
-    body.push_u32_le(48_000)
-    body.push_u32_le(2)
-    for _ in 0..frames * 2 { body.push_u32_le(0.25f32.to_bits()) }
-    freemix.browser.browser_record(freemix.browser.BROWSER_IN_AUDIO, 1, body)
+    let out: Vec<u8> = []
+    let sent: u64 = 0
+    let sequence: u64 = 0
+    while sent < frames {
+        let n = std.num.min<u64>(frames - sent, 4_000)
+        let body: Vec<u8> = []
+        body.push_u64_le(sequence)
+        body.push_u64_le(sent * 1_000_000_000 / 48_000)
+        body.push_u32_le(48_000)
+        body.push_u32_le(2)
+        for _ in 0..n * 2 { body.push_u32_le(0.25f32.to_bits()) }
+        out.push_bytes(freemix.browser.browser_record(freemix.browser.BROWSER_IN_AUDIO, 1, body))
+        sent += n
+        sequence += 1
+    }
+    out
 }
 
 priv fn page_turns(mut desk: BrowserDesk, now_ms: u64) needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } {
@@ -196,7 +208,7 @@ test "browser host: a bound page reaches the show, takes operator actions and lo
         let id = p.inputs[2].id
         let show = freemix.engine.from_project(p)?
         let launch = page_launch(p, ["--browser-page-file", "${id.value}=/tools/page", "--browser-options", "${id.value}=audio,interactive"])?
-        let desk = prepare_browser(launch, show, p, .Some(page_config(p)))?
+        let desk = prepare_browser(launch, show, p, .Some(page_config(p)), page_places())?
         let ticket = input_ticket(show.inputs[2])
         assert browser_provides(desk, ticket)? && !browser_provides(desk, input_ticket(show.inputs[0]))?
         page_turns(mut desk, 0)
@@ -212,7 +224,7 @@ test "browser host: a bound page reaches the show, takes operator actions and lo
         PageStage.say(1, freemix.browser.browser_record(freemix.browser.BROWSER_IN_READY, 0, page_words([1, 31])))
         page_turns(mut desk, 10)
         assert std.text.from_utf8_lossy(PageStage.child(1).heard.view_of()).contains("https://overlay.example/live?token=hidden")
-        PageStage.say(1, page_sound(3_000))
+        PageStage.say(1, page_sound(8_000))
         PageStage.say(1, page_frame(0, 77))
         page_turns(mut desk, 20)
         browser_tick(mut desk, show, [], 1_600, 33, mut frames, mut blocks)
@@ -292,7 +304,7 @@ test "browser routing: only the helper acquires a page, and its grant ends befor
         let show = freemix.engine.from_project(p)?
         let live = test_roster(p)?
         let launch = page_launch(p, ["--browser-options", "${id.value}=audio"])?
-        live.browser = prepare_browser(launch, show, p, .Some(config.clone()))?
+        live.browser = prepare_browser(launch, show, p, .Some(config.clone()), page_places())?
         validate_grants(config, p)?
         prepare_inputs(mut live, mut show, p, config)?
         assert live.feeds.is_empty() && ReaderLog.opened() == 0
@@ -301,7 +313,7 @@ test "browser routing: only the helper acquires a page, and its grant ends befor
         assert PageStage.count() == 1
         PageStage.say(1, freemix.browser.browser_record(freemix.browser.BROWSER_IN_READY, 0, page_words([1, 31])))
         page_turns(mut live.browser, 10)
-        PageStage.say(1, page_sound(3_000))
+        PageStage.say(1, page_sound(8_000))
         PageStage.say(1, page_frame(0, 77))
         page_turns(mut live.browser, 20)
         let (count, blocks, _) = gather_sources(mut live, show, p, 33)
@@ -327,7 +339,7 @@ test "browser host: an edited address revokes the page, and shutdown ends a runn
         let frames: Vec<freemix.render.SourceFrame> = []
         let blocks: Vec<freemix.live_audio.SourceBlock> = []
         for edited in [true, false] {
-            let desk = prepare_browser(page_launch(p, [])?, show, p, .Some(page_config(p)))?
+            let desk = prepare_browser(page_launch(p, [])?, show, p, .Some(page_config(p)), page_places())?
             browser_tick(mut desk, show, [], 1_600, 0, mut frames, mut blocks)
             page_turns(mut desk, 0)
             let child = PageStage.count()
@@ -355,7 +367,7 @@ test "browser host: a page that failed leaves the screen while it starts again, 
             let p = page_project()?
             p.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: PAGE_URL.clone(), loss_slate: slate } }
             let show = freemix.engine.from_project(p)?
-            let desk = prepare_browser(page_launch(p, [])?, show, p, .Some(page_config(p)))?
+            let desk = prepare_browser(page_launch(p, [])?, show, p, .Some(page_config(p)), page_places())?
             let frames: Vec<freemix.render.SourceFrame> = []
             let blocks: Vec<freemix.live_audio.SourceBlock> = []
             browser_tick(mut desk, show, [], 1_600, 0, mut frames, mut blocks)
@@ -379,5 +391,28 @@ test "browser host: a page that failed leaves the screen while it starts again, 
             assert PageStage.count() == 2 && describe_browser(desk)[0].state == "buffering" && frames.is_empty() == slate
             assert close_browser(mut desk)
         } }
+    }
+}
+
+test "browser host: what a page keeps lies in the user's state folder, and a copy of the show starts signed out" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("fm-pages")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        let state = "${root}/state/freemix"
+        let show = "${root}/show"
+        for folder in ["${root}/show", "${root}/copy"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write_atomic("${show}/project.json", b"{}")?
+        let p = page_project()?
+        let one = profile_space(.Some("${root}/state/freemix"), show, p)?
+        assert one.starts_with("${state}/pages/") && one == profile_space(.Some("${root}/state/freemix"), show, p)? && std.sys.Fs.stat(one)?.mode & 0o777 == 0o700
+        // Under a usual home folder this leaves room for a socket's path.
+        assert one.len() - state.len() == "/pages/".len() + 12
+        let other = p.clone()
+        other.id.value += 1
+        assert profile_space(.Some("${root}/state/freemix"), "${root}/copy", p)? != one && profile_space(.Some("${root}/state/freemix"), show, other)? != one
+        // A state folder inside the project would travel with it after all.
+        assert (try profile_space(.Some("${show}/state"), show, p)) is .Err(e) && e.message.contains("outside the project")
+        assert (try profile_space(.None, show, p)) is .Err(e) && e.message.contains("XDG_STATE_HOME")
     }
 }

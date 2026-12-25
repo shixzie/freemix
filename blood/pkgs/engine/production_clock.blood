@@ -423,6 +423,11 @@ priv fn clock_reading(show: ShowState, clock: ShowClock, host_ms: Option<i64>) -
             phase = now
             value = at
         },
+        .Stream { target } => {
+            let (now, at) = recording_reading(show, .Stream(target))
+            phase = now
+            value = at
+        },
         .IsoTake => {
             let (now, at) = recording_reading(show, .Iso)
             phase = now

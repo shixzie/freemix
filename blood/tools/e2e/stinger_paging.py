@@ -304,4 +304,5 @@ def main():
         raise SystemExit(f"FAIL {len(FAILED)}: {FAILED}")
 
 
-main()
+if __name__ == "__main__":
+    main()

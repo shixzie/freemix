@@ -1,23 +1,7 @@
 namespace freemix.server
 
-/// The daemon owns the recording grants. A session can address only a run
-/// and take, never a destination. Only the authority may reserve a command.
-pub service IsoHost default IsoHost.Unavailable {
-    fn read_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoDeskRequest)
-        -> Option<Result<freemix.protocol.IsoDeskStatus, freemix.protocol.CommandResult>>
-    fn control_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoControlRequest, now_ms: u64)
-        -> Option<freemix.protocol.CommandResult>
-}
-
-pub layer IsoHost.Unavailable: IsoHost {
-    fn read_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoDeskRequest)
-        -> Option<Result<freemix.protocol.IsoDeskStatus, freemix.protocol.CommandResult>> { .None }
-    fn control_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoControlRequest, now_ms: u64)
-        -> Option<freemix.protocol.CommandResult> { .None }
-}
-
 priv fn dispatch_iso_status(mut core: ServerCore, index: u64, session: u64,
-    request: freemix.protocol.IsoDeskRequest, now_ms: u64) -> SubmitReport needs { IsoHost } {
+    request: freemix.protocol.IsoDeskRequest, now_ms: u64) -> SubmitReport needs { ShowHost } {
     let id = request.request_id
     if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
         return dispatch_report(core, session, outcome, false)
@@ -26,7 +10,7 @@ priv fn dispatch_iso_status(mut core: ServerCore, index: u64, session: u64,
         return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
     }
     caller.web = caller.web || core.sessions[index].web
-    let .Some(answer) = IsoHost.read_iso(caller, request) else {
+    let .Some(answer) = ShowHost.read_iso(caller, request) else {
         return media_refusal(mut core, index, session, id, "unavailable", "no ISO service", now_ms)
     }
     let status = match answer {
@@ -44,7 +28,7 @@ priv fn dispatch_iso_status(mut core: ServerCore, index: u64, session: u64,
 }
 
 priv fn dispatch_iso_control(mut core: ServerCore, index: u64, session: u64,
-    request: freemix.protocol.IsoControlRequest, now_ms: u64) -> SubmitReport needs { IsoHost } {
+    request: freemix.protocol.IsoControlRequest, now_ms: u64) -> SubmitReport needs { ShowHost } {
     let id = request.request_id
     let revision = core.sessions[index].current_revision
     let .Some(caller) = core.sessions[index].caller else {
@@ -65,7 +49,7 @@ priv fn dispatch_iso_control(mut core: ServerCore, index: u64, session: u64,
     let result = if !allowed {
         rejected_command_result(id, "forbidden", "not authorized to record", revision, false, .Some(.PermissionDenied))
     } else {
-        IsoHost.control_iso(caller, request, now_ms) ?? rejected_command_result(
+        ShowHost.control_iso(caller, request, now_ms) ?? rejected_command_result(
             id, "unavailable", "no ISO service", revision, false, .Some(.Unavailable))
     }
     let _ = enqueue_command_result_at(mut core, index, result, now_ms)

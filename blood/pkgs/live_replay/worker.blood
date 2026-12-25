@@ -17,6 +17,13 @@ priv struct Worker {
     rates: Vec<CameraRate>
     rate: TickRate
     tick: u64 = 0
+    /// Ticks that a deck still has to make so that it is ahead of the show, and whether it moves already.
+    owed_a: u64 = 0
+    owed_b: u64 = 0
+    led_a: bool = false
+    led_b: bool = false
+    /// Size of the last picture that a deck read.
+    picture_bytes: u64 = 0
     a: Player = Player {}
     b: Player = Player {}
     /// Pitch-corrected sound of each deck. Kept through a `Player` reset so that playlist entries blend.
@@ -26,6 +33,8 @@ priv struct Worker {
     unsaved: bool = false
     retry_ns: u64 = 0
     skipped: u64 = 0
+    /// Store time of the last picture that found the store full of what is kept.
+    full_ns: Option<i64> = .None
     published_ns: u64 = 0
     player_a: ReplayPlayer = ReplayPlayer {}
     player_b: ReplayPlayer = ReplayPlayer {}
@@ -36,6 +45,9 @@ priv struct Worker {
     captures_ns: u64 = 0
     followed: Vec<Followed> = []
     decoding: Decoding = Decoding {}
+    /// A writer waits for the disk instead of this worker.
+    away: bool = false
+    disk: DiskWork = DiskWork {}
     /// Events whose newest media is still being written.
     closing: Vec<freemix.replay.EventId> = []
     jobs: Vec<JobNote>
@@ -97,6 +109,10 @@ priv fn mount_worker(c: LiveReplayConfig) -> Worker
     w
 }
 
+priv fn note_rates(mut w: Worker, f: ReplayInput) {
+    for rate in mut w.rates { if rate.id == f.camera { note_rate(mut rate, f) } }
+}
+
 /// Records one frame and says what became of it.
 priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
     needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
@@ -119,6 +135,7 @@ priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
             }
             w.sequences[i] = .Some(f.source_sequence)
         }
+        reserve_ahead(mut w, at_ns)
         reserve_edge(mut w.edge, at_ns)?
         let got = try {
             w.store.capture(freemix.replay_io.ReplayFrameInfo {
@@ -126,11 +143,8 @@ priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
                 source_sequence: f.source_sequence, source_frame: f.source_frame
             }, f.rgba.view_of(), f.audio.view_of())?
         } catch { error => fail LiveReplayError.Store { error } }
-        if got is .Stored { .. } {
-            for rate in mut w.rates {
-                if rate.id == f.camera { note_rate(mut rate, f) }
-            }
-        }
+        if got is .Stored { .. } { note_rates(mut w, f) }
+        if got is .Full { w.full_ns = .Some(at_ns) }
         Result<CaptureNote, LiveReplayError>.Ok(if got is .Full { .Full } else { .Stored })
     } catch { e => Result<CaptureNote, LiveReplayError>.Err(e) }
     match result {
@@ -189,7 +203,10 @@ priv fn play_deck(mut w: Worker, id: freemix.replay.ReplayChannelId, count: u64,
             p.seen = .Some((c.angle.value, shown))
             let raw = std.bytes.Bytes.new()
             match (try w.store.frame_at(c.angle, c.cursor_ns, mut raw)) {
-                .Ok(frame) => { out.picture = .Some(ReplayPicture { frame, rgba: std.bytes.Bytes.into_vec(move raw) }) }
+                .Ok(frame) => {
+                    w.picture_bytes = frame.width * frame.height * 4
+                    out.picture = .Some(ReplayPicture { frame, rgba: std.bytes.Bytes.into_vec(move raw) })
+                }
                 .Err(e) => ReplayFeed.fault("deck picture: ${e}"),
             }
         }
@@ -220,33 +237,82 @@ priv fn play_decks(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } 
         w.tick = due - 1
     }
     for t in w.tick + 1..=due {
-        let elapsed = tick_ns(w.rate, t) - tick_ns(w.rate, t - 1)
-        let count = tick_sample(w.rate, t) - tick_sample(w.rate, t - 1)
-        // A deck whose recording is not decoded that far stands still, and a linked one with it.
-        let hold_a = deck_waits(mut w, w.decks.a, count)
-        let hold_b = deck_waits(mut w, w.decks.b, count)
-        if w.decks.linked && (hold_a || hold_b) {
-            hold_a = true
-            hold_b = true
-        }
         // As many pictures of late ticks as the desk keeps.
-        let picture = t + WAITING_TICKS > due
-        let a: Option<ReplayOutput> = if hold_a { .None } else { play_deck(mut w, .A, count, picture) }
-        let b: Option<ReplayOutput> = if hold_b { .None } else { play_deck(mut w, .B, count, picture) }
-        let live = w.store.live_edge_ns() ?? w.start_ns
-        let a_plays = plays_on(w.decks.a)
-        let b_plays = plays_on(w.decks.b)
-        // Linked decks move together.
-        if !hold_a { freemix.replay.ReplayDecks.advance(mut w.decks, .A, elapsed, live) }
-        if !w.decks.linked && !hold_b { freemix.replay.ReplayDecks.advance(mut w.decks, .B, elapsed, live) }
-        if (a_plays || w.decks.a.transport == .Shuttle) && !hold_a { reach_frame(w.store.timeline, mut w.decks.a) }
-        if (b_plays || w.decks.b.transport == .Shuttle) && !hold_b { reach_frame(w.store.timeline, mut w.decks.b) }
-        w.a.expect_ns = w.decks.a.cursor_ns
-        w.b.expect_ns = w.decks.b.cursor_ns
-        settle_ends(mut w, a_plays && w.decks.a.transport == .Paused, b_plays && w.decks.b.transport == .Paused)
-        ReplayFeed.present(desk_state(w), move a, move b)
+        let (held_a, held_b) = tick_decks(mut w, t, t + WAITING_TICKS > due, true, true)
+        if held_a { w.owed_a += 1 }
+        if held_b { w.owed_b += 1 }
     }
     w.tick = due
+}
+
+/// One tick of the decks that run. Says which of them stood still for want of a decoded frame. Linked decks run
+/// together.
+priv fn tick_decks(mut w: Worker, t: u64, picture: bool, run_a: bool, run_b: bool) -> (bool, bool) needs { ReplayFeed, std.sys.Fs } {
+    let elapsed = tick_ns(w.rate, t) - tick_ns(w.rate, t - 1)
+    let count = tick_sample(w.rate, t) - tick_sample(w.rate, t - 1)
+    // A deck whose recording is not decoded that far stands still, and a linked one with it.
+    let hold_a = run_a && deck_waits(mut w, w.decks.a, count)
+    let hold_b = run_b && deck_waits(mut w, w.decks.b, count)
+    if w.decks.linked && (hold_a || hold_b) {
+        hold_a = true
+        hold_b = true
+    }
+    let go_a = run_a && !hold_a
+    let go_b = run_b && !hold_b
+    let a: Option<ReplayOutput> = if go_a { play_deck(mut w, .A, count, picture) } else { .None }
+    let b: Option<ReplayOutput> = if go_b { play_deck(mut w, .B, count, picture) } else { .None }
+    let live = w.store.live_edge_ns() ?? w.start_ns
+    let a_plays = plays_on(w.decks.a)
+    let b_plays = plays_on(w.decks.b)
+    // Linked decks move together.
+    if go_a { freemix.replay.ReplayDecks.advance(mut w.decks, .A, elapsed, live) }
+    if !w.decks.linked && go_b { freemix.replay.ReplayDecks.advance(mut w.decks, .B, elapsed, live) }
+    if (a_plays || w.decks.a.transport == .Shuttle) && go_a { reach_frame(w.store.timeline, mut w.decks.a) }
+    if (b_plays || w.decks.b.transport == .Shuttle) && go_b { reach_frame(w.store.timeline, mut w.decks.b) }
+    w.a.expect_ns = w.decks.a.cursor_ns
+    w.b.expect_ns = w.decks.b.cursor_ns
+    settle_ends(mut w, a_plays && w.decks.a.transport == .Paused, b_plays && w.decks.b.transport == .Paused)
+    ReplayFeed.present(desk_state(w), move a, move b)
+    (hold_a, hold_b)
+}
+
+/// Finishing a stored segment waits for the disk, often for longer than a picture lasts. So a deck that moves is
+/// this far ahead of the show, whose desk hands out one tick at a time.
+priv const LEAD_NS: u64 = 100_000_000
+/// Pictures of one deck's lead at most.
+priv const LEAD_BYTES: u64 = 67_108_864
+
+priv fn lead_ticks(w: Worker) -> u64 {
+    let most = std.num.min<u64>(LEAD_BYTES / std.num.max<u64>(w.picture_bytes, 1), WAITING_TICKS - 2)
+    std.num.max<u64>(1, std.num.min<u64>(most, (LEAD_NS * w.rate.num + 1_000_000_000 * w.rate.den - 1) / (1_000_000_000 * w.rate.den)))
+}
+
+priv fn moves(c: freemix.replay.ReplayChannel) -> bool {
+    cued(c) is .Some(_) && c.rate.permille != 0 && (c.transport == .Playing || c.transport == .Shuttle)
+}
+
+/// Makes the ticks that a deck owes: its lead when it begins to move, and those for which it had no decoded frame.
+priv fn lead_decks(mut w: Worker) needs { ReplayFeed, std.sys.Fs } {
+    let lead = lead_ticks(w)
+    let begins_a = moves(w.decks.a) && !w.led_a
+    let begins_b = moves(w.decks.b) && !w.led_b
+    if begins_a || (w.decks.linked && begins_b) { w.owed_a = lead }
+    if begins_b || (w.decks.linked && begins_a) { w.owed_b = lead }
+    while true {
+        w.led_a = moves(w.decks.a)
+        w.led_b = moves(w.decks.b)
+        if !w.led_a { w.owed_a = 0 }
+        if !w.led_b { w.owed_b = 0 }
+        w.owed_a = std.num.min<u64>(w.owed_a, lead)
+        w.owed_b = std.num.min<u64>(w.owed_b, lead)
+        let a = w.owed_a > 0 || (w.decks.linked && w.owed_b > 0)
+        let b = w.owed_b > 0 || (w.decks.linked && w.owed_a > 0)
+        if !a && !b { return }
+        let (held_a, held_b) = tick_decks(mut w, w.tick + 1, true, a, b)
+        if a && !held_a { w.owed_a = w.owed_a.saturating_sub(1) }
+        if b && !held_b { w.owed_b = w.owed_b.saturating_sub(1) }
+        if (!a || held_a) && (!b || held_b) { return }
+    }
 }
 
 /// Drops events from `closing` once every file they use is finished.
@@ -286,16 +352,22 @@ priv fn source_infos(w: Worker) -> Vec<ReplaySourceInfo> {
     out
 }
 
-priv fn note_library(mut w: Worker) needs { ReplayFeed, std.sys.Fs } {
+priv fn export_infos(w: Worker) -> Vec<ReplayExportInfo> needs { std.sys.Fs } {
     let exports: Vec<ReplayExportInfo> = []
     for j in w.store.state.exports.jobs {
         let info = ReplayExportInfo { job: j.id, path: j.output_path.clone(), state: j.state.clone(), progress: j.progress() }
+        if w.exporter.is_unsaved(j.id) { info.state = .Running }
         for n in w.jobs { if n.job == j.id.value { info.reel = .Some(freemix.replay.ReelId { value: n.reel }) } }
-        if j.state == .Completed && (try check_export_location(w.config.export_dir, j.output_path)).is_ok() {
+        if info.state == .Completed && (try check_export_location(w.config.export_dir, j.output_path)).is_ok() {
             if (try std.sys.Fs.lstat(j.output_path)) is .Ok(s) && s.kind == .File { info.bytes = .Some(s.len) }
         }
         exports.push(move info)
     }
+    exports
+}
+
+priv fn note_library(mut w: Worker) needs { ReplayFeed, std.sys.Fs } {
+    let exports = export_infos(w)
     let incomplete = w.mount.state.events_missing_media.clone()
     for id in w.closing { incomplete.push(id) }
     let news = LibraryNews {
@@ -363,10 +435,11 @@ priv fn export_some(mut w: Worker) -> bool
 }
 
 priv fn save_again(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } {
-    if !w.unsaved || now_ns < w.retry_ns { return }
+    if !w.unsaved || now_ns < w.retry_ns || w.store.is_saving() { return }
     w.retry_ns = now_ns + 1_000_000_000
     match (try w.store.save()) {
-        .Ok(_) => { w.unsaved = false },
+        // The writer's result tells.
+        .Ok(_) => { if !w.away { w.unsaved = false } },
         .Err(e) => ReplayFeed.fault("save: ${e}"),
     }
 }
@@ -384,12 +457,13 @@ priv fn take_item(mut w: Worker, item: Item, now_ns: u64)
                 w.captures_ns = 0
                 return serve_captures(mut w, now_ns)
             }
-            let answer: ReplayAnswer = match (try act_on(mut w, r.action)) { .Ok(d) => .Done(d), .Err(e) => .Failed(e) }
+            let before = disk_before(w)
+            let result: ReplayAnswer = match (try act_on(mut w, r.action)) { .Ok(d) => .Done(d), .Err(e) => .Failed(e) }
             ReplayFeed.present(desk_state(w), .None, .None)
             w.stale = true
             // Whoever sees the answer also sees its effect in `health` and `library`.
             report_view(mut w, now_ns, true)
-            ReplayFeed.finish(r.ticket, answer)
+            answer(mut w, r.ticket, result, before)
         }
     }
 }
@@ -398,9 +472,18 @@ priv fn take_item(mut w: Worker, item: Item, now_ns: u64)
 priv fn take_turn(mut w: Worker) -> u64
     needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
     let taken: u64 = 0
+    if !w.away && ReplayFeed.has_disk_writer() {
+        w.away = true
+        w.store.hand_off(true)
+    }
     while taken < 32 {
         let now = std.sys.Clock.now()
         play_decks(mut w, now)
+        lead_decks(mut w)
+        if w.away {
+            send_disk(mut w, now)
+            follow_disk(mut w, now)
+        }
         let .Some(item) = ReplayFeed.next() else { break }
         take_item(mut w, item, now)
         taken += 1
@@ -420,6 +503,7 @@ priv fn take_turn(mut w: Worker) -> u64
     let moved = false
     if ReplayFeed.relaxed() && has_export(w) { moved = export_some(mut w) }
     report_view(mut w, now, false)
+    if w.away { send_disk(mut w, now) }
     if taken == 32 || moved { return 0 }
     if busy { return 2_000_000 }
     if cued(w.decks.a) is .Some(_) || cued(w.decks.b) is .Some(_) {
@@ -434,7 +518,7 @@ priv const SHEET_EVENTS: u64 = 64
 
 /// A library file that is mostly about what is gone is written anew, which nobody should have to wait for.
 priv fn tidy_when_idle(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } {
-    if now_ns < w.tidy_ns || has_export(w) || w.unsaved || !w.captures.is_empty() { return }
+    if now_ns < w.tidy_ns || has_export(w) || w.unsaved || w.store.is_saving() || !w.captures.is_empty() { return }
     if cued(w.decks.a) is .Some(_) || cued(w.decks.b) is .Some(_) { return }
     if (try w.store.tidy_library(20_000)) is .Err(e) {
         ReplayFeed.fault("library: ${e}")
@@ -444,7 +528,7 @@ priv fn tidy_when_idle(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.F
 
 priv fn has_export(w: Worker) -> bool {
     for j in w.store.state.exports.jobs { if !j.state.is_terminal() { return true } }
-    false
+    w.exporter.is_landing()
 }
 
 /// Records what is still queued within the drain time, then finishes files and state.
@@ -458,7 +542,14 @@ priv fn stop_worker(mut w: Worker)
     }
     ReplayFeed.abandon()
     for c in std.mem.take(mut w.captures) { ReplayFeed.finish(c.ticket, .Failed(.NotRunning)) }
-    w.exporter.close()
+    w.exporter.close(mut w.store)
+    if w.away {
+        settle_disk(mut w, std.sys.Clock.now())
+        w.store.hand_off(false)
+        w.away = false
+        // A movie that got its name meanwhile is saved as completed.
+        if (try w.exporter.follow_landing(mut w.store)) is .Err(e) { ReplayFeed.fault("export: ${e}") }
+    }
     ReplayFeed.clear(.A)
     ReplayFeed.clear(.B)
     w.store.want_sheets()
@@ -490,6 +581,9 @@ priv fn serve_quad(c: LiveReplayConfig)
         ReplayFeed.publish(ReplayView { free_bytes: freemix.live_sink.Volume.available(c.store.dir), storage_low: true })
         fail e
     }
+    // Looks for the encoders now, which takes half a second, and not when an export begins beside a playing deck.
+    // lint-ignore silent_try_discard -- the export that needs the encoders asks again and says what is wrong with them
+    let _ = try freemix.live_sink.Sinks.probe()
     let w = mount_worker(c)?
     ReplayFeed.present(desk_state(w), .None, .None)
     if !w.resume_note.is_empty() { ReplayFeed.fault(w.resume_note) }
@@ -537,6 +631,7 @@ pub fn run_live_replay_quad()
         served
     } catch { e => Result<(), LiveReplayError>.Err(e) }
     ReplayFeed.abandon()
+    ReplayFeed.disk_close()
     if done is .Err(e) {
         ReplayFeed.fault("${e}")
         ReplayFeed.enter(.Failed)

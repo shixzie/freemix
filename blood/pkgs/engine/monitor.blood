@@ -70,7 +70,7 @@ pub fn check_monitor(show: ShowState, edit: MonitorEdit) -> Result<(), freemix.c
             }
             if !known { return .Err(reject_not_found("source", "unknown_source", "the show has no such bus, mix or output")) }
         },
-        .Level { gain_millidb } => if gain_millidb < freemix.audio.MIN_GAIN_MILLIDB || gain_millidb > freemix.audio.MAX_GAIN_MILLIDB {
+        .Level { gain_millidb } => if gain_millidb < MIN_GAIN_MILLIDB || gain_millidb > MAX_GAIN_MILLIDB {
             return .Err(reject_invalid("gain_millidb", "out_of_range", "the monitor level is -96 to 12 dB"))
         },
         .Cue { input, on: true } => {

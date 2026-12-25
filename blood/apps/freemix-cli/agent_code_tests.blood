@@ -138,14 +138,14 @@ priv fn ct_fails(code: str, part: str) needs { std.r#test.Asserts } {
 }
 
 test "agent code: the example reads, decides and returns only what was asked for" {
-    let report = ct_report("const s = await fm.show.get({}); const inputs = await fm.inputs.list({limit:5}); return {program:s.program,first:inputs.items[0].name};")
+    let report = ct_report("const s = await tools.show.get({}); const inputs = await tools.inputs.list({limit:5}); return {program:s.program,first:inputs.items[0].name};")
     assert report.answer == "{\"result\":{\"program\":2,\"first\":\"Wide\"},\"completed\":[],\"calls\":2}"
     assert report.checks == ["show.get()", "inputs.list(limit)"]
     assert report.sent == ["show.get {}", "inputs.list {\"limit\":5}"]
 }
 
 test "agent code: a change is sent once with exact values and its receipt comes back" {
-    let report = ct_report("const s = await fm.show.get()\nconst { items } = await fm.inputs.list({})\nawait fm.mix.cut({ input: items[1].id, revision: s.revision + 1 })\nreturn s.name")
+    let report = ct_report("const s = await tools.show.get()\nconst { items } = await tools.inputs.list({})\nawait tools.mix.cut({ input: items[1].id, revision: s.revision + 1 })\nreturn s.name")
     assert report.answer == "{\"result\":\"Late \\\"Show\\\"\",\"completed\":[{\"revision\":8}],\"calls\":3}"
     assert report.sent[2] == "mix.cut {\"input\":9007199254740993,\"revision\":8}"
 }
@@ -173,7 +173,7 @@ test "agent code: operators follow JavaScript" {
 }
 
 test "agent code: members, chains and names" {
-    let lead = "const s = await fm.show.get({}); const {items: rows, total} = await fm.inputs.list({}); "
+    let lead = "const s = await tools.show.get({}); const {items: rows, total} = await tools.inputs.list({}); "
     ct_is("${lead}return [s.length, s['program'], rows.length, rows[9], rows[-1], rows.at(-1).id, rows[1].name.length, total]", "[\"wide\",2,3,null,null,3,9,3]")
     ct_is("${lead}return [s.preview?.id, s.preview?.a.b[0].c.map(x => x.y), s?.program, (s.preview?.id) ?? 4, s.none?.[0]]", "[null,null,2,4,null]")
     ct_is("${lead}return rows[0].gain", "-3.50")
@@ -185,7 +185,7 @@ test "agent code: members, chains and names" {
 }
 
 test "agent code: list and text methods" {
-    let lead = "const {items} = await fm.inputs.list({}); "
+    let lead = "const {items} = await tools.inputs.list({}); "
     ct_is("${lead}return items.filter(i => i.live && i.gain > 0).map((i, n) => ({n, name: i.name}))", "[{\"n\":0,\"name\":\"Slides\"}]")
     ct_is("${lead}return [items.find(i => i.id === 3).name, items.find(i => i.id === 4), items.findIndex(i => !i.live), items.findIndex(i => i.id === 0)]", "[\"Slides\",null,1,-1]")
     ct_is("${lead}return [items.some(i => i.tag === 'b'), items.every(i => i.live), [].every(x => x), [].some(x => x)]", "[true,false,true,false]")
@@ -196,12 +196,12 @@ test "agent code: list and text methods" {
 }
 
 test "agent code: what is not in the language is refused before anything is called" {
-    let call = "await fm.mix.cut({}); "
+    let call = "await tools.mix.cut({}); "
     ct_refused("${call}for (const x of [1]) x", "loops are not available")
     ct_refused("${call}while (true) {}", "loops are not available")
     ct_refused("${call}[1].map(x => { return x })", "one expression")
     ct_refused("${call}[1].map(async x => x)", "cannot be async")
-    ct_refused("${call}[1].map(x => await fm.mix.cut({}))", "write out each call")
+    ct_refused("${call}[1].map(x => await tools.mix.cut({}))", "write out each call")
     ct_refused("${call}const f = x => x", "x is not defined")
     ct_refused("${call}fetch('x')", "fetch is not available")
     ct_refused("${call}eval('1')", "eval is not available")
@@ -210,11 +210,9 @@ test "agent code: what is not in the language is refused before anything is call
     ct_refused("${call}'x'.constructor('y')", "the method constructor is not available")
     ct_refused("${call}[1].map(String)", "expected a callback")
     ct_refused("${call}return {...{a: 1}}", "spread")
-    ct_refused("${call}return fm.show.get({})", "write await")
     ct_refused("${call}return await fm['show'].get({})", "expected .")
-    ct_refused("${call}return await fm.show.get({}).program", "put brackets around the await")
-    ct_refused("${call}const a = {}; return await fm.show.get(a)", "written in place")
-    ct_refused("${call}return await fm.show.get({[1]: 2})", "expected a member name")
+    ct_refused("${call}const a = {}; return await tools.show.get(a)", "written in place")
+    ct_refused("${call}return await tools.show.get({[1]: 2})", "expected a member name")
     ct_refused("${call}try { } catch { }", "errors cannot be caught")
     ct_refused("${call}function f() {}", "functions and classes")
     ct_refused("${call}return 1 == 1", "use ===")
@@ -237,6 +235,7 @@ test "agent code: broken programs say where" {
     ct_refused("if (true) const a = 1", "put braces around")
     ct_refused("return\n1", "same line as return")
     ct_refused("const fm = 1", "cannot be used as a name")
+    ct_refused("const tools = 1", "cannot be used as a name")
     ct_refused("if (true) { return 1", "expected } before the end")
     ct_refused("return (1", "expected )")
     ct_refused("return 'a\nb'", "not closed on its line")
@@ -259,52 +258,52 @@ test "agent code: broken programs say where" {
 }
 
 test "agent code: every method and field is checked before the first call" {
-    let path = ct_report("await fm.mix.cut({input: 1}); if (false) { await fm.mix.fly({}) }")
+    let path = ct_report("await tools.mix.cut({input: 1}); if (false) { await tools.mix.fly({}) }")
     assert path.failed && path.answer == "unknown_method: there is no such method" && path.path == "mix.fly"
     assert path.sent.is_empty() && path.completed == "[]"
-    let field = ct_report("await fm.mix.cut({input: 1}); return 1; await fm.show.get({limit: 1})")
+    let field = ct_report("await tools.mix.cut({input: 1}); return 1; await tools.show.get({limit: 1})")
     assert field.failed && field.answer.starts_with("unknown_field: ") && field.path == "show.get" && field.sent.is_empty()
 }
 
 test "agent code: only the calls that are reached are made" {
-    let report = ct_report("const s = await fm.show.get({}); if (s.program !== 2) { await fm.mix.cut({input: 1}) } const x = s.program === 2 || (await fm.mix.lose({})); return x")
+    let report = ct_report("const s = await tools.show.get({}); if (s.program !== 2) { await tools.mix.cut({input: 1}) } const x = s.program === 2 || (await tools.mix.lose({})); return x")
     assert report.answer == "{\"result\":true,\"completed\":[],\"calls\":1}"
     assert report.sent.len() == 1 && report.checks.len() == 3
 }
 
 test "agent code: a failure keeps earlier receipts and an unknown outcome" {
-    let lost = ct_report("await fm.mix.cut({input: 1}); await fm.show.get({}); await fm.mix.lose({}); await fm.mix.cut({input: 2})")
+    let lost = ct_report("await tools.mix.cut({input: 1}); await tools.show.get({}); await tools.mix.lose({}); await tools.mix.cut({input: 2})")
     assert lost.failed && lost.unknown && lost.path == "mix.lose" && lost.completed == "[{\"revision\":8}]"
     assert lost.sent.len() == 3
-    let partly = ct_report("await fm.mix.cut({input: 1}); await fm.mix.partly({})")
+    let partly = ct_report("await tools.mix.cut({input: 1}); await tools.mix.partly({})")
     assert partly.path == "mix.partly.second" && partly.completed == "[{\"revision\":8},{\"half\":1}]" && !partly.unknown
     // The whole program is safe to send again only while nothing was accepted.
-    let clash = ct_report("await fm.mix.clash({})")
+    let clash = ct_report("await tools.mix.clash({})")
     assert clash.retryable && clash.completed == "[]" && clash.sent.len() == 1
-    assert !ct_report("await fm.mix.cut({input: 1}); await fm.mix.clash({})").retryable
+    assert !ct_report("await tools.mix.cut({input: 1}); await tools.mix.clash({})").retryable
 }
 
 test "agent code: a program that stops itself still reports its changes" {
-    let thrown = ct_report("await fm.mix.cut({input: 1}); throw new Error(`no $${'signal'}`); await fm.mix.cut({input: 2})")
+    let thrown = ct_report("await tools.mix.cut({input: 1}); throw new Error(`no $${'signal'}`); await tools.mix.cut({input: 2})")
     assert thrown.answer == "code_stopped: no signal" && thrown.completed == "[{\"revision\":8}]" && thrown.sent.len() == 1
-    let wrong = ct_report("await fm.mix.cut({input: 1});\nconst s = null;\nreturn s.name")
+    let wrong = ct_report("await tools.mix.cut({input: 1});\nconst s = null;\nreturn s.name")
     assert wrong.answer.starts_with("code_failed: line 3: cannot read name of null") && wrong.completed == "[{\"revision\":8}]"
-    let large = ct_report("await fm.mix.cut({input: 1}); const d = await fm.data.big({bytes: 300000}); return d")
+    let large = ct_report("await tools.mix.cut({input: 1}); const d = await tools.data.big({bytes: 300000}); return d")
     assert large.answer.starts_with("code_limit: the result is too large") && large.completed == "[{\"revision\":8}]"
-    let long = ct_report("await fm.mix.long({}); throw 'x'")
+    let long = ct_report("await tools.mix.long({}); throw 'x'")
     assert long.completed == "[{\"path\":\"mix.long\",\"accepted\":true,\"receipt_omitted\":true}]"
     // A change that was accepted counts even when its answer cannot be used.
-    assert ct_report("return (await fm.mix.long({})).text.length").answer.starts_with("{\"result\":9000,")
+    assert ct_report("return (await tools.mix.long({})).text.length").answer.starts_with("{\"result\":9000,")
 }
 
 test "agent code: a missing value never reaches a call" {
-    let top = ct_report("const s = await fm.show.get({}); await fm.mix.cut({input: s.progam})")
+    let top = ct_report("const s = await tools.show.get({}); await tools.mix.cut({input: s.progam})")
     assert top.failed && top.answer.contains("input is undefined; mix.cut was not called") && top.sent.len() == 1
-    let inner = ct_report("const s = await fm.show.get({}); await fm.mix.cut({note: {id: s.progam}})")
+    let inner = ct_report("const s = await tools.show.get({}); await tools.mix.cut({note: {id: s.progam}})")
     assert inner.failed && inner.answer.contains("id is undefined") && inner.sent.len() == 1
-    let item = ct_report("const a = [undefined]; await fm.mix.cut({note: a})")
+    let item = ct_report("const a = [undefined]; await tools.mix.cut({note: a})")
     assert item.failed && item.answer.contains("undefined") && item.sent.is_empty()
-    let after = ct_report("await fm.mix.cut({note: [1]}); return {a: undefined}")
+    let after = ct_report("await tools.mix.cut({note: [1]}); return {a: undefined}")
     assert after.answer.starts_with("{\"result\":{},")
 }
 
@@ -323,7 +322,7 @@ test "agent code: values that do not fit an operation stop the program" {
 }
 
 test "agent code: size, depth and calls are bounded" {
-    ct_refused("return '${std.text.repeat("a", 16_384)}'", "at most 16384 bytes")
+    ct_refused("return '${std.text.repeat("a", 65_536)}'", "at most 65536 bytes")
     ct_refused("return ${std.text.repeat("(", 5000)}", "nested too deeply")
     ct_refused("return ${std.text.repeat("[", 5000)}", "nested too deeply")
     ct_refused("return ${std.text.repeat("!", 5000)}1", "nested too deeply")
@@ -333,9 +332,9 @@ test "agent code: size, depth and calls are bounded" {
     ct_refused("return ${std.text.repeat("1+", 5000)}1", "too long")
     ct_refused("return a${std.text.repeat(".a", 5000)}", "a is not defined")
     ct_refused("const a = {}; return a${std.text.repeat(".a", 5000)}", "too long")
-    ct_refused(std.text.repeat("await fm.mix.cut({});", 17), "at most 16 calls")
+    ct_refused(std.text.repeat("await tools.mix.cut({});", 17), "at most 16 calls")
     ct_refused("return ${std.text.repeat("a", 65)}", "at most 64 characters")
-    let all_calls = ct_report(std.text.repeat("await fm.mix.cut({});", 16))
+    let all_calls = ct_report(std.text.repeat("await tools.mix.cut({});", 16))
     assert !all_calls.failed && all_calls.sent.len() == 16
     // The deepest programs that are accepted also run.
     ct_is("return ${std.text.repeat("1+", 62)}1", "63")
@@ -343,26 +342,43 @@ test "agent code: size, depth and calls are bounded" {
 }
 
 test "agent code: work and memory are bounded while running" {
-    let rows = "const {items} = await fm.data.items({count: 1000}); "
+    let rows = "const {items} = await tools.data.items({count: 1000}); "
     ct_is("${rows}return items.filter(i => i % 100 === 0).length", "10")
     ct_fails("${rows}return items.map(a => items.map(b => a))", "too much work")
-    ct_fails("const {items} = await fm.data.items({count: 100001}); return 1", "too much data")
-    ct_fails("const d = await fm.data.big({bytes: 2100000}); return 1", "too much data")
+    ct_fails("const {items} = await tools.data.items({count: 100001}); return 1", "too much data")
+    ct_fails("const d = await tools.data.big({bytes: 2100000}); return 1", "too much data")
     let twice = "let a = 'aaaaaaaaaaaaaaaa'; ${std.text.repeat("a = a + a; ", 40)}return a.length"
     ct_fails(twice, "too much")
     // Shared values are small in memory but not once written out.
     ct_fails("let a = [1]; ${std.text.repeat("a = [a, a]; ", 40)}return a", "the result is too large")
-    ct_fails("let a = [1]; ${std.text.repeat("a = [a, a]; ", 40)}await fm.mix.cut({note: a})", "the call to mix.cut is too large")
+    ct_fails("let a = [1]; ${std.text.repeat("a = [a, a]; ", 40)}await tools.mix.cut({note: a})", "the call to mix.cut is too large")
     ct_fails("let a = [1]; ${std.text.repeat("a = [a]; ", 60)}return a", "nested too deeply")
-    ct_fails("${rows}const d = await fm.data.big({bytes: 100000}); return items.map(i => d.text).join('')", "too much text")
-    ct_fails("const d = await fm.data.big({bytes: 70000}); await fm.mix.cut({note: d.text})", "the call to mix.cut is too large")
+    ct_fails("${rows}const d = await tools.data.big({bytes: 100000}); return items.map(i => d.text).join('')", "too much text")
+    ct_fails("const d = await tools.data.big({bytes: 70000}); await tools.mix.cut({note: d.text})", "the call to mix.cut is too large")
 }
 
 test "agent code: the help names the whole call shape and its example runs" {
     let help = agent_code_help()
-    assert help.contains("await fm.domain.method") && help.contains("completed") && help.len() < 4096
+    assert help.contains("await tools.namespace.method") && help.contains("completed") && help.len() < 4096
     let start = help.find("const show")?
     let end = help.find("statement   ")?
     let example = help[start..end].clone()
     ct_is(example, "{\"program\":2,\"live\":[\"Wide\",\"Slides\"]}")
+}
+
+test "agent code: tools and fm are one root, and a call needs neither await nor brackets" {
+    ct_is("return (await fm.show.get({})).program", "2")
+    ct_is("return await tools.show.get({}).program", "2")
+    ct_is("const s = tools.show.get(); return s.program", "2")
+    ct_is("const n = 3; return await n", "3")
+}
+
+test "agent code: the value of the last line is the result" {
+    ct_is("const s = await tools.show.get({}); s.program", "2")
+    ct_is("const s = await tools.show.get({});\n({ a: s.program })", "{\"a\":2}")
+    ct_is("await tools.mix.cut({})", "{\"revision\":8}")
+    // Only the last line of the program, never one inside a block.
+    ct_is("if (true) { 5 }", "null")
+    ct_is("7; const a = 1", "null")
+    ct_is("return 1; 2", "1")
 }

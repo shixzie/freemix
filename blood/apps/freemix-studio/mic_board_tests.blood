@@ -128,7 +128,7 @@ test "mic board: an input joins a group, and one of another group moves with its
 test "mic board: typed group settings are checked and saved together with the members of now" {
     let data = mbt_data(.Audio, mbt_config())
     let s = mbt_state(data)
-    assert mic_board_text(s, 0) == "Panel" && mic_board_text(s, 1) == "30" && mic_board_text(s, 2) == "300" && mic_board_text(s, 3) == "-50" && mic_board_text(s, 4) == "-20"
+    assert mic_board_text(s, 0) == "Panel" && mic_board_text(s, 1) == "30" && mic_board_text(s, 2) == "300" && mic_board_text(s, 3) == "-50" && mic_board_text(s, 4) == "-20" && mic_board_text(s, 5) == "0"
     for (at, bad) in [(0u64, " "), (0u64, "123456789012345678901234567890123"), (1u64, "0.5"), (1u64, "2001"), (2u64, "-1"), (3u64, "1"), (4u64, "-96.1"), (3u64, "x")] {
         let t = s.clone()
         mic_board_typed(mut t, data, at, bad)
@@ -138,8 +138,8 @@ test "mic board: typed group settings are checked and saved together with the me
     mic_board_typed(mut s, data, 4, "-12,5")
     // Settings of a microphone wait until these are saved.
     let _ = mbt_press(mut s, data, MB_ROW)
-    mic_board_typed(mut s, data, 5, "2")
-    assert mic_board_text(s, 5) == "1" && s.warn
+    mic_board_typed(mut s, data, 6, "2")
+    assert mic_board_text(s, 6) == "1" && s.warn
     // Another person's new member is no conflict, and is kept.
     let config = mic_board_after(mbt_config(), .SetMember { number: 1, member: mbt_member(6) })
     let next = mbt_data(.Audio, config, 6)
@@ -157,20 +157,20 @@ test "mic board: weight and priority are typed or stepped within their limits" {
     let s = mbt_state(data)
     assert !mic_board_editable(s, data, true) && !mic_board_enabled(s, data, MB_HEAVIER)
     let _ = mbt_press(mut s, data, MB_ROW + 1)
-    assert s.input == 2 && mic_board_text(s, 5) == "1.5" && mic_board_text(s, 6) == "2"
+    assert s.input == 2 && mic_board_text(s, 6) == "1.5" && mic_board_text(s, 7) == "2"
     let _ = mbt_press(mut s, data, MB_HEAVIER)
-    assert mic_board_text(s, 5) == "1.6"
+    assert mic_board_text(s, 6) == "1.6"
     // Back at what is saved there is nothing to save.
     let _ = mbt_press(mut s, data, MB_LIGHTER)
     assert s.draft.is_none() && !mic_board_enabled(s, data, MB_SAVE)
     for _ in 0..4 { let _ = mbt_press(mut s, data, MB_LOWER) }
-    assert mic_board_text(s, 6) == "0"
-    for (at, bad) in [(5u64, "0"), (5u64, "16.001"), (6u64, "256"), (6u64, "1.5"), (6u64, "")] {
+    assert mic_board_text(s, 7) == "0"
+    for (at, bad) in [(6u64, "0"), (6u64, "16.001"), (7u64, "256"), (7u64, "1.5"), (7u64, "")] {
         let t = s.clone()
         mic_board_typed(mut t, data, at, bad)
         assert mbt_press(mut t, data, MB_SAVE).is_none() && t.flight.is_none() && t.warn
     }
-    mic_board_typed(mut s, data, 5, "16")
+    mic_board_typed(mut s, data, 6, "16")
     assert mbt_wish(mbt_press(mut s, data, MB_SAVE)) == .Some(.SetMember { number: 1, member: mbt_member(2, 16_000, 0) })
 }
 

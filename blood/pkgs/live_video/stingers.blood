@@ -29,7 +29,7 @@ priv fn plays_clip(row: freemix.engine.ShowInput) -> bool {
 }
 
 /// Decoded pictures and sound of all clips in memory: eight paged 1080p clips at any rate (stinger_roll.blood),
-/// or fewer that are kept whole.
+/// or fewer that are kept whole. What a running take holds on its way is beside it (STINGER_PASS_LIMIT).
 pub const STINGER_PICTURE_LIMIT: u64 = 800 * 1024 * 1024
 
 pub fn Cache.drop_stinger(mut cache: Cache, input: freemix.types.InputId) {

@@ -1,5 +1,5 @@
 """The cases of browser_input.sh."""
-import os, signal, subprocess, sys, threading, time
+import os, shutil, signal, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from browser_show import *
@@ -170,8 +170,9 @@ def case_show():
         check("SIGTERM ends the daemon", code == 0, code)
         if code != 0:
             print(d.text()[-3000:])
-        check("no helper or Chromium is left", until(lambda: not [1 for r in processes().values() if "freemix-browser" in r[4].split(" ")[0] or "browser-profiles" in r[4]], 5))
-        check("no profile is left", not os.path.exists(path + "/browser-profiles") or not os.listdir(path + "/browser-profiles"))
+        check("no helper or Chromium is left", until(lambda: not [1 for r in processes().values() if "freemix-browser" in r[4].split(" ")[0] or STATE in r[4]], 5))
+        check("no profile is left", not profiles(), profiles())
+        check("the project holds nothing of its pages", not browser_files(path), browser_files(path))
         rows = decode(take)
         seen = [r[0] for r in rows if r[0] is not None]
         steps = [(b - a) % (1 << BITS) for a, b in zip(seen, seen[1:])]
@@ -267,14 +268,21 @@ def case_profile():
     where = {3: pages.url("/kept"), 4: pages.url("/fresh")}
     path = bundle("profile%d" % Daemon.count, where)
     words = lambda n: "interactive,private" + (",keep" if n == 3 else "")
+    copied = WORK + "/copied.freemix"
     for turn in range(2):
         d = Daemon(path, where, options=words)
         try:
             check("start %d: both pages show" % (turn + 1), d.live(3) and d.live(4), (d.feed(3), d.feed(4)))
             if turn == 1:
                 check("the kept page is still signed in, the other is not", pages.seen("/kept")[-1][1] == "who=me0" and pages.seen("/fresh")[-1][1] == "", (pages.asked[-2:]))
-                mode = os.stat(path + "/browser-profiles/input-3").st_mode & 0o777
-                check("only this user can read the kept profile", mode == 0o700, oct(mode))
+                used = processes()[engine(3)[1]][4]
+                kept = [p for p in profiles() if "=%s " % p in used]
+                check("the kept profile is in the state folder, for this user only", len(kept) == 1 and os.stat(kept[0]).st_mode & 0o777 == 0o700 and browser_files(kept[0]), profiles())
+                check("the project holds nothing of it", not browser_files(path), browser_files(path))
+                out = WORK + "/support"
+                code, said, err = d.cli("support-bundle", out, "--control", "127.0.0.1:%d" % d.control, "--project", copied)
+                text = "".join(a + n + open(os.path.join(a, n), encoding="latin-1").read() for a, _, names in os.walk(out) for n in names)
+                check("a support bundle says nothing of it", code == 0 and text and "me0" not in text and "Cookies" not in text and kept[0] not in text and os.path.basename(os.path.dirname(kept[0])) not in text, (code, err[-200:], len(text)))
                 count = len(pages.seen("/kept"))
                 code, _, err = d.page(3, "forget")
                 check("forget signs the page out", code == 0 and until(lambda: len(pages.seen("/kept")) > count, 20) and pages.seen("/kept")[-1][1] == "", (err, pages.seen("/kept")[-1]))
@@ -282,6 +290,15 @@ def case_profile():
             check("start %d: SIGTERM ends the daemon" % (turn + 1), d.stop() == 0)
         finally:
             d.stop(signal.SIGKILL, 5)
+        if turn == 0:
+            shutil.copytree(path, copied)
+            count = len(pages.seen("/kept"))
+            d = Daemon(copied, where, options=words)
+            try:
+                check("a copy of the project starts signed out", d.live(3) and len(pages.seen("/kept")) > count and pages.seen("/kept")[count][1] == "", pages.seen("/kept")[count:])
+                d.stop()
+            finally:
+                d.stop(signal.SIGKILL, 5)
 
 
 cases = os.environ.get("BROWSER_CASES", "").split() or ["show", "faults", "profile"]

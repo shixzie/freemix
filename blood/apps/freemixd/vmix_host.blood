@@ -7,10 +7,23 @@ priv fn vmix_show_facts(core: freemix.control.ControlCore) -> freemix.server.Sho
     let project = core.project_template
     let out = freemix.server.ShowFacts { displays: freemix.control.editor_display_bindings(project.display_outputs) }
     for t in project.stream_targets { if t.protocol == .Srt { out.srt.push(freemix.protocol.WireStreamTargetId { value: t.id }) } }
+    let canvas = freemix.engine.authority_show_view(core.engine).canvas
+    out.picture = .Some((canvas.width.to_u32(), canvas.height.to_u32()))
     let level = project.audio_monitor_output
     let gain: i64 = level.gain
-    out.headphones = .Some(if level.muted { freemix.protocol.MIN_MIXER_GAIN_MILLIDB } else { gain.to_i32() })
+    // What somebody set during the show wins over what the project starts with.
+    let desk = freemix.engine.authority_show_view(core.engine).monitor
+    if desk.muted ?? level.muted { out.headphones = .Some(freemix.protocol.MIN_MIXER_GAIN_MILLIDB) } else if desk.gain_millidb is .Some(set) { out.headphones = .Some(set.to_i32()) } else { out.headphones = .Some(gain.to_i32()) }
     if core.bundle_root is .Some(root) { out.project = .Some(std.path.file_name(root) ?? "") }
+    out
+}
+
+/// Which guest is on which input.
+priv fn vmix_guest_inputs(live: MediaState) -> Vec<(u64, freemix.protocol.WireInputId)> {
+    let out: Vec<(u64, freemix.protocol.WireInputId)> = []
+    if live.guests is .Some(g) {
+        for line in g.talk.desk.lines() { if line.input is .Some(id) { out.push((line.guest.value, freemix.protocol.WireInputId { value: id.value })) } }
+    }
     out
 }
 

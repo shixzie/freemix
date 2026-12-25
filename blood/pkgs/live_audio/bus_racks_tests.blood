@@ -141,3 +141,46 @@ test "bus racks: a delay line keeps its newest frames at another length" {
     long.process([0.0f32; 8], mut out[0..8])?
     assert out == [0.0f32, 0.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0]
 }
+
+/// Full scale at each sample would be 0.7: the peaks of this tone lie between them.
+priv fn brk_between(from: u64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..frames {
+        let v = (0.99 * std.f64.sin(std.f64.PI / 2.0 * (from + i).to_f64() + std.f64.PI / 4.0)).to_f32()
+        out.push(v)
+        out.push(v)
+    }
+    out
+}
+
+test "bus racks: the limiter of Master, a bus or a strip holds true peaks only when asked to" {
+    for place in 0..3u64 {
+        for true_peak in [false, true] {
+            let show = left_show()
+            show.frame_rate = freemix.types.FPS_50
+            show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, pre_fader: false }
+            let limiter = freemix.model.StripLimiter { enabled: true, ceiling_millidb: -3_000, true_peak: if true_peak { .Some(true) } else { .None } }
+            let project = freemix.model.Project {}
+            let a = LiveAudio.new(project, show)?
+            if place < 2 { show = brk_edit(show, place.to_u8(), .Limiter { limiter }) }
+            else {
+                // As the daemon does after an edit of a saved strip.
+                project.input_audio_strips = [freemix.model.InputAudioStrip { input: show.inputs[0].id, dsp: freemix.model.StripDsp { limiter } }].to_vec()
+                a = a.rebuild(project, show)?
+            }
+            let sound: Vec<f32> = []
+            for n in 0..40u64 {
+                let _ = a.render(show, [SourceBlock { input: show.inputs[0].id, samples: brk_between(n * 960, 960) }])?
+                if n < 30 { continue }
+                let block: [f32] = if place == 1 { a.aux(1) ?? a.master() } else { a.master() }
+                for f in 0..960u64 { sound.push(block[f * 2]) }
+            }
+            let peak: f64 = 0.0
+            for v in sound { peak = std.f64.max(peak, std.f64.abs(v.to_f64())) }
+            // At a quarter of the rate, halfway between its zeros, a tone peaks at the root of 2 times its samples.
+            let db = 20.0 * std.f64.log10(peak * std.f64.sqrt(2.0))
+            // At the samples it is at -3.1 dB and passes a limiter for samples.
+            if true_peak { assert db < -2.99 && db > -3.3 } else { assert db > -0.5 }
+        }
+    }
+}

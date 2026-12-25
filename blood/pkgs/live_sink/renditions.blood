@@ -3,7 +3,8 @@ namespace freemix.live_sink
 // One picture and its sound encoded at several sizes and rates for adaptive
 // HLS. Each rung is an ordinary HLS sink in `<dir>/<rung>`. All rungs receive
 // exactly the same ticks, so frame `n`, every keyframe and every segment
-// number mean the same moment in each of them.
+// number mean the same moment in each of them. A rung whose encoder is behind
+// shows its last picture again for a tick, but keeps the tick and its sound.
 
 pub const RENDITION_MIN: u64 = 2
 /// Rung directories are the single digits 0 to 7, which is what is served.
@@ -51,6 +52,7 @@ pub struct RenditionLadder {
     pub resume: Option<HlsResume> = .None
     /// As in [[SinkSpec]], for every rung.
     pub ceiling_millidb: Option<i64> = .None
+    pub ceiling_for: Option<SinkCeilingKey> = .None
 }
 
 @derive(Eq, Show)
@@ -63,7 +65,7 @@ pub enum RenditionError {
 @derive(Eq, Show)
 pub enum RenditionEnd {
     Stopped
-    /// It held up the others for too long.
+    /// It fell `SINK_BACKLOG_S` behind while another kept up.
     Lagging { tick: u64 }
     /// It refused a tick that another rung had already taken.
     OutOfStep { tick: u64 }
@@ -83,7 +85,7 @@ pub enum RenditionPhase { Live, Draining, Ended }
 pub enum RenditionOffer {
     /// Every live rung took the tick.
     Queued
-    /// A rung had no room, so no rung got the tick.
+    /// Every rung is `SINK_BACKLOG_S` behind, so none got the tick.
     Dropped
     /// The tick was not later, or the picture has the wrong size.
     Refused
@@ -114,7 +116,9 @@ pub struct RenditionCounts {
     /// Ticks every live rung was given.
     pub ticks: u64 = 0
     pub dropped: u64 = 0
-    /// Show ticks nobody offered.
+    /// Of `ticks`: those for which a rung showed the picture before them again.
+    pub repeated: u64 = 0
+    /// Show ticks nobody offered. The latest `SINK_MADE_UP_S` of each gap became silent repeats.
     pub skipped: u64 = 0
     pub refused: u64 = 0
     /// Ticks sent with silence because their sound was missing or unusable.
@@ -132,8 +136,6 @@ priv struct RenditionRow {
     restarts: u64 = 0
     /// It is the sound without a picture.
     alone: bool = false
-    /// Ticks in a row it had no room for.
-    blocked: u64 = 0
 }
 
 /// Once per media tick `offer`, then the owner's usual `Sinks.pump`, then
@@ -145,11 +147,8 @@ pub struct RenditionGroup {
     rows: Vec<RenditionRow> = []
     blank: Vec<u8> = []
     frame_bytes: u64
-    queue_frames: u64
     num: u64
     den: u64
-    /// About half a second of ticks.
-    patience: u64
     skew: i64 = 0
     last: Option<u64> = .None
     counts: RenditionCounts = RenditionCounts {}
@@ -173,7 +172,7 @@ pub fn RenditionLadder.spec(l: RenditionLadder, i: u64) -> SinkSpec {
         picture: if parts == .Sound { .None } else { .Some(SinkPicture { width: r.width, height: r.height, fit: .Stretch }) }
         // A part that is not encoded only has to pass the shared checks.
         video_kbps: if parts == .Sound { 64 } else { r.video_kbps }, audio_kbps: if parts == .Picture { 64 } else { r.audio_kbps }
-        keyframe_s: l.seconds, ceiling_millidb: l.ceiling_millidb
+        keyframe_s: l.seconds, ceiling_millidb: l.ceiling_millidb, ceiling_for: l.ceiling_for
         queue_frames: l.queue_frames
         rung: .Some(SinkRung { parts, base: if l.resume is .Some(r) { r.next } else { 0 } })
         resume: l.resume
@@ -228,8 +227,7 @@ pub fn RenditionGroup.start(l: RenditionLadder) -> RenditionGroup needs { Sinks 
     check_renditions(l)?
     let g = RenditionGroup {
         ladder: l.clone(), blank: Vec.filled(RUNG_BLANK * RUNG_BLANK * 4, 0u8),
-        frame_bytes: l.width * l.height * 4, queue_frames: l.queue_frames, num: l.fps_num, den: l.fps_den,
-        patience: std.num.max<u64>(1, l.fps_num / (2 * l.fps_den)),
+        frame_bytes: l.width * l.height * 4, num: l.fps_num, den: l.fps_den,
     }
     for i in 0..l.rungs.len() {
         let row = RenditionRow { alone: l.rungs[i].parts() == .Sound }
@@ -276,15 +274,15 @@ priv fn rendition_poll(mut r: RenditionRow) needs { Sinks } {
     }
 }
 
-/// Whether the encoder can take one more frame, or why it never will.
-priv fn rendition_room(r: RenditionRow, queue_frames: u64) -> Result<bool, RenditionEnd> needs { Sinks } {
+/// Whether the encoder can take one more tick, or why it never will.
+priv fn rendition_room(r: RenditionRow) -> Result<bool, RenditionEnd> needs { Sinks } {
     let .Some(handle) = r.handle else { return .Err(.Stopped) }
     match (try Sinks.status(handle)) {
         .Err(error) => .Err(.Encoder { error }),
         .Ok(st) => match st.phase {
             .Failed { reason } => .Err(.Failed { reason }),
             .Draining | .Finished => .Err(.Failed { reason: .Aborted }),
-            _ => .Ok(st.queued_frames < queue_frames),
+            _ => .Ok(st.room),
         },
     }
 }
@@ -329,65 +327,68 @@ pub fn RenditionGroup.live(g: RenditionGroup) -> u64 {
 }
 
 /// Offers one tightly packed RGBA8 picture and its interleaved stereo block
-/// at 48 kHz, or an empty block for silence. Room is checked in every rung
-/// before any rung is given anything, so overload costs all of them the same
-/// tick and never their alignment. A rung that blocks the others for half a
-/// second is ended; if all are full at once the machine is slow, not a rung,
-/// and their own stall timers decide.
+/// at 48 kHz, or an empty block for silence. A rung that is behind repeats its
+/// last picture and keeps the sound. One that is `SINK_BACKLOG_S` behind while
+/// another is not is ended. If all are, the machine is too slow: every rung
+/// loses the same tick, and their own stall timers decide.
 pub fn RenditionGroup.offer(mut g: RenditionGroup, tick: u64, rgba: [u8], master: [f32]) -> RenditionOffer needs { Sinks } {
     if g.stopping || g.live() == 0 { return .Ended }
     if rgba.len() != g.frame_bytes || (g.last is .Some(old) && tick <= old) {
         g.counts.refused += 1
         return .Refused
     }
-    if g.last is .Some(old) { g.counts.skipped += tick - old - 1 }
+    let missed = if g.last is .Some(old) { tick - old - 1 } else { 0 }
     g.last = .Some(tick)
+    g.counts.skipped += missed
+    // The show left ticks out after a stall. Viewers get them as stills, so that the stream keeps time.
+    if g.counts.ticks > 0 {
+        for _ in 0..std.num.min<u64>(missed, SINK_MADE_UP_S * g.num / g.den) {
+            if rendition_tick(mut g, tick, [], []) != .Queued { break }
+        }
+    }
+    rendition_tick(mut g, tick, rgba, master)
+}
 
-    let queue_frames = g.queue_frames
+/// Gives one tick to every rung. An empty `rgba` repeats the last picture.
+priv fn rendition_tick(mut g: RenditionGroup, tick: u64, rgba: [u8], master: [f32]) -> RenditionOffer needs { Sinks } {
     let open = 0u64
     let full = 0u64
     for r in mut g.rows {
         if r.end is .Some(_) { continue }
-        match rendition_room(r, queue_frames) {
-            .Ok(true) => {
-                r.blocked = 0
-                open += 1
-            },
-            .Ok(false) => {
-                r.blocked += 1
-                full += 1
-            },
+        match rendition_room(r) {
+            .Ok(true) => open += 1,
+            .Ok(false) => full += 1,
             .Err(end) => rendition_end(mut r, end),
         }
     }
     if open == 0 && full == 0 { return .Ended }
-    if full > 0 && open > 0 {
-        let patience = g.patience
-        for r in mut g.rows {
-            if r.end is .None && r.blocked > patience {
-                rendition_end(mut r, .Lagging { tick })
-                full -= 1
-            }
-        }
-    }
-    if full > 0 {
+    if open == 0 {
         g.counts.dropped += 1
         return .Dropped
     }
+    if full > 0 {
+        for r in mut g.rows {
+            if r.end is .None && rendition_room(r) == .Ok(false) { rendition_end(mut r, .Lagging { tick }) }
+        }
+    }
 
-    rendition_return(mut g)
+    // A new encoder has no picture to repeat.
+    if !rgba.is_empty() { rendition_return(mut g) }
     let samples = rendition_samples(g.skew, g.num, g.den, master.len() / 2)
     if !rendition_sound(mut g.sound, master, samples) { g.counts.silent += 1 }
     let sound = std.mem.take(mut g.sound)
     let blank = std.mem.take(mut g.blank)
     let taken = false
+    let again = false
     for r in mut g.rows {
         if r.end is .Some(_) { continue }
         let .Some(handle) = r.handle else { continue }
-        match (try Sinks.push(handle, if r.alone { blank.view_of() } else { rgba }, sound)) {
+        let sent = try Sinks.push(handle, if r.alone { blank.view_of() } else { rgba }, sound)
+        match sent {
             .Ok(.Queued | .Repeated) => {
                 r.ticks += 1
                 taken = true
+                if sent is .Ok(.Repeated) && !r.alone { again = true }
             },
             // The others have this tick or are about to get it.
             .Ok(.Dropped) => rendition_end(mut r, .OutOfStep { tick }),
@@ -403,6 +404,7 @@ pub fn RenditionGroup.offer(mut g: RenditionGroup, tick: u64, rgba: [u8], master
     if !taken { return .Ended }
     g.skew += (samples * g.num).to_i64() - (SINK_AUDIO_RATE * g.den).to_i64()
     g.counts.ticks += 1
+    if again { g.counts.repeated += 1 }
     .Queued
 }
 

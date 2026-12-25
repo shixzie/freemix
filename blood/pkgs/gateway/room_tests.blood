@@ -44,7 +44,7 @@ priv fn rm_key(html: str) -> str { tag_value(html, "data-key") ?? "" }
 test "web room: every control of the page is explained in both languages, and a viewer sees why it is off" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(20, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
         provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "switch"), COOKIE)
@@ -77,7 +77,7 @@ test "web room: every control of the page is explained in both languages, and a 
 test "web room: presses become the commands of Studio's reducer, act once, and answer with the show's own state" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
         provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "switch"), COOKIE)
@@ -119,7 +119,7 @@ test "web room: presses become the commands of Studio's reducer, act once, and a
 test "web room: a camera goes to a preset only from where the page saw it, and statistics are Studio's lines" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
         provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "switch"), COOKIE)
@@ -169,7 +169,7 @@ test "web room: a muted strip says where it is still heard, in the mixer page's 
 test "web room: a fader keeps Studio's scale, and its moves are the sound desk's" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
         provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "mixer"), COOKIE)
@@ -210,7 +210,7 @@ test "web room: a fader keeps Studio's scale, and its moves are the sound desk's
 test "web room: the addresses need a session, the page's key and its origin" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
         provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             for path in ["/room/state", "/room/picture?ticket=a"] { assert server.get(path).status == 401 }
@@ -261,5 +261,20 @@ test "web room: every reason that the server answers with is in the script's tab
     for error in [freemix.api.ApiError.Unavailable { detail: "" }, .Forbidden { detail: "" }, .CommandRejected { code: "conflict", message: "", current_revision: 0, retryable: false }, .CommandRejected { code: "invalid_command", message: "", current_revision: 0, retryable: false }] {
         let parts = std.text.split(room_refused(error).why, "|")
         assert parts.len() == 2 && known.contains((parts[0].clone(), parts[1].clone()))
+    }
+}
+
+test "web room: a microphone in a group says its gain and why, in the mixer page's own words" {
+    let seat = mixer_fixed(.Strip(2), "Mic", 0, false)
+    assert room_strip(seat, Option<AudioLevels>.None, 0).mics == 0 && mixer_share_note(false, seat).is_empty()
+    let member = freemix.protocol.MicDeskMember { input: freemix.protocol.WireInputId { value: 2 } }
+    seat.share = .Some(freemix.protocol.MixerShareStrip { number: 3, member, now: .Some(freemix.protocol.MixerShareNow { gain_millidb: -12_345, eligible: true, open: false, ducked: true }) })
+    let row = room_strip(seat, Option<AudioLevels>.None, 0)
+    assert row.mics == 3 && row.sharing && row.cut == "-12.3 dB" && row.how == "ducked"
+    for (spanish, name, why, level) in [(false, "Shared gain, group", "held back by a higher priority", "-12.3 dB"), (true, "Ganancia compartida, grupo", "frenado por una prioridad mayor", "-12,3 dB")] {
+        let note = freemix.catalog.catalog_unmark(mixer_share_note(spanish, seat), spanish)
+        let terms = freemix.catalog.catalog_unmark(mixer_share_terms(spanish), spanish)
+        assert note.contains(name) && note.contains(why) && note.contains(level)
+        assert terms.contains(">${name}<") && terms.contains("data-word='ducked'>${why}<") && terms.contains("data-word='off'>")
     }
 }

@@ -1,0 +1,18 @@
+namespace freemixd_main
+
+/// The service of a stream target by its host, compared as the target is really sent. None for any other server.
+priv fn stream_service_status(t: freemix.model.StreamTarget, spec: freemix.live_sink.SinkSpec) -> Option<freemix.protocol.StreamServiceStatus> {
+    let .Some(service) = freemix.model.stream_service_of(t.endpoint) else { return .None }
+    let sending = freemix.model.StreamSending {
+        height: (if spec.picture is .Some(p) { p.height } else { spec.height }).to_u32(), fps_num: spec.fps_num, fps_den: spec.fps_den,
+        video_kbps: spec.video_kbps.to_u32(), audio_kbps: spec.audio_kbps.to_u32(), keyframe_s: spec.keyframe_s.to_u32(),
+        // Only the software encoder fills its rate up.
+        constant: spec.encoder == .X264,
+    }
+    let differs: Vec<str> = service.compare(t.endpoint, sending).map { note => note.token() }
+    if t.backup_endpoint is .Some(other) && freemix.model.stream_service_of(other) is .Some(second) {
+        for note in second.compare(other, sending) { if !differs.contains(note.token()) { differs.push(note.token()) } }
+    }
+    .Some(freemix.protocol.StreamServiceStatus { id: service.id.clone(), name: service.name.clone(), published: service.read.clone(),
+        unverified: service.doubt.is_some(), differs })
+}

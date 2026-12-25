@@ -36,34 +36,15 @@ pub enum ReplayDeckStart {
 @derive(Copy, Eq, Show)
 pub enum ReplayDeckResult { Pending, Applied, Refused }
 
-pub service ReplayHost default ReplayHost.Unavailable {
-    fn execute(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64) -> ReplaySubmission
-    fn completed(now_ms: u64) -> Vec<ReplayReply>
-    fn status(request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage>
-    /// `None` where no replay desk takes such orders.
-    fn deck_order(_caller: freemix.ingress.CallerContext, _order: ReplayDeckOrder) -> Option<ReplayDeckStart> { .None }
-    fn deck_result(_ticket: u64) -> ReplayDeckResult { .Refused }
-    /// The same status with another part of the library.
-    fn page(request_id: str, ask: ReplayAsk) -> Option<freemix.protocol.ServerMessage>
-}
-
 @derive(Eq, Show)
 pub enum ReplayAsk {
     Events(freemix.protocol.ReplayPage)
     Reels(freemix.protocol.ReelPage)
 }
 
-pub layer ReplayHost.Unavailable: ReplayHost {
-    fn execute(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64)
-        -> ReplaySubmission { .Unavailable }
-    fn completed(now_ms: u64) -> Vec<ReplayReply> { [] }
-    fn status(request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage> { .None }
-    fn page(request_id: str, ask: ReplayAsk) -> Option<freemix.protocol.ServerMessage> { .None }
-}
-
 priv fn dispatch_replay(
     mut core: ServerCore, index: u64, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64,
-) -> SubmitReport needs { ReplayHost } {
+) -> SubmitReport needs { ShowHost } {
     let allowed = match cmd.payload {
         .Replay { operation: .Configure { .. } } | .Reel { operation: .Set { .. } | .Edit { .. } | .Clip { .. } | .Music { .. } | .Build { .. } | .Undo | .Redo | .Delete { .. } } => caller.role.allows_edit(),
         .Replay { operation: .Return { .. } } => caller.role.allows_transition(),
@@ -75,7 +56,7 @@ priv fn dispatch_replay(
         rejected_command_result(cmd.id, "forbidden", "not authorized for this replay action",
             revision, false, .Some(.PermissionDenied))
     } else {
-        match ReplayHost.execute(caller, cmd, now_ms) {
+        match ShowHost.execute(caller, cmd, now_ms) {
             .Pending => return dispatch_report(core, caller.session_id, .Handled, true),
             .Answer(result) => result,
             .Unavailable => freemix.protocol.CommandResult.Rejected {
@@ -101,9 +82,9 @@ priv fn deliver_replay(mut core: ServerCore, replies: [ReplayReply], now_ms: u64
 priv fn dispatch_replay_status(
     mut core: ServerCore, index: u64, session: u64, id: str, reels: bool, now_ms: u64,
     page: Option<ReplayAsk> = .None,
-) -> SubmitReport needs { ReplayHost } {
+) -> SubmitReport needs { ShowHost } {
     if charge_request(mut core, index, id, now_ms) is .Some(report) { return dispatch_report(core, session, report, false) }
-    let answer = if page is .Some(ask) { ReplayHost.page(id, ask) } else { ReplayHost.status(id, reels) }
+    let answer = if page is .Some(ask) { ShowHost.page(id, ask) } else { ShowHost.status(id, reels) }
     let .Some(message) = answer else {
         return media_refusal(mut core, index, session, id, "unavailable", "replay is not enabled", now_ms)
     }

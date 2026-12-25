@@ -60,6 +60,20 @@ pub struct ReplayEvent {
     pub note: str,
     pub folders: Vec<FolderId>,
     @std.Json(omit_empty: true) pub grade: Option<EventGrade> = .None,
+    /// The angles that play after the preferred one.
+    @std.Json(omit_empty: true) pub more_angles: Vec<CameraId> = [],
+    @std.Json(omit_empty: true) pub angle_texts: Vec<AngleText> = [],
+}
+
+/// An operator's note to one angle.
+@derive(Eq, Show, std.Json)
+pub struct AngleText { pub angle: CameraId, pub text: str }
+
+/// Every angle that the event plays, in order.
+pub fn ReplayEvent.played(event: ReplayEvent) -> Vec<CameraId> {
+    let out: Vec<CameraId> = [event.preferred_angle]
+    for a in event.more_angles { if !out.contains(a) { out.push(a) } }
+    out
 }
 
 pub fn ReplayEvent.has_angle(event: ReplayEvent, camera: CameraId) -> bool {
@@ -212,6 +226,18 @@ priv fn check_event(db: EventDatabase, event: ReplayEvent) -> () fails { ReplayE
     }
     if !ReplayEvent.has_angle(event, event.preferred_angle) {
         fail ReplayError.PreferredAngleUnavailable(event.preferred_angle)
+    }
+    for i in 0..event.more_angles.len() {
+        let angle = event.more_angles[i]
+        if !ReplayEvent.has_angle(event, angle) { fail ReplayError.PreferredAngleUnavailable(angle) }
+        if angle == event.preferred_angle { fail ReplayError.DuplicateAngle(angle) }
+        for j in 0..i { if event.more_angles[j] == angle { fail ReplayError.DuplicateAngle(angle) } }
+    }
+    for i in 0..event.angle_texts.len() {
+        let note = event.angle_texts[i]
+        if !ReplayEvent.has_angle(event, note.angle) { fail ReplayError.PreferredAngleUnavailable(note.angle) }
+        if note.text.is_empty() || note.text.len() > MAX_NOTE_BYTES { fail ReplayError.NoteTooLong }
+        for j in 0..i { if event.angle_texts[j].angle == note.angle { fail ReplayError.DuplicateAngle(note.angle) } }
     }
     let folder_index: u64 = 0
     while folder_index < event.folders.len() {

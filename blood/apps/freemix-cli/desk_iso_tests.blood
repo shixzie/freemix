@@ -12,7 +12,7 @@ test "cli iso: grammar, roles, offline refusal and the options of a repeat" {
         assert remote_refused("127.0.0.1:9 iso ${bad}")
     }
     assert remote_refused("127.0.0.1:9 cue go 1 --bind 77:1 --key a")
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         for line in ["iso none.freemix", "iso none.freemix start", "iso none.freemix stop 1"] {
             let out = run_cli(line.split(" "))
             assert out.exit_code == 1 && out.stderr.contains("no ISO recording state")

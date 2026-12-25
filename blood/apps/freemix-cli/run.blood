@@ -4,7 +4,7 @@ namespace freemix_cli_main
 // `CliOutcome` (or fails `CliFailure`, converting to exit code 1) and uses
 // only `std.sys.Fs` for local file effects; parsing and rendering are pure.
 
-pub fn run_cli(args: Vec<str>) -> CliOutcome needs { std.sys.Fs } {
+pub fn run_cli(args: Vec<str>) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } {
     let parsed = try parse_cli(args)
     match parsed {
         .Err(error) => CliOutcome {
@@ -24,7 +24,7 @@ pub fn run_cli(args: Vec<str>) -> CliOutcome needs { std.sys.Fs } {
     }
 }
 
-fn dispatch(invocation: CliInvocation) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+fn dispatch(invocation: CliInvocation) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     match invocation {
         .Help => CliOutcome.success(help_text())
         .Version => CliOutcome.success(freemix.install.version_answer("freemix-cli", [
@@ -34,6 +34,7 @@ fn dispatch(invocation: CliInvocation) -> CliOutcome needs { std.sys.Fs } fails 
         .Settings { call } => run_settings(call)?
         .Keymap { call } => run_keymap(call)?
         .Ceiling { call } => run_ceiling(call)?
+        .DelayEstimate { call } => run_delay_estimate(call)?
         .New { path, name } => cmd_new(path, name)?
         .Status { path, json } => cmd_status(path, json)?
         .Routing { path, action, json, expected, key, following } => local_routing(path, action, json, expected, key, following)?
@@ -96,7 +97,7 @@ pub fn cmd_new(path: str, name: str) -> CliOutcome needs { std.sys.Fs } fails { 
     CliOutcome.success(out)
 }
 
-pub fn cmd_status(path: str, json: bool) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+pub fn cmd_status(path: str, json: bool) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let session = load_session(path)?
     let status = build_status(session.project.clone(), session.show.clone(), session.revision)
     if json {
@@ -107,7 +108,7 @@ pub fn cmd_status(path: str, json: bool) -> CliOutcome needs { std.sys.Fs } fail
     }
 }
 
-pub fn cmd_preview(path: str, input: str) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+pub fn cmd_preview(path: str, input: str) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let writer = begin_local(path, false)?
     defer std.sys.Fs.close_quiet(move writer)
     let session = load_session(path, true)?
@@ -129,7 +130,7 @@ pub fn cmd_preview(path: str, input: str) -> CliOutcome needs { std.sys.Fs } fai
     CliOutcome.success("preview=${preview_id} name=\"${preview_name}\" program=${program} revision=${next.revision}\n")
 }
 
-pub fn cmd_cut(path: str) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+pub fn cmd_cut(path: str) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let writer = begin_local(path, false)?
     defer std.sys.Fs.close_quiet(move writer)
     let session = load_session(path, true)?
@@ -140,7 +141,7 @@ pub fn cmd_cut(path: str) -> CliOutcome needs { std.sys.Fs } fails { CliFailure 
     CliOutcome.success("program=${program} name=\"${name}\" preview=${preview} revision=${next.revision}\n")
 }
 
-pub fn cmd_fade(path: str, frames: u32) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+pub fn cmd_fade(path: str, frames: u32) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let writer = begin_local(path, false)?
     defer std.sys.Fs.close_quiet(move writer)
     let session = load_session(path, true)?
@@ -164,14 +165,14 @@ pub fn cmd_render(
     width: u64,
     height: u64,
     preview: bool,
-) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let session = load_session(path)?
     let report = render_and_write(session, output.clone(), width, height, preview)?
     let label = if preview { "Preview" } else { "Program" }
     CliOutcome.success("rendered ${report.width}x${report.height} ${label} input ${report.input} to ${output} (${report.format}, ${report.bytes} bytes)\n")
 }
 
-pub fn cmd_demo(path: str, output: Option<str>) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+pub fn cmd_demo(path: str, output: Option<str>) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let project = default_project(DEMO_SHOW_NAME)?
     let writer = begin_local(path, true)?
     defer std.sys.Fs.close_quiet(move writer)

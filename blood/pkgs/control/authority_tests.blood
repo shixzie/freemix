@@ -64,13 +64,6 @@ priv fn at_result_revision(result: freemix.protocol.CommandResult) -> u64 {
     }
 }
 
-priv fn at_rejected(result: freemix.protocol.CommandResult) -> Option<freemix.protocol.CommandResult> {
-    match result.clone() {
-        .Rejected { .. } => Option.Some(result.clone())
-        _ => Option.None,
-    }
-}
-
 priv fn at_snapshot_valid(snapshot: freemix.protocol.SnapshotMessage) -> bool {
     match (try freemix.protocol.SnapshotMessage.validate(snapshot.clone())) {
         .Ok(()) => true
@@ -83,12 +76,6 @@ priv fn at_batch_valid(batch: freemix.protocol.DurableEventBatch) -> bool {
         .Ok(()) => true
         .Err(_) => false
     }
-}
-
-priv fn at_authority_provide(config: ControlConfig) {
-    // Helper never called; wiring is inlined in each test so the provide
-    // effect stack stays explicit.
-    let _ = config
 }
 
 test "authority: handshake submit replay cut events page and resume over real engine" {

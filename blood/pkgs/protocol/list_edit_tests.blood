@@ -14,7 +14,8 @@ test "list edit: commands survive the wire and only valid ones pass" {
     let good: Vec<ListEditOperation> = [
         .Create { items: [file.clone()], options: lw_options() }, .Insert { items: [file.clone()], index: .Some(0) },
         .ImportM3u { text: "a.mp4\n", folder: "", index: .None }, .Remove { items: [1, 2] }, .Reorder { items: [2, 1] },
-        .Replace { item: 1, uri: "asset://b.mp4", title: .None }, .Trim { item: 1, mark_in: 0, mark_out: .None },
+        .Replace { item: 1, uri: "asset://b.mp4", title: .None }, .Trim { item: 1, mark_in: 0, mark_out: .None }, .Transition { item: 1, transition: .None },
+        .Transition { item: 1, transition: .Some(MediaListTransitionSpec { kind: .Dip, duration_frames: 7 }) },
         .Rename { item: 1, title: .None }, .Options { options: lw_options() }, .Select { item: 1 },
     ]
     for operation in good {
@@ -23,6 +24,7 @@ test "list edit: commands survive the wire and only valid ones pass" {
         assert std.json.decode<ListEditCommand>(std.json.encode(command))? == command
     }
     assert !lw_ok(.Remove { items: [] }) && !lw_ok(.Remove { items: [1, 1] }) && !lw_ok(.Reorder { items: [0] })
+    assert !lw_ok(.Transition { item: 1, transition: .Some(MediaListTransitionSpec { kind: .Dip, duration_frames: 0 }) })
     assert !lw_ok(.Trim { item: 1, mark_in: 4, mark_out: .Some(4) }) && !lw_ok(.Select { item: MAX_MEDIA_LIST_ITEM_ID + 1 })
     assert !lw_ok(.Insert { items: [], index: .None }) && !lw_ok(.ImportM3u { text: "", folder: "", index: .None })
     assert !lw_ok(.ImportM3u { text: "x".repeat(MAX_LIST_EDIT_TEXT_BYTES + 1), folder: "", index: .None })

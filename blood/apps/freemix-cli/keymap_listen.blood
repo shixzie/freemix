@@ -103,7 +103,7 @@ priv fn listen_say(text: str) -> bool needs { std.sys.Stdio } {
 }
 
 /// The map if its system-wide keys can be used on Linux.
-priv fn listen_map(path: str) -> Result<freemix.automation.Keymap, str> needs { std.sys.Fs } {
+priv fn listen_map(path: str) -> Result<freemix.automation.Keymap, str> needs { freemix.vetting.FileTrial, std.sys.Fs } {
     let map = match keymap_load(path) { .Ok(map) => map, .Err(why) => return .Err(why) }
     if listen_bindings(map).is_empty() { return .Err("the file has no system-wide key; set one with page=system") }
     if listen_bindings(map).len() > 64 { return .Err("at most 64 system-wide keys are possible") }
@@ -112,7 +112,7 @@ priv fn listen_map(path: str) -> Result<freemix.automation.Keymap, str> needs { 
 }
 
 pub fn run_keymap_listen(args: Vec<str>) -> CliOutcome
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, freemix.process.Processes } {
+    needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, freemix.process.Processes } {
     let call = parse_keymap_listen(args.view_of()) catch { e => return CliOutcome.failure(2, "error: ${e.message}\nrun `freemix-cli help` for usage") }
     let map = match listen_map(call.file) { .Ok(map) => map, .Err(why) => return CliOutcome.failure(1, "error: ${why}") }
     let .Some(desktop) = listen_desktop(call, std.sys.Env.var("WAYLAND_DISPLAY"), std.sys.Env.var("DISPLAY")) else {
@@ -139,7 +139,7 @@ priv fn ListenHelper.end(mut h: ListenHelper) needs { freemix.process.Processes 
 }
 
 priv fn listen_run(mut s: freemix.studio_admin.OutputSession, target: freemix.studio_admin.AdminTarget, call: KeymapListenCli, first: freemix.automation.Keymap, desktop: KeymapDesktop) -> CliOutcome
-    needs { freemix.client.ClientTransport, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, freemix.process.Processes } {
+    needs { freemix.vetting.FileTrial, freemix.client.ClientTransport, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, freemix.process.Processes } {
     let map = first.clone()
     let h = ListenHelper {}
     let look = remote_now() + LISTEN_FILE_MS

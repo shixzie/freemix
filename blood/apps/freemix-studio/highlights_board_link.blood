@@ -600,10 +600,3 @@ priv fn highlights_keep_open(mut m: HighlightsMount, now: u64) -> bool {
 
 /// Whether a snapshot of the page has what it will show.
 priv fn highlights_reported(m: HighlightsMount) -> bool { !m.data.problem.en.is_empty() || (m.data.current && m.state.picture.is_some()) }
-
-/// Call after the worker has ended: drops frames nobody took.
-priv fn highlights_end(mut m: HighlightsMount, frames: std.sync.Channel<HighlightsFrame>) {
-    while frames.try_recv() is .Ok(_) {}
-    m.data = HbData {}
-    hb_blank(mut m.state)
-}

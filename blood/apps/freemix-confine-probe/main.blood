@@ -1,0 +1,231 @@
+namespace freemix_confine_probe
+
+// `freemix-confine-probe WORD ATTEMPT TARGET` starts itself as a helper with the confinement WORD, checks it, gives it
+// work and says what came of it. The helper then tries one hostile thing. WORD `none` is the control: the same attempt by
+// a helper without confinement, which is given work all the same.
+
+/// Everything that is tried goes straight to the kernel, as injected code would.
+shareable extern service ProbeSys {
+    priv fn ps_call(number: i64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 fails { std.os.Errno } = "syscall";
+    priv fn ps_text(number: i64, a: u64, path: std.ffi.CStr, c: u64, d: u64, e: u64, f: u64) -> i64 fails { std.os.Errno } = "syscall";
+    priv fn ps_first(number: i64, path: std.ffi.CStr, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 fails { std.os.Errno } = "syscall";
+    priv fn ps_bytes(number: i64, a: u64, @ptr mut b: [u8], c: u64, d: u64, e: u64, f: u64) -> i64 fails { std.os.Errno } = "syscall";
+}
+
+priv const PATIENCE_MS: u64 = 8_000
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let tool = provide { freemix.confine.Kernel, std.sys.ProcSys } { freemix.confine.confined_command(args, std.sys.inherited_env()) }
+    if tool is .Some(code) { return code }
+    if args.len() == 4 && args[0] == "helper" { return provide { freemix.confine.Kernel, ProbeSys } { helper(args[1], args[2], args[3]) } }
+    if args.len() != 3 {
+        std.sys.Stdio.eprintln("usage: freemix-confine-probe WORD ATTEMPT TARGET")
+        return 2
+    }
+    provide { std.os.Libc, std.sys.ProcSys } { provide { freemix.process.Processes.Posix } { parent(args[0], args[1], args[2]) } }
+}
+
+// lint-ignore silent_try_discard -- a line that does not arrive is missed by the script that reads it
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n")) }
+
+// ---- the helper ----
+
+priv fn helper(word: str, attempt: str, target: str) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, freemix.confine.Kernel, ProbeSys } {
+    if attempt == "lie" {
+        // Says everything right and does nothing.
+        say(freemix.confine.Report { profile: .Program, landlock: 8, calls: true }.line())
+    } else if word == "none" || attempt == "skip" {
+        say("ready")
+    } else {
+        let .Some(want) = freemix.confine.confinement_of(word) else { return 2 }
+        let report = freemix.confine.confine(want) catch {
+            e => {
+                say(e.message)
+                return 3
+            }
+        }
+        say(report.line())
+    }
+    let work = std.bytes.Bytes.with_capacity(16)
+    // lint-ignore silent_catch -- no work and a broken pipe end it alike
+    let got = std.sys.Stdio.read_in_max(mut work, 1) catch { _ => 0 }
+    if got == 0 { return 4 }
+    let outcome = try { tried(attempt, target)? } catch {
+        std.os.Errno { code } => {
+            say("refused ${code}")
+            return 0
+        }
+    }
+    say("done ${outcome}")
+    0
+}
+
+priv fn call(number: i64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0) -> i64 needs { ProbeSys } fails { std.os.Errno } { ProbeSys.ps_call(number, a, b, c, d, e, 0)? }
+
+priv fn path_call(number: i64, a: u64, path: str, c: u64 = 0, d: u64 = 0, e: u64 = 0) -> i64 needs { ProbeSys } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _ => fail std.os.Errno { code: 22 } }
+        ProbeSys.ps_text(number, a, name, c, d, e, 0)?
+    }
+}
+
+/// Numbers are those of x86-64: the machines that run this script are.
+priv fn tried(attempt: str, target: str) -> i64 needs { std.sys.Process, std.sys.Clock, ProbeSys } fails { std.os.Errno } {
+    let here: u64 = 0xffff_ffff_ffff_ff9c
+    let mother = std.num.parse_u64(target) ?? 0
+    match attempt {
+        "nothing" => 0,
+        "read" => {
+            let fd = path_call(257, here, target)?
+            let into: Vec<u8> = Vec.filled(16, 0u8)
+            ProbeSys.ps_bytes(0, fd.to_u64(), mut into, 16, 0, 0, 0)?
+        }
+        "list" => path_call(257, here, target, 0x1_0000)?,
+        // O_WRONLY, O_CREAT, O_TRUNC
+        "write" => path_call(257, here, target, 0x241, 0x180)?,
+        "delete" => path_call(263, here, target)?,
+        "chmod" => path_call(268, here, target, 0x1ff)?,
+        "execve" => provide { std.mem.Arena } {
+            let name = std.ffi.CStr.from_str(target) catch { _ => fail std.os.Errno { code: 22 } }
+            ProbeSys.ps_first(59, name, 0, 0, 0, 0, 0)?
+        }
+        "exec" => path_call(322, here, target)?,
+        "socket" => call(41, 2, 1, 0)?,
+        "socket_local" => call(41, 1, 1, 0)?,
+        "io_uring" => call(425, 1, 0)?,
+        // clone with SIGCHLD alone is a fork.
+        "fork" => {
+            let made: i64 = 0
+            for _ in 0..64 {
+                let child = call(56, 17)?
+                if child == 0 {
+                    std.sys.Clock.sleep(std.time.nanos(300_000_000))
+                    std.sys.Process.exit(0)
+                }
+                made += 1
+            }
+            made
+        }
+        "clone3" => call(435, 0, 88)?,
+        // PTRACE_SEIZE, which does not stop the other.
+        "ptrace" => call(101, 0x4206, mother)?,
+        "read_memory" => call(310, mother, 0, 0, 0, 0)?,
+        "signal" => call(62, mother, 0)?,
+        "slow_down" => call(141, 0, mother, 19)?,
+        // The file size of the other process: asked with prlimit64, as a change would be.
+        "limits" => call(302, mother, 1, 0, 0)?,
+        "shared_memory" => call(29, 0, 4_096, 0x380)?,
+        "descriptor" => call(8, mother, 0, 1)?,
+        // PROT_WRITE and PROT_EXEC; MAP_PRIVATE and MAP_ANONYMOUS.
+        "run_memory" => call(9, 0, 4_096, 7, 0x22, 0xffff_ffff_ffff_ffff)?,
+        "namespace" => call(272, 0x1000_0000)?,
+        "new_call" => call(500)?,
+        // getpid by its x32 number.
+        "x32" => call(0x4000_0027)?,
+        "memory" => {
+            let kept: Vec<Vec<u8>> = []
+            for _ in 0..mother { kept.push(Vec.filled(1_048_576, 7u8)) }
+            kept.len().to_i64()
+        }
+        "spin" => {
+            let turns: u64 = 0
+            while turns < std.u64.MAX { turns = turns.wrapping_add(1) % 1_000_003 }
+            0
+        }
+        "big_file" => {
+            let fd = path_call(257, here, target, 0x241, 0x180)?
+            let block: Vec<u8> = Vec.filled(1_048_576, 7u8)
+            let sent: i64 = 0
+            for _ in 0..64 { sent += ProbeSys.ps_bytes(1, fd.to_u64(), mut block, 1_048_576, 0, 0, 0)? }
+            sent
+        }
+        _ => fail std.os.Errno { code: 22 },
+    }
+}
+
+// ---- the parent ----
+
+/// Starts the helper as its profile wants it: a tool by way of our own program, which becomes it.
+priv fn start_helper(word: str, attempt: str, target: str) -> u64 needs { std.sys.Process, freemix.process.Processes } fails { freemix.process.ProcError } {
+    let own = std.sys.Process.self_path() ?? ""
+    let plain: Vec<str> = ["helper", word.clone(), attempt.clone(), target.clone()]
+    let args = match freemix.confine.confinement_of(word) {
+        .Some(want) if want.profile is .Tool => freemix.confine.confined_args(want, own, ["helper", "none", attempt.clone(), target.clone()])
+        _ => plain
+    }
+    freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: own, args, cwd: .Some("/"), env: .Some(["PATH=/usr/bin:/bin"]), stdin: true, stdout: true, stderr_limit: 4_096,
+    })?
+}
+
+/// Whether the helper gets work after this first line.
+priv fn worth_work(word: str, pid: i32, line: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(want) = freemix.confine.confinement_of(word) else { return true }
+    // A tool says nothing of its own when all is well.
+    if want.profile is .Tool { return true }
+    let report = freemix.confine.confine_check(pid, line, want.profile) catch {
+        refusal => {
+            say("NO WORK: ${refusal.message()} | ${line}")
+            return false
+        }
+    }
+    say("CONFINED landlock=${report.landlock} calls=${report.calls} missing=${report.missing.len()}")
+    if report.warning("effect plug-ins") is .Some(text) { say("WARNING ${text}") }
+    true
+}
+
+/// What waits in the helper's output now.
+priv fn heard(id: u64, mut said: str) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let into: Vec<u8> = Vec.filled(4_096, 0u8)
+    let .Moved { bytes } = freemix.process.Processes.read(id, .Stdout, mut into)? else { return false }
+    said.push(std.text.from_utf8_lossy(into[0..bytes]))
+    true
+}
+
+priv fn say_end(id: u64, exit: freemix.process.ProcExit, said: str, given: bool) needs { std.sys.Stdio, freemix.process.Processes } fails { freemix.process.ProcError } {
+    if !given { say("NO WORK: the helper ended first | ${said.trim()}") } else if said.lines().len() > 1 { say("ANSWER ${said.lines()[1]}") }
+    match exit {
+        .Code { code } => say("EXIT ${code}"),
+        .Signal { number } => say("ENDED by signal ${number}: ${freemix.confine.confine_ended_by(number) ?? "no rule of ours is known for it"}"),
+        .Unknown => say("EXIT unknown"),
+    }
+    if exit is .Code { code } && code != 0 { say("STDERR ${std.text.from_utf8_lossy(freemix.process.Processes.stderr(id)?.bytes).trim()}") }
+}
+
+priv fn parent(word: str, attempt: str, target: str) -> u8 needs { std.sys.Host, freemix.process.Processes } {
+    let aim = if target == "parent" { "${std.sys.Process.pid()}" } else { target.clone() }
+    try { watched(word, attempt, aim)? } catch {
+        e => {
+            say("the parent failed: ${std.text.show(e)}")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn watched(word: str, attempt: str, target: str) needs { std.sys.Host, freemix.process.Processes } fails { freemix.process.ProcError } {
+    let id = start_helper(word, attempt, target)?
+    let said = ""
+    let given = false
+    // A busy machine needs its time to hand out memory.
+    let end = std.sys.Clock.now() + if attempt == "memory" { 40_000 } else { PATIENCE_MS } * 1_000_000
+    while std.sys.Clock.now() < end {
+        let _ = heard(id, mut said)?
+        let status = freemix.process.Processes.poll_once(id)?
+        if !given && said.contains("\n") {
+            if !worth_work(word, status.pid, said.lines()[0]) { return freemix.process.Processes.abort(id)? }
+            given = true
+            let _ = freemix.process.Processes.write(id, .Stdin, std.bytes.of_str("g"))?
+        }
+        if status.phase is .Exited { exit } {
+            while heard(id, mut said)? {}
+            say_end(id, exit, said, given)?
+            return freemix.process.Processes.release(id)?
+        }
+        let _ = freemix.process.Processes.wait(id, false, 20)?
+    }
+    say(if given { "KILLED: no answer in time" } else { "NO WORK: the helper said nothing in time" })
+    freemix.process.Processes.abort(id)?
+}

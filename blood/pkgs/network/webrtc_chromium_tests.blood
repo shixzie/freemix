@@ -172,9 +172,8 @@ test "dtls: the offer Chromium 156 makes is answered" {
     assert read.media.len() == 2 && read.media[0].codecs.len() == 1 && read.media[0].codecs[0].payload_type == 111
     let s = ws_session("${offer}\r\n")?
     let text = s.answer()
-    assert text.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n") && text.contains("m=video 9 UDP/TLS/RTP/SAVPF 96\r\n")
-    // Agreeing to feedback nobody sends would pin the browser to its starting bitrate.
-    assert !text.contains("transport-cc") && text.contains("a=rtcp-fb:96 nack pli\r\n") && text.contains("a=rtcp-fb:96 goog-remb\r\n")
+    assert text.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n") && text.contains("m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n")
+    assert text.split("a=extmap:3 http").len() == 3 && text.contains("a=rtcp-fb:96 transport-cc\r\n") && text.contains("a=rtcp-fb:96 nack pli\r\n") && text.contains("a=rtcp-fb:96 goog-remb\r\n")
 }
 
 /// The offer of headless Firefox 153.9.0 on Linux for a microphone, a camera and a screen, as

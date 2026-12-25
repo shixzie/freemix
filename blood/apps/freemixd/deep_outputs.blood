@@ -58,8 +58,15 @@ priv fn encode_deep(mut live: MediaState, show: freemix.engine.ShowState, p: fre
         let .Some(sink) = slot.spec.deep else { continue }
         if destination_due(slot, now_ms) && !(routes.any { row => row.0 == slot.route && row.1 == sink }) { routes.push((slot.route, sink)) }
     }
-    for (route, sink) in routes {
-        let drawn = try draw_deep(mut live, show, p, route, sink)
+    for place in 0..routes.len() {
+        let (route, sink) = routes[place]
+        let kind = shed_kind(route, p)
+        let again = shed_repeat(mut live.shed, kind, route, .Some(sink), show.current_frame, place, p.settings.video.dims)
+        let drawn: Result<freemix.types.RawVideo, freemix.live_video.VideoError> = if again.take() is .Some(same) { .Ok(move same) } else {
+            let fresh = try draw_deep(mut live, show, p, route, sink)
+            if fresh is .Ok(frame) { shed_keep(mut live.shed, kind, route, .Some(sink), frame) }
+            move fresh
+        }
         for slot in mut live.destinations {
             if slot.route != route || slot.spec.deep != .Some(sink) || !destination_due(slot, now_ms) { continue }
             feed_destination(mut slot, drawn, live.audio, now_ms)

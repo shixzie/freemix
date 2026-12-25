@@ -193,6 +193,7 @@ priv fn validate_inputs_report(project: Project, mut errors: Vec<ValidationError
     validate_input_kind_counts(project, mut errors)
 }
 
+// bandage-ignore-next-line high-complexity -- one arm for each kind of input, checked field by field
 priv fn validate_input_kind(
     project: Project,
     input_id: freemix.types.InputId,
@@ -263,7 +264,7 @@ priv fn validate_input_kind(
                 }
             }
         },
-        .Alias { target, crop, effects, opacity, mask } => {
+        .Alias { target, crop, effects, opacity, mask, place, camera } => {
             if target == input_id {
                 errors.push(ValidationError { entity, field: "kind.alias.target", kind: ValidationErrorKind.SelfReference })
             } else if !has_input(project, target) {
@@ -289,6 +290,12 @@ priv fn validate_input_kind(
                     || m.x + m.width > limit_w || m.y + m.height > limit_h {
                     errors.push(ValidationError { entity, field: "kind.alias.mask", kind: ValidationErrorKind.OutOfRange })
                 }
+            }
+            if place is .Some(p) && !p.is_valid() {
+                errors.push(ValidationError { entity, field: "kind.alias.place", kind: ValidationErrorKind.OutOfRange })
+            }
+            if camera is .Some(p) && !p.is_valid() {
+                errors.push(ValidationError { entity, field: "kind.alias.camera", kind: ValidationErrorKind.OutOfRange })
             }
             let _ = opacity
         },

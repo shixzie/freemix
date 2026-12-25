@@ -1,0 +1,12 @@
+/// `freemix-gpu-probe`: runs two shaders on the machine's Vulkan device and compares them with the CPU, for evidence only.
+Package {
+    name: "freemix-gpu-probe"
+    src: "."
+    entry: "freemix_gpu_probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.color" }
+        Dep { name: "freemix.vulkan", allow_ffi: true }
+        Dep { name: "color", source: .Blood }
+    ]
+}

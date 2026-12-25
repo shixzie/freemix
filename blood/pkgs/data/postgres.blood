@@ -260,7 +260,7 @@ priv fn pg_login(mut s: PgSession, body: [u8]) fails { PgError } {
 
 priv fn pg_attribute(text: str, name: u8) -> Option<str> {
     for part in text.split(",") {
-        if part.len() >= 2 && part.byte(0) == name && part.byte(1) == '=' { return .Some(part[2..part.len()].clone()) }
+        if part.len() >= 2 && part.byte(0) == name && part.byte(1) == '=' { return .Some(freemix.types.text_between(part, 2, part.len())) }
     }
     .None
 }

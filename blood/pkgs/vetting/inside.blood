@@ -1,0 +1,76 @@
+namespace freemix.vetting
+
+// The child. Its limits are its own to set, before it has read a byte: no file and no socket can be opened from then on.
+
+/// The most a child is fed: a full journal and what goes with it.
+priv const VET_MAX_BYTES: u64 = 256 * 1024 * 1024
+
+pub shareable extern service VetSys {
+    /// Soft and hard limit, 64 bits each on every system we run on.
+    fn set_limit(what: i32, @ptr mut pair: [u64]) -> i32 = "setrlimit";
+}
+
+/// `whole` is for a project, which is read with its journal, and for a font: some have 65,535 outlines.
+priv fn vet_limits(whole: bool) needs { VetSys } {
+    let linux = std.os.target() is .Linux
+    let rows: [(i32, u64); 4] = [
+        // No core file, processor seconds, address space, and no descriptor beyond the three it has.
+        (4, 0), (0, if whole { 20 } else { 5 }), (if linux { 9 } else { 5 }, if whole { 6 } else { 3 } * 1_073_741_824),
+        (if linux { 7 } else { 8 }, 3),
+    ]
+    for row in rows {
+        // The hard limit of processor time kills. A second above it, the soft one says what happened.
+        let pair: [u64; 2] = [row.1, if row.0 == 0 { row.1 + 1 } else { row.1 }]
+        let _ = VetSys.set_limit(row.0, mut pair)
+    }
+}
+
+/// Everything from standard input, under the limits. None if it cannot be read or is too much.
+pub fn vet_input(whole: bool) -> Option<std.bytes.Bytes> needs { std.sys.Stdio, std.sys.Env, VetSys } {
+    vet_limits(whole)
+    let bytes = std.bytes.Bytes.with_capacity(65_536)
+    loop {
+        let n = std.sys.Stdio.read_in_max(mut bytes, 1_048_576) catch { _ => return .None }
+        if n == 0 { break }
+        if bytes.len() > VET_MAX_BYTES { return .None }
+    }
+    let word = std.sys.Env.var(VET_SELFTEST) ?? ""
+    if !word.is_empty() { vet_selftest(word, bytes.view_of()) }
+    .Some(move bytes)
+}
+
+/// The last thing a child does.
+pub fn vet_say(bytes: u64, work: VetWork) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(VetReport { bytes, unit: work.unit.clone(), walked: work.walked, taken: work.taken }.line())
+}
+
+/// What a reader did. A refusal is as good an end as any.
+@derive(Eq, Show)
+pub struct VetWork { pub unit: str, pub walked: u64 = 0, pub taken: bool = false }
+
+pub fn VetWork.done(unit: str, walked: u64) -> VetWork { VetWork { unit: unit.clone(), walked, taken: true } }
+pub fn VetWork.refused(unit: str) -> VetWork { VetWork { unit: unit.clone() } }
+
+pub fn vet_contains(bytes: [u8], word: str) -> bool {
+    let wanted = std.bytes.of_str(word)
+    if wanted.len() == 0 || bytes.len < wanted.len() { return false }
+    for at in 0..bytes.len - wanted.len() + 1 {
+        if bytes[at] == wanted[0] && bytes[at..at + wanted.len()] == wanted.view_of() { return true }
+    }
+    false
+}
+
+pub fn vet_trap() {
+    let none: Vec<u8> = []
+    let at = none.len()
+    // Out of bounds, as the parsers' real faults were.
+    assert none[at] == 0
+}
+
+priv fn vet_selftest(word: str, bytes: [u8]) {
+    if vet_contains(bytes, "${word}-trap") { vet_trap() }
+    if vet_contains(bytes, "${word}-slow") {
+        let turns: u64 = 0
+        while turns < std.u64.MAX { turns = turns.wrapping_add(1) % 1_000_003 }
+    }
+}

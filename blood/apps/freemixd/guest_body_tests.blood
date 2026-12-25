@@ -80,7 +80,7 @@ priv fn gx_heard() -> u64 needs { freemix.guest.MediaLinks } fails { freemix.gue
 
 test "guest body: the largest picture and sound get through whole, and one byte more does not" {
     provide { std.sys.Clock.Test, GuestDice, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
-        provide { freemix.guest_media.GuestRtc.Off, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+        provide { freemix.guest_media.GuestRtc.Off, freemix.web_access.ClientAddress.Shared, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
             let (link, seat) = gm_join(lobby, "Ana")?
@@ -114,7 +114,7 @@ test "guest body: the largest picture and sound get through whole, and one byte 
 }
 
 test "guest body: a longer one is refused from its headers, and other endpoints keep their limit" {
-    provide { GuestBodyNeighbour, freemix.guest.MediaLinks.Off } { provide { freemix.guest_media.GuestRtc.Off, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+    provide { GuestBodyNeighbour, freemix.guest.MediaLinks.Off } { provide { freemix.guest_media.GuestRtc.Off, freemix.web_access.ClientAddress.Shared, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
         let server = http.TestServer.new()?
         let long: Vec<u8> = Vec.filled(200_000, 0u8)
         for path in ["open", "sound", "picture", "close"] {
@@ -133,7 +133,7 @@ test "guest body: a longer one is refused from its headers, and other endpoints 
 
 test "guest body: no other site is let in, and no key means no media" {
     provide { std.sys.Clock.Test, GuestDice, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
-        provide { freemix.guest_media.GuestRtc.Off, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+        provide { freemix.guest_media.GuestRtc.Off, freemix.web_access.ClientAddress.Shared, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             for path in GUEST_MEDIA_PATHS {
                 let asked = server.call(http.TestReq.options(path).header("Host", "mix.local:8443").header("Origin", "https://evil.example")
@@ -194,7 +194,7 @@ test "guest body: only the size that was checked can reach the decoder" {
 }
 
 test "guest body: a picture withdrawn while it is decoded stays away, also when pictures are allowed again" {
-    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueueAlone } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         let (link, seat) = gm_join(lobby, "Ana")?
         let key = freemix.guest.MediaLinks.open(seat, freemix.guest.GuestLobby.ticket(link)?.token)?.token.clone()
@@ -229,7 +229,7 @@ test "guest body: a picture withdrawn while it is decoded stays away, also when 
 
 test "guest body: what arrives without permission is not kept for later" {
     provide { std.sys.Clock.Test, GuestDice, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
-        provide { freemix.guest_media.GuestRtc.Off, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+        provide { freemix.guest_media.GuestRtc.Off, freemix.web_access.ClientAddress.Shared, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
             let (link, seat) = gm_join(lobby, "Ana")?

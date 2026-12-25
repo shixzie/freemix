@@ -3,7 +3,7 @@ namespace freemix.routing
 // PTZ camera control for the CLI and the Studio console: the grammar, the
 // binding of a command to the camera state the operator saw, and the text.
 
-pub const PTZ_BOARD_USAGE: str = "ptz [status] | ptz stop INPUT | ptz nudge INPUT PAN TILT [ZOOM [FOCUS]] | ptz recall INPUT SLOT | ptz focus INPUT auto|manual"
+pub const PTZ_BOARD_USAGE: str = "ptz [status] | ptz stop INPUT | ptz nudge INPUT PAN TILT [ZOOM [FOCUS]] | ptz recall INPUT SLOT | ptz home INPUT | ptz goto INPUT PAN TILT [ZOOM] | ptz focus INPUT auto|manual"
 /// How long one typed nudge moves the camera.
 pub const PTZ_NUDGE_MS: u64 = 300
 
@@ -15,6 +15,9 @@ pub enum PtzBoardAction {
     Nudge { input: u64, pan: i32, tilt: i32, zoom: i32, focus: i32 }
     Recall { input: u64, slot: u16 }
     Focus { input: u64, auto: bool }
+    Home { input: u64 }
+    /// To a place that a status showed.
+    Goto { input: u64, pan: i32, tilt: i32, zoom: Option<i32> }
 }
 
 /// The least role. The daemon checks the permission itself.
@@ -33,6 +36,14 @@ priv fn ptz_speed(text: str) -> i32 fails { Usage } {
     let full = freemix.protocol.PTZ_FULL_SPEED.to_i64()
     let .Some(n) = freemix.protocol.parse_canonical_i64(text) else { fail problem("PTZ speeds are whole numbers from -1000 to 1000") }
     if n < -full || n > full { fail problem("PTZ speeds are whole numbers from -1000 to 1000") }
+    n.to_i32()
+}
+
+pub const PTZ_PLACE_RANGE: str = "a camera place is PAN and TILT from -32768 to 32767 and ZOOM from 0 to 65535"
+
+pub fn ptz_units(text: str) -> i32 fails { Usage } {
+    let .Some(n) = freemix.protocol.parse_canonical_i64(text) else { fail problem(PTZ_PLACE_RANGE) }
+    if n < -32_768 || n > 65_535 { fail problem(PTZ_PLACE_RANGE) }
     n.to_i32()
 }
 
@@ -56,6 +67,13 @@ pub fn parse_ptz_board(words: [str]) -> PtzBoardAction fails { Usage } {
             let .Some(slot) = freemix.protocol.parse_canonical_u64(words[3]) else { fail problem("slot must be a number") }
             if slot > 254 { fail problem("slot must be 0-254") }
             .Recall { input: positive(words[2], "input")?, slot: slot.to_u16() }
+        },
+        "home" if count == 3 => .Home { input: positive(words[2], "input")? },
+        "goto" if count == 5 || count == 6 => {
+            let (pan, tilt) = (ptz_units(words[3])?, ptz_units(words[4])?)
+            let zoom: Option<i32> = if count == 6 { .Some(ptz_units(words[5])?) } else { .None }
+            if !freemix.protocol.ptz_place_valid(pan, tilt, zoom) { fail problem(PTZ_PLACE_RANGE) }
+            .Goto { input: positive(words[2], "input")?, pan, tilt, zoom }
         },
         "focus" if count == 4 && (words[3] == "auto" || words[3] == "manual") =>
             .Focus { input: positive(words[2], "input")?, auto: words[3] == "auto" },
@@ -82,6 +100,8 @@ pub fn bind_ptz_board(status: freemix.protocol.PtzDeskStatus, action: PtzBoardAc
         .Nudge { input, .. } => input,
         .Recall { input, .. } => input,
         .Focus { input, .. } => input,
+        .Home { input } => input,
+        .Goto { input, .. } => input,
         _ => return .Err(.Invalid),
     }
     let .Some(camera) = ptz_camera(status, input) else { return .Err(.NotGranted) }
@@ -97,6 +117,8 @@ pub fn bind_ptz_board(status: freemix.protocol.PtzDeskStatus, action: PtzBoardAc
         .Nudge { pan, tilt, zoom, focus, .. } =>
             .Ok(.Drive { target, serial: camera.serial.saturating_add(1), pan, tilt, zoom, focus, hold_ms: PTZ_NUDGE_MS }),
         .Recall { slot, .. } => if slot < camera.presets { .Ok(.Recall { target, slot }) } else { .Err(.Slot) },
+        .Home { .. } => .Ok(.Home { target }),
+        .Goto { pan, tilt, zoom, .. } => .Ok(.Place { target, pan, tilt, zoom }),
         .Focus { auto, .. } => .Ok(.Focus { target, auto }),
         _ => .Err(.Invalid),
     }
@@ -115,7 +137,7 @@ pub fn ptz_board_text(status: freemix.protocol.PtzDeskStatus) -> str {
         else { out.push(" unconfirmed") }
         if c.held { out.push(if c.yours { " by=you" } else { " by=another" }) }
         if c.presets > 0 { out.push(" presets=0-${c.presets - 1}") }
-        if c.position is .Some(p) { out.push(" pan=${p.pan} tilt=${p.tilt}") }
+        if c.position is .Some(p) { out.push(" pan=${p.pan} tilt=${p.tilt}${if p.zoom is .Some(z) { " zoom=${z}" } else { "" }}") }
         if c.last is .Some(why) { out.push(" last=${why}") }
         out.push("\n")
     }

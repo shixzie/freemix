@@ -60,6 +60,8 @@ priv layer RtmCalls: freemix.live_sink.Sinks {
         if bad { fail .BadFrame { detail: "block width" } }
         .Queued
     }
+    fn limited(handle: freemix.live_sink.SinkHandle, mut into: Vec<f32>) -> bool { false }
+    fn set_ceilings(rows: [freemix.live_sink.SinkCeiling]) {}
     fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
     fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
         seen.with { mut all => rtm_answer(all[handle.id - 1], handle) }

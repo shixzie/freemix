@@ -110,6 +110,8 @@ priv fn dtls_utc_time(seconds: u64) -> str {
 }
 
 priv const DTLS_ECDSA_SHA256: [u8; 10] = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+/// rsaEncryption with its NULL.
+priv const DTLS_RSA: [u8; 13] = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]
 priv const DTLS_EC_P256: [u8; 19] = [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
 
 /// X.509 v3 without extensions, issuer and subject `CN=FreeMix`. Without a keyUsage extension the
@@ -161,6 +163,42 @@ priv fn dtls_certificate(key: [u8; 32], serial: [u8; 8], from: u64, until: u64) 
 /// curve. Only the shape needed to reach it is read: names, dates, extensions and the
 /// certificate's own signature mean nothing here, because the fingerprint pins every byte.
 pub fn dtls_certificate_key(der: [u8]) -> Option<Vec<u8>> {
+    let (a, b) = dtls_certificate_parts(der)?
+    if a.len() != 19 || !std.crypto.ct_eq(a.view_of(), DTLS_EC_P256) || b.len() != 66 || b[0] != 0 { return .None }
+    let point = b[1..66].to_vec()
+    if tls.ec_point_valid(tls.Curve.P256, point.view_of()) { .Some(point) } else { .None }
+}
+
+/// An RSA key as TLS reads it: big-endian, without leading zeros.
+pub struct DtlsRsaKey {
+    pub modulus: Vec<u8>
+    pub exponent: Vec<u8>
+}
+
+/// The RSA key of a certificate, of 2048 to 8192 bits. Browsers have P-256; many telephones have this.
+pub fn dtls_certificate_rsa_key(der: [u8]) -> Option<DtlsRsaKey> {
+    let (a, b) = dtls_certificate_parts(der)?
+    if a.len() != 13 || !std.crypto.ct_eq(a.view_of(), DTLS_RSA) || b.len() < 2 || b[0] != 0 { return .None }
+    let raw = b[1..].to_vec()
+    let read: Option<DtlsRsaKey> = try {
+        let src = raw.view_of()
+        let top = tls.DerReader.new(src)
+        let whole = top.expect(src, 0x30)?
+        top.finish()?
+        let r = dtls_inside(src, whole.body)?
+        let n = r.expect(src, 0x02)?
+        let e = r.expect(src, 0x02)?
+        r.finish()?
+        Option.Some(DtlsRsaKey { modulus: dtls_magnitude(dtls_span(src, n.body)), exponent: dtls_magnitude(dtls_span(src, e.body)) })
+    } catch { _ => Option.None }
+    let key = read?
+    if tls.rsa_key_ok(key.modulus.view_of(), key.exponent.view_of()) { .Some(key) } else { .None }
+}
+
+priv fn dtls_magnitude(b: [u8]) -> Vec<u8> { if b.len > 1 && b[0] == 0 { b[1..b.len].to_vec() } else { b.to_vec() } }
+
+/// The key's algorithm and its bits, with the count of unused ones before them.
+priv fn dtls_certificate_parts(der: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     try {
         let top = tls.DerReader.new(der)
         let whole = top.expect(der, 0x30)?
@@ -176,12 +214,7 @@ pub fn dtls_certificate_key(der: [u8]) -> Option<Vec<u8>> {
         let algorithm = s.expect(der, 0x30)?
         let bits = s.expect(der, 0x03)?
         s.finish()?
-        let a = dtls_span(der, algorithm.body)
-        if a.len != 19 || !std.crypto.ct_eq(a, DTLS_EC_P256) { return .None }
-        let b = dtls_span(der, bits.body)
-        if b.len != 66 || b[0] != 0 { return .None }
-        let point = b[1..66].to_vec()
-        if tls.ec_point_valid(tls.Curve.P256, point.view_of()) { Option.Some(point) } else { Option.None }
+        Option.Some((dtls_span(der, algorithm.body).to_vec(), dtls_span(der, bits.body).to_vec()))
     } catch { _ => Option.None }
 }
 

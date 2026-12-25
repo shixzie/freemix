@@ -66,7 +66,7 @@ priv const MCP_ERROR_CODES: [(str, str); 49] = [
     ("code_stopped", "The program stopped itself with throw. completed lists the changes made before."),
     ("cancelled", "The client cancelled the request before its next call. completed lists the changes made before."),
     ("client_gone", "The client stopped reading before the next call was sent."),
-    ("unknown_tool", "Use freemix_search, freemix_call or freemix_execute."),
+    ("unknown_tool", "Use execute or search."),
     ("usage", "A launch option is wrong. Seen only on the command line."),
     ("io", "Standard input could not be read. Seen only on the command line."),
 ]
@@ -81,7 +81,7 @@ A failed tool result has `isError: true` and this object, as structured content 
 - `path`: the method that failed, if there is one.
 - `currentRevision`: the show's revision, if the daemon gave it.
 - `reason`: the daemon's stable word for why it refused, if it gave one, such as `marks_missing` or `media_missing`. For replay, `message` then says what is wrong.
-- `hint`: what to do about it, for the methods on title data.
+- `hint`: what to do about it. After a wrong name or field, the signatures of the methods that are meant.
 - `completed`: receipts of changes accepted before the failure. They stand. Do not send them again.
 
 A request that breaks the MCP protocol gets a JSON-RPC error instead, and no tool runs.
@@ -132,7 +132,7 @@ priv fn mcp_resources(s: McpSession, params: std.json.Value) -> str fails { McpF
     mcp_one_page(params)?
     let rows: Vec<str> = [
         mcp_resource(MCP_URI_METHODS, "methods", "FreeMix methods", "Every method this launch may use, by domain, without input schemas.", MCP_JSON),
-        mcp_resource(MCP_URI_CODE, "code-mode", "Code Mode", "The language of freemix_execute, with an example and its limits.", "text/plain"),
+        mcp_resource(MCP_URI_CODE, "code-mode", "Code Mode", "The language of execute, with an example and its limits.", "text/plain"),
         mcp_resource(MCP_URI_GRANTS, "grants", "Access and grants", "What limits a launch, and which grants this one has.", MCP_MARKDOWN),
         mcp_resource(MCP_URI_ERRORS, "errors", "Error codes", "Every error code, and what to do about it.", MCP_MARKDOWN),
         mcp_resource(MCP_URI_CANCELLED, "cancelled", "Cancelled requests", "What the latest cancelled tool calls had already done. They are not answered, so read this after cancelling.", MCP_JSON),
@@ -158,12 +158,9 @@ priv fn mcp_title_uri(uri: str) -> Option<str> {
     if n == 0 || "${n}" != id { .None } else { .Some(id) }
 }
 
-/// One method, by the way of a tool call.
+/// One method, with the grants of this launch.
 priv fn mcp_ask(method: str, args: std.json.Value) -> std.json.Value needs { AgentTools } fails { AgentError } {
-    let call = std.json.object()
-    call.push("method", agent_string(method))
-    call.push("args", args)
-    AgentTools.call(AGENT_CALL, call.finish())?
+    AgentTools.method(method, args)?
 }
 
 /// Reads the title's revision and then its still, with the same methods and
@@ -215,10 +212,7 @@ priv fn mcp_domain_page(s: McpSession, name: str) -> Option<str> {
     let methods: Vec<AgentListing> = []
     for spec in s.catalogue {
         if mcp_domain(spec) != name || !agent_enabled(s.access, spec) { continue }
-        methods.push(AgentListing {
-            method: spec.path.clone(), description: spec.about.clone(), grant: spec.grant.clone(), role: spec.role.token(),
-            enabled: true, write: spec.write, annotations: agent_annotations(spec), inputSchema: agent_method_schema(spec), returns: agent_returns(spec),
-        })
+        methods.push(agent_listing(s.access, spec))
     }
     if methods.is_empty() { return .None }
     .Some(std.json.encode(McpDomainPage { domain: name.clone(), readOnly: !agent_writable(s.access), methods }))
@@ -372,17 +366,8 @@ priv fn mcp_done(tool: str, result: std.json.Value) -> McpDone {
         if result.get_view("completed") is .Some(.List { items }) {
             for i in 0..items.len() { done.completed.push(items.get(i).clone()) }
         }
-    } else if mcp_true(result, "accepted") {
-        done.completed.push(code_receipt(mcp_text(result, "method") ?? "", result))
     }
     move done
-}
-
-priv fn mcp_true(value: std.json.Value, key: str) -> bool {
-    match value.get_view(key) {
-        .Some(found) => found.as_bool() == .Some(true),
-        .None => false,
-    }
 }
 
 /// Keeps the report of a cancelled tool call. Says what happened, for the log.

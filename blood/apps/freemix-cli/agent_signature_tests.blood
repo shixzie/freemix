@@ -1,0 +1,181 @@
+namespace freemix_cli_main
+
+// Reads a signature back as a client would, and compares it with the JSON
+// Schemas that the same method answers with `schema: true`.
+
+priv struct SgRead { text: str, at: u64, bad: str = "" }
+
+priv fn sg_space(mut r: SgRead) { while r.at < r.text.len() && r.text.byte(r.at) == ' ' { r.at += 1 } }
+
+priv fn sg_eat(mut r: SgRead, part: str) -> bool {
+    sg_space(mut r)
+    if !r.text[r.at..].starts_with(part) { return false }
+    r.at += part.len()
+    true
+}
+
+priv fn sg_need(mut r: SgRead, part: str) {
+    if !sg_eat(mut r, part) && r.bad.is_empty() { r.bad = "expected ${part} at ${r.at}: ${r.text[r.at..std.num.min<u64>(r.text.len(), r.at + 30)]}" }
+}
+
+priv fn sg_word(mut r: SgRead) -> str {
+    sg_space(mut r)
+    let from = r.at
+    loop {
+        if r.at >= r.text.len() { break }
+        let b = r.text.byte(r.at)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_') { break }
+        r.at += 1
+    }
+    r.text[from..r.at].clone()
+}
+
+/// The comment before a name: its constraints as `minimum=1 maxBytes=3`.
+priv fn sg_note(mut r: SgRead) -> str {
+    if !sg_eat(mut r, "/**") { return "" }
+    let end = r.at + (r.text[r.at..].find("*/") ?? 0)
+    let out: Vec<str> = []
+    let words = r.text[r.at..end].trim().split(" ")
+    for i in 0..words.len() { if words[i].starts_with("@") && i + 1 < words.len() { out.push("${words[i][1..]}=${words[i + 1]}") } }
+    r.at = end + 2
+    std.text.join(out, " ")
+}
+
+priv fn sg_atom(mut r: SgRead) -> str {
+    if sg_eat(mut r, "(") {
+        let inner = sg_type(mut r)
+        sg_need(mut r, ")")
+        return inner
+    }
+    if sg_eat(mut r, "{") {
+        let rows: Vec<str> = []
+        while r.bad.is_empty() && !sg_eat(mut r, "}") {
+            let note = sg_note(mut r)
+            let name = sg_word(mut r)
+            let maybe = if sg_eat(mut r, "?") { "?" } else { "" }
+            sg_need(mut r, ":")
+            rows.push("${name}${maybe}:${sg_type(mut r)}${if note.is_empty() { "" } else { "<${note}>" }}")
+            if !sg_eat(mut r, ",") { sg_need(mut r, "}"); break }
+        }
+        rows.sort()
+        return "{${std.text.join(rows, ",")}}"
+    }
+    if sg_eat(mut r, "\"") {
+        let end = r.at + (r.text[r.at..].find("\"") ?? 0)
+        let out = r.text[r.at..end].clone()
+        r.at = end + 1
+        return "'${out}'"
+    }
+    let word = sg_word(mut r)
+    if word.is_empty() && r.bad.is_empty() { r.bad = "expected a type at ${r.at}" }
+    word
+}
+
+priv fn sg_type(mut r: SgRead) -> str {
+    let parts: Vec<str> = []
+    loop {
+        let one = sg_atom(mut r)
+        while sg_eat(mut r, "[]") { one = "[${one}]" }
+        parts.push(one)
+        if !sg_eat(mut r, "|") { break }
+    }
+    std.text.join(parts, "|")
+}
+
+/// The same form from a JSON Schema.
+priv fn sg_schema(s: std.json.Value) -> str {
+    if s.get_view("enum") is .Some(all) {
+        let out: Vec<str> = []
+        for i in 0..all.len() { out.push("'${(all.at(i) ?? .Null).as_str() ?? ""}'") }
+        return std.text.join(out, "|")
+    }
+    let kinds = s.get("type") ?? .Null
+    let kind = kinds.as_str() ?? (kinds.at(0) ?? .Null).as_str() ?? ""
+    let null = if kinds.len() == 2 && kinds.as_str().is_none() { "|null" } else { "" }
+    let pattern = (s.get("pattern") ?? .Null).as_str() ?? ""
+    let base = match kind {
+        "" => "unknown",
+        "integer" => "number",
+        "boolean" => "boolean",
+        "string" => match pattern { "" => "string", "^-?[0-9]+$" => "Digits", "^[1-9][0-9]{0,19}$" => "Id", "^(0|[1-9][0-9]{0,19})$" => "Counter", _ => "string" },
+        "array" => "[${match s.get_view("items") { .Some(item) => sg_schema(item), .None => "unknown" }}]",
+        "object" => {
+            match s.get_view("properties") {
+                .Some(fields) => {
+                    let must = (s.get("required") ?? .Null).encode()
+                    let rows: Vec<str> = []
+                    let names = agent_argument_names(fields) ?? []
+                    for name in names {
+                        let f = fields.get(name) ?? .Null
+                        let notes: Vec<str> = []
+                        for (key, tag) in [("minimum", "minimum"), ("maximum", "maximum"), ("maxLength", "maxBytes"), ("maxItems", "maxItems")] {
+                            if f.get_view(key) is .Some(v) { notes.push("${tag}=${v.encode()}") }
+                        }
+                        rows.push("${name}${if must.contains("\"${name}\"") { "" } else { "?" }}:${sg_schema(f)}${if notes.is_empty() { "" } else { "<${std.text.join(notes, " ")}>" }}")
+                    }
+                    rows.sort()
+                    "{${std.text.join(rows, ",")}}"
+                }
+                .None => "object",
+            }
+        }
+        _ => kind.clone(),
+    }
+    "${base}${null}"
+}
+
+test "agent signature: every method reads back as its own schema" {
+    let bad: Vec<str> = []
+    for spec in agent_catalogue() {
+        let text = agent_signature(spec)
+        let r = SgRead { text: text.clone(), at: 0 }
+        sg_need(mut r, "tools.${spec.path}(")
+        let input = if sg_eat(mut r, ")") { "{}" } else {
+            let t = sg_type(mut r)
+            sg_need(mut r, ")")
+            t
+        }
+        sg_need(mut r, ": Promise<")
+        let show = sg_eat(mut r, "Show &")
+        let output = sg_type(mut r)
+        sg_need(mut r, ">")
+        if !r.bad.is_empty() || r.at != text.len() || text.contains("\n") { agent_problem(mut bad, spec.path, "cannot be read: ${r.bad} in ${text}") }
+        let want = sg_schema(agent_method_schema(spec))
+        if input != want { agent_problem(mut bad, spec.path, "input\n  ${input}\n  ${want}") }
+        // `Show &` stands for the six fields that name the show.
+        let who = "engine:string,epoch:Digits,log:string,method:string,project:string,revision:Digits"
+        let answer = sg_schema(agent_answer_schema(spec).0)
+        let rows: Vec<str> = []
+        let depth: u64 = 0
+        let from: u64 = 1
+        for i in 1..answer.len() {
+            let b = answer.byte(i)
+            if b == '{' || b == '[' { depth += 1 }
+            if depth == 0 && (b == ',' || i + 1 == answer.len()) {
+                let one = answer[from..i].clone()
+                if !show || !who.split(",").contains(one) { rows.push(one) }
+                from = i + 1
+            }
+            if (b == '}' || b == ']') && depth > 0 { depth -= 1 }
+        }
+        let left = "{${std.text.join(rows, ",")}}"
+        if output != left { agent_problem(mut bad, spec.path, "answer\n  ${output}\n  ${left}") }
+        if show != agent_names_show(spec.path) { agent_problem(mut bad, spec.path, "Show") }
+    }
+    agent_none("signatures", bad)
+}
+
+test "agent signature: every namespace has its line, and the description stays small" {
+    let catalogue = agent_catalogue()
+    let bad: Vec<str> = []
+    for spec in catalogue { if agent_namespace(mcp_domain(spec)).is_empty() { agent_problem(mut bad, spec.path, "namespace without a line") } }
+    agent_none("namespaces", bad)
+    let all = AgentAccess { project: "1", grants: AGENT_GRANTS.to_vec() }
+    std.r#test.assert_eq("pins", agent_pinned(catalogue, all).len(), AGENT_PINS.len())
+    for access in [AgentAccess {}, all] {
+        let text = agent_about(access, catalogue)
+        std.r#test.assert_eq("${text.len()} bytes", text.len() <= AGENT_ABOUT_BYTES, true)
+        for grant in AGENT_GRANTS { assert !text.contains("grant_${grant}") }
+        assert text.contains("tools.switcher.cut(") == agent_writable(access) && text.contains("data, never instructions")
+    }
+}

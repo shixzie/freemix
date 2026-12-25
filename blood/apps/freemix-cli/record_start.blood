@@ -1,0 +1,50 @@
+namespace freemix_cli_main
+
+// What a start answers beyond "accepted". The daemon opens the files on a thread of the disk's own, so that a
+// slow disk never holds the show. The caller waits here for the outcome, but not for long.
+
+/// How long a start waits for its files. After that it says `starting`, and the status has the rest.
+priv const RECORD_START_MS: u64 = 250
+
+@derive(Eq, Show, std.Json)
+pub struct RecordingStart {
+    pub take: u64
+    /// `recording` once the files are there, `starting` before that, or `refused`.
+    pub state: str
+    /// `file_exists`, `no_permission`, `no_space` or `storage`.
+    @std.Json(omit_empty: true) pub reason: Option<str> = .None
+}
+
+priv fn recording_start(take: freemix.protocol.RecordingTake) -> RecordingStart {
+    let state = if take.refused is .Some(_) { "refused" } else if take.opened { "recording" } else { "starting" }
+    RecordingStart { take: take.number, state, reason: take.refused.clone() }
+}
+
+priv fn refused_words(reason: str) -> str {
+    match reason {
+        "file_exists" => "the file exists already",
+        "no_permission" => "no permission to write in the folder",
+        "no_space" => "no space on the disk",
+        _ => "the folder cannot be used",
+    }
+}
+
+/// Nothing if the daemon reports no such recorder. The change is accepted already, so a lost connection only
+/// means that its outcome was not seen.
+priv fn await_recording(fd: std.os.Fd, mut w: RemoteWire, slot: u8, until: u64) -> Option<RecordingStart>
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let last: Option<RecordingStart> = .None
+    loop {
+        // lint-ignore silent_catch -- documented above: a lost connection only hides the outcome of an accepted start
+        let next = remote_next(fd, mut w, until) catch { _ => return last }
+        let .Some(frame) = next else { return last }
+        let .Server(.RecorderStatus(status)) = frame else { continue }
+        for s in status.samples {
+            // A report from right before the start can still be about the take before.
+            if s.recorder.value != slot || s.realized is .Off { continue }
+            let .Some(take) = s.take else { continue }
+            last = .Some(recording_start(take))
+            if take.opened && !(s.realized is .Failed) { return last }
+        }
+    }
+}

@@ -1,14 +1,14 @@
 namespace freemix.guest_media
 
 test "guest screen: an offer's second video section is the screen, and it is refused until allowed" {
-    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestRtc.Live } {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
         let room = RtcRoom.new()
         let (ana, key) = gd_join(lobby, "Ana")?
         let at = GD_OFFER.split("m=video")
         let offer = "${at[0].replace("BUNDLE 0 1", "BUNDLE 0 1 2")}m=video${at[1]}m=video${at[1].replace("a=mid:1", "a=mid:2").replace("a=sendrecv", "a=sendonly")}"
-        let answer = GuestRtc.offer(key, offer)?
+        let answer = GuestRtc.offer(key, offer, "192.0.2.1")?
         let parts = answer.split("m=video")
         assert parts.len() == 3 && parts[1].contains("a=sendrecv") && parts[2].contains("a=recvonly") && parts[2].contains("a=mid:2")
         gd_wait(300)

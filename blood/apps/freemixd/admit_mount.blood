@@ -161,7 +161,7 @@ priv fn admission_place(options: DaemonRuntimeOptions, mac: bool) -> AdmissionPl
 }
 
 /// Runs the show with the station's admissions, if it has a file for them.
-priv fn serve_admissions(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { Vetting, SocialDesk,
+priv fn serve_admissions(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { freemix.live_sink.RecordDesk, Vetting, SocialDesk,
     freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, std.sys.TlsRoots, std.sys.Dns,

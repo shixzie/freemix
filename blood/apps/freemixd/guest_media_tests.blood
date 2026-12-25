@@ -50,7 +50,7 @@ test "guest media: the page gets the host script and one worklet file, over TLS 
     assert !GUEST_MEDIA_SCRIPT.contains("</") && !GUEST_MEDIA_SCRIPT.contains("<!--")
     for never in ["console.", "innerHTML", "eval(", "Storage", "cookie", "getUserMedia", "stun:", "turn:"] { assert !GUEST_MEDIA_SCRIPT.contains(never) }
     provide { GuestInnerApp, GuestMediaHost, freemix.guest.MediaLinks.Off } { provide { GuestPage(true) } {
-        provide { freemix.guest_media.GuestRtc.Off, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+        provide { freemix.guest_media.GuestRtc.Off, freemix.web_access.ClientAddress.Shared, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             assert server.call(http.TestReq.get("/hello")).status == 200
             let page = server.call(http.TestReq.get("/guest").header("Host", "mix.local:8443"))
@@ -60,7 +60,7 @@ test "guest media: the page gets the host script and one worklet file, over TLS 
             let file = server.call(http.TestReq.get("/guest/audio.js").header("Host", "mix.local:8443"))
             assert file.status == 200 && file.body_text()? == GUEST_AUDIO_SCRIPT
         } }
-        provide { freemix.guest_media.GuestRtc.Off, GuestMediaRoutes(false) } { provide { http.Exchange.FromApp } {
+        provide { freemix.guest_media.GuestRtc.Off, freemix.web_access.ClientAddress.Shared, GuestMediaRoutes(false) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             assert server.call(http.TestReq.get("/guest/audio.js")).status == 503
             assert server.call(gm_req("sound", "x", gm_body(1, []))).status == 503
@@ -70,7 +70,7 @@ test "guest media: the page gets the host script and one worklet file, over TLS 
 
 test "guest media: sound and pictures travel only with this guest's key and from our page" {
     provide { std.sys.Clock.Test, GuestDice, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
-        provide { freemix.guest_media.GuestRtc.Off, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+        provide { freemix.guest_media.GuestRtc.Off, freemix.web_access.ClientAddress.Shared, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
             let (link, seat) = gm_join(lobby, "Ana")?
@@ -142,7 +142,7 @@ test "guest media: voices reach the mix and every guest hears it without their o
 }
 
 test "guest media: a camera reaches its input and leaves with the permission" {
-    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueueAlone } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
         let rig = tb_rig()?
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         let (link, seat) = gm_join(lobby, "Ana")?
@@ -178,7 +178,7 @@ test "guest media: a camera reaches its input and leaves with the permission" {
 }
 
 test "guest media: a return picture is drawn once for all and only for those who may see it" {
-    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueueAlone } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
         let rig = tb_rig()?
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         let (ana, ana_seat) = gm_join(lobby, "Ana")?
@@ -204,4 +204,25 @@ test "guest media: a return picture is drawn once for all and only for those who
         assert !g.screens[0].busy
         GuestPictureQueue.close()
     } } }
+}
+
+/// The queue with its own `ReturnDesk`, which nobody else looks at.
+priv layer GuestPictureQueueAlone: GuestPictureQueue {
+    let desk: freemix.guest_media.ReturnDesk = freemix.guest_media.ReturnDesk.new()
+    let jobs: std.sync.Channel<GuestPictureWork> = guest_picture_jobs()
+    let answers: std.sync.Channel<GuestPictureDone> = guest_picture_answers()
+    defer freemix.guest_media.ReturnDesk.release(move desk)
+    defer release_guest_jobs(move jobs)
+    defer release_guest_answers(move answers)
+
+    fn offer(move work: GuestPictureWork) -> bool { jobs.try_send(move work).is_ok() }
+    fn next() -> Option<GuestPictureWork> { (try jobs.recv()).ok() }
+    fn finish(move done: GuestPictureDone) -> bool { answers.try_send(move done).is_ok() }
+    fn take() -> Option<GuestPictureDone> { answers.try_recv().ok() }
+    fn return_asks(width: u64, height: u64, now_ms: u64) -> freemix.guest_media.ReturnAsks { desk.asks(width, height, now_ms) }
+    fn return_offer(move drawn: freemix.guest_media.ReturnDrawn) -> bool { desk.offer(move drawn) }
+    fn close() {
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(answers)
+    }
 }

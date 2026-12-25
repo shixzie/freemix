@@ -37,6 +37,21 @@ priv fn pcm_capacity(path: str, part: RecordedPart) -> u64 needs { std.sys.Fs } 
     freemix.record.align_down(len - PCM_HEADER, PCM_ALIGN)
 }
 
+/// Frames that are missing right before a fragment, from its place in time. A slow disk leaves them out.
+priv fn missing_before(fragment: freemix.record.Fmp4ParsedFragment, tracks: [freemix.record.Fmp4TrackInfo], first: Option<u64>,
+    shown: u64, book: RecordBook) -> (u64, u64) {
+    for run in fragment.tracks {
+        for t in tracks {
+            if t.track_id != run.track_id || t.handler != "vide" || t.timescale == 0 { continue }
+            let start = first ?? run.base_decode_time
+            let unit = t.timescale.to_u64() * book.fps_den
+            let at = (run.base_decode_time.saturating_sub(start) * book.fps_num + unit / 2) / unit
+            return (start, at.saturating_sub(shown))
+        }
+    }
+    (first ?? 0, 0u64)
+}
+
 /// Recover only whole video fragments with enough matching PCM. The
 /// manifest preserves the exact phase at a normal commit boundary. A cut
 /// within that last commit can only be estimated to the nearest sample.
@@ -46,6 +61,8 @@ priv fn disk_prefix(fd: std.os.Fd, length: u64, part: RecordedPart, book: Record
     let framer = freemix.record.Fmp4Framer {}
     let buffer = std.bytes.Bytes.with_capacity(262144)
     let at = 0u64
+    let first: Option<u64> = .None
+    let missing = 0u64
     while at < length {
         buffer.clear()
         let n = std.num.min<u64>(length - at, 262144)
@@ -57,9 +74,12 @@ priv fn disk_prefix(fd: std.os.Fd, length: u64, part: RecordedPart, book: Record
             let .Some(unit) = next else { break }
             if unit.fragment is .Some(frag) {
                 let frames = prefix.frames + unit.video_frames
+                let (start, lost) = missing_before(frag, framer.tracks, first, prefix.frames + missing, book)
+                first = .Some(start)
+                missing += lost
                 if book.wav {
                     let pcm = if frames == part.frames && part.pcm_bytes > 0 { part.pcm_bytes } else {
-                        let ticks = frames.saturating_mul(book.fps_den)
+                        let ticks = (frames + missing).saturating_mul(book.fps_den)
                         let seconds = ticks / book.fps_num
                         let samples = ((ticks % book.fps_num) * 48000 + book.fps_num / 2) / book.fps_num
                         seconds.saturating_mul(48000).saturating_add(samples).saturating_mul(PCM_ALIGN)

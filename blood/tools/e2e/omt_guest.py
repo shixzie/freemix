@@ -39,7 +39,7 @@ def story():
     for paths, left, right, tone in ((ana, "red", "blue", 400), (bo, "lime", "magenta", 1100)):
         rtc.camera(paths[0], left, right)
         rtc.voice(paths[1], tone)
-    studio = rtc.Studio("guest", [5, 6], extra=sum((["--omt-output", "guest-%d=127.0.0.1:%d" % (n, 6500 + n)] for n in GUESTS), []))
+    studio = rtc.Studio("guest", [5, 6], extra=sum((["--omt-output", "guest-%d=127.0.0.1:%d" % (n, 6500 + n)] for n in GUESTS), ["--omt-guests", "127.0.0.1:6520"]))
     held.append(studio.stop)
     omt.check("without a guest the source waits", omt.until(lambda: all(output(studio, n).get("fault") == "no_guest" for n in GUESTS), 5), output(studio, 1))
     studio.cli("guest", "open", role="ADMIN")
@@ -57,6 +57,8 @@ def story():
     size = alone.get("shape", "")
     omt.check("the reference receives the guest's return picture", omt.number(alone, "pictures") > 150 and size.endswith("@25/1") and alone["codec"] == "BGRA", omt.brief(alone) or alone)
     omt.check("the guest's own voice is not in it", omt.number(alone, "blocks") > 100 and alone.get("rate") == "48000" and loud(alone) <= 3, "loudest %d of 1000" % loud(alone))
+    camera = omt.Peer("watch", "omt://127.0.0.1:6520", "seconds=6").report()
+    omt.check("the guest's own camera and voice are a source without naming it", omt.number(camera, "pictures") > 100 and loud(camera) >= 30, "loudest %d of 1000 | %s" % (loud(camera), omt.brief(camera) or camera))
     second = rtc.Chromium("bo", studio.ca, *bo)
     held.append(second.close)
     b = rtc.Guest(studio, second, "Bo")

@@ -25,7 +25,7 @@ priv fn approve_publishers(launch: RtmpPublishLaunch, relay: Option<RelayLaunch>
 
 /// RTMP gets its own socket table. It needs no OMT inputs, names or discovery
 /// grants. Until the project confirms the approved sources no socket opens.
-priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay: Option<RelayLaunch>) -> u8 needs { Vetting, SurfaceBook, Admissions,
+priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay: Option<RelayLaunch>) -> u8 needs { freemix.live_sink.RecordDesk, Vetting, SurfaceBook, Admissions,
     freemix.live_source.KitFeeds, MidiSystem, SocialDesk, StatisticsDesk, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, freemix.capture_node.RelayGate, freemix.capture_node.RelayLink,
@@ -53,6 +53,10 @@ priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay
         ids = options.publishers.records.map { g => g.input }
     }
     provide { OmtNames, freemix.network.OmtLink.Tcp, RtmpTape.Live(ids) } { provide { RtmpTapeWhen(on) } {
-        provide { RtmpInlets.Live } { provide { RtmpInletsWhen(on) } { serve_approved(options, delivery, relay, launch, own) } }
+        provide { RtmpInlets.Live } { provide { RtmpInletsWhen(on) } {
+            let returns = freemix.guest_media.ReturnDesk.new()
+            defer freemix.guest_media.ReturnDesk.release(move returns)
+            serve_approved(options, delivery, relay, launch, own, returns)
+        } }
     } }
 }

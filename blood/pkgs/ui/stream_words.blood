@@ -1,0 +1,91 @@
+namespace freemix.ui
+
+// What an operator reads about a stream or recording that failed, and about a stream whose settings differ
+// from what its service publishes. Studio, the control room and the agents all take the words from here.
+
+/// What to do about a failure.
+pub fn output_failure_advice(code: freemix.protocol.OutputFailureCode) -> GuideText {
+    match code {
+        .ConnectFailed => guide_text("The server did not accept the connection. Check the address and that the event is open there.",
+            "El servidor no aceptó la conexión. Revisa la dirección y que el evento esté abierto allí."),
+        .ConnectionRefused => guide_text("Nothing listens at this address and port. Check both, and that the server is running.",
+            "Nadie escucha en esa dirección y puerto. Revisa ambos y que el servidor esté en marcha."),
+        .ConnectTimeout => guide_text("The server does not answer. Check the address, the port and whether a firewall blocks it.",
+            "El servidor no responde. Revisa la dirección, el puerto y si un cortafuegos lo bloquea."),
+        .NetworkUnreachable => guide_text("This computer has no way to the server. Check its network connection.",
+            "Este equipo no tiene camino hasta el servidor. Revisa su conexión de red."),
+        .HostNotFound => guide_text("No server has this name. Check the spelling of the address and the name server.",
+            "Ningún servidor tiene ese nombre. Revisa cómo está escrita la dirección y el servidor de nombres."),
+        .TlsFailed => guide_text("The server's certificate is not valid for this address. Do not send the key there; check the address.",
+            "El certificado del servidor no vale para esta dirección. No envíes la clave; revisa la dirección."),
+        .StreamKeyRejected => guide_text("The server refused the stream key or passphrase. Copy it again from the service's page.",
+            "El servidor rechazó la clave de emisión o la frase. Cópiala de nuevo de la página del servicio."),
+        .ConnectionLost => guide_text("The connection broke while sending. It is tried again by itself; check the network if it repeats.",
+            "La conexión se cortó al emitir. Se reintenta sola; revisa la red si se repite."),
+        .StreamStalled => guide_text("The server stopped taking data. Lower the bitrate if the upload is too slow for it.",
+            "El servidor dejó de recibir datos. Baja la tasa de bits si la subida no alcanza."),
+        .ProtocolError => guide_text("The server answered in a way that is not understood. Check that the address is for streaming.",
+            "El servidor respondió algo que no se entiende. Revisa que la dirección sea para emitir."),
+        .ReconnectExhausted => guide_text("All attempts are used up. Solve the cause and press Retry.",
+            "Se agotaron los intentos. Resuelve la causa y pulsa Reintentar."),
+        .FfmpegUnavailable => guide_text("FFmpeg is missing or cannot do this. Run freemix-cli doctor on the server.",
+            "Falta FFmpeg o no puede hacer esto. Ejecuta freemix-cli doctor en el servidor."),
+        .FfmpegExited => guide_text("The encoder ended without saying why. Press Retry, and collect a support report if it repeats.",
+            "El codificador terminó sin decir por qué. Pulsa Reintentar y reúne un informe de soporte si se repite."),
+        .DiskFull => guide_text("The disk is full. Free some space, or record to another folder.",
+            "El disco está lleno. Libera espacio o graba en otra carpeta."),
+        .FolderNotWritable => guide_text("The server may not write into this folder. Change its permissions.",
+            "El servidor no puede escribir en esta carpeta. Cambia sus permisos."),
+        .FolderMissing => guide_text("The folder does not exist. Check that its disk is connected.",
+            "La carpeta no existe. Revisa que su disco esté conectado."),
+        .WriteError => guide_text("Writing the file failed. Check the disk and its connection.",
+            "Falló la escritura del archivo. Revisa el disco y su conexión."),
+        .StartupTimeout => guide_text("The encoder did not start in time. The computer may be too busy; press Retry.",
+            "El codificador no arrancó a tiempo. El equipo puede estar muy ocupado; pulsa Reintentar."),
+        .FellBehind => guide_text("The computer is too slow for this output. Lower the picture size or stop another output.",
+            "El equipo es demasiado lento para esta salida. Baja el tamaño de imagen o detén otra salida."),
+        .CaptureFailed => guide_text("The source of this output failed. Check the input it shows.",
+            "Falló la fuente de esta salida. Revisa la entrada que muestra."),
+        .InternalError => guide_text("The server made an error. Press Retry, and collect a support report if it repeats.",
+            "El servidor cometió un error. Pulsa Reintentar y reúne un informe de soporte si se repite."),
+        .Unknown => guide_text("The cause is not known. Press Retry, and collect a support report if it repeats.",
+            "No se conoce la causa. Pulsa Reintentar y reúne un informe de soporte si se repite."),
+    }
+}
+
+/// "YouTube, as published 2026-12-24".
+pub fn stream_service_words(s: freemix.protocol.StreamServiceStatus) -> GuideText {
+    let name = s.name.clone()
+    let day = s.published.clone()
+    if s.unverified { return guide_text("${name}, as published ${day}, unverified", "${name}, según lo publicado el ${day}, sin verificar") }
+    guide_text("${name}, as published ${day}", "${name}, según lo publicado el ${day}")
+}
+
+/// One entry of `differs`. A newer server can send one that is not known here.
+pub fn stream_difference_words(token: str) -> GuideText {
+    let parts = std.text.split(token, ":")
+    let first = if parts.len() > 1 { "${parts[1]}" } else { "" }
+    let second = if parts.len() > 2 { "${parts[2]}" } else { "" }
+    match "${parts[0]}" {
+        "needs_tls" => guide_text("The service takes rtmps:// only.", "El servicio solo acepta rtmps://."),
+        "other_application" => guide_text("The end of the address is not the published one.", "El final de la dirección no es el publicado."),
+        "unknown_size" => guide_text("Nothing is published for ${first}p at ${second} pictures a second.", "No hay nada publicado para ${first}p a ${second} imágenes por segundo."),
+        "too_slow" => guide_text("${first} kbit/s is below the ${second} it asks for.", "${first} kbit/s es menos que los ${second} que pide."),
+        "too_fast" => guide_text("${first} kbit/s is above the ${second} it takes.", "${first} kbit/s es más que los ${second} que acepta."),
+        "above_advice" => guide_text("${first} kbit/s is above the ${second} it advises.", "${first} kbit/s es más que los ${second} que aconseja."),
+        "keyframes_too_far" => guide_text("Key pictures come every ${first} s; it wants them every ${second} s.", "Las imágenes clave llegan cada ${first} s; las quiere cada ${second} s."),
+        "too_much_sound" => guide_text("Sound of ${first} kbit/s is above the ${second} it takes.", "El sonido de ${first} kbit/s es más que los ${second} que acepta."),
+        "not_constant" => guide_text("The service asks for a constant bitrate.", "El servicio pide una tasa de bits constante."),
+        _ => guide_text("It differs from what the service publishes.", "Difiere de lo que publica el servicio."),
+    }
+}
+
+/// The one line for the stream rows: a failure first, then a difference, then the service. "" for neither.
+pub fn stream_row_advice(sample: freemix.protocol.StreamStatusSample) -> GuideText {
+    if sample.failure is .Some(failure) { return output_failure_advice(failure.code) }
+    let .Some(service) = sample.service else { return GuideText { en: "", es: "" } }
+    let line = stream_service_words(service)
+    if service.differs.is_empty() { return line }
+    let first = stream_difference_words(service.differs[0])
+    GuideText { en: "${line.en}: ${first.en}", es: "${line.es}: ${first.es}" }
+}

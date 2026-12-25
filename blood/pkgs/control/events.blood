@@ -52,6 +52,7 @@ fn switcher_event_changes_desired(event: freemix.switcher.SwitcherEvent) -> bool
         | .OverlayTaken { .. }
         | .OverlayUpdated { .. }
         | .OverlayTurnedOff { .. }
+        | .OverlayPreviewed { .. }
         | .OverlayTransitionConfigured { .. }
         | .OverlayAppearanceConfigured { .. }
         | .OverlayQueued { .. }
@@ -93,6 +94,7 @@ pub fn engine_event_to_payload(
         | .StripGroupChanged { .. }
         | .MasterChanged
         | .MicAutomixChanged
+        | .OutputCeilingsChanged
         | .InputPluginsChanged { .. }
         | .InputDspChanged { .. }
         | .BusDspChanged { .. }
@@ -155,7 +157,7 @@ pub fn engine_event_to_payload_in(
     revision: u64 = 18_446_744_073_709_551_615,
 ) -> Option<freemix.protocol.EventPayload> {
     match event.clone() {
-        .InputLifecycleChanged { input, .. } | .InputFrozenChanged { input, .. } => .Some(.InputLifecycleChanged {
+        .InputLifecycleChanged { input, .. } | .InputFrozenChanged { input, .. } | .InputVideoDelayChanged { input, .. } => .Some(.InputLifecycleChanged {
             change: .Updated { row: public_input_update(show, input)?, replaced: false },
             history: edit_history_from_show(show, revision),
         }),
@@ -321,6 +323,7 @@ pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
         .BusChanged { .. } => "bus_changed".clone(),
         .StripGroupChanged { .. } => "strip_group_changed".clone(),
         .MasterChanged => "master_changed".clone(),
+        .OutputCeilingsChanged => "output_ceilings_changed".clone(),
         .MicAutomixChanged => "mic_automix_changed".clone(),
         .InputPluginsChanged { .. } => "plugin_desk_changed",
         .InputDspChanged { .. } | .BusDspChanged { .. } | .ProjectBusDspChanged { .. } => "dsp_changed",

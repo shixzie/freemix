@@ -252,12 +252,29 @@ priv fn show_readings(mut watch: DiagnosticWatch, status: MediaStatus, fenced: b
     for input in status.inputs { if input.offline.is_some() && input.kind != "alias" { lost += 1 } }
     let broken: u64 = 0
     for d in status.destinations {
-        if d.failure is .Some(why) && d.state == "failed" && why.code is .DiskFull | .FolderNotWritable | .FolderMissing | .WriteError { broken += 1 }
+        if d.failure is .Some(why) && d.state == "failed" && why.code is .DiskFull | .FolderNotWritable | .FolderMissing | .WriteError || d.recording is .Some(_) && d.fault is .Some("disk_did_not_finish") { broken += 1 }
+    }
+    let behind = 0u64
+    let missing = 0u64
+    for d in status.destinations {
+        if d.recording is .Some(take) {
+            // What a stop left behind has an alert of its own.
+            if d.state != "failed" { behind = std.num.max<u64>(behind, take.unsynced_ms) }
+            missing += take.lost_frames
+        }
+    }
+    if status.iso is .Some(iso) {
+        for lane in iso.lanes {
+            if lane.state != "failed" { behind = std.num.max<u64>(behind, lane.unsynced_ms) }
+            missing += lane.lost_frames
+        }
     }
     let silent = if watch.heard && watch.silent_ms is .Some(since) { now_ms.saturating_sub(since) } else { 0 }
     let out = [
         freemix.control.HealthReading { rule: .InputLost, milli: milli_of(lost) },
         freemix.control.HealthReading { rule: .DiskWriteFailed, milli: milli_of(broken) },
+        freemix.control.HealthReading { rule: .RecordingBehind, milli: std.num.min<u64>(behind, 86_400_000).to_i64() },
+        freemix.control.HealthReading { rule: .RecordingGap, milli: milli_of(missing) },
         freemix.control.HealthReading { rule: .ProgramClipping, milli: milli_of(watch.clipped) },
         freemix.control.HealthReading { rule: .ProgramSilent, milli: std.num.min<u64>(silent, 86_400_000).to_i64() },
         freemix.control.HealthReading { rule: .JournalFenced, milli: if fenced { 1_000 } else { 0 } },
@@ -323,6 +340,7 @@ priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
     for slot in live.destinations {
         if storage_directory(slot) is .Some(dir) && !out.volumes.contains(dir) && out.volumes.len() < 16 { out.volumes.push(dir) }
     }
+    if live.guests is .Some(g) { out.returns = .Some(g.pictures.tallies.clone()) }
     out
 }
 
@@ -448,7 +466,7 @@ priv fn answer_statistics(media: std.sync.Mutex<MediaState>, health: std.sync.Mu
 priv fn alert_page(health: std.sync.Mutex<DiagnosticWatch>, saved: bool, now_ms: u64) -> freemix.protocol.AlertPage needs { StatisticsDesk } {
     health.with { mut watch =>
         begin_health(mut watch, now_ms)
-        freemix.protocol.AlertPage { health: watch.desk.health(now_ms), rules: watch.desk.rules(), history: watch.desk.history(), saved,
+        freemix.protocol.AlertPage { health: watch.desk.health(now_ms), rules: watch.desk.rules(), history: watch.desk.history(), past: StatisticsDesk.past(), saved,
             webhook: StatisticsDesk.webhook() }
     }
 }
@@ -472,14 +490,21 @@ priv fn change_rule(health: std.sync.Mutex<DiagnosticWatch>, config: freemix.pro
 priv struct OutputFact { kind: str, id: u64, state: str, desired: bool, failure: Option<str>, generation: u64, reconnects: u64, accepted: u64, encoded: u64, dropped: u64, queued: u64 }
 @derive(std.Json)
 priv struct InputFact { input: u64, kind: str, state: str, offline: Option<str>, generation: u64, dropped: u64, underruns: u64, reconnects: u64 }
+/// The recording session: a manifest lists at most `limit` recordings, and `unlisted` were left out since the launch.
+@derive(Copy, std.Json)
+priv struct SessionFact { files: u64, limit: u64, unlisted: u64 }
 @derive(std.Json)
 priv struct JournalFact { revision: u64, sequence: u64, commits_since_checkpoint: u64, fenced: bool, checkpoint_failed: bool }
 
 /// Taken on the show thread, so it only copies.
 priv fn support_facts(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<DiagnosticWatch>, core: freemix.control.ControlCore,
     keep_addresses: bool, now_ms: u64) -> SupportFacts needs { StatisticsDesk } {
-    let status = media.with { live => describe_media(live) }
+    let (status, logins) = media.with { live => (describe_media(live), roster_secrets(live.roster)) }
+    let sessions = media.with { live => SessionFact { files: live.session.slots.len(), limit: freemix.record.MAX_SESSION_TAKES, unlisted: live.session.unlisted } }
     let out = SupportFacts { project: core.project_template.clone(), keep_addresses }
+    for login in logins {
+        for text in login_words(login.access) { out.secrets.push(text.clone()) }
+    }
     let outputs: Vec<OutputFact> = []
     for d in status.destinations {
         outputs.push(OutputFact { kind: d.kind.clone(), id: d.id, state: d.state.clone(), desired: d.desired,
@@ -493,6 +518,7 @@ priv fn support_facts(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<
     }
     let page = alert_page(health, StatisticsDesk.keeps(), now_ms)
     let events = ""
+    for n in page.past { events.push("${std.json.encode(n)}\n") }
     for n in page.history { events.push("${std.json.encode(n)}\n") }
     let v = freemix.protocol.CURRENT_PROTOCOL_VERSION
     let versions = "{\"protocol\":${std.json.encode(v)},\"schema\":${freemix.model.CURRENT_SCHEMA_VERSION},\"native_media\":${status.native}}"
@@ -505,8 +531,23 @@ priv fn support_facts(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<
         freemix.observability.SupportFile { name: "alert-events.jsonl", text: events },
         freemix.observability.SupportFile { name: "webhook.json", text: std.json.encode(page.webhook) },
         freemix.observability.SupportFile { name: "outputs.json", text: std.json.encode(outputs) },
+        freemix.observability.SupportFile { name: "recording-session.json", text: std.json.encode(sessions) },
         freemix.observability.SupportFile { name: "inputs.json", text: std.json.encode(inputs) },
         freemix.observability.SupportFile { name: "journal.json", text: std.json.encode(journal) },
     ].to_vec()
+    out
+}
+
+/// What a support bundle must not hold of a login.
+priv fn login_words(a: freemix.live_source.Access) -> Vec<str> {
+    let out: Vec<str> = []
+    // A short user name is a common word, also in the bundle's own file names.
+    if a.user is .Some(text) && text.len() >= 8 { out.push(text.clone()) }
+    if a.password is .Some(text) { out.push(text.clone()) }
+    if a.bearer is .Some(text) { out.push(text.clone()) }
+    if a.query is .Some(text) { out.push(text.clone()) }
+    if a.key is .Some(text) { out.push(text.clone()) }
+    if a.passphrase is .Some(text) { out.push(text.clone()) }
+    if a.stream_id is .Some(text) { out.push(text.clone()) }
     out
 }

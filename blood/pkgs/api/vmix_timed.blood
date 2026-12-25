@@ -64,7 +64,7 @@ priv fn vmix_timed_room(presets: VmixPresets) fails { ApiError } {
 /// has its answer already, and the document shows how far it came.
 pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
     if !presets.tickets.is_empty() {
-        presets.tickets.retain({ ticket => freemix.server.ReplayHost.deck_result(ticket) == .Pending })
+        presets.tickets.retain({ ticket => freemix.server.ShowHost.deck_result(ticket) == .Pending })
     }
     if !(presets.timed.any { row => now_ms >= row.next_ms }) { return }
     let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return }

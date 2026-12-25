@@ -98,7 +98,7 @@ priv fn trigger_input_fits(show: ShowState, rule: freemix.model.InputTriggerRule
         .PlaybackTime { .. } | .PlaybackRemaining { .. } => show.inputs[i].source is .Media { .. },
         .ReplayCompleted => show.inputs[i].source is .Replay,
         // What the host lets a guest into.
-        .CallConnected | .CallDisconnected => trigger_carries_call(show.inputs[i]),
+        .CallConnected | .CallDisconnected | .KeyPressed { .. } => trigger_carries_call(show.inputs[i]),
         _ => true,
     }
 }

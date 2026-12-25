@@ -1,5 +1,5 @@
 """The cases of replay_direct.sh. What the daemon measured is only read from its files, never used as the truth."""
-import bisect, hashlib, json, os, subprocess, sys, threading, time, urllib.request
+import bisect, collections, hashlib, json, os, subprocess, sys, threading, time, urllib.request
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -80,13 +80,8 @@ def times_of(path):
 
 
 def steady(shown):
-    """Without the beginning, where the show holds an input's first picture and then catches up."""
-    run = 0
-    for at in sorted(shown):
-        run = run + 1 if shown.get(at - 1) == shown[at] - 1 else 0
-        if run == rx.FPS:
-            return {k: v for k, v in shown.items() if k > at - rx.FPS}
-    return {}
+    """Without the first seconds, where the show holds an input's first picture and then catches up."""
+    return {k: v for k, v in shown.items() if k > min(shown) + 4 * rx.FPS} if shown else {}
 
 
 def apart(d, cam, truth):
@@ -150,6 +145,11 @@ def main():
         for cam, name in ((RTSP, "RTSP"), (RTMP, "RTMP"), (PUSH, "the RTMP publisher")):
             s, rows = sheet(d, cam), apart(d, cam, steady(show[cam]))
             off = [o for o, _ in rows]
+            if len(off) <= 200:
+                check(f"{name}: there is enough to compare", False, f"{len(off)} pictures")
+                continue
+            uneven = collections.Counter(show[cam][at + 1] - show[cam][at] for _, at in rows if at + 1 in show[cam])
+            print(f"  {name}: steps between the show's own pictures {dict(uneven)}")
             bound = -(-(s["measured"]["within_us"] + s["drift_us"]) * rx.FPS // 1_000_000) + 1
             mean = sum(off) / max(1, len(off))
             check(f"{name}: its place is right within the stated bound", len(off) > 200 and max(map(abs, off)) <= bound,

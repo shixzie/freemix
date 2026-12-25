@@ -1,7 +1,7 @@
 namespace freemix.routing
 
 // A show asset never contains a colon, so one can end it and separate the options.
-pub const IMAGE_SOURCE_USAGE: str = "sequence:asset://DIR/F_0001.png[:rate=N[/D]][:gaps=hold|skip|reject][:end=loop|once|hold][:fit=FIT] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...] with OPTION = hold=FRAMES | transition=fade|cut|wipe|slide | over=FRAMES | shuffle[=SEED] | loop=on|off | fit=FIT | motion=X/Y/SIZE-X/Y/SIZE,... (1/10000 of the canvas), FIT = fit|fill|stretch|1:1"
+pub const IMAGE_SOURCE_USAGE: str = "sequence:asset://DIR/F_0001.png[:rate=N[/D]][:gaps=hold|skip|reject][:end=loop|once|hold][:fit=FIT] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...] with OPTION = hold=FRAMES | transition=fade|cut|wipe|slide | over=FRAMES | shuffle[=SEED] | loop=on|off | thumbnails=auto|on|off | fit=FIT | motion=X/Y/SIZE-X/Y/SIZE,... (1/10000 of the canvas), FIT = fit|fill|stretch|1:1"
 
 priv fn image_problem() -> Usage { problem(IMAGE_SOURCE_USAGE) }
 
@@ -99,6 +99,7 @@ priv fn slideshow_source(text: str, list: bool) -> freemix.protocol.WireInputSou
                 config.order = .Shuffle { seed }
             },
             "loop" => { config.repeat = match value { "on" => true, "off" => false, _ => fail image_problem() } },
+            "thumbnails" => { config.thumbnails = thumbnail_word(value) ?? fail image_problem() },
             "fit" => { config.fit = image_fit(value)? },
             "motion" => for item in value.split(",") {
                 let ends = item.split("-")
@@ -109,6 +110,10 @@ priv fn slideshow_source(text: str, list: bool) -> freemix.protocol.WireInputSou
         }
     }
     .Slideshow { config: move config }
+}
+
+priv fn thumbnail_word(text: str) -> Option<freemix.protocol.WireSlideThumbnails> {
+    match text { "auto" => .Some(.Auto), "on" => .Some(.On), "off" => .Some(.Off), _ => .None }
 }
 
 priv fn focus_text(f: freemix.protocol.WireSlideFocus) -> str { "${f.x}/${f.y}/${f.size}" }
@@ -132,6 +137,7 @@ pub fn image_source_text(source: freemix.protocol.WireInputSource) -> Option<str
                 .Shuffle { .. } => out.push(":shuffle"),
             }
             out.push(":loop=${if c.repeat { "on" } else { "off" }}:fit=${freemix.io.format_output_scaling(c.fit)}")
+            match c.thumbnails { .Auto => {}, .On => out.push(":thumbnails=on"), .Off => out.push(":thumbnails=off") }
             if !c.moves.is_empty() {
                 let moves = c.moves.map { m => "${focus_text(m.from)}-${focus_text(m.to)}" }
                 out.push(":motion=${std.text.join(moves, ",")}")

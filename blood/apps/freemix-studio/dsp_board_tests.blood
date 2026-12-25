@@ -101,7 +101,7 @@ test "dsp board: every part of the rack has one stage with its values and words"
             assert dsp_board_parse(field, dsp_board_number(field, range.1 + 1)).is_none()
         }
     }
-    assert numbers.len() == 35
+    assert numbers.len() == 36
 }
 
 test "dsp board: values are typed and stepped in a draft, and one Save sends them once with every guard" {

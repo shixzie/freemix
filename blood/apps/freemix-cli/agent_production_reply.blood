@@ -207,6 +207,7 @@ priv struct AgentClock {
     deck: Option<u8> = .None
     remaining: Option<bool> = .None
     recorder: Option<u8> = .None
+    stream: Option<str> = .None
     state: str
     value_ms: Option<i64>
     text: str
@@ -264,6 +265,10 @@ priv fn agent_clock_row(row: freemix.protocol.ClockDeskRow) -> AgentClock {
             out.recorder = .Some(slot)
         }
         .IsoTake => out.kind = "iso_recording"
+        .Stream { target } => {
+            out.kind = "stream"
+            out.stream = .Some("${target}")
+        }
     }
     out
 }
@@ -545,6 +550,11 @@ priv struct AgentIsoLane {
     backup: bool
     needed_bytes: Option<str>
     free_bytes: Option<str>
+    /// `starting`, `recording` or `refused`, once the take has begun, with the reason of a refusal.
+    start: Option<str> = .None
+    refused: Option<str> = .None
+    /// Frames that the disk was too slow for.
+    lost_frames: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -571,12 +581,19 @@ priv fn agent_iso_reply(s: freemix.protocol.IsoDeskStatus) -> AgentReply fails {
             needed_bytes = .Some("${space.needed_bytes}")
             free_bytes = agent_decimal(space.free_bytes)
         }
-        out.lanes.push(AgentIsoLane {
+        let row = AgentIsoLane {
             input: "${lane.input.value}", sound: agent_input_text(lane.sound), state: lane.state.token(), reason: lane.reason.clone(),
             complete: lane.complete, ticks: "${lane.ticks}", gaps: "${lane.gaps}", silent: "${lane.silent}",
             committed_frames: "${lane.committed_frames}", muxed_bytes: "${lane.muxed_bytes}", backup: lane.backup,
             needed_bytes, free_bytes,
-        })
+        }
+        if lane.disk is .Some(disk) {
+            let start = recording_start(disk)
+            row.start = .Some(start.state.clone())
+            row.refused = start.reason.clone()
+            row.lost_frames = .Some("${disk.lost_frames}")
+        }
+        out.lanes.push(move row)
     }
     AgentReply { revision: s.revision, data: agent_value(out)? }
 }

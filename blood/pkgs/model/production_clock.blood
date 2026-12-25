@@ -142,6 +142,7 @@ pub fn validate_production_clock_zones(clocks: [ProductionClock], zones: [Produc
                 fail ModelError.OutOfRange { field: "production_clocks.at" }
             },
             .ReplayDeck { deck: .Some(deck), .. } => if deck < 1 || deck > 2 { fail ModelError.OutOfRange { field: "production_clocks.deck" } },
+            .Stream { target } => if target == 0 { fail ModelError.OutOfRange { field: "production_clocks.stream" } },
             .Recorder { slot } => if slot < 1 || slot > 2 { fail ModelError.OutOfRange { field: "production_clocks.recorder" } },
             _ => {},
         }

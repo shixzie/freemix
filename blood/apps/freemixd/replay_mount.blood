@@ -87,8 +87,9 @@ priv fn replay_config(options: DaemonRuntimeOptions, project: freemix.model.Proj
 
 /// Replay may refer to what this launch records, and to nothing else that a manifest names.
 priv fn grant_recordings(mut recording: Option<freemix.live_replay.LiveReplayConfig>, options: DaemonRuntimeOptions)
-    needs { std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } {
     let .Some(c) = recording.take() else { return }
+    c.unsafe_disk = tell_unsafe_disk(c.export_dir, true)
     if (try std.sys.cwd()) is .Ok(cwd) { c.store.recordings = session_grants(options, cwd) }
     recording = .Some(move c)
 }
@@ -121,7 +122,7 @@ priv fn replay_worker_error(e: freemix.live_replay.LiveReplayError) -> str {
 priv fn disk_worker_quad() needs { freemix.live_replay.ReplayFeed, freemix.live_replay.QuadFeed, std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc,
     std.sys.ProcSys, freemix.live_sink.VolumeSys } fails { freemix.live_replay.LiveReplayError } {
     provide { freemix.process.Processes.Posix, freemix.live_sink.Volume.Posix } {
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg,
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg,
             freemix.live_replay.RecordingReader.Sources } {
             freemix.live_replay.run_live_replay_quad()?
         }

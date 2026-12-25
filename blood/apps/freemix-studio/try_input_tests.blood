@@ -1,0 +1,37 @@
+namespace freemix_studio_main
+
+layer TrialBad(fault: freemix.vetting.VetFault): freemix.vetting.FileTrial {
+    fn refuse(word: str, bytes: [u8]) -> Option<freemix.vetting.VetFault> { .Some(fault) }
+}
+
+test "foreign files: the launcher refuses a project that the checker failed on, and leaves it as it was" {
+    provide { std.sys.MemFs } {
+        freemix.persistence.save_project_bundle("/s/a.freemix", freemix.model.Project { name: "A" })?
+        let before = std.sys.Fs.read("/s/a.freemix/project.json")?
+        let tasks: Vec<freemix.studio.LauncherTask> = [freemix.studio.LauncherTask.Open { project: "/s/a.freemix" }, .SaveAs { project: "/s/a.freemix", destination: "/s/b.freemix", name: .None },
+            .NewFromTemplate { template: "/s/a.freemix", destination: "/s/b.freemix", name: .None }].to_vec()
+        for task in tasks {
+            for fault in [freemix.vetting.VetFault.Crashed, .NoChecker] {
+                provide { TrialBad(fault) } {
+                    match (try project_trusted(task)) {
+                        .Err(why) => assert why.message == fault.message() && why.clean && (why.kind == .Refused) == (fault == .Crashed)
+                        .Ok(()) => assert false,
+                    }
+                }
+            }
+            provide { freemix.vetting.FileTrial.Off } { assert (try project_trusted(task)).is_ok() }
+        }
+        assert std.sys.Fs.read("/s/a.freemix/project.json")? == before && !std.sys.Fs.exists("/s/b.freemix")?
+    }
+}
+
+test "foreign files: every word has a reader, and the refusal is in both languages" {
+    provide { std.sys.MemFs } {
+        for word in ["project", "svg", "cdl", "surface", "keys", "settings", "catalogue"] {
+            assert !trial_unit(word).is_empty()
+            for text in ["{}", "<", "\u{0}"] { let _ = trial_read(word, std.bytes.of_str(text).view_of()) }
+        }
+        assert trial_unit("").is_empty()
+    }
+    for fault in [freemix.vetting.VetFault.Crashed, .TooSlow, .Busy, .NoChecker] { assert trial_words(fault).split(" / ").len() == 2 }
+}

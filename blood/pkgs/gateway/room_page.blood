@@ -138,10 +138,11 @@ priv fn room_sound_section(es: bool, sound: RoomSound) -> str {
         out.push("<div class='strip' role='group' data-strip='${strip.key}' aria-label='${esc(strip.name)}'><b>${name}</b><meter min='-60' max='0' low='-18' high='-6' optimum='-30' value='-60' aria-label='${tr(es, "Level", "Nivel")}'></meter>")
         out.push("<input type='range' data-fader='${strip.key}' data-guide='room.fader' min='0' max='1000' step='5' value='${strip.at}' aria-label='${tr(es, "Fader", "Fader")}' aria-valuetext='${strip.db}'><output>${strip.db}</output><div class='row'>")
         out.push(room_button("mute", tr(es, "Mute", "Silenciar"), "data-target='${strip.key}'"))
+        if strip.mics != 0 { out.push(room_button("share", tr(es, "Share gain", "Compartir ganancia"), "data-target='${strip.key}'")) }
         if strip.key.starts_with("strip-") || strip.key.starts_with("group-") { out.push(room_button("solo", tr(es, "Solo", "Solo"), "data-target='${strip.key}' ${ROOM_TWICE}")) }
-        out.push("</div><p class='held'><span class='hot'></span> <span class='badge'></span></p></div>")
+        out.push("</div><p class='held'><span class='hot'></span> <span class='badge'></span></p><p class='shared'></p></div>")
     }
-    out.push("</div>${mixer_heard_terms(es)}<p id='loudness'></p><p><a href='${esc(url("/mixer", es, false))}'>${title("/mixer", es)}</a></p></section>")
+    out.push("</div>${mixer_heard_terms(es)}${mixer_share_terms(es)}<p id='loudness'></p><p><a href='${esc(url("/mixer", es, false))}'>${title("/mixer", es)}</a></p></section>")
     out
 }
 
@@ -151,12 +152,18 @@ priv fn room_outputs(es: bool, view: freemix.webui.RoomView) -> str {
         let slot = "data-slot='${row.slot}'"
         let record = row.kind == "record"
         let name = if record { "${tr(es, "Recorder", "Grabador")} ${row.slot}" } else { "${tr(es, "Stream", "Transmisión")} ${row.slot}" }
-        out.push("<div class='line' role='group' data-out='${row.kind}-${row.slot}' aria-label='${name}'><b>${name}${if row.name.is_empty() { "" } else { " · ${named(row.name)}" }}</b><span class='now'></span>")
+        out.push("<div class='line' role='group' data-out='${row.kind}-${row.slot}' aria-label='${name}'><b>${name}${if row.name.is_empty() { "" } else { " · ${named(row.name)}" }}</b><span class='now'></span><span class='todo reason'></span>")
         out.push(room_button(row.kind, if record { tr(es, "Record", "Grabar") } else { tr(es, "Go live", "Transmitir") }, slot))
         out.push(room_button("${row.kind}-stop", tr(es, "Stop", "Detener"), "${slot} ${ROOM_TWICE}"))
         out.push("${room_button("${row.kind}-retry", tr(es, "Retry", "Reintentar"), "${slot} hidden")}</div>")
     }
-    out.push("<p id='disk'></p></section>")
+    // What to do about each failure, for the script to show beside the output that has it.
+    out.push("<ul id='advice' hidden>")
+    for code in freemix.protocol.OutputFailureCode.all() {
+        let text = freemix.ui.output_failure_advice(code)
+        out.push("<li data-code='${code.token()}'>${tr(es, text.en, text.es)}</li>")
+    }
+    out.push("</ul><p id='disk'></p></section>")
     out
 }
 
@@ -224,7 +231,7 @@ priv fn room_shape(state: RoomState, role: str) -> str {
         for cue in row.cues { text.push(" ${cue.id} ${std.json.encode(cue.name)}") }
     }
     for row in state.cameras { text.push("\nk${row.input} ${row.presets}") }
-    for row in state.sound.strips { text.push("\na${row.key} ${std.json.encode(row.name)}") }
+    for row in state.sound.strips { text.push("\na${row.key} ${row.mics} ${std.json.encode(row.name)}") }
     std.enc.hex_32(std.crypto.sha256(text))[0..16].clone()
 }
 
@@ -335,8 +342,10 @@ function draw(s,again){
     if(!rides.has(x.key)){text(n.querySelector('output'),x.db);f.setAttribute('aria-valuetext',x.db);}
     off(f,s.sound.off);
     const term=w=>$('heard-terms').querySelector('[data-word="'+w+'"]').textContent;
+    const word=w=>$('share-terms').querySelector('[data-word="'+w+'"]').textContent;
+    text(n.querySelector('.shared'),x.mics&&s.sound.aux===0?word('name')+' '+x.mics+(x.cut?': '+x.cut:'')+' \u00b7 '+word(x.how):'');
     for(const [q,w] of [['.held .hot',x.held?term('group'):''],['.held .badge',x.places.length?term('still')+' '+x.places.map(term).join(', '):'']]){const b=n.querySelector(q);text(b,w);b.hidden=!w;}
-    for(const b of n.querySelectorAll('button')){const on=b.dataset.op==='mute'?x.muted:x.soloed;b.classList.toggle('on',on);b.setAttribute('aria-pressed',on);b.style.textDecoration='none';off(b,s.sound.off);if(b.dataset.op==='solo')b.hidden=s.sound.aux!==0;}
+    for(const b of n.querySelectorAll('button')){const on=b.dataset.op==='mute'?x.muted:b.dataset.op==='share'?x.sharing:x.soloed;b.classList.toggle('on',on);b.setAttribute('aria-pressed',on);b.style.textDecoration='none';off(b,s.sound.off);if(b.dataset.op==='solo')b.hidden=s.sound.aux!==0;}
   }
   if(s.sound.lufs!==null)text($('loudness'),t('Loudness','Sonoridad')+': '+s.sound.lufs+' LUFS');
   for(const o of v.outputs){
@@ -346,8 +355,13 @@ function draw(s,again){
     if(live&&r.elapsed_ms)line+=' '+clock(r.elapsed_ms);
     if(live&&r.bitrate_kbps)line+=' \u00b7 '+r.bitrate_kbps+' kbit/s';
     if(r.dropped||r.repeated)line+=' \u00b7 '+t('Lost or repeated pictures','Im\u00e1genes perdidas o repetidas')+': '+((r.dropped||0)+(r.repeated||0));
+    if(r.over)line+=' \u00b7 '+t('Peaks after the codec go over the ceiling','Los picos tras el c\u00f3dec superan el techo')+': '+r.over+' dBTP';
     if(bad)line+=' \u00b7 '+t('Error','Error')+(r.fault?': '+r.fault:'');
     text(n.querySelector('.now'),line);n.classList.toggle('hot',live);
+    const word=(r.fault||'').split('.')[0],hint=word&&[...document.querySelectorAll('#advice li')].find(x=>x.dataset.code===word),of=r.service;
+    let todo=hint?hint.textContent:'';
+    if(!todo&&of){todo=of.name+', '+t('as published','seg\u00fan lo publicado el')+' '+of.published;if(of.unverified)todo+=', '+t('unverified','sin verificar');if((of.differs||[]).length)todo+=' \u00b7 '+t('This stream differs from what the service publishes.','Esta transmisi\u00f3n difiere de lo que publica el servicio.');}
+    text(n.querySelector('.todo'),todo);
     n.querySelector('[data-op='+o.kind+']').hidden=live;n.querySelector('[data-op='+o.kind+'-stop]').hidden=!live;n.querySelector('[data-op='+o.kind+'-retry]').hidden=!bad;
   }
   for(const c of s.cues){

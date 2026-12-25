@@ -1,0 +1,6 @@
+/// `freemix.confine`: a helper process takes away its own rights before it reads anything from outside, and the program
+/// that started it checks that with the kernel. Every raw system call for this purpose is in this package.
+Package {
+    name: "freemix.confine"
+    ffi: Ffi { symbols: ["syscall", "setrlimit", "calloc", "free", "memcpy"] }
+}

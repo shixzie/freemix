@@ -1,0 +1,15 @@
+/// `freemix.sound_port`: which sound devices this system has, and what changes about them. One interface for every system.
+Package {
+    name: "freemix.sound_port"
+    deps: [
+        Dep { name: "freemix.io" }
+        Dep { name: "freemix.devices", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "@indirect"
+            "CoInitializeEx", "CoUninitialize", "CoCreateInstance", "CoTaskMemFree", "PropVariantClear", "RtlMoveMemory", "lstrlenW"
+        ]
+        windows: Link { libs: ["ole32", "kernel32"] }
+    }
+}

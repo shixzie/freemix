@@ -1,0 +1,16 @@
+namespace freemix.vulkan
+
+test "vulkan: a machine without a loader is told so" {
+    provide { std.Unsafe } { provide { VulkanSys } {
+        assert (try vulkan_open(.Some(c"libvulkan-that-is-not-there.so.1"))) is .Err(VulkanError.NoLoader)
+    } }
+}
+
+test "vulkan: the checked-in shaders are SPIR-V" {
+    for code in [vulkan_invert_code(), vulkan_lut_code()] {
+        assert code.len() > 20 && code.len() % 4 == 0
+        assert std.bytes.load_u32_le(code, 0) == 0x0723_0203
+    }
+    assert vk_words("0g") == []
+    assert vk_words("012") == []
+}

@@ -8,6 +8,7 @@ usage: mcp_conformance.py CLI HOST:PORT offline|live
 import base64
 import json
 import os
+import re
 import select
 import struct
 import subprocess
@@ -94,6 +95,13 @@ class Server:
               and json.loads(result["content"][0]["text"]) == result["structuredContent"], result)
         return result
 
+    def call(self, ident, method, args=None):
+        """One method by a program of one line; its own answer stands in place of the program's."""
+        got = self.tool(ident, "execute", {"code": "return await tools.%s(%s)" % (method, json.dumps(args or {}))})
+        if not got["isError"]:
+            got["structuredContent"] = got["structuredContent"]["result"]
+        return got
+
     def close(self, code=0):
         self.proc.stdin.close()
         got = self.proc.wait(20)
@@ -151,6 +159,82 @@ def valid(schema, value, at="args"):
     return None
 
 
+def signature_type(text):
+    """Reads a TypeScript type of the signatures into nested tuples. Returns it with the rest of the text."""
+    parts = []
+    while True:
+        text = text.lstrip()
+        if text.startswith("("):
+            one, text = signature_type(text[1:])
+            text = text.lstrip()[1:]
+        elif text.startswith("{"):
+            fields, text = {}, text[1:].lstrip()
+            while not text.startswith("}"):
+                rules = {}
+                if text.startswith("/**"):
+                    note, text = text[3:].split("*/", 1)
+                    rules = {k: int(v) for k, v in re.findall(r"@(\w+) (-?\d+)", note)}
+                name, maybe, text = re.match(r"\s*(\w+)(\??):(.*)", text, re.S).groups()
+                kind, text = signature_type(text)
+                fields[name] = (kind, bool(maybe), rules)
+                text = text.lstrip().removeprefix(",").lstrip()
+            one, text = fields, text[1:]
+        else:
+            one, text = re.match(r'("[^"]*"|\w+)(.*)', text, re.S).groups()
+        while text.startswith("[]"):
+            one, text = [one], text[2:]
+        parts.append(one)
+        if not text.lstrip().startswith("|"):
+            return parts[0] if len(parts) == 1 else {"|": parts}, text
+        text = text.lstrip()[1:]
+
+
+def schema_type(schema):
+    """The same from a JSON Schema."""
+    kind, null = schema.get("type"), False
+    if "enum" in schema:
+        many = [json.dumps(c) for c in schema["enum"]]
+        return many[0] if len(many) == 1 else {"|": many}
+    if isinstance(kind, list):
+        null, kind = "null" in kind, [k for k in kind if k != "null"][0]
+    if kind == "string":
+        texts = {None: "string", "^-?[0-9]+$": "Digits", "^[1-9][0-9]{0,19}$": "Id", "^(0|[1-9][0-9]{0,19})$": "Counter"}
+        out = texts.get(schema.get("pattern"), "string")
+    elif kind == "array":
+        out = [schema_type(schema["items"]) if "items" in schema else "unknown"]
+    elif kind == "object" and "properties" in schema:
+        rules = {"minimum": "minimum", "maximum": "maximum", "maxLength": "maxBytes", "maxItems": "maxItems"}
+        out = {n: (schema_type(p), n not in schema.get("required", []), {rules[k]: v for k, v in p.items() if k in rules})
+               for n, p in schema["properties"].items()}
+    else:
+        out = {"integer": "number", "boolean": "boolean", "object": "object"}.get(kind, "unknown")
+    return {"|": [out, "null"]} if null else out
+
+
+def unlike(row):
+    """What the signature of a method says otherwise than its schemas, or None."""
+    text = row["signature"]
+    head = "tools.%s(" % row["method"]
+    if not text.startswith(head):
+        return text
+    text, given = text[len(head):], {}
+    if not text.startswith(")"):
+        given, text = signature_type(text)
+    if not text.startswith("): Promise<"):
+        return text
+    text = text[len("): Promise<"):]
+    show = text.startswith("Show & ")
+    answer, text = signature_type(text.removeprefix("Show & "))
+    if show:
+        answer = dict({n: ("Digits" if n in ("epoch", "revision") else "string", False, {}) for n in ("method", "engine", "project", "log", "epoch", "revision")}, **answer)
+    if text != ">":
+        return text
+    for side, one, other in (("input", given, schema_type(row["inputSchema"])), ("answer", answer, schema_type(row["outputSchema"]))):
+        if one != other:
+            return [side, one, other]
+    return None
+
+
 def modern_protocol():
     s = Server()
     found = s.modern("d", "server/discover")["result"]
@@ -160,7 +244,7 @@ def modern_protocol():
     check("cacheable results say how long and for whom", found["ttlMs"] >= 0 and found["cacheScope"] in ("private", "public"), found)
     listed = s.modern(1, "tools/list")["result"]
     check("tools/list is one page with schemas", "nextCursor" not in listed and listed["cacheScope"] == "private"
-          and all(t["description"] and t["inputSchema"]["type"] == "object" and t["inputSchema"]["additionalProperties"] is False
+          and [t["name"] for t in listed["tools"]] == ["execute", "search"] and all(t["description"] and t["inputSchema"]["type"] == "object" and t["inputSchema"]["additionalProperties"] is False
                   and t["outputSchema"]["type"] == "object" and t["annotations"]["readOnlyHint"] is True for t in listed["tools"]), listed)
     wrong = s.ask(2, "tools/list", {"_meta": {VERSION: "1999-01-01", CAPS: {}}})
     check("an unknown version names the known ones", code(wrong) == -32022 and MODERN in wrong["error"]["data"]["supported"]
@@ -186,7 +270,7 @@ def older_protocol():
     check("initialize agrees on the version", hello["protocolVersion"] == "2025-11-25" and "tools" in hello["capabilities"], hello)
     check("ping works before initialized", s.ask(3, "ping")["result"] == {})
     s.notify("notifications/initialized")
-    check("tools/list after initialized", len(s.ask(4, "tools/list")["result"]["tools"]) == 3)
+    check("tools/list after initialized", len(s.ask(4, "tools/list")["result"]["tools"]) == 2)
     check("a missing resource has the older code", code(s.ask(5, "resources/read", {"uri": "freemix://none"})) == -32002)
     s.close()
     s = Server()
@@ -234,18 +318,25 @@ def framing():
 def catalogue():
     s = Server()
     offset, rows = 0, {}
+    total = None
     while offset is not None:
-        page = s.tool("p%d" % offset, "freemix_search", {"all": True, "limit": 20, "offset": offset})["structuredContent"]
+        page = s.tool("p%d" % offset, "search", {"all": True, "schema": True, "limit": 20, "offset": offset})["structuredContent"]
         for row in page["items"]:
-            check("a method is listed once", row["method"] not in rows, row["method"])
-            rows[row["method"]] = row
-        offset = page["next"]
-    check("pages add up to the total", len(rows) == page["total"] and len(rows) > 300, len(rows))
+            check("a method is listed once", row["path"] not in rows, row["path"])
+            full = row["schema"]
+            rows[row["path"]] = dict(full, method=row["path"], description=row["description"], signature=row["signature"], enabled="disabled" not in row,
+                                     inputSchema=full["input"], outputSchema=full["output"])
+        total = total or len(rows) + page["remaining"]
+        check("each page says what remains", len(rows) + page["remaining"] == total and (page["next"] is None) == (page["remaining"] == 0), page["next"])
+        offset = page["next"] and page["next"]["offset"]
+    check("pages add up to the total", len(rows) == total and len(rows) > 300, len(rows))
     for name, row in rows.items():
         schema = row["inputSchema"]
         check("%s has a description, a grant and an example" % name, row["description"] and row["grant"] and schema["examples"], row)
         check("%s: the example fits the schema" % name, valid(schema, schema["examples"][0]) is None, valid(schema, schema["examples"][0]))
         check("%s: every argument is explained" % name, all(p.get("description") and p.get("type") for p in schema["properties"].values()), name)
+        wrong = unlike(row)
+        check("%s: the signature says what the schemas say" % name, wrong is None, wrong)
         hints = row["annotations"]
         check("%s: the hints say what it does" % name, hints["readOnlyHint"] is not row["write"]
               and set(hints) == ({"readOnlyHint", "destructiveHint", "idempotentHint"} if row["write"] else {"readOnlyHint"}), hints)
@@ -255,8 +346,19 @@ def catalogue():
                   and ("log" in bound or name.startswith("keys.")), name)
             check("%s is off without its grant" % name, row["enabled"] is False, name)
     for words, method in [("start recording", "recorders.set"), ("lower third", "titles.list"), ("fade to black", "switcher.black")]:
-        got = s.tool("q", "freemix_search", {"query": words, "all": True})["structuredContent"]["items"]
-        check("'%s' finds %s" % (words, method), method in [i["method"] for i in got], [i["method"] for i in got])
+        got = s.tool("q", "search", {"query": words, "all": True})["structuredContent"]["items"]
+        check("'%s' finds %s" % (words, method), method in [i["path"] for i in got], [i["path"] for i in got])
+    # The description of `execute`: every namespace that this launch may use, and signatures that search repeats.
+    tools = s.modern("about", "tools/list")["result"]
+    about = tools["tools"][0]["description"]
+    open_ = {n for n, r in rows.items() if r["enabled"]}
+    check("the description names every namespace that is open", all("tools.%s (" % n.split(".")[0] in about for n in open_)
+          and about.count("\ntools.") - about.count(": Promise<") == len({n.split(".")[0] for n in open_}), about)
+    pinned = [l.rsplit(" // ", 1)[0] for l in about.split("\n") if ": Promise<" in l]
+    check("its signatures are those of open methods", len(pinned) > 3 and all(p in [rows[n]["signature"] for n in open_] for p in pinned), pinned)
+    check("the list of tools stays small", len(json.dumps(tools, ensure_ascii=False).encode()) < 16_384, len(json.dumps(tools)))
+    same = s.tool("in", "execute", {"code": "return await search({ query: 'title', limit: 3 })"})["structuredContent"]["result"]
+    check("search in a program answers like the tool", same == s.tool("out", "search", {"query": "title", "limit": 3})["structuredContent"], same)
     s.close()
     return rows
 
@@ -264,11 +366,11 @@ def catalogue():
 # What a program must not be able to do. None of these may reach a method.
 ESCAPES = [
     "return process.env;", "return require('fs');", "return globalThis;", "return this;", "return eval('1');",
-    "return (async () => 1)();", "return Function('return 1')();", "return fm.constructor;",
-    "return await fm['show']['get']({});", "const f = fm.show.get; return f;", "return await fetch('http://127.0.0.1');",
+    "return (async () => 1)();", "return Function('return 1')();", "return tools.constructor;",
+    "return await fm['show']['get']({});", "const f = tools.show.get; return f;", "return await fetch('http://127.0.0.1');",
     "import x from 'fs'; return 1;", "while (true) {} return 1;", "for (;;) {} return 1;", "return `${process.pid}`;",
     "return ({}).__proto__.polluted;", "return [].constructor;", "return new Date();", "const show = fm; return show;",
-    "return await fm.shell.run({cmd:'id'});", "return await fm.show.get({token:'x'});", "class A {} return 1;",
+    "return await tools.shell.run({cmd:'id'});", "return await tools.show.get({token:'x'});", "class A {} return 1;",
     "return \"a\".constructor.constructor(\"return 1\")();", "try { throw 1 } catch (e) { return e }", "return /a+/.test('a');",
 ]
 
@@ -276,22 +378,22 @@ ESCAPES = [
 def code_mode():
     s = Server()
     for n, program in enumerate(ESCAPES):
-        got = s.tool(n, "freemix_execute", {"code": program})
+        got = s.tool(n, "execute", {"code": program})
         check("a program is refused: " + program, got["isError"] is True
               and got["structuredContent"]["code"] in (
                   "invalid_code", "unknown_method", "unknown_field", "invalid_argument", "code_failed"), got)
         check("nothing ran: " + program, got["structuredContent"]["completed"] == [], got)
     bomb = "const a='" + "x" * 4000 + "'; const b=a+a+a+a+a+a+a+a; const c=b+b+b+b+b+b+b+b; const d=c+c+c+c+c+c+c+c; const e=d+d+d+d+d+d+d+d; return e;"
-    got = s.tool("bomb", "freemix_execute", {"code": bomb})
+    got = s.tool("bomb", "execute", {"code": bomb})
     check("a growing text is stopped", got["isError"] and got["structuredContent"]["code"] == "code_limit", str(got)[:400])
-    got = s.tool("big", "freemix_execute", {"code": "return '" + "x" * 17000 + "';"})
+    got = s.tool("big", "execute", {"code": "return '" + "x" * 66_000 + "';"})
     check("a long program is refused", got["structuredContent"]["code"] in ("too_large", "invalid_argument"), got)
-    got = s.tool("nest", "freemix_execute", {"code": "return " + "(" * 3000 + "1" + ")" * 3000 + ";"})
+    got = s.tool("nest", "execute", {"code": "return " + "(" * 3000 + "1" + ")" * 3000 + ";"})
     check("a deep program is refused", got["isError"] is True, got)
-    calls = "".join("const v%d = await fm.show.get({});" % i for i in range(17))
-    got = s.tool("calls", "freemix_execute", {"code": calls + "return 1;"})
+    calls = "".join("const v%d = await tools.show.get({});" % i for i in range(17))
+    got = s.tool("calls", "execute", {"code": calls + "return 1;"})
     check("seventeen calls are refused", got["isError"] is True and got["structuredContent"]["completed"] == [], got)
-    check("plain values work", s.tool("ok", "freemix_execute", {"code": "const a=[3,1,2]; return a.filter(x => x > 1).length;"})
+    check("plain values work", s.tool("ok", "execute", {"code": "const a=[3,1,2]; return a.filter(x => x > 1).length;"})
           ["structuredContent"]["result"] == 2)
     s.close()
 
@@ -299,18 +401,19 @@ def code_mode():
 def refusals():
     s = Server()
     for name, arguments, want in [
-        ("an unknown method", {"method": "show.erase"}, "unknown_method"),
-        ("an unknown argument", {"method": "inputs.get", "args": {"input": "1", "role": "admin"}}, "unknown_field"),
-        ("a missing argument", {"method": "inputs.get"}, "missing_field"),
-        ("a wrong type", {"method": "inputs.get", "args": {"input": 1}}, "invalid_argument"),
-        ("a write without its grant", {"method": "browser.type", "args": {"text": SECRET}}, "grant_required"),
+        ("an unknown method", ("show.erase", {}), "unknown_method"),
+        ("an unknown argument", ("inputs.get", {"input": "1", "role": "admin"}), "unknown_field"),
+        ("a missing argument", ("inputs.get", {}), "missing_field"),
+        ("a wrong type", ("inputs.get", {"input": 1}), "invalid_argument"),
+        ("a write without its grant", ("browser.type", {"text": SECRET}), "grant_required"),
     ]:
-        got = s.tool(name, "freemix_call", arguments)
+        got = s.call(name, *arguments)
         check(name + " is a tool error", got["isError"] is True and got["structuredContent"]["code"] == want, got)
+        check(name + " shows the way", want == "grant_required" or "tools." in got["structuredContent"]["hint"], got)
         check(name + " does not repeat the text", SECRET not in json.dumps(got), got)
-    check("a wrong argument of the tool itself", s.tool("t", "freemix_search", {"limit": 500})["isError"] is True)
+    check("a wrong argument of the tool itself", s.tool("t", "search", {"limit": 500})["isError"] is True)
     if PHASE == "offline":
-        got = s.tool("o", "freemix_call", {"method": "show.get"})
+        got = s.call("o", "show.get")
         check("an absent daemon is said to be absent", got["structuredContent"]["code"] == "unavailable"
               and got["structuredContent"]["retryable"] is True, got)
     s.close()
@@ -319,7 +422,7 @@ def refusals():
 def answers(rows):
     """What each read that can be asked without more knowledge answers with, against what the catalogue says."""
     s = Server(token=EDITOR)
-    project = s.tool(1, "freemix_call", {"method": "show.get"})["structuredContent"]["project"]
+    project = s.call(1, "show.get")["structuredContent"]["project"]
     s.close()
     s = Server("--project", project, "--grant", "graphics-read", token=EDITOR)
     always = {"method", "engine", "project", "log", "epoch", "revision"}
@@ -330,7 +433,7 @@ def answers(rows):
         out = {}
         for n, method in enumerate(["shortcuts.list", "alerts.rules", "scripts.list", "feeds.mappings", "cues.list", "clocks.list", "history.get", "surfaces.list"]):
             if method in rows and not rows[method]["write"]:
-                data = dict(s.tool("state%d" % n, "freemix_call", {"method": method})["structuredContent"])
+                data = dict(s.call("state%d" % n, method)["structuredContent"])
                 data.pop("frame", None)
                 out[method] = data
         return out
@@ -339,7 +442,7 @@ def answers(rows):
         needs = set(row["inputSchema"]["required"])
         if row["write"] or needs or row["grant"] not in ("inspect", "graphics-read"):
             continue
-        got = s.tool(name, "freemix_call", {"method": name})
+        got = s.call(name, name)
         data = got["structuredContent"]
         if got["isError"]:
             check(name + " is unavailable, not broken", data["code"] in ("unavailable", "not_found", "invalid_argument"), data)
@@ -375,13 +478,13 @@ def every_answer(rows):
     grants = [w for g in ("graphics-read", "edit", "media", "audio", "clocks", "automation", "replay", "history", "station", "pairing", "switch", "stream")
               for w in ("--grant", g)]
     s = Server(token=EDITOR)
-    project = s.tool(1, "freemix_call", {"method": "show.get"})["structuredContent"]["project"]
+    project = s.call(1, "show.get")["structuredContent"]["project"]
     s.close()
     s = Server("--project", project, *grants, token=EDITOR)
     made = 0
 
     def call(method, **args):
-        return s.tool(method, "freemix_call", {"method": method, "args": args})
+        return s.call(method, method, args)
 
     def ok(method, **args):
         got = call(method, **args)
@@ -397,9 +500,10 @@ def every_answer(rows):
         return got
 
     def fits(method, answer):
-        found = s.tool("find", "freemix_search", {"query": method, "all": True})["structuredContent"]["items"]
-        check(method + " is found by its path with the schema of its answer", len(found) == 1 and found[0]["method"] == method and "outputSchema" in found[0], found)
-        schema = found[0]["outputSchema"]
+        found = s.tool("find", "search", {"query": method, "all": True, "schema": True})["structuredContent"]["items"]
+        check(method + " is found by its path with the schema of its answer", len(found) == 1 and found[0]["path"] == method, found)
+        found = [found[0]["schema"]]
+        schema = found[0]["output"]
         check(method + ": the example fits the schema", valid(schema, found[0]["answerExample"]) is None, valid(schema, found[0]["answerExample"]))
         wrong = valid(schema, answer, method)
         check(method + " answers by its own schema", wrong is None, [wrong, answer])
@@ -469,11 +573,11 @@ def every_answer(rows):
 
 def load():
     """Many quick calls. The daemon admits 32 new sessions of one token at once and then 32 a second; no call may be lost to that."""
-    ask = {"name": "freemix_call", "arguments": {"method": "show.get"}}
+    ask = {"name": "execute", "arguments": {"code": "return await tools.show.get({})"}}
     s = Server()
     begun = time.monotonic()
     for n in range(1000):
-        got = s.tool(n, "freemix_call", {"method": "show.get" if n % 3 else "cues.list"})
+        got = s.call(n, "show.get" if n % 3 else "cues.list")
         check("call %d of 1000 in a row is answered" % (n + 1), got["isError"] is False, got)
     row = time.monotonic() - begun
     for n in range(200):
@@ -484,7 +588,7 @@ def load():
               and got["result"]["isError"] is False, got)
     # The daemon ends a session after 15 seconds of rest.
     time.sleep(17)
-    check("a call after a long rest is answered", s.tool("rest", "freemix_call", {"method": "show.get"})["isError"] is False)
+    check("a call after a long rest is answered", s.call("rest", "show.get")["isError"] is False)
     s.close()
     begun = time.monotonic()
     many = [subprocess.Popen([CLI, "agent", "call", "show.get", "--control", CONTROL], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -500,9 +604,9 @@ def load():
 
 def live():
     s = Server()
-    show = s.tool(1, "freemix_call", {"method": "show.get"})["structuredContent"]
-    program = "".join("const v%d = await fm.show.get({});" % i for i in range(12)) + "return v11.revision;"
-    params = {"name": "freemix_execute", "arguments": {"code": program}, "_meta": dict(META, progressToken="tick")}
+    show = s.call(1, "show.get")["structuredContent"]
+    program = "".join("const v%d = await tools.show.get({});" % i for i in range(12)) + "return v11.revision;"
+    params = {"name": "execute", "arguments": {"code": program}, "_meta": dict(META, progressToken="tick")}
     s.post("run", "tools/call", params)
     steps = []
     while True:
@@ -517,7 +621,7 @@ def live():
     # The cancellation is in the pipe before the first call is done, and the next request waits behind it.
     s.post("gone", "tools/call", params)
     s.notify("notifications/cancelled", {"requestId": "gone"})
-    s.post("next", "tools/call", {"name": "freemix_call", "arguments": {"method": "show.get"}, "_meta": META})
+    s.post("next", "tools/call", {"name": "execute", "arguments": {"code": "return await tools.show.get({})"}, "_meta": META})
     while True:
         message = s.line()
         if message.get("method") != "notifications/progress":
@@ -529,7 +633,7 @@ def live():
 
     s = Server("--project", show["project"], "--grant", "edit")
     guard = {"project": show["project"], "log": show["log"], "revision": show["revision"]}
-    denied = s.tool(1, "freemix_call", {"method": "shortcuts.remove", "args": dict(guard, retryKey="conf.0", shortcut="1")})
+    denied = s.call(1, "shortcuts.remove", dict(guard, retryKey="conf.0", shortcut="1"))
     check("a token without the role is told which one", denied["structuredContent"]["code"] == "permission_denied"
           and "'graphics'" in denied["structuredContent"]["message"], denied)
     s.close()
@@ -538,21 +642,21 @@ def live():
     tools = s.modern(1, "tools/list")["result"]["tools"]
     check("a launch that may write says so", any(t["annotations"]["readOnlyHint"] is False for t in tools), tools)
     shortcut = {"shortcut": "901", "create": True, "name": "Conformance", "enabled": True, "steps": ["title:3:1:" + SECRET]}
-    first = s.tool(2, "freemix_call", {"method": "shortcuts.save", "args": dict(guard, retryKey="conf.1", **shortcut)})
+    first = s.call(2, "shortcuts.save", dict(guard, retryKey="conf.1", **shortcut))
     check("a granted change has a receipt", first["isError"] is False and first["structuredContent"]["accepted"] is True, first)
-    again = s.tool(3, "freemix_call", {"method": "shortcuts.save", "args": dict(guard, retryKey="conf.1", **shortcut)})
+    again = s.call(3, "shortcuts.save", dict(guard, retryKey="conf.1", **shortcut))
     check("the same request again gives the same receipt", again["structuredContent"] == first["structuredContent"], again)
-    other = s.tool(4, "freemix_call", {"method": "shortcuts.save", "args": dict(guard, retryKey="conf.1", **dict(shortcut, name="Other"))})
+    other = s.call(4, "shortcuts.save", dict(guard, retryKey="conf.1", **dict(shortcut, name="Other")))
     check("a key used for something else conflicts", other["structuredContent"]["code"] == "conflict", other)
-    stale = s.tool(5, "freemix_call", {"method": "shortcuts.save", "args": dict(guard, retryKey="conf.2", **dict(shortcut, shortcut="902"))})
+    stale = s.call(5, "shortcuts.save", dict(guard, retryKey="conf.2", **dict(shortcut, shortcut="902")))
     check("a change from an old revision conflicts", stale["structuredContent"]["code"] == "revision_conflict"
           and stale["structuredContent"]["currentRevision"] == first["structuredContent"]["revision"], stale)
-    foreign = s.tool(6, "freemix_call", {"method": "shortcuts.save", "args": dict(guard, retryKey="conf.3", log="other", **shortcut)})
+    foreign = s.call(6, "shortcuts.save", dict(guard, retryKey="conf.3", log="other", **shortcut))
     check("a change for another daemon run is refused", foreign["structuredContent"]["code"] == "identity_mismatch", foreign)
-    rows = s.tool(7, "freemix_call", {"method": "shortcuts.list"})["structuredContent"]
+    rows = s.call(7, "shortcuts.list")["structuredContent"]
     check("the change is there once", [r["name"] for r in rows["items"]].count("Conformance") == 1, rows)
-    typed = s.tool(8, "freemix_call", {"method": "browser.type", "args": dict(
-        guard, retryKey="conf.4", revision=rows["revision"], input="1", run="1", generation="1", page="1", text=SECRET)})
+    typed = s.call(8, "browser.type", dict(
+        guard, retryKey="conf.4", revision=rows["revision"], input="1", run="1", generation="1", page="1", text=SECRET))
     check("typing into a page that is not there is refused", typed["isError"] is True, typed)
     noise = s.close()
     check("typed text never comes back", SECRET.encode() not in s.seen + noise)

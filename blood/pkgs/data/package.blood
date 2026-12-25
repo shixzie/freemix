@@ -2,8 +2,6 @@ Package {
     name: "freemix.data"
     deps: [
         Dep { name: "freemix.types" }
-        Dep { name: "freemix.caps" }
-        Dep { name: "toml", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [

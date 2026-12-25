@@ -68,7 +68,7 @@ pub fn localized_start_page(ca: bool, wanted: str) -> http.Response needs { free
 pub layer LocalizedBrowser: http.App needs {
     http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi, freemix.catalog.Catalogs,
     freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock, std.sys.Random,
-    freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ReplayHost, TallyDesk, WebPreviews
+    freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ShowHost, TallyDesk, WebPreviews
 } {
     let store: std.sync.Mutex<Vec<Session>> = std.sync.Mutex.new([])
     let room: std.sync.Mutex<RoomDesk> = room_desk()

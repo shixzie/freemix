@@ -36,6 +36,18 @@ priv struct Active {
     next: u64
 }
 
+/// A finished movie on its way to its name.
+priv struct Landing {
+    job: freemix.replay.ExportJobId
+    output: str
+    partial: str
+    /// An earlier run named it, so only what lies beside it is written.
+    named: bool
+    cancelled: bool = false
+    /// The save that has it as completed.
+    save: Option<u64> = .None
+}
+
 /// Renders the store's queued exports one at a time through `freemix.live_sink`.
 ///
 /// The file is written beside its destination and only gets its name when it is complete, so
@@ -54,6 +66,7 @@ pub struct ReplayExporter {
     pub waiting: Option<DecodeWant> = .None
     bed: Option<Bed> = .None
     music_answer: Option<Option<str>> = .None
+    landing: Option<Landing> = .None
 }
 
 pub fn ReplayExporter.new(settings: ReplayExportSettings) -> ReplayExporter fails { ReplayIoError } {
@@ -82,19 +95,8 @@ priv fn spec_of(c: ReplayExportSettings, reel: freemix.replay.CompiledReel, part
         // At most half a second, because the sink holds no more than one second of audio.
         queue_frames: std.num.max<u64>(1, std.num.min<u64>(4, reel.frame_rate.numerator / reel.frame_rate.denominator / 2))
         drain_ms: 60_000
+        ceiling_for: .Some(freemix.live_sink.SinkCeilingKey { kind: .Replay })
     }
-}
-
-/// Gives a finished file its name without replacing anything. The partial name stays as a second
-/// link until the job is saved as completed, which tells a restart that the output is its own.
-priv fn publish(partial: str, output: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(partial, .ReadWriteNoFollow)?
-    let synced = try std.sys.Fs.sync(fd, .Stable)
-    std.sys.Fs.close(move fd)?
-    if synced is .Err(e) { fail e.clone() }
-    // Some external disk formats have no hard links.
-    let _linked = freemix.persistence.name_finished_file(partial, output)?
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(output) ?? "."))?
 }
 
 /// Records every frame as written, which completes the job and frees its media, and saves.
@@ -110,8 +112,8 @@ priv fn complete(mut s: ReplayStore, job: freemix.replay.ExportJobId, partial: s
         if done { break }
         continue
     }
+    s.disk.after.push(.Remove { path: partial.clone() })
     s.save()?
-    remove_partial(partial)
 }
 
 priv fn give_up(mut s: ReplayStore, job: freemix.replay.ExportJobId, detail: str) -> ExportStep
@@ -123,15 +125,74 @@ priv fn give_up(mut s: ReplayStore, job: freemix.replay.ExportJobId, detail: str
 }
 
 /// Kills the running encoder, if any, and removes its partial file.
-priv fn ReplayExporter.drop_active(mut e: ReplayExporter) needs { std.sys.Fs, freemix.live_sink.Sinks } {
-    drop_bed(mut e)
+priv fn ReplayExporter.drop_active(mut e: ReplayExporter, mut s: ReplayStore) needs { std.sys.Fs, freemix.live_sink.Sinks } {
+    let gone: Vec<str> = []
+    if e.bed.take() is .Some(b) { gone.push(b.raw.clone()) }
     if e.active is .Some(a) {
         let _ = try freemix.live_sink.Sinks.abort(a.handle)
         let _ = try freemix.live_sink.Sinks.reap(a.handle)
-        remove_partial(a.partial)
+        gone.push(a.partial.clone())
     }
+    sweep(mut s, gone)
     e.active = .None
     e.waiting = .None
+}
+
+priv fn beside(l: Landing) -> Vec<str> { [l.partial.clone(), export_record_path(l.output), export_list_path(l.output), export_timeline_path(l.output)] }
+
+/// Sends a finished movie to its name, with what lies beside it.
+priv fn ReplayExporter.land(mut e: ReplayExporter, mut s: ReplayStore, move l: Landing) -> ExportStep
+    needs { std.sys.Fs } fails { ReplayIoError } {
+    // The records come first, so that no finished movie is without them.
+    let steps = export_records(s, l.job, l.output, e.settings.audio)
+    let undo: Vec<DiskStep> = []
+    if !l.named {
+        steps.push(.Name { partial: l.partial.clone(), output: l.output.clone() })
+        for path in beside(l) { undo.push(.Remove { path: path.clone() }) }
+    }
+    land_export(mut s, move steps, move undo)
+    e.landing = .Some(move l)
+    e.follow_landing(mut s)?
+}
+
+/// Goes on with a movie whose files are on their way, as far as the disk has them. It only counts as
+/// completed once the movie, its name and that it is completed are on the disk.
+pub fn ReplayExporter.follow_landing(mut e: ReplayExporter, mut s: ReplayStore) -> ExportStep
+    needs { std.sys.Fs } fails { ReplayIoError } {
+    let .Some(l) = e.landing.take() else { return .Idle }
+    let job = l.job
+    if l.save is .None {
+        let .Some(done) = take_landed(mut s) else {
+            e.landing = .Some(move l)
+            return .Finishing { job }
+        }
+        if l.cancelled {
+            if done.error is .None {
+                sweep(mut s, beside(l))
+                sweep(mut s, [l.output.clone()])
+            }
+            return .Idle
+        }
+        if done.error is .Some(x) && !l.named { return give_up(mut s, job, "cannot publish: ${x}")? }
+        complete(mut s, job, l.partial)?
+        l.save = .Some(s.save_number())
+    }
+    match s.save_state(l.save ?? 0) {
+        .Waiting => {
+            e.landing = .Some(move l)
+            .Finishing { job }
+        }
+        .Saved => .Completed { job, path: l.output.clone() },
+        .Failed { error } => fail error.clone(),
+    }
+}
+
+/// Files of a finished movie are on their way.
+pub fn ReplayExporter.is_landing(e: ReplayExporter) -> bool { e.landing is .Some(_) }
+
+/// The disk does not have it as completed yet, whatever its state says.
+pub fn ReplayExporter.is_unsaved(e: ReplayExporter, job: freemix.replay.ExportJobId) -> bool {
+    if e.landing is .Some(l) { l.job == job && l.save.is_some() } else { false }
 }
 
 priv fn ReplayExporter.start(mut e: ReplayExporter, mut s: ReplayStore) -> ExportStep
@@ -148,18 +209,18 @@ priv fn ReplayExporter.start(mut e: ReplayExporter, mut s: ReplayStore) -> Expor
         let _ = freemix.replay.RecordExportQueue.recover(mut s.state.exports, mut s.state.catalog)
     }
     let job = s.state.exports.jobs[at].id
+    // What an earlier one left under these names goes first, and nobody has been promised this one yet.
+    if !is_swept(s) || !is_kept(s, job) { return .Idle }
     let reel = s.state.exports.jobs[at].reel.clone()
     let output = s.state.exports.jobs[at].output_path.clone()
     let partial = "${output}.replay-${job.value}.partial"
     if same_file(partial, output) {
-        let _ = try write_export_record(s, job, output, e.settings.audio)
-        complete(mut s, job, partial)?
-        return .Completed { job, path: output }
+        return e.land(mut s, Landing { job, output, partial, named: true })?
     }
     // A crash while naming the file, on a disk without links, left its place empty.
     if freemix.persistence.is_empty_file(output) && (try std.sys.Fs.exists(partial)) is .Ok(true) { remove_partial(output) }
     if (try std.sys.Fs.exists(output)) is .Ok(true) { return give_up(mut s, job, "output already exists")? }
-    remove_partial(partial)
+    if (try std.sys.Fs.lstat(partial)) is .Ok(_) { remove_partial(partial) }
     let music = ""
     if s.state.exports.jobs[at].music is .Some(cue) {
         let .Some(file) = find_music(s.config.music, cue.path) else { return give_up(mut s, job, "music: the file is not there")? }
@@ -175,7 +236,7 @@ priv fn ReplayExporter.start(mut e: ReplayExporter, mut s: ReplayStore) -> Expor
             e.music_answer = .None
             if s.state.exports.jobs[at].music is .Some(cue) {
                 let raw = "${s.config.dir}/music.pcm"
-                remove_partial(raw)
+                if (try std.sys.Fs.lstat(raw)) is .Ok(_) { remove_partial(raw) }
                 e.bed = .Some(new_bed(job.value, music, cue, raw, reel))
             }
             e.active = .Some(Active { job, reel, handle, output, partial, queue: spec.queue_frames, next: 0 })
@@ -234,11 +295,13 @@ priv fn ReplayExporter.render(mut e: ReplayExporter, mut s: ReplayStore, mut a: 
 }
 
 /// Advances exports by at most one frame, then moves data to FFmpeg for up to `budget_us`. Call it
-/// in a loop away from the live program; it reads media and may flush the disk.
+/// in a loop away from the live program; it reads media, and waits for the disk unless the store hands
+/// its jobs off.
 ///
 /// A job's own problem is a `Failed` step. An error means the store could not be saved.
 pub fn ReplayExporter.step(mut e: ReplayExporter, mut s: ReplayStore, budget_us: u64) -> ExportStep
     needs { std.sys.Fs, freemix.live_sink.Sinks } fails { ReplayIoError } {
+    if e.landing is .Some(_) { return e.follow_landing(mut s)? }
     let .Some(taken) = std.mem.take(mut e.active) else { return e.start(mut s)? }
     let a = taken
     let worked = try {
@@ -257,7 +320,7 @@ pub fn ReplayExporter.step(mut e: ReplayExporter, mut s: ReplayStore, budget_us:
         .Ok(x) => x,
         .Err(x) => {
             e.active = .Some(move a)
-            e.drop_active()
+            e.drop_active(mut s)
             return give_up(mut s, job, "${x}")?
         }
     }
@@ -266,25 +329,13 @@ pub fn ReplayExporter.step(mut e: ReplayExporter, mut s: ReplayStore, budget_us:
         e.active = .Some(move a)
         return if next == total { .Finishing { job } } else { .Rendering { job, frame: next, total } }
     }
-    drop_bed(mut e)
+    if e.bed.take() is .Some(b) { sweep(mut s, [b.raw.clone()]) }
     let log = match (try freemix.live_sink.Sinks.reap(a.handle)) { .Ok(r) => r.log, .Err(x) => "${x}" }
     if status.phase != .Finished || status.encoded_frames != total {
-        remove_partial(a.partial)
+        sweep(mut s, [a.partial.clone()])
         return give_up(mut s, job, "${status.phase}: ${log}")?
     }
-    // First, so that no finished movie is without it.
-    if (try write_export_record(s, job, a.output, e.settings.audio)) is .Err(x) {
-        remove_partial(a.partial)
-        return give_up(mut s, job, "cannot write the clip record: ${x.kind}")?
-    }
-    if (try publish(a.partial, a.output)) is .Err(x) {
-        remove_partial(a.partial)
-        let _ = try std.sys.Fs.remove(export_record_path(a.output))
-        let _ = try std.sys.Fs.remove(export_list_path(a.output))
-        return give_up(mut s, job, "cannot publish: ${x}")?
-    }
-    complete(mut s, job, a.partial)?
-    .Completed { job, path: a.output }
+    e.land(mut s, Landing { job, output: a.output.clone(), partial: a.partial.clone(), named: false })?
 }
 
 priv fn sink_status(h: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus
@@ -295,16 +346,21 @@ priv fn sink_status(h: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkSt
     }
 }
 
-/// Cancels a queued or running export, removes its partial file and saves.
+/// Cancels a queued or running export, removes its files and saves. One whose movie is just getting its name
+/// loses it again as soon as the disk has answered.
 pub fn ReplayExporter.cancel(mut e: ReplayExporter, mut s: ReplayStore, job: freemix.replay.ExportJobId)
     needs { std.sys.Fs, freemix.live_sink.Sinks } fails { ReplayIoError } {
     let running = if e.active is .Some(a) { a.job == job } else { false }
-    if running { e.drop_active() }
+    if running { e.drop_active(mut s) }
     if (try freemix.replay.RecordExportQueue.cancel(mut s.state.exports, job, mut s.state.catalog)) is .Err(x) {
         fail ReplayIoError.State { detail: "${x}" }
+    }
+    if e.landing.take() is .Some(l) {
+        l.cancelled = l.cancelled || l.job == job
+        e.landing = .Some(move l)
     }
     s.save()?
 }
 
 /// Stops the running encoder for a shutdown. Its job stays queued and starts over next time.
-pub fn ReplayExporter.close(mut e: ReplayExporter) needs { std.sys.Fs, freemix.live_sink.Sinks } { e.drop_active() }
+pub fn ReplayExporter.close(mut e: ReplayExporter, mut s: ReplayStore) needs { std.sys.Fs, freemix.live_sink.Sinks } { e.drop_active(mut s) }

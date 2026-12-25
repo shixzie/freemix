@@ -213,8 +213,9 @@ class Session(Client):
         return answer["result"]
 
     def ask(self, method, args):
-        got = self.request("tools/call", {"name": "freemix_call", "arguments": {"method": method, "args": args}})
-        return self.agent_answer(not got.get("isError"), got["structuredContent"])
+        got = self.request("tools/call", {"name": "execute", "arguments": {"code": "return await tools.%s(%s)" % (method, json.dumps(args))}})
+        good, data = not got.get("isError"), got["structuredContent"]
+        return self.agent_answer(good, data["result"] if good else data)
 
     # An input's name, and scenes that come and go. Their numbers must never come back.
     def look(self):

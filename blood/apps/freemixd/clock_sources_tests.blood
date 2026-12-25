@@ -46,13 +46,13 @@ priv fn cks_run(mut frame: u64, frames: u64) needs { DaemonMaintenance, std.sys.
 }
 
 priv fn cks_replay(mut frame: u64, id: str, op: freemix.protocol.ReplayOperation) -> bool
-    needs { DaemonMaintenance, freemix.server.ReplayHost, std.sys.Clock } {
+    needs { DaemonMaintenance, freemix.server.ShowHost, std.sys.Clock } {
     let caller = freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role: .Operator }
-    let sent = freemix.server.ReplayHost.execute(caller, replay_call(id, op), std.sys.Clock.now() / 1_000_000)
+    let sent = freemix.server.ShowHost.execute(caller, replay_call(id, op), std.sys.Clock.now() / 1_000_000)
     if sent is .Answer(answer) { return answer is .Accepted { .. } }
     for _ in 0..150 {
         cks_run(mut frame, 1)
-        for reply in freemix.server.ReplayHost.completed(std.sys.Clock.now() / 1_000_000) {
+        for reply in freemix.server.ShowHost.completed(std.sys.Clock.now() / 1_000_000) {
             return reply.result is .Accepted { .. }
         }
     }
@@ -70,12 +70,12 @@ priv fn cks_record(id: str, on: bool) -> bool needs { freemix.ingress.Authority 
     match (try freemix.ingress.Authority.submit(caller, cmd)) { .Ok(answer) => answer is .Accepted { .. }, .Err(_) => false }
 }
 
-priv fn cks_iso(id: str, command: freemix.protocol.IsoCommand) -> bool needs { freemix.server.IsoHost, std.sys.Clock } {
+priv fn cks_iso(id: str, command: freemix.protocol.IsoCommand) -> bool needs { freemix.server.ShowHost, std.sys.Clock } {
     let caller = freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role: .Operator }
     let request = freemix.protocol.IsoControlRequest {
         request_id: id.clone(), idempotency_key: id.clone(), expected_revision: .None, deadline_ms: .None, command,
     }
-    freemix.server.IsoHost.control_iso(caller, request, std.sys.Clock.now() / 1_000_000) is .Some(.Accepted { .. })
+    freemix.server.ShowHost.control_iso(caller, request, std.sys.Clock.now() / 1_000_000) is .Some(.Accepted { .. })
 }
 
 test "deck clocks: a real deck, recorder and ISO take drive the daemon's clocks through its frame tick" {
@@ -99,7 +99,7 @@ test "deck clocks: a real deck, recorder and ISO take drive the daemon's clocks 
         let .Some(c) = replay_config(options, p)? else { assert false; return }
         let session = freemix.live_replay.ReplaySession.attach(mut core, c)?
         provide { freemix.process.Processes.Posix, freemix.live_replay.ReplayDesk.Live(c.clone()) } {
-            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
                 freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
                 if (try freemix.live_sink.Sinks.probe()).is_err() {
                     assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
@@ -111,7 +111,7 @@ test "deck clocks: a real deck, recorder and ISO take drive the daemon's clocks 
                 config.capture_inputs = [77]
                 live.iso = IsoDesk { plans: plan_iso(cameras, config, IsoLaunch { grants: [IsoGrant { input: 77, path: "${dir}/iso/wide.mp4" }] }, [], IsoReserved {})?, run: 77 }
                 for plan in mut live.iso.plans { plan.source.kind = bars.clone() }
-                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
+                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
                     let end = scope {
                         let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }
                         assert replay_ready()
@@ -213,6 +213,7 @@ test "deck clocks: only a program recorder that has begun its file counts, by it
     assert recording_samples(rows, IsoDesk {}) == [
         freemix.engine.RecordingSample { source: .Recorder(1), elapsed_ms: .Some(4_000) },
         freemix.engine.RecordingSample { source: .Recorder(2), elapsed_ms: .Some(4_000) },
+        freemix.engine.RecordingSample { source: .Stream(1) },
     ].to_vec()
     // Any other state is not a running file, whatever time the status still has.
     for state in ["off", "starting", "draining", "retrying", "failed", "finished"] {

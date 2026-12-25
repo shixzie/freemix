@@ -201,8 +201,8 @@ fn format_scaled_decimal(value: DataDecimal, decimals: u32, rounding: DecimalRou
             mag = prefixed
         }
         let keep_len = mag.len() - drop
-        let kept = mag[0..keep_len].clone()
-        let removed = mag[keep_len..mag.len()].clone()
+        let kept = freemix.types.text_between(mag, 0, keep_len)
+        let removed = freemix.types.text_between(mag, keep_len, mag.len())
         let first = std.text.byte(removed, 0u64)
         let increment: bool = false
         match rounding {
@@ -240,8 +240,8 @@ fn format_scaled_decimal(value: DataDecimal, decimals: u32, rounding: DecimalRou
         scaled = padded
     }
     let split = scaled.len() - decimals.to_u64()
-    let whole = scaled[0..split].clone()
-    let fraction = scaled[split..scaled.len()].clone()
+    let whole = freemix.types.text_between(scaled, 0, split)
+    let fraction = freemix.types.text_between(scaled, split, scaled.len())
     (negative, whole, fraction)
 }
 
@@ -318,7 +318,7 @@ pub fn numeric_value(value: DataValue) -> DataDecimal fails { FormatError } {
                 if trimmed.len() == 1u64 || std.text.byte(trimmed, 1u64) == '-' {
                     fail FormatError.NotANumber(text.clone())
                 }
-                decoded.push(trimmed[1u64..trimmed.len()].clone())
+                decoded.push(freemix.types.text_between(trimmed, 1u64, trimmed.len()))
             } else {
                 decoded.push(trimmed.clone())
             }
@@ -701,7 +701,7 @@ pub fn DatePattern.parse(source: str) -> DatePattern fails { FormatError } {
         if b != '%' {
             let start = pos
             while pos < source.len() && std.text.byte(source, pos) != '%' { pos += 1u64 }
-            literal.push(source[start..pos].clone())
+            literal.push(freemix.types.text_between(source, start, pos))
             continue
         }
         pos += 1u64
@@ -914,7 +914,7 @@ pub fn csv_escape_field(field: str, delimiter: u8) -> str {
         } else {
             let start = pos
             while pos < n && std.text.byte(field, pos) != '"' { pos += 1u64 }
-            out.push(field[start..pos].clone())
+            out.push(freemix.types.text_between(field, start, pos))
         }
     }
     out.push("\"")

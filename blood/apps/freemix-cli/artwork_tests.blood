@@ -3,7 +3,9 @@ namespace freemix_cli_main
 // Every file lives in MemFs.
 
 priv fn artwork_run(args: [str]) -> CliOutcome needs { std.sys.Fs } {
-    run_cli(args.to_vec())
+    provide { freemix.vetting.FileTrial.Off } {
+        run_cli(args.to_vec())
+    }
 }
 
 priv fn artwork_usage(args: [str]) -> bool { (try artwork_args(args)).is_err() }
@@ -39,7 +41,7 @@ test "artwork cli: help names every command and touches no file" {
 }
 
 test "artwork cli: both importers add titles to the same show" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let p = psd_rig()?
         std.sys.Fs.write_atomic("/art/Old.xaml", b"<Canvas xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Width=\"40\" Height=\"20\"><Rectangle Fill=\"#FF102030\" Width=\"40\" Height=\"10\"/></Canvas>")?
         let first = artwork_run(["psd-import", p.clone(), "/art/Lower Third.psd", "--key", "one"])

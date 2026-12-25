@@ -1,0 +1,151 @@
+namespace freemix_studio_main
+
+// A status lists the newest 64 events. The Replay window turns to older ones page by page. The daemon reads
+// upwards from an ID, and IDs have holes where events were deleted, so an older page is looked for below the
+// one on screen, in ever larger steps until something is there.
+
+/// Events of one page of the window.
+priv const DECK_PAGE: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum DeckTurn { Older, Newer, Newest }
+
+/// The page on screen when it is not the newest one, in the order of the IDs.
+@derive(Eq, Show)
+pub struct DeckPage { pub events: Vec<freemix.protocol.ReplayEventStatus> }
+
+priv struct DeckBrowse {
+    id: str
+    at: u64
+    /// Reading begins above this ID and ends below that one.
+    from: u32
+    after: u32
+    below: Option<u32>
+    /// How far below the last page the search began.
+    step: u64 = 0
+    /// For `Older`: events are known to follow the first, and none the second.
+    low: Option<u32> = .None
+    bare: u32 = 0
+    kind: DeckSeek
+    found: Vec<freemix.protocol.ReplayEventStatus> = []
+}
+
+@derive(Copy, Eq)
+priv enum DeckSeek { Older, Newer, Again }
+
+/// What the event list shows: a page that somebody turned to, or the newest events.
+priv fn deck_listed(view: DeckView, status: freemix.protocol.ReplayStatusMessage) -> Vec<freemix.protocol.ReplayEventStatus> {
+    if view.page is .Some(p) { p.events.clone() } else { status.events.clone() }
+}
+
+priv fn deck_total(status: freemix.protocol.ReplayStatusMessage) -> u64 {
+    if status.library is .Some(l) { std.num.max<u64>(l.events, status.events.len()) } else { status.events.len() }
+}
+
+priv fn deck_events_title(view: DeckView, status: freemix.protocol.ReplayStatusMessage) -> str {
+    let shown = deck_listed(view, status)
+    let total = deck_total(status)
+    if shown.is_empty() || (view.page.is_none() && total <= shown.len()) { return "Events" }
+    "Events ${shown[0].id} to ${shown[shown.len() - 1].id}, of ${total}"
+}
+
+/// Whether anything can be there. The first event is told apart by its ID only, so the last turn may find nothing.
+priv fn deck_turns(view: DeckView, status: freemix.protocol.ReplayStatusMessage, turn: DeckTurn) -> bool {
+    if turn != .Older { return view.page.is_some() }
+    let shown = deck_listed(view, status)
+    !view.oldest && !shown.is_empty() && shown[0].id > 1 && deck_total(status) > shown.len()
+}
+
+/// Turns the page. Nothing changes on screen until the daemon has answered.
+pub fn DeckSession.turn(mut s: DeckSession, turn: DeckTurn, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase != .Live { return }
+    let .Some(status) = s.view.status else { return }
+    if turn == .Newest {
+        deck_newest(mut s)
+        return
+    }
+    let shown = deck_listed(s.view, status)
+    if shown.is_empty() || !deck_turns(s.view, status, turn) { return }
+    if turn == .Older {
+        let below = shown[0].id
+        deck_seek_older(mut s, DeckBrowse { id: "", at: now_ms, from: 0, after: 0, below: .Some(below), step: DECK_PAGE, bare: below - 1, kind: .Older })
+    } else {
+        let last = shown[shown.len() - 1].id
+        deck_browse(mut s, DeckBrowse { id: "", at: now_ms, from: last, after: last, below: .None, kind: .Newer })
+    }
+}
+
+priv fn deck_newest(mut s: DeckSession) {
+    s.view.page = .None
+    s.view.oldest = false
+    s.browse = .None
+}
+
+/// Further and further down until there is something, then by halves up to where it is at most a page.
+priv fn deck_seek_older(mut s: DeckSession, move b: DeckBrowse) needs { freemix.client.ClientTransport } {
+    b.from = if b.low is .Some(low) { low + (b.bare - low) / 2 } else { b.bare.to_u64().saturating_sub(b.step).to_u32() }
+    b.after = b.from
+    b.step = b.step * 8
+    deck_browse(mut s, move b)
+}
+
+/// Reads the page on screen again, because its events change like all others.
+priv fn deck_page_again(mut s: DeckSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.browse is .Some(b) { if now_ms < b.at + DECK_ASK_MS { return } }
+    let .Some(p) = s.view.page else { return }
+    let last = p.events.len() - 1
+    let from = p.events[0].id - 1
+    let below = if p.events[last].id == std.u32.MAX { Option<u32>.None } else { Option<u32>.Some(p.events[last].id + 1) }
+    deck_browse(mut s, DeckBrowse { id: "", at: now_ms, from, after: from, below, kind: .Again })
+}
+
+priv fn deck_browse(mut s: DeckSession, move b: DeckBrowse) needs { freemix.client.ClientTransport } {
+    s.serial += 1
+    b.id = "${s.nonce}-q${s.serial}"
+    let page = freemix.protocol.ReplayPage { after: b.after, limit: DECK_PAGE.to_u32(), bins_after: std.u32.MAX }
+    // lint-ignore silent_catch -- a request ID of this session and three numbers always fit a line
+    let line = freemix.protocol.encode_client_line(.ReplayStatusRequest(freemix.protocol.ReplayStatusRequest { request_id: b.id.clone(), page: .Some(page) })) catch { _ => return }
+    let now = b.at
+    s.browse = .Some(move b)
+    if !deck_send(mut s, line) { deck_offline(mut s, "the control connection was lost", now) }
+}
+
+priv fn deck_browses(s: DeckSession, id: Option<str>) -> bool { if s.browse is .Some(b) { id == .Some(b.id.clone()) } else { false } }
+
+priv fn deck_browse_take(mut s: DeckSession, m: freemix.protocol.ReplayStatusMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let .Some(b) = s.browse.take() else { return }
+    let past = false
+    for e in m.events {
+        if b.below is .Some(end) && e.id >= end { past = true } else { b.found.push(e.clone()) }
+    }
+    let next: Option<u32> = if m.library is .Some(l) { l.next_event } else { .None }
+    if b.kind == .Newer && next.is_none() { return deck_newest(mut s) }
+    let more = !past && next is .Some(n) && n > b.after && b.below is .Some(end) && n + 1 < end
+    if b.kind == .Older && (more || (b.found.is_empty() && b.from > 0)) {
+        if more && b.from < b.bare { b.low = .Some(b.from) } else { b.bare = b.from }
+        // More than a page can only follow an ID that is more than a page below.
+        if b.low is .None || b.bare - (b.low ?? 0) > 1 {
+            b.found = []
+            b.at = now_ms
+            return deck_seek_older(mut s, move b)
+        }
+    }
+    if b.kind == .Again && more && next is .Some(n) {
+        // More of them are nearer to the page on screen.
+        let over = b.found.len().saturating_sub(DECK_PAGE)
+        b.found = b.found[over..].to_vec()
+        b.after = n
+        b.at = now_ms
+        return deck_browse(mut s, move b)
+    }
+    if b.found.is_empty() {
+        match b.kind {
+            .Older => { s.view.oldest = true }
+            _ => deck_newest(mut s),
+        }
+        return
+    }
+    let over = b.found.len().saturating_sub(DECK_PAGE)
+    if b.kind != .Again { s.view.oldest = b.kind == .Older && b.from == 0 && over == 0 }
+    s.view.page = .Some(DeckPage { events: b.found[over..].to_vec() })
+}

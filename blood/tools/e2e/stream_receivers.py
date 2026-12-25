@@ -76,27 +76,44 @@ def healthy():
 
 
 def still():
-    """A holding slide compresses to almost nothing. Services want the rate they were told all the same."""
+    """A holding slide compresses to almost nothing. Receivers want the rate they were told all the same."""
     print("== a picture that never changes")
-    slide, key = WORK + "/slide.mp4", word("key")
+    slide, key, words, seconds = WORK + "/slide.mp4", word("key"), word("pass"), [0]
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=0x305080:s=1280x720:r=30", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
                     "-t", "10", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", slide], check=True)
     nginx = lab.Nginx(WORK, [key], name="nginx-still").start()
-    show = Show(WORK + "/still", [target(1, "Rtmp", "rtmp://127.0.0.1:%d/live" % nginx.rtmp, key)], slide, [key])
-    show.start(1)
-    check("the slide is live", show.live(1))
-    time.sleep(20)
-    show.stop(1)
-    show.off(1)
+    caught = lab.SrtTransmit(WORK, words, name="transmit-still").start()
+    show = Show(WORK + "/still", [target(1, "Rtmp", "rtmp://127.0.0.1:%d/live" % nginx.rtmp, key),
+                                  target(2, "Srt", "srt://127.0.0.1:%d" % caught.srt, word("unused"), passphrase=words)], slide, [key, words])
+    show.start(1, 2)
+    check("the slide is live", show.live(1) and show.live(2))
+    time.sleep(5)
+    # What has arrived over SRT, looked at once a second for a minute.
+    sizes, begin = [], time.time()
+    for n in range(61):
+        time.sleep(max(0, begin + n - time.time()))
+        sizes.append((time.time(), os.path.getsize(caught.dir + "/1.ts")))
+    rates = [(b[1] - a[1]) * 8 / 1000 / (b[0] - a[0]) for a, b in zip(sizes, sizes[1:])]
+    mean = sum(rates) / len(rates)
+    show.stop(1, 2)
+    show.off(1, 2)
     show.end()
     nginx.end()
+    caught.end()
+    # (2500 + 160) * 1.1 + 100 kbit/s. One picture more or less in a second is 3 %.
+    check("SRT arrives at its configured 3026 kbit/s in every second of a minute", 2950 <= mean <= 3080 and min(rates) >= 0.92 * 3026 and max(rates) <= 1.08 * 3026,
+          "least %d, mean %d, most %d kbit/s" % (min(rates), mean, max(rates)))
+    with open(caught.dir + "/1.ts", "rb") as f:
+        ts = f.read()
+    empty = sum(1 for i in range(0, len(ts) - 187, 188) if ts[i] == 0x47 and (ts[i + 1] & 31) == 31 and ts[i + 2] == 255)
+    check("and the rest of it is null packets", empty * 188 / len(ts) > 0.5, "%d %% of the packets" % (empty * 18800 / len(ts)))
     takes, kbps = nginx.takes(), 0
     if len(takes) == 1:
         packets = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "packet=size,pts_time", "-of", "csv=p=0", takes[0]], capture_output=True, text=True, check=True).stdout.split()
         at = [(float(t), int(n)) for t, n in (p.split(",")[:2] for p in packets)]
-        middle = [n for t, n in at if 5 <= t < 15]
-        kbps = sum(middle) * 8 / 10_000
-    check("2500 kbit/s arrive at the receiver for a still picture", 2350 <= kbps <= 2650, "%d kbit/s over 10 s" % kbps)
+        seconds = [sum(n for t, n in at if s <= t < s + 1) * 8 / 1000 for s in range(5, 60)]
+        kbps = sum(seconds) / len(seconds)
+    check("2500 kbit/s arrive at the receiver for a still picture", 2350 <= kbps <= 2650 and min(seconds) >= 1250, "%d kbit/s over 55 s, least second %d, most %d" % (kbps, min(seconds), max(seconds)) if takes else "no recording")
 
 
 def refused():
@@ -195,8 +212,8 @@ def killed():
         takes = [lab.Take(f).beside(program) for f in server.takes() if path in f]
         ok = len(takes) == 2 and n in back
         lost = lab.lost_between(*takes) if len(takes) == 2 else None
-        # RTMP hears of it at once. SRT waits for its peer for 5 s. Then up to 3.2 s between tries, and the encoder's start.
-        most = 30 * (11 if n == 3 else 9)
+        # RTMP hears of it at once. SRT notices after 1 s. Then up to 3.2 s between tries, and the encoder's start.
+        most = 30 * 9
         check("%s: comes back by itself, and only the time between is lost" % name, ok and lost <= most and all(t.missing == t.repeated == t.back == 0 and t.in_sync() for t in takes),
               "noticed after %.1f s as %s, live after %.1f s and %d tries, %s pictures (%.1f s) lost; %s" % (*seen.get(n, (0, "nothing")), *back.get(n, (0, 0)), lost, (lost or 0) / 30, " / ".join(t.says() for t in takes)))
         check("%s: the loss was named connection_lost or the server's absence" % name, seen.get(n, (0, ""))[1] == "connection_lost" and ends[n]["fault"] is None, seen.get(n))

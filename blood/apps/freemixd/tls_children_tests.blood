@@ -141,7 +141,7 @@ priv fn tls_way(way: str, mut server: TlsServer, dir: str) -> TlsTold
 
 test "tls checks: no FFmpeg child tells an impostor its address, whatever is wrong with the certificate" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.Sources.Ffmpeg, freemix.live_source.FileBirths.Unknown } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.Sources.Ffmpeg, freemix.live_source.FileBirths.Unknown } {
             let tmp = std.test.TempDir.with_prefix("freemix-tls")?
             defer std.test.TempDir.close_quiet(move tmp)
             let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?

@@ -98,6 +98,25 @@ pub fn ReplayStore.deliver(mut s: ReplayStore, move f: DecodedFrame, keep: Vec<(
     s.decoded.frames.push(move f)
 }
 
+/// The sound of a frame that is decoded.
+pub fn ReplayStore.decoded_sound(s: ReplayStore, segment: freemix.replay.SegmentId, frame: u64) -> Option<Vec<f32>> {
+    let .Some(i) = decoded_index(s, segment, frame) else { return .None }
+    .Some(s.decoded.frames[i].audio.clone())
+}
+
+/// Forgets decoded frames from `from` on, except those in `keep`.
+pub fn ReplayStore.forget_decoded(mut s: ReplayStore, segment: freemix.replay.SegmentId, from: u64, keep: Vec<(freemix.replay.SegmentId, u64, u64)>) {
+    let i: u64 = 0
+    while i < s.decoded.frames.len() {
+        let at = s.decoded.frames[i].frame
+        if s.decoded.frames[i].segment != segment || at < from || (keep.any { k => k.0 == segment && at >= k.1 && at < k.2 }) {
+            i += 1
+            continue
+        }
+        if s.decoded.frames.try_remove(i) is .Some(gone) { s.decoded.bytes -= decoded_size(gone) }
+    }
+}
+
 /// Says that a frame cannot be decoded now. Reading it then fails `Corrupt` until `ReplayStore.forgive`.
 pub fn ReplayStore.undecodable(mut s: ReplayStore, segment: freemix.replay.SegmentId, frame: u64, now_ns: u64) {
     if s.has_decoded(segment, frame) || s.decoded.broken.len() >= 256 { return }
@@ -397,8 +416,9 @@ priv fn exported_music(j: freemix.replay.RecordExportJob, policy: freemix.replay
     })
 }
 
-priv fn write_export_record(s: ReplayStore, job: freemix.replay.ExportJobId, output: str, policy: freemix.replay.AudioPolicy) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(j) = freemix.replay.RecordExportQueue.job(s.state.exports, job) else { return }
+/// What lies beside a finished export.
+priv fn export_records(s: ReplayStore, job: freemix.replay.ExportJobId, output: str, policy: freemix.replay.AudioPolicy) -> Vec<DiskStep> needs { std.sys.Fs } {
+    let .Some(j) = freemix.replay.RecordExportQueue.job(s.state.exports, job) else { return [] }
     let clips: Vec<ExportedClip> = []
     for c in j.reel.clips {
         let name = ""
@@ -426,6 +446,9 @@ priv fn write_export_record(s: ReplayStore, job: freemix.replay.ExportJobId, out
         version: 1, job: job.value, file: std.path.file_name(output) ?? "", fps_num: j.reel.frame_rate.numerator
         fps_den: j.reel.frame_rate.denominator, clips
     })
-    std.sys.Fs.write_durable(export_record_path(output), std.bytes.of_str(text), std.os.SyncMode.Stable)?
-    write_export_list(s, j, output)?
+    let out: Vec<DiskStep> = [.Replace { path: export_record_path(output), text }]
+    let (list, timeline) = export_list(s, j, output)
+    if list is .Some(text) { out.push(.Replace { path: export_list_path(output), text: text.clone() }) }
+    if timeline is .Some(text) { out.push(.Replace { path: export_timeline_path(output), text: text.clone() }) }
+    out
 }

@@ -57,7 +57,7 @@ priv fn dsp_board_shape_name(kind: freemix.protocol.DspDeskBandKind) -> freemix.
 }
 
 priv fn dsp_board_unit_name(field: freemix.ui.DspDeskField) -> str {
-    match dsp_board_unit(field) { .Level => "dB", .Time => "ms", .Hertz => "Hz", .Ratio => ":1", .Quality => "" }
+    match dsp_board_unit(field) { .Level => "dB", .Time => "ms", .Hertz => "Hz", .Ratio => ":1", .Quality | .Switch => "" }
 }
 
 priv fn dsp_board_field_name(field: freemix.ui.DspDeskField) -> freemix.ui.GuideText {
@@ -75,6 +75,7 @@ priv fn dsp_board_field_name(field: freemix.ui.DspDeskField) -> freemix.ui.Guide
         .CompressorKnee => freemix.ui.guide_text("Knee", "Codo"),
         .CompressorMakeup => freemix.ui.guide_text("Make-up gain", "Ganancia de compensación"),
         .LimiterCeiling => freemix.ui.guide_text("Ceiling", "Techo"),
+        .LimiterTruePeak => freemix.ui.guide_text("True peaks too (1 = yes, 1.5 ms later)", "También picos reales (1 = sí, 1,5 ms más tarde)"),
     }
 }
 

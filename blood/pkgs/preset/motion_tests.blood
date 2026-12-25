@@ -34,16 +34,6 @@ priv fn t_motion_preset() -> AnimationPresetFile {
     }
 }
 
-priv fn t_motion_valid(preset: AnimationPresetFile) -> bool {
-    try {
-        validate_phase_motion(preset.motion)?
-        check_animation_preset_file(preset)?
-        true
-    } catch {
-        _ => false
-    }
-}
-
 priv fn t_motion_refused(preset: AnimationPresetFile) -> bool {
     try {
         let _ = encode_animation_preset_file(preset)?

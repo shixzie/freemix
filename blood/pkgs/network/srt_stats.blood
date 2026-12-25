@@ -51,7 +51,7 @@ priv fn SrtReceiveStats.take_line(mut s: SrtReceiveStats) {
     s.line.clear()
     if text.starts_with("total_size=") {
         // `N/A` until something was written.
-        let total = std.num.parse_u64(std.text.trim(text[11..])) ?? { return }
+        let total = std.num.parse_u64(std.text.trim(freemix.types.text_from(text, 11))) ?? { return }
         if total > s.run_bytes {
             s.media_bytes = s.media_bytes.saturating_add(total - s.run_bytes)
             s.run_bytes = total

@@ -1,0 +1,54 @@
+namespace freemix.streamdeck
+
+// Which Stream Decks there are and how each wants its reports. Written from
+// public descriptions, and no unit has been tried:
+//
+//   Classic, Mini, XL, Plus   Elgato's "Stream Deck HID API", docs.elgato.com/streamdeck/hid
+//   Original (2017)           not described there; the open python-elgato-streamdeck and
+//                             BeatGlow/display projects agree on it
+//
+// Not here: Neo, + XL, Pedal and Studio. Of the Plus, touches of its window are
+// ignored and nothing is drawn there.
+
+pub const DECK_VENDOR: u32 = 0x0FD9
+
+@derive(Copy, Eq, Show)
+pub enum DeckModel {
+    /// The first one, of 2017.
+    Original
+    /// Fifteen keys, 2019 and MK.2.
+    Classic
+    Mini
+    Xl
+    Plus
+}
+
+pub const DECK_MODELS: [DeckModel; 5] = [DeckModel.Original, .Classic, .Mini, .Xl, .Plus]
+
+pub fn deck_model(product: u32) -> Option<DeckModel> {
+    match product {
+        0x0060 => .Some(.Original)
+        0x006D | 0x0080 | 0x00A5 | 0x00B9 => .Some(.Classic)
+        0x0063 | 0x0090 | 0x00B3 | 0x00B8 => .Some(.Mini)
+        0x006C | 0x008F | 0x00BA => .Some(.Xl)
+        0x0084 => .Some(.Plus)
+        _ => .None
+    }
+}
+
+pub fn DeckModel.columns(m: DeckModel) -> u64 { match m { .Original | .Classic => 5, .Mini => 3, .Xl => 8, .Plus => 4 } }
+pub fn DeckModel.rows(m: DeckModel) -> u64 { match m { .Original | .Classic => 3, .Mini | .Plus => 2, .Xl => 4 } }
+pub fn DeckModel.keys(m: DeckModel) -> u64 { m.columns() * m.rows() }
+pub fn DeckModel.dials(m: DeckModel) -> u64 { if m is .Plus { 4 } else { 0 } }
+/// The side of a key's picture.
+pub fn DeckModel.side(m: DeckModel) -> u64 { match m { .Original | .Classic => 72, .Mini => 80, .Xl => 96, .Plus => 120 } }
+
+/// The old protocol: pictures as BMP, and key reports without a length.
+fn DeckModel.old(m: DeckModel) -> bool { m is .Original | .Mini }
+
+/// Key 0 is at the top left. The first model counts each row from the right.
+fn DeckModel.wire_key(m: DeckModel, key: u64) -> u64 {
+    if !(m is .Original) { return key }
+    let column = key % 5
+    key - column + 4 - column
+}

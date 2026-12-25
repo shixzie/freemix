@@ -1,0 +1,18 @@
+namespace freemix_studio_main
+
+test "input delay: the Inputs page plans it, shows it and respects the padlock" {
+    let view = input_check_view()
+    let form = t_form(4, view)
+    form.delay = " 150 "
+    assert plan_input(view, form, IN_DELAY) == .Ok(.Delay { input: input_wire(4), frames: 150 })
+    for bad in ["", "3601", "-1", "x", "0"] {
+        form.delay = bad.clone()
+        assert plan_input(view, form, IN_DELAY).is_err()
+    }
+    view.input_delays = [(4, 150)]
+    form.delay = "0"
+    assert plan_input(view, form, IN_DELAY) == .Ok(.Delay { input: input_wire(4), frames: 0 })
+    assert input_state_text(view, view.catalogue[3]).contains("150 frames late") && !input_state_text(view, view.catalogue[0]).contains("late")
+    view.locked_inputs = [4]
+    assert plan_input(view, form, IN_DELAY).is_err()
+}

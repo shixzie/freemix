@@ -40,6 +40,7 @@ priv struct SurfaceBookState {
     connected: Vec<bool> = []
     running: bool = true
     closed: bool = false
+    refresh: bool = false
 }
 
 pub shareable service SurfaceBook default SurfaceBook.Off {
@@ -51,6 +52,8 @@ pub shareable service SurfaceBook default SurfaceBook.Off {
     // For the surfaces, every poll.
     fn next_plan(now_ms: u64) -> Option<freemix.automation.SurfacePlan>
     fn learning() -> Option<str>
+    /// Whether somebody asked since the last time that every lamp is sent again.
+    fn refresh() -> bool
     fn heard(bytes: [u8], now_ms: u64)
     /// Whether somebody looks at the page.
     fn asked(now_ms: u64) -> bool
@@ -75,6 +78,7 @@ pub layer SurfaceBook.Off: SurfaceBook {
     }
     fn next_plan(now_ms: u64) -> Option<freemix.automation.SurfacePlan> { .None }
     fn learning() -> Option<str> { .None }
+    fn refresh() -> bool { false }
     fn heard(bytes: [u8], now_ms: u64) {}
     fn asked(now_ms: u64) -> bool { false }
     fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, running: bool) {}
@@ -91,11 +95,21 @@ priv fn surface_book_version(d: freemix.automation.SurfaceDocument) -> str { fre
 
 priv fn book_refusal(why: freemix.automation.SurfacePlanError) -> SurfaceBookRefusal { SurfaceBookRefusal { code: "invalid_surface", message: why.message() } }
 
+priv fn book_kind(word: str) -> freemix.automation.SurfaceRowKind fails { SurfaceBookRefusal } {
+    let .Some(kind) = freemix.automation.SurfaceRowKind.from_token(word) else { fail SurfaceBookRefusal { code: "invalid_surface", message: "unknown kind of binding" } }
+    kind
+}
+
+priv fn book_brightness(mut next: freemix.automation.SurfaceDocument, id: str, percent: u8) fails { SurfaceBookRefusal } {
+    let found = next.brightness(id, percent) catch { why => fail book_refusal(why) }
+    if !found { fail SurfaceBookRefusal { code: "not_found", message: "there is no such device" } }
+}
+
 /// An empty id or name in an edit never reaches this: the request is checked.
 priv fn surface_book_edit(mut s: SurfaceBookState, action: freemix.protocol.SurfaceDeskAction, show: SurfaceBookShow) fails { SurfaceBookRefusal } {
     let version: str = match action {
-        .Bind { version, .. } | .Unbind { version, .. } | .Device { version, .. } | .Remove { version, .. } | .Profile { version, .. } => version.clone()
-        .List { .. } | .Learn { .. } | .LearnEnd => return
+        .Bind { version, .. } | .Unbind { version, .. } | .Device { version, .. } | .Remove { version, .. } | .Profile { version, .. } | .Brightness { version, .. } => version.clone()
+        .List { .. } | .Learn { .. } | .LearnEnd | .Refresh => return
     }
     if version != surface_book_version(s.document) {
         fail SurfaceBookRefusal { code: "surface_changed", message: "the control surface file changed first; read it again", retry: true }
@@ -103,16 +117,17 @@ priv fn surface_book_edit(mut s: SurfaceBookState, action: freemix.protocol.Surf
     let next = freemix.automation.SurfaceDocument.read(s.document.text()) catch { why => fail book_refusal(why) }
     match action {
         .Bind { row, .. } => {
-            let .Some(kind) = freemix.automation.SurfaceRowKind.from_token(row.kind) else { fail SurfaceBookRefusal { code: "invalid_surface", message: "unknown kind of binding" } }
+            let kind = book_kind(row.kind)?
             let binding = freemix.automation.SurfaceBinding { device: row.device.clone(), kind, control: row.control.clone(), target: row.target.clone(),
                 touch: row.touch.clone(), motor: row.motor, style: row.style.clone(), on: row.on, preview: row.preview, off: row.off }
             next.bind(binding) catch { why => fail book_refusal(why) }
         }
         .Unbind { device, kind, control, .. } => {
-            let .Some(kind) = freemix.automation.SurfaceRowKind.from_token(kind) else { fail SurfaceBookRefusal { code: "invalid_surface", message: "unknown kind of binding" } }
+            let kind = book_kind(kind)?
             if !(next.unbind(device, kind, control) catch { why => fail book_refusal(why) }) { fail SurfaceBookRefusal { code: "not_found", message: "there is no such binding" } }
         }
         .Device { id, midi, role, .. } => next.device(id, midi, role) catch { why => fail book_refusal(why) }
+        .Brightness { id, percent, .. } => book_brightness(mut next, id, percent)?
         .Remove { id, .. } => if !(next.remove(id) catch { why => fail book_refusal(why) }) { fail SurfaceBookRefusal { code: "not_found", message: "there is no such device" } }
         .Profile { profile, id, midi, operator, skip, .. } => {
             let .Some(kind) = freemix.automation.SurfaceProfile.from_token(profile) else { fail SurfaceBookRefusal { code: "invalid_surface", message: "unknown profile" } }
@@ -201,6 +216,7 @@ pub layer SurfaceBook.Live(path: Option<str>): SurfaceBook needs { std.sys.Fs } 
             s.asked_ms = .Some(now_ms)
             let done: Result<(), SurfaceBookRefusal> = match action {
                 .Learn { midi } => try surface_book_learn(mut s, midi)
+                .Refresh => { s.refresh = true; .Ok(()) }
                 .LearnEnd => { surface_book_rest(mut s); .Ok(()) }
                 _ => try surface_book_edit(mut s, action, show)
             }
@@ -223,6 +239,7 @@ pub layer SurfaceBook.Live(path: Option<str>): SurfaceBook needs { std.sys.Fs } 
         }
     }
 
+    fn refresh() -> bool { state.with { mut s => std.mem.replace(mut s.refresh, false) } }
     fn learning() -> Option<str> { state.with { s => s.learning.clone() } }
     fn heard(bytes: [u8], now_ms: u64) { state.with { mut s => s.learner.feed(bytes, now_ms) } }
     fn asked(now_ms: u64) -> bool { state.with { s => s.asked_ms is .Some(last) && now_ms.saturating_sub(last) <= SURFACE_ASKED_MS } }
@@ -288,8 +305,15 @@ pub fn found_surface_file(path: str, bundle: str) needs { std.sys.Fs } fails { S
     let _made = freemix.persistence.create_new_file(path, std.bytes.of_str(freemix.automation.SurfaceDocument.empty().text())) catch { _ => fail SurfaceFileError.Unreadable }
 }
 
+/// Says once, at the start, that files in this folder can be lost to another writer. `naming` as in `replaces_safely`.
+priv fn tell_unsafe_disk(folder: str, naming: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if freemix.persistence.replaces_safely(folder, naming) != .Some(false) { return false }
+    std.sys.Stdio.eprintln("freemixd: ${folder}: ${freemix.persistence.DISK_UNSAFE}")
+    true
+}
+
 /// Runs the show with the book of its control surface file, if it has one.
-priv fn serve_surfaces(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { Vetting, SocialDesk, Admissions,
+priv fn serve_surfaces(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { freemix.live_sink.RecordDesk, Vetting, SocialDesk, Admissions,
     freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, std.sys.TlsRoots, std.sys.Dns,
@@ -303,6 +327,7 @@ priv fn serve_surfaces(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 
         std.sys.Stdio.eprintln("freemixd: control surface: ${fault.message()}")
         return 1
     }
+    if options.surface_file is .Some(path) { let _ = tell_unsafe_disk(std.path.parent(path) ?? "/", false) }
     provide { SurfaceBook.Live(options.surface_file) } {
         scope {
             let writing = fork { surface_book_worker() }

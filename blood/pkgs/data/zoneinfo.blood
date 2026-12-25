@@ -45,7 +45,7 @@ pub fn ZoneInfo.parse_offset(label: str) -> ZoneInfo fails { FormatError } {
     let trimmed = std.text.trim(label.clone())
     if trimmed == "UTC" || trimmed == "Z" || trimmed == "utc" { return ZoneInfo.utc() }
     let body: str = if trimmed.starts_with("UTC+") || trimmed.starts_with("UTC-") {
-        trimmed[3u64..trimmed.len()].clone()
+        freemix.types.text_between(trimmed, 3u64, trimmed.len())
     } else {
         trimmed.clone()
     }

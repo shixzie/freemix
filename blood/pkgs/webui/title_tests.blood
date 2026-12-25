@@ -105,13 +105,6 @@ priv fn ti_error_is(got: Result<(), TitleEditorError>, want: TitleEditorError) -
     }
 }
 
-priv fn ti_ok(got: Result<(), TitleEditorError>) -> bool {
-    match got {
-        .Ok(_) => true,
-        .Err(_) => false,
-    }
-}
-
 priv fn ti_blocked_reason(editor: TitleEditor, title: freemix.types.InputId, op: TitleOperation) -> Option<TitleBlocked> {
     match TitleEditor.check(editor, title, op) {
         .Err(.Blocked { reason }) => .Some(reason),

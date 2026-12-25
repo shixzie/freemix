@@ -40,6 +40,31 @@ pub fn ptz_boot(grants: Vec<freemix.ptz.PtzGrant>, show: freemix.engine.ShowStat
 priv fn ptz_bind_show(core: freemix.control.ControlCore, now_ms: u64) needs { freemix.ptz.PtzDesk } {
     let roster = ptz_roster(freemix.engine.authority_show_view(core.engine))
     freemix.ptz.PtzDesk.bind(roster.view_of(), now_ms)
+    freemix.ptz.PtzDesk.follow(ptz_cue(freemix.engine.authority_show_view(core.engine)), now_ms)
+}
+
+/// What stands in Main's Preview, if it is a virtual input with a place for
+/// its camera. A camera is on air wherever its picture is seen: in any mix or
+/// an output of its own, also through scenes and other virtual inputs, and on
+/// both sides of a transition.
+pub fn ptz_cue(show: freemix.engine.ShowState) -> Option<freemix.ptz.CameraCue> {
+    let id = show.current_preview()?
+    let .Some(.Alias { camera: .Some(place), .. }) = show.inputs[show.input_index(id)?].saved_kind else { return .None }
+    let source = freemix.live_video.open_source(show, id)?
+    let seen: Vec<freemix.switcher.MixSource> = []
+    for mix in show.switcher.mixes { for on in relay_mix_sources(show, mix) { seen.push(on) } }
+    for slot in show.switcher.logical_outputs {
+        let .Some(config) = slot else { continue }
+        match config.source {
+            .Input(shown) => seen.push(.Input(shown)),
+            .MultiView(cells) => for cell in cells { if cell is .Input(shown) { seen.push(.Input(shown)) } },
+            _ => {},
+        }
+    }
+    .Some(freemix.ptz.CameraCue {
+        input: id.value, camera: source.value, on_air: relay_reach(show, seen).contains(source.value),
+        place: freemix.ptz.CameraStand { pan: place.pan, tilt: place.tilt, zoom: place.zoom },
+    })
 }
 
 /// Neither the journal nor the revision moves: camera motion is not saved.

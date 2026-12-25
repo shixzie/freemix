@@ -1,0 +1,16 @@
+namespace freemix.protocol
+
+test "stream delivery: a sample without a service keeps its bytes, and a service cannot carry an address" {
+    let sample = srn_sample()
+    assert !std.json.encode(sample).contains("service")
+    let s = StreamServiceStatus { id: "youtube", name: "YouTube", published: "2026-12-24", differs: ["too_slow:2500:5000"] }
+    sample.service = .Some(s.clone())
+    assert std.json.decode<StreamStatusSample>(std.json.encode(sample))? == sample && StreamStatusSample.is_valid(sample)
+    for bad in ["rtmps://a.test/live", "Too_Slow", "key=1", ""] {
+        let wrong = StreamServiceStatus { id: "youtube", name: "YouTube", published: "2026-12-24", differs: [bad.clone()] }
+        assert !wrong.is_valid()
+        let other = srn_sample()
+        other.service = .Some(move wrong)
+        assert !StreamStatusSample.is_valid(other)
+    }
+}

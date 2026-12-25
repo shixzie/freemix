@@ -26,6 +26,8 @@ priv struct AuOverlayChannel {
     locked: bool
     /// The IDs of the outputs it is assigned to.
     outputs: Vec<str>
+    /// What it shows over the Preview picture only.
+    preview: Option<AuOverlayInput>
 }
 
 @derive(std.Json)
@@ -102,6 +104,8 @@ priv fn au_overlay_specs(mut out: Vec<AgentSpec>) {
     out.push(au_overlay_play("take", "Puts an input on air in an overlay channel.", au_with(source, [cut.clone()])))
     out.push(au_overlay_play("update", "Swaps the picture of a channel that is on air, without a transition.", source.clone()))
     out.push(au_overlay_play("off", "Takes an overlay channel off air.", [cut]))
+    out.push(au_overlay_play("preview", "Shows an input over the Preview picture in the place of this channel. What is on air stays as it is; take puts the input on air.", [source[0].clone()]))
+    out.push(au_overlay_play("previewOff", "Takes the channel's input away from the Preview picture. What is on air stays as it is.", []))
     out.push(au_overlay_play("next", "Puts the first input of the queue on air. Refused if another one is first by now.",
         [agent_param("input", .Id, "The input at index 0 of overlayDesk.queue.")]))
     out.push(au_overlay_play("enqueue", "Adds an input to the queue of a channel. Nothing goes on air.",
@@ -164,6 +168,8 @@ priv fn au_overlay_plan(path: str, args: std.json.Value, id: str) -> AgentPlan f
         "overlayDesk.take" => .Take { source: au_overlay_source(args)?, cut: au_flag(args, "cut")? },
         "overlayDesk.update" => .Update { source: au_overlay_source(args)? },
         "overlayDesk.off" => .Off { cut: au_flag(args, "cut")? },
+        "overlayDesk.preview" => .Preview { input: .Some(au_input(args)?) },
+        "overlayDesk.previewOff" => .Preview { input: .None },
         "overlayDesk.next" => .Next { input: au_input(args)? },
         "overlayDesk.enqueue" => {
             let at: Option<u32> = .None
@@ -202,11 +208,13 @@ priv fn au_overlay_input(row: freemix.protocol.OverlayDeskInput) -> AuOverlayInp
 priv fn au_overlay_channel(row: freemix.protocol.OverlayDeskChannel) -> AuOverlayChannel {
     let source: Option<AuOverlayInput> = .None
     if row.source is .Some(input) { source = .Some(au_overlay_input(input)) }
+    let preview: Option<AuOverlayInput> = .None
+    if row.preview is .Some(input) { preview = .Some(au_overlay_input(input)) }
     AuOverlayChannel {
         channel: row.channel.number, air: match row.air { .Off => "off", .Entering => "entering", .On => "on", .Leaving => "leaving" },
         source: move source, transition: row.transition.token(), frames: row.duration_frames, position: au_position_word(row.position),
         border: au_border_word(row.border), queued: row.queued, locked: row.locked,
-        outputs: row.outputs.map { id => "${id.value}" },
+        outputs: row.outputs.map { id => "${id.value}" }, preview: move preview,
     }
 }
 

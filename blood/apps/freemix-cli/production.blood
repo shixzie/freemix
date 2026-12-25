@@ -236,6 +236,7 @@ priv fn production_load(call: RemoteInvocation) -> RemoteInvocation needs { std.
 
 /// `run_remote`, which has no disk, after reading the file named in it.
 pub fn run_remote_files(args: Vec<str>) -> CliOutcome needs {
+    freemix.vetting.FileTrial,
     std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
 } {
     let parsed = parse_remote(args) catch {

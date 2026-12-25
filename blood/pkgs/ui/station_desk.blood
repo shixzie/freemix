@@ -95,6 +95,8 @@ pub fn station_rule_name(rule: freemix.protocol.HealthAlertRule) -> GuideText {
         .TimecodeLost => guide_text("Timecode lost", "Código de tiempo perdido"),
         .TimecodeJump => guide_text("Timecode jumped", "El código de tiempo saltó"),
         .OmtAddressClaimed => guide_text("OMT address claimed by another", "Otro anuncia una dirección OMT"),
+        .RecordingBehind => guide_text("Recording waits for its disk", "La grabación espera al disco"),
+        .RecordingGap => guide_text("Frames missing in a recording", "Faltan fotogramas en una grabación"),
     }
 }
 
@@ -105,8 +107,8 @@ priv fn station_unit(rule: freemix.protocol.HealthAlertRule) -> (GuideText, i64)
         .CpuSaturated | .FrameLate | .GpuSaturated | .EncoderSaturated | .MemoryHigh | .InputStutter => (guide_text("%", "%"), 10),
         .DiskLow => (guide_text("GiB", "GiB"), 1_073_741_824_000),
         .DiskFilling => (guide_text("minutes", "minutos"), 60_000),
-        .TimecodeJump => (guide_text("frames", "fotogramas"), 1_000),
-        .ProgramSilent | .TimecodeLost => (guide_text("seconds", "segundos"), 1_000),
+        .TimecodeJump | .RecordingGap => (guide_text("frames", "fotogramas"), 1_000),
+        .ProgramSilent | .TimecodeLost | .RecordingBehind => (guide_text("seconds", "segundos"), 1_000),
         .CertificateExpiring => (guide_text("days", "días"), 86_400_000),
         _ => (guide_text("count", "cantidad"), 1_000),
     }
@@ -423,6 +425,9 @@ priv fn station_metric_name(metric: str) -> GuideText {
         "show.jitter_p99" => guide_text("Frame jitter, 99 of 100", "Variación, 99 de 100"),
         "show.late" => guide_text("Frames late", "Fotogramas tarde"),
         "show.skipped" => guide_text("Frames skipped", "Fotogramas saltados"),
+        "guest.return.dropped" => guide_text("Return pictures for guests left out", "Imágenes de retorno a invitados omitidas"),
+        "guest.return.fps" => guide_text("Return to guests, pictures", "Retorno a invitados, imágenes"),
+        "guest.return.kbps" => guide_text("Return to guests, kbit/s", "Retorno a invitados, kbit/s"),
         "input.ticks_without_picture" => guide_text("Frames without a new picture, input", "Fotogramas sin imagen nueva, entrada"),
         "input.ticks_without_picture_rate" => guide_text("Without a new picture in the last 10 s, input", "Sin imagen nueva en los últimos 10 s, entrada"),
         "timecode.running_free" => guide_text("Running on without timecode for", "Funcionando sin código de tiempo desde hace"),

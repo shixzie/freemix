@@ -16,12 +16,12 @@ agent() {
 
 agent agent search show.get
 [ "$CODE" -eq 0 ] || fail "search needs no daemon (exit $CODE)"
-check "search finds a method offline" "$OUT" 'd["readOnly"] is True and any(i["method"] == "show.get" and i["enabled"] for i in d["items"])'
+check "search finds a method offline" "$OUT" '[i["path"] for i in d["items"]] == ["show.get"] and "disabled" not in d["items"][0] and d["items"][0]["signature"].startswith("tools.show.get(")'
 agent agent search switcher.preview
-check "search hides ungranted writes" "$OUT" 'd["total"] == 0'
-agent agent search switcher.preview --all
+check "search hides ungranted writes" "$OUT" 'd["items"] == [] and d["remaining"] == 0 and d["next"] is None'
+agent agent search switcher.preview --all --schema
 check "search --all shows the guards of a write" "$OUT" \
-    'd["items"][0]["write"] is True and d["items"][0]["enabled"] is False and {"project", "log", "revision", "retryKey"} <= set(d["items"][0]["inputSchema"]["required"])'
+    '"switch" in d["items"][0]["disabled"] and d["items"][0]["schema"]["write"] is True and {"project", "log", "revision", "retryKey"} <= set(d["items"][0]["schema"]["input"]["required"])'
 
 agent agent call show.get '{}'
 [ "$CODE" -eq 2 ] || fail "a call without an endpoint exits 2 (got $CODE)"
@@ -38,8 +38,8 @@ agent agent call show.get '{}' --control "$CONTROL"
 check "show.get answers with its identity" "$OUT" 'd["method"] == "show.get" and d["project"] and d["log"] and d["revision"].isdigit() and int(d["inputCount"]) >= 2'
 
 agent code --control "$CONTROL" --eval '
-const show = await fm.show.get({});
-const { items } = await fm.inputs.list({ limit: 64 });
+const show = await tools.show.get({});
+const { items } = await tools.inputs.list({ limit: 64 });
 return { revision: show.revision, preview: show.desiredPreview, ids: items.map(i => i.id),
     spare: items.filter(i => i.id !== show.desiredPreview && i.id !== show.desiredProgram).map(i => i.id) };'
 [ "$CODE" -eq 0 ] || { cat "$ERR" >&2; fail "Code Mode (exit $CODE)"; }

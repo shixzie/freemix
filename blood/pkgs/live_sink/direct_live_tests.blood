@@ -38,7 +38,7 @@ priv fn direct_receive(server: Vec<str>, url: str, path: str) -> DirectStatus
 }
 
 test "direct ingest: real FFmpeg copies RTMP and SRT whose address came over stdin" {
-    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig {}) } {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
         if !has_ffmpeg() { return }
         let tmp = std.test.TempDir.with_prefix("fmdirect")?
         defer std.test.TempDir.close_quiet(move tmp)

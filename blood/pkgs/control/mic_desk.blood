@@ -11,7 +11,7 @@ pub fn mic_desk_config(config: Option<freemix.model.MicAutomix>) -> freemix.prot
     let .Some(saved) = config else { return move out }
     for g in saved.groups {
         let group = freemix.protocol.MicDeskGroup {
-            number: g.number, name: g.name.clone(), enabled: g.enabled, response_us: g.response_us, hold_us: g.hold_us,
+            number: g.number, name: g.name.clone(), enabled: g.enabled, response_us: g.response_us, attack_us: g.attack_us, hold_us: g.hold_us,
             threshold_millidb: g.threshold_millidb, priority_duck_millidb: g.priority_duck_millidb, hold_last: g.hold_last,
         }
         for m in g.members {
@@ -30,7 +30,7 @@ pub fn mic_desk_model(config: freemix.protocol.MicDeskConfig) -> Option<freemix.
     let out = freemix.model.MicAutomix {}
     for g in config.groups {
         let group = freemix.model.MicAutomixGroup {
-            number: g.number, name: g.name.clone(), enabled: g.enabled, response_us: g.response_us, hold_us: g.hold_us,
+            number: g.number, name: g.name.clone(), enabled: g.enabled, response_us: g.response_us, attack_us: g.attack_us, hold_us: g.hold_us,
             threshold_millidb: g.threshold_millidb, priority_duck_millidb: g.priority_duck_millidb, hold_last: g.hold_last,
         }
         for m in g.members {

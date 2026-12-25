@@ -20,6 +20,8 @@ priv const BRIDGE_QUIET_MS: u64 = 3_000
 priv const BRIDGE_STOP_MS: u64 = 1_000
 priv const BRIDGE_STEADY_MS: u64 = 10_000
 priv const BRIDGE_PUMP_NS: u64 = 2_000_000
+/// More for each capture in the middle of a picture, as long as all of it stays below a sixth of the show's frame.
+priv const BRIDGE_PUMP_MORE_NS: u64 = 1_000_000
 /// Captured pictures waiting for their sound to be played.
 priv const BRIDGE_PICTURES: u64 = 8
 
@@ -61,6 +63,8 @@ priv struct BridgeLane {
     silent: u64 = 0
     // Capture: one clock corrector per embedded channel.
     pictures: Vec<LanePicture> = []
+    /// The device is not faster than the show, so one picture may wait for the next tick.
+    spare: bool = false
     skipped: u64 = 0
     sync: freemix.audio.SourceSyncConfig
     sound: Vec<freemix.audio.SourceSyncState> = []
@@ -72,6 +76,8 @@ priv struct DeviceBridge {
     retiring: Vec<u64> = []
     session: u64 = 0
     turn: u64 = 0
+    /// Of the show.
+    frame_ns: u64 = 0
 }
 
 /// No device, connector, adapter or path. Safe to show remotely.
@@ -127,7 +133,7 @@ priv fn open_device_bridge(grants: freemix.devices.BridgeGrants, show: freemix.t
     if show.num == 0 || show.den == 0 || show.num < show.den || show.num > show.den * 240 {
         fail MediaError { message: "unsupported show rate for device bridge" }
     }
-    let b = DeviceBridge {}
+    let b = DeviceBridge { frame_ns: show.frame_ns() }
     for g in grants.grants {
         let (output, id) = match g.target { .Input(n) => (false, n), .Output(n) => (true, n) }
         let c = freemix.io.bridge_config(g.settings) catch { _ => fail bridge_error(output, id, "invalid settings") }
@@ -144,7 +150,8 @@ priv fn open_device_bridge(grants: freemix.devices.BridgeGrants, show: freemix.t
         if !output && c.channels > 0 && (try lane_sound(c, sync)).is_err() {
             fail bridge_error(output, id, "the frame rate is too low for embedded sound")
         }
-        b.lanes.push(BridgeLane { output, id, key: g.key(), program: move program, config: c, sync })
+        b.lanes.push(BridgeLane { output, id, key: g.key(), program: move program, config: c, sync,
+            spare: lane_spares(c, show) })
     }
     move b
 }
@@ -290,7 +297,22 @@ priv fn lane_busy(l: BridgeLane) -> bool {
     l.host is .Some(h) && (!h.outbox.is_empty() || h.reader.filled > 0 || h.reader.buffer.len() != freemix.io.BRIDGE_HEADER_BYTES)
 }
 
-/// Moves what the pipes accept for at most about 2 ms, starting with another
+priv fn pump_ns(b: DeviceBridge) -> u64 {
+    let busy = 0u64
+    for l in b.lanes { if !l.output && lane_busy(l) { busy += 1 } }
+    std.num.max<u64>(BRIDGE_PUMP_NS, std.num.min<u64>(BRIDGE_PUMP_NS + busy * BRIDGE_PUMP_MORE_NS, b.frame_ns / 6))
+}
+
+/// Memory of a picture of this input that the show has replaced.
+priv fn recycle_device_picture(mut b: DeviceBridge, id: u64, move old: Vec<u8>) {
+    let .Some(i) = lane_index(b, false, id) else { return }
+    if b.lanes[i].host.take() is .Some(host) {
+        host.reader.recycle(move old)
+        b.lanes[i].host = .Some(move host)
+    }
+}
+
+/// Moves what the pipes accept for at most about 2 ms, or `pump_ns` with several captures, starting with another
 /// lane each time. Lanes take turns, one pipe transfer each.
 priv fn pump_device_bridge(mut b: DeviceBridge, now: u64) needs { std.sys.Clock, std.sys.Fs, freemix.process.Processes } {
     reap_cameras(mut b.retiring)
@@ -304,7 +326,7 @@ priv fn pump_device_bridge(mut b: DeviceBridge, now: u64) needs { std.sys.Clock,
             lane_fail(mut b.lanes[i], mut b.retiring, fault, now)
         }
     }
-    let until = std.sys.Clock.now().saturating_add(BRIDGE_PUMP_NS)
+    let until = std.sys.Clock.now().saturating_add(pump_ns(b))
     b.turn = (b.turn + 1) % count
     for _ in 0..8192 {
         let moved = false
@@ -362,8 +384,9 @@ priv fn device_output_config(b: DeviceBridge, id: u64) -> Option<freemix.io.Brid
     .Some(b.lanes[i].config)
 }
 
-/// Puts the grey key into the fourth byte. `.None` if a premultiplied fill is
-/// brighter than its key, so it was made for another keyer.
+/// The picture as it crosses the bridge, with the grey key in the fourth byte. NV12 is made here and not in the
+/// adapter: that costs the show less than writing RGBA8, almost three times the bytes, into the pipe. `.None` if a
+/// premultiplied fill is brighter than its key, so it was made for another keyer.
 priv fn lane_pixels(c: freemix.io.BridgeConfig, fill: [u8], key: Option<view freemix.types.RawVideo>) -> Option<Vec<u8>> {
     if c.pixel == .Nv12 {
         return match (try freemix.video.rgba8_to_nv12(
@@ -372,18 +395,8 @@ priv fn lane_pixels(c: freemix.io.BridgeConfig, fill: [u8], key: Option<view fre
         }
     }
     let out = fill.to_vec()
-    if c.pixel == .Bgra8 { freemix.video.swap_rb_inplace(mut out) }
-    let shaped = c.alpha == .Premultiplied
-    let i = 0u64
-    while i + 4 <= out.len() {
-        let a = 255u8
-        if key is .Some(k) {
-            a = k.data[i]
-            if shaped && (out[i] > a || out[i + 1] > a || out[i + 2] > a) { return .None }
-        }
-        out[i + 3] = a
-        i += 4
-    }
+    freemix.video.camera_pixels_inplace(mut out, c.pixel == .Bgra8, key.is_none())
+    if key is .Some(k) && !freemix.video.key_into_alpha(mut out, k.data, c.alpha == .Premultiplied) { return .None }
     .Some(move out)
 }
 
@@ -485,6 +498,13 @@ priv fn lane_picture(c: freemix.io.BridgeConfig, format: freemix.types.VideoForm
     })
 }
 
+priv fn lane_spares(c: freemix.io.BridgeConfig, show: freemix.types.FrameRate) -> bool { c.mode.rate.num * show.den <= show.num * c.mode.rate.den }
+
+/// How many waiting pictures without sound this tick ends; the last of them is shown. Two clocks of one rate
+/// drift through each other, and near that point a tick finds two pictures and the next none. So one stays for
+/// the next tick, and only a third is too many. That costs at most one picture of delay.
+priv fn lane_due(waiting: u64, spare: bool) -> u64 { if spare && waiting > 1 { waiting - 1 } else { waiting } }
+
 /// The next `samples` of a granted input and the picture that belongs to their
 /// first one. The device's clock is followed by resampling, never by letting
 /// sound and picture drift apart.
@@ -494,7 +514,7 @@ priv fn pull_device_input(mut b: DeviceBridge, id: u64, format: freemix.types.Vi
     if b.lanes[i].host is .Some(h) && !h.status.signal { return DeviceInput {} }
     let c = b.lanes[i].config
     let out = DeviceInput { live: true }
-    let take = b.lanes[i].pictures.len()
+    let take = lane_due(b.lanes[i].pictures.len(), b.lanes[i].spare)
     if c.channels > 0 {
         if b.lanes[i].sound.is_empty() || samples == 0 || samples > freemix.live_audio.MAX_FRAMES { return move out }
         let head = b.lanes[i].heard_to.saturating_sub(b.lanes[i].sound[0].fill_frames())

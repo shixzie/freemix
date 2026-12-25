@@ -43,7 +43,7 @@ pub struct RawPorts {
     priv replaced_before: u64 = 0
 }
 
-pub fn RawPorts.new(place: RawPlace) -> RawPorts { RawPorts { place: RawPlace { devices: place.devices.clone(), cards: place.cards.clone(), hid: place.hid.clone(), nodes: place.nodes.clone() } } }
+pub fn RawPorts.new(place: RawPlace) -> RawPorts { RawPorts { place: RawPlace { devices: place.devices.clone(), cards: place.cards.clone(), hid: place.hid.clone(), nodes: place.nodes.clone(), programs: place.programs.clone() } } }
 
 priv fn raw_open(path: str, input: bool, sized: bool = true) -> Option<i32> needs { std.os.Libc } {
     if !(std.os.target() is .Linux) { return .None }

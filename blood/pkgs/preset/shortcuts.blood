@@ -31,7 +31,7 @@ pub const CUE_GAIN_MIN_MILLIDB: i64 = -96_000
 /// Highest strip gain an action sets, in millidecibels.
 pub const CUE_GAIN_MAX_MILLIDB: i64 = 24_000
 /// Highest paged navigation target.
-pub const MAX_PAGED_PAGES: u64 = 10_000
+pub const MAX_PAGED_PAGES: u64 = 16_384
 
 /// Modifier flag bits used by shortcut masks. The wire key schema carries
 /// Ctrl (command), Shift, and Alt; META is reserved for UI keymaps.

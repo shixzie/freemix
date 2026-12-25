@@ -1,6 +1,6 @@
 namespace freemixd_main
 
-pub const SURFACE_HELP: str = "  --control-surface FILE         use the MIDI devices, OSC addresses and tally displays named in\n                                this file (an absolute path outside every project). A missing file is\n                                made; Studio and 'freemix-cli remote ... surface' fill it.\n                                On Linux a ShuttlePRO also needs read access to its /dev/hidraw node\n"
+pub const SURFACE_HELP: str = "  --control-surface FILE         use the MIDI devices, OSC addresses and tally displays named in\n                                this file (an absolute path outside every project). A missing file is\n                                made; Studio and 'freemix-cli remote ... surface' fill it.\n                                On Linux a ShuttlePRO also needs read access to its /dev/hidraw node,\n                                and a Stream Deck read and write access\n"
 
 priv const SURFACE_OPTION: str = "--control-surface"
 

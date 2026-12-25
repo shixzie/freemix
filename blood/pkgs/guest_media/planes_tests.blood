@@ -1,0 +1,35 @@
+namespace freemix.guest_media
+
+test "guest media: planes hold what the formula says, also where the width is no multiple of four" {
+    for (w, h) in [(16u64, 16u64), (18, 16), (22, 18), (640, 360)] {
+        let rgba: Vec<u8> = Vec.with_capacity(w * h * 4)
+        let n: u64 = 7
+        for _ in 0..w * h * 4 { n = (n * 1_103 + 12_345) % 65_521; rgba.push((n % 256).to_u8()) }
+        // The ends of the scale too, where a sum would run over.
+        for i in 0..w * 4 { rgba[i] = if i / 16 % 2 == 0 { 255 } else { 0 } }
+        for i in 0..8u64 { rgba[w * 8 + i] = if i % 4 == 2 { 255 } else { 0 } }
+        let got = picture_planes(rgba.view_of(), w, h)
+        assert got.len() == w * h * 3 / 2
+        for y in 0..h {
+            for x in 0..w {
+                let at = (y * w + x) * 4
+                let sum = 66 * rgba[at].to_u64() + 129 * rgba[at + 1].to_u64() + 25 * rgba[at + 2].to_u64()
+                assert got[y * w + x].to_u64() == (sum + 4_224) / 256
+            }
+        }
+        for y in 0..h / 2 {
+            for x in 0..w / 2 {
+                let (r, g, b) = (0i64, 0i64, 0i64)
+                for k in 0..4u64 {
+                    let at = ((y * 2 + k / 2) * w + x * 2 + k % 2) * 4
+                    r += rgba[at].to_i64()
+                    g += rgba[at + 1].to_i64()
+                    b += rgba[at + 2].to_i64()
+                }
+                let c = w * h + y * (w / 2) + x
+                assert got[c].to_i64() == (112 * b - 38 * r - 74 * g + 131_584) / 1_024
+                assert got[c + w * h / 4].to_i64() == (112 * r - 94 * g - 18 * b + 131_584) / 1_024
+            }
+        }
+    }
+}

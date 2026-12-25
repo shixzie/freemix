@@ -84,3 +84,15 @@ test "support bundle: size, names and changed files are held to the manifest" {
     for file in bounded.files { total += file.text.len() }
     assert bounded.verify() && total <= MAX_SUPPORT_BYTES && bounded.files[7].text.starts_with("omitted")
 }
+
+test "hostile: what a program printed loses keys and hosts, and a doubtful line does not cost the bundle" {
+    let d = SupportDraft.new(sb_secrets(), ["/srv/people/ana"], false)
+    let lines = ["push to ingest.live.example:1935 failed (frame 1200)", "key a1b2c3d4e5f6a7b8c9d0e1f2 refused", "open https://cdn.example/x", "wrote /srv/people/ana/c.mov", "Zoë Quintana\ntyped 4711",
+        "rtmps://a.example/live2/k3yk3yk3y", "an-ordinary-long-word-without-numbers stays", "at 12:30:05 port 8080 of 127.0.0.1:9000"]
+    d.add_log("daemon.log", lines, 3)
+    let a = d.seal("2026-12-24")?
+    let log = a.files[0].text
+    for gone in ["ingest", "a1b2c3", "cdn.example", "ana/", "Quintana", "4711", "k3yk3y", "a.example"] { assert !log.contains(gone) }
+    for kept in ["3 older lines", "push to <host>:1935 failed (frame 1200)", "an-ordinary-long-word-without-numbers stays", "at 12:30:05 port 8080 of 127.0.0.1:9000"] { assert log.contains(kept) }
+    assert log.lines().len() == lines.len() + 1
+}

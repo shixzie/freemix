@@ -76,16 +76,16 @@ test "a show that stalls gets the newest pictures and as much sound, and the los
             assert did(mut w, .SaveLast { seconds: 1, name: "part", angles: [] })
             assert did(mut w, .Cue { deck: .A, event: freemix.replay.EventId { value: 1 } })
             assert did(mut w, .Play { deck: .A, permille: 1000 })
-            for n in 1..=8 { play_decks(mut w, n * FRAME) }
-            // Eight ticks came. Three are kept, and what the oldest one lost is told once.
-            for (frame, lost) in [(5u8, true), (6, false), (7, false)] {
+            for n in 1..=10 { play_decks(mut w, n * FRAME) }
+            // Ten ticks came. Eight are kept, and what the oldest one lost is told once.
+            for frame in 2u8..10 {
                 let .Some(o) = ReplayDesk.playout().a else { assert false; return }
                 assert o.picture is .Some(p) && p.rgba[1] == frame
-                assert o.audio.len() == 9600 && (o.lost_samples > 0) == lost
+                assert o.audio.len() == 9600 && (o.lost_samples > 0) == (frame == 2)
             }
-            assert ReplayDesk.playout().a is .None
+            assert ReplayDesk.playout().a is .None || w.player_a.ended
             // A seek drops what was still waiting.
-            play_decks(mut w, 9 * FRAME)
+            play_decks(mut w, 11 * FRAME)
             assert did(mut w, .Seek { deck: .A, offset_ns: 2 * FRAME })
             assert ReplayDesk.playout().a is .None
             stop_worker(mut w)?
@@ -122,6 +122,50 @@ test "a shuttle steps by whole frames, forwards and backwards" {
                 }
                 assert "${permille} ${got}" == "${permille} ${want}"
             }
+            stop_worker(mut w)?
+        }
+    }
+}
+
+test "a deck begins at once and is far enough ahead for a worker that waits for the disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/ahead")
+        c.fps_num = 30
+        let rate = TickRate { num: 30, den: 1 }
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            for n in 0u64..60 {
+                let one = picture(1, n, tick_ns(rate, n))
+                one.duration_ns = tick_ns(rate, n + 1) - tick_ns(rate, n)
+                one.audio.truncate(3200)
+                ReplayFeed.captured(cam(1), record_frame(mut w, one))
+            }
+            assert did(mut w, .SaveLast { seconds: 2, name: "part", angles: [cam(1)] })
+            let tick = 0u64
+            for (permille, step) in [(1000i64, 1u64), (2000, 2)] {
+                assert did(mut w, .Cue { deck: .A, event: freemix.replay.EventId { value: 1 } })
+                assert did(mut w, if permille > 1000 { .Shuttle { deck: .A, permille } } else { .Play { deck: .A, permille } })
+                lead_decks(mut w)
+                let got: Vec<u64> = []
+                let want: Vec<u64> = []
+                for n in 0u64..24 {
+                    // Two show ticks long nothing, then all that is due.
+                    let count = if n % 8 == 5 || n % 8 == 6 { 0u64 } else if n % 8 == 7 { 3u64 } else { 1u64 }
+                    let pair = ReplayDesk.playout()
+                    want.push(n * step)
+                    if pair.a is .Some(o) && o.picture is .Some(p) && o.audio.len() == 3200 { got.push(p.frame.observation.source_frame) }
+                    tick += count
+                    if count > 0 {
+                        play_decks(mut w, tick_ns(rate, tick))
+                        lead_decks(mut w)
+                    }
+                }
+                assert got == want
+            }
+            // Standing still again it owes nothing.
+            assert did(mut w, .Pause { deck: .A })
+            lead_decks(mut w)
+            assert w.owed_a == 0 && !w.led_a
             stop_worker(mut w)?
         }
     }

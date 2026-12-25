@@ -85,7 +85,7 @@ def refused(name, path, wanted, limit, extra=()):
     port = data_daemon.free_ports(1)[0]
     try: r = subprocess.run([BIN + "/freemixd", "serve", bundle, "--native-media", "--port", str(port), "--presentation", "40=" + path], capture_output=True, text=True, env=env, timeout=limit)
     except subprocess.TimeoutExpired: fail("%s: no answer in %d s" % (name, limit))
-    said = [l for l in r.stderr.splitlines() if "presentation" in l]
+    said = [l for l in r.stderr.splitlines() if "presentation: " in l]
     if r.returncode != 1 or not said or wanted not in said[0]: fail("%s: exit %d, %s" % (name, r.returncode, r.stderr[-600:]))
     if path in r.stderr or RUN in said[0]: fail("%s: the message shows a path: %s" % (name, said[0]))
     if glob.glob(bundle + "/assets/decks/*"): fail("%s left pages in the project" % name)

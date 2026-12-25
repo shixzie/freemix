@@ -506,6 +506,7 @@ pub fn deck_reels_text(view: DeckView, reels: freemix.protocol.ReelStatusMessage
     let out = "Reels of \"${view.show}\"\n"
     if reels.reels.is_empty() { out.push("Reels: none\n") }
     for reel in reels.reels { out.push("${deck_reel_text(view, reel)}\n") }
+    if reels.unsafe_disk == .Some(true) { out.push("Exports: WARNING, ${freemix.persistence.DISK_UNSAFE}\n") }
     if reels.exports.is_empty() { out.push("Exports: none\n") }
     for x in reels.exports { out.push("${deck_export_text(x)}\n") }
     out

@@ -103,13 +103,12 @@ pub struct ImageLabel {
     pub uri: str
     /// The authored caption, or the file's own name.
     pub caption: str
-    /// False for a set too large to draw thumbnails for: show the caption.
+    /// False without thumbnails: show the caption.
     pub thumbnail: bool
 }
 
-priv fn catalogue_page(c: ImageCatalogue, offset: u64, limit: u64) -> Vec<ImageLabel> {
+priv fn catalogue_page(c: ImageCatalogue, offset: u64, limit: u64, thumbnail: bool) -> Vec<ImageLabel> {
     let out: Vec<ImageLabel> = []
-    let thumbnail = c.slides.len() <= freemix.playback.DEFAULT_LARGE_SET_THRESHOLD
     let i = offset
     while i < c.slides.len() && out.len() < std.num.min<u64>(limit, freemix.playback.MAX_SLIDE_BROWSER_PAGE) {
         let uri = c.files[c.slides[i]].clone()

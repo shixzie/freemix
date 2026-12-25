@@ -74,7 +74,7 @@ priv fn lbt_file(mut s: LbState, file: str) {
 
 priv fn lbt_tags() -> Vec<i64> {
     let out: Vec<i64> = []
-    for tag in LB_REFRESH..=LB_DISMISS { out.push(tag) }
+    for tag in LB_REFRESH..=LB_ITEM_PLAIN { out.push(tag) }
     for i in 0..LB_ROWS.to_i64() { out.push(LB_ROW + i) }
     out
 }
@@ -413,4 +413,23 @@ test "list board: times are told when known, and every control that is off gives
         let text = lb_reason(issue)
         assert text.en != text.es && text != lb_reason(secret)
     }
+}
+
+test "list board: the shown transition can be the chosen item's own, and be taken off again" {
+    let data = lbt_data(.Graphics, lbt_sheet(lbt_rows([1, 2, 3])))
+    let s = lbt_state(data)
+    let _ = lbt_press(mut s, data, LB_ROW)
+    assert s.item == 1 && !lb_enabled(s, data, LB_ITEM_PLAIN)
+    let .Some(form) = lb_shown_options(s) else { assert false; return }
+    lb_type_options(mut s, LbOptions { kind: 2, frames: "8", ..form.clone() })
+    let own = freemix.protocol.MediaListTransitionSpec { kind: .Dip, duration_frames: 8 }
+    let item = s.item
+    assert lbt_sent(lbt_press(mut s, data, LB_ITEM_FADE)) == .Some(.Transition { item, transition: .Some(own) })
+    let rows = lbt_rows([1, 2, 3])
+    for i in 0..rows.len() { if rows[i].item == item { rows[i].transition = .Some(own) } }
+    assert lb_row_times(rows[0]).en.contains("Dip to black 8") && !lb_row_times(rows[1]).en.contains("Dip")
+    let now = lbt_data(.Graphics, lbt_sheet(rows), 6)
+    let other = lbt_state(now)
+    let _ = lbt_press(mut other, now, LB_ROW)
+    assert lbt_sent(lbt_press(mut other, now, LB_ITEM_PLAIN)) == .Some(.Transition { item, transition: .None })
 }

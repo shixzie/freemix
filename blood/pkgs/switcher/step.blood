@@ -460,6 +460,7 @@ fn cut_mix(mut state: SwitcherState, mix: u8) -> Result<Vec<SwitcherEvent>, Refu
     .Ok([SwitcherEvent.ProgramChanged { mix, previous, program: preview }])
 }
 
+// bandage-ignore-next-line high-complexity -- one arm for each command of the closed list
 fn apply_command(mut state: SwitcherState, cmd: SwitcherCommand) -> Result<Vec<SwitcherEvent>, Refusal> {
     match cmd {
         .Tick => {
@@ -825,6 +826,12 @@ fn apply_command(mut state: SwitcherState, cmd: SwitcherCommand) -> Result<Vec<S
             ch.update(source)
             state.overlays[index] = ch
             .Ok([SwitcherEvent.OverlayUpdated { channel, source }])
+        }
+        .PreviewOverlay { channel, source } => {
+            let index = require_channel_index(state, channel)?
+            if source is .Some(input) { require_input(state, input)? }
+            state.overlays[index].preview = source
+            .Ok([SwitcherEvent.OverlayPreviewed { channel, source }])
         }
         .OverlayOff { channel } => {
             let index = require_channel_index(state, channel)?

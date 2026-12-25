@@ -242,7 +242,7 @@ priv fn rtmp_inlet_connect(mut s: RtmpInlet, command: RtmpAmfCommand, grants: [R
     -> RtmpInletState fails { RtmpInletFault } {
     let app: str = ""
     if command.object_property(0, "app") is .Some(value) { app = value.as_string() ?? "" }
-    if app.ends_with("/") { app = app[0..app.len() - 1].clone() }
+    if app.ends_with("/") { app = freemix.types.text_between(app, 0, app.len() - 1) }
     let known = false
     for g in grants { if g.app == app { known = true } }
     if !known {

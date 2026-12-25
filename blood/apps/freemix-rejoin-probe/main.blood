@@ -8,6 +8,15 @@ namespace freemix_rejoin_probe
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
+    if provide { freemix.vetting.VetSys } { freemix_studio_main.try_input_command(args) } is .Some(code) { return code }
+    // `opens WORD PATH`: how Studio opens a file that someone else made.
+    if args.len() == 3 && args[0] == "opens" {
+        let why = provide { std.os.Libc, std.sys.ProcSys } { provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch()) } { freemix_studio_main.studio_opens(args[1], args[2]) } }
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(if why.is_empty() { "opened
+" } else { "refused: ${why}
+" }).view_of())
+        return 0u8
+    }
     if args.len() < 3 {
         std.sys.Stdio.eprintln("usage: freemix-rejoin-probe PROJECT FREEMIXD KEY-FILE [daemon grants]")
         return 2u8
@@ -26,7 +35,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         at = after
     }
     provide { std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
-        provide { freemix.process.Processes.Posix, freemix_studio_main.DaemonDoor.Live(std.sys.Env.var("HOME") ?? "") } {
+        provide { freemix.vetting.FileTrial.Off, freemix.process.Processes.Posix, freemix_studio_main.DaemonDoor.Live(std.sys.Env.var("HOME") ?? "") } {
             let opened = provide { freemix_studio_main.RejoinChoice.Terminal } {
                 try freemix_studio_main.open_launch(args[0], .Some(args[1].clone()), grants)
             }
@@ -47,6 +56,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
 
 priv fn probe_run(plan: freemix_studio_main.LaunchPlan, file: str) -> u8
     needs { freemix_studio_main.DaemonDoor, freemix.process.Processes, std.sys.Host, std.tasks.Tasks } {
+    // Before `scope` starts a thread: see `hold_launch_signals`.
+    let held = freemix_studio_main.hold_launch_signals() catch {
+        _ => {
+            std.sys.Stdio.eprintln("freemix-studio: signals are unavailable")
+            return 1u8
+        }
+    }
+    defer { std.sys.Signals.close(move held) ?? () }
     let stop = std.sync.Channel.new<bool>(1)
     let reports = std.sync.Channel.new<freemix_studio_main.LaunchReport>(4)
     let code = scope {

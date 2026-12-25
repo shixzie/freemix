@@ -313,10 +313,11 @@ priv fn surface_link_versioned(action: freemix.protocol.SurfaceDeskAction, versi
     match action {
         .Bind { row, .. } => .Bind { version: v, row: row.clone() }
         .Unbind { device, kind, control, .. } => .Unbind { version: v, device: device.clone(), kind: kind.clone(), control: control.clone() }
+        .Brightness { id, percent, .. } => .Brightness { version: v, id: id.clone(), percent }
         .Device { id, midi, role, .. } => .Device { version: v, id: id.clone(), midi: midi.clone(), role: role.clone() }
         .Remove { id, .. } => .Remove { version: v, id: id.clone() }
         .Profile { profile, id, midi, operator, skip, .. } => .Profile { version: v, profile: profile.clone(), id: id.clone(), midi: midi.clone(), operator, skip }
-        .List { .. } | .Learn { .. } | .LearnEnd => action.clone()
+        .List { .. } | .Learn { .. } | .LearnEnd | .Refresh => action.clone()
     }
 }
 

@@ -1,0 +1,31 @@
+namespace freemix_surface_streamdeck
+
+test "stream deck: the request that carries a feature report is the kernel's" {
+    // HIDIOCSFEATURE(32) and (17), as a C compiler gives them.
+    assert feature_request(32) == 0xC020_4806 && feature_request(17) == 0xC011_4806
+}
+
+test "stream deck: a stand-in that sends anything ends nothing, and its end is told apart from the daemon's" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs } {
+        let path = "${std.sys.temp_dir()}/fm-deck-pipe-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let command = std.sys.command("mkfifo")
+        command.args.push(path.clone())
+        let _ = std.sys.Process.run(command)?
+        let from = std.os.Libc.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0)?
+        let to = std.os.Libc.open(path, std.os.O_WRONLY | std.os.O_CLOEXEC, 0)?
+        let port = Port { input: from, output: -1, framed: true }
+        // A key report, a letter that nobody knows, an empty one, and one cut in two.
+        let bytes: [u8; 16] = ['R', 2, 0, 1, 1, 'Z', 1, 0, 9, 'R', 0, 0, 'R', 2, 0, 1]
+        let _ = std.os.Libc.write(to, bytes)?
+        let first = port.take()?
+        assert first.len() == 2 && first[0] == [1u8, 1].to_vec() && first[1].is_empty()
+        let _ = std.os.Libc.write(to, [7u8])?
+        assert port.take()? == [[1u8, 7].to_vec()].to_vec()
+        std.os.close_quiet(std.os.from_raw(to))
+        assert (try port.take()) is .Err(.Device)
+        port.close()
+    }
+    assert Ending.Done.code() == 0 && Ending.Device.code() == 3 && Ending.Host.code() == 4
+}

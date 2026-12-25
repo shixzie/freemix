@@ -32,11 +32,11 @@ test "stream delivery: the CLI lists the services and compares a project's targe
         assert spanish.contains("destino 4: YouTube\n  4000 kb/s está por debajo de los 5000 kb/s que pide\n")
         assert spanish.contains("respaldo del destino 3: YouTube\n  cumple lo que publica el servicio\n") && !spanish.contains("target")
         let services = cli_translate(list.stdout, "es")
-        for word in ["read on", "server:", "least", "keyframe", "bitrate", "sound of"] { assert !services.contains(word) }
+        for word in ["as published", "server:", "least", "keyframe", "bitrate", "sound of"] { assert !services.contains(word) }
     }
     assert run_stream_services_words(["stream-services", "a", "b"]).exit_code == 2
 }
 
 priv fn run_stream_services_words(args: [str]) -> CliOutcome {
-    provide { std.sys.MemFs } { run_stream_services(args) }
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } { run_stream_services(args) }
 }

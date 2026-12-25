@@ -166,10 +166,6 @@ priv fn find_bytes(haystack: [u8], needle: [u8], from: u64) -> Option<u64> {
     Option.None
 }
 
-priv fn find_i_ci(lower: [u8], needle_lower: [u8], from: u64) -> Option<u64> {
-    find_bytes(lower, needle_lower, from)
-}
-
 priv fn push_pem_ranges(value: str, mut ranges: Vec<(u64, u64)>) {
     let bytes: [u8] = value
     let lower = ascii_lower_str(value)

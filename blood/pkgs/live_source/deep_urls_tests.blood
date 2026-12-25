@@ -38,31 +38,37 @@ test "deep url: only a deep canvas changes the run, and its budget is twice as l
 }
 
 /// One picture of 1024 columns: every 10-bit luma code from 64 to 940 beside the last.
-priv fn ramp_filter(form: str, tags: str) -> str { "nullsrc=1024x64:r=25,format=${form},geq=lum='64+trunc((X*876*2+1023)/2046)':cb=512:cr=512,setparams=range=tv:${tags}" }
+priv fn ramp_filter(form: str, tags: str, height: u64) -> str { "nullsrc=1024x${height}:r=25,format=${form},geq=lum='64+trunc((X*876*2+1023)/2046)':cb=512:cr=512,setparams=range=tv:${tags}" }
 
 test "deep url: HEVC Main 10 and H.264 High 10 keep their levels over SRT, HLS and RTMP" {
     provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
         let dir = std.test.TempDir.with_prefix("fmten")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.test.TempDir.path(dir)
-        for (codec, pixel, options, least, transfer) in [
-            ("libx265", "yuv420p10le", "bt709", 870u64, freemix.types.TransferFunction.Rec709),
-            ("libx264", "yuv420p10le", "bt709", 870, .Rec709), ("libx265", "yuv420p10le", "arib-std-b67", 870, .Hlg),
-            ("libx264", "yuv420p", "bt709", 200, .Rec709),
+        // x265 itself keeps 869 of the 877 levels at this size, by FFmpeg's own reading of the file.
+        for (codec, pixel, options, height, least, transfer) in [
+            ("libx265", "yuv420p10le", "bt709", 576u64, 869u64, freemix.types.TransferFunction.Rec709),
+            ("libx264", "yuv420p10le", "bt709", 576, 869, .Rec709), ("libx265", "yuv420p10le", "arib-std-b67", 576, 869, .Hlg),
+            ("libx264", "yuv420p", "bt709", 576, 200, .Rec709),
+            // Chroma on every line, and bars above and below: the first run asked for too little.
+            ("libx264", "yuv422p10le", "bt709", 576, 869, .Rec709), ("libx264", "yuv420p10le", "bt709", 288, 869, .Rec709),
         ] {
             let hlg = options == "arib-std-b67"
-            let file = std.path.join(root, "${codec}-${pixel}-${options}.ts")
+            let file = std.path.join(root, "${codec}-${pixel}-${options}-${height}.ts")
             let tags = if hlg { "color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc" } else { "color_primaries=bt709:color_trc=bt709:colorspace=bt709" }
-            let made = run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", ramp_filter("yuv420p10le", tags), "-f", "lavfi", "-i", "sine=sample_rate=48000",
+            let made = run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", ramp_filter(if pixel == "yuv422p10le" { pixel.clone() } else { "yuv420p10le" }, tags, height), "-f", "lavfi", "-i", "sine=sample_rate=48000",
                 "-t", "12", "-c:v", codec.clone(), "-preset", "ultrafast", "-pix_fmt", pixel.clone(), "-crf", "1", "-g", "25",
                 "-c:a", "mp2", "-f", "mpegts", file.clone()])?
             if !made {
                 assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
                 continue
             }
+            let again = height != 576 || pixel == "yuv422p10le"
             for way in ["srt", "hls", "rtmp"] {
+            // These senders go when their first caller goes.
+            if again && way != "hls" { continue }
             let port = free_port()?
-            let canvas = Canvas { width: 1024, height: 64, rate: freemix.types.FPS_25, deep: true }
+            let canvas = Canvas { width: 1024, height: 576, rate: freemix.types.FPS_25, deep: true }
             let url = if way == "srt" { "srt://127.0.0.1:${port}" } else if way == "hls" { "http://127.0.0.1:${port}/a.m3u8" } else { "rtmp://127.0.0.1:${port}/live/a" }
             let sender = if way == "hls" {
                 assert run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", file.clone(), "-c", "copy", "-f", "hls", "-hls_time", "2",
@@ -84,9 +90,12 @@ test "deep url: HEVC Main 10 and H.264 High 10 keep their levels over SRT, HLS a
                 assert !(b.state is .Failed { .. })
                 let .Some(f) = b.image else { continue }
                 pictures += 1
-                assert f.format.pixel == .Ayuv64 && f.format.color.transfer == transfer && f.format.color.range == .Limited
-                for x in 0..1024u64 {
-                    let at = (32 * 1024 + x) * 8 + 2
+                assert f.format.pixel == (if height != 576 { freemix.types.PixelFormat.Ayuv64 } else if again { .P210 } else { .P010 }) && f.format.color.transfer == transfer && f.format.color.range == .Limited
+                // The bars are clear, the picture is not.
+                if height != 576 { assert f.data[(8 * 1024 + 9) * 8 + 1] == 0 && f.data[(288 * 1024 + 9) * 8 + 1] == 255 }
+                for i in 0..4096u64 {
+                    let (x, line) = (i % 1024, 240 + i / 1024 * 24)
+                    let at = if height != 576 { (line * 1024 + x) * 8 + 2 } else { (line * 1024 + x) * 2 }
                     let code = (f.data[at].to_i64() + f.data[at + 1].to_i64() * 256 + 32) / 64
                     let want = 64 + ((x * 876 * 2 + 1023) / 2046).to_i64()
                     worst = std.num.max(worst, (code - want).abs())
@@ -96,11 +105,22 @@ test "deep url: HEVC Main 10 and H.264 High 10 keep their levels over SRT, HLS a
                     }
                 }
             }
-            std.sys.Stdio.eprintln("deep url ${codec} ${pixel} ${options} over ${way}: ${levels} levels of 877, worst error ${worst}")
+            std.sys.Stdio.eprintln("deep url ${codec} ${pixel} ${options} ${height} lines over ${way}: ${levels} levels of 877, worst error ${worst}")
             Sources.close(id)?
             freemix.process.Processes.abort(sender)?
             assert pictures == 10 && levels >= least && worst <= 4
             }
         }
     } } }
+}
+
+test "deep url: the first picture's description says what the pipe has to carry" {
+    let tags = "color_range:tv color_space:bt709 color_primaries:bt709 color_trc:bt709"
+    let c = Canvas { width: 1920, height: 1080, rate: freemix.types.FPS_25, deep: true }
+    for (pixel, form) in [("yuv420p10le", freemix.types.PixelFormat.P010), ("yuv420p", .P010), ("p010le", .P010), ("yuv422p10le", .P210), ("yuv422p", .P210)] {
+        for size in ["1920x1080", "1280x720", "3840x2160"] { assert described_form(shown_log(pixel, size, tags), c) == .Some(form) }
+        for size in ["720x576", "1920x1088", "1080x1920", "0x0", "x"] { assert described_form(shown_log(pixel, size, tags), c) is .None }
+    }
+    for pixel in ["yuva420p10le", "yuv444p10le", "yuv420p12le", "gbrp", "rgb24", ""] { assert described_form(shown_log(pixel, "1920x1080", tags), c) is .None }
+    assert described_form("", c) is .None
 }

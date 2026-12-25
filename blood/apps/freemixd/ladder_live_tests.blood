@@ -89,7 +89,7 @@ priv fn abr_room(live: MediaState) -> bool needs { freemix.live_sink.Sinks } {
 test "abr ladder: with real FFmpeg a killed rendition returns on the others' clock while they and the recording miss nothing" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
         if !std.sys.Fs.exists("/proc/self/stat")? { return }
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             let caps = try freemix.live_sink.Sinks.probe()
             if !(caps is .Ok(c) && c.hls && c.x264 && c.scaling) {
                 assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
@@ -190,7 +190,7 @@ test "abr ladder: with real FFmpeg a killed rendition returns on the others' clo
 
 test "abr ladder: streams to a platform's separate ingests each get their own size and rates from one Program" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             let caps = try freemix.live_sink.Sinks.probe()
             if !(caps is .Ok(c) && c.hls && c.x264 && c.scaling) {
                 assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")

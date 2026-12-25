@@ -48,6 +48,9 @@ priv const LB_RESHUFFLE: i64 = 2827
 priv const LB_SAVE_OPTIONS: i64 = 2828
 priv const LB_REPEAT: i64 = 2829
 priv const LB_DISMISS: i64 = 2830
+/// The transition shown for the chosen item alone, and the list's again.
+priv const LB_ITEM_FADE: i64 = 2831
+priv const LB_ITEM_PLAIN: i64 = 2832
 priv const LB_ROW: i64 = 2841
 priv const LB_ROWS: u64 = 8
 priv const LB_LAST: i64 = 2899
@@ -636,6 +639,7 @@ priv fn lb_verdict(s: LbState, data: LbData) -> LbVerdict {
         .Replace { item, uri, title } => view.rows.any { row => row.item == item && row.uri == .Some(uri.clone()) && row.title == title },
         .Trim { item, mark_in, mark_out } => view.rows.any { row => row.item == item && row.mark_in == mark_in && row.mark_out == mark_out },
         .Rename { item, title } => view.rows.any { row => row.item == item && row.title == title },
+        .Transition { item, transition } => view.rows.any { row => row.item == item && row.transition == transition },
         .Options { options } => sheet.options == options,
         .Select { item } => sheet.active == item,
     }
@@ -755,6 +759,16 @@ priv fn lb_edit(s: LbState, data: LbData, tag: i64) -> Result<freemix.protocol.L
             if !lb_touched(s, .Title) { return .Err(lb_text("The title has no unsaved change.", "El título no tiene cambios sin guardar.")) }
             .Ok(.Rename { item: row.item, title: lb_title(form.title)? })
         }
+        LB_ITEM_FADE => {
+            let .Some(shown) = lb_shown_options(s) else { return .Err(lb_reading()) }
+            let own = lb_spec(shown)?.transition
+            if row.transition == .Some(own) { return .Err(lb_text("The item has this transition already.", "El elemento ya tiene esta transición.")) }
+            .Ok(.Transition { item: row.item, transition: .Some(own) })
+        }
+        LB_ITEM_PLAIN => {
+            if row.transition.is_none() { return .Err(lb_text("The item has no transition of its own.", "El elemento no tiene transición propia.")) }
+            .Ok(.Transition { item: row.item, transition: .None })
+        }
         LB_SAVE_MARKS => {
             if !lb_touched(s, .Marks) { return .Err(lb_text("The marks have no unsaved change.", "Las marcas no tienen cambios sin guardar.")) }
             if lb_touched(s, .File) { return .Err(lb_text("Replace or restore the file first: a new file starts without marks.", "Reemplaza o recupera antes el archivo: uno nuevo empieza sin marcas.")) }
@@ -859,7 +873,7 @@ priv fn lb_off(s: LbState, data: LbData, tag: i64) -> freemix.ui.GuideText {
         LB_REPEAT => if s.flight.is_some() { lb_busy(s) } else { lb_repeat_off(s, data) },
         LB_DISMISS => if s.doubt.is_none() { lb_text("No change is in doubt.", "Ningún cambio está en duda.") }
             else if !data.online || !data.current { lb_reading() } else { lb_fine() },
-        _ => if tag >= LB_FIRST && tag <= LB_DISMISS {
+        _ => if tag >= LB_FIRST && tag <= LB_ITEM_PLAIN {
             if lb_plan(s, data, tag) is .Err(why) { why.clone() } else { lb_fine() }
         } else { lb_text("Not available now.", "No disponible ahora.") },
     }
@@ -1023,7 +1037,7 @@ priv fn lb_settle(mut s: LbState, act: LbAct) {
             // Marks that were typed for the new file are still to be saved.
             if !lb_touched(s, .Marks) { parts.push(.Marks) }
         }
-        .Select { .. } => {}
+        .Transition { .. } | .Select { .. } => {}
     }
     let .Some(held) = s.draft.clone() else { return }
     let (base, form) = (held.base.clone(), held.form.clone())

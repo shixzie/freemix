@@ -1,0 +1,11 @@
+namespace freemix.types
+
+/// The bytes `from..to` of a text from somebody else. A slice in brackets stops the program when a bound lies inside
+/// a character or past the end. Here such a bound moves back to where the text can be cut.
+pub fn text_between(text: str, from: u64, to: u64) -> str {
+    let start = std.text.floor_char_boundary(text, std.num.min(from, text.len()))
+    let end = std.text.floor_char_boundary(text, std.num.min(to, text.len()))
+    if end <= start { "" } else { text[start..end].clone() }
+}
+
+pub fn text_from(text: str, from: u64) -> str { text_between(text, from, text.len()) }

@@ -264,7 +264,7 @@ priv fn sqlite_tokens(sql: str) -> Vec<SqliteToken> fails { SqliteError } {
             loop {
                 if i >= sql.len() { fail SqliteError.Malformed }
                 if sql.byte(i) == close {
-                    text.push(sql[from..i])
+                    text.push(freemix.types.text_between(sql, from, i))
                     // A doubled quote stands for one.
                     if close != ']' && i + 1 < sql.len() && sql.byte(i + 1) == close {
                         i += 1
@@ -279,7 +279,7 @@ priv fn sqlite_tokens(sql: str) -> Vec<SqliteToken> fails { SqliteError } {
         }
         if b == '(' || b == ')' || b == ',' {
             if b == ')' { if depth == 0 { fail SqliteError.Malformed } else { depth -= 1 } }
-            out.push(SqliteToken { text: sql[i..i + 1].clone(), quoted: false, depth })
+            out.push(SqliteToken { text: freemix.types.text_between(sql, i, i + 1), quoted: false, depth })
             if b == '(' { depth += 1 }
             i += 1
             continue
@@ -290,7 +290,7 @@ priv fn sqlite_tokens(sql: str) -> Vec<SqliteToken> fails { SqliteError } {
             if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '(' || c == ')' || c == ',' || c == '"' || c == '\'' || c == '`' || c == '[' { break }
             i += 1
         }
-        out.push(SqliteToken { text: sql[from..i].clone(), quoted: false, depth })
+        out.push(SqliteToken { text: freemix.types.text_between(sql, from, i), quoted: false, depth })
     }
     out
 }

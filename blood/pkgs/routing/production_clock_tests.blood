@@ -36,7 +36,7 @@ test "zone clocks: the console grammar" {
 
 test "deck clocks: the console grammar" {
     for (line, kind) in [("replay A", freemix.protocol.ClockDeskKind.ReplayDeck {}), ("replay A deck=b left", .ReplayDeck { deck: .Some(2), remaining: true }),
-        ("rec A", .Recorder { slot: 1 }), ("rec A recorder=2", .Recorder { slot: 2 }), ("rec A recorder=iso", .IsoTake)] {
+        ("rec A", .Recorder { slot: 1 }), ("rec A recorder=2", .Recorder { slot: 2 }), ("rec A recorder=iso", .IsoTake), ("stream A", .Stream { target: 1 }), ("stream A target=3", .Stream { target: 3 })] {
         assert pr_parse("clock add ${line}") == .Some(.Define { clock: .None, name: "A", kind: kind.clone(), format: .HoursMinutesSeconds })
     }
     for bad in ["replay A deck=c", "replay A left=1", "rec A recorder=3", "rec A left", "media A deck=a"] { assert pr_parse("clock add ${bad}").is_none() }

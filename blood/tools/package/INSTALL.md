@@ -34,7 +34,7 @@ do that yourself.
 Fedora's own `ffmpeg-free` lacks H.264 encoding with x264, which every recording and
 stream needs. Install `ffmpeg` from RPM Fusion (`dnf swap ffmpeg-free ffmpeg
 --allowerasing`). Ubuntu's Chromium is a snap, which FreeMix cannot use for web pages;
-install Google Chrome or another Chromium package.
+install the `.deb` file of Google Chrome from google.com/chrome. The snap can stay.
 
 ## Archive
 
@@ -49,6 +49,128 @@ Unpack `freemix-linux.tar.xz` anywhere. Without a service, start it with
 For an upgrade, move the old folder away, unpack the new one, delete the old one, run
 `systemctl daemon-reload`, and restart the service when no show is on.
 
+## For agents
+
+This section is enough to install FreeMix, run a show and read the result without a
+person. `freemix-cli agent` answers in JSON. An error has a stable `code`, a `message`,
+and `retryable`: whether the same call may be sent again.
+
+Install the package as above, or unpack the archive, which needs no root:
+
+```sh
+tar -xf freemix-linux.tar.xz -C "$HOME"
+export PATH="$HOME/freemix/bin:$PATH"
+freemix-cli agent call installation.check
+```
+
+In the answer, `next` is the one thing to do now. `ok` is false if a show cannot run;
+warnings only name features that are missing. Repeat until `next` says to start a show.
+
+Start one. This show records Program when it is told to. With `--sim` in place of
+`--native-media` and without the recording, it needs no FFmpeg and opens no device.
+
+```sh
+STATE="$HOME/freemix-show"
+"$HOME/freemix/lib/freemix/start" "$STATE" --native-media --listen 127.0.0.1:8870 \
+    --control-listen 127.0.0.1:8871 --record-program "$STATE/program.mp4" \
+    >"$HOME/freemix-show.log" 2>&1 &
+```
+
+An agent gets its own key, made from an access token. It has the rights of that token,
+and the show records what is done with it as done by an agent. Wait until the show answers:
+
+```sh
+until [ -s "$STATE/tokens" ]; do sleep 0.2; done
+. "$STATE/tokens"
+FREEMIX_CONTROL_TOKEN=$(FREEMIX_CONTROL_TOKEN=$FREEMIX_OPERATOR_TOKEN freemix-cli agent key)
+export FREEMIX_CONTROL_TOKEN
+until freemix-cli agent call show.get --control 127.0.0.1:8871; do sleep 0.5; done
+```
+
+`project` in that answer is the ID of the show. An MCP client takes this entry, with
+that ID for `PROJECT` and the key for `KEY`:
+
+```json
+{ "mcpServers": { "freemix": {
+    "command": "freemix-cli",
+    "args": ["mcp", "--control", "127.0.0.1:8871", "--project", "PROJECT", "--grant", "switch,record"],
+    "env": { "FREEMIX_CONTROL_TOKEN": "KEY" } } } }
+```
+
+If the client does not use this `PATH`, write the full path of `freemix-cli`. Without a
+client, the same server speaks JSON-RPC over standard input and output, a message a line:
+
+    freemix-cli mcp --control 127.0.0.1:8871 --project PROJECT --grant switch,record
+
+The server has two tools. `execute` runs a short program; its description has the rules
+and lists what there is. `search` finds methods by name or by words such as `go live`,
+each with its signature, and a program can call `search("go live")` too. This program
+starts the recording and puts another input on Program:
+
+```js
+const show = await tools.show.get({});
+const { items } = await tools.inputs.list({});
+const other = items.find(i => i.id !== show.desiredProgram);
+if (!other) throw new Error("the show has only one input");
+const { project, log } = show;
+const taping = await tools.recorders.set({ slot: 1, active: true, project, log, revision: show.revision, retryKey: "first-show-record" });
+let last = taping;
+if (show.desiredPreview !== other.id) {
+    last = await tools.switcher.preview({ input: other.id, project, log, revision: taping.revision, retryKey: "first-show-preview" });
+}
+await tools.switcher.cut({ project, log, revision: last.revision, retryKey: "first-show-cut" });
+return { onAir: other.name };
+```
+
+Each change names the `revision` that it is based on, and its answer has the next one.
+A program cannot wait. Some seconds later, this one ends the recording:
+
+```js
+const show = await tools.show.get({});
+await tools.recorders.set({ slot: 1, active: false, project: show.project, log: show.log, revision: show.revision, retryKey: "first-show-stop" });
+return { program: show.program };
+```
+
+Run `return await tools.outputs.get({})` until `state` of the recorder is `off`. Then the file is whole:
+
+```sh
+ffprobe -v error -show_entries format=duration -of csv=p=0 "$STATE/program.mp4"
+```
+
+End the show with `kill` and the process of `freemixd`, or `systemctl stop freemix`.
+It saves the show first.
+
+Without `--grant` an agent only reads. Give it the grants of its work and no more:
+
+| Work | Grant | Token |
+|---|---|---|
+| read the show, inputs, outputs, sound, statistics | none | viewer |
+| read title texts, scenes, grades, scripts | `graphics-read` | operator |
+| cut, fade, overlays, titles on and off air | `switch` | operator |
+| change inputs, scenes, titles, playlists, routes | `edit` | operator |
+| play and position clips, turn slides, move cameras | `media` | operator |
+| faders, mutes, buses, talkback | `audio` | operator |
+| plugin settings | `plugins` | operator |
+| production clocks | `clocks` | operator |
+| run playlists, cues and shortcuts | `automation` | operator |
+| start and stop recordings | `record` | operator |
+| start and stop streams | `stream` | operator |
+| replay events and reels | `replay` | operator |
+| undo and redo, also of what others did | `history` | operator |
+| run one script, by its ID | `script:ID` | operator |
+| answer and dial telephone calls | `calls` | operator |
+| alerts and reports for support | `station` | operator |
+| list paired devices, revoke them | `pairing` | admin |
+
+Never give an agent:
+
+- the admin token or a key made from it, unless its work is to manage devices;
+- an access token itself, the file `tokens`, or the state folder. Where a person's show
+  runs, run the agent as another user of the system than freemixd, so that it cannot read them;
+- a grant "in case it is needed", or `history` while people work on the show;
+- a daemon started with `--vmix-listen`, if the agent shares its machine: that port asks
+  nobody for a token, and grants do not hold there.
+
 ## Is this the released program?
 
 `SHA256SUMS` has the digest of each file of a release, and `sha256sum -c SHA256SUMS`
@@ -56,6 +178,13 @@ compares them. `freemix-cli doctor --files` compares the installed files. The sa
 source gives the same bytes on every machine: `tools/e2e/rebuild_compare.sh` builds a
 release again and compares. `freemix.spdx.json` lists what is in the programs, from
 where and under which licence.
+
+## Are the lists of the recordings whole?
+
+A recording session keeps a list of its files beside them. It holds 1,024 recordings and
+says itself when there were more; replay and cut lists do not know those, but the files
+are whole. `freemix-cli doctor --recordings FOLDER` names such lists. A new list begins
+once all recorders have been stopped.
 
 ## Where things are found
 

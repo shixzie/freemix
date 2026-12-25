@@ -39,7 +39,7 @@ priv struct AuCompressor {
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct AuLimiter { enabled: bool, ceiling_millidb: i32, release_us: u32 }
+priv struct AuLimiter { enabled: bool, ceiling_millidb: i32, release_us: u32, true_peak: bool }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -132,7 +132,8 @@ priv fn au_compressor_params() -> Vec<AgentParam> {
 }
 
 priv fn au_limiter_params() -> Vec<AgentParam> {
-    [au_on(), au_level("ceilingMillidb", freemix.protocol.MIN_MIXER_CEILING_MILLIDB), au_time("releaseUs")]
+    [au_on(), au_level("ceilingMillidb", freemix.protocol.MIN_MIXER_CEILING_MILLIDB), au_time("releaseUs"),
+        agent_param("truePeak", .Flag, "True also holds the peaks between the samples; the sound is then 1.5 ms later. Default false.", true)]
 }
 
 /// The members of a rack, as `dsp.get` returns it.
@@ -212,6 +213,7 @@ priv fn au_compressor(v: std.json.Value) -> freemix.protocol.DspDeskCompressor f
 priv fn au_limiter(v: std.json.Value) -> freemix.protocol.DspDeskLimiter fails { AgentError } {
     freemix.protocol.DspDeskLimiter {
         enabled: agent_bool(v, "enabled")?, ceiling_millidb: au_i32(v, "ceilingMillidb")?, release_us: au_u32(v, "releaseUs")?,
+        true_peak: if agent_has(v, "truePeak") && agent_bool(v, "truePeak")? { .Some(true) } else { .None },
     }
 }
 
@@ -322,7 +324,8 @@ priv fn au_rack_shown(r: freemix.protocol.DspDeskRack) -> AuRack {
             attack_us: r.compressor.attack_us, release_us: r.compressor.release_us, knee_millidb: r.compressor.knee_millidb,
             makeup_millidb: r.compressor.makeup_millidb,
         },
-        limiter: AuLimiter { enabled: r.limiter.enabled, ceiling_millidb: r.limiter.ceiling_millidb, release_us: r.limiter.release_us },
+        limiter: AuLimiter { enabled: r.limiter.enabled, ceiling_millidb: r.limiter.ceiling_millidb, release_us: r.limiter.release_us,
+            true_peak: r.limiter.true_peak == .Some(true) },
     }
 }
 

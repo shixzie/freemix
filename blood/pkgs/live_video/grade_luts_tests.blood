@@ -105,3 +105,61 @@ test "grade depth: the float pipeline draws wheels, curves and the LUT too" {
     let f = render_float(mut cache, show, freemix.model.Project {}, [], .Program, 16, 16, FloatOptions {})?
     for k in 0..3 { assert (f.data[k].to_i64() - ([50i64, 100, 200])[k]).abs() <= 1 }
 }
+
+/// Input 2 through every step of a grade, in a picture large enough for a table.
+priv fn glt_full(power: i32) -> freemix.model.GradeValues {
+    let wheels = freemix.color.GradeWheels.neutral()
+    wheels.power.master = power
+    wheels.saturation = 1_100_000
+    freemix.model.GradeValues { exposure_millistops: 200, saturation_milli: 1_200, depth: .Some(freemix.color.GradeDepth { wheels: .Some(wheels),
+        curves: .Some(freemix.color.GradeCurveSet { master: freemix.color.grade_curve("0,0 4000,3700 10000,10000") }),
+        hues: .Some(freemix.color.GradeHueCurves { hue_saturation: freemix.color.grade_hue_curve("300,200 2100,-200") }),
+        lut: .Some(freemix.color.GradeLutUse { lut: 3, mix: 300 }) }) }
+}
+
+test "grade bake: a large picture is within two codes of the steps and mostly the same, by one thread or a pool, and follows grade and LUT" {
+    let grading = freemix.model.ProjectGrading { luts: [freemix.model.ProjectLut { id: 3, name: "Swap", kind: .ThreeD, size: 2, hash: .Some(GLT_HASH) }].to_vec() }
+    let (w, h) = (1_000u64, 401u64)
+    let raw: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for i in 0..w * h { for v in [i * 73 % 256, i * 151 % 251 + i / 90_000, i * 199 % 241 + 9, i % 256] { raw.push(v.to_u8()) } }
+    let format = freemix.sim.sim_video_format(w, h, freemix.types.FPS_30)
+    // One for each way, as both see the same pictures one after the other.
+    let luts = GradeLuts {}
+    let shared = GradeLuts {}
+    let last: Vec<u8> = []
+    for (power, ready) in [(950_000i32, false), (950_000i32, true), (1_050_000i32, true)] {
+        if ready && luts.luts.is_empty() {
+            let _ = luts.install(GLT_FILE, glt_table()?)
+            let _ = shared.install(GLT_FILE, glt_table()?)
+        }
+        let grade = resolve_grade(grading, .Inline { values: glt_full(power) })?
+        let table = if ready { glt_table()? } else { freemix.color.LutTable.empty() }
+        let steps = raw.clone()
+        freemix.color.DeepGrade.new(grade)?.apply_rgba8(table, mut steps)
+        let one = freemix.types.RawVideo { data: raw.clone(), format, pts_ns: 0, duration_ns: 0 }
+        let many = one.clone()
+        provide { Bands.Inline } { luts.grade_rgba8(grading, grade, mut one)? }
+        provide { std.tasks.PoolTasks } { provide { Bands.Pooled } { shared.grade_rgba8(grading, grade, mut many)? } }
+        assert one.data == many.data && one.data != last
+        let (differ, two) = (0u64, 0u64)
+        for i in 0..raw.len() {
+            let off = (one.data[i].to_i64() - steps[i].to_i64()).abs()
+            assert off <= 2 && (i % 4 != 3 || off == 0)
+            if off != 0 { differ += 1 }
+            if off == 2 { two += 1 }
+        }
+        // The table was used, and it is close.
+        assert differ > 0 && differ < raw.len() / 20 && two < raw.len() / 10_000
+        last = one.data.clone()
+        // The second time every cell is tried, and then the table stays.
+        for _ in 0..2 {
+            let again = freemix.types.RawVideo { data: raw.clone(), ..one }
+            provide { Bands.Inline } { luts.grade_rgba8(grading, grade, mut again)? }
+            for i in 0..raw.len() { assert (again.data[i].to_i64() - steps[i].to_i64()).abs() <= 2 }
+        }
+        // A picture below the size is drawn by the steps alone.
+        let small = freemix.types.RawVideo { data: raw[0..w * 4 * 100].to_vec(), format: freemix.sim.sim_video_format(w, 100, freemix.types.FPS_30), pts_ns: 0, duration_ns: 0 }
+        provide { Bands.Inline } { luts.grade_rgba8(grading, grade, mut small)? }
+        assert small.data.view_of() == steps[0..w * 400]
+    }
+}

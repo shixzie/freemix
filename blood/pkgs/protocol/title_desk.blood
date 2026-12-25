@@ -41,19 +41,22 @@ pub enum TitleCommand {
     /// Applies `fields`, possibly none, and takes the title in one revision.
     Take { input: WireInputId, channel: u8, base_revision: u64, fields: Vec<WireTitleField> }
     OffAir { input: WireInputId }
+    /// Plays the animation with which the title comes in, wherever it is
+    /// shown, or the one with which it leaves its overlay.
+    Animate { input: WireInputId, out: bool }
 }
 
 pub fn TitleCommand.token(cmd: TitleCommand) -> str {
-    match cmd { .Fields { .. } => "title_fields", .Take { .. } => "title_take", .OffAir { .. } => "title_off_air" }
+    match cmd { .Fields { .. } => "title_fields", .Take { .. } => "title_take", .OffAir { .. } => "title_off_air", .Animate { .. } => "title_animate" }
 }
 
 pub fn TitleCommand.input(cmd: TitleCommand) -> WireInputId {
-    match cmd { .Fields { input, .. } | .Take { input, .. } | .OffAir { input } => input }
+    match cmd { .Fields { input, .. } | .Take { input, .. } | .OffAir { input } | .Animate { input, .. } => input }
 }
 
 /// Setting fields is a project edit, also while taking.
 pub fn TitleCommand.edits_project(cmd: TitleCommand) -> bool {
-    match cmd { .Fields { .. } => true, .Take { fields, .. } => !fields.is_empty(), .OffAir { .. } => false }
+    match cmd { .Fields { .. } => true, .Take { fields, .. } => !fields.is_empty(), .OffAir { .. } | .Animate { .. } => false }
 }
 
 /// Going on or off air is a transition.
@@ -128,7 +131,7 @@ pub fn TitleCommand.validate(cmd: TitleCommand) fails { WireError } {
             if channel < 1 || channel > 8 { fail bad_title("channel") }
             check_title_fields(fields)?
         },
-        .OffAir { .. } => return,
+        .OffAir { .. } | .Animate { .. } => return,
     }
     check_title_size("fields", std.json.encode(cmd).len(), MAX_TITLE_PAGE_BYTES)?
 }

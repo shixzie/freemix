@@ -1,0 +1,20 @@
+namespace freemix.engine
+
+test "output ceilings: set, taken back, made again, and held by the project's padlock" {
+    let show = ShowState.demo()
+    show.output_ceilings = [freemix.model.OutputCeiling { kind: .Stream }].to_vec()
+    let next = freemix.model.with_ceiling(show.output_ceilings, freemix.model.OutputCeiling { kind: .Recording, number: .Some(2), millidb: .Some(-3_000) })
+    let out = ok(show, .SetOutputCeilings { rows: next.clone() })
+    assert out.events == [EngineEvent.OutputCeilingsChanged] && out.show.output_ceilings == next
+    let back = ok(out.show, .Undo { expected_edit: .None })
+    assert back.show.output_ceilings == show.output_ceilings && back.events.contains(.OutputCeilingsChanged)
+    let again = ok(back.show, .Redo { expected_edit: .None })
+    assert again.show.output_ceilings == next
+    let steps = again.show.history.undo.len()
+    let same = ok(again.show, .SetOutputCeilings { rows: next.clone() })
+    assert same.events.is_empty() && same.show.history.undo.len() == steps
+    let bad = freemix.model.OutputCeiling { kind: .Stream, millidb: .Some(1) }
+    assert check_output_ceilings(show, [bad]) is .Err(_)
+    show.project_locked = true
+    assert !step(show, .SetOutputCeilings { rows: next }).accepted()
+}

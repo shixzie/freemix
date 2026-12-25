@@ -1,0 +1,20 @@
+namespace freemix.live_sink
+
+test "stream delivery: SRT carries a constant rate and notices a silent receiver" {
+    let spec = spec_for(.Srt { host: "h", port: 9000, mode: .Caller, latency_ms: 200, stream_id: .None, passphrase: .None })
+    spec.video_kbps = 2500
+    let args = sink_args(spec, .Some("/p"))?
+    // 2500 and 160 kbit/s, 10 % and 100.
+    assert has_pair(args.view_of(), "-muxrate", "3026k") && has_pair(args.view_of(), "-bufsize:v", "1250k")
+    let url = args[args.len() - 1].clone()
+    assert url.contains("&snddropdelay=-1&sndbuf=188") && url.ends_with("&timeout=350000")
+    // Twice the delay needs room for more that is on its way.
+    assert srt_send_bytes(spec, 2_000) == 5 * srt_send_bytes(spec, 200) || srt_send_bytes(spec, 2_000) > 4 * srt_send_bytes(spec, 200)
+    // Nothing of this reaches a file or RTMP.
+    for other in [rtmp_to("rtmp://h/a", "k"), SinkTarget.File { path: "/v/a.mp4", container: .Mp4, wav: .None }] {
+        let plain = spec_for(other)
+        plain.video_kbps = 2500
+        let words = sink_args(plain, .Some("/p"))?
+        assert !words.contains("-muxrate") && has_pair(words.view_of(), "-bufsize:v", "5000k")
+    }
+}

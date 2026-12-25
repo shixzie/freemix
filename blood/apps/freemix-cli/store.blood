@@ -52,6 +52,7 @@ pub fn input_kind_token(kind: freemix.model.InputKind) -> str {
         .MixFeed(.Program) => "program-feed",
         .MixFeed(.Preview) => "preview-feed",
         .Replay => "replay",
+        .Alias { .. } => "virtual",
         _ => "input",
     }
 }
@@ -138,7 +139,12 @@ pub fn save_session_manifest(path: str, project: freemix.model.Project) needs { 
 /// the engine ShowState via `freemix.engine.from_project`. Each CLI command
 /// calls this fresh from disk, so no in-memory state survives between
 /// invocations.
-pub fn load_session(path: str, heal: bool = false, retry: Option<str> = .None) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
+pub fn load_session(path: str, heal: bool = false, retry: Option<str> = .None) -> CliSession needs { std.sys.Fs, freemix.vetting.FileTrial } fails { CliFailure } {
+    if freemix.vetting.refuse_project(path) is .Some(fault) { fail CliFailure.domain(fault.message()) }
+    open_session(path, heal, retry)?
+}
+
+priv fn open_session(path: str, heal: bool, retry: Option<str>) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
     let recovered = try {
         freemix.persistence.recover_bundle(path, heal)?
     } catch {

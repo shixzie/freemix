@@ -4,7 +4,7 @@ namespace freemix_cli_main
 // endpoint can be selected by an incoming MCP call or by Code Mode.
 priv const AGENT_HELP: str = r#"
 Agents:
-  freemix-cli agent search [QUERY] [--all] [--offset N] [--limit N]
+  freemix-cli agent search [QUERY] [--namespace NAME] [--all] [--schema] [--offset N] [--limit N]
   freemix-cli agent call METHOD [JSON|-] --control 127.0.0.1:PORT
   freemix-cli code --control 127.0.0.1:PORT [--eval PROGRAM]
   freemix-cli mcp --control 127.0.0.1:PORT
@@ -30,7 +30,9 @@ priv struct AgentLaunch {
     access: AgentAccess = AgentAccess {}
     path: str = ""
     text: Option<str> = .None
+    space: str = ""
     all: bool = false
+    schema: bool = false
     offset: u64 = 0
     limit: u64 = 8
 }
@@ -99,6 +101,7 @@ priv fn agent_launch(args: Vec<str>) -> AgentLaunch fails { AgentError } {
         }
         i += 1
         if key == "--all" && mode == .Search { launch.all = true; continue }
+        if key == "--schema" && mode == .Search { launch.schema = true; continue }
         if i >= args.len() { fail agent_usage() }
         let value = args[i]
         i += 1
@@ -118,6 +121,7 @@ priv fn agent_launch(args: Vec<str>) -> AgentLaunch fails { AgentError } {
             },
             "--grant" => agent_grants(mut launch.access, value)?,
             "--eval" if mode == .Execute => launch.text = .Some(value.clone()),
+            "--namespace" if mode == .Search => launch.space = value.clone(),
             "--limit" if mode == .Search => launch.limit = agent_option_number(value, 1, 20)?,
             "--offset" if mode == .Search => launch.offset = agent_option_number(value, 0, 65_535)?,
             _ => fail agent_usage(),
@@ -157,18 +161,18 @@ priv fn agent_once(launch: AgentLaunch) -> std.json.Value needs { AgentTools, st
             args.push("limit", std.json.Value.from_u64(launch.limit))
             args.push("offset", std.json.Value.from_u64(launch.offset))
             args.push("all", .Bool { value: launch.all })
+            args.push("schema", .Bool { value: launch.schema })
+            if !launch.space.is_empty() { args.push("namespace", agent_string(launch.space)) }
             AgentTools.call(AGENT_FIND, args.finish())?
         },
         .Call => {
             let text = agent_input(launch, AGENT_INPUT_BYTES)?
             let bytes = std.bytes.of_str(text)
             let value = std.json.decode_value_bytes(bytes.view_of(), 32) catch { _ => fail agent_bad("args") }
-            args.push("method", agent_string(launch.path))
-            args.push("args", value)
-            AgentTools.call(AGENT_CALL, args.finish())?
+            AgentTools.method(agent_bare(launch.path), value)?
         },
         .Execute => {
-            args.push("code", agent_string(agent_input(launch, 16_384)?))
+            args.push("code", agent_string(agent_input(launch, CODE_MAX_BYTES)?))
             AgentTools.call(AGENT_EXECUTE, args.finish())?
         },
         _ => fail agent_usage(),
@@ -192,7 +196,7 @@ priv fn agent_run(launch: AgentLaunch) -> u8 needs { AgentTools, std.sys.Stdio }
     }
 }
 
-priv fn agent_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+priv fn agent_cli(args: Vec<str>) -> u8 needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let launch = agent_launch(args) catch {
         e => {
             std.sys.Stdio.eprintln(std.json.encode(e))

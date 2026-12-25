@@ -81,10 +81,19 @@ priv fn iso_desk_status(desk: IsoDesk, server: freemix.protocol.ServerIdentity, 
             }
             let sound: Option<freemix.protocol.WireInputId> = .None
             if r.sound is .Some(value) { sound = .Some(freemix.protocol.WireInputId { value }) }
+            let disk: Option<freemix.protocol.RecordingTake> = .None
+            if desk.take > 0 && r.state != "source_missing" {
+                let refused: Option<str> = if r.opened || r.state != "failed" { .None } else {
+                    match r.reason ?? "" { "file_exists" => .Some("file_exists"), "low_space" | "disk_full" => .Some("no_space"), _ => .Some("storage") }
+                }
+                disk = .Some(freemix.protocol.RecordingTake {
+                    number: desk.take, opened: r.opened, refused, synced_ms: r.synced_ms, unsynced_ms: r.unsynced_ms, lost_frames: r.lost_frames,
+                })
+            }
             lanes.push(freemix.protocol.IsoDeskLane {
                 input: freemix.protocol.WireInputId { value: r.input }, sound, state: iso_lane_state(r.state),
                 reason: r.reason.clone(), complete: r.complete, ticks: r.ticks, gaps: r.gaps, silent: r.silent,
-                committed_frames: r.committed_frames, muxed_bytes: r.muxed_bytes, backup: r.backup, space,
+                committed_frames: r.committed_frames, muxed_bytes: r.muxed_bytes, backup: r.backup, space, disk,
             })
         }
     }

@@ -156,7 +156,7 @@ fn parse_hex_channel(hex: str, index: u64) -> Option<u8> {
 
 fn parse_color_text(text: str) -> Option<TitleColor> {
     if text.len() < 4u64 || std.text.byte(text, 0u64) != '#' { return .None }
-    let hex = text[1u64..text.len()].clone()
+    let hex = freemix.types.text_between(text, 1u64, text.len())
     let n = hex.len()
     if n != 3u64 && n != 6u64 && n != 8u64 { return .None }
     let i: u64 = 0u64
@@ -189,7 +189,7 @@ priv fn title_text_decimal(text: str) -> DataDecimal fails { CoercionError } {
         if trimmed.len() == 1u64 || std.text.byte(trimmed, 1u64) == '-' {
             fail CoercionError.InvalidNumber(text.clone())
         }
-        decoded.push(trimmed[1u64..trimmed.len()].clone())
+        decoded.push(freemix.types.text_between(trimmed, 1u64, trimmed.len()))
     } else {
         decoded.push(trimmed.clone())
     }

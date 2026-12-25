@@ -25,7 +25,7 @@ priv fn irc_param(line: IrcLine, at: u64) -> str { if at < line.params.len() { l
 
 priv fn irc_nick(line: IrcLine) -> str {
     let end = std.text.find(line.source, "!") ?? line.source.len()
-    line.source[0..end].clone()
+    freemix.types.text_between(line.source, 0, end)
 }
 
 priv fn irc_unescape(value: str) -> str {
@@ -49,7 +49,7 @@ priv fn irc_cut(text: str) -> (str, str) {
     let at = std.text.find(text, " ") ?? text.len()
     let rest = at
     while rest < text.len() && text.byte(rest) == ' ' { rest += 1 }
-    (text[0..at].clone(), text[rest..].clone())
+    (freemix.types.text_between(text, 0, at), freemix.types.text_from(text, rest))
 }
 
 /// `None` for an empty, oversized or incomplete line.
@@ -58,16 +58,16 @@ pub fn parse_irc_line(text: str) -> Option<IrcLine> {
     let line = IrcLine {}
     let rest = text.clone()
     if rest.starts_with("@") {
-        let (tags, after) = irc_cut(rest[1..].clone())
+        let (tags, after) = irc_cut(freemix.types.text_from(rest, 1))
         for pair in std.text.split(tags, ";") {
             let cut = std.text.find(pair, "=") ?? pair.len()
-            let value: str = if cut < pair.len() { pair[cut + 1..].clone() } else { "" }
-            line.tags.push((pair[0..cut].clone(), irc_unescape(value)))
+            let value: str = if cut < pair.len() { freemix.types.text_from(pair, cut + 1) } else { "" }
+            line.tags.push((freemix.types.text_between(pair, 0, cut), irc_unescape(value)))
         }
         rest = after
     }
     if rest.starts_with(":") {
-        let (source, after) = irc_cut(rest[1..].clone())
+        let (source, after) = irc_cut(freemix.types.text_from(rest, 1))
         line.source = source
         rest = after
     }
@@ -77,7 +77,7 @@ pub fn parse_irc_line(text: str) -> Option<IrcLine> {
     let left = params
     while !left.is_empty() && line.params.len() < 15 {
         if left.starts_with(":") {
-            line.params.push(left[1..].clone())
+            line.params.push(freemix.types.text_from(left, 1))
             break
         }
         let (word, after) = irc_cut(left)
@@ -169,7 +169,7 @@ priv fn chat_message(mut chat: SocialChat, line: IrcLine, now: Timestamp) -> Opt
     // `/me` wraps the text in CTCP ACTION; other CTCP requests are not chat.
     if body.starts_with("\u{1}") {
         if !body.starts_with("\u{1}ACTION ") { return .None }
-        body = std.text.replace(body[8..].clone(), "\u{1}", "")
+        body = std.text.replace(freemix.types.text_from(body, 8), "\u{1}", "")
     }
     let nick = irc_nick(line)
     chat.count += 1

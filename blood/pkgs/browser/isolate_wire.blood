@@ -40,6 +40,9 @@ pub const BROWSER_IN_SPENT: u32 = 5
 pub const BROWSER_IN_LOAD: u32 = 6
 /// The nonce u64 of the ping it answers.
 pub const BROWSER_IN_PONG: u32 = 7
+/// Whether the page's sound is lost u32 (1) or back (0), and a zero u32. Pictures
+/// go on either way. Only from a helper that said AUDIO.
+pub const BROWSER_IN_SOUND: u32 = 8
 
 /// Host to helper. Width, height, rate num, rate den, zoom percent and flags
 /// (1 transparent, 2 audio, 4 interactive, 8 approval by connection is
@@ -113,7 +116,7 @@ priv fn wire_head(bytes: [u8], pixels: u64, max_url: u64) -> WireHead fails { Br
     let n = wire_u32(mut r)?.to_u64()
     wire_zero(mut r)?
     let ok = match kind {
-        1 | 6 | 7 => n == 8,
+        1 | 6 | 7 | 8 => n == 8,
         2 => n == pixels + FRAME_TRAILER,
         3 => n >= AUDIO_HEAD + 8 && n <= AUDIO_HEAD + MAX_BLOCK_FRAMES * 8 && (n - AUDIO_HEAD) % 8 == 0,
         4 => n > ASK_HEAD && n <= ASK_HEAD + max_url + MAX_ASK_ADDRESSES * 17,

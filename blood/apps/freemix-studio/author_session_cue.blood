@@ -221,12 +221,3 @@ priv fn author_cue_send(mut m: CaMount, port: AuthorCuePort, send: Option<CaSend
     let id = author_cue_id(ready)
     if jobs.try_send(.Send { link: port.link.clone(), send: ready.clone() }) is .Err(_) { ca_mount_take(mut m, .Unsent { id }, now_ms) }
 }
-
-/// Call after the worker has ended: drops events nobody took, and the page.
-priv fn author_cue_end(mut m: CaMount, mut port: AuthorCuePort, frames: std.sync.Channel<AuthorCueNews>, now_ms: u64) {
-    while frames.try_recv() is .Ok(_) {}
-    ca_mount_take(mut m, .Offline { problem: ca_fine() }, now_ms)
-    ca_blank(mut m.state)
-    port.link = 0
-    port.told = false
-}

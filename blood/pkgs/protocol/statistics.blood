@@ -8,6 +8,8 @@ pub const MAX_STATISTICS_ROWS: u64 = 160
 pub const MAX_STATISTICS_ENCODERS: u64 = 64
 /// Alerts that the daemon remembers for this run.
 pub const MAX_ALERT_HISTORY: u64 = 200
+/// Alerts of earlier runs in one page.
+pub const MAX_PAST_ALERTS: u64 = 100
 /// Bytes of one part of a bundle, before base64.
 pub const MAX_SUPPORT_PART_BYTES: u64 = 30 * 1_024
 pub const MAX_SUPPORT_TOTAL_BYTES: u64 = 4 * 1_024 * 1_024
@@ -118,6 +120,10 @@ pub fn default_alert_rule(rule: HealthAlertRule) -> AlertRuleConfig {
         // More than a frame. A minute after the last one it resolves.
         .TimecodeJump => alert_row(rule, .Warning, 1_500, 0, 0),
         .OmtAddressClaimed => alert_row(rule, .Warning, 1_000, 0, 0),
+        // Three seconds, resolved with one. The recording is still whole then.
+        .RecordingBehind => alert_row(rule, .Warning, 3_000, 1_000, 0),
+        // Resolved by the next take.
+        .RecordingGap => alert_row(rule, .Critical, 1_000, 0, 0),
     }
 }
 
@@ -144,12 +150,24 @@ pub struct AlertWebhookStatus {
     pub last_error: Option<str> = .None
 }
 
+/// An announcement as the station's file keeps it, with the time of day.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PastAlert {
+    pub at_unix_ms: u64
+    pub rule: HealthAlertRule
+    pub severity: HealthSeverity
+    pub kind: HealthNotificationKind
+    pub value_milli: Option<i64>
+}
+
 @derive(Eq, Show, std.Json)
 pub struct AlertPage {
     pub health: DaemonHealth
     pub rules: Vec<AlertRuleConfig>
-    /// Oldest first. Kept in memory: a restart begins an empty one.
+    /// This run's, oldest first.
     pub history: Vec<HealthNotification>
+    /// Those of earlier runs, oldest first. Only with the station's alert file.
+    @std.Json(omit_empty: true) pub past: Vec<PastAlert> = []
     /// Edits are written to the station's alert file. Without one they last
     /// until the daemon ends.
     pub saved: bool
@@ -262,7 +280,7 @@ pub fn StatisticsMessage.validate(m: StatisticsMessage) fails { WireError } {
         },
         .Alerts(page) => {
             if !page.health.is_valid() { fail bad_statistics("health") }
-            if page.rules.len() > HEALTH_ALERT_RULE_COUNT || page.history.len() > MAX_ALERT_HISTORY { fail bad_statistics("history") }
+            if page.rules.len() > HEALTH_ALERT_RULE_COUNT || page.history.len() > MAX_ALERT_HISTORY || page.past.len() > MAX_PAST_ALERTS { fail bad_statistics("history") }
             for i in 0..page.rules.len() {
                 if !page.rules[i].is_valid() || (i > 0 && page.rules[i].rule <= page.rules[i - 1].rule) { fail bad_statistics("rules") }
             }

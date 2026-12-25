@@ -1,7 +1,74 @@
 namespace freemixd_main
 
+priv struct RltKept { limiter: freemix.true_peak.OutputLimiter, sound: Vec<f32> = [] }
+
+/// A recorder's sink whose limiter goes on from file to file. With `limits` the meter may read its sound.
+priv layer RltSink(limits: bool): freemix.live_sink.Sinks {
+    let kept: std.sync.Mutex<Vec<RltKept>> = std.sync.Mutex.new([])
+    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+    fn open(spec: freemix.live_sink.SinkSpec) -> freemix.live_sink.SinkHandle fails { freemix.live_sink.SinkError } { freemix.live_sink.SinkHandle { id: 1 } }
+    fn push(_handle: freemix.live_sink.SinkHandle, _rgba: [u8], master: [f32]) -> freemix.live_sink.PushOutcome fails { freemix.live_sink.SinkError } {
+        kept.with { mut all =>
+            if all.is_empty() { all.push(RltKept { limiter: freemix.true_peak.OutputLimiter.new(.Some(-1.0)) }) }
+            all[0].limiter.process(master, mut all[0].sound)
+        }
+        .Queued
+    }
+    fn limited(_handle: freemix.live_sink.SinkHandle, mut into: Vec<f32>) -> bool {
+        if limits { kept.with { all => into = all[0].sound.clone() } }
+        limits
+    }
+    fn set_ceilings(_rows: [freemix.live_sink.SinkCeiling]) {}
+    fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
+    fn status(_handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+    fn log(_handle: freemix.live_sink.SinkHandle) -> str fails { freemix.live_sink.SinkError } { "" }
+    fn stop(_handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {}
+    fn abort(_handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {}
+    fn reap(_handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkReport fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+}
+
+/// Two takes, far over the ceiling at their ends, and what the meter says of each.
+priv fn rlt_takes() -> Vec<RecordingLoudness> needs { freemix.live_sink.Sinks } {
+    let out: Vec<RecordingLoudness> = []
+    let .Ok(d) = (try local_test_recorder(1, "/safe", false)) else { return out }
+    d.spec.ceiling_millidb = .Some(-1_000)
+    d.handle = .Some(freemix.live_sink.SinkHandle { id: 1 })
+    for take in 0..2u64 {
+        new_record_take(mut d)
+        for tick in 0..250u64 {
+            let block: Vec<f32> = []
+            let peak = if tick < 100 || tick > 200 { 1.9 - take.to_f64() * 0.4 } else { 0.2 }
+            for i in 0..1_920u64 {
+                let v = (peak * std.f64.sin(2.0 * 3.141592653589793 * 11_025.0 * (tick * 1_920 + i).to_f64() / 48_000.0)).to_f32()
+                block.push(v)
+                block.push(v * 0.5)
+            }
+            let _ = try freemix.live_sink.Sinks.push(freemix.live_sink.SinkHandle { id: 1 }, [], block)
+            record_loudness(mut d, block)
+        }
+        read_record_loudness(mut d)
+        if d.status.loudness is .Some(row) { out.push(row) }
+    }
+    out
+}
+
+priv fn rlt_near(a: Option<f64>, b: Option<f64>) -> bool { a is .Some(x) && b is .Some(y) && std.f64.abs(x - y) <= 0.1 }
+
+test "loudness: reading the sound that the recorder limited gives what limiting it again gave, from the start of each take" {
+    let again: Vec<RecordingLoudness> = []
+    let read: Vec<RecordingLoudness> = []
+    provide { RltSink(false) } { again = rlt_takes() }
+    provide { RltSink(true) } { read = rlt_takes() }
+    assert again.len() == 2 && read.len() == 2
+    assert again[0] == read[0]
+    // The recorder's limiter still recovers from the take before, and the file has that sound; the meter's own began anew.
+    // 0.03 LU in the integrated value here, and one step of 0.05 LU in the range.
+    assert rlt_near(again[1].integrated_lufs, read[1].integrated_lufs) && rlt_near(again[1].range_lu, read[1].range_lu)
+    assert rlt_near(again[1].max_true_peak_dbtp, read[1].max_true_peak_dbtp)
+}
+
 /// A second of a 1 kHz sine at `peak` on both sides, in ticks of 40 ms.
-priv fn rlt_play(mut d: Destination, seconds: u64, peak: f64) {
+priv fn rlt_play(mut d: Destination, seconds: u64, peak: f64) needs { freemix.live_sink.Sinks } {
     for tick in 0..seconds * 25 {
         let block: Vec<f32> = []
         for i in 0..1_920u64 {
@@ -14,22 +81,24 @@ priv fn rlt_play(mut d: Destination, seconds: u64, peak: f64) {
 }
 
 test "loudness: a recorder reports its own take, and the next take begins anew" {
-    let d = local_test_recorder(1, "/safe", false)?
-    assert d.status.loudness.is_none()
-    // EBU 3341: a stereo sine of -23 dBFS reads -23 LUFS.
-    rlt_play(mut d, 20, 0.0707945784)
-    read_record_loudness(mut d)
-    let .Some(first) = d.status.loudness else { assert false; return }
-    assert first.integrated_lufs is .Some(lufs) && lufs > -23.1 && lufs < -22.9
-    assert first.max_true_peak_dbtp is .Some(peak) && peak > -23.4 && peak < -22.8
-    // Silence is below the gate.
-    rlt_play(mut d, 20, 0.0)
-    read_record_loudness(mut d)
-    assert d.status.loudness is .Some(held) && held.integrated_lufs is .Some(lufs) && lufs > -23.1 && lufs < -22.9
-    new_record_take(mut d)
-    assert d.status.loudness.is_none() && d.loudness.is_none()
-    rlt_play(mut d, 10, 0.0223872114)
-    assert d.status.loudness is .Some(next) && next.integrated_lufs is .Some(quiet) && quiet > -33.1 && quiet < -32.9
+    provide { RltSink(false) } {
+        let d = local_test_recorder(1, "/safe", false)?
+        assert d.status.loudness.is_none()
+        // EBU 3341: a stereo sine of -23 dBFS reads -23 LUFS.
+        rlt_play(mut d, 20, 0.0707945784)
+        read_record_loudness(mut d)
+        let .Some(first) = d.status.loudness else { assert false; return }
+        assert first.integrated_lufs is .Some(lufs) && lufs > -23.1 && lufs < -22.9
+        assert first.max_true_peak_dbtp is .Some(peak) && peak > -23.4 && peak < -22.8
+        // Silence is below the gate.
+        rlt_play(mut d, 20, 0.0)
+        read_record_loudness(mut d)
+        assert d.status.loudness is .Some(held) && held.integrated_lufs is .Some(lufs) && lufs > -23.1 && lufs < -22.9
+        new_record_take(mut d)
+        assert d.status.loudness.is_none() && d.loudness.is_none()
+        rlt_play(mut d, 10, 0.0223872114)
+        assert d.status.loudness is .Some(next) && next.integrated_lufs is .Some(quiet) && quiet > -33.1 && quiet < -32.9
+    }
 }
 
 /// What FFmpeg's `ebur128` says after one step of 100 ms.

@@ -180,7 +180,7 @@ priv fn batch_valid(items: [WireBatchInput]) -> bool {
     if items.is_empty() || items.len() > MAX_BATCH_IMPORT_ITEMS { return false }
     for i in 0..items.len() {
         let row = items[i]
-        if row.input.value == 0 || !valid_label(row.name, 128) || row.category == .Some(0) || row.source is .Scene { .. } { return false }
+        if row.input.value == 0 || !valid_label(row.name, 128) || row.category == .Some(0) || row.source is .Scene { .. } | .Virtual { .. } { return false }
         if !source_valid(row.source) && !(row.source is .Media { uri } && valid_import_path(uri)) { return false }
         for j in 0..i { if items[j].input == row.input || items[j].name == row.name { return false } }
     }

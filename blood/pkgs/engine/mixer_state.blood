@@ -15,6 +15,9 @@ pub fn saved_mixer_state(show: ShowState) -> Option<freemix.model.MixerState> {
         }
     }
     for row in show.inputs {
+        if !row.strip.levels.is_unity() {
+            state.levels.push(freemix.model.MixerInputLevels { input: row.id, levels: row.strip.levels })
+        }
         // A default record is no override: the strip runs its saved rack.
         let dsp = row.strip.dsp
         if dsp == EngineStripDsp.default() { continue }
@@ -42,6 +45,10 @@ priv fn restore_mixer_state(mut show: ShowState, saved: Option<freemix.model.Mix
         let .Some(i) = show.bus_index(row.bus) else { continue }
         show.buses[i].gain_millidb = row.fader.gain_millidb
         show.buses[i].muted = row.fader.muted
+    }
+    for row in state.levels {
+        let .Some(i) = show.input_index(row.input) else { continue }
+        show.inputs[i].strip.levels = row.levels
     }
     for row in state.dsp {
         let .Some(i) = show.input_index(row.input) else { continue }

@@ -124,8 +124,9 @@ priv fn reel_rig(count: u64) -> ReelRig needs { InputQueue, TimedImageQueue, fre
         p.input_audio_strips.push(move strip)
         std.sys.Fs.write_atomic("show/assets/s${n}.mov", b"sample")?
     }
-    p.secondary_mixes = [freemix.model.SecondaryMixConfig { number: 12, name: "Upper",
-        program: .Input { input: p.inputs[0].id }, preview: .Some(.Input { input: p.inputs[1].id }) }]
+    let numbers: Vec<freemix.model.MixBankIndex> = [2, 3, 4, 5, 6, 7, 8, 12]
+    p.secondary_mixes = numbers.map { number => freemix.model.SecondaryMixConfig { number, name: "Upper",
+        program: .Input { input: p.inputs[0].id }, preview: .Some(.Input { input: p.inputs[1].id }) } }
     let show = freemix.engine.from_project(p)?
     show.switcher.stinger_on_next_tick = true
     let live = test_roster(p)?
@@ -211,8 +212,19 @@ test "stinger paging: eight 1080p clips of two seconds load within the bound and
             reel_tick(mut r, 1)
             assert r.show.switcher.mixes[0].transition.is_none() && reel_late(r, slot) == 0
         }
-        // One take on air at a time adds its ring and queue.
-        assert ReelBench.most() == 8 * (8 * PAGED_BYTES + sound) + 9 * PAGED_BYTES
+        // What the takes held on their way is not taken from the inputs.
+        assert ReelBench.most() == 8 * (8 * PAGED_BYTES + sound)
+        // All eight at once, each on its own mix.
+        assert reel_settle(mut r, 8)
+        for slot in 0..8u8 { reel_fire(mut r, slot + 1, slot + 1) }
+        for n in 0..60u64 {
+            reel_tick(mut r, 1)
+            assert r.live.stingers.roll.bytes == 8 * 9 * PAGED_BYTES && r.live.stingers.roll.bytes <= STINGER_PASS_LIMIT
+            for slot in 0..8u64 { assert reel_shown(r, slot, n) == (n, 1u8, slot.to_u8()) }
+        }
+        reel_tick(mut r, 1)
+        assert ReelBench.most() == 8 * (8 * PAGED_BYTES + sound) && r.live.stingers.roll.bytes == 0
+        for slot in 0..8u64 { assert reel_late(r, slot) == 0 }
         close_stingers(mut r.live.stingers, mut r.live.video)
         assert r.live.stingers.bytes == 0 && r.live.stingers.roll.bytes == 0 && r.live.stingers.roll.count == 0
     } }

@@ -1,0 +1,98 @@
+namespace freemix_studio_main
+
+// `freemix-studio try-input WORD`: what `freemix.vetting.FileTrial` starts. It does with the bytes what this program would do.
+
+/// None: not this command.
+pub fn try_input_command(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, freemix.vetting.VetSys } {
+    if args.is_empty() || args[0] != freemix.vetting.VET_COMMAND { return .None }
+    let word = if args.len() == 2 { args[1].clone() } else { "" }
+    let unit = trial_unit(word)
+    if unit.is_empty() {
+        std.sys.Stdio.eprintln("freemix-studio: try-input is for the program's own use")
+        return .Some(2)
+    }
+    let .Some(bytes) = freemix.vetting.vet_input(freemix.vetting.vet_is_whole(word)) else { return .Some(3) }
+    let walked = trial_read(word, bytes.view_of())
+    freemix.vetting.vet_say(bytes.len(), if walked is .Some(n) { freemix.vetting.VetWork.done(unit, n) } else { freemix.vetting.VetWork.refused(unit) })
+    .Some(0)
+}
+
+/// What a reader counts, or "" for a word without one.
+priv fn trial_unit(word: str) -> str {
+    match word {
+        "project" => "records", "svg" => "layers", "cdl" => "corrections", "surface" => "devices",
+        "keys" => "keys", "settings" => "entries", "catalogue" => "messages", _ => "",
+    }
+}
+
+/// None if the reader refuses it.
+priv fn trial_read(word: str, bytes: [u8]) -> Option<u64> needs { std.sys.Fs } {
+    if word == "project" { return trial_project(bytes) }
+    if word == "catalogue" { return freemix.vetting.vet_catalogue(bytes) }
+    if word == "svg" {
+        let read = tpl_svg_parts(bytes, 1920, 1080)
+        return if read.why.is_empty() { .Some(read.parts.len()) } else { .None }
+    }
+    let text = freemix.vetting.vet_text(bytes)?
+    match word {
+        "cdl" => {
+            let .Ok(found) = (try freemix.color.read_cdl_file(text)) else { return .None }
+            .Some(found.len())
+        }
+        "surface" => {
+            let .Ok(document) = (try freemix.automation.SurfaceDocument.read(text)) else { return .None }
+            if (try document.plan()).is_err() { return .None }
+            .Some(document.devices().len())
+        }
+        "keys" => {
+            let .Ok(map) = (try freemix.automation.Keymap.read(text)) else { return .None }
+            .Some(map.bindings.len())
+        }
+        _ => {
+            let .Ok(file) = (try freemix.studio.settings_read(text)) else { return .None }
+            .Some(file.shortcuts.len() + file.console.len())
+        }
+    }
+}
+
+/// What the launcher reads of a project, on a copy in memory. Counts the inputs and the records of the journal.
+priv fn trial_project(bytes: [u8]) -> Option<u64> needs { std.sys.Fs } {
+    provide { std.sys.MemFs } {
+        if !((try freemix.vetting.vet_unpack(bytes)) is .Ok(true)) { return .None }
+        // `check_project` without its locks, which this disk in memory does not have.
+        let seen = freemix.persistence.recover_bundle(freemix.vetting.VET_ROOT, false) catch { _ => return .None }
+        let _ = freemix.persistence.media_references(seen.realized_project())
+        let records = if (try freemix.persistence.scan_journal(freemix.vetting.VET_ROOT)) is .Ok(journal) { journal.records.len() } else { 0 }
+        .Some(seen.project.inputs.len() + records)
+    }
+}
+
+/// Opens a file as this program does, and says why it did not, or "". For the probe on Linux, where Studio has no windows.
+pub fn studio_opens(word: str, path: str) -> str needs { std.sys.Host, std.os.Libc, freemix.vetting.FileTrial } {
+    match word {
+        "project" => {
+            let done = run_project_disk(ProjectCommand { action: .Run { task: .Open { project: path.clone() } } })
+            if done.exit_code == 0 { "" } else { done.stderr.clone() }
+        }
+        "svg" => tpl_svg_open(path, 1920, 1080).why.clone(),
+        "cdl" => gb_cdl_read(path).why.clone(),
+        "surface" => surface_file_problem(path[0..std.text.rfind(path, "/") ?? 0].clone(), path),
+        "keys" => {
+            let seen = ""
+            match keys_work("/", mut seen, .Import(path.clone())) { .Imported(.Ok(_)) => "", .Imported(.Err(why)) => why.clone(), _ => "no answer" }
+        }
+        "settings" => match settings_io(.Open { path: path.clone() }) { .Opened(.Ok(_)) => "", .Opened(.Err(why)) => why.clone(), _ => "no answer" }
+        "catalogue" => if guidance_files(.Some(path.clone())).files.is_empty() { "no language" } else { "" },
+        _ => "no such reader",
+    }
+}
+
+/// The words of the refusal, for texts that hold both languages.
+priv fn trial_words(fault: freemix.vetting.VetFault) -> str {
+    match fault {
+        .Crashed => "This file made the checker fail; it was not loaded. / Este archivo hizo fallar al comprobador; no se cargó.",
+        .TooSlow => "This file took the checker too long; it was not loaded. / El comprobador tardó demasiado con este archivo; no se cargó.",
+        .Busy => "Too many files are being checked; try again shortly. / Se están comprobando demasiados archivos; inténtelo de nuevo en breve.",
+        .NoChecker => "The checker could not be started; the file was not loaded. / No se pudo iniciar el comprobador; el archivo no se cargó.",
+    }
+}

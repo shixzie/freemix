@@ -1,0 +1,98 @@
+namespace freemix.sound_port
+
+// A scripted server at the other end of a real socket. What a real one does is in tools/e2e/sound_port.sh.
+
+priv fn say(p: freemix.devices.PipewirePort, id: u64, opcode: u64, mut w: freemix.io.PipewireWriter)
+    needs { freemix.devices.PipewireSys } fails { freemix.devices.PipewireSysError } {
+    w.end()
+    let _ = p.send(freemix.io.pipewire_frame(id, opcode, 0, w.bytes, 0), [])?
+}
+
+priv fn row(numbers: [u64]) -> freemix.io.PipewireWriter {
+    let w = freemix.io.PipewireWriter {}
+    w.begin()
+    for n in numbers { w.int(n) }
+    w
+}
+
+priv fn object(p: freemix.devices.PipewirePort, id: u64, kind: str, props: [(str, str)])
+    needs { freemix.devices.PipewireSys } fails { freemix.devices.PipewireSysError } {
+    let w = row([id, 0])
+    w.text("PipeWire:Interface:${kind}")
+    w.int(3)
+    w.pairs(props)
+    say(p, 2, 0, mut w)?
+}
+
+priv fn setting(p: freemix.devices.PipewirePort, key: str, value: str)
+    needs { freemix.devices.PipewireSys } fails { freemix.devices.PipewireSysError } {
+    let w = row([0])
+    w.text(key)
+    w.text("Spa:String:JSON")
+    w.text(value)
+    // The first object that the client makes.
+    say(p, 3, 0, mut w)?
+}
+
+test "sound ports: devices, defaults and hot-plug of a scripted server, in order and once each" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host } { provide { std.sys.Unix.Live, Native } {
+        let (a, b) = std.sys.Unix.pair_nonblocking()?
+        let one = std.os.into_raw(move a)
+        let two = std.os.into_raw(move b)
+        let w = linux_begin(freemix.devices.pipewire_adopt(one, [("application.name", "test")])?)
+        let server = freemix.devices.pipewire_port(two)?
+        let out: Vec<Change> = []
+        SoundPorts.turn(mut w, 0, mut out)?
+        assert out.is_empty()
+
+        object(server, 40, "Node", [("node.name", "mic"), ("node.description", "Desk mic"), ("media.class", "Audio/Source")])?
+        object(server, 41, "Node", [("node.name", "box"), ("media.class", "Audio/Duplex")])?
+        object(server, 42, "Node", [("node.name", "a\nb"), ("media.class", "Audio/Sink")])?
+        object(server, 43, "Node", [("node.name", "player"), ("media.class", "Stream/Output/Audio")])?
+        object(server, 44, "Metadata", [("metadata.name", "default")])?
+        say(server, 0, 1, mut row([0, 1]))?
+        SoundPorts.turn(mut w, 1000, mut out)?
+        assert out == [
+            Change.Appeared(Endpoint { number: 1, id: "pipewire:mic", side: .Input, label: "Desk mic" }),
+            Change.Appeared(Endpoint { number: 2, id: "pipewire:box", side: .Input, label: "box" }),
+            Change.Appeared(Endpoint { number: 3, id: "pipewire:box", side: .Output, label: "box" }),
+        ]
+        assert w.unnamed == 1
+
+        out = []
+        setting(server, "default.audio.sink", "{\"name\":\"box\"}")?
+        setting(server, "default.audio.sink", "{ \"name\": \"box\" }")?
+        setting(server, "default.audio.source", "not json")?
+        say(server, 0, 1, mut row([0, 2]))?
+        SoundPorts.turn(mut w, 1000, mut out)?
+        assert out == [Change.Default { side: .Output, id: .Some("pipewire:box") }, Change.Settled]
+
+        // The number 41 goes to another device, and the server says so without a farewell to the first.
+        out = []
+        say(server, 2, 1, mut row([40]))?
+        object(server, 41, "Node", [("node.name", "mic"), ("media.class", "Audio/Source/Virtual")])?
+        say(server, 2, 1, mut row([44]))?
+        SoundPorts.turn(mut w, 1000, mut out)?
+        assert out == [
+            Change.Vanished { number: 1, id: "pipewire:mic" },
+            Change.Vanished { number: 2, id: "pipewire:box" },
+            Change.Vanished { number: 3, id: "pipewire:box" },
+            Change.Appeared(Endpoint { number: 4, id: "pipewire:mic", side: .Input, label: "mic" }),
+            Change.Default { side: .Output, id: .None },
+        ]
+
+        out = []
+        server.shut()
+        assert (try SoundPorts.turn(mut w, 1000, mut out)) is .Err(.Lost)
+        SoundPorts.close(mut w)
+        assert (try SoundPorts.turn(mut w, 0, mut out)) is .Err(.Lost)
+        SoundPorts.close(mut w)
+    } }
+}
+
+test "sound ports: a GUID has the bytes that Windows expects" {
+    // IID_IUnknown is 00000000-0000-0000-C000-000000000046; the other one shows the order of each part.
+    assert guid(0, 0, 0, 0xc000_0000_0000_0046) == [0u8, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46]
+    assert guid(0x0102_0304, 0x0506, 0x0708, 0x090a_0b0c_0d0e_0f10) == [4u8, 3, 2, 1, 6, 5, 8, 7, 9, 10, 11, 12, 13, 14, 15, 16]
+}

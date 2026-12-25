@@ -8,12 +8,12 @@ priv const SR_FILE: str = "{\"version\":1,\"devices\":[{\"id\":\"desk\",\"midi\"
 /// Frames of the show, each followed by one turn of the reactor.
 priv struct SrRun { frame: u64 = 0, start_ms: u64 }
 
-priv fn sr_step(mut r: SrRun) needs { DaemonMaintenance, ControlSurface, freemix.server.ReplayHost, std.sys.Clock } {
+priv fn sr_step(mut r: SrRun) needs { DaemonMaintenance, ControlSurface, freemix.server.ShowHost, std.sys.Clock } {
     r.frame += 1
     let now = r.start_ms + r.frame * 33
     let _ = DaemonMaintenance.tick(r.frame, now)
     ControlSurface.poll_once(now)
-    let _ = freemix.server.ReplayHost.completed(now)
+    let _ = freemix.server.ShowHost.completed(now)
     std.sys.Clock.sleep(std.time.millis(33))
 }
 
@@ -51,11 +51,11 @@ test "replay surface: a wheel jogs and shuttles the real deck without touching t
         let surface = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(SR_FILE)?), run: 5 }
         let journal = freemix.persistence.journal_path(root)
         provide { freemix.process.Processes.Posix, freemix.live_replay.ReplayDesk.Live(c.clone()) } {
-            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
                 freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
                 let live = prepare_media(mut core, options)?
                 live.replay = .Some(move session)
-                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
+                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
                     provide { ControlSurface.Live(surface) } {
                         assert ControlSurface.open()? == 1
                         let trouble = scope {
@@ -78,7 +78,7 @@ test "replay surface: a wheel jogs and shuttles the real deck without touching t
 /// The operator's part. Returns what went wrong, because the worker must be
 /// stopped before a test may fail.
 priv fn sr_ride(journal: str, deck: freemix.types.InputId) -> str
-    needs { DaemonMaintenance, ControlSurface, SurfaceReplay, SurfaceShow, SuMidi, freemix.server.ReplayHost, std.sys.Clock, std.sys.Fs } {
+    needs { DaemonMaintenance, ControlSurface, SurfaceReplay, SurfaceShow, SuMidi, freemix.server.ShowHost, std.sys.Clock, std.sys.Fs } {
     let r = SrRun { start_ms: std.sys.Clock.now() / 1_000_000 }
     for _ in 0..6 { sr_step(mut r) }
     sr_press(1)

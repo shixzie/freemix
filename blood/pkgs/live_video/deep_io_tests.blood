@@ -103,13 +103,13 @@ priv fn dio_record(clip: str, path: str, encoder: freemix.live_sink.SinkEncoder,
             let block = freemix.live_source.Sources.read(from, 1920)?
             if block.state is .Failed { .. } { fail freemix.live_source.SourceError.Empty }
             if block.image is .Some(image) {
-                assert image.format.pixel == (if linear { freemix.types.PixelFormat.Ayuv64 } else { .Rgba8 })
+                assert image.format.pixel == (if linear { freemix.types.PixelFormat.P010 } else { .Rgba8 })
                 // The reader changes no code of the file.
                 if linear {
                     for x in 0..DIO_W {
-                        let y = std.bytes.load_u32_le(image.data, (40 * DIO_W + x) * 8)
-                        assert y & 65_535 == 65_535 && (y >> 16).to_i64() == dio_code(x) * 64
-                        assert std.bytes.load_u32_le(image.data, (40 * DIO_W + x) * 8 + 4) == 0x8000_8000
+                        let at = (40 * DIO_W + x) * 2
+                        assert image.data[at].to_i64() + image.data[at + 1].to_i64() * 256 == dio_code(x) * 64
+                        assert std.bytes.load_u32_le(image.data, (DIO_H * DIO_W + 20 * DIO_W + x / 2 * 2) * 2) == 0x8000_8000
                     }
                 }
                 sources.push(freemix.render.SourceFrame.new(2, image.clone()))
@@ -176,7 +176,7 @@ priv fn dio_measure(luma: [i64]) -> (u64, f64, f64) {
 }
 
 test "deep io: a 10-bit file crosses a linear show into 10-bit recordings, and an 8-bit show keeps 256 levels" {
-    provide { DeepIoHost } { provide { freemix.process.Processes.Posix } { provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+    provide { DeepIoHost } { provide { freemix.process.Processes.Posix } { provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
         let must = std.sys.Env.var("FM_REQUIRE_FFMPEG") == .Some("1")
         let caps = freemix.live_sink.Sinks.probe() catch { _ => {
             assert !must

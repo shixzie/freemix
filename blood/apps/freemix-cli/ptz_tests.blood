@@ -85,7 +85,7 @@ priv fn zt_carry(mut p: ZtState, cmd: freemix.protocol.PtzCommand, who: u64) -> 
                 if why.is_none() && serial <= c.row.serial { why = .Some(.Stale) }
                 why
             }
-            .Recall { target, .. } | .Focus { target, .. } | .Store { target, .. } | .Clear { target, .. } => zt_target(p, c, target, who),
+            .Recall { target, .. } | .Home { target } | .Place { target, .. } | .Focus { target, .. } | .Store { target, .. } | .Clear { target, .. } => zt_target(p, c, target, who),
         }
         if fault.is_some() { return fault }
         match cmd {

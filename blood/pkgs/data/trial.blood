@@ -84,14 +84,14 @@ priv fn trial_pack(format: ProviderFormat, bytes: [u8]) -> Option<Vec<u8>> {
 }
 
 /// The other process parses here what [[ProviderTrial]] was given. The rows are
-/// dropped; that it ends well is the whole answer.
-pub fn try_provider_payload(packed: [u8]) {
-    if packed.len < 4 { return }
+/// dropped; their number is the answer, or None if they were refused.
+pub fn try_provider_payload(packed: [u8]) -> Option<u64> {
+    if packed.len < 4 { return .None }
     let size = std.bytes.load_u32_be(packed, 0).to_u64()
-    if size > packed.len - 4 { return }
-    let note = std.json.decode_bytes<TrialNote>(packed[4..4 + size]) catch { _ => return }
-    let .Some(format) = trial_format(note) else { return }
-    let _ = try provider_parse(format, .None, packed[4 + size..packed.len])
+    if size > packed.len - 4 { return .None }
+    let note = std.json.decode_bytes<TrialNote>(packed[4..4 + size]) catch { _ => return .None }
+    let .Some(format) = trial_format(note) else { return .None }
+    if (try provider_parse(format, .None, packed[4 + size..packed.len])) is .Ok(table) { .Some(table.rows.len()) } else { .None }
 }
 
 /// Parses after the trial, where the format has one.

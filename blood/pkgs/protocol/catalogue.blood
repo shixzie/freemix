@@ -7,6 +7,65 @@ pub struct WireImportItem {
     pub uri: str
 }
 
+/// Pixels of the project's picture. `x` and `y` may lie outside it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct WirePicturePlace { pub x: i32, pub y: i32, pub width: u32, pub height: u32 }
+
+/// Where the camera behind a virtual input stands for it, in the camera's own
+/// units, as `PtzDeskPosition`. It moves there when the input comes to Preview
+/// and the camera is not on air.
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireCameraPlace {
+    None
+    At { pan: i32, tilt: i32, zoom: Option<i32> }
+}
+
+/// How a virtual input shows its source. What is absent stays as it is. A crop,
+/// a place or a mask without width and height takes it away again.
+@derive(Eq, Show, std.Json)
+pub struct WireInputLook {
+    @std.Json(omit_empty: true) pub crop: Option<WireLayerCrop> = .None
+    @std.Json(omit_empty: true) pub place: Option<WirePicturePlace> = .None
+    @std.Json(omit_empty: true) pub effects: Option<Vec<WireLayerEffect>> = .None
+    /// Hides what is outside it and moves nothing. It lies in the cropped picture.
+    @std.Json(omit_empty: true) pub mask: Option<WireLayerMask> = .None
+    /// 0 is clear and 255 solid.
+    @std.Json(omit_empty: true) pub opacity: Option<u8> = .None
+    @std.Json(omit_empty: true) pub camera: Option<WireCameraPlace> = .None
+}
+
+/// How a slideshow goes on. What is absent stays as it is.
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireSlidePace {
+    @std.Json(omit_empty: true) pub transition: Option<WireSlideTransition> = .None
+    @std.Json(omit_empty: true) pub transition_frames: Option<u32> = .None
+    @std.Json(omit_empty: true) pub slide_frames: Option<u32> = .None
+    @std.Json(omit_empty: true) pub thumbnails: Option<WireSlideThumbnails> = .None
+}
+
+pub const MAX_PICTURE_PLACE: u32 = 65_536
+
+priv fn look_valid(look: WireInputLook) -> bool {
+    if look.crop.is_none() && look.place.is_none() && look.effects.is_none() && look.opacity.is_none() && look.mask.is_none() &&
+        look.camera.is_none() { return false }
+    if look.crop is .Some(c) && (c.width == 0) != (c.height == 0) { return false }
+    if look.camera is .Some(.At { pan, tilt, zoom }) && !ptz_place_valid(pan, tilt, zoom) { return false }
+    if look.mask is .Some(m) && (m.width == 0) != (m.height == 0) { return false }
+    if look.place is .Some(p) {
+        let most = MAX_PICTURE_PLACE.to_i32()
+        if (p.width == 0) != (p.height == 0) || p.width > MAX_PICTURE_PLACE || p.height > MAX_PICTURE_PLACE ||
+            p.x < -most || p.x > most || p.y < -most || p.y > most { return false }
+    }
+    if look.effects is .Some(effects) { return (try check_scene_effects(effects)).is_ok() }
+    true
+}
+
+priv fn pace_valid(p: WireSlidePace) -> bool {
+    if p.slide_frames is .Some(n) && (n == 0 || n > MAX_SLIDESHOW_FRAMES) { return false }
+    if p.transition_frames is .Some(n) && n > MAX_SLIDESHOW_TRANSITION_FRAMES { return false }
+    p.transition.is_some() || p.transition_frames.is_some() || p.slide_frames.is_some() || p.thumbnails.is_some()
+}
+
 @derive(Eq, Show, std.Json)
 pub enum InputCommand {
     Create { input: WireInputId, name: str, source: WireInputSource }
@@ -26,6 +85,13 @@ pub enum InputCommand {
     /// Every row becomes an input, in one edit, or none does.
     Batch { items: Vec<WireBatchInput> }
     Remove { inputs: Vec<WireInputId> }
+    /// Only for a virtual input.
+    Look { input: WireInputId, look: WireInputLook }
+    /// Shows an input whole frames late. Its sound comes along where the daemon
+    /// keeps a history of the input (`--live-delay`), and otherwise does not wait.
+    Delay { input: WireInputId, frames: u32 }
+    /// Only for a slideshow.
+    Slides { input: WireInputId, pace: WireSlidePace }
 }
 
 pub fn InputCommand.token(cmd: InputCommand) -> str {
@@ -44,6 +110,9 @@ pub fn InputCommand.token(cmd: InputCommand) -> str {
         .Import { .. } => "input_import_batch",
         .Batch { .. } => "input_batch_add",
         .Remove { .. } => "inputs_remove",
+        .Look { .. } => "input_look_set",
+        .Delay { .. } => "input_video_delay_set",
+        .Slides { .. } => "input_slides_set",
     }
 }
 
@@ -93,6 +162,7 @@ priv fn source_valid(source: WireInputSource) -> bool {
         .Generator { tone_hz: .Some(hz), .. } => hz >= 1 && hz <= 20_000,
         .Generator { .. } | .Replay | .ProgramFeed | .PreviewFeed => true,
         .Scene { scene } => scene.value != 0,
+        .Virtual { input } => input.value != 0,
         .Admitted { admission } => admission != 0,
         .Image { uri } | .Media { uri } => uri.starts_with("asset://") && valid_label(uri, MAX_INPUT_SOURCE_BYTES),
         .Sequence { config } => config.is_valid(),
@@ -126,12 +196,16 @@ pub fn valid_import_path(uri: str) -> bool {
 
 pub fn InputCommand.validate(cmd: InputCommand) fails { WireError } {
     let valid = match cmd {
+        .Create { input, source: .Virtual { input: of }, .. } if input == of => false,
         .Create { input, name, source } => input.value != 0 && valid_label(name, 128) && source_valid(source),
         .Rename { input, name } => input.value != 0 && valid_label(name, 128),
         .Duplicate { source, input, name } => source.value != 0 && input.value != 0 && source != input &&
             (name.is_none() || (name is .Some(label) && valid_label(label, 128))),
         // Scenes may already show this input, so it can never become one.
-        .Replace { source: .Scene { .. }, .. } => fail catalogue_error("source"),
+        .Replace { source: .Scene { .. } | .Virtual { .. }, .. } => fail catalogue_error("source"),
+        .Look { input, look } => input.value != 0 && look_valid(look),
+        .Delay { input, frames } => input.value != 0 && frames <= MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES,
+        .Slides { input, pace } => input.value != 0 && pace_valid(pace),
         .Replace { input, source } => input.value != 0 && (source_valid(source) ||
             (source is .Media { uri } && valid_import_path(uri))),
         .Category { input, category } => input.value != 0 && category != .Some(0),
@@ -248,6 +322,7 @@ priv fn validate_public_row(row: InputStatus) fails { WireError } {
         (state.category_id.is_some() && !valid_label(state.category, MAX_INPUT_CATEGORY_NAME_BYTES)) {
         fail catalogue_error("input_lifecycle")
     }
+    if row.look is .Some(look) && !look_valid(look) { fail catalogue_error("look") }
     if state.preparing && (state.closed || state.offline.is_some()) { fail catalogue_error("input_availability") }
     if state.offline is .Some(reason) && (state.closed || InputOfflineReason.from_token(reason).is_none()) {
         fail catalogue_error("input_availability")

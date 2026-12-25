@@ -79,7 +79,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     provide { std.os.Libc } {
         provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, freemix.api.TokenAuthenticator.Memory(vp_tokens()),
             NotedGear, freemix.ingress.Editors.Unavailable, freemix.server.ProductionHost.Unavailable } {
-            provide { ProbeShow(core), GearReplay, GearIso, GearPtz, freemix.session_io.BearerRoles } {
+            provide { ProbeShow(core), GearShow, freemix.session_io.BearerRoles } {
                 provide { ProbeEditors, ProbeProduction, freemix.server.SessionServer.Memory } {
                     provide { freemix.session_io.SessionIo.Live(vp_config(tcp ?? 0, web ?? 0)) } { vp_serve() }
                 }

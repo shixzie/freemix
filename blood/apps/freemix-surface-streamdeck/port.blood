@@ -1,0 +1,127 @@
+namespace freemix_surface_streamdeck
+
+// The device: a hidraw node of the kernel, or two pipes that stand in for it.
+
+/// `HIDIOCSFEATURE(len)` of <linux/hidraw.h>, `_IOWR('H', 0x06, len)`.
+pub fn feature_request(size: u64) -> u64 { 0xC000_4806 | (size << 16) }
+/// `HIDIOCGRAWINFO`, `_IOR('H', 0x03, struct hidraw_devinfo)`: bus, vendor and product.
+priv const INFO_REQUEST: u64 = 0x8008_4803
+priv const FRAME_HEAD: u64 = 3
+/// Reports read in one turn.
+priv const REPORTS: u64 = 64
+
+pub struct Port {
+    input: i32
+    output: i32
+    /// Pipes: each report after its letter and length.
+    framed: bool
+    held: Vec<u8> = []
+}
+
+pub fn Port.reads(p: Port) -> i32 { p.input }
+
+priv fn open_node(path: str) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.Libc.open(path, std.os.O_RDWR | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0)?
+}
+
+/// Asks the node itself what it is: between the daemon's look and this moment
+/// another device, such as a keyboard, may have taken the number.
+priv fn open_deck(path: str) -> (Port, freemix.streamdeck.DeckModel) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = open_node(path)?
+    let info = std.os.SockValue { bytes: [0u8; 128] }
+    let asked = try std.os.Libc.ioctl(fd, INFO_REQUEST, mut info)
+    let vendor = info.bytes[4].to_u32() | (info.bytes[5].to_u32() << 8)
+    let product = info.bytes[6].to_u32() | (info.bytes[7].to_u32() << 8)
+    if asked.is_ok() && vendor == freemix.streamdeck.DECK_VENDOR && freemix.streamdeck.deck_model(product) is .Some(model) {
+        return (Port { input: fd, output: fd, framed: false }, model)
+    }
+    std.os.close_quiet(std.os.from_raw(fd))
+    fail std.os.Errno { code: if asked is .Err(e) { e.code } else { 19 } }
+}
+
+priv fn open_pipes(from: str, to: str) -> Port needs { std.os.Libc } fails { std.os.Errno } {
+    // Waits for the other side.
+    let input = std.os.Libc.open(from, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+    let output = std.os.Libc.open(to, std.os.O_WRONLY | std.os.O_CLOEXEC, 0)?
+    Port { input, output, framed: true }
+}
+
+pub fn Port.close(mut p: Port) needs { std.os.Libc } {
+    if p.input >= 0 { std.os.close_quiet(std.os.from_raw(p.input)) }
+    if p.framed && p.output >= 0 { std.os.close_quiet(std.os.from_raw(p.output)) }
+    p.input = -1
+    p.output = -1
+}
+
+/// None at the end.
+priv fn read_some(fd: i32, mut into: [u8]) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+    let got = std.os.Libc.read(fd, mut into) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN || code == std.os.EINTR { return .Some(0) }
+            fail std.os.Errno { code }
+        }
+    }
+    if got <= 0 { .None } else { .Some(got.to_u64()) }
+}
+
+/// The input reports that wait. Call it when `reads` is ready.
+pub fn Port.take(mut p: Port) -> Vec<Vec<u8>> needs { std.os.Libc } fails { Ending } {
+    let out: Vec<Vec<u8>> = []
+    let bytes: [u8; 1024] = [0u8; 1024]
+    if p.framed {
+        let .Some(count) = (read_some(p.input, mut bytes) catch { _ => fail Ending.Device }) else { fail Ending.Device }
+        for b in bytes[0..count] { p.held.push(b) }
+        while p.held.len() >= FRAME_HEAD {
+            let size = p.held[1].to_u64() | (p.held[2].to_u64() << 8)
+            if p.held.len() < FRAME_HEAD + size { break }
+            if p.held[0] == 'R' { out.push(p.held.view_of()[FRAME_HEAD..FRAME_HEAD + size].to_vec()) }
+            p.held.drop_front(FRAME_HEAD + size)
+        }
+        return out
+    }
+    // The kernel gives one report for each read.
+    while out.len() < REPORTS {
+        let .Some(count) = (read_some(p.input, mut bytes) catch { _ => fail Ending.Device }) else { fail Ending.Device }
+        if count == 0 { break }
+        out.push(bytes[0..count].to_vec())
+    }
+    out
+}
+
+priv fn Port.write(p: Port, bytes: [u8]) needs { std.os.Libc } fails { Ending } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let sent = std.os.Libc.write(p.output, bytes[at..]) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail Ending.Device
+            }
+        }
+        if sent <= 0 { fail Ending.Device }
+        at += sent.to_u64()
+        // A report goes out whole or not at all.
+        if !p.framed { return }
+    }
+}
+
+priv fn Port.frame(p: Port, letter: u8, bytes: [u8]) needs { std.os.Libc } fails { Ending } {
+    let out: Vec<u8> = Vec.with_capacity(FRAME_HEAD + bytes.len)
+    out.push(letter)
+    out.push((bytes.len & 0xFF).to_u8())
+    out.push((bytes.len >> 8).to_u8())
+    for b in bytes { out.push(b) }
+    p.write(out.view_of())?
+}
+
+/// The kernel waits here for the device, for seconds if it hangs.
+pub fn Port.output(p: Port, report: [u8]) needs { std.os.Libc } fails { Ending } {
+    if p.framed { return p.frame('O', report)? }
+    p.write(report)?
+}
+
+pub fn Port.feature(p: Port, report: [u8]) needs { std.os.Libc } fails { Ending } {
+    if p.framed { return p.frame('F', report)? }
+    let value = std.os.SockValue { bytes: [0u8; 128] }
+    for i in 0..std.num.min(report.len, 128u64) { value.bytes[i] = report[i] }
+    let _ = std.os.Libc.ioctl(p.output, feature_request(report.len), mut value) catch { _ => fail Ending.Device }
+}

@@ -18,7 +18,7 @@ test "svg layer: import arguments are bounded, unrepeated and complete" {
 }
 
 test "svg layer: an imported file is a title of separate elements after reopening" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let p = psd_rig()?
         std.sys.Fs.write_atomic("/art/Logo.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 10\"><rect id=\"bar\" width=\"10\" height=\"10\" fill=\"red\"/><circle cx=\"15\" cy=\"5\" r=\"4\" fill=\"blue\"/><switch>Hi</switch></svg>")?
         let args = ["svg-import", p.clone(), "/art/Logo.svg", "--canvas", "40x20", "--key", "one"].to_vec()
@@ -51,7 +51,7 @@ test "svg layer: an imported file is a title of separate elements after reopenin
 }
 
 test "svg layer: a drawing too large for the show is refused whole" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let p = psd_rig()?
         let svg: str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'>"
         for k in 0..18u64 {
@@ -68,7 +68,7 @@ test "svg layer: a drawing too large for the show is refused whole" {
 }
 
 test "svg layer: refused files leave the show as it was" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let p = psd_rig()?
         let rows: Vec<(str, str)> = [("<svg><script/></svg>", "unsafe SVG refused"), ("<svg>", "damaged SVG"), ("<svg><rect width='1em'/></svg>", "unsupported SVG"),
             ("<svg><use href='http://example.com/a.svg#b'/></svg>", "unsafe SVG refused"), ("<svg/>", "draws nothing")]

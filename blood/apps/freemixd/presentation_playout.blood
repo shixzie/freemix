@@ -29,6 +29,10 @@ priv fn uncaptioned(config: freemix.model.SlideshowConfig) -> freemix.model.Slid
     out
 }
 
+priv fn deck_focus(f: freemix.model.SlideshowFocus) -> freemix.protocol.WireSlideFocus {
+    freemix.protocol.WireSlideFocus { x: f.x, y: f.y, size: f.size }
+}
+
 priv fn deck_wire(config: freemix.model.SlideshowConfig) -> freemix.protocol.WireSlideshow {
     freemix.protocol.WireSlideshow {
         images: match config.source {
@@ -39,6 +43,8 @@ priv fn deck_wire(config: freemix.model.SlideshowConfig) -> freemix.protocol.Wir
         transition: match config.transition { .Cut => .Cut, .Fade => .Fade, .Wipe => .Wipe, .Slide => .Slide }
         order: if config.random_order { .Shuffle { seed: config.seed } } else { .Listed }
         repeat: config.loop_list, fit: config.fit
+        moves: config.motions.map { m => freemix.protocol.WireSlideMove { from: deck_focus(m.from), to: deck_focus(m.to) } }
+        thumbnails: match config.thumbnails { .None => .Auto, .Some(true) => .On, .Some(false) => .Off }
     }
 }
 

@@ -231,3 +231,16 @@ test "guest triggers: a project without room for the copied rules refuses the co
     let free = ok(show, at_set(2, rules[0..32].to_vec())).show
     assert ok(free, .Catalogue { edit: .Duplicate { source: tee_in(2), input: tee_in(5), name: .None } }).show.input_triggers.len() == 64
 }
+
+test "guest triggers: a caller's key fires only the rules for that key on that opening of the input" {
+    let show = tee_show()
+    let watch = InputTriggerWatch.off()
+    watch.replace_rules([tee_rule(1, 2, .KeyPressed { key: "1" }), tee_rule(2, 2, .KeyPressed { key: "2" }), tee_rule(3, 1, .KeyPressed { key: "1" })], show)
+    let opened = show.inputs[show.input_index(tee_in(2)) ?? 0].generation
+    watch.observe_key(show, tee_in(2), opened, "1", 5)
+    assert gte_hits(mut watch) == [1]
+    watch.observe_key(show, tee_in(2), opened + 1, "1", 6)
+    watch.observe_key(show, tee_in(2), opened, "3", 6)
+    watch.observe_key(show, tee_in(2), opened, "12", 6)
+    assert gte_hits(mut watch).is_empty()
+}

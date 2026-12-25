@@ -1,0 +1,180 @@
+namespace freemix.sound_port
+
+// COM without a line of C. A COM object is the address of a word that holds the address of a table of functions; the
+// first argument of each is the object. So a method is an `@indirect` call to the address at its place in that table.
+// Places are counted from 0 and begin with IUnknown's three: QueryInterface, AddRef, Release.
+
+/// Windows only. Every method answers an HRESULT: a set top bit is a failure.
+pub extern service WasapiRaw {
+    @target(os: "windows")
+    priv fn co_start(reserved: u64, model: u32) -> u32 = "CoInitializeEx";
+    @target(os: "windows")
+    priv fn co_stop() = "CoUninitialize";
+    @target(os: "windows")
+    priv fn co_create(@ptr class: [u8], outer: u64, context: u32, @ptr interface: [u8], @ptr mut out: [u64]) -> u32 = "CoCreateInstance";
+    @target(os: "windows")
+    priv fn co_free(at: u64) = "CoTaskMemFree";
+    @target(os: "windows")
+    priv fn variant_clear(@ptr mut variant: [u64]) -> u32 = "PropVariantClear";
+    @target(os: "windows")
+    priv fn words_in(@ptr mut out: [u64], from: u64, bytes: u64) = "RtlMoveMemory";
+    @target(os: "windows")
+    priv fn text_in(@ptr mut out: [u16], from: u64, bytes: u64) = "RtlMoveMemory";
+    @target(os: "windows")
+    priv fn text_length(at: u64) -> i32 = "lstrlenW";
+
+    /// IUnknown::Release.
+    @indirect priv fn m_release(code: u64, this: u64) -> u32;
+    /// IMMDeviceEnumerator::EnumAudioEndpoints, and GetDefaultAudioEndpoint with a role for the state.
+    @indirect priv fn m_find(code: u64, this: u64, flow: u32, which: u32, @ptr mut out: [u64]) -> u32;
+    /// IMMDeviceCollection::Item, and IMMDevice::OpenPropertyStore with an access mode for the place.
+    @indirect priv fn m_item(code: u64, this: u64, which: u32, @ptr mut out: [u64]) -> u32;
+    /// IMMDeviceCollection::GetCount.
+    @indirect priv fn m_count(code: u64, this: u64, @ptr mut out: [u32]) -> u32;
+    /// IMMDevice::GetId.
+    @indirect priv fn m_id(code: u64, this: u64, @ptr mut out: [u64]) -> u32;
+    /// IPropertyStore::GetValue.
+    @indirect priv fn m_value(code: u64, this: u64, @ptr key: [u8], @ptr mut out: [u64]) -> u32;
+}
+
+priv const RELEASE: u64 = 2
+// IMMDeviceEnumerator.
+priv const FIND_ALL: u64 = 3
+priv const FIND_DEFAULT: u64 = 4
+// IMMDeviceCollection.
+priv const COUNT: u64 = 3
+priv const ITEM: u64 = 4
+// IMMDevice.
+priv const PROPERTIES: u64 = 4
+priv const DEVICE_ID: u64 = 5
+// IPropertyStore.
+priv const VALUE: u64 = 5
+
+priv const E_NOTFOUND: u32 = 0x8007_0490
+/// This thread already uses COM in the other way, which serves us as well.
+priv const RPC_E_CHANGED_MODE: u32 = 0x8001_0106
+priv const CLSCTX_ALL: u32 = 0x17
+priv const DEVICE_STATE_ACTIVE: u32 = 1
+priv const VT_LPWSTR: u64 = 31
+priv const VT_BLOB: u64 = 65
+priv const WASAPI_MOST: u32 = 512
+
+/// The bytes of a GUID as Windows holds them: the first three parts little endian, the last eight bytes as written.
+priv fn guid(a: u32, b: u32, c: u32, rest: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(a)
+    for v in [b, c] { out.push((v & 255).to_u8()); out.push((v >> 8).to_u8()) }
+    for i in 0..8u64 { out.push(((rest >> (56 - i * 8)) & 255).to_u8()) }
+    out
+}
+
+priv fn failed(code: u32) -> bool { code >= 0x8000_0000 }
+
+priv fn checked(code: u32) fails { NoSound } { if failed(code) { fail NoSound.Refused { code } } }
+
+/// Where method `place` of `object` lies.
+priv fn method(object: u64, place: u64) -> u64 needs { WasapiRaw } fails { NoSound } {
+    if !(std.os.target() is .Windows) { fail NoSound.NotImplemented }
+    if object == 0 { fail NoSound.Nonsense }
+    let word: [u64; 1] = [0u64; 1]
+    WasapiRaw.words_in(mut word, object, 8)
+    let table = word[0]
+    WasapiRaw.words_in(mut word, table + place * 8, 8)
+    word[0]
+}
+
+priv fn release(object: u64) needs { WasapiRaw } {
+    if object == 0 { return }
+    if !(std.os.target() is .Windows) { return }
+    if (try method(object, RELEASE)) is .Ok(code) { let _ = WasapiRaw.m_release(code, object) }
+}
+
+/// A text of Windows, which stays the owner's.
+priv fn text_at(at: u64) -> str needs { WasapiRaw } fails { NoSound } {
+    if !(std.os.target() is .Windows) { fail NoSound.NotImplemented }
+    if at == 0 { return "" }
+    let length = WasapiRaw.text_length(at)
+    if length < 0 || length > 4096 { fail NoSound.Nonsense }
+    if length == 0 { return "" }
+    let text: Vec<u16> = Vec.filled(length.to_u64(), 0u16)
+    WasapiRaw.text_in(mut text, at, length.to_u64() * 2)
+    std.sys.utf16_to_utf8(text) catch { _ => fail NoSound.Nonsense }
+}
+
+priv fn device_id(device: u64) -> str needs { WasapiRaw } fails { NoSound } {
+    if !(std.os.target() is .Windows) { fail NoSound.NotImplemented }
+    let out: [u64; 1] = [0u64; 1]
+    checked(WasapiRaw.m_id(method(device, DEVICE_ID)?, device, mut out))?
+    defer WasapiRaw.co_free(out[0])
+    text_at(out[0])?
+}
+
+/// The name that Windows shows, and the channels of the format that the device runs in.
+priv fn described(device: u64) -> (str, Option<u64>) needs { WasapiRaw } fails { NoSound } {
+    if !(std.os.target() is .Windows) { fail NoSound.NotImplemented }
+    let store: [u64; 1] = [0u64; 1]
+    checked(WasapiRaw.m_item(method(device, PROPERTIES)?, device, 0, mut store))?
+    defer release(store[0])
+    // PKEY_Device_FriendlyName and PKEY_AudioEngine_DeviceFormat: a GUID and a number.
+    let name_key = guid(0xa45c_254e, 0xdf1c, 0x4efd, 0x8020_67d1_46a8_50e0)
+    name_key.push_u32_le(14)
+    let format_key = guid(0xf19f_064d, 0x082c, 0x4e27, 0xbc73_6882_a1bb_8e4c)
+    format_key.push_u32_le(0)
+    let read = method(store[0], VALUE)?
+    // PROPVARIANT: the kind in the first 16 bits, the value from byte 8.
+    let name: [u64; 3] = [0u64; 3]
+    checked(WasapiRaw.m_value(read, store[0], name_key, mut name))?
+    defer { let _ = WasapiRaw.variant_clear(mut name) }
+    let label = if name[0] & 0xffff == VT_LPWSTR { text_at(name[1])? } else { "" }
+    let format: [u64; 3] = [0u64; 3]
+    if failed(WasapiRaw.m_value(read, store[0], format_key, mut format)) { return (label, .None) }
+    defer { let _ = WasapiRaw.variant_clear(mut format) }
+    // WAVEFORMATEX, at least 16 bytes: the tag, then the channels.
+    if format[0] & 0xffff != VT_BLOB || format[1] & 0xffff_ffff < 16 || format[2] == 0 { return (label, .None) }
+    let head: [u64; 1] = [0u64; 1]
+    WasapiRaw.words_in(mut head, format[2], 8)
+    (label, .Some(head[0] >> 16 & 0xffff))
+}
+
+/// The active devices, then the defaults, as `SoundPorts` tells them. Once: it does not follow changes yet.
+pub fn wasapi_endpoints() -> Vec<Change> needs { WasapiRaw } fails { NoSound } {
+    if !(std.os.target() is .Windows) { fail NoSound.NotImplemented }
+    let began = WasapiRaw.co_start(0, 0)
+    if began != RPC_E_CHANGED_MODE { checked(began)? }
+    defer { if began != RPC_E_CHANGED_MODE { WasapiRaw.co_stop() } }
+    let made: [u64; 1] = [0u64; 1]
+    // CLSID_MMDeviceEnumerator and IID_IMMDeviceEnumerator.
+    checked(WasapiRaw.co_create(guid(0xbcde_0395, 0xe52f, 0x467c, 0x8e3d_c457_9291_692e), 0, CLSCTX_ALL,
+        guid(0xa956_64d2, 0x9614, 0x4f35, 0xa746_de8d_b636_17e6), mut made))?
+    defer release(made[0])
+    let out: Vec<Change> = []
+    for side in [Side.Output, Side.Input] { wasapi_side(made[0], side, mut out)? }
+    out.push(.Settled)
+    out
+}
+
+priv fn wasapi_side(finder: u64, side: Side, mut out: Vec<Change>) needs { WasapiRaw } fails { NoSound } {
+    if !(std.os.target() is .Windows) { fail NoSound.NotImplemented }
+    let flow: u32 = match side { .Output => 0, .Input => 1 }
+    let list: [u64; 1] = [0u64; 1]
+    checked(WasapiRaw.m_find(method(finder, FIND_ALL)?, finder, flow, DEVICE_STATE_ACTIVE, mut list))?
+    defer release(list[0])
+    let count: [u32; 1] = [0u32; 1]
+    checked(WasapiRaw.m_count(method(list[0], COUNT)?, list[0], mut count))?
+    if count[0] > WASAPI_MOST { fail NoSound.Nonsense }
+    for i in 0..count[0] {
+        let device: [u64; 1] = [0u64; 1]
+        checked(WasapiRaw.m_item(method(list[0], ITEM)?, list[0], i, mut device))?
+        defer release(device[0])
+        let id = device_id(device[0])?
+        let (label, channels) = described(device[0])?
+        out.push(.Appeared(Endpoint { number: out.len() + 1, id: "wasapi:${id}", side, label: labelled(label, id), channels }))
+    }
+    let chosen: [u64; 1] = [0u64; 1]
+    // The role 0, eConsole.
+    let code = WasapiRaw.m_find(method(finder, FIND_DEFAULT)?, finder, flow, 0, mut chosen)
+    if code == E_NOTFOUND { out.push(.Default { side, id: .None }); return }
+    checked(code)?
+    defer release(chosen[0])
+    out.push(.Default { side, id: .Some("wasapi:${device_id(chosen[0])?}") })
+}

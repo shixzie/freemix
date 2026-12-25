@@ -1,27 +1,31 @@
 namespace freemix.model
 
 // The true-peak ceiling of what leaves the house (AU-005). It comes after the
-// whole mix, with the limiters of strips, buses and Master, which hold
-// samples and not the peaks between them, where they were.
+// whole mix and after every limiter of the mixer.
+//
+// `Stream` and `Recording` include a key and fill pair sent or written the same
+// way: its fill has the sound. `Iso` is a recording of one input, by its ID.
+// `Replay` is every exported clip and every clip of the live delay.
 
 pub const DEFAULT_CEILING_MILLIDB: i64 = -1_000
 pub const LOWEST_CEILING_MILLIDB: i64 = -20_000
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum CeilingKind { Stream, Recording }
+pub enum CeilingKind { Stream, Recording, Iso, Replay }
 
 @derive(Copy, Eq, Show, std.Json)
 pub struct OutputCeiling {
     pub kind: CeilingKind
-    /// A stream target or a recorder. Without a number it is every one that has no row of its own.
+    /// A stream target, a recorder or an input. Without a number it is every one that has no row of its own.
     @std.Json(omit_empty: true) pub number: Option<u64> = .None
     /// Thousandths of a dBTP. `None` turns the limiter off.
     pub millidb: Option<i64> = .Some(DEFAULT_CEILING_MILLIDB)
 }
 
-pub fn Project.ceiling(p: Project, kind: CeilingKind, number: u64) -> Option<i64> {
+/// The ceiling of one output: its own row, or that of its kind.
+pub fn ceiling_of(rows: [OutputCeiling], kind: CeilingKind, number: u64) -> Option<i64> {
     let general: Option<i64> = .None
-    for row in p.output_ceilings {
+    for row in rows {
         if row.kind != kind { continue }
         if row.number == .Some(number) { return row.millidb }
         if row.number is .None { general = row.millidb }
@@ -30,14 +34,27 @@ pub fn Project.ceiling(p: Project, kind: CeilingKind, number: u64) -> Option<i64
 }
 
 /// One row for each kind and number; what is set again replaces it.
-pub fn Project.set_ceiling(mut p: Project, row: OutputCeiling) {
-    for i in 0..p.output_ceilings.len() {
-        if p.output_ceilings[i].kind == row.kind && p.output_ceilings[i].number == row.number {
-            p.output_ceilings[i] = row
-            return
+pub fn with_ceiling(rows: [OutputCeiling], row: OutputCeiling) -> Vec<OutputCeiling> {
+    let out = rows.to_vec()
+    for old in mut out {
+        if old.kind == row.kind && old.number == row.number {
+            old = row
+            return out
         }
     }
-    p.output_ceilings.push(row)
+    out.push(row)
+    out
+}
+
+pub fn Project.ceiling(p: Project, kind: CeilingKind, number: u64) -> Option<i64> { ceiling_of(p.output_ceilings, kind, number) }
+
+pub fn Project.set_ceiling(mut p: Project, row: OutputCeiling) { p.output_ceilings = with_ceiling(p.output_ceilings, row) }
+
+/// Forgets the row of one output, which then follows that of its kind.
+pub fn forget_ceiling(rows: [OutputCeiling], kind: CeilingKind, number: Option<u64>) -> Vec<OutputCeiling> {
+    let kept: Vec<OutputCeiling> = []
+    for row in rows { if row.kind != kind || row.number != number { kept.push(row) } }
+    kept
 }
 
 pub fn validate_output_ceilings(rows: [OutputCeiling]) fails { ModelError } {
@@ -45,7 +62,7 @@ pub fn validate_output_ceilings(rows: [OutputCeiling]) fails { ModelError } {
     for i in 0..rows.len() {
         let row = rows[i]
         if row.millidb is .Some(v) && (v < LOWEST_CEILING_MILLIDB || v > 0) { fail ModelError.OutOfRange { field: "output_ceilings.millidb" } }
-        if row.number is .Some(n) && (n == 0 || (row.kind is .Recording && n > 2)) { fail ModelError.OutOfRange { field: "output_ceilings.number" } }
+        if row.number is .Some(n) && (n == 0 || row.kind is .Replay || (row.kind is .Recording && n > 2)) { fail ModelError.OutOfRange { field: "output_ceilings.number" } }
         for j in 0..i {
             if rows[j].kind == row.kind && rows[j].number == row.number { fail ModelError.Invalid { field: "output_ceilings", detail: "two rows for the same output" } }
         }

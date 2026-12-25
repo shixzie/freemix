@@ -51,6 +51,10 @@ priv fn pws_error(code: i32) -> PipewireSysError {
     .System { code }
 }
 
+/// What every call here answers on another system. Each function looks for itself: the compiler leaves out a foreign
+/// call only where the same function has already returned.
+priv const PWS_ELSEWHERE: PipewireSysError = PipewireSysError.System { code: 38 }
+
 /// Native memory for one connection's message headers and bytes.
 pub struct PipewirePort {
     fd: i32
@@ -58,6 +62,7 @@ pub struct PipewirePort {
 }
 
 pub fn pipewire_port(fd: i32) -> PipewirePort needs { PipewireSys } fails { PipewireSysError } {
+    if !(std.os.target() is .Linux) { fail PWS_ELSEWHERE }
     let at = PipewireSys.pws_memory(1, PWS_AREA)
     if at == 0 { fail PipewireSysError.Memory }
     PipewirePort { fd, at }
@@ -67,6 +72,7 @@ pub fn PipewirePort.number(p: PipewirePort) -> i32 { p.fd }
 
 /// Closes the socket as well.
 pub fn PipewirePort.shut(mut p: PipewirePort) needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return }
     if p.at == 0 { return }
     PipewireSys.pws_free(p.at)
     p.at = 0
@@ -76,6 +82,7 @@ pub fn PipewirePort.shut(mut p: PipewirePort) needs { PipewireSys } {
 /// Asks for a larger pipe: a full HD picture is 130 times the usual 64 KiB, and each filling costs both
 /// sides a turn. Unprivileged processes may have 1 MiB. A refusal only means more turns.
 pub fn pipewire_widen(fd: i32) needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return }
     let number: i64 = if std.os.host_cpu() is .Aarch64 { 25 } else { 72 }
     // fcntl with F_SETPIPE_SZ.
     let _ = PipewireSys.pws_futex(number, fd.to_u64(), 1031, 1_048_576, 0, 0, 0)
@@ -83,6 +90,7 @@ pub fn pipewire_widen(fd: i32) needs { PipewireSys } {
 
 /// Bytes that wait in a pipe, from either end of it.
 pub fn pipewire_waiting(fd: i32) -> u64 needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return 0 }
     let at = PipewireSys.pws_memory(1, 8)
     if at == 0 { return 0 }
     // ioctl with FIONREAD.
@@ -94,11 +102,15 @@ pub fn pipewire_waiting(fd: i32) -> u64 needs { PipewireSys } {
     if ok { std.bytes.load_u32_le(word, 0).to_u64() } else { 0 }
 }
 
-pub fn pipewire_close(fd: i32) needs { PipewireSys } { if fd >= 0 { let _ = PipewireSys.pws_close(fd) } }
+pub fn pipewire_close(fd: i32) needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return }
+    if fd >= 0 { let _ = PipewireSys.pws_close(fd) }
+}
 
 // struct msghdr at 0 (56 bytes), struct iovec at 64, the control block at
 // 128 and the bytes after it. The same on every 64-bit Linux.
 priv fn pws_header(at: u64, bytes: u64, control: u64) needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return }
     let head: Vec<u8> = []
     head.push_u64_le(0)
     head.push_u64_le(0)
@@ -117,6 +129,7 @@ priv fn pws_header(at: u64, bytes: u64, control: u64) needs { PipewireSys } {
 /// caller then owns.
 pub fn PipewirePort.receive(p: PipewirePort, mut bytes: Vec<u8>, mut fds: Vec<i32>)
     needs { PipewireSys } fails { PipewireSysError } {
+    if !(std.os.target() is .Linux) { fail PWS_ELSEWHERE }
     pws_header(p.at, PWS_DATA, PWS_CONTROL)
     // MSG_DONTWAIT and MSG_CMSG_CLOEXEC.
     let n = PipewireSys.pws_receive(p.fd, p.at, 0x4000_0040) catch { std.os.Errno { code } => fail pws_error(code) }
@@ -143,6 +156,7 @@ pub fn PipewirePort.receive(p: PipewirePort, mut bytes: Vec<u8>, mut fds: Vec<i3
 
 /// Sends a part of `bytes` with all of `fds`, which stay the caller's. Answers the count taken.
 pub fn PipewirePort.send(p: PipewirePort, bytes: [u8], fds: [i32]) -> u64 needs { PipewireSys } fails { PipewireSysError } {
+    if !(std.os.target() is .Linux) { fail PWS_ELSEWHERE }
     if fds.len() > PWS_MAX_FDS { fail PipewireSysError.Descriptors }
     let count = std.num.min<u64>(bytes.len(), PWS_DATA)
     if count == 0 { return 0 }
@@ -172,6 +186,7 @@ pub struct PipewireMap {
 }
 
 pub fn pipewire_map(fd: i32, offset: u64, size: u64, write: bool) -> PipewireMap needs { PipewireSys } fails { PipewireSysError } {
+    if !(std.os.target() is .Linux) { fail PWS_ELSEWHERE }
     let start = offset / 65_536 * 65_536
     let whole = offset - start + size
     if size == 0 { fail PipewireSysError.Memory }
@@ -185,6 +200,7 @@ pub fn pipewire_map(fd: i32, offset: u64, size: u64, write: bool) -> PipewireMap
 }
 
 pub fn PipewireMap.close(mut m: PipewireMap) needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return }
     if m.base != 0 { let _ = PipewireSys.pws_unmap(m.base, m.whole) }
     m = PipewireMap {}
 }
@@ -198,6 +214,7 @@ priv fn PipewireMap.word(m: PipewireMap, at: u64, size: u64) -> bool { m.fits(at
 
 /// Zero outside the map, and for words that are not aligned.
 pub fn PipewireMap.load(m: PipewireMap, at: u64) -> u32 needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return 0 }
     let out: [u8; 4] = [0u8; 4]
     if !m.word(at, 4) { return 0 }
     std.sync.fence(.SeqCst)
@@ -207,6 +224,7 @@ pub fn PipewireMap.load(m: PipewireMap, at: u64) -> u32 needs { PipewireSys } {
 }
 
 pub fn PipewireMap.store(m: PipewireMap, at: u64, value: u32) needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return }
     if !m.word(at, 4) { return }
     let bytes: Vec<u8> = []
     bytes.push_u32_le(value)
@@ -216,6 +234,7 @@ pub fn PipewireMap.store(m: PipewireMap, at: u64, value: u32) needs { PipewireSy
 }
 
 pub fn PipewireMap.load_wide(m: PipewireMap, at: u64) -> u64 needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return 0 }
     let out: [u8; 8] = [0u8; 8]
     if !m.word(at, 8) { return 0 }
     std.sync.fence(.SeqCst)
@@ -225,6 +244,7 @@ pub fn PipewireMap.load_wide(m: PipewireMap, at: u64) -> u64 needs { PipewireSys
 }
 
 pub fn PipewireMap.store_wide(m: PipewireMap, at: u64, value: u64) needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return }
     if !m.word(at, 8) { return }
     let bytes: Vec<u8> = []
     bytes.push_u64_le(value)
@@ -236,12 +256,16 @@ pub fn PipewireMap.store_wide(m: PipewireMap, at: u64, value: u64) needs { Pipew
 priv fn pws_arch(x86: i64, arm: i64) -> i64 { if std.os.host_cpu() is .Aarch64 { arm } else { x86 } }
 
 /// The kernel's number of the calling thread.
-pub fn pipewire_thread() -> u64 needs { PipewireSys } { PipewireSys.pws_futex(pws_arch(186, 178), 0, 0, 0, 0, 0, 0).to_u64() }
+pub fn pipewire_thread() -> u64 needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return 0 }
+    PipewireSys.pws_futex(pws_arch(186, 178), 0, 0, 0, 0, 0, 0).to_u64()
+}
 
 /// Real-time priority for the calling thread, as every PipeWire client has it for the thread that serves the
 /// cycles: one of 256 frames leaves 5 ms, and a busy machine wakes an ordinary thread later than that. The
 /// server itself runs at 88. False without the right to it. Children start at the ordinary priority.
 pub fn pipewire_realtime() -> bool needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return false }
     let at = PipewireSys.pws_memory(1, 8)
     if at == 0 { return false }
     defer PipewireSys.pws_free(at)
@@ -256,16 +280,21 @@ pub fn pipewire_realtime() -> bool needs { PipewireSys } {
 
 /// Whether the calling thread has real-time priority now, whoever gave it.
 pub fn pipewire_is_realtime() -> bool needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return false }
     // sched_getscheduler: SCHED_FIFO or SCHED_RR.
     let policy = PipewireSys.pws_futex(pws_arch(145, 120), 0, 0, 0, 0, 0, 0)
     policy > 0 && (policy & 0xff == 1 || policy & 0xff == 2)
 }
 
 /// Raises the calling thread among the ordinary ones. False without the right to it.
-pub fn pipewire_raise() -> bool needs { PipewireSys } { PipewireSys.pws_futex(pws_arch(141, 140), 0, 0, -11, 0, 0, 0) == 0 }
+pub fn pipewire_raise() -> bool needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return false }
+    PipewireSys.pws_futex(pws_arch(141, 140), 0, 0, -11, 0, 0, 0) == 0
+}
 
 /// RLIMIT_RTTIME: the kernel ends this process when a real-time thread of it runs that long without a pause.
 pub fn pipewire_limit_burst(us: u64) -> bool needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return false }
     let at = PipewireSys.pws_memory(1, 16)
     if at == 0 { return false }
     defer PipewireSys.pws_free(at)
@@ -281,6 +310,7 @@ pub fn pipewire_limit_burst(us: u64) -> bool needs { PipewireSys } {
 /// FUTEX_WAKE_OP adds -1 in one step. When two processes take the last two at once, both may
 /// see zero; the caller must bear being told twice.
 pub fn PipewireMap.take_one(m: PipewireMap, at: u64) -> i32 needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return -1 }
     if !m.word(at, 4) { return -1 }
     let number: i64 = if std.os.host_cpu() is .Aarch64 { 98 } else { 202 }
     // FUTEX_OP(FUTEX_OP_ADD, -1, FUTEX_OP_CMP_EQ, 0); it wakes nobody, for nobody waits here.
@@ -290,12 +320,14 @@ pub fn PipewireMap.take_one(m: PipewireMap, at: u64) -> i32 needs { PipewireSys 
 
 /// False, with `out` untouched, outside the map.
 pub fn PipewireMap.read(m: PipewireMap, at: u64, mut out: [u8]) -> bool needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return false }
     if !m.fits(at, out.len()) { return false }
     if out.len() > 0 { let _ = PipewireSys.pws_copy_out(mut out, m.at + at, out.len()) }
     true
 }
 
 pub fn PipewireMap.write(m: PipewireMap, at: u64, bytes: [u8]) -> bool needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return false }
     if !m.fits(at, bytes.len()) { return false }
     if bytes.len() > 0 { let _ = PipewireSys.pws_copy_in(m.at + at, bytes, bytes.len()) }
     true
@@ -314,6 +346,7 @@ pub struct PipewireWait {
 
 /// Waits for the first of them, at most `timeout_ms`.
 pub fn pipewire_wait(mut rows: Vec<PipewireWait>, timeout_ms: u64) needs { PipewireSys } fails { PipewireSysError } {
+    if !(std.os.target() is .Linux) { fail PWS_ELSEWHERE }
     let entries: Vec<u64> = []
     for r in rows {
         let events: u64 = (if r.read { 1u64 } else { 0u64 }) | (if r.write { 4u64 } else { 0u64 })
@@ -333,23 +366,27 @@ pub fn pipewire_wait(mut rows: Vec<PipewireWait>, timeout_ms: u64) needs { Pipew
 
 /// How often the eventfd was signalled since it was last read.
 pub fn pipewire_signals(fd: i32) -> u64 needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return 0 }
     let word: [u8; 8] = [0u8; 8]
     let n = PipewireSys.pws_read(fd, mut word, 8) catch { std.os.Errno { .. } => return 0 }
     if n == 8 { std.bytes.load_u64_le(word, 0) } else { 0 }
 }
 
 pub fn pipewire_signal(fd: i32) needs { PipewireSys } {
+    if !(std.os.target() is .Linux) { return }
     let word: [u8; 8] = [1u8, 0, 0, 0, 0, 0, 0, 0]
     let _ = try PipewireSys.pws_write(fd, word, 8)
 }
 
 /// Bytes read into `out`; none means that the other end closed.
 pub fn pipewire_read(fd: i32, mut out: [u8]) -> u64 needs { PipewireSys } fails { PipewireSysError } {
+    if !(std.os.target() is .Linux) { fail PWS_ELSEWHERE }
     let n = PipewireSys.pws_read(fd, mut out, out.len()) catch { std.os.Errno { code } => fail pws_error(code) }
     n.to_u64()
 }
 
 pub fn pipewire_write(fd: i32, bytes: [u8]) -> u64 needs { PipewireSys } fails { PipewireSysError } {
+    if !(std.os.target() is .Linux) { fail PWS_ELSEWHERE }
     let n = PipewireSys.pws_write(fd, bytes, bytes.len()) catch { std.os.Errno { code } => fail pws_error(code) }
     n.to_u64()
 }

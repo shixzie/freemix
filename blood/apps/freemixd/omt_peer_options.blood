@@ -7,7 +7,7 @@ namespace freemixd_main
 // player of it, FFmpeg's `vmix` decoder, plays the stream from an AVI but
 // refuses interlaced pictures and drops transparency and the last two of 10
 // bits. tools/e2e/omt_container.sh measures that.
-pub const OMT_HELP: str = "  --omt-input ID=IP:PORT         receive one approved OMT source into a network input\n                                (repeat up to 8; needs --native-media; the project's own URL is not used).\n                                --record-iso ID=FILE records it, encoded anew: --record-direct\n                                does not store OMT's own compressed pictures\n  --omt-input ID=NAME@IP         the same, with the port taken from --omt-discovery\n  --omt-input-preview ID         ask that source for its small preview pictures\n  --omt-input-quality ID=low|medium|high\n  --omt-input-ptz ID=PORT        control that source's camera through its OMT connection: passes\n                                VISCA over IP on from 127.0.0.1:PORT, as for --ptz ID=127.0.0.1:PORT\n  --omt-output ID=IP:PORT        publish a project output, or `program`, on this address\n                                (repeat up to 24); ID may also be input-ID, guest-ID for a guest's\n                                return feed, or master or bus-A to bus-G for sound alone\n  --omt-output-name ID=NAME      its source name (default: Output ID)\n  --omt-output-mode ID=MODE      vmx (default), vmx-alpha with transparency, or vmx10, vmx10-alpha\n                                in 10 bits: compressed, which other OMT software needs. Without\n                                compression, which few receivers take: opaque or alpha in 8 bits,\n                                p216 or pa16 in 16. audio sends only sound\n  --omt-allow-peer IP            a machine that may receive; required unless listening on loopback\n  --omt-discovery IP:PORT        list and announce sources on this OMT discovery server\n  --omt-advertise                also announce outputs on the local network by DNS-SD\n"
+pub const OMT_HELP: str = "  --omt-input ID=IP:PORT         receive one approved OMT source into a network input\n                                (repeat up to 8; needs --native-media; the project's own URL is not used).\n                                --record-iso ID=FILE records it, encoded anew: --record-direct\n                                does not store OMT's own compressed pictures\n  --omt-input ID=NAME@IP         the same, with the port taken from --omt-discovery\n  --omt-input-preview ID         ask that source for its small preview pictures\n  --omt-input-quality ID=low|medium|high\n  --omt-input-ptz ID=PORT        control that source's camera through its OMT connection: passes\n                                VISCA over IP on from 127.0.0.1:PORT, as for --ptz ID=127.0.0.1:PORT\n  --omt-output ID=IP:PORT        publish a project output, or `program`, on this address\n                                (repeat up to 24); ID may also be input-ID, guest-ID for a guest's\n                                return feed, or master or bus-A to bus-G for sound alone\n  --omt-guests IP:PORT           publish every input of --guest-voice, so that each guest is a source\n                                by itself: the first on this port, the others on those after it\n  --omt-output-name ID=NAME      its source name (default: Output ID)\n  --omt-output-mode ID=MODE      vmx (default), vmx-alpha with transparency, or vmx10, vmx10-alpha\n                                in 10 bits: compressed, which other OMT software needs. Without\n                                compression, which few receivers take: opaque or alpha in 8 bits,\n                                p216 or pa16 in 16. audio sends only sound\n  --omt-allow-peer IP            a machine that may receive; required unless listening on loopback\n  --omt-discovery IP:PORT        list and announce sources on this OMT discovery server\n  --omt-advertise                also announce outputs on the local network by DNS-SD\n"
 
 pub const OMT_MAX_ROUTES: u64 = 8
 pub const OMT_MAX_SOURCES: u64 = 24
@@ -68,7 +68,7 @@ priv fn omt_refuse(message: str) -> freemix.daemon_arguments.ArgError {
 priv fn is_omt_option(name: str) -> bool {
     match name {
         "--omt-input" | "--omt-input-preview" | "--omt-input-quality" | "--omt-input-ptz" | "--omt-output" | "--omt-output-name"
-            | "--omt-output-mode" | "--omt-allow-peer" | "--omt-discovery" | "--omt-advertise" => true,
+            | "--omt-output-mode" | "--omt-guests" | "--omt-allow-peer" | "--omt-discovery" | "--omt-advertise" => true,
         _ => false,
     }
 }
@@ -249,10 +249,32 @@ priv fn omt_settle(move words: OmtWords) -> OmtLaunch fails { freemix.daemon_arg
     l.clone()
 }
 
+/// The inputs of `--guest-voice`, which is read for itself later.
+priv fn omt_guest_inputs(args: Vec<str>) -> Vec<u64> fails { freemix.daemon_arguments.ArgError } {
+    for i in 0..args.len() {
+        if args[i].starts_with("${TALK_VOICE_OPTION}=") { return parse_talk_grants(args[i][TALK_VOICE_OPTION.len() + 1..])? }
+        if args[i] == TALK_VOICE_OPTION && i + 1 < args.len() { return parse_talk_grants(args[i + 1])? }
+    }
+    fail omt_refuse("--omt-guests requires ${TALK_VOICE_OPTION}")
+}
+
+/// One `--omt-output` for each input that guests can be on.
+priv fn omt_guest_outputs(mut words: OmtWords, args: Vec<str>, value: str) fails { freemix.daemon_arguments.ArgError } {
+    let from = omt_address("--omt-guests", value)?
+    let inputs = omt_guest_inputs(args)?
+    if from.port().to_u64() + inputs.len() > 65_536 { fail omt_refuse("--omt-guests needs a free port for each guest input") }
+    for i in 0..inputs.len() {
+        omt_word(mut words, "--omt-output", "input-${inputs[i]}=${from.ip()}:${from.port().to_u64() + i}")?
+        let last = words.launch.outputs.len() - 1
+        words.launch.outputs[last].name = "Guest on Input ${inputs[i]}"
+    }
+}
+
 /// Takes every OMT option out of `args`. Errors never repeat a value.
 pub fn take_omt_options(args: Vec<str>) -> (Vec<str>, OmtLaunch) fails { freemix.daemon_arguments.ArgError } {
     let rest: Vec<str> = []
     let words = OmtWords {}
+    let guests: Option<str> = .None
     let at: u64 = 0
     while at < args.len() {
         let raw = args[at]
@@ -275,8 +297,12 @@ pub fn take_omt_options(args: Vec<str>) -> (Vec<str>, OmtLaunch) fails { freemix
             at += 1
         }
         if value.is_empty() { fail omt_refuse("missing value for ${name}") }
-        omt_word(mut words, name, value)?
+        if name == "--omt-guests" {
+            if guests is .Some(_) { fail omt_refuse("duplicate option `${name}`") }
+            guests = .Some(value)
+        } else { omt_word(mut words, name, value)? }
     }
+    if guests is .Some(place) { omt_guest_outputs(mut words, args, place)? }
     (rest, omt_settle(move words)?)
 }
 

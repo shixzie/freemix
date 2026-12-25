@@ -27,12 +27,17 @@ pub struct ReplayStoreConfig {
     pub music: Option<str> = .None
 }
 
+/// A show that is late leaves pictures out, and what was on the air meanwhile is the picture before. So that
+/// stays in the stored camera too, without sound, and an event may span it. Whatever lacks for longer is a gap.
+pub const REPLAY_HOLD_NS: i64 = 500_000_000
+
 /// One captured frame. Times are nanoseconds on the clock all cameras share.
 @derive(Copy, Eq, Show)
 pub struct ReplayFrameInfo {
     pub camera: freemix.replay.CameraId
     pub at_ns: i64
-    /// Nominal length of the frame. A next frame up to twice this later joins without a gap.
+    /// Nominal length of the frame. A next frame joins without a gap if it is at most `REPLAY_HOLD_NS` or twice
+    /// this later.
     pub duration_ns: u64
     pub width: u64
     pub height: u64

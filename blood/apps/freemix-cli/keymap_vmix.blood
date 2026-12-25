@@ -353,8 +353,9 @@ priv fn vmix_import_text(r: VmixImport) -> str {
     out
 }
 
-priv fn run_keymap_vmix(call: KeymapCli, old: freemix.automation.Keymap, from: str, replace: bool) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+priv fn run_keymap_vmix(call: KeymapCli, old: freemix.automation.Keymap, from: str, replace: bool) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(from, VMIX_TEMPLATE_BYTES) catch { _ => fail CliFailure.domain("the template cannot be read, or is too large") }
+    if freemix.vetting.FileTrial.refuse("shortcuts", bytes.view_of()) is .Some(fault) { fail CliFailure.domain(fault.message()) }
     let text = bytes.to_str() catch { _ => fail CliFailure.domain("the template is not text") }
     let template = match vmix_template(text) { .Ok(template) => template, .Err(why) => fail CliFailure.domain(why) }
     let done = vmix_import(old, template, call.platform, replace)

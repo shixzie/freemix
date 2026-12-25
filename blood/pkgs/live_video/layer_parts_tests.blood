@@ -1,0 +1,89 @@
+namespace freemix.live_video
+
+@derive(Copy)
+priv struct LpDice { seed: u64 }
+
+priv fn lp_next(mut d: LpDice, low: i64, high: i64) -> i64 {
+    d.seed = d.seed ^ (d.seed << 13)
+    d.seed = d.seed ^ (d.seed >> 7)
+    d.seed = d.seed ^ (d.seed << 17)
+    low + ((d.seed >> 11) % (high - low + 1).to_u64()).to_i64()
+}
+
+priv fn lp_picture(mut d: LpDice, w: u64, h: u64, opaque: bool) -> freemix.types.RawVideo {
+    let data: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for _ in 0..w * h {
+        for _ in 0..3 { data.push(lp_next(mut d, 0, 255).to_u8()) }
+        data.push(if opaque { 255 } else { lp_next(mut d, 0, 255).to_u8() })
+    }
+    freemix.types.RawVideo { data: move data, format: freemix.sim.sim_video_format(w, h, freemix.types.FPS_30), pts_ns: 0, duration_ns: 0 }
+}
+
+priv fn lp_grades() -> Vec<freemix.model.GradeValues> {
+    let hues = freemix.color.GradeHueCurves { hue_saturation: freemix.color.grade_hue_curve("300,200 2100,-200") }
+    [freemix.model.GradeValues { exposure_millistops: 300, contrast_milli: 1_100, saturation_milli: 1_300 },
+        freemix.model.GradeValues { saturation_milli: 1_200, depth: .Some(freemix.color.GradeDepth { hues: .Some(hues), lut: .Some(freemix.color.GradeLutUse { lut: 3, mix: 400 }) }) }].to_vec()
+}
+
+test "layer parts: random scenes are byte for byte what whole layers graded first and all drawn give" {
+    let c = Canvas { width: 80, height: 48, design: freemix.types.VideoDimensions { width: 80, height: 48 }, rate: freemix.types.FPS_30, frame: 0 }
+    let grading = freemix.model.ProjectGrading { luts: [freemix.model.ProjectLut { id: 3, name: "Swap", kind: .ThreeD, size: 2, hash: .Some(GLT_HASH) }].to_vec() }
+    let cache = Cache.new()
+    let _ = cache.luts.install(GLT_FILE, glt_table()?)
+    let d = LpDice { seed: 88_172_645_463_325_252 }
+    let values = lp_grades()
+    let (hidden, fewer) = (0u64, 0u64)
+    provide { Raster.Cpu, Bands.Inline } {
+        for turn in 0..400u64 {
+            let scene = new_scene(c, freemix.compositor.Rgba8.new(9, 80, 200, if turn % 5 == 0 { 0 } else { 255 }))?
+            let frames: Vec<freemix.types.RawVideo> = []
+            let whole: Vec<freemix.types.RawVideo> = []
+            let asked: Vec<Option<AskedGrade>> = []
+            for n in 0..lp_next(mut d, 1, 5).to_u64() {
+                let f = lp_picture(mut d, 80, 48, lp_next(mut d, 0, 3) != 0)
+                // Half of them start and end on the edges of the canvas or of its quarters.
+                let snug = lp_next(mut d, 0, 1) == 0
+                let spec = freemix.compositor.LayerSpec { source_slot: n,
+                    translation_x: if snug { lp_next(mut d, -1, 1) * 40 } else { lp_next(mut d, -50, 90) }, translation_y: if snug { lp_next(mut d, -1, 1) * 24 } else { lp_next(mut d, -40, 50) },
+                    scale_width: if snug { lp_next(mut d, 1, 2).to_u64() * 40 } else { lp_next(mut d, 1, 130).to_u64() }, scale_height: if snug { lp_next(mut d, 1, 2).to_u64() * 24 } else { lp_next(mut d, 1, 90).to_u64() } }
+                if lp_next(mut d, 0, 3) == 0 { spec.opacity_bp = lp_next(mut d, 0, 10_000).to_u64() }
+                if lp_next(mut d, 0, 3) == 0 { spec.crop = .Some(freemix.compositor.CropRect.new(lp_next(mut d, 0, 30).to_u64(), lp_next(mut d, 0, 20).to_u64(), lp_next(mut d, 1, 50).to_u64(), lp_next(mut d, 1, 28).to_u64())) }
+                if lp_next(mut d, 0, 5) == 0 { spec.rotation_millidegrees = lp_next(mut d, -90_000, 90_000) }
+                if lp_next(mut d, 0, 5) == 0 { spec.rotation = ([freemix.compositor.QuarterTurn.Deg90, .Deg180, .Deg270])[lp_next(mut d, 0, 2).to_u64()] }
+                if lp_next(mut d, 0, 7) == 0 { spec.mask = .Some(freemix.compositor.RectMask { x: 3, y: 5, width: 40, height: 9, invert: turn % 2 == 0 }) }
+                if lp_next(mut d, 0, 9) == 0 { spec.inset_border_width = 2 }
+                let ask: Option<AskedGrade> = .None
+                let own = f.clone()
+                if lp_next(mut d, 0, 3) != 0 {
+                    let pick = lp_next(mut d, 0, 1).to_u64()
+                    let grade = resolve_grade(grading, .Inline { values: values[pick] })?
+                    own = graded(mut cache, grading, GRADE_LAYER, pick, grade, move own)?
+                    ask = .Some(AskedGrade { owner: pick, grade })
+                }
+                scene.push_layer(spec)
+                whole.push(move own)
+                frames.push(move f)
+                asked.push(move ask)
+            }
+            let want = compose(scene, whole)?
+            settle_layers(mut cache, c, grading, mut scene, mut frames, mut asked)?
+            assert compose(scene, frames)? == want
+            for i in 0..frames.len() {
+                if !scene.layers[i].enabled { hidden += 1 }
+                if frames[i].data.len() < 80 * 48 * 4 { fewer += 1 }
+            }
+        }
+    }
+    assert hidden > 100 && fewer > 200
+}
+
+test "layer parts: what is left under others" {
+    let p = Part { x0: 10, y0: 10, x1: 30, y1: 20 }
+    let all = Part { x0: 0, y0: 0, x1: 99, y1: 99 }
+    assert part_empty(part_under(p, [all])) && part_under(p, []) == p
+    // Half of it, two halves in turn, and holes that leave the rectangle as it was.
+    assert part_under(p, [Part { x1: 20, ..all }]) == Part { x0: 20, ..p }
+    assert part_empty(part_under(p, [Part { x1: 20, ..all }, Part { x0: 20, ..all }]))
+    assert part_under(p, [Part { y0: 15, ..all }, Part { x0: 25, y1: 15, ..all }]) == Part { x0: 10, y0: 10, x1: 25, y1: 15 }
+    assert part_under(p, [Part { x0: 12, y0: 12, x1: 20, y1: 15 }, Part { x0: 0, y0: 0, x1: 20, y1: 15 }]) == p
+}

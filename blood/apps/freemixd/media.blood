@@ -43,6 +43,8 @@ pub struct MediaState {
     /// When the first outputs were served.
     hls_since: Option<u64> = .None
     output_caches: Vec<OutputCache> = []
+    /// What the encoders were told last. See `sync_ceilings`.
+    ceilings: Option<Vec<freemix.model.OutputCeiling>> = .None
     walls: Vec<WallCache> = []
     clock: Option<str> = .None
     levels: freemix.live_video.MultiviewAudio = freemix.live_video.MultiviewAudio {}
@@ -92,8 +94,10 @@ pub struct MediaState {
     delay_movie: Option<freemix.live_sink.SinkSpec> = .None
     ptz_granted: bool = false
     destinations: Vec<Destination> = []
+    peaks: PeakDesk = PeakDesk {}
     renditions: RenditionDesk = RenditionDesk {}
     gpu_composites: u64 = 0
+    shed: Shed = Shed {}
     presenting: bool = false
     display_override: bool = false
     saved_displays: Vec<freemix.model.DisplayOutputEntry> = []
@@ -163,7 +167,9 @@ priv fn media_image(
     if bus == .Program {
         if live.program is .Some(p) && p.revision == revision && p.frame == frame { return p.clone() }
     } else if bus == .Preview {
-        if live.preview is .Some(p) && p.revision == revision && p.frame == frame { return p.clone() }
+        // A late show draws Preview less often, here too.
+        let every = SHED_STEPS[live.shed.step].1
+        if live.preview is .Some(p) && p.revision == revision && p.frame <= frame && frame - p.frame < every { return p.clone() }
     }
     let png = freemix.live_video.monitor_png(mut live.video, show, project, live.frames.view_of(), bus)?
     let image = MonitorFrame { revision, frame, png: move png }

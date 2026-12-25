@@ -434,6 +434,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         master_muted: false
         bus_dsp: loaded_bus_dsp(project)
         mic_automix: mic_automix_inverse(project.mic_automix)
+        output_ceilings: project.output_ceilings.clone()
         intercom: project.intercom.clone()
         audio_patch: project.audio_patch.clone()
         scenes: project.scenes.clone()

@@ -415,3 +415,14 @@ test "a system TrueType face renders Unicode text" {
         }
     }
 }
+
+test "fonts: walking a face reads every outline, and a face cut short is refused" {
+    let whole = test_font(4)
+    let assets = TitleAssets.empty()
+    assets.add_font("Whole", .Regular, whole.clone())?
+    assert assets.walk_fonts() == 4
+    assets.add_font("Twice", .Bold, test_font(12))?
+    assert assets.walk_fonts() == 8
+    let half = TitleAssets.empty()
+    assert (try half.add_font("Half", .Regular, whole[0..whole.len() / 2].to_vec())).is_err() && half.walk_fonts() == 0
+}

@@ -61,6 +61,7 @@ pub struct RemoteReelStatus {
     pub reels: Vec<RemoteReelRow>
     pub exports: Vec<RemoteExportRow>
     @std.Json(omit_empty: true) pub library: Option<freemix.protocol.ReelLibraryPart> = .None
+    @std.Json(omit_empty: true) pub unsafe_disk: Option<bool> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -70,6 +71,8 @@ pub struct RemoteDeckReceipt {
     pub reel: Option<u64>
     pub job: Option<u64>
     pub confirmed: bool
+    /// Only for an export, and only if its disk cannot replace a file safely.
+    @std.Json(omit_empty: true) pub unsafe_disk: Option<bool> = .None
 }
 
 /// Whether `text` holds what looks like an absolute path other than `/exports/<file>`.
@@ -222,7 +225,7 @@ priv fn deck_music(m: Option<freemix.protocol.ReelMusic>) -> Option<freemix.prot
 
 /// Leaves out any path in an error or export.
 priv fn deck_reel_view(w: RemoteWire, snapshot: freemix.protocol.SnapshotMessage, s: freemix.protocol.ReelStatusMessage) -> RemoteReelStatus {
-    let status = RemoteReelStatus { show: snapshot.show_name.clone(), revision: snapshot.revision, reels: [], exports: [], library: s.library }
+    let status = RemoteReelStatus { show: snapshot.show_name.clone(), revision: snapshot.revision, reels: [], exports: [], library: s.library, unsafe_disk: s.unsafe_disk }
     for r in s.reels {
         status.reels.push(RemoteReelRow {
             reel: r.id, name: r.spec.name.clone(), clips: r.spec.clips.clone(), music: r.spec.music is .Some(_),
@@ -310,6 +313,8 @@ priv fn deck_replay_brief(s: RemoteReplayStatus, inputs: Vec<freemix.protocol.In
 priv fn deck_event_text(e: freemix.protocol.ReplayEventStatus) -> str {
     let out = "event id=${e.id} name=\"${remote_clean(e.name)}\" in=${e.in_frame} out=${e.out_frame} angles=${deck_ids(e.angles)} complete=${if e.complete { "yes" } else { "no" }}"
     if e.main_angle is .Some(a) { out.push(" main_angle=${a.value}") }
+    if !e.more_angles.is_empty() { out.push(" then_angles=${deck_ids(e.more_angles)}") }
+    for n in e.angle_texts { out.push(" text_${n.angle.value}=\"${remote_clean(n.text)}\"") }
     if !e.tags.is_empty() { out.push(" tags=\"${remote_clean(std.text.join(e.tags, ", "))}\"") }
     if e.rating is .Some(n) { out.push(" rating=${n}") }
     if e.colour is .Some(c) { out.push(" colour=${c.token()}") }
@@ -364,9 +369,11 @@ priv fn deck_exports_text(exports: Vec<RemoteExportRow>) -> str {
     out
 }
 
+priv fn deck_disk_text(unsafe_disk: Option<bool>) -> str { if unsafe_disk == .Some(true) { "${freemix.persistence.DISK_UNSAFE}\n" } else { "" } }
+
 /// One `watch` report: the exports, without the clips.
 priv fn deck_reel_brief(s: RemoteReelStatus) -> str {
-    "reels count=${if s.library is .Some(l) { l.reels } else { s.reels.len() }} exports=${s.exports.len()}\n${deck_exports_text(s.exports)}"
+    "reels count=${if s.library is .Some(l) { l.reels } else { s.reels.len() }} exports=${s.exports.len()}\n${deck_exports_text(s.exports)}${deck_disk_text(s.unsafe_disk)}"
 }
 
 /// Clips are printed the way `reel create` takes them.
@@ -389,6 +396,7 @@ pub fn deck_reel_text(s: RemoteReelStatus) -> str {
         out.push("\n")
     }
     out.push(deck_exports_text(s.exports))
+    out.push(deck_disk_text(s.unsafe_disk))
     out
 }
 
@@ -408,7 +416,8 @@ priv fn deck_replay_inputs(op: freemix.protocol.ReplayOperation) -> Vec<freemix.
         .Link { input, linked } => match linked { .Some(x) => [input, x].to_vec(), .None => [input].to_vec() },
         .Return { input, to } => [input, to].to_vec(),
         .CaptureRecorded { inputs, .. } => inputs.clone(),
-        .Library { change: .MainAngle { angle, .. } } => [angle].to_vec(),
+        .Library { change: .MainAngle { angle, .. } } | .Library { change: .AngleText { angle, .. } } => [angle].to_vec(),
+        .Library { change: .Angles { angles, .. } } => angles.clone(),
         .PlaylistSet { input, entries } => {
             let out: Vec<freemix.protocol.WireInputId> = [input].to_vec()
             for e in entries { if e.angle is .Some(a) { out.push(a) } }
@@ -579,6 +588,8 @@ priv fn deck_change(
         _ => fail CliFailure.domain("not a replay command"),
     }
     receipt.revision = remote_submit(fd, mut w, payload, expected, until)?
+    // It is accepted: no answer to this question may turn it into a failure.
+    if payload is .Reel { operation: .Export { .. } } && (try deck_reels(fd, mut w, until)) is .Ok(.Some(s)) { receipt.unsafe_disk = s.unsafe_disk }
     if call.wait {
         if receipt.job is .Some(job) {
             deck_follow(fd, mut w, job, cancel, "accepted at revision ${receipt.revision}", call.wait_seconds)?
@@ -591,5 +602,6 @@ priv fn deck_change(
     if receipt.job is .Some(id) { out.push(" job=${id}") }
     if receipt.confirmed { out.push(if cancel { " cancelled" } else { " completed" }) }
     out.push("\n")
+    out.push(deck_disk_text(receipt.unsafe_disk))
     out
 }

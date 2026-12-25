@@ -24,13 +24,13 @@ def keep(p):
 
 class Desk(Studio):
     """A daemon that takes calls."""
-    def __init__(self, name, *more, at="127.0.0.1", secret=None, inputs=(5, 6), rtc=None, web="127.0.0.1", tls=None, gain=0):
+    def __init__(self, name, *more, at="127.0.0.1", secret=None, inputs=(5, 6), rtc=None, web="127.0.0.1", tls=None, gain=0, rules=()):
         """`gain` is the fader of every guest, in thousandths of a dB."""
         self.gain = gain
         self.sip = "%s:%d" % (at, S.free_port(20))
         self.more = {"FREEMIX_SIP_PASSWORD": secret} if secret else {}
         try:
-            super().__init__(name, list(inputs), extra=["--sip-listen", self.sip, *more], rtc=rtc, web=web, tls=tls)
+            super().__init__(name, list(inputs), rules=rules, extra=["--sip-listen", self.sip, *more], rtc=rtc, web=web, tls=tls)
         except Exception:
             # Why it does not start is lost otherwise.
             child = getattr(self, "child", None)
@@ -60,7 +60,10 @@ class Desk(Studio):
 
     def call(self, name, fits=lambda c: True, seconds=10):
         """Waits for the call with this name that fits."""
-        return until("a call of %s" % name, seconds, lambda: next((c for c in self.calls()["calls"] if name in c["name"] + c["number"] and fits(c)), None))
+        try:
+            return until("a call of %s" % name, seconds, lambda: next((c for c in self.calls()["calls"] if name in c["name"] + c["number"] and fits(c)), None))
+        except (Failed, S.Failed) as why:
+            raise Failed("%s; the daemon has %s" % (why, json.dumps(self.calls())[-900:]))
 
     def gone(self, call, seconds=10):
         until("the end of call %d" % call, seconds, lambda: not any(c["call"] == call for c in self.calls()["calls"]))
@@ -313,6 +316,102 @@ def lossy():
     link.close()
 
 
+def keys():
+    """Telephone keys: told once each and in order over a link that doubles and reorders packets, and acting only when an operator allowed it."""
+    link = Link(0, 45, outer=True, twice=0.5)
+    held.append(link.close)
+    a, b = link.SIDES
+    rule = lambda n, at, key, shortcut: {"id": n, "input": at, "event": {"KeyPressed": {"key": key}}, "shortcut": shortcut}
+    d = Desk("keys", "--sip-allow", "10.77.0.0/24", at=a[1], rules=[rule(1, 5, "1", 8), rule(2, 5, "2", 9), rule(3, 6, "1", 8)])
+    pressed = lambda c: "".join(e["detail"] for e in d.calls()["events"] if e["event"] == "digit" and e["call"] == c["call"])
+
+    def press(phone, call, digits):
+        """One after the other, as a person does. Returns once the daemon has told of all of them."""
+        before = pressed(call)
+        for digit in digits:
+            phone.do("sndcode", digit)
+            time.sleep(0.35)
+        until("the keys " + digits, 6, lambda: len(pressed(call)) >= len(before) + len(digits))
+        time.sleep(0.8)
+        check("the keys %s are told once each and in order" % digits, pressed(call) == before + digits, pressed(call))
+
+    talks = lambda name: d.call(name, lambda c: c["live"] and c["state"] == "talking" and c["input"] == "done", 20)
+    ana = keep(Baresip("keys-ana", '"Ana" <sip:ana@%s>;regint=0;audio_codecs=PCMU/8000/1' % b[1], ANA, port=5060, at=b[1], inside=b[0]))
+    ana.do("dial", "sip:%s@%s" % (d.invite("Ana"), d.sip))
+    d.cli("sip", "answer", d.call("Ana", seconds=20)["call"], 5)
+    a_call = talks("Ana")
+    press(ana, a_call, "1234567890*#")
+    check("each key is told with the seat", all(e["guest"] == a_call["guest"] for e in d.calls()["events"] if e["event"] == "digit"))
+    check("nothing happens before an operator allows it", d.program() == 1 and not a_call["keys"], d.program())
+    d.cli("sip", "keys", a_call["call"], "on")
+    time.sleep(0.5)
+    check("what was pressed before is not made up for", d.program() == 1)
+    began = time.monotonic()
+    ana.do("sndcode", "1")
+    until("input 5 on Program", 5, lambda: d.program() == 5)
+    print("info from the key to Program: under %.2f s, asking included" % (time.monotonic() - began), flush=True)
+    press(ana, a_call, "2")
+    check("key 2 has a rule of its own", d.program() == 1, d.program())
+    d.cli("sip", "keys", a_call["call"], "off")
+    press(ana, a_call, "1")
+    check("and none acts once that is taken back", d.program() == 1, d.program())
+    print("info of %d packets on the link %d came twice" % (link.carried, link.doubled), flush=True)
+
+    # Nobody vouches for this one.
+    eve = keep(Baresip("keys-eve", account("Eve", "PCMA/8000/1"), BO, port=0, at=b[1], inside=b[0]))
+    eve.do("dial", "sip:77@" + d.sip)
+    d.cli("sip", "answer", d.call("Eve", seconds=20)["call"], 6)
+    e_call = talks("Eve")
+    try:
+        d.cli("sip", "keys", e_call["call"], "on")
+        refused = ""
+    except Failed as why:
+        refused = str(why)
+    check("a caller without an invitation is refused", "permission_denied" in refused, refused)
+    status, got, why = d.agent("sip.keys", {"call": str(e_call["call"]), "on": True, "retryKey": "e1"}, "--grant", "calls", "--project", str(deep(d.seen, "project")))
+    check("for an agent too", status and "permission_denied" in str(got) + why, (got, why))
+    press(eve, e_call, "1")
+    check("so the keys do nothing", d.program() == 1, d.program())
+    d.cli("sip", "keys", e_call["call"], "anyone")
+    press(eve, e_call, "1")
+    check("until a person says that anyone may", d.program() == 6, d.program())
+    for c in (a_call, e_call):
+        d.cli("sip", "hangup", c["call"])
+        d.gone(c["call"])
+
+    # Tones in the sound are sound. This one says 1 5 9 # with its voice, as a menu's recording would.
+    pairs, say = ((697, 1209), (770, 1336), (852, 1477), (941, 1477)), []
+    carl = keep(Baresip("keys-carl", account("Carl", "PCMU/8000/1"), 440, at=b[1], inside=b[0]))
+    for low, high in pairs * 30:
+        say += [x + y for x, y in zip(S.tone(low, 0.2, 8000), S.tone(high, 0.2, 8000))] + [0.0] * 800
+    S.write_wav(carl.folder + "/say.wav", 8000, say)
+    carl.do("dial", "sip:%s@%s" % (d.invite("Carl"), d.sip))
+    d.cli("sip", "answer", d.call("Carl", seconds=20)["call"], 5)
+    c_call = talks("Carl")
+    d.cli("sip", "keys", c_call["call"], "on")
+    d.begin()
+    span = d.span(5)
+    d.finish()
+    part = d.sound[int((span[0] + d.early) * 48000):int((span[1] + d.early) * 48000)]
+    loud = [max(level(part[i:i + 4800], 48000, hz) for i in range(0, len(part) - 4800, 4800)) for hz in (697, 1336, 1477)]
+    check("the tones are heard on Program", all(x > 0.1 for x in loud), loud)
+    check("and none of them is a key", pressed(c_call) == "" and d.program() == 6, (pressed(c_call), d.program()))
+
+    # A phone that sends its keys with the signalling. linphonec leaves one out when they are pressed within three seconds.
+    lin = keep(Linphone("keys-lin", BO, "PCMU", at=b[1], inside=b[0], info=True))
+    lin.do("call sip:%s@%s" % (d.invite("Lin"), d.sip))
+    d.cli("sip", "answer", d.call("Lin", seconds=20)["call"], 6)
+    l_call = talks("Lin")
+    for digit in "15*#":
+        lin.do(digit)
+        time.sleep(3.5)
+    check("keys as INFO are told once each and in order", pressed(l_call) == "15*#", (pressed(l_call), d.calls()["events"][-6:], d.calls()["malformed"]))
+    check("the studio said nothing of an invitation in its events", "fmg1_" not in json.dumps(d.calls()))
+    d.close()
+    held.remove(link.close)
+    link.close()
+
+
 def flood():
     d = Desk("flood")
     ana = keep(Baresip("flood-ana", account("Ana", "PCMU/8000/1"), ANA))
@@ -544,7 +643,7 @@ def eight():
     d.close()
 
 
-STORIES = {"calls": calls, "opus": opus, "dial": dial, "lossy": lossy, "flood": flood, "party": party, "eight": eight}
+STORIES = {"calls": calls, "opus": opus, "dial": dial, "lossy": lossy, "keys": keys, "flood": flood, "party": party, "eight": eight}
 
 if __name__ == "__main__":
     code = 1

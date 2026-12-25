@@ -11,6 +11,8 @@ pub struct MediaStatus {
     pub title_diagnostics: u64
     pub audio_error: Option<str>
     pub gpu_composites: u64
+    /// Pictures that are drawn less often, on a machine that is short of time.
+    @std.Json(omit_empty: true) pub shedding: Option<ShedReport> = .None
     pub linear_video: freemix.live_video.LinearVideoStatus = freemix.live_video.LinearVideoStatus {}
     pub displays: Vec<ScreenStatus>
     pub display_output_status: Vec<freemix.protocol.DisplaySignalStatus> = []
@@ -36,6 +38,16 @@ pub struct MediaStatus {
     pub discs: Vec<DiscReport> = []
     /// Input that a child process read first.
     @std.Json(omit_empty: true) pub checked: Option<VetCounts> = .None
+}
+
+/// The end of a tick: whether something must give way, or may come back.
+priv fn note_shed(mut live: MediaState, show: freemix.engine.ShowState, began: u64, now_ms: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    if show.frame_rate.num == 0 { return }
+    let ended = std.sys.Clock.now()
+    let step = live.shed.step
+    shed_tick(mut live.shed, ended.saturating_sub(began), ended.saturating_sub(now_ms.saturating_mul(1_000_000)),
+        1_000_000_000 * show.frame_rate.den / show.frame_rate.num)
+    if live.shed.step != step { std.sys.Stdio.eprintln(shed_line(live.shed)) }
 }
 
 priv fn describe_media(live: MediaState) -> MediaStatus {
@@ -70,6 +82,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
         title_diagnostics: diagnostics,
         audio_error: live.meters.error.clone(),
         gpu_composites: live.gpu_composites,
+        shedding: shed_report(live.shed),
         linear_video: live.video.linear,
         displays: live.displays.clone(),
         display_output_status: live.signals.clone(),
@@ -218,6 +231,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
         error => fail MediaError { message: "audio graph: ${std.text.show(error)}" }
     })
     let cwd = std.sys.cwd() catch { _ => fail MediaError { message: "could not determine working directory" } }
+    live.roster.gate = options.stream_gate.clone()
     live.roster.secrets = load_network_secrets(options.network_secrets, options.bundle)?
     live.roster.admitted.set = admitted.clone()
     let omt_ids = omt_input_ids(options.omt)
@@ -229,7 +243,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     validate_grants(config, project, admitted.on)?
     live.guests = prepare_guests(options.guests, prepared, project, core.server.state_epoch, guest_run)?
     live.discs = prepare_discs(options.discs, prepared, project)?
-    live.browser = prepare_browser(options.browser, prepared, project, options.native)?
+    live.browser = prepare_browser(options.browser, prepared, project, options.native, browser_places(options.browser, project, options.native)?)?
     live.telestrator = prepare_telestrator(options.telestrator, prepared, project, mut live.frames)?
     check_relay_ports(options.device_ports, project)?
     live.virtual_cameras = prepare_virtual(options.virtual_cameras, project)?
@@ -264,6 +278,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
         abandon_media(mut live)
         fail MediaError { message: "capture and network grants must match the loaded sources" }
     }
+    if live.native { let _ = core.bind_delay_rooms(live_delay_rooms(live.delays)) }
     core.engine.runtime_update { mut show =>
         show.media = prepared.media.clone()
         show.media_lists = prepared.media_lists.clone()
@@ -597,6 +612,7 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
 }
 
 pub layer MediaDriver.Connected: MediaDriver needs {
+    SessionFiles,
     InputQueue, TimedImageQueue, StingerPasses, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
     freemix.live_replay.ReplayDesk, freemix.process.Processes, KeyFillPictures, freemix.playback.LiveClips,
     freemix.capture_node.RelayLink, freemix.capture_node.RelayGate,
@@ -659,7 +675,8 @@ pub layer MediaDriver.Connected: MediaDriver needs {
 
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
         now_ms: u64) -> Vec<MediaStep> {
-        if live.relay.is_some() { relay_poll(mut live.relay, show.frame_rate, std.sys.Clock.now()) }
+        let began = std.sys.Clock.now()
+        if live.relay.is_some() { relay_poll(mut live.relay, show.frame_rate, began) }
         connect_admitted(mut live, show)
         poll_network(mut live, now_ms)
         follow_direct(live.direct, show, project)
@@ -707,6 +724,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         encode_shared_outputs(mut live, show, project, now_ms)
         note_session(mut live, show, now_ms)
         update_publications(mut live, now_ms)
+        note_shed(mut live, show, began, now_ms)
         move delivered
     }
 
@@ -729,6 +747,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             live.publishers_started = false
             if !close_browser(mut live.browser) { ok = false }
             if !close_plugins(mut live.plugins) { ok = false }
+            close_peaks(mut live.peaks)
             close_screen_live(mut live.screens)
             if !stop_discs(mut live.discs) { ok = false }
             if !close_device_ports(mut live.device_ports) { ok = false }
@@ -742,6 +761,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
                 close_feed(mut feed)
             }
             if !service_outputs(mut live, true) { ok = false }
+            report_all_unfinished(mut live)
             close_session(mut live)
             return ok
         }
@@ -750,6 +770,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         poll_helpers(mut live.cameras)
         // The last navigation or removal may still have a decoder to reap.
         if live.discs.started { DiscFeeds.pump_once(std.sys.Clock.now() / 1_000_000) }
+        poll_peaks(mut live.destinations, mut live.peaks, std.sys.Clock.now() / 1_000_000)
         plugin_poll(mut live.plugins, std.sys.Clock.now() / 1_000_000)
         if !live.screens.tracks.is_empty() { freemix.live_source.ScreenFeeds.poll() }
         if live.browser.host.is_some() { browser_poll(mut live.browser, std.sys.Clock.now() / 1_000_000) }

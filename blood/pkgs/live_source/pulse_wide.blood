@@ -27,7 +27,6 @@ priv fn capture_args(d: freemix.devices.Device, sound: AudioChannels) -> Vec<str
 /// An older helper, no PipeWire server, or a device it does not fit into stereo.
 priv fn no_direct_sound(code: u8) -> bool { code == 2 || code == 3 || code == 7 }
 
-/// The newest `latency FRAMES` line.
 /// How the helper's sound thread is scheduled: realtime, realtime_kit, high or normal.
 priv fn told_priority(log: str) -> Option<SoundPriority> {
     let found: Option<SoundPriority> = .None
@@ -39,6 +38,7 @@ priv fn told_priority(log: str) -> Option<SoundPriority> {
     found
 }
 
+/// The newest `latency FRAMES` line.
 priv fn told_latency(log: str) -> Option<u64> {
     let found: Option<u64> = .None
     let lines = log.split("\n")

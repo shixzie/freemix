@@ -1,0 +1,172 @@
+namespace freemixd_main
+
+// The peaks of a finished recording as a player hears them (AU-005). A lossy codec gives back
+// peaks that were not in the sound it got, so a ceiling can hold before it and not after it.
+// FFmpeg reads each file that had a ceiling once more, one at a time, at the lowest priority
+// and only while no recorder writes.
+
+/// Of the files of the current or last take that had a ceiling from beginning to end.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DecodedPeak {
+    pub files: u64 = 0
+    pub over: u64 = 0
+    /// Files that FFmpeg did not read to the end.
+    pub unread: u64 = 0
+    /// `None` when all of them are silent.
+    pub highest_dbtp: Option<f64> = .None
+}
+
+priv struct WrittenFile {
+    handle: freemix.live_sink.SinkHandle
+    slot: u64
+    take: u64
+    ceiling_millidb: i64
+    /// Empty until the file is finished.
+    path: str = ""
+}
+
+priv struct PeakDesk {
+    waiting: Vec<WrittenFile> = []
+    child: Option<u64> = .None
+    deadline_ms: u64 = 0
+    next_ms: u64 = 0
+}
+
+/// FFmpeg's meter and ours differ by less than this.
+priv const PEAK_TOLERANCE_DB: f64 = 0.15
+priv const PEAK_LOOK_MS: u64 = 200
+priv const PEAK_MOST_MS: u64 = 1_800_000
+/// Of a take that is cut into files. The oldest are left out beyond it.
+priv const PEAK_MOST_WAITING: u64 = 256
+
+/// The ceiling of the file that begins now.
+priv fn begin_peak_file(mut d: Destination) { d.file_ceiling = d.spec.ceiling_millidb }
+
+/// The highest that was set while the file was written, and none once there was none.
+priv fn note_peak_ceiling(mut d: Destination, millidb: Option<i64>) {
+    d.file_ceiling = if d.file_ceiling is .Some(a) && millidb is .Some(b) { .Some(std.num.max(a, b)) } else { .None }
+}
+
+/// The recorder has been told to finish this file.
+priv fn end_peak_file(mut d: Destination, handle: freemix.live_sink.SinkHandle) {
+    if !d.recorder { return }
+    let .Some(ceiling_millidb) = d.file_ceiling else { return }
+    d.written.push(WrittenFile { handle, slot: d.status.id, take: d.take, ceiling_millidb })
+}
+
+/// The encoder has ended. A failed file is not read.
+priv fn reap_written(mut d: Destination, handle: freemix.live_sink.SinkHandle, finished: bool) needs { freemix.live_sink.Sinks } {
+    match (try freemix.live_sink.Sinks.reap(handle)) {
+        .Ok(report) if finished => settle_peak_file(mut d, handle, report.outputs),
+        _ => settle_peak_file(mut d, handle, []),
+    }
+}
+
+/// `outputs` are the paths of the finished file, or none if it failed.
+priv fn settle_peak_file(mut d: Destination, handle: freemix.live_sink.SinkHandle, outputs: [str]) {
+    let picture = ""
+    for path in outputs { if path.ends_with(".mp4") || path.ends_with(".mkv") { picture = path.clone() } }
+    for file in mut d.written { if file.handle == handle { file.path = picture.clone() } }
+    if picture.is_empty() { d.written.retain { file => file.handle != handle } }
+}
+
+priv fn peak_args(path: str) -> Vec<str> {
+    ["-n", "19", "ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-threads", "1", "-i", "file:${path}", "-map", "0:a:0",
+        "-af", "ebur128=peak=true:framelog=verbose", "-f", "null", "-"].to_vec()
+}
+
+/// The last peak in FFmpeg's summary: `.Some(.None)` is silence, `.None` no summary.
+priv fn peak_said(log: str) -> Option<Option<f64>> {
+    let .Ok(at) = (try std.text.rfind(log, "Peak:")) else { return .None }
+    let rest = std.text.trim(log[at + 5..])
+    let .Ok(end) = (try std.text.find(rest, " dBFS")) else { return .None }
+    let word = rest[0..end]
+    if word == "-inf" { return .Some(.None) }
+    match (try std.num.parse_f64(word)) { .Ok(v) => .Some(.Some(v)), .Err(_) => .None }
+}
+
+priv fn peak_result(mut d: Destination, file: WrittenFile, said: Option<Option<f64>>) needs { std.sys.Stdio } {
+    let limit = file.ceiling_millidb.to_f64() / 1000.0
+    let line = "FREEMIXD_RECORDER_PEAK\tv=1\tslot=${file.slot}\tceiling_dbtp=${limit}"
+    let row = d.status.decoded ?? DecodedPeak {}
+    row.files += 1
+    match said {
+        .None => {
+            row.unread += 1
+            line.push("\tstate=unread")
+        },
+        .Some(.None) => line.push("\tstate=within\tpeak_dbtp=none"),
+        .Some(.Some(peak)) => {
+            row.highest_dbtp = .Some(std.num.max(row.highest_dbtp ?? peak, peak))
+            let over = peak > limit + PEAK_TOLERANCE_DB
+            if over { row.over += 1 }
+            line.push("\tstate=${if over { "over" } else { "within" }}\tpeak_dbtp=${peak}")
+        },
+    }
+    std.sys.Stdio.eprintln(line)
+    // Of an earlier take only the log says it.
+    if d.take == file.take { d.status.decoded = .Some(row) }
+}
+
+/// Takes over what the recorders finished, and says whether one still writes.
+priv fn collect_peaks(mut destinations: Vec<Destination>, mut desk: PeakDesk) -> bool {
+    let writing = false
+    for d in mut destinations {
+        if !d.recorder { continue }
+        if d.handle.is_some() || !d.finishing.is_empty() { writing = true }
+        while !d.written.is_empty() && !d.written[0].path.is_empty() {
+            if d.written.try_remove(0) is .Some(file) { desk.waiting.push(move file) }
+        }
+    }
+    // The first one may be in FFmpeg's hands.
+    while desk.waiting.len() > PEAK_MOST_WAITING && desk.waiting.try_remove(1).is_some() {}
+    writing
+}
+
+/// What FFmpeg found. The outer `None`: it still reads. The next one: it could not.
+priv fn look_peak(child: u64, late: bool) -> Option<Option<Option<f64>>> needs { freemix.process.Processes, std.sys.Stdio } {
+    let .Ok(status) = (try freemix.process.Processes.poll_once(child)) else { return .Some(.None) }
+    let .Exited { exit } = status.phase else {
+        if !late { return .None }
+        end_peak_child(try freemix.process.Processes.abort(child))
+        return .Some(.None)
+    }
+    let said: Option<Option<f64>> = .None
+    if exit is .Code { code: 0 } && (try freemix.process.Processes.stderr(child)) is .Ok(tail) {
+        said = peak_said(std.text.from_utf8_lossy(tail.bytes.view_of()))
+    }
+    end_peak_child(try freemix.process.Processes.release(child))
+    .Some(said)
+}
+
+priv fn end_peak_child(ended: Result<(), freemix.process.ProcError>) needs { std.sys.Stdio } {
+    if ended is .Err(error) { std.sys.Stdio.eprintln("freemixd: the reader of a finished recording did not end: ${error}") }
+}
+
+/// On every turn of the reactor. Never waits.
+priv fn poll_peaks(mut destinations: Vec<Destination>, mut desk: PeakDesk, now_ms: u64) needs { freemix.process.Processes, std.sys.Stdio } {
+    if now_ms < desk.next_ms { return }
+    desk.next_ms = now_ms + PEAK_LOOK_MS
+    let writing = collect_peaks(mut destinations, mut desk)
+    if desk.waiting.is_empty() { return }
+    let said: Option<Option<f64>> = .None
+    if desk.child is .Some(child) {
+        let .Some(found) = look_peak(child, now_ms >= desk.deadline_ms) else { return }
+        said = found
+        desk.child = .None
+    } else {
+        if writing { return }
+        let spec = freemix.process.ProcSpec { program: "nice", args: peak_args(desk.waiting[0].path), stderr_limit: 4096 }
+        desk.child = (try freemix.process.Processes.start(spec)).ok()
+        desk.deadline_ms = now_ms + PEAK_MOST_MS
+        if desk.child.is_some() { return }
+    }
+    let .Some(file) = desk.waiting.try_remove(0) else { return }
+    for d in mut destinations { if d.recorder && d.status.id == file.slot { peak_result(mut d, file, said) } }
+}
+
+/// Files that were not read yet stay unread: a stop does not wait for them.
+priv fn close_peaks(mut desk: PeakDesk) needs { freemix.process.Processes, std.sys.Stdio } {
+    desk.waiting.clear()
+    if desk.child.take() is .Some(child) { end_peak_child(try freemix.process.Processes.abort(child)) }
+}

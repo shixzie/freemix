@@ -14,6 +14,7 @@ priv struct ImagePanel {
     seed: Ref
     repeat: Picker<bool>
     motion: Picker<SlideMotion>
+    thumbnails: Picker<freemix.protocol.WireSlideThumbnails>
     // Everything shown for one kind only, captions included.
     sequence: Vec<Ref>
     slides: Vec<Ref>
@@ -52,12 +53,14 @@ priv fn build_image_panel(root: Ref, mut faces: Vec<Face>) -> ImagePanel needs {
     fill_picker(mut order, [(false, "In order"), (true, "Shuffle")].to_vec())
     let seed_name = image_caption(root, mut faces, 142.0, 535.0, 36.0, "Seed")
     let seed = input_field(root, "Shuffle seed", "Optional. The same number gives the same order. / Opcional: el mismo número da el mismo orden.", 180.0, 533.0, 198.0)
-    let motion = picker<SlideMotion>(root, "Image motion", "Slow movement while an image is shown. / Movimiento lento de cada imagen.", 382.0, 532.0, 280.0)
+    let motion = picker<SlideMotion>(root, "Image motion", "Slow movement while an image is shown. / Movimiento lento de cada imagen.", 382.0, 532.0, 142.0)
     fill_picker(mut motion, [(SlideMotion.Still, "No motion"), (.ZoomIn, "Zoom in"), (.ZoomOut, "Zoom out"), (.Alternate, "Zoom in, then out"), (.Pan, "Pan")].to_vec())
+    let thumbnails = picker<freemix.protocol.WireSlideThumbnails>(root, "Presenter pictures", "Small pictures for the presenter, or names only. / Miniaturas para el presentador, o solo nombres.", 526.0, 532.0, 136.0)
+    fill_picker(mut thumbnails, [(freemix.protocol.WireSlideThumbnails.Auto, "Pictures: auto"), (.On, "Pictures: on"), (.Off, "Pictures: off")].to_vec())
 
     let sequence = [rate_name, rate, gaps.view, end.view].to_vec()
-    let slides = [hold_name, hold, transition.view, over_name, over, repeat.view, order.view, seed_name, seed, motion.view].to_vec()
-    ImagePanel { fit, rate, gaps, end, hold, transition, over, order, seed, repeat, motion, sequence, slides }
+    let slides = [hold_name, hold, transition.view, over_name, over, repeat.view, order.view, seed_name, seed, motion.view, thumbnails.view].to_vec()
+    ImagePanel { fit, rate, gaps, end, hold, transition, over, order, seed, repeat, motion, thumbnails, sequence, slides }
 }
 
 priv fn read_images(m: ImagePanel) -> ImageOptions needs { OutputKit } {
@@ -65,7 +68,7 @@ priv fn read_images(m: ImagePanel) -> ImageOptions needs { OutputKit } {
         rate: exact_text(m.rate).trim().clone(), gaps: selected(m.gaps) ?? .HoldPrevious, end: selected(m.end) ?? .Loop
         fit: selected(m.fit) ?? .Fit, hold: exact_text(m.hold).trim().clone(), transition: selected(m.transition) ?? .Fade
         over: exact_text(m.over).trim().clone(), shuffle: selected(m.order) ?? false, seed: exact_text(m.seed).trim().clone()
-        repeat: selected(m.repeat) ?? true, motion: selected(m.motion) ?? .Still
+        repeat: selected(m.repeat) ?? true, motion: selected(m.motion) ?? .Still, thumbnails: selected(m.thumbnails) ?? .Auto
     }
 }
 
@@ -73,7 +76,7 @@ priv fn paint_images(m: ImagePanel, form: InputForm, edit: bool) needs { OutputK
     OutputKit.hide(m.fit.view, !is_image_kind(form.kind))
     for view in m.sequence { OutputKit.hide(view, form.kind != "sequence") }
     for view in m.slides { OutputKit.hide(view, !is_slides_kind(form.kind)) }
-    for view in [m.fit.view, m.rate, m.gaps.view, m.end.view, m.hold, m.transition.view, m.order.view, m.repeat.view, m.motion.view] {
+    for view in [m.fit.view, m.rate, m.gaps.view, m.end.view, m.hold, m.transition.view, m.order.view, m.repeat.view, m.motion.view, m.thumbnails.view] {
         OutputKit.enable(view, edit)
     }
     OutputKit.enable(m.over, edit && form.images.transition != .Cut)

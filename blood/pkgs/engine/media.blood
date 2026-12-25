@@ -99,6 +99,11 @@ fn apply_list_control(
                 to = at - 1
             } else if wraps {
                 to = order.len() - 1
+                // Before a shuffled pass lies the end of the one before it.
+                if slot.list.options.shuffle_seed.is_some() && slot.list.cycle > 0 {
+                    slot.list.cycle -= 1
+                    order = slot.list.play_order()
+                }
             } else {
                 return .Err(reject_conflict("operation", "no_previous_item", "the first item is active"))
             }

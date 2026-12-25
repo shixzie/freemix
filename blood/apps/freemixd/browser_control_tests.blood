@@ -17,7 +17,7 @@ priv fn bcd_operator() -> freemix.ingress.CallerContext { freemix.ingress.Caller
 priv fn bcd_desk(p: freemix.model.Project, show: freemix.engine.ShowState) -> BrowserDesk
     needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes, PageStage } fails { MediaError, freemix.daemon_arguments.ArgError } {
     let id = p.inputs[2].id.value
-    let desk = prepare_browser(page_launch(p, ["--browser-options", "${id}=audio,interactive"])?, show, p, .Some(page_config(p)))?
+    let desk = prepare_browser(page_launch(p, ["--browser-options", "${id}=audio,interactive"])?, show, p, .Some(page_config(p)), page_places())?
     begin_browser_run(mut desk, .Some(72))
     let frames: Vec<freemix.render.SourceFrame> = []
     let blocks: Vec<freemix.live_audio.SourceBlock> = []

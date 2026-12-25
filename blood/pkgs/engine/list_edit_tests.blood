@@ -76,6 +76,8 @@ test "list edit: a refused edit names its reason, never a path, and changes noth
     assert le_issue(show, .Insert { items: [le_item(7, "x")] }) == "duplicate_id"
     assert le_issue(show, .Insert { items: [le_item(10, "x")], index: .Some(4) }) == "out_of_range"
     assert le_issue(show, .Trim { item: 4, mark_in: 9, mark_out: .Some(9) }) == "invalid_marks"
+    assert le_issue(show, .Transition { item: 4, transition: .Some(freemix.model.MediaListTransition { kind: .Fade, duration_frames: 601 }) }) == "out_of_range"
+    assert le_issue(show, .Transition { item: 5, transition: .None }) == "unknown_item"
     assert le_issue(show, .Rename { item: 4, title: .Some("") }) == "invalid_title"
     let many: Vec<freemix.model.MediaListItem> = []
     for i in 0..freemix.model.MAX_MEDIA_LIST_ITEMS { many.push(le_item((100 + i).to_u32(), "x")) }
@@ -106,6 +108,7 @@ test "list edit: an open reader restarts only when the active clip changes" {
     let row = show.input_index(input5()) ?? 0
     let cue = show.media_lists[0].cue_generation
     for change in [MediaListChange.Insert { items: [le_item(10, "d")], index: .Some(0) }, .Reorder { items: [9, 7, 4] },
+        .Transition { item: 7, transition: .Some(freemix.model.MediaListTransition { kind: .Dip, duration_frames: 4 }) },
         .Remove { items: [4] }, .Rename { item: 7, title: .Some("x") }, .Trim { item: 9, mark_in: 3 }] {
         let next = le_ok(show, change)
         assert next.media_lists[0].cue_generation == cue && next.inputs[row].generation == show.inputs[row].generation

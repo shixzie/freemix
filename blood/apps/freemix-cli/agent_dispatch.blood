@@ -22,6 +22,7 @@ priv fn agent_catalogue() -> Vec<AgentSpec> {
     agent_control_specs(mut specs)
     agent_operate_specs(mut specs)
     agent_keys_specs(mut specs)
+    agent_stream_specs(mut specs)
     agent_live_specs(mut specs)
     agent_extra_specs(mut specs)
     agent_doctor_specs(mut specs)
@@ -114,14 +115,57 @@ priv fn agent_resolve(catalogue: Vec<AgentSpec>, access: AgentAccess, path: str,
         if !agent_enabled(access, spec) {
             fail agent_error("grant_required", "This method needs the '${spec.grant}' launch grant. Ask the operator before changing access.")
         }
-        agent_validate_names(agent_parameters(spec), fields)?
+        agent_validate_names(agent_parameters(spec), fields) catch { e => fail agent_taught(e, [spec.clone()]) }
         return i
     }
-    fail agent_unsupported()
+    // Search ranks by meaning; a slip of the pen is nearest by its letters.
+    let near = agent_near(catalogue, access, path)
+    let e = agent_error("unknown_method", if near.is_empty() { "There is no method ${path}. Look with search()." }
+        else { "There is no method ${path}. Nearest: ${std.text.join(near.map { s => s.path.clone() }, ", ")}." })
+    fail agent_taught(e, near)
+}
+
+/// The error with the signatures of what was meant.
+priv fn agent_taught(e: AgentError, specs: Vec<AgentSpec>) -> AgentError {
+    let told = e.clone()
+    if !specs.is_empty() { told.hint = .Some(std.text.join(specs.map { s => agent_signature(s) }, "\n")) }
+    told
+}
+
+/// Steps to turn one name into the other: a letter more, less or other.
+priv fn agent_steps(a: str, b: str) -> u64 {
+    let row: Vec<u64> = []
+    for j in 0..b.len() + 1 { row.push(j) }
+    for i in 0..a.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let same = if a.byte(i) == b.byte(j) { corner } else { corner + 1 }
+            corner = row[j + 1]
+            row[j + 1] = std.num.min<u64>(same, std.num.min<u64>(row[j], corner) + 1)
+        }
+    }
+    row[b.len()]
+}
+
+/// At most three methods that this launch may call, nearest first.
+priv fn agent_near(catalogue: Vec<AgentSpec>, access: AgentAccess, path: str) -> Vec<AgentSpec> {
+    // set_fields, SetFields and setfields all mean setFields.
+    let asked = freemix.model.ascii_lowercase(path.replace("_", ""))
+    let open = catalogue.filter { s => agent_enabled(access, s) }
+    let far = open.map { s => agent_steps(asked, freemix.model.ascii_lowercase(s.path)) }
+    let out: Vec<AgentSpec> = []
+    for steps in 0..std.num.max<u64>(asked.len() / 4, 2) + 1 {
+        for i in 0..open.len() { if far[i] == steps && out.len() < 3 { out.push(open[i].clone()) } }
+    }
+    for i in agent_find(open, std.text.join(rank_words(path, true), " ")) {
+        if out.len() < 3 && !(out.any { s => s.path == open[i].path }) { out.push(open[i].clone()) }
+    }
+    out
 }
 
 priv fn agent_guards(access: AgentAccess, spec: AgentSpec, args: std.json.Value) fails { AgentError } {
-    agent_validate_values(agent_parameters(spec), args)?
+    agent_validate_values(agent_parameters(spec), args) catch { e => fail agent_taught(e, [spec.clone()]) }
     agent_script_guard(access, spec, args)?
     if !spec.write { return }
     if agent_text(args, "project")? != access.project {
@@ -134,12 +178,17 @@ priv fn agent_guards(access: AgentAccess, spec: AgentSpec, args: std.json.Value)
 /// The only layer with access to credentials and the control connection.
 /// Each invocation uses a session at the least role it needs; `agent_links.blood`.
 priv layer NativeAgentMethods(access: AgentAccess, catalogue: Vec<AgentSpec>): AgentMethods
-    needs { AgentLinks, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+    needs { freemix.vetting.FileTrial, AgentLinks, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
     fn check(path: str, fields: Vec<str>) -> bool fails { AgentError } {
+        if path == AGENT_FIND {
+            agent_validate_names(agent_search_params(), fields)?
+            return false
+        }
         let at = agent_resolve(catalogue, access, path, fields)?
         catalogue[at].write
     }
     fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+        if path == AGENT_FIND { return agent_search(catalogue, access, args)? }
         let at = agent_resolve(catalogue, access, path, agent_argument_names(args)?)?
         let spec = catalogue[at]
         agent_guards(access, spec, args)?

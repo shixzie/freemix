@@ -12,6 +12,8 @@ priv struct Media {
     open: bool
     /// The file ends with an end mark.
     marked: bool
+    /// Its first mark is on the way.
+    due: bool = false
 }
 
 priv struct Undeleted {
@@ -38,6 +40,7 @@ pub struct ReplayStore {
     lost: u64
     evicted: u64
     unsynced: u64
+    disk: DiskDesk = DiskDesk {}
     /// Sidecars of sessions as they were last written. See `sheets.blood`.
     sheets: Vec<SheetNote> = []
     sheets_due: bool = false
@@ -69,10 +72,10 @@ priv fn newest(s: ReplayStore, camera: u64) -> Option<u64> {
     found
 }
 
-/// Bytes on disk, counting the end mark each open file still needs.
+/// Bytes on disk, counting the end mark each open or due file still needs.
 priv fn used_bytes(s: ReplayStore) -> u64 {
     let total: u64 = 0
-    for m in s.media { total += if m.open { m.bytes + BLOCK } else { m.bytes } }
+    for m in s.media { total += if m.open || m.due { m.bytes + BLOCK } else { m.bytes } }
     for u in s.undeleted { total += u.bytes }
     total
 }
@@ -118,7 +121,7 @@ priv fn finish_segment(mut s: ReplayStore, i: u64, end_ns: i64) needs { std.sys.
     let path = media_path(s.config, media_name(s.media[i]))
     s.media[i].end_ns = end_ns
     s.media[i].open = false
-    if !write_mark(path, mut s.media[i]) { s.unsynced += 1 }
+    if s.disk.away { seal_later(mut s, i) } else if !write_mark(path, mut s.media[i]) { s.unsynced += 1 }
     sync_catalog(mut s, i)?
 }
 
@@ -248,7 +251,7 @@ pub fn ReplayStore.capture(mut s: ReplayStore, info: ReplayFrameInfo, rgba: [u8]
     if newest(s, camera) is .Some(i) {
         let last = media_last(s.media[i])
         previous = .Some(last)
-        let joins = at_ns - last.head.at_ns <= 2 * last.head.duration_ns.to_i64()
+        let joins = at_ns - last.head.at_ns <= std.num.max<i64>(REPLAY_HOLD_NS, 2 * last.head.duration_ns.to_i64())
         if s.media[i].open {
             let head = s.media[i].head
             let long = (at_ns - s.media[i].entries[0].head.at_ns).to_u64() >= s.config.segment_ns
@@ -359,28 +362,49 @@ pub fn ReplayStore.finish_camera(mut s: ReplayStore, camera: freemix.replay.Came
 }
 
 /// Durably adds the changes of events, bins and reels to the library, and flushes the media that new
-/// events refer to. Takes as long in a large library as in an empty one.
+/// events refer to. Takes as long in a large library as in an empty one. After `hand_off` it only
+/// asks for that; see `save_state`.
 pub fn ReplayStore.save_library(mut s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError } {
+    s.disk.wanted += 1
+    if !s.disk.away { s.save_now()? }
+}
+
+priv fn ReplayStore.save_now(mut s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError } {
+    if s.is_saving() { fail ReplayIoError.State { detail: "the library is being saved" } }
     for m in s.media {
-        if !m.open { continue }
+        if !m.open && !m.due { continue }
         if (try write_blocks(media_path(s.config, media_name(m)), 0, [], true)) is .Err(e) { fail io_error("flush segment", e) }
     }
     if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(media_dir(s.config)))) is .Err(e) { fail io_error("flush directory", e) }
     if (try s.library.save(mut s.state)) is .Err(e) { fail io_error("save library", e) }
+    s.disk.saved = s.disk.wanted
 }
 
-/// Durably publishes all of `state` and flushes the media it refers to.
+/// Durably publishes all of `state`, with the exports, and flushes the media it refers to. After
+/// `hand_off` it only asks for that; see `save_state`.
 pub fn ReplayStore.save(mut s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError } {
-    s.save_library()?
+    s.disk.wanted += 1
+    s.disk.whole = true
+    if !s.disk.away { s.save_all()? }
+}
+
+/// Everything that a save has, here and at once.
+priv fn ReplayStore.save_all(mut s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError } {
+    for x in move std.mem.take(mut s.disk.before) { run_step(x)? }
+    s.save_now()?
     save_document(s, s.library)?
+    s.disk.whole = false
+    s.disk.submitted = []
+    for x in move std.mem.take(mut s.disk.after) { run_step(x)? }
 }
 
 priv fn save_document(s: ReplayStore, library: freemix.replay.LibraryLog) needs { std.sys.Fs } fails { ReplayIoError } {
-    let mark = freemix.replay.LibraryMark { generation: library.generation, line: library.lines - 1 }
-    try { freemix.replay.save_replay_document(state_path(s.config), s.state, mark)? } catch {
-        std.sys.IoError { kind, path } => fail ReplayIoError.Io { operation: "save state", path, kind }
-        _ => fail ReplayIoError.State { detail: invalid_part(s.state) }
-    }
+    run_step(document_step(s, freemix.replay.LibraryMark { generation: library.generation, line: library.lines - 1 })?)?
+}
+
+priv fn document_step(s: ReplayStore, mark: freemix.replay.LibraryMark) -> DiskStep fails { ReplayIoError } {
+    let text = freemix.replay.replay_document_text(s.state, mark) catch { _ => fail ReplayIoError.State { detail: invalid_part(s.state) } }
+    .Replace { path: state_path(s.config), text }
 }
 
 /// Writes the library anew when most of its file is about what is no longer there. It stalls the
@@ -388,7 +412,8 @@ priv fn save_document(s: ReplayStore, library: freemix.replay.LibraryLog) needs 
 pub fn ReplayStore.tidy_library(mut s: ReplayStore, spare: u64) needs { std.sys.Fs } fails { ReplayIoError } {
     let live = s.state.events.events.len() + s.state.reels.len()
     if s.library.stale(s.state) <= spare + live / 2 { return }
-    s.save()?
+    s.disk.wanted += 1
+    s.save_all()?
     let next = match (try freemix.replay.LibraryLog.create(s.config.dir, s.library.generation + 1, s.state)) {
         .Ok(l) => l,
         .Err(e) => fail io_error("rewrite library", e),
@@ -433,7 +458,8 @@ pub fn ReplayStore.remove_event(mut s: ReplayStore, id: freemix.replay.EventId) 
 }
 
 /// Queues an export of `reel` to a new file at the absolute `output_path` and saves. Media still
-/// being recorded for its cameras is finished first, so an export may reach the live edge.
+/// being recorded for its cameras is finished first, so an export may reach the live edge. After
+/// `hand_off` it begins once `save_state` says that it is saved; if that failed, call `withdraw_export`.
 pub fn ReplayStore.submit_export(
     mut s: ReplayStore, id: freemix.replay.ExportJobId, output_path: str, reel: freemix.replay.ReelTimeline,
 ) needs { std.sys.Fs } fails { ReplayIoError } { s.submit_reel(id, output_path, reel, .None, .None)? }
@@ -460,10 +486,10 @@ pub fn ReplayStore.submit_reel(
     s.state.exports.jobs[last].music = music.clone()
     s.state.exports.jobs[last].library = label.clone()
     if (try s.save()) is .Err(e) {
-        let _ = try freemix.replay.RecordExportQueue.cancel(mut s.state.exports, id, mut s.state.catalog)
-        let _ = try freemix.replay.RecordExportQueue.forget(mut s.state.exports, id)
+        if (try s.withdraw_export(id)) is .Err(x) { fail ReplayIoError.State { detail: "${e}; the export could not be taken back: ${x}" } }
         fail e
     }
+    if s.disk.away { s.disk.submitted.push((id, s.disk.wanted)) }
 }
 
 /// Finishes every open segment and saves, for an orderly shutdown.

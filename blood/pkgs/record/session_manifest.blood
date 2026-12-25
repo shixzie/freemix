@@ -7,6 +7,9 @@ namespace freemix.record
 pub const SESSION_SCHEMA: u64 = 1
 pub const SESSION_PREFIX: str = "freemix-session-"
 pub const SESSION_SUFFIX: str = ".json"
+/// Recordings one manifest lists: nine recorders that each begin a new file 113 times while the session goes on.
+/// A session ends when nothing records, so only a show that never stops all its recorders gets there.
+/// Later ones are stored all the same, and `unlisted` counts them.
 pub const MAX_SESSION_TAKES: u64 = 1024
 pub const MAX_SESSION_GAPS: u64 = 4096
 pub const MAX_SESSION_SWITCHES: u64 = 20_000
@@ -44,6 +47,9 @@ pub enum SessionGapKind {
     FramesMissing
     /// This recorder was not running between its previous file and this one.
     Restarted
+    /// The disk was too slow for these frames. The file does not contain them, but its time runs on: what
+    /// follows is in its place, and a separate sound file is silent here.
+    RecordingGap
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -152,6 +158,18 @@ pub struct SessionManifest {
     @std.Json(omit_empty: true) pub continues: Option<str> = .None
     /// Cameras' own packets, stored as they came while this session ran.
     @std.Json(omit_empty: true) pub copies: Vec<SessionCopy> = []
+    /// Set when the session has more recordings than a manifest lists. It is incomplete then, whatever `state` says.
+    @std.Json(omit_empty: true) pub unlisted: Option<SessionUnlisted> = .None
+}
+
+/// What was recorded in the session and is not in its manifest. The files themselves are whole.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SessionUnlisted {
+    pub recordings: u64
+    /// Offset of the first of them, in show frames.
+    pub since: Option<u64> = .None
+    /// Direct recordings are missing as well.
+    pub copies: bool = false
 }
 
 /// A direct recording. It keeps its sender's times, so it has no place in show frames here: `sheet` tells
@@ -233,6 +251,11 @@ pub fn rebase_session(m: SessionManifest, from: str, to: str) -> Option<SessionM
 /// Lists a copy that lies at the absolute `path`. The manifest itself is in `home`.
 pub fn SessionManifest.add_copy(mut m: SessionManifest, input: u64, path: str, home: str) {
     if m.copies.len() < MAX_SESSION_TAKES { m.copies.push(SessionCopy { input, file: relative_path(home, path), sheet: relative_path(home, arrival_sheet_path(path)) }) }
+    else {
+        let known = m.unlisted ?? SessionUnlisted { recordings: 0 }
+        known.copies = true
+        m.unlisted = .Some(known)
+    }
 }
 
 pub fn check_session(m: SessionManifest) fails { SessionManifestError } {
@@ -260,10 +283,10 @@ pub fn check_session(m: SessionManifest) fails { SessionManifestError } {
         }
         if f.start is .None && f.end is .Some(_) { wrong("a file has an end without a start")? }
         if f.gaps.len() > MAX_SESSION_GAPS { wrong("too many gaps")? }
-        let last: [u64; 4] = [0; 4]
+        let last: [u64; 5] = [0; 5]
         for g in f.gaps {
             if g.start >= g.end { wrong("an empty gap")? }
-            let row: u64 = match g.kind { .SourceLost => 0, .SoundLost => 1, .FramesMissing => 2, .Restarted => 3 }
+            let row: u64 = match g.kind { .SourceLost => 0, .SoundLost => 1, .FramesMissing => 2, .Restarted => 3, .RecordingGap => 4 }
             if g.start < last[row] { wrong("gaps overlap")? }
             last[row] = g.end
             if g.kind == .Restarted { if f.start != .Some(g.end) { wrong("a restart is not before its file")? } }

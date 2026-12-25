@@ -123,6 +123,14 @@ priv fn lb_row_text(s: LbState, row: freemix.protocol.ListEditRow) -> freemix.ui
 /// Its playing time, and where it is cut.
 priv fn lb_row_times(row: freemix.protocol.ListEditRow) -> freemix.ui.GuideText {
     let time = lb_time(row.played_ms)
+    if row.transition is .Some(own) {
+        let kind: u64 = 0
+        for i in 0..LB_KINDS.len() { if LB_KINDS[i] == own.kind { kind = i } }
+        let title = lb_kind_title(kind)
+        let rest = lb_row_times(freemix.protocol.ListEditRow { transition: .None, ..row.clone() })
+        return if own.kind == .Cut { lb_text("${rest.en}   ·   ${title.en}", "${rest.es}   ·   ${title.es}") }
+            else { lb_text("${rest.en}   ·   ${title.en} ${own.duration_frames}", "${rest.es}   ·   ${title.es} ${own.duration_frames}") }
+    }
     if row.mark_in == 0 && row.mark_out.is_none() { return lb_text(time, time) }
     let en = if row.mark_out is .Some(out) { "${out}" } else { "end" }
     let es = if row.mark_out is .Some(out) { "${out}" } else { "final" }
@@ -163,6 +171,7 @@ priv fn lb_what(operation: freemix.protocol.ListEditOperation) -> freemix.ui.Gui
         .ImportM3u { .. } => lb_text("import a playlist", "importar una lista"), .Remove { items } => freemix.ui.guide_count(items.len(), "remove {n} item", "remove {n} items", "quitar {n} elemento", "quitar {n} elementos"),
         .Reorder { .. } => lb_text("move an item", "mover un elemento"), .Replace { .. } => lb_text("replace a file", "reemplazar un archivo"),
         .Trim { .. } => lb_text("save marks", "guardar marcas"), .Rename { .. } => lb_text("save a title", "guardar un título"),
+        .Transition { .. } => lb_text("set an item's transition", "fijar la transición de un elemento"),
         .Options { .. } => lb_text("save the options", "guardar las opciones"), .Select { .. } => lb_text("cue an item", "preparar un elemento"),
     }
 }
@@ -230,6 +239,7 @@ priv fn lb_button_title(s: LbState, tag: i64) -> freemix.ui.GuideText {
         LB_INSERT => lb_text("Insert", "Insertar"), LB_IMPORT => lb_text("Import M3U", "Importar M3U"), LB_MAKE => lb_text("Make list", "Crear lista"),
         LB_EXPORT => lb_text("Show as M3U", "Ver como M3U"), LB_AUTO_NEXT => lb_text("Auto next", "Seguir solo"), LB_AUTO_FIRST => lb_text("Back to first", "Volver al primero"),
         LB_LOOP => lb_text("Loop", "Bucle"), LB_SHUFFLE => lb_text("Shuffle", "Aleatorio"), LB_RESHUFFLE => lb_text("Shuffle again", "Otro orden"),
+        LB_ITEM_FADE => lb_text("Item only", "Solo este"), LB_ITEM_PLAIN => lb_text("As the list", "Como la lista"),
         LB_SAVE_OPTIONS => lb_text("Save options", "Guardar opciones"), LB_REPEAT => lb_text("Repeat exactly", "Repetir igual"), LB_DISMISS => lb_text("Dismiss", "Olvidar"),
         _ => lb_fine(),
     }
@@ -268,6 +278,8 @@ priv fn lb_help(tag: i64) -> freemix.ui.GuideText {
         LB_LOOP => lb_text("Whether the list starts over after its last item. Save options sends it.", "Si la lista vuelve a empezar tras el último. Guardar opciones lo envía."),
         LB_SHUFFLE => lb_text("Whether the list plays in a random order. The saved order stays. Save options sends it.", "Si la lista se reproduce en orden aleatorio. El orden guardado no cambia. Guardar opciones lo envía."),
         LB_RESHUFFLE => lb_text("Choose another random order. Save options sends it.", "Elegir otro orden aleatorio. Guardar opciones lo envía."),
+        LB_ITEM_FADE => lb_text("Use the transition shown below only for the way in of the chosen item. Saved at once.", "Usar la transición de abajo solo para la entrada del elemento elegido. Se guarda al momento."),
+        LB_ITEM_PLAIN => lb_text("The chosen item comes in with the list's transition again.", "El elemento elegido vuelve a entrar con la transición de la lista."),
         LB_SAVE_OPTIONS => lb_text("Save how the list goes on and its transition.", "Guardar cómo sigue la lista y su transición."),
         LB_REPEAT => lb_text("Send the same edit with its first key. It is done at most once.", "Enviar la misma edición con su primera clave. Se hace una vez como máximo."),
         LB_DISMISS => lb_text("You have looked. Nothing is sent.", "Ya lo has revisado. No se envía nada."),
@@ -280,7 +292,7 @@ priv fn lb_help(tag: i64) -> freemix.ui.GuideText {
 priv fn list_board_menu(lang: freemix.ui.GuideLanguage) -> Vec<MenuRow> {
     let out: Vec<MenuRow> = []
     for tag in [LB_REFRESH, LB_ABOVE, LB_BELOW, LB_MARK, LB_UNMARK, LB_EARLIER, LB_LATER, LB_PLACE, LB_REMOVE, LB_CUE, LB_SAVE_TITLE, LB_SAVE_MARKS, LB_REPLACE,
-        LB_SAVE_OPTIONS, LB_DISCARD, LB_KEEP, LB_ADD, LB_INSERT, LB_IMPORT, LB_EXPORT, LB_MAKE] {
+        LB_ITEM_FADE, LB_ITEM_PLAIN, LB_SAVE_OPTIONS, LB_DISCARD, LB_KEEP, LB_ADD, LB_INSERT, LB_IMPORT, LB_EXPORT, LB_MAKE] {
         out.push(menu_row(lb_menu_title(tag).pick(lang), tag))
     }
     out
@@ -302,6 +314,7 @@ priv fn lb_menu_title(tag: i64) -> freemix.ui.GuideText {
         LB_AUTO_NEXT => lb_text("Play Next Item by Itself", "Seguir solo con el próximo"), LB_AUTO_FIRST => lb_text("Cue First Item at the End", "Preparar el primero al final"),
         LB_LOOP => lb_text("Loop List", "Lista en bucle"), LB_SHUFFLE => lb_text("Shuffle List", "Lista en orden aleatorio"),
         LB_RESHUFFLE => lb_text("Shuffle List Again", "Otro orden aleatorio"), LB_SAVE_OPTIONS => lb_text("Save List Options", "Guardar opciones de la lista"),
+        LB_ITEM_FADE => lb_text("Use Transition for Item Only", "Usar la transición solo en el elemento"), LB_ITEM_PLAIN => lb_text("Use List Transition for Item", "Usar la transición de la lista en el elemento"),
         LB_REPEAT => lb_text("Repeat List Edit", "Repetir edición de la lista"), LB_DISMISS => lb_text("Dismiss List Edit", "Olvidar edición de la lista"),
         _ => lb_fine(),
     }
@@ -351,7 +364,7 @@ priv fn list_board_guides(mut o: Vec<GuideEntry>) {
         ("list.title.save", LB_SAVE_TITLE), ("list.marks.save", LB_SAVE_MARKS), ("list.replace", LB_REPLACE), ("list.discard", LB_DISCARD), ("list.keep", LB_KEEP),
         ("list.add", LB_ADD), ("list.insert", LB_INSERT), ("list.import", LB_IMPORT), ("list.make", LB_MAKE), ("list.export", LB_EXPORT), ("list.auto.next", LB_AUTO_NEXT),
         ("list.auto.first", LB_AUTO_FIRST), ("list.loop", LB_LOOP), ("list.shuffle", LB_SHUFFLE), ("list.reshuffle", LB_RESHUFFLE), ("list.options.save", LB_SAVE_OPTIONS),
-        ("list.repeat", LB_REPEAT), ("list.dismiss", LB_DISMISS)]
+        ("list.repeat", LB_REPEAT), ("list.dismiss", LB_DISMISS), ("list.item.transition", LB_ITEM_FADE), ("list.item.plain", LB_ITEM_PLAIN)]
     for row in names {
         let need: GuideNeed = match row.1 {
             LB_REFRESH | LB_ABOVE | LB_BELOW | LB_BACK | LB_NEXT | LB_UNMARK | LB_DISCARD | LB_DISMISS => .Open,

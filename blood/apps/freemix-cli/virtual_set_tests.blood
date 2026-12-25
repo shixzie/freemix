@@ -73,13 +73,15 @@ priv fn vt_project(path: str) needs { std.sys.Fs } fails { CliFailure } {
 }
 
 priv fn vt_cli(line: str) -> CliOutcome needs { std.sys.Fs } {
-    let args: Vec<str> = ["vset", "S.freemix"]
-    for word in line.split(" ") { args.push(word.clone()) }
-    run_cli(args)
+    provide { freemix.vetting.FileTrial.Off } {
+        let args: Vec<str> = ["vset", "S.freemix"]
+        for word in line.split(" ") { args.push(word.clone()) }
+        run_cli(args)
+    }
 }
 
 test "virtual set live: cli changes are saved, reopened and kept by other edits" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         vt_project("S.freemix")?
         let before = load_session("S.freemix")?
         assert vt_cli("list").stdout.contains("No virtual sets")
@@ -105,7 +107,7 @@ test "virtual set live: cli changes are saved, reopened and kept by other edits"
 }
 
 test "virtual set live: cli refusals and retries do not change the project twice" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         vt_project("S.freemix")?
         assert vt_cli("create 4 --key one").exit_code == 0
         let saved = load_session("S.freemix")?

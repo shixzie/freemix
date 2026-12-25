@@ -1,0 +1,52 @@
+namespace freemix.confine
+
+// The parent's side.
+
+/// Judges the helper's first line, and asks the kernel about the process. Call it before the helper gets anything to do.
+/// A good report may still name rules that are `missing` on this machine: whether that is enough is for the caller.
+pub fn confine_check(pid: i32, line: str, want: Profile) -> Report needs { std.sys.Fs } fails { Refusal } {
+    let text = line.trim()
+    if !text.starts_with(CONFINE_WORD) { fail Refusal.Silent }
+    let report = std.json.decode<Report>(text[CONFINE_WORD.len()..text.len()]) catch { _ => fail Refusal.Silent }
+    if report.version != CONFINE_VERSION { fail Refusal.Silent }
+    if report.profile != want { fail Refusal.OtherProfile }
+    if !std.os.linux() { return report }
+    let theirs = "/proc/${pid}/status"
+    let .Some(sealed) = status_number(theirs, "NoNewPrivs:") else { fail Refusal.Unknown }
+    if sealed != 1 { fail Refusal.NotHeld }
+    if report.calls {
+        if status_number(theirs, "Seccomp:") != .Some(2) { fail Refusal.NotHeld }
+        // The daemon itself may run under a filter, as in a container, and hands that on: the helper must have one more.
+        if status_number(theirs, "Seccomp_filters:") is .Some(their) && status_number("/proc/self/status", "Seccomp_filters:") is .Some(ours) && their <= ours {
+            fail Refusal.NotHeld
+        }
+    }
+    report
+}
+
+/// One sentence for the operator, None when every rule holds.
+pub fn Report.warning(r: Report, helper: str) -> Option<str> {
+    if r.missing.is_empty() { return .None }
+    let out = "this machine cannot confine ${helper}: "
+    for i in 0..r.missing.len() {
+        if i > 0 { out.push("; ") }
+        out.push(r.missing[i].message())
+    }
+    .Some(out)
+}
+
+priv fn status_number(path: str, name: str) -> Option<u64> needs { std.sys.Fs } {
+    // lint-ignore silent_catch -- None makes the parent refuse the helper, and the helper refuse to run
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return .None }
+    let bytes = std.bytes.Bytes.with_capacity(4_096)
+    while bytes.len() <= 65_536 {
+        // lint-ignore silent_catch -- a line that was not read is not found, which refuses as well
+        let n = std.sys.Fs.read_some(fd, mut bytes) catch { _ => 0 }
+        if n == 0 { break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    for line in std.text.from_utf8_lossy(bytes).lines() {
+        if line.starts_with(name) { return (try std.num.parse_u64(line[name.len()..line.len()].trim())).ok() }
+    }
+    .None
+}

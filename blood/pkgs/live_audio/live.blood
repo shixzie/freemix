@@ -70,6 +70,9 @@ priv struct Channel {
     /// Where the last block left the mute and the aux sends.
     fade: Option<f32> = .None
     sends: Option<[f32; 7]> = .None
+    /// And the gain before the processing, and the level to Master.
+    trim: Option<Level> = .None
+    master: Option<f32> = .None
 }
 
 priv struct Mix {
@@ -276,7 +279,7 @@ priv fn check_controls(show: freemix.engine.ShowState) fails { RenderError } {
             || row.strip.pan_bp < -10000 || row.strip.pan_bp > 10000
             || row.strip.balance_bp < -10000 || row.strip.balance_bp > 10000
             || row.strip.delay_samples > 48000 || row.strip.aux_sends.len() > 7
-            || !row.strip.dsp.validate() { fail RenderError.Controls }
+            || !row.strip.levels.in_range() || !row.strip.dsp.validate() { fail RenderError.Controls }
         for s in row.strip.aux_sends { if !s.validate() { fail RenderError.Controls } }
     }
 }

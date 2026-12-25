@@ -191,6 +191,11 @@ pub fn InputTriggerWatch.observe_calls(mut watch: InputTriggerWatch, show: ShowS
     }
 }
 
+/// A telephone key of the caller on this opening of the input.
+pub fn InputTriggerWatch.observe_key(mut watch: InputTriggerWatch, show: ShowState, input: freemix.types.InputId, generation: u64, key: str, frame: u64) {
+    if freemix.model.is_phone_key(key) { watch.report_person(show, frame, input, generation, .KeyPressed { key: key.clone() }) }
+}
+
 /// The levels of all strips, once a tick and after `observe_calls`. Leave it
 /// out for a tick that was not mixed.
 pub fn InputTriggerWatch.observe_levels(mut watch: InputTriggerWatch, show: ShowState, levels: [InputTriggerLevel], frame: u64, now_ms: u64) {

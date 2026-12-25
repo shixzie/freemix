@@ -1,12 +1,14 @@
 /// RTCP (RFC 3550 §6) with the feedback a mixer endpoint needs: generic NACK and PLI (RFC 4585)
 /// and FIR (RFC 5104), and the receiver bandwidth estimate browsers send (draft-alvestrand-rmcat-remb).
-/// Transport-wide congestion control is not interpreted; it arrives as `Other`.
+/// Transport-wide congestion control (draft-holmer-rmcat-transport-wide-cc-extensions-01) is read and written too.
 namespace freemix.network
 
 pub const RTCP_MAX_PACKETS: u64 = 32
 pub const RTCP_MAX_REPORTS: u64 = 31
 /// Sequence numbers one NACK may name, however it is packed.
 pub const RTCP_MAX_LOST: u64 = 512
+/// Packets one transport-wide feedback may tell about.
+pub const RTCP_MAX_ARRIVALS: u64 = 1024
 
 @derive(Copy, Eq, Show)
 pub enum RtcpError {
@@ -59,6 +61,9 @@ pub enum RtcpPacket {
     FullIntra { sender: u32, entries: Vec<RtcpFir> }
     /// The sender of this can take `bitrate_bps` from these sources together.
     Bandwidth { sender: u32, bitrate_bps: u64, sources: Vec<u32> }
+    /// Which packets from `base` on arrived, and when: `reference` counts 64 ms, each delta 250 us since the one that
+    /// arrived before it, the first since `reference`.
+    Arrivals { sender: u32, media: u32, base: u16, reference: u32, number: u8, deltas: Vec<Option<i64>> }
     Other { kind: u8, count: u8 }
 }
 
@@ -81,7 +86,9 @@ pub fn rtcp_parse(bytes: [u8], reduced: bool) -> Vec<RtcpPacket> fails { RtcpErr
         if bytes[at] & 0x20 != 0 {
             if end != bytes.len { fail RtcpError.BadPadding }
             let pad = bytes[end - 1].to_u64()
-            if pad == 0 || pad % 4 != 0 || pad > size - 4 { fail RtcpError.BadPadding }
+            // Browsers fill transport-wide feedback up by one to three bytes, and mark that as padding.
+            let odd = kind == 205 && bytes[at] & 0x1f == 15
+            if pad == 0 || (pad % 4 != 0 && !odd) || pad > size - 4 { fail RtcpError.BadPadding }
             stop = end - pad
         }
         out.push(rtcp_parse_one(kind, bytes[at] & 0x1f, bytes[at + 4..stop])?)
@@ -131,6 +138,7 @@ priv fn rtcp_parse_one(kind: u8, count: u8, b: [u8]) -> RtcpPacket fails { RtcpE
         }
         return RtcpPacket.Nack { sender: std.bytes.load_u32_be(b, 0), media: std.bytes.load_u32_be(b, 4), lost }
     }
+    if kind == 205 && count == 15 { return rtcp_parse_arrivals(b)? }
     if kind == 206 && count == 1 {
         if b.len != 8 { fail RtcpError.BadLength }
         return RtcpPacket.PictureLoss { sender: std.bytes.load_u32_be(b, 0), media: std.bytes.load_u32_be(b, 4) }
@@ -159,6 +167,82 @@ priv fn rtcp_parse_one(kind: u8, count: u8, b: [u8]) -> RtcpPacket fails { RtcpE
         return RtcpPacket.Bandwidth { sender: std.bytes.load_u32_be(b, 0), bitrate_bps: mantissa << (if scale > 27 { 27 } else { scale }), sources }
     }
     RtcpPacket.Other { kind, count }
+}
+
+priv fn rtcp_parse_arrivals(b: [u8]) -> RtcpPacket fails { RtcpError } {
+    // It tells about nothing. That is no reason to refuse the reports beside it.
+    if b.len < 12 || std.bytes.load_u16_be(b, 10) == 0 { return RtcpPacket.Other { kind: 205, count: 15 } }
+    if b.len < 16 { fail RtcpError.BadLength }
+    let n = std.bytes.load_u16_be(b, 10).to_u64()
+    if n > RTCP_MAX_ARRIVALS { fail RtcpError.TooMany }
+    let kinds: Vec<u8> = []
+    let at: u64 = 16
+    while kinds.len() < n {
+        if b.len - at < 2 { fail RtcpError.BadLength }
+        let chunk = std.bytes.load_u16_be(b, at).to_u64()
+        at += 2
+        if chunk >> 15 == 0 {
+            let run = std.num.min(chunk & 0x1fff, n - kinds.len())
+            // An empty run would never end the list.
+            if run == 0 { fail RtcpError.BadField }
+            for _ in 0..run { kinds.push(((chunk >> 13) & 3).to_u8()) }
+        } else if (chunk >> 14) & 1 == 0 {
+            for i in 0..14 { if kinds.len() < n { kinds.push(((chunk >> (13 - i)) & 1).to_u8()) } }
+        } else {
+            for i in 0..7 { if kinds.len() < n { kinds.push(((chunk >> (12 - 2 * i)) & 3).to_u8()) } }
+        }
+    }
+    let deltas: Vec<Option<i64>> = []
+    for kind in kinds {
+        if kind == 0 {
+            deltas.push(.None)
+        } else if kind == 1 {
+            if b.len - at < 1 { fail RtcpError.BadLength }
+            deltas.push(.Some(b[at].to_i64()))
+            at += 1
+        } else if kind == 2 {
+            if b.len - at < 2 { fail RtcpError.BadLength }
+            let raw = std.bytes.load_u16_be(b, at).to_i64()
+            deltas.push(.Some(if raw >= 0x8000 { raw - 0x1_0000 } else { raw }))
+            at += 2
+        } else { fail RtcpError.BadField }
+    }
+    RtcpPacket.Arrivals {
+        sender: std.bytes.load_u32_be(b, 0), media: std.bytes.load_u32_be(b, 4), base: std.bytes.load_u16_be(b, 8),
+        reference: std.bytes.load_u24_be(b, 12), number: b[15], deltas,
+    }
+}
+
+priv fn rtcp_build_arrivals(deltas: Vec<Option<i64>>, mut out: std.bytes.Bytes) -> () fails { RtcpError } {
+    let kinds: Vec<u64> = []
+    for d in deltas {
+        match d {
+            .None => kinds.push(0)
+            .Some(x) => {
+                if x < -0x8000 || x > 0x7fff { fail RtcpError.BadField }
+                kinds.push(if x >= 0 && x <= 255 { 1 } else { 2 })
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < kinds.len() {
+        let run: u64 = 1
+        while i + run < kinds.len() && run < 0x1fff && kinds[i + run] == kinds[i] { run += 1 }
+        if run >= 7 || i + run == kinds.len() {
+            out.push_u16_be(((kinds[i] << 13) | run).to_u16())
+            i += run
+            continue
+        }
+        let chunk: u64 = 0xc000
+        for k in 0..7 { if i + k < kinds.len() { chunk = chunk | (kinds[i + k] << (12 - 2 * k)) } }
+        out.push_u16_be(chunk.to_u16())
+        i += 7
+    }
+    for d in deltas {
+        let .Some(x) = d else { continue }
+        if x >= 0 && x <= 255 { out.push_byte(x.to_u8()) } else { out.push_u16_be((x & 0xffff).to_u16()) }
+    }
+    while out.len() % 4 != 0 { out.push_byte(0) }
 }
 
 priv fn rtcp_parse_reports(b: [u8], from: u64, n: u64) -> Vec<RtcpReport> requires n <= 31 && b.len >= from + 24 * n {
@@ -307,6 +391,17 @@ priv fn rtcp_build_one(p: RtcpPacket, mut out: std.bytes.Bytes) -> (u8, u8) fail
             out.push_u24_be(((scale << 18) | mantissa).to_u32())
             for s in sources { out.push_u32_be(s) }
             (206u8, 15u8)
+        }
+        .Arrivals { sender, media, base, reference, number, deltas } => {
+            if deltas.is_empty() || deltas.len() > RTCP_MAX_ARRIVALS { fail RtcpError.TooMany }
+            out.push_u32_be(sender)
+            out.push_u32_be(media)
+            out.push_u16_be(base)
+            out.push_u16_be(deltas.len().to_u16())
+            out.push_u24_be(reference & 0xff_ffff)
+            out.push_byte(number)
+            rtcp_build_arrivals(deltas, mut out)?
+            (205u8, 15u8)
         }
         .Other { .. } => fail RtcpError.BadField,
     }

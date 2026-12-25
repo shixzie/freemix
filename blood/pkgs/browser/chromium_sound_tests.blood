@@ -1,0 +1,174 @@
+namespace freemix.browser
+
+priv fn tone(frames: u64, value: f32 = 0.25) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..frames * 2 { out.push_u32_le(value.to_bits()) }
+    out
+}
+
+priv fn heard_end(t: Option<WebkitEvent>) -> (u64, u64) { match t { .Some(.Sound { samples, end_ns }) => (samples.len() / 8, end_ns), _ => (0, 0) } }
+
+priv fn output_rank(name: str) -> u64 {
+    for word in output_arguments(name) {
+        if strip_prefix_opt(word, "sink_properties=priority.session=") is .Some(rest) { return parse_u64_opt(split_char(rest, 32)[0]) ?? 0 }
+    }
+    0
+}
+
+test "browser linux: each run of a page has its own output, never the first choice of other programs" {
+    let idle = page_outputs(42, 7)[0]
+    let page = page_outputs(42, 7)[1]
+    assert idle == "freemix-idle-42-7" && page == "freemix-page-42-7"
+    // Real outputs have hundreds. The idle one stands before the page's.
+    assert output_rank(idle) > output_rank(page) && output_rank(idle) < 100 && output_rank(page) > 0
+    let listen = listen_arguments(page)
+    assert listen.contains("--device=freemix-page-42-7.monitor") && listen.contains("--property=node.dont-fallback=true") && listen.contains("--property=node.dont-reconnect=true")
+    let list = "1\tmodule-null-sink\tsink_name=freemix-page-42-7 rate=48000\t\n2\tmodule-null-sink\tsink_name=freemix-idle-43-7\n3\tmodule-null-sink\tsink_name=studio\n4\tmodule-loopback\tsink_name=freemix-page-44-1\n5\tmodule-null-sink\tsink_name=freemix-page-x\n\nx\n"
+    assert output_modules(list) == [OutputModule { module: 1, helper: 42 }, OutputModule { module: 2, helper: 43 }].to_vec()
+}
+
+test "browser linux: sound is timed by its samples, follows a slow clock and starts anew after a gap" {
+    let t = SoundTap {}
+    assert tap_take(mut t, 1_000_000_000).is_none()
+    t.waiting.push_bytes(tone(960))
+    // Half a frame waits for its rest.
+    t.waiting.push_bytes([0u8, 0, 0])
+    assert heard_end(tap_take(mut t, 1_000_000_000)) == (960u64, 1_000_000_000 - SOUND_AGE_NS) && t.waiting.len() == 3
+    t.waiting.push_bytes([0u8, 0, 0, 0, 0])
+    let _ = tap_take(mut t, 1_000_000_000)
+    // Twenty milliseconds that came eight late count as twenty and a little.
+    t.waiting.push_bytes(tone(960))
+    let (_, end) = heard_end(tap_take(mut t, 1_028_000_000))
+    assert end + SOUND_AGE_NS > 1_019_900_000 && end + SOUND_AGE_NS < 1_021_000_000
+    // Nothing for a second: counting on would be wrong.
+    t.waiting.push_bytes(tone(960))
+    assert heard_end(tap_take(mut t, 2_000_000_000)) == (960u64, 2_000_000_000 - SOUND_AGE_NS)
+    // A helper that was held up keeps only what is still of use.
+    t.waiting.push_bytes(tone(30_000))
+    assert heard_end(tap_take(mut t, 3_000_000_000)) == (SOUND_WAITING, 3_000_000_000 - SOUND_AGE_NS) && t.waiting.is_empty()
+    // What is not a number is silence.
+    t.waiting.push_bytes(tone(1, std.f32.NAN))
+    let .Some(.Sound { samples, .. }) = tap_take(mut t, 3_010_000_000) else { assert false; return }
+    assert samples == Vec.zeroed_u8(8)
+}
+
+test "browser linux: sound reaches the host in blocks it accepts, in order and in time" {
+    let out: Vec<u8> = []
+    let count: u64 = 0
+    sound_records(mut out, 3, tone(9_600), 1_000_000_000, mut count)
+    assert count == 3
+    let at: u64 = 0
+    let next: u64 = 800_000_000
+    for n in 1..4 {
+        let head = wire_head(out[at..at + BROWSER_WIRE_HEADER], 0, 100)?
+        assert head.kind == BROWSER_IN_AUDIO && head.generation == 3
+        let block = wire_sound(out[at + BROWSER_WIRE_HEADER..at + BROWSER_WIRE_HEADER + head.length])?
+        assert block.sequence == n && block.pts_ns >= next.to_i64() - 2 && block.pts_ns <= next.to_i64() + 2 && block.samples[0] == 0.25
+        next += block.samples.len() / 2 * 1_000_000_000 / 48_000
+        at += BROWSER_WIRE_HEADER + head.length
+    }
+    assert at == out.len()
+}
+
+test "browser linux: a page is heard only where sound was granted and only while it shows" {
+    for flags in [15u64, 13] {
+        provide { SceneLayer } {
+            let h = WebkitHelper.start(WebkitWays { sound: true })?
+            pass_tests(mut h)?
+            let ready = said()?
+            assert std.bytes.load_u32_le(ready[ready.len() - 1].body, 4) & BROWSER_CAN_AUDIO != 0
+            order(BROWSER_OUT_CONFIGURE, 0, configure_body(flags))
+            happen(.Sound { samples: tone(96), end_ns: 1_100_000_000 })
+            step(mut h, 1)?
+            order(BROWSER_OUT_NAVIGATE, 1, b"https://overlay.example/")
+            step(mut h, 1)?
+            happen(.Sound { samples: tone(96), end_ns: 1_100_000_000 })
+            step(mut h, 1)?
+            assert !(said()?.any { r => r.kind == BROWSER_IN_AUDIO })
+            happen(.Committed { page: h.page })
+            happen(.Sound { samples: tone(96), end_ns: 1_200_000_000 })
+            step(mut h, 1)?
+            assert said()?.any { r => r.kind == BROWSER_IN_AUDIO } == (flags == 15)
+        }
+    }
+}
+
+test "browser linux: zoom draws the page larger or smaller and never lays it out again" {
+    provide { FakeChrome } { provide { ChromiumEngineLayer } {
+        chrome_ready()
+        let _ = told()
+        for (percent, scale) in [(100u64, "1.00"), (250, "2.50"), (25, "0.25"), (105, "1.05")] {
+            WebkitEngine.configure(WebkitSetup { width: 1_920, height: 1_080, rate_num: 30, rate_den: 1, zoom: percent, transparent: true, audio: false, interactive: true, connections: false, css: "" })
+            WebkitEngine.turn(1)
+            let rows = told()
+            let sizes: Vec<str> = []
+            for r in rows { if r.method == "Emulation.setDeviceMetricsOverride" { sizes.push(r.params.clone()) } }
+            assert sizes.len() == 1 && sizes[0].contains("\"width\":1920,\"height\":1080") && sizes[0].contains("\"scale\":${scale}}")
+            // The picture on screen has the old size, so a new one is asked for.
+            assert rows.any { r => r.method == "Page.startScreencast" } && !(rows.any { r => r.params.contains("zoom:") })
+        }
+    } }
+}
+
+test "browser linux: a sound server that stops or stands still is told once, and pictures go on" {
+    provide { FakeChrome } { provide { ChromiumEngineLayer } {
+        chrome_ready()
+        let _ = chrome_shows("https://a.example/", "L1")
+        Chrome.with { mut s => s.played.push_bytes(tone(960)) }
+        WebkitEngine.turn(10)
+        assert engine_events().any { e => e is .Sound { .. } }
+        // Silence is sent as well. Nothing at all for a second is not silence.
+        for _ in 0..9 { WebkitEngine.turn(100) }
+        assert !(engine_events().any { e => e is .SoundLost })
+        for _ in 0..5 { WebkitEngine.turn(100) }
+        assert engine_events().any { e => e is .SoundLost }
+        for _ in 0..20 { WebkitEngine.turn(100) }
+        assert !(engine_events().any { e => e is .SoundLost })
+        Chrome.with { mut s => s.played.push_bytes(tone(960)) }
+        WebkitEngine.turn(10)
+        assert engine_events().any { e => e is .Sound { .. } }
+        Chrome.with { mut s => s.unheard = true }
+        WebkitEngine.turn(10)
+        assert engine_events().any { e => e is .SoundLost } && ChromiumState.ended().is_none()
+        assert WebkitEngine.snapshot(WEBKIT_TEST_WIDTH, WEBKIT_TEST_HEIGHT)
+    } }
+    provide { SceneLayer } {
+        let h = WebkitHelper.start(WebkitWays { sound: true })?
+        pass_tests(mut h)?
+        order(BROWSER_OUT_CONFIGURE, 0, configure_body(15))
+        order(BROWSER_OUT_NAVIGATE, 1, b"https://overlay.example/")
+        step(mut h, 1)?
+        let _ = said()?
+        for state in [1u32, 0] {
+            for _ in 0..2 { happen(if state == 1 { WebkitEvent.SoundLost } else { .Sound { samples: tone(1), end_ns: 1 } }) }
+            step(mut h, 2)?
+            let words: Vec<u32> = []
+            for r in said()? { if r.kind == BROWSER_IN_SOUND { words.push(std.bytes.load_u32_le(r.body, 0)) } }
+            assert words == [state].to_vec()
+        }
+    }
+}
+
+test "browser host: lost sound is a state of its own, the page stays on screen, and reload brings a new helper" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let b = linux_isolates(test_grant(7), BrowserSettings { sound: .Some("unix:/run/native") })?
+        turns(mut b, 0)
+        say_ready(1, 31)
+        turns(mut b, 10)
+        HelperDesk.say(1, test_frame(1, 0, 0, [0, 0, 128, 128], 3))
+        HelperDesk.say(1, browser_record(BROWSER_IN_SOUND, 1, webkit_pair(1, 0)))
+        turns(mut b, 20)
+        let status = b.status(7)?
+        assert status.sound_lost && !status.silent && status.state == .Live && status.fault.is_none() && HelperDesk.live() == 1
+        HelperDesk.say(1, browser_record(BROWSER_IN_SOUND, 1, webkit_pair(0, 0)))
+        turns(mut b, 30)
+        assert !b.status(7)?.sound_lost
+        HelperDesk.say(1, browser_record(BROWSER_IN_SOUND, 1, webkit_pair(1, 0)))
+        turns(mut b, 40)
+        b.reload(7, 50)?
+        turns(mut b, 60)
+        turns(mut b, 1_700)
+        assert HelperDesk.count() == 2 && !b.status(7)?.sound_lost && b.status(7)?.fault.is_none()
+        assert b.shutdown()
+    }
+}

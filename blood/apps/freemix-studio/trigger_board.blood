@@ -109,7 +109,7 @@ priv enum TbClash { Clear, Changed, Gone }
 priv struct TbForm {
     // Place in `tb_events`.
     event: u64 = 0
-    // Frames, or seconds of a clock.
+    // Frames, seconds of a clock, or a telephone key.
     amount: str = ""
     clock: str = ""
     // Place in `tb_place_at`: of the event, or where the input has to be.
@@ -187,7 +187,7 @@ priv fn tb_operator(role: Option<freemix.protocol.Role>) -> bool { if role is .S
 
 // ---- The editor's fields -------------------------------------------------
 
-priv const TB_EVENTS: u64 = 17
+priv const TB_EVENTS: u64 = 18
 /// None, Program, mixes 2 to 16 and four outputs.
 priv const TB_PLACES: u64 = 21
 
@@ -210,9 +210,9 @@ priv fn tb_place_index(place: Option<freemix.protocol.TriggerEditPlace>) -> u64 
 priv fn tb_placed(event: u64) -> bool { event == 15 || event == 16 }
 
 @derive(Copy, Eq, Show)
-priv enum TbUnit { None, Frames, Seconds }
+priv enum TbUnit { None, Frames, Seconds, Key }
 
-priv fn tb_unit(event: u64) -> TbUnit { match event { 5 | 6 => .Frames, 8 | 9 => .Seconds, _ => .None } }
+priv fn tb_unit(event: u64) -> TbUnit { match event { 5 | 6 => .Frames, 8 | 9 => .Seconds, 17 => .Key, _ => .None } }
 
 priv fn tb_clocked(event: u64) -> bool { event >= 7 && event <= 9 }
 
@@ -256,6 +256,10 @@ priv fn tb_form(rule: freemix.protocol.TriggerEditRule) -> TbForm {
             out.event = 16
             out.place = tb_place_index(.Some(place))
         }
+        .KeyPressed { key } => {
+            out.event = 17
+            out.amount = key.clone()
+        }
     }
     out
 }
@@ -282,6 +286,10 @@ priv fn tb_rule(form: TbForm, id: u64) -> Result<freemix.protocol.TriggerEditRul
         if value < -most || value > most { return .Err(tb_text("A clock's time goes up to 360000 seconds.", "El tiempo de un reloj llega a 360000 segundos.")) }
         ms = value
     }
+    let key = std.text.ascii_upper_str(form.amount.trim())
+    if tb_unit(form.event) == .Key && (key.len() != 1 || !freemix.protocol.valid_phone_digits(key)) {
+        return .Err(tb_text("Enter one telephone key: 0 to 9, * or #.", "Escribe una tecla de teléfono: de 0 a 9, * o #."))
+    }
     let clock = form.clock.clone()
     if tb_clocked(form.event) && (clock.trim().is_empty() || clock.len() > freemix.protocol.MAX_TRIGGER_EDIT_CLOCK_BYTES) {
         return .Err(tb_text("Enter the clock's exact name, up to 64 bytes.", "Escribe el nombre exacto del reloj, hasta 64 bytes."))
@@ -297,7 +305,7 @@ priv fn tb_rule(form: TbForm, id: u64) -> Result<freemix.protocol.TriggerEditRul
         0 => .TransitionIn, 1 => .TransitionOut, 2 => .OverlayIn, 3 => .OverlayOut, 4 => .Completed,
         5 => .PlaybackTime { frames }, 6 => .PlaybackRemaining { frames }, 7 => .CountdownCompleted { clock },
         8 => .CountdownTime { clock, value_ms: ms }, 9 => .CountdownRemaining { clock, remaining_ms: ms }, 11 => .CallConnected, 12 => .CallDisconnected,
-        13 => .SpeakerStarted, 14 => .SpeakerStopped, 15 => .Entered { place: there }, 16 => .Left { place: there }, _ => .ReplayCompleted,
+        13 => .SpeakerStarted, 14 => .SpeakerStopped, 15 => .Entered { place: there }, 16 => .Left { place: there }, 17 => .KeyPressed { key }, _ => .ReplayCompleted,
     }
     let rule = freemix.protocol.TriggerEditRule { rule: id, event, shortcut: form.shortcut, enabled: form.enabled, delay_frames, cooldown_frames,
         while_active: form.active && tb_stays(form.event), while_in: if tb_placed(form.event) { .None } else { place } }

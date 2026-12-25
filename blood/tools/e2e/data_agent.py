@@ -46,12 +46,16 @@ class Agent:
         got = self.ask("tools/call", {"name": name, "arguments": args})
         return not got.get("isError"), got["structuredContent"]
 
+    def one(self, method, args):
+        good, got = self.tool("execute", {"code": "return await tools.%s(%s)" % (method, json.dumps(args))})
+        return good, got["result"] if good else got
+
     def call(self, method, args=None, change=False, refused=None):
         args = dict(args or {})
         if change:
             self.count += 1
             args.update(project=self.project, log=self.log, retryKey="feed.%d" % self.count)
-        good, got = self.tool("freemix_call", {"method": method, "args": args})
+        good, got = self.one(method, args)
         if refused:
             if good or got.get("reason") != refused or not got.get("hint"): raise Failed("%s was answered %r, not %s with a hint" % (method, got, refused))
         elif not good: raise Failed("%s: %r" % (method, got))
@@ -105,8 +109,8 @@ def run():
     try:
         a = Agent(show, "edit", "graphics-read")
         for words, wanted in (("csv spreadsheet", "data.test"), ("feed last fault", "data.sources"), ("hold title data", "data.hold")):
-            good, got = a.tool("freemix_search", {"query": words, "limit": 20})
-            if not good or wanted not in [i["method"] for i in got["items"]]: raise Failed("search %r does not find %s: %r" % (words, wanted, got))
+            good, got = a.tool("search", {"query": words, "limit": 20})
+            if not good or wanted not in [i["path"] for i in got["items"]]: raise Failed("search %r does not find %s: %r" % (words, wanted, got))
         grants = a.call("data.grants")
         if (grants["folders"], grants["hosts"], grants["secrets"], grants["saved"]) != (["desk"], ["data.example.com"], ["key"], True): raise Failed("grants: %r" % grants)
         run = grants["run"]
@@ -150,22 +154,22 @@ def run():
         a.until("the end of the fault", "data.sources", {}, lambda p: not p["sources"][0]["detail"]["fault"])
         passed("MCP: hold keeps the title while the file changes, resume lets it go on, and the last fault is read with its hint while the title keeps its words")
 
-        code = """const g = await fm.data.grants({});
-const t = await fm.data.test({ source: "late", format: "csv", folder: "desk", path: "late.csv", interval_ms: 1000 });
+        code = """const g = await tools.data.grants({});
+const t = await tools.data.test({ source: "late", format: "csv", folder: "desk", path: "late.csv", interval_ms: 1000 });
 return { run: g.run, ready: t.ready, rows: t.rows };"""
         def coded():
-            good, got = a.tool("freemix_execute", {"code": code})
+            good, got = a.tool("execute", {"code": code})
             if not good: raise Failed("Code Mode: %r" % got)
             return got["result"]
         end = time.monotonic() + 20
         while not (seen := coded())["ready"]:
             if time.monotonic() > end: raise Failed("Code Mode test: %r" % seen)
         if seen["rows"] != "1": raise Failed("Code Mode test: %r" % seen)
-        good, got = a.tool("freemix_execute", {"code": """const now = await fm.show.get({});
-const g = await fm.data.grants({});
-await fm.data.add({ project: now.project, log: now.log, retryKey: "late.add.%d", run: g.run, source: "late", format: "csv", folder: "desk", path: "late.csv", interval_ms: 1000 });
-await fm.data.map({ project: now.project, log: now.log, retryKey: "late.map.%d", run: g.run, mapping: "late", source: "late", input: "6", key_column: "team", value: "Puma", fields: [{ field: "1", column: "team", kind: "text" }, { field: "2", column: "points", kind: "text" }] });
-return (await fm.data.grants({})).mappings;""" % (a.count, a.count)})
+        good, got = a.tool("execute", {"code": """const now = await tools.show.get({});
+const g = await tools.data.grants({});
+await tools.data.add({ project: now.project, log: now.log, retryKey: "late.add.%d", run: g.run, source: "late", format: "csv", folder: "desk", path: "late.csv", interval_ms: 1000 });
+await tools.data.map({ project: now.project, log: now.log, retryKey: "late.map.%d", run: g.run, mapping: "late", source: "late", input: "6", key_column: "team", value: "Puma", fields: [{ field: "1", column: "team", kind: "text" }, { field: "2", column: "points", kind: "text" }] });
+return (await tools.data.grants({})).mappings;""" % (a.count, a.count)})
         if not good or got["result"] != ["lower", "late"]: raise Failed("Code Mode: %r" % got)
         a.shows(6, ("Puma", "1"))
         passed("Code Mode: two programs test, add and map a second source, which follows its row by key")
@@ -173,7 +177,7 @@ return (await fm.data.grants({})).mappings;""" % (a.count, a.count)})
         a.until("the file of additions", "data.grants", {}, lambda g: g["saved"]); a.close()
         if stat.S_IMODE(os.stat(KEPT).st_mode) != 0o600 or SECRET in open(KEPT).read(): raise Failed("the file of additions")
         b = Agent(show, key="operator")
-        good, got = b.tool("freemix_call", {"method": "data.test", "args": source}); b.close()
+        good, got = b.one("data.test", source); b.close()
         if good or got["code"] not in ("permission_denied", "grant_required"): raise Failed("an operator tests a source: %r" % got)
         show.stop(); put("scores.csv", "team,points\nTigres,4\n"); show.start()
         a = Agent(show, "edit", "graphics-read"); a.shows(5, ("Tigres", "4")); a.shows(6, ("Puma", "1"))

@@ -36,6 +36,7 @@ priv fn clock_page_kind_text(kind: ClockFormKind) -> freemix.ui.GuideText {
         .Since => freemix.ui.guide_text("Since a time", "Desde una hora"),
         .Replay => freemix.ui.guide_text("Replay deck", "Canal de repetición"),
         .Record => freemix.ui.guide_text("Recording time", "Tiempo grabado"),
+        .Stream => freemix.ui.guide_text("Stream time", "Tiempo en emisión"),
     }
 }
 
@@ -315,7 +316,7 @@ priv fn clock_page_field_text(field: ClockPageField) -> (freemix.ui.GuideText, f
 }
 
 /// Whether the kind follows something from the menu.
-priv fn clock_form_picks(kind: ClockFormKind) -> bool { kind == .Media || kind == .Replay || kind == .Record }
+priv fn clock_form_picks(kind: ClockFormKind) -> bool { kind is .Media | .Replay | .Record | .Stream }
 
 /// Whether the kind can go on past its end.
 priv fn clock_form_overruns(kind: ClockFormKind) -> bool { clock_form_timer(kind) || kind == .Until }

@@ -12,9 +12,12 @@ priv const PING_MS: u64 = 1_000
 priv const PONG_MS: u64 = 5_000
 priv const BUDGET_MS: u64 = 60_000
 /// Stereo frames of sound held at most, kept after trimming, and wanted ahead.
-priv const SOUND_MAX: u64 = 12_000
-priv const SOUND_KEEP: u64 = 4_800
-priv const SOUND_LEAD: u64 = 960
+priv const SOUND_MAX: u64 = 14_400
+priv const SOUND_KEEP: u64 = 7_360
+/// Sound is stamped about 120 ms in the past, so by its turn the pictures are here.
+priv const SOUND_LEAD: u64 = 1_920
+/// Ticks in a row with a picture to spare before one is left out.
+priv const SPARE_TICKS: u64 = 150
 
 /// Why a helper was stopped. Its own text is never repeated: it can hold URLs.
 @derive(Copy, Eq, Show, std.Json)
@@ -59,6 +62,8 @@ pub struct BrowserSettings {
     /// The folder for profiles, one inside it for each input.
     pub space: str = ""
     pub memory_mib: u64 = BROWSER_MEMORY_DEFAULT
+    /// The user's sound server, when there is one.
+    pub sound: Option<str> = .None
     /// Accepts pages outside the engine's sandbox, for a system without one.
     pub bare: bool = false
 }
@@ -105,6 +110,8 @@ pub struct BrowserIsolateStatus {
     pub stderr_bytes: u64
     /// Sound was granted and the helper has none to give.
     pub silent: bool = false
+    /// The page had sound and the sound server stopped giving it. Its pictures go on.
+    pub sound_lost: bool = false
 }
 
 /// One show tick from one page.
@@ -148,6 +155,7 @@ priv struct Isolate {
     loading: bool = false
     muted: bool = false
     silent: bool = false
+    sound_lost: bool = false
     /// The next start clears the profile first.
     wipe: bool = false
     /// Its process ends at the next poll, by order.
@@ -169,6 +177,7 @@ priv struct Isolate {
     frame_sequence: Option<u64> = .None
     frame_pts: i64 = -1
     frames: Vec<freemix.types.RawVideo> = []
+    spare_ticks: u64 = 0
     sound_sequence: Option<u64> = .None
     sound: Vec<f32> = []
     sound_end: i64 = 0
@@ -269,6 +278,7 @@ priv fn end_isolate(mut s: Isolate, mut retiring: Vec<u64>) needs { freemix.proc
     s.reload_ms = .None
     s.frame_sequence = .None
     s.sound_sequence = .None
+    s.sound_lost = false
     s.frame_pts = -1
     forget_media(mut s)
 }
@@ -514,6 +524,10 @@ priv fn take_record(mut s: Isolate, head: WireHead, move body: Vec<u8>, bare: bo
             s.reload_ms = .Some(now_ms.saturating_add(2_000u64 << std.num.min<u64>(s.load_tries, 5)))
             s.load_tries += 1
         } else { s.load_tries = 0 }
+    } else if head.kind == BROWSER_IN_SOUND {
+        let lost = wire_u32(mut r)?
+        if lost > 1 || !s.grant.audio || s.silent { fail BrowserFault.Protocol }
+        s.sound_lost = lost == 1
     } else {
         if s.ping_sent.is_none() || wire_u64(mut r)? != s.nonce { fail BrowserFault.Protocol }
         s.ping_sent = .None
@@ -602,6 +616,7 @@ priv fn helper_environment(mut s: Isolate, settings: BrowserSettings) -> Vec<str
     if !settings.space.is_empty() { env.push("${BROWSER_ENV_SPACE}=${settings.space}") }
     if settings.engine is .Some(path) { env.push("${BROWSER_ENV_ENGINE}=${path}") }
     if settings.bare { env.push("${BROWSER_ENV_SANDBOX}=off") }
+    if s.grant.audio && settings.sound is .Some(server) { env.push("${BROWSER_ENV_SOUND}=${server}") }
     env.push("${BROWSER_ENV_HOSTS}=${lookup_hosts_text(s.grant)}")
     if s.grant.keep { env.push("${BROWSER_ENV_PROFILE}=${if s.wipe { "renew" } else { "keep" }}") }
     s.wipe = false
@@ -722,21 +737,30 @@ pub fn BrowserIsolates.poll(mut b: BrowserIsolates, now_ms: u64)
     if count > 0 { b.turn = (b.turn + 1) % count }
 }
 
-/// The newest picture due by `sound`, or simply the newest without a shared clock.
+/// The next picture to show. Page and show run at the same rate on two clocks,
+/// so a picture may arrive just before one tick and just after the next. Taking
+/// only the newest would then show some twice and others never: one may wait.
 priv fn choose_frame(mut s: Isolate, sound: Option<i64>) -> Option<freemix.types.RawVideo> {
     if s.frames.is_empty() { return .None }
-    let index = s.frames.len() - 1
+    let late: u64 = 0
     if sound is .Some(at) {
+        let half = s.frames[0].duration_ns.to_i64() / 2
         let lead = s.frames[0].pts_ns - at
         // Early pictures wait while there is room, unless the clocks plainly disagree.
-        if lead > 0 && lead < 500_000_000 {
-            if s.frames.len() < PICTURES_HELD { return .None }
-            index = 0
+        // From half a frame early to a whole one late: more would be seen against the sound.
+        if lead > half && lead < 500_000_000 && s.frames.len() < PICTURES_HELD { return .None }
+        while late + 1 < s.frames.len() && at - s.frames[late].pts_ns > half * 2 { late += 1 }
+        s.spare_ticks = 0
+    } else {
+        s.spare_ticks = if s.frames.len() > 1 { s.spare_ticks + 1 } else { 0 }
+        // One that has waited all the time is only delay.
+        if s.frames.len() > 2 || s.spare_ticks >= SPARE_TICKS {
+            late = s.frames.len() - if s.spare_ticks >= SPARE_TICKS { 1 } else { 2 }
+            s.spare_ticks = 0
         }
-        if lead <= 0 { while index > 0 && s.frames[index].pts_ns > at { index -= 1 } }
     }
-    for _ in 0..index { let _ = s.frames.try_remove(0) }
-    s.dropped = s.dropped.saturating_add(index)
+    for _ in 0..late { let _ = s.frames.try_remove(0) }
+    s.dropped = s.dropped.saturating_add(late)
     s.frames.try_remove(0)
 }
 
@@ -770,11 +794,18 @@ pub fn BrowserIsolates.pull(mut b: BrowserIsolates, input: u64, samples: u64) ->
 }
 
 /// Loads the page again. A page that is not running loads when it next starts,
-/// and one whose helper has yet to read the last load needs no second one.
+/// and one whose helper has yet to read the last load needs no second one. One that
+/// lost its sound gets a new helper, which looks for the sound server again.
 pub fn BrowserIsolates.reload(mut b: BrowserIsolates, input: u64, now_ms: u64) fails { BrowserIsolateError } {
     let i = isolate_index(b, input)?
     if b.rows[i].outbox.len() > OUTBOX_BYTES / 2 { fail BrowserIsolateError.Busy }
     b.rows[i].load_tries = 0
+    if b.rows[i].sound_lost && b.rows[i].child.is_some() {
+        b.rows[i].leaving = true
+        // The old engine must have left the profile.
+        b.rows[i].retry_ms = std.num.max<u64>(b.rows[i].retry_ms, now_ms + 1_500)
+        return
+    }
     if b.rows[i].loading { return }
     if b.rows[i].ready { load_page(mut b.rows[i], now_ms) catch { _ => fail BrowserIsolateError.Busy } }
 }
@@ -808,7 +839,7 @@ priv fn isolate_status(s: Isolate) -> BrowserIsolateStatus {
     BrowserIsolateStatus {
         input: s.grant.input, state, fault: s.fault, load_failed: s.load_failed, generation: s.generation,
         starts: s.starts, frames: s.taken, dropped: s.dropped, underruns: s.underruns, trimmed_samples: s.trimmed,
-        allowed: s.allowed, denied: s.denied, stderr_bytes: s.stderr_bytes, silent: s.silent,
+        allowed: s.allowed, denied: s.denied, stderr_bytes: s.stderr_bytes, silent: s.silent, sound_lost: s.sound_lost,
     }
 }
 

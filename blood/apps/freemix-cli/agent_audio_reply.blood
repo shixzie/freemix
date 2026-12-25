@@ -28,6 +28,11 @@ priv struct AgentAudioDsp {
     limiter_ceiling_millidb: i32
 }
 
+/// `gain_millidb` is what gain sharing does behind the fader. Null while the
+/// microphone takes no part. `state` is a word of `MixerShareStrip.state`.
+@derive(std.Json)
+priv struct AgentAudioShared { group: u64, enabled: bool, state: str, gain_millidb: Option<i32> }
+
 @derive(std.Json)
 priv struct AgentAudioStrip {
     input: str
@@ -46,8 +51,13 @@ priv struct AgentAudioStrip {
     balance_bp: i32
     delay_samples: u32
     master_send: bool
+    master_level_millidb: i32
+    left_gain_millidb: i32
+    right_gain_millidb: i32
     sends: Vec<AgentAudioSend>
     dsp: AgentAudioDsp
+    /// Null for a strip in no microphone group.
+    mic: Option<AgentAudioShared>
     /// For people, such as `ch 1+2 of 8`. `mixer.patch` has the routes.
     patch: str
 }
@@ -70,6 +80,15 @@ priv fn agent_strip_groups(rows: [freemix.protocol.MixerGroupState]) -> Vec<Agen
 }
 
 @derive(std.Json)
+priv struct AgentAudioCeiling {
+    output: str
+    /// `null` is for the whole kind.
+    number: Option<str>
+    /// `null` is off.
+    ceiling_millidb: Option<i32>
+}
+
+@derive(std.Json)
 priv struct AgentAudioStrips {
     offset: u32
     total: u32
@@ -81,6 +100,7 @@ priv struct AgentAudioStrips {
     groups: Vec<AgentStripGroup>
     master: AgentAudioFader
     aux: Vec<AgentAudioAux>
+    ceilings: Vec<AgentAudioCeiling>
 }
 
 @derive(std.Json)
@@ -114,6 +134,7 @@ priv struct AgentAudioGroup {
     name: str
     enabled: bool
     response_us: u64
+    attack_us: u64
     hold_us: u64
     threshold_millidb: i64
     priority_duck_millidb: i64
@@ -201,7 +222,14 @@ priv fn agent_audio_auxes(rows: [freemix.protocol.MixerAuxState]) -> Vec<AgentAu
     move out
 }
 
-priv fn agent_audio_strip(s: freemix.protocol.MixerStripState, heard: [freemix.protocol.MixerHeard]) -> AgentAudioStrip {
+priv fn agent_audio_strip(s: freemix.protocol.MixerStripState, heard: [freemix.protocol.MixerHeard],
+    shares: Option<freemix.protocol.MixerShares>) -> AgentAudioStrip {
+    let mic: Option<AgentAudioShared> = .None
+    if shares is .Some(desk) && desk.strip(s.input) is .Some(row) {
+        let gain: Option<i32> = .None
+        if row.now is .Some(now) { gain = .Some(now.gain_millidb) }
+        mic = .Some(AgentAudioShared { group: row.number, enabled: row.member.enabled, state: row.state(), gain_millidb: gain })
+    }
     let group_muted = false
     let still_heard: Option<Vec<str>> = .None
     for row in heard {
@@ -215,10 +243,12 @@ priv fn agent_audio_strip(s: freemix.protocol.MixerStripState, heard: [freemix.p
         sends.push(AgentAudioSend { aux: agent_audio_letter(i + 1), enabled: send.enabled, level_millidb: send.level_millidb, pre_fader: send.pre_fader })
     }
     let d = s.dsp
+    let l = s.levels ?? freemix.protocol.MixerStripLevels {}
     AgentAudioStrip {
         input: "${s.input.value}", name: s.name.clone(), label: s.label.clone(), group: s.group, gain_millidb: s.gain_millidb,
         muted: s.muted, group_muted, still_heard, soloed: s.soloed, follow_video: s.follow_video, pan_bp: s.pan_bp, balance_bp: s.balance_bp,
-        delay_samples: s.delay_samples, master_send: s.master_send, sends: move sends,
+        delay_samples: s.delay_samples, master_send: s.master_send, master_level_millidb: l.master_millidb,
+        left_gain_millidb: l.left_millidb, right_gain_millidb: l.right_millidb, sends: move sends, mic: move mic,
         dsp: AgentAudioDsp {
             bypass: d.bypass, delay_us: d.delay_us, inverted: d.invert_polarity, high_pass_enabled: d.high_pass_enabled,
             high_pass_hz: d.high_pass_hz, eq_enabled: d.eq_enabled, gate_enabled: d.gate_enabled,
@@ -227,6 +257,16 @@ priv fn agent_audio_strip(s: freemix.protocol.MixerStripState, heard: [freemix.p
         },
         patch: freemix.protocol.channel_patch_label(s.patch),
     }
+}
+
+priv fn agent_audio_ceilings(found: Option<Vec<freemix.protocol.OutputCeilingState>>) -> Vec<AgentAudioCeiling> {
+    let out: Vec<AgentAudioCeiling> = []
+    let .Some(rows) = found else { return out }
+    for row in freemix.protocol.output_ceiling_rows(rows) {
+        let kind = freemix.protocol.OutputCeilingTarget { kind: row.target.kind }
+        out.push(AgentAudioCeiling { output: kind.word(), number: if row.target.number is .Some(n) { .Some("${n}") } else { .None }, ceiling_millidb: row.millidb })
+    }
+    out
 }
 
 priv fn agent_audio_mixer_data(query: freemix.protocol.MixerQuery, msg: freemix.protocol.MixerDeskMessage, limit: u64)
@@ -238,8 +278,9 @@ priv fn agent_audio_mixer_data(query: freemix.protocol.MixerQuery, msg: freemix.
             if offset != std.num.min<u32>(asked, total) { fail agent_audio_mismatch() }
             let (shown, next_offset) = agent_audio_cut(offset, total, strips.len(), limit)
             let rows: Vec<AgentAudioStrip> = []
-            for i in 0..shown { rows.push(agent_audio_strip(strips[i], msg.heard)) }
-            agent_value(AgentAudioStrips { offset, total, next_offset, soloed, strips: move rows, groups: agent_strip_groups(msg.groups), master, aux: agent_audio_auxes(msg.auxiliary) })?
+            for i in 0..shown { rows.push(agent_audio_strip(strips[i], msg.heard, msg.shares)) }
+            agent_value(AgentAudioStrips { offset, total, next_offset, soloed, strips: move rows, groups: agent_strip_groups(msg.groups), master, aux: agent_audio_auxes(msg.auxiliary),
+                ceilings: agent_audio_ceilings(msg.ceilings) })?
         }
         .Buses { offset, total, buses } => {
             let .Buses { offset: asked } = query else { fail agent_audio_mismatch() }
@@ -278,7 +319,7 @@ priv fn agent_audio_mic_data(msg: freemix.protocol.MicDeskMessage) -> std.json.V
             members.push(AgentAudioMember { input: "${m.input.value}", weight_milli: m.weight_milli, priority: m.priority, enabled: m.enabled })
         }
         groups.push(AgentAudioGroup {
-            group: g.number, name: g.name.clone(), enabled: g.enabled, response_us: g.response_us, hold_us: g.hold_us,
+            group: g.number, name: g.name.clone(), enabled: g.enabled, response_us: g.response_us, attack_us: g.attack_us ?? 0, hold_us: g.hold_us,
             threshold_millidb: g.threshold_millidb, priority_duck_millidb: g.priority_duck_millidb, hold_last: g.hold_last, members: move members,
         })
     }

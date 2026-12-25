@@ -37,6 +37,11 @@ priv struct RoomStrip {
     /// Beside a mute: a group holds it, and where the strip is still heard.
     held: bool = false
     places: Vec<str> = []
+    /// Its microphone group or 0, whether it shares, the gain and why.
+    mics: u64 = 0
+    sharing: bool = false
+    cut: str = ""
+    how: str = ""
 }
 
 @derive(Eq, Show, std.Json)
@@ -49,6 +54,9 @@ priv struct RoomSound {
     off: u64 = 0
 }
 
+@derive(Copy, Eq, Show, std.Json)
+priv struct RoomDecoded { over: u64 = 0, highest_dbtp: Option<f64> = .None }
+
 /// The parts of the daemon's media report that the page shows.
 @derive(Eq, Show, std.Json)
 priv struct RoomSink {
@@ -58,15 +66,17 @@ priv struct RoomSink {
     fault: Option<str> = .None
     dropped: u64 = 0
     repeated: u64 = 0
+    decoded: Option<RoomDecoded> = .None
     elapsed_ms: u64 = 0
     bitrate_kbps: u32 = 0
+    service: Option<freemix.protocol.StreamServiceStatus> = .None
 }
 
 @derive(std.Json)
 priv struct RoomMedia { destinations: Vec<RoomSink> = [], disk_free_bytes: Option<u64> = .None }
 
 @derive(Eq, Show, std.Json)
-priv struct RoomOut { kind: str, slot: u64, state: str, fault: str, dropped: u64, repeated: u64, elapsed_ms: u64, bitrate_kbps: u64 }
+priv struct RoomOut { kind: str, slot: u64, state: str, fault: str, over: str, dropped: u64, repeated: u64, elapsed_ms: u64, bitrate_kbps: u64, service: Option<freemix.protocol.StreamServiceStatus> }
 
 @derive(Eq, Show, std.Json)
 priv struct RoomState {
@@ -219,8 +229,18 @@ priv fn room_strip(seat: MixerSeat, levels: Option<AudioLevels>, aux: u64) -> Ro
         held = row.group
         places = row.places.clone()
     }
+    let mics: u64 = 0
+    let sharing = false
+    let cut = ""
+    let how = ""
+    if seat.share is .Some(row) {
+        mics = row.number
+        sharing = row.member.enabled
+        how = row.state()
+        if row.now is .Some(now) { cut = "${mixer_db(false, share_tenths(now.gain_millidb))} dB" }
+    }
     RoomStrip {
-        held, places,
+        held, places, mics, sharing, cut, how,
         key: mixer_key(seat.target), name: if seat.name.is_empty() { "Aux" } else { seat.name.clone() }, at: freemix.webui.room_fader_at(gain),
         db: freemix.webui.room_gain_text(gain), muted, soloed: seat.soloed, peak: std.num.min(peak, 0),
     }
@@ -238,6 +258,11 @@ priv fn room_sound(caller: freemix.ingress.CallerContext, token: str, aux: u64) 
     sound
 }
 
+/// The peak of a finished recording that its codec put over the ceiling, or nothing.
+priv fn room_over(d: RoomSink) -> str {
+    if d.decoded is .Some(row) && row.over > 0 && row.highest_dbtp is .Some(peak) { mixer_db(false, std.f64.round(peak * 10.0).to_i32() * 100) } else { "" }
+}
+
 priv fn room_outs(token: str) -> (Vec<RoomOut>, Option<u64>) needs { http.App } {
     let res = http.call(.Get, "/api/media/status", "Authorization: Bearer ${token}\r\n")
     if res.status != 200 { return ([], .None) }
@@ -245,8 +270,8 @@ priv fn room_outs(token: str) -> (Vec<RoomOut>, Option<u64>) needs { http.App } 
     let outs: Vec<RoomOut> = []
     for d in media.destinations {
         let kind = if d.kind == "recorder" { "record" } else if d.kind == "stream" { "stream" } else { continue }
-        outs.push(RoomOut { kind, slot: d.id, state: d.state.clone(), fault: d.fault.clone() ?? "", dropped: d.dropped, repeated: d.repeated,
-            elapsed_ms: d.elapsed_ms, bitrate_kbps: d.bitrate_kbps.to_u64() })
+        outs.push(RoomOut { kind, slot: d.id, state: d.state.clone(), fault: d.fault.clone() ?? "", over: room_over(d), dropped: d.dropped, repeated: d.repeated,
+            elapsed_ms: d.elapsed_ms, bitrate_kbps: d.bitrate_kbps.to_u64(), service: d.service.clone() })
     }
     (outs, media.disk_free_bytes)
 }
@@ -437,6 +462,14 @@ priv fn room_mix(form: str) -> Option<(freemix.protocol.MixerCommand, str)> {
     .Some((command, level))
 }
 
+/// Gain sharing of one strip on or off, from the groups as they are now.
+priv fn room_share(caller: freemix.ingress.CallerContext, form: str) -> Option<freemix.protocol.CommandPayload> needs { freemix.ingress.Editors } {
+    let target = mixer_target(field(form, "target"))?
+    let .Found { shares, .. } = mixer_find(caller, target, 0) else { return .None }
+    let operation = mixer_share_command(target, .Share(field(form, "on") == "1"), shares)?
+    .Some(.MicAutomix { operation })
+}
+
 /// Answers `/room/do`, whose session and form key were checked.
 priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemix.ingress.CallerContext, form: str) -> http.Response
     needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } {
@@ -455,6 +488,9 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
         room.with { mut desk => desk.crew.clear() }
     } else if op.starts_with("cue-") {
         payload = room_cue(form)
+        if payload is .None { return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")) }
+    } else if op == "share" {
+        payload = room_share(caller, form)
         if payload is .None { return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")) }
     } else if op == "gain" || op == "mute" || op == "solo" {
         if room_mix(form) is .Some((command, text)) {
@@ -526,6 +562,7 @@ priv fn guide_room_texts(mut o: Vec<freemix.catalog.PageGuide>) {
     web_guide(mut o, "room.auto", "Puts Preview on air with the chosen transition and duration.", "Saca al aire la vista previa con la transición y la duración elegidas.")
     web_guide(mut o, "room.kind", "The transition that Auto uses.", "La transición que usa Automática.")
     web_guide(mut o, "room.ms", "How long a transition takes, in thousandths of a second.", "Cuánto dura una transición, en milésimas de segundo.")
+    web_guide(mut o, "room.share", "Lets this microphone share its group's gain, or play at its own fader.", "Hace que este micrófono comparta la ganancia de su grupo o suene según su propio fader.")
     web_guide(mut o, "room.black", "Fades the program to black. Press it twice.", "Funde el programa a negro. Púlsalo dos veces.")
     web_guide(mut o, "room.restore", "Brings the program back from black.", "Recupera el programa desde el negro.")
     web_guide(mut o, "room.source", "The input for the buttons beside it.", "La entrada para los botones de al lado.")

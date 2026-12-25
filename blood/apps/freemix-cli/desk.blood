@@ -138,6 +138,8 @@ pub struct DeskMixer {
     pub buses: Vec<freemix.protocol.MixerBusState>
     /// The silenced strips, and where each is still heard.
     pub heard: Vec<freemix.protocol.MixerHeard>
+    /// Microphone gain sharing, with the gain each member has now.
+    @std.Json(omit_empty: true) pub shares: Option<freemix.protocol.MixerShares> = Option.None
 }
 
 priv const DESK_OFFLINE: str = "Saved project, read without a daemon. Nothing here is running.\n"
@@ -179,11 +181,12 @@ priv fn desk_mixer_out(view: freemix.protocol.MixerDeskView, only: Option<freemi
     if json {
         let out = DeskMixer {
             offline, revision: view.revision, master: view.master, auxiliary: view.auxiliary.clone(), groups: view.groups.clone(), strips: view.strips.clone(), buses: view.buses.clone(),
-            heard: view.heard.clone(),
+            heard: view.heard.clone(), shares: view.shares.clone(),
         }
         if only is .Some(input) {
             out.strips.retain { row => row.input == input }
             out.heard.retain { row => row.input == input }
+            out.shares = out.shares.map { move s => freemix.protocol.MixerShares { strips: s.strips.filter { row => row.member.input == input }, ..s } }
             out.buses = []
             out.auxiliary = []
         }
@@ -196,7 +199,7 @@ priv fn desk_mixer_out(view: freemix.protocol.MixerDeskView, only: Option<freemi
 
 /// Reads a saved project the way the daemon would answer. Changes need the
 /// daemon's clock and audio, so they are refused before the disk is touched.
-priv fn local_desk(path: str, action: DeskAction, json: bool) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+priv fn local_desk(path: str, action: DeskAction, json: bool) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     if action is .Iso { .. } {
         fail CliFailure.domain("a saved project holds no ISO recording state; use `freemix-cli remote 127.0.0.1:PORT iso`. Nothing was changed")
     }

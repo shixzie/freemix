@@ -281,7 +281,7 @@ priv fn paint_clock_form(mut p: ClockPagePane, s: ClockPageState, data: ClockPag
     pick_value(p.format, form.format)
     p.format_shown = selected(p.format) ?? form.format
     let source = if form.kind == .Media { form.input } else { form.source }
-    fill_picker(mut p.input, if form.kind == .Replay || form.kind == .Record { clock_form_sources(form.kind, p.lang) } else { clock_page_inputs(names, form.input, p.lang) })
+    fill_picker(mut p.input, if form.kind is .Replay | .Record | .Stream { clock_form_sources(form.kind, form.source, p.lang) } else { clock_page_inputs(names, form.input, p.lang) })
     pick_value(p.input, source)
     p.input_shown = source
     OutputKit.hide(p.kind.view, !some)

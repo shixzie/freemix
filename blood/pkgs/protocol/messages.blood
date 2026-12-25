@@ -542,6 +542,8 @@ pub struct OverlayStatus {
     pub border: OverlayBorderPreset,
     pub queued_sources: Vec<WireInputId>,
     pub included_outputs: Vec<WireOutputId>,
+    /// Shown over the Preview picture only, whatever is on air.
+    @std.Json(omit_empty: true) pub preview: Option<WireInputId> = .None,
 }
 
 pub fn OverlayStatus.empty_channels() -> Vec<OverlayStatus> {
@@ -581,6 +583,10 @@ pub struct InputStatus {
     /// A single movie can drive playlist timing. Never send its asset URI.
     pub movie: bool = false,
     pub lifecycle: InputLifecycleStatus,
+    /// Only of a virtual input, and then whole.
+    @std.Json(omit_empty: true) pub look: Option<WireInputLook> = .None,
+    /// Only of a virtual input: the input whose source it shows in the end.
+    @std.Json(omit_empty: true) pub shows: Option<WireInputId> = .None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -602,7 +608,7 @@ pub struct WireInputVideoDelay {
 }
 
 /// Largest per-input video delay the wire accepts, in frames.
-pub const MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES: u32 = 600
+pub const MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES: u32 = 3600
 
 /// Engaged edit padlocks at one revision.
 @derive(Eq, Show, std.Json)

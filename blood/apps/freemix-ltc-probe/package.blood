@@ -6,6 +6,5 @@ Package {
     deps: [
         Dep { name: "freemix.record" }
         Dep { name: "freemix.timecode_ltc" }
-        Dep { name: "freemix.types" }
     ]
 }

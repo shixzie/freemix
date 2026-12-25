@@ -2,7 +2,7 @@ namespace freemixd_main
 
 // Try untrusted input in a child first. A trap ends the whole process and nothing in it can prevent that,
 // so whatever a stranger can put into a file is read by a child of the daemon's own executable before the
-// daemon reads it: see vetting_child.blood. The child answers with its exit status alone.
+// daemon reads it: see vetting_child.blood, and pkgs/vetting for what every program has in common.
 
 /// What the bytes are, and so which parser reads them.
 @derive(Copy, Eq, Show)
@@ -49,37 +49,6 @@ priv fn vet_kind(word: str) -> Option<VetKind> {
     .None
 }
 
-/// Why the daemon must not read the bytes itself.
-@derive(Copy, Eq, Show)
-pub enum VetFault {
-    /// The child ended in any other way than by itself with status 0.
-    Crashed
-    /// It ran out of processor time or was still busy at the deadline.
-    TooSlow
-    /// Too many others wait. Nothing was tried.
-    Busy
-    /// The child could not be started or fed. Nothing was tried.
-    NoChecker
-}
-
-pub fn VetFault.message(fault: VetFault) -> str {
-    match fault {
-        .Crashed => "this file made the checker fail; it was not loaded",
-        .TooSlow => "this file took the checker too long; it was not loaded",
-        .Busy => "too many files are being checked; try again shortly",
-        .NoChecker => "the checker could not be started; the file was not loaded",
-    }
-}
-
-pub fn VetFault.code(fault: VetFault) -> str {
-    match fault {
-        .Crashed => "checker_failed", .TooSlow => "checker_too_slow", .Busy => "checker_busy", .NoChecker => "checker_missing",
-    }
-}
-
-/// Whether the same bytes may pass another time.
-pub fn VetFault.passes_later(fault: VetFault) -> bool { fault == .Busy || fault == .NoChecker }
-
 @derive(Copy, Eq, Show, std.Json)
 pub struct VetCounts {
     /// Children started.
@@ -96,13 +65,13 @@ pub struct VetCounts {
 pub shareable service Vetting default Vetting.Off {
     /// None: a child read these bytes and ended well, so this process may read them too. That includes bytes
     /// the parser refuses in the ordinary way, which then does so here, with its own message.
-    fn check(kind: VetKind, bytes: [u8]) -> Option<VetFault>
+    fn check(kind: VetKind, bytes: [u8]) -> Option<freemix.vetting.VetFault>
     fn counts() -> VetCounts
 }
 
 /// Trusts everything. For tests, and hosts without child processes.
 pub layer Vetting.Off: Vetting {
-    fn check(kind: VetKind, bytes: [u8]) -> Option<VetFault> { .None }
+    fn check(kind: VetKind, bytes: [u8]) -> Option<freemix.vetting.VetFault> { .None }
     fn counts() -> VetCounts { VetCounts {} }
 }
 
@@ -112,16 +81,6 @@ priv const VET_PLACES: u64 = 2
 priv const VET_WAITING: u64 = 8
 /// Digests remembered. The oldest goes first.
 priv const VET_KNOWN: u64 = 512
-
-@derive(Eq)
-pub struct VetLaunch {
-    /// The daemon's own executable.
-    program: str
-    /// Handed to the child unread; see `VET_SELFTEST`. Empty in service.
-    selftest: str = ""
-    /// Over the limits of the kind, for tests.
-    deadline_ms: Option<u64> = .None
-}
 
 priv struct VetKnown { kind: VetKind, digest: str, crashed: bool }
 
@@ -141,7 +100,7 @@ priv fn vet_places() -> std.sync.Channel<u8> {
 priv fn release_vet_places(move ch: std.sync.Channel<u8>) { std.sync.Channel.release(move ch) }
 
 /// The answer for bytes that were tried before.
-priv fn vet_recall(book: VetBook, kind: VetKind, digest: str) -> Option<Option<VetFault>> {
+priv fn vet_recall(book: VetBook, kind: VetKind, digest: str) -> Option<Option<freemix.vetting.VetFault>> {
     for row in book.known {
         if row.kind == kind && row.digest == digest { return .Some(if row.crashed { .Some(.Crashed) } else { .None }) }
     }
@@ -149,7 +108,7 @@ priv fn vet_recall(book: VetBook, kind: VetKind, digest: str) -> Option<Option<V
 }
 
 /// Only what depends on the bytes alone is remembered. Slowness may be the machine's.
-priv fn vet_remember(mut book: VetBook, kind: VetKind, digest: str, answer: Option<VetFault>) {
+priv fn vet_remember(mut book: VetBook, kind: VetKind, digest: str, answer: Option<freemix.vetting.VetFault>) {
     book.running -= 1
     if answer.is_some() { book.counts.refused += 1 }
     if !(answer is .None | .Some(.Crashed)) { return }
@@ -158,7 +117,7 @@ priv fn vet_remember(mut book: VetBook, kind: VetKind, digest: str, answer: Opti
 }
 
 /// The answer if it is known, or a place among those who wait.
-priv fn vet_ask(mut book: VetBook, kind: VetKind, digest: str) -> Option<Option<VetFault>> {
+priv fn vet_ask(mut book: VetBook, kind: VetKind, digest: str) -> Option<Option<freemix.vetting.VetFault>> {
     if vet_recall(book, kind, digest) is .Some(answer) {
         book.counts.known += 1
         return .Some(answer)
@@ -172,7 +131,7 @@ priv fn vet_ask(mut book: VetBook, kind: VetKind, digest: str) -> Option<Option<
 }
 
 /// Ends the wait: the answer if someone brought the same bytes meanwhile, or the start of a child.
-priv fn vet_begin(mut book: VetBook, kind: VetKind, digest: str) -> Option<Option<VetFault>> {
+priv fn vet_begin(mut book: VetBook, kind: VetKind, digest: str) -> Option<Option<freemix.vetting.VetFault>> {
     book.waiting -= 1
     if vet_recall(book, kind, digest) is .Some(answer) {
         book.counts.known += 1
@@ -184,12 +143,12 @@ priv fn vet_begin(mut book: VetBook, kind: VetKind, digest: str) -> Option<Optio
     .None
 }
 
-pub layer Vetting.Live(launch: VetLaunch): Vetting needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
+pub layer Vetting.Live(launch: freemix.vetting.VetLaunch): Vetting needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
     let book: std.sync.Mutex<VetBook> = vet_book()
     let places: std.sync.Channel<u8> = vet_places()
     defer release_vet_places(move places)
 
-    fn check(kind: VetKind, bytes: [u8]) -> Option<VetFault> {
+    fn check(kind: VetKind, bytes: [u8]) -> Option<freemix.vetting.VetFault> {
         let digest = freemix.persistence.sha256_hex(bytes)
         let first = book.with { mut b => vet_ask(mut b, kind, digest) }
         if first is .Some(answer) { return answer }
@@ -199,7 +158,7 @@ pub layer Vetting.Live(launch: VetLaunch): Vetting needs { std.sys.Fs, std.os.Li
             let _ = places.try_send(1)
             return answer
         }
-        let answer = provide { freemix.process.Processes.Posix } { vet_child(launch, kind, bytes) }
+        let answer = provide { freemix.process.Processes.Posix } { freemix.vetting.vet_child(launch, vet_word(kind), bytes, vet_deadline_ms(kind)) }.err()
         book.with { mut b => vet_remember(mut b, kind, digest, answer) }
         let _ = places.try_send(1)
         if answer is .Some(fault) {
@@ -211,7 +170,7 @@ pub layer Vetting.Live(launch: VetLaunch): Vetting needs { std.sys.Fs, std.os.Li
     fn counts() -> VetCounts { book.with { b => b.counts } }
 }
 
-priv fn vet_log(kind: VetKind, fault: VetFault) -> str {
+priv fn vet_log(kind: VetKind, fault: freemix.vetting.VetFault) -> str {
     let what = vet_word(kind)
     match fault {
         .Crashed => "a ${what} made its checker fail and was not read here",
@@ -220,72 +179,8 @@ priv fn vet_log(kind: VetKind, fault: VetFault) -> str {
     }
 }
 
-/// The checker of this process.
-priv fn vet_launch() -> VetLaunch needs { std.sys.Process, std.sys.Env } {
-    // On Linux this names the running file even after an update has replaced it on the disk.
-    let own = if std.os.target() is .Linux { "/proc/self/exe" } else { std.sys.Process.self_path() ?? "" }
-    VetLaunch { program: own, selftest: std.sys.Env.var(VET_SELFTEST) ?? "" }
-}
-
 /// How long a child may take, apart from its limit of processor time. A project is read whole.
 priv fn vet_deadline_ms(kind: VetKind) -> u64 {
     // One push must not hold up the other feeds for long.
-    match kind { .Project => 30_000, .Feed => 3_000, _ => 10_000 }
-}
-
-/// Starts the child, feeds it and waits for its end.
-priv fn vet_child(launch: VetLaunch, kind: VetKind, bytes: [u8]) -> Option<VetFault>
-    needs { freemix.process.Processes, std.sys.Clock } {
-    if launch.program.is_empty() { return .Some(.NoChecker) }
-    let env: Vec<str> = []
-    if !launch.selftest.is_empty() { env.push("${VET_SELFTEST}=${launch.selftest}") }
-    let limit = launch.deadline_ms ?? vet_deadline_ms(kind)
-    let id = freemix.process.Processes.start(freemix.process.ProcSpec {
-        program: launch.program.clone(), args: [VET_COMMAND, vet_word(kind)], env: .Some(env), stdin: true,
-        stdin_bytes: 1_048_576, stderr_limit: 1024
-    }) catch { _ => return .Some(.NoChecker) }
-    let end = std.sys.Clock.now() + limit * 1_000_000
-    let sent: u64 = 0
-    let open = true
-    loop {
-        if open && sent < bytes.len() {
-            match (try freemix.process.Processes.write(id, .Stdin, bytes[sent..])) {
-                .Ok(.Moved { bytes: n }) => sent += n,
-                .Ok(.Blocked) => {},
-                // It ended early or closed its input: its status tells which.
-                .Ok(.Closed) | .Err(_) => sent = bytes.len(),
-            }
-        }
-        if open && sent >= bytes.len() {
-            let _ = try freemix.process.Processes.close(id, .Stdin)
-            open = false
-        }
-        let status = freemix.process.Processes.poll_once(id) catch {
-            _ => {
-                let _ = try freemix.process.Processes.abort(id)
-                return .Some(.NoChecker)
-            }
-        }
-        if status.phase is .Exited { exit } {
-            let _ = try freemix.process.Processes.release(id)
-            return vet_verdict(exit)
-        }
-        if std.sys.Clock.now() >= end {
-            let _ = try freemix.process.Processes.abort(id)
-            return .Some(.TooSlow)
-        }
-        // Its standard error closes when it ends, which wakes this at once; the short sleep covers the
-        // moment between that and the status.
-        let ready = freemix.process.Processes.wait(id, open, 50) catch { _ => freemix.process.ProcReady {} }
-        if ready.stderr && !open { std.sys.Clock.sleep(std.time.nanos(200_000)) }
-    }
-}
-
-priv fn vet_verdict(exit: freemix.process.ProcExit) -> Option<VetFault> {
-    match exit {
-        .Code { code: 0 } => .None,
-        // SIGXCPU: the limit of processor time.
-        .Signal { number: 24 } => .Some(.TooSlow),
-        _ => .Some(.Crashed),
-    }
+    match kind { .Project | .Font => 30_000, .Feed => 3_000, _ => 10_000 }
 }

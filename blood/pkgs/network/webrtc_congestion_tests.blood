@@ -1,0 +1,233 @@
+namespace freemix.network
+
+test "twcc: feedback goes over the wire and comes back, with holes, order and large steps" (seed: u64, mut t: std.Tape) {
+    for _ in 0..8 {
+        let deltas: Vec<Option<i64>> = []
+        let n = t.uint_span(1, 60)
+        let mode = t.uint_span(0, 3)
+        for _ in 0..n {
+            let x = t.uint_span(0, 9)
+            deltas.push(if mode == 0 { .Some(8) } else if x < 3 { .None } else if x < 8 { .Some(t.uint_span(0, 255).to_i64()) } else { .Some(t.uint_span(0, 0xffff).to_i64() - 0x8000) })
+        }
+        let p = RtcpPacket.Arrivals { sender: 7, media: 9, base: 65_530, reference: 0xab_cdef, number: 200, deltas }
+        let bytes = rtcp_build([p.clone()])?
+        assert bytes.len() % 4 == 0 && bytes[0] == 0x8f && bytes[1] == 205
+        assert rtcp_parse(bytes.view_of(), true)? == [p]
+    }
+}
+
+test "twcc: feedback that a browser filled up by one, two or three bytes is read whole" {
+    for count in 1..9u64 {
+        // One run of small steps, and what is missing to a multiple of four, with its length in the last byte.
+        let b: Vec<u8> = [0x8f, 205, 0, 0, 0, 0, 0, 7, 0, 0, 0, 9, 0, 1, 0, count.to_u8(), 0, 0, 1, 3, 0x20, count.to_u8()]
+        for _ in 0..count { b.push(8) }
+        let fill = (4 - b.len() % 4) % 4
+        for i in 0..fill { b.push(if i + 1 == fill { fill.to_u8() } else { 0 }) }
+        if fill > 0 { b[0] = 0xaf }
+        b[3] = (b.len() / 4 - 1).to_u8()
+        let deltas: Vec<Option<i64>> = []
+        for _ in 0..count { deltas.push(.Some(8)) }
+        assert rtcp_parse(b.view_of(), true)? == [RtcpPacket.Arrivals { sender: 7, media: 9, base: 1, reference: 1, number: 3, deltas }]
+    }
+    // Any other kind keeps to four.
+    let other: Vec<u8> = [0xa1, 206, 0, 3, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 2]
+    assert (try rtcp_parse(other.view_of(), true)).is_err()
+}
+
+test "hostile: transport-wide feedback that lies about its length is refused" {
+    let head: Vec<u8> = [0, 0, 0, 7, 0, 0, 0, 9, 0, 1, 0, 10, 0, 0, 1, 0]
+    // Ten small steps promised, two there; no list at all; an empty run; the reserved kind; a list of 65,535.
+    for tail in [[0x20u8, 10, 4, 4], [0u8, 0, 0, 0], [0x60u8, 10, 0, 0]] {
+        let b = head.clone()
+        b.push_bytes(tail[0..4])
+        assert (try rtcp_parse_one(205, 15, b.view_of())).is_err()
+    }
+    assert (try rtcp_parse_one(205, 15, head.view_of())).is_err()
+    let long = head.clone()
+    long[10] = 0xff
+    long[11] = 0xff
+    assert (try rtcp_parse_one(205, 15, long.view_of())).is_err()
+}
+
+test "twcc: the log tells each packet once, across the wrap, and names what is missing" {
+    let l = ArrivalLog.new()
+    for (at, n) in [(1000u64, 65_534u64), (1004, 65_535), (1009, 1), (1012, 0), (1013, 0), (1020, 3)] { l.packet(at, n.to_u16()) }
+    let .Some(.Arrivals { base, deltas, number, reference, .. }) = l.take(1021, 1, 2) else { assert false; return }
+    // 1000 ms is 15 * 64 + 40. Number 0 came after 1; 2 did not come.
+    assert base == 65_534 && number == 0 && reference == 15
+    assert deltas == [Option.Some(160i64), .Some(16), .Some(32), .Some(-12), .None, .Some(44)]
+    assert l.take(1500, 1, 2) is .None
+    l.packet(1030, 2)
+    l.packet(1031, 4)
+    let .Some(.Arrivals { base: again, deltas: rest, number: second, .. }) = l.take(1100, 1, 2) else { assert false; return }
+    assert again == 4 && rest.len() == 1 && second == 1
+}
+
+/// A line that carries `bps`, holds `queue_ms` of it, and drops every `drop`th packet.
+priv struct TestLine { bps: u64, queue_ms: u64, drop: u64, free_at: f64, count: u64, way_ms: f64 }
+
+priv fn line_pass(mut l: TestLine, now_ms: u64, bytes: u64) -> Option<f64> {
+    l.count += 1
+    let now = now_ms.to_f64()
+    if l.free_at < now { l.free_at = now }
+    if l.free_at - now > l.queue_ms.to_f64() || (l.drop > 0 && l.count % l.drop == 0) { return .None }
+    l.free_at += (bytes * 8 * 1000).to_f64() / l.bps.to_f64()
+    .Some(l.free_at + l.way_ms)
+}
+
+/// Sends what the estimate allows, up to `want_bps`, for `ms`. Gives the mean of the last second and the longest queue then.
+priv fn line_run(mut r: SendRate, mut l: TestLine, mut log: ArrivalLog, mut way: Vec<(f64, u16)>, from: u64, ms: u64, want_bps: u64) -> (u64, u64) {
+    let credit: f64 = 0.0
+    let burst: f64 = 0.0
+    let speed: f64 = 0.0
+    let sum: u64 = 0
+    let queue: f64 = 0.0
+    for now in from..from + ms {
+        r.tick(now)
+        credit += std.num.min(r.bps(), want_bps).to_f64() / 8000.0
+        while credit >= 1200.0 {
+            credit -= 1200.0
+            let n = r.stamp(now, 1200, false)
+            if line_pass(mut l, now, 1200) is .Some(at) { way.push((at, n)) }
+        }
+        if r.wants_probe(now, want_bps) is .Some((bytes, bps)) {
+            burst = bytes.to_f64()
+            speed = bps.to_f64() / 8000.0
+        }
+        if burst > 0.0 {
+            let part = speed
+            while part > 0.0 && burst > 0.0 {
+                part -= 1200.0
+                burst -= 1200.0
+                let n = r.stamp(now, 1200, true)
+                if line_pass(mut l, now, 1200) is .Some(at) { way.push((at, n)) }
+            }
+            if burst <= 0.0 { r.probe_sent() }
+        }
+        while way.len() > 0 && way[0].0 <= now.to_f64() {
+            log.packet(now, way[0].1)
+            way.drop_front(1)
+        }
+        if log.take(now, 1, 2) is .Some(.Arrivals { base, reference, deltas, .. }) { r.feedback(now, base, reference, deltas) }
+        if now + 1000 >= from + ms {
+            sum += r.bps()
+            queue = if l.free_at - now.to_f64() > queue { l.free_at - now.to_f64() } else { queue }
+        }
+    }
+    (sum / 1000, queue.to_u64())
+}
+
+test "send rate: it follows a line that steps from 4 Mbit/s to 800 kbit/s and back" {
+    let r = SendRate.new(500_000)
+    let l = TestLine { bps: 4_000_000, queue_ms: 400, drop: 0, free_at: 0.0, count: 0, way_ms: 20.0 }
+    let log = ArrivalLog.new()
+    let way: Vec<(f64, u16)> = []
+    let (open, _) = line_run(mut r, mut l, mut log, mut way, 0, 8_000, 3_500_000)
+    assert open > 2_800_000
+    l.bps = 800_000
+    let (narrow, queue) = line_run(mut r, mut l, mut log, mut way, 8_000, 5_000, 3_500_000)
+    assert narrow > 400_000 && narrow < 860_000 && queue < 250
+    l.bps = 4_000_000
+    let (again, _) = line_run(mut r, mut l, mut log, mut way, 13_000, 10_000, 3_500_000)
+    assert again > 2_800_000
+}
+
+test "send rate: 5 % loss without a queue does not take the rate away, 20 % does" {
+    let r = SendRate.new(1_000_000)
+    let l = TestLine { bps: 4_000_000, queue_ms: 400, drop: 20, free_at: 0.0, count: 0, way_ms: 20.0 }
+    let log = ArrivalLog.new()
+    let way: Vec<(f64, u16)> = []
+    let (light, _) = line_run(mut r, mut l, mut log, mut way, 0, 6_000, 1_500_000)
+    assert light > 900_000
+    l.drop = 5
+    let (heavy, _) = line_run(mut r, mut l, mut log, mut way, 6_000, 6_000, 1_500_000)
+    assert heavy < light * 7 / 10
+}
+
+test "send rate: an answer that stops halves it, and nothing sent changes nothing" {
+    let r = SendRate.new(1_000_000)
+    r.tick(5_000)
+    assert r.bps() == 1_000_000 && !r.heard()
+    let n = r.stamp(5_000, 1200, false)
+    r.feedback(5_040, n, 1, [Option.Some(4i64)])
+    r.tick(9_000)
+    assert r.bps() >= 1_000_000
+    let _ = r.stamp(9_001, 1200, false)
+    r.tick(9_002)
+    assert r.bps() < 600_000
+}
+
+/// A sender like the studio's return: pictures of the step the estimate allows, paced, and sound. Gives the step's
+/// rate at the end of each second.
+priv fn ladder_run(mut r: SendRate, mut l: TestLine, mut log: ArrivalLog, from: u64, ms: u64) -> Vec<u64> {
+    let steps = [200_000u64, 500_000, 900_000, 1_500_000, 2_500_000, 4_000_000]
+    let at: u64 = 1
+    let since: Option<u64> = .None
+    let way: Vec<(f64, u16)> = []
+    let waiting: u64 = 0
+    let allowance: f64 = 0.0
+    let burst: u64 = 0
+    let burst_sent: u64 = 0
+    let burst_bps: u64 = 0
+    let burst_from: u64 = 0
+    let out: Vec<u64> = []
+    let now = from
+    while now < from + ms {
+        // The worker comes round every 2 ms.
+        now += 2
+        r.tick(now)
+        let room = (r.bps().saturating_sub(120_000)) * 93 / 100
+        while at > 0 && steps[at] > room { at -= 1 }
+        if at < 5 && steps[at + 1] * 105 / 100 <= room {
+            since = .Some(since ?? now)
+            if now >= (since ?? now) + 1_000 { at += 1; since = .None }
+        } else { since = .None }
+        if now % 34 == 0 { waiting += steps[at] / 8 * 34 / 1000 }
+        let sizes: Vec<(u64, bool)> = []
+        if now % 20 == 0 { sizes.push((170, false)) }
+        let pace = std.num.max(r.bps() * 5 / 2, 600_000).to_f64() / 8000.0
+        allowance = std.num.min(allowance + pace * 2.0, 2_500.0)
+        while waiting > 0 && allowance > 0.0 {
+            let n = std.num.min(waiting, 1_100)
+            if burst > 0 { burst_sent += n; burst = std.num.max(burst.saturating_sub(n), 1) }
+            waiting -= n
+            allowance -= n.to_f64()
+            sizes.push((n + 64, false))
+        }
+        if burst == 0 && r.wants_probe(now, steps[std.num.min(at + 1, 5)] * 120 / 100 + 120_000) is .Some((bytes, bps)) {
+            burst = bytes
+            burst_bps = bps
+            burst_from = now
+            burst_sent = 0
+        }
+        while burst > 0 && burst_sent < burst_bps / 8 * (now - burst_from) / 1000 + 1_200 {
+            sizes.push((1_100, true))
+            burst_sent += 1_100
+            burst = burst.saturating_sub(1_100)
+            if burst == 0 { burst_sent = burst_bps }
+        }
+        for (n, probe) in sizes {
+            let number = r.stamp(now, n, probe)
+            if line_pass(mut l, now, n) is .Some(t) { way.push((t, number)) }
+        }
+        if burst_sent == burst_bps && burst_bps > 0 { r.probe_sent(); burst_bps = 0; burst_sent = 0 }
+        while way.len() > 0 && way[0].0 <= now.to_f64() {
+            log.packet(way[0].0.to_u64(), way[0].1)
+            way.drop_front(1)
+        }
+        if log.take(now, 1, 2) is .Some(.Arrivals { base, reference, deltas, .. }) { r.feedback(now, base, reference, deltas) }
+        if (now - from) % 1_000 == 0 { out.push(steps[at]) }
+    }
+    out
+}
+
+test "send rate: a return that sends less than fits still climbs to what the line takes" {
+    for (bps, best) in [(100_000_000u64, 4_000_000u64), (4_000_000, 2_500_000), (2_000_000, 1_500_000), (800_000, 500_000)] {
+        let r = SendRate.new(500_000)
+        let l = TestLine { bps, queue_ms: 200, drop: 0, free_at: 0.0, count: 0, way_ms: 20.0 }
+        let log = ArrivalLog.new()
+        let steps = ladder_run(mut r, mut l, mut log, 0, 40_000)
+        // There within ten seconds, and the bursts that look for more take none of it away.
+        for i in 10..40u64 { assert steps[i] == best }
+    }
+}

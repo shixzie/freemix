@@ -60,6 +60,8 @@ pub struct RemoteReceipt {
     items: Option<ImportReport> = .None
     /// One row for each output of a grouped command.
     @std.Json(omit_empty: true) pub outputs: Vec<RemoteGroupRow> = []
+    /// How far a recording that was started is.
+    @std.Json(omit_empty: true) pub recording: Option<RecordingStart> = .None
 }
 
 priv struct RemoteReports {
@@ -123,7 +125,7 @@ priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
         .Browser { action, .. } => action.role(),
         .Surface { .. } => .Operator,
         .Source { call } => call.role(),
-        .ListFile { .. } => .Graphics,
+        .ListFile { call } => call.role(),
         .Statistics { action } => action.role(),
         .Relay { .. } => .Admin,
         .Routes { .. } => .Audio,
@@ -315,6 +317,13 @@ priv fn remote_edit(edit: Option<u64>) -> str {
 
 priv fn remote_recorder_text(s: freemix.protocol.RecorderStatusSample) -> str {
     let out = "state=${s.realized.token()} elapsed_ms=${s.elapsed_ms}"
+    if s.take is .Some(take) {
+        out.push(" take=${take.number} synced_ms=${take.synced_ms}")
+        if !take.opened && take.refused.is_none() { out.push(" files=opening") }
+        if take.unsynced_ms > 0 { out.push(" unsynced_ms=${take.unsynced_ms}") }
+        if take.lost_frames > 0 { out.push(" disk_lost=${take.lost_frames}") }
+        if take.refused is .Some(why) { out.push(" refused=${remote_clean(why)}") }
+    }
     if s.dropped_frames > 0 { out.push(" dropped=${s.dropped_frames}") }
     if s.free_bytes is .Some(n) { out.push(" free_bytes=${n}") }
     if s.remaining_seconds is .Some(n) { out.push(" remaining_seconds=${n}") }
@@ -453,15 +462,18 @@ priv fn remote_payload(
     }
 }
 
+priv fn recorder_failure(s: freemix.protocol.RecorderStatusSample) -> str {
+    if s.take is .Some(take) && take.refused is .Some(why) { return refused_words(why) }
+    match s.failure { .Some(f) => f.token(), .None => "unknown" }
+}
+
 /// Whether the output reached the requested state; `.None` says nothing yet.
 priv fn remote_reached(reports: RemoteReports, action: RemoteAction) -> Option<Result<(), str>> {
     match action {
         .Record { slot, active } => {
             for s in reports.recorders {
                 if s.recorder.value != slot { continue }
-                if active && s.realized is .Failed {
-                    return .Some(.Err(match s.failure { .Some(f) => f.token(), .None => "unknown" }))
-                }
+                if active && s.realized is .Failed { return .Some(.Err(recorder_failure(s))) }
                 if (s.realized is .Recording) == active && (active || !(s.realized is .Starting)) { return .Some(.Ok(())) }
             }
         }
@@ -489,6 +501,20 @@ priv fn remote_lan_reached(reports: RemoteReports, on: bool) -> Option<Result<()
         .Failed | .Unavailable if on => .Some(.Err(s.state.token())),
         _ => .None,
     }
+}
+
+priv fn started_words(started: Option<RecordingStart>) -> str { if started is .Some(s) { " ${s.state} take=${s.take}" } else { "" } }
+
+/// The outcome of a recording's start for a caller that does not wait for its first picture.
+priv fn remote_started(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, applied: str) -> Option<RecordingStart>
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { CliFailure } {
+    if call.wait { return .None }
+    let .Record { slot, active: true } = call.action else { return .None }
+    let started = await_recording(fd, mut w, slot, remote_now() + RECORD_START_MS)
+    if started is .Some(s) && s.reason is .Some(why) {
+        fail CliFailure { code: 3, message: "${applied}, but the recording was refused: ${refused_words(why)}" }
+    }
+    started
 }
 
 priv fn remote_change(
@@ -566,16 +592,17 @@ priv fn remote_change(
     if call.wait && !confirmed {
         fail CliFailure { code: 3, message: "${applied}, but the output did not confirm it in time; check remote status" }
     }
+    let started = remote_started(fd, mut w, call, applied)?
     let command = payload.token()
     if call.json {
         return "${std.json.encode(RemoteReceipt {
-            command, revision, changed, confirmed, items, outputs: remote_group_rows(group),
+            command, revision, changed, confirmed, items, outputs: remote_group_rows(group), recording: started,
         })}\n"
     }
     let out = "${command} accepted revision=${revision}"
     if changed.len() > 0 { out.push(" changed=${std.text.join(changed, ",")}") }
     if confirmed { out.push(" confirmed") }
-    out.push("\n")
+    out.push("${started_words(started)}\n")
     for row in group { out.push("${row.output.token()} ${row.outcome.token()}\n") }
     if importing { out.push(import_text(items)) }
     out

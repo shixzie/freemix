@@ -69,6 +69,11 @@ priv fn iso_lane_text(lane: freemix.protocol.IsoDeskLane) -> str {
     if lane.silent > 0 { out.push(" silent=${lane.silent}") }
     if lane.backup { out.push(" backup") }
     if lane.complete { out.push(" complete") }
+    if lane.disk is .Some(disk) {
+        if !disk.opened && disk.refused.is_none() { out.push(" files=opening") }
+        if disk.unsynced_ms > 0 { out.push(" unsynced_ms=${disk.unsynced_ms}") }
+        if disk.lost_frames > 0 { out.push(" disk_lost=${disk.lost_frames}") }
+    }
     if lane.space is .Some(space) {
         out.push(" needs=${space.needed_bytes}")
         if space.free_bytes is .Some(free) { out.push(" free=${free}") }

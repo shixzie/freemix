@@ -180,6 +180,8 @@ pub struct OutputView {
     pub inputs: Vec<OutputChoice> = []
     pub catalogue: Vec<freemix.protocol.InputStatus> = []
     pub frozen_inputs: Vec<u64> = []
+    /// Inputs that are shown late, with how many frames.
+    pub input_delays: Vec<(u64, u32)> = []
     /// What became of those freezes; no row until the daemon reports one.
     pub freezes: Vec<freemix.protocol.InputFreezeStatus> = []
     pub input_categories: Vec<freemix.protocol.InputCategoryStatus> = []
@@ -287,9 +289,11 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         }
     }
     let frozen_inputs: Vec<u64> = []
+    let input_delays: Vec<(u64, u32)> = []
     let freezes: Vec<freemix.protocol.InputFreezeStatus> = []
     for row in m.inputs {
         if row.frozen { frozen_inputs.push(row.input.value) }
+        if row.delay > 0 { input_delays.push((row.input.value, row.delay)) }
         let input = freemix.ui.wire_input(row.input)
         match row.freeze {
             .Held => freezes.push(freemix.protocol.InputFreezeStatus { input }),
@@ -313,7 +317,7 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         catalogue: m.inputs.map { row => freemix.protocol.InputStatus {
             input: freemix.ui.wire_input(row.input), name: row.name.clone(), movie: row.movie, lifecycle: row.lifecycle.clone(),
         } },
-        frozen_inputs, freezes, input_categories: m.input_categories.clone(), top_input: m.top_input, import_refusals: m.import_refusals.clone(),
+        frozen_inputs, input_delays, freezes, input_categories: m.input_categories.clone(), top_input: m.top_input, import_refusals: m.import_refusals.clone(),
         catalogue_revision: s.catalogue_revision, accepted_revision: s.accepted,
         locked_inputs: m.edit_locks_inputs.map { id => id.value }, program: m.program.value, preview: m.preview.value,
         shortcuts: m.project_shortcuts.clone(), shortcut_count: m.project_shortcut_count,
@@ -753,7 +757,7 @@ priv fn label_of(action: OutputAction) -> str {
             .Next => "Next entry", .Previous => "Previous entry", .Times { .. } => "Save timed starts",
         },
         .Scene { edit, .. } => edit.token().replace("_", " "),
-        .Title { operation, .. } => match operation { .Fields { .. } => "Save title", .Take { .. } => "Take title", .OffAir { .. } => "Title off air" },
+        .Title { operation, .. } => match operation { .Fields { .. } => "Save title", .Take { .. } => "Take title", .OffAir { .. } => "Title off air", .Animate { .. } => "Play title animation" },
         .Mixer { operation, .. } => operation.token().replace("_", " "),
         .Cue { operation, .. } => cue_label(operation),
         .Shortcut { operation, .. } => "${match operation {

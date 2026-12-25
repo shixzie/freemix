@@ -321,6 +321,7 @@ priv fn open_network(
     }
     spec.access = network_access(roster_secrets(live.roster).view_of(), id, net)?
     spec.srt_listener = listens
+    spec.web_proxy = live.roster.gate.way(net.url)
     let _ = open_feed(mut live, id, "network", spec, net.loss_slate)?
     if freemix.live_source.tls_unchecked(net.url) { live.feeds[live.feeds.len() - 1].status.notice = .Some("tls_unchecked") }
     live.feeds[live.feeds.len() - 1].sound.network = .Some(move spec)

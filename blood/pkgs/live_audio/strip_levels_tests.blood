@@ -1,0 +1,20 @@
+namespace freemix.live_audio
+
+test "strip levels: the gain of each side comes before the fader and every send, the Master level only before Master" {
+    let show = tiny()
+    show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    for _ in 0..2 { let _ = a.render(show, [constant(1, 0.1)])? }
+    let (l, r) = (a.master()[0], a.master()[1])
+    assert l > 0.0 && l == r
+    show.inputs[0].strip.levels = freemix.model.MixerStripLevels { master_millidb: -6_000, left_millidb: 12_000 }
+    for _ in 0..2 { let _ = a.render(show, [constant(1, 0.1)])? }
+    let (up, down) = (freemix.audio.db_to_linear(12_000), freemix.audio.db_to_linear(-6_000))
+    assert near(a.master()[0], l * up * down) && near(a.master()[1], r * down)
+    assert a.aux(1) is .Some(sent) && near(sent[0], 0.1 * up) && near(sent[1], 0.1)
+    show.inputs[0].strip.levels = freemix.model.MixerStripLevels {}
+    for _ in 0..2 { let _ = a.render(show, [constant(1, 0.1)])? }
+    assert a.master()[0] == l && a.master()[1] == r
+    show.inputs[0].strip.levels.left_millidb = 24_001
+    assert (try a.render(show, [constant(1, 0.1)])).is_err()
+}

@@ -18,9 +18,8 @@ priv fn read_jobs(path: str) -> Vec<JobNote> needs { std.sys.Fs } {
     } catch { _ => [] }
 }
 
-/// Durably notes a job before it is queued. A note without a job is dropped with the next one.
-priv fn note_job(mut w: Worker, job: freemix.replay.ExportJobId, reel: freemix.replay.ReelId)
-    needs { std.sys.Fs } fails { LiveReplayError } {
+/// Notes a job before the save that queues it. A note without a job is dropped with the next one.
+priv fn note_job(mut w: Worker, job: freemix.replay.ExportJobId, reel: freemix.replay.ReelId) {
     let jobs: Vec<JobNote> = []
     for n in w.jobs {
         let id = freemix.replay.ExportJobId { value: n.job }
@@ -29,8 +28,6 @@ priv fn note_job(mut w: Worker, job: freemix.replay.ExportJobId, reel: freemix.r
     jobs.push(JobNote { job: job.value, reel: reel.value })
     let text = std.json.encode<JobBook>(JobBook { version: JOBS_VERSION, jobs: jobs.clone() })
     let path = "${w.config.store.dir}/jobs.json"
-    if (try std.sys.Fs.write_durable(path, std.bytes.of_str(text), std.os.SyncMode.Stable)) is .Err(e) {
-        fail LiveReplayError.Refused { code: "export_not_saved", detail: "the export could not be saved: ${e.kind}" }
-    }
+    w.store.write_with_save(path, text)
     w.jobs = jobs
 }

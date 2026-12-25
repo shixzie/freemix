@@ -9,9 +9,10 @@ portal_facts() {
     busctl --address="$DBUS_SESSION_BUS_ADDRESS" get-property org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop \
         org.freedesktop.portal.ScreenCast "$1" | cut -d' ' -f2
 }
+portals_now() { echo "the portal's processes, and its last words:"; pgrep -af xdg-desktop-portal || true; tail -n 6 "$FM_WORK/xdp.log" "$FM_WORK/portal.log"; true; } >&2
 show() { # SECONDS NAME CURSOR [SLOT] [CROP]: a capture that must give pictures
     run_for "$1" "$2" screen portal "${4:-1}" "${W}x$H" 30 "$3" ${5:+"$5"}
-    [ -s "$FM_WORK/$2.raw" ] || { cat "$FM_WORK/$2.err" >&2; grep screencopy "$FM_WORK/portal.log" >&2; for g in portal wireplumber; do tail -n 14 "$FM_WORK/$g.log" >&2; done; fail "$2: no picture (exit $CODE)"; }
+    [ -s "$FM_WORK/$2.raw" ] || { cat "$FM_WORK/$2.err" >&2; portals_now || true; grep screencopy "$FM_WORK/portal.log" >&2; for g in portal wireplumber; do tail -n 14 "$FM_WORK/$g.log" >&2; done; fail "$2: no picture (exit $CODE)"; }
 }
 SEEN="
 import collections

@@ -1,0 +1,51 @@
+namespace freemix.raw_midi
+
+// Which HID devices of one maker are plugged in, from the kernel's text files.
+// Nothing is opened here.
+
+pub struct RawHid {
+    pub node: u32
+    pub product: u32
+    pub name: str
+    pub path: str
+}
+
+/// One value of a `uevent` file, if it is short and printable.
+priv fn hid_value(text: str, key: str) -> Option<str> {
+    for line in std.text.split(text, "\n") {
+        if !line.starts_with(key) { continue }
+        let value = line[key.len()..].trim().clone()
+        if value.is_empty() || value.len() > RAW_MAX_NAME { return .None }
+        for i in 0..value.len() { if value.byte(i) < 32 || value.byte(i) > 126 { return .None } }
+        return .Some(value)
+    }
+    .None
+}
+
+/// Two of a kind are told apart by the serial number, or without one by their place.
+pub fn hid_products(place: RawPlace, vendor: u32) -> Vec<RawHid> needs { std.sys.Fs } {
+    let out: Vec<RawHid> = []
+    let marks: Vec<str> = []
+    // lint-ignore silent_catch -- a kernel without hidraw has no such folder, and so no devices
+    let nodes = std.sys.Fs.list(place.hid) catch { _ => return out }
+    for entry in nodes {
+        let .Some(node) = raw_after(entry.name, "hidraw", HID_MAX_NODES) else { continue }
+        let .Some(text) = raw_text("${place.hid}/hidraw${node}/device/uevent") else { continue }
+        let words = std.text.split(hid_value(text, "HID_ID=") ?? "", ":")
+        if words.len() != 3 || hid_hex(words[1]) != .Some(vendor) { continue }
+        let .Some(product) = hid_hex(words[2]) else { continue }
+        let .Some(name) = hid_value(text, "HID_NAME=") else { continue }
+        let path = "${place.nodes}/hidraw${node}"
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        marks.push(hid_value(text, "HID_UNIQ=") ?? "${node}")
+        out.push(RawHid { node: node.to_u32(), product, name, path })
+    }
+    let names: Vec<str> = []
+    for row in out { names.push(row.name.clone()) }
+    for i in 0..out.len() {
+        let same: u64 = 0
+        for name in names { if name == names[i] { same += 1 } }
+        if same > 1 { out[i].name = "${names[i]} (${marks[i]})" }
+    }
+    out
+}

@@ -1,0 +1,152 @@
+/// Calls that change while they last: holds, sessions with an end, and other phones that go on with them.
+namespace freemix.sip
+
+/// Ana's call number 1 is answered and talks. Gives our tag.
+priv fn mv_talk(mut u: SipAgent, more: str = "") -> str needs { std.test.Asserts } {
+    sq_hear(mut u, 0, sq_invite(1, "a", SQ_SDP).replace("Max-Forwards: 70\r\n", "Max-Forwards: 70\r\n${more}"))
+    let _ = sq_said(mut u)
+    if (try u.answer(0, 1)).is_err() { std.test.fail_msg("not answered") }
+    let ok = sq_said(mut u)
+    let tag = sq_tag(ok[0])
+    sq_hear(mut u, 0, sq_message("ACK", 1, "a", ";tag=${tag}", ""))
+    let _ = u.take_events()
+    if u.calls().is_empty() || u.calls()[0].state != .Talking { std.test.fail_msg("no call") }
+    tag
+}
+
+priv fn mv_with(text: str, more: str) -> str { text.replace("Max-Forwards: 70\r\n", "Max-Forwards: 70\r\n${more}") }
+
+/// Runs until somebody is told goodbye, in steps of 100 ms, answering whatever is asked. Gives when, and what was sent.
+priv fn mv_wait(mut u: SipAgent, from: u64, until: u64, renews: str) -> (Option<u64>, Vec<str>) needs { std.test.Asserts } {
+    let sent: Vec<str> = []
+    let now = from
+    while now < until {
+        now += 100
+        u.tick(now)
+        for text in sq_said(mut u) {
+            sent.push(text.clone())
+            if text.starts_with("BYE ") { return (.Some(now), sent) }
+            if text.starts_with("INVITE ") { sq_hear(mut u, now, sq_reply(text, "200 OK", "Contact: <sip:ana@10.0.0.2>\r\nContent-Type: application/sdp\r\n${renews}", SQ_SDP)) }
+            else if text.starts_with("OPTIONS ") { sq_hear(mut u, now, sq_reply(text, "200 OK", "")) }
+        }
+    }
+    (.None, sent)
+}
+
+test "sip moves: what a phone sends while it holds us is not heard unless somebody wants it, and the voice comes back at once" {
+    let w = tk_world()
+    let (here, there) = tk_call(mut w)
+    tk_run(mut w, 1_000)
+    assert tk_level(w.heard[0], 200, 1_000.0).0 > 0.24
+    let _ = tk_do(mut w, 1, .Hold { id: there, on: true })
+    tk_run(mut w, 1_000)
+    // It goes on sending, as phones with hold music do.
+    let row = w.sides[0].status(0).calls[0]
+    let .Some(line) = row.sound else { return assert false }
+    assert row.call.their_hold && !row.music && line.received > 90 && tk_level(w.heard[0], 500, 1_000.0).1 == 0.0
+    let _ = tk_do(mut w, 0, .Music { id: here, on: true })
+    tk_run(mut w, 500)
+    assert tk_level(w.heard[0], 200, 1_000.0).0 > 0.24 && w.sides[0].status(0).calls[0].music
+    let _ = tk_do(mut w, 0, .Music { id: here, on: false })
+    tk_run(mut w, 500)
+    // Another tone from now on: of the old one nothing may follow.
+    w.tone[1] = 600.0
+    w.heard[0] = []
+    let _ = tk_do(mut w, 1, .Hold { id: there, on: false })
+    tk_run(mut w, 1_000)
+    assert !w.sides[0].status(0).calls[0].call.their_hold && tk_level(w.heard[0], 200, 600.0).0 > 0.24
+    for name in [SipCommand.Music { id: 99, on: true }] { assert (try w.sides[0].run(w.now, name)) == .Err(SipRefusal.NoCall) }
+}
+
+test "sip moves: a session that they renew ends when they do not, and lives as long as they do" {
+    // By INVITE or by UPDATE; ninety seconds, less a third.
+    let u = sq_agent()
+    let tag = mv_talk(mut u, "Supported: timer\r\nRequire: timer\r\nSession-Expires: 90;refresher=uac\r\n")
+    let (end, _) = mv_wait(mut u, 0, 50_000, "")
+    assert end is .None
+    sq_hear(mut u, 50_000, mv_with(sq_message("UPDATE", 2, "a", ";tag=${tag}", ""), "Supported: timer\r\nx: 90;refresher=uac\r\n"))
+    let said = sq_said(mut u)
+    assert said.len() == 1 && said[0].starts_with("SIP/2.0 200 ") && said[0].contains("Session-Expires: 90;refresher=uac\r\n") && said[0].contains("Require: timer\r\n") && !said[0].contains("m=audio")
+    sq_hear(mut u, 50_010, mv_with(sq_message("UPDATE", 2, "a", ";tag=${tag}", ""), "x: 90;refresher=uac\r\n"))
+    assert sq_said(mut u) == said
+    let (end, sent) = mv_wait(mut u, 50_010, 200_000, "")
+    assert end == .Some(110_010) || end == .Some(110_110)
+    assert !sent.any { t => t.starts_with("INVITE ") } && u.take_events().any { e => e == .Ended { id: 1, why: .Lost } }
+}
+
+test "sip moves: a session that is ours to renew is renewed at half its time, and one too short is refused" {
+    let u = sq_agent()
+    let _ = mv_talk(mut u, "Supported: timer\r\nSession-Expires: 120;refresher=uas\r\n")
+    let (end, sent) = mv_wait(mut u, 0, 299_000, "Session-Expires: 120;refresher=uac\r\n")
+    let asked = sent.filter { t => t.starts_with("INVITE ") }
+    assert end is .None && asked.len() == 4 && asked[0].contains("Session-Expires: 120;refresher=uac\r\n") && asked[0].contains("Supported: timer, replaces\r\n")
+    let u = sq_agent()
+    sq_hear(mut u, 0, mv_with(sq_invite(1, "s", SQ_SDP), "Supported: timer\r\nSession-Expires: 30\r\n"))
+    let said = sq_said(mut u)
+    assert said.len() == 1 && said[0].starts_with("SIP/2.0 422 ") && said[0].contains("Min-SE: 90\r\n") && u.calls().is_empty()
+    // Who does not say who renews, and knows how, does it; nobody else is asked for it. Without a session there is none.
+    let u = sq_agent()
+    let _ = mv_talk(mut u)
+    assert mv_wait(mut u, 0, 400_000, "").0 is .None
+}
+
+test "sip moves: another codec, port and way to say it are agreed while the call goes on" {
+    let u = sq_agent()
+    let tag = mv_talk(mut u)
+    let before = u.calls()[0].media ?? { return assert false }
+    assert before.codec == .Pcma && before.at.port() == 6_000
+    for (n, method) in [(2u64, "INVITE"), (3, "UPDATE")] {
+        let sdp = SQ_SDP.replace("m=audio 6000 RTP/AVP 8 0", if n == 2 { "m=audio 7000 RTP/AVP 0" } else { "m=audio 8000 RTP/AVP 8" }).replace("10.0.0.2", if n == 2 { "10.0.0.2" } else { "10.0.0.7" })
+        sq_hear(mut u, n * 100, sq_message(method, n, "a", ";tag=${tag}", sdp))
+        let said = sq_said(mut u)
+        assert said.len() == 1 && said[0].starts_with("SIP/2.0 200 ") && said[0].contains(if n == 2 { "RTP/AVP 0 101" } else { "RTP/AVP 8 101" })
+        if n == 2 { sq_hear(mut u, 210, sq_message("ACK", 2, "a", ";tag=${tag}", "")) }
+        let now = u.calls()[0].media ?? { return assert false }
+        assert now.codec == (if n == 2 { SipCodec.Pcmu } else { SipCodec.Pcma }) && now.at.port() == (if n == 2 { 7_000 } else { 8_000 }) && u.calls()[0].line == 1
+    }
+    // Something we cannot do leaves the call as it is.
+    sq_hear(mut u, 400, sq_message("UPDATE", 4, "a", ";tag=${tag}", SQ_SDP.replace(" 8 0 101", " 18")))
+    assert sq_said(mut u)[0].starts_with("SIP/2.0 488 ") && u.calls()[0].media is .Some(m) && m.at.port() == 8_000
+    sq_hear(mut u, 500, mv_with(sq_message("INVITE", 5, "a", ";tag=${tag}", SQ_SDP), "Require: 100rel, timer\r\n"))
+    let said = sq_said(mut u)
+    assert said[0].starts_with("SIP/2.0 420 ") && said[0].contains("Unsupported: 100rel\r\n") && u.calls()[0].state == .Talking
+}
+
+test "sip moves: a transferred call goes on with the other phone under its number, and only for who knows it" {
+    let u = sq_agent()
+    let tag = mv_talk(mut u)
+    let there = SQ_SDP.replace("6000", "9000")
+    for (which, status) in [("nobody@10.0.0.2;to-tag=${tag};from-tag=a", "481"), ("a@10.0.0.2;to-tag=wrong;from-tag=a", "481"), ("a@10.0.0.2;to-tag=${tag}", "481"), ("a@10.0.0.2;to-tag=${tag};from-tag=a;early-only", "486")] {
+        sq_hear(mut u, 10, mv_with(sq_invite(1, "n${status}${which.len()}", there), "Replaces: ${which}\r\n"))
+        let said = sq_said(mut u)
+        if !said[0].starts_with("SIP/2.0 ${status} ") || u.calls().len() != 1 { std.test.fail_msg("${which}: ${said[0]}") }
+    }
+    sq_hear(mut u, 20, mv_with(sq_invite(1, "carl", there), "Require: replaces\r\nReplaces: a@10.0.0.2;to-tag=${tag};from-tag=a\r\n"))
+    let said = sq_said(mut u)
+    assert said.len() == 2 && said[0].starts_with("BYE ") && said[0].contains("Call-ID: a@10.0.0.2\r\n") && said[1].starts_with("SIP/2.0 200 ") && said[1].contains("Call-ID: carl@10.0.0.2\r\n")
+    sq_hear(mut u, 30, sq_message("ACK", 1, "carl", ";tag=${sq_tag(said[1])}", ""))
+    let rows = u.calls()
+    assert rows.len() == 1 && rows[0].id == 1 && rows[0].line != 1 && rows[0].place == 0 && rows[0].state == .Talking && rows[0].media is .Some(m) && m.at.port() == 9_000
+    assert u.take_events() == [SipEvent.Taken { id: 1 }, .Talking { id: 1 }].to_vec()
+    // The old phone has no say any more, and the call ends with the new one.
+    sq_hear(mut u, 40, sq_message("INVITE", 9, "a", ";tag=${tag}", SQ_SDP))
+    assert u.calls()[0].media is .Some(m) && m.at.port() == 9_000
+    let _ = sq_said(mut u)
+    sq_hear(mut u, 50, sq_message("BYE", 2, "carl", ";tag=${sq_tag(said[1])}", ""))
+    assert u.calls().is_empty() && u.take_events() == [SipEvent.Ended { id: 1, why: .TheyHungUp }].to_vec()
+}
+
+test "hostile: a call that began encrypted is not taken over in clear" {
+    let config = tk_config(0)
+    config.tls_port = .Some(5_061)
+    let u = SipAgent.new(move config, [3u8; 32][..])
+    let safe = SipFlow { tcp: true, at: tk_at(1), tls: true }
+    let _ = dr_back(mut u, safe, sq_invite(1, "a", "${SQ_SDP}${DR_LOCK}"))
+    u.answer(0, 1)?
+    let tag = sq_tag(sq_said(mut u)[0])
+    let _ = dr_back(mut u, safe, sq_message("ACK", 1, "a", ";tag=${tag}", ""))
+    let take = "Replaces: a@10.0.0.2;to-tag=${tag};from-tag=a\r\n"
+    assert dr_back(mut u, safe, mv_with(sq_invite(1, "b", SQ_SDP), take)).starts_with("SIP/2.0 488 ") && u.calls()[0].line == 1
+    u.receive(5, safe, sip_raw(mv_with(sq_invite(1, "c", "${SQ_SDP}${DR_LOCK}"), take)).view_of())
+    assert u.calls().len() == 1 && u.calls()[0].line != 1 && u.calls()[0].encrypted
+}

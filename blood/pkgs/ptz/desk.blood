@@ -26,10 +26,26 @@ priv struct PtzCamera {
     losses: u64 = 0
 }
 
+/// A virtual input in Preview that has a place for its camera.
+@derive(Copy, Eq, Show)
+pub struct CameraCue {
+    pub input: u64
+    /// The input that the camera was granted to.
+    pub camera: u64
+    pub place: CameraStand
+    /// Its picture is seen somewhere on air, so it must stay where it is.
+    pub on_air: bool
+}
+
 pub struct PtzDeskState {
     priv run: u64
     priv closing: bool
     priv cameras: Vec<PtzCamera>
+    /// The virtual input last seen in Preview. The outer `None` is before the
+    /// first look: a start moves no camera.
+    priv cued: Option<Option<u64>> = .None
+    /// It has not been moved to since it came there.
+    priv cue_due: bool = false
 }
 
 /// `run` must differ between daemon runs and not be zero.
@@ -69,6 +85,24 @@ priv fn ptz_bind(mut desk: PtzDeskState, roster: [PtzInput], now: u64) {
         desk.cameras[i].live = live
         if was && !live { ptz_halt(mut desk.cameras[i], now) }
     }
+}
+
+/// Moves a camera to the place of the virtual input that came to Preview,
+/// once, and never while it is on air: then it waits until it is not. Whoever
+/// is moving the camera by hand keeps it.
+priv fn ptz_follow(mut desk: PtzDeskState, cue: Option<CameraCue>, now: u64) {
+    let next: Option<u64> = match cue { .Some(c) => .Some(c.input), .None => .None }
+    if desk.cued != .Some(next) {
+        desk.cue_due = desk.cued.is_some() && next.is_some()
+        desk.cued = .Some(next)
+    }
+    let .Some(c) = cue else { return }
+    if !desk.cue_due || c.on_air { return }
+    desk.cue_due = false
+    let .Some(i) = ptz_find(desk, c.camera) else { return }
+    if desk.closing || !desk.cameras[i].live || desk.cameras[i].link.state != .Ready || desk.cameras[i].holder.is_some() { return }
+    ptz_release(mut desk.cameras[i])
+    desk.cameras[i].link.go_to(c.place, now)
 }
 
 /// Whether there is anything to say to or hear from this camera.
@@ -130,6 +164,18 @@ priv fn ptz_order(mut desk: PtzDeskState, cmd: freemix.protocol.PtzCommand, who:
             desk.cameras[i].holder = .Some(who)
             desk.cameras[i].link.recall_preset(slot, now)
         },
+        .Home { target } => {
+            if ptz_target_fault(desk, desk.cameras[i], target, who) is .Some(why) { return .Some(why) }
+            ptz_release(mut desk.cameras[i])
+            desk.cameras[i].holder = .Some(who)
+            desk.cameras[i].link.go_home(now)
+        },
+        .Place { target, pan, tilt, zoom } => {
+            if ptz_target_fault(desk, desk.cameras[i], target, who) is .Some(why) { return .Some(why) }
+            ptz_release(mut desk.cameras[i])
+            desk.cameras[i].holder = .Some(who)
+            desk.cameras[i].link.go_to(CameraStand { pan, tilt, zoom }, now)
+        },
         .Focus { target, auto } => {
             if ptz_target_fault(desk, desk.cameras[i], target, who) is .Some(why) { return .Some(why) }
             desk.cameras[i].link.focus_mode(auto, now)
@@ -145,7 +191,7 @@ priv fn ptz_camera_status(camera: PtzCamera, who: PtzHolder) -> freemix.protocol
     }
     let position: Option<freemix.protocol.PtzDeskPosition> = .None
     if state == .Ready && camera.link.position is .Some((pan, tilt)) {
-        position = .Some(freemix.protocol.PtzDeskPosition { pan, tilt })
+        position = .Some(freemix.protocol.PtzDeskPosition { pan, tilt, zoom: camera.link.zoom })
     }
     let last: Option<str> = .None
     if camera.link.note is .Some(note) { last = .Some(note.token()) }
@@ -154,6 +200,7 @@ priv fn ptz_camera_status(camera: PtzCamera, who: PtzHolder) -> freemix.protocol
         generation: camera.generation ?? 0, epoch: camera.epoch, serial: camera.serial, state,
         resting: camera.link.resting(), held: camera.holder.is_some(), yours: camera.holder == .Some(who),
         recalling: camera.link.recalling(), presets: camera.grant.presets, position, last,
+        settled: if state == .Ready && camera.link.settled { .Some(true) } else { .None },
     }
 }
 

@@ -53,6 +53,8 @@ pub struct Cache {
     pub luts: GradeLuts = GradeLuts {}
     /// The coverage of garbage mattes, for the linear renderer.
     pub covers: MatteCovers = MatteCovers {}
+    /// Titles that stand still, as light.
+    pub lights: TitleLights = TitleLights {}
     priv bars: Option<freemix.types.RawVideo>
     priv generated: Vec<GeneratedPicture> = []
     priv remaining: u64
@@ -223,10 +225,7 @@ priv fn render_on(
             move out
         }
         .Input(id) => bus_source(mut cache, c, show, project, sources, .Input(id), 0)?
-        .Preview => {
-            let .Some(source) = mix.preview else { fail VideoError.MissingBus }
-            bus_source(mut cache, c, show, project, sources, source, 0)?
-        }
+        .Preview => preview_picture(mut cache, c, show, project, sources, mix)?
         .Program | .Mix(_) => {
             let number = if bus is .Mix(n) { n } else { 1u8 }
             let .Some(selected) = show.switcher.mix(number) else { fail VideoError.MissingBus }

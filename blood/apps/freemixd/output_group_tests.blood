@@ -58,6 +58,8 @@ priv layer OgCalls: freemix.live_sink.Sinks, OgStage {
         state.with { mut s => s.rows[handle.id - 1].pushes += 1 }
         .Queued
     }
+    fn limited(handle: freemix.live_sink.SinkHandle, mut into: Vec<f32>) -> bool { false }
+    fn set_ceilings(rows: [freemix.live_sink.SinkCeiling]) {}
     fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
     fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
         state.with { s => og_answer(s.rows[handle.id - 1], handle) }
@@ -183,7 +185,7 @@ test "output group: five scripted publishers and a recorder start on one picture
 
 test "output group: real FFmpeg records and publishes to four local playlists while a dead SRT address fails alone" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             let caps = try freemix.live_sink.Sinks.probe()
             let able = caps is .Ok(c) && c.srt && c.private_options && c.hls
             if !able {

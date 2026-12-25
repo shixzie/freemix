@@ -2,9 +2,9 @@ namespace freemix.api
 
 // The replay functions of `vmix_execute`.
 
-fn VmixJob.replay(mut job: VmixJob, move operation: freemix.protocol.ReplayOperation) needs { freemix.server.ReplayHost } fails { ApiError } {
+fn VmixJob.replay(mut job: VmixJob, move operation: freemix.protocol.ReplayOperation) needs { freemix.server.ShowHost } fails { ApiError } {
     let command = job.command(.Replay { operation })
-    match freemix.server.ReplayHost.execute(job.caller, command, job.now_ms) {
+    match freemix.server.ShowHost.execute(job.caller, command, job.now_ms) {
         // The disk work goes on. vMix does not wait for it either.
         .Pending => {},
         .Answer(result) => job.settle(result)?,
@@ -21,8 +21,8 @@ fn VmixJob.decks(job: VmixJob, presets: VmixPresets) -> Vec<u64> fails { ApiErro
     if channel == 2 { [0, 1] } else { [channel.to_u64()] }
 }
 
-priv fn vmix_replay_status() -> freemix.protocol.ReplayStatusMessage needs { freemix.server.ReplayHost } fails { ApiError } {
-    let .Some(.ReplayStatus(status)) = freemix.server.ReplayHost.status(VMIX_READ, false) else { fail vmix_unavailable("replay is not enabled") }
+priv fn vmix_replay_status() -> freemix.protocol.ReplayStatusMessage needs { freemix.server.ShowHost } fails { ApiError } {
+    let .Some(.ReplayStatus(status)) = freemix.server.ShowHost.status(VMIX_READ, false) else { fail vmix_unavailable("replay is not enabled") }
     status.clone()
 }
 
@@ -32,11 +32,105 @@ priv fn vmix_listed(status: freemix.protocol.ReplayStatusMessage, presets: VmixP
     -> freemix.protocol.ReplayStatusMessage fails { ApiError } {
     let list = presets.replay_lists[deck].to_u64()
     let out = status.clone()
+    out.events = vmix_in_order(status.events, presets.replay_order)
     if list == 0 { return out }
     let bin = vmix_replay_bin(status, list)?
+    let all = out.events.clone()
     out.events = []
-    for row in status.events { if row.bins.contains(bin) { out.events.push(row.clone()) } }
+    for row in all { if row.bins.contains(bin) { out.events.push(row.clone()) } }
     out
+}
+
+priv fn vmix_in_order(events: Vec<freemix.protocol.ReplayEventStatus>, order: Vec<u32>) -> Vec<freemix.protocol.ReplayEventStatus> {
+    if order.is_empty() { return events.clone() }
+    let out: Vec<freemix.protocol.ReplayEventStatus> = []
+    for id in order { for row in events { if row.id == id { out.push(row.clone()) } } }
+    for row in events { if !order.contains(row.id) { out.push(row.clone()) } }
+    out
+}
+
+/// Changes places with the event above or below it in the list in use.
+priv fn vmix_reorder(status: freemix.protocol.ReplayStatusMessage, listed: freemix.protocol.ReplayStatusMessage, mut presets: VmixPresets, deck: u64, up: bool)
+    fails { ApiError } {
+    let id = vmix_replay_event(listed, presets, true, deck)?.id
+    let count = listed.events.len()
+    for i in 0..count {
+        if listed.events[i].id != id { continue }
+        if (up && i == 0) || (!up && i + 1 == count) { fail vmix_unavailable("the replay event is at the end of the list already") }
+        let other = listed.events[if up { i - 1 } else { i + 1 }].id
+        let order: Vec<u32> = []
+        for row in vmix_in_order(status.events, presets.replay_order) { order.push(if row.id == id { other } else if row.id == other { id } else { row.id }) }
+        presets.replay_order = order
+        return
+    }
+}
+
+/// Turns a camera of an event on or off. The cameras that are on play one
+/// after the other, in the order of their numbers.
+priv fn vmix_event_camera(mut job: VmixJob, mut presets: VmixPresets, status: freemix.protocol.ReplayStatusMessage, row: freemix.protocol.ReplayEventStatus, want: VmixWant, number: u64)
+    needs { freemix.server.ShowHost } fails { ApiError } {
+    let camera = vmix_replay_camera(status, number)?
+    if !row.angles.contains(camera) { fail vmix_unavailable("the replay event has no camera ${number}") }
+    let now: Vec<freemix.protocol.WireInputId> = vmix_event_angles(row)
+    let on = now.contains(camera)
+    let next = want.after(on)
+    if next == on { return }
+    if next { now.push(camera) } else { now.retain { a => a != camera } }
+    if now.is_empty() { fail vmix_unavailable("this is the only camera that the replay event plays") }
+    let angles: Vec<freemix.protocol.WireInputId> = []
+    for source in status.settings.sources { if now.contains(source) { angles.push(source) } }
+    for a in now { if !angles.contains(a) { angles.push(a) } }
+    job.replay(.Library { change: .Angles { event: row.id, angles: angles.clone() } })?
+    let next_row = row.clone()
+    next_row.main_angle = .Some(angles[0])
+    next_row.more_angles = angles[1..].to_vec()
+    presets.expect(move next_row, job.now_ms)
+}
+
+priv fn vmix_event_angles(row: freemix.protocol.ReplayEventStatus) -> Vec<freemix.protocol.WireInputId> {
+    let out: Vec<freemix.protocol.WireInputId> = []
+    if row.main_angle is .Some(main) { out.push(main) } else if !row.angles.is_empty() { out.push(row.angles[0]) }
+    for a in row.more_angles { if !out.contains(a) { out.push(a) } }
+    out
+}
+
+/// `Value` is `Camera,Text`.
+priv fn vmix_camera_text(mut job: VmixJob, mut presets: VmixPresets, status: freemix.protocol.ReplayStatusMessage, row: freemix.protocol.ReplayEventStatus, append: bool)
+    needs { freemix.server.ShowHost } fails { ApiError } {
+    let given = job.value()?
+    let at = std.text.find(given, ",") ?? fail vmix_bad("Value is Camera,Text")
+    let angle = vmix_replay_camera(status, vmix_whole(given[0..at].clone(), 1, 8)?)?
+    let text = given[at + 1..given.len()].clone()
+    if append { for n in row.angle_texts { if n.angle == angle { text = "${n.text}${text}" } } }
+    job.replay(.Library { change: .AngleText { event: row.id, angle, text: text.clone() } })?
+    let next = row.clone()
+    next.angle_texts.retain { n => n.angle != angle }
+    if !text.is_empty() { next.angle_texts.push(freemix.protocol.ReplayAngleText { angle, text }) }
+    presets.expect(move next, job.now_ms)
+}
+
+/// Where the deck stands, which must show an event.
+priv fn vmix_deck_frame(status: freemix.protocol.ReplayStatusMessage, deck: u64) -> u64 fails { ApiError } {
+    if deck >= status.players.len() { fail vmix_unavailable("there is no such replay channel") }
+    if status.players[deck].live || status.players[deck].event is .None { fail vmix_unavailable("the replay channel shows no event") }
+    status.players[deck].frame ?? fail vmix_unavailable("the replay channel shows no event")
+}
+
+priv fn vmix_retime(mut job: VmixJob, mut presets: VmixPresets, status: freemix.protocol.ReplayStatusMessage, row: freemix.protocol.ReplayEventStatus, out: bool, here: bool, deck: u64)
+    needs { freemix.server.ShowHost } fails { ApiError } {
+    // The picture that the deck shows is the first or the last one of the event.
+    let to: i64 = if here { vmix_deck_frame(status, deck)?.to_i64() + (if out { 1 } else { 0 }) } else {
+        (if out { row.out_frame } else { row.in_frame }).to_i64() + vmix_number(job.value()?, -100_000, 100_000)? / 1_000_000
+    }
+    let range = freemix.protocol.ReplayFrames { in_frame: row.in_frame, out_frame: row.out_frame }
+    if to < 0 || (out && to <= row.in_frame.to_i64()) || (!out && to >= row.out_frame.to_i64()) { fail vmix_bad("the in point must be before the out point") }
+    if out { range.out_frame = to.to_u64() } else { range.in_frame = to.to_u64() }
+    if range.in_frame == row.in_frame && range.out_frame == row.out_frame { return }
+    job.replay(.Library { change: .Retime { event: row.id, range } })?
+    let next = row.clone()
+    next.in_frame = range.in_frame
+    next.out_frame = range.out_frame
+    presets.expect(move next, job.now_ms)
 }
 
 priv fn vmix_replay_bin(status: freemix.protocol.ReplayStatusMessage, list: u64) -> u32 fails { ApiError } {
@@ -88,7 +182,7 @@ priv fn vmix_replay_pick(job: VmixJob, status: freemix.protocol.ReplayStatusMess
 }
 
 priv fn vmix_replay(mut job: VmixJob, act: VmixReplay, mut presets: VmixPresets)
-    needs { freemix.ingress.Authority, freemix.server.ReplayHost } fails { ApiError } {
+    needs { freemix.ingress.Authority, freemix.server.ShowHost } fails { ApiError } {
     // What replay records belongs to the project, and its owner says so.
     if !job.caller.role.allows_replay() && !(act is .Recording(_)) { fail vmix_denied("not authorized for replay") }
     // Before the deck moves, and not only when the cut is refused.
@@ -120,6 +214,7 @@ priv fn vmix_replay(mut job: VmixJob, act: VmixReplay, mut presets: VmixPresets)
     }
     let decks: Vec<u64> = if act is .Camera(.Some(number), _) { [number.to_u64() - 1] } else { job.decks(presets)? }
     let whole = vmix_replay_status()?
+    presets.look_ahead(mut whole.events, job.now_ms)
     match act {
         .List(list) => {
             if list > 0 { let _ = vmix_replay_bin(whole, list.to_u64())? }
@@ -146,18 +241,50 @@ priv fn vmix_replay(mut job: VmixJob, act: VmixReplay, mut presets: VmixPresets)
         .Name(selected) | .Append(selected) => {
             let text = job.value()?
             for row in vmix_chosen(status, presets, selected, decks[0])? {
-                job.replay(.RenameEvent { event: row.id, name: if act is .Append(_) { "${row.name}${text}" } else { text.clone() } })?
+                let next = row.clone()
+                next.name = if act is .Append(_) { "${row.name}${text}" } else { text.clone() }
+                job.replay(.RenameEvent { event: row.id, name: next.name.clone() })?
+                presets.expect(move next, job.now_ms)
             }
             return
         }
         .MainCamera(selected) => {
             let angle = vmix_replay_camera(status, vmix_whole(job.value()?, 1, 8)?)?
-            for row in vmix_chosen(status, presets, selected, decks[0])? { job.replay(.Library { change: .MainAngle { event: row.id, angle } })? }
+            for row in vmix_chosen(status, presets, selected, decks[0])? {
+                job.replay(.Library { change: .MainAngle { event: row.id, angle } })?
+                let next = row.clone()
+                next.main_angle = .Some(angle)
+                next.more_angles = []
+                presets.expect(move next, job.now_ms)
+            }
             return
         }
         .CopyTo(selected) | .MoveTo(selected) => {
             let events = vmix_chosen(status, presets, selected, decks[0])?.map { row => row.id }
             return vmix_file_events(mut job, status, events, presets.replay_lists[decks[0]].to_u64(), act is .MoveTo(_))?
+        }
+        .EventCamera(selected, want, named) => {
+            let number = if named > 0 { named.to_u64() } else { vmix_whole(job.value()?, 1, 8)? }
+            for row in vmix_chosen(status, presets, selected, decks[0])? { vmix_event_camera(mut job, mut presets, status, row, want, number)? }
+            return
+        }
+        .CameraText(selected, append) => {
+            for row in vmix_chosen(status, presets, selected, decks[0])? { vmix_camera_text(mut job, mut presets, status, row, append)? }
+            return
+        }
+        .Duplicate(selected) => {
+            for row in vmix_chosen(status, presets, selected, decks[0])? { job.replay(.Library { change: .Copy { event: row.id, range: .None } })? }
+            return
+        }
+        .Retime(out, here) => return vmix_retime(mut job, mut presets, status, vmix_replay_event(status, presets, true, decks[0])?, out, here, decks[0])?,
+        .Reorder(up) => return vmix_reorder(whole, status, mut presets, decks[0], up)?,
+        .MarkRecorded => {
+            let seconds = vmix_whole(job.value()?, 1, 600)?
+            let rate = job.snapshot.frame_rate
+            let end = vmix_deck_frame(status, decks[0])? + 1
+            let event = status.players[decks[0]].event ?? fail vmix_unavailable("the replay channel shows no event")
+            let range = freemix.protocol.ReplayFrames { in_frame: end.saturating_sub(seconds * rate.num / std.num.max(rate.den, 1)), out_frame: end }
+            return job.replay(.Library { change: .Copy { event, range: .Some(range) } })?
         }
         .Export => return vmix_export_event(mut job, status)?,
         .OwnSpeed(which) => {
@@ -203,7 +330,7 @@ priv fn vmix_replay_to_program(mut job: VmixJob, status: freemix.protocol.Replay
 
 /// One deck of `act`.
 priv fn vmix_deck(mut job: VmixJob, act: VmixReplay, status: freemix.protocol.ReplayStatusMessage, mut presets: VmixPresets, deck: u64)
-    needs { freemix.server.ReplayHost } fails { ApiError } {
+    needs { freemix.server.ShowHost } fails { ApiError } {
     let player = status.players[deck].clone()
     let input = player.input
     match act {
@@ -264,7 +391,7 @@ priv fn vmix_deck(mut job: VmixJob, act: VmixReplay, status: freemix.protocol.Re
             for i in 0..status.events.len() {
                 if status.events[i].id != now { continue }
                 if (act is .Next && i + 1 == status.events.len()) || (act is .Previous && i == 0) { break }
-                return vmix_play_events(mut job, presets, player, [status.events[if act is .Next { i + 1 } else { i - 1 }].id])?
+                return vmix_play_events(mut job, presets, player, [status.events[if act is .Next { i + 1 } else { i - 1 }].id], status)?
             }
             fail vmix_unavailable("there is no further replay event")
         }
@@ -289,20 +416,27 @@ priv fn vmix_deck(mut job: VmixJob, act: VmixReplay, status: freemix.protocol.Re
                     ids
                 }
             }
-            vmix_play_events(mut job, presets, player, events)?
+            vmix_play_events(mut job, presets, player, events, status)?
         }
         _ => fail ApiError.Internal { detail: "not a replay function" },
     }
 }
 
 /// Plays one event, or several one after the other as the deck's playlist.
-priv fn vmix_play_events(mut job: VmixJob, presets: VmixPresets, player: freemix.protocol.ReplayPlayerStatus, events: Vec<u32>)
-    needs { freemix.server.ReplayHost } fails { ApiError } {
+priv fn vmix_play_events(mut job: VmixJob, presets: VmixPresets, player: freemix.protocol.ReplayPlayerStatus, events: Vec<u32>,
+    status: freemix.protocol.ReplayStatusMessage) needs { freemix.server.ShowHost } fails { ApiError } {
     let input = player.input
     if events.is_empty() { fail vmix_unavailable("there is no replay event") }
-    if events.len() > freemix.protocol.MAX_REPLAY_PLAYLIST_ENTRIES { fail vmix_unavailable("a replay channel plays at most 16 events in a row") }
     let entries: Vec<freemix.protocol.ReplayPlaylistEntry> = []
-    if events.len() > 1 { for event in events { entries.push(freemix.protocol.ReplayPlaylistEntry { event, angle: .None, speed: vmix_event_speed(presets, player, event) }) } }
+    for event in events {
+        let speed = vmix_event_speed(presets, player, event)
+        let angles: Vec<freemix.protocol.WireInputId> = []
+        for row in status.events { if row.id == event && !row.more_angles.is_empty() { angles = vmix_event_angles(row) } }
+        if angles.is_empty() { entries.push(freemix.protocol.ReplayPlaylistEntry { event, angle: .None, speed }) }
+        for angle in angles { entries.push(freemix.protocol.ReplayPlaylistEntry { event, angle: .Some(angle), speed }) }
+    }
+    if entries.len() == 1 { entries = [] }
+    if entries.len() > freemix.protocol.MAX_REPLAY_PLAYLIST_ENTRIES { fail vmix_unavailable("a replay channel plays at most 16 events and cameras in a row") }
     // One event must not lead on into an earlier playlist that has it too.
     if !entries.is_empty() || !player.playlist.is_empty() { job.replay(.PlaylistSet { input, entries })? }
     job.replay(.Cue { input, event: events[0], angle: .None })?
@@ -343,11 +477,11 @@ priv fn vmix_own_speed(job: VmixJob, mut presets: VmixPresets, status: freemix.p
     }
 }
 
-fn VmixJob.deck_order(mut job: VmixJob, mut presets: VmixPresets, order: freemix.server.ReplayDeckOrder) needs { freemix.server.ReplayHost }
+fn VmixJob.deck_order(mut job: VmixJob, mut presets: VmixPresets, order: freemix.server.ReplayDeckOrder) needs { freemix.server.ShowHost }
     fails { ApiError } {
     // Each has a place at the desk until its answer is collected.
     if presets.tickets.len() >= 16 { fail vmix_unavailable("replay is busy") }
-    match freemix.server.ReplayHost.deck_order(job.caller, order) {
+    match freemix.server.ShowHost.deck_order(job.caller, order) {
         .Some(.Started(ticket)) => presets.tickets.push(ticket),
         .Some(.Busy) => fail vmix_unavailable("replay is busy"),
         .Some(.Refused) => fail vmix_unavailable("the replay desk refused it"),
@@ -357,7 +491,7 @@ fn VmixJob.deck_order(mut job: VmixJob, mut presets: VmixPresets, order: freemix
 
 /// Forwards as any other client would. Only a shuttle runs backwards.
 priv fn vmix_run_deck(mut job: VmixJob, mut presets: VmixPresets, player: freemix.protocol.ReplayPlayerStatus, back: bool)
-    needs { freemix.server.ReplayHost } fails { ApiError } {
+    needs { freemix.server.ShowHost } fails { ApiError } {
     if !back { return job.replay(.Play { input: player.input, speed: player.speed })? }
     if player.live { fail vmix_unavailable("the replay channel shows the live picture") }
     if player.event is .None { fail vmix_unavailable("the replay channel shows no event") }
@@ -367,7 +501,7 @@ priv fn vmix_run_deck(mut job: VmixJob, mut presets: VmixPresets, player: freemi
 /// Takes deck `to` to the picture of deck `from`, as `status` had them. `run`
 /// also takes over whether that one plays; without it `to` goes on as it was.
 priv fn vmix_align_decks(mut job: VmixJob, status: freemix.protocol.ReplayStatusMessage, from: u64, to: u64, camera: bool, run: bool)
-    needs { freemix.server.ReplayHost } fails { ApiError } {
+    needs { freemix.server.ShowHost } fails { ApiError } {
     if status.players.len() < 2 { fail vmix_unavailable("replay has only one channel") }
     let (source, target) = (status.players[from].clone(), status.players[to].clone())
     let input = target.input
@@ -398,7 +532,7 @@ priv fn vmix_align_decks(mut job: VmixJob, status: freemix.protocol.ReplayStatus
 /// Puts events in list `Value`, 0 to 19. Every event is always in list 0, so a
 /// move there only takes it out of the list in use.
 priv fn vmix_file_events(mut job: VmixJob, status: freemix.protocol.ReplayStatusMessage, events: Vec<u32>, now: u64, moves: bool)
-    needs { freemix.server.ReplayHost } fails { ApiError } {
+    needs { freemix.server.ShowHost } fails { ApiError } {
     let list = vmix_whole(job.value()?, 0, 19)?
     if list == now { return }
     if list == 0 {
@@ -411,7 +545,7 @@ priv fn vmix_file_events(mut job: VmixJob, status: freemix.protocol.ReplayStatus
 
 /// Replay records while it has cameras. Those that are taken from it are kept
 /// for the way back; the events stay.
-priv fn vmix_replay_recording(mut job: VmixJob, mut presets: VmixPresets, want: VmixWant) needs { freemix.server.ReplayHost } fails { ApiError } {
+priv fn vmix_replay_recording(mut job: VmixJob, mut presets: VmixPresets, want: VmixWant) needs { freemix.server.ShowHost } fails { ApiError } {
     if job.caller.web || !job.caller.role.allows_edit() { fail vmix_denied("not authorized to change what replay records") }
     let settings = vmix_replay_status()?.settings.clone()
     settings.storage_root = .None
@@ -429,13 +563,14 @@ priv const VMIX_REEL: str = "vMix export"
 
 /// Exports are made from reels, so the newest event becomes the only clip of a
 /// reel that is there for this. An editor makes it and an operator exports it.
-priv fn vmix_export_event(mut job: VmixJob, status: freemix.protocol.ReplayStatusMessage) needs { freemix.server.ReplayHost } fails { ApiError } {
+priv fn vmix_export_event(mut job: VmixJob, status: freemix.protocol.ReplayStatusMessage) needs { freemix.server.ShowHost } fails { ApiError } {
     let (editor, operator) = job.both()?
     // The folder is the one granted at launch.
     if !(job.text("Value") ?? "").is_empty() { fail vmix_bad("replay exports go to the folder that the server was given; leave Value empty") }
     let event = vmix_replay_event(status, VmixPresets.passing(), false, 0)?
-    let .Some(.ReelStatus(reels)) = freemix.server.ReplayHost.status(VMIX_READ, true) else { fail vmix_unavailable("the replay reels cannot be read") }
-    let angle = match event.main_angle { .Some(main) => main, .None => event.angles[0] }
+    let .Some(.ReelStatus(reels)) = freemix.server.ShowHost.status(VMIX_READ, true) else { fail vmix_unavailable("the replay reels cannot be read") }
+    let clips: Vec<freemix.protocol.ReelClip> = []
+    for angle in vmix_event_angles(event) { clips.push(freemix.protocol.ReelClip { event: event.id, angle, trim_in_frames: 0, trim_out_frames: 0, speed_percent: 100, reverse: false, dissolve_frames: 0 }) }
     let reel: u64 = 1
     let found = false
     for row in reels.reels {
@@ -447,15 +582,14 @@ priv fn vmix_export_event(mut job: VmixJob, status: freemix.protocol.ReplayStatu
     if !found { for row in reels.reels { reel = std.num.max(reel, row.id + 1) } }
     let export: u64 = 1
     for row in reels.exports { export = std.num.max(export, row.job + 1) }
-    let clip = freemix.protocol.ReelClip { event: event.id, angle, trim_in_frames: 0, trim_out_frames: 0, speed_percent: 100, reverse: false, dissolve_frames: 0 }
     job.caller = editor
-    job.reel(.Set { spec: freemix.protocol.ReelSpec { id: reel, name: VMIX_REEL.clone(), clips: [clip], music: .None } })?
+    job.reel(.Set { spec: freemix.protocol.ReelSpec { id: reel, name: VMIX_REEL.clone(), clips, music: .None } })?
     job.caller = operator
     job.reel(.Export { job: export, reel, destination: "/exports/vmix-event-${event.id}-${export}.mp4" })?
 }
 
-fn VmixJob.reel(mut job: VmixJob, move operation: freemix.protocol.ReelOperation) needs { freemix.server.ReplayHost } fails { ApiError } {
-    match freemix.server.ReplayHost.execute(job.caller, job.command(.Reel { operation }), job.now_ms) {
+fn VmixJob.reel(mut job: VmixJob, move operation: freemix.protocol.ReelOperation) needs { freemix.server.ShowHost } fails { ApiError } {
+    match freemix.server.ShowHost.execute(job.caller, job.command(.Reel { operation }), job.now_ms) {
         .Pending => {},
         .Answer(result) => job.settle(result)?,
         .Unavailable => fail vmix_unavailable("replay is not enabled"),
@@ -463,7 +597,7 @@ fn VmixJob.reel(mut job: VmixJob, move operation: freemix.protocol.ReelOperation
 }
 
 /// `ReplaySetSpeed` for the deck that an input shows.
-priv fn vmix_slow_motion(mut job: VmixJob) needs { freemix.server.ReplayHost } fails { ApiError } {
+priv fn vmix_slow_motion(mut job: VmixJob) needs { freemix.server.ShowHost } fails { ApiError } {
     if !job.caller.role.allows_replay() { fail vmix_denied("not authorized for replay") }
     let input = job.input()?
     let status = vmix_replay_status()?

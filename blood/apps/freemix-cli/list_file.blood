@@ -1,7 +1,7 @@
 namespace freemix_cli_main
 
-// `remote ... list`: playlist files of other programs into a media list and
-// back (IN-006). The file is read here, in whatever encoding it has; the
+// `remote ... list`: a media list, its options and items, and playlist files of
+// other programs into it and back (IN-006). The file is read here, in whatever encoding it has; the
 // daemon gets text, and takes only files that are in the project already.
 
 @derive(Eq, Show)
@@ -9,14 +9,91 @@ pub enum ListFileCall {
     Export { input: u64 }
     /// The text is read before anything connects.
     Import { input: u64, path: str, folder: str, index: Option<u32>, text: str }
+    Show { input: u64 }
+    /// Only what is named changes, so the list is read first.
+    Options { input: u64, words: Vec<str> }
+    Edit { input: u64, operation: freemix.protocol.ListEditOperation }
+}
+
+pub fn ListFileCall.role(call: ListFileCall) -> freemix.protocol.Role {
+    if call is .Edit { operation, .. } && operation.is_live() { .Operator } else { .Graphics }
 }
 
 pub const LIST_FILE_USAGE: str = "list export INPUT | list import INPUT FILE [folder=FOLDER] [at=POSITION]"
+pub const LIST_WORDS_USAGE: str = "list show INPUT | list options INPUT [auto-next=on|off] [auto-first=on|off] [loop=on|off] [shuffle=SEED|off] [transition=KIND[:FRAMES]] | list trim INPUT ITEM IN [OUT] | list transition INPUT ITEM KIND[:FRAMES]|list | list select INPUT ITEM"
+
+priv fn list_words_wrong() -> CliUsageError { remote_usage("${LIST_FILE_USAGE} | ${LIST_WORDS_USAGE}") }
+
+/// `cut`, `fade`, `dip` or `wipe`, with its frames after a colon.
+priv fn list_transition_word(text: str) -> freemix.protocol.MediaListTransitionSpec fails { CliUsageError } {
+    let parts = std.text.split(text, ":")
+    let kind: freemix.protocol.MediaListTransitionKind = match parts[0] {
+        "cut" => .Cut, "fade" => .Fade, "dip" => .Dip, "wipe" => .Wipe, _ => fail list_words_wrong(),
+    }
+    if parts.len() > 2 { fail list_words_wrong() }
+    let frames = freemix.protocol.DEFAULT_MEDIA_LIST_TRANSITION_FRAMES
+    if parts.len() == 2 { frames = remote_number(parts[1], "the transition", 1, freemix.protocol.MAX_MEDIA_LIST_TRANSITION_FRAMES.to_u64())?.to_u32() }
+    freemix.protocol.MediaListTransitionSpec { kind, duration_frames: frames }
+}
+
+priv fn list_switch_word(text: str) -> bool fails { CliUsageError } {
+    match text { "on" => true, "off" => false, _ => fail list_words_wrong() }
+}
+
+/// `options` with what the words name changed. Each at most once.
+priv fn list_options_from(options: freemix.protocol.MediaListOptionsSpec, words: [str]) -> freemix.protocol.MediaListOptionsSpec fails { CliUsageError } {
+    let out = options
+    let seen: Vec<str> = []
+    if words.is_empty() { fail list_words_wrong() }
+    for word in words {
+        let parts = std.text.split(word, "=")
+        if parts.len() != 2 || seen.contains(parts[0]) { fail list_words_wrong() }
+        seen.push(parts[0].clone())
+        match parts[0] {
+            "auto-next" => out.auto_next = list_switch_word(parts[1])?,
+            "auto-first" => out.auto_first = list_switch_word(parts[1])?,
+            "loop" => out.loop_list = list_switch_word(parts[1])?,
+            "shuffle" => out.shuffle_seed = if parts[1] == "off" { .None } else { .Some(remote_number(parts[1], "the seed", 0, std.u64.MAX)?) },
+            "transition" => out.transition = list_transition_word(parts[1])?,
+            _ => fail list_words_wrong(),
+        }
+    }
+    out
+}
+
+/// The words that need no file.
+priv fn parse_list_edit_words(words: [str]) -> ListFileCall fails { CliUsageError } {
+    if words.len() < 2 { fail list_words_wrong() }
+    let input = remote_number(words[1], "the input", 1, std.u64.MAX)?
+    if words[0] == "show" && words.len() == 2 { return .Show { input } }
+    if words[0] == "options" {
+        // Refused here, before anything connects.
+        let _ = list_options_from(freemix.protocol.MediaListOptionsSpec { auto_next: false, auto_first: false, loop_list: false, shuffle_seed: .None,
+            transition: freemix.protocol.MediaListTransitionSpec { kind: .Cut, duration_frames: 1 } }, words[2..])?
+        return .Options { input, words: words[2..].to_vec() }
+    }
+    if words.len() < 3 { fail list_words_wrong() }
+    let item = remote_number(words[2], "the item", 1, freemix.protocol.MAX_MEDIA_LIST_ITEM_ID.to_u64())?.to_u32()
+    let operation: freemix.protocol.ListEditOperation = match words[0] {
+        "select" if words.len() == 3 => .Select { item },
+        "transition" if words.len() == 4 => .Transition { item, transition: if words[3] == "list" { .None } else { .Some(list_transition_word(words[3])?) } },
+        "trim" if words.len() == 4 || words.len() == 5 => {
+            let last = freemix.protocol.MAX_MEDIA_FRAME
+            let mark_in = remote_number(words[3], "the in mark", 0, last)?
+            let mark_out: Option<u64> = .None
+            if words.len() == 5 { mark_out = .Some(remote_number(words[4], "the out mark", mark_in + 1, last)?) }
+            .Trim { item, mark_in, mark_out }
+        },
+        _ => fail list_words_wrong(),
+    }
+    .Edit { input, operation }
+}
 
 /// `words` begin after `list`.
 pub fn parse_list_words(words: [str]) -> ListFileCall fails { CliUsageError } {
     if words.len() == 2 && words[0] == "export" { return .Export { input: remote_number(words[1], "the input", 1, std.u64.MAX)? } }
-    if words.len() < 3 || words[0] != "import" { fail remote_usage(LIST_FILE_USAGE) }
+    if words.is_empty() || words[0] != "import" { return parse_list_edit_words(words)? }
+    if words.len() < 3 { fail remote_usage(LIST_FILE_USAGE) }
     let folder: Option<str> = .None
     let index: Option<u32> = .None
     for word in words[3..] {
@@ -34,15 +111,16 @@ priv fn parse_list_file(endpoint: str, args: Vec<str>) -> RemoteInvocation fails
     let o = remote_options(args)?
     if o.repeat.is_some() { fail remote_usage("these commands take no --repeat") }
     let call = parse_list_words(o.words[1..])?
-    if call is .Export { .. } && (o.expected.is_some() || o.key.is_some()) { fail remote_usage("--key and --expect belong to a change") }
+    if call is .Export { .. } | .Show { .. } && (o.expected.is_some() || o.key.is_some()) { fail remote_usage("--key and --expect belong to a change") }
     RemoteInvocation { endpoint: endpoint.clone(), action: .ListFile { call }, json: o.json, timeout_ms: o.timeout_ms, expect_revision: o.expected, retry_key: o.key }
 }
 
-priv fn load_playlist_file(call: RemoteInvocation) -> RemoteInvocation needs { std.sys.Fs } fails { CliFailure } {
+priv fn load_playlist_file(call: RemoteInvocation) -> RemoteInvocation needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let .ListFile { call: .Import { input, path, folder, index, .. } } = call.action else { return call.clone() }
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, freemix.engine.MAX_LIST_M3U_BYTES) catch {
         _ => fail CliFailure { code: 2, message: "cannot read the playlist; it must be a regular file of at most 32 KiB" }
     }
+    if freemix.vetting.FileTrial.refuse("playlist", bytes.view_of()) is .Some(fault) { fail CliFailure { code: 2, message: fault.message() } }
     let text = freemix.playback.decode_m3u(bytes.view_of()) catch { _ => fail CliFailure { code: 2, message: "the playlist is not text" } }
     // Latin letters of one byte take two here.
     if text.is_empty() || text.len() > freemix.engine.MAX_LIST_M3U_BYTES { fail CliFailure { code: 2, message: "the playlist is empty or too long" } }
@@ -73,6 +151,63 @@ priv fn list_file_ask(fd: std.os.Fd, mut w: RemoteWire, input: u64, until: u64) 
     fail remote_fault(w, "the daemon did not answer in time")
 }
 
+/// The whole list, read page by page at one revision.
+priv fn list_sheet_ask(fd: std.os.Fd, mut w: RemoteWire, input: u64, until: u64) -> (freemix.protocol.ListEditSheet, u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let whole: Option<freemix.protocol.ListEditSheet> = .None
+    let offset: u32 = 0
+    let at: Option<u64> = .None
+    loop {
+        let id = remote_id()?
+        let line = freemix.protocol.encode_client_line(.ListEditRequest(freemix.protocol.ListEditRequest { request_id: id.clone(), part: .Items { input, search: "" }, offset, at })) catch {
+            _ => fail CliFailure.domain("invalid list query")
+        }
+        remote_write(fd, w, line, until)?
+        let page: Option<freemix.protocol.ListEditMessage> = .None
+        while page.is_none() {
+            let .Some(frame) = remote_next(fd, mut w, until)? else { break }
+            if frame is .Server(.ListEdit(got)) && got.request_id == id {
+                if w.server != .Some(got.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
+                page = .Some(got.clone())
+                continue
+            }
+            if frame is .CommandResult(.Rejected { id: got, code, message, .. }) && got == id {
+                fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}")
+            }
+            desk_refusal(w, frame, id)?
+        }
+        let .Some(got) = page else { fail remote_fault(w, "the daemon did not answer in time") }
+        let .Items { sheet } = got.reply else { fail CliFailure.domain("input ${input} is not a media list") }
+        if sheet.offset == 0 { whole = .Some(sheet.clone()) }
+        else if whole.take() is .Some(held) {
+            for row in sheet.rows { held.rows.push(row.clone()) }
+            whole = .Some(move held)
+        }
+        at = .Some(got.revision)
+        if got.next_offset() is .Some(next) { offset = next; continue }
+        let .Some(held) = whole else { fail CliFailure.domain("input ${input} is not a media list") }
+        return (held, got.revision)
+    }
+}
+
+priv fn list_switch(on: bool) -> str { if on { "on" } else { "off" } }
+
+priv fn list_sheet_text(w: RemoteWire, sheet: freemix.protocol.ListEditSheet) -> str {
+    let options = sheet.options
+    let seed = if options.shuffle_seed is .Some(value) { "${value}" } else { "off" }
+    let out = "list input=${sheet.input} items=${sheet.total} active=${sheet.active} pass=${sheet.cycle} playing=${sheet.playing} on-air=${sheet.on_air}"
+    out.push(" auto-next=${list_switch(options.auto_next)} auto-first=${list_switch(options.auto_first)} loop=${list_switch(options.loop_list)}")
+    out.push(" shuffle=${seed} transition=${options.transition.kind.token()}:${options.transition.duration_frames}\n")
+    for row in sheet.rows {
+        out.push("  item=${row.item} plays=${row.order + 1} in=${row.mark_in}")
+        if row.mark_out is .Some(at) { out.push(" out=${at}") }
+        if row.played_ms is .Some(ms) { out.push(" ms=${ms}") }
+        if row.transition is .Some(own) { out.push(" transition=${own.kind.token()}:${own.duration_frames}") }
+        out.push(" ${remote_text(w, row.label)}\n")
+    }
+    out
+}
+
 priv fn list_file_session(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: ListFileCall, snapshot: freemix.protocol.SnapshotMessage, until: u64) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     match action {
@@ -80,6 +215,17 @@ priv fn list_file_session(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocati
             let text = list_file_ask(fd, mut w, input, until)?
             if call.json { "{\"input\":${input},\"m3u\":${std.json.encode(text)}}\n" } else { text }
         }
+        .Show { input } => {
+            w.only_read = true
+            let (sheet, _) = list_sheet_ask(fd, mut w, input, until)?
+            if call.json { "${std.json.encode(sheet)}\n" } else { list_sheet_text(w, sheet) }
+        }
+        .Options { input, words } => {
+            let (sheet, read) = list_sheet_ask(fd, mut w, input, until)?
+            let options = list_options_from(sheet.options, words) catch { _ => fail CliFailure.domain("invalid list query") }
+            list_words_submit(fd, mut w, call, input, .Options { options }, read, until)?
+        }
+        .Edit { input, operation } => list_words_submit(fd, mut w, call, input, operation, snapshot.revision, until)?,
         .Import { input, folder, index, text, .. } => {
             let edit = freemix.protocol.ListEditCommand { input, operation: .ImportM3u { text: text.clone(), folder: folder.clone(), index } }
             let revision = remote_submit(fd, mut w, .ListEdit { operation: edit }, .Some(call.expect_revision ?? snapshot.revision), until, call.retry_key)?
@@ -89,9 +235,21 @@ priv fn list_file_session(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocati
     }
 }
 
+priv fn list_words_submit(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, input: u64, operation: freemix.protocol.ListEditOperation, read: u64, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let edit = freemix.protocol.ListEditCommand { input, operation: operation.clone() }
+    let token = edit.token()
+    let revision = remote_submit(fd, mut w, .ListEdit { operation: edit }, .Some(call.expect_revision ?? read), until, call.retry_key)?
+    if call.json { "{\"command\":\"${token}\",\"input\":${input},\"revision\":${revision}}\n" }
+        else { "${token} accepted revision=${revision} input=${input}\n" }
+}
+
 priv fn list_file_help() -> str {
     let out: str = "\nPlaylist files (M3U) and media lists, after freemix-cli remote <127.0.0.1:PORT>, with a Graphics token:\n"
     out.push("  ${LIST_FILE_USAGE}\n")
+    out.push("  ${LIST_WORDS_USAGE}\n")
+    out.push("  options changes only what it names. shuffle=SEED plays every item once per pass, in an order that the seed fixes.\n")
+    out.push("  transition says how one item comes in; list goes back to the list's own. select cues an item now and needs an Operator token.\n")
     out.push("  import adds what the playlist names to a media list, all of it or nothing. The files must be in the project already.\n")
     out.push("  folder= is where the playlist's own folder is among the project's assets; without it, the top.\n")
     out.push("  Lists of Windows programs are read as they are: UTF-8, UTF-16 or Windows-1252, with backslashes. export prints UTF-8 text.\n")

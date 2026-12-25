@@ -287,3 +287,33 @@ test "deinterlace: a growing interlaced file plays every frame once at its own t
         assert got.len() == 25 && worst(got, want, 2) < CLOSE
     } } }
 }
+
+priv fn shaped_clip(pixel: str, width: u64, height: u64, sar: str, more: str) -> Streams {
+    parse_probe("index=0\ncodec_type=video\nwidth=${width}\nheight=${height}\nsample_aspect_ratio=${sar}\npix_fmt=${pixel}\nDISPOSITION:attached_pic=0\n${more}", .None)
+}
+
+/// 0 for an 8-bit run.
+priv fn pipe_bytes(found: Streams, c: Canvas) -> u64 {
+    if picture_of(found, c, .Bwdif).deep is .Some(d) { d.bytes(c.width, c.height) } else { 0 }
+}
+
+test "deep: a clip comes through the pipe in the smallest format that holds it, unless bars need alpha" {
+    let c = Canvas { width: 1920, height: 1080, rate: freemix.types.FPS_30, deep: true }
+    // 4:2:0, 4:2:2, and what needs four samples of 16 bits.
+    assert pipe_bytes(shaped_clip("yuv420p10le", 1920, 1080, "1:1", ""), c) == 6_220_800
+    assert pipe_bytes(shaped_clip("p010le", 3840, 2160, "N/A", ""), c) == 6_220_800
+    assert pipe_bytes(shaped_clip("yuv422p10le", 1920, 1080, "1:1", ""), c) == 8_294_400
+    for pixel in ["yuv444p10le", "yuva420p10le", "yuva444p12le", "yuv420p12le", "yuv422p12le", "gbrp10le", "rgb48le", "ayuv64le"] {
+        assert pipe_bytes(shaped_clip(pixel, 1920, 1080, "1:1", ""), c) == 16_588_800
+    }
+    assert pipe_bytes(shaped_clip("yuv420p", 1920, 1080, "1:1", ""), c) == 0
+    // Bars at the sides, above and below, or only through the shape of a pixel; an unknown size; an odd canvas.
+    for found in [shaped_clip("yuv420p10le", 1440, 1080, "1:1", ""), shaped_clip("yuv420p10le", 1920, 804, "1:1", ""), shaped_clip("yuv420p10le", 1920, 1080, "4:3", ""),
+        shaped_clip("yuv420p10le", 0, 1080, "1:1", ""), shaped_clip("yuv420p10le", 1920, 1080, "1:1", "TAG:rotate=90\n")] { assert pipe_bytes(found, c) == 16_588_800 }
+    assert pipe_bytes(shaped_clip("yuv420p10le", 1440, 1080, "4:3", ""), c) == 6_220_800
+    assert pipe_bytes(shaped_clip("yuv420p10le", 1080, 1920, "1:1", "TAG:rotate=90\n"), c) == 6_220_800
+    let odd = Canvas { width: 1921, height: 1081, rate: freemix.types.FPS_30, deep: true }
+    assert pipe_bytes(shaped_clip("yuv420p10le", 1921, 1081, "1:1", ""), odd) == 1921 * 1081 * 8
+    let look = picture_of(shaped_clip("yuv420p10le", 1920, 1080, "1:1", ""), c, .Bwdif)
+    assert layout_filter(look, "1920:1080").ends_with(",format=p010le") && !layout_filter(look, "1920:1080").contains("@0")
+}

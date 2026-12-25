@@ -1,0 +1,135 @@
+namespace freemix.gateway
+
+// The true-peak ceilings of the outputs on the mixer page (AU-005). They are
+// heard at once, so whoever mixes sets them.
+
+priv fn ceiling_name(es: bool, target: freemix.protocol.OutputCeilingTarget) -> str {
+    let n = target.number ?? 0
+    if n == 0 {
+        return match target.kind {
+            .Stream => tr(es, "Streams", "Transmisiones"),
+            .Recording => tr(es, "Recordings", "Grabaciones"),
+            .Iso => tr(es, "ISO recordings", "Grabaciones ISO"),
+            .Replay => tr(es, "Replay clips", "Clips de repetición"),
+        }
+    }
+    match target.kind {
+        .Stream => "${tr(es, "Stream", "Transmisión")} ${n}",
+        .Recording => "${tr(es, "Recorder", "Grabador")} ${n}",
+        .Iso => "${tr(es, "ISO of input", "ISO de la entrada")} ${n}",
+        .Replay => "",
+    }
+}
+
+priv fn ceiling_value(es: bool, millidb: Option<i32>) -> str {
+    if millidb is .Some(v) { "${mixer_db(es, v)} dBTP" } else { tr(es, "off", "sin techo") }
+}
+
+/// What a form says it saw.
+priv fn ceiling_seen(millidb: Option<i32>) -> str { if millidb is .Some(v) { "${v}" } else { "off" } }
+
+priv fn ceiling_field(es: bool, value: str) -> str {
+    "<label>${tr(es, "Ceiling (dBTP)", "Techo (dBTP)")} <input name='ceiling' value='${esc(value)}' maxlength='8' size='6' autocapitalize='off' spellcheck='false'></label>"
+}
+
+/// `typed` is an output with the text that was refused for it.
+priv fn mixer_ceilings_part(ctx: Context, page: MixerPage, start: str, typed: Option<(str, str)>) -> str {
+    let es = ctx.es
+    if page.ceilings.is_empty() { return "" }
+    let out = "<h2 id='ceilings'>${tr(es, "Output ceilings", "Techos de las salidas")}</h2><p>${tr(es, "No true peak goes over it before the codec. A change glides in within a quarter of a second, also on air. AAC can add up to about 1 dB in ordinary sound: a finished recording is read again, and the control room says if it went over.", "Ningún pico real lo supera antes del códec. Un cambio entra gradualmente en un cuarto de segundo, también al aire. AAC puede añadir hasta cerca de 1 dB en un sonido normal: una grabación terminada se vuelve a leer y la sala de control avisa si lo superó.")}</p><div class='grid'>"
+    for row in page.ceilings {
+        let word = row.target.word()
+        let name = ceiling_name(es, row.target)
+        out.push("<section class='row' id='ceiling-${word}'><h3>${name}</h3><p><span class='value'>${ceiling_value(es, row.millidb)}</span></p>")
+        out.push("${start}${hidden("target", "desk")}${hidden("seen", "0")}${hidden("output", word)}${hidden("was", ceiling_seen(row.millidb))}")
+        // A page that reloads itself would drop a half-typed level.
+        if !ctx.live {
+            let text = if row.millidb is .Some(v) { mixer_db(es, v) } else { "" }
+            if typed is .Some(t) && t.0 == word { text = t.1.clone() }
+            out.push("${ceiling_field(es, text)}${mixer_button("mixer-ceiling-set", tr(es, "Set ceiling", "Fijar techo"), name)}")
+        }
+        if row.millidb.is_some() { out.push(mixer_button("mixer-ceiling-off", tr(es, "Ceiling off", "Quitar techo"), name)) }
+        if row.target.number.is_some() { out.push(mixer_button("mixer-ceiling-follow", tr(es, "Follow all of its kind", "Seguir a los de su tipo"), name)) }
+        out.push("</form></section>")
+    }
+    out.push("</div>")
+    if !ctx.live {
+        let name = tr(es, "One output of its own", "Una salida con el suyo")
+        out.push("<section class='row' id='new-ceiling'>${start}${hidden("target", "desk")}${hidden("seen", "0")}<label>${name} <select name='output-kind'>")
+        for kind in [freemix.protocol.OutputCeilingKind.Stream, .Recording, .Iso] {
+            let target = freemix.protocol.OutputCeilingTarget { kind }
+            out.push("<option value='${target.word()}'>${ceiling_name(es, target)}</option>")
+        }
+        out.push("</select></label> <label>${tr(es, "Number", "Número")} <input name='output-number' inputmode='numeric' maxlength='20' size='6' required></label>")
+        out.push("${ceiling_field(es, "-1")}${mixer_button("mixer-ceiling-set", tr(es, "Set ceiling", "Fijar techo"), name)}</form></section>")
+    }
+    out
+}
+
+priv fn mixer_ceiling_action(ctx: Context, caller: freemix.ingress.CallerContext, token: str, sent: MixerForm, form: str) -> http.Response
+    needs { http.App, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random }
+    fails { freemix.api.ApiError } {
+    let es = ctx.es
+    let one = field(form, "output")
+    let fresh = one.is_empty()
+    if fresh { one = "${field(form, "output-kind")}:${std.text.trim(field(form, "output-number"))}" }
+    let target = freemix.protocol.output_ceiling_target(one)
+    if target.is_none() && !fresh { return problem(400, es, ctx.path) }
+    let change: freemix.protocol.OutputCeilingChange = .Off
+    let typed = field(form, "ceiling")
+    match sent.op {
+        "mixer-ceiling-off" => {},
+        "mixer-ceiling-follow" => change = .Follow,
+        "mixer-ceiling-set" => {
+            let level = mixer_gain(typed) ?? 1
+            if level > 0 || level < freemix.protocol.LOWEST_OUTPUT_CEILING_MILLIDB { target = .None }
+            else { change = .Limit { millidb: level } }
+        }
+        _ => return problem(400, es, ctx.path),
+    }
+    let .Some(output) = target else {
+        return ceiling_again(ctx, caller, token, .Some((one, typed)), 422, tr(es, "Nothing was sent. Enter the output's number and a ceiling from -20 to 0 dBTP.",
+            "No se envió nada. Escribe el número de la salida y un techo de -20 a 0 dBTP."))?
+    }
+    let operation: freemix.protocol.MixerCommand = .Ceiling { target: output, change }
+    if (try operation.validate()).is_err() { return problem(400, es, ctx.path) }
+    for _ in 0..MIXER_TRIES {
+        let .Some(page) = mixer_ask(caller, mixer_query(ctx.path == "/mixer/buses", 0)) else { return mixer_down(ctx) }
+        if page.server != sent.server { return mixer_moved(ctx) }
+        let now = page.ceilings.find { row => row.target == output }
+        let done = match (change, now) {
+            (.Follow, .None) => true,
+            (.Off, .Some(row)) => row.millidb.is_none(),
+            (.Limit { millidb }, .Some(row)) => row.millidb == .Some(millidb),
+            _ => false,
+        }
+        if done { return ceiling_done(ctx, output) }
+        if !fresh && !(now is .Some(row) && ceiling_seen(row.millidb) == field(form, "was")) {
+            return ceiling_again(ctx, caller, token, .Some((one, typed)), 409, tr(es, "Nothing was changed: someone else changed this ceiling first. This is how it is now.",
+                "No se cambió nada: otra persona cambió antes este techo. Así está ahora."))?
+        }
+        match mixer_submit(caller, sent, .Mixer { operation: operation.clone() }, page.revision) {
+            .Ok(_) => return ceiling_done(ctx, output),
+            .Err(error) => {
+                let status = http.status_of(error)
+                if status == 409 { continue }
+                if status == 401 || status == 403 { return problem(status, es, ctx.path) }
+                return ceiling_again(ctx, caller, token, .Some((one, typed)), status,
+                    tr(es, "Nothing was changed. The show is locked, or it has no such output.", "No se cambió nada. La producción está bloqueada o no tiene esa salida."))?
+            }
+        }
+    }
+    ceiling_again(ctx, caller, token, .Some((one, typed)), 409,
+        tr(es, "Nothing was changed: the show is changing too quickly. Try again.", "No se cambió nada: la producción está cambiando demasiado rápido. Inténtalo de nuevo."))?
+}
+
+priv fn ceiling_again(ctx: Context, caller: freemix.ingress.CallerContext, token: str, typed: Option<(str, str)>, status: u16, note: str)
+    -> http.Response needs { http.App, freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } fails { freemix.api.ApiError } {
+    let state = freemix.api.ControlApi.status(.Some("Bearer ${token}"))?
+    let .Some(page) = mixer_load(caller, ctx.path, ctx.offset) else { return mixer_down(ctx) }
+    mixer_desk(Context { live: false, ..ctx.clone() }, state, page, audio_levels(token), .None, note, status, typed)
+}
+
+priv fn ceiling_done(ctx: Context, output: freemix.protocol.OutputCeilingTarget) -> http.Response {
+    redirect("${mixer_link(ctx.path, ctx.es, ctx.live, ctx.offset)}&done=1#ceiling-${output.word()}")
+}

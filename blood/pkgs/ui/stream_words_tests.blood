@@ -1,0 +1,18 @@
+namespace freemix.ui
+
+test "stream delivery: every failure says what to do about it, in one line and both languages" {
+    let seen: Vec<str> = []
+    for code in freemix.protocol.OutputFailureCode.all() {
+        let t = output_failure_advice(code)
+        assert t.en.ends_with(".") && t.es.ends_with(".") && t.en != t.es && t.en.len() <= 110 && t.es.len() <= 125
+        assert !seen.contains(t.en)
+        seen.push(t.en.clone())
+    }
+}
+
+test "stream delivery: a stream row names its service with the day, and what differs" {
+    let s = freemix.protocol.StreamServiceStatus { id: "vimeo", name: "Vimeo", published: "2026-12-24", unverified: true }
+    assert stream_service_words(s).en == "Vimeo, as published 2026-12-24, unverified"
+    assert stream_difference_words("too_slow:2500:5000").en == "2500 kbit/s is below the 5000 it asks for."
+    assert stream_difference_words("from_a_newer_server:1").en == "It differs from what the service publishes."
+}

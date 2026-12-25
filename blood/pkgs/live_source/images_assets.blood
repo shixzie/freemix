@@ -36,6 +36,8 @@ pub shareable service ImageAssets default ImageAssets.Offline {
     /// Leaf names of the regular files directly inside `folder`, in any order.
     fn list(folder: str, limit: u64) -> Vec<str> fails { ImagesFault }
     fn read(uri: str, limit: u64) -> ImageFile fails { ImagesFault }
+    /// What the file looks like now, without opening it.
+    fn look(uri: str) -> std.sys.Stat fails { ImagesFault }
     /// Fails unless `uri` still names the unchanged file.
     fn verify(uri: str, original: std.sys.Stat) fails { ImagesFault }
 }
@@ -43,6 +45,7 @@ pub shareable service ImageAssets default ImageAssets.Offline {
 pub layer ImageAssets.Offline: ImageAssets {
     fn list(folder: str, limit: u64) -> Vec<str> fails { ImagesFault } { fail ImagesFault.Offline }
     fn read(uri: str, limit: u64) -> ImageFile fails { ImagesFault } { fail ImagesFault.Offline }
+    fn look(uri: str) -> std.sys.Stat fails { ImagesFault } { fail ImagesFault.Offline }
     fn verify(uri: str, original: std.sys.Stat) fails { ImagesFault } { fail ImagesFault.Offline }
 }
 
@@ -84,6 +87,11 @@ priv fn verify_image(root: str, uri: str, original: std.sys.Stat) needs { std.sy
     if st != original { fail ImagesFault.Replaced }
 }
 
+priv fn look_image(root: str, uri: str) -> std.sys.Stat needs { std.sys.Fs } fails { ImagesFault } {
+    let path = image_path(root, uri)?
+    std.sys.Fs.lstat(path) catch { e => fail image_io(e) }
+}
+
 priv fn read_image(root: str, uri: str, limit: u64) -> ImageFile needs { std.sys.Fs } fails { ImagesFault } {
     let path = image_path(root, uri)?
     let original = std.sys.Fs.lstat(path) catch { e => fail image_io(e) }
@@ -104,5 +112,6 @@ priv fn read_image(root: str, uri: str, limit: u64) -> ImageFile needs { std.sys
 pub layer ImageAssets.Bundle(root: str): ImageAssets needs { std.sys.Fs } {
     fn list(folder: str, limit: u64) -> Vec<str> fails { ImagesFault } { list_images(root, folder, limit)? }
     fn read(uri: str, limit: u64) -> ImageFile fails { ImagesFault } { read_image(root, uri, limit)? }
+    fn look(uri: str) -> std.sys.Stat fails { ImagesFault } { look_image(root, uri)? }
     fn verify(uri: str, original: std.sys.Stat) fails { ImagesFault } { verify_image(root, uri, original)? }
 }

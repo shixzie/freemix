@@ -1,0 +1,53 @@
+namespace freemix_cli_main
+
+// `live-delay-estimate`: what the history of delayed inputs costs, from the
+// picture size and rate of a closed project, before a daemon reserves it.
+
+pub const DELAY_ESTIMATE_WORD: str = "live-delay-estimate"
+
+@derive(Eq, Show)
+pub struct DelayEstimateCli {
+    pub path: str
+    pub window: u64
+    pub hold: u64
+}
+
+priv fn delay_estimate_help() -> str {
+    let out: str = "  freemix-cli live-delay-estimate <show.freemix> FRAMES[+HOLD]\n"
+    out.push("  The memory that one input with freemixd --live-delay ID=FRAMES[+HOLD] takes at most in this show. Changes nothing.\n")
+    out
+}
+
+priv fn parse_delay_estimate(args: [str]) -> DelayEstimateCli fails { CliUsageError } {
+    let wrong = CliUsageError { message: "live-delay-estimate needs a project and FRAMES[+HOLD]" }
+    if args.len() != 3 { fail wrong }
+    let parts = args[2].split("+")
+    if parts.len() > 2 { fail wrong }
+    let numbers: Vec<u64> = []
+    for part in parts { numbers.push(std.num.parse_u64(part) catch { _ => fail wrong.clone() }) }
+    DelayEstimateCli { path: args[1].clone(), window: numbers[0], hold: if numbers.len() == 2 { numbers[1] } else { 0 } }
+}
+
+priv fn delay_estimate_text(p: freemix.model.Project, window: u64, hold: u64) -> str fails { CliFailure } {
+    let size = p.settings.video.dims
+    let rate = p.settings.frame_rate
+    let out: str = ""
+    for deep in [false, true] {
+        let spec = freemix.playback.LiveDelaySpec {
+            width: size.width, height: size.height, rate, channels: freemix.playback.MAX_LIVE_DELAY_CHANNELS, window, hold,
+            max_bytes: freemix.playback.MAX_LIVE_DELAY_BYTES, deep,
+        }
+        let need = spec.estimate() catch {
+            _ => fail CliFailure.domain("FRAMES is at least 2, and with HOLD at most ${freemix.playback.MAX_LIVE_DELAY_FRAMES}")
+        }
+        // Rounded up, so that this number is enough for --live-delay-mib.
+        let mib = (need.total_bytes + 1_048_575) / 1_048_576
+        if !deep { out.push("longest_delay_ms=${(window - 1) * 1000 * rate.den / rate.num} frames=${window - 1}\n") }
+        out.push(if deep { "linear_mib=${mib}\n" } else { "mib=${mib}\n" })
+    }
+    out
+}
+
+priv fn run_delay_estimate(call: DelayEstimateCli) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
+    CliOutcome.success(delay_estimate_text(load_session(call.path)?.project, call.window, call.hold)?)
+}

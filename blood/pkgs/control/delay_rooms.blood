@@ -1,0 +1,50 @@
+namespace freemix.control
+
+// How far an input can be delayed depends on what the daemon keeps of it: a
+// history of picture and sound, reserved when it starts, or else the reader's
+// short queue of pictures, which gives up its source when it is full. A longer
+// delay is refused before it is saved, also when it comes from undo or redo.
+
+/// The pictures a reader may queue for a delay without a history.
+pub const DELAY_QUEUE_BYTES: u64 = 134_217_728
+
+/// The history of one source. Another source of the same input has none.
+@derive(Copy, Eq, Show)
+pub struct DelayRoom {
+    pub input: freemix.types.InputId
+    pub generation: u64
+    /// Frames kept. The longest delay is one less.
+    pub window: u64
+}
+
+/// Once, by a host that plays media. False if it was bound before.
+pub fn ControlCore.bind_delay_rooms(mut core: ControlCore, rooms: Vec<DelayRoom>) -> bool {
+    if core.delay_rooms.is_some() { return false }
+    core.delay_rooms = .Some(rooms.clone())
+    true
+}
+
+/// Only a change is judged: a show saved with a longer delay stays editable,
+/// and a delay can always be made shorter or taken away.
+priv fn delay_restriction(core: ControlCore, draft: freemix.engine.ShowState) -> Option<ControlRefusal> {
+    let .Some(rooms) = core.delay_rooms else { return .None }
+    let current = freemix.engine.authority_show_view(core.engine)
+    for row in draft.inputs {
+        let .Some(i) = current.input_index(row.id) else { continue }
+        if row.video_delay_frames <= current.inputs[i].video_delay_frames { continue }
+        let window = 0u64
+        for room in rooms { if room.input == row.id && room.generation == row.generation { window = room.window } }
+        let most = if window > 0 { window - 1 } else { DELAY_QUEUE_BYTES / (draft.canvas.width * draft.canvas.height * 4) }
+        if row.video_delay_frames.to_u64() <= most { continue }
+        let refusal = ControlRefusal {
+            code: "unavailable", field: "frames", issue: "runtime_unsupported",
+            message: "without a history this input can be delayed by at most ${most} frames; start the daemon with --live-delay ${row.id.value}=FRAMES for more, and to delay its sound too",
+            retryable: false, reason: .Some(.Unavailable),
+        }
+        if window > 0 {
+            refusal.message = "this input can be delayed by at most ${most} frames; start the daemon with a longer --live-delay for more"
+        }
+        return .Some(refusal)
+    }
+    .None
+}

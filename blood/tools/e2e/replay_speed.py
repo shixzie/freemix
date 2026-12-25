@@ -1,12 +1,15 @@
 """The cases of replay_speed.sh."""
-import collections, json, os, socket, sys, time, urllib.request
+import collections, glob, json, os, shutil, socket, sys, threading, time, urllib.request
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
 from url_lib import server
 
-LAUNCHES = 12
+LAUNCHES = int(os.environ.get("SPEED_LAUNCHES", "12"))
+STORED = (101, 102)  # The worker that plays has these to store at the same time, as in a show.
+SIZE = (1280, 720)
 DECK, CAM = 120, 101
+MARK, MARK_WITHIN = b'FMXEND01', 2  # First bytes of a segment's end mark (pkgs/replay_io/format.blood), and the bound in seconds.
 SPEEDS = ((100, 1, 1), (50, 2, 1), (200, 1, 2))  # percent, times each picture is shown, step between pictures
 
 
@@ -22,10 +25,11 @@ class Daemon(rx.Daemon):
             strip["input"] = {"value": DECK}
             p["inputs"].append(row)
             p["input_audio_strips"].append(strip)
-            p["replay"].update(sources=[{"value": CAM}], retention_seconds=120)
+            p["settings"]["video"].update(dims={"width": SIZE[0], "height": SIZE[1]})
+            p["replay"].update(sources=[{"value": c} for c in STORED], retention_seconds=20)
             json.dump(whole, open(path, "w"))
             self.tcp, = rx.ports(1)
-            self.args += ["--vmix-listen", f"127.0.0.1:{self.tcp}", "--vmix-tcp-role", "operator", "--record-program", f"{self.dir}/rec/program.mp4", "--record-on-start"]
+            self.args += ["--vmix-listen", f"127.0.0.1:{self.tcp}", "--vmix-tcp-role", "operator", "--allow-replay", "102", "--replay-max-mib", "10240", "--record-program", f"{self.dir}/rec/program.mp4", "--record-on-start"]
         super().launch()
 
     def switch(self, what, **body):
@@ -44,6 +48,42 @@ class Daemon(rx.Daemon):
         rx.check(f"the deck runs {times} times as fast", b"FUNCTION OK" in got, got) if b"FUNCTION OK" not in got else None
 
 
+class Marks:
+    """How long after a stored segment ended its end mark is in the file. The mark is written once the frames are on the disk."""
+    def __init__(self, directory):
+        self.directory, self.over, self.ended, self.lags, self.open = directory, False, {}, {}, []
+        self.thread = threading.Thread(target=self.run)
+        self.thread.start()
+
+    def look(self):
+        cameras, now = collections.defaultdict(list), time.time()
+        for f in glob.glob(f"{self.directory}/**/media/c*-s*.fmr", recursive=True):
+            camera, segment = os.path.basename(f)[1:-4].split("-s")
+            cameras[camera].append((int(segment), f))
+        for files in cameras.values():
+            for _, f in sorted(files)[:-1]:  # The next one has begun.
+                self.ended.setdefault(f, now)
+                if f in self.lags:
+                    continue
+                try:
+                    with open(f, "rb") as s:
+                        s.seek(-64, 2)
+                        if s.read(8) == MARK:
+                            self.lags[f] = now - self.ended[f]
+                except OSError:
+                    self.ended.pop(f, None)  # Its time was over.
+        self.open = [f for f in self.ended if f not in self.lags and now - self.ended[f] > MARK_WITHIN]
+
+    def run(self):
+        while not self.over:
+            self.look()
+            time.sleep(0.02)
+
+    def stop(self):
+        self.over = True
+        self.thread.join()
+
+
 def trim(shown, first, last):
     """Before and after playing a deck holds its first and last picture for any time."""
     a, b = 0, len(shown)
@@ -56,41 +96,65 @@ def trim(shown, first, last):
 
 def judge(shown, live, times, step):
     """Places at which a play differs from what the camera's file says, as (picture, times shown)."""
-    begin = live.index(shown[0])
+    # The event may begin in the middle of a picture that the camera repeated.
+    begin = max(i for i, n in enumerate(live) if n == shown[0])
     want = [n for n in live[begin::step] for _ in range(times)]
     # What the deck stops on may lie between two steps.
     got = trim(shown, times, 1)
     while got and got[-1] == shown[-1]:
         got.pop()
-    want = want[:len(got)]
+    want = [n for n in want if n <= (got[-1] if got else 0)]
     had, due = collections.Counter(got), collections.Counter(want)
     return len(got), [(n, had[n], due[n]) for n in sorted(set(had) | set(due)) if had[n] != due[n]], got == want
 
 
 def one(turn):
-    d = Daemon(f"speed{turn}")
+    if shutil.disk_usage(rx.WORK).free < 14 << 30:
+        raise SystemExit("replay_speed needs 14 GiB of free disk")
+    d, marks = Daemon(f"speed{turn}"), None
     try:
-        time.sleep(1.5)
+        time.sleep(4)
         end = time.time() + 40
         while d.cli("replay", "capture-last", 5).returncode != 0:
             if time.time() > end:
                 print(d.last.stderr[-300:], open(d.log).read()[-1500:])
                 raise SystemExit("no event could be captured")
             time.sleep(0.5)
-        event = d.status()["events"][0]["id"]
+        # An input shows its first picture for a while and then catches up. That is not what is judged here.
+        time.sleep(6)
+        d.do("replay", "capture-last", 5)
+        known = {e["id"] for e in d.status()["events"]}
+        event = max(known)
         d.do("replay", "cue", DECK, event, "--angle", CAM)
         d.switch("preview", input=DECK)
         d.switch("cut")
+        marks, saves = Marks(d.dir), []
         for percent, times, step in SPEEDS:
             d.do("replay", "cue", DECK, event, "--angle", CAM)
             time.sleep(0.4)
             d.do("replay", "play", DECK, "--speed", percent) if percent <= 100 else d.fast(percent // 100)
-            time.sleep(5 * 100 / percent + 0.7)
+            # Somebody saves another event while this one is on the air.
+            begun = time.time()
+            time.sleep(1)
+            saved = time.time()
+            d.do("replay", "capture-last", 5)
+            now = {e["id"] for e in d.status()["events"]}
+            rx.check(f"{turn}: an event saved during the play at {percent} % is there when the answer comes", len(now - known) == 1, f"{len(known)} before, {len(now)} after")
+            known = now
+            saves.append(time.time() - saved)
+            time.sleep(max(0, begun + 5 * 100 / percent + 0.7 - time.time()))
+        marks.stop()
+        rx.check(f"{turn}: every stored segment has its end mark within {MARK_WITHIN} s, also during a play", len(marks.lags) >= 26 and not marks.open and max(marks.lags.values()) <= MARK_WITHIN,
+                 f"{len(marks.lags)} segments, longest {max(marks.lags.values(), default=0):.3f} s; an event saved and listed meanwhile took {max(saves) * 1000:.0f} ms at most, with two starts of the CLI")
         rx.check(f"{turn}: the daemon ends in order", d.stop() == 0)
         m = d.session()
     finally:
+        if marks:
+            marks.over = True
         if d.p.poll() is None:
             d.p.kill()
+            d.p.wait()
+        shutil.rmtree(f"{d.dir}/store", ignore_errors=True)  # 7 GB of pictures.
     files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): f"{d.dir}/rec/{f['file']}" for f in m["files"]}
     live = [n[1] for n in rx.file_numbers(files[CAM]) if n]
     program = [n[1] for n in rx.file_numbers(files["Program"]) if n and n[0] == CAM]
@@ -125,4 +189,5 @@ def main():
         raise SystemExit(1)
 
 
-main()
+if __name__ == "__main__":
+    main()

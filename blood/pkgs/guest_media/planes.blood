@@ -1,0 +1,46 @@
+/// RGBA to the planes an encoder takes. Done once for each picture, it spares every encoder of it the work, and
+/// a pipe more than half the bytes.
+namespace freemix.guest_media
+
+/// Limited-range BT.601 I420, which is what a VP8 stream means. Alpha is not read. Even sides only.
+pub fn picture_planes(rgba: [u8], width: u64, height: u64) -> Vec<u8> requires width % 2 == 0 && height % 2 == 0 && rgba.len == width * height * 4 {
+    let out: Vec<u8> = Vec.zeroed_u8(width * height * 3 / 2)
+    let us = width * height
+    let vs = us + us / 4
+    let zero = std.simd.u32x4.splat(0)
+    let full = std.simd.u8x16.splat(255)
+    let luma = std.simd.u8x16.from_array([66, 129, 25, 0, 66, 129, 25, 0, 66, 129, 25, 0, 66, 129, 25, 0])
+    // What a colour takes away is counted from its opposite, so that no sum is negative.
+    let blue = std.simd.u8x16.from_array([0, 0, 112, 0, 0, 0, 112, 0, 0, 0, 112, 0, 0, 0, 112, 0])
+    let not_blue = std.simd.u8x16.from_array([38, 74, 0, 0, 38, 74, 0, 0, 38, 74, 0, 0, 38, 74, 0, 0])
+    let red = std.simd.u8x16.from_array([112, 0, 0, 0, 112, 0, 0, 0, 112, 0, 0, 0, 112, 0, 0, 0])
+    let not_red = std.simd.u8x16.from_array([0, 94, 18, 0, 0, 94, 18, 0, 0, 94, 18, 0, 0, 94, 18, 0])
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            // Four across; at the end of an odd pair the last two are done again.
+            let from = if x + 4 <= width { x } else { width - 4 }
+            for row in 0..2u64 {
+                let at = (y + row) * width + from
+                let sums = std.simd.u8x16.udot(zero, std.simd.u8x16.load(rgba, at * 4), luma).to_array()
+                for i in 0..4u64 { out[at + i] = ((sums[i] + 4_224) >> 8).to_u8() }
+            }
+            let a = std.simd.u8x16.load(rgba, (y * width + from) * 4)
+            let b = std.simd.u8x16.load(rgba, ((y + 1) * width + from) * 4)
+            let na = std.simd.u8x16.sat_sub(full, a)
+            let nb = std.simd.u8x16.sat_sub(full, b)
+            let u = std.simd.u8x16.udot(std.simd.u8x16.udot(std.simd.u8x16.udot(std.simd.u8x16.udot(zero, a, blue), na, not_blue), b, blue), nb, not_blue).to_array()
+            let v = std.simd.u8x16.udot(std.simd.u8x16.udot(std.simd.u8x16.udot(std.simd.u8x16.udot(zero, a, red), na, not_red), b, red), nb, not_red).to_array()
+            let c = y / 2 * (width / 2) + from / 2
+            for i in 0..2u64 {
+                // 4 * (128 * 256 - 112 * 255) + 512
+                out[us + c + i] = ((u[i * 2] + u[i * 2 + 1] + 17_344) >> 10).to_u8()
+                out[vs + c + i] = ((v[i * 2] + v[i * 2 + 1] + 17_344) >> 10).to_u8()
+            }
+            x += 4
+        }
+        y += 2
+    }
+    out
+}

@@ -1,0 +1,29 @@
+#!/bin/sh
+# Stands before Debian's apt-get in the job container. An `install` of packages that are all present is a success without
+# the network. Something missing is said in words: with FM_IMAGE_STRICT=1 (CI) it fails, elsewhere it is then installed.
+real=/usr/bin/apt-get
+verb=""; skip=""; missing=""; files=""
+for a in "$@"; do
+    [ -z "$skip" ] || { skip=""; continue; }
+    case "$a" in
+    -o | -t | -c) skip=1 ;;
+    -*) ;;
+    *)
+        if [ -z "$verb" ]; then verb=$a; continue; fi
+        case "$a" in
+        */*) files=1 ;;
+        *) dpkg-query -W -f '${db:Status-Status}\n' "$a" 2>/dev/null | grep -qx installed || missing="$missing $a" ;;
+        esac ;;
+    esac
+done
+case "$verb" in
+install)
+    [ -n "$missing$files" ] || exit 0
+    [ -z "$missing" ] || echo "IMAGE LACKS$missing (image $(cat /opt/fm/image-id))" >&2
+    [ -z "$missing" ] || echo "$missing" >>/opt/fm/lacked
+    [ "${FM_IMAGE_STRICT:-0}" != 1 ] || exit 100
+    $real update -qq || true ;;
+update) exit 0 ;;   # the lists come with the install or download that needs them
+download) [ -n "$(ls /var/lib/apt/lists/*_Packages* 2>/dev/null)" ] || $real update -qq || true ;;
+esac
+exec $real "$@"

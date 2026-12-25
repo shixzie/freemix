@@ -78,7 +78,10 @@ priv fn begin_now(mut w: RecordWriter) needs { std.sys.Fs } {
     w.now.count = 0
     let recording = std.path.join(w.roots[which].path, part_leaf(w.book.name, part.number))
     let .Some(prefix) = freemix.record.now_prefix(recording) else { return }
-    let path = std.path.join(dir, "${prefix}${w.now.serial}-${part.frames - old}.mp4")
+    // Frames that are missing in the file have their time in it.
+    let missing = 0u64
+    for g in w.book.gaps { if part.frames > 0 && g.after > w.frames - part.frames { missing += g.frames } }
+    let path = std.path.join(dir, "${prefix}${w.now.serial}-${part.frames + missing - old}.mp4")
     if (try std.sys.Fs.write(path, w.init)).is_err() { return }
     w.now.files.push(path)
     w.now.size = w.init.len()

@@ -185,3 +185,16 @@ test "omt cameras: each needs its own source and port, and errors hold no value"
     ]
     for bad in refused { assert (try take_omt_options(bad)) is .Err(e) && !e.message.contains("65536") && !e.message.contains("52381") }
 }
+
+test "omt publish: one option offers every guest input as a source of its own" {
+    let .Ok(l) = omt_args(["--omt-guests", "127.0.0.1:6500", "--guest-voice", "5,3", "--omt-output", "program=127.0.0.1:6400", "--omt-output-name", "input-3=Ana"]) else { assert false; return }
+    let rows = l.outputs.map { g => (omt_source(g.output).word(), g.name.clone(), g.listen.port()) }
+    assert rows == [("program", "Program", 6400), ("input-5", "Guest on Input 5", 6500), ("input-3", "Ana", 6501)]
+    let refused: Vec<Vec<str>> = [
+        ["--omt-guests", "127.0.0.1:6500"], ["--omt-guests", "127.0.0.1:6500", "--guest-voice", "x"], ["--omt-guests=127.0.0.1:65535", "--guest-voice=1,2"],
+        // Beyond this machine only to those who are named; and nothing twice.
+        ["--omt-guests", "192.168.1.5:6500", "--guest-voice", "5"], ["--omt-guests", "127.0.0.1:6500", "--guest-voice", "5", "--omt-output", "input-5=127.0.0.1:6400"],
+        ["--omt-guests=127.0.0.1:6500", "--omt-guests=127.0.0.1:6600", "--guest-voice=5"],
+    ]
+    for bad in refused { assert omt_args(bad.view_of()) is .Err(_) }
+}

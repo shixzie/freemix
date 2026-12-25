@@ -6,6 +6,9 @@ HOME = WORK + "/home"
 SHOW = WORK + "/show.freemix"
 os.mkdir(HOME)
 SECRETS, STARTED, DAEMONS = set(), [], set()
+with open("pkgs/protocol/version.blood") as f:
+    text = f.read()
+VERSION = {k: int(re.search("PROTOCOL_%s: u16 = (\\d+)" % k.upper(), text).group(1)) for k in ("major", "minor")}
 
 
 def ok(name, detail=""):
@@ -141,7 +144,7 @@ class Control(threading.Thread):
         super().__init__(daemon=True)
         self.s = socket.create_connection(("127.0.0.1", port), 5)
         self.s.settimeout(None)
-        hello = {"Client": {"0": {"Handshake": {"0": {"protocol": {"major": 2, "minor": 198}, "build": "e2e", "client_type": "Cli", "desired_role": role, "resume_cursor": None}}}}}
+        hello = {"Client": {"0": {"Handshake": {"0": {"protocol": VERSION, "build": "e2e", "client_type": "Cli", "desired_role": role, "resume_cursor": None}}}}}
         self.s.sendall(("Bearer %s\n%s\n" % (token, json.dumps(hello))).encode())
         self.lines, self.heard, self.ended, self.cond = [], 0.0, None, threading.Condition()
         self.start()

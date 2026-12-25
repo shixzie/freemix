@@ -1,4 +1,4 @@
-/// One guest's call: the WebRTC session and the four FFmpeg children behind it. The owner moves
+/// One guest's call: the WebRTC session and the FFmpeg children behind it. The owner moves
 /// datagrams, gives the return and takes what the guest sends.
 namespace freemix.guest_media
 
@@ -8,6 +8,12 @@ priv const KEYFRAME_EVERY_MS: u64 = 500
 priv const LESS_AFTER_MS: u64 = 2_000
 priv const MORE_AFTER_MS: u64 = 10_000
 priv const LEAST_BITRATE_BPS: u64 = 150_000
+/// Pictures go out this much faster than the line's share of them, in tenths: a keyframe is several times the
+/// size of others and may not hold the next ones up, nor arrive in one burst.
+priv const PACE_TENTHS: u64 = 25
+priv const LEAST_PACE_BPS: u64 = 600_000
+/// More than this many milliseconds of pictures waiting are old news.
+priv const MAX_PACED_MS: u64 = 400
 
 @derive(Copy, Eq, Show)
 pub struct CallMedia {
@@ -19,6 +25,9 @@ pub struct CallMedia {
     /// The guest's shared screen: larger and slower, for text.
     pub share: PictureShape = PictureShape { form: .Jpeg, width: 1280, height: 1280, rate: 6 }
 }
+
+/// A packet of a picture that waits for its turn.
+priv struct Paced { timestamp: u32, marker: bool, payload: Vec<u8> }
 
 priv struct Lane {
     mid: str
@@ -37,6 +46,14 @@ pub struct GuestCall {
     priv share_in: Vec<PictureIn>
     priv voice_out: Vec<VoiceOut>
     priv picture_out: Vec<PictureOut>
+    /// For `PictureFeed.Shared`: what the guest takes, what waits, and what may still go out now, in bytes.
+    priv takes: Option<freemix.network.WebrtcCodecName>
+    priv paced: Vec<Paced>
+    priv paced_at: u64
+    priv paced_bytes: u64
+    priv allowance: i64
+    priv allowed_ms: u64
+    priv shared_out: u64
     priv best: PictureQuality
     /// What the guest sends is taken only while these are set.
     priv hears: bool
@@ -65,6 +82,7 @@ pub fn GuestCall.accept(
     let share_in: Vec<PictureIn> = []
     let voice_out: Vec<VoiceOut> = []
     let picture_out: Vec<PictureOut> = []
+    let takes: Option<freemix.network.WebrtcCodecName> = .None
     let bad = freemix.network.WebrtcSdpError.InvalidMediaLine
     // One microphone, one camera and one screen, in this order; further sections stay silent.
     for s in session.sections() {
@@ -83,11 +101,13 @@ pub fn GuestCall.accept(
             }
             sight = .Some(lane)
             if s.receives { picture_in.push(PictureIn.new(s.codec, media.picture) catch { _ => fail bad }) }
-            if s.sends { picture_out.push(PictureOut.new(s.codec, media.feed, media.quality) catch { _ => fail bad }) }
+            if s.sends && media.feed == .Shared { takes = .Some(s.codec) }
+            else if s.sends { picture_out.push(PictureOut.new(s.codec, media.feed, media.quality) catch { _ => fail bad }) }
         }
     }
     GuestCall {
-        session: move session, sound, sight, screen, voice_in, picture_in, share_in, voice_out, picture_out, best: media.quality, hears: true,
+        session: move session, sound, sight, screen, voice_in, picture_in, share_in, voice_out, picture_out,
+        takes, paced: [], paced_at: 0, paced_bytes: 0, allowance: 0, allowed_ms: now_ms, shared_out: 0, best: media.quality, hears: true,
         sees: true, shares: false, shared: false,
         forced_ms: .None, wish: false, less_ms: .None, more_ms: .None,
     }
@@ -148,9 +168,68 @@ pub fn GuestCall.share(mut c: GuestCall, on: bool) -> () needs { freemix.process
     c.shared = false
     for i in 0..c.share_in.len() { c.share_in[i].flush() }
 }
+/// Drops return sound that was given and not sent yet, and has the page drop what its browser still holds:
+/// it is silent until sound from after the last packet so far is played.
+pub fn GuestCall.hush(mut c: GuestCall, now_ms: u64) -> Vec<freemix.network.WebrtcSend> {
+    c.cut_voice()
+    if c.sound is .Some(lane) && c.session.sent_until(lane.mid) is .Some(until) { return c.session.tell(now_ms, "cut ${until}") }
+    []
+}
 /// Drops return sound, or pictures, that were given and not sent yet.
-pub fn GuestCall.cut_voice(mut c: GuestCall) -> () needs { freemix.process.Processes } { for i in 0..c.voice_out.len() { c.voice_out[i].flush() } }
-pub fn GuestCall.cut_picture(mut c: GuestCall) -> () needs { freemix.process.Processes } { for i in 0..c.picture_out.len() { c.picture_out[i].flush() } }
+pub fn GuestCall.cut_voice(mut c: GuestCall) { for i in 0..c.voice_out.len() { c.voice_out[i].flush() } }
+pub fn GuestCall.cut_picture(mut c: GuestCall) -> () needs { freemix.process.Processes } {
+    call_forget(mut c)
+    for i in 0..c.picture_out.len() { c.picture_out[i].flush() }
+}
+
+priv fn call_forget(mut c: GuestCall) {
+    c.paced = []
+    c.paced_at = 0
+    c.paced_bytes = 0
+}
+
+/// With `PictureFeed.Shared`: the format of the pictures to give, if the guest takes any.
+pub fn GuestCall.takes(c: GuestCall) -> Option<freemix.network.WebrtcCodecName> { c.takes }
+/// What the caller would like to send in all, see `WebrtcSession.aim`.
+pub fn GuestCall.aim(mut c: GuestCall, bps: u64) -> () { c.session.aim(bps) }
+/// Whether the guest asked for a keyframe since the last call.
+pub fn GuestCall.wished(mut c: GuestCall) -> bool { std.mem.replace(mut c.wish, false) }
+
+priv fn call_pace(c: GuestCall) -> u64 { std.num.max((c.session.stats().bandwidth_bps ?? 0) * PACE_TENTHS / 10, LEAST_PACE_BPS) }
+
+/// Takes a picture that was encoded for everybody; `step` sends it. False when too much waits already: all of
+/// that is dropped, and the guest needs a keyframe.
+pub fn GuestCall.give_shared(mut c: GuestCall, at_ms: u64, payloads: [Vec<u8>]) -> bool {
+    if c.takes is .None || !c.session.connected() { return false }
+    if c.paced_bytes > std.num.max(call_pace(c) / 8_000 * MAX_PACED_MS, 60_000) {
+        call_forget(mut c)
+        return false
+    }
+    let timestamp = ((at_ms * 90) & 0xffff_ffff).to_u32()
+    for i in 0..payloads.len {
+        c.paced_bytes += payloads[i].len()
+        c.paced.push(Paced { timestamp, marker: i + 1 == payloads.len, payload: payloads[i].clone() })
+    }
+    c.shared_out += 1
+    true
+}
+
+/// Sends what the pace allows by now.
+priv fn call_paced(mut c: GuestCall, now_ms: u64, lane: Lane, mut sends: Vec<freemix.network.WebrtcSend>) {
+    let pace = call_pace(c)
+    // Not saved up over a pause.
+    let since = std.num.min(now_ms.saturating_sub(c.allowed_ms), 10)
+    c.allowed_ms = now_ms
+    c.allowance = std.num.min(c.allowance + (pace * since / 8_000).to_i64(), std.num.max(pace / 800, 2_500).to_i64())
+    while c.paced_at < c.paced.len() && c.allowance > 0 {
+        let p = c.paced[c.paced_at].clone()
+        c.paced_at += 1
+        c.paced_bytes = c.paced_bytes.saturating_sub(p.payload.len())
+        c.allowance -= p.payload.len().to_i64() + 64
+        if c.session.send(now_ms, lane.mid, lane.payload_type, p.timestamp, p.marker, p.payload.view_of()) is .Some(x) { sends.push(x) }
+    }
+    if c.paced_at == c.paced.len() { call_forget(mut c) }
+}
 pub fn GuestCall.heard_ms(c: GuestCall) -> u64 { c.session.heard_ms() }
 pub fn GuestCall.knows(c: GuestCall, from: freemix.network.RtcAddress, now_ms: u64) -> bool { c.session.knows(from, now_ms) }
 
@@ -210,6 +289,7 @@ pub fn GuestCall.step(mut c: GuestCall, now_ms: u64) -> Vec<freemix.network.Webr
     if c.sees && c.picture_in.len() > 0 {
         for x in call_look(mut c.session, mut c.picture_in[0], mid, now_ms) { sends.push(x.clone()) }
     }
+    if c.takes is .Some(_) { call_paced(mut c, now_ms, lane, mut sends) }
     if c.picture_out.len() > 0 {
         if c.wish && (c.forced_ms is .None || (c.forced_ms ?? 0) + KEYFRAME_EVERY_MS <= now_ms) {
             c.picture_out[0].force_keyframe()
@@ -232,7 +312,7 @@ pub fn GuestCall.pictures(mut c: GuestCall) -> Vec<Vec<u8>> { if c.picture_in.is
 pub fn GuestCall.screens(mut c: GuestCall) -> Vec<Vec<u8>> { if c.share_in.is_empty() { [] } else { c.share_in[0].take() } }
 /// The guest's own mix: interleaved stereo at 48 kHz.
 pub fn GuestCall.give_voice(mut c: GuestCall, now_ms: u64, samples: [f32]) -> () { for i in 0..c.voice_out.len() { c.voice_out[i].give(now_ms, samples) } }
-pub fn GuestCall.give_picture(mut c: GuestCall, now_ms: u64, picture: [u8]) -> () { for i in 0..c.picture_out.len() { c.picture_out[i].give(now_ms, picture) } }
+pub fn GuestCall.give_picture(mut c: GuestCall, now_ms: u64, picture: [u8]) -> () { for i in 0..c.picture_out.len() { let _ = c.picture_out[i].give(now_ms, picture) } }
 
 /// Ends the call: tells the guest, and ends every child.
 pub fn GuestCall.close(mut c: GuestCall, now_ms: u64) -> Vec<freemix.network.WebrtcSend> needs { freemix.process.Processes } {
@@ -257,7 +337,7 @@ pub struct CallMediaStats {
 }
 
 pub fn GuestCall.media_stats(c: GuestCall) -> CallMediaStats {
-    let s = CallMediaStats {}
+    let s = CallMediaStats { pictures_out: c.shared_out }
     for v in c.voice_in { s.concealed = v.concealed; s.restarts += v.codec.run.saturating_sub(1) }
     for v in c.picture_in { s.pictures_in = v.decoded; s.restarts += v.codec.run.saturating_sub(1) }
     for v in c.voice_out { s.restarts += v.codec.run.saturating_sub(1) }

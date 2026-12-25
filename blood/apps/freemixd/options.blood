@@ -34,6 +34,8 @@ pub struct DaemonRuntimeOptions {
     pub port: u16
     pub sessions: freemix.session_io.Ports
     vmix_role: VmixTcpRole = .Operator
+    /// The folder that vMix functions write to.
+    vmix_files: Option<str> = .None
     pub web: freemix.daemon_arguments.WebSettings
     pub keys: StaticDigests
     /// Which tokens were not given; see access_tokens.blood.
@@ -84,6 +86,8 @@ pub struct DaemonRuntimeOptions {
     omt: OmtLaunch = OmtLaunch {}
     srt: SrtLaunch = SrtLaunch {}
     network_secrets: Vec<NetworkSecretFile> = []
+    /// Open once `open_stream_gate` has run.
+    stream_gate: StreamGate = StreamGate {}
     publishers: RtmpPublishWords = RtmpPublishWords {}
     browser: freemix.browser.BrowserLaunch = freemix.browser.BrowserLaunch.new()
     headphones: HeadphoneGrant = HeadphoneGrant {}
@@ -337,7 +341,6 @@ pub fn daemon_help_text() -> str {
     out.push(TALK_DESK_HELP)
     out.push(LOCALE_HELP)
     out.push(GUEST_RTC_HELP)
-    out.push(GUEST_SIP_HELP)
     out.push(SIP_HELP)
     out.push(KEY_FILL_HELP)
     out.push(MIC_AUTOMIX_HELP)
@@ -348,6 +351,7 @@ pub fn daemon_help_text() -> str {
     out.push(OMT_HELP)
     out.push(SRT_LIVE_HELP)
     out.push(NETWORK_SECRET_HELP)
+    out.push(STREAM_HOST_HELP)
     out.push(freemix.browser.BROWSER_OPTION_HELP)
     out.push("  --linear-video                 blend in linear BT.2020 float and read clips in all their bits;\n                                 outputs are RGBA8 unless a depth of 10 is asked for\n")
     out.push("                                (CPU; unsupported effects use standard compositing)\n")
@@ -372,6 +376,7 @@ pub fn daemon_help_text() -> str {
     out.push("  --recover-to-checkpoint archives the old journal in journal/ before discarding\n")
     out.push("  uncheckpointed edits. It requires an existing, valid project manifest.\n")
     out.push(VMIX_ROLE_HELP)
+    out.push(VMIX_FILES_HELP)
     out.push("\nChoose one HTTP listener with --port, --listen or --web-listen. Control TCP,\n")
     out.push("vMix TCP/HTTP and status listeners are optional on 127.0.0.1 (port 0 selects\n")
     out.push("a free port). TCP control requires a Bearer line before the JSON handshake.\n")
@@ -592,6 +597,7 @@ priv fn resolve_options_with_tokens(
     let (launch, rejoin) = freemix.daemon_arguments.take_rejoin_options(args)?
     let (launch, admissions) = take_admission_options(launch)?
     let (launch, vmix_role) = take_vmix_role_option(launch)?
+    let (launch, vmix_files) = take_vmix_files_option(launch)?
     let (controllers, osc) = take_osc_option(launch)?
     let (remaining, surface) = take_surface_option(controllers)?
     let (remaining, timecode_midi) = take_timecode_midi_option(remaining)?
@@ -602,7 +608,8 @@ priv fn resolve_options_with_tokens(
     let (local, relay) = take_relay_option(extras)?
     let (peers, omt) = take_omt_options(local)?
     let (logins, srt) = take_srt_options(peers)?
-    let (push, network_secrets) = take_network_secret_options(logins)?
+    let (gated, network_secrets) = take_network_secret_options(logins)?
+    let (push, stream_hosts) = take_stream_host_options(gated)?
     let (pages, publishers) = take_rtmp_publish_options(push)?
     let (recorders, browser) = take_browser_options(pages)?
     let (tracks, formats) = take_recorder_formats(recorders)?
@@ -632,6 +639,8 @@ priv fn resolve_options_with_tokens(
             options.osc_listen = osc
             check_vmix_role_option(vmix_role, options.sessions)?
             options.vmix_role = vmix_role ?? .Operator
+            check_vmix_files_option(vmix_files, options.sessions)?
+            options.vmix_files = move vmix_files
             check_rejoin_option(rejoin, options)?
             options.rejoin = rejoin
             options.surface_file = move surface
@@ -744,6 +753,8 @@ priv fn resolve_options_with_tokens(
             options.publishers = move publishers
             if !network_secrets.is_empty() && options.native.is_none() { fail network_secret_error("--network-secret requires --native-media") }
             options.network_secrets = move network_secrets
+            if !stream_hosts.is_empty() && options.native.is_none() { fail freemix.daemon_arguments.ArgError { message: "--allow-stream-host requires --native-media" } }
+            options.stream_gate.hosts = move stream_hosts
             check_launch_files(options)?
             check_admission_launch(admissions, options)?
             options.admissions = move admissions

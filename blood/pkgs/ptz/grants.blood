@@ -37,16 +37,16 @@ pub fn parse_ptz_grant(text: str) -> PtzGrant fails { PtzOptionError } {
     let form = "--ptz needs INPUT=IPV4:PORT[,presets=N] with a numeric unicast address"
     let at = std.text.find(text, "=") ?? 0
     if at == 0 { fail ptz_option_error(form) }
-    let .Some(input) = freemix.protocol.parse_canonical_u64(text[0..at].clone()) else { fail ptz_option_error(form) }
+    let .Some(input) = freemix.protocol.parse_canonical_u64(freemix.types.text_between(text, 0, at)) else { fail ptz_option_error(form) }
     if input == 0 || input > std.u32.MAX.to_u64() { fail ptz_option_error("the --ptz input is not a number in range") }
-    let value: str = text[at + 1..].clone()
+    let value: str = freemix.types.text_from(text, at + 1)
     let parts = std.text.split(value, ",")
     if parts.len() > 2 { fail ptz_option_error(form) }
     let .Some(endpoint) = ptz_endpoint(parts[0].clone()) else { fail ptz_option_error(form) }
     let presets: u64 = 0
     if parts.len() == 2 {
         if !parts[1].starts_with("presets=") { fail ptz_option_error(form) }
-        presets = freemix.protocol.parse_canonical_u64(parts[1][8..].clone()) ?? 0
+        presets = freemix.protocol.parse_canonical_u64(freemix.types.text_from(parts[1], 8)) ?? 0
         if presets == 0 || presets > PTZ_MAX_PRESETS { fail ptz_option_error("--ptz presets must be 1 to 255") }
     }
     PtzGrant { input, endpoint, presets: presets.to_u16() }
@@ -67,7 +67,7 @@ pub fn take_ptz_options(args: Vec<str>) -> (Vec<str>, Vec<PtzGrant>) fails { Ptz
         }
         let value: str = ""
         if joined {
-            value = raw[PTZ_OPTION.len() + 1..].clone()
+            value = freemix.types.text_from(raw, PTZ_OPTION.len() + 1)
         } else if at < args.len() && !args[at].starts_with("--") {
             value = args[at].clone()
             at += 1

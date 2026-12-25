@@ -3,9 +3,9 @@ namespace freemix_cli_main
 // `mixer ...`: the operator mixer's grammar and text. Every change sets one
 // control to an absolute value, so repeating a command never adds up.
 
-pub const MIXER_USAGE: str = "mixer list | show INPUT | strip INPUT CONTROL | bus ID gain DB|mute on|off | master gain DB|mute on|off | aux A-G gain DB|mute on|off|name NAME | group 1-4 GROUPCONTROL | clear-solo"
+pub const MIXER_USAGE: str = "mixer list | show INPUT | strip INPUT CONTROL | bus ID gain DB|mute on|off | master gain DB|mute on|off | aux A-G gain DB|mute on|off|name NAME | group 1-4 GROUPCONTROL | clear-solo | ceiling OUTPUT DBTP|off|follow"
 pub const MIXER_GROUP_USAGE: str = "GROUPCONTROL = create NAME | name NAME | add INPUT | remove INPUT | delete | gain DB | mute|solo on|off"
-pub const MIXER_STRIP_USAGE: str = "CONTROL = gain DB | mute|solo|follow|master on|off | pan|balance PERCENT | delay SAMPLES | aux A-G on|off|level DB|pre on|pre off | dsp STAGE"
+pub const MIXER_STRIP_USAGE: str = "CONTROL = gain DB | input-gain DB|LEFT-DB,RIGHT-DB | master-level DB | mute|solo|follow|master on|off | pan|balance PERCENT | delay SAMPLES | aux A-G on|off|level DB|pre on|pre off | dsp STAGE"
 pub const MIXER_DSP_USAGE: str = "STAGE = bypass|invert|eq|compressor on|off | delay MICROSECONDS | high-pass on|off HZ | gate on|off DB | limiter on|off DB"
 
 @derive(Eq, Show)
@@ -153,6 +153,12 @@ priv fn mixer_strip_change(words: [str]) -> freemix.protocol.MixerStripChange fa
         "solo" => .Solo { soloed: mixer_switch(words[1])? },
         "follow" => .FollowVideo { follow_video: mixer_switch(words[1])? },
         "master" => .MasterSend { enabled: mixer_switch(words[1])? },
+        "master-level" => .MasterLevel { level_millidb: mixer_db(words[1], -96, 24)? },
+        "input-gain" => {
+            let sides = words[1].split(",")
+            if sides.len() > 2 { fail remote_usage(MIXER_STRIP_USAGE) }
+            .InputGain { left_millidb: mixer_db(sides[0], -24, 24)?, right_millidb: mixer_db(sides[sides.len() - 1], -24, 24)? }
+        }
         "pan" => .Pan { pan_bp: mixer_side(words[1])? },
         "balance" => .Balance { balance_bp: mixer_side(words[1])? },
         "delay" => .Delay { delay_samples: remote_number(words[1], "delay in samples", 0, freemix.protocol.MAX_MIXER_DELAY_SAMPLES.to_u64())?.to_u32() },
@@ -165,6 +171,10 @@ pub fn parse_mixer(words: [str]) -> MixerAction fails { CliUsageError } {
     let count = words.len()
     if count == 1 || (count == 2 && words[1] == "list") { return .List }
     if count == 2 && words[1] == "clear-solo" { return .Run(.ClearSolo) }
+    if count == 4 && words[1] == "ceiling" {
+        let edit = ceiling_edit(words[2..])?
+        return .Run(.Ceiling { target: edit.target, change: edit.change })
+    }
     if count < 3 { fail remote_usage(MIXER_USAGE) }
     let cmd: freemix.protocol.MixerCommand = match words[1] {
         "show" if count == 3 => return .Show(freemix.protocol.WireInputId { value: remote_number(words[2], "input ID", 1, MAX_ID)? }),
@@ -237,7 +247,8 @@ priv fn mixer_dsp_text(dsp: freemix.protocol.MixerDspState) -> str {
     if on.is_empty() { "-" } else { std.text.join(on, ",") }
 }
 
-priv fn mixer_strip_text(s: freemix.protocol.MixerStripState, heard: Option<freemix.protocol.MixerHeard>) -> str {
+priv fn mixer_strip_text(s: freemix.protocol.MixerStripState, heard: Option<freemix.protocol.MixerHeard>,
+    share: Option<freemix.protocol.MixerShareStrip>) -> str {
     let out = "strip ${s.input.value} name=${remote_clean(std.json.encode(s.name))}"
     if !s.label.is_empty() { out.push(" label=${remote_clean(std.json.encode(s.label))}") }
     if s.group is .Some(group) { out.push(" group=${group}") }
@@ -247,8 +258,18 @@ priv fn mixer_strip_text(s: freemix.protocol.MixerStripState, heard: Option<free
         if row.group { out.push(" group-mute=on") }
         out.push(" still-heard=${if row.places.is_empty() { "-" } else { std.text.join(row.places, ",") }}")
     }
+    // Gain sharing turns a microphone down behind its fader.
+    if share is .Some(row) {
+        out.push(" mic-group=${row.number}")
+        if row.now is .Some(now) { out.push(" shared-gain=${freemix.routing.channel_patch_gain_text(now.gain_millidb)}") }
+        out.push(" mic=${row.state()}")
+    }
     out.push(" follow=${remote_flag(s.follow_video)} pan=${mixer_percent(s.pan_bp)} balance=${mixer_percent(s.balance_bp)}")
     out.push(" delay=${s.delay_samples} master=${remote_flag(s.master_send)}")
+    if s.levels is .Some(l) {
+        out.push(" master-level=${freemix.routing.channel_patch_gain_text(l.master_millidb)}")
+        out.push(" input-gain=${freemix.routing.channel_patch_gain_text(l.left_millidb)},${freemix.routing.channel_patch_gain_text(l.right_millidb)}")
+    }
     let sends: Vec<str> = []
     for i in 0..s.sends.len() {
         let send = s.sends[i]
@@ -263,7 +284,7 @@ priv fn mixer_strip_text(s: freemix.protocol.MixerStripState, heard: Option<free
 /// The desk, or one of its strips. Gains are in dB, pan in percent.
 priv fn mixer_text(view: freemix.protocol.MixerDeskView, only: Option<freemix.protocol.WireInputId>) -> str {
     let out = ""
-    for s in view.strips { if only.is_none() || only == .Some(s.input) { out.push(mixer_strip_text(s, view.heard_row(s.input))) } }
+    for s in view.strips { if only.is_none() || only == .Some(s.input) { out.push(mixer_strip_text(s, view.heard_row(s.input), view.share_row(s.input))) } }
     if only.is_some() { return out }
     for b in view.buses {
         out.push("bus ${b.bus.value} name=${remote_clean(std.json.encode(b.name))} gain=${freemix.routing.channel_patch_gain_text(b.gain_millidb)} mute=${remote_flag(b.muted)}\n")
@@ -278,5 +299,6 @@ priv fn mixer_text(view: freemix.protocol.MixerDeskView, only: Option<freemix.pr
         out.push(" strips=${if strips.is_empty() { "-" } else { std.text.join(strips, ",") }}${if g.parent is .Some(p) { " under=${p}" } else { "" }}\n")
     }
     if view.master is .Some(m) { out.push("master gain=${freemix.routing.channel_patch_gain_text(m.gain_millidb)} mute=${remote_flag(m.muted)}\n") }
+    if view.ceilings is .Some(rows) { out.push(ceiling_rows_text(rows, "ceiling ")) }
     out
 }

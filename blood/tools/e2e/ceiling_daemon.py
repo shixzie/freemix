@@ -1,5 +1,5 @@
 """See ceiling_daemon.sh."""
-import array, glob, json, math, os, random, re, signal, socket, subprocess, sys, time, wave
+import array, glob, json, math, os, random, re, signal, socket, subprocess, sys, time, urllib.request, wave
 
 BIN, WORK, OPERATOR, VIEWER = (os.environ[k] for k in ("FM_BIN", "FM_WORK", "OPERATOR", "VIEWER"))
 RATE, PART = 48000, 3
@@ -42,7 +42,6 @@ def peak(path, track=0):
 
 
 def get(port, token, path):
-    import urllib.request
     q = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), headers={"Authorization": "Bearer " + token})
     return json.load(urllib.request.urlopen(q, timeout=10))
 
@@ -66,7 +65,7 @@ def run(name, sounds, limit=None, forget=False, file="take.mp4", more=()):
     with open(show + "/project.json") as f:
         whole = json.load(f)
     p = whole["project"]
-    check("%s: a new show has a ceiling for streams and recordings" % name, len(p.get("output_ceilings", [])) == 2, p.get("output_ceilings"))
+    check("%s: a new show has a ceiling for streams, recordings and replay clips" % name, len(p.get("output_ceilings", [])) == 3, p.get("output_ceilings"))
     if forget:
         del p["output_ceilings"]
     one = next(i for i in p["inputs"] if i["id"]["value"] == 1)
@@ -101,6 +100,13 @@ def run(name, sounds, limit=None, forget=False, file="take.mp4", more=()):
                 break
         check("%s: the daemon plays all of it" % name, d.poll() is None and state is not None and row and row["samples"] > seconds * RATE, open(root + "/log").read()[-600:] if d.poll() is not None else "")
         state = row
+        # A finished file with a ceiling is read once more.
+        q = urllib.request.Request("http://127.0.0.1:%d/api/record/stop" % port, b"{}", {"Authorization": "Bearer " + OPERATOR, "Content-Type": "application/json"})
+        urllib.request.urlopen(q, timeout=10).read()
+        end, state["decoded"] = time.time() + (4 if forget else 60), None
+        while time.time() < end and not state["decoded"]:
+            time.sleep(0.5)
+            state["decoded"] = next(o for o in get(port, OPERATOR, "/api/media/status")["destinations"] if o["kind"] == "recorder").get("decoded")
     finally:
         if d.poll() is None:
             d.send_signal(signal.SIGTERM)
@@ -124,10 +130,15 @@ for n in range(1, int(os.environ.get("FM_RUNS", "3")) + 1):
         check("%s: and the limiter was at work, not the volume" % name, found > ceiling - 0.3, "%.2f dBTP" % found)
         says = row["loudness"]["max_true_peak_dbtp"]
         check("%s: the daemon's own meter agrees" % name, abs(says - found) <= 0.15, "%.2f and %.2f dBTP" % (says, found))
-        print("info %s: after AAC the peaks are %.2f dBTP in the MP4 and %.2f dBTP in the stream" % (name, peak(mp4), peak(hls)))
+        after = peak(mp4)
+        print("info %s: after AAC the peaks are %.2f dBTP in the MP4 and %.2f dBTP in the stream" % (name, after, peak(hls)))
+        told = row["decoded"]
+        check("%s: the daemon reads the finished MP4 again and finds the same peak" % name, told and told["files"] == 1 and told["unread"] == 0 and abs(told["highest_dbtp"] - after) <= 0.1, told)
+        check("%s: and says whether it is over the ceiling" % name, told["over"] == (after > ceiling + 0.15), "%s over, %.2f dBTP" % (told["over"], after))
     row, wav, _, _ = run("old-%d" % n, sounds, forget=True)
     found = peak(wav)
     check("old-%d: a project without the setting sounds as before, with no limiter" % n, found > 1.0 and "ceiling_millidb" not in row, "%.2f dBTP" % found)
+    check("old-%d: and its recording is not read again" % n, not row["decoded"], row["decoded"])
 TITLE = "M\u00fcller, clean"
 _, wav, mkv, _ = run("tracks", sounds, file="take.mkv", more=("--record-track", TITLE + "=strip:1", "--record-track-codec", "pcm", "--allow-record-strip", "1"))
 rows = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=channels:stream_tags=title", "-of", "json", mkv], capture_output=True, check=True).stdout)["streams"]

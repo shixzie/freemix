@@ -105,12 +105,12 @@ test "contract joins fail closed on drift, uncovered phases, duplicate rows and 
         if n == 8 {
             let p = toml.parse(source)?
             let r = toml.parse(ledger)?
-            assert (try report(p, r, spec, index, false)).is_err()
+            assert (try report(p, r, spec, .None, index, false)).is_err()
         }
     }
     let p = toml.parse(source)?
     let valid = toml.parse(ledger)?
-    let matrix = report(p, valid, spec, index, true)?
+    let matrix = report(p, valid, spec, .None, index, true)?
     assert matrix.contains("pkgs/model/cases.blood#L2")
     for invalid in [
         std.text.replace(ledger, "IN-009", "IN-001"),
@@ -121,6 +121,77 @@ test "contract joins fail closed on drift, uncovered phases, duplicate rows and 
         std.text.replace(ledger, "\"model\"", "\"certified\""),
     ] {
         let bad = toml.parse(invalid)?
-        assert (try report(p, bad, spec, index, false)).is_err()
+        assert (try report(p, bad, spec, .None, index, false)).is_err()
+    }
+}
+
+priv fn fields(id: str, phase: i64, needed: str) -> str {
+    "id = \"${id}\"\nphase = ${phase}\npriority = \"P3\"\nowner = \"workstream\"\nkind = \"adapter\"\nstatus = \"planned\"\ndependencies = [${needed}]\ncapability_profiles = [\"hd\"]\ntests = [\"accept\"]\nsubstitution_policy = \"equivalent-behavior-allowed\"\n"
+}
+
+/// The coverage page, or why it is refused.
+priv fn outcome(parity: toml.Value, spec: str, index: Index, contract: str, page: str, ledger: str) -> str fails { Invalid } {
+    let rows = toml.parse(ledger) catch { _ => fail Invalid { detail: "the ledger is no TOML" } }
+    let added = toml.parse(contract) catch { _ => fail Invalid { detail: "the contract is no TOML" } }
+    report(parity, rows, spec, .Some(Extension { contract: added, spec: page.clone() }), index, true) catch { e => e.detail }
+}
+
+test "extension rows obey the contract's rules, are counted apart and never take a product ID" {
+    let spec = ""
+    let source = "schema_version = 3\n[registry]\nprofiles = [\"hd\"]\nworkstreams = [\"workstream\"]\n"
+    let ledger = "schema_version = 1\n"
+    let tests: Map<str, Declaration> = Map.new()
+    tests.insert("freemix.model#case", Declaration { member: "pkgs/model", file: "pkgs/model/cases.blood#L2", name: "freemix.model.case" })
+    let index = Index { packages: Map.new(), tests }
+    let head = "[[features]]\nstatus = \"blocked\"\ngap = \"Build it\"\nevidence = [\"freemix.model#case\"]\ncapability = \"Camera\"\nacceptance = \"Hot plug\"\n[features.contract]\n"
+    for n in 1..=9 {
+        let row = fields("IN-00${n}", n.to_i64(), "")
+        source.push("[[features]]\n${row}")
+        ledger.push("${head}${row}")
+        spec.push("| IN-00${n} | P3 | Camera | Hot plug |\n")
+    }
+    let parity = toml.parse(source)?
+    let plain = report(parity, toml.parse(ledger)?, spec, .None, index, true)?
+    assert plain.starts_with("# Blood coverage: 9 features, 0 packages\n") && !plain.contains("Extension")
+
+    let one = fields("VJ-001", 9, "\"IN-001\", \"VJ-002\"")
+    let two = fields("VJ-002", 9, "")
+    let contract = "schema_version = 3\n[[tests]]\nid = \"accept\"\nstate = \"planned\"\n[[features]]\n${one}[[features]]\n${two}"
+    let page = "Words.\n\n| ID | Pri | Capability | Acceptance |\n|---|---:|---|---|\n| VJ-001 | P3 | Camera | Hot plug |\n| VJ-002 | P3 | Camera | Hot plug |\n"
+    let both = "${ledger}${head}${one}${head}${two}"
+    let text = outcome(parity, spec, index, contract, page, both)?
+    assert text.starts_with("# Blood coverage: 9 contract, 2 extension features, 0 packages\n")
+    assert text.contains("| 9 | 0 | 0 | 0 | 1 | 1 |\n") && text.contains("| 0 | 0 | 0 | 2 | 2 |\n")
+    let parts = text.split("## Extension")
+    assert parts.len() == 2 && !parts[0].contains("VJ-") && !parts[1].contains("| IN-00")
+
+    assert outcome(parity, spec, index, contract, page, ledger)? == "missing roadmap ID: VJ-001"
+    assert outcome(parity, spec, index, contract, page, "${both}${head}${two}")? == "unknown or duplicate roadmap ID: VJ-002"
+    assert outcome(parity, spec, index, contract.replace("VJ-002", "IN-002"), page.replace("VJ-002", "IN-002"), both.replace("VJ-002", "IN-002"))?.contains("IN-002: the extension uses an ID of the product contract")
+    assert outcome(parity, spec, index, contract.replace("\"IN-001\"", "\"IN-010\""), page, both)? == "VJ-001: unknown dependency IN-010"
+    assert outcome(parity, spec, index, contract.replace("\"IN-001\"", "\"VJ-001\""), page, both)? == "VJ-001: unknown dependency VJ-001"
+    assert outcome(parity, spec, index, contract, page.replace("VJ-002 | P3 | Camera", "VJ-002 | P3 | Camera 2"), both)? == "VJ-002: specification mismatch"
+    assert outcome(parity, spec, index, contract, "${page}| VJ-003 | P3 | Camera | Hot plug |\n", both)? == "extra specification rows"
+    assert outcome(parity, spec, index, contract, page, "${ledger}${head}${one}${head.replace("#case", "#ghost")}${two}")? == "VJ-002: unknown package or test: freemix.model#ghost"
+    assert outcome(parity, spec, index, contract, page, "${ledger}${head}${one}${head}${two.replace("[\"hd\"]", "[]")}")? == "VJ-002: changed capability_profiles"
+    assert outcome(parity, spec, index, contract.replace("\"workstream\"", "\"nobody\""), page, both)?.contains("unknown owner nobody")
+    assert outcome(parity, spec, index, contract.replace("\"hd\"", "\"uhd\""), page, both)?.contains("unknown profile uhd")
+    assert outcome(parity, spec, index, contract.replace("[\"accept\"]", "[\"other\"]"), page, both)?.contains("undeclared test other")
+    assert outcome(parity, spec, index, contract.replace("\"adapter\"", "\"wish\""), page, both)?.contains("the product contract has no kind wish")
+    assert outcome(parity, spec, index, contract.replace("schema_version = 3", "schema_version = 2"), page, both)?.contains("schema version")
+    assert (try report(parity, toml.parse(both)?, spec, .None, index, true)).is_err()
+    let leaning = toml.parse(source.replace("id = \"IN-009\"\nphase = 9\npriority = \"P3\"\nowner = \"workstream\"\nkind = \"adapter\"\nstatus = \"planned\"\ndependencies = []", "id = \"IN-009\"\nphase = 9\npriority = \"P3\"\nowner = \"workstream\"\nkind = \"adapter\"\nstatus = \"planned\"\ndependencies = [\"VJ-001\"]"))?
+    let leant = try report(leaning, toml.parse(both)?, spec, .Some(Extension { contract: toml.parse(contract)?, spec: page }), index, true)
+    assert leant is .Err(e) && e.detail == "IN-009: unknown dependency VJ-001"
+}
+
+test "the extension needs both of its files or neither" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("r/blood")?
+        assert extension("r")? is .None
+        std.sys.Fs.write_atomic("r/blood/extension.toml", b"schema_version = 3\n")?
+        assert (try extension("r")) is .Err(e) && e.detail.contains("no blood/extension.md")
+        std.sys.Fs.write_atomic("r/blood/extension.md", b"Words\n")?
+        assert extension("r")? is .Some(_)
     }
 }

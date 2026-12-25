@@ -20,6 +20,8 @@ priv enum BandWork {
     /// A frame whose signal is the one that `by` grades.
     ReadGraded { job: view ReadJob, frame: view freemix.types.RawVideo, by: view freemix.color.CompiledGrade }
     Paint { layer: freemix.compositor.LayerSpec, from: view freemix.compositor.FloatPicture, gain: f32, height: u64 }
+    /// `Paint` of a layer at its own size and place that is clear outside these lines.
+    PaintLines { layer: freemix.compositor.LayerSpec, from: view freemix.compositor.FloatPicture, gain: f32, height: u64, top: u64, bottom: u64 }
     Under { color: [f32; 4], gain: f32 }
     Opaque
     Dim(f32)
@@ -27,6 +29,8 @@ priv enum BandWork {
     ToLight(freemix.color.FloatSignal)
     Grade { by: view freemix.color.CompiledGrade, signal: freemix.color.FloatSignal }
     DeepGrade { by: view freemix.color.DeepGrade, lut: view freemix.color.LutTable, signal: freemix.color.FloatSignal }
+    /// Not a picture: the table of a grade, `edge` nodes to a row.
+    Bake { by: view freemix.color.DeepGrade, lut: view freemix.color.LutTable, plan: view freemix.color.GradeBake }
     Mix { plan: freemix.compositor.TransitionPlan, to: view freemix.compositor.FloatPicture }
     Slide { plan: freemix.compositor.TransitionPlan, from: view freemix.compositor.FloatPicture, to: view freemix.compositor.FloatPicture }
     Move { kind: freemix.compositor.FloatMove, from: view freemix.compositor.FloatPicture, to: view freemix.compositor.FloatPicture, num: u32, den: u32 }
@@ -49,6 +53,11 @@ priv enum CodeWork {
     /// Every pixel alone, so the cut into bands cannot be seen.
     Grade { by: view freemix.color.CompiledGrade }
     DeepGrade { by: view freemix.color.DeepGrade, lut: view freemix.color.LutTable }
+    /// Single pixels of another picture, see layer_parts.blood.
+    Pick { from: view Vec<u8>, cols: view Vec<u64>, rows: view Vec<u64> }
+    /// Not a picture: which cells of a grade's table are too far off.
+    BakeMarks { by: view freemix.color.DeepGrade, lut: view freemix.color.LutTable, plan: view freemix.color.GradeBake, table: view Vec<f32>, seen: view Vec<u32>, whole: bool }
+    Baked { by: view freemix.color.DeepGrade, lut: view freemix.color.LutTable, plan: view freemix.color.GradeBake, table: view Vec<f32>, marks: view Vec<u8> }
     /// Packed pixels.
     Packed { job: view WriteJob, from: view freemix.compositor.FloatPicture }
     /// Two lines of luma and their line of chroma, one after the other.
@@ -183,6 +192,12 @@ priv fn band_rows(work: BandWork, width: u64, row: u64, mut band: [f32]) -> bool
         .ReadGraded { job, frame, by } => return read_graded(job, frame, by, row, mut band)
         .Paint { layer, from, gain, height } =>
             return (try freemix.compositor.paint_float_layer(mut band, width, height, row, layer, from, gain)).is_ok()
+        .PaintLines { layer, from, gain, height, top, bottom } => {
+            let first = std.num.max(row, top)
+            let end = std.num.min(row + band.len() / line, bottom)
+            if first >= end { return true }
+            return (try freemix.compositor.paint_float_layer(mut band[(first - row) * line..(end - row) * line], width, height, first, layer, from, gain)).is_ok()
+        }
         .Under { color, gain } => freemix.compositor.float_under(mut band, color, gain)
         .Opaque => freemix.compositor.float_opaque(mut band)
         .Dim(keep) => freemix.compositor.float_dim(mut band, keep)
@@ -190,6 +205,7 @@ priv fn band_rows(work: BandWork, width: u64, row: u64, mut band: [f32]) -> bool
         .ToSignal(signal) => for y in 0..band.len() / line { signal.encode_row(mut band[y * line..(y + 1) * line]) }
         .ToLight(signal) => for y in 0..band.len() / line { signal.decode_row(mut band[y * line..(y + 1) * line]) }
         .Grade { by, signal } => for y in 0..band.len() / line { by.apply_working_row(signal, mut band[y * line..(y + 1) * line]) }
+        .Bake { by, lut, plan } => by.bake_rows(lut, plan, row, mut band)
         .DeepGrade { by, lut, signal } => for y in 0..band.len() / line { by.apply_working_row(lut, signal, mut band[y * line..(y + 1) * line]) }
         .Mix { plan, to } => freemix.compositor.float_mix_band(plan, to, mut band, row)
         .Slide { plan, from, to } => freemix.compositor.float_slide_band(plan, from, to, mut band, row)
@@ -252,7 +268,7 @@ priv fn read_rows(job: ReadJob, f: freemix.types.RawVideo, row: u64, mut band: [
         }
         last = .Some(sy)
         if job.deep is .Some(reader) {
-            reader.read_row(f.data[sy * sw * 8..(sy + 1) * sw * 8], r.x, r.width, mut band[at..at + stride])
+            deep_line(reader, f, sy, true, r.x, r.width, mut band[at..at + stride])
         } else if job.order is .Some(bytes) {
             for x in 0..job.width {
                 let from = (sy * sw + r.x + std.num.min(x * r.width / job.width, r.width - 1)) * 4
@@ -276,10 +292,25 @@ priv fn read_rows(job: ReadJob, f: freemix.types.RawVideo, row: u64, mut band: [
     }
 }
 
+/// Line `y` of a deep picture, as light or as its own signal.
+priv fn deep_line(reader: freemix.color.DeepReader, f: freemix.types.RawVideo, y: u64, light: bool, start: u64, span: u64, mut row: [f32]) {
+    let (w, h) = (f.format.dims.width, f.format.dims.height)
+    if f.format.pixel is .P010 | .P210 {
+        let half = f.format.pixel == .P010
+        let (line, base) = ((w + 1) / 2 * 4, w * h * 2)
+        let near = if half { y / 2 } else { y }
+        // The line of chroma on the other side, or the same at the edges.
+        let far = if !half { y } else if y % 2 == 1 { std.num.min(near + 1, (h + 1) / 2 - 1) } else if near > 0 { near - 1 } else { near }
+        reader.planar_row(light, f.data[y * w * 2..(y + 1) * w * 2], f.data[base + near * line..base + (near + 1) * line],
+            f.data[base + far * line..base + (far + 1) * line], start, span, mut row)
+    } else if light { reader.read_row(f.data[y * w * 8..(y + 1) * w * 8], start, span, mut row) }
+    else { reader.signal_row(f.data[y * w * 8..(y + 1) * w * 8], start, span, mut row) }
+}
+
 /// `read_rows` and then the grade, without going through light in between.
 priv fn read_graded(job: ReadJob, f: freemix.types.RawVideo, by: freemix.color.CompiledGrade, row: u64, mut band: [f32]) -> bool {
     let .Some(reader) = job.deep else { return false }
-    let (line, stride, r) = (f.format.dims.width * 8, job.width * 4, job.area)
+    let (stride, r) = (job.width * 4, job.area)
     let last: Option<u64> = .None
     for n in 0..band.len() / stride {
         let sy = r.y + std.num.min((row + n) * r.height / job.height, r.height - 1)
@@ -289,7 +320,7 @@ priv fn read_graded(job: ReadJob, f: freemix.types.RawVideo, by: freemix.color.C
             continue
         }
         last = .Some(sy)
-        reader.signal_row(f.data[sy * line..(sy + 1) * line], r.x, r.width, mut band[at..at + stride])
+        deep_line(reader, f, sy, false, r.x, r.width, mut band[at..at + stride])
         by.apply_signal_row(job.signal, mut band[at..at + stride])
     }
     true
@@ -310,6 +341,9 @@ priv fn band_codes(work: CodeWork, piece: u64, first: u64, mut band: [u8]) -> bo
     match work {
         .Grade { by } => by.apply_rgba8_in_place(mut band)
         .DeepGrade { by, lut } => by.apply_rgba8(lut, mut band)
+        .Pick { from, cols, rows } => pick_rows(from.view_of(), cols.view_of(), rows.view_of(), first, mut band)
+        .BakeMarks { by, lut, plan, table, seen, whole } => by.bake_marks(lut, plan, table.view_of(), first, seen.view_of(), whole, mut band)
+        .Baked { by, lut, plan, table, marks } => by.apply_baked(lut, plan, table.view_of(), marks.view_of(), mut band)
         .Packed { job, from } => {
             let stride = from.width * 4
             let mapped = !(job.tone_map is .None)

@@ -1,0 +1,141 @@
+namespace freemix.streamdeck
+
+// The picture of a key: the input's name on the colour of its tally, drawn by
+// FreeMix's own text code. No picture of the maker's is used.
+
+pub struct DeckPainter {
+    priv model: DeckModel
+    priv assets: freemix.titles.TitleAssets
+    /// None: this size cannot be drawn, and keys show their colour only.
+    priv text: Option<freemix.titles.WallLabelPainter>
+}
+
+priv const TILE_LINES: u64 = 3
+
+/// `font`: a font file. Without one, or with a broken one, the built-in letters are used.
+pub fn DeckPainter.new(model: DeckModel, move font: Vec<u8>) -> DeckPainter {
+    let assets = freemix.titles.TitleAssets.empty()
+    // lint-ignore silent_try_discard -- documented above: a font that cannot be read leaves the built-in letters
+    if !font.is_empty() { let _ = try assets.add_font("deck", .Regular, move font) }
+    let text = freemix.titles.WallLabelPainter.with_builtin(assets, (model.side() / 5).to_u32())
+    DeckPainter { model, assets: move assets, text: .Some(move text) }
+}
+
+priv fn tile_colors(color: DeckColor) -> ([u8; 3], [u8; 3]) {
+    match color {
+        .Dark => ([24u8, 26, 30], [210u8, 214, 220])
+        .Preview => ([0u8, 120, 48], [255u8, 255, 255])
+        .Program => ([196u8, 16, 24], [255u8, 255, 255])
+        .Lit => ([224u8, 150, 0], [0u8, 0, 0])
+    }
+}
+
+/// The lines of a name: broken at spaces, as many to a line as fit.
+priv fn DeckPainter.lines(mut p: DeckPainter, text: str) -> Vec<freemix.titles.WallLabelMask> {
+    let out: Vec<freemix.titles.WallLabelMask> = []
+    let .Some(painter) = p.text.take() else { return out }
+    let room = p.model.side() - 6
+    let line: str = ""
+    let words: Vec<str> = []
+    for word in std.text.split(text, " ") { if !word.is_empty() { words.push(word.clone()) } }
+    let i: u64 = 0
+    while i < words.len() {
+        // The last line takes all that is left, and is cut there.
+        if out.len() + 1 == TILE_LINES {
+            line = std.text.join(words.view_of()[i..words.len()].to_vec(), " ")
+            break
+        }
+        let longer: str = if line.is_empty() { words[i].clone() } else { "${line} ${words[i]}" }
+        if line.is_empty() || !painter.draw(p.assets, longer, room).shortened { line = move longer; i += 1; continue }
+        out.push(painter.draw(p.assets, line, room))
+        line = ""
+    }
+    if !line.is_empty() { out.push(painter.draw(p.assets, line, room)) }
+    p.text = .Some(move painter)
+    out
+}
+
+/// Upright, three bytes to a pixel.
+pub fn DeckPainter.tile(mut p: DeckPainter, text: str, color: DeckColor) -> Vec<u8> {
+    let side = p.model.side()
+    let (back, ink) = tile_colors(color)
+    let out: Vec<u8> = Vec.filled(side * side * 3, 0u8)
+    for i in 0..side * side { for c in 0..3u64 { out[i * 3 + c] = back[c] } }
+    let lines = p.lines(text)
+    let tall: u64 = 0
+    for line in lines { tall += line.height }
+    let top = if tall < side { (side - tall) / 2 } else { 0 }
+    for line in lines {
+        let left = if line.width < side { (side - line.width) / 2 } else { 0 }
+        for y in 0..line.height {
+            if top + y >= side { break }
+            for x in 0..std.num.min(line.width, side - left) {
+                let share = line.coverage[y * line.width + x].to_u32()
+                if share == 0 { continue }
+                let at = ((top + y) * side + left + x) * 3
+                for c in 0..3u64 { out[at + c] = ((ink[c].to_u32() * share + back[c].to_u32() * (255 - share) + 127) / 255).to_u8() }
+            }
+        }
+        top += line.height
+    }
+    out
+}
+
+/// Turns an upright tile as the model wants it: half round for the fifteen and
+/// thirty-two keys, not at all for the Plus. The Mini wants rows and columns
+/// exchanged: Elgato's page says a quarter turn clockwise, but both open
+/// projects also mirror it.
+priv fn tile_turned(m: DeckModel, tile: [u8]) -> Vec<u8> {
+    if m is .Plus { return tile.to_vec() }
+    let side = m.side()
+    let out: Vec<u8> = Vec.filled(tile.len, 0u8)
+    for y in 0..side {
+        for x in 0..side {
+            let from = if m is .Mini { x * side + y } else { (side - 1 - y) * side + side - 1 - x }
+            for c in 0..3u64 { out[(y * side + x) * 3 + c] = tile[from * 3 + c] }
+        }
+    }
+    out
+}
+
+priv fn put_u32(mut out: Vec<u8>, at: u64, value: u64) { for i in 0..4u64 { out[at + i] = ((value >> (8 * i)) & 0xFF).to_u8() } }
+
+/// 24 bits, the bottom row first. Every side here is a multiple of four.
+priv fn tile_bmp(side: u64, tile: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(54 + tile.len, 0u8)
+    out[0] = 'B'
+    out[1] = 'M'
+    put_u32(mut out, 2, out.len())
+    put_u32(mut out, 10, 54)
+    put_u32(mut out, 14, 40)
+    put_u32(mut out, 18, side)
+    put_u32(mut out, 22, side)
+    out[26] = 1
+    out[28] = 24
+    put_u32(mut out, 34, tile.len)
+    put_u32(mut out, 38, 3_780)
+    put_u32(mut out, 42, 3_780)
+    for y in 0..side {
+        for x in 0..side {
+            let from = ((side - 1 - y) * side + x) * 3
+            let to = 54 + (y * side + x) * 3
+            for c in 0..3u64 { out[to + c] = tile[from + 2 - c] }
+        }
+    }
+    out
+}
+
+/// A tile as the model takes it: turned, and as JPEG or BMP.
+pub fn deck_picture(m: DeckModel, tile: [u8]) -> Vec<u8> {
+    let side = m.side()
+    if tile.len != side * side * 3 { return [] }
+    let turned = tile_turned(m, tile)
+    if m.old() { return tile_bmp(side, turned.view_of()) }
+    let pixels: Vec<u8> = Vec.with_capacity(side * side * 4)
+    for i in 0..side * side {
+        for c in 0..3u64 { pixels.push(turned[i * 3 + c]) }
+        pixels.push(255)
+    }
+    // lint-ignore silent_catch -- the size and quality are constants that the encoder takes; an empty picture sends no report
+    image.jpeg_encode(image.Image { w: side.to_u32(), h: side.to_u32(), pixels }, 92) catch { _ => [] }
+}

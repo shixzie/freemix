@@ -116,7 +116,7 @@ priv fn xpath_has_whitespace(expression: str) -> bool {
 priv fn parse_step_head(segment: str) -> str {
     let i: u64 = 0u64
     while i < segment.len() {
-        if std.text.byte(segment, i) == '[' { return segment[0..i].clone() }
+        if std.text.byte(segment, i) == '[' { return freemix.types.text_between(segment, 0, i) }
         i += 1u64
     }
     segment.clone()
@@ -126,7 +126,7 @@ priv fn parse_test(segment: str) -> XTest fails { XPathError } {
     let head = parse_step_head(segment)
     if head == "text()" { return .Text }
     if head.len() > 0u64 && std.text.byte(head, 0u64) == '@' {
-        let rest = head[1u64..head.len()].clone()
+        let rest = freemix.types.text_between(head, 1u64, head.len())
         if rest == "*" { return .Attribute(.None) }
         if valid_xpath_name(rest.clone()) { return .Attribute(.Some(rest)) }
         fail XPathError.InvalidStep
@@ -153,22 +153,22 @@ priv fn parse_predicate(segment: str) -> Option<XPredicate> fails { XPathError }
             if segment.len() == 0u64 || std.text.byte(segment, segment.len() - 1u64) != ']' {
                 fail XPathError.InvalidPredicate
             }
-            let body = segment[start + 1u64..segment.len() - 1u64].clone()
+            let body = freemix.types.text_between(segment, start + 1u64, segment.len() - 1u64)
             if body.len() == 0u64 { fail XPathError.InvalidPredicate }
             if find_char_from(body, '[', 0u64).is_some() || find_char_from(body, ']', 0u64).is_some() {
                 fail XPathError.InvalidPredicate
             }
             if std.text.byte(body, 0u64) == '@' {
-                let attr = body[1u64..body.len()].clone()
+                let attr = freemix.types.text_between(body, 1u64, body.len())
                 match find_char_from(attr, '=', 0u64) {
                     .Some(eq) => {
-                        let name = attr[0..eq].clone()
-                        let raw_value = attr[eq + 1u64..attr.len()].clone()
+                        let name = freemix.types.text_between(attr, 0, eq)
+                        let raw_value = freemix.types.text_between(attr, eq + 1u64, attr.len())
                         if raw_value.len() < 2u64 { fail XPathError.InvalidPredicate }
                         let q = std.text.byte(raw_value, 0u64)
                         if q != '\'' && q != '"' { fail XPathError.InvalidPredicate }
                         if std.text.byte(raw_value, raw_value.len() - 1u64) != q { fail XPathError.InvalidPredicate }
-                        let value = raw_value[1u64..raw_value.len() - 1u64].clone()
+                        let value = freemix.types.text_between(raw_value, 1u64, raw_value.len() - 1u64)
                         if !valid_xpath_name(name.clone()) { fail XPathError.InvalidPredicate }
                         return .Some(.AttributeEquals(name, value))
                     }
@@ -199,11 +199,11 @@ priv fn parse_xpath(expression: str) -> (bool, Vec<XStep>) fails { XPathError } 
     if expression.len() >= 2u64 && std.text.byte(expression, 0u64) == '/' && std.text.byte(expression, 1u64) == '/' {
         absolute = false
         axis = .Descendant
-        rest = expression[2u64..expression.len()].clone()
+        rest = freemix.types.text_between(expression, 2u64, expression.len())
     } else if std.text.byte(expression, 0u64) == '/' {
         absolute = true
         axis = .Child
-        rest = expression[1u64..expression.len()].clone()
+        rest = freemix.types.text_between(expression, 1u64, expression.len())
     } else {
         absolute = false
         axis = .Child
@@ -218,7 +218,7 @@ priv fn parse_xpath(expression: str) -> (bool, Vec<XStep>) fails { XPathError } 
             .Some(i) => i
             .None => rest.len()
         }
-        let segment = rest[0..end].clone()
+        let segment = freemix.types.text_between(rest, 0, end)
         if segment.len() == 0u64 { fail XPathError.Empty }
         let chosen_probe = parse_test(segment.clone())?
         match chosen_probe {
@@ -232,13 +232,13 @@ priv fn parse_xpath(expression: str) -> (bool, Vec<XStep>) fails { XPathError } 
         steps.push(XStep { axis, probe: chosen_probe, predicate })
         if steps.len() > MAX_XPATH_STEPS { fail XPathError.TooManySteps }
         if end >= rest.len() { break }
-        let tail = rest[end..rest.len()].clone()
+        let tail = freemix.types.text_between(rest, end, rest.len())
         if tail.len() >= 2u64 && std.text.byte(tail, 0u64) == '/' && std.text.byte(tail, 1u64) == '/' {
             axis = .Descendant
-            rest = tail[2u64..tail.len()].clone()
+            rest = freemix.types.text_between(tail, 2u64, tail.len())
         } else if std.text.byte(tail, 0u64) == '/' {
             axis = .Child
-            rest = tail[1u64..tail.len()].clone()
+            rest = freemix.types.text_between(tail, 1u64, tail.len())
         } else {
             fail XPathError.InvalidStep
         }

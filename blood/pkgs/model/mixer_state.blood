@@ -45,11 +45,40 @@ pub struct MixerDspOverride {
     pub limiter_ceiling_millidb: i32 = -1_000
 }
 
+pub const MAX_STRIP_INPUT_GAIN_MILLIDB: i32 = 24_000
+
+/// How loud a strip goes to Master, and its gain before the processing.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MixerStripLevels {
+    pub master_millidb: i32 = 0
+    pub left_millidb: i32 = 0
+    pub right_millidb: i32 = 0
+}
+
+impl std.Default for MixerStripLevels {
+    fn default() -> Self { MixerStripLevels {} }
+}
+
+pub fn MixerStripLevels.is_unity(l: MixerStripLevels) -> bool { l.master_millidb == 0 && l.left_millidb == 0 && l.right_millidb == 0 }
+
+pub fn MixerStripLevels.in_range(l: MixerStripLevels) -> bool {
+    let most = MAX_STRIP_INPUT_GAIN_MILLIDB
+    l.master_millidb >= BUS_SEND_MIN_LEVEL_MILLIDB && l.master_millidb <= BUS_SEND_MAX_LEVEL_MILLIDB
+        && l.left_millidb >= -most && l.left_millidb <= most && l.right_millidb >= -most && l.right_millidb <= most
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MixerInputLevels {
+    pub input: freemix.types.InputId
+    pub levels: MixerStripLevels = MixerStripLevels {}
+}
+
 @derive(Eq, Show, std.Json)
 pub struct MixerState {
     @std.Json(omit_empty: true) pub master: Option<MixerFader> = Option.None
     @std.Json(omit_empty: true) pub buses: Vec<MixerBusFader> = []
     @std.Json(omit_empty: true) pub dsp: Vec<MixerDspOverride> = []
+    @std.Json(omit_empty: true) pub levels: Vec<MixerInputLevels> = []
 }
 
 impl std.Default for MixerState {
@@ -57,7 +86,7 @@ impl std.Default for MixerState {
 }
 
 pub fn MixerState.is_empty(state: MixerState) -> bool {
-    state.master.is_none() && state.buses.is_empty() && state.dsp.is_empty()
+    state.master.is_none() && state.buses.is_empty() && state.dsp.is_empty() && state.levels.is_empty()
 }
 
 priv fn check_mixer_fader(fader: MixerFader, field: str) fails { ModelError } {
@@ -82,6 +111,17 @@ pub fn MixerState.validate(state: MixerState) -> () fails { ModelError } {
         check_mixer_fader(row.fader, "mixer_state.buses")?
         for j in 0..i {
             if state.buses[j].bus == row.bus { fail ModelError.DuplicateId { what: "mixer_state.buses", id: row.bus.value } }
+        }
+    }
+    if state.levels.len() > MAX_MIXER_STATE_ROWS {
+        fail ModelError.TooMany { what: "mixer_state.levels", count: state.levels.len(), maximum: MAX_MIXER_STATE_ROWS }
+    }
+    for i in 0..state.levels.len() {
+        let row = state.levels[i]
+        if row.input.value == 0 { fail ModelError.InvalidId { value: 0 } }
+        if !row.levels.in_range() { fail ModelError.OutOfRange { field: "mixer_state.levels" } }
+        for j in 0..i {
+            if state.levels[j].input == row.input { fail ModelError.DuplicateId { what: "mixer_state.levels", id: row.input.value } }
         }
     }
     for i in 0..state.dsp.len() {

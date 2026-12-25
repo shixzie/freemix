@@ -1,0 +1,125 @@
+namespace freemixd_main
+
+// `--vmix-files DIR`: the only folder that vMix functions write to. A client
+// names a file, never a place, and no file is written over. The show thread
+// draws a picture; a statistics worker encodes and writes it.
+
+pub const VMIX_FILES_HELP: str = "  --vmix-files DIR               let the vMix functions Snapshot, SnapshotInput, ListExport and\n                                WriteDurationToRecordingLog write into this existing absolute folder\n                                outside every project. Clients name only the file; none is written over.\n                                Needs --vmix-listen or --vmix-http-listen\n"
+
+priv const VMIX_FILES_OPTION: str = "--vmix-files"
+/// The durations of a year of shows fit in this.
+priv const MAX_DURATION_LOG_BYTES: u64 = 1_048_576
+
+pub struct StationFile { name: str, body: StationFileBody }
+
+pub enum StationFileBody {
+    Picture(freemix.types.RawVideo)
+    Text(str)
+    Line(str)
+}
+
+priv fn vmix_files_error(message: str) -> freemix.daemon_arguments.ArgError { freemix.daemon_arguments.ArgError { message: message.clone() } }
+
+/// Takes `--vmix-files` out of `args`. Errors never repeat a value.
+pub fn take_vmix_files_option(args: Vec<str>) -> (Vec<str>, Option<str>) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let folder: Option<str> = .None
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        let joined = raw.starts_with("${VMIX_FILES_OPTION}=")
+        if raw != VMIX_FILES_OPTION && !joined {
+            rest.push(raw)
+            continue
+        }
+        if folder.is_some() { fail vmix_files_error("duplicate option `--vmix-files`") }
+        let value: str = ""
+        if joined { value = raw[VMIX_FILES_OPTION.len() + 1..].clone() }
+        else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if !freemix.protocol.valid_import_path(value) { fail vmix_files_error("--vmix-files needs an absolute folder, and not the whole disk") }
+        folder = .Some(value)
+    }
+    (rest, folder)
+}
+
+pub fn check_vmix_files_option(folder: Option<str>, ports: freemix.session_io.Ports) fails { freemix.daemon_arguments.ArgError } {
+    if folder.is_some() && ports.vmix_tcp is .None && ports.vmix_http is .None {
+        fail vmix_files_error("--vmix-files requires --vmix-listen or --vmix-http-listen")
+    }
+}
+
+/// The folder without links, or why it cannot be used.
+pub fn open_vmix_files(folder: str, project: str) -> Result<str, str> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(folder) catch { _ => return .Err("the folder of --vmix-files does not exist") }
+    let about = std.sys.Fs.stat(real) catch { _ => return .Err("--vmix-files names no folder") }
+    if about.kind != .Dir { return .Err("--vmix-files names no folder") }
+    let root = std.sys.Fs.resolve(project) catch { _ => project.clone() }
+    let inside = inside_project("${real}/x", root) catch { _ => true }
+    if inside { return .Err("the folder of --vmix-files is inside a project") }
+    .Ok(real)
+}
+
+/// `name`, or that with a number when there is such a file already.
+priv fn write_new_file(folder: str, name: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let dot = std.text.rfind(name, ".") ?? name.len()
+    for n in 1u64..1_000u64 {
+        let path = if n == 1 { "${folder}/${name}" } else { "${folder}/${name[0..dot]}-${n}${name[dot..]}" }
+        if freemix.persistence.create_new_file(path, bytes) catch { _ => return false } { return true }
+    }
+    false
+}
+
+priv fn append_line(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let old = ""
+    let there = std.sys.Fs.exists(path) catch { _ => return false }
+    if there {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_DURATION_LOG_BYTES) catch { _ => return false }
+        old = bytes.to_str() catch { _ => return false }
+    }
+    if old.len() + line.len() > MAX_DURATION_LOG_BYTES { return false }
+    (try std.sys.Fs.write_durable(path, "${old}${line}\n", .Stable)).is_ok()
+}
+
+/// On a worker, away from the show.
+priv fn write_station_file(folder: str, move file: StationFile, wall: std.time.Timestamp) -> bool needs { std.sys.Fs } {
+    let name = file.name.clone()
+    match move file.body {
+        .Picture(frame) => {
+            let d = frame.format.dims
+            let picture = image.Image { w: d.width.to_u32(), h: d.height.to_u32(), pixels: move frame.data }
+            let png = image.png_encode(picture) catch { _ => return false }
+            write_new_file(folder, name, png)
+        }
+        .Text(text) => write_new_file(folder, name, std.bytes.of_str(text)),
+        .Line(text) => append_line("${folder}/${name}", "${std.time.format_rfc3339(wall)}\t${text}"),
+    }
+}
+
+priv fn station_picture(
+    media: std.sync.Mutex<MediaState>, show: freemix.engine.ShowState, project: freemix.model.Project, bus: freemix.live_video.Bus,
+) -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+    let size = project.settings.video.dims
+    media.with_try { mut live =>
+        freemix.live_video.render(mut live.video, show, project, live.frames.view_of(), bus, size.width, size.height)?
+    }
+}
+
+/// What a kept file is made of. The picture is drawn here, with the show held.
+priv fn station_file(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, file: freemix.server.KeptFile) -> Result<StationFile, str> {
+    let name = file.name.clone()
+    match file.body {
+        .Text { text } => .Ok(StationFile { name, body: .Text(text.clone()) }),
+        .Line { text } => .Ok(StationFile { name, body: .Line(text.clone()) }),
+        .Picture { input } => {
+            let show = freemix.engine.authority_show_view(core.engine)
+            let project = core.project_template
+            let bus: freemix.live_video.Bus = if input is .Some(id) { .Input(freemix.types.InputId { value: id.value }) } else { .Program }
+            let frame = station_picture(media, show, project, bus) catch { _ => return .Err("there is no picture to save now") }
+            .Ok(StationFile { name, body: .Picture(move frame) })
+        }
+    }
+}

@@ -54,6 +54,8 @@ pub enum TriggerEditEvent {
     SpeakerStopped
     Entered { place: TriggerEditPlace }
     Left { place: TriggerEditPlace }
+    /// The caller on the input pressed this telephone key, and an operator allowed the caller's keys.
+    KeyPressed { key: str }
 }
 
 @derive(Eq, Show, std.Json)
@@ -132,6 +134,7 @@ priv fn check_trigger_event(event: TriggerEditEvent) fails { WireError } {
         .CountdownCompleted { clock } | .CountdownTime { clock, .. } | .CountdownRemaining { clock, .. } =>
             if !valid_label(clock, MAX_TRIGGER_EDIT_CLOCK_BYTES) { fail bad_trigger("clock") },
         .PlaybackTime { frames } | .PlaybackRemaining { frames } => if frames == 0 { fail bad_trigger("frames") },
+        .KeyPressed { key } => if key.len() != 1 || !valid_phone_digits(key) { fail bad_trigger("key") },
         _ => {},
     }
     let most = MAX_TRIGGER_EDIT_CLOCK_MS

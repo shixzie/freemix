@@ -45,11 +45,11 @@ priv fn gd_check(ufrag: str, pwd: str, n: u8) -> Vec<u8> fails { freemix.network
 }
 
 priv fn gd_refusal(key: str, offer: str) -> Option<freemix.guest.LobbyRefusal> needs { GuestRtc } {
-    match (try GuestRtc.offer(key, offer)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+    match (try GuestRtc.offer(key, offer, "192.0.2.1")) { .Ok(_) => .None, .Err(e) => .Some(e) }
 }
 
 test "guest rtc: only a redeemed ticket gets an answer, and only the configured address is offered" {
-    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestRtc.Live } {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         let (_, key) = gd_join(lobby, "Ana")?
         // No socket yet.
@@ -59,13 +59,13 @@ test "guest rtc: only a redeemed ticket gets an answer, and only the configured 
         assert gd_refusal(key, "v=0\r\n") == .Some(.Malformed)
         assert GuestRtc.view(key, false, false)?.ended && gd_refusal(key, GD_OFFER) == .Some(.RateLimited)
         gd_wait(1000)
-        let answer = GuestRtc.offer(key, GD_OFFER)?
+        let answer = GuestRtc.offer(key, GD_OFFER, "192.0.2.1")?
         assert answer.split("a=candidate:").len() == 2 && answer.contains(" 192.0.2.7 5004 typ host")
         assert !answer.contains("srflx") && !answer.contains("relay")
         // Each offer costs a key pair and children, so they are spaced.
         assert gd_refusal(key, GD_OFFER) == .Some(.RateLimited)
         gd_wait(1000)
-        assert GuestRtc.offer(key, GD_OFFER)? != answer
+        assert GuestRtc.offer(key, GD_OFFER, "192.0.2.1")? != answer
         assert GuestRtc.arrivals().len() == 2 && GuestRtc.arrivals().is_empty()
         GuestRtc.listening(.None)
         gd_wait(1000)
@@ -74,14 +74,14 @@ test "guest rtc: only a redeemed ticket gets an answer, and only the configured 
 }
 
 test "guest rtc: checks reach their own call, and strangers get no answer" {
-    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestRtc.Live } {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
         let room = RtcRoom.new()
         let answers: Vec<str> = []
         for name in ["Ana", "Bo"] {
             let (_, key) = gd_join(lobby, name)?
-            answers.push(GuestRtc.offer(key, GD_OFFER)?)
+            answers.push(GuestRtc.offer(key, GD_OFFER, "192.0.2.1")?)
         }
         let now = rtc_now()
         assert room.step(now).is_empty() && room.len() == 2
@@ -108,17 +108,17 @@ test "guest rtc: checks reach their own call, and strangers get no answer" {
 }
 
 test "guest rtc: a removed guest's call ends at once, and a new offer replaces the old call" {
-    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestRtc.Live } {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
         let room = RtcRoom.new()
         let (ana, key) = gd_join(lobby, "Ana")?
         let (_, other) = gd_join(lobby, "Bo")?
-        let first = GuestRtc.offer(key, GD_OFFER)?
-        let _ = GuestRtc.offer(other, GD_OFFER)?
+        let first = GuestRtc.offer(key, GD_OFFER, "192.0.2.1")?
+        let _ = GuestRtc.offer(other, GD_OFFER, "192.0.2.1")?
         let _ = room.step(rtc_now())
         gd_wait(1000)
-        let second = GuestRtc.offer(key, GD_OFFER)?
+        let second = GuestRtc.offer(key, GD_OFFER, "192.0.2.1")?
         let _ = room.step(rtc_now())
         assert room.len() == 2
         let from = freemix.network.RtcAddress.v4(198, 51, 100, 1, 4000)

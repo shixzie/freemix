@@ -262,6 +262,13 @@ pub fn RtpSendHistory.store(mut h: RtpSendHistory, sequence: u16, bytes: Vec<u8>
     h.at = (slot + 1) % h.capacity
 }
 
+/// The packet stored `back` before the last one.
+pub fn RtpSendHistory.latest(h: RtpSendHistory, back: u64) -> Option<Vec<u8>> {
+    let n = h.sent.len()
+    if back >= n { return .None }
+    .Some(h.sent[(h.at + n - 1 - back) % n].bytes.clone())
+}
+
 /// Packets to resend for a NACK. One packet goes out at most `RTP_MAX_RESENDS` times and not twice
 /// within `every_ms`, so a peer cannot turn small NACKs into a flood.
 pub fn RtpSendHistory.answer(mut h: RtpSendHistory, now_ms: u64, every_ms: u64, lost: Vec<u16>) -> Vec<Vec<u8>> {

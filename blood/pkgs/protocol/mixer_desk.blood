@@ -12,6 +12,7 @@ pub const MIXER_GROUPS: u8 = 4
 pub const MIN_MIXER_GAIN_MILLIDB: i32 = -96_000
 pub const MAX_MIXER_GAIN_MILLIDB: i32 = 12_000
 /// Sends, and strip gains saved in a project, may be higher than a fader goes.
+pub const MAX_MIXER_INPUT_GAIN_MILLIDB: i32 = 24_000
 pub const MAX_MIXER_SEND_MILLIDB: i32 = 24_000
 pub const MAX_MIXER_PAN_BP: i32 = 10_000
 /// One second at 48 kHz.
@@ -59,6 +60,10 @@ pub enum MixerStripChange {
     /// Restarts the delay line, which is briefly audible.
     Delay { delay_samples: u32 }
     MasterSend { enabled: bool }
+    /// How loud the strip goes to Master, beside its fader.
+    MasterLevel { level_millidb: i32 }
+    /// Gain before the processing, for each side of the sound.
+    InputGain { left_millidb: i32, right_millidb: i32 }
     AuxSend { aux: u8, change: MixerSendChange }
     Dsp { change: MixerDspChange }
 }
@@ -108,6 +113,9 @@ pub enum MixerCommand {
     Group { group: u8, change: MixerGroupChange }
     /// Clears every solo of strips and groups in one revision.
     ClearSolo
+    /// The true-peak ceiling of streams, recordings or clips. An edit of the
+    /// project for whoever mixes. What runs glides to it.
+    Ceiling { target: OutputCeilingTarget, change: OutputCeilingChange }
     /// Which source channels a strip hears. An edit of the project.
     Patch { command: ChannelPatchCommand }
 }
@@ -123,6 +131,8 @@ pub fn MixerCommand.token(cmd: MixerCommand) -> str {
             .Balance { .. } => "mixer_strip_balance",
             .Delay { .. } => "mixer_strip_delay",
             .MasterSend { .. } => "mixer_strip_master_send",
+            .MasterLevel { .. } => "mixer_strip_master_level",
+            .InputGain { .. } => "mixer_strip_input_gain",
             .AuxSend { .. } => "mixer_strip_aux_send",
             .Dsp { .. } => "mixer_strip_dsp",
         },
@@ -143,6 +153,7 @@ pub fn MixerCommand.token(cmd: MixerCommand) -> str {
             .Solo { .. } => "mixer_group_solo",
         },
         .ClearSolo => "mixer_clear_solo",
+        .Ceiling { .. } => "mixer_output_ceiling",
         .Patch { command } => command.token(),
     }
 }
@@ -186,6 +197,12 @@ pub fn MixerCommand.validate(cmd: MixerCommand) fails { WireError } {
             match change {
                 .Gain { gain_millidb } =>
                     mixer_between("gain_millidb", gain_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_GAIN_MILLIDB)?,
+                .MasterLevel { level_millidb } =>
+                    mixer_between("level_millidb", level_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_SEND_MILLIDB)?,
+                .InputGain { left_millidb, right_millidb } => {
+                    mixer_between("left_millidb", left_millidb, -MAX_MIXER_INPUT_GAIN_MILLIDB, MAX_MIXER_INPUT_GAIN_MILLIDB)?
+                    mixer_between("right_millidb", right_millidb, -MAX_MIXER_INPUT_GAIN_MILLIDB, MAX_MIXER_INPUT_GAIN_MILLIDB)?
+                },
                 .Pan { pan_bp } => mixer_between("pan_bp", pan_bp, -MAX_MIXER_PAN_BP, MAX_MIXER_PAN_BP)?,
                 .Balance { balance_bp } => mixer_between("balance_bp", balance_bp, -MAX_MIXER_PAN_BP, MAX_MIXER_PAN_BP)?,
                 .Delay { delay_samples } => if delay_samples > MAX_MIXER_DELAY_SAMPLES { fail bad_mixer("delay_samples") },
@@ -224,6 +241,7 @@ pub fn MixerCommand.validate(cmd: MixerCommand) fails { WireError } {
             }
         },
         .ClearSolo => {},
+        .Ceiling { target, change } => check_ceiling(target, change)?,
         .Patch { command } => command.validate()?,
     }
 }
@@ -273,6 +291,15 @@ pub struct MixerStripState {
     /// What the strip's channel map amounts to; `None` is the source's own
     /// layout. Ask `MixerQuery.Patch` for the routes.
     @std.Json(omit_empty: true) pub patch: Option<ChannelPatchSummary> = Option.None
+    /// `None` sends to Master and takes the source as it is.
+    @std.Json(omit_empty: true) pub levels: Option<MixerStripLevels> = Option.None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MixerStripLevels {
+    pub master_millidb: i32 = 0
+    pub left_millidb: i32 = 0
+    pub right_millidb: i32 = 0
 }
 
 @derive(Eq, Show, std.Json)
@@ -312,6 +339,11 @@ pub fn MixerStripState.validate(strip: MixerStripState) fails { WireError } {
         mixer_between("level_millidb", send.level_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_SEND_MILLIDB)?
     }
     if strip.patch is .Some(patch) { patch.validate()? }
+    if strip.levels is .Some(levels) {
+        mixer_between("levels", levels.master_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_SEND_MILLIDB)?
+        mixer_between("levels", levels.left_millidb, -MAX_MIXER_INPUT_GAIN_MILLIDB, MAX_MIXER_INPUT_GAIN_MILLIDB)?
+        mixer_between("levels", levels.right_millidb, -MAX_MIXER_INPUT_GAIN_MILLIDB, MAX_MIXER_INPUT_GAIN_MILLIDB)?
+    }
 }
 
 pub fn MixerBusState.validate(bus: MixerBusState) fails { WireError } {
@@ -366,6 +398,8 @@ pub enum MixerChange {
     Master { state: MixerMasterState }
     Aux { state: MixerAuxState }
     Group { state: MixerGroupState }
+    /// All of them.
+    Ceilings { rows: Vec<OutputCeilingState> }
     /// More changed than fits one record: query the desk again.
     Stale
 }
@@ -377,6 +411,7 @@ pub fn MixerChange.validate(change: MixerChange) fails { WireError } {
         .Master { state } => state.validate()?,
         .Aux { state } => state.validate()?,
         .Group { state } => state.validate()?,
+        .Ceilings { rows } => check_ceilings(rows)?,
         .Stale => {},
     }
 }

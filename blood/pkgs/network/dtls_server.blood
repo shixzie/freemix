@@ -47,6 +47,8 @@ pub enum DtlsEvent {
 pub struct DtlsOutput {
     pub datagrams: Vec<Vec<u8>>
     pub event: DtlsEvent
+    /// What the connected peer sent through it.
+    pub data: Vec<Vec<u8>> = []
 }
 
 /// One piece of a flight, kept so the whole flight can be sent again under new record numbers.
@@ -69,6 +71,8 @@ pub struct DtlsServer {
     priv transcript: Vec<u8>
     priv client_random: [u8; 32]
     priv client_key: Vec<u8>
+    /// Instead of it, when their certificate has an RSA key.
+    priv client_rsa: Option<DtlsRsaKey> = .None
     priv profile: SrtpProfile
     priv master: Vec<u8>
     priv read: Option<DtlsCipher>
@@ -211,6 +215,7 @@ priv fn DtlsServer.sealed(mut s: DtlsServer, now_ms: u64, r: DtlsRecord, datagra
         }
         return
     }
+    if r.kind == DTLS_APPLICATION && s.state == .Connected { out.data.push(plain.clone()) }
     if r.kind != DTLS_HANDSHAKE { return }
     let .Some(fragments) = dtls_fragments(plain.view_of()) else { return }
     s.fragments(now_ms, 1, fragments, plain.view_of(), mut out)
@@ -337,8 +342,9 @@ priv fn DtlsServer.advance(mut s: DtlsServer, m: DtlsWhole, now_ms: u64, mut out
     if s.state == .AwaitCertificate {
         let der = dtls_first_certificate(body)?
         if !std.crypto.ct_eq(std.crypto.sha256(der.view_of()), s.expected.view_of()) { fail DtlsFault.BadCertificate }
-        let .Some(key) = dtls_certificate_key(der.view_of()) else { fail DtlsFault.UnsupportedCertificate }
-        s.client_key = key
+        if dtls_certificate_key(der.view_of()) is .Some(key) { s.client_key = key }
+        else if dtls_certificate_rsa_key(der.view_of()) is .Some(key) { s.client_rsa = .Some(key) }
+        else { fail DtlsFault.UnsupportedCertificate }
         s.hear(m)
         s.state = .AwaitKeyExchange
     } else if s.state == .AwaitKeyExchange {
@@ -347,7 +353,10 @@ priv fn DtlsServer.advance(mut s: DtlsServer, m: DtlsWhole, now_ms: u64, mut out
         s.derive(point.view_of())?
         s.state = .AwaitVerify
     } else if s.state == .AwaitVerify {
-        dtls_check_verify(body, s.client_key.view_of(), s.transcript.view_of())?
+        match s.client_rsa {
+            .Some(key) => dtls_check_verify_rsa(body, key, s.transcript.view_of())?,
+            .None => dtls_check_verify(body, s.client_key.view_of(), s.transcript.view_of())?,
+        }
         s.hear(m)
         s.state = .AwaitFinished
     } else {
@@ -443,6 +452,14 @@ priv fn DtlsServer.alert(mut s: DtlsServer, level: u8, code: u8, mut out: DtlsOu
     let datagram = std.bytes.Bytes.with_capacity(64)
     s.emit(DTLS_ALERT, if s.state == .Connected { 1 } else { 0 }, [level, code], mut datagram)
     if datagram.len() > 0 { out.datagrams.push(datagram.into_vec()) }
+}
+
+/// One datagram with `data` in it. `None` unless connected.
+pub fn DtlsServer.send(mut s: DtlsServer, data: [u8]) -> Option<Vec<u8>> {
+    if s.state != .Connected || data.len == 0 || data.len > 1_400 { return .None }
+    let datagram = std.bytes.Bytes.with_capacity(data.len + 64)
+    s.emit(DTLS_APPLICATION, 1, data, mut datagram)
+    if datagram.len() == 0 { .None } else { .Some(datagram.into_vec()) }
 }
 
 priv fn DtlsServer.break_off(mut s: DtlsServer, fault: DtlsFault, mut out: DtlsOutput) -> () {

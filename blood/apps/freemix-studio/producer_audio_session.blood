@@ -525,13 +525,3 @@ priv fn producer_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<P
         }
     }
 }
-
-/// Call after `jobs` was closed and the worker was joined: drops what nobody
-/// took and frees both channels.
-priv fn producer_release(mut p: ProducerPort, move jobs: std.sync.Channel<ProducerJob>, move frames: std.sync.Channel<ProducerFrame>) {
-    while jobs.try_recv() is .Ok(_) {}
-    while frames.try_recv() is .Ok(_) {}
-    p = new_producer_port()
-    std.sync.Channel.release(move jobs)
-    std.sync.Channel.release(move frames)
-}

@@ -3,7 +3,7 @@ namespace freemix_cli_main
 // Words and signs of an agent's program. Every byte is read once, and a
 // token holds only its own text.
 
-priv const CODE_MAX_BYTES: u64 = 16_384
+priv const CODE_MAX_BYTES: u64 = 65_536
 priv const CODE_MAX_NAME: u64 = 64
 /// JavaScript keeps whole numbers exactly up to here.
 priv const CODE_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0

@@ -66,7 +66,7 @@ priv fn client_group(address: str) -> str {
 
 /// The socket address of the client whose request is being handled. Never
 /// derive it from a forwarded header.
-pub service ClientAddress default ClientAddress.Shared {
+pub shareable service ClientAddress default ClientAddress.Shared {
     fn current() -> str
 }
 

@@ -7,7 +7,8 @@ import perf_show as perf
 HERE = os.path.dirname(os.path.abspath(__file__))
 COUNTS = [int(n) for n in os.environ.get("RELAY_NODES", "0 1 4 8").split()]
 KEY = "av:video:uid:Scene-1"
-REST = "%d-%d" % (perf.CPUS, os.cpu_count() - 1)
+# The CPUs that the daemon is not on; all of them on a machine that has no more.
+REST = "%d-%d" % (perf.CPUS if os.cpu_count() > perf.CPUS else 0, os.cpu_count() - 1)
 
 
 def run(*words):

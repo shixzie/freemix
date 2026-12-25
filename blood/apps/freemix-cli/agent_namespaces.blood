@@ -1,0 +1,102 @@
+namespace freemix_cli_main
+
+// What the description of `execute` says about each namespace, in one line, and
+// the methods that it shows in full. The rest is found with search().
+
+/// Methods that almost every task starts with. Chosen by what the shows of
+/// tools/e2e and the questions of agent-evaluation.md really call.
+priv const AGENT_PINS: [str; 8] = ["show.get", "inputs.list", "switcher.preview", "switcher.cut", "titles.get", "titles.setFields", "mixer.get", "cues.list"]
+
+/// The whole description of `execute` in bytes, with every grant.
+priv const AGENT_ABOUT_BYTES: u64 = 12_288
+
+priv fn agent_namespace(name: str) -> str {
+    match name {
+        "access" => "paired browsers",
+        "alerts" => "alarms and their rules",
+        "animation" => "keyframes of titles and scenes",
+        "audioRoutes" => "channel patch and monitor buses",
+        "browser" => "web page inputs",
+        "clocks" => "timers, countdowns, timecode",
+        "control" => "which person or agent has control",
+        "cues" => "cue lists: standby, go, back",
+        "cuesheets" => "edit cue lists and their steps",
+        "data" => "spreadsheets and feeds that fill titles",
+        "delays" => "live delay of an input",
+        "designs" => "make and edit title designs",
+        "devices" => "displays of the machine",
+        "diagnostics" => "load and source timing",
+        "dsp" => "EQ, gate, compressor, limiter",
+        "feeds" => "state of the title data, for operators",
+        "grades" => "color correction and LUTs",
+        "guests" => "remote guests: admit, allow, message",
+        "history" => "undo and redo",
+        "inputs" => "sources of the show: list, add, rename, freeze",
+        "installation" => "is this machine set up for FreeMix",
+        "iso" => "record each camera to its own file",
+        "keys" => "keyboard and mouse shortcuts of this console",
+        "media" => "play, pause and seek movies",
+        "medialists" => "lists of clips",
+        "mic" => "automatic microphone mixing",
+        "mixer" => "faders, mutes, solo, buses",
+        "mixes" => "secondary program buses",
+        "multiview" => "monitor walls",
+        "outputs" => "state of recorders and streams; routes, displays",
+        "overlayDesk" => "look, queue and routing of overlays",
+        "overlays" => "put sources over Program",
+        "pages" => "slides and disc menus",
+        "playlist" => "the show's playlist",
+        "plugins" => "audio plugins",
+        "ptz" => "robot cameras",
+        "recorders" => "start and stop recording Program",
+        "reels" => "highlight reels",
+        "relay" => "capture nodes",
+        "replay" => "instant replay: mark, capture, cue, play",
+        "scenes" => "layouts with layers",
+        "scripts" => "programs that run inside the show",
+        "sets" => "virtual sets and their cameras",
+        "shortcuts" => "saved commands (macros)",
+        "show" => "what is on air now, and the revision",
+        "sip" => "telephone calls",
+        "sources" => "devices and addresses that may become inputs",
+        "stats" => "frame drops and other measurements",
+        "stingers" => "stinger transitions",
+        "streams" => "live streaming",
+        "support" => "support files",
+        "surfaces" => "MIDI and other control surfaces",
+        "switcher" => "Program and Preview: cut, transition, black",
+        "telestrator" => "drawing over the picture",
+        "titles" => "lower thirds and scoreboards: text, take",
+        "triggers" => "what runs by itself (read only)",
+        "virtualSets" => "virtual sets",
+        _ => "",
+    }
+}
+
+priv fn agent_pinned(catalogue: Vec<AgentSpec>, access: AgentAccess) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in AGENT_PINS {
+        for spec in catalogue {
+            if spec.path == path && agent_enabled(access, spec) { out.push("${agent_signature(spec)} // ${spec.about}") }
+        }
+    }
+    out
+}
+
+/// One line per namespace that has a method for this launch.
+priv fn agent_namespace_lines(catalogue: Vec<AgentSpec>, access: AgentAccess) -> Vec<str> {
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    for spec in catalogue {
+        if !agent_enabled(access, spec) { continue }
+        let name = mcp_domain(spec)
+        let at = names.len()
+        for i in 0..names.len() { if names[i] == name { at = i } }
+        if at == names.len() { names.push(name); counts.push(0) }
+        counts[at] += 1
+    }
+    let out: Vec<str> = []
+    for i in 0..names.len() { out.push("tools.${names[i]} (${counts[i]}): ${agent_namespace(names[i])}") }
+    out.sort()
+    out
+}

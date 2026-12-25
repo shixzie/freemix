@@ -7,6 +7,10 @@
 #   BLOOD_NO_RELR   by itself the compiler looks at this system's glibc and may pack
 #                   relocations so that glibc older than 2.36 cannot load the program
 #   the variables   of a shell can add flags, another compiler or another processor
+#   LLVM            the compiler takes the newest LLVM that the system has, whatever `clang` means here, and
+#                   no variable changes its linker. Another version makes other bytes. So the system may
+#                   have only the one of `clang`, and each program is asked afterwards which linker made it.
+#                   Compare build-tools.tsv before the programs.
 set -eu
 umask 022
 out=${1:?usage: build.sh OUT [NAME ...]}
@@ -18,6 +22,13 @@ for name in $(env | sed -n 's/^\(BLOOD_[A-Z0-9_]*\)=.*/\1/p') CC CFLAGS CPPFLAGS
     case "$name" in BLOOD_JOBS | BLOOD_CACHE_MAX_GB | BLOOD_PKG_CACHE | BLOOD_OBJ_CACHE) ;; *) unset "$name" ;; esac
 done
 export BLOOD_NO_RELR=1 BLOOD_CPU=x86-64-v3
+llvm=$(clang -dumpversion | cut -d. -f1)
+newer=""
+for tool in $(ls /usr/bin /usr/local/bin 2>/dev/null | sed -n 's/^\(clang\|ld\.lld\)-\([0-9][0-9]*\)$/\2/p' | sort -nu); do
+    [ "$tool" = "$llvm" ] || newer="$newer $tool"
+done
+[ -z "$newer" ] || { echo "build.sh: clang is version $llvm here, but this system also has LLVM$newer, and the compiler may use that. Build on a system with one version" >&2; exit 2; }
+linker=$(ld.lld --version | sed -n '1s/.*LLD \([0-9][0-9.]*\).*/\1/p')
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 db=${FM_DB:-$out/.db}
@@ -28,6 +39,7 @@ for name in ${*:-$all}; do
     entry=$(awk -F'\t' -v n="$name" '$1 == n && $3 == "yes" {print $2}' tools/package/programs.tsv)
     [ -n "$entry" ] || { echo "build.sh: $name is no program of the Linux release" >&2; exit 2; }
     blood build --db "$db" "$entry" -o "$out/$name" </dev/null >"$out/.log" 2>&1 || { cat "$out/.log" >&2; echo "build.sh: $name failed" >&2; exit 1; }
+    grep -aq "LLD $linker" "$out/$name" || { echo "build.sh: $name was not linked by LLD $linker, which is what ld.lld is here" >&2; exit 1; }
     echo "built $name"
 done
 rm -f "$out/.log"

@@ -81,7 +81,7 @@ test "network targets verify TLS and enforce SRT encryption" {
         passphrase: .Some(SinkSecret.new("0123456789"))
     }), .Some("/p"))?
     let url = srt[srt.len() - 1].clone()
-    assert url == "srt://h:9000?mode=listener&transtype=live&pkt_size=1316&latency=200000&pbkeylen=32&enforced_encryption=1"
+    assert url == "srt://h:9000?mode=listener&transtype=live&pkt_size=1316&latency=200000&snddropdelay=-1&sndbuf=71942&timeout=350000&pbkeylen=32&enforced_encryption=1"
 }
 
 test "a missing capability refuses the target" {

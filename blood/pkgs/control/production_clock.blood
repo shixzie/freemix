@@ -52,6 +52,7 @@ pub fn clock_desk_definition(row: freemix.engine.ShowClock) -> Option<freemix.pr
         .ReplayDeck { deck, remaining } => .ReplayDeck { deck, remaining },
         .Recorder { slot } => .Recorder { slot },
         .IsoTake => .IsoTake,
+        .Stream { target } => .Stream { target },
         .ShowElapsed => if setup.direction is .Down {
             .CountDown { preset_ms: setup.preset_ms, overrun: setup.overrun }
         } else {
@@ -102,6 +103,7 @@ priv fn clock_put(d: freemix.protocol.ClockDeskDefinition, show: freemix.engine.
         .ReplayDeck { deck, remaining } => kind = .ReplayDeck { deck, remaining },
         .Recorder { slot } => kind = .Recorder { slot },
         .IsoTake => kind = .IsoTake,
+        .Stream { target } => kind = .Stream { target },
     }
     .Ok(.Put { clock: freemix.model.ProductionClock { id: d.clock, name: d.name.clone(), kind }, setup, zone })
 }
@@ -230,6 +232,7 @@ pub fn production_clock_statuses(show: freemix.engine.ShowState, utc_ms: Option<
             .ReplayDeck { .. } => kind = .Replay,
             .Recorder { .. } => kind = .Recording,
             .IsoTake => kind = .MultiCorder,
+            .Stream { .. } => kind = .Stream,
         }
         let status = freemix.protocol.ProductionClockStatus {
             name: row.definition.name.clone(), kind, state: row.state, text: row.text.clone(),

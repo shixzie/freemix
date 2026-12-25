@@ -120,6 +120,31 @@ priv fn sa_talks(mut c: Caller, server: i32) -> bool needs { std.sys.Net } {
     asked && c.heard.view_of().to_vec() == std.bytes.of_str("pong").view_of().to_vec()
 }
 
+test "the client's address is that of the server's last read, whatever a session reads meanwhile" {
+    provide { MemPipes, MemOrigins, std.sys.Clock.Test, std.sys.Random.Fixed } { provide { PipeNet } {
+        let table = secure_table()
+        defer close_secure(move table)
+        provide { ScriptedCloser } { provide { KeepOpen } { provide { TlsSockets(table) } { provide { SecureNet, GatewayClient } {
+            SecureSockets.mount(WT_LISTENER, sa_server(1, 11)?, 500)
+            for _ in 0..2 { let _ = Pipes.dial() }
+            let .Some(page) = sa_accept() else { assert false; return }
+            let session = page + 2
+            Origins.place(session, .At(0x0a00_0002))
+            assert sa_accept() == .Some(session)
+            SecureSockets.watch(page, .Some(std.sys.Token { raw: 1 }), std.sys.Interest.empty())
+            SecureSockets.watch(session, .Some(std.sys.Token { raw: 2 }), std.sys.Interest.empty())
+            let _ = sa_read(session)
+            assert freemix.web_access.ClientAddress.current() == "10.0.0.2"
+            let _ = sa_read(page)
+            assert freemix.web_access.ClientAddress.current() == "0.0.0.1"
+            // The server lets go of the socket, and a session reads it.
+            SecureSockets.watch(session, .None, std.sys.Interest.empty())
+            let _ = sa_read(session)
+            assert freemix.web_access.ClientAddress.current() == "0.0.0.1"
+        } } } }
+    } }
+}
+
 test "secure admission: refused clients get no handshake, and room returns when one leaves" {
     provide { MemPipes, MemOrigins, std.sys.Clock.Test, std.sys.Random.Fixed } { provide { PipeNet } {
         let table = secure_table_with(SecureLimits { total: 4, per_address: 2, shaking: 2, burst: 4, refill_ms: 1_000 })

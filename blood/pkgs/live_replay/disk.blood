@@ -1,0 +1,188 @@
+namespace freemix.live_replay
+
+// The worker keeps time for the decks, so it does not wait for the disk. What has to be on the disk goes
+// to a writer in order, and an answer that promises something waits until the writer has done it.
+
+/// A segment ends every two seconds. Its mark is on the disk this much later, or an alert says that it is not.
+priv const DISK_LATE_NS: u64 = 2_000_000_000
+
+/// Time is reserved again when this much of it is left.
+priv const EDGE_AHEAD_NS: i64 = 5_000_000_000
+
+/// An answer whose change is on its way to the disk.
+priv struct HeldAnswer {
+    ticket: u64
+    done: ReplayDone
+    /// The save of the library that it needs, and the job of the decks.
+    save: Option<u64>
+    decks: Option<u64>
+}
+
+priv struct DiskWork {
+    held: Vec<HeldAnswer> = []
+    /// Jobs on their way and since when.
+    flying: Vec<(u64, u64)> = []
+    /// Jobs of the worker's own that `send_disk` is to send.
+    ready: Vec<freemix.replay_io.DiskJob> = []
+    decks: Option<u64> = .None
+    decks_failed: Option<(u64, str)> = .None
+    edge: Option<(u64, i64)> = .None
+    late: bool = false
+    /// The longest that a job took in this run.
+    longest_ns: u64 = 0
+}
+
+/// Runs beside the worker, with the same `ReplayDesk.Live`, until the worker has left. Without it the
+/// worker waits for the disk itself.
+pub fn run_replay_writer() needs { ReplayFeed, std.sys.Fs } {
+    ReplayFeed.disk_writer(true)
+    while !ReplayFeed.disk_closed() {
+        if ReplayFeed.disk_next(50_000_000) is .Some(job) { ReplayFeed.disk_done(job.run()) }
+    }
+    ReplayFeed.disk_writer(false)
+}
+
+priv fn replace_job(mut w: Worker, move path: str, move text: str) -> u64 {
+    let id = w.store.next_job()
+    w.disk.ready.push(freemix.replay_io.DiskJob { id, steps: [.Replace { path, text }] })
+    id
+}
+
+/// Gives the writer what is ready. Whatever comes first in the worker comes first on the disk.
+priv fn send_disk(mut w: Worker, now_ns: u64) needs { ReplayFeed } {
+    let jobs = w.store.take_jobs()
+    for j in move std.mem.take(mut w.disk.ready) { jobs.push(move j) }
+    if jobs.is_empty() { return }
+    for j in jobs { w.disk.flying.push((j.id, now_ns)) }
+    ReplayFeed.disk_put(move jobs)
+}
+
+/// A job is back: how long it took, and everything that went wrong in it.
+priv fn note_flown(mut w: Worker, d: freemix.replay_io.DiskDone, now_ns: u64) needs { ReplayFeed } {
+    for i in 0..w.disk.flying.len() {
+        if w.disk.flying[i].0 != d.id { continue }
+        w.disk.longest_ns = std.num.max<u64>(w.disk.longest_ns, now_ns.saturating_sub(w.disk.flying[i].1))
+        let _ = w.disk.flying.try_remove(i)
+        break
+    }
+    if d.error is .Some(e) { ReplayFeed.fault("disk: ${store_text(e)}") }
+    for e in d.left { ReplayFeed.fault("disk: ${store_text(e)}") }
+}
+
+/// Takes the writer's results, and gives the answers that waited for them.
+priv fn follow_disk(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
+    for d in move ReplayFeed.disk_results() {
+        note_flown(mut w, d, now_ns)
+        if w.disk.edge is .Some((id, at)) {
+            if id == d.id {
+                w.disk.edge = .None
+                if d.error.is_none() { w.edge.reserved_ns = std.num.max<i64>(w.edge.reserved_ns, at) }
+                continue
+            }
+        }
+        if w.disk.decks is .Some(id) {
+            if id == d.id { w.disk.decks = .None }
+        }
+        if store_took(mut w, d) { continue }
+        if d.error is .Some(e) {
+            w.decks_unsaved = true
+            w.disk.decks_failed = .Some((d.id, store_text(e)))
+        }
+    }
+    let late = false
+    for f in w.disk.flying { if now_ns >= f.1 + DISK_LATE_NS { late = true } }
+    if late && !w.disk.late { ReplayFeed.fault("the disk is slow: what was recorded 2 s ago is not safe from a power cut yet") }
+    w.disk.late = late
+    if !w.disk.held.is_empty() { answer_held(mut w, now_ns) }
+}
+
+priv fn store_took(mut w: Worker, d: freemix.replay_io.DiskDone) -> bool needs { ReplayFeed } {
+    let saving = w.store.is_saving()
+    let took = w.store.job_done(d)
+    for e in w.store.take_trouble() { ReplayFeed.fault("replay store: ${store_text(e)}") }
+    if took && saving && !w.store.is_saving() { w.unsaved = w.store.save_failed() }
+    took
+}
+
+/// The answer to an action that was done and could not be saved.
+priv fn unsaved_answer(mut w: Worker, done: ReplayDone, detail: str) -> ReplayAnswer needs { ReplayFeed } {
+    let .Export(job) = done else { return .Failed(.Unsaved { done, detail: detail.clone() }) }
+    // It has not begun, so it can simply not be there.
+    if (try w.store.withdraw_export(job)) is .Err(e) { ReplayFeed.fault("export ${job.value} could not be taken back: ${e}") }
+    .Failed(.Refused { code: "store_failed", detail: detail.clone() })
+}
+
+priv fn answer_held(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
+    let ready: Vec<(u64, ReplayAnswer)> = []
+    let still: Vec<HeldAnswer> = []
+    for h in move std.mem.take(mut w.disk.held) {
+        let failed: Option<str> = .None
+        let waits = false
+        if h.save is .Some(n) {
+            match w.store.save_state(n) {
+                .Waiting => { waits = true }
+                .Saved => (),
+                .Failed { error } => {
+                    w.unsaved = true
+                    failed = .Some("${error}")
+                }
+            }
+        }
+        if h.decks is .Some(id) && failed is .None {
+            if w.disk.decks_failed is .Some((bad, why)) { if bad == id { failed = .Some("save decks: ${why}") } }
+            if failed is .None && (w.disk.flying.any { f => f.0 == id }) { waits = true }
+        }
+        if waits && failed is .None {
+            still.push(move h)
+            continue
+        }
+        ready.push((h.ticket, if failed is .Some(detail) { unsaved_answer(mut w, h.done, detail) } else { .Done(h.done) }))
+    }
+    w.disk.held = move still
+    if ready.is_empty() { return }
+    w.stale = true
+    report_view(mut w, now_ns, true)
+    for (ticket, answer) in ready { ReplayFeed.finish(ticket, answer) }
+}
+
+/// What an action had asked of the disk before it began.
+priv struct DiskBefore { save: u64, decks: Option<u64> }
+
+priv fn disk_before(w: Worker) -> DiskBefore { DiskBefore { save: w.store.save_number(), decks: w.disk.decks } }
+
+/// Answers an action now, or once what it changed is on the disk.
+priv fn answer(mut w: Worker, ticket: u64, answer: ReplayAnswer, before: DiskBefore) needs { ReplayFeed } {
+    if answer is .Done(done) {
+        let number = w.store.save_number()
+        let save: Option<u64> = if number != before.save && w.store.save_state(number) is .Waiting { .Some(number) } else { .None }
+        let decks: Option<u64> = if w.disk.decks != before.decks { w.disk.decks } else { .None }
+        if save.is_some() || decks.is_some() {
+            w.disk.held.push(HeldAnswer { ticket, done, save, decks })
+            return
+        }
+    }
+    ReplayFeed.finish(ticket, answer)
+}
+
+/// Waits until nothing is on its way to the disk, for the end.
+priv fn settle_disk(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
+    while w.away {
+        send_disk(mut w, now_ns)
+        follow_disk(mut w, now_ns)
+        if w.disk.flying.is_empty() && w.disk.held.is_empty() { return }
+        if !ReplayFeed.has_disk_writer() {
+            // It has left without its work.
+            if ReplayFeed.disk_next(1_000_000) is .Some(job) { ReplayFeed.disk_done(job.run()) }
+        } else { ReplayFeed.rest(1_000_000) }
+    }
+}
+
+/// Reserves the next stretch of time while there is still some left.
+priv fn reserve_ahead(mut w: Worker, at_ns: i64) {
+    if !w.away || w.disk.edge is .Some(_) || at_ns + EDGE_AHEAD_NS < w.edge.reserved_ns { return }
+    let next = std.num.min<i64>(at_ns + EDGE_LEASE_NS, freemix.replay_io.REPLAY_MAX_PTS_NS)
+    if next <= w.edge.reserved_ns { return }
+    let path = w.edge.path.clone()
+    let id = replace_job(mut w, move path, edge_text(next))
+    w.disk.edge = .Some((id, next))
+}

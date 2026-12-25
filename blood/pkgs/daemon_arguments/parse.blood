@@ -625,6 +625,12 @@ priv fn ServeParser.handle_loop(mut parser: ServeParser, args: Vec<str>) -> () f
             let seconds = parse_bounded_u64(value, "--record-segment-seconds-2", 1, MAX_RECORD_SEGMENT_SECONDS)?
             parser.config.record_segment_seconds_2 = .Some(seconds.to_u32())
             at = next
+        } else if name == "--record-keyframe-seconds" {
+            parser.seen_once("--record-keyframe-seconds")?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            let seconds = parse_bounded_u64(value, "--record-keyframe-seconds", 1, MAX_RECORD_KEYFRAME_SECONDS)?
+            parser.config.record_keyframe_seconds = .Some(seconds.to_u32())
+            at = next
         } else if name == "--record-bitrate-kbps" {
             parser.seen_once("--record-bitrate-kbps")?
             let (value, next) = next_value(args, at, inline, name, true)?
@@ -820,6 +826,7 @@ pub fn help_text() -> str {
     out.push("  --record-wav                   write a PCM WAV sidecar per segment\n")
     out.push("  --record-segment-seconds N     slot 1 segment rotation (1..=86400)\n")
     out.push("  --record-segment-seconds-2 N   slot 2 segment rotation (1..=86400)\n")
+    out.push("  --record-keyframe-seconds N    keyframe interval of both recorders, 1 or 2 (default: 1); a crash loses at most this and about a second more\n")
     out.push("  --record-bitrate-kbps N        slot 1 libx264 video bitrate (1000..=100000)\n")
     out.push("  --record-bitrate-kbps-2 N      slot 2 libx264 video bitrate (1000..=100000)\n")
     out.push("  --record-audio-bitrate-kbps N  slot 1 AAC audio bitrate (8..=1024)\n")

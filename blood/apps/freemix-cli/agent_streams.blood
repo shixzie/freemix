@@ -1,0 +1,71 @@
+namespace freemix_cli_main
+
+// `streams.services` and `streams.compare`: what streaming services publish, and where a target of the running
+// show differs from it. The daemon tells the service by the target's host; an address never reaches an agent.
+
+@derive(std.Json)
+priv struct AgentServiceMode { height: u32, fps: u32, minKbps: Option<u32> = .None, advisedKbps: Option<u32> = .None, maxKbps: Option<u32> = .None }
+
+@derive(std.Json)
+priv struct AgentService {
+    id: str
+    name: str
+    published: str
+    source: str
+    unverified: Option<str>
+    server: Option<str>
+    backup: Option<str>
+    plainRtmp: bool
+    constantRate: bool
+    keyframeSeconds: u32
+    keyframeMaxSeconds: u32
+    audioMaxKbps: Option<u32>
+    modes: Vec<AgentServiceMode>
+}
+
+@derive(std.Json)
+priv struct AgentServices { services: Vec<AgentService> }
+
+@derive(std.Json)
+priv struct AgentDifference { what: str, about: str }
+
+@derive(std.Json)
+priv struct AgentServiceSeen { id: str, name: str, published: str, unverified: bool }
+
+@derive(std.Json)
+priv struct AgentCompared { target: str, reported: bool, service: Option<AgentServiceSeen>, keeps: Option<bool>, differs: Vec<AgentDifference> }
+
+priv fn agent_stream_specs(mut out: Vec<AgentSpec>) {
+    out.push(agent_spec("streams.services", "What YouTube, Twitch, Facebook, Kick and Vimeo publish about bitrates, key pictures and addresses, with the page and the day it was read. No service is contacted.", .Viewer, "inspect", false))
+    out.push(agent_spec("streams.compare", "Where a stream target differs from what its service publishes. service is null for any other server, keeps is null without one.", .Viewer, "inspect", false, [
+        agent_param("target", .Id, "Stream target ID from outputs.get."),
+    ]))
+}
+
+priv fn agent_some(n: u32) -> Option<u32> { if n == 0 { .None } else { .Some(n) } }
+
+priv fn agent_services() -> AgentServices {
+    let out: Vec<AgentService> = []
+    for s in freemix.model.stream_services() {
+        out.push(AgentService { id: s.id.clone(), name: s.name.clone(), published: s.read.clone(), source: s.source.clone(),
+            unverified: if s.doubt is .Some(d) { .Some(d.text()) } else { .None }, server: s.server.clone(), backup: s.backup.clone(),
+            plainRtmp: s.plain, constantRate: s.constant, keyframeSeconds: s.keyframe_s, keyframeMaxSeconds: s.keyframe_max_s, audioMaxKbps: s.audio_max_kbps,
+            modes: s.modes.map { m => AgentServiceMode { height: m.height, fps: m.fps, minKbps: agent_some(m.min_kbps), advisedKbps: agent_some(m.advised_kbps), maxKbps: agent_some(m.max_kbps) } } })
+    }
+    AgentServices { services: out }
+}
+
+priv fn agent_stream_compared(args: std.json.Value, s: freemix.protocol.SnapshotMessage, reports: RemoteReports) -> AgentCompared fails { AgentError } {
+    let target = agent_id(args, "target")?
+    if !(s.streams.any { row => row.target.value == target }) { fail agent_error("not_found", "No stream target has this ID. Read outputs.get.") }
+    let out = AgentCompared { target: "${target}", reported: false, service: .None, keeps: .None, differs: [] }
+    for sample in reports.streams {
+        if sample.target.value != target { continue }
+        out.reported = true
+        let .Some(service) = sample.service else { continue }
+        out.service = .Some(AgentServiceSeen { id: service.id.clone(), name: service.name.clone(), published: service.published.clone(), unverified: service.unverified })
+        out.keeps = .Some(service.differs.is_empty())
+        for token in service.differs { out.differs.push(AgentDifference { what: "${std.text.split(token, ":")[0]}", about: freemix.ui.stream_difference_words(token).en.clone() }) }
+    }
+    out
+}

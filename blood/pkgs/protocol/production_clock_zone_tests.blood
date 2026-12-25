@@ -9,7 +9,7 @@ test "zone clocks: wire kinds are checked, survive the wire and leave the old on
     let dated = ClockDeskWall { date: .Some(ClockDeskDate { year: 2028, month: 2, day: 29 }), ..evening }
     let good: Vec<ClockDeskKind> = [ClockDeskKind.ZoneTime { zone: "Europe/Madrid" }, .ZoneTarget { zone: "UTC+05:30", at: evening },
         .ZoneTarget { zone: "UTC", at: dated, overrun: true }, .ZoneTarget { zone: "UTC", at: dated, up: true }, .ReplayDeck {},
-        .ReplayDeck { deck: .Some(2), remaining: true }, .Recorder { slot: 2 }, .IsoTake]
+        .ReplayDeck { deck: .Some(2), remaining: true }, .Recorder { slot: 2 }, .IsoTake, .Stream { target: 5 }]
     for kind in good {
         assert zw_ok(kind)
         assert std.json.decode<ClockDeskKind>(std.json.encode(kind))? == kind

@@ -124,10 +124,6 @@ priv fn mix_bed(mut b: Bed, start: u64, mut out: Vec<f32>) needs { std.sys.Fs } 
     }
 }
 
-priv fn drop_bed(mut e: ReplayExporter) needs { std.sys.Fs } {
-    if e.bed.take() is .Some(b) { let _ = try std.sys.Fs.remove(b.raw) }
-}
-
 /// A regular file of the music directory, found through no link.
 pub fn find_music(dir: Option<str>, path: str) -> Option<str> needs { std.sys.Fs } {
     let root = dir ?? return .None

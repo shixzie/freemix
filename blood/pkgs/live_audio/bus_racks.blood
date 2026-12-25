@@ -29,6 +29,7 @@ priv fn carry_rack(mut next: Processor, old: Processor) -> u64 {
     if next.gate.config == old.gate.config { next.gate = old.gate.clone() }
     if next.expander.enabled && old.expander.enabled { next.expansion = old.expansion }
     if next.dynamics.config == old.dynamics.config { next.dynamics = old.dynamics.clone() }
+    carry_peaks(mut next, old)
     // Plugins are not part of the rack.
     next.rack = old.rack.clone()
     need.saturating_sub(have)

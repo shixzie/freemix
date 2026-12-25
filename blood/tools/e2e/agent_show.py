@@ -55,7 +55,7 @@ class Agent:
 
     def run(self, code):
         """(True, returned value) or (False, error)."""
-        got = self.ask("tools/call", {"name": "freemix_execute", "arguments": {"code": code}})
+        got = self.ask("tools/call", {"name": "execute", "arguments": {"code": code}})
         data = got["structuredContent"]
         return (False, data) if got["isError"] else (True, data["result"])
 
@@ -78,7 +78,7 @@ class Agent:
     def change(self, key, method, fields, first=""):
         """A program that reads the show and makes one change on what it read."""
         self.n += 1
-        return (f"const s = await fm.show.get({{}}); {first}const r = await fm.{method}({{ {fields}{', ' if fields else ''}"
+        return (f"const s = await tools.show.get({{}}); {first}const r = await tools.{method}({{ {fields}{', ' if fields else ''}"
                 f"project: s.project, log: s.log{'' if method == 'data.select' else ', revision: s.revision'}, retryKey: 'show.{key}.{self.n}' }}); return r;")
 
     def do(self, key, method, fields="", first="", fine=()):
@@ -140,37 +140,47 @@ def replay(d, a):
     check("a capture without marks is refused with a reason", not good and no["reason"] == "marks_missing" and no["unknown"] is False, json.dumps(no)[:300])
     before = len(d.status()["events"])
     if no["reason"] == "marks_missing":
-        a.do("in", "replay.markIn")
-        time.sleep(3)
-        a.do("out", "replay.markOut")
-        a.do("goal", "replay.captureMarks", "name: 'Goal'")
+        for turn in range(3):
+            a.do("in", "replay.markIn")
+            time.sleep(3)
+            a.do("out", "replay.markOut")
+            # A machine that is short of time can lose pictures. A refusal keeps the marks, so the second try tells late from lost.
+            got = a.do("goal", "replay.captureMarks", "name: 'Goal'", fine=("media_missing",))
+            if got.get("reason") != "media_missing":
+                break
+            time.sleep(1)
+            again = a.do("goal", "replay.captureMarks", "name: 'Goal'", fine=("media_missing",))
+            lost = again.get("reason") == "media_missing"
+            print(f"  NOTE the capture was refused: {got['message']} A second later " + ("it still was: those pictures are lost, and the agent marks again" if lost else "it was accepted: they were only late"))
+            if not lost:
+                break
     events = d.status()["events"]
     check("after that refusal the agent marks and captures, once", len(events) == before + 1 and events[-1]["name"] == "Goal", [e["name"] for e in events])
     event = str(events[-1]["id"])
-    a.until("the event is complete", f"const e = (await fm.replay.events({{}})).events; return e.find(x => x.event === '{event}').complete;", bool)
+    a.until("the event is complete", f"const e = (await tools.replay.events({{}})).events; return e.find(x => x.event === '{event}').complete;", bool)
     a.do("cue", "replay.cue", f"deck: '{DECK}', event: '{event}', angle: '101'")
     time.sleep(2)
     a.take(DECK)
     a.do("play", "replay.play", f"deck: '{DECK}', speed: 100")
-    state = a.until("the deck plays", f"return (await fm.replay.decks({{}})).decks.find(x => x.deck === '{DECK}');", lambda x: x["playing"])
+    state = a.until("the deck plays", f"return (await tools.replay.decks({{}})).decks.find(x => x.deck === '{DECK}');", lambda x: x["playing"])
     check("the daemon says that the agent's event plays", state["event"] == event and d.agent_call("show.get")["program"] == DECK, state)
     time.sleep(2)
     a.do("back", "replay.returnTo", f"deck: '{DECK}', to: '101'")
 
 
 def iso(d, a):
-    now = a.must("the ISO desk", "return await fm.iso.status({});")
+    now = a.must("the ISO desk", "return await tools.iso.status({});")
     if now["state"] != "off" and not now["closing"]:
         # The launch began a take. The agent ends it, for one of its own.
         a.do("isostop", "iso.stop", f"run: '{now['run']}', take: '{now['take']}'")
-        now = a.until("the first take ends", "return await fm.iso.status({});", lambda s: not s["closing"] and not s["pending"] and all(l["state"] != "recording" for l in s["lanes"]))
+        now = a.until("the first take ends", "return await tools.iso.status({});", lambda s: not s["closing"] and not s["pending"] and all(l["state"] != "recording" for l in s["lanes"]))
     held = set(glob.glob(f"{d.dir}/rec/**/*.mp4", recursive=True))
     a.do("isostart", "iso.start", f"run: '{now['run']}', after: '{now['take']}'")
-    took = a.until("every camera records", "return await fm.iso.status({});", lambda s: s["take"] != now["take"] and s["lanes"] and all(l["state"] == "recording" for l in s["lanes"]))
+    took = a.until("every camera records", "return await tools.iso.status({});", lambda s: s["take"] != now["take"] and s["lanes"] and all(l["state"] == "recording" for l in s["lanes"]))
     began = time.time()
     time.sleep(5)
     a.do("isoend", "iso.stop", f"run: '{took['run']}', take: '{took['take']}'")
-    a.until("the take is closed", "return await fm.iso.status({});", lambda s: not s["closing"] and not s["pending"] and all(l["state"] != "recording" for l in s["lanes"]))
+    a.until("the take is closed", "return await tools.iso.status({});", lambda s: not s["closing"] and not s["pending"] and all(l["state"] != "recording" for l in s["lanes"]))
     ended = time.time()
     behind = {c: late(c) for c in (101, 102)}
     files = sorted(set(glob.glob(f"{d.dir}/rec/**/*.mp4", recursive=True)) - held)
@@ -187,11 +197,11 @@ def iso(d, a):
 def feed(d, a):
     """Row 2 of the feed is chosen, seen in the title, and shown. A twin that is typed by hand says what it must look like."""
     # The first question only has the row fetched; ready says when it is there.
-    seen = a.until("a preview of the feed", "return await fm.data.preview({ mapping: 'strap', row: 1 });", lambda x: x["ready"])
+    seen = a.until("a preview of the feed", "return await tools.data.preview({ mapping: 'strap', row: 1 });", lambda x: x["ready"])
     check("the agent sees the row before it is used", [f["value"] for f in seen["fields"]] == list(ROWS[1]), seen)
     a.do("select", "data.select", "mapping: 'strap', row: 1, run: f.run, input: m.input, generation: m.detail.generation, serial: m.detail.serial",
-         "const f = await fm.data.mappings({}); const m = f.mappings.find(x => x.mapping === 'strap'); ")
-    a.until("the title takes the row", f"return (await fm.titles.get({{ title: '{TITLE}' }})).fields.map(f => f.text ?? f.number);", lambda t: t[:2] == list(ROWS[1]))
+         "const f = await tools.data.mappings({}); const m = f.mappings.find(x => x.mapping === 'strap'); ")
+    a.until("the title takes the row", f"return (await tools.titles.get({{ title: '{TITLE}' }})).fields.map(f => f.text ?? f.number);", lambda t: t[:2] == list(ROWS[1]))
     for number in (TITLE, "101", TWIN, "101"):
         a.take(number)
         time.sleep(2)
@@ -203,7 +213,7 @@ def fader(d, a):
     time.sleep(3)
     at = time.time()
     a.do("down", "mixer.gain", "input: '101', gain_millidb: -12000")
-    strip = a.must("the strip", "return (await fm.mixer.get({})).strips.find(s => s.input === '101');")
+    strip = a.must("the strip", "return (await tools.mixer.get({})).strips.find(s => s.input === '101');")
     check("the daemon has the fader where the agent put it", strip["gain_millidb"] == -12000, strip)
     time.sleep(3)
     return at
@@ -278,7 +288,7 @@ def main():
         d.launch()
         check("the operator lets camera 101 be replayed", d.do("replay", "set", "--sources", "101", "--retention", "600").returncode == 0)
         a = Agent(d, show["project"])
-        a.until("the cameras are live", "return (await fm.inputs.list({ limit: 20 })).items.filter(i => i.id === '101' || i.id === '102').map(i => i.offline || i.preparing);", lambda x: x == [False, False], 40)
+        a.until("the cameras are live", "return (await tools.inputs.list({ limit: 20 })).items.filter(i => i.id === '101' || i.id === '102').map(i => i.offline || i.preparing);", lambda x: x == [False, False], 40)
         a.take("101")
         time.sleep(6)
         replay(d, a)

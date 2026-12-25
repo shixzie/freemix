@@ -92,14 +92,14 @@ priv fn picture_dns_name(name: str) -> bool {
 /// One entry of an allow-list: a host, or `*.` and a domain of two labels or
 /// more for every host below it.
 pub fn picture_host_rule(rule: str) -> bool {
-    if rule.starts_with("*.") { picture_dns_name(rule[2..].clone()) } else { picture_dns_name(rule) }
+    if rule.starts_with("*.") { picture_dns_name(freemix.types.text_from(rule, 2)) } else { picture_dns_name(rule) }
 }
 
 priv fn picture_host_allowed(host: str, hosts: [str]) -> bool {
     for rule in hosts {
         if !picture_host_rule(rule) { continue }
         if rule.starts_with("*.") {
-            let tail: str = rule[1..].clone()
+            let tail: str = freemix.types.text_from(rule, 1)
             if host.len() > tail.len() && host.ends_with(tail) { return true }
         } else if host == rule { return true }
     }
@@ -118,11 +118,11 @@ pub fn picture_target(raw: str, hosts: [str]) -> PictureTarget fails { PictureFa
     }
     let end: u64 = 8
     while end < raw.len() && raw.byte(end) != '/' && raw.byte(end) != '?' { end += 1 }
-    let host = std.text.ascii_lower_str(raw[8..end].clone())
-    if host.ends_with(":443") { host = host[0..host.len() - 4].clone() }
+    let host = std.text.ascii_lower_str(freemix.types.text_between(raw, 8, end))
+    if host.ends_with(":443") { host = freemix.types.text_between(host, 0, host.len() - 4) }
     // `@`, `:`, `%` and brackets are not in a DNS name, so they stop here.
     if !picture_dns_name(host) || !picture_host_allowed(host, hosts) { fail refused }
-    let rest: str = raw[end..].clone()
+    let rest: str = freemix.types.text_from(raw, end)
     let target: str = if rest.starts_with("/") { rest } else { "/${rest}" }
     PictureTarget { url: "https://${host}${target}", host }
 }
@@ -153,7 +153,7 @@ priv fn twitch_emotes(tag: str) -> Vec<str> {
     if tag.is_empty() { return out }
     for part in std.text.split(tag, "/") {
         let cut = std.text.find(part, ":") ?? 0
-        let id: str = part[0..cut].clone()
+        let id: str = freemix.types.text_between(part, 0, cut)
         if social_word(id, 100, "_") { out.push("https://static-cdn.jtvnw.net/emoticons/v2/${id}/default/dark/3.0") }
     }
     out

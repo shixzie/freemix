@@ -14,7 +14,8 @@ pub struct CutRow {
     pub record_out: u64
     pub clip: str = ""
     pub file: str = ""
-    /// Percent of real time when it is not 100: 0 holds the first frame, negative plays backwards.
+    /// Percent of real time when it is not 100: 0 holds the first frame, negative plays backwards. Some readers
+    /// of lists pass over the speed of a row that is as long as its source, so -100 is told in a comment too.
     pub speed: i64 = 100
     /// Frames of the dissolve from the row before.
     pub dissolve: u64 = 0
@@ -48,6 +49,7 @@ pub fn cut_list(title: str, rows: Vec<CutRow>, fps_num: u64, fps_den: u64) -> st
         }
         out.push(if r.file.is_empty() { "* NOT RECORDED SEPARATELY\n" } else { "* SOURCE FILE: ${edl_text(r.file)}\n" })
         if r.marker is .Some((colour, text)) { out.push("* LOC: ${cut_comment_label(fps_num, fps_den, r.record_in)} ${colour} ${edl_text(text)}\n") }
+        if r.speed == -100 { out.push("* PLAYS BACKWARDS AT FULL SPEED\n") }
         for n in r.notes { out.push("* ${edl_text(n)}\n") }
     }
     out

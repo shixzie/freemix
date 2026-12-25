@@ -1,6 +1,7 @@
 Package {
     name: "freemix.ptz"
     deps: [
+        Dep { name: "freemix.types" }
         Dep { name: "freemix.protocol" }
         Dep { name: "freemix.ingress" }
     ]

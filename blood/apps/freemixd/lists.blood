@@ -13,6 +13,8 @@ priv struct ListReader {
     next: Option<freemix.model.MediaListStep>
     spare: Option<u64> = .None
     fading: bool = false
+    /// The transition under way. An edit meanwhile is for the next one.
+    blend: freemix.model.MediaListTransition = freemix.model.MediaListTransition {}
     held: Option<freemix.types.RawVideo> = .None
     step: u32 = 0
     played: u64 = 0
@@ -74,7 +76,7 @@ priv fn cue_list(
         primed = step.item == list.active && step.cycle == list.cycle && reader.spare is .Some(_)
     }
     if !primed { close_spare(mut reader) }
-    let blend = changing && !paused && !feed.paused && list.options.transition.blend_frames() > 0
+    let blend = changing && !paused && !feed.paused && list.transition_into(list.active).blend_frames() > 0
     let handle = if reader.spare.take() is .Some(ready) {
         ready
     } else if !blend {
@@ -86,6 +88,7 @@ priv fn cue_list(
     if blend {
         reader.spare = .Some(feed.handle)
         reader.fading = true
+        reader.blend = list.transition_into(list.active)
         for f in frames {
             if f.input == feed.id.value { reader.held = .Some(f.frame.clone()) }
         }
@@ -163,10 +166,11 @@ priv fn read_transition(
 /// advance. At the end of a non-looping list Auto First cues paused, so it
 /// waits for the final sample instead of starting a transition.
 priv fn list_due(
-    reader: ListReader, status: freemix.live_source.SourceStatus, transition: freemix.model.MediaListTransition,
+    reader: ListReader, status: freemix.live_source.SourceStatus, list: freemix.model.MediaList,
 ) -> bool {
     let .Some(next) = reader.next else { return false }
     if status.state == .Ended { return true }
+    let transition = list.transition_into(next.item)
     if reader.played < 2 || !next.playing || transition.blend_frames() == 0 { return false }
     let .Some(duration) = status.duration_ms else { return false }
     let rate = reader.canvas.rate
@@ -194,8 +198,10 @@ priv fn list_block(
     }
     prime_next(mut reader, slot.list)?
     let block = freemix.live_source.Sources.read(feed.handle, samples)?
-    let transition = slot.list.options.transition
-    if reader.fading { read_transition(mut reader, mut block, transition, samples)? }
+    if reader.fading {
+        let blend = reader.blend
+        read_transition(mut reader, mut block, blend, samples)?
+    }
     if block.state == .Playing { reader.played += 1 }
     block.clip = reader.position
     block.generation = reader.generation
@@ -214,7 +220,7 @@ priv fn list_block(
     let ticket = InputTicket { input: feed.id, generation: feed.owner }
     if timing != slot.timing { feedback.push(.ListTimed { ticket, timing }) }
     if !paused && !slot.ended && show.current_frame >= reader.retry_frame {
-        if list_due(reader, status, transition) {
+        if list_due(reader, status, slot.list) {
             feedback.push(.Advance { input: feed.id, from: reader.active })
             // A failed append leaves the current item active. Avoid retrying
             // every frame when the journal is unavailable.

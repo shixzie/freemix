@@ -26,3 +26,13 @@ test "output ceilings: the row with a number wins, and off is a choice too" {
     let twice = OutputCeiling { kind: .Recording }
     assert (try validate_output_ceilings([twice, twice])).is_err()
 }
+
+test "output ceilings: one input's recording, clips, and a row taken away" {
+    let rows: Vec<OutputCeiling> = [OutputCeiling { kind: .Iso, millidb: .Some(-3_000) }, OutputCeiling { kind: .Iso, number: .Some(900), millidb: .None },
+        OutputCeiling { kind: .Replay, millidb: .Some(-2_000) }]
+    validate_output_ceilings(rows)?
+    assert ceiling_of(rows, .Iso, 1) == .Some(-3_000) && ceiling_of(rows, .Iso, 900).is_none() && ceiling_of(rows, .Replay, 0) == .Some(-2_000)
+    let fewer = forget_ceiling(rows, .Iso, .Some(900))
+    assert fewer.len() == 2 && ceiling_of(fewer, .Iso, 900) == .Some(-3_000)
+    assert (try validate_output_ceilings([OutputCeiling { kind: .Replay, number: .Some(1) }])).is_err()
+}

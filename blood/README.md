@@ -1,13 +1,15 @@
 # FreeMix — Pure Blood Workspace
 
 This directory is the pure-Blood rewrite of FreeMix: a live production system targeting the
-vMix 29 Pro/Max feature surface, frozen at protocol **2.199** and project/preset schema
+vMix 29 Pro/Max feature surface, frozen at protocol **2.200** and project/preset schema
 **118** (exact current versions, no legacy migrations). Everything here is Blood `0.0.19`
 (Anomaly, pre-alpha). **No Cargo, rustc, or Rust builds/tests are used**; the original Rust
 tree at the repository root is read-only domain reference only.
 
 For architecture, crate mapping, end-to-end flows, verification evidence, and honest
 coverage/security boundaries, see [`../docs/blood-architecture.md`](../docs/blood-architecture.md).
+
+What only people and real devices can prove is in [CERTIFICATION.md](CERTIFICATION.md); an outside security review starts from [SECURITY_REVIEW.md](SECURITY_REVIEW.md).
 
 ## Prerequisites
 
@@ -177,6 +179,8 @@ existing bundle; `status --json` is `@derive(std.Json)` machine-readable.
 
 ## Agents: search, call, Code Mode and MCP
 
+An agent that has only a release follows the section "For agents" of `tools/package/INSTALL.md`; `tools/e2e/agent_first_hour.sh` does exactly that.
+
 `freemix-cli` is also the agent entry point. All four forms use one method catalogue, so a method has
 the same name, schema, grant and result everywhere.
 
@@ -191,9 +195,9 @@ freemix-cli agent call show.get '{}' --control 127.0.0.1:19090
 
 # Code Mode: several calls and the logic between them in one confined program.
 freemix-cli code --control 127.0.0.1:19090 --eval \
-  'const s = await fm.show.get({}); const i = await fm.inputs.get({ input: s.program }); return i.name;'
+  'const s = await tools.show.get({}); const i = await tools.inputs.get({ input: s.program }); return i.name;'
 
-# MCP over stdio: tools freemix_search, freemix_call and freemix_execute.
+# MCP over stdio: the tools execute (Code Mode) and search.
 freemix-cli mcp --control 127.0.0.1:19090
 ```
 
@@ -218,10 +222,14 @@ MCP client entry (the token comes from the client's environment, never from a to
   `retryKey`. The same key with the same arguments returns the first receipt; with other arguments it
   is a `conflict`. An error says whether it is `retryable` and whether the outcome is `unknown`.
 - **Code Mode** is a small subset of JavaScript interpreted in Blood: `const`/`let`, `if`, `return`,
-  `throw`, `await fm.domain.method({...})`, and array helpers such as `filter`, `map` and `find`. It has
-  no loops, functions, files, network, clock or process access. A program is checked whole before its
-  first call; limits are 16 KiB of source, 16 calls, 64 KiB per argument object and 256 KiB of result.
+  `throw`, `await tools.namespace.method({...})`, `await search("words")`, and array helpers such as `filter`,
+  `map` and `find`. The value of the last line is the result when nothing is returned. It has no loops, functions, files, network, clock or process access. A program is checked whole before its
+  first call; limits are 64 KiB of source, 16 calls, 64 KiB per argument object and 256 KiB of result.
   A failed program still returns the receipts of the calls that completed.
+- **MCP has two tools.** `execute` runs a program. Its description has the rules, one line per namespace and the
+  signatures of a few methods, 12 KiB at most. `search` finds the other methods, inside a program too, and answers
+  `{ items: [{ path, description, signature }], remaining, next }` with signatures as TypeScript writes them;
+  `schema: true` adds the JSON Schemas. A wrong name or field answers with the signatures of what was meant.
 - **MCP** answers `2026-07-28` discovery and `2025-11-25` / `2025-06-18` initialization, and advertises
   `{"tools":{},"resources":{},"prompts":{}}`. Nothing it lists changes while it runs, so it offers no
   subscriptions: `resources/subscribe` is an unknown method, and `subscriptions/listen` is acknowledged
@@ -230,7 +238,7 @@ MCP client entry (the token comes from the client's environment, never from a to
     `freemix://code-mode`, `freemix://grants`, `freemix://errors` and `freemix://cancelled`. The method
     resources hold only what the launch grants allow, like `agent search` without `--all`.
   - *Prompts*: `inspect-show`, `plan-change`, `recover-unknown` and `write-program`.
-  - *Progress*: a `freemix_execute` request with `_meta.progressToken` gets one `notifications/progress`
+  - *Progress*: an `execute` request with `_meta.progressToken` gets one `notifications/progress`
     per completed call. There is no total, because a program may skip calls.
   - *Cancellation*: requests run one at a time. `notifications/cancelled` drops a request that has not
     started. A running one stops before its next call; a call already sent is finished and never undone.
@@ -241,8 +249,8 @@ MCP client entry (the token comes from the client's environment, never from a to
   - *Errors*: a failed tool sets `isError` and gives the error object as text and as structured content.
     A request that breaks the protocol gets a JSON-RPC error. Lines and results are limited to 1 MiB,
     nesting to 64 levels and ids to 256 bytes.
-- **Search** takes a method path or an operator's words (`go live`, `lower third`, `undo`). Each result has an
-  example that its own schema accepts, and most reads list the fields of their answer in `returns`.
+- **Search** takes a method path or an operator's words (`go live`, `lower third`, `undo`) and ranks by them (BM25
+  over path, words of the name, description and fields). `namespace: "titles"` lists one area.
 - `agent-evaluation.md` has ten read-only questions with exact answers for checking an agent.
 
 Besides the in-memory tests, four scripts run the real `freemix-cli` against a real `freemixd --sim` over TCP:

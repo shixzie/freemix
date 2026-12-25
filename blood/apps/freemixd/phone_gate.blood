@@ -22,6 +22,10 @@ priv const PHONE_RING_MS: u64 = 1_800_000
 priv const PHONE_RECEIPTS: u64 = 128
 /// Attempts, 20 ms apart, to put a caller on the input before the wish is given up.
 priv const PHONE_PLACE_TRIES: u64 = 600
+/// Keys that wait for the show's next tick, and those that are shown of a call.
+priv const PHONE_KEYS: u64 = 64
+priv const PHONE_DIGITS: u64 = 16
+priv const PHONE_SEATS: u64 = 128
 
 /// One round of the worker: what came from the network, and from the Opus decoders and encoders.
 pub struct PhoneRound {
@@ -46,6 +50,10 @@ pub struct PhoneTurn {
 
 @derive(Copy, Eq, Show)
 pub struct PhoneWish { pub guest: u64, pub input: u64 }
+
+/// A telephone key that may set off triggers.
+@derive(Eq, Show)
+pub struct PhoneKey { pub guest: u64, pub key: str }
 
 @derive(Eq, Show)
 pub struct PhoneFault { pub code: str, pub message: str }
@@ -78,6 +86,9 @@ priv struct PhonePerson {
     seating: PhoneSeating = .None
     ask_ms: u64 = 0
     live: bool = false
+    /// An operator lets this caller's telephone keys set off triggers.
+    acts: bool = false
+    digits: str = ""
     key: Option<str> = .None
     term: u64 = 0
     mark: u64 = 0
@@ -95,6 +106,11 @@ pub struct PhoneState {
     listed: bool = false
     people: Vec<PhonePerson> = []
     receipts: Vec<PhoneReceipt> = []
+    /// The last event that was looked at for keys, and keys for the show.
+    heard: u64 = 0
+    pressed: Vec<PhoneKey> = []
+    /// Call and guest, also of calls that are over.
+    seats: Vec<(u64, u64)> = []
 }
 
 // ---- Seats -------------------------------------------------------------------
@@ -250,8 +266,41 @@ priv fn phone_round(mut g: PhoneState, input: PhoneRound, now: u64) -> PhoneTurn
         }
     }
     turn.outs = s.take_outs()
+    phone_keys(mut g, s)
     g.switch = .Some(move s)
     turn
+}
+
+/// Notes every key once, and passes on those of callers who are in the show and whose keys may act. A key
+/// pressed before that is not made up for.
+priv fn phone_keys(mut g: PhoneState, s: freemix.sip.SipSwitch) {
+    for p in g.people {
+        let seat = (p.call, p.link.guest.value)
+        if !g.seats.contains(seat) { g.seats.push(seat) }
+        if g.seats.len() > PHONE_SEATS { g.seats.drop_front(1) }
+    }
+    let news = s.status(g.heard)
+    g.heard = news.last
+    for row in news.events {
+        if row.event is .Taken { id } {
+            // Another phone is there now, and nobody vouches for who holds it.
+            for p in mut g.people {
+                if p.call != id { continue }
+                p.acts = false
+                p.invited = false
+                p.incoming = true
+                p.digits = ""
+            }
+        }
+        let .Digit { id, digit } = row.event else { continue }
+        for p in mut g.people {
+            if p.call != id { continue }
+            p.digits = "${p.digits}${digit}"
+            if p.digits.len() > PHONE_DIGITS { p.digits = p.digits[p.digits.len() - PHONE_DIGITS..].clone() }
+            let held = news.calls.any { c => c.call.id == id && c.call.our_hold }
+            if p.acts && p.live && !held && g.pressed.len() < PHONE_KEYS { g.pressed.push(PhoneKey { guest: p.link.guest.value, key: digit.clone() }) }
+        }
+    }
 }
 
 // ---- What the desk may ask -----------------------------------------------------
@@ -306,6 +355,16 @@ priv fn phone_do(mut g: PhoneState, mut s: freemix.sip.SipSwitch, action: freemi
         .HangUp { call } => s.run(now, .HangUp { id: call }) catch { e => fail phone_refused(e) },
         .Hold { call, on } => s.run(now, .Hold { id: call, on }) catch { e => fail phone_refused(e) },
         .Press { call, digits } => s.run(now, .Press { id: call, digits: digits.clone() }) catch { e => fail phone_refused(e) },
+        .Music { call, on } => s.run(now, .Music { id: call, on }) catch { e => fail phone_refused(e) },
+        .Keys { call, on, anyone } => {
+            for p in mut g.people {
+                if p.call != call { continue }
+                if on && !anyone && p.incoming && !p.invited { fail phone_fault("permission_denied", "nobody vouches for this caller; use keys CALL anyone to let the keys act all the same") }
+                p.acts = on
+                return call
+            }
+            fail phone_fault("not_found", "there is no such call")
+        }
         .Dial { target, input } => {
             let (seat, link) = phone_seat_called(phone_label("", target, "phone")) catch { e => fail phone_lobby_fault(e) }
             let id = s.run(now, .Dial { target: target.clone() }) catch { e => {
@@ -320,12 +379,13 @@ priv fn phone_do(mut g: PhoneState, mut s: freemix.sip.SipSwitch, action: freemi
     }
 }
 
-priv fn phone_event(row: freemix.sip.SipLogRow, now: u64) -> freemix.protocol.PhoneEventRow {
+priv fn phone_event(g: PhoneState, row: freemix.sip.SipLogRow, now: u64) -> freemix.protocol.PhoneEventRow {
     let (event, call, detail): (str, Option<u64>, str) = match row.event {
         .Incoming { id } => ("incoming", .Some(id), ""),
         .Ringing { id } => ("ringing", .Some(id), ""),
         .Talking { id } => ("talking", .Some(id), ""),
         .TheirHold { id, on } => (if on { "held_there" } else { "back_there" }, .Some(id), ""),
+        .Taken { id } => ("taken_over", .Some(id), ""),
         .Digit { id, digit } => ("digit", .Some(id), digit.clone()),
         .Ended { id, why } => ("ended", .Some(id), match why {
             .HungUp => "hung_up", .TheyHungUp => "they_hung_up", .Cancelled => "cancelled", .NoAnswer => "no_answer", .Lost => "lost", .Failed { status } => "status_${status}",
@@ -333,7 +393,9 @@ priv fn phone_event(row: freemix.sip.SipLogRow, now: u64) -> freemix.protocol.Ph
         .Registered { .. } => ("registered", .None, ""),
         .RegisterFailed { status } => ("register_failed", .None, "status_${status}"),
     }
-    freemix.protocol.PhoneEventRow { number: row.number, age_ms: now.saturating_sub(row.at_ms), event, call, detail }
+    let guest: Option<u64> = .None
+    if call is .Some(id) { for (of, seat) in g.seats { if of == id { guest = .Some(seat) } } }
+    freemix.protocol.PhoneEventRow { number: row.number, age_ms: now.saturating_sub(row.at_ms), event, call, guest, detail }
 }
 
 priv fn phone_page(g: PhoneState, s: freemix.sip.SipSwitch, after: u64, server: freemix.protocol.ServerIdentity, id: str, now: u64) -> freemix.protocol.PhoneMessage {
@@ -343,7 +405,7 @@ priv fn phone_page(g: PhoneState, s: freemix.sip.SipSwitch, after: u64, server: 
     if status.registration is .Failed { status } { out.registration_status = .Some(status) }
     for c in status.calls {
         let row = freemix.protocol.PhoneCallRow {
-            call: c.call.id, incoming: c.call.incoming, name: c.call.name.clone(), number: c.call.number.clone(), held: c.call.our_hold, held_there: c.call.their_hold, encrypted: c.call.encrypted,
+            call: c.call.id, incoming: c.call.incoming, name: c.call.name.clone(), number: c.call.number.clone(), held: c.call.our_hold, held_there: c.call.their_hold, music: c.music, encrypted: c.call.encrypted,
             age_ms: now.saturating_sub(c.call.since_ms),
             state: match c.call.state { .Ringing => "ringing", .Dialling => "dialling", .RingingThere => "ringing_there", .Answered => "answered", _ => "talking" },
             codec: match c.call.media { .Some(m) => match m.codec { .Pcmu => "pcmu", .Pcma => "pcma", .Opus => "opus" }, .None => "" },
@@ -360,11 +422,13 @@ priv fn phone_page(g: PhoneState, s: freemix.sip.SipSwitch, after: u64, server: 
             row.invited = p.invited
             row.guest = .Some(p.link.guest.value)
             row.live = p.live
+            row.keys = p.acts
+            row.digits = p.digits.clone()
             row.input = match p.seating { .None => "none", .Waiting { .. } => "waiting", .Done => "done", .Refused => "refused" }
         }
         out.calls.push(move row)
     }
-    for row in status.events { out.events.push(phone_event(row, now)) }
+    for row in status.events { out.events.push(phone_event(g, row, now)) }
     out
 }
 
@@ -382,7 +446,8 @@ priv fn phone_answer(mut g: PhoneState, server: freemix.protocol.ServerIdentity,
         if done is .None && fault is .None {
             // A person knows whom to call. A program may have it from whoever called.
             let loose = request.agent == .Some(true) && request.action is .Dial { .. } && !g.listed
-            let tried: Result<u64, PhoneFault> = if loose { .Err(phone_fault("permission_denied", "agents may only dial numbers that --sip-dial lists")) } else { try phone_do(mut g, mut s, request.action, now) }
+            let bold = request.agent == .Some(true) && request.action is .Keys { anyone: true, .. }
+            let tried: Result<u64, PhoneFault> = if bold { .Err(phone_fault("permission_denied", "only a person may let the keys of a caller act whom nobody vouches for")) } else if loose { .Err(phone_fault("permission_denied", "agents may only dial numbers that --sip-dial lists")) } else { try phone_do(mut g, mut s, request.action, now) }
             match tried {
                 .Ok(call) => {
                     done = .Some((call, false))
@@ -407,9 +472,12 @@ priv fn phone_answer(mut g: PhoneState, server: freemix.protocol.ServerIdentity,
 
 priv fn phone_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
-priv fn phone_state(launch: PhoneLaunch, password: str, seed: Vec<u8>) -> std.sync.Mutex<Option<PhoneState>> {
+priv fn phone_state(launch: PhoneLaunch, password: str, seed: Vec<u8>) -> std.sync.Mutex<Option<PhoneState>> needs { std.sys.Clock } {
     match phone_setup(launch, password) {
-        .Some(setup) => std.sync.Mutex.new(.Some(PhoneState { listed: !launch.dial.is_empty(), switch: .Some(freemix.sip.SipSwitch.new(move setup, seed.view_of())) })),
+        .Some(setup) => {
+            setup.now_s = .Some(std.sys.Clock.wall().ns.to_u64() / 1_000_000_000)
+            std.sync.Mutex.new(.Some(PhoneState { listed: !launch.dial.is_empty(), switch: .Some(freemix.sip.SipSwitch.new(move setup, seed.view_of())) }))
+        }
         .None => std.sync.Mutex.new(.None),
     }
 }
@@ -418,7 +486,7 @@ priv fn phone_on(launch: PhoneLaunch) -> bool { launch.listen.is_some() }
 priv fn phone_permit() -> std.sync.Semaphore { std.sync.Semaphore.new(1) }
 
 /// The same as `Off` when `launch` names no address. `seed` is 32 random bytes.
-pub layer PhoneGate.Live(launch: PhoneLaunch, password: str, seed: Vec<u8>): PhoneGate {
+pub layer PhoneGate.Live(launch: PhoneLaunch, password: str, seed: Vec<u8>): PhoneGate needs { std.sys.Clock } {
     let on: bool = phone_on(launch)
     let state: std.sync.Mutex<Option<PhoneState>> = phone_state(launch, password, seed)
     /// One permit: whoever has it may have the calls.
@@ -444,6 +512,14 @@ priv fn phone_wishes() -> Vec<PhoneWish> needs { PhoneGate } {
     let .Some(calls) = PhoneGate.lend() else { return [] }
     let out: Vec<PhoneWish> = []
     for p in calls.people { if p.key is .Some(_) && p.seating is .Waiting { .. } { out.push(PhoneWish { guest: p.link.guest.value, input: p.input }) } }
+    PhoneGate.back(move calls)
+    out
+}
+
+/// Keys for the show, each given out once.
+priv fn phone_pressed() -> Vec<PhoneKey> needs { PhoneGate } {
+    let .Some(calls) = PhoneGate.lend() else { return [] }
+    let out = std.mem.replace(mut calls.pressed, [])
     PhoneGate.back(move calls)
     out
 }
@@ -501,6 +577,7 @@ priv layer PhonePlaces: http.Ticker needs { http.Ticker, PhoneGate, DaemonMainte
             }
         }
         if due { for w in phone_wishes() { phone_placed(w.guest, DaemonMaintenance.place_guest(w.guest, w.input)) } }
+        if due { for k in phone_pressed() { DaemonMaintenance.guest_key(k.guest, k.key) } }
         http.Ticker.on_tick(now_ms)
     }
 }

@@ -265,17 +265,6 @@ priv fn count_broker_lines(effects: Vec<NodeEffect>) -> u64 {
     count
 }
 
-priv fn count_frames_delivered(effects: Vec<NodeEffect>) -> u64 {
-    let count: u64 = 0u64
-    for effect in effects {
-        match effect {
-            .SendFrameTo { .. } => count += 1u64
-            _ => ()
-        }
-    }
-    count
-}
-
 pub fn simulate_capture_session(serve: ServeConfig) -> SimSessionReport fails { CaptureNodeError } {
     let snapshot = simulated_capture_snapshot()
     let selectors: Vec<CameraSelector> = if serve.cameras.len() == 0u64 {

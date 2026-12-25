@@ -19,13 +19,13 @@ test "data trial: what unpacks, nests or follows offsets is tried elsewhere, and
         assert trial_format(std.json.decode<TrialNote>(std.json.encode(note))?) == .Some(format.clone())
         // Whatever is in it, the other process comes to the end of it.
         let .Some(packed) = trial_pack(format, b"PK\x03\x04 <a><b> SQLite format 3\0") else { fail NotFound {} }
-        try_provider_payload(packed.view_of())
-        try_provider_payload(packed.view_of()[0..packed.len() / 2])
+        let _ = try_provider_payload(packed.view_of())
+        let _ = try_provider_payload(packed.view_of()[0..packed.len() / 2])
     }
     for format in [ProviderFormat.Text, .Typed, .Table(.Json(ParseLimits.default())), .Table(.Csv(CsvOptions.default()))] { assert trial_note(format) is .None }
-    try_provider_payload([])
-    try_provider_payload(b"\xff\xff\xff\xffnonsense")
-    try_provider_payload(b"\0\0\0\x02{}rest")
+    let _ = try_provider_payload([])
+    let _ = try_provider_payload(b"\xff\xff\xff\xffnonsense")
+    let _ = try_provider_payload(b"\0\0\0\x02{}rest")
 }
 
 test "data trial: a payload that fails its trial is never parsed here, and each way to fail has its word" {

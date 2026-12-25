@@ -112,7 +112,7 @@ priv fn device_role(role: freemix.protocol.WebDeviceRole) -> freemix.auth.Device
 
 /// Paired devices, the one outstanding pairing, and the shared limits.
 /// The default has no gateway: nothing pairs or authenticates.
-pub service WebAccess default WebAccess.Off {
+pub shareable service WebAccess default WebAccess.Off {
     fn enabled() -> bool
     /// Management answers `unavailable` and pairing is refused until the
     /// bound listener's address is published; `None` withdraws it.

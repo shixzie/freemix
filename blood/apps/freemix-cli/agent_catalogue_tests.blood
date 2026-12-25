@@ -85,44 +85,6 @@ test "agent catalogue: the example table names only methods and fields that exis
     }
 }
 
-test "agent catalogue: words an operator uses find the method" {
-    let rows: [(str, str); 57] = [
-        ("who is on air", "show.get"), ("start recording", "recorders.set"), ("stop the stream", "streams.set"),
-        ("go live on youtube", "streams.set"), ("fade to black", "switcher.black"), ("dissolve", "switcher.transition"),
-        ("cut", "switcher.cut"), ("list cameras", "inputs.list"), ("mute microphone", "mixer.mute"),
-        ("turn up volume", "mixer.gain"), ("lower third", "titles.list"), ("change name in title", "titles.setFields"),
-        ("take title off air", "titles.takeOff"), ("run macro", "shortcuts.run"), ("make a hotkey", "shortcuts.save"),
-        ("next slide", "pages.turn"), ("dvd menu", "pages.disc"), ("move robot camera", "ptz.nudge"),
-        ("ptz preset", "ptz.recall"), ("stop ptz", "ptz.stop"), ("add a color input", "inputs.add"),
-        ("delete input", "inputs.remove"), ("green screen", "scenes.setKey"), ("picture-in-picture", "scenes.addLayer"),
-        ("countdown", "clocks.list"), ("start timer", "clocks.start"), ("draw arrow", "telestrator.draw"),
-        ("slow motion", "replay.play"), ("save the last seconds", "replay.captureLast"), ("highlight reel", "reels.list"),
-        ("dropped frames", "stats.get"), ("cpu load", "stats.get"), ("acknowledge alarm", "alerts.ack"),
-        ("open website", "browser.navigate"), ("undo mistake", "history.undo"), ("color correction", "grades.set"),
-        ("apply lut", "grades.set"), ("next cue", "cues.go"), ("play video", "media.transport"),
-        ("noise gate", "dsp.setGate"), ("equalizer", "dsp.setEq"), ("schedule playlist", "playlist.setTimes"),
-        ("learn midi", "surfaces.learn"), ("spreadsheet rows", "data.preview"),
-        ("start iso recording", "iso.start"), ("change multiviewer layout", "multiview.set"), ("freeze delay", "delays.order"),
-        ("set up stinger", "stingers.set"), ("bind keyboard key", "keys.set"), ("mouse wheel", "keys.list"),
-        ("t-bar", "mixes.tbarMove"), ("waiting guests", "guests.list"), ("paired browsers", "access.status"), ("title still", "titles.preview"),
-        ("full screen display", "outputs.setDisplay"), ("m3u playlist", "medialists.importM3u"), ("delete reel", "reels.delete"),
-    ]
-    let catalogue = agent_catalogue()
-    let all = AgentAccess { project: "1", grants: AGENT_GRANTS.to_vec() }
-    let bad: Vec<str> = []
-    for row in rows {
-        let request = std.json.object()
-        request.push("query", agent_string(row.0))
-        let page = agent_search(catalogue, all, request.finish())?.get("items")?
-        let seen: Vec<str> = []
-        for i in 0..page.len() { seen.push(agent_text(page.at(i)?, "method")?) }
-        if !seen.contains(row.1) { agent_problem(mut bad, row.0, "${row.1} is not in ${std.text.join(seen, " ")}") }
-    }
-    agent_none("queries", bad)
-    let nothing = agent_search(catalogue, all, asw_json(r#"{"query":"zzz qqq"}"#)?)?
-    assert nothing.get("total")?.as_u64() == .Some(0)
-}
-
 /// The daemon carries these out without changing, publishing or recording
 /// anything. A request that is not here cannot be the plan of a read.
 priv fn act_only_reads(ask: freemix.protocol.ClientMessage) -> bool {
@@ -206,13 +168,14 @@ test "agent catalogue: every method says what it answers, and its example fits i
     }
 }
 
-test "agent catalogue: an exact path gives the schema of the answer, a search does not" {
-    let access = AgentAccess { project: "", grants: [] }
-    let one = agent_search(agent_catalogue(), access, asw_json(r#"{"query":"show.get"}"#)?)?.get("items")?
-    assert one.len() == 1 && one.at(0)?.get("outputSchema")?.get("properties")?.get("program")?.get("pattern")?.as_str() == .Some("^-?[0-9]+$")
-    assert agent_text(one.at(0)?.get("answerExample")?, "method")? == "show.get"
-    let many = agent_search(agent_catalogue(), access, asw_json(r#"{"query":"list cameras"}"#)?)?.get("items")?
-    for i in 0..many.len() { assert many.at(i)?.get_view("outputSchema").is_none() && agent_text(many.at(i)?, "returns")? != "" }
+test "agent catalogue: JSON Schemas come only when asked for" {
+    let one = agent_search(agent_catalogue(), AgentAccess {}, asw_json(r#"{"query":"show.get","schema":true}"#)?)?.get("items")?
+    let schema = one.at(0)?.get("schema")?
+    assert one.len() == 1 && schema.get("output")?.get("properties")?.get("program")?.get("pattern")?.as_str() == .Some("^-?[0-9]+$")
+    assert agent_text(schema.get("answerExample")?, "method")? == "show.get"
+    let many = agent_search(agent_catalogue(), AgentAccess {}, asw_json(r#"{"query":"list cameras"}"#)?)?.get("items")?
+    assert many.len() > 1
+    for i in 0..many.len() { assert many.at(i)?.get_view("schema").is_none() && agent_text(many.at(i)?, "signature")?.starts_with("tools.") }
 }
 
 test "agent catalogue: the check of an installation answers by its schema, which names no show" {

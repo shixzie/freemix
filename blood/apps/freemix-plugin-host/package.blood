@@ -6,9 +6,5 @@ Package {
         Dep { name: "freemix.install" }
         Dep { name: "freemix.plugins" }
         Dep { name: "freemix.plugin_api" }
-        Dep { name: "freemix.capabilities" }
-    ]
-    test_deps: [
-        Dep { name: "verify", source: .Blood }
     ]
 }

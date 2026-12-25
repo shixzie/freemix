@@ -168,7 +168,7 @@ priv fn dsp_board_fields(stage: u64) -> Vec<freemix.ui.DspDeskField> {
         9 => [freemix.ui.DspDeskField.GateThreshold, .GateRange, .GateAttack, .GateHold, .GateRelease].to_vec(),
         10 => [freemix.ui.DspDeskField.ExpanderThreshold, .ExpanderRatio, .ExpanderRange, .ExpanderAttack, .ExpanderRelease].to_vec(),
         11 => [freemix.ui.DspDeskField.CompressorThreshold, .CompressorRatio, .CompressorKnee, .CompressorMakeup, .CompressorAttack, .CompressorRelease].to_vec(),
-        12 => [freemix.ui.DspDeskField.LimiterCeiling, .LimiterRelease].to_vec(),
+        12 => [freemix.ui.DspDeskField.LimiterCeiling, .LimiterRelease, .LimiterTruePeak].to_vec(),
         _ => {
             let band = stage - DB_BAND
             [freemix.ui.DspDeskField.BandFrequency { band }, .BandGain { band }, .BandQ { band }].to_vec()
@@ -213,12 +213,13 @@ priv fn dsp_board_switch(rack: freemix.protocol.DspDeskRack, stage: u64) -> Opti
 // ---- Numbers -------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
-priv enum DspBoardUnit { Level, Time, Hertz, Ratio, Quality }
+priv enum DspBoardUnit { Level, Time, Hertz, Ratio, Quality, Switch }
 
 priv fn dsp_board_unit(field: freemix.ui.DspDeskField) -> DspBoardUnit {
     match field {
         .HighPassFrequency | .BandFrequency { .. } => .Hertz,
         .BandQ { .. } => .Quality,
+        .LimiterTruePeak => .Switch,
         .ExpanderRatio | .CompressorRatio => .Ratio,
         .BandGain { .. } | .GateThreshold | .GateRange | .ExpanderThreshold | .ExpanderRange | .CompressorThreshold | .CompressorKnee
             | .CompressorMakeup | .LimiterCeiling => .Level,
@@ -227,7 +228,7 @@ priv fn dsp_board_unit(field: freemix.ui.DspDeskField) -> DspBoardUnit {
 }
 
 /// Everything but hertz is kept in thousandths of what is shown.
-priv fn dsp_board_places(field: freemix.ui.DspDeskField) -> u64 { if dsp_board_unit(field) == .Hertz { 0 } else { 3 } }
+priv fn dsp_board_places(field: freemix.ui.DspDeskField) -> u64 { if dsp_board_unit(field) == .Hertz || field == .LimiterTruePeak { 0 } else { 3 } }
 
 priv fn dsp_board_number(field: freemix.ui.DspDeskField, value: i64) -> str { designer_decimal(value, dsp_board_places(field)) }
 
@@ -240,7 +241,7 @@ priv fn dsp_board_parse(field: freemix.ui.DspDeskField, text: str) -> Option<i64
 
 /// Half a decibel, or about a tenth of the value for what is heard in ratios.
 priv fn dsp_board_step(field: freemix.ui.DspDeskField, value: i64) -> i64 {
-    let least: i64 = match dsp_board_unit(field) { .Level => return 500, .Time | .Ratio => 100, .Hertz => 1, .Quality => 10 }
+    let least: i64 = match dsp_board_unit(field) { .Level => return 500, .Time | .Ratio => 100, .Hertz | .Switch => 1, .Quality => 10 }
     let step: i64 = 1
     while step * 100 <= value { step *= 10 }
     std.num.max(least, step)

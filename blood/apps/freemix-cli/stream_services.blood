@@ -23,7 +23,8 @@ priv fn stream_mode_line(m: freemix.model.StreamServiceMode) -> str {
 priv fn stream_services_list() -> str {
     let out: str = ""
     for s in freemix.model.stream_services() {
-        out.push("${s.name}, read on ${s.read}: ${s.source}\n")
+        out.push("${s.name}, as published ${s.read}: ${s.source}\n")
+        if s.doubt is .Some(d) { out.push("  unverified: ${d.text()}\n") }
         if s.server is .Some(at) { out.push("  server: ${at}\n") } else { out.push("  server: the one that its own page shows with the stream key\n") }
         if s.backup is .Some(at) { out.push("  backup server: ${at}\n") }
         for m in s.modes { out.push("${stream_mode_line(m)}\n") }
@@ -79,9 +80,10 @@ pub fn stream_targets_report(p: freemix.model.Project) -> (str, bool) {
 }
 
 /// `args[0]` is `stream-services`.
-pub fn run_stream_services(args: [str]) -> CliOutcome needs { std.sys.Fs } {
+pub fn run_stream_services(args: [str]) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } {
     if args.len() == 1 { return CliOutcome.success(stream_services_list()) }
     if args.len() != 2 || args[1].starts_with("-") { return CliOutcome.failure(2, "error: use freemix-cli ${STREAM_SERVICES_USAGE}") }
+    if freemix.vetting.refuse_project(args[1]) is .Some(fault) { return CliOutcome.failure(1, "error: ${fault.message()}") }
     let project = freemix.persistence.load_project_bundle(args[1]) catch {
         _ => return CliOutcome.failure(1, "error: cannot read the project")
     }

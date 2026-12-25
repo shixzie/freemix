@@ -11,6 +11,10 @@ test "turn: guests get an account only from a shared secret, never the studio's 
     reach.turn = .Some(RtcTurnServer { at: nt_at(3479), tcp: false, account: .Shared { secret: "north" } })
     let shared = reach.again().helpers(1_000)
     assert shared.len() == 2 && shared[1].urls == ["turn:127.0.0.1:3479?transport=udp", "turn:127.0.0.1:3479?transport=tcp"]
+    reach.turn_tls = rtc_turn_tls_name("turn.example.org")
+    assert reach.again().helpers(1_000)[1].urls[2] == "turns:turn.example.org:443?transport=tcp" && own[0].urls.len() == 1
+    assert rtc_turn_tls_name("turn.example.org:5349") == .Some("turn.example.org:5349")
+    for bad in ["", "turn", "turn.example.org:0", "turn.example.org:70000", "turn.example.org:x", "a.b:1:2", "a.b/x", "-a.b", "a.b?c"] { assert rtc_turn_tls_name(bad) is .None }
     assert shared[1].username == .Some("44800:guest") && !(shared[1].credential ?? "north").contains("north")
     assert rtc_turn_address("tcp:192.0.2.1:3478") is .Some((_, true)) && rtc_turn_address("udp:192.0.2.1:3478") is .Some((_, false))
     assert rtc_turn_address("192.0.2.1:3478") is .Some((_, false)) && rtc_turn_address("tls:192.0.2.1:3478") is .None && rtc_turn_address("tcp:0.0.0.0:1") is .None

@@ -212,7 +212,7 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
     let job = VmixJob { caller: freemix.ingress.CallerContext { via: .Some(.Vmix), ..caller }, snapshot: snapshot.clone(), state: state.clone(), call: call.clone(), id: id.clone(), now_ms, revision: snapshot.revision }
     if call.also is .Some(other) { job.call.also = .Some(freemix.ingress.CallerContext { via: .Some(.Vmix), ..other }) }
     // Those desks time their work with the clock of the vMix listeners.
-    if !presets.kept && call.op is .MultiCorder(_) | .Browser(_) | .PtzDrive(_, _, _, _) | .PtzFocus(_) | .PtzRecall | .PtzStop | .Replay(_)
+    if !presets.kept && call.op is .MultiCorder(_) | .Browser(_) | .PtzDrive(_, _, _, _) | .PtzFocus(_) | .PtzRecall | .PtzStop | .PtzHome | .Replay(_)
         | .SlowMotion | .SaveDelay | .VolumeFade(_) | .LayerSwap(_) | .DelayRecord(_) | .Fullscreen(_) {
         fail vmix_unavailable("this function needs the vMix listener")
     }
@@ -298,6 +298,7 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
         }
         .Stinger(slot) => vmix_stinger(mut job, slot)?,
         .Overlay(channel, act) => vmix_overlay(mut job, channel, act)?,
+        .OverlayPreview(channel) => vmix_overlay_preview(mut job, channel)?,
         .OverlayAllOff => for row in snapshot.overlays {
             if row.active { job.send(.SetOverlay { channel: row.channel, source: .None, active: false, duration_frames: 1 })? }
         },
@@ -309,7 +310,7 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
             .Start => .Start { at: .Now, from: .None }, .Stop => .Stop, .Next => .Next, .Previous => .Previous,
         } })?,
         .InputAudio(_) | .InputAudioAuto(_) | .InputBus(_) | .Solo(_) | .SoloAllOff | .Volume | .Balance | .BusAudio(_, _)
-        | .BusVolume(_) | .SendVolume(_) => vmix_audio(mut job)?,
+        | .BusVolume(_) | .SendVolume(_) | .InputGain(_) => vmix_audio(mut job)?,
         .Plugin(want) => vmix_plugin(mut job, want)?,
         .ChannelVolume(channel) => vmix_channel_volume(mut job, channel)?,
         .Record(want) => vmix_outputs(mut job, want, [.Recorder { slot: vmix_main_recorder() }], state.recording)?,
@@ -340,7 +341,8 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
         .DataRow(step) => vmix_data_row(mut job, step)?,
         .Browser(act) => vmix_browser(mut job, act)?,
         .PtzDrive(pan, tilt, zoom, focus) => vmix_ptz_drive(mut job, [pan, tilt, zoom, focus])?,
-        .PtzFocus(_) | .PtzRecall | .PtzStop => vmix_ptz(mut job)?,
+        .PtzFocus(_) | .PtzRecall | .PtzStop | .PtzHome => vmix_ptz(mut job)?,
+        .PtzVirtual(act) => vmix_ptz_place(mut job, act)?,
         .Replay(act) => vmix_replay(mut job, act, mut presets)?,
         .SlowMotion => vmix_slow_motion(mut job)?,
         .SaveDelay => vmix_save_delay(mut job)?,
@@ -350,13 +352,34 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
         .FullscreenSource(slot) => vmix_fullscreen_source(mut job, slot)?,
         .Srt(want) => vmix_srt(mut job, want)?,
         .Auto(what, on) => vmix_auto(mut job, what, on)?,
-        .VirtualInput => {
-            let source = job.input()?
-            let input = vmix_free_input(job)?
-            job.send(.Inputs { operation: .Duplicate { source, input, name: .None } })?
-        }
+        .VirtualInput => vmix_virtual_input(mut job)?,
+        .InputPlace(what) => vmix_look_place(mut job, what)?,
+        .InputAlpha => vmix_alpha(mut job)?,
+        .Effect(number, want) => vmix_effect(mut job, mut presets, number, .Some(want))?,
+        .EffectStrength(number) => vmix_effect(mut job, mut presets, number, .None)?,
+        .Filter(what, on) => vmix_filter(mut job, what, on)?,
+        .VideoDelay => vmix_video_delay(mut job)?,
+        .SlideEffect | .SlideEffectTime | .SlideTime => vmix_slides(mut job)?,
+        .Snapshot(input) => vmix_snapshot(mut job, input)?,
+        .ListExport => vmix_export_list(mut job)?,
+        .DurationLog => vmix_log_duration(mut job)?,
+        .TitleAnimate => vmix_animate_title(mut job)?,
+        .RefreshSurfaces => vmix_refresh_surfaces(mut job)?,
+        .Fader => vmix_tbar(mut job)?,
         .LayerSwap(both) => vmix_swap_layers(mut job, mut presets, both)?,
         .DelayRecord(want) => vmix_record_delay(mut job, mut presets, want)?,
+        .HeadphoneVolume => {
+            let gain_millidb = vmix_volume(job.value()?)?
+            job.monitor(.Level { gain_millidb })?
+        }
+        .PreFader(want) => vmix_pfl(mut job, want)?,
+        .BusSolo(want) => vmix_bus_solo(mut job, want)?,
+        .GuestReturn(sound) => vmix_guest_return(mut job, sound)?,
+        .Hold(want) => vmix_hold(mut job, want)?,
+        .Go => vmix_go(mut job)?,
+        .TitleVisible(_, _) | .TitleTextColor | .TickerSpeed => vmix_title_part(mut job)?,
+        .TitleRow(step) => vmix_title_row(mut job, step)?,
+        .OmtSource(named) => vmix_omt_source(mut job, named)?,
         .Undo => match snapshot.edit_history.next_undo {
             .Some(expected_edit) => job.send(.Undo { expected_edit })?,
             .None => fail vmix_unavailable("there is nothing to undo"),
@@ -460,11 +483,18 @@ priv fn vmix_stinger(mut job: VmixJob, number: u8) needs { freemix.ingress.Autho
     if !others.is_empty() { job.send(.Bank { operation: .MixStinger { targets: others, slot, duration_frames } })? }
 }
 
+/// What an overlay call puts on air: without an Input, what the channel shows over Preview.
+priv fn vmix_overlay_named(job: VmixJob, at: u64, act: VmixOverlayAct) -> Option<freemix.protocol.WireInputId> fails { ApiError } {
+    if !(act is .Toggle | .In) { return .None }
+    let waiting = job.state.preview_overlays[at]
+    if job.target()?.is_none() && waiting.is_some() { return waiting }
+    .Some(job.input()?)
+}
+
 priv fn vmix_overlay(mut job: VmixJob, number: u8, act: VmixOverlayAct) needs { freemix.ingress.Authority } fails { ApiError } {
     let channel = freemix.protocol.WireOverlayChannelId { number }
     let at = number.to_u64() - 1
-    let named: Option<freemix.protocol.WireInputId> = .None
-    if act is .Toggle | .In { named = .Some(job.input()?) }
+    let named = vmix_overlay_named(job, at, act)?
     for mix in job.mixes()? {
         let shown: Option<freemix.protocol.WireInputId> = .None
         if mix == 1 { shown = job.state.overlays[at] } else {
@@ -489,6 +519,14 @@ priv fn vmix_overlay(mut job: VmixJob, number: u8, act: VmixOverlayAct) needs { 
             job.send(.SetOverlay { channel, source: want, active: want.is_some(), duration_frames: 1 })?
         }
     }
+}
+
+/// The same input again takes it away, another one takes its place.
+priv fn vmix_overlay_preview(mut job: VmixJob, number: u8) needs { freemix.ingress.Authority } fails { ApiError } {
+    let named = job.input()?
+    let input: Option<freemix.protocol.WireInputId> = if job.state.preview_overlays[number.to_u64() - 1] == .Some(named) { .None } else { .Some(named) }
+    job.send(.OverlayDesk { operation: freemix.protocol.OverlayDeskCommand {
+        channel: freemix.protocol.WireOverlayChannelId { number }, operation: .Preview { input } } })?
 }
 
 /// vMix zooms a picture in picture to the full frame and back. FreeMix has

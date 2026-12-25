@@ -53,8 +53,11 @@ priv fn aot_refusal(path: str, json: str) -> str {
 }
 
 test "agent operate: arguments that do not fit together are refused before a connection" {
-    let rows: [(str, str); 10] = [
+    let rows: [(str, str); 13] = [
         ("inputs.add", r#"{"input":"9","name":"A","source":"bars","color":1}"#),
+        ("inputs.add", r#"{"input":"9","name":"A","source":"bars","images":"asset://pics"}"#),
+        ("inputs.add", r#"{"input":"9","name":"A","source":"slides"}"#),
+        ("inputs.add", r#"{"input":"9","name":"A","source":"slides","images":"/etc"}"#),
         ("inputs.add", r#"{"input":"9","name":"A","source":"replay","toneHz":1000}"#),
         ("inputs.remove", r#"{"inputs":[]}"#), ("inputs.remove", r#"{"inputs":["1","1"]}"#), ("inputs.remove", r#"{"inputs":[1]}"#),
         ("pages.turn", r#"{"input":"1","to":"page"}"#), ("pages.turn", r#"{"input":"1","to":"next","page":2}"#),
@@ -71,6 +74,8 @@ test "agent operate: a camera move is bound to what was read and a stop is not" 
     assert move_it.expected_revision == .Some(5)
     let .Drive { target, serial, pan, tilt, hold_ms, .. } = move_it.command else { assert false; return }
     assert target.run == 8 && target.epoch == 4 && target.generation == 2 && serial == 6 && pan == -500 && tilt == 0 && hold_ms == 300
+    let place = std.json.Value.parse(r#"{"input":"3","run":"8","generation":"2","epoch":"4","serial":"6","pan":-5,"tilt":6,"revision":"5"}"#)?
+    assert agent_plan("ptz.goto", place, "q")? is .Page(.Ptz(there)) && there.command == .Place { target, pan: -5, tilt: 6, zoom: .None }
     let .Page(.Ptz(stop)) = agent_plan("ptz.stop", std.json.Value.parse(r#"{"input":"3","revision":"5"}"#)?, "q")? else { assert false; return }
     assert stop.expected_revision.is_none() && stop.command is .Stop { .. }
 }

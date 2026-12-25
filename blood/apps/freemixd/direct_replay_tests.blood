@@ -60,6 +60,7 @@ priv fn dr_record(mut s: DrShow, count: u64) -> bool
                 c.group = .Some(move group)
                 c.take = s.desk.slots.len()
                 open_session_slot(mut s.desk, mut s.log, .Iso { take: 1, lane: c.take }, .Iso { input: c.input, name: "Camera ${c.input}" }, c.lane.spec, "Camera", at)
+                show_session_slot(mut s.desk, mut s.log, c.take)
             }
             let .Some(g) = c.group.take() else { return false }
             let samples = iso_samples(mut c.skew, 1601, 30_000, 1001)
@@ -98,10 +99,10 @@ priv fn dr_record(mut s: DrShow, count: u64) -> bool
 /// Writes the manifest as the daemon does when replay asks for a recording.
 priv fn dr_publish(mut s: DrShow) needs { std.sys.Fs, std.sys.Stdio } {
     for slot in s.desk.slots {
-        let (pieces, _) = session_pieces(slot, 0, false)
+        let (pieces, _, _) = session_pieces(slot, 0, false)
         s.log.found(slot.take, pieces, false, false)
     }
-    store_session(mut s.desk, s.log, false)
+    provide { SessionFiles.Now } { store_session(s.log, false) }
 }
 
 priv fn dr_finish(mut s: DrShow) -> bool needs { freemix.live_sink.Sinks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
@@ -115,11 +116,11 @@ priv fn dr_finish(mut s: DrShow) -> bool needs { freemix.live_sink.Sinks, std.sy
             std.sys.Clock.sleep(std.time.millis(1))
         }
         s.log.close(c.take, "stopped")
-        let (pieces, complete) = session_pieces(s.desk.slots[c.take], s.log.frames(c.take), false)
+        let (pieces, complete, _) = session_pieces(s.desk.slots[c.take], s.log.frames(c.take), false)
         s.log.found(c.take, pieces, true, complete)
         if !g.finished() || !complete { return false }
     }
-    store_session(mut s.desk, s.log, true)
+    provide { SessionFiles.Now } { store_session(s.log, true) }
     true
 }
 
@@ -191,7 +192,7 @@ test "direct replay: files that are still recorded play the same timecode from c
         let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
         for name in ["iso", "out", "replay"] { std.sys.Fs.make_dir_all("${dir}/${name}")? }
         let c = dr_config(dir, "${dir}/iso")
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_replay.ReplayDesk.Live(c.clone()) } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_replay.ReplayDesk.Live(c.clone()) } {
             if (try freemix.live_sink.Sinks.probe()).is_err() {
                 assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
                 return
@@ -356,7 +357,7 @@ priv fn dr_round_trip(dir: str, encoder: freemix.live_sink.SinkEncoder, entry: s
 
 test "direct replay: an H.264 session plays and exports with its clip IDs, files and timecodes on record" {
     provide { NativeTestHost, std.tasks.PoolTasks, std.sys.Stdio.Capture } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             if (try freemix.live_sink.Sinks.probe()).is_err() {
                 assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
                 return
@@ -370,7 +371,7 @@ test "direct replay: an H.264 session plays and exports with its clip IDs, files
 
 test "direct replay: an HEVC session is tagged hvc1, plays and exports, or is refused where FFmpeg has no encoder" {
     provide { NativeTestHost, std.tasks.PoolTasks, std.sys.Stdio.Capture } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             let .Ok(caps) = (try freemix.live_sink.Sinks.probe()) else {
                 assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
                 return
@@ -448,7 +449,7 @@ test "direct replay: the four-angle monitor shows a recorded event from every ca
         for name in ["iso", "out", "replay"] { std.sys.Fs.make_dir_all("${dir}/${name}")? }
         let c = dr_config(dir, "${dir}/iso")
         let quad = freemix.live_replay.QuadConfig { cameras: [replay_camera(9)] }
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_replay.ReplayDesk.Live(c.clone()),
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_replay.ReplayDesk.Live(c.clone()),
             freemix.live_replay.QuadDesk.Live(move quad) } {
             if (try freemix.live_sink.Sinks.probe()).is_err() {
                 assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
@@ -501,7 +502,7 @@ test "direct replay: a stored network stream plays every picture once, however l
         let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
         for name in ["iso", "out", "replay"] { std.sys.Fs.make_dir_all("${dir}/${name}")? }
         let c = dr_config(dir, "${dir}/iso")
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_replay.ReplayDesk.Live(c.clone()) } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_replay.ReplayDesk.Live(c.clone()) } {
             if (try freemix.live_sink.Sinks.probe()).is_err() {
                 assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
                 return

@@ -228,3 +228,22 @@ test "iso timecode: a failed manifest write leaves the old one whole and no temp
         assert load_session("/rec", "c") == .Damaged
     }
 }
+
+test "session manifest: recording 1,025 is counted in the file itself, which says that it is incomplete" {
+    let log = SessionLog.begin("full", 1000, SM_START, 0, 30, 1) ?? fail RecError.NotFound { what: "timecode" }
+    for i in 0..MAX_SESSION_TAKES {
+        assert !log.is_full()
+        let _ = log.open(sm_program("/rec/show-${i}.mp4"), 1000 + i)
+    }
+    assert log.is_full() && !encode_session(log.manifest("/rec", true)).contains("unlisted")
+    log.leave_out(1000 + MAX_SESSION_TAKES)
+    log.leave_out(9000)
+    let m = log.manifest("/rec", true)
+    assert m.files.len() == MAX_SESSION_TAKES && m.unlisted == .Some(SessionUnlisted { recordings: 2, since: .Some(MAX_SESSION_TAKES) })
+    // Also after recovery, and from another folder.
+    let read = decode_session(encode_session(m))?
+    assert read == m && repair_session(read, [], "/rec").unlisted == m.unlisted
+    for i in 0..MAX_SESSION_TAKES + 1 { log.copied(7, "/rec/direct-${i}.mp4") }
+    let full = log.manifest("/rec", true)
+    assert full.copies.len() == MAX_SESSION_TAKES && full.unlisted is .Some(u) && u.copies && u.recordings == 2
+}

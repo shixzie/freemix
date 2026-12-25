@@ -33,7 +33,7 @@ test "iso timecode: only files get a timecode argument, in the label form of the
 }
 
 test "iso timecode: ffprobe reads the label from MP4 and MKV files around drop-frame boundaries" {
-    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig {}) } {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
         if !has_ffmpeg() { return }
         let tmp = std.test.TempDir.with_prefix("timecode")?
         defer std.test.TempDir.close_quiet(move tmp)
@@ -61,7 +61,7 @@ test "iso timecode: ffprobe reads the label from MP4 and MKV files around drop-f
 }
 
 test "iso timecode: a recording that moves to another disk keeps its timecode, count and whole-file hash" {
-    provide { HostRig } { provide { TornFragment, freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig {}) } {
+    provide { HostRig } { provide { TornFragment, freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
         if !has_ffmpeg() { return }
         let tmp = std.test.TempDir.with_prefix("timecode parts")?
         defer std.test.TempDir.close_quiet(move tmp)

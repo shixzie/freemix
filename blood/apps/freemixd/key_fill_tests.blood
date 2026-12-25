@@ -12,7 +12,7 @@ priv struct KfSeen {
 priv struct KfTrouble {
     /// This sink, counted from 1 over all takes, fails after its first frame.
     dying: u64 = 0
-    /// This one never makes room again after its second frame.
+    /// This one never has room for a picture again after its second frame.
     full: u64 = 0
     /// A stop never completes; only an abort ends a sink.
     stuck: bool = false
@@ -50,11 +50,14 @@ priv layer KfCalls(trouble: KfTrouble): freemix.live_sink.Sinks {
             let i = handle.id - 1
             if all[i].stopped || all[i].aborted { return .Ended }
             all[i].frames += 1
-            all[i].pixel = rgba[0]
             all[i].left = master[0]
+            if rgba.is_empty() { return .Repeated }
+            all[i].pixel = rgba[0]
             .Queued
         }
     }
+    fn limited(handle: freemix.live_sink.SinkHandle, mut into: Vec<f32>) -> bool { false }
+    fn set_ceilings(rows: [freemix.live_sink.SinkCeiling]) {}
     fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
     fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
         seen.with { mut all => kf_answer(all[handle.id - 1], handle, trouble) }
@@ -367,7 +370,7 @@ test "key fill: one lost connection reopens both, and a file output fails for go
     }
 }
 
-test "key fill: a full plane drops the pair and a stuck stop is killed at its deadline" {
+test "key fill: a full plane repeats the pair and a stuck stop is killed at its deadline" {
     provide { KfCalls(KfTrouble { full: 2, stuck: true }), KeyFillPictures.Cpu, freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local } {
         let p = kf_project()?
         let show = kf_show(p)?
@@ -375,7 +378,7 @@ test "key fill: a full plane drops the pair and a stuck stop is killed at its de
         let desk = kf_desk(p, kf_files(p))?
         for _ in 0..5 { kf_run(mut desk, mut show, p, frames, 0) }
         let r = kf_report(desk)
-        assert r.pairs == 2 && r.dropped == 3 && r.fill_encoded == r.key_encoded && r.state == "live"
+        assert r.pairs == 5 && r.repeated == 3 && r.dropped == 0 && r.fill_encoded == r.key_encoded && r.state == "live"
         request_key_fill(mut desk, false, 1000)
         assert poll_key_fill(mut desk, 1000 + KEY_FILL_STOP_MS - 1) && kf_report(desk).state == "draining"
         assert !poll_key_fill(mut desk, 1000 + KEY_FILL_STOP_MS) && !key_fill_ok(desk)

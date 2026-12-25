@@ -14,6 +14,8 @@ pub struct LightSource {
     priv width: u64
     priv height: u64
     priv pixels: Vec<f32>
+    /// For every line, the first column that is not clear and the one after the last. Empty when nobody looked.
+    priv ink: Vec<(u32, u32)> = []
 }
 
 pub fn LightSource.new(input: freemix.types.InputId, width: u64, height: u64, move pixels: Vec<f32>) -> LightSource fails { CompositeError } {
@@ -22,6 +24,15 @@ pub fn LightSource.new(input: freemix.types.InputId, width: u64, height: u64, mo
         fail CompositeError.InvalidSurface { width, height, bytes: samples * 4 }
     }
     LightSource { input, width, height, pixels }
+}
+
+/// `new` for a picture whose caller knows where it is clear: every sample outside `ink` has to be zero.
+pub fn LightSource.sparse(input: freemix.types.InputId, width: u64, height: u64, move pixels: Vec<f32>, move ink: Vec<(u32, u32)>)
+    -> LightSource fails { CompositeError } {
+    if ink.len() != height { fail CompositeError.InvalidSurface { width, height, bytes: ink.len() } }
+    let s = LightSource.new(input, width, height, move pixels)?
+    s.ink = move ink
+    move s
 }
 
 @inline
@@ -90,6 +101,8 @@ priv struct LightLayer {
     /// Of an upright rectangle; empty for any other shape.
     priv columns: Vec<AxisStep>
     priv upright: bool
+    /// The output columns, counted from the window's first, that can see anything.
+    priv seen: (u64, u64)
 }
 
 /// A frame ready to be drawn in bands of rows, in any order or at once.
@@ -118,6 +131,7 @@ priv fn light_plan(plan: FramePlan, sources: [LightSource], general: bool) -> Li
         let soft: Option<SoftMatte> = .None
         let columns: Vec<AxisStep> = []
         let straight = false
+        let seen = (0u64, 0u64)
         if layer.element is .Shadow { blur_radius_px, .. } {
             soft = .Some(light_matte(width, height, layer, q, sources[at], blur_radius_px.round_half_up().to_u64()))
         } else if !general && upright(q, layer) {
@@ -127,10 +141,30 @@ priv fn light_plan(plan: FramePlan, sources: [LightSource], general: bool) -> Li
                 columns.push(upright_step(q, x.to_f64() + 0.5, true, false, sources[at].width))
                 x += 1
             }
+            seen = light_seen(columns, sources[at])
         }
-        layers.push(LightLayer { layer, map: q, win, source: at, soft, columns, upright: straight })
+        layers.push(LightLayer { layer, map: q, win, source: at, soft, columns, upright: straight, seen })
     }
     LightPlan { width, height, layers }
+}
+
+/// The columns between the first and the last that read an inked one.
+priv fn light_seen(columns: [AxisStep], s: LightSource) -> (u64, u64) {
+    if s.ink.is_empty() { return (0, columns.len()) }
+    let (first, end) = (s.width, 0u64)
+    for (a, b) in s.ink {
+        if b == 0 { continue }
+        first = std.num.min(first, a.to_u64())
+        end = std.num.max(end, b.to_u64())
+    }
+    let (from, to) = (columns.len(), 0u64)
+    for i in 0..columns.len() {
+        if columns[i].high < first && columns[i].low < first { continue }
+        if columns[i].low >= end && columns[i].high >= end { continue }
+        if from == columns.len() { from = i }
+        to = i + 1
+    }
+    if to == 0 { (0, 0) } else { (from, to) }
 }
 
 /// Draws output rows from `from` on into `band`, which holds whole rows of
@@ -205,10 +239,12 @@ priv fn light_upright(mut band: [f32], width: u64, first: i64, end: i64, d: Ligh
         let i = ((y - first).to_u64() * width + d.win.left.to_u64()) * 4
         y += 1
         if row.cover <= 0.0 { continue }
+        if !s.ink.is_empty() && s.ink[row.low].1 == 0 && s.ink[row.high].1 == 0 { continue }
+        i += d.seen.0 * 4
         // Two pixels at a time where both are inside, with the arithmetic of one.
-        let c: u64 = 0
-        while c < d.columns.len() {
-            if c + 2 <= d.columns.len() && d.columns[c].cover > 0.0 && d.columns[c + 1].cover > 0.0 {
+        let c = d.seen.0
+        while c < d.seen.1 {
+            if c + 2 <= d.seen.1 && d.columns[c].cover > 0.0 && d.columns[c + 1].cover > 0.0 {
                 light_two(mut band, i, s, d.columns[c], d.columns[c + 1], row, strength)
                 c += 2
                 i += 8
@@ -226,8 +262,8 @@ priv fn light_upright(mut band: [f32], width: u64, first: i64, end: i64, d: Ligh
     }
 }
 
-/// The samples of a source, for whoever keeps buffers.
-pub fn LightSource.into_pixels(move s: LightSource) -> Vec<f32> { move s.pixels }
+/// The samples of a source and its ink, for whoever keeps them.
+pub fn LightSource.into_parts(move s: LightSource) -> (Vec<f32>, Vec<(u32, u32)>) { (move s.pixels, move s.ink) }
 
 /// Draws every planned layer in order over transparent black. The result has
 /// the planned output size and is premultiplied f32 RGBA.

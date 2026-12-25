@@ -46,7 +46,7 @@ tail -4 rtsp.log
 timeout 30 $ff -re -i all.ts -c copy -bsf:a aac_adtstoasc -f flv -listen 1 rtmp://127.0.0.1:19350/live/key-SECRET 2>rtmp.err >/dev/null &
 pids="$pids $!"; sleep 1
 try rtmp rtmp://127.0.0.1:19350/live/key-SECRET rtmp,tcp; head -c 300 rtmp.err
-(sleep 1; timeout 20 $ff -re -i all.ts -c copy -f mpegts 'udp://127.0.0.1:18999?pkt_size=1316') >/dev/null 2>&1 &
+(sleep 1; exec timeout 20 $ff -re -i all.ts -c copy -f mpegts 'udp://127.0.0.1:18999?pkt_size=1316') >/dev/null 2>&1 &
 pids="$pids $!"
 printf "ffconcat version 1.0\nfile 'udp://127.0.0.1:18999'\n" | timeout 12 ffmpeg -v error -protocol_whitelist pipe,udp -format_whitelist concat,mpegts -safe 0 -f concat -i pipe:0 -map 0:V:0 -t 3 -f rawvideo -pix_fmt rgba udp.rgba 2>udp.err; echo "udp exit=$? frames=$(( $(stat -c %s udp.rgba)/57600 )) $(head -c 200 udp.err)"
 # A certificate nobody vouches for must be refused, for the address itself and for a playlist's segments.

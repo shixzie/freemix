@@ -24,6 +24,13 @@ pub struct IsoLaneReport {
     pub backup: bool = false
     pub storage_switches: u64 = 0
     pub files: u64 = 0
+    /// Its files are there. Until then the start can still be refused.
+    pub opened: bool = false
+    /// Waits for the disk.
+    pub unsynced_ms: u64 = 0
+    pub synced_ms: u64 = 0
+    /// Frames that the disk was too slow for. The files lack them, but their time runs on.
+    pub lost_frames: u64 = 0
     /// Only when admission failed for lack of space.
     pub needed_bytes: Option<u64> = .None
     pub free_bytes: Option<u64> = .None
@@ -94,6 +101,9 @@ priv fn iso_reason(end: freemix.live_sink.IsoEnd) -> str {
         .ClockBroken { .. } => "clock",
         .NoSpace { .. } => "low_space",
         .NotOpened { error } | .Encoder { error } => iso_sink_token(error),
+        .Failed { reason: .Exists } => "file_exists",
+        .Failed { reason: .NoPermission } => "storage",
+        .Failed { reason: .DiskBehind } => "disk_did_not_finish",
         .Failed { reason } => failure_for(reason).token(),
     }
 }
@@ -367,7 +377,7 @@ priv fn iso_pump_us(desk: IsoDesk) -> u64 {
     2000 + active * 1000
 }
 
-priv fn iso_lane_report(s: freemix.live_sink.IsoStatus) -> IsoLaneReport {
+priv fn iso_lane_report(s: freemix.live_sink.IsoStatus, fps_num: u64, fps_den: u64) -> IsoLaneReport {
     let r = IsoLaneReport { input: s.camera.input, complete: s.complete, ticks: s.ticks, gaps: s.gaps, silent: s.silent,
         files: s.outputs.len() }
     if s.end is .Some(end) {
@@ -390,6 +400,14 @@ priv fn iso_lane_report(s: freemix.live_sink.IsoStatus) -> IsoLaneReport {
         r.muxed_bytes = st.output_bytes
         r.backup = st.storage_backup
         r.storage_switches = st.storage_switches
+        r.opened = st.opened
+        r.unsynced_ms = st.unsynced_frames * fps_den * 1000 / fps_num
+        r.synced_ms = st.committed_frames * fps_den * 1000 / fps_num
+        r.lost_frames = st.lost_frames
+        if st.lost_frames > 0 {
+            r.complete = false
+            if r.reason is .Some("stopped") { r.reason = .Some("recording_gap") }
+        }
     }
     move r
 }
@@ -400,7 +418,7 @@ priv fn describe_iso(desk: IsoDesk) -> Option<IsoReport> {
     let state = "off"
     let rows: Vec<IsoLaneReport> = []
     if desk.group is .Some(g) {
-        for s in g.status() { rows.push(iso_lane_report(s)) }
+        for s in g.status() { rows.push(iso_lane_report(s, desk.lanes[0].spec.fps_num, desk.lanes[0].spec.fps_den)) }
         state = if !g.finished() { if desk.stopping { "draining" } else { "recording" } }
             else if iso_ok(desk) { "finished" } else { "failed" }
     } else if desk.take > 0 { state = "failed" }

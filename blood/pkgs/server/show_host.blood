@@ -1,0 +1,36 @@
+namespace freemix.server
+
+/// The desks of the show that a session may read and order: the picture wall, the replay desk, the ISO
+/// recorders, previews of a grade and the cameras. One service, not one for each desk: every service that a
+/// session needs hands down all that its layer holds, and the compiler pays for each of them again in every
+/// function above. A host answers what it has. The rest keeps the answer of a daemon without that desk.
+pub service ShowHost default ShowHost.Unavailable {
+    fn request(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest)
+        -> Option<MultiviewAnswer> { .None }
+    fn picture(request: freemix.protocol.MultiviewFrameRequest) -> Option<MultiviewPixels> { .None }
+    fn execute(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64)
+        -> ReplaySubmission { .Unavailable }
+    fn completed(now_ms: u64) -> Vec<ReplayReply> { [] }
+    fn status(request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage> { .None }
+    /// `None` where no replay desk takes such orders.
+    fn deck_order(_caller: freemix.ingress.CallerContext, _order: ReplayDeckOrder) -> Option<ReplayDeckStart> { .None }
+    fn deck_result(_ticket: u64) -> ReplayDeckResult { .Refused }
+    /// The same status with another part of the library.
+    fn page(request_id: str, ask: ReplayAsk) -> Option<freemix.protocol.ServerMessage> { .None }
+    fn read_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoDeskRequest)
+        -> Option<Result<freemix.protocol.IsoDeskStatus, freemix.protocol.CommandResult>> { .None }
+    fn control_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoControlRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> { .None }
+    /// None means a worker has the request, and `finished_grade_previews` will
+    /// answer it exactly once. The host checks the caller's rights and the draft.
+    fn begin_grade_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradePreviewRequest, now_ms: u64)
+        -> Option<freemix.protocol.GradePreviewFault> { .Some(.Unavailable) }
+    /// Never waits for a drawing. Each picture may still be shown.
+    fn finished_grade_previews() -> Vec<GradePreviewAnswer> { [] }
+    fn ptz_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzControlRequest, now_ms: u64)
+        -> freemix.protocol.CommandResult { no_ptz(request.request_id) }
+    fn ptz_read(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzDeskRequest, now_ms: u64)
+        -> Result<freemix.protocol.PtzDeskStatus, freemix.protocol.CommandResult> { .Err(no_ptz(request.request_id)) }
+}
+
+pub layer ShowHost.Unavailable: ShowHost {}

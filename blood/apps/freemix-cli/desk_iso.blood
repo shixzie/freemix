@@ -18,6 +18,31 @@ pub struct IsoReceipt {
     pub run: u64
     /// The take that starts or stops.
     pub take: u64
+    /// Of a start: `recording`, `starting` or `refused`, with the first camera's reason.
+    @std.Json(omit_empty: true) pub outcome: Option<RecordingStart> = .None
+}
+
+/// Asks until every camera of the take has its files or one was refused, but not for long.
+priv fn await_iso(fd: std.os.Fd, mut w: RemoteWire, take: u64, until: u64) -> RecordingStart
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let out = RecordingStart { take, state: "starting" }
+    while remote_now() < until {
+        // lint-ignore silent_catch -- the start is accepted already; without an answer its outcome is `starting`
+        let status = iso_ask(fd, mut w, until) catch { _ => return out }
+        if status.take > take { return out }
+        if status.take == take {
+            let open = false
+            let waits = false
+            for lane in status.lanes {
+                let .Some(disk) = lane.disk else { continue }
+                if disk.refused is .Some(why) { return RecordingStart { take, state: "refused", reason: .Some(why.clone()) } }
+                if disk.opened { open = true } else { waits = true }
+            }
+            if open && !waits { return RecordingStart { take, state: "recording" } }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    out
 }
 
 /// `RUN:TAKE` as an unanswered command printed it.
@@ -130,7 +155,12 @@ priv fn iso_session(
         }
     }
     let (run, take) = match cmd { .Start { run, after } => (run, after.saturating_add(1)), .Stop { run, take } => (run, take) }
-    if call.json { return "${std.json.encode(IsoReceipt { command: cmd.token(), revision: accepted, run, take })}\n" }
+    let outcome: Option<RecordingStart> = if cmd is .Start { .. } { .Some(await_iso(fd, mut w, take, remote_now() + RECORD_START_MS)) } else { .None }
+    if outcome is .Some(o) && o.reason is .Some(why) {
+        fail CliFailure { code: 3, message: "${cmd.token()} accepted take=${take} revision=${accepted}, but a recording was refused: ${refused_words(why)}; check `iso status`" }
+    }
+    if call.json { return "${std.json.encode(IsoReceipt { command: cmd.token(), revision: accepted, run, take, outcome })}\n" }
+    if outcome is .Some(o) { return "${cmd.token()} accepted take=${take} revision=${accepted} ${o.state}; check `iso status` for the files\n" }
     // Accepted is not recorded: the take opens or finalizes afterwards.
     "${cmd.token()} accepted take=${take} revision=${accepted}; check `iso status` for the files\n"
 }

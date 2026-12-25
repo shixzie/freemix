@@ -315,7 +315,7 @@ test "studio mixer desk: pages, removed channels and buses keep each press on it
     mixt_press(mut s, small, MD_FADER, 500)
     assert mixer_desk_next(mut s, small) is .Some(MixerSubmit { command: .Bus { bus, change: .Gain { gain_millidb: -13_000 } }, .. }) && bus.value == 1
     mixt_press(mut s, small, MD_SOLO)
-    assert s.live.is_empty() && s.note.contains("Only inputs") && mixer_slots(.Bus(1), .Sends).is_empty() && mixer_slots(.Master, .Level).len() == 1
+    assert s.live.is_empty() && s.note.contains("Only inputs") && mixer_slots(.Bus(1), .Sends).is_empty() && mixer_slots(.Master, .Level).len() == 5
 }
 
 test "studio mixer desk: a gain above the fader stays until it is really moved" {
@@ -568,4 +568,12 @@ test "studio mixer desk: an input leaves its group before it joins another" {
         mixer_desk_sync(mut s, data, 30)
     }
     assert s.drafts.is_empty() && s.steps.is_empty() && s.note.contains("Set.")
+}
+
+test "mixer page: Master's settings hold the ceilings of the outputs" {
+    let saved: Vec<str> = ["0", "-1", "-1", "off", "off"]
+    let .Ok(steps) = mixer_steps(.Master, .Level, saved, ["0", "off", "-1", "-2.5", "off"]) else { assert false; return }
+    assert steps.len() == 2 && steps[0].command == .Ceiling { target: freemix.protocol.OutputCeilingTarget { kind: .Stream }, change: .Off }
+    assert steps[1].command == .Ceiling { target: freemix.protocol.OutputCeilingTarget { kind: .Iso }, change: .Limit { millidb: -2_500 } }
+    for bad in ["1", "-21", "loud", ""] { assert mixer_steps(.Master, .Level, saved, ["0", bad.clone(), "-1", "off", "off"]) is .Err(_) }
 }

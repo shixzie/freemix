@@ -68,7 +68,7 @@ priv fn build_mic_board_pane(root: Ref, picks: Ref) -> MicBoardPane needs { Outp
     let status = text_line(root, 20.0, 150.0, 640.0)
     let settings = text_line(root, 20.0, 172.0, 640.0, true)
     mic_board_field(mut fields, root, 0, 20.0, 192.0, 211.0, 176.0)
-    for i in 1..MIC_BOARD_GROUP_FIELDS { mic_board_field(mut fields, root, i, 214.0 + (i - 1).to_f64() * 114.0, 192.0, 211.0, 88.0) }
+    for i in 1..MIC_BOARD_GROUP_FIELDS { mic_board_field(mut fields, root, i, 210.0 + (i - 1).to_f64() * 92.0, 192.0, 211.0, 72.0) }
 
     let list = text_line(root, 20.0, 246.0, 540.0, true)
     mic_board_button(mut b, root, picks, MB_BACK, 578.0, 240.0, 44.0)
@@ -86,10 +86,10 @@ priv fn build_mic_board_pane(root: Ref, picks: Ref) -> MicBoardPane needs { Outp
     mic_board_button(mut b, root, picks, MB_REMOVE, 542.0, 467.0, 122.0)
 
     let editor = text_line(root, 20.0, 502.0, 270.0, true)
-    mic_board_field(mut fields, root, 5, 300.0, 502.0, 521.0, 70.0)
+    mic_board_field(mut fields, root, MIC_BOARD_WEIGHT, 300.0, 502.0, 521.0, 70.0)
     mic_board_button(mut b, root, picks, MB_LIGHTER, 371.0, 518.0, 44.0)
     mic_board_button(mut b, root, picks, MB_HEAVIER, 411.0, 518.0, 44.0)
-    mic_board_field(mut fields, root, 6, 482.0, 502.0, 521.0, 70.0)
+    mic_board_field(mut fields, root, MIC_BOARD_WEIGHT + 1, 482.0, 502.0, 521.0, 70.0)
     mic_board_button(mut b, root, picks, MB_LOWER, 553.0, 518.0, 44.0)
     mic_board_button(mut b, root, picks, MB_HIGHER, 593.0, 518.0, 44.0)
     mic_board_button(mut b, root, picks, MB_SAVE, 15.0, 546.0, 100.0)

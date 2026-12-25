@@ -13,8 +13,8 @@ priv fn gg_other() -> http.TestReq {
 
 test "guest gate: a stranger's body is never asked for" {
     provide { std.sys.Clock.Test, GuestDice, GuestBodyNeighbour, GuestDeskProbe } { provide { freemix.guest.GuestLobby.Live } {
-        provide { freemix.guest.MediaLinks.Live } { provide { freemix.guest_media.GuestRtc.Off, GuestRoutes(true), GuestMediaRoutes(true) } {
-            provide { freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443) } {
+        provide { freemix.guest.MediaLinks.Live } { provide { freemix.guest_media.GuestRtc.Off, GuestRoutes(true), freemix.web_access.ClientAddress.Shared, GuestMediaRoutes(true) } {
+            provide { freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443) } {
                 let server = http.TestServer.new()?
                 let made_up = "${freemix.guest.MEDIA_KEY_PREFIX}${GP_HEX}"
                 let load: Vec<u8> = Vec.filled(9_000, 0u8)
@@ -60,8 +60,8 @@ test "guest gate: a stranger's body is never asked for" {
 
 test "guest gate: a guest gets through, and the key stops with the connection" {
     provide { std.sys.Clock.Test, GuestDice, GuestBodyNeighbour, GuestDeskProbe } { provide { freemix.guest.GuestLobby.Live } {
-        provide { freemix.guest.MediaLinks.Live } { provide { freemix.guest_media.GuestRtc.Off, GuestRoutes(true), GuestMediaRoutes(true) } {
-            provide { freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443) } {
+        provide { freemix.guest.MediaLinks.Live } { provide { freemix.guest_media.GuestRtc.Off, GuestRoutes(true), freemix.web_access.ClientAddress.Shared, GuestMediaRoutes(true) } {
+            provide { freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443) } {
                 let server = http.TestServer.new()?
                 assert server.call(gr_seat("/v1/guest/link", "{}")).status == 200
                 let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
@@ -87,7 +87,7 @@ test "guest gate: a guest gets through, and the key stops with the connection" {
 
 test "guest gate: without TLS or guests nothing is read" {
     provide { GuestBodyNeighbour, GuestDeskProbe, freemix.guest.MediaLinks.Off } {
-        provide { freemix.guest_media.GuestRtc.Off, GuestRoutes(false), GuestMediaRoutes(false) } { provide { freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, http.Exchange.FromApp, GuestGate(false, gg_hosts(), 8443) } {
+        provide { freemix.guest_media.GuestRtc.Off, GuestRoutes(false), freemix.web_access.ClientAddress.Shared, GuestMediaRoutes(false) } { provide { freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, http.Exchange.FromApp, GuestGate(false, gg_hosts(), 8443) } {
             let server = http.TestServer.new()?
             for req in [gr_seat("/v1/guest/act", "{}"), gm_req("sound", "x", gm_body(1, []))] {
                 let answer = server.call(req.clone().expect_continue())

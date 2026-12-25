@@ -145,6 +145,7 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
     ch.fade = .Some(fade.to)
     let sends = send_glides(ch.sends, strip)
     ch.sends = .Some(send_levels(sends))
+    let main = master_glide(mut ch, strip)
     let selected = strip.soloed || ch.group_solo
     ch.stereo = StereoPeaks {}
     if selected && mode is .Pfl { freemix.audio.mix_accumulate_simd(block, 1.0, mut monitor) }
@@ -187,8 +188,8 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
     if audible { ch.stereo = peaks }
     ch.meter = if audible { observe(ch.meter, scratch) } else { ch.meter.observed(0.0, 0.0, 0.9, 15) }
     if strip.master_send && audible {
-        send(mut mixes, ch.heard, ch.patch.reads, 0, scratch, Ramp {})
-        send(mut buses.dry, ch.heard, ch.patch.reads, 0, scratch, Ramp {})
+        send(mut mixes, ch.heard, ch.patch.reads, 0, scratch, main)
+        send(mut buses.dry, ch.heard, ch.patch.reads, 0, scratch, main)
     }
     for j in 0..strip.aux_sends.len() {
         let s = strip.aux_sends[j]
@@ -236,6 +237,8 @@ priv fn share_microphones(mut a: LiveAudio, show: freemix.engine.ShowState, sour
             continue
         }
         load_strip(a.channels[k], sources, indices[a.channels[k].source], a.position, mut a.block[0..n])
+        let trim = trim_ride(mut a.channels[k], show.inputs[k].strip)
+        trim_block(mut a.block[0..n], trim)
         run_channel(mut a.channels[k], mut a.block[0..n], mut a.scratch[0..n])?
         let base = a.automix.strips[k].slot * n
         for i in 0..n { a.automix.stage[base + i] = a.block[i] }
@@ -341,7 +344,11 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
         }
         let auto = a.automix.strips[k]
         if auto.ready { for i in 0..n { a.block[i] = a.automix.stage[auto.slot * n + i] } }
-        else { load_strip(a.channels[k], sources, indices[a.channels[k].source], a.position, mut a.block[0..n]) }
+        else {
+            load_strip(a.channels[k], sources, indices[a.channels[k].source], a.position, mut a.block[0..n])
+            let trim = trim_ride(mut a.channels[k], show.inputs[k].strip)
+            trim_block(mut a.block[0..n], trim)
+        }
         route_strip(mut a.channels[k], k, show.inputs[k].strip, show.inputs[k].frozen, mut a.block[0..n], mut a.scratch[0..n],
             mut a.mixes, mut a.lanes, mut a.buses, mut phones, mut a.monitor[0..n], a.solo, solo, gate, auto)?
     }

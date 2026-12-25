@@ -52,7 +52,7 @@ pub fn sip_place(host: str, port: u16) -> Option<std.sys.SocketAddr> {
     if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip) {
         return if ip.addr == 0 || ip.addr >> 28 >= 14 { .None } else { .Some(std.sys.SocketAddr.v4(ip, port)) }
     }
-    let bare = if host.len() > 2 && host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    let bare = if host.len() > 2 && host.starts_with("[") && host.ends_with("]") { freemix.types.text_between(host, 1, host.len() - 1) } else { host.clone() }
     let ip = std.sys.Ipv6Addr.parse(bare) catch { _ => return .None }
     if (ip.hi == 0 && ip.lo == 0) || ip.hi >> 56 == 0xff { return .None }
     .Some(std.sys.SocketAddr.v6(ip, port))
@@ -92,18 +92,18 @@ priv fn uri_text_good(text: str) -> bool {
 
 pub fn SipUri.parse(text: str) -> Option<SipUri> {
     if !uri_text_good(text) { return .None }
-    let start = std.text.ascii_lower_str(text[..std.num.min(text.len(), 5)].clone())
+    let start = std.text.ascii_lower_str(freemix.types.text_between(text, 0, std.num.min(text.len(), 5)))
     let tls = start == "sips:"
     if !tls && !start.starts_with("sip:") { return .None }
-    let rest = text[if tls { 5 } else { 4 }..].clone()
-    rest = rest[..std.text.find(rest, "?") catch { _ => rest.len() }].clone()
+    let rest = freemix.types.text_from(text, if tls { 5 } else { 4 })
+    rest = freemix.types.text_between(rest, 0, std.text.find(rest, "?") catch { _ => rest.len() })
     let user = ""
     // The user part may itself hold semicolons, so `@` comes first.
     if (try std.text.find(rest, "@")) is .Ok(at) {
-        user = rest[..at].clone()
-        user = user[..std.text.find(user, ":") catch { _ => user.len() }].clone()
-        user = user[..std.text.find(user, ";") catch { _ => user.len() }].clone()
-        rest = rest[at + 1..].clone()
+        user = freemix.types.text_between(rest, 0, at)
+        user = freemix.types.text_between(user, 0, std.text.find(user, ":") catch { _ => user.len() })
+        user = freemix.types.text_between(user, 0, std.text.find(user, ";") catch { _ => user.len() })
+        rest = freemix.types.text_from(rest, at + 1)
     }
     let parts = rest.split(";")
     let tcp = false
@@ -115,10 +115,10 @@ pub fn SipUri.parse(text: str) -> Option<SipUri> {
     let host = parts[0].clone()
     let port: u64 = if tls { SIP_TLS_PORT.to_u64() } else { SIP_PORT.to_u64() }
     let from: u64 = if host.starts_with("[") { std.text.find(host, "]") catch { _ => return .None } } else { 0 }
-    let tail = host[from..].clone()
+    let tail = freemix.types.text_from(host, from)
     if (try std.text.find(tail, ":")) is .Ok(colon) {
-        port = std.num.parse_u64(tail[colon + 1..].clone()) catch { _ => return .None }
-        host = host[..from + colon].clone()
+        port = std.num.parse_u64(freemix.types.text_from(tail, colon + 1)) catch { _ => return .None }
+        host = freemix.types.text_between(host, 0, from + colon)
     }
     if host.is_empty() || port == 0 || port > 65_535 { return .None }
     .Some(SipUri { user, host, port: port.to_u16(), tcp: tcp || tls, tls })
@@ -145,11 +145,11 @@ pub fn sip_list(text: str) -> Vec<str> {
         else if b == 60 { angle = true }
         else if b == 62 { angle = false }
         else if b == 44 && !angle {
-            out.push(std.text.trim(text[from..i].clone()))
+            out.push(std.text.trim(freemix.types.text_between(text, from, i)))
             from = i + 1
         }
         i += 1
     }
-    out.push(std.text.trim(text[from..].clone()))
+    out.push(std.text.trim(freemix.types.text_from(text, from)))
     out
 }

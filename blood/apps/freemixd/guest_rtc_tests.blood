@@ -49,7 +49,7 @@ test "guest rtc: the option names one address of this computer and needs guests"
 
 test "guest rtc: an offer needs this guest's key, our own page and a lobby that still allows it" {
     provide { std.sys.Clock.Test, GuestDice, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
-        provide { freemix.guest_media.GuestRtc.Live } { provide { GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+        provide { freemix.guest_media.GuestReturns.Off, freemix.guest_media.GuestRtc.Live } { provide { freemix.web_access.ClientAddress.Shared, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
             let (link, seat) = gm_join(lobby, "Ana")?
@@ -93,7 +93,7 @@ priv fn gr_from() -> freemix.network.RtcAddress { freemix.network.RtcAddress.v4(
 
 /// One round at the test clock's present time, with a check in front if `check`.
 priv fn gr_round(mut g: GrGuest, mut room: freemix.guest_media.RtcRoom, check: bool) -> Vec<Vec<u8>>
-    needs { freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Clock } fails { freemix.network.StunError } {
+    needs { freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Clock } fails { freemix.network.StunError } {
     let now = std.sys.Clock.now() / 1_000_000
     let out: Vec<Vec<u8>> = []
     if check {
@@ -106,7 +106,7 @@ priv fn gr_round(mut g: GrGuest, mut room: freemix.guest_media.RtcRoom, check: b
 
 /// Relays between OpenSSL on `fd` and the room, in real time, until `done` or 15 s.
 priv fn gr_relay(fd: std.os.Fd, mut peer: Option<std.sys.SocketAddr>, mut room: freemix.guest_media.RtcRoom, key: str, connected: bool)
-    -> bool needs { freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Net, std.sys.Clock }
+    -> bool needs { freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Net, std.sys.Clock }
     fails { freemix.guest.LobbyRefusal } {
     let buffer = std.bytes.Bytes.with_capacity(2048)
     for _ in 0..1500 {
@@ -151,7 +151,7 @@ priv fn gr_listed(who: freemix.guest.GuestId) -> bool needs { freemix.guest.Medi
 
 /// Lets `most` ms pass, and tells after how many the guest left the links.
 priv fn gr_gone(who: freemix.guest.GuestId, mut room: freemix.guest_media.RtcRoom, most: u64) -> u64
-    needs { freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Clock.TestControl } {
+    needs { freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Clock.TestControl } {
     let gone: u64 = 0
     for i in 0..most / 50 {
         gm_wait(50)
@@ -166,14 +166,14 @@ priv bundle GrRig = { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.
 /// A guest of `lobby` with a call whose handshake a real OpenSSL made. `leave`: OpenSSL then says
 /// goodbye, else it falls silent.
 priv fn gr_call(openssl: str, dir: str, lobby: u64, name: str, leave: bool, mut room: freemix.guest_media.RtcRoom) -> Option<(freemix.guest.GuestId, str)>
-    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.guest_media.GuestRtc, freemix.process.Processes, std.sys.Env, std.sys.Clock,
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.process.Processes, std.sys.Env, std.sys.Clock,
         std.sys.Net, std.sys.Process, std.test.Asserts }
     fails { freemix.guest.LobbyRefusal, freemix.network.StunError, std.sys.IoError, std.sys.Nonzero } {
     let printed = gr_run(openssl, ["x509", "-in", "${dir}/c.pem", "-noout", "-fingerprint", "-sha256"])?.stdout
     let at = (std.text.find(printed, "=") ?? 0) + 1
     let (link, seat) = gm_join(lobby, name)?
     let key = freemix.guest.MediaLinks.open(seat, freemix.guest.GuestLobby.ticket(link)?.token)?.token
-    let g = GrGuest { answer: freemix.guest_media.GuestRtc.offer(key, gr_offer(printed[at..at + 95].clone()))? }
+    let g = GrGuest { answer: freemix.guest_media.GuestRtc.offer(key, gr_offer(printed[at..at + 95].clone()), "192.0.2.1")? }
     let _ = gr_round(mut g, mut room, false)?
     let _ = gr_round(mut g, mut room, true)?
     let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
@@ -197,7 +197,7 @@ priv fn gr_call(openssl: str, dir: str, lobby: u64, name: str, leave: bool, mut 
 
 test "guest rtc: guests over WebRTC are in the links like others, and drop out when they hang up or fall silent" {
     // Children end by the real clock.
-    provide { GrRig } { provide { freemix.process.Processes.Posix } { provide { std.sys.Clock.Test } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { freemix.guest_media.GuestRtc.Live } {
+    provide { GrRig } { provide { freemix.process.Processes.Posix } { provide { std.sys.Clock.Test } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { freemix.guest_media.GuestReturns.Off, freemix.guest_media.GuestRtc.Live } {
         let found = std.sys.which("openssl", .BinaryOnly)
         assert found is .Some(_) || std.sys.Env.var_non_empty("FM_REQUIRE_OPENSSL") is .None
         let .Some(openssl) = found else { return }
@@ -242,14 +242,10 @@ test "turn: the options name plain addresses, need the socket, and a server need
     provide { std.sys.Env.Fixed(move env) } {
         let reach = guest_rtc_reach(launch)
         assert reach.publics[0] == freemix.network.WebrtcHostAddress { address: "203.0.113.7", port: 5004 } && reach.publics[1].port == 6000
+        launch.turn_tls = .Some("turn.example.org:443")
+        assert guest_rtc_reach(launch).turn_tls == .Some("turn.example.org:443")
+        assert (try take_guest_options(["--guest-rtc-turn-tls", "192"])).is_err() && (try take_guest_options(["--guest-rtc-turn-tls", "a.b", "--guest-rtc-turn-tls", "a.c"])).is_err()
+        assert (try check_guest_launch(GuestLaunch { inputs: [2], rtc: launch.rtc.clone(), turn_tls: .Some("a.b:443") }, true, true, true)).is_err()
         assert reach.turn is .Some(server) && server.tcp && reach.stun is .Some(_)
     }
-}
-
-test "sip: calls need guests and one plain address with room for the ports of their sound" {
-    let (_, launch) = take_guest_options(["--guest-voice", "2", "--guest-sip", "10.0.0.5:5060"])?
-    assert launch.sip == .Some("10.0.0.5:5060")
-    for bad in ["studio:5060", "0.0.0.0:5060", "10.0.0.5:65001", "10.0.0.5"] { assert (try take_guest_options(["--guest-sip", bad.clone()])).is_err() }
-    assert (try take_guest_options(["--guest-sip", "10.0.0.5:1", "--guest-sip", "10.0.0.5:2"])).is_err()
-    assert (try check_guest_launch(GuestLaunch { sip: .Some("10.0.0.5:5060") }, true, true, true)).is_err()
 }

@@ -24,11 +24,11 @@ pub fn SipChallenge.parse(text: str) -> Option<SipChallenge> {
     let value = std.text.trim(text)
     if !std.text.ascii_lower_str(value).starts_with("digest ") { return .None }
     let out = SipChallenge { realm: "", nonce: "", opaque: .None, auth: false, sha256: false, named: false }
-    for part in sip_list(value[7..].clone()) {
+    for part in sip_list(freemix.types.text_from(value, 7)) {
         let eq = std.text.find(part, "=") catch { _ => continue }
-        let name = std.text.ascii_lower_str(std.text.trim(part[..eq].clone()))
-        let raw = std.text.trim(part[eq + 1..].clone())
-        if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") { raw = raw[1..raw.len() - 1].clone() }
+        let name = std.text.ascii_lower_str(std.text.trim(freemix.types.text_between(part, 0, eq)))
+        let raw = std.text.trim(freemix.types.text_from(part, eq + 1))
+        if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") { raw = freemix.types.text_between(raw, 1, raw.len() - 1) }
         match name {
             "realm" => { out.realm = raw.clone() }
             "nonce" => { out.nonce = raw.clone() }

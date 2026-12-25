@@ -1,0 +1,336 @@
+namespace freemix.replay_io
+
+// What has to reach the disk, apart from who waits for it. A store by itself waits. The live worker
+// hands its jobs to a writer, because a disk can take longer than a playing deck has in reserve.
+
+pub enum DiskStep {
+    /// Waits until the data of a file is written.
+    Flush { path: str }
+    FlushDir { path: str }
+    /// Writes the end mark of a segment behind its frames, never before them.
+    Mark { path: str, at: u64, mark: Vec<u8> }
+    Append { write: freemix.replay.LibraryWrite }
+    /// Replaces a small file, whole or not at all.
+    Replace { path: str, text: str }
+    /// Waits until a finished movie is written, and gives it its name without replacing anything. The partial
+    /// name stays as a second link until the job is saved as completed, which tells a restart that the
+    /// output is its own.
+    Name { partial: str, output: str }
+    /// A file that may be gone already, or stay.
+    Remove { path: str }
+}
+
+/// Steps in their order. The first that fails ends the job.
+pub struct DiskJob {
+    pub id: u64
+    pub steps: Vec<DiskStep>
+    /// What clears up after a step that failed.
+    pub undo: Vec<DiskStep> = []
+}
+
+pub struct DiskDone {
+    pub id: u64
+    pub error: Option<ReplayIoError> = .None
+    /// So many steps are on the disk.
+    pub steps: u64 = 0
+    /// What went wrong when the rest was undone.
+    pub left: Vec<ReplayIoError> = []
+}
+
+/// Until it is on the medium itself, also on macOS, where the cheaper flush only keeps the order.
+priv fn sync_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    let done = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close(move fd)?
+    if done is .Err(e) { fail e.clone() }
+}
+
+priv fn mark_step(path: str, at: u64, mark: Vec<u8>) needs { std.sys.Fs } fails { ReplayIoError } {
+    let done = try {
+        write_blocks(path, at, [mark.clone()], true)?
+        sync_file(path)?
+        Result<(), std.sys.IoError>.Ok(())
+    } catch { e => Result<(), std.sys.IoError>.Err(e) }
+    if done is .Err(e) {
+        // Without a mark the frames are simply checked again at the next mount.
+        if (try cut_file(path, at)) is .Err(left) { fail io_error("take back the end of a segment", left) }
+        fail io_error("end segment", e)
+    }
+}
+
+priv fn name_step(partial: str, output: str) needs { std.sys.Fs } fails { ReplayIoError } {
+    let done = try {
+        sync_file(partial)?
+        // Some external disk formats have no hard links.
+        let _linked = freemix.persistence.name_finished_file(partial, output)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(output) ?? "."))?
+        Result<(), std.sys.IoError>.Ok(())
+    } catch { e => Result<(), std.sys.IoError>.Err(e) }
+    if done is .Err(e) { fail io_error("name export", e) }
+}
+
+priv fn run_step(s: DiskStep) needs { std.sys.Fs } fails { ReplayIoError } {
+    match s {
+        .Flush { path } => {
+            // A segment that made room meanwhile needs nothing.
+            if (try write_blocks(path, 0, [], true)) is .Err(e) { if e.kind != .NotFound { fail io_error("flush segment", e) } }
+        }
+        .FlushDir { path } => {
+            if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))) is .Err(e) { fail io_error("flush directory", e) }
+        }
+        .Mark { path, at, mark } => mark_step(path, at, mark)?,
+        .Append { write } => { if (try write.run()) is .Err(e) { fail io_error("save library", e) } }
+        .Replace { path, text } => {
+            if (try std.sys.Fs.write_durable(path, std.bytes.of_str(text), std.os.SyncMode.Stable)) is .Err(e) { fail io_error("save", e) }
+        }
+        .Name { partial, output } => name_step(partial, output)?,
+        .Remove { path } => {
+            if (try std.sys.Fs.remove(path)) is .Err(e) { if e.kind != .NotFound { fail io_error("remove ${path}", e) } }
+        }
+    }
+}
+
+/// Does the job and waits for the disk.
+pub fn DiskJob.run(j: DiskJob) -> DiskDone needs { std.sys.Fs } {
+    for i in 0..j.steps.len() {
+        if (try run_step(j.steps[i])) is .Err(e) {
+            let left: Vec<ReplayIoError> = []
+            for u in j.undo { if (try run_step(u)) is .Err(x) { left.push(x) } }
+            return DiskDone { id: j.id, error: .Some(e), steps: i, left }
+        }
+    }
+    DiskDone { id: j.id, steps: j.steps.len() }
+}
+
+priv struct Sealing { job: u64, segment: u64, end_ns: i64 }
+
+priv struct Saving {
+    job: u64
+    upto: u64
+    made: freemix.replay.LibraryMade
+    /// The library counts as written after so many steps, whatever became of the document behind it.
+    library: u64
+    whole: bool
+    after: Vec<DiskStep>
+}
+
+/// The part of a store that knows what is on its way to the disk.
+priv struct DiskDesk {
+    /// Jobs go to somebody else.
+    away: bool = false
+    last: u64 = 0
+    ready: Vec<DiskJob> = []
+    sealing: Vec<Sealing> = []
+    saving: Option<Saving> = .None
+    /// Saves that were asked for, and the newest of them that is on the disk.
+    wanted: u64 = 0
+    saved: u64 = 0
+    failed: u64 = 0
+    error: Option<ReplayIoError> = .None
+    /// The next save writes the document too, which has the exports, and these before and behind it.
+    whole: bool = false
+    before: Vec<DiskStep> = []
+    after: Vec<DiskStep> = []
+    /// The finished export that is on its way, and what became of it.
+    landing: Option<u64> = .None
+    landed: Option<DiskDone> = .None
+    /// What went wrong with a finished job here, for `take_trouble`.
+    trouble: Vec<ReplayIoError> = []
+    /// Files that are being removed.
+    sweeps: Vec<u64> = []
+    /// Exports that were asked for, and the save that has to keep them first.
+    submitted: Vec<(freemix.replay.ExportJobId, u64)> = []
+}
+
+/// From now on `finish`, `save` and what they serve only prepare jobs, for `take_jobs`.
+pub fn ReplayStore.hand_off(mut s: ReplayStore, away: bool) { s.disk.away = away }
+
+/// An ID for a job of the caller's own that goes to the same writer.
+pub fn ReplayStore.next_job(mut s: ReplayStore) -> u64 {
+    s.disk.last += 1
+    s.disk.last
+}
+
+priv fn seal_later(mut s: ReplayStore, i: u64) {
+    let at = if s.media[i].marked { s.media[i].bytes - BLOCK } else { s.media[i].bytes }
+    let end_ns = s.media[i].end_ns
+    let mark = encode_end_mark(EndMark { end_ns, frames: s.media[i].entries.len() })
+    let path = media_path(s.config, media_name(s.media[i]))
+    s.media[i].due = !s.media[i].marked
+    let id = s.next_job()
+    s.disk.sealing.push(Sealing { job: id, segment: s.media[i].id, end_ns })
+    s.disk.ready.push(DiskJob { id, steps: [.Mark { path, at, mark: std.bytes.Bytes.into_vec(move mark) }, .FlushDir { path: media_dir(s.config) }] })
+}
+
+/// Hands a job over, or does it here.
+priv fn put_job(mut s: ReplayStore, move steps: Vec<DiskStep>, move undo: Vec<DiskStep>) -> u64 needs { std.sys.Fs } {
+    let id = s.next_job()
+    let job = DiskJob { id, steps, undo }
+    if s.disk.away { s.disk.ready.push(move job) } else {
+        let done = job.run()
+        if s.disk.landing == .Some(id) { s.disk.landed = .Some(move done) }
+    }
+    id
+}
+
+/// Gives a finished export its files. `take_landed` has the result.
+priv fn land_export(mut s: ReplayStore, move steps: Vec<DiskStep>, move undo: Vec<DiskStep>) needs { std.sys.Fs } {
+    s.disk.landed = .None
+    s.disk.landing = .Some(s.disk.last + 1)
+    let _ = put_job(mut s, move steps, move undo)
+}
+
+priv fn take_landed(mut s: ReplayStore) -> Option<DiskDone> {
+    if s.disk.landed is .None { return .None }
+    s.disk.landing = .None
+    s.disk.landed.take()
+}
+
+/// Removes files of an export. Nothing new may take their names before `is_swept`.
+priv fn sweep(mut s: ReplayStore, paths: Vec<str>) needs { std.sys.Fs } {
+    if paths.is_empty() { return }
+    // One job for each, so that one that cannot go does not keep the others.
+    for p in paths {
+        let id = put_job(mut s, [.Remove { path: p.clone() }], [])
+        if s.disk.away { s.disk.sweeps.push(id) }
+    }
+}
+
+priv fn is_swept(s: ReplayStore) -> bool { s.disk.sweeps.is_empty() }
+
+/// Writes a small file before the next save. If that fails, so does the save.
+pub fn ReplayStore.write_with_save(mut s: ReplayStore, path: str, text: str) {
+    s.disk.before.push(.Replace { path: path.clone(), text: text.clone() })
+}
+
+/// An export begins once the disk has it, so that a refused one was never there.
+priv fn is_kept(s: ReplayStore, job: freemix.replay.ExportJobId) -> bool {
+    for (id, number) in s.disk.submitted { if id == job { return s.save_state(number) is .Saved } }
+    true
+}
+
+/// Takes back an export whose save failed.
+pub fn ReplayStore.withdraw_export(mut s: ReplayStore, job: freemix.replay.ExportJobId) fails { freemix.replay.RecordExportError } {
+    s.disk.submitted = s.disk.submitted.filter { x => x.0 != job }
+    let _ = freemix.replay.RecordExportQueue.cancel(mut s.state.exports, job, mut s.state.catalog)?
+    let _ = freemix.replay.RecordExportQueue.forget(mut s.state.exports, job)?
+}
+
+/// Everything that is to be written now, in order. One save of the library is on its way at a time; what
+/// changes meanwhile goes with the next.
+pub fn ReplayStore.take_jobs(mut s: ReplayStore) -> Vec<DiskJob> {
+    if s.disk.saving is .None && s.disk.wanted > std.num.max<u64>(s.disk.saved, s.disk.failed) {
+        let steps: Vec<DiskStep> = []
+        for i in 0..s.media.len() {
+            if s.media[i].open { steps.push(.Flush { path: media_path(s.config, media_name(s.media[i])) }) }
+        }
+        steps.push(.FlushDir { path: media_dir(s.config) })
+        for x in move std.mem.take(mut s.disk.before) { steps.push(move x) }
+        let (write, made) = s.library.prepare(s.state)
+        steps.push(.Append { write: move write })
+        let library = steps.len()
+        let whole = s.disk.whole
+        let after: Vec<DiskStep> = []
+        let bad: Option<ReplayIoError> = .None
+        if whole {
+            match (try document_step(s, s.library.mark_after(made))) {
+                .Ok(x) => {
+                    steps.push(move x)
+                    after = std.mem.take(mut s.disk.after)
+                    for x in after { steps.push(x.clone()) }
+                    s.disk.whole = false
+                }
+                .Err(e) => { bad = .Some(e) }
+            }
+        }
+        if bad is .Some(e) {
+            s.disk.failed = s.disk.wanted
+            s.disk.error = .Some(e.clone())
+        } else {
+            let id = s.next_job()
+            s.disk.saving = .Some(Saving { job: id, upto: s.disk.wanted, made, library, whole, after: move after })
+            s.disk.ready.push(DiskJob { id, steps: move steps })
+        }
+    }
+    std.mem.take(mut s.disk.ready)
+}
+
+/// What became of a job of this store. False if it is not one.
+pub fn ReplayStore.job_done(mut s: ReplayStore, d: DiskDone) -> bool {
+    let ours = if s.disk.saving is .Some(x) { x.job == d.id } else { false }
+    if ours {
+        save_done(mut s, d)
+        return true
+    }
+    if s.disk.landing == .Some(d.id) {
+        s.disk.landed = .Some(d.clone())
+        return true
+    }
+    for n in 0..s.disk.sweeps.len() {
+        if s.disk.sweeps[n] != d.id { continue }
+        let _ = s.disk.sweeps.try_remove(n)
+        return true
+    }
+    seal_done(mut s, d)
+}
+
+priv fn save_done(mut s: ReplayStore, d: DiskDone) {
+    let .Some(x) = s.disk.saving.take() else { return }
+    s.library.made(mut s.state, x.made, d.error.is_none() || d.steps >= x.library)
+    if d.error is .Some(e) {
+        s.disk.failed = x.upto
+        s.disk.error = .Some(e.clone())
+        if x.whole { s.disk.whole = true }
+        for y in s.disk.after { x.after.push(y.clone()) }
+        s.disk.after = x.after.clone()
+    } else {
+        s.disk.saved = x.upto
+        s.disk.submitted = s.disk.submitted.filter { y => y.1 > x.upto }
+    }
+}
+
+priv fn seal_done(mut s: ReplayStore, d: DiskDone) -> bool {
+    for n in 0..s.disk.sealing.len() {
+        let x = s.disk.sealing[n]
+        if x.job != d.id { continue }
+        let _ = s.disk.sealing.try_remove(n)
+        for i in 0..s.media.len() {
+            if s.media[i].id != x.segment { continue }
+            if s.media[i].due {
+                s.media[i].due = false
+                if d.error.is_none() {
+                    s.media[i].bytes += BLOCK
+                    s.media[i].marked = true
+                }
+            }
+            if d.error.is_some() { s.unsynced += 1 }
+            if (try sync_catalog(mut s, i)) is .Err(e) { s.disk.trouble.push(e) }
+            break
+        }
+        return true
+    }
+    false
+}
+
+/// Faults of the store's own that `job_done` met. Each is given once, to be told.
+pub fn ReplayStore.take_trouble(mut s: ReplayStore) -> Vec<ReplayIoError> { std.mem.take(mut s.disk.trouble) }
+
+/// The number of the newest save that somebody asked for. `save_state` tells what became of it.
+pub fn ReplayStore.save_number(s: ReplayStore) -> u64 { s.disk.wanted }
+
+pub enum SaveState { Waiting, Saved, Failed { error: ReplayIoError } }
+
+pub fn ReplayStore.save_state(s: ReplayStore, number: u64) -> SaveState {
+    if number <= s.disk.saved { return .Saved }
+    if number <= s.disk.failed { if s.disk.error is .Some(e) { return .Failed { error: e.clone() } } }
+    .Waiting
+}
+
+/// The newest save that ended did not reach the disk.
+pub fn ReplayStore.save_failed(s: ReplayStore) -> bool { s.disk.failed > s.disk.saved }
+
+/// The library is on its way to the disk. `tidy_library` has to wait for it.
+pub fn ReplayStore.is_saving(s: ReplayStore) -> bool { s.disk.saving is .Some(_) }
+
+/// Segments that ended and whose mark is not on the disk yet.
+pub fn ReplayStore.unmarked(s: ReplayStore) -> u64 { s.disk.sealing.len() }

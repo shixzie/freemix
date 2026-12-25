@@ -95,7 +95,7 @@ priv fn make_large(uri: str, original: std.sys.Stat, g: ImageGeometry, limit: u6
 
 /// Names the installed picture of a slide. Another version of the slide has another name.
 pub fn ImageReel.picture_of(r: ImageReel, slide: u64) -> Option<u64> {
-    if slide >= r.catalogue.slides.len() { return .None }
+    if slide >= r.catalogue.slides.len() || !r.thumbnails() { return .None }
     if cached(r, r.catalogue.slides[slide]) is .Some(at) { .Some(r.cache[at].serial) } else { .None }
 }
 

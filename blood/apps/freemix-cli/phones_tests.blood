@@ -68,10 +68,11 @@ test "phone calls: the remote grammar, its roles and what it refuses" {
     assert answer.json && answer.action == .Phones { call: PhoneCall { action: .Answer { call: 4, input: .Some(5) }, key: .Some("a-1") } } && remote_role(answer.action) == .Operator
     assert remote_role(remote_parsed("127.0.0.1:9 sip")?.action) == .Viewer
     for (words, action) in [("answer 4", freemix.protocol.PhoneAction.Answer { call: 4, input: .None }), ("hold 4", .Hold { call: 4, on: true }), ("resume 4", .Hold { call: 4, on: false }), ("hangup 4", .HangUp { call: 4 }),
-        ("dial 200", .Dial { target: "200", input: .None }), ("dial sip:a@10.0.0.2 6", .Dial { target: "sip:a@10.0.0.2", input: .Some(6) }), ("press 4 1#", .Press { call: 4, digits: "1#" })] {
+        ("dial 200", .Dial { target: "200", input: .None }), ("dial sip:a@10.0.0.2 6", .Dial { target: "sip:a@10.0.0.2", input: .Some(6) }), ("press 4 1#", .Press { call: 4, digits: "1#" }),
+        ("keys 4 on", .Keys { call: 4, on: true, anyone: false }), ("keys 4 off", .Keys { call: 4, on: false, anyone: false }), ("keys 4 anyone", .Keys { call: 4, on: true, anyone: true }), ("music 4 on", .Music { call: 4, on: true }), ("music 4 off", .Music { call: 4, on: false })] {
         assert remote_parsed("127.0.0.1:9 sip ${words}")?.action == .Phones { call: PhoneCall { action: action.clone() } }
     }
-    for bad in ["sip answer", "sip answer 0", "sip answer x", "sip hold", "sip dial", "sip press 4", "sip press 4 12x", "sip press 4 1 2", "sip call 4", "sip list --key a", "sip hangup 4 --expect 5", "sip hangup 4 5"] { assert remote_refused("127.0.0.1:9 ${bad}") }
+    for bad in ["sip answer", "sip answer 0", "sip answer x", "sip hold", "sip dial", "sip press 4", "sip press 4 12x", "sip press 4 1 2", "sip call 4", "sip keys 4", "sip keys 4 yes", "sip list --key a", "sip hangup 4 --expect 5", "sip hangup 4 5"] { assert remote_refused("127.0.0.1:9 ${bad}") }
     assert remote_help().contains(PHONE_USAGE)
 }
 
@@ -91,7 +92,7 @@ test "phone calls: the command lists and acts over the control session, each cha
 
 test "phone calls: agents read freely and act only with the calls grant and a retry key" {
     let specs = agent_catalogue().filter { s => agent_phones_owns(s.path) }
-    assert specs.len() == 6 && specs.all { s => if s.path == "sip.list" { s.role == .Viewer && s.grant == "inspect" } else { s.role == .Operator && s.grant == "calls" && s.write && s.bind == .Run } }
+    assert specs.len() == 8 && specs.all { s => if s.path == "sip.list" { s.role == .Viewer && s.grant == "inspect" } else { s.role == .Operator && s.grant == "calls" && s.write && s.bind == .Run } }
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { provide { DtMemory(dt_show()) } { provide { PhtMemory } { provide { PhtLink } {
         let page = agt_ok(agt_call("sip.list", "{}", "")?)?
         assert agent_text(page, "last")? == "7" && !agent_text(page.get("calls")?.at(0)?, "name")?.contains("\u{202e}")
@@ -102,6 +103,9 @@ test "phone calls: agents read freely and act only with the calls grant and a re
         let _ = agt_err(agt_call("sip.hangup", r#"{"project":"1","log":"log-1","call":"4"}"#, "calls")?, "missing_field")?
         let done = agt_ok(agt_call("sip.answer", r#"{"project":"1","log":"log-1","call":"4","input":"5","retryKey":"a"}"#, "calls")?)?
         assert agent_text(done, "call")? == "4" && PhtDesk.asked()[1].action == .Answer { call: 4, input: .Some(5) } && PhtDesk.asked()[1].key.is_some()
+        // An agent never asks for the keys of a caller whom nobody vouches for.
+        let _ = agt_ok(agt_call("sip.keys", r#"{"project":"1","log":"log-1","call":"4","on":true,"retryKey":"c"}"#, "calls")?)?
+        assert PhtDesk.asked()[2].action == .Keys { call: 4, on: true, anyone: false } && PhtDesk.asked()[2].agent == .Some(true)
         let _ = agt_err(agt_call("sip.dial", r#"{"project":"1","log":"log-1","target":"9","retryKey":"b"}"#, "calls")?, "conflict")?
     } } } }
 }

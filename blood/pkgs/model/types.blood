@@ -27,7 +27,7 @@ pub const MAX_MULTIVIEW_CELLS: u64 = 16
 pub const MAX_DISPLAY_OUTPUTS: u64 = 2
 pub const MAX_STREAM_TARGETS: u64 = 5
 pub const MAX_STINGER_SLOTS: u64 = 8
-pub const MAX_INPUT_VIDEO_DELAY_FRAMES: u32 = 600
+pub const MAX_INPUT_VIDEO_DELAY_FRAMES: u32 = 3600
 pub const MAX_TRANSITION_FAVORITE_DURATION_FRAMES: u32 = 3_600
 pub const TRANSITION_FAVORITE_COUNT: u64 = 4
 pub const MAX_CUSTOM_GUIDES: u64 = 8
@@ -103,7 +103,7 @@ pub type AnchorBasisPoints = u64 where self <= 10_000
 /// Transition duration in frames (1..=3600).
 pub type TransitionFrames = u32 where self >= 1 && self <= 3_600
 /// Per-input video delay in frames (0..=600).
-pub type VideoDelayFrames = u32 where self <= 600
+pub type VideoDelayFrames = u32 where self <= 3600
 
 /// All model-level operation failures. Validation collects detailed issues
 /// separately in `ValidationReport`.
@@ -325,6 +325,7 @@ pub fn pixel_format_token(format: freemix.types.PixelFormat) -> str {
         .Nv12 => "nv12",
         .I420 => "i420",
         .P010 => "p010",
+        .P210 => "p210",
         .Rgba16F => "rgba16f",
         .Rgba32F => "rgba32f",
         .Rgba64 => "rgba64",
@@ -335,7 +336,7 @@ pub fn pixel_format_token(format: freemix.types.PixelFormat) -> str {
 /// True for chroma-subsampled formats that need whole chroma samples.
 pub fn pixel_format_subsampled(format: freemix.types.PixelFormat) -> bool {
     match format {
-        .Nv12 | .I420 | .P010 => true,
+        .Nv12 | .I420 | .P010 | .P210 => true,
         _ => false,
     }
 }

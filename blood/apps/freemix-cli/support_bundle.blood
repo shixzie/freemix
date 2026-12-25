@@ -118,7 +118,7 @@ priv fn kind_word(value: std.json.Value) -> str {
 }
 
 /// Reads without healing or locking, as `status` does.
-priv fn project_facts(path: str, mut secrets: freemix.observability.SupportSecrets) -> str needs { std.sys.Fs } fails { CliFailure } {
+priv fn project_facts(path: str, mut secrets: freemix.observability.SupportSecrets) -> str needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let loaded = load_session(path)?
     let p = loaded.project
     secrets.register_document(std.json.Value.parse(std.json.encode(p)) catch { _ => fail CliFailure.domain("cannot read the project") })
@@ -134,7 +134,7 @@ priv fn project_facts(path: str, mut secrets: freemix.observability.SupportSecre
 
 /// Joins both halves, seals them again and writes them, or writes nothing.
 pub fn support_bundle(call: SupportCli, home: str, wall: std.time.Timestamp) -> str
-    needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks, std.sys.Fs } fails { CliFailure } {
+    needs { freemix.vetting.FileTrial, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks, std.sys.Fs } fails { CliFailure } {
     if (try std.sys.Fs.exists(call.out)) != .Ok(false) { fail CliFailure.domain("the destination already exists; nothing was written") }
     let secrets = freemix.observability.SupportSecrets.new()
     if std.sys.Env.var(REMOTE_TOKEN_ENV) is .Some(token) { secrets.register(token) }
@@ -174,7 +174,7 @@ priv fn write_support(out: str, archive: freemix.observability.SupportArchive) n
     std.sys.Fs.rename(draft, out) catch { _ => fail CliFailure.domain("cannot finish the support bundle") }
 }
 
-priv fn run_support(args: [str]) -> CliOutcome needs { std.sys.Host, std.tasks.Tasks } {
+priv fn run_support(args: [str]) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Host, std.tasks.Tasks } {
     let call = parse_support_cli(args) catch {
         e => return CliOutcome { exit_code: 2, stdout: "", stderr: "error: ${e.message}\nrun `freemix-cli help` for usage" }
     }

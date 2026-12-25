@@ -169,3 +169,104 @@ test "deep speed: a graded BT.709 clip that skips the way to light has the codes
         assert changed
     }
 }
+
+test "deep speed: a title that stands still becomes light once, with the bits of a fresh one" {
+    let sources = [db_clip(2, .Ayuv64, 192, 108, freemix.types.BT709_LIMITED), db_clip(4, .Ayuv64, 192, 108, freemix.types.BT709_LIMITED)]
+    let options = deep_options(DEEP_SDR)
+    // On an overlay channel, as a layer of a scene, and as a layer of a virtual set that is zoomed or not.
+    for (virtual, layered, zoom) in [(false, false, 1_200u32), (false, true, 1_200), (true, true, 1_200), (true, true, 1_000)] {
+        for opacity in [255u8, 90] {
+            let (show, project) = db_show(192, 108, virtual, true)?
+            if layered {
+                show.switcher.overlays[0].source = .None
+                let top = vs_place(3, 3, 0, 0, 192, 108)
+                top.opacity = opacity
+                let last = show.scenes.len() - 1
+                show.scenes[last].layers.push(top)
+                if virtual {
+                    show.virtual_sets[0].presets[0].pose = freemix.model.VirtualSetPose { zoom }
+                    show.virtual_sets[0].layers.push(freemix.model.VirtualSetLayer { layer: vs_id(3), role: .Foreground })
+                }
+            } else { show.switcher.overlays[0].opacity = opacity }
+            let fresh = provide { Bands.Inline } { render_deep_on(mut dp_deep(), show, project, sources, .Bus(.Program), 192, 108, options)? }
+            let without = show.clone()
+            if layered { let _ = without.scenes[without.scenes.len() - 1].layers.pop()? } else { without.switcher.overlays[0].source = .None }
+            assert (provide { Bands.Inline } { render_deep_on(mut dp_deep(), without, project, sources, .Bus(.Program), 192, 108, options)? }) != fresh
+            let cache = dp_deep()
+            provide { std.tasks.PoolTasks, Bands.Pooled } {
+                for _ in 0..5 { assert render_deep_on(mut cache, show, project, sources, .Bus(.Program), 192, 108, options)? == fresh }
+                // A cell of a wall has a size of its own.
+                let small = provide { Bands.Inline } { render_deep_on(mut dp_deep(), show, project, sources, .Bus(.Program), 96, 54, options)? }
+                for _ in 0..3 { assert render_deep_on(mut cache, show, project, sources, .Bus(.Program), 96, 54, options)? == small }
+                let made = cache.lights.made
+                assert made == 2
+                assert render_deep_on(mut cache, show, project, sources, .Bus(.Program), 192, 108, options)? == fresh && cache.lights.made == made
+            }
+        }
+    }
+}
+
+test "deep speed: the ink of a title is where its samples are" {
+    let p = freemix.compositor.FloatPicture.solid(6, 4, [0.0, 0.0, 0.0, 0.0])
+    p.data[(6 + 2) * 4 + 1] = 0.25
+    p.data[(6 + 4) * 4 + 3] = 1.0
+    p.data[(18 + 0) * 4] = 0.5
+    let ink = title_ink(p)
+    assert ink == [(0u32, 0u32), (2, 5), (0, 0), (0, 1)].to_vec() && ink_lines(ink) == (1, 4)
+    assert ink_lines([(0u32, 0u32), (0, 0)]) == (0, 0)
+}
+
+/// Noise in every sample, for all codes and both ends of the range.
+priv fn planar_noise(p: freemix.types.PixelFormat, w: u64, h: u64, color: freemix.types.ColorMetadata) -> freemix.types.RawVideo {
+    let format = freemix.types.VideoFormat { dims: freemix.types.VideoDimensions { width: w, height: h }, rate: freemix.types.FPS_30, pixel: p, scan: .Progressive, color }
+    let samples = w * h + (w + 1) / 2 * (if p == .P210 { h } else { (h + 1) / 2 }) * 2
+    let data: Vec<u8> = []
+    let seed: u64 = 12_345
+    for _ in 0..samples {
+        seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+        dp_push(mut data, (seed / 65_536 % 1024).to_u32())
+    }
+    freemix.types.RawVideo { format, data: move data, pts_ns: 0, duration_ns: 1 }
+}
+
+test "deep speed: 4:2:0 and 4:2:2 pictures are read as the exact reader reads them, whole, scaled and cropped" {
+    let run = float_run(live_float())
+    let full = freemix.types.BT709_LIMITED
+    full.range = .Full
+    provide { Bands.Inline } {
+        for p in [freemix.types.PixelFormat.P010, .P210] {
+            for color in [freemix.types.BT709_LIMITED, full, DEEP_HLG, DEEP_PQ] {
+                for (w, h) in [(64u64, 18u64), (37, 9), (2, 2), (17, 1)] {
+                    let f = planar_noise(p, w, h, color)
+                    let signal = freemix.color.FloatSignal.new(color, .Straight)
+                    let line: Vec<f32> = Vec.filled(w * 4, 0.0f32)
+                    let exact: Vec<f32> = []
+                    for y in 0..h {
+                        freemix.video.float_signal_row(f, y, color.range, .Left, mut line)?
+                        freemix.color.ycbcr_row_to_rgb(mut line, color.matrix)
+                        signal.decode_row(mut line)
+                        for v in line { exact.push(v) }
+                    }
+                    let job = read_job(run, f, .None, w, h, false)?
+                    assert job.deep.is_some()
+                    job.curve = .None
+                    // A pixel of light is as near as a five-hundredth of a ten-bit step at white.
+                    let got: Vec<f32> = Vec.filled(w * h * 4, 0.0f32)
+                    read_rows(job, f, 0, mut got)?
+                    for i in 0..got.len() { assert (got[i] - exact[i]).abs() <= 0.00002 + exact[i].abs() * 0.0002 }
+                    if w < 8 { continue }
+                    // Each picked pixel is one of the whole picture.
+                    let part = freemix.compositor.CropRect.new(3, h / 3, w - 5, h - h / 3)
+                    let small = read_job(run, f, .Some(part), 11, 5, false)?
+                    small.curve = .None
+                    let cell: Vec<f32> = Vec.filled(11 * 5 * 4, 0.0f32)
+                    read_rows(small, f, 0, mut cell)?
+                    for y in 0..5u64 { for x in 0..11u64 {
+                        let at = ((part.y + y * part.height / 5) * w + part.x + x * part.width / 11) * 4
+                        for k in 0..4 { assert (cell[(y * 11 + x) * 4 + k] - exact[at + k]).abs() <= 0.00002 + exact[at + k].abs() * 0.0002 }
+                    } }
+                }
+            }
+        }
+    }
+}

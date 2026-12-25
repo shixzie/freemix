@@ -1,0 +1,145 @@
+namespace freemix.live_source
+
+// A folder may change while it is on air. Every few seconds a worker lists it again and looks at
+// the files that are decoded or could not be. The foreground takes the result over when the
+// slide on air can stay, so a change is never seen before the next slide.
+
+priv const CHECK_SECONDS: u64 = 5
+/// Files looked at in one check.
+priv const MAX_CHECKED_FILES: u64 = 256
+
+@derive(Eq)
+priv struct CheckedImage {
+    /// Its place in the catalogue that was in force when the check was planned.
+    file: u64
+    uri: str
+    /// None when it is gone.
+    seen: Option<std.sys.Stat> = .None
+}
+
+/// A file given up, as it looked at the last check.
+@derive(Copy)
+priv struct GivenUp { file: u64, seen: std.sys.Stat }
+
+priv struct ImageCheck {
+    /// None for a list, which has no directory.
+    found: Option<ImageCatalogue>
+    files: Vec<CheckedImage>
+}
+
+priv struct ImageWatch {
+    /// Output frames since the last check.
+    age: u64 = 0
+    /// Another listing that waits for its moment.
+    found: Option<ImageCatalogue> = .None
+    given_up: Vec<GivenUp> = []
+}
+
+priv fn check_images(source: ImagesSource, limit: u64, files: Vec<CheckedImage>) -> ImageCheck needs { ImageAssets } fails { ImagesFault } {
+    let found: Option<ImageCatalogue> = if source is .Folder { .. } { .Some(scan_images(source, limit)?) } else { .None }
+    let seen: Vec<CheckedImage> = []
+    for item in files {
+        let now: Option<std.sys.Stat> = match (try ImageAssets.look(item.uri)) { .Ok(stat) => .Some(stat), .Err(_) => .None }
+        seen.push(CheckedImage { file: item.file, uri: item.uri.clone(), seen: now })
+    }
+    ImageCheck { found: move found, files: move seen }
+}
+
+priv fn check_frames(r: ImageReel) -> u64 {
+    std.num.max<u64>(r.spec.canvas.rate.num * CHECK_SECONDS / r.spec.canvas.rate.den, 1)
+}
+
+/// The job that looks for changes, when it is time. Call it only when `plan` has nothing more
+/// urgent, also for a paused show. A sequence is a clip and stays as it was.
+pub fn ImageReel.plan_check(mut r: ImageReel) -> Option<ImageJob> {
+    if r.watch.age < check_frames(r) || r.scan || r.next.is_some() || r.jobs.len() >= r.spec.limits.jobs { return .None }
+    if r.spec.source is .Sequence { .. } || (r.jobs.any { j => j.file.is_none() }) { return .None }
+    r.watch.age = 0
+    let files: Vec<CheckedImage> = []
+    for item in r.cache { files.push(CheckedImage { file: item.file, uri: item.uri.clone() }) }
+    for i in 0..r.health.len() {
+        if files.len() >= MAX_CHECKED_FILES { break }
+        if r.health[i] >= DEAD { files.push(CheckedImage { file: i, uri: r.catalogue.files[i].clone() }) }
+    }
+    r.serial += 1
+    r.jobs.push(PendingImage { serial: r.serial, file: .None, check: true })
+    .Some(ImageJob { ticket: ImageTicket { reel: r.id, serial: r.serial }
+        work: .Check { source: r.spec.source.clone(), limit: r.spec.limits.files, files: move files } })
+}
+
+priv fn shows_file(r: ImageReel, file: u64) -> bool {
+    let .Some(shot) = r.now else { return false }
+    if shot.incoming.file == file { return true }
+    if shot.outgoing is .Some(view) { view.file == file } else { false }
+}
+
+/// Lets go of decoded pictures whose file is another one now, but for one on air, and tries
+/// files again that could not be read and have changed since.
+priv fn apply_check(mut r: ImageReel, move check: ImageCheck) {
+    let changed = false
+    for item in check.files {
+        let .Some(now) = item.seen else { continue }
+        if cached(r, item.file) is .Some(at) {
+            if r.cache[at].original != now && !shows_file(r, item.file) {
+                let _ = r.cache.try_remove(at)
+                changed = true
+            }
+            continue
+        }
+        if item.file >= r.health.len() || r.health[item.file] < DEAD { continue }
+        let known = false
+        for old in mut r.watch.given_up {
+            if old.file != item.file { continue }
+            known = true
+            // One that is still being copied fails again, and changes again.
+            if old.seen != now { old.seen = now; r.health[item.file] = 0; changed = true }
+        }
+        // It may have been whole a moment after it was read.
+        if !known { r.watch.given_up.push(GivenUp { file: item.file, seen: now }); r.health[item.file] = 0; changed = true }
+    }
+    if !(r.health.any { h => h >= DEAD }) { r.fault = .None }
+    if changed { settle(mut r) }
+    r.watch.found = .None
+    let .Some(found) = check.found else { return }
+    if found.files == r.catalogue.files { r.catalogue.skipped = found.skipped }
+    else { r.watch.found = .Some(move found) }
+    take_found(mut r)
+}
+
+/// Binary search: a folder's files are in natural order.
+priv fn lists_file(c: ImageCatalogue, uri: str) -> bool {
+    let (low, high) = (0u64, c.files.len())
+    while low < high {
+        let middle = (low + high) / 2
+        match freemix.playback.natural_cmp(c.files[middle], uri) {
+            .Equal => return true, .Less => { low = middle + 1 }, .Greater => { high = middle },
+        }
+    }
+    false
+}
+
+/// Takes a changed folder over, but not within a transition: both its pictures stay. When the
+/// picture on air has left the folder it is shown to the end of its time, and the next one cuts in.
+priv fn take_found(mut r: ImageReel) {
+    if r.watch.found.is_none() { return }
+    let t = timing(r)
+    if t.count > 0 && !r.paused && r.now.is_some() {
+        let slot = show_slot(t, r.frame)
+        if slot.offset >= t.hold { return }
+        let uri = r.catalogue.files[r.catalogue.slides[slide_at(mut r.orders, t, slot.ordinal)]].clone()
+        let stays = r.watch.found is .Some(found) && lists_file(found, uri)
+        if !stays && slot.offset + 1 < t.hold { return }
+    }
+    let .Some(found) = r.watch.found.take() else { return }
+    let spec = r.spec.clone()
+    let g = r.geometry
+    adopt(mut r, move spec, g, move found)
+}
+
+/// Whether presenters get small pictures of this show. A large one has names instead.
+pub fn ImageReel.thumbnails(r: ImageReel) -> bool {
+    r.spec.thumbnails ?? (r.catalogue.slides.len() <= freemix.playback.DEFAULT_LARGE_SET_THRESHOLD)
+}
+
+/// Another number whenever the slides are other ones or in another order in the list.
+pub fn ImageReel.listing(r: ImageReel) -> u64 { r.listing }

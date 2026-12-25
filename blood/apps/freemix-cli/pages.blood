@@ -9,11 +9,13 @@ pub enum PageAction {
     Turn { input: u64, navigation: freemix.protocol.PagedNavigation }
     /// Counted from zero; `None` is the page on air.
     Show { input: u64, page: Option<u32> }
+    /// The slides of a slideshow as it plays now, from one on, counted from zero.
+    List { input: u64, from: u32 }
     /// In the daemon's own form, such as `title:2:5`.
     Disc { input: u64, operation: str }
 }
 
-pub const PAGE_USAGE: str = "page INPUT next|previous|first|last|NUMBER | page INPUT show [NUMBER]"
+pub const PAGE_USAGE: str = "page INPUT next|previous|first|last|NUMBER | page INPUT show [NUMBER] | page INPUT list [NUMBER]"
 pub const DISC_USAGE: str = "disc INPUT play|pause|stop|next|previous|resume|up|press|skip-still | disc INPUT title N [CHAPTER] | disc INPUT chapter|button N | disc INPUT menu title|root|subtitles|audio|angle|chapters | disc INPUT move up|down|left|right | disc INPUT point X Y | disc INPUT audio|subtitles N|off"
 
 /// `title 2 5` and the daemon's `title:2:5` are the same, and so are `title 2`
@@ -41,6 +43,9 @@ priv fn page_action(words: Vec<str>) -> PageAction fails { CliUsageError } {
     if words[2] == "show" && words.len() <= 4 {
         return .Show { input, page: if words.len() == 4 { .Some(page_number(words[3])?) } else { .None } }
     }
+    if words[2] == "list" && words.len() <= 4 {
+        return .List { input, from: if words.len() == 4 { page_number(words[3])? } else { 0 } }
+    }
     if words.len() != 3 { fail remote_usage(usage) }
     let navigation: freemix.protocol.PagedNavigation = match words[2] {
         "next" => .Next, "previous" => .Previous, "first" => .First, "last" => .Last,
@@ -52,7 +57,7 @@ priv fn page_action(words: Vec<str>) -> PageAction fails { CliUsageError } {
 priv fn parse_page(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
     let o = remote_options(args)?
     let action = page_action(o.words)?
-    if action is .Show { .. } && (o.key.is_some() || o.expected.is_some()) { fail remote_usage("page show only reads; it takes no --key or --expect-revision") }
+    if action is .Show { .. } | .List { .. } && (o.key.is_some() || o.expected.is_some()) { fail remote_usage("page show and page list only read; they take no --key or --expect-revision") }
     if o.repeat.is_some() { fail remote_usage("pages and discs take no --repeat; the --key alone repeats a command") }
     RemoteInvocation {
         endpoint: endpoint.clone(), action: .Page { action }, json: o.json, timeout_ms: o.timeout_ms,
@@ -70,13 +75,14 @@ pub struct PageReceipt {
 priv fn page_session(
     fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: PageAction, snapshot: freemix.protocol.SnapshotMessage, until: u64,
 ) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
-    let id: u64 = match action { .Turn { input, .. } => input, .Show { input, .. } => input, .Disc { input, .. } => input }
+    let id: u64 = match action { .Turn { input, .. } => input, .Show { input, .. } => input, .List { input, .. } => input, .Disc { input, .. } => input }
     let input = freemix.protocol.WireInputId { value: id }
     if call.retry_key.is_none() { desk_known(snapshot, input)? }
     if action is .Show { page, .. } { return page_show(fd, mut w, call, input, page, until)? }
+    if action is .List { from, .. } { return page_list(fd, mut w, call, input, from, until)? }
     let payload: freemix.protocol.CommandPayload = match action {
         .Turn { navigation, .. } => .PageNavigate { input, navigation },
-        .Show { .. } => fail CliFailure.domain("a page read changes nothing"),
+        .Show { .. } | .List { .. } => fail CliFailure.domain("a page read changes nothing"),
         .Disc { operation, .. } => .Disc { input, operation: operation.clone() },
     }
     let command = if action is .Disc { .. } { "disc" } else { "page_navigate" }
@@ -160,6 +166,7 @@ priv fn page_remote_help() -> str {
     out.push("  Both need operator access. Pages count from 1 and stop at both ends. On a DVD they are the chapters of the\n")
     out.push("  title on air. Accepted means taken: the daemon does not report the page or place here.\n")
     out.push("  `page INPUT show` tells the page on air, and the title and presenter notes of a slide deck.\n")
+    out.push("  `page INPUT list` names the slides in list order, a folder's files as it is played now, at most 64 at a time.\n")
     out.push("  After exit code 3 it prints the --key that repeats the command without turning twice, as long as the\n")
     out.push("  daemon was not restarted.\n")
     out

@@ -243,6 +243,12 @@ test "support bundle: a daemon's bundle holds its facts and none of the project'
             defer { let _ = std.sync.Mutex.into_inner(move media) }
             let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
             defer { let _ = std.sync.Mutex.into_inner(move health) }
+            // What the daemon printed goes along, without a login of its launch files or a key nobody registered.
+            let login = freemix.live_source.Access { user: .Some("cam"), password: .Some("cam-pass-77"), passphrase: .Some("long-srt-phrase") }
+            media.with { mut live => live.roster.secrets = [NetworkSecret { name: "cam", address: "rtsp://cam:554", access: login.clone() }].to_vec() }
+            provide { StderrKept } {
+                for line in ["freemixd: ready", "cam said cam-pass-77 and long-srt-phrase", "peer 5f4dcc3b5aa765d61d8327deb882cf99 left", "stream cdn.live.example:443 refused"] { std.sys.Stdio.eprintln(line) }
+            }
             let start = sx_ask("s", .SupportStart { keep_addresses: false })
             assert answer_statistics(media, health, core, dgd_caller(.Viewer), start, 1_000, 1) is .Err(.Rejected { code: "forbidden", .. })
             let web = dgd_caller(.Admin)
@@ -265,10 +271,11 @@ test "support bundle: a daemon's bundle holds its facts and none of the project'
             let text = std.text.from_utf8_lossy(coded.view_of())
             let archive = std.json.decode<freemix.observability.SupportArchive>(text)?
             assert archive.verify() && freemix.observability.support_digest(text) == expected
-            for gone in ["abcd-efgh", "srt-pass", "Ana", "ana", SX_SECRET, "live.example"] { assert !text.contains(gone) }
-            for name in ["versions.json", "alerts.json", "alert-rules.json", "alert-events.jsonl", "outputs.json", "journal.json", "project.json", "system.txt", "children.json", "statistics.jsonl"] {
+            for gone in ["cam-pass-77", "long-srt-phrase", "5f4dcc3b5aa7", "abcd-efgh", "srt-pass", "Ana", "ana", SX_SECRET, "live.example"] { assert !text.contains(gone) }
+            for name in ["versions.json", "alerts.json", "alert-rules.json", "alert-events.jsonl", "outputs.json", "recording-session.json", "journal.json", "project.json", "system.txt", "children.json", "statistics.jsonl"] {
                 assert (archive.files.any { f => f.name == name })
             }
+            assert (archive.files.any { f => f.name == "daemon.log" && f.text.starts_with("freemixd: ready\ncam said ") && f.text.ends_with("stream <host>:443 refused\n") })
             assert (archive.files.any { f => f.name == "launch.json" && f.text == "[\"--listen\",\"--token\",\"--alerts\"]" })
             assert (archive.files.any { f => f.name == "project.json" && f.text.contains("{\"name\":\"stream_targets\",\"count\":1}") })
         } }
@@ -311,5 +318,33 @@ test "statistics: inputs are named by number, and an overfull page keeps those t
         assert (rows.any { r => r.metric == "input.ticks_without_picture" && r.subject == "200" && r.value == .Some(200) && r.unit == "count" })
         assert (rows.any { r => r.metric == "input.ticks_without_picture_rate" && r.subject == "200" && r.value == .Some(140) && r.unit == "permille" })
         assert (rows.any { r => r.subject == "1" }) && !(rows.any { r => r.subject == "199" })
+    }
+}
+
+test "alerts: announcements outlive the daemon, the newest of all runs, and a damaged file costs nothing" {
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlerts.Memory(.Delivered) } {
+        let tmp = std.test.TempDir.with_prefix("fmalerts")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = "${std.test.TempDir.path(tmp)}/alerts.json"
+        std.sys.Fs.write_atomic(path, "{\"version\":1}\n")?
+        for run in 1..4u64 {
+            let launch = load_alerts(path, "/nowhere/show.freemix", sx_keys())?
+            provide { SentSender } { provide { StatisticsDesk.Live(launch, run, []) } {
+                assert StatisticsDesk.past().len() == (if run == 1 { 0 } else if run == 2 { 61 } else { 100 })
+                let rows: Vec<freemix.protocol.HealthNotification> = []
+                for n in 0..60u64 { rows.push(freemix.protocol.HealthNotification { sequence: n + 1, rule: .DiskLow, severity: .Warning, kind: .Firing, at_ms: n, value_milli: .Some(n.to_i64()) }) }
+                StatisticsDesk.announce(rows, run * 1_000)
+                let _ = StatisticsDesk.errand()
+                // Within the next seconds the file is left alone, but not when the daemon ends.
+                StatisticsDesk.announce([rows[0]], run * 1_000 + 1)
+                let _ = StatisticsDesk.errand()
+                assert load_alert_history(path).any({ a => a.at_unix_ms == run * 1_000 }) && !(load_alert_history(path).any { a => a.at_unix_ms == run * 1_000 + 1 })
+                StatisticsDesk.close()
+                let _ = StatisticsDesk.errand()
+                assert load_alert_history(path)[load_alert_history(path).len() - 1].at_unix_ms == run * 1_000 + 1
+            } }
+        }
+        std.sys.Fs.write_atomic("${path}.history", "{\"version\":1,\"alerts\":[{")?
+        assert load_alerts(path, "/nowhere/show.freemix", sx_keys())?.past.is_empty()
     }
 }

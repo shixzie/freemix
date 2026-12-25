@@ -26,8 +26,13 @@ pub enum WebkitEvent {
     Failed { page: u64 }
     /// Premultiplied BGRA of the size last asked for, or None after an error.
     Picture { pixels: Option<Vec<u8>> }
-    /// Straight RGBA of that size, which differs from the one before.
-    Straight { pixels: Vec<u8> }
+    /// Straight RGBA of that size, which differs from the one before, drawn at
+    /// `drawn_ns` of the clock of `WebkitHost`.
+    Straight { pixels: Vec<u8>, drawn_ns: u64 }
+    /// Stereo frames as in BROWSER_IN_AUDIO, the last of them played at `end_ns`.
+    Sound { samples: Vec<u8>, end_ns: u64 }
+    /// No sound comes any more, until the next `Sound`.
+    SoundLost
     /// The page's process ended.
     Gone
 }
@@ -126,6 +131,8 @@ pub struct WebkitWays {
     pub holds: bool = false
     /// Its pages run in the engine's sandbox.
     pub sandbox: bool = true
+    /// It reports what its page plays.
+    pub sound: bool = false
 }
 
 pub struct WebkitHelper {
@@ -155,6 +162,12 @@ pub struct WebkitHelper {
     priv due_ns: u64 = 0
     priv last: Vec<u8> = []
     priv sequence: u64 = 0
+    /// The time of the last picture sent, counted from the start.
+    priv shown_ns: Option<u64> = .None
+    priv sounds: u64 = 0
+    /// What the engine says of its sound, and what the host was told.
+    priv mute: bool = false
+    priv told_mute: bool = false
     priv test_shots: u64 = 0
     priv scratch: Vec<u8> = Vec.zeroed_u8(65_536)
 }
@@ -297,8 +310,8 @@ priv fn take_order(mut h: WebkitHelper, record: WebkitRecord, now_ms: u64)
     needs { WebkitEngine, WebkitNet } fails { WebkitExit } {
     if h.stage != .Waiting && h.stage != .Running { fail WebkitExit.Protocol }
     if record.order is .Configure(setup) {
-        // Sound may be granted, but no engine here captures it. The host knows
-        // that from the abilities and says that the page is silent.
+        // Sound may be granted where this engine has none. The host knows that
+        // from the abilities and says that the page is silent.
         if setup.connections == h.ways.holds { fail WebkitExit.Unsupported }
         if h.setup is .Some(before) {
             // Only its look may change while the helper runs.
@@ -375,6 +388,7 @@ priv fn webkit_ready(mut h: WebkitHelper, clear: bool, now_ms: u64) {
     let can = BROWSER_CAN_INTERACT | (if h.ways.holds { BROWSER_CAN_ASK } else { BROWSER_CAN_ASK_CONNECTION })
     if h.ways.sandbox { can |= BROWSER_CAN_SANDBOX }
     if clear { can |= BROWSER_CAN_ALPHA }
+    if h.ways.sound { can |= BROWSER_CAN_AUDIO }
     h.proxy.probing = false
     h.visible = false
     webkit_enter(mut h, .Waiting, now_ms)
@@ -382,7 +396,7 @@ priv fn webkit_ready(mut h: WebkitHelper, clear: bool, now_ms: u64) {
 }
 
 /// `p` is empty when the engine had nothing new.
-priv fn take_picture(mut h: WebkitHelper, p: [u8], now_ns: u64, painted_new: bool = false) fails { WebkitExit } {
+priv fn take_picture(mut h: WebkitHelper, p: [u8], now_ns: u64, painted_new: bool = false, drawn_ns: u64 = u64.MAX) fails { WebkitExit } {
     let taken = h.shot.take()
     if h.stage == .PageTest {
         let (painted, clear) = if p.is_empty() { (false, false) } else { judge_test(p, if painted_new { 2 } else { 0 }) }
@@ -403,7 +417,11 @@ priv fn take_picture(mut h: WebkitHelper, p: [u8], now_ns: u64, painted_new: boo
     if !painted_new && h.last.len() == p.len() && std.bytes.cmp(h.last, p) == .Equal { return }
     h.sequence += 1
     let duration = setup.rate_den * 1_000_000_000 / setup.rate_num
-    webkit_frame(mut h.outbox, h.generation, p, h.sequence, now_ns - h.begun_ns, std.num.max<u64>(duration, 1), if painted_new { 0 } else { 3 })
+    // The host takes only rising times.
+    let at = std.num.min<u64>(drawn_ns, now_ns).saturating_sub(h.begun_ns)
+    if h.shown_ns is .Some(last) { at = std.num.max<u64>(at, last + 1) }
+    h.shown_ns = .Some(at)
+    webkit_frame(mut h.outbox, h.generation, p, h.sequence, at, std.num.max<u64>(duration, 1), if painted_new { 0 } else { 3 })
     if !painted_new { h.last = p.to_vec() }
 }
 
@@ -487,7 +505,14 @@ priv fn take_event(mut h: WebkitHelper, event: WebkitEvent, now_ns: u64)
             .Some(p) => take_picture(mut h, p, now_ns)?,
             .None => take_picture(mut h, [], now_ns)?,
         },
-        .Straight { pixels } => take_picture(mut h, pixels, now_ns, true)?,
+        .Straight { pixels, drawn_ns } => take_picture(mut h, pixels, now_ns, true, drawn_ns)?,
+        .Sound { samples, end_ns } => {
+            h.mute = false
+            let wanted = match h.setup { .Some(s) => s.audio, .None => false }
+            if !wanted || h.stage != .Running || !h.visible { return }
+            sound_records(mut h.outbox, h.generation, samples, end_ns.saturating_sub(h.begun_ns), mut h.sounds)
+        }
+        .SoundLost => h.mute = true,
         .Gone => {
             if h.stage != .Running { fail WebkitExit.Engine }
             leave_page(mut h)
@@ -537,6 +562,14 @@ priv fn pass_notes(mut h: WebkitHelper) {
     }
 }
 
+priv fn tell_sound(mut h: WebkitHelper) {
+    if h.mute == h.told_mute || h.stage != .Running { return }
+    if h.setup is .Some(s) && s.audio && h.ways.sound {
+        h.told_mute = h.mute
+        webkit_post(mut h, BROWSER_IN_SOUND, webkit_pair(if h.mute { 1 } else { 0 }, 0))
+    }
+}
+
 priv fn write_host(mut h: WebkitHelper) needs { WebkitHost } fails { WebkitExit } {
     let until = WebkitHost.now_ns() + 8 * NS_PER_MS
     while h.sent < h.outbox.len() {
@@ -576,6 +609,7 @@ pub fn WebkitHelper.turn(mut h: WebkitHelper) needs { WebkitEngine, WebkitNet, W
     proxy_step(mut h.proxy, mut ids, now_ms)
     h.ids = ids
     pass_notes(mut h)
+    tell_sound(mut h)
     want_picture(mut h, now_ns)?
     write_host(mut h)?
 }

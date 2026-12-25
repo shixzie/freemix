@@ -133,7 +133,7 @@ priv fn find_session_takes(m: freemix.record.SessionManifest, home: str, dirs: V
                 let (pieces, _) = movie_pieces(movie)
                 // Finalized by its own recorder only if every file has its hash.
                 let whole = movie.finished && movie.lost == 0 && (movie.pieces.all { p => p.sha256.is_some() })
-                out.push(freemix.record.SessionTakeFound { take: f.take, pieces: move pieces, complete: whole })
+                out.push(freemix.record.SessionTakeFound { take: f.take, pieces: move pieces, complete: whole && movie.gaps.is_empty(), holes: movie.gaps.clone() })
                 continue
             }
         }
@@ -174,7 +174,7 @@ priv fn rebuild_from_files(id: str, home: str, dirs: Vec<str>, claimed: Vec<str>
         let own = (movie.fps_num, movie.fps_den)
         if rate is .Some(first) && first != own { continue }
         rate = .Some(own)
-        let whole = movie.lost == 0 && (movie.pieces.all { p => p.sha256.is_some() })
+        let whole = movie.lost == 0 && movie.gaps.is_empty() && (movie.pieces.all { p => p.sha256.is_some() })
         let (pieces, _) = movie_pieces(movie)
         orphans.push(freemix.record.SessionOrphan { number, pieces: move pieces, complete: whole })
     }

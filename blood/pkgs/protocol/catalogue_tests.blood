@@ -113,7 +113,7 @@ test "input catalogue: validate before swapping rows and reject forged history, 
         .Added { rows: [update.clone()], refused: [f.clone(), f.clone()] },
         .Added { rows: [update.clone()], refused: [WireImportRefusal { index: 2, issue: "invalid_uri" }] },
         .Added { rows: [update.clone()], refused: [WireImportRefusal { index: 0, issue: "/private/secret" }] },
-        .Updated { row: InputUpdate { delay: 601, ..update.clone() }, replaced: true },
+        .Updated { row: InputUpdate { delay: MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES + 1, ..update.clone() }, replaced: true },
     ]
     for c in invalid {
         assert (try c.validate()).is_err()

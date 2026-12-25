@@ -10,7 +10,7 @@ pub struct PhoneCall {
     pub key: Option<str> = .None
 }
 
-pub const PHONE_USAGE: str = "sip [list [AFTER]] | sip answer CALL [INPUT] | sip hold CALL | sip resume CALL | sip hangup CALL | sip dial TARGET [INPUT] | sip press CALL DIGITS"
+pub const PHONE_USAGE: str = "sip [list [AFTER]] | sip answer CALL [INPUT] | sip hold CALL | sip resume CALL | sip hangup CALL | sip dial TARGET [INPUT] | sip press CALL DIGITS | sip keys CALL on|off|anyone | sip music CALL on|off"
 
 priv fn phone_usage() -> CliUsageError { remote_usage(PHONE_USAGE) }
 
@@ -35,6 +35,8 @@ pub fn parse_phone_words(words: [str]) -> freemix.protocol.PhoneAction fails { C
             if !freemix.protocol.valid_phone_digits(words[3]) { fail remote_usage("telephone keys are 0 to 9, *, # and A to D, at most 32") }
             .Press { call: phone_id(words[2], "call")?, digits: words[3].clone() }
         }
+        "keys" if count == 4 && (words[3] == "on" || words[3] == "off" || words[3] == "anyone") => .Keys { call: phone_id(words[2], "call")?, on: words[3] != "off", anyone: words[3] == "anyone" },
+        "music" if count == 4 && (words[3] == "on" || words[3] == "off") => .Music { call: phone_id(words[2], "call")?, on: words[3] == "on" },
         _ => fail phone_usage(),
     }
 }
@@ -63,8 +65,11 @@ pub fn phone_page_text(page: freemix.protocol.PhoneMessage) -> str {
         out.push(if c.live { " in_show" } else { " waiting" })
         out.push(if c.invited { " invited" } else { "" })
         if c.input != "none" { out.push(" input=${remote_clean(c.input)}") }
+        if c.keys { out.push(" keys_act") }
+        if !c.digits.is_empty() { out.push(" digits=${remote_clean(c.digits)}") }
         if c.held { out.push(" held") }
         if c.held_there { out.push(" held_there") }
+        if c.music { out.push(" music") }
         if c.encrypted { out.push(" encrypted") }
         if !c.codec.is_empty() { out.push(" codec=${remote_clean(c.codec)} received=${c.received} sent=${c.sent} lost=${c.lost} jitter_ms=${c.jitter_ms} their_loss=${c.their_loss}") }
         out.push(" name=${remote_clean(c.name)} number=${remote_clean(c.number)}\n")
@@ -72,6 +77,7 @@ pub fn phone_page_text(page: freemix.protocol.PhoneMessage) -> str {
     for e in page.events {
         out.push("event ${e.number} ${remote_clean(e.event)} ms_ago=${e.age_ms}")
         if e.call is .Some(id) { out.push(" call=${id}") }
+        if e.guest is .Some(n) { out.push(" guest=${n}") }
         if !e.detail.is_empty() { out.push(" ${remote_clean(e.detail)}") }
         out.push("\n")
     }
@@ -115,6 +121,9 @@ priv fn phones_remote_help() -> str {
     out.push("  that guests can do works for callers too. A held caller hears the show and is not heard.\n")
     out.push("  TARGET is a number that the registrar knows, or sip:who@address inside --sip-allow.\n")
     out.push("  With --sip-dial only the numbers listed there can be dialled; agents can dial no others in any case.\n")
+    out.push("  keys on lets the telephone keys of an invited caller set off the armed triggers of the caller's input, until the\n")
+    out.push("  call ends. It is off for every new call. A caller who was not invited needs keys CALL anyone.\n")
+    out.push("  A caller whose phone holds the call is not heard, for most phones send music then; music CALL on lets it on air.\n")
     out.push("  encrypted means signalling and sound, as far as the caller's phone or the phone system, not beyond.\n")
     out.push("  Nobody vouches for the name and the number of a caller: they are what the caller's phone says.\n")
     out
@@ -135,7 +144,11 @@ priv fn agent_phones_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_run_spec("sip.dial", "Call somebody by phone, if --sip-dial of the daemon lists the number. Whoever answers is in the show at once, so ask the operator before dialling.", .Operator, "calls",
         [agent_param("target", .Text { bytes: freemix.protocol.MAX_PHONE_TARGET }, "A number for the phone system, or sip:who@address."), input].to_vec()))
     out.push(agent_run_spec("sip.press", "Press telephone keys in a call, for a menu or a conference PIN.", .Operator, "calls",
-        [call, agent_param("digits", .Text { bytes: freemix.protocol.MAX_PHONE_DIGITS }, "0 to 9, *, # and A to D.")].to_vec()))
+        [call.clone(), agent_param("digits", .Text { bytes: freemix.protocol.MAX_PHONE_DIGITS }, "0 to 9, *, # and A to D.")].to_vec()))
+    out.push(agent_run_spec("sip.keys", "Let the telephone keys of a caller set off the armed key_pressed triggers of the caller's input, or stop that. Off for every new call. Only for callers with an invitation and those you called; for others the operator has to allow it.", .Operator, "calls",
+        [call.clone(), agent_param("on", .Flag, "True to allow, false to stop.")].to_vec()))
+    out.push(agent_run_spec("sip.music", "Let the show hear what a caller's phone sends while it holds the call, which is mostly music, or stop that. Off for every new call.", .Operator, "calls",
+        [call, agent_param("on", .Flag, "True to let it be heard, false for silence.")].to_vec()))
 }
 
 priv fn agent_phones_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
@@ -150,6 +163,8 @@ priv fn agent_phones_plan(path: str, args: std.json.Value, id: str) -> AgentPlan
             if target.is_empty() { fail agent_bad("target") }
             .Dial { target, input }
         }
+        "sip.keys" => .Keys { call: agent_id(args, "call")?, on: agent_bool(args, "on")?, anyone: false },
+        "sip.music" => .Music { call: agent_id(args, "call")?, on: agent_bool(args, "on")? },
         "sip.press" => {
             let digits = agent_text(args, "digits")?
             if !freemix.protocol.valid_phone_digits(digits) { fail agent_bad("digits") }

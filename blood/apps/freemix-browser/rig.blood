@@ -75,14 +75,14 @@ priv fn clear_profile(plan: freemix.browser.ChromiumPlan) needs { std.sys.Fs } {
     for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] { let _ = try std.sys.Fs.remove("${plan.profile()}/${name}") }
 }
 
-priv fn rig_start(mut r: Rig, plan: freemix.browser.ChromiumPlan, engine: str) -> bool
+priv fn rig_start(mut r: Rig, plan: freemix.browser.ChromiumPlan, engine: str, output: Option<PageOutput>) -> bool
     needs { std.sys.Net, std.sys.Fs, freemix.process.Processes } {
     if !rig_listen(mut r) { return false }
     clear_profile(plan)
     let status = proc_text("/proc/self/status") ?? ""
     let .Some(user) = freemix.browser.status_user(status) else { return false }
     r.user = user
-    let spec = freemix.browser.chromium_start(plan, engine, r.port, freemix.browser.status_cores(status))
+    let spec = freemix.browser.chromium_start(plan, engine, r.port, freemix.browser.status_cores(status), if output is .Some(o) { .Some(o.name.clone()) } else { .None })
     let child = freemix.process.Processes.start(spec) catch { _ => return false }
     r.child = .Some(child)
     if (try freemix.process.Processes.poll_once(child)) is .Ok(s) { r.pid = s.pid.to_u64() }
@@ -327,12 +327,12 @@ priv fn rig_close(state: std.sync.Mutex<Rig>) needs { std.sys.Net } {
     }
 }
 
-pub layer ChromiumRig(plan: freemix.browser.ChromiumPlan, engine: str): freemix.browser.WebkitNet, freemix.browser.ChromiumLink
+pub layer ChromiumRig(plan: freemix.browser.ChromiumPlan, engine: str, output: Option<PageOutput>): freemix.browser.WebkitNet, freemix.browser.ChromiumLink
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, freemix.process.Processes } {
     let state: std.sync.Mutex<Rig> = std.sync.Mutex.new(Rig {})
     defer rig_close(state)
 
-    fn start() -> bool { state.with { mut r => rig_start(mut r, plan, engine) } }
+    fn start() -> bool { state.with { mut r => rig_start(mut r, plan, engine, output) } }
     fn receive(mut into: [u8]) -> freemix.process.Transfer {
         let child = state.with { r => r.child }
         let .Some(id) = child else { return .Closed }
@@ -345,10 +345,32 @@ pub layer ChromiumRig(plan: freemix.browser.ChromiumPlan, engine: str): freemix.
     }
     fn pause(wait_ms: u64) {
         let child = state.with { r => r.child }
-        if child is .Some(id) { let _ = try freemix.process.Processes.wait(id, false, wait_ms) }
+        let .Some(id) = child else { return }
+        // Its messages wake this sleep too. Unread, one line ended every sleep at once for good,
+        // and the helper kept a whole core busy. Only the end of them is kept, and a flood
+        // of them is read a quarter of a megabyte at a time with a pause between.
+        if (try freemix.process.Processes.wait(id, false, wait_ms)) is .Ok(ready) && ready.stderr {
+            let _ = try freemix.process.Processes.poll_once(id)
+            if !ready.stdout { std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64())) }
+        }
     }
     fn now_ms() -> u64 { std.sys.Clock.now() / 1_000_000 }
-    fn health(page: bool) -> freemix.browser.ChromiumHealth { state.with { mut r => rig_health(mut r, plan, page) } }
+    fn then_ns(epoch_ms: u64) -> u64 {
+        let now = std.sys.Clock.now()
+        let wall_ms = std.num.max<i64>(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64()
+        // Older than any picture can be: the system's clock was set.
+        let age_ms = wall_ms.saturating_sub(epoch_ms)
+        if age_ms > 1_000 { now } else { now.saturating_sub(age_ms * 1_000_000) }
+    }
+    fn hear(mut into: [u8]) -> freemix.process.Transfer {
+        let .Some(o) = output else { return .Blocked }
+        freemix.process.Processes.read(o.listener, .Stdout, mut into) catch { _ => .Closed }
+    }
+    fn health(page: bool) -> freemix.browser.ChromiumHealth {
+        // A listener whose messages nobody reads would stand still once their pipe is full.
+        if output is .Some(o) { let _ = try freemix.process.Processes.poll_once(o.listener) }
+        state.with { mut r => rig_health(mut r, plan, page) }
+    }
     fn heavy() -> bool { state.with { mut r => rig_heavy(mut r, plan) } }
     fn unconfined() -> bool {
         let child = state.with { r => r.child }

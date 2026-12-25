@@ -280,6 +280,8 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
     ch.fade = if frozen { .None } else { .Some(fade.to) }
     let sends = send_glides(if frozen { .None } else { ch.sends }, strip)
     ch.sends = if frozen { .None } else { .Some(send_levels(sends)) }
+    let trim = trim_ride(mut ch, strip)
+    let main = master_glide(mut ch, strip)
     let selected = strip.soloed || ch.group_solo
     let audible = !solo || selected || !(mode is .InPlace)
     // A frozen feed runs on in every group, so all of them resume together.
@@ -289,6 +291,7 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
         let minus = mixes[g].minus
         if excludes(minus, ch.heard, ch.patch.reads) { continue }
         read_bus(b, feed, g, ch.patch, mut block)
+        trim_block(mut block, trim)
         if g == 0 {
             run_strip(mut ch.alignment, mut ch.processor, mut ch.swap, mut block, mut scratch)?
             if frozen { continue }
@@ -317,7 +320,7 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
             ch.meter = observe(ch.meter, scratch)
         }
         if strip.master_send && audible {
-            freemix.audio.mix_accumulate_stereo_at(scratch, 1.0, 1.0, mut mixes[g].samples, 0)
+            accumulate_cut(scratch, main, mut mixes[g].samples[0..block.len()])
         }
         for j in 0..strip.aux_sends.len() {
             let s = strip.aux_sends[j]

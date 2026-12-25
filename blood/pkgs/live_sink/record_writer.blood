@@ -18,6 +18,13 @@ priv struct RecordWriter {
     pcm: std.VecDeque<Vec<u8>> = std.VecDeque.new()
     held: u64 = 0
     outputs: Vec<Output> = []
+    /// Frames that were left out, and the silence that has to go before the next sound.
+    lost: u64 = 0
+    hush: u64 = 0
+    /// What ended it was a disk without room.
+    full: bool = false
+    /// The stream ended with a whole fragment. Only for one whose parser is elsewhere.
+    complete: bool = false
     /// Pieces of the open key-frame interval.
     now: NowPieces = NowPieces {}
     /// Timecode of the recording's first frame, in frames since midnight.
@@ -179,33 +186,40 @@ priv fn finish_record(mut w: RecordWriter) -> bool needs { std.sys.Fs } {
         false
     } else { publish_book(mut w.book, mut w.roots) }
     unlock_roots(mut w.roots)
-    whole && closed && saved && w.framer.complete() && w.held == 0
+    whole && closed && saved && (w.complete || w.framer.complete()) && w.held == 0
 }
 
 /// Keep the exact fractional-frame phase sent to the encoder. Pairs are
 /// consumed at fragment boundaries, so a retry cannot duplicate a WAV tick.
 priv fn queue_pcm(mut w: RecordWriter, samples: [f32]) -> bool {
     if !w.book.wav { return true }
-    if w.held + samples.len() * 3 > freemix.record.MAX_WAV_BUFFER_BYTES || w.pcm.len() >= 4096 { return false }
+    hold_sound(mut w.pcm, mut w.held, samples)
+}
+
+priv fn hold_sound(mut pcm: std.VecDeque<Vec<u8>>, mut held: u64, samples: [f32]) -> bool {
+    if held + samples.len() * 3 > freemix.record.MAX_WAV_BUFFER_BYTES || pcm.len() >= 4096 { return false }
     let bytes = std.bytes.Bytes.with_capacity(samples.len() * 3)
     for sample in samples {
         let x = if std.f32.is_finite(sample) { sample } else { 0.0 }
         freemix.record.encode_wav_sample(.Pcm24, x, mut bytes)
     }
-    w.held += bytes.len()
-    w.pcm.push_back(std.bytes.Bytes.into_vec(move bytes))
+    held += bytes.len()
+    pcm.push_back(std.bytes.Bytes.into_vec(move bytes))
     true
 }
 
 /// More sound for the last picture. Its fragment is still open: it closes with the next picture or at the end.
 priv fn extend_pcm(mut w: RecordWriter, samples: [f32]) {
-    if !w.book.wav { return }
-    let .Some(last) = w.pcm.pop_back() else { return }
+    if w.book.wav { extend_sound(mut w.pcm, mut w.held, samples) }
+}
+
+priv fn extend_sound(mut pcm: std.VecDeque<Vec<u8>>, mut held: u64, samples: [f32]) {
+    let .Some(last) = pcm.pop_back() else { return }
     let bytes = std.bytes.Bytes.with_capacity(samples.len() * 3)
     for x in samples { freemix.record.encode_wav_sample(.Pcm24, x, mut bytes) }
-    w.held += bytes.len()
+    held += bytes.len()
     last.push_bytes(bytes.view_of())
-    w.pcm.push_back(move last)
+    pcm.push_back(move last)
 }
 
 /// A file that continues another one starts with its own timecode sample.
@@ -213,8 +227,16 @@ priv fn own_timecode(w: RecordWriter, fragment: freemix.record.Fmp4ParsedFragmen
     let .Some(number) = w.timecode else { return .None }
     let day = freemix.record.timecode_day(w.book.fps_num, w.book.fps_den)
     if day == 0 || w.frames == 0 { return .None }
-    freemix.record.stamp_fragment(media, fragment, w.framer.tracks, (number + w.frames) % day)
+    freemix.record.stamp_fragment(media, fragment, w.framer.tracks, (number + w.frames + w.lost) % day)
 }
+
+/// No disk takes the recording. Whether that is for want of room.
+priv fn note_full(mut w: RecordWriter) needs { Volume } {
+    for r in w.roots { if r.low is .Some(_) || (Volume.available(r.path) ?? std.u64.MAX) < w.minimum { w.full = true } }
+}
+
+/// A file that begins after a gap begins with its first sound.
+priv fn hush_before(w: RecordWriter, part: RecordedPart) -> u64 { if part.video_bytes == 0 { 0 } else { w.hush } }
 
 priv fn record_fragment(mut w: RecordWriter, fragment: freemix.record.Fmp4ParsedFragment,
     frames: u64, unit: [u8], pcm: [u8]) -> bool needs { std.sys.Fs, Volume } {
@@ -229,21 +251,25 @@ priv fn record_fragment(mut w: RecordWriter, fragment: freemix.record.Fmp4Parsed
                 let _ = close_part(mut w)
             }
         }
-        if w.active is .None && !choose_part(mut w) { return false }
+        if w.active is .None && !choose_part(mut w) {
+            note_full(mut w)
+            return false
+        }
         let .Some(which) = w.active else { return false }
         let last = w.book.parts.len() - 1
         let part = w.book.parts[last].clone()
         let path = std.path.join(w.roots[which].path, part_leaf(w.book.name, part.number))
         let stamped: Option<Vec<u8>> = if part.video_bytes == 0 { own_timecode(w, fragment, unit) } else { .None }
+        let quiet = hush_before(w, part)
         let media: Vec<u8> = stamped ?? unit.to_vec()
-        let result = try write_pair(path, part, w.init, media, pcm)
+        let result = try write_pair(path, part, w.init, media, pcm, quiet)
         // Retry only transient kernel failures, and only from both commit
         // marks. An identity/length mismatch must never trigger a truncate.
         for _ in 0..2 {
             if !(result is .Err(e) && (e.kind == .WouldBlock || e.kind == .TimedOut)) { break }
             undo_pair(path, part)
             if !writable(w.roots[which]) { break }
-            result = try write_pair(path, part, w.init, media, pcm)
+            result = try write_pair(path, part, w.init, media, pcm, quiet)
         }
         if result is .Err(error) {
             if error.kind != .Invalid { undo_pair(path, part) }
@@ -256,7 +282,8 @@ priv fn record_fragment(mut w: RecordWriter, fragment: freemix.record.Fmp4Parsed
         let at = if part.video_bytes == 0 { w.init.len() } else { part.video_bytes }
         w.book.parts[last].frames += frames
         w.book.parts[last].video_bytes = at + media.len()
-        w.book.parts[last].pcm_bytes += pcm.len()
+        w.book.parts[last].pcm_bytes += quiet + pcm.len()
+        w.hush = 0
         w.index.note(fragment, at)
         if part.video_bytes == 0 {
             w.hash = std.crypto.Sha256.new()
@@ -285,16 +312,46 @@ priv fn consume_record(mut w: RecordWriter, data: [u8]) -> bool needs { std.sys.
     loop {
         let next = w.framer.next() catch { _ => return false }
         let .Some(unit) = next else { return true }
-        let .Some(fragment) = unit.fragment else {
+        let .Some(fragment) = unit.fragment.clone() else {
             w.init = move unit.bytes
             continue
         }
-        if w.now.on {
-            if !take_piece(mut w, move unit) { return false }
-            continue
-        }
-        if !record_unit(mut w, fragment, unit.video_frames, unit.bytes) { return false }
+        if !record_piece(mut w, fragment, move unit) { return false }
     }
+}
+
+priv fn record_piece(mut w: RecordWriter, fragment: freemix.record.Fmp4ParsedFragment, move unit: freemix.record.Fmp4Unit) -> bool needs { std.sys.Fs, Volume } {
+    if w.now.on { return take_piece(mut w, move unit) }
+    record_unit(mut w, fragment, unit.video_frames, unit.bytes)
+}
+
+/// A piece from the desk, whose stream was cut up elsewhere.
+priv fn write_piece(mut w: RecordWriter, piece: RecordPiece) -> bool needs { std.sys.Fs, Volume } {
+    let .Some(fragment) = piece.unit.fragment.clone() else {
+        w.init = piece.unit.bytes.clone()
+        w.framer.tracks = piece.tracks.clone()
+        return true
+    }
+    if piece.lost > 0 {
+        // What came before the gap is complete and must not be joined to what comes after it.
+        if !commit_pieces(mut w) { return false }
+        w.now.before = []
+        note_gap(mut w, piece.lost, piece.hush)
+    }
+    for samples in piece.sound {
+        w.held += samples.len()
+        w.pcm.push_back(samples.clone())
+    }
+    record_piece(mut w, fragment, piece.unit.clone())
+}
+
+/// The book says where frames are missing. It is stored with the next fragment, or when the recording ends.
+priv fn note_gap(mut w: RecordWriter, frames: u64, hush: u64) {
+    w.lost += frames
+    w.hush += hush
+    let n = w.book.gaps.len()
+    if n > 0 && (n >= RECORD_GAPS || w.book.gaps[n - 1].after == w.frames) { w.book.gaps[n - 1].frames += frames }
+    else { w.book.gaps.push(RecordGap { after: w.frames, frames }) }
 }
 
 /// Commits one fragment with the sound of its frames.

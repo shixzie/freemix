@@ -9,7 +9,7 @@ namespace freemix.live_video
 // The linear renderer never comes here: `float_decode` reads the same frame
 // straight into light.
 
-priv fn packed_deep(p: freemix.types.PixelFormat) -> bool { p is .Rgba64 | .Ayuv64 }
+priv fn packed_deep(p: freemix.types.PixelFormat) -> bool { p is .Rgba64 | .Ayuv64 | .P010 | .P210 }
 
 /// A provider's picture as straight, full-range RGBA8 of the canvas size.
 priv fn provided_codes(c: Canvas, f: freemix.types.RawVideo) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {

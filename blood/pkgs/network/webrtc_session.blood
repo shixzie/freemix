@@ -16,8 +16,10 @@ pub const WEBRTC_HISTORY_PACKETS: u64 = 512
 /// Spacing of resends of one packet, and of keyframe requests sent or obeyed.
 pub const WEBRTC_RESEND_MS: u64 = 20
 pub const WEBRTC_KEYFRAME_MS: u64 = 500
-/// With SRTP, UDP and IPv6 headers this stays under the 1280 bytes every IPv6 link carries.
-pub const WEBRTC_MAX_PAYLOAD_BYTES: u64 = 1200
+/// With the header extension, SRTP, a TURN channel, UDP and IPv6 headers this stays under the 1280 bytes every IPv6 link carries.
+pub const WEBRTC_MAX_PAYLOAD_BYTES: u64 = 1180
+/// Taken as the line's rate until the guest's browser says how packets arrive.
+pub const WEBRTC_START_BPS: u64 = 800_000
 
 /// An address of ours a guest can reach, as text for the candidate line.
 @derive(Eq, Show)
@@ -68,6 +70,9 @@ pub fn WebrtcSessionSecrets.draw() -> WebrtcSessionSecrets needs { std.sys.Rando
 }
 
 priv const WEBRTC_MID_URI: str = "urn:ietf:params:rtp-hdrext:sdes:mid"
+priv const WEBRTC_WIDE_URI: str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
+/// Our resends (RFC 4588) have sources of their own, this far from the ones they repeat.
+priv const WEBRTC_RTX_SOURCES: u32 = 256
 priv const WEBRTC_CNAME: str = "freemix"
 
 @derive(Copy, Eq, Show)
@@ -108,6 +113,10 @@ pub struct WebrtcSessionStats {
     pub received: u64 = 0
     pub sent: u64 = 0
     pub resent: u64 = 0
+    /// Of the received, those the guest sent again on request.
+    pub repaired: u64 = 0
+    /// Bytes of repeated packets, sent to learn what the line takes.
+    pub probed: u64 = 0
     /// Refused datagrams: unknown sender, not authentic, replayed, or not negotiated.
     pub dropped: u64 = 0
     /// Of those, SRTP or SRTCP that failed authentication.
@@ -118,12 +127,14 @@ pub struct WebrtcSessionStats {
     /// Keyframe requests, PLI and FIR together.
     pub keyframes_heard: u64 = 0
     pub keyframes_sent: u64 = 0
-    /// The guest's last estimate of what it can receive.
+    /// What the line to the guest takes: worked out here from how packets arrive, or else the guest's own estimate.
     pub bandwidth_bps: Option<u64> = .None
     /// In RTP clock units, from the guest's last report.
     pub remote_jitter: u32 = 0
     /// From the guest's last report about us, in 256ths and milliseconds.
     pub remote_loss: u8 = 0
+    /// Of what we sent in the last second, in thousandths.
+    pub sent_loss_permille: u64 = 0
     pub round_trip_ms: Option<u64> = .None
 }
 
@@ -151,7 +162,10 @@ priv struct WebrtcTrack {
     octets: u64
     last_timestamp: u32
     last_ms: u64
+    /// Protected packets, or plain ones when they are repeated in a stream of their own.
     history: RtpSendHistory
+    repair_type: Option<u8>
+    repair_sequence: u16 = 0
     /// Requests from the guest, and requests to it.
     wanted: RtpKeyframeGate
     asked: RtpKeyframeGate
@@ -171,6 +185,18 @@ pub struct WebrtcSession {
     priv bundle: RtpBundle
     priv tracks: Vec<WebrtcTrack>
     priv receptions: Vec<RtpReception>
+    /// The number of the transport-wide header extension.
+    priv wide: Option<u8>
+    priv rate: SendRate
+    priv arrivals: ArrivalLog
+    /// What the caller would send if it fitted.
+    priv want_bps: u64
+    priv probe_left: u64
+    priv probe_bps: u64
+    priv probe_from: u64
+    priv probe_sent: u64
+    /// Messages to the guest's page, if it asked for them.
+    priv tell: Vec<TellLine>
     priv unix_ms_at_zero: u64
     priv give_up_at: u64
     priv heard_ms: u64
@@ -183,8 +209,11 @@ pub struct WebrtcSession {
 pub fn WebrtcSession.accept(
     offer: str, config: WebrtcSessionConfig, secrets: WebrtcSessionSecrets, move identity: DtlsIdentity, move entropy: DtlsEntropy, now_ms: u64,
 ) -> WebrtcSession fails { WebrtcSdpError } {
-    let (usable, offered_at) = webrtc_usable_offer(offer)
+    let (whole, offered_at) = webrtc_usable_offer(offer)
+    let (usable, channel) = webrtc_without_channel(whole)
     let offered = WebrtcSdp.parse(usable)?
+    let wide = webrtc_extension(usable, WEBRTC_WIDE_URI)
+    let repairs = webrtc_repair_types(usable)
     // The guest must open the handshake: this side has no DTLS client.
     if offered.media[0].setup == .Passive { fail WebrtcSdpError.InvalidAnswerSetup }
     if config.addresses.is_empty() || config.addresses.len() > WEBRTC_MAX_CANDIDATES_PER_SECTION { fail WebrtcSdpError.InvalidCandidate }
@@ -192,8 +221,8 @@ pub fn WebrtcSession.accept(
         ice: secrets.ice.clone(),
         fingerprint: identity.fingerprint()?,
         setup_when_actpass: .Passive,
-        audio: webrtc_own_feedback(config.audio),
-        video: webrtc_own_feedback(config.video),
+        audio: webrtc_own_feedback(config.audio, wide is .Some(_)),
+        video: webrtc_own_feedback(config.video, wide is .Some(_)),
         audio_direction: config.audio_direction,
         video_direction: config.video_direction,
         max_video_bitrate_bps: config.max_video_bitrate_bps,
@@ -209,55 +238,152 @@ pub fn WebrtcSession.accept(
         })
     }
     answer.media[0].end_of_candidates = true
-    let mid_extension = webrtc_mid_extension(usable)
+    let mid_extension = webrtc_extension(usable, WEBRTC_MID_URI)
     let bundle = RtpBundle.new(mid_extension)
     let tracks: Vec<WebrtcTrack> = []
     for i in 0..answer.media.len() {
         let section = answer.media[i]
         let types: Vec<u8> = []
         for c in section.codecs { types.push(c.payload_type) }
+        let repair_type: Option<u8> = .None
+        for r in repairs { if r.0 == i && r.1 == types[0] { repair_type = .Some(r.2) } }
+        if repair_type is .Some(t) { types.push(t) }
         let history = try { bundle.section(section.mid, types)?; RtpSendHistory.new(WEBRTC_HISTORY_PACKETS)? } catch { _ => fail WebrtcSdpError.InvalidMediaLine }
         tracks.push(WebrtcTrack {
             mid: section.mid.clone(), codec: section.codecs[0].name, sends: section.direction.sends(), receives: section.direction.receives(), types,
             clock_rate: section.codecs[0].name.clock_rate(), ssrc: secrets.first_ssrc + i.to_u32(), sequence: secrets.first_sequence,
-            packets: 0, octets: 0, last_timestamp: 0, last_ms: 0, history, wanted: RtpKeyframeGate.new(WEBRTC_KEYFRAME_MS),
+            packets: 0, octets: 0, last_timestamp: 0, last_ms: 0, history, repair_type, wanted: RtpKeyframeGate.new(WEBRTC_KEYFRAME_MS),
             asked: RtpKeyframeGate.new(WEBRTC_KEYFRAME_MS), remote: .None,
         })
     }
-    // RFC 8839 §5.3. The description type has no field for it, since no guest may be lite.
-    let text = answer.render().replace("a=ice-options:trickle\r\n", "a=ice-lite\r\na=ice-options:trickle\r\n")
-    for t in tracks {
-        // The guest's packets say which section they are for, once this is agreed (RFC 8843 §9.2).
-        if mid_extension is .Some(id) { text = text.replace("a=mid:${t.mid}\r\n", "a=mid:${t.mid}\r\na=extmap:${id} ${WEBRTC_MID_URI}\r\n") }
-        // RFC 5576. Two video sections share their payload types, so a browser cannot tell from those
-        // where our packets belong, and drops them all.
-        if t.sends { text = text.replace("a=mid:${t.mid}\r\n", "a=mid:${t.mid}\r\na=msid:studio ${t.mid}\r\na=ssrc:${t.ssrc} cname:${WEBRTC_CNAME}\r\n") }
-    }
+    let text = webrtc_answer_text(answer.render(), tracks, mid_extension, wide, usable.contains("a=rtcp-rsize"))
+    if channel is .Some(mid) { text = webrtc_answer_channel(text, mid) }
     WebrtcSession {
         answer: text,
         offered_at, ice: IceLiteAgent.new(secrets.ice, offered.ice().ufrag),
         dtls: DtlsServer.new(move identity, offered.fingerprint(), move entropy),
-        dtls_peer: .None, contexts: [], bundle, tracks, receptions: [], unix_ms_at_zero: config.unix_ms_at_zero,
+        dtls_peer: .None, contexts: [], bundle, tracks, receptions: [], wide, rate: SendRate.new(WEBRTC_START_BPS), arrivals: ArrivalLog.new(), want_bps: 0,
+        probe_left: 0, probe_bps: 0, probe_from: 0, probe_sent: 0, tell: if channel is .Some(_) { [TellLine.new(secrets.first_ssrc ^ 0x5bd1_e995)] } else { [] }, unix_ms_at_zero: config.unix_ms_at_zero,
         give_up_at: now_ms + WEBRTC_CONNECT_MS, heard_ms: now_ms, report_at: 0, ended: .None, stats: WebrtcSessionStats {},
     }
 }
 
-/// The number of the MID header extension, when every section of the offer has it under the same one.
-priv fn webrtc_mid_extension(offer: str) -> Option<u8> {
+/// `WebrtcSdp` knows sound and pictures. A data channel (RFC 8841) comes last in every browser's offer; it is
+/// taken out here, with its name, and `webrtc_answer_channel` puts the answer to it back.
+priv fn webrtc_without_channel(offer: str) -> (str, Option<str>) {
+    let lines = offer.split("\n")
+    let from = lines.len()
+    for i in 0..lines.len() { if lines[i].starts_with("m=application ") && lines[i].contains("DTLS/SCTP webrtc-datachannel") && from == lines.len() { from = i } }
+    let mid = ""
+    let port = 0u64
+    for i in from..lines.len() {
+        let line = std.text.trim(lines[i])
+        if i > from && line.starts_with("m=") { return (offer.clone(), .None) }
+        if line.starts_with("a=mid:") { mid = line[6..].clone() }
+        if line.starts_with("a=sctp-port:") { port = std.num.parse_u64(line[12..]) ?? 0 }
+    }
+    if from == lines.len() || port != WEBRTC_TELL_PORT.to_u64() || mid.is_empty() || mid.contains(" ") { return (offer.clone(), .None) }
+    let out = std.bytes.Bytes.with_capacity(offer.len())
+    for i in 0..from {
+        let line = std.text.trim(lines[i])
+        if line.starts_with("a=group:BUNDLE ") && line.ends_with(" ${mid}") { out.push_str(line[..line.len() - mid.len() - 1]) } else { out.push_str(line) }
+        out.push_str("\r\n")
+    }
+    (out.to_str() ?? "", .Some(mid))
+}
+
+priv fn webrtc_answer_channel(answer: str, mid: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(answer.len() + 512)
+    let shared: Vec<str> = []
+    for line in answer.split("\r\n") {
+        if line.is_empty() { continue }
+        out.push_str(line)
+        if line.starts_with("a=group:BUNDLE ") { out.push_str(" ${mid}") }
+        out.push_str("\r\n")
+        for name in ["a=ice-ufrag:", "a=ice-pwd:", "a=fingerprint:", "a=setup:"] {
+            if line.starts_with(name) && !(shared.any { x => x.starts_with(name) }) { shared.push(line.clone()) }
+        }
+    }
+    out.push_str("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n")
+    for line in shared { out.push_str("${line}\r\n") }
+    out.push_str("a=mid:${mid}\r\na=sctp-port:${WEBRTC_TELL_PORT}\r\na=max-message-size:1024\r\n")
+    out.to_str() ?? ""
+}
+
+/// What `WebrtcSdp` has no field for.
+priv fn webrtc_answer_text(plain: str, tracks: Vec<WebrtcTrack>, mid_extension: Option<u8>, wide: Option<u8>, short_reports: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(plain.len() + 1024)
+    let section: u64 = 0
+    for line in plain.split("\r\n") {
+        if line.is_empty() { continue }
+        // RFC 8839 §5.3.
+        if line == "a=ice-options:trickle" && section == 0 { out.push_str("a=ice-lite\r\n") }
+        out.push_str(line)
+        if line.starts_with("m=") {
+            section += 1
+            if tracks[section - 1].repair_type is .Some(t) { out.push_str(" ${t}") }
+        }
+        out.push_str("\r\n")
+        if line == "a=rtcp-mux" && short_reports { out.push_str("a=rtcp-rsize\r\n") }
+        if !line.starts_with("a=mid:") || section == 0 { continue }
+        let t = tracks[section - 1]
+        // The guest's packets say which section they are for, once this is agreed (RFC 8843 §9.2).
+        if mid_extension is .Some(id) { out.push_str("a=extmap:${id} ${WEBRTC_MID_URI}\r\n") }
+        if wide is .Some(id) { out.push_str("a=extmap:${id} ${WEBRTC_WIDE_URI}\r\n") }
+        if t.repair_type is .Some(r) { out.push_str("a=rtpmap:${r} rtx/${t.clock_rate}\r\na=fmtp:${r} apt=${t.types[0]}\r\n") }
+        if !t.sends { continue }
+        // RFC 5576. Two video sections share their payload types, so a browser cannot tell from those
+        // where our packets belong, and drops them all.
+        out.push_str("a=msid:studio ${t.mid}\r\n")
+        if t.repair_type is .Some(_) { out.push_str("a=ssrc-group:FID ${t.ssrc} ${t.ssrc + WEBRTC_RTX_SOURCES}\r\n") }
+        out.push_str("a=ssrc:${t.ssrc} cname:${WEBRTC_CNAME}\r\n")
+        if t.repair_type is .Some(_) { out.push_str("a=ssrc:${t.ssrc + WEBRTC_RTX_SOURCES} cname:${WEBRTC_CNAME}\r\n") }
+    }
+    out.to_str() ?? ""
+}
+
+/// The number of a header extension, when every section of the offer has it under the same one.
+priv fn webrtc_extension(offer: str, uri: str) -> Option<u8> {
     let id: u64 = 0
     let sections: u64 = 0
     let named: u64 = 0
     for raw in offer.split("\n") {
         let line = std.text.trim(raw)
         if line.starts_with("m=") { sections += 1 }
-        if !line.starts_with("a=extmap:") || !line.ends_with(" ${WEBRTC_MID_URI}") { continue }
-        let n = std.num.parse_u64(line[9..line.len() - WEBRTC_MID_URI.len() - 1]) catch { _ => return .None }
+        if !line.starts_with("a=extmap:") || !line.ends_with(" ${uri}") { continue }
+        let n = std.num.parse_u64(freemix.types.text_between(line, 9, line.len() - uri.len() - 1)) catch { _ => return .None }
         // 15 is reserved in the short form (RFC 8285 §4.2).
         if n == 0 || n > 14 || (id != 0 && id != n) { return .None }
         id = n
         named += 1
     }
     if id == 0 || named != sections { .None } else { .Some(id.to_u8()) }
+}
+
+/// Section, payload type, and the type under which packets of it are sent again (RFC 4588 §8.6).
+priv fn webrtc_repair_types(offer: str) -> Vec<(u64, u8, u8)> {
+    let out: Vec<(u64, u8, u8)> = []
+    let sections: u64 = 0
+    let named: Vec<u64> = []
+    for raw in offer.split("\n") {
+        let line = std.text.trim(raw)
+        if line.starts_with("m=") {
+            sections += 1
+            named = []
+        }
+        if line.starts_with("a=rtpmap:") && line.ends_with(" rtx/90000") {
+            named.push(std.num.parse_u64(freemix.types.text_between(line, 9, line.len() - 10)) catch { _ => continue })
+        }
+        if !line.starts_with("a=fmtp:") || sections == 0 { continue }
+        let rest = line[7..].clone()
+        let words = rest.split(" apt=")
+        if words.len() != 2 { continue }
+        let repair = std.num.parse_u64(words[0]) catch { _ => continue }
+        let of = std.num.parse_u64(words[1].split(";")[0]) catch { _ => continue }
+        if repair > 127 || of > 127 || !named.contains(repair) || out.len() >= 64 { continue }
+        out.push((sections - 1, of.to_u8(), repair.to_u8()))
+    }
+    out
 }
 
 /// Leaves out candidates this side cannot use, as RFC 8839 §5.1 asks, instead of refusing the offer:
@@ -283,7 +409,7 @@ priv fn webrtc_usable_offer(offer: str) -> (str, Vec<WebrtcHostAddress>) {
             }
         }
         if line.starts_with("a=candidate:") {
-            let read: Option<WebrtcSdpCandidate> = try { Option.Some(WebrtcSdpCandidate.parse(line[2..])?) } catch { _ => Option.None }
+            let read: Option<WebrtcSdpCandidate> = try { Option.Some(WebrtcSdpCandidate.parse(freemix.types.text_from(line, 2))?) } catch { _ => Option.None }
             let .Some(c) = read else { continue }
             if found.len() >= WEBRTC_MAX_CANDIDATES_PER_SECTION { continue }
             found.push(WebrtcHostAddress { address: c.address.clone(), port: c.port })
@@ -297,12 +423,13 @@ priv fn webrtc_usable_offer(offer: str) -> (str, Vec<WebrtcHostAddress>) {
 /// Where the guest's browser said it may be. Not proven; some are names only it can resolve.
 pub fn WebrtcSession.offered_at(s: WebrtcSession) -> Vec<WebrtcHostAddress> { s.offered_at.clone() }
 
-/// Agreeing to feedback this session cannot give would stop a browser from raising its bitrate.
-priv fn webrtc_own_feedback(wanted: Vec<WebrtcCodecPreference>) -> Vec<WebrtcCodecPreference> {
+/// Agreeing to feedback this session cannot give would stop a browser from raising its bitrate: without the
+/// numbers of the header extension there is nothing to report.
+priv fn webrtc_own_feedback(wanted: Vec<WebrtcCodecPreference>, numbered: bool) -> Vec<WebrtcCodecPreference> {
     let out: Vec<WebrtcCodecPreference> = []
     for w in wanted {
         let feedback: Vec<WebrtcRtcpFeedback> = []
-        for f in w.feedback { if f != .TransportCc { feedback.push(f) } }
+        for f in w.feedback { if numbered || f != .TransportCc { feedback.push(f) } }
         out.push(WebrtcCodecPreference { name: w.name, fmtp: w.fmtp.clone(), feedback })
     }
     out
@@ -353,6 +480,12 @@ pub fn WebrtcSession.receive(mut s: WebrtcSession, now_ms: u64, from: RtcAddress
             s.dtls_peer = .Some(from)
             let handled = s.dtls.receive(now_ms, from, bytes)
             s.handshake(now_ms, handled, mut out)
+            for packet in handled.data {
+                for i in 0..s.tell.len() {
+                    s.heard_ms = now_ms
+                    if s.tell[i].receive(now_ms, packet.view_of()) is .Some(answer) { s.carry(now_ms, answer, mut out.sends) }
+                }
+            }
         }
         .Rtp => if s.media(now_ms, bytes, mut out) { s.heard_ms = now_ms } else { s.stats.dropped += 1 }
         _ => if s.control(now_ms, bytes, mut out) { s.heard_ms = now_ms } else { s.stats.dropped += 1 }
@@ -377,12 +510,40 @@ pub fn WebrtcSession.tick(mut s: WebrtcSession, now_ms: u64) -> WebrtcSessionOut
         s.handshake(now_ms, handled, mut out)
         return out
     }
+    for i in 0..s.tell.len() { if s.tell[i].tick(now_ms) is .Some(again) { s.carry(now_ms, again, mut out.sends) } }
+    s.rate.tick(now_ms)
+    s.measure()
+    let remote: u32 = 0
+    for t in s.tracks { if t.remote is .Some(ssrc) { remote = ssrc } }
+    if s.wide is .Some(_) && s.arrivals.take(now_ms, s.tracks[0].ssrc, remote) is .Some(told) { s.send_control(now_ms, [told], mut out) }
+    s.probe(now_ms, mut out)
     if now_ms >= s.report_at {
         s.report_at = now_ms + WEBRTC_REPORT_MS
         let report = s.report(now_ms)
         s.send_control(now_ms, report, mut out)
     }
     out
+}
+
+/// Sends a packet through DTLS.
+priv fn WebrtcSession.carry(mut s: WebrtcSession, now_ms: u64, packet: Vec<u8>, mut sends: Vec<WebrtcSend>) -> () {
+    let .Some(to) = s.ice.send_target(now_ms) else { return }
+    if s.dtls.send(packet.view_of()) is .Some(bytes) { sends.push(WebrtcSend { to, bytes }) }
+}
+
+/// Tells the guest's page something short, as soon as a packet can and until it has arrived.
+pub fn WebrtcSession.tell(mut s: WebrtcSession, now_ms: u64, text: str) -> Vec<WebrtcSend> {
+    let sends: Vec<WebrtcSend> = []
+    if !s.connected() || s.tell.is_empty() { return sends }
+    let (_, packet) = s.tell[0].say(now_ms, text)
+    if packet is .Some(p) { s.carry(now_ms, p, mut sends) }
+    sends
+}
+
+/// The RTP time of the last packet sent in a section.
+pub fn WebrtcSession.sent_until(s: WebrtcSession, mid: str) -> Option<u32> {
+    for t in s.tracks { if t.mid == mid && t.packets > 0 { return .Some(t.last_timestamp) } }
+    .None
 }
 
 /// Says goodbye when connected, then forgets every key.
@@ -438,9 +599,22 @@ priv fn WebrtcSession.media(mut s: WebrtcSession, now_ms: u64, bytes: [u8], mut 
         _ => Option.None
     }
     let .Some(packet) = opened else { return false }
+    if s.wide is .Some(id) && webrtc_wide_number(packet, id) is .Some(n) { s.arrivals.packet(now_ms, n) }
     let .Some(mid) = s.bundle.route(packet) else { return false }
     for i in 0..s.tracks.len() {
         if s.tracks[i].mid != mid { continue }
+        if s.tracks[i].receives && s.tracks[i].repair_type is .Some(t) && t == packet.payload_type {
+            s.stats.received += 1
+            // Nothing in it: it only measured the line. Without a source there is nothing it could repeat.
+            let .Some(ssrc) = s.tracks[i].remote else { return true }
+            if packet.payload.len() <= 2 { return true }
+            s.stats.repaired += 1
+            out.events.push(.Media { mid, packet: RtpPacket {
+                marker: packet.marker, payload_type: s.tracks[i].types[0], sequence: std.bytes.load_u16_be(packet.payload.view_of(), 0),
+                timestamp: packet.timestamp, ssrc, csrc: [], extension: .None, payload: packet.payload.view_of()[2..].to_vec(),
+            } })
+            return true
+        }
         if !s.tracks[i].receives || !(s.tracks[i].types.any { t => t == packet.payload_type }) { return false }
         s.tracks[i].remote = .Some(packet.ssrc)
         let at = s.receptions.len()
@@ -476,9 +650,12 @@ priv fn WebrtcSession.control(mut s: WebrtcSession, now_ms: u64, bytes: [u8], mu
                 for i in 0..s.tracks.len() {
                     if s.tracks[i].ssrc != media { continue }
                     s.stats.nacks_heard += lost.len()
-                    for again in s.tracks[i].history.answer(now_ms, WEBRTC_RESEND_MS, lost) {
-                        out.sends.push(WebrtcSend { to, bytes: again.clone() })
+                    let found = s.tracks[i].history.answer(now_ms, WEBRTC_RESEND_MS, lost)
+                    for again in found {
                         s.stats.resent += 1
+                        if s.tracks[i].repair_type is .None {
+                            out.sends.push(WebrtcSend { to, bytes: again.clone() })
+                        } else if s.repeat(now_ms, i, again.view_of(), false) is .Some(bytes) { out.sends.push(WebrtcSend { to, bytes }) }
                     }
                 }
             }
@@ -498,7 +675,13 @@ priv fn WebrtcSession.control(mut s: WebrtcSession, now_ms: u64, bytes: [u8], mu
                     }
                 }
             }
-            .Bandwidth { bitrate_bps, .. } => { s.stats.bandwidth_bps = .Some(bitrate_bps) }
+            .Bandwidth { bitrate_bps, .. } => if !s.rate.heard() { s.stats.bandwidth_bps = .Some(bitrate_bps) }
+            .Arrivals { base, reference, deltas, .. } => {
+                if s.wide is .Some(_) {
+                    s.rate.feedback(now_ms, base, reference, deltas)
+                    s.measure()
+                }
+            }
             _ => {}
         }
     }
@@ -529,22 +712,98 @@ pub fn WebrtcSession.send(mut s: WebrtcSession, now_ms: u64, mid: str, payload_t
     let .Some(to) = s.ice.send_target(now_ms) else { return .None }
     for i in 0..s.tracks.len() {
         if s.tracks[i].mid != mid { continue }
-        if !s.tracks[i].sends || !(s.tracks[i].types.any { t => t == payload_type }) { return .None }
+        if !s.tracks[i].sends || !(s.tracks[i].types.any { t => t == payload_type }) || s.tracks[i].repair_type == .Some(payload_type) { return .None }
         let sequence = s.tracks[i].sequence
         let packet = RtpPacket {
             marker, payload_type, sequence, timestamp, ssrc: s.tracks[i].ssrc, csrc: [], extension: .None, payload: payload.to_vec(),
         }
-        let sealed: Option<Vec<u8>> = try { Option.Some(s.contexts[1].protect(packet.build()?.view_of())?) } catch { _ => Option.None }
-        let .Some(bytes) = sealed else { return .None }
+        let plain: Vec<u8> = if s.tracks[i].repair_type is .Some(_) { try { packet.build()? } catch { _ => [] } } else { [] }
+        let .Some(bytes) = s.seal(now_ms, move packet, false) else { return .None }
         s.tracks[i].sequence = ((sequence.to_u32() + 1) & 0xffff).to_u16()
         s.tracks[i].packets += 1
         s.tracks[i].octets += payload.len
         s.tracks[i].last_timestamp = timestamp
         s.tracks[i].last_ms = now_ms
-        s.tracks[i].history.store(sequence, bytes)
+        s.tracks[i].history.store(sequence, if s.tracks[i].repair_type is .None { bytes.clone() } else { plain })
         s.stats.sent += 1
         return .Some(WebrtcSend { to, bytes })
     }
+    .None
+}
+
+/// Numbers a packet for the guest's transport-wide feedback, and protects it.
+priv fn WebrtcSession.seal(mut s: WebrtcSession, now_ms: u64, move packet: RtpPacket, probe: bool) -> Option<Vec<u8>> {
+    if s.wide is .Some(id) {
+        // The packet, its extension and tag, UDP and IPv4.
+        let size = packet.payload.len() + 64
+        let n = s.rate.stamp(now_ms, size, probe)
+        // It takes its part of the burst that is going out.
+        if !probe && s.probe_left > 0 && s.probe_sent > 0 {
+            s.probe_sent += size
+            s.probe_left = std.num.max(s.probe_left.saturating_sub(size), 1)
+        }
+        packet.extension = .Some(RtpExtension { profile: 0xbede, data: [(id << 4) | 1, (n >> 8).to_u8(), (n & 0xff).to_u8(), 0] })
+    }
+    try { Option.Some(s.contexts[1].protect(packet.build()?.view_of())?) } catch { _ => Option.None }
+}
+
+/// One packet of the history again, in the stream for repeats.
+priv fn WebrtcSession.repeat(mut s: WebrtcSession, now_ms: u64, i: u64, plain: [u8], probe: bool) -> Option<Vec<u8>> {
+    let .Some(payload_type) = s.tracks[i].repair_type else { return .None }
+    let first: Option<RtpPacket> = try { Option.Some(RtpPacket.parse(plain)?) } catch { _ => Option.None }
+    let .Some(p) = first else { return .None }
+    let payload: Vec<u8> = [(p.sequence >> 8).to_u8(), (p.sequence & 0xff).to_u8()]
+    payload.push_bytes(p.payload.view_of())
+    let sequence = s.tracks[i].repair_sequence
+    s.tracks[i].repair_sequence = sequence.wrapping_add(1)
+    s.seal(now_ms, RtpPacket {
+        marker: p.marker, payload_type, sequence, timestamp: p.timestamp, ssrc: s.tracks[i].ssrc + WEBRTC_RTX_SOURCES, csrc: [], extension: .None, payload,
+    }, probe)
+}
+
+/// What the caller would like to send in all. While that is more than the line is known to take, short bursts
+/// of repeated packets find out whether it takes more.
+pub fn WebrtcSession.aim(mut s: WebrtcSession, want_bps: u64) -> () { s.want_bps = want_bps }
+
+priv fn WebrtcSession.measure(mut s: WebrtcSession) -> () {
+    if !s.rate.heard() { return }
+    s.stats.bandwidth_bps = .Some(s.rate.bps())
+    s.stats.sent_loss_permille = s.rate.loss_permille()
+}
+
+priv fn WebrtcSession.probe(mut s: WebrtcSession, now_ms: u64, mut out: WebrtcSessionOutput) -> () {
+    let from: Option<u64> = .None
+    for i in 0..s.tracks.len() { if s.tracks[i].sends && s.tracks[i].repair_type is .Some(_) && s.tracks[i].history.latest(0) is .Some(_) { from = .Some(i) } }
+    let .Some(i) = from else { return }
+    let .Some(to) = s.ice.send_target(now_ms) else { return }
+    if s.probe_left == 0 {
+        if s.want_bps == 0 { return }
+        let .Some((bytes, bps)) = s.rate.wants_probe(now_ms, s.want_bps) else { return }
+        s.probe_left = bytes
+        s.probe_bps = bps
+        s.probe_from = now_ms
+        s.probe_sent = 0
+    }
+    // At its speed, not at once: a router with a short queue would drop a burst it could well carry.
+    let due = s.probe_bps / 8 * (now_ms - s.probe_from) / 1000 + 1_200
+    let back: u64 = 0
+    while s.probe_left > 0 && s.probe_sent < due && back < 64 {
+        let .Some(plain) = s.tracks[i].history.latest(back) else { break }
+        back += 1
+        let .Some(bytes) = s.repeat(now_ms, i, plain.view_of(), true) else { continue }
+        let size = bytes.len()
+        out.sends.push(WebrtcSend { to, bytes })
+        s.probe_sent += size
+        s.stats.probed += size
+        s.probe_left = s.probe_left.saturating_sub(size)
+    }
+    if s.probe_left == 0 { s.rate.probe_sent() }
+}
+
+priv fn webrtc_wide_number(p: RtpPacket, id: u8) -> Option<u16> {
+    let .Some(x) = p.extension else { return .None }
+    let elements: Vec<RtpExtensionElement> = try { x.elements()? } catch { _ => [] }
+    for e in elements { if e.id == id && e.value.len() == 2 { return .Some(std.bytes.load_u16_be(e.value.view_of(), 0)) } }
     .None
 }
 

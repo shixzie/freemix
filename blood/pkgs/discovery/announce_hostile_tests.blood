@@ -31,56 +31,6 @@ priv fn hz_end(mut m: HzMeter, taken: bool, allowed: u64) needs { std.test.Asser
     if ns > HZ_CASE_NS { std.test.fail_msg("case ${m.cases} took ${ns / 1_000_000} ms") }
 }
 
-/// Both outcomes must be common, or the damage tests nothing.
-priv fn hz_done(m: HzMeter, least: u64, below: u64) needs { std.test.Asserts } {
-    if m.taken <= least || m.taken >= below {
-        std.test.fail_msg("${m.taken} of ${m.cases} taken, not ${least} to ${below}; most ${m.most} bytes, slowest ${m.slowest / 1_000} us")
-    }
-}
-
-/// Bit flips, boundary numbers of every width in both byte orders, cuts,
-/// repeats, removals and moved blocks. Damage starts at `from`.
-priv fn hz_bend(mut m: HzMeter, whole: [u8], from: u64 = 0) -> Vec<u8> {
-    let out = whole.to_vec()
-    for _ in 0..1 + hz_next(mut m, 4) {
-        if out.len() <= from { return out }
-        let at = from + hz_next(mut m, out.len() - from)
-        match hz_next(mut m, 8) {
-            0 => out[at] = out[at] ^ (1u8 << hz_next(mut m, 8).to_u8()),
-            1 => out[at] = hz_next(mut m, 256).to_u8(),
-            2 => {
-                let edge = [0u8, 0xff, 0x7f, 0x80, 1][hz_next(mut m, 5)]
-                let rest = [0u8, 0xff][hz_next(mut m, 2)]
-                let width = [1u64, 2, 3, 4, 8][hz_next(mut m, 5)]
-                let back = hz_next(mut m, 2) == 0
-                for k in 0..width { if at + k < out.len() { out[at + k] = if k == (if back { width - 1 } else { 0 }) { edge } else { rest } } }
-            },
-            3 => out.truncate(at),
-            4 => {
-                let count = std.num.min<u64>(1 + hz_next(mut m, 64), out.len() - at)
-                let again = out[at..at + count].to_vec()
-                let made = out[0..at].to_vec()
-                made.push_bytes(again.view_of())
-                made.push_bytes(out[at..out.len()])
-                out = made
-            },
-            5 => {
-                let count = std.num.min<u64>(1 + hz_next(mut m, 16), out.len() - at)
-                let made = out[0..at].to_vec()
-                made.push_bytes(out[at + count..out.len()])
-                out = made
-            },
-            6 => {
-                let to = from + hz_next(mut m, out.len() - from)
-                let count = std.num.min<u64>(1 + hz_next(mut m, 32), out.len() - std.num.max<u64>(at, to))
-                for k in 0..count { out[to + k] = out[at + k] }
-            },
-            _ => { for k in 0..std.num.min<u64>(4, out.len() - at) { out[at + k] = hz_next(mut m, 256).to_u8() } },
-        }
-    }
-    out
-}
-
 /// The same for text: numbers become extreme ones, and pieces of `words` go
 /// in between. Always valid UTF-8.
 priv fn hz_text(mut m: HzMeter, whole: str, words: [str]) -> str {

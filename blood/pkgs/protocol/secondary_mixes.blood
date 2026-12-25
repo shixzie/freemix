@@ -146,15 +146,17 @@ priv fn valid_targets(targets: [WireMixNumber], source: Option<WireSecondaryMixS
 pub fn BankCommand.validate(cmd: BankCommand) fails { WireError } {
     let valid = match cmd {
         .SetSecondaryMix { number, config } => number == config.number && config.is_valid(),
-        .ClearSecondaryMix { number } | .SecondaryMixCut { number } | .SecondaryMixStartTBar { number, .. }
-        | .SecondaryMixCommitTBar { number } | .SecondaryMixCancelTBar { number } => number.is_secondary(),
+        .ClearSecondaryMix { number } | .SecondaryMixCut { number } => number.is_secondary(),
+        // Mix 1 has a T-bar as well.
+        .SecondaryMixStartTBar { number, .. } | .SecondaryMixCommitTBar { number } | .SecondaryMixCancelTBar { number } =>
+            number.number == 1 || number.is_secondary(),
         .SecondaryMixSelectPreview { number, source } | .SecondaryMixCutTo { number, source } =>
             number.is_secondary() && source.valid_for(number),
         .SecondaryMixTransitionTo { number, source, duration_frames, .. } =>
             number.is_secondary() && source.valid_for(number) && bank_duration(duration_frames),
         .SecondaryMixTransition { number, duration_frames, .. } | .SecondaryMixFadeToBlack { number, duration_frames, .. } =>
             number.is_secondary() && bank_duration(duration_frames),
-        .SecondaryMixSetTBarPosition { number, position } => number.is_secondary() && position.basis_points <= 10_000,
+        .SecondaryMixSetTBarPosition { number, position } => (number.number == 1 || number.is_secondary()) && position.basis_points <= 10_000,
         .SetMixOverlay { targets, channel, source, duration_frames } =>
             valid_targets(targets, source) && WireOverlayChannelId.new(channel.number).is_some() && duration_frames <= 3600,
         .MixStinger { targets, slot, duration_frames } => valid_targets(targets, .None) &&

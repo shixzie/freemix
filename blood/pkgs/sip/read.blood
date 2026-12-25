@@ -47,11 +47,11 @@ pub fn sip_bad_request(bytes: [u8], source: str) -> Option<Vec<u8>> {
         count += 1
         if line.is_empty() || count > 64 { break }
         let colon = std.text.find(line, ":") catch { _ => continue }
-        let name = std.text.ascii_lower_str(std.text.trim(line[..colon].clone()))
+        let name = std.text.ascii_lower_str(std.text.trim(freemix.types.text_between(line, 0, colon)))
         let name = match name { "v" => "via", "f" => "from", "t" => "to", "i" => "call-id", _ => name }
         if !(name == "via" || name == "from" || name == "to" || name == "call-id" || name == "cseq") { continue }
         if count == 1 || line.len() > MAX_FIELD_BYTES { return .None }
-        m.headers.push((name, std.text.trim(line[colon + 1..].clone())))
+        m.headers.push((name, std.text.trim(freemix.types.text_from(line, colon + 1))))
     }
     for need in ["via", "from", "to", "call-id", "cseq"] { if m.header(need) is .None { return .None } }
     .Some(sip_answer(m, 400, "Bad Request", source, "studio", [], ""))
@@ -76,9 +76,9 @@ pub fn SipStream.len(s: SipStream) -> u64 { s.held.len() }
 priv fn stream_length(head: str) -> Option<u64> {
     for line in head.split("\r\n") {
         let colon = std.text.find(line, ":") catch { _ => continue }
-        let name = std.text.ascii_lower_str(std.text.trim(line[..colon].clone()))
+        let name = std.text.ascii_lower_str(std.text.trim(freemix.types.text_between(line, 0, colon)))
         if name != "content-length" && name != "l" { continue }
-        let n = std.num.parse_u64(std.text.trim(line[colon + 1..].clone())) catch { _ => return .None }
+        let n = std.num.parse_u64(std.text.trim(freemix.types.text_from(line, colon + 1))) catch { _ => return .None }
         return if n > SIP_MAX_BYTES { .None } else { .Some(n) }
     }
     .Some(0)

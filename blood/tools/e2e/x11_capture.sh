@@ -12,7 +12,7 @@ stop_all() { code=$?; exec 9>&- 2>/dev/null || true; for p in $PIDS; do kill "$p
 trap stop_all EXIT
 
 export DEBIAN_FRONTEND=noninteractive
-if ! command -v Xvfb >/dev/null || ! command -v openbox >/dev/null || ! /usr/bin/python3 -c 'import Xlib' 2>/dev/null; then
+if ! command -v Xvfb >/dev/null || ! command -v xterm >/dev/null || ! command -v openbox >/dev/null || ! /usr/bin/python3 -c 'import Xlib' 2>/dev/null; then
     apt-get -o DPkg::Lock::Timeout=180 update -qq >"$FM_WORK/apt.log" 2>&1 || true
     apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends xvfb xterm x11-utils x11-xserver-utils openbox python3-xlib xfonts-base >>"$FM_WORK/apt.log" 2>&1 ||
         { tail -n 5 "$FM_WORK/apt.log" >&2; fail "the X11 packages could not be installed"; }

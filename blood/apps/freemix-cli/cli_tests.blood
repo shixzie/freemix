@@ -33,7 +33,7 @@ priv fn assert_png(bytes: Vec<u8>) {
 }
 
 test "cli: demo end to end creates schema-118 bundle and valid P6 PPM" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let out = run_cli(["demo", "demo.freemix", "program.ppm"].to_vec())
         assert out.exit_code == 0u8
         assert out.stderr == ""
@@ -71,7 +71,7 @@ test "cli: demo end to end creates schema-118 bundle and valid P6 PPM" {
 }
 
 test "cli: second demo on an existing bundle refuses cleanly and preserves bundle" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let first = run_cli(["demo", "demo.freemix", "one.ppm"].to_vec())
         assert first.exit_code == 0u8
         let before = read_bytes("one.ppm")?
@@ -88,7 +88,7 @@ test "cli: second demo on an existing bundle refuses cleanly and preserves bundl
 }
 
 test "cli: demo without output only persists the bundle" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let out = run_cli(["demo", "demo.freemix"].to_vec())
         assert out.exit_code == 0u8
         assert out.stderr == ""
@@ -103,7 +103,7 @@ test "cli: demo without output only persists the bundle" {
 }
 
 test "cli: demo supports PNG output extension" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let out = run_cli(["demo", "demo.freemix", "program.png"].to_vec())
         assert out.exit_code == 0u8
         assert out.stdout.contains("(png,")
@@ -115,7 +115,7 @@ test "cli: demo supports PNG output extension" {
 }
 
 test "cli: new creates four-input simulated schema-118 bundle and human status" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let out = run_cli(["new", "studio.freemix"].to_vec())
         assert out.exit_code == 0u8
         assert out.stderr == ""
@@ -143,7 +143,7 @@ test "cli: new creates four-input simulated schema-118 bundle and human status" 
 }
 
 test "cli: new rejects existing bundles and invalid roots, honors --name" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "one.freemix"].to_vec()).exit_code == 0u8
         let again = run_cli(["new", "one.freemix"].to_vec())
         assert again.exit_code == 1u8
@@ -166,7 +166,7 @@ test "cli: new rejects existing bundles and invalid roots, honors --name" {
 }
 
 test "cli: status --json decodes CliStatus with defaults and inputs table" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
         let out = run_cli(["status", "show.freemix", "--json"].to_vec())
         assert out.exit_code == 0u8
@@ -194,7 +194,7 @@ test "cli: status --json decodes CliStatus with defaults and inputs table" {
 }
 
 test "cli: preview 2 persists across fresh invocations" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
         let preview = run_cli(["preview", "show.freemix", "2"].to_vec())
         assert preview.exit_code == 0u8
@@ -228,7 +228,7 @@ test "cli: preview 2 persists across fresh invocations" {
 }
 
 test "cli: preview accepts an exact input name" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
         let preview = run_cli(["preview", "show.freemix", "Input 2"].to_vec())
         assert preview.exit_code == 0u8
@@ -246,7 +246,7 @@ test "cli: preview accepts an exact input name" {
 }
 
 test "cli: unknown preview input and refused preview keep state unchanged" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
         let unknown = run_cli(["preview", "show.freemix", "99"].to_vec())
         assert unknown.exit_code == 1u8
@@ -282,7 +282,7 @@ test "cli: unknown preview input and refused preview keep state unchanged" {
 }
 
 test "cli: cut swaps program and preview and persists" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
         let cut = run_cli(["cut", "show.freemix"].to_vec())
         assert cut.exit_code == 0u8
@@ -303,7 +303,7 @@ test "cli: cut swaps program and preview and persists" {
 }
 
 test "cli: preview 2 then cut then status then render across fresh invocations" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
         let preview = run_cli(["preview", "show.freemix", "2"].to_vec())
         assert preview.exit_code == 0u8
@@ -334,7 +334,7 @@ test "cli: preview 2 then cut then status then render across fresh invocations" 
 }
 
 test "cli: fade with explicit frames completes transition and persists" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
         assert run_cli(["preview", "show.freemix", "2"].to_vec()).exit_code == 0u8
         let fade = run_cli(["fade", "show.freemix", "4"].to_vec())
@@ -361,7 +361,7 @@ test "cli: fade with explicit frames completes transition and persists" {
 }
 
 test "cli: fade defaults to the 30-frame transition duration" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
         assert run_cli(["preview", "show.freemix", "2"].to_vec()).exit_code == 0u8
         let fade = run_cli(["fade", "show.freemix"].to_vec())
@@ -372,7 +372,7 @@ test "cli: fade defaults to the 30-frame transition duration" {
 }
 
 test "cli: zero-frame fade is refused by the engine and leaves state intact" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
         assert run_cli(["preview", "show.freemix", "2"].to_vec()).exit_code == 0u8
         let fade = run_cli(["fade", "show.freemix", "0"].to_vec())
@@ -387,7 +387,7 @@ test "cli: zero-frame fade is refused by the engine and leaves state intact" {
 }
 
 test "cli: render PPM honors width/height options and validates dimensions" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
         let render = run_cli(["render", "show.freemix", "small.ppm", "--width", "64", "--height", "36"].to_vec())
         assert render.exit_code == 0u8
@@ -413,7 +413,7 @@ test "cli: render PPM honors width/height options and validates dimensions" {
 }
 
 test "cli: render PNG writes a PNG signature" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
         let render = run_cli(["render", "show.freemix", "still.png", "--width", "64", "--height", "36"].to_vec())
         assert render.exit_code == 0u8
@@ -425,7 +425,7 @@ test "cli: render PNG writes a PNG signature" {
 }
 
 test "cli: rendered bytes reflect Program/Preview switcher state" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
         assert run_cli(["render", "show.freemix", "p1.ppm", "--width", "64", "--height", "36"].to_vec()).exit_code == 0u8
         assert run_cli(["render", "show.freemix", "preview.ppm", "--width", "64", "--height", "36", "--target", "preview"].to_vec()).exit_code == 0u8
@@ -447,7 +447,7 @@ test "cli: rendered bytes reflect Program/Preview switcher state" {
 }
 
 test "cli: status/render/preview/cut on missing or non-bundle paths fail cleanly" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let commands: Vec<Vec<str>> = [
             ["status", "missing.freemix"].to_vec(),
             ["render", "missing.freemix", "out.ppm"].to_vec(),
@@ -483,7 +483,7 @@ test "cli: status/render/preview/cut on missing or non-bundle paths fail cleanly
 }
 
 test "cli: status is read-only while local edits respect the daemon writer lock" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let root = "busy.freemix"
         assert run_cli(["new", root.clone()].to_vec()).exit_code == 0
         assert run_cli(["preview", root.clone(), "2"].to_vec()).exit_code == 0
@@ -504,7 +504,7 @@ test "cli: status is read-only while local edits respect the daemon writer lock"
 }
 
 test "cli: journal retains accepted and refused receipts with advances only on accepted" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
         assert run_cli(["preview", "show.freemix", "2"].to_vec()).exit_code == 0u8
         let refused = run_cli(["preview", "show.freemix", "1"].to_vec())
@@ -540,7 +540,7 @@ test "cli: journal retains accepted and refused receipts with advances only on a
 }
 
 test "cli: demo results match a second reload and fresh status" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["demo", "demo.freemix", "program.ppm"].to_vec()).exit_code == 0u8
         let status = run_cli(["status", "demo.freemix", "--json"].to_vec())
         assert status.exit_code == 0u8

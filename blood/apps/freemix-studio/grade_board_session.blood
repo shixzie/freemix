@@ -600,7 +600,7 @@ priv fn gbs_install(mut s: GbSession, snapshot: freemix.protocol.SnapshotMessage
 /// Undo, another show, or an event newer than this Studio may change all.
 priv fn gbs_idle_event(kind: str) -> bool {
     match kind {
-        "outcome" | "switcher_event" | "desired_switcher" | "overlay_changed" | "strip_changed" | "bus_changed" | "master_changed" | "audio_mixer_changed"
+        "outcome" | "switcher_event" | "desired_switcher" | "overlay_changed" | "strip_changed" | "bus_changed" | "master_changed" | "output_ceilings_changed" | "audio_mixer_changed"
             | "mixer_changed" | "mic_automix_changed" | "plugin_desk_changed" | "media_changed" | "media_state_changed" | "media_list_item_changed"
             | "media_configured" | "media_settings_changed" | "clock_changed" | "cue_changed" | "cue_fired" | "cue_state_changed" | "cue_budget_exhausted"
             | "cue_list_set" | "title_taken" | "title_off_air" | "title_playback_changed" | "title_fields_updated" | "input_frozen_changed"
@@ -699,7 +699,7 @@ priv fn grade_board_session_told(mut s: GbSession) {
 /// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
 /// Nothing that still waits when the window closes is sent.
 priv fn grade_board_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<GbJob>, frames: std.sync.Channel<GbFrame>)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, GradeWire } {
+    needs { freemix.vetting.FileTrial, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, GradeWire } {
     provide { freemix.client.ClientTransport.Tcp } {
         let s = new_grade_board_session(nonce)
         defer s.close()

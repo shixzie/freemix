@@ -121,7 +121,7 @@ pub fn reduce_command(
         } else if queue is .Some((channel, before)) {
             record_overlay_queue(mut show, channel, before.clone())
         } else if (command is .SetMicAutomix { .. } | .SetInputPlugins { .. } | .SetSceneAnimation { .. } |
-            .SetTitleAnimation { .. } | .SetVirtualSet { .. } | .EditCues { .. } | .EditMediaList { .. } | .StripDsp { .. } | .BusDsp { .. } | .Intercom { .. } | .Monitor { .. } | .SetAudioPatch { .. } |
+            .SetTitleAnimation { .. } | .SetVirtualSet { .. } | .EditCues { .. } | .EditMediaList { .. } | .StripDsp { .. } | .BusDsp { .. } | .Intercom { .. } | .Monitor { .. } | .SetAudioPatch { .. } | .SetOutputCeilings { .. } |
             .SetInputTriggers { .. } | .SetDrawBoard { .. } | .PutTitleDesign { .. } | .OverlayDesk { .. }) && events.len() == old_events {
             // It said what was already so: keep the redo entries.
         } else {
@@ -402,6 +402,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.master_muted = source.master_muted
     target.bus_dsp = source.bus_dsp.clone()
     target.mic_automix = source.mic_automix.clone()
+    target.output_ceilings = source.output_ceilings.clone()
     target.intercom = source.intercom.clone()
     target.intercom_keys = []
     target.monitor.cues.clear()
@@ -1032,6 +1033,13 @@ fn apply_command_body(
             events.push(EngineEvent.StripChanged { input })
             .Ok(.None)
         }
+        .SetStripLevels { input, levels } => {
+            let index = require_strip_index(show, input)?
+            if !levels.in_range() { return .Err(reject_invalid("levels", "out_of_range", "strip level is out of range")) }
+            show.inputs[index].strip.levels = levels
+            events.push(EngineEvent.StripChanged { input })
+            .Ok(.None)
+        }
         .SetStripSend { input, aux, send } => {
             let index = require_strip_index(show, input)?
             if aux < 1 || aux.to_u64() > MAX_AUX_SENDS {
@@ -1258,6 +1266,23 @@ fn apply_command_body(
             events.push(EngineEvent.TitlePlaybackChanged { input, state: "out".clone() })
             .Ok(.None)
         }
+        .TitleAnimate { input, out } => {
+            let index = title_index_required(show, input)?
+            check_input_open(show, input)?
+            let runtime = show.titles[index].runtime.clone()
+            if (if out { runtime.playback.out_duration_ms } else { runtime.playback.in_duration_ms }) == 0 {
+                return .Err(reject_conflict("out", "title_not_animated", "the title has no such animation"))
+            }
+            if out {
+                if show.titles[index].on_air_channel.is_none() || !(runtime.playback.state is .In | .OnAir) {
+                    return .Err(reject_conflict("input", "title_not_on_air", "only a title on an overlay goes out"))
+                }
+                runtime.off_air()
+            } else { runtime.take_air() }
+            show.titles[index].runtime = runtime
+            events.push(EngineEvent.TitlePlaybackChanged { input, state: if out { "out" } else { "in" } })
+            .Ok(.None)
+        }
         .TitlePlay { input } => {
             let index = title_index_required(show, input)?
             let runtime = show.titles[index].runtime.clone()
@@ -1462,6 +1487,10 @@ fn apply_command_body(
                 show.mic_automix = edit.config.clone()
                 events.push(.MicAutomixChanged)
             }
+            .Ok(.None)
+        }
+        .SetOutputCeilings { rows } => {
+            apply_output_ceilings(mut show, rows, mut events)?
             .Ok(.None)
         }
         .SetAudioPatch { patch } => {

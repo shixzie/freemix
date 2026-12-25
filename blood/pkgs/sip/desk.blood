@@ -31,8 +31,8 @@ priv fn sip_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_0
 priv fn flush(outs: Vec<SipOut>) needs { SipWire } { for out in outs { SipWire.send(out) } }
 
 /// The setup stays with the layer, so the state gets a copy.
-priv fn desk_state(setup: SipSetup, seed: Vec<u8>) -> std.sync.Mutex<SipSwitch> {
-    std.sync.Mutex.new(SipSwitch.new(SipSetup { agent: setup.agent.again(), silence_ms: setup.silence_ms, held_ms: setup.held_ms }, seed.view_of()))
+priv fn desk_state(setup: SipSetup, seed: Vec<u8>) -> std.sync.Mutex<SipSwitch> needs { std.sys.Clock } {
+    std.sync.Mutex.new(SipSwitch.new(SipSetup { agent: setup.agent.again(), silence_ms: setup.silence_ms, held_ms: setup.held_ms, now_s: .Some(std.sys.Clock.wall().ns.to_u64() / 1_000_000_000) }, seed.view_of()))
 }
 
 /// `seed` is 32 random bytes.

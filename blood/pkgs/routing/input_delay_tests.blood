@@ -1,0 +1,17 @@
+namespace freemix.routing
+
+test "input delay: a command of editors with a bound, shown in the listing" {
+    let input = freemix.protocol.WireInputId { value: 3 }
+    assert parse(["input", "delay", "3", "3600"])? == .Inputs(.Delay { input, frames: 3600 })
+    assert parse(["input", "delay", "3", "0"])?.role() == .Graphics
+    for bad in ["3", "3 3601", "3 -1", "3 x", "0 5", "3 5 5"] {
+        let words = ["input".clone(), "delay".clone()].to_vec()
+        for word in std.text.split(bad, " ") { words.push("${word}") }
+        assert (try parse(words)).is_err()
+    }
+    let row = freemix.protocol.InputStatus { input, name: "Stage", lifecycle: freemix.protocol.InputLifecycleStatus {
+        category: "", color_label: "none", paused: false, closed: false, offline: .None } }
+    let rows = [row.clone()]
+    assert catalogue_text(rows, [], [], [], [freemix.protocol.WireInputVideoDelay { input, frames: 30 }]).contains(" delay=30")
+    assert !catalogue_text(rows, [], [], [], [freemix.protocol.WireInputVideoDelay { input, frames: 0 }]).contains("delay")
+}

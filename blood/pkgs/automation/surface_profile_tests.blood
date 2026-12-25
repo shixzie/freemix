@@ -274,3 +274,43 @@ test "surface profile: F1 to F4 of a Mackie Control and a HUI mute the strip gro
     }
     assert surface_fader(["group", "4"]) == .Some(.Group(4)) && surface_fader(["group", "5"]) is .None && surface_fader(["group", "0"]) is .None
 }
+
+test "stream deck: the profile gives each input a key with its name and tally, and a dial its level" {
+    let d = SurfaceDocument.empty()
+    let inputs: Vec<freemix.types.InputId> = []
+    for value in 1..41u64 { inputs.push(freemix.types.InputId { value }) }
+    d.use_profile(SurfaceProfileUse { profile: .StreamDeck, id: "keys", midi: "Elgato Stream Deck XL", operator: true, inputs, shortcuts: [7, 8] })?
+    let rows = d.rows()
+    assert rows.count({ r => r.kind == .Pad }) == 32 && rows.count({ r => r.kind == .Encoder }) == 4 && rows.any({ r => r.kind == .Button && r.control == "note.1.2" && r.target == "shortcut.8" })
+    assert d.brightness("keys", 25)? && !d.brightness("other", 25)? && (try d.brightness("keys", 0)).is_err() && (try d.brightness("keys", 101)).is_err()
+    // Another role or the profile again keep it.
+    d.device("keys", "Elgato Stream Deck XL", "operator")?
+    let plan = d.plan()?
+    assert plan.layout.devices[0].stream_deck == .Some(25) && SurfaceDocument.read(d.text())?.text() == d.text()
+    // Nothing else is a Stream Deck.
+    let desk = SurfaceDocument.empty()
+    desk.device("desk", "Desk", "audio")?
+    assert (try desk.brightness("desk", 25)).is_err()
+
+    let s = SurfaceScreens.new(plan)
+    s.connection(0, .Some(1))
+    let wanted = s.wants_names(0)
+    assert wanted.len() == 32
+    let names: Vec<Option<str>> = []
+    for i in wanted { names.push(.Some("Cámara ${i.value}")) }
+    s.name(names.view_of(), 0)
+    let view = SurfaceView { show: "s", revision: 1, frame: 1, on_air: [freemix.types.InputId { value: 1 }], preview: .Some(freemix.types.InputId { value: 2 }) }
+    let sent: Vec<Vec<u8>> = []
+    for turn in 0..8u64 { for m in s.feedback(view, turn * 16) { sent.push(m.bytes.clone()) } }
+    assert sent.len() == 65 && sent[0] == deck_brightness_message(25)
+    assert sent.contains([0x90u8, 1, DECK_PROGRAM].to_vec()) && sent.contains([0x90u8, 2, DECK_PREVIEW].to_vec()) && sent.contains([0x90u8, 3, 0].to_vec())
+    assert sent.contains(deck_words_message(32, "Cámara 32"))
+    // Only what changed, and everything after a reconnect.
+    assert s.feedback(view, 1_000).is_empty()
+    names[0] = .Some("Ana")
+    s.name(names.view_of(), 1_000)
+    let after = s.feedback(view, 1_016)
+    assert after.len() == 1 && after[0].bytes == deck_words_message(1, "Ana")
+    s.connection(0, .Some(2))
+    assert s.feedback(view, 2_000).len() > 15
+}

@@ -127,7 +127,7 @@ priv fn x_input_node(state: VmixCompatState, index: u64) -> XNode {
             ("muted", vmix_flag(audio.muted)), ("volume", vmix_float(vmix_gain(audio.gain_millidb) * 100.0)),
             ("balance", vmix_millionths(audio.balance_bp.to_i64() * 100)), ("solo", vmix_flag(audio.solo)), ("audiobusses", buses),
             ("meterF1", vmix_millionths(audio.meter.left.to_i64())), ("meterF2", vmix_millionths(audio.meter.right.to_i64())),
-            ("gainDb", vmix_millionths(std.num.max(audio.gain_millidb, 0i32).to_i64() * 1_000)),
+            ("gainDb", vmix_millionths((std.num.max(audio.gain_millidb, 0i32) + std.num.max(audio.input_gain_millidb, 0i32)).to_i64() * 1_000)),
         ]) { attrs.push(pair.clone()) }
     }
     if input.selected_index is .Some(at) { attrs.push(x_attr_pair("selectedIndex", "${at}")) }
@@ -198,6 +198,17 @@ priv fn x_ordinal(state: VmixCompatState, input: Option<freemix.protocol.WireInp
     }
 }
 
+/// One row tells one input: what waits in Preview, until it is on air.
+priv fn x_add_overlay(mut doc: Vec<XNode>, overlays: u64, state: VmixCompatState, index: u64) {
+    let attrs = x_attrs([("number", "${index + 1}")])
+    let shown = state.overlays[index]
+    if shown.is_none() && state.preview_overlays[index].is_some() {
+        shown = state.preview_overlays[index]
+        attrs.push(x_attr_pair("preview", "True"))
+    }
+    let _ = x_add_node(mut doc, overlays, x_node_with_attrs("overlay", attrs, x_ordinal(state, shown)))
+}
+
 /// The one document that XML, XMLTEXT and HTTP answer from. Element and
 /// attribute order follow what vMix 29 sends.
 priv fn x_build_document(state: VmixCompatState) -> Vec<XNode> {
@@ -218,10 +229,7 @@ priv fn x_build_document(state: VmixCompatState) -> Vec<XNode> {
     // vMix 29 lists 16 channels. FreeMix has eight and lists only those: the
     // functions reach no more either, and no client needs the empty rows.
     let overlays = x_add_leaf(mut doc, 0, "overlays", "")
-    for index in 0..state.overlays.len() {
-        let _ = x_add_node(mut doc, overlays,
-            x_node_with_attrs("overlay", x_attrs([("number", "${index + 1}")]), x_ordinal(state, state.overlays[index])))
-    }
+    for index in 0..state.overlays.len() { x_add_overlay(mut doc, overlays, state, index) }
     let _ = x_add_leaf(mut doc, 0, "preview", x_ordinal(state, .Some(state.preview)))
     let _ = x_add_leaf(mut doc, 0, "active", x_ordinal(state, .Some(state.active)))
     let _ = x_add_leaf(mut doc, 0, "fadeToBlack", vmix_flag(state.fade_to_black))

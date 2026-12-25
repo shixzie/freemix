@@ -52,9 +52,9 @@ inspect() { # ERA NAME WANTED ARGS...
     grep -qF -- "$want" "$FM_WORK/inspector.out" || { head -c 1500 "$FM_WORK/inspector.out"; head -c 1500 "$FM_WORK/inspector.err"; fail "Inspector $era $name"; }
 }
 for era in legacy modern; do
-    inspect $era 'lists the tools' '"freemix_execute"' --method tools/list
-    inspect $era 'calls a tool' '"revision"' --method tools/call --tool-name freemix_call --tool-arg method=show.get
-    inspect $era 'runs a program' '"result"' --method tools/call --tool-name freemix_execute --tool-arg 'code=return 1;'
+    inspect $era 'lists the tools' '"execute"' --method tools/list
+    inspect $era 'calls a tool' '"revision"' --method tools/call --tool-name execute --tool-arg 'code=await tools.show.get({})'
+    inspect $era 'runs a program' '"result"' --method tools/call --tool-name execute --tool-arg 'code=return 1;'
     inspect $era 'lists the resources' 'freemix://errors' --method resources/list
     inspect $era 'lists the templates' 'freemix://titles/{title}/preview' --method resources/templates/list
     inspect $era 'reads a resource' 'outcome_unknown' --method resources/read --uri freemix://errors

@@ -95,3 +95,19 @@ test "vetting: a script is tried with the module file it would read, and not onc
         assert core.input_trial(admin, .Command(again)) is .Some(next) && next.input is .Script { module: none, .. } && none.is_empty()
     }
 }
+
+test "vetting: a module that the host has stored is not written a second time, and only that one" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let bytes = sw_bytes(WASM_CUTTER)
+        let sha256 = freemix.persistence.sha256_hex(bytes.view_of())
+        for (offered, written) in [(sha256.clone(), false), ("another", true)] {
+            let core = sw_core()?
+            let path = freemix.persistence.asset_blob_path(SW_ROOT, sha256)?
+            let _ = try std.sys.Fs.remove(path)
+            core.offer_stored_module(.Some(offered.clone()))
+            let piece = sw_piece(bytes, 0, bytes.len())
+            assert answer_script_desk(mut core, tdc_caller(.Admin, false), piece) is .Some(done) && done.reply is .Module { module } && module.source.is_some()
+            assert (try std.sys.Fs.lstat(path)).is_ok() == written
+        }
+    }
+}

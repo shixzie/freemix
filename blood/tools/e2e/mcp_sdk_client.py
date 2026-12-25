@@ -3,6 +3,7 @@
 usage: mcp_sdk_client.py CLI HOST:PORT auto|legacy|2026-07-28
 """
 import base64
+import json
 import os
 import sys
 
@@ -37,7 +38,10 @@ def server(*more):
 
 async def call(c, method, **args):
     # The SDK holds each answer against the tool's output schema.
-    return await c.call_tool("freemix_call", {"method": method, "args": args})
+    got = await c.call_tool("execute", {"code": "return await tools.%s(%s)" % (method, json.dumps(args))})
+    if not got.is_error:
+        got.structured_content = got.structured_content["result"]
+    return got
 
 
 async def reads():
@@ -49,11 +53,11 @@ async def reads():
             check("it offers tools, resources and prompts", can.tools and can.resources and can.prompts, can)
             check("it says how to begin", "show.get" in (c.instructions or ""), c.instructions)
         tools = (await c.list_tools()).tools
-        check("there are three tools", sorted(t.name for t in tools) == ["freemix_call", "freemix_execute", "freemix_search"], tools)
-        found = await c.call_tool("freemix_search", {"query": "show.get"})
-        check("search finds the method", found.structured_content["items"][0]["method"] == "show.get", found)
+        check("there are two tools", [t.name for t in tools] == ["execute", "search"], tools)
+        found = await c.call_tool("search", {"query": "show.get"})
+        check("search finds the method", found.structured_content["items"][0]["path"] == "show.get", found)
         show = (await call(c, "show.get")).structured_content
-        ran = await c.call_tool("freemix_execute", {"code": "const a = await fm.show.get({}); return a.revision;"})
+        ran = await c.call_tool("execute", {"code": "const a = await tools.show.get({}); return a.revision;"})
         check("a program answers", ran.structured_content["result"] == show["revision"], ran)
 
         listed = await c.list_resources()
@@ -74,18 +78,18 @@ async def reads():
         denied = await call(c, "switcher.cut", project=show["project"], log=show["log"], revision=show["revision"], retryKey="py.denied")
         check("a change without its grant is a tool error", denied.is_error and denied.structured_content["code"] == "grant_required", denied)
         await fails("an unknown tool", -32602, c.call_tool("freemix_nothing", {}))
-        large = await c.call_tool("freemix_execute", {"code": "return 1;" + " " * 70_000})
+        large = await c.call_tool("execute", {"code": "return 1;" + " " * 70_000})
         check("a program over 64 KiB is refused", large.is_error, large)
 
-        program = "".join("const v%d = await fm.show.get({});" % i for i in range(12)) + "return v11.revision;"
+        program = "".join("const v%d = await tools.show.get({});" % i for i in range(12)) + "return v11.revision;"
         steps = []
 
         async def progress(done, total, message):
             steps.append(done)
-        await c.call_tool("freemix_execute", {"code": program}, progress_callback=progress)
+        await c.call_tool("execute", {"code": program}, progress_callback=progress)
         check("progress rises once per call", steps == list(range(1, 13)), steps)
         with anyio.move_on_after(0.005) as scope:
-            await c.call_tool("freemix_execute", {"code": program})
+            await c.call_tool("execute", {"code": program})
         check("after a cancelled call the server goes on", (await call(c, "show.get")).structured_content["revision"] == show["revision"])
         return show, c.protocol_version, scope.cancelled_caught
 

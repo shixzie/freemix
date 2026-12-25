@@ -34,6 +34,8 @@ priv layer EbSinks(slow: u64, healthy_from: u64): freemix.live_sink.Sinks, EbTap
             if refused { .Dropped } else if empty { .Repeated } else { .Queued }
         }
     }
+    fn limited(handle: freemix.live_sink.SinkHandle, mut into: Vec<f32>) -> bool { false }
+    fn set_ceilings(rows: [freemix.live_sink.SinkCeiling]) {}
     fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
     fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
         fail .TooManySinks

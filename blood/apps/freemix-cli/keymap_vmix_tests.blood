@@ -49,9 +49,9 @@ test "keymap: vmix template: every shortcut that stays behind is named with its 
     let taken = freemix.automation.Keymap {}
     for (keys, does) in [("F9", "cut"), ("G 2", "preview 2")] { if freemix.automation.keymap_binding(keys, does, "", "", "") is .Ok(b) { taken.bindings.push(b) } }
     let rows = [kvt_one("MIDINoteOn", "Cut", ""), kvt_one("NumPad4", "Cut", ""), kvt_one("", "Cut", ""), kvt_one("PrintScreen", "Cut", ""), kvt_one("K", "KeyFromTheFuture", ""),
-        kvt_one("L", "SetFader", "<Value>3</Value>"), kvt_one("M", "PreviewInput", kvt_input("-3")), kvt_one("N", "PreviewInput", "<Input><Key>8c95891c-f0b1-45c1-b5d2-d6353d72fbba</Key><Number>0</Number></Input>"),
-        kvt_one("F9", "Fade", ""), kvt_one("G", "Cut", ""), kvt_one("Escape", "Cut", ""), kvt_one("O", "", ""), kvt_one("NumPad1", "SetFader", "")]
-    let want = ["MIDI controller", "number pad", "has no key", "no such key", "does not know this function", "T-bar", "what input -3 is", "key of the vMix preset", "taken in this file: cut", "G 2 is in this file", "takes these keys first", "has no function", "number pad; the main T-bar"]
+        kvt_one("L", "ReplaySetAudioSource", "<Value>3</Value>"), kvt_one("M", "PreviewInput", kvt_input("-3")), kvt_one("N", "PreviewInput", "<Input><Key>8c95891c-f0b1-45c1-b5d2-d6353d72fbba</Key><Number>0</Number></Input>"),
+        kvt_one("F9", "Fade", ""), kvt_one("G", "Cut", ""), kvt_one("Escape", "Cut", ""), kvt_one("O", "", ""), kvt_one("NumPad1", "ReplaySetAudioSource", "")]
+    let want = ["MIDI controller", "number pad", "has no key", "no such key", "does not know this function", "the sound of the camera", "what input -3 is", "key of the vMix preset", "taken in this file: cut", "G 2 is in this file", "takes these keys first", "has no function", "number pad; a replay deck plays"]
     let r = kvt_import(rows, taken, false)?
     assert r.rows.len() == want.len() && vmix_import_counts(r) == (0, 0) && r.map == taken
     let text = vmix_import_text(r)
@@ -62,12 +62,12 @@ test "keymap: vmix template: every shortcut that stays behind is named with its 
 }
 
 test "keymap: vmix template: several shortcuts on one key run in their order, and further keys count too" {
-    let r = kvt_import([kvt_one("F1", "Cut", ""), kvt_one("F1", "SetFader", ""), kvt_one("F1", "OverlayInput1", "${kvt_input("2")}<Triggers><vMixKeys>F2</vMixKeys><vMixKeys>NumPad4</vMixKeys></Triggers>"),
+    let r = kvt_import([kvt_one("F1", "Cut", ""), kvt_one("F1", "ReplaySetAudioSource", ""), kvt_one("F1", "OverlayInput1", "${kvt_input("2")}<Triggers><vMixKeys>F2</vMixKeys><vMixKeys>NumPad4</vMixKeys></Triggers>"),
         kvt_one("F1", "FadeToBlack", "<Disabled>true</Disabled>"), kvt_one("F3", "Cut", "<Mix>2</Mix><SelectedIndex>-1</SelectedIndex>"), kvt_one("F4", "FadeToBlack", "<Value>7</Value><Mix>1</Mix><Future><Deep>x</Deep></Future>")], freemix.automation.Keymap {}, false)?
     assert kvt_does(r, "F1") == "vmix Cut;OverlayInput1 Input=2" && kvt_does(r, "F2") == "vmix OverlayInput1 Input=2" && kvt_does(r, "F3") == "vmix Cut Mix=2"
     assert vmix_import_counts(r) == (4, 4)
     let text = vmix_import_text(r)
-    for part in ["not imported\t#2\tF1\tSetFader", "not imported\t#3\tNumPad4", "not imported\t#4\tF1\tFadeToBlack\tof the shortcuts", "note\t#6\tvMix lists no value for this function, so 7", "note\t#6\tvMix lists no mix for this function, so 1", "note\t#6\tDeep is unknown"] { assert text.contains(part) }
+    for part in ["not imported\t#2\tF1\tReplaySetAudioSource", "not imported\t#3\tNumPad4", "not imported\t#4\tF1\tFadeToBlack\tof the shortcuts", "note\t#6\tvMix lists no value for this function, so 7", "note\t#6\tvMix lists no mix for this function, so 1", "note\t#6\tDeep is unknown"] { assert text.contains(part) }
     let many: Vec<str> = []
     for _ in 0..9 { many.push(kvt_one("F1", "Cut", "")) }
     let full = kvt_import(many.view_of(), freemix.automation.Keymap {}, false)?

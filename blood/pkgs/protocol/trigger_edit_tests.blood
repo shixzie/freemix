@@ -89,7 +89,8 @@ test "trigger edit: the largest answer fits one record and only answers its requ
 
 test "guest triggers: new events and places survive the wire, bad places are refused and older rules keep their bytes" {
     let every: Vec<TriggerEditEvent> = [.CallConnected, .CallDisconnected, .SpeakerStarted, .SpeakerStopped,
-        .Entered { place: .Program }, .Left { place: .Output { output: 4 } }]
+        .Entered { place: .Program }, .Left { place: .Output { output: 4 } }, .KeyPressed { key: "#" }]
+    for key in ["", "11", "x", "a", "é"] { assert (try tep_command(.Add { rule: tep_rule(1, .KeyPressed { key: key.clone() }), index: .None }).validate()).is_err() }
     for event in every {
         let rule = tep_rule(1, event)
         if !(event is .Entered { .. } | .Left { .. }) { rule.while_in = .Some(.Mix { mix: 16 }) }

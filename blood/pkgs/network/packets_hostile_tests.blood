@@ -3,10 +3,11 @@ namespace freemix.network
 // What anybody on the network can send to the UDP port of a guest, before and
 // after the keys exist. The meter and the damage are network_hostile_tests.blood's.
 
-test "hostile: 1500 damaged DTLS handshakes never connect and never trap, at any step" {
-    let m = HzMeter { state: 0x5eed_0101 }
+/// Every input signs and checks for real, so 10,000 of them are five tests: one test may take 30 seconds.
+priv fn hz_dtls_handshakes(seed: u64, rounds: u64) needs { std.test.Asserts } fails { WebrtcSdpError, DtlsFault, tls.BadKeyShare, tls.BadSignature } {
+    let m = HzMeter { state: seed }
     let connected: u64 = 0
-    for round in 0..1_500u64 {
+    for round in 0..rounds {
         let s = dtls_t_server()?
         let g = dtls_t_guest(DtlsAsk { padding: if round % 7 == 0 { 300 } else { 0 } })
         let flight = dtls_t_open(mut s, mut g)
@@ -35,8 +36,18 @@ test "hostile: 1500 damaged DTLS handshakes never connect and never trap, at any
             assert intact || target == steps.len() || dtls_t_harmless(steps[target].view_of())
         }
     }
-    assert connected >= 150 && connected < 900
+    assert connected * 10 >= rounds && connected * 5 < rounds * 3
 }
+
+test "hostile: 2000 damaged DTLS handshakes never connect and never trap, at any step (1 of 5)" { hz_dtls_handshakes(0x5eed_0110, 2000)? }
+
+test "hostile: 2000 damaged DTLS handshakes never connect and never trap, at any step (2 of 5)" { hz_dtls_handshakes(0x5eed_0111, 2000)? }
+
+test "hostile: 2000 damaged DTLS handshakes never connect and never trap, at any step (3 of 5)" { hz_dtls_handshakes(0x5eed_0112, 2000)? }
+
+test "hostile: 2000 damaged DTLS handshakes never connect and never trap, at any step (4 of 5)" { hz_dtls_handshakes(0x5eed_0113, 2000)? }
+
+test "hostile: 2000 damaged DTLS handshakes never connect and never trap, at any step (5 of 5)" { hz_dtls_handshakes(0x5eed_0114, 2000)? }
 
 /// A change of cipher is one byte without meaning here; nothing depends on it.
 priv fn dtls_t_harmless(d: [u8]) -> bool { d[0] == DTLS_CHANGE_CIPHER_SPEC }
@@ -174,11 +185,11 @@ test "hostile: 20000 names, texts and camera commands from the local network are
     hz_done(m, 1_000, 20_000)
 }
 
-test "hostile: 8000 damaged HLS playlists are read or refused" {
+test "hostile: 12000 damaged HLS playlists are read or refused" {
     let m = HzMeter { state: 0x5eed_0108 }
     let words: [str] = ["", "0", "-1", "1e308", "NaN", "99999999999999999999", "\n", "#EXT-X-ENDLIST\n", "#EXTINF:", ",", "é", "\\", "\"", "../../a.ts"]
     let master = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,AVERAGE-BANDWIDTH=1000000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\"\nmid/index.m3u8\n"
-    for _ in 0..8_000 {
+    for _ in 0..12_000 {
         let text = hz_text(mut m, master, words)
         hz_begin(mut m)
         let ok = (try HlsMasterPlaylist.parse_m3u8(text)).is_ok()

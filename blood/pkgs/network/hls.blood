@@ -140,12 +140,12 @@ priv fn hls_split_lines(text: str) -> Vec<str> {
     let i: u64 = 0
     while i < text.len() {
         if std.text.byte(text, i) == '\n' {
-            lines.push(text[start..i].clone())
+            lines.push(freemix.types.text_between(text, start, i))
             start = i + 1
         }
         i += 1
     }
-    lines.push(text[start..text.len()].clone())
+    lines.push(freemix.types.text_between(text, start, text.len()))
     lines
 }
 
@@ -153,7 +153,7 @@ priv fn hls_split_once_char(text: str, ch: u8) -> Option<(str, str)> {
     let i: u64 = 0
     while i < text.len() {
         if std.text.byte(text, i) == ch {
-            return .Some((text[..i].clone(), text[i + 1..].clone()))
+            return .Some((freemix.types.text_between(text, 0, i), freemix.types.text_from(text, i + 1)))
         }
         i += 1
     }
@@ -170,7 +170,7 @@ priv fn hls_split_quoted_attributes(text: str) -> Vec<str> fails { HlsError } {
         if b == '"' {
             in_quotes = !in_quotes
         } else if b == ',' && !in_quotes {
-            attributes.push(text[start..i].clone())
+            attributes.push(freemix.types.text_between(text, start, i))
             start = i + 1
         }
         i += 1
@@ -178,7 +178,7 @@ priv fn hls_split_quoted_attributes(text: str) -> Vec<str> fails { HlsError } {
     if in_quotes {
         fail HlsError.MalformedPlaylist { reason: "unterminated quote in EXT-X-STREAM-INF" }
     }
-    attributes.push(text[start..text.len()].clone())
+    attributes.push(freemix.types.text_between(text, start, text.len()))
     attributes
 }
 
@@ -317,7 +317,7 @@ pub fn HlsPlaylistMetadata.parse_m3u8(
         }
         if line.starts_with("#EXT") {
             if line.starts_with("#EXT-X-VERSION:") {
-                let rest = line[15..]
+                let rest = freemix.types.text_from(line, 15)
                 let .Some(parsed) = hls_parse_digits(rest) else {
                     fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-VERSION" }
                 }
@@ -325,7 +325,7 @@ pub fn HlsPlaylistMetadata.parse_m3u8(
                 if parsed > 255 { fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-VERSION" } }
                 version = parsed.to_u8()
             } else if line.starts_with("#EXT-X-TARGETDURATION:") {
-                let rest = line[22..]
+                let rest = freemix.types.text_from(line, 22)
                 let .Some(seconds) = hls_parse_digits(rest) else {
                     fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-TARGETDURATION" }
                 }
@@ -340,7 +340,7 @@ pub fn HlsPlaylistMetadata.parse_m3u8(
                 if !segments.is_empty() || pending_extinf is .Some(_) {
                     fail HlsError.MalformedPlaylist { reason: "EXT-X-MEDIA-SEQUENCE after segments" }
                 }
-                let rest = line[22..]
+                let rest = freemix.types.text_from(line, 22)
                 let .Some(parsed) = hls_parse_digits(rest) else {
                     fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-MEDIA-SEQUENCE" }
                 }
@@ -349,14 +349,14 @@ pub fn HlsPlaylistMetadata.parse_m3u8(
                 if !segments.is_empty() || pending_extinf is .Some(_) || pending_discontinuity {
                     fail HlsError.MalformedPlaylist { reason: "EXT-X-DISCONTINUITY-SEQUENCE after segments" }
                 }
-                let rest = line[30..]
+                let rest = freemix.types.text_from(line, 30)
                 let .Some(parsed) = hls_parse_digits(rest) else {
                     fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-DISCONTINUITY-SEQUENCE" }
                 }
                 initial_discontinuity_sequence = parsed
                 current_discontinuity = parsed
             } else if line.starts_with("#EXT-X-PLAYLIST-TYPE:") {
-                let rest = line[21..]
+                let rest = freemix.types.text_from(line, 21)
                 if rest == "EVENT" { playlist_type = .Event }
                 else if rest == "VOD" { playlist_type = .VideoOnDemand }
                 else if rest == "LIVE" { playlist_type = .Live }
@@ -376,7 +376,7 @@ pub fn HlsPlaylistMetadata.parse_m3u8(
                 if pending_extinf is .Some(_) {
                     fail HlsError.MalformedPlaylist { reason: "consecutive EXTINF without segment URI" }
                 }
-                let rest = line[8..]
+                let rest = freemix.types.text_from(line, 8)
                 let .Some(duration) = hls_parse_extinf_duration(rest)? else {
                     fail HlsError.MalformedPlaylist { reason: "invalid EXTINF duration" }
                 }
@@ -633,7 +633,7 @@ priv fn hls_parse_stream_inf(text: str) -> HlsStreamInf fails { HlsError } {
             if !value.starts_with("\"") || !value.ends_with("\"") || value.len() < 2 {
                 fail HlsError.MalformedPlaylist { reason: "CODECS attribute must be quoted" }
             }
-            let unquoted = value[1..value.len() - 1]
+            let unquoted = freemix.types.text_between(value, 1, value.len() - 1)
             if unquoted.is_empty() || unquoted.len() > 2_048 || !hls_control_free(unquoted) {
                 fail HlsError.MalformedPlaylist { reason: "invalid CODECS value" }
             }
@@ -676,7 +676,7 @@ pub fn HlsMasterPlaylist.parse_m3u8(text: str) -> HlsMasterPlaylist fails { HlsE
         index += 1
         if line.is_empty() { continue }
         if line.starts_with("#EXT-X-VERSION:") {
-            let rest = line[15..]
+            let rest = freemix.types.text_from(line, 15)
             let .Some(version) = hls_parse_digits(rest) else {
                 fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-VERSION" }
             }
@@ -690,7 +690,7 @@ pub fn HlsMasterPlaylist.parse_m3u8(text: str) -> HlsMasterPlaylist fails { HlsE
             if pending {
                 fail HlsError.MalformedPlaylist { reason: "missing variant URI after EXT-X-STREAM-INF" }
             }
-            let rest = line[18..]
+            let rest = freemix.types.text_from(line, 18)
             let info = hls_parse_stream_inf(rest)?
             pending = true
             pending_bw = info.bandwidth_bps

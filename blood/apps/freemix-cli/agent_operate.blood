@@ -8,7 +8,8 @@ priv const AGENT_PTZ_SPEED: i64 = 1_000
 
 priv fn agent_operate_owns(path: str) -> bool {
     path.starts_with("shortcuts.") || path.starts_with("ptz.") || path.starts_with("pages.") ||
-        (path is "inputs.add" | "inputs.duplicate" | "inputs.remove" | "inputs.reorder" | "inputs.close" | "inputs.setColor")
+        (path is "inputs.add" | "inputs.duplicate" | "inputs.remove" | "inputs.reorder" | "inputs.close" | "inputs.setColor" |
+            "inputs.setLook" | "inputs.setDelay" | "inputs.setSlides")
 }
 
 priv fn agent_operate_specs(mut out: Vec<AgentSpec>) {
@@ -26,8 +27,10 @@ priv fn agent_operate_specs(mut out: Vec<AgentSpec>) {
     let input = agent_param("input", .Id, "Input ID from inputs.list.")
     let fresh = agent_param("input", .Id, "Unused ID for the new input.")
     let name = agent_param("name", .Text { bytes: 128 }, "Display name.")
-    out.push(agent_spec("inputs.add", "Adds an input that shows a color, color bars, the replay output or the previous program or preview picture. Files, cameras and network sources come with inputs.addSource and inputs.batch.",
-        .Graphics, "edit", true, [fresh.clone(), name.clone(), agent_param("source", .Choice(["color", "bars", "replay", "program", "preview"]), "What it shows."),
+    out.push(agent_spec("inputs.add", "Adds an input that shows a color, color bars, the replay output, the previous program or preview picture, a virtual input: another input with a look of its own, see inputs.setLook, or a slideshow. Other files, cameras and network sources come with inputs.addSource and inputs.batch.",
+        .Graphics, "edit", true, [fresh.clone(), name.clone(), agent_param("source", .Choice(["color", "bars", "replay", "program", "preview", "virtual", "slides"]), "What it shows."),
+            agent_param("of", .Id, "Input that a virtual input shows. Only for virtual.", true),
+            agent_param("images", .Text { bytes: 4600 }, "Only for slides: a folder of the show such as asset://photos, or images such as asset://a.png,asset://b.png, then options, each after a colon: hold=FRAMES, transition=fade|cut|wipe|slide, over=FRAMES, shuffle=SEED, loop=on|off, thumbnails=auto|on|off, fit=fit|fill|stretch|1:1, motion=X/Y/SIZE-X/Y/SIZE.", true),
             agent_param("color", .Int { low: 0, high: 16_777_215 }, "Red, green and blue as one number, 0xRRGGBB. Only for color, default black.", true),
             agent_param("toneHz", .Int { low: 1, high: 20_000 }, "Test tone in Hz. Only for color and bars; silent without it.", true)]))
     out.push(agent_spec("inputs.duplicate", "Copies an input with its settings to an unused ID.", .Graphics, "edit", true, [
@@ -41,11 +44,20 @@ priv fn agent_operate_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("inputs.setColor", "Sets or clears the color label of an input in the operator's list. The picture stays.", .Graphics, "edit", true, [
         input.clone(), agent_param("color", .Choice(["red", "orange", "yellow", "green", "teal", "blue", "purple", "pink", "none"]), "Label.")]))
 
+    out.push(agent_spec("inputs.setLook", "Sets crop, place, mask, opacity and effects of a virtual input, also on air. inputs.get shows its look. What is not named stays. Refused for other inputs: add a virtual one of them first.", .Graphics, "edit", true, [
+        input.clone(), agent_param("settings", .Array { limit: 6 }, "Texts such as crop=0,0,960,540. ${freemix.routing.INPUT_LOOK_USAGE}")]))
+    out.push(agent_spec("inputs.setDelay", "Shows an input late by frames of the show rate, 0 for no delay. Saved and undoable. An input with a row in delays.list is delayed with its sound, up to its windowMs. Without one only the picture waits, to match late sound, and only for as many frames as fit in 128 MiB.", .Graphics, "edit", true, [
+        input.clone(), agent_param("frames", .Int { low: 0, high: freemix.protocol.MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES.to_i64() }, "Whole frames of the show. 0 ends the delay.")]))
+    out.push(agent_spec("inputs.setSlides", "Sets how a slideshow goes from slide to slide, also on air.", .Graphics, "edit", true, [
+        input.clone(), agent_param("settings", .Array { limit: 4 }, "Texts such as slide-frames=250. ${freemix.routing.SLIDE_PACE_USAGE}")]))
+
     out.push(agent_spec("pages.turn", "Turns a slideshow, or goes to a chapter of the DVD title that plays. It stops at both ends. pages.get tells the page of a slideshow afterwards.",
         .Operator, "media", true, [input.clone(), agent_param("to", .Choice(["next", "previous", "first", "last", "page"]), "Where to go."),
             agent_param("page", .Int { low: 1, high: freemix.protocol.MAX_PAGED_PAGES.to_i64() }, "Page number, only with to: page.", true)]))
     out.push(agent_spec("pages.get", "Reads a page of a slideshow: which page is on air, how many there are, and the title and presenter notes of a slide deck. Notes are private; never put them on air. Without page it is the page on air.",
         .Operator, "inspect", false, [input.clone(), agent_param("page", .Int { low: 1, high: freemix.protocol.MAX_PAGED_PAGES.to_i64() }, "Page number.", true)]))
+    out.push(agent_spec("pages.list", "Names the pages of a slideshow in list order, at most 64 at a time: name, and the image of the show. A folder is listed as it plays now. The answer says from which page to go on; start again when listing changes.",
+        .Operator, "inspect", false, [input.clone(), agent_param("page", .Int { low: 1, high: freemix.protocol.MAX_PAGED_PAGES.to_i64() }, "First page. Default 1.", true)]))
     out.push(agent_spec("pages.disc", "Works the remote control of a DVD input. Refused for other inputs.", .Operator, "media", true, [input,
         agent_param("operation", .Text { bytes: 16 }, "play, pause, stop, next, previous, resume, up, press, skip-still, title:N, title:N:CHAPTER, chapter:N, button:N, menu:title|root|subtitles|audio|angle|chapters, move:up|down|left|right, point:X:Y, audio:N|off or subtitles:N|off.")]))
 
@@ -63,12 +75,19 @@ priv fn agent_operate_specs(mut out: Vec<AgentSpec>) {
     nudge.push(agent_param("holdMs", .Int { low: freemix.protocol.PTZ_MIN_HOLD_MS.to_i64(), high: freemix.protocol.PTZ_MAX_HOLD_MS.to_i64() }, "Milliseconds until the camera stops by itself."))
     let recall = bound.clone()
     recall.push(agent_param("preset", .Int { low: 0, high: 65_535 }, "Preset number, below presets of this camera from ptz.list."))
+    let units = "In the camera's own units, as ptz.list tells it."
+    let place = bound.clone()
+    place.push(agent_param("pan", .Int { low: -32_768, high: 32_767 }, units))
+    place.push(agent_param("tilt", .Int { low: -32_768, high: 32_767 }, units))
+    place.push(agent_param("zoom", .Int { low: 0, high: 65_535 }, "${units} Without it the zoom stays.", true))
     let auto = bound.clone()
     auto.push(agent_param("auto", .Flag, "True for autofocus, false for manual."))
     let once = "The camera may be on air. A repeat is refused, not repeated: read ptz.list after a lost answer."
     out.push(agent_spec("ptz.list", "Pan, tilt and zoom cameras granted at launch: state, position, presets, who holds them, and the run, generation, epoch and serial that moves need. Never an address.", .Operator, "inspect", false))
     out.push(agent_spec("ptz.nudge", "Moves a camera for at most a second. ${once} Refused while an operator holds the camera.", .Operator, "media", true, nudge))
     out.push(agent_spec("ptz.recall", "Moves a camera to a preset it stores. ${once}", .Operator, "media", true, recall))
+    out.push(agent_spec("ptz.home", "Moves a camera to its home position. ${once}", .Operator, "media", true, bound))
+    out.push(agent_spec("ptz.goto", "Moves a camera to a place that ptz.list told earlier. ${once}", .Operator, "media", true, place))
     out.push(agent_spec("ptz.focus", "Switches autofocus. ${once}", .Operator, "media", true, auto))
     out.push(agent_spec("ptz.stop", "Stops a camera at once. Safe to send again. It ignores the revision and the numbers of ptz.list.", .Operator, "media", true, [camera]))
 }
@@ -106,6 +125,8 @@ priv fn agent_new_source(args: std.json.Value) -> freemix.protocol.WireInputSour
     if kind != "color" && agent_has(args, "color") { fail agent_bad("color") }
     let tone_hz: Option<u32> = if agent_has(args, "toneHz") { .Some(agent_int(args, "toneHz")?.to_u32()) } else { .None }
     if !(kind is "color" | "bars") && tone_hz.is_some() { fail agent_bad("toneHz") }
+    if (kind == "virtual") != agent_has(args, "of") { fail agent_bad("of") }
+    if (kind == "slides") != agent_has(args, "images") { fail agent_bad("images") }
     match kind {
         "color" => {
             let rgb = if agent_has(args, "color") { agent_int(args, "color")? } else { 0i64 }
@@ -115,6 +136,14 @@ priv fn agent_new_source(args: std.json.Value) -> freemix.protocol.WireInputSour
         "replay" => .Replay,
         "program" => .ProgramFeed,
         "preview" => .PreviewFeed,
+        "virtual" => .Virtual { input: freemix.protocol.WireInputId { value: agent_id(args, "of")? } },
+        "slides" => {
+            // One folder, or files with their kind of image at the end.
+            let text = agent_text(args, "images")?
+            let first: str = text.replace("asset://", "").split(":")[0].clone()
+            let list = first.contains(",") || freemix.model.is_image_file_name(first)
+            freemix.routing.input_source("${if list { "slides" } else { "slideshow" }}:${text}") catch { _ => fail agent_bad("images") }
+        }
         _ => fail agent_bad("source"),
     }
 }
@@ -131,8 +160,22 @@ priv fn agent_operate_input(path: str, args: std.json.Value) -> freemix.protocol
             let word = agent_text(args, "color")?
             .Color { input: agent_switch_input(args)?, color: freemix.routing.input_color(if word == "none" { "-" } else { word }) catch { _ => fail agent_bad("color") } }
         }
+        "inputs.setLook" => .Look { input: agent_switch_input(args)?,
+            look: freemix.routing.input_look(agent_setting_words(args)?.view_of()) catch { _ => fail agent_bad("settings") } },
+        "inputs.setDelay" => .Delay { input: agent_switch_input(args)?, frames: agent_int(args, "frames")?.to_u32() },
+        "inputs.setSlides" => .Slides { input: agent_switch_input(args)?,
+            pace: freemix.routing.slide_pace(agent_setting_words(args)?.view_of()) catch { _ => fail agent_bad("settings") } },
         _ => fail agent_unsupported(),
     }
+}
+
+priv fn agent_setting_words(args: std.json.Value) -> Vec<str> fails { AgentError } {
+    let words: Vec<str> = []
+    for i in 0..agent_replay_rows(args, "settings", 6)? {
+        words.push(agent_replay_row(args, "settings", i)?.as_str() ?? fail agent_bad("settings"))
+    }
+    if words.is_empty() { fail agent_bad("settings") }
+    move words
 }
 
 priv fn agent_ptz_speed(args: std.json.Value, name: str) -> i32 fails { AgentError } { if agent_has(args, name) { agent_int(args, name)?.to_i32() } else { 0 } }
@@ -145,6 +188,9 @@ priv fn agent_ptz_command(path: str, args: std.json.Value) -> freemix.protocol.P
         "ptz.nudge" => .Drive { target, serial: agent_id(args, "serial")?, pan: agent_ptz_speed(args, "pan")?, tilt: agent_ptz_speed(args, "tilt")?,
             zoom: agent_ptz_speed(args, "zoom")?, focus: agent_ptz_speed(args, "focus")?, hold_ms: agent_int(args, "holdMs")?.to_u64() },
         "ptz.recall" => .Recall { target, slot: agent_int(args, "preset")?.to_u16() },
+        "ptz.home" => .Home { target },
+        "ptz.goto" => .Place { target, pan: agent_int(args, "pan")?.to_i32(), tilt: agent_int(args, "tilt")?.to_i32(),
+            zoom: if agent_has(args, "zoom") { .Some(agent_int(args, "zoom")?.to_i32()) } else { .None } },
         "ptz.focus" => .Focus { target, auto: agent_bool(args, "auto")? },
         _ => fail agent_unsupported(),
     }
@@ -188,6 +234,7 @@ priv fn agent_operate_plan(path: str, args: std.json.Value, id: str) -> AgentPla
             let page: Option<u32> = if agent_has(args, "page") { .Some((agent_int(args, "page")? - 1).to_u32()) } else { .None }
             .Ask(page_request(id, agent_switch_input(args)?, page))
         }
+        "pages.list" => .Ask(slides_request(id, agent_switch_input(args)?, if agent_has(args, "page") { (agent_int(args, "page")? - 1).to_u32() } else { 0 })),
         "pages.disc" => {
             let operation = agent_text(args, "operation")?
             if !freemix.protocol.valid_disc_operation(operation) { fail agent_bad("operation") }
@@ -240,6 +287,9 @@ priv struct AgentPtzCamera {
     presets: u16
     pan: Option<i32>
     tilt: Option<i32>
+    zoom: Option<i32>
+    /// It rests there: two looks in a row found it at pan, tilt and zoom.
+    settled: bool
     last: Option<str>
 }
 
@@ -249,6 +299,9 @@ priv struct AgentPtzCameras { run: str, closing: bool, cameras: Vec<AgentPtzCame
 priv fn agent_operate_reply(id: str, server: freemix.protocol.ServerIdentity, msg: freemix.protocol.ServerMessage)
     -> Option<AgentReply> fails { AgentError } {
     if msg is .PagedPage(page) { return if page.request_id == id { .Some(agent_page_reply(page)?) } else { .None } }
+    if msg is .SlideshowSlides(slides) {
+        return if slides.request_id == id { .Some(AgentReply { revision: 0, data: agent_value(slide_rows(slides))? }) } else { .None }
+    }
     let .PtzDesk(status) = msg else { return .None }
     if status.request_id != id { return .None }
     if status.server != server { fail agent_foreign() }
@@ -256,7 +309,8 @@ priv fn agent_operate_reply(id: str, server: freemix.protocol.ServerIdentity, ms
     for c in status.cameras {
         cameras.push(AgentPtzCamera { input: "${c.input.value}", generation: "${c.generation}", epoch: "${c.epoch}", serial: "${c.serial}", state: c.state.token(),
             resting: c.resting, held: c.held, recalling: c.recalling, presets: c.presets, last: c.last.clone(),
-            pan: if c.position is .Some(p) { .Some(p.pan) } else { .None }, tilt: if c.position is .Some(p) { .Some(p.tilt) } else { .None } })
+            pan: if c.position is .Some(p) { .Some(p.pan) } else { .None }, tilt: if c.position is .Some(p) { .Some(p.tilt) } else { .None },
+            zoom: if c.position is .Some(p) { p.zoom } else { .None }, settled: c.settled == .Some(true) })
     }
     .Some(AgentReply { revision: status.revision, data: agent_value(AgentPtzCameras { run: "${status.run}", closing: status.closing, cameras })? })
 }

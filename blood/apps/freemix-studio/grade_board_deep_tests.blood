@@ -92,12 +92,14 @@ test "grade curves: curves by hue are typed into the draft, one step of undo eac
 
 // What the window and the worker do between a press and the news of it.
 priv fn gdt_file(mut s: GbState, tag: i64, path: Option<str>) -> GbCdlDone needs { std.sys.Fs } {
-    gb_press(mut s, tag, 1)
-    gb_cdl_file(mut s, path)
-    let .Some(.Cdl { path, text }) = gb_cdl_next(mut s) else { return GbCdlDone { why: "no job" } }
-    let done = gb_cdl_work(path, text)
-    gb_cdl_take(mut s, done)
-    done
+    provide { freemix.vetting.FileTrial.Off } {
+        gb_press(mut s, tag, 1)
+        gb_cdl_file(mut s, path)
+        let .Some(.Cdl { path, text }) = gb_cdl_next(mut s) else { return GbCdlDone { why: "no job" } }
+        let done = gb_cdl_work(path, text)
+        gb_cdl_take(mut s, done)
+        done
+    }
 }
 
 test "grade depth: a CDL file is saved from the draft and opened into another" {

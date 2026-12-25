@@ -10,6 +10,8 @@ pub struct ImageTicket {
 
 priv enum ImageWork {
     Scan { source: ImagesSource, limit: u64 }
+    /// Another look at the files of a running show, and at its directory if it has one.
+    Check { source: ImagesSource, limit: u64, files: Vec<CheckedImage> }
     Decode { uri: str, geometry: ImageGeometry, limit: u64 }
     /// The larger picture of a file that is installed as `original`.
     Large { uri: str, original: std.sys.Stat, geometry: ImageGeometry, limit: u64 }
@@ -29,6 +31,7 @@ priv struct ImagePicture {
 
 priv enum ImageLoad {
     Catalogue(ImageCatalogue)
+    Checked(ImageCheck)
     Picture(ImagePicture)
     Large(LargeImage)
 }
@@ -97,6 +100,7 @@ pub fn ImageJob.run(job: ImageJob) -> ImageReply needs { ImageAssets } {
     let result: Result<ImageLoad, ImagesFault> = try {
         match job.work {
             .Scan { source, limit } => Result.Ok(ImageLoad.Catalogue(scan_images(source, limit)?)),
+            .Check { source, limit, files } => Result.Ok(ImageLoad.Checked(check_images(source, limit, files)?)),
             .Decode { uri, geometry, limit } => Result.Ok(ImageLoad.Picture(decode_image(uri, geometry, limit)?)),
             .Large { uri, original, geometry, limit } => Result.Ok(ImageLoad.Large(make_large(uri, original, geometry, limit)?)),
         }

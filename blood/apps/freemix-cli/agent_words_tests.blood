@@ -1,0 +1,114 @@
+namespace freemix_cli_main
+
+// What an operator would say, and the method that must come first for it.
+
+priv fn aw_all() -> AgentAccess { AgentAccess { project: "1", grants: AGENT_GRANTS.to_vec() } }
+
+priv fn aw_paths(query: str) -> Vec<str> fails { AgentError, std.Malformed } {
+    let request = std.json.object()
+    request.push("query", agent_string(query))
+    let page = agent_search(agent_catalogue(), aw_all(), request.finish())?.get("items") ?? .Null
+    let seen: Vec<str> = []
+    for i in 0..page.len() { seen.push(agent_text(page.at(i) ?? .Null, "path")?) }
+    seen
+}
+
+test "agent words: the method that is meant comes first" {
+    // A verb alone finds a method of exactly that name; `|` where two do the same.
+    let rows: [(str, str); 39] = [
+        ("list", ".list"), ("stop", ".stop"), ("set", ".set"),
+        ("list inputs", "inputs.list"), ("list cues", "cues.list"), ("list titles", "titles.list"), ("list guests", "guests.list"),
+        ("stop ptz", "ptz.stop"), ("stop iso recording", "iso.stop"), ("stop the script", "scripts.stop"),
+        ("set gate", "dsp.setGate|mixer.dsp_gate"), ("set title text", "titles.setFields"), ("set eq", "dsp.setEq|mixer.dsp_eq"), ("set color", "grades.set|inputs.setColor"),
+        ("who is on air", "show.get"), ("fade to black", "switcher.black"), ("cut", "switcher.cut"), ("preview input", "switcher.preview"),
+        ("list cameras", "inputs.list"), ("mute microphone", "mixer.mute"), ("change name in title", "titles.setFields"),
+        ("take title off air", "titles.takeOff"), ("run macro", "shortcuts.run"), ("rename input", "inputs.rename"),
+        ("delete input", "inputs.remove"), ("start timer", "clocks.start"), ("undo mistake", "history.undo"),
+        ("next cue", "cues.go"), ("acknowledge alarm", "alerts.ack"), ("start iso recording", "iso.start"),
+        ("start recording", "recorders.set"), ("stop the stream", "streams.set"), ("noise gate", "dsp.setGate|mixer.dsp_gate"),
+        ("equalizer", "dsp.setEq|mixer.dsp_eq"), ("learn midi", "surfaces.learn"), ("delete reel", "reels.delete"), ("t-bar", "mixes.tbarStart"),
+        ("setFields", "titles.setFields"), ("tools.mixer.mute", "mixer.mute"),
+    ]
+    let bad: Vec<str> = []
+    for row in rows {
+        let seen = aw_paths(row.0)?
+        let right = !seen.is_empty() && row.1.split("|").any { p => seen[0] == p || p.starts_with(".") && seen[0].ends_with(p) }
+        if !right { agent_problem(mut bad, row.0, "${row.1} is not first in ${std.text.join(seen, " ")}") }
+    }
+    agent_none("queries", bad)
+}
+
+test "agent words: the words of an operator find the method on the first page" {
+    let rows: [(str, str); 61] = [
+        ("who is on air", "show.get"), ("start recording", "recorders.set"), ("stop the stream", "streams.set"),
+        ("go live on youtube", "streams.set"), ("fade to black", "switcher.black"), ("dissolve", "switcher.transition"),
+        ("cut", "switcher.cut"), ("list cameras", "inputs.list"), ("mute microphone", "mixer.mute"),
+        ("turn up volume", "mixer.gain"), ("lower third", "titles.list"), ("change name in title", "titles.setFields"),
+        ("take title off air", "titles.takeOff"), ("run macro", "shortcuts.run"), ("make a hotkey", "shortcuts.save"),
+        ("next slide", "pages.turn"), ("dvd menu", "pages.disc"), ("move robot camera", "ptz.nudge"),
+        ("ptz preset", "ptz.recall"), ("stop ptz", "ptz.stop"), ("add a color input", "inputs.add"),
+        ("delete input", "inputs.remove"), ("green screen", "scenes.setKey"), ("picture-in-picture", "scenes.addLayer"),
+        ("countdown", "clocks.list"), ("start timer", "clocks.start"), ("draw arrow", "telestrator.draw"),
+        ("slow motion", "replay.play"), ("save the last seconds", "replay.captureLast"), ("highlight reel", "reels.list"),
+        ("dropped frames", "stats.get"), ("cpu load", "stats.get"), ("acknowledge alarm", "alerts.ack"),
+        ("open website", "browser.navigate"), ("undo mistake", "history.undo"), ("color correction", "grades.set"),
+        ("apply lut", "grades.set"), ("next cue", "cues.go"), ("play video", "media.transport"),
+        ("noise gate", "dsp.setGate"), ("equalizer", "dsp.setEq"), ("schedule playlist", "playlist.setTimes"),
+        ("learn midi", "surfaces.learn"), ("spreadsheet rows", "data.preview"),
+        ("start iso recording", "iso.start"), ("change multiviewer layout", "multiview.set"), ("freeze delay", "delays.order"),
+        ("set up stinger", "stingers.set"), ("bind keyboard key", "keys.set"), ("mouse wheel", "keys.list"),
+        ("t-bar", "mixes.tbarMove"), ("waiting guests", "guests.list"), ("paired browsers", "access.status"), ("title still", "titles.preview"),
+        ("full screen display", "outputs.setDisplay"), ("m3u playlist", "medialists.importM3u"), ("delete reel", "reels.delete"),
+        ("go live", "switcher.cut"), ("list the inputs", "inputs.list"), ("is the recorder running", "outputs.get"), ("put a camera on preview", "switcher.preview"),
+    ]
+    let bad: Vec<str> = []
+    for row in rows {
+        let seen = aw_paths(row.0)?
+        if !seen.contains(row.1) { agent_problem(mut bad, row.0, "${row.1} is not in ${std.text.join(seen, " ")}") }
+    }
+    agent_none("queries", bad)
+    assert aw_paths("zzz qqq")?.is_empty()
+}
+
+test "agent words: a launch with few grants still finds its methods" {
+    // The grants and the words of the guide for agents, tools/package/INSTALL.md.
+    let access = AgentAccess { project: "1", grants: ["switch", "record"] }
+    let bad: Vec<str> = []
+    for row in [("start recording", "recorders.set"), ("go live", "switcher.cut"), ("list the inputs", "inputs.list"), ("is the recorder running", "outputs.get"), ("put a camera on preview", "switcher.preview")] {
+        let request = std.json.object()
+        request.push("query", agent_string(row.0))
+        let page = agent_search(agent_catalogue(), access, request.finish())?.get("items")?
+        let seen: Vec<str> = []
+        for i in 0..page.len() { seen.push(agent_text(page.at(i)?, "path")?) }
+        if !seen.contains(row.1) { agent_problem(mut bad, row.0, "${row.1} is not in ${std.text.join(seen, " ")}") }
+    }
+    agent_none("queries", bad)
+}
+
+test "agent words: a namespace, pages and what is off at launch" {
+    let catalogue = agent_catalogue()
+    let one = agent_search(catalogue, aw_all(), asw_json(r#"{"namespace":"ptz","limit":2}"#)?)?
+    let items = one.get("items")?
+    assert items.len() == 2 && agent_text(items.at(0)?, "path")?.starts_with("ptz.") && one.get("next")?.get("offset")?.as_u64() == .Some(2)
+    let rest = agent_search(catalogue, aw_all(), asw_json(r#"{"namespace":"tools.ptz","limit":20,"offset":2}"#)?)?
+    assert mw_total(one) == mw_total(rest) + 2 && rest.get("next")?.encode() == "null"
+    // A read-only launch learns that a change exists only when it asks for all.
+    assert agent_search(catalogue, AgentAccess {}, asw_json(r#"{"query":"switcher.cut"}"#)?)?.get("items")?.len() == 0
+    let off = agent_search(catalogue, AgentAccess {}, asw_json(r#"{"query":"switcher.cut","all":true}"#)?)?.get("items")?.at(0)?
+    assert agent_text(off, "disabled")?.contains("switch")
+}
+
+test "agent words: a wrong name or field teaches the right one" {
+    let catalogue = agent_catalogue()
+    for (wrong, right) in [("titles.set_fields", "titles.setFields"), ("titles.setfield", "titles.setFields"), ("input.list", "inputs.list"), ("switcher.take", "switcher.cut"), ("mixer.setMute", "mixer.mute")] {
+        let told = match (try agent_resolve(catalogue, aw_all(), wrong, [])) {
+            .Err(e) => "${e.code} ${e.message} ${e.hint ?? ""}",
+            .Ok(_) => "found",
+        }
+        std.r#test.assert_eq("${wrong}: ${told}", told.starts_with("unknown_method") && told.contains("tools.${right}("), true)
+    }
+    let field = try agent_resolve(catalogue, aw_all(), "titles.get", ["titel"])
+    assert field is .Err(e) && e.message.contains("titel") && (e.hint ?? "").starts_with("tools.titles.get({")
+    // A launch without the grant is not shown the changes that are near.
+    assert (try agent_resolve(catalogue, AgentAccess {}, "switcher.cutt", [])) is .Err(e) && !(e.hint ?? "").contains("tools.switcher.cut(")
+}

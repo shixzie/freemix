@@ -19,18 +19,31 @@ priv fn document(path: str) -> toml.Value needs { std.sys.Fs } fails { Invalid }
     }
 }
 
+/// The rows FreeMix adds to the product contract. Both files or neither.
+priv fn extension(root: str) -> Option<Extension> needs { std.sys.Fs } fails { Invalid } {
+    let there: Vec<bool> = []
+    for name in ["extension.toml", "extension.md"] {
+        there.push(std.sys.Fs.exists("${root}/blood/${name}") catch { _ => fail Invalid { detail: "cannot look for ${root}/blood/${name}" } })
+    }
+    if !there[0] && !there[1] { return .None }
+    if !there[0] { fail Invalid { detail: "blood/extension.md has no blood/extension.toml" } }
+    if !there[1] { fail Invalid { detail: "blood/extension.toml has no blood/extension.md" } }
+    .Some(Extension { contract: document("${root}/blood/extension.toml")?, spec: read("${root}/blood/extension.md")? })
+}
+
 priv fn check(root: str, mode: str) -> str needs { std.sys.Fs } fails { Invalid } {
     let index = workspace("${root}/blood")?
     if mode == "deps" { return "Checked ${index.packages.len()} Blood manifests.\n" }
     let parity = document("${root}/parity.toml")?
     let ledger = document("${root}/blood/roadmap.toml")?
     let spec = read("${root}/docs/spec/feature-parity.md")?
-    let matrix = report(parity, ledger, spec, index, true)?
+    let added = extension(root)?
+    let matrix = report(parity, ledger, spec, added, index, true)?
     if mode == "matrix" { return matrix }
     if read("${root}/blood/coverage.md")? != matrix {
         fail Invalid { detail: "stale blood/coverage.md; regenerate with freemix-verify matrix" }
     }
-    report(parity, ledger, spec, index, false)?
+    report(parity, ledger, spec, added, index, false)?
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {

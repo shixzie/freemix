@@ -12,11 +12,12 @@ namespace freemixd_main
 // for these guests. The page goes on over HTTPS when no connection comes about.
 
 priv const GUEST_RTC_OPTION: str = "--guest-rtc"
-priv const GUEST_RTC_HELP: str = "  --guest-rtc IP:PORT           also take guests over WebRTC on this one UDP address of this\n                                computer. Needs FFmpeg. Its cryptography has had no outside review.\n                                Requires --guest-voice\n  --guest-rtc-public IP[:PORT]  an address that a router forwards to it, for guests elsewhere\n  --guest-rtc-stun IP:PORT      ask this STUN server for our outside address. Guests ask it too\n  --guest-rtc-turn [tcp:]IP:PORT  take guests through this TURN server as well. Its account is in\n                                FREEMIX_GUEST_TURN_USER and FREEMIX_GUEST_TURN_PASSWORD, or its shared\n                                secret in FREEMIX_GUEST_TURN_SECRET; only then guests may use it too\n"
+priv const GUEST_RTC_HELP: str = "  --guest-rtc IP:PORT           also take guests over WebRTC on this one UDP address of this\n                                computer. Needs FFmpeg. Its cryptography has had no outside review.\n                                Requires --guest-voice\n  --guest-rtc-public IP[:PORT]  an address that a router forwards to it, for guests elsewhere\n  --guest-rtc-stun IP:PORT      ask this STUN server for our outside address. Guests ask it too\n  --guest-rtc-turn [tcp:]IP:PORT  take guests through this TURN server as well. Its account is in\n                                FREEMIX_GUEST_TURN_USER and FREEMIX_GUEST_TURN_PASSWORD, or its shared\n                                secret in FREEMIX_GUEST_TURN_SECRET; only then guests may use it too\n  --guest-rtc-turn-tls NAME[:PORT]  that server's TLS listener, port 443 if none is given, for guests whose\n                                network allows only HTTPS. Its certificate must be valid for NAME\n"
 priv const GUEST_RTC_PUBLIC_OPTION: str = "--guest-rtc-public"
 priv const GUEST_RTC_STUN_OPTION: str = "--guest-rtc-stun"
 priv const GUEST_RTC_TURN_OPTION: str = "--guest-rtc-turn"
-priv fn guest_nat_option(name: str) -> bool { name == GUEST_RTC_PUBLIC_OPTION || name == GUEST_RTC_STUN_OPTION || name == GUEST_RTC_TURN_OPTION }
+priv const GUEST_RTC_TURN_TLS_OPTION: str = "--guest-rtc-turn-tls"
+priv fn guest_nat_option(name: str) -> bool { name == GUEST_RTC_PUBLIC_OPTION || name == GUEST_RTC_STUN_OPTION || name == GUEST_RTC_TURN_OPTION || name == GUEST_RTC_TURN_TLS_OPTION }
 priv const GUEST_RTC_PATH: str = "/v1/guest/media/rtc"
 priv const GUEST_RTC_SERVERS_PATH: str = "/v1/guest/media/rtc/servers"
 priv const GUEST_RTC_STATE_PATH: str = "/v1/guest/media/rtc/state"
@@ -46,11 +47,11 @@ priv struct GuestRtcAsk { cut_sound: bool, cut_picture: bool, cut_share: bool = 
 @derive(std.Json)
 priv struct GuestRtcState { flags: u8, sound_term: u64, picture_term: u64, shares: bool, share_term: u64, connected: bool, ended: bool }
 
-priv fn guest_rtc_answer(path: str, req: http.Request) -> str needs { freemix.guest_media.GuestRtc } fails { freemix.protocol.GuestRefusal } {
+priv fn guest_rtc_answer(path: str, req: http.Request) -> str needs { freemix.guest_media.GuestRtc, freemix.web_access.ClientAddress } fails { freemix.protocol.GuestRefusal } {
     let key = guest_media_token(req)?
     if path == GUEST_RTC_PATH {
         let asked = guest_read<GuestRtcOffer>(req)?
-        return std.json.encode(GuestRtcAnswer { answer: freemix.guest_media.GuestRtc.offer(key, asked.offer) catch { e => fail wire_guest_refusal(e) } })
+        return std.json.encode(GuestRtcAnswer { answer: freemix.guest_media.GuestRtc.offer(key, asked.offer, freemix.web_access.ClientAddress.current()) catch { e => fail wire_guest_refusal(e) } })
     }
     if path == GUEST_RTC_SERVERS_PATH {
         // An account at the relay is for a guest with an open link.
@@ -67,7 +68,7 @@ priv fn guest_rtc_answer(path: str, req: http.Request) -> str needs { freemix.gu
     })
 }
 
-priv fn guest_rtc_route(path: str, req: http.Request) -> http.Response needs { freemix.guest_media.GuestRtc } {
+priv fn guest_rtc_route(path: str, req: http.Request) -> http.Response needs { freemix.guest_media.GuestRtc, freemix.web_access.ClientAddress } {
     if guest_blocked(req) is .Some(answer) { return answer }
     match (try guest_rtc_answer(path, req)) { .Ok(body) => guest_json(200, body), .Err(refusal) => guest_refusal(refusal) }
 }
@@ -77,6 +78,9 @@ priv fn guest_rtc_route(path: str, req: http.Request) -> http.Response needs { f
 priv fn open_guest_rtc(launch: GuestLaunch) -> i32 needs { std.sys.Net, std.sys.Env } fails { WebError } {
     let .Some(text) = launch.rtc else { return -1 }
     let .Some(at) = freemix.guest_media.rtc_listen_address(text) else { fail WebError { message: "invalid ${GUEST_RTC_OPTION}" } }
+    if launch.turn_tls is .Some(_) && !(guest_turn_account() is .Some(.Shared { .. })) {
+        fail WebError { message: "${GUEST_RTC_TURN_TLS_OPTION} needs FREEMIX_GUEST_TURN_SECRET, for guests get an account only from it" }
+    }
     if launch.turn is .Some(_) && guest_turn_account() is .None {
         fail WebError { message: "${GUEST_RTC_TURN_OPTION} needs FREEMIX_GUEST_TURN_SECRET, or FREEMIX_GUEST_TURN_USER and FREEMIX_GUEST_TURN_PASSWORD" }
     }
@@ -108,6 +112,9 @@ priv fn take_guest_nat(mut launch: GuestLaunch, name: str, value: str) fails { f
     } else if name == GUEST_RTC_STUN_OPTION {
         if freemix.guest_media.rtc_listen_address(value) is .None { fail talk_option_error("${name} needs the IP address and port of a STUN server") }
         launch.stun = .Some(value.clone())
+    } else if name == GUEST_RTC_TURN_TLS_OPTION {
+        let .Some(at) = freemix.guest_media.rtc_turn_tls_name(value) else { fail talk_option_error("${name} needs the host name of a TURN server, with or without a port") }
+        launch.turn_tls = .Some(at)
     } else {
         if freemix.guest_media.rtc_turn_address(value) is .None { fail talk_option_error("${name} needs the IP address and port of a TURN server, or tcp: and both") }
         launch.turn = .Some(value.clone())
@@ -133,11 +140,18 @@ priv fn guest_rtc_reach(launch: GuestLaunch) -> freemix.guest_media.RtcReach nee
     if launch.turn is .Some(text) && freemix.guest_media.rtc_turn_address(text) is .Some((at, tcp)) && guest_turn_account() is .Some(account) {
         reach.turn = .Some(freemix.guest_media.RtcTurnServer { at, tcp, account: move account })
     }
+    reach.turn_tls = launch.turn_tls.clone()
     move reach
 }
 
+/// Encodes the return pictures for all of them.
+priv fn guest_returns_worker(ending: std.sync.Atomic<bool>)
+    needs { freemix.guest_media.GuestReturns, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.ProcSys } {
+    provide { freemix.process.Processes.Posix } { freemix.guest_media.guest_returns_serve(ending) }
+}
+
 priv fn guest_rtc_worker(raw: i32, launch: GuestLaunch, ending: std.sync.Atomic<bool>)
-    needs { freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys } {
+    needs { freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys } {
     let fd: std.os.Fd = std.os.from_raw(raw)
     provide { freemix.process.Processes.Posix } {
         freemix.guest_media.guest_rtc_serve(move fd, guest_rtc_place(launch.rtc ?? ""), guest_rtc_reach(launch), ending)

@@ -1,0 +1,183 @@
+/// Short messages from the studio to a guest's page over a WebRTC data channel (RFC 8831), so that the page
+/// hears of a change as soon as a packet can tell it.
+///
+/// Only as much SCTP (RFC 9260) as that takes: the browser opens the association, as every browser does, and
+/// the channel is agreed on in advance (`negotiated: true, id: 0`), so it needs no opening either. What the
+/// page sends is acknowledged and dropped. All of it runs inside DTLS, so whoever speaks here is the guest.
+namespace freemix.network
+
+pub const WEBRTC_TELL_PORT: u16 = 5000
+pub const WEBRTC_TELL_MAX_BYTES: u64 = 256
+priv const TELL_WAITING: u64 = 16
+priv const TELL_AGAIN_MS: u64 = 60
+priv const TELL_AGAIN_MOST_MS: u64 = 1_000
+priv const TELL_TRIES: u64 = 20
+priv const TELL_ROOM: u32 = 65_536
+/// WebRTC String.
+priv const TELL_STRING: u32 = 51
+priv const TELL_COOKIE: [u8; 8] = [102, 109, 45, 116, 101, 108, 108, 49]
+
+@derive(Eq)
+priv struct TellMessage { number: u32, order: u16, text: Vec<u8> }
+
+pub struct TellLine {
+    /// Ours, and the guest's.
+    priv tag: u32
+    priv peer: u32
+    priv open: bool
+    priv next: u32
+    priv order: u16
+    /// The last of the guest's in a row.
+    priv heard: u32
+    /// Sent and not acknowledged, or waiting for the association.
+    priv waiting: Vec<TellMessage>
+    priv again_at: u64
+    priv again_ms: u64
+    priv tries: u64
+}
+
+/// `seed` is any number that differs from one connection to the next.
+pub fn TellLine.new(seed: u32) -> TellLine {
+    TellLine { tag: if seed == 0 { 1 } else { seed }, peer: 0, open: false, next: seed, order: 0, heard: 0, waiting: [], again_at: 0, again_ms: TELL_AGAIN_MS, tries: 0 }
+}
+
+pub fn TellLine.open(t: TellLine) -> bool { t.open }
+
+priv fn tell_after(a: u32, b: u32) -> bool { a != b && a.wrapping_sub(b) < 0x8000_0000 }
+
+priv fn tell_packet(tag: u32, chunks: Vec<Vec<u8>>) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_u16_be(WEBRTC_TELL_PORT)
+    b.push_u16_be(WEBRTC_TELL_PORT)
+    b.push_u32_be(tag)
+    b.push_u32_be(0)
+    for c in chunks { b.push_bytes(c.view_of()) }
+    let out = b.into_vec()
+    let sum = std.hash.crc32c(out.view_of())
+    for i in 0..4 { out[8 + i] = ((sum >> (8 * i.to_u32())) & 0xff).to_u8() }
+    out
+}
+
+/// The length without the padding, as the RFC counts it.
+priv fn tell_chunk(kind: u8, flags: u8, body: [u8]) -> Vec<u8> requires body.len <= 60_000 {
+    let b = std.bytes.Bytes.with_capacity(body.len + 8)
+    b.push_byte(kind)
+    b.push_byte(flags)
+    b.push_u16_be((body.len + 4).to_u16())
+    b.push_bytes(body)
+    while b.len() % 4 != 0 { b.push_byte(0) }
+    b.into_vec()
+}
+
+priv fn tell_data(m: TellMessage) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(m.text.len() + 12)
+    b.push_u32_be(m.number)
+    b.push_u16_be(0)
+    b.push_u16_be(m.order)
+    b.push_u32_be(TELL_STRING)
+    b.push_bytes(m.text.view_of())
+    // Whole in one chunk, and in order.
+    tell_chunk(0, 3, b.view_of())
+}
+
+/// Tells the page. Said again until the browser has it. False when too much waits already.
+pub fn TellLine.say(mut t: TellLine, now_ms: u64, text: str) -> (bool, Option<Vec<u8>>) {
+    if text.is_empty() || text.len() > WEBRTC_TELL_MAX_BYTES || t.waiting.len() >= TELL_WAITING { return (false, .None) }
+    let m = TellMessage { number: t.next, order: t.order, text: std.bytes.of_str(text) }
+    t.next = t.next.wrapping_add(1)
+    t.order = t.order.wrapping_add(1)
+    let first = t.waiting.is_empty()
+    let packet: Option<Vec<u8>> = if t.open { .Some(tell_packet(t.peer, [tell_data(m)])) } else { .None }
+    t.waiting.push(m)
+    if first { t.again_at = now_ms + TELL_AGAIN_MS; t.again_ms = TELL_AGAIN_MS; t.tries = 0 }
+    (true, packet)
+}
+
+pub fn TellLine.tick(mut t: TellLine, now_ms: u64) -> Option<Vec<u8>> {
+    if !t.open || t.waiting.is_empty() || now_ms < t.again_at { return .None }
+    t.tries += 1
+    if t.tries > TELL_TRIES {
+        t.open = false
+        t.waiting = []
+        return .None
+    }
+    t.again_ms = std.num.min(t.again_ms * 2, TELL_AGAIN_MOST_MS)
+    t.again_at = now_ms + t.again_ms
+    .Some(tell_packet(t.peer, t.waiting.map { m => tell_data(m) }))
+}
+
+/// Takes one packet from inside DTLS and gives the answer.
+pub fn TellLine.receive(mut t: TellLine, now_ms: u64, bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.len < 16 || bytes.len > 65_535 { return .None }
+    let plain = bytes.to_vec()
+    for i in 0..4 { plain[8 + i] = 0 }
+    if std.bytes.load_u32_le(bytes, 8) != std.hash.crc32c(plain.view_of()) { return .None }
+    let tag = std.bytes.load_u32_be(bytes, 4)
+    let answers: Vec<Vec<u8>> = []
+    let at: u64 = 12
+    let acknowledge = false
+    while at + 4 <= bytes.len {
+        let kind = bytes[at]
+        let size = std.bytes.load_u16_be(bytes, at + 2).to_u64()
+        if size < 4 || at + size > bytes.len { break }
+        let body = bytes[at + 4..at + size]
+        at += (size + 3) / 4 * 4
+        if kind == 1 {
+            // INIT, which carries no tag yet, and may come again.
+            if tag != 0 || t.open || body.len < 16 || std.bytes.load_u32_be(body, 0) == 0 { return .None }
+            t.peer = std.bytes.load_u32_be(body, 0)
+            t.heard = std.bytes.load_u32_be(body, 12).wrapping_sub(1)
+            let b = std.bytes.Bytes.with_capacity(32)
+            b.push_u32_be(t.tag)
+            b.push_u32_be(TELL_ROOM)
+            b.push_u16_be(std.num.max(std.bytes.load_u16_be(body, 10), 1))
+            b.push_u16_be(std.num.max(std.bytes.load_u16_be(body, 8), 1))
+            b.push_u32_be(if t.waiting.is_empty() { t.next } else { t.waiting[0].number })
+            b.push_u16_be(7)
+            b.push_u16_be(12)
+            b.push_bytes(TELL_COOKIE)
+            return .Some(tell_packet(t.peer, [tell_chunk(2, 0, b.view_of())]))
+        }
+        if tag != t.tag || t.peer == 0 { return .None }
+        if kind == 10 {
+            if !std.bytes.eq(body, TELL_COOKIE) { return .None }
+            answers.push(tell_chunk(11, 0, []))
+            if !t.open {
+                t.open = true
+                t.again_at = now_ms
+                t.again_ms = TELL_AGAIN_MS
+                t.tries = 0
+                for m in t.waiting { answers.push(tell_data(m)) }
+            }
+            continue
+        }
+        if !t.open { continue }
+        if kind == 0 && body.len >= 12 {
+            if std.bytes.load_u32_be(body, 0) == t.heard.wrapping_add(1) { t.heard = t.heard.wrapping_add(1) }
+            acknowledge = true
+        } else if kind == 3 && body.len >= 12 {
+            let upto = std.bytes.load_u32_be(body, 0)
+            let before = t.waiting.len()
+            if tell_after(t.next, upto) { t.waiting.retain { m => tell_after(m.number, upto) } }
+            if t.waiting.len() < before {
+                t.tries = 0
+                t.again_ms = TELL_AGAIN_MS
+                t.again_at = now_ms + TELL_AGAIN_MS
+            }
+        } else if kind == 4 {
+            answers.push(tell_chunk(5, 0, body))
+        } else if kind == 6 || kind == 7 {
+            t.open = false
+            t.waiting = []
+            return .None
+        }
+    }
+    if acknowledge {
+        let b = std.bytes.Bytes.with_capacity(12)
+        b.push_u32_be(t.heard)
+        b.push_u32_be(TELL_ROOM)
+        b.push_u32_be(0)
+        answers.push(tell_chunk(3, 0, b.view_of()))
+    }
+    if answers.is_empty() { .None } else { .Some(tell_packet(t.peer, answers)) }
+}

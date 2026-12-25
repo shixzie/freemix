@@ -489,3 +489,51 @@ def view(show, stop):
             len({s[0] for s in seen}), sum(s[2] for s in seen) * 8e-6 / took, sum(s[2] for s in seen) * 8e-6 / took / 32, slow[len(slow) // 2] * 1000, slow[len(slow) * 99 // 100] * 1000, count, target, back + target, target, len(faults), faults[:1]))
     if not seen or len(faults) > 3:
         show.extra["why"] = ["%d viewer faults: %s" % (len(faults), faults[:2])]
+
+
+@scene("gradelayer", "SW-019")
+def grade_layer(show):
+    """The scene of `grade` with its keys and its grade left out: a full-size layer alone."""
+    show.add_scene(30, 2, [{"input": 10}])
+    on_air(show, 30)
+
+
+@scene("gradelayerlinear", "SW-019")
+def grade_layer_linear(show):
+    grade_layer(show)
+    show.options += ["--linear-video"]
+
+
+@scene("gradestill", "SW-019")
+def grade_still(show):
+    """`grade` without keys: the same steps, the same numbers on every frame."""
+    grade(show)
+    for s in show.p["scenes"]:
+        if (s.get("animation") or {}).get("tracks") and any(t["property"] == "grade_exposure" for t in s["animation"]["tracks"]): s["animation"]["tracks"] = []
+
+
+@scene("gradestilllinear", "SW-019")
+def grade_still_linear(show):
+    grade_still(show)
+    show.options += ["--linear-video"]
+
+
+@scene("gradefour", "SW-019")
+def grade_four(show):
+    """Four full-size layers, each with a keyed grade of its own; the upper three let the ones below through."""
+    grade(show)
+    whole = next(s for s in show.p["scenes"] if s["id"]["value"] == 2)
+    first, tracks, look_of = whole["layers"][0], whole["animation"]["tracks"], show.p["grading"]["layers"][0]
+    for n in (2, 3, 4):
+        row = json.loads(json.dumps(first))
+        row.update({"id": {"value": n}, "name": "Layer %d" % n, "z_order": n - 1, "opacity": 200 - 30 * n})
+        row["source"] = {"Input": {"id": {"value": 10 + (n - 1) % 2}}}
+        whole["layers"].append(row)
+        own = json.loads(json.dumps(look_of))
+        own["target"]["layer"]["value"] = n
+        own["source"]["Inline"]["values"]["exposure_millistops"] = 100 + 40 * n
+        show.p["grading"]["layers"].append(own)
+        for t in tracks[:4]:
+            more = json.loads(json.dumps(t))
+            more["layer"]["value"] = n
+            tracks.append(more)

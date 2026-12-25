@@ -83,9 +83,10 @@ priv fn wall_sample(
     let wall = Wall { slot: request.slot, view: wall_view(request.view) }
     let i = wall_index(mut live.walls, wall, true)
     let frame = show.current_frame
-    if live.walls[i].sample is .Some(sample) && sample.frame == frame && sample.revision == revision &&
+    if live.walls[i].sample is .Some(sample) && sample.frame <= frame &&
+        frame - sample.frame < SHED_STEPS[live.shed.step].0 && sample.revision == revision &&
         request.width == sample.width && request.height == sample.height {
-        return .Some(freemix.server.MultiviewPixels { frame, qoi: sample.qoi.clone() })
+        return .Some(freemix.server.MultiviewPixels { frame: sample.frame, qoi: sample.qoi.clone() })
     }
     live.walls[i].sample = .None
     live.video.swap_rasters(mut live.walls[i].rasters)

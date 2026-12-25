@@ -38,6 +38,9 @@ priv struct AdListItem {
     file_frames: Option<u64>
     file_rate: Option<str>
     played_ms: Option<str>
+    /// Its own way in; null is the list's.
+    transition: Option<str>
+    transition_frames: Option<u32>
 }
 
 @derive(std.Json)
@@ -111,13 +114,18 @@ priv fn ad_list_specs(mut out: Vec<AgentSpec>) {
     out.push(ad_list_write("medialists.rename", "Sets the title of an item or clears it. Give title or clear.", [item.clone(),
         agent_param("title", .Text { bytes: freemix.protocol.MAX_MEDIA_LIST_TITLE_BYTES }, "Nonblank title.", true),
         agent_param("clear", .Flag, "True goes back to the file's name.", true)]))
+    let kinds: AgentKind = .Choice(["cut", "fade", "dip", "wipe"])
+    let frames: AgentKind = .Int { low: 1, high: freemix.protocol.MAX_MEDIA_LIST_TRANSITION_FRAMES.to_i64() }
+    out.push(ad_list_write("medialists.setTransition", "Sets how one item comes in, instead of the list's transition. With neither value, goes back to the list's.", [item.clone(),
+        agent_param("transition", kinds.clone(), "How it comes in. Needs transitionFrames.", true),
+        agent_param("transitionFrames", frames.clone(), "Its length in frames. Needs transition.", true)]))
     out.push(ad_list_write("medialists.setOptions", "Replaces every playback option of a list.", [
         agent_param("autoNext", .Flag, "Play on after each item."),
         agent_param("autoFirst", .Flag, "With autoNext, cue the first item after the last one and stop there."),
         agent_param("loopList", .Flag, "Start over after the last item."),
         agent_param("shuffleSeed", .Counter, "Shuffles with this seed. Without it, items play in order.", true),
-        agent_param("transition", .Choice(["cut", "fade", "dip", "wipe"]), "Between items."),
-        agent_param("transitionFrames", .Int { low: 1, high: freemix.protocol.MAX_MEDIA_LIST_TRANSITION_FRAMES.to_i64() }, "Transition length in frames."),
+        agent_param("transition", kinds, "Between items that have none of their own."),
+        agent_param("transitionFrames", frames, "Transition length in frames."),
     ]))
     out.push(agent_spec("medialists.select", "Cues an item now, or starts the active one over. Changes the picture if the list is on air. No undo.",
         .Operator, "media", true, [input, item]))
@@ -166,9 +174,7 @@ priv fn ad_list_index(args: std.json.Value) -> Option<u32> fails { AgentError } 
     .Some(gx_int(args, "index", 0, freemix.protocol.MAX_MEDIA_LIST_ITEMS.to_i64() - 1)?.to_u32())
 }
 
-priv fn ad_list_options(args: std.json.Value) -> freemix.protocol.MediaListOptionsSpec fails { AgentError } {
-    let seed: Option<u64> = .None
-    if agent_has(args, "shuffleSeed") { seed = .Some(agent_counter(args, "shuffleSeed")?) }
+priv fn ad_list_transition(args: std.json.Value) -> freemix.protocol.MediaListTransitionSpec fails { AgentError } {
     let kind: freemix.protocol.MediaListTransitionKind = match agent_text(args, "transition")? {
         "cut" => .Cut,
         "fade" => .Fade,
@@ -176,12 +182,17 @@ priv fn ad_list_options(args: std.json.Value) -> freemix.protocol.MediaListOptio
         "wipe" => .Wipe,
         _ => fail agent_bad("transition"),
     }
+    freemix.protocol.MediaListTransitionSpec {
+        kind, duration_frames: gx_int(args, "transitionFrames", 1, freemix.protocol.MAX_MEDIA_LIST_TRANSITION_FRAMES.to_i64())?.to_u32(),
+    }
+}
+
+priv fn ad_list_options(args: std.json.Value) -> freemix.protocol.MediaListOptionsSpec fails { AgentError } {
+    let seed: Option<u64> = .None
+    if agent_has(args, "shuffleSeed") { seed = .Some(agent_counter(args, "shuffleSeed")?) }
     freemix.protocol.MediaListOptionsSpec {
         auto_next: agent_bool(args, "autoNext")?, auto_first: agent_bool(args, "autoFirst")?, loop_list: agent_bool(args, "loopList")?,
-        shuffle_seed: seed,
-        transition: freemix.protocol.MediaListTransitionSpec {
-            kind, duration_frames: gx_int(args, "transitionFrames", 1, freemix.protocol.MAX_MEDIA_LIST_TRANSITION_FRAMES.to_i64())?.to_u32(),
-        },
+        shuffle_seed: seed, transition: ad_list_transition(args)?,
     }
 }
 
@@ -202,6 +213,11 @@ priv fn ad_list_operation(path: str, args: std.json.Value) -> freemix.protocol.L
             let title: Option<str> = .None
             if agent_has(args, "title") { title = .Some(agent_text(args, "title")?) }
             .Rename { item: gx_id32(args, "item")?, title }
+        },
+        "medialists.setTransition" => {
+            let own: Option<freemix.protocol.MediaListTransitionSpec> = .None
+            if agent_has(args, "transition") || agent_has(args, "transitionFrames") { own = .Some(ad_list_transition(args)?) }
+            .Transition { item: gx_id32(args, "item")?, transition: own }
         },
         "medialists.setOptions" => .Options { options: ad_list_options(args)? },
         "medialists.select" => .Select { item: gx_id32(args, "item")? },
@@ -233,6 +249,11 @@ priv fn ad_list_item(row: freemix.protocol.ListEditRow) -> AdListItem {
     let out = AdListItem {
         item: "${row.item}", index: row.index, order: row.order, label: "Item ${row.item}", has_title: row.title.is_some(),
         mark_in: row.mark_in, mark_out: row.mark_out, file_frames: .None, file_rate: .None, played_ms: agent_wide(row.played_ms),
+        transition: .None, transition_frames: .None,
+    }
+    if row.transition is .Some(own) {
+        out.transition = .Some(own.kind.token())
+        out.transition_frames = .Some(own.duration_frames)
     }
     // `row.label` of an untitled item may be the file's name.
     if row.title is .Some(title) && !ad_path_like(title) { out.label = title.clone() }

@@ -24,6 +24,12 @@ pub enum PhoneAction {
     Dial { target: str, input: Option<u64> }
     /// Telephone keys into the call.
     Press { call: u64, digits: str }
+    /// Whether the keys that this caller presses may set off the armed triggers of the input that carries the voice.
+    /// Off for every new call. Somebody who was not invited needs `anyone` too, which no agent may give.
+    Keys { call: u64, on: bool, anyone: bool }
+    /// Whether the show may hear what the other side sends while it holds the call, which is mostly music. Off for
+    /// every new call.
+    Music { call: u64, on: bool }
 }
 
 pub fn PhoneAction.changes(a: PhoneAction) -> bool { !(a is .Read { .. }) }
@@ -55,8 +61,14 @@ pub struct PhoneCallRow {
     pub live: bool = false
     /// The input asked for: none, waiting, done or refused.
     pub input: str = "none"
+    /// The caller's keys may set off triggers.
+    pub keys: bool = false
+    /// The last keys the caller pressed, oldest first.
+    pub digits: str = ""
     pub held: bool = false
     pub held_there: bool = false
+    /// What they send while they hold the call may be heard.
+    pub music: bool = false
     /// Signalling and sound both, as far as the other side's telephone or phone system.
     pub encrypted: bool = false
     /// pcmu, pcma, opus, or empty before it is agreed.
@@ -74,9 +86,11 @@ pub struct PhoneCallRow {
 pub struct PhoneEventRow {
     pub number: u64
     pub age_ms: u64
-    /// incoming, ringing, talking, held_there, back_there, digit, ended, registered or register_failed.
+    /// incoming, ringing, talking, held_there, back_there, taken_over (another phone goes on with the call), digit, ended, registered or register_failed.
     pub event: str
     pub call: Option<u64> = .None
+    /// The number the caller had among the guests.
+    @std.Json(omit_empty: true) pub guest: Option<u64> = .None
     /// The digit, or why it ended.
     @std.Json(omit_empty: true) pub detail: str = ""
 }
@@ -111,7 +125,7 @@ pub fn PhoneRequest.validate(req: PhoneRequest) fails { WireError } {
     match req.action {
         .Read { .. } => (),
         .Answer { call, input } => if call == 0 || input == .Some(0) { fail bad_phone("call") },
-        .HangUp { call } | .Hold { call, .. } => if call == 0 { fail bad_phone("call") },
+        .HangUp { call } | .Hold { call, .. } | .Keys { call, .. } | .Music { call, .. } => if call == 0 { fail bad_phone("call") },
         .Dial { target, input } => if input == .Some(0) || target.is_empty() || target.len() > MAX_PHONE_TARGET || !printable(target, MAX_PHONE_TARGET) { fail bad_phone("target") },
         .Press { call, digits } => if call == 0 || !valid_phone_digits(digits) { fail bad_phone("digits") },
     }
@@ -138,7 +152,7 @@ pub fn PhoneMessage.validate(m: PhoneMessage) fails { WireError } {
     if m.calls.len() > MAX_PHONE_CALLS || m.events.len() > MAX_PHONE_EVENTS { fail bad_phone("calls") }
     for c in m.calls {
         if c.call == 0 || !statistics_token(c.state, 16) || !statistics_token(c.input, 16) || (!c.codec.is_empty() && !statistics_token(c.codec, 8)) ||
-            !printable(c.name, MAX_PHONE_TEXT) || !printable(c.number, MAX_PHONE_TEXT) { fail bad_phone("calls") }
+            (!c.digits.is_empty() && !valid_phone_digits(c.digits)) || !printable(c.name, MAX_PHONE_TEXT) || !printable(c.number, MAX_PHONE_TEXT) { fail bad_phone("calls") }
     }
     for e in m.events { if !statistics_token(e.event, 20) || !printable(e.detail, 40) { fail bad_phone("events") } }
 }

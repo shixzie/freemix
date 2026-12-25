@@ -3,9 +3,11 @@ namespace freemix_cli_main
 priv const KDT_FILE: str = "/home/op/keymap.json"
 
 priv fn kdt_run(args: Vec<str>) -> CliOutcome needs { std.sys.Fs } {
-    let all: Vec<str> = ["keymap", KDT_FILE]
-    for word in args { all.push(word.clone()) }
-    run_cli(all)
+    provide { freemix.vetting.FileTrial.Off } {
+        let all: Vec<str> = ["keymap", KDT_FILE]
+        for word in args { all.push(word.clone()) }
+        run_cli(all)
+    }
 }
 
 test "keymap: the command line sets, lists, refuses a conflict and removes" {
@@ -36,8 +38,10 @@ test "keymap: the command line sets, lists, refuses a conflict and removes" {
 }
 
 priv fn kdt_agent(file: str, path: str, args: str) -> Result<std.json.Value, AgentError> needs { std.sys.Fs } fails { AgentError } {
-    let value = asw_json(args)?
-    try agent_keys_file(file, path, value)
+    provide { freemix.vetting.FileTrial.Off } {
+        let value = asw_json(args)?
+        try agent_keys_file(file, path, value)
+    }
 }
 
 priv fn kdt_edit(version: str, keys: str, does: str) -> str { "{\"retryKey\":\"${freemix.persistence.sha256_text("${version}${keys}${does}")}\",\"version\":\"${version}\",\"keys\":\"${keys}\",\"does\":\"${does}\"}" }

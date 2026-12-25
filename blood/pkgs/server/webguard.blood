@@ -127,14 +127,6 @@ priv fn web_eq_ignore_case(left: str, right: str) -> bool {
     true
 }
 
-priv fn web_starts_with_ignore_case(text: str, prefix: str) -> bool {
-    if prefix.len() > text.len() {
-        return false
-    }
-    let head: str = text[0..prefix.len()].clone()
-    web_eq_ignore_case(head, prefix)
-}
-
 priv fn is_ipv4_literal(text: str) -> bool {
     let dots: u64 = 0
     let parts: u64 = 1

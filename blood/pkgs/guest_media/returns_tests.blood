@@ -1,0 +1,181 @@
+namespace freemix.guest_media
+
+priv fn rt_key(step: u64) -> ReturnKey { ReturnKey { source: .Program, codec: .Vp8, step: RETURN_LADDER[step] } }
+
+priv fn rt_media(guest: u64, term: u64) -> freemix.guest.LobbyMedia {
+    freemix.guest.LobbyMedia {
+        guest: freemix.guest.GuestId { value: guest }, slot: freemix.guest.GuestSlot { number: 1 }, epoch: 1, talkback: .Off, generation: 1, audio_in: true, video_in: true, audio_term: 1, video_term: 1,
+        return_video: .Program, return_audio: .Master, return_video_term: term, return_audio_term: 1,
+    }
+}
+
+priv fn rt_viewer(guest: u64, term: u64) -> ReturnViewer { ReturnViewer { guest: freemix.guest.GuestId { value: guest }, generation: 1, term } }
+
+priv fn rt_picture(step: u64, at_ms: u64, keyframe: bool, viewers: Vec<ReturnViewer>) -> ReturnPicture {
+    ReturnPicture { key: rt_key(step), at_ms, keyframe, payloads: [[1u8]], viewers: viewers.clone() }
+}
+
+test "guest return: nothing is enlarged, and the steps keep the canvas's shape" {
+    assert return_ladder(1920, 1080).len() == 6 && return_ladder(1280, 720).len() == 5 && return_ladder(640, 360).len() == 2
+    assert return_ladder(1080, 1920).len() == 6 && return_size(RETURN_LADDER[3], 1080, 1920) == (720, 1280)
+    assert return_size(RETURN_LADDER[3], 1920, 1080) == (1280, 720) && return_size(RETURN_LADDER[5], 3840, 2160) == (1920, 1080)
+    assert return_size(RETURN_LADDER[3], 1000, 1000) == (720, 720) && return_size(RETURN_LADDER[0], 1920, 800) == (320, 132)
+    for size in [(1920u64, 1080u64), (1280, 720), (854, 480), (1080, 1920), (2, 2)] { assert return_control(return_ladder(size.0, size.1), 0) is .Some(_) }
+}
+
+test "guest return: a guest begins with a keyframe, keeps the old step until the new one has one, and never goes back" {
+    let s = ReturnSeat.new(.Vp8)
+    let me = rt_media(1, 5)
+    s.follow(.Some(rt_key(3)))
+    assert s.accepts(rt_picture(3, 100, false, [rt_viewer(1, 5)]), me) == (false, true)
+    assert s.accepts(rt_picture(3, 133, true, [rt_viewer(1, 5)]), me) == (true, false)
+    assert s.accepts(rt_picture(3, 166, false, [rt_viewer(1, 5)]), me) == (true, false)
+    // Down a step: the old goes on until the new one's keyframe.
+    s.follow(.Some(rt_key(1)))
+    assert s.accepts(rt_picture(3, 200, false, [rt_viewer(1, 5)]), me) == (true, false) && s.shown() == .Some(rt_key(3))
+    assert s.stamp() == 200
+    // Up or down, an encoder that is a picture or two behind the other gets its turn, and the clock goes on.
+    assert s.accepts(rt_picture(1, 166, false, [rt_viewer(1, 5)]), me) == (false, true)
+    assert s.accepts(rt_picture(1, 166, true, [rt_viewer(1, 5)]), me) == (true, false) && s.shown() == .Some(rt_key(1)) && s.stamp() == 201
+    assert s.accepts(rt_picture(1, 200, false, [rt_viewer(1, 5)]), me) == (true, false) && s.stamp() == 202
+    assert s.accepts(rt_picture(1, 233, false, [rt_viewer(1, 5)]), me) == (true, false) && s.stamp() == 233
+    assert s.accepts(rt_picture(3, 233, false, [rt_viewer(1, 5)]), me) == (false, false)
+    // Something was lost on our side.
+    s.broken()
+    assert s.accepts(rt_picture(1, 266, false, [rt_viewer(1, 5)]), me) == (false, true) && s.accepts(rt_picture(1, 300, true, [rt_viewer(1, 5)]), me) == (true, false)
+}
+
+test "guest return: a picture goes only to who might see it when it was drawn, in that term" {
+    let s = ReturnSeat.new(.Vp8)
+    s.follow(.Some(rt_key(1)))
+    assert s.accepts(rt_picture(1, 100, true, [rt_viewer(2, 5)]), rt_media(1, 5)) == (false, false)
+    assert s.accepts(rt_picture(1, 133, true, [rt_viewer(1, 4)]), rt_media(1, 5)) == (false, false)
+    assert s.accepts(rt_picture(1, 166, true, [rt_viewer(1, 5)]), rt_media(1, 5)) == (true, false)
+    // One they may not see breaks the row: what follows builds on it.
+    assert s.accepts(rt_picture(1, 200, false, [rt_viewer(2, 5)]), rt_media(1, 5)) == (false, false)
+    assert s.accepts(rt_picture(1, 233, false, [rt_viewer(1, 5)]), rt_media(1, 5)) == (false, true)
+    // The return was switched to something else.
+    let away = rt_media(1, 6)
+    away.return_video = .Preview
+    assert s.accepts(rt_picture(1, 266, true, [rt_viewer(1, 6)]), away) == (false, false)
+    s.follow(.None)
+    assert s.shown() is .None && s.accepts(rt_picture(1, 300, true, [rt_viewer(1, 5)]), rt_media(1, 5)) == (false, false)
+}
+
+test "guest return: many lines share few encoders, and everybody gets one of their source and format" {
+    let wishes: Vec<Option<ReturnKey>> = [.None]
+    for i in 0..6 { wishes.push(.Some(rt_key(i))) }
+    let other = rt_key(3)
+    other.codec = .H264
+    wishes.push(.Some(other))
+    let given = return_shares(wishes)
+    let keys: Vec<ReturnKey> = []
+    for g in given { if g is .Some(k) && !keys.contains(k) { keys.push(k) } }
+    assert given[0] is .None && keys.len() == MAX_EASY_ENCODERS + 1 && given[7] == .Some(other)
+    // Those left over get the best that runs and fits their line.
+    assert given[6] == .Some(rt_key(3)) && given[5] == .Some(rt_key(3)) && given[1] == .Some(rt_key(0))
+}
+
+test "guest return: the step follows the line down at once and up one at a time" {
+    let s = ReturnSeat.new(.Vp8)
+    let canvas = (1920u64, 1080u64)
+    assert s.judge(0, (0, 0), .None, 0) == 0 && s.wish(.Program) is .None
+    let _ = s.judge(0, canvas, .None, 0)
+    assert s.wish(.Program) == .Some(rt_key(1)) && s.wish(.None) is .None
+    let at: u64 = 0
+    let ups: Vec<u64> = []
+    let last = rt_key(1)
+    while at < 12_000 {
+        at += 100
+        let _ = s.judge(at, canvas, .Some(5_000_000), 0)
+        if s.wish(.Program) is .Some(k) && k != last { ups.push(at); last = k }
+    }
+    assert last == rt_key(5) && ups.len() == 4 && ups[3] <= 6_000
+    let _ = s.judge(at + 100, canvas, .Some(700_000), 0)
+    assert s.wish(.Program) == .Some(rt_key(1))
+}
+
+priv fn rt_draws(desk: ReturnDesk) {
+    provide { GuestReturns.On(desk) } {
+        let ana = freemix.guest.GuestId { value: 1 }
+        assert desk.asks(1920, 1080, 0).draw.is_empty() && GuestReturns.canvas() == (1920, 1080)
+        GuestReturns.watch([rt_key(1), rt_key(0)], [ana])
+        let first = desk.asks(1920, 1080, 100)
+        assert first.draw == [ReturnAsk { source: .Program, long: 640, short: 360, rate: 30 }] && first.guests == [ana]
+        GuestReturns.watch([rt_key(2), rt_key(5)], [ana])
+        assert desk.asks(1920, 1080, 200).draw[0].long == 1920
+        GuestReturns.watch([rt_key(1)], [ana])
+        assert desk.asks(1920, 1080, 300).draw[0].long == 1920 && desk.asks(1920, 1080, 10_300).draw[0].long == 1280
+        assert desk.asks(1920, 1080, 20_400).draw[0].long == 640
+        GuestReturns.watch([], [])
+        assert desk.asks(1920, 1080, 20_500).draw.is_empty()
+    }
+}
+
+test "guest return: the show draws a source once, larger at once and smaller after a while" {
+    let desk = ReturnDesk.new()
+    rt_draws(desk)
+    ReturnDesk.release(move desk)
+}
+
+priv fn rt_drawn(source: freemix.guest.ReturnVideoSelection, at_ms: u64) -> ReturnDrawn {
+    ReturnDrawn { source, at_ms, width: 1, height: 1, rgba: [1u8, 2, 3, 255], viewers: [] }
+}
+
+priv fn rt_queue(desk: ReturnDesk) {
+    provide { GuestReturns.On(desk) } {
+        assert desk.offer(rt_drawn(.Program, 1)) && desk.offer(rt_drawn(.Preview, 1)) && desk.offer(rt_drawn(.Program, 2))
+        assert !desk.offer(rt_drawn(.Program, 3)) && desk.tallies().dropped == 1
+        let got: Vec<(bool, u64)> = []
+        while GuestReturns.next(0) is .Some(d) { got.push((d.source == .Program, d.at_ms)) }
+        assert got == [(false, 1), (true, 2), (true, 3)]
+    }
+}
+
+test "guest return: a newer picture takes the place of the oldest of its source, and that is counted" {
+    let desk = ReturnDesk.new()
+    rt_queue(desk)
+    ReturnDesk.release(move desk)
+}
+
+priv fn rt_encode(desk: ReturnDesk) needs { std.test.Asserts, freemix.process.Processes, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    provide { GuestReturns.On(desk) } {
+        if !gm_ffmpeg() { return }
+        let all = ReturnEncoders.new()
+        let two: Vec<ReturnViewer> = [rt_viewer(1, 5), rt_viewer(2, 7)]
+        GuestReturns.watch([rt_key(1), rt_key(0)], [])
+        let seen: Vec<ReturnPicture> = []
+        let wished_at: u64 = 0
+        let started = std.sys.Clock.now() / 1_000_000
+        let n: u64 = 0
+        while std.sys.Clock.now() / 1_000_000 < started + 20_000 {
+            let now = std.sys.Clock.now() / 1_000_000
+            let shade: Vec<u8> = Vec.filled<u8>(640 * 360 * 4, (n * 3 % 250).to_u8())
+            let _ = desk.offer(ReturnDrawn { source: .Program, at_ms: now, width: 640, height: 360, rgba: shade, clear: true, viewers: two.clone() })
+            n += 1
+            for _ in 0..8 {
+                let _ = all.step(std.sys.Clock.now() / 1_000_000, 4)
+                for p in move GuestReturns.take() { seen.push(move p) }
+            }
+            if seen.len() > 20 && wished_at == 0 { wished_at = now; GuestReturns.keyframe(rt_key(1)) }
+            let large = seen.filter { p => p.key == rt_key(1) }
+            if large.len() > 1 && (large[1..].any { p => p.keyframe }) && (seen.any { p => p.key == rt_key(0) && p.at_ms > wished_at }) && wished_at > 0 { break }
+        }
+        assert all.len() == 2
+        for step in [0u64, 1] {
+            let mine = seen.filter { p => p.key == rt_key(step) }
+            assert mine.len() > 3 && mine[0].keyframe && mine[0].viewers == two
+            for i in 1..mine.len() { assert mine[i].at_ms > mine[i - 1].at_ms }
+            let keyframes: u64 = 0
+            for p in mine { if p.keyframe { keyframes += 1 } }
+            assert keyframes == step + 1
+        }
+        all.close()
+    }
+}
+
+test "guest return: one encoder serves all who get the same, with a keyframe on request" {
+    let desk = ReturnDesk.new()
+    provide { GuestRig } { provide { freemix.process.Processes.Posix } { rt_encode(desk) } }
+    ReturnDesk.release(move desk)
+}

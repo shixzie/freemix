@@ -1,7 +1,7 @@
 namespace freemix.routing
 
 pub const PRODUCTION_CLOCK_USAGE: str = "clock list | zones | refresh ZONE... | timecode off|OPTION... | start|pause|reset|remove ID | set|adjust ID TIME | add KIND NAME [OPTION...] | edit ID KIND NAME [OPTION...]"
-pub const PRODUCTION_CLOCK_OPTION_USAGE: str = "KIND = up|down|day|media|until|since|replay|rec. TIME = [-][[H:]M:]S[.mmm]. OPTION = from=TIME (up, down), to=TIME (up), overrun (up, down), utc=+HH:MM or zone=Europe/Madrid (day), zone=ZONE and at=[YYYY-MM-DDT]HH:MM[:SS] (until, since), overrun (until with a date), deck=a|b and left (replay), recorder=1|2|iso (rec), input=ID (media, else Program), format=hms|hms.t|ms|hm|12h"
+pub const PRODUCTION_CLOCK_OPTION_USAGE: str = "KIND = up|down|day|media|until|since|replay|rec|stream. TIME = [-][[H:]M:]S[.mmm]. OPTION = from=TIME (up, down), to=TIME (up), overrun (up, down), utc=+HH:MM or zone=Europe/Madrid (day), zone=ZONE and at=[YYYY-MM-DDT]HH:MM[:SS] (until, since), overrun (until with a date), deck=a|b and left (replay), recorder=1|2|iso (rec), target=ID (stream), input=ID (media, else Program), format=hms|hms.t|ms|hm|12h"
 
 @derive(Eq, Show)
 pub enum ClockDeskAction {
@@ -83,7 +83,7 @@ priv fn clock_offset(text: str) -> i32 fails { Usage } {
 priv fn clock_define(clock: Option<u64>, args: [str]) -> ClockDeskAction fails { Usage } {
     if args.len() < 2 { fail problem(PRODUCTION_CLOCK_USAGE) }
     let what = args[0].clone()
-    if !(["up", "down", "day", "media", "until", "since", "replay", "rec"].any { w => w == what }) { fail problem(PRODUCTION_CLOCK_USAGE) }
+    if !(["up", "down", "day", "media", "until", "since", "replay", "rec", "stream"].any { w => w == what }) { fail problem(PRODUCTION_CLOCK_USAGE) }
     let from: Option<i64> = .None
     let to: Option<i64> = .None
     let overrun = false
@@ -95,6 +95,7 @@ priv fn clock_define(clock: Option<u64>, args: [str]) -> ClockDeskAction fails {
     let deck: Option<u8> = .None
     let left = false
     let recorder = ""
+    let stream: Option<u64> = .None
     let timer = what == "up" || what == "down"
     let target = what == "until" || what == "since"
     for word in args[2..] {
@@ -120,6 +121,7 @@ priv fn clock_define(clock: Option<u64>, args: [str]) -> ClockDeskAction fails {
                 if !(["1", "2", "iso"].any { w => w == value }) { fail problem("recorder must be 1, 2 or iso") }
                 recorder = value
             },
+            "target" if what == "stream" && stream.is_none() => stream = .Some(positive(value, "stream target")?),
             "utc" if what == "day" && utc.is_none() && zone.is_none() => utc = .Some(clock_offset(value)?),
             "input" if what == "media" && input.is_none() => input = .Some(input_id(value)?),
             "format" if format.is_none() => {
@@ -137,6 +139,7 @@ priv fn clock_define(clock: Option<u64>, args: [str]) -> ClockDeskAction fails {
         },
         "replay" => .ReplayDeck { deck, remaining: left },
         "rec" => match recorder { "iso" => .IsoTake, "2" => .Recorder { slot: 2 }, _ => .Recorder { slot: 1 } },
+        "stream" => .Stream { target: stream ?? 1 },
         "up" => .CountUp { preset_ms: from ?? 0, limit_ms: to, overrun },
         "down" => .CountDown { preset_ms: from ?? 0, overrun },
         "day" => .TimeOfDay { utc_offset_minutes: utc ?? 0 },
@@ -181,11 +184,11 @@ pub fn production_clocks_text(rows: [freemix.protocol.ClockDeskRow]) -> str {
         let kind = match d.kind {
             .CountUp { .. } => "up", .CountDown { .. } => "down", .TimeOfDay { .. } => "day", .MediaRemaining { .. } => "media",
             .ZoneTime { .. } => "day", .ZoneTarget { up, .. } => if up { "since" } else { "until" }, .ReplayDeck { .. } => "replay",
-            .Recorder { .. } | .IsoTake => "rec",
+            .Recorder { .. } | .IsoTake => "rec", .Stream { .. } => "stream",
         }
         let place = match d.kind {
             .ZoneTime { zone } => " ${zone}", .ZoneTarget { zone, at, .. } => " ${at.text()} ${zone}",
-            .Recorder { slot } => " ${slot}", .IsoTake => " iso", _ => "",
+            .Recorder { slot } => " ${slot}", .IsoTake => " iso", .Stream { target } => " ${target}", _ => "",
         }
         let past = if row.expired && !(row.state is .Expired) { ", past its end" } else { "" }
         out.push("clock ${d.clock} ${d.name} [${kind}${place}] ${row.text} ${row.state.token()}${past}\n")

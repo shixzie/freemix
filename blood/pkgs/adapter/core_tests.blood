@@ -130,3 +130,29 @@ test "adapter: a device's picture becomes the show's opaque RGBA8 in every forma
     assert shown[0..4].to_vec() == [255u8, 255, 255, 255].to_vec() && shown[28..32].to_vec() == [0u8, 0, 0, 255].to_vec()
     assert (try adapter_ready(c, bgra.clone())).is_err()
 }
+
+test "adapter: a pipe that is never empty still carries one report behind the picture, and never a pile of them" {
+    let a = AdapterCore {}
+    let h = act_running(.Capture, mut a)?
+    a.status.signal = true
+    for n in 1..6u64 {
+        assert a.capture(freemix.io.bridge_sim_frame(act_config(), n)?)?
+        // Nobody reads for two periods.
+        a.report(n * ADAPTER_REPORT_NS * 2)?
+        a.report(n * ADAPTER_REPORT_NS * 2 + ADAPTER_REPORT_NS + 1)?
+        let sent = 0u64
+        while !a.peer.outbox.is_empty() && sent < 100_000 {
+            let part = a.peer.outbox.next()
+            let from = h.reader.filled
+            let k = std.num.min<u64>(part.len(), h.reader.buffer.len() - from)
+            for i in 0..k { h.reader.buffer[from + i] = part[i] }
+            a.peer.outbox.sent(k)
+            sent += k
+            let .Some(record) = h.reader.advance(k)? else { continue }
+            let _ = h.receive(move record)?
+        }
+        assert h.status.presented == n && h.status.signal
+        // Picture, sound and tail, then one status: two headers.
+        assert sent < 32 + 32 + 32 + 40 + 1920 * 8 + 28
+    }
+}

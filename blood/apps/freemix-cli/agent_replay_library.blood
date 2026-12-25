@@ -38,6 +38,21 @@ priv fn agent_replay_library_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("replay.setMainAngle", "Choose the angle that an event plays unless another is asked for.", .Replay, "replay", true, [
         agent_param("event", .Id, "Event ID from replay.events."), agent_param("angle", .Id, "Input ID among the event's angles."),
     ]))
+    out.push(agent_spec("replay.setAngles", "Choose the angles that an event plays one after the other. The first is its main angle.", .Replay, "replay", true, [
+        agent_param("event", .Id, "Event ID from replay.events."), agent_param("angles", .Array { limit: freemix.protocol.MAX_REPLAY_ANGLES }, "Input IDs among the event's angles, in order."),
+    ]))
+    out.push(agent_spec("replay.setAngleText", "Set the text of one angle of an event, or clear it with an empty one.", .Replay, "replay", true, [
+        agent_param("event", .Id, "Event ID from replay.events."), agent_param("angle", .Id, "Input ID among the event's angles."),
+        agent_param("text", .Text { bytes: freemix.protocol.MAX_REPLAY_EVENT_NAME_BYTES }, "The new text."),
+    ]))
+    out.push(agent_spec("replay.copyEvent", "Make a second event with the same angles, over the same time or other frames that are still recorded.", .Replay, "replay", true, [
+        agent_param("event", .Id, "Event ID from replay.events."), agent_param("in_frame", .Counter, "First frame, counted as in replay.events. Give both or none.", true),
+        agent_param("out_frame", .Counter, "One past the last frame.", true),
+    ]))
+    out.push(agent_spec("replay.retimeEvent", "Move the in and out points of an event. Every angle must be recorded over all of it.", .Replay, "replay", true, [
+        agent_param("event", .Id, "Event ID from replay.events."), agent_param("in_frame", .Counter, "First frame, counted as in replay.events."),
+        agent_param("out_frame", .Counter, "One past the last frame."),
+    ]))
     out.push(agent_spec("replay.addBin", "Add an empty bin for events and reels.", .Replay, "replay", true, [name.clone()]))
     out.push(agent_spec("replay.renameBin", "Rename a bin.", .Replay, "replay", true, [bin.clone(), name]))
     out.push(agent_spec("replay.deleteBin", "Delete a bin. Its events and reels stay, and reels.undo brings it back.", .Replay, "replay", true, [bin.clone()]))
@@ -124,6 +139,10 @@ priv fn agent_replay_filter(args: std.json.Value) -> freemix.protocol.ReplayEven
     f
 }
 
+priv fn agent_replay_frames(args: std.json.Value) -> freemix.protocol.ReplayFrames fails { AgentError } {
+    freemix.protocol.ReplayFrames { in_frame: agent_counter(args, "in_frame")?, out_frame: agent_counter(args, "out_frame")? }
+}
+
 /// `.None` if `path` is another method.
 priv fn agent_library_change(path: str, args: std.json.Value) -> Option<freemix.protocol.ReplayOperation> fails { AgentError } {
     let change: freemix.protocol.ReplayLibraryChange = match path {
@@ -143,6 +162,10 @@ priv fn agent_library_change(path: str, args: std.json.Value) -> Option<freemix.
             }
         }
         "replay.setMainAngle" => .MainAngle { event: agent_replay_u32(args, "event")?, angle: agent_replay_input(args, "angle")? },
+        "replay.setAngles" => .Angles { event: agent_replay_u32(args, "event")?, angles: agent_ids(args, "angles", freemix.protocol.MAX_REPLAY_ANGLES)?.map { x => freemix.protocol.WireInputId { value: x } } },
+        "replay.setAngleText" => .AngleText { event: agent_replay_u32(args, "event")?, angle: agent_replay_input(args, "angle")?, text: agent_text(args, "text")? },
+        "replay.copyEvent" => .Copy { event: agent_replay_u32(args, "event")?, range: if agent_has(args, "in_frame") || agent_has(args, "out_frame") { .Some(agent_replay_frames(args)?) } else { .None } },
+        "replay.retimeEvent" => .Retime { event: agent_replay_u32(args, "event")?, range: agent_replay_frames(args)? },
         "replay.addBin" => .AddBin { name: agent_text(args, "name")? },
         "replay.renameBin" => .RenameBin { bin: agent_replay_u32(args, "bin")?, name: agent_text(args, "name")? },
         "replay.deleteBin" => .DeleteBin { bin: agent_replay_u32(args, "bin")? },

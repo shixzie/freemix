@@ -124,7 +124,7 @@ pub fn SrtUrlOptions.parse(url: str) -> SrtUrlOptions fails { SrtUrlError } {
     if url.len() > SRT_MAX_URL_BYTES { fail SrtUrlError.TooLong }
     if !srt_str_printable(url) { fail SrtUrlError.InvalidCharacter }
     if !url.starts_with("srt://") { fail SrtUrlError.UnsupportedScheme }
-    let rest = url[6..].clone()
+    let rest = freemix.types.text_from(url, 6)
     let authority: str = rest.clone()
     let query: Option<str> = .None
     if rest.contains("?") {

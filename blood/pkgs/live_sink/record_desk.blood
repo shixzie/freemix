@@ -1,0 +1,439 @@
+namespace freemix.live_sink
+
+// Managed recordings away from the clock of the show. The owner of the sinks cuts FFmpeg's output into whole
+// fragments and leaves them here with their sound; `record_worker` does everything that touches a disk. Each
+// recording is an ordered queue that belongs to one worker at a time, and so does each disk: one that has
+// stopped answering holds up nothing but its own recordings.
+
+/// What a recording may have waiting for its disk. Past either of the two, whole fragments are left out.
+pub const RECORD_BEHIND_S: u64 = 10
+pub const RECORD_BEHIND_BYTES: u64 = 134_217_728
+/// Disks that are written at once.
+pub const RECORD_WORKERS: u64 = 4
+priv const RECORD_GAPS: u64 = 256
+priv const KNOWN_DISKS: u64 = 64
+
+/// Frames that never reached the disk, after the first `after` frames of the recording.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RecordGap {
+    pub after: u64
+    pub frames: u64
+}
+
+/// Why a recording could not begin or go on.
+@derive(Copy, Eq, Show)
+pub enum RecordTrouble {
+    /// The file is there already and was left alone.
+    Exists
+    /// Another recording has it.
+    Locked
+    /// The directory is there and takes no files.
+    NoPermission
+    /// Neither directory is there.
+    Refused
+    DiskFull
+    /// A write was refused.
+    Write
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecordView {
+    /// The files are open. Until then a start can still be refused.
+    pub open: bool = false
+    pub trouble: Option<RecordTrouble> = .None
+    pub ended: bool = false
+    /// Closed, indexed and listed, with everything that was handed over.
+    pub whole: bool = false
+    pub backup: bool = false
+    pub switches: u64 = 0
+    /// Synced to the disk.
+    pub frames: u64 = 0
+    pub bytes: u64 = 0
+    pub lost: u64 = 0
+    /// Handed over and not synced yet.
+    pub waiting_frames: u64 = 0
+    pub waiting_bytes: u64 = 0
+}
+
+/// One fragment, or the head of the movie, with the sound of each of its frames.
+pub struct RecordPiece {
+    priv unit: freemix.record.Fmp4Unit
+    priv sound: Vec<Vec<u8>> = []
+    priv tracks: Vec<freemix.record.Fmp4TrackInfo> = []
+    /// Left out right before this one.
+    priv lost: u64 = 0
+    priv hush: u64 = 0
+}
+
+priv fn piece_bytes(p: RecordPiece) -> u64 {
+    let n = p.unit.bytes.len()
+    for s in p.sound { n += s.len() }
+    n
+}
+
+pub enum RecordTask {
+    Open { spec: SinkSpec, plan: RecordPlan }
+    Piece(RecordPiece)
+    /// `whole` if nothing was cut off. `lost` frames came after the last piece.
+    Close { whole: bool, lost: u64 }
+}
+
+/// A task with the recording that it is for. Whoever holds it is the only one who touches the files.
+pub struct RecordTurn {
+    pub id: u64
+    priv task: RecordTask
+    priv writer: Option<RecordWriter> = .None
+    priv view: RecordView = RecordView {}
+    priv disk: Option<u64> = .None
+    priv outputs: Vec<str> = []
+}
+
+/// Every call but `next` takes one short lock and never waits for a disk.
+pub shareable service RecordDesk default RecordDesk.Off {
+    /// Whether workers write. Otherwise the owner of the sinks does, on its own time.
+    fn on() -> bool
+    fn begin(spec: SinkSpec, plan: RecordPlan) -> u64
+    fn give(id: u64, move piece: RecordPiece)
+    fn finish(id: u64, whole: bool, lost: u64)
+    fn look(id: u64) -> RecordView
+    fn outputs(id: u64) -> Vec<str>
+    /// Nobody asks for it again. What was handed over is still written.
+    fn leave(id: u64)
+    /// Waits. False once the desk is closed.
+    fn wait() -> bool
+    fn next() -> Option<RecordTurn>
+    fn back(move turn: RecordTurn)
+    /// The process ends. Work that has not been begun stays undone; the next launch mends those files.
+    fn close()
+}
+
+pub layer RecordDesk.Off: RecordDesk {
+    fn on() -> bool { false }
+    fn begin(_spec: SinkSpec, _plan: RecordPlan) -> u64 { 0 }
+    fn give(_id: u64, move piece: RecordPiece) { let _ = piece }
+    fn finish(_id: u64, _whole: bool, _lost: u64) {}
+    fn look(_id: u64) -> RecordView { RecordView { ended: true } }
+    fn outputs(_id: u64) -> Vec<str> { [] }
+    fn leave(_id: u64) {}
+    fn wait() -> bool { false }
+    fn next() -> Option<RecordTurn> { .None }
+    fn back(move turn: RecordTurn) { let _ = turn }
+    fn close() {}
+}
+
+priv struct RecordPost {
+    id: u64
+    folder: str
+    disk: Option<u64> = .None
+    tasks: std.VecDeque<RecordTask> = std.VecDeque.new()
+    writer: Option<RecordWriter> = .None
+    busy: bool = false
+    left: bool = false
+    view: RecordView = RecordView {}
+    outputs: Vec<str> = []
+}
+
+priv struct RecordBoard {
+    last: u64 = 0
+    posts: Vec<RecordPost> = []
+    /// Which disk a directory was found on.
+    known: Vec<(str, u64)> = []
+    /// Where the search for work begins, so that no recording waits for all the others.
+    turn: u64 = 0
+    closed: bool = false
+}
+
+priv fn record_board() -> std.sync.Mutex<RecordBoard> { std.sync.Mutex.new(RecordBoard {}) }
+priv fn record_wake() -> std.sync.Channel<u8> { std.sync.Channel.new<u8>(RECORD_WORKERS) }
+priv fn release_record_wake(move wake: std.sync.Channel<u8>) { std.sync.Channel.release(move wake) }
+
+priv fn same_disk(a: RecordPost, b: RecordPost) -> bool {
+    if a.disk is .Some(x) && b.disk is .Some(y) { x == y } else { a.folder == b.folder }
+}
+
+priv fn task_size(task: RecordTask) -> (u64, u64) {
+    if task is .Piece(p) { (p.unit.video_frames, piece_bytes(p)) } else { (0u64, 0u64) }
+}
+
+/// The first task of a recording whose disk nobody writes to.
+priv fn board_next(mut b: RecordBoard) -> Option<RecordTurn> {
+    let n = b.posts.len()
+    for k in 0..n {
+        let i = (b.turn + k) % n
+        if b.posts[i].busy || b.posts[i].tasks.is_empty() { continue }
+        let taken = false
+        for j in 0..n { if j != i && b.posts[j].busy && same_disk(b.posts[i], b.posts[j]) { taken = true } }
+        if taken { continue }
+        let .Some(task) = b.posts[i].tasks.pop_front() else { continue }
+        b.posts[i].busy = true
+        b.turn = i + 1
+        return .Some(RecordTurn {
+            id: b.posts[i].id, task: move task, writer: b.posts[i].writer.take(), view: b.posts[i].view, disk: b.posts[i].disk,
+        })
+    }
+    .None
+}
+
+priv fn board_back(mut b: RecordBoard, move turn: RecordTurn) {
+    let id = turn.id
+    let (frames, bytes) = task_size(turn.task)
+    let opened = turn.task is .Open { .. }
+    for i in 0..b.posts.len() {
+        if b.posts[i].id != id { continue }
+        let frames_left = b.posts[i].view.waiting_frames.saturating_sub(frames)
+        let bytes_left = b.posts[i].view.waiting_bytes.saturating_sub(bytes)
+        b.posts[i].view = turn.view
+        b.posts[i].view.waiting_frames = frames_left
+        b.posts[i].view.waiting_bytes = bytes_left
+        b.posts[i].disk = turn.disk
+        b.posts[i].busy = false
+        if opened && turn.disk is .Some(disk) && b.known.len() < KNOWN_DISKS {
+            let folder = b.posts[i].folder.clone()
+            if !(b.known.any { k => k.0 == folder }) { b.known.push((move folder, disk)) }
+        }
+        if turn.view.ended {
+            b.posts[i].outputs = turn.outputs.clone()
+            b.posts[i].tasks.clear()
+            if b.posts[i].left { let _ = b.posts.try_remove(i) }
+        } else {
+            b.posts[i].writer = turn.writer.take()
+        }
+        return
+    }
+}
+
+pub layer RecordDesk.Live: RecordDesk {
+    let board: std.sync.Mutex<RecordBoard> = record_board()
+    let bell: std.sync.Channel<u8> = record_wake()
+    defer release_record_wake(move bell)
+
+    fn on() -> bool { board.with { mut b => !b.closed } }
+
+    fn begin(spec: SinkSpec, plan: RecordPlan) -> u64 {
+        let folder = if spec.target is .File { path, .. } { std.path.parent(path) ?? "/" } else { "/" }
+        let task = RecordTask.Open { spec: spec.clone(), plan: plan.clone() }
+        let id = board.with { mut b =>
+            b.last += 1
+            let post = RecordPost { id: b.last, folder: folder.clone() }
+            for k in b.known { if k.0 == folder { post.disk = .Some(k.1) } }
+            post.tasks.push_back(move task)
+            b.posts.push(move post)
+            b.last
+        }
+        let _ = bell.try_send(1)
+        id
+    }
+
+    fn give(id: u64, move piece: RecordPiece) {
+        let frames = piece.unit.video_frames
+        let bytes = piece_bytes(piece)
+        let task: Option<RecordTask> = .Some(.Piece(move piece))
+        board.with { mut b =>
+            for i in 0..b.posts.len() {
+                if b.posts[i].id != id || b.posts[i].view.ended { continue }
+                b.posts[i].view.waiting_frames += frames
+                b.posts[i].view.waiting_bytes += bytes
+                if task.take() is .Some(t) { b.posts[i].tasks.push_back(move t) }
+                break
+            }
+        }
+        let _ = bell.try_send(1)
+    }
+
+    fn finish(id: u64, whole: bool, lost: u64) {
+        board.with { mut b =>
+            for p in mut b.posts { if p.id == id && !p.view.ended { p.tasks.push_back(.Close { whole, lost }) } }
+        }
+        let _ = bell.try_send(1)
+    }
+
+    fn look(id: u64) -> RecordView {
+        board.with { mut b =>
+            let out = RecordView { ended: true }
+            for p in b.posts { if p.id == id { out = p.view } }
+            out
+        }
+    }
+
+    fn outputs(id: u64) -> Vec<str> {
+        board.with { mut b =>
+            let out: Vec<str> = []
+            for p in b.posts { if p.id == id { out = p.outputs.clone() } }
+            out
+        }
+    }
+
+    fn leave(id: u64) {
+        board.with { mut b =>
+            for i in 0..b.posts.len() {
+                if b.posts[i].id != id { continue }
+                if b.posts[i].view.ended { let _ = b.posts.try_remove(i) } else { b.posts[i].left = true }
+                break
+            }
+        }
+    }
+
+    fn wait() -> bool { (try bell.recv()).is_ok() && board.with { mut b => !b.closed } }
+
+    fn next() -> Option<RecordTurn> {
+        board.with { mut b => if b.closed { Option<RecordTurn>.None } else { board_next(mut b) } }
+    }
+
+    fn back(move turn: RecordTurn) {
+        board.with { mut b => board_back(mut b, move turn) }
+        // What waited for this disk can go on, and this worker may be busy elsewhere by then.
+        let _ = bell.try_send(1)
+    }
+
+    fn close() {
+        board.with { mut b => { b.closed = true } }
+        std.sync.Channel.close(bell)
+    }
+}
+
+priv fn trouble_of(error: SinkError, spec: SinkSpec, plan: RecordPlan) -> RecordTrouble needs { std.sys.Fs, Volume } {
+    match error {
+        .Exists { .. } => .Exists,
+        .InvalidSpec { .. } => .Locked,
+        _ => {
+            let folder = if spec.target is .File { path, .. } { std.path.parent(path) ?? "/" } else { "/" }
+            if Volume.available(folder) is .Some(free) && free < plan.minimum_free { .DiskFull }
+            else if absent(folder) { .Refused } else { .NoPermission }
+        }
+    }
+}
+
+priv fn show_writer(mut turn: RecordTurn, w: RecordWriter) {
+    turn.view.open = true
+    turn.view.backup = w.backup
+    turn.view.switches = w.switches
+    turn.view.frames = w.frames
+    turn.view.bytes = w.bytes
+    turn.view.lost = w.lost
+    if w.active is .Some(which) { turn.disk = .Some(w.roots[which].id.dev) }
+}
+
+/// Does one task. Everything that can wait for a disk is in here.
+priv fn run_record_turn(mut turn: RecordTurn) needs { std.sys.Fs, Volume } {
+    let held = turn.writer.take()
+    if turn.task is .Open { spec, plan } {
+        match (try start_record(spec, plan)) {
+            .Ok(w) => {
+                show_writer(mut turn, w)
+                turn.writer = .Some(move w)
+            },
+            .Err(error) => {
+                turn.view.trouble = .Some(trouble_of(error, spec, plan))
+                turn.view.ended = true
+            },
+        }
+        return
+    }
+    let .Some(w) = held else {
+        turn.view.ended = true
+        return
+    }
+    let good = turn.view.trouble is .None
+    let over = false
+    if turn.task is .Piece(piece) {
+        if good { good = write_piece(mut w, piece) }
+    } else if turn.task is .Close { whole, lost } {
+        over = true
+        // The last interval has no key frame after it.
+        if good { good = commit_pieces(mut w) }
+        if lost > 0 { note_gap(mut w, lost, 0) }
+        w.complete = whole
+        turn.view.whole = finish_record(mut w) && good
+        for o in w.outputs { turn.outputs.push(o.path.clone()) }
+    }
+    if !good && turn.view.trouble is .None { turn.view.trouble = .Some(if w.full { .DiskFull } else { .Write }) }
+    show_writer(mut turn, w)
+    turn.view.ended = over
+    if !over { turn.writer = .Some(move w) }
+}
+
+/// One of `RECORD_WORKERS`. It ends when the desk is closed.
+pub fn record_worker() needs { RecordDesk, std.sys.Fs, Volume } {
+    while RecordDesk.wait() {
+        while RecordDesk.next() is .Some(turn) {
+            run_record_turn(mut turn)
+            RecordDesk.back(move turn)
+        }
+    }
+}
+
+/// The half that stays with the sink: the parser of the stream, the sound that waits for its fragment, and
+/// the decision to leave fragments out.
+priv struct RecordFeed {
+    id: u64
+    wav: bool
+    /// Frames that make up `RECORD_BEHIND_S`.
+    limit: u64
+    framer: freemix.record.Fmp4Framer = freemix.record.Fmp4Framer {}
+    pcm: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    held: u64 = 0
+    /// Fragments are being left out, until there is room again and one starts with a key frame.
+    skipping: bool = false
+    lost: u64 = 0
+    hush: u64 = 0
+    lost_total: u64 = 0
+    /// The last word has been given; the writer has it all.
+    closed: bool = false
+}
+
+priv fn record_feed(id: u64, spec: SinkSpec) -> RecordFeed {
+    RecordFeed { id, wav: spec.target is .File { wav: .Some(_), .. }, limit: std.num.max<u64>(1, RECORD_BEHIND_S * spec.fps_num / spec.fps_den) }
+}
+
+/// Whether a fragment goes to the writer, from what is waiting there.
+priv fn feed_takes(mut f: RecordFeed, view: RecordView, frames: u64, bytes: u64, key: bool) -> bool {
+    if f.skipping {
+        // Half of it has to be free again, or a slow disk would make a gap of every other fragment.
+        if !key || view.waiting_frames * 2 > f.limit || view.waiting_bytes * 2 > RECORD_BEHIND_BYTES { return false }
+        f.skipping = false
+    }
+    // One fragment is always taken, however large.
+    if view.waiting_frames > 0 && (view.waiting_frames + frames > f.limit || view.waiting_bytes + bytes > RECORD_BEHIND_BYTES) {
+        f.skipping = true
+    }
+    !f.skipping
+}
+
+/// Fails if the stream is not one that a recording can take.
+priv fn feed_record(mut f: RecordFeed, data: [u8]) needs { RecordDesk } fails { freemix.record.RecError } {
+    f.framer.append(data)?
+    loop {
+        let .Some(unit) = f.framer.next()? else { return }
+        let .Some(fragment) = unit.fragment.clone() else {
+            RecordDesk.give(f.id, RecordPiece { unit: move unit, tracks: f.framer.tracks.clone() })
+            continue
+        }
+        let sound: Vec<Vec<u8>> = []
+        let size = unit.bytes.len()
+        let quiet = 0u64
+        if f.wav {
+            for _ in 0..unit.video_frames {
+                let .Some(samples) = f.pcm.pop_front() else { fail freemix.record.RecError.Corrupt { offset: 0, detail: "a picture came without its sound" } }
+                f.held -= samples.len()
+                quiet += samples.len()
+                sound.push(move samples)
+            }
+        }
+        let key = freemix.record.starts_with_key(fragment, f.framer.tracks)
+        if !feed_takes(mut f, RecordDesk.look(f.id), unit.video_frames, size + quiet, key) {
+            f.lost += unit.video_frames
+            f.hush += quiet
+            f.lost_total += unit.video_frames
+            continue
+        }
+        RecordDesk.give(f.id, RecordPiece { unit: move unit, sound: move sound, lost: f.lost, hush: f.hush })
+        f.lost = 0
+        f.hush = 0
+    }
+}
+
+priv fn close_feed(mut f: RecordFeed) needs { RecordDesk } {
+    if f.closed { return }
+    f.closed = true
+    RecordDesk.finish(f.id, f.framer.complete() && f.held == 0, f.lost)
+}

@@ -1,0 +1,91 @@
+namespace freemix_cli_main
+
+// `freemix-cli try-input WORD`: what `freemix.vetting.FileTrial` starts. It does with the bytes what this program would do.
+
+/// None: not this command.
+priv fn try_input_command(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, freemix.vetting.VetSys } {
+    if args.is_empty() || args[0] != freemix.vetting.VET_COMMAND { return .None }
+    let word = if args.len() == 2 { args[1].clone() } else { "" }
+    let unit = trial_unit(word)
+    if unit.is_empty() {
+        std.sys.Stdio.eprintln("freemix-cli: try-input is for the program's own use")
+        return .Some(2)
+    }
+    let .Some(bytes) = freemix.vetting.vet_input(freemix.vetting.vet_is_whole(word)) else { return .Some(3) }
+    let walked = trial_read(word, bytes.view_of())
+    freemix.vetting.vet_say(bytes.len(), if walked is .Some(n) { freemix.vetting.VetWork.done(unit, n) } else { freemix.vetting.VetWork.refused(unit) })
+    .Some(0)
+}
+
+/// What a reader counts, or "" for a word without one.
+priv fn trial_unit(word: str) -> str {
+    match word {
+        "project" => "records", "psd" | "svg" | "archived" => "layers", "inputs" => "inputs", "playlist" => "bytes",
+        "keys" => "keys", "shortcuts" => "shortcuts", "settings" => "entries", "catalogue" => "messages", _ => "",
+    }
+}
+
+/// None if the reader refuses it.
+priv fn trial_read(word: str, bytes: [u8]) -> Option<u64> needs { std.sys.Fs } {
+    match word {
+        "project" => trial_project(bytes),
+        "psd" => {
+            let walked: Option<u64> = .None
+            for text in [freemix.titles.PsdTextMode.Editable, .Picture] {
+                let options = freemix.titles.PsdOptions { id: freemix.titles.TemplateId.new(1), name: "PSD", text }
+                if (try freemix.titles.import_psd(bytes, options)) is .Ok(title) { walked = .Some(title.template.elements.len()) }
+            }
+            walked
+        }
+        "svg" => {
+            let walked: Option<u64> = .None
+            for layering in [freemix.titles.SvgLayering.One, .PerObject] {
+                let options = freemix.titles.SvgOptions { id: freemix.titles.TemplateId.new(1), name: "SVG", canvas: .None, layering }
+                if (try freemix.titles.import_svg(bytes, options)) is .Ok(title) { walked = .Some(title.design.template.elements.len()) }
+            }
+            walked
+        }
+        "archived" => {
+            let _ = try freemix.titles.inspect_archived(bytes)
+            let options = freemix.titles.ArchivedOptions { id: freemix.titles.TemplateId.new(1), name: "Archived" }
+            let .Ok(title) = (try freemix.titles.import_archived(bytes, options)) else { return .None }
+            .Some(title.template.elements.len())
+        }
+        "inputs" => {
+            let text = freemix.vetting.vet_text(bytes)?
+            let .Ok(rows) = (try freemix.routing.parse_input_list(text)) else { return .None }
+            .Some(rows.len())
+        }
+        "playlist" => {
+            let .Ok(text) = (try freemix.playback.decode_m3u(bytes)) else { return .None }
+            .Some(text.len())
+        }
+        "keys" => {
+            let text = freemix.vetting.vet_text(bytes)?
+            let .Ok(map) = (try freemix.automation.Keymap.read(text)) else { return .None }
+            .Some(map.bindings.len())
+        }
+        "shortcuts" => {
+            let text = freemix.vetting.vet_text(bytes)?
+            let .Ok(template) = vmix_template(text) else { return .None }
+            .Some(vmix_import(freemix.automation.Keymap {}, template, .Linux, true).shortcuts)
+        }
+        "settings" => {
+            let text = freemix.vetting.vet_text(bytes)?
+            let .Ok(file) = (try freemix.studio.settings_read(text)) else { return .None }
+            .Some(file.shortcuts.len() + file.console.len())
+        }
+        _ => freemix.vetting.vet_catalogue(bytes),
+    }
+}
+
+/// `load_session`, on a copy in memory. Counts the inputs and the records of the journal.
+priv fn trial_project(bytes: [u8]) -> Option<u64> needs { std.sys.Fs } {
+    provide { std.sys.MemFs } {
+        if !((try freemix.vetting.vet_unpack(bytes)) is .Ok(true)) { return .None }
+        let session = open_session(freemix.vetting.VET_ROOT, false, .None) catch { _ => return .None }
+        let _ = stream_targets_report(session.project)
+        let records = if (try freemix.persistence.scan_journal(freemix.vetting.VET_ROOT)) is .Ok(journal) { journal.records.len() } else { 0 }
+        .Some(session.project.inputs.len() + records)
+    }
+}

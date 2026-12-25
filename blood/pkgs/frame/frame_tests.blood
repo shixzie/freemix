@@ -41,14 +41,6 @@ priv fn make_shared_stream() -> PreviewStreamDescriptor {
     }
 }
 
-priv fn make_preview_image() -> PreviewImageDescriptor {
-    PreviewImageDescriptor {
-        dimensions: freemix.types.VideoDimensions { width: 64u64, height: 36u64 },
-        pixel_format: .Rgba8,
-        metadata: make_rgb_metadata(),
-    }
-}
-
 priv fn make_preview_lease(
     lease_id: u64,
     handle_id: u64,

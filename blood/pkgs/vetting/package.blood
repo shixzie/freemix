@@ -1,0 +1,12 @@
+/// `freemix.vetting`: tries bytes from outside in a child of the program that is about to read them.
+Package {
+    name: "freemix.vetting"
+    deps: [
+        Dep { name: "freemix.catalog" }
+        Dep { name: "freemix.catalog_files", caps: [.Fs, .Process] }
+        Dep { name: "freemix.persistence" }
+        Dep { name: "freemix.protocol" }
+        Dep { name: "freemix.process", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["setrlimit"] }
+}

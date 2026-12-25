@@ -13,6 +13,8 @@ priv const READ_PER_PUMP: u64 = 16_777_216
 
 priv struct Codec {
     args: Vec<str>
+    /// What its stdin pipe should hold, for whole raw pictures.
+    pipe: u64 = 0
     id: Option<u64> = .None
     /// Rises with every start. The owner then begins a new stream.
     run: u64 = 0
@@ -107,7 +109,7 @@ priv fn codec_start(mut c: Codec, now_ms: u64) -> bool needs { freemix.process.P
     c.begun_ms = now_ms
     c.id = try {
         Option.Some(freemix.process.Processes.start(freemix.process.ProcSpec {
-            program: "ffmpeg", args, env: .Some(codec_env()), stdin: true, stdout: true, stderr_limit: 4096,
+            program: "ffmpeg", args, env: .Some(codec_env()), stdin: true, stdin_bytes: c.pipe, stdout: true, stderr_limit: 4096,
         })?)
     } catch { _ => Option.None }
     if c.id is .None {
@@ -119,12 +121,16 @@ priv fn codec_start(mut c: Codec, now_ms: u64) -> bool needs { freemix.process.P
 }
 
 /// False when the queue is full: the bytes are not taken, and the stream has a hole.
-priv fn codec_offer(mut c: Codec, now_ms: u64, bytes: [u8]) -> bool {
+priv fn codec_offer(mut c: Codec, now_ms: u64, bytes: [u8]) -> bool { codec_offer_both(mut c, now_ms, [], bytes) }
+
+/// Both or neither.
+priv fn codec_offer_both(mut c: Codec, now_ms: u64, head: [u8], bytes: [u8]) -> bool {
     if c.id is .None { return false }
-    if c.queued.len() - c.sent + bytes.len > MAX_QUEUED {
+    if c.queued.len() - c.sent + head.len + bytes.len > MAX_QUEUED {
         c.overruns += 1
         return false
     }
+    c.queued.push_bytes(head)
     c.queued.push_bytes(bytes)
     if c.owed_ms is .None { c.owed_ms = .Some(now_ms) }
     true
@@ -144,7 +150,8 @@ priv fn codec_pump(mut c: Codec, now_ms: u64) needs { freemix.process.Processes 
         if c.sent == c.queued.len() {
             c.queued.clear()
             c.sent = 0
-        } else if c.sent > 262_144 {
+        } else if c.sent > 262_144 && c.sent > c.queued.len() / 2 {
+            // Only when less is left than goes, or a large picture would be moved for every piece of it.
             c.queued.drop_front(c.sent)
             c.sent = 0
         }

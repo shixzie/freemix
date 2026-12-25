@@ -85,7 +85,7 @@ test "script grants: a stop first finds the run at that script, whatever the cal
 }
 
 test "script grants: Code Mode goes through the same gate" {
-    let code = "const s = await fm.show.get({}); const r = await fm.scripts.run({project: s.project, log: s.log, revision: s.revision, retryKey: \"c.1\", script: \"2\"}); return r;"
+    let code = "const s = await tools.show.get({}); const r = await tools.scripts.run({project: s.project, log: s.log, revision: s.revision, retryKey: \"c.1\", script: \"2\"}); return r;"
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(pt_show()) } {
         let _ = agt_err(agt_code(code, "edit")?, "grant_required")?
         assert DtDaemon.commands().is_empty()

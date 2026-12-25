@@ -1,0 +1,64 @@
+namespace freemix_cli_main
+
+// The slides of a slideshow by name. A folder is listed as the show plays it now, also after
+// files came or went.
+
+priv fn slides_request(id: str, input: freemix.protocol.WireInputId, from: u32) -> freemix.protocol.ClientMessage {
+    .SlideshowSlidesRequest(freemix.protocol.SlideshowSlidesRequest { request_id: id.clone(), input, offset: from, limit: freemix.protocol.MAX_SLIDESHOW_SLIDES_PAGE })
+}
+
+/// Pages count from 1 here.
+@derive(Eq, Show, std.Json)
+pub struct SlideRow {
+    pub page: u32
+    pub name: str
+    pub image: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SlideRows {
+    pub input: str
+    pub pages: u32
+    /// Another number after files came or went.
+    pub listing: str
+    pub slides: Vec<SlideRow>
+    /// The page to go on from.
+    pub next_page: Option<u32>
+}
+
+priv fn slide_rows(m: freemix.protocol.SlideshowSlidesMessage) -> SlideRows {
+    let rows: Vec<SlideRow> = []
+    for i in 0..m.slides.len() {
+        rows.push(SlideRow { page: m.offset + i.to_u32() + 1, name: if m.slides[i].caption is .Some(name) { name.clone() } else { "" }, image: m.slides[i].asset_uri.clone() })
+    }
+    let next = m.offset + rows.len().to_u32()
+    SlideRows { input: "${m.input.value}", pages: m.total, listing: "${m.generation}", slides: rows, next_page: if next < m.total { .Some(next + 1) } else { .None } }
+}
+
+priv fn slide_rows_text(r: SlideRows) -> str {
+    let out: str = "input=${r.input} pages=${r.pages} listing=${r.listing}\n"
+    for row in r.slides { out.push("  ${row.page} ${remote_clean(row.name)} ${remote_clean(row.image)}\n") }
+    if r.next_page is .Some(page) { out.push("  next: page ${r.input} list ${page}\n") }
+    out
+}
+
+priv fn page_list(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, input: freemix.protocol.WireInputId, from: u32, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(slides_request(id, input, from)) catch { _ => fail CliFailure.domain("invalid page request") }
+    w.only_read = true
+    remote_write(fd, w, line, until)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        match frame {
+            .Server(.SlideshowSlides(message)) if message.request_id == id => {
+                let rows = slide_rows(message)
+                return if call.json { "${std.json.encode(rows)}\n" } else { slide_rows_text(rows) }
+            }
+            .CommandResult(.Rejected { id: got, code, message, .. }) if got == id => {
+                fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}")
+            }
+            _ => desk_refusal(w, frame, id)?,
+        }
+    }
+    fail remote_fault(w, "the daemon did not answer in time")
+}

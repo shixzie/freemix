@@ -44,7 +44,7 @@ pub struct OmtDnsDecoded {
 pub fn OmtDnsName.encode(name: str) -> Vec<u8> fails { OmtDnsError } {
     if name.is_empty() { fail OmtDnsError.EmptyName }
     if name == "." { return [0] }
-    let body = if name.ends_with(".") { name[..name.len() - 1].clone() } else { name.clone() }
+    let body = if name.ends_with(".") { freemix.types.text_between(name, 0, name.len() - 1) } else { name.clone() }
     if body.is_empty() { fail OmtDnsError.EmptyName }
     let labels = body.split(".")
     let out = std.bytes.Bytes.with_capacity(body.len() + 2)
@@ -140,7 +140,7 @@ pub fn OmtDnsName.lower_ascii(text: str) -> str {
 pub fn OmtDnsName.local_hostname(raw: str) -> str {
     let first = if raw.contains(".") {
         let dot = omt_find(raw, ".") ?? 0
-        raw[..dot].clone()
+        freemix.types.text_between(raw, 0, dot)
     } else {
         raw.clone()
     }
@@ -232,8 +232,8 @@ pub fn OmtDnsTxt.decode(bytes: [u8]) -> OmtDnsTxt fails { OmtDnsError } {
         let .Some(eq) = omt_find(text, "=") else {
             fail OmtDnsError.InvalidTxtValue
         }
-        let key = text[..eq].clone()
-        let value = text[eq + 1..].clone()
+        let key = freemix.types.text_between(text, 0, eq)
+        let value = freemix.types.text_from(text, eq + 1)
         if !OmtDnsTxtEntry.valid_key(key) { fail OmtDnsError.InvalidTxtKey }
         let i: u64 = 0
         while i < value.len() {
@@ -322,15 +322,15 @@ pub fn OmtServiceInfo.encode_txt(s: OmtServiceInfo) -> Vec<u8> fails { OmtDnsErr
 pub fn OmtServiceInfo.instance_from_fullname(fullname: str) -> Option<str> {
     if fullname.ends_with(OMT_DNS_SD_SERVICE) {
         let cut = fullname.len() - OMT_DNS_SD_SERVICE.len()
-        let name = fullname[..cut].trim()
+        let name = freemix.types.text_between(fullname, 0, cut).trim()
         while name.ends_with(".") {
-            name = name[..name.len() - 1].clone()
+            name = freemix.types.text_between(name, 0, name.len() - 1)
         }
         if OmtAddress.name_is_valid(name) { .Some(name.clone()) } else { .None }
     } else {
         let name = fullname.trim().clone()
         while name.ends_with(".") {
-            name = name[..name.len() - 1].clone()
+            name = freemix.types.text_between(name, 0, name.len() - 1)
         }
         if OmtAddress.name_is_valid(name) { .Some(name) } else { .None }
     }

@@ -58,11 +58,12 @@ priv fn agent_synonyms(word: str) -> Vec<str> {
         "schedule" | "scheduled" => ["settimes", "playlist."],
         "program" | "air" | "onair" | "tally" => ["show.get", "switcher."],
         "live" => ["show.get", "switcher.", "streams."],
-        "next" => ["next", "cues.go", "skip"],
+        "next" => ["next", "cues.go"],
         "apply" => [".set", ".use"],
         "spreadsheet" | "csv" | "excel" | "database" | "json" | "rss" | "feed" | "feeds" | "scores" | "google" => ["data.", "feeds."],
         "pause" | "freeze" => ["hold", "pause", "freeze"],
-        "status" | "state" => [".get", ".list", ".status"],
+        "recorder" | "recorders" => ["recorders.", "outputs.get"],
+        "status" | "state" | "running" => [".get", ".list", ".status"],
         "midi" | "controller" | "streamdeck" => ["surfaces."],
         "diagnostics" | "logs" => ["support."],
         "add" | "new" | "make" | "create" => ["add", "create", "save"],
@@ -77,54 +78,127 @@ priv fn agent_synonyms(word: str) -> Vec<str> {
     }
 }
 
-/// 0 if the method has neither the word nor another word for it.
-priv fn agent_word_score(path: str, text: str, word: str) -> u64 {
-    if path.contains(word) { return 4 }
-    for other in agent_synonyms(word) { if path.contains(other) { return 3 } }
-    if text.contains(word) { return 1 }
-    // "titles" finds "title" and "cues" finds "cue".
-    if word.len() > 3 && word.ends_with("s") && text.contains(word[..word.len() - 1]) { return 1 }
-    0
+// ---- Ranking ---------------------------------------------------------------
+
+// BM25 over four fields of a method. A common verb such as "list" or "set" is in
+// many methods, so it counts for little; a word in the path counts for more
+// than one in the description. `agent_words_tests.blood` has the queries.
+priv const RANK_PATH: f64 = 6.0
+priv const RANK_NAME: f64 = 3.0
+priv const RANK_ABOUT: f64 = 1.0
+priv const RANK_FIELD: f64 = 0.5
+/// Another word for the one that was asked, found in the path.
+priv const RANK_OTHER: f64 = 3.0
+/// How soon more of the same word stops counting, and how much the length of
+/// the words, and of the path, matters.
+priv const RANK_K: f64 = 2.5
+priv const RANK_B: f64 = 0.4
+priv const RANK_PATH_B: f64 = 0.5
+/// The methods that almost every task starts with win over an equal.
+priv const RANK_PIN: f64 = 1.1
+
+/// The part of a word that its other forms share: recording, records, record.
+priv fn rank_stem(word: str) -> str {
+    let n = word.len()
+    // Virtual sets are not the verb.
+    if word == "sets" { return word.clone() }
+    if n > 5 && word.ends_with("ing") { return word[..n - 3].clone() }
+    if n > 4 && word.ends_with("ed") { return word[..n - 2].clone() }
+    if n > 7 && word.ends_with("ers") { return word[..n - 3].clone() }
+    if n > 6 && word.ends_with("er") { return word[..n - 2].clone() }
+    if n > 3 && word.ends_with("s") && !word.ends_with("ss") { return word[..n - 1].clone() }
+    word.clone()
 }
 
-priv struct AgentRank { found: u64, words: u64, score: u64 }
-
-priv fn agent_rank(spec: AgentSpec, query: str) -> AgentRank {
-    let path = freemix.model.ascii_lowercase(spec.path)
-    let text = "${path} ${spec.about} ${spec.grant}"
-    for p in spec.params { text.push(" ${p.name}") }
-    text = freemix.model.ascii_lowercase(text)
-    let out = AgentRank { found: 0, words: 0, score: 0 }
-    for word in query.split(" ") {
-        if word.is_empty() || agent_filler(word) { continue }
-        out.words += 1
-        let points = agent_word_score(path, text, word)
-        if points > 0 { out.found += 1 }
-        out.score += points
+/// The stems of a text. `setFields` gives set and field; `split` false keeps it whole.
+priv fn rank_words(text: str, split: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: Option<u64> = .None
+    let small = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let big = b >= 'A' && b <= 'Z'
+        let keep = big || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b >= 128
+        if (!keep || split && big && small) && from is .Some(at) {
+            out.push(rank_stem(freemix.model.ascii_lowercase(text[at..i])))
+            from = .None
+        }
+        small = keep && !big
+        if keep && from.is_none() { from = .Some(i) }
     }
+    if from is .Some(at) { out.push(rank_stem(freemix.model.ascii_lowercase(text[at..]))) }
     out
 }
 
+priv struct RankRow { path: str, whole: Vec<str>, name: Vec<str>, about: Vec<str>, fields: Vec<str>, length: f64 }
+
+priv fn rank_row(spec: AgentSpec) -> RankRow {
+    let fields: Vec<str> = []
+    for p in spec.params { fields.append_cloned(rank_words(p.name, true)) }
+    let about = rank_words(spec.about, false)
+    let length = (about.len() + fields.len()).to_f64()
+    RankRow { path: freemix.model.ascii_lowercase(spec.path), whole: rank_words(spec.path, false), name: rank_words(spec.path, true), about, fields, length }
+}
+
+priv fn rank_count(words: Vec<str>, stem: str) -> f64 {
+    let n: u64 = 0
+    for w in words { if w == stem { n += 1 } }
+    n.to_f64()
+}
+
+/// How often a method has this word, by the weight of where it stands.
+priv fn rank_weight(row: RankRow, stem: str, others: Vec<str>, mean: f64, path_mean: f64) -> f64 {
+    let text = (RANK_ABOUT * rank_count(row.about, stem) + RANK_FIELD * rank_count(row.fields, stem)) / (1.0 - RANK_B + RANK_B * row.length / mean)
+    let short = 1.0 - RANK_PATH_B + RANK_PATH_B * row.name.len().to_f64() / path_mean
+    let own = (RANK_PATH * rank_count(row.whole, stem) + RANK_NAME * std.num.min<f64>(rank_count(row.name, stem), 1.0)) / short + text
+    let near = others.any { o => row.path.contains(o) }
+    if near { std.num.max<f64>(own, RANK_OTHER / short + text) } else { own }
+}
+
 /// Catalogue places, best match first; equal ones keep their order. A method
-/// needs every word. If none has them all, those with the most words count, if
-/// that is at least half of them.
+/// needs at least half as many of the words as the one that has most.
 priv fn agent_find(specs: Vec<AgentSpec>, query: str) -> Vec<u64> {
-    let ranks: Vec<AgentRank> = []
-    let most: u64 = 0
-    let top: u64 = 0
-    for spec in specs {
-        let rank = agent_rank(spec, query)
-        most = std.num.max<u64>(most, rank.found)
-        top = std.num.max<u64>(top, rank.score)
-        ranks.push(rank)
-    }
+    let rows = specs.map { s => rank_row(s) }
     let out: Vec<u64> = []
-    if !ranks.is_empty() && most * 2 < ranks[0].words { return move out }
-    if !ranks.is_empty() && most == 0 && ranks[0].words > 0 { return move out }
-    let score = top + 1
-    while score > 0 {
-        score -= 1
-        for i in 0..ranks.len() { if ranks[i].found == most && ranks[i].score == score { out.push(i) } }
+    let total: f64 = 0.0
+    let paths: f64 = 0.0
+    for r in rows {
+        total = total + r.length
+        paths = paths + r.name.len().to_f64()
     }
-    move out
+    let count = std.num.max<f64>(rows.len().to_f64(), 1.0)
+    let mean = std.num.max<f64>(total / count, 1.0)
+    let path_mean = std.num.max<f64>(paths / count, 1.0)
+    let scores = std.Vec.filled<f64>(rows.len(), 0.0)
+    let found = std.Vec.filled<u64>(rows.len(), 0)
+    let asked: u64 = 0
+    for word in query.replace(".", " ").split(" ") {
+        if word.is_empty() || agent_filler(word) { continue }
+        let stems = rank_words(word, false)
+        if stems.is_empty() { continue }
+        asked += 1
+        let others = agent_synonyms(word)
+        let weights = rows.map { r =>
+            let best = 0.0
+            for stem in stems { best = std.num.max<f64>(best, rank_weight(r, stem, others, mean, path_mean)) }
+            best
+        }
+        let has: u64 = 0
+        for w in weights { if w > 0.0 { has += 1 } }
+        // The rarer a word, the more it says.
+        let n = rows.len().to_f64()
+        let rare = std.f64.log10(1.0 + (n - has.to_f64() + 0.5) / (has.to_f64() + 0.5)) + 0.1
+        for i in 0..weights.len() {
+            if weights[i] == 0.0 { continue }
+            found[i] += 1
+            scores[i] = scores[i] + rare * weights[i] * (RANK_K + 1.0) / (weights[i] + RANK_K)
+        }
+    }
+    let most: u64 = 0
+    for n in found { most = std.num.max<u64>(most, n) }
+    if asked > 0 && most == 0 { return out }
+    for i in 0..rows.len() { if asked == 0 || found[i] > 0 && found[i] * 2 >= most { out.push(i) } }
+    for i in out { if AGENT_PINS.to_vec().contains(specs[i].path) { scores[i] = scores[i] * RANK_PIN } }
+    out.sort_by { a, b => if scores[a] > scores[b] { .Less } else if scores[a] < scores[b] { .Greater } else { a.cmp(b) } }
+    out
 }

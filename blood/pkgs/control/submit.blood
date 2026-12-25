@@ -628,12 +628,15 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                     if native_input_restriction(core, draft_show) is .Some(refusal) {
                         return refused_result(cmd.id, refusal, core.revision())
                     }
+                    if delay_restriction(core, draft_show) is .Some(refusal) {
+                        return refused_result(cmd.id, refusal, core.revision())
+                    }
                     if cue_save_refusal(draft_show) is .Some(refusal) {
                         return refused_result(cmd.id, refusal, core.revision())
                     }
                     let new_revision = acceptance.revision.value
                     let catalogue = prepared.events().any { e => e.payload is .InputAdded { .. } | .InputRemoved { .. } |
-                        .InputRenamed { .. } | .InputsReordered | .InputLifecycleChanged { .. } | .InputFrozenChanged { .. } | .CatalogueChanged { .. } }
+                        .InputRenamed { .. } | .InputsReordered | .InputLifecycleChanged { .. } | .InputFrozenChanged { .. } | .InputVideoDelayChanged { .. } | .CatalogueChanged { .. } }
                     let draft_project = authority_project(core, draft_show)
                     // The journal and the event stream must be able to carry
                     // the same complete revision before either is published.

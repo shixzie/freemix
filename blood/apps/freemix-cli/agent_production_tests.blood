@@ -236,7 +236,7 @@ test "zone clocks: agents name a zone and a wall time, and wrong arguments are n
 test "deck clocks: agents choose a replay deck or a recording" {
     let made = "\"clock\":\"3\",\"name\":\"A\""
     for (args, kind) in [("\"kind\":\"replay_deck\",\"deck\":2,\"remaining\":true", freemix.protocol.ClockDeskKind.ReplayDeck { deck: .Some(2), remaining: true }),
-        ("\"kind\":\"replay_deck\"", .ReplayDeck {}), ("\"kind\":\"recorder\",\"recorder\":1", .Recorder { slot: 1 }), ("\"kind\":\"iso_recording\"", .IsoTake)] {
+        ("\"kind\":\"replay_deck\"", .ReplayDeck {}), ("\"kind\":\"recorder\",\"recorder\":1", .Recorder { slot: 1 }), ("\"kind\":\"iso_recording\"", .IsoTake), ("\"kind\":\"stream\",\"stream\":\"2\"", .Stream { target: 2 })] {
         assert apt_change("clocks.create", "{${made},${args}}") == .Some(.ProductionClock { operation: .Create {
             definition: freemix.protocol.ClockDeskDefinition { clock: 3, name: "A", kind: kind.clone() } } })
     }
@@ -329,6 +329,11 @@ test "agent production: ISO answers keep exact counters" {
     let got = apt_read("iso.status", "{}", .IsoDesk(apt_iso()))
     assert got.contains("\"run\":\"${APT_BIG}\"") && got.contains("\"muxed_bytes\":\"${APT_BIG}\"") && got.contains("\"free_bytes\":\"4\"")
     assert got.contains("\"reason\":\"no_space\"") && got.contains("\"take\":\"2\"")
+    let status = apt_iso()
+    status.lanes[0].disk = .Some(freemix.protocol.RecordingTake { number: 2 })
+    assert apt_read("iso.status", "{}", .IsoDesk(status.clone())).contains("\"start\":\"starting\"")
+    status.lanes[0].disk = .Some(freemix.protocol.RecordingTake { number: 2, refused: .Some("no_space") })
+    assert apt_read("iso.status", "{}", .IsoDesk(status)).contains("\"start\":\"refused\",\"refused\":\"no_space\"")
 }
 
 test "agent production: other servers are refused and unrelated frames are ignored" {

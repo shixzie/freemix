@@ -12,8 +12,8 @@ pub layer DisplayCatalog.Unavailable: DisplayCatalog {
 }
 
 /// Service set for a control session without a local media plane.
-pub bundle NoMediaHost = { DisplayCatalog.Unavailable, MultiviewHost.Unavailable, ReplayHost.Unavailable, ImportHost.Unavailable,
-    freemix.ingress.Editors.Unavailable, IsoHost.Unavailable, TitlePreviewHost.Unavailable, GradePreviewHost.Unavailable, ProductionHost.Unavailable, PtzHost.Off, LineGate.Open, PhoneHost.Off }
+pub bundle NoMediaHost = { DisplayCatalog.Unavailable, ShowHost.Unavailable, ImportHost.Unavailable,
+    freemix.ingress.Editors.Unavailable, TitlePreviewHost.Unavailable, ProductionHost.Unavailable, LineGate.Open, PhoneHost.Off }
 
 priv fn dispatch_displays(
     mut core: ServerCore, index: u64, session_id: u64, request_id: str, now_ms: u64,

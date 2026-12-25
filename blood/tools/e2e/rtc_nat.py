@@ -13,6 +13,7 @@ from rtc_daemon import RED_BLUE, LOW, devices
 OUTSIDE, GUEST_OUTSIDE, MOVED, TURN = "198.51.100.1", "198.51.100.2", "198.51.100.3", "198.51.100.10"
 SPACES = ("net", "routers", "routerg", "studio", "guest")
 SECRET = "north-by-northwest"
+TURN_NAME = "turn.studio.test"
 
 
 def ip(space, *words):
@@ -85,11 +86,29 @@ def no_udp(router):
     ip(router, "iptables", "-I", "FORWARD", "-p", "udp", "-j", "DROP")
 
 
+def only_https(router):
+    """A network that lets out nothing but TCP to port 443."""
+    ip(router, "iptables", "-I", "FORWARD", "-i", "lan", "-j", "DROP")
+    ip(router, "iptables", "-I", "FORWARD", "-i", "lan", "-p", "tcp", "--dport", "443", "-j", "ACCEPT")
+
+
+def turn_certificate():
+    """An authority of its own and a certificate for the server's name. The guest's browser trusts the authority."""
+    at = WORK + "/turn-"
+    for words in (["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2", "-subj", "/CN=Turn test authority", "-keyout", at + "ca.key", "-out", at + "ca.pem"],
+                  ["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=" + TURN_NAME, "-keyout", at + "key.pem", "-out", at + "req.pem"]):
+        subprocess.run(["openssl"] + words, check=True, capture_output=True)
+    with open(at + "ext", "w") as f:
+        f.write("subjectAltName=DNS:" + TURN_NAME)
+    subprocess.run(["openssl", "x509", "-req", "-in", at + "req.pem", "-CA", at + "ca.pem", "-CAkey", at + "ca.key", "-CAcreateserial", "-days", "2", "-extfile", at + "ext", "-out", at + "cert.pem"], check=True, capture_output=True)
+
+
 def coturn(held):
     log = open(WORK + "/turn.log", "w")
+    turn_certificate()
     with inside("net"):
         child = subprocess.Popen(["turnserver", "-n", "--listening-ip", TURN, "--relay-ip", TURN, "--listening-port", "3478", "--min-port", "50000", "--max-port", "50200",
-                                  "--realm", "studio.test", "--use-auth-secret", "--static-auth-secret", SECRET, "--no-tls", "--no-dtls", "--no-cli", "--verbose",
+                                  "--realm", "studio.test", "--use-auth-secret", "--static-auth-secret", SECRET, "--tls-listening-port", "443", "--cert", WORK + "/turn-cert.pem", "--pkey", WORK + "/turn-key.pem", "--no-dtls", "--no-cli", "--verbose",
                                   "--log-file", "stdout", "--pidfile", WORK + "/turn.pid", "--userdb", WORK + "/turn.db"], stdin=subprocess.DEVNULL, stdout=log, stderr=log)
 
         def up():
@@ -113,7 +132,8 @@ def call(held, name, options, symmetric=(), first=lambda studio: None, relay_onl
         first(studio)
         studio.cli("guest", "open", role="ADMIN")
         with inside("guest"):
-            browser = Chromium("ana", studio.ca, eyes, mouth, studio=OUTSIDE)
+            browser = Chromium("ana", studio.ca, eyes, mouth, studio=OUTSIDE, more=["--host-resolver-rules=MAP %s %s, MAP %s %s, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE %s" % (HOST, OUTSIDE, TURN_NAME, TURN, TURN)])
+            subprocess.run(["certutil", "-d", "sql:%s/ana.home/.pki/nssdb" % WORK, "-A", "-t", "C,,", "-n", "Turn", "-i", WORK + "/turn-ca.pem"], check=True, capture_output=True)
         held.append(browser.close)
         spy = rtc_lib.SPY
         if relay_only:
@@ -208,6 +228,19 @@ def tcp(held):
     return "no UDP on either side"
 
 
+def https(held):
+    """The guest's network lets out TCP to port 443 only: the page and the relay are both there."""
+    os.environ["FM_RTC_WEB_PORT"] = "443"
+    studio, guest, _ = call(held, "https", RELAY + ["--guest-rtc-turn-tls", TURN_NAME], first=lambda s: only_https("routerg"))
+    pair, took = (lambda got: (got[0]["pair"], got[1]))(connected(guest))
+    seen = guest.page.run("(async()=>{for(const s of (await __peers.at(-1).getStats()).values())if(s.type==='local-candidate'&&s.relayProtocol)return s.relayProtocol+' '+s.url;return '';})()")
+    check("the browser reaches the relay over TLS on port 443", pair[0].startswith("relay ") and seen.startswith("tls ") and TURN_NAME + ":443" in seen, "%s, %s, after %.1f s" % (pair, seen, took))
+    tried = subprocess.run(["ip", "netns", "exec", "guest", "python3", "-c", "import socket;socket.create_connection(('%s',3478),2)" % TURN], capture_output=True)
+    check("nothing else gets out of the guest's network", tried.returncode != 0)
+    judge(studio, guest)
+    return "only port 443 on the guest's side"
+
+
 def moved(held):
     """The guest's address changes during the call; then nothing passes for a while."""
     studio, guest, _ = call(held, "moved", ["--guest-rtc-public", OUTSIDE], first=lambda s: forward("udp", s.rtc))
@@ -257,7 +290,7 @@ def loss(held):
         take = Take(studio.record)
         changed = take.changes(1.5, take.seconds - 0.5) / (take.seconds - 2)
         back = (b["in_video"]["frames"] - a["in_video"]["frames"]) / 10
-        print("  info %d%% loss: Program changes %.1f times a second (of 12), return %.1f of 8 pictures a second, freezes %d, tone %.3f, browser sent %d again" % (
+        print("  info %d%% loss: Program changes %.1f times a second (of 12), return %.1f pictures a second, freezes %d, tone %.3f, browser sent %d again" % (
             percent, changed, back, b["in_video"]["freezes"] - a["in_video"]["freezes"], take.tone(1.5, 5, LOW), b["out_video"]["again"] - a["out_video"]["again"]), flush=True)
         check("%d%% loss: picture and voice still arrive" % percent, changed > (7 if percent < 10 else 4) and back > (4 if percent < 10 else 2.5) and take.tone(1.5, 5, LOW) > 0.02)
     return "0, 5 and 10 % loss"
@@ -266,7 +299,7 @@ def loss(held):
 if __name__ == "__main__":
     held, name, code = [], sys.argv[1], 1
     try:
-        line = {f.__name__: f for f in (forwarded, stun, symmetric, relay, tcp, moved, loss)}[name](held)
+        line = {f.__name__: f for f in (forwarded, stun, symmetric, relay, tcp, https, moved, loss)}[name](held)
         code = 0
     except Failed as why:
         print("FAIL %s: %s" % (name, why), flush=True)

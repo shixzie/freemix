@@ -39,7 +39,7 @@ pub fn artwork_help() -> str {
     out
 }
 
-pub fn run_artwork(call: ArtworkCli) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+pub fn run_artwork(call: ArtworkCli) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     match call {
         .Psd { call: psd } => run_psd_cli(psd)?
         .Svg { call: svg } => run_svg_cli(svg)?

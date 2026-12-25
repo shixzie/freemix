@@ -17,7 +17,10 @@ priv fn output_failed(mut d: Destination, fault: str, now_ms: u64, code: freemix
     d.status.failure = .Some(freemix.protocol.OutputFailure.new(code))
     if !d.recorder && d.status.desired && d.attempts < d.retries {
         let delay = d.delay
-        for _ in 0..std.num.min<u64>(d.attempts, 5) { delay = std.num.min<u64>(delay * 2, 300_000) }
+        // The other server has done nothing wrong yet: the first change to it does not wait.
+        let waits = if d.alternate is .Some(_) { d.attempts.saturating_sub(1) } else { d.attempts }
+        for _ in 0..std.num.min<u64>(waits, 5) { delay = std.num.min<u64>(delay * 2, 300_000) }
+        if d.alternate is .Some(_) && d.attempts == 0 { delay = 0 }
         d.retry_at = now_ms.saturating_add(delay)
         d.attempts += 1
         d.status.reconnects += 1
@@ -29,11 +32,53 @@ priv fn output_failed(mut d: Destination, fault: str, now_ms: u64, code: freemix
     }
 }
 
+/// A recording ended or was refused. The words are those of a refused start on the show's own thread.
+priv fn record_failed(mut d: Destination, reason: freemix.live_sink.SinkFailure, opened: bool, now_ms: u64) {
+    if !opened {
+        d.refused = match reason {
+            .Exists => .Some("file_exists"),
+            .NoPermission => .Some("no_permission"),
+            .DiskFull => .Some("no_space"),
+            .Storage => .Some("storage"),
+            _ => .None,
+        }
+    }
+    if reason == .DiskBehind { d.unfinished = true }
+    let failure = failure_for(reason)
+    let words = match reason {
+        .Exists => "destination already exists",
+        .NoPermission => "destination I/O error",
+        .DiskFull if !opened => "storage:low_space",
+        .Storage if !opened => "destination I/O error",
+        // Its writer goes on for as long as the process lives.
+        .DiskBehind => "disk_did_not_finish",
+        _ => failure.token(),
+    }
+    output_failed(mut d, words, now_ms, failure.code)
+    d.status.failure = .Some(failure)
+}
+
+priv fn storage_refused(mut d: Destination, now_ms: u64) {
+    let full = d.status.free_bytes is .Some(free) && free < SPACE_FLOOR
+    if d.recorder { d.refused = .Some(if full { "no_space" } else { "storage" }) }
+    if full { output_failed(mut d, "storage:low_space", now_ms, .DiskFull) }
+    else { output_failed(mut d, "output free space is unavailable", now_ms, .WriteError) }
+}
+
+priv fn open_refused(mut d: Destination, error: freemix.live_sink.SinkError, now_ms: u64) {
+    if d.recorder { d.refused = .Some(if error is .Exists { .. } { "file_exists" } else { "storage" }) }
+    output_failed(mut d, sink_error(error), now_ms)
+}
+
+/// Without a desk the files of a recording are there at once.
+priv fn note_opened(mut d: Destination, handle: freemix.live_sink.SinkHandle) needs { freemix.live_sink.Sinks } {
+    if d.recorder && (try freemix.live_sink.Sinks.status(handle)) is .Ok(st) { d.opened = st.opened }
+}
+
 priv fn start_encoder(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    d.opened = false
     if (try preflight_storage(mut d)).is_err() {
-        if d.status.free_bytes is .Some(free) && free < SPACE_FLOOR {
-            output_failed(mut d, "storage:low_space", now_ms, .DiskFull)
-        } else { output_failed(mut d, "output free space is unavailable", now_ms, .WriteError) }
+        storage_refused(mut d, now_ms)
         return
     }
     if hls_waits(d) { return }
@@ -57,6 +102,8 @@ priv fn start_encoder(mut d: Destination, now_ms: u64) needs { freemix.live_sink
     match (try freemix.live_sink.Sinks.open(spec)) {
         .Ok(handle) => {
             d.handle = .Some(handle)
+            note_opened(mut d, handle)
+            begin_peak_file(mut d)
             if spec.target is .Hls { .. } {
                 d.spec.target = spec.target.clone()
                 d.status.local = .None
@@ -73,7 +120,7 @@ priv fn start_encoder(mut d: Destination, now_ms: u64) needs { freemix.live_sink
                 d.status.bitrate_kbps = 0
             }
         },
-        .Err(error) => output_failed(mut d, sink_error(error), now_ms),
+        .Err(error) => open_refused(mut d, error, now_ms),
     }
 }
 
@@ -83,12 +130,27 @@ priv fn finish_segment(mut d: Destination, now_ms: u64) needs { freemix.live_sin
     let .Some(handle) = d.handle.take() else { return }
     read_record_loudness(mut d)
     d.finishing.push((handle, d.take))
+    end_peak_file(mut d, handle)
     if (try freemix.live_sink.Sinks.stop(handle)) is .Err(error) {
         let _ = try freemix.live_sink.Sinks.abort(handle)
         output_failed(mut d, sink_error(error), now_ms)
     } else if !d.latched {
         d.status.state = "draining"
     }
+}
+
+/// What the disk has not taken yet, or never will.
+priv fn note_left(mut d: Destination, st: freemix.live_sink.SinkStatus, take: u64) {
+    d.unsynced += st.unsynced_frames
+    if d.take != take { return }
+    d.lost += st.lost_frames
+    if st.ended { d.completed_lost += st.lost_frames }
+}
+
+priv fn not_finalized(mut d: Destination, st: freemix.live_sink.SinkStatus, now_ms: u64) {
+    if d.recorder && st.phase is .Failed { reason } && reason is .Exists | .NoPermission | .DiskFull | .DiskBehind | .Storage {
+        record_failed(mut d, reason, st.opened, now_ms)
+    } else { output_failed(mut d, "encoder did not finalize the output", now_ms, .WriteError) }
 }
 
 priv fn finalizers(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Sinks } {
@@ -103,12 +165,13 @@ priv fn finalizers(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Si
                 d.status.muxed_bytes += st.output_bytes
                 d.status.committed_frames += st.committed_frames
                 d.status.storage_switches += st.storage_switches
+                note_left(mut d, st, take)
                 i += 1
                 continue
             },
             .Ok(st) => {
                 if d.recorder && d.handle is .None && i + 1 == d.finishing.len() { d.status.backup = st.storage_backup }
-                let _ = try freemix.live_sink.Sinks.reap(handle)
+                reap_written(mut d, handle, st.phase == .Finished)
                 d.status.encoded += st.encoded_frames
                 d.completed_frames += st.encoded_frames
                 d.status.muxed_bytes += st.output_bytes
@@ -117,15 +180,17 @@ priv fn finalizers(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Si
                 d.completed_commits += st.committed_frames
                 d.status.storage_switches += st.storage_switches
                 d.completed_switches += st.storage_switches
+                note_left(mut d, st, take)
                 if st.phase == .Finished {
                     d.status.finalized += 1
                     if d.recorder && d.take == take && st.encoded_frames > 0 { d.confirmed = true }
                 }
                 else if !(d.spec.target is .Cmaf { .. }) && !d.latched && (d.recorder || d.take == take) {
-                    output_failed(mut d, "encoder did not finalize the output", now_ms, .WriteError)
+                    not_finalized(mut d, st, now_ms)
                 }
             },
             .Err(error) => {
+                settle_peak_file(mut d, handle, [])
                 if d.recorder || d.take == take { output_failed(mut d, sink_error(error), now_ms) }
             },
         }
@@ -134,6 +199,23 @@ priv fn finalizers(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Si
 }
 
 priv fn refresh_sink(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    // What a stop left behind stays in the status until the next take.
+    let left = d.unsynced
+    d.unsynced = 0
+    d.lost = d.completed_lost
+    refresh_encoder(mut d, now_ms)
+    if d.unfinished { d.unsynced = std.num.max<u64>(d.unsynced, left) }
+    if d.recorder && d.take > 0 {
+        let ms = d.spec.fps_den * 1000
+        d.status.recording = .Some(freemix.protocol.RecordingTake {
+            number: d.take, opened: d.opened, refused: d.refused.clone(), lost_frames: d.lost,
+            synced_ms: d.status.committed_frames.saturating_sub(d.commits_before) * ms / d.spec.fps_num,
+            unsynced_ms: d.unsynced * ms / d.spec.fps_num,
+        })
+    }
+}
+
+priv fn refresh_encoder(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Sinks } {
     d.status.queued = 0
     d.status.encoded = d.completed_frames
     d.status.muxed_bytes = d.completed_bytes
@@ -157,8 +239,14 @@ priv fn refresh_sink(mut d: Destination, now_ms: u64) needs { freemix.live_sink.
     d.status.muxed_bytes += st.output_bytes
     d.status.committed_frames += st.committed_frames
     d.status.storage_switches += st.storage_switches
-    if d.recorder { d.status.backup = st.storage_backup }
+    if d.recorder {
+        d.status.backup = st.storage_backup
+        d.opened = st.opened
+        d.unsynced += st.unsynced_frames
+        d.lost += st.lost_frames
+    }
     account_progress(mut d, now_ms)
+    account_on_air(mut d, now_ms)
     if st.ended {
         let said = if (try freemix.live_sink.Sinks.reap(handle)) is .Ok(report) { report.log.clone() } else { "" }
         d.handle = .None
@@ -166,6 +254,11 @@ priv fn refresh_sink(mut d: Destination, now_ms: u64) needs { freemix.live_sink.
         d.completed_bytes += st.output_bytes
         d.completed_commits += st.committed_frames
         d.completed_switches += st.storage_switches
+        d.completed_lost += st.lost_frames
+        if d.recorder && st.phase is .Failed { reason } {
+            record_failed(mut d, reason, st.opened || d.status.generation > 1 && d.confirmed, now_ms)
+            return
+        }
         let failure = if st.phase is .Failed { reason } { stream_failure(d, reason, said) } else {
             freemix.protocol.OutputFailure.new(.FfmpegExited)
         }
@@ -208,6 +301,8 @@ priv fn set_desired(mut d: Destination, desired: bool, show: freemix.engine.Show
         d.retry_at = 0
         if !d.recorder { d.status.backup = false }
         d.started_ms = .None
+        d.on_air_from_ms = .None
+        d.status.on_air_ms = .None
         d.status.elapsed_ms = 0
         d.status.bitrate_kbps = 0
         d.status.remaining_alert_seconds = .None
@@ -220,6 +315,12 @@ priv fn set_desired(mut d: Destination, desired: bool, show: freemix.engine.Show
             if d.recorder {
                 d.status.repeated = 0
                 d.status.silent = 0
+                d.opened = false
+                d.refused = .None
+                d.commits_before = d.completed_commits
+                d.completed_lost = 0
+                d.unfinished = false
+                d.unfinished_told = false
                 new_record_take(mut d)
             }
             d.latched = false
@@ -232,9 +333,6 @@ priv fn set_desired(mut d: Destination, desired: bool, show: freemix.engine.Show
     }
 }
 
-/// Seconds of ticks missed by a stalled show that an output makes up for. A file is shorter by the rest.
-priv const MADE_UP_S: u64 = 4
-
 /// The show skips frames after a stall. Repeat the last picture for them, silently, so that the file
 /// stays as long as the show.
 priv fn make_up(mut d: Destination, handle: freemix.live_sink.SinkHandle) needs { freemix.live_sink.Sinks } {
@@ -245,7 +343,7 @@ priv fn make_up(mut d: Destination, handle: freemix.live_sink.SinkHandle) needs 
     let .Some(before) = last else { return }
     if d.segment_count == 0 { return }
     let missed = d.tick.saturating_sub(before).saturating_sub(1)
-    let most = std.num.min<u64>(missed, MADE_UP_S * d.spec.fps_num / d.spec.fps_den)
+    let most = std.num.min<u64>(missed, freemix.live_sink.SINK_MADE_UP_S * d.spec.fps_num / d.spec.fps_den)
     let done = 0u64
     while done < most && (try freemix.live_sink.Sinks.push(handle, [], [])) == .Ok(.Repeated) { done += 1 }
     d.segment_count += done
@@ -476,6 +574,7 @@ priv fn shared_output_tick(
     mut live: MediaState, mut plan: SharedPlan, show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64,
 ) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
     freemix.process.Processes, SharedTaps } {
+    sync_ceilings(mut live, show.output_ceilings)
     let routes = shared_plan_routes(plan)
     if routes.is_empty() && live.destinations.is_empty() && live.renditions.runs.is_empty() && !live.presenting && live.key_fill.plan.is_none() &&
         live.iso.plans.is_empty() && live.virtual_cameras.lanes.is_empty() {
@@ -519,12 +618,23 @@ priv fn shared_output_tick(
         if !routes.contains(.Output(live.output_caches[i].id)) { let _ = live.output_caches.try_remove(i) }
     }
     let unavailable: Vec<PictureRoute> = []
-    for route in routes {
+    for place in 0..routes.len() {
+        let route = routes[place]
+        let kind = shed_kind(route, p)
         if route is .Wall(wall) {
-            display_wall(mut live, show, p, wall, windows.view_of())
+            // The window keeps the last picture it was given.
+            if shed_due(mut live.shed, kind, show.current_frame, place) {
+                live.shed.drew = true
+                display_wall(mut live, show, p, wall, windows.view_of())
+            }
             continue
         }
-        let drawn = try render_route(mut live, show, p, route)
+        let again = shed_repeat(mut live.shed, kind, route, .None, show.current_frame, place, p.settings.video.dims)
+        let drawn: Result<freemix.types.RawVideo, freemix.live_video.VideoError> = if again.take() is .Some(same) { .Ok(move same) } else {
+            let fresh = try render_route(mut live, show, p, route)
+            if fresh is .Ok(frame) { shed_keep(mut live.shed, kind, route, .None, frame) }
+            move fresh
+        }
         let result = SharedTaps.lend(mut live, mut plan, route, move drawn, show, p, now_ms)
         if result.is_err() { unavailable.push(route) }
         for (window, selected) in windows {

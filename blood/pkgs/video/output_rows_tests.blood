@@ -1,0 +1,55 @@
+namespace freemix.video
+
+priv fn output_meta(matrix: ColorMatrix, range: ColorRange) -> freemix.types.ColorMetadata {
+    let m = freemix.types.BT709_LIMITED
+    m.matrix = if matrix == .Bt601 { .Bt470Bg } else { .Bt709 }
+    m.range = if range == .Full { .Full } else { .Limited }
+    m
+}
+
+test "output rows: NV12 of any size, matrix and range equals the scalar reference" (seed: u64, mut t: std.Tape) {
+    let w = (1 + t.uint_span(0u64, 69)).to_u32()
+    let h = (1 + t.uint_span(0u64, 5)).to_u32()
+    let data = rows_noise(w.to_u64() * h.to_u64() * 4, 1 + t.uint_span(0u64, 999_999_999))
+    for matrix in [ColorMatrix.Bt601, .Bt709] { for range in [ColorRange.Limited, .Full] {
+        let m = output_meta(matrix, range)
+        assert color_matrix_of(m) == matrix && color_range_of(m) == range
+        assert rgba8_to_nv12(data, w, h, m)? == rgba8_to_nv12_scalar(data, w, h, m)?
+    } }
+}
+
+test "output rows: a fine grid of all colours equals the scalar reference in all four codings" {
+    let data: Vec<u8> = []
+    for r in 0..52u64 { for g in 0..52u64 { for b in 0..52u64 { data.push_bytes([(r * 5).to_u8(), (g * 5).to_u8(), (b * 5).to_u8(), 9u8]) } } }
+    // 208 pixels wide: nothing falls to the scalar end of a row.
+    for matrix in [ColorMatrix.Bt601, .Bt709] { for range in [ColorRange.Limited, .Full] {
+        let m = output_meta(matrix, range)
+        assert rgba8_to_nv12(data, 208, 676, m)? == rgba8_to_nv12_scalar(data, 208, 676, m)?
+    } }
+}
+
+test "output rows: a picture of the wrong length is refused" {
+    let data: Vec<u8> = Vec.filled(4 * 2 * 4, 1u8)
+    assert (try rgba8_to_nv12(data, 4, 2, freemix.types.BT709_LIMITED)).is_ok()
+    assert (try rgba8_to_nv12(data, 4, 3, freemix.types.BT709_LIMITED)).is_err() && (try rgba8_to_nv12(data, 0, 2, freemix.types.BT709_LIMITED)).is_err()
+}
+
+test "output rows: the key becomes the fourth byte, and one pixel above it is found anywhere" (seed: u64, mut t: std.Tape) {
+    let n = 1 + t.uint_span(0u64, 39)
+    let key = rows_noise(n * 4, 1 + t.uint_span(0u64, 999_999_999))
+    let fill = rows_noise(n * 4, 1 + t.uint_span(0u64, 999_999_999))
+    for i in 0..n { for c in 0..3u64 { fill[i * 4 + c] = std.num.min<u8>(fill[i * 4 + c], key[i * 4]) } }
+    let got = fill.clone()
+    assert key_into_alpha(mut got, key, true)
+    for i in 0..n * 4 { assert got[i] == (if i % 4 == 3 { key[i - 3] } else { fill[i] }) }
+    let at = t.uint_span(0u64, n - 1)
+    let c = t.uint_span(0u64, 2)
+    key[at * 4] = 7
+    fill[at * 4] = 0
+    fill[at * 4 + 1] = 0
+    fill[at * 4 + 2] = 0
+    fill[at * 4 + c] = 8
+    let shaped = fill.clone()
+    assert !key_into_alpha(mut shaped, key, true) && key_into_alpha(mut fill, key, false) && fill[at * 4 + 3] == 7
+    assert !key_into_alpha(mut fill, key[0..n * 4 - 4], false)
+}

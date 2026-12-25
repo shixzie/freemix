@@ -66,12 +66,13 @@ pub fn MixerDeskView.heard_row(view: MixerDeskView, input: WireInputId) -> Optio
     .None
 }
 
-/// Takes only the list of a page that the view does not need any more.
+/// Takes only the lists of a page that the view does not need any more.
 /// Returns whether it was news.
 pub fn MixerDeskView.heed(mut view: MixerDeskView, message: MixerDeskMessage) -> bool fails { WireError } {
     if message.server != view.server || message.revision != view.revision || message.reply is .Patch { .. } { return false }
     message.validate()?
-    let news = view.heard != message.heard
+    let news = view.heard != message.heard || view.shares != message.shares
     view.heard = message.heard.clone()
+    view.shares = message.shares.clone()
     news
 }

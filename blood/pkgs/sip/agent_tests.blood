@@ -209,6 +209,9 @@ test "sip: an INVITE without an offer gets ours, and the ACK brings the answer" 
     sq_hear(mut u, 30, info)
     sq_hear(mut u, 40, info)
     assert u.take_events().filter { e => e == .Digit { id: 1, digit: "5" } }.len() == 1 && sq_said(mut u).len() == 2
+    // One that the next overtook counts too, and each of them once.
+    for (number, key) in [(4u64, "7"), (3, "6"), (4, "7"), (3, "6")] { sq_hear(mut u, 50, info.replace("CSeq: 2 INFO", "CSeq: ${number} INFO").replace("Signal=5", "Signal=${key}")) }
+    assert u.take_events() == [SipEvent.Digit { id: 1, digit: "7" }, .Digit { id: 1, digit: "6" }].to_vec()
 }
 
 test "sip: registration proves itself, is renewed before it ends, and is taken back" {
@@ -435,4 +438,12 @@ test "sip: G.711 is that of the standard and loses little" {
         }
         at += 37
     }
+}
+
+test "sip: digits: INFO brings one key, in the ways that phones write it, and nothing else" {
+    let good: Vec<(str, str, str)> = [("application/dtmf-relay", "Signal=5\r\nDuration=160\r\n", "5"), ("application/dtmf-relay", "signal= *\r\n", "*"), ("application/dtmf-relay", "Signal=11\r\n", "#"), ("application/dtmf-relay", "Signal=10", "*"), ("application/dtmf", "7\r\n", "7"),
+        ("Application/DTMF-Relay; charset=utf-8", "Signal=a", "A"), ("application/dtmf-relay", "Signal=1\r\nSignal=2\r\n", "1")]
+    for (kind, body, want) in good { assert info_digit(kind, body) == .Some(want.clone()) }
+    let bad: Vec<(str, str)> = [("application/dtmf-relay", "Signal=16"), ("application/dtmf-relay", "Signal="), ("application/dtmf-relay", "Duration=5"), ("application/dtmf", "12345"), ("application/dtmf", ""), ("text/plain", "5"), ("", "Signal=5"), ("application/dtmf-relay", "Signal=é")]
+    for (kind, body) in bad { assert info_digit(kind, body) is .None }
 }

@@ -1,0 +1,84 @@
+namespace freemix.confine
+
+/// What the kernel would answer: runs the filter's instructions on one call.
+priv fn verdict(filter: std.bytes.Bytes, arch: u32, number: u32, args: [u32; 6]) -> u32 {
+    let words = filter.view_of()
+    let at: u64 = 0
+    let held: u32 = 0
+    for _ in 0..filter.len() / 8 {
+        let head = std.bytes.load_u32_le(words, at * 8)
+        let value = std.bytes.load_u32_le(words, at * 8 + 4)
+        let code = head & 0xffff
+        let yes = (head >> 16 & 0xff).to_u64()
+        let no = (head >> 24).to_u64()
+        at += 1
+        if code == BPF_RETURN { return value }
+        if code == BPF_LOAD {
+            held = if value == 0 { number } else if value == 4 { arch } else { args[((value - 16) / 8).to_u64()] }
+            continue
+        }
+        let holds = if code == BPF_EQUAL { held == value } else if code == BPF_AT_LEAST { held >= value } else { held & value != 0 }
+        at += if holds { yes } else { no }
+    }
+    0
+}
+
+priv const X86: u32 = 0xC000_003E
+priv const ARM: u32 = 0xC000_00B7
+
+test "hostile: the filter answers the same on both processors, and another processor's numbers end the helper" {
+    for arm in [false, true] {
+        let arch = if arm { ARM } else { X86 }
+        let program = confine_filter(Confinement { profile: .Program }, arm, 77)
+        let effects = confine_filter(Confinement { profile: .Effects }, arm, 77)
+        // Name's numbers, first and third argument, and the answers of `Program` and `Effects`.
+        let rows: Vec<((u32, u32), u32, u32, u32, u32)> = [
+            ((0, 63), 0, 0, CALL_ALLOW, CALL_ALLOW), ((257, 56), 0, 0, NO_ACCESS, CALL_ALLOW), ((41, 198), 0, 0, NO_ACCESS, NO_ACCESS),
+            ((59, 221), 0, 0, CALL_KILL, NOT_PERMITTED), ((101, 117), 0, 0, CALL_KILL, CALL_KILL), ((435, 435), 0, 0, NO_SUCH_CALL, NO_SUCH_CALL),
+            ((56, 220), 17, 0, CALL_KILL, NOT_PERMITTED), ((56, 220), 0x0001_0000, 0, CALL_KILL, CALL_ALLOW),
+            ((62, 129), 77, 0, CALL_ALLOW, CALL_ALLOW), ((62, 129), 1, 0, NOT_PERMITTED, NOT_PERMITTED), ((234, 131), 77, 0, CALL_ALLOW, CALL_ALLOW),
+            ((302, 261), 0, 0, CALL_ALLOW, CALL_ALLOW), ((302, 261), 1, 0, NOT_PERMITTED, NOT_PERMITTED),
+            ((9, 222), 0, 3, CALL_ALLOW, CALL_ALLOW), ((9, 222), 0, 7, NOT_PERMITTED, CALL_ALLOW),
+            ((16, 29), 0, 0, CALL_ERRNO | 25, CALL_ALLOW), ((268, 53), 0, 0, NOT_PERMITTED, NOT_PERMITTED), ((157, 167), 15, 0, NOT_PERMITTED, CALL_ALLOW),
+            ((157, 167), 4, 0, NOT_PERMITTED, NOT_PERMITTED), ((500, 500), 0, 0, NOT_PERMITTED, NO_SUCH_CALL), ((231, 94), 0, 0, CALL_ALLOW, CALL_ALLOW),
+        ]
+        for row in rows {
+            let number = if arm { row.0.1 } else { row.0.0 }
+            let args: [u32; 6] = [row.1, 0, row.2, 0, 0, 0]
+            assert verdict(program, arch, number, args) == row.3
+            assert verdict(effects, arch, number, args) == row.4
+        }
+        assert verdict(program, if arm { X86 } else { ARM }, 0, [0, 0, 0, 0, 0, 0]) == CALL_KILL
+        assert verdict(confine_filter(Confinement { profile: .Program, threads: true }, arm, 77), arch, if arm { 220 } else { 56 }, [0x0001_0000, 0, 0, 0, 0, 0]) == CALL_ALLOW
+        // A tool may start its program, and with the network gets internet sockets but not those of this machine.
+        for network in [false, true] {
+            let tool = confine_filter(Confinement { profile: .Tool, network }, arm, 77)
+            assert verdict(tool, arch, if arm { 221 } else { 59 }, [0, 0, 0, 0, 0, 0]) == CALL_ALLOW
+            for (domain, open) in [(1u32, false), (2, true), (10, true), (16, true), (17, false)] {
+                assert verdict(tool, arch, if arm { 198 } else { 41 }, [domain, 0, 0, 0, 0, 0]) == (if network && open { CALL_ALLOW } else { NO_ACCESS })
+            }
+            assert verdict(tool, arch, if arm { 203 } else { 42 }, [0, 0, 0, 0, 0, 0]) == (if network { CALL_ALLOW } else { NOT_PERMITTED })
+        }
+        // The kernel takes at most 4,096 instructions.
+        assert effects.len() / 8 < 4_096
+    }
+    assert verdict(confine_filter(Confinement { profile: .Effects }, false, 77), X86, 0x4000_0027, [0, 0, 0, 0, 0, 0]) == CALL_KILL
+}
+
+test "confine: what a helper may use and what it reports survive the way there" {
+    let want = Confinement { profile: .Effects, shown: ["/a folder/with \"quotes\""], written: ["/tmp/x"], devices: ["/dev/dri"], cpu_seconds: 5, keep: [4] }
+    assert confinement_of(want.word()) == .Some(want)
+    assert confinement_of("none") == .None
+    assert Report { profile: .Program }.warning("effect plug-ins") == .None
+    let bare = Report { profile: .Effects, missing: [.Files, .Network] }
+    assert bare.warning("effect plug-ins") == .Some("this machine cannot confine effect plug-ins: it can open every file that you can; it can use the network")
+}
+
+test "hostile: a helper's first line is believed only when it is the report for this work" {
+    provide { std.sys.Fs.Empty } {
+        for line in ["", "ready", "FREEMIX_CONFINED", "FREEMIX_CONFINED {}", "FREEMIX_CONFINED {\"version\":2,\"profile\":\"Program\"}"] {
+            assert (try confine_check(1, line, .Program)) == .Err(Refusal.Silent)
+        }
+        assert (try confine_check(1, Report { profile: .Effects }.line(), .Program)) == .Err(Refusal.OtherProfile)
+    }
+}

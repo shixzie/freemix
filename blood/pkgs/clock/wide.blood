@@ -23,14 +23,6 @@ priv fn bi_ceil_div(n: std.bigint.BigInt, d: std.bigint.BigInt) -> std.bigint.Bi
     if r.is_zero() { q } else if r.is_neg() { q } else { q.add(bi_one()) }
 }
 
-priv fn bi_to_i64_or_zero(x: std.bigint.BigInt) -> i64 {
-    try { x.to_i64_checked()? } catch { std.Overflow {} => 0i64 }
-}
-
 priv fn bi_div_or_zero(n: std.bigint.BigInt, d: std.bigint.BigInt) -> std.bigint.BigInt {
     try { n.div(d)? } catch { std.DivByZero {} => bi_zero() }
-}
-
-priv fn bi_rem_or_zero(n: std.bigint.BigInt, d: std.bigint.BigInt) -> std.bigint.BigInt {
-    try { n.rem(d)? } catch { std.DivByZero {} => bi_zero() }
 }

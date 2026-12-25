@@ -162,13 +162,6 @@ priv fn offset_frame(frame: u32, delta: i64) -> u32 {
     if value < 0 { 0u32 } else if value > 4_294_967_295 { 4_294_967_295u32 } else { value.to_u32() }
 }
 
-priv fn track_same<T: Ord + Copy>(a: TrackKey<T>, b: TrackKey<T>) -> bool {
-    if a.target < b.target || b.target < a.target { return false }
-    if a.phase < b.phase || b.phase < a.phase { return false }
-    if a.property < b.property || b.property < a.property { return false }
-    true
-}
-
 priv fn upsert_key(keys: Vec<Keyframe<Value>>, key: Keyframe<Value>) -> Vec<Keyframe<Value>> {
     let out: Vec<Keyframe<Value>> = copy_keys_value(keys)
     let i: u64 = 0

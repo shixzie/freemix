@@ -222,10 +222,6 @@ pub enum ControllerAct {
 @derive(Copy)
 pub struct ControllerModel {}
 
-priv fn ctl_model_recorded(s: ControllerModelState, channel: u64) -> bool {
-    if channel == 0 { s.ch_a_recorded } else { s.ch_b_recorded }
-}
-
 priv fn ctl_model_with_recorded(
     s: ControllerModelState,
     channel: u64,

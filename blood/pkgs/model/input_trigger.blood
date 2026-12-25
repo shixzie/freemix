@@ -45,6 +45,9 @@ pub enum InputTriggerEvent {
     /// The input reached or left a mix or output, by its picture bus.
     Entered { place: InputTriggerPlace }
     Left { place: InputTriggerPlace }
+    /// The caller whose voice the input carries pressed this telephone key.
+    /// The host only reports callers whose keys an operator allowed.
+    KeyPressed { key: str }
 }
 
 @derive(Eq, Show)
@@ -114,6 +117,9 @@ pub struct InputTriggerConfig {
     pub rules: Vec<InputTriggerRule>
 }
 
+/// 0 to 9, the star, the hash, and A to D, which few telephones have.
+pub fn is_phone_key(key: str) -> bool { key.len() == 1 && "0123456789*#ABCD".contains(key) }
+
 pub fn InputTriggerEvent.clock_name(event: InputTriggerEvent) -> Option<str> {
     match event {
         .CountdownCompleted { clock } | .CountdownTime { clock, .. } | .CountdownRemaining { clock, .. } => .Some(clock.clone()),
@@ -160,6 +166,7 @@ priv fn validate_input_trigger(rule: InputTriggerRule) -> () fails { ModelError 
             if remaining_ms <= 0 || remaining_ms > MAX_INPUT_TRIGGER_CLOCK_MS {
                 fail ModelError.OutOfRange { field: "input_triggers.remaining_ms" }
             },
+        .KeyPressed { key } => if !is_phone_key(key) { fail ModelError.OutOfRange { field: "input_triggers.key" } },
         _ => {},
     }
 }

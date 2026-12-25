@@ -178,7 +178,7 @@ test "args: help text lists every subcommand and canonical demo example" {
 }
 
 test "args: run_cli maps usage errors to exit code 2 with help hint" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let empty: Vec<str> = []
         let missing = run_cli(empty)
         assert missing.exit_code == 2u8

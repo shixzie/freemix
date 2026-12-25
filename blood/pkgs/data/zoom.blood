@@ -80,26 +80,26 @@ priv fn zoom_head(after: str) -> ZoomHead {
     let rest: str = std.text.trim(after).clone()
     for (word, link) in [("From ", " to "), ("De ", " a ")] {
         if !rest.starts_with(word) { continue }
-        let body: str = rest[word.len()..rest.len()].clone()
+        let body: str = freemix.types.text_between(rest, word.len(), rest.len())
         let cut: Option<u64> = try body.find(link)
         let old: Option<u64> = try body.find(" : ")
         // The oldest layout names nobody when it went to everyone.
         if old is .Some(plain) && (cut is .None || plain < (cut ?? 0)) {
             if zoom_marked(body) { return .Unknown }
-            return zoom_said(body[0..plain].clone(), .None, body[plain + 3..body.len()].clone())
+            return zoom_said(freemix.types.text_between(body, 0, plain), .None, freemix.types.text_between(body, plain + 3, body.len()))
         }
         let .Some(at) = cut else { return .Unknown }
-        let tail: str = body[at + link.len()..body.len()].clone()
+        let tail: str = freemix.types.text_between(body, at + link.len(), body.len())
         let colon = tail.find(":") catch { _ => return .Unknown }
-        let to: str = std.text.trim(tail[0..colon].clone()).clone()
+        let to: str = std.text.trim(freemix.types.text_between(tail, 0, colon)).clone()
         let open = zoom_everyone(to) && !zoom_marked(to)
-        return zoom_said(body[0..at].clone(), if open { .None } else { .Some(to) }, tail[colon + 1..tail.len()].clone())
+        return zoom_said(freemix.types.text_between(body, 0, at), if open { .None } else { .Some(to) }, freemix.types.text_between(tail, colon + 1, tail.len()))
     }
     // A cloud recording's chat holds only what everyone saw. Its tabs tell it
     // from a language we do not know, whose private messages we could miss.
     let tab: Option<u64> = try rest.find(":\t")
-    if tab is .Some(cut) && !zoom_marked(rest[0..cut].clone()) {
-        return zoom_said(rest[0..cut].clone(), .None, rest[cut + 2..rest.len()].clone())
+    if tab is .Some(cut) && !zoom_marked(freemix.types.text_between(rest, 0, cut)) {
+        return zoom_said(freemix.types.text_between(rest, 0, cut), .None, freemix.types.text_between(rest, cut + 2, rest.len()))
     }
     .Unknown
 }
@@ -167,16 +167,16 @@ pub fn zoom_messages(bytes: [u8], keep: u64, private: bool, salt: str = "") -> V
         while end < text.len() && text.byte(end) != '\n' { end += 1 }
         let stop = if end > at && text.byte(end - 1) == '\r' { end - 1 } else { end }
         // Text goes out by the character, and only as much as a title shows.
-        let line: str = if stop - at <= MAX_ZOOM_LINE_BYTES { text[at..stop].clone() } else { zoom_front(text, at, MAX_ZOOM_LINE_BYTES) }
+        let line: str = if stop - at <= MAX_ZOOM_LINE_BYTES { freemix.types.text_between(text, at, stop) } else { zoom_front(text, at, MAX_ZOOM_LINE_BYTES) }
         at = end + 1
         if zoom_time(line) is .Some((from, after)) {
             if open.take() is .Some(done) { zoom_keep(mut found, done, private, most) }
-            match zoom_head(line[after..line.len()].clone()) {
+            match zoom_head(freemix.types.text_between(line, after, line.len())) {
                 .Said { name, to, text: words } => {
                     placed += 1
                     let lines: Vec<str> = []
                     if !words.is_empty() { lines.push(words.clone()) }
-                    open = .Some(ZoomOpen { time: line[from..after].clone(), name: name.clone(), to: to.clone(), indented: words.is_empty(), lines })
+                    open = .Some(ZoomOpen { time: freemix.types.text_between(line, from, after), name: name.clone(), to: to.clone(), indented: words.is_empty(), lines })
                 }
                 .Unknown => { unknown += 1 }
             }
@@ -213,7 +213,7 @@ pub fn zoom_messages(bytes: [u8], keep: u64, private: bool, salt: str = "") -> V
 priv fn zoom_front(text: str, at: u64, limit: u64) -> str {
     let end = at + limit
     while end > at && (text.byte(end) & 0xc0) == 0x80 { end -= 1 }
-    text[at..end].clone()
+    freemix.types.text_between(text, at, end)
 }
 
 priv fn zoom_keep(mut found: Vec<ZoomMessage>, open: ZoomOpen, private: bool, most: u64) {
@@ -286,7 +286,7 @@ priv struct ZoomHookEvent { event: str, payload: ZoomHookPayload }
 pub fn zoom_hook_signed(secret: str, stamp: str, signature: str, body: [u8]) -> bool {
     if stamp.is_empty() || stamp.len() > 16 || !zoom_digits(stamp, 0, stamp.len()) { return false }
     if signature.len() != 67 || !signature.starts_with("v0=") { return false }
-    let given = std.enc.hex_decode_vec(signature[3..67].clone()) catch { _ => return false }
+    let given = std.enc.hex_decode_vec(freemix.types.text_between(signature, 3, 67)) catch { _ => return false }
     let message = std.bytes.Bytes.new()
     message.push_str("v0:${stamp}:")
     message.push_bytes(body)
@@ -337,7 +337,7 @@ pub fn zoom_hook(body: [u8]) -> ZoomHook fails { ProviderFault } {
     if text.is_empty() || name.is_empty() { return .Ignored }
     if chat.message_id.is_empty() || chat.message_id.len() > 256 { fail ProviderFault.Parse }
     // Zoom gives UTC with a date; a title wants the clock time.
-    let time: str = if chat.date_time.len() >= 19 && chat.date_time.is_ascii() && zoom_time("${chat.date_time[11..19]}") is .Some(_) { chat.date_time[11..19].clone() } else { "" }
+    let time: str = if chat.date_time.len() >= 19 && chat.date_time.is_ascii() && zoom_time("${freemix.types.text_between(chat.date_time, 11, 19)}") is .Some(_) { freemix.types.text_between(chat.date_time, 11, 19) } else { "" }
     .Said(ZoomMessage { id: std.enc.hex_str(std.crypto.sha256(chat.message_id)), time, name, text })
 }
 

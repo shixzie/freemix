@@ -56,8 +56,10 @@ pub struct RenditionReport {
     pub take: u64 = 0
     pub segment_seconds: u64
     pub ticks: u64 = 0
-    /// Ticks no rendition got, because one or all had no room.
+    /// Ticks no rendition got, because all were seconds behind.
     pub dropped: u64 = 0
+    /// Of `ticks`: those for which a rendition showed the picture before them again.
+    pub repeated: u64 = 0
     pub skipped: u64 = 0
     pub silent: u64 = 0
     /// Ticks sent as black because the output could not be drawn.
@@ -602,7 +604,7 @@ priv fn describe_renditions(desk: RenditionDesk) -> Vec<RenditionReport> {
         for i in 0..r.plan.ladder.rungs.len() { rungs.push(rendition_rung_report(r, i)) }
         out.push(RenditionReport {
             target: r.plan.target, output: r.plan.output.value, state: rendition_state(r), reason: r.fault.clone(),
-            take: r.take, segment_seconds: r.plan.ladder.seconds, ticks: r.counts.ticks, dropped: r.counts.dropped,
+            take: r.take, segment_seconds: r.plan.ladder.seconds, ticks: r.counts.ticks, dropped: r.counts.dropped, repeated: r.counts.repeated,
             skipped: r.counts.skipped, silent: r.counts.silent, gaps: r.gaps, free_bytes: r.free_bytes, rungs: move rungs, continues: if r.resume is .Some(again) { .Some(again.next) } else { .None },
         })
     }
@@ -628,7 +630,7 @@ priv fn rendition_destinations(desk: RenditionDesk) -> Vec<DestinationStatus> {
         let d = DestinationStatus {
             kind: "stream", id: r.plan.target, output: .Some(r.plan.output.value), desired: r.desired, generation: r.take,
             state: if state == "degraded" { "live" } else { state.clone() }, fault: r.fault.clone(),
-            accepted: r.counts.ticks, dropped: r.counts.dropped, elapsed_ms: r.elapsed_ms, free_bytes: r.free_bytes,
+            accepted: r.counts.ticks, dropped: r.counts.dropped, repeated: r.counts.repeated, elapsed_ms: r.elapsed_ms, free_bytes: r.free_bytes,
         }
         let live = 0u64
         for row in r.rows {

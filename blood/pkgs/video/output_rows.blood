@@ -1,0 +1,148 @@
+namespace freemix.video
+
+// The show's RGBA8 as devices take it, eight pixels at a time. Every byte
+// equals `rgb_to_yuv` of the pixel, with the chroma averaged over its block of
+// two by two; the tests hold it against `rgba8_to_nv12_scalar`.
+
+/// The factors of `rgb_to_yuv`, times 256.
+priv struct OutputLanes { luma: OutputFactors, cb: OutputFactors, cr: OutputFactors }
+
+priv struct OutputFactors { r: simd<i32, 8>, g: simd<i32, 8>, b: simd<i32, 8>, base: simd<i32, 8> }
+
+priv fn output_factors(r: i32, g: i32, b: i32, base: i32) -> OutputFactors {
+    OutputFactors { r: std.simd.i32x8.splat(r), g: std.simd.i32x8.splat(g), b: std.simd.i32x8.splat(b), base: std.simd.i32x8.splat(base * 256 + 128) }
+}
+
+priv fn output_lanes(matrix: ColorMatrix, range: ColorRange) -> OutputLanes {
+    match (matrix, range) {
+        (.Bt601, .Full) => OutputLanes { luma: output_factors(77, 150, 29, 0), cb: output_factors(-43, -85, 128, 128), cr: output_factors(128, -107, -21, 128) },
+        (.Bt709, .Full) => OutputLanes { luma: output_factors(54, 183, 19, 0), cb: output_factors(-29, -99, 128, 128), cr: output_factors(128, -116, -12, 128) },
+        (.Bt601, .Limited) => OutputLanes { luma: output_factors(66, 129, 25, 16), cb: output_factors(-38, -74, 112, 128), cr: output_factors(112, -94, -18, 128) },
+        (.Bt709, .Limited) => OutputLanes { luma: output_factors(47, 157, 16, 16), cb: output_factors(-26, -86, 112, 128), cr: output_factors(112, -102, -10, 128) },
+    }
+}
+
+/// One channel of eight pixels, within a byte.
+@inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn output_eight(px: simd<i32, 8>, f: OutputFactors) -> simd<i32, 8> {
+    let byte = std.simd.i32x8.splat(255)
+    let v = (px & byte) * f.r + ((px >> std.simd.i32x8.splat(8)) & byte) * f.g + ((px >> std.simd.i32x8.splat(16)) & byte) * f.b + f.base
+    std.simd.i32x8.min(std.simd.i32x8.max(v >> std.simd.i32x8.splat(8), std.simd.i32x8.splat(0)), byte)
+}
+
+/// Luma of one row, 16 pixels at a time. Returns how many are done.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn output_luma(rgba: [u8], from: u64, width: u64, k: OutputFactors, mut out: [u8], to: u64) -> u64 {
+    let low = std.simd.u8x16.from_array([0u8, 4, 8, 12, 255, 255, 255, 255, 1, 5, 9, 13, 255, 255, 255, 255])
+    let high = std.simd.u8x16.from_array([255u8, 255, 255, 255, 0, 4, 8, 12, 255, 255, 255, 255, 1, 5, 9, 13])
+    let b = [0u8; 32]
+    let x = 0u64
+    while x + 16 <= width {
+        let l = output_eight(std.simd.i32x8.load(rgba, from + x * 4), k)
+        let r = output_eight(std.simd.i32x8.load(rgba, from + x * 4 + 32), k)
+        (l | (r << std.simd.i32x8.splat(8))).store(mut b, 0)
+        (std.simd.u8x16.swizzle(std.simd.u8x16.load(b, 0), low) | std.simd.u8x16.swizzle(std.simd.u8x16.load(b, 16), high)).store(mut out, to + x)
+        x += 16
+    }
+    x
+}
+
+/// Cb and Cr of eight pixels, in the two halves of a lane.
+@inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn output_pair(px: simd<i32, 8>, k: OutputLanes) -> simd<i32, 8> {
+    output_eight(px, k.cb) | (output_eight(px, k.cr) << std.simd.i32x8.splat(16))
+}
+
+/// The averages of four blocks from the sums of their columns: each stands in two lanes.
+@inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn output_blocks(columns: simd<i32, 8>) -> simd<i32, 8> {
+    let beside = std.simd.u8x32.from_array([4u8, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11])
+    let b = [0u8; 32]
+    columns.store(mut b, 0)
+    std.simd.u8x32.swizzle(std.simd.u8x32.load(b, 0), beside).store(mut b, 0)
+    let sum = columns + std.simd.i32x8.load(b, 0) + std.simd.i32x8.splat(0x0002_0002)
+    (sum >> std.simd.i32x8.splat(2)) & std.simd.i32x8.splat(0x00ff_00ff)
+}
+
+/// Chroma of the rows at `a` and `b`, 16 pixels at a time. Returns how many are done.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn output_chroma(rgba: [u8], a: u64, b: u64, width: u64, k: OutputLanes, mut out: [u8], to: u64) -> u64 {
+    let low = std.simd.u8x16.from_array([0u8, 2, 8, 10, 255, 255, 255, 255, 1, 3, 9, 11, 255, 255, 255, 255])
+    let high = std.simd.u8x16.from_array([255u8, 255, 255, 255, 0, 2, 8, 10, 255, 255, 255, 255, 1, 3, 9, 11])
+    let s = [0u8; 32]
+    let x = 0u64
+    while x + 16 <= width {
+        let at = x * 4
+        let l = output_blocks(output_pair(std.simd.i32x8.load(rgba, a + at), k) + output_pair(std.simd.i32x8.load(rgba, b + at), k))
+        let r = output_blocks(output_pair(std.simd.i32x8.load(rgba, a + at + 32), k) + output_pair(std.simd.i32x8.load(rgba, b + at + 32), k))
+        (l | (r << std.simd.i32x8.splat(8))).store(mut s, 0)
+        (std.simd.u8x16.swizzle(std.simd.u8x16.load(s, 0), low) | std.simd.u8x16.swizzle(std.simd.u8x16.load(s, 16), high)).store(mut out, to + x)
+        x += 16
+    }
+    x
+}
+
+priv fn output_pixel(rgba: [u8], at: u64, matrix: ColorMatrix, range: ColorRange) -> Yuv8 {
+    rgb_to_yuv(Rgba8 { r: rgba[at], g: rgba[at + 1], b: rgba[at + 2], a: 255 }, matrix, range)
+}
+
+/// Converts tightly packed RGBA8 to NV12 (luma plane followed by interleaved
+/// U/V chroma pairs), honouring `meta` matrix and range.
+pub fn rgba8_to_nv12(rgba: [u8], width: u32, height: u32, meta: freemix.types.ColorMetadata) -> Vec<u8> fails { VideoError } {
+    validate_rgba_input(rgba, width, height)?
+    let (matrix, range) = (color_matrix_of(meta), color_range_of(meta))
+    let k = output_lanes(matrix, range)
+    let (w, h) = (width.to_u64(), height.to_u64())
+    let (cw, ch) = chroma_size(width, height)
+    let out: Vec<u8> = Vec.zeroed_u8(w * h + 2 * cw * ch)
+    for y in 0..h {
+        for x in output_luma(rgba, y * w * 4, w, k.luma, mut out, y * w)..w {
+            out[y * w + x] = output_pixel(rgba, (y * w + x) * 4, matrix, range).y
+        }
+    }
+    for cy in 0..ch {
+        let to = w * h + cy * cw * 2
+        // A last row without a partner has blocks of two pixels.
+        let done = if cy * 2 + 1 < h { output_chroma(rgba, cy * 2 * w * 4, (cy * 2 + 1) * w * 4, w, k, mut out, to) } else { 0u64 }
+        for cx in done / 2..cw {
+            let (u, v, n) = (0u64, 0u64, 0u64)
+            for y in cy * 2..std.num.min<u64>(cy * 2 + 2, h) { for x in cx * 2..std.num.min<u64>(cx * 2 + 2, w) {
+                let p = output_pixel(rgba, (y * w + x) * 4, matrix, range)
+                u += p.u.to_u64()
+                v += p.v.to_u64()
+                n += 1
+            } }
+            out[to + cx * 2] = ((u + n / 2) / n).to_u8()
+            out[to + cx * 2 + 1] = ((v + n / 2) / n).to_u8()
+        }
+    }
+    out
+}
+
+/// Puts the first byte of each pixel of a grey `key` into the fourth of `fill`. False if `shaped` and a pixel is
+/// brighter than its key: then the fill was made for another keyer, and its bytes are of no use.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn key_into_alpha(mut fill: [u8], key: [u8], shaped: bool) -> bool {
+    if key.len() != fill.len() || fill.len() % 4 != 0 { return false }
+    let byte = std.simd.i32x8.splat(255)
+    let color = std.simd.i32x8.splat(0x00ff_ffff)
+    let over = std.simd.i32x8.splat(0)
+    let at = 0u64
+    while at + 32 <= fill.len() {
+        let p = std.simd.i32x8.load(fill, at)
+        let a = std.simd.i32x8.load(key, at) & byte
+        // A channel above its key makes the difference negative.
+        over = over | (a - (p & byte)) | (a - ((p >> std.simd.i32x8.splat(8)) & byte)) | (a - ((p >> std.simd.i32x8.splat(16)) & byte))
+        ((p & color) | (a << std.simd.i32x8.splat(24))).store(mut fill, at)
+        at += 32
+    }
+    let bad = false
+    for lane in std.simd.i32x8.to_array(over) { if lane < 0 { bad = true } }
+    while at < fill.len() {
+        let a = key[at]
+        if fill[at] > a || fill[at + 1] > a || fill[at + 2] > a { bad = true }
+        fill[at + 3] = a
+        at += 4
+    }
+    !(shaped && bad)
+}

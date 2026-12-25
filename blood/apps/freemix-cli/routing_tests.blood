@@ -1,7 +1,7 @@
 namespace freemix_cli_main
 
 test "local display and logical routes keep project slots, locks, journal revisions and unrelated edits" {
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let path = "route.freemix"
         assert run_cli(["new", path.clone()]).exit_code == 0
         let list = run_cli(["logical-output-list", path.clone(), "--json"])

@@ -1,0 +1,2 @@
+# Items whose failure does not block, each for 14 days at most. Only the coordinator lands a line. fmci refuses a line past its end date.
+#item	owner	since	until	reason

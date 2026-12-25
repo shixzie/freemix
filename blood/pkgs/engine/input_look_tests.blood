@@ -1,0 +1,86 @@
+namespace freemix.engine
+
+priv fn il_look(show: ShowState) -> freemix.model.InputKind {
+    let last = show.inputs[show.inputs.len() - 1].saved_kind
+    match last { .Some(kind) => kind.clone(), .None => .Replay }
+}
+
+test "virtual input: its look changes in part, on air too, is one step back and refuses what does not fit" {
+    let made = ok(ShowState.demo(), .Catalogue { edit: .Create { input: input5(), name: "Close-up", source: .Alias { target: input1() } } }).show
+    let id = input5()
+    let plain: freemix.model.InputKind = .Alias { target: input1(), crop: .None, effects: [], opacity: 255, mask: .None, place: .None }
+    assert il_look(made) == plain
+    let blur = freemix.model.LayerEffect { name: "blur", parameters: [4] }
+    let crop = freemix.model.CropRect { x: 0, y: 0, width: 100, height: 100 }
+    let cut = ok(made, .Catalogue { edit: .Look { input: id, look: InputLook { crop: .Some(.Some(crop)), opacity: .Some(128) } } }).show
+    let next = ok(cut, .Catalogue { edit: .Look { input: id, look: InputLook { effects: .Some([blur.clone()]), place: .Some(.Some(freemix.model.PicturePlace { x: 10, y: 0, width: 50, height: 50 })) } } })
+    assert next.events == [EngineEvent.CatalogueChanged { operation: .Look, inputs: [id], refused: [] }]
+    // What was not named is as it was.
+    assert il_look(next.show) == .Alias { target: input1(), crop: .Some(crop), effects: [blur], opacity: 128, mask: .None,
+        place: .Some(freemix.model.PicturePlace { x: 10, y: 0, width: 50, height: 50 }) }
+    let back = ok(next.show, .Undo { expected_edit: .None }).show
+    assert il_look(back) == il_look(cut) && il_look(ok(back, .Redo { expected_edit: .None }).show) == il_look(next.show)
+    // A picture without a crop is asked for by name.
+    assert il_look(ok(cut, .Catalogue { edit: .Look { input: id, look: InputLook { crop: .Some(.None), opacity: .Some(255) } } }).show) == plain
+    for (look, code) in [(InputLook { crop: .Some(.Some(freemix.model.CropRect { x: 0, y: 0, width: 0, height: 9 })) }, "invalid_look"),
+        (InputLook { effects: .Some([freemix.model.LayerEffect { name: "melt", parameters: [1] }]) }, "invalid_look"),
+        (InputLook { mask: .Some(.Some(freemix.model.RectMask { x: 90, y: 0, width: 20, height: 10 })) }, "mask_outside")] {
+        assert ld_issue(cut, .Catalogue { edit: .Look { input: id, look: look.clone() } }).ends_with(code)
+    }
+    assert ld_issue(cut, .Catalogue { edit: .Look { input: input1(), look: InputLook { opacity: .Some(1) } } }).ends_with("not_virtual")
+    assert ld_issue(cut, .Catalogue { edit: .Slides { input: id, pace: SlidePace { slide_frames: .Some(9) } } }).ends_with("not_a_slideshow")
+}
+
+test "slideshow: its pace changes in part and is one step back" {
+    let source: freemix.model.InputSourceSpec = .Slideshow { config: freemix.model.SlideshowConfig { source: .Folder { folder: "asset://slides" } } }
+    let show = ok(ShowState.demo(), .Catalogue { edit: .Create { input: input5(), name: "Slides", source } }).show
+    let was = il_look(show)
+    let done = ok(show, .Catalogue { edit: .Slides { input: input5(), pace: SlidePace { slide_frames: .Some(77) } } }).show
+    let (.Slideshow { config: before }, .Slideshow { config: after }) = (was.clone(), il_look(done)) else { assert false; return }
+    assert after == freemix.model.SlideshowConfig { slide_frames: 77, ..before.clone() } && il_look(ok(done, .Undo { expected_edit: .None }).show) == was
+}
+
+test "title animation: it plays in anywhere, out only on an overlay, and a title without one refuses" {
+    let show = tf_show([2], freemix.model.TitleInput {})
+    let (in_, out) = (EngineCommand.TitleAnimate { input: input2(), out: false }, EngineCommand.TitleAnimate { input: input2(), out: true })
+    assert ld_issue(show, in_).ends_with("title_not_animated") || show.titles[0].runtime.playback.in_duration_ms > 0
+    show.titles[0].runtime.playback.in_duration_ms = 300
+    show.titles[0].runtime.playback.out_duration_ms = 300
+    let played = ok(show, in_)
+    assert played.show.titles[0].runtime.playback.state is .In && played.show.titles[0].on_air_channel.is_none()
+    assert ld_issue(played.show, out).ends_with("title_not_on_air")
+    assert ld_issue(show, .TitleAnimate { input: input1(), out: false }) != ""
+    let aired = played.show.clone()
+    aired.titles[0].on_air_channel = .Some(1)
+    let gone = ok(aired, out)
+    assert gone.show.titles[0].runtime.playback.state is .Out && gone.events[0] is .TitlePlaybackChanged { state: "out", .. }
+}
+
+test "strip levels: they are saved with the show, read back and bounded" {
+    let levels = freemix.model.MixerStripLevels { master_millidb: -6_000, left_millidb: 3_000, right_millidb: -3_000 }
+    let done = ok(ShowState.demo(), .SetStripLevels { input: input2(), levels }).show
+    let saved = saved_mixer_state(done)
+    assert saved is .Some(state) && state.levels == [freemix.model.MixerInputLevels { input: input2(), levels }]
+    let read = std.json.decode<Option<freemix.model.MixerState>>(std.json.encode(saved))?
+    let fresh = ShowState.demo()
+    restore_mixer_state(mut fresh, read)?
+    assert fresh.inputs[1].strip.levels == levels && fresh.inputs[0].strip.levels.is_unity()
+    // A show without them is written as before.
+    assert !(std.json.encode(saved_mixer_state(ShowState.demo())).contains("levels"))
+    assert ld_issue(done, .SetStripLevels { input: input2(), levels: freemix.model.MixerStripLevels { left_millidb: 24_001 } }).ends_with("out_of_range")
+}
+
+test "virtual input: it keeps a place for its camera, saved, one step back, and none by name" {
+    let id = input5()
+    let show = ok(ShowState.demo(), .Catalogue { edit: .Create { input: id, name: "Pulpit", source: .Alias { target: input1() } } }).show
+    let at = freemix.model.CameraPlace { pan: -700, tilt: 12, zoom: .Some(4_000) }
+    let done = ok(show, .Catalogue { edit: .Look { input: id, look: InputLook { camera: .Some(.Some(at)) } } }).show
+    assert il_look(done) is .Alias { camera: .Some(kept), opacity: 255, .. } && kept == at
+    assert std.json.decode<freemix.model.InputKind>(std.json.encode(il_look(done)))? == il_look(done)
+    // One without a place is written as before.
+    assert !(std.json.encode(il_look(show)).contains("camera"))
+    assert il_look(ok(done, .Undo { expected_edit: .None }).show) == il_look(show)
+    assert il_look(ok(done, .Catalogue { edit: .Look { input: id, look: InputLook { camera: .Some(.None) } } }).show) == il_look(show)
+    let bad = freemix.model.CameraPlace { pan: 40_000 }
+    assert ld_issue(done, .Catalogue { edit: .Look { input: id, look: InputLook { camera: .Some(.Some(bad)) } } }).ends_with("invalid_look")
+}

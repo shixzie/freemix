@@ -143,8 +143,39 @@ test "media list: auto first cues paused and a shuffled loop starts the next cyc
     for i in 1..=8 { list.items.push(MediaListItem { id: i.to_u32(), asset_uri: "asset://${i}.mp4" }) }
     assert list.forward(false) is .None && list.forward(true) is .None
     list.options.auto_next = true
-    assert list.forward(true) == .Some(MediaListStep { item: 4, cycle: 0, playing: false })
+    assert list.forward(true) == .Some(MediaListStep { item: 5, cycle: 1, playing: false })
+    let straight = list.clone()
+    straight.options.shuffle_seed = .None
+    straight.active = 8
+    assert straight.forward(true) == .Some(MediaListStep { item: 1, cycle: 0, playing: false })
     list.options.loop_list = true
     assert list.forward(true) == .Some(MediaListStep { item: 5, cycle: 1, playing: true })
     assert list.active == 6 && list.cycle == 0 && list.forward(false) == list.forward(true)
+}
+
+test "media list: a shuffled pass never starts with what ended the pass before" {
+    for len in 2..=9 {
+        for seed in 0..40 {
+            let last: Option<u64> = .None
+            for cycle in 0..60 {
+                let order = media_list_play_order(len, .Some(seed), cycle)
+                for place in 0..len { assert order.contains(place) }
+                assert last != .Some(order[0])
+                last = .Some(order[order.len() - 1])
+            }
+        }
+    }
+    assert media_list_play_order(1, .Some(3), 7) == [0u64]
+}
+
+test "media list: an item comes in by its own transition, or else the list's" {
+    let list = MediaList { items: [MediaListItem { id: 1, asset_uri: "asset://a.mp4" }, MediaListItem { id: 2, asset_uri: "asset://b.mp4" }] }
+    assert !std.json.encode(list.items[0]).contains("transition")
+    let wipe = MediaListTransition { kind: .Wipe, duration_frames: 9 }
+    list.items[1].transition = .Some(wipe)
+    assert list.transition_into(2) == wipe && list.transition_into(1) == list.options.transition
+    assert std.json.decode<MediaList>(std.json.encode(list))? == list
+    list.validate()?
+    list.items[1].transition = .Some(MediaListTransition { kind: .Fade, duration_frames: 0 })
+    assert (try list.validate()).is_err()
 }

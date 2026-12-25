@@ -262,3 +262,87 @@ test "shared routes: virtual cameras and OMT share Program and Preview keeps its
         }
     }
 }
+
+/// Ticks of the real output path. Returns how often Program, the wall and Preview were drawn and the wall was sent.
+priv fn shed_phase(mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project, price: u64, ticks: u64, mut steps: Vec<u64>) -> [u64; 4]
+    needs { SharedBook, freemix.live_sink.Sinks, freemix.live_sink.Volume, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter,
+        DisplayProbe, freemix.process.Processes, std.sys.Clock, std.sys.Fs, OmtPeers, VdRoom, std.test.Asserts } {
+    let budget: u64 = 33_333_333
+    let behind: u64 = 0
+    let seen: [u64; 4] = [0; 4]
+    for _ in 0..ticks {
+        show.current_frame += 1
+        let at = 100 + show.current_frame * 33
+        encode_shared_outputs(mut live, show, p, at)
+        let work: u64 = 0
+        for row in SharedBook.rows() {
+            if row == "draw program 16" { seen[0] += 1; work += price * 1_000_000 }
+            if row == "draw output 16" { seen[1] += 1; work += 14_000_000 }
+            if row == "draw other 16" { seen[2] += 1; work += 6_000_000 }
+            if row.starts_with("omt 1") { seen[3] += 1 }
+        }
+        vd_pumps(mut live.virtual_cameras, at, 4)
+        VdRoom.tick()
+        behind = (behind + work).saturating_sub(budget)
+        // The clock never has to give up a frame.
+        assert behind <= budget * MAX_CATCH_UP_FRAMES
+        let step = live.shed.step
+        shed_tick(mut live.shed, work, behind, budget)
+        if live.shed.step != step { steps.push(live.shed.step) }
+    }
+    seen
+}
+
+/// Makes the first output a MultiView.
+priv fn shed_wall(mut p: freemix.model.Project) -> freemix.types.OutputId {
+    p.outputs = [freemix.model.Output {}].to_vec()
+    let id = p.outputs[0].id
+    let cells: Vec<freemix.model.LogicalMultiViewCell> = [.Program, .Preview]
+    let wall = freemix.model.LogicalOutputConfig { slot: 1, output: id, source: .MultiView { cells } }
+    p.logical_outputs = [wall].to_vec()
+    id
+}
+
+priv fn shed_overload()
+    needs { SharedBook, freemix.live_sink.Sinks, freemix.live_sink.Volume, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter,
+        DisplayProbe, freemix.process.Processes, std.sys.Clock, std.sys.Fs, OmtPeers, VdRoom, std.test.Asserts } fails { BootError, MediaError, std.sys.IoError, freemix.daemon_arguments.ArgError, freemix.engine.EngineLoadError } {
+    let p = vd_project()?
+    VdRoom.install(vd_ports(16, true))
+    let show = freemix.engine.from_project(p)?
+    let id = shed_wall(mut p)
+    let live = new_media()
+    live.native = true
+    live.virtual_cameras = vd_desk(p, ["1=program", "3=preview"])?
+    vd_open(mut live.virtual_cameras, 0)
+    live.omt = shared_omt(.Output(id))
+    live.omt_status = describe_omt(live.omt)
+    for phase in 0..3u64 {
+        let steps: Vec<u64> = [live.shed.step]
+        let ticks: u64 = if phase == 2 { 1500 } else { 400 }
+        let seen = shed_phase(mut live, mut show, p, if phase == 0 { 20 } else if phase == 1 { 28 } else { 6 }, ticks, mut steps)
+        let (programs, walls, previews, sends) = (seen[0], seen[1], seen[2], seen[3])
+        // Program is drawn on every tick, and a MultiView that is sent has every tick too.
+        assert programs == ticks && sends == ticks
+        if phase == 0 {
+            // 20 + 14 + 6 ms do not fit. MultiView at a quarter does, so Preview is left alone.
+            assert steps == [0u64, 1, 2].to_vec() && previews == ticks && walls < ticks / 2
+            assert shed_report(live.shed) == .Some(ShedReport { step: 2, multiview_every: 4, preview_every: 1, taken: 2 })
+        } else if phase == 1 {
+            // Then the rest of MultiView, and only after that Preview.
+            assert steps == [2u64, 3, 4, 5].to_vec() && previews < ticks / 2 && walls < ticks / 7
+        } else {
+            // Everything comes back, in the other order.
+            assert steps == [5u64, 4, 3, 2, 1, 0].to_vec() && live.shed.kept.is_empty()
+        }
+    }
+    let _ = stop_virtual(mut live.virtual_cameras)
+}
+
+test "deep: overload sheds MultiView before Program" {
+    provide { SharedBook.Memory, std.sys.MemFs, VdPipes, std.sys.Clock.Test, KfCalls(KfTrouble {}), RtmSpace,
+        freemix.presenter.Presenter.Off, DisplayProbe.Off, KeyFillPictures.Cpu } {
+        provide { SharedRenderer, SharedPeers } {
+            shed_overload()?
+        }
+    }
+}

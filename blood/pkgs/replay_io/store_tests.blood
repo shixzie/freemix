@@ -63,12 +63,25 @@ test "frames play back from finished and open segments, and gaps do not" {
         let out = std.bytes.Bytes.new()
         assert (try s.frame_at(cam(1), 10 * FRAME_NS, mut out)) is .Err(.NoMedia { .. })
         assert (try put(mut s, 1, 9)) is .Err(.InvalidFrame { .. })
-        // One lost frame is held; three are a gap.
+        // A lost frame is held, and so are more; what lacks for longer than half a second is a gap.
         let _ = put(mut s, 1, 11)?
         assert s.frame_at(cam(1), 10 * FRAME_NS, mut out)?.observation.source_frame == 9
-        let _ = put(mut s, 1, 15)?
-        assert (try s.frame_at(cam(1), 13 * FRAME_NS, mut out)) is .Err(.NoMedia { .. })
-        assert s.live_edge_ns() == .Some(15 * FRAME_NS)
+        let held = 11 + (REPLAY_HOLD_NS / FRAME_NS).to_u64()
+        let _ = put(mut s, 1, held)?
+        assert s.frame_at(cam(1), (held.to_i64() - 1) * FRAME_NS, mut out)?.observation.source_frame == 11
+        let whole = freemix.replay.ReplayEvent { angles: [cam(1)], ..event(1, 5, held) }
+        let _ = s.capture_event(whole)?
+        let beyond = freemix.replay.ReplayEvent { angles: [cam(1)], ..event(2, 5, held + 3) }
+        assert (try s.capture_event(beyond)).is_err()
+        let gap = held + (REPLAY_HOLD_NS / FRAME_NS).to_u64() + 1
+        let _ = put(mut s, 1, gap)?
+        assert (try s.frame_at(cam(1), (gap.to_i64() - 1) * FRAME_NS, mut out)) is .Err(.NoMedia { .. })
+        assert s.live_edge_ns() == .Some(gap.to_i64() * FRAME_NS)
+        // The same after a restart.
+        s.save()?
+        let back = mount_replay(small_config("/r", 20))?.store
+        assert back.frame_at(cam(1), (held.to_i64() - 1) * FRAME_NS, mut out)?.observation.source_frame == 11
+        assert (try back.frame_at(cam(1), (gap.to_i64() - 1) * FRAME_NS, mut out)) is .Err(.NoMedia { .. })
     }
 }
 
@@ -232,6 +245,89 @@ test "a saved event survives power loss with all of its media" {
     }
 }
 
+test "a power cut costs at most what the writer had not finished, and the rest needs no mark" {
+    for seed in 0..60 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true })
+            let s = mount_replay(small_config("/r", 30))?.store
+            s.hand_off(true)
+            let jobs: Vec<DiskJob> = []
+            // Frames of each camera in the segments that the writer has finished.
+            let safe: [u64; 2] = [0, 0]
+            for n in 0..30 {
+                for c in 1..3 { let _ = put(mut s, c, n)? }
+                for j in move s.take_jobs() { jobs.push(move j) }
+                // A slow writer: it does one job in every third round, or in every fifth.
+                if n % (3 + seed % 2 * 2) == 2 && !jobs.is_empty() {
+                    let done = jobs.try_remove(0) ?? { continue }
+                    for x in s.disk.sealing {
+                        if x.job != done.id { continue }
+                        for m in s.media { if m.id == x.segment { safe[m.head.camera - 1] += m.entries.len() } }
+                    }
+                    assert s.job_done(done.run())
+                }
+            }
+            assert s.unmarked() > 0 && safe[0] > 0
+            std.sim.Disk.crash(seed)
+            let m = mount_replay(small_config("/r", 30))?
+            for c in 1..3 { for n in 0..safe[c - 1] { assert shows(m.store, c, n) } }
+            // Of the others, whole frames are kept without a mark, and nothing damaged is listed.
+            for media in m.store.media {
+                for e in media.entries { assert shows(m.store, media.head.camera, (e.head.at_ns / FRAME_NS).to_u64()) }
+            }
+        }
+    }
+}
+
+test "frames that reached the disk are kept although their segment has no mark" {
+    provide { std.sys.MemFs } {
+        let s = mount_replay(small_config("/r", 30))?.store
+        s.hand_off(true)
+        for n in 0..14 { let _ = put(mut s, 1, n)? }
+        assert s.unmarked() == 3 && s.media.filter({ m => m.marked }).len() == 0
+        // The writer never ran: the process was killed.
+        let m = mount_replay(small_config("/r", 30))?
+        for n in 0..14 { assert shows(m.store, 1, n) }
+        assert m.report.unreadable.len() == 0
+    }
+}
+
+test "a store that hands its jobs off counts, saves and closes as one that waits" {
+    provide { std.sys.MemFs } {
+        let s = mount_replay(small_config("/r", 30))?.store
+        s.hand_off(true)
+        for n in 0..10 { for c in 1..3 { let _ = put(mut s, c, n)? } }
+        // What is missing on disk is counted, so the budget holds.
+        assert disk_bytes("/r")? + 6 * BLOCK == s.status().media_bytes
+        let _ = s.capture_event(event(1, 2, 6))?
+        let first = s.save_number()
+        assert s.save_state(first) is .Waiting
+        let jobs = s.take_jobs()
+        assert jobs.len() == 5 && s.is_saving()
+        // One that comes while the first is on its way goes with the next save.
+        let _ = s.capture_event(event(2, 3, 7))?
+        assert s.take_jobs().is_empty()
+        for j in jobs { assert s.job_done(j.run()) }
+        assert s.save_state(first) is .Saved && s.save_state(s.save_number()) is .Waiting && s.unmarked() == 0
+        assert disk_bytes("/r")? + 2 * BLOCK == s.status().media_bytes
+        for j in s.take_jobs() { assert s.job_done(j.run()) }
+        assert s.save_state(s.save_number()) is .Saved
+        // One that fails says so, and the next one writes it after all.
+        let _ = s.capture_event(event(3, 3, 8))?
+        let bad = s.save_number()
+        for j in s.take_jobs() { assert s.job_done(DiskDone { id: j.id, error: .Some(.State { detail: "no room" }) }) }
+        assert s.save_state(bad) is .Failed { .. }
+        let _ = s.capture_event(event(4, 3, 8))?
+        for j in s.take_jobs() { assert s.job_done(j.run()) }
+        assert s.save_state(bad) is .Saved
+        let back = mount_replay(small_config("/r", 30))?.store
+        assert back.state.events.events.len() == 4
+        s.hand_off(false)
+        s.close()?
+        assert s.media.filter({ m => m.marked }).len() == s.media.len()
+    }
+}
+
 test "a write that fails at any point loses only its own frame" {
     let failures: u64 = 0
     for at in 1..60 {
@@ -323,5 +419,18 @@ test "replay library: a project from before the library file opens unchanged and
         for id in 61..=200 { let _ = again.capture_event(big_event(id))? }
         let last = mount_replay(small_config("/r", 20))?.store
         assert last.state.events.events.len() == 200 && last.state.events.events[0..60] == was.events[0..60]
+    }
+}
+
+test "a sealed segment that the catalogue does not take is told, once" {
+    provide { std.sys.MemFs } {
+        let s = mount_replay(small_config("/r", 20))?.store
+        s.hand_off(true)
+        // The fifth frame begins a second segment and seals the first.
+        for n in 0..5 { let _ = put(mut s, 1, n)? }
+        let jobs = s.take_jobs()
+        s.state.catalog.segments = []
+        for j in jobs { assert s.job_done(j.run()) }
+        assert s.take_trouble().len() == 1 && s.take_trouble().is_empty()
     }
 }

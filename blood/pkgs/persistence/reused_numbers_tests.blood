@@ -1,0 +1,63 @@
+namespace freemix.persistence
+
+/// Projects as an older build left them, one after each edit: input 9 came, went, and its number was given to another.
+priv fn rn_steps() -> Vec<freemix.model.Project> {
+    let empty = pw_show()
+    let first = pw_show()
+    first.add_input(freemix.model.Input { id: freemix.types.InputId { value: 9 }, name: "Old camera", kind: .Media { asset_uri: "asset://clips/old.mov", playback: freemix.model.MediaPlaybackSettings {} } }) ?? ()
+    let second = pw_show()
+    second.add_input(freemix.model.Input { id: freemix.types.InputId { value: 9 }, name: "New guest", kind: .Image { config: freemix.model.ImageInputConfig { asset_uri: "asset://logo.png" } } }) ?? ()
+    [empty.clone(), first, empty, second]
+}
+
+/// Name and bytes of the files that opening a project reads.
+priv fn rn_files(root: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<(str, str)> = []
+    for folder in [root.clone(), journal_directory(root)] {
+        for entry in std.sys.Fs.list(folder)? {
+            let path = join_path(folder, entry.name)
+            if std.sys.Fs.lstat(path)?.kind == .File { out.push((path.clone(), std.sys.Fs.read_text(path)?)) }
+        }
+    }
+    out
+}
+
+test "recovery: a journal that gave a removed number to another input opens as it was left" {
+    provide { std.sys.MemFs } {
+        let root = "older.freemix"
+        let steps = rn_steps()
+        for i in 1..steps.len() { let _ = append_project(root, i - 1, "key-${i}", "edit-${i}", "edit", 0, steps[i - 1], steps[i])? }
+        let before = rn_files(root)?
+        let found = recover_bundle(root)?
+        assert found.project == steps[3] && found.last_revision == 3 && found.warnings.is_empty()
+        assert rn_files(root)? == before
+    }
+}
+
+test "recovery: a record that does not fit is refused with its number and the way out, and no file is touched" {
+    provide { std.sys.MemFs } {
+        let root = "odd.freemix"
+        let steps = rn_steps()
+        let _ = append_project(root, 0, "key-1", "edit-1", "edit", 0, steps[0], steps[1])?
+        // Its writer stood on a project that this journal does not have.
+        let other = steps[1].clone()
+        other.name = "Saturday"
+        let _ = append_project(root, 1, "key-2", "edit-2", "private words", 0, other, steps[2])?
+        let _ = append_project(root, 2, "key-3", "edit-3", "edit", 0, steps[2], steps[3])?
+        let before = rn_files(root)?
+        for heal in [true, false] {
+            let refused = try recover_bundle(root, heal)
+            assert refused is .Err(.JournalStep { sequence: 2, revision: 2, checkpoint: 0, later: 3, .. })
+            if refused is .Err(e) {
+                let said = e.message()
+                assert said.contains("record 2 (revision 2)") && said.contains("nothing was changed") && said.contains("--recover-to-checkpoint") &&
+                    said.contains("the 3 records after it") && !said.contains("private")
+            }
+            assert rn_files(root)? == before
+        }
+        // And what it promises.
+        let report = abandon_to_checkpoint(root)?
+        assert report.batches.len() == 3 && report.archive.is_some()
+        assert recover_bundle(root)?.project == steps[0]
+    }
+}

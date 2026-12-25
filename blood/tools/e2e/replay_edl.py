@@ -51,6 +51,8 @@ def cells(raw):
 
 
 def rows_of(path):
+    if path.endswith(".otio"):
+        return timeline_rows(path)
     """What OpenTimelineIO found: file, first frame's timecode number, frames of output, speed, dissolve, markers."""
     track = otio.adapters.read_from_file(path, "cmx_3600", rate=rate()).tracks[0]
     rows, fade = [], 0
@@ -67,6 +69,24 @@ def rows_of(path):
             # Speeds are rounded to a tenth of a frame a second. Replay has quarters.
             "speed": round(speed * 4) / 4, "off": abs(speed - round(speed * 4) / 4), "fade": fade,
             "at": round(track.range_of_child(item).start_time.value), "markers": [(m.name, m.color) for m in item.markers], "reel": item.metadata["cmx_3600"]["reel"], "notes": notes,
+        })
+        fade = 0
+    return rows
+
+
+def timeline_rows(path):
+    """The same from the OpenTimelineIO file, which its library has to read and find sound."""
+    line = otio.adapters.read_from_file(path)
+    rows, fade = [], 0
+    for item in line.tracks[0]:
+        if isinstance(item, otio.schema.Transition):
+            fade = round(item.out_offset.value)
+            continue
+        speed = next((e.time_scalar for e in item.effects), 1.0)
+        rows.append({
+            "file": item.media_reference.target_url, "from": round(item.source_range.start_time.value), "frames": round(item.source_range.duration.value), "speed": speed, "off": 0,
+            "fade": fade, "at": round(line.tracks[0].range_of_child(item).start_time.value), "markers": [(m.name, m.color) for m in item.markers],
+            "reel": item.metadata["freemix"]["reel"], "notes": list(item.metadata["freemix"]["notes"]),
         })
         fade = 0
     return rows
@@ -121,23 +141,27 @@ def one(num, den):
         ids = [e["id"] for e in sorted(d.status()["events"], key=lambda e: e["id"])]
         for i, colour in zip(ids, ("green", "red", "blue", "purple")):
             d.do("replay", "mark", i, f"colour={colour}")
-        r = d.do("reel", "create", "Cut list", f"{ids[0]}:101,trim-out={FADE + 3}", f"{ids[1]}:102,dissolve={FADE}", f"{ids[2]}:101,speed=50", f"{ids[3]}:102,speed=50,reverse", f"{ids[0]}:102,speed=75", f"{ids[3]}:101")
+        r = d.do("reel", "create", "Cut list", f"{ids[0]}:101,trim-out={FADE + 3}", f"{ids[1]}:102,dissolve={FADE}", f"{ids[2]}:101,speed=50", f"{ids[3]}:102,speed=50,reverse", f"{ids[0]}:102,speed=75", f"{ids[3]}:101", f"{ids[1]}:101,reverse")
         r = d.do("reel", "export", d.status("reel")["reels"][0]["reel"], "/exports/cut.mp4", "--wait", "--seconds", "200")
         if not check("a reel with a dissolve, slow and reversed clips is exported", r.returncode == 0, d.log if r.returncode else ""):
             return
         check("the daemon ends in order", d.stop() == 0)
         path = f"{d.dir}/out/cut.mp4"
         text = open(path + ".edl").read()
-        rows = rows_of(path + ".edl")
+        rows, line = rows_of(path + ".edl"), rows_of(path + ".otio")
         shown = gray(["-i", path, "-map", "0:v:0", "-vf", f"scale={rx.W}:{rx.H}:out_range=tv,format=gray", "-fps_mode", "passthrough"])
         check("the list says how to count", ("FCM: DROP FRAME" in text) == drop())
-        check("OpenTimelineIO finds six clips without a hole, as long as the movie", len(rows) == 6 and sum(r["frames"] for r in rows) == len(shown), f"{[r['frames'] for r in rows]} for {len(shown)}")
-        check("it finds the speeds and the dissolve", [r["speed"] for r in rows] == [1, 1, .5, -.5, .75, 1] and [r["fade"] for r in rows] == [0, FADE, 0, 0, 0, 0] and max(r["off"] for r in rows) < .01,
+        check("OpenTimelineIO finds seven clips without a hole, as long as the movie", len(rows) == 7 and sum(r["frames"] for r in rows) == len(shown), f"{[r['frames'] for r in rows]} for {len(shown)}")
+        check("it finds the speeds and the dissolve", [r["speed"] for r in rows] == [1, 1, .5, -.5, .75, 1, 1] and [r["fade"] for r in rows] == [0, FADE, 0, 0, 0, 0, 0] and max(r["off"] for r in rows) < .01,
               f"{[r['speed'] for r in rows]}, at most {max(r['off'] for r in rows):.4f} off")
-        check("it finds every marker with its colour and text", [r["markers"] for r in rows] == [[(f"EVENT {ids[i]} Clip {i + 1}", c)] for i, c in ((0, "GREEN"), (1, "RED"), (2, "BLUE"), (3, "PURPLE"), (0, "GREEN"), (3, "PURPLE"))],
+        check("it finds every marker with its colour and text", [r["markers"] for r in rows] == [[(f"EVENT {ids[i]} Clip {i + 1}", c)] for i, c in ((0, "GREEN"), (1, "RED"), (2, "BLUE"), (3, "PURPLE"), (0, "GREEN"), (3, "PURPLE"), (1, "RED"))],
               rows[0]["markers"])
-        check("the comments name files and events", all(f"FREEMIX EVENT ID: {ids[i]}" in r["notes"] for r, i in zip(rows, (0, 1, 2, 3, 0, 3))))
-        again = rebuild(d, rows)
+        check("the comments name files and events", all(f"FREEMIX EVENT ID: {ids[i]}" in r["notes"] for r, i in zip(rows, (0, 1, 2, 3, 0, 3, 1))))
+        # The CMX reader takes no speed from a row that is as long as its source, so the list says it in words.
+        check("the list says in a comment that its last clip runs backwards", ["PLAYS BACKWARDS AT FULL SPEED" in r["notes"] for r in rows] == [False] * 6 + [True])
+        same = [{k: v for k, v in r.items() if k not in ("speed", "off", "notes")} for r in line] == [{k: v for k, v in r.items() if k not in ("speed", "off", "notes")} for r in rows]
+        check("the OpenTimelineIO file has the same rows, and the last one runs backwards", same and [r["speed"] for r in line] == [1, 1, .5, -.5, .75, 1, -1], [r["speed"] for r in line])
+        again = rebuild(d, line)
         worst, wrong = 0, []
         fades = [range(r["at"], r["at"] + r["fade"]) for r in rows if r["fade"]]
         for i, (a, b) in enumerate(zip(shown, again)):
@@ -146,7 +170,7 @@ def one(num, den):
             if off > (219 / FADE + 8 if any(i in f for f in fades) else 24):
                 wrong.append((i, round(off)))
             worst = max(worst, off)
-        check("FFmpeg makes the same reel from the list and the camera files", len(again) == len(shown) and not wrong, f"{len(again)} of {len(shown)} pictures, {len(wrong)} differ {wrong[:12]}, largest difference {worst:.0f} of 255")
+        check("FFmpeg makes the same reel from the OpenTimelineIO file and the camera files", len(again) == len(shown) and not wrong, f"{len(again)} of {len(shown)} pictures, {len(wrong)} differ {wrong[:12]}, largest difference {worst:.0f} of 255")
     finally:
         for c in cams:
             c.stop()

@@ -42,6 +42,9 @@ priv struct TitleEditTrial {
 /// The next command is refused if it is the one the fault is about. None withdraws it.
 pub fn ControlCore.offer_input_fault(mut core: ControlCore, fault: Option<InputFault>) { core.input_fault = fault.clone() }
 
+/// The host has put this module into the project already, durably. The next request does not write it again.
+pub fn ControlCore.offer_stored_module(mut core: ControlCore, sha256: Option<str>) { core.script_files.stored = sha256.clone() }
+
 /// None for a command that reads nothing of the sort, or that is answered before anything is read: it
 /// lacks the right or the revision, or has its answer already.
 pub fn ControlCore.input_trial(core: ControlCore, caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage)

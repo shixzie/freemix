@@ -8,7 +8,7 @@ namespace freemix_studio_main
 priv const SURFACE_FILE_NAME: str = "control-surfaces.json"
 
 /// None: the daemon is started without control surfaces.
-priv fn studio_surface_file(vars: Vec<(str, str)>, macos: bool) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn studio_surface_file(vars: Vec<(str, str)>, macos: bool) -> Option<str> needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Stdio } {
     let env: Map<str, str> = Map.new()
     for v in vars { env.insert(v.0.clone(), v.1.clone()) }
     let .Some(prefs) = freemix.studio.studio_preferences_path(env, false, macos) else { return .None }
@@ -24,12 +24,13 @@ priv fn studio_surface_file(vars: Vec<(str, str)>, macos: bool) -> Option<str> n
 }
 
 /// Why the daemon would not take this file, or "".
-priv fn surface_file_problem(folder: str, path: str) -> str needs { std.sys.Fs } {
+priv fn surface_file_problem(folder: str, path: str) -> str needs { freemix.vetting.FileTrial, std.sys.Fs } {
     let stat = std.sys.Fs.stat(folder) catch { _ => return "its folder cannot be read" }
     if (stat.mode & 0o022) != 0 { return "others can write to its folder" }
     // Whether something is there cannot be told: do not make a file over it.
     if !(std.sys.Fs.exists(path) catch { _ => return "it cannot be read" }) { return "" }
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, freemix.automation.SURFACE_MAX_CONFIG_BYTES) catch { _ => return "it cannot be read" }
+    if freemix.vetting.FileTrial.refuse("surface", bytes.view_of()) is .Some(fault) { return fault.message() }
     let own = std.sys.Fs.stat(path) catch { _ => return "it cannot be read" }
     if (own.mode & 0o022) != 0 { return "others can write to it" }
     let text = bytes.to_str() catch { _ => return "it is not a control surface file" }

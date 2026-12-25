@@ -22,7 +22,7 @@ test "native movie: a growing clip uses the settled edge and leaves looping to t
 test "native movie: an admin trim replaces the open decoder once and undo restores the old reader" {
     provide { NativeTestHost } {
         provide { freemix.process.Processes.Posix } {
-            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
                 if (try freemix.live_sink.Sinks.probe()).is_err() {
                     assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
                     return

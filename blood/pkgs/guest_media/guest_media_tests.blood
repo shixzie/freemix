@@ -81,7 +81,7 @@ priv struct GmRun {
 /// a keyframe; packets of picture `lose` vanish.
 priv fn gm_pictures(kind: freemix.network.WebrtcCodecName, count: u64, force: u64, lose: u64) -> GmRun
     needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } fails { freemix.network.RtpError } {
-    let out = PictureOut.new(kind, .Rgba { width: 320, height: 180 }, PictureQuality { width: 320, height: 180, bitrate_bps: 600_000 })?
+    let out = PictureOut.new(kind, .Planes { width: 320, height: 180 }, PictureQuality { width: 320, height: 180, bitrate_bps: 600_000 })?
     let back = PictureIn.new(kind, PictureShape { form: .Rgba, width: 320, height: 180, rate: 30 })?
     let run = GmRun { bars: [], keyframes: 0, bytes: 0, needs: false }
     let started = gm_now()
@@ -111,7 +111,7 @@ priv fn gm_pictures(kind: freemix.network.WebrtcCodecName, count: u64, force: u6
         }
         if given < count && now >= started + given * 40 {
             if given == force { out.force_keyframe() }
-            out.give(now, gm_picture(given).view_of())
+            out.give(now, picture_planes(gm_picture(given).view_of(), 320, 180).view_of())
             given += 1
         }
         back.pump(now)
@@ -158,7 +158,7 @@ test "guest media: the encoders keep near the bitrate they are given" {
     provide { GuestRig } { provide { freemix.process.Processes.Posix } {
         if !gm_ffmpeg() { return }
         for kind in [freemix.network.WebrtcCodecName.Vp8, freemix.network.WebrtcCodecName.H264] {
-            let out = PictureOut.new(kind, .Rgba { width: 320, height: 180 }, PictureQuality { width: 320, height: 180, bitrate_bps: 400_000 })?
+            let out = PictureOut.new(kind, .Planes { width: 320, height: 180 }, PictureQuality { width: 320, height: 180, bitrate_bps: 400_000 })?
             let started = gm_now()
             let bytes: u64 = 0
             let given: u64 = 0
@@ -174,7 +174,7 @@ test "guest media: the encoders keep near the bitrate they are given" {
                         let v = (((n % 320 + given * 4) % 200) + (x & 31)).to_u8()
                         noise.push(v); noise.push(v); noise.push(v); noise.push(255)
                     }
-                    out.give(now, noise.view_of())
+                    out.give(now, picture_planes(noise.view_of(), 320, 180).view_of())
                     given += 1
                 }
                 std.sys.Clock.sleep(std.time.millis(2))
@@ -232,8 +232,8 @@ test "guest media: sound survives Opus and RTP, and lost packets are concealed" 
         assert back.concealed >= 5 && bursts < 20
         out.close()
         back.close()
-        // Concealment keeps the length: at most the coders' own delay is missing.
-        assert heard.len() >= 145 * 960 && heard.len() <= 150 * 960
+        // Concealment keeps the length: only the coders' own delay is missing, and what gathered while the encoder started.
+        assert heard.len() + (out.late ?? 0) >= 145 * 960 && (out.late ?? 0) < 72_000 && heard.len() <= 150 * 960
         let level = gm_level(heard.view_of()[24_000..heard.len() - 4800])
         assert level > 0.30 && level < 0.37
     } }
@@ -242,7 +242,7 @@ test "guest media: sound survives Opus and RTP, and lost packets are concealed" 
 test "guest media: a killed decoder comes back and asks for a keyframe" {
     provide { GuestRig } { provide { freemix.process.Processes.Posix } {
         if !gm_ffmpeg() { return }
-        let out = PictureOut.new(.Vp8, .Rgba { width: 320, height: 180 }, PictureQuality { width: 320, height: 180, bitrate_bps: 600_000 })?
+        let out = PictureOut.new(.Vp8, .Planes { width: 320, height: 180 }, PictureQuality { width: 320, height: 180, bitrate_bps: 600_000 })?
         let back = PictureIn.new(.Vp8, PictureShape { form: .Jpeg, width: 160, height: 160, rate: 30 })?
         let started = gm_now()
         let sequence: u64 = 0
@@ -253,7 +253,7 @@ test "guest media: a killed decoder comes back and asks for a keyframe" {
         while gm_now() < started + 4000 {
             let now = gm_now()
             for o in out.pump(now) { sequence += 1; back.packet(now, gm_packet(o, sequence)) }
-            if now >= started + given * 40 { out.give(now, gm_picture(given).view_of()); given += 1 }
+            if now >= started + given * 40 { out.give(now, picture_planes(gm_picture(given).view_of(), 320, 180).view_of()); given += 1 }
             back.pump(now)
             if back.codec.run >= 2 && back.needs_keyframe() && !asked { asked = true; out.force_keyframe() }
             for jpeg in back.take() {
@@ -274,5 +274,81 @@ test "guest media: a killed decoder comes back and asks for a keyframe" {
         // Closed is final.
         back.pump(gm_now() + 60_000)
         assert back.codec.id is .None
+    } }
+}
+
+test "guest media: a call begins with the present, not with what gathered while its encoder started" {
+    provide { GuestRig } { provide { freemix.process.Processes.Posix } {
+        if !gm_ffmpeg() { return }
+        let v = VoiceOut.new()
+        let began = gm_now()
+        let _ = v.pump(began)
+        // 300 ms at once, as if the child had needed that long.
+        let block: Vec<f32> = Vec.filled(28_800, 0.1f32)
+        v.give(began, block.view_of())
+        let sent: Vec<Outgoing> = []
+        while gm_now() < began + 10_000 && sent.is_empty() {
+            for p in v.pump(gm_now()) { sent.push(p.clone()) }
+            v.give(gm_now(), block.view_of()[..960])
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        // 240 ms of it are not sent, and the clock of the stream begins with what is.
+        let late = v.late ?? 0
+        let left = v.coded - sent.len() * 960
+        assert sent.len() >= 1 && late >= 11_520 && left <= late && left + 960 > late
+        for i in 0..sent.len() { assert sent[i].timestamp.to_u64() == i * 960 && sent[i].marker == (i == 0) }
+        v.close()
+    } }
+}
+
+test "guest media: a cut drops what the encoder still holds, without a new encoder and without a hole in time" {
+    provide { GuestRig } { provide { freemix.process.Processes.Posix } {
+        if !gm_ffmpeg() { return }
+        let v = VoiceOut.new()
+        let _ = v.pump(0)
+        let loud: Vec<f32> = []
+        for i in 0..1_400u64 { let x = (std.f64.sin((i % 100).to_f64() * 0.062_831_853_071_795_86) * 0.5).to_f32(); loud.push(x); loud.push(x) }
+        let quiet: Vec<f32> = Vec.filled(2_880, 0.0f32)
+        let sent: Vec<Outgoing> = []
+        let cut: Option<u64> = .None
+        let began = std.sys.Clock.now() / 1_000_000
+        for round in 0..400u64 {
+            let now = std.sys.Clock.now() / 1_000_000
+            if now > began + 20_000 || sent.len() > 60 { break }
+            v.give(now, if cut is .None { loud.view_of() } else { quiet.view_of() })
+            for p in v.pump(now) { sent.push(p.clone()) }
+            if cut is .None && sent.len() >= 20 {
+                v.flush()
+                cut = .Some(sent.len())
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let .Some(at) = cut else { assert false; return }
+        assert v.codec.run == 1 && sent.len() > at + 20
+        // Silence takes the place of what was held, and no packet is missing.
+        for i in 1..sent.len() { assert sent[i].timestamp - sent[i - 1].timestamp == 960 }
+        assert sent[at].payload == SILENT_PACKET.to_vec()
+        // The encoder makes the very same packet of silence.
+        assert sent[sent.len() - 1].payload == SILENT_PACKET.to_vec()
+        // What does come is silent.
+        let back = VoiceIn.new()?
+        let heard: Vec<f32> = []
+        let from = gm_now()
+        let number: u64 = 0
+        while gm_now() < from + 1_500 {
+            let now = gm_now()
+            while at + number < sent.len() && now >= from + number * 20 {
+                number += 1
+                back.packet(now, gm_packet(sent[at + number - 1], number))
+            }
+            back.pump(now)
+            for x in back.take() { heard.push(x) }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        back.close()
+        let most: f32 = 0.0
+        for x in heard { most = std.num.max(most, if x < 0.0 { -x } else { x }) }
+        assert heard.len() > 9_600 && most < 0.01
+        v.close()
     } }
 }

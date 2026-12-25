@@ -30,6 +30,8 @@ pub enum DspDeskField {
     CompressorMakeup
     LimiterCeiling
     LimiterRelease
+    /// 1 also holds the peaks between the samples, 0 does not.
+    LimiterTruePeak
 }
 
 @derive(Copy, Eq, Show)
@@ -62,6 +64,7 @@ pub fn DspDeskField.range(field: DspDeskField) -> (i64, i64) {
         .CompressorThreshold => (freemix.protocol.MIN_DSP_DESK_COMPRESSOR_MILLIDB.to_i64(), 0),
         .CompressorKnee | .CompressorMakeup => (0, freemix.protocol.MAX_DSP_DESK_KNEE_MILLIDB.to_i64()),
         .LimiterCeiling => (freemix.protocol.MIN_MIXER_CEILING_MILLIDB.to_i64(), 0),
+        .LimiterTruePeak => (0, 1),
     }
 }
 
@@ -91,6 +94,7 @@ pub fn DspDeskField.read(field: DspDeskField, rack: freemix.protocol.DspDeskRack
         .CompressorMakeup => .Some(rack.compressor.makeup_millidb.to_i64()),
         .LimiterCeiling => .Some(rack.limiter.ceiling_millidb.to_i64()),
         .LimiterRelease => .Some(rack.limiter.release_us.to_i64()),
+        .LimiterTruePeak => .Some(if rack.limiter.true_peak == .Some(true) { 1 } else { 0 }),
     }
 }
 
@@ -133,6 +137,7 @@ priv fn dsp_field_operation(field: DspDeskField, rack: freemix.protocol.DspDeskR
         .CompressorMakeup => c.makeup_millidb = v.to_u32(),
         .LimiterCeiling => l.ceiling_millidb = v.to_i32(),
         .LimiterRelease => l.release_us = v.to_u32(),
+        .LimiterTruePeak => l.true_peak = if v == 1 { .Some(true) } else { .None },
     }
     if g != rack.gate { return .Some(.Gate { settings: g }) }
     if e != rack.expander { return .Some(.Expander { settings: e }) }
@@ -254,7 +259,7 @@ pub fn DspDeskEditor.repair(editor: DspDeskEditor) -> Result<DspDeskEditor, DspD
         .DelayTime, .HighPassFrequency, .GateThreshold, .GateRange, .GateAttack, .GateHold, .GateRelease,
         .ExpanderThreshold, .ExpanderRatio, .ExpanderAttack, .ExpanderRelease, .ExpanderRange,
         .CompressorThreshold, .CompressorRatio, .CompressorAttack, .CompressorRelease, .CompressorKnee, .CompressorMakeup,
-        .LimiterCeiling, .LimiterRelease,
+        .LimiterCeiling, .LimiterRelease, .LimiterTruePeak,
     ]
     for band in 0..editor.draft.bands.len() {
         fields.push(.BandFrequency { band })

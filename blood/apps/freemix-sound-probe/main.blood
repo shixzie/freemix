@@ -1,0 +1,114 @@
+namespace freemix_sound_probe
+
+priv const USAGE: str = "usage: freemix-sound-probe list | watch SECONDS | cost ROUNDS"
+
+priv fn word(side: freemix.sound_port.Side) -> str { match side { .Input => "Input", .Output => "Output" } }
+
+priv fn count(channels: Option<u64>) -> str { match channels { .Some(n) => "${n}", .None => "unknown" } }
+
+priv fn reason(e: freemix.sound_port.NoSound) -> str {
+    match e {
+        .NotImplemented => "not implemented on this system",
+        .NoService => "no answer: the sound service of this system does not run or refuses this program",
+        .Lost => "no answer: the sound service ended",
+        .Refused { code } => "no answer: the system refused with ${code}",
+        .Nonsense => "no answer: the sound service said something that makes no sense",
+    }
+}
+
+priv fn told(c: freemix.sound_port.Change) -> str {
+    match c {
+        .Appeared(e) => "+ ${e.number} ${word(e.side)} ${e.id} channels=${count(e.channels)} ${e.label}",
+        .Vanished { number, id } => "- ${number} ${id}",
+        .Default { side, id } => "default ${word(side)} ${id ?? "none"}",
+        .Settled => "settled",
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    // lint-ignore silent_try_discard -- whoever closed the output of this probe has nowhere to be told
+    let _ = try std.sys.Stdio.write_out("${line}\n")
+}
+
+/// Each line begins with the milliseconds of the system's steady clock. Zero seconds: until the first list is whole.
+priv fn follow(seconds: u64, quiet: bool) needs { freemix.sound_port.SoundPorts, std.sys.Clock, std.sys.Stdio } fails { freemix.sound_port.NoSound } {
+    let w = freemix.sound_port.SoundPorts.open()?
+    defer freemix.sound_port.SoundPorts.close(mut w)
+    let until = std.sys.Clock.now() + (if seconds == 0 { 5 } else { seconds }) * 1_000_000_000
+    let out: Vec<freemix.sound_port.Change> = []
+    while std.sys.Clock.now() < until {
+        out = []
+        freemix.sound_port.SoundPorts.turn(mut w, 200, mut out)?
+        let at = std.sys.Clock.now() / 1_000_000
+        for c in out {
+            if !quiet { say("${at} ${told(c)}") }
+            if seconds == 0 && c is .Settled { return }
+        }
+    }
+}
+
+/// The same questions put to the server without the port in between.
+priv fn direct() needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env } fails { freemix.devices.PipewireTrouble } {
+    if !(std.os.target() is .Linux) { fail freemix.devices.PipewireTrouble.NoServer }
+    let s = freemix.devices.pipewire_connect(freemix.devices.pipewire_address(), [("application.name", "FreeMix"), ("application.id", "freemix")])?
+    defer s.close()
+    s.client.sync(1)
+    loop {
+        s.flush()?
+        let rows: Vec<freemix.devices.PipewireWait> = []
+        let at = s.watch(mut rows)
+        freemix.devices.pipewire_wait(mut rows, 200) catch { e => fail freemix.devices.PipewireTrouble.System(e) }
+        let _ = s.served(rows, at)?
+        loop {
+            let .Some(event) = s.next()? else { break }
+            match event {
+                .Appeared(g) => if g.prop("metadata.name") == "default" { s.client.follow_settings(g.id) },
+                .Done { sequence } => { if sequence == 2 { return }; s.client.sync(2) },
+                _ => {},
+            }
+            continue
+        }
+        continue
+    }
+}
+
+/// One line for each round: nanoseconds through the port, and without it.
+priv fn cost(rounds: u64) needs { freemix.sound_port.SoundPorts, freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+    fails { freemix.sound_port.NoSound } {
+    if !(std.os.target() is .Linux) { fail freemix.sound_port.NoSound.NotImplemented }
+    for i in 0..rounds {
+        let spent: [u64; 2] = [0u64; 2]
+        for turn in 0..2u64 {
+            // Who goes first changes with each round.
+            let port = (i + turn) % 2 == 0
+            let began = std.sys.Clock.now()
+            if port { follow(0, true)? } else { direct() catch { _ => fail freemix.sound_port.NoSound.Lost } }
+            spent[if port { 0u64 } else { 1u64 }] = std.sys.Clock.now() - began
+        }
+        say("${spent[0]} ${spent[1]}")
+    }
+}
+
+/// Windows has the list and not yet the changes.
+priv fn once() needs { freemix.sound_port.WasapiRaw, std.sys.Stdio } fails { freemix.sound_port.NoSound } {
+    for c in freemix.sound_port.wasapi_endpoints()? { say("0 ${told(c)}") }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let count = if args.len() == 2 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+    provide { std.sys.Unix.Live, freemix.sound_port.Native } {
+        let result: Result<(), freemix.sound_port.NoSound> = .Ok(())
+        if args.len() == 1 && args[0] == "list" {
+            if std.os.target() is .Windows { provide { std.Unsafe } { provide { freemix.sound_port.WasapiRaw } { result = try once() } } }
+            else { result = try follow(0, false) }
+        } else if count > 0 && args[0] == "watch" { result = try follow(count, false) }
+        else if count > 0 && args[0] == "cost" { result = try cost(count) }
+        else { std.sys.Stdio.eprintln(USAGE); return 2 }
+        if result is .Err(e) {
+            std.sys.Stdio.eprintln(reason(e))
+            return 1
+        }
+    }
+    0
+}

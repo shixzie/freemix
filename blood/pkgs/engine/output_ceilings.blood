@@ -1,0 +1,21 @@
+namespace freemix.engine
+
+// The true-peak ceilings of the outputs (AU-005): one project edit with undo,
+// held by the project's padlock. What runs glides to it.
+
+pub fn check_output_ceilings(show: ShowState, rows: [freemix.model.OutputCeiling]) -> Result<(), freemix.command.Rejection> {
+    if show.project_locked { return .Err(reject_project_locked()) }
+    if (try freemix.model.validate_output_ceilings(rows)).is_err() {
+        return .Err(reject_invalid("ceiling", "invalid_ceiling", "an output ceiling is out of range or there are too many"))
+    }
+    .Ok(())
+}
+
+priv fn apply_output_ceilings(mut show: ShowState, rows: [freemix.model.OutputCeiling], mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    check_output_ceilings(show, rows)?
+    if show.output_ceilings == rows.to_vec() { return .Ok(()) }
+    show.output_ceilings = rows.to_vec()
+    events.push(.OutputCeilingsChanged)
+    .Ok(())
+}

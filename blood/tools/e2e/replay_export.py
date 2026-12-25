@@ -67,6 +67,9 @@ def pictures(path, *before):
     return [read_picture(raw[i:i + W * H]) for i in range(0, len(raw) - W * H + 1, W * H)]
 
 
+SENT = []  # What FFmpeg does with the pictures before it sends them.
+
+
 class Camera(threading.Thread):
     """The number in a picture is the wall clock's frame at which it was made, so cameras agree by construction."""
 
@@ -75,7 +78,7 @@ class Camera(threading.Thread):
         self.cam, self.off = cam, False
         self.p = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{W}x{H}", "-r", "%d/%d" % RATE, "-i", "pipe:0",
                                    "-re", "-f", "lavfi", "-i", f"aevalsrc={TONE_PEAK}*sin(2*PI*{CAMS[cam]}*t)|{TONE_PEAK}*sin(2*PI*{CAMS[cam]}*t):s=48000",
-                                   "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "16", "-g", "15", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
+                                   *SENT, "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "16", "-g", "15", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
                                    "-f", "flv", f"rtmp://127.0.0.1:{RTMP_PORT}/cam{cam}"], stdin=subprocess.PIPE, stderr=open(f"{WORK}/cam{cam}.log", "w"))
         self.start()
 
@@ -264,7 +267,15 @@ def offsets(d, m, first, count):
     for f in m["files"]:
         cam = f["role"]["Iso"]["input"]
         nums = file_numbers(f"{d.dir}/rec/{f['file']}")
-        out[cam] = {f["start"] + i: n[1] for i, n in enumerate(nums) if n}
+        # The file lacks the frames that the show skipped, so what follows them lies earlier in it.
+        at, places = f["start"], []
+        gaps = sorted((g["start"], g["end"]) for g in f["gaps"] if g["kind"] == "FramesMissing")
+        while len(places) < len(nums):
+            while gaps and gaps[0][0] <= at:
+                at = max(at, gaps.pop(0)[1])
+            places.append(at)
+            at += 1
+        out[cam] = {at: n[1] for at, n in zip(places, nums) if n}
     return zero, out
 
 
@@ -277,6 +288,9 @@ def camera_files(d):
         x = sound(path)
         tones = " ".join("%.2f" % quietest(x[i:i + 48000], CAMS[cam]) for i in range(0, len(x) - 47999, 48000))
         print(f"  file {cam}: {len(n)} pictures, uneven {[(i, s) for i, s in enumerate(steps) if s != 1 and i > 60][:24]}; {len(x)} samples, least tone each second {tones}")
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts,duration,pos", "-of", "csv=p=0", f"{d.dir}/rec/cam103.mp4"], capture_output=True, text=True).stdout.split()
+    rows = [list(map(int, x.strip(",").split(",")[:3])) for x in r]
+    print("  sound packets of 103 that do not follow the one before:", [(i, b[0] / 48000, b[0] - a[0] - a[1]) for i, (a, b) in enumerate(zip(rows, rows[1:])) if b[0] != a[0] + a[1]][:20], "of", len(rows), rows[:3])
     print("  cores", os.cpu_count(), "load", os.getloadavg())
 
 
@@ -474,6 +488,8 @@ def compare(d, m, at, delay, name):
     off = apart(x[61 * 1600:119 * 1600], heard[1600:59 * 1600], 440)
     check(f"its pictures and sound are those of the files ({name})", good and [p[1] for p in got[60:]] == shown and direct > TONE_PEAK * 0.8 and off < 0.02,
           "%d pictures, camera 101 %s..%s as in the file %s..%s, least direct tone %.3f, sound differs by %.4f" % (len(got), got[60:61], got[-1:], shown[:1], shown[-1:], direct, off))
+    if direct <= TONE_PEAK * 0.8:
+        print("  direct tone each 20 ms:", " ".join("%.2f" % tone(x[i:i + 960], 880) for i in range(12 * 1600, 48 * 1600 - 960, 960)))
     for part in (got[:60], got[60:]):
         odd = [(i, b[1] - a[1]) for i, (a, b) in enumerate(zip(part, part[1:])) if a and b and b[1] - a[1] != 1]
         if odd:
@@ -521,7 +537,9 @@ def main():
         time.sleep(15)
         ids, place, reel = reel_case(b, m)
         # replay_direct.sh has the cases that stay refused.
-        own = compare(b, m, 240, None, "own")
+        # No part of the file that another moment here plays too: the sound of a direct recording has the sender's whole
+        # milliseconds, so where two decoders meet it may step by up to one.
+        own = compare(b, m, 300, None, "own")
         loose = next(e for e in b.status()["events"] if e["name"] == "own").get("loose") or [{"frames": 0}]
         # Its place is where the show had camera 103, and the show may have two cameras some frames apart.
         # replay_direct.sh compares each input with itself, within the stated bound.

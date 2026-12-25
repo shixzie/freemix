@@ -23,6 +23,11 @@ pub service ChromiumLink {
     /// Waits until there is something to read, at most `wait_ms`.
     fn pause(wait_ms: u64)
     fn now_ms() -> u64
+    /// `now_ms` in nanoseconds as it was at `epoch_ms`, in milliseconds since 1970,
+    /// and never later than now.
+    fn then_ns(epoch_ms: u64) -> u64
+    /// What the page plays, as `wire_sound` samples. Blocked for ever without sound.
+    fn hear(mut into: [u8]) -> freemix.process.Transfer
     /// Looks at the processes. With `page`, one with a page must be found.
     fn health(page: bool) -> ChromiumHealth
     /// The same for memory alone, often: only the processes `health` last found.
@@ -53,9 +58,11 @@ priv const CHROMIUM_WORLD: str = "freemix"
 /// A page whose scripts do not get a turn for this long is stopped.
 pub const CHROMIUM_HANG_MS: u64 = 5_000
 priv const CHROMIUM_PROBE_MS: u64 = 1_000
+/// A server that has not begun to answer by then never will. The load has failed.
+priv const CHROMIUM_ANSWER_MS: u64 = 30_000
 priv const CHROMIUM_HEALTH_MS: u64 = 1_000
 /// A page can fill gigabytes in a second.
-priv const CHROMIUM_WEIGH_MS: u64 = 100
+priv const CHROMIUM_WEIGH_MS: u64 = 25
 /// How long one request for a picture may find nothing new.
 priv const CHROMIUM_STILL_MS: u64 = 400
 /// How long pictures may take to begin, and the pause after a refusal.
@@ -85,7 +92,7 @@ priv enum CdpWant {
 priv struct CdpWait { id: u64, want: CdpWant }
 
 @derive(Eq)
-priv struct HeldRequest { ticket: u64, request: str, response: bool }
+priv struct HeldRequest { ticket: u64, request: str, response: bool, main: bool }
 
 priv struct ChromiumEngine {
     started: bool = false
@@ -116,9 +123,12 @@ priv struct ChromiumEngine {
     styled: str = ""
     width: u64 = 0
     height: u64 = 0
+    zoom: u64 = 100
     // Pictures. At most one is kept, as the PNG it came in.
     casting: bool = false
     kept: Vec<u8> = []
+    kept_ms: u64 = 0
+    tap: SoundTap = SoundTap {}
     unacked: Option<u64> = .None
     asked_ms: Option<u64> = .None
     /// The pictures began again and no whole one has come: when to begin once more.
@@ -128,6 +138,11 @@ priv struct ChromiumEngine {
     // Watches.
     probe: Option<u64> = .None
     probe_ms: u64 = 0
+    /// When the page on its way was asked for, until it is given up.
+    going_ms: Option<u64> = .None
+    given_up: bool = false
+    /// The page itself has left for another, whose server has not answered yet.
+    away: bool = false
     health_ms: u64 = 0
     weigh_ms: u64 = 0
     /// A page's process was found, and in the sandbox.
@@ -160,6 +175,9 @@ priv fn engine_begin(mut e: ChromiumEngine) needs { ChromiumLink } {
     // Before any page exists, so that none can load unseen.
     engine_say(mut e, "Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\"},{\"urlPattern\":\"*\",\"resourceType\":\"Document\",\"requestStage\":\"Response\"}]}", "", .Nothing)
     engine_say(mut e, "Browser.setDownloadBehavior", "{\"behavior\":\"deny\"}", "", .Nothing)
+    // Grants nothing and refuses all the rest, so a page is told `denied` and
+    // nothing depends on how a prompt that nobody sees ends.
+    engine_say(mut e, "Browser.grantPermissions", "{\"permissions\":[]}", "", .Nothing)
     engine_say(mut e, "Target.createTarget", "{\"url\":\"about:blank\"}", "", .Target)
 }
 
@@ -181,12 +199,16 @@ priv fn engine_ground(mut e: ChromiumEngine, clear: bool) {
     engine_tell(mut e, "Emulation.setDefaultBackgroundColorOverride", if clear { "{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":0}}" } else { "" })
 }
 
-priv fn engine_size(mut e: ChromiumEngine, width: u64, height: u64) {
-    if e.width == width && e.height == height { return }
+/// The page is laid out for the whole picture and then drawn larger or smaller
+/// from its top left corner. So a zoom moves no line break, `vw` and `vh` keep
+/// their size on the page, and Chromium itself finds what a click is on.
+priv fn engine_size(mut e: ChromiumEngine, width: u64, height: u64, zoom: u64 = 100) {
+    if e.width == width && e.height == height && e.zoom == zoom { return }
+    e.zoom = zoom
     e.width = width
     e.height = height
     e.inbox.limit = cdp_limit(width, height)
-    engine_tell(mut e, "Emulation.setDeviceMetricsOverride", "{\"width\":${width},\"height\":${height},\"deviceScaleFactor\":1,\"mobile\":false}")
+    engine_tell(mut e, "Emulation.setDeviceMetricsOverride", "{\"width\":${width},\"height\":${height},\"deviceScaleFactor\":1,\"mobile\":false,\"scale\":${zoom / 100}.${zoom / 10 % 10}${zoom % 10}}")
     engine_recast(mut e)
 }
 
@@ -207,7 +229,7 @@ priv fn engine_ack(mut e: ChromiumEngine) {
 }
 
 /// Decodes the kept picture for a waiting request.
-priv fn engine_develop(mut e: ChromiumEngine) needs { ChromiumPixels } {
+priv fn engine_develop(mut e: ChromiumEngine) needs { ChromiumLink, ChromiumPixels } {
     if e.asked_ms.is_none() || e.kept.is_empty() { return }
     let png = Vec.zeroed_u8(e.kept.len() / 4 * 3 + 3)
     let n = std.enc.base64_decode_into(e.kept, .Standard, mut png[0..]) catch { _ => 0 }
@@ -219,7 +241,7 @@ priv fn engine_develop(mut e: ChromiumEngine) needs { ChromiumPixels } {
     if !e.refused { e.recast_ms = .None }
     // Done here and not by the host, whose loop also makes the show.
     straight_rgba(mut pixels[0..], false, true, false)
-    engine_event(mut e, .Straight { pixels: move pixels })
+    engine_event(mut e, .Straight { pixels: move pixels, drawn_ns: ChromiumLink.then_ns(e.kept_ms) })
 }
 
 /// `page` is on screen now, and has loaded when `loaded`.
@@ -296,6 +318,7 @@ priv fn engine_navigating(e: ChromiumEngine) -> bool {
 }
 
 priv fn engine_navigated(mut e: ChromiumEngine, loader: str, url: str) {
+    e.away = false
     for i in 0..e.expected.len() {
         let (known, page) = e.expected[i]
         if known != loader { continue }
@@ -324,13 +347,14 @@ priv fn engine_inner(url: str) -> bool { url.starts_with("data:") || url.starts_
 priv fn engine_paused(mut e: ChromiumEngine, note: CdpNote) {
     let .Paused { request, url, frame, document, redirected, status } = note else { return }
     let main = document && frame == e.target
+    if main { e.away = false }
     if engine_inner(url) && (!main || e.showing) {
         engine_say(mut e, "Fetch.continueRequest", "{\"requestId\":${cdp_quote(request)}}", "", .Nothing)
         return
     }
     e.tickets += 1
     let ticket = e.tickets
-    e.held.push(HeldRequest { ticket, request: request.clone(), response: status.is_some() })
+    e.held.push(HeldRequest { ticket, request: request.clone(), response: status.is_some(), main })
     if status is .Some(code) {
         engine_event(mut e, .Response { ticket, main, status: code, shown: code > 0 })
         return
@@ -345,13 +369,16 @@ priv fn engine_decide(mut e: ChromiumEngine, ticket: u64, allow: bool) {
         let .Some(item) = e.held.try_remove(i) else { return }
         let id = cdp_quote(item.request)
         // An aborted document leaves the page as it is, without an error page.
-        if allow { engine_say(mut e, "Fetch.continueRequest", "{\"requestId\":${id}}", "", .Nothing) }
+        if allow {
+            if item.main && !item.response { e.away = true }
+            engine_say(mut e, "Fetch.continueRequest", "{\"requestId\":${id}}", "", .Nothing)
+        }
         else { engine_say(mut e, "Fetch.failRequest", "{\"requestId\":${id},\"errorReason\":\"Aborted\"}", "", .Nothing) }
         return
     }
 }
 
-priv fn engine_note(mut e: ChromiumEngine, message: [u8], note: CdpNote) needs { ChromiumPixels } {
+priv fn engine_note(mut e: ChromiumEngine, message: [u8], note: CdpNote) needs { ChromiumLink, ChromiumPixels } {
     match note {
         .Answer { id, .. } => {
             for i in 0..e.waits.len() {
@@ -363,11 +390,12 @@ priv fn engine_note(mut e: ChromiumEngine, message: [u8], note: CdpNote) needs {
             }
         }
         .Paused { .. } => engine_paused(mut e, note),
-        .Screen { ack, from, to } => {
+        .Screen { ack, from, to, epoch_ms } => {
             // Chromium has at most two under way. Only the newest matters.
             engine_ack(mut e)
             e.unacked = .Some(ack)
             e.kept = message[from..to].to_vec()
+            e.kept_ms = epoch_ms
             engine_develop(mut e)
         }
         .Navigated { frame, loader, url } => if frame == e.target { engine_navigated(mut e, loader, url) },
@@ -396,6 +424,7 @@ priv fn engine_note(mut e: ChromiumEngine, message: [u8], note: CdpNote) needs {
         .Crashed { target } => {
             if target != e.target { return }
             e.probe = .None
+            e.away = false
             e.kept.clear()
             e.unacked = .None
             e.casting = false
@@ -438,6 +467,22 @@ priv fn engine_read(mut e: ChromiumEngine) needs { ChromiumLink, ChromiumPixels 
     if e.inbox.dropped != dropped && e.casting { engine_recast(mut e) }
 }
 
+/// Passes on what the page has played since the last turn.
+priv fn engine_hear(mut e: ChromiumEngine) needs { ChromiumLink } {
+    for _ in 0..8 {
+        match ChromiumLink.hear(mut e.scratch[0..]) {
+            .Moved { bytes } => e.tap.waiting.push_bytes(e.scratch[0..bytes]),
+            .Blocked => break,
+            // The page's output is gone, and Chromium plays into nothing.
+            .Closed => {
+                tap_lose(mut e.tap)
+                break
+            }
+        }
+    }
+    if tap_take(mut e.tap, ChromiumLink.then_ns(u64.MAX)) is .Some(event) { engine_event(mut e, event) }
+}
+
 priv fn engine_write(mut e: ChromiumEngine) needs { ChromiumLink } {
     while !e.outbox.is_empty() {
         match ChromiumLink.send(e.outbox) {
@@ -455,6 +500,21 @@ priv fn engine_write(mut e: ChromiumEngine) needs { ChromiumLink } {
 /// Asks the page's scripts for a turn, and looks at its processes.
 priv fn engine_watch(mut e: ChromiumEngine, now_ms: u64) needs { ChromiumLink } {
     if !e.ready { return }
+    if e.away || engine_navigating(e) {
+        let since = e.going_ms ?? now_ms
+        e.going_ms = .Some(since)
+        // Chromium answers for no page until the server has: that is no hung one.
+        if e.probe.is_some() && !e.given_up { e.probe = .Some(now_ms) }
+        if !e.given_up && now_ms.saturating_sub(since) >= CHROMIUM_ANSWER_MS {
+            e.given_up = true
+            e.away = false
+            // It answers a load of ours with a failure. A page that left by itself stays.
+            engine_tell(mut e, "Page.stopLoading", "")
+        }
+    } else {
+        e.going_ms = .None
+        e.given_up = false
+    }
     if e.probe is .Some(since) {
         if now_ms.saturating_sub(since) >= CHROMIUM_HANG_MS {
             e.end = .Some(.Hung)
@@ -495,6 +555,7 @@ priv fn engine_turn(mut e: ChromiumEngine, wait_ms: u64) needs { ChromiumLink, C
     engine_write(mut e)
     ChromiumLink.pause(wait_ms)
     if e.end.is_none() { engine_read(mut e) }
+    if e.end.is_none() { engine_hear(mut e) }
     let now_ms = ChromiumLink.now_ms()
     if e.end.is_none() { engine_watch(mut e, now_ms) }
     engine_again(mut e, now_ms)
@@ -516,17 +577,16 @@ priv fn engine_load(mut e: ChromiumEngine, url: str, showing: bool) -> u64 {
     page
 }
 
-/// Puts the zoom and the operator's CSS into every document of the main frame.
+/// Puts the operator's CSS into every document of the main frame.
 /// It runs in a world of its own, where the page's scripts cannot reach it.
-priv fn chromium_style_script(zoom: u64, css: str) -> str {
-    let look = if zoom == 100 { css.clone() } else { "html{zoom:${zoom}%}\n${css}" }
-    "(()=>{if(window!==window.top)return;const css=${cdp_quote(look)};const put=()=>{const r=document.documentElement;if(!r)return false;let s=document.querySelector('style[data-freemix]');if(!s){s=document.createElement('style');s.setAttribute('data-freemix','');r.append(s)}s.textContent=css;return true};if(!put())new MutationObserver((l,o)=>{if(put())o.disconnect()}).observe(document,{childList:true})})()"
+priv fn chromium_style_script(css: str) -> str {
+    "(()=>{if(window!==window.top)return;const css=${cdp_quote(css)};const put=()=>{const r=document.documentElement;if(!r)return false;let s=document.querySelector('style[data-freemix]');if(!s){s=document.createElement('style');s.setAttribute('data-freemix','');r.append(s)}s.textContent=css;return true};if(!put())new MutationObserver((l,o)=>{if(put())o.disconnect()}).observe(document,{childList:true})})()"
 }
 
 priv fn engine_configure(mut e: ChromiumEngine, setup: WebkitSetup) {
     engine_ground(mut e, setup.transparent)
-    engine_size(mut e, setup.width, setup.height)
-    let style = chromium_style_script(setup.zoom, setup.css)
+    engine_size(mut e, setup.width, setup.height, setup.zoom)
+    let style = chromium_style_script(setup.css)
     if style == e.style { return }
     e.style = style.clone()
     if !e.styled.is_empty() {
@@ -539,7 +599,7 @@ priv fn engine_configure(mut e: ChromiumEngine, setup: WebkitSetup) {
         "{\"source\":${cdp_quote(style)},\"worldName\":\"${CHROMIUM_WORLD}\",\"runImmediately\":true}", session, .Style)
 }
 
-priv fn engine_snapshot(mut e: ChromiumEngine, width: u64, height: u64, now_ms: u64) -> bool needs { ChromiumPixels } {
+priv fn engine_snapshot(mut e: ChromiumEngine, width: u64, height: u64, now_ms: u64) -> bool needs { ChromiumLink, ChromiumPixels } {
     if width != e.width || height != e.height { return false }
     e.asked_ms = .Some(now_ms)
     // Chromium draws the next one only now, so it is never older than this.

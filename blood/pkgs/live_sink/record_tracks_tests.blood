@@ -205,7 +205,7 @@ test "record tracks: the service opens a sink with tracks only with the tools fo
     for filters in [" .. pan A->A x\n", " .. scale V->V x\n"] {
         provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, Volume.Unavailable, PicTools(encoders, filters) } {
             std.sys.Fs.make_dir_all("/rec")?
-            provide { Sinks.Live(SinkConfig { secret_dir: .Some("/rec") }) } {
+            provide { RecordDesk.Off, Sinks.Live(SinkConfig { secret_dir: .Some("/rec") }) } {
                 let spec = rt_spec(.Mkv, .None, .Some(rt_tracks(.Pcm24, [2, 1])))
                 if !Sinks.probe()?.audio_tracks {
                     assert (try Sinks.open(spec)) is .Err(.Missing { .. }) && !std.sys.Fs.exists("/rec/a.mp4")?

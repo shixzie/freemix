@@ -1,0 +1,67 @@
+namespace freemix.record
+
+// The rows of a cut list as an OpenTimelineIO file. It says what a CMX3600 list cannot say to every reader: a clip
+// that plays backwards at full speed is as long as one that plays forwards, and readers then pass over its M2 line.
+
+priv fn otio_text(s: str) -> str { std.json.encode<str>(edl_text(s)) }
+
+priv fn otio_time(frames: u64, rate: str) -> str { "{\"OTIO_SCHEMA\":\"RationalTime.1\",\"rate\":${rate},\"value\":${frames}.0}" }
+
+priv fn otio_range(start: u64, frames: u64, rate: str) -> str {
+    "{\"OTIO_SCHEMA\":\"TimeRange.1\",\"duration\":${otio_time(frames, rate)},\"start_time\":${otio_time(start, rate)}}"
+}
+
+/// A relative reference to a file in the same directory.
+priv fn otio_url(file: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex = b"0123456789ABCDEF"
+    for b in std.bytes.of_str(file) {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b / 16).to_u64()])
+            out.push_byte(hex[(b % 16).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Percent as a factor.
+priv fn otio_scale(percent: i64) -> str {
+    let p = (if percent < 0 { -percent } else { percent }).to_u64()
+    "${if percent < 0 { "-" } else { "" }}${p / 100}.${zero_padded(p % 100, 2)}"
+}
+
+priv fn otio_clip(r: CutRow, rate: str) -> str {
+    let frames = r.record_out - r.record_in
+    let effect = if r.speed == 100 { "" } else if r.speed == 0 {
+        "{\"OTIO_SCHEMA\":\"FreezeFrame.1\",\"metadata\":{},\"name\":\"\",\"effect_name\":\"FreezeFrame\",\"time_scalar\":0.0}"
+    } else { "{\"OTIO_SCHEMA\":\"LinearTimeWarp.1\",\"metadata\":{},\"name\":\"\",\"effect_name\":\"LinearTimeWarp\",\"time_scalar\":${otio_scale(r.speed)}}" }
+    let marker = ""
+    if r.marker is .Some((colour, text)) {
+        marker = "{\"OTIO_SCHEMA\":\"Marker.2\",\"metadata\":{},\"name\":${otio_text(text)},\"color\":${otio_text(colour)},\"marked_range\":${otio_range(r.source_in, 0, rate)}}"
+    }
+    let media = if r.file.is_empty() { "{\"OTIO_SCHEMA\":\"MissingReference.1\",\"metadata\":{},\"name\":\"\",\"available_range\":null}" } else {
+        "{\"OTIO_SCHEMA\":\"ExternalReference.1\",\"metadata\":{},\"name\":${otio_text(r.file)},\"available_range\":null,\"target_url\":\"${otio_url(r.file)}\"}"
+    }
+    let notes: Vec<str> = []
+    for n in r.notes { notes.push(otio_text(n)) }
+    "{\"OTIO_SCHEMA\":\"Clip.2\",\"metadata\":{\"freemix\":{\"reel\":${otio_text(r.reel)},\"notes\":[${std.text.join(notes, ",")}]}},\"name\":${otio_text(r.clip)},\"source_range\":${otio_range(r.source_in, frames, rate)},\"effects\":[${effect}],\"markers\":[${marker}],\"enabled\":true,\"media_references\":{\"DEFAULT_MEDIA\":${media}},\"active_media_reference_key\":\"DEFAULT_MEDIA\"}"
+}
+
+/// As in the CMX list, a clip's range begins at its first timecode number and is as long as the clip is in the
+/// programme; its speed tells how much of the file that is. The clip before a dissolve goes on under it.
+pub fn cut_timeline(title: str, rows: Vec<CutRow>, fps_num: u64, fps_den: u64) -> str fails { EdlError } {
+    if rows.is_empty() { fail EdlError.Empty }
+    if fps_num == 0 || fps_den == 0 { fail EdlError.Rate }
+    let rate = "${fps_num.to_f64() / fps_den.to_f64()}"
+    let items: Vec<str> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.dissolve > 0 && i > 0 {
+            items.push("{\"OTIO_SCHEMA\":\"Transition.1\",\"metadata\":{},\"name\":\"\",\"transition_type\":\"SMPTE_Dissolve\",\"in_offset\":${otio_time(0, rate)},\"out_offset\":${otio_time(r.dissolve, rate)}}")
+        }
+        items.push(otio_clip(r, rate))
+    }
+    let start = rows[0].record_in
+    "{\"OTIO_SCHEMA\":\"Timeline.1\",\"metadata\":{},\"name\":${otio_text(title)},\"global_start_time\":${otio_time(start, rate)},\"tracks\":{\"OTIO_SCHEMA\":\"Stack.1\",\"metadata\":{},\"name\":\"tracks\",\"source_range\":null,\"effects\":[],\"markers\":[],\"enabled\":true,\"children\":[{\"OTIO_SCHEMA\":\"Track.1\",\"metadata\":{},\"name\":\"V\",\"source_range\":null,\"effects\":[],\"markers\":[],\"enabled\":true,\"kind\":\"Video\",\"children\":[\n${std.text.join(items, ",\n")}\n]}]}}\n"
+}

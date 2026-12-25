@@ -62,7 +62,7 @@ priv fn sl_arguments() -> str needs { std.sys.Process } {
 
 test "srt live: a real caller and listener carry a show over loopback and count what arrived, with no secret in arguments" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), SrtFeeds.Live } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), SrtFeeds.Live } {
             if !sl_able() { return }
             let p = srt_project(.Listener)?
             let place = "127.0.0.1:${SL_PORT}"
@@ -139,7 +139,7 @@ priv fn sl_peaks(path: str, track: u64, width: u64) -> Vec<u64> needs { std.sys.
 
 test "multichannel: 5.1, 7.1 and discrete tracks leave a real SRT listener with their layouts and channels" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             if !sl_able() { return }
             let tmp = std.test.TempDir.with_prefix("freemix-srt")?
             defer std.test.TempDir.close_quiet(move tmp)
@@ -261,7 +261,7 @@ priv fn sl_flash(port: u64, latency_ms: u32) -> u64
 
 test "srt live: the latency setting is what a viewer waits, measured with flashes" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), SrtFeeds.Live } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), SrtFeeds.Live } {
             if !sl_able() { return }
             let short = sl_flash(SL_PORT + 11, 120)?
             let long = sl_flash(SL_PORT + 12, 2_000)?
@@ -282,6 +282,8 @@ priv struct SlNet {
     lose: u64 = 0
     seen: u64 = 0
     lost: u64 = 0
+    /// 1: the next packets of media begin a hole. Above: the first number of the hole.
+    hole: u64 = 0
 }
 
 priv fn sl_socket(port: u64) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
@@ -303,6 +305,13 @@ priv fn sl_net_pump(mut n: SlNet) needs { std.sys.Net } {
             if forward { n.caller = .Some(info.addr) }
             n.seen += 1
             if n.lose > 0 && n.seen % n.lose == 0 { n.lost += 1; continue }
+            // Six packets of media that never arrive, however often they are sent again.
+            let head = into.view_of()
+            if forward && n.hole != 0 && head.len() > 16 && head[0] < 128 {
+                let number = (head[0].to_u64() << 24) + (head[1].to_u64() << 16) + (head[2].to_u64() << 8) + head[3].to_u64()
+                if n.hole == 1 { n.hole = number + 2 }
+                if number >= n.hole && number < n.hole + 6 { n.lost += 1; continue }
+            }
             if forward { let _ = try std.sys.Net.send_to(back, n.to, into.view_of()) }
             else if n.caller is .Some(at) { let _ = try std.sys.Net.send_to(front, at, into.view_of()) }
         }
@@ -313,7 +322,7 @@ priv fn sl_net_pump(mut n: SlNet) needs { std.sys.Net } {
 
 test "srt live: loss that SRT repairs is not damage, and loss longer than its latency is counted" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), SrtFeeds.Live } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), SrtFeeds.Live } {
             if !sl_able() { return }
             let id = sl_listen(SL_PORT + 14, 300)?
             let front = sl_socket(SL_PORT + 13)?
@@ -325,10 +334,11 @@ test "srt live: loss that SRT repairs is not damage, and loss longer than its la
             let picture: Vec<u8> = Vec.filled(spec.width * spec.height * 4, 90u8)
             let handle = freemix.live_sink.Sinks.open(spec)?
             let sent = 0u64
-            // Clean, one in twenty lost, then nothing at all for 0.9 s, then clean again.
+            // Clean, one in twenty lost, nothing at all for 0.6 s, clean again, and then packets that nobody can repair.
             let marks: Vec<(u64, u64, u64)> = []
-            for (ticks, lose) in [(80u64, 0u64), (110, 20), (30, 1), (90, 0)] {
+            for (ticks, lose) in [(80u64, 0u64), (110, 20), (20, 1), (90, 0), (90, 0)] {
                 net.lose = lose
+                if marks.len() == 4 { net.hole = 1 }
                 for _ in 0..ticks {
                     for _ in 0..4 {
                         sl_net_pump(mut net)
@@ -345,7 +355,9 @@ test "srt live: loss that SRT repairs is not damage, and loss longer than its la
             let h = SrtFeeds.health(id, direct_now())
             assert marks[0].1 == 0 && marks[0].0 > 15 && marks[1].2 > 10
             assert marks[1].1 == 0 && marks[1].0 > marks[0].0 + 60
-            assert marks[3].1 > 0 && marks[3].0 > marks[2].0 + 25
+            // Our own sender keeps what an interruption holds up, and sends it afterwards.
+            assert marks[3].1 == 0 && marks[3].0 > marks[2].0 + 60
+            assert marks[4].1 > 0 && marks[4].0 > marks[3].0 + 60
             assert h.state == "connected" && h.generation == 1
             freemix.live_sink.Sinks.abort(handle)?
             sl_close()

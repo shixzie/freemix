@@ -97,7 +97,7 @@ pub fn xml_escape_text(text: str) -> str {
             if b == '&' || b == '<' || b == '>' { break }
             pos += 1u64
         }
-        if pos > start { out.push(text[start..pos].clone()) }
+        if pos > start { out.push(freemix.types.text_between(text, start, pos)) }
         if pos < n {
             let b = std.text.byte(text, pos)
             if b == '&' { out.push("&amp;") }
@@ -120,7 +120,7 @@ pub fn xml_escape_attr(text: str) -> str {
             if b == '&' || b == '<' || b == '>' || b == '"' || b == '\'' { break }
             pos += 1u64
         }
-        if pos > start { out.push(text[start..pos].clone()) }
+        if pos > start { out.push(freemix.types.text_between(text, start, pos)) }
         if pos < n {
             let b = std.text.byte(text, pos)
             if b == '&' { out.push("&amp;") }
@@ -155,7 +155,7 @@ priv fn decode_entities_at(raw: str, base_offset: u64, text: str) -> str fails {
         if b != '&' {
             let start = mut_pos
             while mut_pos < n && std.text.byte(raw, mut_pos) != '&' { mut_pos += 1u64 }
-            out.push(raw[start..mut_pos].clone())
+            out.push(freemix.types.text_between(raw, start, mut_pos))
             continue
         }
         let entity_start = mut_pos
@@ -164,7 +164,7 @@ priv fn decode_entities_at(raw: str, base_offset: u64, text: str) -> str fails {
         match semi {
             .None => { fail error_at(text, base_offset + entity_start, .InvalidEscape) }
             .Some(end) => {
-                let entity = raw[mut_pos..end].clone()
+                let entity = freemix.types.text_between(raw, mut_pos, end)
                 mut_pos = end + 1u64
                 if entity == "amp" { out.push("&") }
                 else if entity == "lt" { out.push("<") }
@@ -292,7 +292,7 @@ priv fn XmlParser.name(mut p: XmlParser) -> str fails { ParseError } {
     if p.pos - start > p.limits.max_field_bytes {
         fail p.error(.FieldTooLarge { limit: p.limits.max_field_bytes })
     }
-    p.text[start..p.pos].clone()
+    freemix.types.text_between(p.text, start, p.pos)
 }
 
 priv fn XmlParser.quoted(mut p: XmlParser) -> str fails { ParseError } {
@@ -306,7 +306,7 @@ priv fn XmlParser.quoted(mut p: XmlParser) -> str fails { ParseError } {
     match end_pos {
         .None => { fail p.error(.UnexpectedEnd) }
         .Some(end) => {
-            let raw = p.text[start..end].clone()
+            let raw = freemix.types.text_between(p.text, start, end)
             let value = decode_entities_at(raw.clone(), start, p.text)?
             if value.len() > p.limits.max_field_bytes {
                 fail p.error(.FieldTooLarge { limit: p.limits.max_field_bytes })
@@ -373,7 +373,7 @@ priv fn XmlParser.element(mut p: XmlParser, depth: u64) -> XmlNode fails { Parse
             match find_sub(p.text, "]]>", start) {
                 .None => { fail p.error(.UnexpectedEnd) }
                 .Some(end) => {
-                    let chunk = p.text[start..end].clone()
+                    let chunk = freemix.types.text_between(p.text, start, end)
                     if chunk.len() > 0u64 {
                         p.count_node()?
                         text_buf.push(chunk.clone())
@@ -409,7 +409,7 @@ priv fn XmlParser.element(mut p: XmlParser, depth: u64) -> XmlNode fails { Parse
             while end < p.text.len() && std.text.byte(p.text, end) != '<' {
                 end += 1u64
             }
-            let raw = p.text[start..end].clone()
+            let raw = freemix.types.text_between(p.text, start, end)
             p.pos = end
             let decoded = decode_entities_at(raw.clone(), start, p.text)?
             if decoded.len() > p.limits.max_field_bytes {

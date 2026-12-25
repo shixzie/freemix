@@ -25,7 +25,8 @@ priv const IN_ROW: i64 = 220
 priv const IN_ROWS: u64 = 7
 // Follows the rows, so a press must be handled before `tag >= IN_ROW`.
 priv const IN_FREEZE: i64 = 227
-priv const IN_LAST: i64 = 227
+priv const IN_DELAY: i64 = 228
+priv const IN_LAST: i64 = 228
 
 @derive(Copy, Eq, Show)
 priv enum InputFilter { All, Ungrouped, Group(u64) }
@@ -38,6 +39,7 @@ priv struct InputForm {
     chosen: u64 = 0
     filter: InputFilter = .All
     draft: InputDraft = InputDraft {}
+    delay: str = ""
     conflict: bool = false
     kind: str = "bars"
     source: str = ""
@@ -68,6 +70,11 @@ priv fn input_menu() -> Vec<MenuRow> {
         menu_row("Replace Source", IN_REPLACE, "s", 0x120000), menu_row("Import Files", IN_IMPORT, "i", 0x120000),
         menu_row("Save Category", IN_GROUP_SAVE), menu_row("Remove Category", IN_GROUP_REMOVE),
         menu_row("Reload Input Settings", IN_RELOAD, "r", 0x120000)].to_vec()
+}
+
+priv fn input_delay_of(view: freemix.studio_admin.OutputView, id: u64) -> u32 {
+    for (input, frames) in view.input_delays { if input == id { return frames } }
+    0
 }
 
 priv fn input_wire(id: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: id } }
@@ -141,6 +148,8 @@ priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.pro
     if s.paused { parts.push(freemix.ui.guide_text("Paused", "En pausa").pick(lang)) }
     let freeze = freeze_state_text(input_freeze_state(view, row.input.value))
     if !freeze.is_empty() { parts.push(freeze) }
+    let late = input_delay_of(view, row.input.value)
+    if late > 0 { parts.push(freemix.ui.guide_text("${late} frames late", "${late} fotogramas de retardo").pick(lang)) }
     if view.locked_inputs.contains(row.input.value) { parts.push(freemix.ui.guide_text("Locked", "Bloqueada").pick(lang)) }
     if parts.is_empty() { freemix.ui.guide_text("Ready", "Lista").pick(lang) } else { std.text.join(parts, ", ") }
 }
@@ -186,6 +195,7 @@ priv fn source_help(kind: str) -> str {
         "admission" => "Enter the number of a source that the Admin admitted. / Escribe el número de una fuente que admitió el Admin.",
         "program-feed" | "preview-feed" => "Previous frame of the selected bus. No value needed. / Fotograma anterior del bus. Sin valor.",
         "scene" => "Enter the number of a scene of this show, and add it as a new input. / Escribe el número de una escena y añádela como entrada nueva.",
+        "virtual" => "Enter the number of the input to show, and add it as a new input. / Escribe el número de la entrada que se muestra y añádela como entrada nueva.",
         "sequence" | "slideshow" | "slides" => image_help(kind),
         _ => "A Replay deck needs no value.",
     }
@@ -366,6 +376,13 @@ priv fn planned_edit(view: freemix.studio_admin.OutputView, form: InputForm, tag
             if form.draft.color == saved.color { return .Err("The color is unchanged.") }
             let token = if form.draft.color == "none" { "-" } else { form.draft.color.clone() }
             match (try freemix.routing.input_color(token)) { .Ok(color) => .Ok(.Color { input, color }), .Err(_) => .Err("Choose a color.") }
+        }
+        IN_DELAY => {
+            let most = freemix.protocol.MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES
+            let frames = std.num.parse_u64(form.delay.trim()) ?? std.u64.MAX
+            if frames > most.to_u64() { return .Err("The delay is 0 to ${most} frames. / El retardo es de 0 a ${most} fotogramas.") }
+            if frames == input_delay_of(view, form.chosen).to_u64() { return .Err("The delay is unchanged. / El retardo no cambia.") }
+            .Ok(.Delay { input, frames: frames.to_u32() })
         }
         IN_PAUSE => {
             if row.lifecycle.closed { return .Err("Reopen this input before pausing it.") }

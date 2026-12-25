@@ -5382,6 +5382,68 @@ Protocol 2.198 lets a client keep one session and repeat a request safely
   agents and Studio name both versions.
 - 2.197 is refused.
 
+Protocol 2.199 lets the mixer's strip groups be used while the show runs
+(AU-001, Blood implementation).
+
+- The mixer command `Group` takes a group from 1 to 4 and one change:
+  `Create`, `Name`, `Strip` (a strip joins or leaves), `Delete`, `Gain`,
+  `Mute` or `Solo`. `Gain`, `Mute` and `Solo` are played live and need the
+  audio right. The others are project edits: padlocked, undoable, and for
+  roles that may edit the project.
+- A strip is in one group at most. Joining a second is a `conflict` that names
+  the first. A group that nobody created is `not_found`.
+- A group's gain is added to those of its strips, which keep their own values.
+- The mixer snapshot lists the four places in `groups`, each with `used` and its
+  strips; every accepted change is announced with the group's new state.
+- `ClearSolo` also ends the solo of groups.
+- The health alert `OmtAddressClaimed` says that another name is listed at the
+  address of an admitted OMT sender.
+- 2.198 is refused.
+
+Protocol 2.200 collects what changed since 2.199 was frozen (Blood
+implementation).
+
+- An input can be another input with a look of its own: source `Virtual`, only
+  for a new input. `Look` sets its crop, place, effects, mask and opacity;
+  what is absent stays, and a crop, place or mask without a size takes it away.
+  `InputStatus.look` tells the whole look. A batch import takes no `Virtual`.
+- `InputCommand.Delay` shows an input late, by up to 3,600 frames instead of
+  600. `Slides` changes the transition, its length and the pace of a slideshow.
+- Mixer strips have a level to Master (`MasterLevel`) and a gain before the
+  processing for each side (`InputGain`); `levels` tells both. Mixer pages carry
+  `shares`: the microphone groups, their members and the gain each one has now.
+- `Ceiling` sets the true-peak ceiling of streams, recordings, ISO recordings or
+  replay clips, or of one of them; pages and the change `Ceilings` tell all of
+  them. A strip's limiter has `true_peak`.
+- An item of a media list may have a `transition` of its own.
+- Microphone groups have an `attack_us`. Without one a group opens at
+  `response_us`, as before.
+- Mix 1 takes the T-bar commands that until now were for mixes 2 to 16.
+- Replay events: `Angles` sets the angles that play one after the other,
+  `AngleText` a note to one angle, `Copy` makes a second event and `Retime`
+  changes its range. A page tells `more_angles` and `angle_texts`, and reel
+  status `unsafe_disk` when exports cannot replace a file safely.
+- Calls: `Keys` lets the keys that a caller presses set off armed triggers of
+  the input that carries the voice; it is off for every new call. A call tells
+  `keys` and `digits`, an event the `guest`. Triggers have the event
+  `KeyPressed`.
+- `Music` lets the show hear what the other side sends while it holds the call;
+  it is off for every new call. The call event `taken_over` says that another
+  telephone goes on with it.
+- PTZ has `Home`, and titles have `Animate`, which plays the animation with
+  which a title comes in or leaves. Control surfaces have `Refresh`, and a
+  Stream Deck `Brightness` from 1 to 100 percent.
+- The slides command carries `thumbnails` (`Auto`, `On` or `Off`), and a paged
+  input may have 16,384 pages instead of 10,000.
+- A production clock may be `Stream`: how long a stream target has been on air.
+- A recorder sample carries `take` and an ISO lane `disk`: how much of the
+  recording is safely on the disk and how many frames the disk was too slow
+  for. The alert rules `recording_behind` and `recording_gap` report both.
+- A stream target tells the `service` it belongs to and where it differs from
+  what that service publishes. The alert page carries `past`: up to 100 alerts
+  of earlier runs, when the station has an alert file.
+- 2.199 is refused.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

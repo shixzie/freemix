@@ -25,7 +25,7 @@ priv fn parse_ptz(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { Cli
     if o.key.is_some() || o.repeat.is_some() {
         fail remote_usage("camera commands take no --key or --repeat; after a lost answer read `ptz status`, or send the stop again")
     }
-    if o.expected.is_some() && action is .Status | .Stop { .. } { fail remote_usage("only ptz nudge, recall and focus take --expect") }
+    if o.expected.is_some() && action is .Status | .Stop { .. } { fail remote_usage("only ptz nudge, recall, home, goto and focus take --expect") }
     RemoteInvocation {
         endpoint: endpoint.clone(), action: .Ptz { action }, json: o.json, timeout_ms: o.timeout_ms, expect_revision: o.expected,
     }

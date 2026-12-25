@@ -80,12 +80,14 @@ priv fn kf_spec(p: freemix.model.Project, config: freemix.daemon_arguments.Daemo
     match place {
         .File(path) => {
             let spec = sink_spec(p, config, file_target(path, false, 1)?, (launch.kbps ?? 6000).to_u32(), 160)
+            limit_sink(mut spec, p, .Recording)
             (move spec, 0, 0)
         },
         .Stream(id) => {
             let t = kf_stream(p, config, id)?
             let kbps = launch.kbps ?? t.video_bitrate_kbps.to_u64()
             let spec = sink_spec(p, config, stream_target(t, t.endpoint)?, kbps.to_u32(), 160)
+            limit_sink(mut spec, p, .Stream, id)
             (move spec, if t.protocol == .Hls { 0 } else { t.reconnect_attempts.to_u64() }, t.reconnect_delay_ms.to_u64())
         },
     }

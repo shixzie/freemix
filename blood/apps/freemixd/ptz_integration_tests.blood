@@ -27,15 +27,15 @@ test "ptz integration: closing the granted input stops the camera before the nex
         assert freemix.ptz.PtzDesk.open()? == 1
         for n in 0..5 { freemix.ptz.PtzDesk.poll_once(n * 10) }
         let request = freemix.protocol.PtzDeskRequest { request_id: "position" }
-        let .Ok(page) = freemix.server.PtzHost.ptz_read(ph_caller(.Viewer), request, 50) else { assert false; return }
+        let .Ok(page) = freemix.server.ShowHost.ptz_read(ph_caller(.Viewer), request, 50) else { assert false; return }
         assert page.cameras.len() == 1 && page.cameras[0].state == .Ready && page.run == 5
         let drive = ph_drive(page.cameras[0].target(page.run), 1)
-        assert freemix.server.PtzHost.ptz_control(ph_caller(.Operator), drive, 60) is .Accepted { .. }
+        assert freemix.server.ShowHost.ptz_control(ph_caller(.Operator), drive, 60) is .Accepted { .. }
         assert PhWire.pan() == 24 && DaemonMaintenance.revision() == 0
         let command = bun_command("close", "close", .Inputs { operation: .Close { input: page.cameras[0].input, closed: true } })
         assert freemix.ingress.Authority.submit(ph_caller(.Graphics), command)? is .Accepted { revision: 1, .. }
         assert PhWire.pan() == 0
-        assert freemix.server.PtzHost.ptz_control(ph_caller(.Operator), drive, 70) is .Rejected { .. }
+        assert freemix.server.ShowHost.ptz_control(ph_caller(.Operator), drive, 70) is .Rejected { .. }
         freemix.ptz.PtzDesk.close(80)
         assert PhWire.view().1 == 1
     } } }

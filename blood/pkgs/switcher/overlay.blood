@@ -49,6 +49,8 @@ pub struct OverlayChannelState {
     pub queue: Vec<freemix.types.InputId>
     pub automatic: Option<AutomaticOverlayTransition>
     pub included_outputs: Vec<freemix.types.OutputId>
+    /// Shown over the Preview picture only, whatever the channel has on air.
+    @std.Json(omit_empty: true) pub preview: Option<freemix.types.InputId> = .None
 }
 
 pub fn OverlayChannelState.empty() -> OverlayChannelState {
@@ -108,7 +110,13 @@ pub fn OverlayChannelState.shows_like(ch: OverlayChannelState, other: OverlayCha
         && ch.automatic == other.automatic
 }
 
+/// What goes on air no longer waits in Preview.
+priv fn OverlayChannelState.leave_preview(mut ch: OverlayChannelState, source: freemix.types.InputId) {
+    if ch.preview == .Some(source) { ch.preview = .None }
+}
+
 pub fn OverlayChannelState.take(mut ch: OverlayChannelState, source: freemix.types.InputId) {
+    ch.leave_preview(source)
     ch.source = .Some(source)
     ch.active = true
     ch.opacity = 255
@@ -116,6 +124,7 @@ pub fn OverlayChannelState.take(mut ch: OverlayChannelState, source: freemix.typ
 }
 
 pub fn OverlayChannelState.update(mut ch: OverlayChannelState, source: freemix.types.InputId) {
+    ch.leave_preview(source)
     ch.source = .Some(source)
 }
 
@@ -130,6 +139,7 @@ pub fn OverlayChannelState.release(mut ch: OverlayChannelState, input: freemix.t
     if ch.source == .Some(input) && !ch.shows(input) {
         ch.source = .None
     }
+    ch.leave_preview(input)
 }
 
 pub fn OverlayChannelState.configure_transition(
@@ -190,6 +200,7 @@ pub fn OverlayChannelState.request_take_next(mut ch: OverlayChannelState) -> Opt
 }
 
 pub fn OverlayChannelState.request_take(mut ch: OverlayChannelState, source: freemix.types.InputId) {
+    ch.leave_preview(source)
     ch.source = .Some(source)
     ch.active = true
     match ch.transition {

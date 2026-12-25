@@ -1,0 +1,149 @@
+namespace freemix.sound_port
+
+// The registry of the PipeWire server tells of every device as it comes and goes, and the session manager's metadata
+// object which one is the default. Nothing is polled and no program is started.
+
+priv const DEFAULT_OUTPUT: str = "default.audio.sink"
+priv const DEFAULT_INPUT: str = "default.audio.source"
+
+priv struct Seen { global: u64, number: u64, id: str }
+
+priv struct LinuxWatch {
+    stream: freemix.devices.PipewireStream
+    seen: Vec<Seen> = []
+    /// The metadata object that holds the defaults.
+    settings: Option<u64> = .None
+    output: Option<str> = .None
+    input: Option<str> = .None
+    given: u64 = 0
+}
+
+priv fn trouble(t: freemix.devices.PipewireTrouble) -> NoSound {
+    match t {
+        .NoServer => .NoService,
+        .Closed => .Lost,
+        .Protocol(_) => .Nonsense,
+        .System(.System { code }) => .Refused { code: code.to_u32() },
+        .System(_) => .Lost,
+    }
+}
+
+priv fn linux_open() -> Watch needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env } fails { NoSound } {
+    if !(std.os.target() is .Linux) { fail NoSound.NotImplemented }
+    let about = [("application.name", "FreeMix"), ("application.id", "freemix")]
+    let stream = freemix.devices.pipewire_connect(freemix.devices.pipewire_address(), about) catch { t => fail trouble(t) }
+    linux_begin(move stream)
+}
+
+priv fn linux_begin(move stream: freemix.devices.PipewireStream) -> Watch {
+    stream.client.sync(1)
+    Watch { linux: .Some(LinuxWatch { stream }) }
+}
+
+priv fn linux_close(mut w: Watch) needs { freemix.devices.PipewireSys } {
+    if !(std.os.target() is .Linux) { return }
+    let .Some(l) = w.linux.take() else { return }
+    l.stream.close()
+}
+
+priv fn linux_turn(mut w: Watch, wait_ms: u64, mut out: Vec<Change>) needs { freemix.devices.PipewireSys, std.sys.Clock } fails { NoSound } {
+    if !(std.os.target() is .Linux) { fail NoSound.NotImplemented }
+    let .Some(l) = w.linux.take() else { fail NoSound.Lost }
+    let result = try l.turn(wait_ms, mut out, mut w.unnamed)
+    w.linux = .Some(move l)
+    result?
+}
+
+priv fn LinuxWatch.turn(mut l: LinuxWatch, wait_ms: u64, mut out: Vec<Change>, mut unnamed: u64)
+    needs { freemix.devices.PipewireSys, std.sys.Clock } fails { NoSound } {
+    if !(std.os.target() is .Linux) { fail NoSound.NotImplemented }
+    let had = out.len()
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        l.stream.flush() catch { t => fail trouble(t) }
+        let now = std.sys.Clock.now()
+        // Rounded up, or the last part of a millisecond would be spent spinning.
+        let left = if now >= until { 0 } else { (until - now + 999_999) / 1_000_000 }
+        let rows: Vec<freemix.devices.PipewireWait> = []
+        let at = l.stream.watch(mut rows)
+        freemix.devices.pipewire_wait(mut rows, left) catch { e => fail trouble(.System(e)) }
+        let _ = l.stream.served(rows, at) catch { t => fail trouble(t) }
+        loop {
+            let .Some(event) = (l.stream.next() catch { t => fail trouble(t) }) else { break }
+            l.take(event, mut out, mut unnamed)
+            continue
+        }
+        if out.len() > had || std.sys.Clock.now() >= until { break }
+        continue
+    }
+    // Answers to the server's own questions, without which it drops us.
+    l.stream.flush() catch { t => fail trouble(t) }
+}
+
+priv fn LinuxWatch.take(mut l: LinuxWatch, event: freemix.io.PipewireEvent, mut out: Vec<Change>, mut unnamed: u64) {
+    match event {
+        .Appeared(g) => {
+            // The server uses a number again once its owner is gone.
+            l.forget(g.id, mut out)
+            if g.kind == "PipeWire:Interface:Metadata" && g.prop("metadata.name") == "default" {
+                l.settings = .Some(g.id)
+                l.stream.client.follow_settings(g.id)
+            }
+            if g.is_node() { l.appear(g, mut out, mut unnamed) }
+        },
+        .Vanished { id } => {
+            l.forget(id, mut out)
+            if l.settings == .Some(id) {
+                l.settings = .None
+                l.point(.Output, .None, mut out)
+                l.point(.Input, .None, mut out)
+            }
+        },
+        // The first answer ends the list of objects, the second the defaults that were asked for meanwhile.
+        .Done { sequence } => if sequence == 1 { l.stream.client.sync(2) } else if sequence == 2 { out.push(.Settled) },
+        .Setting { key, value } => {
+            if key == DEFAULT_OUTPUT { l.point(.Output, default_id(value), mut out) }
+            if key == DEFAULT_INPUT { l.point(.Input, default_id(value), mut out) }
+        },
+        _ => {},
+    }
+}
+
+priv fn LinuxWatch.appear(mut l: LinuxWatch, g: freemix.io.PipewireGlobal, mut out: Vec<Change>, mut unnamed: u64) {
+    let class = g.prop("media.class")
+    let duplex = class == "Audio/Duplex"
+    let sides: Vec<Side> = []
+    if duplex || class == "Audio/Source" || class.starts_with("Audio/Source/") { sides.push(.Input) }
+    if duplex || class == "Audio/Sink" { sides.push(.Output) }
+    if sides.is_empty() { return }
+    let name = g.prop("node.name")
+    if !plain(name) { unnamed += 1; return }
+    let id = "pipewire:${name}"
+    for side in sides {
+        l.given += 1
+        l.seen.push(Seen { global: g.id, number: l.given, id: id.clone() })
+        out.push(.Appeared(Endpoint { number: l.given, id: id.clone(), side, label: labelled(g.prop("node.description"), name) }))
+    }
+}
+
+priv fn LinuxWatch.forget(mut l: LinuxWatch, global: u64, mut out: Vec<Change>) {
+    for s in l.seen { if s.global == global { out.push(.Vanished { number: s.number, id: s.id.clone() }) } }
+    l.seen.retain { s => s.global != global }
+}
+
+/// Tells a default only when it is another one.
+priv fn LinuxWatch.point(mut l: LinuxWatch, side: Side, id: Option<str>, mut out: Vec<Change>) {
+    let same = match side { .Output => l.output == id, .Input => l.input == id }
+    if same { return }
+    match side { .Output => { l.output = id.clone() }, .Input => { l.input = id.clone() } }
+    out.push(.Default { side, id: id.clone() })
+}
+
+@derive(std.Json)
+priv struct NamedDefault { name: str = "" }
+
+priv fn default_id(value: str) -> Option<str> {
+    // lint-ignore silent_catch -- a value that is not such an object names no device, which is what None says
+    let row = std.json.decode<NamedDefault>(value) catch { _ => return .None }
+    if plain(row.name) { .Some("pipewire:${row.name}") } else { .None }
+}

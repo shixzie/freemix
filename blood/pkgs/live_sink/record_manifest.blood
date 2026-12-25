@@ -46,6 +46,8 @@ priv struct RecordBook {
     fps_den: u64
     finished: bool = false
     parts: Vec<RecordedPart> = []
+    /// Frames that the disk was too slow to take.
+    @std.Json(omit_empty: true) gaps: Vec<RecordGap> = []
 }
 
 @derive(std.Json)

@@ -28,6 +28,8 @@ pub service PtzDesk default PtzDesk.Off {
     /// Give it the show's open inputs before every poll. A camera is first
     /// contacted, and stopped, once its input is seen.
     fn bind(roster: [PtzInput], now_ms: u64)
+    /// Tell it after `bind` what stands in Preview, if that has a camera place.
+    fn follow(cue: Option<CameraCue>, now_ms: u64)
     fn poll_once(now_ms: u64)
     /// Sends before it returns. `Accepted` means the order was taken; whether
     /// the camera obeyed is in the status.
@@ -48,6 +50,7 @@ pub service PtzDesk default PtzDesk.Off {
 pub layer PtzDesk.Off: PtzDesk {
     fn open() -> u64 fails { PtzOpenError } { 0 }
     fn bind(roster: [PtzInput], now_ms: u64) { () }
+    fn follow(cue: Option<CameraCue>, now_ms: u64) { () }
     fn poll_once(now_ms: u64) { () }
     fn submit(caller: freemix.ingress.CallerContext, req: freemix.protocol.PtzControlRequest, revision: u64, now_ms: u64)
         -> freemix.protocol.CommandResult {
@@ -143,6 +146,13 @@ pub layer PtzDesk.Live(config: PtzConfig): PtzDesk needs { std.sys.Net } {
     fn bind(roster: [PtzInput], now_ms: u64) {
         state.with { mut rig =>
             ptz_bind(mut rig.desk, roster, now_ms)
+            for i in 0..rig.sockets.len() { ptz_flush(mut rig, i) }
+        }
+    }
+
+    fn follow(cue: Option<CameraCue>, now_ms: u64) {
+        state.with { mut rig =>
+            ptz_follow(mut rig.desk, cue, now_ms)
             for i in 0..rig.sockets.len() { ptz_flush(mut rig, i) }
         }
     }

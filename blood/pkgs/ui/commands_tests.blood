@@ -4,14 +4,6 @@ priv fn cmd_cut(next_id: u64, seed: u64) -> freemix.protocol.CommandMessage {
     build_command(freemix.protocol.CommandPayload.Cut, next_id, seed)
 }
 
-priv fn cmd_preview(input: u64, next_id: u64) -> freemix.protocol.CommandMessage {
-    build_command(
-        freemix.protocol.CommandPayload.SelectPreview { input: wire_input(input_from_u64(input)) },
-        next_id,
-        next_id,
-    )
-}
-
 priv fn accepted_result(id: str, revision: u64) -> freemix.protocol.CommandResult {
     freemix.protocol.CommandResult.Accepted { id: id.clone(), revision, scheduled_frame: .None }
 }

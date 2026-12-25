@@ -31,6 +31,18 @@ priv fn heard_alias(show: freemix.engine.ShowState, rows: [freemix.protocol.Mixe
     false
 }
 
+/// What only the running mixer knows of the strips.
+priv fn note_strips(live: MediaState, show: freemix.engine.ShowState, mut rows: Vec<freemix.protocol.MixerHeard>,
+    mut shares: Option<freemix.protocol.MixerShares>) {
+    note_heard(live, show, mut rows)
+    let .Some(desk) = shares else { return }
+    if current_mic_status(live, show) is .Some(status) {
+        let next = desk.clone()
+        next.note(status)
+        shares = .Some(next)
+    }
+}
+
 priv fn note_heard(live: MediaState, show: freemix.engine.ShowState, mut rows: Vec<freemix.protocol.MixerHeard>) {
     if rows.is_empty() { return }
     let report = describe_iso(live.iso)

@@ -75,6 +75,31 @@ priv fn coefficients(b: freemix.model.StripEqBand) -> freemix.audio.BiquadCoeffs
     }
 }
 
+/// Its ceiling and release are kept to see whether another rack wants the same.
+priv struct PeakGuard {
+    settings: freemix.model.StripLimiter
+    limiter: freemix.true_peak.OutputLimiter
+    out: Vec<f32> = []
+}
+
+priv fn peak_guard(d: freemix.model.StripDsp) -> Option<PeakGuard> {
+    if !d.limiter.enabled || d.limiter.true_peak != .Some(true) || d.bypass { return .None }
+    let limiter = freemix.true_peak.OutputLimiter.new(.Some(d.limiter.ceiling_millidb.to_f64() / 1000.0))
+    limiter.set_release(d.limiter.release_us.to_u64())
+    .Some(PeakGuard { settings: d.limiter, limiter })
+}
+
+/// The rack plays on with another ceiling: no gap and no step.
+priv fn carry_peaks(mut next: Processor, old: Processor) {
+    if next.peaks is .Some(want) && old.peaks is .Some(had) {
+        let kept = had.clone()
+        kept.settings = want.settings
+        kept.limiter.set_ceiling(.Some(want.settings.ceiling_millidb.to_f64() / 1000.0))
+        kept.limiter.set_release(want.settings.release_us.to_u64())
+        next.peaks = .Some(move kept)
+    }
+}
+
 priv struct Processor {
     delay: freemix.audio.SampleDelay
     invert: bool
@@ -84,6 +109,8 @@ priv struct Processor {
     expander: freemix.model.StripExpander
     expansion: f64
     dynamics: freemix.audio.StripDspChain
+    /// Instead of the limiter in `dynamics`, if that is to hold true peaks.
+    peaks: Option<PeakGuard> = .None
     rack: Vec<freemix.plugin_api.ReferenceStage>
 }
 
@@ -123,7 +150,7 @@ priv fn prepare(d: freemix.model.StripDsp, plugins: freemix.model.PluginChain) -
         makeup_db_milli: comp.makeup_millidb.to_i64()
     }
     dyn.limiter = freemix.audio.LimiterConfig {
-        enabled: d.limiter.enabled && !d.bypass, ceiling_db_milli: d.limiter.ceiling_millidb.to_i64(),
+        enabled: d.limiter.enabled && d.limiter.true_peak != .Some(true) && !d.bypass, ceiling_db_milli: d.limiter.ceiling_millidb.to_i64(),
         release_us: d.limiter.release_us.to_u64()
     }
     let frames = if d.delay.enabled && !d.bypass { (d.delay.delay_us.to_u64() * 48 + 500) / 1000 } else { 0 }
@@ -131,7 +158,7 @@ priv fn prepare(d: freemix.model.StripDsp, plugins: freemix.model.PluginChain) -
     if d.bypass { expander.enabled = false }
     Processor {
         delay: delay(frames)?, invert: d.invert_polarity && !d.bypass, hp: chain(hp)?,
-        bands, gate: chain(gate)?, expander, expansion: 1.0, dynamics: chain(dyn)?, rack: rack(plugins)?
+        bands, gate: chain(gate)?, expander, expansion: 1.0, dynamics: chain(dyn)?, peaks: peak_guard(d), rack: rack(plugins)?
     }
 }
 
@@ -176,5 +203,10 @@ priv fn process(mut p: Processor, mut block: [f32], mut scratch: [f32]) fails { 
             let _ = p.dynamics.process_stereo(mut block)?
         }
     } catch { _ => fail RenderError.Dsp }
+    if p.peaks.take() is .Some(guard) {
+        guard.limiter.process(block, mut guard.out)
+        for i in 0..block.len() { block[i] = guard.out[i] }
+        p.peaks = .Some(move guard)
+    }
     if !p.rack.is_empty() { freemix.plugin_api.process_rack(p.rack, mut block) }
 }

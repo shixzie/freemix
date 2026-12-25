@@ -59,6 +59,11 @@ priv struct Source {
     deep: Option<freemix.video.DeepSignal> = .None
     /// FFmpeg has yet to describe the first picture, and so to say what the 16-bit codes of this URL mean.
     unread_line: bool = false
+    /// What the last description of a URL's first picture asked for, and how often that was not what the
+    /// pipe carried. See `url_form`.
+    form: Option<freemix.types.PixelFormat> = .None
+    form_known: bool = false
+    form_tries: u64 = 0
     video_on: bool = false
     audio_on: bool = false
     video_done: bool = true
@@ -124,14 +129,18 @@ priv fn picture_places(spec: SourceSpec) -> u64 {
     std.num.min<u64>(spec.buffer_frames, std.num.max<u64>(std.num.max<u64>(least, 2), fit))
 }
 
-/// How many deep pictures of a clip wait: the same bytes as of RGBA8.
+/// How many pictures of a deep clip wait at the least: the same bytes as of RGBA8, in the largest format.
 priv fn deep_places(spec: SourceSpec) -> u64 { std.num.max<u64>(2, picture_places(spec) / 2) }
 
 /// Bytes of one picture of the current run, and how many of them may wait.
-priv fn run_bytes(s: Source) -> u64 { if s.deep.is_some() { frame_bytes(s.spec) * 2 } else { frame_bytes(s.spec) } }
+priv fn run_bytes(s: Source) -> u64 { match (s.deep, s.spec.video) { (.Some(d), .Some(c)) => d.bytes(c.width, c.height), _ => frame_bytes(s.spec) } }
 priv fn run_places(s: Source) -> u64 {
     // What a network delivers in bursts must fit, whatever it weighs.
-    if s.deep.is_some() && !is_live(s) { deep_places(s.spec) } else { picture_places(s.spec) + s.burst.room }
+    if s.deep.is_some() && !is_live(s) {
+        // The bytes that the pictures of an 8-bit run may take, in the format of this one.
+        let fit = picture_places(s.spec) * frame_bytes(s.spec) / std.num.max<u64>(run_bytes(s), 1)
+        std.num.min<u64>(s.spec.buffer_frames, std.num.max<u64>(2, fit))
+    } else { picture_places(s.spec) + s.burst.room }
 }
 
 /// The most picture bytes a source can hold: its queue, the picture arriving and the last one. A clip's
@@ -420,7 +429,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
             return
         }
     }
-    if s.spec.input is .Url(_) && video && s.spec.video is .Some(c) && c.deep { look.deep = .Some(url_signal(c.height)) }
+    if s.spec.input is .Url(_) && video && s.spec.video is .Some(c) && c.deep { look.deep = .Some(url_signal(c.height, url_form(s, c))) }
     let script = url_script(s.spec, s.listed)
     s.straight = false
     s.device_latency = .None
@@ -685,7 +694,6 @@ priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
         if told_latency(said) is .Some(n) { s.device_latency = .Some(n) }
         if told_priority(said) is .Some(word) { s.device_priority = .Some(word) }
     }
-    learn_signal(mut s, child)
     let moved = if s.unread_line { false } else { read_video(mut s, child, now)? }
     if read_audio(mut s, child, now)? { moved = true }
     status = check_child(child)?
@@ -767,6 +775,13 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
         }
         let .Some(child) = s.child else { fail SourceError.Process }
         feed_script(mut s, child)?
+        if s.stage == .Running && learn_signal(mut s, child) {
+            // Nothing was shown yet. A server gets a moment to see that the first caller left.
+            drop_child(mut s, mut dead)
+            flush(mut s)
+            s.stage = .Waiting { until: now + 200 * NS_PER_MS }
+            return true
+        }
         let moved = if s.stage == .Probing { pump_probe(mut s, child, now)? }
             else if s.stage == .Listing { pump_filters(mut s, child, now)? } else { pump_run(mut s, child, now)? }
         // Only a starved reader is a stall; a full buffer or a paused source is not.

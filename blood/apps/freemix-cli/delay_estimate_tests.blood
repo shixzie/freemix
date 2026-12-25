@@ -1,0 +1,15 @@
+namespace freemix_cli_main
+
+test "live delay estimate: the memory of a history is known before a daemon reserves it" {
+    let p = freemix.model.Project {}
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 1920, height: 1080 }
+    p.settings.frame_rate = freemix.types.FPS_30
+    let text = delay_estimate_text(p, 901, 0)?
+    assert text.contains("longest_delay_ms=30000 frames=900\n")
+    let spec = freemix.playback.LiveDelaySpec { width: 1920, height: 1080, rate: freemix.types.FPS_30, channels: 16, window: 901, max_bytes: 0 }
+    assert text.contains("\nmib=${(spec.estimate()?.total_bytes + 1_048_575) / 1_048_576}\n") && text.contains("linear_mib=")
+    assert (try delay_estimate_text(p, 1, 0)).is_err() && (try delay_estimate_text(p, 36_000, 1)).is_err()
+    let call = parse_delay_estimate(["live-delay-estimate", "a.freemix", "300+90"])?
+    assert call == DelayEstimateCli { path: "a.freemix", window: 300, hold: 90 }
+    for bad in ["", "x", "3+", "3+4+5", "-3"] { assert (try parse_delay_estimate(["live-delay-estimate", "a.freemix", bad.clone()])).is_err() }
+}

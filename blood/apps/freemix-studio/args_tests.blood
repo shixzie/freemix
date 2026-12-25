@@ -1,13 +1,5 @@
 namespace freemix_studio_main
 
-priv fn t_parse(args: Vec<str>) -> Option<StudioCliCommand> {
-    let attempted = try parse_args(args)
-    match attempted {
-        .Ok(command) => Option.Some(command),
-        .Err(_) => Option.None,
-    }
-}
-
 priv fn t_parse_fails(args: Vec<str>) -> bool {
     let attempted = try parse_args(args)
     match attempted {

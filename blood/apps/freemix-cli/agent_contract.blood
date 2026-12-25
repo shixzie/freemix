@@ -39,5 +39,7 @@ priv service AgentMethods {
 priv service AgentTools {
     fn list() -> Vec<std.json.Value>
     fn call(name: str, args: std.json.Value) -> std.json.Value fails { AgentError }
+    /// One method by its path, for the command line and the resources. No client can name it.
+    fn method(path: str, args: std.json.Value) -> std.json.Value fails { AgentError }
     fn instructions() -> str
 }

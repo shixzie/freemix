@@ -143,8 +143,8 @@ priv fn session_submit_managed(
     session_id: u64,
     line: str,
     now_ms: u64,
-) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, MultiviewHost, ReplayHost, ImportHost,
-    freemix.ingress.Editors, IsoHost, TitlePreviewHost, GradePreviewHost, ProductionHost, PtzHost, PhoneHost } {
+) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, ShowHost, ImportHost,
+    freemix.ingress.Editors, TitlePreviewHost, ProductionHost, PhoneHost } {
     state.with { mut core => dispatch_managed_line(mut core, session_id, line, now_ms) }
 }
 
@@ -183,8 +183,8 @@ priv fn confirm_token(
 /// `SessionServer.MemoryWith` plus the attached host services.
 /// Mount as `SessionServer.Managed(ServerCore.default())`.
 pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
-    freemix.ingress.Authority, RolePolicy, WebAccessManager, DisplayCatalog, MultiviewHost, ReplayHost, ImportHost,
-    freemix.ingress.Editors, IsoHost, TitlePreviewHost, GradePreviewHost, ProductionHost, PtzHost, LineGate, PhoneHost,
+    freemix.ingress.Authority, RolePolicy, WebAccessManager, DisplayCatalog, ShowHost, ImportHost,
+    freemix.ingress.Editors, TitlePreviewHost, ProductionHost, LineGate, PhoneHost,
 } {
     let state: std.sync.Mutex<ServerCore> = core_mutex_from(core)
 
@@ -206,7 +206,7 @@ pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
     }
 
     fn tick(now_ms: u64) -> TickReport {
-        let replies = ReplayHost.completed(now_ms)
+        let replies = ShowHost.completed(now_ms)
         if !replies.is_empty() {
             state.with { mut current => deliver_replay(mut current, replies, now_ms) }
         }
@@ -214,7 +214,7 @@ pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
         if !pictures.is_empty() {
             state.with { mut current => deliver_title_previews(mut current, pictures, now_ms) }
         }
-        let grades = GradePreviewHost.finished_grade_previews()
+        let grades = ShowHost.finished_grade_previews()
         if !grades.is_empty() {
             state.with { mut current => deliver_grade_previews(mut current, grades, now_ms) }
         }

@@ -1,0 +1,145 @@
+namespace freemix.vetting
+
+// The side that asks. It starts its own executable again, as `PROGRAM try-input KIND`, feeds it the bytes and
+// waits for its end. A trap ends a whole process and nothing in it can prevent that; so it ends the child.
+
+pub const VET_COMMAND: str = "try-input"
+
+/// A word that makes the child fail on demand, for proofs with real programs: input with `<word>-trap` in it traps the
+/// reader, and input with `<word>-slow` keeps it busy for ever. Only the child looks at it.
+pub const VET_SELFTEST: str = "FREEMIX_VET_SELFTEST"
+
+/// Why the daemon must not read the bytes itself.
+@derive(Copy, Eq, Show)
+pub enum VetFault {
+    /// The child ended in any other way than by itself with status 0.
+    Crashed
+    /// It ran out of processor time or was still busy at the deadline.
+    TooSlow
+    /// Too many others wait. Nothing was tried.
+    Busy
+    /// The child could not be started or fed. Nothing was tried.
+    NoChecker
+}
+
+pub fn VetFault.message(fault: VetFault) -> str {
+    match fault {
+        .Crashed => "this file made the checker fail; it was not loaded",
+        .TooSlow => "this file took the checker too long; it was not loaded",
+        .Busy => "too many files are being checked; try again shortly",
+        .NoChecker => "the checker could not be started; the file was not loaded",
+    }
+}
+
+pub fn VetFault.code(fault: VetFault) -> str {
+    match fault {
+        .Crashed => "checker_failed", .TooSlow => "checker_too_slow", .Busy => "checker_busy", .NoChecker => "checker_missing",
+    }
+}
+
+/// Whether the same bytes may pass another time.
+pub fn VetFault.passes_later(fault: VetFault) -> bool { fault == .Busy || fault == .NoChecker }
+
+/// What a child did with its input. `walked` counts what the format is made of, such as slides, so that a whole file can
+/// be told from one that was given up early.
+@derive(Eq, Show)
+pub struct VetReport { pub bytes: u64, pub unit: str, pub walked: u64, pub taken: bool }
+
+priv const VET_REPORT: str = "FREEMIX_TRIED"
+
+pub fn VetReport.line(r: VetReport) -> str { "${VET_REPORT}\tbytes=${r.bytes}\tunit=${r.unit}\twalked=${r.walked}\tverdict=${if r.taken { "taken" } else { "refused" }}" }
+
+/// The last such line of what the child said.
+fn VetReport.read_from(said: [u8]) -> Option<VetReport> {
+    let text = std.text.from_utf8_lossy(said)
+    let found: Option<VetReport> = .None
+    for line in text.split("\n") {
+        let cells = line.split("\t")
+        if cells.len() != 5 || cells[0] != VET_REPORT || !cells[2].starts_with("unit=") || !(cells[4] is "verdict=taken" | "verdict=refused") { continue }
+        let .Some(bytes) = vet_cell(cells[1], "bytes=") else { continue }
+        let .Some(walked) = vet_cell(cells[3], "walked=") else { continue }
+        found = .Some(VetReport { bytes, unit: cells[2][5..cells[2].len()].clone(), walked, taken: cells[4] == "verdict=taken" })
+    }
+    found
+}
+
+priv fn vet_cell(cell: str, name: str) -> Option<u64> {
+    if !cell.starts_with(name) { return .None }
+    (try std.num.parse_u64(cell[name.len()..cell.len()])).ok()
+}
+
+@derive(Eq)
+pub struct VetLaunch {
+    /// The executable of the program that asks.
+    pub program: str
+    /// Handed to the child unread; see `VET_SELFTEST`. Empty in service.
+    pub selftest: str = ""
+    /// Over the limits of the kind, for tests.
+    pub deadline_ms: Option<u64> = .None
+}
+
+/// The checker of this process.
+pub fn vet_launch() -> VetLaunch needs { std.sys.Process, std.sys.Env } {
+    // On Linux this names the running file even after an update has replaced it on the disk.
+    let own = if std.os.target() is .Linux { "/proc/self/exe" } else { std.sys.Process.self_path() ?? "" }
+    VetLaunch { program: own, selftest: std.sys.Env.var(VET_SELFTEST) ?? "" }
+}
+
+/// Starts the child, feeds it and waits for its end.
+pub fn vet_child(launch: VetLaunch, word: str, bytes: [u8], limit_ms: u64) -> Result<VetReport, VetFault>
+    needs { freemix.process.Processes, std.sys.Clock } {
+    if launch.program.is_empty() { return .Err(.NoChecker) }
+    let env: Vec<str> = []
+    if !launch.selftest.is_empty() { env.push("${VET_SELFTEST}=${launch.selftest}") }
+    let limit = launch.deadline_ms ?? limit_ms
+    let id = freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: launch.program.clone(), args: [VET_COMMAND, word.clone()], env: .Some(env), stdin: true,
+        stdin_bytes: 1_048_576, stderr_limit: 1024
+    }) catch { _ => return .Err(.NoChecker) }
+    let end = std.sys.Clock.now() + limit * 1_000_000
+    let sent: u64 = 0
+    let open = true
+    loop {
+        if open && sent < bytes.len() {
+            match (try freemix.process.Processes.write(id, .Stdin, bytes[sent..])) {
+                .Ok(.Moved { bytes: n }) => sent += n,
+                .Ok(.Blocked) => {},
+                // It ended early or closed its input: its status tells which.
+                .Ok(.Closed) | .Err(_) => sent = bytes.len(),
+            }
+        }
+        if open && sent >= bytes.len() {
+            let _ = try freemix.process.Processes.close(id, .Stdin)
+            open = false
+        }
+        let status = freemix.process.Processes.poll_once(id) catch {
+            _ => {
+                let _ = try freemix.process.Processes.abort(id)
+                return .Err(.NoChecker)
+            }
+        }
+        if status.phase is .Exited { exit } {
+            let said = freemix.process.Processes.stderr(id) catch { _ => freemix.process.StderrTail { bytes: [], dropped: 0 } }
+            let _ = try freemix.process.Processes.release(id)
+            return vet_verdict(exit, said.bytes, bytes.len)
+        }
+        if std.sys.Clock.now() >= end {
+            let _ = try freemix.process.Processes.abort(id)
+            return .Err(.TooSlow)
+        }
+        // Its standard error closes when it ends, which wakes this at once; the short sleep covers the
+        // moment between that and the status.
+        let ready = freemix.process.Processes.wait(id, open, 50) catch { _ => freemix.process.ProcReady {} }
+        if ready.stderr && !open { std.sys.Clock.sleep(std.time.nanos(200_000)) }
+    }
+}
+
+/// Status 0 alone is not enough: a reader that ends the process early ends it well too. The report must be there, over all the bytes.
+priv fn vet_verdict(exit: freemix.process.ProcExit, said: [u8], sent: u64) -> Result<VetReport, VetFault> {
+    match exit {
+        .Code { code: 0 } => if VetReport.read_from(said) is .Some(report) && report.bytes == sent { .Ok(report) } else { .Err(.Crashed) },
+        // SIGXCPU: the limit of processor time.
+        .Signal { number: 24 } => .Err(.TooSlow),
+        _ => .Err(.Crashed),
+    }
+}

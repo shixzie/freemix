@@ -15,12 +15,18 @@ priv const ALIVE_EVERY_MS: u64 = 30_000
 priv const RING_AGAIN_MS: u64 = 50_000
 /// Requests from outside any call that are looked at in a second.
 priv const STRANGERS_PER_S: u64 = 200
+priv const INFOS_KNOWN: u64 = 32
 priv const REGISTER_AGAIN_MS: u64 = 30_000
 /// A refused password is tried again ever later, or the phone system locks the account or the address.
 priv const REGISTER_LATEST_MS: u64 = 1_800_000
 /// Keeps a router's way open between the registrar and us (RFC 5626 §3.5).
 priv const OPEN_WAY_MS: u64 = 20_000
-priv const ALLOW: str = "INVITE, ACK, CANCEL, BYE, OPTIONS, INFO"
+priv const ALLOW: str = "INVITE, ACK, CANCEL, BYE, OPTIONS, INFO, UPDATE"
+/// What a request may insist on: session timers (RFC 4028) and taking over a call (RFC 3891).
+priv const KNOWN: str = "timer, replaces"
+/// The shortest session there may be (RFC 4028 §4), and the longest that is worth a timer.
+priv const LEAST_SESSION_S: u64 = 90
+priv const MOST_SESSION_S: u64 = 86_400
 
 pub struct SipRegistrar {
     /// The domain in our own address.
@@ -47,6 +53,8 @@ pub struct SipConfig {
     pub dial_ms: u64 = 180_000
     /// Where TLS connections are taken, on the same address.
     pub tls_port: Option<u16> = .None
+    /// The time in Unix seconds, for our certificate for DTLS. Without it keys only come in SDP.
+    pub now_s: Option<u64> = .None
     /// Nothing but calls whose signalling and sound are both encrypted.
     pub encrypted: bool = false
     pub limits: SipLimits = SipLimits {}
@@ -57,7 +65,7 @@ pub struct SipConfig {
 /// A copy, which nothing makes by accident: it holds the password.
 pub fn SipConfig.again(c: SipConfig) -> SipConfig {
     let out = SipConfig { user: c.user.clone(), at: c.at, allow: c.allow.clone(), codecs: c.codecs.clone(), max_calls: c.max_calls, media_port: c.media_port, ring_ms: c.ring_ms, dial_ms: c.dial_ms,
-        tls_port: c.tls_port, encrypted: c.encrypted, limits: c.limits, numbers: c.numbers.clone() }
+        tls_port: c.tls_port, now_s: c.now_s, encrypted: c.encrypted, limits: c.limits, numbers: c.numbers.clone() }
     if c.registrar is .Some(r) {
         out.registrar = .Some(SipRegistrar { domain: r.domain.clone(), flow: r.flow, user: r.user.clone(), login: r.login.clone(), secret: r.secret.again(), expires_s: r.expires_s })
     }
@@ -86,6 +94,8 @@ pub enum SipEvent {
     Talking { id: u64 }
     /// They put the call on hold, or took it back.
     TheirHold { id: u64, on: bool }
+    /// Another phone went on with the call: they transferred it.
+    Taken { id: u64 }
     Digit { id: u64, digit: str }
     Ended { id: u64, why: SipWhy }
     Registered { expires_s: u64 }
@@ -126,10 +136,13 @@ pub struct SipCallView {
     /// Signalling and sound both.
     pub encrypted: bool
     pub since_ms: u64
+    /// Another number means another phone, also with the same `id`.
+    pub line: u64
 }
 
 priv struct SipDialog {
     id: u64
+    line: u64
     incoming: bool
     state: SipCallState
     place: u64
@@ -156,6 +169,8 @@ priv struct SipDialog {
     routes: Vec<str> = []
     cseq: u64
     their_cseq: u64 = 0
+    /// The INFO requests that were looked at, of the last few.
+    infos: Vec<u64> = []
     session: u64
     version: u64 = 1
     sdp: str = ""
@@ -178,6 +193,20 @@ priv struct SipDialog {
     theirs: Option<SipKeys> = .None
     lock_tag: str = "1"
     keys: u64 = 0
+    /// Its keys come from DTLS: the certificate they promised, and the protocol of the `m=` line.
+    dtls: bool = false
+    print: Option<freemix.network.WebrtcFingerprint> = .None
+    protocol: str = "RTP/SAVP"
+    /// Our offer leaves it to them whether the keys come with SDP or from DTLS.
+    either: bool = false
+    /// The session ends unless it is agreed again in this time: by us, or by them. 0 without a limit.
+    session_s: u64 = 0
+    ours_to_renew: bool = false
+    renew_ms: u64 = 0
+    expire_ms: u64 = 0
+    /// The last UPDATE and what was said to it.
+    update_cseq: u64 = 0
+    update: Vec<u8> = []
 }
 
 /// What the registrar knows of us. Without a registrar it stays off.
@@ -206,6 +235,9 @@ pub struct SipAgent {
     priv config: SipConfig
     priv host: str
     priv seed: Vec<u8>
+    /// Our certificate for DTLS and its fingerprint, made when the first call needs them.
+    priv identity: Option<freemix.network.DtlsIdentity> = .None
+    priv print: str = ""
     priv drawn: u64 = 0
     priv next: u64 = 1
     priv calls: Vec<SipDialog> = []
@@ -290,7 +322,7 @@ pub fn SipAgent.calls(u: SipAgent) -> Vec<SipCallView> {
         out.push(SipCallView {
             id: c.id, incoming: c.incoming, state: c.state, name: shown(sip_display_name(c.them)), number: shown(uri), place: c.place, media: c.media,
             our_hold: c.our_hold, their_hold: if c.media is .Some(m) { !m.hears } else { false },
-            encrypted: c.ours is .Some(_) && c.theirs is .Some(_) && (if c.incoming { c.answer_flow.tls } else { c.flow.tls }), since_ms: c.began_ms,
+            encrypted: (c.dtls || (c.ours is .Some(_) && c.theirs is .Some(_))) && (if c.incoming { c.answer_flow.tls } else { c.flow.tls }), since_ms: c.began_ms, line: c.line,
         })
     }
     out
@@ -299,6 +331,12 @@ pub fn SipAgent.calls(u: SipAgent) -> Vec<SipCallView> {
 /// Our keys and theirs, for the sound of an encrypted call.
 pub fn SipAgent.keys(u: SipAgent, id: u64) -> Option<(SipKeys, SipKeys)> {
     for c in u.calls { if c.id == id && c.ours is .Some(a) && c.theirs is .Some(b) { return .Some((a.clone(), b.clone())) } }
+    .None
+}
+
+/// Our certificate, and the one that a call with DTLS has to show.
+pub fn SipAgent.prints(u: SipAgent, id: u64) -> Option<(freemix.network.DtlsIdentity, freemix.network.WebrtcFingerprint)> {
+    for c in u.calls { if c.id == id && c.dtls && u.identity is .Some(own) && c.print is .Some(print) { return .Some((own.clone(), print.clone())) } }
     .None
 }
 
@@ -362,6 +400,18 @@ priv fn lock_line(mut u: SipAgent, i: u64) -> str {
 /// Keeps the keys that came with their sound, and says in `media` which ones it needs.
 priv fn keep_keys(mut u: SipAgent, i: u64, sound: SipSound, media: SipMedia) -> SipMedia {
     let out = media
+    u.calls[i].either = false
+    if sound.print is .Some(print) {
+        let known = match u.calls[i].print { .Some(p) => p.eq_bytes(print), .None => false }
+        if !known {
+            u.calls[i].print = .Some(print.clone())
+            u.calls[i].keys += 1
+        }
+        u.calls[i].dtls = true
+        u.calls[i].protocol = sound_protocol(sound)
+        out.keys = u.calls[i].keys
+        return out
+    }
     let .Some(lock) = sound.crypto else { return out }
     let known = match u.calls[i].theirs { .Some(k) => k.same(lock.keys), .None => false }
     if !known {
@@ -370,6 +420,28 @@ priv fn keep_keys(mut u: SipAgent, i: u64, sound: SipSound, media: SipMedia) -> 
     }
     out.keys = u.calls[i].keys
     out
+}
+
+/// The fingerprint of our certificate, `sha-256 AB:...`.
+priv fn own_print(mut u: SipAgent) -> str {
+    if u.identity is .None {
+        u.identity = shake_identity(u.seed.view_of(), u.config.now_s ?? 0)
+        let print = match u.identity { .Some(own) => (try own.fingerprint()).ok(), .None => Option<freemix.network.WebrtcFingerprint>.None }
+        u.print = match print { .Some(p) => p.format(), .None => "" }
+    }
+    u.print.clone()
+}
+
+/// The lines with which we offer to encrypt, and the protocol they go with: as the call is, or both ways when it begins.
+priv fn offer_lock(mut u: SipAgent, i: u64) -> (str, str) {
+    let mux = match u.calls[i].media { .Some(m) => m.mux, .None => true }
+    if u.calls[i].dtls { return (shake_lines(own_print(mut u), mux), u.calls[i].protocol.clone()) }
+    // An answer is matched by the tag of the offer, and ours are all number one.
+    u.calls[i].lock_tag = "1"
+    let ours = lock_line(mut u, i)
+    if u.calls[i].theirs is .Some(_) || u.config.now_s is .None { return (ours, "RTP/SAVP") }
+    u.calls[i].either = true
+    ("${ours}${shake_lines(own_print(mut u), true)}", "RTP/SAVP")
 }
 priv fn media_port(u: SipAgent, place: u64) -> u16 { u.config.media_port + 2 * place.to_u16() }
 
@@ -402,7 +474,9 @@ priv fn send_invite(mut u: SipAgent, i: u64, now_ms: u64, proof: str, proven: u6
     u.calls[i].cseq += 1
     let cseq = u.calls[i].cseq
     let flow = u.calls[i].flow
-    let more = "Contact: ${contact(u, flow)}\r\nAllow: ${ALLOW}\r\n${proof}"
+    let session_s = u.calls[i].session_s
+    let session = if session_s > 0 { "Session-Expires: ${session_s};refresher=${if u.calls[i].ours_to_renew { "uac" } else { "uas" }}\r\n" } else { "" }
+    let more = "Contact: ${contact(u, flow)}\r\nAllow: ${ALLOW}\r\nSupported: ${KNOWN}\r\n${session}${proof}"
     let bytes = call_request(u, u.calls[i], "INVITE", cseq, branch, more, u.calls[i].sdp)
     let txn = SipTxn.new(now_ms, "INVITE", cseq, branch, flow, bytes)
     txn.proven = proven
@@ -410,16 +484,16 @@ priv fn send_invite(mut u: SipAgent, i: u64, now_ms: u64, proof: str, proven: u6
     agent_send(mut u, flow, bytes)
 }
 
+priv fn locked_call(u: SipAgent, i: u64) -> bool { u.calls[i].dtls || u.calls[i].ours is .Some(_) }
+
 /// Offers the sound of the call again, with the hold as it is now.
 priv fn offer_again(mut u: SipAgent, i: u64, now_ms: u64) {
     let codecs = if u.calls[i].media is .Some(m) { [m.codec].to_vec() } else { u.config.codecs.clone() }
     let host = media_host(u, u.calls[i].flow)
     let port = media_port(u, u.calls[i].place)
     u.calls[i].version += 1
-    // An answer is matched by the tag of the offer, and ours are all number one.
-    if u.calls[i].ours is .Some(_) { u.calls[i].lock_tag = "1" }
-    let lock = if u.calls[i].ours is .Some(_) { lock_line(mut u, i) } else { "" }
-    u.calls[i].sdp = sip_offer(host, port, u.calls[i].session, u.calls[i].version, codecs.view_of(), !u.calls[i].our_hold, lock)
+    let (lock, protocol) = if locked_call(u, i) { offer_lock(mut u, i) } else { ("", "") }
+    u.calls[i].sdp = sip_offer(host, port, u.calls[i].session, u.calls[i].version, codecs.view_of(), !u.calls[i].our_hold, lock, protocol)
     u.calls[i].hold_due = false
     send_invite(mut u, i, now_ms, "", 0)
 }
@@ -485,40 +559,59 @@ pub fn SipAgent.dial(mut u: SipAgent, now_ms: u64, target: str) -> u64 fails { S
     let us = "\"FreeMix\" <sip:${u.config.user}@${if domain.is_empty() { u.host.clone() } else { domain }}>"
     let session = 1_000_000 + now_ms
     u.calls.push(SipDialog {
-        id, incoming: false, state: .Dialling, place, flow, answer_flow: flow, call_id: draw(mut u), our_tag: draw(mut u), their_tag: "", us, them: "<${uri.text()}>",
+        id, line: id, incoming: false, state: .Dialling, place, flow, answer_flow: flow, call_id: draw(mut u), our_tag: draw(mut u), their_tag: "", us, them: "<${uri.text()}>",
         target: uri.text(), cseq: 0, session, began_ms: now_ms,
     })
     let i = u.calls.len() - 1
     // Keys that everybody on the way could read would be a promise that is not kept.
-    let lock = if flow.tls { lock_line(mut u, i) } else { "" }
-    u.calls[i].sdp = sip_offer(media_host(u, flow), media_port(u, place), session, 1, u.config.codecs.view_of(), true, lock)
+    let (lock, protocol) = if flow.tls { offer_lock(mut u, i) } else { ("", "") }
+    u.calls[i].sdp = sip_offer(media_host(u, flow), media_port(u, place), session, 1, u.config.codecs.view_of(), true, lock, protocol)
     send_invite(mut u, i, now_ms, "", 0)
     id
+}
+
+/// How long the session may last as they want it, and who has to renew it, if they say so.
+priv fn session_wish(m: SipMessage) -> Option<(u64, str)> {
+    let text = m.header("session-expires")?
+    let s = std.num.parse_u64(std.text.trim(text.split(";")[0])) catch { _ => return .None }
+    .Some((std.num.min(s, MOST_SESSION_S), sip_param(text, "refresher") ?? ""))
+}
+
+priv fn keep_session(mut u: SipAgent, i: u64, now_ms: u64, session_s: u64, ours: bool) {
+    u.calls[i].session_s = session_s
+    u.calls[i].ours_to_renew = ours
+    u.calls[i].renew_ms = now_ms + session_s * 500
+    u.calls[i].expire_ms = now_ms + (session_s - std.num.min(32, session_s / 3)) * 1_000
+}
+
+/// The headers about the session for our answer to `m`. A request without them ends the limit.
+priv fn session_answer(mut u: SipAgent, i: u64, now_ms: u64, m: SipMessage) -> Vec<(str, str)> {
+    let .Some((session_s, who)) = session_wish(m) else {
+        u.calls[i].session_s = 0
+        return []
+    }
+    let can = (m.header("supported") ?? "").contains("timer") || (m.header("require") ?? "").contains("timer")
+    let ours = who == "uas" || (who.is_empty() && !can)
+    keep_session(mut u, i, now_ms, session_s, ours)
+    let out: Vec<(str, str)> = [("Session-Expires", "${session_s};refresher=${if ours { "uas" } else { "uac" }}")]
+    if can { out.push(("Require", "timer")) }
+    out
+}
+
+/// Sessions so short that they would keep both sides busy are refused, with the least there may be.
+priv fn too_short(mut u: SipAgent, flow: SipFlow, m: SipMessage, tag: str) -> bool {
+    let .Some((session_s, _)) = session_wish(m) else { return false }
+    if session_s >= LEAST_SESSION_S { return false }
+    reply(mut u, flow, m, 422, "Session Interval Too Small", tag, [("Min-SE", "${LEAST_SESSION_S}")])
+    true
 }
 
 /// Answers the INVITE in `invite`, with the sound as agreed or, without an offer, with ours.
 priv fn accept_invite(mut u: SipAgent, i: u64, now_ms: u64, m: SipMessage) {
     let flow = u.calls[i].answer_flow
-    let host = media_host(u, flow)
-    let port = media_port(u, u.calls[i].place)
-    // As they offered it. In an offer of our own: as the call is, or, when it begins, whether nobody else can read the keys.
-    let locked = u.calls[i].ours is .Some(_) || (u.calls[i].state == .Answered && flow.tls)
-    u.calls[i].lock_tag = "1"
-    if !u.calls[i].asked {
-        locked = false
-        if u.calls[i].sound is .Some(s) && s.crypto is .Some(c) {
-            locked = true
-            u.calls[i].lock_tag = c.tag.clone()
-        }
-    }
-    let lock = if locked { lock_line(mut u, i) } else { "" }
-    let ours = !u.calls[i].our_hold
-    let agreed = match (u.calls[i].sound, u.calls[i].media) {
-        (.Some(sound), .Some(media)) => if u.calls[i].asked { "" } else { sound.answer(host, port, u.calls[i].session, u.calls[i].version, media.codec, ours, lock) },
-        _ => "",
-    }
-    u.calls[i].sdp = if agreed.is_empty() { sip_offer(host, port, u.calls[i].session, u.calls[i].version, u.config.codecs.view_of(), ours, lock) } else { agreed }
-    let more: Vec<(str, str)> = [("Contact", contact(u, flow)), ("Allow", ALLOW)]
+    sound_answer(mut u, i)
+    let more: Vec<(str, str)> = [("Contact", contact(u, flow)), ("Allow", ALLOW), ("Supported", KNOWN)]
+    for h in session_answer(mut u, i, now_ms, m) { more.push(h.clone()) }
     u.calls[i].answer = sip_answer(m, 200, "OK", "${flow.at}", u.calls[i].our_tag, more, u.calls[i].sdp)
     u.calls[i].answer_cseq = u.calls[i].their_cseq
     u.calls[i].unconfirmed = true
@@ -526,6 +619,34 @@ priv fn accept_invite(mut u: SipAgent, i: u64, now_ms: u64, m: SipMessage) {
     u.calls[i].again_ms = now_ms + SIP_T1_MS
     u.calls[i].until_ms = now_ms + SIP_GIVE_UP_MS
     agent_send(mut u, flow, u.calls[i].answer)
+}
+
+/// Makes our SDP for the offer that was agreed, or an offer of ours when there was none.
+priv fn sound_answer(mut u: SipAgent, i: u64) {
+    let flow = u.calls[i].answer_flow
+    let host = media_host(u, flow)
+    let port = media_port(u, u.calls[i].place)
+    // As they offered it. In an offer of our own: as the call is, or, when it begins, whether nobody else can read the keys.
+    let (lock, protocol) = ("", "")
+    if u.calls[i].asked {
+        if locked_call(u, i) || (u.calls[i].state == .Answered && flow.tls) {
+            let (a, b) = offer_lock(mut u, i)
+            lock = a
+            protocol = b
+        }
+    } else if u.calls[i].sound.clone() is .Some(s) {
+        if s.print is .Some(_) { lock = shake_lines(own_print(mut u), s.mux) }
+        else if s.crypto is .Some(c) {
+            u.calls[i].lock_tag = c.tag.clone()
+            lock = lock_line(mut u, i)
+        }
+    }
+    let ours = !u.calls[i].our_hold
+    let agreed = match (u.calls[i].sound, u.calls[i].media) {
+        (.Some(sound), .Some(media)) => if u.calls[i].asked { "" } else { sound.answer(host, port, u.calls[i].session, u.calls[i].version, media.codec, ours, lock) },
+        _ => "",
+    }
+    u.calls[i].sdp = if agreed.is_empty() { sip_offer(host, port, u.calls[i].session, u.calls[i].version, u.config.codecs.view_of(), ours, lock, protocol) } else { agreed }
 }
 
 pub fn SipAgent.answer(mut u: SipAgent, now_ms: u64, id: u64) fails { SipRefusal } {
@@ -780,26 +901,26 @@ priv fn asked(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: SipMessage) {
     match m.method {
         "INVITE" => if to is .Some(_) { reply(mut u, flow, m, 481, "Call/Transaction Does Not Exist", "studio", []) } else { invited(mut u, now_ms, flow, m, from, number) },
         "OPTIONS" => reply(mut u, flow, m, 200, "OK", "studio", [("Allow", ALLOW), ("Accept", "application/sdp")]),
-        "BYE" | "CANCEL" | "INFO" => reply(mut u, flow, m, 481, "Call/Transaction Does Not Exist", "studio", []),
-        "REGISTER" | "SUBSCRIBE" | "NOTIFY" | "MESSAGE" | "UPDATE" | "PRACK" | "REFER" | "PUBLISH" => reply(mut u, flow, m, 405, "Method Not Allowed", "studio", [("Allow", ALLOW)]),
+        "BYE" | "CANCEL" | "INFO" | "UPDATE" => reply(mut u, flow, m, 481, "Call/Transaction Does Not Exist", "studio", []),
+        "REGISTER" | "SUBSCRIBE" | "NOTIFY" | "MESSAGE" | "PRACK" | "REFER" | "PUBLISH" => reply(mut u, flow, m, 405, "Method Not Allowed", "studio", [("Allow", ALLOW)]),
         _ => reply(mut u, flow, m, 501, "Not Implemented", "studio", []),
     }
 }
 
 /// What we take of their sound: an offer that may be encrypted, or an answer that is as ours was.
 @derive(Copy, Eq, Show)
-priv enum SipLockWish { Any, Locked, Open }
+priv enum SipLockWish { Any, Locked, Sdes, Dtls, Open }
 
-priv fn call_wish(u: SipAgent, i: u64) -> SipLockWish { if u.calls[i].ours is .Some(_) { .Locked } else { .Open } }
+priv fn call_wish(u: SipAgent, i: u64) -> SipLockWish {
+    if u.calls[i].dtls { .Dtls } else if u.calls[i].either { .Locked } else if u.calls[i].ours is .Some(_) { .Sdes } else { .Open }
+}
 priv fn offer_wish(u: SipAgent) -> SipLockWish { if u.config.encrypted { .Locked } else { .Any } }
 
-priv fn read_sound(body: str, wish: SipLockWish) -> SipSound fails { SipError } {
-    if wish != .Open {
-        match (try SipSound.parse(body, true)) {
-            .Ok(sound) => return sound,
-            .Err(why) => if wish == .Locked { fail why },
-        }
-    }
+/// DTLS goes first: its keys are not in the signalling. `dtls` is false without a certificate of ours.
+priv fn read_sound(body: str, wish: SipLockWish, dtls: bool) -> SipSound fails { SipError } {
+    if dtls && wish is .Any | .Locked | .Dtls { if (try SipSound.parse(body, .Dtls)) is .Ok(sound) { return sound } }
+    if wish is .Any | .Locked | .Sdes { if (try SipSound.parse(body, .Sdes)) is .Ok(sound) { return sound } }
+    if !(wish is .Any | .Open) { fail SipError.Unsupported }
     SipSound.parse(body)?
 }
 
@@ -807,7 +928,7 @@ priv fn read_sound(body: str, wish: SipLockWish) -> SipSound fails { SipError } 
 priv fn agree(u: SipAgent, m: SipMessage, flow: SipFlow, wish: SipLockWish) -> (SipSound, SipMedia) fails { SipRefusal } {
     let kind = std.text.ascii_lower_str(m.header("content-type") ?? "")
     if !kind.starts_with("application/sdp") { fail SipRefusal.BadTarget }
-    let sound = read_sound(m.body, wish) catch { _ => fail SipRefusal.BadTarget }
+    let sound = read_sound(m.body, wish, u.config.now_s is .Some(_)) catch { _ => fail SipRefusal.BadTarget }
     let .Some(codec) = sound.choose(u.config.codecs.view_of()) else { fail SipRefusal.BadTarget }
     // On hold the old way there is no address; the one we have stays.
     let at = sound.at ?? std.sys.SocketAddr.localhost(9)
@@ -833,6 +954,59 @@ priv fn calls_from(u: SipAgent, at: std.sys.SocketAddr) -> (u64, u64) {
     (live, ringing)
 }
 
+/// What they insist on and we do not know.
+priv fn unknown_needs(m: SipMessage) -> str {
+    let out = ""
+    for line in m.every("require") { for one in line.split(",") {
+        let need = std.text.trim(one)
+        if need.is_empty() || need is "timer" | "replaces" { continue }
+        out = if out.is_empty() { need } else { "${out}, ${need}" }
+    } }
+    out
+}
+
+/// A transfer from their side: another phone knows all the names of a call that is going on, which only its other end
+/// has, and goes on with it (RFC 3891). The call keeps its number and its place; the phone from before is told goodbye.
+priv fn taken_over(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: SipMessage, from: str, number: u64, which: str) {
+    let call_id = std.text.trim(which.split(";")[0])
+    let (ours, theirs) = (sip_param(which, "to-tag") ?? "", sip_param(which, "from-tag") ?? "")
+    let at: Option<u64> = .None
+    for i in 0..u.calls.len() { if u.calls[i].call_id == call_id && u.calls[i].our_tag == ours && u.calls[i].their_tag == theirs { at = .Some(i) } }
+    let .Some(i) = at else { return reply(mut u, flow, m, 481, "Call/Transaction Does Not Exist", "studio", []) }
+    if u.calls[i].state != .Talking { return reply(mut u, flow, m, 603, "Decline", "studio", []) }
+    if which.contains("early-only") { return reply(mut u, flow, m, 486, "Busy Here", "studio", []) }
+    // A call that began encrypted stays so.
+    let wish = if locked_call(u, i) { SipLockWish.Locked } else { offer_wish(u) }
+    let (sound, media) = agree(u, m, flow, wish) catch { _ => return reply(mut u, flow, m, 488, "Not Acceptable Here", "studio", []) }
+    let id = u.calls[i].id
+    let place = u.calls[i].place
+    let held = u.calls[i].our_hold
+    let began_ms = u.calls[i].began_ms
+    // The old one says goodbye under a number that nobody knows.
+    u.calls[i].id = u.next
+    u.next += 1
+    u.calls[i].state = .Ending
+    u.calls[i].unconfirmed = false
+    u.calls[i].inviting = .None
+    ask(mut u, i, now_ms, "BYE", "")
+    let line = u.next
+    u.next += 1
+    let routes = m.every("record-route")
+    let target = sip_address(m.header("contact") ?? "")
+    let hop = if m.every("via").len() > 1 { next_hop(u, routes.view_of(), target, flow) } else { flow }
+    let tag = draw(mut u)
+    u.calls.push(SipDialog {
+        id, line, incoming: true, state: .Answered, place, flow: hop, invite: .Some(m.clone()), answer_flow: flow, call_id: m.header("call-id") ?? "", our_tag: tag, their_tag: from.clone(),
+        us: m.header("to") ?? "", them: m.header("from") ?? "", target, routes, cseq: 0, their_cseq: number, session: 1_000_000 + now_ms, sound: .Some(sound.clone()), media: .Some(media), our_hold: held,
+        began_ms, alive_ms: now_ms + ALIVE_EVERY_MS,
+    })
+    let k = u.calls.len() - 1
+    let kept = keep_keys(mut u, k, sound, media)
+    u.calls[k].media = .Some(kept)
+    accept_invite(mut u, k, now_ms, m)
+    u.events.push(.Taken { id })
+}
+
 priv fn invited(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: SipMessage, from: str, number: u64) {
     // One address cannot use up what is there for all.
     if (!homeward(u, flow) && !u.invites_each.take(flow.at, u.config.limits.invites_each, now_ms)) || !u.invites_all.take(std.sys.SocketAddr.localhost(1), u.config.limits.invites_all, now_ms) {
@@ -840,7 +1014,10 @@ priv fn invited(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: SipMessage, from
         return reply(mut u, flow, m, 503, "Too Many Calls", "studio", [("Retry-After", "10")])
     }
     if from.is_empty() || SipUri.parse(sip_address(m.header("contact") ?? "")) is .None { return reply(mut u, flow, m, 400, "Bad Request", "studio", []) }
-    if m.header("require") is .Some(wants) && !wants.is_empty() { return reply(mut u, flow, m, 420, "Bad Extension", "studio", [("Unsupported", wants)]) }
+    let strange = unknown_needs(m)
+    if !strange.is_empty() { return reply(mut u, flow, m, 420, "Bad Extension", "studio", [("Unsupported", strange)]) }
+    if too_short(mut u, flow, m, "studio") { return }
+    if m.header("replaces") is .Some(which) { return taken_over(mut u, now_ms, flow, m, from, number, which) }
     let agreed: Option<(SipSound, SipMedia)> = .None
     if !m.body.is_empty() {
         agreed = .Some(agree(u, m, flow, offer_wish(u)) catch { _ => return reply(mut u, flow, m, 488, "Not Acceptable Here", "studio", []) })
@@ -863,7 +1040,7 @@ priv fn invited(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: SipMessage, from
     let asked = media is .None
     let tag = draw(mut u)
     u.calls.push(SipDialog {
-        id, incoming: true, state: .Ringing, place, flow: hop, invite: .Some(m.clone()), answer_flow: flow, again_ms: now_ms + RING_AGAIN_MS, until_ms: now_ms + u.config.ring_ms, asked,
+        id, line: id, incoming: true, state: .Ringing, place, flow: hop, invite: .Some(m.clone()), answer_flow: flow, again_ms: now_ms + RING_AGAIN_MS, until_ms: now_ms + u.config.ring_ms, asked,
         call_id: m.header("call-id") ?? "", our_tag: tag, their_tag: from.clone(), us: m.header("to") ?? "", them: m.header("from") ?? "", target, routes, cseq: 0, their_cseq: number,
         session: 1_000_000 + now_ms, sound, media, began_ms: now_ms,
     })
@@ -907,10 +1084,12 @@ priv fn asked_in_call(mut u: SipAgent, i: u64, now_ms: u64, flow: SipFlow, m: Si
             if !live_state(u.calls[i].state) { return reply(mut u, flow, m, 481, "Call/Transaction Does Not Exist", tag, []) }
             if number < u.calls[i].their_cseq { return reply(mut u, flow, m, 500, "Server Internal Error", tag, []) }
             if u.calls[i].state != .Talking || u.calls[i].inviting is .Some(_) || u.calls[i].unconfirmed { return reply(mut u, flow, m, 491, "Request Pending", tag, []) }
+            if !unknown_needs(m).is_empty() { return reply(mut u, flow, m, 420, "Bad Extension", tag, [("Unsupported", unknown_needs(m))]) }
+            if too_short(mut u, flow, m, tag) { return }
             u.calls[i].asked = m.body.is_empty()
             if !m.body.is_empty() {
                 // A call that began encrypted stays so.
-                let wish = if u.calls[i].ours is .Some(_) { SipLockWish.Locked } else { offer_wish(u) }
+                let wish = if locked_call(u, i) { call_wish(u, i) } else { offer_wish(u) }
                 let (sound, media) = agree(u, m, flow, wish) catch { _ => return reply(mut u, flow, m, 488, "Not Acceptable Here", tag, []) }
                 let known = sound.at is .Some(_)
                 u.calls[i].sound = .Some(sound.clone())
@@ -922,6 +1101,33 @@ priv fn asked_in_call(mut u: SipAgent, i: u64, now_ms: u64, flow: SipFlow, m: Si
             let target = sip_address(m.header("contact") ?? "")
             if SipUri.parse(target) is .Some(_) { u.calls[i].target = target }
             accept_invite(mut u, i, now_ms, m)
+        }
+        "UPDATE" => {
+            // The same as an INVITE without the third step (RFC 3311), and often nothing but a sign of life.
+            if number == u.calls[i].update_cseq && !u.calls[i].update.is_empty() { return agent_send(mut u, flow, u.calls[i].update) }
+            if !live_state(u.calls[i].state) { return reply(mut u, flow, m, 481, "Call/Transaction Does Not Exist", tag, []) }
+            if number < u.calls[i].their_cseq { return reply(mut u, flow, m, 500, "Server Internal Error", tag, []) }
+            if u.calls[i].state != .Talking || u.calls[i].inviting is .Some(_) || u.calls[i].unconfirmed { return reply(mut u, flow, m, 491, "Request Pending", tag, []) }
+            if too_short(mut u, flow, m, tag) { return }
+            let body = ""
+            if !m.body.is_empty() {
+                let wish = if locked_call(u, i) { call_wish(u, i) } else { offer_wish(u) }
+                let (sound, media) = agree(u, m, flow, wish) catch { _ => return reply(mut u, flow, m, 488, "Not Acceptable Here", tag, []) }
+                u.calls[i].asked = false
+                u.calls[i].sound = .Some(sound.clone())
+                set_media(mut u, i, sound, media, sound.at is .Some(_))
+                u.calls[i].version += 1
+                sound_answer(mut u, i)
+                body = u.calls[i].sdp.clone()
+            }
+            u.calls[i].their_cseq = number
+            let target = sip_address(m.header("contact") ?? "")
+            if SipUri.parse(target) is .Some(_) { u.calls[i].target = target }
+            let more: Vec<(str, str)> = [("Contact", contact(u, flow)), ("Allow", ALLOW), ("Supported", KNOWN)]
+            for h in session_answer(mut u, i, now_ms, m) { more.push(h.clone()) }
+            u.calls[i].update = sip_answer(m, 200, "OK", "${flow.at}", tag, more, body)
+            u.calls[i].update_cseq = number
+            agent_send(mut u, flow, u.calls[i].update)
         }
         "ACK" => {
             if number != u.calls[i].answer_cseq || !u.calls[i].unconfirmed { return }
@@ -954,19 +1160,33 @@ priv fn asked_in_call(mut u: SipAgent, i: u64, now_ms: u64, flow: SipFlow, m: Si
         "OPTIONS" => reply(mut u, flow, m, 200, "OK", tag, [("Allow", ALLOW), ("Accept", "application/sdp")]),
         "INFO" => {
             if !live_state(u.calls[i].state) { return reply(mut u, flow, m, 481, "Call/Transaction Does Not Exist", tag, []) }
-            // A repetition is answered again and counts once.
-            let fresh = number > u.calls[i].their_cseq
-            if fresh { u.calls[i].their_cseq = number }
-            if fresh && std.text.ascii_lower_str(m.header("content-type") ?? "").starts_with("application/dtmf-relay") { for line in m.body.split("\n") {
-                let word = std.text.trim(line)
-                if !std.text.ascii_lower_str(word).starts_with("signal=") { continue }
-                let digit = std.text.trim(word[7..].clone())
-                if digit.len() == 1 && "0123456789*#ABCD".contains(digit) { u.events.push(.Digit { id: u.calls[i].id, digit }) }
-            } }
+            // A repetition is answered again and counts once. One that a later request overtook still counts.
+            let fresh = !u.calls[i].infos.contains(number) && number + INFOS_KNOWN > u.calls[i].their_cseq
+            if fresh { u.calls[i].infos.push(number) }
+            if u.calls[i].infos.len() > INFOS_KNOWN { u.calls[i].infos.drop_front(1) }
+            u.calls[i].their_cseq = std.num.max(u.calls[i].their_cseq, number)
+            if fresh && info_digit(m.header("content-type") ?? "", m.body) is .Some(digit) { u.events.push(.Digit { id: u.calls[i].id, digit }) }
             reply(mut u, flow, m, 200, "OK", tag, [])
         }
         _ => reply(mut u, flow, m, 405, "Method Not Allowed", tag, [("Allow", ALLOW)]),
     }
+}
+
+/// The one key of an INFO request: `Signal=5` of `application/dtmf-relay`, or the bare key of `application/dtmf`.
+/// Some phones write the star and the hash as 10 and 11, by their numbers among the telephone events.
+priv fn info_digit(kind: str, body: str) -> Option<str> {
+    let kind = std.text.ascii_lower_str(std.text.trim(kind.split(";")[0].clone()))
+    let key = ""
+    if kind == "application/dtmf" { key = std.text.trim(body) }
+    else if kind == "application/dtmf-relay" {
+        for line in body.split("\n") {
+            let word = std.text.trim(line)
+            if !key.is_empty() || !std.text.ascii_lower_str(word).starts_with("signal=") { continue }
+            key = std.text.trim(freemix.types.text_from(word, 7))
+        }
+    }
+    let known: str = match key { "10" => "*", "11" => "#", "12" | "a" => "A", "13" | "b" => "B", "14" | "c" => "C", "15" | "d" => "D", _ => key }
+    if known.len() == 1 && "0123456789*#ABCD".contains(known) { .Some(known) } else { .None }
 }
 
 priv fn answered(mut u: SipAgent, now_ms: u64, m: SipMessage) {
@@ -1020,6 +1240,14 @@ priv fn invite_answered(mut u: SipAgent, i: u64, now_ms: u64, m: SipMessage) {
         u.calls[i].ack = request(u, "ACK", u.calls[i].target, flow, branch, u.calls[i].routes.view_of(), "${u.calls[i].us};tag=${u.calls[i].our_tag}", c_to, u.calls[i].call_id, cseq, "", "")
         agent_send(mut u, flow, u.calls[i].ack)
         if (m.status == 401 || m.status == 407) && proven < 2 && !u.calls[i].cancelled && prove_invite(mut u, i, now_ms, m, proven) { return }
+        if first && m.status is 415 | 488 | 606 && u.calls[i].either && !u.calls[i].cancelled {
+            // Phones that only know DTLS want to read so in the `m=` line.
+            u.calls[i].either = false
+            u.calls[i].dtls = true
+            u.calls[i].ours = .None
+            u.calls[i].protocol = "UDP/TLS/RTP/SAVP"
+            return offer_again(mut u, i, now_ms)
+        }
         if !first {
             if m.status == 491 {
                 u.calls[i].hold_due = true
@@ -1040,6 +1268,10 @@ priv fn invite_answered(mut u: SipAgent, i: u64, now_ms: u64, m: SipMessage) {
     }
     let target = sip_address(m.header("contact") ?? "")
     if SipUri.parse(target) is .Some(_) { u.calls[i].target = target }
+    match session_wish(m) {
+        .Some((session_s, who)) if session_s >= LEAST_SESSION_S => keep_session(mut u, i, now_ms, session_s, who != "uas"),
+        _ => { u.calls[i].session_s = 0 }
+    }
     if first { u.calls[i].flow = next_hop(u, u.calls[i].routes.view_of(), u.calls[i].target, flow) }
     let own = "z9hG4bK${draw(mut u)}"
     u.calls[i].ack = call_request(u, u.calls[i], "ACK", cseq, own, "", "")
@@ -1155,6 +1387,12 @@ priv fn tick_call(mut u: SipAgent, i: u64, now_ms: u64) {
         .Dialling | .RingingThere => if now_ms >= u.calls[i].began_ms + u.config.dial_ms { stop_call(mut u, i, now_ms, .NoAnswer) },
         .Talking => {
             hold_if_due(mut u, i, now_ms)
+            if u.calls[i].session_s > 0 {
+                if u.calls[i].ours_to_renew && now_ms >= u.calls[i].renew_ms && u.calls[i].inviting is .None && !u.calls[i].unconfirmed {
+                    u.calls[i].renew_ms = now_ms + u.calls[i].session_s * 100
+                    offer_again(mut u, i, now_ms)
+                } else if !u.calls[i].ours_to_renew && now_ms >= u.calls[i].expire_ms { return call_bye(mut u, i, now_ms, .Lost) }
+            }
             if now_ms >= u.calls[i].alive_ms && u.calls[i].asking is .None {
                 u.calls[i].alive_ms = now_ms + ALIVE_EVERY_MS
                 ask(mut u, i, now_ms, "OPTIONS", "")

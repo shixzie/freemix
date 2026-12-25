@@ -61,7 +61,7 @@ priv fn keymap_pressed(map: freemix.automation.Keymap, call: KeymapPressCli) -> 
     out
 }
 
-pub fn run_keymap_press(args: Vec<str>) -> CliOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+pub fn run_keymap_press(args: Vec<str>) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
     let call = parse_keymap_press(args.view_of()) catch { e => return CliOutcome.failure(2, "error: ${e.message}\nrun `freemix-cli help` for usage") }
     let map = match keymap_load(call.file) { .Ok(map) => map, .Err(why) => return CliOutcome.failure(1, "error: ${why}") }
     let token = remote_token() catch { e => return CliOutcome.failure(e.code, "error: ${e.message}") }

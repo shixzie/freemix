@@ -11,11 +11,12 @@ web_install ip iproute2
 web_install iptables iptables
 web_install conntrack conntrack
 web_install turnserver coturn
+web_install openssl openssl
 export PYTHONPATH=tools/e2e
 root="$FM_WORK"
 n=1
 while [ "$n" -le "${FM_RTC_RUNS:-3}" ]; do
-    for story in ${FM_RTC_STORIES:-forwarded stun symmetric relay tcp moved loss}; do
+    for story in ${FM_RTC_STORIES:-forwarded stun symmetric relay tcp https moved loss}; do
         export FM_WORK="$root/$story-$n"
         mkdir -p "$FM_WORK"
         timeout 200 python3 -B tools/e2e/rtc_nat.py "$story" >"$FM_WORK/out" 2>&1 && code=0 || code=$?

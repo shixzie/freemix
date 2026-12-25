@@ -620,7 +620,7 @@ test "cli cue: a closed project is only read, and says so" {
     assert cues.starts_with(DESK_OFFLINE) && cues.contains("Revision 3") && cues.contains("cue 3") && !cues.contains("SECRET")
     assert std.json.decode<DeskMixer>(saved_desk(dt_show(), 3, .Mixer(.List), true)?)?.offline
     assert saved_desk(dt_show(), 3, .Patch(.Show(freemix.protocol.WireInputId { value: 2 })), false)?.contains("source layout")
-    provide { std.sys.MemFs } {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         // The project does not even exist: a change is refused before any read.
         for line in ["cue none.freemix go 1", "cue none.freemix confirm 1", "patch none.freemix reset 1", "mixer none.freemix strip 1 mute on"] {
             let out = run_cli(line.split(" "))

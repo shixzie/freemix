@@ -226,3 +226,18 @@ test "device bridge: a picture ready for the show is agreed only with an adapter
     assert bridge_decode_config(bridge_encode_config(c)?)? == c && bridge_encode_config(c)?.len() == 20
     assert bridge_unsupported(bridge_sim_port("port", .Capture, [c.mode]), c) == .Some(.Pixel)
 }
+
+test "device bridge: a returned picture's memory carries the next one, whole and with its own sound" {
+    let c = bridge_test_config("16x8@30000/1001:bgra:audio=2")?
+    let (h, s) = bridge_pair(.Capture, c)?
+    let _ = bridge_settle(mut h, mut s, 33)?
+    for n in 0..6u64 {
+        s.tick()?
+        let got = bridge_settle(mut h, mut s, 77)?
+        assert got.len() == 1 && got[0] == bridge_sim_frame(c, n)?
+        // One of another size and one too many are let go.
+        h.reader.recycle([1u8, 2, 3])
+        h.reader.recycle(Vec.filled(512, 0xeeu8))
+        h.reader.recycle(Vec.filled(512, 0x11u8))
+    }
+}

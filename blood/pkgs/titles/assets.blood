@@ -209,6 +209,18 @@ pub fn TitleAssets.add_font_at(
     }
 }
 
+/// Reads every outline of every face, as drawing would, and tells how many there were. Damage that a drawing would meet is met here.
+pub fn TitleAssets.walk_fonts(assets: TitleAssets) -> u64 {
+    let seen: u64 = 0
+    for slot in assets.fonts {
+        for glyph in 0..slot.face.glyph_count {
+            let _ = (slot.face.outline_segs(glyph, 1.0), slot.face.ink_span(glyph), slot.face.advance_units(glyph))
+            seen += 1
+        }
+    }
+    seen
+}
+
 fn TitleAssets.font_marks(assets: TitleAssets) -> Vec<u64> { assets.fonts.map { f => f.mark } }
 
 fn TitleAssets.image_index(assets: TitleAssets, asset: str) -> Option<u64> {

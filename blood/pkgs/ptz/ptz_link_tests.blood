@@ -218,3 +218,82 @@ test "ptz control: refusals and junk never leave an axis moving or count as rest
     pl_talk(mut link, mut camera, 700)
     assert link.resting()
 }
+
+test "ptz control: a place is read once the camera stands still, and gone to from standstill" {
+    let (link, camera) = pl_ready()
+    camera.camera.position = CameraPosition { pan: 300, tilt: -70, zoom: .Some(900), focus: .Some(5) }
+    // The first look may have been on the way.
+    assert !link.settled
+    for at in [2_000u64, 2_200, 2_400] { pl_talk(mut link, mut camera, at) }
+    assert link.settled && link.position == .Some((300, -70)) && link.zoom == .Some(900)
+    link.drive(PtzSpeeds { pan: 5 }, 3_000)
+    assert !link.settled
+    pl_talk(mut link, mut camera, 3_000)
+    camera.camera.position.pan = 400
+    link.stop(3_100)
+    pl_talk(mut link, mut camera, 3_100)
+    assert !link.settled
+    // It still runs out after the stop.
+    camera.camera.position.pan = 410
+    pl_talk(mut link, mut camera, 5_100)
+    camera.camera.position.pan = 411
+    pl_talk(mut link, mut camera, 5_300)
+    assert !link.settled
+    pl_talk(mut link, mut camera, 5_500)
+    assert link.settled && link.position == .Some((411, -70))
+
+    let there = CameraStand { pan: 300, tilt: -70, zoom: .Some(900) }
+    link.go_to(there, 6_000)
+    let out = link.take_out()
+    let wanted: Vec<ViscaCommand> = [.PanTiltAbsolute { speeds: visca_default_speeds(), pan: 300, tilt: -70 }, .ZoomDirect { position: 900 }]
+    assert pl_said(out) == wanted && !link.settled && !link.idle() && link.recalling() is .None
+    let (first, second) = (pl_sequence(out, wanted[0]) ?? 0, pl_sequence(out, wanted[1]) ?? 0)
+    pl_reply(mut link, first, .Ack { address: 1, socket: 1 }, 6_010)
+    pl_reply(mut link, second, .Ack { address: 1, socket: 2 }, 6_010)
+    pl_reply(mut link, second, .Completion { address: 1, socket: 2, data: [] }, 6_020)
+    // Its zoom is there and the head is not.
+    assert !link.idle()
+    pl_reply(mut link, first, .Completion { address: 1, socket: 1, data: [] }, 6_900)
+    assert link.idle() && link.resting() && link.note == .Some(.Recalled) && !link.settled
+}
+
+test "ptz control: a stop cancels both halves of a move to a place" {
+    let (link, camera) = pl_ready()
+    link.go_to(CameraStand { pan: 10, tilt: 10, zoom: .Some(5) }, 100)
+    let out = link.take_out()
+    let said = pl_said(out)
+    assert said.len() == 2
+    pl_reply(mut link, pl_sequence(out, said[0]) ?? 0, .Ack { address: 1, socket: 1 }, 110)
+    link.stop(120)
+    let after = pl_said(link.take_out())
+    assert after.len() == 4 && after[0] == ViscaCommand.CommandCancel { socket: 1 } && after[1..4].to_vec() == PL_STOPS.to_vec()
+    // The zoom is accepted only now.
+    pl_reply(mut link, pl_sequence(out, said[1]) ?? 0, .Ack { address: 1, socket: 2 }, 130)
+    link.advance(130)
+    let late = pl_said(link.take_out())
+    assert late.len() == 4 && late[0] == ViscaCommand.CommandCancel { socket: 2 } && link.idle() && link.note is .None
+}
+
+test "ptz control: a head without a zoom to ask for keeps its place and is not lost" {
+    for silent in [false, true] {
+        let link = PtzLink.new()
+        let camera = SimViscaIpCamera.new(SimViscaCamera.new())
+        for at in 0..60 {
+            let now = at * 100
+            for _ in 0..6 {
+                link.advance(now)
+                for bytes in link.take_out() {
+                    let packet = ViscaIpPacket.decode(bytes.view_of())?
+                    let zoom = packet.payload_type == .Inquiry && packet.payload.view_of() == ViscaInquiry.ZoomPosition.encode(visca_default_address()).view_of()
+                    let answers = camera.receive(bytes.view_of())
+                    if zoom {
+                        if !silent { pl_reply(mut link, packet.sequence, .Error { address: 1, socket: 0, code: .Syntax }, now) }
+                        continue
+                    }
+                    for reply in answers { link.receive(reply.view_of(), now) }
+                }
+            }
+        }
+        assert link.state == .Ready && link.losses == 0 && link.settled && link.zoom is .None && link.position == .Some((0, 0))
+    }
+}

@@ -1,0 +1,153 @@
+namespace freemix.live_video
+
+// Which part of each layer a scene shows, and the grades of those parts alone.
+//
+// A layer's picture is as large as the canvas however small it is drawn. The
+// compositor picks single pixels of it and a grade changes every pixel alone,
+// so to pick first and to grade then gives the same bytes. What lies outside
+// the canvas or under an opaque layer is neither graded nor drawn.
+
+/// The grade a layer waits for.
+priv struct AskedGrade { owner: u64, grade: freemix.color.Grade }
+
+/// Canvas pixels, the far sides not included.
+@derive(Copy, Eq, Show)
+priv struct Part { x0: i64, y0: i64, x1: i64, y1: i64 }
+
+fn part_empty(p: Part) -> bool { p.x0 >= p.x1 || p.y0 >= p.y1 }
+
+/// What of the canvas the layer can reach.
+priv fn layer_part(c: Canvas, spec: freemix.compositor.LayerSpec) -> Part {
+    let (w, h) = spec.transform().footprint()
+    let p = Part { x0: spec.translation_x, y0: spec.translation_y, x1: spec.translation_x + w.to_i64(), y1: spec.translation_y + h.to_i64() }
+    if freemix.compositor.tilt_new(spec.transform(), spec.rotation_millidegrees) is .Some(t) { p = Part { x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1 } }
+    Part { x0: std.num.max(p.x0, 0), y0: std.num.max(p.y0, 0), x1: std.num.min(p.x1, c.width.to_i64()), y1: std.num.min(p.y1, c.height.to_i64()) }
+}
+
+/// The smallest rectangle around what `cover` leaves of `p`.
+priv fn part_left(p: Part, cover: Part) -> Part {
+    let q = p
+    if cover.x0 <= q.x0 && cover.x1 >= q.x1 {
+        if cover.y0 <= q.y0 { q.y0 = std.num.max(q.y0, cover.y1) }
+        if cover.y1 >= q.y1 { q.y1 = std.num.min(q.y1, cover.y0) }
+    }
+    if cover.y0 <= q.y0 && cover.y1 >= q.y1 {
+        if cover.x0 <= q.x0 { q.x0 = std.num.max(q.x0, cover.x1) }
+        if cover.x1 >= q.x1 { q.x1 = std.num.min(q.x1, cover.x0) }
+    }
+    q
+}
+
+priv fn part_under(p: Part, covers: [Part]) -> Part {
+    let q = p
+    loop {
+        let before = q
+        for cover in covers { if !part_empty(q) { q = part_left(q, cover) } }
+        if q == before || part_empty(q) { return q }
+    }
+}
+
+/// Nothing is done to the layer pixel by pixel as it is drawn.
+priv fn plain_spec(spec: freemix.compositor.LayerSpec) -> bool {
+    spec.sampling == .Nearest && spec.blend_mode == .Normal && spec.key.is_none() && spec.matte.is_none() && spec.mask.is_none() &&
+        spec.inset_border_width == 0
+}
+
+/// Whether the layer hides all that is below its rectangle, if its picture is opaque.
+priv fn covers_all(spec: freemix.compositor.LayerSpec) -> bool {
+    plain_spec(spec) && spec.opacity_bp == 10_000 && freemix.compositor.tilt_new(spec.transform(), spec.rotation_millidegrees).is_none()
+}
+
+/// The pixels of `f` that are drawn in `part`, one for each, and the layer that
+/// draws them. None if they are no fewer than `f` has.
+priv fn drawn_pixels(spec: freemix.compositor.LayerSpec, f: freemix.types.RawVideo, part: Part)
+    -> Option<(freemix.compositor.LayerSpec, freemix.types.RawVideo)> needs { Bands } {
+    if !plain_spec(spec) || f.format.pixel != .Rgba8 { return .None }
+    let d = f.format.dims
+    let area = spec.crop ?? freemix.compositor.CropRect.new(0, 0, d.width, d.height)
+    let (x, y, w, h) = (0u64, 0u64, spec.scale_width, spec.scale_height)
+    let own = spec
+    own.crop = .None
+    // A turned layer runs across the canvas in other ways: take it whole.
+    if spec.rotation == .Deg0 && freemix.compositor.tilt_new(spec.transform(), spec.rotation_millidegrees).is_none() {
+        x = (part.x0 - spec.translation_x).to_u64()
+        y = (part.y0 - spec.translation_y).to_u64()
+        w = (part.x1 - part.x0).to_u64()
+        h = (part.y1 - part.y0).to_u64()
+        own.translation_x = part.x0
+        own.translation_y = part.y0
+    }
+    own.scale_width = w
+    own.scale_height = h
+    if w * h >= d.width * d.height { return .None }
+    let cols: Vec<u64> = Vec.with_capacity(w)
+    for i in x..x + w { cols.push((area.x + std.num.min(i * area.width / spec.scale_width, area.width - 1)) * 4) }
+    let rows: Vec<u64> = Vec.with_capacity(h)
+    for i in y..y + h { rows.push((area.y + std.num.min(i * area.height / spec.scale_height, area.height - 1)) * d.width * 4) }
+    let data = Vec.zeroed_u8(w * h * 4)
+    let _ = Bands.codes(mut data, w * 4, .Pick { from: f.data, cols, rows })
+    let format = f.format
+    format.dims = freemix.types.VideoDimensions { width: w, height: h }
+    .Some((own, freemix.types.RawVideo { data: move data, format, pts_ns: f.pts_ns, duration_ns: f.duration_ns }))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pick_rows(from: [u8], cols: [u64], rows: [u64], first: u64, mut band: [u8]) {
+    let line = cols.len() * 4
+    // A stretch at its own size is one copy.
+    let straight = cols[cols.len() - 1] == cols[0] + line - 4
+    for n in 0..band.len() / line {
+        let row = rows[first + n]
+        if straight {
+            let _ = std.slice.copy_bytes(mut band[n * line..(n + 1) * line], from[row + cols[0]..row + cols[0] + line])
+            continue
+        }
+        let at = n * line
+        let k: u64 = 0
+        while k + 8 <= cols.len() {
+            let eight: [i32; 8] = [0; 8]
+            for i in 0..8u64 { eight[i] = std.bytes.load_i32_le(from, row + cols[k + i]) }
+            std.simd.i32x8.from_array(eight).store(mut band, at + k * 4)
+            k += 8
+        }
+        while k < cols.len() {
+            for i in 0..4u64 { band[at + k * 4 + i] = from[row + cols[k] + i] }
+            k += 1
+        }
+    }
+}
+
+/// Grades every layer of a scene, `asked` holding what each one waits for, from
+/// the front to the back. A layer that is not seen at all is switched off.
+priv fn settle_layers(mut cache: Cache, c: Canvas, grading: freemix.model.ProjectGrading, mut scene: freemix.compositor.SceneSpec,
+    mut frames: Vec<freemix.types.RawVideo>, mut asked: Vec<Option<AskedGrade>>) needs { Bands } fails { VideoError } {
+    let covers: Vec<Part> = []
+    let parts: Vec<Part> = []
+    for spec in scene.layers { parts.push(layer_part(c, spec)) }
+    for k in 0..scene.layers.len() {
+        let i = scene.layers.len() - 1 - k
+        let spec = scene.layers[i]
+        let whole = parts[i]
+        let part = part_under(whole, covers)
+        if part_empty(part) || freemix.compositor.opacity_u8(spec.opacity_bp) == 0 {
+            scene.layers[i].enabled = false
+            continue
+        }
+        if asked[i].take() is .Some(ask) {
+            if drawn_pixels(spec, frames[i], part) is .Some((own, fewer)) {
+                scene.layers[i] = own
+                frames[i] = move fewer
+            }
+            let none: Vec<u8> = []
+            let f = freemix.types.RawVideo { data: std.mem.replace(mut frames[i].data, move none), ..frames[i] }
+            frames[i] = graded(mut cache, grading, GRADE_LAYER, ask.owner, ask.grade, move f)?
+        }
+        // To look through the picture is worth it only if a layer below gains.
+        let gains = false
+        for j in 0..i {
+            let left = part_left(parts[j], whole)
+            if left != parts[j] && (part_empty(left) || asked[j].is_some()) { gains = true }
+        }
+        if gains && covers_all(spec) && frames[i].format.pixel == .Rgba8 && all_opaque(frames[i].data) { covers.push(whole) }
+    }
+}

@@ -146,6 +146,37 @@ priv fn run() -> Option<str> needs { std.sys.Clock, std.tasks.Tasks } {
             float_wide.push(std.sys.Clock.now() - e)
         }
         out.push(line("${name}, 8 bits", move eight))
+        if deep.bakes(table) {
+            for edge in [33u64] {
+                let planned: Vec<u64> = []
+                let filled: Vec<u64> = []
+                let used: Vec<u64> = []
+                let marking: Vec<u64> = []
+                for _ in 0..ROUNDS {
+                    let a = std.sys.Clock.now()
+                    let plan = deep.bake_plan(table, edge)
+                    planned.push(std.sys.Clock.now() - a)
+                    let samples: Vec<f32> = Vec.filled(plan.samples(), 0.0f32)
+                    let b = std.sys.Clock.now()
+                    deep.bake_rows(table, plan, 0, mut samples)
+                    filled.push(std.sys.Clock.now() - b)
+                    let marks: Vec<u8> = Vec.filled(edge * edge * edge, freemix.color.BAKE_UNTRIED)
+                    let m = std.sys.Clock.now()
+                    let seen: Vec<u32> = Vec.filled(marks.len(), 0u32)
+                    let _ = plan.look(source, mut seen)
+                    deep.bake_marks(table, plan, samples, 0, seen, false, mut marks)
+                    marking.push(std.sys.Clock.now() - m)
+                    let pixels = source.clone()
+                    let c = std.sys.Clock.now()
+                    deep.apply_baked(table, plan, samples, marks, mut pixels)
+                    used.push(std.sys.Clock.now() - c)
+                }
+                out.push(line("${name}, table of ${edge}, its nodes", move planned))
+                out.push(line("${name}, table of ${edge}, its samples", move filled))
+                out.push(line("${name}, table of ${edge}, its marks", move marking))
+                out.push(line("${name}, table of ${edge}, 8 bits", move used))
+            }
+        }
         out.push(line("${name}, 8 bits, every worker", move eight_wide))
         out.push(line("${name}, float", move float))
         out.push(line("${name}, float, every worker", move float_wide))

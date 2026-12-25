@@ -1,0 +1,86 @@
+namespace freemix.confine
+
+// FFmpeg is not our program and cannot confine itself. A program of ours does it and then becomes FFmpeg: file rules, the
+// filter and the limits outlast that. It fails closed: what cannot be confined as far as this kernel can is not started.
+
+/// The first argument with which a program of ours is started to become a tool.
+pub const CONFINE_COMMAND: str = "confined"
+
+/// The arguments for our own executable. `program` is a whole path or a name in `PATH`.
+pub fn confined_args(want: Confinement, program: str, args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [CONFINE_COMMAND, want.word(), program.clone()]
+    for word in args { out.push(word.clone()) }
+    out
+}
+
+/// For the first lines of `main`, before any thread. None when the arguments are not for this. Otherwise it does not come
+/// back, unless with an exit status when the tool was not started; the reason is on standard error then.
+pub fn confined_command(args: Vec<str>, env: Vec<str>) -> Option<u8> needs { Kernel, std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() || args[0] != CONFINE_COMMAND { return .None }
+    if args.len() < 3 { std.sys.Stdio.eprintln("this command is for the program's own use"); return .Some(2) }
+    let .Some(want) = confinement_of(args[1]) else { std.sys.Stdio.eprintln("not a confinement"); return .Some(2) }
+    let words: Vec<str> = []
+    for at in 2..args.len() { words.push(args[at].clone()) }
+    try { become_confined(want, words, env)? } catch { e => std.sys.Stdio.eprintln(e.message) }
+    .Some(126)
+}
+
+priv fn become_confined(want: Confinement, words: Vec<str>, env: Vec<str>) needs { Kernel, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    if !(want.profile is .Tool) || !std.os.linux() { fail Failure { message: "this system cannot confine a tool" } }
+    let .Some(program) = find_tool(words[0], env) else { fail Failure { message: "${words[0]}: not found" } }
+    let report = take_away(want, program)?
+    // The tool's own output goes on in the same place, so this is said only when there is something to say.
+    if !report.missing.is_empty() { std.sys.Stdio.eprintln(report.line()) }
+    calm_signals()?
+    let path = native_text(program)?
+    let argv = native_words(words)?
+    let envp = native_words(env)?
+    let _ = linux_call((59, 221), path, argv, envp, 0)?
+}
+
+priv fn find_tool(name: str, env: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if name.contains("/") { return if name.starts_with("/") { .Some(name.clone()) } else { .None } }
+    let path = ""
+    for row in env { if row.starts_with("PATH=") { path = row.clone() } }
+    let from: u64 = 5
+    while from < path.len() {
+        let to = from
+        while to < path.len() && path[to..to + 1] != ":" { to += 1 }
+        let whole = "${path[from..to]}/${name}"
+        if whole.starts_with("/") && (try std.sys.Fs.stat(whole)).is_ok() { return .Some(move whole) }
+        from = to + 1
+    }
+    .None
+}
+
+/// A program inherits what is ignored and blocked, and this one's runtime may have changed both.
+priv fn calm_signals() needs { Kernel } fails { Failure } {
+    let none = Kernel.cfs_memory(1, 64)
+    if none == 0 { fail no_way("no memory", 12) }
+    // rt_sigaction for 1 to 31 with the default; KILL and STOP cannot be set.
+    // lint-ignore silent_try_discard -- the kernel refuses KILL and STOP, which cannot be ignored either
+    for signal in 1u64..32 { let _ = try linux_try((13, 134), signal, none, 0, 8) }
+    // rt_sigprocmask, SIG_SETMASK
+    let _ = linux_call((14, 135), 2, none, 0, 8)?
+    Kernel.cfs_free(none)
+}
+
+priv fn native_text(word: str) -> u64 needs { Kernel } fails { Failure } {
+    let copy = Kernel.cfs_memory(1, word.len() + 1)
+    if copy == 0 { fail no_way("no memory", 12) }
+    let _ = Kernel.cfs_put(copy, std.bytes.of_str(word), word.len())
+    copy
+}
+
+/// A list of words as C takes it: addresses, then a zero. It lives until the process becomes another.
+priv fn native_words(words: Vec<str>) -> u64 needs { Kernel } fails { Failure } {
+    let table = std.bytes.Bytes.with_capacity(words.len() * 8 + 8)
+    for word in words {
+        push_u64(mut table, native_text(word)?)
+    }
+    push_u64(mut table, 0)
+    let at = Kernel.cfs_memory(1, table.len())
+    if at == 0 { fail no_way("no memory", 12) }
+    let _ = Kernel.cfs_put(at, table.view_of(), table.len())
+    at
+}

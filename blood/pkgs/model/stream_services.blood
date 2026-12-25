@@ -15,6 +15,17 @@ pub struct StreamServiceMode {
     pub max_kbps: u32 = 0
 }
 
+/// Why the numbers of a service may be wrong although they were read with care.
+@derive(Copy, Eq, Show)
+pub enum StreamServiceDoubt { PagesDisagree, SaidByOthers }
+
+pub fn StreamServiceDoubt.text(d: StreamServiceDoubt) -> str {
+    match d {
+        .PagesDisagree => "its own pages disagree about the time between keyframes"
+        .SaidByOthers => "the time between keyframes is quoted by others and not on its own page"
+    }
+}
+
 @derive(Eq, Show)
 pub struct StreamService {
     pub id: str
@@ -36,6 +47,7 @@ pub struct StreamService {
     pub audio_max_kbps: Option<u32> = .None
     /// It asks for a constant bitrate.
     pub constant: bool = false
+    pub doubt: Option<StreamServiceDoubt> = .None
 }
 
 pub fn stream_services() -> Vec<StreamService> {
@@ -92,7 +104,7 @@ pub fn stream_services() -> Vec<StreamService> {
                 StreamServiceMode { height: 1080, fps: 60, min_kbps: 1_000, max_kbps: 8_000 },
                 StreamServiceMode { height: 720, fps: 60, min_kbps: 1_000, max_kbps: 8_000 },
             ],
-            constant: true,
+            constant: true, doubt: .Some(.SaidByOthers),
         },
         // The higher rate is for Enterprise plans only. One of its pages says 3 seconds between keyframes, two say 2.
         StreamService {
@@ -104,7 +116,7 @@ pub fn stream_services() -> Vec<StreamService> {
                 StreamServiceMode { height: 720, fps: 60, max_kbps: 5_000 },
                 StreamServiceMode { height: 720, fps: 30, max_kbps: 5_000 },
             ],
-            keyframe_max_s: 3,
+            keyframe_max_s: 3, doubt: .Some(.PagesDisagree),
         },
     ]
 }
@@ -170,6 +182,21 @@ pub enum StreamServiceNote {
     TooMuchSound { kbps: u32, most: u32 }
     /// It asks for a constant bitrate and does not get one.
     NotConstant
+}
+
+/// The note for another program: letters, and its numbers behind colons.
+pub fn StreamServiceNote.token(note: StreamServiceNote) -> str {
+    match note {
+        .NeedsTls => "needs_tls",
+        .OtherApplication => "other_application",
+        .UnknownSize { height, fps } => "unknown_size:${height}:${fps}",
+        .TooSlow { kbps, least } => "too_slow:${kbps}:${least}",
+        .TooFast { kbps, most } => "too_fast:${kbps}:${most}",
+        .AboveAdvice { kbps, advised } => "above_advice:${kbps}:${advised}",
+        .KeyframesTooFar { seconds, most } => "keyframes_too_far:${seconds}:${most}",
+        .TooMuchSound { kbps, most } => "too_much_sound:${kbps}:${most}",
+        .NotConstant => "not_constant",
+    }
 }
 
 pub fn StreamService.compare(service: StreamService, endpoint: str, sending: StreamSending) -> Vec<StreamServiceNote> {

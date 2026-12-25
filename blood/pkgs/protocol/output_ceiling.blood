@@ -1,0 +1,93 @@
+namespace freemix.protocol
+
+// The true-peak ceilings of what leaves the house, beside the mixer (AU-005).
+
+pub const LOWEST_OUTPUT_CEILING_MILLIDB: i32 = -20_000
+pub const MAX_OUTPUT_CEILINGS: u64 = 64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OutputCeilingKind { Stream, Recording, Iso, Replay }
+
+/// Everything of one kind, or one of them: a stream target, recorder 1 or 2,
+/// or the input of an ISO recording. Replay clips have no numbers.
+@derive(Copy, Eq, Show, std.Json)
+pub struct OutputCeilingTarget {
+    pub kind: OutputCeilingKind
+    @std.Json(omit_empty: true) pub number: Option<u64> = Option.None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OutputCeilingChange {
+    /// Thousandths of a dBTP.
+    Limit { millidb: i32 }
+    Off
+    /// One output follows its kind again.
+    Follow
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct OutputCeilingState {
+    pub target: OutputCeilingTarget
+    /// `None` is off.
+    pub millidb: Option<i32>
+}
+
+pub fn OutputCeilingTarget.validate(t: OutputCeilingTarget) fails { WireError } {
+    let .Some(n) = t.number else { return }
+    if n == 0 || t.kind is .Replay || (t.kind is .Recording && n > 2) { fail bad_mixer("number") }
+}
+
+priv fn check_ceiling_level(millidb: i32) fails { WireError } {
+    mixer_between("millidb", millidb, LOWEST_OUTPUT_CEILING_MILLIDB, 0)?
+}
+
+priv fn check_ceiling(target: OutputCeilingTarget, change: OutputCeilingChange) fails { WireError } {
+    target.validate()?
+    match change {
+        .Limit { millidb } => check_ceiling_level(millidb)?,
+        .Off => {},
+        .Follow => if target.number.is_none() { fail bad_mixer("number") },
+    }
+}
+
+priv fn check_ceilings(rows: [OutputCeilingState]) fails { WireError } {
+    if rows.len() > MAX_OUTPUT_CEILINGS { fail WireError.TooManyItems { field: "ceilings", count: rows.len(), maximum: MAX_OUTPUT_CEILINGS } }
+    for i in 0..rows.len() {
+        rows[i].target.validate()?
+        if rows[i].millidb is .Some(v) { check_ceiling_level(v)? }
+        for j in 0..i { if rows[j].target == rows[i].target { fail bad_mixer("ceilings") } }
+    }
+}
+
+/// `stream`, `stream:3`, `recording:1`, `iso:4`, `replay`.
+pub fn OutputCeilingTarget.word(t: OutputCeilingTarget) -> str {
+    let kind: str = match t.kind { .Stream => "stream", .Recording => "recording", .Iso => "iso", .Replay => "replay" }
+    if t.number is .Some(n) { "${kind}:${n}" } else { kind }
+}
+
+/// Only the exact spelling of `word`.
+pub fn output_ceiling_target(text: str) -> Option<OutputCeilingTarget> {
+    let parts = text.split(":")
+    if parts.len() > 2 || text.len() > 40 { return .None }
+    let kind: OutputCeilingKind = match parts[0] { "stream" => .Stream, "recording" => .Recording, "iso" => .Iso, "replay" => .Replay, _ => return .None }
+    let target = OutputCeilingTarget { kind }
+    if parts.len() == 2 {
+        let known: Option<u64> = try std.num.parse_u64(parts[1])
+        let n = known?
+        target.number = .Some(n)
+    }
+    if target.word() != text || (try target.validate()).is_err() { return .None }
+    .Some(target)
+}
+
+/// The four kinds, each before its own outputs. A kind without a row is off.
+pub fn output_ceiling_rows(rows: [OutputCeilingState]) -> Vec<OutputCeilingState> {
+    let out: Vec<OutputCeilingState> = []
+    for kind in [OutputCeilingKind.Stream, .Recording, .Iso, .Replay] {
+        let general = OutputCeilingState { target: OutputCeilingTarget { kind }, millidb: .None }
+        for row in rows { if row.target == general.target { general = row } }
+        out.push(general)
+        for row in rows { if row.target.kind == kind && row.target.number.is_some() { out.push(row) } }
+    }
+    move out
+}

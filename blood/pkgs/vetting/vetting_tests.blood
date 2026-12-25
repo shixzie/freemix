@@ -1,0 +1,33 @@
+namespace freemix.vetting
+
+priv fn vt_read(text: str) -> Option<VetReport> { VetReport.read_from(std.bytes.of_str(text).view_of()) }
+
+test "vetting report: only a line of this shape counts, and the last one wins" {
+    let done = VetReport { bytes: 12, unit: "slides", walked: 3, taken: true }
+    assert vt_read("warning: x\n${done.line()}\n") == .Some(done.clone())
+    let later = VetReport { bytes: 5, unit: "rows", walked: 0, taken: false }
+    assert vt_read("${done.line()}\n${later.line()}\n") == .Some(later)
+    for bad in ["", "FREEMIX_TRIED", "FREEMIX_TRIED\tbytes=\tunit=a\twalked=1\tverdict=taken", "FREEMIX_TRIED\tbytes=1\tunit=a\twalked=1\tverdict=maybe",
+        "x${done.line()}", "FREEMIX_TRIED\tunit=a\tbytes=1\twalked=1\tverdict=taken"] {
+        assert vt_read(bad) == .None
+    }
+}
+
+test "vetting report: a child that ends well without having read everything has failed" {
+    let end = freemix.process.ProcExit.Code { code: 0 }
+    let line = std.bytes.of_str(VetReport { bytes: 12, unit: "slides", walked: 3, taken: false }.line())
+    assert vet_verdict(end, line.view_of(), 12).is_ok()
+    assert vet_verdict(end, line.view_of(), 13) == .Err(.Crashed) && vet_verdict(end, [], 0) == .Err(.Crashed)
+    assert vet_verdict(.Code { code: 1 }, line.view_of(), 12) == .Err(.Crashed)
+    assert vet_verdict(.Signal { number: 24 }, line.view_of(), 12) == .Err(.TooSlow) && vet_verdict(.Signal { number: 9 }, line.view_of(), 12) == .Err(.Crashed)
+}
+
+test "vetting pack: a project cut short is not taken for a whole one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s/a.freemix")?
+        std.sys.Fs.write_atomic("/s/a.freemix/project.json", "{\"x\":1}")?
+        let .Some(pack) = vet_pack("/s/a.freemix")? else { assert false; return }
+        assert vet_unpack(pack.view_of())?
+        for len in 1..pack.len() { assert !vet_unpack(pack.view_of()[0..len])? }
+    }
+}

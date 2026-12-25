@@ -6,26 +6,26 @@ namespace freemix.compositor
 // and effects.blood; only the rounding, and the clipping of highlights, is
 // gone. Mattes are 0 to 1.
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always)
 priv fn unit(v: f32) -> f32 { if !(v > 0.0) { 0.0 } else if v > 1.0 { 1.0 } else { v } }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always)
 priv fn code_unit(v: u8) -> f32 { v.to_f32() / 255.0 }
 
 // Rises from 0 at zero distance to 1 at `softness` codes.
-@inline @budget(max_heap_allocs: 0)
+@inline(always)
 priv fn float_ramp(distance: f32, softness: u8) -> f32 {
     if !(distance > 0.0) { return 0.0 }
     if softness == 0 { return 1.0 }
     unit(distance / softness.to_f32())
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always)
 priv fn float_chroma(r: f32, g: f32, b: f32) -> (f32, f32) {
     ((-29.0 * r - 99.0 * g + 128.0 * b) * 255.0 / 256.0, (128.0 * r - 116.0 * g - 12.0 * b) * 255.0 / 256.0)
 }
 
-@budget(max_heap_allocs: 0)
+@inline
 priv fn float_key_factor(r: f32, g: f32, b: f32, key: KeySpec) -> f32 {
     match key {
         .Chroma(k) => {
@@ -55,7 +55,7 @@ pub fn float_key_matte(signal: [f32], key: KeySpec, from_alpha: bool) -> Vec<f32
     out
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always)
 priv fn mix1(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 
 // Smallest or largest sample within `radius` along one axis.
@@ -99,7 +99,7 @@ priv fn float_box(src: [f32], lines: u64, count: u64, line_step: u64, step: u64,
     out
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always)
 priv fn float_despill(v: f32, a: f32, b: f32, strength: u8) -> f32 {
     let limit = (a + b) / 2.0
     if v > limit { v - (v - limit) * code_unit(strength) } else { v }
@@ -158,7 +158,7 @@ pub fn apply_float_matte(
     }
 }
 
-@budget(max_heap_allocs: 0)
+@inline
 priv fn effect_channel(v: f32, luma: f32, effect: VideoEffect) -> f32 {
     match effect {
         .Levels { black, white } => (v - code_unit(black)) * 255.0 / (white.to_f32() - black.to_f32())

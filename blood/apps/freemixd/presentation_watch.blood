@@ -258,6 +258,11 @@ priv fn answer_page(live: MediaState, core: freemix.control.ControlCore, caller:
         let slide = freemix.protocol.PagedSlide { current: at.page, count: at.count, title: "", notes }
         if found is .Some(p) { slide.title = presenter_words(p.title, freemix.protocol.MAX_PAGED_TITLE_BYTES, false) }
         if deck_page(live, input.value, saved, page.to_u64() + 1) is .Some(p) { slide.next = presenter_words(p.title, freemix.protocol.MAX_PAGED_TITLE_BYTES, false) }
+        // Pictures without a deck have their caption or file name.
+        if found.is_none() {
+            slide.title = slide_label(live.images, input, page.to_u64())
+            if !saved.random_order { slide.next = slide_label(live.images, input, page.to_u64() + 1) }
+        }
         for deck in live.decks { if deck.input == input.value { slide.notice = presenter_words(deck.notice, freemix.protocol.MAX_PAGED_MESSAGE_BYTES, false) } }
         content = .Slide(slide)
     } else if request.thumbnail { content = page_thumbnail(live.images, input, page) }

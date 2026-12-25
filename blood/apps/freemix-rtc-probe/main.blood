@@ -126,7 +126,7 @@ priv fn accept_offer(mut p: Probe, offer: str, port: u16, now_ms: u64) -> str
     if p.options.mode != "echo" {
         let media = freemix.guest_media.CallMedia {
             picture: freemix.guest_media.PictureShape { form: .Rgba, width: WIDTH, height: HEIGHT, rate: 30 },
-            feed: .Rgba { width: WIDTH, height: HEIGHT },
+            feed: .Planes { width: WIDTH, height: HEIGHT },
             quality: freemix.guest_media.PictureQuality { width: WIDTH, height: HEIGHT, bitrate_bps: 800_000 },
         }
         let call = freemix.guest_media.GuestCall.accept(offer, config, media, secrets, move identity, move entropy, now_ms)?

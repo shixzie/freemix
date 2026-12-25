@@ -35,6 +35,8 @@ pub struct LiveReplayConfig {
     /// the worker does not start, record or export below the floor, or where free space is unknown. It
     /// deletes nothing to get above it, so the operator has to make room.
     pub minimum_free_bytes: u64 = 0
+    /// The disk of `export_dir` has neither links nor exchange. Every status tells it.
+    pub unsafe_disk: bool = false
 }
 
 /// One frame offered for recording. `at_ns` is `std.sys.Clock.now()` at capture; the worker turns

@@ -238,7 +238,8 @@ priv fn mic_board_field_name(at: u64) -> freemix.ui.GuideText {
         2 => freemix.ui.guide_text("Hold, ms", "Retención, ms"),
         3 => freemix.ui.guide_text("Threshold, dB", "Umbral, dB"),
         4 => freemix.ui.guide_text("Priority duck, dB", "Atenuación, dB"),
-        5 => freemix.ui.guide_text("Weight", "Peso"),
+        5 => freemix.ui.guide_text("Attack, ms", "Ataque, ms"),
+        6 => freemix.ui.guide_text("Weight", "Peso"),
         _ => freemix.ui.guide_text("Priority", "Prioridad"),
     }
 }
@@ -250,7 +251,8 @@ priv fn mic_board_field_help(at: u64) -> freemix.ui.GuideText {
         2 => freemix.ui.guide_text("How long a microphone stays open after speech, 0 to 5000 ms. Save sends it.", "Cuánto sigue abierto un micrófono después de hablar, de 0 a 5000 ms. Guardar lo envía."),
         3 => freemix.ui.guide_text("The level that opens a microphone, -96 to 0 dB. Save sends it.", "El nivel que abre un micrófono, de -96 a 0 dB. Guardar lo envía."),
         4 => freemix.ui.guide_text("How far lower priorities go down while a higher one is open, -96 to 0 dB. Save sends it.", "Cuánto bajan las prioridades menores mientras una mayor está abierta, de -96 a 0 dB. Guardar lo envía."),
-        5 => freemix.ui.guide_text("A larger weight takes more of the gain, 0.001 to 16. 1 is neutral. Save sends it.", "Un peso mayor recibe más ganancia, de 0.001 a 16. 1 es neutro. Guardar lo envía."),
+        5 => freemix.ui.guide_text("How fast a microphone opens when somebody starts to speak, 1 to 2000 ms. 0 uses the response instead. Save sends it.", "Lo rápido que se abre un micrófono cuando alguien empieza a hablar, de 1 a 2000 ms. Con 0 se usa la respuesta. Guardar lo envía."),
+        6 => freemix.ui.guide_text("A larger weight takes more of the gain, 0.001 to 16. 1 is neutral. Save sends it.", "Un peso mayor recibe más ganancia, de 0.001 a 16. 1 es neutro. Guardar lo envía."),
         _ => freemix.ui.guide_text("While a higher priority is open, lower ones go down, 0 to 255. Save sends it.", "Mientras una prioridad mayor está abierta, las menores bajan, de 0 a 255. Guardar lo envía."),
     }
 }
@@ -307,7 +309,7 @@ priv fn mic_board_guides(mut o: Vec<GuideEntry>) {
 }
 
 /// The IDs of the menu and the text fields, in the order of `mic_board_views`.
-priv const GUIDE_MIC_FIELDS: [str; 8] = ["mic.input", "mic.name", "mic.response", "mic.holding", "mic.threshold", "mic.duck", "mic.weight", "mic.priority"]
+priv const GUIDE_MIC_FIELDS: [str; 9] = ["mic.input", "mic.name", "mic.response", "mic.holding", "mic.threshold", "mic.duck", "mic.attack", "mic.weight", "mic.priority"]
 
 priv fn mic_board_field_guides(mut o: Vec<GuideEntry>) {
     guide_field(mut o, GUIDE_MIC_FIELDS[0], .Audio, "Input to add", "Entrada que añadir", "Inputs that are not in this group. Add puts the chosen one here.", "Entradas que no están en este grupo. Añadir pone aquí la elegida.")
@@ -332,7 +334,7 @@ priv fn mic_board_off(s: MicBoardState, data: MicBoardData, tag: i64, id: str = 
     if tag == 0 || step {
         if mic_board_group(s).is_none() { return freemix.ui.guide_text("There is no group yet. Press New group.", "Aún no hay ningún grupo. Pulsa Grupo nuevo.") }
         if id == GUIDE_MIC_FIELDS[0] { return freemix.ui.guide_text("Every input is in this group.", "Todas las entradas están en este grupo.") }
-        let member = step || id == GUIDE_MIC_FIELDS[6] || id == GUIDE_MIC_FIELDS[7]
+        let member = step || id == GUIDE_MIC_FIELDS[7] || id == GUIDE_MIC_FIELDS[8]
         if member && mic_board_member(s).is_none() { return freemix.ui.guide_text("Choose a microphone first.", "Elige antes un micrófono.") }
         if mic_board_drafted(s, member) is .Some(draft) && draft.conflict {
             return freemix.ui.guide_text("These settings changed since you typed. Keep yours or discard them.", "Estos ajustes cambiaron desde que escribiste. Conserva los tuyos o descártalos.")

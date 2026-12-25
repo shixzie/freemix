@@ -101,8 +101,7 @@ priv fn shape_type(mut r: AgentShape, name: str) -> (std.json.Value, std.json.Va
 /// The whole answer of a method. The values of the example are placeholders.
 priv fn agent_answer_schema(spec: AgentSpec) -> (std.json.Value, std.json.Value) {
     let own = agent_returns(spec)
-    // What ends at this console, in its own file or at its machine, names no show.
-    let who = if agent_keys_local(spec.path) || agent_doctor_owns(spec.path) { "" } else { "method:text, engine:text, project:text, log:text, epoch:digits, revision:digits, " }
+    let who = if !agent_names_show(spec.path) { "" } else { "method:text, engine:text, project:text, log:text, epoch:digits, revision:digits, " }
     let r = AgentShape { text: "{${who}${own}}", at: 0 }
     let (schema, example) = shape_type(mut r, "")
     if !who.is_empty() && example is .Object { keys, values } {

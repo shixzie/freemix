@@ -98,6 +98,8 @@ pub struct ApiInputView {
     pub closed: bool
     pub offline: Option<str>
     pub preparing: bool = false
+    /// Frames that it is shown and heard late.
+    pub delay_frames: u32 = 0
 }
 
 /// One overlay channel in API answers.
@@ -271,7 +273,9 @@ priv fn snapshot_overlay_views(snapshot: freemix.protocol.SnapshotMessage) -> Ve
 pub fn api_status_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiStatusView {
     let inputs: Vec<ApiInputView> = []
     for status in snapshot.inputs {
-        inputs.push(api_input_view(status.clone()))
+        let view = api_input_view(status.clone())
+        for d in snapshot.input_video_delays { if d.input == status.input { view.delay_frames = d.frames } }
+        inputs.push(move view)
     }
     let recording_active = false
     for recording in snapshot.recordings {
@@ -337,7 +341,9 @@ pub fn api_ms_to_frames(ms: u32, rate: freemix.types.FrameRate) -> u32 fails { A
 pub fn api_inputs_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiInputsView {
     let inputs: Vec<ApiInputView> = []
     for status in snapshot.inputs {
-        inputs.push(api_input_view(status.clone()))
+        let view = api_input_view(status.clone())
+        for d in snapshot.input_video_delays { if d.input == status.input { view.delay_frames = d.frames } }
+        inputs.push(move view)
     }
     ApiInputsView { revision: snapshot.revision, inputs, input_categories: snapshot.input_categories.clone() }
 }

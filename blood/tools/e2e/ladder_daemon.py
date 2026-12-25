@@ -234,8 +234,11 @@ try:
     time.sleep(9)
     aligned("after its return")
     play("after its return")
+    held = sorted("%s: %s" % (os.path.basename(d), " ".join(sorted(f))) for d, _, f in os.walk(WORK + "/out/web"))
     files = sum(len(f) for _, _, f in os.walk(WORK + "/out/web"))
-    check(files <= 4 * 10 + 1, "%d files on disk" % files)
+    # Each rendition: the 6 segments in its list, 6 more that a late viewer may still ask for, up to 2 that
+    # are new or being written, and 2 lists. Besides these the master playlist.
+    check(files <= 4 * (6 + 6 + 2 + 2) + 1, "%d files on disk: %s" % (files, held))
     rec = next(d for d in media(port)["destinations"] if d["kind"] == "recorder" and d["desired"])
     feed = media(port)["srt"]["inputs"][0]
     print("  the SRT source: %d pictures, %d connections, %d ticks dropped, %d late" % (feed["pictures"], feed["generation"], feed["dropped"], feed["underruns"]))

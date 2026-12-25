@@ -55,7 +55,7 @@ priv fn arm_rehearsal(mut show: freemix.engine.ShowState, stingers: [freemix.mod
 // that same draft, including intermediate T-bar positions. No journal entry
 // or manifest write is permitted for runtime-only changes.
 priv fn rehearse(path: str, first: freemix.protocol.BankCommand, following: [freemix.protocol.BankCommand],
-    expected: Option<u64>, json: bool) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    expected: Option<u64>, json: bool) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let session = load_session(path)?
     if expected is .Some(n) && session.revision != n {
         fail CliFailure.domain("expected revision ${n}, found ${session.revision}")

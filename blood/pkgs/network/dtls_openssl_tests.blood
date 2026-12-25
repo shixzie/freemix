@@ -37,6 +37,8 @@ priv struct OpensslCase {
     /// Datagram batches of ours to lose, counted from the first after the cookie.
     lose: u64
     mtu: u64
+    /// Bits of an RSA key, or 0 for P-256.
+    rsa: u64 = 0
 }
 
 priv struct OpensslRun {
@@ -87,10 +89,12 @@ priv fn openssl_serve(mut server: DtlsServer, fd: std.os.Fd, c: OpensslCase) -> 
 priv fn openssl_handshake(openssl: str, dir: str, c: OpensslCase) -> () needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.test.Asserts,
 } fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, WebrtcSdpError, std.Malformed } {
-    let made = interop_run(openssl, [
-        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2",
-        "-subj", "/CN=WebRTC", "-keyout", "${dir}/k.pem", "-out", "${dir}/c.pem",
-    ])?
+    let kind: Vec<str> = ["-newkey", if c.rsa > 0 { "rsa:${c.rsa}" } else { "ec" }]
+    if c.rsa == 0 { kind.append_cloned(["-pkeyopt", "ec_paramgen_curve:P-256"]) }
+    let words: Vec<str> = ["req", "-x509"]
+    words.append_cloned(kind)
+    words.append_cloned(["-nodes", "-days", "2", "-subj", "/CN=WebRTC", "-keyout", "${dir}/k.pem", "-out", "${dir}/c.pem"])
+    let made = interop_run(openssl, words)?
     assert made.status is std.sys.Exit.Code { code: 0 }
     let printed = interop_run(openssl, ["x509", "-in", "${dir}/c.pem", "-noout", "-fingerprint", "-sha256"])?.stdout
     let .Some(equals) = omt_find(printed, "=") else { assert false; return }
@@ -155,6 +159,12 @@ priv fn openssl_case(name: str, c: OpensslCase) -> () needs { std.sys.Env, std.s
 test "dtls: OpenSSL client connects with GCM and exports the same SRTP keys" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         openssl_case("gcm", OpensslCase { profiles: "SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80", want: .AeadAes128Gcm, lose: 0, mtu: 0 })?
+    }
+}
+
+test "dtls: OpenSSL client connects with an RSA certificate, as telephones have" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        openssl_case("rsa", OpensslCase { profiles: "SRTP_AES128_CM_SHA1_80", want: .Aes128CmSha1_80, lose: 0, mtu: 0, rsa: 2048 })?
     }
 }
 

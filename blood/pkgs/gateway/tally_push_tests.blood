@@ -243,7 +243,7 @@ priv fn tt_script(html: str, mark: str) -> str {
 test "web tally: the page is self-contained, scripted under its own hash and needs a sign-in" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live } {
         provide { PairedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
@@ -277,7 +277,7 @@ test "web tally: the page is self-contained, scripted under its own hash and nee
 test "web tally: the stream refuses strangers, other sites, wrong methods and a full house" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live } {
         provide { PairedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
@@ -375,7 +375,7 @@ test "web tally: the snapshot source lights overlays and Preview like the other 
 test "web tally: every page has its icon, and the light comes before the menus" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live } {
         provide { PairedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
@@ -392,7 +392,7 @@ test "web tally: every page has its icon, and the light comes before the menus" 
 test "web tally: someone whose sign-in was revoked gets the sign-in form where the light was" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         OneToken, freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live } {
         provide { PairedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
@@ -413,7 +413,7 @@ test "web tally: someone whose sign-in was revoked gets the sign-in form where t
 test "web tally: Preview and Cut are offered to those who may switch and refused to others" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live } {
         provide { PairedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
@@ -458,7 +458,7 @@ test "web tally: the page never reloads into an error page and judges its age by
 test "web tally: a pairing link for one input keeps that input when the browser is signed in already" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live } {
         provide { PairedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?

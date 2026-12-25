@@ -2,7 +2,10 @@
 import base64, hashlib, json, math, os, random, re, secrets, struct, subprocess, sys, time, zlib
 from data_daemon import BIN, Daemon
 
-W, H, SIDE, COLS, ROWS = 640, 360, 32, 20, 10            # the chart is 640x320; below it run the markers
+# --large is four times the pixels, enough for the daemon to draw a whole grade by one table (grade_bake.blood).
+LARGE = "--large" in sys.argv
+W, H, SIDE, COLS, ROWS = (1280, 720, 64, 20, 10) if LARGE else (640, 360, 32, 20, 10)
+LOW = ROWS * SIDE                                       # below the chart run the markers
 F0, STEP, CURVES = 900, 24, 21                          # show frames: the keys begin 30 s into the show
 RUN = os.environ["FM_WORK"] + "/grade"
 BUNDLE = RUN + "/show.freemix"
@@ -74,7 +77,7 @@ def new_show():
     fine = [{"frame": 513 * n + a, "value": a} for n in range(30) for a in (0, 512)]
     coarse = [{"frame": 513 * n + a, "value": 20 * n} for n in range(30) for a in (0, 512)]
     p["scenes"] = [{"id": ident(n), "name": "Scene %d" % n, "background": {"red": 0, "green": 0, "blue": 0, "alpha": 255},
-                    "layers": [layer(CHART, 3, 0, 0, W, H), layer(2, 4, 0, 322, 10, 10), layer(3, 4, 0, 334, 10, 10), layer(4, 4, 620, 346, 10, 10)],
+                    "layers": [layer(CHART, 3, 0, 0, W, H), layer(2, 4, 0, LOW + 2, 10, 10), layer(3, 4, 0, LOW + 14, 10, 10), layer(4, 4, 620, LOW + 26, 10, 10)],
                     "animation": {"tracks": [{"layer": ident(k), "property": "x", "keyframes": t} for k, t in ((2, fine), (3, coarse))]}} for n in (KEYED, HAND)]
     p["main_mix"] = {"desired_program": ident(1), "desired_preview": ident(2)}
     with open(BUNDLE + "/project.json", "w") as f: json.dump(whole, f)
@@ -223,6 +226,7 @@ def wheels(gain=1_000_000, power_red=1_000_000, lift_green=0, offset_blue=0):
 
 NEUTRAL = {"exposure": 0, "contrast": 1000, "saturation": 1000, "temperature": 6500, "tint": 0}
 BASE = {"contrast": 1100, "tint": 30, "curves": {"master": "0,0 4000,3400 10000,10000"}}
+if LARGE: BASE["hueCurves"] = {"hue_saturation": "300,200 2100,-200", "luma_saturation": "0,-300 3000,0"}      # every step at once
 
 
 def by_hand(frame, lut):
@@ -262,7 +266,7 @@ def stored(): return sorted(os.listdir(BUNDLE + "/assets/luts")) if os.path.isdi
 def sample(d, n, values):
     """Sample `n`: the grade first, then the marker that says it is there."""
     write(d, "grades.set", dict(layer_of(HAND), **values))
-    write(d, "scenes.setGeometry", {"scene": str(HAND), "layer": "4", "geometry": {"x": 8 * n, "y": 346, "width": 10, "height": 10, "quarterTurns": 0, "tiltMillidegrees": 0, "anchorX": 5000, "anchorY": 5000}})
+    write(d, "scenes.setGeometry", {"scene": str(HAND), "layer": "4", "geometry": {"x": 8 * n, "y": LOW + 26, "width": 10, "height": 10, "quarterTurns": 0, "tiltMillidegrees": 0, "anchorX": 5000, "anchorY": 5000}})
     time.sleep(.35)
 
 
@@ -270,7 +274,7 @@ def recording(name):
     """Every frame's (index, show frame, sample)"""
     # Grey first: a 4:2:0 picture can only be cut at even lines.
     strip = lambda y: ffmpeg("-i", name, "-map", "0:v:0", "-fps_mode", "passthrough", "-vf", "format=gray,crop=%d:1:0:%d" % (W, y), "-f", "rawvideo", "-")
-    raw, low, mark, out = strip(327), strip(339), strip(351), []
+    raw, low, mark, out = strip(LOW + 7), strip(LOW + 19), strip(LOW + 31), []
 
     def at(data, i):
         row = data[i * W:(i + 1) * W]
@@ -380,6 +384,7 @@ def main(linear):
     plan += [("cdl %d" % n, dict(NEUTRAL, cdl=cdl_xml(c))) for n, c in enumerate(CDLS)]
     need(len(plan) <= 74, "too many samples for the marker")
     for n, (_, values) in enumerate(plan): sample(d, n, values)
+    steps = [still(d, values) for _, values in plan[:len(times)]] if LARGE else []
     preview(d, ids, plan)
     # What stays on through the restarts.
     write(d, "grades.set", dict(layer_of(HAND), **dict(NEUTRAL, lut=ids["three-33"])))
@@ -402,6 +407,10 @@ def main(linear):
         line = SWING[k] + (SWING[k + 1] - SWING[k]) * (f - F0 - STEP * k) / STEP
         bend[k] = max(bend.get(k, 0), abs(value("grade_exposure", f) - line))
     say("keyed against hand-set, %d times over %d curves: mean %.3f codes, at most %.2f (show frame %d)" % (len(times), CURVES, sum(far) / len(far), worst[0], worst[1]))
+    if LARGE:
+        # The agent's still is too small for a table: it shows the steps one by one.
+        rows = [judge("keys at %d, by the table and by the steps" % f, got[n], steps[n]) for n, f in enumerate(times)]
+        say("the recorded picture against the still made without a table, %d times: mean %.3f codes, at most %.2f" % (len(rows), sum(m for m, _ in rows) / len(rows), max(x for _, x in rows)))
     # A curve drawn as a straight line must not pass: see what that would look like at its samples.
     least = min(bend[k] for k in range(1, CURVES))
     k = min(range(1, CURVES), key=bend.get)
@@ -431,6 +440,13 @@ def main(linear):
             say("%s against OpenColorIO %s: mean %.3f, at most %.2f" % ((name, version) + judge(name, picture, other)))
     passed("every LUT looks as in FFmpeg, 3D ones tetrahedral, and every CDL as the ASC formula")
     restarts(more, hashes, ids)
+
+
+def still(d, values):
+    time.sleep(.15)                                     # the daemon takes only so many a second
+    r = d.agent("grades.preview", dict(layer_of(HAND), **values, wipe=0))["picture"]
+    need((r["width"], r["height"]) == (160, 90), "the still is %rx%r" % (r["width"], r["height"]))
+    return middles(ffmpeg("-f", "png_pipe", "-i", "-", "-f", "rawvideo", "-pix_fmt", "rgb24", "-", data=base64.b64decode(r["base64"])), 160, 8, 2)
 
 
 def scope(count, most):
@@ -516,7 +532,7 @@ def ffmpeg_count(clip):
 
 
 print("VERSIONS " + subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout.split("\n")[0])
-if sys.argv[1:] not in ([], ["--linear"]): sys.exit("usage: grade_daemon.sh [--linear]")
+if sys.argv[1:] not in ([], ["--linear"], ["--large"]): sys.exit("usage: grade_daemon.sh [--linear | --large]")
 try: main("--linear" in sys.argv[1:])
 finally:
     for d in P.daemons:

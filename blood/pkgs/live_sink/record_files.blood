@@ -66,23 +66,24 @@ priv fn discard_empty(path: str, owner: Option<Stamp>) needs { std.sys.Fs } {
 
 /// Refuse a replaced or externally modified recording. A short write can
 /// leave a prefix, so on failure roll both files back to their commit marks.
-priv fn append_pcm(path: str, part: RecordedPart, pcm: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn append_pcm(path: str, part: RecordedPart, pcm: [u8], quiet: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = owned_file(path, part.audio)?
     defer std.sys.Fs.close_quiet(move fd)
     let at = if part.video_bytes == 0 { 0u64 } else { part.pcm_bytes + PCM_HEADER }
     if std.sys.Fs.size(fd)? != at { fail record_io(.Invalid) }
-    let _ = std.sys.Fs.write_at(fd, PCM_HEADER + part.pcm_bytes, pcm)?
-    let header = pcm_header(part.pcm_bytes + pcm.len())
+    // What is skipped reads as zeros, which is silence.
+    let _ = std.sys.Fs.write_at(fd, PCM_HEADER + part.pcm_bytes + quiet, pcm)?
+    let header = pcm_header(part.pcm_bytes + quiet + pcm.len())
     let _ = std.sys.Fs.write_at(fd, 0, header)?
     std.sys.Fs.sync(fd, .Ordered)?
 }
 
-priv fn write_pair(path: str, part: RecordedPart, init: [u8], media: [u8], pcm: [u8])
+priv fn write_pair(path: str, part: RecordedPart, init: [u8], media: [u8], pcm: [u8], quiet: u64 = 0)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = owned_file(path, part.video)?
     defer std.sys.Fs.close_quiet(move fd)
     if std.sys.Fs.size(fd)? != part.video_bytes { fail record_io(.Invalid) }
-    if part.audio is .Some(_) { append_pcm(wav_path(path), part, pcm)? }
+    if part.audio is .Some(_) { append_pcm(wav_path(path), part, pcm, quiet)? }
     let at = part.video_bytes
     if at == 0 { at += std.sys.Fs.write_at(fd, 0, init)? }
     let _ = std.sys.Fs.write_at(fd, at, media)?

@@ -142,8 +142,8 @@ priv fn omt_attribute(xml: str, name: str) -> Option<str> {
     let needle = "${name}=\""
     let .Some(start) = omt_find(xml, needle) else { return .None }
     let value_start = start + needle.len()
-    let .Some(end_rel) = omt_find(xml[value_start..].clone(), "\"") else { return .None }
-    let value = xml[value_start..value_start + end_rel]
+    let .Some(end_rel) = omt_find(freemix.types.text_from(xml, value_start), "\"") else { return .None }
+    let value = freemix.types.text_between(xml, value_start, value_start + end_rel)
     .Some(omt_unescape_attr(value.clone()))
 }
 
@@ -181,7 +181,7 @@ pub enum OmtCommand {
 priv fn omt_quality_parse(xml: str) -> Option<OmtQuality> {
     let prefix = "<OMTSettings Quality=\""
     if !xml.starts_with(prefix) || !xml.ends_with("\" />") { return .None }
-    let label = xml[prefix.len()..xml.len() - 4]
+    let label = freemix.types.text_between(xml, prefix.len(), xml.len() - 4)
     OmtQuality.from_label(label)
 }
 
@@ -265,9 +265,9 @@ priv fn omt_element(xml: str, name: str) -> Option<str> {
     let close = "</${name}>"
     let .Some(start) = omt_find(xml, open) else { return .None }
     let value_start = start + open.len()
-    let rest = xml[value_start..].clone()
+    let rest = freemix.types.text_from(xml, value_start)
     let .Some(end_rel) = omt_find(rest, close) else { return .None }
-    .Some(xml[value_start..value_start + end_rel].clone())
+    .Some(freemix.types.text_between(xml, value_start, value_start + end_rel))
 }
 
 pub fn OmtAddress.from_xml(xml: str) -> Option<OmtAddress> {
@@ -286,12 +286,12 @@ pub fn OmtAddress.from_xml(xml: str) -> Option<OmtAddress> {
     let rest = trimmed
     let at: u64 = 0
     while at < rest.len() {
-        let tail = rest[at..].clone()
+        let tail = freemix.types.text_from(rest, at)
         let .Some(start_rel) = omt_find(tail, "<IPAddress>") else { break }
         let after_start = at + start_rel + 11
-        let after = rest[after_start..].clone()
+        let after = freemix.types.text_from(rest, after_start)
         let .Some(end_rel) = omt_find(after, "</IPAddress>") else { break }
-        let address = after[..end_rel].trim()
+        let address = freemix.types.text_between(after, 0, end_rel).trim()
         if !address.is_empty() { addresses.push(address.clone()) }
         at = after_start + end_rel + 12
     }

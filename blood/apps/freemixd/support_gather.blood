@@ -91,10 +91,12 @@ priv fn system_facts() -> str needs { freemix.daemon_statistics.CounterFiles, st
 }
 
 /// Runs on a worker: the search looks at every byte for every secret.
-priv fn build_support(facts: SupportFacts, trend: [str], webhook_secret: str, homes: [str], launch: AlertLaunch, wall: std.time.Timestamp)
+priv fn build_support(facts: SupportFacts, trend: [str], log: [str], log_lost: u64, webhook_secret: str, homes: [str], launch: AlertLaunch, wall: std.time.Timestamp)
     -> Result<str, freemix.observability.SupportError> needs { freemix.daemon_statistics.CounterFiles, std.os.Libc } {
     let secrets = freemix.observability.SupportSecrets.new()
     secrets.register(webhook_secret)
+    for value in launch.secrets { secrets.register(value) }
+    for value in facts.secrets { secrets.register(value) }
     let parsed = std.json.Value.parse(std.json.encode(facts.project)) catch { _ => return .Err(.TooManySecrets) }
     secrets.register_document(parsed)
     let d = freemix.observability.SupportDraft.new(secrets, homes, facts.keep_addresses)
@@ -107,6 +109,7 @@ priv fn build_support(facts: SupportFacts, trend: [str], webhook_secret: str, ho
     let lines = ""
     for row in trend { lines.push("${row}\n") }
     d.add("statistics.jsonl", lines)
+    d.add_log("daemon.log", log, log_lost)
     let archive = d.seal(std.time.format_rfc3339(wall)) catch { e => return .Err(e) }
     .Ok(std.json.encode(archive))
 }

@@ -116,7 +116,7 @@ priv fn onset(pcm: [u8]) -> u64 {
 priv fn close_to(a: u64, b: u64, by: u64) -> bool { if a > b { a - b <= by } else { b - a <= by } }
 
 test "recordings keep pixels, frame count and audio sync, with an exact WAV" {
-    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig {}) } {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
         if !has_ffmpeg() { return }
         let tmp = std.test.TempDir.with_prefix("fmsink")?
         defer std.test.TempDir.close_quiet(move tmp)
@@ -161,7 +161,7 @@ test "recordings keep pixels, frame count and audio sync, with an exact WAV" {
 }
 
 test "extra tracks reach their own streams through the sound pipe" {
-    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig {}) } {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
         if !has_ffmpeg() { return }
         let tmp = std.test.TempDir.with_prefix("fmsink")?
         defer std.test.TempDir.close_quiet(move tmp)
@@ -197,7 +197,7 @@ test "extra tracks reach their own streams through the sound pipe" {
 }
 
 test "frames far larger than a pipe stream and drain with the smallest queue" {
-    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig {}) } {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
         if !has_ffmpeg() { return }
         let tmp = std.test.TempDir.with_prefix("fmsink")?
         defer std.test.TempDir.close_quiet(move tmp)
@@ -228,7 +228,7 @@ test "frames far larger than a pipe stream and drain with the smallest queue" {
 }
 
 test "segments and HLS split on keyframes in a new directory" {
-    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig {}) } {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
         if !has_ffmpeg() { return }
         let tmp = std.test.TempDir.with_prefix("fmsink")?
         defer std.test.TempDir.close_quiet(move tmp)
@@ -256,7 +256,7 @@ test "segments and HLS split on keyframes in a new directory" {
 }
 
 test "LiveLAN keeps its fragmented MP4 private and publishes a sliding playlist" {
-    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig {}) } {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
         if !has_ffmpeg() { return }
         let tmp = std.test.TempDir.with_prefix("fmviewer")?
         defer std.test.TempDir.close_quiet(move tmp)
@@ -277,7 +277,7 @@ test "LiveLAN keeps its fragmented MP4 private and publishes a sliding playlist"
 }
 
 test "RTMP publishes under a key that never reaches the argument list" {
-    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig {}) } {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
         if !has_ffmpeg() { return }
         let caps = Sinks.probe()?
         if !caps.rtmp || !caps.private_options { return }
@@ -317,7 +317,7 @@ test "failures are visible, leave no empty output and free the private file" {
         let tmp = std.test.TempDir.with_prefix("fmsink")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = std.test.TempDir.path(tmp)
-        provide { freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig { secret_dir: .Some(dir.clone()) }) } {
+        provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig { secret_dir: .Some(dir.clone()) }) } {
             if !has_ffmpeg() { return }
             // Nothing listens on this port.
             let refused = Sinks.open(spec_for(rtmp_to("rtmp://127.0.0.1:9/live", "KEY88")))?
@@ -363,7 +363,7 @@ test "a child that stops reading repeats pictures, shows a stall and is killed" 
         std.sys.Fs.make_dir_all("${dir}/secret")?
         provide { freemix.process.Processes.Posix } {
             let _ = tool("chmod", ["755", fake.clone()])?
-            provide { Sinks.Live(SinkConfig { ffmpeg: fake.clone(), secret_dir: .Some("${dir}/secret") }) } {
+            provide { RecordDesk.Off, Sinks.Live(SinkConfig { ffmpeg: fake.clone(), secret_dir: .Some("${dir}/secret") }) } {
                 assert !Sinks.probe()?.private_options
                 let spec = spec_for(.File { path: "${dir}/x.mp4", container: .Mp4, wav: .None })
                 spec.width = 640

@@ -392,20 +392,6 @@ priv fn t_osc_bytes(address: str, args: Vec<freemix.automation.OscArg>) -> Vec<u
     freemix.automation.encode_osc_packet(packet, freemix.automation.OscLimits.standard())?
 }
 
-priv fn t_osc_err(address: str, args: Vec<freemix.automation.OscArg>) -> Option<StudioOscDecodeError> {
-    let result: Option<StudioOscDecodeError> = try {
-        let bytes = freemix.automation.encode_osc_packet(
-            freemix.automation.OscPacket.Message(freemix.automation.OscMessage { address: address.clone(), args: args.clone() }),
-            freemix.automation.OscLimits.standard(),
-        )?
-        let _ = studio_decode_osc(bytes)?
-        Option.None
-    } catch {
-        _ => Option.Some(StudioOscDecodeError.Malformed)
-    }
-    result
-}
-
 priv fn t_osc_args() -> Vec<freemix.automation.OscArg> {
     Vec.new()
 }
@@ -613,7 +599,7 @@ test "osc: cue, cue-list, user shortcut, and page routes" {
         navigation: freemix.protocol.PagedNavigation.Goto(5)
     }
     let bad_page = try {
-        let _ = studio_decode_osc(t_osc_bytes("/freemix/page/2/goto/10000", t_osc_args())?)?
+        let _ = studio_decode_osc(t_osc_bytes("/freemix/page/2/goto/16384", t_osc_args())?)?
         false
     } catch {
         StudioOscDecodeError.InvalidArgument => true

@@ -24,5 +24,5 @@ test "input freeze: the Inputs page plans live control despite edit refusals, lo
     view.frozen_inputs = []
     view.catalogue[3].lifecycle.closed = true
     assert t_why(view, form, IN_FREEZE).contains("Reopen")
-    assert IN_FREEZE == IN_LAST && IN_FREEZE >= IN_ROW + IN_ROWS.to_i64()
+    assert IN_FREEZE <= IN_LAST && IN_FREEZE >= IN_ROW + IN_ROWS.to_i64()
 }

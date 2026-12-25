@@ -3,7 +3,7 @@ namespace freemix.studio
 /// Largest cue arm delay accepted by the OSC route, in milliseconds.
 pub const STUDIO_MAX_CUE_ARM_MS: u32 = 86_400_000
 /// Largest page index accepted by `/freemix/page` goto routes.
-pub const STUDIO_MAX_PAGED_PAGES: u32 = 10_000
+pub const STUDIO_MAX_PAGED_PAGES: u32 = 16_384
 
 /// Why an OSC datagram did not decode into a Studio action.
 @derive(Copy, Eq, Show)

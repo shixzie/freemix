@@ -247,7 +247,8 @@ int bind(int fd, const struct sockaddr *to, socklen_t n) {
 class Baresip(Program):
     """Speaks a file and records to one. With `mute` it has its built-in tone and records nothing: the recorder of
     baresip 1.1.0 (aufile) crashes now and then when a call is agreed anew, writing to a file it has closed."""
-    def __init__(self, name, account, hz, port=0, at="127.0.0.1", inside=None, mute=False, opus=False, ca=None, own=None):
+    def __init__(self, name, account, hz, port=0, at="127.0.0.1", inside=None, mute=False, opus=False, ca=None, own=None, dtls=None):
+        """`dtls` is "own" when reports have a port of their own, and "mux" when they share that of the sound."""
         self.port, self.folder, self.control = port or free_port(12), folder(name), free_port()
         self.recording = os.path.join(self.folder, "heard.wav")
         write_wav(self.folder + "/say.wav", 8000, tone(hz, 120, 8000))
@@ -293,6 +294,8 @@ ctrl_tcp_listen 127.0.0.1:%d
             with open(self.folder + "/own.pem", "w") as f:
                 f.write("".join(open(part).read() for part in own))
             open(self.folder + "/config", "a").write("sip_certificate %s/own.pem\n" % self.folder)
+        if dtls:
+            open(self.folder + "/config", "a").write("module dtls_srtp.so\n%s" % ("rtcp_mux yes\n" if dtls == "mux" else ""))
         self.inside = inside
         super().__init__(name, ["baresip", "-f", self.folder, "-v"], without_ipv6(), inside)
         self.wait("start", 10, lambda l: "baresip is ready" in l)
@@ -388,8 +391,9 @@ class Link:
     """An IP link between two network namespaces that loses and delays packets, both ways: the kernel here has no netem."""
     SIDES = (("fmsipa", "10.77.0.1"), ("fmsipb", "10.77.0.2"))
 
-    def __init__(self, loss, jitter_ms, delay_ms=20, seed=7, outer=False):
-        """With `outer` the first side is this machine itself, not a namespace."""
+    def __init__(self, loss, jitter_ms, delay_ms=20, seed=7, outer=False, twice=0):
+        """With `outer` the first side is this machine itself, not a namespace. The part `twice` of the packets comes twice."""
+        self.twice, self.doubled = twice, 0
         self.loss, self.jitter, self.delay = loss, jitter_ms / 1000, delay_ms / 1000
         self.random, self.carried, self.lost, self.open = random.Random(seed), 0, 0, True
         self.remove()
@@ -430,6 +434,9 @@ class Link:
                     continue
                 count += 1
                 heapq.heappush(waiting, (time.monotonic() + self.delay + self.random.random() * self.jitter, count, 1 - self.fds.index(fd), packet))
+                if self.twice and self.random.random() < self.twice:
+                    count, self.doubled = count + 1, self.doubled + 1
+                    heapq.heappush(waiting, (time.monotonic() + self.delay + self.random.random() * self.jitter, count, 1 - self.fds.index(fd), packet))
 
     def remove(self):
         for name, _ in self.SIDES:
@@ -445,7 +452,8 @@ class Link:
 
 class Linphone(Program):
     """linphonec, whose microphone and speaker are files."""
-    def __init__(self, name, hz, codec="PCMU", more="", at="127.0.0.1", inside=None, root=None):
+    def __init__(self, name, hz, codec="PCMU", more="", at="127.0.0.1", inside=None, root=None, info=False):
+        """With `info` it sends telephone keys as INFO requests."""
         self.folder, self.port, self.rate = folder(name), free_port(12), 48000
         for sub in ("/.local/share/linphone", "/.config/linphone"):
             os.makedirs(self.folder + sub, exist_ok=True)
@@ -473,6 +481,9 @@ agc=0
             # Encrypted sound, and only phone systems whose certificate comes from `root`.
             text = open(self.folder + "/rc").read()
             open(self.folder + "/rc", "w").write(text.replace("[sip]\n", "[sip]\nmedia_encryption=srtp\nmedia_encryption_mandatory=1\nroot_ca=%s\nverify_server_certs=1\nverify_server_cn=0\n" % root).replace("sip_tls_port=0", "sip_tls_port=-1"))
+        if info:
+            text = open(self.folder + "/rc").read()
+            open(self.folder + "/rc", "w").write(text.replace("use_info=0\nuse_rfc2833=1", "use_info=1\nuse_rfc2833=0"))
         super().__init__(name, ["linphonec", "-d", "0", "-c", self.folder + "/rc"], {"HOME": self.folder, "TERM": "dumb"}, inside, tty=True)
         self.wait("start", 15, lambda l: "Warning: video" in l)
         time.sleep(0.5)

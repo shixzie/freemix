@@ -20,6 +20,7 @@ pub struct ReplayWiring {
     pub export_dir: str
     /// Events may refer to recordings, whose inputs need no replay grant.
     pub recorded: bool = false
+    pub unsafe_disk: bool = false
 }
 
 priv const EXPORT_ROOT: str = "/exports/"
@@ -312,6 +313,9 @@ priv fn status_rate(w: ReplayWiring) -> TickRate { wire_rate(w) ?? TickRate { nu
 
 priv fn frame_of(r: TickRate, at_ns: i64) -> u64 { due_tick(r, std.num.max<i64>(at_ns, 0).to_u64()) }
 
+/// The frame that a deck shows. Steps are rounded down to nanoseconds, so its cursor may stand just before it.
+priv fn cursor_frame(r: TickRate, cursor_ns: i64) -> u64 { frame_of(r, cursor_ns + freemix.replay.FRAME_ROUNDING_NS.to_i64()) }
+
 priv fn frame_option(r: TickRate, at_ns: Option<i64>) -> Option<u64> {
     let .Some(at) = at_ns else { return .None }
     .Some(frame_of(r, at))
@@ -355,7 +359,7 @@ priv fn wire_player(
         if fits_u32(id.value) { event = .Some(id.value.to_u32()) }
         angle = .Some(wire_input(c.angle))
         let (from, end) = frames_of(r, range)
-        frame = .Some(std.num.min<u64>(std.num.max<u64>(frame_of(r, c.cursor_ns), from), end - 1))
+        frame = .Some(std.num.min<u64>(std.num.max<u64>(cursor_frame(r, c.cursor_ns), from), end - 1))
         playing = c.rate.permille != 0 && (c.transport == .Playing || c.transport == .Shuttle)
         if playing && (c.transport == .Shuttle || !is_replay_speed(c.rate.permille)) { rate = c.rate.permille }
     } else if p.live {
@@ -592,5 +596,6 @@ pub fn reel_status(
     if page is .Some(_) || library.reel_total != reels.len() {
         part = .Some(freemix.protocol.ReelLibraryPart { reels: library.reel_total, newest: library.newest_reel, next })
     }
-    freemix.protocol.ReelStatusMessage { server: server.clone(), sequence, request_id: good_request(request_id), reels, exports, library: part }
+    freemix.protocol.ReelStatusMessage { server: server.clone(), sequence, request_id: good_request(request_id), reels, exports, library: part,
+        unsafe_disk: if w.unsafe_disk { .Some(true) } else { .None } }
 }

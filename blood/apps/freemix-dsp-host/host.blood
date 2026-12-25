@@ -21,8 +21,6 @@ pub const MIN_DEADLINE_US: u64 = 100
 pub const MAX_DEADLINE_US: u64 = 1_000_000
 /// Application-level sticky bypass threshold (three consecutive misses).
 pub const MISSED_DEADLINE_BYPASS_THRESHOLD: u64 = 3
-/// Longest accepted control line, kept for source parity.
-pub const MAX_CONTROL_LINE_BYTES: u64 = 4 * 1024
 /// Upper bound for a single slot's simulated cost, preventing overflow in the
 /// audio host chain's checked microsecond accounting.
 pub const MAX_SLOT_COST_MICROS: u64 = 1_000_000_000
@@ -363,16 +361,6 @@ priv fn apply_slot_bypass_state(mut session: DspHostSession) {
     }
 }
 
-priv fn install_chain(
-    mut session: DspHostSession,
-    move next_specs: Vec<freemix.audio.HostPluginSpec>,
-    move next_chain: freemix.audio.DspHostChain,
-) {
-    session.specs = move next_specs
-    session.chain = move next_chain
-    apply_slot_bypass_state(mut session)
-}
-
 priv fn error_reply(code: u16, detail: str) -> DspHostReply {
     DspHostReply.Error { code, detail: detail.clone() }
 }
@@ -498,25 +486,6 @@ priv fn handle_set_slot(
     session.chain = new_chain
     apply_slot_bypass_state(mut session)
     DspHostReply.SlotSet { id, slot_count: session.specs.len() }
-}
-
-/// Scripted fault-injection hook for tests/supervision: changes a slot's
-/// deterministic processing cost (the same mechanism as
-/// `FakeGainPlugin::with_processing_cost`).  A cost above the configured host
-/// deadline forces the deadline-miss, timeout-substitution, and sticky bypass
-/// path in `DspHostChain`.
-pub fn DspHostSession.script_slot_cost(
-    mut session: DspHostSession,
-    id: u64,
-    cost_micros: u64,
-) -> DspHostReply {
-    let found = slot_index(session, id)
-    if found is .None {
-        return error_reply(DSP_HOST_ERR_UNKNOWN_SLOT, "unknown slot ${id}")
-    }
-    let index = found ?? 0
-    let spec = session.specs[index]
-    handle_set_slot(mut session, id, spec.kind, spec.latency_frames, cost_micros)
 }
 
 priv fn handle_set_param(

@@ -1,0 +1,178 @@
+namespace freemix.live_video
+
+// Times one frame of 8-bit scenes of graded layers. It does nothing unless
+// FM_LAYER_BENCH names the file for the table, and its numbers mean something
+// only in a release build on an idle machine: run tools/e2e/layer_speed.sh.
+
+/// Smooth shapes with sensor noise, so that neighbours are seldom equal.
+priv fn lb_picture(w: u64, h: u64, seed: u64) -> freemix.types.RawVideo {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let s: u64 = 88_172_645_463_325_252 + seed
+    for y in 0..h { for x in 0..w {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+        out.push((x * 240 / w + s % 16).to_u8())
+        out.push((y * 240 / h + (s >> 8) % 16).to_u8())
+        out.push(((x + y) * 240 / (w + h) + (s >> 16) % 16).to_u8())
+        out.push(255)
+    } }
+    freemix.types.RawVideo { data: move out, format: freemix.sim.sim_video_format(w, h, freemix.types.FPS_30), pts_ns: 0, duration_ns: 0 }
+}
+
+/// Every step of a grade, as in the scene `grade` of tools/e2e/perf_scenes.py.
+priv fn lb_grade(n: u64) -> freemix.model.GradeValues {
+    let wheels = freemix.color.GradeWheels.neutral()
+    wheels.saturation = 1_100_000
+    wheels.power.master = 950_000 + n.to_i32() * 500
+    freemix.model.GradeValues { exposure_millistops: 100 + n.to_i64(), contrast_milli: 1_050, saturation_milli: 1_100, temperature_kelvin: 6_200, depth: .Some(freemix.color.GradeDepth {
+        wheels: .Some(wheels), curves: .Some(freemix.color.GradeCurveSet { master: freemix.color.grade_curve("0,0 4000,3800 10000,10000") }),
+        hues: .Some(freemix.color.GradeHueCurves { hue_saturation: freemix.color.grade_hue_curve("300,200 2100,-200") }),
+        lut: .Some(freemix.color.GradeLutUse { lut: 3, mix: 600 }) }) }
+}
+
+priv fn lb_film() -> freemix.color.LutTable fails { freemix.color.CubeError } {
+    let entries: Vec<color.Rgb> = []
+    for b in 0..33 { for g in 0..33 { for r in 0..33 {
+        let (x, y, z) = (r.to_f64() / 32.0, g.to_f32() / 32.0, b.to_f64() / 32.0)
+        entries.push(color.Rgb.new(std.f64.pow(x, 0.95).to_f32(), y, std.f64.pow(z, 1.05).to_f32()))
+    } } }
+    freemix.color.LutTable.new(freemix.color.new_3d(33, move entries, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))?)
+}
+
+@derive(Copy)
+priv enum LayerLook { Plain, Still, SameStill, Moving, SameMoving }
+
+priv struct LayerClock { rows: Vec<str> = [], taken: Vec<u64> = [], start: u64 = 0, allocs: u64 = 0, fresh: u64 = 0 }
+
+/// `while b.more(..) { one turn }`: three turns to warm up and forty that count, then a row of the table.
+priv fn LayerClock.more(mut b: LayerClock, name: str) -> bool {
+    let now = std.perf.now_ns()
+    if b.start != 0 {
+        b.taken.push(now - b.start)
+        b.allocs = std.perf.heap_allocs() - b.allocs
+        b.fresh = std.perf.heap_bytes() - b.fresh
+        if b.taken.len() >= 43 {
+            let counted = b.taken[3..].to_vec()
+            counted.sort()
+            b.rows.push("${name} | ${counted[0] / 1_000} | ${counted[20] / 1_000} | ${counted[39] / 1_000} | ${b.allocs} | ${b.fresh / 1_000_000}")
+            b.taken.clear()
+            b.start = 0
+            return false
+        }
+    }
+    b.allocs = std.perf.heap_allocs()
+    b.fresh = std.perf.heap_bytes()
+    b.start = std.perf.now_ns()
+    true
+}
+
+priv struct LayerDesk { show: freemix.engine.ShowState, cache: Cache }
+
+priv fn lb_scene(count: u64, quarter: bool, opacity: u8) -> (freemix.engine.ShowState, freemix.model.Project) {
+    let layers: Vec<freemix.model.Layer> = []
+    for n in 0..count {
+        let l = box(if quarter { (n % 2 * 960).to_i32() } else { 0 }, if quarter { (n / 2 * 540).to_i32() } else { 0 },
+            if quarter { 960 } else { 1920 }, if quarter { 540 } else { 1080 })
+        l.id = freemix.types.LayerId { value: n + 1 }
+        l.z_order = n.to_i32()
+        l.source = .Input { id: freemix.switcher.input(2 + n % 2) }
+        if n > 0 { l.opacity = opacity }
+        layers.push(move l)
+    }
+    let (show, project) = rig(layers)
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 1920, height: 1080 }
+    show.inputs[1].source = .Device { stable_key: "one" }
+    show.inputs[2].source = .Device { stable_key: "two" }
+    show.grading.luts = [freemix.model.ProjectLut { id: 3, name: "Swap", kind: .ThreeD, size: 2, hash: .Some(GLT_HASH) }].to_vec()
+    (show, project)
+}
+
+priv fn lb_set(mut show: freemix.engine.ShowState, count: u64, look: LayerLook, turn: u64) {
+    show.grading.layers.clear()
+    if look is .Plain { return }
+    for n in 0..count {
+        let shift = match look { .Still => n * 20, .Moving => n * 20 + turn % 15, .SameMoving => turn % 40, _ => 0 }
+        show.grading.layers.push(freemix.model.LayerGradeAssignment { source: .Inline { values: lb_grade(shift) },
+            target: freemix.model.SceneLayerRef { scene: freemix.types.SceneId { value: 1 }, layer: freemix.types.LayerId { value: n + 1 } } })
+    }
+}
+
+priv fn lb_run(mut b: LayerClock) needs { Raster, Bands } fails { VideoError, freemix.color.CubeError } {
+    let sources = [freemix.render.SourceFrame.new(2, lb_picture(1920, 1080, 1)), freemix.render.SourceFrame.new(3, lb_picture(1920, 1080, 2))].to_vec()
+    let bus: Bus = .Scene(freemix.types.SceneId { value: 1 })
+    for (count, quarter, opacity, place) in [(1u64, false, 255u8, "1 full"), (4, false, 140, "4 full, see-through"), (4, false, 255, "4 full, opaque"), (4, true, 255, "4 quarter")] {
+        for (look, name) in [(LayerLook.Plain, "no grade"), (LayerLook.Still, "still"), (LayerLook.SameStill, "one still grade"), (LayerLook.Moving, "moving"), (LayerLook.SameMoving, "one moving grade")] {
+            let (show, project) = lb_scene(count, quarter, opacity)
+            let d = LayerDesk { show, cache: Cache.new() }
+            let _ = d.cache.luts.install(GLT_FILE, lb_film()?)
+            let turn: u64 = 0
+            while b.more("${place}, ${name}") {
+                turn += 1
+                lb_set(mut d.show, count, look, turn)
+                let _ = render_on(mut d.cache, d.show, project, sources, bus, 1920, 1080)?.data.len().black_box()
+            }
+        }
+    }
+}
+
+/// The same work on one thread or on the pool.
+priv fn lb_pool(mut b: LayerClock, how: str) needs { Bands, std.tasks.Tasks } fails { VideoError, freemix.color.CubeError, freemix.color.GradeError } {
+    let base = lb_picture(1920, 1080, 1)
+    let buf = base.data.clone()
+    while b.more("${how}: arithmetic only") {
+        let turns: Vec<u64> = Vec.filled(64, 1u64)
+        if how == "one" { for i in 0..64 { turns[i] = lb_spin(i) } }
+        else { std.tasks.par_for_chunks_mut<u64>(mut turns, 1) { n, mut band => band[0] = lb_spin(n) } }
+        let _ = turns[7].black_box()
+    }
+    let film = lb_film()?
+    let (show, _) = lb_scene(1, false, 255)
+    lb_set(mut show, 1, .Still, 0)
+    let deep = freemix.color.DeepGrade.new(resolve_grade(show.grading, show.grading.layers[0].source)?)?
+    let plan = deep.bake_plan(film)
+    let table: Vec<f32> = Vec.filled(plan.samples(), 0.0f32)
+    let _ = Bands.rows(mut table, plan.edge, .Bake { by: deep, lut: film, plan })
+    let marks: Vec<u8> = Vec.filled(plan.samples() / 4, freemix.color.BAKE_UNTRIED)
+    let seen: Vec<u32> = Vec.filled(marks.len(), 0u32)
+    let _ = Bands.codes(mut marks, plan.edge, .BakeMarks { by: deep, lut: film, plan, table, seen, whole: true })
+    let clear: Vec<u8> = Vec.filled(marks.len(), 0u8)
+    let every: Vec<u8> = Vec.filled(marks.len(), 1u8)
+    for (name, own) in [("none", clear), ("some", marks), ("all", every)] {
+        while b.more("${how}: copy and table, marked cells: ${name}") {
+            let _ = std.slice.copy_bytes(mut buf, base.data)
+            let _ = Bands.codes(mut buf, 7680, .Baked { by: deep, lut: film, plan, table, marks: own })
+        }
+    }
+    while b.more("${how}: copy and all steps") {
+        let _ = std.slice.copy_bytes(mut buf, base.data)
+        let _ = Bands.codes(mut buf, 7680, .DeepGrade { by: deep, lut: film })
+    }
+}
+
+@inline(never)
+priv fn lb_spin(seed: u64) -> u64 {
+    let s: u64 = 88_172_645_463_325_252 + seed
+    for _ in 0..60_000 {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+    }
+    s
+}
+
+// lint-ignore conditional_assert -- a stopwatch: it measures and judges nothing
+test "layer bench: scenes of graded layers, when asked" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let .Some(path) = std.sys.Env.var_non_empty("FM_LAYER_BENCH") else { return }
+        let b = LayerClock {}
+        provide { Raster.Cpu, Bands.Pooled } {
+            lb_run(mut b)?
+            lb_pool(mut b, "pool")?
+        }
+        provide { Raster.Cpu, Bands.Inline } { lb_pool(mut b, "one")? }
+        let text = "1920x1080 | best us | median us | worst us | allocations | MB allocated\n"
+        for row in b.rows { text = "${text}${row}\n" }
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    }
+}

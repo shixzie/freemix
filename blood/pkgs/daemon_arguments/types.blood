@@ -8,6 +8,10 @@ pub const MAX_WEB_HOSTS: u64 = 8
 pub const RECORDER_SLOTS: u64 = 2
 /// Longest `--record-segment-seconds` value.
 pub const MAX_RECORD_SEGMENT_SECONDS: u64 = 86_400
+/// `--record-keyframe-seconds` when it is not given, and its longest value. Killed, a recording loses the
+/// seconds since its last keyframe and about half a second more that is still in the encoder.
+pub const RECORD_KEYFRAME_SECONDS: u32 = 1
+pub const MAX_RECORD_KEYFRAME_SECONDS: u64 = 2
 /// Bounds of `--record-bitrate-kbps`.
 pub const MIN_RECORD_VIDEO_BITRATE_KBPS: u64 = 1_000
 pub const MAX_RECORD_VIDEO_BITRATE_KBPS: u64 = 100_000
@@ -191,6 +195,8 @@ pub struct DaemonConfig {
     pub record_wav: bool
     pub record_segment_seconds: Option<u32>
     pub record_segment_seconds_2: Option<u32>
+    /// Of both recorders. Players can also seek to every keyframe.
+    pub record_keyframe_seconds: Option<u32>
     pub record_bitrate_kbps: Option<u32>
     pub record_bitrate_kbps_2: Option<u32>
     pub record_audio_bitrate_kbps: Option<u32>
@@ -232,6 +238,7 @@ pub fn DaemonConfig.new(project: str) -> DaemonConfig {
         record_wav: false,
         record_segment_seconds: .None,
         record_segment_seconds_2: .None,
+        record_keyframe_seconds: .None,
         record_bitrate_kbps: .None,
         record_bitrate_kbps_2: .None,
         record_audio_bitrate_kbps: .None,
@@ -471,6 +478,9 @@ pub fn DaemonConfig.validate(config: DaemonConfig) -> () fails { ArgError } {
     }
     if config.record_fallback_dir is .Some(_) && config.record_program is .None && config.record_program_2 is .None {
         fail ArgError { message: "--record-fallback-dir requires --record-program or --record-program-2" }
+    }
+    if config.record_keyframe_seconds is .Some(_) && config.record_program is .None && config.record_program_2 is .None {
+        fail ArgError { message: "--record-keyframe-seconds requires --record-program or --record-program-2" }
     }
     if config.record_segment_seconds is .Some(_) && config.record_program is .None {
         fail ArgError { message: "--record-segment-seconds requires --record-program" }

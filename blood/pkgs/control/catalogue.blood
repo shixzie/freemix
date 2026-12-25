@@ -20,6 +20,7 @@ priv fn input_source(source: freemix.protocol.WireInputSource) -> freemix.model.
         .Replay => .Replay,
         .ProgramFeed => .MixFeed { feed: .Program },
         .PreviewFeed => .MixFeed { feed: .Preview },
+        .Virtual { input } => .Alias { target: freemix.types.InputId { value: input.value } },
         // `catalogue_plan` takes scenes first. No saved source stands for one,
         // so anyone else gets an empty document, which the engine refuses.
         // An admission is resolved by `inputs_plan`, in the same way.
@@ -27,7 +28,43 @@ priv fn input_source(source: freemix.protocol.WireInputSource) -> freemix.model.
     }
 }
 
+priv fn input_look(look: freemix.protocol.WireInputLook) -> freemix.engine.InputLook {
+    let out = freemix.engine.InputLook { opacity: look.opacity }
+    if look.crop is .Some(c) {
+        out.crop = .Some(if c.width == 0 { .None } else { .Some(freemix.model.CropRect { x: c.x, y: c.y, width: c.width, height: c.height }) })
+    }
+    if look.place is .Some(p) {
+        out.place = .Some(if p.width == 0 { .None } else { .Some(freemix.model.PicturePlace { x: p.x, y: p.y, width: p.width, height: p.height }) })
+    }
+    if look.mask is .Some(m) {
+        out.mask = .Some(if m.width == 0 { .None } else { .Some(freemix.model.RectMask { x: m.x, y: m.y, width: m.width, height: m.height, invert: m.invert }) })
+    }
+    if look.camera is .Some(c) {
+        out.camera = .Some(match c { .None => .None, .At { pan, tilt, zoom } => .Some(freemix.model.CameraPlace { pan, tilt, zoom }) })
+    }
+    if look.effects is .Some(effects) { out.effects = .Some(saved_scene_effects(effects)) }
+    out
+}
+
+/// The look of a virtual input, whole.
+priv fn public_look(row: freemix.engine.ShowInput) -> Option<freemix.protocol.WireInputLook> {
+    let .Some(.Alias { crop, effects, opacity, place, mask, camera, .. }) = row.saved_kind else { return .None }
+    let c = crop ?? freemix.model.CropRect { x: 0, y: 0, width: 0, height: 0 }
+    let p = place ?? freemix.model.PicturePlace {}
+    let m = mask ?? freemix.model.RectMask {}
+    .Some(freemix.protocol.WireInputLook {
+        mask: .Some(freemix.protocol.WireLayerMask { x: m.x, y: m.y, width: m.width, height: m.height, invert: m.invert }),
+        crop: .Some(freemix.protocol.WireLayerCrop { x: c.x, y: c.y, width: c.width, height: c.height }),
+        place: .Some(freemix.protocol.WirePicturePlace { x: p.x, y: p.y, width: p.width, height: p.height }),
+        effects: .Some(public_scene_effects(effects)), opacity: .Some(opacity),
+        camera: if camera is .Some(at) { .Some(.At { pan: at.pan, tilt: at.tilt, zoom: at.zoom }) } else { .None },
+    })
+}
+
 priv fn catalogue_plan(operation: freemix.protocol.InputCommand) -> Result<ControlCommandPlan, ControlRefusal> {
+    if operation is .Replace { source: .Virtual { .. }, .. } {
+        return .Err(ControlRefusal.invalid("source", "not_replaceable", "a virtual input cannot replace an input; add it as a new input"))
+    }
     if operation is .Replace { source: .Scene { .. }, .. } {
         return .Err(ControlRefusal.invalid("source", "not_replaceable", "a scene cannot replace an input; add it as a new input"))
     }
@@ -70,6 +107,13 @@ priv fn catalogue_plan(operation: freemix.protocol.InputCommand) -> Result<Contr
         } } },
         .Remove { inputs } => .Catalogue { edit: .Remove { inputs: wire_inputs(inputs)? } },
         .Batch { items } => return batch_plan(items),
+        .Look { input, look } => .Catalogue { edit: .Look { input: wire_input(input)?, look: input_look(look) } },
+        .Delay { input, frames } => .SetInputVideoDelay { input: wire_input(input)?, frames },
+        .Slides { input, pace } => .Catalogue { edit: .Slides { input: wire_input(input)?, pace: freemix.engine.SlidePace {
+            transition: if pace.transition is .Some(style) { .Some(slide_style(style)) } else { .None },
+            transition_frames: pace.transition_frames, slide_frames: pace.slide_frames,
+            thumbnails: if pace.thumbnails is .Some(shown) { .Some(slide_thumbnails(shown)) } else { .None },
+        } } },
     }
     .Ok(ControlCommandPlan { commands: [move command] })
 }
@@ -88,7 +132,22 @@ priv fn public_input(show: freemix.engine.ShowState, input: freemix.engine.ShowI
             color_label: snapshot_color_label(input.lifecycle),
             paused: input.lifecycle.paused, closed: input.lifecycle.closed, offline: .None,
         },
+        look: public_look(input), shows: public_source(show, input),
     }
+}
+
+/// The end of a chain of virtual inputs, which cannot be a loop: only a new
+/// input can be made to show an existing one.
+priv fn public_source(show: freemix.engine.ShowState, input: freemix.engine.ShowInput) -> Option<freemix.protocol.WireInputId> {
+    let kind = input.saved_kind.clone()
+    let last: Option<freemix.types.InputId> = .None
+    for _ in 0..show.inputs.len() {
+        let .Some(.Alias { target, .. }) = kind else { break }
+        last = .Some(target)
+        let i = show.input_index(target)?
+        kind = show.inputs[i].saved_kind.clone()
+    }
+    if last is .Some(id) { .Some(snapshot_wire_input(id)) } else { .None }
 }
 
 priv fn public_input_update(show: freemix.engine.ShowState, id: freemix.types.InputId) -> Option<freemix.protocol.InputUpdate> {
@@ -143,6 +202,7 @@ priv fn public_catalogue_change(show: freemix.engine.ShowState, operation: freem
     match operation {
         .Categories => .Some(.Categories { categories: public_categories(show) }),
         .Remove => .Some(.Removed { inputs: inputs.map { id => snapshot_wire_input(id) } }),
+        .Look => .Some(.Updated { row: public_input_update(show, inputs.get_cloned(0)?)?, replaced: false }),
         .Replace => .Some(.Updated { row: public_input_update(show, inputs.get_cloned(0)?)?, replaced: true }),
         .Create | .Duplicate | .Import => {
             let rows: Vec<freemix.protocol.InputUpdate> = []

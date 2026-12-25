@@ -226,3 +226,9 @@ test "presentation input: CDATA in a deck is the title and the notes a person re
     slides[0].tree = std.text.replace(title_shape("OPEN"), "OPEN", "<![CDATA[never closed")
     assert (try pptx_deck(slides)).is_err()
 }
+
+test "hostile: a deck on macOS can neither open a connection nor look up a name" {
+    let words = wall_args(.Seatbelt)
+    assert words.len() == 3 && words[1] == "-p"
+    for rule in ["(deny network-outbound (remote ip))", "(deny network-bind (local ip))", "(deny network-outbound (literal \"/private/var/run/mDNSResponder\"))"] { assert words[2].contains(rule) }
+}

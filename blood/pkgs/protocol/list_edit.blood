@@ -39,6 +39,8 @@ pub enum ListEditOperation {
     Replace { item: u32, uri: str, title: Option<str> }
     Trim { item: u32, mark_in: u64, mark_out: Option<u64> }
     Rename { item: u32, title: Option<str> }
+    /// How the item comes in; none goes back to the list's transition.
+    Transition { item: u32, transition: Option<MediaListTransitionSpec> }
     Options { options: MediaListOptionsSpec }
     /// Cues an item. Live, and without an undo step.
     Select { item: u32 }
@@ -58,6 +60,7 @@ pub fn ListEditCommand.token(cmd: ListEditCommand) -> str {
         .Create { .. } => "media_list_create", .Insert { .. } => "media_list_insert", .ImportM3u { .. } => "media_list_import",
         .Remove { .. } => "media_list_remove", .Reorder { .. } => "media_list_reorder", .Replace { .. } => "media_list_replace",
         .Trim { .. } => "media_list_trim", .Rename { .. } => "media_list_rename", .Options { .. } => "media_list_options",
+        .Transition { .. } => "media_list_transition",
         .Select { .. } => "media_list_select",
     }
 }
@@ -131,6 +134,10 @@ pub fn ListEditCommand.validate(cmd: ListEditCommand) fails { WireError } {
             if !list_edit_id(item) { fail bad_list_edit("item") }
             if title is .Some(name) && !valid_label(name, MAX_MEDIA_LIST_TITLE_BYTES) { fail bad_list_edit("title") }
         },
+        .Transition { item, transition } => {
+            if !list_edit_id(item) { fail bad_list_edit("item") }
+            if transition is .Some(own) && !own.is_valid() { fail bad_list_edit("transition") }
+        },
         .Options { options } => if !options.transition.is_valid() { fail bad_list_edit("transition") },
         .Select { item } => if !list_edit_id(item) { fail bad_list_edit("item") },
     }
@@ -186,6 +193,8 @@ pub struct ListEditRow {
     pub length: Option<MediaListItemLength>
     /// From mark to mark, once known.
     pub played_ms: Option<u64>
+    /// How it comes in, if not as the list's options say.
+    @std.Json(omit_empty: true) pub transition: Option<MediaListTransitionSpec> = .None
 }
 
 /// Where the reader is in the active item, from mark to mark.
@@ -298,6 +307,7 @@ priv fn check_list_edit_sheet(sheet: ListEditSheet) fails { WireError } {
         if !valid_label(row.label, MAX_LIST_EDIT_URI_BYTES) { fail bad_list_edit("label") }
         if row.uri is .Some(uri) { check_list_edit_file(uri, row.title)? } else { check_list_edit_file("-", row.title)? }
         check_list_edit_marks(row.mark_in, row.mark_out)?
+        if row.transition is .Some(own) && !own.is_valid() { fail bad_list_edit("transition") }
         if row.length is .Some(length) && (!length.is_valid() || length.rate.num == 0 || length.rate.den == 0) { fail bad_list_edit("length") }
         if i > 0 && sheet.rows[i - 1].index >= row.index { fail bad_list_edit("rows") }
         for j in 0..i { if sheet.rows[j].item == row.item { fail bad_list_edit("rows") } }

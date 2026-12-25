@@ -43,11 +43,11 @@ priv const MIC_BOARD_AGAIN_MS: u64 = 4_000
 /// Longer than the session's own limit, so that the page hears it from there.
 priv const MIC_BOARD_WAIT_MS: u64 = 12_000
 
-/// The text fields, in reading order. The first five belong to the group and
+/// The text fields, in reading order. The first six belong to the group and
 /// the others to the chosen microphone.
-priv const MIC_BOARD_FIELDS: u64 = 7
-priv const MIC_BOARD_GROUP_FIELDS: u64 = 5
-priv const MIC_BOARD_WEIGHT: u64 = 5
+priv const MIC_BOARD_FIELDS: u64 = 8
+priv const MIC_BOARD_GROUP_FIELDS: u64 = 6
+priv const MIC_BOARD_WEIGHT: u64 = 6
 
 /// What the window's own session knows of the inputs. The padlocks here only
 /// explain; the server decides.
@@ -247,7 +247,8 @@ priv fn mic_board_saved(s: MicBoardState, number: u64, input: u64) -> Option<Vec
     let .Some(group) = mic_board_config(s).group(number) else { return .None }
     if input == 0 {
         return .Some([group.name.clone(), designer_decimal(group.response_us.to_i64(), 3), designer_decimal(group.hold_us.to_i64(), 3),
-            designer_decimal(group.threshold_millidb, 3), designer_decimal(group.priority_duck_millidb, 3)].to_vec())
+            designer_decimal(group.threshold_millidb, 3), designer_decimal(group.priority_duck_millidb, 3),
+            designer_decimal((group.attack_us ?? 0).to_i64(), 3)].to_vec())
     }
     for m in group.members {
         if m.input.value == input { return .Some([designer_decimal(m.weight_milli.to_i64(), 3), "${m.priority}"].to_vec()) }
@@ -320,6 +321,9 @@ priv fn mic_board_typed_group(group: freemix.protocol.MicDeskGroup, texts: Vec<s
     let .Some(hold) = mic_board_number(texts[2], 3, 0, 5_000_000) else { return .Err(freemix.ui.guide_text("Hold goes from 0 to 5000 ms.", "La retención va de 0 a 5000 ms.")) }
     let .Some(threshold) = mic_board_number(texts[3], 3, freemix.protocol.MIN_MIC_DESK_MILLIDB, 0) else { return .Err(freemix.ui.guide_text("The threshold goes from -96 to 0 dB.", "El umbral va de -96 a 0 dB.")) }
     let .Some(duck) = mic_board_number(texts[4], 3, freemix.protocol.MIN_MIC_DESK_MILLIDB, 0) else { return .Err(freemix.ui.guide_text("The priority duck goes from -96 to 0 dB.", "La atenuación por prioridad va de -96 a 0 dB.")) }
+    let .Some(attack) = mic_board_number(texts[5], 3, 0, 2_000_000) else { return .Err(freemix.ui.guide_text("Attack goes from 1 to 2000 ms, or is 0 for none.", "El ataque va de 1 a 2000 ms, o es 0 para no usarlo.")) }
+    if attack > 0 && attack < 1_000 { return .Err(freemix.ui.guide_text("Attack goes from 1 to 2000 ms, or is 0 for none.", "El ataque va de 1 a 2000 ms, o es 0 para no usarlo.")) }
+    next.attack_us = if attack == 0 { Option.None } else { Option.Some(attack.to_u64()) }
     next.response_us = response.to_u64()
     next.hold_us = hold.to_u64()
     next.threshold_millidb = threshold
@@ -549,7 +553,7 @@ priv fn mic_board_padlock(stage: MicBoardStage, old: freemix.protocol.MicDeskCon
 priv fn mic_board_wish(s: MicBoardState, config: freemix.protocol.MicDeskConfig, tag: i64) -> Result<freemix.protocol.MicDeskOperation, freemix.ui.GuideText> {
     if tag == MB_NEW {
         for number in 1..=freemix.protocol.MAX_MIC_DESK_GROUPS {
-            if config.group(number).is_none() { return .Ok(.SetGroup { group: freemix.protocol.MicDeskGroup { number, name: "Microphones ${number}" } }) }
+            if config.group(number).is_none() { return .Ok(.SetGroup { group: freemix.protocol.MicDeskGroup { number, name: "Microphones ${number}", attack_us: .Some(freemix.protocol.NEW_MIC_DESK_ATTACK_US) } }) }
         }
         return .Err(freemix.ui.guide_text("A show has at most 8 groups.", "Un proyecto tiene como máximo 8 grupos."))
     }

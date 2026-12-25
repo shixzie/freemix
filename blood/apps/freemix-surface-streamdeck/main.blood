@@ -1,0 +1,184 @@
+namespace freemix_surface_streamdeck
+
+// Holds one Stream Deck. The daemon speaks to it over stdin and stdout, as
+// over a MIDI cable, and starts it again when it ends. End of input puts the
+// maker's sign back on the keys and ends the program.
+
+priv const USAGE: str = "usage: freemix-surface-streamdeck list
+       freemix-surface-streamdeck run /dev/hidrawN
+       freemix-surface-streamdeck stand-in PRODUCT FROM-DEVICE TO-DEVICE
+       freemix-surface-streamdeck --version
+freemixd starts it by itself for a deck that its control surface file names.
+stand-in: the same reports over two named pipes, each after a letter (R, O or F) and its length in two bytes."
+
+/// Where distributions keep a plain sans-serif face. Without any, the built-in letters.
+priv const FONTS: [str; 7] = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+]
+
+priv const ALIVE_NS: u64 = 1_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    /// The daemon closed the line.
+    Done
+    /// The device went away or refused a report.
+    Device
+    Host
+}
+
+pub fn Ending.code(e: Ending) -> u8 { match e { .Done => 0, .Device => 3, .Host => 4 } }
+
+priv struct Key { color: freemix.streamdeck.DeckColor = .Dark, text: str = "", due: bool = true }
+
+pub struct Deck {
+    model: freemix.streamdeck.DeckModel
+    port: Port
+    input: freemix.streamdeck.DeckInput
+    orders: freemix.streamdeck.DeckOrders
+    painter: freemix.streamdeck.DeckPainter
+    keys: Vec<Key>
+    /// Where to look for the next key that is due, so that a busy one does not hold up the rest.
+    next: u64 = 0
+}
+
+pub fn Deck.new(model: freemix.streamdeck.DeckModel, move port: Port, move font: Vec<u8>) -> Deck {
+    Deck {
+        model, port: move port, input: freemix.streamdeck.DeckInput.new(model), orders: freemix.streamdeck.DeckOrders.new(model),
+        painter: freemix.streamdeck.DeckPainter.new(model, move font), keys: Vec.filled(model.keys(), Key {}),
+    }
+}
+
+/// Only the newest state of a key is ever drawn.
+priv fn Deck.order(mut d: Deck, order: freemix.streamdeck.DeckOrder) needs { std.os.Libc } fails { Ending } {
+    match order {
+        .Brightness { percent } => d.port.feature(freemix.streamdeck.deck_brightness(d.model, percent).view_of())?
+        .Color { key, color } => if d.keys[key].color != color { d.keys[key].color = color; d.keys[key].due = true }
+        .Words { key, text } => if d.keys[key].text != text { d.keys[key].text = text.clone(); d.keys[key].due = true }
+    }
+}
+
+/// Draws one key that is due. False when none is.
+priv fn Deck.draw(mut d: Deck) -> bool needs { std.os.Libc } fails { Ending } {
+    for i in 0..d.keys.len() {
+        let key = (d.next + i) % d.keys.len()
+        if !d.keys[key].due { continue }
+        d.keys[key].due = false
+        d.next = key + 1
+        let tile = d.painter.tile(d.keys[key].text, d.keys[key].color)
+        let picture = freemix.streamdeck.deck_picture(d.model, tile.view_of())
+        for report in freemix.streamdeck.deck_picture_reports(d.model, key, picture.view_of()) { d.port.output(report.view_of())? }
+        return true
+    }
+    false
+}
+
+/// Until the line or the device ends. Presses go before pictures.
+pub fn Deck.run(mut d: Deck) -> Ending needs { std.os.Libc, std.sys.Clock } {
+    let result: Result<(), Ending> = try {
+        let bytes: [u8; 4096] = [0u8; 4096]
+        let busy = true
+        let told: u64 = 0
+        while true {
+            let set = std.os.poll_batch(0, std.os.POLLIN)
+            set.items[1] = std.os.PollFd { fd: d.port.reads(), events: std.os.POLLIN, revents: 0 }
+            // lint-ignore silent_try_discard -- an interrupted wait marks nothing as ready, and the turn is taken again
+            let _ = try std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(2), if busy { 0 } else { 1_000 })
+            if set.items[1].revents != 0 {
+                for report in d.port.take()? {
+                    for event in d.input.feed(report.view_of()) { say(freemix.streamdeck.deck_event_bytes(event).view_of())? }
+                }
+            }
+            if set.items[0].revents != 0 {
+                let got = read_some(0, mut bytes) catch { _ => fail Ending.Host }
+                let .Some(count) = got else { fail Ending.Done }
+                for order in d.orders.feed(bytes[0..count]) { d.order(order)? }
+            }
+            busy = d.draw()?
+            // MIDI's own sign of life. A program that is stuck in a call to the device does not give it.
+            let now = std.sys.Clock.now()
+            if now.saturating_sub(told) >= ALIVE_NS { say([0xFEu8])?; told = now }
+        }
+    }
+    let why = match result { .Err(e) => e, .Ok(_) => Ending.Done }
+    // lint-ignore silent_try_discard -- the last act; a device that no longer takes it is gone anyway
+    if why != .Device { let _ = try d.port.feature(freemix.streamdeck.deck_reset(d.model).view_of()) }
+    d.port.close()
+    why
+}
+
+/// To the daemon.
+priv fn say(bytes: [u8]) needs { std.os.Libc } fails { Ending } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let sent = std.os.Libc.write(1, bytes[at..]) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail Ending.Host
+            }
+        }
+        if sent <= 0 { fail Ending.Host }
+        at += sent.to_u64()
+    }
+}
+
+priv fn font() -> Vec<u8> needs { std.sys.Fs } {
+    for path in FONTS { if std.sys.Fs.exists(path) ?? false { return std.sys.Fs.read(path) ?? [] } }
+    []
+}
+
+priv fn tell(line: str) needs { std.sys.Stdio } {
+    // lint-ignore silent_try_discard -- whoever closed the output of `list` has nowhere to be told
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${line}\n"))
+}
+
+priv fn list() needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+    let any = false
+    for row in freemix.raw_midi.hid_products(freemix.raw_midi.RawPlace {}, freemix.streamdeck.DECK_VENDOR) {
+        let .Some(model) = freemix.streamdeck.deck_model(row.product) else { continue }
+        any = true
+        let word: str = match (try open_node(row.path)) {
+            .Ok(fd) => {
+                std.os.close_quiet(std.os.from_raw(fd))
+                "ready"
+            }
+            .Err(e) => if e.code == 13 { "no permission to open it: give the daemon's user access with a udev rule" } else { "cannot be opened (error ${e.code})" }
+        }
+        tell("${row.path} ${model} \"${row.name}\": ${word}")
+    }
+    if any { return }
+    let known: Vec<str> = []
+    for model in freemix.streamdeck.DECK_MODELS { known.push("${model}") }
+    tell("no Stream Deck that this program knows is plugged in (${std.text.join(known, ", ")})")
+}
+
+priv fn finish(why: Ending) -> u8 needs { std.sys.Stdio } {
+    if why == .Device { std.sys.Stdio.eprintln("the Stream Deck went away or refused a report") }
+    why.code()
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--version" { return freemix.install.tell_version("freemix-surface-streamdeck", []) }
+    provide { std.os.Libc, std.sys.FsSys } {
+        if args.len() == 1 && args[0] == "list" { list(); return 0 }
+        if args.len() == 2 && args[0] == "run" {
+            let (port, model) = open_deck(args[1]) catch {
+                std.os.Errno { code } => { std.sys.Stdio.eprintln("cannot open ${args[1]} as a Stream Deck (error ${code})"); return 3 }
+            }
+            let deck = Deck.new(model, move port, font())
+            return finish(deck.run())
+        }
+        if args.len() == 4 && args[0] == "stand-in" {
+            let product: Option<u64> = try std.num.parse_u64(args[1])
+            let .Some(model) = freemix.streamdeck.deck_model((product ?? 0).to_u32()) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let port = open_pipes(args[2], args[3]) catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("cannot open the pipes (error ${code})"); return 3 } }
+            let deck = Deck.new(model, move port, font())
+            return finish(deck.run())
+        }
+    }
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}

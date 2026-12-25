@@ -63,7 +63,7 @@ test "agent audio: the catalogue is unique, granted and callable from a script" 
     let spaces: Vec<str> = ["mixer", "mic", "plugins"]
     let grants: Vec<str> = ["inspect", "audio", "edit", "plugins"]
     let reserved: Vec<str> = ["show", "revision", "key"]
-    assert specs.len() == 56
+    assert specs.len() == 61
     for i in 0..specs.len() {
         let s = specs[i]
         for j in 0..i { assert specs[j].path != s.path }
@@ -178,9 +178,14 @@ test "agent audio: microphone changes carry the fingerprint that was read" {
     let member = "{\"input\":\"5\",\"weight_milli\":1500,\"priority\":2,\"enabled\":true}"
     let group = "{\"fingerprint\":\"77\",\"group\":2,\"name\":\"Panel\",\"enabled\":true,\"response_us\":30000,\"hold_us\":300000,\"threshold_millidb\":-50000,\"priority_duck_millidb\":-20000,\"hold_last\":false,\"members\":[MEMBERS]}"
     let wire = freemix.protocol.MicDeskMember { input: aa_input(5), weight_milli: 1_500, priority: 2 }
-    let expected = freemix.protocol.MicDeskGroup { number: 2, name: "Panel", hold_last: false, members: [wire] }
+    let expected = freemix.protocol.MicDeskGroup { number: 2, name: "Panel", attack_us: .Some(5_000), hold_last: false, members: [wire] }
     assert aa_change("mic.set_group", group.replace("MEMBERS", member)) ==
+        .Some(.MicAutomix { operation: freemix.protocol.MicDeskCommand { fingerprint: 77, operation: .SetGroup { group: expected.clone() } } })
+    let slow = group.replace("MEMBERS", member).replace("\"hold_us\"", "\"attack_us\":0,\"hold_us\"")
+    expected.attack_us = .None
+    assert aa_change("mic.set_group", slow) ==
         .Some(.MicAutomix { operation: freemix.protocol.MicDeskCommand { fingerprint: 77, operation: .SetGroup { group: expected } } })
+    assert aa_refused("mic.set_group", slow.replace("\"attack_us\":0", "\"attack_us\":999")) == "invalid_argument"
     assert aa_refused("mic.set_group", group.replace("MEMBERS", "${member},${member}")) == "invalid_argument"
     assert aa_refused("mic.set_group", group.replace("MEMBERS", member.replace("\"5\"", "5"))) == "invalid_argument"
     assert aa_change("mic.assign", "{\"fingerprint\":\"0\",\"input\":\"5\",\"group\":2,\"weight_milli\":1500,\"priority\":2,\"enabled\":true}") ==

@@ -76,7 +76,7 @@ priv fn social_digits(text: str) -> bool {
 /// Facebook retires versions.
 priv fn social_graph_version(version: str) -> bool {
     if version.len() < 4 || version.len() > 8 || version.byte(0) != 'v' { return false }
-    let parts = std.text.split(version[1..].clone(), ".")
+    let parts = std.text.split(freemix.types.text_from(version, 1), ".")
     parts.len() == 2 && social_digits(parts[0].clone()) && social_digits(parts[1].clone())
 }
 
@@ -86,12 +86,12 @@ pub fn SocialPlace.valid(place: SocialPlace) -> bool {
     match place {
         .YouTube { live_chat_id } => social_word(live_chat_id, 256, "-_.=")
         .Bluesky { post } => post.starts_with("at://did:") && post.contains("/app.bsky.feed.post/")
-            && social_word(post[5..].clone(), 256, ":/.-_%")
+            && social_word(freemix.types.text_from(post, 5), 256, ":/.-_%")
         .Facebook { object, version } => social_word(object, 128, "_") && social_graph_version(version)
         .Twitch { channel, login } => social_word(channel, 25, "_") && social_word(login, 25, "_")
         .Irc { url, channel, nick } => url.starts_with("wss://") && url.len() <= 512 && !url.contains("@") && !url.contains("#")
             && channel.len() > 1 && (channel.starts_with("#") || channel.starts_with("&"))
-            && social_word(channel[1..].clone(), 63, "#-_.+") && social_word(nick, 30, "-_")
+            && social_word(freemix.types.text_from(channel, 1), 63, "#-_.+") && social_word(nick, 30, "-_")
         .ZoomFile { root, file } => root.starts_with("/") && !(file ?? "chat.txt").is_empty()
         .ZoomHook => true
     }
@@ -244,8 +244,8 @@ priv fn social_time(text: Option<str>, now: Timestamp) -> u64 {
     let zone = n > 5 && (given.byte(n - 5) == '+' || given.byte(n - 5) == '-')
     if zone { for i in n - 4..n { if given.byte(i) < '0' || given.byte(i) > '9' { zone = false } } }
     if zone {
-        let head: str = given[0..n - 2].clone()
-        let tail: str = given[n - 2..].clone()
+        let head: str = freemix.types.text_between(given, 0, n - 2)
+        let tail: str = freemix.types.text_from(given, n - 2)
         given = "${head}:${tail}"
     }
     let stamp = std.time.parse_rfc3339(given) catch { _ => return now.ms }

@@ -114,7 +114,7 @@ priv fn tpl_svg_error(why: str) -> TplSvgRead { TplSvgRead { why: why.clone() } 
 
 /// Reads a chosen file. A drawing that has too many objects for one change is
 /// added as a single element, if it fits.
-priv fn tpl_svg_open(path: str, width: u32, height: u32) -> TplSvgRead needs { std.sys.Fs } {
+priv fn tpl_svg_open(path: str, width: u32, height: u32) -> TplSvgRead needs { freemix.vetting.FileTrial, std.sys.Fs } {
     let first = std.sys.Fs.lstat(path) catch { _ => return tpl_svg_error(TPL_SVG_OPEN) }
     if first.kind != .File || first.len == 0 { return tpl_svg_error(TPL_SVG_OPEN) }
     if first.len > freemix.titles.MAX_SVG_FILE_BYTES { return tpl_svg_error(TPL_SVG_BIG) }
@@ -124,6 +124,7 @@ priv fn tpl_svg_open(path: str, width: u32, height: u32) -> TplSvgRead needs { s
     let bytes = std.bytes.Bytes.with_capacity(first.len)
     let count = std.sys.Fs.read_at(fd, 0, first.len, mut bytes) catch { _ => return tpl_svg_error(TPL_SVG_OPEN) }
     if count != first.len { return tpl_svg_error(TPL_SVG_OPEN) }
+    if freemix.vetting.FileTrial.refuse("svg", bytes.view_of()) is .Some(fault) { return tpl_svg_error(trial_words(fault)) }
     let read = tpl_svg_parts(bytes.view_of(), width, height)
     if read.why.is_empty() { read.name = tpl_svg_name(path) }
     read

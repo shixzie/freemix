@@ -1,6 +1,6 @@
 #!/bin/sh
 # Real telephones (baresip, linphonec, also behind kamailio) in the real daemon's show. Needs root, for a link that loses packets.
-#   FM_SIP_RUNS (3) times over; FM_SIP_STORIES: which ones, of `calls opus dial lossy flood party`, and `eight`, which measures
+#   FM_SIP_RUNS (3) times over; FM_SIP_STORIES: which ones, of `calls opus dial lossy keys flood party`, and `eight`, which measures
 . tools/e2e/web_lib.sh
 for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || { echo "FAIL $name is not built"; exit 1; }; done
 web_install ffmpeg ffmpeg

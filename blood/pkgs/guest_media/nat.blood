@@ -38,6 +38,9 @@ pub struct RtcReach {
     pub publics: Vec<freemix.network.WebrtcHostAddress> = []
     pub stun: Option<std.sys.SocketAddr> = .None
     pub turn: Option<RtcTurnServer> = .None
+    /// `NAME:PORT` of the same server's TLS listener, for guests whose network lets out nothing but HTTPS.
+    /// Their browsers check its certificate against the name.
+    pub turn_tls: Option<str> = .None
 }
 
 /// A server for the guest's own browser, as `RTCPeerConnection` takes it. No `Show`.
@@ -57,7 +60,7 @@ pub fn RtcReach.again(r: RtcReach) -> RtcReach {
         }
         turn = .Some(RtcTurnServer { at: t.at, tcp: t.tcp, account: move account })
     }
-    RtcReach { publics: r.publics.clone(), stun: r.stun, turn: move turn }
+    RtcReach { publics: r.publics.clone(), stun: r.stun, turn: move turn, turn_tls: r.turn_tls.clone() }
 }
 
 /// What guests are told to use. An account names nobody.
@@ -68,7 +71,9 @@ pub fn RtcReach.helpers(r: RtcReach, unix_s: u64) -> Vec<RtcHelper> {
         match server.account {
             .Shared { secret } => {
                 let a = freemix.network.turn_shared_account(secret, "guest", unix_s, HELPER_ACCOUNT_S)
-                out.push(RtcHelper { urls: ["turn:${server.at}?transport=udp", "turn:${server.at}?transport=tcp"], username: .Some(a.username), credential: .Some(a.password) })
+                let urls: Vec<str> = ["turn:${server.at}?transport=udp", "turn:${server.at}?transport=tcp"]
+                if r.turn_tls is .Some(name) { urls.push("turns:${name}?transport=tcp") }
+                out.push(RtcHelper { urls, username: .Some(a.username), credential: .Some(a.password) })
             }
             .Fixed { .. } => {}
         }
@@ -123,6 +128,15 @@ pub fn RtcWays.addresses(w: RtcWays) -> Vec<freemix.network.WebrtcHostAddress> {
     let out = w.reach.publics.clone()
     for c in w.stun { if c.mapped() is .Some(a) && !out.contains(nat_host(a)) { out.push(nat_host(a)) } }
     for c in w.relay { if c.relayed() is .Some(a) { out.push(nat_host(a)) } }
+    out
+}
+/// There are routers between the guests and us that have to be opened from here.
+pub fn RtcWays.outside(w: RtcWays) -> bool { w.reach.stun is .Some(_) || w.reach.turn is .Some(_) }
+/// Where our TURN server is, and the address it gave us: guests who use it too come from there.
+pub fn RtcWays.relays(w: RtcWays) -> Vec<freemix.network.RtcAddress> {
+    let out: Vec<freemix.network.RtcAddress> = []
+    if w.reach.turn is .Some(server) { out.push(rtc_address(server.at)) }
+    for c in w.relay { if c.relayed() is .Some(a) { out.push(a) } }
     out
 }
 /// How often a relay had to be asked for again.
@@ -254,6 +268,22 @@ pub fn RtcWays.close(mut w: RtcWays, fd: std.os.Fd, now_ms: u64) -> () needs { s
 pub fn rtc_socket(a: freemix.network.RtcAddress) -> std.sys.SocketAddr {
     if a.v6 { .V6 { ip: std.sys.Ipv6Addr { hi: a.hi, lo: a.lo }, port: a.port, scope_id: 0 } }
     else { .V4 { ip: std.sys.Ipv4Addr { addr: a.lo.to_u32() }, port: a.port } }
+}
+
+/// `NAME[:PORT]` of a TLS listener, with the port; 443 without one.
+pub fn rtc_turn_tls_name(text: str) -> Option<str> {
+    let parts = text.split(":")
+    if parts.len() > 2 || parts[0].is_empty() || parts[0].len() > 253 || parts[0].starts_with(".") || parts[0].starts_with("-") || !parts[0].contains(".") { return .None }
+    for i in 0..parts[0].len() {
+        let b = parts[0].byte(i)
+        if !(b >= 97 && b <= 122 || b >= 65 && b <= 90 || b >= 48 && b <= 57 || b == 45 || b == 46) { return .None }
+    }
+    let port: u64 = 443
+    if parts.len() == 2 {
+        let .Some(n) = (try std.num.parse_u64(parts[1])).ok() else { return .None }
+        port = n
+    }
+    if port == 0 || port > 65_535 { .None } else { .Some("${parts[0]}:${port}") }
 }
 
 /// `[udp:|tcp:]IP:PORT` of a TURN server.

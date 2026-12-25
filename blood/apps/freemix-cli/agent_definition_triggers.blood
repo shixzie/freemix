@@ -26,6 +26,7 @@ priv struct AdTrigger {
     frames: Option<u32> = .None
     clock: Option<str> = .None
     value_ms: Option<i64> = .None
+    key: Option<str> = .None
     shortcut: str
     enabled: bool
     delay_frames: u32
@@ -68,11 +69,12 @@ priv fn ad_trigger_rule_params() -> Vec<AgentParam> {
         agent_param("event", .Choice([
             "transition_in", "transition_out", "overlay_in", "overlay_out", "completed", "replay_completed", "playback_time",
             "playback_remaining", "countdown_completed", "countdown_time", "countdown_remaining",
-            "call_connected", "call_disconnected", "speaker_started", "speaker_stopped", "entered", "left",
-        ]), "What sets it off. The call events are about the guest whose voice the input carries, the speaker events about the one active speaker."),
+            "call_connected", "call_disconnected", "speaker_started", "speaker_stopped", "entered", "left", "key_pressed",
+        ]), "What sets it off. The call events are about the guest whose voice the input carries, the speaker events about the one active speaker, and key_pressed about a phone caller whose keys sip.keys allows."),
         agent_param("frames", .Int { low: 1, high: 4_294_967_295 }, "Only and always with playback_time and playback_remaining.", true),
         agent_param("clock", .Text { bytes: freemix.protocol.MAX_TRIGGER_EDIT_CLOCK_BYTES }, "Clock name from clocks.list. Only and always with the countdown events.", true),
         agent_param("valueMs", .Int { low: -far, high: far }, "Only and always with countdown_time, and with countdown_remaining, where it is above 0.", true),
+        agent_param("key", .Text { bytes: 1 }, "Only and always with key_pressed: the telephone key, 0 to 9, * or #.", true),
         agent_param("shortcut", .Id, "ID of the project shortcut it fires. The operator knows these. One that acts on the selected input acts on this rule's own input, also after the input was duplicated."),
         agent_param("enabled", .Flag, "Whether arming the input includes this rule."),
         agent_param("delayFrames", .Int { low: 0, high: most }, "Wait before firing. Default 0.", true),
@@ -135,10 +137,11 @@ priv fn ad_trigger_event(args: std.json.Value) -> freemix.protocol.TriggerEditEv
         "playback_time" | "playback_remaining" => ["frames"],
         "countdown_completed" => ["clock"],
         "countdown_time" | "countdown_remaining" => ["clock", "valueMs"],
+        "key_pressed" => ["key"],
         _ => [],
     }
     // A value the event would drop is a mistake, not a detail.
-    for name in ["frames", "clock", "valueMs"] { if agent_has(args, name) != takes.contains(name) { fail agent_bad(name) } }
+    for name in ["frames", "clock", "valueMs", "key"] { if agent_has(args, name) != takes.contains(name) { fail agent_bad(name) } }
     let far = freemix.protocol.MAX_TRIGGER_EDIT_CLOCK_MS
     match event {
         "transition_in" => .TransitionIn,
@@ -158,6 +161,7 @@ priv fn ad_trigger_event(args: std.json.Value) -> freemix.protocol.TriggerEditEv
         "speaker_stopped" => .SpeakerStopped,
         "entered" => .Entered { place: ad_trigger_named_place(args)? },
         "left" => .Left { place: ad_trigger_named_place(args)? },
+        "key_pressed" => .KeyPressed { key: agent_text(args, "key")? },
         _ => fail agent_bad("event"),
     }
 }
@@ -253,6 +257,10 @@ priv fn ad_trigger_row(row: freemix.protocol.TriggerEditRow) -> AdTrigger {
         .Left { place: at } => {
             out.event = "left"
             place = .Some(at)
+        },
+        .KeyPressed { key } => {
+            out.event = "key_pressed"
+            out.key = .Some(key.clone())
         },
     }
     match place {

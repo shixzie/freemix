@@ -135,11 +135,11 @@ priv fn hz_rtmp_uplink() -> Vec<u8> needs { std.test.Asserts } fails { RtmpSessi
     all
 }
 
-test "hostile: 6000 damaged RTMP publishers end by themselves or with a fault, in bounded memory" {
+test "hostile: 12000 damaged RTMP publishers end by themselves or with a fault, in bounded memory" {
     let m = HzMeter { state: 0x5eed_0001 }
     let whole = hz_rtmp_uplink()?
     let grants = rtmp_door_grants()
-    for _ in 0..6_000 {
+    for _ in 0..12_000 {
         // The hello is arbitrary bytes by design; the rest is what is parsed.
         let bytes = hz_bend(mut m, whole.view_of(), if hz_next(mut m, 16) == 0 { 0 } else { 3_073 })
         let piece = 1 + hz_next(mut m, 4_096)
@@ -155,7 +155,7 @@ test "hostile: 6000 damaged RTMP publishers end by themselves or with a fault, i
         }
         hz_end(mut m, !events.is_empty(), 8 * 1024 * 1024)
     }
-    hz_done(m, 300, 6_000)
+    hz_done(m, 300, 12_000)
 }
 
 test "hostile: 20000 damaged AMF commands and RTMP packets are read or refused" {
@@ -248,27 +248,27 @@ test "hostile: a guest with real keys cannot trap a session with sealed nonsense
     assert sent > 6_000 && s.ended() is .None
 }
 
-test "hostile: 4000 damaged guest offers are answered or refused" {
+test "hostile: 12000 damaged guest offers are answered or refused" {
     let m = HzMeter { state: 0x5eed_0005 }
     let offer = ws_offer(dtls_t_identity(9).fingerprint()?.format(), "actpass", "a=candidate:1 1 udp 2130706431 192.0.2.9 5000 typ host\r\n")
     assert (try ws_session(offer)).is_ok()
     let words: [str] = ["", "0", "4294967296", "18446744073709551616", "-1", "\r\n", "\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n", "a=mid:0\r\n", "a=ice-ufrag:x\r\n", "é", "\u{0}", " ", "255", "65536"]
-    for _ in 0..4_000 {
+    for _ in 0..12_000 {
         let text = hz_text(mut m, offer, words)
         hz_begin(mut m)
         let ok = (try ws_session(text)).is_ok()
         hz_end(mut m, ok, 8 * 1024 * 1024)
     }
-    hz_done(m, 200, 4_000)
+    hz_done(m, 200, 12_000)
 }
 
-test "hostile: 8000 damaged OMT streams and VMX pictures stay inside their frame limit" {
+test "hostile: 12000 damaged OMT streams and VMX pictures stay inside their frame limit" {
     let m = HzMeter { state: 0x5eed_0006 }
     let sound = OmtAudioFrame.new(48_000, [[0.5, -0.5], [0.25, 0.0]])?
     let stream: Vec<u8> = []
     for f in [OmtFrame.Metadata(OmtMetadataFrame.new(OMT_TALLY_BOTH)?), .Video(sim_picture(16, 8, 9)), .Audio(sound)] { stream.push_bytes(OmtFrame.encode(f)?.view_of()) }
     let samples = vmx_samples()
-    for round in 0..8_000u64 {
+    for round in 0..12_000u64 {
         let ok = false
         if round % 2 == 0 {
             let bytes = hz_bend(mut m, stream.view_of())
@@ -285,5 +285,5 @@ test "hostile: 8000 damaged OMT streams and VMX pictures stay inside their frame
         }
         hz_end(mut m, ok, 16 * 1024 * 1024)
     }
-    hz_done(m, 500, 8_000)
+    hz_done(m, 500, 12_000)
 }

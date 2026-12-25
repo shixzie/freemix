@@ -164,7 +164,7 @@ priv fn routing_receipt(token: str, revision: u64, json: bool, replayed: bool,
 
 priv fn local_routing(path: str, action: freemix.routing.Action, json: bool, expected: Option<u64>,
     key: Option<str>, following: [freemix.protocol.BankCommand])
-    -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     if action is .Bank(op) && op.action() != .Edit {
         return rehearse(path, op, following, expected, json)?
     }

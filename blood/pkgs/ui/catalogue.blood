@@ -1,10 +1,16 @@
 namespace freemix.ui
 
-priv fn ui_input(row: freemix.protocol.InputStatus, freeze: freemix.protocol.InputFreeze = .Live) -> UiInputEntry {
+priv fn ui_input(row: freemix.protocol.InputStatus, freeze: freemix.protocol.InputFreeze = .Live, delay: u32 = 0)
+    -> UiInputEntry {
     UiInputEntry {
         input: input_from_wire(row.input), name: row.name.clone(), movie: row.movie, lifecycle: row.lifecycle.clone(),
-        frozen: freeze != .Live, freeze,
+        frozen: freeze != .Live, freeze, delay,
     }
+}
+
+priv fn snapshot_delay(snapshot: freemix.protocol.SnapshotMessage, id: freemix.protocol.WireInputId) -> u32 {
+    for row in snapshot.input_video_delays { if row.input == id { return row.frames } }
+    0
 }
 
 /// The frozen inputs after `change`. A wire row has no freeze of its own, so
@@ -33,6 +39,14 @@ priv fn freeze_after(model: StudioModel, change: freemix.protocol.InputChange, i
     .Requested
 }
 
+/// A wire row has no delay of its own either.
+priv fn delay_after(model: StudioModel, change: freemix.protocol.InputChange, id: freemix.protocol.WireInputId) -> u32 {
+    if change is .Updated { row, .. } && row.row.input == id { return row.delay }
+    if change is .Added { rows, .. } { for item in rows { if item.row.input == id { return item.delay } } }
+    for row in model.inputs { if wire_input(row.input) == id { return row.delay } }
+    0
+}
+
 priv fn input_closed(model: StudioModel, input: freemix.types.InputId) -> bool {
     model.inputs.any { row => row.input == input && row.lifecycle.closed }
 }
@@ -45,7 +59,8 @@ priv fn install_catalogue(mut model: StudioModel, change: freemix.protocol.Input
         !model.playlist_status.references_exist(rows) { return false }
     let held = frozen_after(model, change)
     let inputs: Vec<UiInputEntry> = []
-    for row in rows { inputs.push(ui_input(row, freeze_after(model, change, row.input, held.contains(row.input)))) }
+    for row in rows { inputs.push(ui_input(row, freeze_after(model, change, row.input, held.contains(row.input)),
+        delay_after(model, change, row.input))) }
     for row in inputs { model.top_input = std.num.max<u64>(model.top_input, row.input.value) }
     model.inputs = move inputs
     if !valid_bank_view(model, model.secondary_mix_states, model.stingers) ||
@@ -84,7 +99,8 @@ priv fn queue_input_edit(model: StudioModel, operation: freemix.protocol.InputCo
     let targets: Vec<freemix.protocol.WireInputId> = match operation {
         .Duplicate { source, .. } => [source],
         .Rename { input, .. } | .Replace { input, .. } | .Color { input, .. } | .Category { input, .. } |
-        .Pause { input, .. } | .Close { input, .. } | .Freeze { input, .. } => [input],
+        .Pause { input, .. } | .Close { input, .. } | .Freeze { input, .. } |
+        .Look { input, .. } | .Delay { input, .. } | .Slides { input, .. } => [input],
         .Remove { inputs } | .Reorder { inputs } => inputs.clone(),
         _ => [],
     }

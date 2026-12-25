@@ -28,6 +28,7 @@ priv fn live_clip_spec(p: freemix.model.Project, config: freemix.daemon_argument
     -> Option<freemix.live_sink.SinkSpec> fails { MediaError } {
     let .Some(path) = launch.clips else { return .None }
     let spec = sink_spec(p, config, file_target(path, false, 1)?, 12_000, 192)
+    limit_sink(mut spec, p, .Replay)
     spec.recording = .Some(freemix.live_sink.RecordPlan { fallback: .None, minimum_free: SPACE_FLOOR })
     if (try freemix.live_sink.check_sink_spec(spec)).is_err() {
         fail MediaError { message: "live delay clips: invalid filename, picture size or frame rate" }

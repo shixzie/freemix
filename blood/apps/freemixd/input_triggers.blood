@@ -44,6 +44,13 @@ priv fn trigger_calls(live: MediaState, show: freemix.engine.ShowState) -> Vec<f
     out
 }
 
+/// Nothing for a guest whose voice is on no input.
+priv fn observe_trigger_key(mut core: freemix.control.ControlCore, live: MediaState, guest: u64, key: str) {
+    for call in trigger_calls(live, freemix.engine.authority_show_view(core.engine)) {
+        if call.call == guest { core.observe_trigger_key(call.input, call.generation, key) }
+    }
+}
+
 /// This tick's strip meters: after the fader, the mute and the gain sharing.
 /// None if the mixer failed.
 priv fn trigger_levels(live: MediaState, show: freemix.engine.ShowState) -> Option<Vec<freemix.engine.InputTriggerLevel>> {

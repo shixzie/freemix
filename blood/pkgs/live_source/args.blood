@@ -21,7 +21,7 @@ priv fn clean(s: str, limit: u64) -> bool {
 
 /// The protocols a URL may use, itself and through playlists or redirects; None refuses it.
 /// Credentials, queries and fragments are refused here: they belong in `Access`, which is private.
-priv fn protocols(url: str) -> Option<str> {
+priv fn protocols(url: str, web_proxy: Option<str> = .None) -> Option<str> {
     if !clean(url, 2048) || url.contains(" ") { return .None }
     if url.contains("@") || url.contains("?") || url.contains("#") { return .None }
     let at = std.text.find(url, "://") ?? 0
@@ -33,8 +33,11 @@ priv fn protocols(url: str) -> Option<str> {
     if scheme == "rtmps" { return .Some("rtmps,rtmp,tls,tcp") }
     if scheme == "srt" { return .Some("srt") }
     if scheme == "udp" { return .Some("udp") }
-    if scheme == "http" { return .Some("http,https,tls,tcp,crypto") }
-    if scheme == "https" { return .Some("https,tls,tcp,crypto") }
+    // TLS goes through a proxy only with `httpproxy`. A playlist can then name that itself and have FFmpeg
+    // send a bare CONNECT line past the proxy; it learns no answer.
+    let through = if web_proxy.is_some() { ",httpproxy" } else { "" }
+    if scheme == "http" { return .Some("http,https,tls,tcp,crypto${through}") }
+    if scheme == "https" { return .Some("https,tls,tcp,crypto${through}") }
     .None
 }
 
@@ -211,7 +214,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
             for a in more { args.push(a.clone()) }
         }
         .Url(url) => {
-            let .Some(allowed) = protocols(url) else { fail SourceError.InvalidSpec }
+            let .Some(allowed) = protocols(url, spec.web_proxy) else { fail SourceError.InvalidSpec }
             url_input(mut args, url, allowed, listed)
         }
     }
@@ -266,7 +269,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
 priv fn probe_args(clip: Clip) -> Vec<str> {
     [
         "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone(),
-        "-show_entries", "stream=index,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,height,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE:stream_side_data=displaymatrix:format=start_time,duration,format_name",
+        "-show_entries", "stream=index,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE:stream_side_data=displaymatrix:format=start_time,duration,format_name",
         "-of", "default=nw=1", "file:${clip.path}",
     ]
 }
@@ -281,7 +284,7 @@ priv const PROBE_END: str = "1000000000"
 priv fn watch_args(clip: Clip, from_us: u64) -> Vec<str> {
     let args: Vec<str> = ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone()]
     if from_us > 0 { pair(mut args, "-read_intervals", "${seconds(from_us)}%${PROBE_END}") }
-    pair(mut args, "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time:stream=index,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,height,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE:stream_side_data=displaymatrix:format=start_time,size,format_name")
+    pair(mut args, "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time:stream=index,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE:stream_side_data=displaymatrix:format=start_time,size,format_name")
     pair(mut args, "-of", "default=nw=1")
     args.push("file:${clip.path}")
     args
@@ -330,6 +333,14 @@ priv struct Streams {
     frame_rate: Option<freemix.types.FrameRate> = .None
     /// Set for a picture of more than 8 bits that can be handed over as it is.
     deep: Option<freemix.video.DeepSignal> = .None
+    /// The smallest format that holds it, for a picture without bars.
+    tight: Option<freemix.types.PixelFormat> = .None
+    /// As stored, before any turn. Zero when the probe does not say.
+    width: u64 = 0
+    height: u64 = 0
+    /// Shape of a pixel.
+    sar_num: u64 = 1
+    sar_den: u64 = 1
     /// Where the container and its chosen streams start.
     start_us: i64 = 0
     video_start_us: Option<i64> = .None
@@ -359,6 +370,14 @@ priv fn file_rate(text: str) -> Option<freemix.types.FrameRate> {
     .Some(freemix.types.FrameRate { num, den })
 }
 
+/// `N/A` and `0:1` count as square.
+priv fn pixel_shape(text: str) -> (u64, u64) {
+    let at = std.text.find(text, ":") ?? { return (1, 1) }
+    let num = std.num.parse_u64(text[..at]) ?? 0
+    let den = std.num.parse_u64(text[at + 1..]) ?? 0
+    if num == 0 || den == 0 || num > 1_000_000 || den > 1_000_000 { (1, 1) } else { (num, den) }
+}
+
 priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
     let out = Streams {}
     let pending = false
@@ -368,6 +387,8 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
     let order = Fields.Whole
     let rate: Option<freemix.types.FrameRate> = .None
     let tags = freemix.video.DeepTags {}
+    let width: u64 = 0
+    let sar: (u64, u64) = (1, 1)
     let shown = false
     let matrix: Vec<i64> = []
     let fine: Option<freemix.types.FrameRate> = .None
@@ -386,6 +407,8 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
             order = .Whole
             rate = .None
             tags = freemix.video.DeepTags {}
+            width = 0
+            sar = (1, 1)
             index = try std.num.parse_u64(line[6..])
             if stream is .Some(wanted) { selected = line == "index=${wanted}" }
         } else if line.starts_with("codec_type=") {
@@ -409,12 +432,21 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
                 out.uneven = uneven_rate(fine, rate)
                 out.video_start_us = began
                 out.deep = freemix.video.DeepSignal.of(tags)
+                out.tight = freemix.video.deep_tight(tags.pixel)
+                out.width = width
+                out.height = tags.height
+                out.sar_num = sar.0
+                out.sar_den = sar.1
             }
             out.video = true
             // Tags and side data follow.
             shown = index == out.video_index
         } else if line.starts_with("field_order=") {
             order = fields_of(line[12..])
+        } else if line.starts_with("width=") {
+            width = std.num.parse_u64(line[6..]) ?? 0
+        } else if line.starts_with("sample_aspect_ratio=") {
+            sar = pixel_shape(line[20..])
         } else if line.starts_with("height=") {
             tags.height = std.num.parse_u64(line[7..]) ?? 0
         } else if line.starts_with("pix_fmt=") {
@@ -551,6 +583,7 @@ priv fn check_spec(spec: SourceSpec) fails { SourceError } {
         }
         .Url(url) => {
             if protocols(url) is .None { fail SourceError.InvalidSpec }
+            if spec.web_proxy is .Some(p) && (!url.starts_with("http") || !visible(p, 2048) || !p.starts_with("http://")) { fail SourceError.InvalidSpec }
             if spec.access is .Some(a) && !access_fits(url, a) { fail SourceError.InvalidSpec }
             if spec.srt_listener && !url.starts_with("srt://") { fail SourceError.InvalidSpec }
         }

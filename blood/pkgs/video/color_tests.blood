@@ -1,5 +1,86 @@
 namespace freemix.video
 
+/// Converts tightly packed RGBA8 rows to planar I420 using `meta`'s matrix and
+/// range. Odd dimensions are supported with ceil-sized chroma planes; chroma
+/// is the rounded average over the covered 2x2 pixel block.
+priv fn rgba8_to_i420(rgba: [u8], width: u32, height: u32, meta: freemix.types.ColorMetadata) -> Vec<u8> fails { VideoError } {
+    validate_rgba_input(rgba, width, height)?
+    let matrix = color_matrix_of(meta)
+    let range = color_range_of(meta)
+    let (cw, ch) = chroma_size(width, height)
+    let luma_size = width.to_u64() * height.to_u64()
+    let out_len = luma_size + 2 * cw * ch
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let x: u64 = 0
+        while x < width.to_u64() {
+            let at = (y * width.to_u64() + x) * 4
+            let p = Rgba8 { r: rgba[at], g: rgba[at + 1], b: rgba[at + 2], a: rgba[at + 3] }
+            out[y * width.to_u64() + x] = rgb_to_yuv(p, matrix, range).y
+            x += 1
+        }
+        y += 1
+    }
+    let cy: u64 = 0
+    while cy < ch {
+        let cx: u64 = 0
+        while cx < cw {
+            let sum_u: u64 = 0
+            let sum_v: u64 = 0
+            let count: u64 = 0
+            let dy: u64 = 0
+            while dy < 2 {
+                let dx: u64 = 0
+                while dx < 2 {
+                    let px = cx * 2 + dx
+                    let py = cy * 2 + dy
+                    if px < width.to_u64() && py < height.to_u64() {
+                        let at = (py * width.to_u64() + px) * 4
+                        let p = Rgba8 { r: rgba[at], g: rgba[at + 1], b: rgba[at + 2], a: rgba[at + 3] }
+                        let yuv = rgb_to_yuv(p, matrix, range)
+                        sum_u += yuv.u.to_u64()
+                        sum_v += yuv.v.to_u64()
+                        count += 1
+                    }
+                    dx += 1
+                }
+                dy += 1
+            }
+            let idx = cy * cw + cx
+            out[luma_size + idx] = ((sum_u + count / 2) / count).to_u8()
+            out[luma_size + cw * ch + idx] = ((sum_v + count / 2) / count).to_u8()
+            cx += 1
+        }
+        cy += 1
+    }
+    out
+}
+
+/// `rgba8_to_nv12` one pixel at a time, as the product did it until it learned eight at once.
+priv fn rgba8_to_nv12_scalar(rgba: [u8], width: u32, height: u32, meta: freemix.types.ColorMetadata) -> Vec<u8> fails { VideoError } {
+    let i420 = rgba8_to_i420(rgba, width, height, meta)?
+    let (cw, ch) = chroma_size(width, height)
+    let luma_size = width.to_u64() * height.to_u64()
+    let out: Vec<u8> = Vec.filled(luma_size + 2 * cw * ch, 0u8)
+    for i in 0..luma_size {
+        out[i] = i420[i]
+    }
+    let plane = cw * ch
+    let c: u64 = 0
+    while c < plane {
+        out[luma_size + c * 2] = i420[luma_size + c]
+        out[luma_size + c * 2 + 1] = i420[luma_size + plane + c]
+        c += 1
+    }
+    out
+}
+
+priv fn frame_to_i420(frame: FrameBuffer, meta: freemix.types.ColorMetadata) -> Vec<u8> fails { VideoError } {
+    validate_frame_rgba(frame)?
+    rgba8_to_i420(frame.pixels, frame.width, frame.height, meta)?
+}
+
 test "bt709 limited fixed-point reference values" {
     let red = Rgba8.new(255, 0, 0, 255)
     let yuv = rgb_to_yuv(red, .Bt709, .Limited)

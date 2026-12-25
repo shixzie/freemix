@@ -9,6 +9,6 @@ Package {
         Dep { name: "freemix.process", allow_ffi: true }
     ]
     test_deps: [
-        Dep { name: "verify", source: .Blood }
+        Dep { name: "freemix.types" }
     ]
 }

@@ -2397,4 +2397,7 @@ pub enum WireInputSource {
     Scene { scene: WireSceneId }
     /// A source that this station admitted, by its number.
     Admitted { admission: u64 }
+    /// Another input of the show with a look of its own. Only a new input can
+    /// have it.
+    Virtual { input: WireInputId }
 }

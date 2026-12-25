@@ -8,13 +8,53 @@ namespace freemix.live_source
 // decoded. (The line about the stream itself is not enough: an HLS playlist is
 // read through the `movie` filter, and that loses the transfer curve there.)
 // No picture is taken from the pipe before that has been read.
+//
+// The format of the pipe has to be chosen before the stream is known. 4:2:0
+// without alpha takes 3 bytes a pixel instead of 8 and is what nearly every
+// stream has, so that is what a run asks for first. If the description then says
+// that the stream has more, or that the picture leaves bars, which are clear and
+// need alpha, the address is opened once more in the format that fits.
 
 /// Before `deep_label`: describes the first picture. `range=tv` keeps FFmpeg from converting, see `deep_label`.
 priv const DESCRIBE_FIRST: str = "split[seen][shown];[seen]trim=end_frame=1,showinfo=checksum=0,nullsink;[shown]setparams=range=tv,"
 
 /// How a stream is read until its line has been seen.
-priv fn url_signal(height: u64) -> freemix.video.DeepSignal {
-    url_tags("yuv420p10le", "", "", "", "", height)
+priv fn url_signal(height: u64, tight: Option<freemix.types.PixelFormat> = .None) -> freemix.video.DeepSignal {
+    let s = url_tags("yuv420p10le", "", "", "", "", height)
+    s.tight = tight
+    s
+}
+
+/// Runs of one address that may turn out to have asked for the wrong format.
+priv const FORM_TRIES: u64 = 2
+
+/// The format of the next run's pictures. None is 8 bytes a pixel, which holds everything.
+priv fn url_form(s: Source, c: Canvas) -> Option<freemix.types.PixelFormat> {
+    if s.form_tries >= FORM_TRIES || c.width % 2 == 1 || c.height % 2 == 1 { return .None }
+    if s.form_known { return s.form }
+    // On a canvas of another shape most streams have bars. A sender that calls us may not call twice.
+    if s.spec.srt_listener || c.width * 9 != c.height * 16 { .None } else { .Some(.P010) }
+}
+
+/// The smallest format for the picture that `showinfo` describes. 8 bits fit into 10.
+priv fn described_form(log: str, c: Canvas) -> Option<freemix.types.PixelFormat> {
+    let lines = std.text.split(log, "\n")
+    for line in lines {
+        if !line.starts_with("[Parsed_showinfo_") { continue }
+        let pixel = shown_word(line, "fmt:")
+        if pixel.len() == 0 { continue }
+        let size = std.text.split(shown_word(line, "s:"), "x")
+        if size.len() != 2 { return .None }
+        let shape = pixel_shape(shown_word(line, "sar:").replace("/", ":"))
+        let found = Streams { width: std.num.parse_u64(size[0]) ?? 0, height: std.num.parse_u64(size[1]) ?? 0, sar_num: shape.0, sar_den: shape.1, turn: .None }
+        if !fills(found, c) { return .None }
+        return match pixel {
+            "yuv420p" | "yuvj420p" | "nv12" => .Some(.P010)
+            "yuv422p" | "yuvj422p" | "nv16" => .Some(.P210)
+            _ => freemix.video.deep_tight(pixel)
+        }
+    }
+    .None
 }
 
 /// An unknown or odd coding is read as plain BT.709, as FFmpeg does in 8 bits.
@@ -65,13 +105,25 @@ priv fn shown_signal(pixel: str, height: u64, range: str, space: str, primaries:
     s
 }
 
-/// Reads the description once. Until then no picture of this run is taken from its pipe.
-priv fn learn_signal(mut s: Source, child: u64) needs { freemix.process.Processes } {
-    if !s.unread_line { return }
+/// Reads the description once. Until then no picture of this run is taken from its pipe. True when the
+/// pipe's format cannot carry the stream, and the address has to be opened again.
+priv fn learn_signal(mut s: Source, child: u64) -> bool needs { freemix.process.Processes } {
+    if !s.unread_line { return false }
     let tail = try freemix.process.Processes.stderr(child)
-    let .Ok(said) = tail else { return }
-    let .Some(signal) = described_signal(std.text.from_utf8_lossy(said.bytes.view_of())) else { return }
+    let .Ok(said) = tail else { return false }
+    let log = std.text.from_utf8_lossy(said.bytes.view_of())
+    let .Some(signal) = described_signal(log) else { return false }
+    if s.spec.video is .Some(c) && s.deep is .Some(asked) {
+        s.form_known = true
+        s.form = described_form(log, c)
+        if asked.tight.is_some() && asked.tight != s.form {
+            s.form_tries += 1
+            return true
+        }
+        signal.tight = asked.tight
+    }
     s.unread_line = false
     s.deep = .Some(signal)
     if s.marks.len() > 0 { s.marks[s.marks.len() - 1].deep = .Some(signal) }
+    false
 }

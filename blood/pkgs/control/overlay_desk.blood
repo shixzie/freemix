@@ -109,6 +109,7 @@ pub fn overlay_desk_plan(show: freemix.engine.ShowState, caller: freemix.ingress
         .Take { source, cut } => .Take { source: overlay_desk_model_source(source), cut },
         .Update { source } => .Update { source: overlay_desk_model_source(source) },
         .Off { cut } => .Off { cut },
+        .Preview { input } => .Preview { input: if input is .Some(next) { .Some(freemix.types.InputId { value: next.value }) } else { .None } },
         .Next { input } => .Next { input: freemix.types.InputId { value: input.value } },
         .Enqueue { source, at } => .Enqueue { source: overlay_desk_model_source(source),
             at: if at is .Some(to) { .Some(to.to_u64()) } else { .None } },
@@ -131,6 +132,7 @@ pub fn overlay_desk_audit(command: freemix.protocol.OverlayDeskCommand) -> str {
         .Take { source, cut } => head.push(",\"input\":${source.input.value},\"cut\":${cut}"),
         .Update { source } | .Enqueue { source, .. } => head.push(",\"input\":${source.input.value}"),
         .Off { cut } => head.push(",\"cut\":${cut}"),
+        .Preview { input } => if input is .Some(next) { head.push(",\"input\":${next.value}") },
         .Next { input } => head.push(",\"input\":${input.value}"),
         .Dequeue { place } => head.push(",\"input\":${place.input.value},\"at\":${place.at}"),
         .Move { place, to } => head.push(",\"input\":${place.input.value},\"at\":${place.at},\"to\":${to}"),
@@ -172,6 +174,7 @@ priv fn overlay_desk_channel(show: freemix.engine.ShowState, number: u8, ch: fre
         locked: show.project_locked || freemix.engine.overlay_desk_lock(show, number).is_some(),
         project_locked: if show.project_locked { .Some(true) } else { .None },
         outputs: overlay_inclusion_outputs(ch),
+        preview: if ch.preview is .Some(input) { .Some(overlay_desk_input(show, input)) } else { .None },
     }
 }
 
