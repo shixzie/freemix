@@ -407,3 +407,20 @@ Files: `types.blood`, `mixer.blood`, `gain_smoother.blood`, `ring_delay.blood`, 
 - Operator console over real `freemix.ui` `StudioModel` reducer (`update` -> gate check -> `emit`/`step.commands` -> HTTP routes via `StudioHttp` seam -> `StudioMsg.CommandResult` / `apply_server_message` reconciliation from `/api/status` snapshot; refused steps never hit HTTP). Commands: `preview <input>`/`select`, `cut`, `fade [ms]`, `transition <kind> [ms]`, `ftb [on|off]`, `overlay <1..8> <input|off>`, `status`, `role <r>`, `help`, `quit`/`exit` (EOF exits 0 cleanly). FTB uses `/api?Function=FadeToBlack` (accepts `OK` text or `Error:`).
 - Flags: `--url` (default `http://127.0.0.1:9000`), `--token`, `--role` (default operator), `--demo`/`--sim`, `--once "<cmd>"`, `--help`, `--version`. `StudioHttp` service with `StudioHttp.Live(move base)` (`needs { http.Client }` — uses `ClientFetchConfig { allow_http: true, allow_private_ips: true }` + `http.DnsLookup` for loopback HTTP!) and `StudioHttp.Memory` + `StudioHttpMemoryCtrl` for tests.
 - Verified binary at `/tmp/freemix-studio-blood` (~2.0 MB): `--demo` prints `demo verified: 12 HTTP calls, 4 accepted commands, 1 rejected command, 1 gate refusal, final rev 7` exit 0; live HTTP against stub verified Bearer + exact JSON bodies (`{"input":3}`, `{"expected_revision":null}`, `{"kind":"fade","duration_ms":1000,"input":null}`, `{"channel":2,"source":4,"active":true,"duration_ms":40}`).
+
+## State of the freeze of 25 December (commits `4ed56e06` and `fb48288b`)
+
+The tree was frozen at 00:36Z to put the work in a safe place; it is not a release gate. On exactly that tree, in Linux x64
+sandboxes with Blood 0.0.19:
+
+- `blood check` of every package and app: exit 0.
+- Tests of every package and app in one run: 8,567 picked, 8,554 passed, 7 failed, 6 refused. The 7 failures are all the 30 s
+  limit of a case while everything ran at once (six `freemix.network` hostile DTLS tests and one `freemix.live_source` deep URL
+  test); run alone right after, all 7 pass. The 6 refusals are the expected ones on Linux (three AppKit tests of `pkgs/desktop`,
+  three "host effects require native execution").
+- The daemon builds under the memory guard (`tools/e2e/mem_daemon.sh`): peak 9,488 MiB, limit 11,264.
+- `daemon_smoke`, `agent_smoke`, `mcp_smoke`, `catalogs_smoke`, `ws_control` and `daemon_modes` pass on programs built from it.
+- `freemix-verify check` and `deps` pass over 126 manifests; `coverage.md` equals `freemix-verify matrix`.
+
+Not run on it: the quality gate (red before the freeze with 15 to 17 findings), the real-daemon script set, and anything on
+Windows, macOS, arm64 hardware or a graphics card. The known faults are in the message of `4ed56e06`.
