@@ -3,7 +3,10 @@ import datetime
 import importlib.machinery
 import importlib.util
 import os
+import shutil
+import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -40,6 +43,15 @@ class Selection(unittest.TestCase):
         for file in ("package.lock", "tools/ci/plan.py"):
             why = self.names(file)[1]
             self.assertEqual(why["members"], why["of"])
+
+    def test_a_document_of_ci_does_not_select_everything(self):
+        self.assertEqual(self.names("tools/ci/README.md")[0], ["check", "quality"])
+
+    def test_heavy_steps_get_a_large_machine(self):
+        self.assertEqual(plan.size(plan.change(TREE, [], plan.pipeline("change"))[0]), "large")
+        for call, want in ((("test", ["apps/freemix-cli"]), "large"), (("test", ["-"]), "large"), (("test", ["pkgs/clock"]), "default"), (("script", ["tools/e2e/quality.sh"]), "large"),
+                           (("build", ["freemixd_main.main", "freemixd"]), "large"), (("check", ["-"]), "default")):
+            self.assertEqual(plan.size([fmci.verb("s", *call)]), want, call)
 
     def test_dependents_and_links_go_opposite_ways(self):
         found = {"a": ("pkgs/a", set()), "b": ("pkgs/b", {"a"}), "c": ("pkgs/c", {"b"}), "d": ("pkgs/d", set())}
@@ -130,6 +142,170 @@ class Order(unittest.TestCase):
         self.assertEqual(self.ran([dict(name="a", stop=True), dict(name="b")], fails=["a"]), (["+a", "-a"], ["b"]))
         steps = [dict(name="a", program="p"), dict(name="b", needs_programs=["p"], after=["a"]), dict(name="c")]
         self.assertEqual(self.ran(steps, fails=["a"]), (["+a", "-a", "+c", "-c"], ["b"]))
+
+
+class Outside(unittest.TestCase):
+    """A change from outside is data. Nothing in it may run on the computer that holds the key."""
+
+    def setUp(self):
+        self.top = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.top)
+        self.src, self.marker = os.path.join(self.top, "change"), os.path.join(self.top, "marker")
+        for folder, _, files in os.walk(TREE):
+            for name in files:
+                part = os.path.relpath(os.path.join(folder, name), TREE)
+                if name == "package.blood" or part in ("workspace.blood", "tools/package/programs.tsv", "tools/e2e/MANIFEST.tsv"):
+                    with open(os.path.join(TREE, part), encoding="utf-8") as file:
+                        self.write("blood/" + part, file.read())
+        self.git("init", "-q")
+        self.commit()
+        self.base = self.git("rev-parse", "HEAD").strip()
+
+    def write(self, name, text):
+        path = os.path.join(self.src, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as file:
+            file.write(text)
+
+    def git(self, *args):
+        return subprocess.run(["git", "--git-dir=" + self.src + "/.git", "--work-tree=" + self.src, "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                              check=True, capture_output=True, text=True, cwd=self.src).stdout
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "x")
+
+    def repository_in(self, folder):
+        """A folder of the change that git takes for a repository, whose config names a program."""
+        self.write("../bait", "#!/bin/sh\necho ran >>'%s'\n" % self.marker)
+        os.chmod(os.path.join(self.top, "bait"), 0o755)
+        self.write(folder + "/HEAD", "ref: refs/heads/x\n")
+        self.write(folder + "/objects/x", "")
+        self.write(folder + "/refs/x", "")
+        self.write(folder + "/config", "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = %s/bait\n[diff]\n\texternal = %s/bait\n" % (self.top, self.top))
+        self.commit()
+
+    def call(self, *args):
+        out, err, sys.stdout, sys.stderr = sys.stdout, sys.stderr, open(os.devnull, "w"), open(os.devnull, "w")
+        try:
+            return fmci.main([*args, "--src", self.src, "--base", self.base])
+        finally:
+            sys.stdout.close()
+            sys.stderr.close()
+            sys.stdout, sys.stderr = out, err
+
+    def test_a_repository_inside_the_change_is_never_obeyed(self):
+        self.repository_in("blood")
+        # The bait works: git that looks for a repository from this folder runs the program.
+        subprocess.run(["git", "-c", "safe.bareRepository=all", "-C", self.src + "/blood", "ls-files", "--others"], capture_output=True)
+        self.assertTrue(os.path.exists(self.marker), "the bait does not work with this git, so this test shows nothing")
+        os.remove(self.marker)
+        with self.subTest("the functions"):
+            try:
+                files = fmci.changed_files(self.src, self.base)
+                fmci.before(self.src, self.base, None, files + ["workspace.blood"])
+            except plan.Wrong:
+                files = None
+            self.assertFalse(os.path.exists(self.marker), "a program of the change ran")
+            self.assertEqual(files, ["HEAD", "config", "objects/x", "refs/x"])
+        with self.subTest("the whole way to the plan"):
+            self.assertEqual(self.call("plan"), 0)
+            self.assertFalse(os.path.exists(self.marker), "a program of the change ran")
+        with self.subTest("from outside"):
+            for command in ("plan", "change"):
+                with self.assertRaisesRegex(plan.Wrong, "looks like a git repository"):
+                    self.call(command, "--untrusted")
+            self.assertFalse(os.path.exists(self.marker), "a program of the change ran")
+
+    def test_what_looks_like_a_repository_is_refused_from_outside(self):
+        self.assertEqual(self.call("plan", "--untrusted"), 0)
+        for names in (("HEAD", "objects/x", "refs/x"), ("head", "Objects/x", "REFS/x"), ("HEAD", "commondir"), (".git",), (".GIT/x",)):
+            for name in names:
+                self.write("blood/pkgs/deep/er/" + name, "x")
+            with self.assertRaisesRegex(plan.Wrong, "looks like a git repository"):
+                fmci.refuse_repositories(self.src)
+            shutil.rmtree(self.src + "/blood/pkgs/deep")
+        fmci.refuse_repositories(self.src)
+        os.rename(self.src + "/.git", self.top + "/away")
+        with self.assertRaisesRegex(plan.Wrong, "not a folder"):
+            fmci.refuse_repositories(self.src)
+
+    def test_a_worktree_is_still_read(self):
+        self.write("blood/new.txt", "x")
+        self.git("worktree", "add", "-q", self.top + "/second", "HEAD")
+        with open(self.top + "/second/blood/other.txt", "w", encoding="utf-8") as file:
+            file.write("x")
+        self.assertEqual(fmci.changed_files(self.src, "HEAD"), ["new.txt"])
+        self.assertEqual(fmci.changed_files(self.top + "/second", "HEAD"), ["other.txt"])
+
+    def test_links_stay_links_and_lead_nowhere(self):
+        secret = os.path.join(self.top, "secret")
+        os.makedirs(secret)
+        for name in ("key", "package.blood"):
+            with open(os.path.join(secret, name), "w", encoding="utf-8") as file:
+                file.write('Package { name: "the secret" }')
+        os.symlink(secret + "/key", self.src + "/blood/one")
+        os.symlink(secret, self.src + "/blood/folder")
+        data = fmci.gzip.decompress(fmci.pack(self.src)[0])
+        self.assertNotIn(b"the secret", data)
+        with tarfile.open(fileobj=fmci.io.BytesIO(data)) as tar:
+            self.assertTrue(tar.getmember("blood/one").issym())
+            self.assertFalse([n for n in tar.getnames() if n.startswith("blood/folder/")])
+        os.symlink(secret, self.src + "/blood/pkgs/linked")
+        with self.assertRaisesRegex(plan.Wrong, "leads out of the tree"):
+            self.call("plan")
+        os.remove(self.src + "/blood/pkgs/linked")
+        os.remove(self.src + "/blood/tools/e2e/MANIFEST.tsv")
+        os.symlink(secret + "/key", self.src + "/blood/tools/e2e/MANIFEST.tsv")
+        with self.assertRaisesRegex(plan.Wrong, "leads out of the tree"):
+            self.call("plan")
+        os.rename(self.src + "/blood", self.top + "/real")
+        os.symlink(self.top + "/real", self.src + "/blood")
+        with self.assertRaisesRegex(plan.Wrong, "is a link"):
+            fmci.refuse_repositories(self.src)
+
+    def test_the_log_holds_no_command_for_the_runner(self):
+        for text in ("::set-env name=A::b", "x\r::add-mask::y", "  ::error::z", "##[error]q", "\x1b[31m"):
+            said = fmci.tame(text)
+            self.assertNotIn("::", said)
+            self.assertNotIn("##[", said)
+            self.assertNotRegex(said, r"[\r\x1b]")
+
+
+class Machines(unittest.TestCase):
+    def test_a_machine_that_was_given_is_used_and_never_stopped(self):
+        asked, old = [], (fmci.boat, fmci.GIVEN)
+        answers = {"cat ~/fm/image": "freemix-ci:7\n"}
+
+        def boat(*args, **_):
+            asked.append(args[0])
+            return dict(stdout=answers.get(args[-1], "READY\n"))
+
+        fmci.boat, fmci.GIVEN = boat, "bx_given"
+        try:
+            self.assertEqual(fmci.lease("large", 7, "s"), ("bx_given", False))
+            fmci.release("bx_given")
+            with self.assertRaises(fmci.Infra):   # Another image would judge with other tools.
+                fmci.lease("large", 8, "s")
+            with self.assertRaises(plan.Wrong):
+                fmci.lease("large", 7, "s", untrusted=True)
+            answers[fmci.PREPARE] = "NODOCKER\n"
+            with self.assertRaises(fmci.Infra):
+                fmci.lease("large", 7, "s")
+        finally:
+            fmci.boat, fmci.GIVEN = old
+        self.assertEqual(set(asked), {"exec"})
+
+    def test_machines_that_have_stopped_count_as_starts(self):
+        old, day = fmci.boat, fmci.time.strftime("%Y-%m-%d", fmci.time.gmtime())
+        stopped = [dict(id="bx_%d" % n, name="n", state="stopped", createdAt=day + "T00:00:00Z") for n in range(3)]
+        plenty = dict(planIncluded=dict(vmHoursRemaining=200, vmHours=555, periodEnd=day), starts=dict(day=dict(remaining=99)))
+        fmci.boat = lambda *args, **_: plenty if args[0] == "limits" else dict(sandboxes=stopped if "--all" in args else [])
+        try:
+            self.assertGreaterEqual(fmci.budget()["own_starts"], 3)
+            self.assertEqual(fmci.budget()["machines"], [])
+        finally:
+            fmci.boat = old
 
 
 class Reading(unittest.TestCase):

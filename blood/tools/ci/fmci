@@ -16,6 +16,7 @@
 
 SRC is a folder that holds blood/ (FM_SRC, or this tree). Runs are kept in FMCI_RUNS (default ~/.cache/freemix-ci).
 FMCI_MAX is the number of CI machines alive at once (default 2). FMCI_KEEP is how many seconds an idle machine stays (default 600).
+FMCI_MACHINE=ID runs on that machine, which must come from the pipeline's image: nothing is started, and it is neither stopped nor given a time limit.
 Exit: 0 green, 1 the change fails, 2 a wrong call, 4 the machine, the provider or the budget failed; 4 never means the change is good."""
 import datetime
 import gzip
@@ -39,6 +40,7 @@ sys.path.insert(0, HERE)
 import plan  # noqa: E402
 
 RUNS = os.environ.get("FMCI_RUNS") or os.path.expanduser("~/.cache/freemix-ci")
+GIVEN = os.environ.get("FMCI_MACHINE")
 MOST, KEEP = int(os.environ.get("FMCI_MAX", "2")), int(os.environ.get("FMCI_KEEP", "600"))
 RESERVE_HOURS, STARTS_A_DAY, LABEL = 80, 60, "project=freemix-ci"
 RATE = {"small": 0.5, "default": 1, "large": 2}
@@ -50,8 +52,13 @@ class Infra(Exception):
     """The machine, the provider or the budget: nothing about the change."""
 
 
+def tame(text):
+    """Text that may come from a change's code, for a log: no control characters, and nothing that GitHub's runner takes for a command (`::name::`, `##[name]`)."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]", "?", text).replace("::", ": :").replace("##[", "## [")
+
+
 def say(text):
-    print(text, file=sys.stderr, flush=True)
+    print(tame(text), file=sys.stderr, flush=True)
 
 
 def boat(*args, timeout=300, tries=1):
@@ -128,9 +135,47 @@ def differing(src, other):
     return sorted(n[len("blood/"):] for n in both[0].keys() | both[1].keys() if both[0].get(n) != both[1].get(n))
 
 
+def git(src, *args, text=True):
+    """Git for the repository in src/.git and no other. Git takes any folder with HEAD, objects and refs for a repository and obeys the `config` in it, which can name
+    a program to run; so it is never left to look for one below src, where the files are the change's."""
+    own = os.path.join(src, ".git")
+    if os.path.isfile(own) and not os.path.islink(own):   # A worktree: the file says where its repository is.
+        with open(own, encoding="utf-8") as file:
+            own = os.path.join(src, file.read().partition("gitdir:")[2].strip())
+    if not os.path.isdir(own):
+        raise plan.Wrong("%s is not the top of a git checkout; give --files or --base-src" % src)
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_EXTERNAL_DIFF")}
+    done = subprocess.run(["git", "--git-dir=" + os.path.abspath(own), "--work-tree=" + os.path.abspath(src), "-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false",
+                           "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never", *args], capture_output=True, cwd=src, env=dict(env, GIT_OPTIONAL_LOCKS="0"))
+    if done.returncode:
+        raise plan.Wrong("git %s: %s" % (args[0], done.stderr.decode("utf-8", "replace").strip()[:300]))
+    return done.stdout.decode("utf-8", "surrogateescape") if text else done.stdout
+
+
+def commit(src, base):
+    return git(src, "rev-parse", "--verify", "--end-of-options", base + "^{commit}").strip()
+
+
+def refuse_repositories(src):
+    """For a change from outside: nothing in it may look like a git repository, and its own .git is the folder that the checkout made."""
+    if not os.path.isdir(os.path.join(src, ".git")) or os.path.islink(os.path.join(src, ".git")):
+        raise plan.Wrong("%s/.git is not a folder; a change from outside is judged only as a checkout" % src)
+    if os.path.islink(os.path.join(src, "blood")):
+        raise plan.Wrong("blood/ is a link; this change is refused")
+    for folder, inside, files in os.walk(src):
+        if folder == src:
+            inside.remove(".git")
+        names = {n.lower() for n in inside + files}
+        if ".git" in names or ("head" in names and ({"objects", "refs"} <= names or "commondir" in names)):
+            raise plan.Wrong("%r looks like a git repository inside the change; this change is refused" % os.path.relpath(folder, src))
+
+
 def before(src, base, base_src, files):
     """A tar of the changed files as the base has them; a file that the base lacks is not in it."""
-    raw = io.BytesIO()
+    raw, known = io.BytesIO(), set()
+    if files and not base_src:
+        base = commit(src, base)
+        known = set(git(src, "ls-tree", "-r", "-z", "--name-only", base, "--", "blood/").split("\0"))
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.GNU_FORMAT) as tar:
         for name in files:
             if base_src:
@@ -139,11 +184,10 @@ def before(src, base, base_src, files):
                     continue
                 with open(path, "rb") as file:
                     body = file.read()
+            elif "blood/" + name in known:
+                body = git(src, "cat-file", "blob", "%s:blood/%s" % (base, name), text=False)
             else:
-                got = subprocess.run(["git", "-C", os.path.join(src, "blood"), "show", "%s:./%s" % (base, name)], capture_output=True)
-                if got.returncode:
-                    continue
-                body = got.stdout
+                continue
             info = tarfile.TarInfo("blood/" + name)
             info.size, info.mode = len(body), 0o755 if name == "tools/ci/fmci" else 0o644
             tar.addfile(info, io.BytesIO(body))
@@ -151,17 +195,20 @@ def before(src, base, base_src, files):
 
 
 def changed_files(src, base):
-    git = lambda *a: subprocess.run(["git", "-C", os.path.join(src, "blood"), *a], capture_output=True, text=True)
-    differ, new = git("diff", "--name-only", "--relative", base, "--", "."), git("ls-files", "--others", "--exclude-standard", "--", ".")
-    if differ.returncode or new.returncode:
-        raise plan.Wrong("cannot compare %s with %s; give --files: %s" % (src, base, (differ.stderr + new.stderr).strip()[:200]))
-    return sorted(set(differ.stdout.splitlines() + new.stdout.splitlines()))
+    differ = git(src, "diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", commit(src, base), "--", "blood/")
+    new = git(src, "ls-files", "--others", "--exclude-standard", "-z", "--", "blood/")
+    names = sorted({n[len("blood/"):] for n in (differ + new).split("\0") if n})
+    for name in names:
+        if not re.fullmatch(r"[^\x00-\x1f\x7f\ud800-\udfff]+", name):   # The build machine reads the list by lines.
+            raise plan.Wrong("a file name with control characters: %r" % name)
+    return names
 
 
 # ---- machines ----------------------------------------------------------------
 
 def machines():
-    return boat("list", "--label", LABEL, tries=3)["sandboxes"]
+    """All of them, the stopped ones too: they count as starts of their day."""
+    return boat("list", "--all", "--label", LABEL, tries=3)["sandboxes"]
 
 
 def alive(all_machines):
@@ -212,12 +259,21 @@ def prepare(machine):
     except Infra as error:
         said = str(error)
     if "READY" not in said:
-        boat("stop", machine)
-        raise Infra("machine %s cannot be used and was stopped: %s" % (machine, said.strip()[:300]))
+        if machine != GIVEN:
+            boat("stop", machine)
+        raise Infra("machine %s cannot be used%s: %s" % (machine, "" if machine == GIVEN else " and was stopped", said.strip()[:300]))
 
 
 def lease(kind, image, slot, untrusted=False):
     """A machine of the pool for this run: one that is idle, best the one that knows the slot, else a new one."""
+    if GIVEN:
+        if untrusted:
+            raise plan.Wrong("--untrusted needs a new machine; unset FMCI_MACHINE")
+        if on(GIVEN, "cat ~/fm/image").strip() != "freemix-ci:%s" % image:
+            raise Infra("machine %s is not from image %s" % (GIVEN, image))
+        prepare(GIVEN)
+        say("machine %s, as told" % GIVEN)
+        return GIVEN, False   # Two runs on it wait for each other: see onhost.py.
     small_enough = [] if untrusted else [m for m in alive(machines()) if m["labels"].get("role") == "pool" and m["labels"].get("image") == str(image)
                     and (kind != "large" or m["type"] == "large") and m["state"] in ("ready", "idle", "running")]
     owner = secrets.token_hex(4)
@@ -251,6 +307,8 @@ def lease(kind, image, slot, untrusted=False):
 
 
 def release(machine, untrusted=False):
+    if machine == GIVEN:
+        return
     try:
         if untrusted:
             boat("delete", machine, "--yes")
@@ -286,7 +344,7 @@ def execute(kind, slot, src, steps, image, once=False, why=None, minutes=None, u
         with open(os.path.join(folder, "base.tgz"), "wb") as file:
             file.write(base[1])
     begin, machine, lines, trouble = time.time(), None, [], ""
-    size = "large" if any(s.get("program") == "freemixd" or "freemixd" in " ".join(s["argv"]) for s in steps) else "default"
+    size = plan.size(steps)
     say("run %s, tree %s, %d steps" % (run, tree[:12], len(steps)))
     try:
         machine, _ = lease(size, image, slot, untrusted)
@@ -372,7 +430,12 @@ def fetch(machine, there, folder, results):
     if not results:
         return
     on(machine, "cd %s && tar czf logs.tgz logs" % there)
+    for r in results:
+        if not all(re.fullmatch(r"logs/[A-Za-z0-9_.-]+\.log", l) for l in (r.get("log"), r.get("base_log")) if l):
+            raise Infra("the machine names a log outside the run's folder")
     size = int(on(machine, "stat -c %%s %s/logs.tgz" % there))
+    if size > 100 * 2**20:
+        raise Infra("the logs are larger than 100 MiB")
     data = b""
     import base64
     while len(data) < size:   # In pieces, because a command's output is cut at some length; commands work on a closed machine.
@@ -382,7 +445,7 @@ def fetch(machine, there, folder, results):
         data += part
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         for member in tar.getmembers():
-            if member.isreg() and re.fullmatch(r"logs/[A-Za-z0-9_.-]+\.log", member.name):
+            if member.isreg() and member.size <= 200 * 2**20 and re.fullmatch(r"logs/[A-Za-z0-9_.-]+\.log", member.name):
                 body = tar.extractfile(member).read()
                 with open(os.path.join(folder, member.name), "wb") as file:
                     file.write(body)
@@ -433,7 +496,7 @@ def screen(report):
         out += ["  %s: %s, until %s: %s" % (n, q["owner"], q["until"], q["reason"]) for n, q in sorted(report["quarantine"].items())]
     else:
         out.append("QUARANTINE: empty")
-    return "\n".join(out)
+    return tame("\n".join(out))
 
 
 # ---- commands ----------------------------------------------------------------
@@ -523,13 +586,16 @@ def main(args):
     what = rest[0]
     if what in ("plan", "change") and len(rest) == 1:
         conf = plan.pipeline("change")
+        if opt["untrusted"]:
+            refuse_repositories(opt["src"])   # Before any git command.
         files = [f for f in opt["files"].split(",") if f] if opt["files"] is not None else differing(opt["src"], opt["base_src"]) if opt["base_src"] else changed_files(opt["src"], opt["base"])
         steps, why = plan.change(os.path.join(opt["src"], "blood"), files, conf)
         if what == "plan":
             show(dict(why=why, steps=steps), "%d files, changed: %s\ntests of %d of %d packages\n%s" % (
                 why["files"], ", ".join(why["changed"]) or "no package", why["members"], why["of"], "\n".join("  " + s["name"] for s in steps)))
             return 0
-        report = execute("change", "change", opt["src"], steps, conf["image"], why=why, minutes=conf["minutes"], untrusted=opt["untrusted"], base=(files, before(opt["src"], opt["base"], opt["base_src"], files)) if files else None)
+        report = execute("change", "change", opt["src"], steps, conf["image"], why=why, minutes=conf["minutes"], untrusted=opt["untrusted"],
+                         base=(files, before(opt["src"], opt["base"], opt["base_src"], files)))   # Without a changed file too: what is red then is red in the base.
         show(report, screen(report))
         return report["exit"]
     if what == "budget" and len(rest) == 1:

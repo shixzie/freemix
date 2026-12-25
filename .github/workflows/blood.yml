@@ -1,8 +1,7 @@
 # CI for the Blood tree: one small job drives `fmci` (blood/tools/ci), which builds and tests a change on a pool of boat machines.
 #
-# IT NEEDS SETTING UP ONCE by the repository's owner, or every run fails at "The boat command line" (steps: blood/tools/ci/README.md):
-#   a boat API key as the secret BOAT_API_KEY of two environments, `freemix-ci` and `freemix-ci-outside` (the second with a required
-#   reviewer), both limited to the default branch.
+# IT NEEDS SETTING UP ONCE by the repository's owner: blood/tools/ci/README.md, "Switching the workflow on". Until then every run ends at
+# "The boat command line" with "BOAT_API_KEY is empty".
 #
 # WHERE THE JOB ITSELF RUNS is one line, `runs-on` below:
 #   ubuntu-latest   the default: GitHub's own runner, free for a public repository.
@@ -10,7 +9,7 @@
 # Without an edit: set the repository variable FMCI_DISPATCHER to the other name.
 #
 # pull_request_target takes this file, fmci and the pipelines from the default branch, never from the change. The change is checked out as data beside
-# it: this job packs its files and runs nothing of it. Its code runs only on the build machine, which holds no login and no key.
+# it: this job packs its files and runs nothing of it (blood/tools/ci/README.md, "Pull requests from forks", has the threats and what stands against each). Its code runs only on the build machine, which holds no login and no key.
 name: Blood
 on:
   pull_request_target:
@@ -36,10 +35,16 @@ jobs:
       OUTSIDE: ${{ github.event_name != 'workflow_dispatch' && github.event.pull_request.head.repo.full_name != github.repository }}
       FMCI_RUNS: ${{ github.workspace }}/runs
       FMCI_MAX: "8"
+      # Git obeys the config of any repository it finds, and a change can hold files that look like one. With this, git uses only repositories that are named to it
+      # or that lie in a folder called .git, which no commit can hold.
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: safe.bareRepository
+      GIT_CONFIG_VALUE_0: explicit
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: base
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,22 +53,46 @@ jobs:
           path: change
           fetch-depth: 0
           persist-credentials: false
+          # Without this the action refuses a fork. The files are only packed and compared here; no step of this job runs any of them.
+          allow-unsafe-pr-checkout: true
       - name: The boat command line
         env:
           BOAT_API_KEY: ${{ secrets.BOAT_API_KEY }}
+          BOAT_NO_UPDATE: "1"
         run: |
+          if [ -z "$BOAT_API_KEY" ]; then
+            echo "::error title=CI is not set up::BOAT_API_KEY is empty: the environment of this job has no such secret. Nothing was started and nothing was judged. See blood/tools/ci/README.md, Switching the workflow on."
+            exit 1
+          fi
           if ! command -v boat >/dev/null; then
             mkdir -p "$HOME/.local/bin"
             curl -fsSL --retry 5 -o "$HOME/.local/bin/boat" "https://boat.dev/api/boat/cli/download?platform=linux-x64&channel=prod"
             chmod +x "$HOME/.local/bin/boat"; echo "$HOME/.local/bin" >>"$GITHUB_PATH"; export PATH="$HOME/.local/bin:$PATH"
           fi
-          printf '%s' "$BOAT_API_KEY" | boat login --key-stdin --json >/dev/null
+          printf '%s' "$BOAT_API_KEY" | boat login --key-stdin --json >login.txt || {
+            echo "::error title=The boat key is refused::$(tail -n 1 login.txt) A key that ended or was revoked: make a new one, see blood/tools/ci/README.md."; exit 1; }
+          rm -f login.txt
       - name: Judge the change
         run: |
-          since=$(git -C change merge-base HEAD "$(git -C base rev-parse HEAD)") || { echo "the change has no common commit with the default branch"; exit 2; }
-          code=0
+          of() { git --git-dir="$GITHUB_WORKSPACE/$1/.git" --work-tree="$GITHUB_WORKSPACE/$1" -c core.hooksPath=/dev/null -c core.fsmonitor=false "${@:2}"; }
+          tip=$(of base rev-parse HEAD)
+          of change fetch -q --no-tags "$GITHUB_WORKSPACE/base" HEAD   # A fork may be behind and not know the tip.
+          since=$(of change merge-base HEAD "$tip") || { echo "::error::the change has no common commit with the default branch"; exit 2; }
+          # A commit that is already on the default branch is judged against the one before it.
+          [ "$since" != "$(of change rev-parse HEAD)" ] || since=$(of change rev-parse HEAD^)
+          # What follows can hold text that the change's code printed. Between these two lines the runner takes no line for a command. The word is random and
+          # new for each part, so that nobody can write the second line.
+          word() { od -An -N20 -tx1 /dev/urandom | tr -d ' \n'; }
+          code=0; stop=$(word); echo "::stop-commands::$stop"
           python3 base/blood/tools/ci/fmci change --src "$GITHUB_WORKSPACE/change" --base "$since" $([ "$OUTSIDE" = false ] || echo --untrusted) >report.txt || code=$?
-          { echo '```'; tr -d '`' <report.txt; echo '```'; } | tee "$GITHUB_STEP_SUMMARY" >comment.md
+          echo; echo "::$stop::"
+          stop=$(word); echo "::stop-commands::$stop"; cat report.txt; echo; echo "::$stop::"
+          # Without its backticks the text cannot end the fence (tildes do not close a fence of backticks). GitHub takes 65,536 characters.
+          python3 -I -c 'import sys
+          text = sys.stdin.read().replace("`", "") or "Nothing was judged: the reason is in the log of this job, under Judge the change."
+          if len(text) > 60000: text = text[:60000] + "\n... CUT HERE: the rest is in report.txt of the artifact `runs`.".replace("`", "")
+          print("```\n" + text.rstrip("\n") + "\n```")' <report.txt >comment.md
+          cat comment.md >>"$GITHUB_STEP_SUMMARY"
           exit "$code"
       - name: One comment, kept up to date
         if: always() && github.event_name == 'pull_request_target' && hashFiles('comment.md') != ''

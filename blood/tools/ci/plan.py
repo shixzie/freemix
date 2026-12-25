@@ -19,11 +19,18 @@ class Wrong(Exception):
     pass
 
 
+def inside(tree, path):
+    """The path, if it leads to a file of this tree. A change can hold links; none may lead the dispatcher to a file of its own machine."""
+    if not os.path.realpath(path).startswith(os.path.realpath(tree) + os.sep):
+        raise Wrong("%s leads out of the tree" % os.path.relpath(path, tree))
+    return path
+
+
 def packages(tree):
     """name -> (folder, names it depends on, for tests too), for every package and program of the workspace."""
     found = {}
     for path in sorted(glob.glob(os.path.join(tree, "pkgs/*/package.blood")) + glob.glob(os.path.join(tree, "apps/*/package.blood"))):
-        with open(path, encoding="utf-8") as file:
+        with open(inside(tree, path), encoding="utf-8") as file:
             text = re.sub(r"//[^\n]*", "", file.read())
         name = NAME.search(text)
         if not name:
@@ -88,14 +95,14 @@ def change(tree, files, conf):
     """The steps for these changed files (paths below blood/), and why."""
     found = packages(tree)
     folders = {folder: name for name, (folder, _) in found.items()}
-    everything = [f for f in files if any(f == e or (e.endswith("/") and f.startswith(e)) for e in conf["everything"])]
+    everything = [f for f in files if not f.endswith(".md") and any(f == e or (e.endswith("/") and f.startswith(e)) for e in conf["everything"])]
     changed = {folders["/".join(f.split("/")[:2])] for f in files if "/".join(f.split("/")[:2]) in folders}
     changed = set(found) if everything else changed
     reached = dependents(found, changed)
     members = sorted(found[n][0] for n in reached)
     steps = [dict(name="check", kind="check", argv=["blood", "check"], limit=900, weight=WEIGHT["check"], stop=True)]
-    entries = {r[0]: r[1] for r in table(os.path.join(tree, "tools/package/programs.tsv"), 2)}
-    rows = {r[0]: r for r in table(os.path.join(tree, "tools/e2e/MANIFEST.tsv"), 7)}
+    entries = {r[0]: r[1] for r in table(inside(tree, os.path.join(tree, "tools/package/programs.tsv")), 2)}
+    rows = {r[0]: r for r in table(inside(tree, os.path.join(tree, "tools/e2e/MANIFEST.tsv")), 7)}
     scripts = [s for s in conf["smoke"]]
     # A changed script runs too, if these programs are all it needs and it does not have to be alone on its machine.
     for f in files:
@@ -131,6 +138,13 @@ def change(tree, files, conf):
     return steps, why
 
 
+def size(steps):
+    """The machine these steps need. A `default` one has 8 GB; the quality gate alone takes 7.3 and would swap there."""
+    heavy = lambda s: s.get("weight", 0) > 6144 or "freemixd" in " ".join(s["argv"]) or "quality.sh" in " ".join(s["argv"]) or SUITES & set(s.get("members", []))
+    whole = lambda s: s["kind"] == "test" and not s.get("members")
+    return "large" if any(heavy(s) or whole(s) for s in steps) else "default"
+
+
 def program_of(found, program):
     """The package in apps/PROGRAM."""
     return next((n for n, (folder, _) in found.items() if folder == "apps/" + program), None)
@@ -138,7 +152,7 @@ def program_of(found, program):
 
 def script_step(row):
     name = row[0].split()
-    return dict(name=row[0], kind="script", argv=["sh", "tools/e2e/" + name[0]] + name[1:], limit=max(300, 3 * int(row[3])),
+    return dict(name=row[0], kind="script", argv=["sh", "tools/e2e/" + name[0]] + name[1:], limit=min(3600, max(300, 3 * int(row[3]))),
                 weight=WEIGHT["script"], db="none " + row[0], after=["freemixd, mem_daemon.sh"] + ["build " + p for p in row[1].split(",")],
                 again=row[5] != "persistence", needs_programs=[] if row[1] == "-" else row[1].split(","))
 
