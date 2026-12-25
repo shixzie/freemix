@@ -138,12 +138,11 @@ pub fn apply_fade_to_black_opaque(plan: FadeToBlackPlan, mut data: [u8], pixels:
             } else {
                 let px = pixel_at(data, offset)
                 let black = Rgba8.new(0, 0, 0, 255)
-                let amount = 255u8 - gain
                 set_pixel_at(mut data, offset, Rgba8.new(
-                    lerp_u8(px.r, black.r, amount),
-                    lerp_u8(px.g, black.g, amount),
-                    lerp_u8(px.b, black.b, amount),
-                    lerp_u8(px.a, black.a, amount),
+                    lerp_u8(px.r, black.r, gain),
+                    lerp_u8(px.g, black.g, gain),
+                    lerp_u8(px.b, black.b, gain),
+                    lerp_u8(px.a, black.a, gain),
                 ))
             }
         }

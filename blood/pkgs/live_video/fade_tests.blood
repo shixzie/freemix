@@ -1,0 +1,28 @@
+namespace freemix.live_video
+
+test "fade to black: the picture darkens steadily from live to black, never the other way" {
+    let show = test_show()
+    let project = freemix.model.Project {}
+    let cache = Cache.new()
+    show.switcher.mixes[0].program = .Input(freemix.switcher.input(3))
+    let live = render(mut cache, show, project, [], .Program, 64, 32)?
+    // A black picture fades well in either direction.
+    assert live.data[0].to_u64() + live.data[1].to_u64() + live.data[2].to_u64() > 150
+    let before = live.data.clone()
+    // Every other test looks at the middle and the ends, where a fade that runs backwards looks right.
+    for step in 1..=16 {
+        let position = (freemix.switcher.FADE_TO_BLACK_DENOMINATOR.to_u64() * step / 16).to_u32()
+        show.switcher.mixes[0].fade_to_black.position = position
+        let now = render(mut cache, show, project, [], .Program, 64, 32)?
+        for i in 0..now.data.len() / 4 {
+            for k in 0..3 {
+                let at = i * 4 + k
+                assert now.data[at] <= before[at]
+                let want = live.data[at].to_i64() * (16 - step.to_i64()) / 16
+                assert std.i64.abs(now.data[at].to_i64() - want) <= 2
+            }
+            assert now.data[i * 4 + 3] == 255
+        }
+        before = now.data
+    }
+}
