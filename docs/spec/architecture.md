@@ -205,13 +205,15 @@ cache. Each overflow policy is declared in the graph plan and counted.
   does not exist, and nothing has run on a real graphics card
   ([gpu-and-rendering.md](gpu-and-rendering.md)).
 - **The journal is written on the thread that runs the show.** A disk that stalls
-  stalls the picture. The recorder also writes there.
+  under the journal stalls the picture. Recordings are written by disk workers of
+  their own.
 - **There is no graph compiler in the daemon that chooses GPU memory or shared
   surfaces.** Pictures are copied through main memory.
 - **Workers draw rows of a picture in parallel.** They may touch pixels only. The
   effects system of Blood refuses a worker that could reach a device or a window.
 - **Browser pages are HTML with JavaScript**, served by `freemixd`. `freemix.webui`
-  is a model of a web client in WebAssembly. No page uses it.
+  is a model of a web client in WebAssembly. No page loads that module; the live tally
+  page takes its markup and script from the package.
 - **Studio is AppKit on macOS.** Its state is in packages without a toolkit:
   `freemix.ui` for gates and drafts, `freemix.studio_admin` for sessions with the
   daemon, `freemix.studio` for starting and watching the daemon. `freemix.desktop`

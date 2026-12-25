@@ -238,9 +238,10 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
 - **Replay** stores uncompressed RGBA8 and stereo sound, in one folder for all
   cameras. The separate storage roots and four audio channels of section 8 are
   missing. Eight cameras at once were not measured.
-- **Recording** survived 200 simulated power cuts on ext4. The recorder writes on the
-  show's thread: when only the recording disk stalled, the show stood still for up to
-  1.49 s.
+- **Recording** survived 200 simulated power cuts on ext4. Recordings are
+  written by disk workers, not on the show's thread. Before that change a stalled
+  recording disk held the show for up to 1.49 s; the stall has not been measured
+  again since.
 - **Network cameras** can be recorded as they arrive (H.264). OMT cannot, because its
   pictures fit no standard file.
 
