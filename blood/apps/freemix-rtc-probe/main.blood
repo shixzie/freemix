@@ -6,7 +6,7 @@ namespace freemix_rtc_probe
 // test pattern and tone, `studio` does both. `lobby` is the whole guest path, see `lobby.blood`.
 
 
-priv const USAGE: str = "usage: freemix-rtc-probe --http PORT [--mode echo|decode|source|studio|lobby|agreement] [--script PATH] [--codec vp8|h264] [--drop-in PERCENT] [--drop-out PERCENT] [--seconds N] [--show-sdp]"
+priv const USAGE: str = "usage: freemix-rtc-probe --http PORT [--mode echo|decode|source|studio|lobby|agreement|climb] [--script PATH] [--codec vp8|h264] [--drop-in PERCENT] [--drop-out PERCENT] [--seconds N] [--show-sdp]"
 
 @derive(Eq)
 priv struct Options {
@@ -55,7 +55,7 @@ priv fn read_options(args: Vec<str>) -> Option<Options> {
         i += 2
     }
     if o.http == 0 || o.drop_in >= 100 || o.drop_out >= 100 || o.seconds == 0 { return .None }
-    if o.mode != "echo" && o.mode != "decode" && o.mode != "source" && o.mode != "studio" && o.mode != "lobby" && o.mode != "agreement" { return .None }
+    if o.mode != "echo" && o.mode != "decode" && o.mode != "source" && o.mode != "studio" && o.mode != "lobby" && !agreement_mode(o.mode) { return .None }
     if o.codec != "vp8" && o.codec != "h264" { return .None }
     .Some(o)
 }
@@ -220,9 +220,11 @@ priv fn close_probe_call(mut p: Probe, fd: std.os.Fd, started: u64)
     }
 }
 
+priv fn agreement_mode(mode: str) -> bool { mode == "agreement" || mode == "climb" }
+
 priv fn probe_udp(mode: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
     // The isolated agreement namespace has its own dummy interface.
-    let at: std.sys.SocketAddr = if mode == "agreement" {
+    let at: std.sys.SocketAddr = if agreement_mode(mode) {
         .V4 { ip: std.sys.Ipv4Addr { addr: 0xc0000201 }, port: 0 }
     } else { std.sys.SocketAddr.localhost(0) }
     std.sys.bind_udp(at)?
@@ -235,7 +237,7 @@ priv fn serve(options: Options) -> u8 needs { freemix.av.Opus, std.os.Libc, std.
     let fd = probe_udp(options.mode) catch { e => { close_http(http); fail e } }
     let ready = try { set?; std.sys.Net.set_nonblocking(fd, true)?; std.sys.Net.local_port(fd)? }
     let port = match ready { .Ok(n) => n, .Err(e) => { std.sys.Net.close_quiet(move fd); close_http(http); fail e } }
-    if options.mode == "agreement" {
+    if agreement_mode(options.mode) {
         let code = agreement_main(options, mut http, fd, port)
         std.sys.Net.close_quiet(move fd)
         close_http(http)

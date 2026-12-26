@@ -6,9 +6,14 @@ umask 077
 work=$(mktemp -d /tmp/rtc-agreement.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 cp "$FM_BIN/freemix-rtc-probe" "$work/probe"
+case "$#:${1:-}" in
+  0:) ;;
+  1:--climb) touch "$work/climb"; chmod 644 "$work/climb" ;;
+  *) echo 'usage: rtc_agreement.sh [--climb]' >&2; exit 2 ;;
+esac
 chmod 755 "$work/probe"
 cat > "$work/page.html" <<'HTML'
-<!doctype html><meta charset="utf-8"><title>Agreement</title>
+<!doctype html><meta charset="utf-8"><title>Agreement</title><body>
 <script>
 (async () => {
   if (localStorage.attempted) return;
@@ -22,7 +27,13 @@ cat > "$work/page.html" <<'HTML'
   if (await control.text() !== 'parsed') return;
   const pc = window.peer = new RTCPeerConnection({iceServers: [], bundlePolicy:'max-bundle'});
   const t = pc.addTransceiver('video', {direction: 'recvonly'});
-  t.setCodecPreferences([codec]);
+  const repair = RTCRtpReceiver.getCapabilities('video').codecs.filter(c => c.mimeType === 'video/rtx');
+  const climb = location.hash === '#climb';
+  t.setCodecPreferences(climb ? [codec, ...repair] : [codec]);
+  const video = document.createElement('video');
+  video.autoplay = video.muted = true;
+  document.body.appendChild(video);
+  pc.ontrack = e => { video.srcObject = new MediaStream([e.track]); };
   let pending = Promise.resolve(), remote = false, sent = false;
   const last = new Map(), observed = new WeakSet();
   function stage(key, value, allowed) {
@@ -67,6 +78,12 @@ cat > "$work/page.html" <<'HTML'
   for (const name of ['connectionstatechange','iceconnectionstatechange','signalingstatechange'])
     pc.addEventListener(name, observe);
   setInterval(observe, 100);
+  if (climb) setInterval(async () => {
+    for (const r of (await t.receiver.getStats()).values()) {
+      if (r.type === 'inbound-rtp' && r.framesDecoded > 0 && [360,540,720].includes(r.frameHeight))
+        stage('decoded', String(r.frameHeight), ['360','540','720']);
+    }
+  }, 200);
   try {
     await pc.setLocalDescription(await pc.createOffer());
     stage('local','set',['set']);
@@ -140,7 +157,9 @@ def trap_report(stream):
         print('probe trap:', kind, location)
         reported = True
 
-probe = sp.Popen(['./probe','--mode','agreement','--http','17834','--seconds','30','--script','page.html'], stdout=sp.PIPE, stderr=sp.PIPE)
+climb = os.path.isfile('climb')
+mode = 'climb' if climb else 'agreement'
+probe = sp.Popen(['./probe','--mode',mode,'--http','17834','--seconds','30','--script','page.html'], stdout=sp.PIPE, stderr=sp.PIPE)
 reader = threading.Thread(target=trap_report, args=(probe.stderr,), daemon=True)
 reader.start()
 browser = None
@@ -150,11 +169,19 @@ try:
     print('agreement: ready')
     browser = sp.Popen([chrome,'--headless=new','--user-data-dir='+os.environ['HOME']+'/profile',
         '--no-first-run','--disable-extensions','--disable-background-networking','--disable-sync',
-        'http://127.0.0.1:17834/'], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        'http://127.0.0.1:17834/'+('#climb' if climb else '')], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    required = {b'agreement: closed ended=true seats=0 current=false fresh=none selection=unchanged'}
+    if climb:
+        required.update([b'agreement: browser decoded=720', b'agreement: same selection for 2s',
+                         b'agreement: requested=program.h264.720p.2500k matches_worker=true'])
+    else:
+        required.add(b'agreement: requested=program.h264.360p.500k matches_worker=false')
     for line in probe.stdout:
+        required.discard(line.strip())
         if line.startswith(b'agreement: '): print(line.decode('ascii').strip())
     print('probe exit', probe.wait(timeout=2))
     reader.join(timeout=1)
+    if required: raise SystemExit('missing agreement observations: '+str(sorted(required)))
     raise SystemExit(probe.returncode)
 finally:
     for p in (browser, probe):

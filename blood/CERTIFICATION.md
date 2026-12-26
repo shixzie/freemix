@@ -680,6 +680,14 @@ feedback on a 1280×720 canvas reaches the 2.5 Mbit/s video step with a
 clean 3.12 Mbit/s line. A 2.5 Mbit/s line stays on a lower bitrate. These
 tests exercise the rate controller separately from the connected browser.
 
+For a separate trial with real receiver feedback, run
+`sh tools/e2e/rtc_agreement.sh --climb` in the same container with FFmpeg
+and libx264 available. The probe generates moving blocks and uses the
+ordinary software return encoder. Chromium must report a decoded 720p
+picture, and the room must request the 2.5 Mbit/s step for two seconds.
+Both 720p steps have the same dimensions: the receiver's height alone
+cannot identify its bitrate. This trial does not run VideoToolbox.
+
 RTC cameras share a budget of 96 pictures/s. Each RTC input is capped at
 the show rate or 30 pictures/s, whichever is lower. The scheduler reserves
 up to 12 pictures/s per HTTPS camera. Reconnect after increasing the show

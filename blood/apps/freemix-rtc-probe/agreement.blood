@@ -7,8 +7,8 @@ priv fn agreement_join(lobby: u64, name: str) -> (freemix.guest.LobbyLink, str)
     (link, freemix.guest.MediaLinks.open(seat.token, ticket.token)?.token)
 }
 
-/// Drive the real room on this thread. Publish only canvas dimensions; no
-/// producer, drawn picture, return encoder worker or simulated connection.
+/// The initial agreement publishes only dimensions. The optional climb
+/// sends generated pictures through the ordinary software encoder.
 priv fn agreement_main(options: Options, mut http: HttpSide, fd: std.os.Fd, port: u16) -> u8
     needs { freemix.process.Processes, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let page = std.sys.Fs.read_text(options.script) catch {
@@ -27,7 +27,7 @@ priv fn agreement_rooms(options: Options, mut http: HttpSide, fd: std.os.Fd, por
             let .Ok(lobby) = (try freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())) else { return 3 }
             let .Ok((link, token)) = (try agreement_join(lobby, "Probe")) else { return 4 }
             freemix.guest_media.GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.1", port }))
-            agreement_loop(options, mut http, fd, token, page, link)
+            agreement_loop(options, mut http, fd, token, page, link, desk)
         }
     } }
 }
@@ -44,7 +44,8 @@ priv fn agreement_stage(body: str) needs { std.sys.Stdio } {
         "mid=0", "mid=unset", "mid=other", "direction=unset", "direction=recvonly", "direction=sendrecv", "direction=sendonly", "direction=inactive", "direction=other",
         "ice=new", "ice=checking", "ice=connected", "ice=completed", "ice=disconnected", "ice=failed", "ice=closed", "ice=other",
         "dtls=unset", "dtls=new", "dtls=connecting", "dtls=connected", "dtls=closed", "dtls=failed", "dtls=other",
-        "connection=new", "connection=connecting", "connection=connected", "connection=disconnected", "connection=failed", "connection=closed", "connection=other"] {
+        "connection=new", "connection=connecting", "connection=connected", "connection=disconnected", "connection=failed", "connection=closed", "connection=other",
+        "decoded=360", "decoded=540", "decoded=720"] {
         if body == allowed { print_line("agreement: browser ${allowed}"); return }
     }
 }
@@ -134,25 +135,103 @@ priv fn agreement_verify(mut room: freemix.guest_media.RtcRoom, mut p: Probe, fd
     0
 }
 
-// None means the transport or return watch isn't ready yet.
+priv struct Climb {
+    enabled: bool = false
+    next: u64 = 0
+    index: u64 = 0
+    log_ms: u64 = 0
+    highest: Option<(freemix.guest_media.VtAgreement, u64)> = .None
+}
+
+priv fn climb_draw(mut trial: Climb, desk: freemix.guest_media.ReturnDesk, now: u64,
+    viewer: freemix.guest_media.ReturnViewer) {
+    if now < trial.next { return }
+    trial.next = now + 33
+    let asks = desk.asks(1280, 720, now)
+    for ask in asks.draw {
+        if ask.source != .Program { continue }
+        let w = ask.long
+        let h = ask.short
+        let rgba = Vec.zeroed_u8(w * h * 4)
+        let seed = trial.index + 1
+        for y in 0..h / 8 {
+            for x in 0..w / 8 {
+                seed = (seed * 1664525 + 1013904223) % 4294967296
+                let v = (40 + (seed >> 25)).to_u8()
+                let color = std.simd.u8x16.splat(v)
+                for j in 0..8 {
+                    let k = ((y * 8 + j) * w + x * 8) * 4
+                    color.store(mut rgba, k)
+                    color.store(mut rgba, k + 16)
+                }
+            }
+        }
+        for pixel in 0..w * h { rgba[4 * pixel + 3] = 255 }
+        let _ = desk.offer(freemix.guest_media.ReturnDrawn { source: .Program, at_ms: now, width: w, height: h,
+            rgba: move rgba, viewers: [viewer] })
+        trial.index += 1
+    }
+}
+
 priv fn agreement_progress(mut room: freemix.guest_media.RtcRoom, mut p: Probe, fd: std.os.Fd, now: u64,
-    token: str, phase: AgreementPhase, mut last: str) -> Option<u8>
+    token: str, phase: AgreementPhase, mut last: str, mut trial: Climb, desk: freemix.guest_media.ReturnDesk) -> Option<u8>
     needs { freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.process.Processes, std.sys.Net, std.sys.Stdio } {
+    // A disconnected tick, missing watch or replacement session starts
+    // a fresh interval, even if its eventual output size is identical.
+    let previous = trial.highest.clone()
+    trial.highest = .None
     if phase != .Offered && phase != .Connected { return .None }
     let .Ok(view) = (try freemix.guest_media.GuestRtc.view(token, false, false)) else { return .Some(6) }
     let keys = freemix.guest_media.GuestReturns.watched()
     let stage = "seated=${room.len() == 1} connected=${view.connected} ended=${view.ended} watched=${keys.len() == 1}"
     if last != stage { print_line("agreement: server ${stage}"); last = stage }
-    if phase != .Connected || room.len() != 1 || !view.connected || view.ended || keys.len() != 1 { return .None }
+    if phase != .Connected || room.len() != 1 || !view.connected || view.ended || keys.is_empty() { return .None }
     let m = view.media
     let viewer = freemix.guest_media.ReturnViewer { guest: m.guest, generation: m.generation, term: m.return_video_term }
-    .Some(agreement_verify(mut room, mut p, fd, now, token, viewer, keys[0]))
+    if !trial.enabled {
+        if keys.len() != 1 { return .None }
+        return .Some(agreement_verify(mut room, mut p, fd, now, token, viewer, keys[0]))
+    }
+    climb_draw(mut trial, desk, now, viewer)
+    if now >= trial.log_ms {
+        trial.log_ms = now + 1000
+        let (line, _) = room.stats()[0]
+        print_line("agreement: line=${line.bandwidth_bps ?? 0} probe=${line.probed} draws=${trial.index}")
+        for key in keys { print_line("agreement: watched=${key.label()}") }
+    }
+    for key in keys {
+        let .Some(a) = room.vt_agreement(viewer, key) else { continue }
+        if a.matches_output((1280, 720)) {
+            let since = now
+            if previous is .Some((old, start)) && old == a { since = start }
+            if now >= since + 2000 {
+                print_line("agreement: same selection for 2s")
+                return .Some(agreement_verify(mut room, mut p, fd, now, token, viewer, key))
+            }
+            trial.highest = .Some((a.clone(), since))
+            return .None
+        }
+    }
+    .None
 }
 
-priv fn agreement_loop(options: Options, mut http: HttpSide, fd: std.os.Fd, token: str, page: str, link: freemix.guest.LobbyLink) -> u8
+priv fn agreement_heartbeat(link: freemix.guest.LobbyLink, now: u64, started: u64, mut heartbeat: u64) -> bool
+    needs { freemix.guest.GuestLobby, std.sys.Stdio } {
+    if now < heartbeat { return true }
+    if (try freemix.guest.GuestLobby.poll(link, 0, 0)).is_err() { return false }
+    if heartbeat == started { print_line("agreement: server lobby poll=ok") }
+    heartbeat = now + 3000
+    true
+}
+
+priv fn agreement_loop(options: Options, mut http: HttpSide, fd: std.os.Fd, token: str, page: str, link: freemix.guest.LobbyLink,
+    desk: freemix.guest_media.ReturnDesk) -> u8
     needs { freemix.guest.GuestLobby, freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock } {
     if !agreement_parser_ok() { return 15 }
     let room = freemix.guest_media.RtcRoom.new()
+    let encoders = freemix.guest_media.ReturnEncoders.new()
+    defer encoders.close()
+    let trial = Climb { enabled: options.mode == "climb" }
     let p = Probe { options: options.clone(), session: .None, lanes: [] }
     let started = std.sys.Clock.now() / 1_000_000
     let buffer = std.bytes.Bytes.with_capacity(2048)
@@ -165,11 +244,7 @@ priv fn agreement_loop(options: Options, mut http: HttpSide, fd: std.os.Fd, toke
     loop {
         let now = std.sys.Clock.now() / 1_000_000
         if now - started > options.seconds * 1000 { break }
-        if now >= heartbeat {
-            if (try freemix.guest.GuestLobby.poll(link, 0, 0)).is_err() { return 16 }
-            if heartbeat == started { print_line("agreement: server lobby poll=ok") }
-            heartbeat = now + 3000
-        }
+        if !agreement_heartbeat(link, now, started, mut heartbeat) { return 16 }
         let requests = http_step(mut http, now)
         let .Ok(tick) = (try agreement_dispatch(mut http, requests, mut phase, token, page)) else { return 5 }
         let first = phase == .Offered && last.is_empty()
@@ -178,7 +253,8 @@ priv fn agreement_loop(options: Options, mut http: HttpSide, fd: std.os.Fd, toke
         if first { print_line("agreement: stage=first-step-enter") }
         send_all(mut p, fd, room.step(tick))
         if first { print_line("agreement: stage=first-step-complete") }
-        if agreement_progress(mut room, mut p, fd, tick, token, phase, mut last) is .Some(code) { return code }
+        if trial.enabled { let _ = encoders.step(tick, 0) }
+        if agreement_progress(mut room, mut p, fd, tick, token, phase, mut last, mut trial, desk) is .Some(code) { return code }
         std.sys.Clock.sleep(std.time.millis(1))
     }
     send_all(mut p, fd, room.close(std.sys.Clock.now() / 1_000_000))
