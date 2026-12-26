@@ -118,6 +118,7 @@ Do not write a person's name, an address or an account into the evidence.
 
    ```sh
    cd blood && mkdir -p dist
+   blood pkg fetch      # once for each machine
    blood build --db "$TMPDIR/studio-db" freemix_studio_main.main -o dist/freemix-studio
    blood build --db "$TMPDIR/studio-db" freemixd_main.main -o dist/freemixd
    ```

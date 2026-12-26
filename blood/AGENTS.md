@@ -5,8 +5,8 @@ Read this whole file before writing a single `.blood` line. Everything in the sn
 ## Non-negotiable rules
 
 1. **Pure Blood only.** There is no Rust in this repository any more. Comments that say "ported from `crates/...`" name files of the retired Rust tree (last present in commit `40aeab3a`); read them there with `git show` if you need the original state machine or algorithm, and do not bring Rust back.
-2. **Stay inside your assigned package directories.** Only create/edit files inside the `blood/pkgs/<yours>/` folders listed in your prompt. Never touch `blood/workspace.blood`, `blood/package.lock`, `blood/.blood/`, `pkgs/_deps`, or another agent's package (including `freemix.types` and `freemix.caps`, which `iso_test.sh` copies into every run).
-3. **Never run `blood pkg add`, `lock`, `fetch`, `remove`, or `update`.** All external `.Blood` packages you may use are recorded in `blood/package.lock`, and the compiler fetches them into its cache folder. Just add `Dep { ... }` lines to your own `package.blood` per the cheat sheet below.
+2. **Stay inside your assigned package directories.** Only create/edit files inside the `blood/pkgs/<yours>/` folders listed in your prompt. Never touch `blood/workspace.blood`, `blood/package.lock`, `blood/vendor/`, `pkgs/_deps`, or another agent's package (including `freemix.types` and `freemix.caps`, which `iso_test.sh` copies into every run).
+3. **Never run `blood pkg add`, `lock`, `remove`, or `update`**: they write `blood/package.lock`, which records all external `.Blood` packages you may use. The compiler reads them from its cache folder. Only if a build or test ends with "run blood pkg fetch", run `blood pkg fetch` once from `blood/`, then `git diff --exit-code package.lock`, which must print nothing. Just add `Dep { ... }` lines to your own `package.blood` per the cheat sheet below.
 4. **Namespace hygiene.** Every file (including `*_tests.blood`) starts with `namespace <your.package.name>` matching `Package { name }` exactly (dot names like `freemix.switcher`). One namespace per package — never share a namespace with another package. Internal subfolders inherit the parent namespace (do not add child `package.blood` unless you own that subpackage boundary). Prefix public type names by subdomain when a package covers several protocols (e.g. `OmtHeader`, `WebrtcSdp`) so names never collide within your namespace.
 5. **Visibility.** Write `pub` on exported types, functions, fields, services, layers, bundles; `priv` on internal helpers. Public names must be unique across the package. Note: `priv fn` free helpers are callable from sibling files in the same package+namespace; `priv fn T.method` is file-only. Avoid `priv` on struct fields you construct in sibling files of the same package (struct literal construction with private fields is restricted to the type's home namespace — sibling same-namespace files ARE fine, other packages are not).
 
@@ -102,6 +102,7 @@ Package {
 - Special external deps (exact fields required or authority check rejects you):
   - `http`: `Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }`
   - `audio`: `Dep { name: "audio", source: .Blood, caps: [.Fs] }`
+  - `tls`: `Dep { name: "tls", source: .Blood, caps: [.Fs] }`
   - `log`: `Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }`
   - `image`: `Dep { name: "image", source: .Blood, allow_ffi: true }`
   - `schedule`: avoid direct dependency (use `std.tasks` and `with_timeout` from `std` instead). If truly required: `Dep { name: "schedule", source: .Blood, caps: [.Clock] }` — and do not combine with `http`'s `via` grant issues (prefer no direct `schedule`).

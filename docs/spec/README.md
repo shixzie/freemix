@@ -68,13 +68,13 @@ FreeMix shall:
 
 Faults known on the present tree:
 
-- Fade to Black runs backwards in 8-bit shows.
 - 4:2:0 chroma is sited about half a pixel off.
 - The journal is written on the show's thread. When the project's disk stalls, the
   picture stalls.
 - The true-peak meter always runs and costs time. The smallest show falls behind on
   a loaded machine.
-- Local commands on a project are slower than before.
+- Local commands on a project are slower than before, except `status` on an
+  unchanged project.
 - Page sound can be silent with a real PulseAudio server.
 
 ## 4. Architecture decisions at a glance

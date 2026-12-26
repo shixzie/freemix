@@ -123,7 +123,8 @@ return { onAir: other.name };
 ```
 
 Each change names the `revision` that it is based on, and its answer has the next one.
-A program cannot wait. Some seconds later, this one ends the recording:
+A program can also wait, with `await sleep(ms)` or `await wait_for({...})`. Here a second
+one, sent some seconds later, ends the recording:
 
 ```js
 const show = await tools.show.get({});
@@ -140,31 +141,38 @@ ffprobe -v error -show_entries format=duration -of csv=p=0 "$STATE/program.mp4"
 End the show with `kill` and the process of `freemixd`, or `systemctl stop freemix`.
 It saves the show first.
 
-Without `--grant` an agent only reads. Give it the grants of its work and no more:
+Without `--grant` an agent only reads. Give it the grants of its work and no more. A grant does
+not widen the token: a method also needs the token that the last column names. The admin
+token can do everything in the table, the operator token also what needs the viewer token:
 
 | Work | Grant | Token |
 |---|---|---|
-| read the show, inputs, outputs, sound, statistics | none | viewer |
-| read title texts, scenes, grades, scripts | `graphics-read` | operator |
+| read the show, inputs, outputs, statistics | none | viewer |
+| read sound, overlay queues, cameras that move, slides, guests, script texts and logs | none | operator |
+| read media lists, triggers, data sources, displays, the channels of a strip | none | admin |
+| read title texts, scenes, grades, cue lists | `graphics-read` | admin; operator for `titles.takeable`, `sets.live` and `sets.cameras` |
 | cut, fade, overlays, titles on and off air | `switch` | operator |
-| change inputs, scenes, titles, playlists, routes | `edit` | operator |
-| play and position clips, turn slides, move cameras | `media` | operator |
+| change inputs, scenes, titles, playlists, routes, shortcuts, scripts, production clocks, fader groups | `edit` | admin |
+| change microphone groups, sound processing, intercom channels, the output patch | `edit` | operator |
+| play and position clips, turn slides, move cameras | `media` | operator; admin to draw on the picture |
 | faders, mutes, buses, talkback | `audio` | operator |
 | plugin settings | `plugins` | operator |
-| production clocks | `clocks` | operator |
+| start, stop and set production clocks | `clocks` | operator |
 | run playlists, cues and shortcuts | `automation` | operator |
-| start and stop recordings | `record` | operator |
+| start and stop recordings | `record` | operator; admin for `replay.configure` |
 | start and stop streams | `stream` | operator |
-| replay events and reels | `replay` | operator |
-| undo and redo, also of what others did | `history` | operator |
+| mark, play and sort replay events | `replay` | operator |
+| build and change reels | `replay` | admin |
+| undo and redo, also of what others did | `history` | admin |
 | run one script, by its ID | `script:ID` | operator |
 | answer and dial telephone calls | `calls` | operator |
-| alerts and reports for support | `station` | operator |
+| alerts, guests and reports for support | `station` | operator |
 | list paired devices, revoke them | `pairing` | admin |
 
 Never give an agent:
 
-- the admin token or a key made from it, unless its work is to manage devices;
+- a key made from the admin token, unless the table asks for it. The grants are checked by
+  `freemix-cli` and not by the show, so whoever holds that key can do everything;
 - an access token itself, the file `tokens`, or the state folder. Where a person's show
   runs, run the agent as another user of the system than freemixd, so that it cannot read them;
 - a grant "in case it is needed", or `history` while people work on the show;

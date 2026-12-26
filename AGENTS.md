@@ -5,9 +5,10 @@ ported from is in history (last commit `40aeab3a`).
 
 ## Layout
 
-- `blood/` is the whole product: `workspace.blood` (members `pkgs/*` and `apps/*`), `package.lock`, libraries in `pkgs/`,
-  programs in `apps/`, real-daemon scripts in `tools/e2e/`, packaging in `tools/package/`, CI tools in `tools/ci/`, and the
-  two Swift capture helpers for macOS in `native/macos/`.
+- `blood/` is the whole product: `workspace.blood` (members `pkgs/*`, `apps/*` and `vendor/psychoscript`),
+  `package.lock`, libraries in `pkgs/`, programs in `apps/`, the script engine of Code Mode in `vendor/`, real-daemon
+  scripts in `tools/e2e/`, packaging in `tools/package/`, CI tools in `tools/ci/`, and the two Swift capture helpers
+  for macOS in `native/macos/`.
 - `blood/AGENTS.md` is the Blood playbook (syntax, effects, package rules). Read it before writing a `.blood` line.
   `blood/README.md` has the build, test and run commands.
 - `docs/spec/` is the draft product contract, not proof of implementation. Its protocol document lags the code in details
@@ -21,14 +22,17 @@ ported from is in history (last commit `40aeab3a`).
 - Always give `blood` explicit package paths and your own `--db`; a bare `blood check` loads every member:
   `blood check --db "$TMPDIR/db-me" pkgs/engine apps/freemixd`, then `blood test --db "$TMPDIR/db-me" pkgs/engine`.
   Run both: `check` finds faults in code no test calls.
-- Never run `blood pkg add`, `lock`, `fetch`, `remove` or `update`; add `Dep { ... }` lines to your own `package.blood`.
-- Build a program by its entry: `blood build --db "$TMPDIR/db-me" freemixd_main.main -o dist/freemixd`. The daemon build
-  peaks near 10 GiB; `tools/e2e/mem_daemon.sh` is the guarded build (limit 11,264 MiB).
+- Never run `blood pkg add`, `lock`, `remove` or `update`: they write `package.lock`. Add `Dep { ... }` lines to your own
+  `package.blood`. On a machine that does not have the locked packages yet, a build or test can end with "run blood pkg fetch":
+  run that once, and check that `git diff --exit-code package.lock` prints nothing.
+- Build a program by its entry: `blood build --db "$TMPDIR/db-me" freemixd_main.main -o dist/freemixd`. Plan 10 GiB
+  for the daemon build; `tools/e2e/mem_daemon.sh` is the guarded build (limit 11,264 MiB).
 - Ledger gate: build `freemix_verify.main`, then `freemix-verify check ..` and `freemix-verify deps ..`. After changing a
   cited test, moving lines, adding a package or editing `roadmap.toml`, regenerate `coverage.md` with
   `freemix-verify matrix ..`. `freemix-verify run .. DB FEATURE-ID...` executes a row's evidence.
 - Real-daemon scripts are listed in `tools/e2e/MANIFEST.tsv` with the programs each needs and its time limit.
-- Quality gate: `tools/e2e/quality.sh` (bandage and `blood lint` against the checked-in baselines).
+- Quality gate: `tools/e2e/quality.sh` (bandage and `blood lint` against the checked-in baselines). It was green at
+  `a11e6b04`; keep it so.
 
 ## CI
 

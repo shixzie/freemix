@@ -121,8 +121,7 @@ Today two paths exist, both on the CPU:
   to ask for it. Pictures that this path cannot handle fall back to 8 bits and are
   counted. Capture devices, ISO files and saved delay clips stay at 8 bits.
 
-Known faults of the present pictures: Fade to Black runs backwards in 8-bit shows,
-and 4:2:0 chroma is sited about half a pixel off.
+Known fault of the present pictures: 4:2:0 chroma is sited about half a pixel off.
 
 Picture tests compare within a stated numerical tolerance, and check the colour
 description too. Scopes shall be computed from the full signal at the chosen

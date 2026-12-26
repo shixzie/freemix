@@ -32,6 +32,7 @@ With the Blood toolchain 0.0.23 on `PATH`:
 
 ```sh
 cd blood
+blood pkg fetch      # once for each machine: the packages that package.lock names
 blood build --db "$TMPDIR/freemix-db" freemix_cli_main.main -o dist/freemix-cli
 dist/freemix-cli demo demo.freemix program.ppm
 dist/freemix-cli status demo.freemix

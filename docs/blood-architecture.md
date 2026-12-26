@@ -22,11 +22,11 @@ FreeMix is written in Blood. The two capture helpers for macOS are Swift
 The protocol and the schema accept exactly their current version. Another version is
 refused and never converted.
 
-- `blood/pkgs/` holds 93 libraries, and `_deps`, which anchors the locked dependencies.
+- `blood/pkgs/` holds 95 libraries, and `_deps`, which anchors the locked dependencies.
 - `blood/apps/` holds 32 programs. 14 of them are listed for a release in
   `blood/tools/package/programs.tsv`. The other 18 are probes: small programs that the
   test scripts use.
-- `freemix-verify deps` reads the manifests of all 126.
+- `freemix-verify deps` reads the manifests of all 128.
 
 What has not been shown:
 
@@ -317,9 +317,9 @@ This is apart from `freemix.wasm`, an interpreter that runs the scripts of a sho
 
 ### 7.1 Known faults
 
-These were known when the tree was frozen (commit `4ed56e06`):
+These were known when the tree was frozen (commit `4ed56e06`). One is fixed since and no
+longer listed: Fade to Black ran backwards in 8-bit shows.
 
-- Fade to Black runs backwards in 8-bit shows.
 - 4:2:0 pictures are sited at the centre and carry no label. Colour is about half a pixel
   off in H.264 streams and files.
 - A disk that stalls under the project stalls the picture, because the journal is written on

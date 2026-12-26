@@ -20,6 +20,13 @@ What only people and real devices can prove is in [CERTIFICATION.md](CERTIFICATI
 - Clang 16+ (platform linker/toolchain requirement).
 - `wasm-ld` only for the Wasm build: `/usr/bin/wasm-ld` on Linux, or set `BLOOD_WASM_LD`
   to an LLVM `wasm-ld` driver (on macOS a linker-only shim was used).
+- The packages that `package.lock` names, once for each machine and cache folder:
+  ```sh
+  blood pkg fetch            # needs GitHub; downloads what package.lock names
+  git diff --exit-code package.lock
+  ```
+  Without them a build or test can end with "cannot read safe package tree ... run
+  blood pkg fetch". The second command must print nothing. If it does, put the lock file back and ask.
 - `bash`, `rsync` for the isolated test runner.
 
 Run all commands below from this `blood/` directory.
@@ -28,11 +35,13 @@ Run all commands below from this `blood/` directory.
 
 ```text
 blood/
-  workspace.blood     Workspace { members: ["pkgs/*", "apps/*"] } + http grants
-  package.lock        locked external Blood deps (21 verified dependencies)
-  pkgs/               93 library packages (freemix.*)
+  workspace.blood     Workspace { members: ["pkgs/*", "apps/*", "vendor/psychoscript"] },
+                      the compiler version and the http grants
+  package.lock        the external Blood packages with their checksums
+  pkgs/               library packages (freemix.*)
     _deps/            anchor package: keeps package.lock and http grants valid
-  apps/               32 programs; tools/package/programs.tsv lists the 14 of a release, 18 are probes for tests
+  apps/               programs; tools/package/programs.tsv lists those of a release, freemix-*-probe are for tests
+  vendor/psychoscript the script engine of Code Mode; only pkgs/codemode may use it
   tools/iso_test.sh   isolated test runner for one or more members
   tools/e2e/          scripts that run the real programs; MANIFEST.tsv says what each needs
   tools/package/      release builds, Linux packages, the macOS app, INSTALL.md
@@ -45,10 +54,11 @@ blood/
 ```
 
 **Do not delete `pkgs/_deps`.** It is a non-library anchor package that keeps
-`package.lock` (21 verified dependencies) and the workspace `http` transitive grants
+`package.lock` and the workspace `http` transitive grants
 (`schedule`/`tls.io`) valid. `tls` has no grant: packages list it themselves, with `caps: [.Fs]`. It is not workspace code you call, but removing it
 invalidates the dependency lock and capability grants. The compiler keeps stores and packages outside the
-tree, in `BLOOD_CACHE_DIR` or its default cache folder, and never empties it by itself. A `.blood/` in the tree is
+tree, in `BLOOD_CACHE_DIR` or its default cache folder, and frees nothing there by itself unless `BLOOD_CACHE_MAX_GB` is
+set. With that limit the end of a build can delete the fetched packages too; fetch them again then. A `.blood/` in the tree is
 left over from Blood 0.0.19; delete it.
 
 ## Isolated tests (`tools/iso_test.sh`)
@@ -100,8 +110,9 @@ blood test  --engine vm --db "$TMPDIR/db-me" pkgs/scheduler
   `--all-reaching` on a bare target.
 - Run **both** `blood check` and `blood test`. Tests only execute tested code; full `check`
   also catches type/effect faults in public helpers that no test calls.
-- Never run `blood pkg add`, `lock`, `fetch`, `remove`, or `update` in this shared
-  workspace. External deps are already locked in `package.lock`; add only `Dep { ... }`
+- Never run `blood pkg add`, `lock`, `remove`, or `update` in this shared
+  workspace: they write `package.lock`. `blood pkg fetch` is only for a machine or cache folder
+  that does not have the packages yet (see Prerequisites). Add only `Dep { ... }`
   lines to your own `package.blood` (see `AGENTS.md`).
 
 ## Build and run native executables
@@ -214,7 +225,10 @@ MCP client entry (the token comes from the client's environment, never from a to
   `replay`, `history`, `station`, `pairing`, `calls`; `graphics-read` adds private graphics reads, and `script:ID`
   runs and stops that one script. `--keymap /FILE` names the console key file it may read. There are no wildcards and no role
   overrides, and nothing an agent sends can change the endpoint, project, token or grants. A grant does not
-  widen the token: project edits also need a token with the `graphics` role, and a refusal names the role.
+  widen the token: each method also needs a role, and a refusal names it. The daemon's fixed tokens are viewer, operator
+  (which also has the `audio` and `replay` roles) and admin (which has all). Methods with the `graphics` role, which are most
+  project edits, undo and most of `graphics-read`, therefore need the admin token. A paired device's token does not
+  work here. The table in `tools/package/INSTALL.md` has the token for each grant.
 - **Give an agent its own key.** `freemix-cli agent key` prints the agent key of an access token. It has the
   same rights, but the show records what it does as done by an agent.
 - **Writes are guarded and repeatable.** A mutation names the revision it was planned against and a
@@ -235,8 +249,9 @@ MCP client entry (the token comes from the client's environment, never from a to
     the answer lists it in `refused`. A failed program still returns the receipts of what it changed in `completed`.
   - A change that gets no answer is sent again with its retry key for 30 seconds, so it is made once. If there still is
     no answer, the program ends with `outcome_unknown` and names the change and its key in `pending`.
-  - A program is kept before each change and each long wait, for a day, in `~/.local/state/freemix/programs` or under
-    `XDG_STATE_HOME`. If `freemix-cli` ends, `{ resume: "run-..." }` goes on with it; `freemix://programs` lists them.
+  - A program is kept before each change and each long wait, for a day (32 at most), in `~/.local/state/freemix/programs`
+    or under `XDG_STATE_HOME`. If `freemix-cli` ends, `{ resume: "run-..." }` or `freemix-cli code --resume RUN` goes on
+    with it; `freemix://programs` lists them.
     The files are sealed with a secret in `seal.key` beside them, and a changed file is refused before any of it is
     read. Only its owner can read that secret, so another user cannot make or change a saved program, but **anything
     that runs as the same user can.** Keeping it in the system's own store (Secret Service, macOS Keychain, Windows
@@ -251,14 +266,14 @@ MCP client entry (the token comes from the client's environment, never from a to
   subscriptions: `resources/subscribe` is an unknown method, and `subscriptions/listen` is acknowledged
   with an empty set.
   - *Resources*: `freemix://methods` (index), `freemix://methods/{domain}` (with input schemas),
-    `freemix://code-mode`, `freemix://grants`, `freemix://errors` and `freemix://cancelled`. The method
+    `freemix://code-mode`, `freemix://programs`, `freemix://grants`, `freemix://errors` and `freemix://cancelled`. The method
     resources hold only what the launch grants allow, like `agent search` without `--all`.
   - *Prompts*: `inspect-show`, `plan-change`, `recover-unknown` and `write-program`.
   - *Progress*: an `execute` request with `_meta.progressToken` gets one `notifications/progress`
     per completed call. There is no total, because a program may skip calls.
   - *Cancellation*: requests run one at a time. `notifications/cancelled` drops a request that has not
-    started. A running one stops before its next call; a call already sent is finished and never undone.
-    A cancelled request gets no answer, as the protocol demands. What a started tool call had changed is
+    started. A running one stops before its next call, also out of a wait; a call already sent is
+    finished and never undone. A cancelled request gets no answer, as the protocol demands. What a started tool call had changed is
     in `freemix://cancelled` (the latest 16 at most, until the server exits), with one line on standard
     error. A cancellation is not seen while a single call is in progress, or behind more than 1 MiB of
     waiting input. On Windows it is seen only if it arrives together with earlier input.
@@ -273,8 +288,9 @@ Besides the in-memory tests, five scripts run the real `freemix-cli` against a r
 `tools/e2e/agent_smoke.sh` (search, calls, a guarded write and its retry), `mcp_smoke.sh`, `mcp_conformance.sh`
 (an independent Python client for the protocol, every method's schema and example, programs that must not run,
 cancellation and secrets), `mcp_sdk_clients.sh` (the official TypeScript and Python SDKs and the Inspector) and
-`agent_evaluation.sh` (the ten questions). Replay, ISO lanes and data feeds are not covered, because `--sim` does
-not have them.
+`agent_evaluation.sh` (the ten questions). `program_child.sh` tries the process of a program without a daemon, and
+`agent_rundown.sh` runs a rundown of ten cues against a daemon with real media. In the first five, replay, ISO
+lanes and data feeds are not covered, because `--sim` does not have them.
 
 ## Build the Wasm web UI
 
