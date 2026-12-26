@@ -250,10 +250,15 @@ def watch(show, door):
     for t in noise: t.join(10)
     rate = (last - first) / (time.monotonic() - began)
     time.sleep(3)
-    after = show.size()
+    after, quiet = show.size(), time.monotonic()
+    # The task pool starts threads for the pictures of an OMT receiver and drops them about 15 s after the last one. A leak stays.
+    while (after[1] > before[1] + 8 or after[2] > before[2] + 4) and time.monotonic() < quiet + 40:
+        time.sleep(1)
+        after = show.size()
+    back = time.monotonic() - quiet
     good = longest < STALL and rate > FPS * 0.97 and after[1] <= before[1] + 8 and after[2] <= before[2] + 4 and after[0] <= before[0] + 150 and count["sent"] > 100
-    print("%s %s: %s; frame number stood %.2f s at most, %.2f frames/s; slowest answer %.2f s, %d lost; MiB/files/threads %s -> %s"
-          % ("PASS" if good else "FAIL", door, " ".join("%s %d" % c for c in count.items() if c[1]), longest, rate, slow, lost, before, after), flush=True)
+    print("%s %s: %s; frame number stood %.2f s at most, %.2f frames/s; slowest answer %.2f s, %d lost; MiB/files/threads %s -> %s, %.0f s after the noise"
+          % ("PASS" if good else "FAIL", door, " ".join("%s %d" % c for c in count.items() if c[1]), longest, rate, slow, lost, before, after, back + 3), flush=True)
     if not good: bad.append(door)
 
 
