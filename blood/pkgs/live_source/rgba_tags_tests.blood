@@ -1,0 +1,65 @@
+namespace freemix.live_source
+
+test "managed RGBA: use only explicit supported tags from the selected stream" {
+    let plain = deep_probe("yuv420p", "tv", "linear")
+    let cover = plain.replace("attached_pic=0", "attached_pic=1")
+    let later = deep_probe("yuv444p", "pc", "iec61966-2-1")
+    let found = parse_probe("${cover}${later}${plain}", .None)
+    assert found.rgba is .Some(meta) && meta.transfer == .Srgb && meta.range == .Full
+    assert picture_of(found, SMALL, .Missing).rgba.is_none()
+    for bad in [plain.replace("tv", "unknown"), plain.replace("linear", "unknown"),
+        plain.replace("bt709", "bt2020"), plain.replace("yuv420p", "yuvj420p"), plain.replace("yuv420p", "yuv420p10le")] {
+        assert parse_probe(bad, .None).rgba.is_none()
+    }
+}
+
+priv fn write_levels(path: str, range: str, transfer: str, y: str, u: str, v: str, avc: bool = false) -> bool
+    needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let bars = "nullsrc=96x32:r=25:d=0.16,format=yuv444p,geq=lum='${y}':cb='if(lt(X,64),128,${u})':cr='if(lt(X,64),128,${v})'"
+    // FFmpeg 9 also takes the Matroska transfer and primaries from the filtered frame.
+    let form = if avc { "format=yuv420p," } else { "" }
+    let label = "${form}setparams=range=${range}:colorspace=bt709:color_primaries=bt709:color_trc=${transfer}"
+    let codec = if avc { "libx264" } else { "ffv1" }
+    run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", bars, "-vf", label, "-c:v", codec,
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_range", range.clone(), "-color_trc", transfer.clone(), path.clone()])?
+}
+
+test "managed RGBA: FFV1 and H264 bars expand once and keep transfer across playlist boundaries" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        if !format_tools()? { return }
+        let w = writer()
+        assert !w.encoders.is_empty() && !w.muxers.is_empty()
+        if format_writer(mut w, "ffv1", "matroska") && format_writer(mut w, "libx264", "mp4") {
+            let dir = std.test.TempDir.with_prefix("fmlevels")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let a = std.path.join(std.test.TempDir.path(dir), "limited.mkv")
+            let b = std.path.join(std.test.TempDir.path(dir), "full.mkv")
+            assert write_levels(a, "tv", "linear", "if(lt(X,32),16,if(lt(X,64),235,63))", "102", "240")?
+            assert write_levels(b, "pc", "iec61966-2-1", "if(lt(X,32),0,if(lt(X,64),255,54))", "99", "255")?
+            let canvas = Canvas { width: 96, height: 32, rate: freemix.types.FPS_25, deep: true }
+            let c = std.path.join(std.test.TempDir.path(dir), "limited.mp4")
+            let d = std.path.join(std.test.TempDir.path(dir), "full.mp4")
+            assert write_levels(c, "tv", "linear", "if(lt(X,32),16,if(lt(X,64),235,63))", "102", "240", true)?
+            assert write_levels(d, "pc", "iec61966-2-1", "if(lt(X,32),0,if(lt(X,64),255,54))", "99", "255", true)?
+            let id = Sources.open(SourceSpec { input: clips([a.clone(), b, c, d, a], false), video: .Some(canvas) })?
+            let count = 0u64
+            for _ in 0..2000 {
+                Sources.poll(20)
+                let block = Sources.read(id, 0)?
+                if block.state is .Ended | .Failed { .. } { break }
+                let .Some(f) = block.image else { continue }
+                let expected: freemix.types.TransferFunction = if count / 4 % 2 == 1 { .Srgb } else { .Linear }
+                assert f.format.pixel == .Rgba8 && f.format.color.transfer == expected
+                assert f.format.color.range == .Full && f.format.color.primaries == .Rec709
+                for c in 0..3 {
+                    assert f.data[16 * 4 + c] <= 2 && f.data[48 * 4 + c] >= 253
+                }
+                assert f.data[320] >= 252 && f.data[321] <= 3 && f.data[322] <= 3 && f.data[323] == 255
+                count += 1
+            }
+            Sources.close(id)?
+            assert count == 20
+        }
+        say_missing(w)
+    } } }
+}

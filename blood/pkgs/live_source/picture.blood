@@ -104,6 +104,7 @@ priv struct Picture {
     both: bool = false
     /// Hand over all bits of the file. None is RGBA8.
     deep: Option<freemix.video.DeepSignal> = .None
+    rgba: Option<freemix.types.ColorMetadata> = .None
 }
 
 /// The last filters: the pixel layout of the pipe, and transparent bars around the picture.
@@ -137,7 +138,8 @@ priv fn picture_of(found: Streams, c: Canvas, tool: Deinterlacer) -> Picture {
     // FFmpeg's own turn would come first and spoil the fields.
     let fields: Fields = if found.turn == .Auto && found.turned { .Whole } else { found.fields }
     Picture { download: found.download, turn: found.turn, fields, deinterlacer: tool, both: doubled(c, found.frame_rate),
-        deep: if c.deep { deep_of(found, c) } else { .None } }
+        deep: if c.deep { deep_of(found, c) } else { .None },
+        rgba: if c.deep { found.rgba } else { .None } }
 }
 
 /// What the pipe carries: no more than the stream has, unless the bars around the picture need alpha.

@@ -22,6 +22,7 @@ Tests generate synthetic clips with numbered pictures and timed sound.
 | MPEG-TS | H.264, HEVC |
 | MTS, M2T | H.264 with AC-3 in 192-byte packets, MPEG-2 with MP2 in 188-byte packets |
 | AVI | Motion JPEG, MPEG-4 Part 2 |
+| Animated GIF, APNG | Variable frame delays, binary transparency in GIF and straight alpha in APNG |
 | FLV | Sorenson Spark, Flash Screen, H.264 |
 | ASF, MPEG program stream, DV, IVF | WMV2, MPEG-2, PAL DV, VP9 respectively |
 | Elementary streams and Y4M | H.264, HEVC, MPEG-2, MPEG-4 Part 2, Motion JPEG, DNxHD, AV1 OBU, planar YUV |
@@ -29,6 +30,17 @@ Tests generate synthetic clips with numbered pictures and timed sound.
 The camera tests use individual progressive files. They verify seeks,
 restarts and trimmed loops. Interlaced footage, camera directory structures
 and recordings split across files still need device testing.
+
+AVI files with MP3 can hold the first picture for more than one frame.
+Playback follows the file timestamps, including when seeking into that
+hold. AVI and APNG seeks may decode up to five seconds of earlier material.
+Allow time for this before a live cut.
+
+On a deep canvas, the source preserves explicit Rec.709, sRGB, linear and
+gamma 2.2 transfer tags for eight-bit planar YUV with BT.709 primaries and
+matrix and a known range. FFmpeg expands the input to full-range RGBA.
+The playlist tests cover limited-range linear and full-range sRGB bars
+in FFV1/Matroska and H.264/MP4.
 
 Audio tests cover WAV (including BWF and RF64), Wave64, AIFF, CAF, AU,
 FLAC, ALAC in M4A, MP3, AAC in M4A and ADTS, Opus, Ogg Vorbis, WMA v2,

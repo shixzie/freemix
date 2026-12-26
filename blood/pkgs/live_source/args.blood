@@ -84,6 +84,9 @@ priv const MAX_SHIFT_US: i64 = 500_000
 priv fn placed(span: Span, found: Streams, start_us: u64) -> Span {
     let out = span
     out.shift_us = found.shift_us
+    // AVI audio packets can straddle the cut. Trim decoded samples instead
+    // of starting at a rounded packet boundary.
+    if found.avi { out.audio_cut_us = std.num.min<u64>(LEAD_US, start_us) }
     if found.unindexed {
         let from = found.start_us + (found.shift_us + start_us).to_i64()
         let picture = from - span.lead_us.to_i64()
@@ -355,6 +358,7 @@ priv struct Streams {
     /// An MPEG stream, where seeking ignores key frames.
     unindexed: bool = false
     flash: bool = false
+    avi: bool = false
     turn: Turn = .Auto
     /// The picture has a display matrix or a rotate tag, whether or not `turn` can express it.
     turned: bool = false
@@ -362,6 +366,7 @@ priv struct Streams {
     frame_rate: Option<freemix.types.FrameRate> = .None
     /// Set for a picture of more than 8 bits that can be handed over as it is.
     deep: Option<freemix.video.DeepSignal> = .None
+    rgba: Option<freemix.types.ColorMetadata> = .None
     /// The smallest format that holds it, for a picture without bars.
     tight: Option<freemix.types.PixelFormat> = .None
     /// As stored, before any turn. Zero when the probe does not say.
@@ -378,7 +383,7 @@ priv struct Streams {
     audio_end_us: Option<i64> = .None
     /// From the container's start to the first picture, if that is where the source starts.
     shift_us: u64 = 0
-    /// Pictures stand for different times.
+    /// Pictures may stand for different times.
     uneven: bool = false
     bytes: Option<u64> = .None
 }
@@ -416,6 +421,15 @@ priv fn can_download(progressive: bool, tags: freemix.video.DeepTags, width: u64
 
 priv fn selected_stream(stream: Option<u32>, line: str) -> bool {
     if stream is .Some(wanted) { line == "index=${wanted}" } else { true }
+}
+
+priv fn seek_rules(mut out: Streams, line: str) {
+    out.unindexed = line.starts_with("format_name=mpeg")
+    out.flash = line == "format_name=flv"
+    out.avi = line == "format_name=avi"
+    // Empty AVI picture slots and variable APNG delays can leave a picture
+    // standing across a cut even when both reported frame rates agree.
+    if out.avi || line == "format_name=apng" { out.uneven = true }
 }
 
 priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
@@ -479,6 +493,7 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
                 out.uneven = uneven_rate(fine, rate)
                 out.video_start_us = began
                 out.deep = freemix.video.DeepSignal.of(tags)
+                out.rgba = clip_rgba(tags)
                 out.tight = freemix.video.deep_tight(tags.pixel)
                 out.width = width
                 out.height = tags.height
@@ -525,8 +540,7 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
             }
         } else if line.starts_with("format_name=") {
             container = true
-            if line.starts_with("format_name=mpeg") { out.unindexed = true }
-            if line == "format_name=flv" { out.flash = true }
+            seek_rules(mut out, line)
             if line.starts_with("format_name=mov") && sound_us is .Some(length) { out.audio_end_us = .Some((out.audio_start_us ?? 0) + length) }
         } else if line.starts_with("start_time=") {
             let at = micros(line[11..])

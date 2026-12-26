@@ -1,0 +1,22 @@
+namespace freemix.live_source
+
+// FFmpeg expands these tagged YUV inputs to full-range RGBA8. Conversion
+// to RGB consumes the matrix and range, but leaves the transfer and gamut
+// for the linear compositor. Do not infer a colour space from resolution.
+priv fn clip_rgba(tags: freemix.video.DeepTags) -> Option<freemix.types.ColorMetadata> {
+    if tags.range != "tv" && tags.range != "pc" { return .None }
+    match tags.pixel {
+        "yuv420p" | "yuv422p" | "yuv444p" => ()
+        "yuvj420p" | "yuvj422p" | "yuvj444p" if tags.range == "pc" => ()
+        _ => return .None
+    }
+    if tags.space != "bt709" || tags.primaries != "bt709" { return .None }
+    let transfer: freemix.types.TransferFunction = match tags.transfer {
+        "bt709" => .Rec709
+        "iec61966-2-1" => .Srgb
+        "linear" => .Linear
+        "bt470m" => .Gamma22
+        _ => return .None
+    }
+    .Some(freemix.types.ColorMetadata { transfer, primaries: .Rec709, matrix: .Bt709, range: .Full })
+}

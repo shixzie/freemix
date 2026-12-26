@@ -26,6 +26,7 @@ priv struct Mark {
     base_ms: u64
     /// How this run's pictures are stored, when they are not RGBA8.
     deep: Option<freemix.video.DeepSignal> = .None
+    rgba: Option<freemix.types.ColorMetadata> = .None
 }
 
 priv struct Source {
@@ -59,6 +60,7 @@ priv struct Source {
     partway: bool = false
     /// Of the pictures the running child sends.
     deep: Option<freemix.video.DeepSignal> = .None
+    rgba: Option<freemix.types.ColorMetadata> = .None
     /// FFmpeg has yet to describe the first picture, and so to say what the 16-bit codes of this URL mean.
     unread_line: bool = false
     /// What the last description of a URL's first picture asked for, and how often that was not what the
@@ -213,10 +215,10 @@ priv fn tick_ready(s: Source) -> bool {
 
 priv fn position(s: Source) -> Mark {
     let at = if has_video(s) { tick_start(s, s.frames_out) } else { s.samples_out }
-    let found = Mark { at, clip: s.clip, base_ms: s.base_ms, deep: s.deep }
+    let found = Mark { at, clip: s.clip, base_ms: s.base_ms, deep: s.deep, rgba: s.rgba }
     for m in s.marks { if m.at <= at { found = m } }
     let elapsed = (at - found.at) * s.spec.speed_basis_points.to_u64() / 480_000
-    Mark { at, clip: found.clip, base_ms: found.base_ms + elapsed, deep: found.deep }
+    Mark { at, clip: found.clip, base_ms: found.base_ms + elapsed, deep: found.deep, rgba: found.rgba }
 }
 
 priv fn flush(mut s: Source) {
@@ -456,6 +458,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     s.script = if script is .Some(text) { .Some(std.bytes.of_str(text)) } else { .None }
     s.stage = .Running
     s.deep = look.deep
+    s.rgba = look.rgba
     s.unread_line = s.spec.input is .Url(_) && look.deep.is_some()
     s.video_on = video
     s.audio_on = audio
@@ -474,7 +477,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     let here = if has_video(s) { tick_start(s, s.frames_out) } else { s.samples_out }
     while s.marks.len() > 1 && s.marks[1].at <= here { let _ = s.marks.try_remove(0) }
     if s.marks.len() > 0 && s.marks[s.marks.len() - 1].at == at { let _ = s.marks.try_pop() }
-    s.marks.push(Mark { at, clip: s.clip, base_ms: s.base_ms, deep: s.deep })
+    s.marks.push(Mark { at, clip: s.clip, base_ms: s.base_ms, deep: s.deep, rgba: s.rgba })
 }
 
 /// Discards one tick from both streams, or notes what has yet to arrive, so they stay in step.
@@ -838,7 +841,8 @@ priv fn state_of(s: Source) -> SourceState {
 priv fn picture(s: Source, move data: Vec<u8>) -> Option<freemix.types.RawVideo> {
     let .Some(c) = s.spec.video else { return .None }
     let pts = c.rate.pts_ns(s.frames_out)
-    if position(s).deep is .Some(signal) {
+    let mark = position(s)
+    if mark.deep is .Some(signal) {
         let length = (c.rate.pts_ns(s.frames_out + 1) - pts).to_u64()
         let dims = freemix.types.VideoDimensions { width: c.width, height: c.height }
         let labelled: Option<freemix.types.RawVideo> = try freemix.video.deep_video(move data, dims, c.rate, signal, pts, length)
@@ -848,7 +852,7 @@ priv fn picture(s: Source, move data: Vec<u8>) -> Option<freemix.types.RawVideo>
         data: move data
         format: freemix.types.VideoFormat {
             dims: freemix.types.VideoDimensions { width: c.width, height: c.height }
-            rate: c.rate, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED
+            rate: c.rate, pixel: .Rgba8, scan: .Progressive, color: mark.rgba ?? freemix.types.BT709_LIMITED
         }
         pts_ns: pts
         duration_ns: (c.rate.pts_ns(s.frames_out + 1) - pts).to_u64()

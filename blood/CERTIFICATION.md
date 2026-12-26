@@ -383,6 +383,29 @@ blood test --db "$DB/store" pkgs/desktop --engine native -k AppKit
 
 **Media hardware.** `sh tools/e2e/codec_survey.sh --require apple` requires H.264 encode and decode. On the same Mac, FFmpeg 9.1 produced and decoded four moving frames per trial with VideoToolbox for H.264, HEVC (8 and 10 bits) and ProRes 422. AV1 (8 and 10 bits) decoded through VideoToolbox; encoding used software. Encode trials disable software fallback on Apple. Decode trials require a device frame and download it. These trials cover FFmpeg on this host; they do not establish sustainable stream counts or GPU use by a show.
 
+**Local clip timing and colour.** The AVI test reads packet and decoded
+picture timestamps independently. A 25 fps MPEG-4 fixture with MP3 has
+picture timestamps 0, 2, 3, …, so a seek to 40 ms must still show picture
+zero. The PCM control advances at 40 ms. Both files are checked against
+linear audio decode within one sample, including two trimmed loops. Seeking
+can decode up to five seconds of preceding material to recover the held
+picture and cut the sound at the requested sample.
+
+On a deep canvas the managed RGBA tests alternate limited and full-range
+BT.709 bars in FFV1/Matroska and H.264/MP4 clips. They check black, white,
+red, alpha and the linear and sRGB transfer tags across all 20 pictures.
+Run with `FM_REQUIRE_FFMPEG=1` to require the fixture encoders:
+
+```sh
+FM_REQUIRE_FFMPEG=1 blood test --db "$DB/store" pkgs/live_source --engine native -k 'managed RGBA:' -k 'MPEG-TS and AVI'
+```
+
+For GIF and APNG, run the same command with `-k 'animated clips:'` as
+the only filter. At 25 fps the four source pictures last 2, 3, 1 and 1
+frames. The test seeks inside the second picture and checks two trimmed
+loops, including GIF transparency and APNG straight alpha. The fixture
+lasts 280 ms. Seeks beyond the five-second preroll remain unverified.
+
 The FreeMix recording test separately passed for H.264 and HEVC on that Mac. It wrote MP4 through the live sink, decoded all 45 pictures in each file, checked the flash at frame 30 and compared the sound onset within 480 samples at 48 kHz. To require both encoders:
 
 ```sh
@@ -841,8 +864,15 @@ per plane per picture. This short offline test gives no sustained rate.
 
 The second command copies the probe into disposable directories with
 stand-in workers that ignore termination requests. It checks refusal of a
-bad header and deadlines for missing Ready and blocked input, verifies
+bad header and deadlines for missing Ready, blocked input and stalled Drain, verifies
 that the child is gone and requires no encoded files to be published.
+
+The incremental parent reserves four draws in all, including queued input,
+partial writes, pending replies, accepted frames and unread results. A
+dedicated owner must step the worker even while idle and during shutdown
+to enforce the five-second deadlines. Cancellation invalidates outstanding
+results before the child is reaped. The daemon does not enable this encoder
+for guest returns.
 
 ## 3.5 PTZ
 
@@ -1414,7 +1444,7 @@ Where a limit names something that is still engineering work, the row cannot pas
 | IN-001 | Local camera/capture inputs at SD, HD, UHD; common progressive and int | exercised | 1.5, 3.1 | P: 10 of 10 replugs return within 10 s with the same input ID; S: sound within 20 ms |
 | IN-002 | Vendor capture adapters through the FreeMix capture SDK: Blackmagic, A | adapter | 3.1, 3.2, 3.3; AJA and Bluefish444 adapters are engineering work | P: 5 of 5 pulled cables are reported within 2 s and come back within 10 s; every unsupported feature refused by name |
 | IN-003 | Video files and growing files | exercised | 12.3 (growing files); end triggers are engineering work | S: position exact to the frame, in 20 of 20 seeks; no skipped picture while the file grows for 4 h |
-| IN-004 | Common containers/codecs: MP4, MOV, MKV, MXF, MPEG-TS, AVI and license | exercised | needs no sitting: engineering work left (AAC start, AVI with MP3, range and transfer metadata) | S: size, rate, colour, rotation, channels and interlace of every golden file as `ffprobe` tells them, 0 differences |
+| IN-004 | Common containers/codecs: MP4, MOV, MKV, MXF, MPEG-TS, AVI and license | exercised | needs no sitting: engineering work left (raw AAC start, other colour spaces and metadata) | S: size, rate, colour, rotation, channels and interlace of every golden file as `ffprobe` tells them, 0 differences |
 | IN-005 | Audio files and multichannel audio-only devices | exercised | 5.1, 1.6 | S: every channel where the map says, 0 mixed; C: gap 0 samples in `audio_patch.sh`; P: drift below 1 ms over 2 h |
 | IN-006 | Media List input | exercised | 1.1 page 28; lengths and search in Studio are engineering work | P: lengths within one frame; 50 automatic changes in order, none black |
 | IN-007 | DVD/menu input where platform and licensing allow | exercised | 8.7 | P: 3 discs of 3, every menu button reached; judge Operator for subtitles and aspect |

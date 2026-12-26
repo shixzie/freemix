@@ -117,6 +117,10 @@ blood test  --engine vm --db "$TMPDIR/db-me" pkgs/scheduler
 
 ## Build and run native executables
 
+For tested containers and codecs, recording limits and direct FFmpeg support,
+see [Media compatibility](MEDIA.md). See [Video backends](apps/freemixd/VIDEO.md)
+for hardware selection, fallback and how to check which device is in use.
+
 Build from `blood/` with each app's exact `entry`; `tools/package/programs.tsv` lists the entries of all release
 programs. The daemon build needs about 10 GiB of memory. Linking `freemix-studio` with its windows needs a Mac.
 

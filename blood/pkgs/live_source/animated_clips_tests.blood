@@ -1,0 +1,103 @@
+namespace freemix.live_source
+
+// Four numbered pictures. The upper strip is transparent, the lower one
+// is translucent red (above GIF's binary alpha threshold). Leave the middle opaque.
+priv fn write_animation(path: str, codec: str) -> bool needs { freemix.process.Processes }
+    fails { freemix.process.ProcError } {
+    let bars = "255*mod(floor(N/pow(2,floor(X/8))),2)"
+    let pixels = "geq=r='if(gte(Y,48),255,${bars})':g='${bars}':b='${bars}':a='if(lt(Y,16),0,if(gte(Y,48),160,255))'"
+    let timing = "setpts='if(eq(N,0),0,if(eq(N,1),2,N+3))'"
+    let palette = if codec == "gif" { ",split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=none" } else { "" }
+    run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        "nullsrc=64x64:r=25,trim=end_frame=4,format=gbrap,${pixels},format=rgba,${timing}${palette}",
+        "-fps_mode", "passthrough", "-c:v", codec.clone(), "-threads", "1", "-f", codec.clone(), path.clone()])?
+}
+
+priv fn animation_ticks(path: str) -> Vec<u64> needs { freemix.process.Processes, std.test.Asserts } {
+    let text = output_of(["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS,
+        "-select_streams", "v:0", "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", "file:${path}"], "ffprobe")
+    let ticks: Vec<u64> = []
+    let index = 0u64
+    for line in text.trim().split("\n") {
+        let pair = line.trim().split(",")
+        assert pair.len() == 2
+        let at = micros(pair[0]) ?? -1
+        let length = micros(pair[1]) ?? -1
+        assert at == ticks.len().to_i64() * 40_000
+        assert length > 0 && length <= 120_000 && length % 40_000 == 0
+        for _ in 0..(length.to_u64() / 40_000) { ticks.push(index) }
+        index += 1
+    }
+    assert ticks == [0u64, 0, 1, 1, 1, 2, 3]
+    ticks
+}
+
+priv fn animation_run(id: u64, codec: str, start: u64, count: u64, ends: bool) -> Vec<u64>
+    needs { Sources, std.sys.Clock, std.test.Asserts } fails { SourceError } {
+    let out: Vec<u64> = []
+    let until = std.sys.Clock.now() + 10_000 * NS_PER_MS
+    while std.sys.Clock.now() < until {
+        Sources.poll(20)
+        let block = Sources.read(id, 1920)?
+        if block.state == .Buffering { continue }
+        if block.state == .Ended && ends { break }
+        assert block.state == .Playing && block.audio.is_none()
+        let .Some(f) = block.image else { assert false; return [] }
+        let i = out.len()
+        assert f.format.pixel == .Rgba8 && f.data.len() == 64 * 64 * 4
+        let low: u64 = (56 * 64 + 60) * 4
+        assert f.pts_ns == i.to_i64() * 40_000_000 && f.duration_ns == 40_000_000
+        assert block.position_ms == (start + i % count) * 40
+        assert f.data[3] == 0 && f.data[32 * 64 * 4 + 3] == 255
+        assert f.data[low] == 255 && f.data[low + 1] == 0 && f.data[low + 2] == 0
+        assert f.data[low + 3] == (if codec == "gif" { 255u8 } else { 160u8 })
+        out.push(number_of(f.data))
+        if !ends && out.len() == 2 * count { return out }
+        assert !ends || out.len() <= count
+    }
+    assert ends && Sources.status(id)?.state == .Ended
+    out
+}
+
+priv fn animation_test(codec: str)
+    needs { Sources, freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc, std.test.Asserts }
+    fails { SourceError, freemix.process.ProcError, std.sys.IoError } {
+    if !format_tools()? { return }
+    let w = writer()
+    assert !w.encoders.is_empty() && !w.muxers.is_empty()
+    if !format_writer(mut w, codec, codec) { say_missing(w); return }
+    let dir = std.test.TempDir.with_prefix("fmanimation")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let path = std.path.join(std.test.TempDir.path(dir), "bars.${codec}")
+    assert write_animation(path, codec)?
+    let ticks = animation_ticks(path)
+    let spec = SourceSpec { input: clips([path.clone()], false), video: .Some(SMALL), audio: false }
+    let id = Sources.open(spec)?
+    assert animation_run(id, codec, 0, ticks.len(), true)? == ticks
+    // Some demuxers omit the container duration. The play-to-end check
+    // above measures it from the pictures in either case.
+    if Sources.status(id)?.duration_ms is .Some(ms) { assert ms == ticks.len() * 40 }
+    // At 120 ms the second picture has already been on screen for 40 ms.
+    Sources.seek(id, 0, 120)?
+    assert animation_run(id, codec, 3, ticks.len() - 3, true)? == ticks[3..].to_vec()
+    Sources.close(id)?
+    spec.input = .Clips { clips: [Clip { path, start_ms: 40, end_ms: .Some(240) }], repeat: true }
+    let looped = Sources.open(spec)?
+    let want = ticks[1..6].to_vec()
+    for i in 1..6 { want.push(ticks[i]) }
+    assert animation_run(looped, codec, 0, 5, false)? == want
+    assert Sources.status(looped)?.duration_ms == .Some(200)
+    Sources.close(looped)?
+}
+
+test "animated clips: GIF delays, binary transparency, seek and loop" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        animation_test("gif")?
+    } } }
+}
+
+test "animated clips: APNG delays, straight alpha, seek and loop" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        animation_test("apng")?
+    } } }
+}
