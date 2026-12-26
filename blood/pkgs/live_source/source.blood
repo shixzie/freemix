@@ -475,7 +475,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
 
 /// Discards one tick from both streams, or notes what has yet to arrive, so they stay in step.
 priv fn drop_tick(mut s: Source) {
-    s.burst.quiet = 0
+    s.burst.opening.ran_over()
     if s.burst.begun && !s.paused { note_loss(mut s) } else { s.dropped += 1 }
     let samples: u64 = 480
     if has_video(s) {

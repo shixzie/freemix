@@ -27,17 +27,12 @@ priv struct Burst {
     seen: u64 = 0
     /// The fewest ticks that were waiting in this window.
     low: u64 = std.u64.MAX
-    /// Ticks to give back, those since the last one went, and those since a piece of sound went.
-    debt: u64 = 0
-    since: u64 = 0
-    still: u64 = 0
+    give: GiveBack = GiveBack {}
     /// Samples given back ahead of the next tick by a source without pictures.
     lone: i64 = 0
     /// The first picture of this connection was shown. Before that a server's backlog goes by unseen.
     begun: bool = false
-    /// Ticks since the backlog last ran over, and since there was something to show.
-    quiet: u64 = 0
-    waited: u64 = 0
+    opening: Opening = Opening {}
     /// Pictures dropped since the last one was shown, in all, and the most between two that were shown.
     step: u64 = 0
     lost: u64 = 0
@@ -52,13 +47,12 @@ priv fn ahead(s: Source) -> i64 {
     if !s.spec.audio { 0 } else if has_video(s) { s.samples_out.to_i64() - tick_start(s, s.frames_out).to_i64() } else { s.burst.lone }
 }
 
-/// Sound that is half a tick ahead waits for its picture to go, whatever else happens.
-priv fn owed(s: Source) -> u64 { if s.spec.audio && ahead(s) * 2 >= tick_sound(s).to_i64() { 1 } else { 0 } }
+priv fn owed(s: Source) -> u64 { if s.spec.audio { give_owed(ahead(s), tick_sound(s)) } else { 0 } }
 
 /// The source ran dry: whatever waits is needed.
 priv fn note_gap(mut s: Source) {
     s.burst.low = 0
-    s.burst.debt = owed(s)
+    s.burst.give.debt = owed(s)
 }
 
 /// Notes one delivered tick. After a window it is known how much delay nothing needed.
@@ -67,7 +61,7 @@ priv fn note_tick(mut s: Source, waiting: u64) {
     s.burst.seen += 1
     if s.burst.seen < BURST_WINDOW { return }
     let unused = std.num.min<u64>(s.burst.room, s.burst.low.saturating_sub(BURST_MARGIN))
-    s.burst.debt = std.num.max<u64>(unused, owed(s))
+    s.burst.give.debt = std.num.max<u64>(unused, owed(s))
     s.burst.seen = 0
     s.burst.low = std.u64.MAX
 }
@@ -78,17 +72,38 @@ priv fn renew(mut b: Burst) { b = Burst { spare: b.spare, lost: b.lost, most: b.
 /// A stream whose first picture has yet to be shown.
 priv fn warming(s: Source) -> bool { s.spec.input is .Url(_) && !holds(s) && !s.burst.begun }
 
+/// A new stream's first ticks, which go by unseen until its backlog has: for a fifth of a second without a surplus, and at
+/// most one second. For every live input.
+@derive(Copy, Eq, Show)
+pub struct Opening {
+    /// Ticks since the backlog last ran over, and since there was something to show.
+    quiet: u64 = 0
+    waited: u64 = 0
+}
+
+/// Whether one more tick goes by unseen.
+pub fn Opening.passes(mut o: Opening, fifth: u64) -> bool {
+    if o.quiet >= fifth || o.waited >= fifth * 5 { return false }
+    o.quiet += 1
+    o.waited += 1
+    true
+}
+
+/// More came than the queue is meant to hold.
+pub fn Opening.ran_over(mut o: Opening) { o.quiet = 0 }
+
 /// Servers hand a new reader up to seconds of backlog at once, and with sound that comes later all of it would stay
 /// as delay. So for a fifth of a second without such a surplus, and at most one second, ticks go by unseen. True
 /// once the next one may be shown.
 priv fn warm(mut s: Source) -> bool {
     let fifth = if s.spec.video is .Some(c) { std.num.max<u64>(c.rate.num / (c.rate.den * 5), 1) } else { 6 }
-    if s.stage == .Running && !s.video_done && s.burst.quiet < fifth && s.burst.waited < fifth * 5 {
-        let quiet = s.burst.quiet
-        drop_tick(mut s)
-        s.burst.quiet = quiet + 1
-        s.burst.waited += 1
-        return false
+    if s.stage == .Running && !s.video_done {
+        let opening = s.burst.opening
+        if opening.passes(fifth) {
+            drop_tick(mut s)
+            s.burst.opening = opening
+            return false
+        }
     }
     while ready_ticks(s) > picture_places(s.spec) { drop_tick(mut s) }
     renew(mut s.burst)
@@ -96,23 +111,21 @@ priv fn warm(mut s: Source) -> bool {
     true
 }
 
-/// Gives back a little delay before a tick of `n` samples: answers the piece of sound to cut out of it. Half a tick of
-/// sound goes ahead at the most before its picture follows. The only place that drops a picture to shorten the queue,
-/// one in a call and one in `GIVE_BACK` ticks, and none if one was dropped just before.
+/// Gives back a little delay before a tick of `n` samples: answers the piece of sound to cut out of it. The only place
+/// that drops a picture to shorten the queue.
 priv fn give_back(mut s: Source, n: u64) -> Option<Cut> {
-    if s.burst.debt == 0 { return .None }
-    s.burst.since += 1
-    s.burst.still += 1
-    if s.spec.audio && owed(s) == 0 { return find_cut(mut s, n) }
-    if s.burst.since < GIVE_BACK { return .None }
+    let view = GiveView { sound: s.sound, width: if s.spec.audio { bus_width(s.spec) } else { 0 }, samples: n, tick: tick_sound(s),
+        ahead: ahead(s), spare: !has_video(s) || (s.burst.step == 0 && ready_frames(s) >= 2) }
+    match s.burst.give.next(view) {
+        .Wait => return .None,
+        .Cut(cut) => return .Some(cut),
+        .Tick => {}
+    }
     if has_video(s) {
-        if s.burst.step > 0 || ready_frames(s) < 2 { return .None }
         if s.frames.try_remove(0) is .Some(old) { keep_buffer(mut s, move old) }
         s.frames_out += 1
         note_loss(mut s)
     } else { s.burst.lone -= LONE_TICK.to_i64() }
-    s.burst.since = 0
-    s.burst.debt -= 1
     s.burst.room = s.burst.room.saturating_sub(1)
     .None
 }

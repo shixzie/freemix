@@ -1,0 +1,63 @@
+namespace freemixd_main
+
+// How the queues behind the daemon's own SRT and RTMP listeners lose delay. A connection opens with everything that came
+// while FFmpeg looked at the stream: that goes by before the first picture is shown. What a burst leaves later is given back
+// a picture at a time by the same `GiveBack` as a network camera's, with the pitch of the sound kept.
+
+/// The queue is judged after this many seconds.
+priv const PACE_WINDOW_S: u64 = 5
+
+/// What `stats` says of a listener's queue.
+@derive(Copy, Eq, Show)
+pub struct PaceView {
+    /// Pictures dropped after the first was shown, the most in one step, and those still to give back.
+    pub lost: u64 = 0
+    pub most: u64 = 0
+    pub giving: u64 = 0
+}
+
+priv struct ListenerPace {
+    opening: freemix.live_source.Opening = freemix.live_source.Opening {}
+    /// The first picture of this connection was shown.
+    begun: bool = false
+    give: freemix.live_source.GiveBack = freemix.live_source.GiveBack {}
+    /// The fewest whole ticks left after one was taken, and how many were taken since the last look.
+    least: u64 = std.u64.MAX
+    ticks: u64 = 0
+    /// Pictures dropped since the last one was shown, in all, and the most between two that were shown.
+    step: u64 = 0
+    lost: u64 = 0
+    most: u64 = 0
+}
+
+/// A new connection. What was counted stays.
+priv fn pace_renew(mut p: ListenerPace) { p = ListenerPace { lost: p.lost, most: p.most } }
+
+priv fn pace_view(p: ListenerPace) -> PaceView { PaceView { lost: p.lost, most: p.most, giving: p.give.debt } }
+
+/// A picture was dropped. Before the first one was shown nobody misses it.
+priv fn pace_lose(mut p: ListenerPace) {
+    if !p.begun { return }
+    p.lost += 1
+    p.step += 1
+    p.most = std.num.max<u64>(p.most, p.step)
+}
+
+/// The queue ran dry: whatever waits is needed.
+priv fn pace_dry(mut p: ListenerPace, owed: u64) {
+    p.least = 0
+    p.give.debt = owed
+}
+
+/// After each tick: what the queue never needed, beyond `margin`, is delay to give back.
+priv fn pace_note(mut p: ListenerPace, waiting: u64, margin: u64, rate: freemix.types.FrameRate, owed: u64) {
+    p.step = 0
+    p.least = std.num.min<u64>(p.least, waiting)
+    p.ticks += 1
+    if p.ticks * rate.den < PACE_WINDOW_S * rate.num { return }
+    p.give.debt = std.num.max<u64>(p.least.saturating_sub(margin), owed)
+    p.ticks = 0
+    p.least = std.u64.MAX
+}
+
+priv fn pace_fifth(rate: freemix.types.FrameRate) -> u64 { std.num.max<u64>(rate.num / (rate.den * 5), 1) }

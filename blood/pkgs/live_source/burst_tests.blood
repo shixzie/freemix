@@ -90,7 +90,7 @@ test "url transports: delay that nothing needs goes back one picture at a time, 
         // Of 30 pictures the ordinary queue stays; every other one went alone and at least 100 ticks after the last.
         let extra = 30 - picture_places(s.spec)
         assert jump == 2 && cuts >= extra && cuts <= extra + 1 && near >= GIVE_BACK
-        assert s.burst.lost == cuts && s.burst.most == 1 && s.burst.debt == 0 && s.burst.room <= 1
+        assert s.burst.lost == cuts && s.burst.most == 1 && s.burst.give.debt == 0 && s.burst.room <= 1
         // A 1 kHz tone at half scale moves by 0.0654 at the most from one sample to the next, and is never faster.
         assert !audio || (rough > 0.06 && rough < 0.0656)
         // Sound and pictures end within half a tick of each other.
@@ -102,9 +102,9 @@ test "url transports: a source that runs dry keeps its delay, and what cannot be
     let s = burst_source(false)
     for n in 0..30 { burst_feed(mut s, n) }
     for n in 30..330u64 { let _ = read_tick(mut s, 0)?; burst_feed(mut s, n) }
-    assert s.burst.debt > 1
+    assert s.burst.give.debt > 1
     note_gap(mut s)
-    assert s.burst.debt <= 1 && s.burst.lost == 0
+    assert s.burst.give.debt <= 1 && s.burst.lost == 0
     // Two seconds are the bound. What comes on top in one go is one step of that size, and is said.
     let before = s.frames.len()
     for n in 330..390u64 { burst_feed(mut s, n) }

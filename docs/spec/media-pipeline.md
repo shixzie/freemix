@@ -223,7 +223,7 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
 |---|---|---|
 | Files, most streams, encoding | FFmpeg child processes (`freemix.live_source`, `freemix.live_sink`) | The children have no sandbox of their own |
 | SRT | FFmpeg | Rendezvous mode is refused. FFmpeg gives no round-trip time |
-| RTMP ingest | Written in Blood | No RTMPS. In 3 of 10 starts the pictures ran unevenly |
+| RTMP ingest | Written in Blood | No RTMPS. Tried with FFmpeg as the publisher, not with hardware encoders |
 | OMT with VMX | Written in Blood | Tried on one machine only |
 | Guests (WebRTC) | Written in Blood, with FFmpeg for the codecs | No simulcast. Safari untested. The cryptography was not audited |
 | Telephones (SIP) | Written in Blood | No video calls |

@@ -180,7 +180,7 @@ priv fn status_of(s: Source) -> SourceStatus {
     else if tick_ready(s) || (s.stage == .Stopped && more) { state = .Playing }
     SourceStatus {
         id: s.id, state, paused: s.paused, generation: s.generation, clip: at.clip, position_ms: at.base_ms,
-        duration_ms: duration, growth: growth_status(s), buffered_frames: s.frames.len(), picture_bytes: picture_bytes(s), buffered_samples: held(s), dropped: s.dropped, lost: s.burst.lost, lost_most: s.burst.most, giving: s.burst.debt,
+        duration_ms: duration, growth: growth_status(s), buffered_frames: s.frames.len(), picture_bytes: picture_bytes(s), buffered_samples: held(s), dropped: s.dropped, lost: s.burst.lost, lost_most: s.burst.most, giving: s.burst.give.debt,
         underruns: s.underruns, reconnects: s.reconnects, last_error: s.last_error, message_bytes: s.messages,
         channels, device_latency: s.device_latency, device_priority: s.device_priority, tls_unchecked: s.spec.input is .Url(url) && (tls_unchecked(url) || (s.listed && url.starts_with("https://")))
         parked: s.parked

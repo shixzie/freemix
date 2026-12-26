@@ -173,8 +173,15 @@ test "rtmp publisher: one connection feeds pictures, sound and the recorder unti
 
         let frames: Vec<freemix.render.SourceFrame> = []
         let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        // The opening goes by unseen, and then four ticks have to wait.
+        for _ in 0..6 {
+            SrtStage.give(1, srt_pixels(0), srt_tone(1_600, 0.0))
+            RtmpInlets.pump_once(40)
+            assert RtmpInlets.take(id, 1_600) is .None
+        }
         SrtStage.give(1, srt_pixels(1), srt_tone(1_600, 0.25))
         SrtStage.give(1, srt_pixels(2), srt_tone(1_600, 0.5))
+        for _ in 0..2 { SrtStage.give(1, srt_pixels(3), srt_tone(1_600, 0.5)) }
         RtmpInlets.pump_once(40)
         rtmp_publish_tick(mut desk, show, 1_600, mut frames, mut blocks)
         assert frames.len() == 1 && frames[0].frame.data[0] == 1 && blocks[0].samples[3_199] == 0.25
@@ -355,4 +362,53 @@ test "rtmp publisher: a recording needs its publisher and a name nothing else us
     for (input, path) in [(4u64, "/rec/guest.mp4"), (3, "/rec/program.mp4"), (3, "/show/guest.mp4"), (3, "/a/b.freemix/guest.mp4")] {
         assert (try plan_rtmp_record(l, [DirectGrant { input, path: path.clone() }], reserved)).is_err()
     }
+}
+
+/// Twenty seconds of a publisher whose sound comes `late` ticks after its pictures: ticks without a picture, pictures
+/// dropped and ticks without sound, all after the first five seconds. Every fifth picture comes one tick late, and the
+/// sound of `lump` ticks comes together with the last of them.
+priv fn rtmp_late_sound(plan: RtmpPublishPlan, late: u64, lump: u64 = 1) -> (u64, u64, u64) {
+    let r = RtmpReader { plan: plan.clone(), most: rtmp_room(plan, 1), child: .Some(1) }
+    r.deck = RtmpDeck { video: true, audio: true }
+    let (none, still, before) = (0u64, 0u64, 0u64)
+    let samples = rtmp_tick_at(plan, 1)
+    let block: Vec<u8> = []
+    for _ in 0..samples * plan.grant.channels { for b in [0u8, 0, 0, 0x3F] { block.push(b) } }
+    for t in 0..600u64 {
+        let come = if t % 5 == 3 { 0u64 } else if t % 5 == 4 { 2 } else { 1 }
+        for _ in 0..come { rtmp_keep_picture(mut r, Vec.zeroed_u8(rtmp_frame_bytes(plan))) }
+        if t >= late && t % lump == lump - 1 { for _ in 0..lump { rtmp_keep_sound(mut r, block) } }
+        rtmp_trim(mut r)
+        // Not a picture more is held than the sound asks for.
+        assert r.deck.frames.len() <= std.num.max<u64>(RTMP_DECK_FRAMES, late + lump + 14)
+        let got = rtmp_take(mut r, samples)
+        if t == 150 { before = r.dropped }
+        if t <= 150 { continue }
+        match got {
+            .None => none += 1,
+            .Some(tick) => if !(tick.sound is .Some(s) && s.all { v => v == 0.5 }) { still += 1 },
+        }
+    }
+    (none, r.dropped - before, still)
+}
+
+test "rtmp publisher: sound that comes later than its pictures costs neither pictures nor sound" {
+    let p = rtmp_live_project()?
+    let show = freemix.engine.from_project(p)?
+    let plans = plan_rtmp_publish_inputs(rtmp_live_plan(rtmp_live_text("", p.inputs[2].id.value))?, .Some(srt_native(p)), show, p)?
+    for late in [0u64, 4, 7, 9, 12, 20, 24] {
+        assert "${late}: ${std.text.show(rtmp_late_sound(plans[0], late))}" == "${late}: (0, 0, 0)"
+    }
+    // Sound that also comes in lumps: once the queue has learned it, nothing repeats, stops or goes.
+    for lump in [3u64, 5, 9] {
+        let (none, _, still) = rtmp_late_sound(plans[0], 9, lump)
+        assert "${lump}: ${none} ${still}" == "${lump}: 0 0"
+    }
+    // Beyond a second the sound is given up, and the pictures still run evenly.
+    let (none, dropped, still) = rtmp_late_sound(plans[0], 60)
+    assert "${none} ${dropped} ${still}" == "0 0 449"
+    // A second of pictures where memory allows it, and what it always was where not.
+    let big = plans[0].clone()
+    big.canvas = freemix.live_source.Canvas { width: 3840, height: 2160, rate: big.canvas.rate }
+    assert rtmp_room(plans[0], 1) >= 24 && rtmp_room(big, 1) >= 24 && rtmp_room(big, 8) == RTMP_DECK_FRAMES
 }

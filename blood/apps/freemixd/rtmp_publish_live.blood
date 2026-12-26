@@ -6,7 +6,8 @@ namespace freemixd_main
 // own worker writes them to disk.
 
 priv const RTMP_DECK_FRAMES: u64 = 8
-priv const RTMP_DECK_PRIME: u64 = 2
+/// Whole ticks a start waits for. With fewer, FFmpeg's publishers ran the queue dry every few seconds.
+priv const RTMP_DECK_PRIME: u64 = 4
 priv const RTMP_DECK_RATE: u64 = 48_000
 priv const RTMP_DECK_MAX_BYTES: u64 = 1_073_741_824
 /// Compressed bytes a slow decoder may leave waiting.
@@ -29,6 +30,7 @@ pub struct RtmpPublishHealth {
     pub dropped: u64 = 0
     pub underruns: u64 = 0
     pub buffered: u64 = 0
+    pub pace: PaceView = PaceView {}
 }
 
 @derive(Eq, Show)
@@ -78,12 +80,18 @@ priv struct RtmpDeck {
     /// Sound still to arrive that belongs to ticks already played or dropped.
     debt: u64 = 0
     primed: bool = false
+    /// Pictures held in this run: as few as always, and more only as its sound turned out to come later.
+    room: u64 = RTMP_DECK_FRAMES
+    /// The sound did not come although the queue was full, so pictures no longer wait for it.
+    deaf: bool = false
     frames_out: u64 = 0
     samples_out: u64 = 0
 }
 
 priv struct RtmpReader {
     plan: RtmpPublishPlan
+    /// What `deck.room` may grow to.
+    most: u64 = RTMP_DECK_FRAMES
     flv: freemix.network.RtmpFlv = freemix.network.RtmpFlv {}
     connected: bool = false
     child: Option<u64> = .None
@@ -91,6 +99,10 @@ priv struct RtmpReader {
     feed: Vec<u8> = []
     at: u64 = 0
     deck: RtmpDeck = RtmpDeck {}
+    pace: ListenerPace = ListenerPace {}
+    /// Whole ticks a start waits for, and that are never taken for delay nobody needs. Each time a playing queue runs dry
+    /// it asks for two more, up to half of `most`. What was learned outlives a connection.
+    reserve: u64 = RTMP_DECK_PRIME
     started_ms: Option<u64> = .None
     /// The last output, or the first input after a pause.
     moved_ms: u64 = 0
@@ -218,6 +230,7 @@ priv fn rtmp_start_child(mut r: RtmpReader, mut dead: Vec<u64>, shape: freemix.n
     r.decoders += 1
     r.moved_ms = now_ms
     r.deck = RtmpDeck { video: shape.video, audio: shape.audio }
+    pace_renew(mut r.pace)
     true
 }
 
@@ -255,6 +268,14 @@ priv fn rtmp_decode_packet(mut r: RtmpReader, mut dead: Vec<u64>, event: freemix
 
 // ---------------------------------------------------------------- decoded media
 
+/// Pictures one of `sharers` publishers may hold: a second for sound that comes later than its pictures, fewer where all
+/// of them would not fit into `RTMP_DECK_MAX_BYTES`, and never less than `RTMP_DECK_FRAMES`.
+priv fn rtmp_room(p: RtmpPublishPlan, sharers: u64) -> u64 {
+    let fit = (RTMP_DECK_MAX_BYTES / sharers).saturating_sub(RTMP_FEED_MAX_BYTES) / std.num.max<u64>(rtmp_frame_bytes(p), 1)
+    let second = (p.canvas.rate.num + p.canvas.rate.den - 1) / p.canvas.rate.den
+    std.num.max<u64>(std.num.min<u64>(second, fit.saturating_sub(1)), RTMP_DECK_FRAMES)
+}
+
 /// The first sample of this file's tick `n`, exact for rational rates.
 priv fn rtmp_tick_at(p: RtmpPublishPlan, n: u64) -> u64 { n * RTMP_DECK_RATE * p.canvas.rate.den / p.canvas.rate.num }
 
@@ -270,6 +291,7 @@ priv fn rtmp_skip_sound(mut d: RtmpDeck, stride: u64, n: u64) {
 /// Drops the oldest picture together with its sound, so the two stay in step.
 priv fn rtmp_drop_tick(mut r: RtmpReader) {
     r.dropped += 1
+    pace_lose(mut r.pace)
     let _ = r.deck.frames.pop_front()
     r.deck.frames_out += 1
     let until = rtmp_tick_at(r.plan, r.deck.frames_out)
@@ -288,32 +310,92 @@ priv fn rtmp_read_video(mut r: RtmpReader, id: u64, now_ms: u64) needs { freemix
         r.deck.filled += bytes
         if r.deck.filled < size { continue }
         r.deck.filled = 0
-        r.pictures += 1
         let done: Vec<u8> = []
         std.mem.swap(mut done, mut r.deck.partial)
-        r.deck.frames.push_back(move done)
-        if r.deck.frames.len() > RTMP_DECK_FRAMES { rtmp_drop_tick(mut r) }
+        rtmp_keep_picture(mut r, move done)
     }
+}
+
+priv fn rtmp_keep_picture(mut r: RtmpReader, move data: Vec<u8>) {
+    r.pictures += 1
+    r.deck.frames.push_back(move data)
+    if r.deck.frames.len() > r.most { rtmp_drop_tick(mut r) }
 }
 
 priv fn rtmp_read_audio(mut r: RtmpReader, id: u64, now_ms: u64) needs { freemix.process.Processes }
     fails { freemix.process.ProcError } {
     let buf: [u8; 32768] = [0u8; 32768]
-    let stride = rtmp_stride(r.plan)
     for _ in 0..32 {
         let .Moved { bytes } = freemix.process.Processes.read(id, .Extra, mut buf)? else { return }
         r.moved_ms = now_ms
-        let owed = std.num.min<u64>(bytes, r.deck.debt)
-        r.deck.debt -= owed
-        r.deck.sound.push_bytes(buf[owed..bytes])
-        r.sound_bytes = r.sound_bytes.saturating_add(bytes)
-        // Pictures set the pace; half a second more covers uneven muxing.
-        let cap = (rtmp_tick_at(r.plan, RTMP_DECK_FRAMES) + RTMP_DECK_RATE / 2) * stride
-        while r.deck.sound.len() > cap {
-            if r.deck.video { rtmp_drop_tick(mut r) } else {
-                r.dropped += 1
-                rtmp_skip_sound(mut r.deck, stride, RTMP_DECK_RATE / 100)
-            }
+        rtmp_keep_sound(mut r, buf[..bytes])
+    }
+}
+
+/// Samples of the next tick, and how far the sound is ahead of the pictures.
+priv fn rtmp_tick(r: RtmpReader) -> u64 { rtmp_tick_at(r.plan, r.deck.frames_out + 1) - rtmp_tick_at(r.plan, r.deck.frames_out) }
+priv fn rtmp_ahead(r: RtmpReader) -> i64 { r.deck.samples_out.to_i64() - rtmp_tick_at(r.plan, r.deck.frames_out).to_i64() }
+priv fn rtmp_owed(r: RtmpReader) -> u64 { if r.deck.audio { freemix.live_source.give_owed(rtmp_ahead(r), rtmp_tick(r)) } else { 0 } }
+
+/// Whole ticks that wait: pictures whose sound is there too, unless it was given up.
+priv fn rtmp_waiting(r: RtmpReader) -> u64 {
+    if !r.deck.audio || r.deck.deaf { return r.deck.frames.len() }
+    std.num.min<u64>(r.deck.frames.len(), r.deck.sound.len() / (rtmp_stride(r.plan) * rtmp_tick(r)))
+}
+
+/// Once both pipes were read. A queue over its room grows while its pictures only wait for their sound, and for a burst
+/// once it plays; `rtmp_give` shortens it again. Only the backlog of a new connection is dropped, and what exceeds `most`.
+priv fn rtmp_trim(mut r: RtmpReader) {
+    if r.deck.frames.len() <= r.deck.room { return }
+    if r.pace.begun || (r.deck.audio && !r.deck.deaf && rtmp_waiting(r) < r.reserve) { r.deck.room = std.num.min<u64>(r.deck.frames.len(), r.most) }
+    while r.deck.frames.len() > r.deck.room {
+        rtmp_drop_tick(mut r)
+        r.pace.opening.ran_over()
+    }
+}
+
+/// Lets the backlog of a new connection go by. True once the next tick may be shown.
+priv fn rtmp_open(mut r: RtmpReader) -> bool {
+    if r.pace.opening.passes(pace_fifth(r.plan.canvas.rate)) {
+        rtmp_drop_tick(mut r)
+        return false
+    }
+    while rtmp_waiting(r) > r.reserve { rtmp_drop_tick(mut r) }
+    // A full queue starts in any case.
+    r.pace.begun = rtmp_waiting(r) >= r.reserve || r.deck.frames.len() >= r.most
+    r.pace.begun
+}
+
+/// Gives back a little delay before a tick of `n` samples: answers the piece of sound to cut out of it.
+priv fn rtmp_give(mut r: RtmpReader, n: u64) -> Option<freemix.live_source.Cut> {
+    let view = freemix.live_source.GiveView { sound: r.deck.sound, width: if r.deck.audio { r.plan.grant.channels } else { 0 }, samples: n,
+        tick: rtmp_tick(r), ahead: rtmp_ahead(r), spare: r.pace.step == 0 && r.deck.frames.len() >= 2 }
+    match r.pace.give.next(view) {
+        .Wait => {}
+        .Cut(cut) => return .Some(cut),
+        .Tick => {
+            let _ = r.deck.frames.pop_front()
+            r.deck.frames_out += 1
+            r.deck.room = std.num.max<u64>(r.deck.room - 1, RTMP_DECK_FRAMES)
+            r.dropped += 1
+            pace_lose(mut r.pace)
+        }
+    }
+    .None
+}
+
+priv fn rtmp_keep_sound(mut r: RtmpReader, bytes: [u8]) {
+    let stride = rtmp_stride(r.plan)
+    let owed = std.num.min<u64>(bytes.len(), r.deck.debt)
+    r.deck.debt -= owed
+    r.deck.sound.push_bytes(bytes[owed..])
+    r.sound_bytes = r.sound_bytes.saturating_add(bytes.len())
+    // Pictures set the pace; half a second more covers uneven muxing.
+    let cap = (rtmp_tick_at(r.plan, r.deck.room) + RTMP_DECK_RATE / 2) * stride
+    while r.deck.sound.len() > cap {
+        if r.deck.video { rtmp_drop_tick(mut r) } else {
+            r.dropped += 1
+            rtmp_skip_sound(mut r.deck, stride, RTMP_DECK_RATE / 100)
         }
     }
 }
@@ -338,6 +420,7 @@ priv fn rtmp_move_child(mut r: RtmpReader, id: u64, now_ms: u64) -> bool needs {
     }
     if r.deck.video { rtmp_read_video(mut r, id, now_ms)? }
     if r.deck.audio { rtmp_read_audio(mut r, id, now_ms)? }
+    if r.deck.video { rtmp_trim(mut r) }
     !(freemix.process.Processes.poll_once(id)?.phase is .Exited { .. })
 }
 
@@ -355,7 +438,11 @@ priv fn rtmp_pump_child(mut r: RtmpReader, mut dead: Vec<u64>, now_ms: u64) need
 }
 
 /// NaN and infinity become silence, as does sound that has not arrived.
-priv fn rtmp_take_sound(mut r: RtmpReader, n: u64) -> Vec<f32> {
+priv fn rtmp_take_sound(mut r: RtmpReader, n: u64, cut: Option<freemix.live_source.Cut>) -> Vec<f32> {
+    if cut is .Some(piece) {
+        r.deck.samples_out += n + piece.length
+        return freemix.live_source.take_cut(mut r.deck.sound, r.plan.grant.channels, n, piece)
+    }
     let width = r.plan.grant.channels
     let have = std.num.min<u64>(n, r.deck.sound.len() / rtmp_stride(r.plan))
     let out: Vec<f32> = Vec.with_capacity(n * width)
@@ -371,18 +458,29 @@ priv fn rtmp_take_sound(mut r: RtmpReader, n: u64) -> Vec<f32> {
 priv fn rtmp_take(mut r: RtmpReader, samples: u64) -> Option<RtmpPublishTick> {
     if r.child is .None || samples > RTMP_DECK_RATE / 2 { return .None }
     let video = r.deck.video
-    let need = if video && !r.deck.primed { RTMP_DECK_PRIME } else { 1u64 }
-    // Sound that stopped while pictures pile up must not hold them back.
-    let heard = !r.deck.audio || r.deck.sound.len() >= samples * rtmp_stride(r.plan) || (video && r.deck.frames.len() >= RTMP_DECK_FRAMES)
-    if (video && r.deck.frames.len() < need) || !heard {
-        if r.deck.primed { r.underruns += 1 }
+    // Sound that never comes must not hold pictures back for ever. Once it was given up they do not wait for it again until
+    // it is back: at the brim every uneven arrival would repeat a picture and drop the next.
+    let sounds = r.deck.sound.len() >= samples * rtmp_stride(r.plan)
+    if sounds { r.deck.deaf = false } else if video && r.deck.frames.len() >= r.most { r.deck.deaf = true }
+    // A queue that ran dry fills up to its reserve before it plays on, so one hiccup repeats pictures once.
+    let need = if video && r.pace.begun && !r.deck.primed { r.reserve } else { 1u64 }
+    let ready = if video { rtmp_waiting(r) >= need || (sounds && r.deck.frames.len() >= r.most) } else { sounds }
+    if !ready {
+        if r.pace.begun || (!video && r.deck.primed) { r.underruns += 1 }
+        if video && r.deck.primed {
+            r.deck.primed = false
+            r.reserve = std.num.min<u64>(r.reserve + 2, r.most / 2)
+        }
+        pace_dry(mut r.pace, rtmp_owed(r))
         return .None
     }
+    if video && !r.pace.begun && !rtmp_open(mut r) { return .None }
     r.deck.primed = true
     // It plays, so what went wrong before is over.
     r.fault = .None
     let tick = RtmpPublishTick {}
-    if r.deck.audio { tick.sound = .Some(rtmp_take_sound(mut r, samples)) }
+    let cut: Option<freemix.live_source.Cut> = if video { rtmp_give(mut r, samples) } else { .None }
+    if r.deck.audio { tick.sound = .Some(rtmp_take_sound(mut r, samples, cut)) }
     if video && r.deck.frames.pop_front() is .Some(data) {
         let c = r.plan.canvas
         let pts = c.rate.pts_ns(r.deck.frames_out)
@@ -396,6 +494,7 @@ priv fn rtmp_take(mut r: RtmpReader, samples: u64) -> Option<RtmpPublishTick> {
             pts_ns: pts
             duration_ns: (c.rate.pts_ns(r.deck.frames_out) - pts).to_u64()
         })
+        pace_note(mut r.pace, rtmp_waiting(r), r.reserve, c.rate, rtmp_owed(r))
     }
     .Some(tick)
 }
@@ -486,7 +585,7 @@ pub layer RtmpInlets.Live: RtmpInlets needs { freemix.network.OmtLink, freemix.p
             }
             if plans.is_empty() { return }
             t.door = .Some(rtmp_door_of(launch, plans)?)
-            for p in plans { t.readers.push(RtmpReader { plan: p.clone() }) }
+            for p in plans { t.readers.push(RtmpReader { plan: p.clone(), most: rtmp_room(p, plans.len()) }) }
         }
     }
     fn pump_once(now_ms: u64) { state.with { mut t => rtmp_pump_all(mut t, now_ms) } }
@@ -519,6 +618,7 @@ pub layer RtmpInlets.Live: RtmpInlets needs { freemix.network.OmtLink, freemix.p
                     state: if !r.connected { "waiting" } else if r.deck.primed { "live" } else { "starting" },
                     fault: r.fault.clone(), generation: r.generation, decoders: r.decoders, pictures: r.pictures,
                     samples: r.sound_bytes / rtmp_stride(r.plan), dropped: r.dropped, underruns: r.underruns, buffered: r.deck.frames.len(),
+                    pace: pace_view(r.pace),
                 }
             }
             RtmpPublishHealth {}

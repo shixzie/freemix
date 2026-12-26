@@ -175,6 +175,7 @@ keymap_vmix.sh	freemixd,freemix-cli	-	900	-	surfaces	check	-
 keys_gnome.sh	freemixd,freemix-cli,freemix-desktop	gnome-shell,xdg-desktop-portal-gnome	900	RC-004	surfaces	check	desktop
 keys_kde.sh	freemixd,freemix-cli,freemix-desktop	kwin-wayland,xdg-desktop-portal-kde	900	RC-004	surfaces	check	desktop
 keys_x11.sh	freemixd,freemix-cli,freemix-desktop	xvfb,xterm,openbox,xdotool	900	RC-004	surfaces	check	desktop
+listener_cadence.sh	freemixd,freemix-cli	-	110	IN-016,IN-017	network-inputs	check	quiet
 listener_exits.sh	freemixd	-	900	-	daemon	check	-
 loudness_daemon.sh	freemixd,freemix-cli	-	900	IN-005,AU-005,AU-010	audio	check	-
 ltc_alerts.sh	freemixd,freemix-cli	-	900	RC-015	timecode	check	-

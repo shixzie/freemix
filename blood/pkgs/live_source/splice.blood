@@ -24,8 +24,8 @@ priv const COARSE: u64 = 4
 
 /// `length` samples to leave out, and how alike the sound is on both sides: 1 for a wave that repeats itself.
 @derive(Copy)
-priv struct Cut {
-    length: u64
+pub struct Cut {
+    pub length: u64
     alike: f32
 }
 
@@ -44,10 +44,10 @@ priv fn likeness(x: [f32], width: u64, lag: u64, count: u64) -> f32 {
     both / std.f32.sqrt(first * second + 0.000000000001)
 }
 
-/// The first `count` frames of the queue.
-priv fn front(s: Source, count: u64) -> Vec<f32> {
-    let out: Vec<f32> = Vec.with_capacity(count * bus_width(s.spec))
-    for i in 0..count * bus_width(s.spec) { out.push(queued_sample(s.sound, i)) }
+/// The first `count` frames of a queue.
+priv fn front(sound: [u8], width: u64, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count * width)
+    for i in 0..count * width { out.push(queued_sample(sound, i)) }
     out
 }
 
@@ -75,22 +75,72 @@ priv fn best_cut(x: [f32], width: u64, most: u64, blend: u64) -> Cut {
     best
 }
 
-/// A piece to cut out of a tick of `n` samples, if there is a good one or it has waited long enough.
-priv fn find_cut(mut s: Source, n: u64) -> Option<Cut> {
-    if s.burst.still < CUT_APART || s.burst.still % CUT_EVERY != 0 { return .None }
-    let blend = std.num.min<u64>(BLEND, n)
-    let spare = std.num.max<i64>(tick_sound(s).to_i64() + CUT_OVER - ahead(s), 0).to_u64()
-    let most = std.num.min<u64>(std.num.min<u64>(CUT_MOST, spare), held(s).saturating_sub(std.num.max<u64>(n, blend)))
+/// What gives delay back before a tick, for every live input: network cameras and the daemon's own listeners.
+@derive(Copy, Eq, Show)
+pub struct GiveBack {
+    /// Ticks to give back, those since the last one went, and those since a piece of sound went.
+    pub debt: u64 = 0
+    since: u64 = 0
+    still: u64 = 0
+}
+
+@derive(Copy)
+pub enum GiveStep {
+    Wait
+    /// Leave this piece out of the sound with `take_cut`.
+    Cut(Cut)
+    /// Drop one picture, or count one tick for a source without pictures.
+    Tick
+}
+
+/// The queue before a tick. Without sound `width` is 0.
+@derive(Copy)
+pub struct GiveView {
+    pub sound: [u8]
+    pub width: u64
+    /// Samples of the tick that is asked for, and of the next tick of the stream.
+    pub samples: u64
+    pub tick: u64
+    /// Samples that the sound is ahead of its pictures: cut out of it and not yet of them.
+    pub ahead: i64
+    /// Whether a picture can go: one stays to be shown, and none was dropped just before.
+    pub spare: bool
+}
+
+/// Sound that is half a tick ahead waits for its picture to go, whatever else happens.
+pub fn give_owed(ahead: i64, tick: u64) -> u64 { if ahead * 2 >= tick.to_i64() { 1 } else { 0 } }
+
+/// What to do before this tick. Half a tick of sound goes ahead at the most before its picture follows, and one picture
+/// goes in `GIVE_BACK` ticks.
+pub fn GiveBack.next(mut g: GiveBack, v: GiveView) -> GiveStep {
+    if g.debt == 0 { return .Wait }
+    g.since += 1
+    g.still += 1
+    if v.width > 0 && give_owed(v.ahead, v.tick) == 0 {
+        return if find_cut(mut g, v) is .Some(cut) { .Cut(cut) } else { .Wait }
+    }
+    if g.since < GIVE_BACK || !v.spare { return .Wait }
+    g.since = 0
+    g.debt -= 1
+    .Tick
+}
+
+/// A piece to cut out of the tick, if there is a good one or it has waited long enough.
+priv fn find_cut(mut g: GiveBack, v: GiveView) -> Option<Cut> {
+    if g.still < CUT_APART || g.still % CUT_EVERY != 0 { return .None }
+    let blend = std.num.min<u64>(BLEND, v.samples)
+    let spare = std.num.max<i64>(v.tick.to_i64() + CUT_OVER - v.ahead, 0).to_u64()
+    let held = v.sound.len() / (v.width * 4)
+    let most = std.num.min<u64>(std.num.min<u64>(CUT_MOST, spare), held.saturating_sub(std.num.max<u64>(v.samples, blend)))
     if most < CUT_LEAST || blend < COARSE { return .None }
-    let best = best_cut(front(s, most + blend), bus_width(s.spec), most, blend)
-    if best.alike < ALIKE - (s.burst.still - CUT_APART).to_f32() / ALIKE_TICKS { return .None }
-    s.burst.still = 0
+    let best = best_cut(front(v.sound, v.width, most + blend), v.width, most, blend)
+    if best.alike < ALIKE - (g.still - CUT_APART).to_f32() / ALIKE_TICKS { return .None }
+    g.still = 0
     .Some(best)
 }
 
-/// Takes `n` samples and leaves out the piece. The blend keeps the loudness, also of ends that are not alike.
-priv fn cut_sound(mut s: Source, n: u64, cut: Cut) -> Vec<f32> {
-    let width = bus_width(s.spec)
+/// Takes `n` samples off the queue and leaves out the piece. The blend keeps the loudness, also of ends that are not alike.
+pub fn take_cut(mut sound: Vec<u8>, width: u64, n: u64, cut: Cut) -> Vec<f32> {
     let blend = std.num.min<u64>(BLEND, n)
     let apart = 1.0 - std.num.clamp<f32>(cut.alike, 0.0, 1.0)
     let out: Vec<f32> = Vec.with_capacity(n * width)
@@ -98,18 +148,20 @@ priv fn cut_sound(mut s: Source, n: u64, cut: Cut) -> Vec<f32> {
         let to = if i < blend { (i.to_f32() + 0.5) / blend.to_f32() } else { 1.0 }
         let gain = 1.0 / std.f32.sqrt(1.0 - 2.0 * to * (1.0 - to) * apart)
         for c in 0..width {
-            let next = queued_sample(s.sound, (i + cut.length) * width + c)
-            out.push(if i < blend { (queued_sample(s.sound, i * width + c) * (1.0 - to) + next * to) * gain } else { next })
+            let next = queued_sample(sound, (i + cut.length) * width + c)
+            out.push(if i < blend { (queued_sample(sound, i * width + c) * (1.0 - to) + next * to) * gain } else { next })
         }
     }
-    s.sound.consume((n + cut.length) * width * 4)
-    s.samples_out += n + cut.length
-    if !has_video(s) { s.burst.lone += cut.length.to_i64() }
+    sound.consume((n + cut.length) * width * 4)
     out
 }
 
 priv fn next_sound(mut s: Source, n: u64, cut: Option<Cut>) -> Vec<f32> {
-    if cut is .Some(c) { cut_sound(mut s, n, c) } else { take_sound(mut s, n) }
+    let .Some(c) = cut else { return take_sound(mut s, n) }
+    let out = take_cut(mut s.sound, bus_width(s.spec), n, c)
+    s.samples_out += n + c.length
+    if !has_video(s) { s.burst.lone += c.length.to_i64() }
+    out
 }
 
 /// Sample `at` of the queue; NaN and infinity become silence.
