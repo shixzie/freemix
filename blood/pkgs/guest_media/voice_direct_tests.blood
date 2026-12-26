@@ -1,0 +1,107 @@
+namespace freemix.guest_media
+
+test "guest voice: direct frames start at the present, mask a cut and wrap RTP without another marker" {
+    let v = VoiceOut.new()
+    let out: Vec<Outgoing> = []
+    v.pcm = Vec.filled(VOICE_FRAME_BYTES - 4, 0u8)
+    assert voice_start_frame(mut v) == 0 && v.late is .None
+    v.given = 15 * 960
+    v.pcm = Vec.filled(v.given * 4, 0u8)
+    assert voice_start_frame(mut v) == 12 * VOICE_FRAME_BYTES
+    v.skip = v.coded + 1
+    let packet: Vec<u8> = [0xfc, 1, 2]
+    assert voice_frame(mut v, mut out, .Some(packet.clone()))
+    assert out[0].timestamp == 0 && out[0].marker && out[0].payload == SILENT_PACKET.to_vec()
+    assert !voice_frame(mut v, mut out, .None)
+    assert !voice_frame(mut v, mut out, .Some([0u8]))
+    assert !voice_frame(mut v, mut out, .Some(Vec.filled(freemix.network.WEBRTC_MAX_PAYLOAD_BYTES + 1, 0xfcu8)))
+    assert out.len() == 1 && v.samples == 960
+    assert voice_frame(mut v, mut out, .Some(packet.clone()))
+    assert out[1].timestamp == 960 && !out[1].marker && out[1].payload == packet
+    v.samples = 0x1_0000_0000
+    assert voice_frame(mut v, mut out, .Some(packet.clone()))
+    assert out[2].timestamp == 0 && !out[2].marker
+}
+
+test "guest voice: absent direct encoder falls back to child backoff and close is final" {
+    provide { freemix.process.Processes.Unavailable, std.sys.Env.Test } {
+        let v = VoiceOut.new()
+        v.mode = voice_mode()
+        assert v.mode is .Auto
+        assert v.pump(0).is_empty() && v.mode is .Child && v.direct is .None
+        assert v.codec.failures == 1 && v.codec.retry_ms == FIRST_RETRY_MS
+        assert v.pump(1).is_empty() && v.codec.failures == 1
+        v.close()
+        assert v.pump(60_000).is_empty() && v.codec.failures == 1
+        std.sys.Env.TestControl.set(VOICE_ENCODER_ENV, "native")
+        let required = VoiceOut.new()
+        required.mode = voice_mode()
+        assert required.pump(0).is_empty() && required.codec.closed && required.codec.failures == 0
+        std.sys.Env.TestControl.set(VOICE_ENCODER_ENV, "ffmpeg")
+        assert required.pump(60_000).is_empty() && required.codec.failures == 0
+        assert voice_mode() is .Child
+        let child = VoiceOut.new()
+        assert child.pump(0).is_empty() && child.codec.failures == 1
+        child.close()
+    }
+}
+
+priv layer BrokenVoice: freemix.av.Opus needs { freemix.av.Opus } {
+    fn open() -> Option<freemix.av.OpusId> { freemix.av.Opus.open() }
+    fn encode(_id: freemix.av.OpusId, _pcm: [u8]) -> Option<Vec<u8>> { .None }
+    fn close(id: freemix.av.OpusId) { freemix.av.Opus.close(id) }
+}
+
+test "guest voice: worker encodes split stereo, bounds backlog, and erases queued samples across cuts when available" {
+    provide { std.Unsafe } { provide { freemix.av.CodecSys, freemix.process.Processes.Unavailable, std.sys.Env.Test } { provide { freemix.av.Opus.Live } {
+        let v = VoiceOut.new()
+        v.mode = voice_mode()
+        let _ = voice_pump(mut v, 0)
+        if v.direct is .None {
+            assert v.codec.failures == 1
+            voice_close(mut v)
+            return
+        }
+        let half: Vec<f32> = Vec.filled(960, 0.25f32)
+        v.give(0, half.view_of())
+        assert voice_pump(mut v, 1).is_empty()
+        v.give(10, half.view_of())
+        let first = voice_pump(mut v, 11)
+        assert first.len() == 1 && first[0].marker && first[0].timestamp == 0
+        assert freemix.network.opus_samples(first[0].payload.view_of()) == .Some(960)
+        v.give(20, half.view_of())
+        v.flush()
+        assert v.pcm.len() == VOICE_FRAME_BYTES / 2 && v.reset
+        for byte in v.pcm { assert byte == 0 }
+        v.give(30, half.view_of())
+        let cut = voice_pump(mut v, 31)
+        assert cut.len() == 1 && !cut[0].marker && cut[0].timestamp == 960
+        assert cut[0].payload == SILENT_PACKET.to_vec() && !v.reset
+        for _ in 0..(MAX_ENCODED * 2 + 1) { v.give(40, half.view_of()) }
+        assert v.pcm.len() == VOICE_QUEUE_BYTES && v.codec.overruns == 1
+        assert voice_pump(mut v, 41).len() == VOICE_PER_ROUND
+        assert v.codec.failures == 0 && v.pcm.len() == VOICE_QUEUE_BYTES - VOICE_PER_ROUND * VOICE_FRAME_BYTES
+        v.flush()
+        voice_close(mut v)
+        voice_close(mut v)
+        assert voice_pump(mut v, 50).is_empty() && v.direct is .None && v.pcm.is_empty()
+        provide { BrokenVoice } {
+            for mode in [VoiceMode.Auto, VoiceMode.Native] {
+                let failed = VoiceOut.new()
+                failed.mode = mode
+                let _ = voice_pump(mut failed, 0)
+                assert failed.direct is .Some(_)
+                failed.give(0, half.view_of())
+                failed.give(10, half.view_of())
+                assert voice_pump(mut failed, 20).is_empty()
+                assert failed.direct is .None && failed.pcm.is_empty() && failed.samples == 0
+                if mode is .Auto {
+                    assert failed.mode is .Child && failed.codec.failures == 1
+                } else {
+                    assert failed.codec.closed && failed.codec.failures == 0
+                }
+                voice_close(mut failed)
+            }
+        }
+    } } }
+}

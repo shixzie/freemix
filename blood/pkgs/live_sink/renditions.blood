@@ -44,6 +44,7 @@ pub struct RenditionLadder {
     pub fps_num: u64
     pub fps_den: u64
     pub encoder: SinkEncoder = .X264
+    pub acceleration: SinkAcceleration = .Software
     pub seconds: u64 = 2
     /// Segments that stay listed.
     pub window: u64 = 6
@@ -166,7 +167,7 @@ pub fn RenditionLadder.spec(l: RenditionLadder, i: u64) -> SinkSpec {
     let (width, height) = if parts == .Sound { (RUNG_BLANK, RUNG_BLANK) } else { (l.width, l.height) }
     SinkSpec {
         target: .Hls { dir: "${l.dir}/${i}", seconds: l.seconds, window: l.window }
-        width, height, fps_num: l.fps_num, fps_den: l.fps_den, encoder: l.encoder
+        width, height, fps_num: l.fps_num, fps_den: l.fps_den, encoder: l.encoder, acceleration: l.acceleration
         // `check_renditions` allows only a rounding error between the two
         // shapes, which is better spread out than shown as a thin bar.
         picture: if parts == .Sound { .None } else { .Some(SinkPicture { width: r.width, height: r.height, fit: .Stretch }) }

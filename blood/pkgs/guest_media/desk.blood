@@ -339,7 +339,7 @@ priv fn seat_return(mut s: RtcSeat, sound: freemix.guest.MediaSound, now_ms: u64
 
 /// False once the guest may no longer be here.
 priv fn seat_step(mut s: RtcSeat, now_ms: u64, mut sends: Vec<freemix.network.WebrtcSend>) -> bool
-    needs { freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env } {
+    needs { freemix.av.Opus, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env } {
     if s.call.ended() is .Some(_) { return false }
     let turn = now_ms - s.first_ms + 2
     let here = now_ms < s.call.heard_ms() + SILENT_MS
@@ -370,7 +370,7 @@ priv fn seat_step(mut s: RtcSeat, now_ms: u64, mut sends: Vec<freemix.network.We
         s.shares_ms = 0
         s.call.share(s.media.share_in is .Some(_))
     }
-    for x in s.call.step(now_ms) { sends.push(x.clone()) }
+    for x in call_step(mut s.call, now_ms) { sends.push(x.clone()) }
     let screens = s.call.screens()
     if screens.len() > 0 && here {
         match (try freemix.guest.MediaLinks.receive_share(s.token, s.media.share_term, screens[screens.len() - 1].clone())) {
@@ -444,17 +444,24 @@ priv fn room_returns(mut r: RtcRoom, now_ms: u64) needs { GuestReturns } {
 /// One round of everything but the socket.
 pub fn RtcRoom.step(mut r: RtcRoom, now_ms: u64) -> Vec<freemix.network.WebrtcSend>
     needs { GuestReturns, GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env } {
+    provide { ChildVoice } { room_step(mut r, now_ms, .Child) }
+}
+
+priv fn room_step(mut r: RtcRoom, now_ms: u64, mode: VoiceMode) -> Vec<freemix.network.WebrtcSend>
+    needs { freemix.av.Opus, GuestReturns, GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env } {
     let sends: Vec<freemix.network.WebrtcSend> = []
     for seat in move GuestRtc.arrivals() {
         // A newer offer of the same guest, and a cap beside the board's.
         let k: u64 = 0
         while k < r.seats.len() {
             if r.seats[k].media.guest == seat.media.guest || r.seats.len() >= freemix.guest.MAX_GUEST_SESSIONS {
-                for x in r.seats[k].call.close(now_ms) { sends.push(x.clone()) }
+                for x in call_close(mut r.seats[k].call, now_ms) { sends.push(x.clone()) }
                 let _ = r.seats.try_remove(k)
             } else { k += 1 }
         }
+        let index = r.seats.len()
         r.seats.push(move seat)
+        for voice in mut r.seats[index].call.voice_out { voice.mode = mode }
     }
     room_returns(mut r, now_ms)
     let i: u64 = 0
@@ -468,7 +475,7 @@ pub fn RtcRoom.step(mut r: RtcRoom, now_ms: u64) -> Vec<freemix.network.WebrtcSe
             continue
         }
         GuestRtc.tell(r.seats[i].token, false, true)
-        for x in r.seats[i].call.close(now_ms) { sends.push(x.clone()) }
+        for x in call_close(mut r.seats[i].call, now_ms) { sends.push(x.clone()) }
         let _ = r.seats.try_remove(i)
     }
     sends
@@ -522,10 +529,14 @@ pub fn RtcRoom.pokes(mut r: RtcRoom, now_ms: u64, relays: [freemix.network.RtcAd
 
 /// Ends every call.
 pub fn RtcRoom.close(mut r: RtcRoom, now_ms: u64) -> Vec<freemix.network.WebrtcSend> needs { GuestRtc, freemix.process.Processes } {
+    provide { ChildVoice } { room_close(mut r, now_ms) }
+}
+
+priv fn room_close(mut r: RtcRoom, now_ms: u64) -> Vec<freemix.network.WebrtcSend> needs { freemix.av.Opus, GuestRtc, freemix.process.Processes } {
     let sends: Vec<freemix.network.WebrtcSend> = []
-    for i in 0..r.seats.len() {
-        GuestRtc.tell(r.seats[i].token, false, true)
-        for x in r.seats[i].call.close(now_ms) { sends.push(x.clone()) }
+    for seat in mut r.seats {
+        GuestRtc.tell(seat.token, false, true)
+        for x in call_close(mut seat.call, now_ms) { sends.push(x.clone()) }
     }
     r.seats = []
     sends
@@ -552,8 +563,9 @@ pub fn rtc_listen_address(text: str) -> Option<std.sys.SocketAddr> {
 /// Serves guests on `fd`, bound to `at`, until `ending`. Only a sleep of 2 ms separates its rounds
 /// while somebody is here, and 20 ms otherwise.
 pub fn guest_rtc_serve(move fd: std.os.Fd, at: freemix.network.WebrtcHostAddress, move reach: RtcReach, ending: std.sync.Atomic<bool>)
-    needs { GuestReturns, GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    needs { freemix.av.Opus, GuestReturns, GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let room = RtcRoom.new()
+    let mode = voice_mode()
     GuestRtc.helped(reach.again())
     let ways = RtcWays.new(move reach)
     let known: Vec<freemix.network.WebrtcHostAddress> = []
@@ -567,15 +579,16 @@ pub fn guest_rtc_serve(move fd: std.os.Fd, at: freemix.network.WebrtcHostAddress
             let got: Option<std.sys.DatagramInfo> = try { Option.Some(std.sys.Net.recv_from(fd, mut buffer, 2048)?) } catch { _ => Option.None }
             let .Some(info) = got else { break }
             let .Some((from, bytes)) = ways.receive(now, rtc_address(info.addr), buffer.view_of()) else { continue }
-            for x in room.receive(now, from, bytes.view_of()) { sends.push(x.clone()) }
+            sends.append_cloned(room.receive(now, from, bytes.view_of()))
         }
-        for (from, bytes) in ways.step(fd, now) { for x in room.receive(now, from, bytes.view_of()) { sends.push(x.clone()) } }
+        for (from, bytes) in ways.step(fd, now) { sends.append_cloned(room.receive(now, from, bytes.view_of())) }
         let more = ways.addresses()
         if more != known {
             GuestRtc.reached(more.clone())
             known = more
         }
-        for x in room.step(now) { sends.push(x.clone()) }
+        let due = if mode is .Child { room.step(now) } else { room_step(mut room, now, mode) }
+        sends.append_cloned(due)
         // On one network nothing has to be opened.
         if ways.outside() {
             for p in room.pokes(now, ways.relays().view_of()) {
@@ -588,7 +601,8 @@ pub fn guest_rtc_serve(move fd: std.os.Fd, at: freemix.network.WebrtcHostAddress
     }
     GuestRtc.listening(.None)
     GuestReturns.watch([], [])
-    for x in room.close(rtc_now()) { ways.send(fd, rtc_now(), x) }
+    let last = if mode is .Child { room.close(rtc_now()) } else { room_close(mut room, rtc_now()) }
+    for x in last { ways.send(fd, rtc_now(), x) }
     ways.close(fd, rtc_now())
     std.sys.Net.close_quiet(move fd)
 }

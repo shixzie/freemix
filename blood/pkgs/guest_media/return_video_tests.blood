@@ -1,0 +1,162 @@
+namespace freemix.guest_media
+
+priv struct ReturnVideoTrace {
+    opened: u64 = 0
+    closed: u64 = 0
+    offers: Vec<(u64, bool)> = []
+    reply: freemix.av.VideoPoll = .Pending
+    full: bool = false
+}
+
+priv fn rv_release(move trace: std.sync.Mutex<ReturnVideoTrace>) { let _ = std.sync.Mutex.into_inner(move trace) }
+
+priv layer ReturnVideoTest(trace: std.sync.Mutex<ReturnVideoTrace>): freemix.av.Video {
+    fn open_vp8(width: u64, height: u64, rate: u64, bitrate_bps: u64) -> Option<u64> {
+        trace.with { mut t => t.opened += 1 }
+        if width == 640 && height == 360 && rate == 30 && bitrate_bps == 500_000 { .Some(42) } else { .None }
+    }
+    fn offer(id: u64, pts_ms: u64, force_keyframe: bool, i420: [u8]) -> freemix.av.VideoOffer {
+        if id != 42 || i420.len != 640 * 360 * 3 / 2 { return .Failed }
+        let full = trace.with { mut t =>
+            t.offers.push((pts_ms, force_keyframe))
+            t.full
+        }
+        if full { .Full } else { .Accepted }
+    }
+    fn poll(id: u64) -> freemix.av.VideoPoll {
+        if id != 42 { return .Failed }
+        trace.with { mut t => std.mem.replace(mut t.reply, freemix.av.VideoPoll.Pending) }
+    }
+    fn close(id: u64) { if id == 42 { trace.with { mut t => t.closed += 1 } } }
+    fn work() -> bool { false }
+}
+
+priv fn rv_draw(at_ms: u64, term: u64) -> ReturnDrawn {
+    ReturnDrawn { source: .Program, at_ms, width: 640, height: 360, rgba: [], viewers: [rt_viewer(1, term)] }
+}
+
+test "guest return video: only equal VP8 opens, unsupported sizes fall back" {
+    let trace = std.sync.Mutex.new(ReturnVideoTrace {})
+    defer rv_release(move trace)
+    rv_open(trace)
+}
+
+priv fn rv_open(trace: std.sync.Mutex<ReturnVideoTrace>) needs { std.test.Asserts } {
+    provide { ReturnVideoTest(trace) } {
+        let h264 = rt_key(1)
+        h264.codec = .H264
+        assert return_backend(h264, 640, 360, 640, 360) == .Command
+        assert return_backend(rt_key(0), 640, 360, 320, 180) == .Command
+        assert (trace.with { t => t.opened }) == 0
+        assert return_backend(rt_key(3), 1280, 720, 1280, 720) == .Command
+        assert (trace.with { t => t.opened }) == 1
+    }
+    provide { freemix.av.Video.Off } {
+        assert return_backend(rt_key(1), 640, 360, 640, 360) == .Command
+    }
+}
+
+test "guest return video: two marks, full retains force, exact viewer terms, no command" {
+    let trace = std.sync.Mutex.new(ReturnVideoTrace {})
+    defer rv_release(move trace)
+    rv_marks(trace)
+}
+
+priv fn rv_marks(trace: std.sync.Mutex<ReturnVideoTrace>) needs { std.test.Asserts } {
+    provide { std.sys.Env.Test, freemix.process.Processes.Unavailable, ReturnVideoTest(trace) } {
+        let made = return_encoder(rt_key(1), 640, 360, 1000)
+        let .Some(row) = move made else { assert false; return }
+        let e = move row
+        let planes = Vec.filled<u8>(640 * 360 * 3 / 2, 128)
+        return_give(mut e, 1000, rv_draw(1000, 5), planes.view_of())
+        return_give(mut e, 1010, rv_draw(1010, 6), planes.view_of())
+        return_give(mut e, 1040, rv_draw(1040, 7), planes.view_of())
+        e.wish = true
+        return_give(mut e, 1080, rv_draw(1080, 8), planes.view_of())
+        assert e.marks.len() == 2 && e.missed == 1 && e.wish
+        trace.with { mut t => t.reply = .Packet { pts_ms: 1000, keyframe: true, bytes: [0x10, 0, 0, 0x9d, 1, 0x2a, 128, 2, 104, 1] } }
+        let first = return_pump(mut e, 1080)
+        assert first.len() == 1 && first[0].viewers == [rt_viewer(1, 5)] && first[0].at_ms == 1000 && first[0].keyframe
+        assert first[0].payloads[0][0] == 0x10
+        trace.with { mut t => t.full = true }
+        return_give(mut e, 1120, rv_draw(1120, 9), planes.view_of())
+        assert e.marks.len() == 1 && e.missed == 2 && e.wish
+        trace.with { mut t => t.full = false }
+        return_give(mut e, 1160, rv_draw(1160, 10), planes.view_of())
+        assert !e.wish && e.marks.len() == 2 && e.marks[1].viewers == [rt_viewer(1, 10)]
+        let offers = trace.with { t => t.offers.clone() }
+        assert offers == [(1000u64, true), (1040, false), (1120, true), (1160, true)]
+        trace.with { mut t => t.reply = .Packet { pts_ms: 1040, keyframe: false, bytes: [0x11, 0, 0] } }
+        let second = return_pump(mut e, 1160)
+        assert second.len() == 1 && second[0].viewers == [rt_viewer(1, 7)] && !second[0].keyframe
+        assert e.backend == .Direct(42) && e.out.codec.id is .None && e.out.codec.run == 0 && e.out.codec.failures == 0
+        return_close(mut e)
+        assert (trace.with { t => t.closed }) == 1
+    }
+}
+
+test "guest return video: failure, wrong PTS and timeout discard permissions once" {
+    for mode in 0..3 {
+        let trace = std.sync.Mutex.new(ReturnVideoTrace {})
+        defer rv_release(move trace)
+        rv_failure(trace, mode)
+    }
+}
+
+priv fn rv_failure(trace: std.sync.Mutex<ReturnVideoTrace>, mode: u64) needs { std.test.Asserts } {
+    let planes = Vec.filled<u8>(640 * 360 * 3 / 2, 128)
+    provide { ReturnVideoTest(trace), freemix.process.Processes.Unavailable, std.sys.Env.Test } {
+        let made = return_encoder(rt_key(1), 640, 360, 1000)
+        let .Some(row) = move made else { assert false; return }
+        let e = move row
+        return_give(mut e, 1000, rv_draw(1000, 1), planes.view_of())
+        return_give(mut e, 1040, rv_draw(1040, 2), planes.view_of())
+        if mode == 0 { trace.with { mut t => t.reply = .Failed } }
+        if mode == 1 { trace.with { mut t => t.reply = .Packet { pts_ms: 1040, keyframe: false, bytes: [1, 0, 0] } } }
+        let now = if mode == 2 { 1000 + STUCK_MS } else { 1050 }
+        assert return_pump(mut e, now).is_empty()
+        assert e.backend == .Command && e.marks.is_empty() && e.missed == 2 && e.out.codec.failures == 1
+        return_close(mut e)
+        assert (trace.with { t => t.closed }) == 1 && e.missed == 2
+    }
+}
+
+priv fn rv_live(desk: ReturnDesk) needs { freemix.av.Video, std.sys.Env, freemix.process.Processes, std.test.Asserts } {
+    provide { GuestReturns.On(desk) } {
+        let all = ReturnEncoders.new()
+        GuestReturns.watch([rt_key(1)], [])
+        let ask = desk.asks(1920, 1080, 1000).draw[0]
+        let (width, height) = return_box(ask.long, ask.short, 1920, 1080)
+        assert (width, height) == (640, 360)
+        for i in 0..3 {
+            let at = 1000 + i * 40
+            if i == 2 { GuestReturns.keyframe(rt_key(1)) }
+            let rgba = Vec.filled<u8>(width * height * 4, 255)
+            let viewers: Vec<ReturnViewer> = [rt_viewer(1, 5 + i)]
+            assert desk.offer(ReturnDrawn { source: .Program, at_ms: at, width, height, rgba: move rgba, viewers: viewers.clone() })
+            let busy = return_step(mut all, at, 0)
+            assert all.len() == 1
+            if i == 0 && all.rows[0].backend == .Command {
+                assert std.sys.Env.var_non_empty("FM_REQUIRE_FFMPEG") is .None
+                return_shutdown(mut all)
+                return
+            }
+            assert busy && freemix.av.Video.work()
+            assert !return_step(mut all, at + 1, 0)
+            let done = GuestReturns.take()
+            assert done.len() == 1 && done[0].at_ms == at && done[0].viewers == viewers
+            assert !done[0].payloads.is_empty() && (i == 1 || done[0].keyframe)
+            assert all.rows[0].backend is .Direct(_) && all.rows[0].out.codec.failures == 0
+        }
+        return_shutdown(mut all)
+        assert !freemix.av.Video.work()
+    }
+}
+
+test "guest return video: live 360p VP8 worker delivers RTP without an executable when available" {
+    let desk = ReturnDesk.new()
+    provide { std.Unsafe } { provide { freemix.av.CodecSys, freemix.av.VideoSys, std.sys.SystemEnv, freemix.process.Processes.Unavailable } {
+        provide { freemix.av.Video.Live } { rv_live(desk) }
+    } }
+    ReturnDesk.release(move desk)
+}

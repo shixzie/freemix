@@ -236,6 +236,7 @@ priv fn sink_spec(
     let spec = freemix.live_sink.SinkSpec {
         target: target.clone(), width: dims.width, height: dims.height, fps_num: rate.num, fps_den: rate.den,
         encoder: if config.video_toolbox { .VideoToolbox } else { .X264 },
+        acceleration: video_acceleration(config),
         video_kbps: kbps.to_u64(), audio_kbps: audio.to_u64(),
     }
     spec.fit_queue()
@@ -354,7 +355,6 @@ priv fn prepare_destinations(
         live.destinations.push(Destination {
             status: DestinationStatus {
                 kind: "stream", id: t.id, output, desired: active, tracks: move reports, srt: srt_stream_status(spec),
-                service: stream_service_status(t, spec),
                 ceiling_millidb: spec.ceiling_millidb,
             },
             tracks: move sound, spec, route, recorder: false, alternate: backup, hls_base: move hls_base, starts,
@@ -381,6 +381,7 @@ priv fn prepare_destinations(
     }
     for slot in mut live.destinations {
         let id = slot.status.id
+        select_video_encoder(mut slot, caps, p)?
         caps.require_spec(slot.spec) catch { error => fail destination_error(id, sink_error(error)) }
         if slot.alternate is .Some(other) {
             let next = slot.spec.clone()

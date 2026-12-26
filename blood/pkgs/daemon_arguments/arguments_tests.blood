@@ -299,3 +299,18 @@ test "port boundaries hold over random values" (seed: u64, mut t: std.Tape) {
         }
     }
 }
+
+test "video backends require native media even for explicit software and reject duplicate or incompatible choices" {
+    for name in ["--video-encoder", "--video-decoder"] {
+        assert error_of(serve_words([name.clone(), "software"].to_vec())).contains("--native-media")
+        assert error_of(serve_words(["--native-media", name.clone(), "auto", "${name}=auto"].to_vec())).contains(name)
+        assert error_of(serve_words(["--native-media", name.clone()].to_vec())).contains(name)
+    }
+    for words in [["--videotoolbox", "--video-encoder=auto"].to_vec(), ["--video-encoder=videotoolbox", "--videotoolbox"].to_vec()] {
+        assert error_of(serve_words(["--native-media", words[0].clone(), words[1].clone()].to_vec())).contains("cannot be combined")
+    }
+    assert error_of(serve_words(["--native-media", "--video-encoder=cuda"].to_vec())).contains("--video-encoder")
+    assert error_of(serve_words(["--native-media", "--video-decoder=nvenc"].to_vec())).contains("--video-decoder")
+    let c = config_of(serve_words(["--video-decoder", "cuda", "--video-encoder=nvenc", "--native-media"].to_vec()))?
+    assert c.video_encoder == .Some(.Nvenc) && c.video_decoder == .Some(.Cuda) && !c.video_toolbox
+}

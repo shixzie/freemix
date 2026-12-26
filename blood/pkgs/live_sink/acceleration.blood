@@ -1,0 +1,162 @@
+namespace freemix.live_sink
+
+@derive(Copy, Eq, Show)
+pub enum SinkAcceleration { Software, Auto, VideoToolbox, Nvenc, Qsv, Vaapi, Amf }
+
+@derive(Copy, Eq, Show)
+pub struct SinkHardware {
+    pub acceleration: SinkAcceleration
+    pub codec: SinkCodec
+    pub ten: bool
+}
+
+/// Call with the resolved choice. Auto itself has no encoder name.
+pub fn SinkAcceleration.encoder_name(a: SinkAcceleration, codec: SinkCodec) -> str {
+    let prefix = if codec == .H264 { "h264" } else { "hevc" }
+    match a {
+        .Auto => ""
+        .Software => sink_encoder(codec, false).name()
+        .VideoToolbox => sink_encoder(codec, true).name()
+        .Nvenc => "${prefix}_nvenc"
+        .Qsv => "${prefix}_qsv"
+        .Vaapi => "${prefix}_vaapi"
+        .Amf => "${prefix}_amf"
+    }
+}
+
+priv fn legacy_vt(spec: SinkSpec) -> bool { spec.encoder is .VideoToolbox | .HevcVideoToolbox }
+
+priv fn check_acceleration(spec: SinkSpec) fails { SinkError } {
+    if legacy_vt(spec) && !(spec.acceleration is .Software | .VideoToolbox | .Auto) {
+        bad("a VideoToolbox encoder conflicts with the requested acceleration")?
+    }
+    if spec.deep.is_some() && spec.encoder.codec() == .H264 && !(spec.acceleration is .Software | .Auto) {
+        bad("10-bit H.264 requires software encoding")?
+    }
+}
+
+/// Pure selection from the startup probe. No fallback for an explicit device.
+pub fn SinkCaps.resolve_acceleration(caps: SinkCaps, spec: SinkSpec) -> SinkAcceleration fails { SinkError } {
+    check_acceleration(spec)?
+    let requested = if legacy_vt(spec) { SinkAcceleration.VideoToolbox } else { spec.acceleration }
+    let codec = spec.encoder.codec()
+    let ten = spec.deep.is_some()
+    if requested != .Software && !(ten && codec == .H264) {
+        for row in caps.hardware {
+            if row.codec != codec || row.ten != ten || row.acceleration is .Software | .Auto { continue }
+            if requested == .Auto || requested == row.acceleration { return row.acceleration }
+        }
+    }
+    if !(requested is .Auto | .Software) {
+        let name = requested.encoder_name(codec)
+        fail SinkError.Missing { what: if ten { "10 bits in the ${name} encoder" } else { "the ${name} encoder" } }
+    }
+    require(caps.has_encoder(spec.encoder), "the ${spec.encoder.name()} encoder")?
+    if ten { require(caps.has_deep(spec.encoder), "10 bits in the ${spec.encoder.name()} encoder")? }
+    .Software
+}
+
+priv fn add_device(mut args: Vec<str>, a: SinkAcceleration, node: u64) {
+    match a {
+        .Vaapi => add(mut args, ["-vaapi_device", "/dev/dri/renderD${node}"])
+        // Force a hardware implementation even if a software Media SDK is installed.
+        .Qsv => add(mut args, ["-init_hw_device", "qsv=qs:hw", "-filter_hw_device", "qs"])
+        _ => ()
+    }
+}
+
+priv fn add_video_filter(mut args: Vec<str>, spec: SinkSpec) {
+    let (width, height) = spec.encoded_size()
+    let filter = picture_filter(spec)
+    let format = coded_format(spec)
+    // Do all scaling and colour conversion before uploading. Disable the implicit
+    // scale after upload; -s must still override a private preset's target size.
+    if spec.acceleration == .Vaapi {
+        filter.push(",hwupload")
+        format = "vaapi"
+    }
+    if spec.acceleration == .Qsv {
+        filter.push(",hwupload=extra_hw_frames=16")
+        format = "qsv"
+    }
+    if spec.acceleration != .Software {
+        args.push("-noautoscale")
+        // FFmpeg must fail if this format is unavailable, including P010.
+        format = "+${format}"
+    }
+    add(mut args, ["-vf", filter, "-s", "${width}x${height}", "-pix_fmt", format])
+}
+
+priv fn add_video_encoder(mut args: Vec<str>, spec: SinkSpec) {
+    let a = spec.acceleration
+    if a == .Software { return add_encoder(mut args, spec) }
+    add(mut args, ["-c:v", a.encoder_name(spec.encoder.codec()), "-bf", "0"])
+    // Closed GOPs without B frames allow segment and replay starts to decode alone.
+    // The shared video options supply bitrate, VBV, GOP and forced keyframe clock.
+    match a {
+        .Nvenc => add(mut args, [
+            "-preset", "p3", "-tune", "ll", "-rc", "cbr", "-rc-lookahead", "0",
+            "-zerolatency", "1", "-forced-idr", "1",
+        ])
+        // Equal bitrate and maxrate select CBR in the QSV wrapper.
+        .Qsv => add(mut args, ["-preset", "veryfast", "-async_depth", "1", "-forced_idr", "1"])
+        .Vaapi => add(mut args, ["-rc_mode", "CBR", "-async_depth", "1", "-idr_interval", "0"])
+        .Amf => add(mut args, [
+            "-usage", "ultralowlatency", "-quality", "speed", "-rc", "cbr", "-enforce_hrd", "1", "-filler_data", "1",
+        ])
+        .VideoToolbox => add(mut args, ["-realtime", "1", "-allow_sw", "0"])
+        .Auto | .Software => ()
+    }
+    add_profile(mut args, spec)
+}
+
+/// Two synthetic pictures through the live filter, device and encoder settings.
+/// No paths, sockets, stream keys or show frames reach the trial child.
+priv fn trial_args(row: SinkHardware, node: u64 = 128) -> Vec<str> {
+    let spec = SinkSpec {
+        width: 1280, height: 720, fps_num: 30, fps_den: 1
+        target: .File { path: "", container: .Mkv, wav: .None }
+        encoder: sink_encoder(row.codec, false), acceleration: row.acceleration
+        deep: if row.ten { .Some(.Sdr) } else { .None }
+    }
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-abort_on", "empty_output"]
+    add_device(mut args, row.acceleration, node)
+    add(mut args, ["-f", "lavfi", "-i", "color=size=1280x720:rate=30,format=${raw_format(spec)}", "-frames:v", "2", "-an"])
+    add_video(mut args, spec, "30/1")
+    add(mut args, ["-f", "framecrc", "pipe:1"])
+    args
+}
+
+priv fn trial_packets(run: ToolRun, codec: SinkCodec) -> bool {
+    if !run.ok { return false }
+    let name = if codec == .H264 { "h264" } else { "hevc" }
+    let identified = false
+    let packets: u64 = 0
+    for line in std.text.split(run.text, "\n") {
+        if line == "#codec_id 0: ${name}" { identified = true }
+        if !line.starts_with("0,") { continue }
+        let fields = std.text.split(line, ",")
+        if fields.len() >= 6 && (std.num.parse_u64(fields[4].trim()) ?? 0) > 0 { packets += 1 }
+    }
+    identified && packets == 2
+}
+
+priv fn trial_encoders(config: SinkConfig, encoders: str) -> Vec<SinkHardware>
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } {
+    let rows: Vec<SinkHardware> = []
+    let began = std.sys.Clock.now()
+    let budget: u64 = 6_000_000_000
+    for a in [SinkAcceleration.VideoToolbox, .Nvenc, .Qsv, .Vaapi, .Amf] {
+        for (codec, ten) in [(SinkCodec.H264, false), (.Hevc, false), (.Hevc, true)] {
+            if !listed(encoders, a.encoder_name(codec)) { continue }
+            let elapsed = std.sys.Clock.now() - began
+            if elapsed >= budget { return rows }
+            let row = SinkHardware { acceleration: a, codec, ten }
+            let wait = std.num.min<u64>(budget - elapsed, 1_500_000_000)
+            if (try run_tool(config.ffmpeg, trial_args(row, config.vaapi_render_node), wait)) is .Ok(run) && trial_packets(run, codec) {
+                rows.push(row)
+            }
+        }
+    }
+    rows
+}

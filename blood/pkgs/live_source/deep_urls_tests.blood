@@ -40,78 +40,109 @@ test "deep url: only a deep canvas changes the run, and its budget is twice as l
 /// One picture of 1024 columns: every 10-bit luma code from 64 to 940 beside the last.
 priv fn ramp_filter(form: str, tags: str, height: u64) -> str { "nullsrc=1024x${height}:r=25,format=${form},geq=lum='64+trunc((X*876*2+1023)/2046)':cb=512:cr=512,setparams=range=tv:${tags}" }
 
-test "deep url: HEVC Main 10 and H.264 High 10 keep their levels over SRT, HLS and RTMP" {
+// Run each encoding independently. The six encodes and fourteen real
+// network sessions together exceed the runner's 30-second case limit.
+test "deep url: HEVC Main 10 keeps Rec.709 levels over SRT, HLS and RTMP" {
     provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
-        let dir = std.test.TempDir.with_prefix("fmten")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let root = std.test.TempDir.path(dir)
-        // x265 itself keeps 869 of the 877 levels at this size, by FFmpeg's own reading of the file.
-        for (codec, pixel, options, height, least, transfer) in [
-            ("libx265", "yuv420p10le", "bt709", 576u64, 869u64, freemix.types.TransferFunction.Rec709),
-            ("libx264", "yuv420p10le", "bt709", 576, 869, .Rec709), ("libx265", "yuv420p10le", "arib-std-b67", 576, 869, .Hlg),
-            ("libx264", "yuv420p", "bt709", 576, 200, .Rec709),
-            // Chroma on every line, and bars above and below: the first run asked for too little.
-            ("libx264", "yuv422p10le", "bt709", 576, 869, .Rec709), ("libx264", "yuv420p10le", "bt709", 288, 869, .Rec709),
-        ] {
-            let hlg = options == "arib-std-b67"
-            let file = std.path.join(root, "${codec}-${pixel}-${options}-${height}.ts")
-            let tags = if hlg { "color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc" } else { "color_primaries=bt709:color_trc=bt709:colorspace=bt709" }
-            let made = run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", ramp_filter(if pixel == "yuv422p10le" { pixel.clone() } else { "yuv420p10le" }, tags, height), "-f", "lavfi", "-i", "sine=sample_rate=48000",
-                "-t", "12", "-c:v", codec.clone(), "-preset", "ultrafast", "-pix_fmt", pixel.clone(), "-crf", "1", "-g", "25",
-                "-c:a", "mp2", "-f", "mpegts", file.clone()])?
-            if !made {
-                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
-                continue
-            }
-            let again = height != 576 || pixel == "yuv422p10le"
-            for way in ["srt", "hls", "rtmp"] {
-            // These senders go when their first caller goes.
-            if again && way != "hls" { continue }
-            let port = free_port()?
-            let canvas = Canvas { width: 1024, height: 576, rate: freemix.types.FPS_25, deep: true }
-            let url = if way == "srt" { "srt://127.0.0.1:${port}" } else if way == "hls" { "http://127.0.0.1:${port}/a.m3u8" } else { "rtmp://127.0.0.1:${port}/live/a" }
-            let sender = if way == "hls" {
-                assert run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", file.clone(), "-c", "copy", "-f", "hls", "-hls_time", "2",
-                    "-hls_playlist_type", "vod", "-hls_segment_filename", std.path.join(root, "a-%d.ts"), std.path.join(root, "a.m3u8")])?
-                background("python3", ["-m", "http.server", "${port}", "--bind", "127.0.0.1"], root)?
-            } else if way == "srt" {
-                background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-i", file.clone(), "-c", "copy", "-f", "mpegts", "${url}?mode=listener&transtype=live"], root)?
-            } else {
-                background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-i", file.clone(), "-c:v", "copy", "-c:a", "aac", "-f", "flv", "-listen", "1", url.clone()], root)?
-            }
-            std.sys.Clock.sleep(std.time.millis(700))
-            let id = Sources.open(SourceSpec { input: .Url(url.clone()), video: .Some(canvas), audio: true, retries: 20 })?
-            let seen: Vec<bool> = Vec.filled(1024, false)
-            let (levels, worst, pictures) = (0u64, 0i64, 0u64)
-            let until = std.sys.Clock.now() + 40_000 * NS_PER_MS
-            while pictures < 10 && std.sys.Clock.now() < until {
-                Sources.poll(5)
-                let b = Sources.read(id, 1920)?
-                assert !(b.state is .Failed { .. })
-                let .Some(f) = b.image else { continue }
-                pictures += 1
-                assert f.format.pixel == (if height != 576 { freemix.types.PixelFormat.Ayuv64 } else if again { .P210 } else { .P010 }) && f.format.color.transfer == transfer && f.format.color.range == .Limited
-                // The bars are clear, the picture is not.
-                if height != 576 { assert f.data[(8 * 1024 + 9) * 8 + 1] == 0 && f.data[(288 * 1024 + 9) * 8 + 1] == 255 }
-                for i in 0..4096u64 {
-                    let (x, line) = (i % 1024, 240 + i / 1024 * 24)
-                    let at = if height != 576 { (line * 1024 + x) * 8 + 2 } else { (line * 1024 + x) * 2 }
-                    let code = (f.data[at].to_i64() + f.data[at + 1].to_i64() * 256 + 32) / 64
-                    let want = 64 + ((x * 876 * 2 + 1023) / 2046).to_i64()
-                    worst = std.num.max(worst, (code - want).abs())
-                    if code < 1024 && !seen[code.to_u64()] {
-                        seen[code.to_u64()] = true
-                        levels += 1
-                    }
+        check_ramp("libx265", "yuv420p10le", 576, 869, .Rec709)?
+    } } }
+}
+
+test "deep url: H.264 High 10 keeps Rec.709 levels over SRT, HLS and RTMP" {
+    provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        check_ramp("libx264", "yuv420p10le", 576, 869, .Rec709)?
+    } } }
+}
+
+test "deep url: HEVC Main 10 keeps HLG levels over SRT, HLS and RTMP" {
+    provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        check_ramp("libx265", "yuv420p10le", 576, 869, .Hlg)?
+    } } }
+}
+
+test "deep url: eight-bit H.264 keeps its levels over SRT, HLS and RTMP" {
+    provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        check_ramp("libx264", "yuv420p", 576, 200, .Rec709)?
+    } } }
+}
+
+test "deep url: HLS keeps chroma on every line of a 4:2:2 picture" {
+    provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        check_ramp("libx264", "yuv422p10le", 576, 869, .Rec709)?
+    } } }
+}
+
+test "deep url: HLS keeps the levels between transparent bars" {
+    provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        check_ramp("libx264", "yuv420p10le", 288, 869, .Rec709)?
+    } } }
+}
+
+// x265 itself keeps 869 of the 877 levels at this size, by FFmpeg's own reading of the file.
+priv fn check_ramp(codec: str, pixel: str, height: u64, least: u64, transfer: freemix.types.TransferFunction)
+    needs { freemix.process.Processes, Sources, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.test.Asserts }
+    fails { freemix.process.ProcError, SourceError, std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("fmten")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let root = std.test.TempDir.path(dir)
+    let hlg = transfer == .Hlg
+    let options = if hlg { "arib-std-b67" } else { "bt709" }
+    let file = std.path.join(root, "${codec}-${pixel}-${options}-${height}.ts")
+    let tags = if hlg { "color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc" } else { "color_primaries=bt709:color_trc=bt709:colorspace=bt709" }
+    let made = run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", ramp_filter(if pixel == "yuv422p10le" { pixel.clone() } else { "yuv420p10le" }, tags, height), "-f", "lavfi", "-i", "sine=sample_rate=48000",
+        "-t", "12", "-c:v", codec.clone(), "-preset", "ultrafast", "-pix_fmt", pixel.clone(), "-crf", "1", "-g", "25",
+        "-c:a", "mp2", "-f", "mpegts", file.clone()])?
+    if !made {
+        assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+        return
+    }
+    let again = height != 576 || pixel == "yuv422p10le"
+    for way in ["srt", "hls", "rtmp"] {
+        // These senders go when their first caller goes.
+        if again && way != "hls" { continue }
+        let port = free_port()?
+        let canvas = Canvas { width: 1024, height: 576, rate: freemix.types.FPS_25, deep: true }
+        let url = if way == "srt" { "srt://127.0.0.1:${port}" } else if way == "hls" { "http://127.0.0.1:${port}/a.m3u8" } else { "rtmp://127.0.0.1:${port}/live/a" }
+        let sender = if way == "hls" {
+            assert run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", file.clone(), "-c", "copy", "-f", "hls", "-hls_time", "2",
+                "-hls_playlist_type", "vod", "-hls_segment_filename", std.path.join(root, "a-%d.ts"), std.path.join(root, "a.m3u8")])?
+            background("python3", ["-m", "http.server", "${port}", "--bind", "127.0.0.1"], root)?
+        } else if way == "srt" {
+            background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-i", file.clone(), "-c", "copy", "-f", "mpegts", "${url}?mode=listener&transtype=live"], root)?
+        } else {
+            background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-i", file.clone(), "-c:v", "copy", "-c:a", "aac", "-f", "flv", "-listen", "1", url.clone()], root)?
+        }
+        std.sys.Clock.sleep(std.time.millis(700))
+        let id = Sources.open(SourceSpec { input: .Url(url.clone()), video: .Some(canvas), audio: true, retries: 20 })?
+        let seen: Vec<bool> = Vec.filled(1024, false)
+        let (levels, worst, pictures) = (0u64, 0i64, 0u64)
+        let until = std.sys.Clock.now() + 40_000 * NS_PER_MS
+        while pictures < 10 && std.sys.Clock.now() < until {
+            Sources.poll(5)
+            let b = Sources.read(id, 1920)?
+            assert !(b.state is .Failed { .. })
+            let .Some(f) = b.image else { continue }
+            pictures += 1
+            assert f.format.pixel == (if height != 576 { freemix.types.PixelFormat.Ayuv64 } else if again { .P210 } else { .P010 }) && f.format.color.transfer == transfer && f.format.color.range == .Limited
+            // The bars are clear, the picture is not.
+            if height != 576 { assert f.data[(8 * 1024 + 9) * 8 + 1] == 0 && f.data[(288 * 1024 + 9) * 8 + 1] == 255 }
+            for i in 0..4096u64 {
+                let (x, line) = (i % 1024, 240 + i / 1024 * 24)
+                let at = if height != 576 { (line * 1024 + x) * 8 + 2 } else { (line * 1024 + x) * 2 }
+                let code = (f.data[at].to_i64() + f.data[at + 1].to_i64() * 256 + 32) / 64
+                let want = 64 + ((x * 876 * 2 + 1023) / 2046).to_i64()
+                worst = std.num.max(worst, (code - want).abs())
+                if code < 1024 && !seen[code.to_u64()] {
+                    seen[code.to_u64()] = true
+                    levels += 1
                 }
             }
-            std.sys.Stdio.eprintln("deep url ${codec} ${pixel} ${options} ${height} lines over ${way}: ${levels} levels of 877, worst error ${worst}")
-            Sources.close(id)?
-            freemix.process.Processes.abort(sender)?
-            assert pictures == 10 && levels >= least && worst <= 4
-            }
         }
-    } } }
+        std.sys.Stdio.eprintln("deep url ${codec} ${pixel} ${options} ${height} lines over ${way}: ${levels} levels of 877, worst error ${worst}")
+        Sources.close(id)?
+        freemix.process.Processes.abort(sender)?
+        assert pictures == 10 && levels >= least && worst <= 4
+    }
 }
 
 test "deep url: the first picture's description says what the pipe has to carry" {

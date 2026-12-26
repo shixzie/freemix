@@ -151,7 +151,7 @@ pub fn check_key_fill(fill: SinkSpec, key: SinkSpec) fails { KeyFillError } {
     if fill.fps_num != key.fps_num || fill.fps_den != key.fps_den { kf_bad("fill and key must have one frame rate")? }
     if fill.deep != key.deep { kf_bad("fill and key must have one depth and colour")? }
     // Another encoder or keyframe distance is another latency.
-    if fill.encoder != key.encoder || fill.keyframe_s != key.keyframe_s || fill.queue_frames != key.queue_frames {
+    if fill.encoder != key.encoder || fill.acceleration != key.acceleration || fill.keyframe_s != key.keyframe_s || fill.queue_frames != key.queue_frames {
         kf_bad("fill and key must use the same encoder, keyframe interval and queue")?
     }
     let alike = match (fill.target, key.target) {

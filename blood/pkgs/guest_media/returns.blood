@@ -1,6 +1,6 @@
 /// The studio's picture for guests over WebRTC, encoded once for all who get the same.
 ///
-///   show --RGBA, who may see it--> `offer` --> guest_returns_serve: one FFmpeg child for each source, codec
+///   show --RGBA, who may see it--> `offer` --> guest_returns_serve: one encoder for each source, codec
 ///   and step of the ladder --> `finish` --> guest_rtc_serve: numbers, encrypts and paces it for each guest
 ///
 /// A picture names the guests who were allowed to see it when it was drawn, in the term of that permission.
@@ -302,13 +302,15 @@ pub layer GuestReturns.On(desk: ReturnDesk): GuestReturns {
 
 // ---- Encoders --------------------------------------------------------------
 
-/// A picture on its way through a child, which gives back exactly one for each, in order.
-priv struct ReturnMark { at_ms: u64, viewers: Vec<ReturnViewer> }
+/// Permission belongs to the draw, even when the encoder answers later.
+priv struct ReturnMark { at_ms: u64, offered_ms: u64, viewers: Vec<ReturnViewer> }
 
 priv struct ReturnEncoder {
     key: ReturnKey
     width: u64
     height: u64
+    backend: ReturnBackend
+    /// Configured on creation, started only for Command.
     out: PictureOut
     run: u64 = 0
     marks: Vec<ReturnMark> = []
@@ -319,54 +321,63 @@ priv struct ReturnEncoder {
     wish: bool = false
     pictures: u64 = 0
     bits: u64 = 0
-    /// Refused because the child was behind.
+    /// Eligible draws refused or lost inside the encoder.
     missed: u64 = 0
 }
 
-priv fn return_encoder(key: ReturnKey, width: u64, height: u64, now_ms: u64) -> Option<ReturnEncoder> {
+priv fn return_encoder(key: ReturnKey, width: u64, height: u64, now_ms: u64) -> Option<ReturnEncoder> needs { freemix.av.Video } {
     let (w, h) = return_size(key.step, width, height)
     let made = try PictureOut.new(key.codec, .Planes { width, height }, PictureQuality { width: w, height: h, bitrate_bps: key.step.bitrate_bps, rate: key.step.rate })
     let .Ok(out) = move made else { return .None }
-    .Some(ReturnEncoder { key, width, height, out: move out, used_ms: now_ms })
+    let backend = return_backend(key, width, height, w, h)
+    .Some(ReturnEncoder { key, width, height, backend, out: move out, used_ms: now_ms })
 }
 
-priv fn return_give(mut e: ReturnEncoder, now_ms: u64, d: ReturnDrawn, planes: [u8]) {
+priv fn return_give(mut e: ReturnEncoder, now_ms: u64, d: ReturnDrawn, planes: [u8]) needs { freemix.av.Video } {
     // The show may be faster than the step. A quarter less, since its ticks are not exact.
     if d.at_ms < e.given_ms + 750 / e.key.step.rate { return }
-    if e.wish && now_ms >= e.forced_ms + RETURN_KEYFRAME_MS {
-        e.out.force_keyframe()
+    let force = e.wish && now_ms >= e.forced_ms + RETURN_KEYFRAME_MS
+    if !return_submit(mut e, d.at_ms, force, planes) {
+        e.missed += 1
+        return
+    }
+    if force {
         e.forced_ms = now_ms
         e.wish = false
     }
-    let before = e.out.codec.overruns
-    let given = e.out.give(d.at_ms, planes)
-    e.missed += e.out.codec.overruns - before
-    if given {
-        e.given_ms = d.at_ms
-        e.marks.push(ReturnMark { at_ms: d.at_ms, viewers: d.viewers.clone() })
-    }
+    e.given_ms = d.at_ms
+    e.marks.push(ReturnMark { at_ms: d.at_ms, offered_ms: now_ms, viewers: d.viewers.clone() })
 }
 
-/// Moves what the child takes and gives now.
-priv fn return_pump(mut e: ReturnEncoder, now_ms: u64) -> Vec<ReturnPicture> needs { freemix.process.Processes, std.sys.Env } {
+/// Moves what the encoder takes and gives now.
+priv fn return_pump(mut e: ReturnEncoder, now_ms: u64) -> Vec<ReturnPicture> needs { freemix.av.Video, freemix.process.Processes, std.sys.Env } {
+    if e.backend is .Direct(id) {
+        let packets = return_packets(mut e, id, now_ms)
+        if e.backend == .Command { let _ = return_command_pump(mut e, now_ms) }
+        return packets
+    }
+    return_command_pump(mut e, now_ms)
+}
+
+priv fn return_command_pump(mut e: ReturnEncoder, now_ms: u64) -> Vec<ReturnPicture> needs { freemix.process.Processes, std.sys.Env } {
     let out: Vec<ReturnPicture> = []
     let frames = e.out.frames(now_ms)
     if e.out.codec.run != e.run || e.out.codec.id is .None {
         // What was in the old child is lost.
         e.run = e.out.codec.run
-        e.marks = []
+        return_discard(mut e)
         return out
     }
-    for f in frames {
-        if e.marks.is_empty() { break }
-        let mark = e.marks.remove(0) catch { _ => break }
-        out.push(ReturnPicture { key: e.key, at_ms: mark.at_ms, keyframe: f.keyframe, payloads: f.payloads.clone(), viewers: mark.viewers.clone() })
+    let paired = std.num.min(frames.len(), e.marks.len())
+    for i in 0..paired {
+        out.push(ReturnPicture { key: e.key, at_ms: e.marks[i].at_ms, keyframe: frames[i].keyframe, payloads: frames[i].payloads.clone(), viewers: e.marks[i].viewers.clone() })
     }
+    if paired > 0 { e.marks.drop_front(paired) }
     out
 }
 
 /// The encoders of the daemon.
-pub struct ReturnEncoders { priv rows: Vec<ReturnEncoder>, priv counted_ms: u64 }
+pub struct ReturnEncoders { priv rows: Vec<ReturnEncoder>, priv counted_ms: u64, priv retired_missed: u64 = 0 }
 
 pub fn ReturnEncoders.new() -> ReturnEncoders { ReturnEncoders { rows: [], counted_ms: 0 } }
 pub fn ReturnEncoders.len(r: ReturnEncoders) -> u64 { r.rows.len() }
@@ -384,7 +395,8 @@ priv fn return_tally(mut r: ReturnEncoders, now_ms: u64) needs { GuestReturns } 
     let passed = now_ms.saturating_sub(r.counted_ms)
     if passed < RETURN_TALLY_MS { return }
     let steps: Vec<ReturnTally> = []
-    let missed: u64 = 0
+    let missed = r.retired_missed
+    r.retired_missed = 0
     for e in mut r.rows {
         missed += e.missed
         e.missed = 0
@@ -398,8 +410,10 @@ priv fn return_tally(mut r: ReturnEncoders, now_ms: u64) needs { GuestReturns } 
 
 /// One round. True while something is on its way.
 pub fn ReturnEncoders.step(mut r: ReturnEncoders, now_ms: u64, wait_ms: u64) -> bool needs { GuestReturns, freemix.process.Processes, std.sys.Env } {
-    let drawn = GuestReturns.next(wait_ms)
-    let keys = GuestReturns.watched()
+    provide { freemix.av.Video.Off } { return_step(mut r, now_ms, wait_ms) }
+}
+
+priv fn return_watch_rows(mut r: ReturnEncoders, now_ms: u64, keys: Vec<ReturnKey>) needs { GuestReturns, freemix.av.Video, freemix.process.Processes } {
     for e in mut r.rows { if keys.contains(e.key) { e.used_ms = now_ms } }
     let i: u64 = 0
     while i < r.rows.len() {
@@ -407,34 +421,38 @@ pub fn ReturnEncoders.step(mut r: ReturnEncoders, now_ms: u64, wait_ms: u64) -> 
             i += 1
             continue
         }
-        r.rows[i].out.close()
-        let _ = r.rows.try_remove(i)
+        return_retire(mut r, i)
     }
     for key in GuestReturns.wishes() { for e in mut r.rows { if e.key == key { e.wish = true } } }
+}
+
+priv fn return_feed(mut r: ReturnEncoders, key: ReturnKey, now_ms: u64, d: ReturnDrawn, planes: [u8])
+    needs { freemix.av.Video, freemix.process.Processes, std.sys.Env } {
+    let at = r.rows.len()
+    for k in 0..r.rows.len() { if r.rows[k].key == key { at = k } }
+    if at < r.rows.len() && (r.rows[at].width != d.width || r.rows[at].height != d.height) {
+        return_retire(mut r, at)
+        at = r.rows.len()
+    }
+    if at == r.rows.len() && at < MAX_RETURN_ENCODERS {
+        if return_encoder(key, d.width, d.height, now_ms) is .Some(e) {
+            r.rows.push(move e)
+            let _ = return_pump(mut r.rows[at], now_ms)
+        }
+    }
+    if at < r.rows.len() { return_give(mut r.rows[at], now_ms, d, planes) }
+}
+
+priv fn return_step(mut r: ReturnEncoders, now_ms: u64, wait_ms: u64) -> bool needs { GuestReturns, freemix.av.Video, freemix.process.Processes, std.sys.Env } {
+    let drawn = GuestReturns.next(wait_ms)
+    let keys = GuestReturns.watched()
+    return_watch_rows(mut r, now_ms, keys)
     if move drawn is .Some(d) {
         if d.clear { return_cover(mut d.rgba) }
         let planes: Vec<u8> = if (keys.any { k => k.source == d.source }) && d.width % 2 == 0 && d.height % 2 == 0 && d.rgba.len() == d.width * d.height * 4 {
             picture_planes(d.rgba.view_of(), d.width, d.height)
         } else { [] }
-        for key in keys {
-            if key.source != d.source { continue }
-            let at = r.rows.len()
-            for k in 0..r.rows.len() { if r.rows[k].key == key { at = k } }
-            // Another size of what is given needs another child.
-            if at < r.rows.len() && (r.rows[at].width != d.width || r.rows[at].height != d.height) {
-                r.rows[at].out.close()
-                let _ = r.rows.try_remove(at)
-                at = r.rows.len()
-            }
-            if at == r.rows.len() && at < MAX_RETURN_ENCODERS {
-                if return_encoder(key, d.width, d.height, now_ms) is .Some(e) {
-                    r.rows.push(move e)
-                    // It has to run before it takes anything.
-                    let _ = return_pump(mut r.rows[at], now_ms)
-                }
-            }
-            if at < r.rows.len() { return_give(mut r.rows[at], now_ms, d, planes.view_of()) }
-        }
+        for key in keys { if key.source == d.source { return_feed(mut r, key, now_ms, d, planes.view_of()) } }
     }
     let busy = false
     for e in mut r.rows {
@@ -450,7 +468,11 @@ pub fn ReturnEncoders.step(mut r: ReturnEncoders, now_ms: u64, wait_ms: u64) -> 
 }
 
 pub fn ReturnEncoders.close(mut r: ReturnEncoders) -> () needs { freemix.process.Processes } {
-    for e in mut r.rows { e.out.close() }
+    provide { freemix.av.Video.Off } { return_shutdown(mut r) }
+}
+
+priv fn return_shutdown(mut r: ReturnEncoders) needs { freemix.av.Video, freemix.process.Processes } {
+    for e in mut r.rows { return_close(mut e) }
     r.rows = []
 }
 
@@ -460,6 +482,14 @@ pub fn guest_returns_serve(ending: std.sync.Atomic<bool>) needs { GuestReturns, 
     let busy = false
     while !ending.load(.Acquire) { busy = all.step(rtc_now(), if busy { 1 } else { 15 }) }
     all.close()
+}
+
+/// The daemon provides one session registry shared with its scoped VP8 worker.
+pub fn guest_video_serve(ending: std.sync.Atomic<bool>) needs { GuestReturns, freemix.av.Video, freemix.process.Processes, std.sys.Env, std.sys.Clock } {
+    let all = ReturnEncoders.new()
+    let busy = false
+    while !ending.load(.Acquire) { busy = return_step(mut all, rtc_now(), if busy { 1 } else { 15 }) }
+    return_shutdown(mut all)
 }
 
 // ---- One guest -------------------------------------------------------------

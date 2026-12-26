@@ -34,6 +34,7 @@ priv fn raw_format(spec: SinkSpec) -> str { if spec.deep.is_some() { "p010le" } 
 
 /// The layout the encoder is given. VideoToolbox takes P010 itself.
 priv fn coded_format(spec: SinkSpec) -> str {
+    if spec.acceleration != .Software { return if spec.deep.is_some() { "p010le" } else { "nv12" } }
     if spec.deep is .None { return "yuv420p" }
     if spec.encoder == .HevcVideoToolbox { "p010le" } else { "yuv420p10le" }
 }

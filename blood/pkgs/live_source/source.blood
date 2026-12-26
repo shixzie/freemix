@@ -49,6 +49,8 @@ priv struct Source {
     base_ms: u64 = 0
     probes: Map<u64, Streams>
     probe: Vec<u8> = []
+    decoder: VideoDecoder = .Software
+    hardware_failed: bool = false
     deinterlacer: Option<Deinterlacer> = .None
     watch: Watch = Watch {}
     /// The address proved to be an HLS playlist although its name does not say so.
@@ -357,6 +359,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     let span = whole_span(s.spec, s.clip, s.base_ms)
     s.partway = false
     let look = Picture {}
+    s.decoder = .Software
     if s.spec.input is .Clips { clips, .. } {
         let .Some(found) = s.probes.lookup(s.clip) else {
             if s.spec.growth is .Some(_) {
@@ -383,6 +386,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
                 .Missing
             }
             look = picture_of(found, canvas, tool)
+            s.decoder = clip_decoder(s.spec, found, s.hardware_failed)?
         }
         if s.spec.growth is .Some(g) {
             let .Some(next) = growing_span(s, g, clips[0], video || audio) else {
@@ -447,7 +451,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     else if s.spec.input is .Device(d) && d.backend == .Pulse && s.spec.audio_channels is .Discrete { .. } {
         s.child = .Some(spawn("/bin/sh", pulse_args(d, channels), false, true)?)
     } else {
-        s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, span, video, audio, channels, look, s.listed)?, video, audio, script.is_some(), if video { picture_pipe(is_live(s), frame_bytes(s.spec)) } else { 0 })?)
+        s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, span, video, audio, channels, look, s.listed, s.decoder)?, video, audio, script.is_some(), if video { picture_pipe(is_live(s), frame_bytes(s.spec)) } else { 0 })?)
     }
     s.script = if script is .Some(text) { .Some(std.bytes.of_str(text)) } else { .None }
     s.stage = .Running
@@ -501,6 +505,18 @@ priv fn healthy(mut s: Source, now: u64) {
 /// The most a source reads of its pictures in a pass without a budget: well under a millisecond.
 priv const SHORT_READ: u64 = 524_288
 
+priv fn close_video(mut s: Source) fails { SourceError } {
+    if s.decoder != .Software && frames_in(s) == s.run_frames { fail SourceError.NotSupported }
+    if (s.spec.require_video || s.decoder != .Software) && (s.filled != 0 || frames_in(s) == s.run_frames) {
+        fail SourceError.Truncated
+    }
+    s.video_done = true
+    if !is_live(s) && s.spec.audio {
+        s.last = if s.frames.len() > 0 && frames_in(s) > s.run_frames { s.frames[s.frames.len() - 1].clone() }
+            else { Vec.zeroed_u8(run_bytes(s)) }
+    }
+}
+
 priv fn read_video(mut s: Source, child: u64, now: u64) -> bool
     needs { freemix.process.Processes } fails { SourceError } {
     let live = is_live(s)
@@ -514,15 +530,8 @@ priv fn read_video(mut s: Source, child: u64, now: u64) -> bool
         match read_port(child, .Stdout, mut s.partial[s.filled..end])? {
             .Blocked => break,
             .Closed => {
-                if s.spec.require_video && (s.filled != 0 || frames_in(s) == s.run_frames) {
-                    fail SourceError.Truncated
-                }
-                s.video_done = true
+                close_video(mut s)?
                 moved = true
-                if !live && s.spec.audio {
-                    s.last = if s.frames.len() > 0 && frames_in(s) > s.run_frames { s.frames[s.frames.len() - 1].clone() }
-                        else { Vec.zeroed_u8(size) }
-                }
             }
             .Moved { bytes } => {
                 moved = true
@@ -792,7 +801,10 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
         moved || watched
     } catch {
         e => {
-            give_up(mut s, mut dead, e, now)
+            if s.stage == .Running && s.decoder != .Software && s.spec.video_decoder == .Auto &&
+                frames_in(s) == s.run_frames && s.samples_out <= s.run_samples && (e == .NotSupported || e == .Stalled) {
+                retry_software(mut s, mut dead, now)
+            } else { give_up(mut s, mut dead, e, now) }
             true
         }
     }

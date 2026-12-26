@@ -323,19 +323,38 @@ priv fn omt_claims(live: MediaState) -> u64 {
     n
 }
 
+priv fn encoder_counters(live: MediaState, d: DestinationStatus) -> freemix.daemon_statistics.EncoderCounters {
+    let row = freemix.daemon_statistics.EncoderCounters { id: d.id, recorder: d.kind == "recorder", generation: d.generation,
+        accepted: d.accepted, encoded: d.encoded, dropped: d.dropped + d.repeated, queued: d.queued, pixels: 0, hardware: false }
+    if d.format is .Some(f) {
+        row.pixels = f.width * f.height
+        row.hardware = hardware_encoder(f.encoder)
+    } else if !d.renditions.is_empty() {
+        for run in live.renditions.runs {
+            if run.plan.target != d.id { continue }
+            for rung in run.plan.ladder.rungs { row.pixels += rung.width * rung.height }
+            row.hardware = row.pixels > 0 && hardware_encoder(selected_encoder_name(run.plan.ladder.spec(0)))
+            break
+        }
+    } else {
+        for slot in live.destinations {
+            if slot.status.kind != d.kind || slot.status.id != d.id { continue }
+            let (width, height) = slot.spec.encoded_size()
+            row.pixels = width * height
+            row.hardware = hardware_encoder(selected_encoder_name(slot.spec))
+            break
+        }
+    }
+    row
+}
+
 /// Encoders that run now, and the folders they and the replay write to.
 priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
     let out = ShowFacts {}
     if timecode_trouble(live.timecode) is .Some(t) { out.timecode = .Some((t.free_ms / 1_000, t.jumps)) }
     for d in status.destinations {
         if d.generation == 0 || !d.desired || !(d.state is "live" | "congested" | "recording" | "running") { continue }
-        let row = freemix.daemon_statistics.EncoderCounters { id: d.id, recorder: d.kind == "recorder", generation: d.generation,
-            accepted: d.accepted, encoded: d.encoded, dropped: d.dropped + d.repeated, queued: d.queued, pixels: 0, hardware: false }
-        if d.format is .Some(f) {
-            row.pixels = f.width * f.height
-            row.hardware = hardware_encoder(f.encoder)
-        }
-        out.encoders.push(row)
+        out.encoders.push(encoder_counters(live, d))
     }
     for slot in live.destinations {
         if storage_directory(slot) is .Some(dir) && !out.volumes.contains(dir) && out.volumes.len() < 16 { out.volumes.push(dir) }

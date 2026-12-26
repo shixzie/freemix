@@ -489,31 +489,8 @@ priv fn ServeParser.handle_loop(mut parser: ServeParser, args: Vec<str>) -> () f
             parser.seen_once("--native-media")?
             parser.config.native_media = true
             at += 1
-        } else if name == "--allow-capture" || name == "--allow-network-input" || name == "--allow-stream" || name == "--allow-replay" {
-            let (value, next) = next_value(args, at, inline, name, false)?
-            if name == "--allow-capture" { grant(mut parser.config.capture_inputs, name, value)? }
-            else if name == "--allow-network-input" { grant(mut parser.config.network_inputs, name, value)? }
-            else if name == "--allow-replay" { grant(mut parser.config.replay_inputs, name, value)? }
-            else { grant(mut parser.config.stream_targets, name, value)? }
+        } else if parser.handle_media(args, at, name, inline)? is .Some(next) {
             at = next
-        } else if name == "--replay-dir" || name == "--replay-export-dir" || name == "--replay-music-dir" {
-            parser.seen_once(name)?
-            let (value, next) = next_value(args, at, inline, name, true)?
-            if name == "--replay-dir" { parser.config.replay_dir = .Some(value) }
-            else if name == "--replay-music-dir" { parser.config.replay_music_dir = .Some(value) }
-            else { parser.config.replay_export_dir = .Some(value) }
-            at = next
-        } else if name == "--replay-max-mib" {
-            parser.seen_once(name)?
-            let (value, next) = next_value(args, at, inline, name, false)?
-            parser.config.replay_max_mib = .Some(parse_bounded_u64(value, name, 16, 1_073_741_824)?)
-            at = next
-        } else if name == "--record-on-start" || name == "--videotoolbox" {
-            reject_inline(inline, name)?
-            parser.seen_once(name)?
-            if name == "--record-on-start" { parser.config.record_on_start = true }
-            else { parser.config.video_toolbox = true }
-            at += 1
         } else if name == "--sim" {
             reject_inline(inline, name)?
             parser.seen_once("--sim")?
@@ -539,130 +516,215 @@ priv fn ServeParser.handle_loop(mut parser: ServeParser, args: Vec<str>) -> () f
             parser.seen_once("--recover-to-checkpoint")?
             parser.config.recover_to_checkpoint = true
             at += 1
-        } else if name == "--fullscreen-program" {
+        } else {
+            at = parser.handle_output(args, at, name, inline)?
+        }
+    }
+}
+
+priv fn ServeParser.handle_media(
+    mut parser: ServeParser, args: Vec<str>, at: u64, name: str, inline: Option<str>,
+) -> Option<u64> fails { ArgError } {
+    match name {
+        "--allow-capture" | "--allow-network-input" | "--allow-stream" | "--allow-replay" => {
+            let (value, next) = next_value(args, at, inline, name, false)?
+            if name == "--allow-capture" { grant(mut parser.config.capture_inputs, name, value)? }
+            else if name == "--allow-network-input" { grant(mut parser.config.network_inputs, name, value)? }
+            else if name == "--allow-replay" { grant(mut parser.config.replay_inputs, name, value)? }
+            else { grant(mut parser.config.stream_targets, name, value)? }
+            .Some(next)
+        }
+        "--replay-dir" | "--replay-export-dir" | "--replay-music-dir" => {
+            parser.seen_once(name)?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            if name == "--replay-dir" { parser.config.replay_dir = .Some(value) }
+            else if name == "--replay-music-dir" { parser.config.replay_music_dir = .Some(value) }
+            else { parser.config.replay_export_dir = .Some(value) }
+            .Some(next)
+        }
+        "--replay-max-mib" => {
+            parser.seen_once(name)?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.config.replay_max_mib = .Some(parse_bounded_u64(value, name, 16, 1_073_741_824)?)
+            .Some(next)
+        }
+        "--video-encoder" | "--video-decoder" => {
+            parser.seen_once(name)?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            if name == "--video-encoder" {
+                parser.config.video_encoder = match value {
+                    "software" => .Some(.Software), "auto" => .Some(.Auto), "videotoolbox" => .Some(.VideoToolbox),
+                    "nvenc" => .Some(.Nvenc), "qsv" => .Some(.Qsv), "vaapi" => .Some(.Vaapi), "amf" => .Some(.Amf),
+                    _ => fail ArgError { message: "--video-encoder expects software, auto, videotoolbox, nvenc, qsv, vaapi or amf" },
+                }
+            } else {
+                parser.config.video_decoder = match value {
+                    "software" => .Some(.Software), "auto" => .Some(.Auto), "cuda" => .Some(.Cuda), "qsv" => .Some(.Qsv),
+                    "vaapi" => .Some(.Vaapi), "videotoolbox" => .Some(.VideoToolbox), "d3d11va" => .Some(.D3d11va),
+                    _ => fail ArgError { message: "--video-decoder expects software, auto, cuda, qsv, vaapi, videotoolbox or d3d11va" },
+                }
+            }
+            .Some(next)
+        }
+        "--record-on-start" | "--videotoolbox" => {
+            reject_inline(inline, name)?
+            parser.seen_once(name)?
+            if name == "--record-on-start" { parser.config.record_on_start = true }
+            else { parser.config.video_toolbox = true }
+            .Some(at + 1)
+        }
+        _ => .None,
+    }
+}
+
+priv fn ServeParser.handle_output(
+    mut parser: ServeParser, args: Vec<str>, at: u64, name: str, inline: Option<str>,
+) -> u64 fails { ArgError } {
+    match name {
+        "--fullscreen-program" => {
             reject_inline(inline, name)?
             parser.seen_once("--fullscreen-program")?
             parser.config.fullscreen_program = true
-            at += 1
-        } else if name == "--fullscreen-display" {
+            at + 1
+        }
+        "--fullscreen-display" => {
             parser.seen_once("--fullscreen-display")?
             let (value, next) = next_value(args, at, inline, name, false)?
             let index = parse_u64_text(value, "--fullscreen-display", "a zero-based non-negative integer")?
             parser.config.fullscreen_display = .Some(index)
-            at = next
-        } else if name == "--display-output" {
+            next
+        }
+        "--display-output" => {
             let (value, next) = next_value(args, at, inline, name, false)?
             if parser.config.display_outputs.len() >= 2 {
                 fail ArgError { message: "at most two --display-output options" }
             }
             let output = parse_display_output(value)?
             parser.config.display_outputs.push(output)
-            at = next
-        } else if name == "--display-presenter" {
+            next
+        }
+        "--display-presenter" => {
             reject_inline(inline, name)?
             parser.seen_once("--display-presenter")?
             parser.config.display_presenter = true
-            at += 1
-        } else if name == "--display-presenter-if-available" {
+            at + 1
+        }
+        "--display-presenter-if-available" => {
             reject_inline(inline, name)?
             parser.seen_once("--display-presenter-if-available")?
             parser.presenter_if_available = true
-            at += 1
-        } else if name == "--display-inventory" || name == "--diagnostic-display-inventory" {
+            at + 1
+        }
+        "--display-inventory" | "--diagnostic-display-inventory" => {
             parser.seen_once("--diagnostic-display-inventory")?
             let (value, next) = next_value(args, at, inline, name, true)?
             parser.config.display_inventory = .Some(value)
-            at = next
-        } else if name == "--diagnostic-capture-inventory" {
+            next
+        }
+        "--diagnostic-capture-inventory" => {
             parser.seen_once("--diagnostic-capture-inventory")?
             let (value, next) = next_value(args, at, inline, name, true)?
             parser.config.capture_inventory = .Some(value)
-            at = next
-        } else if name == "--camera-helper" {
+            next
+        }
+        "--camera-helper" => {
             parser.seen_once("--camera-helper")?
             let (value, next) = next_value(args, at, inline, name, true)?
             parser.config.camera_helper = .Some(value)
-            at = next
-        } else if name == "--record-program" {
+            next
+        }
+        "--record-program" => {
             parser.seen_once("--record-program")?
             let (value, next) = next_value(args, at, inline, name, true)?
             parser.config.record_program = .Some(value)
-            at = next
-        } else if name == "--record-output" {
+            next
+        }
+        "--record-output" => {
             parser.seen_once("--record-output")?
             let (value, next) = next_value(args, at, inline, name, true)?
             parser.config.record_output = .Some(parse_output_id(value, "--record-output")?)
-            at = next
-        } else if name == "--record-program-2" {
+            next
+        }
+        "--record-program-2" => {
             parser.seen_once("--record-program-2")?
             let (value, next) = next_value(args, at, inline, name, true)?
             parser.config.record_program_2 = .Some(value)
-            at = next
-        } else if name == "--record-output-2" {
+            next
+        }
+        "--record-output-2" => {
             parser.seen_once("--record-output-2")?
             let (value, next) = next_value(args, at, inline, name, true)?
             parser.config.record_output_2 = .Some(parse_output_id(value, "--record-output-2")?)
-            at = next
-        } else if name == "--record-fallback-dir" {
+            next
+        }
+        "--record-fallback-dir" => {
             parser.seen_once("--record-fallback-dir")?
             let (value, next) = next_value(args, at, inline, name, true)?
             parser.config.record_fallback_dir = .Some(value)
-            at = next
-        } else if name == "--record-wav" {
+            next
+        }
+        "--record-wav" => {
             reject_inline(inline, name)?
             parser.seen_once("--record-wav")?
             parser.config.record_wav = true
-            at += 1
-        } else if name == "--record-segment-seconds" {
+            at + 1
+        }
+        "--record-segment-seconds" => {
             parser.seen_once("--record-segment-seconds")?
             let (value, next) = next_value(args, at, inline, name, true)?
             let seconds = parse_bounded_u64(value, "--record-segment-seconds", 1, MAX_RECORD_SEGMENT_SECONDS)?
             parser.config.record_segment_seconds = .Some(seconds.to_u32())
-            at = next
-        } else if name == "--record-segment-seconds-2" {
+            next
+        }
+        "--record-segment-seconds-2" => {
             parser.seen_once("--record-segment-seconds-2")?
             let (value, next) = next_value(args, at, inline, name, true)?
             let seconds = parse_bounded_u64(value, "--record-segment-seconds-2", 1, MAX_RECORD_SEGMENT_SECONDS)?
             parser.config.record_segment_seconds_2 = .Some(seconds.to_u32())
-            at = next
-        } else if name == "--record-keyframe-seconds" {
+            next
+        }
+        "--record-keyframe-seconds" => {
             parser.seen_once("--record-keyframe-seconds")?
             let (value, next) = next_value(args, at, inline, name, true)?
             let seconds = parse_bounded_u64(value, "--record-keyframe-seconds", 1, MAX_RECORD_KEYFRAME_SECONDS)?
             parser.config.record_keyframe_seconds = .Some(seconds.to_u32())
-            at = next
-        } else if name == "--record-bitrate-kbps" {
+            next
+        }
+        "--record-bitrate-kbps" => {
             parser.seen_once("--record-bitrate-kbps")?
             let (value, next) = next_value(args, at, inline, name, true)?
             let kbps = parse_bounded_u64(value, "--record-bitrate-kbps", MIN_RECORD_VIDEO_BITRATE_KBPS, MAX_RECORD_VIDEO_BITRATE_KBPS)?
             parser.config.record_bitrate_kbps = .Some(kbps.to_u32())
-            at = next
-        } else if name == "--record-bitrate-kbps-2" {
+            next
+        }
+        "--record-bitrate-kbps-2" => {
             parser.seen_once("--record-bitrate-kbps-2")?
             let (value, next) = next_value(args, at, inline, name, true)?
             let kbps = parse_bounded_u64(value, "--record-bitrate-kbps-2", MIN_RECORD_VIDEO_BITRATE_KBPS, MAX_RECORD_VIDEO_BITRATE_KBPS)?
             parser.config.record_bitrate_kbps_2 = .Some(kbps.to_u32())
-            at = next
-        } else if name == "--record-audio-bitrate-kbps" {
+            next
+        }
+        "--record-audio-bitrate-kbps" => {
             parser.seen_once("--record-audio-bitrate-kbps")?
             let (value, next) = next_value(args, at, inline, name, true)?
             let kbps = parse_bounded_u64(value, "--record-audio-bitrate-kbps", MIN_RECORD_AUDIO_BITRATE_KBPS, MAX_RECORD_AUDIO_BITRATE_KBPS)?
             parser.config.record_audio_bitrate_kbps = .Some(kbps.to_u32())
-            at = next
-        } else if name == "--record-audio-bitrate-kbps-2" {
+            next
+        }
+        "--record-audio-bitrate-kbps-2" => {
             parser.seen_once("--record-audio-bitrate-kbps-2")?
             let (value, next) = next_value(args, at, inline, name, true)?
             let kbps = parse_bounded_u64(value, "--record-audio-bitrate-kbps-2", MIN_RECORD_AUDIO_BITRATE_KBPS, MAX_RECORD_AUDIO_BITRATE_KBPS)?
             parser.config.record_audio_bitrate_kbps_2 = .Some(kbps.to_u32())
-            at = next
-        } else if name == "--diagnostic-stop-after" {
+            next
+        }
+        "--diagnostic-stop-after" => {
             parser.seen_once("--diagnostic-stop-after")?
             let (value, next) = next_value(args, at, inline, name, false)?
             parser.config.diagnostic_stop_after_ms = .Some(parse_diagnostic_duration_ms(value)?)
-            at = next
-        } else {
-            fail ArgError { message: "unknown option `${name}`" }
+            next
         }
+        _ => fail ArgError { message: "unknown option `${name}`" },
     }
 }
 
@@ -807,7 +869,12 @@ pub fn help_text() -> str {
     out.push("  --replay-export-dir DIR        existing separate export directory for /exports/\n")
     out.push("  --replay-music-dir DIR         let reels use the music files in it, as /music/FILE\n")
     out.push("  --replay-max-mib N             replay media budget in MiB (default 4096)\n")
-    out.push("  --videotoolbox                 use Apple's H.264 encoder instead of libx264\n")
+    out.push("  --video-encoder MODE           software|auto|videotoolbox|nvenc|qsv|vaapi|amf\n")
+    out.push("  --video-decoder MODE           software|auto|cuda|qsv|vaapi|videotoolbox|d3d11va\n")
+    out.push("                                Both require --native-media and default to software.\n")
+    out.push("                                Decode applies to local video clips. Only auto may\n")
+    out.push("                                fall back to software. See apps/freemixd/VIDEO.md.\n")
+    out.push("  --videotoolbox                 legacy alternative to --video-encoder videotoolbox\n")
     out.push("  --record-on-start              start configured recorders when the clock starts\n")
     out.push("  --headless                     refuse windowed display options\n")
     out.push("  --config FILE                  record the configuration path\n")

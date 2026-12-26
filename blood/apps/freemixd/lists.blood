@@ -3,6 +3,7 @@ namespace freemixd_main
 /// At most two decoder slots per list, regardless of the number of items.
 /// A spare either pre-rolls the next item or plays out the previous one.
 priv struct ListReader {
+    video_decoder: freemix.live_source.VideoDecoder = .Software
     clips: Vec<freemix.live_source.Clip>
     canvas: freemix.live_source.Canvas
     /// The bus the next decoder opens on. Items may differ in channel count.
@@ -40,7 +41,7 @@ priv fn list_source(
         if list.items[i].id == item && i < reader.clips.len() {
             return freemix.live_source.SourceSpec {
                 input: .Clips { clips: [reader.clips[i].clone()], repeat: false },
-                video: .Some(reader.canvas), audio: true, audio_channels: reader.sound, paused,
+                video_decoder: reader.video_decoder, video: .Some(reader.canvas), audio: true, audio_channels: reader.sound, paused,
             }
         }
     }

@@ -421,6 +421,65 @@ priv fn deliver_picture(
     .None
 }
 
+priv fn update_feed_status(mut feed: Feed, block: freemix.live_source.Block, status: freemix.live_source.SourceStatus) {
+    source_state(mut feed.status, block.state)
+    feed.status.generation = block.generation
+    feed.status.position_ms = if feed.list.is_some() { status.position_ms } else { block.position_ms }
+    feed.status.clip = block.clip
+    if feed.movie.is_some() || feed.list.is_some() {
+        feed.status.notice = decoder_notice(status.video_decoder, status.hardware_failed)
+    }
+    feed.status.duration_ms = status.duration_ms
+    feed.status.buffered = status.buffered_frames
+    feed.status.picture_bytes = status.picture_bytes
+    feed.status.underruns = status.underruns
+    feed.status.dropped = status.dropped
+    feed.status.lost = status.lost
+    feed.status.lost_most = status.lost_most
+    feed.status.giving = status.giving
+    feed.status.reconnects = status.reconnects
+    feed.status.device_latency_frames = status.device_latency
+    feed.status.priority = if status.device_priority is .Some(p) { .Some(p.word()) } else { .None }
+}
+
+priv fn media_feedback(mut feed: Feed, player: freemix.playback.MediaPlayback, block: freemix.live_source.Block,
+    status: freemix.live_source.SourceStatus, mut delivered: Vec<MediaStep>) fails { freemix.live_source.SourceError } {
+    let id = feed.id
+    if status.growth is .Some(g) { note_growth(mut feed, player, g, mut delivered)? }
+    if block.state == .Playing { delivered.push(.Delivered { input: id, cue: feed.cue }) }
+    if (block.clip_end || block.state == .Ended) && !feed.paused && feed.movie.is_some() {
+        delivered.push(.Ended { input: id, cue: feed.cue })
+    }
+    if block.state == .Paused && player.state == .Stopped { feed.status.state = "stopped" }
+    if block.state == .Buffering && status.growth is .Some(g) && g.refreshes > 0 && !g.complete &&
+        player.position().value + 1 >= player.playable_end().value {
+        feed.status.state = "waiting"
+    }
+}
+
+priv fn present_source(mut feed: Feed, show: freemix.engine.ShowState, input: freemix.engine.ShowInput, paused: bool,
+    mut block: freemix.live_source.Block, mut frames: Vec<freemix.render.SourceFrame>, mut audio: Vec<freemix.live_audio.SourceBlock>,
+) needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
+    let id = feed.id
+    if paused {
+        // Sources.read can return the next buffered picture while stopped.
+        // Hold the one already on screen, including the exact delay queue.
+        if feed.video && !input.frozen && !(frames.any { f => f.input == id.value }) &&
+            block.image.take() is .Some(first) { put_picture(mut frames, id.value, move first) }
+        return
+    }
+    if feed_sound(mut feed, mut block) is .Some(sound) { audio.push(move sound) }
+    if !feed.video || freezes_slot(show, input) { return }
+    if block.image.take() is .Some(picture) {
+        if deliver_picture(mut feed.queue, mut frames, input, move picture)? is .Some(old) {
+            freemix.live_source.Sources.recycle(feed.handle, std.mem.take(mut old.data))
+        }
+    } else if feed.loss_slate && feed.status.fault is .Some(_) {
+        feed.queue.pending.clear()
+        clear_picture(mut frames, id.value)
+    }
+}
+
 priv fn receive(
     mut feed: Feed, show: freemix.engine.ShowState, samples: u64, mut frames: Vec<freemix.render.SourceFrame>,
     mut audio: Vec<freemix.live_audio.SourceBlock>, mut delivered: Vec<MediaStep>,
@@ -461,50 +520,11 @@ priv fn receive(
         let read = read_movie(mut feed, show, samples, mut delivered)?
         (move read, freemix.live_source.Sources.status(feed.handle)?)
     }
-    source_state(mut feed.status, block.state)
-    feed.status.generation = block.generation
-    feed.status.position_ms = if feed.list.is_some() { status.position_ms } else { block.position_ms }
-    feed.status.clip = block.clip
-    feed.status.duration_ms = status.duration_ms
-    feed.status.buffered = status.buffered_frames
-    feed.status.picture_bytes = status.picture_bytes
-    feed.status.underruns = status.underruns
-    feed.status.dropped = status.dropped
-    feed.status.lost = status.lost
-    feed.status.lost_most = status.lost_most
-    feed.status.giving = status.giving
-    feed.status.reconnects = status.reconnects
-    feed.status.device_latency_frames = status.device_latency
-    feed.status.priority = if status.device_priority is .Some(p) { .Some(p.word()) } else { .None }
+    update_feed_status(mut feed, block, status)
     if show.media_index(id) is .Some(i) {
-        if status.growth is .Some(g) { note_growth(mut feed, show.media[i].playback, g, mut delivered)? }
-        if block.state == .Playing { delivered.push(.Delivered { input: id, cue: feed.cue }) }
-        if (block.clip_end || block.state == .Ended) && !feed.paused && feed.movie.is_some() {
-            delivered.push(.Ended { input: id, cue: feed.cue })
-        }
-        if block.state == .Paused && show.media[i].playback.state == .Stopped { feed.status.state = "stopped" }
-        if block.state == .Buffering && status.growth is .Some(g) && g.refreshes > 0 && !g.complete &&
-            show.media[i].playback.position().value + 1 >= show.media[i].playback.playable_end().value {
-            feed.status.state = "waiting"
-        }
+        media_feedback(mut feed, show.media[i].playback, block, status, mut delivered)?
     }
-    if paused {
-        // Sources.read can return the next buffered picture while stopped.
-        // Hold the one already on screen, including the exact delay queue.
-        if feed.video && !input.frozen && !(frames.any { f => f.input == id.value }) &&
-            block.image.take() is .Some(first) { put_picture(mut frames, id.value, move first) }
-        return
-    }
-    if feed_sound(mut feed, mut block) is .Some(sound) { audio.push(move sound) }
-    if !feed.video || freezes_slot(show, input) { return }
-    if block.image.take() is .Some(picture) {
-        if deliver_picture(mut feed.queue, mut frames, input, move picture)? is .Some(old) {
-            freemix.live_source.Sources.recycle(feed.handle, std.mem.take(mut old.data))
-        }
-    } else if feed.loss_slate && feed.status.fault is .Some(_) {
-        feed.queue.pending.clear()
-        clear_picture(mut frames, id.value)
-    }
+    present_source(mut feed, show, input, paused, mut block, mut frames, mut audio)?
 }
 
 /// Reads every source once. The answer is the tick's sample count, the

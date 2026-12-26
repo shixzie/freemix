@@ -151,6 +151,12 @@ pub fn DisplayOutputConfig.validate(config: DisplayOutputConfig) -> () fails { A
     }
 }
 
+@derive(Copy, Eq, Show)
+pub enum VideoEncoder { Software, Auto, VideoToolbox, Nvenc, Qsv, Vaapi, Amf }
+
+@derive(Copy, Eq, Show)
+pub enum VideoDecoder { Software, Auto, Cuda, Qsv, Vaapi, VideoToolbox, D3d11va }
+
 /// Typed daemon serve configuration. Flags absent from the command line keep
 /// the defaults here; validation is performed after the whole line is parsed
 /// so conflicting options are refused with one clear message.
@@ -180,6 +186,9 @@ pub struct DaemonConfig {
     pub replay_music_dir: Option<str> = .None
     pub record_on_start: bool = false
     pub video_toolbox: bool = false
+    // Keep absence distinct from an explicit software request for grant validation.
+    pub video_encoder: Option<VideoEncoder> = .None
+    pub video_decoder: Option<VideoDecoder> = .None
     pub fullscreen_program: bool
     pub fullscreen_display: Option<u64>
     pub display_outputs: Vec<DisplayOutputConfig>
@@ -374,14 +383,30 @@ priv fn resolved_home_state_dir(home: Option<str>) -> Option<str> {
     }
 }
 
-/// Validates the whole serve configuration against the same relationships
-/// the Rust daemon enforces before it starts.
+/// Validate serve options in diagnostic order before starting the daemon.
 pub fn DaemonConfig.validate(config: DaemonConfig) -> () fails { ArgError } {
     if config.project.len == 0 {
         fail ArgError { message: "missing project path" }
     }
+    config.validate_media()?
+    config.validate_replay()?
+    config.validate_display()?
+    config.validate_providers()?
+    config.validate_record_destinations()?
+    config.validate_record_settings()?
+    config.validate_startup()?
+    config.validate_listeners()?
+}
+
+priv fn DaemonConfig.validate_media(config: DaemonConfig) -> () fails { ArgError } {
     if config.simulate && config.native_media {
         fail ArgError { message: "--sim cannot be combined with --native-media" }
+    }
+    if config.video_toolbox && config.video_encoder.is_some() {
+        fail ArgError { message: "--videotoolbox cannot be combined with --video-encoder" }
+    }
+    if !config.native_media && (config.video_encoder.is_some() || config.video_decoder.is_some()) {
+        fail ArgError { message: "--video-encoder and --video-decoder require --native-media" }
     }
     if !config.native_media && (config.capture_inputs.len() != 0 || config.network_inputs.len() != 0 ||
         config.stream_targets.len() != 0 || config.video_toolbox || config.record_on_start) {
@@ -390,6 +415,9 @@ pub fn DaemonConfig.validate(config: DaemonConfig) -> () fails { ArgError } {
     if config.record_on_start && config.record_program is .None && config.record_program_2 is .None {
         fail ArgError { message: "--record-on-start requires at least one --record-program destination" }
     }
+}
+
+priv fn DaemonConfig.validate_replay(config: DaemonConfig) -> () fails { ArgError } {
     if !config.replay_inputs.is_empty() || config.replay_dir.is_some() || config.replay_export_dir.is_some() ||
         config.replay_max_mib.is_some() || config.replay_music_dir.is_some() {
         if !config.native_media { fail ArgError { message: "replay requires --native-media" } }
@@ -403,6 +431,9 @@ pub fn DaemonConfig.validate(config: DaemonConfig) -> () fails { ArgError } {
             fail ArgError { message: "replay storage and export directories must be distinct" }
         }
     }
+}
+
+priv fn DaemonConfig.validate_display(config: DaemonConfig) -> () fails { ArgError } {
     if config.demo && config.native_media {
         fail ArgError { message: "--demo cannot be combined with --native-media" }
     }
@@ -432,6 +463,9 @@ pub fn DaemonConfig.validate(config: DaemonConfig) -> () fails { ArgError } {
     for i in 0..config.display_outputs.len() {
         DisplayOutputConfig.validate(config.display_outputs[i].clone())?
     }
+}
+
+priv fn DaemonConfig.validate_providers(config: DaemonConfig) -> () fails { ArgError } {
     if config.display_presenter && !config.native_media {
         fail ArgError { message: "--display-presenter requires --native-media" }
     }
@@ -449,6 +483,9 @@ pub fn DaemonConfig.validate(config: DaemonConfig) -> () fails { ArgError } {
     if config.camera_helper is .Some(_) && !config.native_media {
         fail ArgError { message: "--camera-helper requires --native-media" }
     }
+}
+
+priv fn DaemonConfig.validate_record_destinations(config: DaemonConfig) -> () fails { ArgError } {
     if config.record_program is .Some(_) && !config.native_media {
         fail ArgError { message: "--record-program requires --native-media" }
     }
@@ -473,6 +510,9 @@ pub fn DaemonConfig.validate(config: DaemonConfig) -> () fails { ArgError } {
     if config.record_audio_bitrate_kbps_2 is .Some(_) && config.record_program_2 is .None {
         fail ArgError { message: "--record-audio-bitrate-kbps-2 requires --record-program-2" }
     }
+}
+
+priv fn DaemonConfig.validate_record_settings(config: DaemonConfig) -> () fails { ArgError } {
     if config.record_wav && config.record_program is .None && config.record_program_2 is .None {
         fail ArgError { message: "--record-wav requires --record-program or --record-program-2" }
     }
@@ -488,6 +528,9 @@ pub fn DaemonConfig.validate(config: DaemonConfig) -> () fails { ArgError } {
     if config.record_segment_seconds_2 is .Some(_) && config.record_program_2 is .None {
         fail ArgError { message: "--record-segment-seconds-2 requires --record-program-2" }
     }
+}
+
+priv fn DaemonConfig.validate_startup(config: DaemonConfig) -> () fails { ArgError } {
     if config.recover_to_checkpoint && config.fullscreen_program {
         fail ArgError {
             message: "--recover-to-checkpoint cannot be combined with --fullscreen-program; abandon the batches with one headless start, then start fullscreen",
@@ -499,6 +542,9 @@ pub fn DaemonConfig.validate(config: DaemonConfig) -> () fails { ArgError } {
     if config.diagnostic_stop_after_ms is .Some(_) && config.fullscreen_program {
         fail ArgError { message: "--diagnostic-stop-after currently supports headless native mode only" }
     }
+}
+
+priv fn DaemonConfig.validate_listeners(config: DaemonConfig) -> () fails { ArgError } {
     WebSettings.validate(config.web, config.web_listen)?
     if config.web_listen is .Some(_) && config.once {
         fail ArgError { message: "--web-listen cannot be combined with --once" }

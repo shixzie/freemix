@@ -39,9 +39,44 @@ Use MP4 for managed recording and recovery. ISO recording, direct capture
 and live delay clips require MP4. Playback support does not imply that a
 format can be recorded.
 
+For a finished recording, `freemix-cli export` can create a ProRes 422
+MOV or a VP9 WebM. See [offline export](OFFLINE_EXPORT.md) for input
+requirements and verification steps.
+
 `freemix-cli render` and `demo` accept `.png`, `.jpg`, `.jpeg` and `.ppm`
 in any letter case. PNG keeps transparency. JPEG and PPM use a black
 background. Extensionless names select PPM.
+
+## Hardware acceleration
+
+Start with `--native-media --video-encoder auto --video-decoder auto` on
+the daemon. Both settings default to software. Automatic selection can
+fall back to software; a named device must work for the requested media.
+The decoder currently accelerates eligible local H.264 clips. See
+[video backends at launch](apps/freemixd/VIDEO.md) for formats, status
+messages and Studio options.
+
+## Guest return encoders
+
+The daemon can send stereo Opus audio and same-size VP8 pictures through
+libavcodec directly. This path accepts studio PCM and I420 pixels. Incoming
+media still goes through supervised FFmpeg processes, as do scaled video
+and H.264 returns. Keep FFmpeg installed even on hosts with the libraries.
+
+The direct encoders run on the CPU. They require the exact library versions
+whose structure layouts were checked with `tools/av_layout.py`: Debian
+FFmpeg 7.1.6 on Linux x86-64 or Homebrew FFmpeg 9.1 on macOS arm64.
+Other versions automatically use the process path. The direct encoders run
+on workers in the daemon process, so a native crash can end the show.
+
+VP8 uses a separate process by default. Set `FM_GUEST_VIDEO_ENCODER=native`
+to try direct VP8 with process fallback. In an eight-guest test, direct VP8
+missed the frame-rate target and exceeded the requested bitrate.
+
+Opus uses the library when available. Set `FM_GUEST_VOICE_ENCODER=ffmpeg`
+before launch to keep it in a separate process. For diagnostics,
+`FM_GUEST_VOICE_ENCODER=native` requires direct Opus and leaves return
+audio unavailable if the library cannot encode it.
 
 ## Checking a machine
 

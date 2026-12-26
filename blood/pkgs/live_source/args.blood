@@ -191,37 +191,46 @@ pub fn beat_filter(rate: freemix.types.FrameRate) -> str {
 
 priv fn stream_beat(input: Input, rate: freemix.types.FrameRate) -> str { if input is .Url(_) { beat_filter(rate) } else { "" } }
 
+/// Returns the input number of the audio demuxer.
+priv fn clip_inputs(mut args: Vec<str>, clip: Clip, span: Span, video: bool, audio: bool, turn: Turn, decoder: VideoDecoder) -> u64 fails { SourceError } {
+    let start = clip.start_ms * 1000 + span.at_us
+    // Containers round picture times to a millisecond, so do not start past the frame.
+    if video {
+        let len: Option<u64> = .None
+        if span.len_us is .Some(us) { len = .Some(us + span.lead_us) }
+        if decoder != .Software { hardware_input(mut args, decoder)? }
+        if decoder != .Software || turn != .Auto { args.push("-noautorotate") }
+        // The same for the shift, which the probe rounds.
+        let shift = if span.shift_us > 10 { span.shift_us - 10 } else { 0 }
+        clip_input(mut args, clip.path, start / 1000 * 1000 + shift - span.lead_us, len, span.video_late_us)
+    }
+    // A second demuxer lets either stream run ahead however the file interleaves them.
+    if audio {
+        let len = span.audio_len_us
+        if len.is_none() { len = span.len_us }
+        if len is .Some(us) { len = .Some(us + span.audio_cut_us) }
+        clip_input(mut args, clip.path, start + span.shift_us - span.audio_cut_us, len, span.audio_late_us)
+        if video { return 1 }
+    }
+    0
+}
+
 /// FFmpeg options for one run. `video` and `audio` say which streams this run decodes, and
 /// `channels` how many of a discrete source's channels.
-priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio: bool, channels: u64 = 2, look: Picture = Picture {}, listed: bool = false) -> Vec<str> fails { SourceError } {
+priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio: bool, channels: u64 = 2, look: Picture = Picture {}, listed: bool = false, decoder: VideoDecoder = .Software) -> Vec<str> fails { SourceError } {
     // SRT says why it refused a caller only as a warning.
     let level = if spec.input is .Url(url) && url.starts_with("srt://") && !spec.srt_listener { "warning" } else { "error" }
     let described = spec.input is .Url(_) && video && look.deep.is_some()
     let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", if described { "info" } else { level.clone() }, "-filter_threads", "2"]
     // The description of the first picture is wanted, not a line twice a second.
     if described { args.push("-nostats") }
-    if spec.require_video { args.push("-xerror") }
+    let hardware = decoder != .Software
+    if hardware && (!video || !(spec.input is .Clips { .. })) { fail SourceError.InvalidSpec }
+    if spec.require_video || hardware { args.push("-xerror") }
     let audio_input = 0u64
     match spec.input {
         .Clips { clips, .. } => {
-            let start = clips[clip].start_ms * 1000 + span.at_us
-            // Containers round picture times to a millisecond, so do not start past the frame.
-            if video {
-                let len: Option<u64> = .None
-                if span.len_us is .Some(us) { len = .Some(us + span.lead_us) }
-                if look.turn != .Auto { args.push("-noautorotate") }
-                // The same for the shift, which the probe rounds.
-                let shift = if span.shift_us > 10 { span.shift_us - 10 } else { 0 }
-                clip_input(mut args, clips[clip].path, start / 1000 * 1000 + shift - span.lead_us, len, span.video_late_us)
-            }
-            // A second demuxer lets either stream run ahead however the file interleaves them.
-            if audio {
-                let len = span.audio_len_us
-                if len.is_none() { len = span.len_us }
-                if len is .Some(us) { len = .Some(us + span.audio_cut_us) }
-                clip_input(mut args, clips[clip].path, start + span.shift_us - span.audio_cut_us, len, span.audio_late_us)
-                if video { audio_input = 1 }
-            }
+            audio_input = clip_inputs(mut args, clips[clip], span, video, audio, look.turn, decoder)?
         }
         .Device(d) => {
             let more = try { freemix.devices.continuous(d, device_format(spec))? } catch {
@@ -249,7 +258,8 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
         }
         let beat = stream_beat(spec.input, c.rate)
         let label = if described { DESCRIBE_FIRST.clone() } else { deep_label(look) }
-        pair(mut args, "-vf", "${label}${deinterlace_filter(look)}${lead}${turn_filter(look.turn)}${clock}${beat}fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,${layout_filter(look, size)}")
+        let download = if hardware { "hwdownload,format=nv12,format=yuv420p," } else { "" }
+        pair(mut args, "-vf", "${download}${label}${deinterlace_filter(look)}${lead}${turn_filter(look.turn)}${clock}${beat}fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,${layout_filter(look, size)}")
         pair(mut args, "-fps_mode", "passthrough")
         // The last source frame may outlast the trim, which `-t` does not cut.
         if span.frames is .Some(n) { pair(mut args, "-frames:v", "${n}") }
@@ -286,7 +296,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
 priv fn probe_args(clip: Clip) -> Vec<str> {
     [
         "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone(),
-        "-show_entries", "stream=index,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE:stream_side_data=displaymatrix:format=start_time,duration,format_name",
+        "-show_entries", "stream=index,codec_name,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE:stream_side_data=displaymatrix:format=start_time,duration,format_name",
         "-of", "default=nw=1", "file:${clip.path}",
     ]
 }
@@ -332,6 +342,7 @@ pub fn inspect_clip(path: str) -> freemix.codec.MediaProbe needs { std.sys.Proce
 
 @derive(Copy, Eq, Show)
 priv struct Streams {
+    nv12: bool = false
     video: bool = false
     audio: bool = false
     duration_ms: Option<u64> = .None
@@ -395,8 +406,21 @@ priv fn pixel_shape(text: str) -> (u64, u64) {
     if num == 0 || den == 0 || num > 1_000_000 || den > 1_000_000 { (1, 1) } else { (num, den) }
 }
 
+priv fn can_download(h264: bool, progressive: bool, tags: freemix.video.DeepTags, width: u64) -> bool {
+    h264 && progressive && tags.pixel == "yuv420p" &&
+        (tags.range == "tv" || tags.range == "unknown" || tags.range == "") &&
+        width > 0 && width <= 4096 && tags.height > 0 && tags.height <= 4096 &&
+        width * tags.height <= 4096 * 2160 && width % 2 == 0 && tags.height % 2 == 0
+}
+
+priv fn selected_stream(stream: Option<u32>, line: str) -> bool {
+    if stream is .Some(wanted) { line == "index=${wanted}" } else { true }
+}
+
 priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
     let out = Streams {}
+    let h264 = false
+    let progressive = false
     let pending = false
     let selected = stream is .None
     let sounding = false
@@ -421,13 +445,17 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
             fine = .None
             began = .None
             matrix = []
+            h264 = false
+            progressive = false
             order = .Whole
             rate = .None
             tags = freemix.video.DeepTags {}
             width = 0
             sar = (1, 1)
             index = try std.num.parse_u64(line[6..])
-            if stream is .Some(wanted) { selected = line == "index=${wanted}" }
+            selected = selected_stream(stream, line)
+        } else if line.starts_with("codec_name=") {
+            h264 = line == "codec_name=h264"
         } else if line.starts_with("codec_type=") {
             pending = line == "codec_type=video"
             sounding = false
@@ -443,6 +471,7 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
             out.layout = known_layout(line[15..], out.channels ?? 0)
         } else if line == "DISPOSITION:attached_pic=0" && pending {
             if !out.video {
+                out.nv12 = can_download(h264, progressive, tags, width)
                 out.video_index = index
                 out.fields = order
                 out.frame_rate = rate
@@ -459,6 +488,7 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
             // Tags and side data follow.
             shown = index == out.video_index
         } else if line.starts_with("field_order=") {
+            progressive = line == "field_order=progressive"
             order = fields_of(line[12..])
         } else if line.starts_with("width=") {
             width = std.num.parse_u64(line[6..]) ?? 0
@@ -546,11 +576,18 @@ priv fn classify(log: str, code: u8) -> SourceError {
     .Decoder { code }
 }
 
-priv fn check_spec(spec: SourceSpec) fails { SourceError } {
+priv fn check_streams(spec: SourceSpec) fails { SourceError } {
+    if spec.video_decoder != .Software && (spec.video.is_none() || !(spec.input is .Clips { .. })) {
+        fail SourceError.InvalidSpec
+    }
     if spec.video is .None && !spec.audio { fail SourceError.InvalidSpec }
     if spec.require_video && (spec.video.is_none() || !(spec.input is .Clips { .. }) || spec.growth.is_some()) {
         fail SourceError.InvalidSpec
     }
+}
+
+priv fn check_spec(spec: SourceSpec) fails { SourceError } {
+    check_streams(spec)?
     if spec.speed_basis_points < 2500 || spec.speed_basis_points > 40000 ||
         spec.retry_delay_ms < 1 || spec.retry_delay_ms > 300_000 ||
         (spec.audio_stream is .Some(_) && !spec.audio) { fail SourceError.InvalidSpec }

@@ -1,0 +1,60 @@
+namespace freemix.live_source
+
+/// Only for local clips. Auto tries one device and remembers a failed start for the
+/// lifetime of the source. Named devices require hardware frames or fail playback.
+@derive(Copy, Eq, Show)
+pub enum VideoDecoder { Software, Auto, Cuda, Qsv, Vaapi, VideoToolbox, D3d11va }
+
+/// Keep the download contract narrow: H.264 has no auxiliary HEVC alpha layer,
+/// and NV12 carries every sample of this particular 8-bit picture. Let software
+/// handle fields, deep colour, full range and arbitrary display matrices.
+priv fn clip_decoder(spec: SourceSpec, found: Streams, disabled: bool) -> VideoDecoder
+    needs { std.sys.Fs } fails { SourceError } {
+    let choice = spec.video_decoder
+    if choice == .Software || (choice == .Auto && disabled) { return .Software }
+    if !found.nv12 || (found.turned && found.turn == .Auto) || spec.growth.is_some() {
+        if choice == .Auto { return .Software }
+        fail SourceError.NotSupported
+    }
+    if choice != .Auto { return choice }
+    if std.os.target_os() == 1u8 { return .VideoToolbox }
+    if std.sys.Fs.exists("/dev/nvidiactl") ?? false { return .Cuda }
+    .Vaapi
+}
+
+/// Apply only to the mapped non-cover stream of the first demuxer. Require the
+/// device's own pixel format: hwdownload then rejects decoder software fallback.
+priv fn hardware_input(mut args: Vec<str>, decoder: VideoDecoder) fails { SourceError } {
+    let name = match decoder {
+        .Cuda => "cuda",
+        .Qsv => "qsv",
+        .Vaapi => "vaapi",
+        .VideoToolbox => "videotoolbox",
+        .D3d11va => "d3d11va",
+        .Software | .Auto => fail SourceError.InvalidSpec,
+    }
+    if decoder == .Qsv {
+        pair(mut args, "-init_hw_device", "qsv=fm:hw")
+        pair(mut args, "-hwaccel_device:V:0", "fm")
+        pair(mut args, "-c:V:0", "h264_qsv")
+    }
+    pair(mut args, "-hwaccel:V:0", name)
+    let format = match decoder {
+        .VideoToolbox => "videotoolbox_vld",
+        .D3d11va => "d3d11",
+        _ => name,
+    }
+    pair(mut args, "-hwaccel_output_format:V:0", format)
+}
+
+/// While the first picture is incomplete, only previous clips can have played.
+/// Undo any read-ahead from the second demuxer and retry the identical span.
+priv fn retry_software(mut s: Source, mut dead: Vec<u64>, now: u64) needs { freemix.process.Processes } {
+    drop_child(mut s, mut dead)
+    s.sound.truncate((s.run_samples - s.samples_out) * stride(s.spec))
+    s.carry = []
+    s.filled = 0
+    s.decoder = .Software
+    s.hardware_failed = true
+    s.stage = .Waiting { until: now }
+}

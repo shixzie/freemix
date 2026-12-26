@@ -271,16 +271,25 @@ priv fn call_look(mut session: freemix.network.WebrtcSession, mut from: PictureI
 
 /// Runs timers and children. Call it at least every 10 ms.
 pub fn GuestCall.step(mut c: GuestCall, now_ms: u64) -> Vec<freemix.network.WebrtcSend> needs { freemix.process.Processes, std.sys.Env } {
+    provide { ChildVoice } { call_step(mut c, now_ms) }
+}
+
+priv fn call_voice(mut c: GuestCall, now_ms: u64, mut sends: Vec<freemix.network.WebrtcSend>)
+    needs { freemix.av.Opus, freemix.process.Processes, std.sys.Env } {
+    if c.hears { for voice in mut c.voice_in { voice.pump(now_ms) } }
+    if c.sound is .Some(lane) && c.voice_out.len() > 0 {
+        for o in voice_pump(mut c.voice_out[0], now_ms) {
+            if c.session.send(now_ms, lane.mid, lane.payload_type, o.timestamp, o.marker, o.payload.view_of()) is .Some(x) { sends.push(x) }
+        }
+    }
+}
+
+priv fn call_step(mut c: GuestCall, now_ms: u64) -> Vec<freemix.network.WebrtcSend> needs { freemix.av.Opus, freemix.process.Processes, std.sys.Env } {
     let due = c.session.tick(now_ms)
     call_events(mut c, now_ms, due.events)
     let sends = due.sends
     if !c.session.connected() || c.session.ended() is .Some(_) { return sends }
-    if c.hears { for i in 0..c.voice_in.len() { c.voice_in[i].pump(now_ms) } }
-    if c.sound is .Some(lane) && c.voice_out.len() > 0 {
-        for o in c.voice_out[0].pump(now_ms) {
-            if c.session.send(now_ms, lane.mid, lane.payload_type, o.timestamp, o.marker, o.payload.view_of()) is .Some(x) { sends.push(x) }
-        }
-    }
+    call_voice(mut c, now_ms, mut sends)
     if c.shares && c.shared && c.share_in.len() > 0 && c.screen is .Some(lane) {
         for x in call_look(mut c.session, mut c.share_in[0], lane.mid, now_ms) { sends.push(x.clone()) }
     }
@@ -316,11 +325,15 @@ pub fn GuestCall.give_picture(mut c: GuestCall, now_ms: u64, picture: [u8]) -> (
 
 /// Ends the call: tells the guest, and ends every child.
 pub fn GuestCall.close(mut c: GuestCall, now_ms: u64) -> Vec<freemix.network.WebrtcSend> needs { freemix.process.Processes } {
-    for i in 0..c.voice_in.len() { c.voice_in[i].close() }
-    for i in 0..c.picture_in.len() { c.picture_in[i].close() }
-    for i in 0..c.share_in.len() { c.share_in[i].close() }
-    for i in 0..c.voice_out.len() { c.voice_out[i].close() }
-    for i in 0..c.picture_out.len() { c.picture_out[i].close() }
+    provide { ChildVoice } { call_close(mut c, now_ms) }
+}
+
+priv fn call_close(mut c: GuestCall, now_ms: u64) -> Vec<freemix.network.WebrtcSend> needs { freemix.av.Opus, freemix.process.Processes } {
+    for voice in mut c.voice_in { voice.close() }
+    for picture in mut c.picture_in { picture.close() }
+    for share in mut c.share_in { share.close() }
+    for voice in mut c.voice_out { voice_close(mut voice) }
+    for picture in mut c.picture_out { picture.close() }
     c.session.close(now_ms).sends
 }
 

@@ -126,6 +126,9 @@ priv layer PicTools(encoders: str, filters: str): freemix.process.Processes {
             else if args.contains("-filters") { filters.clone() }
             else if args.contains("-muxers") { " E mp4 x\n E matroska x\n E wav x\n" }
             else if args.contains("-protocols") { "Output:\n  file\n" }
+            else if args.contains("-c:v h264_qsv") && args.contains("-f framecrc") {
+                "#codec_id 0: h264\n0, 0, 0, 1, 234, 0x12345678\n0, 1, 1, 1, 60, 0x01234567\n"
+            }
             else { "scripted\n" }
         kids.with { mut k =>
             k.push(PicChild { reply: std.bytes.of_str(reply), args: args.clone(), tool })

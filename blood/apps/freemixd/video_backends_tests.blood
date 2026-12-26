@@ -1,0 +1,76 @@
+namespace freemixd_main
+
+test "native video: launch parses each backend independently and defaults to software" {
+    let .Some(plain) = opt_serve(iso_args(["--native-media"]))?.native else { assert false; return }
+    assert video_acceleration(plain) == .Software && file_decoder(plain) == .Software
+    for (name, want) in [("software", freemix.live_sink.SinkAcceleration.Software), ("auto", .Auto),
+        ("videotoolbox", .VideoToolbox), ("nvenc", .Nvenc), ("qsv", .Qsv), ("vaapi", .Vaapi), ("amf", .Amf)] {
+        let .Some(c) = opt_serve(iso_args(["--native-media", "--video-encoder=${name}"]))?.native else { assert false; return }
+        assert video_acceleration(c) == want && file_decoder(c) == .Software
+    }
+    for (name, want) in [("software", freemix.live_source.VideoDecoder.Software), ("auto", .Auto), ("cuda", .Cuda),
+        ("videotoolbox", .VideoToolbox), ("qsv", .Qsv), ("vaapi", .Vaapi), ("d3d11va", .D3d11va)] {
+        let .Some(c) = opt_serve(iso_args(["--native-media", "--videotoolbox", "--video-decoder", name.clone()]))?.native else { assert false; return }
+        assert c.video_toolbox && file_decoder(c) == want
+    }
+}
+
+test "native video: selected encoder follows both recording codecs, ISO, streams and the ladder" {
+    let launch = opt_serve(iso_args(["--native-media", "--video-encoder=nvenc", "--record-program=one.mp4",
+        "--record-program-2=two.mkv", "--record-codec-2=hevc"]))?
+    let .Some(config) = launch.native else { assert false; return }
+    let project = default_demo_project()?
+    let show = freemix.engine.from_project(project)?
+    let live = new_media()
+    for n in 1..=2 { prepare_recorder(mut live, mut show, project, config, n, "/takes", launch.recorder_formats, launch.record_tracks)? }
+    assert live.destinations[0].status.format is .Some(a) && a.encoder == "h264_nvenc"
+    assert live.destinations[1].status.format is .Some(b) && b.encoder == "hevc_nvenc"
+    let cameras = iso_project()?
+    let grants = iso_config(cameras)
+    grants.video_encoder = config.video_encoder
+    let iso = iso_two(cameras)
+    iso.codec = .Some(.Hevc)
+    assert plan_iso(cameras, grants, iso, [], IsoReserved {})?.all { x => x.spec.encoder == .X265 && x.spec.acceleration == .Nvenc }
+    let web = rend_project()?
+    assert publishing_spec(web, config, web.stream_targets[0], SrtLaunch {})?.acceleration == .Nvenc
+    let plans = plan_renditions(web, config, rend_launch(5)?, ["/live/main"], 0, 0, IsoReserved {})?
+    for i in 0..3 { assert plans[0].ladder.spec(i).acceleration == .Nvenc }
+}
+
+test "native video: auto reports the resolved recorder encoder, including software fallback" {
+    let launch = opt_serve(iso_args(["--native-media", "--video-encoder=auto", "--record-program=one.mp4"]))?
+    let .Some(config) = launch.native else { assert false; return }
+    let p = default_demo_project()?
+    let show = freemix.engine.from_project(p)?
+    let live = new_media()
+    prepare_recorder(mut live, mut show, p, config, 1, "/takes", launch.recorder_formats, launch.record_tracks)?
+    let caps = freemix.live_sink.SinkCaps {
+        version: "test", x264: true, videotoolbox: false, aac: true, files: true, segments: true, hls: true,
+        rtmp: true, rtmps: true, srt: true, private_options: true,
+    }
+    select_video_encoder(mut live.destinations[0], caps, p)?
+    assert live.destinations[0].spec.acceleration == .Software
+    assert live.destinations[0].status.format is .Some(f) && f.encoder == "libx264"
+    caps.hardware.push(freemix.live_sink.SinkHardware { acceleration: .Nvenc, codec: .H264, ten: false })
+    live.destinations[0].spec.acceleration = .Auto
+    select_video_encoder(mut live.destinations[0], caps, p)?
+    assert live.destinations[0].spec.acceleration == .Nvenc
+    assert live.destinations[0].status.format is .Some(g) && g.encoder == "h264_nvenc"
+    assert tool_facts(caps).contains("h264_nvenc")
+}
+
+test "native video: movie reload and list preroll retain the file decoder" {
+    let rate = freemix.types.FPS_30
+    let canvas = freemix.live_source.Canvas { width: 96, height: 64, rate }
+    let binding = MovieBinding { path: "/show/assets/clip.mp4", canvas, video_decoder: .Cuda }
+    let playback = freemix.playback.MediaPlayback.new(freemix.playback.MediaSourceConfig {
+        source_rate: rate, output_rate: rate, complete: true, available_frames: 100, audio_tracks: [], selected_audio: .None,
+    })?
+    assert movie_spec(binding, playback, freemix.model.MediaPlaybackSettings {}, false)?.video_decoder == .Cuda
+    let project = test_list_project()?
+    let reader = ListReader { video_decoder: .Vaapi, canvas, active: 4, cycle: 0, position: 0, next: .None,
+        clips: [freemix.live_source.Clip { path: "one" }, freemix.live_source.Clip { path: "two" }] }
+    for item in [4u32, 7] { assert list_source(reader, project.media_lists[0].list, item, true)?.video_decoder == .Vaapi }
+    assert decoder_notice(.Software, true) == .Some("decoder_fallback_software")
+    assert decoder_notice(.Cuda, false) == .Some("decoder_selected_cuda")
+}

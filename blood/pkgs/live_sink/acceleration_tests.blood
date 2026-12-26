@@ -1,0 +1,153 @@
+namespace freemix.live_sink
+
+test "hardware trial requires two packets of the right codec and a clean exit" {
+    let packet = "0, 0, 0, 1, 100, 0x12345678\n"
+    let header = "#codec_id 0: hevc\n"
+    let text = "${header}${packet}${packet}"
+    assert !trial_packets(ToolRun { ok: false, text: text.clone() }, .Hevc)
+    assert !trial_packets(ToolRun { ok: true, text: text.clone() }, .H264)
+    assert !trial_packets(ToolRun { ok: true, text: "${header}${packet}" }, .Hevc)
+    assert trial_packets(ToolRun { ok: true, text }, .Hevc)
+}
+
+test "hardware mock: listings alone fail before reservation and Auto opens the tested encoder" {
+    let encoders = " V....D h264_nvenc x\n V....D h264_qsv x\n V....D hevc_qsv x\n V....D libx265 x\n A....D aac x\n"
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, Volume.Unavailable, PicTools(encoders, "") } {
+        std.sys.Fs.make_dir_all("/rec")?
+        provide { RecordDesk.Off, Sinks.Live(SinkConfig { secret_dir: .Some("/rec") }) } {
+            let caps = Sinks.probe()?
+            assert caps.hardware == [SinkHardware { acceleration: .Qsv, codec: .H264, ten: false }]
+            let spec = pic_spec(.None, .X264)
+            spec.acceleration = .Nvenc
+            assert (try Sinks.open(spec)) is .Err(.Missing { what: "the h264_nvenc encoder" })
+            assert !std.sys.Fs.exists("/rec/a.mp4")?
+            spec.acceleration = .Auto
+            let h = Sinks.open(spec)?
+            assert Sinks.log(h)?.contains("-c:v h264_qsv")
+            spec.encoder = .X265
+            assert caps.resolve_acceleration(spec)? == .Software
+            spec.deep = .Some(.Pq)
+            assert (try caps.require_spec(spec)) is .Err(.Missing { what: "10 bits in the libx265 encoder" })
+        }
+    }
+}
+
+test "hardware selection preserves codec, bit depth and explicit VideoToolbox" {
+    let caps = pic_caps()
+    caps.hardware = [
+        SinkHardware { acceleration: .Nvenc, codec: .H264, ten: false },
+        SinkHardware { acceleration: .Vaapi, codec: .Hevc, ten: true },
+    ]
+    let spec = pic_spec(.None, .X264)
+    assert caps.resolve_acceleration(spec)? == .Software
+    spec.acceleration = .Auto
+    assert caps.resolve_acceleration(spec)? == .Nvenc
+    spec.deep = .Some(.Sdr)
+    caps.x264_ten = true
+    assert caps.resolve_acceleration(spec)? == .Software
+    spec.acceleration = .Nvenc
+    assert refused(spec)
+    spec.acceleration = .Auto
+    spec.encoder = .X265
+    assert caps.resolve_acceleration(spec)? == .Vaapi
+    spec.deep = .None
+    assert (try caps.resolve_acceleration(spec)) is .Err(.Missing { what: "the libx265 encoder" })
+    spec.encoder = .VideoToolbox
+    assert (try caps.resolve_acceleration(spec)) is .Err(.Missing { what: "the h264_videotoolbox encoder" })
+    caps.hardware.push(SinkHardware { acceleration: .VideoToolbox, codec: .H264, ten: false })
+    assert caps.resolve_acceleration(spec)? == .VideoToolbox
+    spec.acceleration = .Vaapi
+    assert refused(spec)
+}
+
+test "hardware streams and recordings use strict surfaces, hardware rate control and forced keys" {
+    for (a, suffix, rc, format) in [
+        (SinkAcceleration.Nvenc, "nvenc", "-rc cbr", "+nv12"), (.Vaapi, "vaapi", "-rc_mode CBR", "+vaapi"),
+        (.Amf, "amf", "-rc cbr", "+nv12"), (.Qsv, "qsv", "-async_depth 1", "+qsv"),
+        (.VideoToolbox, "videotoolbox", "-allow_sw 0", "+nv12"),
+    ] {
+        let spec = spec_for(rtmp_to("rtmp://example.net/app", "hiddenkey"))
+        spec.acceleration = a
+        spec.picture = .Some(SinkPicture { width: 640, height: 360 })
+        let args = sink_args(spec, .Some("/private"))?
+        let text = std.text.join(args, " ")
+        assert text.contains("-c:v h264_${suffix} -bf 0") && text.contains(rc)
+        assert !text.contains("hiddenkey") && !text.contains("-nal-hrd")
+        assert pic_after(args, "-pix_fmt") == format
+        assert pic_after(args, "-vf").contains("format=nv12")
+        assert text.contains("-b:v 800k -maxrate:v 800k -bufsize:v 1600k -g 30 -force_key_frames expr:gte(t,n_forced*1)")
+        let movie = deep_spec(.X265, .Hlg)
+        movie.acceleration = a
+        check_sink_spec(movie)?
+        let out = sink_args(movie, .None)?
+        assert pic_after(out, "-c:v") == "hevc_${suffix}" && pic_after(out, "-profile:v") == "main10"
+        assert pic_after(out, "-tag:v") == "hvc1" && pic_after(out, "-color_trc") == "arib-std-b67"
+        if a == .Vaapi {
+            assert pic_after(out, "-vaapi_device") == "/dev/dri/renderD128"
+            assert pic_after(out, "-vf").ends_with("format=p010le,hwupload")
+        } else if a == .Qsv {
+            assert pic_after(out, "-init_hw_device") == "qsv=qs:hw"
+            assert pic_after(out, "-vf").ends_with("format=p010le,hwupload=extra_hw_frames=16")
+        } else { assert pic_after(out, "-pix_fmt") == "+p010le" }
+    }
+}
+
+test "hardware HLS rungs and trials use the selected VAAPI render node" {
+    let spec = spec_for(.Hls { dir: "/rec/hls", seconds: 1, window: 6 })
+    spec.rung = .Some(SinkRung {})
+    spec.acceleration = .Vaapi
+    check_sink_spec(spec)?
+    let trial = trial_args(SinkHardware { acceleration: .Vaapi, codec: .H264, ten: false }, 129)
+    let live = sink_args(spec, .None, 129)?
+    for args in [trial, live] {
+        assert pic_after(args, "-vaapi_device") == "/dev/dri/renderD129"
+        assert pic_after(args, "-c:v") == "h264_vaapi"
+        assert pic_after(args, "-vf").ends_with(",hwupload")
+    }
+}
+
+test "hardware trial harness sees real FFmpeg packets and Auto records on the available path" {
+    provide { HostRig, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let caps = Sinks.probe()?
+        std.sys.Stdio.eprintln("Encoder trial: ${caps.version}, hardware: ${caps.hardware}")
+        let control = trial_args(SinkHardware { acceleration: .Software, codec: .H264, ten: false })
+        assert trial_packets(run_tool("ffmpeg", control)?, .H264)
+        // Exercise the strict hardware input filter without needing a GPU: x264
+        // also accepts NV12. Include an aspect ratio change with black bars.
+        let surface = pic_spec(.Some(SinkPicture { width: 320, height: 320 }), .X264)
+        surface.acceleration = .Nvenc
+        let args: Vec<str> = ["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=1920x1080,format=rgb0"]
+        add_video_filter(mut args, surface)
+        add(mut args, ["-frames:v", "2", "-c:v", "libx264", "-f", "framecrc", "pipe:1"])
+        assert trial_packets(run_tool("ffmpeg", args)?, .H264)
+        let tmp = std.test.TempDir.with_prefix("fmhw")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = "${std.test.TempDir.path(tmp)}/auto.mp4"
+        let spec = spec_for(.File { path: path.clone(), container: .Mp4, wav: .None })
+        spec.acceleration = .Auto
+        spec.picture = .Some(SinkPicture { width: 1280, height: 720 })
+        let h = Sinks.open(spec)?
+        assert send(h, 0, 4)?
+        Sinks.stop(h)?
+        let report = finish(h)?
+        assert report.status.phase == .Finished && report.status.encoded_frames == 4
+        assert decoded_video(path)?.len() == 4 * 1280 * 720 * 3
+        // Legacy explicit VideoToolbox must pass a trial, even when libx264 works.
+        spec.acceleration = .Software
+        spec.encoder = .VideoToolbox
+        let vt = "${std.test.TempDir.path(tmp)}/vt.mp4"
+        spec.target = .File { path: vt.clone(), container: .Mp4, wav: .None }
+        if !caps.videotoolbox {
+            assert (try Sinks.open(spec)) is .Err(.Missing { what: "the h264_videotoolbox encoder" })
+            assert !std.sys.Fs.exists(vt)?
+            return
+        }
+        assert caps.resolve_acceleration(spec)? == .VideoToolbox
+        let legacy = Sinks.open(spec)?
+        assert send(legacy, 0, 4)?
+        Sinks.stop(legacy)?
+        assert finish(legacy)?.status.phase == .Finished
+        assert decoded_video(vt)?.len() == 4 * 1280 * 720 * 3
+    } } }
+}

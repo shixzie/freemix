@@ -225,7 +225,7 @@ priv fn working_dir(target: SinkTarget) -> Option<str> {
 priv fn start_ffmpeg(config: SinkConfig, spec: SinkSpec, preset: Option<str>) -> u64
     needs { freemix.process.Processes, std.sys.Env } fails { SinkError } {
     let proc_spec = freemix.process.ProcSpec {
-        program: config.ffmpeg.clone(), args: sink_args(spec, preset)?, cwd: working_dir(spec.target),
+        program: config.ffmpeg.clone(), args: sink_args(spec, preset, config.vaapi_render_node)?, cwd: working_dir(spec.target),
         env: .Some(child_env()), stdin: true, stdin_bytes: WRITE_CHUNK, stdout: true, extra: .ToChild
     }
     match (try freemix.process.Processes.start(proc_spec)) {
@@ -263,13 +263,14 @@ priv fn join_follow(t: Table, spec: SinkSpec) -> Option<Follow> needs { std.sys.
     .Some(move f)
 }
 
-priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) -> SinkHandle
+priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, request: SinkSpec) -> SinkHandle
     needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs, Volume, RecordDesk } fails { SinkError } {
-    check_sink_spec(spec)?
+    check_sink_spec(request)?
     if t.sinks.len() >= SINK_MAX { fail SinkError.TooManySinks }
-    let hidden = hidden_of(spec.target)
+    let hidden = hidden_of(request.target)
     let caps = caps_of(mut t, config, dir)?
-    check_caps(caps, spec, hidden.values.len() > 0)?
+    let spec = request.clone()
+    spec.acceleration = check_caps(caps, request, hidden.values.len() > 0)?
     let preset: Option<str> = if hidden.values.len() > 0 {
         .Some(write_private(dir, preset_text(hidden.lines, caps.preset_target))?)
     } else { .None }
@@ -318,6 +319,7 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) ->
 priv fn caps_of(mut t: Table, config: SinkConfig, dir: str) -> SinkCaps
     needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { SinkError } {
     if t.caps is .Some(c) { return c.clone() }
+    between(config.vaapi_render_node, 128, 191, "VAAPI render node")?
     // A sink with its own working directory would resolve a relative program differently.
     if config.ffmpeg.contains("/") && !config.ffmpeg.starts_with("/") {
         fail SinkError.InvalidSpec { detail: "ffmpeg must be a name or an absolute path" }

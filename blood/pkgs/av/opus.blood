@@ -1,0 +1,90 @@
+namespace freemix.av
+
+/// Scoped to the Opus provider that issued it. Copies refer to the same stream.
+@derive(Copy, Eq, Show)
+pub struct OpusId { priv generation: u64 }
+
+pub service Opus {
+    /// None if unsupported, unavailable or full.
+    fn open() -> Option<OpusId>
+    /// Exactly 20 ms of stereo 48 kHz S16LE in, one raw Opus packet out.
+    /// A codec error retires the stream. A wrong byte count leaves it untouched.
+    fn encode(id: OpusId, pcm: [u8]) -> Option<Vec<u8>>
+    fn close(id: OpusId)
+}
+
+// The bank owns the handles; only removing a stream transfers responsibility for closing it.
+@derive(Copy)
+priv struct Stream { id: OpusId, encoder: Encoder }
+priv struct Bank {
+    attempted: bool = false
+    api: Option<Api> = .None
+    generation: u64 = 0
+    streams: Vec<Stream> = []
+}
+
+priv fn open_stream(mut b: Bank) -> Option<OpusId> needs { CodecSys } {
+    if b.streams.len() >= 64 || b.generation == 0xffff_ffff_ffff_ffff { return .None }
+    if !b.attempted {
+        b.attempted = true
+        b.api = load_api()
+    }
+    let .Some(a) = b.api else { return .None }
+    let .Some(encoder) = create(a) else { return .None }
+    b.generation += 1
+    let id = OpusId { generation: b.generation }
+    b.streams.push(Stream { id, encoder })
+    .Some(id)
+}
+
+priv fn retire(a: Api, mut b: Bank, i: u64) needs { CodecSys } {
+    let .Some(stream) = b.streams.try_remove(i) else { return }
+    // Live transport stops here. Drain and discard libopus's padded lookahead tail.
+    let e = stream.encoder
+    if CodecSys.transfer(a.send, e.ctx, 0) == 0 {
+        while CodecSys.transfer(a.receive, e.ctx, e.packet) == 0 { CodecSys.unref(a.unref, e.packet) }
+    }
+    destroy(a, e)
+}
+
+priv fn submit(mut b: Bank, id: OpusId, pcm: [u8]) -> Option<Vec<u8>> needs { CodecSys } {
+    let .Some(a) = b.api else { return .None }
+    if pcm.len() != 3840 { return .None }
+    for i in 0..b.streams.len() {
+        if b.streams[i].id == id {
+            let out = encode_frame(a, b.streams[i].encoder, pcm)
+            if out is .None { retire(a, mut b, i) }
+            return out
+        }
+    }
+    .None
+}
+
+priv fn close_stream(mut b: Bank, id: OpusId) needs { CodecSys } {
+    let .Some(a) = b.api else { return }
+    for i in 0..b.streams.len() {
+        if b.streams[i].id == id {
+            retire(a, mut b, i)
+            return
+        }
+    }
+}
+
+priv fn shutdown(state: std.sync.Mutex<Bank>) needs { CodecSys } {
+    state.with { mut b =>
+        if b.api is .Some(a) {
+            while b.streams.len() > 0 { retire(a, mut b, 0) }
+            unload_api(a)
+            b.api = .None
+        }
+    }
+}
+
+/// The mutex spans each native call, including teardown. IDs never repeat in this provider.
+pub layer Opus.Live: Opus needs { CodecSys } {
+    let state: std.sync.Mutex<Bank> = std.sync.Mutex.new(Bank {})
+    defer shutdown(state)
+    fn open() -> Option<OpusId> { state.with { mut b => open_stream(mut b) } }
+    fn encode(id: OpusId, pcm: [u8]) -> Option<Vec<u8>> { state.with { mut b => submit(mut b, id, pcm) } }
+    fn close(id: OpusId) { state.with { mut b => close_stream(mut b, id) } }
+}

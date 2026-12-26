@@ -246,3 +246,11 @@ test "one process owns a replay directory" {
         std.sys.Fs.close(move lock_replay_dir(dir)?)?
     }
 }
+
+test "replay exports carry the requested encoder backend to the partial movie" {
+    let reel = pcm_reel([PcmClip {}].to_vec(), 25, 1)?
+    let settings = ReplayExportSettings { width: 1280, height: 720 }
+    assert spec_of(settings, reel, "work", "take.mp4").acceleration == .Software
+    settings.acceleration = .Qsv
+    assert spec_of(settings, reel, "work", "take.mkv").acceleration == .Qsv
+}

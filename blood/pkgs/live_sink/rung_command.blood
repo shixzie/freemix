@@ -51,13 +51,13 @@ priv fn rung_time(us: u64) -> str {
     "${us / 1_000_000}.${part}"
 }
 
-priv fn rung_args(spec: SinkSpec, r: SinkRung) -> Vec<str> fails { SinkError } {
+priv fn rung_args(spec: SinkSpec, r: SinkRung, node: u64) -> Vec<str> fails { SinkError } {
     let .Hls { seconds, .. } = spec.target else { fail SinkError.InvalidSpec { detail: "only HLS has rungs" } }
-    let (width, height) = spec.encoded_size()
     let rate = "${spec.fps_num}/${spec.fps_den}"
     let start_us = (r.first_frame * spec.fps_den * 1_000_000 + spec.fps_num / 2) / spec.fps_num
     let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-stats_period", "0.5", "-y"]
     let shift: Vec<str> = if r.first_frame > 0 { ["-itsoffset", rung_time(start_us)] } else { [] }
+    if r.parts != .Sound { add_device(mut args, spec.acceleration, node) }
     add(mut args, shift)
     add(mut args, [
         "-f", "rawvideo", "-pixel_format", raw_format(spec), "-video_size", "${spec.width}x${spec.height}",
@@ -66,10 +66,11 @@ priv fn rung_args(spec: SinkSpec, r: SinkRung) -> Vec<str> fails { SinkError } {
     add(mut args, shift)
     add(mut args, ["-f", "wav", "-ignore_length", "1", "-max_size", "${AUDIO_PACKET_SAMPLES * 8}", "-probesize", RAW_PROBE, "-i", "pipe:3"])
     if r.parts != .Sound {
-        add(mut args, ["-map", "0:v:0", "-vf", picture_filter(spec), "-s", "${width}x${height}", "-pix_fmt", coded_format(spec)])
+        add(mut args, ["-map", "0:v:0"])
+        add_video_filter(mut args, spec)
         // A constant rate would fill the time before a late start with copies.
         if r.first_frame > 0 { add(mut args, ["-fps_mode", "passthrough"]) } else { add(mut args, ["-r", rate, "-fps_mode", "cfr"]) }
-        add_encoder(mut args, spec)
+        add_video_encoder(mut args, spec)
         let gop = (seconds * spec.fps_num + spec.fps_den - 1) / spec.fps_den
         // The expression's clock starts at zero in every process. The first
         // frame of a late one is up to a frame after its segment's exact time.

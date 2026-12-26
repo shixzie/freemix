@@ -1,0 +1,137 @@
+namespace freemix.live_source
+
+priv fn hardware_probe(pixel: str, range: str, rotation: str) -> Streams {
+    parse_probe("index=0\ncodec_name=h264\ncodec_type=video\nwidth=320\nheight=240\npix_fmt=${pixel}\ncolor_range=${range}\nfield_order=progressive\nDISPOSITION:attached_pic=0\nTAG:rotate=${rotation}\n", .None)
+}
+
+test "hardware decode: refuse lossy download, unrecognized turns and non-file inputs" {
+    provide { std.sys.MemFs } {
+        let spec = SourceSpec { input: clips(["a.mp4"], false), video: .Some(PAGE) }
+        assert spec.video_decoder == .Software
+        let ok = hardware_probe("yuv420p", "tv", "90")
+        spec.video_decoder = .Cuda
+        assert clip_decoder(spec, ok, false)? == .Cuda
+        for found in [hardware_probe("yuva420p", "tv", "90"), hardware_probe("yuv420p10le", "tv", "0"),
+            hardware_probe("yuv420p", "pc", "0"), hardware_probe("yuv420p", "tv", "15"), Streams {}] {
+            spec.video_decoder = .Auto
+            assert clip_decoder(spec, found, false)? == .Software
+            spec.video_decoder = .Cuda
+            assert (try clip_decoder(spec, found, false)) is .Err(.NotSupported)
+        }
+        spec.video_decoder = .Auto
+        assert clip_decoder(spec, ok, true)? == .Software
+        spec.input = .Url("https://host/a.mp4")
+        assert (try check_spec(spec)) is .Err(.InvalidSpec)
+    }
+}
+
+test "hardware decode: only video gets a device; both demuxers keep guards and exact seeks" {
+    let spec = SourceSpec { input: clips(["a.mp4"], false), video: .Some(PAGE), audio: true }
+    let span = Span { at_us: 1_500_000, lead_us: 500_000 }
+    let look = Picture { turn: .Clockwise }
+    let plain = decode_args(spec, 0, span, true, true, 2, look)?
+    assert !plain.any({ a => a.contains("hw") })
+    let devices: Vec<(VideoDecoder, str)> = [(.Cuda, "cuda"), (.Qsv, "qsv"), (.Vaapi, "vaapi"), (.VideoToolbox, "videotoolbox_vld"), (.D3d11va, "d3d11")]
+    for (device, format) in devices {
+        let args = decode_args(spec, 0, span, true, true, 2, look, false, device)?
+        let inputs = 0u64
+        let guards = 0u64
+        let seeks = 0u64
+        for i in 0..args.len() {
+            if args[i] == "-i" { inputs += 1; assert args[i + 1] == "file:a.mp4" }
+            if args[i] == "-ss" { seeks += 1; assert args[i + 1] == (if inputs == 0 { "1.000000" } else { "1.500000" }) }
+            if args[i] == "-protocol_whitelist" { guards += 1; assert args[i + 1] == "file" }
+            if args[i] == "-format_whitelist" { guards += 1; assert args[i + 1] == FILE_FORMATS }
+            if args[i].starts_with("-hwaccel") { assert inputs == 0 && args[i + 1] != "auto" }
+        }
+        assert inputs == 2 && guards == 4 && seeks == 2 && args.contains(format)
+        assert args.any { a => a.starts_with("hwdownload,format=nv12,format=yuv420p,trim=") && a.contains("transpose=clock,") }
+    }
+}
+
+test "hardware decode: rotated H264 with sound seeks like software; missing device fails only explicit playback" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let w = writer()
+        if !can_write(mut w, ["libx264", "pcm_s16le", "mov"]) { say_missing(w); return }
+        let dir = std.test.TempDir.with_prefix("fmhw")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let original = std.path.join(std.test.TempDir.path(dir), "original.mov")
+        let path = std.path.join(std.test.TempDir.path(dir), "turned.mov")
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=0.8",
+            "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=0.8", "-c:v", "libx264", "-colorspace", "bt709", "-color_range", "tv", "-c:a", "pcm_s16le", original.clone()])?
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-display_rotation", "90", "-i", original, "-c", "copy", path.clone()])?
+        let spec = SourceSpec { input: clips([path.clone()], false), video: .Some(PAGE), audio: true, require_video: true }
+        let baseline = Sources.open(spec)?
+        Sources.seek(baseline, 0, 200)?
+        let want = listen(baseline, 100, 5000)?
+        Sources.close(baseline)?
+        assert want.state == .Ended && want.pictures.len() == 15 && !want.sound.is_empty()
+        spec.video_decoder = .Auto
+        let id = Sources.open(spec)?
+        Sources.seek(id, 0, 200)?
+        let got = listen(id, 100, 5000)?
+        let status = Sources.status(id)?
+        Sources.close(id)?
+        assert got.state == .Ended && got.pictures == want.pictures && got.sound == want.sound
+        assert status.hardware_failed == (status.video_decoder == .Software)
+        let _ = try std.os.print("auto decoder ${status.video_decoder}, startup fallback ${status.hardware_failed}\n")
+        for device in [VideoDecoder.Cuda, VideoDecoder.Qsv, VideoDecoder.Vaapi, VideoDecoder.VideoToolbox, VideoDecoder.D3d11va] {
+            spec.video_decoder = device
+            let named = Sources.open(spec)?
+            Sources.seek(named, 0, 200)?
+            let played = listen(named, 100, 5000)?
+            let report = Sources.status(named)?
+            Sources.close(named)?
+            assert !report.hardware_failed && report.video_decoder == device
+            let _ = try std.os.print("explicit ${device}: ${played.state}\n")
+            if played.state is .Failed { .. } { assert played.pictures.is_empty() }
+            else { assert played.state == .Ended && played.pictures == want.pictures && played.sound == want.sound }
+        }
+    } } }
+}
+
+test "hardware decode: auto preserves ten-bit signals and alpha; named requests refuse them" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let w = writer()
+        if !can_write(mut w, ["ffv1", "matroska", "wav", "pcm_s16le"]) { say_missing(w); return }
+        let dir = std.test.TempDir.with_prefix("fmhwdeep")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.test.TempDir.path(dir), "alpha.mkv")
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "nullsrc=s=64x64:r=25:d=0.2,format=yuva444p10le,geq=lum='64+X':cb=512:cr=512:a='if(lt(X,32),0,1023)'",
+            "-c:v", "ffv1", "-colorspace", "bt709", "-color_range", "tv", path.clone()])?
+        let canvas = SMALL
+        canvas.deep = true
+        let spec = SourceSpec { input: clips([path.clone()], false), video: .Some(canvas), video_decoder: .Auto }
+        let id = Sources.open(spec)?
+        let got = listen(id, 100, 5000)?
+        let st = Sources.status(id)?
+        Sources.close(id)?
+        assert got.state == .Ended && got.pictures.len() == 5 && st.video_decoder == .Software && !st.hardware_failed
+        let p = got.pictures[0]
+        assert p.len() == 64 * 64 * 8 && p[1] == 0 && p[63 * 8 + 1] >= 254
+        assert p[2] != p[10]
+        spec.video_decoder = .Vaapi
+        let named = Sources.open(spec)?
+        let refused = listen(named, 100, 5000)?
+        Sources.close(named)?
+        assert refused.state == .Failed { error: .NotSupported } && refused.pictures.is_empty()
+
+        // A named decoder cannot reject the preceding audio-only entry.
+        let sound = std.path.join(std.test.TempDir.path(dir), "first.wav")
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=0.2", sound.clone()])?
+        spec.input = clips([sound, path], false)
+        spec.audio = true
+        let playlist = Sources.open(spec)?
+        let mixed = listen(playlist, 100, 5000)?
+        Sources.close(playlist)?
+        assert mixed.clips == [0u64] && mixed.pictures.len() == 5 && mixed.sound.len() == 19200
+        assert mixed.sound.any { sample => sample > 0.01 }
+        assert mixed.state == .Failed { error: .NotSupported }
+        spec.require_video = true
+        let strict = Sources.open(spec)?
+        let missing = listen(strict, 100, 5000)?
+        Sources.close(strict)?
+        assert missing.state == .Failed { error: .MissingStream } && missing.sound.is_empty()
+    } } }
+}

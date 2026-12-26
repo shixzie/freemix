@@ -1,0 +1,125 @@
+namespace freemix.av
+
+pub shareable extern service VideoSys {
+    @indirect priv fn video_int(code: u64, obj: u64, name: std.ffi.CStr, value: i64, flags: i32) -> i32;
+}
+
+// Shared offsets in both clang record layouts verified by tools/av_layout.py.
+priv const VP_PAR_WIDTH: u64 = 72
+priv const VP_PAR_HEIGHT: u64 = 76
+priv const VP_PAR_RATE: u64 = 88
+priv const VP_DATA: u64 = 0
+priv const VP_STRIDE: u64 = 64
+priv const VP_WIDTH: u64 = 104
+priv const VP_HEIGHT: u64 = 108
+priv const VP_PTS: u64 = 136
+priv const VP_PACKET_PTS: u64 = 8
+priv const VP_PACKET_FLAGS: u64 = 40
+
+@derive(Copy)
+priv struct VideoSize { width: u64, height: u64, rate: u64, bitrate: u64 }
+
+priv fn valid_video(q: VideoSize) -> bool {
+    q.width >= 16 && q.height >= 16 && q.width <= 1920 && q.height <= 1920 &&
+    q.width % 2 == 0 && q.height % 2 == 0 && q.rate > 0 && q.rate <= 60 &&
+    q.bitrate >= 50_000 && q.bitrate <= 4_000_000
+}
+
+priv fn configure_video(a: Api, ctx: u64, codec: u64, q: VideoSize) -> bool needs { CodecSys, VideoSys } {
+    let number = a.option_int
+    let par = CodecSys.alloc(a.parameters)
+    if par == 0 { return false }
+    defer release(a.free_parameters, par)
+    if CodecSys.transfer(a.from_context, par, ctx) < 0 { return false }
+    set_int(par + PAR_FORMAT, 0) // AV_PIX_FMT_YUV420P
+    set_int(par + VP_PAR_WIDTH, q.width.to_u32())
+    set_int(par + VP_PAR_HEIGHT, q.height.to_u32())
+    set_int(par + VP_PAR_RATE, q.rate.to_u32())
+    set_int(par + VP_PAR_RATE + 4, 1)
+    if CodecSys.transfer(a.to_context, ctx, par) < 0 { return false }
+    let b = q.bitrate.to_i64()
+    // Match guest_media/send.blood. Search children only for libvpx options.
+    CodecSys.option(a.option, ctx, c"time_base", c"1/1000", 0) == 0 &&
+    VideoSys.video_int(number, ctx, c"b", b, 0) == 0 &&
+    VideoSys.video_int(number, ctx, c"minrate", b, 0) == 0 &&
+    VideoSys.video_int(number, ctx, c"maxrate", b, 0) == 0 &&
+    VideoSys.video_int(number, ctx, c"bufsize", b / 2, 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"g", c"300", 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"threads", c"2", 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"deadline", c"realtime", 1) == 0 &&
+    CodecSys.option(a.option, ctx, c"cpu-used", c"8", 1) == 0 &&
+    CodecSys.option(a.option, ctx, c"lag-in-frames", c"0", 1) == 0 &&
+    CodecSys.option(a.option, ctx, c"auto-alt-ref", c"0", 1) == 0 &&
+    CodecSys.option(a.option, ctx, c"max-intra-rate", c"600", 1) == 0 &&
+    CodecSys.start(a.start, ctx, codec, 0) == 0
+}
+
+priv fn create_video(a: Api, q: VideoSize) -> Option<Encoder> needs { CodecSys, VideoSys } {
+    if !valid_video(q) { return .None }
+    let codec = CodecSys.encoder(a.find_encoder, c"libvpx")
+    let .Some(e) = allocate_encoder(a, codec) else { return .None }
+    let frame = e.frame
+    if configure_video(a, e.ctx, codec, q) {
+        set_int(frame + FRAME_FORMAT, 0)
+        set_int(frame + VP_WIDTH, q.width.to_u32())
+        set_int(frame + VP_HEIGHT, q.height.to_u32())
+        if CodecSys.buffer(a.buffer, frame, 0) == 0 { return .Some(e) }
+    }
+    destroy(a, e)
+    .None
+}
+
+priv fn video_word(at: u64) -> u64 needs { CodecSys } {
+    let bytes = Vec.zeroed_u8(4)
+    let _ = CodecSys.av_read(mut bytes, at, 4)
+    std.bytes.load_u32_le(bytes, 0).to_u64()
+}
+
+priv fn video_time(at: u64, value: u64) needs { CodecSys } {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(value)
+    let _ = CodecSys.av_write(at, bytes, 8)
+}
+
+priv fn video_copy(frame: u64, q: VideoSize, src: [u8]) -> bool needs { CodecSys } {
+    if src.len() != q.width * q.height * 3 / 2 { return false }
+    let offset: u64 = 0
+    for plane in 0..3 {
+        let scale: u64 = if plane == 0 { 1 } else { 2 }
+        let w = q.width / scale
+        let h = q.height / scale
+        let dest = pointer(frame + VP_DATA + 8 * plane)
+        let stride = video_word(frame + VP_STRIDE + 4 * plane)
+        if dest == 0 || stride < w || stride > 4096 { return false }
+        if stride == w {
+            let _ = CodecSys.av_write(dest, src[offset..offset + w * h], w * h)
+            offset += w * h
+        } else {
+            for row in 0..h {
+                let _ = CodecSys.av_write(dest + row * stride, src[offset..offset + w], w)
+                offset += w
+            }
+        }
+    }
+    true
+}
+
+priv struct VideoInput { pts: u64, codec_ms: u64, force: bool, pixels: Vec<u8> }
+
+priv fn encode_video(a: Api, e: Encoder, q: VideoSize, input: VideoInput) -> VideoPoll needs { CodecSys } {
+    if CodecSys.writable(a.writable, e.frame) < 0 || !video_copy(e.frame, q, input.pixels) { return .Failed }
+    video_time(e.frame + VP_PTS, input.codec_ms)
+    video_time(e.frame + a.duration_offset, (1000 + q.rate / 2) / q.rate)
+    set_int(e.frame + a.type_offset, if input.force { 1 } else { 0 }) // I or NONE
+    // With zero lag even EAGAIN here means we lost the one-in/one-out contract.
+    if CodecSys.transfer(a.send, e.ctx, e.frame) != 0 || CodecSys.transfer(a.receive, e.ctx, e.packet) != 0 { return .Failed }
+    defer CodecSys.unref(a.unref, e.packet)
+    let pts = pointer(e.packet + VP_PACKET_PTS)
+    let flags = video_word(e.packet + VP_PACKET_FLAGS)
+    let key = (flags & 1) != 0
+    if pts != input.codec_ms || (flags & 6) != 0 || (input.force && !key) { return .Failed }
+    let .Some(bytes) = packet_bytes(e.packet, 4_194_304) else { return .Failed }
+    if bytes.len() < 3 || ((bytes[0] & 1) == 0) != key || (bytes[0] & 16) == 0 { return .Failed }
+    if key && (bytes.len() < 10 || bytes[3] != 0x9d || bytes[4] != 1 || bytes[5] != 0x2a) { return .Failed }
+    .Packet { pts_ms: input.pts, keyframe: key, bytes }
+}

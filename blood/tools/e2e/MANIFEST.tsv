@@ -127,6 +127,8 @@ replay_export.sh	freemixd,freemix-cli	mediamtx	50	OR-004,OR-013,OR-016	replay	ch
 rtc_nat.sh	freemixd,freemix-cli	chromium,libnss3-tools,iproute2,iptables,conntrack,coturn	490	RC-001	guests	check	quiet,chromium
 rtc_line.sh	freemixd,freemix-cli	chromium,libnss3-tools,iproute2,iptables,conntrack	440	RC-001,IN-029	guests	check	quiet,chromium
 rtc_mute.sh	freemixd,freemix-cli	chromium,libnss3-tools,pulseaudio,pulseaudio-utils	100	RC-001	guests	check	quiet,chromium
+rtc_voice.sh	freemixd,freemix-cli	chromium,libnss3-tools	190	RC-001	guests	check	quiet,chromium
+rtc_vp8.sh	freemixd,freemix-cli	chromium,libnss3-tools	190	RC-001	guests	check	quiet,chromium
 rtc_return.sh	freemixd,freemix-cli	chromium,libnss3-tools	570	RC-001,IN-029	guests	check	quiet,chromium
 schedule_takes.sh	freemixd,freemix-cli	-	50	IN-003,OR-015	schedule	check	-
 sip_interop.sh	freemix-sip-probe	baresip-core,linphone-cli,kamailio,sip-tester,sipsak,gcc	570	IN-029	guests	check	-

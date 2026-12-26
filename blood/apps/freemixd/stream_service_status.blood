@@ -6,8 +6,12 @@ priv fn stream_service_status(t: freemix.model.StreamTarget, spec: freemix.live_
     let sending = freemix.model.StreamSending {
         height: (if spec.picture is .Some(p) { p.height } else { spec.height }).to_u32(), fps_num: spec.fps_num, fps_den: spec.fps_den,
         video_kbps: spec.video_kbps.to_u32(), audio_kbps: spec.audio_kbps.to_u32(), keyframe_s: spec.keyframe_s.to_u32(),
-        // Only the software encoder fills its rate up.
-        constant: spec.encoder == .X264,
+        // These modes request CBR in the FFmpeg wrapper. VideoToolbox sets a target rate only.
+        constant: match spec.acceleration {
+            .Software => spec.encoder == .X264,
+            .Nvenc | .Qsv | .Vaapi | .Amf => true,
+            .VideoToolbox | .Auto => false,
+        },
     }
     let differs: Vec<str> = service.compare(t.endpoint, sending).map { note => note.token() }
     if t.backup_endpoint is .Some(other) && freemix.model.stream_service_of(other) is .Some(second) {

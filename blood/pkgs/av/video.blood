@@ -1,0 +1,201 @@
+namespace freemix.av
+
+@derive(Copy, Eq, Show)
+pub enum VideoOffer { Accepted, Full, Failed }
+
+@derive(Eq, Show)
+pub enum VideoPoll {
+    Pending
+    Failed
+    Packet { pts_ms: u64, keyframe: bool, bytes: Vec<u8> }
+}
+
+/// IDs belong to this provider instance. One producer and consumer per ID.
+pub shareable service Video default Video.Off {
+    fn open_vp8(width: u64, height: u64, rate: u64, bitrate_bps: u64) -> Option<u64>
+    fn offer(id: u64, pts_ms: u64, force_keyframe: bool, i420: [u8]) -> VideoOffer
+    fn poll(id: u64) -> VideoPoll
+    fn close(id: u64)
+    /// Run on a separate scoped worker sharing this provider. False when idle.
+    fn work() -> bool
+}
+
+pub layer Video.Off: Video {
+    fn open_vp8(width: u64, height: u64, rate: u64, bitrate_bps: u64) -> Option<u64> { .None }
+    fn offer(id: u64, pts_ms: u64, force_keyframe: bool, i420: [u8]) -> VideoOffer { .Failed }
+    fn poll(id: u64) -> VideoPoll { .Failed }
+    fn close(id: u64) {}
+    fn work() -> bool { false }
+}
+
+priv struct VideoRow {
+    id: u64
+    size: VideoSize
+    // Exactly one encoder unless checked out by a worker. The two FIFOs
+    // plus the checked-out frame together never exceed two entries.
+    idle: Option<Encoder>
+    last: Option<u64> = .None
+    submitted: u64 = 0
+    waiting: Vec<VideoInput> = []
+    ready: Vec<VideoPoll> = []
+}
+
+priv struct VideoBank {
+    rows: Vec<VideoRow> = []
+    opening: u64 = 0
+    generation: u64 = 0
+    cursor: u64 = 0
+}
+
+priv fn reserve_video(mut bank: VideoBank) -> Option<u64> {
+    if bank.rows.len() + bank.opening >= 16 || bank.generation == 0xffff_ffff_ffff_ffff { return .None }
+    bank.opening += 1
+    bank.generation += 1
+    .Some(bank.generation)
+}
+
+priv fn check_offer(bank: VideoBank, id: u64, pts: u64, n: u64) -> VideoOffer {
+    // Preserve the public timestamp bound even though the codec has its own clock.
+    if pts > 900_000_000_000_000 { return .Failed }
+    for row in bank.rows {
+        if row.id != id { continue }
+        // Leave room for libvpx's millisecond -> 10 MHz timestamp conversion.
+        if row.submitted >= 900_000_000_000 * row.size.rate { return .Failed }
+        if n != row.size.width * row.size.height * 3 / 2 { return .Failed }
+        if row.last is .Some(t) && pts <= t { return .Failed }
+        let capacity: u64 = if row.idle is .None { 1 } else { 2 }
+        if row.waiting.len() + row.ready.len() >= capacity { return .Full }
+        return .Accepted
+    }
+    .Failed
+}
+
+priv fn queue_video(mut bank: VideoBank, id: u64, pts: u64, force: bool, move pixels: Vec<u8>) -> VideoOffer {
+    let status = check_offer(bank, id, pts, pixels.len())
+    if status != .Accepted { return status }
+    for row in mut bank.rows {
+        if row.id == id {
+            let first = row.last is .None
+            row.last = .Some(pts)
+            // VP8 estimates frame rate from consecutive end times. A missing
+            // draw can double the bit budget for many subsequent pictures.
+            // Advance the codec clock only on acceptance, keeping draw PTS for RTP.
+            let codec_ms = row.submitted * 1000 / row.size.rate
+            row.submitted += 1
+            row.waiting.push(VideoInput { pts, codec_ms, force: first || force, pixels })
+            return .Accepted
+        }
+    }
+    .Failed
+}
+
+priv fn poll_video(mut bank: VideoBank, id: u64) -> VideoPoll {
+    for row in mut bank.rows {
+        if row.id == id {
+            return row.ready.try_remove(0) ?? .Pending
+        }
+    }
+    .Failed
+}
+
+priv fn remove_video(mut bank: VideoBank, id: u64) -> Option<Encoder> {
+    for i in 0..bank.rows.len() {
+        if bank.rows[i].id == id {
+            let .Some(row) = bank.rows.try_remove(i) else { return .None }
+            // Worker owns the encoder and will find no row on return.
+            return row.idle
+        }
+    }
+    .None
+}
+
+priv struct VideoJob { id: u64, size: VideoSize, encoder: Encoder, input: VideoInput }
+
+priv fn next_video(mut bank: VideoBank) -> Option<VideoJob> {
+    let count = bank.rows.len()
+    for step in 0..count {
+        let i = (bank.cursor + step) % count
+        if bank.rows[i].idle is .None || bank.rows[i].waiting.len() == 0 { continue }
+        bank.cursor = (i + 1) % count
+        let .Some(input) = bank.rows[i].waiting.try_remove(0) else { return .None }
+        let .Some(encoder) = std.mem.take(mut bank.rows[i].idle) else { return .None }
+        return .Some(VideoJob { id: bank.rows[i].id, size: bank.rows[i].size, encoder, input })
+    }
+    .None
+}
+
+priv fn finish_video(mut bank: VideoBank, job: VideoJob, move output: VideoPoll) -> bool {
+    if output is .Failed {
+        let _ = remove_video(mut bank, job.id)
+        return false
+    }
+    for row in mut bank.rows {
+        if row.id == job.id {
+            row.ready.push(move output)
+            row.idle = .Some(job.encoder)
+            return true
+        }
+    }
+    false
+}
+
+priv fn shutdown_video(api: Option<Api>, state: std.sync.Mutex<VideoBank>) needs { CodecSys } {
+    let .Some(a) = api else { return }
+    // All scoped workers have joined before their provider goes away.
+    state.with { mut bank =>
+        for row in bank.rows {
+            if row.idle is .Some(e) { destroy(a, e) }
+        }
+        bank.rows = []
+    }
+    unload_api(a)
+}
+
+pub layer Video.Live: Video needs { CodecSys, VideoSys } {
+    let api: Option<Api> = load_api()
+    let state: std.sync.Mutex<VideoBank> = std.sync.Mutex.new(VideoBank {})
+    defer shutdown_video(api, state)
+
+    fn open_vp8(width: u64, height: u64, rate: u64, bitrate_bps: u64) -> Option<u64> {
+        let .Some(a) = api else { return .None }
+        let size = VideoSize { width, height, rate, bitrate: bitrate_bps }
+        if !valid_video(size) { return .None }
+        let reserved = state.with { mut bank => reserve_video(mut bank) }
+        let .Some(id) = reserved else { return .None }
+        let result = create_video(a, size)
+        state.with { mut bank =>
+            bank.opening -= 1
+            if result is .Some(e) {
+                bank.rows.push(VideoRow { id, size, idle: .Some(e) })
+            }
+        }
+        if result is .Some(_) { .Some(id) } else { .None }
+    }
+
+    fn offer(id: u64, pts_ms: u64, force_keyframe: bool, i420: [u8]) -> VideoOffer {
+        let status = state.with { mut bank => check_offer(bank, id, pts_ms, i420.len()) }
+        if status != .Accepted { return status }
+        let pixels = i420.to_vec()
+        state.with { mut bank => queue_video(mut bank, id, pts_ms, force_keyframe, move pixels) }
+    }
+
+    fn poll(id: u64) -> VideoPoll {
+        state.with { mut bank => poll_video(mut bank, id) }
+    }
+
+    fn close(id: u64) {
+        let .Some(a) = api else { return }
+        let removed = state.with { mut bank => remove_video(mut bank, id) }
+        if removed is .Some(e) { destroy(a, e) }
+    }
+
+    fn work() -> bool {
+        let .Some(a) = api else { return false }
+        let next = state.with { mut bank => next_video(mut bank) }
+        let .Some(job) = next else { return false }
+        let output = encode_video(a, job.encoder, job.size, job.input)
+        let kept = state.with { mut bank => finish_video(mut bank, job, move output) }
+        if !kept { destroy(a, job.encoder) }
+        true
+    }
+}

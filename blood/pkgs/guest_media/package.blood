@@ -1,9 +1,10 @@
 /// `freemix.guest_media`: a WebRTC guest's encoded media to and from PCM and pictures, through
-/// supervised FFmpeg children.
+/// libavcodec and supervised FFmpeg children.
 Package {
     name: "freemix.guest_media"
     ffi: Ffi {}
     deps: [
+        Dep { name: "freemix.av", allow_ffi: true }
         Dep { name: "freemix.network", caps: [.Fs] }
         Dep { name: "freemix.guest" }
         Dep { name: "freemix.process", allow_ffi: true }

@@ -140,7 +140,7 @@ priv const PICTURE_COLOR: str = "setparams=range=tv:color_primaries=bt709:color_
 /// detail is averaged instead of skipped. Bars are added last, sharp and black.
 priv fn picture_filter(spec: SinkSpec) -> str {
     if spec.deep is .Some(deep) { return deep_filter(spec, deep) }
-    if !resized(spec) { return "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,${PICTURE_COLOR}" }
+    if !resized(spec) { return "scale=out_color_matrix=bt709:out_range=tv,format=${coded_format(spec)},${PICTURE_COLOR}" }
     let (w, h) = spec.encoded_size()
     let at = spec.placement()
     let out = ""
@@ -148,7 +148,7 @@ priv fn picture_filter(spec: SinkSpec) -> str {
         out.push("crop=${at.crop_width}:${at.crop_height}:${at.crop_x}:${at.crop_y},")
     }
     out.push("scale=w=${at.width}:h=${at.height}:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp")
-    out.push(":out_color_matrix=bt709:out_range=tv,format=yuv420p,")
+    out.push(":out_color_matrix=bt709:out_range=tv,format=${coded_format(spec)},")
     if at.width != w || at.height != h { out.push("pad=${w}:${h}:${at.x}:${at.y}:color=black,") }
     out.push("setsar=1,${PICTURE_COLOR}")
     out
@@ -191,6 +191,10 @@ priv fn add_encoder(mut args: Vec<str>, spec: SinkSpec) {
     }
     // No picture waits for a later one or for another thread.
     if spec.low_latency { add(mut args, if spec.encoder == .X264 { ["-tune", "zerolatency"] } else { ["-bf", "0"] }) }
+    add_profile(mut args, spec)
+}
+
+priv fn add_profile(mut args: Vec<str>, spec: SinkSpec) {
     if spec.encoder.codec() == .H264 {
         add(mut args, ["-profile:v", if spec.deep.is_some() { "high10" } else { "high" }])
         return

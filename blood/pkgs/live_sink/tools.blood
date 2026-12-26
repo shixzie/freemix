@@ -69,17 +69,25 @@ priv struct ToolRun {
 }
 
 /// Runs FFmpeg to its end and returns its stdout. The time and the output are bounded.
-priv fn run_tool(program: str, args: Vec<str>) -> ToolRun
+priv fn run_tool(program: str, args: Vec<str>, wait_ns: u64 = TOOL_WAIT_NS) -> ToolRun
     needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } fails { freemix.process.ProcError } {
     let id = freemix.process.Processes.start(freemix.process.ProcSpec {
         program: program.clone(), args: args.clone(), env: .Some(child_env()), stdout: true
     })?
+    let result = try collect_tool(id, wait_ns)
+    // A child that cannot be stopped takes precedence over a failed read.
+    if result.is_err() { freemix.process.Processes.abort(id)? }
+    result?
+}
+
+priv fn collect_tool(id: u64, wait_ns: u64) -> ToolRun
+    needs { freemix.process.Processes, std.sys.Clock } fails { freemix.process.ProcError } {
     let began = std.sys.Clock.now()
     let out: Vec<u8> = []
     let buf: [u8; 8192] = [0u8; 8192]
     let closed = false
     let exit: Option<freemix.process.ProcExit> = .None
-    while std.sys.Clock.now() - began < TOOL_WAIT_NS && out.len() < TOOL_MAX_OUTPUT {
+    while std.sys.Clock.now() - began < wait_ns && out.len() < TOOL_MAX_OUTPUT {
         if !closed {
             match freemix.process.Processes.read(id, .Stdout, mut buf)? {
                 .Moved { bytes } => {
@@ -166,10 +174,11 @@ priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
     let plain = preset_works(config.ffmpeg, dir, false)?
     let preset_target = !plain && preset_works(config.ffmpeg, dir, true)?
     let eol = std.text.find(version.text, "\n") ?? version.text.len()
+    let hardware = trial_encoders(config, encoders.text)
     SinkCaps {
         version: version.text[0..eol].clone()
         x264: listed(encoders.text, "libx264")
-        videotoolbox: listed(encoders.text, "h264_videotoolbox")
+        videotoolbox: hardware.contains(SinkHardware { acceleration: .VideoToolbox, codec: .H264, ten: false })
         aac: listed(encoders.text, "aac")
         files: listed(muxers.text, "mp4") && listed(muxers.text, "matroska") && listed(muxers.text, "wav") &&
             output_protocol(protocols.text, "file")
@@ -181,13 +190,14 @@ priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
         private_options: plain || preset_target
         preset_target
         x265: listed(encoders.text, "libx265")
-        hevc_videotoolbox: listed(encoders.text, "hevc_videotoolbox")
+        hevc_videotoolbox: hardware.contains(SinkHardware { acceleration: .VideoToolbox, codec: .Hevc, ten: false })
         scaling: ["crop", "scale", "format", "pad", "setsar", "setparams"].to_vec().all { name => listed(filters, name) }
         audio_tracks: track_tools(filters, encoders.text)
         ac3: listed(encoders.text, "ac3")
         x264_ten: listed(encoders.text, "libx264") && encodes_ten(config.ffmpeg, "libx264", "yuv420p10le")
         x265_ten: listed(encoders.text, "libx265") && encodes_ten(config.ffmpeg, "libx265", "yuv420p10le")
-        hevc_videotoolbox_ten: listed(encoders.text, "hevc_videotoolbox") && encodes_ten(config.ffmpeg, "hevc_videotoolbox", "p010le")
+        hevc_videotoolbox_ten: hardware.contains(SinkHardware { acceleration: .VideoToolbox, codec: .Hevc, ten: true })
+        hardware
         tls: .Some(tls_checks_of(version.text, rtsp))
     }
 }
@@ -199,13 +209,12 @@ priv fn require(have: bool, what: str) fails { SinkError } {
 /// Check an entire show before starting any encoder or reserving an output.
 pub fn SinkCaps.require_spec(caps: SinkCaps, spec: SinkSpec) fails { SinkError } {
     check_sink_spec(spec)?
-    check_caps(caps, spec, hidden_of(spec.target).values.len() > 0)?
+    let _ = check_caps(caps, spec, hidden_of(spec.target).values.len() > 0)?
 }
 
-priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) fails { SinkError } {
+priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) -> SinkAcceleration fails { SinkError } {
     require(caps.aac, "the aac encoder")?
-    require(caps.has_encoder(spec.encoder), "the ${spec.encoder.name()} encoder")?
-    if spec.deep.is_some() { require(caps.has_deep(spec.encoder), "10 bits in the ${spec.encoder.name()} encoder")? }
+    let acceleration = caps.resolve_acceleration(spec)?
     if resized(spec) { require(caps.scaling, "the filters that resize a picture")? }
     if spec.tracks is .Some(tracks) {
         require(caps.audio_tracks, "the filter and encoder for extra audio tracks")?
@@ -225,4 +234,5 @@ priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) fails { SinkEr
         .Srt { .. } => require(caps.srt, "SRT output")?,
     }
     if secrets { require(caps.private_options, "a way to pass secrets privately")? }
+    acceleration
 }

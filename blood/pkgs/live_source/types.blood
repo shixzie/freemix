@@ -106,6 +106,7 @@ pub struct Growth {
 pub struct SourceSpec {
     pub input: Input
     pub video: Option<Canvas> = .None
+    pub video_decoder: VideoDecoder = .Software
     /// Refuse audio-only files, cover art and incomplete decodes instead of
     /// synthesizing pictures. For independently armed, finite video clips.
     pub require_video: bool = false
@@ -204,6 +205,9 @@ pub struct SourceStatus {
     /// The current clip's trimmed length, once known. Grows with a growing file.
     pub duration_ms: Option<u64>
     pub growth: Option<GrowthStatus>
+    /// Decoder selected for the current run, including during startup.
+    pub video_decoder: VideoDecoder = .Software
+    pub hardware_failed: bool = false
     pub buffered_frames: u64
     /// Memory held for pictures, waiting or free for the next one.
     pub picture_bytes: u64 = 0

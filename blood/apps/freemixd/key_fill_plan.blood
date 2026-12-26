@@ -99,6 +99,7 @@ priv fn deepen_plane(mut spec: freemix.live_sink.SinkSpec, p: freemix.model.Proj
     spec.deep = .Some(deep_sink(p.settings.video.color) ?? { fail kf_error("10 bits need a project in BT.709, or in BT.2020 with HLG or PQ") })
     // Apple's H.264 encoder has 8 bits only.
     if spec.encoder == .VideoToolbox { spec.encoder = .HevcVideoToolbox }
+    else if spec.acceleration == .VideoToolbox { spec.encoder = .X265 }
 }
 
 /// The longest queue, up to 8 frames, that both planes can have.

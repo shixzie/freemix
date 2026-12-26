@@ -2,7 +2,7 @@ namespace freemixd_main
 
 // Check the file while the data feed grants still describe the original
 // project. The workers can only claim their first read after we open the desk.
-priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { freemix.live_sink.RecordDesk, Vetting, freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
+priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk, Vetting, freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, std.sys.TlsRoots, std.sys.Dns,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,

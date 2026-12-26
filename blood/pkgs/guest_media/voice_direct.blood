@@ -1,0 +1,79 @@
+namespace freemix.guest_media
+
+@derive(Copy)
+priv enum VoiceMode { Auto, Native, Child }
+
+priv const VOICE_ENCODER_ENV: str = "FM_GUEST_VOICE_ENCODER"
+
+priv fn voice_mode() -> VoiceMode needs { std.sys.Env } {
+    let setting = std.sys.Env.var(VOICE_ENCODER_ENV) ?? ""
+    match setting {
+        "ffmpeg" => .Child
+        "native" => .Native
+        _ => .Auto
+    }
+}
+
+// The public stepping APIs have no worker lifetime in which to hold a registry.
+// They keep using the caller's Processes (including deterministic process rigs).
+priv layer ChildVoice: freemix.av.Opus {
+    fn open() -> Option<freemix.av.OpusId> { .None }
+    fn encode(_id: freemix.av.OpusId, _pcm: [u8]) -> Option<Vec<u8>> { .None }
+    fn close(_id: freemix.av.OpusId) {}
+}
+
+priv const VOICE_FRAME_BYTES: u64 = 960 * 4
+// Covers the RTC desk's largest silence fill (one second) plus ordinary input.
+priv const VOICE_QUEUE_BYTES: u64 = MAX_ENCODED * VOICE_FRAME_BYTES
+priv const VOICE_PER_ROUND: u64 = 3
+
+priv fn voice_release(mut v: VoiceOut) needs { freemix.av.Opus } {
+    if v.direct.take() is .Some(id) { freemix.av.Opus.close(id) }
+}
+
+priv fn voice_close(mut v: VoiceOut) needs { freemix.av.Opus, freemix.process.Processes } {
+    voice_release(mut v)
+    v.pcm = []
+    codec_close(mut v.codec)
+}
+
+priv fn voice_emit(mut v: VoiceOut, mut out: Vec<Outgoing>, long: u64, move payload: Vec<u8>) {
+    out.push(Outgoing { timestamp: (v.samples & 0xffff_ffff).to_u32(), marker: v.samples == 0, payload: move payload })
+    v.samples += long
+    v.coded += long
+}
+
+// Same start point as the child. Discard whole late frames before spending
+// worker time on them. No partial frame is ever passed to libavcodec.
+priv fn voice_start_frame(mut v: VoiceOut) -> u64 {
+    if v.late is .Some(_) || v.pcm.len() < VOICE_FRAME_BYTES { return 0 }
+    let late = v.given.saturating_sub(VOICE_START_BEHIND)
+    v.late = .Some(late)
+    v.coded = late / 960 * 960
+    v.coded * 4
+}
+
+priv fn voice_frame(mut v: VoiceOut, mut out: Vec<Outgoing>, encoded: Option<Vec<u8>>) -> bool {
+    let .Some(packet) = encoded else { return false }
+    if packet.len() > freemix.network.WEBRTC_MAX_PAYLOAD_BYTES || freemix.network.opus_samples(packet.view_of()) != .Some(960) { return false }
+    // A cut replaced all older PCM with zeros and reopened the encoder.
+    // Cover frames spanning the boundary with explicit RTP silence.
+    let payload = if v.coded < v.skip { SILENT_PACKET.to_vec() } else { packet.clone() }
+    voice_emit(mut v, mut out, 960, move payload)
+    true
+}
+
+priv fn voice_direct(mut v: VoiceOut, id: freemix.av.OpusId, mut out: Vec<Outgoing>) needs { freemix.av.Opus } {
+    let at = voice_start_frame(mut v)
+    for _ in 0..VOICE_PER_ROUND {
+        let end = at + VOICE_FRAME_BYTES
+        if end > v.pcm.len() { break }
+        let encoded = freemix.av.Opus.encode(id, v.pcm.view_of()[at..end])
+        if !voice_frame(mut v, mut out, encoded) {
+            voice_release(mut v)
+            break
+        }
+        at = end
+    }
+    if at > 0 { v.pcm.drop_front(at) }
+}

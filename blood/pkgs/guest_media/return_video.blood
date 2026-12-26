@@ -1,0 +1,79 @@
+namespace freemix.guest_media
+
+// Only the return worker owns these sessions. No board lock spans a codec call.
+@derive(Copy, Eq)
+priv enum ReturnBackend { Command, Direct(u64) }
+
+priv const RETURN_PENDING: u64 = 2
+
+priv fn return_backend(key: ReturnKey, width: u64, height: u64, w: u64, h: u64) -> ReturnBackend needs { freemix.av.Video } {
+    if key.codec == .Vp8 && width == w && height == h {
+        if freemix.av.Video.open_vp8(w, h, key.step.rate, key.step.bitrate_bps) is .Some(id) { return .Direct(id) }
+    }
+    .Command
+}
+
+priv fn return_discard(mut e: ReturnEncoder) {
+    e.missed += e.marks.len()
+    e.marks = []
+}
+
+/// No direct retries for this row. A fresh command starts on a keyframe.
+priv fn return_release_video(mut e: ReturnEncoder) needs { freemix.av.Video } {
+    if e.backend is .Direct(id) { freemix.av.Video.close(id) }
+    e.backend = .Command
+    return_discard(mut e)
+}
+
+priv fn return_close(mut e: ReturnEncoder) needs { freemix.av.Video, freemix.process.Processes } {
+    return_release_video(mut e)
+    e.out.close()
+}
+
+priv fn return_retire(mut r: ReturnEncoders, at: u64) needs { freemix.av.Video, freemix.process.Processes } {
+    return_close(mut r.rows[at])
+    r.retired_missed += r.rows[at].missed
+    let _ = r.rows.try_remove(at)
+}
+
+priv fn return_submit(mut e: ReturnEncoder, at_ms: u64, force: bool, planes: [u8]) -> bool needs { freemix.av.Video } {
+    let .Direct(id) = e.backend else {
+        if force { e.out.force_keyframe() }
+        return e.out.give(at_ms, planes)
+    }
+    if e.marks.len() >= RETURN_PENDING || planes.len != e.width * e.height * 3 / 2 { return false }
+    match freemix.av.Video.offer(id, at_ms, force || e.given_ms == 0, planes) {
+        .Accepted => true,
+        .Full => false,
+        .Failed => {
+            return_release_video(mut e)
+            false
+        },
+    }
+}
+
+/// Never pair an answer with a different draw, even if the codec skipped a frame.
+priv fn return_packets(mut e: ReturnEncoder, id: u64, now_ms: u64) -> Vec<ReturnPicture> needs { freemix.av.Video } {
+    let out: Vec<ReturnPicture> = []
+    for _ in 0..RETURN_PENDING {
+        if e.marks.is_empty() { break }
+        if now_ms.saturating_sub(e.marks[0].offered_ms) >= STUCK_MS {
+            return_release_video(mut e)
+            break
+        }
+        let answer = freemix.av.Video.poll(id)
+        if answer is .Pending { break }
+        let .Packet { pts_ms, keyframe, bytes } = move answer else {
+            return_release_video(mut e)
+            break
+        }
+        if pts_ms != e.marks[0].at_ms || bytes.len() < 3 || bytes.len() > MAX_UNREAD || keyframe != (bytes[0] & 1 == 0) {
+            return_release_video(mut e)
+            break
+        }
+        let .Some(mark) = e.marks.try_remove(0) else { break }
+        let payloads = freemix.network.rtp_vp8_payloads(bytes.view_of(), freemix.network.WEBRTC_MAX_PAYLOAD_BYTES)
+        out.push(ReturnPicture { key: e.key, at_ms: mark.at_ms, keyframe, payloads: move payloads, viewers: move mark.viewers })
+    }
+    out
+}

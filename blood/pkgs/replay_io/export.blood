@@ -5,6 +5,7 @@ pub struct ReplayExportSettings {
     pub width: u64
     pub height: u64
     pub encoder: freemix.live_sink.SinkEncoder = .X264
+    pub acceleration: freemix.live_sink.SinkAcceleration = .Software
     pub video_kbps: u64 = 12_000
     pub audio_kbps: u64 = 192
     /// `Camera` takes the sound of every clip from one camera, such as a recorded program feed.
@@ -91,7 +92,7 @@ priv fn spec_of(c: ReplayExportSettings, reel: freemix.replay.CompiledReel, part
     freemix.live_sink.SinkSpec {
         target: .File { path: partial.clone(), container: if output.ends_with(".mkv") { .Mkv } else { .Mp4 }, wav: .None }
         width: c.width, height: c.height, fps_num: reel.frame_rate.numerator, fps_den: reel.frame_rate.denominator
-        encoder: c.encoder, video_kbps: c.video_kbps, audio_kbps: c.audio_kbps
+        encoder: c.encoder, acceleration: c.acceleration, video_kbps: c.video_kbps, audio_kbps: c.audio_kbps
         // At most half a second, because the sink holds no more than one second of audio.
         queue_frames: std.num.max<u64>(1, std.num.min<u64>(4, reel.frame_rate.numerator / reel.frame_rate.denominator / 2))
         drain_ms: 60_000

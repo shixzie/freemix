@@ -326,6 +326,19 @@ The FreeMix recording test separately passed for H.264 and HEVC on that Mac. It 
 FM_REQUIRE_VIDEOTOOLBOX=1 blood test --db "$DB/store" pkgs/live_sink --engine native -k 'VideoToolbox:' --show-output
 ```
 
+For [local hardware decoding](apps/freemixd/VIDEO.md), run:
+
+```sh
+FM_REQUIRE_FFMPEG=1 blood test --db "$DB/store" pkgs/live_source --engine native -k 'hardware decode:' --show-output
+```
+
+Check the device and outcome printed by the rotated-clip test. On the M5,
+Auto selected VideoToolbox without falling back, and explicit VideoToolbox
+reached the end. Seeking 200 ms into a rotated H.264 clip produced the same
+15 pictures and sound as software. The other four named devices failed
+without returning a picture. A passing test with software fallback alone
+does not establish hardware decoding.
+
 **Need.** A Mac with Metal. The daemon chooses Metal by itself with `--native-media` and prints "Metal unavailable; compositing on the CPU" when there is none. There is no option to choose the CPU. For the comparison use a recording of the same show made on Linux.
 
 **Steps**
@@ -547,9 +560,36 @@ Row: GX-007.
 
 Rows: RC-001, RC-002, RC-003, IN-029.
 
+**Direct FFmpeg returns.** On Linux x86-64 with FFmpeg 7.1.6, one Chromium
+guest received the same test show with each encoder backend. `rtc_voice.sh`
+checked the 1 kHz tone, silence and recovery at a 20 ms packet interval.
+`rtc_vp8.sh` checked the negotiated codec and read twelve advancing picture
+numbers from a 640×360 Program feed. For each codec the daemon started an
+encoder process in forced process mode and none in direct mode. The
+incoming decoder process was visible in both cases. These checks establish
+playback and backend selection for one guest.
+
+On 26 December a Linux release build using both direct encoders failed
+`rtc_return.sh` in round one. Eight guests received 25.5–25.7 pictures/s
+at 1080p, below the 28.5 minimum. The clip slipped three frames and one
+show frame was late. In four diagnostic eight-guest runs, one per combination
+of audio and video backends, every combination had late frames. Direct VP8
+reported 117 and 147 drops against 50 and 56 with the process encoder.
+These short runs do not establish a cause. Direct VP8 remains opt-in.
+
+**After correcting the encoder clock.** The 1080p test with a missing draw
+every ten pictures measured 4.03 Mbit per 30 pictures on Linux (previously
+7.17) and 4.02 on the M5. Playback still uses the original draw timestamps.
+In a release run the first Chromium guest received 29.95 pictures/s at
+4.00 Mbit/s alone and 29.95 at 4.01 Mbit/s with four guests. Guest seven
+timed out while connecting, so this run gives no eight-guest result. A
+separate single-guest check also timed out during connection. In two
+diagnostic rounds at 640×360, all sixteen Connect clicks reached the
+button and all guests connected. The intermittent failure remains open.
+
 **Already proven.** Real Chromium and Firefox, up to eight guests (`rtc_daemon.sh`), behind symmetric routers with coturn, over TCP and with loss (`rtc_nat.sh`). Separation of channels, guest to guest in 280 to 365 ms (`intercom_daemon.sh`). Real SIP phones baresip and linphonec, and kamailio (`sip_daemon.sh`, passed three times). Safari never.
 
-**Known not to be met.** There is no simulcast, and a guest's camera reaches the show with at most 12 pictures a second. This is engineering work. The return reaches 1080p30 at 4 Mbit/s for up to eight guests over loopback (`rtc_return.sh`, three passes).
+**Known not to be met.** There is no simulcast, and a guest's camera reaches the show with at most 12 pictures a second. Earlier builds passed three eight-guest 1080p30 loopback runs at 4 Mbit/s. Capacity on the current build remains unverified.
 
 **Steps**
 

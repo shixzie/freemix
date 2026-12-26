@@ -1,0 +1,111 @@
+namespace freemix.av
+
+// FFmpeg 7.1.6 Linux x86-64 and 9.1 macOS arm64 public headers. resolve and load_api
+// guard every use. All objects and buffers are allocated and freed by FFmpeg.
+// int, enum: 4; pointers, size_t and int64_t: 8 (natural alignment); AVRational: two ints.
+// libavcodec/codec_par.h: codec_type/id/tag, pad, extradata, size, pad,
+// coded_side_data, nb_coded_side_data, format. AVCodecContext stays opaque.
+priv const PAR_FORMAT: u64 = 44
+// libavutil/samplefmt.h: NONE=-1, U8, S16 (packed).
+priv const S16: u32 = 1
+// libavutil/frame.h with libavutil/version.h (all four FF_API_FRAME_KEY,
+// INTERLACED_FRAME, PALETTE_HAS_CHANGED and FRAME_PKT enabled in major 59):
+// data[8]@0, linesize[8]@64, extended_data@96, width/height@104/108.
+priv const FRAME_SAMPLES: u64 = 112
+priv const FRAME_FORMAT: u64 = 116
+// libavcodec/packet.h: buf, pts, dts, data, size.
+priv const PACKET_DATA: u64 = 24
+priv const PACKET_SIZE: u64 = 32
+
+priv fn set_int(at: u64, value: u32) needs { CodecSys } {
+    let bytes: Vec<u8> = []
+    bytes.push_u32_le(value)
+    let _ = CodecSys.av_write(at, bytes, 4)
+}
+
+priv fn pointer(at: u64) -> u64 needs { CodecSys } {
+    let bytes = Vec.zeroed_u8(8)
+    let _ = CodecSys.av_read(mut bytes, at, 8)
+    std.bytes.load_u64_le(bytes, 0)
+}
+
+priv fn release(code: u64, obj: u64) needs { CodecSys } {
+    let cell: Vec<u64> = [obj]
+    CodecSys.dispose(code, mut cell)
+}
+
+priv fn configure(a: Api, ctx: u64, codec: u64) -> bool needs { CodecSys } {
+    // sample_fmt has no writable context AVOption. Preserve the codec's other parameters.
+    let par = CodecSys.alloc(a.parameters)
+    if par == 0 { return false }
+    defer release(a.free_parameters, par)
+    if CodecSys.transfer(a.from_context, par, ctx) < 0 { return false }
+    set_int(par + PAR_FORMAT, S16)
+    if CodecSys.transfer(a.to_context, ctx, par) < 0 { return false }
+    // AV_OPT_SEARCH_CHILDREN (1) for the three libopus private options.
+    CodecSys.option(a.option, ctx, c"ar", c"48000", 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"ch_layout", c"stereo", 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"b", c"96000", 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"time_base", c"1/48000", 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"application", c"audio", 1) == 0 &&
+    CodecSys.option(a.option, ctx, c"packet_loss", c"5", 1) == 0 &&
+    CodecSys.option(a.option, ctx, c"frame_duration", c"20", 1) == 0 &&
+    CodecSys.start(a.start, ctx, codec, 0) == 0
+}
+
+@derive(Copy)
+priv struct Encoder { ctx: u64, frame: u64, packet: u64 }
+
+priv fn destroy(a: Api, e: Encoder) needs { CodecSys } {
+    release(a.free_packet, e.packet)
+    release(a.free_frame, e.frame)
+    release(a.free_context, e.ctx)
+}
+
+priv fn allocate_encoder(a: Api, codec: u64) -> Option<Encoder> needs { CodecSys } {
+    if codec == 0 { return .None }
+    let ctx = CodecSys.context(a.context, codec)
+    let frame = CodecSys.alloc(a.frame)
+    let packet = CodecSys.alloc(a.packet)
+    let e = Encoder { ctx, frame, packet }
+    if ctx != 0 && frame != 0 && packet != 0 { return .Some(e) }
+    destroy(a, e)
+    .None
+}
+
+priv fn create(a: Api) -> Option<Encoder> needs { CodecSys } {
+    let codec = CodecSys.encoder(a.find_encoder, c"libopus")
+    let .Some(e) = allocate_encoder(a, codec) else { return .None }
+    let frame = e.frame
+    if configure(a, e.ctx, codec) {
+        set_int(frame + FRAME_SAMPLES, 960)
+        set_int(frame + FRAME_FORMAT, S16)
+        set_int(frame + a.rate_offset, 48000)
+        CodecSys.layout(a.layout, frame + a.layout_offset, 2)
+        if CodecSys.buffer(a.buffer, frame, 0) == 0 { return .Some(e) }
+    }
+    destroy(a, e)
+    .None
+}
+
+priv fn encode_frame(a: Api, e: Encoder, pcm: [u8]) -> Option<Vec<u8>> needs { CodecSys } {
+    if pcm.len() != 3840 || CodecSys.writable(a.writable, e.frame) < 0 { return .None }
+    // data[0] may have changed during copy-on-write. The packed plane holds 960 * 2 * 2 bytes.
+    let dest = pointer(e.frame)
+    if dest == 0 { return .None }
+    let _ = CodecSys.av_write(dest, pcm, pcm.len())
+    if CodecSys.transfer(a.send, e.ctx, e.frame) < 0 || CodecSys.transfer(a.receive, e.ctx, e.packet) < 0 { return .None }
+    defer CodecSys.unref(a.unref, e.packet)
+    packet_bytes(e.packet, 1276)
+}
+
+priv fn packet_bytes(packet: u64, limit: u64) -> Option<Vec<u8>> needs { CodecSys } {
+    let data = pointer(packet + PACKET_DATA)
+    let size = Vec.zeroed_u8(4)
+    let _ = CodecSys.av_read(mut size, packet + PACKET_SIZE, 4)
+    let n = std.bytes.load_u32_le(size, 0).to_u64()
+    if data == 0 || n == 0 || n > limit { return .None }
+    let out = Vec.zeroed_u8(n)
+    let _ = CodecSys.av_read(mut out, data, n)
+    .Some(out)
+}

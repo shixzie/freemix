@@ -74,6 +74,7 @@ priv fn replay_config(options: DaemonRuntimeOptions, project: freemix.model.Proj
         },
         export: freemix.replay_io.ReplayExportSettings {
             width: canvas.width, height: canvas.height, encoder: if c.video_toolbox { .VideoToolbox } else { .X264 },
+            acceleration: video_acceleration(c),
             audio: freemix.replay.AudioPolicy { source: .FollowAngle, variable_speed: options.replay_audio ?? .Resample, gain_milli_db: 0 },
         },
         recording: .Some(recording_cameras(settings)), export_dir: exports, minimum_free_bytes: SPACE_FLOOR,

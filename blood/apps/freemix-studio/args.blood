@@ -704,6 +704,7 @@ pub fn help_text() -> str {
     out.push("    --record-keyframe-seconds <1 or 2>,\n")
     out.push("    --record-audio-bitrate-kbps[-2] <n>, --record-wav, --record-on-start,\n")
     out.push("    --record-fallback-dir <dir>, --allow-stream <id>, --allow-capture <id>,\n")
+    out.push("    --video-encoder <mode>, --video-decoder <mode>,\n")
     out.push("    --allow-network-input <id>, --videotoolbox, --web-state-dir <dir>,\n")
     out.push("    --display-presenter or --display-presenter-if-available (physical screens),\n")
     out.push("    --diagnostic-display-inventory <tsv> (headless display test),\n")

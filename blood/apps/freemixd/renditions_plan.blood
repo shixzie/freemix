@@ -48,6 +48,7 @@ priv fn plan_renditions(
             ceiling_for: .Some(freemix.live_sink.SinkCeilingKey { kind: .Stream, number: id }),
             dir: dirs[i].clone(), rungs: launch.grants[i].rungs.clone(), width: dims.width, height: dims.height,
             fps_num: rate.num, fps_den: rate.den, encoder: if config.video_toolbox { .VideoToolbox } else { .X264 },
+            acceleration: video_acceleration(config),
             seconds: launch.seconds ?? 2, queue_frames,
         }
         freemix.live_sink.check_renditions(ladder) catch {
@@ -92,6 +93,18 @@ priv fn reserve_renditions(mut reserved: IsoReserved, desk: RenditionDesk) {
     for r in desk.runs { reserved.closed.push(r.plan.ladder.dir.clone()) }
 }
 
+priv fn select_rendition_encoder(mut plan: RenditionPlan, caps: freemix.live_sink.SinkCaps) fails { MediaError } {
+    if plan.ladder.acceleration != .Auto { return }
+    for i in 0..plan.ladder.rungs.len() {
+        if plan.ladder.rungs[i].parts() == .Sound { continue }
+        let selected = caps.resolve_acceleration(plan.ladder.spec(i)) catch {
+            error => fail rendition_error(plan.target, iso_sink_token(error))
+        }
+        plan.ladder.acceleration = selected
+        break
+    }
+}
+
 /// Call last among the encoding outputs, whose plans are final by then. It
 /// arms the granted targets, so the ordinary stream commands start and stop
 /// the ladders, and opens nothing.
@@ -120,6 +133,7 @@ priv fn prepare_renditions(
     }
     let seen: Vec<str> = []
     let desk = RenditionDesk {}
+    for plan in mut plans { select_rendition_encoder(mut plan, caps)? }
     for plan in move plans {
         for i in 0..plan.ladder.rungs.len() {
             caps.require_spec(plan.ladder.spec(i)) catch { error => fail rendition_error(plan.target, iso_sink_token(error)) }

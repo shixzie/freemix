@@ -22,11 +22,11 @@ FreeMix is written in Blood. The two capture helpers for macOS are Swift
 The protocol and the schema accept exactly their current version. Another version is
 refused and never converted.
 
-- `blood/pkgs/` holds 95 libraries, and `_deps`, which anchors the locked dependencies.
+- `blood/pkgs/` holds 96 libraries, and `_deps`, which anchors the locked dependencies.
 - `blood/apps/` holds 32 programs. 14 of them are listed for a release in
   `blood/tools/package/programs.tsv`. The other 18 are probes: small programs that the
   test scripts use.
-- `freemix-verify deps` reads the manifests of all 128.
+- `freemix-verify deps` reads the manifests of all 129.
 
 Platform evidence:
 
@@ -150,6 +150,15 @@ not from a hostile plugin.
 These protocols are written in Blood and run inside the daemon: OMT with the VMX codec,
 WebRTC for guests (ICE, DTLS, SRTP), RTMP ingest, and SIP. SRT and most other streams go
 through FFmpeg.
+
+For guest returns, `freemix.av` loads matching libavcodec and libavutil
+libraries in the daemon. The RTC worker feeds stereo PCM to Opus in 20 ms
+blocks. An opt-in worker encodes same-size I420 pictures as VP8, with at
+most two outstanding pictures per encoder. The service keeps encoding
+outside the queue lock and discards late results from closed sessions.
+Incoming guest media still goes to child processes. See
+[media compatibility](../blood/MEDIA.md#guest-return-encoders) for the
+supported library versions, process fallback and crash implications.
 
 ### 3.3 Pictures
 

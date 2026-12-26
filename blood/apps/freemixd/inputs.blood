@@ -35,6 +35,7 @@ pub struct FeedStatus {
     @std.Json(omit_empty: true) pub priority: Option<str> = .None
     /// Why a channel map cannot be heard. The pictures are unaffected.
     pub sound_fault: Option<str> = .None
+    /// File readers report their selected decoder or a hardware startup fallback.
     /// `tls_unchecked`: part of this stream comes over TLS connections whose certificates nobody checks.
     @std.Json(omit_empty: true) pub notice: Option<str> = .None
 }
@@ -237,7 +238,11 @@ priv fn install_movie(
     }
     let hold = paused || (playback.state != .Playing && playback.state != .Waiting)
     if !settings.is_growing() && !same_movie(binding, id) { fail decoder_error(id, "media", .Replaced) }
-    let spec = movie_spec(binding, playback, settings, hold)?
+    let bound = binding.clone()
+    if (info.streams.any { stream => stream.kind == .Video && !stream.attached_picture }) {
+        bound.video_decoder = live.roster.video_decoder
+    }
+    let spec = movie_spec(bound, playback, settings, hold)?
     if settings.is_growing() && spec.input is .Clips { clips, .. } {
         clips[0].verify_asset(true) catch { e => fail decoder_error(id, "media", e) }
     }
@@ -245,7 +250,7 @@ priv fn install_movie(
     spec.speed_basis_points = (playback.rate.numerator * 10_000 / playback.rate.denominator).to_u32()
     let handle = open_feed(mut live, id, "media", spec, true)?
     let last = live.feeds.len() - 1
-    live.feeds[last].movie = .Some(binding.clone())
+    live.feeds[last].movie = .Some(move bound)
     live.feeds[last].status.settings = .Some(settings)
     if playback.position().value > settings.trim_in {
         let initial = source_ms(playback.position().value - settings.trim_in, playback.source_rate)?
@@ -295,7 +300,7 @@ priv fn install_list(
         if list.items[i].id == list.active { clips[i].verify_asset(false) catch { e => fail decoder_error(id, "list", e) } }
     }
     let reader = ListReader {
-        clips: move clips, canvas, sound, active: list.active, cycle: list.cycle, position: active,
+        video_decoder: live.roster.video_decoder, clips: move clips, canvas, sound, active: list.active, cycle: list.cycle, position: active,
         next: list.forward(true),
     }
     let spec = list_source(reader, list, list.active, paused || !slot.playing) catch { _ => fail input_error(id, "unknown list item") }
@@ -343,6 +348,7 @@ priv fn prepare_inputs(
     let canvas = native_canvas(p)?
     canvas.deep = live.video.linear.enabled
     prepare_cameras(mut live, p, config, canvas)?
+    live.roster.video_decoder = file_decoder(config)
     live.roster.root = config.project.clone()
     live.images.root = config.project.clone()
     live.roster.canvas = .Some(canvas)

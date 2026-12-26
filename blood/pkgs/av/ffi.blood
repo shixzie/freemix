@@ -1,0 +1,105 @@
+namespace freemix.av
+
+/// All indirect calls use symbols from the two versioned system libraries below.
+/// FFmpeg contexts have one owner during a call. The provider outlives all workers using its library handles.
+pub shareable extern service CodecSys {
+    priv fn av_load(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    priv fn av_find(image: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn av_drop(image: u64) -> i32 = "dlclose";
+    priv fn av_host(@ptr mut info: [u8]) -> i32 = "uname";
+    priv fn av_compare(text: u64, prefix: std.ffi.CStr, n: u64) -> i32 = "strncmp";
+    priv fn av_write(at: u64, @ptr bytes: [u8], n: u64) -> u64 = "memcpy";
+    priv fn av_read(@ptr mut bytes: [u8], at: u64, n: u64) -> u64 = "memmove";
+
+    @indirect priv fn version(fnptr: u64) -> u32;
+    @indirect priv fn alloc(fnptr: u64) -> u64;
+    @indirect priv fn encoder(fnptr: u64, name: std.ffi.CStr) -> u64;
+    @indirect priv fn context(fnptr: u64, codec: u64) -> u64;
+    @indirect priv fn option(fnptr: u64, obj: u64, key: std.ffi.CStr, value: std.ffi.CStr, flags: i32) -> i32;
+    @indirect priv fn start(fnptr: u64, ctx: u64, codec: u64, options: u64) -> i32;
+    @indirect priv fn transfer(fnptr: u64, dest: u64, src: u64) -> i32;
+    @indirect priv fn layout(fnptr: u64, dest: u64, channels: i32);
+    @indirect priv fn buffer(fnptr: u64, frame: u64, alignment: i32) -> i32;
+    @indirect priv fn writable(fnptr: u64, frame: u64) -> i32;
+    @indirect priv fn unref(fnptr: u64, packet: u64);
+    @indirect priv fn dispose(fnptr: u64, @ptr mut obj: [u64]);
+}
+
+priv struct Api {
+    rate_offset: u64, layout_offset: u64, type_offset: u64, duration_offset: u64
+    codec_lib: u64, util_lib: u64, find_encoder: u64
+    context: u64, free_context: u64, start: u64, send: u64, receive: u64
+    parameters: u64, free_parameters: u64, from_context: u64, to_context: u64
+    packet: u64, free_packet: u64, unref: u64, option_int: u64
+    frame: u64, free_frame: u64, buffer: u64, writable: u64, layout: u64, option: u64
+}
+
+@derive(Copy)
+priv enum Missing { Symbol, Unsupported }
+
+priv fn symbol(lib: u64, name: std.ffi.CStr) -> u64 needs { CodecSys } fails { Missing } {
+    let address = CodecSys.av_find(lib, name)
+    if address == 0 { fail Missing.Symbol }
+    address
+}
+
+priv fn supported(codec: u32, util: u32, apple: bool = false) -> bool {
+    if apple { return codec == 0x3f1864 && util == 0x3d1364 }
+    codec == (61 << 16 | 19 << 8 | 101) && util == (59 << 16 | 39 << 8 | 100)
+}
+
+priv fn resolve(c: u64, u: u64, apple: bool) -> Api needs { CodecSys } fails { Missing } {
+    let version = symbol(u, c"avutil_version")?
+    if version != symbol(c, c"avutil_version")? || !supported(CodecSys.version(symbol(c, c"avcodec_version")?), CodecSys.version(version), apple) {
+        fail Missing.Unsupported
+    }
+    // av_version_info returns static text. Allow a distribution suffix such as -0+deb13u1.
+    let release = CodecSys.alloc(symbol(u, c"av_version_info")?)
+    if release == 0 { fail Missing.Unsupported }
+    if apple {
+        if CodecSys.av_compare(release, c"9.1", 4) != 0 { fail Missing.Unsupported }
+    } else {
+        if CodecSys.av_compare(release, c"7.1.6", 5) != 0 { fail Missing.Unsupported }
+        if CodecSys.av_compare(release + 5, c"", 1) != 0 && CodecSys.av_compare(release + 5, c"-", 1) != 0 { fail Missing.Unsupported }
+    }
+    // AVFrame fields that differ between the two checked layouts. See tools/av_layout.py.
+    Api {
+        rate_offset: if apple { 180 } else { 192 }, layout_offset: if apple { 384 } else { 408 }
+        type_offset: if apple { 120 } else { 124 }, duration_offset: if apple { 408 } else { 432 }
+        codec_lib: c, util_lib: u, find_encoder: symbol(c, c"avcodec_find_encoder_by_name")?
+        option_int: symbol(u, c"av_opt_set_int")?
+        context: symbol(c, c"avcodec_alloc_context3")?, free_context: symbol(c, c"avcodec_free_context")?
+        start: symbol(c, c"avcodec_open2")?, send: symbol(c, c"avcodec_send_frame")?, receive: symbol(c, c"avcodec_receive_packet")?
+        parameters: symbol(c, c"avcodec_parameters_alloc")?, free_parameters: symbol(c, c"avcodec_parameters_free")?
+        from_context: symbol(c, c"avcodec_parameters_from_context")?, to_context: symbol(c, c"avcodec_parameters_to_context")?
+        packet: symbol(c, c"av_packet_alloc")?, free_packet: symbol(c, c"av_packet_free")?, unref: symbol(c, c"av_packet_unref")?
+        frame: symbol(u, c"av_frame_alloc")?, free_frame: symbol(u, c"av_frame_free")?, buffer: symbol(u, c"av_frame_get_buffer")?
+        writable: symbol(u, c"av_frame_make_writable")?, layout: symbol(u, c"av_channel_layout_default")?, option: symbol(u, c"av_opt_set")?
+    }
+}
+
+priv fn load_api() -> Option<Api> needs { CodecSys } {
+    let apple = std.os.target() is .MacOs
+    if !apple && !(std.os.target() is .Linux) { return .None }
+    // utsname.machine follows four 256-byte fields on Darwin and four 65-byte fields on Linux.
+    let host = Vec.zeroed_u8(1280)
+    if CodecSys.av_host(mut host) != 0 { return .None }
+    if apple {
+        if host[1024..1030].to_vec() != b"arm64\x00".to_vec() { return .None }
+    } else if host[260..267].to_vec() != b"x86_64\x00".to_vec() { return .None }
+    let c = if apple { CodecSys.av_load(c"/opt/homebrew/opt/ffmpeg/lib/libavcodec.63.dylib", 6) } else { CodecSys.av_load(c"libavcodec.so.61", 2) }
+    if c == 0 { return .None }
+    let u = if apple { CodecSys.av_load(c"/opt/homebrew/opt/ffmpeg/lib/libavutil.61.dylib", 6) } else { CodecSys.av_load(c"libavutil.so.59", 2) }
+    if u != 0 {
+        let found: Option<Api> = try resolve(c, u, apple)
+        if found is .Some(_) { return found }
+        let _ = CodecSys.av_drop(u)
+    }
+    let _ = CodecSys.av_drop(c)
+    .None
+}
+
+priv fn unload_api(a: Api) needs { CodecSys } {
+    let _ = CodecSys.av_drop(a.codec_lib)
+    let _ = CodecSys.av_drop(a.util_lib)
+}

@@ -228,6 +228,9 @@ priv fn prepare_iso(
     for plan in plans {
         let id = plan.source.input
         caps.require_spec(plan.spec) catch { error => {
+            if error is .Missing { what } && plan.spec.acceleration != .Software {
+                fail input_error(id, "encoder_unsupported: this FFmpeg lacks ${what}")
+            }
             if error is .Missing { .. } && !caps.has_encoder(plan.spec.encoder) {
                 fail input_error(id, "encoder_unsupported: this FFmpeg has no working ${plan.spec.encoder.name()} encoder")
             }

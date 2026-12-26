@@ -1,0 +1,184 @@
+namespace freemix.av
+
+priv fn have_video() -> bool needs { CodecSys, std.sys.Env, std.test.Asserts } {
+    let required = std.sys.Env.var_non_empty("FM_REQUIRE_FFMPEG") is .Some(_)
+    let .Some(a) = load_api() else {
+        assert !required
+        return false
+    }
+    defer unload_api(a)
+    let found = CodecSys.encoder(a.find_encoder, c"libvpx") != 0
+    assert found || !required
+    found
+}
+
+test "Video off declines and VP8 limits precede all size arithmetic" {
+    provide { Video.Off } {
+        assert Video.open_vp8(640, 360, 30, 500_000) is .None
+        assert Video.offer(1, 0, false, b"") == .Failed
+        assert Video.poll(1) is .Failed
+        assert !Video.work()
+        Video.close(1)
+    }
+    let q = VideoSize { width: 1920, height: 1920, rate: 60, bitrate: 4_000_000 }
+    assert valid_video(q)
+    q.width = 0xffff_ffff_ffff_ffff
+    assert !valid_video(q)
+    q.width = 17
+    assert !valid_video(q)
+    q.width = 16
+    q.rate = 0
+    assert !valid_video(q)
+    q.rate = 1
+    q.bitrate = 49_999
+    assert !valid_video(q)
+}
+
+test "VP8 closing during work retires the checked out encoder and discards the late packet" {
+    let size = VideoSize { width: 16, height: 16, rate: 30, bitrate: 100_000 }
+    let bank = VideoBank {}
+    let e = Encoder { ctx: 0, frame: 0, packet: 0 }
+    bank.rows.push(VideoRow { id: 1, size, idle: .Some(e) })
+    assert queue_video(mut bank, 1, 0, false, Vec.zeroed_u8(384)) == .Accepted
+    let .Some(job) = next_video(mut bank) else { assert false; return }
+    assert job.input.force
+    assert queue_video(mut bank, 1, 1, false, Vec.zeroed_u8(384)) == .Accepted
+    assert check_offer(bank, 1, 2, 384) == .Full
+    assert next_video(mut bank) is .None
+    assert remove_video(mut bank, 1) is .None
+    assert !finish_video(mut bank, job, .Packet { pts_ms: 0, keyframe: true, bytes: [0] })
+    assert poll_video(mut bank, 1) is .Failed
+    assert next_video(mut bank) is .None
+}
+
+test "VP8 writes every row of all three padded FFmpeg planes without borrowing the source" {
+    provide { std.Unsafe } { provide { CodecSys, VideoSys, std.sys.SystemEnv } {
+        if !have_video() { return }
+        let .Some(a) = load_api() else { assert false; return }
+        defer unload_api(a)
+        let q = VideoSize { width: 66, height: 50, rate: 30, bitrate: 250_000 }
+        let .Some(e) = create_video(a, q) else { assert false; return }
+        defer destroy(a, e)
+        let src = Vec.zeroed_u8(4950)
+        for i in 0..src.len() { src[i] = (i % 251).to_u8() }
+        assert !video_copy(e.frame, q, src[0..4949])
+        assert video_copy(e.frame, q, src)
+        let offset: u64 = 0
+        for plane in 0..3 {
+            let w: u64 = if plane == 0 { 66 } else { 33 }
+            let h: u64 = if plane == 0 { 50 } else { 25 }
+            let stride = video_word(e.frame + VP_STRIDE + plane * 4)
+            let base = pointer(e.frame + VP_DATA + plane * 8)
+            assert stride > w
+            for row in 0..h {
+                let line = Vec.zeroed_u8(w)
+                let _ = CodecSys.av_read(mut line, base + row * stride, w)
+                assert line == src[offset..offset + w].to_vec()
+                offset += w
+            }
+        }
+        assert offset == src.len()
+    } }
+}
+
+test "VP8 worker and caller see the same queue and packet" {
+    provide { std.Unsafe } { provide { CodecSys, VideoSys, std.sys.SystemEnv, std.os.Libc, std.tasks.PoolTasks } {
+        if !have_video() { return }
+        provide { Video.Live } {
+            let .Some(id) = Video.open_vp8(640, 360, 30, 500_000) else { assert false; return }
+            let pixels = Vec.zeroed_u8(640 * 360 * 3 / 2)
+            assert Video.offer(id, 42, false, pixels) == .Accepted
+            let worked = scope {
+                let worker = fork { Video.work() }
+                match std.tasks.Task.join(move worker) { .Ok(ok) => ok, .Err(_) => false }
+            }
+            assert worked
+            let result = Video.poll(id)
+            Video.close(id)
+            assert result is .Packet { pts_ms: 42, keyframe: true, .. }
+        }
+    } }
+}
+
+test "VP8 live preserves exact timestamps, two frame backpressure, forced keys and session isolation" {
+    provide { std.Unsafe } { provide { CodecSys, VideoSys, std.sys.SystemEnv } {
+        provide { Video.Live } {
+            if !have_video() { return }
+            let .Some(id) = Video.open_vp8(66, 50, 30, 250_000) else { assert false; return }
+            let .Some(other) = Video.open_vp8(66, 50, 30, 250_000) else { assert false; return }
+            let pixels = Vec.zeroed_u8(4950)
+            assert Video.offer(id, 0, false, pixels[0..4949]) == .Failed
+            assert Video.offer(id, 0, false, pixels) == .Accepted
+            assert Video.offer(id, 0, false, pixels) == .Failed
+            assert Video.offer(id, 33, false, pixels) == .Accepted
+            assert Video.offer(id, 67, true, pixels) == .Full
+            assert Video.offer(other, 17, false, pixels) == .Accepted
+            assert Video.poll(id) is .Pending
+            assert Video.work()
+            assert Video.work()
+            assert Video.work()
+            assert !Video.work()
+            assert Video.offer(id, 67, true, pixels) == .Full
+            let .Packet { pts_ms: t, keyframe: key, bytes: data } = Video.poll(id) else { assert false; return }
+            assert t == 0 && key && data.len() > 10
+            assert data[6] == 66 && data[7] == 0 && data[8] == 50 && data[9] == 0
+            assert Video.offer(id, 67, true, pixels) == .Accepted
+            assert Video.work()
+            let .Packet { pts_ms: second, keyframe: intra, .. } = Video.poll(id) else { assert false; return }
+            assert second == 33 && !intra
+            let .Packet { pts_ms: third, keyframe: forced, .. } = Video.poll(id) else { assert false; return }
+            assert third == 67 && forced
+            assert Video.poll(id) is .Pending
+            assert Video.offer(id, 100, false, pixels) == .Accepted
+            Video.close(id)
+            Video.close(id)
+            assert !Video.work()
+            assert Video.poll(id) is .Failed
+            let .Some(fresh) = Video.open_vp8(66, 50, 30, 250_000) else { assert false; return }
+            assert fresh != id && Video.poll(fresh) is .Pending
+            let .Packet { pts_ms: stamp, keyframe: first, .. } = Video.poll(other) else { assert false; return }
+            assert stamp == 17 && first
+            // Teardown owns both remaining encoders.
+        }
+    } }
+}
+
+test "VP8 1080p rate after missing draws" {
+    provide { std.Unsafe } { provide { CodecSys, VideoSys, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if !have_video() { return }
+        provide { Video.Live } {
+            let results: Vec<u64> = []
+            let pixels = Vec.zeroed_u8(1920 * 1080 * 3 / 2)
+            for block in 0..(pixels.len() / 16) { std.simd.u8x16.splat(128).store(mut pixels, block * 16) }
+            // Identical changing 16x8 luma tiles. The second run misses one
+            // draw every ten pictures. Neither run depends on a wall clock.
+            for gap in 0..2 {
+                let .Some(id) = Video.open_vp8(1920, 1080, 30, 4_000_000) else { assert false; return }
+                let total: u64 = 0
+                let seed: u64 = 17
+                for i in 0..120 {
+                    for tile in 0..16200 {
+                        seed = (1664525 * seed + 1013904223) % 4294967296
+                        let value = std.simd.u8x16.splat((64 + (seed >> 25)).to_u8())
+                        let pos = tile / 120 * 8 * 1920 + tile % 120 * 16
+                        for row in 0..8 { value.store(mut pixels, pos + row * 1920) }
+                    }
+                    let pts = 12345 + (i + gap * (i / 10)) * 1000 / 30
+                    assert Video.offer(id, pts, false, pixels) == .Accepted
+                    assert Video.work()
+                    let .Packet { pts_ms, bytes, .. } = Video.poll(id) else { assert false; return }
+                    assert pts_ms == pts
+                    if i >= 30 { total += bytes.len() } // discard one second of startup
+                }
+                Video.close(id)
+                let bps = total * 8 / 3
+                std.sys.Stdio.eprintln("1080p VP8 gap=${gap}: ${bps} bits per 30 pictures")
+                results.push(bps)
+            }
+            // Allow encoder variation, but no extra bit budget after a gap.
+            assert results[0] >= 3_000_000 && results[0] <= 5_000_000
+            assert results[1] >= 3_000_000 && results[1] <= 5_000_000
+            assert results[1] * 10 <= results[0] * 11
+        }
+    } }
+}

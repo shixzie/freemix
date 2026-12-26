@@ -189,7 +189,7 @@ priv fn recorder_format_status(spec: freemix.live_sink.SinkSpec) -> Option<Recor
     .Some(RecorderFormatStatus {
         width, height, source_width: spec.width, source_height: spec.height, fit
         codec: match spec.encoder.codec() { .H264 => "h264", .Hevc => "hevc" }
-        encoder: spec.encoder.name()
+        encoder: selected_encoder_name(spec)
         container: match container { .Mp4 => "mp4", .Mkv => "mkv" }
         video_kbps: spec.video_kbps, audio_kbps: spec.audio_kbps, wav: wav.is_some()
         depth: if spec.deep.is_some() { .Some(10) } else { .None }

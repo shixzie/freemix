@@ -24,6 +24,10 @@ test "replay: saved intent cannot grant cameras, store access or an overlapping 
         std.sys.Fs.make_dir_all(exports)?
         let .Some(c) = replay_config(opt, p)? else { assert false; return }
         assert c.store.cameras == [replay_camera(1), replay_camera(2)].to_vec()
+        assert c.export.acceleration == .Software
+        let accelerated = opt_serve(["serve", root.clone(), "--port", "8151", "--native-media", "--video-encoder=qsv",
+            "--allow-replay", "1", "--allow-replay", "2", "--replay-dir", store.clone(), "--replay-export-dir", exports.clone()])?
+        assert replay_config(accelerated, p)? is .Some(a) && a.export.acceleration == .Qsv
         assert c.recording == .Some([replay_camera(2)].to_vec()) && c.minimum_free_bytes == SPACE_FLOOR
         assert c.store.dir == std.sys.Fs.resolve(store)? && c.store.max_bytes == 33_554_432
         assert c.store.segment_bytes == 8_388_608 && c.store.max_age_ns == 600_000_000_000

@@ -3,7 +3,7 @@ namespace freemixd_main
 /// Statistics run in every daemon; only the webhook and saved rules need the
 /// operator's file. The workers outlive the show, so its last alert is still tried
 /// once, which a receiver that is gone can delay by ten seconds at most.
-priv fn serve_statistics(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { freemix.live_sink.RecordDesk, Vetting, SocialDesk,
+priv fn serve_statistics(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk, Vetting, SocialDesk,
     freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, std.sys.TlsRoots, std.sys.Dns,

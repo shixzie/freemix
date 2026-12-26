@@ -1,6 +1,7 @@
 namespace freemixd_main
 
 priv struct MovieBinding {
+    video_decoder: freemix.live_source.VideoDecoder = .Software
     path: str
     canvas: freemix.live_source.Canvas
     uri: str = ""
@@ -45,7 +46,7 @@ priv fn movie_spec(
     }
     freemix.live_source.SourceSpec {
         input: .Clips { clips: [clip], repeat: settings.end_action == .Loop && growth is .None },
-        video: .Some(binding.canvas), audio: true, paused, audio_stream: playback.selected_audio,
+        video_decoder: binding.video_decoder, video: .Some(binding.canvas), audio: true, paused, audio_stream: playback.selected_audio,
         speed_basis_points: settings.speed_basis_points, mute_at_speed: settings.audio_speed_policy == .Mute,
         growth,
     }

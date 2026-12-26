@@ -10,7 +10,7 @@ priv fn tier(name: str) -> Tier fails { Invalid } {
         "types" | "caps" | "capabilities" | "command" | "model" | "protocol" | "ingress" | "observability" | "plugin_api" | "graph" | "catalog" | "install" | "wasm" | "clock" | "color" | "codemode" => .Foundation
         "audio" | "true_peak" | "video" | "scheduler" | "frame" | "playback" | "compositor" | "timecode_ltc" => .Media
         "gpu" | "metal" | "vulkan" => .Gpu
-        "io" | "adapter" | "network" | "sip" | "codec" | "devices" | "process" | "program_child" | "confine" | "discovery" | "routing" | "live_source" | "sound_port" => .Io
+        "io" | "av" | "adapter" | "network" | "sip" | "codec" | "devices" | "process" | "program_child" | "confine" | "discovery" | "routing" | "live_source" | "sound_port" => .Io
         "animation" | "automation" | "data" | "guest" | "plugins" | "preset" | "ptz" | "record" | "replay" | "script" | "social" | "streamdeck" | "switcher" | "telestrator" | "titles" | "virtualset" => .Feature
         "sim" => .Sim
         "client" => .Client

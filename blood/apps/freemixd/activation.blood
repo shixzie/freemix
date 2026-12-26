@@ -6,6 +6,7 @@ priv struct BoundGrant {
 }
 
 priv struct InputRoster {
+    video_decoder: freemix.live_source.VideoDecoder = .Software
     root: str = ""
     canvas: Option<freemix.live_source.Canvas> = .None
     generation: u64 = 0

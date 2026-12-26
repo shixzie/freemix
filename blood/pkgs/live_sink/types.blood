@@ -82,6 +82,8 @@ pub struct SinkSpec {
     pub fps_num: u64
     pub fps_den: u64
     pub encoder: SinkEncoder = .X264
+    /// The two legacy VideoToolbox encoder choices still request VideoToolbox explicitly.
+    pub acceleration: SinkAcceleration = .Software
     /// Encodes another size than `width` x `height`.
     pub picture: Option<SinkPicture> = .None
     /// Encodes 10 bits. `push` then takes P010 in this colour and not RGBA8; see `SinkDeep`.
@@ -284,6 +286,8 @@ pub struct SinkReport {
 /// What the installed FFmpeg can do.
 @derive(Eq, Show)
 pub struct SinkCaps {
+    /// Successful encoder trials, in preference order. Listings alone never enter this list.
+    pub hardware: Vec<SinkHardware> = []
     pub version: str
     pub x264: bool
     pub videotoolbox: bool
@@ -318,6 +322,8 @@ pub struct SinkCaps {
 @derive(Eq, Show)
 pub struct SinkConfig {
     pub ffmpeg: str = "ffmpeg"
+    /// DRM render minor used for both the VAAPI trial and all later opens.
+    pub vaapi_render_node: u64 = 128
     pub secret_dir: Option<str> = .None
 }
 
@@ -443,6 +449,7 @@ pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
     if spec.width % 2 != 0 || spec.height % 2 != 0 { bad("width and height must be even")? }
     check_picture(spec)?
     check_deep(spec)?
+    check_acceleration(spec)?
     check_rung(spec)?
     if spec.low_latency && (!(spec.target is .Hls { .. }) || spec.rung.is_some() || spec.tracks.is_some() || spec.deep.is_some() || spec.encoder.codec() != .H264) {
         bad("low latency needs an HLS target of its own with H.264 in 8 bits and one stereo track")?

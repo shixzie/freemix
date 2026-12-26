@@ -25,7 +25,7 @@ priv fn approve_publishers(launch: RtmpPublishLaunch, relay: Option<RelayLaunch>
 
 /// RTMP gets its own socket table. It needs no OMT inputs, names or discovery
 /// grants. Until the project confirms the approved sources no socket opens.
-priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay: Option<RelayLaunch>) -> u8 needs { freemix.live_sink.RecordDesk, Vetting, SurfaceBook, Admissions,
+priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay: Option<RelayLaunch>) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk, Vetting, SurfaceBook, Admissions,
     freemix.live_source.KitFeeds, MidiSystem, SocialDesk, StatisticsDesk, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, freemix.capture_node.RelayGate, freemix.capture_node.RelayLink,

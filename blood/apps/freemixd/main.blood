@@ -45,11 +45,17 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     // macOS ones refuse every call elsewhere.
                     let mac = std.os.target() is .MacOs
                     provide { std.Unsafe, freemix.devices.KitSys, CoreMidiSys } {
-                        provide { freemix.devices.ScreenKit.Mac, freemix.live_source.KitFeeds.Live,
+                        provide { freemix.av.CodecSys, freemix.av.VideoSys, freemix.devices.ScreenKit.Mac, freemix.live_source.KitFeeds.Live,
                             MidiSystem.CoreMidi, freemix.presenter.PresenterSys, freemix.presenter.Stage.Mac(true),
                             freemix.discovery.BonjourSys, freemix.discovery.Responder.System("avahi-publish-service"),
                             freemix.discovery.Discovery.Live } {
-                            provide { KitFeedsWhen(mac), MidiWhen(mac, freemix.raw_midi.RawPlace {}) } { run_with_signals(with_locales(options)) }
+                            provide { freemix.av.Opus.Live, KitFeedsWhen(mac), MidiWhen(mac, freemix.raw_midi.RawPlace {}) } {
+                                if options.guests.rtc is .None || guest_video_command() {
+                                    provide { freemix.av.Video.Off } { run_with_signals(with_locales(options)) }
+                                } else {
+                                    provide { freemix.av.Video.Live } { run_with_signals(with_locales(options)) }
+                                }
+                            }
                         }
                     }
                 }
@@ -59,7 +65,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 
 /// Holds the stop signals before the first worker thread: see stop_signals.blood.
-priv fn run_with_signals(options: DaemonRuntimeOptions) -> u8 needs { freemix.live_sink.RecordDesk,
+priv fn run_with_signals(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk,
     StopForce,
     freemix.live_source.KitFeeds, MidiSystem,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown,
@@ -79,7 +85,7 @@ priv fn run_with_signals(options: DaemonRuntimeOptions) -> u8 needs { freemix.li
 
 /// One device and buffer pool per process. A Mac without a usable device
 /// composites on the CPU, which is settled before anything is served.
-priv fn run_with_renderer(options: DaemonRuntimeOptions) -> u8 needs { freemix.live_sink.RecordDesk,
+priv fn run_with_renderer(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk,
     freemix.live_source.KitFeeds, MidiSystem,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_sink.Volume,
@@ -100,7 +106,7 @@ priv fn run_with_renderer(options: DaemonRuntimeOptions) -> u8 needs { freemix.l
     } }
 }
 
-priv fn run_with_devices(options: DaemonRuntimeOptions) -> u8 needs { freemix.live_sink.RecordDesk,
+priv fn run_with_devices(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk,
     freemix.live_source.KitFeeds, MidiSystem,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_sink.Volume,
@@ -115,7 +121,7 @@ priv fn run_with_devices(options: DaemonRuntimeOptions) -> u8 needs { freemix.li
     }
 }
 
-priv fn run_with_access(options: DaemonRuntimeOptions) -> u8 needs { freemix.live_sink.RecordDesk,
+priv fn run_with_access(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk,
     freemix.live_source.KitFeeds, MidiSystem,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_sink.Volume,
@@ -160,7 +166,7 @@ priv fn run_with_access(options: DaemonRuntimeOptions) -> u8 needs { freemix.liv
     serve_access(options, seed, true)
 }
 
-priv fn serve_access(options: DaemonRuntimeOptions, seed: freemix.web_access.WebAccessSeed, on: bool) -> u8 needs { freemix.live_sink.RecordDesk,
+priv fn serve_access(options: DaemonRuntimeOptions, seed: freemix.web_access.WebAccessSeed, on: bool) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk,
     freemix.live_source.KitFeeds, MidiSystem,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_sink.Volume,
@@ -172,7 +178,7 @@ priv fn serve_access(options: DaemonRuntimeOptions, seed: freemix.web_access.Web
     }
 }
 
-pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { freemix.live_sink.RecordDesk,
+pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk,
     freemix.live_source.KitFeeds, MidiSystem,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, std.sys.TlsRoots, std.sys.Dns,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_sink.Volume,
@@ -206,7 +212,7 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { freemix.live_sink.
     }
 }
 
-priv fn serve_media(options: DaemonRuntimeOptions) -> u8 needs { freemix.live_sink.RecordDesk, Vetting,
+priv fn serve_media(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk, Vetting,
     freemix.live_source.KitFeeds, MidiSystem, freemix.live_source.ScreenFeeds, TlsRotation, WorkerWatch,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, std.sys.TlsRoots, std.sys.Dns,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_sink.Volume,
@@ -262,7 +268,23 @@ priv fn serve_media(options: DaemonRuntimeOptions) -> u8 needs { freemix.live_si
     }
 }
 
-priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { freemix.live_sink.RecordDesk, Vetting, freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
+priv fn check_video_backend(config: freemix.daemon_arguments.DaemonConfig) -> bool needs { freemix.live_sink.Sinks, std.sys.Stdio } {
+    if !config.video_toolbox && video_acceleration(config) == .Software { return true }
+    let caps = freemix.live_sink.Sinks.probe() catch { error => {
+        std.sys.Stdio.eprintln("freemixd: ${sink_error(error)}")
+        return false
+    } }
+    if config.replay_dir.is_some() {
+        let backend = if config.video_toolbox { freemix.live_sink.SinkAcceleration.VideoToolbox } else { video_acceleration(config) }
+        if backend != .Auto && !(caps.hardware.any { h => h.acceleration == backend && h.codec == .H264 && !h.ten }) {
+            std.sys.Stdio.eprintln("freemixd: replay exports require a working ${backend.encoder_name(.H264)} encoder")
+            return false
+        }
+    }
+    true
+}
+
+priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk, Vetting, freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, std.sys.TlsRoots, std.sys.Dns,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
@@ -275,6 +297,8 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
         std.sys.Stdio.eprintln("freemixd: --recover-to-checkpoint requires an existing project.json")
         return 1
     }
+    // Cache FFmpeg device trials before taking the project writer lock.
+    if options.native is .Some(config) && !check_video_backend(config) { return 1 }
     let writer = freemix.persistence.lock_project_writer(options.bundle) catch {
         e => {
             std.sys.Stdio.eprintln("freemixd: project writer lock failed: ${e.message()}")
@@ -342,7 +366,7 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
     } }
 }
 
-priv fn serve_locked(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { freemix.live_sink.RecordDesk, Vetting, SurfaceBook, Admissions,
+priv fn serve_locked(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk, Vetting, SurfaceBook, Admissions,
     freemix.live_source.KitFeeds, MidiSystem, SocialDesk, StatisticsDesk, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds,
@@ -393,7 +417,7 @@ priv fn serve_locked(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
 }
 
 priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay: Option<RelayLaunch>,
-    publishers: RtmpPublishLaunch, own: Vec<u16>, guest_returns: freemix.guest_media.ReturnDesk) -> u8 needs { freemix.live_sink.RecordDesk, Vetting, SurfaceBook, Admissions,
+    publishers: RtmpPublishLaunch, own: Vec<u16>, guest_returns: freemix.guest_media.ReturnDesk) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk, Vetting, SurfaceBook, Admissions,
     freemix.live_source.KitFeeds, MidiSystem, SocialDesk, StatisticsDesk, RtmpTape, RtmpInlets, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, freemix.capture_node.RelayGate, freemix.capture_node.RelayLink,

@@ -1,0 +1,4 @@
+Package {
+    name: "freemix.av"
+    ffi: Ffi { symbols: ["@indirect", "dlopen", "dlsym", "dlclose", "uname", "strncmp", "memcpy", "memmove"] }
+}

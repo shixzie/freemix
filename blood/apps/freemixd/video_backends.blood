@@ -1,0 +1,48 @@
+namespace freemixd_main
+
+priv fn video_acceleration(config: freemix.daemon_arguments.DaemonConfig) -> freemix.live_sink.SinkAcceleration {
+    // The legacy switch selects the VideoToolbox SinkEncoder directly.
+    match config.video_encoder ?? .Software {
+        .Software => .Software, .Auto => .Auto, .VideoToolbox => .VideoToolbox,
+        .Nvenc => .Nvenc, .Qsv => .Qsv, .Vaapi => .Vaapi, .Amf => .Amf,
+    }
+}
+
+priv fn file_decoder(config: freemix.daemon_arguments.DaemonConfig) -> freemix.live_source.VideoDecoder {
+    match config.video_decoder ?? .Software {
+        .Software => .Software, .Auto => .Auto, .VideoToolbox => .VideoToolbox,
+        .Cuda => .Cuda, .Qsv => .Qsv, .Vaapi => .Vaapi, .D3d11va => .D3d11va,
+    }
+}
+
+/// Freeze auto before reporting a destination or starting any of its takes.
+priv fn select_video_encoder(mut slot: Destination, caps: freemix.live_sink.SinkCaps, p: freemix.model.Project)
+    fails { MediaError } {
+    if slot.spec.acceleration == .Auto {
+        let selected = caps.resolve_acceleration(slot.spec) catch { error => fail destination_error(slot.status.id, sink_error(error)) }
+        slot.spec.acceleration = selected
+    }
+    if slot.recorder { slot.status.format = recorder_format_status(slot.spec) }
+    else if slot.status.kind == "stream" {
+        for target in p.stream_targets {
+            if target.id == slot.status.id { slot.status.service = stream_service_status(target, slot.spec) }
+        }
+    }
+}
+
+priv fn selected_encoder_name(spec: freemix.live_sink.SinkSpec) -> str {
+    if spec.acceleration == .Software { return spec.encoder.name() }
+    if spec.acceleration == .Auto { return "auto" }
+    spec.acceleration.encoder_name(spec.encoder.codec())
+}
+
+/// Selection is independent of the feed state: a selected device can still fail to open.
+priv fn decoder_notice(decoder: freemix.live_source.VideoDecoder, fallback: bool) -> Option<str> {
+    if fallback && decoder == .Software { return .Some("decoder_fallback_software") }
+    match decoder {
+        .Software | .Auto => .None,
+        .Cuda => .Some("decoder_selected_cuda"), .Qsv => .Some("decoder_selected_qsv"),
+        .Vaapi => .Some("decoder_selected_vaapi"), .VideoToolbox => .Some("decoder_selected_videotoolbox"),
+        .D3d11va => .Some("decoder_selected_d3d11va"),
+    }
+}

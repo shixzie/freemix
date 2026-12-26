@@ -144,36 +144,25 @@ priv fn audio_header(channels: u64) -> Vec<u8> {
 }
 
 /// FFmpeg's complete argument list. `preset` is the private file's path when the target has secrets.
-priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkError } {
-    if spec.rung is .Some(r) { return rung_args(spec, r)? }
+priv fn sink_args(spec: SinkSpec, preset: Option<str>, node: u64 = 128) -> Vec<str> fails { SinkError } {
+    if spec.rung is .Some(r) { return rung_args(spec, r, node)? }
     let size = "${spec.width}x${spec.height}"
-    let (width, height) = spec.encoded_size()
     let rate = "${spec.fps_num}/${spec.fps_den}"
-    // The longest a forced keyframe interval can be, so the encoder adds none of its own.
-    let gop = (spec.keyframe_s * spec.fps_num + spec.fps_den - 1) / spec.fps_den
     let progress = if spec.recording.is_some() || spec.low_latency { "pipe:2" } else { "pipe:1" }
     let args: Vec<str> = [
         "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", progress, "-stats_period", "0.5", "-y",
+    ]
+    add_device(mut args, spec.acceleration, node)
+    add(mut args, [
         "-f", "rawvideo", "-pixel_format", raw_format(spec), "-video_size", size,
         "-framerate", rate.clone(), "-probesize", RAW_PROBE, "-i", "pipe:0",
         "-f", "wav", "-ignore_length", "1", "-max_size", "${AUDIO_PACKET_SAMPLES * 4 * sink_audio_channels(spec.tracks)}",
         "-probesize", RAW_PROBE, "-i", "pipe:3",
-    ]
+    ])
     if preset is .Some(p) { add(mut args, ["-fpre", p.clone()]) }
     add(mut args, ["-map", "0:v:0", "-map", "1:a:0"])
     if spec.tracks is .Some(tracks) { add_track_maps(mut args, tracks) }
-    add(mut args, [
-        "-vf",
-        picture_filter(spec),
-        "-s", "${width}x${height}", "-pix_fmt", coded_format(spec), "-r", rate, "-fps_mode", "cfr",
-    ])
-    add_encoder(mut args, spec)
-    add_deep_tags(mut args, spec)
-    add(mut args, [
-        "-b:v", "${spec.video_kbps}k", "-maxrate:v", "${spec.video_kbps}k",
-        "-bufsize:v", "${if spec.target is .Srt { .. } { srt_burst_kbits(spec) } else { spec.video_kbps * 2 }}k", "-g", "${gop}",
-        "-force_key_frames", "expr:gte(t,n_forced*${spec.keyframe_s})",
-    ])
+    add_video(mut args, spec, rate)
     if spec.tracks is .Some(tracks) { add_track_codecs(mut args, tracks, spec.audio_kbps) } else {
         add(mut args, ["-c:a", "aac", "-b:a", "${spec.audio_kbps}k", "-ar", "48000", "-ac", "2"])
     }
@@ -183,6 +172,19 @@ priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkE
     }
     add_target(mut args, spec)?
     args
+}
+
+priv fn add_video(mut args: Vec<str>, spec: SinkSpec, rate: str) {
+    let gop = (spec.keyframe_s * spec.fps_num + spec.fps_den - 1) / spec.fps_den
+    add_video_filter(mut args, spec)
+    add(mut args, ["-r", rate.clone(), "-fps_mode", "cfr"])
+    add_video_encoder(mut args, spec)
+    add_deep_tags(mut args, spec)
+    add(mut args, [
+        "-b:v", "${spec.video_kbps}k", "-maxrate:v", "${spec.video_kbps}k",
+        "-bufsize:v", "${if spec.target is .Srt { .. } { srt_burst_kbits(spec) } else { spec.video_kbps * 2 }}k", "-g", "${gop}",
+        "-force_key_frames", "expr:gte(t,n_forced*${spec.keyframe_s})",
+    ])
 }
 
 /// The end of stderr as text, without a first line cut in half and with every secret replaced.

@@ -364,8 +364,28 @@ class Guest:
         for what in share:
             self.share(what)
         wait("the studio can be reached", 15, lambda: not self.page.run("document.getElementById('connect').disabled"))
+        # A layout change can move the button between measuring it and pressing.
+        # Observe the trusted event itself, independently of WebRTC succeeding.
+        self.page.run("""(() => {
+            globalThis.__connectHit = false;
+            document.addEventListener('click', e => {
+                if (e.isTrusted && e.target.closest('#connect')) globalThis.__connectHit = true;
+            }, true);
+            return true;
+        })()""")
         self.page.press("#connect")
-        wait(self.name + " is connected", 20, lambda: any(line["guest"]["slot"] == self.slot for line in self.lines()), 0.2)
+        try:
+            wait(self.name + " is connected", 20, lambda: any(line["guest"]["slot"] == self.slot for line in self.lines()), 0.2)
+        except Failed as why:
+            # Do not print the invitation, descriptions or ICE addresses.
+            trace = self.page.safe("""({
+                clicked: globalThis.__connectHit,
+                peers: __peers.length,
+                state: __peers.at(-1)?.connectionState || 'none',
+                ice: __peers.at(-1)?.iceConnectionState || 'none',
+                responses: __asked.slice(-5).map(row => row[0])
+            })""")
+            raise Failed("%s; connect: %s" % (why, trace)) from why
         s.cli("talk", "bind", self.slot, input_id, "--guest", self.id)
         self.input = input_id
 

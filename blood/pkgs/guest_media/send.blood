@@ -14,6 +14,10 @@ pub struct Outgoing {
 
 pub struct VoiceOut {
     priv codec: Codec
+    priv mode: VoiceMode = .Child
+    priv direct: Option<freemix.av.OpusId> = .None
+    priv reset: bool = false
+    priv pcm: Vec<u8> = []
     priv samples: u64
     /// Of this run of the encoder: what went in and came out, and up to where it is not to be sent.
     priv given: u64 = 0
@@ -45,53 +49,99 @@ pub fn VoiceOut.new() -> VoiceOut {
 
 /// Interleaved stereo at 48 kHz. Dropped while no encoder runs.
 pub fn VoiceOut.give(mut v: VoiceOut, now_ms: u64, samples: [f32]) -> () {
+    if samples.len == 0 || samples.len % 2 != 0 || v.codec.closed { return }
+    if v.direct is .Some(_) {
+        if samples.len > (VOICE_QUEUE_BYTES - v.pcm.len()) / 2 {
+            v.codec.overruns += 1
+            return
+        }
+    } else if v.codec.id is .None { return }
     let b = std.bytes.Bytes.with_capacity(samples.len * 2)
     for x in samples {
         let held = if x > 1.0 { 1.0 } else if x < -1.0 { -1.0 } else { x }
         b.push_u16_le(((held * 32_767.0).to_i32() & 0xffff).to_u16())
     }
-    if codec_offer(mut v.codec, now_ms, b.view_of()) { v.given += samples.len / 2 }
+    if v.direct is .Some(_) {
+        v.pcm.push_bytes(b.view_of())
+    } else if !codec_offer(mut v.codec, now_ms, b.view_of()) { return }
+    v.given += samples.len / 2
 }
 
 pub fn VoiceOut.pump(mut v: VoiceOut, now_ms: u64) -> Vec<Outgoing> needs { freemix.process.Processes, std.sys.Env } {
+    provide { ChildVoice } { voice_pump(mut v, now_ms) }
+}
+
+priv fn voice_pump(mut v: VoiceOut, now_ms: u64) -> Vec<Outgoing> needs { freemix.av.Opus, freemix.process.Processes, std.sys.Env } {
+    if v.codec.closed { return [] }
+    if !(v.mode is .Child) && (v.direct is .None || v.reset) {
+        if v.reset { voice_release(mut v) }
+        v.reset = false
+        v.direct = freemix.av.Opus.open()
+        if v.direct is .Some(_) && v.codec.run == 0 { v.codec.run = 1 }
+    }
+    let out: Vec<Outgoing> = []
+    let session = v.direct
+    if session is .Some(id) {
+        voice_direct(mut v, id, mut out)
+        if v.direct is .Some(_) { return out }
+    }
+    if v.mode is .Native {
+        v.codec.problem = "required native guest Opus encoder unavailable or failed"
+        voice_close(mut v)
+        return out
+    }
+    // No library or a failed session: stay on the supervised child for this call.
+    // Hand off only unconsumed PCM, including a partial frame. Keep the RTP clock.
+    v.mode = .Child
     if codec_start(mut v.codec, now_ms) {
+        if v.samples == 0 { v.late = .None }
         v.given = 0
         v.coded = 0
         v.skip = 0
         let _ = codec_offer(mut v.codec, now_ms, wav_header().view_of())
         v.codec.owed_ms = .None
+        if !v.pcm.is_empty() && codec_offer(mut v.codec, now_ms, v.pcm.view_of()) { v.given = v.pcm.len() / 4 }
     }
+    if !v.pcm.is_empty() { v.pcm = [] }
     codec_pump(mut v.codec, now_ms)
-    let out: Vec<Outgoing> = []
-    let good = try {
-        while read_ogg(mut v.codec.out)? is .Some(packet) {
-            let long = freemix.network.opus_samples(packet.view_of()) ?? 960
-            // What gathered while the first encoder started is late already, and the guest would hear everything after
-            // it as late as that. The stream begins where the present is.
-            let late = v.late ?? v.given.saturating_sub(VOICE_START_BEHIND)
-            v.late = .Some(late)
-            if v.samples == 0 && v.coded + long <= late {
-                v.coded += long
-                continue
-            }
-            let heard = v.skip == 0 || v.coded >= v.skip + VOICE_BEHIND
-            // Nothing in its place would have the guest's player make up sound for it.
-            let payload = if heard || long != 960 { packet.clone() } else { SILENT_PACKET.to_vec() }
-            if heard || long == 960 { out.push(Outgoing { timestamp: (v.samples & 0xffff_ffff).to_u32(), marker: v.samples == 0, payload }) }
-            v.samples += long
-            v.coded += long
-        }
-        true
-    } catch { _ => false }
-    if !good { codec_fail(mut v.codec, now_ms) }
+    if (try voice_packets(mut v, mut out)).is_err() { codec_fail(mut v.codec, now_ms) }
     if out.len() > MAX_ENCODED { out.drop_front(out.len() - MAX_ENCODED) }
     out
 }
 
-/// Has silence sent for what is on its way through the encoder. It runs on: a new one would need a tenth of a second, and the
+priv fn voice_packets(mut v: VoiceOut, mut out: Vec<Outgoing>) fails { BadStream } {
+    while read_ogg(mut v.codec.out)? is .Some(packet) {
+        let long = freemix.network.opus_samples(packet.view_of()) ?? 960
+        // What gathered while the first encoder started is late already, and the guest would hear everything after
+        // it as late as that. The stream begins where the present is.
+        let late = v.late ?? v.given.saturating_sub(VOICE_START_BEHIND)
+        v.late = .Some(late)
+        if v.samples == 0 && v.coded + long <= late {
+            v.coded += long
+            continue
+        }
+        let heard = v.skip == 0 || v.coded >= v.skip + VOICE_BEHIND
+        // Nothing in its place would have the guest's player make up sound for it.
+        let payload = if heard || long != 960 { packet.clone() } else { SILENT_PACKET.to_vec() }
+        voice_emit(mut v, mut out, long, move payload)
+    }
+}
+
+/// Has silence sent for what is on its way through the encoder. The child runs on: a new one would need a tenth of a second, and the
 /// guest's player takes such a hole for a bad line and holds everything back from then on.
-pub fn VoiceOut.flush(mut v: VoiceOut) { v.skip = v.given }
-pub fn VoiceOut.close(mut v: VoiceOut) -> () needs { freemix.process.Processes } { codec_close(mut v.codec) }
+pub fn VoiceOut.flush(mut v: VoiceOut) {
+    v.skip = v.given
+    if v.direct is .Some(_) {
+        // Preserve even a partial frame's position but erase its content before
+        // any possible handoff. Discard the encoder's lookahead on the worker.
+        for byte in mut v.pcm { byte = 0 }
+        v.reset = true
+    }
+}
+
+pub fn VoiceOut.close(mut v: VoiceOut) -> () needs { freemix.process.Processes } {
+    provide { ChildVoice } { voice_close(mut v) }
+}
 
 /// What the caller gives as pictures.
 @derive(Copy, Eq, Show)

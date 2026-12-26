@@ -144,14 +144,33 @@ priv fn guest_rtc_reach(launch: GuestLaunch) -> freemix.guest_media.RtcReach nee
     move reach
 }
 
+priv fn guest_video_command() -> bool needs { std.sys.Env } {
+    // Direct VP8 is opt-in until it meets the eight-guest return budget.
+    std.sys.Env.var("FM_GUEST_VIDEO_ENCODER") != .Some("native")
+}
+
 /// Encodes the return pictures for all of them.
 priv fn guest_returns_worker(ending: std.sync.Atomic<bool>)
-    needs { freemix.guest_media.GuestReturns, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } {
-    provide { freemix.process.Processes.Posix } { freemix.guest_media.guest_returns_serve(ending) }
+    needs { freemix.av.Video, freemix.guest_media.GuestReturns, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.tasks.Tasks } {
+    provide { freemix.process.Processes.Posix } {
+        if guest_video_command() {
+            freemix.guest_media.guest_returns_serve(ending)
+        } else {
+            scope {
+                let encoder = fork {
+                    while !ending.load(.Acquire) {
+                        if !freemix.av.Video.work() { std.sys.Clock.sleep(std.time.millis(1)) }
+                    }
+                }
+                freemix.guest_media.guest_video_serve(ending)
+                let _ = std.tasks.Task.join(move encoder)
+            }
+        }
+    }
 }
 
 priv fn guest_rtc_worker(raw: i32, launch: GuestLaunch, ending: std.sync.Atomic<bool>)
-    needs { freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } {
+    needs { freemix.av.Opus, freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } {
     let fd: std.os.Fd = std.os.from_raw(raw)
     provide { freemix.process.Processes.Posix } {
         freemix.guest_media.guest_rtc_serve(move fd, guest_rtc_place(launch.rtc ?? ""), guest_rtc_reach(launch), ending)
