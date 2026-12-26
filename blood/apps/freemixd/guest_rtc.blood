@@ -177,10 +177,11 @@ priv fn guest_rtc_worker(raw: i32, launch: GuestLaunch, ending: std.sync.Atomic<
     needs { std.tasks.Tasks, freemix.av.Opus, freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } {
     let fd: std.os.Fd = std.os.from_raw(raw)
     if launch.device is .Some(home) {
+        let native = std.sys.Env.var("FM_GUEST_VT_NATIVE") == .Some("1")
         scope {
             let device = fork {
                 provide { freemix.process.Processes.Posix } {
-                    let _ = freemix.guest_media.guest_device_owner(desk, home, ending)
+                    let _ = freemix.guest_media.guest_device_owner(desk, home, ending, native)
                 }
             }
             provide { freemix.process.Processes.Posix } {

@@ -240,10 +240,11 @@ test "RTC pair: connected local peer with optional software and VideoToolbox ret
                 let .Some(out) = std.sys.Env.var_non_empty("FM_PAIRED_OUT") else { assert false; return }
                 assert path.starts_with("/") && out.starts_with("/") && !std.sys.Fs.exists("${out}/received.h264")?
                 let home = paired_home(path)
+                let native = std.sys.Env.var("FM_GUEST_VT_NATIVE") == .Some("1")
                 let ending = std.sync.Atomic.new(false)
                 provide { std.Unsafe } { provide { freemix.av.CodecSys, freemix.av.VideoSys } { provide { freemix.av.Video.Live } { scope {
                     let owner = fork {
-                        provide { freemix.process.Processes.Posix } { guest_device_owner(desk, home, ending) }
+                        provide { freemix.process.Processes.Posix } { guest_device_owner(desk, home, ending, native) }
                     }
                     let soft = fork {
                         provide { std.sys.Env.Snapshot, freemix.process.Processes.Posix } { paired_software(desk, ending) }

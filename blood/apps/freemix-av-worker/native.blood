@@ -1,0 +1,287 @@
+namespace freemix_av_worker
+
+@derive(Copy)
+@repr(C)
+priv struct MacTime { value: i64, scale: i32, flags: u32, epoch: i64 }
+
+@target(os: "macos")
+pub shareable extern service Mac {
+    priv fn create(a: u64, w: i32, h: i32, codec: u32, spec: u64, attrs: u64, allocator: u64, callback: u64, ref: u64, @ptr mut out: [u64]) -> i32 = "VTCompressionSessionCreate";
+    priv fn set(s: u64, name: u64, value: u64) -> i32 = "VTSessionSetProperty";
+    priv fn prepare(s: u64) -> i32 = "VTCompressionSessionPrepareToEncodeFrames";
+    priv fn encode(s: u64, image: u64, move pts: MacTime, move duration: MacTime, props: u64, ref: u64, flags: u64) -> i32 = "VTCompressionSessionEncodeFrame";
+    priv fn complete(s: u64, move pts: MacTime) -> i32 = "VTCompressionSessionCompleteFrames";
+    priv fn stop(s: u64) = "VTCompressionSessionInvalidate";
+    priv fn queue(a: u64, count: i32, @ptr mut out: [u64]) -> i32 = "CMSimpleQueueCreate";
+    priv fn put(q: u64, value: u64) -> i32 = "CMSimpleQueueEnqueue";
+    priv fn get(q: u64) -> u64 = "CMSimpleQueueDequeue";
+    priv fn retain(v: u64) -> u64 = "CFRetain";
+    priv fn drop(v: u64) = "CFRelease";
+    priv fn dict(a: u64, capacity: i64, keys: u64, values: u64) -> u64 = "CFDictionaryCreateMutable";
+    priv fn insert(d: u64, k: u64, v: u64) = "CFDictionarySetValue";
+    priv fn number(a: u64, kind: i64, @ptr v: [i64]) -> u64 = "CFNumberCreate";
+    priv fn array(a: u64, @ptr values: [u64], count: i64, callbacks: u64) -> u64 = "CFArrayCreate";
+    priv fn find(image: u64, key: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn copy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memmove";
+    priv fn send(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy";
+    priv fn pixel(a: u64, w: u64, h: u64, format: u32, attrs: u64, @ptr mut out: [u64]) -> i32 = "CVPixelBufferCreate";
+    priv fn lock(p: u64, flags: u64) -> i32 = "CVPixelBufferLockBaseAddress";
+    priv fn unlock(p: u64, flags: u64) -> i32 = "CVPixelBufferUnlockBaseAddress";
+    priv fn base(p: u64, plane: u64) -> u64 = "CVPixelBufferGetBaseAddressOfPlane";
+    priv fn stride(p: u64, plane: u64) -> u64 = "CVPixelBufferGetBytesPerRowOfPlane";
+    priv fn pts(sample: u64) -> MacTime = "CMSampleBufferGetPresentationTimeStamp";
+    priv fn compare(move a: MacTime, move b: MacTime) -> i32 = "CMTimeCompare";
+    priv fn format(sample: u64) -> u64 = "CMSampleBufferGetFormatDescription";
+    priv fn block(sample: u64) -> u64 = "CMSampleBufferGetDataBuffer";
+    priv fn length(b: u64) -> u64 = "CMBlockBufferGetDataLength";
+    priv fn bytes(b: u64, offset: u64, n: u64, @ptr mut dst: [u8]) -> i32 = "CMBlockBufferCopyDataBytes";
+    priv fn parameter(fmt: u64, i: u64, @ptr mut data: [u64], @ptr mut size: [u64], @ptr mut count: [u64], @ptr mut prefix: [i32]) -> i32 = "CMVideoFormatDescriptionGetH264ParameterSetAtIndex";
+    @c_symbol("fm_mac_packet")
+    priv fn callback() -> std.ffi.CFn<fn(u64, u64, i32, u32, u64) -> ()>;
+}
+
+// VideoToolbox calls from a foreign thread. No Blood heap allocation.
+// One submitted frame at a time; an absent sample fails that frame.
+@target(os: "macos")
+@c_fn("fm_mac_packet")
+pub fn packet(q: u64, _tag: u64, status: i32, flags: u32, sample: u64) {
+    if status != 0 || flags & 2 != 0 || sample == 0 { return }
+    provide { std.Unsafe, Mac } {
+        let _ = Mac.retain(sample)
+        if Mac.put(q, sample) != 0 { Mac.drop(sample) }
+    }
+}
+
+priv fn constant(name: std.ffi.CStr) -> u64 needs { Mac, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let at = Mac.find(0xffff_ffff_ffff_fffe, name)
+    if at == 0 { return 0 }
+    let ptr: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(at)
+    ptr.read()
+}
+
+priv fn property(s: u64, k: std.ffi.CStr, v: u64) -> bool needs { Mac, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return false }
+    let key = constant(k)
+    key != 0 && v != 0 && Mac.set(s, key, v) == 0
+}
+
+priv fn number(s: u64, k: std.ffi.CStr, n: i64) -> bool needs { Mac, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return false }
+    let v = Mac.number(0, 4, [n])
+    if v == 0 { return false }
+    defer Mac.drop(v)
+    property(s, k, v)
+}
+
+priv fn rate_limit(s: u64) -> bool needs { Mac, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return false }
+    let callbacks = Mac.find(0xffff_ffff_ffff_fffe, c"kCFTypeArrayCallBacks")
+    if callbacks == 0 { return false }
+    let bytes = Mac.number(0,4,[312500])
+    if bytes == 0 { return false }
+    defer Mac.drop(bytes)
+    let seconds = Mac.number(0,4,[1])
+    if seconds == 0 { return false }
+    defer Mac.drop(seconds)
+    let pair = Mac.array(0,[bytes,seconds],2,callbacks)
+    if pair == 0 { return false }
+    defer Mac.drop(pair)
+    property(s,c"kVTCompressionPropertyKey_DataRateLimits",pair)
+}
+
+priv fn configure(s: u64) -> bool needs { Mac, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return false }
+    property(s, c"kVTCompressionPropertyKey_RealTime", constant(c"kCFBooleanTrue")) &&
+    property(s, c"kVTCompressionPropertyKey_AllowFrameReordering", constant(c"kCFBooleanFalse")) &&
+    property(s, c"kVTCompressionPropertyKey_ProfileLevel", constant(c"kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel")) &&
+    property(s, c"kVTCompressionPropertyKey_ColorPrimaries", constant(c"kCVImageBufferColorPrimaries_ITU_R_709_2")) &&
+    property(s, c"kVTCompressionPropertyKey_TransferFunction", constant(c"kCVImageBufferTransferFunction_ITU_R_709_2")) &&
+    property(s, c"kVTCompressionPropertyKey_YCbCrMatrix", constant(c"kCVImageBufferYCbCrMatrix_ITU_R_709_2")) &&
+    number(s, c"kVTCompressionPropertyKey_ExpectedFrameRate", 30) &&
+    number(s, c"kVTCompressionPropertyKey_MaxKeyFrameInterval", 300) &&
+    number(s, c"kVTCompressionPropertyKey_AverageBitRate", 2_500_000) && rate_limit(s) && Mac.prepare(s) == 0
+}
+
+priv fn upload(p: u64, src: [u8]) -> bool needs { Mac } {
+    if !(std.os.target() is .MacOs) { return false }
+    if src.len() != PIXELS || Mac.lock(p, 0) != 0 { return false }
+    let copied = copy_planes(p, src)
+    Mac.unlock(p, 0) == 0 && copied
+}
+
+priv fn copy_planes(p: u64, src: [u8]) -> bool needs { Mac } {
+    if !(std.os.target() is .MacOs) { return false }
+    let y = Mac.base(p, 0)
+    let uv = Mac.base(p, 1)
+    let sy = Mac.stride(p, 0)
+    let suv = Mac.stride(p, 1)
+    if y == 0 || uv == 0 || sy < 1280 || suv < 1280 { return false }
+    for j in 0..720 {
+        let _ = Mac.send(y + j * sy, src[j*1280..(j+1)*1280], 1280)
+    }
+    let row = Vec.zeroed_u8(1280)
+    for j in 0..360 {
+        for x in 0..640 {
+            row[x*2] = src[921600+j*640+x]
+            row[x*2+1] = src[1152000+j*640+x]
+        }
+        let _ = Mac.send(uv + j * suv, row, 1280)
+    }
+    true
+}
+
+priv fn parameter_sets(sample: u64) -> Option<Vec<u8>> needs { Mac } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let f = Mac.format(sample)
+    if f == 0 { return .None }
+    let data = [0u64]
+    let size = [0u64]
+    let count = [0u64]
+    let prefix = [0i32]
+    let out: Vec<u8> = []
+    for i in 0..2 {
+        if Mac.parameter(f, i, mut data, mut size, mut count, mut prefix) != 0 || prefix[0] != 4 ||
+            count[0] != 2 || data[0] == 0 || size[0] == 0 || size[0] > 4096 { return .None }
+        let unit = Vec.zeroed_u8(size[0])
+        let _ = Mac.copy(mut unit, data[0], size[0])
+        if (unit[0] & 31).to_u64() != 7+i { return .None }
+        out.push_bytes([0,0,0,1])
+        out.push_bytes(unit)
+    }
+    .Some(move out)
+}
+
+priv fn filler(unit: [u8]) -> bool {
+    if unit.len() < 2 || unit[0] != 12 || unit[unit.len()-1] != 128 { return false }
+    for i in 1..(unit.len()-1) { if unit[i] != 255 { return false } }
+    true
+}
+
+// Convert four-byte AVCC lengths in place. Permit only a validated
+// trailing filler unit; the normal worker packet checks still apply.
+priv fn annex_payload(mut data: [u8]) -> Option<(bool, u64)> {
+    let n = data.len()
+    let i = 0u64
+    let key = false
+    let payload = n
+    while i < n {
+        if n-i < 5 { return .None }
+        let len = std.bytes.load_u32_be(data, i).to_u64()
+        if len == 0 || len > n-i-4 { return .None }
+        if data[i+4] & 31 == 12 {
+            if i+4+len != n || !filler(data[i+4..]) { return .None }
+            payload = i
+            break
+        }
+        if data[i+4] & 31 == 5 { key = true }
+        data[i] = 0
+        data[i+1] = 0
+        data[i+2] = 0
+        data[i+3] = 1
+        i += 4+len
+    }
+    if payload == 0 { return .None }
+    .Some((key, payload))
+}
+
+priv fn emit(sample: u64, draw: Draw, codec: u64) -> bool needs { Mac, std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return false }
+    let b = Mac.block(sample)
+    if b == 0 { return false }
+    let n = Mac.length(b)
+    if n < 6 || n > 524288 { return false }
+    let data = Vec.zeroed_u8(n)
+    if Mac.bytes(b, 0, n, mut data) != 0 { return false }
+    let .Some((key, payload)) = annex_payload(mut data) else { return false }
+    if !key && (draw.force || codec == 0) { return false }
+    let prefix: Vec<u8> = []
+    if key {
+        let .Some(sets) = parameter_sets(sample) else { return false }
+        prefix = move sets
+    }
+    let size = payload+prefix.len()
+    size <= 524288 && write_all(header(PACKET, key, size.to_u32(), draw.pts, codec)) && write_all(prefix) && write_all(data[..payload])
+}
+
+priv fn encode(s: u64, q: u64, props: u64, draw: Draw, index: u64, pixels: [u8]) -> bool needs { Mac, std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return false }
+    let image = [0u64]
+    if Mac.pixel(0,1280,720,0x34323076,0,mut image) != 0 { return false }
+    defer Mac.drop(image[0])
+    if !upload(image[0], pixels) { return false }
+    let ms = index*1000/30
+    let pts = MacTime { value: index.to_i64(), scale: 30, flags: 1, epoch: 0 }
+    let dur = MacTime { value: 1, scale: 30, flags: 1, epoch: 0 }
+    let opts = if draw.force || index == 0 { props } else { 0 }
+    if Mac.encode(s,image[0],pts,dur,opts,0,0) != 0 || !signal(ACCEPTED,draw.pts) { return false }
+    // A numeric completion fence emits this sample without terminating
+    // the session. The parent still enforces all I/O and stop deadlines.
+    if Mac.complete(s,pts) != 0 { return false }
+    let sample = Mac.get(q)
+    if sample == 0 { return false }
+    defer Mac.drop(sample)
+    let actual = Mac.pts(sample)
+    if actual.flags & 29 != 1 || actual.scale <= 0 || Mac.compare(actual, pts) != 0 { return false }
+    emit(sample,draw,ms)
+}
+
+priv fn serve(s: u64, q: u64, force: u64) -> u8 needs { Mac, std.os.Libc } {
+    if !signal(READY,0) { return 5 }
+    let head = Vec.zeroed_u8(HEADER)
+    let pixels = Vec.zeroed_u8(PIXELS)
+    let last: Option<u64> = .None
+    let index = 0u64
+    loop {
+        let used = 0u64
+        while used < HEADER { if !read_part(mut head,mut used,25) { return 6 } }
+        match request(head,last) {
+            .Invalid => return 7
+            .Drain => return if signal(ENDED,0) { 0 } else { 8 }
+            .Frame(draw) => {
+                used = 0
+                while used < PIXELS { if !read_part(mut pixels,mut used,25) { return 9 } }
+                if !encode(s,q,force,draw,index,pixels) { return 10 }
+                last = .Some(draw.pts)
+                index += 1
+            }
+        }
+    }
+}
+
+priv fn release_queue(q: u64) needs { Mac } {
+    if !(std.os.target() is .MacOs) { return }
+    // After invalidation no further callbacks can enqueue. A failed
+    // Accepted write or completion can still leave a retained sample.
+    loop {
+        let sample = Mac.get(q)
+        if sample == 0 { break }
+        Mac.drop(sample)
+    }
+    Mac.drop(q)
+}
+
+priv fn run_native() -> Option<u8> needs { Mac, std.os.Libc, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let q = [0u64]
+    if Mac.queue(0,1,mut q) != 0 { return .None }
+    defer release_queue(q[0])
+    let spec = Mac.dict(0,1,0,0)
+    if spec == 0 { return .None }
+    defer Mac.drop(spec)
+    let force = Mac.dict(0,1,0,0)
+    if force == 0 { return .None }
+    defer Mac.drop(force)
+    let require = constant(c"kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder")
+    let idr = constant(c"kVTEncodeFrameOptionKey_ForceKeyFrame")
+    let yes = constant(c"kCFBooleanTrue")
+    if require == 0 || idr == 0 || yes == 0 { return .None }
+    Mac.insert(spec,require,yes)
+    Mac.insert(force,idr,yes)
+    let ctx = [0u64]
+    if Mac.create(0,1280,720,0x61766331,spec,0,0,Mac.callback().raw(),q[0],mut ctx) != 0 { return .None }
+    defer Mac.drop(ctx[0])
+    defer Mac.stop(ctx[0])
+    if !configure(ctx[0]) { return .None }
+    .Some(if serve(ctx[0],q[0],force) == 0 { 0 } else { 3 })
+}

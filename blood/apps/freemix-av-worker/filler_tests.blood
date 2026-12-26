@@ -1,0 +1,22 @@
+namespace freemix_av_worker
+
+test "Native VT: rewrite lengths and strip only a trailing filler" {
+    let data: Vec<u8> = [0,0,0,2,6,1,0,0,0,2,101,2,0,0,0,3,12,255,128]
+    assert annex_payload(mut data) == .Some((true, 12))
+    assert data[..12].to_vec() == [0,0,0,1,6,1,0,0,0,1,101,2]
+    let delta: Vec<u8> = [0,0,0,2,65,1]
+    assert annex_payload(mut delta) == .Some((false, 6))
+}
+
+test "Native VT: refuse truncation, empty NALs and unexpected padding" {
+    let bad: Vec<Vec<u8>> = [[], [0,0,0], [0,0,0,0,1], [0,0,0,4,1], [0,0,0,2,12,128],
+        [0,0,0,2,12,128,0,0,0,2,1,2], [0,0,0,2,1,3,0,0,0,2,12,0]]
+    for row in mut bad { assert annex_payload(mut row).is_none() }
+}
+
+test "Native VT: only remove a complete filler NAL" {
+    assert filler([12,128])
+    assert filler([12,255,255,128])
+    assert !filler([]) && !filler([12]) && !filler([12,255])
+    assert !filler([12,0,128]) && !filler([44,255,128]) && !filler([1,255,128])
+}

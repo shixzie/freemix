@@ -2,7 +2,20 @@ Package {
     name: "freemix-av-worker"
     src: "."
     entry: "freemix_av_worker.main"
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: [
+            "VTCompressionSessionCreate", "VTCompressionSessionEncodeFrame", "VTCompressionSessionCompleteFrames",
+            "VTCompressionSessionInvalidate", "VTSessionSetProperty", "VTCompressionSessionPrepareToEncodeFrames",
+            "CMSimpleQueueCreate", "CMSimpleQueueEnqueue", "CMSimpleQueueDequeue", "CFRetain", "CFRelease",
+            "CFDictionaryCreateMutable", "CFDictionarySetValue", "CFNumberCreate", "dlsym", "memmove", "memcpy",
+            "CVPixelBufferCreate", "CVPixelBufferLockBaseAddress", "CVPixelBufferUnlockBaseAddress",
+            "CVPixelBufferGetBaseAddressOfPlane", "CVPixelBufferGetBytesPerRowOfPlane",
+            "CMSampleBufferGetPresentationTimeStamp", "CMSampleBufferGetFormatDescription", "CMSampleBufferGetDataBuffer",
+            "CMBlockBufferGetDataLength", "CMBlockBufferCopyDataBytes", "CMVideoFormatDescriptionGetH264ParameterSetAtIndex",
+            "fm_mac_packet", "CFArrayCreate", "CMTimeCompare"
+        ]
+        macos: Link { frameworks: ["CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox"] }
+    }
     deps: [
         Dep { name: "freemix.av", allow_ffi: true }
     ]

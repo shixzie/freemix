@@ -1,5 +1,46 @@
 namespace freemix.guest_media
 
+// Startup can release the initial IDR and a following delta in one RTC
+// turn. Record the worker's actual packet times without changing delivery.
+priv layer PairPackets(log: std.sync.Mutex<Vec<u64>>): VtDesk needs { VtDesk } {
+    fn take(epoch: u64, generation: u64, a: VtAgreement) -> Option<VtWorkerResult> {
+        let result = VtDesk.take(epoch, generation, a)
+        if result is .Some(.Packet { draw_ms, .. }) {
+            log.with { mut times => if times.len() < FMVT_WINDOW { times.push(draw_ms) } }
+        }
+        move result
+    }
+    ..
+}
+
+priv fn paired_turn(mut room: RtcRoom, now: u64, log: std.sync.Mutex<Vec<u64>>) -> Vec<freemix.network.WebrtcSend>
+    needs { GuestRtc, GuestReturns, VtDesk, freemix.process.Processes, freemix.guest.MediaLinks, std.sys.Env } {
+    provide { ChildVoice, PairPackets(log) } { room_step(mut room, now, .Child) }
+}
+
+priv fn paired_release(move log: std.sync.Mutex<Vec<u64>>) { let _ = std.sync.Mutex.into_inner(move log) }
+
+// Refuse mixed or ambiguous batches. Each timestamp must also match the
+// independently received RTP frame and its decoded ordinal in av_paired.
+priv fn paired_batch(room: RtcRoom, times: [u64], count: u64, start: u64, mut previous: u64)
+    needs { std.test.Asserts, std.sys.Stdio } {
+    let .Some(d) = room.device.delivery else { assert false; return }
+    let owner = d.window.state.active
+    assert count > 1 && count == times.len() && count <= FMVT_WINDOW
+    assert owner != 0 && room.seats[0].call.device_route && d.window.state.candidate == owner
+    let seat = room.seats[0].back[0]
+    assert d.window.state.last_ms == .Some(times[count-1]) && seat.draw_ms == times[count-1]
+    assert seat.stamp() == seat.draw_ms && seat.shown() == .Some(d.agreement.key)
+    for at in times {
+        assert at > previous && at >= start && at >= d.window.state.first_ms
+        previous = at
+        let frame = ((at - start) * 30 + 29) / 1000
+        assert start + frame * 1000 / 30 == at
+        let stamp = (at * 90) & 0xffff_ffff
+        std.sys.Stdio.eprintln("paired commit stamp=${stamp} frame=${frame} owner=${owner} rate=${d.agreement.key.step.bitrate_bps}")
+    }
+}
+
 priv fn paired_delivery(mut room: RtcRoom, mut peer: PairReceiver, desk: ReturnDesk, viewer: ReturnViewer)
     needs { std.test.Asserts, std.sys.Clock, std.sys.Env, std.sys.Stdio, GuestRtc, GuestReturns, VtDesk,
         freemix.process.Processes, freemix.guest.MediaLinks }
@@ -20,6 +61,8 @@ priv fn paired_delivery(mut room: RtcRoom, mut peer: PairReceiver, desk: ReturnD
     let requested_ms = 0u64
     let epoch = 0u64
     let rates: Vec<u64> = []
+    let log = std.sync.Mutex.new<Vec<u64>>([])
+    defer paired_release(move log)
     while rtc_now() < start + 14_000 {
         let now = rtc_now()
         if now >= report {
@@ -27,20 +70,22 @@ priv fn paired_delivery(mut room: RtcRoom, mut peer: PairReceiver, desk: ReturnD
             report = now + 250
         }
         let admitted = room.seats[0].call.shared_out
-        let sends = provide { ChildVoice } { room_step(mut room, now, .Child) }
+        let sends = paired_turn(mut room, now, log)
+        let times = log.with { mut entries => std.mem.replace(mut entries, []) }
         assert room.len() == 1 && room.seats[0].call.connected()
-        // This probe observes state at turn boundaries. Refuse ambiguous
-        // attribution if more than one admission took place in this turn.
-        assert room.seats[0].call.shared_out <= admitted + 1
+        let count = room.seats[0].call.shared_out - admitted
         if room.seats[0].back[0].wanted() is .Some(key) && !rates.contains(key.step.bitrate_bps) {
             rates.push(key.step.bitrate_bps)
         }
         if hardware > 0 && !revoked { assert room.seats[0].call.device_route && room.device.epoch == epoch }
-        paired_commit(room, start, mut previous)
+        if count > 1 { paired_batch(room, times.view_of(), count, start, mut previous) }
+        else { paired_commit(room, start, mut previous) }
         let before = peer.frames
         pair_consume(mut peer, sends)?
         if peer.frames > before {
-            assert peer.frames == before + 1
+            if peer.frames > before + 1 {
+                assert !requested && room.seats[0].call.device_route && peer.frames <= before + FMVT_WINDOW
+            }
             let owner = 0u64
             let revision = 0u64
             if room.device.delivery is .Some(d) {
@@ -52,7 +97,7 @@ priv fn paired_delivery(mut room: RtcRoom, mut peer: PairReceiver, desk: ReturnD
                 if owner > 0 {
                     if hardware == 0 { epoch = room.device.epoch }
                     assert epoch == owner && !revoked
-                    hardware += 1
+                    hardware += peer.frames - before
                     if !requested && hardware >= 8 && peer.last_key != peer.timestamp {
                         prior_revision = revision
                         requested_ms = rtc_now()
@@ -73,6 +118,7 @@ priv fn paired_delivery(mut room: RtcRoom, mut peer: PairReceiver, desk: ReturnD
                         std.sys.Stdio.eprintln("paired revoked at=${at}")
                     }
                 } else if revoked {
+                    assert peer.frames == before + 1
                     assert room.device.epoch > epoch && room.seats[0].back[0].draw_epoch == room.device.epoch
                     if fallback == 0 { assert peer.last_key == peer.timestamp }
                     fallback += 1

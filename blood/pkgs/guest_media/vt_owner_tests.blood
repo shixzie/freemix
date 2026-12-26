@@ -1,5 +1,14 @@
 namespace freemix.guest_media
 
+test "FMVT owner: only an explicit Mac opt-in reaches the child" {
+    assert fmvt_env(false).is_empty()
+    if std.os.target() is .MacOs {
+        assert fmvt_env(true) == ["FM_GUEST_VT_NATIVE=1"]
+    } else {
+        assert fmvt_env(true).is_empty()
+    }
+}
+
 priv fn vt_test_done(move state: std.sync.Mutex<ReturnBoard>) {
     let _ = std.sync.Mutex.into_inner(move state)
 }

@@ -99,6 +99,12 @@ priv fn execute() -> u8 needs { freemix.av.H264Vt, std.os.Libc, std.sys.Clock, s
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env } {
     if !std.os.args().is_empty() { return 2 }
+    if std.os.target() is .MacOs && std.sys.Env.var("FM_GUEST_VT_NATIVE") == .Some("1") {
+        let result = provide { std.Unsafe, std.os.Libc, Mac } { run_native() }
+        // Only a setup refusal may fall through. Never start a second
+        // session once a Ready byte could have reached the supervisor.
+        if result is .Some(status) { return status }
+    }
     provide { std.Unsafe, std.os.Libc, std.tasks.PoolTasks } {
         provide { freemix.av.CodecSys, freemix.av.VideoSys } {
             provide { freemix.av.H264Vt.Live } { execute() }

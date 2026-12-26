@@ -256,23 +256,28 @@ priv fn fmvt_expired(r: VtWorkerRun, now: u64) -> bool {
     false
 }
 
-priv fn fmvt_start(own: Option<str>, generation: u64) -> VtWorkerStream
+// The child never inherits the daemon's process environment.
+priv fn fmvt_env(native: bool) -> Vec<str> {
+    if native && std.os.target() is .MacOs { ["FM_GUEST_VT_NATIVE=1"] } else { [] }
+}
+
+priv fn fmvt_start(own: Option<str>, generation: u64, native: bool = false) -> VtWorkerStream
     needs { freemix.process.Processes, std.sys.Clock } fails { freemix.process.ProcError, VtWorkerFault } {
     let .Some(dir) = own else { fail VtWorkerFault.Location }
     if !dir.starts_with("/") { fail VtWorkerFault.Location }
     let opened = std.sys.Clock.now()
     let id = freemix.process.Processes.start(freemix.process.ProcSpec {
         program: freemix.install.beside(dir, "freemix-av-worker"),
-        stdin: true, stdout: true, stderr_limit: 4096, cwd: .Some("/"), env: .Some([]),
+        stdin: true, stdout: true, stderr_limit: 4096, cwd: .Some("/"), env: .Some(fmvt_env(native)),
     })?
     VtWorkerStream { generation, run: VtWorkerRun { id, opened, reply: Vec.zeroed_u8(FMVT_HEAD) } }
 }
 
 /// Dedicated owner only. Use a fresh generation for every start, including
 /// resets. Start does not wait for Ready. No executable path argument.
-pub fn VtWorkerStream.start(home: freemix.install.Installation, generation: u64) -> VtWorkerStream
+pub fn VtWorkerStream.start(home: freemix.install.Installation, generation: u64, native: bool = false) -> VtWorkerStream
     needs { freemix.process.Processes, std.sys.Clock } fails { freemix.process.ProcError, VtWorkerFault } {
-    fmvt_start(home.folder(), generation)?
+    fmvt_start(home.folder(), generation, native)?
 }
 
 /// Consumes every input. Both Queued and local Full advance the draw clock;

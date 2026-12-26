@@ -997,6 +997,21 @@ encoder remains running for fallback and for viewers sharing the same
 return, including phones. A hardware keyframe has 120 ms to replace the
 software picture after admission. Worker startup has its own deadline.
 
+For direct Apple VideoToolbox completion, also set `FM_GUEST_VT_NATIVE=1`.
+This switch alone leaves software selected. The worker tries FFmpeg's
+VideoToolbox encoder if native setup fails before Ready. Once Ready has
+been sent, a worker failure requires a new generation and software recovery.
+The native encoder requests 2.5 Mb/s average and a 312,500-byte one-second
+data rate limit. Measure the actual stream including parameter sets.
+
+Run `python3 tools/av_worker.py "$DB/freemix-av-worker" "$NATIVE_OUT" --native`
+on a Mac with a fresh output directory. After the 90-frame test this checks
+900 numbered pictures, waiting for each packet before sending another input.
+It verifies sparse draw timestamps, the separate codec clock, forced IDRs,
+independent decoding and clean drain. It reports the overall rate and rolling
+30-frame rates. For a connected trial, add `FM_GUEST_VT_NATIVE=1` to the
+`FM_RTC_PAIR=videotoolbox` command above.
+
 For an offline handover check, use the managed capture above, a new
 output directory and a fresh compiler store:
 

@@ -1,10 +1,14 @@
 """Check pipe failures and one hardware capture with a trusted local worker."""
-import hashlib, pathlib, struct, subprocess, sys, threading, time
+import hashlib, os, pathlib, runpy, struct, subprocess, sys, threading, time
 import av_probe
 
-if not __debug__ or len(sys.argv) != 3:
-    sys.exit("usage: python3 tools/av_worker.py WORKER NEW_OUTPUT_DIRECTORY (assertions required)")
-exe, out = (pathlib.Path(arg).resolve() for arg in sys.argv[1:])
+native = sys.argv[3:] == ['--native']
+if not __debug__ or (len(sys.argv) != 3 and not native):
+    sys.exit("usage: python3 tools/av_worker.py WORKER NEW_OUTPUT_DIRECTORY [--native] (assertions required)")
+exe, out = (pathlib.Path(arg).resolve() for arg in sys.argv[1:3])
+if native:
+    assert sys.platform == 'darwin'
+    os.environ['FM_GUEST_VT_NATIVE'] = '1'
 out.mkdir(mode=0o700)
 H = struct.Struct('<4sBBHIQQ')
 clock = time.monotonic_ns
@@ -40,6 +44,63 @@ def refusals():
         child = subprocess.run([exe, *args], input=data, capture_output=True, timeout=5)
         assert child.returncode == code and child.stdout == expected, (label, child.returncode, child.stderr[:512])
         print('refused', label)
+
+
+def single_flight():
+    # A pipelined encoder could hide a dependency on the following input.
+    # Use a single outstanding draw, with irregular draw PTS independent of
+    # the accepted-picture clock. Keep only 30 source textures in memory.
+    textures = [frame(i)[81920:] for i in range(30)]
+    rows, keys = [], []
+    stream = out/'single.h264'
+    with subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        timer = threading.Timer(45, child.kill)
+        timer.start()
+        try:
+            assert child.stdout.read(H.size) == H.pack(b'FMVT', 1, 3, 0, 0, 0, 0)
+            start = clock()
+            with stream.open('xb') as capture:
+                for i in range(900):
+                    draw = 77000 + i*1000//30 + 78*(i >= 270) + 137*(i >= 600)
+                    delay = start + (draw-77000)*1000000 - clock()
+                    if delay > 0:
+                        time.sleep(delay/1e9)
+                    force = i % 90 == 0
+                    stripe = b''.join(bytes([220 if i >> k & 1 else 32])*128 for k in range(10))
+                    image = stripe*64 + textures[i % 30]
+                    sent_at = clock()
+                    child.stdin.write(H.pack(b'FMVT', 1, 1, int(force), len(image), draw, 0))
+                    child.stdin.write(image)
+                    child.stdin.flush()
+                    assert child.stdout.read(H.size) == H.pack(b'FMVT', 1, 4, 0, 0, draw, 0)
+                    magic, version, kind, key, n, echo, codec = H.unpack(child.stdout.read(H.size))
+                    assert (magic, version, kind, echo, codec) == (b'FMVT', 1, 6, draw, i*1000//30)
+                    assert 0 < n <= 524288 and key in (0, 1) and (key or not force)
+                    data = child.stdout.read(n)
+                    assert len(data) == n
+                    rows.append((i, draw, codec, key, n, sent_at-start, clock()-sent_at))
+                    if key:
+                        keys.append(i)
+                    capture.write(data)
+            child.stdin.write(H.pack(b'FMVT', 1, 2, 0, 0, 0, 0))
+            child.stdin.close()
+            assert child.stdout.read(H.size) == H.pack(b'FMVT', 1, 7, 0, 0, 0, 0)
+            assert child.stdout.read(1) == b'' and child.wait() == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+            timer.cancel()
+    (out/'single.tsv').write_text(''.join('\t'.join(map(str, row))+'\n' for row in rows))
+    decode = runpy.run_path(str(pathlib.Path(__file__).with_name('av_paired.py')))['decode']
+    data = stream.read_bytes()
+    decode(data, list(range(900)))
+    decode(data, keys, keys_only=True)
+    rates = [sum(row[4] for row in rows[i:i+30])*8 for i in range(871)]
+    times = sorted(row[6] for row in rows)
+    print('single-flight frames', len(rows), 'keys', keys, 'bps', len(data)*8/30,
+          'rolling 30-frame bps min/max', min(rates), max(rates),
+          'reply ms p50/p95/max', times[449]/1e6, times[854]/1e6, times[-1]/1e6)
 
 
 refusals()
@@ -144,3 +205,5 @@ for label, values in [('lateness',[a-i*1000000000//30 for i,a in enumerate(sent)
 path = out/'stream.h264'
 print('Annex B SHA256',hashlib.sha256(path.read_bytes()).hexdigest(),'bps',path.stat().st_size*8/3)
 av_probe.decode(path,packets)
+if native:
+    single_flight()

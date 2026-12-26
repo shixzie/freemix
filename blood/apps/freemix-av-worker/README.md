@@ -1,6 +1,8 @@
 # freemix-av-worker: FMVT v1
 
-One supervised child and fresh pair of anonymous pipes per generation. No arguments or configuration. Trusted local pixels only. Keep identities, generation, permissions, and draw marks in the parent. No socket, file, device or remote input. The existing AV provider loads its local codec libraries. Only its macOS hardware session is allowed.
+One supervised child and fresh pair of anonymous pipes per generation. No arguments. Trusted local pixels only. Keep identities, generation, permissions, and draw marks in the parent. No socket, file, device or remote input. The default AV provider loads its local FFmpeg libraries. Only macOS hardware encoding is allowed.
+
+On macOS the parent can pass `FM_GUEST_VT_NATIVE=1` in an otherwise empty environment. This selects a hardware-only VideoToolbox session with one frame in flight. The worker completes through the submitted frame's exact `index/30` presentation time and verifies the callback timestamp before writing a packet. Draw timestamps and the FMVT millisecond clock are unchanged. If the native session cannot be configured, the worker tries FFmpeg before sending Ready. Any failure after Ready ends this generation.
 
 Every record starts with exactly 28 bytes, little endian, no padding (`<4sBBHIQQ`): literal ASCII `FMVT` at 0, u8 version 1 at 4, u8 kind at 5, u16 flags at 6, u32 following payload bytes at 8, u64 draw PTS in ms at 12, u64 codec PTS in ms at 20. Unused fields and bits MUST be zero.
 
