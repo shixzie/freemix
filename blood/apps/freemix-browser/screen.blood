@@ -1,0 +1,129 @@
+namespace freemix_browser
+
+// The socket and the memory behind `freemix.browser`'s page display. Only this
+// user's Chromium finds the socket, in its private profile. Its pictures are
+// read with `pread` and never mapped: a page that took over Chromium could
+// shrink the file and end this helper.
+
+pub struct RigScreen {
+    listener: i32 = -1
+    port: Option<freemix.devices.PipewirePort> = .None
+    display: freemix.browser.PageDisplay
+    broken: bool = false
+    raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(0)
+}
+
+/// None ends the start with `page_display`, and the page starts again on capture.
+/// What is said here is for the daemon's log: fixed words and the kind of the error.
+pub fn open_screen(plan: freemix.browser.ChromiumPlan) -> Option<RigScreen> needs { std.sys.Fs, std.sys.Unix, std.sys.Stdio } {
+    let .Some(shape) = plan.display else { return .None }
+    // The profile's folder lies in one that only this user can enter.
+    let made = try std.sys.Fs.create_dir_mode(plan.profile(), 0o700)
+    if made is .Err(e) && !(e.kind is .Exists) {
+        std.sys.Stdio.eprintln("freemix-browser: page display: no folder for its socket: ${std.text.show(e.kind)}")
+        return .None
+    }
+    let path = "${plan.profile()}/${freemix.browser.PAGE_DISPLAY}"
+    // A kept profile may hold the last one.
+    if (try std.sys.Fs.remove(path)) is .Err(e) && !(e.kind is .NotFound) { std.sys.Stdio.eprintln("freemix-browser: page display: its old socket stays: ${std.text.show(e.kind)}") }
+    let fd = std.sys.Unix.listen(path, 1) catch {
+        e => {
+            std.sys.Stdio.eprintln("freemix-browser: page display: no socket: ${std.text.show(e.kind)}")
+            return .None
+        }
+    }
+    .Some(RigScreen { listener: std.os.into_raw(move fd), display: freemix.browser.PageDisplay.new(shape) })
+}
+
+priv fn accept_screen(mut s: RigScreen) needs { std.sys.Stdio, std.sys.Unix, std.os.Libc, freemix.devices.PipewireSys } {
+    if s.listener < 0 || !raw_ready(s.listener, std.os.POLLIN, 0) { return }
+    let fd = std.os.from_raw(s.listener)
+    let got = try std.sys.Unix.accept(fd)
+    let _ = std.os.into_raw(move fd)
+    let .Ok(taken) = got else { return }
+    let raw = std.os.into_raw(move taken)
+    s.port = .Some(freemix.devices.pipewire_port(raw) catch {
+        e => {
+            std.sys.Stdio.eprintln("freemix-browser: page display: Chromium's connection cannot be used: ${std.text.show(e)}")
+            s.broken = true
+            freemix.devices.pipewire_close(raw)
+            return
+        }
+    })
+    // One Chromium, one connection.
+    freemix.devices.pipewire_close(s.listener)
+    s.listener = -1
+}
+
+priv fn close_spare(mut s: RigScreen) needs { freemix.devices.PipewireSys } {
+    for fd in s.display.spare { freemix.devices.pipewire_close(fd) }
+    s.display.spare.clear()
+}
+
+/// One turn: takes what Chromium said and answers it.
+priv fn talk_screen(mut s: RigScreen, port: freemix.devices.PipewirePort, draw: bool) -> bool needs { freemix.devices.PipewireSys } {
+    for _ in 0..16 {
+        let bytes: Vec<u8> = []
+        let fds: Vec<i32> = []
+        let got = try port.receive(mut bytes, mut fds)
+        // Its descriptors are kept in any case, and closed with the display.
+        let taken = try freemix.browser.display_take(mut s.display, bytes, fds)
+        if taken.is_err() { return false }
+        match got {
+            .Ok(_) => (),
+            .Err(.Blocked) => break,
+            .Err(_) => return false,
+        }
+    }
+    if draw { freemix.browser.display_ask(mut s.display) }
+    while !s.display.outbox.is_empty() {
+        match (try port.send(s.display.outbox, [])) {
+            .Ok(n) => s.display.outbox.consume(n),
+            .Err(.Blocked) => break,
+            .Err(_) => return false,
+        }
+    }
+    s.display.outbox.len() < 1_048_576
+}
+
+pub fn turn_screen(mut s: RigScreen, draw: bool) -> Option<u64> needs { std.sys.Stdio, std.sys.Unix, std.os.Libc, freemix.devices.PipewireSys } {
+    if s.broken { return .None }
+    if s.port.is_none() { accept_screen(mut s) }
+    if !s.broken && s.port is .Some(port) && !talk_screen(mut s, port, draw) { s.broken = true }
+    close_spare(mut s)
+    if s.broken { .None } else { .Some(s.display.pictures) }
+}
+
+/// The newest picture, once, as straight RGBA. One that cannot be read, or whose file is
+/// shorter than Chromium said, ends the display: the page then goes back to capture.
+pub fn screen_picture(mut s: RigScreen, again: bool) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
+    if again { freemix.browser.display_again(mut s.display) }
+    let .Some(p) = freemix.browser.display_fetch(mut s.display) else { return .None }
+    let size = p.stride * p.height
+    s.raw.clear()
+    let fd = std.os.from_raw(p.fd)
+    let good = true
+    while good && s.raw.len() < size {
+        let n = std.sys.Fs.read_at(fd, p.offset + s.raw.len(), size - s.raw.len(), mut s.raw) catch {
+            e => {
+                std.sys.Stdio.eprintln("freemix-browser: page display: a picture cannot be read: ${std.text.show(e.kind)}")
+                0
+            }
+        }
+        good = n > 0
+    }
+    let _ = std.os.into_raw(move fd)
+    if !good {
+        s.broken = true
+        return .None
+    }
+    .Some(freemix.browser.display_pixels(s.raw, p))
+}
+
+pub fn close_screen(mut s: RigScreen) needs { freemix.devices.PipewireSys } {
+    freemix.browser.display_close(mut s.display)
+    close_spare(mut s)
+    if s.listener >= 0 { freemix.devices.pipewire_close(s.listener) }
+    s.listener = -1
+    if s.port.take() is .Some(port) { port.shut() }
+}

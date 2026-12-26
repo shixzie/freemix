@@ -99,6 +99,7 @@ mem_daemon.sh	-	-	270	-	daemon	check	-
 admit_sources.sh	freemixd,freemix-cli,freemix-omt-probe	-	60	IN-026	network-inputs	check	-
 agent_evaluation.sh	freemixd,freemix-cli	-	30	RC-008	agents	check	-
 audio_patch.sh	freemixd	dbus,pipewire,pipewire-pulse,wireplumber,pulseaudio-utils	30	IN-005,AU-003,AU-010	audio	check	-
+browser_display.sh	freemixd,freemix-cli,freemix-browser	chromium	90	IN-013	browser	check	quiet,chromium
 browser_input.sh	freemixd,freemix-cli,freemix-browser	chromium	50	IN-013	browser	check	quiet,chromium
 browser_memory.sh	freemixd,freemix-cli,freemix-browser	chromium	90	IN-013	browser	check	kernel,chromium
 browser_hostile.sh	freemixd,freemix-cli,freemix-browser	chromium,dbus,pipewire,wireplumber,pulseaudio-utils	870	IN-013	browser	check	quiet,chromium

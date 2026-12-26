@@ -43,7 +43,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         return 25
     }
     let sandbox = ready.sandbox
-    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } {
+    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Unix.Live, freemix.devices.PipewireSys } {
         provide { freemix.process.Processes.Posix } {
             let output = open_output(ready)
             let sound = output.is_some()

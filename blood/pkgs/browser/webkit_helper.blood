@@ -33,6 +33,8 @@ pub enum WebkitEvent {
     Sound { samples: Vec<u8>, end_ns: u64 }
     /// No sound comes any more, until the next `Sound`.
     SoundLost
+    /// Whether the pictures come from a display of the page's own now, and why.
+    Way { own: bool, reason: DisplayReason }
     /// The page's process ended.
     Gone
 }
@@ -333,8 +335,8 @@ priv fn take_order(mut h: WebkitHelper, record: WebkitRecord, now_ms: u64)
         // from the abilities and says that the page is silent.
         if setup.connections == h.ways.holds { fail WebkitExit.Unsupported }
         if h.setup is .Some(before) {
-            // Only its look may change while the helper runs.
-            let same = WebkitSetup { zoom: setup.zoom, css: setup.css.clone(), ..before }
+            // Only its look, and the way it is seen, may change while the helper runs.
+            let same = WebkitSetup { zoom: setup.zoom, css: setup.css.clone(), pin: setup.pin, ..before }
             if same != setup { fail WebkitExit.Protocol }
         }
         WebkitEngine.configure(setup)
@@ -535,6 +537,7 @@ priv fn take_event(mut h: WebkitHelper, event: WebkitEvent, now_ns: u64)
             if wanted && h.stage == .Running && h.visible { sound_records(mut h.outbox, h.generation, samples, end_ns.saturating_sub(h.begun_ns), mut h.sounds) }
         }
         .SoundLost => h.mute = true,
+        .Way { own, reason } => webkit_post(mut h, BROWSER_IN_DISPLAY, webkit_pair(if own { 1 } else { 0 }, display_reason_number(reason))),
         .Gone => {
             if h.stage != .Running { fail WebkitExit.EngineGone }
             leave_page(mut h)

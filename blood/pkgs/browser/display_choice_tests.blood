@@ -1,0 +1,55 @@
+namespace freemix.browser
+
+/// Runs a page for `ms` in turns of 10 ms with so many pictures a second each way.
+priv fn choice_run(mut c: DisplayChoice, mut seen: WayCounts, own: u64, capture: u64, from: u64, ms: u64) -> u64 {
+    let base = seen
+    for i in 0..ms / 10 {
+        let gone = (i + 1) * 10
+        seen = WayCounts { own: base.own + own * gone / 1_000, capture: base.capture + (if choice_captures(c) { capture * gone / 1_000 } else { 0 }) }
+        choice_turn(mut c, seen, 30_000, from + gone)
+    }
+    from + ms
+}
+
+test "display choice: the way with more pictures stays, and a page at rest may use its display" {
+    for (own, capture, wins) in [(30u64, 25u64, true), (30, 30, true), (28, 30, true), (17, 9, true), (0, 0, true), (24, 30, false), (10, 20, false)] {
+        let c = DisplayChoice {}
+        // The first picture of a page at rest.
+        let seen = WayCounts { own: 1, capture: 1 }
+        choice_begin(mut c, 1_000)
+        let now = choice_run(mut c, mut seen, own, capture, 1_000, 4_900)
+        // Until the trial is over the page is seen as it always was.
+        assert !c.own && c.reason == .Trial && choice_captures(c)
+        let _ = choice_run(mut c, mut seen, own, capture, now, 200)
+        assert c.own == wins && choice_captures(c) == !wins && c.reason == (if wins { DisplayReason.AsFast } else { .Slower })
+    }
+    // Nothing at all from the display.
+    let c = DisplayChoice {}
+    let seen = WayCounts {}
+    choice_begin(mut c, 0)
+    let _ = choice_run(mut c, mut seen, 0, 0, 0, 5_100)
+    assert !c.own
+}
+
+test "display choice: a display that falls behind is tried again, at most every five minutes, and a pin ends all trials" {
+    let c = DisplayChoice {}
+    let seen = WayCounts { own: 1, capture: 1 }
+    choice_begin(mut c, 0)
+    let now = choice_run(mut c, mut seen, 30, 30, 0, 5_100)
+    assert c.own
+    // Slow, but the last trial was just now.
+    now = choice_run(mut c, mut seen, 12, 30, now, 290_000)
+    assert c.own && !choice_captures(c)
+    now = choice_run(mut c, mut seen, 12, 30, now, 25_000)
+    assert !c.own && c.reason == .Slower
+    choice_pin(mut c, .Own, now)
+    now = choice_run(mut c, mut seen, 5, 30, now, 400_000)
+    assert c.own && c.reason == .Pinned && !choice_captures(c)
+    choice_pin(mut c, .Capture, now)
+    choice_begin(mut c, now)
+    now = choice_run(mut c, mut seen, 30, 5, now, 20_000)
+    assert !c.own && c.reason == .Pinned
+    choice_pin(mut c, .Auto, now)
+    let _ = choice_run(mut c, mut seen, 30, 5, now, 5_100)
+    assert c.own && c.reason == .AsFast
+}

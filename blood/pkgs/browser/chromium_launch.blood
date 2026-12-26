@@ -16,6 +16,11 @@ pub const BROWSER_ENV_MEMORY: str = "FREEMIX_BROWSER_MEMORY_MIB"
 /// The control group for all pages, where the kernel holds each to its memory.
 pub const BROWSER_ENV_GROUP: str = "FREEMIX_BROWSER_GROUP"
 
+/// `WIDTHxHEIGHT@MILLIHERTZ` gives Chromium a display of its own. Without it, it runs headless.
+pub const BROWSER_ENV_DISPLAY: str = "FREEMIX_BROWSER_DISPLAY"
+/// The display's name in the profile's folder.
+pub const PAGE_DISPLAY: str = "display"
+
 pub const BROWSER_MEMORY_DEFAULT: u64 = 2_048
 pub const BROWSER_MEMORY_LEAST: u64 = 256
 pub const BROWSER_MEMORY_MOST: u64 = 65_536
@@ -44,6 +49,21 @@ pub struct ChromiumPlan {
     pub hosts: Vec<str> = []
     /// The sound server, for a page with sound.
     pub sound: Option<str> = .None
+    pub display: Option<DisplayShape> = .None
+}
+
+pub fn DisplayShape.text(d: DisplayShape) -> str { "${d.width}x${d.height}@${d.millihertz}" }
+
+priv fn display_shape(text: str) -> Option<DisplayShape> {
+    let x = find_byte(text, 120) ?? 0
+    let at = find_byte(text, 64) ?? 0
+    if x == 0 || at < x { return .None }
+    let limits = default_browser_limits()
+    let width = parse_u64_opt(slice_owned(text, 0, x)) ?? 0
+    let height = parse_u64_opt(slice_owned(text, x + 1, at)) ?? 0
+    let millihertz = parse_u64_opt(slice_owned(text, at + 1, text.len())) ?? 0
+    let good = width > 0 && width <= limits.max_width && height > 0 && height <= limits.max_height && millihertz >= 1_000 && millihertz <= 1_000_000
+    if good { .Some(DisplayShape { width, height, millihertz }) } else { .None }
 }
 
 /// Reads the plan from the host's environment. None when it is not one of ours.
@@ -57,12 +77,14 @@ pub fn chromium_plan(value: |str| -> Option<str>) -> Option<ChromiumPlan> {
     plan.hosts = browser_lookup_hosts(value(BROWSER_ENV_HOSTS))
     plan.sound = value(BROWSER_ENV_SOUND)
     plan.group = value(BROWSER_ENV_GROUP) ?? ""
+    let screen = value(BROWSER_ENV_DISPLAY)
+    if screen is .Some(text) { plan.display = display_shape(text) }
     if value(BROWSER_ENV_MEMORY) is .Some(text) { plan.memory_mib = parse_u64_opt(text) ?? 0 }
     let placed = plan.space.starts_with("/") && !plan.space.contains("/../") && plan.input > 0
     let sized = plan.memory_mib >= BROWSER_MEMORY_LEAST && plan.memory_mib <= BROWSER_MEMORY_MOST
     let named = match plan.engine { .Some(path) => path.starts_with("/"), .None => true }
     let grouped = plan.group.is_empty() || page_group_path(plan.group)
-    if placed && sized && named && grouped { .Some(plan) } else { .None }
+    if placed && sized && named && grouped && screen.is_some() == plan.display.is_some() { .Some(plan) } else { .None }
 }
 
 /// One folder per input, named by its number.
@@ -89,7 +111,7 @@ priv const CHROMIUM_SHELL: str = "umask 077; g=$$3; b=$$4; ${GROUP_SHELL}mkdir -
 priv fn chromium_arguments(plan: ChromiumPlan, proxy_port: u16, sound: bool) -> Vec<str> {
     let out: Vec<str> = []
     for word in [
-        "--headless=new", "--remote-debugging-pipe", "--user-data-dir=${plan.profile()}",
+        "--remote-debugging-pipe", "--user-data-dir=${plan.profile()}",
         // All traffic, this machine included, goes through the helper.
         "--proxy-server=socks5://127.0.0.1:${proxy_port}", "--proxy-bypass-list=<-loopback>",
         "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", "--disable-quic",
@@ -102,6 +124,11 @@ priv fn chromium_arguments(plan: ChromiumPlan, proxy_port: u16, sound: bool) -> 
         "--autoplay-policy=no-user-gesture-required", "--hide-scrollbars", "--disable-renderer-backgrounding",
         "--disable-backgrounding-occluded-windows", "--disable-background-timer-throttling",
     ] { out.push(word.clone()) }
+    if plan.display is .Some(d) {
+        for word in ["--ozone-platform=wayland", "--kiosk", "--window-size=${d.width},${d.height}", "--noerrdialogs"] { out.push(word.clone()) }
+        // Its bar about the missing sandbox would be in the picture. The host warns of that itself.
+        if !plan.sandbox { out.push("--test-type") }
+    } else { out.push("--headless=new") }
     // Never on this machine's own loudspeakers.
     if !sound { out.push("--mute-audio") }
     if !plan.sandbox { out.push("--no-sandbox") }
@@ -151,6 +178,7 @@ priv fn chromium_spec(plan: ChromiumPlan, engine: str, proxy_port: u16, cores: s
         "PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", "HOME=${home}", "XDG_CONFIG_HOME=${home}", "XDG_CACHE_HOME=${home}",
         "XDG_RUNTIME_DIR=${home}", "DBUS_SESSION_BUS_ADDRESS=disabled:",
     ]
+    if plan.display.is_some() { env.push("WAYLAND_DISPLAY=${PAGE_DISPLAY}") }
     // Chromium puts a socket there, 46 bytes further down, and a socket's path
     // ends at 107. With a longer one it does not start.
     if home.len() <= 60 { env.push("TMPDIR=${home}") }

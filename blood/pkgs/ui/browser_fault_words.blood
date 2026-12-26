@@ -25,6 +25,7 @@ pub fn browser_fault_words(word: str) -> GuideText {
         "protocol" => guide_text("Its helper and the server did not understand each other.", "Su programa auxiliar y el servidor no se entendieron."),
         "backlog" => guide_text("Its helper and the server could not keep up with each other.", "Su programa auxiliar y el servidor no se siguieron el ritmo."),
         "transport" => guide_text("The connection to its helper broke.", "Se cortó la conexión con su programa auxiliar."),
+        "page_display" => guide_text("Its own display failed, so its pictures are captured now.", "Falló su pantalla propia, así que ahora se capturan sus imágenes."),
         _ => guide_text("It failed for a reason that this program does not know.", "Falló por un motivo que este programa no conoce."),
     }
 }

@@ -2,7 +2,7 @@ namespace freemix.ui
 
 priv fn bdt_row(input: u64) -> freemix.protocol.BrowserPageRow {
     freemix.protocol.BrowserPageRow { input: freemix.protocol.WireInputId { value: input }, generation: 0, page: 2, state: .Live, load_failed: false,
-        interactive: true, audio: true, muted: false, zoom: 100, width: 640, height: 360, back: false, forward: true, away: false }
+        interactive: true, audio: true, muted: false, zoom: 100, width: 640, height: 360, back: false, forward: true, away: false, display: .Own, display_reason: .AsFast }
 }
 
 priv fn bdt_data(role: freemix.protocol.Role) -> BrowserDeskData {
@@ -11,7 +11,7 @@ priv fn bdt_data(role: freemix.protocol.Role) -> BrowserDeskData {
         revision: 5, run: 77, pages: [bdt_row(2), bdt_row(4)] }) }
 }
 
-priv const BDT_ACTS: [BrowserDeskAct; 19] = [.Open, .Save, .Reload, .Back, .Forward, .Home, .Click, .Up, .Down, .Top, .Bottom, .Type, .Enter, .Tab, .Escape, .ZoomOut, .ZoomIn, .Mute, .Forget]
+priv const BDT_ACTS: [BrowserDeskAct; 20] = [.Open, .Save, .Reload, .Back, .Forward, .Home, .Click, .Up, .Down, .Top, .Bottom, .Type, .Enter, .Tab, .Escape, .ZoomOut, .ZoomIn, .Mute, .Forget, .Display]
 
 test "browser control: the desk binds every order to the page on screen and drops typed text once sent" {
     let s = BrowserDeskState {}
@@ -65,6 +65,17 @@ test "browser control: the desk says in two languages why each control is off, b
         assert !browser_desk_off(s, still, .Click).en.is_empty() && !browser_desk_off(s, still, .Mute).en.is_empty() && browser_desk_off(s, still, .Reload).en.is_empty()
         one.pages = [ended]
         let over = BrowserDeskData { status: .Some(one.clone()), ..data.clone() }
+        // Each press asks for the next way. A page that may be transparent has none.
+        let shown = BrowserDeskState {}
+        browser_desk_sync(mut shown, data, 0)
+        assert browser_desk_line(shown, data).en.ends_with(", own display (as many pictures as capture)")
+        let .Some(next) = browser_desk_press(mut shown, data, .Display, 0) else { assert false; return }
+        assert next.work is .Order(o) && o.order == .Display { way: .Own } && o.page.is_none()
+        let clear = bdt_row(2)
+        clear.display = .Capture
+        clear.display_reason = .Transparent
+        one.pages = [clear]
+        assert browser_desk_off(s, BrowserDeskData { status: .Some(one.clone()), ..data.clone() }, .Display).en.contains("transparent")
         let fallen = bdt_row(2)
         fallen.starts_again = 3
         fallen.last_fault = .Some("page_memory")

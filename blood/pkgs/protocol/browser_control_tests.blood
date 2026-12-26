@@ -74,12 +74,19 @@ test "browser control: a status is bounded, has one row per input and holds no a
     let good = BrowserPagesMessage { request_id: "q", server, revision: 4, run: 9, pages: [row.clone()], recent: [entry.clone()] }
     let line = encode_server_line(.BrowserPages(good.clone()))?
     assert decode_server_line(line)? == .BrowserPages(good.clone())
-    assert line.contains("\"away\":false,\"starts_again\":0,\"last_fault\":null}")
+    assert line.contains("\"away\":false,\"display\":\"Capture\",\"display_reason\":\"Transparent\",\"display_pin\":\"Auto\",\"starts_again\":0,\"last_fault\":null}")
     let again = good.clone()
     again.pages[0].starts_again = 2
     again.pages[0].last_fault = .Some("page_memory")
     let told = encode_server_line(.BrowserPages(again.clone()))?
     assert told.contains("\"starts_again\":2,\"last_fault\":\"page_memory\"}") && decode_server_line(told)? == .BrowserPages(again.clone())
+    let seen = good.clone()
+    seen.pages[0].display = .Auto
+    assert (try seen.validate()).is_err()
+    let way = ClientMessage.BrowserControlRequest(bcw_request(.Display { way: .Own }))
+    let sent = encode_client_line(way)?
+    assert sent.contains("Display") && sent.contains("\"Own\"") && decode_client_line(sent)? == way
+    assert BrowserDisplay.from_token("capture") == .Some(.Capture) && BrowserDisplay.from_token("window").is_none()
     for word in ["", "Page memory", "https://a.example/", "a_word_that_is_longer_than_32_bytes"] {
         again.pages[0].last_fault = .Some(word.clone())
         assert (try again.validate()).is_err()
@@ -91,7 +98,7 @@ test "browser control: a status is bounded, has one row per input and holds no a
     let long = good.clone()
     for _ in 0..MAX_BROWSER_LOG { long.recent.push(entry.clone()) }
     for bad in [twice, unlaunched, long] { assert (try bad.validate()).is_err() }
-    for fault in [BrowserFault.Invalid, .NotGranted, .Stale, .NotInteractive, .OutsidePage, .NotRunning, .Busy, .Address, .NoHistory, .NoSound] {
+    for fault in [BrowserFault.Invalid, .NotGranted, .Stale, .NotInteractive, .OutsidePage, .NotRunning, .Busy, .Address, .NoHistory, .NoSound, .NotOpaque] {
         assert !fault.message().is_empty() && fault.retryable() == (fault is .Busy | .NotRunning)
     }
 }

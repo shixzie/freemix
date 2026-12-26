@@ -44,9 +44,15 @@ pub const BROWSER_IN_PONG: u32 = 7
 /// go on either way. Only from a helper that said AUDIO.
 pub const BROWSER_IN_SOUND: u32 = 8
 
+/// Where the pictures come from: u32 (0 capture, 1 a display of the page's own),
+/// then why, u32: 0 transparent, 1 trial, 2 as_fast, 3 slower, 4 failed, 5 pinned, 6 unsupported.
+/// Only from a helper that was given such a display.
+pub const BROWSER_IN_DISPLAY: u32 = 9
+
 /// Host to helper. Width, height, rate num, rate den, zoom percent and flags
 /// (1 transparent, 2 audio, 4 interactive, 8 approval by connection is
-/// accepted) as u32, profile u64, then CSS.
+/// accepted, 16 always the own display, 32 always capture) as u32, profile u64,
+/// then CSS.
 pub const BROWSER_OUT_CONFIGURE: u32 = 1
 /// The URL. Records of earlier generations are stale from here on.
 pub const BROWSER_OUT_NAVIGATE: u32 = 2
@@ -116,7 +122,7 @@ priv fn wire_head(bytes: [u8], pixels: u64, max_url: u64) -> WireHead fails { Br
     let n = wire_u32(mut r)?.to_u64()
     wire_zero(mut r)?
     let ok = match kind {
-        1 | 6 | 7 | 8 => n == 8,
+        1 | 6 | 7 | 8 | 9 => n == 8,
         2 => n == pixels + FRAME_TRAILER,
         3 => n >= AUDIO_HEAD + 8 && n <= AUDIO_HEAD + MAX_BLOCK_FRAMES * 8 && (n - AUDIO_HEAD) % 8 == 0,
         4 => n > ASK_HEAD && n <= ASK_HEAD + max_url + MAX_ASK_ADDRESSES * 17,

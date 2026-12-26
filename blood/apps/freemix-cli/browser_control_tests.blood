@@ -212,16 +212,18 @@ test "browser control: remote orders name the page just read, are sent once and 
 test "browser control: a page that was started again says how often and why, in words" {
     let row = bt_row(2)
     row.starts_again = 2
+    row.display = .Own
+    row.display_reason = .Pinned
     row.last_fault = .Some("start_proxy_slow")
     let status = freemix.protocol.BrowserPagesMessage { request_id: "q", server: freemix.control.ControlConfig.default_server(), revision: 5, run: 77, pages: [row] }
-    assert browser_pages_text(status).contains(" sound restarts=2 last-fault=start_proxy_slow (The network test before the start took too long.)\n")
+    assert browser_pages_text(status).contains(" sound display=own (pinned) restarts=2 last-fault=start_proxy_slow (The network test before the start took too long.)\n")
 }
 
 test "browser control: agent methods declare roles, grants and closed values" {
     let specs = agent_catalogue().filter { s => s.path.starts_with("browser.") }
     let names = specs.map { s => s.path.clone() }
-    for name in ["list", "navigate", "reload", "back", "forward", "click", "scroll", "key", "type", "zoom", "mute", "action", "save"] { assert names.contains("browser.${name}") }
-    assert specs.len() == 13
+    for name in ["list", "navigate", "reload", "back", "forward", "click", "scroll", "key", "type", "zoom", "mute", "display", "action", "save"] { assert names.contains("browser.${name}") }
+    assert specs.len() == 14
     for s in specs {
         let expected = match s.path {
             "browser.list" => (freemix.protocol.Role.Viewer, "inspect"),

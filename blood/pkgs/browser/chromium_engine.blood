@@ -34,6 +34,13 @@ pub service ChromiumLink {
     fn health(page: bool) -> ChromiumHealth
     /// The same for memory alone, often: only the processes `health` last found.
     fn heavy() -> bool
+    /// Whether Chromium is to have a display of its own.
+    fn screened() -> bool
+    /// Moves that display along; with `draw`, Chromium may draw its next picture.
+    /// Answers how many pictures came so far, or None once the display has ended.
+    fn screen(draw: bool) -> Option<u64>
+    /// The display's newest picture as straight RGBA, once. After `again` it counts as new.
+    fn screen_picture(again: bool) -> Option<Vec<u8>>
     /// Whether Chromium said that this system gives it no sandbox.
     fn unconfined() -> bool
     /// Ends the process, within a second, or at once when it was too heavy, and clears its profile unless that is kept.
@@ -49,11 +56,15 @@ pub service ChromiumPixels {
 /// Why Chromium can no longer be used. Each is an exit code of the helper, so
 /// the host can name it.
 @derive(Copy, Eq, Show)
-pub enum ChromiumEnd { Gone, Garbled, Hung, Memory, Sandbox }
+pub enum ChromiumEnd {
+    Gone, Garbled, Hung, Memory, Sandbox
+    /// It did not run with a display of its own.
+    Display
+}
 
 /// The exit codes, which `browser_exit_fault` reads.
 pub fn ChromiumEnd.exit_code(e: ChromiumEnd) -> u8 {
-    match e { .Gone => 20, .Garbled => 21, .Hung => 22, .Memory => 23, .Sandbox => 24 }
+    match e { .Gone => 20, .Garbled => 21, .Hung => 22, .Memory => 23, .Sandbox => 24, .Display => 26 }
 }
 
 priv const CHROMIUM_WORLD: str = "freemix"
@@ -74,6 +85,11 @@ priv const CHROMIUM_RECAST_MS: u64 = 500
 priv const CHROMIUM_REFUSED_MS: u64 = 10
 priv const CHROMIUM_EVENTS: u64 = 4_096
 priv const CHROMIUM_OUTBOX: u64 = 8_388_608
+
+/// Chromium's window must be there by then. The show asks for no picture while a
+/// page loads, but the page must go on, so the display goes on by itself.
+priv const CHROMIUM_WINDOW_MS: u64 = 10_000
+priv const CHROMIUM_IDLE_DRAW_MS: u64 = 50
 
 /// Removes what could open a connection past the proxy, in every frame. The
 /// flags in `chromium_arguments` forbid the same; the test page checks this.
@@ -139,6 +155,19 @@ priv struct ChromiumEngine {
     recast_ms: Option<u64> = .None
     /// Chromium refused to begin them. A late picture of before changes nothing about that.
     refused: bool = false
+    // The page's own display, when it has one.
+    screen: bool = false
+    choice: DisplayChoice = DisplayChoice {}
+    seen: WayCounts = WayCounts {}
+    millihertz: u64 = 0
+    drew_ms: u64 = 0
+    /// A page has come, and its trial is due.
+    came: bool = false
+    /// The display's last picture counts as new once more.
+    again: bool = false
+    /// What the host was last told of the choice.
+    told: Option<(bool, DisplayReason)> = .None
+    begun_ms: u64 = 0
     // Watches.
     probe: Option<u64> = .None
     probe_ms: u64 = 0
@@ -172,10 +201,12 @@ priv fn engine_event(mut e: ChromiumEngine, move event: WebkitEvent) {
 
 priv fn engine_begin(mut e: ChromiumEngine) needs { ChromiumLink } {
     if !ChromiumLink.start() {
-        e.end = .Some(.Gone)
+        e.end = .Some(if ChromiumLink.screened() { .Display } else { .Gone })
         return
     }
     e.started = true
+    e.screen = ChromiumLink.screened()
+    e.begun_ms = ChromiumLink.now_ms()
     // Before any page exists, so that none can load unseen.
     engine_say(mut e, "Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\"},{\"urlPattern\":\"*\",\"resourceType\":\"Document\",\"requestStage\":\"Response\"}]}", "", .Nothing)
     engine_say(mut e, "Browser.setDownloadBehavior", "{\"behavior\":\"deny\"}", "", .Nothing)
@@ -219,9 +250,15 @@ priv fn engine_size(mut e: ChromiumEngine, width: u64, height: u64, zoom: u64 = 
 /// Starts the pictures again, so the next one is whole and new.
 priv fn engine_recast(mut e: ChromiumEngine) {
     if e.casting { engine_tell(mut e, "Page.stopScreencast", "") }
-    e.casting = true
     e.kept.clear()
     e.unacked = .None
+    e.casting = !e.screen || choice_captures(e.choice)
+    if !e.casting {
+        e.recast_ms = .None
+        e.refused = false
+        e.again = true
+        return
+    }
     e.refused = false
     e.recast_ms = .Some(u64.MAX)
     let session = e.session.clone()
@@ -234,7 +271,14 @@ priv fn engine_ack(mut e: ChromiumEngine) {
 
 /// Decodes the kept picture for a waiting request.
 priv fn engine_develop(mut e: ChromiumEngine) needs { ChromiumLink, ChromiumPixels } {
-    if e.asked_ms.is_none() || e.kept.is_empty() { return }
+    if e.kept.is_empty() { return }
+    if e.choice.own {
+        // Only counted, for the trial.
+        e.kept.clear()
+        e.recast_ms = .None
+        return
+    }
+    if e.asked_ms.is_none() { return }
     let png = Vec.zeroed_u8(e.kept.len() / 4 * 3 + 3)
     let n = std.enc.base64_decode_into(e.kept, .Standard, mut png[0..]) catch { _ => 0 }
     e.kept.clear()
@@ -253,6 +297,7 @@ priv fn engine_commit(mut e: ChromiumEngine, page: u64, loaded: bool) {
     e.page = page
     // A request still open is for the page before. This page's only picture must not answer it.
     if e.asked_ms.take().is_some() { engine_event(mut e, .Picture { pixels: .None }) }
+    e.came = e.screen && !e.showing
     engine_recast(mut e)
     engine_event(mut e, .Committed { page })
     if loaded { engine_event(mut e, .Finished { page }) }
@@ -400,6 +445,7 @@ priv fn engine_note(mut e: ChromiumEngine, message: [u8], note: CdpNote) needs {
             e.unacked = .Some(ack)
             e.kept = message[from..to].to_vec()
             e.kept_ms = epoch_ms
+            e.seen.capture += 1
             engine_develop(mut e)
         }
         .Navigated { frame, loader, url } => if frame == e.target { engine_navigated(mut e, loader, url) },
@@ -450,7 +496,7 @@ priv fn engine_read(mut e: ChromiumEngine) needs { ChromiumLink, ChromiumPixels 
             .Blocked => break,
             .Closed => {
                 // The kernel may have ended it before the next look at its memory.
-                e.end = .Some(if ChromiumLink.heavy() { .Memory } else if !e.ready && ChromiumLink.unconfined() { .Sandbox } else { .Gone })
+                e.end = .Some(if ChromiumLink.heavy() { .Memory } else if !e.ready && ChromiumLink.unconfined() { .Sandbox } else if !e.ready && e.screen { .Display } else { .Gone })
                 return
             }
         }
@@ -556,6 +602,39 @@ priv fn engine_again(mut e: ChromiumEngine, now_ms: u64) {
     else if now_ms >= due && e.casting && (e.refused || e.kept.is_empty()) { engine_recast(mut e) }
 }
 
+/// The page's own display: lets it go on, takes its pictures, and settles which
+/// way the page is seen.
+priv fn engine_screen(mut e: ChromiumEngine, now_ms: u64) needs { ChromiumLink } {
+    let idle = now_ms >= e.drew_ms + CHROMIUM_IDLE_DRAW_MS
+    if idle { e.drew_ms = now_ms }
+    let .Some(pictures) = ChromiumLink.screen(idle) else {
+        e.end = .Some(if ChromiumLink.heavy() { .Memory } else { .Display })
+        return
+    }
+    e.seen.own = pictures
+    if pictures == 0 && now_ms >= e.begun_ms + CHROMIUM_WINDOW_MS {
+        e.end = .Some(.Display)
+        return
+    }
+    let before = e.choice
+    if e.came { choice_begin(mut e.choice, now_ms) }
+    e.came = false
+    choice_turn(mut e.choice, e.seen, e.millihertz, now_ms)
+    if choice_captures(before) != choice_captures(e.choice) || before.own != e.choice.own { engine_recast(mut e) }
+    // Until it is configured the helper has not said Ready.
+    if e.millihertz > 0 && e.told != .Some((e.choice.own, e.choice.reason)) {
+        e.told = .Some((e.choice.own, e.choice.reason))
+        engine_event(mut e, .Way { own: e.choice.own, reason: e.choice.reason })
+    }
+    if !e.choice.own || e.asked_ms.is_none() { return }
+    let again = e.again
+    e.again = false
+    if ChromiumLink.screen_picture(again) is .Some(pixels) {
+        e.asked_ms = .None
+        engine_event(mut e, .Straight { pixels: move pixels, drawn_ns: ChromiumLink.then_ns(u64.MAX) })
+    }
+}
+
 priv fn engine_turn(mut e: ChromiumEngine, wait_ms: u64) needs { ChromiumLink, ChromiumPixels } {
     if !e.started || e.end.is_some() { return }
     engine_write(mut e)
@@ -565,6 +644,7 @@ priv fn engine_turn(mut e: ChromiumEngine, wait_ms: u64) needs { ChromiumLink, C
     let now_ms = ChromiumLink.now_ms()
     if e.end.is_none() { engine_watch(mut e, now_ms) }
     engine_again(mut e, now_ms)
+    if e.screen && e.end.is_none() { engine_screen(mut e, now_ms) }
     if e.asked_ms is .Some(since) && now_ms.saturating_sub(since) >= CHROMIUM_STILL_MS {
         // A page at rest sends no pictures.
         e.asked_ms = .None
@@ -589,7 +669,13 @@ priv fn chromium_style_script(css: str) -> str {
     "(()=>{if(window!==window.top)return;const css=${cdp_quote(css)};const put=()=>{const r=document.documentElement;if(!r)return false;let s=document.querySelector('style[data-freemix]');if(!s){s=document.createElement('style');s.setAttribute('data-freemix','');r.append(s)}s.textContent=css;return true};if(!put())new MutationObserver((l,o)=>{if(put())o.disconnect()}).observe(document,{childList:true})})()"
 }
 
-priv fn engine_configure(mut e: ChromiumEngine, setup: WebkitSetup) {
+priv fn engine_configure(mut e: ChromiumEngine, setup: WebkitSetup) needs { ChromiumLink } {
+    e.millihertz = setup.rate_num * 1_000 / setup.rate_den
+    if e.screen {
+        let before = e.choice
+        choice_pin(mut e.choice, setup.pin, ChromiumLink.now_ms())
+        if before != e.choice { engine_recast(mut e) }
+    }
     engine_ground(mut e, setup.transparent)
     engine_size(mut e, setup.width, setup.height, setup.zoom)
     let style = chromium_style_script(setup.css)
@@ -609,6 +695,10 @@ priv fn engine_snapshot(mut e: ChromiumEngine, width: u64, height: u64, now_ms: 
     if width != e.width || height != e.height { return false }
     e.asked_ms = .Some(now_ms)
     // Chromium draws the next one only now, so it is never older than this.
+    if e.screen {
+        e.drew_ms = now_ms
+        let _ = ChromiumLink.screen(true)
+    }
     engine_ack(mut e)
     engine_develop(mut e)
     true

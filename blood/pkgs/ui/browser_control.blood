@@ -13,7 +13,7 @@ priv const BROWSER_DESK_AGAIN_MS: u64 = 4_000
 pub const BROWSER_DESK_WAIT_MS: u64 = 10_000
 
 @derive(Copy, Eq, Show)
-pub enum BrowserDeskAct { Open, Save, Reload, Back, Forward, Home, Click, Up, Down, Top, Bottom, Type, Enter, Tab, Escape, ZoomOut, ZoomIn, Mute, Forget }
+pub enum BrowserDeskAct { Open, Save, Reload, Back, Forward, Home, Click, Up, Down, Top, Bottom, Type, Enter, Tab, Escape, ZoomOut, ZoomIn, Mute, Forget, Display }
 
 /// What the page's session knows. `current` is false until this connection
 /// has read the pages.
@@ -105,6 +105,25 @@ priv fn browser_desk_number(text: str) -> Option<u32> {
 
 priv fn browser_desk_key(key: str) -> freemix.protocol.BrowserOrder { .Key { key: key.clone(), shift: false, control: false, alt: false } }
 
+priv fn browser_desk_zoom(row: freemix.protocol.BrowserPageRow, closer: bool) -> Result<freemix.protocol.BrowserOrder, GuideText> {
+    // The daemon's steps are free. These are the usual ones.
+    let next: u16 = 0
+    for step in [25u16, 50, 75, 90, 100, 110, 125, 150, 200, 300, 400, 500] {
+        if closer && step > row.zoom && next == 0 { next = step }
+        if !closer && step < row.zoom { next = step }
+    }
+    if next == 0 { return .Err(guide_text("The zoom goes no further.", "El zoom no llega a más.")) }
+    .Ok(.Zoom { percent: next })
+}
+
+priv fn browser_desk_way(row: freemix.protocol.BrowserPageRow) -> Result<freemix.protocol.BrowserOrder, GuideText> {
+    if row.display_reason == .Transparent {
+        return .Err(guide_text("This page was approved as possibly transparent, so its pictures are always captured.",
+            "Esta página se aprobó como posiblemente transparente, así que sus imágenes siempre se capturan."))
+    }
+    .Ok(.Display { way: match row.display_pin { .Auto => .Own, .Own => .Capture, .Capture => .Auto } })
+}
+
 priv fn browser_desk_order(s: BrowserDeskState, row: freemix.protocol.BrowserPageRow, act: BrowserDeskAct)
     -> Result<freemix.protocol.BrowserOrder, GuideText> {
     let address = guide_text("Type an address with http:// or https://, without a password, ? or #.", "Escribe una dirección con http:// o https://, sin contraseña, ? ni #.")
@@ -141,20 +160,12 @@ priv fn browser_desk_order(s: BrowserDeskState, row: freemix.protocol.BrowserPag
         .Enter => browser_desk_key("Enter"),
         .Tab => .Action { action: .NextField },
         .Escape => .Action { action: .Dismiss },
-        .ZoomOut | .ZoomIn => {
-            // The daemon's steps are free. These are the usual ones.
-            let next: u16 = 0
-            for step in [25u16, 50, 75, 90, 100, 110, 125, 150, 200, 300, 400, 500] {
-                if act == .ZoomIn && step > row.zoom && next == 0 { next = step }
-                if act == .ZoomOut && step < row.zoom { next = step }
-            }
-            if next == 0 { return .Err(guide_text("The zoom goes no further.", "El zoom no llega a más.")) }
-            .Zoom { percent: next }
-        }
+        .ZoomOut | .ZoomIn => return browser_desk_zoom(row, act == .ZoomIn),
         .Mute => {
             if !row.audio { return .Err(guide_text("This page was approved without sound.", "Esta página se aprobó sin sonido.")) }
             .Mute { muted: !row.muted }
         }
+        .Display => return browser_desk_way(row),
         .Save => return .Err(address),
     })
 }
@@ -282,6 +293,16 @@ pub fn browser_desk_line(s: BrowserDeskState, data: BrowserDeskData) -> GuideTex
     if row.muted {
         en.push(", muted")
         es.push(", sin sonido")
+    }
+    if row.display_reason != .Transparent {
+        let own = row.display == .Own
+        let (en_why, es_why) = match row.display_reason {
+            .Trial => ("being tried", "en prueba"), .AsFast => ("as many pictures as capture", "tantas imágenes como la captura"),
+            .Slower => ("its display was slower", "su pantalla era más lenta"), .Failed => ("its display failed", "su pantalla falló"),
+            .Pinned => ("chosen", "elegido"), .Transparent | .Unsupported => ("no displays here", "aquí no hay pantallas"),
+        }
+        en.push(if own { ", own display (${en_why})" } else { ", captured (${en_why})" })
+        es.push(if own { ", pantalla propia (${es_why})" } else { ", capturada (${es_why})" })
     }
     if row.last_fault is .Some(word) {
         let why = browser_fault_words(word)

@@ -29,6 +29,8 @@ pub struct WebkitSetup {
     pub interactive: bool
     /// The host accepts approval by connection for this page.
     pub connections: bool
+    /// For an engine with a display of its own.
+    pub pin: DisplayPin = .Auto
     pub css: str
 }
 
@@ -93,12 +95,13 @@ priv fn webkit_setup(mut r: std.bytes.Reader) -> WebkitSetup fails { BrowserFaul
     let config = SurfaceConfig.new(freemix.types.VideoDimensions { width, height })
     if width == 0 || height == 0 || (try config.validate(limits)).is_err() { fail BrowserFault.Protocol }
     if rate_num == 0 || rate_den == 0 || rate_num > 1_000_000 || rate_den > 1_000_000 { fail BrowserFault.Protocol }
-    if zoom < 25 || zoom > 500 || flags > 15 { fail BrowserFault.Protocol }
+    if zoom < 25 || zoom > 500 || flags > 47 { fail BrowserFault.Protocol }
     // Parsed again: the helper does not rely on the host having done it.
     if css.len() > 0 && (try CustomCss.parse(css, limits)).is_err() { fail BrowserFault.Protocol }
     WebkitSetup {
         width, height, rate_num, rate_den, zoom, transparent: flags & 1 != 0, audio: flags & 2 != 0,
         interactive: flags & 4 != 0, connections: flags & 8 != 0, css,
+        pin: if flags & 16 != 0 { .Own } else if flags & 32 != 0 { .Capture } else { .Auto },
     }
 }
 

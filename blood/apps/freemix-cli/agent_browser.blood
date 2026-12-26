@@ -30,7 +30,7 @@ priv fn agent_browser_specs(mut out: Vec<AgentSpec>) {
     let y = agent_param("y", .Int { low: 0, high: freemix.protocol.MAX_BROWSER_SIDE.to_i64() - 1 }, "Pixels from the top of the page picture; below its height.")
     let url = agent_param("url", .Text { bytes: 1_024 }, "http or https address with a host. No credentials, query or fragment.")
     let live = "The page is live and may be on air. "
-    out.push(agent_spec("browser.list", "Browser pages approved at launch: run, generation, page, state, size, zoom, sound and history steps, how often a fault made it start again (starts_again) and why it last did (last_fault, kept after it plays again). Never an address or page text.", .Viewer, "inspect", false))
+    out.push(agent_spec("browser.list", "Browser pages approved at launch: run, generation, page, state, size, zoom, sound, history steps, whether the page is drawn on its own display or captured, with the reason, how often a fault made it start again (starts_again) and why it last did (last_fault, kept after it plays again). Never an address or page text.", .Viewer, "inspect", false))
     let rows: Vec<(str, str, Vec<AgentParam>)> = [
         ("navigate", "Open another address inside the page's launch approval, for this run only.", [url.clone()]),
         ("reload", "Load the last opened address again.", []),
@@ -47,6 +47,8 @@ priv fn agent_browser_specs(mut out: Vec<AgentSpec>) {
             agent_param("text", .Text { bytes: freemix.protocol.MAX_BROWSER_TYPED_BYTES }, "Text to type. Never credentials.")]),
         ("zoom", "Set the page zoom for this run.", [agent_param("percent", .Int { low: 25, high: 500 }, "Zoom in percent.")]),
         ("mute", "Silence the page's own sound before the mixer, or restore it.", [agent_param("muted", .Flag, "True silences the page.")]),
+        ("display", "How an opaque page is drawn: auto takes whichever brings more pictures, own keeps a display of its own, capture keeps the screen capture. The page can start again.", [
+            agent_param("way", .Choice(["auto", "own", "capture"]), "auto, own or capture.")]),
         ("action", "A fixed step: home returns to the approved address and zoom; forget clears the page's cookies and storage, which signs it out.", [
             agent_param("name", .Choice(["home", "top", "bottom", "dismiss", "next_field", "previous_field", "forget"]), "Step.")]),
     ]
@@ -80,6 +82,7 @@ priv fn agent_browser_order(method: str, args: std.json.Value) -> freemix.protoc
         "type" => .Text { text: agent_text(args, "text")? },
         "zoom" => .Zoom { percent: agent_int(args, "percent")?.to_u16() },
         "mute" => .Mute { muted: agent_bool(args, "muted")? },
+        "display" => .Display { way: freemix.protocol.BrowserDisplay.from_token(agent_text(args, "way")?) ?? fail agent_bad("way") },
         "action" => .Action { action: freemix.protocol.BrowserAction.from_token(agent_text(args, "name")?) ?? fail agent_bad("name") },
         _ => fail agent_unsupported(),
     }
@@ -120,6 +123,9 @@ priv struct AgentBrowserRow {
     back: bool
     forward: bool
     away: bool
+    /// own or capture, and why.
+    display: str
+    display_reason: str
     starts_again: str
     last_fault: Option<str>
 }
@@ -137,7 +143,8 @@ priv fn agent_browser_reply(id: str, server: freemix.protocol.ServerIdentity, ms
         rows.push(AgentBrowserRow {
             input: "${p.input.value}", generation: "${p.generation}", page: "${p.page}", state: p.state.token(), load_failed: p.load_failed,
             interactive: p.interactive, sound: p.audio, muted: p.muted, zoom: p.zoom, width: p.width, height: p.height,
-            back: p.back, forward: p.forward, away: p.away, starts_again: "${p.starts_again}", last_fault: p.last_fault.clone(),
+            back: p.back, forward: p.forward, away: p.away,
+            display: p.display.token(), display_reason: p.display_reason.token(), starts_again: "${p.starts_again}", last_fault: p.last_fault.clone(),
         })
     }
     .Some(AgentReply { revision: status.revision, data: agent_value(AgentBrowserPages { run: "${status.run}", pages: rows })? })

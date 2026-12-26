@@ -5451,6 +5451,10 @@ implementation). Each part adds its sentence here when it lands.
   refused with both numbers named, also when it holds a word that this version
   does not know.
 - 2.200 is refused.
+- An operator says how an opaque web page is drawn (IN-013): the browser order
+  `display` takes `auto`, `own` or `capture`, and the page's row tells with
+  `display`, `display_reason` and `display_pin` how its pictures come now, why,
+  and what was asked for. A page that may be transparent is always captured.
 - A web page's row in the browser pages message ends with `starts_again`, how
   often a fault made the page's helper start again, and `last_fault`, the word
   of the last reason (`[a-z_]`, 32 bytes at most), kept after the page plays

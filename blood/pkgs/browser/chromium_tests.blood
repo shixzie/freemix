@@ -19,6 +19,13 @@ priv struct ChromeState {
     /// What the page plays next, and whether its output is gone.
     played: Vec<u8> = []
     unheard: bool = false
+    /// Pictures of its own display, and None once that has ended.
+    screen: Option<u64> = .None
+    screened: bool = false
+    drawn: u64 = 0
+    /// The display's picture that waits, and the last one.
+    shown: Vec<u8> = []
+    kept: Vec<u8> = []
 }
 
 priv service Chrome {
@@ -70,6 +77,23 @@ priv layer FakeChrome: ChromiumLink, ChromiumPixels, Chrome {
         }
     }
     fn heavy() -> bool { state.with { s => s.filled } }
+    fn screened() -> bool { state.with { s => s.screened } }
+    fn screen(draw: bool) -> Option<u64> {
+        state.with { mut s =>
+            if draw { s.drawn += 1 }
+            s.screen
+        }
+    }
+    fn screen_picture(again: bool) -> Option<Vec<u8>> {
+        state.with { mut s =>
+            if again && s.shown.is_empty() { s.shown = s.kept.clone() }
+            if s.shown.is_empty() { return Option<Vec<u8>>.None }
+            let picture: Vec<u8> = []
+            std.mem.swap(mut picture, mut s.shown)
+            s.kept = picture.clone()
+            .Some(move picture)
+        }
+    }
     fn unconfined() -> bool { state.with { s => s.complaint } }
     fn end_engine() { state.with { mut s => s.ends += 1 } }
     /// The "picture" is its own pixels.
@@ -275,6 +299,69 @@ test "browser linux: pages commit in order, other windows are closed and dialogs
 
 priv fn cast_frame(data: str, ack: u64) -> str {
     "{\"method\":\"Page.screencastFrame\",\"sessionId\":\"S\",\"params\":{\"data\":\"${data}\",\"metadata\":{\"timestamp\":0.9504},\"sessionId\":${ack}}}"
+}
+
+test "browser linux: a page is captured until its own display has proved no slower, and goes back when it falls behind" {
+    for (own, ends_own) in [(30u64, true), (2, false)] {
+        provide { FakeChrome } { provide { ChromiumEngineLayer } {
+            Chrome.with { mut s =>
+                s.screened = true
+                s.screen = .Some(1)
+            }
+            chrome_ready()
+            let _ = engine_events()
+            let setup = WebkitSetup { width: 2, height: 1, rate_num: 30, rate_den: 1, zoom: 100, transparent: false, audio: false, interactive: true, connections: false, css: "" }
+            WebkitEngine.configure(setup)
+            let _ = chrome_shows("https://a.example/", "L1")
+            assert engine_events().any { e => e == WebkitEvent.Way { own: false, reason: .Trial } }
+            // Its display has pictures, but until the trial ends the show sees the capture.
+            Chrome.with { mut s => s.shown = [1u8, 2, 3, 255, 4, 5, 6, 255].to_vec() }
+            // `chrome_shows` has read the engine's first question whether the page still answers, but not answered it.
+            let asked = told()
+            for id in 1..asked[asked.len() - 1].id + 1 { chrome_says("{\"id\":${id},\"result\":{}}") }
+            let shown = 0u64
+            let stops = 0u64
+            for i in 0..180 {
+                if i % 3 == 0 {
+                    assert WebkitEngine.snapshot(2, 1)
+                    chrome_says(cast_frame("AAAA/wAAAP8=", i + 1))
+                }
+                let n = 1 + (i + 1) * own / 30
+                Chrome.with { mut s => s.screen = .Some(n) }
+                WebkitEngine.turn(33)
+                for e in engine_events() { if e is .Straight { pixels, .. } && pixels[0] == 1 { shown += 1 } }
+                let rows = told()
+                for r in rows { if r.method == "Page.stopScreencast" { stops += 1 } }
+                // A page that does not answer is a hung one.
+                if (rows.any { r => r.method == "Runtime.evaluate" }) { chrome_answers(rows, "Runtime.evaluate", "{}") }
+            }
+            // The display is asked to go on at every wanted picture, whichever way is seen.
+            assert Chrome.look().drawn >= 60
+            if ends_own {
+                assert shown > 0
+                assert stops == 1
+            } else {
+                assert shown == 0
+                assert stops == 0
+            }
+            if !ends_own { return }
+            // A page at rest is there at once after a new pin, and capture begins again whole.
+            setup.pin = .Capture
+            WebkitEngine.configure(setup)
+            WebkitEngine.turn(33)
+            assert told().any { r => r.method == "Page.startScreencast" }
+            assert engine_events().any { e => e == WebkitEvent.Way { own: false, reason: .Pinned } }
+            setup.pin = .Own
+            WebkitEngine.configure(setup)
+            assert WebkitEngine.snapshot(2, 1)
+            WebkitEngine.turn(33)
+            assert engine_events().any { e => e is .Straight { pixels, .. } && pixels[0] == 1 }
+            // A display that ends takes the engine along, so that the host can start it without one.
+            Chrome.with { mut s => s.screen = .None }
+            WebkitEngine.turn(33)
+            assert ChromiumState.ended() == .Some(.Display)
+        } }
+    }
 }
 
 test "browser linux: a picture is taken only when asked for, at the asked size, and never kept as old" {
@@ -512,6 +599,13 @@ test "browser linux: Chromium starts without a port, with its sandbox, and with 
     assert inside.args[4] == "unlimited" && inside.args[5] == "/sys/fs/cgroup/system.slice/freemix.service/pages/input-7" && inside.args[6] == "536870912"
     for word in ["--headless=new", "--remote-debugging-pipe", "--user-data-dir=/show/browser-profiles/input-7", "--proxy-server=socks5://127.0.0.1:4100",
         "--proxy-bypass-list=<-loopback>", "--mute-audio"] { assert spec.args.contains(word) }
+    // With a display of its own it gets a window there, and nothing else changes.
+    let .Some(shown) = plan_with("FREEMIX_BROWSER_DISPLAY", "1280x720@50000") else { assert false; return }
+    let windowed = chromium_start(shown, "/opt/chromium", 4_100, [])
+    for word in ["--ozone-platform=wayland", "--window-size=1280,720", "--proxy-server=socks5://127.0.0.1:4100", "--mute-audio"] { assert windowed.args.contains(word) }
+    assert !windowed.args.contains("--headless=new") && !windowed.args.contains("--no-sandbox") && (windowed.env ?? []).contains("WAYLAND_DISPLAY=display")
+    assert !spec.args.contains("--ozone-platform=wayland") && !((spec.env ?? []).any { row => row.starts_with("WAYLAND_DISPLAY=") })
+    for wrong in ["1280x720", "0x720@50000", "1280x720@1", "x@"] { assert plan_with("FREEMIX_BROWSER_DISPLAY", wrong).is_none() }
     assert !line.contains("--no-sandbox") && !line.contains("remote-debugging-port") && !line.contains("disable-web-security")
     let .Some(env) = spec.env else { assert false; return }
     assert env.contains("HOME=/show/browser-profiles/input-7") && env.contains("DBUS_SESSION_BUS_ADDRESS=disabled:")

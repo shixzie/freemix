@@ -400,6 +400,8 @@ pub enum BrowserAction {
     Forget
     Zoom(u16)
     Mute(bool)
+    /// How an opaque page is seen.
+    Display(freemix.browser.DisplayPin)
 }
 
 @derive(Copy, Eq, Show)
@@ -452,11 +454,12 @@ priv fn act_on_page(mut host: freemix.browser.BrowserIsolates, input: u64, actio
             }
             .Step { forward } => .Ok(host.step(input, forward, now_ms)?),
             .Mute(on) => .Ok(host.mute(input, on)?),
+            .Display(pin) => .Ok(host.pin_display(input, pin, now_ms)?),
         }
     } catch { e => .Err(e) }
     match result {
         .Ok(true) => .None,
-        .Ok(false) => .Some(if action is .Mute(_) { .NoSound } else { .NoHistory }),
+        .Ok(false) => .Some(if action is .Mute(_) { .NoSound } else if action is .Display(_) { .NotOpaque } else { .NoHistory }),
         .Err(e) => .Some(browser_fault(e)),
     }
 }

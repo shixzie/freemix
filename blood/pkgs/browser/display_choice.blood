@@ -1,0 +1,117 @@
+namespace freemix.browser
+
+// Which way a page's pictures come: as Chromium's screencast (capture), or from
+// a display of the page's own. The own one may never be the worse one, so both
+// run side by side for three seconds after a page has come, and the better one
+// stays. Only pages approved as `opaque` have the choice: a display knows no
+// transparency.
+
+/// What the operator wants.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DisplayPin { Auto, Own, Capture }
+
+/// Why the pictures come the way they do.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DisplayReason {
+    /// The page may be transparent.
+    Transparent
+    /// The first look at the page is not over.
+    Trial
+    /// The own display brought no fewer pictures.
+    AsFast
+    /// It brought fewer.
+    Slower
+    /// Chromium did not run with it.
+    Failed
+    Pinned
+    /// Only the helper for Linux has displays.
+    Unsupported
+}
+
+priv fn display_reason_number(r: DisplayReason) -> u64 {
+    for i in 0..DISPLAY_REASONS.len() { if DISPLAY_REASONS[i] == r { return i } }
+    0
+}
+
+/// The numbers in BROWSER_IN_DISPLAY.
+priv const DISPLAY_REASONS: [DisplayReason; 7] = [.Transparent, .Trial, .AsFast, .Slower, .Failed, .Pinned, .Unsupported]
+
+/// A page that has just come is busy with its own start.
+priv const TRIAL_SETTLE_MS: u64 = 2_000
+priv const TRIAL_MS: u64 = 3_000
+/// How often the display is judged by the pictures the show asked for, and how
+/// long a new trial, which costs half a core, must wait after the last.
+priv const DISPLAY_LOOK_MS: u64 = 10_000
+priv const TRIAL_PAUSE_MS: u64 = 300_000
+
+/// Pictures seen so far, both ways.
+@derive(Copy, Eq, Show)
+priv struct WayCounts { own: u64 = 0, capture: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+priv struct DisplayChoice {
+    own: bool = false
+    reason: DisplayReason = .Trial
+    pin: DisplayPin = .Auto
+    /// When the trial began, whether the page has settled since, and what was counted by then.
+    trial_ms: Option<u64> = .None
+    settled: bool = false
+    from: WayCounts = WayCounts {}
+    trial_end_ms: u64 = 0
+    look_ms: u64 = 0
+    looked: u64 = 0
+}
+
+/// Whether capture must run now.
+priv fn choice_captures(c: DisplayChoice) -> bool { !c.own || c.trial_ms.is_some() }
+
+/// A new page is on screen.
+priv fn choice_begin(mut c: DisplayChoice, now_ms: u64) {
+    if c.pin != .Auto { return }
+    c.trial_ms = .Some(now_ms)
+    c.settled = false
+}
+
+priv fn choice_pin(mut c: DisplayChoice, pin: DisplayPin, now_ms: u64) {
+    if c.pin == pin { return }
+    c.pin = pin
+    if pin == .Auto {
+        c.reason = .Trial
+        choice_begin(mut c, now_ms)
+        return
+    }
+    c.trial_ms = .None
+    c.own = pin == .Own
+    c.reason = .Pinned
+}
+
+/// Ends a trial that is over, or begins one for a display that falls behind the
+/// `millihertz` the show asks for.
+priv fn choice_turn(mut c: DisplayChoice, seen: WayCounts, millihertz: u64, now_ms: u64) {
+    let .Some(since) = c.trial_ms else {
+        if c.pin != .Auto || !c.own || now_ms < c.look_ms + DISPLAY_LOOK_MS { return }
+        let got = seen.own.saturating_sub(c.looked)
+        let asked = millihertz * (now_ms - c.look_ms) / 1_000_000
+        c.look_ms = now_ms
+        c.looked = seen.own
+        // One that hardly moves says nothing, and a film of 25 pictures a second is no fault either: the trial tells.
+        if got * 10 < asked * 8 && got * 10 > asked && now_ms >= c.trial_end_ms + TRIAL_PAUSE_MS { choice_begin(mut c, now_ms) }
+        return
+    }
+    if now_ms < since + TRIAL_SETTLE_MS { return }
+    if !c.settled {
+        c.settled = true
+        c.from = seen
+        return
+    }
+    if now_ms < since + TRIAL_SETTLE_MS + TRIAL_MS { return }
+    let own = seen.own.saturating_sub(c.from.own)
+    let capture = seen.capture.saturating_sub(c.from.capture)
+    // A tenth and one picture are chance. A display that never showed anything is no display.
+    c.own = seen.own > 0 && own * 10 + 10 >= capture * 9
+    c.reason = if c.own { .AsFast } else { .Slower }
+    c.trial_ms = .None
+    c.trial_end_ms = now_ms
+    c.look_ms = now_ms
+    c.looked = seen.own
+}

@@ -9892,3 +9892,7 @@ msgstr "أطول مدة انتظار لردّ"
 msgctxt "web.e4c4597df50c"
 msgid "Answers with an unknown outcome"
 msgstr "ردود بنتيجة غير معروفة"
+
+msgctxt "web.915d22906306"
+msgid "Its own display failed, so its pictures are captured now."
+msgstr "تعطلت شاشتها الخاصة، لذلك تُلتقط صورها الآن."

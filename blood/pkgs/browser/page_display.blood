@@ -1,0 +1,425 @@
+namespace freemix.browser
+
+// The one window server that a page's Chromium sees: a Wayland display with one
+// full-screen window and no keyboard, pointer, clipboard or other program. It
+// takes Chromium's pictures as they are, and Chromium draws the next one only
+// after `display_ask`. Pure: `PageDisplay` never uses a descriptor.
+//
+// Chromium is not trusted here. Everything it may keep open has a limit, and
+// whoever reads a picture does so without mapping its file, which can shrink meanwhile.
+
+priv const DISPLAY_OBJECTS: u64 = 4_096
+priv const DISPLAY_POOLS: u64 = 64
+priv const DISPLAY_ASKS: u64 = 256
+priv const DISPLAY_INBOX: u64 = 262_144
+/// Its server names begin here, ours at 0xFF000000; we make no objects.
+priv const DISPLAY_OWN_IDS: u32 = 0xFF00_0000
+
+/// Name, version. A name's number in the registry is its place here plus one.
+priv const DISPLAY_GLOBALS: [(str, u32); 8] = [
+    ("wl_compositor", 4), ("wl_subcompositor", 1), ("wl_shm", 1), ("wl_output", 3), ("wl_seat", 5), ("xdg_wm_base", 3),
+    ("wl_data_device_manager", 3), ("wp_viewporter", 1),
+]
+
+@derive(Copy, Eq, Show)
+priv enum DisplayKind {
+    Display, Registry, Callback, Compositor, Subcompositor, Shm, Pool, Buffer, Surface, Region, Subsurface, Seat, Output, Shell, Positioner,
+    Window, Toplevel, Popup, Clipboard, ClipboardSource, ClipboardDevice, Viewporter, Viewport,
+}
+
+/// Chromium broke the protocol, or a limit.
+@derive(Copy, Eq, Show)
+pub enum DisplayFault { Garbled, Flooded }
+
+@derive(Copy)
+priv struct DisplayPool { id: u32, serial: u64, fd: i32, live: bool }
+
+@derive(Copy)
+priv struct DisplayBuffer { id: u32, picture: DisplayPicture }
+
+/// Where a finished picture lies, in the file `fd`. Nothing about it is checked yet but its shape.
+@derive(Copy, Eq, Show)
+pub struct DisplayPicture {
+    pub fd: i32
+    pub offset: u64
+    pub width: u64
+    pub height: u64
+    pub stride: u64
+    pool: u64
+    buffer: u32
+}
+
+/// The screen that Chromium is told of.
+@derive(Copy, Eq, Show)
+pub struct DisplayShape { pub width: u64, pub height: u64, pub millihertz: u64 }
+
+pub struct PageDisplay {
+    width: u64
+    height: u64
+    millihertz: u64
+    kinds: Map<u32, DisplayKind> = Map.new()
+    inbox: Vec<u8> = []
+    fds: Vec<i32> = []
+    /// For Chromium.
+    pub outbox: Vec<u8> = []
+    pools: Vec<DisplayPool> = []
+    pool_serial: u64 = 0
+    buffers: Vec<DisplayBuffer> = []
+    /// Descriptors that nothing uses any more, for the caller to close.
+    pub spare: Vec<i32> = []
+    /// Which surface each window belongs to, and the one that fills the screen.
+    windows: Vec<(u32, u32)> = []
+    toplevel: u32 = 0
+    shell: u32 = 0
+    main: u32 = 0
+    /// What the next commit of the main surface shows, and what it asks to be told.
+    attached: u32 = 0
+    calls: Vec<(u32, u32)> = []
+    /// Callbacks that wait for the next `display_ask`.
+    due: Vec<u32> = []
+    /// The newest picture. Chromium gets its memory back when the next one comes,
+    /// so that a page at rest can be read again.
+    shown: Option<DisplayPicture> = .None
+    fetched: bool = false
+    pub pictures: u64 = 0
+    serial: u32 = 0
+}
+
+pub fn PageDisplay.new(shape: DisplayShape) -> PageDisplay {
+    let d = PageDisplay { width: shape.width, height: shape.height, millihertz: shape.millihertz }
+    d.kinds.insert(1, .Display)
+    move d
+}
+
+priv fn display_text(mut body: Vec<u8>, text: str) {
+    body.push_u32_le(text.len().to_u32() + 1)
+    body.push_bytes(std.bytes.of_str(text))
+    body.push(0)
+    while body.len() % 4 != 0 { body.push(0) }
+}
+
+priv fn display_say(mut d: PageDisplay, object: u32, event: u32, body: [u8]) {
+    d.outbox.push_u32_le(object)
+    d.outbox.push_u32_le(event | (body.len().to_u32() + 8) << 16)
+    d.outbox.push_bytes(body)
+}
+
+priv fn display_words(mut d: PageDisplay, object: u32, event: u32, words: [u32]) {
+    let body: Vec<u8> = []
+    for w in words { body.push_u32_le(w) }
+    display_say(mut d, object, event, body)
+}
+
+priv fn display_make(mut d: PageDisplay, id: u32, kind: DisplayKind) fails { DisplayFault } {
+    if id == 0 || id >= DISPLAY_OWN_IDS || d.kinds.contains(id) { fail DisplayFault.Garbled }
+    if d.kinds.len() >= DISPLAY_OBJECTS { fail DisplayFault.Flooded }
+    d.kinds.insert(id, kind)
+}
+
+/// The client may use the number again.
+priv fn display_drop(mut d: PageDisplay, id: u32) {
+    let _ = d.kinds.remove(id)
+    display_words(mut d, 1, 1, [id])
+}
+
+/// A pool's file is still needed while a buffer or the shown picture lies in it.
+priv fn display_sweep(mut d: PageDisplay) {
+    let i: u64 = 0
+    while i < d.pools.len() {
+        let serial = d.pools[i].serial
+        let used = d.pools[i].live || d.buffers.any { b => b.picture.pool == serial } || (d.shown is .Some(p) && p.pool == serial)
+        if used { i += 1 }
+        else if d.pools.try_remove(i) is .Some(gone) { d.spare.push(gone.fd) }
+    }
+}
+
+priv fn display_bind(mut d: PageDisplay, body: [u8]) fails { DisplayFault } {
+    if body.len() < 16 { fail DisplayFault.Garbled }
+    let name = std.bytes.load_u32_le(body, 0).to_u64()
+    // The new number is the last word, after the name's text and the version.
+    let id = std.bytes.load_u32_le(body, body.len() - 4)
+    if name == 0 || name > DISPLAY_GLOBALS.len() { fail DisplayFault.Garbled }
+    let kinds: [DisplayKind; 8] = [.Compositor, .Subcompositor, .Shm, .Output, .Seat, .Shell, .Clipboard, .Viewporter]
+    let kind = kinds[name - 1]
+    display_make(mut d, id, kind)?
+    match kind {
+        // ARGB8888 and XRGB8888.
+        .Shm => for f in [0u32, 1] { display_words(mut d, id, 0, [f]) },
+        .Seat => {
+            // No pointer, keys or touch: those come over DevTools.
+            display_words(mut d, id, 0, [0])
+            let named: Vec<u8> = []
+            display_text(mut named, "page")
+            display_say(mut d, id, 1, named)
+        }
+        .Output => {
+            let geometry: Vec<u8> = []
+            for w in [0u32, 0, 500, 280, 0] { geometry.push_u32_le(w) }
+            display_text(mut geometry, "FreeMix")
+            display_text(mut geometry, "page")
+            geometry.push_u32_le(0)
+            display_say(mut d, id, 0, geometry)
+            display_words(mut d, id, 1, [3, d.width.to_u32(), d.height.to_u32(), d.millihertz.to_u32()])
+            display_words(mut d, id, 3, [1])
+            display_words(mut d, id, 2, [])
+        }
+        _ => (),
+    }
+}
+
+/// Tells the window its size, full-screen and active.
+priv fn display_configure(mut d: PageDisplay) {
+    if d.toplevel == 0 || d.shell == 0 { return }
+    d.serial += 1
+    display_words(mut d, d.toplevel, 0, [d.width.to_u32(), d.height.to_u32(), 8, 2, 4])
+    display_words(mut d, d.shell, 0, [d.serial])
+}
+
+priv fn display_word(body: [u8], at: u64) -> u32 fails { DisplayFault } {
+    if at + 4 > body.len() { fail DisplayFault.Garbled }
+    std.bytes.load_u32_le(body, at)
+}
+
+priv fn display_buffer(mut d: PageDisplay, pool: u32, body: [u8]) fails { DisplayFault } {
+    let id = display_word(body, 0)?
+    let words: [u64; 5] = [0u64; 5]
+    for i in 0..5 { words[i] = display_word(body, 4 + i * 4)?.to_u64() }
+    let (offset, width, height, stride, format) = (words[0], words[1], words[2], words[3], words[4])
+    let shaped = offset <= 0x7FFF_FFFF && width > 0 && width <= 16_384 && height > 0 && height <= 16_384 && stride >= width * 4 && stride <= 131_072 && format <= 1
+    if !shaped { fail DisplayFault.Garbled }
+    for p in d.pools {
+        if p.live && p.id == pool {
+            let (fd, serial) = (p.fd, p.serial)
+            display_make(mut d, id, .Buffer)?
+            d.buffers.push(DisplayBuffer { id, picture: DisplayPicture { fd, offset, width, height, stride, pool: serial, buffer: id } })
+            return
+        }
+    }
+    fail DisplayFault.Garbled
+}
+
+priv fn display_release(mut d: PageDisplay, buffer: u32) {
+    if buffer != 0 && d.kinds.lookup(buffer) == .Some(.Buffer) { display_words(mut d, buffer, 0, []) }
+}
+
+priv fn display_commit(mut d: PageDisplay, surface: u32) {
+    let now: Vec<u32> = []
+    let i: u64 = 0
+    while i < d.calls.len() {
+        if d.calls[i].0 != surface {
+            i += 1
+            continue
+        }
+        if d.calls.try_remove(i) is .Some(call) { now.push(call.1) }
+    }
+    if surface != d.main {
+        // Nobody sees other surfaces; they are only kept going.
+        display_call(mut d, now)
+        return
+    }
+    d.due.append_move(move now)
+    let wanted = d.attached
+    d.attached = 0
+    for b in d.buffers {
+        if b.id != wanted { continue }
+        let picture = b.picture
+        if d.shown.take() is .Some(old) && old.buffer != picture.buffer { display_release(mut d, old.buffer) }
+        d.shown = .Some(picture)
+        d.fetched = false
+        d.pictures += 1
+        display_sweep(mut d)
+        return
+    }
+}
+
+priv fn display_call(mut d: PageDisplay, calls: [u32]) {
+    for id in calls {
+        d.serial += 1
+        display_words(mut d, id, 0, [d.serial])
+        display_drop(mut d, id)
+    }
+}
+
+/// Which request of each kind ends its object.
+priv fn display_ends(kind: DisplayKind, request: u32) -> bool {
+    match kind {
+        .Region | .Surface | .Subsurface | .Buffer | .Positioner | .Window | .Toplevel | .Popup | .Viewporter | .Viewport | .Shell | .Subcompositor | .Output => request == 0,
+        .Pool | .ClipboardSource => request == 1,
+        .ClipboardDevice => request == 2,
+        .Seat => request == 3,
+        _ => false,
+    }
+}
+
+priv fn display_end(mut d: PageDisplay, id: u32, kind: DisplayKind) {
+    match kind {
+        .Pool => for i in 0..d.pools.len() { if d.pools[i].id == id { d.pools[i].live = false } },
+        .Buffer => d.buffers.retain { b => b.id != id },
+        .Surface => {
+            d.calls.retain { c => c.0 != id }
+            if d.main == id {
+                d.main = 0
+                d.attached = 0
+            }
+        }
+        .Window => d.windows.retain { w => w.0 != id },
+        .Toplevel => if d.toplevel == id {
+            d.toplevel = 0
+            d.main = 0
+        },
+        _ => (),
+    }
+    display_drop(mut d, id)
+    display_sweep(mut d)
+}
+
+priv fn display_surface(mut d: PageDisplay, id: u32, request: u32, body: [u8]) fails { DisplayFault } {
+    if request == 1 && id == d.main { d.attached = display_word(body, 0)? }
+    else if request == 3 {
+        let call = display_word(body, 0)?
+        if d.calls.len() + d.due.len() >= DISPLAY_ASKS { fail DisplayFault.Flooded }
+        display_make(mut d, call, .Callback)?
+        d.calls.push((id, call))
+    } else if request == 6 { display_commit(mut d, id) }
+}
+
+priv fn display_window(mut d: PageDisplay, id: u32, request: u32, body: [u8]) fails { DisplayFault } {
+    if request == 1 {
+        let toplevel = display_word(body, 0)?
+        display_make(mut d, toplevel, .Toplevel)?
+        // A second window is never shown, and never told a size.
+        if d.toplevel != 0 { return }
+        d.toplevel = toplevel
+        d.shell = id
+        for w in d.windows { if w.0 == id { d.main = w.1 } }
+        display_configure(mut d)
+    } else if request == 2 {
+        // Menus and bubbles close as they open.
+        let popup = display_word(body, 0)?
+        display_make(mut d, popup, .Popup)?
+        display_words(mut d, popup, 1, [])
+    }
+}
+
+priv fn display_pool(mut d: PageDisplay, body: [u8]) fails { DisplayFault } {
+    let id = display_word(body, 0)?
+    let .Some(fd) = d.fds.try_remove(0) else { fail DisplayFault.Garbled }
+    let made = try display_make(mut d, id, .Pool)
+    if made.is_err() || d.pools.len() >= DISPLAY_POOLS {
+        d.spare.push(fd)
+        fail DisplayFault.Flooded
+    }
+    d.pool_serial += 1
+    d.pools.push(DisplayPool { id, serial: d.pool_serial, fd, live: true })
+}
+
+priv fn display_request(mut d: PageDisplay, id: u32, request: u32, body: [u8]) fails { DisplayFault } {
+    let .Some(kind) = d.kinds.lookup(id) else { fail DisplayFault.Garbled }
+    if display_ends(kind, request) {
+        display_end(mut d, id, kind)
+        return
+    }
+    match (kind, request) {
+        (.Display, 0) => {
+            let call = display_word(body, 0)?
+            display_make(mut d, call, .Callback)?
+            display_call(mut d, [call])
+        }
+        (.Display, 1) => {
+            let registry = display_word(body, 0)?
+            display_make(mut d, registry, .Registry)?
+            for i in 0..DISPLAY_GLOBALS.len() {
+                let global: Vec<u8> = []
+                global.push_u32_le(i.to_u32() + 1)
+                display_text(mut global, DISPLAY_GLOBALS[i].0)
+                global.push_u32_le(DISPLAY_GLOBALS[i].1)
+                display_say(mut d, registry, 0, global)
+            }
+        }
+        (.Registry, 0) => display_bind(mut d, body)?,
+        (.Compositor, 0) => display_make(mut d, display_word(body, 0)?, .Surface)?,
+        (.Compositor, 1) => display_make(mut d, display_word(body, 0)?, .Region)?,
+        (.Subcompositor, 1) => display_make(mut d, display_word(body, 0)?, .Subsurface)?,
+        (.Shm, 0) => display_pool(mut d, body)?,
+        (.Pool, 0) => display_buffer(mut d, id, body)?,
+        (.Surface, _) => display_surface(mut d, id, request, body)?,
+        (.Shell, 1) => display_make(mut d, display_word(body, 0)?, .Positioner)?,
+        (.Shell, 2) => {
+            let window = display_word(body, 0)?
+            let surface = display_word(body, 4)?
+            display_make(mut d, window, .Window)?
+            d.windows.push((window, surface))
+        }
+        (.Window, _) => display_window(mut d, id, request, body)?,
+        (.Clipboard, 0) => display_make(mut d, display_word(body, 0)?, .ClipboardSource)?,
+        (.Clipboard, 1) => display_make(mut d, display_word(body, 0)?, .ClipboardDevice)?,
+        (.Viewporter, 1) => display_make(mut d, display_word(body, 0)?, .Viewport)?,
+        // Pointers of a seat that has none.
+        (.Seat, _) => fail DisplayFault.Garbled,
+        // Titles, damage, regions and the like change nothing here.
+        _ => (),
+    }
+}
+
+/// Takes what Chromium sent. The descriptors belong to the display from here on.
+pub fn display_take(mut d: PageDisplay, bytes: [u8], fds: [i32]) fails { DisplayFault } {
+    for fd in fds { d.fds.push(fd) }
+    if d.fds.len() > DISPLAY_POOLS || d.inbox.len() + bytes.len() > DISPLAY_INBOX { fail DisplayFault.Flooded }
+    d.inbox.push_bytes(bytes)
+    let at: u64 = 0
+    while d.inbox.len() >= at + 8 {
+        let id = std.bytes.load_u32_le(d.inbox, at)
+        let word = std.bytes.load_u32_le(d.inbox, at + 4)
+        let size = (word >> 16).to_u64()
+        if size < 8 || size % 4 != 0 { fail DisplayFault.Garbled }
+        if d.inbox.len() < at + size { break }
+        let body = d.inbox[at + 8..at + size].to_vec()
+        display_request(mut d, id, word & 0xFFFF, body)?
+        at += size
+    }
+    d.inbox.consume(at)
+}
+
+/// Lets Chromium draw its next picture now, if the page has anything new.
+pub fn display_ask(mut d: PageDisplay) {
+    let calls = std.mem.take(mut d.due)
+    display_call(mut d, calls)
+}
+
+/// The newest picture, once, if it fills the screen.
+pub fn display_fetch(mut d: PageDisplay) -> Option<DisplayPicture> {
+    if d.fetched { return .None }
+    let .Some(p) = d.shown else { return .None }
+    d.fetched = true
+    if p.width == d.width && p.height == d.height { .Some(p) } else { .None }
+}
+
+/// Straight RGBA8 without a gap between its rows, from the picture's bytes as Chromium
+/// drew them: BGRA, whose alpha means nothing on a screen.
+pub fn display_pixels(raw: [u8], p: DisplayPicture) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(p.width * p.height * 4)
+    let row = p.width * 4
+    for y in 0..p.height { out.push_bytes(raw[y * p.stride..y * p.stride + row]) }
+    let i: u64 = 0
+    while i + 4 <= out.len() {
+        let b = out[i]
+        out[i] = out[i + 2]
+        out[i + 2] = b
+        out[i + 3] = 255
+        i += 4
+    }
+    out
+}
+
+/// The newest picture counts as new again.
+pub fn display_again(mut d: PageDisplay) { d.fetched = false }
+
+/// Everything still open goes to `spare`.
+pub fn display_close(mut d: PageDisplay) {
+    for p in d.pools { d.spare.push(p.fd) }
+    for fd in d.fds { d.spare.push(fd) }
+    d.pools = []
+    d.fds = []
+    d.buffers = []
+    d.shown = .None
+}

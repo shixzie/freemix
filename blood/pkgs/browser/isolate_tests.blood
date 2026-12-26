@@ -536,6 +536,59 @@ test "browser isolate: crashes and hangs restart with backoff, then quarantine a
     }
 }
 
+test "browser isolate: only an opaque page gets a display, says how it is seen, and starts without one when that failed" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let clear = test_isolates(test_grant(7))?
+        turns(mut clear, 0)
+        assert !(HelperDesk.spec(1).env ?? []).any { row => row.starts_with(BROWSER_ENV_DISPLAY) }
+        assert !clear.pin_display(7, .Own, 5)? && clear.status(7)?.display_reason == .Transparent
+        assert clear.shutdown()
+        let grant = test_grant(8)
+        grant.config.transparent_background = false
+        let b = test_isolates(grant)?
+        turns(mut b, 0)
+        assert (HelperDesk.spec(2).env ?? []).contains("${BROWSER_ENV_DISPLAY}=4x2@30000")
+        say_ready(2, 31)
+        turns(mut b, 10)
+        assert b.status(8)?.display_reason == .Trial && !b.status(8)?.own_display
+        HelperDesk.say(2, browser_record(BROWSER_IN_DISPLAY, 1, words([1, 2])))
+        turns(mut b, 20)
+        assert b.status(8)?.display_reason == .AsFast && b.status(8)?.own_display
+        // A pin reaches the running helper as a flag of its configuration.
+        let _ = heard_records(2)
+        assert b.pin_display(8, .Capture, 30)?
+        turns(mut b, 30)
+        let told = heard_records(2).filter { r => r.kind == BROWSER_OUT_CONFIGURE }
+        assert told.len() == 1 && std.bytes.load_u32_le(told[0].body, 20) & 48 == 32 && HelperDesk.count() == 2
+        assert b.pin_display(8, .Auto, 40)?
+        // Chromium cannot run with it here: once more without, and that is said.
+        HelperDesk.end_with(2, 26)
+        turns(mut b, 50)
+        assert b.status(8)?.fault == .Some(.Display) && b.status(8)?.state == .Restarting
+        turns(mut b, 1_050)
+        assert HelperDesk.count() == 3 && !(HelperDesk.spec(3).env ?? []).any { row => row.starts_with(BROWSER_ENV_DISPLAY) }
+        say_ready(3, 31)
+        turns(mut b, 1_060)
+        assert b.status(8)?.display_reason == .Failed && !b.status(8)?.own_display
+        // A helper without a display cannot claim one.
+        let word = browser_record(BROWSER_IN_DISPLAY, 1, words([1, 2]))
+        // The operator's word tries it again, with a new start.
+        assert b.pin_display(8, .Own, 1_070)?
+        turns(mut b, 1_080)
+        turns(mut b, 2_600)
+        assert HelperDesk.count() == 4 && (HelperDesk.spec(4).env ?? []).any { row => row.starts_with(BROWSER_ENV_DISPLAY) }
+        assert b.shutdown()
+        let plain = test_isolates(test_grant(9))?
+        turns(mut plain, 3_000)
+        say_ready(5, 31)
+        turns(mut plain, 3_010)
+        HelperDesk.say(5, word)
+        turns(mut plain, 3_020)
+        assert plain.status(9)?.fault == .Some(.Protocol)
+        assert plain.shutdown() && HelperDesk.live() == 0
+    }
+}
+
 test "browser isolate: malformed, oversized and unattested helpers are stopped before their media is used" {
     let ready = browser_record(BROWSER_IN_READY, 0, words([1, 31]))
     let oversized = browser_record(BROWSER_IN_FRAME, 1, Vec.zeroed_u8(68))

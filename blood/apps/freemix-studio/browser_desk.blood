@@ -26,6 +26,7 @@ priv const BW_ZOOM_OUT: i64 = 3117
 priv const BW_ZOOM_IN: i64 = 3118
 priv const BW_MUTE: i64 = 3119
 priv const BW_FORGET: i64 = 3120
+priv const BW_DISPLAY: i64 = 3121
 priv const BW_LAST: i64 = 3199
 
 priv const BROWSER_JOB_ROOM: u64 = 8
@@ -38,7 +39,7 @@ priv fn browser_desk_act(tag: i64) -> Option<freemix.ui.BrowserDeskAct> {
     .Some(match tag {
         BW_OPEN => .Open, BW_SAVE => .Save, BW_RELOAD => .Reload, BW_BACK => .Back, BW_FORWARD => .Forward, BW_HOME => .Home, BW_CLICK => .Click,
         BW_UP => .Up, BW_DOWN => .Down, BW_TOP => .Top, BW_BOTTOM => .Bottom, BW_TYPE => .Type, BW_ENTER => .Enter, BW_TAB => .Tab,
-        BW_ESCAPE => .Escape, BW_ZOOM_OUT => .ZoomOut, BW_ZOOM_IN => .ZoomIn, BW_MUTE => .Mute, BW_FORGET => .Forget,
+        BW_ESCAPE => .Escape, BW_ZOOM_OUT => .ZoomOut, BW_ZOOM_IN => .ZoomIn, BW_MUTE => .Mute, BW_FORGET => .Forget, BW_DISPLAY => .Display,
         _ => return .None,
     })
 }
@@ -67,14 +68,15 @@ priv fn browser_desk_words(tag: i64) -> (freemix.ui.GuideText, freemix.ui.GuideT
         BW_ZOOM_IN => (freemix.ui.guide_text("Page zoom in", "Acercar página"), freemix.ui.guide_text("One step larger, for this run only.", "Un paso más, solo en esta sesión.")),
         BW_MUTE => (freemix.ui.guide_text("Mute or unmute page", "Silenciar o activar página"), freemix.ui.guide_text("Silences the page's sound before the mixer.", "Silencia el sonido de la página antes del mezclador.")),
         BW_FORGET => (freemix.ui.guide_text("Sign page out", "Cerrar sesión"), freemix.ui.guide_text("Press twice. Clears the page's cookies and storage and loads it anew.", "Pulsa dos veces. Borra las cookies y los datos de la página y la carga de nuevo.")),
+        BW_DISPLAY => (freemix.ui.guide_text("Change display", "Cambiar pantalla"), freemix.ui.guide_text("How an opaque page is drawn: the better way, its own display, captured. Each press takes the next. The page can start again.", "Cómo se dibuja una página opaca: la mejor forma, su propia pantalla, capturada. Cada pulsación toma la siguiente. La página puede reiniciarse.")),
         _ => (freemix.ui.guide_text("Refresh pages", "Leer páginas"), freemix.ui.guide_text("Reads the pages again.", "Vuelve a leer las páginas.")),
     }
 }
 
-priv const BROWSER_DESK_IDS: [(str, i64); 20] = [("browser.refresh", BW_REFRESH), ("browser.open", BW_OPEN), ("browser.save", BW_SAVE), ("browser.reload", BW_RELOAD),
+priv const BROWSER_DESK_IDS: [(str, i64); 21] = [("browser.refresh", BW_REFRESH), ("browser.open", BW_OPEN), ("browser.save", BW_SAVE), ("browser.reload", BW_RELOAD),
     ("browser.back", BW_BACK), ("browser.forward", BW_FORWARD), ("browser.home", BW_HOME), ("browser.click", BW_CLICK), ("browser.up", BW_UP),
     ("browser.down", BW_DOWN), ("browser.top", BW_TOP), ("browser.bottom", BW_BOTTOM), ("browser.type", BW_TYPE), ("browser.enter", BW_ENTER),
-    ("browser.tab", BW_TAB), ("browser.escape", BW_ESCAPE), ("browser.zoom.out", BW_ZOOM_OUT), ("browser.zoom.in", BW_ZOOM_IN), ("browser.mute", BW_MUTE), ("browser.forget", BW_FORGET)]
+    ("browser.tab", BW_TAB), ("browser.escape", BW_ESCAPE), ("browser.zoom.out", BW_ZOOM_OUT), ("browser.zoom.in", BW_ZOOM_IN), ("browser.mute", BW_MUTE), ("browser.forget", BW_FORGET), ("browser.display", BW_DISPLAY)]
 priv const GUIDE_BROWSER_FIELDS: [str; 5] = ["browser.input", "browser.address", "browser.text", "browser.x", "browser.y"]
 
 priv fn browser_desk_guides(mut o: Vec<GuideEntry>) {

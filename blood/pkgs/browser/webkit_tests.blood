@@ -386,7 +386,8 @@ test "webkit component: host records are checked before they are obeyed" {
     wide.put_u32_le(0, 1_000_000)
     let zoomed = configure_body(13)
     zoomed.put_u32_le(16, 501)
-    for bad in [wide, zoomed, configure_body(16)] {
+    // Both ways at once, and a flag that means nothing.
+    for bad in [wide, zoomed, configure_body(48), configure_body(64)] {
         let record = browser_record(BROWSER_OUT_CONFIGURE, 0, bad)
         assert (try webkit_take(mut record)).is_err()
     }

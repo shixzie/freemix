@@ -1,0 +1,128 @@
+namespace freemix.browser
+
+priv fn client_says(mut out: Vec<u8>, id: u32, request: u32, words: [u32]) {
+    out.push_u32_le(id)
+    out.push_u32_le(request | (words.len().to_u32() * 4 + 8) << 16)
+    for w in words { out.push_u32_le(w) }
+}
+
+priv fn client_binds(mut out: Vec<u8>, name: u32, interface: str, id: u32) {
+    let body: Vec<u8> = []
+    body.push_u32_le(name)
+    display_text(mut body, interface)
+    body.push_u32_le(1)
+    body.push_u32_le(id)
+    out.push_u32_le(2)
+    out.push_u32_le((body.len().to_u32() + 8) << 16)
+    out.push_bytes(body)
+}
+
+/// (object, event, first word) of everything said since the last look.
+priv fn client_hears(mut d: PageDisplay) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = []
+    let at: u64 = 0
+    while at < d.outbox.len() {
+        let word = std.bytes.load_u32_le(d.outbox, at + 4)
+        let size = (word >> 16).to_u64()
+        out.push((std.bytes.load_u32_le(d.outbox, at), word & 0xFFFF, if size > 8 { std.bytes.load_u32_le(d.outbox, at + 8) } else { 0 }))
+        at += size
+    }
+    d.outbox.clear()
+    out
+}
+
+/// A client with a window of 64 by 32 whose surface is 10, and one pool, 20, in descriptor 77.
+priv fn open_page() -> PageDisplay fails { DisplayFault } {
+    let d = PageDisplay.new(DisplayShape { width: 64, height: 32, millihertz: 30_000 })
+    let say: Vec<u8> = []
+    client_says(mut say, 1, 1, [2])
+    client_binds(mut say, 1, "wl_compositor", 3)
+    client_binds(mut say, 3, "wl_shm", 4)
+    client_binds(mut say, 6, "xdg_wm_base", 5)
+    client_says(mut say, 3, 0, [10])
+    client_says(mut say, 5, 2, [11, 10])
+    client_says(mut say, 11, 1, [12])
+    client_says(mut say, 4, 0, [20, 65_536])
+    // In pieces, as a socket gives them.
+    display_take(mut d, say[0..5], [])?
+    display_take(mut d, say[5..], [77])?
+    move d
+}
+
+priv fn draw(mut d: PageDisplay, buffer: u32, call: u32) fails { DisplayFault } {
+    let say: Vec<u8> = []
+    client_says(mut say, 10, 1, [buffer, 0, 0])
+    client_says(mut say, 10, 3, [call])
+    client_says(mut say, 10, 6, [])
+    display_take(mut d, say, [])?
+}
+
+test "page display: Chromium gets one full-screen window and draws only when asked" {
+    let d = open_page()?
+    let first = client_hears(mut d)
+    assert first.contains((12, 0, 64)) && first.any { t => t.0 == 11 && t.1 == 0 }
+    let say: Vec<u8> = []
+    client_says(mut say, 20, 0, [21, 0, 64, 32, 256, 1])
+    client_says(mut say, 20, 0, [22, 8_192, 64, 32, 256, 0])
+    display_take(mut d, say, [])?
+    draw(mut d, 21, 30)?
+    let .Some(p) = display_fetch(mut d) else { assert false; return }
+    assert p.fd == 77 && p.offset == 0 && p.width == 64 && p.height == 32 && p.stride == 256
+    // Nothing is answered before the show asks for its next picture.
+    assert client_hears(mut d).is_empty()
+    // A page at rest can be read again, but not by accident.
+    assert display_fetch(mut d).is_none()
+    display_again(mut d)
+    assert display_fetch(mut d) == .Some(p)
+    display_ask(mut d)
+    let answers = client_hears(mut d)
+    assert answers.len() == 2 && answers[0].0 == 30 && answers[1] == (1, 1, 30)
+    // The next picture gives the memory of the last one back.
+    draw(mut d, 22, 30)?
+    assert client_hears(mut d) == [(21, 0, 0)]
+    draw(mut d, 21, 31)?
+    assert client_hears(mut d) == [(22, 0, 0)] && d.pictures == 3
+    // The file stays open for the picture shown, and no longer.
+    let end: Vec<u8> = []
+    client_says(mut end, 20, 1, [])
+    client_says(mut end, 21, 0, [])
+    client_says(mut end, 22, 0, [])
+    display_take(mut d, end, [])?
+    assert d.spare.is_empty() && display_fetch(mut d) is .Some(_)
+    let more: Vec<u8> = []
+    client_says(mut more, 4, 0, [23, 65_536])
+    client_says(mut more, 23, 0, [24, 0, 32, 32, 256, 1])
+    display_take(mut d, more, [78])?
+    draw(mut d, 24, 32)?
+    // Another size than the screen's is no picture.
+    assert d.spare == [77] && display_fetch(mut d).is_none()
+}
+
+test "page display: what a hostile client may do ends the display and leaks no descriptor" {
+    let rows: Vec<(str, Vec<u32>, u32, u32)> = [
+        ("an unknown object", [], 99, 0), ("a number used twice", [10], 3, 0), ("our own numbers", [0xFF00_0001], 3, 0), ("a word missing", [], 3, 0),
+        ("a buffer of no height", [21, 0, 64, 0, 256, 0], 20, 0), ("a line shorter than the picture", [21, 0, 64, 32, 255, 0], 20, 0),
+        ("another pixel format", [21, 0, 64, 32, 256, 875_713_089], 20, 0), ("an offset below zero", [21, 0xFFFF_FFF0, 64, 32, 256, 0], 20, 0), ("a pool without its file", [23, 4_096], 4, 0),
+    ]
+    for (_, words, id, request) in rows {
+        let d = open_page()?
+        let say: Vec<u8> = []
+        client_says(mut say, id, request, words)
+        assert (try display_take(mut d, say, [])).is_err()
+    }
+    // Endless objects, callbacks and descriptors stop at a limit.
+    let d = open_page()?
+    let many: Vec<u8> = []
+    for i in 0..5_000u32 { client_says(mut many, 3, 1, [100 + i]) }
+    let refused = false
+    for i in 0..many.len() / 6_000 { if (try display_take(mut d, many[i * 6_000..(i + 1) * 6_000], [])).is_err() { refused = true; break } }
+    assert refused
+    let calls = open_page()?
+    let flood: Vec<u8> = []
+    for i in 0..300u32 { client_says(mut flood, 10, 3, [100 + i]) }
+    assert (try display_take(mut calls, flood, [])) is .Err(.Flooded)
+    let spare = open_page()?
+    assert (try display_take(mut spare, [], Vec.filled(65, 5i32))) is .Err(.Flooded)
+    display_close(mut spare)
+    assert spare.spare.len() == 66
+}

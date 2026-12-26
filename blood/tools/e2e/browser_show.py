@@ -351,6 +351,23 @@ def browser_files(root):
     return [os.path.join(at, n) for at, folders, files in os.walk(root) for n in folders + files if n in marks]
 
 
+def decode(path, bits_count=24):
+    """The counter of boxes along Program's top edge in each recorded picture, with a few pixels beside it"""
+    size = W * H * 3
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+    out = []
+    while True:
+        raw = p.stdout.read(size)
+        if len(raw) < size:
+            break
+        at = lambda x, y: tuple(raw[(y * W + x) * 3:(y * W + x) * 3 + 3])
+        bits = [at(n * 80 + 40, 40)[1] for n in range(bits_count)]
+        good = all(v < 60 or v > 195 for v in bits)
+        out.append((sum((v > 128) << i for i, v in enumerate(bits)) if good else None, at(350, 550), at(350, 900)))
+    p.wait()
+    return out
+
+
 def finish(*daemons):
     for d in daemons:
         d.stop(signal.SIGKILL, 5)

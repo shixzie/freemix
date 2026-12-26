@@ -136,7 +136,7 @@ test "web room: a camera goes to a preset only from where the page saw it, and s
                 assert named.contains((name.en.clone(), name.es.clone()))
             }
             for word in ["helper_changed", "launch", "transport", "exited", "protocol", "handshake", "unsandboxed", "approval_mode", "stalled", "backlog", "page_hung", "page_memory",
-                "engine_ended", "no_engine", "engine_unfit", "proxy_ignored", "page_unsafe", "start_engine_slow", "start_proxy_slow", "start_page_slow", "picture_slow", "a_newer_one"] {
+                "engine_ended", "no_engine", "engine_unfit", "proxy_ignored", "page_unsafe", "start_engine_slow", "start_proxy_slow", "start_page_slow", "picture_slow", "page_display", "a_newer_one"] {
                 let why = freemix.ui.browser_fault_words(word)
                 assert named.contains((why.en.clone(), why.es.clone()))
             }

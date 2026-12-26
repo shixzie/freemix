@@ -15,7 +15,7 @@ pub enum BrowserCall {
     Save { input: u64, url: str }
 }
 
-pub const BROWSER_USAGE: str = "browser [list] | browser INPUT go URL|reload|back|forward|move X Y|click X Y [left|middle|right]|scroll DX DY|key NAME [shift] [control] [alt]|type|zoom PERCENT|mute on|off|home|top|bottom|dismiss|next-field|previous-field|forget|save URL"
+pub const BROWSER_USAGE: str = "browser [list] | browser INPUT go URL|reload|back|forward|move X Y|click X Y [left|middle|right]|scroll DX DY|key NAME [shift] [control] [alt]|type|zoom PERCENT|mute on|off|display auto|own|capture|home|top|bottom|dismiss|next-field|previous-field|forget|save URL"
 
 pub fn BrowserCall.role(call: BrowserCall) -> freemix.protocol.Role {
     match call { .List => .Viewer, .Act { .. } | .Type { .. } => .Operator, .Save { .. } => .Graphics }
@@ -40,6 +40,19 @@ priv fn browser_place(text: str) -> u32 fails { CliUsageError } {
     remote_number(text, "a page coordinate", 0, freemix.protocol.MAX_BROWSER_SIDE.to_u64() - 1)?.to_u32()
 }
 
+priv fn browser_key(words: [str]) -> freemix.protocol.BrowserOrder fails { CliUsageError } {
+    let (shift, control, alt) = (false, false, false)
+    for word in words[2..] {
+        match word {
+            "shift" if !shift => shift = true,
+            "control" if !control => control = true,
+            "alt" if !alt => alt = true,
+            _ => fail browser_usage(),
+        }
+    }
+    .Key { key: words[1].clone(), shift, control, alt }
+}
+
 /// `words` follow the input number.
 priv fn browser_words(words: [str]) -> Option<freemix.protocol.BrowserOrder> fails { CliUsageError } {
     let count = words.len()
@@ -54,21 +67,11 @@ priv fn browser_words(words: [str]) -> Option<freemix.protocol.BrowserOrder> fai
             .Click { x: browser_place(words[1])?, y: browser_place(words[2])?, button }
         }
         "scroll" if count == 3 => .Scroll { dx: browser_signed(words[1])?, dy: browser_signed(words[2])? },
-        "key" if count >= 2 && count <= 5 => {
-            let (shift, control, alt) = (false, false, false)
-            for word in words[2..] {
-                match word {
-                    "shift" if !shift => shift = true,
-                    "control" if !control => control = true,
-                    "alt" if !alt => alt = true,
-                    _ => fail browser_usage(),
-                }
-            }
-            .Key { key: words[1].clone(), shift, control, alt }
-        }
+        "key" if count >= 2 && count <= 5 => browser_key(words)?,
         "zoom" if count == 2 => .Zoom { percent: remote_number(words[1], "the zoom", freemix.protocol.MIN_BROWSER_ZOOM.to_u64(),
             freemix.protocol.MAX_BROWSER_ZOOM.to_u64())?.to_u16() },
         "mute" if count == 2 && (words[1] == "on" || words[1] == "off") => .Mute { muted: words[1] == "on" },
+        "display" if count == 2 => .Display { way: freemix.protocol.BrowserDisplay.from_token(words[1]) ?? fail browser_usage() },
         word => {
             if count != 1 { return .None }
             let name = std.text.join(word.split("-"), "_")
@@ -149,20 +152,26 @@ priv fn browser_ask(fd: std.os.Fd, mut w: RemoteWire, id: str, until: u64) -> fr
     fail CliFailure.domain("the daemon did not report its browser pages in time; nothing was changed")
 }
 
+priv fn browser_page_words(mut out: str, row: freemix.protocol.BrowserPageRow) {
+    out.push(" page=${row.page} ${row.width}x${row.height} zoom=${row.zoom}")
+    if row.interactive { out.push(" interactive") }
+    if row.audio { out.push(if row.muted { " muted" } else { " sound" }) }
+    // A page that may be transparent has no choice to tell of.
+    if row.display_reason != .Transparent { out.push(" display=${row.display.token()} (${row.display_reason.token()})") }
+    if row.away { out.push(" away") }
+    if row.load_failed { out.push(" load-failed") }
+    if row.last_fault is .Some(word) {
+        out.push(" restarts=${row.starts_again} last-fault=${remote_clean(word)} (${freemix.ui.browser_fault_words(word).en})")
+    }
+}
+
 pub fn browser_pages_text(status: freemix.protocol.BrowserPagesMessage) -> str {
     let out = "revision=${status.revision}\n"
     if status.pages.is_empty() { out.push("No input was approved as a browser page at launch.\n") }
     for row in status.pages {
         out.push("input ${row.input.value} ${row.state.token()}")
         if row.state != .Ended {
-            out.push(" page=${row.page} ${row.width}x${row.height} zoom=${row.zoom}")
-            if row.interactive { out.push(" interactive") }
-            if row.audio { out.push(if row.muted { " muted" } else { " sound" }) }
-            if row.away { out.push(" away") }
-            if row.load_failed { out.push(" load-failed") }
-            if row.last_fault is .Some(word) {
-                out.push(" restarts=${row.starts_again} last-fault=${remote_clean(word)} (${freemix.ui.browser_fault_words(word).en})")
-            }
+            browser_page_words(mut out, row)
         } else { out.push("; its address or source changed, so only a new launch can approve a page again") }
         out.push("\n")
     }

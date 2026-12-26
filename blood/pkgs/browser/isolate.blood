@@ -42,6 +42,8 @@ pub enum BrowserFault {
     Memory
     /// The browser engine ended by itself.
     Engine
+    /// The engine did not run with a display of its own. It starts again without one.
+    Display
     /// No browser engine is installed where the helper looks.
     NoEngine
     /// The engine lacks a control the helper depends on.
@@ -62,7 +64,7 @@ pub enum BrowserFault {
 priv fn browser_exit_fault(exit: freemix.process.ProcExit) -> BrowserFault {
     match exit {
         .Code { code } => match code {
-            20 | 21 => .Engine, 22 => .Hung, 23 => .Memory, 24 => .Unsandboxed, 25 => .NoEngine,
+            20 | 21 => .Engine, 22 => .Hung, 23 => .Memory, 24 => .Unsandboxed, 25 => .NoEngine, 26 => .Display,
             30 => .Protocol, 31 => .Backlog, 32 => .EngineUnfit, 33 => .ProxyIgnored, 34 => .PageUnsafe,
             35 => .StartEngineSlow, 36 => .StartProxySlow, 37 => .StartPageSlow, 38 => .PictureSlow, 39 => .Approval,
             _ => .Exited,
@@ -93,7 +95,7 @@ pub fn BrowserFault.token(fault: BrowserFault) -> str {
         .Protocol => "protocol", .Handshake => "handshake", .Unsandboxed => "unsandboxed",
         .Approval => "approval_mode",
         .Unresponsive => "stalled", .Backlog => "backlog",
-        .Hung => "page_hung", .Memory => "page_memory", .Engine => "engine_ended", .NoEngine => "no_engine",
+        .Hung => "page_hung", .Memory => "page_memory", .Engine => "engine_ended", .NoEngine => "no_engine", .Display => "page_display",
         .EngineUnfit => "engine_unfit", .ProxyIgnored => "proxy_ignored", .PageUnsafe => "page_unsafe",
         .StartEngineSlow => "start_engine_slow", .StartProxySlow => "start_proxy_slow", .StartPageSlow => "start_page_slow",
         .PictureSlow => "picture_slow",
@@ -134,6 +136,10 @@ pub struct BrowserIsolateStatus {
     pub silent: bool = false
     /// The page had sound and the sound server stopped giving it. Its pictures go on.
     pub sound_lost: bool = false
+    /// Whether the pictures come from a display of the page's own, why, and what the operator wants.
+    pub own_display: bool = false
+    pub display_reason: DisplayReason = .Transparent
+    pub display_pin: DisplayPin = .Auto
     /// Starts that followed a fault. An operator's own do not count.
     pub starts_again: u64 = 0
 }
@@ -183,6 +189,13 @@ priv struct Isolate {
     muted: bool = false
     silent: bool = false
     sound_lost: bool = false
+    pin: DisplayPin = .Auto
+    /// Chromium did not run with a display here. An operator's word tries it again.
+    display_failed: bool = false
+    /// This helper was given a display, and what it says of it.
+    displayed: bool = false
+    own_display: bool = false
+    display_reason: DisplayReason = .Trial
     /// The next start clears the profile first.
     wipe: bool = false
     /// Its process ends at the next poll, by order.
@@ -252,7 +265,7 @@ pub fn BrowserIsolates.admit(mut b: BrowserIsolates, grant: BrowserGrant) fails 
     for row in b.rows { total += picture_bytes(row.grant.config) * (PICTURES_HELD + 2) }
     if b.rows.len() >= BROWSER_MAX_ISOLATES || total > BROWSER_MAX_PICTURE_BYTES { fail BrowserIsolateError.Capacity }
     let first = policy.check(grant.url) catch { _ => fail BrowserIsolateError.Policy { input: grant.input } }
-    b.rows.push(Isolate { grant: grant.clone(), policy, history: [first.as_str()], home_zoom: grant.config.zoom, supervisor: ChildSupervisor.new(default_restart_policy()) })
+    b.rows.push(Isolate { grant: grant.clone(), policy, history: [first.as_str()], home_zoom: grant.config.zoom, pin: grant.display, supervisor: ChildSupervisor.new(default_restart_policy()) })
 }
 
 priv fn isolate_index(b: BrowserIsolates, input: u64) -> u64 fails { BrowserIsolateError } {
@@ -320,6 +333,7 @@ priv fn crash_isolate(mut s: Isolate, mut retiring: Vec<u64>, fault: BrowserFaul
     end_isolate(mut s, mut retiring)
     s.fault = .Some(fault)
     s.fallen = true
+    if fault == .Display { s.display_failed = true }
     if fault == .Changed {
         s.refused = true
         s.clear = true
@@ -352,6 +366,7 @@ priv fn send_config(mut s: Isolate) fails { BrowserFault } {
     if s.grant.audio { flags |= 2 }
     if c.interaction == .Enabled { flags |= 4 }
     if s.grant.connections { flags |= 8 }
+    if s.displayed { flags |= match s.pin { .Auto => 0, .Own => 16, .Capture => 32 } }
     body.push_u32_le(flags)
     // One process, one profile: the input's own number.
     body.push_u64_le(s.grant.input)
@@ -537,6 +552,15 @@ priv fn take_outcome(mut s: Isolate, failed: bool, now_ms: u64) {
     } else { s.load_tries = 0 }
 }
 
+priv fn take_way(mut s: Isolate, body: [u8]) fails { BrowserFault } {
+    let r = std.bytes.Reader.new(body)
+    let own = wire_u32(mut r)?
+    let reason = wire_u32(mut r)?.to_u64()
+    if own > 1 || reason >= DISPLAY_REASONS.len() || !s.displayed { fail BrowserFault.Protocol }
+    s.own_display = own == 1
+    s.display_reason = DISPLAY_REASONS[reason]
+}
+
 priv fn take_record(mut s: Isolate, head: WireHead, move body: Vec<u8>, bare: bool, now_ms: u64) fails { BrowserFault } {
     if head.kind == BROWSER_IN_READY {
         take_ready(mut s, body, bare, now_ms)?
@@ -565,7 +589,8 @@ priv fn take_record(mut s: Isolate, head: WireHead, move body: Vec<u8>, bare: bo
         let lost = wire_u32(mut r)?
         if lost > 1 || !s.grant.audio || s.silent { fail BrowserFault.Protocol }
         s.sound_lost = lost == 1
-    } else {
+    } else if head.kind == BROWSER_IN_DISPLAY { take_way(mut s, body)? }
+    else {
         if s.ping_sent.is_none() || wire_u64(mut r)? != s.nonce { fail BrowserFault.Protocol }
         s.ping_sent = .None
         s.ping_ms = now_ms.saturating_add(PING_MS)
@@ -647,6 +672,9 @@ priv fn check_deadlines(mut s: Isolate, now_ms: u64) fails { BrowserFault } {
     if s.reload_ms is .Some(at) && now_ms >= at { load_page(mut s, now_ms)? }
 }
 
+/// A page that may be transparent never gets a display: it knows no transparency.
+priv fn wants_display(s: Isolate) -> bool { std.os.target() is .Linux && !s.grant.config.transparent_background && s.pin != .Capture && !s.display_failed }
+
 /// What only this helper needs to know. Other users cannot read it there.
 priv fn helper_environment(mut s: Isolate, settings: BrowserSettings) -> Vec<str> {
     let env: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C", "${BROWSER_ENV_INPUT}=${s.grant.input}", "${BROWSER_ENV_MEMORY}=${settings.memory_mib}"]
@@ -658,6 +686,13 @@ priv fn helper_environment(mut s: Isolate, settings: BrowserSettings) -> Vec<str
     env.push("${BROWSER_ENV_HOSTS}=${lookup_hosts_text(s.grant)}")
     if s.grant.keep { env.push("${BROWSER_ENV_PROFILE}=${if s.wipe { "renew" } else { "keep" }}") }
     s.wipe = false
+    s.displayed = wants_display(s)
+    s.own_display = false
+    s.display_reason = .Trial
+    if s.displayed {
+        let shape = DisplayShape { width: s.grant.config.dimensions.width, height: s.grant.config.dimensions.height, millihertz: s.grant.rate.num * 1_000 / s.grant.rate.den }
+        env.push("${BROWSER_ENV_DISPLAY}=${shape.text()}")
+    }
     env
 }
 
@@ -880,6 +915,23 @@ pub fn BrowserIsolates.set_look(mut b: BrowserIsolates, input: u64, zoom: Zoom, 
     if b.rows[i].ready { send_config(mut b.rows[i]) catch { _ => fail BrowserIsolateError.Busy } }
 }
 
+/// Which way an opaque page is seen. False for one that may be transparent. A page
+/// that ran without a display starts again when it is to have one.
+pub fn BrowserIsolates.pin_display(mut b: BrowserIsolates, input: u64, pin: DisplayPin, now_ms: u64) -> bool fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    if b.rows[i].grant.config.transparent_background { return false }
+    if b.rows[i].outbox.len() > OUTBOX_BYTES / 2 { fail BrowserIsolateError.Busy }
+    b.rows[i].pin = pin
+    if pin != .Capture { b.rows[i].display_failed = false }
+    if b.rows[i].child.is_none() { return true }
+    if wants_display(b.rows[i]) && !b.rows[i].displayed {
+        b.rows[i].leaving = true
+        // The old engine must have left the profile.
+        b.rows[i].retry_ms = std.num.max<u64>(b.rows[i].retry_ms, now_ms + 1_500)
+    } else if b.rows[i].ready { send_config(mut b.rows[i]) catch { _ => fail BrowserIsolateError.Busy } }
+    true
+}
+
 priv fn isolate_status(s: Isolate) -> BrowserIsolateStatus {
     let state: BrowserIsolateState = if s.refused { .Refused } else if !s.wanted { .Closed }
         else if s.supervisor.state is .Quarantined { .. } { .Quarantined }
@@ -889,7 +941,9 @@ priv fn isolate_status(s: Isolate) -> BrowserIsolateStatus {
         input: s.grant.input, state, fault: s.fault, load_failed: s.load_failed, generation: s.generation,
         starts: s.starts, frames: s.taken, dropped: s.dropped, underruns: s.underruns, trimmed_samples: s.trimmed,
         allowed: s.allowed, denied: s.denied, stderr_bytes: s.stderr_bytes, silent: s.silent, sound_lost: s.sound_lost,
-        starts_again: s.starts_again,
+        starts_again: s.starts_again, own_display: s.displayed && s.own_display, display_pin: s.pin,
+        display_reason: if s.grant.config.transparent_background { .Transparent } else if s.displayed { s.display_reason }
+            else if !(std.os.target() is .Linux) { .Unsupported } else if s.display_failed { .Failed } else if s.pin == .Capture { .Pinned } else { .Trial },
     }
 }
 

@@ -69,6 +69,30 @@ pub fn BrowserAction.from_token(token: str) -> Option<BrowserAction> {
     .None
 }
 
+/// How an opaque page's pictures are to come: from a display of the page's own,
+/// by capturing it, or whichever brings more.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrowserDisplay { Auto, Own, Capture }
+
+pub fn BrowserDisplay.token(d: BrowserDisplay) -> str { match d { .Auto => "auto", .Own => "own", .Capture => "capture" } }
+
+pub fn BrowserDisplay.from_token(token: str) -> Option<BrowserDisplay> {
+    match token { "auto" => .Some(.Auto), "own" => .Some(.Own), "capture" => .Some(.Capture), _ => .None }
+}
+
+/// Why the pictures come the way they do: the page may be transparent, it is still
+/// being tried, its display brought no fewer or fewer pictures, Chromium did not run
+/// with one, the operator said so, or this system has none.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrowserDisplayReason { Transparent, Trial, AsFast, Slower, Failed, Pinned, Unsupported }
+
+pub fn BrowserDisplayReason.token(r: BrowserDisplayReason) -> str {
+    match r {
+        .Transparent => "transparent", .Trial => "trial", .AsFast => "as_fast", .Slower => "slower", .Failed => "failed",
+        .Pinned => "pinned", .Unsupported => "unsupported",
+    }
+}
+
 /// Coordinates are pixels of the page's own picture, not divided by its zoom.
 @derive(Eq, std.Json)
 pub enum BrowserOrder {
@@ -88,6 +112,7 @@ pub enum BrowserOrder {
     Zoom { percent: u16 }
     /// Silences the page's own sound, before the mixer.
     Mute { muted: bool }
+    Display { way: BrowserDisplay }
     Action { action: BrowserAction }
 }
 
@@ -101,7 +126,7 @@ pub fn BrowserOrder.token(order: BrowserOrder) -> str {
     match order {
         .Navigate { .. } => "navigate", .Reload => "reload", .Back => "back", .Forward => "forward", .Move { .. } => "move",
         .Click { .. } => "click", .Scroll { .. } => "scroll", .Key { .. } => "key", .Text { .. } => "text", .Zoom { .. } => "zoom",
-        .Mute { .. } => "mute", .Action { action } => action.token(),
+        .Mute { .. } => "mute", .Display { .. } => "display", .Action { action } => action.token(),
     }
 }
 
@@ -145,12 +170,14 @@ pub enum BrowserFault {
     Address
     NoHistory
     NoSound
+    /// The page may be transparent, which a display of its own is not.
+    NotOpaque
 }
 
 pub fn BrowserFault.code(f: BrowserFault) -> RefusalCode {
     match f {
         .Invalid | .OutsidePage => .InvalidCommand,
-        .NotGranted | .NotRunning | .NotInteractive | .NoSound => .Unavailable,
+        .NotGranted | .NotRunning | .NotInteractive | .NoSound | .NotOpaque => .Unavailable,
         .Address => .PermissionDenied,
         .Stale | .NoHistory => .Conflict,
         .Busy => .ResourceExhausted,
@@ -169,6 +196,7 @@ pub fn BrowserFault.message(f: BrowserFault) -> str {
         .Address => "the approval of this page does not cover that address",
         .NoHistory => "there is no page to step to",
         .NoSound => "this page was approved without sound",
+        .NotOpaque => "only a page approved as opaque can have a display of its own",
     }
 }
 
@@ -207,6 +235,10 @@ pub struct BrowserPageRow {
     pub forward: bool
     /// Whether it shows another address than the approved one.
     pub away: bool
+    /// How its pictures come now, `Own` or `Capture`, why, and what was asked for.
+    pub display: BrowserDisplay = .Capture
+    pub display_reason: BrowserDisplayReason = .Transparent
+    pub display_pin: BrowserDisplay = .Auto
     /// How often its helper was started again after a fault, since the page was approved. An operator's own starts do not count.
     pub starts_again: u64 = 0
     /// Why it last ended by a fault, such as `page_memory`. Kept after it plays again.
@@ -279,7 +311,7 @@ pub fn BrowserOrder.validate(order: BrowserOrder) fails { WireError } {
         .Key { key, .. } => if !is_browser_key(key) { fail bad_browser("key") },
         .Text { text } => if !browser_typed_valid(text) { fail bad_browser("text") },
         .Zoom { percent } => if percent < MIN_BROWSER_ZOOM || percent > MAX_BROWSER_ZOOM { fail bad_browser("zoom") },
-        .Reload | .Back | .Forward | .Mute { .. } | .Action { .. } => (),
+        .Reload | .Back | .Forward | .Mute { .. } | .Display { .. } | .Action { .. } => (),
     }
 }
 
@@ -302,6 +334,7 @@ pub fn BrowserPagesMessage.validate(m: BrowserPagesMessage) fails { WireError } 
         if row.input.value == 0 { fail bad_browser("input") }
         if row.last_fault is .Some(word) && !browser_fault_token(word) { fail bad_browser("last_fault") }
         if row.width > MAX_BROWSER_SIDE || row.height > MAX_BROWSER_SIDE { fail bad_browser("size") }
+        if row.display == .Auto { fail bad_browser("display") }
         for j in 0..i { if m.pages[j].input == row.input { fail bad_browser("input") } }
     }
     for row in m.recent {

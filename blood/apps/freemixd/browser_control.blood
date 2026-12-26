@@ -74,6 +74,7 @@ priv fn page_action(order: freemix.protocol.BrowserOrder) -> BrowserAction {
         .Text { text } => .Gesture([.Focus(true), .Text(text.clone())]),
         .Zoom { percent } => .Zoom(percent),
         .Mute { muted } => .Mute(muted),
+        .Display { way } => .Display(match way { .Auto => .Auto, .Own => .Own, .Capture => .Capture }),
         .Action { action } => match action {
             .Home => .Home,
             .Top => page_chord("Home", []),
@@ -135,6 +136,12 @@ priv fn page_rows(desk: BrowserDesk, show: freemix.engine.ShowState) -> Vec<free
             row.back = v.back
             row.forward = v.forward
             row.away = v.away
+            row.display = if s.own_display { .Own } else { .Capture }
+            row.display_reason = match s.display_reason {
+                .Transparent => .Transparent, .Trial => .Trial, .AsFast => .AsFast, .Slower => .Slower, .Failed => .Failed,
+                .Pinned => .Pinned, .Unsupported => .Unsupported,
+            }
+            row.display_pin = match s.display_pin { .Auto => .Auto, .Own => .Own, .Capture => .Capture }
             row.starts_again = s.starts_again
             if s.fault is .Some(why) { row.last_fault = .Some(why.token()) }
         }

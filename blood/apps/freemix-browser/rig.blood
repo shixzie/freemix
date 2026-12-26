@@ -30,6 +30,8 @@ priv struct Rig {
     heavy: bool = false
     /// Pages' processes without a filter yet, and since when.
     young: Vec<(u64, u64)> = []
+    /// Chromium's display, when it has one.
+    screen: Option<RigScreen> = .None
 }
 
 priv fn proc_text(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -78,9 +80,11 @@ priv fn clear_profile(plan: freemix.browser.ChromiumPlan) needs { std.sys.Fs } {
 }
 
 priv fn rig_start(mut r: Rig, plan: freemix.browser.ChromiumPlan, engine: str, output: Option<PageOutput>) -> bool
-    needs { std.sys.Net, std.sys.Fs, freemix.process.Processes } {
+    needs { std.sys.Net, std.sys.Fs, std.sys.Unix, std.sys.Stdio, freemix.process.Processes } {
     if !rig_listen(mut r) { return false }
     clear_profile(plan)
+    r.screen = open_screen(plan)
+    if plan.display.is_some() && r.screen.is_none() { return false }
     let status = proc_text("/proc/self/status") ?? ""
     let .Some(user) = freemix.browser.status_user(status) else { return false }
     r.user = user
@@ -338,8 +342,9 @@ priv fn rig_finish(mut r: Rig, plan: freemix.browser.ChromiumPlan) needs { std.s
     if !plan.keep { clear_profile(plan) }
 }
 
-priv fn rig_close(state: std.sync.Mutex<Rig>) needs { std.sys.Net } {
+priv fn rig_close(state: std.sync.Mutex<Rig>) needs { std.sys.Net, freemix.devices.PipewireSys } {
     state.with { mut r =>
+        if r.screen.take() is .Some(s) { close_screen(mut s) }
         for s in r.sockets { close_raw(s.raw) }
         r.sockets = []
         if r.listener >= 0 { close_raw(r.listener) }
@@ -348,7 +353,7 @@ priv fn rig_close(state: std.sync.Mutex<Rig>) needs { std.sys.Net } {
 }
 
 pub layer ChromiumRig(plan: freemix.browser.ChromiumPlan, engine: str, output: Option<PageOutput>): freemix.browser.WebkitNet, freemix.browser.ChromiumLink
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, freemix.process.Processes } {
+    needs { std.sys.Net, std.sys.Fs, std.sys.Unix, std.sys.Stdio, std.sys.Clock, std.os.Libc, freemix.process.Processes, freemix.devices.PipewireSys } {
     let state: std.sync.Mutex<Rig> = std.sync.Mutex.new(Rig {})
     defer rig_close(state)
 
@@ -393,6 +398,23 @@ pub layer ChromiumRig(plan: freemix.browser.ChromiumPlan, engine: str, output: O
         state.with { mut r => rig_health(mut r, plan, page) }
     }
     fn heavy() -> bool { state.with { mut r => rig_heavy(mut r, plan) } }
+    fn screened() -> bool { plan.display.is_some() }
+    fn screen(draw: bool) -> Option<u64> {
+        state.with { mut r =>
+            let .Some(s) = r.screen.take() else { return Option<u64>.None }
+            let count = turn_screen(mut s, draw)
+            r.screen = .Some(move s)
+            count
+        }
+    }
+    fn screen_picture(again: bool) -> Option<Vec<u8>> {
+        state.with { mut r =>
+            let .Some(s) = r.screen.take() else { return Option<Vec<u8>>.None }
+            let picture = screen_picture(mut s, again)
+            r.screen = .Some(move s)
+            picture
+        }
+    }
     fn unconfined() -> bool {
         let child = state.with { r => r.child }
         let .Some(id) = child else { return false }
