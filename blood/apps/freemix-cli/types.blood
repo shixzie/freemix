@@ -11,8 +11,8 @@ namespace freemix_cli_main
 //     accepted/refused journal records (`append_accepted` / `append_refusal`)
 //     that carry the monotonic revision and idempotency receipts;
 //   * Program frames are rendered from simulated sources through
-//     `freemix.render.render_program` / `render_preview` and encoded to P6 PPM
-//     or PNG bytes (`freemix.render.encode_still`).
+//     `freemix.render.render_program` / `render_preview` and encoded to P6 PPM,
+//     PNG, JPEG or WebP bytes (`freemix.render.encode_still`).
 
 pub const DEFAULT_RENDER_WIDTH: u64 = 640
 pub const DEFAULT_RENDER_HEIGHT: u64 = 360

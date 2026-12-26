@@ -180,3 +180,29 @@ test "property: captured still checksum and verification are deterministic" (see
         assert verify_still_record(record)
     }
 }
+
+test "still export WebP round trips transparent, partial and opaque alpha" {
+    let gallery = StillGallery.new()
+    let frame = st_frame(3, 2, 7, 0)
+    frame.data[3] = 0
+    frame.data[7] = 128
+    let meta = capture_still(mut gallery, frame, .Webp, .Program, 1)?
+    assert meta.file_name == "still-0001.webp" && meta.format == .Webp
+    assert verify_still_record(gallery.records[0])
+    let bytes = gallery.records[0].encoded.view_of()
+    let decoded = freemix.video.decode_still(bytes, freemix.video.StillDecodeLimits.default())?
+    assert decoded.format == .Webp
+    assert decoded.frame.width == 3 && decoded.frame.height == 2
+    // Transparent RGB is invisible. Check alpha there and all four
+    // channels everywhere else, including the half-transparent pixel.
+    assert decoded.frame.pixels[3..24].eq(frame.data[3..24])
+}
+
+test "still export WebP rejects a short RGBA buffer before recording a capture" {
+    let gallery = StillGallery.new()
+    let frame = st_frame(1, 1, 7, 0)
+    frame.data = [1, 2, 3]
+    let result = try capture_still(mut gallery, frame, .Webp, .Program, 1)
+    assert result is .Err(.Video(.BufferLengthMismatch { expected: 4, actual: 3 }))
+    assert gallery.len() == 0 && gallery.next_sequence == 1 && gallery.total_captured == 0
+}

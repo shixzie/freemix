@@ -134,9 +134,10 @@ For a finished recording, `freemix-cli export` can create a ProRes 422
 MOV or a VP9 WebM. See [offline export](OFFLINE_EXPORT.md) for input
 requirements and verification steps.
 
-`freemix-cli render` and `demo` accept `.png`, `.jpg`, `.jpeg` and `.ppm`
-in any letter case. PNG keeps transparency. JPEG and PPM use a black
-background. Extensionless names select PPM.
+`freemix-cli render` and `demo` select the still format from the final
+extension: `.png`, `.jpg`, `.jpeg`, `.webp` or `.ppm`, in any letter case.
+PNG and WebP keep transparency. JPEG and PPM use a black background.
+Extensionless names select PPM. Live daemon stills remain PNG.
 
 ## Hardware acceleration
 
