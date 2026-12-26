@@ -146,10 +146,10 @@ messages and Studio options.
 
 ## Guest return encoders
 
-The daemon can send stereo Opus audio and same-size VP8 pictures through
-libavcodec directly. This path accepts studio PCM and I420 pixels. Incoming
-media still goes through supervised FFmpeg processes, as do scaled video
-and H.264 returns. Keep FFmpeg installed even on hosts with the libraries.
+The daemon can send stereo Opus audio and selected same-size VP8 or H.264
+pictures through libavcodec directly. This path accepts studio PCM and I420
+pixels. Incoming media and scaled video still use supervised FFmpeg
+processes. Keep FFmpeg installed even on hosts with the libraries.
 
 The direct encoders run on the CPU. They require the exact library versions
 whose structure layouts were checked with `tools/av_layout.py`: Debian
@@ -162,6 +162,14 @@ to try direct VP8 with process fallback. After an encoder clock correction,
 the first guest received 29.95 pictures/s at 4.01 Mbit/s in a four-guest
 test. Eight-guest capacity remains unverified. See
 [the measurement limits](CERTIFICATION.md#24-guests-on-phones-and-in-safari).
+
+`FM_GUEST_VIDEO_ENCODER=x264` selects experimental direct software H.264
+for the unscaled 1280×720 Program return at 30 fps and 2.5 Mbit/s. This
+setting leaves VP8 and every other step on the process path. It also
+affects phones sharing that Program return. The FFmpeg build must include
+libx264. If the library is unavailable or stops delivering valid pictures,
+the row switches to the command encoder. The separate VideoToolbox worker
+remains opt-in.
 
 Opus uses the library when available. Set `FM_GUEST_VOICE_ENCODER=ffmpeg`
 before launch to keep it in a separate process. For diagnostics,

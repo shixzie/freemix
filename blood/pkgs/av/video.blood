@@ -13,6 +13,8 @@ pub enum VideoPoll {
 /// IDs belong to this provider instance. One producer and consumer per ID.
 pub shareable service Video default Video.Off {
     fn open_vp8(width: u64, height: u64, rate: u64, bitrate_bps: u64) -> Option<u64>
+    /// Fixed software profile: 1280x720, 30/1, 2.5 Mbit/s, Annex B.
+    fn open_x264_720() -> Option<u64>
     fn offer(id: u64, pts_ms: u64, force_keyframe: bool, i420: [u8]) -> VideoOffer
     fn poll(id: u64) -> VideoPoll
     fn close(id: u64)
@@ -21,6 +23,7 @@ pub shareable service Video default Video.Off {
 }
 
 pub layer Video.Off: Video {
+    fn open_x264_720() -> Option<u64> { .None }
     fn open_vp8(width: u64, height: u64, rate: u64, bitrate_bps: u64) -> Option<u64> { .None }
     fn offer(id: u64, pts_ms: u64, force_keyframe: bool, i420: [u8]) -> VideoOffer { .Failed }
     fn poll(id: u64) -> VideoPoll { .Failed }
@@ -29,6 +32,7 @@ pub layer Video.Off: Video {
 }
 
 priv struct VideoRow {
+    x264: bool = false
     id: u64
     size: VideoSize
     // Exactly one encoder unless checked out by a worker. The two FIFOs
@@ -109,7 +113,7 @@ priv fn remove_video(mut bank: VideoBank, id: u64) -> Option<Encoder> {
     .None
 }
 
-priv struct VideoJob { id: u64, size: VideoSize, encoder: Encoder, input: VideoInput }
+priv struct VideoJob { id: u64, size: VideoSize, encoder: Encoder, input: VideoInput, x264: bool }
 
 priv fn next_video(mut bank: VideoBank) -> Option<VideoJob> {
     let count = bank.rows.len()
@@ -119,7 +123,7 @@ priv fn next_video(mut bank: VideoBank) -> Option<VideoJob> {
         bank.cursor = (i + 1) % count
         let .Some(input) = bank.rows[i].waiting.try_remove(0) else { return .None }
         let .Some(encoder) = std.mem.take(mut bank.rows[i].idle) else { return .None }
-        return .Some(VideoJob { id: bank.rows[i].id, size: bank.rows[i].size, encoder, input })
+        return .Some(VideoJob { id: bank.rows[i].id, size: bank.rows[i].size, encoder, input, x264: bank.rows[i].x264 })
     }
     .None
 }
@@ -151,26 +155,33 @@ priv fn shutdown_video(api: Option<Api>, state: std.sync.Mutex<VideoBank>) needs
     unload_api(a)
 }
 
+priv fn open_video(api: Option<Api>, state: std.sync.Mutex<VideoBank>, size: VideoSize, x264: bool) -> Option<u64>
+    needs { CodecSys, VideoSys } {
+    let .Some(a) = api else { return .None }
+    if !valid_video(size) { return .None }
+    let reserved = state.with { mut bank => reserve_video(mut bank) }
+    let .Some(id) = reserved else { return .None }
+    let result = if x264 { create_x264(a, size) } else { create_video(a, size) }
+    state.with { mut bank =>
+        bank.opening -= 1
+        if result is .Some(e) {
+            bank.rows.push(VideoRow { id, size, x264, idle: .Some(e) })
+        }
+    }
+    if result is .Some(_) { .Some(id) } else { .None }
+}
+
 pub layer Video.Live: Video needs { CodecSys, VideoSys } {
     let api: Option<Api> = load_api()
     let state: std.sync.Mutex<VideoBank> = std.sync.Mutex.new(VideoBank {})
     defer shutdown_video(api, state)
 
     fn open_vp8(width: u64, height: u64, rate: u64, bitrate_bps: u64) -> Option<u64> {
-        let .Some(a) = api else { return .None }
         let size = VideoSize { width, height, rate, bitrate: bitrate_bps }
-        if !valid_video(size) { return .None }
-        let reserved = state.with { mut bank => reserve_video(mut bank) }
-        let .Some(id) = reserved else { return .None }
-        let result = create_video(a, size)
-        state.with { mut bank =>
-            bank.opening -= 1
-            if result is .Some(e) {
-                bank.rows.push(VideoRow { id, size, idle: .Some(e) })
-            }
-        }
-        if result is .Some(_) { .Some(id) } else { .None }
+        open_video(api, state, size, false)
     }
+
+    fn open_x264_720() -> Option<u64> { open_video(api, state, VT_SESSION, true) }
 
     fn offer(id: u64, pts_ms: u64, force_keyframe: bool, i420: [u8]) -> VideoOffer {
         let status = state.with { mut bank => check_offer(bank, id, pts_ms, i420.len()) }
@@ -193,7 +204,7 @@ pub layer Video.Live: Video needs { CodecSys, VideoSys } {
         let .Some(a) = api else { return false }
         let next = state.with { mut bank => next_video(mut bank) }
         let .Some(job) = next else { return false }
-        let output = encode_video(a, job.encoder, job.size, job.input)
+        let output = encode_video(a, job.encoder, job.size, job.input, job.x264)
         let kept = state.with { mut bank => finish_video(mut bank, job, move output) }
         if !kept { destroy(a, job.encoder) }
         true

@@ -70,8 +70,12 @@ pub fn VtAgreement.selection(a: VtAgreement) -> freemix.network.WebrtcPrimary { 
 /// 360p or a lower bitrate does not authorize substituting that output.
 /// Callers must separately recheck liveness, draw provenance and ownership.
 pub fn VtAgreement.matches_output(a: VtAgreement, canvas: (u64, u64)) -> bool {
-    let step = a.key.step
-    a.key.source == .Program && a.key.codec == .H264 && canvas == (1280, 720) &&
+    return_h264_720(a.key, canvas)
+}
+
+priv fn return_h264_720(key: ReturnKey, canvas: (u64, u64)) -> bool {
+    let step = key.step
+    key.source == .Program && key.codec == .H264 && canvas == (1280, 720) &&
         step.long == 1280 && step.short == 720 && step.rate == 30 && step.bitrate_bps == 2_500_000
 }
 

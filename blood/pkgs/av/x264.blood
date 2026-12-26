@@ -1,0 +1,52 @@
+namespace freemix.av
+
+// Outbound I420 only. As with the command encoder, no B pictures or
+// lookahead. The caller checks each output's codec timestamp and IDR flag.
+priv fn x264_config(a: Api, ctx: u64, codec: u64, q: VideoSize) -> bool needs { CodecSys, VideoSys } {
+    let b = q.bitrate.to_i64()
+    video_parameters(a, ctx, q) &&
+    CodecSys.option(a.option, ctx, c"time_base", c"1/1000", 0) == 0 &&
+    VideoSys.video_int(a.option_int, ctx, c"b", b, 0) == 0 &&
+    VideoSys.video_int(a.option_int, ctx, c"maxrate", b, 0) == 0 &&
+    VideoSys.video_int(a.option_int, ctx, c"bufsize", b / 2, 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"threads", c"2", 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"bf", c"0", 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"g", c"300", 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"preset", c"veryfast", 1) == 0 &&
+    CodecSys.option(a.option, ctx, c"tune", c"zerolatency", 1) == 0 &&
+    CodecSys.option(a.option, ctx, c"profile", c"baseline", 1) == 0 &&
+    CodecSys.option(a.option, ctx, c"level", c"3.1", 1) == 0 &&
+    CodecSys.option(a.option, ctx, c"forced-idr", c"1", 1) == 0 &&
+    CodecSys.option(a.option, ctx, c"x264-params", c"fps=30:annexb=1:repeat-headers=1:scenecut=0", 1) == 0 &&
+    CodecSys.start(a.start, ctx, codec, 0) == 0
+}
+
+priv fn create_x264(a: Api, q: VideoSize) -> Option<Encoder> needs { CodecSys, VideoSys } {
+    let codec = CodecSys.encoder(a.find_encoder, c"libx264")
+    let .Some(e) = allocate_encoder(a, codec) else { return .None }
+    if x264_config(a, e.ctx, codec, q) && video_buffer(a, e.frame, q) { return .Some(e) }
+    destroy(a, e)
+    .None
+}
+
+// x264 mixes three- and four-byte start codes. Convert only its local
+// packets to the existing four-byte framing, leaving all NAL bytes intact.
+priv fn x264_normalize(data: [u8], key: bool) -> Option<Vec<u8>> {
+    if data.len > VT_PACKET_LIMIT { return .None }
+    let pos = 0u64
+    let out: Vec<u8> = []
+    for _ in 0..256 {
+        if pos == data.len { break }
+        if pos + 4 >= data.len || data[pos] != 0 || data[pos + 1] != 0 { return .None }
+        let one = if data[pos + 2] == 0 { pos + 3 } else { pos + 2 }
+        if data[one] != 1 { return .None }
+        let first = one + 1
+        let end = vt_boundary(data, first + 1)
+        if end <= first + 1 || out.len() + 4 + (end - first) > VT_PACKET_LIMIT { return .None }
+        out.push_bytes([0, 0, 0, 1])
+        out.push_bytes(data[first..end])
+        pos = end
+    }
+    if pos != data.len || !vt_framed(out.view_of(), key) { return .None }
+    .Some(move out)
+}

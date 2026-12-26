@@ -714,6 +714,27 @@ separate single-guest check also timed out during connection. In two
 diagnostic rounds at 640×360, all sixteen Connect clicks reached the
 button and all guests connected. The intermittent failure remains open.
 
+**Direct software H.264.** Use a fresh absolute capture path. The guest
+test disables child processes, drives the encoder synchronously and
+reassembles RTP locally. Decode each group independently to check that
+forced keyframes carry their own parameter sets. These checks do not
+measure scheduling, receiver feedback, network delivery or capacity.
+
+```sh
+FM_AV_X264=1 FM_X264_CAPTURE="$OUT/joined.h264" blood test --db "$DB" \
+  --engine native --release --show-output pkgs/av pkgs/guest_media -k x264
+python3 tools/av_x264.py "$OUT/joined.h264"
+```
+
+Without `FM_X264_CAPTURE` the guest test checks the requested Program
+size only. On an M5 the three groups of 30 reassembled pictures used
+3.12, 2.43 and 2.48 Mbit. The encoder's 2.5 Mbit/s target allows a
+startup burst. In a separate trial with authored Program frames and a
+simulated browser seat, software, VideoToolbox and software again
+delivered 1, 19 and 8 decoded pictures. A simulated keyframe request
+caused a 232 ms gap; the switch back to software took 33 ms between
+pictures. A second queue received the software return throughout.
+
 **Already proven.** Real Chromium and Firefox, up to eight guests (`rtc_daemon.sh`), behind symmetric routers with coturn, over TCP and with loss (`rtc_nat.sh`). Separation of channels, guest to guest in 280 to 365 ms (`intercom_daemon.sh`). Real SIP phones baresip and linphonec, and kamailio (`sip_daemon.sh`, passed three times). Safari never.
 
 **Known not to be met.** There is no simulcast, and a guest's camera reaches the show with at most 12 pictures a second. Earlier builds passed three eight-guest 1080p30 loopback runs at 4 Mbit/s. Capacity on the current build remains unverified.

@@ -1,0 +1,83 @@
+namespace freemix.av
+
+test "libx264 prefixes normalize without changing escaped bytes or accepting a missing IDR" {
+    let mixed: Vec<u8> = [0,0,0,1,6,3,0,0,3,1,0,0,1,65,9]
+    let expected: Vec<u8> = [0,0,0,1,6,3,0,0,3,1,0,0,0,1,65,9]
+    assert x264_normalize(mixed, false) == .Some(expected)
+    assert x264_normalize(mixed, true).is_none()
+    assert x264_normalize(mixed[0..14], false).is_none()
+    assert x264_normalize(mixed[1..10], false).is_none()
+    assert !vt_framed(mixed, false)
+}
+
+// Check the seven ordinal bits, bright reference bar and distinct U/V
+// values in the top stripe, allowing for lossy reconstruction.
+priv fn x264_picture(frame: u64, i: u64) -> bool needs { CodecSys } {
+    if video_word(frame + VP_WIDTH) != 1280 || video_word(frame + VP_HEIGHT) != 720 ||
+       video_word(frame + FRAME_FORMAT) != 0 || pointer(frame + VP_PTS) != i * 1000 / 30 { return false }
+    for plane in 0..3 {
+        let base = pointer(frame + VP_DATA + plane * 8)
+        let stride = video_word(frame + VP_STRIDE + plane * 4)
+        let width: u64 = if plane == 0 { 1280 } else { 640 }
+        if base == 0 || stride < width || stride > 4096 { return false }
+        let line = Vec.zeroed_u8(width)
+        let _ = CodecSys.av_read(mut line, base + 16 * stride, width)
+        for bar in 0..8 {
+            let value = line[(2 * bar + 1) * width / 16]
+            if plane == 0 {
+                if (value > 126) != (bar == 7 || ((i >> bar) & 1) == 1) { return false }
+            } else if plane == 1 {
+                if value < 76 || value > 116 { return false }
+            } else if value < 144 || value > 184 { return false }
+        }
+    }
+    true
+}
+
+test "libx264 direct 720p30 Annex B decodes from each forced IDR without preroll" {
+    provide { std.Unsafe } { provide { CodecSys, VideoSys, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if std.sys.Env.var_non_empty("FM_AV_X264") is .None { return }
+        let .Some(a) = load_api() else { assert false; return }
+        defer unload_api(a)
+        let q = VT_SESSION
+        let .Some(e) = create_x264(a, q) else { assert false; return }
+        defer destroy(a, e)
+        let find = CodecSys.av_find(a.codec_lib, c"avcodec_find_decoder_by_name")
+        let send = CodecSys.av_find(a.codec_lib, c"avcodec_send_packet")
+        let receive = CodecSys.av_find(a.codec_lib, c"avcodec_receive_frame")
+        if find == 0 || send == 0 || receive == 0 { assert false; return }
+        let decoder = CodecSys.encoder(find, c"h264")
+        for second in 0..3 {
+            // A new decoder has no extradata, parameter sets or references.
+            let .Some(d) = allocate_encoder(a, decoder) else { assert false; return }
+            defer destroy(a, d)
+            assert CodecSys.option(a.option, d.ctx, c"threads", c"1", 0) == 0
+            assert CodecSys.start(a.start, d.ctx, decoder, 0) == 0
+            let total = 0u64
+            for n in 0..30 {
+                let i = second * 30 + n
+                let input = VideoInput { pts: vt_draw(i), codec_ms: i * 1000 / 30, force: n == 0, pixels: vt_pattern(i) }
+                assert CodecSys.writable(a.writable, e.frame) >= 0
+                assert video_copy(e.frame, q, input.pixels)
+                video_stamp(a, e, q, input)
+                assert CodecSys.transfer(a.send, e.ctx, e.frame) == 0
+                assert CodecSys.transfer(a.receive, e.ctx, e.packet) == 0
+                defer CodecSys.unref(a.unref, e.packet)
+                assert pointer(e.packet + VP_PACKET_PTS) == input.codec_ms
+                let flags = video_word(e.packet + VP_PACKET_FLAGS)
+                assert (flags & 6) == 0 && ((flags & 1) != 0) == input.force
+                let .Some(bytes) = packet_bytes(e.packet, VT_PACKET_LIMIT) else { assert false; return }
+                assert x264_normalize(bytes, input.force).is_some()
+                total += bytes.len()
+                assert CodecSys.transfer(send, d.ctx, e.packet) == 0
+                assert CodecSys.transfer(receive, d.ctx, d.frame) == 0
+                assert x264_picture(d.frame, i)
+            }
+            assert CodecSys.transfer(send, d.ctx, 0) == 0
+            assert CodecSys.transfer(receive, d.ctx, d.frame) == VT_EOF
+            std.sys.Stdio.eprintln("libx264: decoded 30 pictures starting at IDR ${second * 30}, ${total * 8} bits")
+        }
+        assert CodecSys.transfer(a.send, e.ctx, 0) == 0
+        assert CodecSys.transfer(a.receive, e.ctx, e.packet) == VT_EOF
+    } }
+}

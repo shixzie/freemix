@@ -122,7 +122,7 @@ priv fn video_stamp(a: Api, e: Encoder, q: VideoSize, input: VideoInput) needs {
     set_int(e.frame + a.type_offset, if input.force { 1 } else { 0 }) // I or NONE
 }
 
-priv fn encode_video(a: Api, e: Encoder, q: VideoSize, input: VideoInput) -> VideoPoll needs { CodecSys } {
+priv fn encode_video(a: Api, e: Encoder, q: VideoSize, input: VideoInput, x264: bool = false) -> VideoPoll needs { CodecSys } {
     if CodecSys.writable(a.writable, e.frame) < 0 || !video_copy(e.frame, q, input.pixels) { return .Failed }
     video_stamp(a, e, q, input)
     // With zero lag even EAGAIN here means we lost the one-in/one-out contract.
@@ -132,7 +132,11 @@ priv fn encode_video(a: Api, e: Encoder, q: VideoSize, input: VideoInput) -> Vid
     let flags = video_word(e.packet + VP_PACKET_FLAGS)
     let key = (flags & 1) != 0
     if pts != input.codec_ms || (flags & 6) != 0 || (input.force && !key) { return .Failed }
-    let .Some(bytes) = packet_bytes(e.packet, 4_194_304) else { return .Failed }
+    let .Some(bytes) = packet_bytes(e.packet, if x264 { VT_PACKET_LIMIT } else { 4_194_304 }) else { return .Failed }
+    if x264 {
+        let .Some(annex) = x264_normalize(bytes.view_of(), key) else { return .Failed }
+        return .Packet { pts_ms: input.pts, keyframe: key, bytes: move annex }
+    }
     if bytes.len() < 3 || ((bytes[0] & 1) == 0) != key || (bytes[0] & 16) == 0 { return .Failed }
     if key && (bytes.len() < 10 || bytes[3] != 0x9d || bytes[4] != 1 || bytes[5] != 0x2a) { return .Failed }
     .Packet { pts_ms: input.pts, keyframe: key, bytes }

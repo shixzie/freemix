@@ -6,8 +6,11 @@ priv enum ReturnBackend { Command, Direct(u64) }
 
 priv const RETURN_PENDING: u64 = 2
 
-priv fn return_backend(key: ReturnKey, width: u64, height: u64, w: u64, h: u64) -> ReturnBackend needs { freemix.av.Video } {
-    if key.codec == .Vp8 && width == w && height == h {
+priv fn return_backend(key: ReturnKey, width: u64, height: u64, w: u64, h: u64, x264: bool = false) -> ReturnBackend needs { freemix.av.Video } {
+    if width != w || height != h { return .Command }
+    if x264 {
+        if return_h264_720(key, (w, h)) && freemix.av.Video.open_x264_720() is .Some(id) { return .Direct(id) }
+    } else if key.codec == .Vp8 {
         if freemix.av.Video.open_vp8(w, h, key.step.rate, key.step.bitrate_bps) is .Some(id) { return .Direct(id) }
     }
     .Command
@@ -52,6 +55,16 @@ priv fn return_submit(mut e: ReturnEncoder, at_ms: u64, force: bool, planes: [u8
     }
 }
 
+priv fn direct_payloads(key: ReturnKey, keyframe: bool, bytes: [u8]) -> Vec<Vec<u8>> {
+    let most = freemix.network.WEBRTC_MAX_PAYLOAD_BYTES
+    if key.codec == .H264 {
+        let .Some(units) = freemix.av.vt_annex_b_units(bytes, keyframe) else { return [] }
+        return freemix.network.rtp_h264_payloads(units, most)
+    }
+    if key.codec != .Vp8 || bytes.len() < 3 || bytes.len() > MAX_UNREAD || keyframe != (bytes[0] & 1 == 0) { return [] }
+    freemix.network.rtp_vp8_payloads(bytes, most)
+}
+
 /// Never pair an answer with a different draw, even if the codec skipped a frame.
 priv fn return_packets(mut e: ReturnEncoder, id: u64, now_ms: u64) -> Vec<ReturnPicture> needs { freemix.av.Video } {
     let out: Vec<ReturnPicture> = []
@@ -67,12 +80,12 @@ priv fn return_packets(mut e: ReturnEncoder, id: u64, now_ms: u64) -> Vec<Return
             return_release_video(mut e)
             break
         }
-        if pts_ms != e.marks[0].at_ms || bytes.len() < 3 || bytes.len() > MAX_UNREAD || keyframe != (bytes[0] & 1 == 0) {
+        let payloads = direct_payloads(e.key, keyframe, bytes.view_of())
+        if pts_ms != e.marks[0].at_ms || payloads.is_empty() {
             return_release_video(mut e)
             break
         }
         let .Some(mark) = e.marks.try_remove(0) else { break }
-        let payloads = freemix.network.rtp_vp8_payloads(bytes.view_of(), freemix.network.WEBRTC_MAX_PAYLOAD_BYTES)
         out.push(ReturnPicture { key: e.key, at_ms: mark.at_ms, keyframe, payloads: move payloads, viewers: move mark.viewers, ticket: mark.ticket, route_epoch: mark.route_epoch })
     }
     out

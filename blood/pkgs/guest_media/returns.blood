@@ -414,11 +414,11 @@ priv struct ReturnEncoder {
     missed: u64 = 0
 }
 
-priv fn return_encoder(key: ReturnKey, width: u64, height: u64, now_ms: u64) -> Option<ReturnEncoder> needs { freemix.av.Video } {
+priv fn return_encoder(key: ReturnKey, width: u64, height: u64, now_ms: u64, x264: bool = false) -> Option<ReturnEncoder> needs { freemix.av.Video } {
     let (w, h) = return_size(key.step, width, height)
     let made = try PictureOut.new(key.codec, .Planes { width, height }, PictureQuality { width: w, height: h, bitrate_bps: key.step.bitrate_bps, rate: key.step.rate })
     let .Ok(out) = move made else { return .None }
-    let backend = return_backend(key, width, height, w, h)
+    let backend = return_backend(key, width, height, w, h, x264)
     .Some(ReturnEncoder { key, width, height, backend, out: move out, used_ms: now_ms })
 }
 
@@ -466,7 +466,7 @@ priv fn return_command_pump(mut e: ReturnEncoder, now_ms: u64) -> Vec<ReturnPict
 }
 
 /// The encoders of the daemon.
-pub struct ReturnEncoders { priv rows: Vec<ReturnEncoder>, priv counted_ms: u64, priv retired_missed: u64 = 0 }
+pub struct ReturnEncoders { priv rows: Vec<ReturnEncoder>, priv counted_ms: u64, priv retired_missed: u64 = 0, priv x264: bool = false }
 
 pub fn ReturnEncoders.new() -> ReturnEncoders { ReturnEncoders { rows: [], counted_ms: 0 } }
 pub fn ReturnEncoders.len(r: ReturnEncoders) -> u64 { r.rows.len() }
@@ -524,7 +524,7 @@ priv fn return_feed(mut r: ReturnEncoders, key: ReturnKey, now_ms: u64, d: Retur
         at = r.rows.len()
     }
     if at == r.rows.len() && at < MAX_RETURN_ENCODERS {
-        if return_encoder(key, d.width, d.height, now_ms) is .Some(e) {
+        if return_encoder(key, d.width, d.height, now_ms, r.x264) is .Some(e) {
             r.rows.push(move e)
             let _ = return_pump(mut r.rows[at], now_ms)
         }
@@ -583,9 +583,10 @@ priv fn return_publish(mut e: ReturnEncoder, move p: ReturnPicture) needs { Gues
     GuestReturns.finish(move p)
 }
 
-/// The daemon provides one session registry shared with its scoped VP8 worker.
-pub fn guest_video_serve(ending: std.sync.Atomic<bool>) needs { GuestReturns, freemix.av.Video, freemix.process.Processes, std.sys.Env, std.sys.Clock } {
+/// The daemon shares one session registry with its scoped software encoder.
+pub fn guest_video_serve(ending: std.sync.Atomic<bool>, x264: bool = false) needs { GuestReturns, freemix.av.Video, freemix.process.Processes, std.sys.Env, std.sys.Clock } {
     let all = ReturnEncoders.new()
+    all.x264 = x264
     let busy = false
     while !ending.load(.Acquire) { busy = return_step(mut all, rtc_now(), if busy { 1 } else { 15 }) }
     return_shutdown(mut all)

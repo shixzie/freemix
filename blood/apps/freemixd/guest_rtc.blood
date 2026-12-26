@@ -146,7 +146,8 @@ priv fn guest_rtc_reach(launch: GuestLaunch) -> freemix.guest_media.RtcReach nee
 
 priv fn guest_video_command() -> bool needs { std.sys.Env } {
     // Direct VP8 is opt-in until it meets the eight-guest return budget.
-    std.sys.Env.var("FM_GUEST_VIDEO_ENCODER") != .Some("native")
+    let mode = std.sys.Env.var("FM_GUEST_VIDEO_ENCODER")
+    mode != .Some("native") && mode != .Some("x264")
 }
 
 /// Whether anybody can get a picture back: guests in a browser, or video telephones.
@@ -165,7 +166,7 @@ priv fn guest_returns_worker(ending: std.sync.Atomic<bool>)
                         if !freemix.av.Video.work() { std.sys.Clock.sleep(std.time.millis(1)) }
                     }
                 }
-                freemix.guest_media.guest_video_serve(ending)
+                freemix.guest_media.guest_video_serve(ending, std.sys.Env.var("FM_GUEST_VIDEO_ENCODER") == .Some("x264"))
                 let _ = std.tasks.Task.join(move encoder)
             }
         }

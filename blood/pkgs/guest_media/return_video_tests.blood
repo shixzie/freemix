@@ -11,6 +11,7 @@ priv struct ReturnVideoTrace {
 priv fn rv_release(move trace: std.sync.Mutex<ReturnVideoTrace>) { let _ = std.sync.Mutex.into_inner(move trace) }
 
 priv layer ReturnVideoTest(trace: std.sync.Mutex<ReturnVideoTrace>): freemix.av.Video {
+    fn open_x264_720() -> Option<u64> { .None }
     fn open_vp8(width: u64, height: u64, rate: u64, bitrate_bps: u64) -> Option<u64> {
         trace.with { mut t => t.opened += 1 }
         if width == 640 && height == 360 && rate == 30 && bitrate_bps == 500_000 { .Some(42) } else { .None }

@@ -1,0 +1,92 @@
+namespace freemix.guest_media
+
+// Ordinal stripe above moving tiles. Enough motion to exercise FU-A.
+priv fn x264_tiles(i: u64) -> Vec<u8> {
+    let rgba = Vec.filled<u8>(1280 * 720 * 4, 255)
+    let seed = i + 17
+    for y in 0..45 {
+        for x in 0..80 {
+            seed = (seed * 1664525 + 1013904223) % 4294967296
+            let gray = if y >= 4 { 48 + (seed >> 25) } else if ((128 + i) >> (x / 10)) & 1 == 1 { 220 } else { 32 }
+            for row in 0..16 {
+                let at = ((16 * y + row) * 1280 + x * 16) * 4
+                for col in 0..16 {
+                    for c in 0..3 { rgba[at + 4 * col + c] = gray.to_u8() }
+                }
+            }
+        }
+    }
+    move rgba
+}
+
+priv fn x264_capture(desk: ReturnDesk) -> Vec<u8> needs { GuestReturns, freemix.av.Video, freemix.process.Processes, std.sys.Env, std.test.Asserts } {
+    let all = ReturnEncoders.new()
+    all.x264 = true
+    defer return_shutdown(mut all)
+    let key = vt_test_key()
+    let assembler = freemix.network.RtpFrameAssembler.new(.H264)
+    let stream: Vec<u8> = []
+    let seq = 65530u16
+    let prev = 0u64
+    let fragmented = false
+    for i in 0..90 {
+        let at = 77000 + i * 1000 / 30 + i / 17 * 111
+        if i == 30 || i == 60 { GuestReturns.keyframe(key) }
+        let viewers: Vec<ReturnViewer> = [rt_viewer(1, 5 + i)]
+        assert desk.offer(ReturnDrawn { source: .Program, at_ms: at, width: 1280, height: 720, rgba: x264_tiles(i), viewers: viewers.clone() })
+        assert return_step(mut all, at, 0)
+        assert all.len() == 1 && all.rows[0].backend is .Direct(_)
+        assert freemix.av.Video.work()
+        assert !return_step(mut all, at + 1, 0)
+        let done = GuestReturns.take()
+        assert done.len() == 1
+        let p = done[0]
+        assert p.at_ms == at && p.previous_ms == .Some(prev) && p.viewers == viewers
+        assert p.key == key && p.keyframe == (i % 30 == 0) && !p.payloads.is_empty()
+        prev = at
+        for j in 0..p.payloads.len() {
+            let marker = j + 1 == p.payloads.len()
+            assert !p.payloads[j].is_empty() && p.payloads[j].len() <= freemix.network.WEBRTC_MAX_PAYLOAD_BYTES
+            if p.payloads[j][0] & 31 == 28 { fragmented = true }
+            let frames = assembler.push(freemix.network.RtpPacket {
+                marker, payload_type: 108, sequence: seq, timestamp: (at * 90).to_u32(),
+                ssrc: 100, csrc: [], extension: .None, payload: p.payloads[j].clone()
+            })
+            seq = seq.wrapping_add(1)
+            assert frames.len() == (if marker { 1 } else { 0 })
+            for frame in frames {
+                assert frame.timestamp == (at * 90).to_u32() && frame.keyframe == p.keyframe
+                stream.push_bytes(frame.bytes)
+            }
+        }
+    }
+    assert fragmented && assembler.dropped() == 0 && all.rows[0].missed == 0
+    move stream
+}
+
+priv fn x264_board(desk: ReturnDesk) -> (u64, u64) {
+    provide { GuestReturns.On(desk) } {
+        GuestReturns.watch([vt_test_key()], [])
+        let asks = desk.asks(1280, 720, 77000)
+        if asks.draw.len() != 1 || asks.draw[0].source != .Program { return (0, 0) }
+        (asks.draw[0].long, asks.draw[0].short)
+    }
+}
+
+priv fn x264_run(desk: ReturnDesk) -> Vec<u8> needs { freemix.av.Video, freemix.process.Processes, std.sys.Env, std.test.Asserts } {
+    provide { GuestReturns.On(desk) } { x264_capture(desk) }
+}
+
+test "guest return video: live libx264 sends 90 pictures through RTP without a child" {
+    provide { std.Unsafe } { provide { freemix.av.CodecSys, freemix.av.VideoSys, std.sys.SystemEnv, std.sys.SystemFs, freemix.process.Processes.Unavailable } {
+        let desk = ReturnDesk.new()
+        defer ReturnDesk.release(move desk)
+        assert x264_board(desk) == (1280, 720)
+        let .Some(path) = std.sys.Env.var_non_empty("FM_X264_CAPTURE") else { return }
+        assert !std.sys.Fs.exists(path)?
+        provide { freemix.av.Video.Live } {
+            let stream = x264_run(desk)
+            std.sys.Fs.write_atomic(path, stream)?
+        }
+    } }
+}
