@@ -1,0 +1,198 @@
+namespace freemix.live_video
+
+// Fractional 48 kHz blocks, fed to both the detector and the real recorder.
+// Keep the normal AAC mix and compare its PCM24 twin on the second audio track.
+priv const SR_TICKS: u64 = 40
+priv const SR_BYTES: u64 = 32 * 16 * 4
+
+priv fn sr_start(rate: freemix.types.FrameRate, tick: u64) -> u64 { tick * 48_000 * rate.den / rate.num }
+
+priv fn sr_click(rate: freemix.types.FrameRate, tick: u64) -> Option<u64> {
+    match tick {
+        17 | 27 => .Some(sr_start(rate, tick + 1) - 1)
+        22 | 33 => .Some(sr_start(rate, tick))
+        _ => .None
+    }
+}
+
+// Quantise the sine to a grid inside PCM24 so decoding must be bit exact.
+priv fn sr_block(rate: freemix.types.FrameRate, tick: u64, first: u64, n: u64) -> Vec<f32> {
+    let (hz, peak) = match tick {
+        2 | 3 | 4 | 5 => (1125.0f64, 8192.0f64)
+        9 | 10 | 11 | 12 => (4500.0f64, 16384.0f64)
+        _ => (0.0f64, 0.0f64)
+    }
+    let click = sr_click(rate, tick)
+    let pcm: Vec<f32> = []
+    for j in 0..n {
+        let phase = 6.283185307179586 * hz * (first + j).to_f64() / 48_000.0
+        let x = ((peak * phase.sin() + 0.5).floor() / 32768.0).to_f32()
+        pcm.push(x)
+        pcm.push(if click == .Some(first + j) { -0.75f32 } else { -x })
+    }
+    pcm
+}
+
+priv fn sr_tracks(pcm: [f32]) -> Vec<f32> {
+    let tracks: Vec<f32> = []
+    for j in 0..pcm.len() / 2 {
+        for _ in 0..2 {
+            tracks.push(pcm[2*j])
+            tracks.push(pcm[2*j+1])
+        }
+    }
+    tracks
+}
+
+priv fn sr_finish(id: freemix.live_sink.SinkHandle, total: u64)
+    needs { freemix.live_sink.Sinks, std.sys.Clock } fails { freemix.live_sink.SinkError } {
+    freemix.live_sink.Sinks.stop(id)?
+    for _ in 0..4000 {
+        freemix.live_sink.Sinks.pump(5000)?
+        if freemix.live_sink.Sinks.status(id)?.ended { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    let result = freemix.live_sink.Sinks.reap(id)?
+    assert result.status.phase == .Finished && result.status.encoded_frames == SR_TICKS
+    assert result.status.accepted_samples == total && result.status.dropped_frames == 0
+}
+
+priv fn sr_write_signal(path: str, rate: freemix.types.FrameRate) -> Vec<u8>
+    needs { freemix.live_sink.Sinks, std.sys.Clock }
+    fails { freemix.live_sink.SinkError, freemix.clock.MappingError, freemix.tempo.Error, freemix.modulation.AnalysisError, VideoError } {
+    let target = freemix.model.SceneLayerRef { scene: SR_SCENE, layer: freemix.types.LayerId { value: 7 } }
+    let marker = ProgramMarker.new(rate, target)
+    let bank = OpacityBank.new()
+    let binding = OpacityBinding { id: 1, target, modulation: freemix.modulation.Modulation { target: "opacity", source: .Level } }
+    assert marker.bind(mut bank, binding)
+    let cache = Cache.new()
+    let clock = freemix.tempo.Clock.new(120_000, freemix.tempo.Meter {}, 0)?
+    let analyser = freemix.modulation.Analyser.new(freemix.modulation.AnalysisGain {})?
+    let samples = freemix.clock.SampleClockAccumulator.new(freemix.clock.SampleClockMap.new(rate, 48_000)?)
+    let id = freemix.live_sink.Sinks.open(freemix.live_sink.SinkSpec {
+        target: .File { path: path.clone(), container: .Mkv, wav: .None }, encoder: .Ffv1, acceleration: .Software,
+        width: 32, height: 16, fps_num: rate.num, fps_den: rate.den, queue_frames: SR_TICKS,
+        tracks: .Some(freemix.live_sink.SinkTracks { codec: .Pcm24, tracks: [freemix.live_sink.SinkTrack { name: "Reference", channels: 2 }] })
+    })?
+    let original: Vec<u8> = []
+    for tick in 0..SR_TICKS {
+        let first = samples.samples
+        let n = samples.advance_frame()
+        assert first == sr_start(rate, tick) && samples.samples == sr_start(rate, tick + 1)
+        let pcm = sr_block(rate, tick, first, n)
+        analyser.analyse(first, pcm)?
+        let reading = analyser.reading()
+        if tick >= 15 { assert reading.onset == sr_click(rate, tick) }
+        let picture = marker.picture(mut cache, mut bank, tick, clock, reading.sound, false)?
+        original.push_bytes(picture.data)
+        assert freemix.live_sink.Sinks.push(id, picture.data, sr_tracks(pcm))? == .Queued
+    }
+    sr_finish(id, samples.samples)?
+    original
+}
+
+priv fn sr_sample(raw: [u8], i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)) }
+
+// Scan the decoded streams independently. Count a click only above the loudest
+// tone. Locate its picture by the actual fractional block, never rounded FPS.
+priv fn sr_audio_clicks(raw: [u8], rate: freemix.types.FrameRate) -> Vec<u64> {
+    assert raw.len() == sr_start(rate, SR_TICKS) * 8
+    let clicks: Vec<u64> = []
+    for tick in 0..SR_TICKS {
+        let first = sr_start(rate, tick)
+        let n = sr_start(rate, tick + 1) - first
+        let reference = sr_block(rate, tick, first, n)
+        for j in 0..n {
+            let left = sr_sample(raw, 2 * (first + j))
+            let right = sr_sample(raw, 2 * (first + j) + 1)
+            assert left == reference[2*j] && right == reference[2*j+1]
+            if right < -0.625 { clicks.push(first + j) }
+        }
+    }
+    clicks
+}
+
+priv fn sr_video_clicks(raw: [u8], rate: freemix.types.FrameRate) -> Vec<u64> {
+    assert raw.len() == SR_TICKS * SR_BYTES
+    let flashes: Vec<u64> = []
+    for tick in 0..SR_TICKS {
+        let code = raw[tick * SR_BYTES + (8 * 32 + 16) * 4]
+        if code > 16 && code < 32 { flashes.push(tick) }
+        let n = sr_start(rate, tick + 1) - sr_start(rate, tick)
+        let want = match tick {
+            2 | 3 | 4 | 5 => 61u8
+            9 | 10 | 11 | 12 => 106u8
+            17 | 22 | 27 | 33 => 16 + (255.0 * 0.75 / (2*n).to_f64().sqrt() + 0.5).floor().to_u8()
+            _ => 16u8
+        }
+        assert code == want && raw[tick * SR_BYTES] == 0
+    }
+    flashes
+}
+
+// Matroska uses millisecond timestamps. AAC priming may move the common
+// origin. Check every packet relative to that origin, including the PCM track.
+priv fn sr_timestamps(path: str, stream: str, rate: freemix.types.FrameRate, video: bool) -> u64
+    needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let info = dio_tool(["-v", "error", "-select_streams", stream.clone(), "-show_entries", "stream=codec_name,time_base", "-of", "csv=p=0", path.clone()], "ffprobe")? ?? Vec.new<u8>()
+    let text = std.bytes.to_str(info) ?? ""
+    assert text.trim() == (if video { "ffv1,1/1000" } else { "pcm_s24le,1/1000" })
+    let packets = dio_tool(["-v", "error", "-select_streams", stream.clone(), "-show_entries", "packet=pts,size", "-of", "csv=p=0", path.clone()], "ffprobe")? ?? Vec.new<u8>()
+    let rows = std.bytes.to_str(packets) ?? ""
+    let origin = 0u64
+    let items = 0u64
+    for row in rows.lines() {
+        let fields = row.split(",")
+        assert fields.len() == 2
+        let pts = std.num.parse_u64(fields[0]) ?? 999_999
+        let size = std.num.parse_u64(fields[1]) ?? 0
+        assert pts < 10_000 && size > 0
+        if items == 0 { origin = pts }
+        let ms = if video { (items * 1000 * rate.den + rate.num / 2) / rate.num } else { (items + 24) / 48 }
+        assert (pts.to_i64() - (origin + ms).to_i64()).abs() <= 1
+        if video { items += 1 } else { assert size % 6 == 0; items += size / 6 }
+    }
+    assert items == (if video { SR_TICKS } else { sr_start(rate, SR_TICKS) })
+    origin
+}
+
+priv fn sr_decode_signal(path: str, rate: freemix.types.FrameRate, original: [u8])
+    needs { freemix.process.Processes, std.sys.Stdio } fails { freemix.process.ProcError } {
+    let rgba = dio_tool(["-nostdin", "-v", "error", "-i", path.clone(), "-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])? ?? Vec.new<u8>()
+    let pcm = dio_tool(["-nostdin", "-v", "error", "-i", path.clone(), "-map", "0:a:1", "-f", "f32le", "pipe:1"])? ?? Vec.new<u8>()
+    assert rgba == original.to_vec()
+    let flashes = sr_video_clicks(rgba, rate)
+    let clicks = sr_audio_clicks(pcm, rate)
+    assert clicks.len() == 4 && flashes.len() == clicks.len()
+    let skew = 0i64
+    for i in 0..clicks.len() {
+        let tick = ((clicks[i] + 1) * rate.num - 1) / (48_000 * rate.den)
+        skew = std.num.max(skew, (flashes[i].to_i64() - tick.to_i64()).abs())
+    }
+    let video = sr_timestamps(path, "v:0", rate, true)?
+    let audio = sr_timestamps(path, "a:1", rate, false)?
+    std.sys.Stdio.eprintln("signal recording ${rate.num}/${rate.den}: ${rgba.len()} RGBA bytes, ${pcm.len()/8} pairs, first PTS ${video}/${audio} ms, click samples ${std.text.show(clicks)}, flashes ${std.text.show(flashes)}, max skew ${skew} frames")
+    assert video == audio && skew == 0
+}
+
+test "signal recording: fractional Program FFV1 pixels and PCM24 sample positions agree across boundaries" {
+    provide { DeepIoHost } { provide { freemix.process.Processes.Posix } { provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+        let caps = freemix.live_sink.Sinks.probe() catch { _ => {
+            assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+            std.sys.Stdio.eprintln("skipped: no usable FFmpeg for signal recording")
+            return
+        } }
+        if !caps.ffv1 || !caps.audio_tracks || dio_tool(["-version"], "ffprobe")?.is_none() {
+            assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+            std.sys.Stdio.eprintln("skipped: signal recording needs FFV1, named PCM tracks and ffprobe")
+            return
+        }
+        let tmp = std.test.TempDir.with_prefix("fmsignal")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        for rate in [freemix.types.FPS_2997, freemix.types.FPS_5994] {
+            let path = "${std.test.TempDir.path(tmp)}/signal-${rate.num}.mkv"
+            let original = sr_write_signal(path, rate)?
+            sr_decode_signal(path, rate, original)?
+        }
+    } } }
+}

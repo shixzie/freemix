@@ -1967,8 +1967,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "blocked"
-evidence = ["freemix.modulation#modulation: waves on the beat have their exact values and stay on it for an hour", "freemix.live_video#render signal: last stereo sample changes this Program picture, never its neighbours"]
-gap = "Must. The offline probe drives a layer's opacity from sound and checks every pixel. Live bindings, more parameter types, controls, persistence, cost display and recorded output remain open."
+evidence = ["freemix.modulation#modulation: waves on the beat have their exact values and stay on it for an hour", "freemix.live_video#render signal: last stereo sample changes this Program picture, never its neighbours", "freemix.live_video#signal recording: fractional Program FFV1 pixels and PCM24 sample positions agree across boundaries"]
+gap = "Must. Offline tests drive a layer's opacity from sound and compare recorded FFV1 pixels with the original frames. Live bindings, more parameter types, controls, persistence and cost display remain open."
 capability = "Modulation of parameters"
 acceptance = "Beat-synced or free LFOs, step sequences, envelopes and audio sources drive any numeric parameter that the show exposes, with amount, offset, range, smoothing and curve; a modulation is saved data, never code; the operator's own value stays visible and returns when it is removed; number and cost are bounded and shown; the recorded picture follows the computed curve on every frame and the journal does not grow with it"
 [features.contract]
@@ -2003,8 +2003,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "blocked"
-evidence = ["freemix.modulation#analysis: opposite polarity reference tones resolve to one expected bin and band", "freemix.modulation#analysis: click at the last sample of a fractional frame is on that frame and silence clears every bin", "freemix.live_video#render signal: opposite stereo tone drives the selected band only"]
-gap = "Should. Synthetic PCM drives offline analysis and Program pixels at 29.97 and 59.94 fps. Selecting a live bus or strip, publishing to effects, measuring cost under load and comparing recorded sound and picture remain open."
+evidence = ["freemix.modulation#analysis: opposite polarity reference tones resolve to one expected bin and band", "freemix.modulation#analysis: click at the last sample of a fractional frame is on that frame and silence clears every bin", "freemix.live_video#render signal: opposite stereo tone drives the selected band only", "freemix.live_video#signal recording: fractional Program FFV1 pixels and PCM24 sample positions agree across boundaries"]
+gap = "Should. Offline clicks on a named PCM24 track match the recorded Program flashes at 29.97 and 59.94 fps. Selecting a live bus or strip, publishing to effects and measuring cost and alignment under load remain open."
 capability = "Audio analysis for visuals"
 acceptance = "Level, envelope, at least eight frequency bands, a spectrum and onsets of any chosen bus or strip are published for each frame to modulation, FFGL and ISF; test tones land in the right band, a click is reported within two frames, silence reads zero, gain can follow the programme automatically, and the recorded picture and sound agree within two frames"
 [features.contract]
