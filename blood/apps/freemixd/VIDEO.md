@@ -41,11 +41,15 @@ rate or number of concurrent sessions. Check the output before going live.
 `--video-decoder` accepts `software`, `auto`, `cuda`, `qsv`, `vaapi`,
 `videotoolbox` or `d3d11va`. It applies to local video clips, including media
 lists and movie stingers. Capture devices and network inputs keep their own
-readers. Hardware decode requires a finite, progressive 8-bit 4:2:0 clip with
-supported orientation. H.264 accepts limited or unspecified range.
+readers. Hardware decode requires a finite, progressive clip with supported
+orientation. H.264 accepts 8-bit 4:2:0 with limited or unspecified range.
 
-On macOS, `auto` and `videotoolbox` also accept a single AV1 Main video track
-in MP4 (`av01`) with explicit limited range and BT.709 matrix, transfer and
+On macOS, `auto` and `videotoolbox` also accept one of these video tracks:
+
+- 8-bit 4:2:0 AV1 Main in MP4 (`av01`).
+- 10-bit 4:2:2 ProRes Standard in QuickTime MOV (`apcn` with `qt` major brand).
+
+Both require explicit limited range and BT.709 matrix, transfer and
 primaries. Audio tracks and a supported display matrix are fine. Missing
 probe evidence, extra video tracks, stream groups, rotation or alpha tags and
 other video side data rule out this path. HEVC stays on software because its

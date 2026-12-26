@@ -6,32 +6,40 @@ namespace freemix.live_source
 pub enum VideoDecoder { Software, Auto, Cuda, Qsv, Vaapi, VideoToolbox, D3d11va }
 
 @derive(Copy, Eq, Show)
-priv enum Download { None, H264, Av1 }
+priv enum Download { None, H264, Av1, ProRes }
+
+priv fn download_size(width: u64, height: u64) -> bool {
+    width > 0 && width <= 4096 && height > 0 && height <= 4096 &&
+        width * height <= 4096 * 2160 && width % 2 == 0 && height % 2 == 0
+}
 
 priv fn download_of(codec: str, progressive: bool, tags: freemix.video.DeepTags, width: u64) -> Download {
-    if !can_download(progressive, tags, width) { return .None }
-    if codec == "h264" { return .H264 }
-    if codec == "av1" && tags.range == "tv" && tags.space == "bt709" &&
-        tags.transfer == "bt709" && tags.primaries == "bt709" { return .Av1 }
+    if !progressive || !download_size(width, tags.height) { return .None }
+    if codec == "h264" && tags.pixel == "yuv420p" &&
+        (tags.range == "tv" || tags.range == "unknown" || tags.range == "") { return .H264 }
+    if tags.range != "tv" || tags.space != "bt709" || tags.transfer != "bt709" || tags.primaries != "bt709" { return .None }
+    if codec == "av1" && tags.pixel == "yuv420p" { return .Av1 }
+    if codec == "prores" && tags.pixel == "yuv422p10le" { return .ProRes }
     .None
 }
 
+priv fn toolbox_only(download: Download) -> bool { download == .Av1 || download == .ProRes }
+
 /// Track dispositions, side data and container duration follow the picture fields.
 priv fn verify_download(mut found: Streams, text: str) {
-    if found.download == .Av1 && !av1_movie(text, found) { found.download = .None }
+    if toolbox_only(found.download) && !single_movie(text, found) { found.download = .None }
 }
 
-/// AV1 has no alpha plane. Accept only a single av01 movie track, with no
-/// auxiliary video, stream group, alpha tag or unexpected side data. Missing
-/// dispositions on older probes leave the clip on software. HEVC may carry
-/// auxiliary alpha inside the same track even when the base looks like NV12.
-priv fn av1_movie(text: str, found: Streams) -> bool {
+/// One ordinary video track, no auxiliary video, stream groups, alpha tags or
+/// unexpected side data. Missing dispositions leave the clip on software.
+priv fn single_movie(text: str, found: Streams) -> bool {
     let .Some(index) = found.video_index else { return false }
     if (found.duration_ms ?? 0) == 0 { return false }
     let video = false
     let count = 0u64
     let groups = false
     let mov = false
+    let quicktime = false
     let track: Vec<str> = []
     for raw in text.split("\n") {
         let line = raw.trim()
@@ -40,7 +48,9 @@ priv fn av1_movie(text: str, found: Streams) -> bool {
             if !video || line != "codec_type=video" { return false }
             count += 1
         }
-        if line.starts_with("TAG:") { return false }
+        // The MOV demuxer also reads MP4. Only ProRes requires a QuickTime brand.
+        if mov && line.starts_with("TAG:major_brand=") { quicktime = line == "TAG:major_brand=qt" }
+        else if line.starts_with("TAG:") { return false }
         if line == "nb_stream_groups=0" { groups = true }
         if line.starts_with("format_name=") {
             mov = line == "format_name=mov,mp4,m4a,3gp,3g2,mj2"
@@ -48,10 +58,11 @@ priv fn av1_movie(text: str, found: Streams) -> bool {
         }
         if video { track.push(line.clone()) }
     }
-    count == 1 && groups && mov && av1_track(track, found.turn)
+    if found.download == .ProRes && !quicktime { return false }
+    count == 1 && groups && mov && movie_track(track, found.turn, found.download)
 }
 
-priv fn av1_track(track: Vec<str>, turn: Turn) -> bool {
+priv fn movie_track(track: Vec<str>, turn: Turn, download: Download) -> bool {
     let finite = false
     let matrix = false
     for line in track {
@@ -61,21 +72,23 @@ priv fn av1_track(track: Vec<str>, turn: Turn) -> bool {
             matrix = true
         }
     }
-    // Numeric av01 fourcc avoids copying arbitrary tag characters into the report.
-    for field in ["profile=Main", "codec_tag=0x31307661", "DISPOSITION:dependent=0",
+    // Numeric fourccs for av01 and apcn avoid arbitrary tag characters.
+    let (profile, tag) = if download == .Av1 { ("profile=Main", "codec_tag=0x31307661") }
+        else { ("profile=Standard", "codec_tag=0x6e637061") }
+    for field in [profile, tag, "DISPOSITION:dependent=0",
         "DISPOSITION:still_image=0", "DISPOSITION:multilayer=0"] {
         if !track.contains(field) { return false }
     }
     finite
 }
 
-/// Only VideoToolbox has been verified for AV1. Never substitute it for a
-/// different named backend, or feed AV1 to the H.264 Quick Sync decoder.
+/// Only VideoToolbox has been verified for AV1 and ProRes. Never substitute it for a
+/// different named backend, or feed either to the H.264 Quick Sync decoder.
 priv fn clip_decoder(spec: SourceSpec, found: Streams, disabled: bool) -> VideoDecoder
     needs { std.sys.Fs } fails { SourceError } {
     let choice = spec.video_decoder
     if choice == .Software || (choice == .Auto && disabled) { return .Software }
-    let unsupported = found.download == .Av1 && (std.os.target_os() != 1u8 || (choice != .Auto && choice != .VideoToolbox))
+    let unsupported = toolbox_only(found.download) && (std.os.target_os() != 1u8 || (choice != .Auto && choice != .VideoToolbox))
     if unsupported || found.download == .None || (found.turned && found.turn == .Auto) || spec.growth.is_some() {
         if choice == .Auto { return .Software }
         fail SourceError.NotSupported
@@ -98,8 +111,8 @@ priv fn hardware_input(mut args: Vec<str>, decoder: VideoDecoder, download: Down
         .Software | .Auto => fail SourceError.InvalidSpec,
     }
     if download == .None { fail SourceError.NotSupported }
+    if toolbox_only(download) && decoder != .VideoToolbox { fail SourceError.NotSupported }
     if download == .Av1 {
-        if decoder != .VideoToolbox { fail SourceError.NotSupported }
         // The usual software default, libdav1d, cannot return device frames.
         pair(mut args, "-c:V:0", "av1")
     }

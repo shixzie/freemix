@@ -261,7 +261,9 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
         }
         let beat = stream_beat(spec.input, c.rate)
         let label = if described { DESCRIBE_FIRST.clone() } else { deep_label(look) }
-        let download = if hardware { "hwdownload,format=nv12,format=yuv420p," } else { "" }
+        let download = if !hardware { "" } else if look.download == .ProRes {
+            "hwdownload,format=p210le,format=yuv422p10le,"
+        } else { "hwdownload,format=nv12,format=yuv420p," }
         pair(mut args, "-vf", "${download}${label}${deinterlace_filter(look)}${lead}${turn_filter(look.turn)}${clock}${beat}fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,${layout_filter(look, size)}")
         pair(mut args, "-fps_mode", "passthrough")
         // The last source frame may outlast the trim, which `-t` does not cut.
@@ -297,7 +299,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
 }
 
 priv fn probe_args(clip: Clip, hardware: bool = false) -> Vec<str> {
-    let extra = if hardware { ":stream=profile,codec_tag:stream_disposition=dependent,still_image,multilayer:stream_tags=alpha_mode:stream_side_data=side_data_type:format=nb_stream_groups" } else { "" }
+    let extra = if hardware { ":stream=profile,codec_tag:stream_disposition=dependent,still_image,multilayer:stream_tags=alpha_mode:stream_side_data=side_data_type:format=nb_stream_groups:format_tags=major_brand" } else { "" }
     [
         "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone(),
         "-show_entries", "stream=index,codec_name,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE:stream_side_data=displaymatrix:format=start_time,duration,format_name${extra}",
@@ -410,13 +412,6 @@ priv fn pixel_shape(text: str) -> (u64, u64) {
     let num = std.num.parse_u64(text[..at]) ?? 0
     let den = std.num.parse_u64(text[at + 1..]) ?? 0
     if num == 0 || den == 0 || num > 1_000_000 || den > 1_000_000 { (1, 1) } else { (num, den) }
-}
-
-priv fn can_download(progressive: bool, tags: freemix.video.DeepTags, width: u64) -> bool {
-    progressive && tags.pixel == "yuv420p" &&
-        (tags.range == "tv" || tags.range == "unknown" || tags.range == "") &&
-        width > 0 && width <= 4096 && tags.height > 0 && tags.height <= 4096 &&
-        width * tags.height <= 4096 * 2160 && width % 2 == 0 && tags.height % 2 == 0
 }
 
 priv fn selected_stream(stream: Option<u32>, line: str) -> bool {

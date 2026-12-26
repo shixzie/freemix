@@ -1,0 +1,139 @@
+namespace freemix.live_source
+
+test "hardware decode: ProRes requires a single Standard apcn QuickTime picture track" {
+    let track = "index=0\ncodec_name=prores\nprofile=Standard\ncodec_type=video\ncodec_tag=0x6e637061\nwidth=640\nheight=360\npix_fmt=yuv422p10le\ncolor_range=tv\ncolor_space=bt709\ncolor_transfer=bt709\ncolor_primaries=bt709\nfield_order=progressive\nduration=0.800000\nDISPOSITION:attached_pic=0\nDISPOSITION:dependent=0\nDISPOSITION:still_image=0\nDISPOSITION:multilayer=0\n"
+    let file = "nb_stream_groups=0\nformat_name=mov,mp4,m4a,3gp,3g2,mj2\nduration=0.8\nTAG:major_brand=qt  \n"
+    let report = "${track}index=1\ncodec_type=audio\nduration=0.8\n${file}"
+    let ok = parse_probe(report, .None)
+    assert ok.download == .ProRes && ok.audio
+    assert parse_probe("${track}${file}", .None).download == .ProRes
+    let changes = [
+        ("codec_name=prores", "codec_name=hevc"), ("profile=Standard", "profile=HQ"), ("0x6e637061", "0x68637061"),
+        ("progressive", "unknown"), ("progressive", "tt"), ("width=640", "width=639"), ("height=360", "height=4098"),
+        ("yuv422p10le", "yuv422p"), ("yuv422p10le", "yuva444p10le"), ("yuv422p10le", "yuv420p10le"),
+        ("range=tv", "range=pc"), ("color_range=tv", ""), ("space=bt709", "space=bt2020nc"),
+        ("transfer=bt709", "transfer=smpte2084"), ("primaries=bt709", "primaries=unknown"),
+        ("multilayer=0", "multilayer=1"), ("still_image=0", "still_image=1"), ("dependent=0", "dependent=1"),
+        ("attached_pic=0", "attached_pic=1"), ("nb_stream_groups=0", "nb_stream_groups=1"),
+        ("duration=0.800000", "duration=N/A"), ("duration=0.8\nTAG", "duration=0\nTAG"),
+        ("major_brand=qt", "major_brand=isom"), ("mov,mp4,m4a,3gp,3g2,mj2", "matroska,webm")
+    ]
+    for (from, to) in changes { assert parse_probe(report.replace(from, to), .None).download == .None }
+    for extra in ["TAG:alpha_mode=1", "TAG:rotate=15", "side_data_type=Display Matrix", "side_data_type=Mastering display metadata",
+        "index=1\ncodec_type=video\nDISPOSITION:attached_pic=1", "index=1\ncodec_type=data", "index=1\ncodec_type=subtitle"] {
+        assert parse_probe("${track}${extra}\n${file}", .None).download == .None
+    }
+    provide { std.sys.MemFs } {
+        let spec = SourceSpec { input: clips(["clip.bin"], false), video: .Some(PAGE) }
+        assert clip_decoder(spec, ok, false)? == .Software
+        spec.video_decoder = .Auto
+        assert clip_decoder(spec, ok, true)? == .Software
+        assert clip_decoder(spec, ok, false)? == (if std.os.target_os() == 1u8 { VideoDecoder.VideoToolbox } else { VideoDecoder.Software })
+        spec.video_decoder = .VideoToolbox
+        if std.os.target_os() == 1u8 { assert clip_decoder(spec, ok, false)? == .VideoToolbox }
+        else { assert (try clip_decoder(spec, ok, false)) is .Err(.NotSupported) }
+        spec.video_decoder = .Qsv
+        assert (try clip_decoder(spec, ok, false)) is .Err(.NotSupported)
+    }
+}
+
+test "hardware decode: ProRes downloads ten-bit 422 from the video input only" {
+    let spec = SourceSpec { input: clips(["clip.mov"], false), video: .Some(PAGE), audio: true }
+    let look = Picture { download: .ProRes, turn: .Clockwise }
+    let span = Span { at_us: 200_000 }
+    let clip = Clip { path: "clip.mov" }
+    assert probe_args(clip, true).any { a => a.contains(":format_tags=major_brand") }
+    assert !probe_args(clip).any({ a => a.contains("major_brand") })
+    let plain = decode_args(spec, 0, span, true, true, 2, look)?
+    assert !plain.any({ a => a.contains("hw") || a.contains("p210le") })
+    assert (try decode_args(spec, 0, span, true, true, 2, look, false, .Qsv)) is .Err(.NotSupported)
+    let args = decode_args(spec, 0, span, true, true, 2, look, false, .VideoToolbox)?
+    let inputs = 0u64
+    for i in 0..args.len() {
+        if args[i].starts_with("-hwaccel") { assert inputs == 0 }
+        if args[i] == "-i" { inputs += 1 }
+    }
+    assert inputs == 2 && !args.contains("-c:V:0") && args.contains("videotoolbox") && args.contains("videotoolbox_vld")
+    assert args.any { a => a.starts_with("hwdownload,format=p210le,format=yuv422p10le,transpose=clock,") }
+}
+
+/// Check every presentation time before comparing the decoded samples.
+priv fn prores_play(id: u64, ms: u64) -> Heard needs { Sources, std.sys.Clock, std.test.Asserts } fails { SourceError } {
+    if ms > 0 { Sources.seek(id, 0, ms)? }
+    let out = Heard {}
+    let until = std.sys.Clock.now() + 10_000 * NS_PER_MS
+    while std.sys.Clock.now() < until {
+        Sources.poll(5)
+        let b = Sources.read(id, 1920)?
+        out.state = b.state
+        if b.state == .Ended || b.state is .Failed { .. } { break }
+        if b.state != .Playing { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        assert b.position_ms == ms + 40 * out.pictures.len()
+        assert b.image.is_some() && b.audio.is_some()
+        if b.image.take() is .Some(f) { out.pictures.push(f.data.clone()) }
+        if b.audio.take() is .Some(xs) { for x in xs { out.sound.push(x) } }
+    }
+    out
+}
+
+priv fn prores_delta(want: Vec<Vec<u8>>, got: Vec<Vec<u8>>) needs { std.test.Asserts, std.os.Libc } {
+    assert got.len() == want.len() && !got.is_empty()
+    let peak = 0u64
+    let total = 0u64
+    let bytes = 640u64 * 360 * 4
+    for i in 0..got.len() {
+        assert want[i].len() == bytes && got[i].len() == bytes
+        for j in 0..bytes {
+            let a = want[i][j].to_u64()
+            let b = got[i][j].to_u64()
+            let delta = if a > b { a - b } else { b - a }
+            peak = std.num.max<u64>(peak, delta)
+            total += delta
+        }
+    }
+    let mean = total.to_f64() / (bytes * got.len()).to_f64()
+    let _ = try std.os.print("ProRes RGBA: max ${peak}, mean ${mean}\n")
+    assert peak <= 5 && mean < 0.1
+}
+
+test "hardware decode: VideoToolbox ProRes matches unscaled software frames, time and sound across seek" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let strict = std.sys.Env.var("FM_REQUIRE_PRORES_VIDEOTOOLBOX") == .Some("1")
+        if std.os.target_os() != 1u8 { assert !strict; return }
+        let w = writer()
+        if !can_write(mut w, ["prores_ks", "pcm_s16le", "mov"]) { say_missing(w); assert !strict; return }
+        let dir = std.test.TempDir.with_prefix("fmprores")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.test.TempDir.path(dir), "standard.mov")
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=0.8",
+            "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=0.8", "-vf",
+            "format=yuv422p10le,setparams=field_mode=prog:range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+            "-c:v", "prores_ks", "-profile:v", "2", "-colorspace", "bt709", "-color_range", "tv",
+            "-color_trc", "bt709", "-color_primaries", "bt709", "-c:a", "pcm_s16le", path.clone()])?
+        let canvas = Canvas { width: 640, height: 360, rate: freemix.types.FPS_25 }
+        let tail: Vec<Vec<u8>> = []
+        for ms in [0u64, 200u64] {
+            let spec = SourceSpec { input: clips([path.clone()], false), video: .Some(canvas), audio: true, require_video: true }
+            let baseline = Sources.open(spec)?
+            let want = prores_play(baseline, ms)?
+            Sources.close(baseline)?
+            assert want.state == .Ended && want.pictures.len() == (800 - ms) / 40 && want.sound.len() == (800 - ms) * 96
+            if ms == 0 { tail = want.pictures[5..].to_vec() } else { assert want.pictures == tail }
+            for device in [VideoDecoder.Auto, VideoDecoder.VideoToolbox] {
+                spec.video_decoder = device
+                let id = Sources.open(spec)?
+                let got = prores_play(id, ms)?
+                let st = Sources.status(id)?
+                Sources.close(id)?
+                let _ = try std.os.print("ProRes ${ms}ms ${device}: ${st.video_decoder}, fallback ${st.hardware_failed}, ${got.state}\n")
+                if !strict && device == .VideoToolbox && got.state is .Failed { .. } {
+                    assert got.pictures.is_empty() && !st.hardware_failed
+                    continue
+                }
+                assert got.state == .Ended && got.sound == want.sound
+                if strict || device == .VideoToolbox { assert st.video_decoder == .VideoToolbox && !st.hardware_failed }
+                prores_delta(want.pictures, got.pictures)
+            }
+        }
+    } } }
+}

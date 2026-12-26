@@ -434,6 +434,14 @@ FFmpeg check confirmed VideoToolbox frames before download and byte-exact
 YUV output against libdav1d. The test used 8-bit limited-range BT.709;
 it establishes neither HDR support nor sustained decoding capacity.
 
+Set `FM_REQUIRE_PRORES_VIDEOTOOLBOX=1` and run the native `pkgs/live_source`
+test filtered to `hardware decode: VideoToolbox ProRes`. On the M5, both
+Auto and explicit VideoToolbox decoded the 640×360 ProRes Standard MOV
+without fallback. The test checks 20 pictures from the start and 15 after
+a 200 ms seek. PCM audio matched exactly. Against software the maximum
+RGBA difference was four codes and the mean was below 0.002. This covers
+one unscaled, progressive, limited-range BT.709 fixture.
+
 **Need.** A Mac with Metal. The daemon chooses Metal by itself with `--native-media` and prints "Metal unavailable; compositing on the CPU" when there is none. There is no option to choose the CPU. For the comparison use a recording of the same show made on Linux.
 
 **Steps**
