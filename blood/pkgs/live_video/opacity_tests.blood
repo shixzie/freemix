@@ -1,0 +1,196 @@
+namespace freemix.live_video
+
+priv fn op_binding(id: u64, scene: freemix.types.SceneId, layer: u64, offset: i64) -> OpacityBinding {
+    OpacityBinding { id, target: freemix.model.SceneLayerRef { scene, layer: freemix.types.LayerId { value: layer } },
+        modulation: freemix.modulation.Modulation { target: "opacity", source: .Level, amount: 0, offset } }
+}
+
+priv fn op_picture(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project) -> freemix.types.RawVideo fails { VideoError } {
+    render(mut cache, show, project, [], .Scene(SR_SCENE), W, H)?
+}
+
+priv fn op_rig() -> (freemix.engine.ShowState, freemix.model.Project) {
+    let (show, project) = rig([box(0, 0, 64, 32)])
+    show.frame_rate = freemix.types.FPS_30
+    show.inputs[1].source = .Color { r: 255, g: 255, b: 255, a: 255 }
+    show.scenes[0].background = freemix.model.Rgba8 { red: 0, green: 0, blue: 0, alpha: 255 }
+    (show, project)
+}
+
+test "opacity frame: animate then sum once, cull, repeat, stale and restore the current base" {
+    let (show, project) = op_rig()
+    show.scenes[0].layers[0].opacity = 180
+    show.scenes[0].animation.tracks.push(track("opacity", [(0, 0), (10, 100)]))
+    let bank = OpacityBank.new()
+    let cache = Cache.new()
+    // Two individually rounded 0.001 terms would disappear.
+    assert bank.replace(show, [op_binding(1, SR_SCENE, 1, 1_000), op_binding(2, SR_SCENE, 1, 1_000)])
+    cache.set_opacity_frame(bank.frame(show, .None, freemix.modulation.Sound {}))
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 1
+    show.current_frame = 5
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 50
+    assert bank.replace(show, [op_binding(1, SR_SCENE, 1, 250_000), op_binding(2, SR_SCENE, 1, 250_000)])
+    let snapshot = bank.frame(show, .None, freemix.modulation.Sound {})
+    cache.set_opacity_frame(snapshot.clone())
+    let got = op_picture(mut cache, show, project)?
+    assert red(got, 1, 1) == 178 && got == op_picture(mut cache, show, project)?
+    assert show.scenes[0].layers[0].opacity == 180
+    assert bank.replace(show, [op_binding(1, SR_SCENE, 1, -1_000_000)])
+    cache.set_opacity_frame(bank.frame(show, .None, freemix.modulation.Sound {}))
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 0
+    assert bank.replace(show, [])
+    cache.set_opacity_frame(bank.frame(show, .None, freemix.modulation.Sound {}))
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 50
+    show.scenes[0].animation.tracks.clear()
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 180
+}
+
+test "opacity frame: nested precompose reuses equal pixels, redraws for changes and stale frames, float matches fresh" {
+    let (show, project) = op_rig()
+    show.scenes.push(freemix.model.Scene { id: SR_CHILD, background: show.scenes[0].background,
+        layers: [box(0, 0, 64, 32)] })
+    show.scenes[0].layers[0].source = .Scene { id: SR_CHILD }
+    show.scene_flatten.push(freemix.model.SceneFlattenEntry { scene: SR_SCENE, mode: .Precompose })
+    let cache = Cache.new()
+    let bank = OpacityBank.new()
+    for i in 0..8 {
+        show.current_frame = i
+        let half = i < 3 || i == 7
+        if i != 6 {
+            assert bank.replace(show, [op_binding(1, SR_CHILD, 1, if half { -500_000 } else { -1_000_000 })])
+            cache.set_opacity_frame(bank.frame(show, .None, freemix.modulation.Sound {}))
+        }
+        let reference = show.clone()
+        reference.scene_flatten.clear()
+        reference.scenes[1].layers[0].opacity = if half { 128 } else if i == 6 { 255 } else { 0 }
+        let before = cache.scenes.reused
+        let got = op_picture(mut cache, show, project)?
+        assert got == draw(reference, project)?
+        if i == 2 || i == 5 { assert cache.scenes.reused > before }
+        if i == 3 || i == 6 || i == 7 { assert cache.scenes.reused == before }
+        let linear = render_float(mut cache, show, project, [], fl_scene1(), W, H, FloatOptions {})?
+        assert linear == fl_draw(reference, project, [], fl_scene1(), FloatOptions {})?
+    }
+}
+
+test "opacity frame: project and scene locks, deletion, reuse and explicit reapproval" {
+    let (show, project) = op_rig()
+    show.inputs[0].source = .Scene { scene: SR_SCENE }
+    let bank = OpacityBank.new()
+    let cache = Cache.new()
+    let item = op_binding(1, SR_SCENE, 1, -1_000_000)
+    assert bank.replace(show, [item.clone()])
+    cache.set_opacity_frame(bank.frame(show, .None, freemix.modulation.Sound {}))
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 0
+    show.project_locked = true
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 255
+    show.project_locked = false
+    show.inputs[0].locked = true
+    cache.set_opacity_frame(bank.frame(show, .None, freemix.modulation.Sound {}))
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 255
+    show.inputs[0].locked = false
+    show.scenes[0].layers.clear()
+    cache.set_opacity_frame(bank.frame(show, .None, freemix.modulation.Sound {}))
+    assert !bank.replace(show, [op_binding(2, SR_SCENE, 1, 0)])
+    show.scenes[0].layers.push(box(0, 0, 64, 32))
+    assert bank.replace(show, [item.clone()])
+    assert !bank.replace(show, [op_binding(1, SR_SCENE, 1, -500_000)])
+    cache.set_opacity_frame(bank.frame(show, .None, freemix.modulation.Sound {}))
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 255
+    assert bank.replace(show, [op_binding(2, SR_SCENE, 1, -1_000_000)])
+    cache.set_opacity_frame(bank.frame(show, .None, freemix.modulation.Sound {}))
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 0
+    bank.retire(item.target)
+    cache.set_opacity_frame(bank.frame(show, .None, freemix.modulation.Sound {}))
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 255
+}
+
+test "opacity frame: missing tempo excludes beat offset, free wave follows rational ticks" {
+    let (show, project) = op_rig()
+    show.scenes[0].layers[0].opacity = 0
+    show.frame_rate = freemix.types.FPS_2997
+    show.current_frame = 6
+    let bank = OpacityBank.new()
+    let cache = Cache.new()
+    let beat = op_binding(1, SR_SCENE, 1, 100_000)
+    beat.modulation.amount = 1_000_000
+    beat.modulation.source = .Wave { shape: .Rise, cycle: .Beats { length: 1_000_000 }, phase: 0 }
+    let free = op_binding(2, SR_SCENE, 1, 0)
+    free.modulation.amount = 1_000_000
+    free.modulation.source = .Wave { shape: .Rise, cycle: .Free { millis: 1_000 }, phase: 0 }
+    assert bank.replace(show, [beat.clone(), free.clone()])
+    cache.set_opacity_frame(bank.frame(show, .None, freemix.modulation.Sound {}))
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 51
+    let clock = freemix.tempo.Clock.new(120_000, freemix.tempo.Meter {}, 0)?
+    cache.set_opacity_frame(bank.frame(show, .Some(clock), freemix.modulation.Sound {}))
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 179
+    let bad = free.clone()
+    bad.modulation.target = "other/opacity"
+    assert !bank.replace(show, [bad])
+    assert !bank.replace(show, [beat.clone(), beat.clone()])
+    assert !bank.replace(show, [op_binding(3, SR_CHILD, 1, 0)])
+    cache.set_opacity_frame(bank.frame(show, .None, freemix.modulation.Sound {}))
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 51
+}
+
+test "opacity frame: reorder retains smoothing, changed binding and seek start fresh" {
+    let (show, project) = op_rig()
+    show.scenes[0].layers[0].opacity = 0
+    let bank = OpacityBank.new()
+    let cache = Cache.new()
+    let a = op_binding(1, SR_SCENE, 1, 0)
+    a.modulation.amount = 400_000
+    a.modulation.rise_ms = 100
+    let b = OpacityBinding { id: 2, ..a.clone() }
+    assert bank.replace(show, [a.clone(), b.clone()])
+    show.current_frame = 0
+    let _ = bank.frame(show, .None, freemix.modulation.Sound {})
+    show.current_frame = 3
+    b.modulation.amount = 200_000
+    assert bank.replace(show, [b.clone(), a.clone()])
+    let loud = freemix.modulation.Sound { level: 1_000_000 }
+    cache.set_opacity_frame(bank.frame(show, .None, loud))
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 102
+    show.current_frame = 6
+    cache.set_opacity_frame(bank.frame(show, .None, loud, true))
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 153
+}
+
+test "opacity frame: virtual set regular and linear talent use the same delta" {
+    let (show, project, set) = vs_rig([vs_wall(), vs_place(2, 2, 16, 8, 32, 16)])
+    show.virtual_sets.push(set)
+    let bank = OpacityBank.new()
+    let cache = Cache.new()
+    assert bank.replace(show, [op_binding(1, SR_SCENE, 2, -500_000)])
+    cache.set_opacity_frame(bank.frame(show, .None, freemix.modulation.Sound {}))
+    let reference = show.clone()
+    reference.scenes[0].layers[1].opacity = 128
+    assert op_picture(mut cache, show, project)? == draw(reference, project)?
+    assert render_float(mut cache, show, project, [], fl_scene1(), W, H, FloatOptions {})? == fl_draw(reference, project, [], fl_scene1(), FloatOptions {})?
+}
+
+test "opacity frame: Program bytes and tally follow the same beat across a dropped frame" {
+    let (show, project) = op_rig()
+    show.inputs[0].source = .Scene { scene: SR_SCENE }
+    show.scenes[0].layers[0].opacity = 0
+    let bank = OpacityBank.new()
+    let cache = Cache.new()
+    let beat = op_binding(1, SR_SCENE, 1, 0)
+    beat.modulation.amount = 1_000_000
+    beat.modulation.source = .Wave { shape: .Rise, cycle: .Beats { length: 1_000_000 }, phase: 0 }
+    assert bank.replace(show, [beat])
+    let clock = freemix.tempo.Clock.new(120_000, freemix.tempo.Meter {}, 0)?
+    for i in [0u64, 1, 2, 4, 14, 15, 30, 31] {
+        show.current_frame = i
+        cache.set_opacity_frame(bank.frame(show, .Some(clock), freemix.modulation.Sound {}))
+        let picture = render(mut cache, show, project, [], .Program, W, H)?
+        let code = ((i % 15) * 17).to_u8()
+        for px in 0..W * H {
+            let n = px * 4
+            assert picture.data[n] == code && picture.data[n + 1] == code && picture.data[n + 2] == code && picture.data[n + 3] == 255
+        }
+        let feeds: Vec<freemix.switcher.MixSource> = [.Input(vid(1))]
+        complete_tally(cache.mixes, canvas_now(show, project, W, H)?, show, mut feeds)
+        assert feeds.contains(.Input(vid(2))) == (code != 0)
+    }
+}

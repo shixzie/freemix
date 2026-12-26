@@ -1,0 +1,129 @@
+namespace freemix.live_video
+
+// A private integration seam. Only the authority may supply approved bindings.
+// No path is resolved: the only accepted parameter is layer opacity.
+@derive(Eq)
+pub struct OpacityBinding {
+    pub id: u64
+    pub target: freemix.model.SceneLayerRef
+    pub modulation: freemix.modulation.Modulation
+}
+
+priv struct OpacitySlot {
+    binding: OpacityBinding
+    bank: freemix.modulation.Modulator
+    retired: bool = false
+}
+
+pub struct OpacityBank { priv slots: Vec<OpacitySlot> = [] }
+
+pub fn OpacityBank.new() -> OpacityBank { OpacityBank {} }
+
+priv fn opacity_exists(show: freemix.engine.ShowState, target: freemix.model.SceneLayerRef) -> bool {
+    let .Some(i) = show.scene_index(target.scene) else { return false }
+    show.scenes[i].layers.any { layer => layer.id == target.layer }
+}
+
+priv fn opacity_locked(show: freemix.engine.ShowState, id: freemix.types.SceneId) -> bool {
+    if show.project_locked { return true }
+    for row in show.inputs {
+        if row.locked && row.source is .Scene { scene } && scene == id { return true }
+    }
+    false
+}
+
+priv fn approved_slot(b: OpacityBank, show: freemix.engine.ShowState, item: OpacityBinding) -> Option<OpacitySlot> {
+    let present = opacity_exists(show, item.target)
+    for old in b.slots {
+        if old.binding.id != item.id { continue }
+        if old.binding == item {
+            let slot = old.clone()
+            if !present { slot.retired = true }
+            return .Some(move slot)
+        }
+        if old.retired { return .None }
+    }
+    if !present || opacity_locked(show, item.target.scene) { return .None }
+    let .Ok(bank) = (try freemix.modulation.Modulator.single(item.modulation)) else { return .None }
+    .Some(OpacitySlot { binding: item.clone(), bank })
+}
+
+/// Replace atomically on an approved edit. Preserve exact surviving bindings,
+/// including their tombstones, independent of ordering. Never infer identity
+/// from a layer's name, input, or position in a scene.
+pub fn OpacityBank.replace(mut b: OpacityBank, show: freemix.engine.ShowState, list: [OpacityBinding]) -> bool {
+    if list.len() > freemix.modulation.MAX_MODULATIONS { return false }
+    let next: Vec<OpacitySlot> = []
+    for item in list {
+        if item.id == 0 || item.target.scene.value == 0 || item.target.layer.value == 0 || item.modulation.target != "opacity" { return false }
+        let count = 0u64
+        for prior in next {
+            if prior.binding.id == item.id { return false }
+            if prior.binding.target == item.target { count += 1 }
+        }
+        if count >= freemix.modulation.MAX_ON_TARGET { return false }
+        let .Some(slot) = approved_slot(b, show, item) else { return false }
+        next.push(move slot)
+    }
+    b.slots = move next
+    true
+}
+
+/// Call at deletion even if removal and ID reuse happen between two frames.
+/// Reapproval requires removing the dead binding or assigning a fresh ID.
+pub fn OpacityBank.retire(mut b: OpacityBank, target: freemix.model.SceneLayerRef) {
+    for slot in mut b.slots { if slot.binding.target == target { slot.retired = true } }
+}
+
+@derive(Copy)
+priv struct OpacityDelta { target: freemix.model.SceneLayerRef, amount: i64 }
+
+/// One immutable snapshot for every consumer of this show tick.
+pub struct OpacityFrame {
+    priv tick: u64 = 0
+    priv deltas: Vec<OpacityDelta> = []
+}
+
+pub fn Cache.set_opacity_frame(mut cache: Cache, move frame: OpacityFrame) {
+    cache.mixes.opacity = move frame
+}
+
+/// Sample once after show edits. A discontinuity includes explicit seeks and
+/// tempo jumps. A dropped frame alone keeps the elapsed-time smoothing.
+pub fn OpacityBank.frame(mut b: OpacityBank, show: freemix.engine.ShowState, clock: Option<freemix.tempo.Clock>,
+    sound: freemix.modulation.Sound, discontinuity: bool = false) -> OpacityFrame {
+    let out = OpacityFrame { tick: show.current_frame }
+    let cadence = freemix.clock.FrameCadence.new(show.frame_rate, freemix.clock.ClockTime.from_nanos(0))
+    let .Ok(time) = (try cadence.time_of_frame(show.current_frame)) else {
+        for slot in mut b.slots { slot.bank.reset() }
+        return out
+    }
+    let beat: Option<i64> = .None
+    if clock is .Some(c) { beat = .Some(c.position(time.nanos)) }
+    for slot in mut b.slots {
+        if slot.retired { continue }
+        let target = slot.binding.target
+        if !opacity_exists(show, target) { slot.retired = true; continue }
+        if opacity_locked(show, target.scene) || (beat.is_none() && slot.binding.modulation.source.needs_beat()) {
+            slot.bank.reset()
+            continue
+        }
+        if discontinuity { slot.bank.reset() }
+        slot.bank.sample_position(beat, time.nanos, sound)
+        let value = slot.bank.contribution(0)
+        if value != 0 { out.deltas.push(OpacityDelta { target, amount: value }) }
+    }
+    out
+}
+
+priv fn frame_layer(frame: OpacityFrame, c: Canvas, show: freemix.engine.ShowState, scene: freemix.model.Scene,
+    layer: freemix.model.Layer, at: Option<freemix.animation.ClipPosition>) -> Option<freemix.model.Layer> fails { VideoError } {
+    let sum = 0i64
+    if frame.tick == c.tick && c.tick == show.current_frame {
+        for d in frame.deltas {
+            if d.target.scene == scene.id && d.target.layer == layer.id { sum += d.amount }
+        }
+        if sum != 0 && opacity_locked(show, scene.id) { sum = 0 }
+    }
+    posed_layer(c, scene, layer, at, sum)?
+}

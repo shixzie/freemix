@@ -1,0 +1,236 @@
+/// One stereo tap per analyser. No history of PCM or queue of missed pictures.
+namespace freemix.modulation
+
+pub const ANALYSIS_RATE: u64 = 48_000
+pub const MAX_ANALYSIS_FRAMES: u64 = 4096
+priv const FFT_SIZE: u64 = 1024
+pub const SPECTRUM_SIZE: u64 = 513
+priv const RISE_SAMPLES: u64 = 48
+
+/// Linear multiplier in millionths. With follow enabled this is the ceiling:
+/// reduce immediately toward 1/4 scale RMS and recover over about half a second.
+@derive(Copy, Eq, Show)
+pub struct AnalysisGain { pub trim: i64 = WHOLE, pub follow: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum AnalysisError { Gain, Block, Timestamp, NonFinite }
+
+/// Half-open interval [first, end) in 48 kHz stereo sample frames from the
+/// show origin. All amplitudes are millionths of full scale, saturated at one.
+/// sound.level is stereo RMS. Envelope follows peak with a 100 ms release;
+/// a completely silent frame closes it immediately. Onset is the absolute
+/// sample index of the first detected attack, or absent. No lookahead.
+@derive(Eq, Show)
+pub struct AnalysisFrame {
+    pub first: u64 = 0
+    pub end: u64 = 0
+    pub sound: Sound
+    pub envelope: i64 = 0
+    pub onset: Option<u64> = .None
+    /// One-sided windowed RMS by bin k, centre k * 46.875 Hz, including DC and Nyquist.
+    pub spectrum: Vec<i64>
+    /// Applied linear gain in millionths, possibly greater than one.
+    pub gain: i64 = 0
+}
+
+@derive(Copy)
+priv struct Pair { re: f64, im: f64 }
+
+pub struct Analyser {
+    priv config: AnalysisGain
+    priv roots: Vec<Pair>
+    priv reversed: Vec<u64>
+    priv work: Vec<Pair>
+    priv power: Vec<f64>
+    priv frame: AnalysisFrame
+    priv applied: f64
+    priv peak: f64 = 0.0
+    priv recent: f64 = 0.0
+    priv prior: Vec<f64>
+    priv cursor: u64 = 0
+    priv inhibit: u64 = 0
+}
+
+pub fn Analyser.new(config: AnalysisGain) -> Analyser fails { AnalysisError } {
+    if config.trim < 0 || config.trim > 16 * WHOLE { fail AnalysisError.Gain }
+    let roots: Vec<Pair> = []
+    let reversed: Vec<u64> = []
+    let work: Vec<Pair> = []
+    for i in 0..FFT_SIZE {
+        let angle = -6.283185307179586 * i.to_f64() / FFT_SIZE.to_f64()
+        roots.push(Pair { re: angle.cos(), im: angle.sin() })
+        let x = i
+        let r = 0u64
+        for _ in 0..10 {
+            r = 2 * r + x % 2
+            x /= 2
+        }
+        reversed.push(r)
+        work.push(Pair { re: 0.0, im: 0.0 })
+    }
+    let power: Vec<f64> = []
+    let spectrum: Vec<i64> = []
+    for _ in 0..SPECTRUM_SIZE {
+        power.push(0.0)
+        spectrum.push(0)
+    }
+    let sound = Sound { bands: [0, 0, 0, 0, 0, 0, 0, 0] }
+    let prior: Vec<f64> = []
+    for _ in 0..RISE_SAMPLES { prior.push(0.0) }
+    Analyser { config, roots, reversed, work, power, prior, frame: AnalysisFrame { sound, spectrum },
+        applied: config.trim.to_f64() / WHOLE.to_f64() }
+}
+
+/// Reset before a source change or seek, including one to the same sample.
+pub fn Analyser.reset(mut a: Analyser) {
+    a.frame.first = 0
+    a.frame.end = 0
+    a.frame.onset = .None
+    a.frame.envelope = 0
+    a.frame.sound.level = 0
+    a.frame.gain = 0
+    for v in mut a.frame.sound.bands { v = 0 }
+    for v in mut a.frame.spectrum { v = 0 }
+    a.applied = a.config.trim.to_f64() / WHOLE.to_f64()
+    a.peak = 0.0
+    a.recent = 0.0
+    for v in mut a.prior { v = 0.0 }
+    a.cursor = 0
+    a.inhibit = 0
+}
+
+/// Borrow once per consumer; only publish after a successful analyse call.
+pub fn Analyser.reading(a: Analyser) -> view AnalysisFrame from { a } { a.frame }
+
+priv fn transform(mut data: [Pair], roots: [Pair]) {
+    let half = 1u64
+    while half < FFT_SIZE {
+        let stride = FFT_SIZE / (2 * half)
+        let base = 0u64
+        while base < FFT_SIZE {
+            for j in 0..half {
+                let i = base + j
+                let x = data[i]
+                let y = data[i + half]
+                let w = roots[j * stride]
+                let re = w.re * y.re - w.im * y.im
+                let im = w.re * y.im + w.im * y.re
+                data[i] = Pair { re: x.re + re, im: x.im + im }
+                data[i + half] = Pair { re: x.re - re, im: x.im - im }
+            }
+            base += 2 * half
+        }
+        half *= 2
+    }
+}
+
+/// Left + i*right gives both real transforms in one pass. Folding opposite
+/// bins cancels cross terms, so a polarity reversal cannot erase a channel.
+priv fn Analyser.window(mut a: Analyser, pcm: [f32], total: u64) {
+    let n = pcm.len() / 2
+    let energy = 0.0
+    for i in 0..n {
+        let w = 0.54 - 0.46 * a.roots[i * FFT_SIZE / n].re
+        energy += w * w
+        a.work[a.reversed[i]] = Pair { re: w * pcm[2 * i].to_f64(), im: w * pcm[2 * i + 1].to_f64() }
+    }
+    for i in n..FFT_SIZE { a.work[a.reversed[i]] = Pair { re: 0.0, im: 0.0 } }
+    transform(mut a.work, a.roots)
+    let scale = n.to_f64() / (2.0 * total.to_f64() * FFT_SIZE.to_f64() * energy)
+    for i in 0..FFT_SIZE {
+        let z = a.work[i]
+        let k = if i < SPECTRUM_SIZE { i } else { FFT_SIZE - i }
+        a.power[k] += (z.re * z.re + z.im * z.im) * scale
+    }
+}
+
+@inline(always)
+priv fn amplitude(x: f64) -> i64 {
+    if x >= 1.0 { WHOLE } else { (x * WHOLE.to_f64() + 0.5).floor().to_i64() }
+}
+
+/// Eight RMS bands, lower edges in Hz: 0, 187.5, 375, 750, 1500, 3000,
+/// 6000, 12000. The last includes 24000. Combine power before clipping.
+priv fn Analyser.publish_bins(mut a: Analyser) {
+    let start = 0u64
+    let stop = 4u64
+    for band in 0..8 {
+        if band == 7 { stop = SPECTRUM_SIZE }
+        let sum = 0.0
+        for k in start..stop {
+            sum += a.power[k]
+            a.frame.spectrum[k] = amplitude(a.power[k].sqrt() * a.applied)
+        }
+        a.frame.sound.bands[band] = amplitude(sum.sqrt() * a.applied)
+        start = stop
+        stop *= 2
+    }
+}
+
+priv fn Analyser.follow_level(mut a: Analyser, rms: f64, n: u64) {
+    let ceiling = a.config.trim.to_f64() / WHOLE.to_f64()
+    let want = ceiling
+    if a.config.follow && rms * ceiling > 0.25 { want = 0.25 / rms }
+    if want <= a.applied { a.applied = want }
+    else { a.applied += (want - a.applied) * n.to_f64() / (24_000 + n).to_f64() }
+    a.frame.gain = (a.applied * WHOLE.to_f64() + 0.5).floor().to_i64()
+    a.frame.sound.level = amplitude(rms * a.applied)
+}
+
+priv fn Analyser.attacks(mut a: Analyser, pcm: [f32]) {
+    a.frame.onset = .None
+    for i in 0..pcm.len() / 2 {
+        let l = std.f32.abs(pcm[2 * i])
+        let r = std.f32.abs(pcm[2 * i + 1])
+        let p = (if l > r { l } else { r }).to_f64()
+        // Compare raw peaks so gain recovery alone cannot trigger an onset.
+        // Compare with the peak follower one millisecond ago: the rising
+        // edge itself must not raise its own threshold. No lookahead.
+        let before = a.prior[a.cursor]
+        if a.inhibit > 0 { a.inhibit -= 1 }
+        if a.inhibit == 0 && p > 2.0 * before && p * a.applied >= 0.05 {
+            if a.frame.onset.is_none() { a.frame.onset = .Some(a.frame.first + i) }
+            a.inhibit = 480
+        }
+        a.recent *= 0.999
+        if p > a.recent { a.recent = p }
+        a.prior[a.cursor] = a.recent
+        a.cursor = (a.cursor + 1) % RISE_SAMPLES
+        a.peak *= 0.99979168836655
+        if p > a.peak { a.peak = p }
+    }
+    a.frame.envelope = amplitude(a.peak * a.applied)
+}
+
+/// Exactly one picture's interleaved L,R float PCM, nominal ±1. Invalid
+/// input leaves the last reading intact. Re-reading an interval is idempotent;
+/// gaps, overlaps and rewinds start fresh. Work: at most four 1024-point
+/// FFTs, no catch-up, with scratch and result vectors sized at construction.
+pub fn Analyser.analyse(mut a: Analyser, first: u64, pcm: [f32]) fails { AnalysisError } {
+    let n = pcm.len() / 2
+    if n == 0 || n > MAX_ANALYSIS_FRAMES || pcm.len() % 2 != 0 { fail AnalysisError.Block }
+    let end = first.saturating_add(n)
+    if end - first != n { fail AnalysisError.Timestamp }
+    let sum = 0.0
+    for x in pcm {
+        if !std.f32.is_finite(x) { fail AnalysisError.NonFinite }
+        sum += x.to_f64() * x.to_f64()
+    }
+    if a.frame.first == first && a.frame.end == end { return }
+    if first != a.frame.end { a.reset() }
+    a.frame.first = first
+    a.frame.end = end
+    a.follow_level((sum / pcm.len().to_f64()).sqrt(), n)
+    if sum == 0.0 { a.peak = 0.0 }
+    a.attacks(pcm)
+    for v in mut a.power { v = 0.0 }
+    if sum > 0.0 && a.applied > 0.0 {
+        let count = (n + FFT_SIZE - 1) / FFT_SIZE
+        for i in 0..count {
+            let lo = i * n / count
+            let hi = (i + 1) * n / count
+            a.window(pcm[2 * lo..2 * hi], n)
+        }
+    }
+    a.publish_bins()
+}

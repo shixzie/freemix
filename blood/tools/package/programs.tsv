@@ -20,3 +20,4 @@ freemix-gpu-rig	freemix_gpu_rig.main	-	-
 freemix-fx-host	freemix_fx_host.main	-	-
 freemix-fx-probe	freemix_fx_probe.main	-	-
 freemix-av-probe	freemix_av_probe.main	-	-
+freemix-vj-probe	freemix_vj_probe.main	-	-

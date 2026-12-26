@@ -1,0 +1,178 @@
+namespace freemix.clip_deck
+
+priv fn tick(n: u64) -> freemix.playback.ScheduleCoordinate {
+    freemix.playback.ScheduleCoordinate.new(n)
+}
+
+priv fn frame(n: u64) -> freemix.playback.FrameIndex { freemix.playback.FrameIndex.new(n) }
+
+priv fn cue_for(id: u64, trigger: Trigger) -> Cue {
+    Cue {
+        clip: freemix.playback.ClipId.new(id),
+        marks: freemix.playback.Marks { mark_in: frame(2), mark_out: frame(5) },
+        source: freemix.types.FPS_30, speed: freemix.playback.PlaybackRate.normal(),
+        direction: .Forward, cycle: .Loop, trigger,
+    }
+}
+
+priv fn put(mut deck: Deck, pad: Pad, cue: Cue, ready: bool) fails { DeckError } {
+    let media = freemix.playback.PlaybackClip.Encoded {
+        clip: freemix.playback.EncodedClip { id: cue.clip, locator: "test", frame_count: 100_000 },
+    }
+    deck.bind(pad, cue, media, ready)?
+}
+
+priv fn index_at(deck: Deck, layer: u64, n: u64) -> u64 {
+    let .Some(p) = deck.sample(layer, tick(n)) else { return 999_999 }
+    p.frame.value
+}
+
+test "all 32 pads keep clip identities and a missing last layer rolls back the whole column" {
+    let d = Deck.new(freemix.types.FPS_30)?
+    for i in 0..32 {
+        let pad = Pad { layer: i / 8, column: i % 8 }
+        put(mut d, pad, cue_for(i + 1, .Retrigger), i != 31)?
+    }
+    let _ = d.launch(.Column(0), tick(17))?
+    let result = try d.launch(.Column(7), tick(20))
+    assert result is .Err(.Missing { pad, clip }) && pad.layer == 3 && pad.column == 7 && clip.value == 32
+    for layer in 0..4 {
+        assert index_at(d, layer, 20) == 5
+        assert d.sample(layer, tick(20)) is .Some(_)
+        if d.sample(layer, tick(20)) is .Some(p) {
+            assert p.clip.value == layer * 8 + 1
+        }
+    }
+    let last = Pad { layer: 3, column: 7 }
+    put(mut d, last, cue_for(32, .Retrigger), true)?
+    let token = d.launch(.Column(7), tick(20))?
+    for layer in 0..4 {
+        assert index_at(d, layer, 20) == 2
+        if d.sample(layer, tick(20)) is .Some(p) {
+            assert p.clip.value == layer * 8 + 8
+            assert p.press == token
+        }
+    }
+    assert (try d.launch(.Column(8), tick(20))).is_err()
+    assert (try d.launch(.Column(0), tick(19))).is_err()
+    assert (try d.clear(Pad { layer: 4, column: 0 })).is_err()
+}
+
+test "column release stops only its holds, never a later press on the same pad or a toggle" {
+    let d = Deck.new(freemix.types.FPS_30)?
+    let pad = Pad { layer: 0, column: 0 }
+    put(mut d, pad, cue_for(11, .Hold), true)?
+    put(mut d, Pad { layer: 1, column: 0 }, cue_for(11, .Hold), true)?
+    let toggle = Pad { layer: 2, column: 0 }
+    put(mut d, toggle, cue_for(11, .Toggle), true)?
+    let group = d.launch(.Column(0), tick(0))?
+    let single = d.launch(.Single(pad), tick(0))?
+    assert d.release(group, tick(1))?
+    assert !d.release(group, tick(1))?
+    assert d.sample(1, tick(1)) is .None
+    assert index_at(d, 0, 1) == 3
+    assert index_at(d, 2, 1) == 3
+    d.clear(pad)?
+    assert d.release(single, tick(2))?
+    assert d.sample(0, tick(2)) is .None
+    let _ = d.launch(.Single(toggle), tick(2))?
+    assert d.sample(2, tick(2)) is .None
+    assert (try d.launch(.Single(pad), tick(2))).is_err()
+}
+
+test "reverse one-shot ignores bounce and expires exactly after the inclusive source range" {
+    let d = Deck.new(freemix.types.FPS_60)?
+    let pad = Pad { layer: 0, column: 2 }
+    let c = cue_for(1, .OneShot)
+    c.direction = .Reverse
+    c.cycle = .PingPong
+    put(mut d, pad, c, true)?
+    let key = d.launch(.Single(pad), tick(13))?
+    assert !d.release(key, tick(14))?
+    assert index_at(d, 0, 13) == 5
+    assert index_at(d, 0, 20) == 2
+    assert d.sample(0, tick(21)) is .None
+    assert (try d.adjust(0, tick(21), .Some(frame(3)), .None)).is_err()
+    let _ = d.launch(.Single(pad), tick(25))?
+    assert index_at(d, 0, 25) == 5
+}
+
+test "ping pong has no duplicate endpoints and speed and seek keep the outgoing leg" {
+    let d = Deck.new(freemix.types.FPS_30)?
+    let pad = Pad { layer: 0, column: 2 }
+    let c = cue_for(2, .Retrigger)
+    c.cycle = .PingPong
+    put(mut d, pad, c, true)?
+    let _ = d.launch(.Single(pad), tick(0))?
+    let expected: Vec<u64> = [2, 3, 4, 5, 4, 3, 2, 3]
+    for i in 0..8 { assert index_at(d, 0, i) == expected[i] }
+    d.adjust(0, tick(9), .None, .Some(freemix.playback.PlaybackRate.new(2, 1)?))?
+    assert index_at(d, 0, 9) == 5
+    assert index_at(d, 0, 10) == 3
+    d.adjust(0, tick(10), .Some(frame(4)), .None)?
+    assert index_at(d, 0, 11) == 2
+    assert (try d.adjust(0, tick(11), .Some(frame(1)), .None)).is_err()
+    assert index_at(d, 0, 12) == 4
+    let _ = d.launch(.Single(pad), tick(12))?
+    assert index_at(d, 0, 12) == 2
+    assert index_at(d, 0, 13) == 3
+}
+
+test "fractional source output and speed use one floor from the armed frame despite skipped callbacks" {
+    let d = Deck.new(freemix.types.FPS_5994)?
+    let pad = Pad { layer: 0, column: 0 }
+    let c = cue_for(3, .Retrigger)
+    c.speed = freemix.playback.PlaybackRate.new(3, 2)?
+    c.marks.mark_out = frame(99_999)
+    put(mut d, pad, c, true)?
+    let _ = d.launch(.Single(pad), tick(101))?
+    assert d.sample(0, tick(100)) is .None
+    assert index_at(d, 0, 4101) == 3005
+    for i in 0..4001 { assert index_at(d, 0, 101 + i) == 2 + i * 3003 / 4000 }
+    assert index_at(d, 0, 4101) == 3005
+}
+
+test "reverse loops wrap full width gaps and a one frame ping pong stays fixed" {
+    let d = Deck.new(freemix.types.FPS_30)?
+    let pad = Pad { layer: 0, column: 1 }
+    let c = cue_for(3, .Retrigger)
+    c.direction = .Reverse
+    c.speed = freemix.playback.PlaybackRate.new(4, 1)?
+    c.marks.mark_out = frame(6)
+    put(mut d, pad, c, true)?
+    let _ = d.launch(.Single(pad), tick(0))?
+    assert index_at(d, 0, 1) == 2
+    assert index_at(d, 0, 2) == 3
+    assert index_at(d, 0, 18_446_744_073_709_551_615) == 6
+    c.cycle = .PingPong
+    c.marks.mark_out = frame(2)
+    put(mut d, pad, c, true)?
+    let _ = d.launch(.Single(pad), tick(3))?
+    assert index_at(d, 0, 1000) == 2
+}
+
+test "invalid clocks marks and unreduced speeds cannot corrupt a previously loaded pad" {
+    let bad = freemix.types.FrameRate { num: 30, den: 0 }
+    assert (try Deck.new(bad)).is_err()
+    let d = Deck.new(freemix.types.FPS_30)?
+    let pad = Pad { layer: 1, column: 4 }
+    let c = cue_for(7, .Retrigger)
+    c.source = freemix.types.FPS_2398
+    c.speed = freemix.playback.PlaybackRate { numerator: 6, denominator: 4 }
+    c.marks.mark_out = frame(9999)
+    put(mut d, pad, c, true)?
+    c.marks.mark_out = frame(100_000)
+    assert (try put(mut d, pad, c, true)).is_err()
+    c.marks.mark_out = frame(1)
+    assert (try put(mut d, pad, c, true)).is_err()
+    c.marks.mark_out = frame(8)
+    c.source = bad
+    assert (try put(mut d, pad, c, true)).is_err()
+    c.source = freemix.types.FPS_30
+    c.speed.denominator = 0
+    assert (try put(mut d, pad, c, true)).is_err()
+    let _ = d.launch(.Single(pad), tick(0))?
+    assert (try d.adjust(1, tick(501), .Some(frame(5)), .Some(c.speed))).is_err()
+    assert index_at(d, 1, 1000) == 1200
+    assert index_at(d, 1, 1001) == 1202
+}

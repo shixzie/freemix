@@ -1,0 +1,153 @@
+namespace freemix.live_video
+
+// Test seam for one already selected stereo tap. The receipt comes from the
+// successful mix; the block must belong to this exact receipt and selection.
+// Only the audio-driven bank resets on loss. No clock or tap is opened here.
+@derive(Copy, Eq)
+priv struct SignalReceipt { tick: u64, generation: u64, first: u64, frames: u64 }
+
+priv struct SignalRig {
+    analyser: freemix.modulation.Analyser
+    bank: OpacityBank = OpacityBank.new()
+    cache: Cache = Cache.new()
+    previous: Option<SignalReceipt> = .None
+}
+
+priv fn signal_rig(show: freemix.engine.ShowState, source: freemix.modulation.Source, fall: i64) -> SignalRig fails { freemix.modulation.AnalysisError } {
+    let rig = SignalRig { analyser: freemix.modulation.Analyser.new(freemix.modulation.AnalysisGain {})? }
+    let item = op_binding(1, SR_SCENE, 1, 0)
+    item.modulation.source = source.clone()
+    item.modulation.amount = 1_000_000
+    item.modulation.fall_ms = fall
+    assert rig.bank.replace(show, [item])
+    rig
+}
+
+priv fn signal_picture(mut r: SignalRig, show: freemix.engine.ShowState, project: freemix.model.Project,
+    report: SignalReceipt, block: Option<SignalReceipt>, pcm: [f32], seek: bool = false) -> u8 fails { VideoError } {
+    let reset = true
+    if r.previous is .Some(old) {
+        let adjacent = old.tick.saturating_add(1) == report.tick && old.first.saturating_add(old.frames) == report.first
+        reset = seek || old.generation != report.generation || (!adjacent && old != report)
+    }
+    if reset { r.analyser.reset() }
+    let current = report.tick == show.current_frame && block == .Some(report) && report.frames <= freemix.modulation.MAX_ANALYSIS_FRAMES && pcm.len() == 2 * report.frames
+    if current && (try r.analyser.analyse(report.first, pcm)).is_ok() {
+        r.previous = .Some(report)
+        r.cache.set_opacity_frame(r.bank.frame(show, .None, r.analyser.reading().sound, reset))
+    } else {
+        // An invalid block leaves the analyser reading intact. Never publish it.
+        r.previous = .None
+        r.analyser.reset()
+        r.cache.set_opacity_frame(r.bank.frame(show, .None, freemix.modulation.Sound {}, true))
+    }
+    let picture = render(mut r.cache, show, project, [], .Program, W, H)?
+    let code = picture.data[0]
+    for i in 0..W * H {
+        let n = 4 * i
+        assert picture.data[n] == code && picture.data[n+1] == code && picture.data[n+2] == code && picture.data[n+3] == 255
+    }
+    code
+}
+
+priv fn signal_show(rate: freemix.types.FrameRate) -> (freemix.engine.ShowState, freemix.model.Project) {
+    let (show, project) = op_rig()
+    show.frame_rate = rate
+    show.inputs[0].source = .Scene { scene: SR_SCENE }
+    show.scenes[0].layers[0].opacity = 16
+    show.scene_flatten.push(freemix.model.SceneFlattenEntry { scene: SR_SCENE, mode: .Precompose })
+    (show, project)
+}
+
+priv fn signal_pcm(n: u64, level: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0..n { out.push(level); out.push(-level) }
+    out
+}
+
+test "render signal: last stereo sample changes this Program picture, never its neighbours" {
+    for rate in [freemix.types.FPS_2997, freemix.types.FPS_5994] {
+        let (show, project) = signal_show(rate)
+        let r = signal_rig(show, .Level, 0)?
+        let samples = freemix.clock.SampleClockAccumulator.new(freemix.clock.SampleClockMap.new(rate, 48_000)?)
+        for i in 0..10 {
+            show.current_frame = i
+            let first = samples.samples
+            let n = samples.advance_frame()
+            assert first == i * 48_000 * rate.den / rate.num
+            assert first + n == (i + 1) * 48_000 * rate.den / rate.num
+            let receipt = SignalReceipt { tick: i, generation: 1, first, frames: n }
+            let pcm = signal_pcm(n, 0.0)
+            let hit = i == 3 || i == 6
+            if hit { pcm[2 * n - 1] = -1.0 }
+            let code = signal_picture(mut r, show, project, receipt, .Some(receipt), pcm)?
+            let want = if hit { (255.0 / (2 * n).to_f64().sqrt() + 0.5).floor().to_u8() } else { 0u8 }
+            assert code == 16 + want
+            if hit { assert r.analyser.reading().onset == .Some(first + n - 1) }
+            else { assert r.analyser.reading().onset.is_none() }
+        }
+    }
+}
+
+test "render signal: opposite stereo tone drives the selected band only" {
+    for rate in [freemix.types.FPS_2997, freemix.types.FPS_5994] {
+        let (show, project) = signal_show(rate)
+        let r = signal_rig(show, .Band { index: 5 }, 0)?
+        let samples = freemix.clock.SampleClockAccumulator.new(freemix.clock.SampleClockMap.new(rate, 48_000)?)
+        for i in 0..3 {
+            show.current_frame = i
+            let first = samples.samples
+            let n = samples.advance_frame()
+            let receipt = SignalReceipt { tick: i, generation: 1, first, frames: n }
+            let pcm: Vec<f32> = []
+            let hz = if i == 1 { 4500.0 } else { 1125.0 }
+            for j in 0..n {
+                let x = (0.5 * (6.283185307179586 * hz * (first + j).to_f64() / 48_000.0).sin()).to_f32()
+                pcm.push(x)
+                pcm.push(-x)
+            }
+            // 0.5 / sqrt(2) * 255 rounds to 90 codes.
+            assert signal_picture(mut r, show, project, receipt, .Some(receipt), pcm)? == (if i == 1 { 106u8 } else { 16u8 })
+        }
+    }
+}
+
+test "render signal: no release tail survives gap, source loss, reuse, seek or bad receipt" {
+    for rate in [freemix.types.FPS_2997, freemix.types.FPS_5994] {
+        let (show, project) = signal_show(rate)
+        let r = signal_rig(show, .Level, 10_000)?
+        let samples = freemix.clock.SampleClockAccumulator.new(freemix.clock.SampleClockMap.new(rate, 48_000)?)
+        // A dropped tick need not imply a gap in the mixer's sample cursor.
+        for i in 0..16 {
+            show.current_frame = if i < 2 { i } else if i < 8 { i + 1 } else { i - 8 }
+            let first = samples.samples
+            let n = samples.advance_frame()
+            let receipt = SignalReceipt { tick: show.current_frame, generation: if i < 6 { 1 } else { 2 }, first, frames: n }
+            let loud = signal_pcm(n, 0.5)
+            let quiet = signal_pcm(n, 0.0)
+            if i == 1 {
+                // Positive control: an adjacent quiet block really does have a tail.
+                assert signal_picture(mut r, show, project, receipt, .Some(receipt), quiet)? > 140
+            } else if i == 2 || i == 6 || i == 8 {
+                // Dropped video, changed source generation, then rewind.
+                assert signal_picture(mut r, show, project, receipt, .Some(receipt), quiet)? == 16
+            } else if i == 4 {
+                assert signal_picture(mut r, show, project, receipt, .None, loud)? == 16
+            } else if i == 10 {
+                let old = SignalReceipt { tick: receipt.tick - 1, ..receipt }
+                assert signal_picture(mut r, show, project, receipt, .Some(old), loud)? == 16
+            } else if i == 12 {
+                let removed = SignalReceipt { generation: 1, ..receipt }
+                assert signal_picture(mut r, show, project, receipt, .Some(removed), loud)? == 16
+            } else if i == 14 {
+                assert signal_picture(mut r, show, project, receipt, .Some(receipt), loud[0..2])? == 16
+            } else {
+                assert signal_picture(mut r, show, project, receipt, .Some(receipt), loud)? == 144
+                if i == 15 {
+                    assert signal_picture(mut r, show, project, receipt, .Some(receipt), quiet)? == 144
+                    assert signal_picture(mut r, show, project, receipt, .Some(receipt), quiet, true)? == 16
+                }
+            }
+        }
+    }
+}

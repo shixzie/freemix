@@ -304,7 +304,7 @@ priv fn scene_facts(
     for n in draw_order(show.scenes[index].layers) {
         if !show.scenes[index].layers[n].enabled { continue }
         let area = layer_area(c, show, show.scenes[index].layers[n])?
-        let .Some(layer) = posed_layer(area, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
+        let .Some(layer) = frame_layer(cache.mixes.opacity, area, show, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
         let known = match layer.source {
             .Input { id: input } => input_facts(mut facts, cache, c, show, project, sources, input, depth + 1)?
             .Scene { id: child } => scene_facts(mut facts, cache, scene_ground(c), show, project, sources, child, depth + 1)?

@@ -1,0 +1,156 @@
+namespace freemix.clip_deck
+
+@derive(Copy, Eq, Show)
+pub enum Group { A, B }
+
+@derive(Copy)
+pub struct Layer {
+    pub group: Group
+    pub mode: freemix.video.BlendMode = .Normal
+    pub opacity: u8 = 255
+    pub solo: bool = false
+    pub bypass: bool = false
+}
+
+/// One immutable clip revision per ClipId. The same decoded picture can
+/// satisfy several layers, including launches made by different presses.
+@derive(Copy, Eq, Show)
+pub struct AssetKey {
+    pub clip: freemix.playback.ClipId
+    pub frame: freemix.playback.FrameIndex
+    pub at: freemix.playback.ScheduleCoordinate
+}
+
+pub struct Asset {
+    pub key: AssetKey
+    pub image: freemix.video.FrameBuffer
+}
+
+@derive(Copy, Eq, Show)
+pub enum RenderError {
+    BadCanvas
+    BadFade
+    PixelFailure
+    StalePlan
+    TooManyAssets
+    Missing(AssetKey)
+    Stale(AssetKey)
+    Duplicate(AssetKey)
+    BadImage(AssetKey)
+}
+
+/// Exact lookup in a borrowed batch of at most four frames. Never fall back
+/// to another timestamp, another source frame, or the layer's array index.
+pub fn asset_index(assets: [Asset], key: AssetKey) -> u64 fails { RenderError } {
+    if assets.len() > LAYERS { fail RenderError.TooManyAssets }
+    let matched: Option<u64> = .None
+    let seen = false
+    for i in 0..assets.len() {
+        if assets[i].key.clip != key.clip { continue }
+        seen = true
+        if assets[i].key != key { continue }
+        if matched is .Some(_) { fail RenderError.Duplicate(key) }
+        matched = .Some(i)
+    }
+    if matched is .Some(i) { return i }
+    if seen { fail RenderError.Stale(key) }
+    fail RenderError.Missing(key)
+}
+
+/// Snapshot once before bus fanout. Retain this plan and its matching
+/// batch at a paused show coordinate. No renderer owns the transport clock.
+pub struct FramePlan {
+    at: freemix.playback.ScheduleCoordinate
+    layers: [Layer; 4]
+    keys: [Option<AssetKey>; 4]
+}
+
+pub fn Deck.plan(deck: Deck, at: freemix.playback.ScheduleCoordinate, layers: [Layer; 4]) -> FramePlan fails { RenderError } {
+    if at.value < deck.last { fail RenderError.StalePlan }
+    let solo = false
+    for i in 0..LAYERS {
+        if layers[i].solo && !layers[i].bypass { solo = true }
+    }
+    let keys: [Option<AssetKey>; 4] = [.None, .None, .None, .None]
+    for i in 0..LAYERS {
+        let layer = layers[i]
+        if layer.bypass || layer.opacity == 0 || (solo && !layer.solo) { continue }
+        if deck.sample(i, at) is .Some(p) {
+            keys[i] = .Some(AssetKey { at, clip: p.clip, frame: p.frame })
+        }
+    }
+    FramePlan { at, layers, keys }
+}
+
+pub fn FramePlan.request(plan: FramePlan, layer: u64) -> Option<AssetKey> {
+    if layer >= LAYERS { return .None }
+    plan.keys[layer]
+}
+
+// Validate every visible layer, even the off-air side of a fade. Do this
+// before allocating the output so the caller can keep its last good frame.
+priv fn resolve(plan: FramePlan, assets: [Asset], width: u32, height: u32) -> [Option<u64>; 4] fails { RenderError } {
+    if assets.len() > LAYERS { fail RenderError.TooManyAssets }
+    let indices: [Option<u64>; 4] = [.None, .None, .None, .None]
+    let stride = width.to_u64() * 4
+    for i in 0..LAYERS {
+        if plan.keys[i] is .Some(key) {
+            let j = asset_index(assets, key)?
+            if assets[j].image.width != width || assets[j].image.height != height ||
+                assets[j].image.stride != stride || assets[j].image.pixels.len() != stride * height.to_u64() {
+                fail RenderError.BadImage(key)
+            }
+            indices[i] = .Some(j)
+        }
+    }
+    indices
+}
+
+@inline(always)
+priv fn composite(layer: Layer, pixels: [u8], offset: u64, under: freemix.video.Rgba8) -> freemix.video.Rgba8 {
+    let alpha = freemix.video.multiply_u8(pixels[offset + 3], layer.opacity)
+    let over = freemix.video.Rgba8.new(pixels[offset], pixels[offset + 1], pixels[offset + 2], alpha)
+    freemix.video.blend_pixel(layer.mode, over, under, false)
+}
+
+/// Packed straight RGBA8 in and out. Stack bottom to top within A and B,
+/// then interpolate premultiplied colors to avoid dark transparent edges.
+pub fn FramePlan.render(plan: FramePlan, at: freemix.playback.ScheduleCoordinate, assets: [Asset],
+    width: u32, height: u32, numerator: u32, denominator: u32) -> freemix.video.FrameBuffer fails { RenderError } {
+    if at != plan.at { fail RenderError.StalePlan }
+    if denominator == 0 || numerator > denominator { fail RenderError.BadFade }
+    if width == 0 || height == 0 || width > 4096 || height > 2160 { fail RenderError.BadCanvas }
+    let indices = resolve(plan, assets, width, height)?
+    try { draw(plan, assets, indices, width, height, numerator, denominator)? }
+    catch { _ => fail RenderError.PixelFailure }
+}
+
+priv fn draw(plan: FramePlan, assets: [Asset], indices: [Option<u64>; 4],
+    width: u32, height: u32, numerator: u32, denominator: u32) -> freemix.video.FrameBuffer fails { freemix.video.VideoError } {
+    let out = freemix.video.FrameBuffer.packed(width, height)?
+    for pixel in 0..(width.to_u64() * height.to_u64()) {
+        let offset = pixel * 4
+        let a = freemix.video.Rgba8.transparent()
+        let b = freemix.video.Rgba8.transparent()
+        for i in 0..LAYERS {
+            if indices[i] is .Some(j) {
+                let layer = plan.layers[i]
+                if layer.group == .A {
+                    a = composite(layer, assets[j].image.pixels, offset, a)
+                } else {
+                    b = composite(layer, assets[j].image.pixels, offset, b)
+                }
+            }
+        }
+        let color = if numerator == 0 { a } else if numerator == denominator { b } else {
+            let mixed = freemix.video.crossfade_pixel(freemix.video.premultiply_pixel(a),
+                freemix.video.premultiply_pixel(b), numerator, denominator)?
+            freemix.video.unpremultiply_pixel(mixed)
+        }
+        out.pixels[offset] = color.r
+        out.pixels[offset + 1] = color.g
+        out.pixels[offset + 2] = color.b
+        out.pixels[offset + 3] = color.a
+    }
+    out
+}

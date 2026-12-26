@@ -1,0 +1,101 @@
+/// Tempo from a finger.
+namespace freemix.tempo
+
+// Use monotonic daemon receipt times for consecutive taps by the same principal.
+
+/// Two taps closer than this are one finger that bounced.
+priv const BOUNCE_NS: u64 = 120_000_000
+/// After a pause this long a new count begins. The slowest tempo has 3 s a beat.
+priv const PAUSE_NS: u64 = 3_300_000_000
+priv const KEPT: u64 = 8
+
+@derive(Copy, Eq, Show)
+priv struct Hit { at: u64, beat: i64 }
+
+@derive(Copy, Eq, Show)
+pub struct Tapped {
+    pub milli_bpm: i64
+    /// The tap is on a beat. A stray tap is not, and must not move the beat.
+    pub on_beat: bool
+}
+
+pub struct TapTempo {
+    /// The taps that count, with the beat each one stands on.
+    priv hits: Vec<Hit> = []
+    /// The last four taps as they came.
+    priv raw: Vec<u64> = []
+}
+
+pub fn TapTempo.new() -> TapTempo { TapTempo {} }
+
+/// Nanoseconds a beat of the line that fits the taps best.
+priv fn period(hits: [Hit]) -> i64 {
+    if hits.len() < 2 { return 0 }
+    let n = hits.len().to_i64()
+    let (x, y, xx, xy) = (0i64, 0i64, 0i64, 0i64)
+    for hit in hits {
+        let beat = hit.beat - hits[0].beat
+        let at = (hit.at - hits[0].at).to_i64()
+        x += beat
+        y += at
+        xx += beat * beat
+        xy += beat * at
+    }
+    (n * xy - x * y) / (n * xx - x * x)
+}
+
+/// Whether `a` is within 15 % of `b`.
+priv fn alike(a: i64, b: i64) -> bool { (a - b).abs() * 100 <= b * 15 }
+
+/// Takes a tap. Gives the tempo from the second one on.
+pub fn TapTempo.tap(mut t: TapTempo, at_ns: u64) -> Option<Tapped> {
+    if !t.raw.is_empty() {
+        let last = t.raw[t.raw.len() - 1]
+        if at_ns < last || at_ns - t.hits[t.hits.len() - 1].at > PAUSE_NS {
+            t.hits.clear()
+            t.raw.clear()
+        } else if at_ns - last < BOUNCE_NS {
+            return t.told(false)
+        }
+    }
+    t.raw.push(at_ns)
+    if t.raw.len() > 4 { t.raw = t.raw[1..].to_vec() }
+    let beat = period(t.hits)
+    // Three even gaps in a row are what the person means, whatever came before.
+    if beat > 0 && t.raw.len() == 4 {
+        let gaps = [(t.raw[1] - t.raw[0]).to_i64(), (t.raw[2] - t.raw[1]).to_i64(), (t.raw[3] - t.raw[2]).to_i64()]
+        let mean = (gaps[0] + gaps[1] + gaps[2]) / 3
+        if alike(gaps[0], mean) && alike(gaps[1], mean) && alike(gaps[2], mean) && !alike(mean, beat) {
+            t.hits.clear()
+            for i in 0..4u64 { t.hits.push(Hit { at: t.raw[i], beat: i.to_i64() }) }
+            return t.told(true)
+        }
+    }
+    if t.hits.is_empty() {
+        t.hits.push(Hit { at: at_ns, beat: 0 })
+        return .None
+    }
+    let last = t.hits[t.hits.len() - 1]
+    let gone = (at_ns - last.at).to_i64()
+    // A tap left out counts as beats without a tap; one between two beats is left out.
+    let beats = if beat > 0 { near(gone, beat) } else { 1 }
+    if beat > 0 && (beats < 1 || (gone - beats * beat).abs() * 100 > beat * 15) { return t.told(false) }
+    t.hits.push(Hit { at: at_ns, beat: last.beat + beats })
+    if t.hits.len() > KEPT { t.hits = t.hits[1..].to_vec() }
+    t.told(true)
+}
+
+priv fn TapTempo.told(t: TapTempo, on_beat: bool) -> Option<Tapped> {
+    let beat = period(t.hits)
+    if beat <= 0 { return .None }
+    let milli_bpm = SPAN / beat
+    // Fingers reach the ends of the range only roughly.
+    .Some(Tapped { milli_bpm: std.num.max(MIN_MILLI_BPM, std.num.min(milli_bpm, MAX_MILLI_BPM)), on_beat })
+}
+
+/// Gives the show the tapped tempo and, for a tap on a beat, its beat.
+pub fn Clock.tapped(mut c: Clock, tap: Tapped, now_ns: u64) fails { Error } {
+    if !tap.on_beat { return }
+    c.set_tempo(tap.milli_bpm, now_ns)?
+    c.beat_is_now(now_ns)?
+}

@@ -1949,8 +1949,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "blocked"
-evidence = ["freemix.automation#midi parser running status and interleaved realtime"]
-gap = "Must. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. MIDI clock bytes are parsed and nothing follows them; the show has no tempo. The engine, quantised starts, saving, controls and a recording measured against a click track are to be built; a real sequencer needs hardware."
+evidence = ["freemix.tempo#tempo: an hour at 120 BPM and 59.94 frames ends on its beat, and every beat is on the nearest frame", "freemix.tempo#midi clock: an hour with 4 ms of jitter stays within 5 ms and 0.5 BPM", "freemix.tempo#tap: a stray tap changes neither tempo nor beat, a missing one counts, a bounce is nothing"]
+gap = "Must. Offline tests cover fractional frame rates, tap tempo and a simulated MIDI sequencer. Live acquisition and transmission, durable setup, operator controls, quantised launches and a recording measured against a physical click track remain open."
 capability = "Tempo and beat clock"
 acceptance = "One show tempo from 20 to 300 BPM has beat, bar and phase on the frame clock; tap tempo ignores a stray tap; MIDI clock with start, stop, continue and song position is followed through jitter and loss, and sent; nudge, halve, double and resync work from every control; a cut, transition, cue or clip armed for the next beat, bar or phrase starts in the recording on the frame nearest that beat for one hour without drift; losing the source holds the tempo and raises an alert"
 [features.contract]
@@ -1967,8 +1967,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "blocked"
-evidence = ["freemix.live_video#scale about the anchor, size, opacity and crop tracks reach the pixels", "freemix.automation#surface profiles: learning tells faders, touch, buttons, pairs and ways of counting apart"]
-gap = "Must. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. Keyframes and control surfaces move parameters; nothing modulates them. The engine, a list of addressable parameters, controls and the proof on a recording are to be built."
+evidence = ["freemix.modulation#modulation: waves on the beat have their exact values and stay on it for an hour", "freemix.live_video#render signal: last stereo sample changes this Program picture, never its neighbours"]
+gap = "Must. The offline probe drives a layer's opacity from sound and checks every pixel. Live bindings, more parameter types, controls, persistence, cost display and recorded output remain open."
 capability = "Modulation of parameters"
 acceptance = "Beat-synced or free LFOs, step sequences, envelopes and audio sources drive any numeric parameter that the show exposes, with amount, offset, range, smoothing and curve; a modulation is saved data, never code; the operator's own value stays visible and returns when it is removed; number and cost are bounded and shown; the recorded picture follows the computed curve on every frame and the journal does not grow with it"
 [features.contract]
@@ -1985,8 +1985,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "blocked"
-evidence = ["freemix.live_source#clips play with exact counts, bounds, padding, looping, trim, seek and pause", "freemix.live_video#nested scene scales authored geometry and rejects recursive inputs"]
-gap = "Must. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. Clips, lists and layers exist separately. The compositor has four blend modes and no show can choose one. The grid, launch rules, crossfader, remaining modes and pages are to be built; how many clips play at once needs a measured machine."
+evidence = ["freemix.clip_deck#all 32 pads keep clip identities and a missing last layer rolls back the whole column", "freemix.clip_deck#four layer A and B stacks give exact endpoint pixels and quarter fade on repeated paused fanout"]
+gap = "Must. The offline deck schedules four layers across eight columns and mixes prepared frames through an A/B crossfader. Live sources, cueing to the beat, saved grids, the full blend and effects set, operator pages, preload latency and measured capacity remain open."
 capability = "Clip deck with layers, blend modes and crossfader"
 acceptance = "A saved grid of at least 4 layers by 8 columns launches clips, stills, generators and live inputs one by one or by column, with toggle, hold, retrigger and one-shot starts, loop, ping-pong, speed and beat-matched length; launches wait for the chosen beat; each layer has opacity, solo, bypass, effects and at least nine blend modes; a crossfader mixes layer groups A and B; a preloaded clip shows its first frame on the armed frame of the recording; a missing clip keeps the previous one on air and is named"
 [features.contract]
@@ -2003,8 +2003,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "blocked"
-evidence = ["freemixd#loudness: every momentary, short-term, integrated and range value is that of FFmpeg's ebur128, and the true peak too"]
-gap = "Should. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. Peak, RMS and loudness meters exist; the tree has no spectrum and no onset detection. The analysis, its cost bound and the proof on a recording are to be built."
+evidence = ["freemix.modulation#analysis: opposite polarity reference tones resolve to one expected bin and band", "freemix.modulation#analysis: click at the last sample of a fractional frame is on that frame and silence clears every bin", "freemix.live_video#render signal: opposite stereo tone drives the selected band only"]
+gap = "Should. Synthetic PCM drives offline analysis and Program pixels at 29.97 and 59.94 fps. Selecting a live bus or strip, publishing to effects, measuring cost under load and comparing recorded sound and picture remain open."
 capability = "Audio analysis for visuals"
 acceptance = "Level, envelope, at least eight frequency bands, a spectrum and onsets of any chosen bus or strip are published for each frame to modulation, FFGL and ISF; test tones land in the right band, a click is reported within two frames, silence reads zero, gain can follow the programme automatically, and the recorded picture and sound agree within two frames"
 [features.contract]
@@ -2094,7 +2094,7 @@ substitution_policy = "equivalent-behavior-allowed"
 [[features]]
 status = "blocked"
 evidence = []
-gap = "Later. No evidence: nothing in the tree speaks Link, and the tempo it needs (VJ-003) is not in the tree either. The Link library is under the GPL version 2 or later or a proprietary licence, and FreeMix is under MIT or Apache 2.0: the licence is what blocks this row, and the user decides. A separate optional program is one way."
+gap = "Later. No evidence: the offline tempo probe has no Link peer. The Link library requires a licence decision before integration."
 capability = "Ableton Link"
 acceptance = "The show joins and leaves a Link session, follows and sets tempo, phase and optional start and stop with other peers, stays within 10 ms of an independent peer for one hour, survives network loss by holding its tempo, and is off until the operator turns it on"
 [features.contract]

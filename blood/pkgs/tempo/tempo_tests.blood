@@ -1,0 +1,161 @@
+namespace freemix.tempo
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn show(rate: freemix.types.FrameRate) -> freemix.clock.FrameCadence {
+    freemix.clock.FrameCadence.new(rate, freemix.clock.ClockTime { nanos: 5_000 })
+}
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// A repeatable number from -most to +most.
+priv fn shake(mut seed: u64, most: i64) -> i64 {
+    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+    (seed / 1_000).to_i64() % (2 * most + 1) - most
+}
+
+test "tempo: an hour at 120 BPM and 59.94 frames ends on its beat, and every beat is on the nearest frame" {
+    let frames = show(freemix.types.FPS_5994)
+    let c = Clock.new(120_000, Meter {}, 0)?
+    assert c.position(3_600 * SECOND) == 7_200 * BEAT
+    let last = 0u64
+    for beat in 1..=7_200i64 {
+        let at = beat.to_u64() * SECOND / 2
+        assert c.time_of(beat * BEAT) == .Some(at)
+        let armed = c.arm(.Beat, last + 1, frames)?
+        let .Some(frame) = c.due_frame(armed, frames) else { fail Error.Time }
+        // Half a frame of 59.94 is 8,341,667 ns.
+        assert apart(frames.time_of_frame(frame)?.nanos, at) <= 8_341_667
+        assert frame == last + 29 || frame == last + 30 || frame == last + 31
+        last = frame
+    }
+}
+
+test "tempo: beat, bar and phrase count from one, and go on through a change of tempo" {
+    let c = Clock.new(120_000, Meter { beats: 3, bars: 2 }, 0)?
+    assert c.now(0) == BeatNow { milli_bpm: 120_000, phrase: 1, bar: 1, beat: 1, beat_phase: 0, bar_phase: 0 }
+    // 4.5 beats: the second bar, its second beat, half gone.
+    assert c.now(2_250_000_000) == BeatNow { milli_bpm: 120_000, phrase: 1, bar: 2, beat: 2, beat_phase: 500_000, bar_phase: 500_000 }
+    assert c.now(3 * SECOND).phrase == 2
+    c.set_tempo(60_000, 2_250_000_000)?
+    assert c.position(2_250_000_000) == 4_500_000 && c.position(3_250_000_000) == 5_500_000
+    assert c.tempo() == 60_000 && c.position(3_250_000_000) == 5_500_000
+    c.beat_is_now(3_250_000_000)?
+    assert c.position(3_250_000_000) == 6 * BEAT
+}
+
+test "tempo: what lies outside the range is refused and changes nothing" {
+    assert (try Clock.new(19_999, Meter {}, 0)) is .Err(e) && e == Error.Tempo
+    assert (try Clock.new(120_000, Meter { beats: 0 }, 0)) is .Err(e2) && e2 == Error.Meter
+    assert (try Clock.new(120_000, Meter { bars: 65 }, 0)).is_err()
+    let c = Clock.new(160_000, Meter {}, SECOND)?
+    assert (try c.set_tempo(300_001, 2 * SECOND)).is_err()
+    assert (try c.set_tempo(100_000, 0)) is .Err(e4) && e4 == Error.Time
+    assert (try c.set_tempo(100_000, std.u64.MAX)).is_err()
+    assert (try c.set_meter(Meter { beats: 17 })).is_err()
+    assert c.tempo() == 160_000 && c.position(SECOND) == 0 && c.position(0) == 0
+    assert c.position(std.u64.MAX) <= MAX_POSITION
+}
+
+test "tempo: an armed start follows tempo changes, finds the next after a jump and never fires late" {
+    let frames = show(freemix.types.FPS_50)
+    let c = Clock.new(120_000, Meter {}, 0)?
+    let bar = c.arm(.Bar, 10, frames)?
+    // A bar is 2 s, 100 frames; the show began 5 us after the music.
+    assert c.due_frame(bar, frames) == .Some(100)
+    assert !c.due(mut bar, 99, frames)? && c.due(mut bar, 100, frames)?
+    // Frames 100 to 102 were left out.
+    assert !c.due(mut bar, 103, frames)?
+    // Armed on the very frame of the bar: that one. Just after it: the next.
+    assert c.due_frame(c.arm(.Bar, 100, frames)?, frames) == .Some(100)
+    assert c.due_frame(c.arm(.Bar, 101, frames)?, frames) == .Some(200)
+    // Half the bar at 120, the other half at 60: due at 1 s + 2 s.
+    c.set_tempo(60_000, SECOND)?
+    assert c.due_frame(bar, frames) == .Some(150)
+    // The tempo changes after the beat's time and before anybody asks.
+    c.set_tempo(120_000, 3_001_000_000)?
+    assert !c.due(mut bar, 151, frames)?
+    // The performer says "one" now: the next bar counts from there.
+    let next = c.arm(.Bar, 160, frames)?
+    c.beat_is_now(3_400_000_000)?
+    assert !c.due(mut next, 171, frames)?
+    let .Some(frame) = c.due_frame(next, frames) else { fail Error.Time }
+    assert c.now(frames.time_of_frame(frame)?.nanos + 10_000_000).beat == 1
+    assert c.due(mut next, frame, frames)? && !c.due(mut next, frame - 1, frames)?
+}
+
+test "tempo: a start armed at any time, rate and tempo comes on the nearest frame of its boundary" {
+    let rates = [freemix.types.FPS_2398, freemix.types.FPS_25, freemix.types.FPS_2997, freemix.types.FPS_50, freemix.types.FPS_5994, freemix.types.FPS_60]
+    verify.property(.{ seed: 77, trials: 400 }) { mut t =>
+        let frames = show(rates[t.uint_span(0, 5)])
+        let meter = Meter { beats: t.uint_span(1, 16).to_i64(), bars: t.uint_span(1, 64).to_i64() }
+        let c = Clock.new(t.uint_span(20_000, 300_000).to_i64(), meter, t.uint_span(0, 5_000))?
+        let earliest = t.uint_span(1, 20_000_000)
+        let quantum = [Quantum.Beat, Quantum.Bar, Quantum.Phrase][t.uint_span(0, 2)]
+        let armed = c.arm(quantum, earliest, frames)?
+        let frame = c.due_frame(armed, frames) ?? 0
+        let at = c.time_of(armed.target) ?? 0
+        let here = apart(frames.time_of_frame(frame)?.nanos, at)
+        let before = apart(frames.time_of_frame(frame.saturating_sub(1))?.nanos, at)
+        let after = apart(frames.time_of_frame(frame + 1)?.nanos, at)
+        // No earlier boundary would have done.
+        let sooner = c.frame_of(armed.target - c.length(quantum), frames) ?? 0
+        frame >= earliest && here <= before && here <= after && sooner < earliest
+    }
+}
+
+test "tap: an unsteady finger gives the tempo, and its beat becomes the show's" {
+    let t = TapTempo.new()
+    let seed = 7u64
+    assert t.tap(SECOND) is .None
+    let c = Clock.new(90_000, Meter {}, 0)?
+    for i in 1..12u64 {
+        let at = (SECOND + i * 468_750_000).to_i64() + shake(mut seed, 12_000_000)
+        let .Some(tap) = t.tap(at.to_u64()) else { fail Error.Time }
+        assert tap.on_beat
+        c.tapped(tap, at.to_u64())?
+        assert c.now(at.to_u64()).beat_phase == 0
+    }
+    assert (c.tempo() - 128_000).abs() < 1_500
+}
+
+test "tap: a stray tap changes neither tempo nor beat, a missing one counts, a bounce is nothing" {
+    let t = TapTempo.new()
+    for i in 0..5u64 { let _ = t.tap(i * 500_000_000) }
+    assert t.tap(2_200_000_000) == .Some(Tapped { milli_bpm: 120_000, on_beat: false })
+    assert t.tap(2_500_000_000) == .Some(Tapped { milli_bpm: 120_000, on_beat: true })
+    assert t.tap(2_560_000_000) == .Some(Tapped { milli_bpm: 120_000, on_beat: false })
+    // The tap at 3.0 s is left out.
+    assert t.tap(3_500_000_000) == .Some(Tapped { milli_bpm: 120_000, on_beat: true })
+    let c = Clock.new(120_000, Meter {}, 0)?
+    c.tapped(Tapped { milli_bpm: 120_000, on_beat: false }, 2_200_000_000)?
+    assert c.position(2_200_000_000) == 4_400_000
+}
+
+test "tap: four taps at a new tempo are enough, faster, slower, doubled or halved, and a pause begins anew" {
+    for (gap, bpm) in [(333_333_333u64, 180_000i64), (250_000_000, 240_000), (1_000_000_000, 60_000), (600_000_000, 100_000), (750_000_000, 80_000)] {
+        let t = TapTempo.new()
+        for i in 0..8u64 { let _ = t.tap(i * 500_000_000) }
+        for i in 1..3u64 { let _ = t.tap(3_500_000_000 + i * gap) }
+        let .Some(tap) = t.tap(3_500_000_000 + 3 * gap) else { fail Error.Time }
+        assert tap.on_beat && (tap.milli_bpm - bpm).abs() <= 1
+        assert t.tap(20 * SECOND) is .None
+        assert t.tap(20 * SECOND + 400_000_000) == .Some(Tapped { milli_bpm: 150_000, on_beat: true })
+        // A clock that ran backwards begins anew as well.
+        assert t.tap(SECOND) is .None
+    }
+}
+
+test "tap: a rejected tap cannot undo a manual change, even across a pause" {
+    let t = TapTempo.new()
+    let c = Clock.new(120_000, Meter {}, 0)?
+    for n in 0..5u64 { let _ = t.tap(n * 500_000_000) }
+    c.set_tempo(60_000, 2 * SECOND)?
+    let .Some(stray) = t.tap(2_250_000_000) else { fail Error.Time }
+    c.tapped(stray, 2_250_000_000)?
+    assert c.tempo() == 60_000 && c.position(2_250_000_000) == 4_250_000
+    assert t.tap(5_400_000_000) is .None
+    assert t.tap(5_600_000_000) == .Some(Tapped { milli_bpm: 300_000, on_beat: true })
+    assert t.tap(0) is .None
+    assert t.tap(3 * SECOND) == .Some(Tapped { milli_bpm: 20_000, on_beat: true })
+}

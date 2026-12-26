@@ -1,0 +1,136 @@
+namespace freemix.modulation
+
+priv fn isolated_tone(hz: f64, n: u64, scale: f64) -> Vec<f32> {
+    let pcm: Vec<f32> = []
+    for i in 0..n {
+        let x = (scale * (6.283185307179586 * hz * i.to_f64() / 48_000.0).sin()).to_f32()
+        pcm.push(x)
+        pcm.push(-x)
+    }
+    pcm
+}
+
+priv fn quiet(n: u64) -> Vec<f32> {
+    let pcm: Vec<f32> = []
+    for _ in 0..2 * n { pcm.push(0.0) }
+    pcm
+}
+
+test "analysis: opposite polarity reference tones resolve to one expected bin and band" {
+    let a = Analyser.new(AnalysisGain {})?
+    let hz = [93.75f64, 281.25, 562.5, 1125.0, 2250.0, 4500.0, 9000.0, 18000.0]
+    let bins = [2u64, 6, 12, 24, 48, 96, 192, 384]
+    for b in 0..8 {
+        a.reset()
+        a.analyse(0, isolated_tone(hz[b], 1024, 0.5))?
+        let f = a.reading()
+        assert f.sound.level == 353_553
+        assert f.sound.bands.len() == 8
+        assert f.spectrum.len() == 513
+        assert f.sound.bands[b] == 353_553
+        for j in 0..8 { if j != b { assert f.sound.bands[j] == 0 } }
+        // Periodic Hamming has three nonzero bins at an exact sinusoid.
+        for k in 0..513 {
+            let v = f.spectrum[k]
+            if k == bins[b] { assert v > 302_800 && v < 303_000 }
+            else if k + 1 == bins[b] || k == bins[b] + 1 { assert v > 128_900 && v < 129_100 }
+            else { assert v == 0 }
+        }
+    }
+}
+
+test "analysis: click at the last sample of a fractional frame is on that frame and silence clears every bin" {
+    for rate in [freemix.types.FPS_2997, freemix.types.FPS_5994] {
+        let clock = freemix.clock.SampleClockAccumulator.new(freemix.clock.SampleClockMap.new(rate, ANALYSIS_RATE)?)
+        let a = Analyser.new(AnalysisGain {})?
+        for i in 0..4 {
+            let first = clock.samples
+            let n = clock.advance_frame()
+            let pcm = quiet(n)
+            if i == 1 { pcm[2 * n - 1] = -1.0 }
+            a.analyse(first, pcm)?
+            let f = a.reading()
+            assert f.first == first && f.end == clock.samples
+            if i == 1 {
+                assert f.onset == .Some(clock.samples - 1)
+                assert f.envelope == WHOLE
+                assert f.sound.level == (1_000_000.0 / (2 * n).to_f64().sqrt() + 0.5).floor().to_i64()
+                assert f.spectrum[100] > 0
+            } else {
+                assert f.onset.is_none() && f.envelope == 0 && f.sound.level == 0
+                for v in f.sound.bands { assert v == 0 }
+                for v in f.spectrum { assert v == 0 }
+            }
+        }
+    }
+}
+
+test "analysis: bounded gain follows the programme and a steady tone does not retrigger" {
+    let loud = isolated_tone(1500.0, 800, 1.0)
+    let soft = isolated_tone(1500.0, 800, 0.125)
+    let a = Analyser.new(AnalysisGain { trim: 2_000_000, follow: true })?
+    a.analyse(0, soft)?
+    assert a.reading().sound.level == 176_777 && a.reading().gain == 2_000_000
+    a.analyse(800, loud)?
+    assert a.reading().sound.level == 250_000 && a.reading().gain == 353_553
+    a.analyse(1600, loud)?
+    assert a.reading().onset.is_none()
+    a.analyse(2400, soft)?
+    assert a.reading().gain > 406_600 && a.reading().gain < 406_700
+    assert a.reading().envelope > 330_000 && a.reading().envelope < 350_000
+    let muted = Analyser.new(AnalysisGain { trim: 0 })?
+    muted.analyse(0, loud)?
+    assert muted.reading().onset.is_none() && muted.reading().sound.level == 0
+    assert muted.reading().envelope == 0
+    for v in muted.reading().spectrum { assert v == 0 }
+}
+
+test "analysis: same interval is cached, gaps rewinds and reset discard all history" {
+    let a = Analyser.new(AnalysisGain { follow: true })?
+    let pcm = isolated_tone(1000.0, 1602, 0.75)
+    a.analyse(10, pcm)?
+    let expected = a.frame.clone()
+    assert expected.onset == .Some(12)
+    a.analyse(10, quiet(1602))?
+    assert a.reading() == expected
+    a.analyse(1612, pcm)?
+    assert a.reading().onset.is_none()
+    a.analyse(10, pcm)?
+    assert a.reading() == expected
+    a.analyse(4000, pcm)?
+    assert a.reading().onset == .Some(4002)
+    assert a.reading().sound == expected.sound
+    a.reset()
+    assert a.reading().end == 0 && a.reading().sound.level == 0
+    a.analyse(10, pcm)?
+    assert a.reading() == expected
+}
+
+test "analysis: maximum block drives modulation with all four windows including its first" {
+    let a = Analyser.new(AnalysisGain {})?
+    let pcm = quiet(4096)
+    let tone = isolated_tone(4500.0, 1024, 1.0)
+    for i in 0..tone.len() { pcm[i] = tone[i] }
+    a.analyse(0, pcm)?
+    let bank = Modulator.new([Modulation { target: "x", source: .Level },
+        Modulation { target: "y", source: .Band { index: 5 } }])?
+    let clock = freemix.tempo.Clock.new(120_000, freemix.tempo.Meter {}, 0)?
+    bank.sample(clock, 0, a.reading().sound)
+    assert bank.added == [353_553i64, 353_553].to_vec()
+}
+
+test "analysis: invalid input cannot corrupt a published frame" {
+    assert (try Analyser.new(AnalysisGain { trim: -1 })).is_err()
+    assert (try Analyser.new(AnalysisGain { trim: 16_000_001 })).is_err()
+    let a = Analyser.new(AnalysisGain { trim: 16_000_000 })?
+    a.analyse(0, [1.0, 1.0])?
+    let old = a.frame.clone()
+    assert old.sound.level == WHOLE && old.envelope == WHOLE
+    assert (try a.analyse(1, [])).is_err()
+    assert (try a.analyse(1, [1.0, 0.0, 1.0])).is_err()
+    assert (try a.analyse(1, quiet(4097))).is_err()
+    assert (try a.analyse(1, [std.f32.NAN, 0.0])).is_err()
+    assert (try a.analyse(1, [0.0, std.f32.from_bits(0x7F80_0000)])).is_err()
+    assert (try a.analyse(0xFFFF_FFFF_FFFF_FFFF, [0.0, 0.0])).is_err()
+    assert a.reading() == old
+}

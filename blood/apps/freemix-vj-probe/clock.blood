@@ -1,0 +1,72 @@
+namespace freemix_vj_probe
+
+// At 125 BPM each MIDI pulse spans 20 ms. Drop two during the jittery
+// section, then give the estimator a full beat of punctual arrivals.
+priv fn listen(mut midi: freemix.tempo.MidiFollower, mut clock: freemix.tempo.Clock) fails { ProbeError } {
+    let _ = midi.take(.Start, 0)
+    for n in 0..120u64 {
+        if n == 48 || n == 49 { continue }
+        let delay = if n < 90 { n % 5 * 500_000 } else { 0 }
+        let at = n * 20_000_000 + delay
+        if midi.take(.Clock, at) is .Some(reference) {
+            clock.follow(reference) catch { _ => fail ProbeError { why: "invalid reference at pulse ${n}" } }
+        }
+    }
+    if !midi.playing() || midi.lost() != 2 || clock.tempo() != 125_000 || (clock.position(2_400_000_000) - 5_000_000).abs() > 10_000 {
+        fail ProbeError { why: "MIDI drift or incorrect loss count" }
+    }
+}
+
+priv fn beat_frame(clock: freemix.tempo.Clock, rate: freemix.types.FrameRate, expected: u64) -> u64 fails { ProbeError } {
+    let frames = freemix.clock.FrameCadence.new(rate, freemix.clock.ClockTime { nanos: 0 })
+    let armed = clock.arm(.Beat, expected - 1, frames) catch { _ => fail ProbeError { why: "cannot arm beat" } }
+    let .Some(frame) = clock.due_frame(armed, frames) else { fail ProbeError { why: "no beat frame" } }
+    if frame != expected { fail ProbeError { why: "beat frame ${frame}, expected ${expected}" } }
+    for tick in expected - 1..=expected + 1 {
+        let due = clock.due(mut armed, tick, frames) catch { _ => fail ProbeError { why: "cannot check frame ${tick}" } }
+        if due != (tick == expected) { fail ProbeError { why: "wrong beat trigger at frame ${tick}" } }
+    }
+    frame
+}
+
+// Tap out two bars of three at 120 BPM. An extra press halfway through a
+// beat must leave both the rate and the start of the next phrase intact.
+priv fn tap_phrase() -> i64 fails { ProbeError } {
+    let taps = freemix.tempo.TapTempo.new()
+    let c = freemix.tempo.Clock.new(100_000, freemix.tempo.Meter {}, 0) catch { _ => fail ProbeError { why: "cannot start tap clock" } }
+    c.set_meter(freemix.tempo.Meter { beats: 3, bars: 2 }) catch { _ => fail ProbeError { why: "cannot set meter" } }
+    for at in [0u64, 500_000_000, 1_000_000_000, 1_250_000_000, 1_500_000_000, 2_000_000_000, 2_500_000_000] {
+        if taps.tap(at) is .Some(hit) {
+            c.tapped(hit, at) catch { _ => fail ProbeError { why: "invalid tap at ${at}" } }
+        }
+    }
+    let before = c.now(2_750_000_000)
+    let next = c.now(3_000_000_000)
+    if before.bar != 2 || before.beat != 3 || before.beat_phase != 500_000 ||
+        next.phrase != 2 || next.bar != 1 || next.beat != 1 || next.bar_phase != 0 || next.milli_bpm != 120_000 {
+        fail ProbeError { why: "stray tap changed the phrase" }
+    }
+    next.milli_bpm
+}
+
+priv fn clock_probe() -> str fails { ProbeError } {
+    let tapped = tap_phrase()?
+    let midi = freemix.tempo.MidiFollower.new()
+    let clock = freemix.tempo.Clock.new(90_000, freemix.tempo.Meter {}, 0) catch { _ => fail ProbeError { why: "invalid initial tempo" } }
+    listen(mut midi, mut clock)?
+    // Re-anchor at five beats to separate exact timing from jitter recovery.
+    let _ = midi.take(.Position { sixteenths: 20 }, 2_400_000_000)
+    let .Some(anchor) = midi.take(.Clock, 2_400_000_000) else { fail ProbeError { why: "missing song position" } }
+    clock.follow(anchor) catch { _ => fail ProbeError { why: "cannot follow song position" } }
+    if !midi.alive(2_899_999_999) || midi.alive(2_900_000_000) { fail ProbeError { why: "wrong MIDI timeout" } }
+    // Check the timeout on a 24 ms grid so hold starts on an exact microbeat.
+    clock.hold(2_904_000_000) catch { _ => fail ProbeError { why: "cannot hold tempo" } }
+    let .Some(at) = clock.time_of(6_250_000) else { fail ProbeError { why: "missing quarter beat" } }
+    if at != 3_000_000_000 || clock.position(at - 1) != 6_249_999 || clock.position(at) != 6_250_000 {
+        fail ProbeError { why: "wrong fractional beat at ${at} ns" }
+    }
+    // Seven beats take 3.36 s: nearest frames at 30000/1001 and 60000/1001.
+    let slow = beat_frame(clock, freemix.types.FPS_2997, 101)?
+    let fast = beat_frame(clock, freemix.types.FPS_5994, 201)?
+    "clock milli_bpm=${clock.tempo()} lost=${midi.lost()} quarter_ns=${at} frames=${slow},${fast} tapped=${tapped}\n"
+}

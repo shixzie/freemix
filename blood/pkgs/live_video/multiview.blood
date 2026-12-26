@@ -159,7 +159,7 @@ priv fn mark_preview(show: freemix.engine.ShowState, main: freemix.switcher.MixS
 
 /// Resolve visible scene layers using the render clock. The separate work
 /// list permits shared sub-scenes and prevents feedback from looping.
-priv fn mark_scenes(c: Canvas, show: freemix.engine.ShowState, mut feeds: Vec<freemix.switcher.MixSource>) {
+priv fn mark_scenes(c: Canvas, show: freemix.engine.ShowState, mut feeds: Vec<freemix.switcher.MixSource>, opacity: OpacityFrame = OpacityFrame {}) {
     let scenes: Vec<freemix.types.SceneId> = []
     let input_index = 0u64
     let scene_index = 0u64
@@ -185,7 +185,7 @@ priv fn mark_scenes(c: Canvas, show: freemix.engine.ShowState, mut feeds: Vec<fr
         for layer in scene.layers {
             if !layer.enabled { continue }
             let .Ok(area) = (try layer_area(c, show, layer)) else { continue }
-            let .Ok(.Some(visible)) = (try posed_layer(area, scene, layer, at)) else { continue }
+            let .Ok(.Some(visible)) = (try frame_layer(opacity, area, show, scene, layer, at)) else { continue }
             match visible.source {
                 .Input { id: input } => mark_feed(.Input(input), mut feeds),
                 .Scene { id: child } => if !scenes.contains(child) { scenes.push(child) },
@@ -199,7 +199,7 @@ priv fn mark_scenes(c: Canvas, show: freemix.engine.ShowState, mut feeds: Vec<fr
 priv fn complete_tally(
     bank: MixPictures, c: Canvas, show: freemix.engine.ShowState, mut feeds: Vec<freemix.switcher.MixSource>,
 ) {
-    mark_scenes(c, show, mut feeds)
+    mark_scenes(c, show, mut feeds, bank.opacity)
     let direct = feeds.len()
     for i in 0..direct {
         let .Mix(number) = feeds[i] else { continue }

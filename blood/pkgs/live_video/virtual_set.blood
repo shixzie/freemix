@@ -176,12 +176,7 @@ priv fn virtual_set_frame(
     let at: Option<freemix.animation.ClipPosition> =
         if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
     for n in draw_order(show.scenes[index].layers) {
-        if !show.scenes[index].layers[n].enabled { continue }
-        let area = layer_area(c, show, show.scenes[index].layers[n])?
-        let .Some(layer) = posed_layer(area, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
-        if parts.len() > SET_LAYERS { fail VideoError.GraphLimit }
-        let row = set.layer(layer.id)
-        let corners: Option<freemix.model.VirtualSetCorners> = if row is .Some(r) { r.corners } else { .None }
+        let .Some((layer, row, corners)) = set_layer(cache.mixes.opacity, c, show, show.scenes[index], n, at, set, parts.len())? else { continue }
         let drawn = try set_picture(mut cache, c, show, project, sources, set.scene, layer, corners, depth)
         match move drawn {
             .Ok(.Some(picture)) => {
@@ -276,12 +271,7 @@ priv fn float_virtual_set(
     let at: Option<freemix.animation.ClipPosition> =
         if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
     for n in draw_order(show.scenes[index].layers) {
-        if !show.scenes[index].layers[n].enabled { continue }
-        let area = layer_area(c, show, show.scenes[index].layers[n])?
-        let .Some(layer) = posed_layer(area, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
-        if parts.len() > SET_LAYERS { fail VideoError.GraphLimit }
-        let row = set.layer(layer.id)
-        let corners: Option<freemix.model.VirtualSetCorners> = if row is .Some(r) { r.corners } else { .None }
+        let .Some((layer, row, corners)) = set_layer(cache.mixes.opacity, c, show, show.scenes[index], n, at, set, parts.len())? else { continue }
         run.held += 1
         if set_whole(c, layer, corners) is .Some(plane) {
             if title_light(mut cache, run, c, show, sources, set.scene, layer)? is .Some(title) {
@@ -355,4 +345,17 @@ pub fn render_virtual_set(
     over_black(mut out.data)
     stamp(c, mut out)
     move out
+}
+
+/// Resolve visibility and placement once for both colour pipelines.
+priv fn set_layer(opacity: OpacityFrame, c: Canvas, show: freemix.engine.ShowState, scene: freemix.model.Scene,
+    n: u64, at: Option<freemix.animation.ClipPosition>, set: freemix.model.VirtualSet, count: u64)
+    -> Option<(freemix.model.Layer, Option<freemix.model.VirtualSetLayer>, Option<freemix.model.VirtualSetCorners>)> fails { VideoError } {
+    if !scene.layers[n].enabled { return .None }
+    let area = layer_area(c, show, scene.layers[n])?
+    let .Some(layer) = frame_layer(opacity, area, show, scene, scene.layers[n], at)? else { return .None }
+    if count > SET_LAYERS { fail VideoError.GraphLimit }
+    let row = set.layer(layer.id)
+    let corners: Option<freemix.model.VirtualSetCorners> = if row is .Some(r) { r.corners } else { .None }
+    .Some((move layer, row, corners))
 }

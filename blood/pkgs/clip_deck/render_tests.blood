@@ -1,0 +1,115 @@
+namespace freemix.clip_deck
+
+priv fn layout() -> [Layer; 4] {
+    [Layer { group: .A }, Layer { group: .B },
+        Layer { group: .A, mode: .Add }, Layer { group: .B, mode: .Difference }]
+}
+
+priv fn tile(id: u64, source: u64, at: u64, move pixels: Vec<u8>) -> Asset {
+    Asset {
+        key: AssetKey { clip: freemix.playback.ClipId.new(id), frame: frame(source), at: tick(at) },
+        image: freemix.video.FrameBuffer { width: 2, height: 1, stride: 8, pixels },
+    }
+}
+
+test "four layer A and B stacks give exact endpoint pixels and quarter fade on repeated paused fanout" {
+    let d = Deck.new(freemix.types.FPS_30)?
+    for i in 0..4 {
+        put(mut d, Pad { layer: i, column: 7 }, cue_for(11 + i, .Hold), true)?
+    }
+    let held = d.launch(.Column(7), tick(10))?
+    let before = d.sample(0, tick(11))
+    let plan = d.plan(tick(11), layout())?
+    // Shuffled decoder completion order. A adds green to red; B subtracts
+    // red from blue in Difference mode. Pixel two exercises reverse order.
+    let batch: Vec<Asset> = [
+        tile(14, 3, 11, [255,0,0,255, 0,255,0,255]),
+        tile(12, 3, 11, [0,0,255,255, 255,255,0,255]),
+        tile(13, 3, 11, [0,255,0,255, 0,0,255,255]),
+        tile(11, 3, 11, [255,0,0,255, 0,0,0,255]),
+    ]
+    let a: Vec<u8> = [255,255,0,255, 0,0,255,255]
+    let b: Vec<u8> = [255,0,255,255, 255,0,0,255]
+    let quarter: Vec<u8> = [255,191,64,255, 64,0,191,255]
+    assert plan.render(tick(11), batch, 2, 1, 0, 4)?.pixels == a
+    assert plan.render(tick(11), batch, 2, 1, 1, 4)?.pixels == quarter
+    assert plan.render(tick(11), batch, 2, 1, 4, 4)?.pixels == b
+    assert d.plan(tick(11), layout())?.render(tick(11), batch, 2, 1, 1, 4)?.pixels == quarter
+    assert d.sample(0, tick(11)) == before
+    assert d.release(held, tick(12))?
+    assert d.sample(0, tick(12)) is .None
+}
+
+test "rendered ping pong skips callbacks and picks exact colors at fractional cadence" {
+    let d = Deck.new(freemix.types.FPS_5994)?
+    let c = cue_for(82, .Retrigger)
+    c.source = freemix.types.FPS_2398
+    c.cycle = .PingPong
+    put(mut d, Pad { layer: 0, column: 1 }, c, true)?
+    let _ = d.launch(.Column(1), tick(20))?
+    // Source advances 2/5 frame per tick. The final jump crosses 1000 periods.
+    let times: Vec<u64> = [20, 22, 23, 25, 28, 30, 33, 35, 15030]
+    let frames: Vec<u64> = [2, 2, 3, 4, 5, 4, 3, 2, 4]
+    let red: Vec<u8> = [20, 20, 30, 40, 50, 40, 30, 20, 40]
+    for i in 0..times.len() {
+        let plan = d.plan(tick(times[i]), layout())?
+        let batch: Vec<Asset> = [
+            tile(82, 2, times[i], [20,0,0,255, 0,0,0,255]),
+            tile(82, 3, times[i], [30,0,0,255, 0,0,0,255]),
+            tile(82, 4, times[i], [40,0,0,255, 0,0,0,255]),
+            tile(82, 5, times[i], [50,0,0,255, 0,0,0,255]),
+        ]
+        assert plan.request(0) is .Some(key) && key.frame.value == frames[i]
+        let out = plan.render(tick(times[i]), batch, 2, 1, 0, 1)?
+        assert out.pixels[0] == red[i]
+    }
+}
+
+test "a shared clip needs one asset and opacity fades to transparency without darkening" {
+    let d = Deck.new(freemix.types.FPS_30)?
+    for i in 0..4 { put(mut d, Pad { layer: i, column: 0 }, cue_for(7, .Toggle), true)? }
+    let _ = d.launch(.Column(0), tick(0))?
+    let layers = layout()
+    layers[0].solo = true
+    layers[0].opacity = 128
+    layers[1].solo = true
+    layers[1].bypass = true
+    let plan = d.plan(tick(0), layers)?
+    assert plan.request(1) is .None
+    assert plan.request(2) is .None
+    let batch: Vec<Asset> = [tile(7, 2, 0, [255,0,0,255, 0,0,255,0])]
+    let expected: Vec<u8> = [255,0,0,64, 0,0,0,0]
+    assert plan.render(tick(0), batch, 2, 1, 1, 2)?.pixels == expected
+    layers[1].bypass = false
+    let shared = d.plan(tick(0), layers)?
+    assert shared.request(0) == shared.request(1)
+    assert shared.render(tick(0), batch, 2, 1, 1, 1)?.pixels[3] == 255
+}
+
+test "stale same-index frames, missing off-air side, malformed buffers and ambiguous keys refuse before output" {
+    let d = Deck.new(freemix.types.FPS_60)?
+    put(mut d, Pad { layer: 0, column: 1 }, cue_for(11, .Toggle), true)?
+    put(mut d, Pad { layer: 1, column: 1 }, cue_for(12, .Toggle), true)?
+    let _ = d.launch(.Column(1), tick(4))?
+    assert (try d.plan(tick(3), layout())) is .Err(.StalePlan)
+    let p = d.plan(tick(5), layout())?
+    let batch: Vec<Asset> = [tile(11, 2, 5, [1,2,3,255, 4,5,6,255])]
+    assert (try p.render(tick(5), batch, 2, 1, 0, 1)) is .Err(RenderError.Missing(k)) && k.clip.value == 12
+    batch.push(tile(12, 2, 4, [1,2,3,255, 4,5,6,255]))
+    assert (try p.render(tick(5), batch, 2, 1, 0, 1)) is .Err(RenderError.Stale(_))
+    batch[1].key.at = tick(5)
+    batch[1].key.frame = frame(3)
+    assert (try p.render(tick(5), batch, 2, 1, 1, 1)) is .Err(RenderError.Stale(_))
+    batch[1].key.frame = frame(2)
+    assert (try p.render(tick(6), batch, 2, 1, 1, 1)) is .Err(RenderError.StalePlan)
+    assert (try p.render(tick(5), batch, 2, 1, 2, 1)) is .Err(RenderError.BadFade)
+    assert (try p.render(tick(5), batch, 4097, 1, 1, 1)) is .Err(RenderError.BadCanvas)
+    batch[1].image.stride = 4
+    assert (try p.render(tick(5), batch, 2, 1, 1, 1)) is .Err(RenderError.BadImage(_))
+    batch[1].image.stride = 8
+    batch.push(tile(12, 2, 5, []))
+    assert (try p.render(tick(5), batch, 2, 1, 1, 1)) is .Err(RenderError.Duplicate(_))
+    batch.push(tile(13, 2, 5, []))
+    batch.push(tile(14, 2, 5, []))
+    assert (try p.render(tick(5), batch, 2, 1, 1, 1)) is .Err(RenderError.TooManyAssets)
+}

@@ -11,7 +11,8 @@ priv fn tier(name: str) -> Tier fails { Invalid } {
         "picture_judge" | "audio" | "true_peak" | "video" | "scheduler" | "frame" | "playback" | "compositor" | "timecode_ltc" => .Media
         "gpu_worker" | "gpu_job" | "gpu_picture" | "gpu" | "metal" | "vulkan" => .Gpu
         "io" | "av" | "adapter" | "network" | "sip" | "codec" | "devices" | "process" | "program_child" | "confine" | "discovery" | "routing" | "live_source" | "sound_port" => .Io
-        "animation" | "automation" | "data" | "guest" | "plugins" | "preset" | "ptz" | "record" | "replay" | "script" | "social" | "streamdeck" | "switcher" | "telestrator" | "titles" | "virtualset" => .Feature
+        "animation" | "automation" | "clip_deck" | "data" | "guest" | "modulation" | "plugins" | "preset" | "ptz"
+        | "record" | "replay" | "script" | "social" | "streamdeck" | "switcher" | "tempo" | "telestrator" | "titles" | "virtualset" => .Feature
         "sim" => .Sim
         "client" => .Client
         "ui" | "webui" | "studio" | "studio_admin" | "desktop" => .Ui

@@ -1,0 +1,141 @@
+namespace freemix.tempo
+
+/// Feeds pulses number `from` to `to` that should come at `start + n * step`, late by up to `most`, and lets the clock follow.
+priv fn play(mut m: MidiFollower, mut c: Clock, mut seed: u64, start: u64, step: u64, from: u64, to: u64, most: i64) fails { Error } {
+    let last = 0u64
+    for n in from..to {
+        let late = (shake(mut seed, most) + most) / 2
+        let at = std.num.max(last, start + n * step + late.to_u64())
+        last = at
+        if m.take(.Clock, at) is .Some(told) { c.follow(told)? }
+    }
+}
+
+test "midi clock: an hour with 4 ms of jitter stays within 5 ms and 0.5 BPM" {
+    let m = MidiFollower.new()
+    let c = Clock.new(90_000, Meter {}, 0)?
+    let seed = 3u64
+    let _ = m.take(.Start, SECOND)
+    // 125 BPM: a pulse every 20 ms, 180,000 an hour.
+    play(mut m, mut c, mut seed, SECOND, 20_000_000, 0, 48, 4_000_000)?
+    for minute in 0..60u64 {
+        play(mut m, mut c, mut seed, SECOND, 20_000_000, 48 + minute * 3_000, 48 + minute * 3_000 + 3_000, 4_000_000)?
+        let pulse = 48 + minute * 3_000 + 2_999
+        let at = SECOND + pulse * 20_000_000 + 4_000_000
+        // 5 ms are 10,417 millionths of a beat; the pulses are 2 ms late on average.
+        let should = (pulse * 20_000_000 + 2_000_000).to_i64() / 480
+        assert (c.position(at) - should).abs() < 10_417
+        assert (c.tempo() - 125_000).abs() < 500
+    }
+    assert m.lost() == 0 && m.playing()
+}
+
+test "midi clock: lost pulses are counted, a burst is not, and the beat stays" {
+    let m = MidiFollower.new()
+    let c = Clock.new(125_000, Meter {}, 0)?
+    let seed = 5u64
+    let _ = m.take(.Start, 0)
+    play(mut m, mut c, mut seed, SECOND, 20_000_000, 0, 100, 1_000_000)?
+    // Two never come.
+    play(mut m, mut c, mut seed, SECOND, 20_000_000, 102, 200, 1_000_000)?
+    assert m.lost() == 2
+    let at = SECOND + 200 * 20_000_000
+    assert (c.position(at) - 200 * BEAT / 24).abs() < 10_000
+    // Four come late and at once, then the rest in time.
+    for n in 200..204u64 {
+        if m.take(.Clock, SECOND + 203 * 20_000_000 + n) is .Some(told) { c.follow(told)? }
+    }
+    play(mut m, mut c, mut seed, SECOND, 20_000_000, 204, 300, 1_000_000)?
+    assert m.lost() == 2
+    assert (c.position(SECOND + 300 * 20_000_000) - 300 * BEAT / 24).abs() < 10_000
+}
+
+test "midi clock: a new tempo is followed, near or far, without lost pulses" {
+    for (step, bpm) in [(19_000_000u64, 131_578i64), (22_000_000, 113_636), (35_000_000, 71_428), (10_000_000, 250_000), (60_000_000, 41_666)] {
+        let m = MidiFollower.new()
+        let c = Clock.new(125_000, Meter {}, 0)?
+        let seed = 9u64
+        let _ = m.take(.Start, 0)
+        play(mut m, mut c, mut seed, 0, 20_000_000, 0, 96, 0)?
+        // Pulse 96 is where it should be; from there on the new tempo.
+        play(mut m, mut c, mut seed, 96 * 20_000_000, step, 0, 144, 0)?
+        assert m.lost() == 0 && (c.tempo() - bpm).abs() < 20
+        assert (c.position(96 * 20_000_000 + 143 * step) - 239 * BEAT / 24).abs() < 10_000
+    }
+}
+
+test "midi clock: start, song position and continue place the music at once, and silence is noticed" {
+    let m = MidiFollower.new()
+    let c = Clock.new(125_000, Meter {}, 0)?
+    let seed = 1u64
+    assert !m.alive(0)
+    play(mut m, mut c, mut seed, 0, 20_000_000, 0, 50, 0)?
+    assert !m.playing()
+    // Bar 9 is sixteenth 128, beat 32.
+    let _ = m.take(.Stop, 1_000_000_000)
+    let _ = m.take(.Position { sixteenths: 128 }, 1_000_000_000)
+    let _ = m.take(.Continue, 1_000_000_000)
+    let .Some(told) = m.take(.Clock, 1_000_000_000) else { fail Error.Time }
+    assert told.jumped && (told.position - 32 * BEAT).abs() < 100 && m.playing()
+    c.follow(told)?
+    assert c.now(1_000_100_000).bar == 1 && c.now(1_000_100_000).phrase == 3 && c.now(1_000_100_000).beat == 1
+    let .Some(after) = m.take(.Clock, 1_020_000_000) else { fail Error.Time }
+    assert !after.jumped
+    let _ = m.take(.Start, 1_030_000_000)
+    let .Some(again) = m.take(.Clock, 1_040_000_000) else { fail Error.Time }
+    assert again.jumped && again.position.abs() < 100
+    assert m.alive(1_500_000_000) && !m.alive(1_540_000_000)
+    c.follow(again)?
+    c.hold(1_540_000_000)?
+    assert (c.tempo() - 125_000).abs() < 5 && c.position(1_540_000_000) > BEAT
+    // Pulses that come back later start a new line and do not count as lost.
+    assert m.take(.Clock, 9_000_000_000) is .None
+    assert m.take(.Clock, 9_020_000_000) is .Some(_)
+    assert m.lost() == 0
+}
+
+test "midi clock: following is smooth, a small difference never sends the music back" {
+    let c = Clock.new(120_000, Meter {}, 0)?
+    let before = 0i64
+    for i in 1..400u64 {
+        let at = i * 20_000_000
+        // The other clock is a tenth of a beat behind, at the same tempo.
+        c.follow(Reference { at_ns: at, milli_bpm: 120_000, position: (at / 500).to_i64() - 100_000 })?
+        let here = c.position(at)
+        assert here >= before
+        before = here
+    }
+    assert (before - (400 - 1) * 40_000 + 100_000).abs() < 1_000 && c.tempo() == 120_000
+}
+
+test "midi clock: clocks through Stop preserve the next pulse and a parked song position" {
+    let m = MidiFollower.new()
+    let _ = m.take(.Start, 0)
+    for n in 0..24u64 { let _ = m.take(.Clock, n * 20_000_000) }
+    let _ = m.take(.Stop, 480_000_000)
+    for n in 24..48u64 { let _ = m.take(.Clock, n * 20_000_000) }
+    assert !m.playing() && m.alive(960_000_000)
+    let _ = m.take(.Stop, 960_000_000)
+    let _ = m.take(.Continue, 960_000_000)
+    let .Some(one) = m.take(.Clock, 960_000_000) else { fail Error.Time }
+    assert one.position == BEAT && one.jumped
+    let _ = m.take(.Stop, 970_000_000)
+    let _ = m.take(.Position { sixteenths: 7 }, 970_000_000)
+    for n in 49..72u64 { let _ = m.take(.Clock, n * 20_000_000) }
+    let _ = m.take(.Continue, 1_440_000_000)
+    let .Some(two) = m.take(.Clock, 1_440_000_000) else { fail Error.Time }
+    assert two.position == 1_750_000 && two.jumped && two.milli_bpm == 125_000
+}
+
+test "midi clock: simultaneous pulses cannot establish tempo and timeout restarts the fit" {
+    let m = MidiFollower.new()
+    for _ in 0..20 { assert m.take(.Clock, 0) is .None }
+    for n in 1..50u64 { let _ = m.take(.Clock, n * 20_000_000) }
+    assert m.alive(1_479_999_999) && !m.alive(1_480_000_000)
+    assert m.take(.Clock, 1_480_000_000) is .None
+    let .Some(slow) = m.take(.Clock, 1_605_000_000) else { fail Error.Time }
+    assert slow.milli_bpm == 20_000 && m.lost() == 0
+    assert m.take(.Clock, 0) is .None
+    let .Some(fast) = m.take(.Clock, 8_333_333) else { fail Error.Time }
+    assert fast.milli_bpm == 300_000
+}

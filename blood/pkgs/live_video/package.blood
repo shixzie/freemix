@@ -3,6 +3,9 @@ Package {
     // The native agreement tests open the system GPU through freemix.metal.
     ffi: Ffi {}
     deps: [
+        Dep { name: "freemix.clock" }
+        Dep { name: "freemix.tempo" }
+        Dep { name: "freemix.modulation" }
         Dep { name: "freemix.types" }
         Dep { name: "freemix.engine" }
         Dep { name: "freemix.model" }

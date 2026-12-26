@@ -1,0 +1,105 @@
+namespace freemix_vj_probe
+
+priv fn check_marker(picture: freemix.types.RawVideo, tick: u64, expected: u8) fails { ProbeError } {
+    if picture.data.len() != 32 * 16 * 4 { fail ProbeError { why: "unexpected Program dimensions" } }
+    for y in 0..16 {
+        for x in 0..32 {
+            let i = (32 * y + x) * 4
+            let code = if x >= 8 && x < 24 && y >= 4 && y < 12 { expected } else { 0u8 }
+            if picture.data[i] != code || picture.data[i+1] != code || picture.data[i+2] != code || picture.data[i+3] != 255 {
+                fail ProbeError { why: "frame ${tick}, pixel ${x},${y}: expected opaque grey ${code}, got ${picture.data[i]},${picture.data[i+1]},${picture.data[i+2]},${picture.data[i+3]}" }
+            }
+        }
+    }
+}
+
+// Opposite polarities exercise both channels. Band 5 spans 3 to 6 kHz.
+priv fn stereo(first: u64, count: u64, tone: bool) -> Vec<f32> {
+    let pcm: Vec<f32> = []
+    let step = 6.283185307179586 * 4500.0 / freemix.modulation.ANALYSIS_RATE.to_f64()
+    for j in 0..count {
+        let sample = if tone { (0.5 * (step * (first + j).to_f64()).sin()).to_f32() } else { 0.0f32 }
+        pcm.push(sample)
+        pcm.push(-sample)
+    }
+    pcm
+}
+
+priv struct Run {
+    analyser: freemix.modulation.Analyser
+    bank: freemix.live_video.OpacityBank
+    reference: freemix.modulation.Modulator
+    cache: freemix.live_video.Cache = freemix.live_video.Cache.new()
+    frames: u64 = 0
+    resets: u64 = 0
+    retired: u64 = 0
+    tones: u64 = 0
+    markers: str = ""
+}
+
+priv fn start_signal(marker: freemix.live_video.ProgramMarker, target: freemix.model.SceneLayerRef) -> Run fails { ProbeError } {
+    let modulation = freemix.modulation.Modulation { target: "opacity", source: .Band { index: 5 }, fall_ms: 1000 }
+    let bank = freemix.live_video.OpacityBank.new()
+    let binding = freemix.live_video.OpacityBinding { id: 1, target, modulation: modulation.clone() }
+    if !marker.bind(mut bank, binding) { fail ProbeError { why: "could not bind the marker" } }
+    let analyser = freemix.modulation.Analyser.new(freemix.modulation.AnalysisGain {}) catch { _ => fail ProbeError { why: "invalid analysis configuration" } }
+    let reference = freemix.modulation.Modulator.new([modulation]) catch { _ => fail ProbeError { why: "invalid control configuration" } }
+    Run { analyser, bank, reference }
+}
+
+// Compare the generic numeric control to an independent fixture before testing
+// the typed binding in Program. The last tone must still register after retire.
+priv fn measure(mut run: Run, clock: freemix.tempo.Clock, first: u64, pcm: [f32], deadline: u64, expected: u8) fails { ProbeError } {
+    run.analyser.analyse(first, pcm) catch { _ => fail ProbeError { why: "analysis rejected sample ${first}" } }
+    let reading = run.analyser.reading()
+    if reading.first != first || reading.end != first + pcm.len() / 2 { fail ProbeError { why: "stale analysis at sample ${first}" } }
+    if reading.sound.bands[5] > 350_000 { run.tones += 1 }
+    run.reference.sample(clock, deadline, reading.sound)
+    let range = freemix.modulation.NumericControl { low: 0.0, high: 255.0, own: 16.0 }
+    let .Some(v) = run.reference.effective("opacity", range) else { fail ProbeError { why: "invalid opacity range" } }
+    if (v + 0.5).floor().to_u8() != expected { fail ProbeError { why: "sample ${first}: expected control ${expected}, got ${v}" } }
+}
+
+priv fn sequence(rate: freemix.types.FrameRate, release: u8, total: u64) -> str fails { ProbeError } {
+    let target = freemix.model.SceneLayerRef { scene: freemix.types.SceneId { value: 1 }, layer: freemix.types.LayerId { value: 7 } }
+    let marker = freemix.live_video.ProgramMarker.new(rate, target)
+    let run = start_signal(marker, target)?
+    let map = freemix.clock.SampleClockMap.new(rate, freemix.modulation.ANALYSIS_RATE) catch { _ => fail ProbeError { why: "invalid sample rate" } }
+    let samples = freemix.clock.SampleClockAccumulator.new(map)
+    let cadence = freemix.clock.FrameCadence.new(rate, freemix.clock.ClockTime.from_nanos(0))
+    let clock = freemix.tempo.Clock.new(120_000, freemix.tempo.Meter {}, 0) catch { _ => fail ProbeError { why: "invalid tempo" } }
+    // RMS 0.5/sqrt(2) gives 90 codes. One quiet block retains a rate-dependent
+    // release tail. Skip four ticks, with the mixer's sample cursor contiguous.
+    let expected = [16u8, 106, release, 16, 106, 106]
+    for i in 0..6 {
+        let tick = if i < 3 { i } else { i + 4 }
+        let deadline = cadence.time_of_frame(tick) catch { _ => fail ProbeError { why: "invalid frame ${tick}" } }
+        let gap = i == 3
+        if gap {
+            run.analyser.reset()
+            run.reference.reset()
+            run.resets += 1
+        }
+        if i == 5 {
+            run.bank.retire(target)
+            run.retired += 1
+        }
+        let first = samples.samples
+        let pcm = stereo(first, samples.advance_frame(), i == 1 || i >= 4)
+        measure(mut run, clock, first, pcm, deadline.nanos, expected[i])?
+        let picture = marker.picture(mut run.cache, mut run.bank, tick, clock, run.analyser.reading().sound, gap) catch { _ => fail ProbeError { why: "Program failed at frame ${tick}" } }
+        check_marker(picture, tick, if i == 5 { 16 } else { expected[i] })?
+        let code = picture.data[(8 * 32 + 16) * 4]
+        if i > 0 { run.markers.push(",") }
+        run.markers.push("${code}")
+        run.frames += 1
+    }
+    if samples.samples != total || run.frames != 6 || run.tones != 3 || run.resets != 1 || run.retired != 1 { fail ProbeError { why: "unexpected signal counters" } }
+    "signal rate=${rate.num}/${rate.den} frames=${run.frames} samples=${samples.samples} tones=${run.tones} resets=${run.resets} retired=${run.retired} markers=${run.markers}\n"
+}
+
+priv fn signal() -> str fails { ProbeError } {
+    let report = sequence(freemix.types.FPS_2997, 103, 9609)?
+    report.push(sequence(freemix.types.FPS_5994, 105, 4804)?)
+    report
+}

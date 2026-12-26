@@ -1,0 +1,82 @@
+namespace freemix.clip_deck
+
+@derive(Copy, Eq, Show)
+pub enum Trigger { Toggle, Hold, Retrigger, OneShot }
+
+@derive(Copy, Eq, Show)
+pub enum Cycle { Loop, PingPong }
+
+/// Inclusive source marks. OneShot always plays one leg and then clears.
+@derive(Copy, Eq, Show)
+pub struct Cue {
+    pub clip: freemix.playback.ClipId
+    pub marks: freemix.playback.Marks
+    pub source: freemix.types.FrameRate
+    pub speed: freemix.playback.PlaybackRate
+    pub direction: freemix.playback.SpeedDirection
+    pub cycle: Cycle
+    pub trigger: Trigger
+}
+
+priv fn valid_clock(rate: freemix.types.FrameRate) -> bool {
+    rate.num > 0 && rate.num <= 1_000_000 && rate.den > 0 && rate.den <= 10_000
+}
+
+priv fn checked_speed(speed: freemix.playback.PlaybackRate) -> freemix.playback.PlaybackRate fails { DeckError } {
+    try { freemix.playback.PlaybackRate.new(speed.numerator, speed.denominator)? }
+    catch { _ => fail DeckError.InvalidSpeed }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Picture {
+    pub pad: Pad
+    pub clip: freemix.playback.ClipId
+    pub frame: freemix.playback.FrameIndex
+    pub direction: freemix.playback.SpeedDirection
+    pub press: Press
+}
+
+priv struct Voice {
+    cue: Cue
+    pad: Pad
+    press: Press
+    anchor: u64
+    first: freemix.playback.FrameIndex
+}
+
+// Split before multiplying so even a full-width output gap can wrap exactly.
+// The validated clocks and speed bound n,d by 4e14, period by 2e9.
+// Only the remainder needs wide division, and its quotient is less than n.
+priv fn steps(cue: Cue, output: freemix.types.FrameRate, elapsed: u64, period: u64) -> u64 {
+    let n = cue.source.num * output.den * cue.speed.numerator
+    let d = cue.source.den * output.num * cue.speed.denominator
+    if cue.trigger == .OneShot { return freemix.playback.mul_div_floor(elapsed, n, d) }
+    let whole = (elapsed / d) % period
+    let a = (whole * cue.source.num) % period
+    let b = (a * output.den) % period
+    let tail = freemix.playback.mul_div_floor(elapsed % d, n, d)
+    (b * cue.speed.numerator + tail) % period
+}
+
+priv fn picture(v: Voice, output: freemix.types.FrameRate, at: u64) -> Option<Picture> {
+    if at < v.anchor { return .None }
+    let lo = v.cue.marks.mark_in.value
+    let hi = v.cue.marks.mark_out.value
+    let span = hi - lo
+    let bounce = v.cue.trigger != .OneShot && v.cue.cycle == .PingPong && span > 0
+    let period = if bounce { 2 * span } else { span + 1 }
+    let reverse = v.cue.direction == .Reverse
+    let offset = if reverse { hi - v.first.value } else { v.first.value - lo }
+    let advance = steps(v.cue, output, at - v.anchor, period)
+    if v.cue.trigger == .OneShot && advance > span - offset { return .None }
+    let phase = (offset + advance) % period
+    let distance = if bounce && phase > span { period - phase } else { phase }
+    let index = if reverse { hi - distance } else { lo + distance }
+    // At either turnaround report the outgoing leg, including after a seek.
+    let backwards = reverse != (bounce && phase >= span)
+    .Some(Picture {
+        pad: v.pad, press: v.press, clip: v.cue.clip,
+        frame: freemix.playback.FrameIndex.new(index),
+        direction: if backwards { .Reverse } else { .Forward },
+    })
+}

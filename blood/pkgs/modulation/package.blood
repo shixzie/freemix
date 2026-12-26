@@ -1,0 +1,11 @@
+Package {
+    name: "freemix.modulation"
+    deps: [
+        Dep { name: "freemix.tempo" }
+    ]
+    test_deps: [
+        Dep { name: "freemix.clock" }
+        Dep { name: "freemix.types" }
+        Dep { name: "verify", source: .Blood }
+    ]
+}

@@ -1,0 +1,106 @@
+namespace freemix_vj_probe
+
+// Two 16-frame motion plates and a green overlay held across both groups.
+priv fn assign_column(mut deck: freemix.clip_deck.Deck) fails { ProbeError } {
+    for layer in 0..4 {
+        let id = freemix.playback.ClipId.new(if layer < 2 { 41 + layer } else { 43 })
+        let cue = freemix.clip_deck.Cue {
+            clip: id, source: freemix.types.FPS_2997,
+            marks: freemix.playback.Marks {
+                mark_in: freemix.playback.FrameIndex.new(0), mark_out: freemix.playback.FrameIndex.new(15),
+            },
+            speed: freemix.playback.PlaybackRate.normal(), direction: .Forward,
+            cycle: if layer == 1 { .PingPong } else { .Loop },
+            trigger: if layer < 2 { .Retrigger } else { .Hold },
+        }
+        let media = freemix.playback.PlaybackClip.encoded(id, "probe/${id.value}", 16) catch { _ => fail ProbeError { why: "invalid grid clip ${id.value}" } }
+        deck.bind(freemix.clip_deck.Pad { layer, column: 3 }, cue, media, true) catch { _ => fail ProbeError { why: "grid assignment failed at layer ${layer}" } }
+    }
+}
+
+priv fn plate(key: freemix.clip_deck.AssetKey) -> freemix.clip_deck.Asset fails { ProbeError } {
+    let id = key.clip.value
+    let n = key.frame.value
+    if id < 41 || id > 43 || n > 15 { fail ProbeError { why: "grid requested unknown ${id}:${n}" } }
+    let image = freemix.video.FrameBuffer.packed(32, 16) catch { _ => fail ProbeError { why: "grid plate allocation failed" } }
+    for y in 0..16 {
+        for x in 0..32 {
+            let i = 4 * (32 * y + x)
+            if id == 41 { image.pixels[i] = (32 + 12 * n + x).to_u8() }
+            if id == 42 { image.pixels[i+2] = (48 + 12 * n + y).to_u8() }
+            if id == 43 && x / 2 == n { image.pixels[i+1] = 200 }
+            image.pixels[i+3] = 255
+        }
+    }
+    freemix.clip_deck.Asset { key, image }
+}
+
+priv fn grid_picture(deck: freemix.clip_deck.Deck, at: freemix.playback.ScheduleCoordinate, fade: u32)
+    -> freemix.video.FrameBuffer fails { ProbeError } {
+    let layers: [freemix.clip_deck.Layer; 4] = [
+        freemix.clip_deck.Layer { group: .A }, freemix.clip_deck.Layer { group: .B },
+        freemix.clip_deck.Layer { group: .A, mode: .Add }, freemix.clip_deck.Layer { group: .B, mode: .Add },
+    ]
+    let plan = deck.plan(at, layers) catch { _ => fail ProbeError { why: "stale plan at ${at.value}" } }
+    let assets: Vec<freemix.clip_deck.Asset> = []
+    for i in 0..4 {
+        if plan.request(i) is .Some(key) {
+            if i == 3 && plan.request(2) == .Some(key) { continue }
+            assets.push(plate(key)?)
+        }
+    }
+    plan.render(at, assets, 32, 16, fade, 30) catch { _ => fail ProbeError { why: "grid render failed at ${at.value}" } }
+}
+
+// Independent of the requests: derive the source positions from the cue sheet.
+priv fn check_grid(image: freemix.video.FrameBuffer, t: u64) fails { ProbeError } {
+    let a = if t < 16 { t / 2 } else { (4 + (t - 16) * 3 / 4) % 16 }
+    let phase = (t / 2) % 30
+    let b = if phase <= 15 { phase } else { 30 - phase }
+    let weight = if t <= 30 { t } else { 60 - t }
+    if image.width != 32 || image.height != 16 || image.pixels.len() != 2048 {
+        fail ProbeError { why: "wrong grid raster at ${t}" }
+    }
+    for y in 0..16 {
+        for x in 0..32 {
+            let i = 4 * (32 * y + x)
+            let r = ((32 + 12 * a + x) * (30 - weight) + 15) / 30
+            let g = if t < 32 && x / 2 == t / 2 { 200u8 } else { 0u8 }
+            let b8 = ((48 + 12 * b + y) * weight + 15) / 30
+            if image.pixels[i] != r.to_u8() || image.pixels[i+1] != g ||
+                image.pixels[i+2] != b8.to_u8() || image.pixels[i+3] != 255 {
+                fail ProbeError { why: "grid frame ${t} pixel ${x},${y}: expected ${r},${g},${b8},255" }
+            }
+        }
+    }
+}
+
+priv fn unload_overlay(mut deck: freemix.clip_deck.Deck, press: freemix.clip_deck.Press,
+    at: freemix.playback.ScheduleCoordinate) fails { ProbeError } {
+    let stopped = deck.release(press, at) catch { _ => fail ProbeError { why: "grid release failed" } }
+    if !stopped { fail ProbeError { why: "grid lost hold identity" } }
+    for layer in 2..4 {
+        if deck.sample(layer, at) is .Some(_) { fail ProbeError { why: "overlay ${layer} still playing" } }
+        deck.clear(freemix.clip_deck.Pad { layer, column: 3 }) catch { _ => fail ProbeError { why: "grid unload failed" } }
+    }
+}
+
+priv fn grid() -> str fails { ProbeError } {
+    let deck = freemix.clip_deck.Deck.new(freemix.types.FPS_5994) catch { _ => fail ProbeError { why: "invalid grid clock" } }
+    assign_column(mut deck)?
+    let press = deck.launch(.Column(3), freemix.playback.ScheduleCoordinate.new(0)) catch { _ => fail ProbeError { why: "grid column launch failed" } }
+    let speed = freemix.playback.PlaybackRate.new(3, 2) catch { _ => fail ProbeError { why: "invalid grid speed" } }
+    let checked = 0u64
+    for t in 0..61 {
+        let at = freemix.playback.ScheduleCoordinate.new(t)
+        if t == 16 {
+            deck.adjust(0, at, .Some(freemix.playback.FrameIndex.new(4)), .Some(speed)) catch { _ => fail ProbeError { why: "grid seek and speed failed" } }
+        }
+        if t == 32 { unload_overlay(mut deck, press, at)? }
+        let fade = if t < 30 { t } else { 60 - t }
+        let image = grid_picture(deck, at, fade.to_u32())?
+        check_grid(image, t)?
+        checked += image.pixels.len() / 4
+    }
+    "grid rate=60000/1001 frames=61 pixels=${checked} seek=16 speed=3/2 release=32 fade=A-B-A\n"
+}

@@ -1,0 +1,238 @@
+namespace freemix.modulation
+
+priv fn Modulator.step(mut m: Modulator, clock: freemix.tempo.Clock, now: u64, sound: Sound) -> Vec<i64> {
+    m.sample(clock, now, sound)
+    m.added.clone()
+}
+
+priv fn tempo(milli_bpm: i64) -> freemix.tempo.Clock fails { freemix.tempo.Error } {
+    freemix.tempo.Clock.new(milli_bpm, freemix.tempo.Meter {}, 0)?
+}
+
+priv fn on_wave(shape: Shape, cycle: Cycle) -> Modulation {
+    Modulation { target: "x", source: .Wave { shape, cycle, phase: 0 } }
+}
+
+test "modulation: waves on the beat have their exact values and stay on it for an hour" {
+    let clock = tempo(120_000)?
+    let beat = Cycle.Beats { length: 1_000_000 }
+    let list = [on_wave(.Sine, beat), on_wave(.Triangle, beat), on_wave(.Rise, beat), on_wave(.Fall, beat), Modulation { target: "y", ..on_wave(.Square { duty: 250_000 }, beat) }]
+    check_modulations(list)?
+    // A beat is half a second.
+    for hour in [0u64, 3_600_000_000_000] {
+        let m = Modulator.new(list)?
+        assert m.step(clock, hour, Sound {}) == [0i64, 0, 0, 1_000_000, 1_000_000].to_vec()
+        assert m.step(clock, hour + 125_000_000, Sound {}) == [500_000i64, 500_000, 250_000, 750_000, 0].to_vec()
+        assert m.step(clock, hour + 250_000_000, Sound {}) == [1_000_000i64, 1_000_000, 500_000, 500_000, 0].to_vec()
+        assert m.step(clock, hour + 375_000_000, Sound {}) == [500_000i64, 500_000, 750_000, 250_000, 0].to_vec()
+    }
+}
+
+test "modulation: a free wave keeps its own time, a phase moves it, and chance repeats itself" {
+    let slow = tempo(60_000)?
+    let fast = tempo(180_000)?
+    let list = [
+        on_wave(.Rise, .Free { millis: 1_000 }),
+        Modulation { target: "x", source: .Wave { shape: .Rise, cycle: .Free { millis: 1_000 }, phase: 500_000 } },
+        on_wave(.Random { seed: 7 }, .Free { millis: 1_000 }),
+    ]
+    let a = Modulator.new(list)?
+    let b = Modulator.new(list)?
+    let seen: Vec<i64> = []
+    for i in 0..40u64 {
+        let now = i * 250_000_000
+        let values = a.step(slow, now, Sound {})
+        assert values == b.step(fast, now, Sound {})
+        assert values[0] == (i % 4).to_i64() * 250_000 && values[1] == ((i + 2) % 4).to_i64() * 250_000
+        assert values[2] >= 0 && values[2] <= WHOLE
+        if i % 4 == 0 { seen.push(values[2]) } else { assert values[2] == seen[seen.len() - 1] }
+    }
+    let different = 0u64
+    for i in 1..seen.len() { if seen[i] != seen[i - 1] { different += 1 } }
+    assert different == 9
+}
+
+test "modulation: steps play in order, glide at their end, and an envelope rises, holds, falls and rests" {
+    let clock = tempo(120_000)?
+    let list = [
+        Modulation { target: "a", source: .Steps { values: [0, 1_000_000, 500_000], each: .Beats { length: 500_000 }, glide: 500_000 } },
+        Modulation { target: "b", source: .Envelope { cycle: .Beats { length: 4_000_000 }, attack: 250_000, hold: 250_000, release: 250_000 } },
+    ]
+    check_modulations(list)?
+    let m = Modulator.new(list)?
+    let steps: Vec<i64> = []
+    let shape: Vec<i64> = []
+    for i in 0..8u64 {
+        steps.push(m.step(clock, i * 62_500_000 * 3, Sound {})[0])
+        shape.push(m.step(clock, i * 250_000_000, Sound {})[1])
+    }
+    // A step is 250 ms; every 187.5 ms: 0, 3/4 of step 1, 1/2 of step 2, 1/4 of step 3, then step 1 again.
+    assert steps == [0i64, 500_000, 1_000_000, 500_000, 0, 500_000, 1_000_000, 500_000].to_vec()
+    assert shape == [0i64, 500_000, 1_000_000, 1_000_000, 1_000_000, 500_000, 0, 0].to_vec()
+}
+
+test "modulation: sound drives a value at once or smoothly, nearly alike at 25 and 60 frames, and silence rests" {
+    let clock = tempo(120_000)?
+    let loud = Sound { level: 1_000_000, bands: [200_000, 5_000_000] }
+    let list = [
+        Modulation { target: "a", source: .Level },
+        Modulation { target: "a", source: .Band { index: 1 } },
+        Modulation { target: "a", source: .Band { index: 9 } },
+        Modulation { target: "b", source: .Level, rise_ms: 100, fall_ms: 1_000 },
+    ]
+    let ends: Vec<i64> = []
+    for rate in [25u64, 60] {
+        let m = Modulator.new(list)?
+        assert m.step(clock, 0, Sound {}) == [0i64, 0, 0, 0].to_vec()
+        let last = 0i64
+        for i in 1..=rate / 5 {
+            let values = m.step(clock, i * 1_000_000_000 / rate, loud)
+            assert values[0] == WHOLE && values[1] == WHOLE && values[2] == 0 && values[3] > last && values[3] < WHOLE
+            last = values[3]
+        }
+        ends.push(last)
+        // It falls ten times slower.
+        assert m.step(clock, 200_000_000 + 1_000_000_000 / rate, Sound {})[3] > last * 9 / 10
+        for i in 1..=rate * 20 { last = m.step(clock, 200_000_000 + i * 1_000_000_000 / rate, Sound {})[3] }
+        assert last == 0
+    }
+    // After two time constants: 1 - 1/e^2 is 0.865.
+    assert (ends[0] - ends[1]).abs() < 60_000 && ends[0] > 780_000 && ends[1] < 900_000
+}
+
+test "modulation: the operator's value is moved within its range and comes back when the modulation is off" {
+    let clock = tempo(120_000)?
+    let list = [
+        Modulation { target: "blur", source: .Wave { shape: .Rise, cycle: .Beats { length: 1_000_000 }, phase: 0 }, amount: 500_000 },
+        Modulation { target: "blur", source: .Level, amount: 0, offset: -100_000 },
+        Modulation { target: "tint", source: .Wave { shape: .Rise, cycle: .Beats { length: 1_000_000 }, phase: 0 }, amount: -1_000_000, curve: .Slow },
+        Modulation { target: "gone", source: .Level, offset: 1_000_000, on: false },
+    ]
+    let m = Modulator.new(list)?
+    let added = m.step(clock, 250_000_000, Sound {})
+    assert added == [250_000i64, -100_000, -250_000, 0].to_vec()
+    assert ((m.effective("blur", NumericControl { own: 4.0, low: 0.0, high: 10.0 }) ?? -1.0) - 5.5).abs() < 1.0e-9
+    assert (m.effective("blur", NumericControl { own: 9.9, low: 0.0, high: 10.0 }) ?? -1.0) == 10.0
+    assert (m.effective("tint", NumericControl { own: 0.1, low: 0.0, high: 1.0 }) ?? -1.0) == 0.0
+    assert (m.effective("gone", NumericControl { own: 0.3, low: 0.0, high: 1.0 }) ?? -1.0) == 0.3 && (m.effective("other", NumericControl { own: 0.3, low: 0.0, high: 1.0 }) ?? -1.0) == 0.3
+}
+
+/// The field for which the second of two modulations is refused.
+priv fn why(good: Modulation, m: Modulation) -> str {
+    try { check_modulations([good.clone(), m.clone()])?; "" } catch {
+        BindingError.Field { index, field } => if index == 1 { field } else { "another place" }
+        BindingError.TooMany => "too many"
+        BindingError.Crowded { .. } => "crowded"
+    }
+}
+
+test "modulation: a list with anything out of bounds is refused by place and field" {
+    let good = on_wave(.Sine, .Beats { length: 1_000_000 })
+    assert why(good, Modulation { target: "", ..good.clone() }) == "target"
+    assert why(good, Modulation { amount: 1_000_001, ..good.clone() }) == "amount"
+    assert why(good, Modulation { offset: -1_000_001, ..good.clone() }) == "offset"
+    assert why(good, Modulation { rise_ms: -1, ..good.clone() }) == "rise"
+    assert why(good, Modulation { fall_ms: 10_001, ..good.clone() }) == "fall"
+    assert why(good, on_wave(.Sine, .Beats { length: 0 })) == "cycle"
+    assert why(good, on_wave(.Sine, .Free { millis: 9 })) == "cycle"
+    assert why(good, on_wave(.Square { duty: -1 }, .Free { millis: 10 })) == "duty"
+    assert why(good, Modulation { target: "x", source: .Wave { shape: .Sine, cycle: .Free { millis: 10 }, phase: 1_000_001 } }) == "phase"
+    assert why(good, Modulation { target: "x", source: .Steps { values: [], each: .Free { millis: 10 }, glide: 0 } }) == "steps"
+    assert why(good, Modulation { target: "x", source: .Steps { values: [1_000_001], each: .Free { millis: 10 }, glide: 0 } }) == "steps"
+    assert why(good, Modulation { target: "x", source: .Envelope { cycle: .Free { millis: 10 }, attack: 500_000, hold: 500_000, release: 1 } }) == "envelope"
+    assert why(good, Modulation { target: "x", source: .Band { index: 32 } }) == "band"
+    let five = [good.clone(), good.clone(), good.clone(), good.clone(), good.clone()]
+    assert (try check_modulations(five)) is .Err(e) && e == BindingError.Crowded { index: 4 }
+    let many: Vec<Modulation> = []
+    for i in 0..65u64 { many.push(Modulation { target: "t${i}", ..good.clone() }) }
+    assert (try check_modulations(many)) is .Err(e2) && e2 == BindingError.TooMany
+}
+
+test "modulation: any list that passes the check gives values in bounds at any time, tempo and sound" {
+    verify.property(.{ seed: 91, trials: 500 }) { mut t =>
+        let cycle = if t.uint_span(0, 1) == 0 { Cycle.Beats { length: t.uint_span(10_000, 256_000_000).to_i64() } } else { Cycle.Free { millis: t.uint_span(10, 600_000).to_i64() } }
+        let a = t.uint_span(0, 1_000_000).to_i64()
+        let b = t.uint_span(0, 1_000_000).to_i64()
+        let source = match t.uint_span(0, 5) {
+            0 => Source.Wave { shape: .Sine, cycle, phase: a }
+            1 => Source.Wave { shape: .Random { seed: t.uint_span(0, 1_000_000_000_000) }, cycle, phase: a }
+            2 => Source.Wave { shape: .Square { duty: b }, cycle, phase: a }
+            3 => Source.Steps { values: [a, b], each: cycle, glide: t.uint_span(0, 1_000_000).to_i64() }
+            4 => Source.Envelope { cycle, attack: a / 3, hold: b / 3, release: a / 3 }
+            _ => Source.Level
+        }
+        let curve = [Curve.Straight, Curve.Slow, Curve.Fast, Curve.Inverted][t.uint_span(0, 3)]
+        let list = [Modulation { target: "x", source, curve, rise_ms: t.uint_span(0, 10_000).to_i64(), fall_ms: t.uint_span(0, 10_000).to_i64() }]
+        check_modulations(list)?
+        let clock = tempo(t.uint_span(20_000, 300_000).to_i64())?
+        let m = Modulator.new(list)?
+        let good = true
+        let now = 0u64
+        for _ in 0..8 {
+            now += t.uint_span(0, 100_000_000_000_000)
+            let value = m.step(clock, now, Sound { level: t.uint_span(0, 9_000_000).to_i64() - 4_000_000 })[0]
+            if value < 0 || value > WHOLE { good = false }
+        }
+        good
+    }
+}
+
+test "modulation: rational frame deadlines project directly at an hour, after skipping and rewinding" {
+    let clock = tempo(120_000)?
+    let list = [on_wave(.Rise, .Beats { length: 1_000_000 }), on_wave(.Rise, .Free { millis: 10 })]
+    for rate in [freemix.types.FPS_2997, freemix.types.FPS_5994] {
+        let frames = freemix.clock.FrameCadence.new(rate, freemix.clock.ClockTime.from_nanos(0))
+        let m = Modulator.new(list)?
+        for i in [0u64, 1, 107_892, 215_784, 1, 0] {
+            let ns = frames.time_of_frame(i)?.nanos
+            let values = m.step(clock, ns, Sound {})
+            assert values[0] == ((ns % 500_000_000) / 500).to_i64()
+            assert values[1] == ((ns % 10_000_000) / 10).to_i64()
+        }
+    }
+}
+
+test "modulation: skip once by elapsed time, repeat frame, rewind and explicit forward seek" {
+    let clock = tempo(120_000)?
+    let list = [Modulation { target: "level", source: .Level, rise_ms: 100, fall_ms: 200 }]
+    let m = Modulator.new(list)?
+    let loud = Sound { level: WHOLE }
+    assert m.step(clock, 0, Sound {})[0] == 0
+    assert m.step(clock, 400_000_000, loud)[0] == 800_000
+    assert m.step(clock, 400_000_000, Sound {})[0] == 800_000
+    assert m.step(clock, 600_000_000, Sound {})[0] == 400_000
+    assert m.step(clock, 100_000_000, loud)[0] == WHOLE
+    m.reset()
+    assert m.step(clock, 900_000_000, Sound {})[0] == 0
+    let replacement = Modulator.new([Modulation { target: "other", source: .Level, rise_ms: 100 }])?
+    assert replacement.step(clock, 910_000_000, loud)[0] == WHOLE
+}
+
+test "modulation: validate before sampling, restore current operator base on removal" {
+    let clock = tempo(120_000)?
+    let bad = on_wave(.Rise, .Free { millis: 0 })
+    assert (try Modulator.new([bad])).is_err()
+    let list: Vec<Modulation> = []
+    for i in 0..MAX_MODULATIONS { list.push(Modulation { target: "${i / MAX_ON_TARGET}", source: .Level, offset: WHOLE }) }
+    let m = Modulator.new(list)?
+    assert m.count() == MAX_MODULATIONS
+    let own = NumericControl { low: 0.0, high: 255.0, own: 80.0 }
+    assert m.effective("0", own) == .Some(80.0)
+    m.sample(clock, 0, Sound { level: WHOLE })
+    assert m.effective("0", own) == .Some(255.0)
+    assert m.effective("0", NumericControl { high: 0.0, ..own }).is_none()
+    assert m.effective("0", NumericControl { own: 256.0, ..own }).is_none()
+    let clear = Modulator.new([])?
+    assert clear.effective("0", NumericControl { own: 92.0, ..own }) == .Some(92.0)
+}
+
+
+test "modulation: changing the show tempo preserves beat phase and free time" {
+    let clock = tempo(120_000)?
+    let m = Modulator.new([on_wave(.Rise, .Beats { length: WHOLE }), on_wave(.Rise, .Free { millis: 1_000 })])?
+    assert m.step(clock, 250_000_000, Sound {}) == [500_000i64, 250_000].to_vec()
+    clock.set_tempo(60_000, 250_000_000)?
+    assert m.step(clock, 500_000_000, Sound {}) == [750_000i64, 500_000].to_vec()
+    assert glided(0, 1_000, 10_000, 1_000) == 1
+    assert glided(0, WHOLE, 10_000, 1_000_000_000_000) == 990_099
+}

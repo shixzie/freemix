@@ -1,0 +1,160 @@
+namespace freemix.clip_deck
+
+pub const LAYERS: u64 = 4
+pub const COLUMNS: u64 = 8
+
+/// Zero-based stable address, independent of content or insertion order.
+@derive(Copy, Eq, Show)
+pub struct Pad { pub layer: u64, pub column: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Target { Single(Pad), Column(u64) }
+
+/// Unique per accepted launch within a deck. One column shares one release.
+@derive(Copy, Eq, Show)
+pub struct Press { serial: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum DeckError {
+    OutsideGrid
+    Empty
+    InvalidClock
+    InvalidSpeed
+    InvalidClip
+    InvalidSeek
+    StaleFrame
+    Exhausted
+    Missing { pad: Pad, clip: freemix.playback.ClipId }
+}
+
+priv struct Slot { cue: Cue, ready: bool }
+
+pub struct Deck {
+    output: freemix.types.FrameRate
+    slots: Vec<Option<Slot>>
+    voices: Vec<Option<Voice>>
+    serial: u64
+    last: u64
+}
+
+pub fn Deck.new(output: freemix.types.FrameRate) -> Deck fails { DeckError } {
+    if !valid_clock(output) { fail DeckError.InvalidClock }
+    let slots: Vec<Option<Slot>> = []
+    let voices: Vec<Option<Voice>> = []
+    for _ in 0..LAYERS {
+        voices.push(.None)
+        for _ in 0..COLUMNS { slots.push(.None) }
+    }
+    Deck { output, slots, voices, serial: 0, last: 0 }
+}
+
+priv fn address(pad: Pad) -> u64 fails { DeckError } {
+    if pad.layer >= LAYERS || pad.column >= COLUMNS { fail DeckError.OutsideGrid }
+    pad.layer * COLUMNS + pad.column
+}
+
+/// The caller owns decoded frames. Replacing a slot never edits a running voice.
+pub fn Deck.bind(mut deck: Deck, pad: Pad, cue: Cue, media: freemix.playback.PlaybackClip, ready: bool) fails { DeckError } {
+    let i = address(pad)?
+    if !valid_clock(cue.source) { fail DeckError.InvalidClock }
+    let lo = cue.marks.mark_in.value
+    let hi = cue.marks.mark_out.value
+    if media.clip_id() != cue.clip || lo > hi || hi >= media.frame_count() || hi - lo >= 1_000_000_000 {
+        fail DeckError.InvalidClip
+    }
+    let normalized = cue
+    normalized.speed = checked_speed(cue.speed)?
+    deck.slots[i] = .Some(Slot { cue: normalized, ready })
+}
+
+pub fn Deck.clear(mut deck: Deck, pad: Pad) fails { DeckError } {
+    let i = address(pad)?
+    deck.slots[i] = .None
+}
+
+/// Sample the current voices at an absolute output frame, without advancing a clock.
+/// After a command, history before that command is unavailable.
+pub fn Deck.sample(deck: Deck, layer: u64, at: freemix.playback.ScheduleCoordinate) -> Option<Picture> {
+    if layer >= LAYERS || at.value < deck.last { return .None }
+    let .Some(v) = deck.voices[layer] else { return .None }
+    picture(v, deck.output, at.value)
+}
+
+priv fn launch_voice(deck: Deck, pad: Pad, slot: Slot, press: Press, at: u64) -> Option<Voice> fails { DeckError } {
+    let cue = slot.cue
+    if cue.trigger == .Toggle {
+        if deck.voices[pad.layer] is .Some(old) {
+            if old.pad == pad && old.cue == cue { return .None }
+        }
+    }
+    if !slot.ready { fail DeckError.Missing { pad, clip: cue.clip } }
+    let first = if cue.direction == .Reverse { cue.marks.mark_out } else { cue.marks.mark_in }
+    .Some(Voice { cue, pad, press, anchor: at, first })
+}
+
+/// Dispatch commands in time order, using the scheduler's exact armed frame
+/// even if the render callback arrived late. Empty column cells leave layers alone.
+pub fn Deck.launch(mut deck: Deck, target: Target, at: freemix.playback.ScheduleCoordinate) -> Press fails { DeckError } {
+    if at.value < deck.last { fail DeckError.StaleFrame }
+    if deck.serial == 18_446_744_073_709_551_615 { fail DeckError.Exhausted }
+    let press = Press { serial: deck.serial + 1 }
+    let column = match target {
+        .Single(p) => {
+            let _ = address(p)?
+            p.column
+        }
+        .Column(c) => c
+    }
+    if column >= COLUMNS { fail DeckError.OutsideGrid }
+    let next = deck.voices.clone()
+    let found = false
+    for layer in 0..LAYERS {
+        let pad = Pad { layer, column }
+        if target != Target.Column(column) && target != Target.Single(pad) { continue }
+        if deck.slots[layer * COLUMNS + column] is .Some(slot) {
+            next[layer] = launch_voice(deck, pad, slot, press, at.value)?
+            found = true
+        }
+    }
+    if !found { fail DeckError.Empty }
+    deck.voices = next
+    deck.serial = press.serial
+    deck.last = at.value
+    press
+}
+
+pub fn Deck.release(mut deck: Deck, press: Press, at: freemix.playback.ScheduleCoordinate) -> bool fails { DeckError } {
+    if at.value < deck.last { fail DeckError.StaleFrame }
+    let stopped = false
+    for layer in 0..LAYERS {
+        if deck.voices[layer] is .Some(v) {
+            if v.press == press && v.cue.trigger == .Hold {
+                deck.voices[layer] = .None
+                stopped = true
+            }
+        }
+    }
+    if stopped { deck.last = at.value }
+    stopped
+}
+
+/// A seek or speed change takes effect at the displayed source frame and
+/// begins a new frame interval there. Keep the current leg through a bounce.
+pub fn Deck.adjust(mut deck: Deck, layer: u64, at: freemix.playback.ScheduleCoordinate,
+    seek: Option<freemix.playback.FrameIndex>, speed: Option<freemix.playback.PlaybackRate>) fails { DeckError } {
+    if layer >= LAYERS { fail DeckError.OutsideGrid }
+    if at.value < deck.last { fail DeckError.StaleFrame }
+    let .Some(old) = deck.voices[layer] else { fail DeckError.Empty }
+    let .Some(now) = picture(old, deck.output, at.value) else { fail DeckError.Empty }
+    let first = seek ?? now.frame
+    if first < old.cue.marks.mark_in || first > old.cue.marks.mark_out { fail DeckError.InvalidSeek }
+    let rate = checked_speed(speed ?? old.cue.speed)?
+    if seek is .None && rate == old.cue.speed { return }
+    let next = old.clone()
+    next.first = first
+    next.anchor = at.value
+    next.cue.speed = rate
+    next.cue.direction = now.direction
+    deck.voices[layer] = .Some(next)
+    deck.last = at.value
+}

@@ -293,7 +293,7 @@ priv fn scene_frame(
     for n in draw_order(show.scenes[index].layers) {
         if !show.scenes[index].layers[n].enabled { continue }
         let area = layer_area(c, show, show.scenes[index].layers[n])?
-        let .Some(layer) = posed_layer(area, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
+        let .Some(layer) = frame_layer(cache.mixes.opacity, area, show, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
         let title = shows_title(show, id, layer)
         cache.titles.picture_key = .None
         cache.titles.lend = title

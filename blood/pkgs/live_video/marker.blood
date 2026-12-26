@@ -1,0 +1,35 @@
+namespace freemix.live_video
+
+/// Offline Program fixture. Its scene and inputs are synthetic and cannot
+/// refer to a session, a device, a file or an operator's project.
+pub struct ProgramMarker {
+    priv show: freemix.engine.ShowState
+    priv project: freemix.model.Project
+}
+
+// The centre rectangle is white over black. The untouched border distinguishes
+// a layer control from a fade of the output or a wrongly positioned marker.
+pub fn ProgramMarker.new(rate: freemix.types.FrameRate, target: freemix.model.SceneLayerRef) -> ProgramMarker {
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = rate
+    show.inputs[0].source = .Scene { scene: target.scene }
+    show.inputs[1].source = .Color { r: 255, g: 255, b: 255, a: 255 }
+    let marker = freemix.model.Layer { id: target.layer, source: .Input { id: show.inputs[1].id }, opacity: 16,
+        geometry: freemix.model.LayerGeometry { translation_x: 8, translation_y: 4, width: 16, height: 8 } }
+    show.scenes.push(freemix.model.Scene { id: target.scene, layers: [marker] })
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 32, height: 16 }
+    ProgramMarker { show, project }
+}
+
+pub fn ProgramMarker.bind(m: ProgramMarker, mut bank: OpacityBank, binding: OpacityBinding) -> bool {
+    bank.replace(m.show, [binding.clone()])
+}
+
+pub fn ProgramMarker.picture(mut m: ProgramMarker, mut cache: Cache, mut bank: OpacityBank,
+    tick: u64, clock: freemix.tempo.Clock, sound: freemix.modulation.Sound, reset: bool)
+    -> freemix.types.RawVideo fails { VideoError } {
+    m.show.current_frame = tick
+    cache.set_opacity_frame(bank.frame(m.show, .Some(clock), sound, reset))
+    render(mut cache, m.show, m.project, [], .Program, 32, 16)?
+}

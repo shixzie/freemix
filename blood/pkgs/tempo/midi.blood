@@ -1,0 +1,156 @@
+/// Tempo and place from MIDI clock.
+namespace freemix.tempo
+
+// 24 pulses a beat arrive late by some milliseconds, in bursts, and sometimes
+// not at all. A line through the last beat of pulses gives the tempo; the place
+// is the count of pulses, corrected when a gap shows that some were lost.
+
+@derive(Copy, Eq, Show)
+pub enum MidiPulse {
+    Clock
+    Start
+    Continue
+    Stop
+    /// Song position, in sixteenth notes from the beginning.
+    Position { sixteenths: u32 }
+}
+
+priv const PULSES: i64 = 24
+/// The line runs through this many pulses: one beat.
+priv const WINDOW: u64 = 25
+/// After a gap this many pulses may still come in a heap; the next `JUDGED` ones tell what it was.
+priv const HEAP: i64 = 4
+priv const JUDGED: i64 = 4
+
+@derive(Copy, Eq, Show)
+priv struct Gap { at: u64, count: i64, seen: i64, off: i64 }
+
+pub struct MidiFollower {
+    priv hits: Vec<Hit> = []
+    /// Pulses since the song's beginning, of the next pulse to come.
+    priv next: i64 = 0
+    priv last: u64 = 0
+    priv gap: Option<Gap> = .None
+    priv jumped: bool = false
+    priv playing: bool = false
+    // Timing clocks can run through Stop without advancing the song.
+    priv resume: i64 = 0
+    priv lost: u64 = 0
+}
+
+pub fn MidiFollower.new() -> MidiFollower { MidiFollower {} }
+
+/// Pulses that were counted although they never came.
+pub fn MidiFollower.lost(m: MidiFollower) -> u64 { m.lost }
+
+/// Whether the sender's transport runs. Its clock can go on while it stands.
+pub fn MidiFollower.playing(m: MidiFollower) -> bool { m.playing }
+
+/// Whether pulses still come. When they do not, let the show hold its tempo and say so.
+pub fn MidiFollower.alive(m: MidiFollower, now_ns: u64) -> bool {
+    m.hits.len() >= 2 && now_ns.saturating_sub(m.last) < 500_000_000
+}
+
+/// Where the line puts pulse `count`, in nanoseconds of its first pulse, times the number of pulses.
+priv fn line_at(hits: [Hit], step: i64, count: i64) -> i64 {
+    let sum = 0i64
+    for hit in hits { sum += (hit.at - hits[0].at).to_i64() + (count - hit.beat) * step }
+    sum / hits.len().to_i64()
+}
+
+/// Takes what the parser read at `at_ns`. After a clock pulse it says where the music is, once there is a tempo.
+pub fn MidiFollower.take(mut m: MidiFollower, pulse: MidiPulse, at_ns: u64) -> Option<Reference> {
+    match pulse {
+        .Start => { m.place(0); m.playing = true; .None }
+        .Continue => {
+            if !m.playing { m.place(m.resume) }
+            m.playing = true
+            .None
+        }
+        .Stop => {
+            if m.playing { m.resume = m.next }
+            m.playing = false
+            .None
+        }
+        .Position { sixteenths } => {
+            m.resume = std.num.min(sixteenths, 16_383).to_i64() * (PULSES / 4)
+            m.place(m.resume)
+            .None
+        }
+        .Clock => m.clock(at_ns)
+    }
+}
+
+/// The next pulse is number `count` of the song.
+priv fn MidiFollower.place(mut m: MidiFollower, count: i64) {
+    let by = count - m.next
+    for hit in mut m.hits { hit.beat += by }
+    m.gap = .None
+    m.next = count
+    m.jumped = true
+}
+
+priv fn MidiFollower.clock(mut m: MidiFollower, at_ns: u64) -> Option<Reference> {
+    if !m.hits.is_empty() && (at_ns < m.last || at_ns - m.last >= 500_000_000) {
+        m.hits.clear()
+        m.gap = .None
+    }
+    let step = period(m.hits)
+    let count = m.next
+    m.next += 1
+    let late = if m.hits.is_empty() { 0i64 } else { (at_ns - m.last).to_i64() }
+    m.last = at_ns
+    if m.gap is .Some(gap) { return m.judge(gap, count, step, at_ns) }
+    // A batch can give several pulses the same timestamp. Only infer
+    // missing pulses from a plausible fitted interval (including jitter).
+    if m.hits.len() >= 6 && step >= 8_000_000 && step <= 130_000_000 && late * 10 >= step * 16 {
+        m.gap = .Some(Gap { at: at_ns, count, seen: 0, off: 0 })
+        return .None
+    }
+    m.hits.push(Hit { at: at_ns, beat: count })
+    if m.hits.len() > WINDOW { m.hits = m.hits[1..].to_vec() }
+    m.told(at_ns)
+}
+
+/// After a gap: pulses were lost if those that follow keep the old pace but
+/// lie whole pulses behind. If they came late, nothing was lost. Another pace is a new tempo.
+priv fn MidiFollower.judge(mut m: MidiFollower, gap: Gap, count: i64, step: i64, at_ns: u64) -> Option<Reference> {
+    let behind = (at_ns - m.hits[0].at).to_i64() - line_at(m.hits, step, count)
+    let seen = gap.seen + 1
+    if seen <= HEAP {
+        m.gap = .Some(Gap { at: at_ns, count, seen, off: 0 })
+        return .None
+    }
+    let now = Gap { seen, off: gap.off + behind, ..gap }
+    if seen < HEAP + JUDGED {
+        m.gap = .Some(now)
+        return .None
+    }
+    m.gap = .None
+    let pace = (at_ns - now.at).to_i64() / JUDGED
+    if (pace - step).abs() * 100 > step * 20 {
+        m.hits.clear()
+        m.hits.push(Hit { at: now.at, beat: now.count })
+        m.hits.push(Hit { at: at_ns, beat: count })
+        return m.told(at_ns)
+    }
+    let missing = std.num.max(0, near(now.off / JUDGED, step))
+    m.lost += missing.to_u64()
+    m.next += missing
+    m.hits.push(Hit { at: at_ns, beat: count + missing })
+    if m.hits.len() > WINDOW { m.hits = m.hits[1..].to_vec() }
+    m.told(at_ns)
+}
+
+priv fn MidiFollower.told(mut m: MidiFollower, at_ns: u64) -> Option<Reference> {
+    if m.hits.len() < 2 { return .None }
+    let step = period(m.hits)
+    if step <= 0 { return .None }
+    let milli_bpm = SPAN / (step * PULSES)
+    if !valid_tempo(milli_bpm) { return .None }
+    // The line, not the pulse, says where the music is: one late pulse must not move it.
+    let gone = (at_ns - m.hits[0].at).to_i64() - line_at(m.hits, step, m.next - 1)
+    let jumped = m.jumped
+    m.jumped = false
+    .Some(Reference { at_ns, milli_bpm, position: (m.next - 1) * BEAT / PULSES + gone * BEAT / (step * PULSES), jumped })
+}

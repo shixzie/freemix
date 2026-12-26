@@ -1,0 +1,23 @@
+namespace freemix_vj_probe
+
+priv struct ProbeError { why: str }
+
+priv fn diagnostic(args: [str]) -> str fails { ProbeError } {
+    if args.len() == 1 && args[0] == "signal" { return signal()? }
+    if args.len() == 1 && args[0] == "grid" { return grid()? }
+    if args.len() == 1 && args[0] == "clock" { return clock_probe()? }
+    fail ProbeError { why: "usage: freemix-vj-probe signal|grid|clock" }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    match (try diagnostic(std.os.args())) {
+        .Ok(text) => {
+            if (try std.sys.Stdio.write_out(std.bytes.of_str(text))).is_err() { return 1 }
+            0
+        }
+        .Err(error) => {
+            std.sys.Stdio.eprintln(error.why)
+            1
+        }
+    }
+}

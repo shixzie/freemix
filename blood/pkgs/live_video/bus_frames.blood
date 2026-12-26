@@ -79,14 +79,14 @@ priv fn capture_feed(
     .Codes(capture_bus(mut cache, show, project, sources, feed)?)
 }
 
-priv fn bus_tally(c: Canvas, show: freemix.engine.ShowState, feed: freemix.model.MixFeed) -> Vec<freemix.switcher.MixSource> {
+priv fn bus_tally(opacity: OpacityFrame, c: Canvas, show: freemix.engine.ShowState, feed: freemix.model.MixFeed) -> Vec<freemix.switcher.MixSource> {
     let out: Vec<freemix.switcher.MixSource> = []
     let .Some(main) = show.switcher.mix(1) else { return move out }
     match feed {
         .Program => mark_program(show, main, mut out)
         .Preview => mark_preview(show, main, mut out)
     }
-    mark_scenes(c, show, mut out)
+    mark_scenes(c, show, mut out, opacity)
     move out
 }
 
@@ -152,6 +152,6 @@ priv fn keep_buses(
         if bytes > HELD_PICTURE_LIMIT - bus_bytes(cache.mixes.buses) { continue }
         let .Ok(picture) = (try capture_feed(mut cache, show, project, sources, feed, deep)) else { continue }
         let c = Canvas { width: d.width, height: d.height, design: d, rate: show.frame_rate, frame: tick, tick }
-        cache.mixes.buses.current.push(HeldBus { feed, picture: move picture, tally: bus_tally(c, show, feed) })
+        cache.mixes.buses.current.push(HeldBus { feed, picture: move picture, tally: bus_tally(cache.mixes.opacity, c, show, feed) })
     }
 }

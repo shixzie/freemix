@@ -1,0 +1,6 @@
+namespace freemix_vj_probe
+
+test "grid diagnostic verifies every pixel at 60000/1001 for 1001 ms" {
+    let args: Vec<str> = ["grid"]
+    assert diagnostic(args)? == "grid rate=60000/1001 frames=61 pixels=31232 seek=16 speed=3/2 release=32 fade=A-B-A\n"
+}

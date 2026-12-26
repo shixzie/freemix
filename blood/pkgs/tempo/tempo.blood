@@ -1,0 +1,238 @@
+/// One musical tempo for the show: beat, bar and phrase at any time of the show's clock, and starts that wait for them.
+namespace freemix.tempo
+
+// Tempo is in thousandths of a beat a minute, a position in millionths of a
+// beat, time in nanoseconds of the show's clock. A position is always computed
+// from the last change, never summed up frame by frame, so it cannot drift.
+
+pub const MIN_MILLI_BPM: i64 = 20_000
+pub const MAX_MILLI_BPM: i64 = 300_000
+/// One beat, in the units of a position.
+pub const BEAT: i64 = 1_000_000
+/// Nanoseconds a beat, times thousandths of a beat a minute.
+priv const SPAN: i64 = 60_000_000_000_000
+/// Positions and times beyond these are refused: 30 years at 300 BPM stay inside.
+priv const MAX_NS: u64 = 1_000_000_000_000_000_000
+pub const MAX_POSITION: i64 = 5_000_000_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Outside 20 to 300 BPM.
+    Tempo
+    /// More than 16 beats a bar or 64 bars a phrase, or none.
+    Meter
+    /// A time before the last change, or beyond what the engine counts.
+    Time
+}
+
+@derive(Copy, Eq, Show)
+pub struct Meter { pub beats: i64 = 4, pub bars: i64 = 4 }
+
+/// What an armed start waits for.
+@derive(Copy, Eq, Show)
+pub enum Quantum { Beat, Bar, Phrase }
+
+/// What another clock says about the same instant.
+@derive(Copy, Eq, Show)
+pub struct Reference {
+    pub at_ns: u64
+    pub milli_bpm: i64
+    pub position: i64
+    /// The source started or was placed anew: go there at once, without sliding.
+    pub jumped: bool = false
+}
+
+/// The place in the music, counted from one as musicians do.
+@derive(Copy, Eq, Show)
+pub struct BeatNow {
+    pub milli_bpm: i64
+    pub phrase: i64
+    pub bar: i64
+    pub beat: i64
+    /// Millionths of the beat, and of the bar, that have gone.
+    pub beat_phase: i64
+    pub bar_phase: i64
+}
+
+@derive(Copy)
+pub struct Clock {
+    priv milli_bpm: i64
+    priv rate: i64
+    priv meter: Meter
+    priv from_ns: u64
+    priv from: i64
+    /// Counts the jumps, so that an armed start finds its beat again.
+    priv jumps: u64
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+priv fn floor_rem(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }
+
+priv fn near(a: i64, b: i64) -> i64 { floor_div(a + b / 2, b) }
+
+/// Beats, in millionths, that `ns` last at `rate`. The two parts keep every product small.
+priv fn beats_of(ns: i64, rate: i64) -> i64 {
+    let unit = SPAN / BEAT
+    ns / unit * rate + ns % unit * rate / unit
+}
+
+/// The first nanosecond at which `beats` have gone.
+priv fn ns_of(beats: i64, rate: i64) -> i64 {
+    let unit = SPAN / BEAT
+    beats / rate * unit + (beats % rate * unit + rate - 1) / rate
+}
+
+pub fn valid_tempo(milli_bpm: i64) -> bool { milli_bpm >= MIN_MILLI_BPM && milli_bpm <= MAX_MILLI_BPM }
+
+pub fn Clock.new(milli_bpm: i64, meter: Meter, now_ns: u64) -> Clock fails { Error } {
+    if !valid_tempo(milli_bpm) { fail Error.Tempo }
+    if now_ns > MAX_NS { fail Error.Time }
+    check_meter(meter)?
+    Clock { milli_bpm, rate: milli_bpm, meter, from_ns: now_ns, from: 0, jumps: 0 }
+}
+
+priv fn check_meter(meter: Meter) fails { Error } {
+    if meter.beats < 1 || meter.beats > 16 || meter.bars < 1 || meter.bars > 64 { fail Error.Meter }
+}
+
+pub fn Clock.tempo(c: Clock) -> i64 { c.milli_bpm }
+
+/// The position at `now_ns`. A time before the last change gives the position of that change.
+pub fn Clock.position(c: Clock, now_ns: u64) -> i64 {
+    let gone = std.num.min(now_ns, MAX_NS).saturating_sub(c.from_ns).to_i64()
+    std.num.min(c.from + beats_of(gone, c.rate), MAX_POSITION)
+}
+
+/// Starts a new stretch at `now_ns`, where the music is at that moment.
+priv fn Clock.turn(mut c: Clock, now_ns: u64) fails { Error } {
+    if now_ns < c.from_ns || now_ns > MAX_NS { fail Error.Time }
+    c.from = c.position(now_ns)
+    c.from_ns = now_ns
+}
+
+priv fn Clock.jump(mut c: Clock, position: i64) {
+    let to = std.num.max(-MAX_POSITION, std.num.min(position, MAX_POSITION))
+    if to != c.from { c.jumps += 1 }
+    c.from = to
+}
+
+/// A new tempo from this moment. The beat goes on from where it is.
+pub fn Clock.set_tempo(mut c: Clock, milli_bpm: i64, now_ns: u64) fails { Error } {
+    if !valid_tempo(milli_bpm) { fail Error.Tempo }
+    c.turn(now_ns)?
+    c.milli_bpm = milli_bpm
+    c.rate = milli_bpm
+}
+
+pub fn Clock.set_meter(mut c: Clock, meter: Meter) fails { Error } {
+    check_meter(meter)?
+    if meter != c.meter { c.jumps += 1 }
+    c.meter = meter
+}
+
+/// This moment is a beat: the nearest one.
+pub fn Clock.beat_is_now(mut c: Clock, now_ns: u64) fails { Error } {
+    c.turn(now_ns)?
+    c.jump(near(c.from, BEAT) * BEAT)
+}
+
+/// Follows another clock. A small difference is closed within about a beat by
+/// running up to 5 % faster or slower, so no beat is skipped or played twice.
+/// More than a quarter of a beat, or a start, is a jump.
+pub fn Clock.follow(mut c: Clock, other: Reference) fails { Error } {
+    if !valid_tempo(other.milli_bpm) { fail Error.Tempo }
+    if other.position < -MAX_POSITION || other.position > MAX_POSITION { fail Error.Time }
+    c.turn(other.at_ns)?
+    let off = other.position - c.from
+    c.milli_bpm = other.milli_bpm
+    c.rate = other.milli_bpm
+    if other.jumped || off > BEAT / 4 || off < -(BEAT / 4) {
+        c.jump(other.position)
+        return
+    }
+    let most = other.milli_bpm / 20
+    c.rate += std.num.max(-most, std.num.min(other.milli_bpm * off / BEAT, most))
+}
+
+/// The other clock is gone: its last tempo stays.
+pub fn Clock.hold(mut c: Clock, now_ns: u64) fails { Error } { c.set_tempo(c.milli_bpm, now_ns)? }
+
+pub fn Clock.now(c: Clock, now_ns: u64) -> BeatNow {
+    let at = c.position(now_ns)
+    let bar = c.length(.Bar)
+    let phrase = c.length(.Phrase)
+    BeatNow {
+        milli_bpm: c.milli_bpm,
+        phrase: floor_div(at, phrase) + 1,
+        bar: floor_div(floor_rem(at, phrase), bar) + 1,
+        beat: floor_div(floor_rem(at, bar), BEAT) + 1,
+        beat_phase: floor_rem(at, BEAT),
+        bar_phase: floor_rem(at, bar) / c.meter.beats,
+    }
+}
+
+/// How long a beat, bar or phrase is, in the units of a position.
+pub fn Clock.length(c: Clock, quantum: Quantum) -> i64 {
+    match quantum {
+        .Beat => BEAT
+        .Bar => BEAT * c.meter.beats
+        .Phrase => BEAT * c.meter.beats * c.meter.bars
+    }
+}
+
+/// When the music reaches `position`. `.None` for a position before the last change.
+pub fn Clock.time_of(c: Clock, position: i64) -> Option<u64> {
+    if position < c.from || position > MAX_POSITION { return .None }
+    .Some(c.from_ns + ns_of(position - c.from, c.rate).to_u64())
+}
+
+/// The frame of the show that starts nearest to `position`; the earlier one of two equally near.
+pub fn Clock.frame_of(c: Clock, position: i64, frames: freemix.clock.FrameCadence) -> Option<u64> {
+    let at = c.time_of(position)?
+    try {
+        let before = frames.frame_at_or_before(freemix.clock.ClockTime { nanos: at })?
+        let low = frames.time_of_frame(before)?.nanos
+        let high = frames.time_of_frame(before + 1)?.nanos
+        Option.Some(if at - low <= high - at { before } else { before + 1 })
+    } catch {
+        freemix.clock.CadenceError.BeforeOrigin => Option.None
+        freemix.clock.CadenceError.ArithmeticOverflow => Option.None
+    }
+}
+
+/// A start that waits for the music. It keeps its beat through any change of
+/// tempo; only a jump makes it look for the next one.
+@derive(Copy, Eq, Show)
+pub struct Armed { priv quantum: Quantum, priv target: i64, priv jumps: u64 }
+
+/// Waits for the next `quantum` whose frame is `earliest` or later.
+pub fn Clock.arm(c: Clock, quantum: Quantum, earliest: u64, frames: freemix.clock.FrameCadence,
+    after_ns: Option<u64> = .None) -> Armed fails { Error } {
+    let from = frames.time_of_frame(earliest) catch { _ => fail Error.Time }
+    let long = c.length(quantum)
+    let target = near(c.position(from.nanos), long) * long
+    // The nearest one can lie before the earliest frame, or before the last change.
+    if (c.frame_of(target, frames) ?? 0) < earliest { target += long }
+    // A beat just heard can round up to a frame we have not rendered yet.
+    // An arm received after that beat must wait for the following boundary.
+    if after_ns is .Some(at) {
+        let future = (floor_div(c.position(at), long) + 1) * long
+        target = std.num.max(target, future)
+    }
+    Armed { quantum, target, jumps: c.jumps }
+}
+
+/// The frame an armed start is due on as things stand, for a countdown.
+pub fn Clock.due_frame(c: Clock, armed: Armed, frames: freemix.clock.FrameCadence) -> Option<u64> {
+    c.frame_of(armed.target, frames)
+}
+
+/// A skipped boundary never authorizes a late start.
+pub fn Clock.due(c: Clock, mut armed: Armed, frame: u64, frames: freemix.clock.FrameCadence) -> bool fails { Error } {
+    if armed.jumps != c.jumps { armed = c.arm(armed.quantum, frame, frames)? }
+    c.frame_of(armed.target, frames) == .Some(frame)
+}

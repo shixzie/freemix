@@ -1,0 +1,320 @@
+/// Lets the beat, a sequence of steps or the sound move a parameter. Saved data that is computed, never code that runs.
+namespace freemix.modulation
+
+// A value here is a number of millionths. A source gives 0 to 1,000,000; the
+// amount says which part of the parameter's own range that is worth. Everything
+// but the smoothing follows from the saved data, the time and the tempo alone.
+
+pub const WHOLE: i64 = 1_000_000
+pub const MAX_MODULATIONS: u64 = 64
+/// On one parameter.
+pub const MAX_ON_TARGET: u64 = 4
+pub const MAX_STEPS: u64 = 64
+pub const MAX_BANDS: u64 = 32
+priv const MAX_TARGET_BYTES: u64 = 256
+/// The longest cycle: 256 beats, or ten minutes.
+priv const MAX_CYCLE_BEATS: i64 = 256_000_000
+priv const MAX_CYCLE_MS: i64 = 600_000
+priv const MAX_SMOOTH_MS: i64 = 10_000
+
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    Sine
+    Triangle
+    /// Rises through the cycle and falls at its end.
+    Rise
+    /// Is highest at the beginning, as a light that flashes on the beat.
+    Fall
+    /// High for the first `duty` millionths of the cycle.
+    Square { duty: i64 }
+    /// Another value in every cycle, the same ones for the same seed.
+    Random { seed: u64 }
+}
+
+/// How long a cycle lasts.
+@derive(Copy, Eq, Show)
+pub enum Cycle {
+    /// In millionths of a beat, on the show's beat.
+    Beats { length: i64 }
+    /// In milliseconds of the show's clock.
+    Free { millis: i64 }
+}
+
+@derive(Eq, Show)
+pub enum Source {
+    Wave { shape: Shape, cycle: Cycle, phase: i64 }
+    /// One value for each step of `each`. For the last `glide` millionths of a step it moves to the next value.
+    Steps { values: Vec<i64>, each: Cycle, glide: i64 }
+    /// Rises for `attack`, stays for `hold`, falls for `release`, then rests, in millionths of the cycle.
+    Envelope { cycle: Cycle, attack: i64, hold: i64, release: i64 }
+    /// The level of the chosen sound.
+    Level
+    /// One of its frequency bands, from the lowest.
+    Band { index: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Curve { Straight, Slow, Fast, Inverted }
+
+@derive(Eq, Show)
+pub struct Modulation {
+    /// The parameter's address, as the show lists it. It has no meaning here.
+    pub target: str
+    pub source: Source
+    /// Part of the parameter's range that a full swing covers; negative turns it round.
+    pub amount: i64 = WHOLE
+    /// Part of the range added always.
+    pub offset: i64 = 0
+    pub curve: Curve = Curve.Straight
+    /// Time to follow a rise and a fall, in milliseconds. 0 follows at once.
+    pub rise_ms: i64 = 0
+    pub fall_ms: i64 = 0
+    pub on: bool = true
+}
+
+/// What the sound is doing in this frame, in millionths of full scale. Absent sound is silence.
+@derive(Eq, Show)
+pub struct Sound { pub level: i64 = 0, pub bands: Vec<i64> = [] }
+
+@derive(Eq, Show)
+pub enum BindingError {
+    TooMany
+    /// The modulation at `index` has a `field` outside its bounds.
+    Field { index: u64, field: str }
+    /// More than four on the parameter of the one at `index`.
+    Crowded { index: u64 }
+}
+
+priv fn cycle_ok(cycle: Cycle) -> bool {
+    match cycle {
+        .Beats { length } => length >= 10_000 && length <= MAX_CYCLE_BEATS
+        .Free { millis } => millis >= 10 && millis <= MAX_CYCLE_MS
+    }
+}
+
+priv fn part(value: i64) -> bool { value >= 0 && value <= WHOLE }
+
+/// The name of the first part that is out of bounds.
+priv fn wrong(m: Modulation) -> Option<str> {
+    if m.target.is_empty() || m.target.len() > MAX_TARGET_BYTES { return .Some("target") }
+    if m.amount < -WHOLE || m.amount > WHOLE { return .Some("amount") }
+    if m.offset < -WHOLE || m.offset > WHOLE { return .Some("offset") }
+    if m.rise_ms < 0 || m.rise_ms > MAX_SMOOTH_MS { return .Some("rise") }
+    if m.fall_ms < 0 || m.fall_ms > MAX_SMOOTH_MS { return .Some("fall") }
+    wrong_source(m.source)
+}
+
+priv fn wrong_source(source: Source) -> Option<str> {
+    match source {
+        .Wave { shape, cycle, phase } => {
+            if !cycle_ok(cycle) { return .Some("cycle") }
+            if !part(phase) { return .Some("phase") }
+            if shape is .Square { duty } && !part(duty) { return .Some("duty") }
+        }
+        .Steps { values, each, glide } => {
+            if values.is_empty() || values.len() > MAX_STEPS { return .Some("steps") }
+            if (values.any { value => !part(value) }) { return .Some("steps") }
+            if !cycle_ok(each) { return .Some("cycle") }
+            if !part(glide) { return .Some("glide") }
+        }
+        .Envelope { cycle, attack, hold, release } => {
+            if !cycle_ok(cycle) { return .Some("cycle") }
+            if !part(attack) || !part(hold) || !part(release) || attack + hold + release > WHOLE { return .Some("envelope") }
+        }
+        .Level => ()
+        .Band { index } => if index >= MAX_BANDS { return .Some("band") }
+    }
+    .None
+}
+
+/// Whether a list may be saved and run.
+pub fn check_modulations(list: [Modulation]) fails { BindingError } {
+    if list.len() > MAX_MODULATIONS { fail BindingError.TooMany }
+    let on: Map<str, u64> = Map.new()
+    for i in 0..list.len() {
+        if wrong(list[i]) is .Some(field) { fail BindingError.Field { index: i, field } }
+        let count = (on.lookup(list[i].target) ?? 0) + 1
+        if count > MAX_ON_TARGET { fail BindingError.Crowded { index: i } }
+        on.insert(list[i].target.clone(), count)
+    }
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// The number of the cycle and how much of it has gone, in millionths.
+priv fn place(cycle: Cycle, position: i64, now_ns: u64) -> (i64, i64) {
+    let (at, long) = match cycle {
+        .Beats { length } => (position, length)
+        .Free { millis } => ((now_ns / 1_000).to_i64(), millis * 1_000)
+    }
+    let number = floor_div(at, long)
+    // Retain sub-microsecond phase even at the shortest free period.
+    let rest = at - number * long
+    if cycle is .Free { millis } { return (number, (rest * 1_000 + (now_ns % 1_000).to_i64()) / millis) }
+    (number, rest * WHOLE / long)
+}
+
+/// A number from 0 to a million that looks like chance and is the same every time.
+priv fn chance(seed: u64, number: i64) -> i64 {
+    let x = (seed % 1_000_003 + 1) * 48_271 + (number - floor_div(number, 2_147_483_647) * 2_147_483_647).to_u64()
+    for _ in 0..4 { x = x % 2_147_483_647 * 48_271 % 2_147_483_647 }
+    (x % 1_000_001).to_i64()
+}
+
+priv fn wave(shape: Shape, number: i64, at: i64) -> i64 {
+    match shape {
+        .Sine => ((0.5 - (at.to_f64() * 6.283185307179586 / 1_000_000.0).cos() * 0.5) * 1_000_000.0 + 0.5).floor().to_i64()
+        .Triangle => if at < WHOLE / 2 { at * 2 } else { (WHOLE - at) * 2 }
+        .Rise => at
+        .Fall => WHOLE - at
+        .Square { duty } => if at < duty { WHOLE } else { 0 }
+        .Random { seed } => chance(seed, number)
+    }
+}
+
+/// What a source gives now, before curve and smoothing.
+priv fn reading(source: Source, position: i64, now_ns: u64, sound: Sound) -> i64 {
+    match source {
+        .Wave { shape, cycle, phase } => {
+            let (number, at) = place(cycle, position, now_ns)
+            let moved = at + phase
+            wave(shape, number + moved / WHOLE, moved % WHOLE)
+        }
+        .Steps { values, each, glide } => {
+            let (number, at) = place(each, position, now_ns)
+            let count = values.len().to_i64()
+            let step = number - floor_div(number, count) * count
+            let here = values[step.to_u64()]
+            let still = WHOLE - glide
+            if at <= still { return here }
+            let next = values[((step + 1) % count).to_u64()]
+            here + (next - here) * (at - still) / glide
+        }
+        .Envelope { cycle, attack, hold, release } => {
+            let (_, at) = place(cycle, position, now_ns)
+            if at < attack { at * WHOLE / attack }
+            else if at < attack + hold { WHOLE }
+            else if at < attack + hold + release { WHOLE - (at - attack - hold) * WHOLE / release }
+            else { 0 }
+        }
+        .Level => bounded(sound.level)
+        .Band { index } => if index < sound.bands.len() { bounded(sound.bands[index]) } else { 0 }
+    }
+}
+
+priv fn bounded(value: i64) -> i64 { std.num.max(0, std.num.min(value, WHOLE)) }
+
+priv fn curved(curve: Curve, value: i64) -> i64 {
+    match curve {
+        .Straight => value
+        .Slow => value * value / WHOLE
+        .Fast => WHOLE - (WHOLE - value) * (WHOLE - value) / WHOLE
+        .Inverted => WHOLE - value
+    }
+}
+
+/// Editing the list constructs a fresh bank, even for same-size replacements.
+/// Only validated data reaches the frame path. Buffers are allocated once.
+pub struct Modulator {
+    priv list: Vec<Modulation>
+    priv held: Vec<i64>
+    priv added: Vec<i64>
+    priv last_ns: Option<u64> = .None
+}
+
+pub fn Modulator.single(item: Modulation) -> Modulator fails { BindingError } {
+    if wrong(item) is .Some(field) { fail BindingError.Field { index: 0, field } }
+    Modulator { list: [item.clone()], held: [0], added: [0] }
+}
+
+pub fn Modulator.new(list: [Modulation]) -> Modulator fails { BindingError } {
+    check_modulations(list)?
+    let zeros: Vec<i64> = []
+    for _ in 0..list.len() { zeros.push(0) }
+    Modulator { list: list.to_vec(), held: zeros.clone(), added: zeros }
+}
+
+/// Each frame visits this many slots, with at most one source sample per slot.
+pub fn Modulator.count(m: Modulator) -> u64 { m.list.len() }
+
+/// Call before sampling a discontinuity (including forward seeks or resync).
+pub fn Modulator.reset(mut m: Modulator) {
+    m.last_ns = .None
+    for v in mut m.added { v = 0 }
+}
+
+/// Use the show frame deadline, never wall time. Repeated reads of a frame
+/// reuse the first sample. A rewind starts fresh; a dropped frame advances
+/// smoothing once by elapsed time, without replaying intermediate frames.
+pub fn Modulator.sample(mut m: Modulator, tempo: freemix.tempo.Clock, now_ns: u64, sound: Sound) {
+    m.sample_position(.Some(tempo.position(now_ns)), now_ns, sound)
+}
+
+pub fn Source.needs_beat(source: Source) -> bool {
+    match source {
+        .Wave { cycle, .. } => cycle is .Beats { .. }
+        .Steps { each, .. } => each is .Beats { .. }
+        .Envelope { cycle, .. } => cycle is .Beats { .. }
+        .Level | .Band { .. } => false
+    }
+}
+
+/// A typed consumer can project its show clock once and read by slot.
+pub fn Modulator.contribution(m: Modulator, index: u64) -> i64 {
+    if index < m.count() { m.added[index] } else { 0 }
+}
+
+pub fn Modulator.sample_position(mut m: Modulator, beat: Option<i64>, now_ns: u64, sound: Sound) {
+    if m.last_ns == .Some(now_ns) { return }
+    let gone = now_ns.saturating_sub(m.last_ns ?? now_ns)
+    let position = std.num.max(-freemix.tempo.MAX_POSITION, std.num.min(beat ?? 0, freemix.tempo.MAX_POSITION))
+    for i in 0..m.list.len() {
+        let one = m.list[i]
+        if !one.on || (beat.is_none() && one.source.needs_beat()) {
+            m.added[i] = 0
+            continue
+        }
+        let want = curved(one.curve, reading(one.source, position, now_ns, sound))
+        let had = m.held[i]
+        let time = if want > had { one.rise_ms } else { one.fall_ms }
+        let value = if gone == 0 { want } else { glided(had, want, time, gone) }
+        m.held[i] = value
+        m.added[i] = one.offset + one.amount * value / WHOLE
+    }
+    m.last_ns = .Some(now_ns)
+}
+
+/// Goes the part of the way that belongs to the time gone, so that the frame rate hardly matters.
+priv fn glided(had: i64, want: i64, time_ms: i64, gone_ns: u64) -> i64 {
+    if time_ms == 0 { return want }
+    // Beyond this point even the slowest response is within two millionths.
+    if gone_ns >= 9_000_000_000_000_000 { return want }
+    let gone = (gone_ns / 1_000).to_i64()
+    let way = (want - had) * gone
+    let of = time_ms * 1_000 + gone
+    let step = way / of
+    // The last few millionths are walked too.
+    if step != 0 || gone == 0 || want == had { return had + step }
+    if want > had { had + 1 } else { had - 1 }
+}
+
+/// Resolve against the current base, which stays with the operator. The
+/// caller supplies a canonical target and range from its control registry.
+@derive(Copy, Show)
+pub struct NumericControl { pub own: f64, pub low: f64, pub high: f64 }
+
+pub fn Modulator.effective(m: Modulator, target: str, control: NumericControl) -> Option<f64> {
+    let span = control.high - control.low
+    if target.is_empty() || target.len() > MAX_TARGET_BYTES || !std.f64.is_finite(span) || span <= 0.0 { return .None }
+    if !std.f64.is_finite(control.own) || control.own < control.low || control.own > control.high { return .None }
+    let sum = 0i64
+    for i in 0..m.count() { if m.list[i].target == target { sum += m.added[i] } }
+    if sum == 0 { return .Some(control.own) }
+    if sum >= WHOLE { return .Some(control.high) }
+    if sum <= -WHOLE { return .Some(control.low) }
+    let value = control.own + sum.to_f64() / WHOLE.to_f64() * span
+    .Some(if value < control.low { control.low } else if value > control.high { control.high } else { value })
+}

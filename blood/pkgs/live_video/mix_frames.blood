@@ -10,6 +10,7 @@ priv struct HeldMix {
 }
 
 priv struct MixPictures {
+    opacity: OpacityFrame = OpacityFrame {}
     tick: Option<u64> = .None
     previous: Vec<HeldMix> = []
     current: Vec<HeldMix> = []
