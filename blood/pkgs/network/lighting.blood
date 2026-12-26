@@ -1,0 +1,145 @@
+namespace freemix.network
+
+@derive(Copy, Eq, Show)
+pub enum DmxError { Universe, Slots, Header, Source, Priority }
+
+/// Both universes and channels start at one. Slots never include the start code.
+@derive(Eq, Show)
+pub struct DmxLevels {
+    pub universe: u64
+    pub slots: Vec<u8>
+}
+
+pub fn DmxLevels.channel(d: DmxLevels, number: u64) -> Option<u8> {
+    if number == 0 || number > 512 { return .None }
+    d.slots.get_cloned(number - 1)
+}
+
+priv fn dmx_bounds(universe: u64, count: u64, art: bool) fails { DmxError } {
+    if universe == 0 || universe > 63999 || (art && universe > 32768) { fail DmxError.Universe }
+    if count == 0 || count > 512 || (art && count % 2 != 0) { fail DmxError.Slots }
+}
+
+priv fn dmx_matches(bytes: [u8], expected: [u8]) -> bool {
+    if bytes.len != expected.len { return false }
+    for i in 0..bytes.len { if bytes[i] != expected[i] { return false } }
+    true
+}
+
+/// Art-Net 4 ArtDmx: 15-bit Port-Address is zero-based and little endian.
+@derive(Eq, Show)
+pub struct ArtDmx {
+    pub sequence: u8
+    pub physical: u8
+    pub levels: DmxLevels
+}
+
+pub fn ArtDmx.encode(p: ArtDmx) -> Vec<u8> fails { DmxError } {
+    let count = p.levels.slots.len()
+    dmx_bounds(p.levels.universe, count, true)?
+    let out = std.bytes.Bytes.with_capacity(18 + count)
+    out.push_str("Art-Net")
+    out.push_byte(0)
+    out.push_u16_le(0x5000)
+    out.push_u16_be(14)
+    out.push_byte(p.sequence)
+    out.push_byte(p.physical)
+    out.push_u16_le((p.levels.universe - 1).to_u16())
+    out.push_u16_be(count.to_u16())
+    out.push_bytes(p.levels.slots.view_of())
+    out.into_vec()
+}
+
+pub fn ArtDmx.parse(b: [u8]) -> ArtDmx fails { DmxError } {
+    if b.len < 18 || !dmx_matches(b[0..7], b"Art-Net") || b[7] != 0 ||
+        std.bytes.load_u16_le(b, 8) != 0x5000 || std.bytes.load_u16_be(b, 10) < 14 {
+        fail DmxError.Header
+    }
+    let universe = 1 + std.bytes.load_u16_le(b, 14).to_u64()
+    let count = std.bytes.load_u16_be(b, 16).to_u64()
+    dmx_bounds(universe, count, true)?
+    if b.len != 18 + count { fail DmxError.Slots }
+    ArtDmx { sequence: b[12], physical: b[13], levels: DmxLevels { universe, slots: b[18..b.len].to_vec() } }
+}
+
+/// For one sender, physical port and universe. Local half-ring reorder policy;
+/// zero disables ordering and clears the baseline. Sequence 255 wraps to 1.
+pub fn art_dmx_follows(previous: u8, next: u8) -> bool {
+    if previous == 0 || next == 0 { return true }
+    let distance = (255 + next.to_u64() - previous.to_u64()) % 255
+    distance > 0 && distance <= 127
+}
+
+/// ANSI E1.31-2018 Table 4-1, unsynchronized live levels only.
+@derive(Eq, Show)
+pub struct SacnData {
+    pub cid: Vec<u8>
+    pub source: str
+    pub priority: u8
+    pub sequence: u8
+    pub levels: DmxLevels
+}
+
+priv fn sacn_validate(p: SacnData) fails { DmxError } {
+    dmx_bounds(p.levels.universe, p.levels.slots.len(), false)?
+    if p.priority > 200 { fail DmxError.Priority }
+    if p.cid.len() != 16 || p.source.len() > 63 { fail DmxError.Source }
+    for byte in std.bytes.of_str(p.source) { if byte == 0 { fail DmxError.Source } }
+    for byte in p.cid { if byte != 0 { return } }
+    fail DmxError.Source
+}
+
+/// Length includes the flags/length word itself; each PDU ends at packet end.
+priv fn sacn_length(total: u64, offset: u64) -> u16 {
+    0x7000 | (total - offset).to_u16()
+}
+
+pub fn SacnData.encode(p: SacnData) -> Vec<u8> fails { DmxError } {
+    sacn_validate(p)?
+    let total = 126 + p.levels.slots.len()
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_be(0x00100000)
+    out.push_str("ASC-E1.17")
+    out.push_bytes([0, 0, 0])
+    out.push_u16_be(sacn_length(total, 16))
+    out.push_u32_be(4)
+    out.push_bytes(p.cid.view_of())
+    out.push_u16_be(sacn_length(total, 38))
+    out.push_u32_be(2)
+    out.push_str(p.source)
+    for _ in p.source.len()..64 { out.push_byte(0) }
+    out.push_byte(p.priority)
+    out.push_u16_be(0)
+    out.push_byte(p.sequence)
+    out.push_byte(0)
+    out.push_u16_be(p.levels.universe.to_u16())
+    out.push_u16_be(sacn_length(total, 115))
+    out.push_bytes([2, 0xa1, 0, 0, 0, 1])
+    out.push_u16_be((1 + p.levels.slots.len()).to_u16())
+    out.push_byte(0)
+    out.push_bytes(p.levels.slots.view_of())
+    out.into_vec()
+}
+
+pub fn SacnData.parse(b: [u8]) -> SacnData fails { DmxError } {
+    if b.len < 127 || b.len > 638 { fail DmxError.Slots }
+    if std.bytes.load_u32_be(b, 0) != 0x00100000 || !dmx_matches(b[4..13], b"ASC-E1.17") ||
+        !dmx_matches(b[13..16], [0, 0, 0]) || std.bytes.load_u16_be(b, 16) != sacn_length(b.len, 16) ||
+        std.bytes.load_u32_be(b, 18) != 4 { fail DmxError.Header }
+    if std.bytes.load_u16_be(b, 38) != sacn_length(b.len, 38) || std.bytes.load_u32_be(b, 40) != 2 ||
+        std.bytes.load_u16_be(b, 109) != 0 || b[112] != 0 { fail DmxError.Header }
+    if std.bytes.load_u16_be(b, 115) != sacn_length(b.len, 115) ||
+        !dmx_matches(b[117..123], [2, 0xa1, 0, 0, 0, 1]) || b[125] != 0 { fail DmxError.Header }
+    if std.bytes.load_u16_be(b, 123).to_u64() != b.len - 125 { fail DmxError.Slots }
+    let end: u64 = 44
+    while end < 108 && b[end] != 0 { end += 1 }
+    if end == 108 { fail DmxError.Source }
+    let source = std.text.from_utf8(b[44..end].to_vec()) catch { _ => fail DmxError.Source }
+    let universe = std.bytes.load_u16_be(b, 113).to_u64()
+    let packet = SacnData {
+        cid: b[22..38].to_vec(), source, priority: b[108], sequence: b[111],
+        levels: DmxLevels { universe, slots: b[126..b.len].to_vec() }
+    }
+    sacn_validate(packet)?
+    packet
+}

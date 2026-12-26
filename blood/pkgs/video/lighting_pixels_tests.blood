@@ -1,0 +1,70 @@
+namespace freemix.video
+
+priv fn light_at(slot: u64, order: LightingOrder, rect: CropRect) -> LightingPixel {
+    LightingPixel { slot, order, rect }
+}
+
+test "lighting pixels ignore stride padding and round once over black" {
+    let frame = FrameBuffer {
+        width: 2, height: 2, stride: 10,
+        pixels: [
+            20, 30, 10, 255, 1, 255, 3, 128, 255, 255,
+            90, 60, 81, 255, 255, 255, 255, 0, 255, 255,
+        ],
+    }
+    let patch: Vec<LightingPixel> = [
+        light_at(510, .Grb, CropRect.new(0, 1, 1, 1)),
+        light_at(1, .Rgb, CropRect.new(1, 0, 1, 2)),
+        light_at(4, .Rgbw, CropRect.new(0, 0, 1, 2)),
+    ]
+    let expected = Vec.filled(512, 0u8)
+    // Red is 128/510, not 1/2. Blue is 384/510.
+    expected[1] = 64
+    expected[2] = 1
+    // Rounded mean (55,45,46), including the 45.5 tie, before extraction.
+    expected[3] = 10
+    expected[5] = 1
+    expected[6] = 45
+    expected[509] = 60
+    expected[510] = 90
+    expected[511] = 81
+    assert lighting_pixels(frame, patch)? == expected
+    assert lighting_pixels(frame, [])? == Vec.filled(512, 0u8)
+}
+
+test "lighting pixels reject collisions even on black and guard slot arithmetic" {
+    let frame = FrameBuffer.packed(1, 1)?
+    let rect = CropRect.new(0, 0, 1, 1)
+    let a = light_at(2, .Rgbw, rect)
+    assert (try lighting_pixels(frame, [light_at(5, .Grb, rect), a])) is .Err(.SlotOverlap)
+    assert (try lighting_pixels(frame, [a, a])) is .Err(.SlotOverlap)
+    assert (try lighting_pixels(frame, [light_at(0, .Rgb, rect)])) is .Err(.InvalidSlot)
+    assert (try lighting_pixels(frame, [light_at(510, .Rgbw, rect)])) is .Err(.InvalidSlot)
+    assert (try lighting_pixels(frame, [light_at(511, .Rgb, rect)])) is .Err(.InvalidSlot)
+    assert (try lighting_pixels(frame, [light_at(18446744073709551615, .Rgb, rect)])) is .Err(.InvalidSlot)
+    assert (try lighting_pixels(frame, Vec.filled(171, a))) is .Err(.TooManyPixels)
+}
+
+test "lighting pixels refuse clipped regions and malformed frame layouts" {
+    let frame = FrameBuffer.packed(2, 2)?
+    assert (try lighting_pixels(frame, [light_at(1, .Rgb, CropRect.new(1, 0, 2, 1))])) is .Err(.InvalidRegion)
+    assert (try lighting_pixels(frame, [light_at(1, .Rgb, CropRect.new(0, 0, 1, 0))])) is .Err(.InvalidRegion)
+    assert (try lighting_pixels(frame, [light_at(1, .Rgb, CropRect.new(0, 1, 1, 4294967295))])) is .Err(.InvalidRegion)
+    frame.stride = 18446744073709551615
+    assert (try lighting_pixels(frame, [])) is .Err(.InvalidFrame)
+    frame.stride = 9
+    assert (try lighting_pixels(frame, [])) is .Err(.InvalidFrame)
+    frame.stride = 7
+    assert (try lighting_pixels(frame, [])) is .Err(.InvalidFrame)
+    frame.height = 0
+    assert (try lighting_pixels(frame, [])) is .Err(.InvalidFrame)
+}
+
+test "lighting pixels count repeated samples against the same budget" {
+    let rect = CropRect.new(0, 0, 2048, 2048)
+    let a = light_at(1, .Rgb, rect)
+    let b = light_at(4, .Grb, rect)
+    validate_lighting(2048, 2048, [a, b])?
+    let extra = light_at(7, .Rgb, CropRect.new(0, 0, 1, 1))
+    assert (try validate_lighting(2048, 2048, [a, b, extra])) is .Err(.SampleLimit)
+}

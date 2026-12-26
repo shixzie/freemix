@@ -1,0 +1,71 @@
+namespace freemix_vj_probe
+
+priv fn numbered_pixel(x: u64, y: u64) -> freemix.video.Rgba8 {
+    let n = (y * 6 + x).to_u8()
+    freemix.video.Rgba8.new(n, x.to_u8(), y.to_u8(), n * 7)
+}
+
+// Independent integer oracle for a symmetric trapezoid, in sixteenths
+// of a pixel. The projective vertical coordinate is y / row width because
+// the bottom edge and height are both eight pixels.
+priv fn slice_expected(x: u64, y: u64, inset: u64, turns: u64, flips: u64) -> freemix.video.Rgba8 {
+    let py = y * 16 + 8
+    let px = x * 16 + 8
+    let left = inset * (16 - py / 8)
+    let width = 128 - left * 2
+    if px < left || px >= left + width { return freemix.video.Rgba8.transparent() }
+    let col = (px - left) * 4 / width
+    let row = py * 4 / width
+    for _ in 0..turns {
+        let old = col
+        col = row
+        row = 3 - old
+    }
+    if flips % 2 == 1 { col = 3 - col }
+    if flips >= 2 { row = 3 - row }
+    numbered_pixel(col + 1, row + 1)
+}
+
+priv fn check_slice(frame: freemix.video.FrameBuffer, inset: u64, turns: u64, flips: u64) -> u64 fails { ProbeError } {
+    let checked: u64 = 0
+    for y in 0..8 {
+        for x in 0..8 {
+            let expected = slice_expected(x, y, inset, turns, flips)
+            if frame.pixel(x.to_u32(), y.to_u32()) != .Some(expected) {
+                fail ProbeError { why: "slice mismatch at ${x},${y} inset=${inset} turns=${turns} flips=${flips}" }
+            }
+            checked += 1
+        }
+    }
+    checked
+}
+
+priv fn slices_probe() -> str fails { ProbeError } {
+    let grid = freemix.video.FrameBuffer.packed(6, 6) catch { _ => fail ProbeError { why: "slice grid allocation failed" } }
+    for y in 0..6 {
+        for x in 0..6 { grid.set_pixel(x.to_u32(), y.to_u32(), numbered_pixel(x, y)) }
+    }
+    let checked: u64 = 0
+    for turns in 0..4 {
+        for flips in 0..4 {
+            for inset in 0..3 {
+                let i = inset.to_u32()
+                let s = freemix.live_video.OutputSlice {
+                    crop: freemix.video.CropRect.new(1, 1, 4, 4)
+                    corners: [(i, 0), (8 - i, 0), (8, 8), (0, 8)]
+                    turns: turns.to_u32()
+                    flip_x: flips % 2 == 1
+                    flip_y: flips >= 2
+                }
+                let frame = s.render(grid, 8, 8) catch { _ => fail ProbeError { why: "slice render refused" } }
+                checked += check_slice(frame, inset, turns, flips)?
+            }
+        }
+    }
+    "slices frames=48 pixels=${checked} crop=4x4 turns=4 flips=4 corners=3 rgba=exact\n"
+}
+
+test "slices diagnostic checks animated trapezoids and all orientations" {
+    let args: Vec<str> = ["slices"]
+    assert diagnostic(args)? == "slices frames=48 pixels=3072 crop=4x4 turns=4 flips=4 corners=3 rgba=exact\n"
+}

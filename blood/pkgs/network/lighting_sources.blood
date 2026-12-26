@@ -1,0 +1,59 @@
+namespace freemix.network
+
+priv struct SacnSample {
+    packet: SacnData
+    at_ms: u64
+}
+
+/// One universe, two buffered CIDs. Equal priority favours the first admitted
+/// source; a third CID can replace only a strictly lower priority source.
+pub struct SacnSources {
+    priv universe: u64
+    priv samples: Vec<SacnSample>
+    priv now_ms: u64
+}
+
+pub fn SacnSources.new(universe: u64) -> SacnSources fails { DmxError } {
+    if universe == 0 || universe > 63999 { fail DmxError.Universe }
+    SacnSources { universe, samples: [], now_ms: 0 }
+}
+
+priv fn SacnSources.advance(mut s: SacnSources, now_ms: u64) {
+    s.now_ms = now_ms
+    s.samples.retain { sample => now_ms - sample.at_ms < 2500 }
+}
+
+/// True means buffered, including standby data. A duplicate or a packet
+/// 1..19 steps behind cannot renew the 2.5 s network data loss timer.
+pub fn SacnSources.offer(mut s: SacnSources, p: SacnData, now_ms: u64) -> bool fails { DmxError } {
+    sacn_validate(p)?
+    if p.levels.universe != s.universe { fail DmxError.Universe }
+    if now_ms < s.now_ms { return false }
+    s.advance(now_ms)
+    for i in 0..s.samples.len() {
+        if s.samples[i].packet.cid == p.cid {
+            let behind = (256 + s.samples[i].packet.sequence.to_u64() - p.sequence.to_u64()) % 256
+            if behind < 20 { return false }
+            s.samples[i] = SacnSample { packet: p.clone(), at_ms: now_ms }
+            return true
+        }
+    }
+    if s.samples.len() == 2 {
+        let loser: u64 = if s.samples[0].packet.priority < s.samples[1].packet.priority { 0 } else { 1 }
+        if p.priority <= s.samples[loser].packet.priority { return false }
+        let evicted = s.samples[loser].packet.cid.clone()
+        s.samples.retain { sample => sample.packet.cid != evicted }
+    }
+    s.samples.push(SacnSample { packet: p.clone(), at_ms: now_ms })
+    true
+}
+
+pub fn SacnSources.current(mut s: SacnSources, now_ms: u64) -> Option<SacnData> {
+    if now_ms < s.now_ms { return .None }
+    s.advance(now_ms)
+    if s.samples.len() == 0 { return .None }
+    if s.samples.len() == 2 && s.samples[1].packet.priority > s.samples[0].packet.priority {
+        return .Some(s.samples[1].packet.clone())
+    }
+    .Some(s.samples[0].packet.clone())
+}

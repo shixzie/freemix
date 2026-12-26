@@ -5,6 +5,41 @@ The component list identifies missing tools and codecs. The recording trial
 encodes a small sample. Check a representative file from your camera before
 the show: container names alone do not specify the codec, profile or timing.
 
+## Offline deck preview
+
+Use two trusted local clips to check a seek, reverse loop, crossfade and
+hold release. This diagnostic writes 60 packed RGBA frames without sound.
+
+```sh
+freemix-vj-probe prepare A.mp4 B.mov > preview.rgba &&
+  ffplay -f rawvideo -pixel_format rgba -video_size 320x180 -framerate 30000/1001 preview.rgba
+```
+
+Choose H.264 MP4, VP9 WebM or ProRes MOV. Each file must be at most 32 MiB
+with one video track up to 4096×2160 and square or unspecified pixel aspect.
+The reported duration must be positive and at most 3.04 seconds. The reader
+fits each clip to 320×180 at 30000/1001 fps and requires 4–90 frames after
+conversion. It may repeat or drop source pictures. The deck seeks and loops
+by frame number after this conversion. The two caches hold up to 41,472,000
+bytes of picture data, in addition to the 13,824,000-byte output and decoder
+buffers. The probe stages the whole preview before writing to stdout.
+
+For the separate output geometry check, run `freemix-vj-probe slices`.
+It compares a numbered crop against expected pixels for four rotations,
+four flip settings and three corner positions. It does not open a display
+or change Program.
+
+`freemix-vj-probe pixels` checks all 512 DMX slots with synthetic RGB,
+GRB and RGBW fixtures. It averages straight RGBA over black in byte space,
+then extracts the common white component for RGBW. Slot numbering starts
+at one. Overlapping channel assignments are rejected. This check sends
+nothing to lighting equipment.
+
+`freemix-vj-probe lighting` encodes and reads ArtDmx and sACN data
+packets in memory. Two simulated sACN sources compete for one universe.
+The higher priority wins until its 2.5-second timeout, then the other
+source takes over until it also expires.
+
 ## Local playback
 
 These combinations have played through the FFmpeg source on Linux x86-64.
@@ -94,7 +129,8 @@ Start with `--native-media --video-encoder auto --video-decoder auto` on
 the daemon. Both settings default to software. Automatic selection can
 fall back to software; a named device must work for the requested media.
 The decoder accelerates eligible local H.264 clips and, on macOS with
-VideoToolbox, selected 8-bit SDR AV1 movie tracks. HEVC playback stays
+VideoToolbox, selected 8-bit SDR AV1 and 10-bit ProRes Standard movie
+tracks. HEVC playback stays
 in software because the probe cannot reliably distinguish a movie with
 auxiliary alpha from an opaque one. See
 [video backends at launch](apps/freemixd/VIDEO.md) for formats, status

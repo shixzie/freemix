@@ -1,0 +1,80 @@
+namespace freemix.video
+
+@derive(Copy, Eq, Show)
+pub enum LightingOrder { Rgb, Grb, Rgbw }
+
+@derive(Copy, Eq, Show)
+pub struct LightingPixel {
+    pub rect: CropRect
+    pub slot: u64
+    pub order: LightingOrder
+}
+
+@derive(Copy, Eq, Show)
+pub enum LightingError { InvalidFrame, InvalidRegion, InvalidSlot, SlotOverlap, TooManyPixels, SampleLimit }
+
+/// Enough for one UHD frame. Each visit counts, even for identical regions.
+pub const MAX_LIGHTING_SAMPLES: u64 = 8_388_608
+
+priv fn validate_lighting(width: u32, height: u32, patch: [LightingPixel]) fails { LightingError } {
+    if patch.len() > 512 / 3 { fail LightingError.TooManyPixels }
+    let used = Vec.filled(512, false)
+    let remaining = MAX_LIGHTING_SAMPLES
+    for pixel in patch {
+        let rect = pixel.rect
+        if rect.clamp_to(width, height) != .Some(rect) { fail LightingError.InvalidRegion }
+        let count = rect.width.to_u64() * rect.height.to_u64()
+        if count > remaining { fail LightingError.SampleLimit }
+        remaining -= count
+        let channels: u64 = if pixel.order == .Rgbw { 4 } else { 3 }
+        if pixel.slot == 0 || pixel.slot > 513 - channels { fail LightingError.InvalidSlot }
+        let start = pixel.slot - 1
+        for i in start..(start + channels) {
+            if used[i] { fail LightingError.SlotOverlap }
+            used[i] = true
+        }
+    }
+}
+
+// Accumulate in byte space. Each sum is bounded by 255² * MAX_LIGHTING_SAMPLES.
+// Divide once, rounding ties up; transparent pixels still count in the area.
+priv fn lighting_mean(frame: FrameBuffer, rect: CropRect) -> (u64, u64, u64) {
+    let red: u64 = 0
+    let green: u64 = 0
+    let blue: u64 = 0
+    for row in 0..rect.height.to_u64() {
+        let at = (rect.y.to_u64() + row) * frame.stride + rect.x.to_u64() * 4
+        for _ in 0..rect.width.to_u64() {
+            let alpha = frame.pixels[at + 3].to_u64()
+            red += frame.pixels[at].to_u64() * alpha
+            green += frame.pixels[at + 1].to_u64() * alpha
+            blue += frame.pixels[at + 2].to_u64() * alpha
+            at += 4
+        }
+    }
+    let d = rect.width.to_u64() * rect.height.to_u64() * 255
+    ((red + d / 2) / d, (green + d / 2) / d, (blue + d / 2) / d)
+}
+
+/// Map straight RGBA8 over black to 512 DMX data bytes (no start code).
+/// Slots are one-based; unused slots stay zero. RGBW extracts the common
+/// component after averaging. Source regions may overlap; output slots may not.
+pub fn lighting_pixels(frame: FrameBuffer, patch: [LightingPixel]) -> Vec<u8> fails { LightingError } {
+    if frame.width == 0 || frame.height == 0 || frame.stride < frame.row_bytes()
+        || frame.stride > MAX_FRAME_BYTES / frame.height.to_u64()
+        || frame.pixels.len() != frame.byte_len() {
+        fail LightingError.InvalidFrame
+    }
+    validate_lighting(frame.width, frame.height, patch)?
+    let slots = Vec.filled(512, 0u8)
+    for pixel in patch {
+        let (r, g, b) = lighting_mean(frame, pixel.rect)
+        let i = pixel.slot - 1
+        let white = if pixel.order == .Rgbw { min_u64(r, min_u64(g, b)) } else { 0u64 }
+        slots[i] = if pixel.order == .Grb { g.to_u8() } else { (r - white).to_u8() }
+        slots[i + 1] = if pixel.order == .Grb { r.to_u8() } else { (g - white).to_u8() }
+        slots[i + 2] = (b - white).to_u8()
+        if pixel.order == .Rgbw { slots[i + 3] = white.to_u8() }
+    }
+    slots
+}

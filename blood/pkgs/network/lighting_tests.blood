@@ -1,0 +1,139 @@
+namespace freemix.network
+
+priv fn lighting_sample() -> SacnData {
+    SacnData {
+        cid: [1, 2, 3, 4, 5, 6, 71, 8, 137, 10, 11, 12, 13, 14, 15, 16],
+        source: "Desk", sequence: 255, priority: 100,
+        levels: DmxLevels { universe: 0x1234, slots: [42, 255] }
+    }
+}
+
+test "vj lighting ArtDmx published field order and sequence ring" {
+    let bytes: Vec<u8> = [
+        65, 114, 116, 45, 78, 101, 116, 0, 0, 80, 0, 14,
+        255, 3, 0x33, 0x12, 0, 2, 42, 255
+    ]
+    let packet = ArtDmx { sequence: 255, physical: 3, levels: lighting_sample().levels }
+    assert ArtDmx.parse(bytes.view_of())? == packet
+    assert packet.encode()? == bytes
+    assert art_dmx_follows(255, 1)
+    assert !art_dmx_follows(1, 255)
+    assert !art_dmx_follows(1, 1)
+    assert art_dmx_follows(200, 0)
+    assert art_dmx_follows(0, 200)
+    assert art_dmx_follows(0, 0)
+    bytes[11] = 13
+    assert (try ArtDmx.parse(bytes.view_of())).is_err()
+    bytes[11] = 14
+    bytes[17] = 4
+    assert (try ArtDmx.parse(bytes.view_of())).is_err()
+}
+
+test "vj lighting E1.31 Table 4-1 exact root framing and DMP bytes" {
+    let bytes: Vec<u8> = [
+        0, 16, 0, 0, 65, 83, 67, 45, 69, 49, 46, 49, 55, 0, 0, 0,
+        0x70, 112, 0, 0, 0, 4, 1, 2, 3, 4, 5, 6, 71, 8, 137, 10, 11, 12, 13, 14, 15, 16,
+        0x70, 90, 0, 0, 0, 2,
+        68, 101, 115, 107, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        100, 0, 0, 255, 0, 0x12, 0x34,
+        0x70, 13, 2, 0xa1, 0, 0, 0, 1, 0, 3, 0, 42, 255
+    ]
+    assert SacnData.parse(bytes.view_of())? == lighting_sample()
+    assert lighting_sample().encode()? == bytes
+    let fields: Vec<u64> = [17, 39, 110, 112, 116, 124, 125]
+    for i in fields {
+        let changed = bytes.clone()
+        changed[i] = bytes[i] + 1
+        assert (try SacnData.parse(changed.view_of())).is_err()
+    }
+}
+
+test "vj lighting one based channels universe limits and slot counts" {
+    let p = lighting_sample()
+    p.levels.universe = 1
+    p.levels.slots = [9]
+    let single = p.encode()?
+    assert SacnData.parse(single.view_of())? == p
+    let a = ArtDmx { sequence: 0, physical: 0, levels: p.levels.clone() }
+    assert (try a.encode()).is_err()
+    for i in 1..512 { a.levels.slots.push((i % 256).to_u8()) }
+    let first = a.encode()?
+    assert first[14] == 0 && first[15] == 0 && first[16] == 2 && first[17] == 0
+    a.levels.universe = 32768
+    let last = a.encode()?
+    assert last[14] == 255 && last[15] == 127
+    assert ArtDmx.parse(last.view_of())? == a
+    assert a.levels.channel(0) is .None
+    assert a.levels.channel(1) == .Some(9)
+    assert a.levels.channel(512) == .Some(255)
+    assert a.levels.channel(513) is .None
+    a.levels.universe = 32769
+    assert (try a.encode()).is_err()
+    p.levels = a.levels.clone()
+    p.levels.universe = 63999
+    p.priority = 200
+    let full = p.encode()?
+    assert full.len() == 638 && full[123] == 2 && full[124] == 1
+    assert SacnData.parse(full.view_of())? == p
+    p.levels.universe = 64000
+    assert (try p.encode()).is_err()
+    p.levels.universe = 0
+    assert (try p.encode()).is_err()
+    p.levels.universe = 1
+    p.priority = 201
+    assert (try p.encode()).is_err()
+    p.priority = 0
+    p.levels.slots.push(0)
+    assert (try p.encode()).is_err()
+    p.levels.slots = []
+    assert (try p.encode()).is_err()
+}
+
+test "vj lighting sACN per CID ordering priority and exact loss boundary" {
+    let p = lighting_sample()
+    let s = SacnSources.new(p.levels.universe)?
+    assert s.offer(p, 0)?
+    p.sequence = 0
+    assert s.offer(p, 1)?
+    let b = p.clone()
+    b.cid[0] = 2
+    assert s.offer(b, 100)?
+    assert s.current(100) == .Some(p.clone())
+    b.priority = 101
+    b.sequence = 1
+    assert s.offer(b, 200)?
+    assert s.current(200) == .Some(b.clone())
+    p.sequence = 237
+    assert !s.offer(p, 300)?
+    p.sequence = 236
+    assert s.offer(p, 400)?
+    assert !s.offer(b, 2699)?
+    assert s.current(2699) == .Some(b.clone())
+    assert s.current(2700) == .Some(p)
+    assert s.current(2900) is .None
+    assert !s.offer(b, 2899)?
+    assert s.offer(b, 2900)?
+}
+
+test "vj lighting two source limit retains highest priorities and isolates universe" {
+    let a = lighting_sample()
+    let s = SacnSources.new(a.levels.universe)?
+    let b = a.clone()
+    b.cid[0] = 2
+    let c = b.clone()
+    c.cid[0] = 3
+    assert s.offer(a, 0)?
+    assert s.offer(b, 100)?
+    assert !s.offer(c, 100)?
+    c.priority = 110
+    assert s.offer(c, 100)?
+    assert s.current(100) == .Some(c.clone())
+    c.levels.universe = 1
+    assert (try s.offer(c, 200)).is_err()
+    a.sequence = 0
+    assert s.offer(a, 300)?
+    assert s.current(2600) == .Some(a)
+}

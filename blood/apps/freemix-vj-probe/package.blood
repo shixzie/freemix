@@ -5,6 +5,7 @@ Package {
     entry: "freemix_vj_probe.main"
     ffi: Ffi {}
     deps: [
+        Dep { name: "freemix.network", caps: [.Fs] }
         Dep { name: "freemix.types" }
         Dep { name: "freemix.clip_deck" }
         Dep { name: "freemix.playback" }

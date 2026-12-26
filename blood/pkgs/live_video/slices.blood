@@ -1,0 +1,71 @@
+namespace freemix.live_video
+
+/// Destination pixel edges, clockwise from top left. Flip the cropped
+/// source on its own axes before rotating clockwise in quarter turns.
+@derive(Copy)
+pub struct OutputSlice {
+    pub crop: freemix.video.CropRect
+    pub corners: [(u32, u32); 4]
+    pub flip_x: bool = false
+    pub flip_y: bool = false
+    pub turns: u32 = 0
+}
+
+priv fn slice_point(p: (u32, u32), w: u32, h: u32) -> freemix.virtualset.NormalizedPoint {
+    let (x, y) = p
+    freemix.virtualset.NormalizedPoint.new(x.to_f32() / w.to_f32(), y.to_f32() / h.to_f32())
+}
+
+@inline(always)
+priv fn slice_index(t: f32, size: u32) -> u32 {
+    // unmap_uv admits a small tolerance at the edges.
+    if t <= 0.0 { return 0 }
+    if t >= 1.0 { return size - 1 }
+    (t * size.to_f32()).to_u32()
+}
+
+/// Offline nearest-neighbour sampling at destination pixel centres. Copy all
+/// four channels verbatim; pixels outside the quad stay transparent black.
+pub fn OutputSlice.render(s: OutputSlice, src: freemix.video.FrameBuffer, w: u32, h: u32)
+    -> freemix.video.FrameBuffer fails { VideoError } {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || s.turns > 3
+        || src.width > 8192 || src.height > 8192 || src.stride < src.row_bytes()
+        || src.stride > freemix.video.MAX_FRAME_BYTES || src.byte_len() != src.pixels.len()
+        || s.crop.clamp_to(src.width, src.height) != .Some(s.crop) {
+        fail VideoError.InvalidCanvas
+    }
+    let c = s.corners
+    let points = freemix.virtualset.NormalizedCorners.new(
+        slice_point(c[0], w, h), slice_point(c[1], w, h),
+        slice_point(c[2], w, h), slice_point(c[3], w, h),
+    )
+    let plane = freemix.virtualset.NormalizedPlane.new(points)
+    let a0 = points.top_left
+    let a1 = points.top_right
+    let a2 = points.bottom_right
+    if !plane.is_valid() || (a1.x - a0.x) * (a2.y - a0.y) <= (a1.y - a0.y) * (a2.x - a0.x) {
+        fail VideoError.InvalidCanvas
+    }
+    let map = plane.homography()
+    let out = freemix.video.FrameBuffer.packed(w, h) catch { _ => fail VideoError.InvalidCanvas }
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let p = freemix.virtualset.NormalizedPoint.new(
+                (x.to_f32() + 0.5) / w.to_f32(), (y.to_f32() + 0.5) / h.to_f32(),
+            )
+            let .Some(uv) = map.unmap_uv(p) else { continue }
+            let (u, v) = uv
+            let (a, b) = match s.turns {
+                0 => (u, v)
+                1 => (v, 1.0 - u)
+                2 => (1.0 - u, 1.0 - v)
+                _ => (1.0 - v, u)
+            }
+            let sx = s.crop.x + slice_index(if s.flip_x { 1.0 - a } else { a }, s.crop.width)
+            let sy = s.crop.y + slice_index(if s.flip_y { 1.0 - b } else { b }, s.crop.height)
+            let .Some(pixel) = src.pixel(sx, sy) else { fail VideoError.InvalidCanvas }
+            out.set_pixel(x.to_u32(), y.to_u32(), pixel)
+        }
+    }
+    out
+}

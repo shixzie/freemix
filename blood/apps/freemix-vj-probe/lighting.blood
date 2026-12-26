@@ -1,0 +1,39 @@
+namespace freemix_vj_probe
+
+priv fn lighting_probe() -> str fails { ProbeError } {
+    let art = freemix.network.ArtDmx {
+        sequence: 255, physical: 0,
+        levels: freemix.network.DmxLevels { universe: 257, slots: fixture_slots()? }
+    }
+    let wire = art.encode() catch { _ => fail ProbeError { why: "ArtDmx encode" } }
+    let decoded = freemix.network.ArtDmx.parse(wire.view_of()) catch { _ => fail ProbeError { why: "ArtDmx decode" } }
+    if decoded != art || !freemix.network.art_dmx_follows(decoded.sequence, 1) {
+        fail ProbeError { why: "ArtDmx levels or wrap" }
+    }
+    let data = freemix.network.SacnData {
+        cid: [1, 2, 3, 4, 5, 6, 71, 8, 137, 10, 11, 12, 13, 14, 15, 16],
+        source: "FreeMix", sequence: 0, priority: 120, levels: decoded.levels.clone()
+    }
+    let bytes = data.encode() catch { _ => fail ProbeError { why: "sACN encode" } }
+    let live = freemix.network.SacnData.parse(bytes.view_of()) catch { _ => fail ProbeError { why: "sACN decode" } }
+    if live.levels.channel(1) != .Some(200) || live.levels.channel(512) != .Some(40) {
+        fail ProbeError { why: "first or last mapped lighting channel changed" }
+    }
+    let standby = live.clone()
+    standby.cid[0] = 2
+    standby.priority = 100
+    standby.levels.slots[3] = 99
+    let sources = freemix.network.SacnSources.new(257) catch { _ => fail ProbeError { why: "universe" } }
+    let first = sources.offer(live, 0) catch { _ => fail ProbeError { why: "primary" } }
+    let second = sources.offer(standby, 500) catch { _ => fail ProbeError { why: "standby" } }
+    if !first || !second || sources.current(2499) != .Some(data) || sources.current(2500) != .Some(standby) ||
+        sources.current(3000) is .Some(_) {
+        fail ProbeError { why: "sACN priority or timeout" }
+    }
+    "lighting universe=${live.levels.universe} slots=${live.levels.slots.len()} artdmx=${wire.len()} sacn=${bytes.len()} priority=120->100->lost\n"
+}
+
+test "vj lighting offline diagnostic" {
+    let args: Vec<str> = ["lighting"]
+    assert diagnostic(args.view_of())? == "lighting universe=257 slots=512 artdmx=530 sacn=638 priority=120->100->lost\n"
+}

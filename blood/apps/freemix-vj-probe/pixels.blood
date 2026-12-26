@@ -1,0 +1,36 @@
+namespace freemix_vj_probe
+
+priv fn fixture_slots() -> Vec<u8> fails { ProbeError } {
+    let picture = freemix.video.FrameBuffer {
+        width: 2, height: 1, stride: 8,
+        pixels: [200, 40, 80, 255, 0, 255, 0, 128],
+    }
+    let patch: Vec<freemix.video.LightingPixel> = [
+        freemix.video.LightingPixel { rect: freemix.video.CropRect.new(0, 0, 1, 1), slot: 1, order: .Rgb },
+        freemix.video.LightingPixel { rect: freemix.video.CropRect.new(1, 0, 1, 1), slot: 4, order: .Grb },
+        freemix.video.LightingPixel { rect: freemix.video.CropRect.new(0, 0, 2, 1), slot: 509, order: .Rgbw },
+    ]
+    let slots = freemix.video.lighting_pixels(picture, patch) catch {
+        _ => fail ProbeError { why: "lighting pixel map rejected" }
+    }
+    let expected = Vec.filled(512, 0u8)
+    expected[0] = 200
+    expected[1] = 40
+    expected[2] = 80
+    expected[3] = 128
+    expected[508] = 60
+    expected[509] = 44
+    expected[511] = 40
+    if slots != expected { fail ProbeError { why: "unexpected lighting universe" } }
+    slots
+}
+
+priv fn pixels_probe() -> str fails { ProbeError } {
+    let slots = fixture_slots()?
+    "pixels slots=${slots.len()} rgb=${slots[0]},${slots[1]},${slots[2]} grb=${slots[3]},${slots[4]},${slots[5]} rgbw=${slots[508]},${slots[509]},${slots[510]},${slots[511]}\n"
+}
+
+test "lighting pixels diagnostic checks all 512 slots" {
+    let args: Vec<str> = ["pixels"]
+    assert diagnostic(args)? == "pixels slots=512 rgb=200,40,80 grb=128,0,0 rgbw=60,44,0,40\n"
+}

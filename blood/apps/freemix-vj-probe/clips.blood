@@ -40,7 +40,7 @@ priv fn mov_program(deck: freemix.clip_deck.Deck, a: freemix.live_source.LoadedM
     }
     // A to B, then back to a half mix until the moment B is released.
     let fade = if t <= 16 { t } else if t < 24 { 32 - t } else if t < 48 { 8 } else { 0 }
-    plan.render(at, assets, 32, 16, fade.to_u32(), 16) catch { _ => fail ProbeError { why: "MOV render failed at ${t}" } }
+    plan.render(at, assets, a.images[0].width, a.images[0].height, fade.to_u32(), 16) catch { _ => fail ProbeError { why: "MOV render failed at ${t}" } }
 }
 
 priv fn run_deck(a: freemix.live_source.LoadedMov, b: freemix.live_source.LoadedMov) -> Vec<u8> fails { ProbeError } {
@@ -48,8 +48,8 @@ priv fn run_deck(a: freemix.live_source.LoadedMov, b: freemix.live_source.Loaded
     mount_mov(mut deck, a, 0)?
     mount_mov(mut deck, b, 1)?
     let press = deck.launch(.Column(0), freemix.playback.ScheduleCoordinate.new(0)) catch { _ => fail ProbeError { why: "MOV launch refused" } }
-    // Stage all 60 pictures (120 KiB). A refused workload emits no partial raster.
-    let program: Vec<u8> = Vec.with_capacity(60 * 2048)
+    // Stage all 60 pictures (at most 13,824,000 bytes) before emitting any.
+    let program: Vec<u8> = Vec.with_capacity(60 * a.images[0].pixels.len())
     for t in 0..60 {
         let at = freemix.playback.ScheduleCoordinate.new(t)
         if t == 12 {
@@ -65,15 +65,18 @@ priv fn run_deck(a: freemix.live_source.LoadedMov, b: freemix.live_source.Loaded
     program
 }
 
-priv fn clips(a: str, b: str) -> Vec<u8>
+priv fn clips(a: str, b: str, normalize: bool) -> Vec<u8>
     needs { freemix.live_source.OfflineMovies } fails { ProbeError } {
-    let (left, right) = freemix.live_source.OfflineMovies.load_pair(a, b) catch { e => fail ProbeError { why: e.why.clone() } }
+    let (left, right) = try {
+        if normalize { freemix.live_source.OfflineMovies.prepare_pair(a, b)? }
+        else { freemix.live_source.OfflineMovies.load_pair(a, b)? }
+    } catch { e => fail ProbeError { why: e.why.clone() } }
     run_deck(left, right)?
 }
 
-priv fn play_clips(a: str, b: str) -> u8
+priv fn play_clips(a: str, b: str, normalize: bool) -> u8
     needs { freemix.live_source.OfflineMovies, std.sys.Stdio } {
-    match (try clips(a, b)) {
+    match (try clips(a, b, normalize)) {
         .Ok(data) => if (try std.sys.Stdio.write_out(data.view_of())).is_ok() { 0 } else { 1 }
         .Err(e) => {
             std.sys.Stdio.eprintln(e.why)

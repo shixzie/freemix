@@ -29,8 +29,10 @@ priv struct MovReport { streams: Vec<MovTrack>, packets: Vec<MovPacket> }
 priv struct PreparedMov {
     clip: Clip
     id: freemix.playback.ClipId
-    hashes: Vec<str>
+    frames: MovieFrames
 }
+
+priv enum MovieFrames { Exact(Vec<str>), Normalized }
 
 priv fn admit_mov(report: MovReport) -> Vec<str> fails { MovError } {
     if report.streams.len() != 1 { fail MovError { why: "expected one MOV video stream" } }
@@ -81,7 +83,7 @@ priv fn prepare_mov(path: str, id: u64) -> PreparedMov needs { std.sys.Fs, std.s
     let clip = Clip { path: path.clone(), original: .Some(stat) }
     let hashes = inspect_mov(path)?
     clip.verify_asset(false) catch { _ => fail MovError { why: "MOV changed during inspection" } }
-    PreparedMov { clip, hashes, id: freemix.playback.ClipId.new(id) }
+    PreparedMov { clip, frames: .Exact(move hashes), id: freemix.playback.ClipId.new(id) }
 }
 
 pub struct LoadedMov {
@@ -104,35 +106,50 @@ priv fn verify_rgb(data: [u8], hash: str, i: u64) fails { MovError } {
     if hash != "SHA256:${digest}" { fail MovError { why: "decoded RGB differs from MOV packet ${i}" } }
 }
 
-priv fn checked_image(image: freemix.types.RawVideo, i: u64, hash: str) -> freemix.video.FrameBuffer fails { MovError } {
+priv fn packed_picture(image: freemix.types.RawVideo, i: u64, canvas: Canvas) -> freemix.video.FrameBuffer fails { MovError } {
     let fmt = image.format
-    if fmt.dims.width != 32 || fmt.dims.height != 16 || fmt.pixel != .Rgba8 || fmt.rate != freemix.types.FPS_2997 {
+    if fmt.dims.width != canvas.width || fmt.dims.height != canvas.height || fmt.pixel != .Rgba8 || fmt.rate != canvas.rate {
         fail MovError { why: "bad decoded format at ${i}" }
     }
     let pts = fmt.rate.pts_ns(i)
     if image.pts_ns != pts || image.duration_ns != (fmt.rate.pts_ns(i + 1) - pts).to_u64() {
         fail MovError { why: "bad decoded PTS at ${i}" }
     }
-    if image.data.len() != 2048 { fail MovError { why: "incomplete decoded picture at ${i}" } }
-    verify_rgb(image.data, hash, i)?
-    freemix.video.FrameBuffer { width: 32, height: 16, stride: 128, pixels: image.data.clone() }
+    let stride = canvas.width * 4
+    if image.data.len() != stride * canvas.height { fail MovError { why: "incomplete decoded picture at ${i}" } }
+    freemix.video.FrameBuffer { width: canvas.width.to_u32(), height: canvas.height.to_u32(), stride, pixels: image.data.clone() }
 }
 
-priv fn collect_mov(reader: u64, hashes: [str]) -> Vec<freemix.video.FrameBuffer>
+priv const EXACT_CANVAS: Canvas = Canvas { width: 32, height: 16, rate: freemix.types.FPS_2997 }
+
+priv fn checked_image(image: freemix.types.RawVideo, i: u64, hash: str) -> freemix.video.FrameBuffer fails { MovError } {
+    let picture = packed_picture(image, i, EXACT_CANVAS)?
+    verify_rgb(image.data, hash, i)?
+    picture
+}
+
+priv fn collect_mov(reader: u64, frames: MovieFrames) -> Vec<freemix.video.FrameBuffer>
     needs { Sources, std.sys.Clock } fails { MovError } {
     let images: Vec<freemix.video.FrameBuffer> = []
-    let count = hashes.len()
+    let count = match frames { .Exact(hashes) => hashes.len(), .Normalized => NORMAL_LIMIT }
     let start = std.sys.Clock.now()
     while std.sys.Clock.now() - start < 10_000_000_000 {
         Sources.poll(10)
         let block = Sources.read(reader, 0) catch { _ => fail MovError { why: "MOV read failed" } }
         if block.state == .Buffering { continue }
-        if block.state == .Ended && images.len() == count { return images }
+        if block.state == .Ended {
+            if frames is .Normalized && images.len() >= 4 { return images }
+            if images.len() == count { return images }
+            fail MovError { why: "insufficient decoded pictures: ${images.len()}" }
+        }
         if block.state != .Playing || images.len() >= count {
             fail MovError { why: "unexpected MOV state ${block.state} after ${images.len()} of ${count} pictures" }
         }
         let .Some(image) = block.image else { fail MovError { why: "missing decoded picture" } }
-        let next = checked_image(image, images.len(), hashes[images.len()])?
+        let next = match frames {
+            .Exact(hashes) => checked_image(image, images.len(), hashes[images.len()])?
+            .Normalized => packed_picture(image, images.len(), NORMAL_CANVAS)?
+        }
         images.push(move next)
     }
     fail MovError { why: "MOV decode timed out" }
@@ -140,18 +157,21 @@ priv fn collect_mov(reader: u64, hashes: [str]) -> Vec<freemix.video.FrameBuffer
 
 priv fn decode_mov(prepared: PreparedMov) -> LoadedMov
     needs { Sources, std.sys.Clock, std.sys.Fs } fails { MovError } {
-    let canvas = Canvas { width: 32, height: 16, rate: freemix.types.FPS_2997 }
+    let canvas = match prepared.frames { .Exact(_) => EXACT_CANVAS, .Normalized => NORMAL_CANVAS }
+    prepared.clip.verify_asset(false) catch { _ => fail MovError { why: "MOV changed before decode" } }
     let spec = SourceSpec {
         input: .Clips { clips: [prepared.clip.clone()], repeat: false },
         video: .Some(canvas), require_video: true, buffer_frames: 2, retries: 0,
     }
     let reader = Sources.open(spec) catch { _ => fail MovError { why: "MOV open failed" } }
-    let result = try collect_mov(reader, prepared.hashes)
+    let result = try collect_mov(reader, prepared.frames)
     Sources.close(reader) catch { _ => fail MovError { why: "MOV close failed" } }
     prepared.clip.verify_asset(false) catch { _ => fail MovError { why: "MOV changed during decode" } }
-    let media = freemix.playback.PlaybackClip.encoded(prepared.id, prepared.clip.path, prepared.hashes.len()) catch { _ => fail MovError { why: "invalid decoded clip" } }
     match result {
-        .Ok(images) => LoadedMov { media, images: move images }
+        .Ok(images) => {
+            let media = freemix.playback.PlaybackClip.encoded(prepared.id, prepared.clip.path, images.len()) catch { _ => fail MovError { why: "invalid decoded clip" } }
+            LoadedMov { media, images: move images }
+        }
         .Err(e) => fail e
     }
 }
@@ -160,6 +180,20 @@ priv fn decode_mov(prepared: PreparedMov) -> LoadedMov
 /// The returned pictures stay valid after the child table has closed.
 pub service OfflineMovies {
     fn load_pair(a: str, b: str) -> (LoadedMov, LoadedMov) fails { MovError }
+    fn prepare_pair(a: str, b: str) -> (LoadedMov, LoadedMov) fails { MovError }
+}
+
+priv fn decode_pair(first: PreparedMov, second: PreparedMov) -> (LoadedMov, LoadedMov)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, FileBirths }
+    fails { MovError } {
+    provide { freemix.process.Processes.Posix } {
+        provide { Sources.Ffmpeg } {
+            let left = decode_mov(first)?
+            let right = decode_mov(second)?
+            first.clip.verify_asset(false) catch { _ => fail MovError { why: "first clip changed while preparing pair" } }
+            (move left, move right)
+        }
+    }
 }
 
 pub layer OfflineMovies.Local: OfflineMovies needs {
@@ -169,13 +203,13 @@ pub layer OfflineMovies.Local: OfflineMovies needs {
     fn load_pair(a: str, b: str) -> (LoadedMov, LoadedMov) fails { MovError } {
         let first = prepare_mov(a, 101)?
         let second = prepare_mov(b, 102)?
-        provide { freemix.process.Processes.Posix } {
-            provide { Sources.Ffmpeg } {
-                let left = decode_mov(first)?
-                let right = decode_mov(second)?
-                (move left, move right)
-            }
-        }
+        decode_pair(first, second)?
+    }
+
+    fn prepare_pair(a: str, b: str) -> (LoadedMov, LoadedMov) fails { MovError } {
+        let first = normalized_clip(a, 101)?
+        let second = normalized_clip(b, 102)?
+        decode_pair(first, second)?
     }
 }
 

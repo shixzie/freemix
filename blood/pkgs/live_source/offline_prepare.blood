@@ -1,0 +1,55 @@
+namespace freemix.live_source
+
+// The normalized index belongs to the reader's output clock. The source's
+// packet count cannot predict it: fps can repeat or discard pictures.
+priv const NORMAL_CANVAS: Canvas = Canvas { width: 320, height: 180, rate: freemix.types.FPS_2997 }
+priv const NORMAL_LIMIT: u64 = 90
+priv const PREPARE_BYTES: u64 = 32 * 1024 * 1024
+
+priv fn prepare_codec(name: str, format: str, codec: str) -> bool {
+    if format == "matroska,webm" { return name.ends_with(".webm") && codec == "vp9" }
+    if format != "mov,mp4,m4a,3gp,3g2,mj2" { return false }
+    (name.ends_with(".mp4") && codec == "h264") || (name.ends_with(".mov") && codec == "prores")
+}
+
+priv fn check_normal_track(name: str, report: freemix.codec.MediaProbe) fails { MovError } {
+    let video = false
+    for stream in report.streams {
+        if stream.kind != .Video { continue }
+        if video || stream.attached_picture || !prepare_codec(name, report.format.name, stream.codec_name ?? "") {
+            fail MovError { why: "expected one H.264 MP4, VP9 WebM or ProRes MOV video track" }
+        }
+        let w = stream.width ?? 0
+        let h = stream.height ?? 0
+        let sar = stream.sample_aspect_ratio ?? "1:1"
+        if w == 0 || h == 0 || w > 4096 || h > 2160 || (sar != "1:1" && sar != "0:1") {
+            fail MovError { why: "expected square pixels and at most 4096x2160" }
+        }
+        // Leave one frame of headroom for container rounding. The actual
+        // decoded count is checked through end of stream, never truncated.
+        let seconds = std.num.parse_f64(stream.duration ?? (report.format.duration ?? "")) ?? 0.0
+        if !(seconds > 0.0 && seconds <= 3.04) { fail MovError { why: "missing or excessive clip duration" } }
+        video = true
+    }
+    if !video { fail MovError { why: "no video track" } }
+}
+
+priv fn normalized_clip(path: str, id: u64) -> PreparedMov
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, FileBirths } fails { MovError } {
+    if !clean(path, 4096) || path.contains("://") || path.contains("%") {
+        fail MovError { why: "expected one local file" }
+    }
+    let name = std.text.ascii_lower_str(path)
+    if !name.ends_with(".mp4") && !name.ends_with(".webm") && !name.ends_with(".mov") {
+        fail MovError { why: "expected .mp4, .webm or .mov" }
+    }
+    let stat = std.sys.Fs.lstat(path) catch { _ => fail MovError { why: "missing local clip" } }
+    if stat.kind != .File || stat.len == 0 || stat.len > PREPARE_BYTES {
+        fail MovError { why: "expected a regular file of 1..33554432 bytes" }
+    }
+    let clip = Clip { path: path.clone(), original: .Some(stat), birth: FileBirths.of(path, stat) }
+    let info = inspect_clip(path) catch { _ => fail MovError { why: "cannot inspect local clip" } }
+    check_normal_track(name, info)?
+    clip.verify_asset(false) catch { _ => fail MovError { why: "clip changed during inspection" } }
+    PreparedMov { clip, frames: .Normalized, id: freemix.playback.ClipId.new(id) }
+}
