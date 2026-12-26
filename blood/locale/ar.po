@@ -9920,3 +9920,7 @@ msgstr "لا يمكن للمزيج أن يعرض نفسه"
 msgctxt "studio.62510a5bdded"
 msgid "This project was not opened or changed: replay.sources lists input {input}, which shows the replay. A camera of the replay may not show the replay: not as a copy, in a scene or as a key input."
 msgstr "لم يُفتح هذا المشروع ولم يتغيّر: يتضمن replay.sources المدخل {input} الذي يعرض الإعادة. لا يجوز لكاميرا الإعادة أن تعرض الإعادة: لا كنسخة ولا في مشهد ولا كمدخل مفتاح."
+
+msgctxt "web.7c904dd1c62d"
+msgid "Sound does not get through"
+msgstr "الصوت لا يصل"

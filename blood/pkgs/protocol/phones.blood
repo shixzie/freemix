@@ -4,6 +4,8 @@ namespace freemix.protocol
 // Nothing here moves the project revision: a call belongs to the moment, not to the show.
 
 pub const MAX_PHONE_CALLS: u64 = 64
+/// Of them with a picture. A daemon has eight calls at once, and more than this would not fit in a line.
+pub const MAX_PHONE_PICTURES: u64 = 16
 pub const MAX_PHONE_EVENTS: u64 = 128
 pub const MAX_PHONE_TARGET: u64 = 200
 pub const MAX_PHONE_DIGITS: u64 = 32
@@ -80,6 +82,29 @@ pub struct PhoneCallRow {
     pub jitter_ms: u64 = 0
     /// What the other side says it lost of ours, of 1000.
     pub their_loss: u64 = 0
+    /// Only of a call with a picture.
+    @std.Json(omit_empty: true) pub picture: Option<PhonePicture> = .None
+}
+
+/// The pictures of a call with a daemon that runs with `--sip-video`.
+@derive(Eq, Show, std.Json)
+pub struct PhonePicture {
+    /// h264 or vp8.
+    pub codec: str
+    /// Theirs comes, and ours goes.
+    pub comes: bool = false
+    pub goes: bool = false
+    /// Packets.
+    pub received: u64 = 0
+    pub sent: u64 = 0
+    pub lost: i64 = 0
+    /// What they say they lost of ours, of 1000, and how often something was sent once more.
+    pub their_loss: u64 = 0
+    pub resent: u64 = 0
+    /// How often we asked for a whole picture.
+    pub starts: u64 = 0
+    /// What their line carries, about.
+    pub bps: u64 = 0
 }
 
 @derive(Eq, Show, std.Json)
@@ -150,9 +175,13 @@ pub fn PhoneMessage.validate(m: PhoneMessage) fails { WireError } {
     validate_request_id(m.request_id)?
     if !statistics_token(m.registration, 16) { fail bad_phone("registration") }
     if m.calls.len() > MAX_PHONE_CALLS || m.events.len() > MAX_PHONE_EVENTS { fail bad_phone("calls") }
+    let pictures: u64 = 0
+    for c in m.calls { if c.picture is .Some(_) { pictures += 1 } }
+    if pictures > MAX_PHONE_PICTURES { fail bad_phone("calls") }
     for c in m.calls {
         if c.call == 0 || !statistics_token(c.state, 16) || !statistics_token(c.input, 16) || (!c.codec.is_empty() && !statistics_token(c.codec, 8)) ||
             (!c.digits.is_empty() && !valid_phone_digits(c.digits)) || !printable(c.name, MAX_PHONE_TEXT) || !printable(c.number, MAX_PHONE_TEXT) { fail bad_phone("calls") }
+        if c.picture is .Some(p) && !statistics_token(p.codec, 8) { fail bad_phone("calls") }
     }
     for e in m.events { if !statistics_token(e.event, 20) || !printable(e.detail, 40) { fail bad_phone("events") } }
 }

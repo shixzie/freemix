@@ -18,12 +18,8 @@ def check(name, good, detail=""):
 def free_port(count=1):
     """An even UDP port with `count` free ones from it, and free on TCP."""
     while True:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-        s.close()
-        if port % 2 or port + count > 65000 or port < 10000:
-            continue
+        # Below the range from which the system gives ports to outgoing connections, or one of those gets in between.
+        port = random.SystemRandom().randrange(20000, 32000 - count, 2)
         held = []
         try:
             for n in range(count):
@@ -296,9 +292,14 @@ ctrl_tcp_listen 127.0.0.1:%d
             open(self.folder + "/config", "a").write("sip_certificate %s/own.pem\n" % self.folder)
         if dtls:
             open(self.folder + "/config", "a").write("module dtls_srtp.so\n%s" % ("rtcp_mux yes\n" if dtls == "mux" else ""))
+        open(self.folder + "/config", "a").write(self.also())
         self.inside = inside
         super().__init__(name, ["baresip", "-f", self.folder, "-v"], without_ipv6(), inside)
         self.wait("start", 10, lambda l: "baresip is ready" in l)
+
+    def also(self):
+        """More lines for its configuration."""
+        return ""
 
     def do(self, command, params=""):
         body = json.dumps({"command": command, "params": params, "token": "t"})

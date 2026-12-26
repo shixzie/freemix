@@ -12,8 +12,6 @@ priv const DOWN_EDGE_HZ: f32 = 3_600.0
 priv const BACK_START: u64 = 480
 priv const BACK_MOST: u64 = 2_400
 priv const RTCP_EVERY_MS: u64 = 5_000
-/// An encrypted caller who was quiet for this long may come from another place.
-priv const MOVED_MS: u64 = 1_000
 /// While they send only, a router between us forgets the way to them unless something goes there.
 priv const OPEN_EVERY_MS: u64 = 15_000
 priv const MAX_PRESSED: u64 = 32
@@ -86,9 +84,7 @@ pub struct SipFrame {
 
 pub struct SipLine {
     priv media: SipMedia
-    /// Where signalling comes from: behind a router its SDP is mistaken about the address.
-    priv peer: std.sys.SocketAddr
-    priv from: Option<std.sys.SocketAddr> = .None
+    priv path: SipPath
     priv source: Option<u32> = .None
     priv reception: freemix.network.RtpReception
     priv play: SipPlayout
@@ -101,7 +97,6 @@ pub struct SipLine {
     priv send_ms: u64
     priv began: bool = false
     priv rtcp_ms: u64
-    priv heard_ms: u64
     priv octets: u32 = 0
     /// The digit going out, how many packets of it did, and those waiting.
     priv pressed: Vec<u8> = []
@@ -113,25 +108,22 @@ pub struct SipLine {
     priv frames_in: Vec<SipFrame> = []
     priv frames_out: Vec<(u64, Vec<u8>)> = []
     priv stats: SipLineStats = SipLineStats {}
-    priv guard: Option<SipGuard> = .None
-    /// With DTLS the keys come from here instead: for the sound, and for reports when they have a port of their own.
-    priv shakes: Vec<SipShake> = []
-    priv replies: Vec<SipDatagram> = []
     priv open_ms: u64 = 0
 }
+
+priv fn sound_route(m: SipMedia) -> SipRoute { SipRoute { at: m.at, keys: m.keys, dtls: m.dtls, mux: m.mux } }
 
 /// `random` is at least 10 bytes.
 pub fn SipLine.new(media: SipMedia, peer: std.sys.SocketAddr, random: [u8], now_ms: u64) -> SipLine requires random.len >= 10 {
     SipLine {
-        media, peer, reception: freemix.network.RtpReception.new(0, media.codec.clock().to_u32()), play: SipPlayout.new(), down: SipDown.new(),
+        media, path: SipPath { route: sound_route(media), peer, heard_ms: now_ms }, reception: freemix.network.RtpReception.new(0, media.codec.clock().to_u32()), play: SipPlayout.new(), down: SipDown.new(),
         ssrc: std.bytes.load_u32_be(random, 0), sequence: std.bytes.load_u16_be(random, 4) >> 1, stamp: std.bytes.load_u32_be(random, 6),
-        send_ms: now_ms, rtcp_ms: now_ms + 1_000, heard_ms: now_ms,
+        send_ms: now_ms, rtcp_ms: now_ms + 1_000,
     }
 }
 
 /// The call was agreed anew: on hold, back, or to another place.
 pub fn SipLine.change(mut l: SipLine, media: SipMedia, now_ms: u64) {
-    if l.media.at != media.at { l.from = .None }
     if media.sends && !l.media.sends { l.play.reset() }
     if media.codec != l.media.codec {
         l.source = .None
@@ -139,7 +131,7 @@ pub fn SipLine.change(mut l: SipLine, media: SipMedia, now_ms: u64) {
         l.frames_out = []
     }
     l.media = media
-    l.heard_ms = now_ms
+    path_change(mut l.path, sound_route(media), now_ms)
 }
 
 /// What is left of their sound is not played: it belongs to a time that is over.
@@ -148,69 +140,14 @@ pub fn SipLine.drop_sound(mut l: SipLine) {
     l.frames_in = []
 }
 
-/// The keys of this call. Those of a direction that did not change go on, for a key must never start over.
-/// Without them a line whose media says that it is encrypted is silent both ways.
-pub fn SipLine.lock(mut l: SipLine, ours: SipKeys, theirs: SipKeys) {
-    let .Some(back) = keys_context(theirs) else { return }
-    match l.guard.take() {
-        .Some(g) => { l.guard = .Some(SipGuard { out: g.out, back }) }
-        .None => { if keys_context(ours) is .Some(out) { l.guard = .Some(SipGuard { out, back }) } }
-    }
-}
+/// The keys of this call. Without them a line whose media says that it is encrypted is silent both ways.
+pub fn SipLine.lock(mut l: SipLine, ours: SipKeys, theirs: SipKeys) { path_lock(mut l.path, ours, theirs) }
 
 /// The certificate that they will show. Keys that are in use go on until there are others.
-pub fn SipLine.expect(mut l: SipLine, identity: freemix.network.DtlsIdentity, print: freemix.network.WebrtcFingerprint, seed: [u8]) {
-    if l.shakes.is_empty() {
-        for port in 0..2u8 {
-            let own = seed.to_vec()
-            own.push(port)
-            l.shakes.push(shake_new(identity, print, own.view_of()))
-        }
-        return
-    }
-    for k in 0..l.shakes.len() { shake_expect(mut l.shakes[k], print) }
-}
+pub fn SipLine.expect(mut l: SipLine, identity: freemix.network.DtlsIdentity, print: freemix.network.WebrtcFingerprint, seed: [u8]) { path_expect(mut l.path, identity, print, seed) }
 
 /// Whether there are keys for what the call agreed.
-pub fn SipLine.locked(l: SipLine) -> bool { if l.media.dtls { !l.shakes.is_empty() && l.shakes[0].guard is .Some(_) } else { l.guard is .Some(_) } }
-
-priv fn line_shake(mut l: SipLine, now_ms: u64, from: std.sys.SocketAddr, bytes: [u8], rtcp: bool) {
-    let k: u64 = if rtcp { 1 } else { 0 }
-    if l.shakes.len() <= k { return }
-    let (answers, done) = shake_take(mut l.shakes[k], now_ms, from, bytes)
-    // Whoever has the right certificate is them, wherever the router has put them.
-    if done && !rtcp { l.from = .Some(from) }
-    for bytes in answers { l.replies.push(SipDatagram { rtcp, to: from, bytes: bytes.clone() }) }
-}
-
-priv fn line_guard(mut l: SipLine, rtcp: bool) -> Option<SipGuard> {
-    if !l.media.dtls { return l.guard.take() }
-    let k: u64 = if rtcp && !l.media.mux { 1 } else { 0 }
-    if l.shakes.len() <= k { return .None }
-    l.shakes[k].guard.take()
-}
-
-priv fn line_guarded(mut l: SipLine, rtcp: bool, move g: SipGuard) {
-    let k: u64 = if rtcp && !l.media.mux { 1 } else { 0 }
-    if l.media.dtls { l.shakes[k].guard = .Some(move g) } else { l.guard = .Some(move g) }
-}
-
-/// The packet without its encryption, or as it is when there is none to be. `.None` when it is not from them.
-priv fn line_open(mut l: SipLine, bytes: [u8], rtcp: bool) -> Option<Vec<u8>> {
-    if l.media.keys == 0 { return .Some(bytes.to_vec()) }
-    let g = line_guard(mut l, rtcp)?
-    let got = if rtcp { try g.back.unprotect_rtcp(bytes) } else { try g.back.unprotect(bytes) }
-    line_guarded(mut l, rtcp, move g)
-    got.ok()
-}
-
-priv fn line_seal(mut l: SipLine, bytes: Vec<u8>, rtcp: bool) -> Option<Vec<u8>> {
-    if l.media.keys == 0 { return .Some(bytes.clone()) }
-    let g = line_guard(mut l, rtcp)?
-    let got = if rtcp { try g.out.protect_rtcp(bytes.view_of()) } else { try g.out.protect(bytes.view_of()) }
-    line_guarded(mut l, rtcp, move g)
-    got.ok()
-}
+pub fn SipLine.locked(l: SipLine) -> bool { path_locked(l.path) }
 
 pub fn SipLine.media(l: SipLine) -> SipMedia { l.media }
 
@@ -221,46 +158,29 @@ pub fn SipLine.stats(l: SipLine) -> SipLineStats {
 }
 
 /// How long nothing came although they should be sending.
-pub fn SipLine.silent_ms(l: SipLine, now_ms: u64) -> u64 { if l.media.sends { now_ms.saturating_sub(l.heard_ms) } else { 0 } }
+pub fn SipLine.silent_ms(l: SipLine, now_ms: u64) -> u64 { if l.media.sends { now_ms.saturating_sub(l.path.heard_ms) } else { 0 } }
 
 /// How long nothing came, whether it should or not.
-pub fn SipLine.quiet_ms(l: SipLine, now_ms: u64) -> u64 { now_ms.saturating_sub(l.heard_ms) }
+pub fn SipLine.quiet_ms(l: SipLine, now_ms: u64) -> u64 { now_ms.saturating_sub(l.path.heard_ms) }
 
 pub fn SipLine.take_digits(mut l: SipLine) -> Vec<str> { std.mem.replace(mut l.digits, []) }
 
-/// The first sender with the address of the SDP or of the signalling counts, and nobody after it: behind a router
-/// the port is another than the SDP says. Two may still take over: the very place that the SDP names, and, in an
-/// encrypted call, whoever has its keys, once the old place is quiet, for then the router has moved them.
-priv fn line_knows(l: SipLine, from: std.sys.SocketAddr, now_ms: u64) -> bool {
-    match l.from {
-        .Some(known) => known == from || from == l.media.at || (l.media.keys > 0 && now_ms > l.heard_ms + MOVED_MS),
-        // A handshake costs us much, so strangers get none.
-        .None if l.media.keys > 0 && !l.media.dtls => true,
-        .None => sip_same_host(from, l.media.at) || sip_same_host(from, l.peer),
-    }
-}
-
 /// One datagram on the call's port for sound.
 pub fn SipLine.packet(mut l: SipLine, now_ms: u64, from: std.sys.SocketAddr, bytes: [u8]) {
-    // Only to keep a router's way open.
-    if bytes.is_empty() { return }
-    // The place first: whoever is not at it costs no more than this.
-    if !line_knows(l, from, now_ms) {
-        l.stats.foreign += 1
-        return
-    }
-    if l.media.dtls && shake_is(bytes) { return line_shake(mut l, now_ms, from, bytes, false) }
-    if l.media.mux && bytes.len > 1 && bytes[1] >= 192 && bytes[1] <= 223 { return l.report(now_ms, from, bytes) }
-    let .Some(plain) = line_open(mut l, bytes, false) else {
-        l.stats.foreign += 1
-        return
+    let plain: Vec<u8> = match path_take(mut l.path, now_ms, from, bytes, false) {
+        .Stream { plain } => plain.clone(),
+        .Report { plain } => return line_told(mut l, now_ms, plain.view_of()),
+        .Nothing => return,
+        .Foreign => {
+            l.stats.foreign += 1
+            return
+        }
     }
     let packet = freemix.network.RtpPacket.parse(plain.view_of()) catch { _ => {
         l.stats.foreign += 1
         return
     } }
-    l.from = .Some(from)
-    l.heard_ms = now_ms
+    path_heard(mut l.path, now_ms, from)
     if l.source != .Some(packet.ssrc) {
         l.source = .Some(packet.ssrc)
         l.reception = freemix.network.RtpReception.new(packet.ssrc, l.media.codec.clock().to_u32())
@@ -298,10 +218,12 @@ pub fn SipLine.packet(mut l: SipLine, now_ms: u64, from: std.sys.SocketAddr, byt
 
 /// One datagram on the port after it.
 pub fn SipLine.report(mut l: SipLine, now_ms: u64, from: std.sys.SocketAddr, bytes: [u8]) {
-    if !(sip_same_host(from, l.media.at) || sip_same_host(from, l.peer)) { return }
-    if l.media.dtls && shake_is(bytes) { return line_shake(mut l, now_ms, from, bytes, true) }
-    let .Some(plain) = line_open(mut l, bytes, true) else { return }
-    let packets = freemix.network.rtcp_parse(plain.view_of(), false) catch { _ => return }
+    if path_take(mut l.path, now_ms, from, bytes, true) is .Report { plain } { line_told(mut l, now_ms, plain.view_of()) }
+}
+
+priv fn line_told(mut l: SipLine, now_ms: u64, plain: [u8]) {
+    // lint-ignore silent_catch -- a report that cannot be read says nothing, and the next one comes soon
+    let packets = freemix.network.rtcp_parse(plain, false) catch { _ => return }
     for p in packets {
         match p {
             .SenderReport { ssrc, ntp, reports, .. } => {
@@ -391,7 +313,7 @@ priv fn line_send(mut l: SipLine, to: std.sys.SocketAddr, kind: u8, stamp: u32, 
     l.octets = l.octets.wrapping_add(payload.len().to_u32())
     let packet = freemix.network.RtpPacket { marker: first, payload_type: kind, sequence: l.sequence, timestamp: stamp, ssrc: l.ssrc, csrc: [], extension: .None, payload: payload.clone() }
     let bytes = packet.build() catch { _ => return }
-    let .Some(bytes) = line_seal(mut l, bytes, false) else { return }
+    let .Some(bytes) = path_seal(mut l.path, bytes, false) else { return }
     l.began = true
     l.stats.sent += 1
     out.push(SipDatagram { rtcp: false, to, bytes })
@@ -407,20 +329,10 @@ priv fn opus_sends(mut l: SipLine, to: std.sys.SocketAddr, mut out: Vec<SipDatag
     }
 }
 
-/// The port for reports next to the one for sound.
-priv fn line_beside(at: std.sys.SocketAddr) -> std.sys.SocketAddr { at.with_port(std.num.min(at.port().to_u64() + 1, 65_535).to_u16()) }
-
-priv fn line_report(l: SipLine, to: std.sys.SocketAddr, bytes: Vec<u8>) -> SipDatagram {
-    if l.media.mux { SipDatagram { rtcp: false, to, bytes: bytes.clone() } } else { SipDatagram { rtcp: true, to: line_beside(to), bytes: bytes.clone() } }
-}
-
 /// Everything that is due by now.
 pub fn SipLine.sends(mut l: SipLine, now_ms: u64) -> Vec<SipDatagram> {
-    let out: Vec<SipDatagram> = std.mem.replace(mut l.replies, [])
-    let to = l.from ?? l.media.at
-    for k in 0..l.shakes.len() {
-        for bytes in shake_tick(mut l.shakes[k], now_ms) { out.push(SipDatagram { rtcp: k > 0, to: if k > 0 { line_beside(to) } else { to }, bytes: bytes.clone() }) }
-    }
+    let out = path_tick(mut l.path, now_ms)
+    let to = path_to(l.path)
     // After a pause of the whole process nothing is made up for.
     if now_ms > l.send_ms + 200 { l.send_ms = now_ms }
     if l.media.codec == .Opus { opus_sends(mut l, to, mut out) }
@@ -461,18 +373,15 @@ pub fn SipLine.sends(mut l: SipLine, now_ms: u64) -> Vec<SipDatagram> {
         let head: freemix.network.RtcpPacket = if l.began { .SenderReport { ssrc: l.ssrc, ntp, rtp_time: l.stamp, packets: (l.stats.sent & 0xffff_ffff).to_u32(), octets: l.octets, reports } }
             else { .ReceiverReport { ssrc: l.ssrc, reports } }
         let bytes = freemix.network.rtcp_build([head, .SourceDescription { sources: [freemix.network.RtcpSource { ssrc: l.ssrc, cname: "freemix" }] }]) catch { _ => return out }
-        let sealed = line_seal(mut l, bytes, true)
-        if sealed is .Some(bytes) { out.push(line_report(l, to, bytes)) }
+        if path_send_report(mut l.path, bytes) is .Some(d) { out.push(SipDatagram { rtcp: d.rtcp, to: d.to, bytes: d.bytes.clone() }) }
     }
     out
 }
 
 /// Says that the sound ends. For the last moment of a call.
 pub fn SipLine.goodbye(mut l: SipLine) -> Option<SipDatagram> {
-    let to = l.from ?? l.media.at
     if !l.began { return .None }
     let bytes = freemix.network.rtcp_build([.ReceiverReport { ssrc: l.ssrc, reports: [] }, .SourceDescription { sources: [freemix.network.RtcpSource { ssrc: l.ssrc, cname: "freemix" }] },
         .Bye { sources: [l.ssrc] }]) catch { _ => return .None }
-    let bytes = line_seal(mut l, bytes, true)?
-    .Some(line_report(l, to, bytes))
+    path_send_report(mut l.path, bytes)
 }

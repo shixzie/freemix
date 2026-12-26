@@ -69,7 +69,7 @@ faults in FFmpeg, LibreOffice, Chromium, OpenSSL or the kernel.
 | SRT listeners | as configured | passphrase if the input has one | connect to an input without a passphrase |
 | OMT outputs and inputs | the network | **none, the protocol has no sign-in** | watch a shared output |
 | Guests (WebRTC, UDP) | the network | invitation or 6-digit PIN, then ICE and DTLS with a fingerprint | try 5 PINs |
-| Phones, `--sip-listen`, and with `--sip-tls` also over TLS | the network or a registrar | the registrar, or `--sip-allow` | ring; an uninvited caller waits in the lobby |
+| Phones, `--sip-listen`, and with `--sip-tls` also over TLS | the network or a registrar | the registrar, or `--sip-allow` | ring; an uninvited caller waits in the lobby. With `--sip-video` the pictures of somebody who was let in are decoded in an FFmpeg child |
 | Capture nodes (relay) | the network | pairing code, then a key per node | hold one of 40 silent connections for 1 s |
 | OSC, UDP | loopback | Operator token in each packet | nothing |
 | Data push `/v1/data`, Zoom hook | as the web door | a signature (HMAC-SHA-256) over time and body, with a secret per source; no replay | nothing |

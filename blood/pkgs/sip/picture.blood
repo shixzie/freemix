@@ -1,0 +1,293 @@
+/// The pictures of one call: RTP and RTCP both ways. Payloads pass through to the application's decoder and from its encoder;
+/// what the line loses is asked for again here, and how much it carries is guessed from what they report.
+namespace freemix.sip
+
+/// Packets for the decoder that nobody took yet, and ours that can be sent again.
+priv const MAX_PIECES_IN: u64 = 1_024
+priv const KEPT_PACKETS: u64 = 512
+priv const RESEND_EVERY_MS: u64 = 30
+/// New starts, asked for by us or by them.
+priv const START_EVERY_MS: u64 = 250
+/// Theirs has another source only after the one before was silent for so long.
+priv const SOURCE_QUIET_MS: u64 = 200
+priv const SIGHT_RTCP_MS: u64 = 1_000
+/// What a line is taken for at first, and the least and the most.
+priv const FIRST_BPS: u64 = 1_000_000
+priv const LEAST_BPS: u64 = 250_000
+priv const MOST_BPS: u64 = 5_000_000
+/// A picture goes out spread over a time, but not slower than this, and what waits longer is dropped.
+priv const PACE_TENTHS: u64 = 25
+priv const LEAST_PACE_BPS: u64 = 1_000_000
+priv const MOST_WAIT_MS: u64 = 400
+
+@derive(Copy, Eq, Show)
+// lint-ignore lex_stutter_type -- every public name of this package begins with Sip
+pub struct SipPictureStats {
+    pub received: u64 = 0
+    pub sent: u64 = 0
+    pub lost: i64 = 0
+    /// What they say of ours, of 256, in the last interval.
+    pub their_loss: u8 = 0
+    pub resent: u64 = 0
+    /// New starts that we asked for, and that they did.
+    pub asked: u32 = 0
+    pub wished: u32 = 0
+    pub foreign: u64 = 0
+    pub bps: u64 = 0
+}
+
+priv struct SipPiece { stamp: u32, last: bool, payload: Vec<u8> }
+
+// lint-ignore lex_stutter_type -- every public name of this package begins with Sip, and `freemix.network` has pictures too
+pub struct SipPictureLine {
+    priv media: SipSight
+    priv path: SipPath
+    priv source: Option<u32> = .None
+    priv source_ms: u64 = 0
+    priv reception: freemix.network.RtpReception
+    priv pieces_in: Vec<freemix.network.RtpPacket> = []
+    priv ssrc: u32
+    priv sequence: u16
+    priv octets: u32 = 0
+    priv stamp: u32 = 0
+    priv history: freemix.network.RtpSendHistory
+    priv waiting: Vec<SipPiece> = []
+    priv waiting_at: u64 = 0
+    priv waiting_bytes: u64 = 0
+    priv allowance: i64 = 0
+    priv allowed_ms: u64
+    priv bps: u64 = FIRST_BPS
+    priv judged_ms: u64
+    /// What was sent and sent again when the line was last judged.
+    priv judged_sent: u64 = 0
+    priv judged_resent: u64 = 0
+    priv rtcp_ms: u64
+    priv open_ms: u64 = 0
+    priv ask_gate: freemix.network.RtpKeyframeGate
+    priv wish_gate: freemix.network.RtpKeyframeGate
+    priv command: u8 = 0
+    priv wish: bool = false
+    priv told: Vec<freemix.network.RtcpPacket> = []
+    priv stats: SipPictureStats = SipPictureStats {}
+}
+
+priv fn sight_route(m: SipSight) -> SipRoute { SipRoute { at: m.at, keys: m.keys, dtls: m.dtls, mux: m.mux } }
+
+/// `random` is at least 10 bytes, and not those of the sound.
+priv fn picture_line(media: SipSight, peer: std.sys.SocketAddr, random: [u8], now_ms: u64) -> Option<SipPictureLine> {
+    // lint-ignore silent_catch -- the number kept is a constant that it takes; without one the call goes on without a picture
+    let history = freemix.network.RtpSendHistory.new(KEPT_PACKETS) catch { _ => return .None }
+    .Some(SipPictureLine {
+        media, path: SipPath { route: sight_route(media), peer, heard_ms: now_ms }, reception: freemix.network.RtpReception.new(0, 90_000),
+        ssrc: std.bytes.load_u32_be(random, 0), sequence: std.bytes.load_u16_be(random, 4) >> 1, history: move history, allowed_ms: now_ms, judged_ms: now_ms, rtcp_ms: now_ms + 500,
+        ask_gate: freemix.network.RtpKeyframeGate.new(START_EVERY_MS), wish_gate: freemix.network.RtpKeyframeGate.new(START_EVERY_MS),
+    })
+}
+
+pub fn SipPictureLine.change(mut l: SipPictureLine, media: SipSight, now_ms: u64) {
+    if media.codec != l.media.codec || !media.sends { l.pieces_in = [] }
+    if media.codec != l.media.codec || !media.sees { picture_forget(mut l) }
+    // Whoever sees again needs a picture to begin with.
+    if media.sees && (!l.media.sees || media.at != l.media.at) { l.wish = true }
+    l.media = media
+    path_change(mut l.path, sight_route(media), now_ms)
+}
+
+pub fn SipPictureLine.media(l: SipPictureLine) -> SipSight { l.media }
+
+pub fn SipPictureLine.stats(l: SipPictureLine) -> SipPictureStats {
+    let out = l.stats
+    out.bps = l.bps
+    out
+}
+
+priv fn picture_forget(mut l: SipPictureLine) {
+    l.waiting = []
+    l.waiting_at = 0
+    l.waiting_bytes = 0
+}
+
+/// One datagram on the port of the picture, or with `rtcp` on the one after it.
+pub fn SipPictureLine.take(mut l: SipPictureLine, now_ms: u64, from: std.sys.SocketAddr, bytes: [u8], rtcp: bool) {
+    match path_take(mut l.path, now_ms, from, bytes, rtcp) {
+        .Nothing => {}
+        .Foreign => l.stats.foreign += 1,
+        .Report { plain } => picture_told(mut l, now_ms, plain.view_of()),
+        .Stream { plain } => {
+            // lint-ignore silent_catch -- counted as foreign, which the list of calls shows
+            let packet = freemix.network.RtpPacket.parse(plain.view_of()) catch { _ => {
+                l.stats.foreign += 1
+                return
+            } }
+            path_heard(mut l.path, now_ms, from)
+            if packet.payload_type != l.media.kind || !l.media.sends { return }
+            if l.source != .Some(packet.ssrc) {
+                // A camera that began again. Two at a time would throw each other out.
+                if l.source is .Some(_) && now_ms < l.source_ms + SOURCE_QUIET_MS { return }
+                l.source = .Some(packet.ssrc)
+                l.reception = freemix.network.RtpReception.new(packet.ssrc, 90_000)
+            }
+            l.source_ms = now_ms
+            l.reception.packet(now_ms, packet.sequence, packet.timestamp)
+            l.stats.received += 1
+            l.pieces_in.push(packet.clone())
+            if l.pieces_in.len() > MAX_PIECES_IN { l.pieces_in.drop_front(l.pieces_in.len() - MAX_PIECES_IN) }
+        }
+    }
+}
+
+priv fn picture_wish(mut l: SipPictureLine, now_ms: u64) {
+    if !l.wish_gate.pass(now_ms) { return }
+    l.wish = true
+    l.stats.wished += 1
+}
+
+/// Less when they lose much, slowly more when they lose nothing. Their word on what they can take goes first.
+priv fn picture_judge(mut l: SipPictureLine, now_ms: u64, r: freemix.network.RtcpReport) {
+    l.stats.their_loss = r.fraction
+    let passed = std.num.min(now_ms.saturating_sub(l.judged_ms), 5_000)
+    if passed < 200 { return }
+    l.judged_ms = now_ms
+    // What was lost and sent again does not count as lost with them, but the line did lose it.
+    let (sent, again) = (l.stats.sent - l.judged_sent, l.stats.resent - l.judged_resent)
+    l.judged_sent = l.stats.sent
+    l.judged_resent = l.stats.resent
+    let loss = std.num.min(r.fraction.to_u64() + again * 256 / std.num.max(sent, 1), 255)
+    if loss > 25 { l.bps = l.bps * (512 - loss) / 512 }
+    else if loss < 6 && l.stats.sent > 0 { l.bps += l.bps * passed / 12_000 }
+    let most = if l.media.bps > 0 { std.num.min(l.media.bps.to_u64(), MOST_BPS) } else { MOST_BPS }
+    l.bps = std.num.max(std.num.min(l.bps, most), LEAST_BPS)
+}
+
+priv fn picture_told(mut l: SipPictureLine, now_ms: u64, plain: [u8]) {
+    // Whoever knows early feedback may send it alone (RFC 5506).
+    // lint-ignore silent_catch -- a report that cannot be read says nothing, and the next one comes soon
+    let packets = freemix.network.rtcp_parse(plain, true) catch { _ => return }
+    for p in packets {
+        match p {
+            .SenderReport { ssrc, ntp, reports, .. } => {
+                if l.source == .Some(ssrc) { l.reception.sender_report(now_ms, ntp) }
+                picture_reports(mut l, now_ms, reports)
+            }
+            .ReceiverReport { reports, .. } => picture_reports(mut l, now_ms, reports),
+            .PictureLoss { media, .. } => if media == l.ssrc || media == 0 { picture_wish(mut l, now_ms) },
+            .FullIntra { entries, .. } => if entries.any({ e => e.ssrc == l.ssrc || e.ssrc == 0 }) { picture_wish(mut l, now_ms) },
+            .Bandwidth { bitrate_bps, sources, .. } => if sources.contains(l.ssrc) { l.bps = std.num.max(std.num.min(l.bps, bitrate_bps), LEAST_BPS) },
+            .Nack { media, lost, .. } => if media == l.ssrc { picture_repeat(mut l, now_ms, lost) },
+            _ => {}
+        }
+    }
+}
+
+priv fn picture_reports(mut l: SipPictureLine, now_ms: u64, reports: Vec<freemix.network.RtcpReport>) {
+    for r in reports { if r.ssrc == l.ssrc { picture_judge(mut l, now_ms, r) } }
+}
+
+/// Sends again what they miss.
+priv fn picture_repeat(mut l: SipPictureLine, now_ms: u64, lost: Vec<u16>) {
+    let to = path_to(l.path)
+    for bytes in l.history.answer(now_ms, RESEND_EVERY_MS, lost) {
+        l.stats.resent += 1
+        l.path.replies.push(SipDatagram { rtcp: false, to, bytes: bytes.clone() })
+    }
+}
+
+/// Everything that came since the last time, as it came.
+pub fn SipPictureLine.pieces(mut l: SipPictureLine) -> Vec<freemix.network.RtpPacket> { std.mem.replace(mut l.pieces_in, []) }
+
+/// Asks them for a picture that needs none before it. True when they do not know how to be asked here: then
+/// signalling has to say it (RFC 5168).
+pub fn SipPictureLine.start_over(mut l: SipPictureLine, now_ms: u64) -> bool {
+    let .Some(media) = l.source else { return false }
+    if !l.media.sends || !l.ask_gate.pass(now_ms) { return false }
+    l.stats.asked += 1
+    if l.media.fir && !l.media.pli {
+        l.command = l.command.wrapping_add(1)
+        l.told.push(.FullIntra { sender: l.ssrc, entries: [freemix.network.RtcpFir { ssrc: media, command: l.command }] })
+    } else { l.told.push(.PictureLoss { sender: l.ssrc, media }) }
+    !l.media.fir && !l.media.pli
+}
+
+/// Asks for packets again.
+pub fn SipPictureLine.again(mut l: SipPictureLine, lost: Vec<u16>) {
+    if !l.media.nack || lost.is_empty() { return }
+    if l.source is .Some(media) { l.told.push(.Nack { sender: l.ssrc, media, lost: lost.clone() }) }
+}
+
+/// Whether they need a picture that needs none before it, told once.
+pub fn SipPictureLine.wished(mut l: SipPictureLine) -> bool { std.mem.replace(mut l.wish, false) }
+
+/// One encoded picture, cut for RTP. False when too much waits: then all of it is dropped, and they need a new start.
+pub fn SipPictureLine.give(mut l: SipPictureLine, at_ms: u64, payloads: [Vec<u8>]) -> bool {
+    if !l.media.sees || (l.media.keys > 0 && !path_locked(l.path)) { return false }
+    if l.waiting_bytes > picture_pace(l) / 8_000 * MOST_WAIT_MS {
+        picture_forget(mut l)
+        return false
+    }
+    let stamp = ((at_ms * 90) & 0xffff_ffff).to_u32()
+    for i in 0..payloads.len {
+        l.waiting_bytes += payloads[i].len()
+        l.waiting.push(SipPiece { stamp, last: i + 1 == payloads.len, payload: payloads[i].clone() })
+    }
+    true
+}
+
+priv fn picture_pace(l: SipPictureLine) -> u64 { std.num.max(l.bps * PACE_TENTHS / 10, LEAST_PACE_BPS) }
+
+priv fn picture_send(mut l: SipPictureLine, piece: SipPiece, mut out: Vec<SipDatagram>) {
+    l.sequence = l.sequence.wrapping_add(1)
+    l.octets = l.octets.wrapping_add(piece.payload.len().to_u32())
+    l.stamp = piece.stamp
+    let packet = freemix.network.RtpPacket { marker: piece.last, payload_type: l.media.kind, sequence: l.sequence, timestamp: piece.stamp, ssrc: l.ssrc, csrc: [], extension: .None, payload: piece.payload.clone() }
+    // lint-ignore silent_catch -- only a payload larger than a datagram is refused, and our encoder cuts them smaller
+    let bytes = packet.build() catch { _ => return }
+    let .Some(sealed) = path_seal(mut l.path, bytes, false) else { return }
+    // Kept as it went out: the same bytes under the same key are no new use of it.
+    l.history.store(l.sequence, sealed)
+    l.stats.sent += 1
+    out.push(SipDatagram { rtcp: false, to: path_to(l.path), bytes: sealed })
+}
+
+/// Everything that is due by now.
+pub fn SipPictureLine.sends(mut l: SipPictureLine, now_ms: u64) -> Vec<SipDatagram> {
+    let out = path_tick(mut l.path, now_ms)
+    let pace = picture_pace(l)
+    // Not saved up over a pause.
+    let since = std.num.min(now_ms.saturating_sub(l.allowed_ms), 20)
+    l.allowed_ms = now_ms
+    l.allowance = std.num.min(l.allowance + (pace * since / 8_000).to_i64(), std.num.max(pace / 400, 3_000).to_i64())
+    while l.waiting_at < l.waiting.len() && l.allowance > 0 {
+        let at = l.waiting_at
+        let piece = SipPiece { stamp: l.waiting[at].stamp, last: l.waiting[at].last, payload: l.waiting[at].payload.clone() }
+        l.waiting_at += 1
+        l.waiting_bytes = l.waiting_bytes.saturating_sub(piece.payload.len())
+        l.allowance -= piece.payload.len().to_i64() + 64
+        picture_send(mut l, piece, mut out)
+    }
+    if l.waiting_at > 0 && l.waiting_at == l.waiting.len() { picture_forget(mut l) }
+    if l.stats.sent == 0 && now_ms >= l.open_ms {
+        l.open_ms = now_ms + OPEN_EVERY_MS
+        out.push(SipDatagram { rtcp: false, to: path_to(l.path), bytes: [] })
+    }
+    let due = now_ms >= l.rtcp_ms
+    if !due && l.told.is_empty() { return out }
+    let reports: Vec<freemix.network.RtcpReport> = []
+    if due {
+        l.rtcp_ms = now_ms + SIGHT_RTCP_MS
+        if l.source is .Some(_) {
+            let r = l.reception.report(now_ms)
+            l.stats.lost = r.lost
+            reports.push(r)
+        }
+    }
+    let ntp = ((now_ms / 1000) << 32) | (((now_ms % 1000) << 32) / 1000)
+    // The clock of our pictures is the one of `now_ms`, so that sound and picture could be lined up.
+    let head: freemix.network.RtcpPacket = if l.stats.sent > 0 { .SenderReport { ssrc: l.ssrc, ntp, rtp_time: ((now_ms * 90) & 0xffff_ffff).to_u32(), packets: (l.stats.sent & 0xffff_ffff).to_u32(), octets: l.octets, reports } }
+        else { .ReceiverReport { ssrc: l.ssrc, reports } }
+    let all: Vec<freemix.network.RtcpPacket> = [head, .SourceDescription { sources: [freemix.network.RtcpSource { ssrc: l.ssrc, cname: "freemix" }] }]
+    for p in std.mem.replace(mut l.told, []) { all.push(p.clone()) }
+    // lint-ignore silent_catch -- the next report comes within a second
+    let bytes = freemix.network.rtcp_build(all) catch { _ => return out }
+    if path_send_report(mut l.path, bytes) is .Some(d) { out.push(SipDatagram { rtcp: d.rtcp, to: d.to, bytes: d.bytes.clone() }) }
+    out
+}

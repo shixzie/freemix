@@ -124,6 +124,7 @@ pub fn default_alert_rule(rule: HealthAlertRule) -> AlertRuleConfig {
         .RecordingBehind => alert_row(rule, .Warning, 3_000, 1_000, 0),
         // Resolved by the next take.
         .RecordingGap => alert_row(rule, .Critical, 1_000, 0, 0),
+        .SoundStopped => alert_row(rule, .Critical, 1_000, 0, 0),
     }
 }
 

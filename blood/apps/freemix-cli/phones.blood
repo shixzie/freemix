@@ -53,6 +53,11 @@ priv fn parse_phones(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { 
 
 pub fn PhoneCall.role(c: PhoneCall) -> freemix.protocol.Role { if c.action.changes() { .Operator } else { .Viewer } }
 
+priv fn phone_picture_text(p: Option<freemix.protocol.PhonePicture>) -> str {
+    let .Some(x) = p else { return "" }
+    " picture=${remote_clean(x.codec)}${if x.comes { "" } else { " picture_not_coming" }}${if x.goes { "" } else { " picture_not_going" }} picture_received=${x.received} picture_sent=${x.sent} picture_lost=${x.lost}"
+}
+
 /// What the caller wrote is cleaned: it could hold anything.
 pub fn phone_page_text(page: freemix.protocol.PhoneMessage) -> str {
     let out = "registration=${remote_clean(page.registration)}"
@@ -72,6 +77,7 @@ pub fn phone_page_text(page: freemix.protocol.PhoneMessage) -> str {
         if c.music { out.push(" music") }
         if c.encrypted { out.push(" encrypted") }
         if !c.codec.is_empty() { out.push(" codec=${remote_clean(c.codec)} received=${c.received} sent=${c.sent} lost=${c.lost} jitter_ms=${c.jitter_ms} their_loss=${c.their_loss}") }
+        out.push(phone_picture_text(c.picture))
         out.push(" name=${remote_clean(c.name)} number=${remote_clean(c.number)}\n")
     }
     for e in page.events {

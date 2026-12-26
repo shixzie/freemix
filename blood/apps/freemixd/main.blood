@@ -50,7 +50,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                             freemix.discovery.BonjourSys, freemix.discovery.Responder.System("avahi-publish-service"),
                             freemix.discovery.Discovery.Live } {
                             provide { freemix.av.Opus.Live, KitFeedsWhen(mac), MidiWhen(mac, freemix.raw_midi.RawPlace {}) } {
-                                if options.guests.rtc is .None || guest_video_command() {
+                                if !returns_wanted(options.guests.rtc.is_some(), options.phones) || guest_video_command() {
                                     provide { freemix.av.Video.Off } { run_with_signals(with_locales(options)) }
                                 } else {
                                     provide { freemix.av.Video.Live } { run_with_signals(with_locales(options)) }
@@ -728,7 +728,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
                     }
                 }
                 let returns = fork {
-                    if rtc >= 0 {
+                    if returns_wanted(rtc >= 0, options.phones) {
                         defer WorkerWatch.left(.Guest)
                         provide { std.sys.Env.Snapshot } { guest_returns_worker(guests_ending) }
                     }
@@ -741,7 +741,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
                 let served = if !refused.is_empty() {
                     Result<(), str>.Err(refused.clone())
                 } else if mounted {
-                    run_reactor(options, core.server, timebase, gateway, delivery, displays, import_files, job, publisher_job)
+                    run_reactor(options, core.server, timebase, gateway, delivery, displays, import_files, job, publisher_job, guest_returns)
                 } else { Result<(), str>.Err("replay store could not be opened") }
                 freemix.live_replay.QuadDesk.close()
                 freemix.live_replay.ReplayDesk.shutdown()
@@ -823,7 +823,7 @@ priv fn record_disk_worker() needs { WorkerWatch, freemix.live_sink.RecordDesk, 
 
 priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool, files: Vec<ImportFile>, job: DirectJob,
-    publisher_job: RtmpRecordJob)
+    publisher_job: RtmpRecordJob, guest_returns: freemix.guest_media.ReturnDesk)
     -> Result<(), str> needs { Vetting, OmtPeers, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, PhoneGate, DirectControl, RtmpTape, GuestPictureQueue, GuestDesk, freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.guest_media.GuestRtc, ControlSurface, TimecodeMidi, TimecodeLine, TlsRotation, WorkerWatch,
         TelestratorDesk, SocialDesk, StatisticsDesk, Admissions,
         freemix.live_replay.ReplayDesk, freemix.live_replay.QuadDesk, QuadMonitor,
@@ -847,7 +847,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
     provide { ProgressQueue.Live, ScriptDisk.Live, ImportQueue.Live, ImportDesk(files), RoomPictures.Live } {
         scope {
             // One fork for all workers, see workers.blood: the compiler has room for hardly any here.
-            let crew = fork { crew_from(lanes, 0, plan, resting, hanging_up) }
+            let crew = fork { crew_from(lanes, 0, plan, guest_returns, resting, hanging_up) }
             let result = end_service(serve_sessions(options, server, timebase, gateway, delivery, displays))
             close_crew(resting, hanging_up, cameras)
             match std.tasks.Task.join(move crew) {

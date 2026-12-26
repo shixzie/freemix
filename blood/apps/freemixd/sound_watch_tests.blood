@@ -1,0 +1,78 @@
+namespace freemixd_main
+
+priv fn sw_stages(clock: u64, mixer: u64, more: Vec<SoundStage>) -> Vec<SoundStage> {
+    let out: Vec<SoundStage> = [SoundStage { name: "clock", count: clock }, SoundStage { name: "mixer", count: mixer }]
+    for s in more { out.push(SoundStage { name: s.name.clone(), count: s.count }) }
+    out
+}
+
+priv fn sw_wake(mut w: SoundWatch, n: u64) { for _ in 0..n { let _ = sound_due(mut w, 0, 900) } }
+
+test "sound watch: the first look is within a second and names the first stage that handed nothing on, once" {
+    let w = SoundWatch {}
+    assert sound_due(mut w, 5_000, 900) && sound_look(mut w, 5_000, sw_stages(0, 0, [])) is .None
+    for t in 0..89u64 { assert !sound_due(mut w, 5_000 + t * 10, 900) }
+    assert sound_due(mut w, 5_900, 900)
+    // The mixer is dead, and so is what comes after it: only the first is named.
+    assert sound_look(mut w, 5_900, sw_stages(27, 0, [])) == .Some("freemixd: no sound passes the mixer: it delivered nothing for 900 ms")
+    assert w.stopped == .Some("mixer")
+    sw_wake(mut w, 90)
+    assert sound_look(mut w, 6_800, sw_stages(54, 0, [])) is .None && w.stopped is .Some(_)
+    sw_wake(mut w, 90)
+    assert sound_look(mut w, 7_700, sw_stages(81, 1_600, [])) == .Some("freemixd: sound passes every stage again") && w.stopped is .None
+}
+
+test "sound watch: a new stage gets time, one that ends is no fault, and a process that was held up accuses nobody" {
+    let w = SoundWatch {}
+    let _ = sound_look(mut w, 0, sw_stages(0, 0, []))
+    sw_wake(mut w, 50)
+    assert sound_look(mut w, 900, sw_stages(27, 100, [SoundStage { name: "recorder 1 (take 1)", count: 0 }])) is .None
+    sw_wake(mut w, 50)
+    assert sound_look(mut w, 1_800, sw_stages(54, 200, [SoundStage { name: "recorder 1 (take 1)", count: 0 }])) is .Some(line) && line.contains("the recorder 1 (take 1):")
+    sw_wake(mut w, 50)
+    assert sound_look(mut w, 2_700, sw_stages(80, 300, [])) is .Some(_) && w.stopped is .None
+    // The machine slept: one wake, and nothing moved.
+    sw_wake(mut w, 1)
+    assert sound_look(mut w, 60_000, sw_stages(80, 300, [])) is .None && w.stopped is .None
+    sw_wake(mut w, 50)
+    assert sound_look(mut w, 60_900, sw_stages(80, 300, [])) is .Some(line) && line.contains("the clock:")
+}
+
+test "sound watch: the daemon counts its own stages, and raises and takes back the alert" {
+    provide { StatisticsDesk.Off } {
+        let live = new_media()
+        assert sound_stages(live) == sw_stages(0, 0, [])
+        live.meters.frame = 30
+        live.sound.stopped = .Some("mixer")
+        assert describe_media(live).sound_stopped == .Some("mixer")
+        let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move live)
+        defer { let _ = std.sync.Mutex.into_inner(move media) }
+        let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
+        defer { let _ = std.sync.Mutex.into_inner(move health) }
+        watch_health(media, health, 1, 1, 1_000)
+        assert (health.with { w => dgd_value(w, .SoundStopped, 1_000) }) == .Some(1_000)
+        media.with { mut m => m.sound.stopped = .None }
+        watch_health(media, health, 2, 2, 2_000)
+        assert (health.with { w => dgd_value(w, .SoundStopped, 2_000) }) is .None
+    }
+}
+
+test "sound watch: a seat counts only while somebody is to be heard in it" {
+    let s = gs_stage()?
+    let input = s.show.inputs[0].id
+    note_sound(mut s.live, [])
+    assert s.live.sound.voices.is_empty()
+    let .Some(g) = s.live.guests.take() else { return assert false }
+    g.talk.feeds = [VoiceFeed { input, guest: 1, generation: 1, term: 1 }]
+    s.live.guests = .Some(move g)
+    note_sound(mut s.live, [])
+    assert s.live.sound.voices == [(input.value, 0u64)]
+    note_sound(mut s.live, [freemix.live_audio.SourceBlock { input, samples: [0.0f32, 0.0] }])
+    assert s.live.sound.voices == [(input.value, 1u64)]
+    // The caller hung up.
+    let .Some(g) = s.live.guests.take() else { return assert false }
+    g.talk.feeds = []
+    s.live.guests = .Some(move g)
+    note_sound(mut s.live, [])
+    assert s.live.sound.voices.is_empty()
+}

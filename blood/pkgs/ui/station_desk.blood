@@ -97,6 +97,7 @@ pub fn station_rule_name(rule: freemix.protocol.HealthAlertRule) -> GuideText {
         .OmtAddressClaimed => guide_text("OMT address claimed by another", "Otro anuncia una dirección OMT"),
         .RecordingBehind => guide_text("Recording waits for its disk", "La grabación espera al disco"),
         .RecordingGap => guide_text("Frames missing in a recording", "Faltan fotogramas en una grabación"),
+        .SoundStopped => guide_text("Sound does not get through", "El sonido no llega"),
     }
 }
 

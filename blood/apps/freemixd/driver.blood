@@ -40,6 +40,8 @@ pub struct MediaStatus {
     pub discs: Vec<DiscReport> = []
     /// Input that a child process read first.
     @std.Json(omit_empty: true) pub checked: Option<VetCounts> = .None
+    /// The first stage on the way of the sound that hands nothing on.
+    @std.Json(omit_empty: true) pub sound_stopped: Option<str> = .None
 }
 
 /// The end of a tick: whether something must give way, or may come back.
@@ -83,6 +85,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
         renditions: describe_renditions(live.renditions),
         title_diagnostics: diagnostics,
         audio_error: live.meters.error.clone(),
+        sound_stopped: live.sound.stopped.clone(),
         gpu_composites: live.gpu_composites,
         shedding: shed_report(live.shed),
         scene_reuse: live.video.scene_reuse(),
@@ -722,6 +725,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         follow_monitor(mut live, show)
         sync_patch(mut live.patch_output, show)
         advance_media(mut live, show, project, blocks.view_of())
+        note_sound(mut live, blocks.view_of())
         if live.relay.is_some() { feed_relay_returns(mut live.relay, std.sys.Clock.now()) }
         PictureRenderer.advance_mixes(mut live.video, show, project, mut live.frames)
         if live.guests.is_some() { GuestStudio.send(mut live, show, project, now_ms) }
@@ -755,6 +759,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
     }
 
     fn service_io(mut live: MediaState, draining: bool) -> bool {
+        watch_sound(mut live, draining, std.sys.Clock.now() / 1_000_000)
         if !live.native { return true }
         if draining {
             GuestStudio.close(mut live)

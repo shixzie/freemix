@@ -179,3 +179,38 @@ test "guest return: one encoder serves all who get the same, with a keyframe on 
     provide { GuestRig } { provide { freemix.process.Processes.Posix } { rt_encode(desk) } }
     ReturnDesk.release(move desk)
 }
+
+test "guest return: a telephone gets no picture larger or faster than it said it can take, and one of level 1 still gets one" {
+    let canvas = (1920u64, 1080u64)
+    // Macroblocks, those of a second, and bits a second: levels 3.1, 1.1 and 1, and one that can take nothing.
+    let rows: [(u64, u64, u64, u64, u64); 4] = [(3_600, 108_000, 14_000_000, 720, 30), (396, 3_000, 192_000, 180, 10), (99, 1_485, 64_000, 90, 10), (10, 100, 1_000, 0, 0)]
+    for (blocks, per_s, bps, short, rate) in rows {
+        let s = ReturnSeat.new(.H264)
+        s.within(blocks, per_s, bps)
+        for t in 0..200u64 { let _ = s.judge(t * 100, canvas, .Some(9_000_000), 0) }
+        match s.wish(.Program) {
+            .Some(k) => assert k.step.short == short && k.step.rate == rate && k.step.bitrate_bps <= bps
+            .None => assert short == 0
+        }
+    }
+}
+
+priv fn rt_beside(desk: ReturnDesk) {
+    let (ana, tel) = (freemix.guest.GuestId { value: 1 }, freemix.guest.GuestId { value: 2 })
+    provide { GuestReturns.On(desk) } { GuestReturns.watch([rt_key(1)], [ana]) }
+    provide { GuestReturns.Beside(desk) } { GuestReturns.watch([rt_key(3)], [tel]) }
+    let both = desk.asks(1920, 1080, 100)
+    assert both.draw.len() == 1 && both.draw[0].long == 1280 && both.guests.contains(ana) && both.guests.contains(tel)
+    // Neither takes away what the other wants.
+    provide { GuestReturns.On(desk) } { GuestReturns.watch([], []) }
+    let phone = desk.asks(1920, 1080, 200)
+    assert phone.draw.len() == 1 && phone.guests == [tel]
+    provide { GuestReturns.Beside(desk) } { GuestReturns.watch([], []) }
+    assert desk.asks(1920, 1080, 300).draw.is_empty()
+}
+
+test "guest return: browsers and telephones share what is drawn, and one's wishes do not end the other's" {
+    let desk = ReturnDesk.new()
+    rt_beside(desk)
+    ReturnDesk.release(move desk)
+}

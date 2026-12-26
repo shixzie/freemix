@@ -1,0 +1,171 @@
+/// The way of one stream of a call, sound or picture: where its datagrams come from and go to, and how they are locked.
+namespace freemix.sip
+
+/// An encrypted caller who was quiet for this long may come from another place.
+priv const MOVED_MS: u64 = 1_000
+
+/// What the SDP agreed about it.
+@derive(Copy, Eq)
+priv struct SipRoute {
+    at: std.sys.SocketAddr
+    /// 0 without encryption, else the how manieth keys these are.
+    keys: u64
+    dtls: bool
+    mux: bool
+}
+
+priv struct SipPath {
+    route: SipRoute
+    /// Where signalling comes from: behind a router its SDP is mistaken about the address.
+    peer: std.sys.SocketAddr
+    from: Option<std.sys.SocketAddr> = .None
+    guard: Option<SipGuard> = .None
+    /// With DTLS the keys come from here instead: for the stream, and for reports when they have a port of their own.
+    shakes: Vec<SipShake> = []
+    replies: Vec<SipDatagram> = []
+    heard_ms: u64
+}
+
+/// What a datagram turned out to be.
+priv enum SipCame {
+    /// Part of a handshake, or nothing at all.
+    Nothing
+    /// Not from them, or not with their keys.
+    Foreign
+    Stream { plain: Vec<u8> }
+    Report { plain: Vec<u8> }
+}
+
+priv fn path_change(mut p: SipPath, route: SipRoute, now_ms: u64) {
+    if p.route.at != route.at { p.from = .None }
+    p.route = route
+    p.heard_ms = now_ms
+}
+
+/// The keys of the stream. Those of a direction that did not change go on, for a key must never start over.
+/// Without them a path whose route says that it is encrypted is silent both ways.
+priv fn path_lock(mut p: SipPath, ours: SipKeys, theirs: SipKeys) {
+    let .Some(back) = keys_context(theirs) else { return }
+    match p.guard.take() {
+        .Some(g) => { p.guard = .Some(SipGuard { out: g.out, back }) }
+        .None => { if keys_context(ours) is .Some(out) { p.guard = .Some(SipGuard { out, back }) } }
+    }
+}
+
+/// The certificate that they will show. Keys that are in use go on until there are others.
+priv fn path_expect(mut p: SipPath, identity: freemix.network.DtlsIdentity, print: freemix.network.WebrtcFingerprint, seed: [u8]) {
+    if p.shakes.is_empty() {
+        for port in 0..2u8 {
+            let own = seed.to_vec()
+            own.push(port)
+            p.shakes.push(shake_new(identity, print, own.view_of()))
+        }
+        return
+    }
+    for k in mut p.shakes { shake_expect(mut k, print) }
+}
+
+/// Whether there are keys for what the call agreed.
+priv fn path_locked(p: SipPath) -> bool { if p.route.dtls { !p.shakes.is_empty() && p.shakes[0].guard is .Some(_) } else { p.guard is .Some(_) } }
+
+priv fn path_shake(mut p: SipPath, now_ms: u64, from: std.sys.SocketAddr, bytes: [u8], rtcp: bool) {
+    let k: u64 = if rtcp { 1 } else { 0 }
+    if p.shakes.len() <= k { return }
+    let (answers, done) = shake_take(mut p.shakes[k], now_ms, from, bytes)
+    // Whoever has the right certificate is them, wherever the router has put them.
+    if done && !rtcp { p.from = .Some(from) }
+    for part in answers { p.replies.push(SipDatagram { rtcp, to: from, bytes: part.clone() }) }
+}
+
+priv fn path_guard(mut p: SipPath, rtcp: bool) -> Option<SipGuard> {
+    if !p.route.dtls { return p.guard.take() }
+    let k: u64 = if rtcp && !p.route.mux { 1 } else { 0 }
+    if p.shakes.len() <= k { return .None }
+    p.shakes[k].guard.take()
+}
+
+priv fn path_guarded(mut p: SipPath, rtcp: bool, move g: SipGuard) {
+    let k: u64 = if rtcp && !p.route.mux { 1 } else { 0 }
+    if p.route.dtls { p.shakes[k].guard = .Some(move g) } else { p.guard = .Some(move g) }
+}
+
+/// The packet without its encryption, or as it is when there is none to be. `.None` when it is not from them.
+priv fn path_open(mut p: SipPath, bytes: [u8], rtcp: bool) -> Option<Vec<u8>> {
+    if p.route.keys == 0 { return .Some(bytes.to_vec()) }
+    let g = path_guard(mut p, rtcp)?
+    let got = if rtcp { try g.back.unprotect_rtcp(bytes) } else { try g.back.unprotect(bytes) }
+    path_guarded(mut p, rtcp, move g)
+    got.ok()
+}
+
+priv fn path_seal(mut p: SipPath, bytes: Vec<u8>, rtcp: bool) -> Option<Vec<u8>> {
+    if p.route.keys == 0 { return .Some(bytes.clone()) }
+    let g = path_guard(mut p, rtcp)?
+    let got = if rtcp { try g.out.protect_rtcp(bytes.view_of()) } else { try g.out.protect(bytes.view_of()) }
+    path_guarded(mut p, rtcp, move g)
+    got.ok()
+}
+
+/// The first sender with the address of the SDP or of the signalling counts, and nobody after it: behind a router
+/// the port is another than the SDP says. Two may still take over: the very place that the SDP names, and, in an
+/// encrypted call, whoever has its keys, once the old place is quiet, for then the router has moved them.
+priv fn path_knows(p: SipPath, from: std.sys.SocketAddr, now_ms: u64) -> bool {
+    match p.from {
+        .Some(known) => known == from || from == p.route.at || (p.route.keys > 0 && now_ms > p.heard_ms + MOVED_MS),
+        // A handshake costs us much, so strangers get none.
+        .None if p.route.keys > 0 && !p.route.dtls => true,
+        .None => sip_same_host(from, p.route.at) || sip_same_host(from, p.peer),
+    }
+}
+
+/// One datagram on the port of the stream, or with `rtcp` on the one after it.
+priv fn path_take(mut p: SipPath, now_ms: u64, from: std.sys.SocketAddr, bytes: [u8], rtcp: bool) -> SipCame {
+    // Only to keep a router's way open.
+    if bytes.is_empty() { return .Nothing }
+    if rtcp { return path_report(mut p, now_ms, from, bytes, true) }
+    // The place first: whoever is not at it costs no more than this.
+    if !path_knows(p, from, now_ms) { return .Foreign }
+    if p.route.dtls && shake_is(bytes) {
+        path_shake(mut p, now_ms, from, bytes, false)
+        return .Nothing
+    }
+    if p.route.mux && bytes.len > 1 && bytes[1] >= 192 && bytes[1] <= 223 { return path_report(mut p, now_ms, from, bytes, false) }
+    match path_open(mut p, bytes, false) { .Some(plain) => .Stream { plain: plain.clone() }, .None => .Foreign }
+}
+
+priv fn path_report(mut p: SipPath, now_ms: u64, from: std.sys.SocketAddr, bytes: [u8], beside: bool) -> SipCame {
+    if !(sip_same_host(from, p.route.at) || sip_same_host(from, p.peer)) { return .Nothing }
+    if beside && p.route.dtls && shake_is(bytes) {
+        path_shake(mut p, now_ms, from, bytes, true)
+        return .Nothing
+    }
+    match path_open(mut p, bytes, true) { .Some(plain) => .Report { plain: plain.clone() }, .None => .Nothing }
+}
+
+/// A good packet of the stream came from there.
+priv fn path_heard(mut p: SipPath, now_ms: u64, from: std.sys.SocketAddr) {
+    p.from = .Some(from)
+    p.heard_ms = now_ms
+}
+
+priv fn path_to(p: SipPath) -> std.sys.SocketAddr { p.from ?? p.route.at }
+
+/// The port for reports next to the one for the stream.
+priv fn path_beside(at: std.sys.SocketAddr) -> std.sys.SocketAddr { at.with_port(std.num.min(at.port().to_u64() + 1, 65_535).to_u16()) }
+
+/// What the handshakes have to say now.
+priv fn path_tick(mut p: SipPath, now_ms: u64) -> Vec<SipDatagram> {
+    let out: Vec<SipDatagram> = std.mem.replace(mut p.replies, [])
+    let to = path_to(p)
+    for k in 0..p.shakes.len() {
+        for bytes in shake_tick(mut p.shakes[k], now_ms) { out.push(SipDatagram { rtcp: k > 0, to: if k > 0 { path_beside(to) } else { to }, bytes: bytes.clone() }) }
+    }
+    out
+}
+
+/// A report of ours, locked.
+priv fn path_send_report(mut p: SipPath, bytes: Vec<u8>) -> Option<SipDatagram> {
+    let to = path_to(p)
+    let sealed = path_seal(mut p, bytes, true)?
+    .Some(if p.route.mux { SipDatagram { rtcp: false, to, bytes: sealed } } else { SipDatagram { rtcp: true, to: path_beside(to), bytes: sealed } })
+}

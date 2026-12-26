@@ -13,6 +13,14 @@ test "alerts: every default rule is valid, has its own token and cannot be turne
     assert seen.len() == HEALTH_ALERT_RULE_COUNT
 }
 
+test "alerts: sound that stops has one word on the wire and one in the alert file, and another word is refused" {
+    let request: ClientMessage = .StatisticsRequest(StatisticsRequest { request_id: "r", action: .ResetRule { rule: .SoundStopped } })
+    let line = encode_client_line(request)?
+    assert line.contains("\"SoundStopped\"") && decode_client_line(line)? == request
+    assert (try decode_client_line(line.replace("SoundStopped", "SoundStoppe"))).is_err()
+    assert HealthAlertRule.SoundStopped.token() == "sound_stopped" && HealthAlertRule.from_token("sound_stoppe") is .None
+}
+
 test "alerts: statistics cross the wire whole and a value never hides a missing counter" {
     let row = StatisticsRow { metric: "memory.container_used", unit: "bytes", value: .Some(5) }
     let page = StatisticsPage { at_ms: 1, cost_us: 2, rows: [row.clone(), StatisticsRow { metric: "gpu.busy", unit: "permille", missing: .Some("no_reader") }].to_vec(),

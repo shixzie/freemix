@@ -626,9 +626,9 @@ button and all guests connected. The intermittent failure remains open.
 8. Take a phone call, put the browser in the background, lock the phone, change from Wi-Fi to mobile data. After each the page must recover or say what to do.
 9. Lobby and chat: private and group messages, `$R guest say all "TEXT"`, remove a guest. The removed one cannot come back with the same link.
 10. Eight phones at once for 30 minutes. Write down heat, battery and stops.
-11. A telephone: `--sip-listen 192.0.2.10:5060 --sip-allow 192.0.2.0/24`, then `$R sip list`, `$R sip answer CALL 5`. Use a desk phone of a known maker. The call is encrypted only with `--sip-tls PORT` and a phone that asks for it; `--sip-encrypted` refuses all others.
+11. A telephone: `--sip-listen 192.0.2.10:5060 --sip-allow 192.0.2.0/24`, then `$R sip list`, `$R sip answer CALL 5`. Use a desk phone of a known maker. The call is encrypted only with `--sip-tls PORT` and a phone that asks for it; `--sip-encrypted` refuses all others. With `--sip-video` also a video phone: its picture in its seat, Program on its screen, and no torn picture when the phone turns or changes its size.
 
-**Pass.** RC-002: never its own voice, no echo loop, no other guest's private channel. RC-003: the state shown for each device is true. The index proposes a limit for the delay. **Script.** `rtc_daemon.sh`, `rtc_nat.sh`, `sip_daemon.sh` cover the logic; none a phone.
+**Pass.** RC-002: never its own voice, no echo loop, no other guest's private channel. RC-003: the state shown for each device is true. The index proposes a limit for the delay. **Script.** `rtc_daemon.sh`, `rtc_nat.sh`, `sip_daemon.sh`, `sip_video.sh` cover the logic; none a phone.
 
 ## 2.5 Viewers: LiveLAN and HLS
 

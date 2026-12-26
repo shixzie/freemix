@@ -4,6 +4,8 @@ namespace freemix.guest_media
 /// How long a gap may hold back what follows it.
 priv const VOICE_WAIT_MS: u64 = 60
 priv const PICTURE_WAIT_MS: u64 = 250
+/// For one who sends nothing twice: only as long as packets overtake each other.
+priv const PICTURE_ORDER_MS: u64 = 60
 /// Lost packets concealed in a row; a longer gap is silence anyway.
 priv const MAX_CONCEALED: u64 = 10
 /// Two seconds of samples nobody took.
@@ -121,6 +123,14 @@ pub struct PictureIn {
     priv last_ms: u64
     priv pictures: Vec<Vec<u8>>
     priv decoded: u64
+    priv wait_ms: u64 = PICTURE_WAIT_MS
+}
+
+/// The sender repeats no packet, so a hole is a loss at once.
+pub fn PictureIn.never_repeats(mut v: PictureIn) -> () {
+    v.wait_ms = PICTURE_ORDER_MS
+    // lint-ignore silent_catch -- both numbers are constants that it takes; the longer wait would stay
+    v.jitter = freemix.network.RtpJitterBuffer.new(1024, v.wait_ms) catch { _ => return }
 }
 
 /// `codec` is VP8 or H.264.
@@ -197,8 +207,9 @@ priv fn picture_next(mut v: PictureIn) -> Option<Vec<u8>> fails { BadStream } {
 /// Forgets everything received and not yet taken. The next picture needs a keyframe.
 pub fn PictureIn.flush(mut v: PictureIn) -> () needs { freemix.process.Processes } {
     codec_flush(mut v.codec)
-    v.jitter = freemix.network.RtpJitterBuffer.new(1024, PICTURE_WAIT_MS) catch { _ => return }
+    v.jitter = freemix.network.RtpJitterBuffer.new(1024, v.wait_ms) catch { _ => return }
     v.frames.interrupt()
+    v.last_rtp = .None
     v.pictures = []
 }
 

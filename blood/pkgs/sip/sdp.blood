@@ -18,6 +18,7 @@ pub fn SipCodec.clock(c: SipCodec) -> u64 { if c == .Opus { 48_000 } else { 8_00
 
 /// The sound that was agreed.
 @derive(Copy, Eq, Show)
+// lint-ignore large_copy_struct -- a call has one, with its picture, and it is copied a few times in 10 ms
 pub struct SipMedia {
     pub codec: SipCodec
     /// The payload type they gave the codec.
@@ -34,6 +35,8 @@ pub struct SipMedia {
     pub dtls: bool = false
     /// Reports come and go on the port of the sound. Only with DTLS.
     pub mux: bool = false
+    /// The picture beside it.
+    pub picture: Option<SipSight> = .None
 }
 
 /// How the sound of an SDP section is locked.
@@ -59,6 +62,8 @@ pub struct SipSound {
     /// With DTLS: the certificate that they will show.
     pub print: Option<freemix.network.WebrtcFingerprint> = .None
     priv mux: bool = false
+    /// The picture beside it, if they sent one that we can use.
+    priv sight: Option<SipSightOffer> = .None
 }
 
 /// What the session or one section says about DTLS.
@@ -187,6 +192,7 @@ pub fn SipSound.parse(sdp: str, by: SipLock = .Open) -> SipSound fails { SipErro
     }
     out.sends = way == "sendrecv" || way == "sendonly"
     out.hears = (way == "sendrecv" || way == "recvonly") && !zero
+    out.sight = sdp_sight(sdp, by, out.print)
     out
 }
 
@@ -224,6 +230,18 @@ pub fn sip_offer(host: str, port: u16, session: u64, version: u64, codecs: [SipC
     "${sdp_head(host, session, version)}${sdp_sound(port, rows.view_of(), digits.view_of(), way_text(true, hears), if lock.is_empty() { "RTP/AVP" } else { protocol }, lock)}"
 }
 
+/// An offer of ours in a call that goes on: every section that they know stays in its place (RFC 3264 §8), and those that
+/// are not used are refused again. `sound` and `sight` are ours, `sight` empty without a picture.
+pub fn SipSound.again(s: SipSound, head: str, sound: str, sight: str) -> str {
+    let out = head.clone()
+    for i in 0..s.sections.len() {
+        let (kind, protocol, format) = s.sections[i]
+        let ours = s.sight is .Some(o) && o.section == i && !sight.is_empty()
+        out = if i == s.taken { "${out}${sound}" } else if ours { "${out}${sight}" } else { "${out}m=${kind} 0 ${protocol} ${format}\r\n" }
+    }
+    out
+}
+
 /// What sound in `codec` is sent as.
 pub fn SipSound.media(s: SipSound, codec: SipCodec, at: std.sys.SocketAddr) -> SipMedia {
     let (kind, digits) = match codec { .Pcmu => (0u8, s.digits), .Pcma => (8u8, s.digits), .Opus => (s.opus ?? OPUS_TYPE, s.opus_digits) }
@@ -239,7 +257,8 @@ pub fn SipSound.choose(s: SipSound, ours: [SipCodec]) -> Option<SipCodec> {
     .None
 }
 
-pub fn SipSound.answer(s: SipSound, host: str, port: u16, session: u64, version: u64, codec: SipCodec, hears: bool, lock: str = "") -> str {
+/// `sight` is our port for a picture that we take, with the lines that lock it.
+pub fn SipSound.answer(s: SipSound, host: str, port: u16, session: u64, version: u64, codec: SipCodec, hears: bool, lock: str = "", sight: Option<(u16, str)> = .None) -> str {
     let out = sdp_head(host, session, version)
     for i in 0..s.sections.len() {
         let (kind, protocol, format) = s.sections[i]
@@ -247,7 +266,7 @@ pub fn SipSound.answer(s: SipSound, host: str, port: u16, session: u64, version:
             let agreed = s.media(codec, std.sys.SocketAddr.localhost(9))
             let digits: Vec<(u8, u64)> = if agreed.digits is .Some(n) { [(n, codec.clock())] } else { [] }
             "${out}${sdp_sound(port, [(codec, agreed.kind)][..], digits.view_of(), way_text(s.hears, s.sends && hears), protocol, lock)}"
-        }
+        } else if sight is .Some((there, keys)) && s.sight is .Some(o) && o.section == i { "${out}${sight_answer(o, there, protocol, hears, keys)}" }
             // Declined, but every line has to be answered (RFC 3264 §6).
             else { "${out}m=${kind} 0 ${protocol} ${format}\r\n" }
     }

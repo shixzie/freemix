@@ -46,6 +46,7 @@ pub struct SipCallReport {
     pub sound: Option<SipLineStats>
     /// See `SipCommand.Music`.
     pub music: bool = false
+    pub picture: Option<SipPictureStats> = .None
 }
 
 @derive(Eq, Show)
@@ -88,12 +89,16 @@ priv struct SipLeg {
     /// Keys that came one way and may still come the other.
     keys: Vec<SipKey> = []
     line: SipLine
+    /// None or one: an element can be changed in its place, the value of an `Option` cannot.
+    sight: Vec<SipPictureLine> = []
 }
 
 pub struct SipSwitch {
     priv agent: SipAgent
     priv silence_ms: u64
     priv held_ms: u64
+    /// Pictures come in the places after those of the sound.
+    priv places: u64
     priv seed: Vec<u8>
     priv legs: Vec<SipLeg> = []
     priv log: Vec<SipLogRow> = []
@@ -107,7 +112,8 @@ pub fn SipSwitch.new(move setup: SipSetup, seed: [u8]) -> SipSwitch {
     let now_s = setup.now_s
     let config = move setup.agent
     config.now_s = now_s
-    SipSwitch { agent: SipAgent.new(move config, seed), silence_ms, held_ms, seed: seed.to_vec() }
+    let places = config.max_calls
+    SipSwitch { agent: SipAgent.new(move config, seed), silence_ms, held_ms, places, seed: seed.to_vec() }
 }
 
 priv fn note(mut s: SipSwitch, now_ms: u64, event: SipEvent) {
@@ -145,6 +151,48 @@ priv fn arm(s: SipSwitch, id: u64, phone: u64, media: SipMedia, mut line: SipLin
     } else if s.agent.keys(id) is .Some((ours, theirs)) { line.lock(ours, theirs) }
 }
 
+priv fn line_random(s: SipSwitch, line: u64, what: str) -> [u8; 32] {
+    let raw = s.seed.clone()
+    for k in 0..8 { raw.push((line >> (8 * k) & 255).to_u8()) }
+    for b in sip_raw(what) { raw.push(b) }
+    std.crypto.sha256(raw.view_of())
+}
+
+/// The picture of a call as it was agreed now.
+priv fn settle_sight(mut s: SipSwitch, id: u64, phone: u64, media: SipMedia, now_ms: u64) {
+    let .Some(i) = leg_of(s, id) else { return }
+    let .Some(sight) = media.picture else {
+        s.legs[i].sight = []
+        return
+    }
+    if s.legs[i].sight.is_empty() {
+        let random = line_random(s, phone, "picture")
+        if picture_line(sight, s.agent.source(id) ?? sight.at, random[..], now_ms) is .Some(line) { s.legs[i].sight.push(move line) }
+    }
+    // lint-ignore silent_catch -- empty only when the line could not be made, and then the call goes on without a picture
+    let line = s.legs[i].sight.pop() catch { _ => return }
+    let before = line.media()
+    if before != sight { line.change(sight, now_ms) }
+    if sight.keys > 0 && (before.keys != sight.keys || (line.path.guard is .None && line.path.shakes.is_empty())) {
+        if sight.dtls {
+            let seed = s.seed.clone()
+            for b in sip_raw("dtls picture ${phone} ${sight.keys}") { seed.push(b) }
+            if s.agent.prints(id) is .Some((own, print)) { path_expect(mut line.path, own, print, seed.view_of()) }
+        } else if s.agent.sight_keys(id) is .Some((ours, theirs)) { path_lock(mut line.path, ours, theirs) }
+    }
+    s.legs[i].sight.push(move line)
+}
+
+/// What the signalling had to tell: wishes for a picture stay here, the rest is noted.
+priv fn settle_event(mut s: SipSwitch, now_ms: u64, event: SipEvent) {
+    if event is .Refresh { id } {
+        if leg_of(s, id) is .Some(i) { for l in mut s.legs[i].sight { picture_wish(mut l, now_ms) } }
+        return
+    }
+    if event is .Digit { id, digit } && !key_is_new(mut s, now_ms, id, digit, true) { return }
+    note(mut s, now_ms, event)
+}
+
 /// Brings the lines in step with the calls and gathers what is to be sent.
 priv fn settle(mut s: SipSwitch, now_ms: u64) {
     let calls = s.agent.calls()
@@ -177,23 +225,19 @@ priv fn settle(mut s: SipSwitch, now_ms: u64) {
                 }
             }
             .None => {
-                let raw = s.seed.clone()
-                for k in 0..8 { raw.push((c.line >> (8 * k) & 255).to_u8()) }
-                let random = std.crypto.sha256(raw.view_of())
+                let random = line_random(s, c.line, "")
                 let line = SipLine.new(media, s.agent.source(c.id) ?? media.at, random[..], now_ms)
                 arm(s, c.id, c.line, media, mut line)
                 s.legs.push(SipLeg { id: c.id, phone: c.line, place: c.place, held: c.our_hold, quiet: c.their_hold, line: move line })
             }
         }
+        settle_sight(mut s, c.id, c.line, media, now_ms)
     }
     for i in 0..s.legs.len() {
         let id = s.legs[i].id
         for digit in s.legs[i].line.take_digits() { if key_is_new(mut s, now_ms, id, digit, false) { note(mut s, now_ms, .Digit { id, digit: digit.clone() }) } }
     }
-    for event in s.agent.take_events() {
-        if event is .Digit { id, digit } && !key_is_new(mut s, now_ms, id, digit, true) { continue }
-        note(mut s, now_ms, event)
-    }
+    for event in s.agent.take_events() { settle_event(mut s, now_ms, event) }
     for send in s.agent.take_sends() { s.outs.push(.Signal { flow: send.flow, bytes: send.bytes.clone() }) }
 }
 
@@ -204,6 +248,7 @@ pub fn SipSwitch.receive(mut s: SipSwitch, now_ms: u64, arrival: SipArrival) {
             settle(mut s, now_ms)
         }
         .Sound { place, rtcp, from, bytes } => for i in 0..s.legs.len() {
+            if s.legs[i].place + s.places == place { for l in mut s.legs[i].sight { l.take(now_ms, from, bytes.view_of(), rtcp) } }
             if s.legs[i].place != place { continue }
             if rtcp { s.legs[i].line.report(now_ms, from, bytes.view_of()) } else { s.legs[i].line.packet(now_ms, from, bytes.view_of()) }
         },
@@ -216,6 +261,8 @@ pub fn SipSwitch.tick(mut s: SipSwitch, now_ms: u64) {
         // Our own hold has no limit: the operator wanted it, and OPTIONS tells whether they are there.
         else if s.legs[i].quiet && !s.legs[i].held && s.legs[i].line.quiet_ms(now_ms) > s.held_ms { s.agent.lose(now_ms, s.legs[i].id) }
         for d in s.legs[i].line.sends(now_ms) { s.outs.push(.Sound { place: s.legs[i].place, rtcp: d.rtcp, to: d.to, bytes: d.bytes.clone() }) }
+        let place = s.legs[i].place + s.places
+        for l in mut s.legs[i].sight { for d in l.sends(now_ms) { s.outs.push(.Sound { place, rtcp: d.rtcp, to: d.to, bytes: d.bytes.clone() }) } }
     }
     s.agent.tick(now_ms)
     settle(mut s, now_ms)
@@ -283,6 +330,45 @@ pub fn SipSwitch.speak(mut s: SipSwitch, id: u64, stereo: [f32]) { if leg_of(s, 
 /// What waits to be heard is dropped.
 pub fn SipSwitch.hush(mut s: SipSwitch, id: u64) { if leg_of(s, id) is .Some(i) { s.legs[i].line.hush() } }
 
+/// Packets of their picture since the last time, none while the call is on hold.
+pub fn SipSwitch.take_pieces(mut s: SipSwitch, id: u64) -> Vec<freemix.network.RtpPacket> {
+    let .Some(i) = leg_of(s, id) else { return [] }
+    let mute = leg_mute(s.legs[i])
+    let out: Vec<freemix.network.RtpPacket> = []
+    for l in mut s.legs[i].sight { for p in l.pieces() { if !mute { out.push(p.clone()) } } }
+    out
+}
+
+/// What their decoder lacks: a picture that needs none before it, or single packets.
+pub fn SipSwitch.lack(mut s: SipSwitch, now_ms: u64, id: u64, start: bool, lost: Vec<u16>) {
+    let .Some(i) = leg_of(s, id) else { return }
+    let aloud = false
+    for l in mut s.legs[i].sight {
+        l.again(lost)
+        if start && l.start_over(now_ms) { aloud = true }
+    }
+    if aloud {
+        s.agent.refresh(now_ms, id)
+        settle(mut s, now_ms)
+    }
+}
+
+/// One encoded picture for them, cut for RTP. False when it did not go, and they need a new start.
+pub fn SipSwitch.show(mut s: SipSwitch, id: u64, at_ms: u64, payloads: [Vec<u8>]) -> bool {
+    let .Some(i) = leg_of(s, id) else { return false }
+    let good = false
+    for l in mut s.legs[i].sight { good = l.give(at_ms, payloads) }
+    good
+}
+
+/// Whether they asked for a picture that needs none before it, told once.
+pub fn SipSwitch.wished(mut s: SipSwitch, id: u64) -> bool {
+    let .Some(i) = leg_of(s, id) else { return false }
+    let out = false
+    for l in mut s.legs[i].sight { out = l.wished() }
+    out
+}
+
 pub fn SipSwitch.status(s: SipSwitch, after: u64) -> SipStatus {
     let (_, remembered) = s.agent.sizes()
     let out = SipStatus { on: true, registration: s.agent.registration(), last: s.last, refused: s.agent.refused + s.agent.limited, malformed: s.agent.malformed, remembered }
@@ -292,7 +378,8 @@ pub fn SipSwitch.status(s: SipSwitch, after: u64) -> SipStatus {
         // Agreed is not enough: with DTLS the keys come after the call was answered.
         let dtls = match call.media { .Some(m) => m.dtls, .None => false }
         if dtls { call.encrypted = call.encrypted && (match leg_of(s, call.id) { .Some(i) => s.legs[i].line.locked(), .None => false }) }
-        out.calls.push(SipCallReport { dialled: s.agent.dialled(call.id), call: call.clone(), sound, music: match leg_of(s, call.id) { .Some(i) => s.legs[i].music, .None => false } })
+        out.calls.push(SipCallReport { dialled: s.agent.dialled(call.id), call: call.clone(), sound, music: match leg_of(s, call.id) { .Some(i) => s.legs[i].music, .None => false },
+            picture: match leg_of(s, call.id) { .Some(i) if !s.legs[i].sight.is_empty() => .Some(s.legs[i].sight[0].stats()), _ => .None } })
     }
     for row in s.log { if row.number > after { out.events.push(row.clone()) } }
     out

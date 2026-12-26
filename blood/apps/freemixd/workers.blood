@@ -95,7 +95,7 @@ priv fn crew_problem(lane: CrewLane) -> (str, str) {
 
 /// One worker, from start to end. False when it left something undone.
 // lint-ignore unused_needs -- `Env.Snapshot` below needs `std.sys.Env`: the compiler refuses this function without it
-priv fn crew_lane(lane: CrewLane, plan: CrewPlan, resting: std.sync.Atomic<bool>, hanging_up: std.sync.Atomic<bool>) -> bool
+priv fn crew_lane(lane: CrewLane, plan: CrewPlan, guest_returns: freemix.guest_media.ReturnDesk, resting: std.sync.Atomic<bool>, hanging_up: std.sync.Atomic<bool>) -> bool
     needs { WorkerWatch, Vetting, freemix.ptz.PtzDesk, DirectControl, RtmpTape, ProgressQueue, ScriptDisk, InputQueue, TimedImageQueue,
         StingerPasses, TitlePreviewQueue, RoomPictures, GradePreviewQueue, LutQueue, VetDesk, DeckQueue, GuestPictureQueue, ImportQueue,
         TlsRotation, PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.live_sink.VolumeSys, std.tasks.Tasks,
@@ -122,7 +122,7 @@ priv fn crew_lane(lane: CrewLane, plan: CrewPlan, resting: std.sync.Atomic<bool>
         .GuestPictures => guest_picture_worker(),
         .Phones => {
             if plan.sockets is .Some(sockets) {
-                provide { std.sys.Env.Snapshot } { phone_worker(sockets, plan.phones, plan.gateway, hanging_up) }
+                provide { std.sys.Env.Snapshot } { phone_worker(sockets, plan.phones, plan.gateway, guest_returns, hanging_up) }
             }
         },
     }
@@ -130,7 +130,7 @@ priv fn crew_lane(lane: CrewLane, plan: CrewPlan, resting: std.sync.Atomic<bool>
 }
 
 /// Runs the lanes from `at` on, each on its own thread, until all have ended. Answers with those that failed.
-priv fn crew_from(lanes: [CrewLane], at: u64, plan: CrewPlan, resting: std.sync.Atomic<bool>, hanging_up: std.sync.Atomic<bool>) -> Vec<CrewLane>
+priv fn crew_from(lanes: [CrewLane], at: u64, plan: CrewPlan, guest_returns: freemix.guest_media.ReturnDesk, resting: std.sync.Atomic<bool>, hanging_up: std.sync.Atomic<bool>) -> Vec<CrewLane>
     needs { WorkerWatch, Vetting, freemix.ptz.PtzDesk, DirectControl, RtmpTape, ProgressQueue, ScriptDisk, InputQueue, TimedImageQueue,
         StingerPasses, TitlePreviewQueue, RoomPictures, GradePreviewQueue, LutQueue, VetDesk, DeckQueue, GuestPictureQueue, ImportQueue,
         TlsRotation, PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.live_sink.VolumeSys, std.tasks.Tasks,
@@ -138,8 +138,8 @@ priv fn crew_from(lanes: [CrewLane], at: u64, plan: CrewPlan, resting: std.sync.
     if at >= lanes.len() { return [] }
     let lane = lanes[at]
     scope {
-        let one = fork { crew_lane(lane, plan, resting, hanging_up) }
-        let failed = crew_from(lanes, at + 1, plan, resting, hanging_up)
+        let one = fork { crew_lane(lane, plan, guest_returns, resting, hanging_up) }
+        let failed = crew_from(lanes, at + 1, plan, guest_returns, resting, hanging_up)
         if !(std.tasks.Task.join(move one) is .Ok(true)) { failed.push(lane) }
         failed
     }

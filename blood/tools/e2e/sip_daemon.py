@@ -27,7 +27,7 @@ class Desk(Studio):
     def __init__(self, name, *more, at="127.0.0.1", secret=None, inputs=(5, 6), rtc=None, web="127.0.0.1", tls=None, gain=0, rules=()):
         """`gain` is the fader of every guest, in thousandths of a dB."""
         self.gain = gain
-        self.sip = "%s:%d" % (at, S.free_port(20))
+        self.sip = "%s:%d" % (at, S.free_port(36 if "--sip-video" in more else 20))
         self.more = {"FREEMIX_SIP_PASSWORD": secret} if secret else {}
         try:
             super().__init__(name, list(inputs), rules=rules, extra=["--sip-listen", self.sip, *more], rtc=rtc, web=web, tls=tls)
@@ -63,7 +63,7 @@ class Desk(Studio):
         try:
             return until("a call of %s" % name, seconds, lambda: next((c for c in self.calls()["calls"] if name in c["name"] + c["number"] and fits(c)), None))
         except (Failed, S.Failed) as why:
-            raise Failed("%s; the daemon has %s" % (why, json.dumps(self.calls())[-900:]))
+            raise Failed("%s; the daemon has %s" % (why, json.dumps(self.calls()["calls"])[-1200:]))
 
     def gone(self, call, seconds=10):
         until("the end of call %d" % call, seconds, lambda: not any(c["call"] == call for c in self.calls()["calls"]))
@@ -120,8 +120,18 @@ def right(what, desk, span, hz, off=1.0):
 
 
 def silent(what, desk, span, hz):
-    _, a = desk.heard(span, hz)
+    a = trace(desk.sound[int((span[0] + desk.early) * 48000):int((span[1] + desk.early) * 48000)], 48000, hz)
     check("%s (%.0f dB)" % (what, db(a / 0.25)), db(a / 0.25) < -40, a)
+
+
+def trace(samples, rate, hz):
+    """The strongest amplitude within 1 % of a frequency over the whole span, a short burst included. The span is faded
+    in and out (Hann), or two loud voices alone would read as -40 dB of any other tone."""
+    samples = samples[::6]  # tones here are below 2 kHz
+    n, rate = len(samples), rate / 6
+    faded = [v * (1 - math.cos(2 * math.pi * i / n)) for i, v in enumerate(samples)]
+    step = rate / n
+    return max(level(faded, rate, hz + k * step) for k in range(-int(hz / 100 / step), int(hz / 100 / step) + 1))
 
 
 def ear(what, samples, rate, wanted, own, back=1):

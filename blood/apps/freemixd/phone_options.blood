@@ -9,7 +9,8 @@ priv const SIP_PASSWORD_VARIABLE: str = "FREEMIX_SIP_PASSWORD"
 priv const SIP_TLS_OPTION: str = "--sip-tls"
 priv const SIP_ENCRYPTED_OPTION: str = "--sip-encrypted"
 priv const SIP_DIAL_OPTION: str = "--sip-dial"
-priv const SIP_HELP: str = "  --sip-listen IP:PORT           also take phone calls by SIP at this address of this computer, over\n                                UDP and TCP, with sound only. Who dials an invitation is that guest;\n                                anybody else waits for an answer. Sound uses the ports from PORT+2\n                                to PORT+17. Requires --guest-voice\n  --sip-tls PORT                 also take calls over TLS 1.3 at this port of the same address, with\n                                the certificate of the web page. Phones that ask for it get encrypted\n                                sound (SRTP, with keys from DTLS or else SDES); the others are still\n                                taken\n  --sip-encrypted                refuse every call whose signalling or sound is not encrypted.\n                                Requires --sip-tls\n  --sip-allow NETWORK            addresses that may call and be called, such as 192.168.1.0/24. May be\n                                repeated. Default: this computer only\n  --sip-registrar USER@IP:PORT[,domain=NAME][,login=NAME][,tcp|,tls[,ca=FILE]]\n                                sign in to a phone system, to be called there and to dial through it.\n                                tls requires --sip-tls, and a certificate for the domain NAME from FILE\n                                or from an authority of this computer. The password is read from\n                                FREEMIX_SIP_PASSWORD\n  --sip-dial NUMBER              only this number may be dialled; with * at its end, every number that\n                                begins like it. May be repeated. Default: whatever an operator dials\n"
+priv const SIP_VIDEO_OPTION: str = "--sip-video"
+priv const SIP_HELP: str = "  --sip-listen IP:PORT           also take phone calls by SIP at this address of this computer, over\n                                UDP and TCP. Who dials an invitation is that guest;\n                                anybody else waits for an answer. Sound uses the ports from PORT+2\n                                to PORT+17. Requires --guest-voice\n  --sip-video                    calls may have a picture too, H.264 or VP8, both ways. Pictures use the\n                                ports from PORT+18 to PORT+33\n  --sip-tls PORT                 also take calls over TLS 1.3 at this port of the same address, with\n                                the certificate of the web page. Phones that ask for it get encrypted\n                                sound (SRTP, with keys from DTLS or else SDES); the others are still\n                                taken\n  --sip-encrypted                refuse every call whose signalling or sound is not encrypted.\n                                Requires --sip-tls\n  --sip-allow NETWORK            addresses that may call and be called, such as 192.168.1.0/24. May be\n                                repeated. Default: this computer only\n  --sip-registrar USER@IP:PORT[,domain=NAME][,login=NAME][,tcp|,tls[,ca=FILE]]\n                                sign in to a phone system, to be called there and to dial through it.\n                                tls requires --sip-tls, and a certificate for the domain NAME from FILE\n                                or from an authority of this computer. The password is read from\n                                FREEMIX_SIP_PASSWORD\n  --sip-dial NUMBER              only this number may be dialled; with * at its end, every number that\n                                begins like it. May be repeated. Default: whatever an operator dials\n"
 
 @derive(Eq)
 priv struct PhoneRegistrar {
@@ -30,6 +31,7 @@ priv struct PhoneLaunch {
     registrar: Option<PhoneRegistrar> = .None
     tls: Option<u16> = .None
     encrypted: bool = false
+    video: bool = false
     dial: Vec<str> = []
 }
 
@@ -72,6 +74,15 @@ priv fn phone_pattern(text: str) -> bool {
     head.is_empty() == false && phone_word(head)
 }
 
+/// An option without a value.
+priv fn phone_flag(mut launch: PhoneLaunch, name: str, value: bool) fails { freemix.daemon_arguments.ArgError } {
+    if value { fail talk_option_error("${name} takes no value") }
+    let video = name == SIP_VIDEO_OPTION
+    let given = if video { launch.video } else { launch.encrypted }
+    if given { fail talk_option_error("duplicate option `${name}`") }
+    if video { launch.video = true } else { launch.encrypted = true }
+}
+
 /// Takes the options out of `args`.
 priv fn take_phone_options(args: Vec<str>) -> (Vec<str>, PhoneLaunch) fails { freemix.daemon_arguments.ArgError } {
     let rest: Vec<str> = []
@@ -82,14 +93,12 @@ priv fn take_phone_options(args: Vec<str>) -> (Vec<str>, PhoneLaunch) fails { fr
         let split = std.text.find(raw, "=") ?? raw.len()
         let name = raw[0..split].clone()
         at += 1
-        if name != SIP_OPTION && name != SIP_ALLOW_OPTION && name != SIP_REGISTRAR_OPTION && name != SIP_TLS_OPTION && name != SIP_ENCRYPTED_OPTION && name != SIP_DIAL_OPTION {
+        if ![SIP_OPTION, SIP_ALLOW_OPTION, SIP_REGISTRAR_OPTION, SIP_TLS_OPTION, SIP_ENCRYPTED_OPTION, SIP_DIAL_OPTION, SIP_VIDEO_OPTION].any({ o => o == name }) {
             rest.push(raw.clone())
             continue
         }
-        if name == SIP_ENCRYPTED_OPTION {
-            if split < raw.len() { fail talk_option_error("${name} takes no value") }
-            if launch.encrypted { fail talk_option_error("duplicate option `${name}`") }
-            launch.encrypted = true
+        if name == SIP_ENCRYPTED_OPTION || name == SIP_VIDEO_OPTION {
+            phone_flag(mut launch, name, split < raw.len())?
             continue
         }
         let value: str = ""
@@ -125,15 +134,18 @@ priv fn take_phone_options(args: Vec<str>) -> (Vec<str>, PhoneLaunch) fails { fr
     (rest, launch)
 }
 
+/// Pairs of ports: one for each call, and one more for its picture.
+priv fn phone_places(launch: PhoneLaunch) -> u64 { if launch.video { 2 * PHONE_CALLS } else { PHONE_CALLS } }
+
 priv fn check_phone_launch(launch: PhoneLaunch, guests: GuestLaunch) fails { freemix.daemon_arguments.ArgError } {
     if launch.listen is .None {
-        if !launch.allow.is_empty() || launch.registrar is .Some(_) || launch.tls is .Some(_) || launch.encrypted || !launch.dial.is_empty() { fail talk_option_error("the other options of phone calls require ${SIP_OPTION}") }
+        if !launch.allow.is_empty() || launch.registrar is .Some(_) || launch.tls is .Some(_) || launch.encrypted || launch.video || !launch.dial.is_empty() { fail talk_option_error("the other options of phone calls require ${SIP_OPTION}") }
         return
     }
     if !guest_enabled(guests) { fail talk_option_error("${SIP_OPTION} requires ${TALK_VOICE_OPTION}") }
     if launch.tls is .Some(port) && launch.listen is .Some(text) && freemix.sip.sip_listen_address(text) is .Some(at) {
         let first = at.port()
-        if port == first || (port >= first + 2 && port <= first + 1 + 2 * PHONE_CALLS.to_u16()) { fail talk_option_error("${SIP_TLS_OPTION} must not be ${first} or one of the ports from ${first + 2} to ${first + 1 + 2 * PHONE_CALLS.to_u16()}, which calls need") }
+        if port == first || (port >= first + 2 && port <= first + 1 + 2 * phone_places(launch).to_u16()) { fail talk_option_error("${SIP_TLS_OPTION} must not be ${first} or one of the ports from ${first + 2} to ${first + 1 + 2 * phone_places(launch).to_u16()}, which calls need") }
     }
     // The phone system may connect to us for a call, instead of using the connection that we signed in with.
     if launch.registrar is .Some(r) && r.tls && launch.tls is .None { fail talk_option_error("a ${SIP_REGISTRAR_OPTION} with tls requires ${SIP_TLS_OPTION}") }
@@ -146,7 +158,7 @@ priv fn phone_setup(launch: PhoneLaunch, password: str) -> Option<freemix.sip.Si
     let allow: Vec<freemix.sip.SipNet> = []
     for text in launch.allow { if freemix.sip.SipNet.parse(text) is .Some(net) { allow.push(net) } }
     if allow.is_empty() { allow = freemix.sip.sip_loopback() }
-    let agent = freemix.sip.SipConfig { at, allow, codecs: [.Opus, .Pcmu, .Pcma], max_calls: PHONE_CALLS, media_port: at.port() + 2, ring_ms: PHONE_RING_MS,
+    let agent = freemix.sip.SipConfig { at, allow, codecs: [.Opus, .Pcmu, .Pcma], max_calls: PHONE_CALLS, pictures: launch.video, media_port: at.port() + 2, ring_ms: PHONE_RING_MS,
         tls_port: launch.tls, encrypted: launch.encrypted, limits: freemix.sip.sip_door_limits(), numbers: launch.dial.clone() }
     if launch.registrar is .Some(r) {
         agent.user = r.user.clone()
@@ -162,5 +174,5 @@ priv fn open_phones(launch: PhoneLaunch, web_tls: bool) -> Option<freemix.sip.Si
     if launch.tls is .Some(_) && !web_tls { fail WebError { message: "${SIP_TLS_OPTION} needs the web page to use TLS, for its certificate" } }
     if launch.registrar is .Some(r) && r.tls { let _ = phone_roots(launch)? }
     let .Some(at) = freemix.sip.sip_listen_address(text) else { fail WebError { message: "invalid ${SIP_OPTION}" } }
-    .Some(freemix.sip.SipSockets.open(at, true, at.port() + 2, PHONE_CALLS, launch.tls) catch { _ => fail WebError { message: "could not bind ${SIP_OPTION} ${text}, the ports for sound after it${if launch.tls is .Some(port) { " and ${SIP_TLS_OPTION} ${port}" } else { "" }}" } })
+    .Some(freemix.sip.SipSockets.open(at, true, at.port() + 2, phone_places(launch), launch.tls) catch { _ => fail WebError { message: "could not bind ${SIP_OPTION} ${text}, the ports for sound after it${if launch.tls is .Some(port) { " and ${SIP_TLS_OPTION} ${port}" } else { "" }}" } })
 }

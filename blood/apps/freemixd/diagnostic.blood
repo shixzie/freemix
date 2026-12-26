@@ -379,10 +379,10 @@ priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<D
         health_due(watch, now_ms)
     }
     if !due { return }
-    let (status, sync, free, starts, helpers, facts, looks, clock, claimed) = media.with { live =>
+    let (status, sync, free, starts, helpers, facts, looks, clock, claimed, stopped) = media.with { live =>
         let status = describe_media(live)
         let facts = show_facts(live, status)
-        (status, sync_readings(live), live.disk.available, helper_starts(live), helper_count(live), facts, input_looks(live), timecode_trouble(live.timecode) ?? TimecodeTrouble {}, omt_claims(live))
+        (status, sync_readings(live), live.disk.available, helper_starts(live), helper_count(live), facts, input_looks(live), timecode_trouble(live.timecode) ?? TimecodeTrouble {}, omt_claims(live), live.sound.stopped.is_some())
     }
     let host = StatisticsDesk.signals()
     let (news, paces) = health.with { mut watch =>
@@ -396,6 +396,7 @@ priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<D
         extra.push(freemix.control.HealthReading { rule: .TimecodeLost, milli: std.num.min<u64>(clock.free_ms, 86_400_000).to_i64() })
         extra.push(freemix.control.HealthReading { rule: .TimecodeJump, milli: std.num.min<u64>(clock.jump_milli, 1_000_000_000_000).to_i64() })
         extra.push(freemix.control.HealthReading { rule: .OmtAddressClaimed, milli: milli_of(claimed) })
+        extra.push(freemix.control.HealthReading { rule: .SoundStopped, milli: if stopped { 1_000 } else { 0 } })
         if freemix.daemon_statistics.worst_input_share(paces) is .Some(n) { extra.push(freemix.control.HealthReading { rule: .InputStutter, milli: n.to_i64() }) }
         measure_health(mut watch, status.destinations, free, sync, now_ms, extra, host.cpu_permille)
         let news = watch.desk.news(watch.announced)

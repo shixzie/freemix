@@ -21,6 +21,8 @@ priv const REGISTER_AGAIN_MS: u64 = 30_000
 priv const REGISTER_LATEST_MS: u64 = 1_800_000
 /// Keeps a router's way open between the registrar and us (RFC 5626 §3.5).
 priv const OPEN_WAY_MS: u64 = 20_000
+/// How telephones without RTCP feedback ask for a picture that needs none before it (RFC 5168).
+priv const MEDIA_CONTROL: str = "application/media_control+xml"
 priv const ALLOW: str = "INVITE, ACK, CANCEL, BYE, OPTIONS, INFO, UPDATE"
 /// What a request may insist on: session timers (RFC 4028) and taking over a call (RFC 3891).
 priv const KNOWN: str = "timer, replaces"
@@ -55,6 +57,9 @@ pub struct SipConfig {
     pub tls_port: Option<u16> = .None
     /// The time in Unix seconds, for our certificate for DTLS. Without it keys only come in SDP.
     pub now_s: Option<u64> = .None
+    /// Whether the application takes and gives pictures. That of the call in place `i` uses `media_port` plus
+    /// `2 * (max_calls + i)`.
+    pub pictures: bool = false
     /// Nothing but calls whose signalling and sound are both encrypted.
     pub encrypted: bool = false
     pub limits: SipLimits = SipLimits {}
@@ -65,7 +70,7 @@ pub struct SipConfig {
 /// A copy, which nothing makes by accident: it holds the password.
 pub fn SipConfig.again(c: SipConfig) -> SipConfig {
     let out = SipConfig { user: c.user.clone(), at: c.at, allow: c.allow.clone(), codecs: c.codecs.clone(), max_calls: c.max_calls, media_port: c.media_port, ring_ms: c.ring_ms, dial_ms: c.dial_ms,
-        tls_port: c.tls_port, now_s: c.now_s, encrypted: c.encrypted, limits: c.limits, numbers: c.numbers.clone() }
+        tls_port: c.tls_port, now_s: c.now_s, pictures: c.pictures, encrypted: c.encrypted, limits: c.limits, numbers: c.numbers.clone() }
     if c.registrar is .Some(r) {
         out.registrar = .Some(SipRegistrar { domain: r.domain.clone(), flow: r.flow, user: r.user.clone(), login: r.login.clone(), secret: r.secret.again(), expires_s: r.expires_s })
     }
@@ -97,6 +102,8 @@ pub enum SipEvent {
     /// Another phone went on with the call: they transferred it.
     Taken { id: u64 }
     Digit { id: u64, digit: str }
+    /// They need a picture that needs none before it (RFC 5168).
+    Refresh { id: u64 }
     Ended { id: u64, why: SipWhy }
     Registered { expires_s: u64 }
     RegisterFailed { status: u64 }
@@ -193,6 +200,11 @@ priv struct SipDialog {
     theirs: Option<SipKeys> = .None
     lock_tag: str = "1"
     keys: u64 = 0
+    /// The same for its picture, whose keys in SDP are its own.
+    sight_ours: Option<SipKeys> = .None
+    sight_theirs: Option<SipKeys> = .None
+    sight_tag: str = "1"
+    sight_keys: u64 = 0
     /// Its keys come from DTLS: the certificate they promised, and the protocol of the `m=` line.
     dtls: bool = false
     print: Option<freemix.network.WebrtcFingerprint> = .None
@@ -385,6 +397,24 @@ priv fn bracketed(a: std.sys.SocketAddr) -> str {
 priv fn contact(u: SipAgent, flow: SipFlow) -> str { "<sip:${u.config.user}@${bracketed(own_place(u, flow))}${if flow.tls { ";transport=tls" } else if flow.tcp { ";transport=tcp" } else { "" }}>" }
 priv fn media_host(u: SipAgent, flow: SipFlow) -> str { sip_host_of(own_place(u, flow)) }
 
+/// Both directions of the keys for a picture that came in SDP.
+pub fn SipAgent.sight_keys(u: SipAgent, id: u64) -> Option<(SipKeys, SipKeys)> {
+    for c in u.calls { if c.id == id && c.sight_ours is .Some(ours) && c.sight_theirs is .Some(theirs) { return .Some((ours.clone(), theirs.clone())) } }
+    .None
+}
+
+/// The same for its picture.
+priv fn sight_line(mut u: SipAgent, i: u64) -> str {
+    if u.calls[i].sight_ours is .None {
+        u.drawn += 1
+        let bytes = u.seed.clone()
+        for k in 0..8 { bytes.push((u.drawn >> (8 * k) & 255).to_u8()) }
+        for b in sip_raw("picture") { bytes.push(b) }
+        u.calls[i].sight_ours = .Some(SipKeys.new(std.crypto.sha256(bytes.view_of())[..]))
+    }
+    match u.calls[i].sight_ours { .Some(k) => k.line(u.calls[i].sight_tag), .None => "" }
+}
+
 /// The line with our keys, which are made when they are first needed.
 priv fn lock_line(mut u: SipAgent, i: u64) -> str {
     if u.calls[i].ours is .None {
@@ -410,6 +440,7 @@ priv fn keep_keys(mut u: SipAgent, i: u64, sound: SipSound, media: SipMedia) -> 
         u.calls[i].dtls = true
         u.calls[i].protocol = sound_protocol(sound)
         out.keys = u.calls[i].keys
+        if out.picture is .Some(p) { out.picture = .Some(SipSight { keys: out.keys, ..p }) }
         return out
     }
     let .Some(lock) = sound.crypto else { return out }
@@ -419,6 +450,15 @@ priv fn keep_keys(mut u: SipAgent, i: u64, sound: SipSound, media: SipMedia) -> 
         u.calls[i].keys += 1
     }
     out.keys = u.calls[i].keys
+    if out.picture is .Some(p) && sound.sight is .Some(o) && o.crypto is .Some(c) {
+        let same = match u.calls[i].sight_theirs { .Some(k) => k.same(c.keys), .None => false }
+        if !same {
+            u.calls[i].sight_theirs = .Some(c.keys.clone())
+            u.calls[i].sight_keys += 1
+        }
+        u.calls[i].sight_tag = c.tag.clone()
+        out.picture = .Some(SipSight { keys: u.calls[i].sight_keys, ..p })
+    }
     out
 }
 
@@ -445,12 +485,43 @@ priv fn offer_lock(mut u: SipAgent, i: u64) -> (str, str) {
 }
 priv fn media_port(u: SipAgent, place: u64) -> u16 { u.config.media_port + 2 * place.to_u16() }
 
+/// Everything we offer: with a picture when a call begins and the application has one, and later as the call is.
+priv fn whole_offer(mut u: SipAgent, i: u64, codecs: Vec<SipCodec>, hears: bool, lock: str, protocol: str) -> str {
+    let host = media_host(u, if u.calls[i].incoming && u.calls[i].state == .Answered { u.calls[i].answer_flow } else { u.calls[i].flow })
+    let (session, version) = (u.calls[i].session, u.calls[i].version)
+    let sound = sip_offer(host, media_port(u, u.calls[i].place), session, version, codecs.view_of(), hears, lock, protocol)
+    let now = match u.calls[i].media { .Some(m) => m.picture, .None => Option<SipSight>.None }
+    if now is .None && (!u.config.pictures || u.calls[i].sound is .Some(_)) {
+        return match u.calls[i].sound {
+            .Some(s) => {
+                let head = sdp_head(host, session, version)
+                s.again(head, freemix.types.text_from(sound, head.len()), "")
+            }
+            .None => sound,
+        }
+    }
+    let keys = ""
+    if !lock.is_empty() {
+        // What the sound offers, with keys of its own where they come in SDP.
+        if now is .Some(p) { u.calls[i].sight_tag = if p.dtls { u.calls[i].sight_tag.clone() } else { "1" } }
+        for line in lock.split("\r\n") { if !line.is_empty() { keys = if line.starts_with("a=crypto:") { "${keys}${sight_line(mut u, i)}" } else { "${keys}${line}\r\n" } } }
+    }
+    let sight = sight_offer(media_port(u, u.calls[i].place + u.config.max_calls), now, if lock.is_empty() { "RTP/AVP" } else { protocol }, hears, keys)
+    match u.calls[i].sound {
+        .Some(s) => {
+            let head = sdp_head(host, session, version)
+            s.again(head, freemix.types.text_from(sound, head.len()), sight)
+        }
+        .None => "${sound}${sight}",
+    }
+}
+
 // ---- Requests of ours ------------------------------------------------------
 
 priv fn request(u: SipAgent, method: str, uri: str, flow: SipFlow, branch: str, routes: [str], from: str, to: str, call_id: str, cseq: u64, more: str, body: str) -> Vec<u8> {
     let way = ""
     for r in routes { way = "${way}Route: ${r}\r\n" }
-    let kind = if body.is_empty() { "" } else { "Content-Type: application/sdp\r\n" }
+    let kind = if body.is_empty() || method == "INFO" { "" } else { "Content-Type: application/sdp\r\n" }
     sip_raw("${method} ${uri} SIP/2.0\r\nVia: SIP/2.0/${if flow.tls { "TLS" } else if flow.tcp { "TCP" } else { "UDP" }} ${bracketed(if flow.tls { u.config.at.with_port(u.config.tls_port ?? u.config.at.port()) } else { u.config.at })};branch=${branch};rport\r\nMax-Forwards: 70\r\n${way}From: ${from}\r\nTo: ${to}\r\nCall-ID: ${call_id}\r\nCSeq: ${cseq} ${method}\r\nUser-Agent: FreeMix\r\n${more}${kind}Content-Length: ${body.len()}\r\n\r\n${body}")
 }
 
@@ -459,11 +530,11 @@ priv fn call_request(u: SipAgent, c: SipDialog, method: str, cseq: u64, branch: 
 }
 
 /// Sends a request inside a call and waits for its answer.
-priv fn ask(mut u: SipAgent, i: u64, now_ms: u64, method: str, more: str) {
+priv fn ask(mut u: SipAgent, i: u64, now_ms: u64, method: str, more: str, body: str = "") {
     let branch = "z9hG4bK${draw(mut u)}"
     u.calls[i].cseq += 1
     let cseq = u.calls[i].cseq
-    let bytes = call_request(u, u.calls[i], method, cseq, branch, more, "")
+    let bytes = call_request(u, u.calls[i], method, cseq, branch, more, body)
     let flow = u.calls[i].flow
     u.calls[i].asking = .Some(SipTxn.new(now_ms, method, cseq, branch, flow, bytes))
     agent_send(mut u, flow, bytes)
@@ -489,11 +560,9 @@ priv fn locked_call(u: SipAgent, i: u64) -> bool { u.calls[i].dtls || u.calls[i]
 /// Offers the sound of the call again, with the hold as it is now.
 priv fn offer_again(mut u: SipAgent, i: u64, now_ms: u64) {
     let codecs = if u.calls[i].media is .Some(m) { [m.codec].to_vec() } else { u.config.codecs.clone() }
-    let host = media_host(u, u.calls[i].flow)
-    let port = media_port(u, u.calls[i].place)
     u.calls[i].version += 1
     let (lock, protocol) = if locked_call(u, i) { offer_lock(mut u, i) } else { ("", "") }
-    u.calls[i].sdp = sip_offer(host, port, u.calls[i].session, u.calls[i].version, codecs.view_of(), !u.calls[i].our_hold, lock, protocol)
+    u.calls[i].sdp = whole_offer(mut u, i, codecs, !u.calls[i].our_hold, lock, protocol)
     u.calls[i].hold_due = false
     send_invite(mut u, i, now_ms, "", 0)
 }
@@ -565,9 +634,17 @@ pub fn SipAgent.dial(mut u: SipAgent, now_ms: u64, target: str) -> u64 fails { S
     let i = u.calls.len() - 1
     // Keys that everybody on the way could read would be a promise that is not kept.
     let (lock, protocol) = if flow.tls { offer_lock(mut u, i) } else { ("", "") }
-    u.calls[i].sdp = sip_offer(media_host(u, flow), media_port(u, place), session, 1, u.config.codecs.view_of(), true, lock, protocol)
+    u.calls[i].sdp = whole_offer(mut u, i, u.config.codecs.clone(), true, lock, protocol)
     send_invite(mut u, i, now_ms, "", 0)
     id
+}
+
+/// Asks a telephone without RTCP feedback for a picture that needs none before it. Only when nothing else is being asked.
+pub fn SipAgent.refresh(mut u: SipAgent, now_ms: u64, id: u64) {
+    // lint-ignore silent_catch -- the call ended meanwhile, and its picture with it
+    let i = find_call(u, id) catch { _ => return }
+    if u.calls[i].state != .Talking || u.calls[i].asking is .Some(_) { return }
+    ask(mut u, i, now_ms, "INFO", "Content-Type: ${MEDIA_CONTROL}\r\n", "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<media_control><vc_primitive><to_encoder><picture_fast_update/></to_encoder></vc_primitive></media_control>\r\n")
 }
 
 /// How long the session may last as they want it, and who has to renew it, if they say so.
@@ -642,11 +719,16 @@ priv fn sound_answer(mut u: SipAgent, i: u64) {
         }
     }
     let ours = !u.calls[i].our_hold
+    let sight: Option<(u16, str)> = .None
+    if u.calls[i].media is .Some(m) && m.picture is .Some(p) {
+        let keys = if p.dtls { shake_lines(own_print(mut u), p.mux) } else if p.keys > 0 { sight_line(mut u, i) } else { "" }
+        sight = .Some((media_port(u, u.calls[i].place + u.config.max_calls), keys))
+    }
     let agreed = match (u.calls[i].sound, u.calls[i].media) {
-        (.Some(sound), .Some(media)) => if u.calls[i].asked { "" } else { sound.answer(host, port, u.calls[i].session, u.calls[i].version, media.codec, ours, lock) },
+        (.Some(sound), .Some(media)) => if u.calls[i].asked { "" } else { sound.answer(host, port, u.calls[i].session, u.calls[i].version, media.codec, ours, lock, sight) },
         _ => "",
     }
-    u.calls[i].sdp = if agreed.is_empty() { sip_offer(host, port, u.calls[i].session, u.calls[i].version, u.config.codecs.view_of(), ours, lock, protocol) } else { agreed }
+    u.calls[i].sdp = if agreed.is_empty() { whole_offer(mut u, i, u.config.codecs.clone(), ours, lock, protocol) } else { agreed }
 }
 
 pub fn SipAgent.answer(mut u: SipAgent, now_ms: u64, id: u64) fails { SipRefusal } {
@@ -939,6 +1021,16 @@ priv fn agree(u: SipAgent, m: SipMessage, flow: SipFlow, wish: SipLockWish) -> (
         at = flow.at.with_port(there.port())
     }
     let media = sound.media(codec, at)
+    if u.config.pictures && sound.sight is .Some(o) {
+        // The same rules. A picture from nowhere we may go is refused, and the sound goes on.
+        let sight = o.sight
+        if o.at is .Some(there) && !u.allows(there) {
+            if sip_inner(there) && !homeward(u, flow) {
+                sight.at = flow.at.with_port(there.port())
+                media.picture = .Some(sight)
+            }
+        } else { media.picture = .Some(sight) }
+    }
     (sound, media)
 }
 
@@ -1068,6 +1160,7 @@ priv fn set_media(mut u: SipAgent, i: u64, sound: SipSound, media: SipMedia, kno
     let next = keep_keys(mut u, i, sound, media)
     let before = u.calls[i].media
     if !known { if before is .Some(old) { next.at = old.at } }
+    if next.picture is .Some(p) && sound.sight is .Some(o) && o.at is .None && before is .Some(old) && old.picture is .Some(q) { next.picture = .Some(SipSight { at: q.at, ..p }) }
     u.calls[i].media = .Some(next)
     let was = match before { .Some(old) => !old.hears, .None => false }
     if was == next.hears { u.events.push(.TheirHold { id: u.calls[i].id, on: !next.hears }) }
@@ -1165,11 +1258,18 @@ priv fn asked_in_call(mut u: SipAgent, i: u64, now_ms: u64, flow: SipFlow, m: Si
             if fresh { u.calls[i].infos.push(number) }
             if u.calls[i].infos.len() > INFOS_KNOWN { u.calls[i].infos.drop_front(1) }
             u.calls[i].their_cseq = std.num.max(u.calls[i].their_cseq, number)
-            if fresh && info_digit(m.header("content-type") ?? "", m.body) is .Some(digit) { u.events.push(.Digit { id: u.calls[i].id, digit }) }
+            if fresh { info_event(mut u, u.calls[i].id, m) }
             reply(mut u, flow, m, 200, "OK", tag, [])
         }
         _ => reply(mut u, flow, m, 405, "Method Not Allowed", tag, [("Allow", ALLOW)]),
     }
+}
+
+/// What an INFO request that is new wants: a key, or a picture that needs none before it.
+priv fn info_event(mut u: SipAgent, id: u64, m: SipMessage) {
+    let kind = m.header("content-type") ?? ""
+    if info_digit(kind, m.body) is .Some(digit) { u.events.push(.Digit { id, digit }) }
+    if std.text.ascii_lower_str(kind).starts_with(MEDIA_CONTROL) && m.body.contains("picture_fast_update") { u.events.push(.Refresh { id }) }
 }
 
 /// The one key of an INFO request: `Signal=5` of `application/dtmf-relay`, or the bare key of `application/dtmf`.

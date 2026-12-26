@@ -23,12 +23,32 @@ test "phone calls: requests cross the wire whole, and a change without a key or 
     for key in ["", "a b", "é", "k".repeat(MAX_PHONE_KEY + 1)] { assert !valid_phone_key(key) }
 }
 
+test "phone calls: a call's picture has these words on the wire, a call without one says nothing of it, and a codec is a plain word" {
+    let row = PhoneCallRow { call: 1, incoming: true, state: "talking", name: "", number: "1" }
+    let seen = PhonePicture { codec: "h264", comes: true, goes: false, received: 5, sent: 4, lost: -1, their_loss: 3, resent: 2, starts: 1, bps: 700_000 }
+    let message = PhoneMessage { server: phn_server(), request_id: "a", registration: "none", calls: [row.clone()], events: [] }
+    let without = encode_server_line(.Phones(message.clone()))?
+    assert !without.contains("picture") && decode_server_line(without)? == .Phones(message.clone())
+    let told = PhoneMessage { calls: [PhoneCallRow { picture: .Some(seen.clone()), ..row.clone() }], ..message.clone() }
+    let line = encode_server_line(.Phones(told.clone()))?
+    let words = "\"picture\":{\"codec\":\"h264\",\"comes\":true,\"goes\":false,\"received\":5,\"sent\":4,\"lost\":-1,\"their_loss\":3,\"resent\":2,\"starts\":1,\"bps\":700000}"
+    assert line.contains(words) && decode_server_line(line)? == .Phones(told)
+    for codec in ["", "h 264", "H264", "\u{1b}[2J", "h26400000"] {
+        let bad = PhoneMessage { calls: [PhoneCallRow { picture: .Some(PhonePicture { codec: codec.clone(), ..seen.clone() }), ..row.clone() }], ..message.clone() }
+        assert (try bad.validate()).is_err() && (try decode_server_line(line.replace("\"h264\"", "\"${codec}\""))).is_err()
+    }
+}
+
 test "phone calls: the fullest list fits one line, and text that could move a terminal is refused" {
     let row = PhoneCallRow { call: 1, incoming: true, state: "ringing", name: "\"é".repeat(32), number: "\"".repeat(96), guest: .Some(2), codec: "opus", input: "waiting" }
-    let message = PhoneMessage { server: phn_server(), request_id: "a", registration: "none", calls: Vec.filled(MAX_PHONE_CALLS, row.clone()),
+    let seen = PhoneCallRow { picture: .Some(PhonePicture { codec: "h264", received: ~0u64, sent: ~0u64, resent: ~0u64, starts: ~0u64, bps: ~0u64 }), ..row.clone() }
+    let calls = Vec.filled(MAX_PHONE_PICTURES, seen.clone())
+    for _ in MAX_PHONE_PICTURES..MAX_PHONE_CALLS { calls.push(row.clone()) }
+    let message = PhoneMessage { server: phn_server(), request_id: "a", registration: "none", calls,
         events: Vec.filled(MAX_PHONE_EVENTS, PhoneEventRow { number: ~0u64, age_ms: ~0u64, event: "register_failed", call: .Some(~0u64), detail: "status_503" }) }
     let line = encode_server_line(.Phones(message.clone()))?
     assert line.len() <= MAX_LINE_BYTES && decode_server_line(line)? == .Phones(message.clone())
+    assert (try PhoneMessage { calls: Vec.filled(MAX_PHONE_PICTURES + 1, seen.clone()), ..message.clone() }.validate()).is_err()
     for bad in [PhoneCallRow { name: "\u{1b}[2J", ..row.clone() }, PhoneCallRow { state: "a b", ..row.clone() }, PhoneCallRow { call: 0, ..row }] {
         assert (try PhoneMessage { calls: [bad.clone()], ..message.clone() }.validate()).is_err()
     }

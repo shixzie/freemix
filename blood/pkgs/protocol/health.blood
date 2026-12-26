@@ -41,11 +41,13 @@ pub enum HealthAlertRule {
     RecordingBehind,
     /// Frames that the takes now in their slots lost to a slow disk.
     RecordingGap,
+    /// A stage on the way of the sound hands nothing on. The log and the media status name it.
+    SoundStopped,
 }
 
-pub const HEALTH_ALERT_RULE_COUNT: u64 = 24
+pub const HEALTH_ALERT_RULE_COUNT: u64 = 25
 
-pub fn HealthAlertRule.all() -> [HealthAlertRule; 24] {
+pub fn HealthAlertRule.all() -> [HealthAlertRule; 25] {
     [
         .CpuSaturated,
         .DiskLow,
@@ -71,6 +73,7 @@ pub fn HealthAlertRule.all() -> [HealthAlertRule; 24] {
         .OmtAddressClaimed,
         .RecordingBehind,
         .RecordingGap,
+        .SoundStopped,
     ]
 }
 
@@ -100,6 +103,7 @@ pub fn HealthAlertRule.token(rule: HealthAlertRule) -> str {
         .OmtAddressClaimed => "omt_address_claimed",
         .RecordingBehind => "recording_behind",
         .RecordingGap => "recording_gap",
+        .SoundStopped => "sound_stopped",
     }
 }
 

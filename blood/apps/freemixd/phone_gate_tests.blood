@@ -9,10 +9,10 @@ priv fn pg_launch() -> PhoneLaunch { PhoneLaunch { listen: .Some(PG_US), allow: 
 
 priv struct PgPhone { at: str, phone: freemix.sip.SipSwitch }
 
-priv fn pg_phone(n: u64) -> PgPhone needs { std.test.Asserts } {
+priv fn pg_phone(n: u64, pictures: bool = false) -> PgPhone needs { std.test.Asserts } {
     let at = "10.0.0.${n}:5060"
     let .Some(place) = freemix.sip.sip_listen_address(at) else { return assert false }
-    let agent = freemix.sip.SipConfig { user: "phone${n}", at: place, allow: [freemix.sip.SipNet.V4 { base: 0x0a00_0000, bits: 8 }], codecs: [.Pcmu], media_port: 6_000, max_calls: 6 }
+    let agent = freemix.sip.SipConfig { user: "phone${n}", at: place, allow: [freemix.sip.SipNet.V4 { base: 0x0a00_0000, bits: 8 }], codecs: [.Pcmu], media_port: 6_000, max_calls: 6, pictures }
     PgPhone { at, phone: freemix.sip.SipSwitch.new(freemix.sip.SipSetup { agent: move agent }, [n.to_u8(); 32][..]) }
 }
 
@@ -290,4 +290,63 @@ test "phone gate: keys of a stranger act once a person allows it, and rest on ho
         assert phone_pressed().is_empty()
         assert pg_no(.Keys { call: 99, on: true, anyone: false }, "k7") == "not_found"
     } } } }
+}
+
+test "phone gate: a telephone's picture reaches its seat after the answer, not on hold, and it is given Program to look at" {
+    let launch = pg_launch()
+    launch.video = true
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { PhoneGate.Live(launch, "", [9u8; 32].to_vec()) } {
+        let p = pg_phone(2, true)
+        let _ = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        pg_dial(mut p, "1")
+        pg_run(mut p, 60, 20)
+        let call = pg_list().calls[0].call
+        assert pg_photo(call) is .None
+        let _ = pg_ok(.Answer { call, input: .None })
+        pg_run(mut p, 120, 20)
+        let row = pg_list().calls[0]
+        if !(row.picture is .Some(x) && x.comes && x.goes && x.codec == "h264") { std.test.fail_msg(std.text.show(row)) }
+        let line = freemix.guest.MediaLinks.lines()[0]
+        if !line.video_in || line.return_video != .Program { std.test.fail_msg(std.text.show(line)) }
+        assert pg_photo(call) is .Some(photo) && photo.len() == 23
+        let _ = pg_ok(.Hold { call, on: true }, "h")
+        pg_run(mut p, 120, 20)
+        assert pg_photo(call) is .None
+        let _ = pg_ok(.Hold { call, on: false }, "b")
+        pg_run(mut p, 120, 20)
+        assert pg_photo(call) is .Some(_)
+    } } } }
+}
+
+/// A picture that the worker decoded for this call, and what of it the show gets.
+priv fn pg_photo(call: u64) -> Option<Vec<u8>> needs { PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl } {
+    let line = freemix.guest.MediaLinks.lines()
+    if line.is_empty() { return .None }
+    let _ = freemix.guest.MediaLinks.take_photo(line[0].guest, line[0].generation)
+    for _ in 0..2 {
+        let _ = phone_round_of(PhoneRound { sights: PhoneSights { photos: [(call, [0xffu8, 0xd8, 0xff, 0xe0, 0, 4, 1, 2, 0xff, 0xc0, 0, 11, 8, 0, 64, 0, 64, 1, 1, 0x11, 0, 0xff, 0xd9].to_vec())] } })
+        std.sys.Clock.Test.advance(std.time.millis(100))
+    }
+    freemix.guest.MediaLinks.take_photo(line[0].guest, line[0].generation)
+}
+
+test "phone options: pictures take the ports after those of the sound" {
+    let (_, launch) = take_phone_options(["--sip-listen", "10.0.0.1:5060", "--sip-video", "--sip-tls", "5080"].to_vec())?
+    // Free for sound alone, and one of a picture now.
+    assert launch.video && (try check_phone_launch(launch, GuestLaunch { inputs: [5] })).is_err()
+    let (_, plain) = take_phone_options(["--sip-listen", "10.0.0.1:5060", "--sip-tls", "5080"].to_vec())?
+    check_phone_launch(plain, GuestLaunch { inputs: [5] })?
+    // The direct video service and the worker must agree, even without a browser listener.
+    assert !returns_wanted(false, plain) && returns_wanted(true, plain)
+    assert returns_wanted(false, launch) && returns_wanted(true, launch)
+    let .Some(setup) = phone_setup(launch, "") else { return assert false }
+    assert setup.agent.pictures && (try take_phone_options(["--sip-video=1"].to_vec())).is_err()
+    let (_, alone) = take_phone_options(["--sip-video"].to_vec())?
+    assert (try check_phone_launch(alone, GuestLaunch { inputs: [5] })).is_err()
+}
+
+test "phone gate: a telephone that still sends keeps its last picture while nothing can be decoded, for ten seconds" {
+    assert !phone_again(20_900, 20_000, 20_900, 20_000) && phone_again(21_000, 20_000, 20_900, 20_000)
+    // Nothing comes any more, as with a camera that was turned off, or nothing was decoded for too long.
+    assert !phone_again(21_000, 20_000, 20_400, 20_000) && phone_again(29_900, 28_900, 29_890, 20_000) && !phone_again(30_000, 29_000, 29_990, 20_000)
 }

@@ -87,6 +87,8 @@ priv struct HeadphoneOutput {
     config: freemix.audio.SourceSyncConfig
     /// Two for the headphones, up to 16 for the output patch.
     channels: u64
+    /// Blocks that were handed to the queues.
+    given: u64 = 0
     /// One queue and one block for each channel. All queues get and give the
     /// same frames, so they correct alike.
     queues: Vec<freemix.audio.SourceSyncState>
@@ -200,6 +202,7 @@ priv fn headphones_granted(o: HeadphoneOutput, project: freemix.model.Project) -
 priv fn push_headphones(mut o: HeadphoneOutput, block: [f32]) {
     let n = block.len() / o.channels
     if o.stage != .Playing || block.len() % o.channels != 0 || n == 0 || n > OUTPUT_MOST { return }
+    o.given += 1
     for c in 0..o.channels {
         for f in 0..n { o.blocks[c][f] = ear_sample(block[o.channels * f + c]) }
         let _ = o.queues[c].push_block(o.blocks[c][0..n])

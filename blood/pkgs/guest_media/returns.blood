@@ -25,6 +25,11 @@ priv const RETURN_LADDER: [ReturnStep; 6] = [
     ReturnStep { long: 1280, short: 720, rate: 30, bitrate_bps: 2_500_000 },
     ReturnStep { long: 1920, short: 1080, rate: 30, bitrate_bps: 4_000_000 },
 ]
+/// For a telephone that can take none of these: H.264 level 1.1, and level 1.
+priv const RETURN_LEAST: [ReturnStep; 2] = [
+    ReturnStep { long: 320, short: 180, rate: 10, bitrate_bps: 150_000 },
+    ReturnStep { long: 160, short: 90, rate: 10, bitrate_bps: 60_000 },
+]
 /// Encoders at once. Beyond the second number a guest gets a step that runs already.
 priv const MAX_RETURN_ENCODERS: u64 = 8
 priv const MAX_EASY_ENCODERS: u64 = 4
@@ -132,11 +137,15 @@ pub struct ReturnAsks {
     pub tallies: ReturnTallies
 }
 
+priv struct ReturnWatch { keys: Vec<ReturnKey> = [], guests: Vec<freemix.guest.GuestId> = [] }
+
 priv struct ReturnBoard {
     width: u64 = 0
     height: u64 = 0
     keys: Vec<ReturnKey> = []
     guests: Vec<freemix.guest.GuestId> = []
+    /// The same of those who are not browsers: telephones have a worker of their own.
+    others: ReturnWatch = ReturnWatch {}
     forced: Vec<ReturnKey> = []
     /// How large each source is drawn, and when that much was needed last.
     sizes: Vec<ReturnDrawing> = []
@@ -175,11 +184,19 @@ pub layer GuestReturns.Off: GuestReturns {
     fn count(_steps: Vec<ReturnTally>, _missed: u64) {}
 }
 
+/// What everybody watches, each once.
+priv fn board_keys(b: ReturnBoard) -> Vec<ReturnKey> {
+    let out = b.keys.clone()
+    for k in b.others.keys { if !out.contains(k) { out.push(k) } }
+    out
+}
+
 priv fn return_asks(mut b: ReturnBoard, width: u64, height: u64, now_ms: u64) -> ReturnAsks {
     b.width = width
     b.height = height
-    b.sizes.retain { s => b.keys.any { k => k.source == s.source } }
-    for key in b.keys {
+    let keys = board_keys(b)
+    b.sizes.retain { s => keys.any { k => k.source == s.source } }
+    for key in keys {
         let need: u64 = 0
         while need + 1 < RETURN_SIZES.len && RETURN_SIZES[need].0 < key.step.long { need += 1 }
         let known = false
@@ -194,10 +211,12 @@ priv fn return_asks(mut b: ReturnBoard, width: u64, height: u64, now_ms: u64) ->
     for s in mut b.sizes {
         if s.size > 0 && now_ms > s.needed_ms + RETURN_SIZE_MS { s.size -= 1; s.needed_ms = now_ms }
         let rate: u64 = 1
-        for k in b.keys { if k.source == s.source { rate = std.num.max(rate, k.step.rate) } }
+        for k in keys { if k.source == s.source { rate = std.num.max(rate, k.step.rate) } }
         draw.push(ReturnAsk { source: s.source, long: RETURN_SIZES[s.size].0, short: RETURN_SIZES[s.size].1, rate })
     }
-    ReturnAsks { draw, guests: b.guests.clone(), tallies: b.tallies.clone() }
+    let guests = b.guests.clone()
+    for g in b.others.guests { guests.push(g) }
+    ReturnAsks { draw, guests, tallies: b.tallies.clone() }
 }
 
 /// Puts a picture into the row. False when that cost an older one.
@@ -227,9 +246,12 @@ priv fn return_watch(mut b: ReturnBoard, keys: Vec<ReturnKey>, guests: Vec<freem
 
 priv fn return_ask(state: std.sync.Mutex<ReturnBoard>, width: u64, height: u64, now_ms: u64) -> ReturnAsks { state.with { mut b => return_asks(mut b, width, height, now_ms) } }
 priv fn return_set(state: std.sync.Mutex<ReturnBoard>, keys: Vec<ReturnKey>, guests: Vec<freemix.guest.GuestId>) { state.with { mut b => return_watch(mut b, keys, guests) } }
+priv fn return_beside(state: std.sync.Mutex<ReturnBoard>, keys: Vec<ReturnKey>, guests: Vec<freemix.guest.GuestId>) { state.with { mut b => b.others = ReturnWatch { keys: keys.clone(), guests: guests.clone() } } }
+/// Who watches it: browsers, and others.
+priv fn return_who(state: std.sync.Mutex<ReturnBoard>, key: ReturnKey) -> (bool, bool) { state.with { b => (b.keys.contains(key), b.others.keys.contains(key)) } }
 priv fn return_force(state: std.sync.Mutex<ReturnBoard>, key: ReturnKey) { state.with { mut b => if !b.forced.contains(key) && b.forced.len() < 64 { b.forced.push(key) } } }
 priv fn return_canvas(state: std.sync.Mutex<ReturnBoard>) -> (u64, u64) { state.with { b => (b.width, b.height) } }
-priv fn return_keys(state: std.sync.Mutex<ReturnBoard>) -> Vec<ReturnKey> { state.with { b => b.keys.clone() } }
+priv fn return_keys(state: std.sync.Mutex<ReturnBoard>) -> Vec<ReturnKey> { state.with { b => board_keys(b) } }
 priv fn return_wishes(state: std.sync.Mutex<ReturnBoard>) -> Vec<ReturnKey> { state.with { mut b => std.mem.replace(mut b.forced, []) } }
 priv fn return_put(state: std.sync.Mutex<ReturnBoard>, move d: ReturnDrawn) -> bool { state.with { mut b => return_offer(mut b, move d) } }
 priv fn return_get(state: std.sync.Mutex<ReturnBoard>) -> Option<ReturnDrawn> { state.with { mut b => return_next(mut b) } }
@@ -245,17 +267,20 @@ pub struct ReturnDesk {
     /// Rings when something was drawn. The pictures are on the board.
     priv bell: std.sync.Channel<bool>
     priv finished: std.sync.Channel<ReturnPicture>
+    /// For those who are not browsers.
+    priv beside: std.sync.Channel<ReturnPicture>
 }
 
 pub fn ReturnDesk.new() -> ReturnDesk {
-    ReturnDesk { state: std.sync.Mutex.new(ReturnBoard {}), bell: std.sync.Channel.new<bool>(1), finished: std.sync.Channel.new<ReturnPicture>(MAX_FINISHED) }
+    ReturnDesk { state: std.sync.Mutex.new(ReturnBoard {}), bell: std.sync.Channel.new<bool>(1), finished: std.sync.Channel.new<ReturnPicture>(MAX_FINISHED), beside: std.sync.Channel.new<ReturnPicture>(MAX_FINISHED) }
 }
 
 pub fn ReturnDesk.release(move d: ReturnDesk) {
-    let ReturnDesk { state, bell, finished } = move d
+    let ReturnDesk { state, bell, finished, beside } = move d
     let _ = std.sync.Mutex.into_inner(move state)
     return_bell_end(move bell)
     return_done_end(move finished)
+    return_done_end(move beside)
 }
 
 /// For the show, which never waits here.
@@ -270,10 +295,10 @@ pub fn ReturnDesk.offer(d: ReturnDesk, move drawn: ReturnDrawn) -> bool {
 
 pub fn ReturnDesk.tallies(d: ReturnDesk) -> ReturnTallies { return_tallies(d.state) }
 
-priv fn return_take(d: ReturnDesk) -> Vec<ReturnPicture> {
+priv fn return_take(done: std.sync.Channel<ReturnPicture>) -> Vec<ReturnPicture> {
     let out: Vec<ReturnPicture> = []
     for _ in 0..MAX_FINISHED {
-        let .Ok(p) = d.finished.try_recv() else { break }
+        let .Ok(p) = done.try_recv() else { break }
         out.push(move p)
     }
     out
@@ -286,18 +311,36 @@ priv fn return_wait(d: ReturnDesk, wait_ms: u64) -> Option<ReturnDrawn> {
 }
 
 /// A lost one shows in the row: the guests wait for a keyframe then.
-priv fn return_finish(d: ReturnDesk, move picture: ReturnPicture) { let _ = d.finished.try_send(move picture) }
+priv fn return_finish(d: ReturnDesk, move picture: ReturnPicture) {
+    let (browsers, others) = return_who(d.state, picture.key)
+    if others { let _ = d.beside.try_send(ReturnPicture { key: picture.key, at_ms: picture.at_ms, keyframe: picture.keyframe, payloads: picture.payloads.clone(), viewers: picture.viewers.clone() }) }
+    if browsers || !others { let _ = d.finished.try_send(move picture) }
+}
 
 pub layer GuestReturns.On(desk: ReturnDesk): GuestReturns {
     fn count(steps: Vec<ReturnTally>, missed: u64) { return_count(desk.state, steps, missed) }
     fn canvas() -> (u64, u64) { return_canvas(desk.state) }
     fn watch(keys: Vec<ReturnKey>, guests: Vec<freemix.guest.GuestId>) { return_set(desk.state, keys, guests) }
     fn keyframe(key: ReturnKey) { return_force(desk.state, key) }
-    fn take() -> Vec<ReturnPicture> { return_take(desk) }
+    fn take() -> Vec<ReturnPicture> { return_take(desk.finished) }
     fn next(wait_ms: u64) -> Option<ReturnDrawn> { return_wait(desk, wait_ms) }
     fn watched() -> Vec<ReturnKey> { return_keys(desk.state) }
     fn wishes() -> Vec<ReturnKey> { return_wishes(desk.state) }
     fn finish(move picture: ReturnPicture) { return_finish(desk, move picture) }
+}
+
+/// The same for a second worker beside the one of the browsers: what either watches is drawn and encoded once, and each
+/// gets it and says for itself what it watches. It encodes nothing.
+pub layer GuestReturns.Beside(desk: ReturnDesk): GuestReturns {
+    fn count(_steps: Vec<ReturnTally>, _missed: u64) {}
+    fn canvas() -> (u64, u64) { return_canvas(desk.state) }
+    fn watch(keys: Vec<ReturnKey>, guests: Vec<freemix.guest.GuestId>) { return_beside(desk.state, keys, guests) }
+    fn keyframe(key: ReturnKey) { return_force(desk.state, key) }
+    fn take() -> Vec<ReturnPicture> { return_take(desk.beside) }
+    fn next(_wait_ms: u64) -> Option<ReturnDrawn> { .None }
+    fn watched() -> Vec<ReturnKey> { return_keys(desk.state) }
+    fn wishes() -> Vec<ReturnKey> { [] }
+    fn finish(move picture: ReturnPicture) {}
 }
 
 // ---- Encoders --------------------------------------------------------------
@@ -506,10 +549,20 @@ pub struct ReturnSeat {
     priv whole: bool
     priv last_ms: u64
     priv judged_ms: u64
+    /// What their decoder takes, if it says so: blocks of 16 x 16 points in a picture and in a second, and bits in a second.
+    priv most: Option<(u64, u64, u64)>
 }
 
 pub fn ReturnSeat.new(codec: freemix.network.WebrtcCodecName) -> ReturnSeat {
-    ReturnSeat { codec, ladder: [], control: .None, fits: 0, wanted: .None, shown: .None, whole: false, last_ms: 0, judged_ms: 0 }
+    ReturnSeat { codec, ladder: [], control: .None, fits: 0, wanted: .None, shown: .None, whole: false, last_ms: 0, judged_ms: 0, most: .None }
+}
+
+/// Only steps that this decoder takes; 0 is no limit. A guest whose decoder takes none of them gets no picture.
+pub fn ReturnSeat.within(mut s: ReturnSeat, blocks: u64, blocks_per_s: u64, bps: u64) -> () {
+    let most = (if blocks > 0 { blocks } else { ~0u64 }, if blocks_per_s > 0 { blocks_per_s } else { ~0u64 }, if bps > 0 { bps } else { ~0u64 })
+    if s.most == .Some(most) { return }
+    s.most = .Some(most)
+    s.ladder = []
 }
 
 priv const RETURN_JUDGE_MS: u64 = 100
@@ -531,10 +584,26 @@ priv fn return_control(ladder: Vec<ReturnStep>, first: u64) -> Option<freemix.ne
     } catch { _ => Option.None }
 }
 
+/// Macroblocks of a picture.
+priv fn return_blocks(step: ReturnStep, canvas: (u64, u64)) -> u64 {
+    let (w, h) = return_size(step, canvas.0, canvas.1)
+    (w + 15) / 16 * ((h + 15) / 16)
+}
+
 /// Judges the line, and says how much more than now this guest would use.
 pub fn ReturnSeat.judge(mut s: ReturnSeat, now_ms: u64, canvas: (u64, u64), line_bps: Option<u64>, loss_permille: u64) -> u64 {
     if canvas.0 == 0 || canvas.1 == 0 { return 0 }
     let ladder = return_ladder(canvas.0, canvas.1)
+    if s.most is .Some((blocks, per_s, bps)) {
+        ladder.retain { step => return_blocks(step, canvas) <= blocks && return_blocks(step, canvas) * step.rate <= per_s && step.bitrate_bps <= bps }
+        for step in RETURN_LEAST {
+            if ladder.is_empty() && return_blocks(step, canvas) <= blocks && return_blocks(step, canvas) * step.rate <= per_s && step.bitrate_bps <= bps { ladder.push(step) }
+        }
+        if ladder.is_empty() {
+            s.ladder = []
+            return 0
+        }
+    }
     if ladder != s.ladder {
         s.ladder = ladder
         s.fits = std.num.min(1, s.ladder.len() - 1)

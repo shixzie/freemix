@@ -216,6 +216,7 @@ schedule_clock.sh	freemixd,freemix-cli	faketime,tzdata	900	OR-015,SW-013	schedul
 script_try_daemon.sh	freemixd,freemix-cli	-	900	-	scripts	check	-
 sip_daemon.sh	freemixd,freemix-cli	baresip,linphone,kamailio	900	-	guests	check	-
 sip_door.sh	freemixd,freemix-cli	baresip,linphone,kamailio,iptables	900	-	guests	check	-
+sip_video.sh	freemixd,freemix-cli	baresip,baresip-ffmpeg	900	IN-029	guests	check	-
 slow_disk.sh	freemixd	gcc	900	-	persistence	check	quiet
 social_feed.sh	freemixd,freemix-cli,freemix-web-probe	inspircd	900	-	data-feeds	check	-
 source_load.sh	freemixd,freemix-cli,freemix-capture-node	mediamtx,linux-perf	900	IN-006	performance	check	quiet

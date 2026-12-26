@@ -5457,6 +5457,11 @@ implementation). Each part adds its sentence here when it lands.
 - `AutoKeyRequest` reads the green or blue backing out of a layer's picture;
   `AutoKey` answers with a chroma key and how much of the picture is backing.
   It changes nothing, and only native sessions that may edit get an answer.
+- A phone call may carry `picture` (codec, whether each side's picture comes,
+  packets, loss, resends, requests for a whole picture, and the line's rate);
+  a call without one leaves it out. The health rule `SoundStopped`
+  (`sound_stopped`) reports a stage of the sound path that hands nothing on;
+  the daemon's media status names the stage in `sound_stopped`.
 - 2.200 is refused.
 - An operator says how an opaque web page is drawn (IN-013): the browser order
   `display` takes `auto`, `own` or `capture`, and the page's row tells with

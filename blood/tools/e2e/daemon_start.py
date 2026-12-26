@@ -7,6 +7,7 @@ import sip_lib as S
 STARTS, HANDS, LIMIT = int(given[0]), int(given[1]), float(given[2])
 KINDS = ("plain", "calls", "deaf registrar", "deaf registrar, TCP")
 lock, slow, times, colds, turn = threading.Lock(), [], [], [], iter(range(STARTS))
+heard, mute = [], []
 
 
 def state(pid):
@@ -86,7 +87,17 @@ def hand(k):
             if took > 60:
                 break
             time.sleep(0.01)
+        # The daemon looks at its sound path within its first second and says when a stage hands nothing on.
+        listened = n // 4 % 4 == 1 and child.poll() is None and "serving HTTPS" in text
+        if listened:
+            time.sleep(1.5)
+            text = open(base + ".log", errors="replace").read()
         with lock:
+            if listened:
+                heard.append(n)
+                if "no sound passes" in text:
+                    mute.append(n)
+                    print("MUTE start %d (%s): %s" % (n, kind, [l for l in text.splitlines() if "sound passes" in l]), flush=True)
             times.append(took)
             colds.append(took) if cold else None
             if seen or child.poll() is not None or took > 60:
@@ -118,6 +129,7 @@ if times:
     print("info %d starts, %d at once, %d busy loops on %d cores: middle %.2f s, 99 of 100 within %.2f s, longest %.2f s" % (len(times), HANDS, len(busy), os.cpu_count(), times[len(times) // 2], times[len(times) * 99 // 100], times[-1]))
 if colds:
     print("info %d of them with a new program file that was not in memory: longest %.2f s" % (len(colds), max(colds)))
-good = len(times) == STARTS and not slow
+good = len(times) == STARTS and not slow and not mute and (heard or STARTS < 32)
+print("info %d of them ran for a second and a half more: %d said that no sound passes a stage" % (len(heard), len(mute)))
 print(("PASS" if good else "FAIL") + " daemon_start: %d of %d starts, %d slower than %g s" % (len(times), STARTS, len(slow), LIMIT))
 sys.exit(not good)

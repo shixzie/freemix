@@ -1,0 +1,93 @@
+namespace freemixd_main
+
+// Whether sound goes all the way, from the clock to whoever takes it. Every stage counts what it handed on, and this
+// only compares counts: nothing is mixed in for it, and a show that is silent on purpose is as good as a loud one.
+// The first look is within the first second of the show, and later ones go on at the same pace.
+
+priv const SOUND_LOOK_MS: u64 = 900
+/// A process that was held up itself knows nothing about its stages. In a good second there are hundreds.
+priv const SOUND_WAKES: u64 = 8
+
+/// A stage that should hand sound on now, and how much it did so far.
+@derive(Eq, Show)
+priv struct SoundStage { name: str, count: u64 }
+
+priv struct SoundWatch {
+    looked_ms: Option<u64> = .None
+    wakes: u64 = 0
+    stages: Vec<SoundStage> = []
+    /// The first stage that handed nothing on.
+    stopped: Option<str> = .None
+    /// Blocks of guests' voices for each input, and blocks for their returns.
+    voices: Vec<(u64, u64)> = []
+    returns: u64 = 0
+}
+
+priv fn sound_due(mut w: SoundWatch, now_ms: u64, least_ms: u64) -> bool {
+    w.wakes += 1
+    match w.looked_ms { .Some(last) => now_ms >= last + least_ms, .None => true }
+}
+
+/// Takes the counts of now, in the order in which sound passes. Gives a line when what it found changed. A stage that
+/// is new gets until the next look.
+priv fn sound_look(mut w: SoundWatch, now_ms: u64, stages: Vec<SoundStage>) -> Option<str> {
+    let passed = now_ms.saturating_sub(w.looked_ms ?? now_ms)
+    let stopped = w.stopped.clone()
+    if w.wakes >= SOUND_WAKES {
+        stopped = .None
+        for s in stages { if stopped is .None && (w.stages.any { old => old == s }) { stopped = .Some(s.name.clone()) } }
+    }
+    w.looked_ms = .Some(now_ms)
+    w.wakes = 0
+    w.stages = stages.map { s => SoundStage { name: s.name.clone(), count: s.count } }
+    if stopped == w.stopped { return .None }
+    w.stopped = stopped.clone()
+    match stopped {
+        .Some(name) => .Some("freemixd: no sound passes the ${name}: it delivered nothing for ${passed} ms"),
+        .None => .Some("freemixd: sound passes every stage again"),
+    }
+}
+
+/// After the tick was mixed.
+priv fn note_sound(mut live: MediaState, blocks: [freemix.live_audio.SourceBlock]) {
+    let .Some(g) = live.guests else { return }
+    if g.rendered { live.sound.returns += 1 }
+    let given: Vec<(u64, u64)> = []
+    // Only who is to be heard now: a seat whose caller hung up, waits or is on hold hands nothing on, rightly.
+    for feed in g.talk.feeds {
+        let id = feed.input.value
+        let count: u64 = 0
+        for (of, n) in live.sound.voices { if of == id { count = n } }
+        if (blocks.any { b => b.input.value == id && !b.samples.is_empty() }) { count += 1 }
+        given.push((id, count))
+    }
+    live.sound.voices = given
+}
+
+priv fn output_given(out: Option<HeadphoneOutput>) -> Option<u64> {
+    match out { .Some(o) => if o.stage == .Playing { .Some(o.given) } else { .None }, .None => .None }
+}
+
+/// Only stages that should hand something on now: an encoder or a device that still opens is not one.
+priv fn sound_stages(live: MediaState) -> Vec<SoundStage> {
+    let out: Vec<SoundStage> = [SoundStage { name: "clock", count: live.meters.frame }, SoundStage { name: "mixer", count: live.meters.samples_processed }]
+    for (id, n) in live.sound.voices { out.push(SoundStage { name: "guest voice of input ${id}", count: n }) }
+    if live.guests is .Some(_) { out.push(SoundStage { name: "return to the guests", count: live.sound.returns }) }
+    if live.headphone_allowed && !live.listeners.is_empty() && output_given(live.headphone_output) is .Some(n) { out.push(SoundStage { name: "headphones", count: n }) }
+    if live.patch_output is .Some(p) && output_given(p.out) is .Some(n) { out.push(SoundStage { name: "output patch", count: n }) }
+    for d in live.destinations {
+        // Another take is another stage, for its count may start anywhere.
+        if d.status.desired && d.status.state is "recording" | "live" { out.push(SoundStage { name: "${d.status.kind} ${d.status.id} (take ${d.status.generation})", count: d.status.samples }) }
+    }
+    out
+}
+
+/// Every wake of the ticker, also when no frame is due.
+priv fn watch_sound(mut live: MediaState, draining: bool, now_ms: u64) needs { std.sys.Stdio } {
+    if draining { return }
+    // Three frames of a slow show may take longer.
+    let least = match live.roster.canvas { .Some(c) if c.rate.num > 0 => std.num.max(SOUND_LOOK_MS, 3_000 * c.rate.den / c.rate.num), _ => SOUND_LOOK_MS }
+    if !sound_due(mut live.sound, now_ms, least) { return }
+    let stages = sound_stages(live)
+    if sound_look(mut live.sound, now_ms, stages) is .Some(line) { std.sys.Stdio.eprintln(line) }
+}

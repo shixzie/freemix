@@ -1,0 +1,261 @@
+/// Pictures of calls: what SDP agrees, and what goes over the wire.
+namespace freemix.sip
+
+/// As video telephones write it: baseline in whole packets, baseline in pieces, high profile, and VP8.
+priv const PT_VIDEO: str = "m=video 7000 RTP/AVP 34 96 97 98 99\r\na=rtpmap:34 H263/90000\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 profile-level-id=42801F\r\na=rtpmap:97 H264/90000\r\na=fmtp:97 profile-level-id=42801F; packetization-mode=1\r\na=rtpmap:98 VP8/90000\r\na=rtpmap:99 H264/90000\r\na=fmtp:99 packetization-mode=1;profile-level-id=64001f\r\na=rtcp-fb:* nack pli\r\na=rtcp-fb:97 ccm fir\r\nb=AS:768\r\n"
+
+priv fn pt_config(side: u64) -> SipConfig {
+    let config = tk_config(side)
+    config.pictures = true
+    config
+}
+
+priv fn pt_agent() -> SipAgent { SipAgent.new(pt_config(0), [3u8; 32][..]) }
+
+/// Ana calls with this SDP and is answered. Gives our SDP and what was agreed.
+priv fn pt_agreed(mut u: SipAgent, sdp: str) -> (str, Option<SipSight>) needs { std.test.Asserts } {
+    sq_hear(mut u, 0, sq_invite(1, "a", sdp))
+    let _ = sq_said(mut u)
+    if (try u.answer(0, 1)).is_err() { std.test.fail_msg("not answered") }
+    let said = sq_said(mut u)
+    let media = u.calls()[0].media
+    (said[0].clone(), match media { .Some(m) => m.picture, .None => .None })
+}
+
+test "sip picture: a video telephone gets the codec it has, in the profile it has, at the place it asked in" {
+    let u = pt_agent()
+    let (ok, sight) = pt_agreed(mut u, "${SQ_SDP}${PT_VIDEO}")
+    let .Some(s) = sight else { return assert false }
+    // The first in pieces, not the first of all.
+    assert s.codec == .H264 && s.kind == 97 && s.at == tk_at(1).with_port(7_000) && s.sends && s.sees && s.pli && s.fir && !s.nack
+    assert s.blocks == 3_600 && s.blocks_per_s == 108_000 && s.bps == 768_000
+    // Our picture has the port after all sound: 4 calls, two ports each.
+    assert ok.contains("m=audio 4000 RTP/AVP 8 101\r\n") && ok.contains("m=video 4008 RTP/AVP 97\r\n") && ok.contains("a=fmtp:97 profile-level-id=42801f;packetization-mode=1\r\n") && ok.ends_with("a=sendrecv\r\n")
+    let at = std.text.find(ok, "m=audio") ?? 0
+    assert (std.text.find(ok, "m=video") ?? 0) > at
+    // Without the option the line is refused, as before, and the sound goes on.
+    let plain = sq_agent()
+    let (ok, sight) = pt_agreed(mut plain, "${SQ_SDP}${PT_VIDEO}")
+    assert sight is .None && ok.contains("m=video 0 RTP/AVP 34\r\n") && ok.contains("m=audio 4000 ")
+}
+
+test "hostile: a telephone that says it takes endless pictures is taken for one that takes very many" {
+    let most = "18446744073709551615"
+    for (line, codec) in [("a=rtpmap:100 VP8/90000\r\na=fmtp:100 max-fr=${most};max-fs=${most}\r\n", SipPictureCodec.Vp8),
+        ("a=rtpmap:100 H264/90000\r\na=fmtp:100 profile-level-id=42e01f;packetization-mode=1;max-fs=${most};max-mbps=${most}\r\n", .H264)] {
+        let u = pt_agent()
+        let (_, sight) = pt_agreed(mut u, "${SQ_SDP}m=video 7000 RTP/AVP 100\r\nb=AS:${most}\r\nb=TIAS:${most}\r\n${line}")
+        let .Some(s) = sight else { return assert false }
+        assert s.codec == codec && s.blocks == 1_000_000_000 && s.blocks_per_s >= 1_000_000_000 && s.bps == 1_000_000_000
+    }
+}
+
+test "sip picture: what cannot be used is refused without the sound" {
+    let vp8 = "m=video 7000 RTP/AVPF 100\r\na=rtpmap:100 VP8/90000\r\na=rtcp-fb:100 nack\r\n"
+    let rows: Vec<(str, Option<(SipPictureCodec, bool, bool)>)> = [
+        (vp8.clone(), .Some((.Vp8, true, true))), ("${vp8}a=sendonly\r\n", .Some((.Vp8, true, false))), ("${vp8}a=recvonly\r\n", .Some((.Vp8, false, true))),
+        // Whole packets only: it can show us, and cannot see us.
+        ("m=video 7000 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 profile-level-id=42e00d\r\n", .Some((.H264, true, false))),
+        ("m=video 0 RTP/AVP 100\r\na=rtpmap:100 VP8/90000\r\n", .None), ("m=video 7000 RTP/AVP 34\r\na=rtpmap:34 H263/90000\r\n", .None),
+        ("m=video 7000 RTP/SAVP 100\r\na=rtpmap:100 VP8/90000\r\n${DR_LOCK}", .None), ("m=video 7000 UDP/TLS/RTP/SAVPF 100\r\na=rtpmap:100 VP8/90000\r\n", .None),
+        ("c=IN IP4 9.9.9.9\r\n", .None), ("m=video 7000 RTP/AVP 100\r\nc=IN IP4 9.9.9.9\r\na=rtpmap:100 VP8/90000\r\n", .None), ("m=video 7000 RTP/AVP\r\n", .None),
+    ]
+    for (more, want) in rows {
+        let u = pt_agent()
+        let sdp = "${SQ_SDP}${more}"
+        // An address after the sound is the sound's.
+        if more.starts_with("c=") { continue }
+        if more == "m=video 7000 RTP/AVP\r\n" {
+            sq_hear(mut u, 0, sq_invite(1, "a", sdp))
+            assert sq_said(mut u)[0].starts_with("SIP/2.0 488 ")
+            continue
+        }
+        let (ok, sight) = pt_agreed(mut u, sdp)
+        let got = match sight { .Some(s) => Option.Some((s.codec, s.sends, s.sees)), .None => Option<(SipPictureCodec, bool, bool)>.None }
+        if got != want || !ok.contains("m=audio 4000 RTP/AVP 8 101\r\n") || ok.contains("m=video 0 ") != (want is .None) { std.test.fail_msg("${more}: ${ok}") }
+    }
+}
+
+test "sip picture: a call that begins encrypted has an encrypted picture with keys of its own, or none" {
+    let config = pt_config(0)
+    config.tls_port = .Some(5_061)
+    let u = SipAgent.new(move config, [3u8; 32][..])
+    let safe = SipFlow { tcp: true, at: tk_at(1), tls: true }
+    let video = "m=video 7000 RTP/SAVP 100\r\na=rtpmap:100 VP8/90000\r\na=crypto:4 AES_CM_128_HMAC_SHA1_80 inline:YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXphYmNk\r\n"
+    let _ = dr_back(mut u, safe, sq_invite(1, "a", "${SQ_SDP.replace("RTP/AVP", "RTP/SAVP")}${DR_LOCK}${video}"))
+    u.answer(0, 1)?
+    let ok = sq_said(mut u)[0].clone()
+    let parts = ok.split("m=video")
+    assert parts.len() == 2 && parts[0].contains("a=crypto:7 ") && parts[1].contains(" RTP/SAVP 100\r\nb=AS:1000\r\na=crypto:4 ")
+    let (.Some((ours, theirs)), .Some((sight_ours, sight_theirs))) = (u.keys(1), u.sight_keys(1)) else { return assert false }
+    assert !ours.same(sight_ours) && !theirs.same(sight_theirs) && u.calls()[0].media is .Some(m) && m.picture is .Some(p) && p.keys == 1
+    // One in clear beside an encrypted sound is not taken.
+    let _ = dr_back(mut u, safe, sq_invite(1, "b", "${SQ_SDP.replace("RTP/AVP", "RTP/SAVP")}${DR_LOCK}m=video 7000 RTP/AVP 100\r\na=rtpmap:100 VP8/90000\r\n"))
+    u.answer(0, 2)?
+    assert sq_said(mut u)[0].contains("m=video 0 RTP/AVP 100\r\n") && u.calls()[1].media is .Some(m) && m.picture is .None && u.calls()[1].encrypted
+}
+
+test "sip picture: our own offer has both codecs, and one of a call that goes on keeps every line in its place" {
+    let u = pt_agent()
+    let _ = u.dial(0, "sip:x@10.0.0.2")?
+    let asked = sq_said(mut u)[0].clone()
+    assert asked.contains("m=video 4008 RTP/AVP 97 98\r\n") && asked.contains("a=rtpmap:97 H264/90000\r\n") && asked.contains("a=rtpmap:98 VP8/90000\r\n")
+    let answer = "${SQ_SDP}m=video 7000 RTP/AVP 98\r\na=rtpmap:98 VP8/90000\r\n"
+    sq_hear(mut u, 10, sq_reply(asked, "200 OK", "Contact: <sip:x@10.0.0.2>\r\nContent-Type: application/sdp\r\n", answer))
+    let _ = sq_said(mut u)
+    u.hold(20, 1, true)?
+    let again = sq_said(mut u)[0].clone()
+    assert again.contains("m=video 4008 RTP/AVP 98\r\n") && !again.contains("H264") && again.ends_with("a=sendonly\r\n") && again.contains("m=audio 4000 ")
+    // A telephone that puts its picture first, and has something else besides: the order is theirs.
+    let v = pt_agent()
+    let head = SQ_SDP[..std.text.find(SQ_SDP, "m=audio") ?? 0].clone()
+    let sound = SQ_SDP[head.len()..].clone()
+    let (ok, _) = pt_agreed(mut v, "${head}m=video 7000 RTP/AVP 98\r\na=rtpmap:98 VP8/90000\r\n${sound}m=application 9 UDP/BFCP *\r\n")
+    sq_hear(mut v, 30, sq_message("ACK", 1, "a", ";tag=${sq_tag(ok)}", ""))
+    v.hold(40, 1, true)?
+    let again = sq_said(mut v)[0].clone()
+    let places: Vec<u64> = []
+    for t in ["m=video 4008 RTP/AVP 98\r\n", "m=audio 4000 RTP/AVP 8 101\r\n", "m=application 0 UDP/BFCP *\r\n"] { places.push(std.text.find(again, t) ?? 0) }
+    assert places[0] > 0 && places[0] < places[1] && places[1] < places[2]
+}
+
+test "sip picture: a camera that begins again is followed once the one before is silent, and two never mix" {
+    let u = SipSwitch.new(SipSetup { agent: pt_config(0) }, [7u8; 32][..])
+    let flow = SipFlow { tcp: false, at: tk_at(1) }
+    u.receive(0, .Signal { flow, bytes: sip_raw(sq_invite(1, "a", "${SQ_SDP}m=video 7000 RTP/AVP 98\r\na=rtpmap:98 VP8/90000\r\n")) })
+    let _ = u.run(0, .Answer { id: 1 })?
+    // Each with the time, the source and the sequence.
+    let rows: [(u64, u32, u16, bool); 5] = [(10, 7, 40_000, true), (20, 9, 5, false), (30, 7, 40_001, true), (240, 9, 6, true), (250, 7, 40_002, false)]
+    for (at, ssrc, sequence, good) in rows {
+        let packet = freemix.network.RtpPacket { marker: true, payload_type: 98, sequence, timestamp: 1, ssrc, csrc: [], extension: .None, payload: [1u8, 2] }.build()?
+        u.receive(at, .Sound { place: 4, rtcp: false, from: tk_at(1).with_port(7_000), bytes: packet })
+        let got = u.take_pieces(1)
+        assert got.len() == (if good { 1 } else { 0 }) && (!good || got[0].ssrc == ssrc)
+    }
+}
+
+/// Two gateways of ours with pictures.
+priv fn pt_world() -> TkWorld {
+    let w = tk_world()
+    w.sides = []
+    for side in 0..2u64 { w.sides.push(SipSwitch.new(SipSetup { agent: pt_config(side) }, [side.to_u8() + 7; 32][..])) }
+    w
+}
+
+priv fn pt_three(n: u8) -> Vec<Vec<u8>> { [[n, 1].to_vec(), [n, 2].to_vec(), [n, 3].to_vec()] }
+
+priv fn pt_bps(w: TkWorld) -> u64 { match w.sides[0].status(0).calls[0].picture { .Some(p) => p.bps, .None => 0 } }
+
+/// What each side got, in runs of 30 ms with one picture of three packets each way. Lost ones are asked for again.
+priv fn pt_show(mut w: TkWorld, ids: (u64, u64), rounds: u64, mut got: Vec<Vec<u16>>) {
+    for n in 0..rounds {
+        let at = w.now
+        for side in 0..2u64 {
+            let id = if side == 0 { ids.0 } else { ids.1 }
+            let _ = w.sides[side].show(id, at, pt_three(n.to_u8()).view_of())
+        }
+        tk_run(mut w, 30)
+        for side in 0..2u64 {
+            let id = if side == 0 { ids.0 } else { ids.1 }
+            for p in w.sides[side].take_pieces(id) { got[side].push(p.sequence) }
+            // Every hole of the last ones.
+            let lost: Vec<u16> = []
+            if got[side].len() > 0 {
+                let top = got[side][got[side].len() - 1]
+                for s in got[side] { if s > top { top = s } }
+                for back in 1..30u16 { if top > back && !got[side].contains(top - back) && got[side].any({ s => s < top - back }) { lost.push(top - back) } }
+            }
+            w.sides[side].lack(w.now, id, false, lost)
+        }
+    }
+}
+
+test "sip picture: both ways arrive whole, also over a line that loses one packet in ten, and each start is asked for" {
+    let w = pt_world()
+    let (here, there) = tk_call(mut w)
+    let got: Vec<Vec<u16>> = [[], []]
+    pt_show(mut w, (here, there), 30, mut got)
+    assert got[0].len() == 90 && got[1].len() == 90
+    // A new start goes to the other side, once in a quarter of a second.
+    let _ = w.sides[1].wished(there)
+    for _ in 0..5 { w.sides[0].lack(w.now, here, true, []); tk_run(mut w, 20) }
+    assert w.sides[1].wished(there) && !w.sides[1].wished(there)
+    let .Some(p) = w.sides[0].status(0).calls[0].picture else { return assert false }
+    assert p.asked == 1 && p.received == 90 && p.lost == 0 && p.foreign == 0
+    w.drop_sound = 10
+    pt_show(mut w, (here, there), 200, mut got)
+    w.drop_sound = 0
+    pt_show(mut w, (here, there), 20, mut got)
+    let .Some(p) = w.sides[0].status(0).calls[0].picture else { return assert false }
+    // 250 pictures of three. The few that are missing are lost three times over.
+    assert got[1].len() >= 740 && p.resent > 20 && p.their_loss < 80
+}
+
+test "sip picture: on hold neither side is seen, and what they lose lowers what the line is taken for" {
+    let w = pt_world()
+    let (here, there) = tk_call(mut w)
+    let got: Vec<Vec<u16>> = [[], []]
+    pt_show(mut w, (here, there), 5, mut got)
+    let _ = tk_do(mut w, 0, .Hold { id: here, on: true })
+    tk_run(mut w, 100)
+    let _ = w.sides[0].take_pieces(here)
+    let before = got[0].len()
+    pt_show(mut w, (here, there), 10, mut got)
+    // Whoever holds goes on sending, and is not shown: like hold music, it takes an operator to want that.
+    assert got[0].len() == before && got[1].len() == 15 && w.sides[1].status(0).calls[0].picture is .Some(p) && p.received == 45
+    let _ = tk_do(mut w, 0, .Hold { id: here, on: false })
+    tk_run(mut w, 100)
+    pt_show(mut w, (here, there), 10, mut got)
+    assert got[0].len() == before + 30
+    let start = pt_bps(w)
+    w.drop_sound = 40
+    pt_show(mut w, (here, there), 200, mut got)
+    let low = pt_bps(w)
+    w.drop_sound = 0
+    pt_show(mut w, (here, there), 200, mut got)
+    let end = pt_bps(w)
+    if low >= start || low < LEAST_BPS || end <= low { std.test.fail_msg("${start} ${low} ${end}: ${std.text.show(w.sides[0].status(0).calls[0].picture)}") }
+}
+
+test "sip picture: a telephone without feedback is asked over signalling, and may ask that way" {
+    let u = SipSwitch.new(SipSetup { agent: pt_config(0) }, [7u8; 32][..])
+    let flow = SipFlow { tcp: false, at: tk_at(1) }
+    let video = "m=video 7000 RTP/AVP 98\r\na=rtpmap:98 VP8/90000\r\n"
+    u.receive(0, .Signal { flow, bytes: sip_raw(sq_invite(1, "a", "${SQ_SDP}${video}")) })
+    let _ = u.run(0, .Answer { id: 1 })?
+    let said = sh_said(mut u)
+    let tag = sq_tag(said[said.len() - 1])
+    u.receive(10, .Signal { flow, bytes: sip_raw(sq_message("ACK", 1, "a", ";tag=${tag}", "")) })
+    let packet = freemix.network.RtpPacket { marker: true, payload_type: 98, sequence: 9, timestamp: 1, ssrc: 77, csrc: [], extension: .None, payload: [1u8, 2] }.build()?
+    // Its place is after those of the sound, and nobody else's packets count.
+    u.receive(20, .Sound { place: 4, rtcp: false, from: tk_at(5).with_port(7_000), bytes: packet.clone() })
+    u.receive(20, .Sound { place: 4, rtcp: false, from: tk_at(1).with_port(7_000), bytes: packet.clone() })
+    assert u.take_pieces(1).len() == 1 && u.status(0).calls[0].picture is .Some(p) && p.received == 1 && p.foreign == 1
+    let _ = u.take_outs()
+    u.lack(30, 1, true, [3u16])
+    let said = sh_said(mut u)
+    assert said.len() == 1 && said[0].starts_with("INFO ") && said[0].contains("Content-Type: application/media_control+xml\r\n") && said[0].contains("<picture_fast_update/>") && !said[0].contains("application/sdp")
+    let _ = u.wished(1)
+    let events = u.status(0).last
+    let ask = sq_message("INFO", 2, "a", ";tag=${tag}", "<media_control><vc_primitive><to_encoder><picture_fast_update/></to_encoder></vc_primitive></media_control>").replace("application/sdp", "application/media_control+xml")
+    u.receive(2_000, .Signal { flow, bytes: sip_raw(ask) })
+    assert sh_said(mut u)[0].starts_with("SIP/2.0 200 ") && u.wished(1) && !u.wished(1) && u.status(0).last == events
+}
+
+test "hostile: fuzz: no SDP about pictures and no packet for them breaks a call" {
+    verify.property(.{ seed: 41, trials: 200 }) { mut t =>
+        let u = SipSwitch.new(SipSetup { agent: pt_config(0) }, [7u8; 32][..])
+        let flow = SipFlow { tcp: false, at: tk_at(1) }
+        u.receive(0, .Signal { flow, bytes: sq_spoil(mut t, sq_invite(1, "a", "${SQ_SDP}${PT_VIDEO}")) })
+        let _ = try u.run(0, .Answer { id: 1 })
+        for n in 0..20u64 {
+            let bytes = t.bytes(60)
+            u.receive(n * 10, .Sound { place: 4, rtcp: t.bool(), from: tk_at(1).with_port(7_000), bytes })
+            u.lack(n * 10, 1, t.bool(), [t.pick(65_536).to_u16()])
+            let _ = u.show(1, n * 10, [t.bytes(1_200)][..])
+            u.tick(n * 10)
+            let _ = u.take_pieces(1)
+        }
+        u.status(0).calls.len() <= 1
+    }
+}

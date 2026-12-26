@@ -254,21 +254,24 @@ test "sip: 5% loss with 30 ms of jitter leaves the tone, and what is lost is mad
     assert sound.play.late < 40 && sound.play.jumps <= 1
 }
 
-test "sip: a caller whose clock runs differently is followed for ten minutes" {
-    for ppm in [-300i64, 300] {
-        let w = tk_world()
-        w.drift_ppm = ppm
-        let _ = tk_call(mut w)
-        for _ in 0..60u64 {
-            tk_run(mut w, 10_000)
-            w.heard = [w.heard[0][w.heard[0].len() - 48_000..].to_vec(), []]
-        }
-        let (tone, _, _) = tk_level(w.heard[0], 100, 1_000.0)
-        assert tone > 0.23
-        let .Some(sound) = w.sides[0].status(0).calls[0].sound else { assert false; return }
-        assert sound.play.stalled < 16_000 && sound.play.jumps <= 1 && sound.play.late < 20
+/// Ten minutes with a caller whose clock is off by this much.
+priv fn tk_drift(ppm: i64) needs { std.test.Asserts } {
+    let w = tk_world()
+    w.drift_ppm = ppm
+    let _ = tk_call(mut w)
+    for _ in 0..60u64 {
+        tk_run(mut w, 10_000)
+        w.heard = [w.heard[0][w.heard[0].len() - 48_000..].to_vec(), []]
     }
+    let (tone, _, _) = tk_level(w.heard[0], 100, 1_000.0)
+    assert tone > 0.23
+    let .Some(sound) = w.sides[0].status(0).calls[0].sound else { assert false; return }
+    assert sound.play.stalled < 16_000 && sound.play.jumps <= 1 && sound.play.late < 20
 }
+
+test "sip: a caller whose clock runs slower is followed for ten minutes" { tk_drift(-300) }
+
+test "sip: a caller whose clock runs faster is followed for ten minutes" { tk_drift(300) }
 
 test "sip: signalling survives heavy loss in every part of a call" {
     for seed in 1..30u64 {

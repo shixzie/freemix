@@ -1,0 +1,219 @@
+namespace freemixd_main
+
+// Pictures of telephone calls (IN-029), only with `--sip-video`. FFmpeg children decode incoming pictures.
+// The shared guest encoder makes the return, including direct VP8 when the operator selects it.
+//
+//   phone --RTP--> SipSwitch --> phone_look --FFmpeg--> JPEG --> MediaLinks --> the seat's input
+//   phone <--RTP-- SipSwitch <-- phone_backs <-- GuestReturns, encoded once for everybody who sees the same
+
+/// `MediaLinks` takes six pictures in 500 ms.
+priv const PHONE_PICTURE_MS: u64 = 90
+/// The show takes a seat's picture away when no new one came for 3 s. A telephone that still sends, but lost what its
+/// pictures build on, keeps the last one meanwhile, for this long at most.
+priv const PHONE_AGAIN_MS: u64 = 1_000
+priv const PHONE_CAME_MS: u64 = 500
+priv const PHONE_KEEP_MS: u64 = 10_000
+/// After a permission changed: packets sent before may still be on their way this long.
+priv const PHONE_LATE_MS: u64 = 250
+
+/// One call with a picture, for the worker.
+pub struct PhoneView {
+    pub call: u64
+    pub sight: freemix.sip.SipSight
+    pub media: freemix.guest.LobbyMedia
+    /// What the line carries, about.
+    pub bps: u64
+    /// Their side needs a picture that needs none before it.
+    pub wished: bool
+    pub pieces: Vec<freemix.network.RtpPacket>
+}
+
+/// What the worker made of the pictures since the last round.
+pub struct PhoneSights {
+    /// JPEG.
+    pub photos: Vec<(u64, Vec<u8>)> = []
+    /// What a decoder lacks: a new start, or single packets.
+    pub lacks: Vec<(u64, bool, Vec<u16>)> = []
+    /// Encoded pictures with their time, for these calls.
+    pub backs: Vec<(u64, u64, Vec<Vec<u8>>)> = []
+}
+
+priv struct PhoneEye {
+    view: PhoneView
+    picture: freemix.guest_media.PictureIn
+    back: freemix.guest_media.ReturnSeat
+    /// From when their picture may be looked at, and whether.
+    after_ms: u64
+    source: Option<u32> = .None
+}
+
+priv fn sight_codec(c: freemix.sip.SipPictureCodec) -> freemix.network.WebrtcCodecName { if c == .H264 { .H264 } else { .Vp8 } }
+
+priv fn phone_eye(v: PhoneView, now: u64) -> Option<PhoneEye> {
+    let codec = sight_codec(v.sight.codec)
+    // The same as for a browser guest.
+    // lint-ignore silent_catch -- the shape is a constant that it takes; without a decoder the call goes on with sound
+    let picture = freemix.guest_media.PictureIn.new(codec, freemix.guest_media.PictureShape { form: .Jpeg, width: 640, height: 640, rate: 12 }) catch { _ => return .None }
+    if !v.sight.nack { picture.never_repeats() }
+    .Some(PhoneEye { view: view_again(v), picture: move picture, back: freemix.guest_media.ReturnSeat.new(codec), after_ms: now })
+}
+
+priv fn view_again(v: PhoneView) -> PhoneView { PhoneView { call: v.call, sight: v.sight, media: v.media, bps: v.bps, wished: v.wished, pieces: [] } }
+
+/// Follows the calls: a decoder for each that shows something, and what came for it.
+priv fn phone_eyes(mut eyes: Vec<PhoneEye>, views: Vec<PhoneView>, now: u64) needs { freemix.process.Processes } {
+    let i: u64 = 0
+    while i < eyes.len() {
+        if (views.any { v => v.call == eyes[i].view.call && v.sight.codec == eyes[i].view.sight.codec }) { i += 1; continue }
+        eyes[i].picture.close()
+        let _ = eyes.try_remove(i)
+    }
+    for v in views {
+        if !(eyes.any { e => e.view.call == v.call }) { if phone_eye(v, now) is .Some(e) { eyes.push(move e) } }
+        for e in mut eyes { if e.view.call == v.call { phone_follow(mut e, v, now) } }
+    }
+}
+
+/// One call as it is now, and what came for its decoder.
+priv fn phone_follow(mut e: PhoneEye, v: PhoneView, now: u64) needs { freemix.process.Processes } {
+    let (old, new) = (e.view.media, v.media)
+    if new.video_term != old.video_term || new.video_in != old.video_in || new.guest != old.guest {
+        e.picture.flush()
+        e.after_ms = now + PHONE_LATE_MS
+    }
+    if new.return_video_term != old.return_video_term || new.return_video != old.return_video || v.wished { e.back.broken() }
+    e.view = view_again(v)
+    e.back.within(v.sight.blocks.to_u64(), v.sight.blocks_per_s.to_u64(), v.sight.bps.to_u64())
+    if !new.video_in || now < e.after_ms { return }
+    for p in v.pieces {
+        // Another source counts from anywhere: to this decoder its packets would be far too late.
+        if e.source != .Some(p.ssrc) {
+            if e.source is .Some(_) { e.picture.flush() }
+            e.source = .Some(p.ssrc)
+        }
+        e.picture.packet(now, p)
+    }
+}
+
+/// Runs the decoders.
+priv fn phone_look(mut eyes: Vec<PhoneEye>, now: u64, mut out: PhoneSights) needs { freemix.process.Processes, std.sys.Env } {
+    for e in mut eyes {
+        if !e.view.media.video_in || !e.view.sight.sends || now < e.after_ms { continue }
+        e.picture.pump(now)
+        let photos = e.picture.take()
+        if !photos.is_empty() && photos[photos.len() - 1].len() <= freemix.guest.MAX_MEDIA_JPEG { out.photos.push((e.view.call, photos[photos.len() - 1].clone())) }
+        let start = e.picture.needs_keyframe()
+        let lost = e.picture.missing(now)
+        if start || !lost.is_empty() { out.lacks.push((e.view.call, start, lost)) }
+    }
+}
+
+/// Hands out the pictures that were encoded since the last round, and says which are wanted next.
+priv fn phone_backs(mut eyes: Vec<PhoneEye>, now: u64, mut out: PhoneSights) needs { freemix.guest_media.GuestReturns } {
+    let pictures = freemix.guest_media.GuestReturns.take()
+    let canvas = freemix.guest_media.GuestReturns.canvas()
+    let guests: Vec<freemix.guest.GuestId> = []
+    let wishes: Vec<Option<freemix.guest_media.ReturnKey>> = []
+    for e in mut eyes {
+        let _ = e.back.judge(now, canvas, .Some(e.view.bps), 0)
+        wishes.push(if e.view.sight.sees { e.back.wish(e.view.media.return_video) } else { .None })
+        guests.push(e.view.media.guest)
+    }
+    let shares = freemix.guest_media.return_shares(wishes)
+    let wanted: Vec<freemix.guest_media.ReturnKey> = []
+    let i: u64 = 0
+    for e in mut eyes {
+        e.back.follow(shares[i])
+        i += 1
+        let asks = e.view.wished
+        e.view.wished = false
+        for p in pictures {
+            let (theirs, needs_key) = e.back.accepts(p, e.view.media)
+            if needs_key { asks = true }
+            if theirs { out.backs.push((e.view.call, e.back.stamp(), p.payloads.clone())) }
+        }
+        // What they see goes on until the first picture of what they are to get.
+        for k in [e.back.shown(), e.back.wanted()] { if k is .Some(key) && !wanted.contains(key) { wanted.push(key) } }
+        if asks && e.back.wanted() is .Some(key) { freemix.guest_media.GuestReturns.keyframe(key) }
+    }
+    freemix.guest_media.GuestReturns.watch(wanted, guests)
+}
+
+// ---- The gate's side -----------------------------------------------------------
+
+/// Whether the show would get a picture from this call now.
+priv fn phone_shows(c: freemix.sip.SipCallReport) -> bool { c.call.media is .Some(m) && m.picture is .Some(p) && p.sends }
+
+/// Whether the last picture is shown once more: by when it was shown, when something came, and when it was decoded.
+priv fn phone_again(now: u64, shown_ms: u64, came_ms: u64, decoded_ms: u64) -> bool {
+    now >= shown_ms + PHONE_AGAIN_MS && now < came_ms + PHONE_CAME_MS && now < decoded_ms + PHONE_KEEP_MS
+}
+
+/// The caller's picture to the show. False when it is over.
+priv fn phone_photo(mut p: PhonePerson, now: u64) -> bool needs { freemix.guest.MediaLinks } {
+    let .Some(key) = p.key.clone() else { return true }
+    let .Some(media) = p.media else { return true }
+    if p.photo.is_empty() && phone_again(now, p.picture_ms, p.came_ms, p.decoded_ms) { p.photo = p.kept.clone() }
+    if now < p.picture_ms + PHONE_PICTURE_MS || p.photo.is_empty() { return true }
+    p.picture_ms = now
+    p.pictures += 1
+    let photo = std.mem.replace(mut p.photo, [])
+    p.kept = photo.clone()
+    match (try freemix.guest.MediaLinks.receive_picture(key, freemix.guest.MediaStamp { seq: p.pictures, term: media.video_term }, photo)) {
+        .Ok(back) => phone_media(mut p, back.media),
+        .Err(e) => return e is .RateLimited | .Malformed,
+    }
+    true
+}
+
+/// What the lobby allows now. A picture from an earlier term is never shown.
+priv fn phone_media(mut p: PhonePerson, now: freemix.guest.LobbyMedia) {
+    if p.media is .Some(old) && (old.video_term != now.video_term || !now.video_in) {
+        p.photo = []
+        p.kept = []
+    }
+    p.media = .Some(now)
+}
+
+/// Gives them Program to look at. False when the lobby was too busy: then it is asked again in the next round.
+priv fn phone_program(link: freemix.guest.LobbyLink, media: freemix.guest.LobbyMedia) -> bool needs { freemix.guest.GuestLobby } {
+    match (try freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), link.lobby, .Return { guest: link.guest, video: .Program, audio: media.return_audio })) {
+        .Ok(_) => true,
+        .Err(e) => e != .RateLimited,
+    }
+}
+
+/// The lobby hears at once that a picture begins or ends.
+priv fn phone_turned(mut p: PhonePerson, c: freemix.sip.SipCallReport) {
+    if p.video == phone_shows(c) { return }
+    p.video = !p.video
+    p.ask_ms = 0
+}
+
+/// Between one call and the worker: what came for its decoder, and what goes out.
+priv fn phone_sight(mut p: PhonePerson, mut s: freemix.sip.SipSwitch, c: freemix.sip.SipCallReport, made: PhoneSights, now: u64, mut turn: PhoneTurn)
+    needs { freemix.guest.GuestLobby } {
+    let id = p.call
+    let pieces = s.take_pieces(id)
+    let .Some(media) = p.media else { return }
+    let .Some(m) = c.call.media else { return }
+    let .Some(sight) = m.picture else { return }
+    // Nobody chose anything for them yet, and a telephone with a picture expects one.
+    if sight.sees && !p.shown { p.shown = !(media.return_video is .None) || phone_program(p.link, media) }
+    for (call, photo) in made.photos { if call == id && media.video_in && !c.call.our_hold {
+        p.photo = photo.clone()
+        p.decoded_ms = now
+    } }
+    if !pieces.is_empty() { p.came_ms = now }
+    for (call, start, lost) in made.lacks { if call == id { s.lack(now, id, start, lost) } }
+    let wished = s.wished(id)
+    for (call, at_ms, payloads) in made.backs { if call == id && !s.show(id, at_ms, payloads.view_of()) { wished = true } }
+    turn.views.push(PhoneView { call: id, sight, media, bps: match c.picture { .Some(x) => x.bps, .None => 0 }, wished, pieces })
+}
+
+/// The pictures of one call, both ways. False when it is over already, or the lobby takes no more of them.
+priv fn phone_see(good: bool, mut p: PhonePerson, mut s: freemix.sip.SipSwitch, c: freemix.sip.SipCallReport, made: PhoneSights, now: u64, mut turn: PhoneTurn) -> bool
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks } {
+    phone_sight(mut p, mut s, c, made, now, mut turn)
+    good && phone_photo(mut p, now)
+}

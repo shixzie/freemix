@@ -1,0 +1,234 @@
+/// The picture part of SDP: H.264 (RFC 6184) and VP8 (RFC 7741). Pictures only pass through as RTP payloads, so they are
+/// offered and taken only when the application says that it has codecs: `SipConfig.pictures`.
+namespace freemix.sip
+
+priv const H264_TYPE: u8 = 97
+priv const VP8_TYPE: u8 = 98
+/// Constrained baseline up to 1280 x 720 at 30 pictures a second, which is what every video telephone has.
+priv const H264_PROFILE: str = "42e01f"
+
+@derive(Copy, Eq, Show)
+// lint-ignore lex_stutter_type -- every public name of this package begins with Sip, and `freemix.network` has pictures too
+pub enum SipPictureCodec { H264, Vp8 }
+
+/// The picture that was agreed.
+@derive(Copy, Eq, Show)
+// lint-ignore lex_stutter_type -- every public name of this package begins with Sip
+pub struct SipSight {
+    pub codec: SipPictureCodec
+    pub kind: u8
+    pub at: std.sys.SocketAddr
+    /// They send, and they want to see.
+    pub sends: bool
+    pub sees: bool
+    /// The most they decode: blocks of 16 x 16 points in a picture and in a second, and bits in a second. 0 is no limit.
+    pub blocks: u32 = 0
+    pub blocks_per_s: u32 = 0
+    pub bps: u32 = 0
+    /// Which ways of asking for a new start, and for lost packets, they know.
+    pub pli: bool = false
+    pub fir: bool = false
+    pub nack: bool = false
+    /// As those of `SipMedia`.
+    pub keys: u64 = 0
+    pub dtls: bool = false
+    pub mux: bool = false
+}
+
+/// The picture section of an SDP that we take.
+priv struct SipSightOffer {
+    section: u64
+    /// None when they gave an address of zeros.
+    at: Option<std.sys.SocketAddr>
+    sight: SipSight
+    /// Of H.264, as they wrote it.
+    profile: str
+    crypto: Option<SipCrypto>
+}
+
+/// The most of an H.264 level (table A-1): blocks in a picture and in a second.
+priv fn level_most(level: u64) -> (u64, u64) {
+    let rows: [(u64, u64, u64); 15] = [(10, 99, 1_485), (11, 396, 3_000), (12, 396, 6_000), (13, 396, 11_880), (20, 396, 11_880), (21, 792, 19_800), (22, 1_620, 20_250), (30, 1_620, 40_500),
+        (31, 3_600, 108_000), (32, 5_120, 216_000), (40, 8_192, 245_760), (42, 8_704, 522_240), (50, 22_080, 589_824), (51, 36_864, 983_040), (255, 36_864, 2_073_600)]
+    let out = (99u64, 1_485u64)
+    for (at, blocks, per_s) in rows { if level >= at { out = (blocks, per_s) } }
+    out
+}
+
+/// One payload type of theirs that we can use.
+priv struct SightKind { kind: u8, codec: SipPictureCodec, whole: bool, profile: str = "", blocks: u64 = 0, blocks_per_s: u64 = 0 }
+
+/// Larger than any line or picture there is, and two of them multiplied still fit.
+priv const SIGHT_NUMBER_MOST: u64 = 1_000_000_000
+// lint-ignore silent_catch -- 0 is no limit, and that is also what an unreadable one means
+priv fn sight_number(text: str) -> u64 { std.num.min(std.num.parse_u64(std.text.trim(text)) catch { _ => 0 }, SIGHT_NUMBER_MOST) }
+priv fn sight_u32(n: u64) -> u32 { std.num.min(n, 0xffff_ffff).to_u32() }
+
+/// What an `a=fmtp:` line says, after its payload type.
+priv fn sight_fmtp(mut k: SightKind, text: str) {
+    for part in text.split(";") {
+        let pair = part.split("=")
+        if pair.len() < 2 { continue }
+        let name = std.text.ascii_lower_str(std.text.trim(pair[0]))
+        let value = std.text.trim(pair[1])
+        match name {
+            "packetization-mode" => k.whole = value != "1",
+            "profile-level-id" if value.len() == 6 => {
+                // lint-ignore silent_catch -- a profile that is none leaves what a telephone without one gets
+                let raw = std.enc.hex_decode_vec(value) catch { _ => continue }
+                k.profile = std.text.ascii_lower_str(value)
+                let (blocks, per_s) = level_most(raw[2].to_u64())
+                k.blocks = std.num.max(k.blocks, blocks)
+                k.blocks_per_s = std.num.max(k.blocks_per_s, per_s)
+            }
+            "max-fs" => k.blocks = std.num.max(k.blocks, sight_number(value)),
+            "max-mbps" => k.blocks_per_s = std.num.max(k.blocks_per_s, sight_number(value)),
+            "max-fr" if k.codec == .Vp8 => k.blocks_per_s = sight_number(value),
+            _ => {}
+        }
+    }
+}
+
+/// The payload types of a picture section that we can use, in their order.
+priv fn sight_kinds(section: [str], formats: [str]) -> Vec<SightKind> {
+    let out: Vec<SightKind> = []
+    for f in formats { if sight_kind(section, f) is .Some(k) { out.push(k.clone()) } }
+    out
+}
+
+priv fn sight_kind(section: [str], f: str) -> Option<SightKind> {
+    // lint-ignore silent_catch -- a payload type that is no number is none that we can use
+    let n = std.num.parse_u64(f) catch { _ => return .None }
+    if n < 96 || n > 127 { return .None }
+    let kind: Option<SightKind> = .None
+    for line in section {
+        if !line.starts_with("a=rtpmap:${f} ") { continue }
+        let name = std.text.ascii_lower_str(std.text.trim(freemix.types.text_from(line, 10 + f.len())))
+        if name == "h264/90000" { kind = .Some(SightKind { kind: n.to_u8(), codec: .H264, whole: true }) }
+        if name == "vp8/90000" { kind = .Some(SightKind { kind: n.to_u8(), codec: .Vp8, whole: false }) }
+    }
+    let k = kind?
+    for line in section { if line.starts_with("a=fmtp:${f} ") { sight_fmtp(mut k, freemix.types.text_from(line, 8 + f.len())) } }
+    if k.codec == .H264 && k.blocks == 0 {
+        // Without a word about it: baseline, level 1 (RFC 6184 §8.1). Whoever says nothing sends more all the same.
+        k.blocks = 396
+        k.blocks_per_s = 11_880
+    }
+    // Theirs is the number of pictures a second, for VP8.
+    if k.codec == .Vp8 && k.blocks_per_s > 0 { k.blocks_per_s *= std.num.max(k.blocks, 1) }
+    .Some(k)
+}
+
+/// The first picture that we can use and that is locked as the sound is. `print` is the certificate of the sound.
+priv fn sdp_sight(sdp: str, by: SipLock, print: Option<freemix.network.WebrtcFingerprint>) -> Option<SipSightOffer> {
+    let lines = sdp.split("\n").map { l => std.text.trim(l) }
+    // lint-ignore silent_catch -- a picture without a certificate that can be read is not taken; the sound says why a call is refused
+    let prints: Vec<SipPrint> = if by == .Dtls { sdp_prints(lines.view_of()) catch { _ => return .None } } else { [] }
+    let address = ""
+    let begins: Vec<u64> = []
+    for i in 0..lines.len() {
+        if lines[i].starts_with("m=") { begins.push(i) }
+        if begins.is_empty() && sight_address(lines[i]) is .Some(a) { address = a }
+    }
+    for n in 0..begins.len() {
+        let section = lines[begins[n]..if n + 1 < begins.len() { begins[n + 1] } else { lines.len() }].to_vec()
+        let mux = false
+        if by == .Dtls {
+            if !sight_same(prints[n + 1].print, print) { continue }
+            mux = prints[n + 1].mux
+        }
+        let crypto: Option<SipCrypto> = if by == .Sdes { sight_crypto(section.view_of()) } else { .None }
+        if by == .Sdes && crypto is .None { continue }
+        if sight_section(section.view_of(), by, address) is .Some((at, sight, profile)) {
+            return .Some(SipSightOffer { section: n, at, sight: SipSight { mux, ..sight }, profile: profile.clone(), crypto })
+        }
+    }
+    .None
+}
+
+/// One certificate for the call.
+priv fn sight_same(picture: Option<freemix.network.WebrtcFingerprint>, sound: Option<freemix.network.WebrtcFingerprint>) -> bool { match (picture, sound) { (.Some(a), .Some(b)) => a.eq_bytes(b), _ => false } }
+
+/// The first keys that we can use.
+priv fn sight_crypto(section: [str]) -> Option<SipCrypto> {
+    for line in section {
+        if !line.starts_with("a=crypto:") { continue }
+        let c = SipCrypto.parse(line)
+        if c is .Some(_) { return c }
+    }
+    .None
+}
+
+priv fn sight_address(line: str) -> Option<str> { if line.starts_with("c=IN IP4 ") || line.starts_with("c=IN IP6 ") { .Some(std.text.trim(freemix.types.text_from(line, 9))) } else { .None } }
+
+/// The port of a picture section in a protocol that we take.
+priv fn sight_port(w: Vec<str>, by: SipLock) -> Option<u16> {
+    if w.len() < 4 || w[0] != "video" { return .None }
+    // The profile with early feedback is the same on the wire for what we do.
+    let plain = if w[2] == "RTP/AVPF" { "RTP/AVP" } else if w[2] == "RTP/SAVPF" { "RTP/SAVP" } else { w[2] }
+    if !sdp_takes(plain, by) { return .None }
+    // lint-ignore silent_catch -- 0 is how a section is refused, and one without a port cannot be taken either
+    let port = std.num.parse_u64(w[1].split("/")[0]) catch { _ => 0 }
+    if port == 0 || port > 65_535 { .None } else { .Some(port.to_u16()) }
+}
+
+/// Which feedback they know.
+priv fn sight_feedback(mut sight: SipSight, line: str) {
+    let said = std.text.ascii_lower_str(line)
+    if !(said.starts_with("a=rtcp-fb:* ") || said.starts_with("a=rtcp-fb:${sight.kind} ")) { return }
+    if said.ends_with(" nack pli") { sight.pli = true }
+    else if said.ends_with(" ccm fir") { sight.fir = true }
+    else if said.ends_with(" nack") { sight.nack = true }
+}
+
+/// One section, whose lock was looked at: where the picture is, what it is, and its profile as they wrote it.
+priv fn sight_section(section: [str], by: SipLock, address: str) -> Option<(Option<std.sys.SocketAddr>, SipSight, str)> {
+    let w: Vec<str> = freemix.types.text_from(section[0], 2).split(" ").map { x => x.clone() }
+    let port = sight_port(w, by)?
+    let kinds = sight_kinds(section, w[3..])
+    // One that takes pictures in pieces goes first: in one piece a picture hardly fits a packet.
+    let best: Option<SightKind> = .None
+    for k in kinds { if best is .None && !k.whole { best = .Some(k.clone()) } }
+    if best is .None && !kinds.is_empty() { best = .Some(kinds[0].clone()) }
+    let k = best?
+    let (way, own) = ("sendrecv", address.clone())
+    let sight = SipSight { codec: k.codec, kind: k.kind, at: std.sys.SocketAddr.localhost(9), sends: true, sees: true, blocks: sight_u32(k.blocks), blocks_per_s: sight_u32(k.blocks_per_s), dtls: by == .Dtls }
+    for line in section {
+        if sight_address(line) is .Some(a) { own = a }
+        if line is "a=sendrecv" | "a=sendonly" | "a=recvonly" | "a=inactive" { way = freemix.types.text_from(line, 2) }
+        if line.starts_with("b=AS:") { sight.bps = sight_u32(std.num.min(sight_number(freemix.types.text_from(line, 5)), 1_000_000) * 1_000) }
+        if line.starts_with("b=TIAS:") { sight.bps = sight_u32(sight_number(freemix.types.text_from(line, 7))) }
+        sight_feedback(mut sight, line)
+    }
+    let zero = own is "0.0.0.0" | "::"
+    let at: Option<std.sys.SocketAddr> = if zero { .None } else { sip_place(own, port) }
+    if !zero && at is .None { return .None }
+    if at is .Some(there) { sight.at = there }
+    sight.sends = way is "sendrecv" | "sendonly"
+    // A picture of ours does not fit into whole packets.
+    sight.sees = way is "sendrecv" | "recvonly" && !zero && !k.whole
+    .Some((at, sight, k.profile.clone()))
+}
+
+priv const SIGHT_ASKS: str = "a=rtcp-fb:* nack\r\na=rtcp-fb:* nack pli\r\na=rtcp-fb:* ccm fir\r\n"
+
+/// In kbit/s, what we ask for at most: a seat shows 640 by 640, and a line that carries less loses less.
+priv const SIGHT_MOST_KBPS: u64 = 1_000
+
+/// Our side of a picture that they offered. `takes` is false while we hold the call.
+priv fn sight_answer(o: SipSightOffer, port: u16, protocol: str, takes: bool, lock: str) -> str {
+    let k = o.sight.kind
+    let codec = if o.sight.codec == .Vp8 { "a=rtpmap:${k} VP8/90000\r\n" }
+        // The profile has to be theirs; what we send, constrained baseline, is part of every other.
+        else { "a=rtpmap:${k} H264/90000\r\na=fmtp:${k} profile-level-id=${if o.profile.is_empty() { H264_PROFILE } else { o.profile }};packetization-mode=1\r\n" }
+    "m=video ${port} ${protocol} ${k}\r\nb=AS:${SIGHT_MOST_KBPS}\r\n${lock}${codec}${SIGHT_ASKS}a=${way_text(o.sight.sees, o.sight.sends && takes)}\r\n"
+}
+
+/// A picture of our own offer: both codecs, or the one that the call has.
+priv fn sight_offer(port: u16, now: Option<SipSight>, protocol: str, takes: bool, lock: str) -> str {
+    let (h, v) = match now { .Some(s) => if s.codec == .H264 { (s.kind, 0u8) } else { (0u8, s.kind) }, .None => (H264_TYPE, VP8_TYPE) }
+    let kinds = "${if h > 0 { " ${h}" } else { "" }}${if v > 0 { " ${v}" } else { "" }}"
+    let h264 = if h > 0 { "a=rtpmap:${h} H264/90000\r\na=fmtp:${h} profile-level-id=${H264_PROFILE};packetization-mode=1\r\n" } else { "" }
+    let vp8 = if v > 0 { "a=rtpmap:${v} VP8/90000\r\n" } else { "" }
+    "m=video ${port} ${protocol}${kinds}\r\nb=AS:${SIGHT_MOST_KBPS}\r\n${lock}${h264}${vp8}${SIGHT_ASKS}a=${way_text(true, takes)}\r\n"
+}

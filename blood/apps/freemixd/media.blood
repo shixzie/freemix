@@ -62,6 +62,7 @@ pub struct MediaState {
     headphone_allowed: bool = false
     patch_output: Option<PatchOutput> = .None
     meters: AudioStatus
+    sound: SoundWatch = SoundWatch {}
     native: bool = false
     frames: Vec<freemix.render.SourceFrame> = []
     feeds: Vec<Feed> = []

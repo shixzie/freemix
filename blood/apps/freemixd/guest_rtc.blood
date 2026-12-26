@@ -149,6 +149,9 @@ priv fn guest_video_command() -> bool needs { std.sys.Env } {
     std.sys.Env.var("FM_GUEST_VIDEO_ENCODER") != .Some("native")
 }
 
+/// Whether anybody can get a picture back: guests in a browser, or video telephones.
+priv fn returns_wanted(browser: bool, phones: PhoneLaunch) -> bool { browser || phones.video }
+
 /// Encodes the return pictures for all of them.
 priv fn guest_returns_worker(ending: std.sync.Atomic<bool>)
     needs { freemix.av.Video, freemix.guest_media.GuestReturns, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.tasks.Tasks } {
