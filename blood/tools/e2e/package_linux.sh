@@ -23,6 +23,9 @@ awk -F'\t' '!/^#/ && $4 == "yes" {print $1}' $P/programs.tsv | while read -r nam
 cp "$FM_WORK/macbin/freemix-studio" "$FM_WORK/macbin/freemixd" "$MAC/Contents/MacOS/"
 echo plist >"$MAC/Contents/Info.plist"
 python3 -B $P/package.py app "$FM_WORK/macbin" "$MAC"
+worker="$MAC/Contents/MacOS/freemix-av-worker"
+[ -x "$worker" ] && cmp "$FM_WORK/macbin/freemix-av-worker" "$worker" || fail "the AV worker is missing or changed"
+python3 -B $P/package.py rights | grep -Fx "$(printf 'freemix-av-worker\t-')" >/dev/null || fail "the AV worker must be signed without extra entitlements"
 (cd "$MAC" && find . -type f | sed 's|^\./||' | sort) >"$FM_WORK/macfiles"
 grep -v '^#' $P/macos/layout.tsv | cut -f1 | sort | cmp - "$FM_WORK/macfiles" || fail "the app holds other files than macos/layout.tsv"
 if grep -q '@[A-Z]*@' "$MAC/Contents/Resources/start"; then fail "the start script of the app has an empty place"; fi

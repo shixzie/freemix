@@ -550,7 +550,9 @@ Rows: OR-001 (hardware encoder), RC-015.
 
 Rows: none asks for it by itself. OR-010 and AU-011 need signed components. `docs/spec/testing-and-performance.md`, section 9, asks for checks of installer, update, rollback and signing.
 
-**Already proven.** On Linux `package_linux.sh`, `install_smoke.sh` (Debian 13) and `systems_smoke.sh` (Debian 12, Ubuntu 24.04, Fedora 43, Arch) install, upgrade and remove the packages and run the smoke scripts from the installed files, in containers on Linux 6.18. `oldest_kernel.sh` starts every program on Linux 5.4 with glibc 2.34 and a Haswell processor, emulated. Real computers, cameras and graphics cards were not part of any of these. On a Mac nothing. `studio-bundle` checks and assembles two programs, and `package.py app` adds the other files of `blood/tools/package/macos/layout.tsv`; neither was tried on a Mac.
+**Already proven.** On Linux `package_linux.sh`, `install_smoke.sh` (Debian 13) and `systems_smoke.sh` (Debian 12, Ubuntu 24.04, Fedora 43, Arch) install, upgrade and remove the packages and run the smoke scripts from the installed files, in containers on Linux 6.18. `oldest_kernel.sh` starts every program on Linux 5.4 with glibc 2.34 and a Haswell processor, emulated. Real computers, cameras and graphics cards were not part of those tests.
+
+On an M5 Mac, `package.py app` populated a fixture with the real AV worker and stand-ins for the other programs. The worker at its packaged path encoded 90 pictures; software decoding recovered all 90 markers in order. The complete Studio bundle, signing, notarisation and installation remain unverified.
 
 **Steps**
 
@@ -562,7 +564,7 @@ Rows: none asks for it by itself. OR-010 and AU-011 need signed components. `doc
    ```
 
    Add `--dry-run` first. Keep the identifier for ever: macOS ties the microphone permission to it.
-2. Add the other files of the app: `python3 tools/package/package.py app dist "dist/studio-1.0.0/FreeMix Studio.app"`.
+2. Build every macOS program listed in `tools/package/programs.tsv`, including `blood build --db "$DB" --release freemix_av_worker.main -o dist/freemix-av-worker`. Add the other files of the app: `python3 tools/package/package.py app dist "dist/studio-1.0.0/FreeMix Studio.app"`.
 3. Sign and notarise: set `FREEMIX_SIGN_IDENTITY` and `FREEMIX_NOTARY_PROFILE`, then `sh tools/package/macos/sign.sh "dist/studio-1.0.0/FreeMix Studio.app"`. It gives each program its own rights from `tools/package/macos/entitlements`. The three `codesign` commands that step 1 prints know only two programs and are not enough for the whole app. Notarising by hand is
 
    ```sh
@@ -1623,7 +1625,7 @@ An earlier version of this document listed 28 places where `gap` in `roadmap.tom
 Two more, not in `roadmap.toml`:
 
 - `adapter_daemon.sh` proves that the AJA and Bluefish444 programs only shake hands and refuse with the word `driver`; the release leaves both out.
-- `blood/tools/package/macos/layout.tsv` lists 12 other files besides the three that `studio-bundle` writes. `package.py app` adds them (step 2 of 1.9); it was never tried on a Mac.
+- `blood/tools/package/macos/layout.tsv` lists the other files besides the three that `studio-bundle` writes. `package.py app` adds them (step 2 of 1.9). Verify the signed AV worker can load the required libraries under the hardened runtime. The bundle does not include FFmpeg or grant a library validation exception.
 
 # Not found
 

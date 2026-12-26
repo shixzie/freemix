@@ -3,6 +3,7 @@
 Contents/Info.plist	studio-bundle
 Contents/MacOS/freemix-studio	program
 Contents/MacOS/freemixd	program
+Contents/MacOS/freemix-av-worker	program
 Contents/MacOS/freemix-cli	program
 Contents/MacOS/freemix-capture-node	program
 Contents/MacOS/freemix-dsp-host	program

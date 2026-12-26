@@ -7,7 +7,7 @@
   package.py deb TREE OUT.deb        needs dpkg-deb
   package.py rpm TREE OUT.rpm        needs rpmbuild
   package.py app BIN APP             adds to APP, made by `freemix-verify studio-bundle`, what else
-                                     macos/layout.tsv lists. Never tried on a Mac.
+                                     macos/layout.tsv lists
   package.py sums DIR                writes DIR/SHA256SUMS for the files directly in DIR
   package.py rights                  for macos/sign.sh: programs of the app and their rights
   package.py mac                     checks the data for the macOS app; builds nothing
@@ -16,6 +16,7 @@ The same input gives the same bytes: entries are sorted, belong to root and carr
 SOURCE_DATE_EPOCH, or else a fixed time. Run it from blood/. It writes nothing but OUT.
 """
 import hashlib, io, json, lzma, os, plistlib, re, shutil, subprocess, sys, tarfile
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -31,7 +32,7 @@ def stop(text):
 
 def rows(path, cells):
     out = []
-    for line in open(os.path.join(HERE, path), encoding="utf-8"):
+    for line in Path(HERE, path).read_text(encoding="utf-8").splitlines():
         if line.strip() and not line.startswith("#"):
             row = line.rstrip("\n").split("\t")
             if len(row) != cells:
@@ -43,12 +44,21 @@ def rows(path, cells):
 def programs(system):
     """The names of a release, compared with the apps of this tree."""
     all_rows = rows("programs.tsv", 4)
+    # CI may need a probe's entry symbol. Check every listed probe against
+    # its manifest, but never include one in a release.
+    listed = set()
+    for name, _, linux, macos in all_rows:
+        if name in listed:
+            stop("duplicate program: " + name)
+        listed.add(name)
+        if name.endswith("-probe") and (linux, macos) != ("-", "-"):
+            stop("probe in release: " + name)
     apps = set()
     for app in os.listdir(os.path.join(ROOT, "apps")):
         manifest = os.path.join(ROOT, "apps", app, "package.blood")
-        if app.endswith("-probe") or not os.path.exists(manifest):
+        if (app.endswith("-probe") and app not in listed) or not os.path.exists(manifest):
             continue
-        entry = re.search(r'entry: "([^"]+)"', open(manifest, encoding="utf-8").read())
+        entry = re.search(r'entry: "([^"]+)"', Path(manifest).read_text(encoding="utf-8"))
         apps.add((app, entry.group(1) if entry else "-"))
     if apps != {(r[0], r[1]) for r in all_rows}:
         stop("programs.tsv and apps/ differ: %s" % sorted(apps ^ {(r[0], r[1]) for r in all_rows}))
@@ -281,7 +291,7 @@ def tar(tree, out, name):
 
 def promised():
     """The oldest C library and kernel, as the programs state them."""
-    text = open(os.path.join(ROOT, "pkgs/install/release.blood"), encoding="utf-8").read()
+    text = Path(ROOT, "pkgs/install/release.blood").read_text(encoding="utf-8")
     glibc = re.search(r'OLDEST_GLIBC: str = "(\d+\.\d+)"', text)
     kernel = re.search(r"OLDEST_KERNEL: \(u64, u64\) = \((\d+), (\d+)\)", text)
     if not glibc or not kernel:
