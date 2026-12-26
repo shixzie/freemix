@@ -1,0 +1,130 @@
+namespace freemix.guest_media
+
+// One browser, one selected return. Zero denotes software; a positive
+// generation denotes exactly one hardware owner. No routing authority here.
+@derive(Copy, Eq)
+priv struct VtSwitchMark {
+    epoch: u64
+    generation: u64
+    revision: u64
+    draw_ms: u64
+    force: bool
+}
+
+@derive(Copy, Eq)
+priv struct VtSwitchLane {
+    revision: u64 = 0
+    broken: bool = true
+    forced_ms: Option<u64> = .None
+    admitted_ms: Option<u64> = .None
+}
+
+@derive(Eq)
+priv struct VtSwitch {
+    epoch: u64 = 0
+    highest_generation: u64 = 0
+    candidate: u64 = 0
+    active: u64 = 0
+    first_ms: u64 = 0
+    last_ms: Option<u64> = .None
+    software: VtSwitchLane = VtSwitchLane {}
+    hardware: VtSwitchLane = VtSwitchLane {}
+}
+
+@derive(Copy, Eq)
+priv enum VtSwitchDecision { Drop, Begin, Forward }
+
+// Install, replace or withdraw the agreement before touching old queues.
+// Even an identical reoffer and a fallback require a new software IDR.
+priv fn vt_switch_route(mut s: VtSwitch, epoch: u64) -> bool {
+    if epoch <= s.epoch { return false }
+    s.epoch = epoch
+    s.candidate = 0
+    s.active = 0
+    s.software.broken = true
+    s.hardware = VtSwitchLane {}
+    true
+}
+
+// Software remains eligible until the candidate actually supplies an IDR.
+priv fn vt_switch_start(mut s: VtSwitch, epoch: u64, generation: u64) -> bool {
+    if epoch == 0 || epoch != s.epoch || s.candidate != 0 || generation <= s.highest_generation { return false }
+    s.highest_generation = generation
+    s.candidate = generation
+    true
+}
+
+priv fn vt_switch_eligible(s: VtSwitch, generation: u64) -> bool {
+    s.epoch != 0 && (generation == s.active || (generation != 0 && generation == s.candidate))
+}
+
+// Capture at draw admission. Never reconstruct from current state on reply.
+// Force is a rate-limited hint; only an accepted IDR pays the debt.
+priv fn vt_switch_admit(mut s: VtSwitch, generation: u64, draw_ms: u64, now_ms: u64) -> Option<VtSwitchMark> {
+    if !vt_switch_eligible(s, generation) || draw_ms > 900_000_000_000_000 { return .None }
+    if s.last_ms is .Some(last) {
+        if draw_ms <= last { return .None }
+    }
+    let lane = if generation == 0 { s.software } else { s.hardware }
+    if lane.admitted_ms is .Some(previous) {
+        if draw_ms <= previous { return .None }
+    }
+    lane.admitted_ms = .Some(draw_ms)
+    let force = lane.broken
+    if lane.forced_ms is .Some(at) {
+        force = force && now_ms.saturating_sub(at) >= RETURN_KEYFRAME_MS
+    }
+    if force { lane.forced_ms = .Some(now_ms) }
+    if generation == 0 { s.software = lane } else { s.hardware = lane }
+    .Some(VtSwitchMark { epoch: s.epoch, generation, revision: lane.revision, draw_ms, force })
+}
+
+priv fn vt_switch_current(s: VtSwitch, mark: VtSwitchMark) -> bool {
+    if mark.epoch != s.epoch || !vt_switch_eligible(s, mark.generation) { return false }
+    let lane = if mark.generation == 0 { s.software } else { s.hardware }
+    mark.revision == lane.revision
+}
+
+// Recheck an already accepted picture before delayed delivery. Earlier
+// pictures in the same chain may still be waiting behind the pacer.
+priv fn vt_switch_paced(s: VtSwitch, mark: VtSwitchMark) -> bool {
+    if !vt_switch_current(s, mark) || mark.generation != s.active { return false }
+    let .Some(last) = s.last_ms else { return false }
+    let lane = if mark.generation == 0 { s.software } else { s.hardware }
+    !lane.broken && mark.draw_ms >= s.first_ms && mark.draw_ms <= last
+}
+
+// Coalesce the force signal, never the freshness boundary. A viewer request
+// also invalidates an in-flight candidate IDR, even while software is live.
+priv fn vt_switch_break(mut lane: VtSwitchLane) {
+    lane.revision += 1
+    lane.broken = true
+}
+
+priv fn vt_switch_request(mut s: VtSwitch) {
+    if s.active == 0 { vt_switch_break(mut s.software) }
+    if s.candidate != 0 { vt_switch_break(mut s.hardware) }
+}
+
+// Explicit loss of an encoded picture or refusal by the pacer. Stale
+// notifications cannot damage a replacement or an already renewed chain.
+priv fn vt_switch_lost(mut s: VtSwitch, mark: VtSwitchMark) -> bool {
+    if !vt_switch_current(s, mark) { return false }
+    if mark.generation == 0 { vt_switch_break(mut s.software) } else { vt_switch_break(mut s.hardware) }
+    true
+}
+
+// In encoded order, after reporting any gaps. Trial on a copy before
+// ReturnSeat.accepts; commit only with successful admission to the pacer.
+priv fn vt_switch_picture(mut s: VtSwitch, mark: VtSwitchMark, idr: bool) -> VtSwitchDecision {
+    if !vt_switch_current(s, mark) { return .Drop }
+    if s.last_ms is .Some(last) && mark.draw_ms <= last { return .Drop }
+    let lane = if mark.generation == 0 { s.software } else { s.hardware }
+    let begin = lane.broken || mark.generation != s.active
+    if begin && !idr { return .Drop }
+    if begin { s.first_ms = mark.draw_ms }
+    s.last_ms = .Some(mark.draw_ms)
+    s.active = mark.generation
+    if mark.generation == 0 { s.software.broken = false } else { s.hardware.broken = false }
+    if begin { .Begin } else { .Forward }
+}

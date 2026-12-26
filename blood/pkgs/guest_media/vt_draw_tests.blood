@@ -1,0 +1,70 @@
+namespace freemix.guest_media
+
+priv fn vt_draw_sample(ticket: Option<VtDrawTicket>, frame: u64, deadline: u64) -> ReturnDrawn {
+    ReturnDrawn { source: .Program, width: 1280, height: 720, at_ms: deadline, ticket,
+        timing: .Some(timed_stamp(frame)), provenance: .ManagedProgram709FullRgba8,
+        rgba: Vec.filled(3_686_400, 255u8), viewers: [rt_viewer(2, 7)] }
+}
+
+test "FMVT draw: consume scheduled stamps before the two-slot board evicts an unencoded input" {
+    let a = vr_agreement()
+    let board = ReturnBoard { keys: [a.key], guests: [a.viewer.guest] }
+    assert vt_draw_route(mut board.vt, 1, 5, .Some(a.clone()))
+    for frame in 1..=4 {
+        let ms = frame * 1000 / 30
+        let asks = return_asks(mut board, 1280, 720, ms)
+        assert asks.draw.len() == 1 && asks.draw[0].ticket.is_some()
+        assert return_offer(mut board, vt_draw_sample(asks.draw[0].ticket, frame, ms)) == (frame != 4)
+        if frame == 1 {
+            let .Some(d) = return_next(mut board) else { assert false; return }
+            assert vt_draw_claim(mut board.vt, d) == asks.draw[0].ticket
+            assert vt_draw_claim(mut board.vt, d).is_none()
+        }
+    }
+    assert board.tallies.dropped == 1 && !board.vt.timing.retired
+    let .Some(third) = return_next(mut board) else { assert false; return }
+    assert third.at_ms == 100 && vt_draw_claim(mut board.vt, third).is_some()
+    let .Some(fourth) = return_next(mut board) else { assert false; return }
+    assert vt_draw_route(mut board.vt, 2, 0, .None)
+    assert !vt_draw_route(mut board.vt, 3, 5, .Some(a.clone()))
+    assert vt_draw_route(mut board.vt, 3, 6, .Some(a.clone()))
+    assert vt_draw_claim(mut board.vt, fourth).is_none()
+    let request = return_asks(mut board, 1280, 720, 166)
+    assert vt_draw_route(mut board.vt, 4, 7, .Some(a.clone()))
+    assert return_offer(mut board, vt_draw_sample(request.draw[0].ticket, 5, 166))
+    assert board.drawn[0].ticket.is_none() && !board.vt.timing.retired
+}
+
+test "FMVT draw: wrong term, absent browser and lost render cannot borrow telephone permission" {
+    let a = vr_agreement()
+    for mode in 0..3 {
+        let board = ReturnBoard { keys: [a.key], guests: [a.viewer.guest] }
+        assert vt_draw_route(mut board.vt, 1, 1, .Some(a.clone()))
+        let request = return_asks(mut board, 1280, 720, 33)
+        assert request.draw[0].ticket.is_some()
+        if mode == 0 {
+            let bad = vt_draw_sample(request.draw[0].ticket, 1, 33)
+            bad.viewers[0].term += 1
+            assert return_offer(mut board, move bad)
+            assert board.drawn[0].ticket.is_none()
+        }
+        if mode == 1 {
+            board.others = ReturnWatch { keys: [a.key], guests: [a.viewer.guest] }
+            board.keys = []
+            board.guests = []
+        }
+        let next = return_asks(mut board, 1280, 720, 66)
+        assert next.draw.len() == 1 && next.draw[0].ticket.is_none() && board.vt.timing.retired
+    }
+}
+
+test "FMVT draw: relative scheduling phase is independent of the resumed show frame" {
+    for first in 0..3 {
+        for phase in 0..3 {
+            let c = VtTiming {}
+            for i in 0..30 {
+                assert vt_advance(mut c, .Some(timed_stamp(300 + first + i)), 1234 + (i + phase) * 1000 / 30)
+            }
+        }
+    }
+}

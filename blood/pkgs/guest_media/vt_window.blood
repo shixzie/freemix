@@ -1,0 +1,131 @@
+namespace freemix.guest_media
+
+// One browser and one software row. Keep the original packet boundaries,
+// predecessor and draw-time viewers through both hold and release.
+priv struct VtWindowPicture {
+    mark: VtSwitchMark
+    picture: ReturnPicture
+}
+
+priv struct VtWindow {
+    state: VtSwitch = VtSwitch {}
+    pending: Option<VtSwitchMark> = .None
+    opened_ms: u64 = 0
+    held: Vec<VtWindowPicture> = []
+    size: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum VtWindowPacer { Accepted, Refused }
+
+priv fn vt_window_clear(mut w: VtWindow) {
+    w.held = []
+    w.size = 0
+}
+
+// Tick even without completions. Closing the reservation exposes the FIFO;
+// a route change or broken software chain also invalidates its contents.
+priv fn vt_window_tick(mut w: VtWindow, now_ms: u64) {
+    if w.pending is .Some(key) {
+        if !vt_switch_current(w.state, key) || now_ms.saturating_sub(w.opened_ms) >= 120 {
+            w.pending = .None
+        }
+    }
+    if !w.held.is_empty() && !vt_switch_current(w.state, w.held[0].mark) {
+        vt_window_clear(mut w)
+    }
+}
+
+// Reserve on the original force at admission, never on a delayed reply.
+// The exact mark is the only promotion ticket; closing it is irreversible.
+priv fn vt_window_admit(mut w: VtWindow, generation: u64, draw_ms: u64, now_ms: u64) -> Option<VtSwitchMark> {
+    vt_window_tick(mut w, now_ms)
+    let .Some(mark) = vt_switch_admit(mut w.state, generation, draw_ms, now_ms) else { return .None }
+    if generation != 0 && w.state.active == 0 && mark.force && w.pending is .None && w.held.is_empty() {
+        w.pending = .Some(mark)
+        w.opened_ms = now_ms
+    }
+    .Some(mark)
+}
+
+// Either input Full can overtake an older packet. Only the reserved draw's
+// own refusal cancels its window. No encoded reference was lost.
+priv fn vt_window_full(mut w: VtWindow, mark: VtSwitchMark, now_ms: u64) {
+    vt_window_tick(mut w, now_ms)
+    if w.pending == .Some(mark) { w.pending = .None }
+}
+
+priv fn vt_window_lost(mut w: VtWindow, mark: VtSwitchMark, now_ms: u64) {
+    vt_window_tick(mut w, now_ms)
+    if vt_switch_lost(mut w.state, mark) {
+        w.pending = .None
+        vt_window_tick(mut w, now_ms)
+    }
+}
+
+// In software output order. A returned picture stays with the caller:
+// drain any released predecessors before trying it. Overflow never evicts
+// a reference and never inserts a fifth picture or excess payload bytes.
+priv fn vt_window_software(mut w: VtWindow, move item: VtWindowPicture, now_ms: u64) -> Option<VtWindowPicture> {
+    vt_window_tick(mut w, now_ms)
+    let mark = item.mark
+    if mark.generation != 0 || !vt_switch_current(w.state, mark) { return .None }
+    if item.picture.at_ms != mark.draw_ms {
+        vt_window_lost(mut w, mark, now_ms)
+        return .None
+    }
+    let .Some(size) = vt_payload_size(item.picture.payloads.view_of()) else {
+        vt_window_lost(mut w, mark, now_ms)
+        return .None
+    }
+    let .Some(key) = w.pending else { return .Some(move item) }
+    if mark.draw_ms < key.draw_ms { return .Some(move item) }
+    if w.held.len() >= 4 || size > 524_288 - w.size {
+        w.pending = .None
+        return .Some(move item)
+    }
+    w.size += size
+    w.held.push(move item)
+    .None
+}
+
+priv fn vt_window_take(mut w: VtWindow, now_ms: u64) -> Option<VtWindowPicture> {
+    vt_window_tick(mut w, now_ms)
+    if w.pending is .Some(_) { return .None }
+    let .Some(item) = w.held.try_remove(0) else { return .None }
+    for part in item.picture.payloads { w.size -= part.len() }
+    .Some(item)
+}
+
+// Preview on a copy. A failed candidate trial releases the FIFO. A late
+// IDR cannot promote even if software has not yet drained.
+priv fn vt_window_trial(mut w: VtWindow, mark: VtSwitchMark, idr: bool, now_ms: u64) -> VtSwitchDecision {
+    vt_window_tick(mut w, now_ms)
+    if mark.generation == 0 {
+        if w.pending is .Some(key) && mark.draw_ms >= key.draw_ms { return .Drop }
+        if !w.held.is_empty() && mark.draw_ms >= w.held[0].mark.draw_ms { return .Drop }
+    } else if w.state.active == 0 && w.pending != .Some(mark) { return .Drop }
+    let trial = w.state.clone()
+    let decision = vt_switch_picture(mut trial, mark, idr)
+    if decision == .Drop && w.pending == .Some(mark) {
+        vt_window_lost(mut w, mark, now_ms)
+    }
+    decision
+}
+
+// Recheck at the atomic queue decision. Candidate trials must leave the
+// incumbent queue and seat untouched until acceptance.
+priv fn vt_window_finish(mut w: VtWindow, mark: VtSwitchMark, idr: bool, pacer: VtWindowPacer, now_ms: u64) -> VtSwitchDecision {
+    let decision = vt_window_trial(mut w, mark, idr, now_ms)
+    if decision == .Drop { return .Drop }
+    if pacer != .Accepted {
+        vt_window_lost(mut w, mark, now_ms)
+        return .Drop
+    }
+    let committed = vt_switch_picture(mut w.state, mark, idr)
+    if w.pending == .Some(mark) {
+        w.pending = .None
+        vt_window_clear(mut w)
+    }
+    committed
+}

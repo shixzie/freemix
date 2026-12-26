@@ -1,0 +1,136 @@
+namespace freemix.guest_media
+
+test "FMVT switch keeps software until a strictly newer hardware IDR and fences both queues" {
+    let s = VtSwitch {}
+    assert vt_switch_admit(mut s, 0, 0, 0) is .None
+    assert vt_switch_route(mut s, 1)
+    let .Some(first) = vt_switch_admit(mut s, 0, 0, 0) else { assert false; return }
+    assert first.force && vt_switch_picture(mut s, first, true) == .Begin
+    assert vt_switch_start(mut s, 1, 7)
+    let .Some(late) = vt_switch_admit(mut s, 7, 10, 10) else { assert false; return }
+    let .Some(equal) = vt_switch_admit(mut s, 7, 20, 20) else { assert false; return }
+    let .Some(sw) = vt_switch_admit(mut s, 0, 20, 20) else { assert false; return }
+    assert vt_switch_picture(mut s, sw, false) == .Forward
+    assert vt_switch_paced(s, first) && vt_switch_paced(s, sw)
+    assert vt_switch_picture(mut s, late, true) == .Drop
+    assert vt_switch_picture(mut s, equal, true) == .Drop
+    let .Some(delta) = vt_switch_admit(mut s, 7, 30, 30) else { assert false; return }
+    assert vt_switch_picture(mut s, delta, false) == .Drop
+    assert s.active == 0 && s.hardware.broken
+    let .Some(queued) = vt_switch_admit(mut s, 0, 90, 90) else { assert false; return }
+    let .Some(key) = vt_switch_admit(mut s, 7, 100, 100) else { assert false; return }
+    let .Some(ahead) = vt_switch_admit(mut s, 0, 110, 110) else { assert false; return }
+    assert vt_switch_picture(mut s, key, true) == .Begin
+    assert !vt_switch_paced(s, sw) && !vt_switch_paced(s, equal) && vt_switch_paced(s, key)
+    assert vt_switch_picture(mut s, key, true) == .Drop
+    assert vt_switch_picture(mut s, queued, false) == .Drop
+    assert vt_switch_picture(mut s, ahead, true) == .Drop
+    assert !vt_switch_lost(mut s, ahead)
+    assert vt_switch_admit(mut s, 0, 120, 120) is .None
+    let .Some(next) = vt_switch_admit(mut s, 7, 120, 120) else { assert false; return }
+    assert !next.force && vt_switch_picture(mut s, next, false) == .Forward
+    assert s.active == 7 && s.last_ms == .Some(120)
+    assert vt_switch_route(mut s, 2)
+    assert vt_switch_admit(mut s, 0, 119, 121) is .None
+    assert vt_switch_admit(mut s, 0, 120, 122) is .None
+}
+
+test "FMVT switch withdrawal and identical reoffer reject old marks and reused generations" {
+    let s = VtSwitch {}
+    assert vt_switch_route(mut s, 4)
+    assert !vt_switch_start(mut s, 3, 5) && !vt_switch_start(mut s, 4, 0)
+    assert vt_switch_start(mut s, 4, 5) && !vt_switch_start(mut s, 4, 6)
+    let .Some(key) = vt_switch_admit(mut s, 5, 120, 120) else { assert false; return }
+    let .Some(old_sw) = vt_switch_admit(mut s, 0, 130, 130) else { assert false; return }
+    let .Some(old_hw) = vt_switch_admit(mut s, 5, 140, 140) else { assert false; return }
+    assert vt_switch_picture(mut s, key, true) == .Begin
+    assert vt_switch_route(mut s, 5)
+    assert !vt_switch_route(mut s, 5) && !vt_switch_route(mut s, 4)
+    assert !vt_switch_paced(s, key) && vt_switch_picture(mut s, old_hw, true) == .Drop
+    assert vt_switch_picture(mut s, old_sw, true) == .Drop
+    let .Some(delta) = vt_switch_admit(mut s, 0, 150, 150) else { assert false; return }
+    assert vt_switch_picture(mut s, delta, false) == .Drop
+    // The original software request at 130 survives the route change.
+    let .Some(early) = vt_switch_admit(mut s, 0, 155, 629) else { assert false; return }
+    assert !early.force
+    let .Some(fallback) = vt_switch_admit(mut s, 0, 160, 630) else { assert false; return }
+    assert fallback.force && vt_switch_picture(mut s, fallback, true) == .Begin
+    let .Some(pending) = vt_switch_admit(mut s, 0, 170, 640) else { assert false; return }
+    assert vt_switch_route(mut s, 6)
+    assert !vt_switch_start(mut s, 6, 5) && !vt_switch_start(mut s, 6, 3)
+    assert vt_switch_start(mut s, 6, 6)
+    let before = s.clone()
+    assert vt_switch_picture(mut s, old_sw, true) == .Drop
+    assert vt_switch_picture(mut s, pending, true) == .Drop
+    assert !vt_switch_lost(mut s, old_hw) && !vt_switch_lost(mut s, pending)
+    assert vt_switch_admit(mut s, 5, 180, 650) is .None
+    assert s == before
+    let .Some(restart) = vt_switch_admit(mut s, 6, 180, 630) else { assert false; return }
+    let wrong = restart
+    wrong.generation = 5
+    assert vt_switch_picture(mut s, wrong, true) == .Drop && !vt_switch_lost(mut s, wrong)
+    assert restart.force && vt_switch_picture(mut s, restart, true) == .Begin
+}
+
+test "FMVT switch repeated viewer requests supersede both pending IDRs even inside force cooldown" {
+    let s = VtSwitch {}
+    assert vt_switch_route(mut s, 1) && vt_switch_start(mut s, 1, 9)
+    let .Some(first) = vt_switch_admit(mut s, 0, 1, 0) else { assert false; return }
+    assert vt_switch_picture(mut s, first, true) == .Begin
+    let .Some(early) = vt_switch_admit(mut s, 9, 2, 10) else { assert false; return }
+    vt_switch_request(mut s)
+    assert !vt_switch_paced(s, first)
+    let .Some(sw) = vt_switch_admit(mut s, 0, 3, 500) else { assert false; return }
+    let .Some(hw) = vt_switch_admit(mut s, 9, 3, 510) else { assert false; return }
+    assert sw.force && hw.force
+    vt_switch_request(mut s)
+    assert vt_switch_picture(mut s, early, true) == .Drop
+    assert vt_switch_picture(mut s, sw, true) == .Drop
+    assert vt_switch_picture(mut s, hw, true) == .Drop
+    let .Some(delta) = vt_switch_admit(mut s, 9, 4, 1009) else { assert false; return }
+    assert !delta.force && vt_switch_picture(mut s, delta, false) == .Drop
+    let .Some(fresh) = vt_switch_admit(mut s, 9, 5, 1010) else { assert false; return }
+    assert fresh.force && vt_switch_picture(mut s, fresh, true) == .Begin
+    vt_switch_request(mut s)
+    let .Some(natural) = vt_switch_admit(mut s, 9, 6, 1011) else { assert false; return }
+    assert !natural.force && vt_switch_picture(mut s, natural, true) == .Begin
+    assert !vt_switch_paced(s, fresh) && vt_switch_paced(s, natural)
+}
+
+test "FMVT switch candidate loss is isolated and failed admission cannot commit promotion" {
+    let s = VtSwitch {}
+    assert vt_switch_route(mut s, 1) && vt_switch_start(mut s, 1, 8)
+    let .Some(sw) = vt_switch_admit(mut s, 0, 1, 1) else { assert false; return }
+    assert vt_switch_picture(mut s, sw, true) == .Begin
+    let .Some(key) = vt_switch_admit(mut s, 8, 2, 2) else { assert false; return }
+    let .Some(pending) = vt_switch_admit(mut s, 8, 3, 3) else { assert false; return }
+    let trial = s.clone()
+    assert vt_switch_picture(mut trial, key, true) == .Begin
+    assert vt_switch_lost(mut s, key) && !vt_switch_lost(mut s, key)
+    assert vt_switch_picture(mut s, pending, true) == .Drop
+    assert vt_switch_paced(s, sw) && s.active == 0 && s.last_ms == .Some(1)
+    let .Some(fresh) = vt_switch_admit(mut s, 8, 4, 502) else { assert false; return }
+    assert fresh.force && vt_switch_picture(mut s, fresh, true) == .Begin
+}
+
+test "FMVT switch paced loss on either encoder fences queued IDRs and dependent deltas" {
+    for owner in [0u64, 12] {
+        let s = VtSwitch {}
+        assert vt_switch_route(mut s, 1)
+        if owner != 0 { assert vt_switch_start(mut s, 1, owner) }
+        let .Some(first) = vt_switch_admit(mut s, owner, 10, 10) else { assert false; return }
+        assert vt_switch_picture(mut s, first, true) == .Begin
+        let .Some(old) = vt_switch_admit(mut s, owner, 20, 20) else { assert false; return }
+        assert vt_switch_admit(mut s, owner, 20, 21) is .None
+        assert vt_switch_admit(mut s, owner, 19, 22) is .None
+        assert vt_switch_lost(mut s, first) && !vt_switch_paced(s, first)
+        assert vt_switch_picture(mut s, old, true) == .Drop
+        let .Some(delta) = vt_switch_admit(mut s, owner, 30, 510) else { assert false; return }
+        assert delta.force && vt_switch_picture(mut s, delta, false) == .Drop
+        let .Some(key) = vt_switch_admit(mut s, owner, 40, 1010) else { assert false; return }
+        assert key.force && vt_switch_picture(mut s, key, true) == .Begin
+        assert !vt_switch_lost(mut s, old) && vt_switch_paced(s, key)
+        let .Some(next) = vt_switch_admit(mut s, owner, 50, 1510) else { assert false; return }
+        assert !next.force && vt_switch_picture(mut s, next, false) == .Forward
+    }
+}

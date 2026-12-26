@@ -1,0 +1,49 @@
+namespace freemix.guest_media
+
+priv fn timed_stamp(frame: u64) -> ReturnTiming {
+    let rate = freemix.types.FPS_30
+    ReturnTiming { frame, num: rate.num, den: rate.den, pts_ns: rate.pts_ns(frame),
+        duration_ns: (rate.pts_ns(frame + 1) - rate.pts_ns(frame)).to_u64() }
+}
+
+test "FMVT timing: exact raster clock and millisecond rounding agree across a minute" {
+    let clock = VtTiming {}
+    for i in 0..1800 {
+        assert vt_advance(mut clock, .Some(timed_stamp(108000 + i)), 7000 + i * 1000 / 30)
+    }
+    // A Full offer also consumed the last timestamp.
+    assert !vt_advance(mut clock, .Some(timed_stamp(109799)), 67000)
+    assert !vt_advance(mut clock, .Some(timed_stamp(109800)), 67033)
+}
+
+test "FMVT timing: reject mismatched metadata, repeats, gaps and catch-up bursts" {
+    let t = timed_stamp(1)
+    for (num, den) in [(25u64, 1u64), (60, 1), (30000, 1001), (60000, 1001), (0, 0)] {
+        let bad = t
+        bad.num = num
+        bad.den = den
+        assert !vt_stamp_valid(bad)
+    }
+    let bad = t
+    bad.pts_ns += 1
+    assert !vt_stamp_valid(bad)
+    bad = t
+    bad.duration_ns += 1
+    assert !vt_stamp_valid(bad)
+    bad.frame = 18_446_744_073_709_551_615
+    assert !vt_stamp_valid(bad)
+    for next in [0u64, 1, 3] {
+        let clock = VtTiming {}
+        assert vt_advance(mut clock, .Some(t), 50)
+        assert !vt_advance(mut clock, .Some(timed_stamp(next)), 84)
+    }
+    let clock = VtTiming {}
+    assert vt_advance(mut clock, .Some(t), 100)
+    assert vt_advance(mut clock, .Some(timed_stamp(2)), 150)
+    assert !vt_advance(mut clock, .Some(timed_stamp(3)), 166)
+    let absent = VtTiming {}
+    assert !vt_advance(mut absent, .None, 1)
+    let fast = VtTiming {}
+    for i in 0..3 { assert vt_advance(mut fast, .Some(timed_stamp(i)), i * 33) }
+    assert !vt_advance(mut fast, .Some(timed_stamp(3)), 99)
+}

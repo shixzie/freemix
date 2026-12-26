@@ -10,6 +10,7 @@ priv const TALK_DESK_HELP: str = "  --talk-desk                    let one opera
 
 @derive(Eq)
 priv struct GuestLaunch {
+    device: Option<freemix.install.Installation> = .None
     inputs: Vec<u64> = []
     /// The producer's talkback without any guest.
     desk: bool = false

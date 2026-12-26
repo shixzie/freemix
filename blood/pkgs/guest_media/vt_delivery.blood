@@ -1,0 +1,102 @@
+namespace freemix.guest_media
+
+// Private to the RTC loop. A turn is exclusive for this seat, including
+// while software is still active. Other seats continue sharing software.
+priv struct VtDelivery {
+    agreement: VtAgreement
+    window: VtWindow = VtWindow {}
+    results: VtResults = VtResults {}
+    delivered_ms: Option<u64> = .None
+}
+
+priv fn vt_delivery_open(state: std.sync.Mutex<ReturnBoard>, a: VtAgreement, id: VtOwnerId) -> Option<VtDelivery> {
+    let d = VtDelivery { agreement: a.clone() }
+    if !vt_switch_route(mut d.window.state, id.epoch) || !vt_switch_start(mut d.window.state, id.epoch, id.generation) { return .None }
+    let started = state.with { mut b =>
+        let ok = vt_transit_route(mut b, id.epoch, id.generation, .Some(a.clone()))
+        if ok { b.transit.warming = true }
+        ok
+    }
+    if started { .Some(move d) } else { .None }
+}
+
+priv fn vt_delivery_sync(state: std.sync.Mutex<ReturnBoard>, d: VtDelivery) -> bool {
+    state.with { mut b => vt_transit_sync(mut b, d.window.state) }
+}
+
+// Transfer the window through the lock without cloning held payloads.
+priv fn vt_delivery_admit(state: std.sync.Mutex<ReturnBoard>, mut d: VtDelivery, now: u64) -> bool {
+    let prior = std.mem.replace(mut d.window, VtWindow {})
+    let (updated, mark) = state.with { mut b =>
+        let w = move prior
+        let m = vt_transit_admit(mut b, mut w, d.agreement, now)
+        (move w, m)
+    }
+    d.window = move updated
+    if mark is .Some(m) { return vt_results_queue(mut d.results, m, d.agreement) }
+    true
+}
+
+priv fn vt_delivery_flush(mut d: VtDelivery, mut c: GuestCall, mut seat: ReturnSeat, media: freemix.guest.LobbyMedia, now: u64) {
+    while vt_window_take(mut d.window, now) is .Some(item) {
+        let _ = vt_commit(mut c, mut seat, mut d.window, media, item.mark, item.picture, now)
+    }
+}
+
+priv fn vt_delivery_packet(mut d: VtDelivery, mut c: GuestCall, mut seat: ReturnSeat,
+    media: freemix.guest.LobbyMedia, result: VtWorkerResult, now: u64) -> bool {
+    let generation = d.window.state.candidate
+    match vt_results_take(mut d.results, generation, .Some(d.agreement.clone()), result) {
+        .Picture(item) => {
+            let decision = vt_commit(mut c, mut seat, mut d.window, media, item.mark, item.picture, now)
+            if decision == .Appended || decision == .Replaced { d.delivered_ms = .Some(now) }
+        }
+        .Full(mark) => vt_window_full(mut d.window, mark, now)
+        .Lost(mark) => {
+            if vt_switch_current(d.window.state, mark) && d.window.state.active == generation { c.wish = true }
+            vt_window_lost(mut d.window, mark, now)
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn vt_delivery_software(mut d: VtDelivery, mut c: GuestCall, mut seat: ReturnSeat,
+    media: freemix.guest.LobbyMedia, p: ReturnPicture, now: u64) {
+    let .Some(mark) = vt_software_mark(d.window.state, d.agreement, p) else { return }
+    let item = VtWindowPicture { mark, picture: p.clone() }
+    let revision = d.window.state.software.revision
+    let next = vt_window_software(mut d.window, move item, now)
+    if revision != d.window.state.software.revision { c.wish = true; return }
+    vt_delivery_flush(mut d, mut c, mut seat, media, now)
+    if next is .Some(ready) {
+        let _ = vt_commit(mut c, mut seat, mut d.window, media, ready.mark, ready.picture, now)
+    }
+}
+
+// Caller obtains the current agreement before entry and again before
+// pacing. A false return requires revocation before any further delivery.
+priv fn vt_delivery_turn(mut d: VtDelivery, live: Option<VtAgreement>,
+    mut c: GuestCall, mut seat: ReturnSeat, media: freemix.guest.LobbyMedia, software: [ReturnPicture], now: u64) -> bool
+    needs { GuestReturns, VtDesk } {
+    let a = d.agreement.clone()
+    if live != .Some(a.clone()) || seat.wanted() != .Some(a.key) || !vt_viewer(media, a.viewer, a.key) { return false }
+    // Full replies retire worker credits even when no usable picture
+    // arrives. Bound the freeze independently of the worker I/O timeout.
+    if now.saturating_sub(d.delivered_ms ?? now) >= 1000 { return false }
+    if vt_feedback(mut c, mut seat, mut d.window, now) { GuestReturns.keyframe(a.key) }
+    if !VtDesk.sync(d) { return false }
+    let epoch = d.window.state.epoch
+    let generation = d.window.state.candidate
+    for _ in 0..FMVT_WINDOW {
+        let result = VtDesk.take(epoch, generation, a)
+        let .Some(packet) = result else { break }
+        if !vt_delivery_packet(mut d, mut c, mut seat, media, packet, now) { return false }
+        if vt_feedback(mut c, mut seat, mut d.window, now) { GuestReturns.keyframe(a.key) }
+    }
+    vt_delivery_flush(mut d, mut c, mut seat, media, now)
+    if !VtDesk.admit(mut d, now) { return false }
+    for p in software { vt_delivery_software(mut d, mut c, mut seat, media, p, now) }
+    if vt_feedback(mut c, mut seat, mut d.window, now) { GuestReturns.keyframe(a.key) }
+    VtDesk.sync(d)
+}

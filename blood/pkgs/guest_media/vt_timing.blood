@@ -1,0 +1,47 @@
+namespace freemix.guest_media
+
+@derive(Copy, Eq, Show)
+pub struct ReturnTiming {
+    pub frame: u64
+    pub num: u64
+    pub den: u64
+    pub pts_ns: i64
+    pub duration_ns: u64
+}
+
+// One clock per route epoch. A discontinuity retires the route. Advancing
+// consumes the draw even when the downstream worker answers Full.
+@derive(Copy)
+priv struct VtTiming {
+    last: Option<u64> = .None
+    wall_ms: u64 = 0
+    due: u64 = 0
+    retired: bool = false
+}
+
+priv fn vt_time_ns(frame: u64) -> u64 {
+    frame / 30 * 1_000_000_000 + frame % 30 * 1_000_000_000 / 30
+}
+
+priv fn vt_stamp_valid(t: ReturnTiming) -> bool {
+    if t.num != 30 || t.den != 1 || t.frame > 270_000_000_000 { return false }
+    let expected = vt_time_ns(t.frame)
+    t.pts_ns == expected.to_i64() && t.duration_ns == vt_time_ns(t.frame + 1) - expected
+}
+
+priv fn vt_advance(mut c: VtTiming, stamp: Option<ReturnTiming>, wall_ms: u64) -> bool {
+    if c.retired { return false }
+    c.retired = true
+    let .Some(t) = stamp else { return false }
+    if !vt_stamp_valid(t) || wall_ms > 900_000_000_000_000 { return false }
+    let now = wall_ms * 30
+    if c.last is .Some(frame) {
+        if t.frame != frame + 1 || wall_ms < c.wall_ms + 33 || now + 29 < c.due { return false }
+    }
+    // Carry the fractional millisecond. Late draws gain no catch-up credit.
+    c.due = std.num.max(now, c.due) + 1000
+    c.wall_ms = wall_ms
+    c.last = .Some(t.frame)
+    c.retired = false
+    true
+}

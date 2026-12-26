@@ -1,0 +1,79 @@
+namespace freemix.guest_media
+
+test "FMVT replay: software to device, dropped device picture, recovery and fallback" {
+    provide { DeskRig, std.sys.SystemFs } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        let (_, token) = gd_join(lobby, "Ana")?
+        let _ = GuestRtc.offer(token, vt_offer_text(VT_FMTP), "192.0.2.1")?
+        let room = RtcRoom.new()
+        let _ = room.step(rtc_now())
+        let seat = ReturnSeat.new(.H264)
+        seat.follow(.Some(vt_test_key()))
+        let w = VtWindow {}
+        assert vt_switch_route(mut w.state, 1)
+        let pref = freemix.network.WebrtcCodecPreference.h264_constrained_baseline()
+        let codec = freemix.network.WebrtcSdpCodec { payload_type: 108, name: pref.name, fmtp: pref.fmtp, feedback: pref.feedback }
+        assert vt_send_agreed(codec) && room.len() == 1
+        let .Some(path) = std.sys.Env.var_non_empty("FM_VT_REPLAY_DIR") else {
+            let _ = room.close(rtc_now())
+            return
+        }
+        assert !std.sys.Fs.exists("${path}/joined.h264")?
+        let assembler = freemix.network.RtpFrameAssembler.new(.H264)
+        let stream: Vec<u8> = []
+        let seq = 65530u16
+        let samples = ["s0", "s1", "h0", "h1", "h2", "h3", "s2", "s3"]
+        for i in 0..samples.len() {
+            if i == 2 { assert vt_switch_start(mut w.state, 1, 1) }
+            if i == 6 { assert vt_switch_route(mut w.state, 2) }
+            let generation = if i >= 2 && i < 6 { 1u64 } else { 0u64 }
+            let draw = 77000 + i * 1000 / 30
+            let .Some(mark) = vt_window_admit(mut w, generation, draw, draw) else { assert false; return }
+            if i == 2 {
+                let .Some(sw) = vt_window_admit(mut w, 0, draw, draw) else { assert false; return }
+                let fast = std.sys.Fs.read("${path}/s2")?
+                let .Some(parts) = vt_outgoing(codec, draw, true, fast.view_of()) else { assert false; return }
+                let fragments: Vec<Vec<u8>> = []
+                for part in parts { fragments.push(part.payload.clone()) }
+                let faster = VtWindowPicture { mark: sw, picture: ReturnPicture {
+                    key: vt_test_key(), at_ms: draw, keyframe: true, viewers: [rt_viewer(1, 5)], payloads: move fragments
+                } }
+                assert vt_window_software(mut w, move faster, draw + 6) is .None
+                assert w.held.len() == 1
+            }
+            let bytes = std.sys.Fs.read("${path}/${samples[i]}")?
+            let key = i % 2 == 0
+            let .Some(packets) = vt_outgoing(codec, draw, key, bytes.view_of()) else { assert false; return }
+            if i == 3 {
+                vt_window_lost(mut w, mark, draw)
+                assert !vt_switch_paced(w.state, mark)
+                continue
+            }
+            let payloads: Vec<Vec<u8>> = []
+            for p in packets { payloads.push(p.payload.clone()) }
+            let previous: Option<u64> = if key { .None } else { .Some(77000 + (i - 1) * 1000 / 30) }
+            let picture = ReturnPicture { key: vt_test_key(), at_ms: draw, previous_ms: previous, keyframe: key, viewers: [rt_viewer(1, 5)], payloads }
+            let decision = vt_commit(mut room.seats[0].call, mut seat, mut w, rt_media(1, 5), mark, picture, draw + 20)
+            assert decision == (if key { VtCommit.Replaced } else { VtCommit.Appended })
+            assert vt_switch_paced(w.state, mark) && w.held.is_empty()
+            for p in room.seats[0].call.paced {
+                let packet = freemix.network.RtpPacket {
+                    marker: p.marker, payload_type: 108, sequence: seq, timestamp: p.timestamp,
+                    ssrc: 100, csrc: [], extension: .None, payload: p.payload.clone()
+                }
+                seq = seq.wrapping_add(1)
+                let frames = assembler.push(packet)
+                assert frames.len() == (if p.marker { 1 } else { 0 })
+                for f in frames {
+                    assert f.bytes == bytes && f.keyframe == key && f.timestamp == (90 * draw).to_u32()
+                    stream.push_bytes(f.bytes)
+                }
+            }
+            call_forget(mut room.seats[0].call)
+        }
+        assert assembler.dropped() == 0
+        let _ = room.close(rtc_now())
+        std.sys.Fs.write_atomic("${path}/joined.h264", stream)?
+    } } } }
+}

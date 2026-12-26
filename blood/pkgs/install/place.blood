@@ -32,6 +32,7 @@ pub fn dir_of(path: str) -> Option<str> {
 
 /// Capture once at startup so a worker can resolve siblings without process
 /// authority or a directory supplied by the show.
+@derive(Eq)
 pub struct Installation { priv directory: Option<str> }
 
 pub fn installation() -> Installation needs { std.sys.Process } {

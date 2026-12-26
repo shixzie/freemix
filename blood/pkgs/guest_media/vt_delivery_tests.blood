@@ -1,0 +1,149 @@
+namespace freemix.guest_media
+
+priv fn vt_cold_trial(state: std.sync.Mutex<ReturnBoard>, mut s: RtcSeat) needs { std.test.Asserts, GuestReturns } {
+    provide { VtDeskOn(state) } {
+        let a = vr_agreement()
+        let id = VtOwnerId { epoch: 1, generation: 1 }
+        let route = VtRoute { epoch: 1, delivery: VtDesk.open(a, id) }
+        let live = Option.Some(a.clone())
+        s.call.device_route = false
+        call_forget(mut s.call)
+        s.call.paced_bytes = pace_append(mut s.call.paced, mut s.call.paced_at, 90000, [[1], [2]])
+        assert !vt_room_ready(mut route, mut s, live, 1000)
+        assert s.call.paced.len() == 2 && !s.call.device_route
+        vt_owner_fail(state, id)
+        assert !vt_room_ready(mut route, mut s, live, 1010)
+        assert route.delivery.is_none() && s.call.paced.len() == 2 && s.software_since == 0
+        let next = VtOwnerId { epoch: 3, generation: 3 }
+        route.epoch = 3
+        route.delivery = VtDesk.open(a, next)
+        assert vt_owner_ready(state, next)
+        s.back[0].follow(.Some(a.key))
+        let sw = ReturnPicture { key: a.key, at_ms: 6000, route_epoch: 3, keyframe: true, viewers: [a.viewer], payloads: [[1]] }
+        assert s.back[0].accepts(sw, rt_media(2, 7)) == (true, false)
+        assert !vt_room_ready(mut route, mut s, live, 6005)
+        assert s.call.paced.len() == 2 && s.back[0].whole
+        call_forget(mut s.call)
+        s.call.wish = false
+        assert vt_room_ready(mut route, mut s, live, 6010)
+        assert s.call.device_route && s.call.paced.is_empty()
+        let .Some(d) = route.delivery else { assert false; return }
+        assert d.window.state.hardware.revision == 1 && !d.window.state.software.broken
+        assert d.window.state.last_ms == .Some(6000) && s.back[0].whole
+        vt_room_close(mut route, mut s, 6020)
+    }
+}
+
+priv fn vt_delivery_shutdown(state: std.sync.Mutex<ReturnBoard>, mut s: RtcSeat) needs { std.test.Asserts, GuestReturns } {
+    provide { VtDeskOn(state) } {
+        let a = vr_agreement()
+        assert !VtDesk.prepared(a.viewer)
+        let wrong = vt_draw_sample(.None, 0, 900)
+        wrong.timing = .None
+        assert return_put(state, move wrong) && !VtDesk.prepared(a.viewer)
+        assert return_put(state, vt_draw_sample(.None, 1, 933)) && VtDesk.prepared(a.viewer)
+        assert !VtDesk.prepared(rt_viewer(2, 8))
+        let route = VtRoute { epoch: 1, delivery: VtDesk.open(a, VtOwnerId { epoch: 1, generation: 1 }) }
+        assert route.delivery.is_some()
+        let old = return_ask(state, 1280, 720, 1000)
+        assert old.draw[0].route_epoch == 1 && old.draw[0].ticket.is_some()
+        s.call.device_route = true
+        s.back[0].follow(.Some(a.key))
+        vt_owner_closed(state)
+        vt_room_close(mut route, mut s, 1010)
+        assert !s.call.device_route && route.delivery.is_none() && route.retry_ms == 6010
+        assert s.software_since == 2 && old.draw[0].route_epoch < s.software_since
+        let fresh = return_ask(state, 1280, 720, 1033)
+        assert fresh.draw[0].route_epoch == s.software_since && fresh.draw[0].ticket.is_none()
+        assert VtDesk.open(a, VtOwnerId { epoch: 3, generation: 3 }).is_none()
+    }
+}
+
+priv fn vt_delivery_trial(mut c: GuestCall, mode: u64) needs { std.test.Asserts, GuestReturns } {
+    let a = vr_agreement()
+    let state = std.sync.Mutex.new(ReturnBoard { keys: [a.key], guests: [a.viewer.guest] })
+    defer vt_test_done(move state)
+    vt_delivery_case(mut c, mode, state)
+}
+
+priv fn vt_delivery_case(mut c: GuestCall, mode: u64, state: std.sync.Mutex<ReturnBoard>) needs { std.test.Asserts, GuestReturns } {
+    call_forget(mut c)
+    c.wish = false
+    let a = vr_agreement()
+    let media = rt_media(2, 7)
+    let seat = ReturnSeat.new(.H264)
+    seat.follow(.Some(a.key))
+    provide { VtDeskOn(state) } {
+    let .Some(route) = VtDesk.open(a, VtOwnerId { epoch: 1, generation: 8 }) else { assert false; return }
+    let d = move route
+    let live = Option.Some(a.clone())
+    let cold = return_ask(state, 1280, 720, 966)
+    assert return_put(state, vt_draw_sample(cold.draw[0].ticket, 29, 966))
+    let .Some(pre) = return_get(state) else { assert false; return }
+    vt_transit_put(state, move pre)
+    assert vt_delivery_turn(mut d, live, mut c, mut seat, media, [], 967)
+    assert d.window.pending.is_none() && d.results.pending.is_empty()
+    assert !vt_owner_ready(state, VtOwnerId { epoch: 1, generation: 7 })
+    assert vt_owner_ready(state, VtOwnerId { epoch: 1, generation: 8 })
+    let ask = return_ask(state, 1280, 720, 1000)
+    let ticket = ask.draw[0].ticket
+    assert return_put(state, vt_draw_sample(ticket, 30, 1000))
+    let .Some(draw) = return_get(state) else { assert false; return }
+    vt_transit_put(state, move draw)
+    let sw = ReturnPicture { key: a.key, at_ms: 1000, ticket, keyframe: true, viewers: [a.viewer], payloads: [[7], [8]] }
+    assert vt_delivery_turn(mut d, live, mut c, mut seat, media, [sw.clone()], 1001)
+    assert c.paced.is_empty() && d.window.held.len() == 1
+    assert vt_transit_pull(state, 1, 8).is_some()
+    if mode == 1 {
+        assert vt_transit_send(state, 1, 8, .Full { draw_ms: 1000 })
+    } else {
+        assert vt_transit_send(state, 1, 8, vr_idr(1000))
+    }
+    if mode == 2 { c.wish = true }
+    if mode == 3 {
+        let changed = a.clone()
+        changed.primary.session_id += 1
+        assert !vt_delivery_turn(mut d, .Some(move changed), mut c, mut seat, media, [], 1010)
+        assert c.paced.is_empty()
+        return
+    }
+    let now = if mode == 4 { 1121u64 } else { 1010u64 }
+    assert vt_delivery_turn(mut d, live, mut c, mut seat, media, [], now)
+    assert d.results.pending.is_empty() && d.window.held.is_empty()
+    if mode == 2 {
+        assert d.window.state.active == 0 && c.paced.is_empty()
+    } else if mode == 0 {
+        assert d.window.state.active == 8 && !c.paced.is_empty()
+        let size = c.paced_bytes
+        assert vt_delivery_turn(mut d, live, mut c, mut seat, media, [sw.clone()], 1011)
+        assert c.paced_bytes == size
+        c.wish = true
+        assert vt_delivery_turn(mut d, live, mut c, mut seat, media, [], 1012)
+        assert c.paced.is_empty() && d.window.state.hardware.broken
+        assert vt_delivery_turn(mut d, live, mut c, mut seat, media, [], 2009)
+        assert !vt_delivery_turn(mut d, live, mut c, mut seat, media, [], 2010)
+    } else {
+        assert d.window.state.active == 0 && c.paced.len() == 2 && c.paced[0].payload == [7]
+    }
+    }
+}
+
+test "FMVT delivery: exclusive promotion, Full, feedback, reoffer and expiry" {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        let (_, token) = gd_join(lobby, "Ana")?
+        let _ = GuestRtc.offer(token, vt_offer_text(VT_FMTP), "192.0.2.1")?
+        let room = RtcRoom.new()
+        let _ = room.step(rtc_now())
+        for mode in 0..5 { vt_delivery_trial(mut room.seats[0].call, mode) }
+        let a = vr_agreement()
+        let state = std.sync.Mutex.new(ReturnBoard { keys: [a.key], guests: [a.viewer.guest] })
+        defer vt_test_done(move state)
+        let cold = std.sync.Mutex.new(ReturnBoard {})
+        defer vt_test_done(move cold)
+        vt_cold_trial(cold, mut room.seats[0])
+        vt_delivery_shutdown(state, mut room.seats[0])
+        let _ = room.close(rtc_now())
+    } } } }
+}

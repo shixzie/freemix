@@ -103,6 +103,10 @@ pub struct ReturnViewer {
 pub enum ReturnProvenance { Unknown, ManagedProgram709FullRgba8 }
 
 pub struct ReturnDrawn {
+    pub route_epoch: u64 = 0
+    pub ticket: Option<VtDrawTicket> = .None
+    /// Actual frame metadata, independent of the daemon clock and encoder PTS.
+    pub timing: Option<ReturnTiming> = .None
     /// Only an unscaled progressive main Program from the managed writer qualifies.
     pub provenance: ReturnProvenance = .Unknown
     pub source: freemix.guest.ReturnVideoSelection
@@ -117,6 +121,8 @@ pub struct ReturnDrawn {
 }
 
 pub struct ReturnPicture {
+    priv route_epoch: u64 = 0
+    priv ticket: Option<VtDrawTicket> = .None
     pub key: ReturnKey
     pub at_ms: u64
     /// Draw of the preceding encoded picture, before either delivery queue.
@@ -127,8 +133,15 @@ pub struct ReturnPicture {
 }
 
 /// What the show should draw: each source once, as large as somebody needs it.
-@derive(Copy, Eq, Show)
-pub struct ReturnAsk { pub source: freemix.guest.ReturnVideoSelection, pub long: u64, pub short: u64, pub rate: u64 }
+@derive(Eq, Show)
+pub struct ReturnAsk {
+    pub route_epoch: u64 = 0
+    pub source: freemix.guest.ReturnVideoSelection
+    pub long: u64
+    pub short: u64
+    pub rate: u64
+    pub ticket: Option<VtDrawTicket> = .None
+}
 
 /// What one encoder gave in the last whole second, and what all of them did without. It names no guest.
 @derive(Copy, Eq, Show)
@@ -152,6 +165,10 @@ pub struct ReturnAsks {
 priv struct ReturnWatch { keys: Vec<ReturnKey> = [], guests: Vec<freemix.guest.GuestId> = [] }
 
 priv struct ReturnBoard {
+    program_viewers: Vec<ReturnViewer> = []
+    device_closed: bool = false
+    transit: VtTransit = VtTransit {}
+    vt: VtDrawClock = VtDrawClock {}
     width: u64 = 0
     height: u64 = 0
     keys: Vec<ReturnKey> = []
@@ -176,6 +193,7 @@ pub shareable service GuestReturns default GuestReturns.Off {
 
     // For the worker that encodes.
     fn next(wait_ms: u64) -> Option<ReturnDrawn>
+    fn device_draw(move drawn: ReturnDrawn)
     fn watched() -> Vec<ReturnKey>
     /// Those that need a keyframe, told once.
     fn wishes() -> Vec<ReturnKey>
@@ -185,6 +203,7 @@ pub shareable service GuestReturns default GuestReturns.Off {
 }
 
 pub layer GuestReturns.Off: GuestReturns {
+    fn device_draw(move drawn: ReturnDrawn) {}
     fn canvas() -> (u64, u64) { (0, 0) }
     fn watch(_keys: Vec<ReturnKey>, _guests: Vec<freemix.guest.GuestId>) {}
     fn keyframe(_key: ReturnKey) {}
@@ -206,6 +225,7 @@ priv fn board_keys(b: ReturnBoard) -> Vec<ReturnKey> {
 priv fn return_asks(mut b: ReturnBoard, width: u64, height: u64, now_ms: u64) -> ReturnAsks {
     b.width = width
     b.height = height
+    vt_draw_watch(mut b.vt, b.keys, b.guests, (width, height))
     let keys = board_keys(b)
     b.sizes.retain { s => keys.any { k => k.source == s.source } }
     for key in keys {
@@ -224,7 +244,8 @@ priv fn return_asks(mut b: ReturnBoard, width: u64, height: u64, now_ms: u64) ->
         if s.size > 0 && now_ms > s.needed_ms + RETURN_SIZE_MS { s.size -= 1; s.needed_ms = now_ms }
         let rate: u64 = 1
         for k in keys { if k.source == s.source { rate = std.num.max(rate, k.step.rate) } }
-        draw.push(ReturnAsk { source: s.source, long: RETURN_SIZES[s.size].0, short: RETURN_SIZES[s.size].1, rate })
+        let ticket = vt_draw_ask(mut b.vt, (width, height), s.source, rate, now_ms)
+        draw.push(ReturnAsk { source: s.source, long: RETURN_SIZES[s.size].0, short: RETURN_SIZES[s.size].1, rate, ticket, route_epoch: b.vt.epoch })
     }
     let guests = b.guests.clone()
     for g in b.others.guests { guests.push(g) }
@@ -233,6 +254,10 @@ priv fn return_asks(mut b: ReturnBoard, width: u64, height: u64, now_ms: u64) ->
 
 /// Puts a picture into the row. False when that cost an older one.
 priv fn return_offer(mut b: ReturnBoard, move d: ReturnDrawn) -> bool {
+    if d.source == .Program {
+        b.program_viewers = if vt_draw_format(d) { d.viewers.clone() } else { [] }
+    }
+    if !vt_draw_offer(mut b.vt, d) { d.ticket = .None }
     let waiting: u64 = 0
     let oldest: Option<u64> = .None
     for i in 0..b.drawn.len() {
@@ -330,6 +355,7 @@ priv fn return_finish(d: ReturnDesk, move picture: ReturnPicture) {
 }
 
 pub layer GuestReturns.On(desk: ReturnDesk): GuestReturns {
+    fn device_draw(move drawn: ReturnDrawn) { vt_transit_put(desk.state, move drawn) }
     fn count(steps: Vec<ReturnTally>, missed: u64) { return_count(desk.state, steps, missed) }
     fn canvas() -> (u64, u64) { return_canvas(desk.state) }
     fn watch(keys: Vec<ReturnKey>, guests: Vec<freemix.guest.GuestId>) { return_set(desk.state, keys, guests) }
@@ -344,6 +370,7 @@ pub layer GuestReturns.On(desk: ReturnDesk): GuestReturns {
 /// The same for a second worker beside the one of the browsers: what either watches is drawn and encoded once, and each
 /// gets it and says for itself what it watches. It encodes nothing.
 pub layer GuestReturns.Beside(desk: ReturnDesk): GuestReturns {
+    fn device_draw(move drawn: ReturnDrawn) {}
     fn count(_steps: Vec<ReturnTally>, _missed: u64) {}
     fn canvas() -> (u64, u64) { return_canvas(desk.state) }
     fn watch(keys: Vec<ReturnKey>, guests: Vec<freemix.guest.GuestId>) { return_beside(desk.state, keys, guests) }
@@ -358,7 +385,13 @@ pub layer GuestReturns.Beside(desk: ReturnDesk): GuestReturns {
 // ---- Encoders --------------------------------------------------------------
 
 /// Permission belongs to the draw, even when the encoder answers later.
-priv struct ReturnMark { at_ms: u64, offered_ms: u64, viewers: Vec<ReturnViewer> }
+priv struct ReturnMark {
+    route_epoch: u64 = 0
+    at_ms: u64
+    offered_ms: u64
+    viewers: Vec<ReturnViewer>
+    ticket: Option<VtDrawTicket> = .None
+}
 
 priv struct ReturnEncoder {
     key: ReturnKey
@@ -402,7 +435,7 @@ priv fn return_give(mut e: ReturnEncoder, now_ms: u64, d: ReturnDrawn, planes: [
         e.wish = false
     }
     e.given_ms = d.at_ms
-    e.marks.push(ReturnMark { at_ms: d.at_ms, offered_ms: now_ms, viewers: d.viewers.clone() })
+    e.marks.push(ReturnMark { at_ms: d.at_ms, offered_ms: now_ms, viewers: d.viewers.clone(), ticket: d.ticket, route_epoch: d.route_epoch })
 }
 
 /// Moves what the encoder takes and gives now.
@@ -426,7 +459,7 @@ priv fn return_command_pump(mut e: ReturnEncoder, now_ms: u64) -> Vec<ReturnPict
     }
     let paired = std.num.min(frames.len(), e.marks.len())
     for i in 0..paired {
-        out.push(ReturnPicture { key: e.key, at_ms: e.marks[i].at_ms, keyframe: frames[i].keyframe, payloads: frames[i].payloads.clone(), viewers: e.marks[i].viewers.clone() })
+        out.push(ReturnPicture { key: e.key, at_ms: e.marks[i].at_ms, keyframe: frames[i].keyframe, payloads: frames[i].payloads.clone(), viewers: e.marks[i].viewers.clone(), ticket: e.marks[i].ticket, route_epoch: e.marks[i].route_epoch })
     }
     if paired > 0 { e.marks.drop_front(paired) }
     out
@@ -509,6 +542,7 @@ priv fn return_step(mut r: ReturnEncoders, now_ms: u64, wait_ms: u64) -> bool ne
             picture_planes(d.rgba.view_of(), d.width, d.height)
         } else { [] }
         for key in keys { if key.source == d.source { return_feed(mut r, key, now_ms, d, planes.view_of()) } }
+        if d.ticket.is_some() { GuestReturns.device_draw(move d) }
     }
     let busy = false
     for e in mut r.rows {
@@ -572,6 +606,7 @@ pub struct ReturnSeat {
     priv shown: Option<ReturnKey>
     priv whole: bool
     priv draw_ms: u64 = 0
+    priv draw_epoch: u64 = 0
     priv last_ms: u64
     priv judged_ms: u64
     /// What their decoder takes, if it says so: blocks of 16 x 16 points in a picture and in a second, and bits in a second.
@@ -687,6 +722,7 @@ pub fn ReturnSeat.accepts(mut s: ReturnSeat, p: ReturnPicture, media: freemix.gu
         return (false, true)
     }
     s.draw_ms = p.at_ms
+    s.draw_epoch = p.route_epoch
     s.last_ms = std.num.max(p.at_ms, s.last_ms + 1)
     (true, false)
 }

@@ -1,0 +1,91 @@
+namespace freemix.guest_media
+
+priv fn vr_agreement() -> VtAgreement {
+    let pref = freemix.network.WebrtcCodecPreference.h264_constrained_baseline()
+    let codec = freemix.network.WebrtcSdpCodec { payload_type: 108, name: pref.name, fmtp: pref.fmtp, feedback: pref.feedback }
+    let primary = freemix.network.WebrtcPrimary {
+        session_id: 5, offer_mid: "1", answer_mid: "1", offer_direction: .RecvOnly, answer_direction: .SendOnly,
+        offered: codec.clone(), answered: move codec, offer_limit: .None, answer_limit: .Some(2_500_000)
+    }
+    VtAgreement { viewer: rt_viewer(2, 7), key: vt_test_key(), primary: move primary }
+}
+
+priv fn vr_mark(draw_ms: u64) -> VtSwitchMark {
+    VtSwitchMark { epoch: 2, generation: 8, revision: 3, force: draw_ms == 10, draw_ms }
+}
+
+priv fn vr_idr(draw_ms: u64) -> VtWorkerResult {
+    .Packet { draw_ms, codec_ms: 0, keyframe: true, bytes: [0,0,0,1,0x67,66,192,31,1, 0,0,0,1,0x68,1, 0,0,0,1,0x65,1] }
+}
+
+priv fn vr_delta(draw_ms: u64, codec_ms: u64) -> VtWorkerResult {
+    .Packet { draw_ms, codec_ms, keyframe: false, bytes: [0,0,0,1,0x41,1] }
+}
+
+test "FMVT results: four credits, overtaking Full and exact browser packet boundaries" {
+    let r = VtResults {}
+    let a = vr_agreement()
+    let live = Option.Some(a.clone())
+    for draw in [10u64, 20, 30, 40] { assert vt_results_queue(mut r, vr_mark(draw), a) }
+    assert !vt_results_queue(mut r, vr_mark(50), a)
+    let .Full(full) = vt_results_take(mut r, 8, live, .Full { draw_ms: 20 }) else { assert false; return }
+    assert full == vr_mark(20) && r.pending.len() == 3
+    assert vt_results_queue(mut r, vr_mark(50), a)
+    let .Picture(first) = vt_results_take(mut r, 8, live, vr_idr(10)) else { assert false; return }
+    assert first.mark == vr_mark(10) && first.picture.key == a.key && first.picture.viewers == [a.viewer]
+    assert first.picture.at_ms == 10 && first.picture.keyframe && first.picture.previous_ms is .None
+    let .Picture(next) = vt_results_take(mut r, 8, live, vr_delta(30, 33)) else { assert false; return }
+    assert next.mark == vr_mark(30) && next.picture.at_ms == 30 && !next.picture.keyframe
+    let expected: Vec<Vec<u8>> = [[0x41, 1]]
+    assert next.picture.previous_ms == .Some(10) && next.picture.payloads == expected
+    assert !vt_results_queue(mut r, vr_mark(50), a)
+    assert vt_results_take(mut r, 8, live, vr_delta(30, 33)) is .Retired
+    assert r.pending.is_empty() && !vt_results_queue(mut r, vr_mark(60), a)
+}
+
+test "FMVT results: lost encoded draws remain predecessors even across identical reoffers" {
+    let r = VtResults {}
+    let a = vr_agreement()
+    let other = a.clone()
+    other.primary.session_id += 1
+    let live = Option.Some(a.clone())
+    assert vt_results_queue(mut r, vr_mark(10), a)
+    assert !vt_results_queue(mut r, vr_mark(20), other)
+    for draw in [20u64, 30, 40] { assert vt_results_queue(mut r, vr_mark(draw), a) }
+    let .Lost(mark) = vt_results_take(mut r, 8, .Some(move other), vr_idr(10)) else { assert false; return }
+    assert mark == vr_mark(10)
+    let .Picture(delta) = vt_results_take(mut r, 8, live, vr_delta(20, 33)) else { assert false; return }
+    assert delta.picture.previous_ms == .Some(10)
+    let bad = VtWorkerResult.Packet { draw_ms: 30, codec_ms: 66, keyframe: false, bytes: [1] }
+    assert vt_results_take(mut r, 8, live, bad) is .Lost(_)
+    let .Picture(last) = vt_results_take(mut r, 8, live, vr_delta(40, 100)) else { assert false; return }
+    assert last.picture.previous_ms == .Some(30)
+    assert vt_results_queue(mut r, vr_mark(50), a)
+    assert vt_results_take(mut r, 8, .None, vr_delta(50, 133)) is .Lost(_)
+}
+
+test "FMVT results: invalid admission, out of order packets and retired worker isolation" {
+    let r = VtResults {}
+    let a = vr_agreement()
+    let low = a.clone()
+    low.key.step = RETURN_LADDER[0]
+    assert !vt_results_queue(mut r, vr_mark(10), low)
+    let mark = vr_mark(10)
+    mark.generation = 0
+    assert !vt_results_queue(mut r, mark, a)
+    assert vt_results_queue(mut r, vr_mark(10), a)
+    assert vt_results_queue(mut r, vr_mark(20), a)
+    let live = Option.Some(a.clone())
+    assert vt_results_take(mut r, 8, live, vr_idr(20)) is .Retired
+    assert vt_results_take(mut r, 8, live, vr_idr(10)) is .Stale
+    mark.generation = 9
+    assert vt_results_queue(mut r, mark, a)
+    assert !vt_results_retire(mut r, 8)
+    assert vt_results_take(mut r, 8, live, .Full { draw_ms: 10 }) is .Stale
+    let .Picture(fresh) = vt_results_take(mut r, 9, live, vr_idr(10)) else { assert false; return }
+    assert fresh.mark == mark && fresh.picture.previous_ms is .None
+    assert vt_results_retire(mut r, 9) && !vt_results_queue(mut r, mark, a)
+    mark.generation = 10
+    assert vt_results_queue(mut r, mark, a)
+    assert vt_results_take(mut r, 10, live, .Full { draw_ms: 11 }) is .Retired
+}

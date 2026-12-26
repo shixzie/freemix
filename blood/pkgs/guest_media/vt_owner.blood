@@ -1,0 +1,114 @@
+namespace freemix.guest_media
+
+pub fn guest_device_owner(desk: ReturnDesk, home: freemix.install.Installation, ending: std.sync.Atomic<bool>) -> bool
+    needs { freemix.process.Processes, std.sys.Clock } {
+    defer vt_owner_closed(desk.state)
+    vt_owner_serve(desk.state, home, ending)
+}
+
+priv fn vt_owner_closed(state: std.sync.Mutex<ReturnBoard>) {
+    state.with { mut b =>
+        b.device_closed = true
+        b.transit = VtTransit { failed: true }
+    }
+}
+
+// A dedicated owner holds one process table and one stream. No process
+// operation, conversion or sleep happens under the return board lock.
+@derive(Copy, Eq, Show)
+priv struct VtOwnerId { epoch: u64, generation: u64 }
+
+priv fn vt_owner_wanted(state: std.sync.Mutex<ReturnBoard>) -> Option<VtOwnerId> {
+    state.with { b =>
+        let t = VtOwnerId { epoch: b.transit.epoch, generation: b.transit.generation }
+        if vt_transit_current(b, t.epoch, t.generation) { .Some(t) } else { .None }
+    }
+}
+
+priv fn vt_owner_fail(state: std.sync.Mutex<ReturnBoard>, id: VtOwnerId) {
+    let _ = state.with { mut b => vt_transit_fail(mut b, id.epoch, id.generation) }
+}
+
+// The startup deadline belongs to the process. Only a ready worker may
+// reserve a draw and start the much shorter handover deadline.
+priv fn vt_owner_ready(state: std.sync.Mutex<ReturnBoard>, id: VtOwnerId) -> bool {
+    state.with { mut b =>
+        let current = vt_transit_current(b, id.epoch, id.generation)
+        if current { b.transit.warming = false }
+        current
+    }
+}
+
+priv fn vt_owner_input(state: std.sync.Mutex<ReturnBoard>, id: VtOwnerId, mut s: VtWorkerStream) -> bool
+    needs { std.sys.Clock } {
+    let .Some(input) = vt_transit_pull(state, id.epoch, id.generation) else { return true }
+    let mark = input.mark
+    if mark.epoch != id.epoch || mark.generation != id.generation || input.draw.at_ms != mark.draw_ms { return false }
+    let .Some(pixels) = vt_left_i420(input.draw) else { return false }
+    if vt_owner_wanted(state) != .Some(id) { return false }
+    let frame = VtWorkerFrame { draw_ms: mark.draw_ms, force: mark.force, pixels: move pixels }
+    match s.offer(id.generation, move frame) {
+        .Queued => true
+        .Full => vt_transit_send(state, id.epoch, id.generation, .Full { draw_ms: mark.draw_ms })
+        _ => false
+    }
+}
+
+// At most one conversion and eight I/O steps before checking shutdown.
+// Make progress on partial writes without relying on the RTC tick rate.
+priv fn vt_owner_turn(state: std.sync.Mutex<ReturnBoard>, id: VtOwnerId, mut s: VtWorkerStream) -> bool
+    needs { freemix.process.Processes, std.sys.Clock } fails { VtWorkerFault, freemix.process.ProcError } {
+    if vt_owner_wanted(state) != .Some(id) || !vt_owner_input(state, id, mut s) { return false }
+    for _ in 0..8 {
+        let ready = s.run.ready
+        let status = s.step(id.generation)?
+        if !ready && s.run.ready && !vt_owner_ready(state, id) { return false }
+        while s.poll(id.generation) is .Some(result) {
+            if !vt_transit_send(state, id.epoch, id.generation, move result) { return false }
+        }
+        if status == .Idle {
+            let _ = freemix.process.Processes.wait(s.run.id, !s.run.header.is_empty(), 1)?
+            return true
+        }
+        if status != .Progress { return false }
+    }
+    true
+}
+
+// Revoke before cancelling, then reap before the next start. A failed
+// reap terminates the owner and leaves cleanup to its own Posix scope.
+priv fn vt_owner_reap(mut s: VtWorkerStream, id: VtOwnerId) -> bool
+    needs { freemix.process.Processes, std.sys.Clock } fails { VtWorkerFault, freemix.process.ProcError } {
+    if !s.abort(id.generation)? { return false }
+    loop {
+        match s.step(id.generation)? {
+            .Aborted => return s.release(id.generation)?
+            .Idle => std.sys.Clock.sleep(std.time.millis(1))
+            _ => return false
+        }
+    }
+}
+
+priv fn vt_owner_serve(state: std.sync.Mutex<ReturnBoard>, home: freemix.install.Installation,
+    ending: std.sync.Atomic<bool>) -> bool needs { freemix.process.Processes, std.sys.Clock } {
+    let last = 0u64
+    while !ending.load(.Acquire) {
+        let .Some(id) = vt_owner_wanted(state) else { std.sys.Clock.sleep(std.time.millis(2)); continue }
+        if id.generation <= last { vt_owner_fail(state, id); return false }
+        last = id.generation
+        let opened: Option<VtWorkerStream> = try VtWorkerStream.start(home, id.generation)
+        let .Some(started) = move opened else {
+            vt_owner_fail(state, id)
+            continue
+        }
+        let stream = move started
+        while !ending.load(.Acquire) {
+            let more: Option<bool> = try vt_owner_turn(state, id, mut stream)
+            if more != .Some(true) { break }
+        }
+        vt_owner_fail(state, id)
+        let reaped: Option<bool> = try vt_owner_reap(mut stream, id)
+        if reaped != .Some(true) { return false }
+    }
+    true
+}

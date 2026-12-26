@@ -860,7 +860,7 @@ independent software decode. The encoder requires hardware. The synthetic
 input uses limited-range BT.709 and a 2.5 Mb/s target. The loopback checks
 the agreed Constrained Baseline level 3.1 profile and packetization mode 1.
 It does not exchange SDP with a browser or measure network latency.
-The daemon does not select this diagnostic encoder.
+The daemon always keeps this in-process diagnostic separate from guest delivery.
 
 To test the encoder in a separate process, use a fresh directory for
 `WORKER_OUT`. The [pipe protocol](apps/freemix-av-worker/README.md)
@@ -903,8 +903,38 @@ The incremental parent reserves four draws in all, including queued input,
 partial writes, pending replies, accepted frames and unread results. A
 dedicated owner must step the worker even while idle and during shutdown
 to enforce the five-second deadlines. Cancellation invalidates outstanding
-results before the child is reaped. The daemon does not enable this encoder
-for guest returns.
+results before the child is reaped.
+
+### Experimental single-browser return
+
+The default remains software. For an off-air trial on macOS, install the
+matching `freemix-av-worker` beside the daemon in a protected directory.
+Set `FM_GUEST_H264_WORKER=videotoolbox` before starting the daemon with
+WebRTC and `--linear-video` enabled. Use a managed, opaque Rec.709 Program at 1280×720 and
+exactly 30 fps. The browser must negotiate Constrained Baseline level 3.1,
+packetization mode 1 and level asymmetry, and reach the 2.5 Mb/s step.
+The 360p/500 kbps starting step stays on software. The separate software
+encoder remains running for fallback and for viewers sharing the same
+return, including phones. A hardware keyframe has 120 ms to replace the
+software picture after admission. Worker startup has its own deadline.
+
+For an offline handover check, use the managed capture above, a new
+output directory and a fresh compiler store:
+
+```sh
+python3 tools/av_handover.py "$MANAGED_OUT" "$OUT-handover" "$DB-handover"
+```
+
+The offline check decodes software and captured hardware frames across
+loss, recovery and fallback. A separate concurrent M5 trial with a
+simulated seat decoded 90 ordered hardware pictures with two outstanding
+at peak. Startup took 108 ms, followed by 33 ms to the first delivered
+keyframe. A release-mode trial rendered 17 distinct Program pictures in
+9–11 ms each and independently decoded the first 16 in order before
+shutdown. The debug build took 213–218 ms per draw and missed handover.
+Live promotion still requires observation of a connected browser
+at the exact step, feedback, recovery and software fallback, with the
+phone return checked independently. No live capacity verdict yet.
 
 ## 3.5 PTZ
 

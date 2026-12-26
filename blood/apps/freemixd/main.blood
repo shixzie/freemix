@@ -44,6 +44,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     // One set of layers for every OS: see layer_choice.blood. The
                     // macOS ones refuse every call elsewhere.
                     let mac = std.os.target() is .MacOs
+                    let launch = options.clone()
+                    if mac && launch.guests.rtc.is_some() && std.sys.Env.var("FM_GUEST_H264_WORKER") == .Some("videotoolbox") {
+                        launch.guests.device = .Some(freemix.install.installation())
+                    }
                     provide { std.Unsafe, freemix.devices.KitSys, CoreMidiSys } {
                         provide { freemix.av.CodecSys, freemix.av.VideoSys, freemix.devices.ScreenKit.Mac, freemix.live_source.KitFeeds.Live,
                             MidiSystem.CoreMidi, freemix.presenter.PresenterSys, freemix.presenter.Stage.Mac(true),
@@ -51,9 +55,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
                             freemix.discovery.Discovery.Live } {
                             provide { freemix.av.Opus.Live, KitFeedsWhen(mac), MidiWhen(mac, freemix.raw_midi.RawPlace {}) } {
                                 if !returns_wanted(options.guests.rtc.is_some(), options.phones) || guest_video_command() {
-                                    provide { freemix.av.Video.Off } { run_with_signals(with_locales(options)) }
+                                    provide { freemix.av.Video.Off } { run_with_signals(with_locales(launch)) }
                                 } else {
-                                    provide { freemix.av.Video.Live } { run_with_signals(with_locales(options)) }
+                                    provide { freemix.av.Video.Live } { run_with_signals(with_locales(launch)) }
                                 }
                             }
                         }
@@ -724,7 +728,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
                 let guest_calls = fork {
                     if rtc >= 0 {
                         defer WorkerWatch.left(.Guest)
-                        provide { std.sys.Env.Snapshot } { guest_rtc_worker(rtc, options.guests, guests_ending) }
+                        provide { std.sys.Env.Snapshot } { guest_rtc_worker(rtc, options.guests, guests_ending, guest_returns) }
                     }
                 }
                 let returns = fork {

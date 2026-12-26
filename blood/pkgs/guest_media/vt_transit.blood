@@ -1,0 +1,126 @@
+namespace freemix.guest_media
+
+// One browser only. The RTC owner owns the window, and only the codec
+// owner takes a marked draw or publishes a worker result. A credit lasts
+// until RTC consumption, including while the codec owner converts a frame.
+priv struct VtTransit {
+    warming: bool = false
+    epoch: u64 = 0
+    generation: u64 = 0
+    agreement: Option<VtAgreement> = .None
+    waiting: Option<ReturnDrawn> = .None
+    ready: Option<VtInput> = .None
+    credits: Vec<VtSwitchMark> = []
+    results: Vec<VtWorkerResult> = []
+    failed: bool = false
+}
+
+priv struct VtInput { mark: VtSwitchMark, draw: ReturnDrawn }
+
+priv fn vt_transit_put(state: std.sync.Mutex<ReturnBoard>, move d: ReturnDrawn) {
+    let _ = state.with { mut b => vt_transit_offer(mut b, move d) }
+}
+
+priv fn vt_transit_pull(state: std.sync.Mutex<ReturnBoard>, epoch: u64, generation: u64) -> Option<VtInput> {
+    state.with { mut b => vt_transit_next(mut b, epoch, generation) }
+}
+
+priv fn vt_transit_send(state: std.sync.Mutex<ReturnBoard>, epoch: u64, generation: u64, move result: VtWorkerResult) -> bool {
+    state.with { mut b => vt_transit_publish(mut b, epoch, generation, move result) }
+}
+
+priv fn vt_transit_route(mut b: ReturnBoard, epoch: u64, generation: u64, agreement: Option<VtAgreement>) -> bool {
+    if b.device_closed && agreement.is_some() { return false }
+    if !vt_draw_route(mut b.vt, epoch, generation, agreement) { return false }
+    b.transit = VtTransit { epoch, generation, agreement: agreement.clone() }
+    true
+}
+
+priv fn vt_transit_current(b: ReturnBoard, epoch: u64, generation: u64) -> bool {
+    !b.vt.timing.retired && !b.transit.failed && b.transit.agreement.is_some() &&
+        b.transit.epoch == epoch && b.transit.generation == generation
+}
+
+// Move the original draw after software has consumed its planes. One
+// waiting picture at most, counting both before and after RTC admission.
+priv fn vt_transit_offer(mut b: ReturnBoard, move d: ReturnDrawn) -> bool {
+    let .Some(ticket) = vt_draw_claim(mut b.vt, d) else { return false }
+    if !vt_transit_current(b, ticket.epoch, ticket.generation) || b.transit.warming || b.transit.waiting.is_some() ||
+        b.transit.ready.is_some() || b.transit.credits.len() >= FMVT_WINDOW { return false }
+    b.transit.waiting = .Some(move d)
+    true
+}
+
+// RTC has already verified the live session and agreement outside the lock.
+// Reserve the device before delivering software completions from this turn.
+priv fn vt_transit_admit(mut b: ReturnBoard, mut w: VtWindow, live: VtAgreement, now_ms: u64) -> Option<VtSwitchMark> {
+    let generation = b.transit.generation
+    if !vt_transit_current(b, w.state.epoch, generation) || b.transit.agreement != .Some(live.clone()) { return .None }
+    let .Some(draw) = b.transit.waiting.take() else { return .None }
+    let .Some(ticket) = draw.ticket else { return .None }
+    if ticket.hardware_revision != w.state.hardware.revision { return .None }
+    let .Some(mark) = vt_window_admit(mut w, generation, draw.at_ms, now_ms) else { return .None }
+    b.transit.credits.push(mark)
+    b.transit.ready = .Some(VtInput { mark, draw: move draw })
+    .Some(mark)
+}
+
+// Copy revision fences before handing the next render request to the show.
+// Already admitted packets retain their earlier revisions.
+priv fn vt_transit_sync(mut b: ReturnBoard, state: VtSwitch) -> bool {
+    if !vt_transit_current(b, state.epoch, state.candidate) { return false }
+    if state.software.revision < b.vt.software_revision || state.hardware.revision < b.vt.hardware_revision { return false }
+    b.vt.software_revision = state.software.revision
+    b.vt.hardware_revision = state.hardware.revision
+    true
+}
+
+priv fn vt_software_mark(state: VtSwitch, agreement: VtAgreement, p: ReturnPicture) -> Option<VtSwitchMark> {
+    let .Some(ticket) = p.ticket else { return .None }
+    if ticket.epoch != state.epoch || ticket.generation != state.candidate || ticket.viewer != agreement.viewer ||
+        ticket.software_revision != state.software.revision || ticket.deadline_ms != p.at_ms ||
+        p.key != agreement.key || state.active != 0 || !p.viewers.contains(ticket.viewer) { return .None }
+    .Some(VtSwitchMark { epoch: ticket.epoch, generation: 0, revision: ticket.software_revision, draw_ms: p.at_ms, force: false })
+}
+
+priv fn vt_transit_next(mut b: ReturnBoard, epoch: u64, generation: u64) -> Option<VtInput> {
+    if !vt_transit_current(b, epoch, generation) { return .None }
+    b.transit.ready.take()
+}
+
+priv fn vt_result_time(result: VtWorkerResult) -> u64 {
+    match result {
+        .Full { draw_ms } => draw_ms
+        .Packet { draw_ms, .. } => draw_ms
+    }
+}
+
+// No input-space wait, including for a failed worker or revoked permission.
+priv fn vt_transit_fail(mut b: ReturnBoard, epoch: u64, generation: u64) -> bool {
+    if !vt_transit_current(b, epoch, generation) { return false }
+    b.transit = VtTransit { epoch, generation, failed: true }
+    true
+}
+
+priv fn vt_transit_publish(mut b: ReturnBoard, epoch: u64, generation: u64, move result: VtWorkerResult) -> bool {
+    if !vt_transit_current(b, epoch, generation) { return false }
+    let draw = vt_result_time(result)
+    let unknown = !b.transit.credits.any { m => m.draw_ms == draw }
+    let duplicate = b.transit.results.any { item => vt_result_time(item) == draw }
+    let early = false
+    if b.transit.ready is .Some(input) { early = input.mark.draw_ms == draw }
+    if unknown || duplicate || early {
+        let _ = vt_transit_fail(mut b, epoch, generation)
+        return false
+    }
+    b.transit.results.push(move result)
+    true
+}
+
+priv fn vt_transit_take(mut b: ReturnBoard, epoch: u64, generation: u64, live: VtAgreement) -> Option<VtWorkerResult> {
+    if !vt_transit_current(b, epoch, generation) || b.transit.agreement != .Some(live.clone()) { return .None }
+    let .Some(result) = b.transit.results.try_remove(0) else { return .None }
+    let draw = vt_result_time(result)
+    b.transit.credits.retain { m => m.draw_ms != draw }
+    .Some(move result)
+}

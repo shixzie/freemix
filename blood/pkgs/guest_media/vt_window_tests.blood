@@ -1,0 +1,265 @@
+namespace freemix.guest_media
+
+priv fn vt_window_live() -> VtWindow {
+    VtWindow { state: VtSwitch {
+        epoch: 1, highest_generation: 7, candidate: 7, first_ms: 900, last_ms: .Some(900),
+        software: VtSwitchLane { broken: false, admitted_ms: .Some(900), forced_ms: .Some(900) }
+    } }
+}
+
+priv fn vt_window_sample(mark: VtSwitchMark, size: u64) -> VtWindowPicture {
+    let payloads: Vec<Vec<u8>> = []
+    let left = size
+    while left > 0 {
+        let n = std.num.min(left, 1024)
+        payloads.push(Vec.filled(n, 29u8))
+        left -= n
+    }
+    VtWindowPicture { mark, picture: ReturnPicture {
+        key: vt_test_key(), at_ms: mark.draw_ms, keyframe: false, previous_ms: .Some(900),
+        payloads: move payloads, viewers: [rt_viewer(1, 5), rt_viewer(2, 8)]
+    } }
+}
+
+test "FMVT window holds equal and later software while VT needs another input" {
+    for delay in [10u64, 40, 119] {
+        let w = vt_window_live()
+        let .Some(prior) = vt_window_admit(mut w, 0, 967, 967) else { assert false; return }
+        let .Some(key) = vt_window_admit(mut w, 7, 1000, 1000) else { assert false; return }
+        assert key.force && w.pending == .Some(key)
+        let .Some(p) = vt_window_software(mut w, vt_window_sample(prior, 8), 1001) else { assert false; return }
+        assert vt_window_finish(mut w, p.mark, p.picture.keyframe, .Accepted, 1001) == .Forward
+        let .Some(sw) = vt_window_admit(mut w, 0, 1000, 1002) else { assert false; return }
+        assert vt_window_software(mut w, vt_window_sample(sw, 10), 1006) is .None
+        assert vt_window_trial(mut w, sw, false, 1006) == .Drop
+        let following: Option<VtSwitchMark> = .None
+        if delay >= 40 {
+            let .Some(hw) = vt_window_admit(mut w, 7, 1033, 1033) else { assert false; return }
+            let .Some(next) = vt_window_admit(mut w, 0, 1033, 1033) else { assert false; return }
+            assert !hw.force && vt_window_software(mut w, vt_window_sample(next, 20), 1039) is .None
+            assert w.held.len() == 2 && w.size == 30
+            if delay == 40 { following = .Some(hw) } else { vt_window_full(mut w, hw, 1039) }
+            assert w.pending == .Some(key)
+        }
+        let now = 1000 + delay
+        assert vt_window_take(mut w, now) is .None
+        assert vt_window_trial(mut w, key, true, now) == .Begin
+        assert w.state.active == 0 && w.state.last_ms == .Some(967) && !w.held.is_empty()
+        assert vt_window_finish(mut w, key, true, .Accepted, now) == .Begin
+        assert w.state.active == 7 && w.state.last_ms == .Some(1000)
+        assert w.pending is .None && w.held.is_empty() && w.size == 0
+        assert !vt_switch_paced(w.state, prior)
+        if following is .Some(inflight) {
+            assert vt_window_finish(mut w, inflight, false, .Accepted, 1041) == .Forward
+            assert w.state.last_ms == .Some(1033)
+        }
+        let .Some(delta) = vt_window_admit(mut w, 7, 1133, 1133) else { assert false; return }
+        assert vt_window_finish(mut w, delta, false, .Accepted, 1140) == .Forward
+    }
+}
+
+test "FMVT window releases FIFO on reserved Full, loss, non IDR, refusal and exact deadline" {
+    for reason in 0..5 {
+        let w = vt_window_live()
+        let .Some(key) = vt_window_admit(mut w, 7, 1000, 1000) else { assert false; return }
+        for i in 0..3 {
+            let draw = 1000 + i * 33
+            let .Some(sw) = vt_window_admit(mut w, 0, draw, draw) else { assert false; return }
+            assert vt_window_software(mut w, vt_window_sample(sw, i + 1), draw + 6) is .None
+        }
+        assert w.size == 6 && vt_window_take(mut w, 1119) is .None
+        if reason == 0 {
+            vt_window_full(mut w, key, 1119)
+            assert w.state.hardware.revision == 0
+        } else if reason == 1 {
+            vt_window_lost(mut w, key, 1119)
+        } else if reason == 2 {
+            assert vt_window_trial(mut w, key, false, 1119) == .Drop
+        } else if reason == 3 {
+            assert vt_window_trial(mut w, key, true, 1119) == .Begin
+            assert vt_window_finish(mut w, key, true, .Refused, 1119) == .Drop
+        } else {
+            assert vt_window_trial(mut w, key, true, 1119) == .Begin
+            assert vt_window_finish(mut w, key, true, .Accepted, 1120) == .Drop
+        }
+        assert w.pending is .None && w.state.last_ms == .Some(900)
+        assert vt_window_trial(mut w, key, true, 1121) == .Drop
+        for i in 0..3 {
+            let .Some(p) = vt_window_take(mut w, 1121) else { assert false; return }
+            assert p.mark.draw_ms == 1000 + i * 33 && vt_payload_size(p.picture.payloads.view_of()) == .Some(i + 1)
+            assert vt_window_finish(mut w, p.mark, p.picture.keyframe, .Accepted, 1121) == .Forward
+        }
+        assert w.size == 0 && vt_window_take(mut w, 1121) is .None
+        assert w.state.last_ms == .Some(1066) && w.state.active == 0
+    }
+}
+
+test "FMVT window caps count and aggregate bytes without losing the overflow picture" {
+    for count in [1u64, 2, 4] {
+        let w = vt_window_live()
+        let .Some(key) = vt_window_admit(mut w, 7, 1000, 1000) else { assert false; return }
+        let size = if count == 4 { 1u64 } else { 524_288 / count }
+        for i in 0..count {
+            let .Some(sw) = vt_window_admit(mut w, 0, 1000 + i, 1000 + i) else { assert false; return }
+            assert vt_window_software(mut w, vt_window_sample(sw, size), 1000 + i) is .None
+        }
+        assert w.size == count * size && w.pending == .Some(key)
+        let .Some(extra) = vt_window_admit(mut w, 0, 1010, 1010) else { assert false; return }
+        let .Some(tail) = vt_window_software(mut w, vt_window_sample(extra, 1), 1010) else { assert false; return }
+        assert w.pending is .None && w.held.len() == count && w.size == count * size
+        assert vt_window_trial(mut w, tail.mark, false, 1010) == .Drop
+        assert vt_window_trial(mut w, key, true, 1010) == .Drop
+        for i in 0..count {
+            let .Some(p) = vt_window_take(mut w, 1011) else { assert false; return }
+            assert p.mark.draw_ms == 1000 + i && vt_payload_size(p.picture.payloads.view_of()) == .Some(size)
+            assert vt_window_finish(mut w, p.mark, p.picture.keyframe, .Accepted, 1011) == .Forward
+        }
+        assert w.size == 0 && vt_window_finish(mut w, tail.mark, tail.picture.keyframe, .Accepted, 1011) == .Forward
+    }
+}
+
+test "FMVT window idle expiry fences delayed IDRs even before software advances or during a retry" {
+    let w = vt_window_live()
+    let .Some(first) = vt_window_admit(mut w, 7, 1000, 1000) else { assert false; return }
+    vt_window_tick(mut w, 1120)
+    assert w.pending is .None && vt_window_trial(mut w, first, true, 1121) == .Drop
+    let .Some(unforced) = vt_window_admit(mut w, 7, 1499, 1499) else { assert false; return }
+    assert !unforced.force && vt_window_trial(mut w, unforced, true, 1499) == .Drop
+    let .Some(retry) = vt_window_admit(mut w, 7, 1500, 1500) else { assert false; return }
+    vt_window_full(mut w, first, 1501)
+    assert w.pending == .Some(retry) && vt_window_trial(mut w, first, true, 1501) == .Drop
+    assert vt_window_finish(mut w, retry, true, .Accepted, 1510) == .Begin
+}
+
+test "FMVT window malformed or lost software reference suppresses dependents until a fresh IDR" {
+    for reason in 0..3 {
+        let w = vt_window_live()
+        let .Some(key) = vt_window_admit(mut w, 7, 1000, 1000) else { assert false; return }
+        let .Some(sw) = vt_window_admit(mut w, 0, 1000, 1000) else { assert false; return }
+        assert vt_window_software(mut w, vt_window_sample(sw, 64), 1006) is .None
+        if reason == 0 {
+            vt_window_lost(mut w, sw, 1040)
+        } else {
+            let .Some(next) = vt_window_admit(mut w, 0, 1033, 1033) else { assert false; return }
+            let bad = vt_window_sample(next, 2)
+            if reason == 1 { bad.picture.payloads.push([]) } else { bad.picture.at_ms = 1032 }
+            assert vt_window_software(mut w, move bad, 1040) is .None
+        }
+        assert w.pending is .None && w.size == 0 && w.state.software.broken
+        assert vt_window_take(mut w, 1040) is .None && vt_window_trial(mut w, key, true, 1040) == .Drop
+        let .Some(delta) = vt_window_admit(mut w, 0, 1066, 1066) else { assert false; return }
+        assert vt_window_trial(mut w, delta, false, 1072) == .Drop
+        let .Some(fresh) = vt_window_admit(mut w, 0, 1400, 1400) else { assert false; return }
+        assert fresh.force && vt_window_finish(mut w, fresh, true, .Accepted, 1406) == .Begin
+    }
+}
+
+test "FMVT window request or replacement invalidates held pictures and an outstanding trial" {
+    for replace in [false, true] {
+        let w = vt_window_live()
+        let .Some(key) = vt_window_admit(mut w, 7, 1000, 1000) else { assert false; return }
+        let .Some(sw) = vt_window_admit(mut w, 0, 1000, 1000) else { assert false; return }
+        assert vt_window_software(mut w, vt_window_sample(sw, 64), 1006) is .None
+        assert vt_window_trial(mut w, key, true, 1039) == .Begin
+        if replace {
+            assert vt_switch_route(mut w.state, 2)
+            assert vt_switch_start(mut w.state, 2, 8)
+        } else {
+            vt_switch_request(mut w.state)
+        }
+        assert vt_window_finish(mut w, key, true, .Accepted, 1040) == .Drop
+        assert w.pending is .None && w.size == 0 && w.held.is_empty()
+        assert w.state.last_ms == .Some(900) && w.state.active == 0
+    }
+}
+
+test "FMVT window deadline on software completion releases predecessors and fences a refused reference" {
+    let w = VtWindow {}
+    assert vt_switch_route(mut w.state, 1)
+    let .Some(first) = vt_window_admit(mut w, 0, 900, 900) else { assert false; return }
+    assert vt_window_finish(mut w, first, true, .Accepted, 906) == .Begin
+    assert vt_switch_start(mut w.state, 1, 7)
+    let .Some(key) = vt_window_admit(mut w, 7, 1000, 1000) else { assert false; return }
+    for draw in [1000u64, 1033] {
+        let .Some(sw) = vt_window_admit(mut w, 0, draw, draw) else { assert false; return }
+        assert vt_window_software(mut w, vt_window_sample(sw, 32), draw + 6) is .None
+    }
+    let .Some(last) = vt_window_admit(mut w, 0, 1100, 1100) else { assert false; return }
+    let .Some(tail) = vt_window_software(mut w, vt_window_sample(last, 8), 1120) else { assert false; return }
+    assert w.pending is .None && w.size == 64
+    let .Some(head) = vt_window_take(mut w, 1120) else { assert false; return }
+    assert head.mark.draw_ms == 1000 && w.size == 32
+    assert vt_window_finish(mut w, head.mark, head.picture.keyframe, .Refused, 1120) == .Drop
+    assert w.size == 0 && w.held.is_empty() && w.state.software.broken
+    assert vt_window_trial(mut w, tail.mark, tail.picture.keyframe, 1121) == .Drop
+    assert vt_window_trial(mut w, key, true, 1121) == .Drop
+    assert w.state.last_ms == .Some(900) && !vt_switch_paced(w.state, first)
+}
+
+priv fn vt_window_compare(original: ReturnPicture, released: ReturnPicture) needs { std.test.Asserts } {
+    assert released.key == original.key && released.at_ms == original.at_ms
+    assert released.keyframe == original.keyframe && released.previous_ms == original.previous_ms
+    assert released.viewers == original.viewers && released.payloads == original.payloads
+    let seat = ReturnSeat.new(.H264)
+    seat.follow(.Some(original.key))
+    let first = ReturnPicture {
+        key: original.key, at_ms: 900, keyframe: true, payloads: [[1]], viewers: [rt_viewer(1, 5)]
+    }
+    assert seat.accepts(first, rt_media(1, 5)) == (true, false)
+    for media in [rt_media(1, 5), rt_media(2, 8), rt_media(1, 6), rt_media(3, 5)] {
+        let direct = seat.clone()
+        let delayed = seat.clone()
+        let expected = direct.accepts(original, media)
+        assert delayed.accepts(released, media) == expected && delayed.stamp() == direct.stamp()
+        if media.return_video_term == 6 || media.guest.value == 3 {
+            assert expected == (false, false)
+        } else if !original.keyframe && original.previous_ms == .Some(933) {
+            assert expected == (false, true)
+        } else {
+            assert expected == (true, false)
+        }
+    }
+}
+
+test "FMVT window expiry preserves viewers, predecessor evidence and unequal RTP fragments" {
+    for previous in [900u64, 933] {
+        let w = vt_window_live()
+        let .Some(key) = vt_window_admit(mut w, 7, 966, 1000) else { assert false; return }
+        let .Some(sw) = vt_window_admit(mut w, 0, 966, 1000) else { assert false; return }
+        let original = ReturnPicture {
+            key: vt_test_key(), at_ms: 966, previous_ms: .Some(previous), keyframe: false,
+            viewers: [rt_viewer(1, 5), rt_viewer(2, 8)], payloads: [[11, 12], [21, 22, 23, 24], [31]]
+        }
+        let item = VtWindowPicture { mark: sw, picture: original.clone() }
+        assert vt_window_software(mut w, move item, 1006) is .None && w.size == 7
+        assert vt_window_trial(mut w, key, true, 1119) == .Begin
+        if previous == 933 { vt_window_tick(mut w, 1120) }
+        assert vt_window_finish(mut w, key, true, .Refused, 1120) == .Drop
+        assert !w.state.software.broken && w.state.last_ms == .Some(900)
+        let .Some(out) = vt_window_take(mut w, 1120) else { assert false; return }
+        assert out.mark == sw && w.size == 0
+        vt_window_compare(original, out.picture)
+    }
+}
+
+test "FMVT window overflow returns intact tail when its last fragment crosses the byte cap" {
+    let w = vt_window_live()
+    let .Some(key) = vt_window_admit(mut w, 7, 966, 1000) else { assert false; return }
+    let .Some(sw) = vt_window_admit(mut w, 0, 966, 1000) else { assert false; return }
+    let held = vt_window_sample(sw, 524_285)
+    let original = held.picture.clone()
+    assert vt_window_software(mut w, move held, 1006) is .None && w.size == 524_285
+    let .Some(next) = vt_window_admit(mut w, 0, 999, 1033) else { assert false; return }
+    let overflow = ReturnPicture {
+        key: vt_test_key(), at_ms: 999, previous_ms: .Some(966), keyframe: true,
+        viewers: [rt_viewer(2, 8), rt_viewer(1, 5)], payloads: [[1], [2, 3], [4]]
+    }
+    let item = VtWindowPicture { mark: next, picture: overflow.clone() }
+    let .Some(tail) = vt_window_software(mut w, move item, 1039) else { assert false; return }
+    assert tail.mark == next && w.size == 524_285 && w.held.len() == 1
+    assert vt_window_trial(mut w, key, true, 1040) == .Drop
+    let .Some(head) = vt_window_take(mut w, 1040) else { assert false; return }
+    assert head.mark == sw && w.size == 0
+    vt_window_compare(original, head.picture)
+    vt_window_compare(overflow, tail.picture)
+}

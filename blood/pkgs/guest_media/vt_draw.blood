@@ -1,0 +1,84 @@
+namespace freemix.guest_media
+
+// Issued before rendering. Carry the ticket unchanged with the actual pixels.
+// The RTC owner checks the complete agreement again before publication.
+@derive(Copy, Eq, Show)
+pub struct VtDrawTicket {
+    priv epoch: u64
+    priv generation: u64
+    priv viewer: ReturnViewer
+    priv deadline_ms: u64
+    priv software_revision: u64
+    priv hardware_revision: u64
+}
+
+priv struct VtDrawClock {
+    epoch: u64 = 0
+    generation: u64 = 0
+    viewer: Option<ReturnViewer> = .None
+    issued: Option<VtDrawTicket> = .None
+    timing: VtTiming = VtTiming {}
+    consumed: Option<u64> = .None
+    software_revision: u64 = 0
+    hardware_revision: u64 = 0
+}
+
+priv fn vt_draw_route(mut clock: VtDrawClock, epoch: u64, generation: u64, agreement: Option<VtAgreement>) -> bool {
+    if epoch <= clock.epoch { return false }
+    if agreement is .Some(a) {
+        if generation <= clock.generation || !a.matches_output((1280, 720)) { return false }
+        clock = VtDrawClock { epoch, generation, viewer: .Some(a.viewer) }
+    } else {
+        clock = VtDrawClock { epoch, generation: clock.generation }
+    }
+    true
+}
+
+priv fn vt_draw_watch(mut clock: VtDrawClock, keys: Vec<ReturnKey>, guests: Vec<freemix.guest.GuestId>, canvas: (u64, u64)) {
+    let .Some(viewer) = clock.viewer else { return }
+    let target = ReturnKey { source: .Program, codec: .H264, step: RETURN_LADDER[5] }
+    if canvas != (1280, 720) || !keys.contains(target) || !guests.contains(viewer.guest) {
+        clock.timing.retired = true
+    }
+}
+
+priv fn vt_draw_ask(mut clock: VtDrawClock, canvas: (u64, u64), source: freemix.guest.ReturnVideoSelection,
+    rate: u64, deadline_ms: u64) -> Option<VtDrawTicket> {
+    let .Some(viewer) = clock.viewer else { return .None }
+    if clock.timing.retired { return .None }
+    if canvas != (1280, 720) { clock.timing.retired = true; return .None }
+    if source != .Program { return .None }
+    if rate != 30 || clock.issued.is_some() { clock.timing.retired = true; return .None }
+    clock.issued = .Some(VtDrawTicket { epoch: clock.epoch, generation: clock.generation, viewer, deadline_ms,
+        software_revision: clock.software_revision, hardware_revision: clock.hardware_revision })
+    clock.issued
+}
+
+priv fn vt_draw_format(d: ReturnDrawn) -> bool {
+    let .Some(stamp) = d.timing else { return false }
+    d.source == .Program && d.width == 1280 && d.height == 720 && !d.clear &&
+        d.provenance == .ManagedProgram709FullRgba8 && d.rgba.len() == 3_686_400 && vt_stamp_valid(stamp)
+}
+
+// Validate the scheduled deadline at producer admission, before the two-slot
+// board can evict an unencoded picture. Pixel and alpha checks stay off the show.
+priv fn vt_draw_offer(mut clock: VtDrawClock, d: ReturnDrawn) -> bool {
+    let .Some(ticket) = d.ticket else { return false }
+    if clock.issued != d.ticket || clock.timing.retired { return false }
+    clock.issued = .None
+    if !vt_draw_format(d) || ticket.deadline_ms != d.at_ms || !d.viewers.contains(ticket.viewer) {
+        clock.timing.retired = true
+        return false
+    }
+    vt_advance(mut clock.timing, d.timing, d.at_ms)
+}
+
+// On the software return worker, before handing a draw to the dedicated owner.
+priv fn vt_draw_claim(mut clock: VtDrawClock, d: ReturnDrawn) -> Option<VtDrawTicket> {
+    let .Some(ticket) = d.ticket else { return .None }
+    if clock.timing.retired || ticket.epoch != clock.epoch || ticket.generation != clock.generation ||
+        clock.viewer != .Some(ticket.viewer) || d.at_ms != ticket.deadline_ms || d.at_ms > clock.timing.wall_ms { return .None }
+    if clock.consumed is .Some(last) { if d.at_ms <= last { return .None } }
+    clock.consumed = .Some(d.at_ms)
+    .Some(ticket)
+}

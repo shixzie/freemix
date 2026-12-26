@@ -1,0 +1,56 @@
+namespace freemix.guest_media
+
+// The RTC owner must first revalidate the live route and agreement. This
+// operation only commits to its local seat and pacer; it never sends.
+@derive(Copy, Eq, Show)
+priv enum VtCommit { Obsolete, Refused, Replaced, Appended }
+
+priv fn vt_payload_size(payloads: [Vec<u8>]) -> Option<u64> {
+    if payloads.len == 0 || payloads.len > 1024 { return .None }
+    let total = 0u64
+    for part in payloads {
+        if part.is_empty() || part.len() > freemix.network.WEBRTC_MAX_PAYLOAD_BYTES { return .None }
+        total += part.len()
+    }
+    if total > 540_672 { return .None }
+    .Some(total)
+}
+
+priv fn vt_fits_queue(c: GuestCall, decision: VtSwitchDecision, picture: ReturnPicture) -> bool {
+    let .Some(size) = vt_payload_size(picture.payloads.view_of()) else { return false }
+    let limit = std.num.max(call_pace(c) / 8_000 * MAX_PACED_MS, 60_000)
+    if decision == .Begin { return size <= limit }
+    size <= limit && c.paced_bytes <= limit - size
+}
+
+// A refused candidate must not clear a partially transmitted software
+// picture. Only replace the old chain once every check has succeeded.
+priv fn vt_commit(mut c: GuestCall, mut seat: ReturnSeat, mut window: VtWindow,
+    media: freemix.guest.LobbyMedia, mark: VtSwitchMark, picture: ReturnPicture, now_ms: u64) -> VtCommit {
+    let decision = vt_window_trial(mut window, mark, picture.keyframe, now_ms)
+    if decision == .Drop { return .Obsolete }
+    let valid = picture.at_ms == mark.draw_ms && picture.key.codec == .H264 && picture.key.source == .Program &&
+        seat.wanted() == .Some(picture.key) && (mark.generation == 0 || picture.viewers.len() == 1) &&
+        (picture.keyframe || picture.previous_ms.is_some())
+    let staged = seat.clone()
+    if decision == .Begin { staged.broken() }
+    let (accept, _) = staged.accepts(picture, media)
+    if !valid || !accept || !vt_fits_queue(c, decision, picture) {
+        let _ = vt_window_finish(mut window, mark, picture.keyframe, .Refused, now_ms)
+        if mark.generation == window.state.active {
+            call_forget(mut c)
+            seat.broken()
+            c.wish = true
+        }
+        return .Refused
+    }
+    if vt_window_finish(mut window, mark, picture.keyframe, .Accepted, now_ms) != decision { return .Obsolete }
+    if decision == .Begin { call_forget(mut c) }
+    let timestamp = ((staged.stamp() * 90) & 0xffff_ffff).to_u32()
+    let added = pace_append(mut c.paced, mut c.paced_at, timestamp, picture.payloads.view_of())
+    c.paced_bytes += added
+    c.paced_mark = .Some(mark)
+    c.shared_out += 1
+    seat = move staged
+    if decision == .Begin { .Replaced } else { .Appended }
+}

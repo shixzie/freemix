@@ -1,0 +1,40 @@
+namespace freemix.guest_media
+
+priv service VtDesk {
+    fn enabled() -> bool
+    fn prepared(viewer: ReturnViewer) -> bool
+    fn ready(d: VtDelivery) -> bool
+    fn open(a: VtAgreement, id: VtOwnerId) -> Option<VtDelivery>
+    fn sync(d: VtDelivery) -> bool
+    fn admit(mut d: VtDelivery, now: u64) -> bool
+    fn take(epoch: u64, generation: u64, a: VtAgreement) -> Option<VtWorkerResult>
+    fn revoke(epoch: u64)
+}
+
+priv layer VtDeskOff: VtDesk {
+    fn enabled() -> bool { false }
+    fn prepared(_viewer: ReturnViewer) -> bool { false }
+    fn ready(_d: VtDelivery) -> bool { false }
+    fn open(_a: VtAgreement, _id: VtOwnerId) -> Option<VtDelivery> { .None }
+    fn sync(_d: VtDelivery) -> bool { false }
+    fn admit(mut d: VtDelivery, _now: u64) -> bool { false }
+    fn take(_epoch: u64, _generation: u64, _a: VtAgreement) -> Option<VtWorkerResult> { .None }
+    fn revoke(_epoch: u64) {}
+}
+
+priv layer VtDeskOn(state: std.sync.Mutex<ReturnBoard>): VtDesk {
+    fn enabled() -> bool { true }
+    fn prepared(viewer: ReturnViewer) -> bool { state.with { b => !b.device_closed && b.program_viewers.contains(viewer) } }
+    fn ready(d: VtDelivery) -> bool {
+        state.with { b => !b.transit.warming && vt_transit_current(b, d.window.state.epoch, d.window.state.candidate) }
+    }
+    fn open(a: VtAgreement, id: VtOwnerId) -> Option<VtDelivery> { vt_delivery_open(state, a, id) }
+    fn sync(d: VtDelivery) -> bool { vt_delivery_sync(state, d) }
+    fn admit(mut d: VtDelivery, now: u64) -> bool { vt_delivery_admit(state, mut d, now) }
+    fn take(epoch: u64, generation: u64, a: VtAgreement) -> Option<VtWorkerResult> {
+        state.with { mut b => vt_transit_take(mut b, epoch, generation, a) }
+    }
+    fn revoke(epoch: u64) {
+        let _ = state.with { mut b => vt_transit_route(mut b, epoch, 0, .None) }
+    }
+}

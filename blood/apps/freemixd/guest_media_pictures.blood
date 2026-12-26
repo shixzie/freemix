@@ -458,8 +458,14 @@ priv fn guest_return_every(show: freemix.types.FrameRate, rate: u64) -> u64 {
     std.num.max((per_s + rate - 1) / std.num.max(rate, 1), 1)
 }
 
-priv fn return_provenance(draw: freemix.live_video.VideoDraw) -> freemix.guest_media.ReturnProvenance {
-    if draw.managed_program_709 { .ManagedProgram709FullRgba8 } else { .Unknown }
+priv fn guest_return_timing(draw: freemix.live_video.VideoDraw, show: freemix.engine.ShowState,
+    width: u64, height: u64) -> Option<freemix.guest_media.ReturnTiming> {
+    let f = draw.frame.format
+    if !draw.managed_program_709 || f.dims.width != width || f.dims.height != height || f.rate != show.frame_rate {
+        return .None
+    }
+    .Some(freemix.guest_media.ReturnTiming { frame: show.current_frame, num: f.rate.num, den: f.rate.den,
+        pts_ns: draw.frame.pts_ns, duration_ns: draw.frame.duration_ns })
 }
 
 /// Draws each source that guests over WebRTC see, for `GuestReturns`, which encodes it once for all of them.
@@ -484,9 +490,11 @@ priv fn guest_returns_out(mut g: GuestPictures, mut cache: freemix.live_video.Ca
         let drawn = try freemix.live_video.render_draw(mut cache, show, project, frames, bus, width, height)
         cache.swap_rasters(mut g.returns)
         let .Ok(draw) = move drawn else { continue }
-        let provenance = return_provenance(draw)
+        let timing = guest_return_timing(draw, show, width, height)
+        let provenance: freemix.guest_media.ReturnProvenance = if timing.is_some() { .ManagedProgram709FullRgba8 } else { .Unknown }
         let clear = ask.source is .Input { .. }
-        let _ = GuestPictureQueue.return_offer(freemix.guest_media.ReturnDrawn { source: ask.source, at_ms: now_ms, width, height, rgba: move draw.frame.data, provenance, clear, viewers })
+        let _ = GuestPictureQueue.return_offer(freemix.guest_media.ReturnDrawn { source: ask.source, at_ms: now_ms, width, height,
+            rgba: move draw.frame.data, provenance, timing, ticket: ask.ticket, route_epoch: ask.route_epoch, clear, viewers })
     }
     asked.guests
 }

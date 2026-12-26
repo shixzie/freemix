@@ -1,0 +1,142 @@
+namespace freemix.guest_media
+
+// Local queue exercise only. No connected transport or permission claim.
+priv fn vt_trial_queue(mut c: GuestCall) needs { std.test.Asserts } {
+    let w = VtWindow {}
+    let seat = ReturnSeat.new(.H264)
+    let key = vt_test_key()
+    let me = rt_media(1, 5)
+    seat.follow(.Some(key))
+    assert vt_switch_route(mut w.state, 1)
+    let .Some(start) = vt_window_admit(mut w, 0, 100, 100) else { assert false; return }
+    let sw = ReturnPicture { key, at_ms: 100, keyframe: true, viewers: [rt_viewer(1, 5)], payloads: [[1], [2, 3]] }
+    assert vt_commit(mut c, mut seat, mut w, me, start, sw, 100) == .Replaced
+    c.paced_at = 1
+    c.paced_bytes = 2
+    assert vt_switch_start(mut w.state, 1, 2)
+    let .Some(first) = vt_window_admit(mut w, 2, 133, 133) else { assert false; return }
+    let hw = ReturnPicture { key, at_ms: 133, keyframe: true, viewers: [rt_viewer(1, 5)], payloads: [[]] }
+    let saved = w.state.software
+    assert vt_commit(mut c, mut seat, mut w, me, first, hw, 135) == .Refused
+    assert w.state.software == saved && seat.stamp() == 100
+    assert c.paced_at == 1 && c.paced_bytes == 2 && c.paced[1].payload == sw.payloads[1]
+    hw.payloads = [[4, 5, 6]]
+    assert vt_commit(mut c, mut seat, mut w, me, first, hw, 136) == .Obsolete
+    let .Some(second) = vt_window_admit(mut w, 2, 633, 633) else { assert false; return }
+    hw.at_ms = 633
+    assert vt_commit(mut c, mut seat, mut w, rt_media(1, 6), second, hw, 640) == .Refused
+    assert w.state.software == saved && c.shared_out == 1 && c.paced.len() == 2
+    let .Some(next) = vt_window_admit(mut w, 2, 1133, 1133) else { assert false; return }
+    hw.at_ms = 1133
+    assert vt_commit(mut c, mut seat, mut w, me, next, hw, 1173) == .Replaced
+    assert c.paced_at == 0 && c.paced_bytes == 3 && c.paced.len() == 1
+    assert c.paced[0].payload == hw.payloads[0] && c.paced[0].timestamp == 101970
+    assert c.shared_out == 2 && !vt_switch_paced(w.state, start)
+    let .Some(delta) = vt_window_admit(mut w, 2, 1199, 1199) else { assert false; return }
+    hw.at_ms = 1199
+    hw.previous_ms = .Some(1133)
+    hw.keyframe = false
+    assert vt_commit(mut c, mut seat, mut w, me, delta, hw, 1200) == .Appended
+    assert c.paced.len() == 2 && c.paced_bytes == 6 && seat.stamp() == 1199
+    assert vt_tail_valid(c, w.state) && c.paced_mark == .Some(delta)
+    let revoked = w.state.clone()
+    vt_switch_request(mut revoked)
+    assert !vt_tail_valid(c, revoked)
+    c.paced_mark = .None
+    assert !vt_tail_valid(c, w.state)
+    c.paced_mark = .Some(delta)
+    let .Some(lost) = vt_window_admit(mut w, 2, 1233, 1233) else { assert false; return }
+    hw.at_ms = 1233
+    hw.previous_ms = .Some(1210)
+    assert vt_commit(mut c, mut seat, mut w, me, lost, hw, 1235) == .Refused
+    assert c.paced.is_empty() && c.wished()
+    assert c.paced_mark.is_none() && vt_tail_valid(c, w.state)
+    assert !vt_switch_paced(w.state, delta)
+}
+
+priv fn vt_trial_bounds(mut c: GuestCall) needs { std.test.Asserts } {
+    let limit = std.num.max(call_pace(c) / 8_000 * MAX_PACED_MS, 60_000)
+    assert limit <= 524288
+    for mode in 0..3 {
+        let w = VtWindow {}
+        let seat = ReturnSeat.new(.H264)
+        let key = vt_test_key()
+        let me = rt_media(1, 5)
+        seat.follow(.Some(key))
+        assert vt_switch_route(mut w.state, 1)
+        let .Some(sw) = vt_window_admit(mut w, 0, 100, 100) else { assert false; return }
+        let p = ReturnPicture { key, at_ms: 100, keyframe: true, viewers: [rt_viewer(1, 5)], payloads: [[1]] }
+        assert vt_commit(mut c, mut seat, mut w, me, sw, p, 100) == .Replaced
+        assert vt_switch_start(mut w.state, 1, 7)
+        let .Some(large) = vt_window_admit(mut w, 7, 133, 133) else { assert false; return }
+        p.at_ms = 133
+        for _ in 0..limit / 1000 { p.payloads.push(Vec.filled(1000, 3u8)) }
+        if limit % 1000 != 0 { p.payloads.push(Vec.filled(limit % 1000, 4u8)) }
+        assert vt_commit(mut c, mut seat, mut w, me, large, p, 135) == .Refused
+        assert c.paced_bytes == 1 && vt_switch_paced(w.state, sw) && w.pending.is_none()
+        let _ = p.payloads.try_remove(0)
+        assert !vt_fits_queue(c, .Forward, p) && vt_fits_queue(c, .Begin, p)
+        p.at_ms = 633
+        let .Some(ok) = vt_window_admit(mut w, 7, 633, 633) else { assert false; return }
+        assert vt_commit(mut c, mut seat, mut w, me, ok, p, 650) == .Replaced
+        assert c.paced_bytes == limit
+        let .Some(bad) = vt_window_admit(mut w, 7, 666, 666) else { assert false; return }
+        p.at_ms = 666
+        p.keyframe = false
+        p.payloads = [[7]]
+        if mode != 0 { p.previous_ms = .Some(633) }
+        if mode == 1 { p.viewers = [] }
+        if mode == 2 { p.viewers.push(rt_viewer(2, 5)) }
+        assert vt_commit(mut c, mut seat, mut w, me, bad, p, 674) == .Refused
+        assert c.paced.is_empty() && c.wished() && !vt_switch_paced(w.state, ok)
+        let .Some(after) = vt_window_admit(mut w, 7, 700, 700) else { assert false; return }
+        p.at_ms = 700
+        p.viewers = [rt_viewer(1, 5)]
+        p.previous_ms = .Some(666)
+        assert vt_commit(mut c, mut seat, mut w, me, after, p, 705) == .Obsolete
+    }
+}
+
+priv fn vt_trial_feedback(mut c: GuestCall) needs { std.test.Asserts } {
+    let seat = ReturnSeat.new(.H264)
+    let w = VtWindow {}
+    assert vt_revoke(mut c, mut seat, mut w, 1, 100)
+    let key = vt_test_key()
+    seat.follow(.Some(key))
+    let .Some(sw) = vt_window_admit(mut w, 0, 100, 100) else { assert false; return }
+    let p = ReturnPicture { key, at_ms: 100, keyframe: true, viewers: [rt_viewer(1, 5)], payloads: [[1], [2]] }
+    assert vt_commit(mut c, mut seat, mut w, rt_media(1, 5), sw, p, 102) == .Replaced
+    c.paced_at = 1
+    c.paced_bytes = 1
+    assert vt_switch_start(mut w.state, 1, 3)
+    let .Some(hw) = vt_window_admit(mut w, 3, 133, 133) else { assert false; return }
+    assert vt_window_trial(mut w, hw, true, 150) == .Begin
+    c.wish = true
+    assert vt_feedback(mut c, mut seat, mut w, 151)
+    assert !vt_feedback(mut c, mut seat, mut w, 152)
+    assert !vt_switch_paced(w.state, sw) && c.paced.is_empty()
+    p.at_ms = 133
+    assert vt_commit(mut c, mut seat, mut w, rt_media(1, 5), hw, p, 153) == .Obsolete
+    let .Some(fresh) = vt_window_admit(mut w, 3, 633, 633) else { assert false; return }
+    assert fresh.force
+    p.at_ms = 633
+    assert vt_commit(mut c, mut seat, mut w, rt_media(1, 5), fresh, p, 645) == .Replaced
+    assert !vt_revoke(mut c, mut seat, mut w, 1, 646) && c.paced.len() == 2
+    assert vt_revoke(mut c, mut seat, mut w, 2, 647) && c.paced.is_empty()
+    assert !vt_switch_paced(w.state, fresh)
+}
+
+test "FMVT commit: failed candidate leaves partially paced software intact" {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        let (_, token) = gd_join(lobby, "Ana")?
+        let _ = GuestRtc.offer(token, vt_offer_text(VT_FMTP), "192.0.2.1")?
+        let room = RtcRoom.new()
+        let _ = room.step(rtc_now())
+        vt_trial_queue(mut room.seats[0].call)
+        vt_trial_bounds(mut room.seats[0].call)
+        vt_trial_feedback(mut room.seats[0].call)
+        let _ = room.close(rtc_now())
+    } } } }
+}

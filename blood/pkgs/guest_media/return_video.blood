@@ -73,7 +73,7 @@ priv fn return_packets(mut e: ReturnEncoder, id: u64, now_ms: u64) -> Vec<Return
         }
         let .Some(mark) = e.marks.try_remove(0) else { break }
         let payloads = freemix.network.rtp_vp8_payloads(bytes.view_of(), freemix.network.WEBRTC_MAX_PAYLOAD_BYTES)
-        out.push(ReturnPicture { key: e.key, at_ms: mark.at_ms, keyframe, payloads: move payloads, viewers: move mark.viewers })
+        out.push(ReturnPicture { key: e.key, at_ms: mark.at_ms, keyframe, payloads: move payloads, viewers: move mark.viewers, ticket: mark.ticket, route_epoch: mark.route_epoch })
     }
     out
 }

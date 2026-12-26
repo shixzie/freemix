@@ -1,0 +1,93 @@
+namespace freemix.guest_media
+
+priv struct VtRoute {
+    epoch: u64 = 0
+    delivery: Option<VtDelivery> = .None
+    retry_ms: u64 = 0
+}
+
+priv fn vt_live(s: RtcSeat) -> Option<VtAgreement> needs { GuestRtc } {
+    if s.back.len() != 1 || !s.call.connected() || s.call.ended().is_some() { return .None }
+    let .Some(key) = s.back[0].wanted() else { return .None }
+    if key.codec != .H264 || key.source != .Program || key.step != RETURN_LADDER[5] { return .None }
+    let .Ok(view) = try GuestRtc.view(s.token, false, false) else { return .None }
+    let viewer = ReturnViewer { guest: s.media.guest, generation: s.media.generation, term: s.media.return_video_term }
+    vt_current(s, view, viewer, key)
+}
+
+priv fn vt_room_close(mut route: VtRoute, mut s: RtcSeat, now: u64) needs { VtDesk, GuestReturns } {
+    let .Some(old) = route.delivery.take() else { return }
+    let d = move old
+    route.epoch += 1
+    VtDesk.revoke(route.epoch)
+    route.retry_ms = now + 5000
+    if !s.call.device_route { return }
+    s.software_since = route.epoch
+    s.call.device_route = false
+    call_forget(mut s.call)
+    for seat in mut s.back {
+        let _ = vt_revoke(mut s.call, mut seat, mut d.window, route.epoch, now)
+        if seat.wanted() is .Some(key) { GuestReturns.keyframe(key) }
+    }
+}
+
+priv fn vt_room_owns(route: VtRoute, s: RtcSeat) -> bool {
+    route.delivery is .Some(d) && d.agreement.viewer.guest == s.media.guest
+}
+
+priv fn vt_room_turn(mut route: VtRoute, mut s: RtcSeat, pictures: [ReturnPicture], now: u64) -> bool
+    needs { VtDesk, GuestReturns, GuestRtc } {
+    if !VtDesk.enabled() { return false }
+    if route.delivery.is_none() {
+        if now < route.retry_ms { return false }
+        let .Some(a) = vt_live(s) else { return false }
+        if !a.matches_output(GuestReturns.canvas()) || !VtDesk.prepared(a.viewer) { return false }
+        route.epoch += 1
+        route.delivery = VtDesk.open(a, VtOwnerId { epoch: route.epoch, generation: route.epoch })
+        if route.delivery.is_none() { route.retry_ms = now + 5000; return false }
+    }
+    if !vt_room_owns(route, s) { return false }
+    let live = vt_live(s)
+    if !s.call.device_route && !vt_room_ready(mut route, mut s, live, now) { return false }
+    let .Some(active) = route.delivery.take() else { return false }
+    let d = move active
+    let ok = s.back.len() == 1 && vt_delivery_turn(mut d, live, mut s.call, mut s.back[0], s.media, pictures, now)
+    route.delivery = .Some(move d)
+    if !ok { vt_room_close(mut route, mut s, now) }
+    true
+}
+
+// Keep ordinary delivery intact during startup, including a missing helper,
+// unsupported library or failed hardware allocation. Adopt the existing
+// software chain only after all its earlier fragments have gone out.
+priv fn vt_room_ready(mut route: VtRoute, mut s: RtcSeat, live: Option<VtAgreement>, now: u64) -> bool
+    needs { VtDesk, GuestReturns } {
+    let .Some(active) = route.delivery.take() else { return false }
+    let d = move active
+    let valid = live == .Some(d.agreement.clone()) && s.back.len() == 1 && VtDesk.sync(d)
+    let ready = valid && VtDesk.ready(d) && s.call.paced.is_empty() && !s.call.wish &&
+        s.back[0].whole && s.back[0].shown() == .Some(d.agreement.key) && s.back[0].draw_epoch == route.epoch
+    if ready {
+        vt_switch_break(mut d.window.state.hardware)
+        d.window.state.software.broken = false
+        d.window.state.first_ms = s.back[0].draw_ms
+        d.window.state.last_ms = .Some(s.back[0].draw_ms)
+        s.call.device_route = true
+    }
+    route.delivery = .Some(move d)
+    if !valid { vt_room_close(mut route, mut s, now) }
+    ready
+}
+
+priv fn vt_room_guard(mut route: VtRoute, mut s: RtcSeat, now: u64) needs { VtDesk, GuestReturns, GuestRtc } {
+    if !s.call.device_route || !vt_room_owns(route, s) { return }
+    let live = vt_live(s)
+    let .Some(active) = route.delivery.take() else { return }
+    let d = move active
+    let valid = live == .Some(d.agreement.clone()) && d.agreement.matches_output(GuestReturns.canvas())
+    if !vt_tail_valid(s.call, d.window.state) { s.call.wish = true }
+    if valid && vt_feedback(mut s.call, mut s.back[0], mut d.window, now) { GuestReturns.keyframe(d.agreement.key) }
+    let keep = valid && VtDesk.sync(d)
+    route.delivery = .Some(move d)
+    if !keep { vt_room_close(mut route, mut s, now) }
+}

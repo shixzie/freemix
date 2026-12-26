@@ -1,0 +1,127 @@
+namespace freemix.guest_media
+
+priv fn vt_desks(desk: ReturnDesk) needs { std.test.Asserts } {
+    let a = vr_agreement()
+    let route = desk.state.with { mut b => vt_transit_route(mut b, 1, 8, .Some(a.clone())) }
+    assert route
+    provide { GuestReturns.On(desk) } {
+        GuestReturns.watch([a.key], [a.viewer.guest])
+    }
+    provide { GuestReturns.Beside(desk) } {
+        GuestReturns.watch([a.key], [a.viewer.guest])
+        let ask = desk.asks(1280, 720, 1000)
+        GuestReturns.device_draw(vt_draw_sample(ask.draw[0].ticket, 0, 1000))
+        assert GuestReturns.take().is_empty()
+    }
+    let empty = desk.state.with { b => b.transit.waiting.is_none() }
+    assert empty
+    provide { GuestReturns.On(desk) } {
+        let ticket = desk.state.with { b => b.vt.issued }
+        assert desk.offer(vt_draw_sample(ticket, 0, 1000))
+        let .Some(d) = GuestReturns.next(0) else { assert false; return }
+        GuestReturns.device_draw(move d)
+        assert GuestReturns.take().is_empty()
+    }
+    let admitted = desk.state.with { mut b =>
+        let w = VtWindow {}
+        let _ = vt_switch_route(mut w.state, 1)
+        let _ = vt_switch_start(mut w.state, 1, 8)
+        vt_transit_admit(mut b, mut w, a, 1000)
+    }
+    let .Some(input) = vt_transit_pull(desk.state, 1, 8) else { assert false; return }
+    assert admitted == .Some(input.mark) && input.draw.rgba.len() == 3_686_400
+    assert vt_transit_send(desk.state, 1, 8, vr_idr(1000))
+    provide { GuestReturns.Beside(desk) } { assert GuestReturns.take().is_empty() }
+    provide { GuestReturns.On(desk) } { assert GuestReturns.take().is_empty() }
+    let result = desk.state.with { mut b => vt_transit_take(mut b, 1, 8, a) }
+    assert result is .Some(.Packet { draw_ms: 1000, .. })
+}
+
+test "FMVT transit: private desktop return never reaches same-key phone or shared completion queue" {
+    let desk = ReturnDesk.new()
+    defer ReturnDesk.release(move desk)
+    vt_desks(desk)
+}
+
+test "FMVT transit: feedback fences software and hardware before either encoder returns" {
+    let a = vr_agreement()
+    let b = ReturnBoard { keys: [a.key], guests: [a.viewer.guest] }
+    let w = VtWindow {}
+    assert vt_switch_route(mut w.state, 1) && vt_switch_start(mut w.state, 1, 8)
+    assert vt_transit_route(mut b, 1, 8, .Some(a.clone()))
+    assert transit_sample(mut b, 0)
+    let .Some(prior) = b.transit.waiting else { assert false; return }
+    let p = ReturnPicture { key: a.key, at_ms: prior.at_ms, ticket: prior.ticket, keyframe: true,
+        viewers: prior.viewers.clone(), payloads: [[1]] }
+    assert vt_software_mark(w.state, a, p).is_some()
+    let old = w.state.clone()
+    vt_switch_request(mut w.state)
+    assert vt_transit_sync(mut b, w.state) && !vt_transit_sync(mut b, old)
+    assert vt_software_mark(w.state, a, p).is_none()
+    assert vt_transit_admit(mut b, mut w, a, 1002).is_none()
+    assert transit_sample(mut b, 1)
+    let .Some(next) = b.transit.waiting else { assert false; return }
+    p.ticket = next.ticket
+    p.at_ms = next.at_ms
+    assert vt_software_mark(w.state, a, p).is_some()
+    let .Some(mark) = vt_transit_admit(mut b, mut w, a, 1034) else { assert false; return }
+    assert mark.force && vt_switch_picture(mut w.state, mark, true) == .Begin
+    assert vt_software_mark(w.state, a, p).is_none()
+}
+
+priv fn transit_sample(mut b: ReturnBoard, frame: u64) -> bool needs { std.test.Asserts } {
+    let draw = 1000 + frame * 1000 / 30
+    let ask = return_asks(mut b, 1280, 720, draw)
+    assert return_offer(mut b, vt_draw_sample(ask.draw[0].ticket, frame, draw))
+    let .Some(d) = return_next(mut b) else { assert false; return false }
+    vt_transit_offer(mut b, move d)
+}
+
+test "FMVT transit: one waiting draw, four total credits including unread packets, separate from phones" {
+    let a = vr_agreement()
+    let b = ReturnBoard { keys: [a.key], guests: [a.viewer.guest],
+        others: ReturnWatch { keys: [a.key], guests: [a.viewer.guest] } }
+    let w = VtWindow {}
+    assert vt_switch_route(mut w.state, 1) && vt_switch_start(mut w.state, 1, 8)
+    assert vt_transit_route(mut b, 1, 8, .Some(a.clone()))
+    let old = a.clone()
+    old.primary.session_id += 1
+    for i in 0..4 {
+        assert transit_sample(mut b, 2 * i)
+        assert vt_transit_admit(mut b, mut w, old, 1000 + i * 66).is_none()
+        let .Some(mark) = vt_transit_admit(mut b, mut w, a, 1000 + i * 66) else { assert false; return }
+        assert !transit_sample(mut b, 2 * i + 1)
+        assert vt_transit_next(mut b, 1, 7).is_none()
+        let .Some(input) = vt_transit_next(mut b, 1, 8) else { assert false; return }
+        assert input.mark == mark && input.draw.at_ms == mark.draw_ms
+        assert vt_transit_publish(mut b, 1, 8, vr_idr(mark.draw_ms))
+    }
+    assert b.transit.results.len() == 4 && !transit_sample(mut b, 8)
+    assert vt_transit_take(mut b, 1, 8, old).is_none()
+    let .Some(first) = vt_transit_take(mut b, 1, 8, a) else { assert false; return }
+    assert vt_result_time(first) == 1000 && transit_sample(mut b, 9)
+    assert vt_transit_route(mut b, 2, 0, .None)
+    assert b.transit.results.is_empty() && b.transit.waiting.is_none() && b.transit.credits.is_empty()
+    assert vt_transit_route(mut b, 3, 9, .Some(a.clone()))
+    assert !vt_transit_publish(mut b, 1, 8, vr_idr(1000))
+    assert !vt_transit_fail(mut b, 1, 8) && vt_transit_current(b, 3, 9)
+}
+
+test "FMVT transit: duplicate or premature worker output retires only its own generation" {
+    for early in [true, false] {
+        let a = vr_agreement()
+        let b = ReturnBoard { keys: [a.key], guests: [a.viewer.guest] }
+        let w = VtWindow {}
+        assert vt_switch_route(mut w.state, 1) && vt_switch_start(mut w.state, 1, 8)
+        assert vt_transit_route(mut b, 1, 8, .Some(a.clone()))
+        assert transit_sample(mut b, 0)
+        assert vt_transit_admit(mut b, mut w, a, 1000).is_some()
+        if !early {
+            assert vt_transit_next(mut b, 1, 8).is_some()
+            assert vt_transit_publish(mut b, 1, 8, .Full { draw_ms: 1000 })
+        }
+        assert !vt_transit_publish(mut b, 1, 8, vr_idr(1000))
+        assert b.transit.failed && b.transit.results.is_empty() && b.transit.credits.is_empty()
+        assert vt_transit_take(mut b, 1, 8, a).is_none()
+    }
+}

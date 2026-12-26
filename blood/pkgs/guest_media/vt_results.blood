@@ -1,0 +1,97 @@
+namespace freemix.guest_media
+
+// One worker per agreement. All four credits share the original snapshot;
+// a reoffer needs a new generation even if the return key is unchanged.
+priv struct VtResults {
+    generation: u64 = 0
+    epoch: u64 = 0
+    original: Option<VtAgreement> = .None
+    pending: Vec<VtSwitchMark> = []
+    admitted: Option<u64> = .None
+    encoded: Option<u64> = .None
+    last_full: Option<u64> = .None
+}
+
+priv enum VtCompletion {
+    Stale
+    Retired
+    Full(VtSwitchMark)
+    Lost(VtSwitchMark)
+    Picture(VtWindowPicture)
+}
+
+// Keep the generation watermark even after abort or protocol failure.
+priv fn vt_results_retire(mut r: VtResults, generation: u64) -> bool {
+    if generation != r.generation || r.original.is_none() { return false }
+    r = VtResults { generation }
+    true
+}
+
+// Record only Queued draws. Local Full has no reply and goes directly
+// to vt_window_full. A failed registration after Queued requires abort.
+priv fn vt_results_queue(mut r: VtResults, mark: VtSwitchMark, agreement: VtAgreement) -> bool {
+    if mark.epoch == 0 || mark.draw_ms > 900_000_000_000_000 || r.pending.len() >= FMVT_WINDOW { return false }
+    if r.original is .Some(original) {
+        if mark.generation != r.generation || mark.epoch != r.epoch || agreement != original { return false }
+    } else {
+        if mark.generation <= r.generation || !agreement.matches_output((1280, 720)) { return false }
+        if !vt_pair(agreement.primary, agreement.primary.offer_mid, agreement.primary.offered.payload_type) { return false }
+        r.generation = mark.generation
+        r.epoch = mark.epoch
+        r.original = .Some(agreement.clone())
+    }
+    if r.admitted is .Some(last) {
+        if mark.draw_ms <= last { return false }
+    }
+    r.admitted = .Some(mark.draw_ms)
+    r.pending.push(mark)
+    true
+}
+
+// Worker Full acknowledgements are ordered among themselves but can pass
+// delayed packets. Only a Packet consumes the head of the encoded chain.
+priv fn vt_results_full(mut r: VtResults, draw: u64) -> Option<VtSwitchMark> {
+    if r.last_full is .Some(last) && draw <= last { return .None }
+    for i in 0..r.pending.len() {
+        if r.pending[i].draw_ms == draw {
+            r.last_full = .Some(draw)
+            return r.pending.try_remove(i)
+        }
+    }
+    .None
+}
+
+priv fn vt_results_packet(mut r: VtResults, mark: VtSwitchMark, live: Option<VtAgreement>,
+    keyframe: bool, bytes: [u8]) -> VtCompletion {
+    // Even an undeliverable packet is the next delta's predecessor.
+    let previous_ms = r.encoded
+    r.encoded = .Some(mark.draw_ms)
+    if live != r.original || (!keyframe && (mark.force || previous_ms.is_none())) { return .Lost(mark) }
+    let .Some(a) = r.original else { return .Lost(mark) }
+    let .Some(parts) = vt_outgoing(a.primary.answered, mark.draw_ms, keyframe, bytes) else { return .Lost(mark) }
+    let payloads: Vec<Vec<u8>> = []
+    for part in move parts { payloads.push(move part.payload) }
+    let picture = ReturnPicture {
+        key: a.key, at_ms: mark.draw_ms, previous_ms, keyframe, payloads: move payloads, viewers: [a.viewer]
+    }
+    .Picture(VtWindowPicture { mark, picture: move picture })
+}
+
+// The owner supplies a fresh room snapshot and the generation used to
+// poll. Report Lost to the window; Retired requires revoking the worker.
+// Picture still needs the normal switch and pacer checks at commit.
+priv fn vt_results_take(mut r: VtResults, generation: u64, live: Option<VtAgreement>, result: VtWorkerResult) -> VtCompletion {
+    if generation != r.generation || r.original.is_none() { return .Stale }
+    match result {
+        .Full { draw_ms } => {
+            if vt_results_full(mut r, draw_ms) is .Some(mark) { return .Full(mark) }
+        }
+        .Packet { draw_ms, keyframe, bytes, .. } => {
+            if r.pending.try_remove(0) is .Some(mark) && mark.draw_ms == draw_ms {
+                return vt_results_packet(mut r, mark, live, keyframe, bytes.view_of())
+            }
+        }
+    }
+    let _ = vt_results_retire(mut r, generation)
+    .Retired
+}

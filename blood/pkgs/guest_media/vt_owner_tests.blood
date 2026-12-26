@@ -1,0 +1,74 @@
+namespace freemix.guest_media
+
+priv fn vt_test_done(move state: std.sync.Mutex<ReturnBoard>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn vt_test_board() -> ReturnBoard needs { std.test.Asserts } {
+    let a = vr_agreement()
+    let b = ReturnBoard { keys: [a.key], guests: [a.viewer.guest] }
+    let w = VtWindow {}
+    assert vt_switch_route(mut w.state, 1) && vt_switch_start(mut w.state, 1, 8)
+    assert vt_transit_route(mut b, 1, 8, .Some(a.clone()))
+    assert transit_sample(mut b, 0)
+    assert vt_transit_admit(mut b, mut w, a, 1000).is_some()
+    move b
+}
+
+test "FMVT owner: pump partial writes, deliver a packet and release after revocation" {
+    let script = VtScript { steps: [(0, fmvt_control(3, 0)), (1, fmvt_control(4, 1000)), (1, fmvt_idr(1000, 0))], hang: true, stop_ticks: 2 }
+    provide { std.sys.Clock.Test } { provide { VtSim(move script) } {
+        let state = std.sync.Mutex.new(vt_test_board())
+        defer vt_test_done(move state)
+        let id = VtOwnerId { epoch: 1, generation: 8 }
+        assert vt_owner_wanted(state) == .Some(id)
+        let stream = fmvt_start(.Some("/opt/bin"), 8)?
+        for _ in 0..32 {
+            assert vt_owner_turn(state, id, mut stream)?
+            if (state.with { b => !b.transit.results.is_empty() }) { break }
+        }
+        let result = state.with { mut b => vt_transit_take(mut b, 1, 8, vr_agreement()) }
+        assert result is .Some(.Packet { draw_ms: 1000, keyframe: true, .. })
+        assert VtLog.trace().sent == FMVT_RECORD
+        let replaced = state.with { mut b => vt_transit_route(mut b, 2, 9, .Some(vr_agreement())) }
+        assert replaced && !vt_owner_turn(state, id, mut stream)?
+        vt_owner_fail(state, id)
+        assert vt_owner_wanted(state) == .Some(VtOwnerId { epoch: 2, generation: 9 })
+        assert vt_owner_reap(mut stream, id)?
+        assert VtLog.trace().stops == 1 && VtLog.trace().released == 1
+    } }
+}
+
+test "FMVT owner: premature EOF poisons the route and does not allow a replacement before reap" {
+    provide { std.sys.Clock.Test } { provide { VtSim(VtScript {}) } {
+        let state = std.sync.Mutex.new(vt_test_board())
+        defer vt_test_done(move state)
+        let id = VtOwnerId { epoch: 1, generation: 8 }
+        let stream = fmvt_start(.Some("/opt/bin"), 8)?
+        let fault = vt_owner_turn(state, id, mut stream) catch {
+            VtWorkerFault.Protocol => { vt_owner_fail(state, id); false }
+            _ => { assert false; return }
+        }
+        assert !fault && vt_owner_wanted(state).is_none()
+        assert VtLog.trace().released == 0 && vt_owner_reap(mut stream, id)?
+        assert VtLog.trace().released == 1
+    } }
+}
+
+test "FMVT owner: reject untrusted alpha before writing then retire the generation" {
+    provide { std.sys.Clock.Test } { provide { VtSim(VtScript {}) } {
+        let board = vt_test_board()
+        let .Some(input) = board.transit.ready.take() else { assert false; return }
+        let bad = move input
+        bad.draw.rgba[3] = 254
+        board.transit.ready = .Some(move bad)
+        let state = std.sync.Mutex.new(move board)
+        defer vt_test_done(move state)
+        let id = VtOwnerId { epoch: 1, generation: 8 }
+        let stream = fmvt_start(.Some("/opt/bin"), 8)?
+        assert !vt_owner_turn(state, id, mut stream)?
+        vt_owner_fail(state, id)
+        assert vt_owner_wanted(state).is_none() && VtLog.trace().sent == 0
+        assert vt_owner_reap(mut stream, id)?
+    } }
+}

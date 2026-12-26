@@ -63,6 +63,8 @@ pub struct GuestCall {
     priv shared: bool
     priv forced_ms: Option<u64>
     priv wish: bool
+    priv device_route: bool = false
+    priv paced_mark: Option<VtSwitchMark> = .None
     /// Since when the estimate asks for less, or allows more.
     priv less_ms: Option<u64>
     priv more_ms: Option<u64>
@@ -184,6 +186,7 @@ pub fn GuestCall.cut_picture(mut c: GuestCall) -> () needs { freemix.process.Pro
 }
 
 priv fn call_forget(mut c: GuestCall) {
+    c.paced_mark = .None
     c.paced = []
     c.paced_at = 0
     c.paced_bytes = 0
@@ -329,7 +332,9 @@ priv fn call_step(mut c: GuestCall, now_ms: u64) -> Vec<freemix.network.WebrtcSe
     if c.sees && c.picture_in.len() > 0 {
         for x in call_look(mut c.session, mut c.picture_in[0], mid, now_ms) { sends.push(x.clone()) }
     }
-    if c.takes is .Some(_) { call_paced(mut c, now_ms, lane, mut sends) }
+    // A keyframe request may have arrived in tick(), after the seat
+    // consumed feedback. Do not send an old tail ahead of that request.
+    if c.takes is .Some(_) && !(c.device_route && c.wish) { call_paced(mut c, now_ms, lane, mut sends) }
     if c.picture_out.len() > 0 {
         if c.wish && (c.forced_ms is .None || (c.forced_ms ?? 0) + KEYFRAME_EVERY_MS <= now_ms) {
             c.picture_out[0].force_keyframe()

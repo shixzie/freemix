@@ -1,0 +1,30 @@
+namespace freemix.guest_media
+
+// A replacement clears the entire queue, so every outstanding fragment
+// must belong to the chain of its most recently appended picture.
+priv fn vt_tail_valid(c: GuestCall, state: VtSwitch) -> bool {
+    if c.paced.is_empty() { return true }
+    let .Some(mark) = c.paced_mark else { return false }
+    vt_switch_paced(state, mark)
+}
+
+// Serialized by the RTC owner. Revoke before replacing the agreement, even
+// when the replacement uses an identical key. No tail survives a handover.
+priv fn vt_revoke(mut c: GuestCall, mut seat: ReturnSeat, mut window: VtWindow, epoch: u64, now_ms: u64) -> bool {
+    if !vt_switch_route(mut window.state, epoch) { return false }
+    vt_window_tick(mut window, now_ms)
+    call_forget(mut c)
+    seat.broken()
+    true
+}
+
+// Consume feedback before pacing and after every send pass. A true return
+// means the owner must also request a keyframe from the warm software row.
+priv fn vt_feedback(mut c: GuestCall, mut seat: ReturnSeat, mut window: VtWindow, now_ms: u64) -> bool {
+    if !c.wished() { return false }
+    vt_switch_request(mut window.state)
+    vt_window_tick(mut window, now_ms)
+    call_forget(mut c)
+    seat.broken()
+    true
+}
