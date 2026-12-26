@@ -347,14 +347,6 @@ def fader(d, a):
     return at, behind
 
 
-def level(piece, hz, giving):
-    """The tone's peak and the pitch it was measured at. FOR AS LONG AS the daemon gives delay back by running an input's sound
-    one percent fast, and only while its statistics say that it does, the pitch may be up to 1.5 % off. This allowance goes
-    when the sound keeps its pitch (f-source's sound repair); without a give-back the tone is measured at its own pitch alone."""
-    near = [hz * (1 + i / 1000) for i in range(-15, 16)] if giving else [hz]
-    return max((rx.tone(piece, x), x) for x in near)
-
-
 def judge(path, moved, behind, witnesses, live, queues):
     pictures = rx.pictures(path)
     numbers = [p[1] if p else None for p in pictures]
@@ -389,17 +381,12 @@ def judge(path, moved, behind, witnesses, live, queues):
     target = (moved - rx.START) * rx.FPS
     at = min((i for i, n in enumerate(numbers) if n is not None), key=lambda i: abs(numbers[i] - target))
     sound = rx.sound(path)
-    said = []
-    for sec in (-1.5, 1.5):
-        start = int((at / rx.FPS + sec - behind / rx.FPS) * 48000)
-        # Statistics are read once a second and up to a second old.
-        giving = max((n[101] for t, n in queues.giving if moved + sec - 1 <= t <= moved + sec + 1.5), default=0)
-        said.append((*level(sound[start:start + 24000], rx.CAMS[101], giving), giving))
-    (loud, high, before), (low, high2, after) = said
+    giving = max((n[101] for t, n in queues.giving if moved - 2.5 <= t <= moved + 3), default=0)
+    part = lambda sec: rx.tone(sound[int((at / rx.FPS + sec) * 48000):int((at / rx.FPS + sec + 0.5) * 48000)], rx.CAMS[101])
+    loud, low = part(-1.5 - behind / rx.FPS), part(1.5 - behind / rx.FPS)
     ratio = low / max(loud, 1e-9)
     media("the camera's tone in the recording is 12 dB lower after the agent's move", loud > 0.05 and 0.237 < ratio < 0.266,
-          f"camera {behind} pictures late; {loud:.4f} before, {low:.4f} after, {ratio:.4f} times; 12 dB is 0.2512; measured at {high:.1f} and {high2:.1f} Hz, "
-          f"the daemon was giving back {before} and {after} pictures", witnesses, live, moved + 3)
+          f"camera {behind} pictures late; {loud:.4f} before, {low:.4f} after, {ratio:.4f} times; 12 dB is 0.2512; the daemon was giving back up to {giving} pictures", witnesses, live, moved + 3)
 
 
 def main():

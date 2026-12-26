@@ -1,0 +1,120 @@
+namespace freemix.live_source
+
+// Shortens the sound of a stream without changing its pitch. A piece is cut out where the wave after it goes on like the
+// wave before it, a whole number of periods of a tone or a pause of speech, and the two ends are blended over 10 ms. The
+// length is chosen once for all channels, from all of them together, so they stay in step to the sample.
+
+/// The two ends are blended over this many samples: 10 ms.
+priv const BLEND: u64 = 480
+/// The shortest and the longest piece that goes at once: 5 and 30 ms, more than a period of the lowest string of a bass.
+priv const CUT_LEAST: u64 = 240
+priv const CUT_MOST: u64 = 1440
+/// How far beyond a whole tick the sound may get ahead: 5 ms.
+priv const CUT_OVER: i64 = 240
+/// Ticks between two pieces, and between two searches for one.
+priv const CUT_APART: u64 = 8
+priv const CUT_EVERY: u64 = 4
+/// How alike the ends must be at first, and ticks until any will do. Sound that never repeats, like noise, waits for these.
+priv const ALIKE: f32 = 0.98
+priv const ALIKE_TICKS: f32 = 60.0
+/// Below this mean square, -60 dB, one silence is as good as another.
+priv const HUSH: f32 = 0.000001
+/// The search first looks at means of this many samples.
+priv const COARSE: u64 = 4
+
+/// `length` samples to leave out, and how alike the sound is on both sides: 1 for a wave that repeats itself.
+@derive(Copy)
+priv struct Cut {
+    length: u64
+    alike: f32
+}
+
+/// How alike `count` frames of `x` are to those `lag` frames later, over all channels.
+priv fn likeness(x: [f32], width: u64, lag: u64, count: u64) -> f32 {
+    let (both, first, second) = (0.0f32, 0.0f32, 0.0f32)
+    let off = lag * width
+    for i in 0..count * width {
+        let a = x[i]
+        let b = x[i + off]
+        both += a * b
+        first += a * a
+        second += b * b
+    }
+    if first + second < HUSH * 2.0 * (count * width).to_f32() { return 1.0 }
+    both / std.f32.sqrt(first * second + 0.000000000001)
+}
+
+/// The first `count` frames of the queue.
+priv fn front(s: Source, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count * bus_width(s.spec))
+    for i in 0..count * bus_width(s.spec) { out.push(queued_sample(s.sound, i)) }
+    out
+}
+
+/// The best length from `CUT_LEAST` to `most` frames; `x` holds `most + blend` of them. Of two alike the longer, which
+/// makes for fewer cuts.
+priv fn best_cut(x: [f32], width: u64, most: u64, blend: u64) -> Cut {
+    let rough: Vec<f32> = Vec.with_capacity(x.len() / COARSE)
+    for i in 0..x.len() / width / COARSE {
+        for c in 0..width {
+            let sum: f32 = 0.0
+            for k in 0..COARSE { sum += x[(i * COARSE + k) * width + c] }
+            rough.push(sum / COARSE.to_f32())
+        }
+    }
+    let (near, score) = (CUT_LEAST, -9.0f32)
+    for lag in CUT_LEAST / COARSE..most / COARSE + 1 {
+        let now = likeness(rough, width, lag, blend / COARSE) + 0.02 * lag.to_f32() / (CUT_MOST / COARSE).to_f32()
+        if now > score { near = lag * COARSE; score = now }
+    }
+    let best = Cut { length: near, alike: -9.0 }
+    for lag in std.num.max<u64>(near - COARSE, CUT_LEAST)..std.num.min<u64>(near + COARSE, most) + 1 {
+        let now = likeness(x, width, lag, blend)
+        if now > best.alike { best = Cut { length: lag, alike: now } }
+    }
+    best
+}
+
+/// A piece to cut out of a tick of `n` samples, if there is a good one or it has waited long enough.
+priv fn find_cut(mut s: Source, n: u64) -> Option<Cut> {
+    if s.burst.still < CUT_APART || s.burst.still % CUT_EVERY != 0 { return .None }
+    let blend = std.num.min<u64>(BLEND, n)
+    let spare = std.num.max<i64>(tick_sound(s).to_i64() + CUT_OVER - ahead(s), 0).to_u64()
+    let most = std.num.min<u64>(std.num.min<u64>(CUT_MOST, spare), held(s).saturating_sub(std.num.max<u64>(n, blend)))
+    if most < CUT_LEAST || blend < COARSE { return .None }
+    let best = best_cut(front(s, most + blend), bus_width(s.spec), most, blend)
+    if best.alike < ALIKE - (s.burst.still - CUT_APART).to_f32() / ALIKE_TICKS { return .None }
+    s.burst.still = 0
+    .Some(best)
+}
+
+/// Takes `n` samples and leaves out the piece. The blend keeps the loudness, also of ends that are not alike.
+priv fn cut_sound(mut s: Source, n: u64, cut: Cut) -> Vec<f32> {
+    let width = bus_width(s.spec)
+    let blend = std.num.min<u64>(BLEND, n)
+    let apart = 1.0 - std.num.clamp<f32>(cut.alike, 0.0, 1.0)
+    let out: Vec<f32> = Vec.with_capacity(n * width)
+    for i in 0..n {
+        let to = if i < blend { (i.to_f32() + 0.5) / blend.to_f32() } else { 1.0 }
+        let gain = 1.0 / std.f32.sqrt(1.0 - 2.0 * to * (1.0 - to) * apart)
+        for c in 0..width {
+            let next = queued_sample(s.sound, (i + cut.length) * width + c)
+            out.push(if i < blend { (queued_sample(s.sound, i * width + c) * (1.0 - to) + next * to) * gain } else { next })
+        }
+    }
+    s.sound.consume((n + cut.length) * width * 4)
+    s.samples_out += n + cut.length
+    if !has_video(s) { s.burst.lone += cut.length.to_i64() }
+    out
+}
+
+priv fn next_sound(mut s: Source, n: u64, cut: Option<Cut>) -> Vec<f32> {
+    if cut is .Some(c) { cut_sound(mut s, n, c) } else { take_sound(mut s, n) }
+}
+
+/// Sample `at` of the queue; NaN and infinity become silence.
+@inline(always)
+priv fn queued_sample(sound: [u8], at: u64) -> f32 {
+    let bits = std.bytes.load_u32_le(sound, at * 4)
+    if bits & 0x7f80_0000 == 0x7f80_0000 { 0.0 } else { std.f32.from_bits(bits) }
+}

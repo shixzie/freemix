@@ -21,7 +21,7 @@ pub struct InputLook {
     /// does not say.
     pub dropped: Option<u64> = .None
     pub largest: Option<u64> = .None
-    /// Pictures of delay that it is giving back now, with its sound one percent fast.
+    /// Pictures of delay that it is giving back now.
     pub giving: Option<u64> = .None
 }
 
@@ -37,7 +37,7 @@ pub struct InputPace {
     /// Since the input is followed. See `InputLook`.
     pub dropped: Option<u64> = .None
     pub largest: Option<u64> = .None
-    /// Pictures of delay that it is giving back now, with its sound one percent fast.
+    /// Pictures of delay that it is giving back now.
     pub giving: Option<u64> = .None
 }
 

@@ -7077,9 +7077,9 @@ msgctxt "web.5989fc826a2a"
 msgid "Most frames dropped at once, input"
 msgstr "أكبر عدد من الإطارات أُسقط دفعة واحدة، المدخل"
 
-msgctxt "web.127d76856792"
-msgid "Catching up, frames to go (sound 1% sharp), input"
-msgstr "تعويض التأخير، الإطارات المتبقية (الصوت أحدّ بنسبة 1%)، المدخل"
+msgctxt "web.a5fa6a94a7fd"
+msgid "Catching up, frames to go, input"
+msgstr "تعويض التأخير، الإطارات المتبقية، المدخل"
 
 msgctxt "web.c318507e98c5"
 msgid "Without a new picture in the last 10 s, input"

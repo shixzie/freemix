@@ -1,0 +1,133 @@
+namespace freemix.live_source
+
+/// What `sound` becomes while a second of backlog is given back: `width` channels, and how many pictures went.
+priv fn splice_run(sound: [f32], width: u64, discrete: bool) -> (Vec<f32>, u64) fails { SourceError } {
+    let s = Source { id: 1, spec: SourceSpec { input: .Url("srt://h:1"), video: .Some(SMALL), audio: true,
+        audio_channels: if discrete { .Discrete { channels: width } } else { .Stereo } }, repeat: false, paused: false, probes: Map.new() }
+    s.stage = .Running
+    s.burst.spare = std.u64.MAX
+    s.burst.begun = true
+    assert bus_width(s.spec) == width
+    let out: Vec<f32> = []
+    let (at, tick) = (0u64, 1920 * width)
+    while at + tick <= sound.len() {
+        s.frames.push(Vec.zeroed_u8(frame_bytes(s.spec)))
+        for i in at..at + tick {
+            let bits = std.f32.to_bits(sound[i])
+            for b in 0..4u64 { s.sound.push(((bits >> (b * 8).to_u32()) & 255).to_u8()) }
+        }
+        at += tick
+        while s.frames.len() > run_places(s) && !widen(mut s) { drop_tick(mut s) }
+        if at <= 30 * tick { continue }
+        let block = read_tick(mut s, 1920)?
+        if block.take_sound() is .Some(got) { for v in got.samples { out.push(v) } }
+        assert ahead(s) >= -960 && ahead(s) <= 2160
+    }
+    (move out, s.burst.lost)
+}
+
+/// How strong `hz` is in one channel from frame `from`, over eight seconds. A pitch one cent off reads far lower.
+priv fn splice_level(x: [f32], width: u64, channel: u64, hz: f64, from: u64) -> f64 {
+    let (re, im) = (0.0f64, 0.0f64)
+    let count: u64 = 384_000
+    for i in 0..count {
+        let v = x[(from + i) * width + channel].to_f64()
+        let turn = i.to_f64() * hz * 6.283_185_307_179_586 / 48000.0
+        re += v * std.f64.cos(turn)
+        im += v * std.f64.sin(turn)
+    }
+    2.0 * std.f64.sqrt(re * re + im * im) / count.to_f64()
+}
+
+/// The largest step from one sample of a channel to the next.
+priv fn splice_step(x: [f32], width: u64) -> f32 {
+    let most: f32 = 0.0
+    for i in width..x.len() { most = std.num.max<f32>(most, std.f32.abs(x[i] - x[i - width])) }
+    most
+}
+
+test "splice: a tone, a chord and a bass note keep their pitch and level while delay goes back, without a click" {
+    for parts in [[440.0f64].to_vec(), [220.0f64, 277.18, 329.63, 440.0].to_vec(), [41.2f64, 82.4].to_vec()] {
+        let level = 0.4 / parts.len().to_f64()
+        let sound: Vec<f32> = Vec.with_capacity(30 * 48000 * 2)
+        for i in 0..30u64 * 48000 {
+            for c in 0..2u64 {
+                let v = 0.0f64
+                for k in 0..parts.len() { v += level * std.f64.sin(i.to_f64() * parts[k] * 6.283_185_307_179_586 / 48000.0 + (c * (k + 1)).to_f64()) }
+                sound.push(v.to_f32())
+            }
+        }
+        let (out, lost) = splice_run(sound, 2, false)?
+        assert lost >= 3
+        // Eight seconds from the sixteenth on are given back all the while.
+        for hz in parts { for c in 0..2u64 {
+            let got = splice_level(out, 2, c, hz, 16 * 48000)
+            let off = splice_level(out, 2, c, hz * 1.000_577_8, 16 * 48000)
+            assert got > level * 0.97 && got < level * 1.03 && got > off
+        } }
+        assert splice_step(out, 2) <= splice_step(sound, 2) * 1.02
+    }
+}
+
+/// Pulses of a gliding voice through two resonances, in syllables with pauses, and a little hiss.
+priv fn splice_speech(seconds: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let (phase, a1, a2, b1, b2, seed) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 7u64)
+    for i in 0..seconds * 48000 {
+        let t = i.to_f64() / 48000.0
+        phase += (130.0 + 35.0 * std.f64.sin(2.5 * t) + 10.0 * std.f64.sin(14.0 * t)) / 48000.0
+        let pulse = 0.0f64
+        if phase >= 1.0 { phase -= 1.0; pulse = 0.02 }
+        // 650 and 1,200 Hz, 90 and 120 Hz wide.
+        let a = pulse + 1.981_08 * a1 - 0.988_29 * a2
+        a2 = a1
+        a1 = a
+        let b = a * 0.1 + 1.959_87 * b1 - 0.984_41 * b2
+        b2 = b1
+        b1 = b
+        let open = std.num.clamp<f64>(1.6 * std.f64.sin(19.5 * t), 0.0, 1.0)
+        seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+        out.push((b * open + (seed.to_f64() / 2_147_483_648.0 - 0.5) * 0.001).to_f32())
+    }
+    out
+}
+
+test "splice: speech has no click, and every channel of a stream is cut at the same sample" {
+    let voice = splice_speech(32)
+    let wide: Vec<f32> = Vec.with_capacity(voice.len() * 6)
+    for i in 0..voice.len() {
+        // The voice, the same, the same upside down, silence, half of it, and a tone of its own.
+        wide.push(voice[i]); wide.push(voice[i]); wide.push(0.0 - voice[i]); wide.push(0.0); wide.push(voice[i] * 0.5)
+        wide.push((0.05 * std.f64.sin(i.to_f64() * 0.08)).to_f32())
+    }
+    let (out, lost) = splice_run(wide, 6, true)?
+    assert lost >= 3
+    for i in 0..out.len() / 6 {
+        assert out[i * 6 + 1] == out[i * 6] && out[i * 6 + 2] == 0.0 - out[i * 6] && out[i * 6 + 3] == 0.0 && out[i * 6 + 4] == out[i * 6] * 0.5
+    }
+    let stereo: Vec<f32> = []
+    for v in voice { stereo.push(v); stereo.push(v * 0.7) }
+    let (said, gone) = splice_run(stereo, 2, false)?
+    assert gone >= 3 && splice_step(said, 2) <= splice_step(stereo, 2) * 1.02
+}
+
+test "splice: noise, which never repeats, is cut as loud as it is, and silence at once" {
+    let noise: Vec<f32> = []
+    let seed: u64 = 11
+    for _ in 0..32u64 * 48000 * 2 {
+        seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+        noise.push((seed.to_f64() / 2_147_483_648.0 - 0.5).to_f32())
+    }
+    let (out, lost) = splice_run(noise, 2, false)?
+    assert lost >= 3
+    let least = 9.0f64
+    for i in 0..out.len() / 960 {
+        let sum = 0.0f64
+        for k in 0..960u64 { let v = out[i * 960 + k].to_f64(); sum += v * v }
+        least = std.num.min<f64>(least, sum / 960.0)
+    }
+    // The mean square is 1/12; no 10 ms are 2 dB below it.
+    assert least > 0.0525
+    let (still, went) = splice_run(Vec.filled(32 * 48000 * 2, 0.0f32), 2, false)?
+    assert went >= 3 && !(still.any { v => v != 0.0 })
+}
