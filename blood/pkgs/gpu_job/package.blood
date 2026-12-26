@@ -1,0 +1,8 @@
+Package {
+    name: "freemix.gpu_job"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.picture_ring", allow_ffi: true }
+        Dep { name: "freemix.compositor" }
+    ]
+}

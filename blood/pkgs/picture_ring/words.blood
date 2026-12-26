@@ -1,0 +1,201 @@
+namespace freemix.picture_ring
+
+// What travels over the pipes beside the pictures. Little endian, fixed sizes, nothing optional.
+
+pub const MOST_PICTURES: u64 = 4
+priv const MOST_SIDE: u32 = 16_384
+/// Every picture starts at a multiple of this: a cache line, and what storage buffers ask for.
+priv const ALIGNED: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum PixelFormat { Rgba8, Nv12, P010, RgbaF16, Bgra8 }
+
+@derive(Copy, Eq, Show)
+pub enum Alpha {
+    Straight
+    Premultiplied
+    /// The picture has none. Where the format has a place for it, what stands there means nothing.
+    Opaque
+}
+
+/// Rows run from the top. `stride` is the bytes from one row to the next, of the first plane; the colour plane of
+/// Nv12 and P010 follows it with the same stride.
+@derive(Copy, Eq, Show)
+pub struct Form {
+    pub format: PixelFormat
+    pub width: u32
+    pub height: u32
+    pub stride: u32
+    pub alpha: Alpha
+}
+
+/// What a picture is for. Its owner makes these up; a helper only repeats them.
+@derive(Copy, Eq, Show)
+pub struct Tag {
+    /// Never used twice in one ring.
+    pub request: u64
+    pub frame: u64
+    pub layer: u64
+    /// Changes with the size, the chain of effects or the show. An answer of another generation is thrown away.
+    pub generation: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Placed {
+    pub form: Form
+    /// Bytes from the start of the area.
+    pub offset: u64
+}
+
+/// Work for the helper. What to do with the pictures is each helper's own part of the message, after this one.
+@derive(Eq, Show)
+pub struct Order {
+    pub tag: Tag
+    pub slot: u32
+    /// The owner holds no earlier picture of this ring, so only a whole answer is of use.
+    pub fresh: bool
+    pub pictures: Vec<Placed>
+    pub answer: Placed
+}
+
+@derive(Copy, Eq, Show)
+pub struct Answer {
+    pub request: u64
+    pub slot: u32
+    /// Of the rows below, tightly together. `None` says that the helper could not do it and that the slot is free again.
+    pub sum: Option<u64>
+    /// Zero for a whole picture. Otherwise the request whose answer this one changes: only `rows` rows from `first` on
+    /// are new, and only those are in the slot, in their place.
+    pub base: u64 = 0
+    pub first: u32 = 0
+    pub rows: u32 = 0
+}
+
+pub fn row_bytes(format: PixelFormat, width: u32) -> u64 {
+    let w = width.to_u64()
+    match format { .Rgba8 | .Bgra8 => w * 4, .Nv12 => (w + 1) / 2 * 2, .P010 => (w + 1) / 2 * 4, .RgbaF16 => w * 8 }
+}
+
+/// A form without gaps between the rows.
+pub fn tight(format: PixelFormat, width: u32, height: u32, alpha: Alpha = .Straight) -> Form {
+    Form { format, width, height, stride: row_bytes(format, width).to_u32(), alpha }
+}
+
+pub fn Form.bytes(f: Form) -> u64 {
+    let rows = f.height.to_u64()
+    f.stride.to_u64() * (match f.format { .Rgba8 | .Bgra8 | .RgbaF16 => rows, .Nv12 | .P010 => rows + (rows + 1) / 2 })
+}
+
+priv fn check_form(f: Form) fails { RingFailure } {
+    if f.width == 0 || f.height == 0 || f.width > MOST_SIDE || f.height > MOST_SIDE || f.stride.to_u64() < row_bytes(f.format, f.width) || f.stride > MOST_SIDE * 8 {
+        fail RingFailure.Invalid { detail: "a picture of ${f.width}x${f.height} with ${f.stride} bytes to a row" }
+    }
+}
+
+pub fn aligned(bytes: u64) -> u64 { (bytes + ALIGNED - 1) / ALIGNED * ALIGNED }
+
+/// Of every byte, in order-dependent words, so that a row in the wrong place shows. No protection against a helper that
+/// wants to deceive: it could send wrong pixels with the right sum just as well.
+@overflow(wrap)
+pub fn picture_sum(bytes: [u8]) -> u64 {
+    let a: u64 = bytes.len()
+    let b: u64 = 0
+    let whole = bytes.len() / 8 * 8
+    let i: u64 = 0
+    while i < whole {
+        a = a + std.bytes.load_u64_le(bytes, i)
+        b = b + a
+        i += 8
+    }
+    while i < bytes.len() {
+        a = a + bytes[i].to_u64()
+        b = b + a
+        i += 1
+    }
+    a ^ (b << 1) ^ (b >> 63)
+}
+
+priv const PLACED_BYTES: u64 = 24
+/// The size of an order, whatever is in it.
+pub const ORDER_BYTES: u64 = 40 + PLACED_BYTES * (MOST_PICTURES + 1)
+pub const ANSWER_BYTES: u64 = 40
+
+priv fn put_placed(mut out: Vec<u8>, p: Placed) {
+    out.push(match p.form.format { .Rgba8 => 1, .Nv12 => 2, .P010 => 3, .RgbaF16 => 4, .Bgra8 => 5 })
+    out.push(match p.form.alpha { .Straight => 1, .Premultiplied => 2, .Opaque => 3 })
+    out.push_u16_le(0)
+    out.push_u32_le(p.form.width)
+    out.push_u32_le(p.form.height)
+    out.push_u32_le(p.form.stride)
+    out.push_u64_le(p.offset)
+}
+
+priv fn read_placed(bytes: [u8], at: u64) -> Placed fails { RingFailure } {
+    let format: PixelFormat = match bytes[at] {
+        1 => .Rgba8, 2 => .Nv12, 3 => .P010, 4 => .RgbaF16, 5 => .Bgra8,
+        _ => fail RingFailure.Broken { detail: "an unknown format" }
+    }
+    let alpha: Alpha = match bytes[at + 1] { 1 => .Straight, 2 => .Premultiplied, 3 => .Opaque, _ => fail RingFailure.Broken { detail: "an unknown alpha" } }
+    let form = Form {
+        format, alpha, width: std.bytes.load_u32_le(bytes, at + 4), height: std.bytes.load_u32_le(bytes, at + 8),
+        stride: std.bytes.load_u32_le(bytes, at + 12)
+    }
+    check_form(form)?
+    Placed { form, offset: std.bytes.load_u64_le(bytes, at + 16) }
+}
+
+pub fn Order.encode(o: Order) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(ORDER_BYTES)
+    out.push_u64_le(o.tag.request)
+    out.push_u64_le(o.tag.frame)
+    out.push_u64_le(o.tag.layer)
+    out.push_u64_le(o.tag.generation)
+    out.push_u32_le(o.slot)
+    out.push_u16_le(o.pictures.len().to_u16())
+    out.push_u16_le(if o.fresh { 1 } else { 0 })
+    put_placed(mut out, o.answer)
+    for p in o.pictures { put_placed(mut out, p) }
+    for _ in out.len()..ORDER_BYTES { out.push(0) }
+    out
+}
+
+pub fn decode_order(bytes: [u8]) -> Order fails { RingFailure } {
+    if bytes.len() != ORDER_BYTES { fail RingFailure.Broken { detail: "an order of ${bytes.len()} bytes" } }
+    let count = bytes[36].to_u64() + bytes[37].to_u64() * 256
+    if count > MOST_PICTURES { fail RingFailure.Broken { detail: "an order with ${count} pictures" } }
+    if bytes[38] > 1 || bytes[39] != 0 { fail RingFailure.Broken { detail: "an order with unknown marks" } }
+    let pictures: Vec<Placed> = []
+    for i in 0..count { pictures.push(read_placed(bytes, 40 + PLACED_BYTES * (i + 1))?) }
+    Order {
+        tag: Tag {
+            request: std.bytes.load_u64_le(bytes, 0), frame: std.bytes.load_u64_le(bytes, 8),
+            layer: std.bytes.load_u64_le(bytes, 16), generation: std.bytes.load_u64_le(bytes, 24)
+        },
+        slot: std.bytes.load_u32_le(bytes, 32), fresh: bytes[38] == 1, pictures, answer: read_placed(bytes, 40)?
+    }
+}
+
+pub fn Answer.encode(a: Answer) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(ANSWER_BYTES)
+    out.push_u64_le(a.request)
+    out.push_u32_le(a.slot)
+    out.push_u32_le(if a.sum is .Some(_) { 1 } else { 2 })
+    out.push_u64_le(a.sum ?? 0)
+    out.push_u64_le(a.base)
+    out.push_u32_le(a.first)
+    out.push_u32_le(a.rows)
+    out
+}
+
+pub fn decode_answer(bytes: [u8]) -> Answer fails { RingFailure } {
+    if bytes.len() != ANSWER_BYTES { fail RingFailure.Broken { detail: "an answer of ${bytes.len()} bytes" } }
+    let sum: Option<u64> = match std.bytes.load_u32_le(bytes, 12) {
+        1 => .Some(std.bytes.load_u64_le(bytes, 16))
+        2 => .None
+        _ => fail RingFailure.Broken { detail: "an unknown answer" }
+    }
+    Answer {
+        request: std.bytes.load_u64_le(bytes, 0), slot: std.bytes.load_u32_le(bytes, 8), sum,
+        base: std.bytes.load_u64_le(bytes, 24), first: std.bytes.load_u32_le(bytes, 32), rows: std.bytes.load_u32_le(bytes, 36)
+    }
+}

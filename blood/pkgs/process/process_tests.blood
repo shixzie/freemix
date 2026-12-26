@@ -38,11 +38,20 @@ test "invalid specs are refused before any process starts" {
         ProcSpec { program: "a", args: ["x\0y"] },
         ProcSpec { program: "a", cwd: .Some("") },
         ProcSpec { program: "a", env: .Some(["=x"]) },
+        ProcSpec { program: "a", share: [SharedFd { name: "", fd: 7 }] },
+        ProcSpec { program: "a", share: [SharedFd { name: "log", fd: 2 }] },
+        ProcSpec { program: "a", share: [SharedFd { name: "none", fd: -1 }] },
+        ProcSpec { program: "a", share: [SharedFd { name: "in", fd: 7 }, SharedFd { name: "in", fd: 8 }] },
         ProcSpec { program: "a", stderr_limit: 0 },
         ProcSpec { program: "a", stderr_limit: PROC_MAX_STDERR + 1 },
     ]
     for spec in bad { assert (try check_spec(spec)).is_err() }
     check_spec(ProcSpec { program: "a", args: [""] })?
+    let crowd: Vec<SharedFd> = []
+    for i in 0..PROC_MAX_SHARED { crowd.push(SharedFd { name: "n${i}", fd: 7 }) }
+    check_spec(ProcSpec { program: "a", share: crowd.clone() })?
+    crowd.push(SharedFd { name: "one more", fd: 7 })
+    assert (try check_spec(ProcSpec { program: "a", share: crowd })).is_err()
 }
 
 test "a host without a backend answers Unsupported" {

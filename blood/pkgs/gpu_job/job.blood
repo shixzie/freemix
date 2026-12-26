@@ -1,0 +1,76 @@
+namespace freemix.gpu_job
+
+// One outstanding order per helper. Two tight straight RGBA8 pictures, one premultiplied result.
+// All transport fields are little endian. Neither peer chooses an allocation size in a message.
+pub const COMMAND_BYTES: u64 = freemix.picture_ring.ORDER_BYTES + 16
+pub const REPLY_BYTES: u64 = freemix.picture_ring.ANSWER_BYTES + 24
+
+@derive(Copy, Eq)
+pub struct Canvas { pub width: u32, pub height: u32 }
+
+pub fn canvas(w: u64, h: u64) -> Option<Canvas> {
+    if w < 2 || h < 2 || w > 3840 || h > 2160 { return .None }
+    .Some(Canvas { width: w.to_u32(), height: h.to_u32() })
+}
+
+pub fn Canvas.source(c: Canvas) -> freemix.picture_ring.Form { freemix.picture_ring.tight(.Rgba8, c.width, c.height) }
+pub fn Canvas.output(c: Canvas) -> freemix.picture_ring.Form { freemix.picture_ring.tight(.Rgba8, c.width, c.height, .Premultiplied) }
+pub fn Canvas.room(c: Canvas) -> freemix.picture_ring.Room {
+    let n = freemix.picture_ring.aligned(c.source().bytes())
+    freemix.picture_ring.Room { input: n * 2, output: n }
+}
+
+@derive(Copy, Eq)
+pub struct Overlay { pub x: u32, pub y: u32, pub opacity: u32, pub smooth: bool }
+
+pub fn Canvas.plan(c: Canvas, p: Overlay) -> freemix.compositor.RenderPlan {
+    let (w, h) = (c.width.to_u64(), c.height.to_u64())
+    freemix.compositor.RenderPlan {
+        width: w, height: h, background: freemix.compositor.Rgba8.new(12, 34, 56, 255)
+        target: .Program, safe_areas: [], center_cross: freemix.compositor.CenterCross {}
+        layers: [freemix.compositor.LayerSpec { source_slot: 0, z: 0, scale_width: w, scale_height: h },
+            freemix.compositor.LayerSpec { source_slot: 1, z: 1, translation_x: p.x.to_i64(), translation_y: p.y.to_i64(),
+                scale_width: w / 2, scale_height: h / 2, opacity_bp: p.opacity.to_u64(), sampling: if p.smooth { .Bilinear } else { .Nearest } }]
+    }
+}
+
+pub fn command(order: freemix.picture_ring.Order, p: Overlay) -> Vec<u8> {
+    let b = order.encode()
+    for v in [p.x, p.y, p.opacity, if p.smooth { 1u32 } else { 0u32 }] { b.push_u32_le(v) }
+    b
+}
+
+/// Invalid framing breaks the session. Unsupported work has a valid order and gets a decline.
+pub fn unpack(c: Canvas, b: [u8]) -> (freemix.picture_ring.Order, Option<Overlay>) fails { freemix.picture_ring.RingFailure } {
+    if b.len() != COMMAND_BYTES { fail freemix.picture_ring.RingFailure.Broken { detail: "GPU command length" } }
+    let n = freemix.picture_ring.ORDER_BYTES
+    let o = freemix.picture_ring.decode_order(b[..n])?
+    if o.slot != 0 || o.answer.offset != 0 || o.pictures.len() != 2 || o.pictures[0].offset != 0 || o.pictures[1].offset != c.room().output {
+        fail freemix.picture_ring.RingFailure.Broken { detail: "GPU slot layout" }
+    }
+    let x = std.bytes.load_u32_le(b, n)
+    let y = std.bytes.load_u32_le(b, n + 4)
+    let opacity = std.bytes.load_u32_le(b, n + 8)
+    if o.answer.form != c.output() || o.pictures[0].form != c.source() || o.pictures[1].form != c.source() ||
+        x >= c.width || y >= c.height || opacity > 10_000 || std.bytes.load_u32_le(b, n + 12) != 0 { return (move o, .None) }
+    (move o, .Some(Overlay { x, y, opacity, smooth: false }))
+}
+
+pub fn reply(a: freemix.picture_ring.Answer, t: freemix.picture_ring.Tag) -> Vec<u8> {
+    let b = a.encode()
+    for v in [t.frame, t.layer, t.generation] { b.push_u64_le(v) }
+    b
+}
+
+/// Compare all identities before touching the output area, even for a decline. No row deltas here.
+pub fn matched(b: [u8], t: freemix.picture_ring.Tag, slot: u32) -> freemix.picture_ring.Answer fails { freemix.picture_ring.RingFailure } {
+    if b.len() != REPLY_BYTES { fail freemix.picture_ring.RingFailure.Broken { detail: "GPU reply length" } }
+    let n = freemix.picture_ring.ANSWER_BYTES
+    let a = freemix.picture_ring.decode_answer(b[..n])?
+    if a.request != t.request || a.slot != slot || std.bytes.load_u64_le(b, n) != t.frame || std.bytes.load_u64_le(b, n + 8) != t.layer ||
+        std.bytes.load_u64_le(b, n + 16) != t.generation || a.base != 0 || a.first != 0 || a.rows != 0 ||
+        (a.sum is .None && std.bytes.load_u64_le(b, 16) != 0) {
+        fail freemix.picture_ring.RingFailure.Broken { detail: "GPU reply identity or shape" }
+    }
+    a
+}

@@ -1,0 +1,10 @@
+/// Pictures shared between this program and a helper it does not trust: sealed memory that both see, and rules that keep
+/// a helper which crashes, lies or writes at the wrong time from hurting its owner. Linux only; elsewhere it says so.
+/// Only the packages on `freemix-verify`'s list may depend on it.
+Package {
+    name: "freemix.picture_ring"
+    ffi: Ffi { symbols: ["memfd_create", "ftruncate", "fallocate", "mmap", "munmap", "close", "fcntl", "fstat", "pread", "memcpy", "memmove"] }
+    test_deps: [
+        Dep { name: "freemix.process" }
+    ]
+}

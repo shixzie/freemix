@@ -1,0 +1,316 @@
+namespace freemix.picture_ring
+
+priv const SIDE: u32 = 64
+
+priv fn small() -> Form { tight(.Rgba8, SIDE, SIDE) }
+
+priv fn painted(form: Form, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..form.bytes() { out.push(((i * 7 + i / 251 + seed * 31) % 256).to_u8()) }
+    out
+}
+
+priv fn tag(request: u64, generation: u64 = 1) -> Tag { Tag { request, frame: 100 + request, layer: 2, generation } }
+
+priv fn plain_ring(slots: u64, pictures: u64) -> Ring needs { Sealed } fails { RingFailure } {
+    let room = Room { input: pictures * aligned(small().bytes()), output: small().bytes() }
+    new_ring(slots, room, room)?
+}
+
+/// The helper's side in this process, over descriptors of its own.
+priv fn desk_of(r: Ring) -> Desk needs { Sealed } fails { RingFailure } {
+    let fds: Vec<i32> = []
+    for (_, fd) in r.shares() { fds.push(step("dup", try Sealed.sm_control(fd, 1030, 10))?) }
+    if fds.len() == 1 { open_desk(.None, fds[0], r.sizes())? } else { open_desk(.Some(fds[0]), fds[1], r.sizes())? }
+}
+
+test "ring: two pictures go over, one comes back, byte for byte" {
+    if !std.os.linux() { return }
+    provide { Sealed } {
+        let r = plain_ring(3, 2)?
+        defer r.shut()
+        let desk = desk_of(r)?
+        defer desk.shut()
+        let into: Vec<u8> = []
+        for request in 1..20 {
+            let order = r.begin(tag(request), small())? ?? { fail RingFailure.Invalid { detail: "no slot" } }
+            r.add(mut order, small(), painted(small(), request))?
+            r.add(mut order, small(), painted(small(), request + 1))?
+            let got = decode_order(order.encode())?
+            assert got == order
+            let a: Vec<u8> = []
+            let b: Vec<u8> = []
+            desk.picture(got.pictures[0], mut a)?
+            desk.picture(got.pictures[1], mut b)?
+            assert a == painted(small(), request) && b == painted(small(), request + 1)
+            let answer = decode_answer(desk.answer(got, b)?.encode())?
+            assert r.settle(answer, 1, mut into)? == .Picture { tag: tag(request), form: small() }
+            assert into == b && r.outstanding() == 0
+        }
+    }
+}
+
+test "ring: with every slot lent there is no room, and nobody waits" {
+    if !std.os.linux() { return }
+    provide { Sealed } {
+        let r = plain_ring(2, 1)?
+        defer r.shut()
+        let first = r.begin(tag(1), small())? ?? { fail RingFailure.Invalid { detail: "no slot" } }
+        assert r.begin(tag(2), small())? is .Some(_)
+        assert r.begin(tag(3), small())? is .None
+        let into: Vec<u8> = []
+        assert r.settle(decline(first), 1, mut into)? == .Declined { tag: tag(1) }
+        // Request 3 was never given out, so it may come again.
+        assert r.begin(tag(3), small())? is .Some(_)
+        assert (try r.begin(tag(3), small())) is .Err(RingFailure.Invalid { .. })
+    }
+}
+
+test "ring: an answer of an old generation frees its slot and is not shown" {
+    if !std.os.linux() { return }
+    provide { Sealed } {
+        let r = plain_ring(1, 1)?
+        defer r.shut()
+        let desk = desk_of(r)?
+        defer desk.shut()
+        let order = r.begin(tag(1, 1), small())? ?? { fail RingFailure.Invalid { detail: "no slot" } }
+        let answer = desk.answer(order, painted(small(), 9))?
+        let into: Vec<u8> = [1, 2, 3]
+        assert r.settle(answer, 2, mut into)? == .Outdated { tag: tag(1, 1) }
+        assert into == [1, 2, 3] && r.outstanding() == 0
+    }
+}
+
+test "ring: wrong slots, unknown, repeated and early answers are refused" {
+    if !std.os.linux() { return }
+    provide { Sealed } {
+        let r = plain_ring(2, 1)?
+        defer r.shut()
+        let desk = desk_of(r)?
+        defer desk.shut()
+        let order = r.begin(tag(5), small())? ?? { fail RingFailure.Invalid { detail: "no slot" } }
+        let good = desk.answer(order, painted(small(), 1))?
+        let into: Vec<u8> = []
+        for bad in [
+            Answer { request: 5, slot: 1, sum: good.sum }, Answer { request: 5, slot: 4_000_000_000, sum: good.sum },
+            Answer { request: 4, slot: 0, sum: good.sum }, Answer { request: 6, slot: 0, sum: .None },
+        ] { assert (try r.settle(bad, 1, mut into)) is .Err(RingFailure.Broken { .. }) }
+        assert r.settle(good, 1, mut into)? is .Picture { .. }
+        assert (try r.settle(good, 1, mut into)) is .Err(RingFailure.Broken { .. })
+    }
+}
+
+test "ring: half a picture, and one changed after its announcement, are found" {
+    if !std.os.linux() { return }
+    provide { Sealed } {
+        let r = plain_ring(1, 1)?
+        defer r.shut()
+        let desk = desk_of(r)?
+        defer desk.shut()
+        let order = r.begin(tag(1), small())? ?? { fail RingFailure.Invalid { detail: "no slot" } }
+        let pixels = painted(small(), 3)
+        let answer = desk.answer(order, pixels)?
+        area_put(desk.output, order.answer.offset + pixels.len() / 2, Vec.zeroed_u8(64))?
+        let into: Vec<u8> = []
+        assert (try r.settle(answer, 1, mut into)) is .Err(RingFailure.Broken { .. })
+        // Mended before it is taken, it counts; what comes after that changes nothing.
+        area_put(desk.output, order.answer.offset, pixels)?
+        assert r.settle(answer, 1, mut into)? is .Picture { .. }
+        area_put(desk.output, order.answer.offset, Vec.zeroed_u8(pixels.len()))?
+        assert into == pixels
+    }
+}
+
+test "ring: the system refuses a helper that writes into the input or changes a size" {
+    if !std.os.linux() { return }
+    provide { Sealed } {
+        let r = plain_ring(1, 1)?
+        defer r.shut()
+        let input = r.input.fd
+        let output = r.output.fd
+        let (bytes, _) = r.sizes()
+        assert (try map_area(input, bytes, true)) is .Err(RingFailure.System { .. })
+        for fd in [input, output] {
+            for size in [0i64, 4096i64, 1_000_000i64] { assert (try Sealed.sm_resize(fd, size)) is .Err(_) }
+            assert (try Sealed.sm_control(fd, F_ADD_SEALS, 8)) is .Err(_)
+        }
+        // A hole in the input is a way of writing zeros. FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE.
+        assert (try Sealed.sm_reserve(input, 3, 0, 4096)) is .Err(_)
+        // In the output it is allowed, and the owner reads zeros and lives.
+        let _ = Sealed.sm_reserve(output, 3, 0, 4096)?
+        let row: [u8; 4096] = [1u8; 4096]
+        area_fetch(r.output, 0, mut row)?
+        assert row.all { b => b == 0 }
+        assert (try open_desk(.Some(input), output, (bytes + 1, bytes))) is .Err(RingFailure.WrongSize { .. })
+    }
+}
+
+test "ring: pictures that do not fit are refused before anything is copied" {
+    if !std.os.linux() { return }
+    provide { Sealed } {
+        let r = plain_ring(1, 1)?
+        defer r.shut()
+        let large = tight(.Rgba8, SIDE * 2, SIDE)
+        assert !r.fits([large], small()) && !r.fits([], large) && r.fits([small()], small())
+        assert (try r.begin(tag(1), large)) is .Err(RingFailure.Invalid { .. })
+        let order = r.begin(tag(1), small())? ?? { fail RingFailure.Invalid { detail: "no slot" } }
+        assert (try r.add(mut order, large, painted(large, 1))) is .Err(RingFailure.Invalid { .. })
+        assert (try r.add(mut order, small(), [1, 2, 3])) is .Err(RingFailure.Invalid { .. })
+        r.add(mut order, small(), painted(small(), 1))?
+        assert (try r.add(mut order, small(), painted(small(), 1))) is .Err(RingFailure.Invalid { .. })
+        r.cancel(order)
+        assert r.outstanding() == 0
+        assert (try new_ring(0, Room { input: 1, output: 1 }, Room { input: 1, output: 1 })).is_err()
+        assert (try new_ring(3, Room { input: MOST_AREA_BYTES, output: 1 }, Room { input: 1, output: 1 })).is_err()
+    }
+}
+
+test "words: an order or an answer with any wrong number is refused, not believed" {
+    let order = Order { tag: tag(1), slot: 0, fresh: true, pictures: [Placed { form: small(), offset: 0 }], answer: Placed { form: small(), offset: 0 } }
+    let good = order.encode()
+    assert good.len() == ORDER_BYTES
+    // The count, the format, the alpha, the width and the stride.
+    for (at, value) in [(36u64, 9u8), (40u64, 0u8), (38u64, 2u8), (41u64, 7u8), (47u64, 255u8), (52u64, 0u8)] {
+        let bad = good.clone()
+        bad[at] = value
+        if at == 52 { bad[53] = 0 }
+        assert (try decode_order(bad)) is .Err(_)
+    }
+    assert (try decode_order(good[1..])) is .Err(_)
+    assert (try decode_answer(Vec.zeroed_u8(ANSWER_BYTES))) is .Err(_)
+}
+
+test "words: the sum sees one changed bit and two rows that changed places" {
+    let form = small()
+    let pixels = painted(form, 4)
+    let sum = picture_sum(pixels)
+    for at in [0u64, 7u64, 8u64, 8191u64, form.bytes() - 1] {
+        let other = pixels.clone()
+        other[at] = other[at] ^ 128
+        assert picture_sum(other) != sum
+    }
+    let moved = pixels[256..512].to_vec()
+    moved.push_bytes(pixels[0..256])
+    moved.push_bytes(pixels[512..])
+    assert moved != pixels && picture_sum(moved) != sum
+    assert tight(.Nv12, 1920, 1080).bytes() == 3_110_400 && tight(.P010, 1920, 1080).bytes() == 6_220_800
+}
+
+test "ring: only the changed rows travel, and only onto the picture they belong to" {
+    if !std.os.linux() { return }
+    provide { Sealed } {
+        let form = tight(.Bgra8, SIDE, SIDE, .Opaque)
+        let room = Room { input: 0, output: form.bytes() }
+        let r = new_ring(3, room, room)?
+        defer r.shut()
+        assert r.shares().len() == 1 && r.shares()[0].0 == OUTPUT_NAME
+        let desk = desk_of(r)?
+        defer desk.shut()
+        let into: Vec<u8> = []
+        let one = r.begin(tag(1), form)? ?? { fail RingFailure.Invalid { detail: "no slot" } }
+        assert one.fresh && (try desk.answer_rows(one, 1, 0, painted(form, 1))) is .Err(RingFailure.Invalid { .. })
+        assert r.settle(desk.answer(one, painted(form, 1))?, 1, mut into)? is .Picture { .. }
+        // Rows 10 and 11, in another slot than the first picture's: the rest of that slot was never written.
+        let two = r.begin(tag(2), form)? ?? { fail RingFailure.Invalid { detail: "no slot" } }
+        let three = r.begin(tag(3), form)? ?? { fail RingFailure.Invalid { detail: "no slot" } }
+        let band = Vec.zeroed_u8(2 * 256)
+        assert !two.fresh && decode_order(two.encode())? == two
+        let changed = decode_answer(desk.answer_rows(two, 1, 10, band)?.encode())?
+        assert r.settle(changed, 1, mut into)? is .Picture { .. }
+        let want = painted(form, 1)
+        for i in 2560..3072 { want[i] = 0 }
+        assert into == want
+        // Nothing changed at all.
+        assert r.settle(desk.answer_rows(three, 2, 0, [])?, 1, mut into)? is .Picture { .. }
+        assert into == want
+        // Built on a picture that the owner did not take: thrown away, and the next order says that it needs a whole one.
+        let four = r.begin(tag(4), form)? ?? { fail RingFailure.Invalid { detail: "no slot" } }
+        assert r.settle(desk.answer_rows(four, 2, 0, band)?, 1, mut into)? == .Missed { tag: tag(4) }
+        assert into == want && r.outstanding() == 0
+        let five = r.begin(tag(5), form)? ?? { fail RingFailure.Invalid { detail: "no slot" } }
+        assert five.fresh
+        let lie = Answer { request: 5, slot: five.slot, sum: .Some(0), base: 4, first: 63, rows: 2 }
+        assert (try r.settle(lie, 1, mut into)) is .Err(RingFailure.Broken { .. })
+    }
+}
+
+/// The memory that the output really has. `st_blocks` is word 8, in units of 512 bytes.
+priv fn owned_bytes(r: Ring) -> u64 needs { Sealed } fails { std.os.Errno } {
+    let stat: [u64; 32] = [0u64; 32]
+    let _ = Sealed.sm_stat(r.output.fd, mut stat)?
+    stat[8] * 512
+}
+
+test "ring: a page that grows keeps its helper and its descriptors, and pays for the memory only then" {
+    if !std.os.linux() { return }
+    provide { Sealed } {
+        let large = tight(.Bgra8, SIDE * 8, SIDE * 8, .Opaque)
+        let r = new_ring(1, Room { input: 0, output: large.bytes() }, Room { input: 0, output: small().bytes() })?
+        defer r.shut()
+        let desk = desk_of(r)?
+        defer desk.shut()
+        let before = owned_bytes(r)?
+        assert before < large.bytes() / 8
+        let into: Vec<u8> = []
+        let request: u64 = 0
+        for form in [small(), large, small(), large] {
+            request += 1
+            let order = r.begin(tag(request, request), form)? ?? { fail RingFailure.Invalid { detail: "no slot" } }
+            assert r.settle(desk.answer(order, painted(form, request))?, request, mut into)? == .Picture { tag: tag(request, request), form }
+            assert into == painted(form, request)
+        }
+        assert owned_bytes(r)? >= large.bytes()
+    }
+}
+
+test "ring: a third program's memory is read as far as it goes, and other files are not read at all" {
+    if !std.os.linux() { return }
+    provide { Sealed } {
+        let fd = Sealed.sm_create(c"window", MFD_CLOEXEC | MFD_ALLOW_SEALING)?
+        defer { let _ = Sealed.sm_close(fd) }
+        let _ = Sealed.sm_resize(fd, 8192)?
+        let row = Vec.zeroed_u8(4096)
+        read_foreign(fd, 4096, mut row)?
+        // It shrinks its buffer after having announced it.
+        let _ = Sealed.sm_resize(fd, 5000)?
+        assert (try read_foreign(fd, 4096, mut row)) is .Err(RingFailure.Broken { .. })
+        assert (try read_foreign(fd, 0xffff_ffff_ffff_0000, mut row)) is .Err(RingFailure.Invalid { .. })
+    }
+}
+
+test "unsupported transport refuses owner, helper and foreign reads before descriptor use" {
+    if std.os.linux() { return }
+    provide { Sealed } {
+        let room = Room { input: 256, output: 256 }
+        assert (try new_ring(1, room, room)) is .Err(RingFailure.Unsupported)
+        assert (try open_desk(.Some(-1), -1, (256, 256))) is .Err(RingFailure.Unsupported)
+        assert (try open_desk(.None, -1, (0, 256))) is .Err(RingFailure.Unsupported)
+        let row = Vec.zeroed_u8(4)
+        assert (try read_foreign(-1, 0, mut row)) is .Err(RingFailure.Unsupported)
+    }
+}
+
+priv const F_GET_SEALS: i32 = 1034
+
+/// Reads memory that a third program made and may shrink or change at any time, such as a window's buffer. Its owner
+/// can make the pixels wrong, never this process stop: that is why it is read and not mapped. Only shared memory is
+/// taken, since a file of another kind could keep the reader waiting.
+priv fn read_foreign(fd: i32, from: u64, mut into: [u8]) needs { Sealed } fails { RingFailure } {
+    if !std.os.linux() { fail RingFailure.Unsupported }
+    let _ = step("shared memory", try Sealed.sm_control(fd, F_GET_SEALS, 0))?
+    if from > MOST_AREA_BYTES || into.len() > MOST_AREA_BYTES { fail RingFailure.Invalid { detail: "${into.len()} bytes at ${from}" } }
+    fetch(fd, from, mut into)?
+}
+
+/// Only the rows from `first` on that are in `pixels`; the rest is as in the answer to `base`, which must be the last
+/// picture this helper answered with. Not for an order that is `fresh`, and only for formats of one plane.
+priv fn Desk.answer_rows(d: Desk, order: Order, base: u64, first: u32, pixels: [u8]) -> Answer needs { Sealed } fails { RingFailure } {
+    let form = order.answer.form
+    let stride = form.stride.to_u64()
+    let from = first.to_u64() * stride
+    if order.fresh || base == 0 || pixels.len() % stride != 0 || from + pixels.len() > form.stride.to_u64() * form.height.to_u64() || form.format is .Nv12 || form.format is .P010 {
+        fail RingFailure.Invalid { detail: "${pixels.len()} bytes from row ${first}" }
+    }
+    area_put(d.output, order.answer.offset + from, pixels)?
+    Answer { request: order.tag.request, slot: order.slot, sum: .Some(picture_sum(pixels)), base, first, rows: (pixels.len() / stride).to_u32() }
+}

@@ -1,0 +1,62 @@
+namespace freemix.gpu_job
+
+priv fn pipe_tag() -> freemix.picture_ring.Tag {
+    freemix.picture_ring.Tag { request: 9, frame: 812, layer: 17, generation: 6 }
+}
+
+test "pipe: fixed canvas bounds, sequence, both inputs and declines" {
+    let c = Canvas { width: 3, height: 2 }
+    assert pipe_bytes(Canvas { width: 3840, height: 2160 })? == 33_177_600
+    assert (try pipe_bytes(Canvas { width: 4294967295, height: 4294967295 })).is_err()
+    let a = Vec.zeroed_u8(24)
+    let b = Vec.zeroed_u8(24)
+    b[23] = 77
+    let tag = pipe_tag()
+    let p = Overlay { x: 1, y: 0, opacity: 4000, smooth: false }
+    let head = pipe_command(c, tag, p, a, b)?
+    assert head.len() == 200
+    let (got, plan) = pipe_unpack(c, head, 8)?
+    assert got == tag && plan == .Some(p)
+    pipe_inputs(c, head, a, b)?
+    assert (try pipe_unpack(c, head, 9)).is_err()
+    assert (try pipe_unpack(c, head[..199], 8)).is_err()
+    assert (try pipe_command(c, tag, p, a[..23], b)).is_err()
+    assert (try pipe_inputs(c, head, b, a)).is_err()
+    assert (try pipe_inputs(c, head, a, b[..23])).is_err()
+    for i in [38u64, 176, 183, 184, 199] {
+        let bad = head.clone()
+        bad[i] = bad[i] ^ 1
+        if i < 184 { assert (try pipe_unpack(c, bad, 8)).is_err() }
+        else { assert (try pipe_inputs(c, bad, a, b)).is_err() }
+    }
+    let smooth = pipe_command(c, tag, Overlay { smooth: true, ..p }, a, b)?
+    let (_, declined) = pipe_unpack(c, smooth, 8)?
+    assert declined is .None
+    pipe_inputs(c, smooth, a, b)?
+}
+
+test "pipe: full identities and exact reply sizes before checksum settlement" {
+    let c = Canvas { width: 3, height: 2 }
+    let tag = pipe_tag()
+    let pixels = Vec.zeroed_u8(24)
+    let head = pipe_reply(c, tag, pixels)?
+    let no = pipe_reply(c, tag, [])?
+    assert head.len() == 72 && no.len() == 72 && pipe_matched(c, tag, no)? is .None
+    let sum = pipe_matched(c, tag, head)? ?? 0
+    assert pipe_verified(c, sum, pixels)?
+    assert !pipe_verified(c, sum, pixels[1..])?
+    assert (try pipe_reply(c, tag, pixels[1..])).is_err()
+    pixels[0] = 1
+    assert !pipe_verified(c, sum, pixels)?
+    for h in [head, no] {
+        assert (try pipe_matched(c, tag, h[..71])).is_err()
+        for at in [0u64, 8, 12, 24, 32, 36, 40, 48, 56, 64, 71] {
+            let bad = h.clone()
+            bad[at] = bad[at] ^ 64
+            assert (try pipe_matched(c, tag, bad)).is_err()
+        }
+        let extra = h.clone()
+        extra.push(0)
+        assert (try pipe_matched(c, tag, extra)).is_err()
+    }
+}

@@ -45,9 +45,25 @@ pub enum OrphanRule {
 
 pub const PROC_ORPHAN_MS: u64 = 2000
 
+/// The first number of `ProcSpec.share` in the child; 3 is the `extra` pipe.
+priv const SHARE_FIRST: i32 = 4
+pub const PROC_MAX_SHARED: u64 = 6
+
+/// One descriptor of ours that the child gets as well, such as shared memory for pictures. The name says
+/// what it is, in errors and to whoever confines the child.
+@derive(Eq, Show)
+pub struct SharedFd {
+    pub name: str
+    /// Stays the caller's: the child has a copy, and closing this one afterwards takes nothing from it.
+    pub fd: i32
+}
+
+/// The number under which the child finds entry `place` of `ProcSpec.share`.
+pub fn share_number(place: u64) -> i32 { SHARE_FIRST + place.to_i32() }
+
 /// `program` is a path or a `PATH` name and `args` follow it verbatim; no shell is involved.
-/// An unrequested stdin or stdout is `/dev/null`, and no other descriptor of this process is passed
-/// on. Every user of the machine can read `args`, so secrets belong in `env` or on a pipe.
+/// An unrequested stdin or stdout is `/dev/null`, and besides `share` no other descriptor of this process
+/// is passed on. Every user of the machine can read `args`, so secrets belong in `env` or on a pipe.
 ///
 /// The child has a process group of its own. Whatever ends the child also kills what is left of that group,
 /// at once and by SIGKILL, so a program with work to finish must be the child itself and not a
@@ -70,6 +86,8 @@ pub struct ProcSpec {
     /// The same for stdout, for a child that sends whole pictures.
     pub stdout_bytes: u64 = 0
     pub extra: ExtraPipe = .Off
+    /// Descriptors passed on as 4, 5 and so on, in this order: see `share_number`.
+    pub share: Vec<SharedFd> = []
     /// How much of the end of stderr is kept, 1..=PROC_MAX_STDERR.
     pub stderr_limit: u64 = 65_536
     pub orphan: OrphanRule = OrphanRule.End { terminate_ms: PROC_ORPHAN_MS }
@@ -227,6 +245,18 @@ priv fn check_text(s: str, what: str) fails { ProcError } {
     }
 }
 
+priv fn check_share(share: Vec<SharedFd>) fails { ProcError } {
+    if share.len() > PROC_MAX_SHARED { fail ProcError.InvalidSpec { detail: "too many shared descriptors" } }
+    for i in 0..share.len() {
+        if share[i].name.is_empty() { fail ProcError.InvalidSpec { detail: "shared descriptor has no name" } }
+        // Numbers 0 to 2 are this process's own input, output and log.
+        if share[i].fd < 3 { fail ProcError.InvalidSpec { detail: "shared descriptor ${share[i].name} is not one to share" } }
+        for j in 0..i {
+            if share[j].name == share[i].name { fail ProcError.InvalidSpec { detail: "two shared descriptors are named ${share[i].name}" } }
+        }
+    }
+}
+
 /// Refuses a spec that C strings cannot carry or that exceeds the package's bounds.
 pub fn check_spec(spec: ProcSpec) fails { ProcError } {
     if spec.program.len() == 0 { fail ProcError.InvalidSpec { detail: "program is empty" } }
@@ -250,6 +280,7 @@ pub fn check_spec(spec: ProcSpec) fails { ProcError } {
             }
         }
     }
+    check_share(spec.share)?
     if spec.stderr_limit == 0 || spec.stderr_limit > PROC_MAX_STDERR {
         fail ProcError.InvalidSpec { detail: "stderr_limit is out of range" }
     }

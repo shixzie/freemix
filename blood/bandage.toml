@@ -45,6 +45,10 @@ reason = "a child process has an owner that ends it: use freemix.process"
 [[boundary]]
 to = "std.os.Libc"
 only_from = [
+    # Only the isolated worker and its two executable roots provide native GPU and pipe access.
+    "freemix.gpu_worker", "freemix_gpu_main", "freemix_gpu_fixture",
+    # The test rig supplies the POSIX process layer for its isolated GPU worker.
+    "freemix_gpu_rig",
     "freemix.process", "freemix.raw_midi", "freemix.live_web", "freemix.discovery", "freemix.live_source",
     "freemix.adapter", "freemix.sip", "freemix_adapter_aja", "freemix_adapter_bluefish",
     "freemix_adapter_decklink", "freemix_adapter_uvc", "freemix_browser", "freemix_surface_streamdeck", "freemix_capture_node",
@@ -62,6 +66,7 @@ reason = "system calls stay in the packages that wrap them"
 [[boundary]]
 to = "freemix.process"
 only_from = [
+    "freemix_gpu_rig",
     # Starts and ends the one confined process of each agent program. No other package of the script engine
     # (freemix.codemode, vendor/psychoscript) may use freemix.process: programs must not reach it.
     "freemix.program_child",

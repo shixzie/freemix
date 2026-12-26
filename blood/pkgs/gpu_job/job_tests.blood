@@ -1,0 +1,40 @@
+namespace freemix.gpu_job
+
+test "full and declined GPU replies must match every identity and forbid partial updates" {
+    let t = freemix.picture_ring.Tag { request: 7, frame: 42, layer: 3, generation: 8 }
+    for sum in [Option<u64>.Some(991), .None] {
+        let a = freemix.picture_ring.Answer { request: 7, slot: 0, sum }
+        let b = reply(a, t)
+        assert matched(b, t, 0)? == a
+        assert (try matched(b[..63], t, 0)).is_err()
+        for at in [0u64, 8, 12, 24, 32, 36, 40, 48, 56] {
+            let bad = b.clone()
+            bad[at] = bad[at] ^ 128
+            assert (try matched(bad, t, 0)).is_err()
+        }
+    }
+}
+
+test "GPU command bounds and layout are checked before reading shared pictures" {
+    assert canvas(0, 1) is .None && canvas(3841, 2160) is .None
+    let .Some(c) = canvas(65, 37) else { fail freemix.picture_ring.RingFailure.Invalid { detail: "canvas" } }
+    let a = freemix.picture_ring.Placed { form: c.source(), offset: 0 }
+    let b = freemix.picture_ring.Placed { form: c.source(), offset: c.room().output }
+    let order = freemix.picture_ring.Order {
+        tag: freemix.picture_ring.Tag { request: 1, frame: 23, layer: 4, generation: 5 }, slot: 0, fresh: true,
+        pictures: [a, b], answer: freemix.picture_ring.Placed { form: c.output(), offset: 0 }
+    }
+    let p = Overlay { x: 1, y: 2, opacity: 9999, smooth: false }
+    let bytes = command(order, p)
+    let (decoded, work) = unpack(c, bytes)?
+    assert decoded == order && work == .Some(p)
+    for at in [32u64, 56, 80, 104] {
+        let bad = bytes.clone()
+        bad[at] = 1
+        assert (try unpack(c, bad)).is_err()
+    }
+    let (_, unsupported) = unpack(c, command(order, Overlay { smooth: true, ..p }))?
+    assert unsupported is .None
+    let (_, invalid) = unpack(c, command(order, Overlay { opacity: 10_001, ..p }))?
+    assert invalid is .None
+}

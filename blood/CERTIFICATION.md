@@ -319,6 +319,31 @@ the next supported picture correctly. Linux `tools/e2e/gpu_probe.sh` also
 passed these checks on Mesa llvmpipe with the Vulkan validation layer.
 Only the M5 run used hardware. Neither run measured a live show.
 
+### Isolated Vulkan helper
+
+From `blood/`, use a private build directory and the MoltenVK directory
+from the probe above. The rig starts the production helper and compares
+the output of each order with the CPU compositor.
+
+```sh
+blood build --db "$DB" freemix_gpu_main.main -o "$DB/freemix-gpu"
+blood build --db "$DB" freemix_gpu_rig.main -o "$DB/freemix-gpu-rig"
+MVK_CONFIG_FAST_MATH_ENABLED=0 DYLD_LIBRARY_PATH="$MVK_LIB" \
+    "$DB/freemix-gpu-rig" "$DB/freemix-gpu"
+```
+
+On 26 December the Apple M5 helper accepted four 65×37 frames. All 38,480
+returned bytes matched. It declined the bilinear overlay on frame 1236,
+so the rig used the CPU for that frame. The next two frames ran on the
+device. The rig confirmed that the child exited and released its slot.
+
+On macOS the two processes copy pixels through pipes. On Linux they share
+a sealed input region and a separate output region. `gpu_helper.sh` uses
+a separate test executable for software Vulkan and simulated failures.
+The production helper accepts only integrated or discrete GPUs. This test
+does not measure frame deadlines in the daemon or enable GPU rendering
+for a show.
+
 ### Metal compositor
 
 Rows: IN-008, IN-020, SW-009, GX-002, GX-011 (Metal output).

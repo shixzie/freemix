@@ -1,0 +1,13 @@
+Package {
+    name: "freemix-gpu-rig"
+    src: "."
+    entry: "freemix_gpu_rig.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.gpu_job", allow_ffi: true }
+        Dep { name: "freemix.picture_ring", allow_ffi: true }
+        Dep { name: "freemix.process", allow_ffi: true }
+        Dep { name: "freemix.compositor" }
+        Dep { name: "freemix.types" }
+    ]
+}

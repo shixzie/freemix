@@ -1,0 +1,155 @@
+namespace freemix.picture_ring
+
+// Two areas for each helper: one that only the owner writes, one that only the helper writes.
+//
+// - The size of both is sealed before anybody else sees them. Reading past the end of a file that shrank would end
+//   this process.
+// - Memory is taken from the system before a slot is first used at a size, never by touching it: a touch that finds
+//   none left has the same end. What is not taken yet costs nothing, so an area may be as large as its largest use.
+// - The input area may be mapped for writing only by its owner, who did so before the seal (Linux 5.1).
+// - The owner never maps the output area: a helper can still punch holes in it, and `pread` answers trouble with an
+//   error where a mapping answers with a signal.
+
+// Keep std.os.linux() directly at the calls: Blood uses it to exclude Linux-only symbols at native lowering.
+priv const MFD_CLOEXEC: u32 = 1
+priv const MFD_ALLOW_SEALING: u32 = 2
+priv const F_ADD_SEALS: i32 = 1033
+priv const SEAL_SEAL: i32 = 1
+priv const SEAL_SHRINK: i32 = 2
+priv const SEAL_GROW: i32 = 4
+priv const SEAL_FUTURE_WRITE: i32 = 16
+priv const PROT_READ: i32 = 1
+priv const PROT_WRITE: i32 = 2
+priv const MAP_SHARED: i32 = 1
+priv const MAP_FAILED: u64 = 0xffff_ffff_ffff_ffff
+/// For one area: three 8K pictures of 16 bits and four channels.
+pub const MOST_AREA_BYTES: u64 = 1_073_741_824
+
+@target(os: "linux")
+pub shareable extern service Sealed {
+    priv fn sm_create(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create";
+    priv fn sm_resize(fd: i32, bytes: i64) -> i32 fails { std.os.Errno } = "ftruncate";
+    priv fn sm_reserve(fd: i32, mode: i32, from: i64, bytes: i64) -> i32 fails { std.os.Errno } = "fallocate";
+    priv fn sm_control(fd: i32, command: i32, value: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    priv fn sm_map(hint: u64, bytes: u64, access: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap";
+    priv fn sm_unmap(at: u64, bytes: u64) -> i32 = "munmap";
+    priv fn sm_close(fd: i32) -> i32 = "close";
+    /// `st_size` is word 6 on x86-64 and on AArch64.
+    priv fn sm_stat(fd: i32, @ptr mut out: [u64]) -> i32 fails { std.os.Errno } = "fstat";
+    priv fn sm_read(fd: i32, @ptr mut out: [u8], count: u64, from: i64) -> i64 fails { std.os.Errno } = "pread";
+    priv fn sm_put(to: u64, @ptr from: [u8], count: u64) -> u64 = "memcpy";
+    priv fn sm_get(@ptr mut out: [u8], from: u64, count: u64) -> u64 = "memmove";
+}
+
+@derive(Eq, Show)
+pub enum RingFailure {
+    /// No sealed picture transport on this platform.
+    Unsupported
+    /// The system refused one of the steps; `code` is its errno.
+    System { step: str, code: i32 }
+    /// The descriptor has another size than agreed.
+    WrongSize { want: u64, found: u64 }
+    Invalid { detail: str }
+    /// The helper broke the agreement. Whoever gets this ends it and makes a new ring.
+    Broken { detail: str }
+}
+
+/// One shared file. `at` is 0 where this side does not map it.
+// lint-ignore unmarked_copy -- a second copy would close the same descriptor twice
+priv struct Area {
+    fd: i32
+    at: u64
+    bytes: u64
+}
+
+priv fn step(name: str, r: Result<i32, std.os.Errno>) -> i32 fails { RingFailure } {
+    match r {
+        .Ok(v) => v
+        .Err(e) => fail RingFailure.System { step: name.clone(), code: e.code }
+    }
+}
+
+priv fn map_area(fd: i32, bytes: u64, writes: bool) -> u64 needs { Sealed } fails { RingFailure } {
+    if !std.os.linux() { fail RingFailure.Unsupported }
+    let at = Sealed.sm_map(0, bytes, if writes { PROT_READ | PROT_WRITE } else { PROT_READ }, MAP_SHARED, fd, 0)
+    if at == MAP_FAILED || at == 0 { fail RingFailure.System { step: "map", code: 0 } }
+    at
+}
+
+/// A new area, sealed. The owner `writes` its input area and only reads its output area.
+priv fn make_area(name: std.ffi.CStr, bytes: u64, writes: bool) -> Area needs { Sealed } fails { RingFailure } {
+    if !std.os.linux() { fail RingFailure.Unsupported }
+    if bytes == 0 || bytes > MOST_AREA_BYTES { fail RingFailure.Invalid { detail: "an area of ${bytes} bytes" } }
+    let fd = step("create", try Sealed.sm_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING))?
+    errdefer { let _ = Sealed.sm_close(fd) }
+    let _ = step("resize", try Sealed.sm_resize(fd, bytes.to_i64()))?
+    let at = if writes { map_area(fd, bytes, true)? } else { 0 }
+    errdefer { if at != 0 { let _ = Sealed.sm_unmap(at, bytes) } }
+    let seals = SEAL_SEAL | SEAL_SHRINK | SEAL_GROW | (if writes { SEAL_FUTURE_WRITE } else { 0 })
+    let _ = step("seal", try Sealed.sm_control(fd, F_ADD_SEALS, seals))?
+    Area { fd, at, bytes }
+}
+
+/// Takes the memory for this part now, or fails with the area as it was.
+priv fn area_reserve(a: Area, from: u64, count: u64) needs { Sealed } fails { RingFailure } {
+    if !std.os.linux() { fail RingFailure.Unsupported }
+    if count == 0 { return }
+    if !area_holds(a, from, count) { fail RingFailure.Invalid { detail: "${count} bytes at ${from} of ${a.bytes}" } }
+    let _ = step("reserve", try Sealed.sm_reserve(a.fd, 0, from.to_i64(), count.to_i64()))?
+}
+
+/// The helper's side of an area it was started with.
+priv fn open_area(fd: i32, bytes: u64, writes: bool) -> Area needs { Sealed } fails { RingFailure } {
+    if !std.os.linux() { fail RingFailure.Unsupported }
+    let stat: [u64; 32] = [0u64; 32]
+    let _ = step("stat", try Sealed.sm_stat(fd, mut stat))?
+    if stat[6] != bytes { fail RingFailure.WrongSize { want: bytes, found: stat[6] } }
+    Area { fd, at: map_area(fd, bytes, writes)?, bytes }
+}
+
+priv fn area_shut(mut a: Area) needs { Sealed } {
+    if !std.os.linux() { return }
+    if a.at != 0 { let _ = Sealed.sm_unmap(a.at, a.bytes) }
+    if a.fd >= 0 { let _ = Sealed.sm_close(a.fd) }
+    a.at = 0
+    a.fd = -1
+}
+
+priv fn area_holds(a: Area, from: u64, count: u64) -> bool { count <= a.bytes && from <= a.bytes - count }
+
+priv fn area_put(a: Area, to: u64, bytes: [u8]) needs { Sealed } fails { RingFailure } {
+    if !std.os.linux() { fail RingFailure.Unsupported }
+    if a.at == 0 || !area_holds(a, to, bytes.len()) { fail RingFailure.Invalid { detail: "${bytes.len()} bytes at ${to} of ${a.bytes}" } }
+    let _ = Sealed.sm_put(a.at + to, bytes, bytes.len())
+}
+
+/// From a mapped area.
+priv fn area_get(a: Area, from: u64, mut into: [u8]) needs { Sealed } fails { RingFailure } {
+    if !std.os.linux() { fail RingFailure.Unsupported }
+    let count = into.len()
+    if a.at == 0 || !area_holds(a, from, count) { fail RingFailure.Invalid { detail: "${count} bytes at ${from} of ${a.bytes}" } }
+    let _ = Sealed.sm_get(mut into, a.at + from, count)
+}
+
+/// From an area that is not mapped here.
+priv fn area_fetch(a: Area, from: u64, mut into: [u8]) needs { Sealed } fails { RingFailure } {
+    let count = into.len()
+    if a.fd < 0 || !area_holds(a, from, count) { fail RingFailure.Invalid { detail: "${count} bytes at ${from} of ${a.bytes}" } }
+    fetch(a.fd, from, mut into)?
+}
+
+priv fn fetch(fd: i32, from: u64, mut into: [u8]) needs { Sealed } fails { RingFailure } {
+    if !std.os.linux() { fail RingFailure.Unsupported }
+    let count = into.len()
+    let done: u64 = 0
+    while done < count {
+        let n = Sealed.sm_read(fd, mut into[done..], count - done, (from + done).to_i64()) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail RingFailure.System { step: "read", code }
+            }
+        }
+        if n <= 0 { fail RingFailure.Broken { detail: "the shared memory ended early" } }
+        done += n.to_u64()
+    }
+}

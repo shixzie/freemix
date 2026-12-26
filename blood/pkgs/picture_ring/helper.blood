@@ -1,0 +1,36 @@
+namespace freemix.picture_ring
+
+/// The helper's side of a ring.
+pub struct Desk {
+    priv input: Area
+    priv output: Area
+}
+
+/// `sizes` are those the owner named, and there is an input only if it gave one. The input cannot be written from here: the
+/// system refuses it.
+pub fn open_desk(input_fd: Option<i32>, output_fd: i32, sizes: (u64, u64)) -> Desk needs { Sealed } fails { RingFailure } {
+    if !std.os.linux() { fail RingFailure.Unsupported }
+    let input = match input_fd { .Some(fd) => open_area(fd, sizes.0, false)?, .None => Area { fd: -1, at: 0, bytes: 0 } }
+    errdefer area_shut(mut input)
+    Desk { input, output: open_area(output_fd, sizes.1, true)? }
+}
+
+pub fn Desk.shut(mut d: Desk) needs { Sealed } {
+    area_shut(mut d.input)
+    area_shut(mut d.output)
+}
+
+pub fn Desk.picture(d: Desk, from: Placed, mut into: Vec<u8>) needs { Sealed } fails { RingFailure } {
+    let count = from.form.bytes()
+    if into.len() != count { into = Vec.zeroed_u8(count) }
+    area_get(d.input, from.offset, mut into[..])?
+}
+
+/// Writes the whole answer and names its sum. The message goes out only after this has returned.
+pub fn Desk.answer(d: Desk, order: Order, pixels: [u8]) -> Answer needs { Sealed } fails { RingFailure } {
+    if pixels.len() != order.answer.form.bytes() { fail RingFailure.Invalid { detail: "an answer of ${pixels.len()} bytes" } }
+    area_put(d.output, order.answer.offset, pixels)?
+    Answer { request: order.tag.request, slot: order.slot, sum: .Some(picture_sum(pixels)) }
+}
+
+pub fn decline(order: Order) -> Answer { Answer { request: order.tag.request, slot: order.slot, sum: .None } }

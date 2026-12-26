@@ -1,0 +1,52 @@
+namespace freemix_gpu_rig
+
+test "pipe: a truncated reply and a blocked child both retire, normal EOF releases" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live } {
+        provide { freemix.process.Processes.Posix } {
+            for script in ["printf x", "exec sleep 10", "exec cat"] {
+                let id = freemix.process.Processes.start(freemix.process.ProcSpec {
+                    program: "/bin/sh", args: ["-c", script.clone()], stdin: true, stdout: true
+                })?
+                let until = std.sys.Clock.now() + 2_000_000_000
+                if script == "printf x" {
+                    let lost = try { let _ = exchange(id, [], 72, until)?; false } catch {
+                        Failure.Lost => true
+                        e => fail e
+                    }
+                    assert lost
+                } else if script == "exec sleep 10" {
+                    let late = try { let _ = exchange(id, [], 72, std.sys.Clock.now() + 20_000_000)?; false } catch {
+                        Failure.Deadline => true
+                        e => fail e
+                    }
+                    assert late
+                } else {
+                    assert std.text.from_utf8_lossy(exchange(id, b"test", 4, until)?) == "test"
+                }
+                assert finish(id, "live", script == "exec cat")?
+                assert (try freemix.process.Processes.poll_once(id)) is .Err(freemix.process.ProcError.UnknownChild { .. })
+            }
+        }
+    }
+}
+
+test "pipe: a child echoing the command cannot publish pixels or keep its session" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live, freemix.picture_ring.Sealed } {
+        provide { freemix.process.Processes.Posix } {
+            let c = freemix.gpu_job.Canvas { width: 8, height: 6 }
+            let id = freemix.process.Processes.start(freemix.process.ProcSpec { program: "/bin/cat", stdin: true, stdout: true })?
+            let rings: Vec<freemix.picture_ring.Ring> = []
+            let tag = freemix.picture_ring.Tag { request: 1, frame: 2, layer: 3, generation: 4 }
+            let overlay = freemix.gpu_job.Overlay { x: 1, y: 1, opacity: 7500, smooth: false }
+            let inputs = [source(c, 10, true), source(c, 13, false)]
+            let (path, pixels) = attempt(id, mut rings, c, tag, overlay, inputs, 2_000_000_000)?
+            assert path == .Mismatch && pixels.is_empty()
+            let result = cpu(c.plan(overlay), inputs)?
+            assert result.len() == 192 && result != inputs[0].data
+            assert finish(id, "live", false)?
+            assert (try freemix.process.Processes.poll_once(id)) is .Err(freemix.process.ProcError.UnknownChild { .. })
+        }
+    }
+}

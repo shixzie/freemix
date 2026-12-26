@@ -1,0 +1,17 @@
+namespace freemix_verify
+
+test "GPU grants allow only the helper entries to link the worker and keep shared descriptors and loaders out of other apps" {
+    assert granted("freemix-gpu", "freemix.gpu_worker")
+    assert granted("freemix-gpu-fixture", "freemix.gpu_worker")
+    assert granted("freemix-gpu-rig", "freemix.picture_ring")
+    assert !granted("freemix-gpu-rig", "freemix.gpu_worker")
+    assert !granted("freemix-gpu-rig", "freemix.dynlib")
+    for target in ["freemix.gpu_worker", "freemix.dynlib", "freemix.picture_ring"] {
+        for testing in [true, false] {
+            let packages: Map<str, Vec<Edge>> = Map.new()
+            packages.insert(target.clone(), [])
+            packages.insert("freemixd", [Edge { target: target.clone(), testing, external: false }])
+            assert (try dependencies(packages)).is_err()
+        }
+    }
+}

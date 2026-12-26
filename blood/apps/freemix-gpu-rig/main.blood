@@ -1,0 +1,242 @@
+namespace freemix_gpu_rig
+
+@derive(Show)
+priv enum Failure { Deadline, Lost, Unexpected { detail: str } }
+
+priv fn check_time(until: u64) needs { std.sys.Clock } fails { Failure } {
+    if std.sys.Clock.now() >= until { fail Failure.Deadline }
+}
+
+/// One absolute deadline across short writes, short reads and all waits.
+priv fn exchange(id: u64, send: [u8], count: u64, until: u64) -> Vec<u8>
+    needs { freemix.process.Processes, std.sys.Clock } fails { Failure, freemix.process.ProcError } {
+    check_time(until)?
+    let out = Vec.zeroed_u8(count)
+    let (w, r) = (0u64, 0u64)
+    while w < send.len() || r < count {
+        check_time(until)?
+        let _ = freemix.process.Processes.poll_once(id)?
+        let writing = w < send.len()
+        let progress = if writing { freemix.process.Processes.write(id, .Stdin, send[w..])? }
+            else { freemix.process.Processes.read(id, .Stdout, mut out[r..])? }
+        match progress {
+            .Moved { bytes } => if writing { w += bytes } else { r += bytes }
+            .Closed => fail Failure.Lost
+            .Blocked => { let _ = freemix.process.Processes.wait(id, writing, 2)? }
+        }
+    }
+    check_time(until)?
+    out
+}
+
+priv fn source(c: freemix.gpu_job.Canvas, seed: u64, solid: bool) -> freemix.types.RawVideo {
+    let dims = freemix.types.VideoDimensions { width: c.width.to_u64(), height: c.height.to_u64() }
+    let data: Vec<u8> = Vec.with_capacity(c.source().bytes())
+    for y in 0..dims.height { for x in 0..dims.width {
+        data.push(((x * 19 + seed * 53) % 256).to_u8())
+        data.push(((y * 23 + seed * 11) % 256).to_u8())
+        data.push(((x + y * 3 + seed * 17) % 256).to_u8())
+        data.push(if solid { 255 } else { ((x * 7 + y * 13 + seed) % 256).to_u8() })
+    } }
+    freemix.types.RawVideo {
+        format: freemix.types.VideoFormat { dims, rate: freemix.types.FPS_30, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED }
+        data: move data, pts_ns: 0, duration_ns: 1
+    }
+}
+
+priv fn cpu(plan: freemix.compositor.RenderPlan, inputs: [freemix.types.RawVideo]) -> Vec<u8> fails { Failure } {
+    let frame = freemix.compositor.compose_cpu(plan, inputs) catch { e => fail Failure.Unexpected { detail: "CPU: ${std.text.show(e)}" } }
+    frame.data
+}
+
+@derive(Copy, Eq, Show)
+priv enum Path { Device, Decline, NoCard, Dead, Late, Mismatch, BadSum }
+
+priv fn request(id: u64, mut ring: freemix.picture_ring.Ring, c: freemix.gpu_job.Canvas, tag: freemix.picture_ring.Tag,
+    overlay: freemix.gpu_job.Overlay, inputs: [freemix.types.RawVideo], until: u64) -> (Path, Vec<u8>)
+    needs { freemix.process.Processes, std.sys.Clock, freemix.picture_ring.Sealed }
+    fails { Failure, freemix.process.ProcError, freemix.picture_ring.RingFailure } {
+    let .Some(order) = ring.begin(tag, c.output())? else { fail Failure.Unexpected { detail: "slot unavailable" } }
+    let work = order
+    for input in inputs {
+        ring.add(mut work, c.source(), input.data) catch {
+            e => { ring.cancel(work); fail move e }
+        }
+    }
+    let bytes = exchange(id, freemix.gpu_job.command(work, overlay), freemix.gpu_job.REPLY_BYTES, until)?
+    let answer = freemix.gpu_job.matched(bytes, tag, work.slot) catch {
+        freemix.picture_ring.RingFailure.Broken { .. } => return (.Mismatch, [])
+        e => fail move e
+    }
+    let out: Vec<u8> = []
+    let settled = ring.settle(answer, tag.generation, mut out) catch {
+        freemix.picture_ring.RingFailure.Broken { .. } => return (.BadSum, [])
+        e => fail move e
+    }
+    check_time(until)?
+    if ring.outstanding() != 0 { fail Failure.Unexpected { detail: "slot still lent" } }
+    match settled {
+        .Picture { tag: got, form } if got == tag && form == c.output() => (.Device, move out)
+        .Declined { tag: got } if got == tag => (.Decline, [])
+        _ => (.Mismatch, [])
+    }
+}
+
+/// Send each slice directly so the client needs no concatenated copy of the two pictures.
+priv fn pipe_request(id: u64, c: freemix.gpu_job.Canvas, tag: freemix.picture_ring.Tag, overlay: freemix.gpu_job.Overlay,
+    inputs: [freemix.types.RawVideo], until: u64) -> (Path, Vec<u8>)
+    needs { freemix.process.Processes, std.sys.Clock }
+    fails { Failure, freemix.process.ProcError, freemix.picture_ring.RingFailure } {
+    check_time(until)?
+    if inputs.len() != 2 { return (.Mismatch, []) }
+    let header = freemix.gpu_job.pipe_command(c, tag, overlay, inputs[0].data, inputs[1].data)?
+    let _ = exchange(id, header, 0, until)?
+    let _ = exchange(id, inputs[0].data, 0, until)?
+    let reply = exchange(id, inputs[1].data, freemix.gpu_job.PIPE_REPLY_BYTES, until)?
+    let sum = freemix.gpu_job.pipe_matched(c, tag, reply)?
+    check_time(until)?
+    let .Some(expected_sum) = sum else { return (.Decline, []) }
+    let pixels = exchange(id, [], freemix.gpu_job.pipe_bytes(c)?, until)?
+    let good = freemix.gpu_job.pipe_verified(c, expected_sum, pixels)?
+    check_time(until)?
+    if !good { return (.BadSum, []) }
+    (.Device, move pixels)
+}
+
+priv fn attempt(id: u64, mut rings: [freemix.picture_ring.Ring], c: freemix.gpu_job.Canvas, tag: freemix.picture_ring.Tag,
+    overlay: freemix.gpu_job.Overlay, inputs: [freemix.types.RawVideo], limit: u64) -> (Path, Vec<u8>)
+    needs { freemix.process.Processes, std.sys.Clock, freemix.picture_ring.Sealed }
+    fails { Failure, freemix.process.ProcError, freemix.picture_ring.RingFailure } {
+    let until = std.sys.Clock.now() + limit
+    if std.os.target() is .MacOs {
+        return try { pipe_request(id, c, tag, overlay, inputs, until)? } catch {
+            Failure.Deadline => (.Late, [])
+            Failure.Lost => (.Dead, [])
+            freemix.process.ProcError.Io { .. } => (.Dead, [])
+            freemix.picture_ring.RingFailure.Invalid { .. } => (.Mismatch, [])
+            freemix.picture_ring.RingFailure.Broken { .. } => (.Mismatch, [])
+            e => fail e
+        }
+    }
+    try { request(id, mut rings[0], c, tag, overlay, inputs, until)? } catch {
+        Failure.Deadline => (.Late, [])
+        Failure.Lost => (.Dead, [])
+        e => fail e
+    }
+}
+
+priv fn expected(mode: str, n: u64) -> Path {
+    match mode {
+        "hardware" => .NoCard
+        "exit" => .Dead
+        "stall" => .Late
+        "stale" => .Mismatch
+        "corrupt" => .BadSum
+        _ => if n == 2 { .Decline } else { .Device }
+    }
+}
+
+priv fn frames(id: u64, mut rings: [freemix.picture_ring.Ring], c: freemix.gpu_job.Canvas, mode: str, generation: u64)
+    needs { freemix.process.Processes, std.sys.Clock, std.sys.Stdio, freemix.picture_ring.Sealed }
+    fails { Failure, freemix.process.ProcError, freemix.picture_ring.RingFailure } {
+    let hello = exchange(id, [], 1, std.sys.Clock.now() + 8_000_000_000)?
+    // Only the explicit two-binary validation run accepts a test handshake. A hardware run
+    // takes no fixture path and must never accept a software worker, even by mistake.
+    let wanted: u8 = match mode { "hardware" => 'N', "live" => 'H', _ => 'T' }
+    if hello[0] != wanted { fail Failure.Unexpected { detail: "unexpected device policy" } }
+    if std.os.target() is .MacOs && mode == "live" { std.sys.Stdio.eprintln("macOS pipes: production hardware handshake H") }
+    let count = if mode == "render" || mode == "live" { 5u64 } else { 1u64 }
+    let limit = if mode == "stall" { 50_000_000u64 } else { 3_000_000_000u64 }
+    for n in 0..count {
+        let tag = freemix.picture_ring.Tag { request: 71 + n, frame: 1234 + n, layer: 9 + n, generation }
+        let overlay = freemix.gpu_job.Overlay { x: (n * 7 + 3).to_u32(), y: (n * 3 + 1).to_u32(), opacity: (3500 + 1200 * n).to_u32(), smooth: n == 2 }
+        let inputs = [source(c, n + generation, true), source(c, n + 11, false)]
+        let plan = c.plan(overlay)
+        let (path, pixels): (Path, Vec<u8>) = if hello[0] == 'N' { (.NoCard, []) } else { attempt(id, mut rings, c, tag, overlay, inputs, limit)? }
+        // A failed session never gets another order. Nothing copied from its output survives fallback.
+        let result = if path == .Device { move pixels } else { cpu(plan, inputs)? }
+        if path != expected(mode, n) || result != cpu(plan, inputs)? || result.len() != c.output().bytes() || result == inputs[0].data {
+            fail Failure.Unexpected { detail: "${mode} frame ${n}: ${path}, wrong route or pixels" }
+        }
+        std.sys.Stdio.eprintln("${mode} frame ${tag.frame} generation ${generation}: ${path}, ${result.len()} bytes match CPU")
+        if path != .Device && path != .Decline { break }
+    }
+}
+
+/// Normal sessions end on EOF. A stale, corrupt or late session is terminated immediately.
+priv fn finish(id: u64, mode: str, passed: bool) -> bool needs { freemix.process.Processes, std.sys.Clock } fails { freemix.process.ProcError } {
+    if passed && (mode == "render" || mode == "live" || mode == "hardware") {
+        freemix.process.Processes.close(id, .Stdin)?
+        let until = std.sys.Clock.now() + 2_000_000_000
+        while std.sys.Clock.now() < until {
+            let state = freemix.process.Processes.poll_once(id)?
+            if state.phase is .Exited { exit } {
+                freemix.process.Processes.release(id)?
+                return exit == freemix.process.ProcExit.Code { code: if mode == "hardware" { 3 } else { 0 } }
+            }
+            let _ = freemix.process.Processes.wait(id, false, 2)?
+        }
+        freemix.process.Processes.abort(id)?
+        return false
+    }
+    freemix.process.Processes.abort(id)?
+    true
+}
+
+priv fn session(program: str, mode: str, generation: u64)
+    needs { freemix.process.Processes, std.sys.Clock, std.sys.Stdio, freemix.picture_ring.Sealed }
+    fails { Failure, freemix.process.ProcError, freemix.picture_ring.RingFailure } {
+    let .Some(c) = freemix.gpu_job.canvas(65, 37) else { fail Failure.Unexpected { detail: "canvas" } }
+    let rings: Vec<freemix.picture_ring.Ring> = []
+    defer { if !rings.is_empty() { rings[0].shut() } }
+    let share: Vec<freemix.process.SharedFd> = []
+    if std.os.linux() {
+        let room = c.room()
+        rings.push(freemix.picture_ring.new_ring(1, room, room)?)
+        if rings[0].sizes() != (room.input, room.output) || !rings[0].fits([c.source(), c.source()], c.output()) {
+            fail Failure.Unexpected { detail: "wrong ring layout for the helper" }
+        }
+        for (name, fd) in rings[0].shares() { share.push(freemix.process.SharedFd { name: name.clone(), fd }) }
+    }
+    let args: Vec<str> = ["${c.width}", "${c.height}"]
+    if mode != "hardware" && mode != "live" { args.push(mode.clone()) }
+    let id = freemix.process.Processes.start(freemix.process.ProcSpec { program: program.clone(), args, stdin: true, stdout: true, share, stderr_limit: 4096 })?
+    let result = try { frames(id, mut rings, c, mode, generation)?; true } catch {
+        Failure.Unexpected { detail } => { std.sys.Stdio.eprintln(detail); false }
+        _ => { std.sys.Stdio.eprintln("${mode}: session transport failed"); false }
+    }
+    if !result {
+        if (try freemix.process.Processes.stderr(id)) is .Ok(tail) { std.sys.Stdio.eprintln(std.text.from_utf8_lossy(tail.bytes)) }
+    }
+    let closed = finish(id, mode, result) catch { e => {
+        freemix.process.Processes.abort(id)?
+        fail move e
+    } }
+    if !closed { fail Failure.Unexpected { detail: "${mode}: unclean shutdown" } }
+    if !((try freemix.process.Processes.poll_once(id)) is .Err(freemix.process.ProcError.UnknownChild { .. })) {
+        fail Failure.Unexpected { detail: "child ${id} still registered" }
+    }
+    if !result { fail Failure.Unexpected { detail: "${mode} failed" } }
+    std.sys.Stdio.eprintln("${mode}: child reaped and released")
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 2 && args.len() != 1 { return 2 }
+    if !std.os.linux() && !(std.os.target() is .MacOs) {
+        std.sys.Stdio.eprintln("freemix-gpu-rig: sealed picture transport unavailable")
+        return 3
+    }
+    provide { std.Unsafe, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } {
+        provide { freemix.picture_ring.Sealed, freemix.process.Processes.Posix } {
+            let modes: Vec<str> = if args.len() == 1 { ["live"] } else { ["hardware", "render", "exit", "stall", "stale", "corrupt", "render"] }
+            for i in 0..modes.len() {
+                try { session(args[if i == 0 { 0 } else { 1 }], modes[i], i + 1)? } catch {
+                    Failure.Unexpected { detail } => { std.sys.Stdio.eprintln(detail); return 1 }
+                    _ => { std.sys.Stdio.eprintln("${modes[i]}: process or shared memory failure"); return 1 }
+                }
+            }
+            0
+        }
+    }
+}

@@ -1,0 +1,75 @@
+namespace freemix.gpu_job
+
+// One outstanding request. A header is followed by exactly two tight frames, or in the
+// reverse direction one frame for a picture and no bytes at all for a decline.
+pub const PIPE_COMMAND_BYTES: u64 = COMMAND_BYTES + 24
+pub const PIPE_REPLY_BYTES: u64 = REPLY_BYTES + 8
+
+/// The canvas comes from the launch arguments. Never allocate from a length on the pipe.
+pub fn pipe_bytes(c: Canvas) -> u64 fails { freemix.picture_ring.RingFailure } {
+    if canvas(c.width.to_u64(), c.height.to_u64()) is .None {
+        fail freemix.picture_ring.RingFailure.Invalid { detail: "pipe canvas" }
+    }
+    c.source().bytes()
+}
+
+pub fn pipe_command(c: Canvas, t: freemix.picture_ring.Tag, p: Overlay, a: [u8], b: [u8]) -> Vec<u8> fails { freemix.picture_ring.RingFailure } {
+    let n = pipe_bytes(c)?
+    if t.request == 0 || a.len() != n || b.len() != n { fail freemix.picture_ring.RingFailure.Invalid { detail: "pipe inputs" } }
+    let order = freemix.picture_ring.Order {
+        tag: t, slot: 0, fresh: true,
+        pictures: [freemix.picture_ring.Placed { form: c.source(), offset: 0 }, freemix.picture_ring.Placed { form: c.source(), offset: c.room().output }],
+        answer: freemix.picture_ring.Placed { form: c.output(), offset: 0 }
+    }
+    let head = command(order, p)
+    head.push_u64_le(n)
+    head.push_u64_le(freemix.picture_ring.picture_sum(a))
+    head.push_u64_le(freemix.picture_ring.picture_sum(b))
+    head
+}
+
+pub fn pipe_unpack(c: Canvas, head: [u8], last: u64) -> (freemix.picture_ring.Tag, Option<Overlay>) fails { freemix.picture_ring.RingFailure } {
+    let n = pipe_bytes(c)?
+    if head.len() != PIPE_COMMAND_BYTES || std.bytes.load_u64_le(head, COMMAND_BYTES) != n {
+        fail freemix.picture_ring.RingFailure.Broken { detail: "pipe command length" }
+    }
+    let (order, work) = unpack(c, head[..COMMAND_BYTES])?
+    if !order.fresh || order.tag.request <= last || order.answer.form != c.output() || order.pictures[0].form != c.source() || order.pictures[1].form != c.source() {
+        fail freemix.picture_ring.RingFailure.Broken { detail: "pipe command shape or sequence" }
+    }
+    (order.tag, work)
+}
+
+pub fn pipe_inputs(c: Canvas, head: [u8], a: [u8], b: [u8]) fails { freemix.picture_ring.RingFailure } {
+    let n = pipe_bytes(c)?
+    if head.len() != PIPE_COMMAND_BYTES || a.len() != n || b.len() != n ||
+        std.bytes.load_u64_le(head, COMMAND_BYTES + 8) != freemix.picture_ring.picture_sum(a) ||
+        std.bytes.load_u64_le(head, COMMAND_BYTES + 16) != freemix.picture_ring.picture_sum(b) {
+        fail freemix.picture_ring.RingFailure.Broken { detail: "pipe input checksum or length" }
+    }
+}
+
+/// Empty payload means a decline. A successful renderer must supply the complete canvas.
+pub fn pipe_reply(c: Canvas, t: freemix.picture_ring.Tag, pixels: [u8]) -> Vec<u8> fails { freemix.picture_ring.RingFailure } {
+    let n = pipe_bytes(c)?
+    if !pixels.is_empty() && pixels.len() != n { fail freemix.picture_ring.RingFailure.Invalid { detail: "pipe output" } }
+    let answer = freemix.picture_ring.Answer { request: t.request, slot: 0, sum: if pixels.is_empty() { .None } else { .Some(freemix.picture_ring.picture_sum(pixels)) } }
+    let head = reply(answer, t)
+    head.push_u64_le(pixels.len())
+    head
+}
+
+/// Check every identity before reading the body. Return its expected checksum, or None for decline.
+pub fn pipe_matched(c: Canvas, t: freemix.picture_ring.Tag, head: [u8]) -> Option<u64> fails { freemix.picture_ring.RingFailure } {
+    let n = pipe_bytes(c)?
+    if head.len() != PIPE_REPLY_BYTES { fail freemix.picture_ring.RingFailure.Broken { detail: "pipe reply length" } }
+    let answer = matched(head[..REPLY_BYTES], t, 0)?
+    let count = if answer.sum is .Some(_) { n } else { 0 }
+    if std.bytes.load_u64_le(head, REPLY_BYTES) != count { fail freemix.picture_ring.RingFailure.Broken { detail: "pipe payload length" } }
+    answer.sum
+}
+
+pub fn pipe_verified(c: Canvas, sum: u64, pixels: [u8]) -> bool fails { freemix.picture_ring.RingFailure } {
+    let n = pipe_bytes(c)?
+    pixels.len() == n && freemix.picture_ring.picture_sum(pixels) == sum
+}

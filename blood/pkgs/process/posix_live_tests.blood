@@ -89,9 +89,10 @@ priv fn live_dies(pid: i32) -> bool needs { std.sys.ProcSys, std.sys.Fs, std.sys
 
 priv fn live_pid(line: str) -> i32 { (std.num.parse_u64(line) ?? 0).to_i32() }
 
-/// This process's open descriptors, or 0 where only Linux could tell.
+/// This process's open descriptors, or 0 on unsupported systems.
 priv fn live_fds() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.os.target() is .Linux { return std.sys.Fs.list("/proc/self/fd")?.len() }
+    if std.os.target() is .MacOs { return std.sys.Fs.list("/dev/fd")?.len() }
     0
 }
 
@@ -417,6 +418,90 @@ test "posix live: a child inherits no descriptor besides its own ports" {
         std.sys.close_raw(kept)
         assert seen == "shut"
         assert plain && ported
+    } }
+}
+
+/// The read end of a pipe that holds `text` and then ends.
+priv fn live_filled(text: str) -> i32 needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut pair)?
+    let _ = std.os.Libc.write(pair.write, std.bytes.of_str(text))?
+    std.sys.close_raw(pair.write)
+    pair.read
+}
+
+test "posix live: shared descriptors arrive in order as 4 and up, whatever their numbers here" {
+    provide { LiveRig } { provide { Processes.Posix } {
+        let before = live_fds()?
+        let fds: Vec<i32> = []
+        for text in ["zero", "one", "two", "three", "four", "five"] { fds.push(live_filled(text)?) }
+        // Backwards, so that low numbers here are other entries' numbers in the child.
+        let share: Vec<SharedFd> = []
+        for i in 0..6 { share.push(SharedFd { name: "part ${i}", fd: fds[5 - i] }) }
+        assert share_number(0) == 4 && share_number(5) == 9
+        let spec = live_sh("for n in 4 5 6 7 8 9; do cat <&$$n; printf ' '; done", [])
+        spec.share = share
+        let id = Processes.start(spec)?
+        assert live_text(id)? == "five four three two one zero "
+        assert finish(id)? == .Some(.Code { code: 0 })
+        Processes.release(id)?
+        // Ours are still open, and only those.
+        assert live_fds()? == before + 6
+        for fd in fds { std.sys.close_raw(fd) }
+        assert live_fds()? == before
+    } }
+}
+
+test "posix live: shared descriptor stays separate from the extra pipe and the next spawn" {
+    provide { LiveRig } { provide { Processes.Posix } {
+        let fd = live_filled("picture")?
+        defer std.sys.close_raw(fd)
+        let spec = live_sh("printf ready >&3; cat <&4", [])
+        spec.extra = .FromChild
+        spec.share = [SharedFd { name: "pictures", fd }]
+        let id = Processes.start(spec)?
+        let next = Processes.start(live_sh("if (: <&4) 2>/dev/null; then echo open; else echo shut; fi", []))?
+        assert live_text(id)? == "picture"
+        let reply: Vec<u8> = []
+        assert slurp(id, .Extra, mut reply)?
+        assert std.text.from_utf8_lossy(reply) == "ready"
+        assert live_text(next)? == "shut\n"
+        for child in [id, next] {
+            assert finish(child)? == .Some(.Code { code: 0 })
+            Processes.release(child)?
+        }
+    } }
+}
+
+test "posix live: only the child holds a shared descriptor, not its guard and not the next child" {
+    if !(std.os.target() is .Linux) { return }
+    provide { LiveRig } { provide { Processes.Posix } {
+        let fd = std.os.Libc.open("/dev/null", std.os.O_RDONLY, 0)?
+        let a = Processes.start(ProcSpec { program: "sleep", args: ["30"], share: [SharedFd { name: "pictures", fd }] })?
+        let b = Processes.start(ProcSpec { program: "sleep", args: ["30"] })?
+        std.sys.close_raw(fd)
+        let pid = Processes.poll_once(a)?.pid
+        assert live_holds(pid, ["0", "1", "2", "4"])?
+        assert live_holds(live_group(pid), ["0", "1", "2"])?
+        assert live_holds(Processes.poll_once(b)?.pid, ["0", "1", "2"])?
+        Processes.abort(a)?
+        Processes.abort(b)?
+    } }
+}
+
+test "posix live: a start that fails over a shared descriptor leaks nothing" {
+    provide { LiveRig } { provide { Processes.Posix } {
+        let fd = std.os.Libc.open("/dev/null", std.os.O_RDONLY, 0)?
+        let before = live_fds()?
+        for bad in [
+            // A closed source must fail before any pipe or copy can reuse its number.
+            ProcSpec { program: "true", stdin: true, share: [SharedFd { name: "good", fd }, SharedFd { name: "gone", fd: 9999 }] },
+            ProcSpec { program: "freemix-no-such-program", share: [SharedFd { name: "good", fd }] },
+        ] {
+            assert (try Processes.start(bad)) is .Err(ProcError.SpawnFailed { .. })
+        }
+        assert live_fds()? == before
+        std.sys.close_raw(fd)
     } }
 }
 

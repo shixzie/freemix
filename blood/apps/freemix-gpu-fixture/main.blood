@@ -1,0 +1,12 @@
+namespace freemix_gpu_fixture
+
+// Separate executable for the rig only. Never shipped as the production helper.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 3 { return 2 }
+    let mode: freemix.gpu_worker.Mode = match args[2] {
+        "render" => .Fixture, "exit" => .Exit, "stall" => .Stall, "stale" => .Stale, "corrupt" => .Corrupt,
+        _ => return 2
+    }
+    provide { std.Unsafe, std.os.Libc } { freemix.gpu_worker.start(args[..2], mode) }
+}

@@ -1,0 +1,12 @@
+Package {
+    name: "freemix.gpu_worker"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.gpu_job", allow_ffi: true }
+        Dep { name: "freemix.picture_ring", allow_ffi: true }
+        Dep { name: "freemix.dynlib", allow_ffi: true }
+        Dep { name: "freemix.gpu_picture", allow_ffi: true }
+        Dep { name: "freemix.vulkan", allow_ffi: true }
+        Dep { name: "freemix.compositor" }
+    ]
+}

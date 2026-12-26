@@ -1,0 +1,192 @@
+namespace freemix.picture_ring
+
+// The owner's side. Which slot is lent, for what, and how large its answer is stands only here and is never read back
+// from shared memory or from an answer.
+
+/// The names under which a helper gets the two areas, in this order.
+pub const INPUT_NAME: str = "pictures-in"
+pub const OUTPUT_NAME: str = "pictures-out"
+pub const MOST_SLOTS: u64 = 8
+
+@derive(Copy, Eq)
+priv struct Lent { tag: Tag, answer: Form, filled: u64, pictures: u64 }
+
+/// Drop it only through `shut`. After a helper died or broke the agreement it is shut and a new one made: a process that is stuck in
+/// the kernel can then never write into the new one.
+pub struct Ring {
+    priv input: Area
+    priv output: Area
+    priv input_slot: u64
+    priv output_slot: u64
+    priv slots: Vec<Option<Lent>>
+    /// How much of each slot has memory: input, output.
+    priv taken: Vec<(u64, u64)>
+    /// The request whose picture the caller's buffer holds, 0 for none, and its form.
+    priv held: u64
+    priv held_form: Form
+    /// Every request up to this one was given out.
+    priv last: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Settled {
+    /// The picture is whole and in the caller's memory.
+    Picture { tag: Tag, form: Form }
+    /// Whole or not, it belongs to a generation that is over. Its slot is free.
+    Outdated { tag: Tag }
+    /// Changed rows of a picture that the caller does not hold. Its slot is free, and the next order asks for a whole one.
+    Missed { tag: Tag }
+    /// The helper could not do it.
+    Declined { tag: Tag }
+}
+
+/// Bytes of one slot: all input pictures together, and the answer.
+@derive(Copy, Eq, Show)
+pub struct Room { pub input: u64, pub output: u64 }
+
+/// `slots` requests at once, none ever larger than `most`; a helper that gets no pictures has an `input` of 0. A running helper
+/// cannot be given another ring, so `most` is the largest size that may come up while it lives. It costs address space only:
+/// memory is taken for `now` here, and for more when a larger request first uses a slot.
+pub fn new_ring(slots: u64, most: Room, now: Room) -> Ring needs { Sealed } fails { RingFailure } {
+    if !std.os.linux() { fail RingFailure.Unsupported }
+    if slots == 0 || slots > MOST_SLOTS || most.input > MOST_AREA_BYTES || most.output > MOST_AREA_BYTES || most.output == 0 {
+        fail RingFailure.Invalid { detail: "${slots} slots of ${most.input} and ${most.output} bytes" }
+    }
+    let input_slot = aligned(most.input)
+    let output_slot = aligned(most.output)
+    let input = if input_slot == 0 { Area { fd: -1, at: 0, bytes: 0 } } else { make_area(c"freemix-pictures-in", input_slot * slots, true)? }
+    errdefer area_shut(mut input)
+    let output = make_area(c"freemix-pictures-out", output_slot * slots, false)?
+    errdefer area_shut(mut output)
+    let free: Vec<Option<Lent>> = []
+    let taken: Vec<(u64, u64)> = []
+    for i in 0..slots {
+        area_reserve(input, i * input_slot, aligned(now.input))?
+        area_reserve(output, i * output_slot, aligned(now.output))?
+        free.push(.None)
+        taken.push((aligned(now.input), aligned(now.output)))
+    }
+    Ring { input, output, input_slot, output_slot, slots: free, taken, held: 0, held_form: tight(.Rgba8, 1, 1), last: 0 }
+}
+
+/// For `ProcSpec.share`, in this order: the input if there is one, and the output.
+pub fn Ring.shares(r: Ring) -> Vec<(str, i32)> {
+    let out: Vec<(str, i32)> = []
+    if r.input.fd >= 0 { out.push((INPUT_NAME, r.input.fd)) }
+    out.push((OUTPUT_NAME, r.output.fd))
+    out
+}
+/// What the helper is told at its start, to compare with what it was given.
+pub fn Ring.sizes(r: Ring) -> (u64, u64) { (r.input.bytes, r.output.bytes) }
+
+pub fn Ring.shut(mut r: Ring) needs { Sealed } {
+    area_shut(mut r.input)
+    area_shut(mut r.output)
+    r.slots.clear()
+}
+
+pub fn Ring.outstanding(r: Ring) -> u64 {
+    let n: u64 = 0
+    for s in r.slots { if s is .Some(_) { n += 1 } }
+    n
+}
+
+/// Whether a request of this size can ever be taken. If not, only a new helper with a larger ring can do it.
+pub fn Ring.fits(r: Ring, pictures: [Form], answer: Form) -> bool {
+    let sum: u64 = 0
+    for p in pictures { sum += aligned(p.bytes()) }
+    sum <= r.input_slot && answer.bytes() <= r.output_slot && pictures.len() <= MOST_PICTURES
+}
+
+/// Takes a slot, or `None` while all are lent; nobody waits here. `tag.request` must be larger than every one before it.
+pub fn Ring.begin(mut r: Ring, tag: Tag, answer: Form) -> Option<Order> needs { Sealed } fails { RingFailure } {
+    check_form(answer)?
+    if answer.bytes() > r.output_slot { fail RingFailure.Invalid { detail: "an answer larger than its slot" } }
+    if tag.request <= r.last { fail RingFailure.Invalid { detail: "request ${tag.request} was given out before" } }
+    for i in 0..r.slots.len() {
+        if r.slots[i] is .Some(_) { continue }
+        let (input, output) = r.taken[i]
+        if answer.bytes() > output {
+            area_reserve(r.output, i * r.output_slot, aligned(answer.bytes()))?
+            r.taken[i] = (input, aligned(answer.bytes()))
+        }
+        r.slots[i] = .Some(Lent { tag, answer, filled: 0, pictures: 0 })
+        r.last = tag.request
+        return .Some(Order { tag, slot: i.to_u32(), fresh: r.held == 0, pictures: [], answer: Placed { form: answer, offset: i * r.output_slot } })
+    }
+    .None
+}
+
+/// Copies one more input picture into the order's slot. After a refusal, `cancel`.
+pub fn Ring.add(mut r: Ring, mut order: Order, form: Form, pixels: [u8]) needs { Sealed } fails { RingFailure } {
+    let slot = order.slot.to_u64()
+    let lent = r.lent(slot, order.tag.request)?
+    check_form(form)?
+    if lent.pictures >= MOST_PICTURES || pixels.len() != form.bytes() || lent.filled + pixels.len() > r.input_slot {
+        fail RingFailure.Invalid { detail: "picture ${lent.pictures} of ${pixels.len()} bytes does not fit" }
+    }
+    let offset = slot * r.input_slot + lent.filled
+    let (input, output) = r.taken[slot]
+    let need = lent.filled + aligned(pixels.len())
+    if need > input {
+        area_reserve(r.input, slot * r.input_slot, need)?
+        r.taken[slot] = (need, output)
+    }
+    area_put(r.input, offset, pixels)?
+    lent.filled += aligned(pixels.len())
+    lent.pictures += 1
+    r.slots[slot] = .Some(lent)
+    order.pictures.push(Placed { form, offset })
+}
+
+/// For an order that was never sent.
+pub fn Ring.cancel(mut r: Ring, order: Order) {
+    let slot = order.slot.to_u64()
+    if slot < r.slots.len() && r.slots[slot] is .Some(lent) && lent.tag.request == order.tag.request { r.slots[slot] = .None }
+}
+
+priv fn Ring.lent(r: Ring, slot: u64, request: u64) -> Lent fails { RingFailure } {
+    if slot < r.slots.len() && r.slots[slot] is .Some(lent) && lent.tag.request == request { return lent }
+    fail RingFailure.Broken { detail: "request ${request} is not in slot ${slot}" }
+}
+
+/// Takes the answer: copies the picture out once, then checks that copy, so what the helper writes afterwards changes
+/// nothing. `into` is the same buffer every time, since an answer may bring only the rows that changed; it is not touched
+/// between two calls. `Broken` means that this helper is not to be used any more, and that `into` holds nothing of use.
+pub fn Ring.settle(mut r: Ring, answer: Answer, generation: u64, mut into: Vec<u8>) -> Settled needs { Sealed } fails { RingFailure } {
+    let slot = answer.slot.to_u64()
+    let lent = r.lent(slot, answer.request)?
+    let .Some(sum) = answer.sum else {
+        r.slots[slot] = .None
+        return .Declined { tag: lent.tag }
+    }
+    if lent.tag.generation != generation {
+        r.slots[slot] = .None
+        r.held = 0
+        return .Outdated { tag: lent.tag }
+    }
+    let form = lent.answer
+    let count = form.bytes()
+    let from: u64 = 0
+    let end = count
+    if answer.base != 0 {
+        let after = answer.first.to_u64() + answer.rows.to_u64()
+        if form.format is .Nv12 || form.format is .P010 || after > form.height.to_u64() {
+            fail RingFailure.Broken { detail: "rows ${answer.first} to ${after} of ${form.height}" }
+        }
+        if answer.base != r.held || r.held_form != form || into.len() != count {
+            r.slots[slot] = .None
+            r.held = 0
+            return .Missed { tag: lent.tag }
+        }
+        from = answer.first.to_u64() * form.stride.to_u64()
+        end = after * form.stride.to_u64()
+    } else if into.len() != count { into = Vec.zeroed_u8(count) }
+    r.held = 0
+    area_fetch(r.output, slot * r.output_slot + from, mut into[from..end])?
+    if picture_sum(into[from..end]) != sum { fail RingFailure.Broken { detail: "request ${answer.request}: the picture is not the one that was announced" } }
+    r.slots[slot] = .None
+    r.held = answer.request
+    r.held_form = form
+    .Picture { tag: lent.tag, form }
+}

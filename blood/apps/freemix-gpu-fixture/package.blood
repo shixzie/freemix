@@ -1,0 +1,7 @@
+Package {
+    name: "freemix-gpu-fixture"
+    src: "."
+    entry: "freemix_gpu_fixture.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "freemix.gpu_worker", allow_ffi: true }]
+}

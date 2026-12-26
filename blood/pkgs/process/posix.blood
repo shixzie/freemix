@@ -88,6 +88,8 @@ priv struct Ends {
     err_parent: i32 = -1
     extra_child: i32 = -1
     extra_parent: i32 = -1
+    /// Copies of `ProcSpec.share` for the start, at or above LIFT_MIN so that no action overwrites one.
+    shared: [i32; 6] = [-1; 6]
 }
 
 priv fn posix() -> bool {
@@ -106,6 +108,7 @@ priv fn close_child_ends(mut e: Ends) needs { std.os.Libc } {
     shut(mut e.out_child)
     shut(mut e.err_child)
     shut(mut e.extra_child)
+    for fd in mut e.shared { shut(mut fd) }
 }
 
 priv fn close_ends(mut e: Ends) needs { std.os.Libc } {
@@ -148,6 +151,9 @@ priv fn open_pipe(mut read: i32, mut write: i32, parent_reads: bool)
 }
 
 priv fn open_ends(spec: ProcSpec, mut e: Ends) needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    // Check all sources before a pipe or an earlier copy can reuse a closed source number.
+    for part in spec.share { let _ = std.os.Libc.fcntl(part.fd, F_GETFD, 0)? }
+    for i in 0..spec.share.len() { e.shared[i] = std.os.Libc.fcntl(spec.share[i].fd, DUPFD_CLOEXEC, LIFT_MIN)? }
     if spec.stdin { open_pipe(mut e.in_child, mut e.in_parent, false)? }
     if spec.stdin && spec.stdin_bytes > 0 && std.os.linux() {
         let _ = try std.os.Libc.fcntl(e.in_parent, F_SETPIPE_SZ, std.num.min<u64>(spec.stdin_bytes, 1_048_576).to_i32())
@@ -219,6 +225,7 @@ priv fn fill_actions(spec: ProcSpec, e: Ends, mut a: std.sys.SpawnActions)
         checked(std.sys.ProcSys.actions_open(mut a, 2, "/dev/null", std.os.O_WRONLY, 0))?
     }
     if e.extra_child >= 0 { checked(std.sys.ProcSys.actions_dup(mut a, e.extra_child, 3))? }
+    for i in 0..spec.share.len() { checked(std.sys.ProcSys.actions_dup(mut a, e.shared[i], share_number(i)))? }
     if spec.cwd is .Some(dir) {
         provide { std.mem.Arena } {
             let path = std.ffi.CStr.from_str(dir) catch { _ => fail std.os.Errno { code: std.os.EINVAL } }

@@ -1,0 +1,79 @@
+namespace freemix.picture_ring
+
+// The same rules against another process, which has nothing but the two descriptors it was started with.
+
+priv bundle Other = { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live }
+
+/// Runs `script` with the areas as descriptors 4 and 5, and answers what it printed.
+priv fn beside(r: Ring, script: str) -> str needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let share: Vec<freemix.process.SharedFd> = []
+    for (name, fd) in r.shares() { share.push(freemix.process.SharedFd { name: name.clone(), fd }) }
+    let id = freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: "/bin/sh", args: ["-c", script.clone()], stdout: true,
+        share
+    })?
+    let out: Vec<u8> = []
+    let buf: [u8; 4096] = [0u8; 4096]
+    for _ in 0..2000 {
+        match freemix.process.Processes.read(id, .Stdout, mut buf)? {
+            .Moved { bytes } => out.push_bytes(buf[0..bytes])
+            .Closed => break
+            .Blocked => { let _ = freemix.process.Processes.wait(id, false, 5)? }
+        }
+    }
+    freemix.process.Processes.abort(id)?
+    std.text.from_utf8_lossy(out)
+}
+
+test "ring: another process reads the input, cannot write or cut it, and may fill the output" {
+    if !std.os.linux() { return }
+    provide { Sealed, Other } { provide { freemix.process.Processes.Posix } {
+        let r = plain_ring(1, 1)?
+        defer r.shut()
+        let order = r.begin(tag(1), small())? ?? { fail RingFailure.Invalid { detail: "no slot" } }
+        r.add(mut order, small(), painted(small(), 5))?
+        let count = small().bytes()
+        assert beside(r, "head -c 4 /dev/fd/4 | od -An -tu1 | tr -d ' \\n'")? == "${painted(small(), 5)[0]}${painted(small(), 5)[1]}${painted(small(), 5)[2]}${painted(small(), 5)[3]}"
+        for bad in ["head -c 9 /dev/zero 1<>/dev/fd/4", "truncate -s 0 /dev/fd/4", "truncate -s 0 /dev/fd/5", "truncate -s 9999999 /dev/fd/5"] {
+            assert beside(r, "${bad} 2>/dev/null && echo done || echo refused")? == "refused\n"
+        }
+        // The input is still what was put there.
+        let desk = desk_of(r)?
+        defer desk.shut()
+        let seen: Vec<u8> = []
+        desk.picture(order.pictures[0], mut seen)?
+        assert seen == painted(small(), 5)
+
+        // It copies the input to the output and says so.
+        assert beside(r, "head -c ${count} /dev/fd/4 1<>/dev/fd/5 && echo done")? == "done\n"
+        let into: Vec<u8> = []
+        assert r.settle(Answer { request: 1, slot: 0, sum: .Some(picture_sum(seen)) }, 1, mut into)? is .Picture { .. }
+        assert into == seen
+    } }
+}
+
+test "ring: a file that is no shared memory is refused" {
+    if !std.os.linux() { return }
+    provide { Sealed, Other } {
+        let fd = std.os.Libc.open("/etc/passwd", std.os.O_RDONLY, 0)?
+        let row = Vec.zeroed_u8(8)
+        assert (try read_foreign(fd, 0, mut row)) is .Err(RingFailure.System { .. })
+        std.sys.close_raw(fd)
+    }
+}
+
+test "ring: a process that is killed in the middle of a picture leaves nothing that counts" {
+    if !std.os.linux() { return }
+    provide { Sealed, Other } { provide { freemix.process.Processes.Posix } {
+        let r = plain_ring(1, 1)?
+        defer r.shut()
+        let order = r.begin(tag(1), small())? ?? { fail RingFailure.Invalid { detail: "no slot" } }
+        r.add(mut order, small(), painted(small(), 5))?
+        assert beside(r, "head -c 5000 /dev/fd/4 1<>/dev/fd/5; kill -9 $$$$")? == ""
+        assert r.outstanding() == 1
+        // Even if it had announced the whole picture first.
+        let into: Vec<u8> = []
+        let early = Answer { request: 1, slot: 0, sum: .Some(picture_sum(painted(small(), 5))) }
+        assert (try r.settle(early, 1, mut into)) is .Err(RingFailure.Broken { .. })
+    } }
+}

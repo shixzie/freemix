@@ -14,3 +14,6 @@ freemix-adapter-uvc	freemix_adapter_uvc.main	yes	-
 freemix-adapter-decklink	freemix_adapter_decklink.main	yes	-
 freemix-adapter-aja	freemix_adapter_aja.main	-	-
 freemix-adapter-bluefish	freemix_adapter_bluefish.main	-	-
+freemix-gpu	freemix_gpu_main.main	-	-
+freemix-gpu-fixture	freemix_gpu_fixture.main	-	-
+freemix-gpu-rig	freemix_gpu_rig.main	-	-

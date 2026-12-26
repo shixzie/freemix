@@ -1,0 +1,152 @@
+namespace freemix.gpu_worker
+
+// A new process owns one device and one fixed-size pair of stages. EOF ends the session.
+priv fn receive(mut b: [u8]) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let at = 0u64
+    while at < b.len() {
+        let n = std.os.Libc.read(0, mut b[at..])?
+        if n == 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+priv fn render(mut gpu: freemix.vulkan.VulkanGpu, stages: freemix.gpu_picture.ByteStages, plan: freemix.compositor.RenderPlan, a: [u8], b: [u8]) -> Vec<u8>
+    needs { freemix.vulkan.VulkanSys } fails { freemix.gpu_picture.StageError } {
+    let dims = (plan.width, plan.height)
+    let bottom = freemix.gpu_picture.byte_picture(mut gpu, a, dims.0, dims.1)?
+    defer bottom.end(mut gpu)
+    let top = freemix.gpu_picture.byte_picture(mut gpu, b, dims.0, dims.1)?
+    defer top.end(mut gpu)
+    stages.compose(mut gpu, plan.background, [(bottom, plan.layers[0], dims), (top, plan.layers[1], dims)], 2_000_000_000)?
+    stages.rgba(gpu)?
+}
+
+priv fn draw(mut gpu: freemix.vulkan.VulkanGpu, stages: freemix.gpu_picture.ByteStages, desk: freemix.picture_ring.Desk,
+    order: freemix.picture_ring.Order, plan: freemix.compositor.RenderPlan) -> freemix.picture_ring.Answer
+    needs { freemix.vulkan.VulkanSys, freemix.picture_ring.Sealed } fails { freemix.picture_ring.RingFailure, freemix.gpu_picture.StageError } {
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    desk.picture(order.pictures[0], mut a)?
+    desk.picture(order.pictures[1], mut b)?
+    match (try render(mut gpu, stages, plan, a, b)) {
+        .Ok(bytes) => desk.answer(order, bytes)?
+        .Err(freemix.gpu_picture.StageError.NotTaken { .. }) => freemix.picture_ring.decline(order)
+        .Err(e) => fail move e
+    }
+}
+
+@derive(Copy)
+pub enum Mode { Hardware, Fixture, Exit, Stall, Stale, Corrupt }
+
+/// The child blocks on its own pipes. Only EOF at a command boundary is a clean shutdown.
+priv fn pipe_read(mut bytes: [u8]) -> bool needs { std.os.Libc } fails { std.os.Errno, freemix.picture_ring.RingFailure } {
+    let at = 0u64
+    while at < bytes.len() {
+        let n = std.os.Libc.read(0, mut bytes[at..]) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.os.Errno { code }
+            }
+        }
+        if n == 0 {
+            if at == 0 { return false }
+            fail freemix.picture_ring.RingFailure.Broken { detail: "short GPU pipe frame" }
+        }
+        at += n.to_u64()
+    }
+    true
+}
+
+priv fn pipe_session(mut gpu: freemix.vulkan.VulkanGpu, c: freemix.gpu_job.Canvas, mode: Mode) -> u8
+    needs { freemix.vulkan.VulkanSys, std.sys.Stdio, std.os.Libc }
+    fails { std.os.Errno, std.sys.IoError, freemix.picture_ring.RingFailure, freemix.gpu_picture.StageError } {
+    let n = freemix.gpu_job.pipe_bytes(c)?
+    let stages = freemix.gpu_picture.byte_stages_open(mut gpu, c.width.to_u64(), c.height.to_u64())?
+    defer stages.close(mut gpu)
+    let head = Vec.zeroed_u8(freemix.gpu_job.PIPE_COMMAND_BYTES)
+    let a = Vec.zeroed_u8(n)
+    let b = Vec.zeroed_u8(n)
+    let last = 0u64
+    std.sys.Stdio.write_out(if mode is .Hardware { b"H" } else { b"T" })?
+    while pipe_read(mut head)? {
+        let (tag, work) = freemix.gpu_job.pipe_unpack(c, head, last)?
+        last = tag.request
+        if !pipe_read(mut a)? || !pipe_read(mut b)? { return 4 }
+        freemix.gpu_job.pipe_inputs(c, head, a, b)?
+        if mode is .Exit { return 5 }
+        if mode is .Stall { let _ = pipe_read(mut head)?; return 6 }
+        let pixels: Vec<u8> = []
+        if work is .Some(p) {
+            pixels = render(mut gpu, stages, c.plan(p), a, b) catch {
+                freemix.gpu_picture.StageError.NotTaken { .. } => []
+                e => fail move e
+            }
+        }
+        let reply = freemix.gpu_job.pipe_reply(c, tag, pixels)?
+        if mode is .Stale { reply[56] = reply[56] ^ 1 }
+        if mode is .Corrupt { reply[16] = reply[16] ^ 1 }
+        std.sys.Stdio.write_out(reply)?
+        if !pixels.is_empty() { std.sys.Stdio.write_out(pixels)? }
+    }
+    0
+}
+
+priv fn serve(c: freemix.gpu_job.Canvas, mode: Mode) -> u8
+    needs { freemix.vulkan.VulkanSys, freemix.dynlib.Loader, freemix.picture_ring.Sealed, std.sys.Stdio, std.os.Libc }
+    fails { std.os.Errno, std.sys.IoError, freemix.picture_ring.RingFailure, freemix.vulkan.VulkanError, freemix.gpu_picture.StageError } {
+    let gpu = freemix.vulkan.vulkan_open() catch {
+        freemix.vulkan.VulkanError.NoLoader => { std.sys.Stdio.write_out(b"N")?; return 3 }
+        freemix.vulkan.VulkanError.NoDevice => { std.sys.Stdio.write_out(b"N")?; return 3 }
+        e => fail move e
+    }
+    defer gpu.close()
+    if mode is .Hardware && !(gpu.card.kind is .Integrated | .Discrete) {
+        std.sys.Stdio.write_out(b"N")?
+        return 3
+    }
+    if std.os.target() is .MacOs { return pipe_session(mut gpu, c, mode)? }
+    let room = c.room()
+    let desk = freemix.picture_ring.open_desk(.Some(4), 5, (room.input, room.output))?
+    defer desk.shut()
+    let stages = freemix.gpu_picture.byte_stages_open(mut gpu, c.width.to_u64(), c.height.to_u64())?
+    defer stages.close(mut gpu)
+    std.sys.Stdio.write_out(if mode is .Hardware { b"H" } else { b"T" })?
+    let command = Vec.zeroed_u8(freemix.gpu_job.COMMAND_BYTES)
+    let last = 0u64
+    while receive(mut command)? {
+        let (order, overlay) = freemix.gpu_job.unpack(c, command)?
+        if order.tag.request <= last { return 4 }
+        last = order.tag.request
+        if mode is .Exit { return 5 }
+        if mode is .Stall { let _ = receive(mut command)?; return 6 }
+        let answer = match overlay {
+            .Some(p) => draw(mut gpu, stages, desk, order, c.plan(p))?
+            .None => freemix.picture_ring.decline(order)
+        }
+        let reply = freemix.gpu_job.reply(answer, order.tag)
+        if mode is .Stale { reply[56] = reply[56] ^ 1 }
+        if mode is .Corrupt { reply[16] = reply[16] ^ 1 }
+        std.sys.Stdio.write_out(reply)?
+    }
+    0
+}
+
+pub fn start(args: [str], mode: Mode) -> u8 needs { std.sys.Stdio, std.Unsafe, std.os.Libc } {
+    if args.len() != 2 { return 2 }
+    let .Some(c) = freemix.gpu_job.canvas(std.num.parse_u64(args[0]) ?? 0, std.num.parse_u64(args[1]) ?? 0) else { return 2 }
+    if !std.os.linux() && !(std.os.target() is .MacOs) {
+        std.sys.Stdio.eprintln("freemix-gpu: sealed picture transport unavailable")
+        std.sys.Stdio.write_out(b"N") catch {
+            _ => { std.sys.Stdio.eprintln("freemix-gpu: cannot report device status"); return 1 }
+        }
+        return 3
+    }
+    provide { freemix.vulkan.VulkanSys, freemix.dynlib.Loader, freemix.picture_ring.Sealed } {
+        try { serve(c, mode)? } catch {
+            freemix.vulkan.VulkanError.NoLoader => { std.sys.Stdio.eprintln("freemix-gpu: no Vulkan loader"); 3 }
+            freemix.vulkan.VulkanError.NoDevice => { std.sys.Stdio.eprintln("freemix-gpu: no compute device"); 3 }
+            _ => { std.sys.Stdio.eprintln("freemix-gpu: session failed"); 1 }
+        }
+    }
+}

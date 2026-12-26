@@ -1,0 +1,5 @@
+namespace freemix_gpu_main
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.Unsafe, std.os.Libc } { freemix.gpu_worker.start(std.os.args(), .Hardware) }
+}
