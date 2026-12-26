@@ -108,6 +108,11 @@ class Requests(unittest.TestCase):
                 for query in ("mode=script&pkgs=/etc/passwd", "mode=script&pkgs=tools/e2e/../x.sh", "mode=shell&pkgs=x", "mode=check&pkgs=&blood=latest", "mode=test&pkgs=pkgs/clock&k=a&late=1x", "mode=check&pkgs=&alone=61"):
                     self.assertEqual(send(query), 400, query)
                 self.assertEqual(send("mode=check&pkgs=", "wrong"), 403)
+                name = next(n for n, j in js.JOBS.items() if j["slot"] == "a")   # `run` is replaced, so the job stays as it was taken.
+                threading.Timer(0.5, js.JOBS[name].update, (), dict(state="done")).start()
+                request = urllib.request.Request("http://127.0.0.1:%d/stop?job=%s" % (server.server_port, name), data=b"", headers={"X-Fm-Key": "k" * 40})
+                with urllib.request.urlopen(request, timeout=20) as answer:
+                    self.assertEqual(js.json.load(answer), dict(stopped=[name], still=[]))
             finally:
                 js.run = real
                 server.shutdown()
@@ -119,23 +124,27 @@ class Compilers(unittest.TestCase):
     def test_the_choice_the_pin_and_a_version_that_is_not_there(self):
         with tempfile.TemporaryDirectory() as base:
             os.makedirs(os.path.join(base, "bin"))
+            old_tools = js.TOOLCHAINS
             js.TOOLCHAINS, path, old = os.path.join(base, "t"), os.path.join(base, "bin", "blood"), js.ENV
             for v in ("v0.0.19", "v0.0.23"):
                 os.makedirs(os.path.join(js.TOOLCHAINS, v))
             with open(path, "w") as file:   # Like the real one: the variable, else the pin.
                 file.write("#!/bin/sh\necho \"blood ${BLOOD_TOOLCHAIN:-$(cat pin)} (#0)\"\n")
             os.chmod(path, 0o755)
-            js.ENV = dict(old, PATH=os.path.join(base, "bin") + ":" + old["PATH"])
+            js.ENV = dict(old, PATH=os.path.join(base, "bin") + ":" + old["PATH"],
+                          BLOOD_TOOLCHAIN="0.0.23", FM_JOB="parent")
             try:
                 for pin, asked, want in (("0.0.19", "", "0.0.19"), ("0.0.23", "", "0.0.23"), ("0.0.19", "0.0.23", "0.0.23"), ("0.0.23", "0.0.19", "0.0.19")):
                     with open(os.path.join(base, "pin"), "w") as file:
                         file.write(pin)
                     version, env = js.compiler(asked, base, base)
+                    self.assertNotIn("FM_JOB", env)
                     self.assertEqual((version, env["BLOOD_TOOLCHAIN"]), (want, want))
                 with self.assertRaisesRegex(RuntimeError, "0.0.21 is not on this machine"):
                     js.compiler("0.0.21", base, base)
             finally:
                 js.ENV = old
+                js.TOOLCHAINS = old_tools
 
 
 class Cache(unittest.TestCase):
@@ -159,6 +168,12 @@ class Cache(unittest.TestCase):
             file.write(text)
 
     def blood(self, cmd, cwd, timeout, env):
+        if cmd[0] == "rm":
+            shutil.rmtree(cmd[-1], ignore_errors=True)
+            return 0, ""
+        if cmd[0] == "cp":
+            shutil.copytree(*cmd[-2:], symlinks=True)
+            return 0, ""
         self.asked.append((cmd[1], env["BLOOD_CACHE_MAX_GB"]))
         if cmd[1] == "cache":
             shutil.rmtree(self.pkgs, ignore_errors=True)
@@ -213,6 +228,107 @@ class Cache(unittest.TestCase):
         shutil.rmtree(self.pkgs)
         self.reachable = True
         self.ready()
+
+
+class Preparation(unittest.TestCase):
+    """Stop at each command boundary. No child, real compiler, network or server."""
+
+    def setUp(self):
+        from unittest.mock import patch
+        self.job, self.calls, self.stop_at = "8" * 32, [], ""
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.base = os.path.join(root, "slot")
+        self.log = os.path.join(self.base, "last-check.log")
+        self.pkgs = os.path.join(self.base, "cache", "v1", "pkgs")
+        os.makedirs(self.pkgs)
+        os.makedirs(os.path.join(self.base, "cache", "objs"))
+        os.makedirs(os.path.join(root, "v0.0.23"))
+        self.enterContext(patch.multiple(js, ROOT=root, TOOLCHAINS=root, DEPS=root + "/deps",
+                                         JOBS={}, WAKE={}, SLOTS={}, ADMISSION=Machine().gate, execute=self.execute))
+
+    def execute(self, cmd, cwd, env, limit, job, *args, **kwargs):
+        self.assertEqual((job, env["FM_JOB"]), (self.job, self.job))
+        self.assertNotIn(job, js.WAKE)
+        js.WAKE[job] = threading.Event()
+        js.WAKE[job].set()   # The child exited. The following command must get its own event.
+        at = cmd[1] if cmd[0] == "blood" else cmd[0]
+        self.calls.append(at)
+        if at == "sh":
+            os.makedirs(os.path.join(cmd[-1], "blood"))
+        elif at == "rm":
+            shutil.rmtree(cmd[-1])
+        elif at == "cache":
+            self.assertFalse(os.path.exists(self.pkgs))
+        if at == self.stop_at:
+            js.halt(job, "on request")
+            return 1, "interrupted"
+        return 0, "blood 0.0.23 (#0)" if at == "--version" else "ok"
+
+    def submit(self, stop_at):
+        self.calls, self.stop_at = [], stop_at
+        js.JOBS[self.job] = j = dict(state="unpacking", seconds=0)
+        js.run(self.job, "slot", "check", ["pkgs/clock"], [], "", b"upload")
+        self.assertEqual(j["state"], "done")
+        self.assertEqual((js.WAKE, js.ADMISSION.preparing, js.ADMISSION.line, js.ADMISSION.running), ({}, {}, [], {}))
+        self.assertFalse(js.halt(self.job, "too late"))
+        if stop_at:
+            self.assertEqual((j["code"], j["output"], j.get("stop")), (130, "[stopped: on request]", "on request"))
+        else:
+            self.assertEqual((j["code"], j["output"]), (0, "ok"))
+
+    def test_slot_waiter_stops_without_owning_or_changing_the_slot(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with open(self.log, "w") as f:
+            f.write("active")
+        lock = js.slot_lock("slot")
+        with ThreadPoolExecutor(1) as pool, lock:
+            waiter = pool.submit(self.submit, "slot")
+            deadline = time.monotonic() + 2
+            while js.JOBS.get(self.job, {}).get("state") != "queued" and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(js.halt(self.job, "on request"))
+            waiter.result(timeout=2)
+            self.assertTrue(lock.locked())
+        with open(self.log) as f:
+            self.assertEqual(f.read(), "active")
+        self.assertEqual(self.calls, [])
+
+    def test_each_preparation_command_stops_without_retry_or_a_stale_log(self):
+        steps = ["sh", "rsync", "rm", "--version", "cache", "pkg"]
+        for n, step in enumerate(steps):
+            with self.subTest(step=step):
+                shutil.rmtree(os.path.join(self.base, "fresh"), ignore_errors=True)
+                with open(self.log, "w") as f:
+                    f.write("old success")
+                self.submit(step)
+                self.assertEqual(self.calls, steps[:n + 1])
+                self.assertFalse(os.path.exists(self.log))
+                self.assertTrue(os.path.isdir(self.pkgs))
+                self.assertFalse(js.slot_lock("slot").locked())
+        self.submit("")
+        self.assertEqual(self.calls, steps + ["check"])
+
+    def test_stop_as_admission_returns_prevents_launch(self):
+        wait = js.ADMISSION.wait
+
+        def admit(job):
+            wait(job)
+            js.halt(job, "on request")
+
+        js.ADMISSION.wait = admit
+        self.submit("admitted")
+        self.assertEqual(self.calls[-1], "pkg")
+
+    def test_stop_accepted_during_release_wins_over_success(self):
+        leave = js.ADMISSION.leave
+
+        def release(job):
+            js.halt(job, "on request")
+            return leave(job)
+
+        js.ADMISSION.leave = release
+        self.submit("release")
+        self.assertEqual(self.calls[-1], "check")
 
 
 class Members(unittest.TestCase):
@@ -281,13 +397,307 @@ class Alone(unittest.TestCase):
             t.join()
         self.assertEqual(order, ["b", "c"])
 
-    def test_the_witness_tells_of_others(self):
-        for others, want in (({}, "no other job ran; no other process"), ({7: ("ffmpeg", "f" * 32, 900)}, "PROCESSES OF 1 OTHER JOBS RAN; other processes: ffmpeg 9.0 CPU s"),
-                             ({8: ("du", "", 300)}, "no other job ran; other processes: du 3.0 CPU s")):
-            w = js.Witness("a" * 32, look=lambda: {1: ("mine", "a" * 32, 5000), **others}, ticks=lambda: (0, 0, 1, 0))
-            w.last, w.begin, w.thread = {}, (0, 0, 0, 0), threading.Thread(target=int)
-            w.thread.start()
-            self.assertIn(want, w.end(10))
+    def witness(self, look, count, **kwargs):
+        w = js.Witness("a" * 32, look=look, count=count, clock=lambda: self.now, **kwargs)
+        w.last = look()
+        w.start(os.path.join(js.GROUPS, w.job))
+        return w
+
+    def process(self, name, job="", ticks=0, inside=True):
+        return js.Process(name, job, inside, round(ticks * js.HZ), 1, 0, "S", name + " --flag")
+
+    def test_the_witness_names_others_and_gives_scripts_a_word(self):
+        mine, other = "a" * 32, "f" * 32
+        js.JOBS[other] = dict(state="done", slot="b14-land", what="script x.sh")
+        self.addCleanup(js.JOBS.pop, other)
+        # CPU seconds after 100 s: machine, container, the job, taken away, all there were.
+        for theirs, outside, want in ((0, 0, "ALONE=yes others=0.00"), (9, 5, "ALONE=yes others=0.09 outside=0.05"), (12, 0, "ALONE=no others=0.12"), (0, 60, "ALONE=no others=0.00 outside=0.60")):
+            look = lambda: {1: self.process("chromium", mine, 3 * self.now), 7: self.process("pulseaudio", other, theirs * self.now / 100)}
+            self.now = 0
+            w = self.witness(look, lambda job: tuple(x * self.now / 100 for x in (300 + theirs + outside, 300 + theirs, 300, 16, 800)))
+            for self.now in range(1, 101):
+                w.sample()
+            said = w.end()
+            self.assertIn(want, said)
+            self.assertIn("stolen=2.0%", said)
+            self.assertNotIn("chromium", said)
+            self.assertIn("b14-land: script x.sh, `pulseaudio --flag`, %.1f CPU s, there at the start" % theirs if theirs else "others: none", said)
+
+    def test_a_short_load_does_not_hide_in_the_average(self):
+        self.now = 0
+        w = self.witness(lambda: {1: self.process("job", "a" * 32)},
+                         lambda job: (min(self.now, 20) * 1.5, min(self.now, 20) * 1.5, 0, 0, 8 * self.now + 1))
+        for self.now in range(1, 501):
+            w.sample()
+        self.assertIn("ALONE=no others=0.06 outside=0.00 worst10s=1.50", w.end())
+
+    def test_a_script_reads_the_word_from_a_file(self):
+        with tempfile.TemporaryDirectory() as base:
+            w = self.witness(lambda: {1: self.process("job", "a" * 32)}, lambda job: (0, 0, 0, 0, 1), file=base + "/alone.txt")
+            with open(w.file) as f:
+                self.assertRegex(f.read(), "^ALONE=no inconclusive")
+            w.sample()
+            with open(w.file) as f:
+                self.assertRegex(f.read(), "^ALONE=yes others=")
+
+    def test_a_missing_counter_is_never_zero(self):
+        with tempfile.TemporaryDirectory() as base:
+            path = base + "/cpu.stat"
+            with self.assertRaises(OSError):
+                js.number_in(path, "usage_usec")
+            for text in ("user_usec 0", "usage_usec", "usage_usec ?", "usage_usec -1"):
+                with open(path, "w") as f:
+                    f.write(text)
+                with self.assertRaises(ValueError):
+                    js.number_in(path, "usage_usec")
+        for missing in (0, 1, 2):
+            def count(job):
+                if self.now == missing:
+                    raise OSError("lost counter")
+                return (0, 0, 0, 0, 1)
+            self.now = 0
+            w = self.witness(lambda: {1: self.process("job", "a" * 32)}, count)
+            for self.now in range(1, 4):
+                w.sample()
+            self.assertIn("ALONE=no inconclusive", w.end())
+
+    def test_unverified_or_escaped_job_is_inconclusive(self):
+        count = lambda job: (0, 0, 0, 0, 1)
+        self.assertIn("ALONE=no inconclusive", self.witness(dict, count).end())
+        look = lambda: {1: self.process("job", "a" * 32, inside=self.now != 1)}
+        self.assertIn("ALONE=no inconclusive", self.witness(look, count, script="tools/e2e/browser_memory.sh").end())
+        w = self.witness(look, count)
+        w.sample()
+        self.now = 1
+        w.sample()
+        self.now = 2
+        self.assertIn("ALONE=no inconclusive", w.end())
+        w = js.Witness("a" * 32, look=look, count=count)
+        w.last = look()
+        w.start("")
+        self.assertIn("ALONE=no inconclusive", w.end())
+
+    def test_failed_launch_leaves_no_watcher_and_never_reuses_a_slot_verdict(self):
+        from unittest.mock import patch
+        job = "a" * 32
+        watchers, initial = [], []
+
+        def unpack(cmd, *args, **kwargs):
+            if "zstd" in " ".join(cmd):
+                os.makedirs(os.path.join(root, "s", "fresh", "blood"), exist_ok=True)
+            return 0, ""
+
+        def first(w, ended):
+            w.last = {}
+            w.look = dict
+            w.count = lambda job: (0, 0, 0, 0, 1)
+            watchers.append(w)
+            return "start"
+
+        def launch(cmd, work, env, limit, job, ready, last):
+            ready(os.path.join(js.GROUPS, job))
+            with open(env["FM_ALONE_FILE"]) as f:
+                initial.append((f.name, f.read()))
+            raise OSError("Popen failed")
+
+        def cleanup(which):
+            self.assertFalse(which(job))
+            self.assertFalse(which("foreign"))
+            self.assertFalse(which("active"))
+            self.assertTrue(which("finished"))
+            return []
+
+        with tempfile.TemporaryDirectory() as root, patch.multiple(
+            js, ROOT=root, JOBS={job: {}, "active": {"state": "running"}, "finished": {"state": "done"}},
+            ADMISSION=self.a, sh=unpack, compiler=lambda *a, **kw: ("x", {}),
+            ready_cache=lambda *a, **kw: None, clear=cleanup, execute=launch,
+        ), patch.object(js.Witness, "first", first), patch.object(js, "check_stop", lambda job: None, create=True):
+            os.mkdir(os.path.join(root, "s"))
+            with open(os.path.join(root, "s", "alone.txt"), "w") as f:
+                f.write("ALONE=yes")
+            js.run(job, "s", "script", ["x.sh"], [], "", b"", alone=1)
+            self.assertIn("Popen failed", js.JOBS[job]["output"])
+            self.assertIn(job, initial[0][0])
+            self.assertTrue(initial[0][1].startswith("ALONE=no inconclusive"))
+            self.assertFalse(watchers[0].thread.is_alive())
+
+    def test_a_job_that_waits_can_be_stopped(self):
+        halted = {}
+        a = js.Admission(2, memory=lambda: (16000, 15000), used=dict, halted=lambda job: halted.get(job, ""))
+        a.enter("mine", 1024, dict(slot="mine", port=1, what="x", alone=20))
+        a.step()
+        halted["late"] = "on request"
+        with self.assertRaises(js.Stopped):
+            a.prepare("late", slot="late", port=1, what="x")
+        with self.assertRaises(js.Stopped):
+            a.wait("late")
+
+
+class Ends(unittest.TestCase):
+    def go(self, script, limit=20, name="b" * 32):
+        js.WAKE.pop(name, None)
+        self.addCleanup(js.WAKE.pop, name, None)
+        begin = time.time()
+        code, out = js.execute(["sh", "-c", script], "/", dict(os.environ, FM_JOB=name), limit, name)
+        return code, out, time.time() - begin
+
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "Linux job server needs /proc")
+    def test_a_command_ends_by_itself_by_the_clock_or_on_request(self):
+        self.assertEqual(self.go("echo a; exit 3")[:2], (3, "a\n"))
+        code, out, _ = self.go("echo a; sleep 30", limit=1)
+        self.assertEqual((code, out), (124, "a\n\n[timeout]"))
+        name = "c" * 32
+        js.JOBS[name] = dict(state="running", slot="s", what="x")
+        self.addCleanup(js.JOBS.pop, name)
+        threading.Timer(0.5, js.halt, (name, "on request")).start()
+        code, out, seconds = self.go("echo a; sleep 30", name=name)
+        self.assertEqual((code, out), (130, "a\n\n[stopped: on request]"))
+        self.assertLess(seconds, 10)
+
+    def test_a_job_that_nobody_asks_for_is_stopped(self):
+        for name, asked in (("d" * 32, time.time() - js.ABANDONED - 1), ("e" * 32, time.time() - 10)):
+            js.JOBS[name] = dict(state="queued", slot="s", what="x", asked=asked)
+            self.addCleanup(js.JOBS.pop, name)
+            self.addCleanup(js.WAKE.pop, name, None)
+        js.halt_abandoned()
+        self.assertIn("its client is gone", js.halted("d" * 32))
+        self.assertEqual(js.halted("e" * 32), "")
+
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "needs /proc")
+    def test_nothing_is_left_of_a_job(self):
+        clean = os.path.isdir(js.GROUPS) or os.access("/sys/fs/cgroup/cgroup.procs", os.W_OK)   # Without control groups a clean environment hides an orphan.
+        code, out, seconds = self.go("setsid sleep 61 & %s sleep 62 & sleep 0.3; echo done" % ("env -i setsid" if clean else "setsid"))
+        self.assertEqual((code, out), (0, "done\n"))
+        self.assertLess(seconds, 15)   # They held its output open.
+        self.assertFalse([p for p in js.processes().values() if p.command in ("sleep 61", "sleep 62")])
+        self.assertFalse(os.path.isdir(os.path.join(js.GROUPS, "b" * 32)))
+
+
+class Cleanup(unittest.TestCase):
+    job = "a" * 32
+    child = js.Process("child", job, False, 0, 5, 0, "S", "cmd", 101)
+
+    def setUp(self):
+        from unittest import mock
+        self.mock = mock
+        self.addCleanup(js.WAKE.pop, self.job, None)
+        self.patch(js, "QUARANTINE", "")
+        self.patch(js.os, "kill", side_effect=AssertionError("numeric PID"))
+        self.patch(js.os, "killpg", side_effect=AssertionError("numeric PGID"))
+        self.spawn = self.patch(js.subprocess, "Popen")
+        self.send = self.patch(js.signal, "pidfd_send_signal", create=True)
+        self.acquire = self.patch(js.os, "pidfd_open", create=True, return_value=77)
+        self.patch(js.os, "close")
+
+    def patch(self, obj, attr, *args, **kwargs):
+        patch = self.mock.patch.object(obj, attr, *args, **kwargs)
+        self.addCleanup(patch.stop)
+        return patch.start()
+
+    def test_duplicate_or_partial_bind_never_sweeps(self):
+        import builtins
+        import fcntl
+        self.patch(js, "keys", return_value=[b"key"])
+        self.patch(builtins, "open", self.mock.mock_open())
+        lock = self.patch(fcntl, "flock", side_effect=BlockingIOError)
+        bind = self.patch(js.http.server, "ThreadingHTTPServer")
+        sweep = self.patch(js, "clear")
+        with self.assertRaises(BlockingIOError):
+            js.serve(["3"])
+        bind.assert_not_called()
+        lock.side_effect = None
+        first = self.mock.MagicMock()
+        bind.side_effect = [first, OSError("busy")]
+        with self.assertRaisesRegex(OSError, "busy"):
+            js.serve(["1", "2"])
+        first.__exit__.assert_called_once()
+        sweep.assert_not_called()
+
+    def test_only_a_pinned_process_still_owned_by_this_job_is_signalled(self):
+        lookup = self.patch(js, "process")
+        for p in (None, self.child._replace(started=102), self.child._replace(job="b" * 32)):
+            lookup.return_value = p
+            js.terminate(42, self.child)
+        self.acquire.side_effect = PermissionError
+        lookup.return_value = self.child
+        js.terminate(42, self.child)
+        self.send.assert_not_called()
+        self.acquire.side_effect = None
+        js.terminate(42, self.child)
+        self.send.assert_called_once_with(77, js.signal.SIGKILL)
+        self.assertEqual(js.os.close.call_count, 4)
+
+    def test_a_reparented_child_is_not_killed_by_stale_ancestry(self):
+        child = self.child._replace(job="")
+        parent = self.child._replace(started=99, parent=1)
+        self.patch(js, "process", side_effect=[child, parent, child._replace(parent=1)])
+        js.terminate(42, self.child)
+        self.send.assert_not_called()
+
+    def test_a_group_is_killed_and_checked_again_even_without_visible_processes(self):
+        import builtins
+        self.patch(js, "processes", return_value={})
+        self.patch(js.os, "listdir", side_effect=[[self.job, "b" * 32], []])
+        self.patch(js.os, "walk", return_value=[("nested", [], []), ("parent", [], [])])
+        remove = self.patch(js.os, "rmdir")
+        file = self.patch(builtins, "open", self.mock.mock_open())
+        js.clear(lambda j: j == self.job)
+        file.assert_called_once_with(os.path.join(js.GROUPS, self.job, "cgroup.kill"), "w")
+        file().write.assert_called_once_with("1")
+        self.assertEqual(remove.call_args_list, [self.mock.call("nested"), self.mock.call("parent")])
+        self.assertEqual(js.os.listdir.call_count, 2)
+
+    def test_survivors_fail_cleanup_and_block_later_commands(self):
+        self.patch(js, "processes", side_effect=[{42: self.child}, {42: self.child._replace(job="", parent=1)}])
+        self.patch(js.os, "listdir", return_value=[])
+        self.patch(js.time, "monotonic", side_effect=[0, 0, 11])
+        self.acquire.side_effect = OSError
+        with self.assertRaisesRegex(js.CleanupError, "remaining PIDs.*42"):
+            js.clear(lambda j: True)
+        with self.assertRaisesRegex(js.CleanupError, "quarantined"):
+            js.execute(["x"], "/", {}, 1, self.job)
+        self.spawn.assert_not_called()
+
+    def test_callbacks_and_spawn_errors_cannot_bypass_cleanup(self):
+        self.patch(js.os.path, "isdir", return_value=True)
+        self.patch(js, "open_group", return_value="/group")
+        sweep = self.patch(js, "clear")
+        fail = self.mock.Mock(side_effect=ValueError("sample"))
+        with self.assertRaisesRegex(ValueError, "sample"):
+            js.execute(["x"], "/", {}, 1, self.job, ready=fail)
+        self.spawn.assert_not_called()
+        self.spawn.side_effect = OSError
+        with self.assertRaises(OSError):
+            js.execute(["x"], "/", {}, 1, self.job)
+        self.spawn.side_effect = None
+        p = self.spawn.return_value
+        p.stdout.read1.return_value = b""
+        p.returncode = 0
+        with self.assertRaisesRegex(ValueError, "sample"):
+            js.execute(["x"], "/", {}, 1, self.job, last=fail)
+        self.assertEqual(sweep.call_count, 3)
+        for call in sweep.call_args_list:
+            self.assertTrue(call.args[0](self.job))
+            self.assertFalse(call.args[0]("other"))
+        p.stdout.close.assert_called_once()
+
+    def test_a_stop_during_setup_cleans_the_group_without_spawning(self):
+        self.patch(js.os.path, "isdir", return_value=True)
+        self.patch(js, "open_group", return_value="/group")
+        sweep = self.patch(js, "clear")
+        self.patch(js, "halted", return_value="on request")
+        with self.assertRaises(js.Stopped):
+            js.execute(["x"], "/", {}, 1, self.job)
+        sweep.assert_called_once()
+        self.spawn.assert_not_called()
+
+    def test_failure_to_remove_a_group_is_an_infrastructure_failure(self):
+        self.patch(js, "processes", return_value={})
+        self.patch(js.os, "listdir", return_value=[self.job])
+        self.patch(js.time, "monotonic", side_effect=[0, 11])
+        with self.assertRaisesRegex(js.CleanupError, self.job):
+            js.clear(lambda j: True)
+        self.assertTrue(js.QUARANTINE)
 
 
 class Keys(unittest.TestCase):

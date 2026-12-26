@@ -379,7 +379,7 @@ def execute(kind, slot, src, steps, image, once=False, why=None, minutes=None, u
         except (Infra, pool.Lost) as error:
             trouble = str(error)
         except KeyboardInterrupt:
-            trouble = "interrupted; a job that was sent may still run in slot " + pool.SLOT % number
+            trouble = "interrupted; requested stops for known active jobs, unconfirmed jobs may still run in slot " + pool.SLOT % number
         return finish(report, folder, steps, lines, trouble, begin, None)
     try:
         machine, _ = lease(size, image, slot, untrusted)

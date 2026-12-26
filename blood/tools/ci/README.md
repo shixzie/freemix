@@ -35,6 +35,16 @@ machine's queue, in the slot `b12-fmci`, and nothing is started or stopped (`FMC
 - All steps share one container with the other slots, which may have left something in it. Before the run, every Debian package is compared with the image's list; one that is
   missing or has another version ends the run, more packages are named in the report. A script that lacks a package may install it there; on a CI machine that is an error.
 
+**A machine for one job** (`image/jobserver.py`, `alone=MINUTES`): the server waits for other jobs to finish and blocks new launches and unpacking.
+Read `[alone] end: ALONE=yes ...` for the final CPU measurement. `ALONE=no` includes inconclusive runs, such as a missing counter or an unverified
+control group. Check `stolen` separately for time taken by the provider. During a run, `$FM_ALONE_FILE` holds the result so far. It starts as
+inconclusive. Without that variable the server made no reservation.
+
+`POST /stop?job=ID` stops one job. `POST /stop?slot=S` stops all jobs in a slot. Jobs expire after five minutes without a client query.
+The server cleans up each job's control group and checks for surviving processes. Without writable control groups it can miss detached
+processes that cleared their environment. If cleanup fails, `/health` reports `quarantine` and the server refuses new jobs until the operator
+investigates the remaining processes and restarts it.
+
 **A new image:** a section in `image/CHANGELOG.md`, `image/build.sh NUMBER OUT_DIR`, the new lock files beside it, then `image =` in the pipeline. An image is
 never built while a pipeline waits for it.
 

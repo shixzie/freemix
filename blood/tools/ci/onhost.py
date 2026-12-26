@@ -208,7 +208,19 @@ class Run:
             return
         self.schedule(self.job["steps"])
 
+    def cancel(self, workers):
+        """Pool runs can stop remote jobs before the scheduler exits."""
+
     def schedule(self, steps):
+        workers = []
+        try:
+            self._schedule(steps, workers)
+        except KeyboardInterrupt:
+            # Outside the scheduler condition: workers must be able to finish.
+            self.cancel(workers)
+            raise
+
+    def _schedule(self, steps, workers):
         """Starts, in the order of the list, every step whose turn has come: what it waits for has ended, nobody uses its database, and its memory
         fits beside the running ones. A step too big for the machine runs alone."""
         room = self.room if self.room is not None else os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2**20 - 1280
@@ -249,7 +261,9 @@ class Run:
                         continue
                     waiting.remove(step)
                     running[step["name"]] = step
-                    threading.Thread(target=work, args=(step,), daemon=True).start()
+                    worker = threading.Thread(target=work, args=(step,), daemon=True)
+                    workers.append(worker)
+                    worker.start()
                 if running:
                     turn.wait()
                 elif waiting and all(any(n in names and n not in ended for n in s.get("after", [])) for s in waiting):

@@ -9,10 +9,12 @@ import os
 import re
 import subprocess
 import tarfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import onhost
 import plan
@@ -30,6 +32,9 @@ class Server:
     """The job server of pool machine `number`."""
 
     def __init__(self, number, on):
+        self.cancelled = threading.Event()
+        self.lock, self.active = threading.Lock(), set()
+
         def read(name):
             with open(os.path.join(SHARE, name), encoding="utf-8") as file:
                 return file.read().strip()
@@ -57,26 +62,67 @@ class Server:
         while os.path.exists(os.path.join(SHARE, "drain.d", self.host)):
             if time.time() > until:
                 raise Lost("the job server takes no jobs (drain.d)")
-            time.sleep(10)
+            self.pause(10)
+
+    def pause(self, seconds=0):
+        if self.cancelled.wait(seconds):
+            raise Lost("pool run interrupted")
+
+    def stop(self, name):
+        try:
+            self.ask("/stop?" + urllib.parse.urlencode(dict(job=name)), b"")
+        except (OSError, ValueError):
+            pass   # Best effort; the server also expires jobs nobody polls.
+
+    def cancel(self):
+        # Do not wait for a poll to return. A /stop can itself wait for
+        # cleanup, so send all requests concurrently, outside the lock.
+        with self.lock:
+            self.cancelled.set()
+            names = list(self.active)
+        if names:
+            with ThreadPoolExecutor(max_workers=len(names)) as stops:
+                list(stops.map(self.stop, names))
 
     def job(self, body, digest, **query):
         """Sends one job and waits for its end. -> what the server says of it, and the seconds from sending to the end."""
         self.turn()
-        begin, misses = time.time(), 0
+        self.pause()
+        begin = time.time()
         try:
             name = self.ask("/run?" + urllib.parse.urlencode(query), body, {"X-Fm-Sha256": digest, "Content-Type": "application/octet-stream"}, 300)["job"]
         except (OSError, ValueError, KeyError) as error:
             raise Lost("the job was not taken: %s" % error) from None
+        with self.lock:
+            late = self.cancelled.is_set()
+            if not late:
+                self.active.add(name)
+        if late:   # Interrupted during upload: only this worker knows the ID.
+            self.stop(name)
+            raise Lost("pool run interrupted")
+        try:
+            return self.poll(name), time.time() - begin
+        except KeyboardInterrupt:
+            self.cancel()
+            raise
+        finally:
+            with self.lock:
+                self.active.discard(name)
+
+    def poll(self, name):
+        misses = 0
         while True:
+            self.pause()
             try:
                 said, misses = self.ask("/job/" + name), 0
                 if said["state"] == "done":
-                    return said, time.time() - begin
+                    self.pause()
+                    return said
             except (OSError, ValueError) as error:
                 misses += 1
                 if misses > 30 or isinstance(error, urllib.error.HTTPError) and error.code == 404:
                     raise Lost("the job is lost: the job server restarted or the machine went away (%s)" % error) from None
-            time.sleep(4)
+            self.pause(4)
 
     def inside(self, command, timeout=60):
         """A command in the container that all slots of the machine share."""
@@ -85,9 +131,11 @@ class Server:
     def log(self, slot, mode):
         """The whole output of the slot's last job of this kind; the server's answer has only 400 lines of it."""
         import base64
+        self.pause()
         data, path = b"", "/root/ws/%s/last-%s.log" % (slot, mode)
         size = int(self.inside("gzip -9nc %s >%s.gz; stat -c %%s %s.gz" % (path, path, path)))
         while len(data) < size:
+            self.pause()
             part = base64.b64decode(self.inside("tail -c +%d %s.gz | head -c 300000 | base64 -w0" % (len(data) + 1, path)))
             if not part:
                 raise Lost("the log came incomplete")
@@ -133,6 +181,14 @@ class Run(onhost.Run):
         self.trees = {"": zstd(tar), "/base": zstd(with_base(tar, *base)) if base else None}
         self.server.inside("rm -rf /root/ws/%s/bin" % job["slot"])   # No program of an earlier tree may stand in for one that does not build.
 
+    def cancel(self, workers):
+        self.server.cancel()
+        # Keep the slot locked until even in-flight uploads have returned
+        # their job IDs and the workers have stopped them.
+        for worker in workers:
+            if worker.ident is not None:
+                worker.join()
+
     def note(self, **line):
         with self.lock:
             self.lines.append(line)
@@ -162,6 +218,9 @@ class Run(onhost.Run):
         self.waited += max(0, seconds - said["seconds"])
         if said["code"] == 99:
             raise Lost(said["output"][:400])
+        if said.get("stop") or said["code"] == 130:
+            # A job stopped in the queue may have no log of its own.
+            raise Lost("job stopped: %s" % (said.get("stop") or said["output"][:400]))
         if self.version and said.get("blood") != self.version:
             raise Lost("the job ran with Blood %s, the tree wants %s" % (said.get("blood"), self.version))
         raw = self.server.log(slot, mode)

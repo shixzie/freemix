@@ -4,11 +4,14 @@ import importlib.machinery
 import importlib.util
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -306,6 +309,90 @@ class Machines(unittest.TestCase):
             self.assertEqual(fmci.budget()["machines"], [])
         finally:
             fmci.boat = old
+
+
+class Interrupted(unittest.TestCase):
+    def setUp(self):
+        share = self.enterContext(tempfile.TemporaryDirectory())
+        for name, text in (("pool", "12 work\n"), ("key", "k"), ("boat-12.id", "bx_1"), ("boat-12.8792", "https://fake-8792.on.boat.dev")):
+            with open(os.path.join(share, name), "w") as file:
+                file.write(text)
+        with mock.patch.object(fmci.pool, "SHARE", share):
+            server = self.server = fmci.pool.Server("12", mock.Mock())
+        server.turn = lambda: None
+        server.log = mock.Mock(return_value=b"stale log")
+        with mock.patch.object(fmci.pool, "zstd", bytes):
+            self.run_ = fmci.pool.Run(share, dict(slot="s", once=False, members=[]), server, b"", None, "1", lambda line: None)
+        self.step = dict(kind="check", name="check", argv=["blood", "check"], limit=100, again=True)
+
+    def test_a_judgement_that_is_stopped_stops_its_job(self):
+        asked, server = [], self.server
+
+        def ask(path, data=None, headers=None, timeout=30):
+            asked.append(path.partition("&")[0])
+            if path.startswith("/job/"):
+                raise KeyboardInterrupt
+            return dict(job="abc")
+
+        server.ask = ask
+        with self.assertRaises(KeyboardInterrupt):
+            server.job(b"", "", slot="s")
+        self.assertEqual(asked, ["/run?slot=s", "/job/abc", "/stop?job=abc"])
+
+    def test_main_interrupt_stops_polling_jobs_and_a_racing_upload(self):
+        ready = threading.Barrier(4, timeout=5)
+        stopped, calls, lock = threading.Event(), [], threading.Lock()
+
+        class Turn(threading.Condition):
+            def wait(self, timeout=None):
+                # The scheduler has launched all workers and is about to sleep.
+                ready.wait()
+                signal.raise_signal(signal.SIGINT)
+
+        def ask(path, *args):
+            with lock:
+                calls.append(path)
+                name = str(sum(p.startswith("/run?") for p in calls))
+                if sum(p.startswith("/stop?") for p in calls) == 2:
+                    stopped.set()
+            if path.startswith("/run?"):
+                if name == "3":
+                    ready.wait()
+                    if not stopped.wait(5):
+                        calls.append("upload timed out")
+                return dict(job=name)
+            if path.startswith("/job/"):
+                ready.wait()
+                if not stopped.wait(5):
+                    calls.append("poll timed out")
+                return dict(state="done", code=1, seconds=1, blood="1")
+            if path.startswith("/stop?job="):
+                if not stopped.wait(5):
+                    calls.append("serial stop")
+                return dict(stopped=[path[-1]], still=[])
+            raise AssertionError(path)
+
+        self.server.ask = ask
+        self.run_.room = 3
+        steps = [dict(self.step, name=n, db=n, weight=1) for n in "abcd"]
+        with mock.patch.object(onhost, "threading", wraps=threading) as threads:
+            threads.Condition = Turn
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_.schedule(steps)
+        self.assertCountEqual([p for p in calls if not p.startswith("/run?")],
+                              ["/job/1", "/job/2", "/stop?job=1", "/stop?job=2", "/stop?job=3"])
+        self.assertEqual(len(calls), 8)
+        self.assertEqual([r["state"] for r in self.run_.lines], ["infra"] * 3)
+        self.server.log.assert_not_called()
+
+    def test_remote_stop_never_reads_a_previous_log_or_retries(self):
+        for result in (dict(code=130), dict(code=1, stop="on request")):
+            self.server.ask = mock.Mock(side_effect=[dict(job="a"), dict(result, state="done", seconds=0, output="stopped", blood="1")])
+            self.run_.schedule([self.step])
+            self.assertEqual(self.server.ask.call_count, 2)
+            self.assertEqual(self.run_.lines[-1]["state"], "infra")
+            self.assertIn("job stopped", self.run_.lines[-1]["reason"])
+            self.server.log.assert_not_called()
 
 
 class Pool(unittest.TestCase):
