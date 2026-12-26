@@ -368,7 +368,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
             }
             s.probe = []
             let _ = check_clip_path(clips[s.clip], false, .None, 0)?
-            s.child = .Some(spawn("ffprobe", probe_args(clips[s.clip]), true, false)?)
+            s.child = .Some(spawn("ffprobe", probe_args(clips[s.clip], s.spec.video_decoder != .Software), true, false)?)
             s.stage = .Probing
             return
         }

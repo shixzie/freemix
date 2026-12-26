@@ -192,14 +192,14 @@ pub fn beat_filter(rate: freemix.types.FrameRate) -> str {
 priv fn stream_beat(input: Input, rate: freemix.types.FrameRate) -> str { if input is .Url(_) { beat_filter(rate) } else { "" } }
 
 /// Returns the input number of the audio demuxer.
-priv fn clip_inputs(mut args: Vec<str>, clip: Clip, span: Span, video: bool, audio: bool, turn: Turn, decoder: VideoDecoder) -> u64 fails { SourceError } {
+priv fn clip_inputs(mut args: Vec<str>, clip: Clip, span: Span, video: bool, audio: bool, look: Picture, decoder: VideoDecoder) -> u64 fails { SourceError } {
     let start = clip.start_ms * 1000 + span.at_us
     // Containers round picture times to a millisecond, so do not start past the frame.
     if video {
         let len: Option<u64> = .None
         if span.len_us is .Some(us) { len = .Some(us + span.lead_us) }
-        if decoder != .Software { hardware_input(mut args, decoder)? }
-        if decoder != .Software || turn != .Auto { args.push("-noautorotate") }
+        if decoder != .Software { hardware_input(mut args, decoder, look.download)? }
+        if decoder != .Software || look.turn != .Auto { args.push("-noautorotate") }
         // The same for the shift, which the probe rounds.
         let shift = if span.shift_us > 10 { span.shift_us - 10 } else { 0 }
         clip_input(mut args, clip.path, start / 1000 * 1000 + shift - span.lead_us, len, span.video_late_us)
@@ -230,7 +230,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
     let audio_input = 0u64
     match spec.input {
         .Clips { clips, .. } => {
-            audio_input = clip_inputs(mut args, clips[clip], span, video, audio, look.turn, decoder)?
+            audio_input = clip_inputs(mut args, clips[clip], span, video, audio, look, decoder)?
         }
         .Device(d) => {
             let more = try { freemix.devices.continuous(d, device_format(spec))? } catch {
@@ -293,10 +293,11 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
     args
 }
 
-priv fn probe_args(clip: Clip) -> Vec<str> {
+priv fn probe_args(clip: Clip, hardware: bool = false) -> Vec<str> {
+    let extra = if hardware { ":stream=profile,codec_tag:stream_disposition=dependent,still_image,multilayer:stream_tags=alpha_mode:stream_side_data=side_data_type:format=nb_stream_groups" } else { "" }
     [
         "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone(),
-        "-show_entries", "stream=index,codec_name,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE:stream_side_data=displaymatrix:format=start_time,duration,format_name",
+        "-show_entries", "stream=index,codec_name,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE:stream_side_data=displaymatrix:format=start_time,duration,format_name${extra}",
         "-of", "default=nw=1", "file:${clip.path}",
     ]
 }
@@ -342,7 +343,7 @@ pub fn inspect_clip(path: str) -> freemix.codec.MediaProbe needs { std.sys.Proce
 
 @derive(Copy, Eq, Show)
 priv struct Streams {
-    nv12: bool = false
+    download: Download = .None
     video: bool = false
     audio: bool = false
     duration_ms: Option<u64> = .None
@@ -406,8 +407,8 @@ priv fn pixel_shape(text: str) -> (u64, u64) {
     if num == 0 || den == 0 || num > 1_000_000 || den > 1_000_000 { (1, 1) } else { (num, den) }
 }
 
-priv fn can_download(h264: bool, progressive: bool, tags: freemix.video.DeepTags, width: u64) -> bool {
-    h264 && progressive && tags.pixel == "yuv420p" &&
+priv fn can_download(progressive: bool, tags: freemix.video.DeepTags, width: u64) -> bool {
+    progressive && tags.pixel == "yuv420p" &&
         (tags.range == "tv" || tags.range == "unknown" || tags.range == "") &&
         width > 0 && width <= 4096 && tags.height > 0 && tags.height <= 4096 &&
         width * tags.height <= 4096 * 2160 && width % 2 == 0 && tags.height % 2 == 0
@@ -419,7 +420,7 @@ priv fn selected_stream(stream: Option<u32>, line: str) -> bool {
 
 priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
     let out = Streams {}
-    let h264 = false
+    let codec = ""
     let progressive = false
     let pending = false
     let selected = stream is .None
@@ -445,7 +446,7 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
             fine = .None
             began = .None
             matrix = []
-            h264 = false
+            codec = ""
             progressive = false
             order = .Whole
             rate = .None
@@ -455,7 +456,7 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
             index = try std.num.parse_u64(line[6..])
             selected = selected_stream(stream, line)
         } else if line.starts_with("codec_name=") {
-            h264 = line == "codec_name=h264"
+            codec = line[11..].clone()
         } else if line.starts_with("codec_type=") {
             pending = line == "codec_type=video"
             sounding = false
@@ -471,7 +472,7 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
             out.layout = known_layout(line[15..], out.channels ?? 0)
         } else if line == "DISPOSITION:attached_pic=0" && pending {
             if !out.video {
-                out.nv12 = can_download(h264, progressive, tags, width)
+                out.download = download_of(codec, progressive, tags, width)
                 out.video_index = index
                 out.fields = order
                 out.frame_rate = rate
@@ -544,6 +545,7 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
             if s >= 0.0 && s < 1.0e9 { out.duration_ms = .Some((s * 1000.0).to_u64()) }
         }
     }
+    verify_download(mut out, text)
     if out.video && out.video_start_us is .Some(at) && at > out.start_us && at - out.start_us <= MAX_SHIFT_US {
         out.shift_us = (at - out.start_us).to_u64()
     }

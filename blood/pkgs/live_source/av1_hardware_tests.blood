@@ -1,0 +1,105 @@
+namespace freemix.live_source
+
+test "hardware decode: AV1 requires positive evidence on the selected track" {
+    let track = "index=0\ncodec_name=av1\nprofile=Main\ncodec_type=video\ncodec_tag=0x31307661\nwidth=320\nheight=240\npix_fmt=yuv420p\ncolor_range=tv\ncolor_space=bt709\ncolor_transfer=bt709\ncolor_primaries=bt709\nfield_order=progressive\nduration=1.200000\nDISPOSITION:attached_pic=0\nDISPOSITION:dependent=0\nDISPOSITION:still_image=0\nDISPOSITION:multilayer=0\n"
+    let file = "nb_stream_groups=0\nformat_name=mov,mp4,m4a,3gp,3g2,mj2\nduration=1.2\n"
+    let report = "${track}${file}"
+    let ok = parse_probe(report, .None)
+    assert ok.download == .Av1
+    let changes = [
+        ("codec_name=av1", "codec_name=hevc"), ("profile=Main", "profile=High"),
+        ("0x31307661", "0x00000000"), ("progressive", "unknown"), ("progressive", "tt"),
+        ("width=320", "width=319"), ("yuv420p", "yuv420p10le"), ("yuv420p", "yuva420p"),
+        ("range=tv", "range=unknown"), ("range=tv", "range=pc"), ("space=bt709", "space=bt2020nc"),
+        ("transfer=bt709", "transfer=smpte2084"), ("transfer=bt709", "transfer=arib-std-b67"),
+        ("transfer=bt709", "transfer=unknown"), ("primaries=bt709", "primaries=bt2020"),
+        ("multilayer=0", "multilayer=1"), ("still_image=0", "still_image=1"),
+        ("dependent=0", "dependent=1"), ("nb_stream_groups=0", ""), ("duration=1.2", "duration=N/A"),
+        ("duration=1.200000", "duration=N/A"), ("mov,mp4,m4a,3gp,3g2,mj2", "matroska,webm")
+    ]
+    provide { std.sys.MemFs } {
+        let spec = SourceSpec { input: clips(["misleading.hevc"], false), video: .Some(PAGE), video_decoder: .Qsv }
+        assert (try clip_decoder(spec, ok, false)) is .Err(.NotSupported)
+        for (from, to) in changes {
+            let found = parse_probe(report.replace(from, to), .None)
+            spec.video_decoder = .Auto
+            assert clip_decoder(spec, found, false)? == .Software
+            spec.video_decoder = .VideoToolbox
+            assert (try clip_decoder(spec, found, false)) is .Err(.NotSupported)
+        }
+    }
+    for extra in ["TAG:alpha_mode=1", "TAG:rotate=15", "side_data_type=Mastering display metadata",
+        "side_data_type=Display Matrix", "index=1\ncodec_type=video\nDISPOSITION:attached_pic=0"] {
+        assert parse_probe("${track}${extra}\n${file}", .None).download == .None
+    }
+}
+
+test "hardware decode: AV1 pins the native decoder on the first input only" {
+    let spec = SourceSpec { input: clips(["clip.bin"], false), video: .Some(PAGE), audio: true }
+    let look = Picture { download: .Av1, turn: .CounterClockwise }
+    let span = Span { at_us: 520_000 }
+    let plain = decode_args(spec, 0, span, true, true, 2, look)?
+    assert !plain.contains("-c:V:0") && !plain.contains("av1")
+    assert (try decode_args(spec, 0, span, true, true, 2, look, false, .Qsv)) is .Err(.NotSupported)
+    let args = decode_args(spec, 0, span, true, true, 2, look, false, .VideoToolbox)?
+    let inputs = 0u64
+    let pinned = false
+    for i in 0..args.len() {
+        if args[i] == "-c:V:0" {
+            assert inputs == 0 && !pinned && args[i + 1] == "av1"
+            pinned = true
+        }
+        if args[i].starts_with("-hwaccel") { assert inputs == 0 }
+        if args[i] == "-i" { inputs += 1; assert args[i + 1] == "file:clip.bin" }
+    }
+    assert pinned && inputs == 2 && args.contains("videotoolbox_vld")
+    assert args.any { a => a.starts_with("hwdownload,format=nv12,format=yuv420p,transpose=cclock,") }
+}
+
+test "hardware decode: VideoToolbox AV1 rotation and seek match software with sound" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let w = writer()
+        if !can_write(mut w, ["libsvtav1", "aac", "mp4"]) { say_missing(w); return }
+        let dir = std.test.TempDir.with_prefix("fmav1")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let original = std.path.join(std.test.TempDir.path(dir), "original.mp4")
+        let path = std.path.join(std.test.TempDir.path(dir), "turned.mp4")
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=1.2",
+            "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=1.2", "-c:v", "libsvtav1", "-preset", "10", "-g", "10",
+            "-svtav1-params", "lp=2:color-primaries=1:transfer-characteristics=1:matrix-coefficients=1",
+            "-colorspace", "bt709", "-color_range", "tv", "-color_trc", "bt709", "-color_primaries", "bt709", "-c:a", "aac", original.clone()])?
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-display_rotation", "90", "-i", original, "-c", "copy", path.clone()])?
+        let tail: Vec<Vec<u8>> = []
+        for ms in [0u64, 520u64] {
+            let spec = SourceSpec { input: clips([path.clone()], false), video: .Some(PAGE), audio: true, require_video: true }
+            let baseline = Sources.open(spec)?
+            if ms > 0 { Sources.seek(baseline, 0, ms)? }
+            let want = listen(baseline, 100, 5000)?
+            Sources.close(baseline)?
+            assert want.state == .Ended && want.pictures.len() == (1200 - ms) / 40 && !want.sound.is_empty()
+            // A portrait image has clear side bars. Frame 13 is 520 ms at 25 fps.
+            assert want.pictures[0][3] == 0 && want.pictures[0][64 * 4 + 3] == 255
+            if ms == 0 { tail = want.pictures[13..].to_vec() }
+            else { assert want.pictures == tail }
+            for device in [VideoDecoder.Auto, VideoDecoder.VideoToolbox] {
+                spec.video_decoder = device
+                let id = Sources.open(spec)?
+                if ms > 0 { Sources.seek(id, 0, ms)? }
+                let got = listen(id, 100, 5000)?
+                let st = Sources.status(id)?
+                Sources.close(id)?
+                let _ = try std.os.print("AV1 ${ms}ms ${device}: ${st.video_decoder}, ${got.state}, ${got.pictures.len()} frames, ${got.sound.len()} samples\n")
+                if std.sys.Env.var("FM_REQUIRE_AV1_VIDEOTOOLBOX") == .Some("1") {
+                    assert got.state == .Ended && st.video_decoder == .VideoToolbox && !st.hardware_failed
+                }
+                if device == .VideoToolbox && got.state is .Failed { .. } {
+                    assert got.pictures.is_empty() && !st.hardware_failed
+                } else {
+                    if device == .VideoToolbox { assert st.video_decoder == device && !st.hardware_failed }
+                    assert got.state == .Ended && got.pictures == want.pictures && got.sound == want.sound
+                }
+            }
+        }
+    } } }
+}

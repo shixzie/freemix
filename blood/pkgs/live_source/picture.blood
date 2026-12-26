@@ -96,6 +96,7 @@ priv fn deinterlacer_of(text: str) -> Deinterlacer {
 /// What one run does to the stored picture before anything else.
 @derive(Copy, Eq, Show)
 priv struct Picture {
+    download: Download = .None
     turn: Turn = .Auto
     fields: Fields = .Whole
     deinterlacer: Deinterlacer = .Missing
@@ -135,7 +136,7 @@ priv fn doubled(c: Canvas, file: Option<freemix.types.FrameRate>) -> bool {
 priv fn picture_of(found: Streams, c: Canvas, tool: Deinterlacer) -> Picture {
     // FFmpeg's own turn would come first and spoil the fields.
     let fields: Fields = if found.turn == .Auto && found.turned { .Whole } else { found.fields }
-    Picture { turn: found.turn, fields, deinterlacer: tool, both: doubled(c, found.frame_rate),
+    Picture { download: found.download, turn: found.turn, fields, deinterlacer: tool, both: doubled(c, found.frame_rate),
         deep: if c.deep { deep_of(found, c) } else { .None } }
 }
 

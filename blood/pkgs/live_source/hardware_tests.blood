@@ -28,7 +28,7 @@ test "hardware decode: refuse lossy download, unrecognized turns and non-file in
 test "hardware decode: only video gets a device; both demuxers keep guards and exact seeks" {
     let spec = SourceSpec { input: clips(["a.mp4"], false), video: .Some(PAGE), audio: true }
     let span = Span { at_us: 1_500_000, lead_us: 500_000 }
-    let look = Picture { turn: .Clockwise }
+    let look = Picture { download: .H264, turn: .Clockwise }
     let plain = decode_args(spec, 0, span, true, true, 2, look)?
     assert !plain.any({ a => a.contains("hw") })
     let devices: Vec<(VideoDecoder, str)> = [(.Cuda, "cuda"), (.Qsv, "qsv"), (.Vaapi, "vaapi"), (.VideoToolbox, "videotoolbox_vld"), (.D3d11va, "d3d11")]

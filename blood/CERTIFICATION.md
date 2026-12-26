@@ -339,6 +339,13 @@ reached the end. Seeking 200 ms into a rotated H.264 clip produced the same
 without returning a picture. A passing test with software fallback alone
 does not establish hardware decoding.
 
+On the same M5, VideoToolbox and software decoding of a rotated 320×240
+AV1 Main MP4 produced identical RGBA pictures and audio. The comparison
+covered 30 pictures from the start and 17 after a 520 ms seek. A separate
+FFmpeg check confirmed VideoToolbox frames before download and byte-exact
+YUV output against libdav1d. The test used 8-bit limited-range BT.709;
+it establishes neither HDR support nor sustained decoding capacity.
+
 **Need.** A Mac with Metal. The daemon chooses Metal by itself with `--native-media` and prints "Metal unavailable; compositing on the CPU" when there is none. There is no option to choose the CPU. For the comparison use a recording of the same show made on Linux.
 
 **Steps**

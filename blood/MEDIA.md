@@ -52,7 +52,10 @@ background. Extensionless names select PPM.
 Start with `--native-media --video-encoder auto --video-decoder auto` on
 the daemon. Both settings default to software. Automatic selection can
 fall back to software; a named device must work for the requested media.
-The decoder currently accelerates eligible local H.264 clips. See
+The decoder accelerates eligible local H.264 clips and, on macOS with
+VideoToolbox, selected 8-bit SDR AV1 movie tracks. HEVC playback stays
+in software because the probe cannot reliably distinguish a movie with
+auxiliary alpha from an opaque one. See
 [video backends at launch](apps/freemixd/VIDEO.md) for formats, status
 messages and Studio options.
 
@@ -70,8 +73,10 @@ Other versions automatically use the process path. The direct encoders run
 on workers in the daemon process, so a native crash can end the show.
 
 VP8 uses a separate process by default. Set `FM_GUEST_VIDEO_ENCODER=native`
-to try direct VP8 with process fallback. In an eight-guest test, direct VP8
-missed the frame-rate target and exceeded the requested bitrate.
+to try direct VP8 with process fallback. After an encoder clock correction,
+the first guest received 29.95 pictures/s at 4.01 Mbit/s in a four-guest
+test. Eight-guest capacity remains unverified. See
+[the measurement limits](CERTIFICATION.md#24-guests-on-phones-and-in-safari).
 
 Opus uses the library when available. Set `FM_GUEST_VOICE_ENCODER=ffmpeg`
 before launch to keep it in a separate process. For diagnostics,

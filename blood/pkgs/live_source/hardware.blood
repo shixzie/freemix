@@ -5,14 +5,78 @@ namespace freemix.live_source
 @derive(Copy, Eq, Show)
 pub enum VideoDecoder { Software, Auto, Cuda, Qsv, Vaapi, VideoToolbox, D3d11va }
 
-/// Keep the download contract narrow: H.264 has no auxiliary HEVC alpha layer,
-/// and NV12 carries every sample of this particular 8-bit picture. Let software
-/// handle fields, deep colour, full range and arbitrary display matrices.
+@derive(Copy, Eq, Show)
+priv enum Download { None, H264, Av1 }
+
+priv fn download_of(codec: str, progressive: bool, tags: freemix.video.DeepTags, width: u64) -> Download {
+    if !can_download(progressive, tags, width) { return .None }
+    if codec == "h264" { return .H264 }
+    if codec == "av1" && tags.range == "tv" && tags.space == "bt709" &&
+        tags.transfer == "bt709" && tags.primaries == "bt709" { return .Av1 }
+    .None
+}
+
+/// Track dispositions, side data and container duration follow the picture fields.
+priv fn verify_download(mut found: Streams, text: str) {
+    if found.download == .Av1 && !av1_movie(text, found) { found.download = .None }
+}
+
+/// AV1 has no alpha plane. Accept only a single av01 movie track, with no
+/// auxiliary video, stream group, alpha tag or unexpected side data. Missing
+/// dispositions on older probes leave the clip on software. HEVC may carry
+/// auxiliary alpha inside the same track even when the base looks like NV12.
+priv fn av1_movie(text: str, found: Streams) -> bool {
+    let .Some(index) = found.video_index else { return false }
+    if (found.duration_ms ?? 0) == 0 { return false }
+    let video = false
+    let count = 0u64
+    let groups = false
+    let mov = false
+    let track: Vec<str> = []
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("index=") { video = line == "index=${index}" }
+        if line.starts_with("codec_type=") && line != "codec_type=audio" {
+            if !video || line != "codec_type=video" { return false }
+            count += 1
+        }
+        if line.starts_with("TAG:") { return false }
+        if line == "nb_stream_groups=0" { groups = true }
+        if line.starts_with("format_name=") {
+            mov = line == "format_name=mov,mp4,m4a,3gp,3g2,mj2"
+            video = false
+        }
+        if video { track.push(line.clone()) }
+    }
+    count == 1 && groups && mov && av1_track(track, found.turn)
+}
+
+priv fn av1_track(track: Vec<str>, turn: Turn) -> bool {
+    let finite = false
+    let matrix = false
+    for line in track {
+        if line.starts_with("duration=") { finite = (micros(line[9..]) ?? 0) > 0 }
+        if line.starts_with("side_data_type=") {
+            if matrix || line != "side_data_type=Display Matrix" || turn == .Auto { return false }
+            matrix = true
+        }
+    }
+    // Numeric av01 fourcc avoids copying arbitrary tag characters into the report.
+    for field in ["profile=Main", "codec_tag=0x31307661", "DISPOSITION:dependent=0",
+        "DISPOSITION:still_image=0", "DISPOSITION:multilayer=0"] {
+        if !track.contains(field) { return false }
+    }
+    finite
+}
+
+/// Only VideoToolbox has been verified for AV1. Never substitute it for a
+/// different named backend, or feed AV1 to the H.264 Quick Sync decoder.
 priv fn clip_decoder(spec: SourceSpec, found: Streams, disabled: bool) -> VideoDecoder
     needs { std.sys.Fs } fails { SourceError } {
     let choice = spec.video_decoder
     if choice == .Software || (choice == .Auto && disabled) { return .Software }
-    if !found.nv12 || (found.turned && found.turn == .Auto) || spec.growth.is_some() {
+    let unsupported = found.download == .Av1 && (std.os.target_os() != 1u8 || (choice != .Auto && choice != .VideoToolbox))
+    if unsupported || found.download == .None || (found.turned && found.turn == .Auto) || spec.growth.is_some() {
         if choice == .Auto { return .Software }
         fail SourceError.NotSupported
     }
@@ -24,7 +88,7 @@ priv fn clip_decoder(spec: SourceSpec, found: Streams, disabled: bool) -> VideoD
 
 /// Apply only to the mapped non-cover stream of the first demuxer. Require the
 /// device's own pixel format: hwdownload then rejects decoder software fallback.
-priv fn hardware_input(mut args: Vec<str>, decoder: VideoDecoder) fails { SourceError } {
+priv fn hardware_input(mut args: Vec<str>, decoder: VideoDecoder, download: Download) fails { SourceError } {
     let name = match decoder {
         .Cuda => "cuda",
         .Qsv => "qsv",
@@ -32,6 +96,12 @@ priv fn hardware_input(mut args: Vec<str>, decoder: VideoDecoder) fails { Source
         .VideoToolbox => "videotoolbox",
         .D3d11va => "d3d11va",
         .Software | .Auto => fail SourceError.InvalidSpec,
+    }
+    if download == .None { fail SourceError.NotSupported }
+    if download == .Av1 {
+        if decoder != .VideoToolbox { fail SourceError.NotSupported }
+        // The usual software default, libdav1d, cannot return device frames.
+        pair(mut args, "-c:V:0", "av1")
     }
     if decoder == .Qsv {
         pair(mut args, "-init_hw_device", "qsv=fm:hw")
