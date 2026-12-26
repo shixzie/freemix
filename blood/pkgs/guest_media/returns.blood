@@ -561,6 +561,8 @@ pub fn guest_video_serve(ending: std.sync.Atomic<bool>) needs { GuestReturns, fr
 
 /// Which step a guest gets, and whether the next picture builds on what they have.
 pub struct ReturnSeat {
+    // Only the browser admission path can supply a negotiated primary.
+    priv browser: Option<BrowserPrimary> = .None
     priv codec: freemix.network.WebrtcCodecName
     priv ladder: Vec<ReturnStep>
     priv control: Option<freemix.network.WebrtcBandwidthController>

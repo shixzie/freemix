@@ -1,12 +1,12 @@
 namespace freemix_rtc_probe
 
 // Evidence, not product: one browser on this machine against `freemix.network`'s WebRTC session.
-// Everything binds 127.0.0.1. `echo` sends the guest's own media back. The others run the call the
+// HTTP binds loopback. Only the isolated agreement test binds UDP to its dummy interface. `echo` sends the guest's own media back. The others run the call the
 // daemon uses: `decode` turns the guest's media into pictures and samples, `source` sends FFmpeg's
 // test pattern and tone, `studio` does both. `lobby` is the whole guest path, see `lobby.blood`.
 
 
-priv const USAGE: str = "usage: freemix-rtc-probe --http PORT [--mode echo|decode|source|studio|lobby] [--codec vp8|h264] [--drop-in PERCENT] [--drop-out PERCENT] [--seconds N] [--show-sdp]"
+priv const USAGE: str = "usage: freemix-rtc-probe --http PORT [--mode echo|decode|source|studio|lobby|agreement] [--script PATH] [--codec vp8|h264] [--drop-in PERCENT] [--drop-out PERCENT] [--seconds N] [--show-sdp]"
 
 @derive(Eq)
 priv struct Options {
@@ -55,7 +55,7 @@ priv fn read_options(args: Vec<str>) -> Option<Options> {
         i += 2
     }
     if o.http == 0 || o.drop_in >= 100 || o.drop_out >= 100 || o.seconds == 0 { return .None }
-    if o.mode != "echo" && o.mode != "decode" && o.mode != "source" && o.mode != "studio" && o.mode != "lobby" { return .None }
+    if o.mode != "echo" && o.mode != "decode" && o.mode != "source" && o.mode != "studio" && o.mode != "lobby" && o.mode != "agreement" { return .None }
     if o.codec != "vp8" && o.codec != "h264" { return .None }
     .Some(o)
 }
@@ -212,13 +212,35 @@ priv fn call_line(p: Probe, c: freemix.guest_media.GuestCall, h: Heard, now_ms: 
     "${line[..line.len() - 1]},\"pictures\":${h.pictures},\"changed\":${h.changed},\"shown\":${h.shown},\"samples\":${h.samples},\"level\":${(h.level * 1000.0).to_u64()},\"concealed\":${m.concealed},\"picturesOut\":${m.pictures_out},\"keyframesOut\":${m.keyframes_out},\"bitrate\":${m.bitrate_bps},\"restarts\":${m.restarts}}"
 }
 
+priv fn close_probe_call(mut p: Probe, fd: std.os.Fd, started: u64)
+    needs { std.sys.Net, std.sys.Clock, freemix.process.Processes } {
+    if p.call.take() is .Some(taken) {
+        let c = move taken
+        send_all(mut p, fd, c.close((std.sys.Clock.now() - started) / 1_000_000))
+    }
+}
+
+priv fn probe_udp(mode: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    // The isolated agreement namespace has its own dummy interface.
+    let at: std.sys.SocketAddr = if mode == "agreement" {
+        .V4 { ip: std.sys.Ipv4Addr { addr: 0xc0000201 }, port: 0 }
+    } else { std.sys.SocketAddr.localhost(0) }
+    std.sys.bind_udp(at)?
+}
+
 priv fn serve(options: Options) -> u8 needs { freemix.av.Opus, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.tasks.Tasks, std.sys.Fs, freemix.process.Processes, std.sys.Env,  std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let listening = std.sys.Net.listen(std.sys.SocketAddr.localhost(options.http), std.sys.ListenOptions {})?
     let set = try std.sys.Net.set_nonblocking(listening, true)
     let http = HttpSide { listener: std.os.into_raw(move listening), conns: [] }
-    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0)) catch { e => { close_http(http); fail e } }
+    let fd = probe_udp(options.mode) catch { e => { close_http(http); fail e } }
     let ready = try { set?; std.sys.Net.set_nonblocking(fd, true)?; std.sys.Net.local_port(fd)? }
     let port = match ready { .Ok(n) => n, .Err(e) => { std.sys.Net.close_quiet(move fd); close_http(http); fail e } }
+    if options.mode == "agreement" {
+        let code = agreement_main(options, mut http, fd, port)
+        std.sys.Net.close_quiet(move fd)
+        close_http(http)
+        return code
+    }
     std.sys.Stdio.eprintln("probe: http 127.0.0.1:${options.http} udp 127.0.0.1:${port} mode ${options.mode}")
     if options.mode == "lobby" {
         let code = lobby_main(options, mut http, move fd, port)
@@ -322,10 +344,7 @@ priv fn serve(options: Options) -> u8 needs { freemix.av.Opus, std.os.Libc, std.
         if !busy { std.sys.Clock.sleep(std.time.millis(1)) }
     }
     if source is .Some(s) { source_close(s) }
-    if p.call.take() is .Some(taken) {
-        let c = move taken
-        send_all(mut p, fd, c.close((std.sys.Clock.now() - started) / 1_000_000))
-    }
+    close_probe_call(mut p, fd, started)
     std.sys.Net.close_quiet(move fd)
     close_http(http)
     if reported { 0 } else { 3 }

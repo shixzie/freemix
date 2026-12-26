@@ -664,6 +664,20 @@ Row: GX-007.
 
 Rows: RC-001, RC-002, RC-003, IN-029.
 
+**Browser H.264 agreement.** Run `rtc_agreement.sh` as root inside the
+Linux test container with `FM_BIN` pointing to the directory containing `freemix-rtc-probe`.
+It creates isolated network and PID namespaces and runs sandboxed Chromium
+and the probe as an unprivileged user. The test checks both primary codecs,
+the MID and payload type, and invalidation on close. `matches_worker=false`
+means the requested Program size, rate or bitrate differs from the hardware
+worker's fixed output. This test neither starts that worker nor measures video
+delivery.
+
+The first browser watch normally requests 640×360. Simulated bandwidth
+feedback on a 1280×720 canvas reaches the 2.5 Mbit/s video step with a
+clean 3.12 Mbit/s line. A 2.5 Mbit/s line stays on a lower bitrate. These
+tests exercise the rate controller separately from the connected browser.
+
 RTC cameras share a budget of 96 pictures/s. Each RTC input is capped at
 the show rate or 30 pictures/s, whichever is lower. The scheduler reserves
 up to 12 pictures/s per HTTPS camera. Reconnect after increasing the show

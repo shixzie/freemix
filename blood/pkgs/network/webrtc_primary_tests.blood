@@ -1,0 +1,33 @@
+namespace freemix.network
+
+test "VT agreement: negotiated primary keeps the selected offer by MID and PT through connection and close" {
+    let h = "a=rtpmap:108 H264/90000\r\na=fmtp:108 profile-level-id=42e01f;packetization-mode=1;level-asymmetry-allowed=1\r\n"
+    let other = h.replace("108", "109").replace("42e01f", "64001f")
+    let text = ws_offer(dtls_t_identity(9).fingerprint()?.format(), "actpass", "${other}${h}").replace("SAVPF 96 97", "SAVPF 96 97 109 108")
+    let cut = text.split("m=video")
+    let offer = "${cut[0].replace("BUNDLE 0 1", "BUNDLE 0 1 2")}m=video${cut[1]}m=video${cut[1].replace("a=mid:1", "a=mid:2").replace("a=sendrecv", "a=sendonly").replace("42e01f", "42001f")}"
+    let config = ws_config()
+    config.video = [WebrtcCodecPreference.h264_constrained_baseline(), WebrtcCodecPreference.vp8()]
+    let entropy = DtlsEntropy { server_random: [0x31; 32], exchange_key: [0x41; 32], cookie_key: [0x51; 32] }
+    let secrets = WebrtcSessionSecrets { ice: WebrtcIceCredentials { ufrag: "FMix", pwd: ICE_T_LOCAL_PWD.clone() }, session_id: 5, first_ssrc: 1000, first_sequence: 65_534 }
+    let session = WebrtcSession.accept(offer, config, secrets, dtls_t_identity(7), move entropy, 0)?
+    let pair = session.primary("1", 108)
+    assert pair.is_some() && session.primary("1", 109) is .None && session.primary("1", 96) is .None
+    assert session.primary("1", 97) is .None && session.primary("0", 108) is .None && session.primary("missing", 108) is .None
+    if pair is .Some(p) {
+        assert p.offer_mid == "1" && p.answer_mid == "1" && p.offered.payload_type == 108 && p.answered.payload_type == 108
+        assert p.offered.fmtp_value("profile-level-id") == .Some("42e01f") && p.answered.fmtp_value("packetization-mode") == .Some("1")
+        assert p.session_id == 5 && p.offer_direction == .SendRecv && p.answer_direction == .SendRecv
+    }
+    let screen = session.primary("2", 108)
+    assert screen.is_some()
+    if screen is .Some(p) {
+        assert p.offered.fmtp_value("profile-level-id") == .Some("42001f") && p.answered.fmtp_value("profile-level-id") == .Some("42e01f")
+        assert p.offer_direction == .SendOnly && p.answer_direction == .RecvOnly
+    }
+    let guest = dtls_t_guest(DtlsAsk {})
+    let _ = ws_connect(mut session, mut guest)?
+    assert session.connected() && session.primary("1", 108) == pair
+    let _ = session.close(25)
+    assert session.primary("1", 108) is .None && session.primary("2", 108) is .None
+}

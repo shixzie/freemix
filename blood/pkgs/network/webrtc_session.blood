@@ -164,6 +164,7 @@ pub struct WebrtcSection {
 
 /// Our side of one media section.
 priv struct WebrtcTrack {
+    primary: Option<WebrtcPrimary>
     mid: str
     codec: WebrtcCodecName
     sends: bool
@@ -246,7 +247,7 @@ pub fn WebrtcSession.accept(
     }, secrets.session_id, 0)?
     webrtc_own_addresses(mut answer, config.addresses)?
     let mid_extension = webrtc_extension(usable, WEBRTC_MID_URI)
-    let (bundle, tracks) = webrtc_tracks(usable, answer, mid_extension, secrets)?
+    let (bundle, tracks) = webrtc_tracks(usable, offered, answer, mid_extension, secrets)?
     let text = webrtc_answer_text(answer.render(), tracks, mid_extension, wide, usable.contains("a=rtcp-rsize"))
     if channel is .Some(mid) { text = webrtc_answer_channel(text, mid) }
     WebrtcSession {
@@ -273,7 +274,7 @@ priv fn webrtc_own_addresses(mut answer: WebrtcSdp, addresses: Vec<WebrtcHostAdd
     answer.media[0].end_of_candidates = true
 }
 
-priv fn webrtc_tracks(offer: str, answer: WebrtcSdp, mid_extension: Option<u8>, secrets: WebrtcSessionSecrets) -> (RtpBundle, Vec<WebrtcTrack>) fails { WebrtcSdpError } {
+priv fn webrtc_tracks(offer: str, offered: WebrtcSdp, answer: WebrtcSdp, mid_extension: Option<u8>, secrets: WebrtcSessionSecrets) -> (RtpBundle, Vec<WebrtcTrack>) fails { WebrtcSdpError } {
     let repairs = webrtc_second_types(offer, "rtx/90000")
     let copied = webrtc_second_types(offer, "red/48000/2")
     let bundle = RtpBundle.new(mid_extension)
@@ -288,6 +289,7 @@ priv fn webrtc_tracks(offer: str, answer: WebrtcSdp, mid_extension: Option<u8>, 
         if copy_type is .Some(t) { types.push(t) }
         let history = try { bundle.section(section.mid, types)?; RtpSendHistory.new(WEBRTC_HISTORY_PACKETS)? } catch { _ => fail WebrtcSdpError.InvalidMediaLine }
         tracks.push(WebrtcTrack {
+            primary: webrtc_primary(offered.media[i], section, secrets.session_id),
             mid: section.mid.clone(), codec: section.codecs[0].name, sends: section.direction.sends(), receives: section.direction.receives(), types,
             clock_rate: section.codecs[0].name.clock_rate(), ssrc: secrets.first_ssrc + i.to_u32(), sequence: secrets.first_sequence,
             packets: 0, octets: 0, last_timestamp: 0, last_ms: 0, history, repair_type, copy_type, wanted: RtpKeyframeGate.new(WEBRTC_KEYFRAME_MS),

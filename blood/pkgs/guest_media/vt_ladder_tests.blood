@@ -1,0 +1,96 @@
+namespace freemix.guest_media
+
+// Simulated line feedback on the same 100 ms clock as the return judge.
+// Never assign a rung: the single viewer gets the result of sharing its wish.
+priv fn vt_ladder_tick(mut seat: ReturnSeat, tick: u64, line: u64, loss: u64) -> u64 {
+    let aim = seat.judge(tick * 100, (1280, 720), .Some(line), loss)
+    let wish = seat.wish(.Program)
+    let shares = return_shares([wish])
+    assert shares.len() == 1 && shares[0] == wish
+    seat.follow(shares[0])
+    aim
+}
+
+test "VT ladder: simulated clean feedback promotes one rung per hold and needs more than the video bitrate" {
+    let seat = ReturnSeat.new(.H264)
+    let target = vt_test_key()
+    assert target.step == ReturnStep { long: 1280, short: 720, rate: 30, bitrate_bps: 2_500_000 }
+    for tick in 1..=44 {
+        let aim = vt_ladder_tick(mut seat, tick, 2_500_000, 0)
+        let .Some(key) = seat.wanted() else { assert false; return }
+        let bps: u64 = if tick < 11 { 500_000 } else if tick < 22 { 900_000 } else { 1_500_000 }
+        assert key.step.bitrate_bps == bps && key != target
+        if tick >= 22 { assert aim == 3_120_000 }
+    }
+    // The clean upgrade threshold includes 120k beside video, 93% usable
+    // capacity and 5% upgrade margin. One bit below cannot start the hold.
+    for tick in 45..=56 {
+        let _ = vt_ladder_tick(mut seat, tick, 2_942_580, 0)
+        assert seat.wanted() != .Some(target)
+    }
+    for tick in 57..=67 {
+        let _ = vt_ladder_tick(mut seat, tick, 2_942_581, 0)
+        assert (seat.wanted() == .Some(target)) == (tick == 67)
+    }
+}
+
+test "VT ladder: simulated feedback on a negotiated seat revokes the exact agreement on loss, downgrade and reoffer" {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        let (id, token) = gd_join(lobby, "Ana")?
+        freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Return { guest: id, video: .Program, audio: .Master })?
+        let offer = vt_offer_text(VT_FMTP).replace("a=mid:1\r\na=sendrecv", "a=mid:1\r\na=recvonly")
+        let room = RtcRoom.new()
+        let _ = GuestRtc.offer(token, offer, "192.0.2.1")?
+        let _ = room.step(rtc_now())
+        assert room.len() == 1 && room.seats[0].back.len() == 1
+        let viewer = vt_test_viewer(room.seats[0].media)
+        let target = vt_test_key()
+        // As in the agreement fixture, only the board connection is simulated.
+        // Exercise the actual seat/view check; the public gate still needs DTLS.
+        GuestRtc.tell(token, true, false)
+        let view = GuestRtc.view(token, false, false)?
+        assert viewer == vt_test_viewer(view.media)
+        for tick in 1..=33 {
+            let _ = vt_ladder_tick(mut room.seats[0].back[0], tick, 3_120_000, 0)
+            let .Some(key) = room.seats[0].back[0].wanted() else { assert false; return }
+            let .Some(a) = vt_current(room.seats[0], view, viewer, key) else { assert false; return }
+            assert (key == target) == (tick == 33)
+            assert a.matches_output((1280, 720)) == (tick == 33)
+        }
+        let .Some(first) = vt_current(room.seats[0], view, viewer, target) else { assert false; return }
+        assert first.selection().answered.payload_type == 108 && view.session_id == .Some(first.selection().session_id)
+        assert !first.matches_output((720, 1280)) && !first.matches_output((1920, 1080))
+        assert room.vt_agreement(viewer, target) is .None && !first.current(room)
+        let stale = viewer
+        stale.generation += 1
+        assert vt_current(room.seats[0], view, stale, target) is .None
+        for tick in [34u64, 46u64] {
+            let line: u64 = if tick == 34 { 3_120_000 } else { 2_500_000 }
+            let loss: u64 = if tick == 34 { 150 } else { 0 }
+            let _ = vt_ladder_tick(mut room.seats[0].back[0], tick, line, loss)
+            assert vt_current(room.seats[0], view, viewer, target) is .None
+            let .Some(lower) = room.seats[0].back[0].wanted() else { assert false; return }
+            assert lower.step.bitrate_bps == 1_500_000
+            let .Some(a) = vt_current(room.seats[0], view, viewer, lower) else { assert false; return }
+            assert !a.matches_output((1280, 720))
+            for i in 1..=11 { let _ = vt_ladder_tick(mut room.seats[0].back[0], tick + i, 3_120_000, 0) }
+            assert vt_current(room.seats[0], view, viewer, target) == .Some(first.clone())
+        }
+        // Same viewer, term, PT and offer. The board changes before room.step.
+        gd_wait(1000)
+        let _ = GuestRtc.offer(token, offer, "192.0.2.1")?
+        GuestRtc.tell(token, true, false)
+        let next = GuestRtc.view(token, false, false)?
+        assert next.connected && next.session_id != view.session_id && vt_test_viewer(next.media) == viewer
+        assert vt_current(room.seats[0], next, viewer, target) is .None
+        let _ = room.step(rtc_now())
+        assert room.len() == 1 && room.seats[0].back[0].wanted() is .None
+        for tick in 1..=33 { let _ = vt_ladder_tick(mut room.seats[0].back[0], tick, 3_120_000, 0) }
+        let .Some(second) = vt_current(room.seats[0], next, viewer, target) else { assert false; return }
+        assert second.matches_output((1280, 720)) && second != first
+        assert vt_current(room.seats[0], view, viewer, target) is .None
+        let _ = room.close(rtc_now())
+    } } } }
+}

@@ -1,0 +1,45 @@
+namespace freemix.network
+
+/// The exact primary mapping before answer rendering adds transport hints.
+/// Retain only the selected codec on each side, never ICE credentials or SDP.
+@derive(Eq, Show)
+pub struct WebrtcPrimary {
+    pub session_id: u64
+    pub offer_mid: str
+    pub answer_mid: str
+    pub offer_direction: WebrtcSdpDirection
+    pub answer_direction: WebrtcSdpDirection
+    pub offered: WebrtcSdpCodec
+    pub answered: WebrtcSdpCodec
+    pub offer_limit: Option<u64>
+    pub answer_limit: Option<u64>
+}
+
+// The answer chooses in local preference order. Look up its first payload
+// within this offered m-line, never by codec name or global payload number.
+priv fn webrtc_primary(o: WebrtcMediaSection, a: WebrtcMediaSection, session_id: u64) -> Option<WebrtcPrimary> {
+    if o.mid.is_empty() || o.mid != a.mid || o.kind != a.kind || a.codecs.is_empty() { return .None }
+    let first = a.codecs[0]
+    let chosen: Option<WebrtcSdpCodec> = .None
+    for c in o.codecs {
+        if c.payload_type != first.payload_type { continue }
+        if chosen.is_some() || c.name != first.name { return .None }
+        chosen = .Some(c.clone())
+    }
+    let .Some(codec) = chosen else { return .None }
+    .Some(WebrtcPrimary {
+        session_id, offer_mid: o.mid.clone(), answer_mid: a.mid.clone(),
+        offer_direction: o.direction, answer_direction: a.direction,
+        offered: codec.clone(), answered: first.clone(),
+        offer_limit: o.max_bitrate_bps, answer_limit: a.max_bitrate_bps,
+    })
+}
+
+/// A description, not evidence that the transport is connected. Session
+/// termination discards the tracks, including their selections.
+pub fn WebrtcSession.primary(s: WebrtcSession, mid: str, pt: u8) -> Option<WebrtcPrimary> {
+    for t in s.tracks {
+        if t.mid == mid && t.types[0] == pt { return t.primary.clone() }
+    }
+    .None
+}

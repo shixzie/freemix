@@ -1,0 +1,172 @@
+namespace freemix.guest_media
+
+priv const VT_FMTP: str = "packetization-mode=1;profile-level-id=42e01f;level-asymmetry-allowed=1"
+
+priv fn vt_offer_text(fmtp: str) -> str {
+    GD_OFFER.replace("SAVPF 96", "SAVPF 108").replace("96 VP8/90000", "108 H264/90000\r\na=fmtp:108 ${fmtp}")
+}
+
+priv fn vt_test_key() -> ReturnKey { ReturnKey { source: .Program, codec: .H264, step: RETURN_LADDER[5] } }
+
+priv fn vt_test_viewer(m: freemix.guest.LobbyMedia) -> ReturnViewer {
+    ReturnViewer { guest: m.guest, generation: m.generation, term: m.return_video_term }
+}
+
+test "VT agreement: a canonical answer never upgrades a partial, constrained differently or limited offer" {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        let (_, token) = gd_join(lobby, "Ana")?
+        let room = RtcRoom.new()
+        let key = vt_test_key()
+        for fmtp in ["packetization-mode=1", "profile-level-id=42e01f;packetization-mode=1", VT_FMTP.replace("allowed=1", "allowed=0"),
+            VT_FMTP.replace("42e01f", "42001f"), VT_FMTP.replace("42e01f", "42c01f"), VT_FMTP.replace("42e01f", "42e00d"),
+            VT_FMTP.replace("42e01f", "42e020"), "${VT_FMTP};max-fs=3600"] {
+            gd_wait(1000)
+            let answer = GuestRtc.offer(token, vt_offer_text(fmtp), "192.0.2.1")?
+            assert answer.contains("profile-level-id=42e01f")
+            let _ = room.step(rtc_now())
+            assert room.len() == 1 && room.seats[0].call.takes() == .Some(.H264)
+            room.seats[0].back[0].follow(.Some(key))
+            let .Some(b) = room.seats[0].back[0].browser else { assert false; return }
+            assert vt_send_agreed(b.primary.answered) && !vt_pair(b.primary, "1", 108)
+            assert vt_selection(room.seats[0].back[0], room.seats[0].call, vt_test_viewer(room.seats[0].media), key) is .None
+        }
+        gd_wait(1000)
+        let _ = GuestRtc.offer(token, vt_offer_text(VT_FMTP).replace("SAVPF 108\r\nc=IN IP4 0.0.0.0", "SAVPF 108\r\nc=IN IP4 0.0.0.0\r\nb=TIAS:1000000"), "192.0.2.1")?
+        let _ = room.step(rtc_now())
+        let .Some(b) = room.seats[0].back[0].browser else { assert false; return }
+        assert b.primary.offer_limit == .Some(1_000_000) && !vt_pair(b.primary, "1", 108)
+        let _ = room.close(rtc_now())
+    } } } }
+}
+
+test "VT agreement: exact pair and viewer survive only their own live return term and offer" {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        let (id, token) = gd_join(lobby, "Ana")?
+        let grants = freemix.guest.lobby_operator_grants()
+        freemix.guest.GuestLobby.run(grants, lobby, .Return { guest: id, video: .Program, audio: .Master })?
+        let room = RtcRoom.new()
+        let offer = vt_offer_text(VT_FMTP).replace("a=mid:1\r\na=sendrecv", "a=mid:1\r\na=recvonly")
+        let answer = GuestRtc.offer(token, offer, "192.0.2.1")?
+        assert answer.contains("a=sendonly") && answer.contains(";x-google-min-bitrate=150")
+        let _ = room.step(rtc_now())
+        let key = vt_test_key()
+        let v = vt_test_viewer(room.seats[0].media)
+        room.seats[0].back[0].follow(.Some(key))
+        // No actual transport yet. Exercise the board and seat checks below
+        // independently from the real network handshake in the network tests.
+        assert room.vt_agreement(v, key) is .None
+        assert vt_current(room.seats[0], GuestRtc.view(token, false, false)?, v, key) is .None
+        GuestRtc.tell(token, true, false)
+        let view = GuestRtc.view(token, false, false)?
+        let .Some(first) = vt_current(room.seats[0], view, v, key) else { assert false; return }
+        assert first.viewer == v && first.key == key && vt_pair(first.primary, "1", 108)
+        assert first.selection() == first.primary && !first.current(room)
+        assert first.matches_output((1280, 720))
+        assert !first.matches_output((720, 1280)) && !first.matches_output((1920, 1080))
+        let other = first.clone()
+        for step in RETURN_LADDER {
+            other.key.step = step
+            assert other.matches_output((1280, 720)) == (step == key.step)
+        }
+        other.key = key
+        other.key.step.rate = 25
+        assert !other.matches_output((1280, 720))
+        other.key = key
+        other.key.source = .Preview
+        assert !other.matches_output((1280, 720))
+        let missing = view
+        missing.session_id = .None
+        assert vt_current(room.seats[0], missing, v, key) is .None
+        missing = view
+        missing.ended = true
+        assert vt_current(room.seats[0], missing, v, key) is .None
+        assert !vt_pair(first.primary, "2", 108) && !vt_pair(first.primary, "1", 109)
+        let bad = first.primary.clone()
+        bad.answer_mid = "2"
+        assert !vt_pair(bad, "1", 108)
+        bad = first.primary.clone()
+        bad.answered.payload_type = 109
+        assert !vt_pair(bad, "1", 108)
+        bad = first.primary.clone()
+        bad.answered.fmtp[1].value = "0"
+        assert !vt_pair(bad, "1", 108)
+        bad = first.primary.clone()
+        bad.answer_direction = .RecvOnly
+        assert !vt_pair(bad, "1", 108)
+        bad = first.primary.clone()
+        bad.answered.fmtp.truncate(2)
+        assert !vt_pair(bad, "1", 108)
+        bad = first.primary.clone()
+        bad.offered.payload_type = 95
+        bad.answered.payload_type = 95
+        assert !vt_pair(bad, "1", 95)
+        let wrong = v
+        wrong.generation += 1
+        assert vt_current(room.seats[0], view, wrong, key) is .None
+        wrong = v
+        wrong.term += 1
+        assert vt_current(room.seats[0], view, wrong, key) is .None
+        let sip = ReturnSeat.new(.H264)
+        sip.within(3600, 108000, 2_500_000)
+        sip.follow(.Some(key))
+        assert vt_selection(sip, room.seats[0].call, v, key) is .None
+        assert return_shares([sip.wanted(), room.seats[0].back[0].wanted()]) == [Option.Some(key), Option.Some(key)]
+        freemix.guest.GuestLobby.run(grants, lobby, .Return { guest: id, video: .None, audio: .Master })?
+        assert vt_current(room.seats[0], GuestRtc.view(token, false, false)?, v, key) is .None
+        freemix.guest.GuestLobby.run(grants, lobby, .Return { guest: id, video: .Program, audio: .Master })?
+        let after = GuestRtc.view(token, false, false)?
+        let fresh = vt_test_viewer(after.media)
+        assert fresh.term > v.term && vt_current(room.seats[0], after, fresh, key) is .None
+        seat_follow(mut room.seats[0], after.media, rtc_now())
+        assert vt_current(room.seats[0], after, v, key) is .None && vt_current(room.seats[0], after, fresh, key).is_some()
+        gd_wait(1000)
+        let _ = GuestRtc.offer(token, offer, "192.0.2.1")?
+        GuestRtc.tell(token, true, false)
+        assert vt_current(room.seats[0], GuestRtc.view(token, false, false)?, fresh, key) is .None
+        let _ = room.step(rtc_now())
+        assert room.len() == 1 && room.seats[0].back[0].wanted() is .None
+        let .Some(second) = room.seats[0].back[0].browser else { assert false; return }
+        assert second.primary.session_id != first.primary.session_id
+        gd_wait(1000)
+        let _ = GuestRtc.offer(token, GD_OFFER, "192.0.2.1")?
+        let _ = room.step(rtc_now())
+        assert room.len() == 1 && room.seats[0].back[0].browser is .None && room.seats[0].call.takes() == .Some(.Vp8)
+        let _ = room.close(rtc_now())
+        assert room.vt_agreement(fresh, key) is .None && !first.current(room)
+    } } } }
+}
+
+test "VT agreement: a secondary H264 PT or screen does not qualify the first shared video seat" {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        let (_, token) = gd_join(lobby, "Ana")?
+        let room = RtcRoom.new()
+        let mixed = vt_offer_text(VT_FMTP).replace("SAVPF 108", "SAVPF 108 96")
+        let answer = GuestRtc.offer(token, "${mixed}a=rtpmap:96 VP8/90000\r\n", "192.0.2.1")?
+        assert answer.contains("SAVPF 96 108")
+        let _ = room.step(rtc_now())
+        assert room.seats[0].call.takes() == .Some(.Vp8) && room.seats[0].back[0].browser is .None
+        gd_wait(1000)
+        let text = vt_offer_text(VT_FMTP)
+        let cut = text.split("m=video")
+        let offer = "${cut[0].replace("BUNDLE 0 1", "BUNDLE 0 1 2")}m=video${cut[1].replace("42e01f", "42001f")}m=video${cut[1].replace("a=mid:1", "a=mid:2").replace("a=sendrecv", "a=sendonly")}"
+        let _ = GuestRtc.offer(token, offer, "192.0.2.1")?
+        let _ = room.step(rtc_now())
+        let .Some(binding) = room.seats[0].back[0].browser else { assert false; return }
+        assert binding.primary.offer_mid == "1" && !vt_pair(binding.primary, "1", 108)
+        gd_wait(1000)
+        let _ = GuestRtc.offer(token, text.replace("a=mid:1\r\na=sendrecv", "a=mid:1\r\na=sendonly"), "192.0.2.1")?
+        let _ = room.step(rtc_now())
+        assert room.seats[0].back.is_empty() && room.seats[0].call.takes() is .None
+        for fmtp in ["${VT_FMTP};packetization-mode=1", "${VT_FMTP};unknown=1", VT_FMTP.replace("mode=1", "mode=0"), VT_FMTP.replace("42e01f", "64001f")] {
+            gd_wait(1000)
+            assert gd_refusal(token, vt_offer_text(fmtp)) == .Some(.Malformed)
+        }
+        let _ = room.close(rtc_now())
+    } } } }
+}

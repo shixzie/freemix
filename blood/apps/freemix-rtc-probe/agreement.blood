@@ -1,0 +1,189 @@
+namespace freemix_rtc_probe
+
+priv fn agreement_join(lobby: u64, name: str) -> (freemix.guest.LobbyLink, str)
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks } fails { freemix.guest.LobbyRefusal } {
+    let (seat, link) = probe_join(lobby, name)?
+    let ticket = freemix.guest.GuestLobby.ticket(link)?
+    (link, freemix.guest.MediaLinks.open(seat.token, ticket.token)?.token)
+}
+
+/// Drive the real room on this thread. Publish only canvas dimensions; no
+/// producer, drawn picture, return encoder worker or simulated connection.
+priv fn agreement_main(options: Options, mut http: HttpSide, fd: std.os.Fd, port: u16) -> u8
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let page = std.sys.Fs.read_text(options.script) catch {
+        _ => { std.sys.Stdio.eprintln("probe: cannot read agreement page"); return 2 }
+    }
+    let desk = freemix.guest_media.ReturnDesk.new()
+    defer freemix.guest_media.ReturnDesk.release(move desk)
+    let _ = desk.asks(1280, 720, std.sys.Clock.now() / 1_000_000)
+    agreement_rooms(options, mut http, fd, port, page, desk)
+}
+
+priv fn agreement_rooms(options: Options, mut http: HttpSide, fd: std.os.Fd, port: u16, page: str, desk: freemix.guest_media.ReturnDesk) -> u8
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        provide { freemix.guest_media.GuestReturns.On(desk), freemix.guest_media.GuestRtc.Live } {
+            let .Ok(lobby) = (try freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())) else { return 3 }
+            let .Ok((link, token)) = (try agreement_join(lobby, "Probe")) else { return 4 }
+            freemix.guest_media.GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.1", port }))
+            agreement_loop(options, mut http, fd, token, page, link)
+        }
+    } }
+}
+
+// Only allowlisted labels and a bounded, re-formatted count reach stdout.
+priv fn agreement_stage(body: str) needs { std.sys.Stdio } {
+    if body.starts_with("candidates=") && body.len() <= 14 {
+        if (try std.num.parse_u64(body[11..])).ok() is .Some(n) {
+            print_line("agreement: browser candidates=${n}")
+        }
+        return
+    }
+    for allowed in ["gathering=complete", "local=set", "local=error", "http=200", "http=other", "http=error", "remote=set", "remote=InvalidStateError", "remote=InvalidAccessError", "remote=OperationError", "remote=RTCError", "remote=TypeError", "remote=SyntaxError", "remote=NotSupportedError", "remote=other",
+        "mid=0", "mid=unset", "mid=other", "direction=unset", "direction=recvonly", "direction=sendrecv", "direction=sendonly", "direction=inactive", "direction=other",
+        "ice=new", "ice=checking", "ice=connected", "ice=completed", "ice=disconnected", "ice=failed", "ice=closed", "ice=other",
+        "dtls=unset", "dtls=new", "dtls=connecting", "dtls=connected", "dtls=closed", "dtls=failed", "dtls=other",
+        "connection=new", "connection=connecting", "connection=connected", "connection=disconnected", "connection=failed", "connection=closed", "connection=other"] {
+        if body == allowed { print_line("agreement: browser ${allowed}"); return }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum AgreementPhase { Page, Checked, Offered, Connected }
+
+priv fn agreement_parser_ok() -> bool {
+    for request in ["POST /connected HTTP/1.1\r\nHost: localhost\r\n\r\n", "POST /connected HTTP/1.1\r\nContent-Length: 0\r\n\r\n"] {
+        let .Some(parsed) = whole_request(0, std.bytes.of_str(request)) else { return false }
+        if !parsed.line.starts_with("POST /connected ") || !parsed.body.is_empty() { return false }
+    }
+    true
+}
+
+// The first bodyless POST tests the parser. Only a subsequent POST after
+// a successful answer can acknowledge the browser's connected state.
+priv fn agreement_request(mut http: HttpSide, q: Asked, phase: AgreementPhase, token: str, page: str) -> AgreementPhase
+    needs { freemix.guest_media.GuestRtc, std.sys.Stdio } fails { freemix.guest.LobbyRefusal } {
+    if q.line.starts_with("POST /stage ") {
+        agreement_stage(q.body)
+        http_answer(mut http, q.at, "200 OK", "text/plain", "ok")
+    } else if q.line.starts_with("GET / ") && phase == .Page {
+        http_answer(mut http, q.at, "200 OK", "text/html", page)
+    } else if q.line.starts_with("POST /offer ") && phase == .Checked {
+        let answer = freemix.guest_media.GuestRtc.offer(token, q.body, "127.0.0.1")?
+        http_answer(mut http, q.at, "200 OK", "application/sdp", answer)
+        print_line("agreement: answered")
+        return .Offered
+    } else if q.line.starts_with("POST /connected ") && q.body.is_empty() {
+        if phase == .Page {
+            print_line("agreement: browser empty POST parsed before offer")
+            http_answer(mut http, q.at, "200 OK", "text/plain", "parsed")
+            return .Checked
+        }
+        if phase == .Offered {
+            print_line("agreement: browser connected")
+            http_answer(mut http, q.at, "200 OK", "text/plain", "ok")
+            return .Connected
+        }
+        http_answer(mut http, q.at, "409 Conflict", "text/plain", "unexpected")
+    } else {
+        http_answer(mut http, q.at, "404 Not Found", "text/plain", "no")
+    }
+    phase
+}
+
+// A request can enqueue a seat stamped by GuestRtc.offer. Its first media
+// turn must use a clock sampled after admission, even across a millisecond.
+priv fn agreement_dispatch(mut http: HttpSide, requests: Vec<Asked>, mut phase: AgreementPhase, token: str, page: str) -> u64
+    needs { freemix.guest_media.GuestRtc, std.sys.Stdio, std.sys.Clock } fails { freemix.guest.LobbyRefusal } {
+    for q in requests { phase = agreement_request(mut http, q, phase, token, page)? }
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn agreement_receive(mut room: freemix.guest_media.RtcRoom, mut p: Probe, fd: std.os.Fd, now: u64,
+    mut buffer: std.bytes.Bytes, mut received: bool) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    for _ in 0..64 {
+        buffer.clear()
+        let info = std.sys.Net.recv_from(fd, mut buffer, 2048) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            e => fail e
+        }
+        if !received { print_line("agreement: server udp=received"); received = true }
+        send_all(mut p, fd, room.receive(now, peer_of(info.addr), buffer.view_of()))
+    }
+}
+
+priv fn agreement_verify(mut room: freemix.guest_media.RtcRoom, mut p: Probe, fd: std.os.Fd, now: u64,
+    token: str, viewer: freemix.guest_media.ReturnViewer, key: freemix.guest_media.ReturnKey) -> u8
+    needs { freemix.guest_media.GuestRtc, freemix.process.Processes, std.sys.Net, std.sys.Stdio } {
+    if key.source != .Program || key.codec != .H264 { return 7 }
+    let .Some(a) = room.vt_agreement(viewer, key) else { return 8 }
+    let pair = a.selection()
+    let matches = a.matches_output((1280, 720))
+    print_line("agreement: requested=${key.label()} matches_worker=${matches}")
+    let pt = pair.offered.payload_type
+    if pair.offer_mid != "0" || pair.answer_mid != "0" || pair.answered.payload_type != pt { return 9 }
+    if pair.offer_direction != .RecvOnly || pair.answer_direction != .SendOnly { return 10 }
+    if !freemix.guest_media.vt_send_agreed(pair.offered) || !freemix.guest_media.vt_send_agreed(pair.answered) || !a.current(room) { return 11 }
+    print_line("agreement: live current=true offer=recvonly answer=sendonly both=H264/90000 mid=0 pt=${pt} profile=42e01f mode=1 asymmetry=1")
+    send_all(mut p, fd, room.close(now))
+    let .Ok(closed) = (try freemix.guest_media.GuestRtc.view(token, false, false)) else { return 12 }
+    if !closed.ended || closed.connected || room.len() != 0 { return 13 }
+    if a.current(room) || room.vt_agreement(viewer, key).is_some() || a.selection() != pair { return 13 }
+    print_line("agreement: closed ended=true seats=0 current=false fresh=none selection=unchanged")
+    0
+}
+
+// None means the transport or return watch isn't ready yet.
+priv fn agreement_progress(mut room: freemix.guest_media.RtcRoom, mut p: Probe, fd: std.os.Fd, now: u64,
+    token: str, phase: AgreementPhase, mut last: str) -> Option<u8>
+    needs { freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.process.Processes, std.sys.Net, std.sys.Stdio } {
+    if phase != .Offered && phase != .Connected { return .None }
+    let .Ok(view) = (try freemix.guest_media.GuestRtc.view(token, false, false)) else { return .Some(6) }
+    let keys = freemix.guest_media.GuestReturns.watched()
+    let stage = "seated=${room.len() == 1} connected=${view.connected} ended=${view.ended} watched=${keys.len() == 1}"
+    if last != stage { print_line("agreement: server ${stage}"); last = stage }
+    if phase != .Connected || room.len() != 1 || !view.connected || view.ended || keys.len() != 1 { return .None }
+    let m = view.media
+    let viewer = freemix.guest_media.ReturnViewer { guest: m.guest, generation: m.generation, term: m.return_video_term }
+    .Some(agreement_verify(mut room, mut p, fd, now, token, viewer, keys[0]))
+}
+
+priv fn agreement_loop(options: Options, mut http: HttpSide, fd: std.os.Fd, token: str, page: str, link: freemix.guest.LobbyLink) -> u8
+    needs { freemix.guest.GuestLobby, freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock } {
+    if !agreement_parser_ok() { return 15 }
+    let room = freemix.guest_media.RtcRoom.new()
+    let p = Probe { options: options.clone(), session: .None, lanes: [] }
+    let started = std.sys.Clock.now() / 1_000_000
+    let buffer = std.bytes.Bytes.with_capacity(2048)
+    let heartbeat = started
+    let phase: AgreementPhase = .Page
+    let last = ""
+    let received = false
+    print_line("agreement: ready")
+    print_line("agreement: parser empty POST absent-length=ok zero-length=ok")
+    loop {
+        let now = std.sys.Clock.now() / 1_000_000
+        if now - started > options.seconds * 1000 { break }
+        if now >= heartbeat {
+            if (try freemix.guest.GuestLobby.poll(link, 0, 0)).is_err() { return 16 }
+            if heartbeat == started { print_line("agreement: server lobby poll=ok") }
+            heartbeat = now + 3000
+        }
+        let requests = http_step(mut http, now)
+        let .Ok(tick) = (try agreement_dispatch(mut http, requests, mut phase, token, page)) else { return 5 }
+        let first = phase == .Offered && last.is_empty()
+        if first { print_line("agreement: stage=dispatch-complete") }
+        if (try agreement_receive(mut room, mut p, fd, tick, mut buffer, mut received)).is_err() { return 17 }
+        if first { print_line("agreement: stage=first-step-enter") }
+        send_all(mut p, fd, room.step(tick))
+        if first { print_line("agreement: stage=first-step-complete") }
+        if agreement_progress(mut room, mut p, fd, tick, token, phase, mut last) is .Some(code) { return code }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    send_all(mut p, fd, room.close(std.sys.Clock.now() / 1_000_000))
+    if (try freemix.guest_media.GuestRtc.view(token, false, false)) is .Ok(view) {
+        print_line("agreement: timeout closed connected=${view.connected} ended=${view.ended}")
+    }
+    14
+}

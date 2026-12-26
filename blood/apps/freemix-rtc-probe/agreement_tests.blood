@@ -1,0 +1,33 @@
+namespace freemix_rtc_probe
+
+// No socket or peer. Force the millisecond boundary between reading a request
+// and GuestRtc.offer timestamping its seat. The first turn must not predate it.
+test "agreement: first room tick includes time spent admitting the offer" {
+    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } {
+            provide { freemix.guest.MediaLinks.Live } {
+                provide { freemix.guest_media.GuestReturns.Off, freemix.guest_media.GuestRtc.Live } {
+                    let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+                    let (_, token) = agreement_join(lobby, "Clock")?
+                    freemix.guest_media.GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.1", port: 5004 }))
+                    let room = freemix.guest_media.RtcRoom.new()
+                    let before = std.sys.Clock.now() / 1_000_000
+                    std.sys.Clock.Test.advance(std.time.millis(1))
+                    let header = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n"
+                    let media = "m=video 9 UDP/TLS/RTP/SAVPF 108\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:test\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\n"
+                    let transport = "a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\na=setup:actpass\r\na=mid:0\r\na=recvonly\r\na=rtcp-mux\r\n"
+                    let codec = "a=rtpmap:108 H264/90000\r\na=fmtp:108 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n"
+                    let request = Asked { at: 0, line: "POST /offer HTTP/1.1", head: "", body: "${header}${media}${transport}${codec}", raw: [] }
+                    let conn = Conn { fd: -1, since_ms: before, got: std.bytes.Bytes.new(), reply: std.bytes.Bytes.new() }
+                    let http = HttpSide { listener: -1, conns: [conn] }
+                    let phase: AgreementPhase = .Checked
+                    let tick = agreement_dispatch(mut http, [request], mut phase, token, "")?
+                    assert phase == .Offered && http.conns[0].answered
+                    let sends = room.step(tick)
+                    assert tick == before + 1 && sends.is_empty() && room.len() == 1
+                    let _ = room.close(tick)
+                }
+            }
+        }
+    }
+}

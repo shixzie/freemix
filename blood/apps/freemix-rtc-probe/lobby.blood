@@ -45,10 +45,11 @@ priv struct Producer {
     played: u64 = 0
 }
 
-priv fn producer_open() -> Producer needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
-    let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+/// Both browser fixtures admit a single guest with the Program return.
+priv fn probe_join(lobby: u64, name: str) -> (freemix.guest.LobbySeat, freemix.guest.LobbyLink)
+    needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
     let invite = freemix.guest.GuestLobby.invite(freemix.guest.lobby_admin_grants(), lobby, "Link", .None, 60_000, false)?
-    let seat = freemix.guest.GuestLobby.claim(invite.code, .None, "Ana", "abcdefghijklmnopqrstuvwxyz012345")?
+    let seat = freemix.guest.GuestLobby.claim(invite.code, .None, name, "abcdefghijklmnopqrstuvwxyz012345")?
     let link = freemix.guest.GuestLobby.connect(seat.token)?
     freemix.guest.GuestLobby.report(link, freemix.guest.LobbyReport {
         preflight: freemix.guest.LobbyPreflight { camera: .Ready, microphone: .Ready, speaker: .Ready,
@@ -58,6 +59,12 @@ priv fn producer_open() -> Producer needs { freemix.guest.GuestLobby } fails { f
     let grants = freemix.guest.lobby_operator_grants()
     freemix.guest.GuestLobby.run(grants, lobby, .Admit { guest: seat.guest, allows: freemix.guest.LobbyAllows { audio: true, video: true } })?
     freemix.guest.GuestLobby.run(grants, lobby, .Return { guest: seat.guest, video: .Program, audio: .Master })?
+    (seat, link)
+}
+
+priv fn producer_open() -> Producer needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+    let (seat, link) = probe_join(lobby, "Ana")?
     Producer { guest: seat.guest, lobby, seat: seat.token.clone(), ticket: freemix.guest.GuestLobby.ticket(link)?.token.clone() }
 }
 

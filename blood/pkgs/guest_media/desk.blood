@@ -40,6 +40,7 @@ priv const MAX_OFFER_BYTES: u64 = 32_768
 /// What the page needs to know.
 @derive(Copy, Eq, Show)
 pub struct RtcView {
+    priv session_id: Option<u64> = .None
     pub media: freemix.guest.LobbyMedia
     pub connected: bool
     /// The call is over, or never was. The page goes on over HTTPS.
@@ -76,6 +77,7 @@ pub struct RtcSeat {
 }
 
 priv struct RtcRow {
+    session_id: Option<u64> = .None
     digest: str
     guest: freemix.guest.GuestId
     generation: u64
@@ -144,7 +146,9 @@ priv fn rtc_find(state: std.sync.Mutex<RtcBoard>, digest: str) -> Option<RtcRow>
 
 // Named, because a closure may not stand in the layer itself beside a moved value.
 priv fn rtc_put(state: std.sync.Mutex<RtcBoard>, row: RtcRow) { state.with { mut s => rtc_add(mut s, row) } }
-priv fn rtc_mark(state: std.sync.Mutex<RtcBoard>, digest: str, connected: bool, ended: bool) { state.with { mut s => rtc_tell(mut s, digest, connected, ended) } }
+priv fn rtc_mark(state: std.sync.Mutex<RtcBoard>, digest: str, connected: bool, ended: bool, session_id: Option<u64> = .None) {
+    state.with { mut s => rtc_tell(mut s, digest, connected, ended, session_id) }
+}
 priv fn rtc_place(state: std.sync.Mutex<RtcBoard>) -> Option<freemix.network.WebrtcHostAddress> { state.with { s => s.address.clone() } }
 priv fn rtc_move(state: std.sync.Mutex<RtcBoard>, at: Option<freemix.network.WebrtcHostAddress>) { state.with { mut s => s.address = at.clone() } }
 priv fn rtc_more(state: std.sync.Mutex<RtcBoard>) -> Vec<freemix.network.WebrtcHostAddress> { state.with { s => s.more.clone() } }
@@ -153,9 +157,10 @@ priv fn rtc_help(state: std.sync.Mutex<RtcBoard>, move by: RtcReach) { state.wit
 priv fn rtc_helpers(state: std.sync.Mutex<RtcBoard>, unix_s: u64) -> Vec<RtcHelper> { state.with { s => s.reach.helpers(unix_s) } }
 priv fn rtc_release(move ch: std.sync.Channel<RtcSeat>) { std.sync.Channel.release(move ch) }
 
-priv fn rtc_tell(mut s: RtcBoard, digest: str, connected: bool, ended: bool) {
+priv fn rtc_tell(mut s: RtcBoard, digest: str, connected: bool, ended: bool, session_id: Option<u64>) {
     for r in mut s.rows {
         if r.digest != digest { continue }
+        if session_id.is_some() { r.session_id = session_id }
         r.connected = connected
         r.ended = ended
     }
@@ -209,8 +214,8 @@ pub layer GuestRtc.Live: GuestRtc needs { freemix.guest.MediaLinks, freemix.gues
         settings.picture.interval_us = freemix.guest.MediaLinks.camera_interval_us()
         let call = GuestCall.accept(offer, config, settings, secrets, move identity, move entropy, now) catch { _ => fail freemix.guest.LobbyRefusal.Malformed }
         let answer = call.answer()
-        let back: Vec<ReturnSeat> = if call.takes() is .Some(codec) { [ReturnSeat.new(codec)] } else { [] }
-        rtc_mark(state, digest, false, false)
+        let back = browser_returns(call, media)
+        rtc_mark(state, digest, false, false, .Some(secrets.session_id))
         // Full only while the worker does not run.
         if arriving.try_send(RtcSeat { token: key.clone(), ufrag, call: move call, media, back, first_ms, hears_ms: now, sees_ms: now, shares_ms: now, offered_ms: now, from: rtc_origin(from) }).is_err() {
             fail freemix.guest.LobbyRefusal.QueueFull
@@ -225,7 +230,7 @@ pub layer GuestRtc.Live: GuestRtc needs { freemix.guest.MediaLinks, freemix.gues
         // A new term follows. The worker meets it with its next piece of sound, and drops what came
         // under the old one.
         if cut_sound || cut_picture { freemix.guest.GuestLobby.withdraw(row.guest, row.generation, cut_sound, cut_picture)? }
-        RtcView { media: freemix.guest.GuestLobby.media(row.guest, row.generation)?, connected: row.connected, ended: row.ended }
+        RtcView { session_id: row.session_id, media: freemix.guest.GuestLobby.media(row.guest, row.generation)?, connected: row.connected, ended: row.ended }
     }
 
     fn helpers(key: str) -> Vec<RtcHelper> fails { freemix.guest.LobbyRefusal } {

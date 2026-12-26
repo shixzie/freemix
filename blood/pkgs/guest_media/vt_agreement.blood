@@ -1,0 +1,105 @@
+namespace freemix.guest_media
+
+priv struct BrowserPrimary {
+    guest: freemix.guest.GuestId
+    generation: u64
+    primary: freemix.network.WebrtcPrimary
+}
+
+/// Exact primary pair for the shared return lane, including noncanonical
+/// offers. This describes negotiation even before the browser connects.
+pub fn GuestCall.return_primary(call: GuestCall) -> Option<freemix.network.WebrtcPrimary> {
+    let .Some(codec) = call.takes() else { return .None }
+    let .Some(lane) = call.sight else { return .None }
+    let .Some(pair) = call.session.primary(lane.mid, lane.payload_type) else { return .None }
+    if pair.answered.name != codec || !pair.answer_direction.sends() { return .None }
+    .Some(pair.clone())
+}
+
+// Only the first shared video lane sends a return. A screen lane, secondary
+// codec or a SIP ReturnSeat.new(.H264) cannot supply this binding.
+priv fn browser_returns(call: GuestCall, media: freemix.guest.LobbyMedia) -> Vec<ReturnSeat> {
+    let .Some(codec) = call.takes() else { return [] }
+    let seat = ReturnSeat.new(codec)
+    if codec == .H264 && call.return_primary() is .Some(pair) {
+        seat.browser = .Some(BrowserPrimary { guest: media.guest, generation: media.generation, primary: pair.clone() })
+    }
+    [seat]
+}
+
+// The ordinary answer may have filled in a different level or constraints.
+// Require explicit canonical FMTP on both sides, independently of feedback.
+priv fn vt_pair(pair: freemix.network.WebrtcPrimary, mid: str, pt: u8) -> bool {
+    if mid.is_empty() || pair.offer_mid != mid || pair.answer_mid != mid { return false }
+    if pair.offered.payload_type != pt || pair.answered.payload_type != pt { return false }
+    if !pair.offer_direction.receives() || !pair.answer_direction.sends() { return false }
+    if pair.answer_direction.receives() && !pair.offer_direction.sends() { return false }
+    if pair.offer_limit is .Some(n) && n < 2_500_000 { return false }
+    if (pair.answer_limit ?? 0) < 2_500_000 { return false }
+    vt_send_agreed(pair.offered) && vt_send_agreed(pair.answered)
+}
+
+priv fn vt_viewer(media: freemix.guest.LobbyMedia, viewer: ReturnViewer, key: ReturnKey) -> bool {
+    key.source != .None && key.codec == .H264 && media.return_video == key.source &&
+        media.guest == viewer.guest && media.generation == viewer.generation && media.return_video_term == viewer.term
+}
+
+priv fn vt_selection(back: ReturnSeat, call: GuestCall, viewer: ReturnViewer, key: ReturnKey) -> Option<freemix.network.WebrtcPrimary> {
+    if back.codec != .H264 || call.takes() != .Some(.H264) || back.wanted() != .Some(key) { return .None }
+    let .Some(binding) = back.browser else { return .None }
+    if binding.guest != viewer.guest || binding.generation != viewer.generation { return .None }
+    let .Some(lane) = call.sight else { return .None }
+    if !vt_pair(binding.primary, lane.mid, lane.payload_type) { return .None }
+    let live = call.return_primary()
+    if live != .Some(binding.primary.clone()) { return .None }
+    live
+}
+
+/// One point-in-time selection. Compare the entire snapshot on reuse: even
+/// a reoffer with identical FMTP, MID, PT and viewer has a fresh session id.
+@derive(Eq, Show)
+pub struct VtAgreement {
+    priv viewer: ReturnViewer
+    priv key: ReturnKey
+    priv primary: freemix.network.WebrtcPrimary
+}
+
+pub fn VtAgreement.selection(a: VtAgreement) -> freemix.network.WebrtcPrimary { a.primary.clone() }
+
+/// The isolated encoder has just one configuration. Negotiating H.264 at
+/// 360p or a lower bitrate does not authorize substituting that output.
+/// Callers must separately recheck liveness, draw provenance and ownership.
+pub fn VtAgreement.matches_output(a: VtAgreement, canvas: (u64, u64)) -> bool {
+    let step = a.key.step
+    a.key.source == .Program && a.key.codec == .H264 && canvas == (1280, 720) &&
+        step.long == 1280 && step.short == 720 && step.rate == 30 && step.bitrate_bps == 2_500_000
+}
+
+/// Do not keep using a decision across a term change or a replacement call.
+pub fn VtAgreement.current(a: VtAgreement, room: RtcRoom) -> bool needs { GuestRtc } {
+    let .Some(now) = room.vt_agreement(a.viewer, a.key) else { return false }
+    now == a
+}
+
+priv fn vt_current(s: RtcSeat, view: RtcView, viewer: ReturnViewer, key: ReturnKey) -> Option<VtAgreement> {
+    if s.back.len() != 1 || !vt_viewer(s.media, viewer, key) { return .None }
+    if !view.connected || view.ended || !vt_viewer(view.media, viewer, key) { return .None }
+    let .Some(pair) = vt_selection(s.back[0], s.call, viewer, key) else { return .None }
+    if view.session_id != .Some(pair.session_id) { return .None }
+    .Some(VtAgreement { viewer, key, primary: pair.clone() })
+}
+
+/// Current negotiation evidence for ONE browser viewer and wanted key.
+/// Recheck on use. Does not qualify a shared encoder, other viewers, shape,
+/// rate, color or availability. ReturnKey and software sharing are unchanged.
+pub fn RtcRoom.vt_agreement(room: RtcRoom, viewer: ReturnViewer, key: ReturnKey) -> Option<VtAgreement> needs { GuestRtc } {
+    for s in room.seats {
+        if s.media.guest != viewer.guest { continue }
+        if !s.call.connected() || s.call.ended().is_some() { return .None }
+        // The lobby may revoke or replace an offer before the worker's next
+        // tick. Check the current board and term as well as the cached seat.
+        let .Ok(view) = try GuestRtc.view(s.token, false, false) else { return .None }
+        return vt_current(s, view, viewer, key)
+    }
+    .None
+}
