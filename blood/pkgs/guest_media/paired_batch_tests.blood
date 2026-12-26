@@ -1,0 +1,87 @@
+namespace freemix.guest_media
+
+// Queue all completions before the RTC owner runs. This exercises the
+// same observer as the connected trial without depending on thread timing.
+priv fn paired_queue_batch(state: std.sync.Mutex<ReturnBoard>, mut d: VtDelivery, mut s: RtcSeat, size: u64)
+    needs { std.test.Asserts, GuestReturns, VtDesk } {
+    let live = Option.Some(d.agreement.clone())
+    for frame in 30..(30 + size) {
+        let due = frame * 1000 / 30
+        let ask = return_ask(state, 1280, 720, due)
+        assert return_put(state, vt_draw_sample(ask.draw[0].ticket, frame, due))
+        let .Some(draw) = return_get(state) else { assert false; return }
+        vt_transit_put(state, move draw)
+        assert vt_delivery_turn(mut d, live, mut s.call, mut s.back[0], rt_media(2, 7), [], due + 1)
+        assert vt_transit_pull(state, 1, 8).is_some()
+    }
+    assert d.results.pending.len() == size && s.call.paced.is_empty()
+    assert vt_transit_send(state, 1, 8, vr_idr(1000))
+    for i in 1..size {
+        let ms = i * 1000 / 30
+        assert vt_transit_send(state, 1, 8, vr_delta(1000 + ms, ms))
+    }
+}
+
+priv fn paired_drain_batch(mut room: RtcRoom, state: std.sync.Mutex<ReturnBoard>, log: std.sync.Mutex<Vec<u64>>, size: u64)
+    needs { std.test.Asserts, GuestReturns, VtDesk, std.sys.Stdio } {
+    let a = vr_agreement()
+    let id = VtOwnerId { epoch: 1, generation: 8 }
+    let .Some(opened) = VtDesk.open(a, id) else { assert false; return }
+    let d = move opened
+    assert vt_owner_ready(state, id)
+    room.seats[0].back[0].follow(.Some(a.key))
+    room.seats[0].call.wish = false
+    room.seats[0].call.device_route = true
+    paired_queue_batch(state, mut d, mut room.seats[0], size)
+    let before = room.seats[0].call.shared_out
+    let now = 1007 + (size - 1) * 1000 / 30
+    provide { PairPackets(log) } {
+        assert vt_delivery_turn(mut d, .Some(a.clone()), mut room.seats[0].call, mut room.seats[0].back[0], rt_media(2, 7), [], now)
+    }
+    let times = log.with { mut entries => std.mem.replace(mut entries, []) }
+    let expected: Vec<u64> = [1000, 1033, 1066, 1100]
+    assert times == expected[..size].to_vec() && d.results.pending.is_empty()
+    assert d.saturated_ms.is_none() && d.delivered_ms == .Some(now)
+    assert d.window.state.first_ms == 1000 && d.window.state.active == 8
+    let count = room.seats[0].call.shared_out - before
+    assert count == size
+    let markers: Vec<u32> = []
+    for packet in room.seats[0].call.paced {
+        assert markers.len() < size && packet.timestamp == (times[markers.len()] * 90).to_u32()
+        if packet.marker { markers.push(packet.timestamp) }
+    }
+    assert markers.len() == size
+    assert vt_delivery_turn(mut d, .Some(a.clone()), mut room.seats[0].call, mut room.seats[0].back[0], rt_media(2, 7), [], now + 1)
+    assert room.seats[0].call.shared_out == before + count
+    room.device = VtRoute { epoch: 1, delivery: .Some(move d) }
+    let previous = 966u64
+    paired_batch(room, times.view_of(), count, 1000, mut previous)
+    assert previous == expected[size-1]
+}
+
+priv fn paired_batch_case(mut room: RtcRoom, state: std.sync.Mutex<ReturnBoard>, size: u64)
+    needs { std.test.Asserts, GuestReturns, std.sys.Stdio } {
+    let log = std.sync.Mutex.new<Vec<u64>>([])
+    defer paired_release(move log)
+    provide { VtDeskOn(state) } { paired_drain_batch(mut room, state, log, size) }
+}
+
+test "FMVT paired: one RTC turn commits startup batches of two through four pictures" {
+    provide { DeskRig, std.sys.SystemStdio } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } {
+        provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+            for size in 2..=FMVT_WINDOW {
+                let (_, token) = gd_join(lobby, "Guest ${size}")?
+                let _ = GuestRtc.offer(token, vt_offer_text(VT_FMTP), "192.0.2.1")?
+                let room = RtcRoom.new()
+                let _ = room.step(rtc_now())
+                let a = vr_agreement()
+                let state = std.sync.Mutex.new(ReturnBoard { keys: [a.key], guests: [a.viewer.guest] })
+                defer vt_test_done(move state)
+                paired_batch_case(mut room, state, size)
+                let _ = room.close(rtc_now())
+            }
+        } }
+    } }
+}
