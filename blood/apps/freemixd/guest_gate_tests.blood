@@ -201,7 +201,7 @@ test "guest gate: a queue keeps its newest part and its clock" {
 
 test "guest gate: the page empties its own queue under a new mark" {
     // Before the piece of the same answer is queued.
-    let parts = GUEST_MEDIA_SCRIPT.split("if(mark!==marks[what]){marks[what]=mark;drain(what);}")
+    let parts = GUEST_MEDIA_SCRIPT.split("if(what!=='share'&&mark!==marks[what]){marks[what]=mark;drain(what);}")
     assert parts.len() == 2 && parts[0].contains("const mark=data.getUint16(14,true);") && parts[1].contains("out.port.postMessage(piece,[piece]);")
     assert GUEST_MEDIA_SCRIPT.contains("player.port.postMessage(null)") && GUEST_MEDIA_SCRIPT.contains("player=out;")
     assert GUEST_MEDIA_SCRIPT.contains("mine===marks.picture")

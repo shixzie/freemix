@@ -118,6 +118,20 @@ def threads(pid):
     return out
 
 
+def role(pid):
+    """What a child of the daemon does, by its words."""
+    try:
+        words = open("/proc/%d/cmdline" % pid).read().split("\0")
+    except OSError:
+        return "gone"
+    text = " ".join(words)
+    if "ffmpeg" not in words[0]:
+        return os.path.basename(words[0]) or "?"
+    kind = ("sound to a guest" if "wav" in words and "libopus" in text else "sound from a guest" if "s16le" in words else "picture to guests" if "expr:eq(mod" in text
+            else "picture from a guest" if "ivf" in words else "other FFmpeg")
+    return kind
+
+
 def mid(values, share=0.5):
     values = sorted(values)
     return values[min(int(len(values) * share), len(values) - 1)] if values else float("nan")
@@ -175,6 +189,13 @@ def main():
             kinds = [r[0] for r in kids.values()]
             print("  info %d guests | daemon %.1f%%, its FFmpeg %.1f%% of one CPU, %d FFmpeg | tick work p50 %s p99 %s most %s of %s us, jitter p99 %s us, late %d skipped %d" % (
                 n, own, below, sum(k.startswith("ffmpeg") for k in kinds), *(value(last, "show." + k) for k in ("work_p50", "work_p99", "work_max", "budget", "jitter_p99")), *late), flush=True)
+            shares = {}
+            for p, row in kids.items():
+                many = shares.setdefault(role(p), [0, 0.0, 0.0])
+                many[0] += 1
+                many[1] += 100 * (row[1] - tree.get(p, (0, 0))[1]) / took
+                many[2] += row[2]
+            print("  info    children: " + "; ".join("%d x %s %.1f%% (%.1f%% each), %.0f MiB" % (many[0], kind, many[1], many[1] / many[0], many[2]) for kind, many in sorted(shares.items())), flush=True)
             busy = sorted(((100 * (b[t] - a.get(t, 0)) / took, t) for t in b), reverse=True)[:5]
             print("  info    threads: " + ", ".join("%s%d %.1f%%" % ("show " if t == pid else "", t, c) for c, t in busy), flush=True)
             steps = ["%s %s %s" % (r["metric"][13:], r.get("subject", ""), r.get("value")) for r in last if r["metric"].startswith("guest.return.")]

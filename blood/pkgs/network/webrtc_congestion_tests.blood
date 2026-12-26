@@ -52,7 +52,8 @@ test "hostile: transport-wide feedback that lies about its length is refused" {
 test "twcc: the log tells each packet once, across the wrap, and names what is missing" {
     let l = ArrivalLog.new()
     for (at, n) in [(1000u64, 65_534u64), (1004, 65_535), (1009, 1), (1012, 0), (1013, 0), (1020, 3)] { l.packet(at, n.to_u16()) }
-    let .Some(.Arrivals { base, deltas, number, reference, .. }) = l.take(1021, 1, 2) else { assert false; return }
+    let .Some(.Arrivals { base, deltas, number, reference, .. }) = l.take(1040, 1, 2) else { assert false; return }
+    assert l.take(1041, 1, 2) is .None
     // 1000 ms is 15 * 64 + 40. Number 0 came after 1; 2 did not come.
     assert base == 65_534 && number == 0 && reference == 15
     assert deltas == [Option.Some(160i64), .Some(16), .Some(32), .Some(-12), .None, .Some(44)]
@@ -64,7 +65,7 @@ test "twcc: the log tells each packet once, across the wrap, and names what is m
 }
 
 /// A line that carries `bps`, holds `queue_ms` of it, and drops every `drop`th packet.
-priv struct TestLine { bps: u64, queue_ms: u64, drop: u64, free_at: f64, count: u64, way_ms: f64 }
+priv struct TestLine { bps: u64, queue_ms: u64, drop: u64, free_at: f64, count: u64, way_ms: f64, jitter_ms: f64 = 0.0, dice: u64 = 1 }
 
 priv fn line_pass(mut l: TestLine, now_ms: u64, bytes: u64) -> Option<f64> {
     l.count += 1
@@ -72,7 +73,15 @@ priv fn line_pass(mut l: TestLine, now_ms: u64, bytes: u64) -> Option<f64> {
     if l.free_at < now { l.free_at = now }
     if l.free_at - now > l.queue_ms.to_f64() || (l.drop > 0 && l.count % l.drop == 0) { return .None }
     l.free_at += (bytes * 8 * 1000).to_f64() / l.bps.to_f64()
-    .Some(l.free_at + l.way_ms)
+    l.dice = (l.dice * 1_103_515_245 + 12_345) % 2_147_483_648
+    .Some(l.free_at + l.way_ms + l.jitter_ms * (l.dice / 65_536).to_f64() / 32_768.0)
+}
+
+/// In the order of arrival, which jitter makes another one than that of sending.
+priv fn line_queue(mut way: Vec<(f64, u16)>, at: f64, number: u16) {
+    let k = way.len()
+    while k > 0 && way[k - 1].0 > at { k -= 1 }
+    let _ = try way.insert(k, (at, number))
 }
 
 /// Sends what the estimate allows, up to `want_bps`, for `ms`. Gives the mean of the last second and the longest queue then.
@@ -88,7 +97,7 @@ priv fn line_run(mut r: SendRate, mut l: TestLine, mut log: ArrivalLog, mut way:
         while credit >= 1200.0 {
             credit -= 1200.0
             let n = r.stamp(now, 1200, false)
-            if line_pass(mut l, now, 1200) is .Some(at) { way.push((at, n)) }
+            if line_pass(mut l, now, 1200) is .Some(at) { line_queue(mut way, at, n) }
         }
         if r.wants_probe(now, want_bps) is .Some((bytes, bps)) {
             burst = bytes.to_f64()
@@ -100,7 +109,7 @@ priv fn line_run(mut r: SendRate, mut l: TestLine, mut log: ArrivalLog, mut way:
                 part -= 1200.0
                 burst -= 1200.0
                 let n = r.stamp(now, 1200, true)
-                if line_pass(mut l, now, 1200) is .Some(at) { way.push((at, n)) }
+                if line_pass(mut l, now, 1200) is .Some(at) { line_queue(mut way, at, n) }
             }
             if burst <= 0.0 { r.probe_sent() }
         }
@@ -118,7 +127,7 @@ priv fn line_run(mut r: SendRate, mut l: TestLine, mut log: ArrivalLog, mut way:
 }
 
 test "send rate: it follows a line that steps from 4 Mbit/s to 800 kbit/s and back" {
-    let r = SendRate.new(500_000)
+    let r = SendRate.new(SendLimits { start_bps: 500_000 })
     let l = TestLine { bps: 4_000_000, queue_ms: 400, drop: 0, free_at: 0.0, count: 0, way_ms: 20.0 }
     let log = ArrivalLog.new()
     let way: Vec<(f64, u16)> = []
@@ -133,7 +142,7 @@ test "send rate: it follows a line that steps from 4 Mbit/s to 800 kbit/s and ba
 }
 
 test "send rate: 5 % loss without a queue does not take the rate away, 20 % does" {
-    let r = SendRate.new(1_000_000)
+    let r = SendRate.new(SendLimits { start_bps: 1_000_000 })
     let l = TestLine { bps: 4_000_000, queue_ms: 400, drop: 20, free_at: 0.0, count: 0, way_ms: 20.0 }
     let log = ArrivalLog.new()
     let way: Vec<(f64, u16)> = []
@@ -145,7 +154,7 @@ test "send rate: 5 % loss without a queue does not take the rate away, 20 % does
 }
 
 test "send rate: an answer that stops halves it, and nothing sent changes nothing" {
-    let r = SendRate.new(1_000_000)
+    let r = SendRate.new(SendLimits { start_bps: 1_000_000 })
     r.tick(5_000)
     assert r.bps() == 1_000_000 && !r.heard()
     let n = r.stamp(5_000, 1200, false)
@@ -208,7 +217,7 @@ priv fn ladder_run(mut r: SendRate, mut l: TestLine, mut log: ArrivalLog, from: 
         }
         for (n, probe) in sizes {
             let number = r.stamp(now, n, probe)
-            if line_pass(mut l, now, n) is .Some(t) { way.push((t, number)) }
+            if line_pass(mut l, now, n) is .Some(t) { line_queue(mut way, t, number) }
         }
         if burst_sent == burst_bps && burst_bps > 0 { r.probe_sent(); burst_bps = 0; burst_sent = 0 }
         while way.len() > 0 && way[0].0 <= now.to_f64() {
@@ -223,11 +232,50 @@ priv fn ladder_run(mut r: SendRate, mut l: TestLine, mut log: ArrivalLog, from: 
 
 test "send rate: a return that sends less than fits still climbs to what the line takes" {
     for (bps, best) in [(100_000_000u64, 4_000_000u64), (4_000_000, 2_500_000), (2_000_000, 1_500_000), (800_000, 500_000)] {
-        let r = SendRate.new(500_000)
+        let r = SendRate.new(SendLimits { start_bps: 500_000 })
         let l = TestLine { bps, queue_ms: 200, drop: 0, free_at: 0.0, count: 0, way_ms: 20.0 }
         let log = ArrivalLog.new()
         let steps = ladder_run(mut r, mut l, mut log, 0, 40_000)
         // There within ten seconds, and the bursts that look for more take none of it away.
         for i in 10..40u64 { assert steps[i] == best }
     }
+}
+
+test "send rate: 100 ms of jitter that changes the order is neither a full line nor loss, and a full line still shows" {
+    for seed in 1u64..6 {
+        let r = SendRate.new(SendLimits { start_bps: 500_000 })
+        let l = TestLine { bps: 20_000_000, queue_ms: 400, drop: 0, free_at: 0.0, count: 0, way_ms: 20.0, jitter_ms: 100.0, dice: seed * 7_919 }
+        let log = ArrivalLog.new()
+        let steps = ladder_run(mut r, mut l, mut log, 0, 30_000)
+        for i in 5..30u64 { assert steps[i] >= 500_000 }
+        assert r.loss_steady() < 10
+        // The same with 5 % lost.
+        l.drop = 20
+        steps = ladder_run(mut r, mut l, mut log, 30_000, 30_000)
+        for i in 5..30u64 { assert steps[i] >= 500_000 }
+        assert r.loss_steady() > 20 && r.loss_steady() < 90
+        l.drop = 0
+        l.bps = 400_000
+        steps = ladder_run(mut r, mut l, mut log, 60_000, 20_000)
+        assert steps[19] == 200_000
+    }
+}
+
+test "twcc: a packet that others overtook is told as arrived, not as lost" {
+    let l = ArrivalLog.new()
+    l.packet(1000, 10)
+    l.packet(1001, 12)
+    l.packet(1040, 11)
+    let .Some(.Arrivals { deltas: all, .. }) = l.take(1060, 1, 2) else { assert false; return }
+    assert all.len() == 3 && all.all { d => d is .Some(_) }
+    // Order is known to change now: the hole is waited for.
+    l.packet(1100, 14)
+    assert l.take(1125, 1, 2) is .None
+    l.packet(1130, 13)
+    let .Some(.Arrivals { deltas: both, .. }) = l.take(1135, 1, 2) else { assert false; return }
+    assert both.len() == 2 && both.all { d => d is .Some(_) }
+    // One that never comes is told in the end.
+    l.packet(1200, 16)
+    let .Some(.Arrivals { deltas: hole, .. }) = l.take(1330, 1, 2) else { assert false; return }
+    assert hole.len() == 2 && hole[0] is .None
 }

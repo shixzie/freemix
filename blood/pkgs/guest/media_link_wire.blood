@@ -10,7 +10,8 @@ namespace freemix.guest
 // the first frame in the return, or the picture's number. With another `mark`
 // than the last answer of its kind, the page drops the return it still has.
 //
-// `term` is `audio_term` for sound and `video_term` for pictures. The answer
+// `term` is `audio_term` for sound, `video_term` for pictures and `share_term` for a shared screen, whose
+// answer is a head alone and whose `sequence` counts for nothing. The answer
 // says which one it is now, and the page sends what it captured after that
 // under this number, or 0 while it was told none. What comes under another
 // number was captured before a permission ended, and is dropped. `cut` is 1
@@ -23,7 +24,7 @@ pub const MAX_MEDIA_SAMPLES: u64 = 19_200
 pub const MAX_MEDIA_JPEG: u64 = 131_072
 pub const MAX_MEDIA_SIDE: u64 = 1280
 pub const MAX_MEDIA_PIXELS: u64 = 921_600
-/// A shared screen, whose text needs more. It comes over WebRTC only, never in a request.
+/// A shared screen, whose text needs more.
 pub const MAX_SHARE_JPEG: u64 = 1_048_576
 pub const MAX_SHARE_PIXELS: u64 = 1_638_400
 
@@ -31,6 +32,7 @@ pub const MEDIA_HEARS_GUEST: u8 = 1
 pub const MEDIA_SEES_GUEST: u8 = 2
 pub const MEDIA_TALKBACK: u8 = 4
 pub const MEDIA_RETURN_PICTURE: u8 = 8
+pub const MEDIA_SHARES_SCREEN: u8 = 16
 
 /// What may flow now, for the page. It stops sending what is not allowed.
 pub fn media_flags(media: LobbyMedia) -> u8 {
@@ -39,6 +41,7 @@ pub fn media_flags(media: LobbyMedia) -> u8 {
     if media.video_in { flags += MEDIA_SEES_GUEST }
     if media.talkback == .On { flags += MEDIA_TALKBACK }
     if media.return_video != .None { flags += MEDIA_RETURN_PICTURE }
+    if media.share_in is .Some(_) { flags += MEDIA_SHARES_SCREEN }
     flags
 }
 
@@ -99,6 +102,8 @@ pub fn media_picture_answer(picture: MediaPicture) -> Vec<u8> {
     out.push_bytes(picture.jpeg.view_of())
     std.bytes.Bytes.into_vec(move out)
 }
+
+pub fn media_share_answer(media: LobbyMedia) -> Vec<u8> { std.bytes.Bytes.into_vec(media_answer(media_flags(media), media.share_term, 0, 0, 0, 0)) }
 
 /// The size of a picture that may be decoded: a complete baseline JPEG, which
 /// is what browsers make, within the limits. Reads the headers only, so an

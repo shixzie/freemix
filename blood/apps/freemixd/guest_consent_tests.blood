@@ -221,8 +221,9 @@ test "guest consent: the page starts again from nothing under a new number" {
     assert parts.len() == 2
     let restart = parts[1].split("function apply(){")[0].clone()
     assert restart.contains("withdraw(what)") && restart.contains("stopSound()") && restart.contains("turn++")
-    assert GUEST_MEDIA_SCRIPT.contains("if(term!==terms[what]){restart(what);terms[what]=term;}")
+    assert GUEST_MEDIA_SCRIPT.contains("restart(what);terms[what]=term;")
     // Nothing is sent before a number is known or while a stop is unconfirmed.
     assert GUEST_MEDIA_SCRIPT.contains("terms.sound>0&&cuts.sound===0;") && GUEST_MEDIA_SCRIPT.contains("terms.picture>0&&cuts.picture===0;")
+    assert GUEST_MEDIA_SCRIPT.contains("mayShare&&terms.share>0&&cuts.share===0;")
     assert GUEST_MEDIA_SCRIPT.contains("head.setUint8(1,said?1:0);") && GUEST_MEDIA_SCRIPT.contains("head.setUint16(2,terms[what],true);")
 }

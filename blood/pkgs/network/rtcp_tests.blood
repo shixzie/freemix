@@ -154,14 +154,16 @@ test "rtp: jitter buffer delivers any arrival order once and in order" (seed: u6
 
 test "rtp: resending is byte exact and rate limited" {
     let h = RtpSendHistory.new(2)?
-    h.store(1, [1])
-    h.store(2, [2])
-    h.store(3, [3])
+    h.store(0, 1, [1])
+    h.store(0, 2, [2])
+    h.store(0, 3, [3])
     assert h.answer(0, 10, [1, 2, 3]) == [[2u8], [3u8]]
     assert h.answer(5, 10, [3]).len() == 0
     assert h.answer(10, 10, [3]) == [[3u8]]
-    assert h.answer(20, 10, [3]) == [[3u8]]
-    assert h.answer(30, 10, [3]).len() == 0
+    for k in 2..RTP_MAX_RESENDS { assert h.answer(k * 10, 10, [3]) == [[3u8]] }
+    assert h.answer(500, 10, [3]).is_empty()
+    // Too late to be shown.
+    assert h.answer(RTP_RESEND_WITHIN_MS, 10, [2]) == [[2u8]] && h.answer(RTP_RESEND_WITHIN_MS + 100, 10, [2]).is_empty()
 }
 
 test "rtp: keyframe requests are spaced and FIR repeats ignored" {

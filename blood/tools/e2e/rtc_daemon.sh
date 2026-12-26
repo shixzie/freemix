@@ -19,7 +19,7 @@ while [ "$n" -le "${FM_RTC_RUNS:-3}" ]; do
         mkdir -p "$FM_WORK"
         timeout 280 python3 -B tools/e2e/rtc_daemon.py "$story" >"$FM_WORK/out" 2>&1 && code=0 || code=$?
         if [ "$n" -eq 1 ] || [ "$code" -ne 0 ]; then cut -c1-500 "$FM_WORK/out"; else grep '^PASS\|NOTE\|info' "$FM_WORK/out"; fi
-        [ "$code" -eq 0 ] || { tail -15 "$FM_WORK/$story.log" | cut -c1-300; echo "FAIL $story run $n"; exit 1; }
+        [ "$code" -eq 0 ] || { echo "FAIL $story run $n"; exit 1; }
         rm -rf "$FM_WORK"
     done
     n=$((n + 1))

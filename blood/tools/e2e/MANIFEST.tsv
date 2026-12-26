@@ -128,7 +128,8 @@ perf_show.sh	freemixd,freemix-cli	linux-perf	900	-	performance	bench	quiet
 portal_gnome.sh	freemix-desktop	pipewire,wireplumber,gnome-shell,weston,xdg-desktop-portal-gnome,python3-dbusmock	60	IN-011	desktop	check	desktop
 portal_wlroots.sh	freemix-desktop	debootstrap,sway,xdg-desktop-portal-wlr,weston,pipewire,wireplumber	90	IN-011	desktop	check	desktop
 replay_export.sh	freemixd,freemix-cli	mediamtx	50	OR-004,OR-013,OR-016	replay	check	quiet
-rtc_nat.sh	freemixd,freemix-cli	chromium,libnss3-tools,iproute2,iptables,conntrack,coturn	490	RC-001	guests	check	quiet,chromium
+rtc_nat.sh	freemixd,freemix-cli	chromium,libnss3-tools,iproute2,iptables,conntrack,coturn	600	RC-001	guests	check	quiet,chromium
+rtc_loss.sh	freemixd,freemix-cli	chromium,libnss3-tools,iproute2,iptables,pulseaudio,pulseaudio-utils	840	RC-001	guests	check	quiet,chromium
 rtc_line.sh	freemixd,freemix-cli	chromium,libnss3-tools,iproute2,iptables,conntrack	440	RC-001,IN-029	guests	check	quiet,chromium
 rtc_mute.sh	freemixd,freemix-cli	chromium,libnss3-tools,pulseaudio,pulseaudio-utils	100	RC-001	guests	check	quiet,chromium
 rtc_voice.sh	freemixd,freemix-cli	chromium,libnss3-tools	190	RC-001	guests	check	quiet,chromium

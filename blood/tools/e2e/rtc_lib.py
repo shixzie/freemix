@@ -11,9 +11,15 @@ TICK = os.sysconf("SC_CLK_TCK")
 
 
 def free_port(kind=socket.SOCK_STREAM):
-    with socket.socket(socket.AF_INET, kind) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """Below the range that outgoing connections get theirs from: one of those would keep the daemon from binding it,
+    also for a while after it has closed."""
+    while True:
+        with socket.socket(socket.AF_INET, kind) as s:
+            try:
+                s.bind(("127.0.0.1", 20000 + secrets.randbelow(12000)))
+                return s.getsockname()[1]
+            except OSError:
+                pass
 
 
 def deep(value, name):
@@ -69,7 +75,7 @@ class Studio:
 
         def up():
             if self.child.poll() is not None:
-                raise Failed("the daemon ended: " + self.text()[-2500:])
+                raise Failed("the daemon ended")
             try:
                 return self.program() > 0
             except Failed as e:
@@ -77,8 +83,8 @@ class Studio:
                 return False
         try:
             wait("the daemon starts", 30, up, 0.2)
-        except Failed as e:
-            raise Failed("%s: %s\n%s" % (e, self.last, self.text()[-2500:]))
+        except Failed:
+            raise Failed("the daemon did not start") from None
 
     def prepare(self, rules):
         path = self.bundle + "/project.json"
@@ -282,13 +288,21 @@ def FirefoxGuests(trust, more={}):
 
 # Only watches: the page's own script makes and drives the connection.
 SPY = """
-globalThis.__peers=[];globalThis.__path=[];globalThis.__asked=[];
-{const plain=fetch;globalThis.fetch=async(u,o)=>{const r=await plain(u,o);if(/media.rtc($|.)/.test(String(u))){__asked.push([r.status,(o.body||'')+'',await r.clone().text()]);}return r;};}
+globalThis.__peers=[];globalThis.__codes=[];globalThis.__hits=[];globalThis.__connectedClick=false;
+// Keep only bounded, fixed categories. Never copy signaling bodies or click target names.
+document.addEventListener('click',e=>{
+  if(!e.isTrusted)return;
+  const id=e.target.closest?.('#connect,#camshare,#micshare')?.id;
+  const hit=['connect','camshare','micshare'].includes(id)?id:'other';
+  if(hit==='connect')__connectedClick=true;
+  __hits.push(hit);if(__hits.length>8)__hits.shift();
+},true);
+{const plain=fetch;globalThis.fetch=async(u,o)=>{const r=await plain(u,o);
+  if(String(u).includes('/media/rtc')){__codes.push(r.status);if(__codes.length>8)__codes.shift();}return r;};}
 if(globalThis.RTCPeerConnection){const Real=RTCPeerConnection;
-globalThis.RTCPeerConnection=class extends Real{constructor(...a){super(...a);__peers.push(this);{const made=this.createDataChannel.bind(this);this.createDataChannel=(...b)=>{const c=made(...b);c.addEventListener('message',e=>{if(/^cut /.test(e.data)&&(globalThis.__said=e.data))(globalThis.__cuts=globalThis.__cuts||[]).push(performance.timeOrigin+performance.now());});return c;};}this.addEventListener('iceconnectionstatechange',()=>__path.push(Math.round(performance.now())+' '+this.iceConnectionState));this.addEventListener('connectionstatechange',()=>__path.push(Math.round(performance.now())+' ='+this.connectionState));}
-  async setRemoteDescription(d){globalThis.__answer=d.sdp;try{return await super.setRemoteDescription(d);}catch(e){globalThis.__why=String(e);throw e;}}};}
+globalThis.RTCPeerConnection=class extends Real{constructor(...a){super(...a);__peers.push(this);{const made=this.createDataChannel.bind(this);this.createDataChannel=(...b)=>{const c=made(...b);c.addEventListener('message',e=>{if(/^cut /.test(e.data)&&(globalThis.__said=e.data))(globalThis.__cuts=globalThis.__cuts||[]).push(performance.timeOrigin+performance.now());});return c;};}}};}
 globalThis.__look=async()=>{
-  const pc=__peers.at(-1),out={why:globalThis.__why,path:__path.join(' '),tries:__peers.length,state:pc?pc.connectionState:'none',note:document.getElementById('media').textContent,status:document.getElementById('status').textContent};
+  const pc=__peers.at(-1),out={tries:__peers.length,state:pc?pc.connectionState:'none',note:document.getElementById('media').textContent,status:document.getElementById('status').textContent};
   if(pc&&pc.connectionState==='connected')for(const s of (await pc.getStats()).values()){
     if(s.type==='inbound-rtp')out['in_'+s.kind]={packets:s.packetsReceived,lost:s.packetsLost,frames:s.framesDecoded||0,dropped:s.framesDropped||0,energy:s.totalAudioEnergy||0,freezes:s.freezeCount||0};
     if(s.type==='outbound-rtp')out['out_'+s.kind+(s.mid>1?s.mid:'')]={packets:s.packetsSent,frames:s.framesSent||0,width:s.frameWidth||0,again:s.retransmittedPacketsSent||0};
@@ -316,6 +330,12 @@ class Guest:
             self.page.call("Page.addScriptToEvaluateOnNewDocument", {"source": SPY})
         else:
             browser.call("script.addPreloadScript", {"functionDeclaration": "()=>{%s}" % SPY, "contexts": [self.page.id]})
+        try:
+            self._join(studio, name, camera)
+        except Exception:
+            raise Failed("guest join failed: " + self.told()) from None
+
+    def _join(self, studio, name, camera):
         self.page.open(studio.url("/guest#invite=" + studio.invite(name)))
         self.page.run("document.getElementById('name').value=%s" % json.dumps(name))
         self.page.press("#join")
@@ -331,7 +351,7 @@ class Guest:
             except Failed:
                 if turn == 2:
                     raise
-                print("  info %s: the test tone needed another press" % self.name, flush=True)
+                print("  info tone pending: " + self.told(), flush=True)
         self.page.press("#heard")
         self.id = wait(name + " waits in the lobby", 15, lambda: next((p["guest"] for p in studio.people() if p["name"] == name and p["report"]
                        and p["report"]["microphone"] == "Ready"), None), 0.2)[0]
@@ -352,11 +372,17 @@ class Guest:
                 if pressed():
                     return
                 time.sleep(0.05)
-            print("  NOTE %s: the press on %sshare went beside it" % (self.name, what), flush=True)
+            print("  NOTE share pending: " + self.told(), flush=True)
         raise Failed("%s cannot press %sshare" % (self.name, what))
 
     def enter(self, input_id, share=("mic", "cam")):
         """Admitted, put on an input, and connected."""
+        try:
+            self._enter(input_id, share)
+        except Exception:
+            raise Failed("guest connection failed: " + self.told()) from None
+
+    def _enter(self, input_id, share):
         s = self.studio
         s.cli("guest", "admit", self.id, "mic,camera,chat")
         s.cli("guest", "return", self.id, "program", "master")
@@ -364,30 +390,26 @@ class Guest:
         for what in share:
             self.share(what)
         wait("the studio can be reached", 15, lambda: not self.page.run("document.getElementById('connect').disabled"))
-        # A layout change can move the button between measuring it and pressing.
-        # Observe the trusted event itself, independently of WebRTC succeeding.
-        self.page.run("""(() => {
-            globalThis.__connectHit = false;
-            document.addEventListener('click', e => {
-                if (e.isTrusted && e.target.closest('#connect')) globalThis.__connectHit = true;
-            }, true);
-            return true;
-        })()""")
-        self.page.press("#connect")
-        try:
-            wait(self.name + " is connected", 20, lambda: any(line["guest"]["slot"] == self.slot for line in self.lines()), 0.2)
-        except Failed as why:
-            # Do not print the invitation, descriptions or ICE addresses.
-            trace = self.page.safe("""({
-                clicked: globalThis.__connectHit,
-                peers: __peers.length,
-                state: __peers.at(-1)?.connectionState || 'none',
-                ice: __peers.at(-1)?.iceConnectionState || 'none',
-                responses: __asked.slice(-5).map(row => row[0])
-            })""")
-            raise Failed("%s; connect: %s" % (why, trace)) from why
+        self.press_connect()
+        wait("guest connected", 20, lambda: any(line["guest"]["slot"] == self.slot for line in self.lines()), 0.2)
         s.cli("talk", "bind", self.slot, input_id, "--guest", self.id)
         self.input = input_id
+
+    def press_connect(self):
+        """Retry only a confirmed miss. A missing event is inconclusive."""
+        for _ in range(3):
+            if self.page.run("__connectedClick || __peers.length>0 || document.getElementById('connect').disabled"):
+                return
+            self.page.run("__hits.length=0")
+            self.page.press("#connect")
+            for _ in range(40):
+                if self.page.run("__connectedClick || __peers.length>0 || document.getElementById('connect').disabled"):
+                    return
+                time.sleep(0.05)
+            if not self.page.run("__hits.length===1 && __hits[0]!=='connect' && !__connectedClick"):
+                return
+            print("  NOTE missed Connect: " + self.told(), flush=True)
+        raise Failed("missed Connect")
 
     def grant(self, text):
         self.studio.cli("guest", "allow", self.id, text)
@@ -399,13 +421,19 @@ class Guest:
         return self.page.run("__look()")
 
     def told(self):
-        """For a failure: how the page tried, and what the studio answered."""
-        lines = [self.page.run("__path.join(' ')+' '+(globalThis.__why||'')")]
-        for status, asked, got in self.page.run("__asked"):
-            if "cut_sound" in asked:
-                continue
-            lines += [str(status), asked[:6000].replace("\\r\\n", "\n"), got[:3000].replace("\\r\\n", "\n")]
-        return "\n".join(lines)
+        """Allow only connection metadata, even when the page failed."""
+        try:
+            codes, states, count, clicked, hits = self.page.run(
+                "[__codes,__peers.slice(-8).map(p=>p.connectionState),__peers.length,__connectedClick,__hits]")
+            return json.dumps({
+                "status": [n for n in codes if type(n) is int and 100 <= n <= 599],
+                "states": [v for v in states if v in ("new", "connecting", "connected", "disconnected", "failed", "closed")],
+                "peers": count if type(count) is int else 0,
+                "connect_received": clicked is True,
+                "targets": [v for v in hits if v in ("connect", "camshare", "micshare", "other")],
+            })
+        except Exception:
+            return "{}"
 
 
 def reds(rgb):

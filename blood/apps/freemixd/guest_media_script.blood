@@ -19,7 +19,7 @@ namespace freemixd_main
 // connection comes about, or it fails, the requests above go on under numbers
 // so high that the studio knows the page took the link back.
 //
-// A screen is shared over WebRTC only, and never without the guest: the producer's permission shows a
+// A screen is never shared without the guest: the producer's permission shows a
 // button, the browser then asks which screen, and nothing else starts it. It ends for good when the
 // guest or the browser stops it, or the permission ends or changes; then the guest must choose again.
 //
@@ -28,16 +28,19 @@ namespace freemixd_main
 priv const GUEST_MEDIA_SCRIPT: str = r##"
 (()=>{
 'use strict';
-const PATH='/v1/guest/media/',KEY='X-FreeMix-Media',HEARS=1,SEES=2,PICTURE=8;
+const PATH='/v1/guest/media/',KEY='X-FreeMix-Media',HEARS=1,SEES=2,PICTURE=8,SHARES=16,QUIET=2000;
 const pause=ms=>new Promise(done=>setTimeout(done,ms));
 
 async function start(host){
   const t=host.t||((en,sp)=>host.language==='es'?sp:en);
   const began=performance.now();
   let key='',flags=0,over=false,tracks=host.tracks,good=began,trip=null,sent=0,counted=began,rate=null;
+  const glass=document.createElement('video'),sheet=document.createElement('canvas');
+  glass.muted=true;glass.playsInline=true;
+  let sharp=.85;
   let source=null,mic=null,heard=null,pcm=[],seen=null,screen=null,quality=.6,turn=0;
   // The requests that carry sound or a picture now.
-  const carrying={sound:null,picture:null};
+  const carrying={sound:null,picture:null,share:null};
   // The number of the present permission, 0 before the first answer, and how
   // often sharing stopped without the studio having confirmed it.
   const terms={sound:0,picture:0,share:0},cuts={sound:0,picture:0,share:0};
@@ -45,9 +48,9 @@ async function start(host){
   const marks={sound:0,picture:0};
   let player=null;
   // WebRTC, while it carries this.
-  let peer=null,senders={},wake=()=>{},numbers=null,first=1;
+  let peer=null,beat=null,senders={},wake=()=>{},numbers=null,first=1;
   // The guest's screen while it is shared, and whether it may be.
-  let desk=null,mayShare=false;
+  let desk=null,mayShare=false,kept=false;
   const audio=new AudioContext();
   // Never shown: the camera as it is, and the small copy that is sent.
   const camera=document.createElement('video'),small=document.createElement('canvas'),big=document.createElement('canvas');
@@ -63,7 +66,7 @@ async function start(host){
 
   const sendsDesk=()=>!over&&!!desk&&desk.readyState==='live'&&mayShare&&terms.share>0&&cuts.share===0;
   function label(){
-    sharing.hidden=!peer||!mayShare;
+    sharing.hidden=!mayShare;
     sharing.setAttribute('aria-pressed',desk?'true':'false');
     sharing.textContent=desk?t('Stop sharing my screen','Dejar de compartir mi pantalla'):t('Share my screen','Compartir mi pantalla');
   }
@@ -72,19 +75,23 @@ async function start(host){
     desk.onended=null;desk.stop();desk=null;
     cuts.share++;
     label();
-    if(peer){steer();tell();wake();}
+    glass.srcObject=null;
+    if(peer)steer();else withdraw('share');
+    tell();wake();
   }
   async function share(){
     let picked=null;
     try{picked=(await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{max:10},width:{max:1280},height:{max:1280}},audio:false})).getVideoTracks()[0];}
     catch(e){host.note(told=t('The screen is not shared.','La pantalla no se comparte.'));return;}
     // The browser's question may have stood open for long.
-    if(over||!peer||!mayShare||desk){picked.stop();return;}
+    if(over||!mayShare||desk){picked.stop();return;}
     // Sharp text before smooth motion.
     if('contentHint' in picked)picked.contentHint='detail';
     picked.onended=unshare;
     desk=picked;
-    label();steer();tell();
+    label();
+    if(peer)steer();
+    tell();
   }
 
   const sendsSound=()=>!over&&!!tracks.audio&&tracks.audio.readyState==='live'&&(flags&HEARS)!==0&&terms.sound>0&&cuts.sound===0;
@@ -107,7 +114,7 @@ async function start(host){
   function restart(what){
     withdraw(what);
     if(what==='sound')stopSound();
-    else{turn++;seen=null;camera.srcObject=null;}
+    else if(what==='picture'){turn++;seen=null;camera.srcObject=null;}
   }
 
   /// Drops the studio's sound that waits, or the picture on show.
@@ -176,8 +183,9 @@ async function start(host){
 
   const ask=(path,body)=>host.fetch(PATH+path,{method:'POST',headers:{'Content-Type':'application/json',[KEY]:key},body:JSON.stringify(body)});
 
-  /// Tries WebRTC. Nothing is sent before `steer` attaches a track.
-  async function direct(){
+  /// Tries WebRTC. Nothing is sent before `steer` attaches a track. `patience` is for the connection, in ms:
+  /// while it is tried again, the guest is neither seen nor heard.
+  async function direct(patience){
     if(typeof RTCPeerConnection!=='function')return false;
     // Servers only if the operator named some. Otherwise no third party learns of this, and the
     // studio is reached directly or not at all.
@@ -209,10 +217,13 @@ async function start(host){
       };
       const stream=new MediaStream();
       mine.ontrack=e=>stream.addTrack(e.track);
-      await mine.setLocalDescription(await mine.createOffer());
+      const plain=await mine.createOffer();
+      // Browsers repeat lost sound when both sides say so, but do not offer it by themselves.
+      try{await mine.setLocalDescription({type:'offer',sdp:plain.sdp.replace(/a=rtpmap:(\d+) (?:opus|red)\/48000\/2\r\n/g,(all,n)=>all+'a=rtcp-fb:'+n+' nack\r\n')});}
+      catch(e){await mine.setLocalDescription(plain);}
       // The studio's router, or its relay, must know where this guest comes from.
       if(helpers.length)await new Promise(done=>{
-        const timer=setTimeout(done,3000),look=()=>{if(mine.iceGatheringState==='complete'||over){clearTimeout(timer);done();}};
+        const timer=setTimeout(done,Math.min(3000,patience)),look=()=>{if(mine.iceGatheringState==='complete'||over){clearTimeout(timer);done();}};
         mine.onicegatheringstatechange=look;look();
       });
       first=2147483649;
@@ -220,7 +231,7 @@ async function start(host){
       if(!r.ok)throw new Error('refused');
       await mine.setRemoteDescription({type:'answer',sdp:(await r.json()).answer});
       up=await new Promise(done=>{
-        const timer=setTimeout(()=>done(false),helpers.length?12000:6000);
+        const timer=setTimeout(()=>done(false),helpers.length?patience*2:patience);
         const look=()=>{
           const s=mine.connectionState;
           if(s==='connected'||s==='failed'||s==='closed'||over){clearTimeout(timer);done(s==='connected'&&!over);}
@@ -231,7 +242,7 @@ async function start(host){
       });
       if(up){
         senders={audio:a.sender,video:v.sender,share:d.sender};
-        peer=mine;
+        peer=mine;beat=line;
         host.view.srcObject=stream;
         host.view.play().catch(()=>{});
       }
@@ -240,10 +251,19 @@ async function start(host){
     return up;
   }
 
+  /// Bytes that came from the studio. It says something at least once a second, also when nothing is shown or heard.
+  async function arrived(){
+    let n=0;
+    for(const s of (await peer.getStats()).values())if(s.type==='transport'||(s.type==='candidate-pair'&&s.nominated))n=Math.max(n,s.bytesReceived||0);
+    return n;
+  }
+
+  /// The round trip measured last, in ms.
+  let way=360;
   async function measure(){
     const out={};
     for(const s of (await peer.getStats()).values()){
-      if(s.type==='candidate-pair'&&s.nominated&&s.currentRoundTripTime!==undefined)out.round_trip_ms=s.currentRoundTripTime*1000;
+      if(s.type==='candidate-pair'&&s.nominated&&s.currentRoundTripTime!==undefined)way=out.round_trip_ms=s.currentRoundTripTime*1000;
       if(s.type==='remote-inbound-rtp'&&s.kind==='video'){
         if(s.jitter!==undefined)out.jitter_ms=s.jitter*1000;
         if(s.fractionLost!==undefined)out.loss_permille=s.fractionLost*1000;
@@ -257,9 +277,12 @@ async function start(host){
 
   /// Runs while WebRTC carries this. True when the other way should take over.
   async function follow(){
-    let shaky=0,rounds=0;
+    // `connectionState` tells of a dead line only after five to twelve seconds.
+    let rounds=0,bytes=-1,met=false,came=performance.now(),reached=came;
     while(!over){
       const said={sound:cuts.sound,picture:cuts.picture,share:cuts.share};
+      // So that the studio hears something also from a guest who shares nothing, and answers.
+      if(beat.readyState==='open'&&beat.bufferedAmount<16)try{beat.send('.');}catch(e){}
       let got=null,refusal='Network';
       try{
         const r=await ask('rtc/state',{cut_sound:said.sound>0,cut_picture:said.picture>0,cut_share:said.share>0}),body=await r.json();
@@ -271,17 +294,25 @@ async function start(host){
         good=now;
         cuts.sound-=said.sound;cuts.picture-=said.picture;cuts.share-=said.share;
         // Not our own doing, so the permission ended meanwhile, or is for another place now.
-        if(!got.shares||(got.share_term!==terms.share&&!said.share))unshare();
+        // A screen that was shared when the line died goes on over the next one, if it is still allowed.
+        if(!got.shares||(got.share_term!==terms.share&&!said.share&&!kept))unshare();
+        kept=false;
         terms.share=got.share_term;
         if(mayShare!==got.shares){mayShare=got.shares;label();}
         terms.sound=got.sound_term;terms.picture=got.picture_term;
         flags=got.flags;
         steer();
         tell();
-        if(peer.connectionState==='connected')shaky=now;
-        if(got.ended||now-(shaky||began)>4000)return true;
+        // The studio answers here, so if nothing comes on the other line, or the studio says that nothing of
+        // ours does, that line is dead and not the network.
+        const n=await arrived().catch(()=>bytes);
+        if(over)return false;
+        if(n!==bytes){bytes=n;came=now;}
+        if(got.connected){met=true;reached=now;}
+        if(got.ended||(met&&!got.connected)||peer.connectionState==='failed'||now-came>QUIET||now-reached>QUIET)return true;
         if(rounds++%8===0)await measure().catch(()=>{});
-      }else if((refusal!=='Network'&&refusal!=='RateLimited')||now-good>10000){
+      }else if(refusal==='Network'||refusal==='RateLimited'){came=reached=now;}
+      if(!got&&((refusal!=='Network'&&refusal!=='RateLimited')||now-good>10000)){
         host.ended(refusal==='Network'?t('The connection failed. Try again.','Falló la conexión. Inténtalo de nuevo.'):t('The studio connection ended. You can connect again.','Terminó la conexión con el estudio. Puedes conectarte de nuevo.'));
         return false;
       }
@@ -294,8 +325,8 @@ async function start(host){
   function leave(){
     peer.onconnectionstatechange=null;
     peer.close();
-    peer=null;numbers=null;sent=0;
-    unshare();mayShare=false;label();
+    peer=beat=null;numbers=null;sent=0;
+    kept=!!desk;mayShare=false;label();
     host.view.srcObject=null;host.view.hidden=true;
     terms.sound=terms.picture=0;flags=0;
   }
@@ -331,10 +362,18 @@ async function start(host){
       const term=data.getUint16(2,true);
       // Sharing may have stopped once more meanwhile.
       cuts[what]-=said;
-      if(term!==terms[what]){restart(what);terms[what]=term;}
+      if(term!==terms[what]){
+        // Not our own doing: as over WebRTC, the guest must choose again.
+        if(what==='share'&&!said&&!kept)unshare();
+        restart(what);terms[what]=term;
+      }
+      if(what==='share')kept=false;
       flags=data.getUint8(1);
+      const may=(flags&SHARES)!==0;
+      if(!may&&desk)unshare();
+      if(may!==mayShare){mayShare=may;label();}
       const mark=data.getUint16(14,true);
-      if(mark!==marks[what]){marks[what]=mark;drain(what);}
+      if(what!=='share'&&mark!==marks[what]){marks[what]=mark;drain(what);}
       if(!(flags&PICTURE)&&!host.view.hidden)drain('picture');
       apply();
       return data;
@@ -394,6 +433,33 @@ async function start(host){
     }
   }
 
+  /// The shared screen as pictures, five a second at most.
+  function snapDesk(){
+    if(!glass.srcObject||glass.srcObject.getVideoTracks()[0]!==desk){glass.srcObject=new MediaStream([desk]);glass.play().catch(()=>{});}
+    const w=glass.videoWidth,h=glass.videoHeight;
+    if(!w||!h)return Promise.resolve(null);
+    const scale=Math.min(1,1280/Math.max(w,h));
+    sheet.width=Math.max(1,Math.round(w*scale));
+    sheet.height=Math.max(1,Math.round(h*scale));
+    sheet.getContext('2d').drawImage(glass,0,0,sheet.width,sheet.height);
+    return new Promise(done=>sheet.toBlob(done,'image/jpeg',sharp));
+  }
+
+  async function shareLoop(){
+    while(!over){
+      const from=performance.now(),mine=desk;
+      // Asked also without a screen while one may be shared: the answer has the number it goes under.
+      if(mayShare||cuts.share){
+        let photo=sendsDesk()?await snapDesk():null;
+        if(!sendsDesk()||mine!==desk)photo=null;
+        if(photo&&photo.size>400000){sharp=Math.max(.4,sharp-.1);photo=null;}
+        if(over)return;
+        if(await exchange('share',1,photo?[photo]:[]))tell();
+      }
+      await pause(Math.max(20,(desk?200:500)-(performance.now()-from)));
+    }
+  }
+
   async function draw(back){
     if(!(flags&PICTURE)){host.view.hidden=true;return;}
     const n=back.getUint32(4,true);
@@ -439,16 +505,19 @@ async function start(host){
     // Not waited for: until then the page can already take tracks away.
     (async()=>{
       // A guest who changes networks needs a new connection. A few in a row, then the requests.
-      for(let tries=0;tries<3&&!over;){
+      for(let tries=0;tries<4&&!over;){
         const from=performance.now();
-        if(!await direct())break;
+        // A connection takes about five round trips. Longer only keeps the guest off the air when nothing passes.
+        if(!await direct(tries?Math.min(1800,Math.max(800,way*5)):6000))break;
         if(!await follow())return;
         leave();
-        tries=performance.now()-from>60000?0:tries+1;
+        // Never 0 again: the first try has the time that nobody else needs.
+        tries=performance.now()-from>60000?1:tries+1;
       }
       if(over||peer)return;
       soundLoop(out);
       pictureLoop();
+      shareLoop();
     })();
   }catch(e){close();throw e;}
   return {

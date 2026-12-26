@@ -19,9 +19,9 @@ priv const SOUND_EVERY_MS: u64 = 30
 priv const PICTURE_EVERY_MS: u64 = 90
 /// After a permission changed: packets sent before may still be on their way this long.
 priv const LATE_PACKETS_MS: u64 = 250
-/// A browser says something every 2.5 s at least. After this much silence the link is no longer kept
+/// The page beats four times a second. After this much silence the page is told, and connects anew; and the link is no longer kept
 /// alive here, so that `MediaLinks` drops the guest after its own ten seconds, as it does others.
-priv const SILENT_MS: u64 = 3_000
+priv const SILENT_MS: u64 = 2_000
 priv const OFFER_EVERY_MS: u64 = 1_000
 /// Opens the studio's router towards a guest who is not connected yet: this often, this long, and to
 /// this many of the addresses their browser named.
@@ -408,7 +408,7 @@ priv fn room_returns(mut r: RtcRoom, now_ms: u64) needs { GuestReturns } {
         let aim: u64 = 0
         if s.call.connected() {
             for b in mut s.back {
-                aim = b.judge(now_ms, canvas, line.bandwidth_bps, line.sent_loss_permille)
+                aim = b.judge(now_ms, canvas, line.bandwidth_bps, line.steady_loss_permille, line.sound_copies)
                 wish = b.wish(source)
                 if canvas.0 > 0 { guests.push(guest) }
             }
@@ -467,9 +467,11 @@ priv fn room_step(mut r: RtcRoom, now_ms: u64, mode: VoiceMode) -> Vec<freemix.n
     let i: u64 = 0
     while i < r.seats.len() {
         if seat_step(mut r.seats[i], now_ms, mut sends) {
-            if !r.seats[i].told && r.seats[i].call.connected() {
-                r.seats[i].told = true
-                GuestRtc.tell(r.seats[i].token, true, false)
+            // The page beats four times a second. It asks here, over HTTPS, whether that arrives.
+            let there = r.seats[i].call.connected() && now_ms < r.seats[i].call.heard_ms() + SILENT_MS
+            if r.seats[i].told != there {
+                r.seats[i].told = there
+                GuestRtc.tell(r.seats[i].token, there, false)
             }
             i += 1
             continue

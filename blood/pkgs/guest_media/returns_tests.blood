@@ -1,6 +1,7 @@
 namespace freemix.guest_media
 
-priv fn rt_key(step: u64) -> ReturnKey { ReturnKey { source: .Program, codec: .Vp8, step: RETURN_LADDER[step] } }
+/// Without the lowest step, which has fewer pictures: 1 is where everybody begins.
+priv fn rt_key(step: u64) -> ReturnKey { ReturnKey { source: .Program, codec: .Vp8, step: RETURN_LADDER[step + 1] } }
 
 priv fn rt_media(guest: u64, term: u64) -> freemix.guest.LobbyMedia {
     freemix.guest.LobbyMedia {
@@ -16,10 +17,10 @@ priv fn rt_picture(step: u64, at_ms: u64, keyframe: bool, viewers: Vec<ReturnVie
 }
 
 test "guest return: nothing is enlarged, and the steps keep the canvas's shape" {
-    assert return_ladder(1920, 1080).len() == 6 && return_ladder(1280, 720).len() == 5 && return_ladder(640, 360).len() == 2
-    assert return_ladder(1080, 1920).len() == 6 && return_size(RETURN_LADDER[3], 1080, 1920) == (720, 1280)
-    assert return_size(RETURN_LADDER[3], 1920, 1080) == (1280, 720) && return_size(RETURN_LADDER[5], 3840, 2160) == (1920, 1080)
-    assert return_size(RETURN_LADDER[3], 1000, 1000) == (720, 720) && return_size(RETURN_LADDER[0], 1920, 800) == (320, 132)
+    assert return_ladder(1920, 1080).len() == 7 && return_ladder(1280, 720).len() == 6 && return_ladder(640, 360).len() == 3
+    assert return_ladder(1080, 1920).len() == 7 && return_size(RETURN_LADDER[4], 1080, 1920) == (720, 1280)
+    assert return_size(RETURN_LADDER[4], 1920, 1080) == (1280, 720) && return_size(RETURN_LADDER[6], 3840, 2160) == (1920, 1080)
+    assert return_size(RETURN_LADDER[4], 1000, 1000) == (720, 720) && return_size(RETURN_LADDER[0], 1920, 800) == (320, 132)
     for size in [(1920u64, 1080u64), (1280, 720), (854, 480), (1080, 1920), (2, 2)] { assert return_control(return_ladder(size.0, size.1), 0) is .Some(_) }
 }
 
@@ -93,6 +94,9 @@ test "guest return: the step follows the line down at once and up one at a time"
     assert last == rt_key(5) && ups.len() == 4 && ups[3] <= 6_000
     let _ = s.judge(at + 100, canvas, .Some(700_000), 0)
     assert s.wish(.Program) == .Some(rt_key(1))
+    // One packet in ten is sent again, and sound is said three times: a smaller step, not fewer pictures.
+    let _ = s.judge(at + 200, canvas, .Some(700_000), 100, 2)
+    assert s.wish(.Program) is .Some(k) && k.step.rate == 30 && k.step.short == 180
 }
 
 priv fn rt_draws(desk: ReturnDesk) {

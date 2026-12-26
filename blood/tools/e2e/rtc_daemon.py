@@ -54,7 +54,7 @@ def show(held):
     time.sleep(5)
     speaks_bo = speaks_bo, now()
     back = ana.look()
-    check("Ana sees Program, with Bo in it", back["shown"] and (reds(back["left"]), reds(back["right"])) == GREEN_PURPLE, "%s %s" % (back.get("left"), back.get("right")) if back["shown"] and sum(back["left"]) else json.dumps(back)[:700])
+    check("Ana sees Program, with Bo in it", back["shown"] and (reds(back["left"]), reds(back["right"])) == GREEN_PURPLE, "%s %s" % (back.get("left"), back.get("right")) if back["shown"] and sum(back["left"]) else ana.told())
 
     bo.share("mic", False)
     ana.share("mic")
@@ -84,14 +84,14 @@ def show(held):
     blind = now()
     time.sleep(4)
     blind = blind, now()
-    check("the page says that it no longer sends the camera", "microphone." in ana.look()["note"] and "microphone, camera" in mute_seen["note"] or "Sending: camera." in mute_seen["note"], mute_seen["note"])
+    check("the page says that it no longer sends the camera", "microphone." in ana.look()["note"] and "microphone, camera" in mute_seen["note"] or "Sending: camera." in mute_seen["note"], ana.told())
 
     studio.cli("guest", "remove", ana.id)
     on_program(studio, 1, "a removed guest fires CallDisconnected", 14)
     # The page asks four times a second.
     gone, told = wait("the removed guest's page ends the call", 3, lambda: (lambda x: x if x["state"] in ("closed", "none") else None)(ana.look()), 0.05)
     print("  info the page of the removed guest had ended after %.1f s" % told, flush=True)
-    check("the removed guest is told and sends nothing", gone["state"] in ("closed", "none") and studio.person(ana.id) is None, "%s | %s" % (gone["status"], gone["note"]))
+    check("the removed guest is told and sends nothing", gone["state"] in ("closed", "none") and studio.person(ana.id) is None, ana.told())
     studio.cli("record", "stop", "--wait")
     time.sleep(1)
     line = bo.look()
@@ -160,7 +160,7 @@ def screen(held):
     time.sleep(1)
     # Packets without a picture may come: the browser measures the line with them.
     alone = ana.look()
-    check("the permission alone sends nothing", "screen" not in alone["note"] and not alone.get("out_video2", {}).get("frames"), "%s %s" % (alone["note"], alone.get("out_video2")))
+    check("the permission alone sends nothing", "screen" not in alone["note"] and not alone.get("out_video2", {}).get("frames"), ana.told())
 
     def seen(name, number, seconds=3):
         """Input `number` on Program for some seconds."""
@@ -195,10 +195,7 @@ def screen(held):
     time.sleep(1.5)
     spans.append(("stopped by the guest", now(), now() + 3))
     time.sleep(3)
-    if "camera" not in ana.look()["note"]:
-        print("  info %s\n  info %s\n  info %s" % (json.dumps(ana.look())[:900], json.dumps(studio.person(ana.id))[:900],
-              ana.page.run("Math.round(performance.now())+' '+(document.getElementById('camshare').getAttribute('aria-pressed'))+' '+__asked.slice(-3).map(a=>a.join(' ')).join(' | ')+' senders '+__peers.at(-1).getSenders().map(s=>s.track&&s.track.kind+' '+s.track.readyState+' '+s.track.muted+' '+s.track.enabled).join()")), flush=True)
-    check("the page says so", "screen" not in ana.look()["note"] and "camera" in ana.look()["note"], ana.look()["note"])
+    check("the page says so", "screen" not in ana.look()["note"] and "camera" in ana.look()["note"], ana.told())
     ana.grant("mic,camera,chat,screen=5")
     time.sleep(1)
     ana.page.press("#screenshare")
@@ -246,9 +243,9 @@ def firefox(held):
     for guest in (foxy, ana):
         try:
             got, took = wait(guest.name + " is over WebRTC", 20, lambda: (lambda x: x if x["state"] == "connected" and x.get("in_video", {}).get("frames") else None)(guest.look()), 0.2)
-        except Failed as why:
-            raise Failed("%s\nOWN %s\n%s" % (why, guest.page.run("__peers.map(p=>(p.localDescription||{sdp:'none'}).sdp.split('\\n').filter(l=>/candidate/.test(l)).join()+' '+p.iceGatheringState).join(' | ')"), guest.told()))
-        print("  info %s after %.1f s: %s" % (guest.name, took, got.get("pair")), flush=True)
+        except Exception:
+            raise Failed("WebRTC connection failed: " + guest.told()) from None
+        print("  info " + guest.told(), flush=True)
     studio.take(5)
     asked = time.monotonic()
     studio.cli("record", "start", "--wait")
@@ -342,7 +339,7 @@ def crowd(held):
     b, seconds = [g.look() for g in guests], time.monotonic() - start
     check("every guest is connected and in the show", len(studio.people()) == count and all(x["state"] == "connected" for x in b), count)
     for guest, x in zip(guests, b):
-        check("%s has a return picture" % guest.name, "in_video" in x and x["in_video"]["frames"] > 0, json.dumps({k: v for k, v in x.items() if k != "status"})[:600] if "in_video" not in x else "")
+        check("%s has a return picture" % guest.name, "in_video" in x and x["in_video"]["frames"] > 0, guest.told() if "in_video" not in x else "")
     back = [(y["in_video"]["frames"] - x["in_video"]["frames"]) / seconds for x, y in zip(a, b)]
     sent = [(y["out_video"]["frames"] - x["out_video"]["frames"]) / seconds for x, y in zip(a, b)]
     lost = sum(y["in_" + k]["lost"] - x["in_" + k]["lost"] for x, y in zip(a, b) for k in ("audio", "video"))

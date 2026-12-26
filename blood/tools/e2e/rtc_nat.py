@@ -8,7 +8,7 @@ TCP port in every story, for without the page there is no guest."""
 import contextlib
 import rtc_lib
 from rtc_lib import *
-from rtc_daemon import RED_BLUE, LOW, devices
+from rtc_daemon import RED_BLUE, LOW, SLIDES, devices
 
 OUTSIDE, GUEST_OUTSIDE, MOVED, TURN = "198.51.100.1", "198.51.100.2", "198.51.100.3", "198.51.100.10"
 SPACES = ("net", "routers", "routerg", "studio", "guest")
@@ -34,6 +34,19 @@ def inside(space):
         os.setns(back, os.CLONE_NEWNET)
         os.close(back)
         os.close(there)
+
+
+def own_names():
+    """Names of networks are the machine's: a second script would delete ours while it makes its own. In a mount
+    namespace of our own nobody else sees them, and they go with us however we end."""
+    os.makedirs("/run/netns", exist_ok=True)
+    os.unshare(os.CLONE_NEWNS)
+    subprocess.run(["mount", "--make-rprivate", "/"], check=True)
+    subprocess.run(["mount", "-t", "tmpfs", "names", "/run/netns"], check=True)
+
+
+if os.geteuid() == 0:
+    own_names()
 
 
 def clear():
@@ -118,7 +131,7 @@ def coturn(held):
         wait("coturn starts", 10, up)
 
 
-def call(held, name, options, symmetric=(), first=lambda studio: None, relay_only=False):
+def call(held, name, options, symmetric=(), first=lambda studio: None, relay_only=False, inputs=(5,), shows=None):
     """One guest on Program over a network. (studio, guest, browser)"""
     networks(symmetric)
     held.append(clear)
@@ -126,13 +139,13 @@ def call(held, name, options, symmetric=(), first=lambda studio: None, relay_onl
     coturn(held)
     (eyes, mouth), _ = devices()
     with inside("studio"):
-        studio = Studio(name, [5], extra=options, rtc="10.1.0.2", web="10.1.0.2", env={"FREEMIX_GUEST_TURN_SECRET": SECRET})
+        studio = Studio(name, list(inputs), extra=options, rtc="10.1.0.2", web="10.1.0.2", env={"FREEMIX_GUEST_TURN_SECRET": SECRET})
         held.append(lambda: in_studio(studio.stop))
         forward("tcp", studio.web)
         first(studio)
         studio.cli("guest", "open", role="ADMIN")
         with inside("guest"):
-            browser = Chromium("ana", studio.ca, eyes, mouth, studio=OUTSIDE, more=["--host-resolver-rules=MAP %s %s, MAP %s %s, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE %s" % (HOST, OUTSIDE, TURN_NAME, TURN, TURN)])
+            browser = Chromium("ana", studio.ca, eyes, mouth, shows=shows, studio=OUTSIDE, more=["--host-resolver-rules=MAP %s %s, MAP %s %s, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE %s" % (HOST, OUTSIDE, TURN_NAME, TURN, TURN)])
             subprocess.run(["certutil", "-d", "sql:%s/ana.home/.pki/nssdb" % WORK, "-A", "-t", "C,,", "-n", "Turn", "-i", WORK + "/turn-ca.pem"], check=True, capture_output=True)
         held.append(browser.close)
         spy = rtc_lib.SPY
@@ -156,8 +169,8 @@ def connected(guest, seconds=20):
         return seen if seen["state"] == "connected" and "pair" in seen and "in_video" in seen else None
     try:
         return wait("Ana is over WebRTC", seconds, pair, 0.2)
-    except Failed as why:
-        raise Failed("%s\n%s" % (why, guest.told()))
+    except Exception:
+        raise Failed("WebRTC connection failed: " + guest.told()) from None
 
 
 def judge(studio, guest, seconds=5):
@@ -187,7 +200,7 @@ def forwarded(held):
     """The studio's router forwards the port."""
     studio, guest, _ = call(held, "forwarded", ["--guest-rtc-public", OUTSIDE], first=lambda s: forward("udp", s.rtc))
     pair, took = (lambda got: (got[0]["pair"], got[1]))(connected(guest))
-    check("directly to the forwarded address", pair[1].endswith("%s:%d" % (OUTSIDE, studio.rtc)), "%s, after %.1f s" % (pair, took))
+    check("directly to the forwarded address", pair[1].endswith("%s:%d" % (OUTSIDE, studio.rtc)), guest.told())
     judge(studio, guest)
     return "a forwarded port"
 
@@ -196,7 +209,7 @@ def stun(held):
     """Nothing is forwarded: both routers are opened from inside."""
     studio, guest, _ = call(held, "stun", STUN)
     pair, took = (lambda got: (got[0]["pair"], got[1]))(connected(guest))
-    check("directly to the address the STUN server saw", OUTSIDE in pair[1] and "relay" not in " ".join(pair), "%s, after %.1f s" % (pair, took))
+    check("directly to the address the STUN server saw", OUTSIDE in pair[1] and "relay" not in " ".join(pair), guest.told())
     judge(studio, guest)
     return "two routers and no forwarding"
 
@@ -205,7 +218,7 @@ def symmetric(held):
     """The guest's router uses another port for every peer, so ours cannot be opened for it."""
     studio, guest, _ = call(held, "symmetric", STUN + RELAY, symmetric=("routerg", "routers"))
     pair, took = (lambda got: (got[0]["pair"], got[1]))(connected(guest))
-    check("through the relay", TURN in " ".join(pair), "%s, after %.1f s" % (pair, took))
+    check("through the relay", TURN in " ".join(pair), guest.told())
     judge(studio, guest)
     return "two symmetric routers"
 
@@ -214,7 +227,7 @@ def relay(held):
     """The browser may use nothing but its own relay."""
     studio, guest, _ = call(held, "relay", RELAY, relay_only=True)
     pair, took = (lambda got: (got[0]["pair"], got[1]))(connected(guest))
-    check("the browser uses its relay", pair[0].startswith("relay "), "%s, after %.1f s" % (pair, took))
+    check("the browser uses its relay", pair[0].startswith("relay "), guest.told())
     judge(studio, guest)
     return "iceTransportPolicy relay"
 
@@ -223,7 +236,7 @@ def tcp(held):
     """No UDP out of either network."""
     studio, guest, _ = call(held, "tcp", ["--guest-rtc-turn", "tcp:" + TURN + ":3478"], first=lambda s: (no_udp("routers"), no_udp("routerg")))
     pair, took = (lambda got: (got[0]["pair"], got[1]))(connected(guest))
-    check("both sides reach the relay over TCP", pair[0].startswith("relay tcp") and TURN in pair[1], "%s, after %.1f s" % (pair, took))
+    check("both sides reach the relay over TCP", pair[0].startswith("relay tcp") and TURN in pair[1], guest.told())
     judge(studio, guest)
     return "no UDP on either side"
 
@@ -234,7 +247,7 @@ def https(held):
     studio, guest, _ = call(held, "https", RELAY + ["--guest-rtc-turn-tls", TURN_NAME], first=lambda s: only_https("routerg"))
     pair, took = (lambda got: (got[0]["pair"], got[1]))(connected(guest))
     seen = guest.page.run("(async()=>{for(const s of (await __peers.at(-1).getStats()).values())if(s.type==='local-candidate'&&s.relayProtocol)return s.relayProtocol+' '+s.url;return '';})()")
-    check("the browser reaches the relay over TLS on port 443", pair[0].startswith("relay ") and seen.startswith("tls ") and TURN_NAME + ":443" in seen, "%s, %s, after %.1f s" % (pair, seen, took))
+    check("the browser reaches the relay over TLS on port 443", pair[0].startswith("relay ") and seen.startswith("tls ") and TURN_NAME + ":443" in seen, guest.told())
     tried = subprocess.run(["ip", "netns", "exec", "guest", "python3", "-c", "import socket;socket.create_connection(('%s',3478),2)" % TURN], capture_output=True)
     check("nothing else gets out of the guest's network", tried.returncode != 0)
     judge(studio, guest)
@@ -259,7 +272,7 @@ def moved(held):
     no_udp("routerg")
     lost = time.monotonic()
     wait("the page notices the silence, tries a new connection, and goes over HTTPS", 60, lambda: guest.page.run("__peers.length") > peers and guest.page.run("__peers.at(-1).connectionState") == "closed", 0.5)
-    print("  info UDP was cut; the page had left WebRTC after %.1f s and says: %s" % (time.monotonic() - lost, guest.look()["note"][:160]), flush=True)
+    print("  info UDP was cut; the page had left WebRTC after %.1f s" % (time.monotonic() - lost), flush=True)
     time.sleep(3)
     in_studio(lambda: studio.cli("record", "start", "--wait"))
     time.sleep(6)
@@ -269,6 +282,50 @@ def moved(held):
     share, colours = take.colours(2, take.seconds - 0.5)
     check("Ana is still on Program, over HTTPS", colours == RED_BLUE and share > 0.8, "%s %.2f" % (colours, share))
     return "a changed address and a cut"
+
+
+def cut(held):
+    """UDP ends during a call with a shared screen. How long the show stands still, and whether the screen comes along."""
+    studio, guest, browser = call(held, "cut", ["--guest-rtc-public", OUTSIDE], first=lambda s: forward("udp", s.rtc), inputs=(5, 6), shows="SLIDES")
+    connected(guest)
+    slides = Page(browser, guest.context, 1280, 720, False)
+    slides.call("Emulation.clearDeviceMetricsOverride")
+    slides.call("Page.setDocumentContent", {"frameId": slides.call("Page.getFrameTree")["frameTree"]["frame"]["id"], "html": SLIDES})
+    guest.page.call("Page.bringToFront")
+    in_studio(lambda: guest.grant("mic,camera,chat,screen=6"))
+    wait("the page offers the screen", 5, lambda: guest.look()["offer"], 0.1)
+    guest.page.press("#screenshare")
+    wait("the screen is sent", 10, lambda: "screen" in guest.look()["note"], 0.1)
+    time.sleep(3)
+    in_studio(lambda: studio.cli("record", "start", "--wait"))
+    began = time.monotonic()
+    time.sleep(3)
+    no_udp("routerg")
+    lost = time.monotonic()
+    wait("the page has left WebRTC", 30, lambda: guest.page.run("__peers.at(-1).connectionState") == "closed", 0.05)
+    left = time.monotonic() - lost
+    time.sleep(max(0, 12 - left))
+    note = guest.look()["note"]
+    in_studio(lambda: studio.take(6))
+    time.sleep(2)
+    since = time.monotonic() - began
+    time.sleep(4)
+    until = time.monotonic() - began
+    in_studio(lambda: studio.cli("record", "stop", "--wait"))
+    time.sleep(1)
+    take, at = Take(studio.record), lost - began
+    # The longest time without a new picture of the camera, while it was on Program.
+    new = [at] + [t / 25 for t in range(int(at * 25), int((at + 11) * 25)) if take.changes(t / 25, (t + 2) / 25)] + [at + 11]
+    still = max(b - a for a, b in zip(new, new[1:]))
+    quiet, run = 0, 0
+    for tenth in range(int(at * 10), int((at + 11) * 10)):
+        run = 0 if take.tone(tenth / 10, tenth / 10 + 0.11, LOW) > 0.02 else run + 1
+        quiet = max(quiet, run / 10)
+    print("  info after the cut: the page left WebRTC after %.1f s; the camera on Program stood still for %.1f s, the voice was away for %.1f s" % (left, still, quiet), flush=True)
+    check("the show has the guest again in under 5 s", still < 5 and quiet < 5, "%.1f and %.1f s" % (still, quiet))
+    share, colours = take.colours(since, until)
+    check("the shared screen came along, over HTTPS", colours == ("RG", "GB") and share > 0.9 and "screen" in note, "%s %.2f" % (colours, share))
+    return "a cut during a shared screen"
 
 
 def loss(held):
@@ -299,7 +356,7 @@ def loss(held):
 if __name__ == "__main__":
     held, name, code = [], sys.argv[1], 1
     try:
-        line = {f.__name__: f for f in (forwarded, stun, symmetric, relay, tcp, https, moved, loss)}[name](held)
+        line = {f.__name__: f for f in (forwarded, stun, symmetric, relay, tcp, https, moved, cut, loss)}[name](held)
         code = 0
     except Failed as why:
         print("FAIL %s: %s" % (name, why), flush=True)

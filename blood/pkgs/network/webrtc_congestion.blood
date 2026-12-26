@@ -4,8 +4,11 @@
 ///   our return --packets--> browser --feedback--> `SendRate` --> which step of the ladder it gets
 ///
 /// `SendRate` follows the published design of Google's congestion control (draft-ietf-rmcat-gcc-02): the trend of
-/// queueing delay says when the line is full, loss limits it as well, and a short burst of repeated packets finds
-/// out whether more would fit than is being sent. Pure; the caller gives the time.
+/// queueing delay says when the line is full, and a short burst of repeated packets finds out whether more would
+/// fit than is being sent. Its old rule for loss is replaced by `LossModel`. Pure; the caller gives the time.
+///
+/// Nothing in `SendRate` but `stamp` and `feedback` knows of RTP: another transport counts with `stamp_index` and
+/// tells with `outcome`, at any speed that `SendLimits` allows.
 namespace freemix.network
 
 /// Sixteen bits on the wire, counted on here. Starts high, so that the first may be followed by an earlier one.
@@ -21,6 +24,8 @@ priv fn wide_index(highest: u64, sequence: u16) -> u64 {
 /// Feedback goes out this often while packets come.
 pub const ARRIVALS_EVERY_MS: u64 = 60
 priv const ARRIVALS_MOST: u64 = 400
+/// A line that changes the order of packets is given this long, at most, before a hole is told as a loss.
+priv const ARRIVALS_HOLD_MOST_MS: u64 = 120
 
 @derive(Copy)
 priv struct Arrival { index: u64, at_ms: u64 }
@@ -32,9 +37,11 @@ pub struct ArrivalLog {
     priv next: u64
     priv number: u8
     priv due_ms: u64
+    /// How late packets come that others overtook; nothing on a line that keeps the order.
+    priv hold_ms: u64
 }
 
-pub fn ArrivalLog.new() -> ArrivalLog { ArrivalLog { highest: .None, waiting: [], next: 0, number: 0, due_ms: 0 } }
+pub fn ArrivalLog.new() -> ArrivalLog { ArrivalLog { highest: .None, waiting: [], next: 0, number: 0, due_ms: 0, hold_ms: 0 } }
 
 pub fn ArrivalLog.packet(mut l: ArrivalLog, now_ms: u64, sequence: u16) -> () {
     let index = match l.highest {
@@ -46,8 +53,15 @@ pub fn ArrivalLog.packet(mut l: ArrivalLog, now_ms: u64, sequence: u16) -> () {
         }
     }
     l.highest = .Some(std.num.max(l.highest ?? index, index))
-    // Told as lost already, or a second copy.
-    if index < l.next || (l.waiting.any { a => a.index == index }) { return }
+    if (l.waiting.any { a => a.index == index }) { return }
+    if index < l.next {
+        // Told as lost already. Those that others overtake come later than we waited.
+        l.hold_ms = std.num.min(l.hold_ms + 20, ARRIVALS_HOLD_MOST_MS)
+        return
+    }
+    for a in l.waiting {
+        if a.index > index { l.hold_ms = std.num.max(l.hold_ms, std.num.min(now_ms.saturating_sub(a.at_ms) + 10, ARRIVALS_HOLD_MOST_MS)) }
+    }
     if l.waiting.len() >= ARRIVALS_MOST { l.waiting.drop_front(1) }
     let at = l.waiting.len()
     while at > 0 && l.waiting[at - 1].index > index { at -= 1 }
@@ -57,8 +71,19 @@ pub fn ArrivalLog.packet(mut l: ArrivalLog, now_ms: u64, sequence: u16) -> () {
 /// The next feedback, when it is due and there is something to tell.
 pub fn ArrivalLog.take(mut l: ArrivalLog, now_ms: u64, sender: u32, media: u32) -> Option<RtcpPacket> {
     if now_ms < l.due_ms || l.waiting.is_empty() { return .None }
+    // Up to the first hole that may still be filled.
+    let ready: u64 = 0
+    let want = l.next
+    while ready < l.waiting.len() && (l.waiting[ready].index == want || now_ms >= l.waiting[ready].at_ms + l.hold_ms) {
+        want = l.waiting[ready].index + 1
+        ready += 1
+    }
+    if ready == 0 { return .None }
     l.due_ms = now_ms + ARRIVALS_EVERY_MS
-    let last = l.waiting[l.waiting.len() - 1].index
+    l.hold_ms -= l.hold_ms / 64
+    let later = l.waiting.view_of()[ready..].to_vec()
+    l.waiting.truncate(ready)
+    let last = l.waiting[ready - 1].index
     // After a long hole only what came behind it is of interest.
     let base = if last - l.next >= ARRIVALS_MOST { l.waiting[0].index } else { l.next }
     if last - base >= ARRIVALS_MOST { base = last + 1 - ARRIVALS_MOST }
@@ -79,7 +104,7 @@ pub fn ArrivalLog.take(mut l: ArrivalLog, now_ms: u64, sender: u32, media: u32) 
     let number = l.number
     l.number = number.wrapping_add(1)
     l.next = last + 1
-    l.waiting = []
+    l.waiting = later
     .Some(.Arrivals { sender, media, base: (base & 0xffff).to_u16(), reference: (reference & 0xff_ffff).to_u32(), number, deltas })
 }
 
@@ -87,7 +112,6 @@ pub fn ArrivalLog.take(mut l: ArrivalLog, now_ms: u64, sender: u32, media: u32) 
 
 pub const SEND_RATE_LEAST_BPS: u64 = 100_000
 pub const SEND_RATE_MOST_BPS: u64 = 6_000_000
-priv const SENT_KEPT: u64 = 2_048
 /// Packets sent within this long count as one, as they left in one burst.
 priv const GROUP_MS: u64 = 5
 priv const TREND_POINTS: u64 = 20
@@ -98,14 +122,27 @@ priv const LOSS_MS: u64 = 1_000
 /// No decrease follows another sooner, unless the line is still full.
 priv const DECREASE_EVERY_MS: u64 = 200
 priv const FEEDBACK_LOST_MS: u64 = 1_500
+/// A packet told as missing may still arrive, overtaken by others. Then it was no loss.
+priv const LATE_MS: u64 = 120
+/// The least delay in pieces of this length, and that many of them: the newest say how it is now, the others how it was.
+priv const FLOOR_PIECE_MS: u64 = 50
+priv const FLOOR_PIECES: u64 = 80
+priv const FLOOR_NOW: u64 = 8
+/// As few of the newest as hold this many packets: a steady line is judged fast, and one with jitter needs more of them.
+priv const FLOOR_PACKETS: u64 = 6
+priv const FLOOR_PACKETS_JITTER: u64 = 24
+priv const FLOOR_JITTER_MS: f64 = 10.0
 /// The clock on the wire goes round after this many units of 250 us.
 priv const ARRIVAL_ROUND: i64 = 0x1_0000_0000
 
 @derive(Copy)
-priv struct WideSent { index: u64, at_ms: u64, bytes: u64, probe: u64, told: bool }
+priv struct WideSent { index: u64, at_ms: u64, bytes: u64, probe: u64, told: bool, missing_ms: Option<u64> = .None }
 
 @derive(Copy)
 priv struct WideGroup { sent_ms: u64, last_sent_ms: u64, last_arrived: i64 }
+
+@derive(Copy)
+priv struct WideFloor { from_ms: u64, least: f64, sum: f64, many: u64 }
 
 @derive(Copy)
 priv struct WideAcked { arrived_ms: i64, bytes: u64 }
@@ -117,9 +154,20 @@ priv struct WideTold { at_ms: u64, arrived: u64, lost: u64 }
 priv enum LineUse { Normal, Over, Under }
 
 @derive(Copy)
-priv struct WideProbe { id: u64, bps: u64, begun_ms: u64, sent: u64, bytes: u64, first_sent: u64, last_sent: u64, first: Option<i64>, last: i64, got: u64, first_bytes: u64, tail_bytes: u64, whole: bool }
+priv struct WideProbe { id: u64, bps: u64, begun_ms: u64, sent: u64, bytes: u64, first_sent: u64, last_sent: u64, first: Option<i64>, last: i64, got: u64, passed: u64 = 0, gone: u64 = 0, first_bytes: u64, tail_bytes: u64, whole: bool }
+
+@derive(Copy, Eq, Show)
+pub struct SendLimits {
+    /// Taken as the line's rate until the first answer.
+    pub start_bps: u64
+    pub least_bps: u64 = SEND_RATE_LEAST_BPS
+    pub most_bps: u64 = SEND_RATE_MOST_BPS
+    /// Packets remembered until their fate is told. Two seconds of them are enough.
+    pub kept: u64 = 2_048
+}
 
 pub struct SendRate {
+    priv limits: SendLimits
     priv next: u64
     priv sent: Vec<WideSent>
     // Delay.
@@ -135,9 +183,10 @@ pub struct SendRate {
     priv over_ms: f64
     priv line: LineUse
     priv judged_ms: u64
+    priv floors: Vec<WideFloor>
     // Rate.
     priv delay_bps: u64
-    priv loss_bps: u64
+    priv loss: LossModel
     priv acked: Vec<WideAcked>
     priv told: Vec<WideTold>
     priv raised_ms: u64
@@ -154,16 +203,17 @@ pub struct SendRate {
     priv calm_ms: u64
 }
 
-pub fn SendRate.new(start_bps: u64) -> SendRate {
+pub fn SendRate.new(limits: SendLimits) -> SendRate {
     SendRate {
+        limits,
         next: WIDE_START, sent: [], group: .None, before: .None, arrived_base: .None, delay: 0.0, smooth: 0.0, points: [], deltas: 0, trend: 0.0,
-        threshold: 12.5, over_ms: 0.0, line: .Normal, judged_ms: 0, delay_bps: start_bps, loss_bps: start_bps, acked: [], told: [], raised_ms: 0,
+        threshold: 12.5, over_ms: 0.0, line: .Normal, judged_ms: 0, floors: [], delay_bps: limits.start_bps, loss: LossModel.new(), acked: [], told: [], raised_ms: 0,
         lowered_ms: .None, heard_ms: .None, capacity_bps: .None, probe: .None, probes: 0, probed_ms: 0, probe_wait_ms: 200, calm_ms: 0,
     }
 }
 
 /// What may be sent now, all sections together.
-pub fn SendRate.bps(r: SendRate) -> u64 { std.num.min(r.delay_bps, r.loss_bps) }
+pub fn SendRate.bps(r: SendRate) -> u64 { std.num.max(std.num.min(r.delay_bps, r.loss.limit_bps() ?? r.delay_bps), r.limits.least_bps) }
 /// Whether the guest's browser ever answered. Without that `bps` is only the start.
 pub fn SendRate.heard(r: SendRate) -> bool { r.heard_ms is .Some(_) }
 /// Of the last second, in thousandths.
@@ -173,6 +223,8 @@ pub fn SendRate.loss_permille(r: SendRate) -> u64 {
     for t in r.told { arrived += t.arrived; lost += t.lost }
     if arrived + lost == 0 { 0 } else { lost * 1000 / (arrived + lost) }
 }
+/// Of the last four seconds, without its best and its worst moment: for a choice that should last.
+pub fn SendRate.loss_steady(r: SendRate) -> u64 { r.loss.permille() }
 /// What arrived in the last half second.
 pub fn SendRate.acked_bps(r: SendRate) -> Option<u64> {
     if r.acked.len() < 2 { return .None }
@@ -186,7 +238,10 @@ pub fn SendRate.acked_bps(r: SendRate) -> Option<u64> {
 
 /// The number for a packet that leaves now. `probe`: it belongs to the burst that `wants_probe` asked for. What else
 /// leaves during that burst counts too, for it takes its part of the line.
-pub fn SendRate.stamp(mut r: SendRate, now_ms: u64, bytes: u64, probe: bool) -> u16 {
+pub fn SendRate.stamp(mut r: SendRate, now_ms: u64, bytes: u64, probe: bool) -> u16 { (r.stamp_index(now_ms, bytes, probe) & 0xffff).to_u16() }
+
+/// The same, not cut to sixteen bits. It goes up by one with every packet.
+pub fn SendRate.stamp_index(mut r: SendRate, now_ms: u64, bytes: u64, probe: bool) -> u64 {
     let index = r.next
     r.next += 1
     let id: u64 = 0
@@ -200,12 +255,49 @@ pub fn SendRate.stamp(mut r: SendRate, now_ms: u64, bytes: u64, probe: bool) -> 
         p.tail_bytes = bytes
         r.probe = .Some(p)
     }
-    if r.sent.len() >= SENT_KEPT { r.sent.drop_front(SENT_KEPT / 4) }
+    if r.sent.len() >= r.limits.kept { r.sent.drop_front(r.limits.kept / 4 + 1) }
     r.sent.push(WideSent { index, at_ms: now_ms, bytes, probe: id, told: false })
-    (index & 0xffff).to_u16()
+    index
 }
 
 /// Queueing delay from one burst to the next, in milliseconds, into the line through the last ones.
+/// Whether even the fastest packets are slower than before. A queue delays them all; jitter does not, however wild.
+priv fn rate_floor_rose(r: SendRate) -> bool {
+    if r.floors.len() <= FLOOR_NOW { return true }
+    let before = r.floors.len() - FLOOR_NOW
+    let was = r.floors[0].least
+    let sum: f64 = 0.0
+    let many: u64 = 0
+    for i in 0..before {
+        was = std.num.min(was, r.floors[i].least)
+        sum += r.floors[i].sum
+        many += r.floors[i].many
+    }
+    let spread = sum / many.to_f64() - was
+    let enough = if spread > FLOOR_JITTER_MS { FLOOR_PACKETS_JITTER } else { FLOOR_PACKETS }
+    let at = r.floors.len() - 1
+    let now = r.floors[at].least
+    let newest = r.floors[at].many
+    while newest < enough && at > before {
+        at -= 1
+        now = std.num.min(now, r.floors[at].least)
+        newest += r.floors[at].many
+    }
+    // Few packets on a line with much jitter have a higher floor by chance.
+    now > was + 5.0 + std.num.min(spread * 0.7, 50.0)
+}
+
+priv fn rate_floor(mut r: SendRate, sent_ms: u64, delay: f64) {
+    let at = r.floors.len()
+    if at > 0 && sent_ms < r.floors[at - 1].from_ms + FLOOR_PIECE_MS {
+        let f = r.floors[at - 1]
+        r.floors[at - 1] = WideFloor { from_ms: f.from_ms, least: std.num.min(f.least, delay), sum: f.sum + delay, many: f.many + 1 }
+        return
+    }
+    if at >= FLOOR_PIECES { r.floors.drop_front(1) }
+    r.floors.push(WideFloor { from_ms: sent_ms, least: delay, sum: delay, many: 1 })
+}
+
 priv fn rate_delay(mut r: SendRate, sent_delta: f64, arrived_delta: f64, arrived_ms: f64, now_ms: u64) {
     let change = arrived_delta - sent_delta
     r.deltas = std.num.min(r.deltas + 1, 1000)
@@ -229,13 +321,13 @@ priv fn rate_delay(mut r: SendRate, sent_delta: f64, arrived_delta: f64, arrived
     if scaled > r.threshold {
         r.over_ms += sent_delta
         // One late burst is not a full line, and neither is a queue that already shrinks.
-        if r.over_ms > 10.0 && slope >= r.trend {
+        if r.over_ms > 10.0 && slope >= r.trend && rate_floor_rose(r) {
             r.over_ms = 0.0
             r.line = .Over
         }
     } else {
         r.over_ms = 0.0
-        r.line = if scaled < 0.0 - r.threshold { .Under } else { .Normal }
+        r.line = if scaled < 0.0 - r.threshold && rate_floor_rose(r) { .Under } else { .Normal }
     }
     r.trend = slope
     // The bar follows what the line does anyway, quickly down and slowly up, so that a phone's own jitter does not count.
@@ -265,6 +357,7 @@ priv fn rate_group(mut r: SendRate, sent_ms: u64, arrived: i64, now_ms: u64) {
         // The guest's clock jumped, or it slept.
         if arrived_delta < -1000.0 || arrived_delta > 3000.0 {
             r.points = []
+            r.floors = []
             r.delay = 0.0
             r.smooth = 0.0
             r.trend = 0.0
@@ -277,7 +370,6 @@ priv fn rate_group(mut r: SendRate, sent_ms: u64, arrived: i64, now_ms: u64) {
 /// What the browser says arrived.
 pub fn SendRate.feedback(mut r: SendRate, now_ms: u64, base: u16, reference: u32, deltas: Vec<Option<i64>>) -> () {
     if r.sent.is_empty() { return }
-    r.heard_ms = .Some(now_ms)
     let first = wide_index(r.next - 1, base)
     let clock = reference.to_i64() * 256
     if r.arrived_base is .Some(last) {
@@ -285,35 +377,45 @@ pub fn SendRate.feedback(mut r: SendRate, now_ms: u64, base: u16, reference: u32
         while clock + ARRIVAL_ROUND / 2 < last { clock += ARRIVAL_ROUND }
     }
     r.arrived_base = .Some(clock)
-    let arrived: u64 = 0
-    let lost: u64 = 0
+    let rows: Vec<(u64, Option<i64>)> = []
     for i in 0..deltas.len() {
-        let index = first + i
-        if deltas[i] is .Some(d) { clock += d }
+        if deltas[i] is .Some(d) {
+            clock += d
+            rows.push((first + i, .Some(clock)))
+        } else { rows.push((first + i, .None)) }
+    }
+    r.outcome(now_ms, rows)
+}
+
+/// What became of packets, by their index in rising order: when each arrived, in quarters of a millisecond on the
+/// receiver's clock, or that it did not.
+pub fn SendRate.outcome(mut r: SendRate, now_ms: u64, rows: Vec<(u64, Option<i64>)>) -> () {
+    if r.sent.is_empty() { return }
+    r.heard_ms = .Some(now_ms)
+    let arrived: u64 = 0
+    for (index, at_clock) in rows {
         if r.sent.is_empty() || index < r.sent[0].index || index >= r.next { continue }
         let at = index - r.sent[0].index
         if at >= r.sent.len() || r.sent[at].told { continue }
-        r.sent[at].told = true
         let one = r.sent[at]
-        if deltas[i] is .None {
-            lost += 1
+        let .Some(clock) = at_clock else {
+            if one.missing_ms is .Some(_) { continue }
+            r.sent[at].missing_ms = .Some(now_ms)
+            rate_probe_told(mut r, one, .None)
             continue
         }
+        r.sent[at].told = true
+        r.loss.packet(one.at_ms, one.bytes, true)
         arrived += 1
         r.acked.push(WideAcked { arrived_ms: clock / 4, bytes: one.bytes })
-        if one.probe > 0 && r.probe is .Some(q) && q.id == one.probe {
-            let p = q
-            if p.first is .None {
-                p.first = .Some(clock)
-                p.first_bytes = one.bytes
-            }
-            p.last = clock
-            p.got += one.bytes
-            r.probe = .Some(p)
-        }
+        rate_probe_told(mut r, one, .Some(clock))
         // A burst makes a queue on purpose, and is judged by itself.
-        if r.probe is .None && one.at_ms >= r.calm_ms { rate_group(mut r, one.at_ms, clock, now_ms) }
+        if r.probe is .None && one.at_ms >= r.calm_ms {
+            rate_floor(mut r, one.at_ms, clock.to_f64() / 4.0 - one.at_ms.to_f64())
+            rate_group(mut r, one.at_ms, clock, now_ms)
+        }
     }
+    let lost = rate_lost(mut r, now_ms)
     if !r.acked.is_empty() {
         let newest = r.acked[r.acked.len() - 1].arrived_ms
         r.acked.retain { a => a.arrived_ms + ACKED_MS.to_i64() >= newest }
@@ -324,11 +426,45 @@ pub fn SendRate.feedback(mut r: SendRate, now_ms: u64, base: u16, reference: u32
     rate_adjust(mut r, now_ms)
 }
 
+/// What became of a packet, for the burst it belongs to, if any.
+priv fn rate_probe_told(mut r: SendRate, one: WideSent, at_clock: Option<i64>) {
+    let .Some(p) = r.probe else { return }
+    if one.probe == 0 || p.id != one.probe { return }
+    match at_clock {
+        // It took its time on the line before it was lost, once something behind it arrives.
+        .None => if p.first is .Some(_) { p.gone += one.bytes }
+        .Some(clock) => {
+            if p.first is .None {
+                p.first = .Some(clock)
+                p.first_bytes = one.bytes
+            }
+            p.last = clock
+            p.got += one.bytes
+            p.passed += one.bytes + p.gone
+            p.gone = 0
+        }
+    }
+    r.probe = .Some(p)
+}
+
+/// How many packets were missing for so long now that they are lost.
+priv fn rate_lost(mut r: SendRate, now_ms: u64) -> u64 {
+    let lost: u64 = 0
+    for one in mut r.sent {
+        if one.told || now_ms < (one.missing_ms ?? now_ms) + LATE_MS { continue }
+        one.told = true
+        r.loss.packet(one.at_ms, one.bytes, false)
+        lost += 1
+    }
+    lost
+}
+
 /// A finished burst says at least how much fits, when it came through as fast as it was sent.
 priv fn rate_probed(mut r: SendRate, now_ms: u64) {
     let .Some(p) = r.probe else { return }
     if !p.whole && now_ms < p.begun_ms + 1_000 { return }
-    let done = p.got * 10 >= p.bytes * 8
+    // Loss by chance may take a part of it.
+    let done = p.got * 10 >= p.bytes * 7
     if !done && now_ms < p.begun_ms + 1_000 { return }
     r.probe = .None
     r.probed_ms = now_ms
@@ -346,16 +482,15 @@ priv fn rate_probed(mut r: SendRate, now_ms: u64) {
     }
     let came = std.num.max(p.last - from, 4).to_u64()
     let went = std.num.max(p.last_sent - p.first_sent, 1)
-    if !done || p.got <= p.first_bytes { r.probe_wait_ms = std.num.min(r.probe_wait_ms * 2, 8_000); return }
-    let in_bps = (p.got - p.first_bytes) * 8 * 4_000 / came
+    if !done || p.passed <= p.first_bytes { r.probe_wait_ms = std.num.min(r.probe_wait_ms * 2, 8_000); return }
+    let in_bps = (p.passed - p.first_bytes) * 8 * 4_000 / came
     // The last one left at the end of that time, as the first one came at the start of the other.
     let out_bps = (p.bytes - p.tail_bytes) * 8 * 1_000 / went
     let fits = std.num.min(in_bps, out_bps)
     // Squeezed: the line carries what came through and no more.
     if in_bps * 10 < out_bps * 9 { fits = in_bps * 95 / 100 }
     if fits > r.delay_bps && r.line != .Over {
-        r.delay_bps = std.num.min(fits, SEND_RATE_MOST_BPS)
-        r.loss_bps = std.num.max(r.loss_bps, r.delay_bps)
+        r.delay_bps = std.num.min(fits, r.limits.most_bps)
         r.probe_wait_ms = 1_000
         r.capacity_bps = .None
     } else { r.probe_wait_ms = std.num.min(r.probe_wait_ms * 2, 8_000) }
@@ -369,7 +504,7 @@ priv fn rate_adjust(mut r: SendRate, now_ms: u64) {
     if r.line == .Over && settled {
         let carried = acked ?? r.delay_bps
         r.capacity_bps = .Some(carried)
-        r.delay_bps = std.num.max(std.num.min(carried * 85 / 100, r.delay_bps), SEND_RATE_LEAST_BPS)
+        r.delay_bps = std.num.max(std.num.min(carried * 85 / 100, r.delay_bps), r.limits.least_bps)
         r.lowered_ms = .Some(now_ms)
         r.line = .Normal
         r.probe = .None
@@ -382,21 +517,9 @@ priv fn rate_adjust(mut r: SendRate, now_ms: u64) {
         let more = r.delay_bps + step * since / 1000
         // Nothing is known about rates far above what is being sent.
         if acked is .Some(a) { more = std.num.min(more, std.num.max(a * 3 / 2 + 10_000, r.delay_bps)) }
-        r.delay_bps = std.num.min(more, SEND_RATE_MOST_BPS)
+        r.delay_bps = std.num.min(more, r.limits.most_bps)
     }
-    let loss = r.loss_permille()
-    let told: u64 = 0
-    for t in r.told { told += t.arrived + t.lost }
-    // Few packets say nothing about a share.
-    if told < 20 { return }
-    if loss > 100 {
-        if settled {
-            r.loss_bps = std.num.max(std.num.min(r.loss_bps, r.delay_bps) * (2_000 - loss) / 2_000, SEND_RATE_LEAST_BPS)
-            r.lowered_ms = .Some(now_ms)
-        }
-    } else if loss < 20 {
-        r.loss_bps = std.num.min(std.num.max(r.loss_bps + r.loss_bps * 8 / 100 * since / 1000, r.delay_bps), SEND_RATE_MOST_BPS)
-    }
+    r.loss.judge(now_ms, r.delay_bps, acked)
 }
 
 /// The whole burst has left.
@@ -414,14 +537,15 @@ pub fn SendRate.tick(mut r: SendRate, now_ms: u64) -> () {
     if r.sent.is_empty() || r.sent[r.sent.len() - 1].at_ms < heard { return }
     if now_ms < heard + FEEDBACK_LOST_MS { return }
     r.heard_ms = .Some(now_ms)
-    r.delay_bps = std.num.max(r.bps() / 2, SEND_RATE_LEAST_BPS)
+    r.delay_bps = std.num.max(r.bps() / 2, r.limits.least_bps)
     r.lowered_ms = .Some(now_ms)
 }
 
 /// Bytes to send, and how fast, to learn whether `want_bps` fits. Stamp them as probes, and then call `probe_sent`.
 pub fn SendRate.wants_probe(mut r: SendRate, now_ms: u64, want_bps: u64) -> Option<(u64, u64)> {
     if !r.heard() || r.probe is .Some(_) || r.line != .Normal || now_ms < r.probed_ms + r.probe_wait_ms { return .None }
-    if r.bps() >= want_bps || r.loss_permille() > 20 { return .None }
+    // While loss sets the limit, more would only lose more.
+    if r.bps() >= want_bps || r.loss.limit_bps() is .Some(_) { return .None }
     r.probes += 1
     // No more than three times what is known to fit, so that a slow line is not flooded.
     let bps = std.num.min(want_bps * 11 / 10, std.num.max(r.bps() * 3, 600_000))

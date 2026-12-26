@@ -85,3 +85,34 @@ test "guest screen: the input a request opens is known, so one that was not gran
     assert guest_screen_asked(.Run { lobby: 1, command: .Allow { guest: 3, grant } }) == .Some(20)
     assert guest_screen_asked(.Run { lobby: 1, command: .Remove { guest: 3 } }) is .None
 }
+
+test "guest screen: over HTTPS it goes under its own number, and stopping it changes that" {
+    provide { std.sys.Clock.Test, GuestDice, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        provide { freemix.guest_media.GuestRtc.Off, freemix.web_access.ClientAddress.Shared, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let (link, seat) = gm_join(lobby, "Ana")?
+            let key = freemix.guest.MediaLinks.open(seat, freemix.guest.GuestLobby.ticket(link)?.token)?
+            let g = key.media.generation
+            let picture = gm_jpeg(90)?
+            // Not allowed: nothing is kept, and the page is told so.
+            let shut = server.call(gm_req("share", key.token, gm_stamped(1, 1, false, picture)))
+            assert shut.status == 200 && shut.body.len() == 16 && shut.body[1] & 16 == 0 && freemix.guest.MediaLinks.take_share(link.guest, g) is .None
+            gs_allow(lobby, link.guest, 20)?
+            let asked = server.call(gm_req("share", key.token, gm_stamped(1, 0, false, [])))
+            assert asked.status == 200 && asked.body[1] & 16 == 16 && asked.body[2] == 1
+            assert server.call(gm_req("share", key.token, gm_stamped(1, 1, false, picture))).status == 200
+            assert freemix.guest.MediaLinks.take_share(link.guest, g) == .Some(picture.clone())
+            gm_wait(1_000)
+            assert server.call(gm_req("share", key.token, gm_stamped(1, 1, false, picture))).status == 200
+            let cut = server.call(gm_req("share", key.token, gm_stamped(1, 1, true, [])))
+            assert cut.body[2] == 2 && freemix.guest.MediaLinks.take_share(link.guest, g) is .None
+            // Captured before that.
+            let late = server.call(gm_req("share", key.token, gm_stamped(1, 1, false, picture)))
+            assert late.status == 200 && freemix.guest.MediaLinks.take_share(link.guest, g) is .None
+            assert server.call(gm_req("share", seat, gm_stamped(1, 2, false, picture))).status == 409
+            gm_wait(1_000)
+            assert server.call(gm_req("share", key.token, gm_stamped(1, 2, false, [1u8, 2]))).status == 400
+        } }
+    } } }
+}

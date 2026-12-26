@@ -13,8 +13,10 @@ namespace freemix.network
 pub const WEBRTC_CONNECT_MS: u64 = 30_000
 pub const WEBRTC_REPORT_MS: u64 = 1_000
 pub const WEBRTC_HISTORY_PACKETS: u64 = 512
-/// Spacing of resends of one packet, and of keyframe requests sent or obeyed.
+/// Spacing of resends of one packet: a round trip, within these bounds.
 pub const WEBRTC_RESEND_MS: u64 = 20
+priv const WEBRTC_RESEND_MOST_MS: u64 = 200
+/// Of keyframe requests sent or obeyed.
 pub const WEBRTC_KEYFRAME_MS: u64 = 500
 /// With the header extension, SRTP, a TURN channel, UDP and IPv6 headers this stays under the 1280 bytes every IPv6 link carries.
 pub const WEBRTC_MAX_PAYLOAD_BYTES: u64 = 1180
@@ -73,6 +75,12 @@ priv const WEBRTC_MID_URI: str = "urn:ietf:params:rtp-hdrext:sdes:mid"
 priv const WEBRTC_WIDE_URI: str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
 /// Our resends (RFC 4588) have sources of their own, this far from the ones they repeat.
 priv const WEBRTC_RTX_SOURCES: u32 = 256
+/// Sound is sent once more in the next packet from this loss on, and twice more from the second; for a while after it was seen last.
+priv const WEBRTC_COPY_PERMILLE: [u64; 2] = [10, 40]
+priv const WEBRTC_COPY_MS: u64 = 10_000
+/// kbit/s a browser sends at least, all sections together. Its own estimate falls to 30 when packets come late and in
+/// another order, though the line is not full; below this no picture is worth sending. libwebrtc reads it.
+priv const WEBRTC_GUEST_LEAST_KBPS: u64 = 150
 priv const WEBRTC_CNAME: str = "freemix"
 
 @derive(Copy, Eq, Show)
@@ -135,6 +143,12 @@ pub struct WebrtcSessionStats {
     pub remote_loss: u8 = 0
     /// Of what we sent in the last second, in thousandths.
     pub sent_loss_permille: u64 = 0
+    /// Of the last four seconds, evened out.
+    pub steady_loss_permille: u64 = 0
+    /// Earlier packets that each sound packet carries along now.
+    pub sound_copies: u64 = 0
+    /// Copies of earlier sound in what the guest sent, needed or not.
+    pub copies_heard: u64 = 0
     pub round_trip_ms: Option<u64> = .None
 }
 
@@ -166,6 +180,9 @@ priv struct WebrtcTrack {
     history: RtpSendHistory
     repair_type: Option<u8>
     repair_sequence: u16 = 0
+    /// For sound that carries its last packets along, and those.
+    copy_type: Option<u8> = .None
+    before: Vec<RedPacket> = []
     /// Requests from the guest, and requests to it.
     wanted: RtpKeyframeGate
     asked: RtpKeyframeGate
@@ -189,6 +206,7 @@ pub struct WebrtcSession {
     priv wide: Option<u8>
     priv rate: SendRate
     priv arrivals: ArrivalLog
+    priv copies_until: u64
     /// What the caller would send if it fitted.
     priv want_bps: u64
     priv probe_left: u64
@@ -213,7 +231,6 @@ pub fn WebrtcSession.accept(
     let (usable, channel) = webrtc_without_channel(whole)
     let offered = WebrtcSdp.parse(usable)?
     let wide = webrtc_extension(usable, WEBRTC_WIDE_URI)
-    let repairs = webrtc_repair_types(usable)
     // The guest must open the handshake: this side has no DTLS client.
     if offered.media[0].setup == .Passive { fail WebrtcSdpError.InvalidAnswerSetup }
     if config.addresses.is_empty() || config.addresses.len() > WEBRTC_MAX_CANDIDATES_PER_SECTION { fail WebrtcSdpError.InvalidCandidate }
@@ -227,9 +244,25 @@ pub fn WebrtcSession.accept(
         video_direction: config.video_direction,
         max_video_bitrate_bps: config.max_video_bitrate_bps,
     }, secrets.session_id, 0)?
+    webrtc_own_addresses(mut answer, config.addresses)?
+    let mid_extension = webrtc_extension(usable, WEBRTC_MID_URI)
+    let (bundle, tracks) = webrtc_tracks(usable, answer, mid_extension, secrets)?
+    let text = webrtc_answer_text(answer.render(), tracks, mid_extension, wide, usable.contains("a=rtcp-rsize"))
+    if channel is .Some(mid) { text = webrtc_answer_channel(text, mid) }
+    WebrtcSession {
+        answer: text,
+        offered_at, ice: IceLiteAgent.new(secrets.ice, offered.ice().ufrag),
+        dtls: DtlsServer.new(move identity, offered.fingerprint(), move entropy),
+        dtls_peer: .None, contexts: [], bundle, tracks, receptions: [], wide, rate: SendRate.new(SendLimits { start_bps: WEBRTC_START_BPS }), arrivals: ArrivalLog.new(), copies_until: 0, want_bps: 0,
+        probe_left: 0, probe_bps: 0, probe_from: 0, probe_sent: 0, tell: if channel is .Some(_) { [TellLine.new(secrets.first_ssrc ^ 0x5bd1_e995)] } else { [] }, unix_ms_at_zero: config.unix_ms_at_zero,
+        give_up_at: now_ms + WEBRTC_CONNECT_MS, heard_ms: now_ms, report_at: 0, ended: .None, stats: WebrtcSessionStats {},
+    }
+}
+
+priv fn webrtc_own_addresses(mut answer: WebrtcSdp, addresses: Vec<WebrtcHostAddress>) -> () fails { WebrtcSdpError } {
     // The bundle has one transport, described by its first section.
-    for i in 0..config.addresses.len() {
-        let host = config.addresses[i]
+    for i in 0..addresses.len() {
+        let host = addresses[i]
         webrtc_validate_address(host.address)?
         if host.port == 0 { fail WebrtcSdpError.InvalidCandidate }
         answer.media[0].candidates.push(WebrtcSdpCandidate {
@@ -238,34 +271,30 @@ pub fn WebrtcSession.accept(
         })
     }
     answer.media[0].end_of_candidates = true
-    let mid_extension = webrtc_extension(usable, WEBRTC_MID_URI)
+}
+
+priv fn webrtc_tracks(offer: str, answer: WebrtcSdp, mid_extension: Option<u8>, secrets: WebrtcSessionSecrets) -> (RtpBundle, Vec<WebrtcTrack>) fails { WebrtcSdpError } {
+    let repairs = webrtc_second_types(offer, "rtx/90000")
+    let copied = webrtc_second_types(offer, "red/48000/2")
     let bundle = RtpBundle.new(mid_extension)
     let tracks: Vec<WebrtcTrack> = []
     for i in 0..answer.media.len() {
         let section = answer.media[i]
         let types: Vec<u8> = []
         for c in section.codecs { types.push(c.payload_type) }
-        let repair_type: Option<u8> = .None
-        for r in repairs { if r.0 == i && r.1 == types[0] { repair_type = .Some(r.2) } }
+        let repair_type = webrtc_second_of(repairs, i, types[0])
         if repair_type is .Some(t) { types.push(t) }
+        let copy_type = webrtc_second_of(copied, i, types[0])
+        if copy_type is .Some(t) { types.push(t) }
         let history = try { bundle.section(section.mid, types)?; RtpSendHistory.new(WEBRTC_HISTORY_PACKETS)? } catch { _ => fail WebrtcSdpError.InvalidMediaLine }
         tracks.push(WebrtcTrack {
             mid: section.mid.clone(), codec: section.codecs[0].name, sends: section.direction.sends(), receives: section.direction.receives(), types,
             clock_rate: section.codecs[0].name.clock_rate(), ssrc: secrets.first_ssrc + i.to_u32(), sequence: secrets.first_sequence,
-            packets: 0, octets: 0, last_timestamp: 0, last_ms: 0, history, repair_type, wanted: RtpKeyframeGate.new(WEBRTC_KEYFRAME_MS),
+            packets: 0, octets: 0, last_timestamp: 0, last_ms: 0, history, repair_type, copy_type, wanted: RtpKeyframeGate.new(WEBRTC_KEYFRAME_MS),
             asked: RtpKeyframeGate.new(WEBRTC_KEYFRAME_MS), remote: .None,
         })
     }
-    let text = webrtc_answer_text(answer.render(), tracks, mid_extension, wide, usable.contains("a=rtcp-rsize"))
-    if channel is .Some(mid) { text = webrtc_answer_channel(text, mid) }
-    WebrtcSession {
-        answer: text,
-        offered_at, ice: IceLiteAgent.new(secrets.ice, offered.ice().ufrag),
-        dtls: DtlsServer.new(move identity, offered.fingerprint(), move entropy),
-        dtls_peer: .None, contexts: [], bundle, tracks, receptions: [], wide, rate: SendRate.new(WEBRTC_START_BPS), arrivals: ArrivalLog.new(), want_bps: 0,
-        probe_left: 0, probe_bps: 0, probe_from: 0, probe_sent: 0, tell: if channel is .Some(_) { [TellLine.new(secrets.first_ssrc ^ 0x5bd1_e995)] } else { [] }, unix_ms_at_zero: config.unix_ms_at_zero,
-        give_up_at: now_ms + WEBRTC_CONNECT_MS, heard_ms: now_ms, report_at: 0, ended: .None, stats: WebrtcSessionStats {},
-    }
+    (move bundle, move tracks)
 }
 
 /// `WebrtcSdp` knows sound and pictures. A data channel (RFC 8841) comes last in every browser's offer; it is
@@ -314,11 +343,16 @@ priv fn webrtc_answer_channel(answer: str, mid: str) -> str {
 priv fn webrtc_answer_text(plain: str, tracks: Vec<WebrtcTrack>, mid_extension: Option<u8>, wide: Option<u8>, short_reports: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(plain.len() + 1024)
     let section: u64 = 0
-    for line in plain.split("\r\n") {
-        if line.is_empty() { continue }
+    for raw in plain.split("\r\n") {
+        if raw.is_empty() { continue }
+        let line = raw
+        if section > 0 && tracks[section - 1].codec != .Opus && line.starts_with("a=fmtp:${tracks[section - 1].types[0]} ") { line = "${raw};x-google-min-bitrate=${WEBRTC_GUEST_LEAST_KBPS}" }
         // RFC 8839 §5.3.
         if line == "a=ice-options:trickle" && section == 0 { out.push_str("a=ice-lite\r\n") }
-        out.push_str(line)
+        if line.starts_with("m=") && tracks[section].copy_type is .Some(t) {
+            // Named first: a browser then sends its own sound this way too.
+            out.push_str(line.replace("RTP/SAVPF ", "RTP/SAVPF ${t} "))
+        } else { out.push_str(line) }
         if line.starts_with("m=") {
             section += 1
             if tracks[section - 1].repair_type is .Some(t) { out.push_str(" ${t}") }
@@ -330,16 +364,24 @@ priv fn webrtc_answer_text(plain: str, tracks: Vec<WebrtcTrack>, mid_extension: 
         // The guest's packets say which section they are for, once this is agreed (RFC 8843 §9.2).
         if mid_extension is .Some(id) { out.push_str("a=extmap:${id} ${WEBRTC_MID_URI}\r\n") }
         if wide is .Some(id) { out.push_str("a=extmap:${id} ${WEBRTC_WIDE_URI}\r\n") }
-        if t.repair_type is .Some(r) { out.push_str("a=rtpmap:${r} rtx/${t.clock_rate}\r\na=fmtp:${r} apt=${t.types[0]}\r\n") }
-        if !t.sends { continue }
-        // RFC 5576. Two video sections share their payload types, so a browser cannot tell from those
-        // where our packets belong, and drops them all.
-        out.push_str("a=msid:studio ${t.mid}\r\n")
-        if t.repair_type is .Some(_) { out.push_str("a=ssrc-group:FID ${t.ssrc} ${t.ssrc + WEBRTC_RTX_SOURCES}\r\n") }
-        out.push_str("a=ssrc:${t.ssrc} cname:${WEBRTC_CNAME}\r\n")
-        if t.repair_type is .Some(_) { out.push_str("a=ssrc:${t.ssrc + WEBRTC_RTX_SOURCES} cname:${WEBRTC_CNAME}\r\n") }
+        webrtc_answer_track(plain, t, mut out)
     }
     out.to_str() ?? ""
+}
+
+/// The second payload types of a section, and what names our packets there.
+priv fn webrtc_answer_track(plain: str, t: WebrtcTrack, mut out: std.bytes.Bytes) {
+    if t.repair_type is .Some(r) { out.push_str("a=rtpmap:${r} rtx/${t.clock_rate}\r\na=fmtp:${r} apt=${t.types[0]}\r\n") }
+    if t.copy_type is .Some(c) { out.push_str("a=rtpmap:${c} red/48000/2\r\na=fmtp:${c} ${t.types[0]}/${t.types[0]}\r\n") }
+    if t.copy_type is .Some(c) && plain.contains("a=rtcp-fb:${t.types[0]} nack\r\n") { out.push_str("a=rtcp-fb:${c} nack\r\n") }
+    if t.codec != .Opus && !plain.contains("a=fmtp:${t.types[0]} ") { out.push_str("a=fmtp:${t.types[0]} x-google-min-bitrate=${WEBRTC_GUEST_LEAST_KBPS}\r\n") }
+    if !t.sends { return }
+    // RFC 5576. Two video sections share their payload types, so a browser cannot tell from those
+    // where our packets belong, and drops them all.
+    out.push_str("a=msid:studio ${t.mid}\r\n")
+    if t.repair_type is .Some(_) { out.push_str("a=ssrc-group:FID ${t.ssrc} ${t.ssrc + WEBRTC_RTX_SOURCES}\r\n") }
+    out.push_str("a=ssrc:${t.ssrc} cname:${WEBRTC_CNAME}\r\n")
+    if t.repair_type is .Some(_) { out.push_str("a=ssrc:${t.ssrc + WEBRTC_RTX_SOURCES} cname:${WEBRTC_CNAME}\r\n") }
 }
 
 /// The number of a header extension, when every section of the offer has it under the same one.
@@ -360,8 +402,9 @@ priv fn webrtc_extension(offer: str, uri: str) -> Option<u8> {
     if id == 0 || named != sections { .None } else { .Some(id.to_u8()) }
 }
 
-/// Section, payload type, and the type under which packets of it are sent again (RFC 4588 §8.6).
-priv fn webrtc_repair_types(offer: str) -> Vec<(u64, u8, u8)> {
+/// Section, payload type, and the second type that belongs to it: `rtx/90000`, under which packets are sent again
+/// (RFC 4588 §8.6), or `red/48000/2`, for packets that hold several of it (RFC 2198 §5).
+priv fn webrtc_second_types(offer: str, kind: str) -> Vec<(u64, u8, u8)> {
     let out: Vec<(u64, u8, u8)> = []
     let sections: u64 = 0
     let named: Vec<u64> = []
@@ -371,19 +414,27 @@ priv fn webrtc_repair_types(offer: str) -> Vec<(u64, u8, u8)> {
             sections += 1
             named = []
         }
-        if line.starts_with("a=rtpmap:") && line.ends_with(" rtx/90000") {
-            named.push(std.num.parse_u64(freemix.types.text_between(line, 9, line.len() - 10)) catch { _ => continue })
-        }
+        if line.starts_with("a=rtpmap:") && line.ends_with(" ${kind}") { named.push(webrtc_type(line[9..line.len() - kind.len() - 1])) }
         if !line.starts_with("a=fmtp:") || sections == 0 { continue }
         let rest = line[7..].clone()
-        let words = rest.split(" apt=")
-        if words.len() != 2 { continue }
-        let repair = std.num.parse_u64(words[0]) catch { _ => continue }
-        let of = std.num.parse_u64(words[1].split(";")[0]) catch { _ => continue }
-        if repair > 127 || of > 127 || !named.contains(repair) || out.len() >= 64 { continue }
-        out.push((sections - 1, of.to_u8(), repair.to_u8()))
+        let words = rest.split(" ")
+        if words.len() < 2 { continue }
+        // `apt=96;rtx-time=3000`, or `111/111`.
+        let second = webrtc_type(words[0])
+        let of = webrtc_type(words[1].replace("apt=", "").split(";")[0].split("/")[0])
+        if second > 127 || of > 127 || !named.contains(second) || out.len() >= 64 { continue }
+        out.push((sections - 1, of.to_u8(), second.to_u8()))
     }
     out
+}
+
+/// A payload type, or a number that is none.
+priv fn webrtc_type(text: str) -> u64 { std.num.parse_u64(text) ?? 999 }
+
+priv fn webrtc_second_of(all: Vec<(u64, u8, u8)>, section: u64, first: u8) -> Option<u8> {
+    let found: Option<u8> = .None
+    for x in all { if x.0 == section && x.1 == first { found = .Some(x.2) } }
+    found
 }
 
 /// Leaves out candidates this side cannot use, as RFC 8839 §5.1 asks, instead of refusing the offer:
@@ -513,6 +564,7 @@ pub fn WebrtcSession.tick(mut s: WebrtcSession, now_ms: u64) -> WebrtcSessionOut
     for i in 0..s.tell.len() { if s.tell[i].tick(now_ms) is .Some(again) { s.carry(now_ms, again, mut out.sends) } }
     s.rate.tick(now_ms)
     s.measure()
+    s.copies(now_ms)
     let remote: u32 = 0
     for t in s.tracks { if t.remote is .Some(ssrc) { remote = ssrc } }
     if s.wide is .Some(_) && s.arrivals.take(now_ms, s.tracks[0].ssrc, remote) is .Some(told) { s.send_control(now_ms, [told], mut out) }
@@ -604,15 +656,7 @@ priv fn WebrtcSession.media(mut s: WebrtcSession, now_ms: u64, bytes: [u8], mut 
     for i in 0..s.tracks.len() {
         if s.tracks[i].mid != mid { continue }
         if s.tracks[i].receives && s.tracks[i].repair_type is .Some(t) && t == packet.payload_type {
-            s.stats.received += 1
-            // Nothing in it: it only measured the line. Without a source there is nothing it could repeat.
-            let .Some(ssrc) = s.tracks[i].remote else { return true }
-            if packet.payload.len() <= 2 { return true }
-            s.stats.repaired += 1
-            out.events.push(.Media { mid, packet: RtpPacket {
-                marker: packet.marker, payload_type: s.tracks[i].types[0], sequence: std.bytes.load_u16_be(packet.payload.view_of(), 0),
-                timestamp: packet.timestamp, ssrc, csrc: [], extension: .None, payload: packet.payload.view_of()[2..].to_vec(),
-            } })
+            s.repaired(i, move mid, packet, mut out)
             return true
         }
         if !s.tracks[i].receives || !(s.tracks[i].types.any { t => t == packet.payload_type }) { return false }
@@ -625,10 +669,42 @@ priv fn WebrtcSession.media(mut s: WebrtcSession, now_ms: u64, bytes: [u8], mut 
         }
         s.receptions[at].packet(now_ms, packet.sequence, packet.timestamp)
         s.stats.received += 1
+        if s.tracks[i].copy_type == .Some(packet.payload_type) {
+            return s.copied(i, mid, packet, mut out)
+        }
         out.events.push(.Media { mid, packet })
         return true
     }
     false
+}
+
+/// A packet of section `i` that was sent again.
+priv fn WebrtcSession.repaired(mut s: WebrtcSession, i: u64, move mid: str, packet: RtpPacket, mut out: WebrtcSessionOutput) {
+    s.stats.received += 1
+    // Nothing in it: it only measured the line. Without a source there is nothing it could repeat.
+    let .Some(ssrc) = s.tracks[i].remote else { return }
+    if packet.payload.len() <= 2 { return }
+    s.stats.repaired += 1
+    out.events.push(.Media { mid, packet: RtpPacket {
+        marker: packet.marker, payload_type: s.tracks[i].types[0], sequence: std.bytes.load_u16_be(packet.payload.view_of(), 0),
+        timestamp: packet.timestamp, ssrc, csrc: [], extension: .None, payload: packet.payload.view_of()[2..].to_vec(),
+    } })
+}
+
+/// A packet of section `i` with several of sound in it.
+priv fn WebrtcSession.copied(mut s: WebrtcSession, i: u64, mid: str, packet: RtpPacket, mut out: WebrtcSessionOutput) -> bool {
+    let .Some(parts) = red_split(s.tracks[i].types[0], packet.timestamp, packet.payload.view_of()) else { return false }
+    for k in 0..parts.len() {
+        if parts[k].payload.is_empty() { continue }
+        // Each copy is the packet that many before this one; the jitter buffer leaves out what it has.
+        let back = (parts.len() - 1 - k).to_u16()
+        if back > 0 { s.stats.copies_heard += 1 }
+        out.events.push(.Media { mid: mid.clone(), packet: RtpPacket {
+            marker: packet.marker && back == 0, payload_type: s.tracks[i].types[0], sequence: packet.sequence.wrapping_sub(back),
+            timestamp: parts[k].timestamp, ssrc: packet.ssrc, csrc: [], extension: .None, payload: parts[k].payload.clone(),
+        } })
+    }
+    true
 }
 
 priv fn WebrtcSession.control(mut s: WebrtcSession, now_ms: u64, bytes: [u8], mut out: WebrtcSessionOutput) -> bool {
@@ -650,7 +726,7 @@ priv fn WebrtcSession.control(mut s: WebrtcSession, now_ms: u64, bytes: [u8], mu
                 for i in 0..s.tracks.len() {
                     if s.tracks[i].ssrc != media { continue }
                     s.stats.nacks_heard += lost.len()
-                    let found = s.tracks[i].history.answer(now_ms, WEBRTC_RESEND_MS, lost)
+                    let found = s.tracks[i].history.answer(now_ms, std.num.max(WEBRTC_RESEND_MS, std.num.min(s.stats.round_trip_ms ?? 0, WEBRTC_RESEND_MOST_MS) * 3 / 4), lost)
                     for again in found {
                         s.stats.resent += 1
                         if s.tracks[i].repair_type is .None {
@@ -712,10 +788,11 @@ pub fn WebrtcSession.send(mut s: WebrtcSession, now_ms: u64, mid: str, payload_t
     let .Some(to) = s.ice.send_target(now_ms) else { return .None }
     for i in 0..s.tracks.len() {
         if s.tracks[i].mid != mid { continue }
-        if !s.tracks[i].sends || !(s.tracks[i].types.any { t => t == payload_type }) || s.tracks[i].repair_type == .Some(payload_type) { return .None }
+        if !s.tracks[i].sends || !(s.tracks[i].types.any { t => t == payload_type }) || s.tracks[i].repair_type == .Some(payload_type) || s.tracks[i].copy_type == .Some(payload_type) { return .None }
         let sequence = s.tracks[i].sequence
+        let (kind, body) = s.with_copies(i, payload_type, timestamp, payload)
         let packet = RtpPacket {
-            marker, payload_type, sequence, timestamp, ssrc: s.tracks[i].ssrc, csrc: [], extension: .None, payload: payload.to_vec(),
+            marker, payload_type: kind, sequence, timestamp, ssrc: s.tracks[i].ssrc, csrc: [], extension: .None, payload: move body,
         }
         let plain: Vec<u8> = if s.tracks[i].repair_type is .Some(_) { try { packet.build()? } catch { _ => [] } } else { [] }
         let .Some(bytes) = s.seal(now_ms, move packet, false) else { return .None }
@@ -724,11 +801,23 @@ pub fn WebrtcSession.send(mut s: WebrtcSession, now_ms: u64, mid: str, payload_t
         s.tracks[i].octets += payload.len
         s.tracks[i].last_timestamp = timestamp
         s.tracks[i].last_ms = now_ms
-        s.tracks[i].history.store(sequence, if s.tracks[i].repair_type is .None { bytes.clone() } else { plain })
+        s.tracks[i].history.store(now_ms, sequence, if s.tracks[i].repair_type is .None { bytes.clone() } else { plain })
         s.stats.sent += 1
         return .Some(WebrtcSend { to, bytes })
     }
     .None
+}
+
+/// Sound with its last packets, on a line that needs it; everything else as it is.
+priv fn WebrtcSession.with_copies(mut s: WebrtcSession, i: u64, payload_type: u8, timestamp: u32, payload: [u8]) -> (u8, Vec<u8>) {
+    let .Some(kind) = s.tracks[i].copy_type else { return (payload_type, payload.to_vec()) }
+    let now = RedPacket { timestamp, payload: payload.to_vec() }
+    let many = std.num.min(s.stats.sound_copies, s.tracks[i].before.len())
+    let from = s.tracks[i].before.len() - many
+    let out = if many == 0 { (payload_type, payload.to_vec()) } else { (kind, red_payload(payload_type, s.tracks[i].before.view_of()[from..], now, WEBRTC_MAX_PAYLOAD_BYTES)) }
+    s.tracks[i].before.push(now)
+    if s.tracks[i].before.len() > RED_MOST_COPIES { s.tracks[i].before.drop_front(1) }
+    out
 }
 
 /// Numbers a packet for the guest's transport-wide feedback, and protects it.
@@ -765,10 +854,24 @@ priv fn WebrtcSession.repeat(mut s: WebrtcSession, now_ms: u64, i: u64, plain: [
 /// of repeated packets find out whether it takes more.
 pub fn WebrtcSession.aim(mut s: WebrtcSession, want_bps: u64) -> () { s.want_bps = want_bps }
 
+/// How often sound is said again. It costs 100 kbit/s each time, so only on a line that loses packets.
+priv fn WebrtcSession.copies(mut s: WebrtcSession, now_ms: u64) -> () {
+    let loss = s.stats.steady_loss_permille
+    let want: u64 = if loss >= WEBRTC_COPY_PERMILLE[1] { 2 } else if loss >= WEBRTC_COPY_PERMILLE[0] { 1 } else { 0 }
+    if want >= s.stats.sound_copies {
+        s.stats.sound_copies = want
+        s.copies_until = now_ms + WEBRTC_COPY_MS
+    } else if now_ms >= s.copies_until { s.stats.sound_copies = want }
+}
+
+/// Sound that was sent is not said again: the guest may no longer hear it.
+pub fn WebrtcSession.forget(mut s: WebrtcSession, mid: str) -> () { for t in mut s.tracks { if t.mid == mid { t.before = [] } } }
+
 priv fn WebrtcSession.measure(mut s: WebrtcSession) -> () {
     if !s.rate.heard() { return }
     s.stats.bandwidth_bps = .Some(s.rate.bps())
     s.stats.sent_loss_permille = s.rate.loss_permille()
+    s.stats.steady_loss_permille = s.rate.loss_steady()
 }
 
 priv fn WebrtcSession.probe(mut s: WebrtcSession, now_ms: u64, mut out: WebrtcSessionOutput) -> () {

@@ -1,8 +1,8 @@
 /// From a guest's RTP to 48 kHz mono PCM and pictures.
 namespace freemix.guest_media
 
-/// How long a gap may hold back what follows it.
-priv const VOICE_WAIT_MS: u64 = 60
+/// How long a gap may hold back what follows it. The show has 120 ms of voice in reserve, so a repeat may take most of that.
+priv const VOICE_WAIT_MS: u64 = 90
 priv const PICTURE_WAIT_MS: u64 = 250
 /// For one who sends nothing twice: only as long as packets overtake each other.
 priv const PICTURE_ORDER_MS: u64 = 60
@@ -81,6 +81,8 @@ pub fn VoiceIn.pump(mut v: VoiceIn, now_ms: u64) -> () needs { freemix.process.P
     v.codec.out.drop_front(whole * 2)
     if v.samples.len() > MAX_VOICE_SAMPLES { v.samples.drop_front(v.samples.len() - MAX_VOICE_SAMPLES) }
 }
+
+pub fn VoiceIn.missing(mut v: VoiceIn, now_ms: u64) -> Vec<u16> { v.jitter.nacks(now_ms, NACK_EVERY_MS, NACK_MOST) }
 
 /// Forgets everything received and not yet taken.
 pub fn VoiceIn.flush(mut v: VoiceIn) -> () needs { freemix.process.Processes } {

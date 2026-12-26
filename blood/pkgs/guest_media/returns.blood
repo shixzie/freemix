@@ -17,14 +17,18 @@ pub struct ReturnStep {
     pub bitrate_bps: u64
 }
 
-priv const RETURN_LADDER: [ReturnStep; 6] = [
-    ReturnStep { long: 320, short: 180, rate: 15, bitrate_bps: 200_000 },
+priv const RETURN_LADDER: [ReturnStep; 7] = [
+    // Fewer pictures only where even the smallest does not fit at 30.
+    ReturnStep { long: 320, short: 180, rate: 15, bitrate_bps: 110_000 },
+    ReturnStep { long: 320, short: 180, rate: 30, bitrate_bps: 220_000 },
     ReturnStep { long: 640, short: 360, rate: 30, bitrate_bps: 500_000 },
     ReturnStep { long: 960, short: 540, rate: 30, bitrate_bps: 900_000 },
     ReturnStep { long: 1280, short: 720, rate: 30, bitrate_bps: 1_500_000 },
     ReturnStep { long: 1280, short: 720, rate: 30, bitrate_bps: 2_500_000 },
     ReturnStep { long: 1920, short: 1080, rate: 30, bitrate_bps: 4_000_000 },
 ]
+/// Everybody begins with 360 lines.
+priv const RETURN_FIRST: u64 = 2
 /// For a telephone that can take none of these: H.264 level 1.1, and level 1.
 priv const RETURN_LEAST: [ReturnStep; 2] = [
     ReturnStep { long: 320, short: 180, rate: 10, bitrate_bps: 150_000 },
@@ -568,6 +572,8 @@ pub fn ReturnSeat.within(mut s: ReturnSeat, blocks: u64, blocks_per_s: u64, bps:
 priv const RETURN_JUDGE_MS: u64 = 100
 /// Sound, reports and headers beside the picture.
 priv const RETURN_BESIDE_BPS: u64 = 120_000
+/// And for each time that sound is said again.
+priv const RETURN_COPY_BPS: u64 = 100_000
 
 /// The ladder as the bandwidth controller takes it.
 priv fn return_control(ladder: Vec<ReturnStep>, first: u64) -> Option<freemix.network.WebrtcBandwidthController> {
@@ -591,7 +597,7 @@ priv fn return_blocks(step: ReturnStep, canvas: (u64, u64)) -> u64 {
 }
 
 /// Judges the line, and says how much more than now this guest would use.
-pub fn ReturnSeat.judge(mut s: ReturnSeat, now_ms: u64, canvas: (u64, u64), line_bps: Option<u64>, loss_permille: u64) -> u64 {
+pub fn ReturnSeat.judge(mut s: ReturnSeat, now_ms: u64, canvas: (u64, u64), line_bps: Option<u64>, loss_permille: u64, copies: u64 = 0) -> u64 {
     if canvas.0 == 0 || canvas.1 == 0 { return 0 }
     let ladder = return_ladder(canvas.0, canvas.1)
     if s.most is .Some((blocks, per_s, bps)) {
@@ -606,14 +612,17 @@ pub fn ReturnSeat.judge(mut s: ReturnSeat, now_ms: u64, canvas: (u64, u64), line
     }
     if ladder != s.ladder {
         s.ladder = ladder
-        s.fits = std.num.min(1, s.ladder.len() - 1)
+        s.fits = std.num.min(RETURN_FIRST, s.ladder.len() - 1)
         s.control = return_control(s.ladder, s.fits)
     }
     if line_bps is .Some(bps) && now_ms >= s.judged_ms + RETURN_JUDGE_MS && s.control is .Some(control) {
         let c = control.clone()
         s.judged_ms = now_ms
         let estimate = freemix.network.WebrtcBandwidthEstimate {
-            at_ms: now_ms, source: .Twcc, bitrate_bps: bps.saturating_sub(RETURN_BESIDE_BPS), loss_permille: std.num.min(loss_permille, 1000).to_u16(),
+            at_ms: now_ms, source: .Twcc,
+            // What is lost is sent again, and takes its part of the line. How much loss the line stands, the sender's
+            // estimate has judged already.
+            bitrate_bps: bps.saturating_sub(RETURN_BESIDE_BPS + copies * RETURN_COPY_BPS) * (1_000 - std.num.min(loss_permille, 500)) / 1_000, loss_permille: 0,
         }
         if (try c.on_estimate(estimate)) is .Ok(d) { s.fits = d.rung }
         s.control = .Some(c.clone())

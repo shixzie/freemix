@@ -6,7 +6,10 @@ namespace freemix.network
 pub const RTP_MAX_JITTER_PACKETS: u64 = 1024
 /// Requests for one lost packet before it is left to the gap timer.
 pub const RTP_MAX_NACKS: u64 = 8
-pub const RTP_MAX_RESENDS: u64 = 3
+/// A browser asks up to 100 times, once a round trip. With one packet in ten lost, three answers left a hole every few seconds.
+pub const RTP_MAX_RESENDS: u64 = 10
+/// Older than this it comes too late to be shown.
+pub const RTP_RESEND_WITHIN_MS: u64 = 1_000
 
 /// Reception statistics of one source.
 @derive(Copy, Eq, Show)
@@ -235,6 +238,7 @@ pub fn RtpJitterBuffer.nacks(mut b: RtpJitterBuffer, now_ms: u64, every_ms: u64,
 priv struct RtpSent {
     sequence: u16
     bytes: Vec<u8>
+    sent_ms: u64
     resent: u64
     resent_ms: u64
 }
@@ -251,8 +255,8 @@ pub fn RtpSendHistory.new(capacity: u64) -> RtpSendHistory fails { RtpError } {
     RtpSendHistory { capacity, sent: [], at: 0 }
 }
 
-pub fn RtpSendHistory.store(mut h: RtpSendHistory, sequence: u16, bytes: Vec<u8>) -> () {
-    let entry = RtpSent { sequence, bytes: bytes.clone(), resent: 0, resent_ms: 0 }
+pub fn RtpSendHistory.store(mut h: RtpSendHistory, now_ms: u64, sequence: u16, bytes: Vec<u8>) -> () {
+    let entry = RtpSent { sequence, bytes: bytes.clone(), sent_ms: now_ms, resent: 0, resent_ms: 0 }
     if h.sent.len() < h.capacity {
         h.sent.push(entry)
         return
@@ -269,8 +273,8 @@ pub fn RtpSendHistory.latest(h: RtpSendHistory, back: u64) -> Option<Vec<u8>> {
     .Some(h.sent[(h.at + n - 1 - back) % n].bytes.clone())
 }
 
-/// Packets to resend for a NACK. One packet goes out at most `RTP_MAX_RESENDS` times and not twice
-/// within `every_ms`, so a peer cannot turn small NACKs into a flood.
+/// Packets to resend for a NACK. One packet goes out at most `RTP_MAX_RESENDS` times, not twice within
+/// `every_ms`, and not after `RTP_RESEND_WITHIN_MS`, so a peer cannot turn small NACKs into a flood.
 pub fn RtpSendHistory.answer(mut h: RtpSendHistory, now_ms: u64, every_ms: u64, lost: Vec<u16>) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
     for want in lost {
@@ -279,7 +283,7 @@ pub fn RtpSendHistory.answer(mut h: RtpSendHistory, now_ms: u64, every_ms: u64, 
             if h.sent[i].sequence == want {
                 let resent = h.sent[i].resent
                 let since = if now_ms > h.sent[i].resent_ms { now_ms - h.sent[i].resent_ms } else { 0 }
-                if resent < RTP_MAX_RESENDS && (resent == 0 || since >= every_ms) {
+                if resent < RTP_MAX_RESENDS && now_ms <= h.sent[i].sent_ms + RTP_RESEND_WITHIN_MS && (resent == 0 || since >= every_ms) {
                     h.sent[i].resent = resent + 1
                     h.sent[i].resent_ms = now_ms
                     out.push(h.sent[i].bytes.clone())

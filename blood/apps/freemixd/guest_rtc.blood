@@ -84,7 +84,7 @@ priv fn open_guest_rtc(launch: GuestLaunch) -> i32 needs { std.sys.Net, std.sys.
     if launch.turn is .Some(_) && guest_turn_account() is .None {
         fail WebError { message: "${GUEST_RTC_TURN_OPTION} needs FREEMIX_GUEST_TURN_SECRET, or FREEMIX_GUEST_TURN_USER and FREEMIX_GUEST_TURN_PASSWORD" }
     }
-    let fd = std.sys.bind_udp(at) catch { _ => fail WebError { message: "could not bind ${GUEST_RTC_OPTION} ${text}" } }
+    let fd = std.sys.bind_udp(at) catch { e => fail WebError { message: "could not bind ${GUEST_RTC_OPTION} ${text}: ${e.kind.message()}" } }
     if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
         std.sys.Net.close_quiet(move fd)
         fail WebError { message: "could not set up ${GUEST_RTC_OPTION}" }

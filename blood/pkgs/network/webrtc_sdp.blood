@@ -398,7 +398,7 @@ pub fn WebrtcCodecPreference.opus() -> WebrtcCodecPreference {
     WebrtcCodecPreference {
         name: .Opus,
         fmtp: [WebrtcFmtpParam.new("minptime", "10"), WebrtcFmtpParam.new("useinbandfec", "1")],
-        feedback: [.TransportCc],
+        feedback: [.TransportCc, .Nack],
     }
 }
 

@@ -54,7 +54,7 @@ priv fn guest_gate_key(path: str) -> Option<GuestGateKey> {
     match path {
         "/v1/guest/claim" | "/v1/guest/media/close" => .Some(.Open),
         "/v1/guest/link" | "/v1/guest/poll" | "/v1/guest/act" | "/v1/guest/media" | "/v1/guest/media/open" => .Some(.Seat),
-        "/v1/guest/media/sound" | "/v1/guest/media/picture" => .Some(.Media),
+        "/v1/guest/media/sound" | "/v1/guest/media/picture" | "/v1/guest/media/share" => .Some(.Media),
         // The key of the same connection, with a small JSON body.
         "/v1/guest/media/rtc" | "/v1/guest/media/rtc/servers" | "/v1/guest/media/rtc/state" => .Some(.Call),
         _ => .None,

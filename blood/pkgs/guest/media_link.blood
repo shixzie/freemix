@@ -283,6 +283,7 @@ priv fn media_picture(mut row: MediaRow, seq: u64, term: Option<u64>, jpeg: [u8]
 
 priv fn media_share(mut row: MediaRow, term: u64, jpeg: [u8], now: u64) fails { LobbyRefusal } {
     if !row.share_limit.try_acquire(now) { fail LobbyRefusal.RateLimited }
+    if jpeg.is_empty() { return }
     if row.media.share_in is .None || term != row.media.share_term {
         row.refused += 1
         return
@@ -348,8 +349,11 @@ pub shareable service MediaLinks default MediaLinks.Off {
     /// just now, so its term is the present one.
     fn sound(token: str, seq: u64, samples: Vec<f32>) -> MediaSound fails { LobbyRefusal }
     fn picture(token: str, seq: u64, jpeg: Vec<u8>) -> MediaPicture fails { LobbyRefusal }
-    /// One picture of the guest's shared screen, taken under `term`. It does not keep the link alive.
+    /// One picture of the guest's shared screen, taken under `term`, or none to ask how things stand. It does
+    /// not keep the link alive.
     fn receive_share(token: str, term: u64, jpeg: Vec<u8>) -> LobbyMedia fails { LobbyRefusal }
+    /// The same as a request says it, which may also withdraw the screen. Its `seq` counts for nothing.
+    fn ask_share(token: str, stamp: MediaStamp, jpeg: Vec<u8>) -> LobbyMedia fails { LobbyRefusal }
     fn close(token: str)
     /// Whether a key opens anything, without using it. A request with another
     /// one can be refused before its body is read. The other calls check again.
@@ -387,6 +391,7 @@ pub layer MediaLinks.Off: MediaLinks {
     fn sound(_token: str, _seq: u64, _samples: Vec<f32>) -> MediaSound fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn picture(_token: str, _seq: u64, _jpeg: Vec<u8>) -> MediaPicture fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn receive_share(_token: str, _term: u64, _jpeg: Vec<u8>) -> LobbyMedia fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
+    fn ask_share(_token: str, _stamp: MediaStamp, _jpeg: Vec<u8>) -> LobbyMedia fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn close(_token: str) {}
     /// So that the routes themselves say that there are no guests.
     fn known(_token: str) -> bool { true }
@@ -521,6 +526,18 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         state.with { mut s =>
             let i = media_need(s, guest, generation)?
             media_share(mut s.rows[i], term, jpeg, now)?
+            s.rows[i].media
+        }
+    }
+
+    fn ask_share(token: str, stamp: MediaStamp, jpeg: Vec<u8>) -> LobbyMedia fails { LobbyRefusal } {
+        let (guest, generation) = state.with { s => media_find(s, token)? }
+        if stamp.cut { GuestLobby.withdraw_share(guest, generation)? }
+        media_check(state, guest, generation)?
+        let now = lobby_now()
+        state.with { mut s =>
+            let i = media_need(s, guest, generation)?
+            media_share(mut s.rows[i], stamp.term, jpeg, now)?
             s.rows[i].media
         }
     }

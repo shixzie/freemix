@@ -17,7 +17,7 @@ while [ "$n" -le "${FM_RTC_RUNS:-3}" ]; do
     mkdir -p "$FM_WORK"
     timeout 280 python3 -B tools/e2e/rtc_line.py >"$FM_WORK/out" 2>&1 && code=0 || code=$?
     cut -c1-600 "$FM_WORK/out"
-    [ "$code" -eq 0 ] || { tail -8 "$FM_WORK/line.log" | cut -c1-300; echo "FAIL rtc_line run $n"; exit 1; }
+    [ "$code" -eq 0 ] || { echo "FAIL rtc_line run $n"; exit 1; }
     rm -rf "$FM_WORK"
     n=$((n + 1))
 done

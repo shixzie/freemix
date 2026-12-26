@@ -1,0 +1,64 @@
+/// Sound that carries its last packets along (RED, RFC 2198): one that is lost is found in the next.
+///
+/// Opus' own error correction does nothing here: at 96 kbit/s it is in its music mode, which has none (libopus,
+/// `decide_fec`). Chrome and Safari offer RED for Opus, Firefox does not (read in December 2026).
+namespace freemix.network
+
+/// Copies we send at most, and take at most.
+pub const RED_MOST_COPIES: u64 = 2
+priv const RED_MOST_BLOCKS: u64 = 8
+priv const RED_MOST_OFFSET: u32 = 0x3fff
+priv const RED_MOST_BYTES: u64 = 0x3ff
+
+@derive(Eq, Show)
+pub struct RedPacket {
+    pub timestamp: u32
+    pub payload: Vec<u8>
+}
+
+/// `now` with as many of `before`, oldest first, as the format and `most` bytes allow.
+pub fn red_payload(payload_type: u8, before: [RedPacket], now: RedPacket, most: u64) -> Vec<u8> {
+    let from = before.len
+    let size = 1 + now.payload.len()
+    while from > 0 {
+        let one = before[from - 1]
+        let back = now.timestamp.wrapping_sub(one.timestamp)
+        if back == 0 || back > RED_MOST_OFFSET || one.payload.is_empty() || one.payload.len() > RED_MOST_BYTES || size + 4 + one.payload.len() > most { break }
+        size += 4 + one.payload.len()
+        from -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(size)
+    for i in from..before.len {
+        out.push_byte(0x80 | (payload_type & 0x7f))
+        out.push_u24_be((now.timestamp.wrapping_sub(before[i].timestamp) << 10) | before[i].payload.len().to_u32())
+    }
+    out.push_byte(payload_type & 0x7f)
+    for i in from..before.len { out.push_bytes(before[i].payload.view_of()) }
+    out.push_bytes(now.payload.view_of())
+    out.into_vec()
+}
+
+/// What a packet holds, oldest first; the last is its own. None when it is malformed or holds another format.
+pub fn red_split(payload_type: u8, timestamp: u32, b: [u8]) -> Option<Vec<RedPacket>> {
+    let heads: Vec<(u32, u64)> = []
+    let at: u64 = 0
+    loop {
+        if at >= b.len { return .None }
+        if b[at] & 0x7f != payload_type { return .None }
+        if b[at] & 0x80 == 0 { at += 1; break }
+        if at + 4 > b.len || heads.len() >= RED_MOST_BLOCKS { return .None }
+        let word = std.bytes.load_u24_be(b, at + 1)
+        heads.push((word >> 10, (word & 0x3ff).to_u64()))
+        at += 4
+    }
+    let out: Vec<RedPacket> = []
+    for (back, size) in heads {
+        if size > b.len - at { return .None }
+        // An empty one says that there was nothing to say.
+        out.push(RedPacket { timestamp: timestamp.wrapping_sub(back), payload: b[at..at + size].to_vec() })
+        at += size
+    }
+    if at >= b.len { return .None }
+    out.push(RedPacket { timestamp, payload: b[at..].to_vec() })
+    .Some(out)
+}

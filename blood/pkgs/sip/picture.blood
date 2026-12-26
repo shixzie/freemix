@@ -234,7 +234,7 @@ pub fn SipPictureLine.give(mut l: SipPictureLine, at_ms: u64, payloads: [Vec<u8>
 
 priv fn picture_pace(l: SipPictureLine) -> u64 { std.num.max(l.bps * PACE_TENTHS / 10, LEAST_PACE_BPS) }
 
-priv fn picture_send(mut l: SipPictureLine, piece: SipPiece, mut out: Vec<SipDatagram>) {
+priv fn picture_send(mut l: SipPictureLine, now_ms: u64, piece: SipPiece, mut out: Vec<SipDatagram>) {
     l.sequence = l.sequence.wrapping_add(1)
     l.octets = l.octets.wrapping_add(piece.payload.len().to_u32())
     l.stamp = piece.stamp
@@ -243,7 +243,7 @@ priv fn picture_send(mut l: SipPictureLine, piece: SipPiece, mut out: Vec<SipDat
     let bytes = packet.build() catch { _ => return }
     let .Some(sealed) = path_seal(mut l.path, bytes, false) else { return }
     // Kept as it went out: the same bytes under the same key are no new use of it.
-    l.history.store(l.sequence, sealed)
+    l.history.store(now_ms, l.sequence, sealed)
     l.stats.sent += 1
     out.push(SipDatagram { rtcp: false, to: path_to(l.path), bytes: sealed })
 }
@@ -262,7 +262,7 @@ pub fn SipPictureLine.sends(mut l: SipPictureLine, now_ms: u64) -> Vec<SipDatagr
         l.waiting_at += 1
         l.waiting_bytes = l.waiting_bytes.saturating_sub(piece.payload.len())
         l.allowance -= piece.payload.len().to_i64() + 64
-        picture_send(mut l, piece, mut out)
+        picture_send(mut l, now_ms, piece, mut out)
     }
     if l.waiting_at > 0 && l.waiting_at == l.waiting.len() { picture_forget(mut l) }
     if l.stats.sent == 0 && now_ms >= l.open_ms {

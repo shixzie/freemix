@@ -172,6 +172,7 @@ pub fn GuestCall.share(mut c: GuestCall, on: bool) -> () needs { freemix.process
 /// it is silent until sound from after the last packet so far is played.
 pub fn GuestCall.hush(mut c: GuestCall, now_ms: u64) -> Vec<freemix.network.WebrtcSend> {
     c.cut_voice()
+    if c.sound is .Some(lane) { c.session.forget(lane.mid) }
     if c.sound is .Some(lane) && c.session.sent_until(lane.mid) is .Some(until) { return c.session.tell(now_ms, "cut ${until}") }
     []
 }
@@ -269,6 +270,16 @@ priv fn call_look(mut session: freemix.network.WebrtcSession, mut from: PictureI
     sends
 }
 
+/// Decodes the guest's voice, and asks for what is missing. A browser that did not agree to repeat sound does not answer.
+priv fn call_listen(mut c: GuestCall, now_ms: u64, mut sends: Vec<freemix.network.WebrtcSend>) needs { freemix.process.Processes, std.sys.Env } {
+    let .Some(lane) = c.sound else { return }
+    for v in mut c.voice_in {
+        v.pump(now_ms)
+        let missing = v.missing(now_ms)
+        if missing.len() > 0 { for x in c.session.request_packets(now_ms, lane.mid, missing).sends { sends.push(x.clone()) } }
+    }
+}
+
 /// Runs timers and children. Call it at least every 10 ms.
 pub fn GuestCall.step(mut c: GuestCall, now_ms: u64) -> Vec<freemix.network.WebrtcSend> needs { freemix.process.Processes, std.sys.Env } {
     provide { ChildVoice } { call_step(mut c, now_ms) }
@@ -276,7 +287,7 @@ pub fn GuestCall.step(mut c: GuestCall, now_ms: u64) -> Vec<freemix.network.Webr
 
 priv fn call_voice(mut c: GuestCall, now_ms: u64, mut sends: Vec<freemix.network.WebrtcSend>)
     needs { freemix.av.Opus, freemix.process.Processes, std.sys.Env } {
-    if c.hears { for voice in mut c.voice_in { voice.pump(now_ms) } }
+    if c.hears { call_listen(mut c, now_ms, mut sends) }
     if c.sound is .Some(lane) && c.voice_out.len() > 0 {
         for o in voice_pump(mut c.voice_out[0], now_ms) {
             if c.session.send(now_ms, lane.mid, lane.payload_type, o.timestamp, o.marker, o.payload.view_of()) is .Some(x) { sends.push(x) }

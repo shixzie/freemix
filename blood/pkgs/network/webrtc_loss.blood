@@ -1,0 +1,186 @@
+/// Which part of the packets lost is the line's own habit, and which part comes from sending too much.
+///
+/// Radio loses packets at any speed, and slowing down for those helps nobody. A full line loses what does not fit.
+/// `LossModel` asks which rate explains best what was lost lately: every line has a loss of its own, and above its
+/// capacity the excess is lost as well. This is a small form of libwebrtc's loss_based_bwe_v2.cc (read in December
+/// 2026), with its numbers. Pure; bytes and rates only, so it serves any transport.
+namespace freemix.network
+
+/// What is told is gathered this long, and this many such pieces count, each a tenth less than the next newer one.
+priv const LOSS_PIECE_MS: u64 = 250
+priv const LOSS_PIECES: u64 = 15
+priv const LOSS_LEAST_PIECES: u64 = 3
+priv const LOSS_FADE: f64 = 0.9
+/// A line's own loss is taken for no more than this, and a little more at low rates.
+priv const LOSS_OWN_MOST: f64 = 0.05
+priv const LOSS_OWN_KBPS: f64 = 100.0
+/// Above that, the rate is bounded by this over the loss beyond it: 2 Mbit/s at 10 %, 1 Mbit/s at 15 %.
+priv const LOSS_BOUND_KBPS: f64 = 100.0
+/// Up to this loss a higher rate is given the benefit of the doubt.
+priv const LOSS_DOUBT: f64 = 0.2
+priv const LOSS_HOLD_MS: u64 = 300
+priv const LOSS_HOLD_MOST_MS: u64 = 3_000
+
+@derive(Copy)
+priv struct LossPiece { sent: f64, lost: f64, kbps: f64 }
+
+pub struct LossModel {
+    priv pieces: Vec<LossPiece>
+    // The piece being gathered: bytes, and when the first and the last of it were sent.
+    priv sent: u64
+    priv lost: u64
+    priv first_ms: u64
+    priv last_ms: u64
+    priv open: bool
+    priv own: f64
+    /// None: loss sets no limit.
+    priv limit_bps: Option<u64>
+    priv held_until: u64
+    priv hold_ms: u64
+}
+
+pub fn LossModel.new() -> LossModel {
+    LossModel { pieces: [], sent: 0, lost: 0, first_ms: 0, last_ms: 0, open: false, own: 0.01, limit_bps: .None, held_until: 0, hold_ms: LOSS_HOLD_MS }
+}
+
+pub fn LossModel.limit_bps(m: LossModel) -> Option<u64> { m.limit_bps }
+
+/// Of the last four seconds, in thousandths, the best and the worst piece left out.
+pub fn LossModel.permille(m: LossModel) -> u64 { (loss_share(m.pieces) * 1000.0).to_u64() }
+
+/// One packet whose fate is known now.
+pub fn LossModel.packet(mut m: LossModel, sent_ms: u64, bytes: u64, arrived: bool) -> () {
+    if !m.open {
+        m.open = true
+        m.first_ms = sent_ms
+        m.last_ms = sent_ms
+    }
+    m.first_ms = std.num.min(m.first_ms, sent_ms)
+    m.last_ms = std.num.max(m.last_ms, sent_ms)
+    m.sent += bytes
+    if !arrived { m.lost += bytes }
+}
+
+priv fn loss_share(pieces: Vec<LossPiece>) -> f64 {
+    let best: Option<u64> = .None
+    let worst: Option<u64> = .None
+    if pieces.len() >= 5 {
+        for i in 0..pieces.len() {
+            let share = pieces[i].lost / pieces[i].sent
+            if best is .None || (best is .Some(b) && share < pieces[b].lost / pieces[b].sent) { best = .Some(i) }
+            if worst is .None || (worst is .Some(w) && share >= pieces[w].lost / pieces[w].sent) { worst = .Some(i) }
+        }
+    }
+    let sent: f64 = 0.0
+    let lost: f64 = 0.0
+    let weight: f64 = 1.0
+    let i = pieces.len()
+    while i > 0 {
+        i -= 1
+        if best != .Some(i) && worst != .Some(i) { sent += weight * pieces[i].sent; lost += weight * pieces[i].lost }
+        weight *= LOSS_FADE
+    }
+    if sent > 0.0 { lost / sent } else { 0.0 }
+}
+
+/// What a sender at `kbps` loses on a line that carries `line_kbps` and loses `own` of everything.
+priv fn loss_expected(own: f64, line_kbps: f64, kbps: f64) -> f64 {
+    let excess = if kbps > line_kbps { (kbps - line_kbps) / kbps } else { 0.0 }
+    let p = own + (1.0 - own) * excess
+    if p < 0.0001 { 0.0001 } else if p > 0.9999 { 0.9999 } else { p }
+}
+
+/// The line's own loss if it carries `line_kbps`: one step of Newton's method from what was believed before.
+priv fn loss_own(m: LossModel, line_kbps: f64) -> f64 {
+    let slope: f64 = 0.0
+    let bend: f64 = 0.0
+    let weight: f64 = 1.0
+    let i = m.pieces.len()
+    while i > 0 {
+        i -= 1
+        let x = m.pieces[i]
+        let p = loss_expected(m.own, line_kbps, x.kbps)
+        let part = if x.kbps > line_kbps { line_kbps / x.kbps } else { 1.0 }
+        let got = x.sent - x.lost
+        slope += weight * part * (x.lost / p - got / (1.0 - p))
+        bend -= weight * part * part * (x.lost / (p * p) + got / ((1.0 - p) * (1.0 - p)))
+        weight *= LOSS_FADE
+    }
+    let next = if bend < 0.0 { m.own - 0.75 * slope / bend } else { m.own }
+    let most = LOSS_OWN_MOST + LOSS_OWN_KBPS / line_kbps
+    if next < 0.001 { 0.001 } else if next > most { most } else { next }
+}
+
+/// How well a line of `line_kbps` explains what was lost, with a little more for a higher rate.
+priv fn loss_fit(m: LossModel, line_kbps: f64, own: f64, share: f64) -> f64 {
+    let doubt = LOSS_DOUBT - share
+    let size = if doubt < 0.0 { 0.0 - doubt } else { doubt }
+    let more = (0.0002 * line_kbps + 0.02 * (1.0 + line_kbps).ln()) * doubt / (0.002 + size)
+    let sum: f64 = 0.0
+    let weight: f64 = 1.0
+    let i = m.pieces.len()
+    while i > 0 {
+        i -= 1
+        let x = m.pieces[i]
+        let p = loss_expected(own, line_kbps, x.kbps)
+        sum += weight * (x.lost * p.ln() + (x.sent - x.lost) * (1.0 - p).ln() + more * x.sent)
+        weight *= LOSS_FADE
+    }
+    sum
+}
+
+/// The rate that explains best what was lost, and the line's own loss with it.
+priv fn loss_best(m: LossModel, tries: Vec<f64>, share: f64, now_kbps: f64) -> (f64, f64) {
+    let best = (now_kbps, m.own)
+    let fit: Option<f64> = .None
+    for line_kbps in tries {
+        if line_kbps < 1.0 { continue }
+        let theirs = loss_own(m, line_kbps)
+        let good = loss_fit(m, line_kbps, theirs, share)
+        if fit is .Some(f) && good <= f { continue }
+        fit = .Some(good)
+        best = (line_kbps, theirs)
+    }
+    best
+}
+
+/// Judges what was gathered. `line_bps` is what the delay allows, `acked_bps` what arrives.
+pub fn LossModel.judge(mut m: LossModel, now_ms: u64, line_bps: u64, acked_bps: Option<u64>) -> () {
+    if !m.open || m.last_ms < m.first_ms + LOSS_PIECE_MS || m.sent == 0 { return }
+    let over = (m.last_ms - m.first_ms).to_f64()
+    m.pieces.push(LossPiece { sent: m.sent.to_f64() / 1000.0, lost: m.lost.to_f64() / 1000.0, kbps: m.sent.to_f64() * 8.0 / over })
+    if m.pieces.len() > LOSS_PIECES { m.pieces.drop_front(1) }
+    m.open = false
+    m.sent = 0
+    m.lost = 0
+    if m.pieces.len() < LOSS_LEAST_PIECES { return }
+    let share = loss_share(m.pieces)
+    let now_kbps = std.num.min(m.limit_bps ?? line_bps, line_bps).to_f64() / 1000.0
+    let tries = [now_kbps * 1.02, now_kbps, now_kbps * 0.95]
+    let more: Vec<f64> = tries[0..3].to_vec()
+    if acked_bps is .Some(a) { more.push(a.to_f64() / 1000.0) }
+    if line_bps.to_f64() / 1000.0 > now_kbps { more.push(line_bps.to_f64() / 1000.0) }
+    let (best, own) = loss_best(m, more, share, now_kbps)
+    m.own = own
+    if best > now_kbps {
+        // Not while more is lost than the line's own loss explains, and not in one leap.
+        if share > own || now_ms < m.held_until { best = now_kbps }
+        if best > now_kbps * 1.3 { best = now_kbps * 1.3 }
+        if acked_bps is .Some(a) && best > a.to_f64() * 1.5 / 1000.0 { best = std.num.max(a.to_f64() * 1.5 / 1000.0, now_kbps) }
+    }
+    if share > LOSS_OWN_MOST {
+        let bound = LOSS_BOUND_KBPS / (share - LOSS_OWN_MOST)
+        if best > bound { best = bound }
+    }
+    // What arrives fits, whatever is lost beside it.
+    if acked_bps is .Some(a) && best < a.to_f64() / 1000.0 { best = std.num.min(a.to_f64() / 1000.0, now_kbps) }
+    let next = std.num.max(best, 1.0) * 1000.0
+    if next < now_kbps * 990.0 {
+        m.held_until = now_ms + m.hold_ms
+        m.hold_ms = std.num.min(m.hold_ms * 2, LOSS_HOLD_MOST_MS)
+    }
+    if next >= line_bps.to_f64() {
+        m.limit_bps = .None
+        m.hold_ms = LOSS_HOLD_MS
+    } else { m.limit_bps = .Some(next.to_u64()) }
+}

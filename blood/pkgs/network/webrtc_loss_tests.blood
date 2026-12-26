@@ -1,0 +1,49 @@
+namespace freemix.network
+
+/// 0 to 99, the same row every time.
+priv fn line_dice(mut x: u64) -> u64 {
+    x = (x * 48_271) % 2_147_483_647
+    x / 65_536 % 100
+}
+
+/// Sends at what it is allowed, for `seconds`, on a line that carries `line_bps` and loses `percent` of the rest by chance.
+priv fn loss_run(mut m: LossModel, mut dice: u64, from: u64, seconds: u64, line_bps: u64, percent: u64, want_bps: u64) -> u64 {
+    let credit: u64 = 0
+    let acked = want_bps
+    let sent: u64 = 0
+    let got: u64 = 0
+    let room: u64 = 0
+    for now in from..from + seconds * 1_000 {
+        credit += std.num.min(m.limit_bps() ?? want_bps, want_bps)
+        room = std.num.min(room + line_bps, line_bps * 50)
+        while credit >= 9_600_000 {
+            credit -= 9_600_000
+            let fits = room >= 9_600_000
+            if fits { room -= 9_600_000 }
+            let arrived = fits && line_dice(mut dice) >= percent
+            m.packet(now, 1_200, arrived)
+            sent += 1
+            if arrived { got += 1 }
+        }
+        if now % 60 == 0 { m.judge(now, want_bps, .Some(acked)) }
+        if now % 500 == 499 { acked = got * 1_200 * 16; got = 0; sent = 0 }
+    }
+    m.limit_bps() ?? want_bps
+}
+
+test "loss: 2 and 5 % by chance set no limit worth naming, 10 % leaves enough for a picture of 720 lines" {
+    let dice: u64 = 7
+    for (percent, least) in [(2u64, 3_900_000u64), (5, 3_000_000), (10, 1_200_000)] {
+        let m = LossModel.new()
+        assert loss_run(mut m, mut dice, 0, 20, 100_000_000, percent, 4_000_000) >= least
+        // And it comes back once the line is good again.
+        assert loss_run(mut m, mut dice, 20_000, 12, 100_000_000, 0, 4_000_000) >= 3_900_000
+    }
+}
+
+test "loss: a line that drops what does not fit is not flooded" {
+    let dice: u64 = 7
+    let m = LossModel.new()
+    let rate = loss_run(mut m, mut dice, 0, 30, 1_000_000, 0, 4_000_000)
+    assert rate >= 700_000 && rate <= 1_600_000
+}
