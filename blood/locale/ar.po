@@ -3053,6 +3053,22 @@ msgctxt "cli.5b0d662eb942"
 msgid "Primary is Cmd on a Mac and Ctrl elsewhere. A change that leaves two keys in each other's way is refused."
 msgstr "‏Primary هو Cmd على Mac وCtrl في غيره. يُرفض التغيير الذي يجعل مفتاحين يتعارضان."
 
+msgctxt "cli.304b2c86e83c"
+msgid "--program-calls 1..1000, --program-calls-per-second 1..100, --program-compute-ms 10..2000: less for each program."
+msgstr "حدود أقل لكل برنامج: --program-calls 1..1000، ‎--program-calls-per-second 1..100، ‎--program-compute-ms 10..2000."
+
+msgctxt "cli.dec0ff14abe3"
+msgid "Each program runs in a process of its own. On Linux it has no file, no network and no other process, and gives way to the show."
+msgstr "يعمل كل برنامج في عملية خاصة به. في لينكس لا يصل إلى أي ملف ولا إلى الشبكة ولا إلى أي عملية أخرى، ويترك الأولوية للعرض."
+
+msgctxt "cli.733856cc9460"
+msgid "Programs are kept for a day in ~/.local/state/freemix/programs (or under XDG_STATE_HOME), sealed with the secret in seal.key there."
+msgstr "تُحفظ البرامج يومًا واحدًا في ~/.local/state/freemix/programs (أو تحت XDG_STATE_HOME)، مختومة بالسر الموجود هناك في seal.key."
+
+msgctxt "cli.d22d3c471122"
+msgid "Only your user can read that secret, and so can anything that runs as your user. The secret store of the system is a later step."
+msgstr "لا يستطيع قراءة ذلك السر إلا مستخدمك، وكذلك كل ما يعمل بحسابه. أما مخزن الأسرار في النظام فخطوة لاحقة."
+
 msgctxt "cli.38184bd1d1b6"
 msgid "--keymap /FILE lets it read this console's keys, and change them with the automation grant."
 msgstr "يسمح --keymap /FILE بقراءة مفاتيح لوحة التحكم هذه، وبتغييرها مع منحة automation."

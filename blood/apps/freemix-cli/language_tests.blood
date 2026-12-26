@@ -122,3 +122,29 @@ test "catalogs: every sentence with which a command fails has Spanish" {
         assert count > 300
     }
 }
+
+test "catalogs: ar.po has every text of the command line and none that is gone" {
+    provide { LanguageDisk } {
+        let root = ""
+        for at in [".", "..", "../..", "../../..", "blood"] { if std.sys.Fs.exists("${at}/pkgs/catalog") ?? false { root = at.clone(); break } }
+        let sources: Vec<(str, str)> = []
+        for row in std.sys.Fs.list("${root}/apps/freemix-cli")? {
+            if row.name.starts_with("catalog_") && row.name.ends_with(".blood") && !row.name.ends_with("_tests.blood") {
+                sources.push((row.name.clone(), std.sys.Fs.read_text("${root}/apps/freemix-cli/${row.name}")?))
+            }
+        }
+        let gone: std.Map<str, str> = std.Map.new()
+        for e in freemix.catalog.read_po(std.sys.Fs.read_text("${root}/locale/ar.po")?)?.entries {
+            if e.id.starts_with("cli.") && !e.texts.is_empty() && !e.texts[0].is_empty() { let _ = gone.insert(e.id.clone(), e.en.clone()) }
+        }
+        let wrong = ""
+        let count: u64 = 0
+        for e in freemix.catalog.catalog_entries(freemix.catalog.scan_catalog("cli", sources.view_of()).view_of()) {
+            count += 1
+            if gone.remove(e.0.id).is_none() { wrong.push("missing: ${e.0.places[0]}: ${e.0.id} ${e.0.en}\n") }
+        }
+        for (id, en) in gone.entries() { wrong.push("gone from the source: ${id} ${en}\n") }
+        std.test.assert_eq("locale/ar.po differs from the texts in apps/freemix-cli/catalog_*.blood:\n${wrong}", wrong, "")
+        assert count > 1_000
+    }
+}

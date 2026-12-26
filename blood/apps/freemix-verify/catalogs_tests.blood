@@ -16,3 +16,23 @@ test "catalogs: export and check of a folder" {
         assert (try catalogs(["import", "out"])).is_err()
     }
 }
+
+test "catalogs: ar.po has every text of the pages and the command line and none that is gone" {
+    provide { std.sys.SystemFs } {
+        let covered = ["cli.", "web.", "guest.", "draw."]
+        let gone: std.Map<str, str> = std.Map.new()
+        for e in freemix.catalog.read_po(std.sys.Fs.read_text("locale/ar.po")?)?.entries {
+            if covered.any({ s => e.id.starts_with(s) }) && !e.texts.is_empty() && !e.texts[0].is_empty() { let _ = gone.insert(e.id.clone(), e.en.clone()) }
+        }
+        let wrong = ""
+        let count: u64 = 0
+        for e in freemix.catalog.catalog_entries(catalog_messages("..")?.view_of()) {
+            if !(covered.any({ s => e.0.id.starts_with(s) })) { continue }
+            count += 1
+            if gone.remove(e.0.id).is_none() { wrong.push("missing: ${e.0.places[0]}: ${e.0.id} ${e.0.en}\n") }
+        }
+        for (id, en) in gone.entries() { wrong.push("gone from the source: ${id} ${en}\n") }
+        std.test.assert_eq("locale/ar.po differs from the source:\n${wrong}", wrong, "")
+        assert count > 1_500
+    }
+}
