@@ -205,7 +205,16 @@ priv layer NativeAgentMethods(access: AgentAccess, catalogue: Vec<AgentSpec>): A
         out
     }
     fn rest(ms: u64) fails { AgentError } { agent_rest(ms)? }
-    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+    fn mark(path: str, args: std.json.Value) -> freemix.protocol.ReceiptMark fails { AgentError } {
+        let at = agent_resolve(catalogue, access, path, agent_argument_names(args)?)?
+        // These change a file of this computer.
+        if agent_doctor_owns(path) || agent_keys_local(path) { return freemix.protocol.ReceiptMark {} }
+        // What `invoke` would refuse needs no session.
+        agent_guards(access, catalogue[at], args)?
+        let _ = agent_planned(catalogue[at], args, "mark")?
+        agent_marked(access, agent_call_role(catalogue[at], args)?)?
+    }
+    fn invoke(path: str, args: std.json.Value, sending: AgentSending) -> std.json.Value fails { AgentError } {
         if path == AGENT_FIND { return agent_search(catalogue, access, args)? }
         let at = agent_resolve(catalogue, access, path, agent_argument_names(args)?)?
         let spec = catalogue[at]
@@ -217,6 +226,6 @@ priv layer NativeAgentMethods(access: AgentAccess, catalogue: Vec<AgentSpec>): A
         if spec.write != (plan is .Change(_) | .Page(_)) {
             fail agent_error("internal", "The method does not match its declared permissions.")
         }
-        agent_session(access, spec, args, id, plan)?
+        agent_session(access, spec, args, id, plan, sending)?
     }
 }

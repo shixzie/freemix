@@ -1,0 +1,252 @@
+namespace freemix.control
+
+// What a change that is sent again is told, at both edges of each store of
+// receipts. The store keeps the receipt of the change itself too, so one that
+// keeps 32 still has it after 31 others.
+
+/// The request `number` of a session that repeats what was first sent after `project` receipts and request `desk`.
+priv fn rwt_again(number: u64, project: u64, desk: u64) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { request: number, repeats: .Since { project, desk }, ..pc_caller(.Admin) }
+}
+
+priv fn rwt_at(number: u64, principal: u64 = 3) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: principal, request: number, ..pc_caller(.Admin) }
+}
+
+priv fn rwt_open(answer: freemix.protocol.CommandResult, id: str) -> bool {
+    answer is .Rejected { id: got, code: "outcome_unknown", retryable: false, fields, .. } && got == id && fields.len() == 1 && fields[0].code == freemix.protocol.RECEIPT_GONE
+}
+
+/// Receipts of other people's changes.
+priv fn rwt_others(mut core: ControlCore, count: u64) {
+    let revision = core.revision()
+    for i in 0..count {
+        let made = restore_receipts_from_persisted([freemix.persistence.receipt_accepted("other-${i}", "id-${i}", revision, 0)])
+        let (key, receipt) = made[0].clone()
+        assert core.engine.record_outcome(key, receipt)
+    }
+}
+
+priv fn rwt_send(mut core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    let scoped = peer_command(caller, cmd)
+    let result = control_submit_at(mut core, caller, scoped, 1)?
+    peer_reply(cmd.id, scoped.id, result, core.revision())
+}
+
+priv fn rwt_core(root: str) -> ControlCore needs { freemix.persistence.ProjectPersistence } fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let core = ControlCore.from_project(pc_config(root), pc_new_project()?)?
+    let _ = save_control_project(mut core)?
+    core
+}
+
+test "receipt window: a change of the project is made after 1,023 others and unknown after 1,024" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        for (others, made) in [(1_023u64, true), (1_024, false)] {
+            let core = rwt_core("rwt-edge-${others}.freemix")?
+            rwt_others(mut core, 7)
+            let mark = freemix.engine.authority_receipts_taken(core.engine).0
+            assert mark == 7
+            assert rwt_send(mut core, rwt_at(1), pc_cmd("one", "key", .Cut))? is .Accepted { revision: 1, .. }
+            let show = core.show()
+            for i in 0..others {
+                let (key, receipt) = restore_receipts_from_persisted([freemix.persistence.receipt_accepted("later-${i}", "id", 1, 0)])[0].clone()
+                assert core.engine.record_outcome(key, receipt)
+            }
+            let again = pc_cmd("two", "key", .Cut)
+            for answer in [rwt_send(mut core, rwt_again(9, mark, 0), again)?, read_peer_receipt(core, rwt_again(9, mark, 0), again) ?? rwt_none()] {
+                if made { assert answer is .Accepted { id: "two", revision: 1, .. } } else { assert rwt_open(answer, "two") }
+            }
+            assert core.revision() == 1 && core.show() == show
+        }
+    }
+}
+
+priv fn rwt_none() -> freemix.protocol.CommandResult { simple_rejected("none", "none", "", 0, false, .None) }
+
+test "receipt window: a change that never came is made once while the window is whole, and never after" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        for (others, whole) in [(1_024u64, true), (1_025, false)] {
+            let core = rwt_core("rwt-never-${others}.freemix")?
+            rwt_others(mut core, others)
+            let answer = rwt_send(mut core, rwt_again(9, 0, 0), pc_cmd("two", "key", .Cut))?
+            if whole { assert answer is .Accepted { revision: 1, .. } } else { assert rwt_open(answer, "two") }
+            assert core.revision() == (if whole { 1u64 } else { 0 })
+            // Asked again, it says the same and makes nothing more.
+            let _ = rwt_send(mut core, rwt_again(10, 0, 0), pc_cmd("three", "key", .Cut))?
+            assert core.revision() == (if whole { 1u64 } else { 0 })
+            // A change that nobody repeats is not held up.
+            assert rwt_send(mut core, rwt_at(11), pc_cmd("new", "other", .Cut))? is .Accepted { .. }
+        }
+    }
+}
+
+test "receipt window: a replay order takes two places, and its outcome is there for 1,023 others" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        for (others, made) in [(1_022u64, true), (1_023, true), (1_024, false)] {
+            let core = rwt_core("rwt-replay-${others}.freemix")?
+            let cmd = pc_cmd("one", "key", .Replay { operation: .CaptureMarks { name: .None } })
+            let .Ok(permit) = reserve_replay_action(mut core, rwt_at(1), cmd, 1) else { assert false; return }
+            assert finish_replay_action(mut core, permit, .None, 1) is .Accepted { .. }
+            assert freemix.engine.authority_receipts_taken(core.engine) == (2, 0)
+            rwt_others(mut core, others)
+            let again = pc_cmd("two", "key", .Replay { operation: .CaptureMarks { name: .None } })
+            let .Err(answer) = reserve_replay_action(mut core, rwt_again(9, 0, 0), again, 1) else { assert false; return }
+            if made { assert answer is .Accepted { id: "two", .. } } else { assert rwt_open(answer, "two") }
+            assert read_peer_receipt(core, rwt_again(9, 0, 0), again) == .Some(answer) && core.journal_sequence == 2
+        }
+    }
+}
+
+test "hostile: receipt window: after a restart, or with a mark from the future, every order that is repeated is unknown and does nothing" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = rwt_core("rwt-lost.freemix")?
+        let lost = freemix.ingress.CallerContext { request: 9, repeats: .Lost, ..pc_caller(.Admin) }
+        for caller in [lost, rwt_again(9, 1, 9), rwt_again(9, 18_446_744_073_709_551_615, 18_446_744_073_709_551_615)] {
+            let cut = pc_cmd("a", "key", .Cut)
+            assert rwt_open(rwt_send(mut core, caller, cut)?, "a")
+            assert read_peer_receipt(core, caller, cut) is .Some(told) && rwt_open(told, "a")
+            // Another store has the receipt of this one.
+            assert read_peer_receipt(core, caller, cut, true).is_none()
+            assert reserve_replay_action(mut core, caller, pc_cmd("b", "key", .Replay { operation: .CaptureMarks { name: .None } }), 1) is .Err(told) && rwt_open(told, "b")
+            assert check_iso_action(core, caller, iso_req("c", "key", .Start { run: 9, after: 0 }), 1) is .Err(told) && rwt_open(told, "c")
+            let file = input_cmd("d", .Replace { input: pc_id(3), source: .Media { uri: "asset://a.mov" } })
+            file.expected_revision = .Some(0)
+            assert import_admission(core, caller, file, 0) is .Err(told) && rwt_open(told, "d")
+            let delays = LiveDelayReceipts.new(9)
+            for order in [freemix.protocol.LiveDelayOrder.Save { first: 1, end: 2 }, .Freeze] {
+                let (acted, told) = ldc_go(mut core, mut delays, caller, ldc_req("e", "key", order))
+                assert !acted && rwt_open(told, "e")
+            }
+            let (clicked, page) = bcc_go(core, mut BrowserReceipts.new(9), caller, bcc_req("f", "key", .Reload))
+            assert !clicked && rwt_open(page, "f")
+            assert check_draw_order(core, DrawReceipts.new(), caller, rwt_mark("g", "key"), ddt_live(), 1) is .Err(told) && rwt_open(told, "g")
+        }
+        assert core.revision() == 0 && core.journal_sequence == 0
+    }
+}
+
+priv fn rwt_mark(id: str, key: str) -> freemix.protocol.DrawOrderRequest {
+    freemix.protocol.DrawOrderRequest { request_id: id.clone(), idempotency_key: key.clone(), run: 7, input: freemix.protocol.WireInputId { value: DDT_INPUT }, order: .Undo }
+}
+
+/// The three stores that count for each caller, behind one door. True when the order was carried out.
+@derive(Copy, Eq, Show)
+priv enum RwtDesk { Draw, Page, Delay }
+
+priv struct RwtDesks { core: ControlCore, draw: DrawReceipts, pages: BrowserReceipts, delays: LiveDelayReceipts }
+
+priv fn RwtDesks.go(mut d: RwtDesks, desk: RwtDesk, caller: freemix.ingress.CallerContext, id: str, key: str) -> (bool, freemix.protocol.CommandResult)
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    match desk {
+        .Draw => match check_draw_order(d.core, d.draw, caller, rwt_mark(id, key), ddt_live(), 1) {
+            .Ok(ticket) => (true, finish_draw_order(d.core, mut d.draw, ticket, .None)),
+            .Err(answer) => (false, answer),
+        },
+        .Page => bcc_go(d.core, mut d.pages, caller, bcc_req(id, key, .Reload)),
+        .Delay => ldc_go(mut d.core, mut d.delays, caller, ldc_req(id, key, .Freeze)),
+    }
+}
+
+priv fn rwt_desks(root: str) -> RwtDesks needs { freemix.persistence.ProjectPersistence } fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    RwtDesks { core: rwt_core(root)?, draw: DrawReceipts.new(), pages: BrowserReceipts.new(9), delays: LiveDelayReceipts.new(9) }
+}
+
+test "receipt window: an order to drawing, a page or a live delay is made until its caller fills the store, and unknown from then on" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        for (desk, each) in [(RwtDesk.Draw, MAX_DRAW_RECEIPTS_EACH), (.Page, MAX_BROWSER_PRINCIPAL_RECEIPTS), (.Delay, MAX_LIVE_DELAY_PRINCIPAL_RECEIPTS)] {
+            for (others, made) in [(each - 1, true), (each, false)] {
+                let d = rwt_desks("rwt-${desk}-${others}.freemix")?
+                let n: u64 = 5
+                assert d.go(desk, rwt_at(n + 1), "one", "key").0
+                // Another caller's orders push out none of this one's.
+                for i in 0..200u64 { assert d.go(desk, rwt_at(n + 2 + i, 8), "x", "x${i}").0 }
+                for i in 0..others { assert d.go(desk, rwt_at(n + 300 + i), "y", "y${i}").0 }
+                let (acted, answer) = d.go(desk, rwt_again(900, 0, n), "two", "key")
+                assert !acted
+                if made { assert answer is .Accepted { id: "two", .. } } else { assert rwt_open(answer, "two") }
+                // One that never came: nothing after its mark is gone while the other is still there.
+                let (now, _) = d.go(desk, rwt_again(901, 0, n), "three", "never")
+                assert now == made
+                // From a mark behind the lost ones it is made.
+                assert d.go(desk, rwt_again(902, 0, 899), "four", "newer").0
+            }
+        }
+    }
+}
+
+test "hostile: receipt window: 4,000 orders of six callers, and no repeat is ever carried out twice" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        for (desk, seed) in [(RwtDesk.Draw, 11u64), (.Page, 12), (.Delay, 13)] {
+            let d = rwt_desks("rwt-walk-${desk}.freemix")?
+            let roll = seed
+            // Caller, key, mark and whether it was carried out.
+            let sent: Vec<(u64, str, u64, bool)> = []
+            let (found, unknown, late) = (0u64, 0u64, 0u64)
+            for request in 1..4_001u64 {
+                roll = (roll * 1_103_515_245 + 12_345) % 2_147_483_648
+                let pick = roll / 65_536
+                if pick % 4 != 0 || sent.is_empty() {
+                    // The first try, which gets lost on the way now and then.
+                    let (who, came) = (10 + pick / 4 % 6, pick % 3 != 0)
+                    if came { assert d.go(desk, rwt_at(request, who), "f", "k${request}").0 }
+                    sent.push((who, "k${request}", request - 1, came))
+                    continue
+                }
+                let back = std.num.min<u64>(sent.len(), 1 + pick / 4 % 400)
+                let at = sent.len() - back
+                let (who, key, mark, before) = sent[at].clone()
+                let again = freemix.ingress.CallerContext { principal_id: who, request, repeats: .Since { project: 0, desk: mark }, ..pc_caller(.Admin) }
+                let (acted, answer) = d.go(desk, again, "r", key)
+                if acted {
+                    assert !before
+                    sent[at].3 = true
+                    late += 1
+                } else if rwt_open(answer, "r") { unknown += 1 } else {
+                    assert before && answer is .Accepted { .. }
+                    found += 1
+                }
+            }
+            assert found > 50 && unknown > 50 && late > 20
+        }
+    }
+}
+
+test "hostile: receipt window: a delayed append with or without its acknowledgement makes one cut across retries and recovery" {
+    for lost in [false, true] {
+        provide { SlowDisk } {
+            let config = jf_config()
+            let core = ControlCore.demo(config)
+            let _ = save_control_project(mut core)?
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let first = pc_cmd("first", "once", .Cut)
+            let again = pc_cmd("again", "once", .Cut)
+            let caller = freemix.ingress.CallerContext { session_id: 8, ..rwt_again(9, 0, 0) }
+            assert (try rwt_send(mut core, rwt_at(1), first)) is .Err(.Pending)
+            assert (try rwt_send(mut core, caller, again)) is .Err(.Pending)
+            jf_disk(mut disk, 1)
+            assert (try rwt_send(mut core, caller, again)) is .Err(.Pending)
+            if lost {
+                let _ = freemix.persistence.JournalLane.answer()
+                freemix.persistence.JournalLane.end()
+            }
+            core.land_journal(0)
+            if lost {
+                assert core.append_uncertain() && (try rwt_send(mut core, caller, again)) is .Err(.OutcomeUnknown { .. })
+                again.expected_revision = .Some(10)
+                assert rwt_send(mut core, caller, again)? is .Rejected { code: "outcome_unknown", .. }
+                assert core.revision() == 0
+            } else {
+                for _ in 0..2 { assert rwt_send(mut core, caller, again)? is .Accepted { id: "again", revision: 1, .. } }
+                assert core.revision() == 1 && core.journal_sequence == 1
+            }
+            assert !core.append_under_way() && core.appends_ended() == 1
+            freemix.persistence.JournalLane.close()
+            let back = jf_after_crash(config)?
+            let restarted = freemix.ingress.CallerContext { repeats: .Lost, ..caller }
+            for _ in 0..2 { assert rwt_send(mut back, restarted, again)? is .Accepted { id: "again", revision: 1, .. } }
+            assert back.revision() == 1 && back.journal_sequence == 1 && freemix.persistence.scan_journal(JF_ROOT)?.receipts.len() == 1
+        }
+    }
+}

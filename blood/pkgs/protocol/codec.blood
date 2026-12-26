@@ -190,7 +190,8 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
             check_protocol_version(req.protocol)?
             validate_request_id(req.request_id)?
         },
-        .Handshake(_) | .HeartbeatAcknowledgement(_) | .InputThumbnailSubscription(_) => (),
+        .Handshake(req) => if req.repeats_from is .Some(mark) { mark.validate()? },
+        .HeartbeatAcknowledgement(_) | .InputThumbnailSubscription(_) => (),
         .AutoKeyRequest(req) => req.validate()?,
     }
 }

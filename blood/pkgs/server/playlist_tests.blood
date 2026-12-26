@@ -24,6 +24,8 @@ test "playlist handshake: announce exactly one reliable playlist after a matchin
         let batch = take_outbound(mut core, admission.session_id)
         if i == 0 {
             assert state == .Active && batch.lines.len() == 3
+            // The session's own mark comes with the show.
+            snapshot.receipts = freemix.protocol.ReceiptMark { log_id: test_server_identity().log_id, session: admission.session_id }
             assert decode_server_message_line(batch.lines[1]) == .Snapshot(snapshot)
             assert decode_server_message_line(batch.lines[2]) == .PlaylistState(message)
         } else {

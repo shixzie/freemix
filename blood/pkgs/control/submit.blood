@@ -371,14 +371,7 @@ pub fn control_submit_at(
     }
 
     // (c) Idempotent replay BEFORE deadline/revision checks.
-    let existing = freemix.engine.authority_receipt(
-        core.engine,
-        freemix.command.IdempotencyKey.new(cmd.idempotency_key.clone()),
-    )
-    match existing {
-        .Some(receipt) => return command_result_from_receipt(receipt),
-        .None => ()
-    }
+    if project_answered(core, caller, cmd) is .Some(answer) { return answer }
 
     // (d) Explicit deadline refusal before doing any work.
     if cmd.deadline_exceeded(now_ms) {

@@ -1,0 +1,54 @@
+namespace freemix.ingress
+
+// "Was this change made?" has three answers. A repeated change that finds its
+// receipt was made. One that finds none was not made, if every receipt since
+// it was first sent is still there. Otherwise nobody knows, and the daemon
+// makes nothing. All stores of receipts decide it with what is in this file.
+// They look for the receipt, ask this and make the change under one lock.
+
+/// Callers that `ReceiptsGone` tells apart.
+pub const MAX_RECEIPT_CALLERS: u64 = 64
+
+/// What a store of receipts has dropped: for each caller the number of its last request whose receipt is gone.
+@derive(Eq, Show)
+pub struct ReceiptsGone {
+    pub callers: Vec<(u64, u64)> = []
+    /// For the callers that found no place above. It counts for everybody.
+    pub others: u64 = 0
+}
+
+pub fn ReceiptsGone.note(mut gone: ReceiptsGone, principal: u64, request: u64) {
+    for row in mut gone.callers {
+        if row.0 != principal { continue }
+        row.1 = std.num.max<u64>(row.1, request)
+        return
+    }
+    if gone.callers.len() < MAX_RECEIPT_CALLERS { gone.callers.push((principal, request)) }
+    else { gone.others = std.num.max<u64>(gone.others, request) }
+}
+
+/// Whether a repeat of this caller that finds no receipt may have been made.
+pub fn ReceiptsGone.open(gone: ReceiptsGone, caller: CallerContext) -> bool {
+    match caller.repeats {
+        .No => false,
+        .Lost => true,
+        .Since { desk, .. } => {
+            // No session can bring a mark from a later request than its own.
+            if desk >= caller.request || gone.others > desk { return true }
+            for row in gone.callers { if row.0 == caller.principal_id { return row.1 > desk } }
+            false
+        }
+    }
+}
+
+/// The same for the project, which keeps its receipts for everybody together: it has taken `taken` and dropped the first `gone`.
+pub fn CallerContext.project_open(caller: CallerContext, taken: u64, gone: u64) -> bool {
+    match caller.repeats { .No => false, .Lost => true, .Since { project, .. } => project > taken || gone > project }
+}
+
+/// The answer then. Nothing was made now.
+pub fn receipt_gone(id: str, revision: u64) -> freemix.protocol.CommandResult {
+    let message = "outcome unknown: the receipt of the first try may be gone, so nothing was made now"
+    .Rejected { id: id.clone(), code: "outcome_unknown", message, fields: [freemix.protocol.FieldIssue.new("retry_key", freemix.protocol.RECEIPT_GONE, message)],
+        current_revision: revision, retryable: false, reason: .None }
+}

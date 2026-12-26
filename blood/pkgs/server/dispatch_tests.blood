@@ -726,6 +726,11 @@ test "service gives no answer to a command that waits for the disk, then exactly
         let _ = SessionServer.take_outbound(first)
         assert SessionServer.submit_client_line(first, test_command_line("late"), 20).outcome is .Handled
         assert SessionServer.take_outbound(first).lines.is_empty()
+        // A later request advances the request counter without changing who should get the delayed answer.
+        let look = encode_client_or_fail(.SnapshotRequest(freemix.protocol.SnapshotRequest { request_id: "look" }))
+        let _ = SessionServer.submit_client_line(first, look, 21)
+        let _ = SessionServer.take_outbound(first)
+        assert SessionServer.active_session_count() == 1
         let _ = SessionServer.tick(25)
         assert SessionServer.take_outbound(first).lines.is_empty()
         let _ = SessionServer.tick(30)

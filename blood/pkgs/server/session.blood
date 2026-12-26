@@ -84,6 +84,13 @@ pub struct ServerSession {
     pub talk_limiter: ratelimit.Limiter,
     /// Admitted through the browser gateway, which some requests refuse.
     pub web: bool = false,
+    /// From its handshake: it sends changes again that were first sent after this.
+    pub repeats_from: Option<freemix.protocol.ReceiptMark> = .None,
+}
+
+/// Whether the session at `index` is still the one that asked, with the same rights.
+priv fn is_caller(core: ServerCore, index: u64, caller: freemix.ingress.CallerContext) -> bool {
+    core.sessions[index].caller is .Some(now) && now.same(caller)
 }
 
 /// Read-only snapshot of one live session for transports and tests.

@@ -82,7 +82,7 @@ priv fn deliver_title_previews(mut core: ServerCore, answers: [TitlePreviewAnswe
     for answer in answers {
         let .Some(i) = find_session_index(core, answer.caller.session_id) else { continue }
         if !core.sessions[i].state.accepts_commands() || core.sessions[i].web ||
-            core.sessions[i].caller != .Some(answer.caller) { continue }
+            !is_caller(core, i, answer.caller) { continue }
         let .Some(server) = core.sessions[i].server.clone() else { continue }
         let picture = match answer.result {
             .Ok(picture) => picture,

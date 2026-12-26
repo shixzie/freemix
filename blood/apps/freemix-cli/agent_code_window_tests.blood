@@ -1,0 +1,104 @@
+namespace freemix_cli_main
+
+// A program that was cut short goes on after others changed the show. The show
+// here is the one of `agent_code_store_tests`: it keeps so many receipts, and
+// judges a repeat by the mark that it brings.
+
+priv struct WtEnd { answer: str, made: Vec<(str, str)>, asked: u64, sent: Vec<AgentSending> }
+
+/// Goes on with `state` on a show that keeps `keep` receipts.
+priv fn wt_resume(state: Vec<u8>, made: Vec<(str, str)>, keep: u64 = 8) -> WtEnd {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { RsMethods, RsStore, NearPrograms } {
+        RsShow.begin(made, 0)
+        RsShow.window(keep, 0)
+        RsDisk.put([state.clone()])
+        let answer = try { agent_resume(rs_name([state.clone()]), "p")?.encode() } catch { e => "failed ${std.json.encode(e)}" }
+        WtEnd { answer, made: RsShow.made(), asked: RsShow.asked().len(), sent: RsShow.sent() }
+    } }
+}
+
+priv fn wt_others(count: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..count { out.push(("other-${i}", "by hand")) }
+    out
+}
+
+priv const WT_CODE: str = "try { return (await tools.mix.cut({ n: 1 })).revision } catch (e) { return 'told: ' + e.message }"
+
+test "agent programs: a change under way is found after 7 others and unknown after 8, and is never sent as a new one" {
+    let whole = rs_run(WT_CODE, [], wt_others(3))
+    let (state, change) = (whole.saved[0].clone(), whole.made[3].clone())
+    let mark = code_unpack(state, RS_KEY.to_vec())?.head.mark
+    assert mark == .Some(freemix.protocol.ReceiptMark { log_id: "log", session: 1, project: 3 })
+    for came in [true, false] { for (others, known) in [(7u64, true), (8, came == false), (9, false)] {
+        let made = wt_others(3)
+        if came { made.push(change.clone()) }
+        made.append_cloned(wt_others(others))
+        // A second resume has the mark of the first try, not one of its own time.
+        for _ in 0..2 {
+            let end = wt_resume(state, made)
+            assert end.asked == 1 && end.sent == [AgentSending { mark: mark.clone(), repeat: true }]
+            if known {
+                assert end.answer.starts_with("{\"result\":\"") && !end.answer.contains("told")
+                assert end.made.len() == made.len() + (if came { 0u64 } else { 1 })
+            } else {
+                // The program cannot catch it.
+                assert end.made == made && end.answer.starts_with("failed ") && end.answer.contains("\"code\":\"outcome_unknown\"")
+                assert end.answer.contains("\"reason\":\"receipt_gone\"") && end.answer.contains("\"pending\":[{\"path\":\"mix.cut\",\"retryKey\":\"${change.0}\",\"outcome\":\"unknown\"}]")
+            }
+        }
+    } }
+}
+
+test "agent programs: a session that ends before a change goes out gets a new mark into the file first" {
+    for (moves, ends) in [(1u64, false), (3, false), (4, true)] {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { RsMethods, RsStore, NearPrograms } {
+            RsShow.window(8, moves)
+            let answer = try { agent_code(WT_CODE, false, "p")?.encode() } catch { e => "failed ${std.json.encode(e)}" }
+            let marks: Vec<u64> = []
+            for state in RsDisk.saved() { if code_unpack(state, RS_KEY.to_vec())?.head.mark is .Some(mark) { marks.push(mark.session) } }
+            if ends {
+                assert RsShow.made().is_empty() && RsShow.sent().is_empty() && answer.contains("told: connection_failed")
+            } else {
+                assert RsShow.made().len() == 1 && answer.contains("\"result\":\"1\"") && marks.len() == moves + 1
+                assert RsShow.sent() == [AgentSending { mark: .Some(freemix.protocol.ReceiptMark { log_id: "log", session: moves + 1 }) }]
+                assert marks[moves] == moves + 1
+            }
+        } }
+    }
+}
+
+test "agent programs: a file that another version kept is not resumed" {
+    let state = rs_run(WT_CODE, [], []).saved[0].clone()
+    let file = code_unpack(state, RS_KEY.to_vec())?
+    let old = code_pack(CodeHead { format: 3, ..file.head }, file.vm, RS_KEY.to_vec())
+    assert (try code_unpack(old, RS_KEY.to_vec())) is .Err(e) && e.code == "run_lost"
+}
+
+test "agent session: a change that is sent again has a session for itself, which brings the first mark" {
+    let code = "const s = await tools.show.get({}); return (await tools.switcher.cut({ project: s.project, log: s.log, revision: s.revision })).accepted"
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        DtDaemon.set(.DropOnce)
+        let out = agt_code(code, "switch")?
+        assert out.stdout.contains("\"result\":true")
+        let hellos = DtDaemon.hellos()
+        // Two for reading and cutting, and the repeat.
+        assert hellos.len() == 3 && DtDaemon.counts() == (3, 3) && hellos[..hellos.len() - 1].all { h => h.is_none() }
+        let .Some(mark) = hellos[hellos.len() - 1].clone() else { assert false; return }
+        assert mark.session == hellos.len() - 1 && mark.log_id == freemix.control.ControlConfig.default_server().log_id
+    }
+}
+
+
+test "receipt window: a second resume after 1,024 intervening receipts still brings the first mark" {
+    let whole = rs_run(WT_CODE, [], [])
+    let state = whole.saved[0].clone()
+    let first = wt_resume(state, whole.made, 1_024)
+    assert first.answer.starts_with("{\"result\":\"1\"") && first.made == whole.made
+    // The process died before replacing the pending file with the first answer.
+    let later = first.made.clone()
+    later.append_cloned(wt_others(1_024))
+    let second = wt_resume(state, later, 1_024)
+    assert second.sent == first.sent && second.asked == 1 && second.made == later
+    assert second.answer.contains("\"code\":\"outcome_unknown\"") && second.answer.contains("\"reason\":\"receipt_gone\"")
+}

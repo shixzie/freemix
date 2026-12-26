@@ -276,6 +276,7 @@ priv struct PagePosition { page: u32, count: u32 }
 
 priv struct PageAnswer {
     principal: u64
+    request: u64 = 0
     key: str
     input: u64
     navigation: freemix.protocol.PagedNavigation
@@ -285,6 +286,7 @@ priv struct PageAnswer {
 /// Page turns are live actions like a media cue: they are not journaled.
 pub struct PageDesk {
     answers: Vec<PageAnswer> = []
+    gone: freemix.ingress.ReceiptsGone = freemix.ingress.ReceiptsGone {}
 }
 
 /// Called with the authority held, including for a late, read-only retry.
@@ -305,10 +307,12 @@ priv fn peer_page(media: std.sync.Mutex<MediaState>, core: freemix.control.Contr
     if !freemix.control.allows_media_transport(caller) {
         return .Some(import_refusal(cmd.id, revision, .PermissionDenied, "turning pages needs an operator"))
     }
-    if turning && freemix.control.read_peer_receipt(core, caller, cmd) is .Some(answer) { return .Some(answer) }
+    if turning && freemix.control.read_peer_receipt(core, caller, cmd, true) is .Some(answer) { return .Some(answer) }
     media.with { mut live =>
         if page_receipt(live.pages, caller, cmd, revision) is .Some(answer) { return .Some(answer) }
         if disc_page_receipt(live.discs, caller, cmd, revision) is .Some(answer) { return .Some(answer) }
+        // Either of the two may have answered it.
+        if turning && (live.pages.gone.open(caller) || live.discs.gone.open(caller)) { return .Some(freemix.ingress.receipt_gone(cmd.id, revision)) }
         if lookup || !turning { return .None }
         let show = freemix.engine.authority_show_view(core.engine)
         if disc_page_command(mut live.discs, show, revision, caller, cmd, core.now_ms) is .Some(answer) {
@@ -396,8 +400,8 @@ priv fn page_command(mut desk: PageDesk, mut timed: TimedImages, show: freemix.e
     if turn_page(mut timed, id, navigation).is_none() {
         return import_refusal(cmd.id, revision, .Unavailable, "the pages are still loading", true)
     }
-    if desk.answers.len() >= MAX_PAGE_ANSWERS { let _ = desk.answers.try_remove(0) }
-    desk.answers.push(PageAnswer { principal: caller.principal_id, key: cmd.idempotency_key.clone(),
+    if desk.answers.len() >= MAX_PAGE_ANSWERS && desk.answers.try_remove(0) is .Some(old) { desk.gone.note(old.principal, old.request) }
+    desk.answers.push(PageAnswer { principal: caller.principal_id, request: caller.request, key: cmd.idempotency_key.clone(),
         input: input.value, navigation, revision })
     .Accepted { id: cmd.id.clone(), revision, scheduled_frame: .None }
 }

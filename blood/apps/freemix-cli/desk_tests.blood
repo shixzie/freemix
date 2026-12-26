@@ -21,6 +21,10 @@ priv struct DtState {
     race: bool = false
     /// The connection ends instead of answering a command.
     drop_command: bool = false
+    /// The same, for the next command only.
+    drop_once: bool = false
+    /// The mark that each session brought.
+    hellos: Vec<Option<freemix.protocol.ReceiptMark>> = []
     /// Queries after a command get no answer.
     mute_after: bool = false
     /// Answers name another server.
@@ -63,6 +67,7 @@ priv shareable service DtDaemon {
     fn role() -> freemix.protocol.Role
     fn revision() -> u64
     fn counts() -> (u64, u64)
+    fn hellos() -> Vec<Option<freemix.protocol.ReceiptMark>>
     fn iso_requests() -> Vec<freemix.protocol.IsoControlRequest>
     fn iso_take() -> (u64, freemix.protocol.IsoTakeState)
     fn feed_orders() -> Vec<freemix.protocol.FeedDeskOrder>
@@ -72,7 +77,7 @@ priv shareable service DtDaemon {
     fn guests() -> GtState
 }
 
-priv enum DtSet { Max(freemix.protocol.Role), Race, Drop(bool), Mute(bool), Foreign(bool), IsoLose, IsoUnknown(bool), IsoRace, IsoGranted(bool), Prod(PtSet), MicLive(bool), Ptz(ZtSet), Delay(LtSet), RestartLose, Guests(GtSet), ReplayNo(str, str) }
+priv enum DtSet { Max(freemix.protocol.Role), Race, Drop(bool), DropOnce, Mute(bool), Foreign(bool), IsoLose, IsoUnknown(bool), IsoRace, IsoGranted(bool), Prod(PtSet), MicLive(bool), Ptz(ZtSet), Delay(LtSet), RestartLose, Guests(GtSet), ReplayNo(str, str) }
 
 priv fn dt_line(message: freemix.protocol.ServerMessage) -> str {
     match (try freemix.protocol.encode_server_line(message)) { .Ok(line) => line, .Err(_) => "" }
@@ -202,18 +207,26 @@ priv fn DtState.iso_control(mut s: DtState, req: freemix.protocol.IsoControlRequ
     match (try freemix.client.encode_command_result_line(result)) { .Ok(line) => line, .Err(_) => "" }
 }
 
+priv fn DtState.snapshot(s: DtState) -> freemix.protocol.SnapshotMessage {
+    let server = freemix.control.ControlConfig.default_server()
+    let state = freemix.control.snapshot_from_show(s.show, s.revision, server.engine_identity())
+    state.receipts = freemix.protocol.ReceiptMark { log_id: server.log_id.clone(), session: s.dials, project: s.revision, desk: s.lines }
+    move state
+}
+
 priv fn DtState.answer(mut s: DtState, line: str) -> str {
     let .Ok(message) = (try freemix.protocol.decode_client_line(line)) else { return "" }
     let muted = s.mute_after && !s.commands.is_empty()
     match message {
         .Handshake(hello) => {
             s.role = freemix.server.clamp_role(hello.desired_role, s.max_role)
+            s.hellos.push(hello.repeats_from.clone())
             let hi = dt_line(.HandshakeResponse(freemix.protocol.HandshakeResponse {
                 protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: s.role, permissions: [],
                 capabilities: freemix.protocol.CapabilityReportSummary { digest: "d", total: 0, available: 0, degraded: 0, unavailable: 0 },
                 server: freemix.control.ControlConfig.default_server(), current_revision: s.revision, outcome: .Snapshot { reason: .NoCursor },
             }))
-            let state = freemix.control.snapshot_from_show(s.show, s.revision, freemix.control.ControlConfig.default_server().engine_identity())
+            let state = s.snapshot()
             "${hi}${dt_line(.Snapshot(state))}"
         }
         .CueDeskRequest(req) => {
@@ -229,7 +242,7 @@ priv fn DtState.answer(mut s: DtState, line: str) -> str {
                 .Ok(msg) => dt_line(.MixerDesk(msg)), .Err(_) => dt_error(req.request_id, "unavailable"),
             }
         }
-        .SnapshotRequest(_) => dt_line(.Snapshot(freemix.control.snapshot_from_show(s.show, s.revision, freemix.control.ControlConfig.default_server().engine_identity()))),
+        .SnapshotRequest(_) => dt_line(.Snapshot(s.snapshot())),
         .IsoDeskRequest(req) => dt_line(.IsoDesk(s.iso_status(req.request_id))),
         .IsoControlRequest(req) => s.iso_control(req),
         .ScriptDeskRequest(req) => if muted { "" } else { { let server = s.server(); pt_scripts(mut s, server, req) } },
@@ -245,6 +258,11 @@ priv fn DtState.answer(mut s: DtState, line: str) -> str {
         .PluginRestartRequest(req) => pn_restart(mut s, req),
         .GuestLobby(req) => gt_lobby(mut s, req),
         .Talkback(req) => gt_talk(mut s, s.server(), req),
+        .Command(_) if s.drop_once => {
+            s.drop_once = false
+            s.ended = true
+            ""
+        }
         .Command(c) => if pt_owns(c.payload) { pt_command(mut s, c) } else if nt_owns(c.payload) { nt_command(mut s, c) } else { s.command(c) },
         _ => "",
     }
@@ -294,6 +312,7 @@ priv layer DtMemory(show: freemix.engine.ShowState): DtDaemon {
                 .Max(role) => s.max_role = role,
                 .Race => s.race = true,
                 .Drop(on) => s.drop_command = on,
+                .DropOnce => s.drop_once = true,
                 .Mute(on) => s.mute_after = on,
                 .Foreign(on) => s.foreign = on,
                 .IsoLose => s.iso.lose = true,
@@ -320,6 +339,7 @@ priv layer DtMemory(show: freemix.engine.ShowState): DtDaemon {
     fn delay() -> LtState { state.with { s => s.delay.clone() } }
     fn restarts() -> Vec<freemix.protocol.PluginRestartRequest> { state.with { s => s.plugins.restarts.clone() } }
     fn guests() -> GtState { state.with { s => s.guests.clone() } }
+    fn hellos() -> Vec<Option<freemix.protocol.ReceiptMark>> { state.with { s => s.hellos.clone() } }
     fn counts() -> (u64, u64) { state.with { s => (s.dials, s.closed) } }
 }
 

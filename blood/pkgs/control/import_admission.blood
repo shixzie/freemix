@@ -16,10 +16,7 @@ pub fn import_admission(core: ControlCore, caller: freemix.ingress.CallerContext
     if caller.web || caller.role != .Admin || authorize_submit(caller, cmd.payload).is_err() {
         return .Err(forbidden_result(cmd.id, revision, "host media imports require local Admin"))
     }
-    let key = freemix.command.IdempotencyKey.new(cmd.idempotency_key.clone())
-    if freemix.engine.authority_receipt(core.engine, key) is .Some(receipt) {
-        return .Err(command_result_from_receipt(receipt))
-    }
+    if project_answered(core, caller, cmd) is .Some(answer) { return .Err(answer) }
     if cmd.expected_revision.is_none() { return .Err(invalid) }
     let plan = match inputs_plan(core, operation) {
         .Ok(value) => value,

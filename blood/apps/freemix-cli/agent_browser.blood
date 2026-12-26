@@ -173,9 +173,10 @@ priv fn agent_page_order(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.pr
                 receipt.push("retryKey", agent_string(agent_text(args, "retryKey")?))
                 return agent_annotate(path, server, revision, receipt.finish())?
             }
-            .CommandResult(.Rejected { id, code, message, current_revision, retryable, reason, .. }) => {
+            .CommandResult(.Rejected { id, code, message, current_revision, retryable, reason, fields }) => {
+                if id != order { fail agent_unknown() }
                 // The daemon says so when it cannot tell what a take or a delay did.
-                if id != order || message.contains("outcome unknown") { fail agent_unknown() }
+                if message.contains("outcome unknown") { fail agent_untold(fields) }
                 wire.sent = false
                 fail agent_refusal(code, reason, .Some(current_revision), retryable)
             }

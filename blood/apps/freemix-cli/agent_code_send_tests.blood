@@ -7,14 +7,14 @@ namespace freemix_cli_main
 /// From the second request for a change on, the show's door gives this answer.
 priv layer SnDoor(refusal: AgentError, times: u64): AgentMethods needs { AgentMethods, RsShow } {
     let turned: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
-    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
-        if RsShow.made().is_empty() || !path.starts_with("mix.") { return AgentMethods.invoke(path, args)? }
+    fn invoke(path: str, args: std.json.Value, sending: AgentSending) -> std.json.Value fails { AgentError } {
+        if RsShow.made().is_empty() || !path.starts_with("mix.") { return AgentMethods.invoke(path, args, sending)? }
         let count = turned.with { mut n =>
             n += 1
             n
         }
         if count <= times { fail refusal.clone() }
-        AgentMethods.invoke(path, args)?
+        AgentMethods.invoke(path, args, sending)?
     }
     ..
 }
@@ -56,13 +56,12 @@ test "agent programs: what the show says after it looked for the receipt does pr
     for code in ["not_found", "conflict", "invalid_command", "refused"] {
         assert sn_run(agent_error(code, "no")).answer.starts_with("{\"result\":\"told: ${code}: no")
     }
-    // The show keeps a receipt only for so many changes.
-    for (now, proof) in [("7", true), ("8", true), ("1006", true), ("1007", false), ("90000", false), ("6", false), ("", false)] {
+    // The show judges a repeat only while it has every receipt since the first try. So the revision says nothing more.
+    for now in ["7", "90000", ""] {
         let e = AgentError { currentRevision: .Some(now.clone()), ..agent_error("revision_conflict", "no") }
-        assert sn_run(e).answer.starts_with("{\"result\":\"told: revision_conflict") == proof
+        assert sn_run(e).answer.starts_with("{\"result\":\"told: revision_conflict")
     }
-    let args = ct_json("{}")
-    assert !code_unmade("scripts.stop", args, agent_error("not_found", "no")) && !code_unmade("browser.save", args, agent_error("not_found", "no"))
+    assert !code_unmade("scripts.stop", agent_error("not_found", "no")) && !code_unmade("browser.save", agent_error("not_found", "no"))
 }
 
 priv const SN_OWN: str = "caller one"
@@ -128,9 +127,9 @@ priv layer SnReader: AgentMethods needs { AgentMethods } {
         if path.starts_with("mix.") { fail agent_error("grant_required", "no") }
         false
     }
-    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+    fn invoke(path: str, args: std.json.Value, sending: AgentSending) -> std.json.Value fails { AgentError } {
         if path.starts_with("mix.") { fail agent_error("grant_required", "no") }
-        AgentMethods.invoke(path, args)?
+        AgentMethods.invoke(path, args, sending)?
     }
     ..
 }

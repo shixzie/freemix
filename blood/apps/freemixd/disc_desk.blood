@@ -17,7 +17,7 @@ priv struct DiscSlot {
 @derive(Copy, Eq, Show)
 priv enum DiscAsk { Disc(DiscCommand), Page(freemix.protocol.PagedNavigation) }
 
-priv struct DiscAnswer { principal: u64, key: str, input: u64, ask: DiscAsk, revision: u64 }
+priv struct DiscAnswer { principal: u64, request: u64, key: str, input: u64, ask: DiscAsk, revision: u64 }
 
 /// Answers kept for repeated requests, so a lost reply never skips two chapters.
 priv const MAX_DISC_ANSWERS: u64 = 64
@@ -26,6 +26,7 @@ priv const MAX_DISC_ANSWERS: u64 = 64
 pub struct DiscDesk {
     slots: Vec<DiscSlot> = []
     answers: Vec<DiscAnswer> = []
+    gone: freemix.ingress.ReceiptsGone = freemix.ingress.ReceiptsGone {}
     /// From a successful start until the close. While set, `DiscFeeds.pump_once` has work, also
     /// after the last disc was retired.
     started: bool = false
@@ -192,9 +193,9 @@ priv fn disc_refusal(id: str, revision: u64, fault: freemix.playback.DiscFault) 
     }
 }
 
-priv fn disc_remember(mut desk: DiscDesk, principal: u64, key: str, input: u64, ask: DiscAsk, revision: u64) {
-    if desk.answers.len() >= MAX_DISC_ANSWERS { let _ = desk.answers.try_remove(0) }
-    desk.answers.push(DiscAnswer { principal, key: key.clone(), input, ask, revision })
+priv fn disc_remember(mut desk: DiscDesk, caller: freemix.ingress.CallerContext, key: str, input: u64, ask: DiscAsk, revision: u64) {
+    if desk.answers.len() >= MAX_DISC_ANSWERS && desk.answers.try_remove(0) is .Some(old) { desk.gone.note(old.principal, old.request) }
+    desk.answers.push(DiscAnswer { principal: caller.principal_id, request: caller.request, key: key.clone(), input, ask, revision })
 }
 
 /// The answer to a key this desk has seen, or None. It changes nothing. `ask` None is any
@@ -223,7 +224,7 @@ priv fn disc_command(mut desk: DiscDesk, show: freemix.engine.ShowState, revisio
     if disc_receipt(desk, caller, id, key, input, .Some(DiscAsk.Disc(command)), revision) is .Some(answer) { return answer }
     if !disc_owned(desk, show, input) { return import_refusal(id, revision, .Unavailable, "the input plays no disc") }
     if (try DiscFeeds.control(input, command, now_ms)) is .Err(fault) { return disc_refusal(id, revision, fault) }
-    disc_remember(mut desk, caller.principal_id, key, input, DiscAsk.Disc(command), revision)
+    disc_remember(mut desk, caller, key, input, DiscAsk.Disc(command), revision)
     .Accepted { id: id.clone(), revision, scheduled_frame: .None }
 }
 
@@ -300,7 +301,7 @@ priv fn disc_page_command(mut desk: DiscDesk, show: freemix.engine.ShowState, re
             if (try DiscFeeds.control(id, command, now_ms)) is .Err(fault) { return .Some(disc_refusal(cmd.id, revision, fault)) }
         }
     }
-    disc_remember(mut desk, caller.principal_id, cmd.idempotency_key, id, asked.1, revision)
+    disc_remember(mut desk, caller, cmd.idempotency_key, id, asked.1, revision)
     .Some(.Accepted { id: cmd.id.clone(), revision, scheduled_frame: .None })
 }
 

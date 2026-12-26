@@ -1,0 +1,150 @@
+namespace freemix.server
+
+/// A camera desk that counts what it carries out.
+priv service RwsDesk { fn moved() -> u64 }
+
+priv layer RwsRig: ShowHost, RwsDesk {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn moved() -> u64 { count.with { n => n } }
+    fn ptz_control(_caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzControlRequest, _now_ms: u64) -> freemix.protocol.CommandResult {
+        count.with { mut n => n += 1 }
+        .Accepted { id: request.request_id.clone(), revision: 10, scheduled_frame: .None }
+    }
+}
+
+/// A session of `principal`, that repeats what was first sent after `mark`.
+priv fn rws_join(mut core: ServerCore, principal: u64, mark: Option<freemix.protocol.ReceiptMark>, now_ms: u64) -> (u64, freemix.protocol.ReceiptMark)
+    needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, ShowHost, ImportHost, freemix.ingress.Editors, TitlePreviewHost, ProductionHost, PhoneHost }
+    fails { AdmissionError, freemix.protocol.WireError } {
+    let id = admit_session(mut core, .Some(RoleGrant { principal_id: principal, max_role: .Operator }), now_ms)?.session_id
+    let hello = freemix.protocol.HandshakeRequest { client_type: .Cli, repeats_from: mark.clone(), ..test_handshake_request(.Operator) }
+    let _ = dispatch_managed_line(mut core, id, encode_client_or_fail(.Handshake(hello)), now_ms)
+    let lines = take_outbound(mut core, id).lines
+    let .HandshakeResponse(answer) = freemix.protocol.decode_server_line(lines[0])? else { assert false; return (id, freemix.protocol.ReceiptMark {}) }
+    // The snapshot has the same mark, for a client that reads only that.
+    if lines.len() > 1 && freemix.protocol.decode_server_line(lines[1])? is .Snapshot(state) { assert state.receipts == answer.receipts }
+    (id, answer.receipts.clone())
+}
+
+priv layer RwsShow(log_id: str): freemix.ingress.Authority {
+    fn handshake(_caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
+        let server = freemix.protocol.ServerIdentity { log_id: log_id.clone(), ..test_server_identity() }
+        let engine = server.engine_identity()
+        freemix.ingress.HandshakeReply {
+            response: freemix.protocol.HandshakeResponse {
+                protocol: req.protocol, granted_role: req.desired_role, permissions: [], capabilities: test_caps(), server, current_revision: 7,
+                outcome: .Snapshot { reason: .NoCursor }, receipts: freemix.protocol.ReceiptMark { project: 40 },
+            },
+            initial: .Some(.SnapshotData(freemix.protocol.SnapshotMessage { engine, ..test_snapshot() })),
+        }
+    }
+    fn submit(_caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        // The old session must never submit a second time, even to collect the answer.
+        assert cmd.id != "waiting"
+        .Accepted { id: cmd.id.clone(), revision: 7, scheduled_frame: .None }
+    }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { test_snapshot() }
+    fn events_page(_after: u64, _max: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } { fail freemix.ingress.AuthorityError.Unavailable { detail: "none" } }
+}
+
+priv fn rws_line(id: str, key: str) -> str {
+    let target = freemix.protocol.PtzTarget { input: freemix.protocol.WireInputId { value: 1 }, run: 9, generation: 2, epoch: 3 }
+    encode_client_or_fail(.PtzControlRequest(freemix.protocol.PtzControlRequest {
+        request_id: id.clone(), expected_revision: .None, deadline_ms: .None, command: .Recall { target, slot: 1 }, retry_key: .Some(key.clone()),
+    }))
+}
+
+priv fn rws_send(mut core: ServerCore, session: u64, id: str, key: str, now_ms: u64) -> freemix.protocol.CommandResult
+    needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, ShowHost, ImportHost, freemix.ingress.Editors, TitlePreviewHost, ProductionHost, PhoneHost } {
+    let _ = dispatch_managed_line(mut core, session, rws_line(id, key), now_ms)
+    decode_command_result_line(take_outbound(mut core, session).lines[0])
+}
+
+priv fn rws_config() -> ServerConfig { ServerConfig { max_sessions: 16, max_pending_handshakes: 16, command_rate: RateLimit { per_second: 1_000, burst: 1_000 }, ..test_config() } }
+
+priv fn rws_open(answer: freemix.protocol.CommandResult) -> bool {
+    answer is .Rejected { id: "again", code: "outcome_unknown", retryable: false, fields, .. } && fields[0].code == freemix.protocol.RECEIPT_GONE
+}
+
+test "receipt window: an order to a desk is made after 31 others of its caller and unknown after 32" {
+    provide { NoMediaHost, WebAccessManager.Unavailable, RwsShow("log-a") } { provide { RwsRig } {
+        let before: u64 = 0
+        for (others, made) in [(31u64, true), (32, false)] {
+            let core = ready_core(rws_config())?
+            let (first, mark) = rws_join(mut core, 7, .None, 1)?
+            assert mark.log_id == "log-a" && mark.session == first && mark.project == 40 && mark.desk == core.requests
+            assert rws_send(mut core, first, "one", "key", 2) is .Accepted { .. }
+            let (neighbour, _) = rws_join(mut core, 8, .None, 3)?
+            for i in 0..90u64 { assert rws_send(mut core, neighbour, "n", "n${i}", 4) is .Accepted { .. } }
+            let (more, _) = rws_join(mut core, 7, .None, 5)?
+            for i in 0..others { assert rws_send(mut core, more, "m", "m${i}", 6) is .Accepted { .. } }
+            assert RwsDesk.moved() == before + 91 + others
+            let (again, _) = rws_join(mut core, 7, .Some(mark.clone()), 7)?
+            let answer = rws_send(mut core, again, "again", "key", 8)
+            if made { assert answer is .Accepted { id: "again", .. } } else { assert rws_open(answer) }
+            assert RwsDesk.moved() == before + 91 + others
+            // One that never came is made now, once, or not at all.
+            let never = rws_send(mut core, again, "again", "never", 9)
+            if made { assert never is .Accepted { .. } && rws_send(mut core, again, "again", "never", 10) is .Accepted { .. } } else { assert rws_open(never) }
+            before += 91 + others + (if made { 1u64 } else { 0 })
+            assert RwsDesk.moved() == before
+        }
+    } }
+}
+
+test "receipt window: the session of the first try and earlier repeats end before a repeat is judged, and nobody else's does" {
+    provide { NoMediaHost, WebAccessManager.Unavailable, RwsShow("log-a") } { provide { RwsRig } {
+        let core = ready_core(rws_config())?
+        let (first, mark) = rws_join(mut core, 7, .None, 1)?
+        let (own, _) = rws_join(mut core, 7, .None, 1)?
+        let (neighbour, _) = rws_join(mut core, 8, .None, 1)?
+        let .Some(sender) = core.sessions[0].caller else { assert false; return }
+        assert sender.session_id == first
+        core.unanswered.push(UnansweredCommand { caller: sender, command: test_command("waiting"), authoring: false })
+        let (repeat, _) = rws_join(mut core, 7, .Some(mark.clone()), 2)?
+        answer_later(mut core, 2)
+        assert core.unanswered.is_empty()
+        assert core.active_session_count() == 3 && core.session_count() == 4 && core.pending_handshake_count() == 0
+        // The first try lay unread on the old connection. It is not carried out any more.
+        assert dispatch_managed_line(mut core, first, rws_line("late", "key"), 3).outcome is .Closed && RwsDesk.moved() == 0
+        assert take_outbound(mut core, first).closed && core.session_count() == 3
+        let (second, _) = rws_join(mut core, 7, .Some(mark.clone()), 4)?
+        assert core.active_session_count() == 3 && core.session_count() == 4
+        assert dispatch_managed_line(mut core, repeat, rws_line("late", "key"), 5).outcome is .Closed && RwsDesk.moved() == 0
+        assert take_outbound(mut core, repeat).closed && core.session_count() == 3
+        assert rws_send(mut core, second, "again", "key", 6) is .Accepted { .. } && RwsDesk.moved() == 1
+        for id in [own, neighbour] { assert core.session_info(id) is .Some(info) && info.state == .Active }
+        // Another caller cannot end it, whatever number it names.
+        let (_, _) = rws_join(mut core, 8, .Some(freemix.protocol.ReceiptMark { session: own, ..mark.clone() }), 7)?
+        assert core.session_info(own) is .Some(info) && info.state == .Active
+    } }
+}
+
+test "hostile: receipt window: after a restart the old numbers end no session, and every repeat is unknown" {
+    provide { NoMediaHost, WebAccessManager.Unavailable, RwsShow("log-b") } { provide { RwsRig } {
+        let core = ready_core(rws_config())?
+        let (other, _) = rws_join(mut core, 7, .None, 1)?
+        let old = freemix.protocol.ReceiptMark { log_id: "log-a", session: other, project: 0, desk: 0 }
+        let (repeat, _) = rws_join(mut core, 7, .Some(old), 2)?
+        assert core.session_info(other) is .Some(info) && info.state == .Active
+        assert rws_open(rws_send(mut core, repeat, "again", "key", 3)) && RwsDesk.moved() == 0
+        // So is one with numbers that this run has not reached.
+        let (ahead, _) = rws_join(mut core, 7, .Some(freemix.protocol.ReceiptMark { log_id: "log-b", session: 99, project: 0, desk: 1_000 }), 4)?
+        assert rws_open(rws_send(mut core, ahead, "again", "key", 5)) && RwsDesk.moved() == 0
+    } }
+}
+
+test "hostile: receipt window: a browser gets no mark and may not repeat" {
+    provide { NoMediaHost, WebAccessManager.Unavailable, RwsShow("log-a") } { provide { RwsRig } {
+        let core = ready_core(rws_config())?
+        let (own, mark) = rws_join(mut core, 7, .None, 1)?
+        for with_mark in [false, true] {
+            let id = admit_web_session(mut core, .Some(RoleGrant { principal_id: 7, max_role: .Operator }), 2)?.session_id
+            let hello = freemix.protocol.HandshakeRequest { client_type: .Web, repeats_from: if with_mark { .Some(mark.clone()) } else { .None }, ..test_handshake_request(.Operator) }
+            let _ = dispatch_managed_line(mut core, id, encode_client_or_fail(.Handshake(hello)), 3)
+            let .HandshakeResponse(answer) = freemix.protocol.decode_server_line(take_outbound(mut core, id).lines[0])? else { assert false; return }
+            if with_mark { assert answer.outcome is .Rejected { error } && error.code == "permission_denied" } else { assert answer.receipts == freemix.protocol.ReceiptMark {} }
+        }
+        assert core.session_info(own) is .Some(info) && info.state == .Active
+    } }
+}

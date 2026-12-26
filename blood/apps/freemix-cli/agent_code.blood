@@ -24,6 +24,10 @@ priv const CODE_RETRY_MS: i64 = 10_000
 priv const CODE_LONG_MS: i64 = 1_000
 /// The longest rest before the client's cancellation is looked for again.
 priv const CODE_REST_MS: i64 = 250
+/// The longest pause between two repeats, in such rests.
+priv const CODE_RESTS: u64 = 8
+/// How often the session may end between the note in the file and the sending.
+priv const CODE_MOVES: u64 = 4
 priv const CODE_MAX_RECEIPT: u64 = 8_192
 priv const CODE_MAX_RECEIPTS: u64 = 262_144
 priv const CODE_MAX_TOLD: u64 = 2_048
@@ -50,7 +54,10 @@ errors      A refused call throws an Error; its message starts with the code, su
             If nobody catches it, the program fails with that code. A change with an unknown outcome,
             a cancelled request and a limit end the program at once and cannot be caught.
 lost link   A read, and a change that got no answer, is sent again with the same retryKey for a while. The
-            daemon makes a change with one key only once.
+            daemon makes a change with one key only once, and says made, not made or unknown. Unknown is when the
+            receipt may be gone: it keeps 1,024 receipts of the project for everybody (a replay or reel order takes
+            two), and for each caller 32 of the desks, 32 of drawing, 64 of browser pages and 64 of live delays. It
+            keeps 64 page turns and 64 disc orders for everybody. Unknown ends the program and makes nothing.
 resume      A program is kept before each change and before a long wait. If this server ends in the middle,
             start it again and send { resume: "run-..." } in place of code. freemix://programs lists them.
             It goes on where it was, and only with the key that started it. Kept for a day.
@@ -104,6 +111,8 @@ priv struct CodeBook {
     sending: u64 = 0
     /// That change by its name and retry key.
     open: Option<CodePending> = .None
+    /// The daemon's receipts just before that change was sent for the first time.
+    mark: Option<freemix.protocol.ReceiptMark> = .None
     /// The change that an earlier process may have sent already, or 0.
     resumed: u64 = 0
     /// There is a file.
@@ -219,25 +228,16 @@ priv fn code_unknown(e: AgentError) -> AgentError {
     out
 }
 
-/// The show keeps the newest 1,024 receipts, and each change of the project makes a new revision. Replay and reel orders take
-/// places too and make none, so this is a bound for the changes of the project alone.
-priv const CODE_RECEIPTS_KEPT: u64 = 1_000
-
-/// Whether this refusal of a repeated change proves that the first try did not make it. The show looks for the first
-/// receipt after it has let the caller in and before it judges the change, so only a judgement proves it. Whatever comes
-/// from the way there does not: the key, the role, the session, the time. A new code is no proof until it stands here.
-priv fn code_unmade(path: str, args: std.json.Value, e: AgentError) -> bool {
+/// Whether this refusal of a repeated change says that the first try did not make it either. The daemon ends the session of
+/// the first try, looks for its receipt, and judges the change only if no receipt since then is gone. So a judgement says it.
+/// Whatever comes from the way there does not: the key, the role, the session, the time. A new code says nothing until it
+/// stands here.
+priv fn code_unmade(path: str, e: AgentError) -> bool {
     if e.unknown || e.retryable { return false }
     match e.code {
-        "revision_conflict" => {
-            // After so many changes its receipt may be gone, and then this is all that the show can say.
-            let sent = std.num.parse_u64(mcp_text(args, "revision") ?? "") ?? return false
-            let now = std.num.parse_u64(e.currentRevision ?? "") ?? return false
-            now >= sent && now - sent < CODE_RECEIPTS_KEPT
-        }
         // These two look for the script's run or the page before they send. A stop that worked is a reason not to find it.
         "not_found" => !(path is "scripts.stop" | "browser.save"),
-        "conflict" | "invalid_command" | "refused" | "unsupported" | "invalid_argument" | "missing_field" | "unknown_field"
+        "revision_conflict" | "conflict" | "invalid_command" | "refused" | "unsupported" | "invalid_argument" | "missing_field" | "unknown_field"
             | "duplicate_field" | "invalid_module" | "too_large" | "too_deep" => true,
         _ => false,
     }
@@ -255,28 +255,60 @@ priv fn code_patience(book: CodeBook, e: AgentError, open: bool) -> i64 {
     if book.reached || e.code is "connection_failed" | "timeout" { CODE_RETRY_MS } else { 0 }
 }
 
+/// Sends one call once. Before a change goes out, the file has it with the daemon's receipts until then.
+priv fn code_try(mut run: freemix.codemode.Remote, mut book: CodeBook, path: str, args: std.json.Value, write: bool, open: bool) -> std.json.Value
+    needs { AgentMethods, CodeStore, freemix.codemode.Wire } fails { AgentError } {
+    if !write { return AgentMethods.invoke(path, args, AgentSending {})? }
+    // The mark stays that of the first try, however often it is repeated.
+    if open { return AgentMethods.invoke(path, args, AgentSending { mark: book.mark.clone(), repeat: true })? }
+    let mark = AgentMethods.mark(path, args)?
+    if book.mark != .Some(mark.clone()) {
+        book.mark = .Some(mark.clone())
+        code_save(mut run, mut book)
+    }
+    AgentMethods.invoke(path, args, AgentSending { mark: .Some(mark) })?
+}
+
 /// Sends one call until it has an answer, or nobody can say what became of it. `lost` means that
 /// it may have been sent before. A repeat has the same retry key, so a change is made only once.
-priv fn code_send(mut book: CodeBook, path: str, args: std.json.Value, write: bool, lost: bool) -> std.json.Value needs { AgentMethods, std.sys.Clock } fails { AgentError } {
+priv fn code_send(mut run: freemix.codemode.Remote, mut book: CodeBook, path: str, args: std.json.Value, write: bool, lost: bool) -> std.json.Value
+    needs { AgentMethods, CodeStore, freemix.codemode.Wire, std.sys.Clock } fails { AgentError } {
     let open = lost && write
     // Not the time of day: that may be set back while this waits.
     let began = remote_now().to_i64()
+    let (rests, moved) = (1u64, 0u64)
     loop {
-        let e = match (try AgentMethods.invoke(path, args)) {
+        let e = match (try code_try(mut run, mut book, path, args, write, open)) {
             .Ok(answer) => {
                 book.reached = true
                 return answer
             },
             .Err(e) => e,
         }
+        // The session ended while it rested. The next one has another mark, which has to be in the file first.
+        if e.code == AGENT_MOVED {
+            moved += 1
+            if moved < CODE_MOVES { continue }
+            fail AgentError { code: "connection_failed", ..e }
+        }
         if e.unknown { open = true }
-        let ended = e.code is "cancelled" | "client_gone"
-        let asks = code_no_answer(e, open)
-        if !ended && !asks && (!open || code_made(e) || code_unmade(path, args, e)) { fail e }
-        // Open, and refused on the way: asking again gives no other answer.
-        if ended || !asks || remote_now().to_i64() - began >= code_patience(book, e, open) { fail if open { code_unknown(e) } else { e } }
-        AgentMethods.rest(CODE_REST_MS.to_u64()) catch { gone => fail if open { code_unknown(gone) } else { gone } }
+        if code_ends(book, path, e, open, remote_now().to_i64() - began) is .Some(last) { fail last }
+        // Each repeat has a session of its own, so they come more and more slowly.
+        for _ in 0..rests { AgentMethods.rest(CODE_REST_MS.to_u64()) catch { gone => fail if open { code_unknown(gone) } else { gone } } }
+        if open { rests = std.num.min<u64>(rests * 2, CODE_RESTS) }
     }
+}
+
+/// What the call ends with after this failure, or None if it is worth asking again. `open` means that it may have been made.
+priv fn code_ends(book: CodeBook, path: str, e: AgentError, open: bool, waited_ms: i64) -> Option<AgentError> {
+    // Asking again would not bring the receipt back.
+    if e.unknown && e.reason == .Some(freemix.protocol.RECEIPT_GONE) { return .Some(e.clone()) }
+    let ended = e.code is "cancelled" | "client_gone"
+    let asks = code_no_answer(e, open)
+    if !ended && !asks && (!open || code_made(e) || code_unmade(path, e)) { return .Some(e.clone()) }
+    // Open, and refused on the way: asking again gives no other answer.
+    if ended || !asks || waited_ms >= code_patience(book, e, open) { return .Some(if open { code_unknown(e) } else { e.clone() }) }
+    .None
 }
 
 /// Carries out one call. It fails only where the program must not go on.
@@ -287,15 +319,15 @@ priv fn code_do(mut run: freemix.codemode.Remote, mut book: CodeBook, call: free
         // This launch may not do what an earlier one may have sent already.
         e => if book.resumed == call.id { true } else { fail e }
     }
-    if !write { return code_send(mut book, call.path, args, false, false)? }
+    if !write { return code_send(mut run, mut book, call.path, args, false, false)? }
     let (keyed, key) = code_keyed(book, args, call.id)
     let lost = book.resumed == call.id
     if !lost {
         book.sending = call.id
         book.open = .Some(CodePending { path: call.path.clone(), retryKey: key.clone(), outcome: "unknown" })
-        code_save(mut run, mut book)
+        book.mark = .None
     }
-    let done = try code_send(mut book, call.path, keyed, true, lost)
+    let done = try code_send(mut run, mut book, call.path, keyed, true, lost)
     book.sending = 0
     book.resumed = 0
     book.open = .None
@@ -364,7 +396,7 @@ priv fn code_look(mut book: CodeBook, held: freemix.codemode.Held) -> Option<std
     let w = code_wait_of(code_input(held.call))?
     if AgentMethods.check(w.read, [], false)? { fail code_wait_bad("wait_for only repeats reads, and ${w.read} is a change.") }
     let until = held.since_ms + w.timeout_ms
-    let last: str = match (try AgentMethods.invoke(w.read, w.args)) {
+    let last: str = match (try AgentMethods.invoke(w.read, w.args, AgentSending {})) {
         .Ok(answer) => {
             let got = code_field(answer, w.field)
             if book.dry || code_met(w, got) { return .Some(answer) }

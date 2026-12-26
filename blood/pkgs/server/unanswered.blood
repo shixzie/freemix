@@ -14,12 +14,19 @@ pub struct UnansweredCommand {
 priv fn answer_later(mut core: ServerCore, now_ms: u64) needs { freemix.ingress.Authority } {
     while !core.unanswered.is_empty() {
         let item = core.unanswered[0].clone()
+        // The peer queue owns the append. Once the session ends, never submit its old command again to fetch an answer.
+        let .Some(index) = find_session_index(core, item.caller.session_id) else {
+            let _ = core.unanswered.try_remove(0)
+            continue
+        }
+        if !core.sessions[index].state.accepts_commands() || !is_caller(core, index, item.caller) {
+            let _ = core.unanswered.try_remove(0)
+            continue
+        }
         let answer: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> =
             try freemix.ingress.Authority.submit(item.caller, item.command)
         if answer is .Err(.Pending) { return }
         let _ = core.unanswered.try_remove(0)
-        let .Some(index) = find_session_index(core, item.caller.session_id) else { continue }
-        if !core.sessions[index].state.accepts_commands() || core.sessions[index].caller != .Some(item.caller) { continue }
         let result = match answer {
             .Ok(found) => if item.authoring && !result_answers(found, item.command.id) {
                 foreign_authoring_result(item.command.id, core.sessions[index].current_revision)

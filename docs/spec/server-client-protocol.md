@@ -5466,6 +5466,16 @@ implementation). Each part adds its sentence here when it lands.
   the slowest frame in a hundred is over, the scene that costs most, and the
   smallest thing to take out. The time over is measured; what one part takes of
   it is an estimate. It is null while no frame was measured.
+- The answer to a handshake and every snapshot carry `receipts`: the log ID, the
+  session, and how many receipts of the project and how many client messages
+  there were until then. A client that sends changes again, with the same retry
+  keys, opens a session of its own and names in `repeats_from` the mark that it
+  held before it sent them first. The daemon ends the session of the first try.
+  It then answers each repeat with the first receipt if there is one, judges the
+  change as new if every receipt since the mark is still there, and otherwise
+  makes nothing and refuses it with `outcome_unknown` and the field code
+  `receipt_gone`. After a restart every repeat without a receipt is refused so.
+  A browser gets no mark and may not repeat.
 - 2.200 is refused.
 - An operator says how an opaque web page is drawn (IN-013): the browser order
   `display` takes `auto`, `own` or `capture`, and the page's row tells with

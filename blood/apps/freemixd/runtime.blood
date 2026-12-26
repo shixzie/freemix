@@ -567,6 +567,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn browser_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.BrowserControlRequest, now_ms: u64)
         -> Option<freemix.protocol.CommandResult> {
+        // One hold of the authority from the look for the receipt to the page's answer: the same order from another session
+        // waits here and then finds the receipt. So a browser order needs no reservation before it acts.
         state.with { core => .Some(submit_browser_order(media, core, page_answers, caller, request, now_ms)) }
     }
 

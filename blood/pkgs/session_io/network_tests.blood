@@ -394,7 +394,11 @@ test "a session over the limit is told when to come again, and an open one may a
         let look = freemix.protocol.encode_client_line(.SnapshotRequest(freemix.protocol.SnapshotRequest { request_id: "look-1" }))?
         send_text(first, "Bearer viewer\n${hello(.None)?}${look}")?
         let seen = collect(first, 0, 3)?
-        assert seen[1].contains("\"Snapshot\"") && seen[2] == seen[1]
+        // The same show, and the mark of its receipts one request further on.
+        let .Snapshot(one) = freemix.protocol.decode_server_line(seen[1])? else { assert false; return }
+        let .Snapshot(two) = freemix.protocol.decode_server_line(seen[2])? else { assert false; return }
+        assert one.receipts.session != 0 && two.receipts == freemix.protocol.ReceiptMark { desk: one.receipts.desk + 1, ..one.receipts.clone() }
+        assert two == freemix.protocol.SnapshotMessage { receipts: two.receipts.clone(), ..one.clone() }
         // Tokens of the limiter are spent as fast as sessions are opened.
         while (try freemix.server.SessionServer.connect("viewer", 0)) is .Ok(grant) {
             let _ = freemix.server.SessionServer.disconnect(grant.session_id, .ClientDisconnect)

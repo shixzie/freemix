@@ -48,7 +48,7 @@ priv fn complete_import(mut core: ServerCore, now: u64) needs { ImportHost } {
     let index = find_session_index(core, caller.session_id)
     let active = index is .Some(i) && core.status.readiness == .Ready &&
         (caller.role == .Admin || freemix.protocol.grade_desk_allowed(caller.role, caller.web)) &&
-        !core.sessions[i].web && core.sessions[i].state.accepts_commands() && core.sessions[i].caller == .Some(caller)
+        !core.sessions[i].web && core.sessions[i].state.accepts_commands() && is_caller(core, i, caller)
     let .Some(result) = ImportHost.finish_import(active, now) else { return }
     if active && index is .Some(at) {
         note_result_revision(mut core, at, result)

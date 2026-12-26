@@ -17,6 +17,8 @@ priv struct RemoteWire {
     secrets: Vec<str>
     /// The session has only read so far, so a failure changed nothing.
     only_read: bool = false
+    /// From the last snapshot.
+    receipts: freemix.protocol.ReceiptMark = freemix.protocol.ReceiptMark {}
 }
 
 priv fn remote_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
@@ -148,11 +150,11 @@ priv fn remote_next(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> Option<free
 /// Sends the token and handshake, checks the granted role, and returns the
 /// project state.
 priv fn remote_hello(
-    fd: std.os.Fd, mut w: RemoteWire, token: str, role: freemix.protocol.Role, until: u64,
+    fd: std.os.Fd, mut w: RemoteWire, token: str, role: freemix.protocol.Role, until: u64, repeats: Option<freemix.protocol.ReceiptMark> = .None,
 ) -> freemix.protocol.SnapshotMessage needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { CliFailure } {
     let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
-        client_type: .Cli, desired_role: role, resume_cursor: .None,
+        client_type: .Cli, desired_role: role, resume_cursor: .None, repeats_from: repeats.clone(),
     })) catch { _ => fail CliFailure.domain("invalid handshake") }
     std.sys.Net.set_nonblocking(fd, true) catch { _ => fail remote_fault(w, "could not set up the control connection") }
     remote_write(fd, w, "Bearer ${token}\n${hello}", until)?
@@ -183,6 +185,7 @@ priv fn remote_hello(
                 if revision != .Some(snapshot.revision) || !snapshot.engine.matches_server(server) {
                     fail CliFailure.domain("the snapshot does not match the handshake")
                 }
+                w.receipts = snapshot.receipts.clone()
                 if snapshot.playlist_follows {
                     w.playlist = remote_playlist(fd, mut w, snapshot, until)?
                 }
@@ -303,7 +306,8 @@ priv const REMOTE_PATIENCE_MS: u64 = 30_000
 /// as it says, and a little more each time so that many clients do not come
 /// back together. The caller owns the socket and gives its commands their time
 /// from here on. `each_ms` is the time of one attempt.
-priv fn remote_open(addr: std.sys.SocketAddr, each_ms: u64, token: str, role: freemix.protocol.Role, secrets: Vec<str>)
+priv fn remote_open(addr: std.sys.SocketAddr, each_ms: u64, token: str, role: freemix.protocol.Role, secrets: Vec<str>,
+    repeats: Option<freemix.protocol.ReceiptMark> = .None)
     -> (i32, RemoteWire, freemix.protocol.SnapshotMessage)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     let patience = remote_now() + REMOTE_PATIENCE_MS
@@ -316,7 +320,7 @@ priv fn remote_open(addr: std.sys.SocketAddr, each_ms: u64, token: str, role: fr
         let wire = RemoteWire {
             rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .None, sent: false, secrets: secrets.clone(),
         }
-        let hello = try remote_hello(fd, mut wire, token, role, remote_now() + each_ms)
+        let hello = try remote_hello(fd, mut wire, token, role, remote_now() + each_ms, repeats)
         let failure = match hello {
             .Ok(snapshot) => return (std.os.into_raw(move fd), move wire, snapshot.clone()),
             .Err(error) => error.clone(),

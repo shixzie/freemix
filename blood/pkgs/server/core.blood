@@ -41,6 +41,10 @@ pub struct ServerCore {
     pub talk_sessions: Vec<u64> = [],
     /// Answers to desk changes that carried a retry key.
     pub desk_receipts: Vec<DeskReceipt> = [],
+    /// Which of them were dropped.
+    pub desk_gone: freemix.ingress.ReceiptsGone = freemix.ingress.ReceiptsGone {},
+    /// Client messages so far. Each has its number in its caller, and receipts keep it.
+    pub requests: u64 = 0,
     /// Commands the authority has taken and not yet answered, oldest first.
     pub unanswered: Vec<UnansweredCommand> = [],
 }
@@ -759,6 +763,17 @@ pub fn prepare_handshake(
         client_type: request.client_type,
         desired_role: desired,
         resume_cursor: request.resume_cursor.clone(),
+        repeats_from: request.repeats_from.clone(),
+    }
+    if request.repeats_from is .Some(mark) {
+        // One token can be on several browsers, and none of them may end another's session.
+        if core.sessions[index].web {
+            let error = freemix.protocol.StructuredError.new("permission_denied", "a browser session cannot repeat the changes of another", false)
+            let new_state = reject_handshake_at(mut core, index, desired, error, now_ms)
+            return HandshakePrep.Rejected { code: "permission_denied", state: new_state }
+        }
+        core.sessions[index].repeats_from = .Some(mark.clone())
+        end_repeated(mut core, index, mark)
     }
     let caller = freemix.ingress.CallerContext {
         principal_id,
@@ -767,6 +782,42 @@ pub fn prepare_handshake(
         web: core.sessions[index].web,
     }
     HandshakePrep.CallAuthority { caller, request: clamped_request }
+}
+
+/// What the session at `index` sends again may still lie unread on the connection it was first sent on. It must not come in
+/// after the answer that it was not made. So that session ends now, and so does every other that repeated the same changes.
+priv fn end_repeated(mut core: ServerCore, index: u64, mark: freemix.protocol.ReceiptMark) {
+    // The session numbers of another run say nothing here.
+    if !(core.last_server_identity is .Some(known) && known.log_id == mark.log_id) { return }
+    for i in 0..core.sessions.len() {
+        if i == index || core.sessions[i].principal_id != core.sessions[index].principal_id { continue }
+        if core.sessions[i].id == mark.session || core.sessions[i].repeats_from == .Some(mark.clone()) {
+            // What it was already told still goes out, and nothing more is read.
+            let _ = drain_session_at(mut core, i, .ClientDisconnect)
+        }
+    }
+}
+
+/// What the session at `index` repeats, in the run with this log.
+priv fn session_repeats(core: ServerCore, index: u64, log_id: str) -> freemix.ingress.Repeats {
+    let .Some(mark) = core.sessions[index].repeats_from else { return .No }
+    if mark.log_id == log_id { .Since { project: mark.project, desk: mark.desk } } else { .Lost }
+}
+
+/// Gives the message that has just come in its number, before anything is done with it.
+priv fn count_request(mut core: ServerCore, index: u64) {
+    core.requests = core.requests.saturating_add(1)
+    if core.sessions[index].caller is .Some(known) {
+        core.sessions[index].caller = .Some(freemix.ingress.CallerContext { request: core.requests, ..known })
+    }
+}
+
+/// The mark for the session at `index`. A browser gets none: it cannot repeat.
+priv fn receipt_mark(core: ServerCore, index: u64, response: freemix.protocol.HandshakeResponse) -> freemix.protocol.ReceiptMark {
+    if core.sessions[index].web { return freemix.protocol.ReceiptMark {} }
+    freemix.protocol.ReceiptMark {
+        log_id: response.server.log_id.clone(), session: core.sessions[index].id, project: response.receipts.project, desk: core.requests,
+    }
 }
 
 pub fn fail_handshake(
@@ -890,6 +941,7 @@ pub fn complete_handshake(
                 server: reply.response.server.clone(),
                 current_revision: reply.response.current_revision,
                 outcome: reply.response.outcome.clone(),
+                receipts: receipt_mark(core, index, reply.response),
             }
             let status = enqueue_server_message_at(
                 mut core,
@@ -910,6 +962,8 @@ pub fn complete_handshake(
                 session_id,
                 role: effective,
                 web: core.sessions[index].web,
+                request: core.requests,
+                repeats: session_repeats(core, index, response.server.log_id),
             })
             core.sessions[index].protocol = Option.Some(freemix.protocol.CURRENT_PROTOCOL_VERSION)
             core.sessions[index].server = Option.Some(response.server.clone())
@@ -931,7 +985,7 @@ pub fn complete_handshake(
                     let _ = enqueue_server_message_at(
                         mut core,
                         index,
-                        freemix.protocol.ServerMessage.Snapshot(snapshot.clone()),
+                        freemix.protocol.ServerMessage.Snapshot(freemix.protocol.SnapshotMessage { receipts: response.receipts.clone(), ..snapshot.clone() }),
                         now_ms,
                     )
                     if reply.playlist is .Some(message) && core.sessions[index].state == .Active {
@@ -1053,6 +1107,8 @@ pub fn admit_client_command(
                     session_id,
                     role,
                     web: core.sessions[index].web,
+                    request: core.requests,
+                    repeats: if core.sessions[index].caller is .Some(known) { known.repeats } else { .No },
                 },
             }
         }

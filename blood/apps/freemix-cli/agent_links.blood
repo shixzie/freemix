@@ -89,6 +89,7 @@ priv fn remote_look(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> freemix.pro
             .Server(.Snapshot(snapshot)) => {
                 if !snapshot.engine.matches_server(server) { fail remote_fault(w, "the control session changed") }
                 w.playlist = freemix.protocol.PlaylistStatus {}
+                w.receipts = snapshot.receipts.clone()
                 if snapshot.playlist_follows { w.playlist = remote_playlist(fd, mut w, snapshot, until)? }
                 return snapshot.clone()
             }
@@ -99,12 +100,25 @@ priv fn remote_look(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> freemix.pro
     fail remote_fault(w, "the daemon did not answer in time")
 }
 
-priv fn agent_dial(access: AgentAccess, role: freemix.protocol.Role, token: str, owner: str)
+priv fn agent_dial(access: AgentAccess, role: freemix.protocol.Role, token: str, owner: str, repeats: Option<freemix.protocol.ReceiptMark> = .None)
     -> (AgentLink, freemix.protocol.SnapshotMessage)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AgentError } {
     let addr = remote_address(access.endpoint) catch { _ => fail agent_error("endpoint", "A loopback control endpoint is required.") }
-    let (raw, wire, snapshot) = remote_open(addr, access.timeout_ms, token, role, [token.clone(), owner.clone()]) catch { e => fail agent_role_error(e, role) }
+    let (raw, wire, snapshot) = remote_open(addr, access.timeout_ms, token, role, [token.clone(), owner.clone()], repeats) catch { e => fail agent_role_error(e, role) }
     (AgentLink { raw, role, wire: move wire, credit: LINK_BURST * 1_000, paced_ms: remote_now() }, snapshot)
+}
+
+/// The mark of the session that the next call of this role uses. An open one has it from its last read. If that session has
+/// ended by then, the call finds out and sends nothing.
+priv fn agent_marked(access: AgentAccess, role: freemix.protocol.Role) -> freemix.protocol.ReceiptMark
+    needs { AgentLinks, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { AgentError } {
+    let link: AgentLink = if AgentLinks.take(role) is .Some(held) { move held } else {
+        let owner = agent_owner()?
+        agent_dial(access, role, freemix.protocol.agent_key(owner), owner)?.0
+    }
+    let mark = link.wire.receipts.clone()
+    AgentLinks.keep(move link)
+    mark
 }
 
 /// Whether the session is still in step after this failure: the daemon gave a

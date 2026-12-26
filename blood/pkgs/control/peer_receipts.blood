@@ -13,20 +13,44 @@ pub fn allows_media_transport(caller: freemix.ingress.CallerContext) -> bool nee
         authorize_action(caller, .MediaTransport).is_ok()
 }
 
+/// The answer to a repeat that found no receipt in the project, if its first try may have been made all the same. Ask it
+/// where the receipt was looked for, before the authority is let go.
+pub fn project_receipt_gone(core: ControlCore, caller: freemix.ingress.CallerContext, id: str) -> Option<freemix.protocol.CommandResult> {
+    let (taken, gone) = freemix.engine.authority_receipts_taken(core.engine)
+    if caller.project_open(taken, gone) { .Some(freemix.ingress.receipt_gone(id, core.revision())) } else { .None }
+}
+
+/// The answer to a change that is not to be judged: the receipt of its key, or that nobody knows. `cmd` has its scoped key.
+priv fn project_answered(core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> Option<freemix.protocol.CommandResult> {
+    if freemix.engine.authority_receipt(core.engine, freemix.command.IdempotencyKey.new(cmd.idempotency_key.clone())) is .Some(receipt) {
+        return .Some(command_result_from_receipt(receipt))
+    }
+    // A lost writer acknowledgement can outlive the one-shot landing. Do not judge a repeat by a stale deadline or revision.
+    if !(caller.repeats is .No) && core.uncertain_keys.contains(cmd.idempotency_key) {
+        return .Some(simple_rejected(cmd.id, "outcome_unknown", "outcome unknown: the journal may have the change", core.revision(), true, .None))
+    }
+    project_receipt_gone(core, caller, cmd.id)
+}
+
 /// A late network retry may ask about a command whose acknowledgement was
 /// lost. No writable authority, media queue, file grant or clock is needed.
 /// Never expose a receipt before checking the current principal and role.
-pub fn read_peer_receipt(core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+/// `elsewhere` is for a command that leaves its receipt in another store.
+pub fn read_peer_receipt(core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, elsewhere: bool = false)
     -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
     if (try cmd.validate()).is_err() || caller.session_id == 0 || caller.principal_id == 0 { return .None }
     if caller.web && cmd.payload is .SetScript { .. } | .RemoveScript { .. } | .ScriptRecovery { .. } { return .None }
     if cmd.payload is .Inputs { operation } && operation.requests_import() &&
         (caller.web || caller.role != .Admin) { return .None }
     if authorize_submit(caller, cmd.payload).is_err() { return .None }
-    if replay_identity(core, caller, cmd) is .Some(permit) { return recorded_action(core, permit) }
+    let open: Option<freemix.protocol.CommandResult> = if elsewhere { .None } else { project_receipt_gone(core, caller, cmd.id) }
+    if replay_identity(core, caller, cmd) is .Some(permit) {
+        if recorded_action(core, permit) is .Some(made) { return .Some(made) }
+        return open
+    }
     let scoped = peer_command(caller, cmd)
     let key = freemix.command.IdempotencyKey.new(scoped.idempotency_key)
-    let .Some(receipt) = freemix.engine.authority_receipt(core.engine, key) else { return .None }
+    let .Some(receipt) = freemix.engine.authority_receipt(core.engine, key) else { return open }
     .Some(peer_reply(cmd.id, scoped.id, command_result_from_receipt(receipt), core.revision()))
 }
 

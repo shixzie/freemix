@@ -20,7 +20,7 @@ priv const MCP_REPORT_BYTES: u64 = 262144
 
 /// Every code an agent can be given, with what to do about it.
 priv const MCP_ERROR_CODES: [(str, str); 55] = [
-    ("outcome_unknown", "The change may or may not have been made; reason says what kept the daemon from telling, if anything did. Read the state before anything else. Never repeat it with a new retryKey."),
+    ("outcome_unknown", "The change may or may not have been made; reason says what kept the daemon from telling, if anything did. receipt_gone: more changes came after it than the daemon keeps receipts for, and it was not made again. Read the state before anything else. Never repeat it with a new retryKey."),
     ("revision_conflict", "The show changed since you read it. Read it again and plan again; currentRevision is the revision now."),
     ("conflict", "The change does not fit the current state, or its retryKey was used before with other arguments."),
     ("identity_mismatch", "The daemon is not the one you read: project or log differ, for example after a restart. Start again at show.get."),
@@ -109,6 +109,11 @@ project, the daemon or the access token. Only the operator can start it again wi
 - A method without its grant fails with `grant_required`, and nothing is sent.
 - Every change has its own `retryKey`. A program leaves it out and the host makes one from the run and the number of the call; a single `agent call` must supply it. The same key with the same arguments returns the first receipt.
   The same key with other arguments is a `conflict`.
+- The daemon keeps the newest receipts only: 1,024 of the project for everybody, where a replay or reel order takes two; and for
+  each caller 32 of the desks outside the project, 32 of drawing, 64 of browser pages and 64 of live delays. All desks together have
+  128, 128, 256 and 256. Slide pages and discs have 64 each for everybody. A program that is repeated or resumed later than that
+  ends with `outcome_unknown` and the reason `receipt_gone`, and the change is not made again. A restart of the daemon ends all
+  receipts for a program.
 - A change also needs `project` and `log` from a read, and `revision` if it changes the project. A change
   outside the project names what it is based on in its own fields. The method's schema lists all of them.
 

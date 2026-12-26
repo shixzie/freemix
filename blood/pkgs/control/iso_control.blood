@@ -45,6 +45,7 @@ pub fn check_iso_action(
     }
     if replay_decision(core, "iso result ${permit.digest}", permit) is .Some(result) { return .Err(result) }
     if replay_decision(core, "iso pending ${permit.digest}", permit) is .Some(result) { return .Err(result) }
+    if project_receipt_gone(core, caller, req.request_id) is .Some(open) { return .Err(open) }
     if req.deadline_ms is .Some(deadline) && now_ms > deadline {
         return .Err(simple_rejected(req.request_id, "deadline_exceeded", "command deadline exceeded",
             core.revision(), true, .Some(.DeadlineExceeded)))

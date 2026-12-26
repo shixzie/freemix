@@ -310,8 +310,9 @@ priv fn agent_surface_order(fd: std.os.Fd, mut wire: RemoteWire, server: freemix
                 receipt.push("total", agent_string("${page.total}"))
                 return agent_annotate(path, server, basis, receipt.finish())?
             }
-            .CommandResult(.Rejected { id, code, current_revision, retryable, reason, message, .. }) => {
+            .CommandResult(.Rejected { id, code, current_revision, retryable, reason, message, fields }) => {
                 if id != req.request_id { fail agent_unknown() }
+                if message.contains("outcome unknown") { fail agent_untold(fields) }
                 wire.sent = false
                 // It says which row and rule, and repeats nothing of the file.
                 if code == "invalid_surface" { fail agent_error("invalid_argument", message) }

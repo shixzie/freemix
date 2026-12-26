@@ -16,6 +16,7 @@ pub enum AuthorityError {
 /// Authenticated caller context attached by the session admission layer.
 /// The authority itself still enforces role permissions for every command.
 @derive(Copy, Eq, Show, std.Json)
+// lint-ignore large_copy_struct -- a host call hands it on once, and it holds no memory; a move would need a clone at each of some hundred calls
 pub struct CallerContext {
     pub principal_id: u64,
     pub session_id: u64,
@@ -26,6 +27,24 @@ pub struct CallerContext {
     /// Set by the entry point of vMix, OSC, a surface or a rule. None for a
     /// session of a person or an agent.
     @std.Json(omit_empty: true) pub via: Option<freemix.protocol.Adapter> = .None,
+    /// The server's number of the request that is being carried out. 0 if it did not come through a session.
+    pub request: u64 = 0,
+    pub repeats: Repeats = .No,
+}
+
+/// Whether a session sends changes again that it, or one before it, has sent already.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Repeats {
+    No,
+    /// They were first sent after this many receipts of the project, and after this request.
+    Since { project: u64, desk: u64 }
+    /// To another run of the daemon, whose receipts are gone.
+    Lost,
+}
+
+/// The same session with the same rights, whatever it asks.
+pub fn CallerContext.same(a: CallerContext, b: CallerContext) -> bool {
+    CallerContext { request: 0, ..a } == CallerContext { request: 0, ..b }
 }
 
 /// From the entry point, or else the principal that the session signed in as.

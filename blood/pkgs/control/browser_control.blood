@@ -17,11 +17,12 @@ pub const MAX_BROWSER_PRINCIPAL_RECEIPTS: u64 = 64
 
 /// `result` carries the fingerprint in place of the request ID. A fingerprint
 /// covers typed text, so it stays in this table.
-priv struct BrowserReceipt { digest: str, principal: u64, result: freemix.protocol.CommandResult }
+priv struct BrowserReceipt { digest: str, principal: u64, request: u64, result: freemix.protocol.CommandResult }
 
 pub struct BrowserReceipts {
     priv run: u64
     priv rows: Vec<BrowserReceipt> = []
+    priv gone: freemix.ingress.ReceiptsGone = freemix.ingress.ReceiptsGone {}
     priv log: Vec<freemix.protocol.BrowserLogEntry> = []
 }
 
@@ -38,6 +39,7 @@ pub struct BrowserTicket {
     priv digest: str
     priv fingerprint: str
     priv principal: u64
+    priv request: u64
     priv input: freemix.protocol.WireInputId
     priv action: str
     /// A pointer move is replaced by the next one and needs no receipt.
@@ -88,12 +90,13 @@ pub fn check_browser_order(
         id: req.request_id.clone(),
         digest: freemix.persistence.sha256_text("${caller.principal_id}:${req.idempotency_key}"),
         fingerprint: "peer-${freemix.persistence.sha256_text("browser:${std.json.encode(req.control)}")}",
-        principal: caller.principal_id, input: req.control.input, action: req.control.order.token(),
+        principal: caller.principal_id, request: caller.request, input: req.control.input, action: req.control.order.token(),
         passing: req.control.order is .Move { .. }, at_ms: now_ms,
     }
     for row in receipts.rows {
         if row.digest == ticket.digest { return .Err(peer_reply(ticket.id, ticket.fingerprint, row.result, core.revision())) }
     }
+    if receipts.gone.open(caller) { return .Err(freemix.ingress.receipt_gone(req.request_id, core.revision())) }
     if req.deadline_ms is .Some(deadline) && now_ms > deadline {
         return .Err(simple_rejected(req.request_id, "deadline_exceeded", "command deadline exceeded",
             core.revision(), true, .Some(.DeadlineExceeded)))
@@ -116,7 +119,7 @@ priv fn note_browser(mut receipts: BrowserReceipts, ticket: BrowserTicket, outco
 priv fn drop_browser_receipt(mut receipts: BrowserReceipts, principal: Option<u64>) {
     for i in 0..receipts.rows.len() {
         if principal.is_none() || principal == .Some(receipts.rows[i].principal) {
-            let _ = receipts.rows.try_remove(i)
+            if receipts.rows.try_remove(i) is .Some(row) { receipts.gone.note(row.principal, row.request) }
             return
         }
     }
@@ -139,7 +142,7 @@ pub fn finish_browser_order(core: ControlCore, mut receipts: BrowserReceipts, ti
         if own >= MAX_BROWSER_PRINCIPAL_RECEIPTS { drop_browser_receipt(mut receipts, .Some(ticket.principal)) }
         else if receipts.rows.len() >= MAX_BROWSER_RECEIPTS { drop_browser_receipt(mut receipts, .None) }
         receipts.rows.push(BrowserReceipt {
-            digest: ticket.digest.clone(), principal: ticket.principal,
+            digest: ticket.digest.clone(), principal: ticket.principal, request: ticket.request,
             result: .Accepted { id: ticket.fingerprint.clone(), revision, scheduled_frame: .None },
         })
     }

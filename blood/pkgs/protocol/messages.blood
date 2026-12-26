@@ -162,6 +162,31 @@ pub struct HandshakeRequest {
     pub client_type: ClientType,
     pub desired_role: Role,
     pub resume_cursor: Option<ResumeCursor>,
+    /// This session sends changes again that were first sent after this mark.
+    @std.Json(omit_empty: true) pub repeats_from: Option<ReceiptMark> = .None,
+}
+
+/// How many receipts the daemon had given when it wrote this down, and for which session. A client keeps the mark before
+/// it sends a change. A session that repeats the change brings it back, and then the daemon can tell a change that was
+/// never made from one whose receipt it no longer has.
+@derive(Eq, Show, std.Json)
+pub struct ReceiptMark {
+    /// The run of the daemon that the numbers belong to.
+    pub log_id: str = "",
+    /// The session that got the mark. It ends when another one repeats its changes. 0 for a browser.
+    pub session: u64 = 0,
+    /// Receipts of the project.
+    pub project: u64 = 0,
+    /// Requests to the daemon, by which the desks count.
+    pub desk: u64 = 0,
+}
+
+/// The code of the field in an `outcome_unknown` that no repeat can clear up: the receipt of the first try may be gone.
+pub const RECEIPT_GONE: str = "receipt_gone"
+
+pub fn ReceiptMark.validate(mark: ReceiptMark) fails { WireError } {
+    validate_request_id(mark.log_id) catch { _ => fail WireError.InvalidField { field: "repeats_from.log_id", value: "invalid" } }
+    if mark.session == 0 { fail WireError.InvalidField { field: "repeats_from.session", value: "0" } }
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -208,6 +233,7 @@ pub struct HandshakeResponse {
     pub server: ServerIdentity,
     pub current_revision: u64,
     pub outcome: HandshakeOutcome,
+    pub receipts: ReceiptMark = ReceiptMark {},
 }
 
 /// Chooses snapshot or resume from the retained durable log range.
@@ -723,6 +749,7 @@ pub struct SnapshotMessage {
     pub shortcuts: Vec<ShortcutEntry> = [],
     /// More than the rows above when they did not fit in this record.
     pub shortcut_count: u16 = 0,
+    pub receipts: ReceiptMark = ReceiptMark {},
 }
 
 pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } {

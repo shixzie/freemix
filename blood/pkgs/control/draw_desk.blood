@@ -112,10 +112,10 @@ pub fn draw_boards_reply(core: ControlCore, caller: freemix.ingress.CallerContex
     })
 }
 
-priv struct DrawReceipt { digest: str, principal: u64, result: freemix.protocol.CommandResult }
+priv struct DrawReceipt { digest: str, principal: u64, request: u64, result: freemix.protocol.CommandResult }
 
 /// What repeated orders are told, so that one sent twice draws once.
-pub struct DrawReceipts { priv rows: Vec<DrawReceipt> = [] }
+pub struct DrawReceipts { priv rows: Vec<DrawReceipt> = [], priv gone: freemix.ingress.ReceiptsGone = freemix.ingress.ReceiptsGone {} }
 
 pub fn DrawReceipts.new() -> DrawReceipts { DrawReceipts {} }
 pub fn DrawReceipts.len(r: DrawReceipts) -> u64 { r.rows.len() }
@@ -139,7 +139,7 @@ priv fn draw_fault(core: ControlCore, id: str, why: DrawFault) -> freemix.protoc
 }
 
 /// An order that may be carried out now. Hand it to `finish_draw_order`.
-pub struct DrawTicket { priv id: str, priv digest: str, priv fingerprint: str, priv principal: u64, priv keep: bool }
+pub struct DrawTicket { priv id: str, priv digest: str, priv fingerprint: str, priv principal: u64, priv request: u64, priv keep: bool }
 
 /// Checks an order. `Err` is the answer to give at once, also for a repeated one.
 pub fn check_draw_order(core: ControlCore, receipts: DrawReceipts, caller: freemix.ingress.CallerContext,
@@ -152,6 +152,7 @@ pub fn check_draw_order(core: ControlCore, receipts: DrawReceipts, caller: freem
     let digest = freemix.persistence.sha256_text("${caller.principal_id}:${req.idempotency_key}")
     let fingerprint = "peer-${freemix.persistence.sha256_text("draw:${req.run}:${req.input.value}:${std.json.encode(req.order)}")}"
     for row in receipts.rows { if row.digest == digest { return .Err(peer_reply(id, fingerprint, row.result, core.revision())) } }
+    if receipts.gone.open(caller) { return .Err(freemix.ingress.receipt_gone(id, core.revision())) }
     if req.deadline_ms is .Some(deadline) && now_ms > deadline {
         return .Err(simple_rejected(id, "deadline_exceeded", "command deadline exceeded", core.revision(), true, .Some(.DeadlineExceeded)))
     }
@@ -159,7 +160,7 @@ pub fn check_draw_order(core: ControlCore, receipts: DrawReceipts, caller: freem
     if granted.input != req.input.value { return .Err(draw_fault(core, id, .NotGranted)) }
     if granted.run != req.run { return .Err(draw_fault(core, id, .Stale)) }
     // A pointer is replaced by its next place and needs no receipt.
-    .Ok(DrawTicket { id: id.clone(), digest, fingerprint, principal: caller.principal_id, keep: !(req.order is .Point { .. }) })
+    .Ok(DrawTicket { id: id.clone(), digest, fingerprint, principal: caller.principal_id, request: caller.request, keep: !(req.order is .Point { .. }) })
 }
 
 /// What the desk made of the order. A refused one may be sent again.
@@ -172,10 +173,10 @@ pub fn finish_draw_order(core: ControlCore, mut receipts: DrawReceipts, ticket: 
         if own >= MAX_DRAW_RECEIPTS_EACH || receipts.rows.len() >= MAX_DRAW_RECEIPTS {
             let oldest: u64 = 0
             if own >= MAX_DRAW_RECEIPTS_EACH { while receipts.rows[oldest].principal != ticket.principal { oldest += 1 } }
-            let _ = receipts.rows.try_remove(oldest)
+            if receipts.rows.try_remove(oldest) is .Some(row) { receipts.gone.note(row.principal, row.request) }
         }
         receipts.rows.push(DrawReceipt {
-            digest: ticket.digest.clone(), principal: ticket.principal,
+            digest: ticket.digest.clone(), principal: ticket.principal, request: ticket.request,
             result: .Accepted { id: ticket.fingerprint.clone(), revision, scheduled_frame: .None },
         })
     }

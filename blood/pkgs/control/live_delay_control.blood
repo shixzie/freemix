@@ -16,6 +16,7 @@ pub const MAX_LIVE_DELAY_PRINCIPAL_RECEIPTS: u64 = 64
 priv struct LiveDelayReceipt {
     digest: str
     principal: u64
+    request: u64
     input: u64
     generation: u64
     done: bool
@@ -27,6 +28,7 @@ priv struct LiveDelayReceipt {
 pub struct LiveDelayReceipts {
     priv run: u64
     priv rows: Vec<LiveDelayReceipt> = []
+    priv gone: freemix.ingress.ReceiptsGone = freemix.ingress.ReceiptsGone {}
 }
 
 /// `run` is the one the desk was prepared with; 0 means no delay was granted.
@@ -37,6 +39,7 @@ pub fn LiveDelayReceipts.len(r: LiveDelayReceipts) -> u64 { r.rows.len() }
 priv struct LiveDelayHold {
     permit: ReplayPermit
     principal: u64
+    request: u64
     run: u64
     input: u64
     generation: u64
@@ -54,7 +57,7 @@ priv fn copy_hold(h: LiveDelayHold) -> LiveDelayHold {
     LiveDelayHold {
         permit: ReplayPermit { id: p.id.clone(), fingerprint: p.fingerprint.clone(), digest: p.digest.clone(),
             operation: p.operation.clone(), server: p.server.clone() },
-        principal: h.principal, run: h.run, input: h.input, generation: h.generation, durable: h.durable,
+        principal: h.principal, request: h.request, run: h.run, input: h.input, generation: h.generation, durable: h.durable,
     }
 }
 
@@ -68,7 +71,7 @@ priv fn live_delay_hold(core: ControlCore, caller: freemix.ingress.CallerContext
             digest: caller.scoped_key(req.idempotency_key),
             operation: "live_delay_${cmd.order.token()}", server: core.server.clone(),
         },
-        principal: caller.principal_id, run: cmd.run, input: cmd.input.value, generation: cmd.generation,
+        principal: caller.principal_id, request: caller.request, run: cmd.run, input: cmd.input.value, generation: cmd.generation,
         durable: cmd.order is .Save { .. } | .Cancel,
     }
 }
@@ -115,8 +118,9 @@ pub fn authorize_live_delay_status(core: ControlCore, caller: freemix.ingress.Ca
 
 /// Both places are searched for every order, so a key used for a freeze
 /// cannot save a clip, nor the other way round.
-priv fn live_delay_decision(core: ControlCore, receipts: LiveDelayReceipts, permit: ReplayPermit)
+priv fn live_delay_decision(core: ControlCore, receipts: LiveDelayReceipts, caller: freemix.ingress.CallerContext, hold: LiveDelayHold)
     -> Option<freemix.protocol.CommandResult> {
+    let permit = hold.permit
     if replay_decision(core, "live-delay result ${permit.digest}", permit) is .Some(result) { return .Some(result) }
     if replay_decision(core, "live-delay pending ${permit.digest}", permit) is .Some(result) { return .Some(result) }
     for row in receipts.rows {
@@ -124,7 +128,9 @@ priv fn live_delay_decision(core: ControlCore, receipts: LiveDelayReceipts, perm
             return .Some(peer_reply(permit.id, permit.fingerprint, row.result, core.revision()))
         }
     }
-    .None
+    // Each kind of order leaves its receipt in one of the two.
+    if hold.durable { return project_receipt_gone(core, caller, permit.id) }
+    if receipts.gone.open(caller) { .Some(freemix.ingress.receipt_gone(permit.id, core.revision())) } else { .None }
 }
 
 /// The answer to a late retry, or None if none is kept or may be shown.
@@ -134,7 +140,7 @@ pub fn read_live_delay_receipt(
 ) -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
     if (try req.validate()).is_err() || authorize_live_delay(core, caller, req.request_id).is_some() { return .None }
     let hold = live_delay_hold(core, caller, req)
-    live_delay_decision(core, receipts, hold.permit)
+    live_delay_decision(core, receipts, caller, hold)
 }
 
 /// Needs the permission also to repeat an earlier answer. `Err` is the answer
@@ -146,7 +152,7 @@ pub fn check_live_delay_action(
     if (try req.validate()).is_err() { return .Err(live_delay_refusal(core, req.request_id, .Invalid, false)) }
     if authorize_live_delay(core, caller, req.request_id) is .Some(refusal) { return .Err(refusal) }
     let hold = live_delay_hold(core, caller, req)
-    if live_delay_decision(core, receipts, hold.permit) is .Some(result) { return .Err(result) }
+    if live_delay_decision(core, receipts, caller, hold) is .Some(result) { return .Err(result) }
     if req.deadline_ms is .Some(deadline) && now_ms > deadline {
         return .Err(simple_rejected(req.request_id, "deadline_exceeded", "command deadline exceeded",
             core.revision(), true, .Some(.DeadlineExceeded)))
@@ -199,7 +205,7 @@ priv fn keep_receipt(mut receipts: LiveDelayReceipts, move row: LiveDelayReceipt
         else if receipts.rows.len() >= MAX_LIVE_DELAY_RECEIPTS { .Some(busiest_principal(receipts.rows)) } else { .None }
     if from is .Some(principal) {
         let spare = spare_receipt(receipts.rows, principal)
-        if spare is .Some(i) { let _ = receipts.rows.try_remove(i) }
+        if spare is .Some(i) && receipts.rows.try_remove(i) is .Some(old) { receipts.gone.note(old.principal, old.request) }
     }
     receipts.rows.push(move row)
 }
@@ -217,7 +223,7 @@ pub fn start_live_delay_action(
     if authorize_live_delay(core, caller, id) is .Some(refusal) { return .Some(.Err(refusal)) }
     if caller.principal_id != hold.principal { return .Some(.Err(live_delay_denied(core, id, "caller identity has changed"))) }
     if core.server != hold.permit.server || receipts.run != hold.run { return .Some(.Err(live_delay_unknown(core, id))) }
-    if !again && live_delay_decision(core, receipts, hold.permit) is .Some(result) { return .Some(.Err(result)) }
+    if !again && live_delay_decision(core, receipts, caller, hold) is .Some(result) { return .Some(.Err(result)) }
     if hold.durable {
         let unknown = live_delay_unknown(core, id)
         match write_decision(mut core, hold.permit, "live-delay pending ${hold.permit.digest}", .Some(unknown), now_ms) {
@@ -228,7 +234,7 @@ pub fn start_live_delay_action(
         }
     } else {
         keep_receipt(mut receipts, LiveDelayReceipt {
-            digest: hold.permit.digest.clone(), principal: hold.principal, input: hold.input, generation: hold.generation,
+            digest: hold.permit.digest.clone(), principal: hold.principal, request: hold.request, input: hold.input, generation: hold.generation,
             done: false, result: live_delay_unknown(core, hold.permit.fingerprint),
         })
     }

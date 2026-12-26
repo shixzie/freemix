@@ -78,7 +78,7 @@ priv layer LocalAgentTools(access: AgentAccess, catalogue: Vec<AgentSpec>): Agen
     fn programs() -> std.json.Value fails { AgentError } { agent_value(code_listed(access.project, access.caller)?)? }
     fn method(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
         if !agent_identifier(path) { fail agent_bad("method") }
-        AgentMethods.invoke(path, args) catch { e => fail code_named(e, path) }
+        AgentMethods.invoke(path, args, AgentSending {}) catch { e => fail code_named(e, path) }
     }
     fn call(name: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
         if name == AGENT_FIND { return agent_search(catalogue, access, args)? }

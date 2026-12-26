@@ -63,7 +63,8 @@ priv layer CtMethods: AgentMethods needs { CtLog, std.sys.Clock.TestControl } {
         let _ = CtLog.rested(ms)
         std.sys.Clock.Test.advance(std.time.millis(ms.to_i64()))
     }
-    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+    fn mark(_path: str, _args: std.json.Value) -> freemix.protocol.ReceiptMark fails { AgentError } { freemix.protocol.ReceiptMark {} }
+    fn invoke(path: str, args: std.json.Value, _sending: AgentSending) -> std.json.Value fails { AgentError } {
         CtLog.sent("${path} ${args.encode()}")
         let _ = ct_method(path, agent_argument_names(args)?)?
         match path {

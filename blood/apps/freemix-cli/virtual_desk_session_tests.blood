@@ -243,6 +243,7 @@ priv layer VsLink: DtDaemon needs { VsDesk } {
     fn commands() -> Vec<freemix.protocol.CommandMessage> { VsDesk.seen().commands }
     fn role() -> freemix.protocol.Role { VsDesk.seen().role }
     fn revision() -> u64 { VsDesk.seen().revision }
+    fn hellos() -> Vec<Option<freemix.protocol.ReceiptMark>> { [] }
     fn counts() -> (u64, u64) { (VsDesk.seen().dials, VsDesk.seen().closed) }
     fn iso_requests() -> Vec<freemix.protocol.IsoControlRequest> { [] }
     fn iso_take() -> (u64, freemix.protocol.IsoTakeState) { (0, .Off) }

@@ -1,0 +1,84 @@
+namespace freemixd_main
+
+// Page turns and disc orders each keep 64 receipts for everybody together, and a repeat may belong to either store.
+
+priv fn rdt_caller(request: u64, repeats: freemix.ingress.Repeats = .No, principal: u64 = 9) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: principal, session_id: 4, role: .Operator, request, repeats }
+}
+
+priv fn rdt_open(answer: Option<freemix.protocol.CommandResult>) -> bool {
+    answer is .Some(.Rejected { code: "outcome_unknown", retryable: false, fields, .. }) && fields[0].code == freemix.protocol.RECEIPT_GONE
+}
+
+priv fn rdt_ask(disc: bool, input: u64, key: str) -> freemix.protocol.CommandMessage {
+    if disc { wire_disc_cmd(input, key, "next") } else { page_step(key, .Next, input) }
+}
+
+priv fn rdt_kept(media: std.sync.Mutex<MediaState>) -> (u64, u64) { media.with { live => (live.pages.answers.len(), live.discs.answers.len()) } }
+
+test "receipt window: a page turn and a disc order are made after 63 others and unknown after 64" {
+    provide { std.sys.MemFs, TimedImageQueue.Live, WireDiscs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        put_timed("a.png", 10, 0)?
+        put_timed("b.png", 20, 0)?
+        let p = timed_project([.Slideshow { config: deck_settings(["asset://pics/a.png", "asset://pics/b.png"]) }])?
+        let show = freemix.engine.from_project(p)?
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle("window.freemix"), p)?
+        for disc in [false, true] { for (others, made) in [(63u64, true), (64, false)] {
+            let live = test_roster(p)?
+            live.images = mount_timed(show, p, 1)?
+            live.discs = DiscDesk { slots: [DiscSlot { id: p.inputs[2].id, owner: show.inputs[2].generation }] }
+            let order: Vec<u64> = []
+            settle_timed(mut live.images, mut order)?
+            let media = std.sync.Mutex.new(move live)
+            let input = if disc { p.inputs[2].id.value } else { p.inputs[0].id.value }
+            assert peer_page(media, core, rdt_caller(6), rdt_ask(disc, input, "one"), false) is .Some(.Accepted { .. })
+            for i in 0..others { assert peer_page(media, core, rdt_caller(7 + i, .No, 9 + i % 2), rdt_ask(disc, input, "o${i}"), false) is .Some(.Accepted { .. }) }
+            let before = rdt_kept(media)
+            let again = rdt_caller(200, .Since { project: 0, desk: 5 })
+            for lookup in [true, false] {
+                let answer = peer_page(media, core, again, rdt_ask(disc, input, "one"), lookup)
+                if made { assert answer is .Some(.Accepted { .. }) } else { assert rdt_open(answer) }
+            }
+            assert rdt_kept(media) == before
+            // One that never came acts now, or is unknown for good.
+            let never = peer_page(media, core, again, rdt_ask(disc, input, "never"), false)
+            if made { assert never is .Some(.Accepted { .. }) } else { assert rdt_open(never) && rdt_kept(media) == before }
+            // From another run of the daemon, and nobody's repeat.
+            assert rdt_open(peer_page(media, core, rdt_caller(201, .Lost), rdt_ask(disc, input, "lost"), false))
+            assert peer_page(media, core, rdt_caller(202), rdt_ask(disc, input, "new"), false) is .Some(.Accepted { .. })
+            let _ = std.sync.Mutex.into_inner(move media)
+        } }
+    }
+}
+
+test "receipt window: the same browser order from two threads reaches the page once" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, PagePipes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { PageDisk } {
+            page_files()?
+            let p = page_project()?
+            let show = freemix.engine.from_project(p)?
+            let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle("twice.freemix"), p)?
+            let _ = freemix.control.save_control_project(mut core)?
+            let live = test_roster(p)?
+            live.browser = bcd_desk(p, show)?
+            provide { std.tasks.PoolTasks, TitlePreviewQueue.Off, GradePreviewQueue.Off, DataFeeds.Off, DetachedLiveDesks, freemix.ptz.PtzDesk.Off, ZoneFiles.Off,
+                freemix.live_replay.ReplayDesk.Off, freemix.playback.LiveClips.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
+                for round in 0..40u64 {
+                    let order = bcd_order(show, "k${round}", .Scroll { dx: 0, dy: 10 })
+                    // The page takes so many orders in a second, so each round has its own.
+                    let now = 1_000 + round * 1_000
+                    let (one, two) = scope {
+                        let first = fork { freemix.server.ProductionHost.browser_control(rdt_caller(2 * round + 1, .No, 1), order, now) }
+                        let second = fork { freemix.server.ProductionHost.browser_control(rdt_caller(2 * round + 2, .Since { project: 0, desk: 2 * round }, 1), order, now) }
+                        let (a, b) = (std.tasks.Task.join(move first), std.tasks.Task.join(move second))
+                        (a?, b?)
+                    }
+                    assert one is .Some(.Accepted { .. }) && one == two
+                    let .Some(.Ok(pages)) = freemix.server.ProductionHost.browser_pages(rdt_caller(99, .No, 1), freemix.protocol.BrowserPagesRequest { request_id: "s" })
+                        else { assert false; return }
+                    assert pages.recent.count { row => row.at_ms == now } == 1
+                }
+            }
+        }
+    }
+}

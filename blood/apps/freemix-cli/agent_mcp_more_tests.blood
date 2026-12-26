@@ -15,7 +15,8 @@ priv layer MwMethods(says: Vec<(u64, str)>): AgentMethods, MwLog needs { std.sys
     fn guard(path: str, _args: std.json.Value) -> bool fails { AgentError } { path.starts_with("mix.") }
     fn names(_space: str) -> Vec<str> { [] }
     fn rest(ms: u64) fails { AgentError } { std.sys.Clock.Test.advance(std.time.millis(ms.to_i64())) }
-    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+    fn mark(_path: str, _args: std.json.Value) -> freemix.protocol.ReceiptMark fails { AgentError } { freemix.protocol.ReceiptMark {} }
+    fn invoke(path: str, args: std.json.Value, _sending: AgentSending) -> std.json.Value fails { AgentError } {
         let count = calls.with { mut all =>
             all.push(path.clone())
             all.len()
@@ -413,8 +414,9 @@ priv layer MwCancels(line: str): AgentMethods needs { AgentMethods, std.sys.Stdi
     fn guard(path: str, args: std.json.Value) -> bool fails { AgentError } { AgentMethods.guard(path, args)? }
     fn names(space: str) -> Vec<str> { AgentMethods.names(space) }
     fn rest(ms: u64) fails { AgentError } { AgentMethods.rest(ms)? }
-    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
-        let result = AgentMethods.invoke(path, args)?
+    fn mark(path: str, args: std.json.Value) -> freemix.protocol.ReceiptMark fails { AgentError } { AgentMethods.mark(path, args)? }
+    fn invoke(path: str, args: std.json.Value, sending: AgentSending) -> std.json.Value fails { AgentError } {
+        let result = AgentMethods.invoke(path, args, sending)?
         if path.starts_with("switcher.") && !(told.with { t => t }) {
             told.with { mut t => t = true }
             std.sys.Stdio.Capture.feed_text("${line}\n")

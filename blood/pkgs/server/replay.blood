@@ -75,7 +75,7 @@ priv fn dispatch_replay(
 priv fn deliver_replay(mut core: ServerCore, replies: [ReplayReply], now_ms: u64) {
     for reply in replies {
         let .Some(i) = find_session_index(core, reply.caller.session_id) else { continue }
-        if !core.sessions[i].state.accepts_commands() || core.sessions[i].caller != .Some(reply.caller) { continue }
+        if !core.sessions[i].state.accepts_commands() || !is_caller(core, i, reply.caller) { continue }
         note_result_revision(mut core, i, reply.result)
         let _ = enqueue_command_result_at(mut core, i, reply.result, now_ms)
     }

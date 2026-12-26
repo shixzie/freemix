@@ -62,7 +62,7 @@ priv fn agent_desk_order(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.pr
         let next = remote_next(fd, mut wire, until) catch { _ => fail agent_unknown() }
         let .Some(frame) = next else { fail agent_unknown() }
         if frame is .CommandResult(.Rejected { id: got, code, message, current_revision, retryable, reason, fields }) && got == id {
-            if message.contains("outcome unknown") { fail agent_unknown() }
+            if message.contains("outcome unknown") { fail agent_untold(fields) }
             wire.sent = false
             fail agent_reasoned(agent_refusal(code, reason, .Some(current_revision), retryable), wire, fields)
         }

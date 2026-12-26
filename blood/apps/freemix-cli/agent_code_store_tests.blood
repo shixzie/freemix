@@ -10,6 +10,13 @@ priv struct RsState {
     asked: Vec<str> = []
     /// How often the next changes are made without an answer.
     mute: u64 = 0
+    /// How many receipts the show keeps.
+    keep: u64 = 1_024
+    session: u64 = 1
+    /// How often the session ends just before a first try goes out.
+    moves: u64 = 0
+    /// How each change was sent.
+    sent: Vec<AgentSending> = []
 }
 
 priv service RsShow {
@@ -17,6 +24,8 @@ priv service RsShow {
     fn asked() -> Vec<str>
     /// What the show made before this process, and how many answers get lost.
     fn begin(before: Vec<(str, str)>, mute: u64)
+    fn window(keep: u64, moves: u64)
+    fn sent() -> Vec<AgentSending>
 }
 
 priv layer RsMethods: RsShow, AgentMethods needs { std.sys.Clock.TestControl } {
@@ -29,11 +38,21 @@ priv layer RsMethods: RsShow, AgentMethods needs { std.sys.Clock.TestControl } {
             s.mute = mute
         }
     }
+    fn window(keep: u64, moves: u64) {
+        state.with { mut s =>
+            s.keep = keep
+            s.moves = moves
+        }
+    }
+    fn sent() -> Vec<AgentSending> { state.with { s => s.sent.clone() } }
+    fn mark(_path: str, _args: std.json.Value) -> freemix.protocol.ReceiptMark fails { AgentError } {
+        state.with { s => freemix.protocol.ReceiptMark { log_id: "log", session: s.session, project: s.made.len() } }
+    }
     fn check(path: str, _fields: Vec<str>, _whole: bool) -> bool fails { AgentError } { path.starts_with("mix.") }
     fn guard(path: str, _args: std.json.Value) -> bool fails { AgentError } { path.starts_with("mix.") }
     fn names(_space: str) -> Vec<str> { [] }
     fn rest(ms: u64) fails { AgentError } { std.sys.Clock.Test.advance(std.time.millis(ms.to_i64())) }
-    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+    fn invoke(path: str, args: std.json.Value, sending: AgentSending) -> std.json.Value fails { AgentError } {
         if path == "show.slow" {
             let slow = state.with { mut s =>
                 let left = s.mute
@@ -45,6 +64,23 @@ priv layer RsMethods: RsShow, AgentMethods needs { std.sys.Clock.TestControl } {
         if path == "show.gone" { fail agent_error("client_gone", "nobody listens") }
         let key = mcp_text(args, "retryKey") ?? ""
         let text = "${path} ${args.encode()}"
+        // What the daemon does with a mark.
+        let stopped: Option<AgentError> = state.with { mut s =>
+            if !path.starts_with("mix.") { return .None }
+            if !sending.repeat && s.moves > 0 {
+                s.moves -= 1
+                s.session += 1
+            }
+            let mark = sending.mark ?? freemix.protocol.ReceiptMark {}
+            if !sending.repeat && mark.session != s.session { return .Some(AgentError { retryable: true, ..agent_error(AGENT_MOVED, "gone") }) }
+            s.sent.push(sending.clone())
+            let gone = s.made.len().saturating_sub(s.keep)
+            let there = s.made[gone..].any { row => row.0 == key }
+            if there || !sending.repeat || gone <= mark.project { return .None }
+            s.asked.push(text.clone())
+            .Some(agent_untold([freemix.protocol.FieldIssue.new("retry_key", freemix.protocol.RECEIPT_GONE, "gone")]))
+        }
+        if stopped is .Some(e) { fail e }
         let (at, muted) = state.with { mut s =>
             s.asked.push(text.clone())
             if !path.starts_with("mix.") { (s.made.len(), false) } else {
@@ -153,7 +189,7 @@ test "agent programs: a change without an answer is sent again with its key unti
     // Nobody ever answers: it says which change it was, and sends no other.
     let never = rs_run(code, [], [], 100_000)
     assert never.made.len() == 1 && never.answer.contains("\"code\":\"outcome_unknown\"") && never.answer.contains("\"outcome\":\"unknown\"")
-    assert never.answer.contains("\"retryKey\":\"${never.made[0].0}\"") && never.asked.len() > 50
+    assert never.answer.contains("\"retryKey\":\"${never.made[0].0}\"") && never.asked.len() > 15 && never.asked.len() < 30
 }
 
 test "agent programs: a client that leaves can come back, and an answer can be fetched again" {

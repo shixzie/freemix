@@ -181,6 +181,7 @@ pub fn dispatch_managed_line(
     }
     core.sessions[index].consecutive_protocol_errors = 0
     core.sessions[index].last_activity_ms = now_ms
+    count_request(mut core, index)
     if state is .Handshaking {
         match decoded {
             .Handshake(request) => {

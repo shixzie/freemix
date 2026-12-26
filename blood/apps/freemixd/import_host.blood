@@ -99,7 +99,7 @@ priv fn finish_files(active: bool, now: u64, wait: bool) -> Option<freemix.proto
     let .Some(notice) = ImportQueue.ready(wait) else { return .None }
     let id = notice.command.id.clone()
     let keep = false
-    let result = if !active || owner.caller != notice.caller {
+    let result = if !active || !owner.caller.same(notice.caller) {
         import_refusal(id, revision, .PermissionDenied, "the importing session is no longer active")
     } else if expired {
         import_refusal(id, revision, .DeadlineExceeded, "import deadline exceeded", true)

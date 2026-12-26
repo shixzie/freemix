@@ -137,6 +137,8 @@ priv struct ReceiptLog<R> {
     order: Vec<IdempotencyKey>,
     limit: Option<u64>,
     journal_order: bool = false,
+    /// How many receipts were ever put here.
+    taken: u64 = 0,
 }
 
 priv fn receipt_rank_less<R>(
@@ -222,6 +224,7 @@ priv fn ReceiptLog.insert_unbounded<R>(
     }
     log.entries.insert(key, receipt)
     log.order.push(stored_key)
+    log.taken = log.taken.saturating_add(1)
 }
 
 priv fn ReceiptLog.insert<R: Clone>(
@@ -420,6 +423,13 @@ pub fn CommandState.receipt_limit<S, R>(state: CommandState<S, R>) -> Option<u64
 
 pub fn CommandState.receipt_count<S, R>(state: CommandState<S, R>) -> u64 {
     state.receipts.len()
+}
+
+/// How many receipts this state has taken since it was made or restored, and how many of those are gone. In journal order
+/// they are the first ones.
+pub fn CommandState.receipts_taken<S, R>(state: CommandState<S, R>) -> (u64, u64) {
+    let taken = state.receipts.taken
+    (taken, taken.saturating_sub(state.receipts.len()))
 }
 
 pub fn CommandState.receipts<S, R: Clone>(

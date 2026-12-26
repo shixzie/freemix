@@ -141,6 +141,7 @@ priv layer BtMemory(core: freemix.control.ControlCore): DtDaemon, BtDesk {
     fn commands() -> Vec<freemix.protocol.CommandMessage> { state.with { s => s.commands.clone() } }
     fn role() -> freemix.protocol.Role { state.with { s => s.role } }
     fn revision() -> u64 { state.with { s => s.revision } }
+    fn hellos() -> Vec<Option<freemix.protocol.ReceiptMark>> { [] }
     fn counts() -> (u64, u64) { state.with { s => (s.dials, s.closed) } }
     fn iso_requests() -> Vec<freemix.protocol.IsoControlRequest> { [] }
     fn iso_take() -> (u64, freemix.protocol.IsoTakeState) { (0, .Off) }

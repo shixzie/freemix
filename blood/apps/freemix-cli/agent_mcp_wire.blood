@@ -280,9 +280,10 @@ priv layer McpWatched: AgentMethods needs { AgentMethods, McpWire } {
         AgentMethods.rest(ms)?
         McpWire.waited(ms)
     }
-    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+    fn mark(path: str, args: std.json.Value) -> freemix.protocol.ReceiptMark fails { AgentError } { AgentMethods.mark(path, args)? }
+    fn invoke(path: str, args: std.json.Value, sending: AgentSending) -> std.json.Value fails { AgentError } {
         McpWire.before()?
-        let result = AgentMethods.invoke(path, args)?
+        let result = AgentMethods.invoke(path, args, sending)?
         McpWire.tell("${path} finished")
         result
     }

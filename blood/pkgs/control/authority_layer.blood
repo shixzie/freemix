@@ -85,6 +85,8 @@ pub fn control_handshake_core(
                 server: server.clone()
                 current_revision: current
                 outcome: negotiated.clone()
+                // The server adds what it counts itself.
+                receipts: freemix.protocol.ReceiptMark { project: freemix.engine.authority_receipts_taken(core.engine).0 }
             }
             let initial: Option<freemix.ingress.InitialSync> = match negotiated.clone() {
                 .Snapshot { .. } => Option.Some(freemix.ingress.InitialSync.SnapshotData(

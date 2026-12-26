@@ -91,6 +91,7 @@ pub fn start_replay_action(
     if again {
         if decision_now(mut core, held) is .Some(step) { return reserved_replay(core, permit, step) }
     } else if recorded_action(core, permit) is .Some(result) { return .Some(.Err(result)) }
+    if project_receipt_gone(core, caller, cmd.id) is .Some(open) { return .Some(.Err(open)) }
     if cmd.deadline_exceeded(now_ms) {
         return .Some(.Err(simple_rejected(cmd.id, "deadline_exceeded", "command deadline exceeded",
             core.revision(), true, .Some(.DeadlineExceeded))))

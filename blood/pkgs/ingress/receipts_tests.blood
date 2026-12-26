@@ -1,0 +1,42 @@
+namespace freemix.ingress
+
+priv fn rcw_caller(principal: u64, request: u64, repeats: Repeats) -> CallerContext {
+    CallerContext { principal_id: principal, session_id: 4, role: .Operator, request, repeats }
+}
+
+test "receipt window: a repeat is open only when a receipt of its caller went after the mark" {
+    let gone = ReceiptsGone {}
+    let since: Repeats = .Since { project: 0, desk: 10 }
+    assert !gone.open(rcw_caller(3, 50, since)) && !gone.open(rcw_caller(3, 50, .No)) && gone.open(rcw_caller(3, 50, .Lost))
+    gone.note(3, 10)
+    assert !gone.open(rcw_caller(3, 50, since))
+    gone.note(3, 11)
+    assert gone.open(rcw_caller(3, 50, since)) && !gone.open(rcw_caller(4, 50, since)) && !gone.open(rcw_caller(3, 50, .No))
+    // An older one that goes later takes nothing back.
+    gone.note(3, 2)
+    assert gone.open(rcw_caller(3, 50, since)) && !gone.open(rcw_caller(3, 50, .Since { project: 0, desk: 11 }))
+}
+
+test "hostile: receipt window: a mark from the future and a full table of callers leave it open" {
+    let gone = ReceiptsGone {}
+    assert gone.open(rcw_caller(3, 50, .Since { project: 0, desk: 50 })) && gone.open(rcw_caller(3, 50, .Since { project: 0, desk: 18_446_744_073_709_551_615 }))
+    for i in 0..MAX_RECEIPT_CALLERS { gone.note(100 + i, 5) }
+    let mark: Repeats = .Since { project: 0, desk: 20 }
+    assert !gone.open(rcw_caller(3, 50, mark))
+    // No place is left for this one, so it counts for everybody. Nobody is told "not made" by mistake.
+    gone.note(3, 21)
+    assert gone.open(rcw_caller(3, 50, mark)) && gone.open(rcw_caller(4, 50, mark)) && gone.callers.len() == MAX_RECEIPT_CALLERS
+    assert !gone.open(rcw_caller(3, 50, .Since { project: 0, desk: 21 }))
+}
+
+test "receipt window: the project's is open from the first receipt after the mark that is gone" {
+    for (project, taken, gone, open) in [(5u64, 9u64, 4u64, false), (5, 9, 5, false), (5, 9, 6, true), (5, 4, 0, true), (0, 0, 0, false)] {
+        assert rcw_caller(3, 50, .Since { project, desk: 0 }).project_open(taken, gone) == open
+    }
+    assert !rcw_caller(3, 50, .No).project_open(9, 9) && rcw_caller(3, 50, .Lost).project_open(0, 0)
+}
+
+test "receipt window: two requests of one session are the same caller, and another role is not" {
+    let one = rcw_caller(3, 50, .No)
+    assert one.same(rcw_caller(3, 51, .No)) && !one.same(rcw_caller(4, 50, .No)) && !one.same(CallerContext { role: .Viewer, ..one })
+}

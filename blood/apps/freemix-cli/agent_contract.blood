@@ -34,13 +34,27 @@ priv fn agent_error(code: str, message: str) -> AgentError {
     AgentError { code: code.clone(), message: message.clone() }
 }
 
+/// What a program's host says of a change that it sends. Everything else is sent without.
+@derive(Eq, Show)
+priv struct AgentSending {
+    /// From before the first try. The first try goes out on the session of the mark, or not at all.
+    mark: Option<freemix.protocol.ReceiptMark> = .None
+    /// It may have been sent before.
+    repeat: bool = false
+}
+
+/// The session of the mark is gone. Nothing was sent.
+priv const AGENT_MOVED: str = "session_moved"
+
 priv service AgentMethods {
     /// Whether the method is a change. Refuses an unknown or disabled method and
     /// unknown fields; with `whole`, missing ones too.
     fn check(path: str, fields: Vec<str>, whole: bool) -> bool fails { AgentError }
     /// Everything that `invoke` checks before it sends. True for a change.
     fn guard(path: str, args: std.json.Value) -> bool fails { AgentError }
-    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError }
+    /// The daemon's receipts so far, and the session that the next change of this method would go out on.
+    fn mark(path: str, args: std.json.Value) -> freemix.protocol.ReceiptMark fails { AgentError }
+    fn invoke(path: str, args: std.json.Value, sending: AgentSending) -> std.json.Value fails { AgentError }
     /// The namespaces that this launch may use, or the methods in one of them.
     fn names(space: str) -> Vec<str>
     /// Waits, and fails when the request no longer stands.

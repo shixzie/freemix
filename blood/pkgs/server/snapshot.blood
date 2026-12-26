@@ -14,7 +14,8 @@ priv fn dispatch_snapshot(mut core: ServerCore, index: u64, session: u64, reques
     if fresh is .Some(reply) && reply.initial is .Some(.SnapshotData(snapshot))
         && core.sessions[index].server == .Some(reply.response.server.clone())
         && initial_sync_is_valid(.SnapshotData(snapshot.clone()), reply.response, reply.playlist) {
-        let _ = enqueue_server_message_at(mut core, index, .Snapshot(snapshot.clone()), now_ms)
+        let receipts = receipt_mark(core, index, reply.response)
+        let _ = enqueue_server_message_at(mut core, index, .Snapshot(freemix.protocol.SnapshotMessage { receipts, ..snapshot.clone() }), now_ms)
         if reply.playlist is .Some(message) && core.sessions[index].state == .Active {
             let _ = enqueue_server_message_at(mut core, index, .PlaylistState(message.clone()), now_ms)
         }

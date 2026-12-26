@@ -19,6 +19,7 @@ priv enum DeskAnswer {
 @derive(Eq, Show)
 pub struct DeskReceipt {
     priv principal: u64
+    priv request: u64
     priv key: str
     /// The change itself, to tell a retry from another change.
     priv change: str
@@ -27,11 +28,11 @@ pub struct DeskReceipt {
 }
 
 /// A change that carries a key.
-priv struct DeskChange { principal: u64, key: str, change: str }
+priv struct DeskChange { caller: freemix.ingress.CallerContext, key: str, change: str }
 
 priv fn desk_change(caller: freemix.ingress.CallerContext, key: Option<str>, change: str) -> Option<DeskChange> {
     let .Some(name) = key else { return .None }
-    .Some(DeskChange { principal: caller.principal_id, key: name.clone(), change: change.clone() })
+    .Some(DeskChange { caller, key: name.clone(), change: change.clone() })
 }
 
 /// The kept answer under the ID of the request that asks again.
@@ -57,9 +58,14 @@ priv fn desk_repeated(mut core: ServerCore, index: u64, session: u64, id: str, c
     let server = core.sessions[index].server.clone()
     let found: Option<DeskReceipt> = .None
     for row in core.desk_receipts {
-        if row.principal == ask.principal && row.key == ask.key && row.server == server { found = .Some(row.clone()) }
+        if row.principal == ask.caller.principal_id && row.key == ask.key && row.server == server { found = .Some(row.clone()) }
     }
-    let .Some(row) = found else { return .None }
+    let .Some(row) = found else {
+        if !core.desk_gone.open(ask.caller) { return .None }
+        let revision = core.sessions[index].current_revision
+        let _ = enqueue_command_result_at(mut core, index, freemix.ingress.receipt_gone(id, revision), now_ms)
+        return .Some(dispatch_report(core, session, .Handled, true))
+    }
     let answer: Option<DeskAnswer> = if row.change == ask.change { desk_answer_for(row.answer, id) } else { .None }
     let _ = match answer {
         .Some(.Page(page)) => enqueue_server_message_at(mut core, index, page, now_ms),
@@ -76,12 +82,13 @@ priv fn desk_repeated(mut core: ServerCore, index: u64, session: u64, id: str, c
 priv fn desk_made(mut core: ServerCore, index: u64, change: Option<DeskChange>, answer: DeskAnswer) {
     let .Some(ask) = change else { return }
     let own: u64 = 0
-    for row in core.desk_receipts { if row.principal == ask.principal { own += 1 } }
+    let principal = ask.caller.principal_id
+    for row in core.desk_receipts { if row.principal == principal { own += 1 } }
     if own >= MAX_DESK_RECEIPTS_EACH || core.desk_receipts.len() >= MAX_DESK_RECEIPTS {
         let oldest: u64 = 0
-        if own >= MAX_DESK_RECEIPTS_EACH { while core.desk_receipts[oldest].principal != ask.principal { oldest += 1 } }
-        let _ = core.desk_receipts.try_remove(oldest)
+        if own >= MAX_DESK_RECEIPTS_EACH { while core.desk_receipts[oldest].principal != principal { oldest += 1 } }
+        if core.desk_receipts.try_remove(oldest) is .Some(row) { core.desk_gone.note(row.principal, row.request) }
     }
-    core.desk_receipts.push(DeskReceipt { principal: ask.principal, key: ask.key.clone(), change: ask.change.clone(),
+    core.desk_receipts.push(DeskReceipt { principal, request: ask.caller.request, key: ask.key.clone(), change: ask.change.clone(),
         server: core.sessions[index].server.clone(), answer: answer.clone() })
 }

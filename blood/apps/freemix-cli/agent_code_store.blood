@@ -16,7 +16,7 @@ namespace freemix_cli_main
 priv const CODE_RUN_BYTES: u64 = 4_194_304
 priv const CODE_RUNS: u64 = 32
 priv const CODE_RUN_AGE_MS: i64 = 86_400_000
-priv const CODE_RUN_FORMAT: u64 = 3
+priv const CODE_RUN_FORMAT: u64 = 4
 priv const CODE_RUN_MAGIC: str = "FMR2"
 
 priv service CodeStore {
@@ -203,6 +203,8 @@ priv struct CodeHead {
     sending: u64
     /// That change by its name and retry key.
     open: Option<CodePending> = .None
+    /// The daemon's receipts just before that change was sent for the first time.
+    mark: Option<freemix.protocol.ReceiptMark> = .None
     /// Whose program this is. `code_caller`.
     caller: str
     completed: Vec<std.json.Value>
@@ -262,7 +264,7 @@ priv fn code_head(book: CodeBook, key: Vec<u8>) -> CodeHead {
     for row in book.errors { errors.push(CodeSavedError { id: row.0, error: row.1.clone() }) }
     CodeHead {
         format: CODE_RUN_FORMAT, run: book.run.clone(), code: book.code.clone(), project: book.project.clone(), end_ms: book.end_ms, calls: book.calls, kept: book.kept,
-        sending: book.sending, open: book.open.clone(), caller: code_caller(key, book.caller), completed: book.completed.clone(), errors: move errors,
+        sending: book.sending, open: book.open.clone(), mark: book.mark.clone(), caller: code_caller(key, book.caller), completed: book.completed.clone(), errors: move errors,
     }
 }
 
@@ -291,7 +293,7 @@ priv fn code_close(book: CodeBook, done: Result<std.json.Value, AgentError>) -> 
     if !gone {
         kept = (try {
             let key = CodeStore.key(book.run)?
-            let head = CodeHead { sending: 0, open: .None, completed: [], errors: [], ..code_head(book, key) }
+            let head = CodeHead { sending: 0, open: .None, mark: .None, completed: [], errors: [], ..code_head(book, key) }
             match done { .Ok(answer) => { head.answer = .Some(answer.clone()) }, .Err(e) => { head.failure = .Some(e.clone()) } }
             CodeStore.save(book.run, code_pack(head, [], key))?
         }).is_ok()
@@ -370,7 +372,7 @@ priv fn agent_resume(id: str, project: str, limits: CodeLimits = CodeLimits {}, 
     if file.head.failure is .Some(e) { CodeStore.free(id); fail e.clone() }
     if file.head.caller != code_caller(key, caller) { CodeStore.free(id); fail code_other_key(file.head) }
     let book = CodeBook {
-        run: id.clone(), code: file.head.code.clone(), limits, dry: false, project: project.clone(), end_ms: file.head.end_ms, calls: file.head.calls, kept: file.head.kept, sending: file.head.sending, open: file.head.open.clone(), caller: caller.clone(),
+        run: id.clone(), code: file.head.code.clone(), limits, dry: false, project: project.clone(), end_ms: file.head.end_ms, calls: file.head.calls, kept: file.head.kept, sending: file.head.sending, open: file.head.open.clone(), mark: file.head.mark.clone(), caller: caller.clone(),
         completed: file.head.completed.clone(), stored: true, resumed: file.head.sending,
         errors: file.head.errors.map { row => (row.id, row.error.clone()) },
     }

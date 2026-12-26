@@ -9,6 +9,16 @@ priv fn agent_unknown() -> AgentError {
     }
 }
 
+/// The daemon itself says that it cannot tell. With `receipt_gone` it never will: it no longer has every receipt since the first try.
+priv fn agent_untold(fields: Vec<freemix.protocol.FieldIssue>) -> AgentError {
+    let e = agent_unknown()
+    if (fields.any { f => f.code == freemix.protocol.RECEIPT_GONE }) {
+        e.reason = .Some(freemix.protocol.RECEIPT_GONE)
+        e.message = "The daemon no longer has every receipt since this change was first sent, so nobody can tell whether it was made. It was not made again. Inspect current state. Never issue a new key to repeat this change."
+    }
+    e
+}
+
 priv fn agent_link_error(fault: CliFailure) -> AgentError {
     if fault.code == 3 { return agent_unknown() }
     if fault.token_refused {
@@ -282,7 +292,8 @@ priv fn agent_change(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protoc
                 return agent_annotate(path, server, revision, receipt)?
             }
             .CommandResult(.Rejected { id, code, message, current_revision, retryable, reason, fields }) => {
-                if id != command.id || remote_outcome_unknown(payload, code, retryable, message) { fail agent_unknown() }
+                if id != command.id { fail agent_unknown() }
+                if remote_outcome_unknown(payload, code, retryable, message) { fail agent_untold(fields) }
                 wire.sent = false
                 fail agent_reasoned(agent_refusal(code, reason, .Some(current_revision), retryable), wire, fields)
             }
@@ -298,28 +309,41 @@ priv fn agent_call_role(spec: AgentSpec, args: std.json.Value) -> freemix.protoc
     spec.role
 }
 
+priv fn agent_owner() -> str needs { std.sys.Env } fails { AgentError } {
+    remote_token() catch { _ => fail agent_error("credential", "Set ${REMOTE_TOKEN_ENV} in the launching process.") }
+}
+
 /// Carries out one call on a session of this run, or on a new one. A session
-/// that is out of step afterwards is not used again.
-priv fn agent_session(access: AgentAccess, spec: AgentSpec, args: std.json.Value, id: str, plan: AgentPlan)
+/// that is out of step afterwards is not used again. A repeated change has a
+/// session for itself: the daemon first ends the one it was sent on before.
+priv fn agent_session(access: AgentAccess, spec: AgentSpec, args: std.json.Value, id: str, plan: AgentPlan, sending: AgentSending)
     -> std.json.Value needs { AgentLinks, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { AgentError } {
-    let owner = remote_token() catch { _ => fail agent_error("credential", "Set ${REMOTE_TOKEN_ENV} in the launching process.") }
+    let owner = agent_owner()?
     // The daemon knows an agent by this key, and by nothing that it says.
     let token = freemix.protocol.agent_key(owner)
     let role = agent_call_role(spec, args)?
+    if sending.repeat {
+        let (link, snapshot) = agent_dial(access, role, token, owner, sending.mark)?
+        return agent_on_link(access, spec, args, id, plan, sending, move link, snapshot, token, owner)?
+    }
     while AgentLinks.take(role) is .Some(held) {
         let link = move held
         if agent_look(mut link, remote_now() + access.timeout_ms)? is .Some(snapshot) {
-            return agent_on_link(access, spec, args, id, plan, move link, snapshot, token, owner)?
+            return agent_on_link(access, spec, args, id, plan, sending, move link, snapshot, token, owner)?
         }
         std.sys.Net.close_quiet(std.os.from_raw(link.raw))
     }
     let (link, snapshot) = agent_dial(access, role, token, owner)?
-    agent_on_link(access, spec, args, id, plan, move link, snapshot, token, owner)?
+    agent_on_link(access, spec, args, id, plan, sending, move link, snapshot, token, owner)?
 }
 
-priv fn agent_on_link(access: AgentAccess, spec: AgentSpec, args: std.json.Value, id: str, plan: AgentPlan, move link: AgentLink,
+priv fn agent_on_link(access: AgentAccess, spec: AgentSpec, args: std.json.Value, id: str, plan: AgentPlan, sending: AgentSending, move link: AgentLink,
     snapshot: freemix.protocol.SnapshotMessage, token: str, owner: str)
     -> std.json.Value needs { AgentLinks, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
+    if !sending.repeat && sending.mark is .Some(mark) && mark.session != link.wire.receipts.session {
+        AgentLinks.keep(move link)
+        fail AgentError { retryable: true, ..agent_error(AGENT_MOVED, "The control session ended before this change was sent.") }
+    }
     // The most that one call sends: what a change reads first, and the change.
     let price: u64 = match plan { .Snapshot | .Outputs | .Levels | .Console => 0, .Ask(_) => 1, .Change(_) => 2, .Page(_) => 8 }
     let priced = try agent_pace(mut link, price)
@@ -329,7 +353,7 @@ priv fn agent_on_link(access: AgentAccess, spec: AgentSpec, args: std.json.Value
         .Ok(_) => try agent_answer(fd, mut link.wire, access, spec, args, id, plan, snapshot, token, owner, remote_now() + access.timeout_ms),
     }
     let settled = match done { .Ok(_) => true, .Err(e) => agent_settled(e) }
-    if settled {
+    if settled && !sending.repeat {
         let _ = std.os.into_raw(move fd)
         AgentLinks.keep(move link)
     } else { std.sys.Net.close_quiet(move fd) }

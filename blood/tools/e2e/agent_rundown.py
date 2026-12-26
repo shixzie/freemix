@@ -82,6 +82,7 @@ class Link:
 
     def __init__(self, port):
         self.port, self.pairs, self.armed, self.cuts = port, [], False, 0
+        self.word, self.then = b'"idempotency_key"', None
         for at in itertools.count(20000 + os.getpid() % 9000):
             try:
                 self.door = socket.create_server(("127.0.0.1", at))
@@ -107,10 +108,12 @@ class Link:
         try:
             while data := near.recv(65536):
                 # The change reaches the daemon, its receipt never comes back.
-                last = self.armed and b'"idempotency_key"' in data
+                last = self.armed and self.word in data
                 if last:
                     self.armed = False
                     self.cuts += 1
+                    if self.then:
+                        self.then()
                     near.shutdown(socket.SHUT_RDWR)
                 far.sendall(data)
                 if last:
@@ -355,6 +358,48 @@ def broken(d, home, project):
     other.kill()
 
 
+ALERT = """const s = await tools.show.get({}); const r = await tools.alerts.rules({});
+try {
+  await tools.alerts.rule_set({ project: s.project, log: s.log, version: r.version, rule: 'memory_high', enabled: true, severity: 'warning',
+                                trigger_milli: 900, clear_milli: 700, hold_ms: 0 });
+} catch (e) { return 'told: ' + e.message }
+return 'set';"""
+
+
+def window(d, home, project):
+    """The server dies while a change of a desk is under way. The desk keeps 32 receipts of each caller."""
+    def limit():
+        return next(r["trigger_milli"] for r in d.one("alerts.rules")["rules"] if r["rule"] == "memory_high")
+
+    for others, known in ((31, True), (32, False)):
+        name = f"receipt window, {others} others"
+        link = Link(d.control)
+        a = Agent(home, link.at, project, ["station"])
+        gone = threading.Event()
+        link.word, link.then, link.armed = b'"retry_key"', lambda: (a.kill(), gone.set()), True
+        a.start(code=ALERT)
+        if not check(f"{name}: the server died with the change on its way", gone.wait(30)):
+            raise SystemExit(1)
+        end = time.time() + 10
+        while limit() != 900 and time.time() < end:
+            time.sleep(0.1)
+        check(f"{name}: the desk made it", limit() == 900)
+        log = d.one("show.get")["log"]
+        for i in range(others):
+            d.one("alerts.rule_set", "station", project=project, log=log, version=d.one("alerts.rules")["version"], retryKey=f"other.{others}.{i}",
+                  rule="memory_high", enabled=True, severity="warning", trigger_milli=750 + i, clear_milli=700, hold_ms=0)
+        a = Agent(home, d.control, project, ["station"])
+        run = next(p["run"] for p in a.programs() if p["state"] == "unfinished")
+        got = a.ask("tools/call", {"name": "execute", "arguments": {"resume": run}})["structuredContent"]
+        if known:
+            check(f"{name}: the program learns that it was made", got.get("result") == "set", json.dumps(got)[:500])
+        else:
+            check(f"{name}: the program ends with an unknown change", got.get("code") == "outcome_unknown" and got.get("reason") == "receipt_gone"
+                  and [(p["path"], p["outcome"]) for p in got.get("pending", [])] == [("alerts.rule_set", "unknown")], json.dumps(got)[:500])
+        check(f"{name}: nothing was made again", limit() == 750 + others - 1, limit())
+        a.kill()
+
+
 CUT = "const s = await tools.show.get({}); await tools.switcher.cut({ project: s.project, log: s.log, revision: s.revision });"
 # (what it is, program, codes that it may end with)
 HOSTILE = [
@@ -445,6 +490,7 @@ def main():
         plain(d, home, project)
         broken(d, home, project)
         refusals(d, home, project)
+        window(d, home, project)
         takeover(d, home, project)
         check("the daemon ends in order", d.stop() == 0)
         judge(d.dir + "/out/program.mp4", CUES + CUES + CUES[:2] + [(102, 0.3), (103, 1.5)])

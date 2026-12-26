@@ -1629,3 +1629,30 @@ test "domain status messages round trip through bounded lines" {
         assert decoded == message
     }
 }
+
+test "receipt mark: the exact text of a handshake that repeats, and of one that does not" {
+    let plain = HandshakeRequest { protocol: CURRENT_PROTOCOL_VERSION, build: "b", client_type: .Cli, desired_role: .Viewer, resume_cursor: .None }
+    assert !encode_client_line(.Handshake(plain.clone()))?.contains("repeats_from")
+    let mark = ReceiptMark { log_id: "log-1", session: 4, project: 1_024, desk: 77 }
+    let line = encode_client_line(.Handshake(HandshakeRequest { repeats_from: .Some(mark.clone()), ..plain.clone() }))?
+    assert line.contains("\"repeats_from\":{\"log_id\":\"log-1\",\"session\":4,\"project\":1024,\"desk\":77}")
+    assert decode_client_line(line)? is .Handshake(back) && back.repeats_from == .Some(mark.clone())
+    // The daemon tells the mark twice, and a record without one means that nothing is known.
+    let state = SnapshotMessage { receipts: mark.clone(), ..test_snapshot() }
+    let told = encode_server_line(.Snapshot(state))?
+    assert told.contains("\"receipts\":{\"log_id\":\"log-1\",\"session\":4,\"project\":1024,\"desk\":77}")
+    let bare = told.replace(",\"receipts\":{\"log_id\":\"log-1\",\"session\":4,\"project\":1024,\"desk\":77}", "")
+    assert bare != told && decode_server_line(bare)? is .Snapshot(old) && old.receipts == ReceiptMark {}
+}
+
+test "hostile: receipt mark: a mark without a run or a session is refused with the name of the field" {
+    let plain = HandshakeRequest { protocol: CURRENT_PROTOCOL_VERSION, build: "b", client_type: .Cli, desired_role: .Viewer, resume_cursor: .None }
+    let line = encode_client_line(.Handshake(HandshakeRequest { repeats_from: .Some(ReceiptMark { log_id: "log-1", session: 4 }), ..plain }))?
+    for (from, to, name) in [("\"log-1\"", "\"\"", "repeats_from.log_id"), ("\"log-1\"", "\"a b\"", "repeats_from.log_id"), ("\"session\":4", "\"session\":0", "repeats_from.session")] {
+        let bad = line.replace(from, to)
+        assert bad != line && (try decode_client_line(bad)) is .Err(.InvalidField { field, .. }) && field == name
+    }
+    for (from, to) in [("\"session\":4", "\"session\":-1"), ("\"project\":0", "\"project\":\"0\"")] {
+        assert (try decode_client_line(line.replace(from, to))).is_err()
+    }
+}
