@@ -6,6 +6,7 @@ priv struct VtScript {
     hang: bool = false
     code: u8 = 0
     broken: bool = false
+    stop_ticks: u64 = 0
 }
 
 priv struct VtTrace {
@@ -17,6 +18,7 @@ priv struct VtTrace {
     aborted: u64 = 0
     released: u64 = 0
     waits: u64 = 0
+    stops: u64 = 0
 }
 
 priv service VtLog {
@@ -38,8 +40,10 @@ priv layer VtSim(move script: VtScript): freemix.process.Processes, VtLog needs 
     }
     fn poll_once(id: u64) -> freemix.process.ProcStatus {
         let closed = log.with { t => t.shut > 0 }
-        let phase: freemix.process.ProcPhase = tape.with { s =>
-            if closed && !s.hang { freemix.process.ProcPhase.Exited { exit: .Code { code: s.code } } }
+        let stopping = log.with { t => t.stops > 0 }
+        let phase: freemix.process.ProcPhase = tape.with { mut s =>
+            if stopping && s.stop_ticks > 0 { s.stop_ticks -= 1; freemix.process.ProcPhase.Killing }
+            else if stopping || (closed && !s.hang) { freemix.process.ProcPhase.Exited { exit: .Code { code: s.code } } }
             else { freemix.process.ProcPhase.Running }
         }
         freemix.process.ProcStatus { id, pid: 19, phase, stdin_open: !closed, stdout_open: true, extra_open: false, stderr_bytes: 0 }
@@ -87,7 +91,9 @@ priv layer VtSim(move script: VtScript): freemix.process.Processes, VtLog needs 
         std.sys.Clock.Test.advance(std.time.millis(500))
         freemix.process.ProcReady {}
     }
-    fn stop(id: u64, policy: freemix.process.StopPolicy) {}
+    fn stop(id: u64, policy: freemix.process.StopPolicy) {
+        if policy.drain_ms == 0 && policy.terminate_ms == 0 { log.with { mut t => t.stops += 1 } }
+    }
     fn release(id: u64) { log.with { mut t => t.released += 1 } }
     fn abort(id: u64) { log.with { mut t => t.aborted += 1 } }
     fn stderr(id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
@@ -104,6 +110,14 @@ priv fn fmvt_idr(draw: u64, codec: u64) -> Vec<u8> {
 
 priv fn fmvt_input(draw_ms: u64, force: bool) -> VtWorkerFrame {
     VtWorkerFrame { draw_ms, force, pixels: Vec.zeroed_u8(FMVT_FRAME) }
+}
+
+// The simulator has no executable root. Substitute only the sibling lookup.
+priv fn fmvt_batch(own: Option<str>, frames: [VtWorkerFrame]) -> Vec<VtWorkerResult>
+    needs { freemix.process.Processes, std.sys.Clock } fails { VtWorkerFault, freemix.process.ProcError } {
+    fmvt_validate(frames)?
+    let s = fmvt_start(own, 1)?
+    fmvt_collect(mut s, frames)?
 }
 
 priv fn fmvt_failure(own: Option<str>, frames: [VtWorkerFrame]) -> Option<VtWorkerFault>
@@ -124,14 +138,17 @@ priv fn fmvt_failure(own: Option<str>, frames: [VtWorkerFrame]) -> Option<VtWork
 test "FMVT prepared pictures wait for their 30 fps slots without delaying drain" {
     let frames = [fmvt_input(0, true), fmvt_input(33, false)]
     let r = VtWorkerRun { id: 1, opened: 0, ready: true, next: 1, first_draw_ns: .Some(900) }
-    fmvt_prepare(mut r, frames, 900 + 33_333_332)
-    assert r.header.is_empty() && r.replies.is_empty()
-    fmvt_prepare(mut r, frames, 900 + 33_333_333)
-    assert r.header[5] == 1 && r.replies.len() == 1
-    r.next = 2
-    r.header = []
-    fmvt_prepare(mut r, frames, 900 + 33_333_334)
-    assert r.header[5] == 2
+    let s = VtWorkerStream { generation: 1, run: move r }
+    provide { std.sys.Clock.Test } {
+        fmvt_prepare(mut s, frames, 900 + 33_333_332)?
+        assert s.run.pending.is_empty() && !s.run.finishing
+        fmvt_prepare(mut s, frames, 900 + 33_333_333)?
+        assert s.run.pending.len() == 1 && s.run.pending[0].frame.draw_ms == 33
+        s.run.next = 2
+        s.run.pending = []
+        fmvt_prepare(mut s, frames, 900 + 33_333_334)?
+        assert s.run.finishing
+    }
 }
 
 test "FMVT exact wire image and no unassigned control fields" {

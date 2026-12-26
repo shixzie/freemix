@@ -1,0 +1,130 @@
+namespace freemix.guest_media
+
+test "FMVT stream bounds stalled output including Full, delayed packets and local force debt" {
+    let script = VtScript { steps: [
+        (0, fmvt_control(3, 0)), (1, fmvt_control(4, 1)), (2, fmvt_control(5, 2)),
+        (3, fmvt_control(4, 3)), (4, fmvt_control(4, 4)), (4, fmvt_idr(1, 0)),
+        (4, fmvt_idr(3, 33)), (4, fmvt_idr(4, 66)), (5, fmvt_control(4, 6)),
+        (6, fmvt_idr(6, 100)), (6, fmvt_control(7, 0)),
+    ] }
+    provide { std.sys.Clock.Test } { provide { VtSim(move script) } {
+        let s = fmvt_start(.Some("/opt/bin"), 7)?
+        for i in 1..=4 { assert s.offer(7, fmvt_input(i, i == 2)) == .Queued }
+        assert s.run.pending.len() == 4 && s.offer(7, fmvt_input(5, true)) == .Full
+        for _ in 0..400 {
+            let _ = s.step(7)?
+            assert fmvt_used(s.run) == 4
+        }
+        assert s.run.results.len() == 4 && VtLog.trace().sent == 4 * FMVT_RECORD
+        assert s.poll(6) is .None && s.offer(7, fmvt_input(5, true)) == .Invalid
+        assert s.poll(7) is .Some(.Full { draw_ms: 2 })
+        assert s.offer(7, fmvt_input(6, false)) == .Queued
+        assert s.drain(7) && !s.drain(7) && s.offer(7, fmvt_input(7, true)) == .Closed
+        for _ in 0..120 {
+            let step = s.step(7)?
+            assert fmvt_used(s.run) == 4
+            if step == .Ended { break }
+        }
+        assert s.step(7)? == .Ended && !s.release(7)?
+        for draw in [1u64, 3, 4, 6] {
+            let .Some(.Packet { draw_ms, .. }) = s.poll(7) else { assert false; return }
+            assert draw_ms == draw
+        }
+        assert s.poll(7) is .None && s.release(7)? && !s.release(7)?
+        let t = VtLog.trace()
+        assert t.waits == 0 && t.aborted == 0 && t.stops == 0 && t.released == 1 && t.shut == 1
+        assert t.heads[6] == 1 && t.heads[34] == 1 && t.heads[62] == 1 && t.heads[90] == 0 && t.heads[118] == 1
+    } }
+}
+
+test "FMVT stream abort discards partial writes, queued and ready draws; reset rejects the old generation" {
+    let script = VtScript { steps: [(0, fmvt_control(3, 0)), (1, fmvt_control(5, 10))], hang: true, stop_ticks: 2 }
+    provide { std.sys.Clock.Test } { provide { VtSim(move script) } {
+        let s = fmvt_start(.Some("/opt/bin"), 8)?
+        assert s.offer(8, VtWorkerFrame { draw_ms: 10, pixels: [] }) == .Invalid
+        assert s.offer(8, fmvt_input(900_000_000_000_001, false)) == .Invalid
+        for i in 10..13 { assert s.offer(8, fmvt_input(i, false)) == .Queued }
+        assert s.offer(8, fmvt_input(11, true)) == .Invalid
+        for _ in 0..64 { let _ = s.step(8)? }
+        assert s.run.results.len() == 1 && s.run.sent > FMVT_HEAD && s.run.pending.len() == 1
+        assert s.abort(8)? && !s.abort(8)? && s.poll(8) is .None
+        assert fmvt_used(s.run) == 0 && s.run.pixels.is_empty() && s.offer(8, fmvt_input(13, false)) == .Closed
+        assert s.step(8)? == .Idle && !s.release(8)? && s.step(8)? == .Idle
+        assert s.step(8)? == .Aborted && s.release(8)? && !s.release(8)?
+        let t = VtLog.trace()
+        assert t.stops == 1 && t.aborted == 0 && t.released == 1 && t.waits == 0
+    } }
+    let fresh = VtScript { steps: [(0, fmvt_control(3, 0)), (1, fmvt_control(4, 10)), (2, fmvt_idr(10, 0)), (2, fmvt_control(7, 0))] }
+    provide { std.sys.Clock.Test } { provide { VtSim(move fresh) } {
+        let s = fmvt_start(.Some("/opt/bin"), 9)?
+        assert s.step(8)? == .Stale && !s.abort(8)? && !s.drain(8) && !s.release(8)?
+        assert s.offer(8, fmvt_input(90, true)) == .Stale && s.offer(9, fmvt_input(10, false)) == .Queued
+        assert s.drain(9)
+        for _ in 0..120 { if s.step(9)? == .Ended { break } }
+        assert s.poll(8) is .None && s.poll(9) is .Some(.Packet { draw_ms: 10, codec_ms: 0, .. })
+        assert s.release(9)? && VtLog.trace().heads[6] == 1 && VtLog.trace().waits == 0
+    } }
+}
+
+test "FMVT stream idle steps enforce the original deadline through acceptance and partial input" {
+    for ticks in [6u64, 80] {
+        let script = VtScript { steps: [(0, fmvt_control(3, 0)), (1, fmvt_control(4, 100))], hang: true }
+        provide { std.sys.Clock.Test } { provide { VtSim(move script) } {
+            let s = fmvt_start(.Some("/opt/bin"), 3)?
+            for _ in 0..5 { let _ = s.step(3)? }
+            std.sys.Clock.Test.advance(std.time.millis(8000))
+            assert s.step(3)? == .Idle
+            assert s.offer(3, fmvt_input(100, false)) == .Queued
+            std.sys.Clock.Test.advance(std.time.millis(4999))
+            for _ in 0..ticks { let _ = s.step(3)? }
+            if ticks == 6 { assert s.run.sent > 0 } else { assert s.run.packets.len() == 1 }
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            assert (try s.step(3)) is .Err(.Timeout)
+            assert s.offer(3, fmvt_input(101, false)) == .Closed && s.poll(3) is .None
+            assert s.abort(3)? && s.step(3)? == .Aborted && s.release(3)?
+            assert VtLog.trace().waits == 0
+        } }
+    }
+}
+
+test "FMVT stream four unread Full replies block admission but never block an empty drain" {
+    let script = VtScript { steps: [
+        (0, fmvt_control(3, 0)), (1, fmvt_control(5, 1)), (2, fmvt_control(5, 2)),
+        (3, fmvt_control(5, 3)), (4, fmvt_control(5, 4)), (5, fmvt_control(7, 0)),
+    ] }
+    provide { std.sys.Clock.Test } { provide { VtSim(move script) } {
+        let s = fmvt_start(.Some("/opt/bin"), 10)?
+        for i in 1..=4 { assert s.offer(10, fmvt_input(i, false)) == .Queued }
+        for _ in 0..250 { let _ = s.step(10)? }
+        assert s.run.results.len() == 4 && s.run.debt
+        for i in 5..13 {
+            assert s.offer(10, fmvt_input(i, false)) == .Full
+            assert s.step(10)? == .Idle && s.run.results.len() == 4 && fmvt_used(s.run) == 4
+        }
+        assert s.drain(10)
+        for _ in 0..16 { if s.step(10)? == .Ended { break } }
+        assert s.step(10)? == .Ended && !s.release(10)?
+        for i in 1..=4 {
+            let .Some(.Full { draw_ms }) = s.poll(10) else { assert false; return }
+            assert draw_ms == i
+        }
+        assert s.poll(10) is .None && s.release(10)?
+        let t = VtLog.trace()
+        assert t.shut == 1 && t.sent == 4 * FMVT_RECORD + FMVT_HEAD && t.waits == 0
+    } }
+}
+
+test "FMVT stream no-frame open and cancellation have independent deadlines" {
+    provide { std.sys.Clock.Test } { provide { VtSim(VtScript { hang: true, stop_ticks: 10 }) } {
+        let s = fmvt_start(.Some("/opt/bin"), 11)?
+        assert s.step(11)? == .Idle
+        std.sys.Clock.Test.advance(std.time.millis(5000))
+        assert (try s.step(11)) is .Err(.Timeout)
+        assert s.abort(11)? && s.step(11)? == .Idle
+        std.sys.Clock.Test.advance(std.time.millis(5000))
+        assert (try s.step(11)) is .Err(.Timeout)
+        assert !s.release(11)? && !s.abort(11)?
+        let t = VtLog.trace()
+        assert t.waits == 0 && t.stops == 1 && t.released == 0 && t.sent == 0
+    } }
+}
