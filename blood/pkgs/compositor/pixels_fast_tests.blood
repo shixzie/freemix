@@ -1,0 +1,182 @@
+namespace freemix.compositor
+
+/// Noise, with stretches of green cloth, full and empty coverage.
+priv fn perf_picture(width: u64, height: u64, seed: u32) -> Vec<u8> {
+    let f = perf_noise(width, height, seed)
+    for i in 0..width * height {
+        let at = i * 4
+        let cloth = Rgba8.new(16 + f.data[at] % 24, 170 + f.data[at + 1] % 40, 32 + f.data[at + 2] % 24, 255)
+        if i / 24 % 4 == 1 { set_pixel_at(mut f.data, at, cloth) }
+        if i / 24 % 4 == 2 { f.data[at + 3] = 255 }
+        if i / 24 % 8 == 3 { f.data[at + 3] = 0 }
+    }
+    f.data
+}
+
+test "perf: effects by rows give the bytes of the plain ones" {
+    let kinds: Vec<VideoEffect> = [
+        .Levels { black: 0, white: 255 }, .Levels { black: 10, white: 240 }, .Levels { black: 100, white: 101 }, .Levels { black: 0, white: 7 },
+        .Flip { horizontal: true, vertical: false }, .Flip { horizontal: false, vertical: true }, .Flip { horizontal: true, vertical: true }, .Flip { horizontal: false, vertical: false },
+        .Deinterlace { mode: 0 }, .Deinterlace { mode: 1 }, .Deinterlace { mode: 2 }, .Deinterlace { mode: 3 }, .Blur { radius: 2 },
+    ]
+    for n in [-100i64, -37, 0, 12, 100] {
+        kinds.push(.Saturation { amount: n })
+        kinds.push(.BrightnessContrast { brightness: n, contrast: -n })
+        kinds.push(.BrightnessContrast { brightness: 5, contrast: n })
+    }
+    for n in [0i64, 1, 250, 999, 1000] { kinds.push(.Sharpen { amount: n }) }
+    for (width, height) in [(61u64, 13u64), (32u64, 6u64), (9u64, 5u64), (3u64, 1u64), (1u64, 4u64)] {
+        let from = perf_picture(width, height, 5)
+        for kind in kinds { assert(effect_by_rows(from.clone(), width, height, kind) == apply_video_effect(from, width, height, kind)) }
+    }
+}
+
+test "perf: colour effects are exact for all codes" {
+    // Each code of red with 256 mixtures of the other two.
+    let from: Vec<u8> = []
+    for i in 0..65_536u64 {
+        from.push((i / 256).to_u8())
+        from.push((i % 256).to_u8())
+        from.push((i * 7 % 256).to_u8())
+        from.push((i % 251).to_u8())
+    }
+    for kind in [VideoEffect.Levels { black: 3, white: 200 }, .Levels { black: 254, white: 255 }, .BrightnessContrast { brightness: 6, contrast: 13 }, .Saturation { amount: 15 }, .Saturation { amount: -63 }] {
+        assert(effect_by_rows(from.clone(), 256, 256, kind) == apply_video_effect(from, 256, 256, kind))
+    }
+}
+
+test "perf: a key in one go gives the bytes of its steps" {
+    let green = ChromaKey.new(Rgba8.new(16, 192, 32, 255), 40, 30, 80)
+    let blue = ChromaKey.new(Rgba8.new(20, 30, 200, 255), 25, 0, 255)
+    let red = ChromaKey.new(Rgba8.new(200, 30, 20, 255), 60, 200, 128)
+    let plain = ChromaKey.new(Rgba8.new(16, 192, 32, 255), 40, 30, 0)
+    let keys: Vec<KeySpec> = [.Chroma(green), .Chroma(blue), .Chroma(red), .Chroma(plain),
+        .Luma(LumaKey.new(30, 24, false).with_high(230)), .Luma(LumaKey.new(90, 0, true)), .Luma(LumaKey.new(10, 200, false))]
+    let looks: Vec<MatteRefinement> = [
+        MatteRefinement {}, MatteRefinement { clip_black: 10, clip_white: 245, choke: 1, edge_softness: 1, despill: .Green(128) },
+        MatteRefinement { choke: -3, despill: .Blue(255) }, MatteRefinement { choke: 2, edge_softness: 4 }, MatteRefinement { edge_softness: 30, clip_black: 100, clip_white: 101 },
+    ]
+    let masks: Vec<Option<RectMask>> = [.None, .Some(RectMask { x: 3, y: 1, width: 20, height: 2, invert: false }), .Some(RectMask { x: 1, y: 0, width: 9, height: 9, invert: true })]
+    for (width, height) in [(67u64, 19u64), (40u64, 3u64), (5u64, 9u64), (1u64, 1u64)] {
+        let from = perf_picture(width, height, 11)
+        let other = perf_picture(width, height, 12)
+        for key in keys {
+            for look in looks {
+                for mask in masks {
+                    let a = from.clone()
+                    apply_refined_matte(mut a, width, height, key_matte(from, key, false), .Some(key), look, mask)
+                    let b = from.clone()
+                    key_by_rows(mut b, .None, width, height, key, false, .Some(key), look, mask)
+                    assert(a == b)
+                    for alpha in [false, true] {
+                        let c = from.clone()
+                        apply_refined_matte(mut c, width, height, key_matte(other, key, alpha), .None, look, mask)
+                        let d = from.clone()
+                        key_by_rows(mut d, .Some(other), width, height, key, alpha, .None, look, mask)
+                        assert(c == d)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "perf: a layer's line in eights gives the bytes of the plain one" {
+    let from = perf_picture(97, 4, 21)
+    let under = perf_picture(97, 1, 22)
+    for step in [1u64, 2, 3, 5, 8] {
+        for (first, count) in [(0u64, 60u64), (7u64, 64u64), (0u64, 97u64), (3u64, 5u64)] {
+            let cols: Vec<u64> = []
+            for i in 0..count { cols.push(std.num.min(first + i * step / 2, 96) * 4) }
+            for turned in [false, true] {
+                if turned { cols.reverse() }
+                for straight in [false, true] {
+                    for fade in [255u32, 254, 100, 1] {
+                        let a = under.clone()
+                        let b = under.clone()
+                        level_line(mut a[0..count * 4], from, cols, 97 * 4 * 2, straight, fade)
+                        level_line_fast(mut b[0..count * 4], from, cols, 97 * 4 * 2, straight, fade)
+                        assert(a == b)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "perf: bands of rows make up the whole picture" {
+    let (width, height) = (45u64, 23u64)
+    let line = width * 4
+    let a = perf_picture(width, height, 31)
+    let b = perf_picture(width, height, 32)
+    let key: KeySpec = .Chroma(ChromaKey.new(Rgba8.new(16, 192, 32, 255), 40, 30, 80))
+    let look = MatteRefinement { choke: 1, edge_softness: 3 }
+    let codes = Vec.zeroed_u8(width * height)
+    MatteTable.new(key, false, look).codes(a, mut codes)
+    let mask: Option<RectMask> = .Some(RectMask { x: 4, y: 6, width: 30, height: 9, invert: false })
+    for rows in [1u64, 5, 8, 23] {
+        for kind in [TransitionKind.Fade, .Zoom, .Merge, .Wipe { direction: .BottomToTop, soft_edge: 0 }, .Slide { direction: .TopToBottom }, .Slide { direction: .RightToLeft }] {
+            let plan = TransitionPlan.compile(kind, 11, 30)?
+            let whole = Vec.zeroed_u8(a.len())
+            let parts = Vec.zeroed_u8(a.len())
+            transition_band(plan, a, b, width, height, 0, mut whole)
+            for n in 0..(height + rows - 1) / rows { transition_band(plan, a, b, width, height, n * rows, mut parts[n * rows * line..std.num.min((n + 1) * rows, height) * line]) }
+            assert(whole == parts)
+        }
+        for effect in [VideoEffect.Sharpen { amount: 300 }, .Flip { horizontal: true, vertical: true }, .Deinterlace { mode: 0 }, .Deinterlace { mode: 2 }, .Deinterlace { mode: 3 }] {
+            let parts = Vec.zeroed_u8(a.len())
+            for n in 0..(height + rows - 1) / rows { effect_band(a, width, height, effect, n * rows, mut parts[n * rows * line..std.num.min((n + 1) * rows, height) * line]) }
+            assert(parts == apply_video_effect(a, width, height, effect))
+        }
+        for radius in [1u64, 3, 9] {
+            let parts = Vec.zeroed_u8(codes.len())
+            for n in 0..(height + rows - 1) / rows { soften_band(codes, width, height, radius, n * rows, mut parts[n * rows * width..std.num.min((n + 1) * rows, height) * width]) }
+            assert(parts == soften_matte(codes, width, height, radius))
+        }
+        let one = a.clone()
+        cut_band(mut one, codes, width, 0, .Some(key), .Green(90), mask)
+        let parts = a.clone()
+        for n in 0..(height + rows - 1) / rows {
+            let end = std.num.min((n + 1) * rows, height)
+            cut_band(mut parts[n * rows * line..end * line], codes[n * rows * width..end * width], width, n * rows, .Some(key), .Green(90), mask)
+        }
+        assert(one == parts)
+    }
+}
+
+/// The row functions put together on one thread.
+priv fn effect_by_rows(move data: Vec<u8>, width: u64, height: u64, effect: VideoEffect) -> Vec<u8> {
+    let out = data
+    if effect.in_place() {
+        effect_pixels(effect, mut out)
+        return move out
+    }
+    if effect is .Blur { .. } { return apply_video_effect(out, width, height, effect) }
+    let made = Vec.zeroed_u8(out.len())
+    effect_band(out, width, height, effect, 0, mut made)
+    made
+}
+
+/// Keys the packed straight RGBA8 `data` by `key` of `picture`, or of itself,
+/// refines the matte and multiplies it with `mask` into the alpha. `spill` is
+/// the key that drives spill suppression.
+priv fn key_by_rows(
+    mut data: Vec<u8>, picture: Option<view Vec<u8>>, width: u64, height: u64, key: KeySpec, from_alpha: bool,
+    spill: Option<KeySpec>, refinement: MatteRefinement, mask: Option<RectMask>,
+) {
+    let table = MatteTable.new(key, from_alpha, refinement)
+    let matte = Vec.zeroed_u8(width * height)
+    if picture is .Some(p) { table.codes(p.view_of(), mut matte) } else { table.codes(data, mut matte) }
+    // A window of radius n is n windows of radius one, also at the edges.
+    for _ in 0..refinement.choke_steps(width, height) {
+        let across = Vec.zeroed_u8(matte.len())
+        choke_across(matte, width, refinement.choke > 0, mut across)
+        choke_down(across, width, height, refinement.choke > 0, 0, mut matte)
+    }
+    if refinement.edge_softness > 0 {
+        let soft = Vec.zeroed_u8(matte.len())
+        soften_band(matte, width, height, refinement.edge_softness, 0, mut soft)
+        matte = soft
+    }
+    cut_band(mut data, matte, width, 0, spill, refinement.despill, mask)
+}

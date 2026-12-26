@@ -165,14 +165,12 @@ priv fn prepared_pixels(
             .Chroma(k) => {
                 let spec: freemix.compositor.KeySpec = .Chroma(freemix.compositor.ChromaKey.new(
                     freemix.compositor.Rgba8.new(k.red, k.green, k.blue, 255), k.similarity, k.smoothness, k.spill))
-                let matte = freemix.compositor.key_matte(f.data, spec, false)
-                freemix.compositor.apply_refined_matte(mut f.data, w, h, move matte, .Some(spec), refinement, mask)
+                key_code_rows(mut f.data, .None, w, h, spec, false, .Some(spec), refinement, mask)
             }
             .Luma(k) => {
                 let spec: freemix.compositor.KeySpec =
                     .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high))
-                let matte = freemix.compositor.key_matte(f.data, spec, false)
-                freemix.compositor.apply_refined_matte(mut f.data, w, h, move matte, .Some(spec), refinement, mask)
+                key_code_rows(mut f.data, .None, w, h, spec, false, .Some(spec), refinement, mask)
             }
             .Fill(k) => {
                 // A key input without a frame refuses like any other source.
@@ -180,8 +178,7 @@ priv fn prepared_pixels(
                     source_frame(mut cache, c, show, project, sources, k.key_input, depth + 1)?, crop)
                 let spec: freemix.compositor.KeySpec =
                     .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high))
-                let matte = freemix.compositor.key_matte(picture.data, spec, k.channel == .Alpha)
-                freemix.compositor.apply_refined_matte(mut f.data, w, h, move matte, .None, refinement, mask)
+                key_code_rows(mut f.data, .Some(picture.data), w, h, spec, k.channel == .Alpha, .None, refinement, mask)
             }
         }
     } else if mask is .Some(_) {
@@ -196,7 +193,7 @@ priv fn prepared_pixels(
             fail VideoError.InvalidLayer(layer.id.value)
         }
         if parsed is .Blur { radius: n } { parsed = .Blur { radius: radius(c, n) } }
-        f.data = freemix.compositor.apply_video_effect(f.data, w, h, parsed)
+        f.data = effect_rows(std.mem.take(mut f.data), w, h, parsed)
     }
     move f
 }
@@ -256,7 +253,7 @@ priv fn wrap_layer(
     let placed = compose(alone, [move frame])?
     let wrapped = freemix.compositor.apply_light_wrap(placed.data, below.data, c.width, c.height, amount, width)
     let out = move below
-    blend_premultiplied(mut out.data, wrapped, freemix.compositor.opacity_u8(layer.opacity_bp))
+    Raster.rows(mut out.data, c.width * 4, .Blend { from: wrapped, alpha: freemix.compositor.opacity_u8(layer.opacity_bp) })
     move out
 }
 

@@ -1,0 +1,212 @@
+namespace freemix.video
+
+// `render_transition` of the shapes that sample at a slant or a scale, for
+// some rows of the picture and eight pixels at a time. Where a pixel comes
+// from is worked out in `f64` as in the reference; from there on it is all
+// integers, so the bytes are the same.
+
+/// The four neighbours of eight sample points, as packed pixels, and the
+/// position between them in 1/256.
+priv struct Taps {
+    a: [i32; 8]
+    b: [i32; 8]
+    c: [i32; 8]
+    d: [i32; 8]
+    fx: [i32; 8]
+    fy: [i32; 8]
+}
+
+priv fn no_taps() -> Taps {
+    Taps { a: [0i32; 8], b: [0i32; 8], c: [0i32; 8], d: [0i32; 8], fx: [0i32; 8], fy: [0i32; 8] }
+}
+
+/// Packed RGBA8 without padding.
+@derive(Copy)
+priv struct TapFrame { data: view [u8], width: i64, height: i64 }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tap_word(f: TapFrame, x: i64, y: i64, seam: TexelSeam) -> i32 {
+    let px = if seam == .Left && x < 0 { 0i64 } else if seam == .Right && x >= f.width { f.width - 1 } else { x }
+    if px < 0 || y < 0 || px >= f.width || y >= f.height { return 0 }
+    std.bytes.load_u32_le(f.data, (y * f.width + px).to_u64() * 4).cast_signed()
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tap_floor(x: f64) -> i64 {
+    let t = x.to_i64()
+    if t.to_f64() > x { t - 1 } else { t }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn Taps.set(mut t: Taps, k: u64, f: TapFrame, u: f64, v: f64, seam: TexelSeam) {
+    let raw_u = u * 256.0
+    let raw_v = v * 256.0
+    if !(raw_u >= -256.0 && raw_u < f.width.to_f64() * 256.0 && raw_v >= -256.0 && raw_v < f.height.to_f64() * 256.0) {
+        t.a[k] = 0
+        t.b[k] = 0
+        t.c[k] = 0
+        t.d[k] = 0
+        return
+    }
+    let ui = tap_floor(raw_u)
+    let vi = tap_floor(raw_v)
+    let x = ui >> 8
+    let y = vi >> 8
+    t.fx[k] = (ui & 255).to_i32()
+    t.fy[k] = (vi & 255).to_i32()
+    t.a[k] = tap_word(f, x, y, seam)
+    t.b[k] = tap_word(f, x + 1, y, seam)
+    t.c[k] = tap_word(f, x, y + 1, seam)
+    t.d[k] = tap_word(f, x + 1, y + 1, seam)
+}
+
+/// Eight pixels, a channel in each member.
+@derive(Copy)
+// lint-ignore large_copy_struct -- four vector registers, handed only to inlined row code; a move would name every member again
+priv struct TapMix { r: simd<i32, 8>, g: simd<i32, 8>, b: simd<i32, 8>, a: simd<i32, 8> }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tap_all(v: i32) -> simd<i32, 8> { std.simd.i32x8.splat(v) }
+
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn Taps.mixed(t: Taps) -> TapMix {
+    let fx = std.simd.i32x8.from_array(t.fx)
+    let fy = std.simd.i32x8.from_array(t.fy)
+    let one = tap_all(256)
+    let (wa, wb, wc, wd) = ((one - fx) * (one - fy), fx * (one - fy), (one - fx) * fy, fx * fy)
+    let a = std.simd.i32x8.from_array(t.a)
+    let b = std.simd.i32x8.from_array(t.b)
+    let c = std.simd.i32x8.from_array(t.c)
+    let d = std.simd.i32x8.from_array(t.d)
+    let byte = tap_all(255)
+    let half = tap_all(32_768)
+    TapMix {
+        r: ((a & byte) * wa + (b & byte) * wb + (c & byte) * wc + (d & byte) * wd + half) >> tap_all(16),
+        g: (((a >> tap_all(8)) & byte) * wa + ((b >> tap_all(8)) & byte) * wb + ((c >> tap_all(8)) & byte) * wc + ((d >> tap_all(8)) & byte) * wd + half) >> tap_all(16),
+        b: (((a >> tap_all(16)) & byte) * wa + ((b >> tap_all(16)) & byte) * wb + ((c >> tap_all(16)) & byte) * wc + ((d >> tap_all(16)) & byte) * wd + half) >> tap_all(16),
+        a: (((a >> tap_all(24)) & byte) * wa + ((b >> tap_all(24)) & byte) * wb + ((c >> tap_all(24)) & byte) * wc + ((d >> tap_all(24)) & byte) * wd + half) >> tap_all(16),
+    }
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn TapMix.packed(m: TapMix) -> [i32; 8] {
+    (m.r | (m.g << tap_all(8)) | (m.b << tap_all(16)) | (m.a << tap_all(24))).to_array()
+}
+
+/// `source + destination * (255 - alpha) / 255`, rounded and at most 255.
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn tap_over(s: simd<i32, 8>, d: simd<i32, 8>, rest: simd<i32, 8>) -> simd<i32, 8> {
+    let t = d * rest + tap_all(127)
+    freemix.types.i32x8_min(s + ((t + tap_all(1) + (t >> tap_all(8))) >> tap_all(8)), tap_all(255))
+}
+
+/// What one shape needs to know, the same for every row.
+pub struct GeometricPlan {
+    priv shape: TransitionShape
+    priv g: TransitionGeometry
+    priv front: FlyFace
+    priv right: FlyFace
+    priv numerator: u32
+    priv denominator: u32
+}
+
+/// None for the shapes that move whole pixels, and at both ends.
+pub fn GeometricPlan.new(shape: TransitionShape, width: u32, numerator: u32, denominator: u32) -> Option<GeometricPlan> {
+    let slanted = shape is .Fly | .FlyRotate | .Cube | .CubeZoom | .CrossZoom
+    if !slanted || numerator == 0 || numerator >= denominator { return .None }
+    let g = TransitionGeometry.new(shape, width, numerator, denominator)
+    let half = width.to_f64() / 2.0
+    .Some(GeometricPlan {
+        shape, g, numerator, denominator,
+        front: FlyFace.new(-half * g.sin, g.depth - half * g.cos, g.cos, -g.sin, -g.sin, -g.cos, g.camera),
+        right: FlyFace.new(half * g.cos, g.depth - half * g.sin, g.sin, g.cos, g.cos, -g.sin, g.camera),
+    })
+}
+
+/// Whole rows from `row` on. Both pictures are packed premultiplied RGBA8.
+@budget(max_heap_allocs: 0)
+pub fn GeometricPlan.band(p: GeometricPlan, from: [u8], to: [u8], width: u64, height: u64, row: u64, mut out: [u8]) {
+    let f = TapFrame { data: from, width: width.to_i64(), height: height.to_i64() }
+    let t = TapFrame { data: to, width: width.to_i64(), height: height.to_i64() }
+    let one = no_taps()
+    let two = no_taps()
+    for k in 0..out.len() / (width * 4) {
+        let x: u64 = 0
+        while x < width {
+            let count = std.num.min(width - x, 8)
+            let at = (k * width + x) * 4
+            let words = p.eight(f, t, x, row + k, count, mut one, mut two)
+            for n in 0..count { std.bytes.store_u32_le_slice(mut out, at + n * 4, words[n].cast_unsigned()) }
+            x += 8
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn GeometricPlan.eight(p: GeometricPlan, from: TapFrame, to: TapFrame, x: u64, y: u64, count: u64, mut one: Taps, mut two: Taps) -> [i32; 8] {
+    let half_w = from.width.to_f64() / 2.0
+    let center_x = (from.width - 1).to_f64() / 2.0
+    let center_y = (from.height - 1).to_f64() / 2.0
+    let screen_y = y.to_f64() + 0.5 - from.height.to_f64() / 2.0
+    let g = p.g
+    if p.shape == .CrossZoom {
+        for n in 0..count {
+            let screen_x = (x + n).to_f64() + 0.5 - half_w
+            one.set(n, from, screen_x / g.scale + center_x, screen_y / g.scale + center_y, .None)
+            two.set(n, to, screen_x / g.second_scale + center_x, screen_y / g.second_scale + center_y, .None)
+        }
+        let a = one.mixed()
+        let b = two.mixed()
+        return TapMix { r: p.crossed(a.r, b.r), g: p.crossed(a.g, b.g), b: p.crossed(a.b, b.b), a: p.crossed(a.a, b.a) }.packed()
+    }
+    if p.shape == .Fly || p.shape == .FlyRotate {
+        let under = [0i32; 8]
+        for n in 0..count {
+            let dx = (x + n).to_f64() + 0.5 - half_w - g.offset_x
+            let a = (g.cos * dx + g.sin * screen_y) / g.scale
+            let b = (g.cos * screen_y - g.sin * dx) / g.scale
+            one.set(n, to, a + center_x, b + center_y, .None)
+            under[n] = tap_word(from, (x + n).to_i64(), y.to_i64(), .None)
+        }
+        let s = one.mixed()
+        let d = std.simd.i32x8.from_array(under)
+        let byte = tap_all(255)
+        let rest = byte - s.a
+        return TapMix {
+            r: tap_over(s.r, d & byte, rest), g: tap_over(s.g, (d >> tap_all(8)) & byte, rest),
+            b: tap_over(s.b, (d >> tap_all(16)) & byte, rest), a: tap_over(s.a, (d >> tap_all(24)) & byte, rest),
+        }.packed()
+    }
+    for n in 0..count {
+        let screen_x = (x + n).to_f64() + 0.5 - half_w
+        match (p.front.hit(screen_x, screen_y), p.right.hit(screen_x, screen_y)) {
+            (.Some(f), .Some(r)) => {
+                if f.0 < half_w { one.set(n, from, f.0 + center_x, f.1 + center_y, .Right) } else { one.set(n, to, r.0 + center_x, r.1 + center_y, .Left) }
+            }
+            (.Some(f), .None) => one.set(n, from, f.0 + center_x, f.1 + center_y, .None)
+            (.None, .Some(r)) => one.set(n, to, r.0 + center_x, r.1 + center_y, .None)
+            // Outside of everything.
+            (.None, .None) => one.set(n, from, -9.0, -9.0, .None)
+        }
+    }
+    one.mixed().packed()
+}
+
+/// `crossfade_channel`. In `f64` the quotient is off by less than a tenth of
+/// the step between two of them for any length a transition can have.
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn GeometricPlan.crossed(p: GeometricPlan, a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    let d = p.denominator.to_i32()
+    if p.denominator > 1_000_000 {
+        let (x, y) = (a.to_array(), b.to_array())
+        let out = [0i32; 8]
+        for n in 0..8u64 { out[n] = crossfade_channel(x[n].to_u8(), y[n].to_u8(), p.numerator, p.denominator).to_i32() }
+        return std.simd.i32x8.from_array(out)
+    }
+    let v = (a * tap_all(d - p.numerator.to_i32()) + b * tap_all(p.numerator.to_i32()) + tap_all(d / 2)).to_array()
+    let per = 1.0f64 / d.to_f64()
+    let up = 0.1f64 / d.to_f64()
+    let out = [0i32; 8]
+    for n in 0..8u64 { out[n] = (v[n].to_f64() * per + up).to_i32() }
+    std.simd.i32x8.from_array(out)
+}

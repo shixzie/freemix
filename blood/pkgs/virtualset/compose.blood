@@ -361,8 +361,8 @@ priv fn blur_cells(move cells: Vec<u32>, width: u64, height: u64, radius: u64) -
     let second = radius - first
     for r in [first, second] {
         if r > 0 {
-            work = box_pass(work, height, width, width, 1, r)
-            work = box_pass(work, width, 1, height, width, r)
+            work = box_across(work, width, height, r)
+            work = box_down(work, width, height, r)
         }
     }
     work
@@ -382,16 +382,16 @@ priv fn soft_matte(
     fill: SetSurface,
     matte: Option<view SetSurface>,
     radius: u64,
+    general: bool,
 ) -> SoftMatte {
     // The matte is rasterized past the frame edge by the blur radius so
     // off-screen talent still casts its shadow into the picture.
-    let reach = radius.to_i64()
-    let win = quad_window(q, reach + 1, width, height, reach)
-    if win.right <= win.left || win.bottom <= win.top {
-        return SoftMatte { win, cells: [] }
-    }
+    let .Some(win) = soft_window(q, radius, width, height) else { return no_matte() }
     let w = (win.right - win.left).to_u64()
     let h = (win.bottom - win.top).to_u64()
+    if !general && matte is .None && upright(q, layer) {
+        return SoftMatte { win, cells: blur_cells(upright_cells(q, layer, fill, win, w, h), w, h, radius) }
+    }
     let cells: Vec<u32> = Vec.filled<u32>(w * h, 0)
     for row in 0..h {
         let y = (win.top + row.to_i64()).to_f64() + 0.5
@@ -493,6 +493,15 @@ priv fn upright_columns(q: QuadMap, win: Window, fill: SetSurface, matte: Option
     out
 }
 
+/// The opacity of a layer at one row: a reflection fades with the distance.
+priv fn row_strength(layer: PlannedLayer, opacity: f64, cy: f64) -> f64 {
+    let .Reflection { fade_start_y, fade_end_y, .. } = layer.element else { return opacity }
+    let start = fade_start_y.to_f64()
+    let end = fade_end_y.to_f64()
+    if cy <= start { return opacity }
+    if cy >= end { 0.0 } else { opacity * (end - cy) / (end - start) }
+}
+
 /// Draws rows `from..to`; `target` starts at row `from`.
 priv fn draw_picture(
     mut target: [f32],
@@ -509,27 +518,21 @@ priv fn draw_picture(
     let opacity = layer.opacity.to_f64()
     let y = if win.top < from { from } else { win.top }
     let bottom = if win.bottom > to { to } else { win.bottom }
+    let own_key = draw.columns.is_some() && matte is .None && win.right > win.left
+    let pair = row_pair(if own_key { (win.right - win.left).to_u64() } else { 0u64 })
     while y < bottom {
         let cy = y.to_f64() + 0.5
-        let strength = match layer.element {
-            .Reflection { fade_start_y, fade_end_y, .. } => {
-                let start = fade_start_y.to_f64()
-                let end = fade_end_y.to_f64()
-                if cy <= start {
-                    opacity
-                } else if cy >= end {
-                    0.0
-                } else {
-                    opacity * (end - cy) / (end - start)
-                }
-            }
-            _ => opacity
-        }
+        let strength = row_strength(layer, opacity, cy)
         let base = (y - from).to_u64() * width * 4
         if strength > 0.0 {
             if draw.columns is .Some(columns) {
                 let row = upright_step(q, cy, false, layer.flip_vertical, fill.height)
-                if row.cover > 0.0 {
+                if own_key && row.cover > 0.0 {
+                    let a = pair_ready(mut pair, fill, columns.fill, row.low, .None, false)
+                    let b = pair_ready(mut pair, fill, columns.fill, row.high, .Some(a), false)
+                    let first = base + win.left.to_u64() * 4
+                    blend_row(mut target[first..first + columns.fill.len() * 4], columns.fill, pair.rows[a], pair.rows[b], row.weight, row.cover, strength.to_f32())
+                } else if row.cover > 0.0 {
                     let key_row = if matte is .Some(k) { upright_step(q, cy, false, layer.flip_vertical, k.height) } else { row }
                     let i = base + win.left.to_u64() * 4
                     for c in 0..columns.fill.len() {
@@ -583,11 +586,6 @@ priv fn element_key(element: PlannedElement) -> Option<KeyReference> {
     }
 }
 
-priv fn encode_channel(value: f32) -> u8 {
-    let scaled = std.f64.clamp(value.to_f64() * 255.0 + 0.5, 0.0, 255.0)
-    scaled.to_u8()
-}
-
 /// A planned layer with everything that does not depend on the row.
 priv struct ReadyLayer {
     priv layer: PlannedLayer
@@ -607,7 +605,8 @@ priv fn key_surface(sources: [SetSource], key: Option<u64>) -> Option<view SetSu
 }
 
 /// `general` keeps upright rectangles on the projective path, for tests.
-priv fn ready_layers(plan: FramePlan, sources: [SetSource], general: bool) -> Vec<ReadyLayer> fails { CompositeError } {
+/// Without `shadows` their cells are left to the caller.
+priv fn ready_layers(plan: FramePlan, sources: [SetSource], general: bool, shadows: bool = true) -> Vec<ReadyLayer> fails { CompositeError } {
     let width = plan.output.width()
     let height = plan.output.height()
     if !surface_size_is_valid(width, height) {
@@ -628,8 +627,9 @@ priv fn ready_layers(plan: FramePlan, sources: [SetSource], general: bool) -> Ve
         let soft: Option<SoftMatte> = .None
         let columns: Option<UprightColumns> = .None
         if layer.element is .Shadow { blur_radius_px, .. } {
-            let radius = blur_radius_px.round_half_up().to_u64()
-            soft = .Some(soft_matte(width, height, layer, q, sources[fill].surface, key_surface(sources, key), radius))
+            if shadows {
+                soft = .Some(soft_matte(width, height, layer, q, sources[fill].surface, key_surface(sources, key), soft_radius(blur_radius_px), general))
+            }
         } else if !general && upright(q, layer) {
             columns = .Some(upright_columns(q, win, sources[fill].surface, key_surface(sources, key)))
         }
@@ -637,6 +637,8 @@ priv fn ready_layers(plan: FramePlan, sources: [SetSource], general: bool) -> Ve
     }
     ready
 }
+
+priv fn soft_radius(blur: Rational) -> u64 { blur.round_half_up().to_u64() }
 
 /// Draws output rows from `from` into `pixels`, which holds whole rows.
 priv fn draw_rows(ready: [ReadyLayer], sources: [SetSource], width: u64, from: u64, mut pixels: [u8]) -> () {
@@ -650,17 +652,7 @@ priv fn draw_rows(ready: [ReadyLayer], sources: [SetSource], width: u64, from: u
             draw_picture(mut target, width, top, bottom, ready[n], sources[ready[n].fill].surface, key_surface(sources, ready[n].key))
         }
     }
-    let i: u64 = 0
-    while i < pixels.len() {
-        let a = target[i + 3]
-        if a > 0.0 {
-            pixels[i] = encode_channel(target[i] / a)
-            pixels[i + 1] = encode_channel(target[i + 1] / a)
-            pixels[i + 2] = encode_channel(target[i + 2] / a)
-            pixels[i + 3] = encode_channel(a)
-        }
-        i += 4
-    }
+    encode_rows(target, mut pixels)
 }
 
 /// Rows drawn together: few enough to keep the accumulator in cache.
@@ -690,9 +682,15 @@ priv fn composite_with(plan: FramePlan, sources: [SetSource], general: bool) -> 
 /// `composite_frame` with rows shared out over the task pool. The same pixels.
 pub fn composite_frame_parallel(plan: FramePlan, sources: [SetSource]) -> SetSurface
     needs { std.tasks.Tasks } fails { CompositeError } {
-    let ready = ready_layers(plan, sources, false)?
+    let ready = ready_layers(plan, sources, false, false)?
     let width = plan.output.width()
     let height = plan.output.height()
+    for n in 0..ready.len() {
+        let .Shadow { blur_radius_px, .. } = ready[n].layer.element else { continue }
+        let soft = soft_matte_parallel(width, height, ready[n].layer, ready[n].map, sources[ready[n].fill].surface,
+            key_surface(sources, ready[n].key), soft_radius(blur_radius_px))
+        ready[n].soft = .Some(move soft)
+    }
     let pixels = Vec.zeroed_u8(width * height * 4)
     std.tasks.par_for_chunks_mut<u8>(mut pixels, BAND_ROWS * width * 4) { n, mut band =>
         draw_rows(ready, sources, width, n * BAND_ROWS, mut band)

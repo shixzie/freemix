@@ -10,6 +10,12 @@ priv layer NoRaster: Raster {
         fails { freemix.compositor.TransitionError } {
         freemix.compositor.execute_transition(plan, from, to)?
     }
+    fn rows(mut out: [u8], line: u64, work: PixelWork) { pixel_rows(work, line, 0, mut out) }
+    fn opaque(data: [u8], line: u64) -> bool { all_opaque(data) }
+    fn set(plan: freemix.virtualset.FramePlan, pictures: [freemix.virtualset.SetSource]) -> freemix.virtualset.SetSurface
+        fails { freemix.virtualset.CompositeError } {
+        freemix.virtualset.composite_frame(plan, pictures)?
+    }
 }
 
 priv fn ht_picture(c: Canvas, seed: u64) -> freemix.types.RawVideo {

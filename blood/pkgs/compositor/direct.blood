@@ -83,7 +83,7 @@ priv fn compose_direct_band(
             tilted_line(mut band[at..end], data, cols, rows, t, x0, y.to_i64(), straight, fade)
         } else {
             let from = (x0 - left).to_u64()
-            level_line(mut band[at..end], data, cols[from..from + (x1 - x0).to_u64()], rows[(y.to_i64() - top).to_u64()], straight, fade)
+            level_line_fast(mut band[at..end], data, cols[from..from + (x1 - x0).to_u64()], rows[(y.to_i64() - top).to_u64()], straight, fade)
         }
     }
 }

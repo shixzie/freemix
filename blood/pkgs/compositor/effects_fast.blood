@@ -1,0 +1,178 @@
+namespace freemix.compositor
+
+// `apply_video_effect` by rows and in place where the effect allows it. The
+// same bytes; what has no row form goes to `apply_video_effect` itself.
+
+/// Effects that change each pixel by itself, so that the picture can be
+/// worked on where it is.
+pub fn VideoEffect.in_place(e: VideoEffect) -> bool { e is .Levels { .. } | .BrightnessContrast { .. } | .Saturation { .. } }
+
+/// An effect that is `in_place` on packed pixels.
+pub fn effect_pixels(effect: VideoEffect, mut data: [u8]) {
+    let whole = data.len() / 32 * 32
+    let count = data.len() / 4
+    colour_pixels(effect, mut data[0..whole])
+    for i in whole / 4..count {
+        let p = effect_pixel(data, count, 1, i, 0, effect)
+        set_pixel_at(mut data, i * 4, p)
+    }
+}
+
+/// Whole rows from `row` on of any effect but a blur or one `in_place`.
+pub fn effect_band(data: [u8], width: u64, height: u64, effect: VideoEffect, row: u64, mut band: [u8]) {
+    let line = width * 4
+    for k in 0..band.len() / line {
+        let y = row + k
+        let done = match effect {
+            .Sharpen { amount } => sharpened(data, width, height, y, amount.to_i32(), effect, mut band[k * line..(k + 1) * line])
+            .Flip { horizontal, vertical } => flipped(data, line, if vertical { height - 1 - y } else { y }, horizontal, mut band[k * line..(k + 1) * line])
+            .Deinterlace { mode } => deinterlaced(data, line, height - 1, y, mode, mut band[k * line..(k + 1) * line])
+            _ => 0u64
+        }
+        for x in done..width { set_pixel_at(mut band, k * line + x * 4, effect_pixel(data, width, height, x, y, effect)) }
+    }
+}
+
+// Line `y` of one effect; each returns how many pixels from the left are made.
+
+priv fn sharpened(data: [u8], width: u64, height: u64, y: u64, amount: i32, effect: VideoEffect, mut out: [u8]) -> u64 {
+    if width <= 9 { return 0 }
+    let line = width * 4
+    let up = (if y > 0 { y - 1 } else { 0u64 }) * line
+    let down = std.num.min(y + 1, height - 1) * line
+    let done = sharpen_codes(data, up, y * line, down, width, amount, mut out)
+    // Both ends of the line look past it.
+    set_pixel_at(mut out, 0, effect_pixel(data, width, height, 0, y, effect))
+    done
+}
+
+priv fn flipped(data: [u8], line: u64, from: u64, mirror: bool, mut out: [u8]) -> u64 {
+    let row = data[from * line..(from + 1) * line]
+    if mirror { mirror_line(row, mut out) } else { let _ = std.slice.copy_bytes(mut out, row) }
+    line / 4
+}
+
+priv fn deinterlaced(data: [u8], line: u64, last: u64, y: u64, mode: u64, mut out: [u8]) -> u64 {
+    let even = y - y % 2
+    let odd = if even + 1 < last { even + 1 } else { last }
+    if mode == 1 || mode == 2 { return flipped(data, line, if mode == 1 { even } else { odd }, false, mut out) }
+    let other = if y == even { odd } else { even }
+    let up = if y >= 2 { y - 2 } else { 0u64 }
+    let down = if y + 2 < last { y + 2 } else { last }
+    weave_line(data, y * line, other * line, up * line, down * line, mode == 3, mut out) / 4
+}
+
+/// The effects that look at one pixel, on whole groups of eight.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn colour_pixels(effect: VideoEffect, mut data: [u8]) {
+    let i: u64 = 0
+    match effect {
+        .Levels { black, white } => {
+            let span = white.to_i32() - black.to_i32()
+            if span <= 0 { return }
+            let by = px_divide(span)
+            let (low, half, zero) = (px_all(black.to_i32()), px_all(span / 2), px_all(0))
+            while i < data.len() {
+                let p = px_split(std.simd.i32x8.load(data, i))
+                p.r = freemix.types.i32x8_min(px_over(freemix.types.i32x8_max(p.r - low, zero) * px_all(255) + half, by), px_all(255))
+                p.g = freemix.types.i32x8_min(px_over(freemix.types.i32x8_max(p.g - low, zero) * px_all(255) + half, by), px_all(255))
+                p.b = freemix.types.i32x8_min(px_over(freemix.types.i32x8_max(p.b - low, zero) * px_all(255) + half, by), px_all(255))
+                px_join(p).store(mut data, i)
+                i += 32
+            }
+        }
+        .BrightnessContrast { brightness, contrast } => {
+            let by = px_divide(100)
+            let (scale, mid, add) = (px_all(100 + contrast.to_i32()), px_all(128), px_all(128 + brightness.to_i32()))
+            while i < data.len() {
+                let p = px_split(std.simd.i32x8.load(data, i))
+                p.r = px_byte(px_round((p.r - mid) * scale, 50, by) + add)
+                p.g = px_byte(px_round((p.g - mid) * scale, 50, by) + add)
+                p.b = px_byte(px_round((p.b - mid) * scale, 50, by) + add)
+                px_join(p).store(mut data, i)
+                i += 32
+            }
+        }
+        .Saturation { amount } => {
+            let by = px_divide(100)
+            let scale = px_all(100 + amount.to_i32())
+            while i < data.len() {
+                let p = px_split(std.simd.i32x8.load(data, i))
+                let luma = (p.r * px_all(77) + p.g * px_all(150) + p.b * px_all(29) + px_all(128)) >> px_all(8)
+                p.r = px_byte(px_round((p.r - luma) * scale, 50, by) + luma)
+                p.g = px_byte(px_round((p.g - luma) * scale, 50, by) + luma)
+                p.b = px_byte(px_round((p.b - luma) * scale, 50, by) + luma)
+                px_join(p).store(mut data, i)
+                i += 32
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Pixels from the second on; returns the first that was not made.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn sharpen_codes(data: [u8], up: u64, at: u64, down: u64, width: u64, amount: i32, mut out: [u8]) -> u64 {
+    let by = px_divide(1000)
+    let much = px_all(amount)
+    let x: u64 = 1
+    while x + 9 <= width {
+        let i = x * 4
+        let p = px_split(std.simd.i32x8.load(data, at + i))
+        let u = px_split(std.simd.i32x8.load(data, up + i))
+        let d = px_split(std.simd.i32x8.load(data, down + i))
+        let l = px_split(std.simd.i32x8.load(data, at + i - 4))
+        let r = px_split(std.simd.i32x8.load(data, at + i + 4))
+        let three = px_all(3)
+        let four = px_all(4)
+        p.r = px_byte(p.r + px_round(much * (p.r - ((p.r * four + u.r + d.r + l.r + r.r) >> three)), 500, by))
+        p.g = px_byte(p.g + px_round(much * (p.g - ((p.g * four + u.g + d.g + l.g + r.g) >> three)), 500, by))
+        p.b = px_byte(p.b + px_round(much * (p.b - ((p.b * four + u.b + d.b + l.b + r.b) >> three)), 500, by))
+        px_join(p).store(mut out, i)
+        x += 8
+    }
+    x
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mirror_line(from: [u8], mut to: [u8]) {
+    let i: u64 = 0
+    let j = from.len()
+    while i + 4 <= to.len() {
+        j -= 4
+        to[i] = from[j]
+        to[i + 1] = from[j + 1]
+        to[i + 2] = from[j + 2]
+        to[i + 3] = from[j + 3]
+        i += 4
+    }
+}
+
+/// `mean_pixel` on whole words: the half that is lost is rounded up.
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn px_mean(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    (a | b) - (((a ^ b) >> px_all(1)) & px_all(0x7f7f_7f7f))
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn px_apart(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { freemix.types.i32x8_max(a - b, b - a) }
+
+/// Deinterlacing modes 0 and 3 on a line; returns the bytes made.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn weave_line(data: [u8], at: u64, other: u64, up: u64, down: u64, adaptive: bool, mut out: [u8]) -> u64 {
+    let i: u64 = 0
+    while i + 32 <= out.len() {
+        let p = std.simd.i32x8.load(data, at + i)
+        let both = px_mean(p, std.simd.i32x8.load(data, other + i))
+        if adaptive {
+            let field = px_mean(std.simd.i32x8.load(data, up + i), std.simd.i32x8.load(data, down + i))
+            let a = px_split(p)
+            let b = px_split(field)
+            let most = freemix.types.i32x8_max(freemix.types.i32x8_max(px_apart(a.r, b.r), px_apart(a.g, b.g)), freemix.types.i32x8_max(px_apart(a.b, b.b), px_apart(a.a, b.a)))
+            both = std.simd.i32x8.select(most < px_all(DEINTERLACE_MOTION_THRESHOLD.to_i32()), both, field)
+        }
+        both.store(mut out, i)
+        i += 32
+    }
+    i
+}

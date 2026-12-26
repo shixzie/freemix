@@ -117,18 +117,19 @@ priv fn key_over_opaque(mut dst: [u8], src: [u8]) {
     }
 }
 
-priv fn paint_stinger(mut base: freemix.types.RawVideo, media: freemix.types.RawVideo) fails { VideoError } {
+priv fn paint_stinger(mut base: freemix.types.RawVideo, media: freemix.types.RawVideo) needs { Raster } fails { VideoError } {
     if base.format.dims != media.format.dims || base.format.pixel != .Rgba8 || media.format.pixel != .Rgba8 ||
         base.data.len() != media.data.len() || base.data.len() != base.format.dims.pixels() * 4 {
         fail VideoError.InvalidCanvas
     }
-    key_over_opaque(mut base.data, media.data)
+    let line = base.format.dims.width * 4
+    Raster.rows(mut base.data, line, .KeyOver(media.data))
 }
 
 /// Full-size ungraded reads borrow the exact clip ordinal. No per-take
 /// scratch picture and no second traversal to premultiply the clip.
 priv fn paint_cached_stinger(cache: Cache, c: Canvas, show: freemix.engine.ShowState,
-    input: freemix.types.InputId, ordinal: u32, mut base: freemix.types.RawVideo) -> bool fails { VideoError } {
+    input: freemix.types.InputId, ordinal: u32, mut base: freemix.types.RawVideo) -> bool needs { Raster } fails { VideoError } {
     let .Some(i) = show.input_index(input) else { return false }
     if !plays_clip(show.inputs[i]) || (show.grading.inputs.any { g => g.input == input }) { return false }
     for clip in cache.stingers {

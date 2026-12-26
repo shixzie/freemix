@@ -35,7 +35,7 @@ test "owned video: full-canvas overlays equal the scalar painter over any bus" (
             let expected = bus.clone()
             paint_overlay(mut expected, src, c, full, 255)
             let actual = bus.clone()
-            paint_on_bus(mut actual, src, c, full, 255)
+            overlay_band(mut actual, src, c, full, 255, 0)
             assert actual == expected
             // One transparent bus pixel, in the vector part or the tail.
             let hole = t.uint_span(0, w * h - 1) * 4 + 3
@@ -44,7 +44,7 @@ test "owned video: full-canvas overlays equal the scalar painter over any bus" (
             expected = bus.clone()
             paint_overlay(mut expected, src, c, full, 255)
             actual = bus.clone()
-            paint_on_bus(mut actual, src, c, full, 255)
+            overlay_band(mut actual, src, c, full, 255, 0)
             assert actual == expected
         }
     }
@@ -70,13 +70,13 @@ test "owned video: placed, bordered, masked and dimmed overlays stay on the scal
         let expected = bus.data.clone()
         paint_overlay(mut expected, src.data, c, layer, 255)
         let actual = bus.data.clone()
-        paint_on_bus(mut actual, src.data, c, layer, 255)
+        overlay_band(mut actual, src.data, c, layer, 255, 0)
         assert actual == expected
     }
     let expected = bus.data.clone()
     paint_overlay(mut expected, src.data, c, full, 131)
     let actual = bus.data.clone()
-    paint_on_bus(mut actual, src.data, c, full, 131)
+    overlay_band(mut actual, src.data, c, full, 131, 0)
     assert actual == expected
 }
 

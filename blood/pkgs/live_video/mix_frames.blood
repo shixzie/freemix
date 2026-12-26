@@ -128,15 +128,15 @@ pub fn advance_mixes_local(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame],
 ) needs { freemix.metal.MetalCompositor } {
-    provide { Bands.Inline } { advance_mixes_banded(mut cache, show, project, sources) }
+    provide { Raster.Cpu, Bands.Inline } { advance_mixes_banded(mut cache, show, project, sources) }
 }
 
-/// `advance_mixes_local` with the work on light wherever `Bands` puts it.
+/// `advance_mixes_local` with the rows wherever `Raster` and `Bands` put them.
 pub fn advance_mixes_banded(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame],
-) needs { freemix.metal.MetalCompositor, Bands } {
-    provide { Raster.Cpu, Raster.Accelerated } {
+) needs { freemix.metal.MetalCompositor, Raster, Bands } {
+    provide { Raster.Accelerated } {
         keep_buses(mut cache, show, project, sources)
         keep_mixes(mut cache, show, project, sources)
     }

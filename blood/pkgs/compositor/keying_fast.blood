@@ -1,0 +1,247 @@
+namespace freemix.compositor
+
+// `key_matte` and `apply_refined_matte` in one go, by rows. The same bytes.
+
+pub fn MatteRefinement.choke_steps(m: MatteRefinement, width: u64, height: u64) -> u64 {
+    std.num.min((if m.choke < 0 { 0i64 - m.choke } else { m.choke }).to_u64(), std.num.max(width, height))
+}
+
+/// The clipped key alpha of every pixel. A key looks at one number of the
+/// pixel, its distance or its luma, so 256 results are all there are.
+pub struct MatteTable {
+    priv table: [u8; 256]
+    priv cb: i32
+    priv cr: i32
+    priv chroma: bool
+    priv from_alpha: bool
+    priv key: KeySpec
+    priv refinement: MatteRefinement
+}
+
+pub fn MatteTable.new(key: KeySpec, from_alpha: bool, refinement: MatteRefinement) -> MatteTable {
+    let out = MatteTable { table: [0u8; 256], cb: 0, cr: 0, chroma: false, from_alpha, key, refinement }
+    match key {
+        .Chroma(k) => {
+            let at = chroma_cb_cr(k.color)
+            out.cb = at.0.to_i32()
+            out.cr = at.1.to_i32()
+            out.chroma = true
+            for d in 0..256u64 { out.table[d] = refinement.clip(ramp_u8(d.to_u8(), k.tolerance, k.softness)) }
+        }
+        // Grey has its own code as luma.
+        .Luma(_) => for v in 0..256u64 { out.table[v] = refinement.clip(key_factor(Rgba8.new(v.to_u8(), v.to_u8(), v.to_u8(), 255), .Some(key))) }
+    }
+    out
+}
+
+/// `key_matte`, clipped, for the packed pixels of `data`.
+pub fn MatteTable.codes(t: MatteTable, data: [u8], mut out: [u8]) {
+    let count = out.len()
+    let whole = if t.from_alpha { 0u64 } else { count / 8 * 8 }
+    if t.chroma { chroma_codes(data[0..whole * 4], t.cb, t.cr, t.table, mut out[0..whole]) } else { luma_codes(data[0..whole * 4], t.table, mut out[0..whole]) }
+    for i in whole..count {
+        let p = pixel_at(data, i * 4)
+        if t.from_alpha { p = Rgba8.new(p.a, p.a, p.a, 255) }
+        out[i] = t.refinement.clip(key_factor(p, .Some(t.key)))
+    }
+}
+
+/// Whole rows of the matte into the pixels of the same rows, from `row` on.
+pub fn cut_band(mut data: [u8], matte: [u8], width: u64, row: u64, spill: Option<KeySpec>, despill: Despill, mask: Option<RectMask>) {
+    let whole = matte.len() / 8 * 8
+    cut_pixels(mut data[0..whole * 4], matte[0..whole], spill, despill)
+    for i in whole..matte.len() {
+        let p = despill.apply(apply_spill(pixel_at(data, i * 4), spill, matte[i]))
+        p.a = multiply_u8(p.a, matte[i])
+        set_pixel_at(mut data, i * 4, p)
+    }
+    if mask is .Some(m) {
+        for i in 0..matte.len() { if mask_factor(i % width, row + i / width, .Some(m)) == 0 { data[i * 4 + 3] = 0 } }
+    }
+}
+
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn chroma_codes(data: [u8], cb: i32, cr: i32, table: [u8; 256], mut out: [u8]) {
+    let n: u64 = 0
+    let zero = px_all(32_896)
+    while n < out.len() {
+        let p = px_split(std.simd.i32x8.load(data, n * 4))
+        let b = freemix.types.i32x8_min((zero - p.r * px_all(29) - p.g * px_all(99) + p.b * px_all(128)) >> px_all(8), px_all(255))
+        let r = freemix.types.i32x8_min((zero + p.r * px_all(128) - p.g * px_all(116) - p.b * px_all(12)) >> px_all(8), px_all(255))
+        put_codes(freemix.types.i32x8_max(px_apart(b, px_all(cb)), px_apart(r, px_all(cr))), table, mut out, n)
+        n += 8
+    }
+}
+
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn luma_codes(data: [u8], table: [u8; 256], mut out: [u8]) {
+    let n: u64 = 0
+    while n < out.len() {
+        let p = px_split(std.simd.i32x8.load(data, n * 4))
+        put_codes((p.r * px_all(54) + p.g * px_all(183) + p.b * px_all(19) + px_all(128)) >> px_all(8), table, mut out, n)
+        n += 8
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_codes(at: simd<i32, 8>, table: [u8; 256], mut out: [u8], n: u64) {
+    let k = at.to_array()
+    for i in 0..8u64 { out[n + i] = table[(k[i] & 255).to_u64()] }
+}
+
+/// The least, or the greatest, of each pixel and its two neighbours in the line.
+pub fn choke_across(src: [u8], width: u64, erode: bool, mut out: [u8]) {
+    for y in 0..out.len() / width {
+        let row = src[y * width..(y + 1) * width]
+        let done = pick_three(row, 0, 1, 2, erode, mut out[y * width..(y + 1) * width], 1, width.saturating_sub(1))
+        out[y * width] = pick_one(row[0], row[std.num.min(1u64, width - 1)], erode)
+        for x in done..width {
+            let v = pick_one(row[x], row[if x > 0 { x - 1 } else { 0u64 }], erode)
+            out[y * width + x] = pick_one(v, row[std.num.min(x + 1, width - 1)], erode)
+        }
+    }
+}
+
+/// And of the lines above and below, for whole rows from `row` on.
+pub fn choke_down(src: [u8], width: u64, height: u64, erode: bool, row: u64, mut band: [u8]) {
+    for k in 0..band.len() / width {
+        let y = row + k
+        let at = y * width
+        let up = (if y > 0 { y - 1 } else { 0u64 }) * width
+        let down = std.num.min(y + 1, height - 1) * width
+        let done = pick_three(src, up, at, down, erode, mut band[k * width..(k + 1) * width], 0, width)
+        for x in done..width { band[k * width + x] = pick_one(pick_one(src[up + x], src[at + x], erode), src[down + x], erode) }
+    }
+}
+
+@inline(always)
+priv fn pick_one(a: u8, b: u8, least: bool) -> u8 { if (a < b) == least { a } else { b } }
+
+/// `out[i]` from `src` at `a`, `b` and `c`, advancing together, for `i` in
+/// `from..to` as far as whole vectors go; returns where it stopped.
+@budget(max_heap_allocs: 0)
+priv fn pick_three(src: [u8], a: u64, b: u64, c: u64, least: bool, mut out: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i + 16 <= to {
+        let n = i - from
+        let x = std.simd.u8x16.load(src, a + n)
+        let y = std.simd.u8x16.load(src, b + n)
+        let z = std.simd.u8x16.load(src, c + n)
+        let v = if least { freemix.types.u8x16_min(freemix.types.u8x16_min(x, y), z) } else { freemix.types.u8x16_max(freemix.types.u8x16_max(x, y), z) }
+        v.store(mut out, i)
+        i += 16
+    }
+    i
+}
+
+/// `soften_matte` with running sums, for whole rows from `row` on.
+pub fn soften_band(src: [u8], width: u64, height: u64, radius: u64, row: u64, mut band: [u8]) {
+    let most = std.num.min(2 * radius + 1, width) * std.num.min(2 * radius + 1, height)
+    if most > 2_000 || width < 8 {
+        // Beyond what `mean_columns` divides exactly.
+        let all = soften_matte(src, width, height, radius)
+        let _ = std.slice.copy_bytes(mut band, all[row * width..row * width + band.len()])
+        return
+    }
+    let share: Vec<i32> = Vec.filled(width, 0i32)
+    for x in 0..width { share[x] = (std.num.min(x + radius + 1, width) - x.saturating_sub(radius)).to_i32() }
+    // Sums along the lines in reach, the newest in place of the oldest, and
+    // the sums of those for each column, kept up while going down.
+    let held = 2 * radius + 2
+    let lines: Vec<i32> = Vec.filled(held * width, 0i32)
+    let column: Vec<i32> = Vec.filled(width, 0i32)
+    let first = row.saturating_sub(radius)
+    let next = first
+    let gone = first
+    for k in 0..band.len() / width {
+        let y = row + k
+        while next < std.num.min(y + radius + 1, height) {
+            let at = next % held * width
+            line_sums(src[next * width..(next + 1) * width], radius, mut lines[at..at + width])
+            move_columns(mut column, lines[at..at + width], 1)
+            next += 1
+        }
+        while gone < y.saturating_sub(radius) {
+            let at = gone % held * width
+            move_columns(mut column, lines[at..at + width], -1)
+            gone += 1
+        }
+        mean_columns(column, share, (next - gone).to_i32(), mut band[k * width..(k + 1) * width])
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn line_sums(row: [u8], radius: u64, mut out: [i32]) {
+    let sum: i32 = 0
+    for x in 0..std.num.min(radius, row.len()) { sum += row[x].to_i32() }
+    for x in 0..row.len() {
+        if x + radius < row.len() { sum += row[x + radius].to_i32() }
+        if x > radius { sum -= row[x - radius - 1].to_i32() }
+        out[x] = sum
+    }
+}
+
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn move_columns(mut column: [i32], row: [i32], sign: i32) {
+    let x: u64 = 0
+    let by = px_all(sign)
+    while x + 8 <= column.len() {
+        (std.simd.i32x8.load_slice(column, x) + std.simd.i32x8.load_slice(row, x) * by).store_slice(mut column, x)
+        x += 8
+    }
+    while x < column.len() {
+        column[x] += row[x] * sign
+        x += 1
+    }
+}
+
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn mean_columns(column: [i32], share: [i32], lines: i32, mut out: [u8]) {
+    let x: u64 = 0
+    while x < out.len() {
+        // The last few are taken together with some before them.
+        if x + 8 > out.len() { x = out.len() - 8 }
+        let count = std.simd.i32x8.load_slice(share, x) * px_all(lines)
+        let sum = std.simd.i32x8.load_slice(column, x) + (count >> px_all(1))
+        let n = count.to_f32()
+        // As `px_over`: a tenth of the step between quotients covers the error.
+        let k = px_nearest((sum.to_f32() + std.simd.f32x8.splat(0.1)) / n - std.simd.f32x8.splat(0.5)).to_array()
+        for i in 0..8u64 { out[x + i] = k[i].to_u8() }
+        x += 8
+    }
+}
+
+/// Spill suppression, despill and the matte, on whole groups of eight.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn cut_pixels(mut data: [u8], matte: [u8], spill: Option<KeySpec>, despill: Despill) {
+    // Which channel the key's spill sits in: 3 is none.
+    let (lead, much): (u8, i32) = match spill {
+        .Some(.Chroma(k)) => (if k.spill == 0 { 3u8 } else if k.color.g >= k.color.r && k.color.g >= k.color.b { 1 } else if k.color.b >= k.color.r { 2 } else { 0 }, k.spill.to_i32())
+        _ => (3u8, 0i32)
+    }
+    let (rest, strength): (u8, i32) = match despill { .Off => (3u8, 0i32), .Green(s) => (1u8, s.to_i32()), .Blue(s) => (2u8, s.to_i32()) }
+    let full = px_all(255)
+    let n: u64 = 0
+    while n < matte.len() {
+        let m = std.simd.i32x8.from_array([matte[n].to_i32(), matte[n + 1].to_i32(), matte[n + 2].to_i32(), matte[n + 3].to_i32(),
+            matte[n + 4].to_i32(), matte[n + 5].to_i32(), matte[n + 6].to_i32(), matte[n + 7].to_i32()])
+        let p = px_split(std.simd.i32x8.load(data, n * 4))
+        if lead != 3 {
+            let amount = px_times(px_all(much), full - m)
+            if lead == 1 { p.g = px_lerp(p.g, freemix.types.i32x8_max(p.r, p.b), amount) }
+            else if lead == 2 { p.b = px_lerp(p.b, freemix.types.i32x8_max(p.r, p.g), amount) }
+            else { p.r = px_lerp(p.r, freemix.types.i32x8_max(p.g, p.b), amount) }
+        }
+        if rest == 1 { p.g = px_despill(p.g, p.r, p.b, strength) }
+        if rest == 2 { p.b = px_despill(p.b, p.r, p.g, strength) }
+        p.a = px_times(p.a, m)
+        px_join(p).store(mut data, n * 4)
+        n += 8
+    }
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn px_despill(v: simd<i32, 8>, first: simd<i32, 8>, second: simd<i32, 8>, strength: i32) -> simd<i32, 8> {
+    let limit = (first + second + px_all(1)) >> px_all(1)
+    v - px_times(freemix.types.i32x8_max(v - limit, px_all(0)), px_all(strength))
+}

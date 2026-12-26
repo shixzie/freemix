@@ -221,7 +221,7 @@ priv fn render_on(
     let result = match bus {
         .Scene(id) => {
             let out = scene_frame(mut cache, c, show, project, sources, id, 0)?
-            over_black(mut out.data)
+            Raster.rows(mut out.data, c.width * 4, .OverBlack)
             move out
         }
         .Input(id) => bus_source(mut cache, c, show, project, sources, .Input(id), 0)?

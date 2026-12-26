@@ -114,18 +114,7 @@ priv fn compose_band_with(
 }
 
 fn fill_band_background(plan: RenderPlan, mut band: [u8], row_start: u64, row_end: u64) {
-    let bg = plan.background
-    let row_bytes = plan.width * 4u64
-    let y = row_start
-    while y < row_end {
-        let base = (y - row_start) * row_bytes
-        let x = 0u64
-        while x < plan.width {
-            set_pixel_at(mut band, base + x * 4u64, bg)
-            x += 1u64
-        }
-        y += 1u64
-    }
+    fill_pixels(mut band[0..(row_end - row_start) * plan.width * 4], plan.background)
 }
 
 fn source_prepared_pixel(
@@ -348,8 +337,7 @@ pub fn compose_cpu(plan: RenderPlan, inputs: [freemix.types.RawVideo]) -> freemi
     validate_dimensions(plan.width, plan.height)?
     validate_plan(plan)?
     let total = plan.width * plan.height * 4u64
-    let bytes: Vec<u8> = Vec.with_capacity<u8>(total)
-    for _ in 0..total { bytes.push(0u8) }
+    let bytes = Vec.zeroed_u8(total)
     let format = default_output_format(plan.width, plan.height, inputs)
     let frame = freemix.types.RawVideo {
         data: bytes,

@@ -1,0 +1,99 @@
+namespace freemix.live_video
+
+priv fn rows_picture(width: u64, height: u64, seed: u64, opaque: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x = seed * 7919 + 11
+    for i in 0..width * height * 4 {
+        x = (x * 48_271) % 2_147_483_647
+        out.push(if i % 4 != 3 { (x / 256 % 256).to_u8() } else if opaque || x % 3 == 0 { 255u8 } else if x % 3 == 1 { 0u8 } else { (x / 64 % 256).to_u8() })
+    }
+    out
+}
+
+test "perf: overlays by bands equal the plain loop, on opaque and open buses" {
+    let (w, h) = (48u64, 30u64)
+    let c = owned_canvas(w, h)
+    let src = rows_picture(w, h, 5, false)
+    let full = freemix.compositor.LayerSpec { scale_width: w, scale_height: h }
+    let mask = freemix.compositor.RectMask.new(5, 3, 30, 20)
+    let layers = [
+        full,
+        freemix.compositor.LayerSpec { translation_x: 22, translation_y: 14, scale_width: 24, scale_height: 15, inset_border_width: 2 },
+        freemix.compositor.LayerSpec { translation_x: -9, translation_y: -4, scale_width: 31, scale_height: 17, mask: .Some(mask) },
+        freemix.compositor.LayerSpec { translation_x: 30, translation_y: 25, scale_width: 60, scale_height: 40, inset_border_width: 1 },
+        freemix.compositor.LayerSpec { translation_x: 60, translation_y: 2, scale_width: 10, scale_height: 10 },
+        freemix.compositor.LayerSpec { scale_width: w, scale_height: h, mask: .Some(mask) },
+    ]
+    for opaque in [true, false] {
+        let bus = rows_picture(w, h, 6, opaque)
+        for layer in layers {
+            for alpha in [255u8, 131, 1] {
+                let expected = bus.clone()
+                paint_overlay(mut expected, src, c, layer, alpha)
+                for rows in [1u64, 7, h] {
+                    let got = bus.clone()
+                    for n in 0..(h + rows - 1) / rows {
+                        overlay_band(mut got[n * rows * w * 4..std.num.min((n + 1) * rows, h) * w * 4], src, c, layer, alpha, n * rows)
+                    }
+                    assert(got == expected)
+                }
+            }
+        }
+    }
+}
+
+test "perf: a blur by bands equals the reference" {
+    for (w, h) in [(21u64, 13u64), (1u64, 4u64), (5u64, 1u64)] {
+        let src = rows_picture(w, h, 8, false)
+        for radius in [1u64, 2, 9, 40] {
+            let expected = freemix.compositor.apply_video_effect(src, w, h, .Blur { radius })
+            let across = Vec.zeroed_u8(src.len())
+            blur_across(src, w * 4, radius, mut across)
+            for rows in [1u64, 5, h] {
+                let got = Vec.zeroed_u8(src.len())
+                for n in 0..(h + rows - 1) / rows {
+                    blur_down(across, w * 4, h, radius, n * rows, mut got[n * rows * w * 4..std.num.min((n + 1) * rows, h) * w * 4])
+                }
+                assert(got == expected)
+            }
+        }
+    }
+}
+
+// Overlay channels are axis-aligned source-over layers. Blend directly
+// into the opaque bus, without clearing a second canvas or retaining all
+// eight input surfaces. The reference of `overlay_band`, one pixel
+// after the other. Scaling and masks use source-local coordinates.
+@budget(max_heap_allocs: 0)
+priv fn paint_overlay(
+    mut dst: [u8], src: [u8], c: Canvas, layer: freemix.compositor.LayerSpec, alpha: u8,
+) {
+    let w = layer.scale_width
+    let h = layer.scale_height
+    let border = layer.inset_border_width
+    for y in 0..h {
+        let dy = layer.translation_y + y.to_i64()
+        if dy < 0 || dy >= c.height.to_i64() { continue }
+        let sy = y * c.height / h
+        for x in 0..w {
+            let dx = layer.translation_x + x.to_i64()
+            if dx < 0 || dx >= c.width.to_i64() { continue }
+            let sx = x * c.width / w
+            if freemix.compositor.mask_factor(sx, sy, layer.mask) == 0 { continue }
+            let px = if x < border || y < border || x + border >= w || y + border >= h {
+                freemix.compositor.Rgba8.new(255, 255, 255, 255)
+            } else {
+                freemix.compositor.pixel_at(src, (sy * c.width + sx) * 4)
+            }
+            if px.a == 0 { continue }
+            let i = (dy.to_u64() * c.width + dx.to_u64()) * 4
+            if px.a == 255 && alpha == 255 {
+                freemix.compositor.set_pixel_at(mut dst, i, px)
+            } else {
+                let fg = freemix.compositor.with_opacity_premultiplied(freemix.compositor.premultiply_pixel(px), alpha)
+                let bg = freemix.compositor.pixel_at(dst, i)
+                freemix.compositor.set_pixel_at(mut dst, i, freemix.compositor.source_over(fg, bg))
+            }
+        }
+    }
+}

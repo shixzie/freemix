@@ -10,6 +10,12 @@ pub service Raster {
         fails { freemix.compositor.CompositorError }
     fn transition(plan: freemix.compositor.TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> freemix.types.RawVideo
         fails { freemix.compositor.TransitionError }
+    /// Works on `out`, which holds whole lines of `line` bytes.
+    fn rows(mut out: [u8], line: u64, work: PixelWork)
+    /// Whether every pixel of packed RGBA8 has full alpha.
+    fn opaque(data: [u8], line: u64) -> bool
+    fn set(plan: freemix.virtualset.FramePlan, pictures: [freemix.virtualset.SetSource]) -> freemix.virtualset.SetSurface
+        fails { freemix.virtualset.CompositeError }
 }
 
 /// The calling thread, with no authority.
@@ -22,17 +28,11 @@ pub layer Raster.Cpu: Raster {
         fails { freemix.compositor.TransitionError } {
         freemix.compositor.execute_transition_fast(plan, from, to)?
     }
-}
-
-/// Share rows across the host's task pool.
-pub layer Raster.Parallel: Raster needs { std.tasks.Tasks } {
-    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
-        fails { freemix.compositor.CompositorError } {
-        freemix.compositor.compose_parallel(plan, frames)?
-    }
-    fn transition(plan: freemix.compositor.TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> freemix.types.RawVideo
-        fails { freemix.compositor.TransitionError } {
-        freemix.compositor.execute_transition_fast(plan, from, to)?
+    fn rows(mut out: [u8], line: u64, work: PixelWork) { pixel_rows(work, line, 0, mut out) }
+    fn opaque(data: [u8], line: u64) -> bool { all_opaque(data) }
+    fn set(plan: freemix.virtualset.FramePlan, pictures: [freemix.virtualset.SetSource]) -> freemix.virtualset.SetSurface
+        fails { freemix.virtualset.CompositeError } {
+        freemix.virtualset.composite_frame(plan, pictures)?
     }
 }
 
@@ -66,6 +66,12 @@ pub layer Raster.Accelerated: Raster needs { freemix.metal.MetalCompositor, Rast
         }
         Raster.transition(plan, from, to)?
     }
+    fn rows(mut out: [u8], line: u64, work: PixelWork) { Raster.rows(mut out, line, work) }
+    fn opaque(data: [u8], line: u64) -> bool { Raster.opaque(data, line) }
+    fn set(plan: freemix.virtualset.FramePlan, pictures: [freemix.virtualset.SetSource]) -> freemix.virtualset.SetSurface
+        fails { freemix.virtualset.CompositeError } {
+        Raster.set(plan, pictures)?
+    }
 }
 
 /// `render` with scenes and crossfades on the GPU and the rest of the scene
@@ -77,7 +83,7 @@ pub fn render_fast(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
 ) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor, std.tasks.Tasks } fails { VideoError } {
-    provide { Raster.Parallel, Raster.Accelerated, Bands.Pooled } { render_on(mut cache, show, project, sources, bus, width, height)? }
+    provide { Raster.Pooled, Raster.Accelerated, Bands.Pooled } { render_on(mut cache, show, project, sources, bus, width, height)? }
 }
 
 /// The calling thread owns the display and socket loop. Do not give a worker
@@ -86,13 +92,13 @@ pub fn render_local(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
 ) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor } fails { VideoError } {
-    provide { Bands.Inline } { render_banded(mut cache, show, project, sources, bus, width, height)? }
+    provide { Raster.Cpu, Bands.Inline } { render_banded(mut cache, show, project, sources, bus, width, height)? }
 }
 
-/// `render_local` with the work on light wherever `Bands` puts it.
+/// `render_local` with the rows wherever `Raster` and `Bands` put them.
 pub fn render_banded(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
-) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor, Bands } fails { VideoError } {
-    provide { Raster.Cpu, Raster.Accelerated } { render_on(mut cache, show, project, sources, bus, width, height)? }
+) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor, Raster, Bands } fails { VideoError } {
+    provide { Raster.Accelerated } { render_on(mut cache, show, project, sources, bus, width, height)? }
 }

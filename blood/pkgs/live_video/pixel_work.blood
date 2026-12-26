@@ -1,0 +1,140 @@
+namespace freemix.live_video
+
+// What the 8-bit renderer does to whole rows, one step at a time. Each kind
+// gives a row the same bytes whichever band it is in, so the calling thread
+// and a pool draw the same picture. A step returns when its last band is done.
+
+/// What is done to the rows of `out`.
+priv enum PixelWork {
+    Copy(view Vec<u8>)
+    /// A picture of the same size, opaque.
+    CopyOverBlack(view Vec<u8>)
+    /// An effect that is `in_place`.
+    Colour(freemix.compositor.VideoEffect)
+    /// Any other but a blur, from a picture of the same size.
+    Effect { effect: freemix.compositor.VideoEffect, from: view Vec<u8>, width: u64, height: u64 }
+    /// A matte from RGBA8; the rest of a key works on mattes, a byte a pixel.
+    Codes { table: view freemix.compositor.MatteTable, from: view Vec<u8> }
+    ChokeAcross { from: view Vec<u8>, erode: bool }
+    ChokeDown { from: view Vec<u8>, height: u64, erode: bool }
+    Soften { from: view Vec<u8>, height: u64, radius: u64 }
+    /// The matte into the alpha, with spill and mask.
+    Cut { matte: view Vec<u8>, width: u64, spill: Option<freemix.compositor.KeySpec>, despill: freemix.compositor.Despill, mask: Option<freemix.compositor.RectMask> }
+    OverBlack
+    Dim(freemix.compositor.FadeToBlackPlan)
+    Transition { plan: freemix.compositor.TransitionPlan, from: view Vec<u8>, to: view Vec<u8>, width: u64, height: u64 }
+    /// Straight pixels over an opaque picture of the same size.
+    KeyOver(view Vec<u8>)
+    Overlay { from: view Vec<u8>, c: Canvas, layer: freemix.compositor.LayerSpec, alpha: u8 }
+    /// Premultiplied pixels at a strength.
+    Blend { from: view Vec<u8>, alpha: u8 }
+    Geometric { plan: view freemix.video.GeometricPlan, from: view Vec<u8>, to: view Vec<u8>, width: u64, height: u64 }
+    BlurAcross { from: view Vec<u8>, radius: u64 }
+    BlurDown { from: view Vec<u8>, height: u64, radius: u64 }
+}
+
+/// `band` holds whole lines of `line` bytes from `row` on.
+priv fn pixel_rows(work: PixelWork, line: u64, row: u64, mut band: [u8]) {
+    let at = row * line
+    let end = at + band.len()
+    match work {
+        .Copy(from) => { let _ = std.slice.copy_bytes(mut band, from[at..end]) }
+        .CopyOverBlack(from) => copy_over_black(from[at..end], line, mut band)
+        .Colour(effect) => freemix.compositor.effect_pixels(effect, mut band)
+        .Effect { effect, from, width, height } => freemix.compositor.effect_band(from[0..from.len()], width, height, effect, row, mut band)
+        .Codes { table, from } => table.codes(from[at * 4..end * 4], mut band)
+        .ChokeAcross { from, erode } => freemix.compositor.choke_across(from[at..end], line, erode, mut band)
+        .ChokeDown { from, height, erode } => freemix.compositor.choke_down(from[0..from.len()], line, height, erode, row, mut band)
+        .Soften { from, height, radius } => freemix.compositor.soften_band(from[0..from.len()], line, height, radius, row, mut band)
+        .Cut { matte, width, spill, despill, mask } => freemix.compositor.cut_band(mut band, matte[row * width..row * width + band.len() / 4], width, row, spill, despill, mask)
+        .OverBlack => over_black(mut band)
+        .Dim(plan) => {
+            let count = band.len() / 4
+            freemix.compositor.apply_fade_to_black_opaque(plan, mut band, count)
+        }
+        .Transition { plan, from, to, width, height } => freemix.compositor.transition_band(plan, from[0..from.len()], to[0..to.len()], width, height, row, mut band)
+        .KeyOver(src) => key_over_opaque(mut band, src[at..end])
+        .Overlay { from, c, layer, alpha } => overlay_band(mut band, from[0..from.len()], c, layer, alpha, row)
+        .Blend { from, alpha } => blend_premultiplied(mut band, from[at..end], alpha)
+        .Geometric { plan, from, to, width, height } => plan.band(from[0..from.len()], to[0..to.len()], width, height, row, mut band)
+        .BlurAcross { from, radius } => blur_across(from[at..end], line, radius, mut band)
+        .BlurDown { from, height, radius } => blur_down(from[0..from.len()], line, height, radius, row, mut band)
+    }
+}
+
+/// `freemix.compositor.key_picture` wherever the rows are worked on.
+priv fn key_code_rows(
+    mut data: Vec<u8>, picture: Option<view Vec<u8>>, width: u64, height: u64, key: freemix.compositor.KeySpec, from_alpha: bool,
+    spill: Option<freemix.compositor.KeySpec>, refinement: freemix.compositor.MatteRefinement, mask: Option<freemix.compositor.RectMask>,
+) needs { Raster } {
+    let table = freemix.compositor.MatteTable.new(key, from_alpha, refinement)
+    let matte = Vec.zeroed_u8(width * height)
+    if picture is .Some(p) { Raster.rows(mut matte, width, .Codes { table, from: p }) } else { Raster.rows(mut matte, width, .Codes { table, from: data }) }
+    let other: Vec<u8> = if refinement.choke != 0 || refinement.edge_softness > 0 { Vec.zeroed_u8(matte.len()) } else { [] }
+    let erode = refinement.choke > 0
+    for _ in 0..refinement.choke_steps(width, height) {
+        Raster.rows(mut other, width, .ChokeAcross { from: matte, erode })
+        Raster.rows(mut matte, width, .ChokeDown { from: other, height, erode })
+    }
+    if refinement.edge_softness > 0 {
+        Raster.rows(mut other, width, .Soften { from: matte, height, radius: refinement.edge_softness })
+        std.mem.swap(mut matte, mut other)
+    }
+    Raster.rows(mut data, width * 4, .Cut { matte, width, spill, despill: refinement.despill, mask })
+}
+
+/// `freemix.compositor.apply_video_effect` wherever the rows are worked on.
+priv fn effect_rows(move data: Vec<u8>, width: u64, height: u64, effect: freemix.compositor.VideoEffect) -> Vec<u8> needs { Raster } {
+    let from = data
+    if effect.in_place() {
+        Raster.rows(mut from, width * 4, .Colour(effect))
+        return move from
+    }
+    let made = Vec.zeroed_u8(from.len())
+    if effect is .Blur { radius } {
+        if radius == 0 { return move from }
+        // Beyond this the sums leave `i32`.
+        if radius > 4_000_000 { return freemix.compositor.apply_video_effect(from, width, height, effect) }
+        Raster.rows(mut made, width * 4, .BlurAcross { from, radius })
+        Raster.rows(mut from, width * 4, .BlurDown { from: made, height, radius })
+        return move from
+    }
+    Raster.rows(mut made, width * 4, .Effect { effect, from, width, height })
+    move made
+}
+
+/// The task pool; the caller works too. For a thread whose surroundings a
+/// worker may touch, such as the picture room.
+pub layer Raster.Pooled: Raster needs { std.tasks.Tasks } {
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+        fails { freemix.compositor.CompositorError } {
+        freemix.compositor.compose_parallel(plan, frames)?
+    }
+    fn transition(plan: freemix.compositor.TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> freemix.types.RawVideo
+        fails { freemix.compositor.TransitionError } {
+        let d = from.format.dims
+        let fits = d == to.format.dims && from.format.pixel == .Rgba8 && to.format.pixel == .Rgba8
+            && from.data.len() == d.width * d.height * 4 && to.data.len() == from.data.len()
+        if !fits || !plan.by_rows() { return freemix.compositor.execute_transition_fast(plan, from, to)? }
+        let data = Vec.zeroed_u8(from.data.len())
+        pool_rows(mut data, d.width * 4, .Transition { plan, from: from.data, to: to.data, width: d.width, height: d.height })
+        freemix.types.RawVideo { data, format: from.format, pts_ns: from.pts_ns, duration_ns: from.duration_ns, keyframe: from.keyframe }
+    }
+    fn rows(mut out: [u8], line: u64, work: PixelWork) { pool_rows(mut out, line, work) }
+    fn opaque(data: [u8], line: u64) -> bool { pool_opaque(data, line) }
+    fn set(plan: freemix.virtualset.FramePlan, pictures: [freemix.virtualset.SetSource]) -> freemix.virtualset.SetSurface
+        fails { freemix.virtualset.CompositeError } {
+        freemix.virtualset.composite_frame_parallel(plan, pictures)?
+    }
+}
+
+priv fn pool_rows(mut out: [u8], line: u64, work: PixelWork) needs { std.tasks.Tasks } {
+    // Every line needs its neighbours in reach added up first: few bands.
+    let least: u64 = match work {
+        .Soften { radius, .. } => std.num.max(32u64, radius * 8)
+        .BlurDown { radius, .. } => std.num.max(32u64, radius * 4)
+        _ => 16
+    }
+    let rows = std.num.max(least, (out.len() / line + 31) / 32)
+    std.tasks.par_for_chunks_mut<u8>(mut out, rows * line) { n, mut band => pixel_rows(work, line, n * rows, mut band) }
+}

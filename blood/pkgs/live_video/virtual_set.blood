@@ -198,7 +198,7 @@ priv fn virtual_set_frame(
         freemix.virtualset.plan_frame(freemix.virtualset.LayerStack.new(parts)?, camera,
             freemix.virtualset.OutputSize.new(c.width, c.height)?, now)?
     } catch { _ => fail set_refused() }
-    let surface = set_pixels(plan, pictures) catch { _ => fail set_refused() }
+    let surface = Raster.set(plan, pictures) catch { _ => fail set_refused() }
     freemix.types.RawVideo {
         data: (move surface).into_pixels(), format: freemix.sim.sim_video_format(c.width, c.height, c.rate),
         pts_ns: c.rate.pts_ns(c.frame), duration_ns: freemix.sim.sim_frame_duration_ns(c.rate, c.frame)
@@ -210,12 +210,6 @@ priv fn push_picture(
 ) -> () fails { VideoError } {
     let surface = freemix.virtualset.SetSurface.new(width, height, move data) catch { _ => fail set_refused() }
     pictures.push(freemix.virtualset.SetSource.new(input, move surface))
-}
-
-// On the calling thread. `composite_frame_parallel` returns the same bytes.
-priv fn set_pixels(plan: freemix.virtualset.FramePlan, pictures: [freemix.virtualset.SetSource]) -> freemix.virtualset.SetSurface
-    fails { freemix.virtualset.CompositeError } {
-    freemix.virtualset.composite_frame(plan, pictures)?
 }
 
 /// `set_cut` for a picture of light.

@@ -1,0 +1,61 @@
+namespace freemix.compositor
+
+// `level_line` on eight pixels at once. The same bytes.
+
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn level_line_fast(mut line: [u8], data: [u8], cols: [u64], row: u64, straight: bool, fade: u32) {
+    let n: u64 = 0
+    let dim = px_all(fade.to_i32())
+    let full = px_all(255)
+    while n + 8 <= cols.len() {
+        let first = row + cols[n]
+        // A stretch at its own size is one load.
+        let v = if cols[n + 7] == cols[n] + 28 && cols[n + 1] == cols[n] + 4 { std.simd.i32x8.load(data, first) } else {
+            std.simd.i32x8.from_array(pick_eight(data, row, cols, n))
+        }
+        let p = px_split(v)
+        let cover = std.simd.i32x8.reduce_add(p.a)
+        if cover == 2040 && fade == 255 {
+            v.store(mut line, n * 4)
+        } else if cover != 0 {
+            if straight && cover != 2040 {
+                p.r = px_times(p.r, p.a)
+                p.g = px_times(p.g, p.a)
+                p.b = px_times(p.b, p.a)
+            }
+            if fade != 255 { p = Px8 { r: px_times(p.r, dim), g: px_times(p.g, dim), b: px_times(p.b, dim), a: px_times(p.a, dim) } }
+            let under = std.simd.i32x8.load(line, n * 4)
+            let d = px_split(under)
+            let keep = full - p.a
+            let out = px_join(Px8 { r: freemix.types.i32x8_min(p.r + px_times(d.r, keep), full), g: freemix.types.i32x8_min(p.g + px_times(d.g, keep), full),
+                b: freemix.types.i32x8_min(p.b + px_times(d.b, keep), full), a: freemix.types.i32x8_min(p.a + px_times(d.a, keep), full) })
+            std.simd.i32x8.select(p.a > px_all(0), out, under).store(mut line, n * 4)
+        }
+        n += 8
+    }
+    let end = line.len()
+    level_line(mut line[n * 4..end], data, cols[n..cols.len()], row, straight, fade)
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn pick_eight(data: [u8], row: u64, cols: [u64], n: u64) -> [i32; 8] {
+    let out: [i32; 8] = [0i32; 8]
+    for i in 0..8u64 { out[i] = std.bytes.load_i32_le(data, row + cols[n + i]) }
+    out
+}
+
+/// One colour in every pixel.
+@budget(max_heap_allocs: 0)
+priv fn fill_pixels(mut band: [u8], color: Rgba8) {
+    let (r, g, b, a) = (color.r, color.g, color.b, color.a)
+    let four = std.simd.u8x16.from_array([r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a])
+    let i: u64 = 0
+    while i + 16 <= band.len() {
+        four.store(mut band, i)
+        i += 16
+    }
+    while i + 4 <= band.len() {
+        set_pixel_at(mut band, i, color)
+        i += 4
+    }
+}

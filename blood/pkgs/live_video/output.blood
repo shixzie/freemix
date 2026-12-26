@@ -201,15 +201,15 @@ pub fn render_output_local(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     frames: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64,
 ) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor } fails { VideoError } {
-    provide { Bands.Inline } { render_output_banded(mut cache, show, project, frames, id, width, height)? }
+    provide { Raster.Cpu, Bands.Inline } { render_output_banded(mut cache, show, project, frames, id, width, height)? }
 }
 
-/// `render_output_local` with the work on light wherever `Bands` puts it.
+/// `render_output_local` with the rows wherever `Raster` and `Bands` put them.
 pub fn render_output_banded(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     frames: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64,
-) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor, Bands } fails { VideoError } {
-    provide { Raster.Cpu, Raster.Accelerated } {
+) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor, Raster, Bands } fails { VideoError } {
+    provide { Raster.Accelerated } {
         output_frame(mut cache, show, project, frames, id, [], width, height)?
     }
 }

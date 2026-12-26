@@ -13,7 +13,12 @@ priv fn packed_deep(p: freemix.types.PixelFormat) -> bool { p is .Rgba64 | .Ayuv
 
 /// A provider's picture as straight, full-range RGBA8 of the canvas size.
 priv fn provided_codes(c: Canvas, f: freemix.types.RawVideo) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
-    if f.format.pixel == .Rgba8 { return scaled(c, f)? }
+    if f.format.pixel == .Rgba8 {
+        if f.format.dims.width != c.width || f.format.dims.height != c.height || f.data.len() != c.width * c.height * 4 { return scaled(c, f)? }
+        let data = Vec.zeroed_u8(f.data.len())
+        let _ = Bands.codes(mut data, c.width * 4, .Copy(f.data))
+        return freemix.types.RawVideo { data, format: f.format, pts_ns: f.pts_ns, duration_ns: f.duration_ns, keyframe: f.keyframe }
+    }
     let light = float_decode(float_run(live_float()), f, .None, c.width, c.height, false)?
     float_write(c, live_float(), light)?
 }

@@ -58,6 +58,8 @@ priv enum CodeWork {
     /// Not a picture: which cells of a grade's table are too far off.
     BakeMarks { by: view freemix.color.DeepGrade, lut: view freemix.color.LutTable, plan: view freemix.color.GradeBake, table: view Vec<f32>, seen: view Vec<u32>, whole: bool }
     Baked { by: view freemix.color.DeepGrade, lut: view freemix.color.LutTable, plan: view freemix.color.GradeBake, table: view Vec<f32>, marks: view Vec<u8> }
+    /// The same bytes.
+    Copy(view Vec<u8>)
     /// Packed pixels.
     Packed { job: view WriteJob, from: view freemix.compositor.FloatPicture }
     /// Two lines of luma and their line of chroma, one after the other.
@@ -339,6 +341,7 @@ priv fn write_line(job: WriteJob, p: freemix.compositor.FloatPicture, y: u64, mu
 
 priv fn band_codes(work: CodeWork, piece: u64, first: u64, mut band: [u8]) -> bool {
     match work {
+        .Copy(from) => { let _ = std.slice.copy_bytes(mut band, from[first * piece..first * piece + band.len()]) }
         .Grade { by } => by.apply_rgba8_in_place(mut band)
         .DeepGrade { by, lut } => by.apply_rgba8(lut, mut band)
         .Pick { from, cols, rows } => pick_rows(from.view_of(), cols.view_of(), rows.view_of(), first, mut band)

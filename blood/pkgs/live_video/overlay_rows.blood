@@ -1,0 +1,146 @@
+namespace freemix.live_video
+
+// `paint_overlay`, `blend_premultiplied`, `geometric_frame` and the blur, for
+// some rows of the picture.
+
+/// Whole canvas rows from `row` on. A line is picked from the source first
+/// and laid over the bus then, the opaque bus by the vector blend.
+priv fn overlay_band(mut dst: [u8], src: [u8], c: Canvas, layer: freemix.compositor.LayerSpec, alpha: u8, row: u64) {
+    let line = c.width * 4
+    let w = layer.scale_width
+    let h = layer.scale_height
+    let border = layer.inset_border_width
+    // The columns of the layer that the canvas shows.
+    let first = std.num.max(0i64, 0 - layer.translation_x).to_u64()
+    let end = std.num.min(w.to_i64(), c.width.to_i64() - layer.translation_x)
+    if end <= first.to_i64() { return }
+    let count = end.to_u64() - first
+    let left = (layer.translation_x + first.to_i64()).to_u64() * 4
+    let whole = covers_canvas(c, layer, alpha)
+    let picked: Vec<u8> = if whole { [] } else { Vec.zeroed_u8(count * 4) }
+    let cols: Vec<u64> = []
+    if !whole { for x in first..first + count { cols.push(x * c.width / w) } }
+    for k in 0..dst.len() / line {
+        let y = (row + k).to_i64() - layer.translation_y
+        if y < 0 || y >= h.to_i64() { continue }
+        let sy = y.to_u64() * c.height / h
+        let from = src[sy * line..(sy + 1) * line]
+        if whole {
+            lay_over(mut dst[k * line..(k + 1) * line], from, 255)
+            continue
+        }
+        pick_overlay(from, cols, sy, first, w, border, y.to_u64() < border || y.to_u64() + border >= h, layer.mask, mut picked)
+        lay_over(mut dst[k * line + left..k * line + left + count * 4], picked, alpha)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pick_overlay(
+    from: [u8], cols: [u64], sy: u64, first: u64, w: u64, border: u64, edge: bool, mask: Option<freemix.compositor.RectMask>, mut out: [u8],
+) {
+    for n in 0..cols.len() {
+        let sx = cols[n]
+        let x = first + n
+        let word = if edge || x < border || x + border >= w { 0xffff_ffffu32 } else { std.bytes.load_u32_le(from, sx * 4) }
+        if mask is .Some(_) && freemix.compositor.mask_factor(sx, sy, mask) == 0 { word = 0u32 }
+        std.bytes.store_u32_le_slice(mut out, n * 4, word)
+    }
+}
+
+/// Straight pixels over premultiplied ones.
+@budget(max_heap_allocs: 0)
+priv fn lay_over(mut dst: [u8], src: [u8], alpha: u8) {
+    if alpha == 255 && all_opaque(dst) {
+        key_over_opaque(mut dst, src)
+        return
+    }
+    let i: u64 = 0
+    while i + 4 <= dst.len() {
+        let px = freemix.compositor.pixel_at(src, i)
+        if px.a == 255 && alpha == 255 {
+            freemix.compositor.set_pixel_at(mut dst, i, px)
+        } else if px.a != 0 {
+            let fg = freemix.compositor.with_opacity_premultiplied(freemix.compositor.premultiply_pixel(px), alpha)
+            freemix.compositor.set_pixel_at(mut dst, i, freemix.compositor.source_over(fg, freemix.compositor.pixel_at(dst, i)))
+        }
+        i += 4
+    }
+}
+
+/// `geometric_frame` wherever the rows are worked on.
+priv fn geometric_rows(
+    c: Canvas, shape: freemix.video.TransitionShape, move from: Vec<u8>, move to: Vec<u8>, num: u32, den: u32,
+) -> Vec<u8> needs { Raster } fails { VideoError } {
+    let .Some(plan) = freemix.video.GeometricPlan.new(shape, c.width.to_u32(), num, den) else {
+        return geometric_frame(c, shape, move from, move to, num, den)?
+    }
+    let size = c.width * c.height * 4
+    if from.len() != size || to.len() != size { fail VideoError.InvalidCanvas }
+    let out = Vec.zeroed_u8(size)
+    Raster.rows(mut out, c.width * 4, .Geometric { plan, from, to, width: c.width, height: c.height })
+    move out
+}
+
+/// One pass of the blur along the lines of `band`.
+@budget(max_heap_allocs: 0)
+priv fn blur_across(src: [u8], line: u64, radius: u64, mut band: [u8]) {
+    let last = line / 4 - 1
+    let span = 2 * radius.to_i64() + 1
+    let per = 1.0f64 / span.to_f64()
+    let up = 0.25f64 / span.to_f64()
+    let half = (span / 2).to_i32()
+    let y: u64 = 0
+    while y < band.len() {
+        let sum = blur_pixel(src, y) * std.simd.i32x4.splat(radius.to_i32() + 1)
+        for i in 1..=radius { sum = sum + blur_pixel(src, y + std.num.min(i, last) * 4) }
+        for i in 0..=last {
+            blur_put(sum, half, per, up, mut band, y + i * 4)
+            sum = sum + blur_pixel(src, y + std.num.min(i + radius + 1, last) * 4) - blur_pixel(src, y + i.saturating_sub(radius) * 4)
+        }
+        y += line
+    }
+}
+
+/// And across them, for whole rows from `row` on.
+priv fn blur_down(src: [u8], line: u64, height: u64, radius: u64, row: u64, mut band: [u8]) {
+    let last = height - 1
+    let span = 2 * radius.to_i64() + 1
+    let per = 1.0f64 / span.to_f64()
+    let up = 0.25f64 / span.to_f64()
+    let half = (span / 2).to_i32()
+    let sum: Vec<i32> = Vec.filled(line, 0i32)
+    for i in 0..span.to_u64() {
+        // Lines above the first and below the last one repeat it.
+        let y = std.num.min((row + i).saturating_sub(radius), last)
+        blur_line(mut sum, src[y * line..(y + 1) * line], 1)
+    }
+    for k in 0..band.len() / line {
+        let y = row + k
+        let x: u64 = 0
+        while x < line {
+            blur_put(std.simd.i32x4.load_slice(sum, x), half, per, up, mut band, k * line + x)
+            x += 4
+        }
+        let add = std.num.min(y + radius + 1, last) * line
+        let drop = std.num.min(y.saturating_sub(radius), last) * line
+        blur_line(mut sum, src[add..add + line], 1)
+        blur_line(mut sum, src[drop..drop + line], -1)
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn blur_pixel(src: [u8], at: u64) -> simd<i32, 4> {
+    let w = std.bytes.load_u32_le(src, at)
+    std.simd.i32x4.from_array([(w & 255).to_i32(), ((w >> 8) & 255).to_i32(), ((w >> 16) & 255).to_i32(), (w >> 24).to_i32()])
+}
+
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn blur_line(mut sum: [i32], row: [u8], sign: i32) {
+    for i in 0..sum.len() { sum[i] += row[i].to_i32() * sign }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn blur_put(sum: simd<i32, 4>, half: i32, per: f64, up: f64, mut out: [u8], at: u64) {
+    let v = sum.to_array()
+    for n in 0..4u64 { out[at + n] = ((v[n] + half).to_f64() * per + up).to_i32().to_u8() }
+}

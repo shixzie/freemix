@@ -1,0 +1,81 @@
+namespace freemix.live_video
+
+test "perf: borrowed pictures give the bytes of the copied ones" {
+    let (w, h) = (64u64, 48u64)
+    for (left, right) in [(true, true), (true, false), (false, true), (false, false)] {
+        let sources = [noise_frame(1, w, h, left), noise_frame(2, w, h, right)].to_vec()
+        let (show, project) = studio(sources)
+        project.settings.video.dims = freemix.types.VideoDimensions { width: w, height: h }
+        let a = freemix.types.InputId { value: 1 }
+        let b = freemix.types.InputId { value: 2 }
+        let c = canvas_now(show, project, w, h)?
+        assert untouched(c, show, sources, a)? == .Some(0) && untouched(c, show, sources, b)? == .Some(1)
+        for kind in [freemix.compositor.TransitionKind.Fade, .Wipe { direction: .LeftToRight, soft_edge: 0 }, .Slide { direction: .TopToBottom }, .Zoom, .Merge] {
+            let plan = freemix.compositor.TransitionPlan.compile(kind, 7, 30)?
+            let old = freemix.compositor.execute_transition(plan, over(sources[0].frame), over(sources[1].frame))?
+            provide { Raster.Cpu } {
+                let cache = Cache.new()
+                let _ = begin(mut cache, show, project, w, h)?
+                let got = borrowed_transition(mut cache, c, show, sources, .Input(a), .Input(b), plan, 1)?
+                assert got.is_some() == (left && right)
+                if got is .Some(f) { assert f == old }
+            }
+            provide { std.tasks.PoolTasks } { provide { Raster.Pooled } {
+                let cache = Cache.new()
+                let _ = begin(mut cache, show, project, w, h)?
+                if borrowed_transition(mut cache, c, show, sources, .Input(a), .Input(b), plan, 1)? is .Some(f) { assert f == old }
+                assert bus_copy(c, sources[1].frame) == over(sources[1].frame)
+            } }
+        }
+        // Whatever has something done to it is not borrowed.
+        show.inputs[0].lifecycle.paused = true
+        assert untouched(c, show, sources, a)?.is_none()
+        assert untouched(canvas_now(show, project, 32, 24)?, show, sources, b)?.is_none()
+    }
+}
+
+priv fn over(f: freemix.types.RawVideo) -> freemix.types.RawVideo {
+    let out = f.clone()
+    over_black(mut out.data)
+    out
+}
+
+test "perf: a show without mix banks and bus inputs has no picture to keep" {
+    let (show, project) = studio([noise_frame(1, 16, 16, true)].to_vec())
+    assert !keeps_pictures(show)
+    let cache = Cache.new()
+    advance_mixes(mut cache, show, project, [])
+    assert cache.mixes.tick.is_none() && cache.mixes.buses.tick.is_none()
+    add_alias(mut show, 30, .MixFeed(.Program))
+    assert keeps_pictures(show)
+    show.inputs[show.inputs.len() - 1].lifecycle.closed = true
+    assert !keeps_pictures(show)
+    show.switcher.mixes.push(chain_mix(2, .Input(freemix.types.InputId { value: 1 })))
+    assert keeps_pictures(show) == (show.switcher.mixes.len() >= 2)
+}
+
+test "perf: only one untouched source with nothing over it is a plain picture" {
+    let (w, h) = (64u64, 48u64)
+    let sources = [noise_frame(1, w, h, true), noise_frame(2, w, h, true)].to_vec()
+    let (show, project) = studio(sources)
+    project.settings.video.dims = freemix.types.VideoDimensions { width: w, height: h }
+    show.switcher.mixes[0].program = .Input(freemix.types.InputId { value: 1 })
+    let cache = Cache.new()
+    assert plain_picture(cache, show, project, sources, .Bus(.Program), w, h)
+    // Another bus, another size, no picture of the source.
+    assert !plain_picture(cache, show, project, sources, .Bus(.Preview), w, h)
+    assert !plain_picture(cache, show, project, sources, .Bus(.Program), 32, 24)
+    assert !plain_picture(cache, show, project, [], .Bus(.Program), w, h)
+    assert !plain_picture(cache, show, project, sources, .Output(freemix.types.OutputId { value: 999 }), w, h)
+    let faded = show.clone()
+    faded.switcher.mixes[0].fade_to_black.position = 1
+    assert !plain_picture(cache, faded, project, sources, .Bus(.Program), w, h)
+    let covered = show.clone()
+    covered.switcher.overlays[0].active = true
+    assert !plain_picture(cache, covered, project, sources, .Bus(.Program), w, h)
+    let graded = show.clone()
+    graded.grading.program = .Some(.Inline { values: freemix.model.GradeValues { exposure_millistops: -700 } })
+    assert !plain_picture(cache, graded, project, sources, .Bus(.Program), w, h)
+    cache.linear.enabled = true
+    assert !plain_picture(cache, show, project, sources, .Bus(.Program), w, h)
+}

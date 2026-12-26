@@ -1,0 +1,16 @@
+namespace freemix.virtualset
+
+test "perf: the running box sums give the cells of the plain passes" {
+    for (width, height) in [(37u64, 23u64), (4u64, 50u64), (3u64, 7u64), (64u64, 1u64)] {
+        let cells: Vec<u32> = []
+        let x: u64 = 77
+        for i in 0..width * height {
+            x = (x * 48_271) % 2_147_483_647
+            cells.push(if i % 11 < 4 { 65_535u32 } else { (x % 65_536).to_u32() })
+        }
+        for r in [1u64, 2, 3, 6, 12, 20, 21, 40] {
+            assert box_across(cells, width, height, r) == box_pass(cells, height, width, width, 1, r)
+            assert box_down(cells, width, height, r) == box_pass(cells, width, 1, height, width, r)
+        }
+    }
+}

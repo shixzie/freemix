@@ -389,16 +389,16 @@ pub fn render_multiview_local(
     sources: [freemix.render.SourceFrame], slot: u8, view: freemix.model.MultiviewView, width: u64, height: u64,
     clock: Option<str>, audio: Option<MultiviewAudio>,
 ) -> MultiviewPicture needs { freemix.metal.MetalCompositor } fails { MultiviewRenderError } {
-    provide { Bands.Inline } { render_multiview_banded(mut cache, show, project, sources, slot, view, width, height, clock, audio)? }
+    provide { Raster.Cpu, Bands.Inline } { render_multiview_banded(mut cache, show, project, sources, slot, view, width, height, clock, audio)? }
 }
 
-/// `render_multiview_local` with the work on light wherever `Bands` puts it.
+/// `render_multiview_local` with the rows wherever `Raster` and `Bands` put them.
 pub fn render_multiview_banded(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], slot: u8, view: freemix.model.MultiviewView, width: u64, height: u64,
     clock: Option<str>, audio: Option<MultiviewAudio>,
-) -> MultiviewPicture needs { freemix.metal.MetalCompositor, Bands } fails { MultiviewRenderError } {
-    provide { Raster.Cpu, Raster.Accelerated } {
+) -> MultiviewPicture needs { freemix.metal.MetalCompositor, Raster, Bands } fails { MultiviewRenderError } {
+    provide { Raster.Accelerated } {
         multiview_on(mut cache, show, project, sources, slot, view, width, height, clock, audio)?
     }
 }

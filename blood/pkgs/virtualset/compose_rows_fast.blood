@@ -1,0 +1,211 @@
+namespace freemix.virtualset
+
+// Upright layers by whole rows. A source row is turned into premultiplied
+// numbers and resampled across once; the rows of the output then mix two of
+// those. The arithmetic of `sample_steps`, `scale_sample` and `blend_over` is
+// kept step by step, four channels at once, so every bit is the same.
+
+/// Source rows resampled to the columns of a layer, the last two of them.
+priv struct RowPair {
+    rows: [Vec<f32>; 2]
+    held: [Option<u64>; 2]
+    /// One source row as premultiplied numbers, and what each alpha code makes of a channel.
+    texels: Vec<f32> = []
+    scales: Vec<f32> = []
+    /// The texels the columns read: from the first up to the second.
+    first: u64 = 0
+    end: u64 = 0
+}
+
+priv fn row_pair(columns: u64) -> RowPair {
+    RowPair { rows: [Vec.filled(columns * 4, 0.0f32), Vec.filled(columns * 4, 0.0f32)], held: [.None, .None] }
+}
+
+/// The place of source row `y`, made if it is not there; `keep` stays.
+priv fn pair_ready(mut p: RowPair, s: SetSurface, columns: [AxisStep], y: u64, keep: Option<u64>, opaque: bool) -> u64 {
+    if p.held[0] == .Some(y) { return 0 }
+    if p.held[1] == .Some(y) { return 1 }
+    let at: u64 = if keep == .Some(0) { 1 } else if keep == .Some(1) { 0 } else if p.held[0] is .None { 0 } else if p.held[1] is .None { 1 } else if p.held[0] < p.held[1] { 0 } else { 1 }
+    if p.texels.is_empty() { pair_begin(mut p, s.width, columns) }
+    let from = y * s.width * 4
+    row_texels(s.pixels[from..from + s.width * 4], p.first, p.end, p.scales, opaque, mut p.texels)
+    row_across(p.texels, columns, mut p.rows[at])
+    p.held[at] = .Some(y)
+    at
+}
+
+priv fn pair_begin(mut p: RowPair, width: u64, columns: [AxisStep]) {
+    p.texels = Vec.filled(width * 4, 0.0f32)
+    for a in 0..256 { p.scales.push(a.to_f32() / 255.0 / 255.0) }
+    let (first, end) = (width, 0u64)
+    for c in columns {
+        first = std.num.min(first, std.num.min(c.low, c.high))
+        end = std.num.max(end, std.num.max(c.low, c.high) + 1)
+    }
+    p.first = first
+    p.end = end
+}
+
+/// `texel` of every pixel from `first` up to `last`. Dividing here, once a pixel, and not in
+/// `row_across` is most of what a set costs.
+@budget(max_heap_allocs: 0)
+priv fn row_texels(row: [u8], first: u64, last: u64, scales: [f32], opaque: bool, mut out: [f32]) {
+    let i = first * 4
+    let end = last * 4
+    while i < end {
+        let code = if opaque { 255u64 } else { row[i + 3].to_u64() }
+        let k = scales[code]
+        // Alpha is code / 255, and scales[255] is exactly 1 / 255.
+        let v = std.simd.f32x4.from_array([row[i].to_f32(), row[i + 1].to_f32(), row[i + 2].to_f32(), code.to_f32() / 255.0])
+        (v * std.simd.f32x4.from_array([k, k, k, 1.0])).store_slice(mut out, i)
+        i += 4
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn row_across(texels: [f32], columns: [AxisStep], mut out: [f32]) {
+    let i: u64 = 0
+    for c in columns {
+        let a = std.simd.f32x4.load_slice(texels, c.low * 4)
+        let b = std.simd.f32x4.load_slice(texels, c.high * 4)
+        (a + (b - a) * std.simd.f32x4.splat(c.weight)).store_slice(mut out, i)
+        i += 4
+    }
+}
+
+/// One output row of an upright layer over what is in `target`.
+@budget(max_heap_allocs: 0)
+priv fn blend_row(
+    mut target: [f32], columns: [AxisStep], upper: [f32], lower: [f32], weight: f32, cover: f64, strength: f32,
+) {
+    let down = std.simd.f32x4.splat(weight)
+    let dim = std.simd.f32x4.splat(strength)
+    let one = std.simd.f32x4.splat(1.0)
+    let i: u64 = 0
+    for c in columns {
+        if c.cover > 0.0 {
+            let a = std.simd.f32x4.load_slice(upper, i)
+            let b = std.simd.f32x4.load_slice(lower, i)
+            let s = (a + (b - a) * down) * std.simd.f32x4.splat((cover * c.cover).to_f32())
+            if s.lane(3) > 0.0 {
+                let v = s * dim
+                let keep = one - std.simd.f32x4.splat(v.lane(3))
+                (v + std.simd.f32x4.load_slice(target, i) * keep).store_slice(mut target, i)
+            }
+        }
+        i += 4
+    }
+}
+
+/// The alpha that `shade` gives along one row, in 1/65535.
+@budget(max_heap_allocs: 0)
+priv fn matte_row(columns: [AxisStep], upper: [f32], lower: [f32], weight: f32, cover: f64, mut cells: [u32]) {
+    for n in 0..columns.len() {
+        let c = columns[n]
+        if c.cover <= 0.0 { continue }
+        let i = n * 4 + 3
+        let a = (upper[i] + (lower[i] - upper[i]) * weight) * (cover * c.cover).to_f32()
+        if a > 0.0 { cells[n] = (a.to_f64() * 65535.0 + 0.5).to_u32() }
+    }
+}
+
+/// `soft_matte` of an upright layer that is its own key.
+priv fn upright_cells(q: QuadMap, layer: PlannedLayer, fill: SetSurface, win: Window, w: u64, h: u64) -> Vec<u32> {
+    let cells: Vec<u32> = Vec.filled<u32>(w * h, 0)
+    let columns = upright_columns(q, win, fill, .None).fill
+    let pair = row_pair(w)
+    for row in 0..h {
+        let y = upright_step(q, (win.top + row.to_i64()).to_f64() + 0.5, false, layer.flip_vertical, fill.height)
+        if y.cover <= 0.0 { continue }
+        let a = pair_ready(mut pair, fill, columns, y.low, .None, false)
+        let b = pair_ready(mut pair, fill, columns, y.high, .Some(a), false)
+        matte_row(columns, pair.rows[a], pair.rows[b], y.weight, y.cover, mut cells[row * w..(row + 1) * w])
+    }
+    cells
+}
+
+/// The vertical `box_pass` with a running sum for every column.
+priv fn box_down(cells: Vec<u32>, width: u64, height: u64, r: u64) -> Vec<u32> {
+    let size = (2 * r + 1).to_u32()
+    // Exact while a tenth of the step between quotients is above the error.
+    if size > 41 || width < 4 { return box_pass(cells, width, 1, height, width, r) }
+    let out: Vec<u32> = Vec.filled<u32>(cells.len(), 0)
+    let sum: Vec<u32> = Vec.filled<u32>(width, 0)
+    for y in 0..std.num.min(r, height) { box_move(mut sum, cells[y * width..(y + 1) * width], true) }
+    for y in 0..height {
+        if y + r < height { box_move(mut sum, cells[(y + r) * width..(y + r + 1) * width], true) }
+        if y > r { box_move(mut sum, cells[(y - r - 1) * width..(y - r) * width], false) }
+        box_mean(sum, r.to_u32(), size, mut out[y * width..(y + 1) * width])
+    }
+    out
+}
+
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn box_move(mut sum: [u32], row: [u32], add: bool) {
+    let i: u64 = 0
+    while i + 4 <= sum.len() {
+        let a = std.simd.u32x4.load_slice(sum, i)
+        let b = std.simd.u32x4.load_slice(row, i)
+        (if add { a + b } else { a - b }).store_slice(mut sum, i)
+        i += 4
+    }
+    while i < sum.len() {
+        sum[i] = if add { sum[i] + row[i] } else { sum[i] - row[i] }
+        i += 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn box_mean(sum: [u32], half: u32, size: u32, mut out: [u32]) {
+    let per = 1.0f64 / size.to_f64()
+    let up = 0.25f64 / size.to_f64()
+    for i in 0..out.len() { out[i] = ((sum[i] + half).to_f64() * per + up).to_u32() }
+}
+
+/// `box_pass` along the rows.
+priv fn box_across(cells: Vec<u32>, width: u64, height: u64, r: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled<u32>(cells.len(), 0)
+    for y in 0..height { box_line(cells[y * width..(y + 1) * width], r, mut out[y * width..(y + 1) * width]) }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn box_line(row: [u32], r: u64, mut out: [u32]) {
+    let size = 2 * r + 1
+    let per = 1.0f64 / size.to_f64()
+    let up = 0.25f64 / size.to_f64()
+    let half = r.to_u32()
+    let sum: u32 = 0
+    for x in 0..std.num.min(r, row.len()) { sum += row[x] }
+    for x in 0..row.len() {
+        if x + r < row.len() { sum += row[x + r] }
+        if x > r { sum -= row[x - r - 1] }
+        out[x] = ((sum + half).to_f64() * per + up).to_u32()
+    }
+}
+
+/// Colour over coverage, and coverage, as rounded codes, for whole rows.
+@budget(max_heap_allocs: 0)
+priv fn encode_rows(target: [f32], mut pixels: [u8]) {
+    let i: u64 = 0
+    while i + 4 <= pixels.len() {
+        let v = std.simd.f32x4.load_slice(target, i)
+        let a = v.lane(3)
+        if a > 0.0 {
+            // Rounded in `f64`, as the plain one does.
+            let s = v / std.simd.f32x4.from_array([a, a, a, 1.0])
+            let k = s.to_array()
+            pixels[i] = encode_code(k[0])
+            pixels[i + 1] = encode_code(k[1])
+            pixels[i + 2] = encode_code(k[2])
+            pixels[i + 3] = encode_code(k[3])
+        }
+        i += 4
+    }
+}
+
+@inline(always)
+priv fn encode_code(v: f32) -> u8 {
+    let scaled = v.to_f64() * 255.0 + 0.5
+    if scaled >= 255.0 { 255u8 } else if scaled > 0.0 { scaled.to_i32().to_u8() } else { 0u8 }
+}

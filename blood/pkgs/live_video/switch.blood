@@ -2,15 +2,15 @@ namespace freemix.live_video
 
 // Switcher positions are already curve-adjusted. Applying the stored
 // curve again here would double-ease automatic fades.
-priv fn fade(mut frame: freemix.types.RawVideo, position: u32) fails { VideoError } {
+priv fn fade(mut frame: freemix.types.RawVideo, position: u32) needs { Raster } fails { VideoError } {
     if position == 0 { return }
     let progress = try {
         freemix.compositor.FadePosition.compile(position.to_u64(), freemix.switcher.FADE_TO_BLACK_DENOMINATOR.to_u64())?
     } catch { _ => fail VideoError.InvalidTime }
     let plan = freemix.compositor.FadeToBlackPlan.new(
         freemix.compositor.FADE_LIVE, freemix.compositor.FADE_BLACK, progress)
-    let count = frame.format.dims.pixels()
-    freemix.compositor.apply_fade_to_black_opaque(plan, mut frame.data, count)
+    let line = frame.format.dims.width * 4
+    Raster.rows(mut frame.data, line, .Dim(plan))
 }
 
 @budget(max_heap_allocs: 0)
@@ -43,8 +43,12 @@ priv fn bus_source(
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     match source {
         .Input(id) => {
+            if untouched(c, show, sources, id)? is .Some(i) {
+                visit(mut cache, depth)?
+                return bus_copy(c, sources[i].frame)
+            }
             let frame = source_frame(mut cache, c, show, project, sources, id, depth)?
-            over_black(mut frame.data)
+            Raster.rows(mut frame.data, c.width * 4, .OverBlack)
             move frame
         }
         .Mix(number) => {
@@ -151,7 +155,7 @@ priv fn switched(
     if geometric(kind) is .Some(shape) {
         let left = bus_source(mut cache, c, show, project, sources, from, depth + 1)?
         let right = bus_source(mut cache, c, show, project, sources, to, depth + 1)?
-        left.data = geometric_frame(c, shape, std.mem.take(mut left.data), move right.data, num, den)?
+        left.data = geometric_rows(c, shape, std.mem.take(mut left.data), move right.data, num, den)?
         // Premultiplied over black: only coverage changes.
         let i: u64 = 3
         while i < left.data.len() {
@@ -161,12 +165,11 @@ priv fn switched(
         return move left
     }
     let effect = transition(kind)?
+    let plan = try { freemix.compositor.TransitionPlan.compile(effect, num.to_u64(), den.to_u64())? } catch { e => fail VideoError.Transition(e) }
+    if borrowed_transition(mut cache, c, show, sources, from, to, plan, depth + 1)? is .Some(done) { return move done }
     let left = bus_source(mut cache, c, show, project, sources, from, depth + 1)?
     let right = bus_source(mut cache, c, show, project, sources, to, depth + 1)?
-    try {
-        let plan = freemix.compositor.TransitionPlan.compile(effect, num.to_u64(), den.to_u64())?
-        Raster.transition(plan, left, right)?
-    } catch { e => fail VideoError.Transition(e) }
+    try { Raster.transition(plan, left, right)? } catch { e => fail VideoError.Transition(e) }
 }
 
 priv fn overlay_motion(
@@ -200,43 +203,6 @@ priv fn overlay_motion(
     out
 }
 
-// Overlay channels are axis-aligned source-over layers. Blend directly
-// into the opaque bus, without clearing a second canvas or retaining all
-// eight input surfaces. Scaling and masks use source-local coordinates.
-@budget(max_heap_allocs: 0)
-priv fn paint_overlay(
-    mut dst: [u8], src: [u8], c: Canvas, layer: freemix.compositor.LayerSpec, alpha: u8,
-) {
-    let w = layer.scale_width
-    let h = layer.scale_height
-    let border = layer.inset_border_width
-    for y in 0..h {
-        let dy = layer.translation_y + y.to_i64()
-        if dy < 0 || dy >= c.height.to_i64() { continue }
-        let sy = y * c.height / h
-        for x in 0..w {
-            let dx = layer.translation_x + x.to_i64()
-            if dx < 0 || dx >= c.width.to_i64() { continue }
-            let sx = x * c.width / w
-            if freemix.compositor.mask_factor(sx, sy, layer.mask) == 0 { continue }
-            let px = if x < border || y < border || x + border >= w || y + border >= h {
-                freemix.compositor.Rgba8.new(255, 255, 255, 255)
-            } else {
-                freemix.compositor.pixel_at(src, (sy * c.width + sx) * 4)
-            }
-            if px.a == 0 { continue }
-            let i = (dy.to_u64() * c.width + dx.to_u64()) * 4
-            if px.a == 255 && alpha == 255 {
-                freemix.compositor.set_pixel_at(mut dst, i, px)
-            } else {
-                let fg = freemix.compositor.with_opacity_premultiplied(freemix.compositor.premultiply_pixel(px), alpha)
-                let bg = freemix.compositor.pixel_at(dst, i)
-                freemix.compositor.set_pixel_at(mut dst, i, freemix.compositor.source_over(fg, bg))
-            }
-        }
-    }
-}
-
 @budget(max_heap_allocs: 0)
 priv fn all_opaque(data: [u8]) -> bool {
     let i: u64 = 0
@@ -262,19 +228,6 @@ priv fn covers_canvas(c: Canvas, layer: freemix.compositor.LayerSpec, alpha: u8)
         layer.inset_border_width == 0 && layer.mask is .None
 }
 
-// `paint_overlay`, vectorised for a full-canvas graphic. key_over_opaque
-// writes opaque pixels, so it only stands in where the bus already is opaque.
-@budget(max_heap_allocs: 0)
-priv fn paint_on_bus(
-    mut dst: [u8], src: [u8], c: Canvas, layer: freemix.compositor.LayerSpec, alpha: u8,
-) {
-    if covers_canvas(c, layer, alpha) && dst.len() == c.width * c.height * 4 && src.len() == dst.len() && all_opaque(dst) {
-        key_over_opaque(mut dst, src)
-    } else {
-        paint_overlay(mut dst, src, c, layer, alpha)
-    }
-}
-
 // Preserve straight alpha until the last blend. Reading an input through
 // bus_source here would put opaque black behind a transparent graphic.
 priv fn keyed(
@@ -292,7 +245,7 @@ priv fn keyed(
             .Input(id) => source_frame(mut cache, c, show, project, sources, id, depth + 1)?
             .Mix(_) => bus_source(mut cache, c, show, project, sources, key.source, depth + 1)?
         }
-        paint_on_bus(mut base.data, frame.data, c, layer, key.opacity)
+        Raster.rows(mut base.data, c.width * 4, .Overlay { from: frame.data, c, layer, alpha: key.opacity })
     }
     move base
 }
@@ -348,7 +301,7 @@ priv fn previewed(
         if only is .Some(chosen) && (n >= chosen.len() || !chosen[n]) { continue }
         let .Some(id) = show.switcher.overlays[n].preview else { continue }
         let frame = source_frame(mut cache, c, show, project, sources, id, 0)?
-        paint_on_bus(mut base.data, frame.data, c, overlay_layer(c, show.switcher.overlays[n]), 255)
+        Raster.rows(mut base.data, c.width * 4, .Overlay { from: frame.data, c, layer: overlay_layer(c, show.switcher.overlays[n]), alpha: 255 })
     }
     move base
 }
@@ -372,14 +325,14 @@ priv fn overlays(
                 // The placed, bordered layer moves alone over transparency.
                 let frame = source_frame(mut cache, c, show, project, sources, id, 0)?
                 let placed: Vec<u8> = Vec.filled(c.width * c.height * 4, 0u8)
-                paint_overlay(mut placed, frame.data, c, layer, 255)
+                Raster.rows(mut placed, c.width * 4, .Overlay { from: frame.data, c, layer, alpha: 255 })
                 let empty: Vec<u8> = Vec.filled(c.width * c.height * 4, 0u8)
                 let moved = if m.entering {
-                    geometric_frame(c, shape, move empty, move placed, m.numerator, m.denominator)?
+                    geometric_rows(c, shape, move empty, move placed, m.numerator, m.denominator)?
                 } else {
-                    geometric_frame(c, shape, move placed, move empty, m.numerator, m.denominator)?
+                    geometric_rows(c, shape, move placed, move empty, m.numerator, m.denominator)?
                 }
-                blend_premultiplied(mut base.data, moved, ch.opacity)
+                Raster.rows(mut base.data, c.width * 4, .Blend { from: moved, alpha: ch.opacity })
                 continue
             }
             layer = overlay_motion(c, layer, m)?
@@ -391,7 +344,7 @@ priv fn overlays(
         cache.titles.picture_key = .None
         cache.titles.lend = plain_title(show, id)
         let frame = source_frame(mut cache, c, show, project, sources, id, 0)?
-        paint_on_bus(mut base.data, frame.data, c, layer, ch.opacity)
+        Raster.rows(mut base.data, c.width * 4, .Overlay { from: frame.data, c, layer, alpha: ch.opacity })
         // Nothing above changed the picture, so an unmoved title is used again as it is.
         if plain_title(show, id) && cache.titles.picture_key is .Some(known) { cache.titles.give_back(known, move frame) }
     }

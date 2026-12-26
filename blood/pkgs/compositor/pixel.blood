@@ -49,6 +49,7 @@ pub fn opacity_u8(bp: u64) -> u8 {
 }
 
 /// Multiplies all four premultiplied channels by `opacity` (reference `with_opacity`).
+@inline(always)
 pub fn with_opacity_premultiplied(pixel: Rgba8, opacity: u8) -> Rgba8 {
     Rgba8.new(
         multiply_u8(pixel.r, opacity),
@@ -72,6 +73,7 @@ pub fn source_over(source: Rgba8, destination: Rgba8) -> Rgba8 {
 }
 
 /// Straight-to-premultiplied conversion with rounding.
+@inline(always)
 pub fn premultiply_pixel(pixel: Rgba8) -> Rgba8 {
     Rgba8.new(
         multiply_u8(pixel.r, pixel.a),
@@ -144,6 +146,7 @@ fn porter_duff_channel(src_c: u8, dst_c: u8, blended: u8, sa: u8, da: u8, alpha_
     sat_add_u8(sat_add_u8(t1, t2), t3)
 }
 
+@inline(always)
 pub fn pixel_at(data: [u8], offset: u64) -> Rgba8 {
     if offset + 4 > data.len() {
         return Rgba8.transparent()
@@ -151,6 +154,7 @@ pub fn pixel_at(data: [u8], offset: u64) -> Rgba8 {
     Rgba8.new(data[offset], data[offset + 1], data[offset + 2], data[offset + 3])
 }
 
+@inline(always)
 pub fn set_pixel_at(mut data: [u8], offset: u64, pixel: Rgba8) {
     if offset + 4 <= data.len() {
         data[offset] = pixel.r

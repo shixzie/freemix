@@ -1,0 +1,96 @@
+namespace freemix.live_video
+
+// Pictures of a source that nothing is done to before they are shown. They are
+// read where the source left them: a 1080p picture is 8 MB, and to copy it and
+// look through it again costs more than most of what is drawn with it.
+
+/// Where the picture of `id` lies in `sources`, when `source_frame` would
+/// return nothing but a copy of it.
+priv fn untouched(c: Canvas, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame], id: freemix.types.InputId)
+    -> Option<u64> fails { VideoError } {
+    if c.clip_local || c.shared { return .None }
+    let .Some(index) = show.input_index(id) else { return .None }
+    let row = show.inputs[index]
+    if row.lifecycle.closed || row.lifecycle.paused || is_alias(row) || bus_feed(row).is_some() { return .None }
+    if show.grading.inputs.any({ g => g.input == id }) { return .None }
+    let .Some(i) = provided_index(sources, id)? else { return .None }
+    let f = sources[i].frame
+    if f.format.pixel != .Rgba8 || f.format.dims.width != c.width || f.format.dims.height != c.height ||
+        f.data.len() != c.width * c.height * 4 { return .None }
+    .Some(i)
+}
+
+/// `bus_source` of such an input: copied and laid over black in one go, line
+/// by line while it is at hand.
+priv fn bus_copy(c: Canvas, f: freemix.types.RawVideo) -> freemix.types.RawVideo needs { Raster } {
+    let data = Vec.zeroed_u8(f.data.len())
+    Raster.rows(mut data, c.width * 4, .CopyOverBlack(f.data))
+    freemix.types.RawVideo { data, format: f.format, pts_ns: f.pts_ns, duration_ns: f.duration_ns, keyframe: f.keyframe }
+}
+
+/// A transition between two such inputs without a copy of either. None when
+/// one of them is something else, or lets black through.
+priv fn borrowed_transition(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame],
+    from: freemix.switcher.MixSource, to: freemix.switcher.MixSource, plan: freemix.compositor.TransitionPlan, depth: u64,
+) -> Option<freemix.types.RawVideo> needs { Raster } fails { VideoError } {
+    if !plan.by_rows() { return .None }
+    let .Input(a) = from else { return .None }
+    let .Input(b) = to else { return .None }
+    let .Some(i) = untouched(c, show, sources, a)? else { return .None }
+    let .Some(k) = untouched(c, show, sources, b)? else { return .None }
+    if !Raster.opaque(sources[i].frame.data, c.width * 4) || !Raster.opaque(sources[k].frame.data, c.width * 4) { return .None }
+    visit(mut cache, depth)?
+    visit(mut cache, depth)?
+    .Some(try { Raster.transition(plan, sources[i].frame, sources[k].frame)? } catch { e => fail VideoError.Transition(e) })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn copy_over_black(from: [u8], line: u64, mut band: [u8]) {
+    let at: u64 = 0
+    while at < band.len() {
+        let end = std.num.min(at + line, band.len())
+        let _ = std.slice.copy_bytes(mut band[at..end], from[at..end])
+        over_black(mut band[at..end])
+        at = end
+    }
+}
+
+/// Bands of `all_opaque` on the pool.
+priv fn pool_opaque(data: [u8], line: u64) -> bool needs { std.tasks.Tasks } {
+    let rows = std.num.max(32u64, (data.len() / line + 31) / 32)
+    let size = rows * line
+    let found: Vec<u8> = Vec.zeroed_u8((data.len() + size - 1) / size)
+    std.tasks.par_for_chunks_mut<u8>(mut found, 1) { n, mut one =>
+        one[0] = if all_opaque(data[n * size..std.num.min((n + 1) * size, data.len())]) { 1 } else { 0 }
+    }
+    found.all({ v => v == 1 })
+}
+
+/// Whether `advance_mixes` has a picture to keep for the next frame. Without
+/// one it only drops what an earlier show left, and is not worth a worker.
+pub fn keeps_pictures(show: freemix.engine.ShowState) -> bool {
+    show.switcher.mixes.len() >= 2 || show.inputs.any({ row => !row.lifecycle.closed && bus_feed(row).is_some() })
+}
+
+/// Whether the 8-bit picture of `route` is one source as it came, with nothing
+/// over it: one copy, which costs less than to hand it to another thread and
+/// wake a pool for it. Whatever is not known to be that is not.
+pub fn plain_picture(cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], route: DeepRoute, width: u64, height: u64) -> bool {
+    if cache.linear.enabled || show.grading.program.is_some() { return false }
+    let .Some(mix) = show.switcher.mix(1) else { return false }
+    if mix.transition.is_some() || mix.t_bar.is_some() || mix.keys.any({ k => k.is_some() }) ||
+        show.switcher.overlays.any({ o => o.active || o.automatic.is_some() }) { return false }
+    let black = match route {
+        .Bus(.Program) => mix.fade_to_black.position
+        .Output(id) => {
+            if !project.logical_outputs.any({ o => o.output == id && o.source is .Program }) { return false }
+            show.output_fade(id, mix.fade_to_black).position
+        }
+        _ => return false
+    }
+    let .Input(id) = mix.program else { return false }
+    let .Ok(c) = (try canvas_now(show, project, width, height)) else { return false }
+    black == 0 && (try untouched(c, show, sources, id)) is .Ok(.Some(_))
+}

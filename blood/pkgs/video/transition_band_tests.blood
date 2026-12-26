@@ -1,0 +1,42 @@
+namespace freemix.video
+
+priv fn band_picture(width: u64, height: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x = seed * 7919 + 11
+    for _ in 0..width * height {
+        x = (x * 48_271) % 2_147_483_647
+        let a = if x % 5 == 0 { 255u64 } else if x % 5 == 1 { 0u64 } else { x / 7 % 256 }
+        out.push((x / 256 % (a + 1)).to_u8())
+        out.push((x / 1024 % (a + 1)).to_u8())
+        out.push((x / 4096 % (a + 1)).to_u8())
+        out.push(a.to_u8())
+    }
+    out
+}
+
+test "perf: slanted transitions by bands equal the reference byte for byte" {
+    for (width, height) in [(64u64, 36u64), (45u64, 23u64), (7u64, 9u64), (1u64, 1u64)] {
+        let a = band_picture(width, height, 3)
+        let b = band_picture(width, height, 4)
+        let from = FrameBuffer.from_packed(width.to_u32(), height.to_u32(), a.clone())?
+        let to = FrameBuffer.from_packed(width.to_u32(), height.to_u32(), b.clone())?
+        for shape in [TransitionShape.Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom] {
+            assert GeometricPlan.new(shape, 64, 0, 30).is_none() && GeometricPlan.new(shape, 64, 30, 30).is_none()
+            for (n, d) in [(1u32, 30u32), (11u32, 30u32), (15u32, 30u32), (29u32, 30u32), (6_173u32, 10_000u32), (1u32, 3_600u32)] {
+                let expected = render_transition(shape, from, to, n, d)?
+                let .Some(plan) = GeometricPlan.new(shape, width.to_u32(), n, d) else { fail VideoError.ZeroWidth }
+                for rows in [1u64, 5, height] {
+                    let got: Vec<u8> = Vec.filled(a.len(), 9u8)
+                    let y: u64 = 0
+                    while y < height {
+                        let end = std.num.min(y + rows, height)
+                        plan.band(a, b, width, height, y, mut got[y * width * 4..end * width * 4])
+                        y = end
+                    }
+                    assert(got == expected.pixels)
+                }
+            }
+        }
+    }
+    assert GeometricPlan.new(.Wipe, 64, 3, 30).is_none()
+}

@@ -1,0 +1,91 @@
+namespace freemix.virtualset
+
+// A soft shadow in bands of rows on the task pool. The cells are whole
+// numbers and each band starts its own running sums, so they are the cells of
+// `soft_matte` whatever the number of bands.
+
+/// Rows made together. A band starts with up to 2 * radius rows of sums.
+priv const SOFT_ROWS: u64 = 64
+
+/// The cells of a matte blurred by `radius`: they reach past the frame by it.
+priv fn soft_window(q: QuadMap, radius: u64, width: u64, height: u64) -> Option<Window> {
+    let reach = radius.to_i64()
+    let win = quad_window(q, reach + 1, width, height, reach)
+    if win.right <= win.left || win.bottom <= win.top { .None } else { .Some(win) }
+}
+
+priv fn no_matte() -> SoftMatte { SoftMatte { win: Window { left: 0, right: 0, top: 0, bottom: 0 }, cells: [] } }
+
+/// `soft_matte` with its rows shared out.
+priv fn soft_matte_parallel(
+    width: u64, height: u64, layer: PlannedLayer, q: QuadMap, fill: SetSurface, matte: Option<view SetSurface>, radius: u64,
+) -> SoftMatte needs { std.tasks.Tasks } {
+    let .Some(win) = soft_window(q, radius, width, height) else { return no_matte() }
+    let w = (win.right - win.left).to_u64()
+    let h = (win.bottom - win.top).to_u64()
+    let cells: Vec<u32> = Vec.filled<u32>(w * h, 0)
+    if matte is .None && upright(q, layer) {
+        let columns = upright_columns(q, win, fill, .None).fill
+        std.tasks.par_for_chunks_mut<u32>(mut cells, SOFT_ROWS * w) { n, mut band =>
+            upright_cells_band(q, layer, fill, win, columns, n * SOFT_ROWS, mut band)
+        }
+    } else {
+        std.tasks.par_for_chunks_mut<u32>(mut cells, SOFT_ROWS * w) { n, mut band =>
+            shaded_cells_band(q, layer, fill, matte, win, w, n * SOFT_ROWS, mut band)
+        }
+    }
+    let first = radius / 2
+    for r in [first, radius - first] {
+        if r == 0 { continue }
+        let across: Vec<u32> = Vec.filled<u32>(cells.len(), 0)
+        std.tasks.par_for_chunks_mut<u32>(mut across, SOFT_ROWS * w) { n, mut band => box_across_band(cells, w, r, n * SOFT_ROWS, mut band) }
+        std.tasks.par_for_chunks_mut<u32>(mut cells, SOFT_ROWS * w) { n, mut band => box_down_band(across, w, h, r, n * SOFT_ROWS, mut band) }
+    }
+    SoftMatte { win, cells }
+}
+
+/// The rows of `upright_cells` from `from` on.
+priv fn upright_cells_band(q: QuadMap, layer: PlannedLayer, fill: SetSurface, win: Window, columns: [AxisStep], from: u64, mut band: [u32]) {
+    let w = columns.len()
+    let pair = row_pair(w)
+    for row in 0..band.len() / w {
+        let y = upright_step(q, (win.top + (from + row).to_i64()).to_f64() + 0.5, false, layer.flip_vertical, fill.height)
+        if y.cover <= 0.0 { continue }
+        let a = pair_ready(mut pair, fill, columns, y.low, .None, false)
+        let b = pair_ready(mut pair, fill, columns, y.high, .Some(a), false)
+        matte_row(columns, pair.rows[a], pair.rows[b], y.weight, y.cover, mut band[row * w..(row + 1) * w])
+    }
+}
+
+/// The same of a layer that is slanted or has a matte of its own.
+priv fn shaded_cells_band(
+    q: QuadMap, layer: PlannedLayer, fill: SetSurface, matte: Option<view SetSurface>, win: Window, w: u64, from: u64, mut band: [u32],
+) {
+    for i in 0..band.len() {
+        let x = (win.left + (i % w).to_i64()).to_f64() + 0.5
+        let y = (win.top + (from + i / w).to_i64()).to_f64() + 0.5
+        let a = shade(layer, q, fill, matte, x, y).a
+        if a > 0.0 { band[i] = (a.to_f64() * 65535.0 + 0.5).to_u32() }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn box_across_band(cells: [u32], width: u64, r: u64, from: u64, mut band: [u32]) {
+    for row in 0..band.len() / width {
+        let at = (from + row) * width
+        box_line(cells[at..at + width], r, mut band[row * width..(row + 1) * width])
+    }
+}
+
+/// Rows of `box_down` from `from` on.
+priv fn box_down_band(cells: [u32], width: u64, height: u64, r: u64, from: u64, mut band: [u32]) {
+    let sum: Vec<u32> = Vec.filled<u32>(width, 0)
+    let first = if from > r + 1 { from - r - 1 } else { 0u64 }
+    for y in first..std.num.min(from + r, height) { box_move(mut sum, cells[y * width..(y + 1) * width], true) }
+    for row in 0..band.len() / width {
+        let y = from + row
+        if y + r < height { box_move(mut sum, cells[(y + r) * width..(y + r + 1) * width], true) }
+        if y > r { box_move(mut sum, cells[(y - r - 1) * width..(y - r) * width], false) }
+        box_mean(sum, r.to_u32(), (2 * r + 1).to_u32(), mut band[row * width..(row + 1) * width])
+    }
+}

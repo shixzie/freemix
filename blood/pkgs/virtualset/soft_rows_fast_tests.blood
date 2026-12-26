@@ -1,0 +1,32 @@
+namespace freemix.virtualset
+
+test "perf: bands of box sums give the cells of the plain passes" {
+    let bands: u64 = 0
+    for (width, height) in [(37u64, 23u64), (4u64, 150u64), (3u64, 70u64), (64u64, 1u64)] {
+        let cells: Vec<u32> = []
+        let x: u64 = 77
+        for i in 0..width * height {
+            x = (x * 48_271) % 2_147_483_647
+            cells.push(if i % 11 < 4 { 65_535u32 } else { (x % 65_536).to_u32() })
+        }
+        for r in [1u64, 2, 3, 12, 20, 21, 40, 128] {
+            let across = box_pass(cells, height, width, width, 1, r)
+            let down = box_pass(cells, width, 1, height, width, r)
+            for rows in [1u64, 5, 64, 200] {
+                let from: u64 = 0
+                while from < height {
+                    let end = std.num.min(from + rows, height)
+                    let got: Vec<u32> = Vec.filled<u32>((end - from) * width, 0)
+                    box_across_band(cells, width, r, from, mut got)
+                    assert got.view_of() == across[from * width..end * width]
+                    box_down_band(cells, width, height, r, from, mut got)
+                    assert got.view_of() == down[from * width..end * width]
+                    from = end
+                    bands += 1
+                }
+            }
+        }
+    }
+    // 30, 184, 87 and 4 bands of the four sizes, for eight radii.
+    assert bands == 2440
+}
