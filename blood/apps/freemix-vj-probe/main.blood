@@ -6,11 +6,17 @@ priv fn diagnostic(args: [str]) -> str fails { ProbeError } {
     if args.len() == 1 && args[0] == "signal" { return signal()? }
     if args.len() == 1 && args[0] == "grid" { return grid()? }
     if args.len() == 1 && args[0] == "clock" { return clock_probe()? }
-    fail ProbeError { why: "usage: freemix-vj-probe signal|grid|clock" }
+    fail ProbeError { why: "usage: freemix-vj-probe signal|grid|clock|clips A.mov B.mov" }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    match (try diagnostic(std.os.args())) {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() == 3 && args[0] == "clips" {
+        provide { freemix.live_source.OfflineMovReader } {
+            provide { freemix.live_source.OfflineMovies.Local } { return play_clips(args[1], args[2]) }
+        }
+    }
+    match (try diagnostic(args)) {
         .Ok(text) => {
             if (try std.sys.Stdio.write_out(std.bytes.of_str(text))).is_err() { return 1 }
             0

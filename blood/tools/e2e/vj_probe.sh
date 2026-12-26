@@ -19,6 +19,6 @@ for args in '' 'grid extra' 'signal extra' 'clock extra' 'unknown'; do
     timeout 2 "$bin" $args >"$FM_WORK/out" 2>"$FM_WORK/error" || code=$?
     test "$code" = 1
     test ! -s "$FM_WORK/out"
-    grep -Fxq 'usage: freemix-vj-probe signal|grid|clock' "$FM_WORK/error"
+    grep -Fxq 'usage: freemix-vj-probe signal|grid|clock|clips A.mov B.mov' "$FM_WORK/error"
 done
 echo 'PASS offline VJ clock, deck and audio modulation'

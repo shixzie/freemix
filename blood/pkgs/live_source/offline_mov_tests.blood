@@ -1,0 +1,41 @@
+namespace freemix.live_source
+
+test "MOV bridge requires explicit PTS and exact stream dimensions" {
+    assert (try std.json.decode<MovPacket>(r#"{"duration":1001,"size":"1536","data_hash":"bad"}"#)).is_err()
+    assert (try std.json.decode<MovTrack>(r#"{"height":16,"codec_name":"rawvideo","codec_tag_string":"raw ","time_base":"1/30000","duration_ts":4004,"nb_frames":"4"}"#)).is_err()
+    let packets: Vec<MovPacket> = []
+    for i in 0..4 {
+        packets.push(MovPacket { pts: (1001 * i).to_i64(), duration: 1001, size: "1536", data_hash: "test" })
+    }
+    let track = MovTrack { codec_name: "rawvideo", codec_tag_string: "raw ", width: 32, height: 16,
+        time_base: "1/30000", duration_ts: 4004, nb_frames: "4" }
+    let report = MovReport { streams: [track], packets }
+    assert admit_mov(report)?.len() == 4
+    report.packets[2].pts = 1001
+    assert (try admit_mov(report)).is_err()
+}
+
+test "MOV bridge rejects normalized frames with wrong bytes, length, geometry or clock" {
+    let rate = freemix.types.FPS_2997
+    let rgb = Vec.filled(1536, 255u8)
+    let digest = std.enc.hex_32(std.crypto.sha256(rgb.view_of()))
+    let hash = "SHA256:${digest}"
+    let image = freemix.types.RawVideo {
+        data: Vec.filled(2048, 255u8),
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: 32, height: 16 },
+            rate, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED,
+        },
+        pts_ns: rate.pts_ns(1), duration_ns: (rate.pts_ns(2) - rate.pts_ns(1)).to_u64(),
+    }
+    assert checked_image(image, 1, hash)?.pixels == image.data
+    assert (try checked_image(image, 0, hash)).is_err()
+    image.data[0] = 0
+    assert (try checked_image(image, 1, hash)).is_err()
+    image.data[0] = 255
+    image.format.dims.width = 33
+    assert (try checked_image(image, 1, hash)).is_err()
+    image.format.dims.width = 32
+    image.data = []
+    assert (try checked_image(image, 1, hash)).is_err()
+}

@@ -1,0 +1,83 @@
+namespace freemix_vj_probe
+
+priv fn mount_mov(mut deck: freemix.clip_deck.Deck, movie: freemix.live_source.LoadedMov, layer: u64) fails { ProbeError } {
+    let cue = freemix.clip_deck.Cue {
+        clip: movie.media.clip_id(), source: freemix.types.FPS_2997,
+        marks: freemix.playback.Marks {
+            mark_in: freemix.playback.FrameIndex.new(0),
+            mark_out: freemix.playback.FrameIndex.new(movie.images.len() - 1),
+        },
+        speed: freemix.playback.PlaybackRate.normal(), cycle: .Loop,
+        direction: if layer == 0 { .Forward } else { .Reverse },
+        trigger: if layer == 0 { .Retrigger } else { .Hold },
+    }
+    let pad = freemix.clip_deck.Pad { layer, column: 0 }
+    deck.bind(pad, cue, movie.media, true) catch { _ => fail ProbeError { why: "cannot mount MOV ${layer}" } }
+}
+
+priv fn movie_asset(movie: freemix.live_source.LoadedMov, key: freemix.clip_deck.AssetKey) -> freemix.clip_deck.Asset fails { ProbeError } {
+    if key.clip != movie.media.clip_id() || key.frame.value >= movie.images.len() {
+        fail ProbeError { why: "no decoded frame ${key.frame.value} for clip ${key.clip.value}" }
+    }
+    freemix.clip_deck.Asset { key, image: movie.images[key.frame.value].clone() }
+}
+
+priv fn mov_program(deck: freemix.clip_deck.Deck, a: freemix.live_source.LoadedMov, b: freemix.live_source.LoadedMov, t: u64)
+    -> freemix.video.FrameBuffer fails { ProbeError } {
+    let at = freemix.playback.ScheduleCoordinate.new(t)
+    let layers: [freemix.clip_deck.Layer; 4] = [
+        freemix.clip_deck.Layer { group: .A }, freemix.clip_deck.Layer { group: .B },
+        freemix.clip_deck.Layer { group: .A, bypass: true }, freemix.clip_deck.Layer { group: .B, bypass: true },
+    ]
+    let plan = deck.plan(at, layers) catch { _ => fail ProbeError { why: "stale MOV plan" } }
+    let .Some(left) = plan.request(0) else { fail ProbeError { why: "A stopped unexpectedly" } }
+    let assets: Vec<freemix.clip_deck.Asset> = [movie_asset(a, left)?]
+    if t < 48 {
+        let .Some(right) = plan.request(1) else { fail ProbeError { why: "B stopped early" } }
+        assets.push(movie_asset(b, right)?)
+    } else if plan.request(1).is_some() {
+        fail ProbeError { why: "B remained active after release" }
+    }
+    // A to B, then back to a half mix until the moment B is released.
+    let fade = if t <= 16 { t } else if t < 24 { 32 - t } else if t < 48 { 8 } else { 0 }
+    plan.render(at, assets, 32, 16, fade.to_u32(), 16) catch { _ => fail ProbeError { why: "MOV render failed at ${t}" } }
+}
+
+priv fn run_deck(a: freemix.live_source.LoadedMov, b: freemix.live_source.LoadedMov) -> Vec<u8> fails { ProbeError } {
+    let deck = freemix.clip_deck.Deck.new(freemix.types.FPS_2997) catch { _ => fail ProbeError { why: "invalid MOV clock" } }
+    mount_mov(mut deck, a, 0)?
+    mount_mov(mut deck, b, 1)?
+    let press = deck.launch(.Column(0), freemix.playback.ScheduleCoordinate.new(0)) catch { _ => fail ProbeError { why: "MOV launch refused" } }
+    // Stage all 60 pictures (120 KiB). A refused workload emits no partial raster.
+    let program: Vec<u8> = Vec.with_capacity(60 * 2048)
+    for t in 0..60 {
+        let at = freemix.playback.ScheduleCoordinate.new(t)
+        if t == 12 {
+            deck.adjust(0, at, .Some(freemix.playback.FrameIndex.new(3)), .None) catch { _ => fail ProbeError { why: "MOV seek refused" } }
+        }
+        if t == 48 {
+            let stopped = deck.release(press, at) catch { _ => fail ProbeError { why: "MOV release refused" } }
+            if !stopped { fail ProbeError { why: "MOV press lost" } }
+        }
+        let picture = mov_program(deck, a, b, t)?
+        program.append_cloned(picture.pixels)
+    }
+    program
+}
+
+priv fn clips(a: str, b: str) -> Vec<u8>
+    needs { freemix.live_source.OfflineMovies } fails { ProbeError } {
+    let (left, right) = freemix.live_source.OfflineMovies.load_pair(a, b) catch { e => fail ProbeError { why: e.why.clone() } }
+    run_deck(left, right)?
+}
+
+priv fn play_clips(a: str, b: str) -> u8
+    needs { freemix.live_source.OfflineMovies, std.sys.Stdio } {
+    match (try clips(a, b)) {
+        .Ok(data) => if (try std.sys.Stdio.write_out(data.view_of())).is_ok() { 0 } else { 1 }
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.why)
+            1
+        }
+    }
+}

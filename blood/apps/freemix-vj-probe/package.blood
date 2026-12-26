@@ -14,5 +14,6 @@ Package {
         Dep { name: "freemix.tempo" }
         Dep { name: "freemix.modulation" }
         Dep { name: "freemix.live_video", allow_ffi: true }
+        Dep { name: "freemix.live_source", allow_ffi: true }
     ]
 }
