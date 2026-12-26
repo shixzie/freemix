@@ -1,0 +1,40 @@
+namespace freemix.dynlib
+
+priv fn system_library() -> std.ffi.CStr {
+    if std.os.target() is .MacOs { c"/usr/lib/libSystem.B.dylib" } else { c"libc.so.6" }
+}
+
+test "dynlib: a symbol of the system's library has an address, the same one every time" {
+    provide { std.Unsafe } { provide { Loader } {
+        let first = load(system_library())?
+        let again = load(system_library(), .Shared)?
+        let at = first.address(c"getpid")?
+        assert at != 0 && at == again.address(c"getpid")?
+        assert at != first.address(c"getppid")?
+    } }
+}
+
+test "dynlib: a missing library and a missing symbol are refused by name" {
+    provide { std.Unsafe } { provide { Loader } {
+        match (try load(c"libfreemix-is-not-there.so.1")) {
+            .Err(LoadFailure.NotOpened { library, reason }) => {
+                assert library == "libfreemix-is-not-there.so.1"
+                assert reason.contains("libfreemix-is-not-there.so.1")
+            }
+            _ => assert false
+        }
+        let library = load(system_library())?
+        assert (try library.address(c"freemix_is_not_there")) is .Err(LoadFailure.NoSymbol { symbol: "freemix_is_not_there", .. })
+        // A refusal leaves the library usable.
+        assert library.address(c"getpid")? != 0
+    } }
+}
+
+test "dynlib: a file that is no library is refused with the system's reason" {
+    provide { std.Unsafe } { provide { Loader } {
+        match (try load(c"/etc/passwd")) {
+            .Err(LoadFailure.NotOpened { reason, .. }) => assert reason != "the system gave no reason" && !reason.is_empty()
+            _ => assert false
+        }
+    } }
+}

@@ -1,0 +1,117 @@
+namespace freemix_gpu_probe
+
+// The 8-bit path against freemix.compositor and freemix.video, byte for byte, on scenes made from numbers.
+
+priv const BYTE_SCENES: u64 = 300
+
+@derive(Copy)
+priv struct Dice { seed: u64 }
+
+priv fn Dice.roll(mut d: Dice, below: u64) -> u64 {
+    d.seed = d.seed * 48_271 % 2_147_483_647
+    d.seed / 7 % below
+}
+
+priv fn noise(mut d: Dice, w: u64, h: u64, solid: bool) -> freemix.types.RawVideo {
+    let data: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for _ in 0..w * h {
+        for _ in 0..3 { data.push(d.roll(256).to_u8()) }
+        // Many whole and empty pixels, as graphics have them.
+        data.push(if solid { 255 } else { match d.roll(4) { 0 => 0, 1 => 255, _ => d.roll(256).to_u8() } })
+    }
+    freemix.types.RawVideo {
+        format: freemix.types.VideoFormat { dims: freemix.types.VideoDimensions { width: w, height: h }, rate: freemix.types.FPS_30, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED }
+        data: move data, pts_ns: 0, duration_ns: 1
+    }
+}
+
+/// The nearest pixels of `f` at another size, one by one.
+priv fn resized(f: freemix.types.RawVideo, w: u64, h: u64) -> freemix.types.RawVideo {
+    let (sw, sh) = (f.format.dims.width, f.format.dims.height)
+    let out = freemix.types.RawVideo { format: f.format, data: Vec.with_capacity(w * h * 4), pts_ns: 0, duration_ns: 1 }
+    out.format.dims = freemix.types.VideoDimensions { width: w, height: h }
+    for y in 0..h { for x in 0..w { for k in 0..4 { out.data.push(f.data[(y * sh / h * sw + x * sw / w) * 4 + k]) } } }
+    out
+}
+
+priv fn some_layer(mut d: Dice, slot: u64, w: u64, h: u64) -> freemix.compositor.LayerSpec {
+    let l = freemix.compositor.LayerSpec {
+        source_slot: slot, z: slot.to_i64()
+        translation_x: d.roll(w).to_i64() - (w / 3).to_i64(), translation_y: d.roll(h).to_i64() - (h / 3).to_i64()
+        scale_width: 1 + d.roll(w * 3 / 2), scale_height: 1 + d.roll(h * 3 / 2)
+    }
+    l.rotation = match d.roll(6) { 0 => .Deg90, 1 => .Deg180, 2 => .Deg270, _ => .Deg0 }
+    if d.roll(2) == 0 { l.opacity_bp = d.roll(10_001) }
+    if d.roll(3) == 0 { l.inset_border_width = d.roll(9) }
+    if d.roll(3) == 0 {
+        let (x, y) = (d.roll(w), d.roll(h))
+        l.crop = .Some(freemix.compositor.CropRect.new(x, y, 1 + d.roll(w - x), 1 + d.roll(h - y)))
+    }
+    if d.roll(3) == 0 { l.mask = .Some(freemix.compositor.RectMask { x: d.roll(w / 2), y: d.roll(h / 2), width: 1 + d.roll(w), height: 1 + d.roll(h), invert: d.roll(2) == 0 }) }
+    l
+}
+
+priv fn differing(want: [u8], got: [u8]) -> u64 {
+    if want.len() != got.len() { return want.len() + 1 }
+    let n = 0u64
+    for i in 0..want.len() { if want[i] != got[i] { n += 1 } }
+    n
+}
+
+priv fn byte_scene(mut gpu: freemix.vulkan.VulkanGpu, mut d: Dice, n: u64) -> (u64, u64) needs { freemix.vulkan.VulkanSys } fails { freemix.gpu_picture.StageError } {
+    // Odd sizes too.
+    let (w, h) = (17 + d.roll(120), 17 + d.roll(90))
+    let stages = freemix.gpu_picture.byte_stages_open(mut gpu, w, h)?
+    defer stages.close(mut gpu)
+    byte_frame(mut gpu, stages, mut d, n)?
+}
+
+priv fn byte_frame(mut gpu: freemix.vulkan.VulkanGpu, stages: freemix.gpu_picture.ByteStages, mut d: Dice, n: u64) -> (u64, u64)
+    needs { freemix.vulkan.VulkanSys } fails { freemix.gpu_picture.StageError } {
+    let (w, h) = (stages.width, stages.height)
+    let plan = freemix.compositor.RenderPlan {
+        width: w, height: h, background: freemix.compositor.Rgba8.new(d.roll(256).to_u8(), d.roll(256).to_u8(), d.roll(256).to_u8(), 255)
+        target: .Program, layers: [], safe_areas: [], center_cross: freemix.compositor.CenterCross {}
+    }
+    let seen: Vec<freemix.types.RawVideo> = []
+    let held: Vec<freemix.gpu_picture.BytePicture> = []
+    defer { for i in 0..held.len() { held[i].end(mut gpu) } }
+    let layers: Vec<(freemix.gpu_picture.BytePicture, freemix.compositor.LayerSpec, (u64, u64))> = []
+    for slot in 0..1 + d.roll(4) {
+        let (sw, sh) = if d.roll(2) == 0 { (w, h) } else { (1 + d.roll(200), 1 + d.roll(150)) }
+        let f = noise(mut d, sw, sh, slot == 0)
+        let l = some_layer(mut d, slot, w, h)
+        let p = freemix.gpu_picture.byte_picture(mut gpu, f.data, sw, sh)?
+        held.push(p)
+        layers.push((p, l, (w, h)))
+        plan.layers.push(l)
+        seen.push(resized(f, w, h))
+    }
+    stages.compose(mut gpu, plan.background, layers, LIMIT_NS)?
+    let want = freemix.compositor.compose_cpu(plan, seen) catch { e => fail freemix.gpu_picture.StageError.Invalid { detail: "the CPU refuses scene ${n}: ${std.text.show(e)}" } }
+    let color = freemix.types.BT709_LIMITED
+    if n % 3 == 0 { color.range = .Full }
+    let planes = freemix.video.rgba8_to_nv12(want.data, w.to_u32(), h.to_u32(), color) catch { e => fail freemix.gpu_picture.StageError.Invalid { detail: "NV12 of scene ${n}: ${std.text.show(e)}" } }
+    (differing(want.data, stages.rgba(gpu)?), differing(planes, stages.nv12(mut gpu, color, LIMIT_NS)?))
+}
+
+priv fn byte_scenes() -> u8 needs { freemix.dynlib.Loader, freemix.vulkan.VulkanSys, std.sys.Stdio } fails { freemix.vulkan.VulkanError } {
+    let gpu = freemix.vulkan.vulkan_open()?
+    defer gpu.close()
+    let d = Dice { seed: 20_261_224 }
+    let bad = 0u64
+    for n in 0..BYTE_SCENES {
+        match (try byte_scene(mut gpu, mut d, n)) {
+            .Ok((canvas, planes)) => if canvas != 0 || planes != 0 {
+                bad += 1
+                say("8-bit scene ${n}: ${canvas} bytes of the canvas and ${planes} of NV12 differ")
+            }
+            .Err(e) => {
+                bad += 1
+                say("8-bit scene ${n}: FAULT ${std.text.show(e)}")
+            }
+        }
+    }
+    say("8-bit scenes: ${BYTE_SCENES - bad} equal to the byte, ${bad} not")
+    if bad == 0 { 0 } else { 1 }
+}

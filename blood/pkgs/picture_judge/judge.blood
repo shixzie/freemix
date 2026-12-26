@@ -1,0 +1,164 @@
+namespace freemix.picture_judge
+
+// The bound of the 10-bit path: no sample more than one code from the
+// reference, and no plane that drifts by a twentieth of a code on the whole.
+// The second catches what the first lets through: a renderer that rounds down
+// is never more than one code off, and still darkens every grey ramp.
+
+pub const JUDGE_BOUND: i64 = 1
+pub const JUDGE_DRIFT: f64 = 0.05
+
+/// One plane of a picture against the reference, in codes.
+pub struct PlaneReport {
+    pub name: str
+    pub samples: u64 = 0
+    pub differing: u64 = 0
+    pub largest: i64 = 0
+    /// Samples beyond `JUDGE_BOUND`.
+    pub over: u64 = 0
+    /// Given less wanted, over all samples.
+    pub mean: f64 = 0.0
+    /// The first sample with the largest difference: column, line, wanted, given.
+    pub worst: Option<(u64, u64, i64, i64)> = .None
+}
+
+pub struct SceneReport {
+    pub scene: str
+    pub maker: str
+    pub planes: Vec<PlaneReport> = []
+    /// Set where the renderer does not draw this scene yet.
+    pub waiting: Option<str> = .None
+    /// Why there is no comparison, or what else is wrong with the picture.
+    pub faults: Vec<str> = []
+}
+
+pub fn PlaneReport.good(p: PlaneReport) -> bool { p.over == 0 && p.mean < JUDGE_DRIFT && p.mean > 0.0 - JUDGE_DRIFT }
+
+/// Drawn, and within the bound everywhere.
+pub fn SceneReport.good(r: SceneReport) -> bool {
+    r.waiting is .None && r.faults.is_empty() && !r.planes.is_empty() && !(r.planes.any { p => !p.good() })
+}
+
+/// One line for each plane.
+pub fn SceneReport.words(r: SceneReport) -> str {
+    let head = "${r.scene} | ${r.maker}"
+    if r.waiting is .Some(why) { return "${head} | not taken: ${why}\n" }
+    let out = ""
+    for p in r.planes {
+        let place = if p.worst is .Some(at) { ", worst at ${at.0},${at.1}: ${at.2} wanted, ${at.3} given" } else { "" }
+        out = "${out}${head} | ${p.name} | ${p.differing} of ${p.samples} differ, largest ${p.largest}, ${p.over} over the bound, mean ${judge_mean(p.mean)}${place} | ${if p.good() { "ok" } else { "NOT ok" }}\n"
+    }
+    for fault in r.faults { out = "${out}${head} | FAULT: ${fault}\n" }
+    out
+}
+
+/// Four places behind the point, with its sign.
+priv fn judge_mean(v: f64) -> str {
+    let parts = std.f64.round(v.abs() * 10_000.0).to_u64()
+    let rest = "${parts % 10_000}"
+    while rest.len() < 4 { rest = "0${rest}" }
+    "${if v < 0.0 && parts > 0 { "-" } else { "" }}${parts / 10_000}.${rest}"
+}
+
+/// Where the samples of a plane lie: the first, the step to the next, a line, and how many there are.
+priv struct Plane { name: str, first: u64, step: u64, line: u64, width: u64, height: u64 }
+
+/// None for a format that no output uses.
+priv fn planes_of(f: freemix.types.VideoFormat) -> Option<Vec<Plane>> {
+    let (w, h) = (f.dims.width, f.dims.height)
+    let (cw, ch) = ((w + 1) / 2, (h + 1) / 2)
+    match f.pixel {
+        .P010 | .Nv12 => .Some([
+            Plane { name: "Y", first: 0, step: 1, line: w, width: w, height: h },
+            Plane { name: "Cb", first: w * h, step: 2, line: cw * 2, width: cw, height: ch },
+            Plane { name: "Cr", first: w * h + 1, step: 2, line: cw * 2, width: cw, height: ch },
+        ])
+        .Rgba8 => {
+            let out: Vec<Plane> = []
+            for i in 0..4u64 { out.push(Plane { name: ["R", "G", "B", "A"][i].clone(), first: i, step: 4, line: w * 4, width: w, height: h }) }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+priv fn code_at(f: freemix.types.RawVideo, sample: u64) -> i64 {
+    if f.format.pixel != .P010 { return f.data[sample].to_i64() }
+    (f.data[sample * 2].to_i64() + f.data[sample * 2 + 1].to_i64() * 256) >> 6
+}
+
+/// Both pictures have the format and length that the caller checked.
+priv fn compare_plane(want: freemix.types.RawVideo, given: freemix.types.RawVideo, p: Plane) -> PlaneReport {
+    let r = PlaneReport { name: p.name.clone(), samples: p.width * p.height }
+    let sum: i64 = 0
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let at = p.first + y * p.line + x * p.step
+            let (a, b) = (code_at(want, at), code_at(given, at))
+            if a == b { continue }
+            let far = if a > b { a - b } else { b - a }
+            r.differing += 1
+            sum += b - a
+            if far > JUDGE_BOUND { r.over += 1 }
+            if far > r.largest {
+                r.largest = far
+                r.worst = .Some((x, y, a, b))
+            }
+        }
+    }
+    r.mean = sum.to_f64() / r.samples.to_f64()
+    r
+}
+
+/// A clip that covers the canvas pixel for pixel, with nothing over it, in the output's own format.
+priv fn untouched(scene: JudgeScene) -> Option<u64> {
+    let n = scene.layers.len()
+    if n == 0 { return .None }
+    let top = scene.layers[n - 1]
+    let f = scene.sources[top.source].format
+    if top.x != 0 || top.y != 0 || top.width != scene.width || top.height != scene.height || top.opacity != 255 ||
+        f.pixel != .P010 || scene.pixel != .P010 || f.color != scene.color || f.color.transfer != .Rec709 || f.color.range != .Limited ||
+        f.dims.width != scene.width || f.dims.height != scene.height { return .None }
+    .Some(top.source)
+}
+
+/// `given` against the reference of `scene`.
+pub fn judge_picture(scene: JudgeScene, maker: str, given: freemix.types.RawVideo) -> SceneReport {
+    let out = SceneReport { scene: scene.name.clone(), maker: maker.clone() }
+    let want = match (try judge_reference(scene)) {
+        .Ok(picture) => move picture
+        .Err(e) => {
+            out.faults.push("the reference could not be drawn: ${std.text.show(e)}")
+            return out
+        }
+    }
+    let (a, b) = (want.format, given.format)
+    if a.dims != b.dims || a.pixel != b.pixel || a.color != b.color || a.scan != b.scan {
+        out.faults.push("format ${std.text.show(b)}, wanted ${std.text.show(a)}")
+        return out
+    }
+    if given.data.len() != want.data.len() {
+        out.faults.push("${given.data.len()} bytes, wanted ${want.data.len()}")
+        return out
+    }
+    let .Some(planes) = planes_of(a) else {
+        out.faults.push("no planes are known for this format")
+        return out
+    }
+    for p in planes { out.planes.push(compare_plane(want, given, p)) }
+    if a.pixel == .P010 {
+        let dirty: u64 = 0
+        for i in 0..given.data.len() / 2 { if given.data[i * 2] & 63 != 0 { dirty += 1 } }
+        if dirty > 0 { out.faults.push("${dirty} samples have bits below the ten") }
+    }
+    if untouched(scene) is .Some(source) {
+        // Dither never moves a level that is already on a code.
+        let moved: u64 = 0
+        for i in 0..scene.width * scene.height {
+            let code = code_at(scene.sources[source], i)
+            if code >= 64 && code <= 940 && code_at(given, i) != code { moved += 1 }
+        }
+        if moved > 0 { out.faults.push("${moved} legal luma codes of an untouched clip are not its own") }
+    }
+    out
+}

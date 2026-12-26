@@ -1,0 +1,6 @@
+/// Opens a shared library of the system while the program runs, by name or path. Whoever holds this can run any code on
+/// the machine, so only the packages on `freemix-verify`'s list may depend on it, and only this one may name `dlopen`.
+Package {
+    name: "freemix.dynlib"
+    ffi: Ffi { symbols: ["dlopen", "dlsym", "dlerror", "strnlen", "memcpy"] }
+}

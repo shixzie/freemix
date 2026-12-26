@@ -1,0 +1,85 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Stored video to linear BT.2020 light, premultiplied, 1.0 = 100 cd/m2: DeepReader of pkgs/color/deep.blood.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer Source { uint source[]; };
+layout(std430, binding = 1) writeonly buffer Light { vec4 light[]; };
+layout(push_constant) uniform Setting {
+    uint width; uint height; uint kind; uint curve; uint tone;
+    float black; float unit; float middle; float chroma; float opaque;
+    float red_cr; float green_cb; float green_cr; float blue_cb;
+    float primaries[9];
+};
+#include "curves.glsl"
+
+const uint P010 = 0u, P210 = 1u, NV12 = 2u, RGBA8 = 3u, RGBA64 = 4u, AYUV64 = 5u;
+
+uint wide(uint i) { return source[i >> 1] >> ((i & 1u) * 16u) & 0xffffu; }
+uint narrow(uint i) { return source[i >> 2] >> ((i & 3u) * 8u) & 0xffu; }
+uint planar(uint i) { return kind == NV12 ? narrow(i) : wide(i); }
+
+// Eight times the chroma of one pixel; whole numbers, so nothing is rounded.
+uint chroma_at(uint near, uint far, uint c, uint next, uint k) {
+    return 3u * (planar(near + c * 2u + k) + planar(near + next * 2u + k)) + planar(far + c * 2u + k) + planar(far + next * 2u + k);
+}
+
+void main() {
+    uvec2 at = gl_GlobalInvocationID.xy;
+    if (at.x >= width || at.y >= height) return;
+    uint i = at.y * width + at.x;
+    precise vec3 rgb;
+    precise float a = 1.0;
+    if (kind <= NV12 || kind == AYUV64) {
+        precise float y, cb, cr;
+        if (kind == AYUV64) {
+            a = float(wide(i * 4u)) * opaque;
+            y = float(wide(i * 4u + 1u));
+            cb = float(wide(i * 4u + 2u));
+            cr = float(wide(i * 4u + 3u));
+        } else {
+            uint cw = (width + 1u) / 2u, c = at.x / 2u;
+            uint next = (at.x & 1u) == 1u ? min(c + 1u, cw - 1u) : c;
+            uint near = at.y, far = at.y;
+            if (kind != P210) {
+                near = at.y / 2u;
+                far = (at.y & 1u) == 1u ? min(near + 1u, (height + 1u) / 2u - 1u) : max(near, 1u) - 1u;
+            }
+            near = width * height + near * cw * 2u;
+            far = width * height + far * cw * 2u;
+            y = float(planar(i));
+            cb = float(chroma_at(near, far, c, next, 0u)) * 0.125;
+            cr = float(chroma_at(near, far, c, next, 1u)) * 0.125;
+        }
+        y = (y - black) * unit;
+        cb = (cb - middle) * chroma;
+        cr = (cr - middle) * chroma;
+        rgb = vec3(y + cr * red_cr, y + cb * green_cb + cr * green_cr, y + cb * blue_cb);
+    } else {
+        uvec4 v = kind == RGBA8 ? uvec4(source[i], source[i] >> 8, source[i] >> 16, source[i] >> 24) & 255u
+            : uvec4(wide(i * 4u), wide(i * 4u + 1u), wide(i * 4u + 2u), wide(i * 4u + 3u));
+        rgb = (vec3(v.rgb) - black) * unit;
+        a = float(v.a) * opaque;
+    }
+    a = clamp(a, 0.0, 1.0);
+    precise vec3 v = turned(primaries, vec3(light_of(curve, rgb.r), light_of(curve, rgb.g), light_of(curve, rgb.b)));
+    if (curve == CURVE_HLG) {
+        // The light of a 1000 cd/m2 display.
+        float y = abs(luminance(v));
+        v = y > 1.0e-30 ? v * (pow_of(y, 0.2) * 10.0) : vec3(0.0);
+    }
+    // 1000 cd/m2 into 100, as tone_map.blood does it on straight light.
+    if (tone == 1u) {
+        v = max(v, vec3(0.0));
+        precise float y = luminance(v);
+        precise float k = (1.0 + y / 100.0) / (1.0 + y);
+        v = v * k;
+    } else if (tone == 2u) {
+        for (int k = 0; k < 3; k++) {
+            precise float x = max(v[k], 0.0);
+            if (x > 0.1) x = 0.1 + 0.9 * (1.0 - exp2_of((0.1 - x) * (1.442695 / 0.9)));
+            v[k] = x;
+        }
+    }
+    v = v * a;
+    light[i] = vec4(v, a);
+}

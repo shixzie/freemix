@@ -1,0 +1,90 @@
+namespace freemix_gpu_probe
+
+// One odd canvas per path. A declined frame has no readback; the next frame must stand on its own.
+priv const REUSE_W: u64 = 65
+priv const REUSE_H: u64 = 37
+
+priv fn linear_sequence(mut gpu: freemix.vulkan.VulkanGpu) -> bool
+    needs { freemix.vulkan.VulkanSys, std.sys.Stdio } fails { freemix.gpu_picture.StageError } {
+    let stages = freemix.gpu_picture.stages_open(mut gpu, REUSE_W, REUSE_H)?
+    defer stages.close(mut gpu)
+    let scenes = freemix.picture_judge.judge_scenes(REUSE_W, REUSE_H)
+    let room = freemix.gpu_picture.light_room(mut gpu, scenes[0].sources[0].format)?
+    defer room.end(mut gpu)
+    let names = ["P010 ramp SDR to SDR", "P010 noise SDR to SDR", "P010 to NV12", "a half-seen clip",
+        "P010 to RGBA8", "picture in picture", "P010 noise PQ to HLG", "P010 ramp SDR to SDR"]
+    let good = 0u64
+    let declined = false
+    for i in 0..names.len() {
+        if i == 3 {
+            let field = scenes[0].sources[0].clone()
+            field.format.scan = .InterlacedTff
+            match (try stages.load(mut gpu, room, field, true, LIMIT_NS)) {
+                .Err(freemix.gpu_picture.StageError.NotTaken { what }) => {
+                    say("reuse linear declined: ${what}")
+                    declined = what == "interlaced sources"
+                }
+                .Err(e) => fail move e
+                .Ok(_) => say("FAILED: accepted interlaced source")
+            }
+        }
+        for scene in scenes {
+            if scene.name != names[i] { continue }
+            let sdr = !(scene.color.transfer is .Pq | .Hlg)
+            stages.load(mut gpu, room, scene.sources[0], sdr, LIMIT_NS)?
+            let l = scene.layers[0]
+            let place = freemix.gpu_picture.StagePlace { x: l.x, y: l.y, width: l.width, height: l.height, opacity: l.opacity }
+            stages.compose(mut gpu, scene.ground, [(room.clone(), place)], LIMIT_NS)?
+            let data = stages.codes(mut gpu, scene.pixel, scene.color, scene.dither, LIMIT_NS)?
+            let result = freemix.picture_judge.judge_picture(scene, "${gpu.card.name} reuse ${i}",
+                freemix.types.RawVideo { format: scene.format(), data: move data, pts_ns: 0, duration_ns: 1 })
+            say(result.words().trim())
+            if result.good() { good += 1 }
+            break
+        }
+    }
+    say("reuse linear: ${good}/${names.len()} good, refused interlaced: ${declined}")
+    good == names.len() && declined
+}
+
+priv fn byte_sequence(mut gpu: freemix.vulkan.VulkanGpu) -> bool
+    needs { freemix.vulkan.VulkanSys, std.sys.Stdio } fails { freemix.gpu_picture.StageError } {
+    let stages = freemix.gpu_picture.byte_stages_open(mut gpu, REUSE_W, REUSE_H)?
+    defer stages.close(mut gpu)
+    let d = Dice { seed: 20_261_226 }
+    let good = 0u64
+    let declined = false
+    for i in 0..8 {
+        if i == 4 {
+            let other = freemix.types.BT709_LIMITED
+            other.matrix = .Smpte170M
+            match (try stages.nv12(mut gpu, other, LIMIT_NS)) {
+                .Err(freemix.gpu_picture.StageError.NotTaken { what }) => {
+                    say("reuse bytes declined: ${what}")
+                    declined = what == "NV12 by integers in this matrix"
+                }
+                .Err(e) => fail move e
+                .Ok(_) => say("FAILED: accepted unsupported NV12 matrix")
+            }
+        }
+        let (canvas, planes) = byte_frame(mut gpu, stages, mut d, i)?
+        say("reuse bytes ${i}: ${canvas} RGBA and ${planes} NV12 bytes differ")
+        if canvas == 0 && planes == 0 { good += 1 }
+    }
+    say("reuse bytes: ${good}/8 equal, refused SMPTE 170M: ${declined}")
+    good == 8 && declined
+}
+
+priv fn reuse() -> u8 needs { freemix.dynlib.Loader, freemix.vulkan.VulkanSys, std.sys.Stdio } fails { freemix.vulkan.VulkanError } {
+    let gpu = freemix.vulkan.vulkan_open()?
+    defer gpu.close()
+    say("reuse: ${gpu.card.name}, ${gpu.card.kind}, ${REUSE_W}x${REUSE_H}")
+    let linear = try linear_sequence(mut gpu)
+    if linear is .Err(e) {
+        say("FAILED linear: ${std.text.show(e)}")
+        return 1
+    }
+    let bytes = try byte_sequence(mut gpu)
+    if bytes is .Err(e) { say("FAILED bytes: ${std.text.show(e)}") }
+    if linear is .Ok(true) && bytes is .Ok(true) { 0 } else { 1 }
+}

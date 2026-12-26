@@ -2,5 +2,8 @@
 /// this package starts on a machine without Vulkan and says so.
 Package {
     name: "freemix.vulkan"
-    ffi: Ffi { symbols: ["@indirect", "dlopen", "dlsym", "calloc", "free", "memcpy", "memmove"] }
+    deps: [
+        Dep { name: "freemix.dynlib", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["@indirect", "calloc", "free", "memcpy", "memmove"] }
 }

@@ -1,0 +1,197 @@
+namespace freemix.gpu_picture
+
+// Pictures stay in the device's memory between the stages. Only `load` takes bytes from the CPU, and only `codes` gives
+// some back, in the format of the output.
+
+@derive(Show)
+pub enum StageError {
+    Device(freemix.vulkan.VulkanError)
+    /// Something that these kernels do not do; the CPU draws it.
+    NotTaken { what: str }
+    Invalid { detail: str }
+}
+
+/// Premultiplied linear BT.2020 light, 1.0 = 100 cd/m2.
+pub struct LightPicture {
+    /// The stored samples as they were uploaded.
+    priv raw: freemix.vulkan.VulkanBuffer
+    priv light: freemix.vulkan.VulkanBuffer
+    pub width: u64
+    pub height: u64
+}
+
+/// Where a picture lies on the canvas, upright.
+@derive(Copy)
+pub struct StagePlace { pub x: i64 = 0, pub y: i64 = 0, pub width: u64, pub height: u64, pub opacity: u8 = 255 }
+
+/// The kernels, and room for one canvas and its output.
+pub struct Stages {
+    pub width: u64
+    pub height: u64
+    priv read: freemix.vulkan.VulkanKernel
+    priv over: freemix.vulkan.VulkanKernel
+    priv sign: freemix.vulkan.VulkanKernel
+    priv code: freemix.vulkan.VulkanKernel
+    priv canvas: freemix.vulkan.VulkanBuffer
+    priv signal: freemix.vulkan.VulkanBuffer
+    priv out: freemix.vulkan.VulkanBuffer
+}
+
+priv const MOST: u64 = 16_384
+/// Words that one row of `codes_out` groups writes.
+priv const LINE_WORDS: u64 = 16_384
+
+priv fn float_word(v: f64) -> u32 { std.f32.to_bits(v.to_f32()) }
+
+priv fn curve_code(t: freemix.types.TransferFunction) -> u32 {
+    match t { .Linear => 0, .Srgb => 1, .Rec709 => 2, .Gamma22 => 3, .Gamma24 => 4, .Pq => 5, .Hlg => 6 }
+}
+
+/// Weights of red and blue in luma, as freemix.color has them.
+priv fn luma_weights(m: freemix.types.MatrixCoefficients) -> (f64, f64) {
+    match m { .Bt709 => (0.2126, 0.0722), .Fcc => (0.30, 0.11), .Bt470Bg | .Smpte170M => (0.299, 0.114), .Bt2020Ncl => (0.2627, 0.0593) }
+}
+
+priv fn groups_of(width: u64, height: u64) -> (u32, u32) { (((width + 7) / 8).to_u32(), ((height + 7) / 8).to_u32()) }
+
+/// Vulkan's names stay inside this package.
+priv fn on_device<T>(move r: Result<T, freemix.vulkan.VulkanError>) -> T fails { StageError } {
+    match move r { .Ok(v) => move v, .Err(e) => fail StageError.Device(move e) }
+}
+
+pub fn stages_open(mut gpu: freemix.vulkan.VulkanGpu, width: u64, height: u64) -> Stages needs { freemix.vulkan.VulkanSys } fails { StageError } {
+    if width == 0 || height == 0 || width > MOST || height > MOST { fail StageError.Invalid { detail: "a canvas of ${width}x${height}" } }
+    let size = width * height * 16
+    Stages {
+        width, height
+        read: on_device(try gpu.kernel(freemix.vulkan.vulkan_light_in_code(), 2, 23))?
+        over: on_device(try gpu.kernel(freemix.vulkan.vulkan_layer_code(), 2, 13))?
+        sign: on_device(try gpu.kernel(freemix.vulkan.vulkan_signal_out_code(), 2, 22))?
+        code: on_device(try gpu.kernel(freemix.vulkan.vulkan_codes_out_code(), 2, 13))?
+        canvas: on_device(try gpu.buffer(size, false))?
+        signal: on_device(try gpu.buffer(size, false))?
+        out: on_device(try gpu.buffer(width * height * 4 + 16, true))?
+    }
+}
+
+pub fn Stages.close(s: Stages, mut gpu: freemix.vulkan.VulkanGpu) needs { freemix.vulkan.VulkanSys } {
+    for b in [s.canvas, s.signal, s.out] { gpu.end_buffer(b) }
+    for k in [s.read, s.over, s.sign, s.code] { gpu.end_kernel(k) }
+}
+
+/// How the stored samples of a source become numbers.
+@derive(Copy)
+priv struct Reading { kind: u32, bytes: u64, black: f64, unit: f64, middle: f64, chroma: f64, opaque: f64 }
+
+priv fn reading_of(f: freemix.types.VideoFormat) -> Reading fails { StageError } {
+    let (w, h) = (f.dims.width, f.dims.height)
+    let half = (w + 1) / 2 * 2
+    let full = f.color.range == .Full
+    let wide = Reading { kind: 0, bytes: 0, black: if full { 0.0 } else { 4096.0 }, unit: 1.0 / (if full { 65_535.0 } else { 56_064.0 }), middle: 32_768.0,
+        chroma: 1.0 / (if full { 65_535.0 } else { 57_344.0 }), opaque: 1.0 / 65_535.0 }
+    let narrow = Reading { kind: 2, bytes: 0, black: if full { 0.0 } else { 16.0 }, unit: 1.0 / (if full { 255.0 } else { 219.0 }), middle: 128.0,
+        chroma: 1.0 / (if full { 255.0 } else { 224.0 }), opaque: 1.0 / 255.0 }
+    // Ten bits in the upper end of sixteen: full range ends at 1023 << 6.
+    let ten = if full { Reading { unit: 1.0 / 65_472.0, chroma: 1.0 / 65_472.0, ..wide } } else { wide }
+    match f.pixel {
+        .P010 => Reading { kind: 0, bytes: (w * h + half * ((h + 1) / 2)) * 2, ..ten }
+        .P210 => Reading { kind: 1, bytes: (w * h + half * h) * 2, ..ten }
+        .Nv12 => Reading { kind: 2, bytes: w * h + half * ((h + 1) / 2), ..narrow }
+        .Rgba8 => Reading { kind: 3, bytes: w * h * 4, ..narrow }
+        .Rgba64 => Reading { kind: 4, bytes: w * h * 8, ..wide }
+        .Ayuv64 => Reading { kind: 5, bytes: w * h * 8, ..wide }
+        _ => fail StageError.NotTaken { what: "sources in ${std.text.show(f.pixel)}" }
+    }
+}
+
+/// Room on the device for the pictures of one source.
+pub fn light_room(mut gpu: freemix.vulkan.VulkanGpu, f: freemix.types.VideoFormat) -> LightPicture needs { freemix.vulkan.VulkanSys } fails { StageError } {
+    let (w, h) = (f.dims.width, f.dims.height)
+    if w == 0 || h == 0 || w > MOST || h > MOST { fail StageError.Invalid { detail: "a source of ${w}x${h}" } }
+    let raw = on_device(try gpu.buffer((reading_of(f)?.bytes + 3) / 4 * 4, false))?
+    errdefer gpu.end_buffer(raw)
+    LightPicture { raw, light: on_device(try gpu.buffer(w * h * 16, false))?, width: w, height: h }
+}
+
+/// Uploads a picture into `p` and turns it into light. `sdr` maps a PQ or HLG picture into the range of an SDR show.
+pub fn Stages.load(s: Stages, mut gpu: freemix.vulkan.VulkanGpu, p: LightPicture, f: freemix.types.RawVideo, sdr: bool, limit_ns: u64)
+    needs { freemix.vulkan.VulkanSys } fails { StageError } {
+    let (w, h, color) = (f.format.dims.width, f.format.dims.height, f.format.color)
+    if f.format.scan != .Progressive { fail StageError.NotTaken { what: "interlaced sources" } }
+    let r = reading_of(f.format)?
+    if f.data.len() != r.bytes || w != p.width || h != p.height || p.raw.size != (r.bytes + 3) / 4 * 4 {
+        fail StageError.Invalid { detail: "${f.data.len()} bytes of ${w}x${h} into room for ${p.raw.size} of ${p.width}x${p.height}" }
+    }
+    on_device(try gpu.write(p.raw, f.data))?
+    let (kr, kb) = luma_weights(color.matrix)
+    let kg = 1.0 - kr - kb
+    let tone: u32 = if !sdr { 0 } else if color.transfer == .Pq { 1 } else if color.transfer == .Hlg { 2 } else { 0 }
+    let push: Vec<u32> = [w.to_u32(), h.to_u32(), r.kind, curve_code(color.transfer), tone]
+    for v in [r.black, r.unit, r.middle, r.chroma, r.opaque, 2.0 * (1.0 - kr), -2.0 * (1.0 - kb) * kb / kg, -2.0 * (1.0 - kr) * kr / kg, 2.0 * (1.0 - kb)] { push.push(float_word(v)) }
+    for v in freemix.color.float_primaries_matrix(color.primaries, .Rec2020).m { push.push(float_word(v)) }
+    on_device(try gpu.run(s.read, [p.raw, p.light], push, groups_of(w, h), limit_ns))?
+}
+
+pub fn LightPicture.end(p: LightPicture, mut gpu: freemix.vulkan.VulkanGpu) needs { freemix.vulkan.VulkanSys } {
+    gpu.end_buffer(p.raw)
+    gpu.end_buffer(p.light)
+}
+
+/// Draws the canvas anew: `ground` in full-range BT.709 signal, and the layers over it, bottom first.
+pub fn Stages.compose(s: Stages, mut gpu: freemix.vulkan.VulkanGpu, ground: [u8; 3], layers: [(LightPicture, StagePlace)], limit_ns: u64)
+    needs { freemix.vulkan.VulkanSys } fails { StageError } {
+    let clear: [f32; 4] = [ground[0].to_f32() / 255.0, ground[1].to_f32() / 255.0, ground[2].to_f32() / 255.0, 1.0]
+    freemix.color.FloatSignal.new(freemix.color.float_grading_metadata(), .Straight).decode_row_exact(mut clear)
+    if layers.len() == 0 { fail StageError.NotTaken { what: "a scene without layers" } }
+    for i in 0..layers.len() {
+        let (p, at) = layers[i]
+        // Beyond this the places in the shader would not fit 32 bits.
+        if at.width == 0 || at.height == 0 || at.width > 65_535 || at.height > 65_535 || at.x.abs() > 65_535 || at.y.abs() > 65_535 {
+            fail StageError.NotTaken { what: "a layer of ${at.width}x${at.height} at ${at.x},${at.y}" }
+        }
+        let push: [u32; 13] = [s.width.to_u32(), s.height.to_u32(), p.width.to_u32(), p.height.to_u32(), (at.x & 0xffff_ffff).to_u32(), (at.y & 0xffff_ffff).to_u32(),
+            at.width.to_u32(), at.height.to_u32(), float_word(at.opacity.to_f64() / 255.0), if i == 0 { 1 } else { 0 },
+            clear[0].to_bits(), clear[1].to_bits(), clear[2].to_bits()]
+        on_device(try gpu.run(s.over, [p.light, s.canvas], push, groups_of(s.width, s.height), limit_ns))?
+    }
+}
+
+/// The canvas as an output stores it.
+pub fn Stages.codes(s: Stages, mut gpu: freemix.vulkan.VulkanGpu, pixel: freemix.types.PixelFormat, color: freemix.types.ColorMetadata, dither: bool, limit_ns: u64) -> Vec<u8>
+    needs { freemix.vulkan.VulkanSys } fails { StageError } {
+    let (w, h) = (s.width, s.height)
+    let pairs = (w + 1) / 2 * ((h + 1) / 2)
+    // Kind, bytes a sample, samples a word, chroma pairs a word.
+    let (kind, bytes, samples, pack): (u32, u64, u64, u64) = match pixel {
+        .P010 => (0, 2, 2, 1)
+        .Nv12 => (1, 1, 4, 2)
+        .Rgba8 => (2, 4, 1, 1)
+        _ => fail StageError.NotTaken { what: "outputs in ${std.text.show(pixel)}" }
+    }
+    let yuv = kind != 2
+    let full = color.range == .Full
+    let (kr, kb) = luma_weights(color.matrix)
+    let (kg, u, v) = (1.0 - kr - kb, 2.0 * (1.0 - kb), 2.0 * (1.0 - kr))
+    let push: Vec<u32> = [w.to_u32(), h.to_u32(), curve_code(color.transfer), if yuv { 1 } else { 0 }]
+    for x in freemix.color.float_primaries_matrix(.Rec2020, color.primaries).m { push.push(float_word(x)) }
+    for x in [kr, kg, kb, -kr / u, -kg / u, (1.0 - kb) / u, (1.0 - kr) / v, -kg / v, -kb / v] { push.push(float_word(x)) }
+    on_device(try gpu.run(s.sign, [s.canvas, s.signal], push, groups_of(w, h), limit_ns))?
+
+    let step: f64 = if kind == 0 { 4.0 } else { 1.0 }
+    let top = 256.0 * step - 1.0
+    let (scale, zero, chroma, low, high): (f64, f64, f64, f64, f64) = if full { (top, 0.0, top, 0.0, top) } else { (219.0 * step, 16.0 * step, 224.0 * step, step, 255.0 * step - 1.0) }
+    let luma_words = (w * h + samples - 1) / samples
+    let words = luma_words + (if yuv { (pairs + pack - 1) / pack } else { 0 })
+    let push: Vec<u32> = [w.to_u32(), h.to_u32(), kind, LINE_WORDS.to_u32(), luma_words.to_u32(), words.to_u32()]
+    for x in [scale, zero + 0.5, chroma, 128.0 * step + 0.5, low + 0.5, high + 0.5, if dither { 1.0 } else { 0.0 }] { push.push(float_word(x)) }
+    on_device(try gpu.run(s.code, [s.signal, s.out], push, ((LINE_WORDS / 64).to_u32(), ((words + LINE_WORDS - 1) / LINE_WORDS).to_u32()), limit_ns))?
+
+    let made: Vec<u8> = Vec.zeroed_u8(words * 4)
+    on_device(try gpu.read(s.out, mut made))?
+    if !yuv { return made }
+    // An odd picture leaves a gap before its chroma.
+    let (luma, tail) = (w * h * bytes, pairs * 2 * bytes)
+    if luma_words * 4 != luma { for i in 0..tail { made[luma + i] = made[luma_words * 4 + i] } }
+    made.truncate(luma + tail)
+    made
+}

@@ -1,0 +1,99 @@
+namespace freemix.picture_judge
+
+// The picture that every renderer is held to. Slow on purpose: the exact rows
+// of freemix.color and freemix.video, one pixel at a time, and nothing that a
+// fast renderer uses.
+
+/// One picture in the scene, upright. Bottom layer first.
+@derive(Copy)
+pub struct JudgeLayer {
+    /// Into `JudgeScene.sources`.
+    pub source: u64
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub width: u64
+    pub height: u64
+    pub opacity: u8 = 255
+}
+
+pub struct JudgeScene {
+    pub name: str
+    pub width: u64
+    pub height: u64
+    /// What lies under all layers: opaque, full-range BT.709 signal.
+    pub ground: [u8; 3] = [0, 0, 0]
+    /// Straight alpha. Each is read by its own label.
+    pub sources: Vec<freemix.types.RawVideo>
+    pub layers: Vec<JudgeLayer>
+    /// What the finished picture is stored as, and labelled.
+    pub pixel: freemix.types.PixelFormat = .P010
+    pub color: freemix.types.ColorMetadata = freemix.types.BT709_LIMITED
+    pub dither: bool = true
+}
+
+pub fn JudgeScene.format(s: JudgeScene) -> freemix.types.VideoFormat {
+    freemix.types.VideoFormat { dims: freemix.types.VideoDimensions { width: s.width, height: s.height }, rate: freemix.types.FPS_30, pixel: s.pixel, scan: .Progressive, color: s.color }
+}
+
+priv fn bright(t: freemix.types.TransferFunction) -> bool { t is .Pq | .Hlg }
+
+/// Premultiplied working light of a whole source.
+priv fn source_light(scene: JudgeScene, f: freemix.types.RawVideo) -> Vec<f32> fails { freemix.video.VideoError } {
+    let (w, h, color) = (f.format.dims.width, f.format.dims.height, f.format.color)
+    let signal = freemix.color.FloatSignal.new(color, .Straight)
+    let map: freemix.color.ToneMapPolicy = if bright(color.transfer) && !bright(scene.color.transfer) && scene.color.transfer != .Linear {
+        .HdrToSdr { source: color.transfer, source_peak_nits: 1000.0, target_peak_nits: 100.0 }
+    } else { .None }
+    let out: Vec<f32> = Vec.with_capacity<f32>(w * h * 4)
+    let line: Vec<f32> = Vec.filled(w * 4, 0.0f32)
+    for y in 0..h {
+        freemix.video.float_signal_row(f, y, color.range, .Left, mut line)?
+        if freemix.video.float_is_ycbcr(f.format.pixel) { freemix.color.ycbcr_row_to_rgb(mut line, color.matrix) }
+        signal.decode_row_exact(mut line)
+        freemix.color.tone_map_working_row(map, mut line) catch { e => fail freemix.video.VideoError.Decode { detail: std.text.show(e) } }
+        for v in line { out.push(v) }
+    }
+    out
+}
+
+/// The scene as it must come out, within one code a sample.
+pub fn judge_reference(scene: JudgeScene) -> freemix.types.RawVideo fails { freemix.video.VideoError } {
+    let lights: Vec<Vec<f32>> = []
+    for f in scene.sources { lights.push(source_light(scene, f)?) }
+    let ground: [f32; 4] = [scene.ground[0].to_f32() / 255.0, scene.ground[1].to_f32() / 255.0, scene.ground[2].to_f32() / 255.0, 1.0]
+    freemix.color.FloatSignal.new(freemix.color.float_grading_metadata(), .Straight).decode_row_exact(mut ground)
+    let writer = freemix.video.FloatWriter.new(scene.format(), .Left)?
+    let signal = freemix.color.FloatSignal.new(scene.color, .Straight)
+    let (w, h) = (scene.width, scene.height)
+    let row: Vec<f32> = Vec.filled(w * 4, 0.0f32)
+    for y in 0..h {
+        for x in 0..w {
+            let px: [f64; 3] = [ground[0].to_f64(), ground[1].to_f64(), ground[2].to_f64()]
+            for layer in scene.layers {
+                let (left, top) = (x.to_i64() - layer.x, y.to_i64() - layer.y)
+                if left < 0 || top < 0 || left >= layer.width.to_i64() || top >= layer.height.to_i64() { continue }
+                // Nearest twice: the source at the size of the canvas, and the layer out of that.
+                let d = scene.sources[layer.source].format.dims
+                let sx = left.to_u64() * w / layer.width * d.width / w
+                let sy = top.to_u64() * h / layer.height * d.height / h
+                let at = (sy * d.width + sx) * 4
+                let gain = layer.opacity.to_f64() / 255.0
+                let under = 1.0 - lights[layer.source][at + 3].to_f64() * gain
+                for k in 0..3 { px[k] = lights[layer.source][at + k].to_f64() * gain + px[k] * under }
+            }
+            for k in 0..3 { row[x * 4 + k] = px[k].to_f32() }
+            row[x * 4 + 3] = 1.0
+        }
+        judge_write_row(scene, signal, y, mut row, mut writer)?
+    }
+    (move writer).finish(0, 1)?
+}
+
+/// Opaque light to stored codes, one line; the last steps of every picture.
+priv fn judge_write_row(scene: JudgeScene, signal: freemix.color.FloatSignal, y: u64, mut row: [f32], mut writer: freemix.video.FloatWriter)
+    fails { freemix.video.VideoError } {
+    signal.encode_row_exact(mut row)
+    if freemix.video.float_is_ycbcr(scene.pixel) { freemix.color.rgb_row_to_ycbcr(mut row, scene.color.matrix) }
+    if scene.dither { freemix.color.dither_signal_row(mut row, y, scene.pixel, scene.color.range) }
+    writer.push(row)?
+}

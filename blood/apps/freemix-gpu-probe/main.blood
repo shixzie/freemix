@@ -75,7 +75,7 @@ priv fn shown(name: str, c: Compared, samples: u64) needs { std.sys.Stdio } {
 
 /// `leak` keeps one buffer to the end, which a validation layer must notice.
 priv fn probe(library: Option<std.ffi.CStr>, leak: bool) -> u8
-    needs { freemix.vulkan.VulkanSys, std.sys.Stdio, std.sys.Clock } fails { freemix.vulkan.VulkanError } {
+    needs { freemix.dynlib.Loader, freemix.vulkan.VulkanSys, std.sys.Stdio, std.sys.Clock } fails { freemix.vulkan.VulkanError } {
     let start = std.sys.Clock.now()
     let gpu = freemix.vulkan.vulkan_open(library)?
     defer gpu.close()
@@ -143,8 +143,11 @@ priv fn probe(library: Option<std.ffi.CStr>, leak: bool) -> u8
     0
 }
 
-priv fn answer(library: Option<std.ffi.CStr>, leak: bool) -> u8 needs { freemix.vulkan.VulkanSys, std.sys.Stdio, std.sys.Clock } {
-    let done = try probe(library, leak)
+priv fn answer(library: Option<std.ffi.CStr>, leak: bool) -> u8 needs { freemix.dynlib.Loader, freemix.vulkan.VulkanSys, std.sys.Stdio, std.sys.Clock } {
+    verdict(try probe(library, leak))
+}
+
+priv fn verdict(done: Result<u8, freemix.vulkan.VulkanError>) -> u8 needs { std.sys.Stdio } {
     match done {
         .Ok(code) => code
         .Err(freemix.vulkan.VulkanError.NoLoader) => {
@@ -164,10 +167,14 @@ priv fn answer(library: Option<std.ffi.CStr>, leak: bool) -> u8 needs { freemix.
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
-    if args.len() > 1 || (args.len() == 1 && args[0] != "missing" && args[0] != "leak") {
-        std.sys.Stdio.eprintln("usage: freemix-gpu-probe [missing | leak]")
+    let word = if args.len() == 1 { args[0].clone() } else { "" }
+    if args.len() > 1 || (args.len() == 1 && word != "missing" && word != "leak" && word != "picture" && word != "wrong" && word != "bytes" && word != "reuse" && word != "speed") {
+        std.sys.Stdio.eprintln("usage: freemix-gpu-probe [missing | leak | picture | wrong | bytes | reuse | speed]")
         return 2
     }
-    let library: Option<std.ffi.CStr> = if args.len() == 1 && args[0] == "missing" { .Some(c"libvulkan-that-is-not-there.so.1") } else { .None }
-    provide { std.Unsafe } { provide { freemix.vulkan.VulkanSys } { answer(library, args.len() == 1 && args[0] == "leak") } }
+    let library: Option<std.ffi.CStr> = if word == "missing" { .Some(c"libvulkan-that-is-not-there.so.1") } else { .None }
+    provide { std.Unsafe } { provide { freemix.dynlib.Loader, freemix.vulkan.VulkanSys } {
+        if word == "reuse" { return verdict(try reuse()) }
+        if word == "picture" || word == "wrong" { verdict(try pictures(word == "wrong")) } else if word == "bytes" { verdict(try byte_scenes()) } else if word == "speed" { verdict(try speeds()) } else { answer(library, word == "leak") }
+    } }
 }

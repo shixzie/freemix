@@ -1,0 +1,58 @@
+#version 450
+// Signal to the stored codes of P010, NV12 or RGBA8, with the one rounding: the second half of LightWriter.
+// One invocation writes one word, so no two of them share one, whatever the width. Chroma starts at a word of its own.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Signal { vec4 signal[]; };
+layout(std430, binding = 1) writeonly buffer Codes { uint codes[]; };
+layout(push_constant) uniform Setting {
+    uint width; uint height; uint kind; uint line; uint luma_words; uint words;
+    float scale; float zero; float chroma_scale; float chroma_zero; float low; float high; float dither;
+};
+const uint P010 = 0u, NV12 = 1u;
+
+// pkgs/color/dither.blood.
+float nudge(uint x, uint y) {
+    uint a = (x ^ y) & 7u, b = y & 7u;
+    uint rank = (a & 1u) << 5 | (b & 1u) << 4 | (a & 2u) << 2 | (b & 2u) << 1 | (a & 4u) >> 1 | (b & 4u) >> 2;
+    return ((float(rank) + 0.5) / 64.0 - 0.5) * dither;
+}
+
+uint code(float v, float by, float add) {
+    precise float x = v * by + add;
+    return uint(min(max(x, low), high));
+}
+
+uint luma(uint i) {
+    if (i >= width * height) return 0u;
+    return code(signal[i].x, scale, zero + nudge(i % width, i / width));
+}
+
+// Cb and Cr on the even column, midway between two lines.
+uvec2 pair(uint i) {
+    uint cw = (width + 1u) / 2u, x = i % cw * 2u, y = i / cw * 2u;
+    if (y >= height) return uvec2(0u);
+    uint upper = y * width, lower = min(y + 1u, height - 1u) * width;
+    uint left = max(x, 1u) - 1u, right = min(x + 1u, width - 1u);
+    precise vec2 sum = (signal[upper + x].yz + signal[lower + x].yz) * 0.25 + (signal[upper + left].yz + signal[lower + left].yz) * 0.125
+        + (signal[upper + right].yz + signal[lower + right].yz) * 0.125;
+    return uvec2(code(sum.x, chroma_scale, chroma_zero), code(sum.y, chroma_scale, chroma_zero));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.y * line + gl_GlobalInvocationID.x;
+    if (i >= words) return;
+    if (kind == P010) {
+        uvec2 v = i < luma_words ? uvec2(luma(i * 2u), luma(i * 2u + 1u)) : pair(i - luma_words);
+        codes[i] = v.x << 6 | v.y << 22;
+    } else if (kind == NV12) {
+        if (i < luma_words) codes[i] = luma(i * 4u) | luma(i * 4u + 1u) << 8 | luma(i * 4u + 2u) << 16 | luma(i * 4u + 3u) << 24;
+        else {
+            uvec2 a = pair((i - luma_words) * 2u), b = pair((i - luma_words) * 2u + 1u);
+            codes[i] = a.x | a.y << 8 | b.x << 16 | b.y << 24;
+        }
+    } else {
+        vec4 v = signal[i];
+        float add = zero + nudge(i % width, i / width);
+        codes[i] = code(v.r, scale, add) | code(v.g, scale, add) << 8 | code(v.b, scale, add) << 16 | uint(clamp(v.a, 0.0, 1.0) * 255.0 + 0.5) << 24;
+    }
+}

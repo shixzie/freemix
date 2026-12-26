@@ -5,7 +5,13 @@ Package {
     entry: "freemix_gpu_probe.main"
     ffi: Ffi {}
     deps: [
+        Dep { name: "freemix.types" }
         Dep { name: "freemix.color" }
+        Dep { name: "freemix.compositor" }
+        Dep { name: "freemix.video" }
+        Dep { name: "freemix.picture_judge" }
+        Dep { name: "freemix.gpu_picture", allow_ffi: true }
+        Dep { name: "freemix.dynlib", allow_ffi: true }
         Dep { name: "freemix.vulkan", allow_ffi: true }
         Dep { name: "color", source: .Blood }
     ]

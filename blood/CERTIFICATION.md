@@ -303,6 +303,22 @@ MVK_CONFIG_FAST_MATH_ENABLED=0 DYLD_LIBRARY_PATH="$MVK_LIB" "$DB/probe"
 Require a hardware device in the first line, `ok` and exit 0. Exit 3
 means the loader or compute device was unavailable.
 
+For the compositor, run each comparison once with the same probe:
+
+```sh
+for job in picture bytes reuse; do
+    MVK_CONFIG_FAST_MATH_ENABLED=0 DYLD_LIBRARY_PATH="$MVK_LIB" "$DB/probe" "$job" || exit 1
+done
+```
+
+On 26 December the M5 passed all 39 linear-light scenes. All 300 eight-bit
+scenes matched the CPU byte for byte. Reusing the same stages for eight
+changing pictures in each mode passed both comparisons. The stages declined
+an interlaced input and an unsupported SMPTE 170M conversion, then handled
+the next supported picture correctly. Linux `tools/e2e/gpu_probe.sh` also
+passed these checks on Mesa llvmpipe with the Vulkan validation layer.
+Only the M5 run used hardware. Neither run measured a live show.
+
 ### Metal compositor
 
 Rows: IN-008, IN-020, SW-009, GX-002, GX-011 (Metal output).

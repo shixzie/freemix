@@ -1,13 +1,13 @@
 namespace freemix.vulkan
 
 test "vulkan: a machine without a loader is told so" {
-    provide { std.Unsafe } { provide { VulkanSys } {
+    provide { std.Unsafe } { provide { VulkanSys, freemix.dynlib.Loader } {
         assert (try vulkan_open(.Some(c"libvulkan-that-is-not-there.so.1"))) is .Err(VulkanError.NoLoader)
     } }
 }
 
 test "vulkan: the checked-in shaders are SPIR-V" {
-    for code in [vulkan_invert_code(), vulkan_lut_code()] {
+    for code in [vulkan_invert_code(), vulkan_lut_code(), vulkan_light_in_code(), vulkan_layer_code(), vulkan_signal_out_code(), vulkan_codes_out_code(), vulkan_byte_layer_code(), vulkan_byte_nv12_code()] {
         assert code.len() > 20 && code.len() % 4 == 0
         assert std.bytes.load_u32_le(code, 0) == 0x0723_0203
     }

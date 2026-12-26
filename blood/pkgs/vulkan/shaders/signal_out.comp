@@ -1,0 +1,29 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Light to an output's signal, R'G'B' or Y'CbCr, not rounded: the first half of LightWriter (pkgs/color/light_writer.blood).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer Canvas { vec4 canvas[]; };
+layout(std430, binding = 1) writeonly buffer Signal { vec4 signal[]; };
+layout(push_constant) uniform Setting {
+    uint width; uint height; uint curve; uint yuv;
+    float primaries[9]; float matrix[9];
+};
+#include "curves.glsl"
+
+void main() {
+    uvec2 at = gl_GlobalInvocationID.xy;
+    if (at.x >= width || at.y >= height) return;
+    uint i = at.y * width + at.x;
+    vec4 p = canvas[i];
+    float a = clamp(p.a, 0.0, 1.0);
+    if (!(a > 0.0)) { signal[i] = vec4(0.0); return; }
+    precise vec3 v = p.rgb / a;
+    if (curve == CURVE_HLG) {
+        precise float y = abs(luminance(v)) * 0.1;
+        v = y > 1.0e-30 ? v * (pow_of(y, 1.0 / 1.2 - 1.0) * 0.1) : vec3(0.0);
+    }
+    v = turned(primaries, v);
+    v = vec3(signal_of(curve, v.r), signal_of(curve, v.g), signal_of(curve, v.b));
+    if (yuv != 0u) v = turned(matrix, v);
+    signal[i] = vec4(v, a);
+}

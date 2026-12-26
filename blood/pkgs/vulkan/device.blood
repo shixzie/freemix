@@ -123,7 +123,7 @@ priv fn vk_find(proc_: u64, instance: u64, name: std.ffi.CStr) -> u64 needs { Vu
 }
 
 /// The loader's entry point. It stays loaded: drivers keep threads, so unloading one is not safe.
-priv fn vk_loader(library: Option<std.ffi.CStr>) -> u64 needs { VulkanSys } fails { VulkanError } {
+priv fn vk_loader(library: Option<std.ffi.CStr>) -> u64 needs { freemix.dynlib.Loader } fails { VulkanError } {
     let names: Vec<std.ffi.CStr> = []
     if library is .Some(only) { names.push(only.clone()) } else {
         if std.os.target() is .MacOs {
@@ -135,11 +135,12 @@ priv fn vk_loader(library: Option<std.ffi.CStr>) -> u64 needs { VulkanSys } fail
         }
     }
     for name in names {
-        // RTLD_NOW, and local on both systems.
-        let image = VulkanSys.vs_open(name.clone(), 2)
-        if image == 0 { continue }
-        let at = VulkanSys.vs_symbol(image, c"vkGetInstanceProcAddr")
-        if at != 0 { return at }
+        let entry: Option<u64> = try { .Some(freemix.dynlib.load(name)?.address(c"vkGetInstanceProcAddr")?) } catch {
+            // The next name may do; with none left the caller says that there is no loader.
+            freemix.dynlib.LoadFailure.NotOpened { .. } => .None,
+            freemix.dynlib.LoadFailure.NoSymbol { .. } => .None,
+        }
+        if entry is .Some(at) { return at }
     }
     fail VulkanError.NoLoader
 }
@@ -203,7 +204,7 @@ priv fn vk_family(calls: VkCalls, mut pad: VkPad, device: u64) -> Option<u32> ne
 priv fn vk_rank(kind: VulkanKind) -> u64 { match kind { .Discrete => 4, .Integrated => 3, .Virtual => 2, .Other => 1, .Software => 0 } }
 
 /// Opens the best device: a card before a built-in one, and a software device last. `library` names another loader.
-pub fn vulkan_open(library: Option<std.ffi.CStr> = .None) -> VulkanGpu needs { VulkanSys } fails { VulkanError } {
+pub fn vulkan_open(library: Option<std.ffi.CStr> = .None) -> VulkanGpu needs { VulkanSys, freemix.dynlib.Loader } fails { VulkanError } {
     let entry = vk_loader(library)?
     let memory = VulkanSys.vs_memory(1, VK_PAD)
     if memory == 0 { fail VulkanError.OutOfMemory { name: "calloc" } }

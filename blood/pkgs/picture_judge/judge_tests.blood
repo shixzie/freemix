@@ -1,0 +1,106 @@
+namespace freemix.picture_judge
+
+priv enum JudgeAnswer {
+    Picture(freemix.types.RawVideo)
+    /// Not built yet, in words. It is listed and is not a pass.
+    NotYet(str)
+    Failed(str)
+}
+
+/// The one thing a renderer implements to be judged.
+priv service PictureMaker {
+    /// For the report: the processor, or the device and its driver.
+    fn maker() -> str
+    fn make(scene: JudgeScene) -> JudgeAnswer
+}
+
+/// Has the renderer draw the scene and judges what comes back.
+priv fn judge(scene: JudgeScene) -> SceneReport needs { PictureMaker } {
+    let maker = PictureMaker.maker()
+    match PictureMaker.make(scene) {
+        .Picture(given) => judge_picture(scene, maker, given)
+        .NotYet(why) => SceneReport { scene: scene.name.clone(), maker, waiting: .Some(why.clone()) }
+        .Failed(why) => SceneReport { scene: scene.name.clone(), maker, faults: ["the renderer failed: ${why}"] }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Slip { None, TwoCodes, Drift, Shifted, LowBits, Label, Short, Waits }
+
+/// Draws the reference and then slips.
+priv layer Slipping(slip: Slip): PictureMaker {
+    fn maker() -> str { "a test" }
+    fn make(scene: JudgeScene) -> JudgeAnswer {
+        if slip == .Waits { return .NotYet("no kernel for it") }
+        let f = match (try judge_reference(scene)) { .Ok(f) => move f, .Err(_) => return .Failed("no reference") }
+        match slip {
+            .TwoCodes => f.data[1001] = if f.data[1001] < 128 { f.data[1001] + 1 } else { f.data[1001] - 1 }
+            // One code more on one line in ten: no sample is beyond the bound.
+            .Drift => for i in 0..f.data.len() / 20 {
+                let v = f.data[i * 20].to_u64() + f.data[i * 20 + 1].to_u64() * 256 + 64
+                if v < 65_536 { f.data[i * 20] = (v & 255).to_u8(); f.data[i * 20 + 1] = (v >> 8).to_u8() }
+            }
+            // Everything one sample to the right.
+            .Shifted => {
+                let old = f.data.clone()
+                for i in 2..old.len() { f.data[i] = old[i - 2] }
+            }
+            .LowBits => f.data[600] = f.data[600] | 1
+            .Label => f.format.color.transfer = .Srgb
+            .Short => f.data.truncate(f.data.len() - 1)
+            _ => {}
+        }
+        .Picture(move f)
+    }
+}
+
+test "picture judge: the reference passes its own scenes, and says so for every plane" {
+    provide { Slipping(.None) } {
+        let names: Vec<str> = []
+        for scene in judge_scenes(48, 32) {
+            let r = judge(scene)
+            assert r.good()
+            assert r.planes.len() == (if scene.pixel == .Rgba8 { 4 } else { 3 })
+            assert r.planes[0].samples == scene.width * scene.height && r.planes[0].differing == 0
+            assert r.words().contains("0 over the bound, mean 0.0000 | ok")
+            assert !names.contains(scene.name)
+            names.push(scene.name.clone())
+        }
+        assert names.len() > 30
+    }
+}
+
+test "picture judge: every kind of wrong picture is refused, also one that is never more than one code off" {
+    let scenes = judge_scenes(48, 32)
+    let noise = scenes[9].clone()
+    assert noise.name == "P010 noise SDR to SDR"
+    for slip in [Slip.TwoCodes, .Drift, .Shifted, .LowBits, .Label, .Short, .Waits] {
+        let r = provide { Slipping(slip) } { judge(noise) }
+        assert !r.good()
+        match slip {
+            .TwoCodes => assert r.planes[0].over == 1 && r.planes[0].differing == 1 && r.planes[0].largest == 4
+            .Drift => assert r.planes[0].over == 0 && r.planes[0].largest == 1 && r.planes[0].mean > 0.09
+            .LowBits => assert r.planes[0].good() && r.faults.len() == 1 && r.words().contains("bits below")
+            .Label | .Short => assert r.planes.is_empty() && r.faults.len() == 1
+            .Waits => assert r.waiting is .Some(_) && r.words().contains("not taken: no kernel for it")
+            _ => assert r.planes[0].over > 100
+        }
+    }
+}
+
+test "picture judge: known codes come out of the reference" {
+    // Black, white and middle grey of a BT.709 clip are the same codes again; HLG has reference white at 75 %.
+    let data: Vec<u8> = []
+    for code in [64u64, 940, 502, 64] { for _ in 0..4 { push_ten(mut data, code) } }
+    for _ in 0..8 { push_ten(mut data, 512) }
+    let clip = picture(.P010, 4, 4, SDR, move data)
+    let scene = JudgeScene { name: "codes", width: 4, height: 4, sources: [clip], layers: [whole(4, 4)] }
+    let same = judge_reference(scene)?
+    assert same.data == scene.sources[0].data
+    scene.color = JUDGE_PQ
+    scene.dither = false
+    let pq = judge_reference(scene)?
+    // 100 cd/m2 is 0.508 of PQ: 64 + 876 * 0.508.
+    assert code_at(pq, 0) == 64 && code_at(pq, 4) == 509
+    assert code_at(pq, 16) == 512 && code_at(pq, 17) == 512
+}

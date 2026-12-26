@@ -1,0 +1,28 @@
+#version 450
+// One upright layer over the canvas, in light. Nearest twice, as the CPU does it: the source at the size of the canvas,
+// and the layer out of that.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer Source { vec4 source[]; };
+layout(std430, binding = 1) buffer Canvas { vec4 canvas[]; };
+layout(push_constant) uniform Place {
+    uint width; uint height; uint source_width; uint source_height;
+    int x; int y; uint layer_width; uint layer_height;
+    float gain; uint first; float red; float green; float blue;
+};
+
+void main() {
+    uvec2 at = gl_GlobalInvocationID.xy;
+    if (at.x >= width || at.y >= height) return;
+    uint i = at.y * width + at.x;
+    ivec2 from = ivec2(at) - ivec2(x, y);
+    bool inside = from.x >= 0 && from.y >= 0 && uint(from.x) < layer_width && uint(from.y) < layer_height;
+    if (!inside && first == 0u) return;
+    precise vec4 under = first != 0u ? vec4(red, green, blue, 1.0) : canvas[i];
+    if (inside) {
+        uint sx = uint(from.x) * width / layer_width * source_width / width;
+        uint sy = uint(from.y) * height / layer_height * source_height / height;
+        precise vec4 over = source[sy * source_width + sx] * gain;
+        under = over + under * (1.0 - over.a);
+    }
+    canvas[i] = under;
+}

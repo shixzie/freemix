@@ -1,0 +1,48 @@
+#version 450
+// One upright layer over an 8-bit canvas, in the integers of pkgs/compositor: three roundings, at the product with alpha, at
+// opacity and at the blend. Source: straight RGBA8, red lowest. Canvas: the same bytes, premultiplied.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer Source { uint source[]; };
+layout(std430, binding = 1) buffer Canvas { uint canvas[]; };
+layout(push_constant) uniform Place {
+    uint width; uint height;
+    uint stored_width; uint stored_height;   // the source as it is stored,
+    uint seen_width; uint seen_height;       // and the size at which the show sees it
+    uint crop_x; uint crop_y; uint crop_width; uint crop_height;
+    int x; int y; uint scale_width; uint scale_height; uint turn;
+    uint opacity; uint border; uint first; uint background;
+    uint mask_x; uint mask_y; uint mask_width; uint mask_height; uint mask;   // 0 none, 1 keeps the inside, 2 the outside
+};
+
+uvec4 parts(uint v) { return uvec4(v, v >> 8, v >> 16, v >> 24) & 255u; }
+uint word(uvec4 v) { return v.r | v.g << 8 | v.b << 16 | v.a << 24; }
+uvec4 times(uvec4 v, uint by) { return (v * by + 127u) / 255u; }
+
+void main() {
+    uvec2 at = gl_GlobalInvocationID.xy;
+    if (at.x >= width || at.y >= height) return;
+    uint i = at.y * width + at.x;
+    uint under = first != 0u ? background : canvas[i];
+    if (first != 0u) canvas[i] = under;
+    ivec2 from = ivec2(at) - ivec2(x, y);
+    uvec2 foot = (turn & 1u) == 1u ? uvec2(scale_height, scale_width) : uvec2(scale_width, scale_height);
+    if (from.x < 0 || from.y < 0 || uint(from.x) >= foot.x || uint(from.y) >= foot.y) return;
+    uvec2 r = uvec2(from);
+    uvec4 over;
+    if (border > 0u && (r.x < border || foot.x - r.x <= border || r.y < border || foot.y - r.y <= border)) over = uvec4(255u);
+    else {
+        uvec2 s = turn == 0u ? r : turn == 1u ? uvec2(r.y, scale_height - 1u - r.x)
+            : turn == 2u ? uvec2(scale_width - 1u - r.x, scale_height - 1u - r.y) : uvec2(scale_width - 1u - r.y, r.x);
+        uvec2 local = min(uvec2(s.x * crop_width / scale_width, s.y * crop_height / scale_height), uvec2(crop_width, crop_height) - 1u);
+        if (mask != 0u) {
+            bool inside = local.x >= mask_x && local.y >= mask_y && local.x < mask_x + mask_width && local.y < mask_y + mask_height;
+            if (inside != (mask == 1u)) return;
+        }
+        uvec2 seen = uvec2(crop_x, crop_y) + local;
+        uvec2 kept = min(uvec2(seen.x * stored_width / seen_width, seen.y * stored_height / seen_height), uvec2(stored_width, stored_height) - 1u);
+        over = parts(source[kept.y * stored_width + kept.x]);
+        over.rgb = times(over, over.a).rgb;
+    }
+    if (opacity < 255u) over = times(over, opacity);
+    canvas[i] = word(min(over + times(parts(under), 255u - over.a), uvec4(255u)));
+}

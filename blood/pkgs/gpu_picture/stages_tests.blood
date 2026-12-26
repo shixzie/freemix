@@ -1,0 +1,25 @@
+namespace freemix.gpu_picture
+
+// Without a device: what is refused before it is asked. The pictures are judged by tools/e2e/gpu_probe.sh.
+
+priv fn form(pixel: freemix.types.PixelFormat, width: u64, height: u64) -> freemix.types.VideoFormat {
+    freemix.types.VideoFormat { dims: freemix.types.VideoDimensions { width, height }, rate: freemix.types.FPS_30, pixel, scan: .Progressive, color: freemix.types.BT709_LIMITED }
+}
+
+test "gpu picture: a source has exactly the bytes of its format, odd sizes too" {
+    for (pixel, want) in [(freemix.types.PixelFormat.P010, 54u64), (.P210, 66), (.Nv12, 27), (.Rgba8, 60), (.Rgba64, 120), (.Ayuv64, 120)] {
+        // 5 x 3: three pairs of chroma a line, on two lines in 4:2:0. 15 + 12 = 27 samples; 15 + 18 = 33.
+        assert reading_of(form(pixel, 5, 3))?.bytes == want
+    }
+}
+
+test "gpu picture: a format without a kernel is left to the CPU" {
+    for pixel in [freemix.types.PixelFormat.I420, .Gray8, .Rgba16F] {
+        assert (try reading_of(form(pixel, 4, 4))) is .Err(StageError.NotTaken { .. })
+    }
+}
+
+test "gpu picture: groups cover the last pixels" {
+    assert groups_of(1920, 1080) == (240, 135)
+    assert groups_of(1, 9) == (1, 2)
+}

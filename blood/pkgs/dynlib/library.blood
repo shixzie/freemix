@@ -1,0 +1,86 @@
+namespace freemix.dynlib
+
+// A library stays loaded until the program ends: drivers and plug-ins keep threads, and unloading the code under a
+// running thread ends the process. So there is no way here to close one.
+
+priv const RTLD_NOW: i32 = 2
+priv const RTLD_GLOBAL: i32 = if std.os.linux() { 256 } else { 8 }
+/// Zero on Linux.
+priv const RTLD_LOCAL: i32 = if std.os.linux() { 0 } else { 4 }
+/// The longest explanation kept from the system.
+priv const REASON_BYTES: u64 = 512
+
+pub extern service Loader {
+    priv fn dl_open(path: std.ffi.CStr, mode: i32) -> u64 = "dlopen";
+    priv fn dl_symbol(image: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn dl_error() -> u64 = "dlerror";
+    priv fn dl_length(text: u64, most: u64) -> u64 = "strnlen";
+    priv fn dl_copy(@ptr mut out: [u8], from: u64, count: u64) -> u64 = "memcpy";
+    priv fn dl_seed(@ptr mut out: [u8], @ptr from: [u8], count: u64) -> u64 = "memcpy";
+}
+
+/// Who sees the names a library defines.
+@derive(Copy, Eq, Show)
+pub enum Visibility {
+    /// Only the opener. Two plug-ins may then define the same names.
+    Private
+    /// Every library opened afterwards. For the host's own support libraries, never for a plug-in.
+    Shared
+}
+
+@derive(Eq, Show)
+pub enum LoadFailure {
+    /// `reason` is the system's: no such file, another processor, a library it needs is missing.
+    NotOpened { library: str, reason: str }
+    NoSymbol { library: str, symbol: str }
+}
+
+@derive(Eq, Show)
+pub struct Library {
+    pub name: str
+    priv image: u64
+}
+
+priv fn bind_readers(mut zero: [u8; 1], mut scratch: [u8]) needs { Loader } {
+    // Resolving a foreign call can invalidate dlerror's message. Bind both readers
+    // before dlopen, using a real NUL byte with storage live through both calls.
+    let at = Loader.dl_seed(mut zero, b"\0", 1)
+    let _ = Loader.dl_length(at, 1)
+    let _ = Loader.dl_copy(mut scratch, at, 1)
+}
+
+/// `path` is an absolute path, or a bare name for the system's own search. Opening one runs its start-up code.
+pub fn load(path: std.ffi.CStr, visibility: Visibility = .Private) -> Library needs { Loader } fails { LoadFailure } {
+    let zero: [u8; 1] = [0]
+    let scratch = Vec.zeroed_u8(REASON_BYTES)
+    bind_readers(mut zero, mut scratch)
+    let _ = Loader.dl_error()
+    let image = Loader.dl_open(path, RTLD_NOW | (match visibility { .Private => RTLD_LOCAL, .Shared => RTLD_GLOBAL }))
+    if image == 0 {
+        let reason = last_reason(mut scratch)
+        fail LoadFailure.NotOpened { library: spoken(path), reason }
+    }
+    Library { name: spoken(path), image }
+}
+
+/// The address of `symbol`, never zero. It is good until the program ends.
+pub fn Library.address(l: Library, symbol: std.ffi.CStr) -> u64 needs { Loader } fails { LoadFailure } {
+    let at = Loader.dl_symbol(l.image, symbol)
+    if at == 0 { fail LoadFailure.NoSymbol { library: l.name.clone(), symbol: spoken(symbol) } }
+    at
+}
+
+priv fn spoken(text: std.ffi.CStr) -> str {
+    let plain: Option<str> = try text.to_str()
+    plain ?? "?"
+}
+
+/// The system keeps one explanation for each thread, and the next call to it replaces that.
+priv fn last_reason(mut bytes: Vec<u8>) -> str needs { Loader } {
+    let at = Loader.dl_error()
+    if at == 0 { return "the system gave no reason" }
+    let count = Loader.dl_length(at, REASON_BYTES)
+    let _ = Loader.dl_copy(mut bytes, at, count)
+    bytes.truncate(count)
+    std.text.from_utf8_lossy(bytes)
+}

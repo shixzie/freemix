@@ -1,0 +1,137 @@
+namespace freemix.picture_judge
+
+// Scenes that a renderer can take up one after the other: first a single clip
+// that fills the picture, in every colour there is, then alpha, places, sizes
+// and several layers. Pictures are made here from numbers, so that a failure
+// is the same on every machine.
+
+pub const JUDGE_HLG: freemix.types.ColorMetadata = freemix.types.ColorMetadata { primaries: .Rec2020, transfer: .Hlg, matrix: .Bt2020Ncl, range: .Limited }
+pub const JUDGE_PQ: freemix.types.ColorMetadata = freemix.types.ColorMetadata { primaries: .Rec2020, transfer: .Pq, matrix: .Bt2020Ncl, range: .Limited }
+priv const SDR: freemix.types.ColorMetadata = freemix.types.BT709_LIMITED
+
+@derive(Copy, Eq)
+priv enum Pattern {
+    /// Every legal grey next to its neighbour, and soft colour.
+    Ramp
+    /// Any legal code beside any other.
+    Noise
+}
+
+priv fn next(mut seed: u64) -> u64 {
+    seed = seed * 48_271 % 2_147_483_647
+    seed
+}
+
+priv fn push_ten(mut data: Vec<u8>, code: u64) {
+    data.push(((code << 6) & 255).to_u8())
+    data.push((code >> 2).to_u8())
+}
+
+priv fn picture(p: freemix.types.PixelFormat, w: u64, h: u64, color: freemix.types.ColorMetadata, move data: Vec<u8>) -> freemix.types.RawVideo {
+    freemix.types.RawVideo {
+        format: freemix.types.VideoFormat { dims: freemix.types.VideoDimensions { width: w, height: h }, rate: freemix.types.FPS_30, pixel: p, scan: .Progressive, color }
+        data: move data, pts_ns: 0, duration_ns: 1
+    }
+}
+
+/// P010 or P210.
+priv fn ten_bit(p: freemix.types.PixelFormat, w: u64, h: u64, color: freemix.types.ColorMetadata, pattern: Pattern, start: u64) -> freemix.types.RawVideo {
+    let seed = start
+    let full = color.range == .Full
+    let (low, luma, chroma) = if full { (0u64, 1024u64, 1024u64) } else { (64u64, 877u64, 897u64) }
+    let data: Vec<u8> = []
+    for y in 0..h { for x in 0..w {
+        push_ten(mut data, low + (if pattern == .Ramp { (x + y * w) * luma / (w * h) } else { next(mut seed) % luma }))
+    } }
+    let lines = if p == .P210 { h } else { (h + 1) / 2 }
+    for y in 0..lines { for x in 0..(w + 1) / 2 { for k in 0..2u64 {
+        push_ten(mut data, if pattern == .Ramp { 448 + (x * 2 + y + k * 40) % 128 } else { low + next(mut seed) % chroma })
+    } } }
+    picture(p, w, h, color, move data)
+}
+
+priv fn wide_pixel(mut data: Vec<u8>, mut seed: u64, yuv: bool, alpha: u64) {
+    let line: [u64; 4] = [0, 0, 0, 0]
+    for k in 0..3u64 { line[if yuv { k + 1 } else { k }] = if yuv && k > 0 { 28_000 + next(mut seed) % 9000 } else { 4096 + next(mut seed) % 56_000 } }
+    line[if yuv { 0u64 } else { 3u64 }] = alpha * 257
+    for v in line { data.push((v & 255).to_u8()); data.push((v >> 8).to_u8()) }
+}
+
+/// RGBA8, RGBA64 or AYUV64 with every alpha from none to whole.
+priv fn see_through(p: freemix.types.PixelFormat, w: u64, h: u64, color: freemix.types.ColorMetadata, start: u64) -> freemix.types.RawVideo {
+    let seed = start
+    let data: Vec<u8> = []
+    for y in 0..h { for x in 0..w {
+        // Whole at the left, none at the right, all levels between.
+        let alpha = std.num.min(255u64, ((w - x) * 320 / w).saturating_sub(32))
+        if p == .Rgba8 {
+            for _ in 0..3 { data.push((next(mut seed) & 255).to_u8()) }
+            data.push(alpha.to_u8())
+            continue
+        }
+        wide_pixel(mut data, mut seed, p == .Ayuv64, alpha)
+    } }
+    picture(p, w, h, color, move data)
+}
+
+priv fn whole(w: u64, h: u64) -> JudgeLayer { JudgeLayer { source: 0, width: w, height: h } }
+
+priv fn one_clip(w: u64, h: u64, name: str, f: freemix.types.RawVideo) -> JudgeScene {
+    JudgeScene { name: name.clone(), width: w, height: h, sources: [f.clone()], layers: [whole(w, h)] }
+}
+
+/// All scenes at about this size, the simplest first. Any size from 16 x 16 on will do; a whole-size
+/// run is slow, because the reference is.
+pub fn judge_scenes(w: u64, h: u64) -> Vec<JudgeScene> {
+    let out: Vec<JudgeScene> = []
+    let full = freemix.types.ColorMetadata { primaries: .Rec709, transfer: .Rec709, matrix: .Bt709, range: .Full }
+    // One opaque clip over the whole picture.
+    for pattern in [Pattern.Ramp, .Noise] {
+        let kind = if pattern == .Ramp { "ramp" } else { "noise" }
+        for (from, name) in [(SDR, "SDR"), (JUDGE_HLG, "HLG"), (JUDGE_PQ, "PQ")] {
+            for (to, wanted) in [(SDR, "SDR"), (JUDGE_HLG, "HLG"), (JUDGE_PQ, "PQ")] {
+                out.push(JudgeScene { name: "P010 ${kind} ${name} to ${wanted}", width: w, height: h, sources: [ten_bit(.P010, w, h, from, pattern, 11)], layers: [whole(w, h)], color: to })
+            }
+        }
+    }
+    out.push(one_clip(w, h, "P210 noise", ten_bit(.P210, w, h, SDR, .Noise, 12)))
+    out.push(one_clip(w, h, "P010 full range", ten_bit(.P010, w, h, full, .Noise, 13)))
+    out.push(one_clip(w, h, "P010 BT.601", ten_bit(.P010, w, h, freemix.types.ColorMetadata { primaries: .Rec709, transfer: .Rec709, matrix: .Smpte170M, range: .Limited }, .Noise, 14)))
+    out.push(one_clip(w, h, "P010 half the size", ten_bit(.P010, w / 2, h / 2, SDR, .Noise, 15)))
+    out.push(one_clip(w, h, "P010 larger and not a multiple", ten_bit(.P010, w * 3 / 2 + 1, h * 3 / 2 + 1, SDR, .Noise, 16)))
+    let plain = one_clip(w, h, "P010 without dither", ten_bit(.P010, w, h, SDR, .Noise, 17))
+    plain.dither = false
+    out.push(move plain)
+    // Odd in both directions: the last column and line of chroma stand alone.
+    let (ow, oh) = (w / 2 * 2 + 1, h / 2 * 2 + 1)
+    out.push(JudgeScene { name: "P010 odd size", width: ow, height: oh, sources: [ten_bit(.P010, ow, oh, SDR, .Noise, 18)], layers: [whole(ow, oh)] })
+    // 8 bits out.
+    let eight = one_clip(w, h, "P010 to NV12", ten_bit(.P010, w, h, SDR, .Noise, 19))
+    eight.pixel = .Nv12
+    out.push(move eight)
+    let shown = one_clip(w, h, "P010 to RGBA8", ten_bit(.P010, w, h, SDR, .Noise, 20))
+    shown.pixel = .Rgba8
+    shown.color = full
+    out.push(move shown)
+    // Alpha over the ground, blended in light.
+    for (p, name, color) in [(freemix.types.PixelFormat.Rgba8, "RGBA8", full), (.Rgba64, "RGBA64", full), (.Ayuv64, "AYUV64", SDR)] {
+        for (to, wanted) in [(SDR, "SDR"), (JUDGE_HLG, "HLG")] {
+            out.push(JudgeScene { name: "${name} with alpha to ${wanted}", width: w, height: h, ground: [200, 60, 20], sources: [see_through(p, w, h, color, 21)], layers: [whole(w, h)], color: to })
+        }
+    }
+    // Places and sizes.
+    let (iw, ih) = (w.to_i64(), h.to_i64())
+    out.push(JudgeScene { name: "picture in picture", width: w, height: h, ground: [16, 80, 180], sources: [ten_bit(.P010, w, h, SDR, .Noise, 22)],
+        layers: [JudgeLayer { source: 0, x: iw * 5 / 8, y: ih / 16, width: w / 3, height: h / 3 }] })
+    out.push(JudgeScene { name: "larger than the picture and over its edges", width: w, height: h, sources: [ten_bit(.P010, w, h, SDR, .Noise, 23)],
+        layers: [JudgeLayer { source: 0, x: 0 - iw / 3, y: 0 - ih / 5, width: w * 7 / 4, height: h * 7 / 4 }] })
+    out.push(JudgeScene { name: "a half-seen clip", width: w, height: h, ground: [90, 90, 90], sources: [ten_bit(.P010, w, h, SDR, .Noise, 24)],
+        layers: [JudgeLayer { source: 0, width: w, height: h, opacity: 128 }] })
+    // The show of deep_daemon.sh without its virtual set: a clip, a second one, and graphics over both.
+    for (second, to, name) in [(SDR, SDR, "SDR"), (JUDGE_HLG, JUDGE_HLG, "HLG beside SDR, to HLG"), (JUDGE_PQ, SDR, "PQ beside SDR, to SDR")] {
+        out.push(JudgeScene { name: "clip, picture in picture and title, ${name}", width: w, height: h, color: to,
+            sources: [ten_bit(.P010, w, h, SDR, .Ramp, 25), ten_bit(.P010, w, h, second, .Noise, 26), see_through(.Rgba8, w, h, full, 27)],
+            layers: [whole(w, h), JudgeLayer { source: 1, x: iw * 5 / 8, y: ih / 16, width: w / 3, height: h / 3 }, JudgeLayer { source: 2, width: w, height: h }] })
+    }
+    out
+}

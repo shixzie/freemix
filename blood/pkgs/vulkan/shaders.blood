@@ -27,3 +27,11 @@ priv fn vk_words(text: str) -> Vec<u8> {
 
 pub fn vulkan_invert_code() -> Vec<u8> { vk_words(INVERT_SPV) }
 pub fn vulkan_lut_code() -> Vec<u8> { vk_words(LUT_SPV) }
+/// Stored video to light, a layer over a canvas, light to signal, and signal to codes (freemix.gpu_picture).
+pub fn vulkan_light_in_code() -> Vec<u8> { vk_words(LIGHT_IN_SPV) }
+pub fn vulkan_layer_code() -> Vec<u8> { vk_words(LAYER_SPV) }
+pub fn vulkan_signal_out_code() -> Vec<u8> { vk_words(SIGNAL_OUT_SPV) }
+pub fn vulkan_codes_out_code() -> Vec<u8> { vk_words(CODES_OUT_SPV) }
+/// The 8-bit canvas: a layer in the CPU's integers, and NV12 out of it.
+pub fn vulkan_byte_layer_code() -> Vec<u8> { vk_words(BYTE_LAYER_SPV) }
+pub fn vulkan_byte_nv12_code() -> Vec<u8> { vk_words(BYTE_NV12_SPV) }

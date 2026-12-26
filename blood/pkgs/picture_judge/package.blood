@@ -1,0 +1,9 @@
+/// Judges any renderer of 10-bit pictures, on a processor or a GPU, against one slow and exact reference.
+Package {
+    name: "freemix.picture_judge"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.color" }
+        Dep { name: "freemix.video" }
+    ]
+}

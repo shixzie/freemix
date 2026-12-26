@@ -1,0 +1,149 @@
+namespace freemix_gpu_probe
+
+// The picture path against the exact reference of freemix.picture_judge, scene by scene.
+
+/// Small, and no multiple of a shader's groups of eight.
+priv const JUDGE_WIDTH: u64 = 332
+priv const JUDGE_HEIGHT: u64 = 188
+
+priv fn drawn(mut gpu: freemix.vulkan.VulkanGpu, scene: freemix.picture_judge.JudgeScene, wrong: bool) -> Vec<u8>
+    needs { freemix.vulkan.VulkanSys } fails { freemix.gpu_picture.StageError } {
+    let stages = freemix.gpu_picture.stages_open(mut gpu, scene.width, scene.height)?
+    defer stages.close(mut gpu)
+    let sdr = !(scene.color.transfer is .Pq | .Hlg)
+    let lights: Vec<freemix.gpu_picture.LightPicture> = []
+    defer { for i in 0..lights.len() { lights[i].end(mut gpu) } }
+    for f in scene.sources {
+        let room = freemix.gpu_picture.light_room(mut gpu, f.format)?
+        lights.push(room)
+        stages.load(mut gpu, lights[lights.len() - 1], f, sdr, LIMIT_NS)?
+    }
+    let layers: Vec<(freemix.gpu_picture.LightPicture, freemix.gpu_picture.StagePlace)> = []
+    for l in scene.layers { layers.push((lights[l.source].clone(), freemix.gpu_picture.StagePlace { x: l.x, y: l.y, width: l.width, height: l.height, opacity: if wrong { 255 } else { l.opacity } })) }
+    stages.compose(mut gpu, scene.ground, layers, LIMIT_NS)?
+    stages.codes(mut gpu, scene.pixel, scene.color, scene.dither, LIMIT_NS)?
+}
+
+/// `wrong` ignores opacity, which the judge must notice.
+priv fn pictures(wrong: bool) -> u8 needs { freemix.dynlib.Loader, freemix.vulkan.VulkanSys, std.sys.Stdio } fails { freemix.vulkan.VulkanError } {
+    let gpu = freemix.vulkan.vulkan_open()?
+    defer gpu.close()
+    let name = "${gpu.card.name}, ${gpu.card.kind}"
+    let (good, bad, waiting) = (0u64, 0u64, 0u64)
+    for scene in freemix.picture_judge.judge_scenes(JUDGE_WIDTH, JUDGE_HEIGHT) {
+        match (try drawn(mut gpu, scene, wrong)) {
+            .Ok(data) => {
+                let r = freemix.picture_judge.judge_picture(scene, name, freemix.types.RawVideo { format: scene.format(), data: move data, pts_ns: 0, duration_ns: 1 })
+                if r.good() { good += 1 } else { bad += 1 }
+                say(r.words().trim())
+            }
+            .Err(freemix.gpu_picture.StageError.Device(e)) => fail move e
+            .Err(freemix.gpu_picture.StageError.NotTaken { what }) => {
+                waiting += 1
+                say("${scene.name} | ${name} | not taken: ${what}")
+            }
+            .Err(freemix.gpu_picture.StageError.Invalid { detail }) => {
+                bad += 1
+                say("${scene.name} | ${name} | FAULT: ${detail}")
+            }
+        }
+    }
+    say("pictures: ${good} good, ${bad} bad, ${waiting} not taken")
+    if bad == 0 && good > 0 { 0 } else { 1 }
+}
+
+priv const TIMED_FRAMES: u64 = 240
+
+priv fn ms(sorted: [u64], part: u64) -> str {
+    let us = sorted[(sorted.len() - 1) * part / 100] / 1_000
+    let rest = "${us % 1_000}"
+    while rest.len() < 3 { rest = "0${rest}" }
+    "${us / 1_000}.${rest}"
+}
+
+priv fn timed(name: str, times: Vec<u64>) needs { std.sys.Stdio } {
+    let t = times.clone()
+    t.sort()
+    say("speed: ${name}: middle ${ms(t, 50)} ms, 99 of 100 within ${ms(t, 99)} ms, longest ${ms(t, 100)} ms")
+}
+
+/// Any codes: a kernel takes as long for one as for another.
+priv fn busy(pixel: freemix.types.PixelFormat, width: u64, height: u64, seed: u64) -> freemix.types.RawVideo {
+    let ten = pixel == .P010
+    let color = freemix.types.BT709_LIMITED
+    if !ten { color.range = .Full }
+    let size = if ten { width * height * 3 } else { width * height * 4 }
+    let data: Vec<u8> = Vec.with_capacity(size)
+    let v = seed
+    while data.len() < size {
+        v = v * 48_271 % 2_147_483_647
+        data.push(if ten { (v & 192).to_u8() } else { (v & 255).to_u8() })
+        data.push((v >> 8 & 255).to_u8())
+    }
+    freemix.types.RawVideo {
+        format: freemix.types.VideoFormat { dims: freemix.types.VideoDimensions { width, height }, rate: freemix.types.FPS_30, pixel, scan: .Progressive, color }
+        data: move data, pts_ns: 0, duration_ns: 1
+    }
+}
+
+priv fn one_speed(mut gpu: freemix.vulkan.VulkanGpu, width: u64, height: u64) needs { freemix.vulkan.VulkanSys, std.sys.Stdio, std.sys.Clock } fails { freemix.gpu_picture.StageError } {
+    // A clip over the whole picture, a second one in it, and graphics with alpha over both.
+    let whole_picture = freemix.picture_judge.JudgeLayer { source: 0, width, height }
+    let scene = freemix.picture_judge.JudgeScene {
+        name: "speed", width, height
+        sources: [busy(.P010, width, height, 1), busy(.P010, width, height, 2), busy(.Rgba8, width, height, 3)]
+        layers: [whole_picture, freemix.picture_judge.JudgeLayer { source: 1, x: (width * 5 / 8).to_i64(), y: (height / 16).to_i64(), width: width / 3, height: height / 3 },
+            freemix.picture_judge.JudgeLayer { source: 2, ..whole_picture }]
+    }
+    let stages = freemix.gpu_picture.stages_open(mut gpu, width, height)?
+    defer stages.close(mut gpu)
+    let lights: Vec<freemix.gpu_picture.LightPicture> = []
+    defer { for i in 0..lights.len() { lights[i].end(mut gpu) } }
+    let layers: Vec<(freemix.gpu_picture.LightPicture, freemix.gpu_picture.StagePlace)> = []
+    for l in scene.layers {
+        let room = freemix.gpu_picture.light_room(mut gpu, scene.sources[l.source].format)?
+        lights.push(room)
+        layers.push((lights[lights.len() - 1].clone(), freemix.gpu_picture.StagePlace { x: l.x, y: l.y, width: l.width, height: l.height, opacity: l.opacity }))
+    }
+    let (load, blend, out, whole): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [])
+    for i in 0..TIMED_FRAMES + 10 {
+        let a = std.sys.Clock.now()
+        // The graphics stand still, as titles do.
+        for k in 0..(if i == 0 { lights.len() } else { 2u64 }) { stages.load(mut gpu, lights[k], scene.sources[k], true, LIMIT_NS)? }
+        let b = std.sys.Clock.now()
+        stages.compose(mut gpu, scene.ground, layers, LIMIT_NS)?
+        let c = std.sys.Clock.now()
+        let _ = stages.codes(mut gpu, scene.pixel, scene.color, scene.dither, LIMIT_NS)?
+        let d = std.sys.Clock.now()
+        if i < 10 { continue }
+        load.push(b - a)
+        blend.push(c - b)
+        out.push(d - c)
+        whole.push(d - a)
+    }
+    say("speed: ${width}x${height}, two P010 clips and graphics to P010, ${TIMED_FRAMES} pictures one after the other")
+    timed("two uploads and colour in", load)
+    timed("three layers", blend)
+    timed("colour out and read-back", out)
+    timed("whole picture", whole)
+}
+
+/// For a real card only: a software device says nothing about speed.
+priv fn speeds() -> u8 needs { freemix.dynlib.Loader, freemix.vulkan.VulkanSys, std.sys.Stdio, std.sys.Clock } fails { freemix.vulkan.VulkanError } {
+    let gpu = freemix.vulkan.vulkan_open()?
+    defer gpu.close()
+    let api = gpu.card.api
+    say("device: ${gpu.card.name}, kind ${gpu.card.kind}, Vulkan ${api.0}.${api.1}.${api.2}, largest buffer ${gpu.card.most_storage}")
+    if gpu.card.kind == .Software { say("speed: this is a software device; these times are not a graphics card's") }
+    let bad = false
+    for (w, h) in [(1920u64, 1080u64), (3840, 2160)] {
+        match (try one_speed(mut gpu, w, h)) {
+            .Ok(_) => {}
+            .Err(e) => {
+                bad = true
+                say("speed: ${w}x${h}: FAILED: ${std.text.show(e)}")
+            }
+        }
+    }
+    if bad { 1 } else { 0 }
+}

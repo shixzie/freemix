@@ -1,0 +1,12 @@
+/// The picture path on a Vulkan device: stored video to light, layers in light, and light to the codes of an output. The
+/// pixels are those of the CPU path (freemix.live_video), within one ten-bit code.
+Package {
+    name: "freemix.gpu_picture"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.color" }
+        Dep { name: "freemix.compositor" }
+        Dep { name: "freemix.vulkan", allow_ffi: true }
+    ]
+}

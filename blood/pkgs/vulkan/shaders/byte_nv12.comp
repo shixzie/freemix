@@ -1,0 +1,36 @@
+#version 450
+// An opaque RGBA8 canvas to NV12 in the integers of pkgs/video (`rgb_to_yuv`); chroma is the mean of its two by two pixels.
+// One invocation writes one word of four samples. Chroma starts at a word of its own.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Canvas { uint canvas[]; };
+layout(std430, binding = 1) writeonly buffer Codes { uint codes[]; };
+layout(push_constant) uniform Setting {
+    uint width; uint height; uint line; uint luma_words; uint words;
+    int base; int factors[9];
+};
+
+uint code(uint i, int k, int zero) {
+    ivec3 v = ivec3(uvec3(canvas[i], canvas[i] >> 8, canvas[i] >> 16) & 255u);
+    return uint(clamp((factors[k] * v.r + factors[k + 1] * v.g + factors[k + 2] * v.b + zero * 256 + 128) >> 8, 0, 255));
+}
+
+uint luma(uint i) { return i < width * height ? code(i, 0, base) : 0u; }
+
+uint pair(uint i) {
+    uint cw = (width + 1u) / 2u, left = i % cw * 2u, top = i / cw * 2u;
+    if (top >= height) return 0u;
+    uint u = 0u, v = 0u, n = 0u;
+    for (uint y = top; y < min(top + 2u, height); y++) for (uint x = left; x < min(left + 2u, width); x++) {
+        u += code(y * width + x, 3, 128);
+        v += code(y * width + x, 6, 128);
+        n++;
+    }
+    return (u + n / 2u) / n | (v + n / 2u) / n << 8;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.y * line + gl_GlobalInvocationID.x;
+    if (i >= words) return;
+    if (i < luma_words) codes[i] = luma(i * 4u) | luma(i * 4u + 1u) << 8 | luma(i * 4u + 2u) << 16 | luma(i * 4u + 3u) << 24;
+    else codes[i] = pair((i - luma_words) * 2u) | pair((i - luma_words) * 2u + 1u) << 16;
+}

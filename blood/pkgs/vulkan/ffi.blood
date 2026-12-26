@@ -1,10 +1,8 @@
 namespace freemix.vulkan
 
-/// The loader and the C library. Every `@indirect` call goes to an address that Vulkan's own `vkGetInstanceProcAddr`
+/// The C library's memory calls and Vulkan's own. Every `@indirect` call goes to an address that Vulkan's own `vkGetInstanceProcAddr`
 /// gave for that name; handles are 64 bits wide on every target we build for.
 pub extern service VulkanSys {
-    priv fn vs_open(path: std.ffi.CStr, mode: i32) -> u64 = "dlopen";
-    priv fn vs_symbol(image: u64, name: std.ffi.CStr) -> u64 = "dlsym";
     priv fn vs_memory(count: u64, size: u64) -> u64 = "calloc";
     priv fn vs_free(at: u64) = "free";
     priv fn vs_put(to: u64, @ptr from: [u8], count: u64) -> u64 = "memcpy";
