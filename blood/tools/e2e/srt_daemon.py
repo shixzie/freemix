@@ -343,6 +343,7 @@ def everything():
         before = show.output(7)
         p = transmit(srt(out_call, "listener"), "file://con", open(path, "wb"))
         show.wait("caller output: connection %d carries media" % n, 25, lambda: os.path.getsize(path) > 80_000)
+        time.sleep(3)  # 80,000 bytes are only some 13 pictures at this rate; the judgement wants more than 30.
         d = show.output(7)
         end(p)
         got = frames(path)
@@ -362,6 +363,7 @@ def everything():
         path = "%s/heard%d.ts" % (WORK, n)
         p = transmit(srt(near_out, "caller"), "file://con", open(path, "wb"))
         show.wait("listener output: caller %d gets media" % n, 40, lambda: os.path.getsize(path) > 80_000)
+        time.sleep(3)  # 80,000 bytes are only some 13 pictures at this rate; the judgement wants more than 30.
         end(p)
         got = frames(path)
         d = show.output(6)
