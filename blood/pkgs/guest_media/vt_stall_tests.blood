@@ -1,0 +1,50 @@
+namespace freemix.guest_media
+
+// The worker has taken each input. Delay its replies independently of
+// scheduled draw time and keep turning the RTC loop.
+priv fn vt_blocked_trial(mut d: VtDelivery, mut c: GuestCall, mut seat: ReturnSeat,
+    state: std.sync.Mutex<ReturnBoard>, mode: u64) needs { std.test.Asserts, GuestReturns, VtDesk } {
+    let live = Option.Some(d.agreement.clone())
+    let media = rt_media(2, 7)
+    call_forget(mut c)
+    assert d.delivered_ms == .Some(1010) && d.window.state.active == 8
+    for frame in 31..=34 {
+        let due = frame * 1000 / 30
+        let ask = return_ask(state, 1280, 720, due)
+        assert return_put(state, vt_draw_sample(ask.draw[0].ticket, frame, due))
+        let .Some(draw) = return_get(state) else { assert false; return }
+        vt_transit_put(state, move draw)
+        assert vt_delivery_turn(mut d, live, mut c, mut seat, media, [], due + 10)
+        assert vt_transit_pull(state, 1, 8).is_some()
+        assert d.saturated_ms.is_some() == (frame == 34)
+    }
+    assert d.saturated_ms == .Some(1143)
+    assert vt_delivery_turn(mut d, live, mut c, mut seat, media, [], 1292)
+    if mode == 5 {
+        assert !vt_delivery_turn(mut d, live, mut c, mut seat, media, [], 1293)
+        return
+    }
+    if mode == 6 {
+        assert vt_transit_send(state, 1, 8, .Full { draw_ms: 1133 })
+    } else {
+        assert vt_transit_send(state, 1, 8, vr_delta(1033, 33))
+    }
+    assert vt_delivery_turn(mut d, live, mut c, mut seat, media, [], 1293)
+    assert d.saturated_ms.is_none() && d.results.pending.len() == 3
+    let last = if mode == 6 { 1010u64 } else { 1293u64 }
+    assert d.delivered_ms == .Some(last)
+    assert vt_delivery_turn(mut d, live, mut c, mut seat, media, [], last + 999)
+    assert !vt_delivery_turn(mut d, live, mut c, mut seat, media, [], last + 1000)
+}
+
+test "FMVT stall: one delayed output can still receive the input it needs" {
+    let d = VtDelivery { agreement: vr_agreement() }
+    for i in 0..FMVT_WINDOW {
+        assert !vt_delivery_stalled(mut d, 800)
+        d.results.pending.push(vr_mark(i))
+    }
+    assert !vt_delivery_stalled(mut d, 800)
+    assert !vt_delivery_stalled(mut d, 799)
+    assert !vt_delivery_stalled(mut d, 949)
+    assert vt_delivery_stalled(mut d, 950)
+}

@@ -7,6 +7,7 @@ priv struct VtDelivery {
     window: VtWindow = VtWindow {}
     results: VtResults = VtResults {}
     delivered_ms: Option<u64> = .None
+    saturated_ms: Option<u64> = .None
 }
 
 priv fn vt_delivery_open(state: std.sync.Mutex<ReturnBoard>, a: VtAgreement, id: VtOwnerId) -> Option<VtDelivery> {
@@ -58,7 +59,21 @@ priv fn vt_delivery_packet(mut d: VtDelivery, mut c: GuestCall, mut seat: Return
         }
         _ => return false
     }
+    d.saturated_ms = .None
     true
+}
+
+// A delayed encoder can need the next input to release its previous
+// packet. With every credit occupied, no further input can reach it.
+// Time this condition on the RTC clock, after draining available replies.
+priv fn vt_delivery_stalled(mut d: VtDelivery, now: u64) -> bool {
+    if d.results.pending.len() < FMVT_WINDOW {
+        d.saturated_ms = .None
+        return false
+    }
+    let since = d.saturated_ms ?? now
+    d.saturated_ms = .Some(since)
+    now.saturating_sub(since) >= 150
 }
 
 priv fn vt_delivery_software(mut d: VtDelivery, mut c: GuestCall, mut seat: ReturnSeat,
@@ -95,7 +110,7 @@ priv fn vt_delivery_turn(mut d: VtDelivery, live: Option<VtAgreement>,
         if vt_feedback(mut c, mut seat, mut d.window, now) { GuestReturns.keyframe(a.key) }
     }
     vt_delivery_flush(mut d, mut c, mut seat, media, now)
-    if !VtDesk.admit(mut d, now) { return false }
+    if !VtDesk.admit(mut d, now) || vt_delivery_stalled(mut d, now) { return false }
     for p in software { vt_delivery_software(mut d, mut c, mut seat, media, p, now) }
     if vt_feedback(mut c, mut seat, mut d.window, now) { GuestReturns.keyframe(a.key) }
     VtDesk.sync(d)

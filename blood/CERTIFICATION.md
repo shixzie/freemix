@@ -725,6 +725,12 @@ this allowance at admission, even if the worker reports Full. The switch
 waits 500 ms before issuing another force. The worker can retry the same
 request sooner after Full. The incoming feedback limit and the software
 encoder's 500 ms interval are unchanged.
+The encoder can need another input to release a packet. If all four hardware
+credits stay occupied for 150 ms without a reply, the RTC loop revokes the
+route and requests a fresh software keyframe. It consumes available replies
+first. A Full reply releases a credit but does not reset the separate
+one-second limit since the last accepted hardware picture. A pause with
+fewer than four outstanding draws does not trigger the shorter limit.
 In this trial only a keyframe at a
 software bitrate change may repeat a draw. It requires one unambiguous record
 per received picture. This measures a simple scene and an in-memory peer;

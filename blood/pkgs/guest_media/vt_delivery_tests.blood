@@ -110,7 +110,9 @@ priv fn vt_delivery_case(mut c: GuestCall, mode: u64, state: std.sync.Mutex<Retu
     let now = if mode == 4 { 1121u64 } else { 1010u64 }
     assert vt_delivery_turn(mut d, live, mut c, mut seat, media, [], now)
     assert d.results.pending.is_empty() && d.window.held.is_empty()
-    if mode == 2 {
+    if mode >= 5 {
+        vt_blocked_trial(mut d, mut c, mut seat, state, mode)
+    } else if mode == 2 {
         assert d.window.state.active == 0 && c.paced.is_empty()
     } else if mode == 0 {
         assert d.window.state.active == 8 && !c.paced.is_empty()
@@ -136,7 +138,7 @@ test "FMVT delivery: exclusive promotion, Full, feedback, reoffer and expiry" {
         let _ = GuestRtc.offer(token, vt_offer_text(VT_FMTP), "192.0.2.1")?
         let room = RtcRoom.new()
         let _ = room.step(rtc_now())
-        for mode in 0..5 { vt_delivery_trial(mut room.seats[0].call, mode) }
+        for mode in 0..8 { vt_delivery_trial(mut room.seats[0].call, mode) }
         let a = vr_agreement()
         let state = std.sync.Mutex.new(ReturnBoard { keys: [a.key], guests: [a.viewer.guest] })
         defer vt_test_done(move state)
