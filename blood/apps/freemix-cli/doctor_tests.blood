@@ -177,6 +177,22 @@ test "install: alternative file decoders count and missing file formats only war
     assert rows.all { row => row.state != .Failed }
 }
 
+test "install: native VP8 and VP9 alone do not satisfy WebM transparency" {
+    let listings = fake_ffmpeg("7.1", [], 0)
+    for row in mut listings {
+        if row.0 == "ffmpeg -hide_banner -decoders" {
+            row.2 = row.2.replace("vp9,libvpx-vp9", "vp9").replace(" V..... libvpx-vp9 ", " V..... vp9 ").replace(" V..... libvpx ", " V..... vp8 ")
+        }
+    }
+    let rows: Vec<DoctorRow> = []
+    provide { StandIns(listings) } { doctor_media(mut rows) }
+    assert found(rows, "media.decoder.libvpx") == "lacks"
+    assert found(rows, "media.decoder.libvpx-vp9") == "lacks"
+    assert found(rows, "media.decoder.vp9,libvpx-vp9") == "-"
+    assert found(rows, "media.encoder.libvpx") == "-"
+    assert rows.all { row => row.state != .Failed }
+}
+
 test "install: a crippled FFmpeg is told by what it lacks, not only by its version" {
     let whole: Vec<DoctorRow> = []
     provide { StandIns(fake_ffmpeg("7.1.1-1", [], 0)) } { doctor_media(mut whole) }

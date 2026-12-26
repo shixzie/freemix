@@ -1,0 +1,78 @@
+namespace freemix.live_source
+
+// The opaque bars number the picture. The red strip independently numbers
+// its alpha plane, so a stale mask after a seek cannot pass.
+priv fn write_webm_alpha(path: str, encoder: str) -> bool needs { freemix.process.Processes }
+    fails { freemix.process.ProcError } {
+    let bars = "255*mod(floor(N/pow(2,floor(X/8))),2)"
+    let other = "if(gte(Y,48),0,${bars})"
+    let pixels = "geq=r='if(gte(Y,48),255,${bars})':g='${other}':b='${other}':a='if(lt(Y,16),0,if(gte(Y,48),64+8*N,255))'"
+    run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        "nullsrc=64x64:r=25,trim=end_frame=16,format=gbrap,${pixels},format=yuva420p",
+        "-c:v", encoder.clone(), "-threads", "1", "-auto-alt-ref", "0", "-g", "8", "-b:v", "1M", "-f", "webm", path.clone()])?
+}
+
+priv fn read_webm_alpha(id: u64, start: u64) needs { Sources, std.sys.Clock, std.test.Asserts } fails { SourceError } {
+    let tick = start
+    let until = std.sys.Clock.now() + 10_000 * NS_PER_MS
+    while std.sys.Clock.now() < until {
+        Sources.poll(20)
+        let block = Sources.read(id, 1920)?
+        if block.state == .Buffering { continue }
+        if block.state == .Ended { assert tick == 16; return }
+        assert block.state == .Playing && block.audio.is_none() && tick < 16
+        let .Some(f) = block.image else { assert false; return }
+        assert f.format.pixel == .Rgba8 && f.data.len() == 64 * 64 * 4
+        assert block.position_ms == tick * 40 && number_of(f.data) == tick
+        assert f.pts_ns == (tick - start).to_i64() * 40_000_000 && f.duration_ns == 40_000_000
+        for x in [12u64, 36, 60] {
+            assert f.data[(8 * 64 + x) * 4 + 3] <= 3
+            assert f.data[(32 * 64 + x) * 4 + 3] >= 252
+            let red = (56 * 64 + x) * 4
+            assert f.data[red] >= 230 && f.data[red + 1] <= 24 && f.data[red + 2] <= 24
+            assert close_to(.Some(f.data[red + 3].to_u64()), 64 + 8 * tick, 3)
+        }
+        tick += 1
+    }
+    assert false
+}
+
+priv fn check_webm_alpha(encoder: str)
+    needs { Sources, freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc, std.test.Asserts }
+    fails { SourceError, freemix.process.ProcError, std.sys.IoError } {
+    if !format_tools()? { return }
+    let w = writer()
+    assert !w.encoders.is_empty() && !w.muxers.is_empty()
+    if !format_writer(mut w, encoder, "webm") { say_missing(w); return }
+    let dir = std.test.TempDir.with_prefix("fmwebmalpha")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let path = std.path.join(std.test.TempDir.path(dir), "bars.webm")
+    assert write_webm_alpha(path, encoder)?
+    let canvas = SMALL
+    canvas.deep = true
+    let deep = Sources.open(SourceSpec { input: clips([path.clone()], false), video: .Some(canvas), audio: false })?
+    // Eight-bit VPx keeps straight RGBA on the deep canvas as well.
+    read_webm_alpha(deep, 0)?
+    Sources.close(deep)?
+    let id = Sources.open(SourceSpec { input: clips([path], false), video: .Some(SMALL), audio: false })?
+    read_webm_alpha(id, 0)?
+    assert Sources.status(id)?.duration_ms == .Some(640)
+    // Seek between keyframes on both sides of the second GOP.
+    for tick in [11u64, 3] {
+        Sources.seek(id, 0, tick * 40)?
+        read_webm_alpha(id, tick)?
+    }
+    Sources.close(id)?
+}
+
+test "local formats: WebM VP9 preserves straight alpha through timed seeks" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        check_webm_alpha("libvpx-vp9")?
+    } } }
+}
+
+test "local formats: WebM VP8 preserves straight alpha through timed seeks" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        check_webm_alpha("libvpx")?
+    } } }
+}

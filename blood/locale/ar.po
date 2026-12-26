@@ -6685,6 +6685,10 @@ msgctxt "cli.7a71907e36a7"
 msgid "video file playback"
 msgstr "تشغيل ملفات الفيديو"
 
+msgctxt "cli.fbbee6275814"
+msgid "WebM transparency"
+msgstr "الشفافية في ملفات WebM"
+
 msgctxt "cli.f3490c906c6b"
 msgid "audio file playback"
 msgstr "تشغيل ملفات الصوت"

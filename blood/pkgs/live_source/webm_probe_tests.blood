@@ -1,0 +1,44 @@
+namespace freemix.live_source
+
+test "WebM alpha: only the first non-cover video stream supplies the decoder hint" {
+    let cover = "index=0\ncodec_name=vp9\ncodec_type=video\nDISPOSITION:attached_pic=1\nTAG:alpha_mode=1\n"
+    let first = "index=1\ncodec_name=vp8\ncodec_type=video\nDISPOSITION:attached_pic=0\n"
+    let second = "index=2\ncodec_name=vp9\ncodec_type=video\nDISPOSITION:attached_pic=0\nTAG:alpha_mode=1\n"
+    let audio = "index=3\ncodec_name=opus\ncodec_type=audio\nTAG:alpha_mode=1\n"
+    let file = "format_name=matroska,webm\n"
+    let tag = "TAG:ALPHA_MODE=1\n"
+    assert parse_probe("${cover}${first}${second}${audio}${file}", .None).alpha == .None
+    assert parse_probe("${cover}${first}${tag}${second}${audio}${file}", .Some(3)).alpha == .Vp8
+    assert parse_probe("${cover}${second}${file}", .None).alpha == .Vp9
+    assert parse_probe("${first}TAG:alpha_mode=0\n${file}", .None).alpha == .None
+    assert parse_probe("${first}${tag}format_name=avi\n", .None).alpha == .None
+    assert parse_probe("${first}${file}${tag}", .None).alpha == .None
+    assert parse_probe("${second}${file}".replace("vp9", "av1"), .None).alpha == .None
+}
+
+test "WebM alpha: pin the first video input and preserve alpha on a deep canvas" {
+    let spec = SourceSpec { input: clips(["clip.bin"], false), video: .Some(PAGE), audio: true }
+    let canvas = PAGE
+    canvas.deep = true
+    for (codec, name) in [("vp8", "libvpx"), ("vp9", "libvpx-vp9")] {
+        let text = "index=0\ncodec_name=${codec}\ncodec_type=video\nwidth=${canvas.width}\nheight=${canvas.height}\npix_fmt=yuv420p10le\ncolor_range=tv\ncolor_space=bt709\ncolor_transfer=bt709\ncolor_primaries=bt709\nDISPOSITION:attached_pic=0\nTAG:alpha_mode=1\nformat_name=matroska,webm\n"
+        let found = parse_probe(text, .None)
+        let look = picture_of(found, canvas, .Missing)
+        assert found.download == .None && found.tight == .Some(.P010)
+        let .Some(signal) = look.deep else { assert false; return }
+        assert signal.tight.is_none()
+        let args = decode_args(spec, 0, Span { at_us: 0 }, true, true, 2, look)?
+        let inputs = 0u64
+        let pins = 0u64
+        for i in 0..args.len() {
+            if args[i] == "-i" { inputs += 1 }
+            if args[i] == "-c:V:0" {
+                assert inputs == 0 && args[i + 1] == name
+                pins += 1
+            }
+        }
+        assert inputs == 2 && pins == 1 && args.contains("rawvideo") && args.contains("-xerror")
+        let sound = decode_args(spec, 0, Span { at_us: 0 }, false, true, 2, look)?
+        assert !sound.contains("-c:V:0") && !sound.contains(name) && !sound.contains("-xerror")
+    }
+}

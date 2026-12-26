@@ -93,6 +93,7 @@ priv fn cli_install_phrases() -> Vec<(str, str)> {
         ("FFmpeg lists all the media components checked here",
             "FFmpeg enumera todos los componentes multimedia comprobados aquí"),
         ("video file playback", "reproducción de archivos de vídeo"),
+        ("WebM transparency", "transparencia de WebM"),
         ("audio file playback", "reproducción de archivos de audio"),
         ("a language file cannot be used: {a}",
             "no se puede usar un archivo de idioma: {a}"),

@@ -202,6 +202,7 @@ priv fn clip_inputs(mut args: Vec<str>, clip: Clip, span: Span, video: bool, aud
         let len: Option<u64> = .None
         if span.len_us is .Some(us) { len = .Some(us + span.lead_us) }
         if decoder != .Software { hardware_input(mut args, decoder, look.download)? }
+        alpha_input(mut args, look.alpha, decoder)?
         if decoder != .Software || look.turn != .Auto { args.push("-noautorotate") }
         // The same for the shift, which the probe rounds.
         let shift = if span.shift_us > 10 { span.shift_us - 10 } else { 0 }
@@ -218,6 +219,12 @@ priv fn clip_inputs(mut args: Vec<str>, clip: Clip, span: Span, video: bool, aud
     0
 }
 
+priv fn decode_options(mut args: Vec<str>, spec: SourceSpec, video: bool, hardware: bool, alpha: WebmAlpha) fails { SourceError } {
+    let tagged = video && alpha != .None
+    if (hardware || tagged) && (!video || !(spec.input is .Clips { .. })) { fail SourceError.InvalidSpec }
+    if spec.require_video || hardware || tagged { args.push("-xerror") }
+}
+
 /// FFmpeg options for one run. `video` and `audio` say which streams this run decodes, and
 /// `channels` how many of a discrete source's channels.
 priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio: bool, channels: u64 = 2, look: Picture = Picture {}, listed: bool = false, decoder: VideoDecoder = .Software) -> Vec<str> fails { SourceError } {
@@ -228,8 +235,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
     // The description of the first picture is wanted, not a line twice a second.
     if described { args.push("-nostats") }
     let hardware = decoder != .Software
-    if hardware && (!video || !(spec.input is .Clips { .. })) { fail SourceError.InvalidSpec }
-    if spec.require_video || hardware { args.push("-xerror") }
+    decode_options(mut args, spec, video, hardware, look.alpha)?
     let audio_input = 0u64
     match spec.input {
         .Clips { clips, .. } => {
@@ -299,10 +305,10 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
 }
 
 priv fn probe_args(clip: Clip, hardware: bool = false) -> Vec<str> {
-    let extra = if hardware { ":stream=profile,codec_tag:stream_disposition=dependent,still_image,multilayer:stream_tags=alpha_mode:stream_side_data=side_data_type:format=nb_stream_groups:format_tags=major_brand" } else { "" }
+    let extra = if hardware { ":stream=profile,codec_tag:stream_disposition=dependent,still_image,multilayer:stream_side_data=side_data_type:format=nb_stream_groups:format_tags=major_brand" } else { "" }
     [
         "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone(),
-        "-show_entries", "stream=index,codec_name,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE:stream_side_data=displaymatrix:format=start_time,duration,format_name${extra}",
+        "-show_entries", "stream=index,codec_name,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE,alpha_mode,ALPHA_MODE:stream_side_data=displaymatrix:format=start_time,duration,format_name${extra}",
         "-of", "default=nw=1", "file:${clip.path}",
     ]
 }
@@ -317,7 +323,7 @@ priv const PROBE_END: str = "1000000000"
 priv fn watch_args(clip: Clip, from_us: u64) -> Vec<str> {
     let args: Vec<str> = ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone()]
     if from_us > 0 { pair(mut args, "-read_intervals", "${seconds(from_us)}%${PROBE_END}") }
-    pair(mut args, "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time:stream=index,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE:stream_side_data=displaymatrix:format=start_time,size,format_name")
+    pair(mut args, "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time:stream=index,codec_name,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE,alpha_mode,ALPHA_MODE:stream_side_data=displaymatrix:format=start_time,size,format_name")
     pair(mut args, "-of", "default=nw=1")
     args.push("file:${clip.path}")
     args
@@ -348,6 +354,7 @@ pub fn inspect_clip(path: str) -> freemix.codec.MediaProbe needs { std.sys.Proce
 
 @derive(Copy, Eq, Show)
 priv struct Streams {
+    alpha: WebmAlpha = .None
     download: Download = .None
     video: bool = false
     audio: bool = false
@@ -555,6 +562,7 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
         }
     }
     verify_download(mut out, text)
+    out.alpha = webm_alpha(text, out.video_index)
     if out.video && out.video_start_us is .Some(at) && at > out.start_us && at - out.start_us <= MAX_SHIFT_US {
         out.shift_us = (at - out.start_us).to_u64()
     }

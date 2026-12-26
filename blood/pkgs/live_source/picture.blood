@@ -96,6 +96,7 @@ priv fn deinterlacer_of(text: str) -> Deinterlacer {
 /// What one run does to the stored picture before anything else.
 @derive(Copy, Eq, Show)
 priv struct Picture {
+    alpha: WebmAlpha = .None
     download: Download = .None
     turn: Turn = .Auto
     fields: Fields = .Whole
@@ -137,7 +138,7 @@ priv fn doubled(c: Canvas, file: Option<freemix.types.FrameRate>) -> bool {
 priv fn picture_of(found: Streams, c: Canvas, tool: Deinterlacer) -> Picture {
     // FFmpeg's own turn would come first and spoil the fields.
     let fields: Fields = if found.turn == .Auto && found.turned { .Whole } else { found.fields }
-    Picture { download: found.download, turn: found.turn, fields, deinterlacer: tool, both: doubled(c, found.frame_rate),
+    Picture { download: found.download, alpha: found.alpha, turn: found.turn, fields, deinterlacer: tool, both: doubled(c, found.frame_rate),
         deep: if c.deep { deep_of(found, c) } else { .None },
         rgba: if c.deep { found.rgba } else { .None } }
 }
@@ -145,7 +146,7 @@ priv fn picture_of(found: Streams, c: Canvas, tool: Deinterlacer) -> Picture {
 /// What the pipe carries: no more than the stream has, unless the bars around the picture need alpha.
 priv fn deep_of(found: Streams, c: Canvas) -> Option<freemix.video.DeepSignal> {
     let .Some(signal) = found.deep else { return .None }
-    if fills(found, c) { signal.tight = found.tight }
+    if found.alpha == .None && fills(found, c) { signal.tight = found.tight }
     .Some(signal)
 }
 

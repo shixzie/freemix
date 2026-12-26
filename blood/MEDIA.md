@@ -57,7 +57,7 @@ Tests generate synthetic clips with numbered pictures and timed sound.
 | --- | --- |
 | MP4, Matroska | H.264, HEVC |
 | Matroska, WebM | VP9, AV1 |
-| WebM | VP8 |
+| WebM | VP8 and VP9 including tagged alpha |
 | QuickTime MOV | H.264, ProRes including 4444 alpha, DNxHR HQ |
 | QuickTime MOV texture codecs | HAP, HAP Alpha and HAP Q (raw or Snappy), legacy raw DXT5 DXV |
 | Packaged M4V, 3GP | H.264 and MPEG-4 Part 2 respectively, each with AAC |
@@ -78,6 +78,13 @@ AVI files with MP3 can hold the first picture for more than one frame.
 Playback follows the file timestamps, including when seeking into that
 hold. AVI, GIF and APNG seeks may decode up to five seconds of earlier material.
 Allow time for this before a live cut.
+
+For local WebM and Matroska video with `alpha_mode=1`, FreeMix selects
+FFmpeg's `libvpx` decoder for VP8 and `libvpx-vp9` for VP9. Check that the
+matching decoder appears in `ffmpeg -decoders`. The default decoders can
+silently discard transparency. A missing decoder fails playback; for
+untagged files FreeMix keeps the usual decoder selection. Verify the
+translucent edges on a contrasting background before going live.
 
 On a deep canvas, the source preserves explicit Rec.709, sRGB, linear and
 gamma 2.2 transfer tags for eight-bit planar YUV with BT.709 primaries and

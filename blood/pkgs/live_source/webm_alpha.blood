@@ -1,0 +1,34 @@
+namespace freemix.live_source
+
+// The ordinary VP8 and VP9 decoders report yuv420p even when WebM
+// carries a separate alpha plane in BlockAdditional. Only the selected
+// non-cover video track can request a different software decoder.
+@derive(Copy, Eq, Show)
+priv enum WebmAlpha { None, Vp8, Vp9 }
+
+priv fn webm_alpha(text: str, index: Option<u64>) -> WebmAlpha {
+    let .Some(n) = index else { return .None }
+    if !text.contains("TAG:alpha_mode=") && !text.contains("TAG:ALPHA_MODE=") { return .None }
+    let selected = false
+    let codec = WebmAlpha.None
+    let tagged = false
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("format_name=") {
+            if line == "format_name=matroska,webm" && tagged { return codec }
+            return .None
+        }
+        if line.starts_with("index=") { selected = line == "index=${n}" }
+        if !selected { continue }
+        if line == "codec_name=vp8" { codec = .Vp8 }
+        if line == "codec_name=vp9" { codec = .Vp9 }
+        if line == "TAG:alpha_mode=1" || line == "TAG:ALPHA_MODE=1" { tagged = true }
+    }
+    .None
+}
+
+priv fn alpha_input(mut args: Vec<str>, alpha: WebmAlpha, decoder: VideoDecoder) fails { SourceError } {
+    if alpha == .None { return }
+    if decoder != .Software { fail SourceError.NotSupported }
+    pair(mut args, "-c:V:0", if alpha == .Vp8 { "libvpx" } else { "libvpx-vp9" })
+}

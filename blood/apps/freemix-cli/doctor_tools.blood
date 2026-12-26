@@ -53,7 +53,7 @@ priv fn doctor_older(a: (u64, u64), b: (u64, u64)) -> bool { a.0 < b.0 || (a.0 =
 
 /// What the daemon asks of FFmpeg: a listing, a name in it, and what needs it.
 /// The first ones are needed by every show with media, the others by one feature.
-priv const DOCTOR_CODECS: [(str, str, str); 86] = [
+priv const DOCTOR_CODECS: [(str, str, str); 88] = [
     ("-encoders", "libx264", ""), ("-encoders", "aac", ""), ("-encoders", "rawvideo", ""), ("-encoders", "pcm_s16le", ""), ("-encoders", "pcm_f32le", ""),
     ("-decoders", "h264", ""), ("-decoders", "aac", ""), ("-decoders", "png", ""), ("-decoders", "mjpeg", ""), ("-decoders", "rawvideo", ""), ("-decoders", "pcm_s16le", ""), ("-decoders", "pcm_f32le", ""),
     ("-muxers", "mp4", ""), ("-muxers", "matroska", ""), ("-muxers", "wav", ""), ("-muxers", "mpegts", ""), ("-muxers", "flv", ""), ("-muxers", "hls", ""), ("-muxers", "segment", ""), ("-muxers", "rawvideo", ""), ("-muxers", "f32le", ""), ("-muxers", "s16le", ""),
@@ -65,6 +65,7 @@ priv const DOCTOR_CODECS: [(str, str, str); 86] = [
     ("-decoders", "hevc", "H.265 files and streams"), ("-encoders", "libx265", "H.265 recording"),
     ("-decoders", "mpeg2video", "DVD discs and broadcast streams"), ("-demuxers", "mpeg", "DVD discs and broadcast streams"), ("-decoders", "prores", "ProRes files"),
     ("-decoders", "av1,libdav1d,libaom-av1", "video file playback"), ("-decoders", "vp9,libvpx-vp9", "video file playback"),
+    ("-decoders", "libvpx", "WebM transparency"), ("-decoders", "libvpx-vp9", "WebM transparency"),
     ("-decoders", "dnxhd", "video file playback"), ("-decoders", "mpeg4", "video file playback"), ("-decoders", "dvvideo", "video file playback"),
     ("-demuxers", "avi", "video file playback"), ("-demuxers", "mxf", "video file playback"), ("-demuxers", "asf", "video file playback"),
     ("-decoders", "alac", "audio file playback"), ("-decoders", "flac", "audio file playback"), ("-decoders", "mp3,mp3float", "audio file playback"),

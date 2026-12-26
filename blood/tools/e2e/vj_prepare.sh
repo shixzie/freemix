@@ -34,10 +34,10 @@ def encode(name, encoder, rate, count, width, base):
         input=raw, check=True, timeout=15)
     return path
 
-def decode(path, count):
+def decode(path, count, decoder=()):
     # Independent decode for square-pixel 16:9 fixtures. No deck or probe
     # output supplies an index, duration or reference pixel.
-    raw = run([ffmpeg,'-nostdin','-v','error','-xerror','-i',str(path),'-map','0:v:0',
+    raw = run([ffmpeg,'-nostdin','-v','error','-xerror',*decoder,'-i',str(path),'-map','0:v:0',
                '-vf','fps=30000/1001:start_time=0,scale=320:180,format=rgba',
                '-threads','1','-fps_mode','passthrough','-f','rawvideo','pipe:1'],
               stdout=-1, check=True, timeout=15).stdout
@@ -46,10 +46,37 @@ def decode(path, count):
     assert len(set(pictures)) >= 4
     return path,pictures
 
+def alpha_webm(name, rgb):
+    path = work/name
+    pixels = b''.join(bytes((*rgb, opacity))*320*60
+                      for i in range(12) for opacity in (0, 36 + 12*i, 255))
+    run([ffmpeg,'-nostdin','-v','error','-f','rawvideo','-pix_fmt','rgba','-s','320x180',
+         '-framerate','30000/1001','-i','pipe:0','-threads','1','-c:v','libvpx-vp9',
+         '-auto-alt-ref','0','-lossless','1','-pix_fmt','yuva420p',path],
+        input=pixels, check=True, timeout=15)
+    clip = decode(path,12,('-c:v','libvpx-vp9'))
+    for i, frame in enumerate(clip[1]):
+        assert frame == b''.join(frame[k:k+4]*(320*60) for k in range(0,size,size//3))
+        for y, expected in zip((30,90,150),(0,36+12*i,255)):
+            assert abs(frame[4*(y*320+160)+3]-expected) <= 2
+    return clip
+
 def probe(*args):
     return run([binary,'prepare',*args], capture_output=True, timeout=40)
 
-def compare(a, b):
+def alpha_mix(x,y,weight):
+    # Each deck composites onto transparent black before the crossfade.
+    def premul(p):
+        return [(c*p[3]+127)//255 for c in p[:3]]+[p[3]]
+    def straight(p):
+        a = p[3]
+        return bytes([(c*255+a//2)//a for c in p[:3]]+[a]) if a else bytes(4)
+    a,b = straight(premul(x)),straight(premul(y))
+    if weight == 0: return a
+    if weight == 16: return b
+    return straight([(u*(16-weight)+v*weight+8)//16 for u,v in zip(premul(a),premul(b))])
+
+def compare(a, b, bands=False):
     left, aa = a
     right, bb = b
     r = probe(left,right)
@@ -58,7 +85,11 @@ def compare(a, b):
         ia = (t if t<12 else 3+t-12)%len(aa)
         ib = (-1-t)%len(bb)
         weight = t if t<16 else max(8,32-t) if t<48 else 0
-        want = bytes(((16-weight)*x+weight*y+8)//16 for x,y in zip(aa[ia],bb[ib]))
+        if bands:
+            want = b''.join(alpha_mix(aa[ia][k:k+4],bb[ib][k:k+4],weight)*(320*60)
+                            for k in range(0,size,size//3))
+        else:
+            want = bytes(((16-weight)*x+weight*y+8)//16 for x,y in zip(aa[ia],bb[ib]))
         got = r.stdout[t*size:(t+1)*size]
         if got!=want:
             i=next(i for i in range(size) if got[i]!=want[i])
@@ -72,6 +103,8 @@ c=decode(encode('C.mov','prores_ks','25',10,320,95),12)
 compare(a,b)
 compare(c,a)
 compare(b,c)
+alpha=alpha_webm('alpha.webm',(230,40,16))
+compare(alpha,alpha_webm('cool.webm',(16,200,240)),bands=True)
 compare(decode(encode('min.mp4','libx264','30000/1001',4,160,10),4),
         decode(encode('max.mp4','libx264','30000/1001',90,160,110),90))
 
@@ -88,14 +121,14 @@ for bad in [too_big,link,'https://example.invalid/media.mp4',work/'x-%04d.png',w
     assert r.returncode==1 and not r.stdout and r.stderr, (bad,r.returncode,len(r.stdout))
     print('PASS refused',Path(bad).name,r.stderr.decode().strip())
 
-# Only these two invocations see the wrapper. B's decoder starts after A
+# Only these fault tests see the wrapper. B's decoder starts after A
 # has been cached, so the injection point needs no sleeps or file polling.
 def fault(mode, expected):
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         root = Path(tmp).resolve()
         left, right = root/'left.mp4', root/'right.webm'
         shutil.copyfile(a[0], left)
-        shutil.copyfile(b[0], right)
+        shutil.copyfile(alpha[0] if mode == 'missing' else b[0], right)
         original = left.stat()
         if mode == 'replace':
             shutil.copy2(left, root/'replacement.mp4')
@@ -109,11 +142,14 @@ if '-i' in args and args[args.index('-i')+1] == 'file:' + str(root/'right.webm')
     signal.alarm(25)
     if {mode!r} == 'replace':
         os.replace(root/'replacement.mp4', root/'left.mp4')
-    else:
+    elif {mode!r} == 'stall':
         # Make progress once, then leave the pipe open. The collection
         # deadline now precedes the reader's inactivity deadline.
         sys.stdout.buffer.write(bytes({size}))
         sys.stdout.buffer.flush()
+    if {mode!r} == 'missing':
+        assert args[args.index('-c:V:0')+1] == 'libvpx-vp9'
+        args[args.index('-c:V:0')+1] = 'missing_vp9_decoder'
     with (root/'decoder.pid').open('x') as f:
         print(os.getpid(), file=f)
     if {mode!r} == 'stall':
@@ -127,7 +163,8 @@ os.execv({ffmpeg!r}, [{ffmpeg!r}, *args])
         try:
             r = run([binary,'prepare',left,right], env=env, capture_output=True, timeout=20)
             assert marker.is_file(), (mode, r.stderr)
-            assert r.returncode == 1 and not r.stdout and r.stderr == expected+b'\n', (
+            assert r.returncode == 1 and not r.stdout and r.stderr.startswith(expected) and (
+                mode == 'missing' or r.stderr == expected+b'\n'), (
                 mode, r.returncode, len(r.stdout), r.stderr)
             assert os.path.samestat(original, left.stat()) == (mode != 'replace')
         finally:
@@ -144,5 +181,6 @@ os.execv({ffmpeg!r}, [{ffmpeg!r}, *args])
         print('PASS',mode,'stdout=0 decoder gone:',expected.decode())
 
 fault('replace', b'first clip changed while preparing pair')
+fault('missing', b'unexpected MOV state SourceState.Failed')
 fault('stall', b'MOV decode timed out')
 PY
