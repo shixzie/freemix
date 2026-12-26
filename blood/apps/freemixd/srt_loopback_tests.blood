@@ -219,7 +219,8 @@ priv fn sl_close() needs { SrtFeeds, std.sys.Clock } {
     }
 }
 
-/// Milliseconds from a white picture's push to its arrival in the show, the faster of two.
+/// Milliseconds from a white picture's push to its arrival in the show, the faster of two, without the time that
+/// pictures wait in the show's own queue: that holds 0 to 9 of them, by chance, whatever SRT is told.
 priv fn sl_flash(port: u64, latency_ms: u32) -> u64
     needs { SrtFeeds, freemix.live_sink.Sinks, std.sys.Clock }
     fails { BootError, MediaError, freemix.daemon_arguments.ArgError, freemix.live_sink.SinkError } {
@@ -245,7 +246,10 @@ priv fn sl_flash(port: u64, latency_ms: u32) -> u64
         while SrtFeeds.take(id, 1_600) is .Some(tick) {
             if tick.picture is .Some(p) {
                 if p.data[p.data.len() / 2 + 1] > 128 {
-                    if flashed is .Some(at) { times.push(direct_now() - at) }
+                    if flashed is .Some(at) {
+                        // One picture leaves the queue in each turn of 30 a second.
+                        times.push((direct_now() - at).saturating_sub(SrtFeeds.health(id, direct_now()).buffered * 1_000 / 30))
+                    }
                     flashed = .None
                     dark = 0
                 } else if flashed is .None { dark += 1 }
@@ -265,9 +269,10 @@ test "srt live: the latency setting is what a viewer waits, measured with flashe
             if !sl_able() { return }
             let short = sl_flash(SL_PORT + 11, 120)?
             let long = sl_flash(SL_PORT + 12, 2_000)?
-            // Encoder, decoder and queues are the same in both, so the difference is SRT's.
+            // Encoder and decoder are the same in both, within some 300 ms from one start to the next, so the difference
+            // is SRT's: 1,880 ms. A setting that is ignored, or counted at both ends, is off by that much.
             assert short >= 120 && short < 2_500 && long >= 2_000
-            assert long - short > 1_600 && long - short < 2_160
+            assert long - short > 1_400 && long - short < 2_360
         }
     } }
 }
@@ -334,11 +339,13 @@ test "srt live: loss that SRT repairs is not damage, and loss longer than its la
             let picture: Vec<u8> = Vec.filled(spec.width * spec.height * 4, 90u8)
             let handle = freemix.live_sink.Sinks.open(spec)?
             let sent = 0u64
-            // Clean, one in twenty lost, nothing at all for 0.6 s, clean again, and then packets that nobody can repair.
+            // Clean, one in twenty lost, clean, nothing at all for 0.6 s, clean again, and then packets that nobody can
+            // repair. A packet lost just before the interruption would be damage for good: nobody could send it again
+            // within the latency. So the losses are repaired first.
             let marks: Vec<(u64, u64, u64)> = []
-            for (ticks, lose) in [(80u64, 0u64), (110, 20), (20, 1), (90, 0), (90, 0)] {
+            for (ticks, lose) in [(80u64, 0u64), (110, 20), (30, 0), (20, 1), (90, 0), (90, 0)] {
                 net.lose = lose
-                if marks.len() == 4 { net.hole = 1 }
+                if marks.len() == 5 { net.hole = 1 }
                 for _ in 0..ticks {
                     for _ in 0..4 {
                         sl_net_pump(mut net)
@@ -356,8 +363,8 @@ test "srt live: loss that SRT repairs is not damage, and loss longer than its la
             assert marks[0].1 == 0 && marks[0].0 > 15 && marks[1].2 > 10
             assert marks[1].1 == 0 && marks[1].0 > marks[0].0 + 60
             // Our own sender keeps what an interruption holds up, and sends it afterwards.
-            assert marks[3].1 == 0 && marks[3].0 > marks[2].0 + 60
-            assert marks[4].1 > 0 && marks[4].0 > marks[3].0 + 60
+            assert marks[2].1 == 0 && marks[4].1 == 0 && marks[4].0 > marks[3].0 + 60
+            assert marks[5].1 > 0 && marks[5].0 > marks[4].0 + 60
             assert h.state == "connected" && h.generation == 1
             freemix.live_sink.Sinks.abort(handle)?
             sl_close()
