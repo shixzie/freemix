@@ -4,6 +4,12 @@ Package {
     entry: "freemix_av_probe.main"
     ffi: Ffi {}
     deps: [
+        Dep { name: "freemix.install" }
+        Dep { name: "freemix.process", allow_ffi: true }
+        Dep { name: "freemix.engine" }
+        Dep { name: "freemix.live_video", allow_ffi: true }
+        Dep { name: "freemix.model" }
+        Dep { name: "freemix.types" }
         Dep { name: "freemix.av", allow_ffi: true }
         Dep { name: "freemix.network", caps: [.Fs] }
         Dep { name: "freemix.guest_media", allow_ffi: true, caps: [.Fs] }

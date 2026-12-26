@@ -7,6 +7,7 @@ Package {
         Dep { name: "freemix.av", allow_ffi: true }
         Dep { name: "freemix.network", caps: [.Fs] }
         Dep { name: "freemix.guest" }
+        Dep { name: "freemix.install" }
         Dep { name: "freemix.process", allow_ffi: true }
     ]
     test_deps: [

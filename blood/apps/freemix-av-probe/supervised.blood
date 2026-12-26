@@ -1,0 +1,54 @@
+namespace freemix_av_probe
+
+priv fn verify_draws(mut r: Loopback, frames: [freemix.guest_media.VtWorkerFrame],
+    replies: [freemix.guest_media.VtWorkerResult]) -> Option<str> needs { std.sys.Stdio } {
+    let rows = ""
+    if replies.len() != frames.len() { return .None }
+    let valid = true
+    for i in 0..replies.len() {
+        match replies[i] {
+            .Full { draw_ms } => {
+                std.sys.Stdio.eprintln("worker full at draw ${draw_ms}")
+                valid = false
+            }
+            .Packet { draw_ms, codec_ms, keyframe, bytes } => {
+                let before = r.count
+                let matched = round_trip(mut r, draw_ms, keyframe, bytes)
+                std.sys.Stdio.eprintln("reply ${i}: draw=${draw_ms} codec=${codec_ms} IDR=${keyframe} bytes=${bytes.len()} RTP=${matched}")
+                if !matched || draw_ms != draw_pts(i) || codec_ms != i * 1000 / 30 || keyframe != frames[i].force { valid = false }
+                rows.push("${i} ${draw_ms} ${codec_ms} ${keyframe} ${bytes.len()} ${r.count - before}\n")
+            }
+        }
+    }
+    if valid { .Some(rows) } else { .None }
+}
+
+// Four prepared draws, one isolated hardware generation. Save the actual
+// input alongside the RTP reconstruction for independent colour checks.
+priv fn managed_capture(home: freemix.install.Installation, dir: str) -> u8
+    needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    for name in ["i420", "h264", "rtp", "packets"] {
+        if std.sys.Fs.exists("${dir}/managed.${name}")? { return 2 }
+    }
+    let frames: Vec<freemix.guest_media.VtWorkerFrame> = []
+    let reference: Vec<u8> = []
+    for i in 0..4 {
+        let .Some(pixels) = managed_frame(i) else { return 3 }
+        reference.push_bytes(pixels)
+        frames.push(freemix.guest_media.VtWorkerFrame { draw_ms: draw_pts(i), force: i == 0 || i == 2, pixels: move pixels })
+    }
+    std.sys.Fs.write_atomic("${dir}/managed.i420", reference)?
+    let replies = freemix.guest_media.vt_worker_encode(home, frames) catch {
+        freemix.guest_media.VtWorkerFault.Timeout => { std.sys.Stdio.eprintln("worker deadline"); return 4 }
+        freemix.guest_media.VtWorkerFault.Protocol => { std.sys.Stdio.eprintln("invalid worker response"); return 4 }
+        _ => { std.sys.Stdio.eprintln("worker unavailable or failed"); return 4 }
+    }
+    let r = loopback()
+    let .Some(rows) = verify_draws(mut r, frames, replies) else { return 4 }
+    std.sys.Fs.write_atomic("${dir}/managed.h264", r.stream)?
+    std.sys.Fs.write_atomic("${dir}/managed.rtp", r.wire)?
+    std.sys.Fs.write_atomic("${dir}/managed.packets", std.bytes.of_str(rows))?
+    std.sys.Stdio.eprintln("managed Program frames=${r.markers} RTP packets=${r.count} largest=${r.largest}")
+    0
+}

@@ -809,6 +809,27 @@ were outstanding. The median time from starting a write to receiving the
 packet was 36.0 ms and the 95th percentile was 45.2 ms. This checks the
 local pipes and codec. Live guest delivery and saturation remain open.
 
+For the managed Program test, put the probe and worker beside each other
+in a protected directory. Use a new `MANAGED_OUT` for each test.
+
+```sh
+python3 tools/av_managed.py "$DB/freemix-av-probe" "$MANAGED_OUT"
+python3 tools/av_supervision.py "$DB/freemix-av-probe"
+```
+
+The first command renders four ordinal patterns on Program and converts
+opaque full-range Rec.709 to limited-range left-sited I420. The worker uses
+VideoToolbox through libavcodec. On the M5, an unpaced burst filled the
+queue on draw four. Pacing the prepared frames at 30 fps yielded four
+decoded ordinals, IDRs 0 and 2 and 17 RTP packets (largest 1,192 bytes).
+Independent software decode found mean absolute errors below two codes
+per plane per picture. This short offline test gives no sustained rate.
+
+The second command copies the probe into disposable directories with
+stand-in workers that ignore termination requests. It checks refusal of a
+bad header and deadlines for missing Ready and blocked input, verifies
+that the child is gone and requires no encoded files to be published.
+
 ## 3.5 PTZ
 
 Row: IN-028.

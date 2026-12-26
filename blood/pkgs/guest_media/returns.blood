@@ -98,7 +98,13 @@ pub struct ReturnViewer {
     pub term: u64
 }
 
+/// Output of the renderer, independent of the viewer's permissions and codec.
+@derive(Copy, Eq, Show)
+pub enum ReturnProvenance { Unknown, ManagedProgram709FullRgba8 }
+
 pub struct ReturnDrawn {
+    /// Only an unscaled progressive main Program from the managed writer qualifies.
+    pub provenance: ReturnProvenance = .Unknown
     pub source: freemix.guest.ReturnVideoSelection
     /// On the daemon's clock.
     pub at_ms: u64

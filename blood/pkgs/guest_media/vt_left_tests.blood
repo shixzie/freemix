@@ -1,0 +1,101 @@
+namespace freemix.guest_media
+
+priv fn left_fixture() -> ReturnDrawn {
+    ReturnDrawn { source: .Program, provenance: .ManagedProgram709FullRgba8, at_ms: 1, width: 1280, height: 720,
+        rgba: Vec.filled(1280 * 720 * 4, 255u8), viewers: [] }
+}
+
+test "VT left: reject untrusted or nonopaque input before conversion" {
+    let d = left_fixture()
+    d.provenance = .Unknown
+    assert vt_left_i420(d) is .None
+    d.provenance = .ManagedProgram709FullRgba8
+    d.source = .Preview
+    assert vt_left_i420(d) is .None
+    d.source = .Program
+    d.clear = true
+    assert vt_left_i420(d) is .None
+    d.clear = false
+    d.width = 720
+    d.height = 1280
+    assert vt_left_i420(d) is .None
+    d.width = 1280
+    assert vt_left_i420(d) is .None
+    d.height = 720
+    for (at, alpha) in [(3u64, 0u8), (1_843_203, 128), (3_686_399, 254)] {
+        d.rgba[at] = alpha
+        assert vt_left_i420(d) is .None
+        d.rgba[at] = 255
+    }
+    d.rgba.push(255)
+    assert vt_left_i420(d) is .None
+    d.rgba.truncate(3_686_399)
+    assert vt_left_i420(d) is .None
+}
+
+/// Independent reference: normalize first, convert each pixel to signed
+/// colour differences, then integrate those differences over the footprint.
+priv fn left_reference(p: [u8], i: u64) -> (f64, f64, f64) {
+    let r = p[i * 4].to_f64() / 255.0
+    let g = p[i * 4 + 1].to_f64() / 255.0
+    let b = p[i * 4 + 2].to_f64() / 255.0
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    (16.0 + 219.0 * y, (b - y) / 1.8556, (r - y) / 1.5748)
+}
+
+// A half code plus enough to absorb double-precision noise at an exact tie.
+priv fn left_near(code: u8, ref: f64) -> bool { (code.to_f64() - ref).abs() <= 0.500000001 }
+
+test "VT left: complete planes against floating point, bars, greys, endpoints and half codes" {
+    let d = left_fixture()
+    let bars: [(u8, u8, u8); 10] = [(0,0,0), (255,255,255), (255,0,0), (0,255,0), (0,0,255), (0,255,255), (255,0,255), (255,255,0), (10,51,54), (245,204,201)]
+    for i in 0..921600u64 {
+        let x = i % 1280
+        let grey = (x / 5).to_u8()
+        let (r, g, b) = if i < 2560 { bars[x / 128] } else if i < 5120 { (grey, grey, grey) } else {
+            (((i * 97 + i / 1280) % 256).to_u8(), ((i * 31 + i / 13) % 256).to_u8(), ((i * 7 + i / 11) % 256).to_u8())
+        }
+        d.rgba[i * 4] = r
+        d.rgba[i * 4 + 1] = g
+        d.rgba[i * 4 + 2] = b
+    }
+    let .Some(out) = vt_left_i420(d) else { assert false; return }
+    assert out.len() == 1_382_400 && out[0] == 16 && out[128] == 235
+    assert out[1024] == 53 && out[1152] == 199
+    assert out[921600 + 288] == 240 && out[921600 + 480] == 16
+    assert out[1152000 + 160] == 240 && out[1152000 + 352] == 16
+    for i in 0..921600u64 { assert left_near(out[i], left_reference(d.rgba, i).0) }
+    for c in 0..230400u64 {
+        let x = 2 * (c % 640)
+        let (u, v) = (0.0f64, 0.0f64)
+        for dy in 0..2u64 { for dx in 0..3u64 {
+            let col = if x + dx == 0 { 0u64 } else { x + dx - 1 }
+            let sample = left_reference(d.rgba, (2 * (c / 640) + dy) * 1280 + col)
+            let weight = if dx == 1 { 0.25f64 } else { 0.125f64 }
+            u += weight * sample.1
+            v += weight * sample.2
+        } }
+        assert left_near(out[921600 + c], 128.0 + 224.0 * u) && left_near(out[1152000 + c], 128.0 + 224.0 * v)
+        if c >= 640 && c < 1280 { assert out[921600 + c] == 128 && out[1152000 + c] == 128 }
+    }
+}
+
+test "VT left: even and odd impulses, alternating edges, border extension and vertical phase" {
+    let d = left_fixture()
+    for y in 0..6u64 { for x in 0..1280u64 {
+        let i = (y * 1280 + x) * 4
+        let mark = if y < 2 { x == 0 || x == 20 || x == 41 || x == 1279 } else if y < 4 { x % 2 == 0 } else { y == 4 }
+        d.rgba[i] = 0
+        d.rgba[i + 1] = 0
+        d.rgba[i + 2] = if mark { 255 } else { 0 }
+    } }
+    let .Some(out) = vt_left_i420(d) else { assert false; return }
+    let u = out[921600..1152000]
+    assert out[20] == 32 && out[21] == 16 && out[41] == 32
+    assert u[0] == 212 && u[1] == 128 && u[639] == 156
+    assert u[9] == 128 && u[10] == 184 && u[11] == 128
+    assert u[19] == 128 && u[20] == 156 && u[21] == 156 && u[22] == 128
+    assert u[640] == 212
+    for i in 641..1920u64 { assert u[i] == 184 }
+    assert u[1920] == 128
+}

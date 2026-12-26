@@ -1,0 +1,20 @@
+namespace freemix.guest_media
+
+test "draw provenance: ordinary draws default to unknown and the queue keeps each draw's own value" {
+    let desk = ReturnDesk.new()
+    check_draw_queue(desk)
+    ReturnDesk.release(move desk)
+}
+
+priv fn check_draw_queue(desk: ReturnDesk) needs { std.test.Asserts } {
+    provide { GuestReturns.On(desk) } {
+        let managed = rt_drawn(.Program, 1)
+        assert managed.provenance == .Unknown
+        managed.provenance = .ManagedProgram709FullRgba8
+        assert desk.offer(move managed) && desk.offer(rt_drawn(.Program, 2))
+        let first = GuestReturns.next(0)
+        let second = GuestReturns.next(0)
+        assert first is .Some(a) && a.provenance == .ManagedProgram709FullRgba8 && a.at_ms == 1
+        assert second is .Some(b) && b.provenance == .Unknown && b.at_ms == 2
+    }
+}

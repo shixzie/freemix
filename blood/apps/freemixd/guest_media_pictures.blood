@@ -457,6 +457,10 @@ priv fn guest_return_every(show: freemix.types.FrameRate, rate: u64) -> u64 {
     std.num.max((per_s + rate - 1) / std.num.max(rate, 1), 1)
 }
 
+priv fn return_provenance(draw: freemix.live_video.VideoDraw) -> freemix.guest_media.ReturnProvenance {
+    if draw.managed_program_709 { .ManagedProgram709FullRgba8 } else { .Unknown }
+}
+
 /// Draws each source that guests over WebRTC see, for `GuestReturns`, which encodes it once for all of them.
 /// Gives back who is served that way and needs no JPEG.
 priv fn guest_returns_out(mut g: GuestPictures, mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState,
@@ -476,11 +480,12 @@ priv fn guest_returns_out(mut g: GuestPictures, mut cache: freemix.live_video.Ca
         let .Some(bus) = guest_bus(ask.source) else { continue }
         let (width, height) = freemix.guest_media.return_box(ask.long, ask.short, canvas.width, canvas.height)
         cache.swap_rasters(mut g.returns)
-        let drawn = try freemix.live_video.render(mut cache, show, project, frames, bus, width, height)
+        let drawn = try freemix.live_video.render_draw(mut cache, show, project, frames, bus, width, height)
         cache.swap_rasters(mut g.returns)
-        let .Ok(frame) = move drawn else { continue }
+        let .Ok(draw) = move drawn else { continue }
+        let provenance = return_provenance(draw)
         let clear = ask.source is .Input { .. }
-        let _ = GuestPictureQueue.return_offer(freemix.guest_media.ReturnDrawn { source: ask.source, at_ms: now_ms, width, height, rgba: move frame.data, clear, viewers })
+        let _ = GuestPictureQueue.return_offer(freemix.guest_media.ReturnDrawn { source: ask.source, at_ms: now_ms, width, height, rgba: move draw.frame.data, provenance, clear, viewers })
     }
     asked.guests
 }

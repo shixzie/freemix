@@ -211,15 +211,54 @@ priv fn render_on(
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
     request: Option<u64> = .None,
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
+    let draw = draw_on(mut cache, show, project, sources, bus, width, height, request)?
+    move draw.frame
+}
+
+/// Only the successful managed Program writer can mark an output. The
+/// accuracy of individual inputs' colour metadata is a separate concern.
+pub struct VideoDraw {
+    pub frame: freemix.types.RawVideo
+    pub managed_program_709: bool = false
+}
+
+pub fn render_draw(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
+) -> VideoDraw fails { VideoError } {
+    provide { Raster.Cpu, Bands.Inline } { draw_on(mut cache, show, project, sources, bus, width, height, .None)? }
+}
+
+priv fn exact_program_709(bus: Bus, canvas: freemix.types.VideoFormat, frame: freemix.types.RawVideo) -> bool {
+    let f = frame.format
+    bus == .Program && canvas.scan == .Progressive && f.scan == .Progressive && f.dims == canvas.dims &&
+        f.pixel == .Rgba8 && f.color.range == .Full && f.color.primaries == .Rec709 && f.color.transfer == .Rec709 &&
+        frame.data.len() == f.dims.width * f.dims.height * 4
+}
+
+priv fn draw_on(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64, request: Option<u64>,
+) -> VideoDraw needs { Raster, Bands } fails { VideoError } {
     if cache.linear.enabled {
         match (try render_float_on(mut cache, show, project, sources, bus, width, height, live_float())) {
             .Ok(frame) => {
                 cache.linear.pictures = cache.linear.pictures.saturating_add(1)
-                return move frame
+                let managed = exact_program_709(bus, project.settings.video, frame)
+                return VideoDraw { frame: move frame, managed_program_709: managed }
             }
-            .Err(error) => linear_fallback(mut cache.linear, error)?
+            .Err(error) => return ordinary_draw(mut cache, show, project, sources, bus, width, height, .Some(error), .None)?
         }
     }
+    ordinary_draw(mut cache, show, project, sources, bus, width, height, .None, request)?
+}
+
+priv fn ordinary_draw(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64, fallback: Option<VideoError>,
+    request: Option<u64> = .None,
+) -> VideoDraw needs { Raster, Bands } fails { VideoError } {
+    if fallback is .Some(error) { linear_fallback(mut cache.linear, error)? }
     let c = begin(mut cache, show, project, width, height)?
     let .Some(mix) = show.switcher.mix(1) else { fail VideoError.MissingBus }
     let result = match bus {
@@ -245,7 +284,7 @@ priv fn render_on(
         }
     }
     stamp(c, mut result)
-    move result
+    VideoDraw { frame: move result }
 }
 
 priv fn stamp(c: Canvas, mut out: freemix.types.RawVideo) {

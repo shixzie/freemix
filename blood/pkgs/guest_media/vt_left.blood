@@ -1,0 +1,52 @@
+namespace freemix.guest_media
+
+priv const LEFT_WIDTH: u64 = 1280
+priv const LEFT_HEIGHT: u64 = 720
+priv const LEFT_AREA: u64 = LEFT_WIDTH * LEFT_HEIGHT
+
+/// Opt-in only. The managed writer establishes full-range nonlinear Rec.709 RGB,
+/// progressive and unscaled. No compositing, scaling or guessing from the bytes.
+/// Returns limited Rec.709 I420: Y, then Cb, then Cr, without row padding.
+pub fn vt_left_i420(d: ReturnDrawn) -> Option<Vec<u8>> {
+    if d.source != .Program || d.provenance != .ManagedProgram709FullRgba8 || d.clear ||
+        d.width != LEFT_WIDTH || d.height != LEFT_HEIGHT || d.rgba.len() != LEFT_AREA * 4 { return .None }
+    for i in 0..LEFT_AREA { if d.rgba[4 * i + 3] != 255 { return .None } }
+    let out = Vec.zeroed_u8(LEFT_AREA * 3 / 2)
+    left_planes(d.rgba.view_of(), mut out)
+    .Some(move out)
+}
+
+/// Sum of one channel on two lines, weights 1:2:1 about the even column.
+/// At x=0 extend the first pixel. The last centre is x=1278, with a right neighbour.
+@inline(always) @budget(max_heap_allocs: 0)
+priv fn left_sum(p: [u8], prev: u64, here: u64) -> i64 {
+    let below = LEFT_WIDTH * 4
+    p[prev].to_i64() + 2 * p[here].to_i64() + p[here + 4].to_i64() +
+        p[prev + below].to_i64() + 2 * p[here + below].to_i64() + p[here + below + 4].to_i64()
+}
+
+/// Kr=0.2126, Kg=0.7152, Kb=0.0722. Keep the eighths through the matrix.
+/// Bias before dividing so even negative excursions round to nearest, ties up.
+@budget(max_heap_allocs: 0)
+priv fn left_planes(p: [u8], mut out: [u8]) {
+    for i in 0..LEFT_AREA {
+        let at = i * 4
+        let y = 2126 * p[at].to_i64() + 7152 * p[at + 1].to_i64() + 722 * p[at + 2].to_i64()
+        out[i] = (16 + (219 * y + 1_275_000) / 2_550_000).to_u8()
+    }
+    let db = 8i64 * 255 * 9278
+    let dr = 8i64 * 255 * 7874
+    for row in 0..LEFT_HEIGHT / 2 {
+        for col in 0..LEFT_WIDTH / 2 {
+            let at = (row * LEFT_WIDTH + col) * 8
+            let prev = if col == 0 { at } else { at - 4 }
+            let r = left_sum(p, prev, at)
+            let g = left_sum(p, prev + 1, at + 1)
+            let b = left_sum(p, prev + 2, at + 2)
+            let y = 2126 * r + 7152 * g + 722 * b
+            let c = LEFT_AREA + row * (LEFT_WIDTH / 2) + col
+            out[c] = ((128 * db + 112 * (10000 * b - y) + db / 2) / db).to_u8()
+            out[c + LEFT_AREA / 4] = ((128 * dr + 112 * (10000 * r - y) + dr / 2) / dr).to_u8()
+        }
+    }
+}

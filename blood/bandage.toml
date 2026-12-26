@@ -48,7 +48,7 @@ only_from = [
     # Only the isolated worker and its two executable roots provide native GPU and pipe access.
     "freemix.gpu_worker", "freemix_gpu_main", "freemix_gpu_fixture",
     # The isolated VideoToolbox executable polls its input pipe between packets.
-    "freemix_av_worker",
+    "freemix_av_worker", "freemix_av_probe",
     # The test rig supplies the POSIX process layer for its isolated GPU worker.
     "freemix_gpu_rig", "freemix_fx_probe",
     "freemix.process", "freemix.raw_midi", "freemix.live_web", "freemix.discovery", "freemix.live_source",
@@ -69,7 +69,7 @@ reason = "system calls stay in the packages that wrap them"
 to = "freemix.process"
 only_from = [
     "freemix.effects", "freemix_fx_host", "freemix_fx_probe",
-    "freemix_gpu_rig", "freemix.gpu_client",
+    "freemix_gpu_rig", "freemix.gpu_client", "freemix_av_probe",
     # Starts and ends the one confined process of each agent program. No other package of the script engine
     # (freemix.codemode, vendor/psychoscript) may use freemix.process: programs must not reach it.
     "freemix.program_child",
@@ -90,6 +90,7 @@ reason = "only media helpers and apps start programs"
 [[boundary]]
 to = "freemix.engine"
 only_from = [
+    "freemix_av_probe",
     # The GPU rig authors its own isolated Program and Preview scenes.
     "freemix_gpu_rig",
     "freemix.control", "freemix.live_video", "freemix.live_audio", "freemix.live_replay", "freemix.api",

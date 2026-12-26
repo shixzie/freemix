@@ -1,0 +1,266 @@
+namespace freemix.guest_media
+
+/// Trusted local 1280x720 limited-range BT.709 I420, Y then U then V.
+pub struct VtWorkerFrame {
+    pub draw_ms: u64
+    pub force: bool = false
+    pub pixels: Vec<u8>
+}
+
+/// Completion order. A dropped draw may precede an older delayed packet.
+pub enum VtWorkerResult {
+    Full { draw_ms: u64 }
+    Packet { draw_ms: u64, codec_ms: u64, keyframe: bool, bytes: Vec<u8> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VtWorkerFault { Input, Location, Protocol, Timeout, Child }
+
+priv const FMVT_HEAD: u64 = 28
+priv const FMVT_FRAME: u64 = 1_382_400
+priv const FMVT_WINDOW: u64 = 4
+priv const FMVT_TIMEOUT_NS: u64 = 5_000_000_000
+
+@derive(Copy)
+priv struct VtWorkerMark {
+    draw: u64
+    force: bool
+    since: u64
+    codec: u64 = 0
+}
+
+priv struct VtWorkerRun {
+    id: u64
+    opened: u64
+    ready: bool = false
+    first_draw_ns: Option<u64> = .None
+    drain: Option<u64> = .None
+    closed: bool = false
+    ended: bool = false
+    eof: bool = false
+    // The credit for a partial write already lives in replies.
+    replies: Vec<VtWorkerMark> = []
+    packets: Vec<VtWorkerMark> = []
+    accepted: u64 = 0
+    debt: bool = true
+    next: u64 = 0
+    header: Vec<u8> = []
+    sent: u64 = 0
+    reply: Vec<u8> = []
+    received: u64 = 0
+    results: Vec<VtWorkerResult> = []
+}
+
+priv fn fmvt_header(kind: u8, force: bool, size: u32, draw: u64, codec: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(FMVT_HEAD)
+    b.push_str("FMVT")
+    b.push_byte(1)
+    b.push_byte(kind)
+    b.push_u16_le(if force { 1 } else { 0 })
+    b.push_u32_le(size)
+    b.push_u64_le(draw)
+    b.push_u64_le(codec)
+    b.into_vec()
+}
+
+priv fn fmvt_prepare(mut r: VtWorkerRun, frames: [VtWorkerFrame], now: u64) {
+    if !r.ready || r.closed || !r.header.is_empty() { return }
+    if r.next == frames.len() {
+        r.drain = .Some(now)
+        r.header = fmvt_header(2, false, 0, 0, 0)
+        return
+    }
+    if r.replies.len() + r.packets.len() >= FMVT_WINDOW { return }
+    // The four credits bound pipe ownership. The native provider has only
+    // two waiting slots. Pace prepared input at the configured 30 fps while
+    // continuing to collect output and enforce every outstanding deadline.
+    let first = r.first_draw_ns ?? now
+    if now.saturating_sub(first) < r.next * 1_000_000_000 / 30 { return }
+    r.first_draw_ns = .Some(first)
+    // The worker acknowledges each submission immediately. Resolve a forced
+    // submission before deciding the next flag; never wait for its Packet.
+    for mark in r.replies { if mark.force { return } }
+    let draw = frames[r.next].draw_ms
+    let force = r.debt || frames[r.next].force
+    r.replies.push(VtWorkerMark { draw, force, since: now })
+    r.header = fmvt_header(1, force, FMVT_FRAME.to_u32(), draw, 0)
+}
+
+priv fn fmvt_write(mut r: VtWorkerRun, frames: [VtWorkerFrame]) -> bool
+    needs { freemix.process.Processes } fails { freemix.process.ProcError, VtWorkerFault } {
+    if r.header.is_empty() { return false }
+    let total = if r.drain.is_some() { FMVT_HEAD } else { FMVT_HEAD + FMVT_FRAME }
+    let end = if r.sent < FMVT_HEAD { FMVT_HEAD } else { std.num.min(total, r.sent + 65_536) }
+    let step = if r.sent < FMVT_HEAD {
+        freemix.process.Processes.write(r.id, .Stdin, r.header[r.sent..])?
+    } else {
+        freemix.process.Processes.write(r.id, .Stdin, frames[r.next].pixels[r.sent - FMVT_HEAD..end - FMVT_HEAD])?
+    }
+    if step == .Blocked { return false }
+    let .Moved { bytes } = step else { fail VtWorkerFault.Child }
+    if bytes == 0 || bytes > end - r.sent { fail VtWorkerFault.Child }
+    r.sent += bytes
+    if r.sent == total {
+        r.header = []
+        r.sent = 0
+        if r.drain.is_some() {
+            freemix.process.Processes.close(r.id, .Stdin)?
+            r.closed = true
+        } else { r.next += 1 }
+    }
+    true
+}
+
+priv fn fmvt_ack(mut r: VtWorkerRun, draw: u64, full: bool) fails { VtWorkerFault } {
+    if r.replies.len() == 1 && !r.header.is_empty() && r.drain.is_none() { fail VtWorkerFault.Protocol }
+    let .Some(mark) = r.replies.try_remove(0) else { fail VtWorkerFault.Protocol }
+    if draw != mark.draw { fail VtWorkerFault.Protocol }
+    if mark.force { r.debt = full }
+    if full {
+        r.results.push(.Full { draw_ms: draw })
+        return
+    }
+    let accepted = mark
+    accepted.codec = r.accepted * 1000 / 30
+    r.accepted += 1
+    r.packets.push(accepted)
+}
+
+priv fn fmvt_packet(mut r: VtWorkerRun, size: u64, draw: u64, codec: u64, key: bool) -> bool fails { VtWorkerFault } {
+    if size == 0 || size > 524_288 || r.packets.is_empty() { fail VtWorkerFault.Protocol }
+    let mark = r.packets[0]
+    if mark.draw != draw || mark.codec != codec || (mark.force && !key) { fail VtWorkerFault.Protocol }
+    if r.received == FMVT_HEAD {
+        r.reply.push_bytes(Vec.zeroed_u8(size))
+        return false
+    }
+    if r.received != FMVT_HEAD + size || freemix.av.vt_annex_b_units(r.reply[FMVT_HEAD..], key).is_none() {
+        fail VtWorkerFault.Protocol
+    }
+    let _ = r.packets.try_remove(0)
+    let data = std.mem.take(mut r.reply)
+    data.drop_front(FMVT_HEAD)
+    r.results.push(.Packet { draw_ms: draw, codec_ms: codec, keyframe: key, bytes: move data })
+    true
+}
+
+// Check the whole header, including the state and echo, before allocating
+// a payload. Only the final payload byte can retire a packet credit.
+priv fn fmvt_reply(mut r: VtWorkerRun) fails { VtWorkerFault } {
+    let kind = r.reply[5]
+    let key = r.reply[6] == 1
+    let size = std.bytes.load_u32_le(r.reply, 8).to_u64()
+    let draw = std.bytes.load_u64_le(r.reply, 12)
+    let codec = std.bytes.load_u64_le(r.reply, 20)
+    if std.bytes.load_u32_le(r.reply, 0) != 0x54564d46 || r.reply[4] != 1 || r.reply[7] != 0 ||
+        r.reply[6] > 1 || r.ended || (!r.ready && kind != 3) { fail VtWorkerFault.Protocol }
+    if kind != 6 && (size != 0 || key || codec != 0) { fail VtWorkerFault.Protocol }
+    match kind {
+        3 => {
+            if r.ready || draw != 0 { fail VtWorkerFault.Protocol }
+            r.ready = true
+        }
+        4 | 5 => fmvt_ack(mut r, draw, kind == 5)?
+        6 => { if !fmvt_packet(mut r, size, draw, codec, key)? { return } }
+        7 => {
+            if !r.closed || draw != 0 || !r.replies.is_empty() || !r.packets.is_empty() { fail VtWorkerFault.Protocol }
+            r.ended = true
+        }
+        _ => fail VtWorkerFault.Protocol
+    }
+    r.received = 0
+    r.reply = Vec.zeroed_u8(FMVT_HEAD)
+}
+
+priv fn fmvt_read(mut r: VtWorkerRun) -> bool
+    needs { freemix.process.Processes } fails { freemix.process.ProcError, VtWorkerFault } {
+    if r.eof { return false }
+    let end = std.num.min(r.reply.len(), r.received + 65_536)
+    match freemix.process.Processes.read(r.id, .Stdout, mut r.reply[r.received..end])? {
+        .Blocked => return false
+        .Closed => {
+            if !r.ended { fail VtWorkerFault.Protocol }
+            r.eof = true
+        }
+        .Moved { bytes } => {
+            if r.ended || bytes == 0 || bytes > end - r.received { fail VtWorkerFault.Protocol }
+            r.received += bytes
+            if r.received == r.reply.len() { fmvt_reply(mut r)? }
+        }
+    }
+    true
+}
+
+// Absolute bounds: neither trickled bytes, stderr nor repeated Full can
+// extend the budget of an older mark. Drain includes EOF and process exit.
+priv fn fmvt_expired(r: VtWorkerRun, now: u64) -> bool {
+    if !r.ready && now.saturating_sub(r.opened) >= FMVT_TIMEOUT_NS { return true }
+    if r.drain is .Some(start) && now.saturating_sub(start) >= FMVT_TIMEOUT_NS { return true }
+    for mark in r.replies { if now.saturating_sub(mark.since) >= FMVT_TIMEOUT_NS { return true } }
+    for mark in r.packets { if now.saturating_sub(mark.since) >= FMVT_TIMEOUT_NS { return true } }
+    false
+}
+
+priv fn fmvt_run(mut r: VtWorkerRun, frames: [VtWorkerFrame])
+    needs { freemix.process.Processes, std.sys.Clock } fails { freemix.process.ProcError, VtWorkerFault } {
+    while true {
+        let phase = freemix.process.Processes.poll_once(r.id)?.phase
+        let now = std.sys.Clock.now()
+        if fmvt_expired(r, now) { fail VtWorkerFault.Timeout }
+        if phase is .Exited { exit } {
+            if !r.closed || exit != (freemix.process.ProcExit.Code { code: 0 }) { fail VtWorkerFault.Child }
+            if r.eof {
+                freemix.process.Processes.release(r.id)?
+                return
+            }
+        }
+        let read = fmvt_read(mut r)?
+        fmvt_prepare(mut r, frames, now)
+        let wrote = fmvt_write(mut r, frames)?
+        if !read && !wrote {
+            let _ = freemix.process.Processes.wait(r.id, !r.header.is_empty(), 5)?
+        }
+    }
+}
+
+/// Opt-in offline batch only. Run on a dedicated worker, never on the show
+/// thread. Owns one generation until release or bounded kill/reap. On failure
+/// discard the entire batch. A StillRunning child stays with ProcessShutdown.
+/// The executable root captures the installation before starting workers.
+pub fn vt_worker_encode(home: freemix.install.Installation, frames: [VtWorkerFrame]) -> Vec<VtWorkerResult>
+    needs { freemix.process.Processes, std.sys.Clock }
+    fails { VtWorkerFault, freemix.process.ProcError } {
+    fmvt_batch(home.folder(), frames)?
+}
+
+priv fn fmvt_batch(own: Option<str>, frames: [VtWorkerFrame]) -> Vec<VtWorkerResult>
+    needs { freemix.process.Processes, std.sys.Clock }
+    fails { VtWorkerFault, freemix.process.ProcError } {
+    // Results stay resident until the whole diagnostic batch is verified.
+    if frames.len() > 90 { fail VtWorkerFault.Input }
+    for i in 0..frames.len() {
+        if frames[i].pixels.len() != FMVT_FRAME || frames[i].draw_ms > 900_000_000_000_000 ||
+            (i > 0 && frames[i].draw_ms <= frames[i - 1].draw_ms) { fail VtWorkerFault.Input }
+    }
+    let .Some(dir) = own else { fail VtWorkerFault.Location }
+    if !dir.starts_with("/") { fail VtWorkerFault.Location }
+    let opened = std.sys.Clock.now()
+    let id = freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: freemix.install.beside(dir, "freemix-av-worker"),
+        stdin: true, stdout: true, stderr_limit: 4096, cwd: .Some("/"), env: .Some([]),
+    })?
+    let r = VtWorkerRun { id, opened, reply: Vec.zeroed_u8(FMVT_HEAD) }
+    let problem: Option<VtWorkerFault> = try {
+        fmvt_run(mut r, frames)?
+        Option.None
+    } catch {
+        VtWorkerFault.Timeout => Option.Some(VtWorkerFault.Timeout)
+        VtWorkerFault.Protocol => Option.Some(VtWorkerFault.Protocol)
+        _ => Option.Some(VtWorkerFault.Child)
+    }
+    if problem is .Some(fault) {
+        freemix.process.Processes.abort(id)?
+        fail fault
+    }
+    move r.results
+}

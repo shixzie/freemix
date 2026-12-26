@@ -18,7 +18,7 @@ def timing(label, ns):
           f"p95={sorted(ms)[85]:.3f} max={max(ms):.3f}")
 
 
-def wire_check(data, encoded, rows):
+def wire_check(data, encoded, rows, count=90, idr_interval=30, packet_column=7):
     """Walk the saved wire image, independently checking FU-A edges and markers."""
     at = packet = frame = offset = largest = fragments = first = 0
     access = bytearray()
@@ -52,13 +52,13 @@ def wire_check(data, encoded, rows):
         else:
             assert inner is None and kind in (1, 5, 6, 7, 8, 9)
             access.extend(b'\0\0\0\1' + payload)
-        assert bool(pt & 128) == (packet - first == int(rows[frame][7]))
+        assert bool(pt & 128) == (packet - first == int(rows[frame][packet_column]))
         if pt & 128:
             assert inner is None and len(access) == int(rows[frame][4])
             assert access == encoded[offset:offset + len(access)]
             units = access.split(b'\0\0\0\1')[1:]
             types = [unit[0] & 31 for unit in units]
-            if frame % 30 == 0:
+            if frame % idr_interval == 0:
                 assert types.index(7) < types.index(8) < types.index(5) and 1 not in types
                 sps = units[types.index(7)]
                 assert sps[1] == 66 and sps[2] & 0x4f == 0x40 and sps[3] == 31
@@ -69,9 +69,11 @@ def wire_check(data, encoded, rows):
             access.clear()
             first = packet
             frame += 1
-    assert frame == 90 and offset == len(encoded) and fragments and not access
+    assert frame == count == len(rows) and offset == len(encoded) and not access
+    if count == 90:
+        assert fragments
     print(f"RTP packets={packet} marker_frames={frame} FU-A={fragments} max_packet={largest} "
-          f"wire_bytes={at - packet * 2} encoded_bytes={offset} bits_per_second={offset*8/3:.0f}")
+          f"wire_bytes={at - packet * 2} encoded_bytes={offset} bits_per_second={offset*8*30/count:.0f}")
 
 
 def decode(path, rows):

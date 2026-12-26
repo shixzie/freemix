@@ -1,0 +1,227 @@
+namespace freemix.guest_media
+
+priv struct VtScript {
+    // Release each fragment after the given count of complete input records.
+    steps: Vec<(u64, Vec<u8>)> = []
+    hang: bool = false
+    code: u8 = 0
+    broken: bool = false
+}
+
+priv struct VtTrace {
+    launched: bool = false
+    blocked: bool = false
+    sent: u64 = 0
+    heads: Vec<u8> = []
+    shut: u64 = 0
+    aborted: u64 = 0
+    released: u64 = 0
+    waits: u64 = 0
+}
+
+priv service VtLog {
+    fn trace() -> VtTrace
+}
+
+priv const FMVT_RECORD: u64 = FMVT_FRAME + FMVT_HEAD
+
+priv layer VtSim(move script: VtScript): freemix.process.Processes, VtLog needs { std.sys.Clock.TestControl } {
+    let tape: std.sync.Mutex<VtScript> = std.sync.Mutex.new(move script)
+    let log: std.sync.Mutex<VtTrace> = std.sync.Mutex.new(VtTrace {})
+    fn trace() -> VtTrace { log.with { t => t.clone() } }
+    fn start(spec: freemix.process.ProcSpec) -> u64 {
+        log.with { mut t =>
+            t.launched = spec.program == "/opt/bin/freemix-av-worker" && spec.args.is_empty() &&
+                spec.stdin && spec.stdout && spec.stderr_limit == 4096
+        }
+        9
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus {
+        let closed = log.with { t => t.shut > 0 }
+        let phase: freemix.process.ProcPhase = tape.with { s =>
+            if closed && !s.hang { freemix.process.ProcPhase.Exited { exit: .Code { code: s.code } } }
+            else { freemix.process.ProcPhase.Running }
+        }
+        freemix.process.ProcStatus { id, pid: 19, phase, stdin_open: !closed, stdout_open: true, extra_open: false, stderr_bytes: 0 }
+    }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer {
+        if port != .Stdin || (tape.with { s => s.broken }) { return .Closed }
+        let at = log.with { t => t.sent % FMVT_RECORD }
+        let n = std.num.min<u64>(bytes.len(), if at < FMVT_HEAD { 9 } else { 32_761 })
+        let head = if at < FMVT_HEAD { bytes[..n].to_vec() } else { Vec.zeroed_u8(0) }
+        log.with { mut t =>
+            if !t.blocked {
+                t.blocked = true
+                freemix.process.Transfer.Blocked
+            } else {
+                t.heads.push_bytes(head)
+                t.sent += n
+                freemix.process.Transfer.Moved { bytes: n }
+            }
+        }
+    }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer {
+        let complete = log.with { t => t.sent / FMVT_RECORD + t.shut }
+        let cap = std.num.min(7u64, into.len())
+        let part: Option<Vec<u8>> = tape.with { mut s =>
+            if s.steps.is_empty() {
+                if s.hang { Option.None } else { Option.Some(Vec.zeroed_u8(0)) }
+            } else if complete < s.steps[0].0 {
+                Option.None
+            } else {
+                let n = std.num.min(cap, s.steps[0].1.len())
+                let fragment = s.steps[0].1[..n].to_vec()
+                s.steps[0].1.consume(n)
+                if s.steps[0].1.is_empty() { let _ = s.steps.try_remove(0) }
+                Option.Some(fragment)
+            }
+        }
+        let .Some(data) = part else { return .Blocked }
+        if data.is_empty() || port != .Stdout { return .Closed }
+        for i in 0..data.len() { into[i] = data[i] }
+        .Moved { bytes: data.len() }
+    }
+    fn close(id: u64, port: freemix.process.ProcPort) { if port == .Stdin { log.with { mut t => t.shut += 1 } } }
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady {
+        log.with { mut t => t.waits += 1 }
+        std.sys.Clock.Test.advance(std.time.millis(500))
+        freemix.process.ProcReady {}
+    }
+    fn stop(id: u64, policy: freemix.process.StopPolicy) {}
+    fn release(id: u64) { log.with { mut t => t.released += 1 } }
+    fn abort(id: u64) { log.with { mut t => t.aborted += 1 } }
+    fn stderr(id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+}
+
+priv fn fmvt_control(kind: u8, draw: u64) -> Vec<u8> { fmvt_header(kind, false, 0, draw, 0) }
+
+priv fn fmvt_idr(draw: u64, codec: u64) -> Vec<u8> {
+    let idr: Vec<u8> = [0,0,0,1,0x67,66,192,31,1, 0,0,0,1,0x68,1, 0,0,0,1,0x65,1]
+    let record = fmvt_header(6, true, idr.len().to_u32(), draw, codec)
+    record.push_bytes(idr)
+    record
+}
+
+priv fn fmvt_input(draw_ms: u64, force: bool) -> VtWorkerFrame {
+    VtWorkerFrame { draw_ms, force, pixels: Vec.zeroed_u8(FMVT_FRAME) }
+}
+
+priv fn fmvt_failure(own: Option<str>, frames: [VtWorkerFrame]) -> Option<VtWorkerFault>
+    needs { freemix.process.Processes, std.sys.Clock } fails { freemix.process.ProcError } {
+    try {
+        let _ = fmvt_batch(own, frames)?
+        Option.None
+    } catch {
+        VtWorkerFault.Location => Option.Some(VtWorkerFault.Location)
+        VtWorkerFault.Input => Option.Some(VtWorkerFault.Input)
+        VtWorkerFault.Child => Option.Some(VtWorkerFault.Child)
+        VtWorkerFault.Timeout => Option.Some(VtWorkerFault.Timeout)
+        VtWorkerFault.Protocol => Option.Some(VtWorkerFault.Protocol)
+        _ => ?
+    }
+}
+
+test "FMVT prepared pictures wait for their 30 fps slots without delaying drain" {
+    let frames = [fmvt_input(0, true), fmvt_input(33, false)]
+    let r = VtWorkerRun { id: 1, opened: 0, ready: true, next: 1, first_draw_ns: .Some(900) }
+    fmvt_prepare(mut r, frames, 900 + 33_333_332)
+    assert r.header.is_empty() && r.replies.is_empty()
+    fmvt_prepare(mut r, frames, 900 + 33_333_333)
+    assert r.header[5] == 1 && r.replies.len() == 1
+    r.next = 2
+    r.header = []
+    fmvt_prepare(mut r, frames, 900 + 33_333_334)
+    assert r.header[5] == 2
+}
+
+test "FMVT exact wire image and no unassigned control fields" {
+    let expected: Vec<u8> = [
+        'F','M','V','T',1,1,1,0, 0,24,21,0, 2,1,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    ]
+    assert fmvt_header(1, true, 1_382_400, 258, 0) == expected
+    for i in 0..28 {
+        let r = VtWorkerRun { id: 1, opened: 0, reply: fmvt_control(3, 0), received: FMVT_HEAD }
+        r.reply[i] += 1
+        assert (try fmvt_reply(mut r)).is_err()
+    }
+}
+
+test "FMVT fragmented duplex, Full retains key request and delayed packets keep their own marks" {
+    let script = VtScript { steps: [
+        (0, fmvt_control(3, 0)), (1, fmvt_control(4, 0)), (2, fmvt_control(5, 70)),
+        (3, fmvt_idr(0, 0)), (3, fmvt_control(4, 95)), (4, fmvt_idr(95, 33)), (4, fmvt_control(7, 0)),
+    ] }
+    provide { std.sys.Clock.Test } { provide { VtSim(move script) } {
+        let results = fmvt_batch(.Some("/opt/bin"), [fmvt_input(0, false), fmvt_input(70, true), fmvt_input(95, false)])?
+        assert results.len() == 3
+        assert results[0] is .Full { draw_ms: 70 }
+        assert results[1] is .Packet { draw_ms: 0, codec_ms: 0, keyframe: true, .. }
+        assert results[2] is .Packet { draw_ms: 95, codec_ms: 33, keyframe: true, .. }
+        let t = VtLog.trace()
+        assert t.launched && t.aborted == 0 && t.released == 1 && t.shut == 1
+        assert t.sent == 3 * FMVT_RECORD + FMVT_HEAD && t.heads.len() == 4 * FMVT_HEAD
+        assert t.heads[6] == 1 && t.heads[34] == 1 && t.heads[62] == 1 && t.heads[89] == 2
+        assert std.bytes.load_u32_le(t.heads, 8) == 1_382_400 && std.bytes.load_u64_le(t.heads, 68) == 95
+    } }
+}
+
+test "FMVT four total credits including partial writes and accepted marks, then timeout and reap" {
+    let script = VtScript { steps: [(0, fmvt_control(3, 0)), (1, fmvt_control(4, 1)), (2, fmvt_control(4, 2))], hang: true }
+    provide { std.sys.Clock.Test } { provide { VtSim(move script) } {
+        let frames: Vec<VtWorkerFrame> = []
+        for i in 1..=5 { frames.push(fmvt_input(i, false)) }
+        assert fmvt_failure(.Some("/opt/bin"), frames)? == .Some(.Timeout)
+        let t = VtLog.trace()
+        assert t.sent == 4 * FMVT_RECORD && t.shut == 0 && t.waits >= 10
+        assert t.heads[6] == 1 && t.heads[62] == 0 && t.heads[90] == 0
+        assert t.aborted == 1 && t.released == 0
+    } }
+}
+
+test "FMVT requires an absolute sibling and validates all draws before launch" {
+    provide { std.sys.Clock.Test } { provide { VtSim(VtScript {}) } {
+        assert fmvt_failure(.None, [])? == .Some(.Location)
+        assert fmvt_failure(.Some("relative"), [])? == .Some(.Location)
+        assert fmvt_failure(.Some("/opt/bin"), [fmvt_input(4, false), fmvt_input(4, true)])? == .Some(.Input)
+        assert fmvt_failure(.Some("/opt/bin"), [fmvt_input(900_000_000_000_001, false)])? == .Some(.Input)
+        assert fmvt_failure(.Some("/opt/bin"), [VtWorkerFrame { draw_ms: 0, pixels: [] }])? == .Some(.Input)
+        assert !VtLog.trace().launched
+    } }
+}
+
+test "FMVT bad handshake, early EOF, open and drain hangs, bad exit and trailing bytes all abort" {
+    let bad = fmvt_control(3, 0)
+    bad[4] = 2
+    let scripts: Vec<VtScript> = [
+        VtScript {}, VtScript { hang: true }, VtScript { steps: [(0, bad)] },
+        VtScript { steps: [(0, fmvt_control(3, 0))], broken: true, hang: true },
+        VtScript { steps: [(0, fmvt_control(3, 0)), (1, fmvt_control(7, 0))], hang: true },
+        VtScript { steps: [(0, fmvt_control(3, 0)), (1, fmvt_control(7, 0))], code: 1 },
+        VtScript { steps: [(0, fmvt_control(3, 0)), (1, fmvt_control(7, 0)), (1, [1])] },
+    ]
+    for script in move scripts {
+        provide { std.sys.Clock.Test } { provide { VtSim(move script) } {
+            assert fmvt_failure(.Some("/opt/bin"), [])?.is_some()
+            let t = VtLog.trace()
+            assert t.launched && t.aborted == 1 && t.released == 0
+        } }
+    }
+}
+
+test "FMVT rejects wrong echoes, missing IDR, wrong clock, oversized or corrupt Annex B and premature Ended" {
+    let corrupt = fmvt_idr(9, 0)
+    corrupt[35] = 30
+    let replies: Vec<Vec<u8>> = [
+        fmvt_control(4, 9), fmvt_control(7, 0), fmvt_idr(10, 0), fmvt_idr(9, 33),
+        fmvt_header(6, false, 6, 9, 0), fmvt_header(6, true, 524_289, 9, 0), corrupt,
+    ]
+    for reply in move replies {
+        let script = VtScript { steps: [
+            (0, fmvt_control(3, 0)), (1, fmvt_control(4, 9)), (2, reply), (2, fmvt_control(7, 0)),
+        ] }
+        provide { std.sys.Clock.Test } { provide { VtSim(move script) } {
+            assert fmvt_failure(.Some("/opt/bin"), [fmvt_input(9, false)])? == .Some(.Protocol)
+            assert VtLog.trace().aborted == 1 && VtLog.trace().released == 0
+        } }
+    }
+}
