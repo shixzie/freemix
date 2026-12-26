@@ -177,7 +177,7 @@ test "diagnostic desk: an input without new pictures is counted and fires, thoug
         }
     }
     let paces = health.with { watch => watch.inputs.paces() }
-    assert paces.len() == 2 && paces[0] == freemix.daemon_statistics.InputPace { input: 10, without: 1, share_permille: .Value(0) }
+    assert paces.len() == 2 && paces[0] == freemix.daemon_statistics.InputPace { input: 10, without: 1, share_permille: .Value(0), dropped: .Some(0), largest: .Some(0), giving: .Some(0) }
     assert paces[1].input == 13 && paces[1].share_permille == .Value(100)
     media.with { mut live => live.feeds = [] }
 }

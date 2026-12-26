@@ -159,7 +159,7 @@ class Queues(threading.Thread):
 
     def __init__(self, d):
         super().__init__(daemon=True)
-        self.d, self.rows, self.off = d, [], False
+        self.d, self.rows, self.lost, self.giving, self.off = d, [], [], [], False
         self.start()
 
     def run(self):
@@ -170,7 +170,14 @@ class Queues(threading.Thread):
             if r.returncode == 0:
                 rows = {(x["metric"], x.get("subject")): x.get("value") for x in json.loads(r.stdout)["rows"]}
                 self.rows.append((at, {c: (rows.get(("input.pictures_waiting", str(c))) or 0, rows.get(("input.ticks_without_picture", str(c))) or 0) for c in (101, 102)}))
+                self.giving.append((at, {c: rows.get(("input.giving_back", str(c))) or 0 for c in (101, 102)}))
+                self.lost.append((at, time.time(), {c: rows.get(("input.pictures_dropped", str(c))) for c in (101, 102)}))
             time.sleep(max(0, at + 1 - time.time()))
+
+    def drops(self, cam):
+        """One (earliest, latest) for each picture that the daemon counted as dropped. Its statistics are up to a second old."""
+        rows = [(asked, told, n[cam]) for asked, told, n in list(self.lost) if n[cam] is not None]
+        return [(asked - 1, told) for (asked, _, a), (_, told, b) in zip(rows, rows[1:]) for _ in range(b - a)]
 
     def cuts(self, cam):
         """(when, from, to): the queue fell without running dry and stayed low, so the daemon threw pictures away. One
@@ -184,6 +191,28 @@ class Queues(threading.Thread):
             if not out or abs(waiting - out[-1][1]) > 2 or without != out[-1][2]:
                 out.append((round(t - zero, 1), waiting, without))
         return " ".join(f"{t}s:{w}/{n}" for t, w, n in out)
+
+
+# Ticks between two pictures that the daemon drops to give delay back.
+GIVE_BACK = 100
+
+
+def unaccounted(steps, drops, asked, began, stopped):
+    """Why a camera's file is not whole; empty if it is. The daemon may give delay back, one picture at a time and far
+    apart, and only what it counted then is excused: each picture that the file lacks is one drop of its own, and each
+    drop that surely fell into the recording is missing in the file. The first picture of the file lies between `asked` and `began`."""
+    if any(step != 2 for _, step in steps):
+        return "a repeat, or a step of more than one picture"
+    if any(b[0] - a[0] < GIVE_BACK for a, b in zip(steps, steps[1:])):
+        return f"two skipped pictures less than {GIVE_BACK} apart"
+    left = sorted(drops)
+    for i, _ in steps:
+        at = next((d for d in left if d[0] <= began + (i + 1) / rx.FPS and d[1] >= asked + (i + 1) / rx.FPS), None)
+        if at is None:
+            return f"the daemon did not count the picture skipped at {i}"
+        left.remove(at)
+    sure = [d for d in left if d[0] >= began and d[1] <= stopped]
+    return f"the daemon counted {len(sure)} more than the file lacks" if sure else ""
 
 
 # Checks of pictures and sound that failed after a camera had come late: they say nothing about the product.
@@ -208,6 +237,12 @@ def pace(d):
     """What the daemon counts of its own frames. A show that waits for the disk or for a CPU loses pictures in every file."""
     rows = {r["metric"]: r.get("value") for r in json.loads(d.cli("stats", "--json").stdout)["rows"]}
     return f"the show ran {rows.get('show.late')} frames late and skipped {rows.get('show.skipped')}, longest work {rows.get('show.work_max')} us"
+
+
+def dropped(d):
+    """What the daemon says it dropped of each camera after its first picture was shown, and the most in one step."""
+    rows = {(r["metric"], r.get("subject")): r.get("value") for r in json.loads(d.cli("stats", "--json").stdout)["rows"]}
+    return "; ".join(f"camera {c}: {rows.get(('input.pictures_dropped', str(c)))} pictures, at most {rows.get(('input.largest_drop', str(c)))} in one step" for c in (101, 102))
 
 
 def replay(d, a):
@@ -251,10 +286,12 @@ def iso(d, a, witnesses, queues, live):
         a.do("isostop", "iso.stop", f"run: '{now['run']}', take: '{now['take']}'")
         now = a.until("the first take ends", "return await tools.iso.status({});", lambda s: not s["closing"] and not s["pending"] and all(l["state"] != "recording" for l in s["lanes"]))
     held = set(glob.glob(f"{d.dir}/rec/**/*.mp4", recursive=True))
+    asked = time.time()
     a.do("isostart", "iso.start", f"run: '{now['run']}', after: '{now['take']}'")
     took = a.until("every camera records", "return await tools.iso.status({});", lambda s: s["take"] != now["take"] and s["lanes"] and all(l["state"] == "recording" for l in s["lanes"]))
     began = time.time()
     time.sleep(5)
+    stopped = time.time()
     a.do("isoend", "iso.stop", f"run: '{took['run']}', take: '{took['take']}'")
     a.until("the take is closed", "return await tools.iso.status({});", lambda s: not s["closing"] and not s["pending"] and all(l["state"] != "recording" for l in s["lanes"]))
     ended = time.time()
@@ -272,11 +309,12 @@ def iso(d, a, witnesses, queues, live):
         seen = [p for p in rx.file_numbers(path) if p]
         nums = [n for _, n in seen]
         steps = [(i, y[1] - x[1]) for i, (x, y) in enumerate(zip(seen, seen[1:])) if y[1] - x[1] != 1]
+        why = unaccounted(steps, queues.drops(cam), asked, began, stopped)
         # A queue that was cut, or a file that jumped, before any camera came late is the daemon's own doing.
         first_sign = min([c[0] - 1 for c in cuts] + [began + i / rx.FPS for i, step in steps if step > 3] + [ended])
         media(f"{os.path.basename(path)} holds one camera, whole, at the time the agent recorded",
-              len({c for c, _ in seen}) == 1 and len(nums) >= 4 * rx.FPS and nums == list(range(nums[0], nums[0] + len(nums))) and first - 90 < nums[0] and nums[-1] < last + 30,
-              f"camera {seen[0][0] if seen else None}, {len(nums)} pictures {nums[:1]}..{nums[-1:]}, asked for {first:.0f}..{last:.0f}; at the media server the cameras were {behind} pictures late; steps other than 1: {steps[:12]}; {paced}", witnesses, live, first_sign)
+              len({c for c, _ in seen}) == 1 and len(nums) >= 4 * rx.FPS and not why and first - 90 < nums[0] and nums[-1] < last + 30,
+              f"camera {seen[0][0] if seen else None}, {len(nums)} pictures {nums[:1]}..{nums[-1:]}, asked for {first:.0f}..{last:.0f}; at the media server the cameras were {behind} pictures late; steps other than 1: {steps[:12]} of {len(steps)}, the largest {max([s for _, s in steps], default=1)}; {why or str(len(steps)) + " given back, all counted by the daemon"}; {paced}", witnesses, live, first_sign)
 
 
 def feed(d, a):
@@ -309,7 +347,15 @@ def fader(d, a):
     return at, behind
 
 
-def judge(path, moved, behind, witnesses, live):
+def level(piece, hz, giving):
+    """The tone's peak and the pitch it was measured at. FOR AS LONG AS the daemon gives delay back by running an input's sound
+    one percent fast, and only while its statistics say that it does, the pitch may be up to 1.5 % off. This allowance goes
+    when the sound keeps its pitch (f-source's sound repair); without a give-back the tone is measured at its own pitch alone."""
+    near = [hz * (1 + i / 1000) for i in range(-15, 16)] if giving else [hz]
+    return max((rx.tone(piece, x), x) for x in near)
+
+
+def judge(path, moved, behind, witnesses, live, queues):
     pictures = rx.pictures(path)
     numbers = [p[1] if p else None for p in pictures]
     jumps = [i for i in range(1, len(numbers)) if numbers[i] is not None and numbers[i - 1] is not None and numbers[i] < numbers[i - 1] - rx.FPS]
@@ -343,10 +389,17 @@ def judge(path, moved, behind, witnesses, live):
     target = (moved - rx.START) * rx.FPS
     at = min((i for i, n in enumerate(numbers) if n is not None), key=lambda i: abs(numbers[i] - target))
     sound = rx.sound(path)
-    part = lambda sec: rx.tone(sound[int((at / rx.FPS + sec) * 48000):int((at / rx.FPS + sec + 0.5) * 48000)], rx.CAMS[101])
-    loud, low = part(-1.5 - behind / rx.FPS), part(1.5 - behind / rx.FPS)
+    said = []
+    for sec in (-1.5, 1.5):
+        start = int((at / rx.FPS + sec - behind / rx.FPS) * 48000)
+        # Statistics are read once a second and up to a second old.
+        giving = max((n[101] for t, n in queues.giving if moved + sec - 1 <= t <= moved + sec + 1.5), default=0)
+        said.append((*level(sound[start:start + 24000], rx.CAMS[101], giving), giving))
+    (loud, high, before), (low, high2, after) = said
     ratio = low / max(loud, 1e-9)
-    media("the camera's tone in the recording is 12 dB lower after the agent's move", loud > 0.05 and 0.237 < ratio < 0.266, f"camera {behind} pictures late; {loud:.4f} before, {low:.4f} after, {ratio:.4f} times; 12 dB is 0.2512", witnesses, live, moved + 3)
+    media("the camera's tone in the recording is 12 dB lower after the agent's move", loud > 0.05 and 0.237 < ratio < 0.266,
+          f"camera {behind} pictures late; {loud:.4f} before, {low:.4f} after, {ratio:.4f} times; 12 dB is 0.2512; measured at {high:.1f} and {high2:.1f} Hz, "
+          f"the daemon was giving back {before} and {after} pictures", witnesses, live, moved + 3)
 
 
 def main():
@@ -378,7 +431,13 @@ def main():
         record = f"{d.dir}/out/program.mp4"
         d.args += ["--data-feeds", WORK + "/feeds.json", "--record-program", record, "--record-on-start"]
         d.launch()
-        check("the operator lets camera 101 be replayed", d.do("replay", "set", "--sources", "101", "--retention", "600").returncode == 0)
+        allow = lambda: d.do("replay", "set", "--sources", "101", "--retention", "600")
+        given = allow()
+        if "the show changed first" in given.stdout + given.stderr:
+            # Something else was being applied as the show came up. The answer says to ask again, once.
+            print("  the show changed under the operator's first try")
+            given = allow()
+        check("the operator lets camera 101 be replayed", given.returncode == 0)
         queues = Queues(d)
         a = Agent(d, show["project"])
         a.until("the cameras are live", "return (await tools.inputs.list({ limit: 20 })).items.filter(i => i.id === '101' || i.id === '102').map(i => i.offline || i.preparing);", lambda x: x == [False, False], 40)
@@ -398,6 +457,7 @@ def main():
         feed(d, a)
         moved, behind = fader(d, a)
         print("  at the end " + pace(d))
+        print("  the daemon dropped, " + dropped(d))
         queues.off = True
         for w in witnesses:
             print(f"  camera {w.cam} at the media server: " + (w.late(live, time.time()) or "always on time"))
@@ -406,7 +466,7 @@ def main():
         check("the agent's server ends with its client", a.p.wait(20) == 0)
         ask = os.environ.get("FM_SHOW_QUESTIONS", "1") == "1"
         check("the daemon ends in order after the show", d.stop() == 0)
-        judge(record, moved, behind, witnesses, live)
+        judge(record, moved, behind, witnesses, live, queues)
         if ask:
             d.args = [x for x in d.args if x not in ("--record-program", record, "--record-on-start")]
             d.launch()

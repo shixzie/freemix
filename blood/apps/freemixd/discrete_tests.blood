@@ -18,9 +18,15 @@ priv struct ReelChild {
     /// What arrived on standard input, where a network address is.
     script: Vec<u8> = []
     told: str = ""
+    /// A network gives a picture and its sound on each tick; this many bytes of both may still go.
+    due: u64 = 128
+    due_sound: u64 = 0
+    wide: u64 = 2
 }
 
 priv service ReelLog {
+    /// The next picture of each network arrives.
+    fn tick()
     fn launched() -> Vec<freemix.process.ProcSpec>
     fn running() -> u64
     /// What each child has read from its standard input.
@@ -80,12 +86,16 @@ priv fn reel_child(spec: freemix.process.ProcSpec, script: str = "") -> ReelChil
         if a.starts_with("pan=") { width = std.num.parse_u64(a[4..std.text.find(a, "c|") ?? 4]) ?? 0 }
     }
     let first = ((reel_option(spec.args, "-ss", false) ?? 0.0) * 30.0 + 0.5).to_u64()
-    let last = REEL_FRAMES
+    // A network goes on for longer: its first moments are not shown.
+    let frames = if child.open { REEL_FRAMES * 5 } else { REEL_FRAMES }
+    let last = frames
     if reel_option(spec.args, "-frames:v", true) is .Some(n) { last = std.num.min<u64>(last, first + n.to_u64()) }
     for f in first..last { for _ in 0..32 { child.out.push((f + 1).to_u8()) } }
+    child.wide = width
+    child.due_sound = 4 * REEL_TICK * width * 4
     if !spec.args.contains("pipe:3") { return child }
     let from = ((reel_option(spec.args, "-ss", true) ?? 0.0) * 48000.0 + 0.5).to_u64()
-    let to = REEL_FRAMES * REEL_TICK
+    let to = frames * REEL_TICK
     if reel_option(spec.args, "-t", true) is .Some(t) { to = std.num.min<u64>(to, from + (t * 48000.0 + 0.5).to_u64()) }
     for f in from..to {
         for c in 0..width {
@@ -101,6 +111,9 @@ priv fn reel_child(spec: freemix.process.ProcSpec, script: str = "") -> ReelChil
 
 priv layer ReelPipes: freemix.process.Processes, ReelLog {
     let children: std.sync.Mutex<Vec<ReelChild>> = std.sync.Mutex.new([])
+    fn tick() {
+        children.with { mut list => for c in mut list { c.due += 32; c.due_sound += REEL_TICK * c.wide * 4 } }
+    }
     fn launched() -> Vec<freemix.process.ProcSpec> { children.with { list => list.map { c => c.spec.clone() } } }
     fn scripts() -> Vec<str> { children.with { list => list.map { c => c.told.clone() } } }
     fn running() -> u64 {
@@ -125,10 +138,12 @@ priv layer ReelPipes: freemix.process.Processes, ReelLog {
             let data: Vec<u8> = []
             if port == .Extra {
                 let n = std.num.min<u64>(room, list[id - 1].sound.len())
+                if list[id - 1].open { n = std.num.min<u64>(n, list[id - 1].due_sound); list[id - 1].due_sound -= n }
                 data = list[id - 1].sound[0..n].to_vec()
                 list[id - 1].sound.consume(n)
             } else {
                 let n = std.num.min<u64>(room, list[id - 1].out.len())
+                if list[id - 1].open && list[id - 1].spec.program != "ffprobe" { n = std.num.min<u64>(n, list[id - 1].due); list[id - 1].due -= n }
                 data = list[id - 1].out[0..n].to_vec()
                 list[id - 1].out.consume(n)
             }
@@ -187,8 +202,9 @@ priv struct ReelTurn {
 
 /// One tick of the first input, with the hooks in the order the driver calls them.
 priv fn reel_turn(mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project) -> ReelTurn
-    needs { freemix.live_source.Sources, std.sys.Clock, std.test.Asserts } fails { freemix.live_source.SourceError } {
+    needs { freemix.live_source.Sources, ReelLog, std.sys.Clock, std.test.Asserts } fails { freemix.live_source.SourceError } {
     show.current_frame += 1
+    ReelLog.tick()
     assert prepare_sound(mut live, show, p).is_none()
     for i in 0..60 {
         if i % 2 == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
@@ -441,6 +457,17 @@ test "discrete daemon: list items of unequal width preroll and crossfade by chan
     } }
 }
 
+/// The first tick that a new connection shows. A network reader lets a server's backlog go by before it.
+priv fn reel_begin(mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project) -> ReelTurn
+    needs { freemix.live_source.Sources, ReelLog, std.sys.Clock, std.test.Asserts } fails { freemix.live_source.SourceError } {
+    let turn = reel_turn(mut live, mut show, p)?
+    for _ in 0..40 {
+        if turn.blocks.len() > 0 { break }
+        turn = reel_turn(mut live, mut show, p)?
+    }
+    turn
+}
+
 test "discrete daemon: a network reader reconnects only to widen or return to stereo, never after giving up" {
     provide { ReelHost } { provide { freemix.live_source.Sources.Ffmpeg } {
         let p = reel_project()?
@@ -453,10 +480,10 @@ test "discrete daemon: a network reader reconnects only to widen or return to st
         live.feeds[0].owner = show.inputs[0].generation
         live.audio = .Some(freemix.live_audio.LiveAudio.new(p, show)?)
         let handle = live.feeds[0].handle
-        let first = reel_turn(mut live, mut show, p)?
+        let first = reel_begin(mut live, mut show, p)?
         assert reel_carries(first, 3, 3, reel_start(first)) && last_filter().starts_with("pan=3c|c0=c0|c1=c1|c2=c2,")
         reel_map(mut show, 0, 8, 6, 5)?
-        let wide = reel_turn(mut live, mut show, p)?
+        let wide = reel_begin(mut live, mut show, p)?
         assert reel_carries(wide, 8, 6, reel_start(wide)) && live.feeds[0].handle == handle
         // Never two connections to one address.
         assert ReelLog.launched().len() == 2 && ReelLog.running() == 1
@@ -465,7 +492,7 @@ test "discrete daemon: a network reader reconnects only to widen or return to st
         assert reel_carries(kept, 8, 6, reel_start(kept)) && ReelLog.launched().len() == 2
         assert live.feeds[0].status.sound_fault.is_none()
         reel_map(mut show, 0, 0)?
-        let plain = reel_turn(mut live, mut show, p)?
+        let plain = reel_begin(mut live, mut show, p)?
         assert reel_carries(plain, 2, 2, reel_start(plain)) && !last_filter().contains("pan=")
         assert !std.json.encode(describe_media(live)).contains("127.0.0.1")
         close_feed(mut live.feeds[0])

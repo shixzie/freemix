@@ -130,7 +130,7 @@ test "web room: a camera goes to a preset only from where the page saw it, and s
             assert state.stats.len() == 1 && state.stats[0] == "Processor, whole machine|Procesador, todo el equipo|: 12.5 %|: 12.5 %"
             // The page's script names these counters word for word, or a loaded language would not find them.
             let named = freemix.catalog.catalog_page_texts(html)
-            for metric in ["input.ticks_without_picture", "input.ticks_without_picture_rate", "input.pictures_waiting", "input.picture_bytes", "timecode.running_free", "timecode.jumps"] {
+            for metric in ["input.ticks_without_picture", "input.ticks_without_picture_rate", "input.pictures_waiting", "input.picture_bytes", "input.pictures_dropped", "input.largest_drop", "input.giving_back", "timecode.running_free", "timecode.jumps"] {
                 let (name, _) = freemix.ui.station_row_parts(freemix.protocol.StatisticsRow { metric: metric.clone(), unit: "count", value: .Some(1) })
                 assert named.contains((name.en.clone(), name.es.clone()))
             }

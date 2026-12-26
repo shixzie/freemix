@@ -2,8 +2,9 @@ namespace freemix.live_source
 
 // Streams rarely arrive evenly. HLS comes in segments, many encoders pack most of a second of sound into
 // one packet, and TCP makes up for a loss in one go. A queue as short as `buffer_frames` would discard
-// most of such a burst and then run dry until the next one. So a URL's queue grows to what its bursts need, and
-// shrinks again once they stop.
+// most of such a burst and then run dry until the next one. So a URL's queue grows by what comes too early,
+// and gives the delay back once nothing needs it: a picture at a time, far apart, with the sound drawn together
+// to match. Nobody sees or hears a cut.
 
 /// No URL is held longer than this, in sample frames: two seconds.
 priv const LIVE_LIMIT: u64 = 96_000
@@ -11,42 +12,105 @@ priv const LIVE_LIMIT: u64 = 96_000
 priv const MAX_BURST_BYTES: u64 = 402_653_184
 /// Ticks after which the queue is judged: ten seconds at 30.
 priv const BURST_WINDOW: u64 = 300
-/// Running dry once is an accident, after which the stream should be current again. Twice is its nature.
-priv const BURST_GAPS: u64 = 2
-/// Ticks that stay in the queue when it is cut.
+/// Waiting ticks that are never taken for a delay which nothing needs.
 priv const BURST_MARGIN: u64 = 2
+/// One tick of delay is given back in so many. Sound runs one percent faster meanwhile, 17 cents.
+priv const GIVE_BACK: u64 = 100
+/// Sound of one tick of a source without pictures.
+priv const LONE_TICK: u64 = 1600
 
-@derive(Copy)
 priv struct Burst {
-    /// Ticks held beyond `buffer_frames`.
+    /// Ticks held beyond `picture_places`.
     room: u64 = 0
     /// Bytes this source may still add, set before each pass.
     spare: u64 = 0
-    /// Times it ran dry in this window.
-    gaps: u64 = 0
-    dry: bool = false
     seen: u64 = 0
     /// The fewest ticks that were waiting in this window.
     low: u64 = std.u64.MAX
+    /// Ticks to give back, and how much of the next one is paid: in samples, or without sound in ticks.
+    debt: u64 = 0
+    paid: u64 = 0
+    /// The first picture of this connection was shown. Before that a server's backlog goes by unseen.
+    begun: bool = false
+    /// Ticks since the backlog last ran over, and since there was something to show.
+    quiet: u64 = 0
+    waited: u64 = 0
+    /// Pictures dropped since the last one was shown, in all, and the most between two that were shown.
+    step: u64 = 0
+    lost: u64 = 0
+    most: u64 = 0
 }
 
+/// The source ran dry: whatever waits is needed. A tick that is half paid in sound is finished.
 priv fn note_gap(mut b: Burst) {
-    if !b.dry { b.gaps += 1 }
-    b.dry = true
+    b.low = 0
+    b.debt = if b.paid > 0 { 1 } else { 0 }
 }
 
-/// Notes one delivered tick. Returns how many ticks of delay nothing needed for a whole window.
-priv fn note_tick(mut b: Burst, waiting: u64) -> u64 {
-    b.dry = false
+/// Notes one delivered tick. After a window it is known how much delay nothing needed.
+priv fn note_tick(mut b: Burst, waiting: u64) {
     b.low = std.num.min<u64>(b.low, waiting)
     b.seen += 1
-    if b.seen < BURST_WINDOW { return 0 }
-    let surplus = if b.room > 0 && b.low > BURST_MARGIN { b.low - BURST_MARGIN } else { 0 }
-    b.room -= std.num.min<u64>(b.room, surplus)
+    if b.seen < BURST_WINDOW { return }
+    let unused = std.num.min<u64>(b.room, b.low.saturating_sub(BURST_MARGIN))
+    b.debt = std.num.max<u64>(unused, if b.paid > 0 { 1 } else { 0 })
     b.seen = 0
-    b.gaps = 0
     b.low = std.u64.MAX
-    surplus
+}
+
+/// A new connection. What was counted stays.
+priv fn renew(mut b: Burst) { b = Burst { spare: b.spare, lost: b.lost, most: b.most } }
+
+/// A stream whose first picture has yet to be shown.
+priv fn warming(s: Source) -> bool { s.spec.input is .Url(_) && !holds(s) && !s.burst.begun }
+
+/// Servers hand a new reader up to seconds of backlog at once, and with sound that comes later all of it would stay
+/// as delay. So for a fifth of a second without such a surplus, and at most one second, ticks go by unseen. True
+/// once the next one may be shown.
+priv fn warm(mut s: Source) -> bool {
+    let fifth = if s.spec.video is .Some(c) { std.num.max<u64>(c.rate.num / (c.rate.den * 5), 1) } else { 6 }
+    if s.stage == .Running && !s.video_done && s.burst.quiet < fifth && s.burst.waited < fifth * 5 {
+        let quiet = s.burst.quiet
+        drop_tick(mut s)
+        s.burst.quiet = quiet + 1
+        s.burst.waited += 1
+        return false
+    }
+    while ready_ticks(s) > picture_places(s.spec) { drop_tick(mut s) }
+    renew(mut s.burst)
+    s.burst.begun = true
+    true
+}
+
+/// Gives back a little delay before a tick of `n` samples: answers how many samples more than `n` this tick takes in.
+/// The only place that drops a picture to shorten the queue, one in a call, and none if one was dropped just before.
+priv fn give_back(mut s: Source, n: u64) -> u64 {
+    if s.burst.debt == 0 { return 0 }
+    let whole = if !s.spec.audio { GIVE_BACK }
+        else if has_video(s) { tick_start(s, s.frames_out + 1) - tick_start(s, s.frames_out) } else { LONE_TICK }
+    if s.burst.paid < whole {
+        let more = if s.spec.audio { std.num.min<u64>(std.num.max<u64>(n / GIVE_BACK, 1), whole - s.burst.paid) } else { 1 }
+        if s.spec.audio && held(s) < n + more { return 0 }
+        s.burst.paid += more
+        return if s.spec.audio { more } else { 0 }
+    }
+    if has_video(s) {
+        if s.burst.step > 0 || ready_frames(s) < 2 || (s.spec.audio && held(s) < n + 2) { return 0 }
+        drop_tick(mut s)
+    }
+    s.burst.paid = 0
+    s.burst.debt -= 1
+    s.burst.room = s.burst.room.saturating_sub(1)
+    0
+}
+
+/// Before a tick of `n` samples of a stream is shown: judges its delay and gives some back. Answers how many samples
+/// more than `n` the tick takes in.
+priv fn ease(mut s: Source, n: u64) -> u64 {
+    if !(s.spec.input is .Url(_)) || holds(s) { return 0 }
+    let waiting = ready_ticks(s)
+    note_tick(mut s.burst, waiting)
+    give_back(mut s, n)
 }
 
 /// A playlist waits for its reader: FFmpeg then fetches the next segment later. A paused one must not
@@ -66,12 +130,12 @@ priv fn ready_ticks(s: Source) -> u64 {
 priv fn sound_short(s: Source) -> bool { s.spec.input is .Url(_) && has_video(s) && s.spec.audio && held(s) < tick_samples(s) }
 
 /// How much more a source without pictures keeps.
-priv fn lone_room(s: Source) -> u64 { if has_video(s) { 0 } else { s.burst.room * 1600 } }
+priv fn lone_room(s: Source) -> u64 { if has_video(s) { 0 } else { s.burst.room * LONE_TICK } }
 
-/// Makes the full queue of a URL one tick longer, if that is what its bursts need.
+/// Makes the full queue of a URL one tick longer rather than cut a burst. Nobody sees what a paused one drops.
 priv fn widen(mut s: Source) -> bool {
-    if !(s.spec.input is .Url(_)) || !(sound_short(s) || s.burst.gaps >= BURST_GAPS) { return false }
-    let limit = if s.spec.video is .Some(c) { LIVE_LIMIT * c.rate.num / (RATE * c.rate.den) } else { LIVE_LIMIT / 1600 }
+    if !(s.spec.input is .Url(_)) || s.paused || !(s.burst.begun || sound_short(s)) { return false }
+    let limit = if s.spec.video is .Some(c) { LIVE_LIMIT * c.rate.num / (RATE * c.rate.den) } else { LIVE_LIMIT / LONE_TICK }
     let bytes = frame_bytes(s.spec)
     if picture_places(s.spec) + s.burst.room >= limit || bytes > s.burst.spare { return false }
     s.burst.room += 1

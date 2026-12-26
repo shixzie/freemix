@@ -20,6 +20,11 @@ pub struct FeedStatus {
     pub buffered: u64 = 0
     pub picture_bytes: u64 = 0
     pub dropped: u64 = 0
+    /// Pictures of a stream dropped after its first was shown, and the most between two that were shown.
+    pub lost: u64 = 0
+    pub lost_most: u64 = 0
+    /// Pictures of delay it is giving back now, with its sound one percent fast.
+    pub giving: u64 = 0
     pub underruns: u64 = 0
     pub reconnects: u64 = 0
     /// Channels in the last sound block; 2 unless a channel map widened it.

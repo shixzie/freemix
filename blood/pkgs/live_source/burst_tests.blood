@@ -1,34 +1,128 @@
 namespace freemix.live_source
 
-test "url transports: a queue grows for bursts that repeat, not for one, and gives unused delay back" {
-    let s = Source { id: 1, spec: SourceSpec { input: .Url("srt://h:1"), video: .Some(SMALL), audio: true }, repeat: false, paused: false, probes: Map.new() }
+priv fn burst_source(audio: bool) -> Source {
+    let s = Source { id: 1, spec: SourceSpec { input: .Url("srt://h:1"), video: .Some(SMALL), audio }, repeat: false, paused: false, probes: Map.new() }
+    s.stage = .Running
+    s.burst.spare = std.u64.MAX
+    s.burst.begun = true
+    s
+}
+
+/// Picture `n` says its number in its first bytes; its sound is a 1 kHz tone that goes on from picture to picture.
+priv fn burst_feed(mut s: Source, n: u64) {
+    let data: Vec<u8> = Vec.zeroed_u8(frame_bytes(s.spec))
+    data[0] = (n % 256).to_u8()
+    data[1] = (n / 256).to_u8()
+    s.frames.push(move data)
+    if s.spec.audio {
+        for i in 0..1920u64 {
+            let v = 0.5 * std.f32.sin(((n * 1920 + i) % 48).to_f32() * 6.2831853 / 48.0)
+            for _ in 0..bus_width(s.spec) { for b in 0..4u64 { s.sound.push(((std.f32.to_bits(v) >> (b * 8).to_u32()) & 255).to_u8()) } }
+        }
+    }
+    while s.frames.len() > run_places(s) && !widen(mut s) { drop_tick(mut s) }
+}
+
+test "url transports: a queue grows for a burst within its bounds, and never for a file or a paused source" {
+    let s = burst_source(true)
     s.sound = Vec.zeroed_u8(48_000 * 8)
     s.burst.spare = 5 * frame_bytes(s.spec)
-    note_gap(mut s.burst)
-    // A read that finds nothing again is still the same gap.
-    note_gap(mut s.burst)
-    assert s.burst.gaps == 1 && !widen(mut s)
-    assert note_tick(mut s.burst, 3) == 0
-    note_gap(mut s.burst)
     for _ in 0..5 { assert widen(mut s) }
     assert !widen(mut s) && run_places(s) == s.spec.buffer_frames + 5
     // Never beyond two seconds, however many bytes are left.
     s.burst.spare = std.u64.MAX
     while widen(mut s) {}
     assert run_places(s) == 2 * SMALL.rate.num / SMALL.rate.den
-    // One low moment in a window shows that the delay is needed.
-    let room = s.burst.room
-    for i in 1..BURST_WINDOW { assert note_tick(mut s.burst, if i == 9 { 1 } else { 40 }) == 0 }
-    assert s.burst.room == room && s.burst.gaps == 0
-    for _ in 1..BURST_WINDOW { assert note_tick(mut s.burst, 12) == 0 }
-    assert note_tick(mut s.burst, 12) == 10 && s.burst.room == room - 10
-    // Sound that comes later than its pictures is waited for at once.
+    s.burst.room = 0
+    s.paused = true
+    assert !widen(mut s)
+    s.paused = false
+    // Before its first picture was shown, only sound that comes later makes it wait.
+    s.burst.begun = false
     assert !widen(mut s)
     s.sound = []
     assert widen(mut s)
     let file = Source { id: 2, spec: SourceSpec { input: clips(["a"], false), video: .Some(SMALL), audio: true }, repeat: false, paused: false, probes: Map.new() }
-    file.burst = Burst { spare: std.u64.MAX, gaps: 9 }
+    file.burst = Burst { spare: std.u64.MAX, begun: true }
     assert !widen(mut file)
+}
+
+/// Feeds a second's backlog at once and then a picture for each tick. Answers the largest step between two pictures
+/// that were shown, the largest step of the sound, how many steps there were, and the ticks between the nearest two.
+priv fn burst_run(mut s: Source, ticks: u64) -> (u64, f32, u64, u64) fails { SourceError } {
+    let n: u64 = 0
+    for _ in 0..30 { burst_feed(mut s, n); n += 1 }
+    let last: Option<u64> = .None
+    let wave: Option<f32> = .None
+    let (jump, rough, cuts, near, since) = (0u64, 0.0f32, 0u64, std.u64.MAX, std.u64.MAX)
+    for _ in 0..ticks {
+        let block = read_tick(mut s, if s.spec.audio { 1920 } else { 0 })?
+        burst_feed(mut s, n)
+        n += 1
+        let .Some(p) = block.image else { assert false; continue }
+        let shown = p.data[0].to_u64() + p.data[1].to_u64() * 256
+        if last is .Some(old) {
+            jump = std.num.max<u64>(jump, shown - old)
+            if shown - old != 1 {
+                cuts += 1
+                near = std.num.min<u64>(near, since)
+                since = 0
+            }
+        }
+        since = since.saturating_add(1)
+        last = .Some(shown)
+        if block.audio is .Some(samples) {
+            let width = bus_width(s.spec)
+            for i in 0..samples.len() / width {
+                let v = samples[i * width]
+                if wave is .Some(old) { rough = std.num.max<f32>(rough, if v > old { v - old } else { old - v }) }
+                wave = .Some(v)
+            }
+        }
+    }
+    (jump, rough, cuts, near)
+}
+
+test "url transports: delay that nothing needs goes back one picture at a time, and the sound has no seam" {
+    for audio in [true, false] {
+        let s = burst_source(audio)
+        let (jump, rough, cuts, near) = burst_run(mut s, 4_000)?
+        // Of 30 pictures the ordinary queue stays; every other one went alone and at least 100 ticks after the last.
+        let extra = 30 - picture_places(s.spec)
+        assert jump == 2 && cuts >= extra && cuts <= extra + 1 && near >= GIVE_BACK
+        assert s.burst.lost == cuts && s.burst.most == 1 && s.burst.debt == 0 && s.burst.room <= 1
+        // A 1 kHz tone at half scale moves by 0.0654 at the most from one sample to the next; one percent faster, 0.0661.
+        assert !audio || (rough > 0.06 && rough < 0.0675)
+        assert !audio || (samples_in(s) >= tick_start(s, frames_in(s)) && samples_in(s) <= tick_start(s, frames_in(s)) + 1920)
+    }
+}
+
+test "url transports: a source that runs dry keeps its delay, and what cannot be held is counted with its step" {
+    let s = burst_source(false)
+    for n in 0..30 { burst_feed(mut s, n) }
+    for n in 30..330u64 { let _ = read_tick(mut s, 0)?; burst_feed(mut s, n) }
+    assert s.burst.debt > 1
+    note_gap(mut s.burst)
+    assert s.burst.debt <= 1 && s.burst.lost == 0
+    // Two seconds are the bound. What comes on top in one go is one step of that size, and is said.
+    let before = s.frames.len()
+    for n in 330..390u64 { burst_feed(mut s, n) }
+    assert s.frames.len() == 2 * SMALL.rate.num / SMALL.rate.den
+    assert s.burst.lost == before + 60 - s.frames.len() && s.burst.most == s.burst.lost
+}
+
+test "url transports: a backlog before the first picture goes by unseen and is no loss" {
+    let s = burst_source(false)
+    s.burst.begun = false
+    for n in 0..40 { burst_feed(mut s, n) }
+    let shown: Vec<u64> = []
+    for n in 40..80u64 {
+        if read_tick(mut s, 0)?.image is .Some(p) { shown.push(p.data[0].to_u64()) }
+        burst_feed(mut s, n)
+    }
+    assert shown.len() >= 30 && s.burst.lost == 0 && s.burst.most == 0 && s.underruns == 0
+    for i in 1..shown.len() { assert shown[i] == shown[i - 1] + 1 }
+    assert s.frames.len() <= picture_places(s.spec) + 1
 }
 
 /// Reads once every 40 ms, as the show does, with `serve` pieces of `body` sent once a second.

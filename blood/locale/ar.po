@@ -7069,6 +7069,18 @@ msgctxt "web.57577f0088be"
 msgid "Memory for frames, input"
 msgstr "ذاكرة الإطارات، المدخل"
 
+msgctxt "web.19008e4e1bf4"
+msgid "Frames dropped, input"
+msgstr "إطارات أُسقطت، المدخل"
+
+msgctxt "web.5989fc826a2a"
+msgid "Most frames dropped at once, input"
+msgstr "أكبر عدد من الإطارات أُسقط دفعة واحدة، المدخل"
+
+msgctxt "web.127d76856792"
+msgid "Catching up, frames to go (sound 1% sharp), input"
+msgstr "تعويض التأخير، الإطارات المتبقية (الصوت أحدّ بنسبة 1%)، المدخل"
+
 msgctxt "web.c318507e98c5"
 msgid "Without a new picture in the last 10 s, input"
 msgstr "بلا صورة جديدة في آخر 10 ثوانٍ، المدخل"

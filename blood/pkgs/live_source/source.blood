@@ -235,6 +235,7 @@ priv fn flush(mut s: Source) {
     s.video_done = true
     s.audio_done = true
     s.generation += 1
+    renew(mut s.burst)
 }
 
 /// Kills the source's child. One the system will not end yet joins `dead` for `bury`.
@@ -475,6 +476,12 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
 /// Discards one tick from both streams, or notes what has yet to arrive, so they stay in step.
 priv fn drop_tick(mut s: Source) {
     s.dropped += 1
+    s.burst.quiet = 0
+    if s.burst.begun && !s.paused && has_video(s) {
+        s.burst.lost += 1
+        s.burst.step += 1
+        s.burst.most = std.num.max<u64>(s.burst.most, s.burst.step)
+    }
     let samples: u64 = 480
     if has_video(s) {
         let next = tick_start(s, s.frames_out + 1)
@@ -856,6 +863,40 @@ priv fn take_sound(mut s: Source, n: u64) -> Vec<f32> {
     out
 }
 
+priv fn next_sound(mut s: Source, n: u64, more: u64) -> Vec<f32> {
+    if more > 0 { draw_sound(mut s, n, more) } else { take_sound(mut s, n) }
+}
+
+/// Sample `at` of the queue; NaN and infinity become silence.
+@inline(always)
+priv fn queued_sample(sound: [u8], at: u64) -> f32 {
+    let bits = std.bytes.load_u32_le(sound, at * 4)
+    if bits & 0x7f80_0000 == 0x7f80_0000 { 0.0 } else { std.f32.from_bits(bits) }
+}
+
+/// Takes `n` and `more` samples, which are there, and draws them together to `n`: a cubic through the four around
+/// each place. The next tick goes on exactly where this one ends, so there is no seam.
+priv fn draw_sound(mut s: Source, n: u64, more: u64) -> Vec<f32> {
+    let width = bus_width(s.spec)
+    let taken = n + more
+    let end = held(s) - 1
+    let out: Vec<f32> = Vec.with_capacity(n * width)
+    for i in 0..n {
+        let at = i * taken / n
+        let t = (i * taken % n).to_f32() / n.to_f32()
+        for c in 0..width {
+            let a = queued_sample(s.sound, at.saturating_sub(1) * width + c)
+            let b = queued_sample(s.sound, at * width + c)
+            let d = queued_sample(s.sound, std.num.min<u64>(at + 1, end) * width + c)
+            let e = queued_sample(s.sound, std.num.min<u64>(at + 2, end) * width + c)
+            out.push(b + 0.5 * t * (d - a + t * (2.0 * a - 5.0 * b + 4.0 * d - e + t * (3.0 * (b - d) + e - a))))
+        }
+    }
+    s.sound.consume(taken * width * 4)
+    s.samples_out += taken
+    out
+}
+
 priv fn read_tick(mut s: Source, n: u64) -> Block fails { SourceError } {
     if s.spec.audio {
         if n == 0 || n > MAX_READ { fail SourceError.InvalidRead }
@@ -876,18 +917,19 @@ priv fn read_tick(mut s: Source, n: u64) -> Block fails { SourceError } {
     if !available(s, n) && !rest {
         // Waiting for a file to grow is not a shortfall.
         let edge = s.spec.growth is .Some(_) && s.stage is .Waiting { .. }
-        if !edge && block.state == .Buffering && (s.frames_out > 0 || s.samples_out > 0) {
+        if !edge && !warming(s) && block.state == .Buffering && (s.frames_out > 0 || s.samples_out > 0) {
             s.underruns += 1
             note_gap(mut s.burst)
         }
         return block
     }
+    if warming(s) && !warm(mut s) { return block }
     block.state = .Playing
-    let surplus = note_tick(mut s.burst, ready_ticks(s))
-    if surplus > 0 && s.spec.input is .Url(_) && !holds(s) { for _ in 0..surplus { drop_tick(mut s) } }
+    let more = ease(mut s, n)
     if s.frames.try_remove(0) is .Some(data) {
         block.image = picture(s, move data)
         s.frames_out += 1
+        s.burst.step = 0
         if !s.clip_ends.is_empty() && s.clip_ends[0] == s.frames_out {
             let _ = s.clip_ends.try_remove(0)
             block.clip_end = true
@@ -895,7 +937,7 @@ priv fn read_tick(mut s: Source, n: u64) -> Block fails { SourceError } {
     }
     if s.spec.audio {
         block.padded = n - std.num.min<u64>(n, held(s))
-        let samples = take_sound(mut s, n)
+        let samples = next_sound(mut s, n, more)
         if s.spec.audio_channels is .Discrete { channels } {
             block.embedded = .Some(EmbeddedSound { channels, samples: move samples, layout: block_layout(s, at.clip) })
         } else { block.audio = .Some(move samples) }

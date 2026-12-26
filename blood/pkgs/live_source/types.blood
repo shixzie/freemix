@@ -210,6 +210,11 @@ pub struct SourceStatus {
     pub buffered_samples: u64
     /// Ticks discarded because a live source was read too slowly.
     pub dropped: u64
+    /// Pictures of a stream dropped after its first was shown, and the most between two that were shown.
+    pub lost: u64 = 0
+    pub lost_most: u64 = 0
+    /// Pictures of delay it is giving back now. Meanwhile its sound runs one percent fast, 17 cents sharp.
+    pub giving: u64 = 0
     /// Reads that found a playing source short of media.
     pub underruns: u64
     pub reconnects: u64

@@ -37,3 +37,20 @@ test "input pace: without room for all, the worst are shown in their order" {
     assert (shown_inputs(all, 3).map { p => p.input }) == [1, 3, 4] && (shown_inputs(all, 2).map { p => p.input }) == [1, 3]
     assert (shown_inputs(all, 5).map { p => p.input }) == [0, 1, 3, 4, 5]
 }
+
+test "input pace: dropped pictures add up when a reader is opened again, and the largest step stays" {
+    let m = InputMeter.new()
+    let look = InputLook { input: 4, without: 0, dropped: .Some(3), largest: .Some(1) }
+    m.look(0, 0, [look.clone()])
+    look.dropped = .Some(5)
+    m.look(1_000, 30, [look.clone()])
+    // Opened again: it counts from nothing.
+    look.dropped = .Some(2)
+    look.largest = .Some(2)
+    m.look(2_000, 30, [look.clone()])
+    look.largest = .Some(1)
+    look.giving = .Some(9)
+    m.look(3_000, 30, [look.clone(), InputLook { input: 5, without: 0 }])
+    assert m.paces()[0].dropped == .Some(7) && m.paces()[0].largest == .Some(2) && m.paces()[0].giving == .Some(9)
+    assert m.paces()[1].dropped.is_none() && m.paces()[1].largest.is_none() && m.paces()[1].giving.is_none()
+}

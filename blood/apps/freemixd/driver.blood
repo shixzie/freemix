@@ -467,6 +467,9 @@ priv fn receive(
     feed.status.picture_bytes = status.picture_bytes
     feed.status.underruns = status.underruns
     feed.status.dropped = status.dropped
+    feed.status.lost = status.lost
+    feed.status.lost_most = status.lost_most
+    feed.status.giving = status.giving
     feed.status.reconnects = status.reconnects
     feed.status.device_latency_frames = status.device_latency
     feed.status.priority = if status.device_priority is .Some(p) { .Some(p.word()) } else { .None }
