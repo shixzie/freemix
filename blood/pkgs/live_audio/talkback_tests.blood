@@ -205,3 +205,51 @@ test "talkback live: a bad plan is refused whole" {
     assert (try r.set(many, [])) is .Err(.Capacity)
     assert r.lines.len() == 1 && r.lines[0].plan == good
 }
+
+test "talkback live: who is left out can change without a gap, a jump or a dip" {
+    for source in [ReturnSource.Master, ReturnSource.Output { output: oid(1) }, ReturnSource.Headphones] {
+        let c = call_with(routed([(.Program, .Master)]), left_show())?
+        let plan = guest(2, 1, source)
+        plan.own = OwnSources {}
+        plan.gain_millidb = -6_000
+        c.r.set([plan], [TalkRoute { talker: 1, line: 2 }])?
+        for _ in 0..200 { ring(mut c, [0.0, 0.25, 0.0], [voice_of(1, 0.125)])? }
+        let level = back(c, 2)[3]
+        assert level > 0.2
+        // Bound to an input, bound to another, and let go: the input itself is silent.
+        for own in [own_source(.Some(iid(1))), own_source(.Some(iid(3))), OwnSources {}] {
+            plan.own = own
+            c.r.set([plan], [TalkRoute { talker: 1, line: 2 }])?
+            // The mixer may be rebuilt before the tick; then the same plans come again.
+            c.r.set([plan], [TalkRoute { talker: 1, line: 2 }])?
+            for _ in 0..3 {
+                ring(mut c, [0.0, 0.25, 0.0], [voice_of(1, 0.125)])?
+                assert all_near(back(c, 2), [level; 4])
+                assert c.r.lines.len() == 1 && c.r.report(2) is .Some(x) && x.fault.is_none() && x.talking
+            }
+        }
+        assert c.a.mixes.len() == 1
+        // Another connection still starts from silence.
+        plan.epoch = 1
+        plan.own = own_source(.Some(iid(1)))
+        c.r.set([plan], [])?
+        ring(mut c, [0.0, 0.25, 0.0], [])?
+        assert c.r.lines.len() == 1 && c.r.block(2, 1) is .Some(block) && block[0] < level / 2.0
+    }
+}
+
+test "talkback live: what is left out from now on goes within one tick" {
+    let c = call_with(routed([(.Program, .Master)]), left_show())?
+    let plan = guest(2, 1, .Master)
+    plan.own = OwnSources {}
+    c.r.set([plan], [])?
+    for _ in 0..2 { ring(mut c, [0.5, 0.125, 0.0], [])? }
+    let all = back(c, 2)[3]
+    plan.own = own_source(.Some(iid(1)))
+    c.r.set([plan], [])?
+    ring(mut c, [0.5, 0.125, 0.0], [])?
+    let step = (all - 0.125) / 4.0
+    assert all_near(back(c, 2), [all - step, all - 2.0 * step, all - 3.0 * step, 0.125])
+    ring(mut c, [0.5, 0.125, 0.0], [])?
+    assert all_near(back(c, 2), [0.125f32; 4])
+}

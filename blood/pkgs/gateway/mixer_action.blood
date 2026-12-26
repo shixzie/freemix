@@ -36,6 +36,21 @@ priv fn mixer_again(ctx: Context, caller: freemix.ingress.CallerContext, token: 
     mixer_desk(Context { live: false, ..ctx.clone() }, state, page, audio_levels(token), draft, note, status)
 }
 
+priv fn mixer_shares(wish: MixerWish) -> bool { wish is .Share(_) | .ShareIn(_) | .ShareOut }
+
+/// Whether this control can have it at all, whatever the show is now.
+priv fn mixer_wish_fits(target: MixerTarget, wish: MixerWish) -> bool {
+    if mixer_shares(wish) { return target is .Strip(_) }
+    let .Some(operation) = mixer_command(target, wish) else { return false }
+    (try operation.validate()).is_ok()
+}
+
+/// `None` for a share of an input that is in no microphone group.
+priv fn mixer_payload(target: MixerTarget, wish: MixerWish, shares: freemix.protocol.MixerShares) -> Option<freemix.protocol.CommandPayload> {
+    if mixer_shares(wish) { return .Some(.MicAutomix { operation: mixer_share_command(target, wish, shares)? }) }
+    .Some(.Mixer { operation: mixer_command(target, wish)? })
+}
+
 /// Handles `POST /mixer/action`. The caller has checked method, origin, size
 /// and the session's CSRF value. `ctx.offset` comes from the form's address.
 priv fn mixer_action(base: Context, caller: freemix.ingress.CallerContext, token: str, form: str) -> http.Response
@@ -54,15 +69,7 @@ priv fn mixer_action(base: Context, caller: freemix.ingress.CallerContext, token
         return mixer_again(ctx, caller, token, .Some(MixerDraft { invalid: true, ..draft.clone() }), 422,
             tr(es, "Nothing was sent. Enter a level from -96 to 12 dB, with at most three decimals.", "No se envió nada. Escribe un nivel de -96 a 12 dB, con tres decimales como máximo."))?
     }
-    let sharing = wish is .Share(_) | .ShareIn(_) | .ShareOut
-    let fixed: Option<freemix.protocol.CommandPayload> = .None
-    if sharing {
-        if !(sent.target is .Strip(_)) { return problem(400, es, path) }
-    } else {
-        let .Some(operation) = mixer_command(sent.target, wish) else { return problem(400, es, path) }
-        if (try operation.validate()).is_err() { return problem(400, es, path) }
-        fixed = .Some(.Mixer { operation })
-    }
+    if !mixer_wish_fits(sent.target, wish) { return problem(400, es, path) }
     if unconfirmed(form) { return confirm_solos(ctx, form) }
 
     for _ in 0..MIXER_TRIES {
@@ -92,15 +99,11 @@ priv fn mixer_action(base: Context, caller: freemix.ingress.CallerContext, token
                 "Not soloed yet. Depending on the project, this can silence every other input on Program. Press Confirm solo to go on.",
                 "Aún no está en solo. Según el proyecto, esto puede silenciar todas las demás entradas en Programa. Pulsa Confirmar solo para continuar."))?
         }
-        let payload = fixed.clone()
-        if sharing {
-            let .Some(operation) = mixer_share_command(sent.target, wish, shares) else {
-                return mixer_again(ctx, caller, token, .Some(draft), 409,
-                    tr(es, "Nothing was changed: this input is in no microphone group now.", "No se cambió nada: esta entrada ya no está en ningún grupo de micrófonos."))?
-            }
-            payload = .Some(.MicAutomix { operation })
+        let .Some(ready) = mixer_payload(sent.target, wish, shares) else {
+            // Everything else was refused above.
+            return mixer_again(ctx, caller, token, .Some(draft), 409,
+                tr(es, "Nothing was changed: this input is in no microphone group now.", "No se cambió nada: esta entrada ya no está en ningún grupo de micrófonos."))?
         }
-        let .Some(ready) = payload else { return problem(400, es, path) }
         match mixer_submit(caller, sent, ready, revision) {
             .Ok(_) => return mixer_done(ctx, sent.target),
             .Err(error) => {

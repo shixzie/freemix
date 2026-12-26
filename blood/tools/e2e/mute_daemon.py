@@ -155,10 +155,14 @@ def fitted(x, begin, end, hz, at):
 
 def edges(x, hz):
     """For each mute of an exact track: (first sample that leaves the tone, first of silence, its end, first sample
-    back at the full tone, steepest change of gain in one sample as a multiple of the fade's)."""
+    back at the full tone, steepest change of gain in one sample as a multiple of the fade's). A silence without the tone
+    on both sides cannot be measured: it is reported and left out, so the count of mutes comes out wrong."""
     out = []
     for a, b in ends(x == 0, 1500):
         if a < 3000 or b + 3000 > len(x):
+            continue
+        if min(np.abs(x[a - 1300:a - 340]).max(), np.abs(x[b + 340:b + 1300]).max()) < LEVEL / 2:
+            print("  NOTE a silence of %.0f ms at %.2f s has no tone beside it" % ((b - a) * 1000 / RATE, a / RATE), flush=True)
             continue
         row = []
         for begin, end, span in ((a - 1300, a - 340, np.arange(a - 340, a + 60)), (b + 340, b + 1300, np.arange(b - 60, b + 340))):
@@ -170,6 +174,20 @@ def edges(x, hz):
         (out_off, out_steep, level), (in_off, in_steep, again) = row
         out.append((out_off[0], a, b, in_off[-1] + 1, max(out_steep, in_steep), level, again))
     return out
+
+
+def broken_silence():
+    """One whole mute, and one with three samples of sound in its middle. That one used to end the script."""
+    n = np.arange(6 * RATE)
+    x = LEVEL * np.sin(2 * np.pi * TONE * n / RATE + 0.3)
+    for a, b in ((2 * RATE, 2 * RATE + 10000), (4 * RATE, 4 * RATE + 10000)):
+        x[a - FADE:a] *= np.linspace(1, 0, FADE)
+        x[b:b + FADE] *= np.linspace(0, 1, FADE)
+        x[a:b] = 0
+    whole = len(edges(x, TONE))
+    x[4 * RATE + 5000:4 * RATE + 5003] = 0.01
+    broken = len(edges(x, TONE))
+    judge("made sound: a broken silence is reported and does not count as a mute", (whole, broken) == (2, 1), "%d and %d" % (whole, broken))
 
 
 def exact(name, x, hz):
@@ -354,11 +372,11 @@ return JSON.stringify({packets:s.packetsReceived,lost:s.packetsLost,late:s.packe
     odd = [d for d in steps if d != 960]
     judge("every packet to the guest follows the one before by 20 ms", len(packets) > 100 and not odd, "%d packets, others %s" % (len(packets), odd[:8]))
     ogg(WORK + "/wire.opus", [base64.b64decode(d) for _, d in packets])
-    # A call begins with a gap of about 20 ms in what the daemon sends, long before the first mute: said, not judged here.
+    # `talk bind` comes right after the call connects and changes who is left out of the return. The tone goes on over it.
     sent = samples(WORK + "/wire.opus", 0)
     peaks = np.abs(sent[:RATE]).reshape(-1, 48).max(1)
-    quiet = ["%d ms at %.2f s" % (b - a, a / 1000) for a, b in ends(peaks < LEVEL / 2, 1)]
-    print("  %s the first second of the call as sent is below half the level for: %s" % ("NOTE" if quiet else "info", "; ".join(quiet) or "nothing"), flush=True)
+    quiet = ["%d ms at %.2f s" % (b - a, a / 1000) for a, b in ends(peaks < LEVEL / 2, 1) if b > 50]
+    judge("guest's return as sent: no gap in the first second either, after its first 50 ms", not quiet, "; ".join(quiet))
     coded("guest's return as sent", sent[RATE:], TONE)
     coded("guest's return as played", ears[RATE:], TONE, gaps=False)
 
@@ -366,6 +384,7 @@ return JSON.stringify({packets:s.packetsReceived,lost:s.packetsLost,late:s.packe
 if __name__ == "__main__":
     held = []
     try:
+        broken_silence()
         main(held)
     except Failed as why:
         judge("the story runs to its end", False, str(why)[-1500:])

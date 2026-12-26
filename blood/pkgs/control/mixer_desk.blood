@@ -289,6 +289,56 @@ priv fn mixer_groups(show: freemix.engine.ShowState) -> Vec<freemix.protocol.Mix
     move out
 }
 
+/// The controls that a later event of the same batch has told already.
+priv struct ToldControls {
+    inputs: Vec<freemix.types.InputId> = []
+    buses: Vec<freemix.types.BusId> = []
+    auxiliary: Vec<freemix.types.BusId> = []
+    groups: Vec<u8> = []
+    master: bool = false
+    ceilings: bool = false
+}
+
+priv fn tell_once<T: std.Clone + std.Eq>(mut told: Vec<T>, one: T) -> bool {
+    if told.contains(one) { return false }
+    told.push(one.clone())
+    true
+}
+
+/// False for a control that was told, and for an event of none.
+priv fn ToldControls.news(mut told: ToldControls, event: freemix.engine.EngineEvent) -> bool {
+    match event {
+        .StripChanged { input } => tell_once(mut told.inputs, input),
+        .BusChanged { bus, aux: true } => tell_once(mut told.auxiliary, bus),
+        .BusChanged { bus, .. } => tell_once(mut told.buses, bus),
+        .StripGroupChanged { group } => tell_once(mut told.groups, group),
+        .MasterChanged => !std.mem.replace(mut told.master, true),
+        .OutputCeilingsChanged => !std.mem.replace(mut told.ceilings, true),
+        _ => false,
+    }
+}
+
+priv fn mixer_change(show: freemix.engine.ShowState, event: freemix.engine.EngineEvent) -> Option<freemix.protocol.MixerChange> {
+    match event {
+        .StripChanged { input } => {
+            let index = show.input_index(input)?
+            .Some(.Strip { state: mixer_strip(show.inputs[index]) })
+        },
+        .BusChanged { bus, aux: true } => {
+            if bus.value > freemix.protocol.MIXER_AUX_SENDS.to_u64() { return .None }
+            .Some(.Aux { state: mixer_aux(show, bus.value.to_u8())? })
+        },
+        .BusChanged { bus, .. } => {
+            let index = show.bus_index(bus)?
+            .Some(.Bus { state: mixer_bus(show.buses[index]) })
+        },
+        .StripGroupChanged { group } => .Some(.Group { state: mixer_group(show, group)? }),
+        .MasterChanged => .Some(.Master { state: mixer_master(show) }),
+        .OutputCeilingsChanged => .Some(.Ceilings { rows: ceiling_states(show.output_ceilings) }),
+        _ => .None,
+    }
+}
+
 /// One entry per event of a single revision, in order. `None` marks events
 /// that change no mixer control and those a later one supersedes. If the
 /// changes do not fit one batch together, the last is `Stale` and the others
@@ -296,55 +346,14 @@ priv fn mixer_groups(show: freemix.engine.ShowState) -> Vec<freemix.protocol.Mix
 pub fn mixer_changes_from_events(show: freemix.engine.ShowState, events: Vec<freemix.engine.EngineEvent>)
     -> Vec<Option<freemix.protocol.MixerChange>> {
     let out: Vec<Option<freemix.protocol.MixerChange>> = events.map { _ => .None }
-    let inputs: Vec<freemix.types.InputId> = []
-    let buses: Vec<freemix.types.BusId> = []
-    let auxiliary: Vec<freemix.types.BusId> = []
-    let groups: Vec<u8> = []
-    let master = false
-    let ceilings = false
+    let told = ToldControls {}
     let last: Option<u64> = .None
     let bytes: u64 = 0
     let at = events.len()
     while at > 0 {
         at -= 1
-        let change: freemix.protocol.MixerChange = match events[at] {
-            .StripChanged { input } => {
-                if inputs.contains(input) { continue }
-                inputs.push(input)
-                let .Some(index) = show.input_index(input) else { continue }
-                .Strip { state: mixer_strip(show.inputs[index]) }
-            },
-            .BusChanged { bus, aux: true } => {
-                if auxiliary.contains(bus) { continue }
-                auxiliary.push(bus)
-                if bus.value > freemix.protocol.MIXER_AUX_SENDS.to_u64() { continue }
-                let .Some(state) = mixer_aux(show, bus.value.to_u8()) else { continue }
-                .Aux { state }
-            },
-            .StripGroupChanged { group } => {
-                if groups.contains(group) { continue }
-                groups.push(group)
-                let .Some(state) = mixer_group(show, group) else { continue }
-                .Group { state }
-            },
-            .BusChanged { bus, .. } => {
-                if buses.contains(bus) { continue }
-                buses.push(bus)
-                let .Some(index) = show.bus_index(bus) else { continue }
-                .Bus { state: mixer_bus(show.buses[index]) }
-            },
-            .MasterChanged => {
-                if master { continue }
-                master = true
-                .Master { state: mixer_master(show) }
-            },
-            .OutputCeilingsChanged => {
-                if ceilings { continue }
-                ceilings = true
-                .Ceilings { rows: ceiling_states(show.output_ceilings) }
-            },
-            _ => continue,
-        }
+        if !told.news(events[at]) { continue }
+        let .Some(change) = mixer_change(show, events[at]) else { continue }
         if last.is_none() { last = .Some(at) }
         // A batch holds each event as a JSON string, which escapes its quotes.
         bytes += std.json.encode(std.json.encode(change)).len()

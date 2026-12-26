@@ -15,7 +15,8 @@ priv fn sink_ceiling_kind(kind: freemix.model.CeilingKind) -> freemix.live_sink.
 
 /// Before anything opens, and then in every tick.
 priv fn sync_ceilings(mut live: MediaState, rows: Vec<freemix.model.OutputCeiling>) needs { freemix.live_sink.Sinks } {
-    if live.ceilings is .Some(known) && known == rows { return }
+    let same = if live.ceilings is .Some(known) { known == rows } else { false }
+    if same { return }
     live.ceilings = .Some(rows.clone())
     freemix.live_sink.Sinks.set_ceilings(rows.map { row =>
         freemix.live_sink.SinkCeiling { kind: sink_ceiling_kind(row.kind), number: row.number, millidb: row.millidb }

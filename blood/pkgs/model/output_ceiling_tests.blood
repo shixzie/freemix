@@ -13,9 +13,9 @@ test "output ceilings: an old project has none and keeps its bytes, a new show h
 
 test "output ceilings: the row with a number wins, and off is a choice too" {
     let p = Project {}
-    p.set_ceiling(OutputCeiling { kind: .Stream, number: .Some(2), millidb: .None })
-    p.set_ceiling(OutputCeiling { kind: .Stream, millidb: .Some(-2_000) })
-    p.set_ceiling(OutputCeiling { kind: .Stream, millidb: .Some(-3_000) })
+    p.output_ceilings = with_ceiling(p.output_ceilings, OutputCeiling { kind: .Stream, number: .Some(2), millidb: .None })
+    p.output_ceilings = with_ceiling(p.output_ceilings, OutputCeiling { kind: .Stream, millidb: .Some(-2_000) })
+    p.output_ceilings = with_ceiling(p.output_ceilings, OutputCeiling { kind: .Stream, millidb: .Some(-3_000) })
     assert p.output_ceilings.len() == 2
     assert p.ceiling(.Stream, 1) == .Some(-3_000) && p.ceiling(.Stream, 2).is_none() && p.ceiling(.Recording, 1).is_none()
     validate_output_ceilings(p.output_ceilings)?

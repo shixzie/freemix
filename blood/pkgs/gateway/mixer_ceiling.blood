@@ -66,6 +66,24 @@ priv fn mixer_ceilings_part(ctx: Context, page: MixerPage, start: str, typed: Op
     out
 }
 
+/// `None` for a level that no ceiling can have.
+priv fn ceiling_wish(op: str, typed: str) -> Option<freemix.protocol.OutputCeilingChange> {
+    if op == "mixer-ceiling-off" { return .Some(.Off) }
+    if op == "mixer-ceiling-follow" { return .Some(.Follow) }
+    let level = mixer_gain(typed) ?? 1
+    if level > 0 || level < freemix.protocol.LOWEST_OUTPUT_CEILING_MILLIDB { return .None }
+    .Some(.Limit { millidb: level })
+}
+
+priv fn ceiling_holds(change: freemix.protocol.OutputCeilingChange, now: Option<freemix.protocol.OutputCeilingState>) -> bool {
+    match (change, now) {
+        (.Follow, .None) => true,
+        (.Off, .Some(row)) => row.millidb.is_none(),
+        (.Limit { millidb }, .Some(row)) => row.millidb == .Some(millidb),
+        _ => false,
+    }
+}
+
 priv fn mixer_ceiling_action(ctx: Context, caller: freemix.ingress.CallerContext, token: str, sent: MixerForm, form: str) -> http.Response
     needs { http.App, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random }
     fails { freemix.api.ApiError } {
@@ -75,19 +93,11 @@ priv fn mixer_ceiling_action(ctx: Context, caller: freemix.ingress.CallerContext
     if fresh { one = "${field(form, "output-kind")}:${std.text.trim(field(form, "output-number"))}" }
     let target = freemix.protocol.output_ceiling_target(one)
     if target.is_none() && !fresh { return problem(400, es, ctx.path) }
-    let change: freemix.protocol.OutputCeilingChange = .Off
     let typed = field(form, "ceiling")
-    match sent.op {
-        "mixer-ceiling-off" => {},
-        "mixer-ceiling-follow" => change = .Follow,
-        "mixer-ceiling-set" => {
-            let level = mixer_gain(typed) ?? 1
-            if level > 0 || level < freemix.protocol.LOWEST_OUTPUT_CEILING_MILLIDB { target = .None }
-            else { change = .Limit { millidb: level } }
-        }
-        _ => return problem(400, es, ctx.path),
-    }
-    let .Some(output) = target else {
+    let known = sent.op == "mixer-ceiling-off" || sent.op == "mixer-ceiling-follow" || sent.op == "mixer-ceiling-set"
+    if !known { return problem(400, es, ctx.path) }
+    let wish = ceiling_wish(sent.op, typed)
+    let (.Some(output), .Some(change)) = (target, wish) else {
         return ceiling_again(ctx, caller, token, .Some((one, typed)), 422, tr(es, "Nothing was sent. Enter the output's number and a ceiling from -20 to 0 dBTP.",
             "No se envió nada. Escribe el número de la salida y un techo de -20 a 0 dBTP."))?
     }
@@ -97,13 +107,7 @@ priv fn mixer_ceiling_action(ctx: Context, caller: freemix.ingress.CallerContext
         let .Some(page) = mixer_ask(caller, mixer_query(ctx.path == "/mixer/buses", 0)) else { return mixer_down(ctx) }
         if page.server != sent.server { return mixer_moved(ctx) }
         let now = page.ceilings.find { row => row.target == output }
-        let done = match (change, now) {
-            (.Follow, .None) => true,
-            (.Off, .Some(row)) => row.millidb.is_none(),
-            (.Limit { millidb }, .Some(row)) => row.millidb == .Some(millidb),
-            _ => false,
-        }
-        if done { return ceiling_done(ctx, output) }
+        if ceiling_holds(change, now) { return ceiling_done(ctx, output) }
         if !fresh && !(now is .Some(row) && ceiling_seen(row.millidb) == field(form, "was")) {
             return ceiling_again(ctx, caller, token, .Some((one, typed)), 409, tr(es, "Nothing was changed: someone else changed this ceiling first. This is how it is now.",
                 "No se cambió nada: otra persona cambió antes este techo. Así está ahora."))?

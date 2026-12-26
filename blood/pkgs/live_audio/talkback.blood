@@ -137,6 +137,8 @@ priv struct ReturnLine {
     length: u64 = 0
     fault: Option<ReturnFault> = .None
     talking: bool = false
+    /// Replaced by another line of the same connection: only its source, for the one tick in which that one fades in.
+    leaving: bool = false
 }
 
 /// The owner keeps this across mixer rebuilds, like `Headphones`.
@@ -157,8 +159,55 @@ priv fn make_return(plan: ReturnPlan) -> ReturnLine fails { RenderError } {
 
 priv fn same_party(a: ReturnPlan, b: ReturnPlan) -> bool { a.own == b.own && a.hear_self == b.hear_self && a.without == b.without }
 
+/// Whether the line goes on under one of these plans. What another line carries has left nobody out for this one.
+priv fn stays(line: ReturnLine, plans: [ReturnPlan]) -> bool {
+    let carries = carries_line(line).is_some()
+    !line.leaving && (plans.any { p => p.key == line.plan.key && p.epoch == line.plan.epoch && (carries || same_party(p, line.plan)) })
+}
+
+/// The same connection leaves out somebody else now. Its level and talkers go on in `next`; its source fades out beside it.
+priv fn hand_over(move old: ReturnLine, mut next: ReturnLine, mut leaving: Vec<ReturnLine>) {
+    std.mem.swap(mut old.level, mut next.level)
+    std.mem.swap(mut old.taps, mut next.taps)
+    old.leaving = true
+    old.routes.clear()
+    if old.bed.to != 0.0 { leaving.push(move old) }
+}
+
+priv fn replace_lines(mut r: Returns, plans: [ReturnPlan]) fails { RenderError } {
+    let fresh: Vec<ReturnLine> = []
+    for plan in plans {
+        let kept = r.lines.any { l => l.plan.key == plan.key && stays(l, plans) }
+        if !kept { fresh.push(make_return(plan)?) }
+    }
+    let leaving: Vec<ReturnLine> = []
+    let at = 0u64
+    while at < r.lines.len() {
+        if stays(r.lines[at], plans) {
+            at += 1
+            continue
+        }
+        let .Some(old) = r.lines.try_remove(at) else { break }
+        if old.leaving {
+            // The mixer has not run since: the line in its place may be there already.
+            if (plans.any { p => p.key == old.plan.key && p.epoch == old.plan.epoch }) { leaving.push(move old) }
+            continue
+        }
+        for i in 0..fresh.len() {
+            if fresh[i].plan.key == old.plan.key && fresh[i].plan.epoch == old.plan.epoch {
+                hand_over(move old, mut fresh[i], mut leaving)
+                break
+            }
+        }
+    }
+    while fresh.try_remove(0) is .Some(line) { r.lines.push(move line) }
+    // Last, so that they take no room from those that go on.
+    while leaving.try_remove(0) is .Some(line) { r.lines.push(move line) }
+}
+
 /// Replace every line and route. A line that is not named ends here, with
-/// all sound it held. One whose connection or sources changed starts again.
+/// all sound it held. One whose connection changed starts again, and one
+/// that leaves out somebody else crosses over within a tick.
 /// A refused plan changes nothing; call `clear` if it was meant to revoke.
 pub fn Returns.set(mut r: Returns, plans: [ReturnPlan], routes: [TalkRoute]) fails { RenderError } {
     if plans.len() > MAX_RETURN_LINES || routes.len() > MAX_RETURN_LINES * MAX_LINE_TALKERS { fail RenderError.Capacity }
@@ -172,14 +221,9 @@ pub fn Returns.set(mut r: Returns, plans: [ReturnPlan], routes: [TalkRoute]) fai
     for route in routes {
         if route.talker == 0 || route.talker == route.line || !(plans.any { p => p.key == route.line }) { fail RenderError.Routing }
     }
-    let fresh: Vec<ReturnLine> = []
-    for plan in plans {
-        let kept = r.lines.any { l => l.plan.key == plan.key && l.plan.epoch == plan.epoch && same_party(l.plan, plan) }
-        if !kept { fresh.push(make_return(plan)?) }
-    }
-    r.lines.retain { l => plans.any { p => p.key == l.plan.key && p.epoch == l.plan.epoch && same_party(p, l.plan) } }
-    while fresh.try_remove(0) is .Some(line) { r.lines.push(move line) }
+    replace_lines(mut r, plans)?
     for line in mut r.lines {
+        if line.leaving { continue }
         for plan in plans { if plan.key == line.plan.key { line.plan = plan } }
         line.routes.clear()
         for route in routes {
@@ -195,7 +239,7 @@ pub fn Returns.clear(mut r: Returns) { r.lines.clear() }
 /// after a tick that failed and for any connection but the present one.
 pub fn Returns.block(r: Returns, key: u64, epoch: u64) -> Option<[f32]> {
     for i in 0..r.lines.len() {
-        if r.lines[i].plan.key != key || r.lines[i].plan.epoch != epoch || r.lines[i].length == 0 { continue }
+        if r.lines[i].leaving || r.lines[i].plan.key != key || r.lines[i].plan.epoch != epoch || r.lines[i].length == 0 { continue }
         return .Some(r.lines[i].samples[0..r.lines[i].length])
     }
     .None
@@ -203,7 +247,7 @@ pub fn Returns.block(r: Returns, key: u64, epoch: u64) -> Option<[f32]> {
 
 pub fn Returns.report(r: Returns, key: u64) -> Option<ReturnReport> {
     for line in r.lines {
-        if line.plan.key != key { continue }
+        if line.leaving || line.plan.key != key { continue }
         return .Some(ReturnReport {
             key, epoch: line.plan.epoch, fault: line.fault, talking: line.talking, dimmed: line.talking && line.plan.dim,
             peaks: stereo_peaks(line.samples[0..line.length]),
@@ -337,6 +381,9 @@ priv fn follow_cues(mut line: ReturnLine, a: LiveAudio, show: freemix.engine.Sho
     line.base = Ramp { from: line.base.to, to: if any { 0.0 } else { 1.0 } }
 }
 
+/// A line that another one replaces only fades out.
+priv fn wanted_feed(line: ReturnLine, controls: HeadphoneControls) -> Option<ReturnFeed> { if line.leaving { .None } else { chosen_feed(line.plan.source, controls) } }
+
 /// Fit the mixer to the lines. Allocates only when a line's voice or source
 /// changed, or the mixer was rebuilt. A line that cannot be served is silent;
 /// nothing here fails the tick.
@@ -350,7 +397,7 @@ priv fn prepare_returns(mut a: LiveAudio, p: freemix.model.Project, show: freemi
     let needed: Vec<Exclusion> = []
     for line in mut r.lines {
         line.fault = .None
-        let want = chosen_feed(line.plan.source, controls)
+        let want = wanted_feed(line, controls)
         let from = line.bed.to
         if from == 0.0 { line.feed = want }
         line.bed = Ramp { from, to: if want.is_some() && line.feed == want { 1.0 } else { 0.0 } }
@@ -474,8 +521,8 @@ priv fn talk_block(talk: [TalkBlock], key: u64, frames: u64) -> Option<u64> {
     .None
 }
 
-/// `other` is the block of the line that this one carries, if it does.
-priv fn finish_return(mut line: ReturnLine, a: LiveAudio, talk: [TalkBlock], other: [f32]) fails { RenderError } {
+/// The source of a line, before its level. `other` is the block of the line that this one carries, if it does.
+priv fn lay_source(mut line: ReturnLine, a: LiveAudio, other: [f32]) fails { RenderError } {
     let n = a.length
     if n > line.samples.len() { fail RenderError.Capacity }
     for i in 0..n { line.samples[i] = 0.0 }
@@ -492,6 +539,25 @@ priv fn finish_return(mut line: ReturnLine, a: LiveAudio, talk: [TalkBlock], oth
             line.bed = NOTHING
         }
         for h in line.cues { if h.block().len() == n { accumulate_ramp(h.block(), line.bed, mut line.samples[0..n]) } }
+    }
+}
+
+/// Takes the replaced lines out, each with what is left of its source.
+priv fn take_leaving(mut r: Returns, a: LiveAudio) -> Vec<ReturnLine> {
+    let leaving: Vec<ReturnLine> = []
+    while r.lines.len() > 0 && r.lines[r.lines.len() - 1].leaving {
+        let .Some(old) = r.lines.try_remove(r.lines.len() - 1) else { break }
+        if (try lay_source(mut old, a, [])).is_ok() { leaving.push(move old) }
+    }
+    leaving
+}
+
+priv fn finish_return(mut line: ReturnLine, a: LiveAudio, talk: [TalkBlock], other: [f32], leaving: [ReturnLine]) fails { RenderError } {
+    let n = a.length
+    lay_source(mut line, a, other)?
+    for old in leaving {
+        if old.plan.key != line.plan.key || old.plan.epoch != line.plan.epoch || old.samples.len() < n { continue }
+        for i in 0..n { line.samples[i] += old.samples[i] }
     }
     line.talking = line.routes.any { key => talk_block(talk, key, n / 2).is_some() }
     let dim = if line.talking && line.plan.dim { freemix.audio.MONITOR_DIM_MILLIDB } else { 0 }
@@ -543,22 +609,24 @@ pub fn LiveAudio.render_with_returns(mut a: LiveAudio, p: freemix.model.Project,
     for line in mut r.lines {
         for _ in 0..line.lent { if phones.try_remove(own) is .Some(h) { line.cues.push(move h) } }
     }
+    // Also after a failure: they had their tick.
+    let leaving = take_leaving(mut r, a)
     let report = result?
     for line in mut r.lines {
-        if carries_line(line).is_none() && (try finish_return(mut line, a, talk, [])).is_err() { line.length = 0 }
+        if carries_line(line).is_none() && (try finish_return(mut line, a, talk, [], leaving)).is_err() { line.length = 0 }
     }
     for i in 0..r.lines.len() {
         let .Some(key) = carries_line(r.lines[i]) else { continue }
         let from = 0u64
         while from < r.lines.len() && !(r.lines[from].plan.key == key && carries_line(r.lines[from]).is_none()) { from += 1 }
         if from == r.lines.len() {
-            if (try finish_return(mut r.lines[i], a, talk, [])).is_err() { r.lines[i].length = 0 }
+            if (try finish_return(mut r.lines[i], a, talk, [], leaving)).is_err() { r.lines[i].length = 0 }
             continue
         }
         let fault = r.lines[from].fault
         let length = r.lines[from].length
         let block = std.mem.replace(mut r.lines[from].samples, [])
-        if (try finish_return(mut r.lines[i], a, talk, block[0..length])).is_err() { r.lines[i].length = 0 }
+        if (try finish_return(mut r.lines[i], a, talk, block[0..length], leaving)).is_err() { r.lines[i].length = 0 }
         r.lines[from].samples = move block
         if r.lines[i].fault.is_none() { r.lines[i].fault = fault }
     }

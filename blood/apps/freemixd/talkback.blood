@@ -235,6 +235,11 @@ priv fn slot_output(project: freemix.model.Project, number: u64) -> freemix.type
     freemix.types.OutputId { value: 0 }
 }
 
+/// Whether the last tick left out other sources for this same connection.
+priv fn moves_own(plans: [freemix.live_audio.ReturnPlan], guest: u64, generation: u64, own: freemix.live_audio.OwnSources) -> bool {
+    plans.any { p => p.key == guest && p.epoch == generation && p.own != own }
+}
+
 /// Step 1, before the mixer. `frames` is the mixer's `next_frames`. Asks the
 /// lobby about every guest, ends the queues of those who left, and returns
 /// the voices of guests bound to an input.
@@ -261,6 +266,7 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
     for line in lines {
         let guest = line.guest.value
         let .Some(i) = talk_path(t, guest, line.generation) else { continue }
+        let own = freemix.live_audio.own_source(line.input)
         t.paths[i].audio_in = line.audio_in
         // The permission may have ended after the queue was filled.
         let term = freemix.guest.guest_voice_term(t.desk, line.guest, line.generation) ?? 0
@@ -277,14 +283,15 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
         if line.audio_in {
             if line.input is .Some(input) {
                 feeds.push(VoiceFeed { input, guest, generation: line.generation, term })
-                sources.push(freemix.live_audio.SourceBlock { input, samples: voice.clone(), channels: 1, layout: .Some(.Mono) })
+                // In the tick that binds it, the return still fades out of the mix that would have this voice.
+                if !moves_own(t.plans, guest, line.generation, own) { sources.push(freemix.live_audio.SourceBlock { input, samples: voice.clone(), channels: 1, layout: .Some(.Mono) }) }
             }
             t.talk.push(freemix.live_audio.TalkBlock { key: guest, samples: move voice })
         }
         let source = talk_source(line.source)
         if source is .Output { output } { source = .Output { output: slot_output(project, output.value) } }
         plans.push(freemix.live_audio.ReturnPlan {
-            key: guest, epoch: line.generation, own: freemix.live_audio.own_source(line.input), source, gain_millidb: line.levels.gain_millidb,
+            key: guest, epoch: line.generation, own, source, gain_millidb: line.levels.gain_millidb,
             muted: line.levels.muted, talk_gain_millidb: line.levels.talk_gain_millidb, dim: line.levels.dim,
         })
         if t.seat.is_none() { continue }

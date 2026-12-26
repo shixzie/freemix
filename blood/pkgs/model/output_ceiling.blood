@@ -48,8 +48,6 @@ pub fn with_ceiling(rows: [OutputCeiling], row: OutputCeiling) -> Vec<OutputCeil
 
 pub fn Project.ceiling(p: Project, kind: CeilingKind, number: u64) -> Option<i64> { ceiling_of(p.output_ceilings, kind, number) }
 
-pub fn Project.set_ceiling(mut p: Project, row: OutputCeiling) { p.output_ceilings = with_ceiling(p.output_ceilings, row) }
-
 /// Forgets the row of one output, which then follows that of its kind.
 pub fn forget_ceiling(rows: [OutputCeiling], kind: CeilingKind, number: Option<u64>) -> Vec<OutputCeiling> {
     let kept: Vec<OutputCeiling> = []
