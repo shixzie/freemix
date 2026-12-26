@@ -277,6 +277,34 @@ Rows: RC-004, SW-001 (keyboard part).
 
 ## 1.4 Metal
 
+### Vulkan compute probe
+
+On 26 December 2026 the Blood 0.0.23 development build of `freemix-gpu-probe`
+opened the integrated Apple M5 on macOS 27.3 arm64 through MoltenVK 1.4.2
+(Vulkan 1.1.357). On one 1920×1080 RGBA picture, inversion matched all
+8,294,400 bytes of the CPU result. With a 33-point tetrahedral 3D LUT,
+1,868 bytes differed by one code value and all other bytes matched. Both
+kernels preserved every alpha byte. This checks compute and readback.
+Sustained frame rate, concurrent outputs and device recovery remain untested.
+
+From `blood/`, set `MVK_LIB` to the directory containing the macOS
+`libMoltenVK.dylib` from the [MoltenVK release](https://github.com/KhronosGroup/MoltenVK/releases/tag/v1.4.2).
+The tested `MoltenVK-macos.tar` had SHA-256
+`f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e`.
+
+```sh
+DB=$(mktemp -d)
+blood check --db "$DB/store" pkgs/vulkan apps/freemix-gpu-probe
+blood test --db "$DB/store" pkgs/vulkan --engine native
+blood build --dev --db "$DB/store" freemix_gpu_probe.main -o "$DB/probe"
+MVK_CONFIG_FAST_MATH_ENABLED=0 DYLD_LIBRARY_PATH="$MVK_LIB" "$DB/probe"
+```
+
+Require a hardware device in the first line, `ok` and exit 0. Exit 3
+means the loader or compute device was unavailable.
+
+### Metal compositor
+
 Rows: IN-008, IN-020, SW-009, GX-002, GX-011 (Metal output).
 
 **Already proven.** On 26 December 2026, Apple M5, macOS 27.3 arm64, Blood 0.0.23, all ten `pkgs/metal` tests passed natively. They include GPU/CPU pixel comparisons, scene placement, upload reuse and memory release. One 60-frame 1080p test averaged 1,342 µs per frame including two uploads and readback (529 µs GPU time). This measures the compositor alone. The full show and Linux comparison below remain open.

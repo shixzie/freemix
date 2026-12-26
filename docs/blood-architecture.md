@@ -31,7 +31,9 @@ refused and never converted.
 Platform evidence:
 
 - On Apple M5, the Metal package passed native compositor tests, including pixel comparisons
-  against the CPU. The CPU draws every picture on air on Linux. Vulkan still needs hardware tests.
+  against the CPU. The Vulkan probe also passed [two shader comparisons on the
+  M5 through MoltenVK](../blood/CERTIFICATION.md#vulkan-compute-probe).
+  The CPU draws every picture on air on Linux.
 - The macOS arm64 checks include offscreen AppKit windows and VideoToolbox media trials.
   Full show and packaging checks remain open. Windows is untested.
 - No person has used the windows of Studio.
