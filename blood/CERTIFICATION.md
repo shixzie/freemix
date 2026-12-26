@@ -766,6 +766,25 @@ Rows: SW-007, SW-008, IN-020, IN-021, IN-022.
 
 **Pass.** Sound and picture stay together. No skipped picture on the machine that is to be certified. Judgement of keys in words and pictures. **Script.** `perf_show.sh` for speed with files.
 
+### Direct VideoToolbox guest encoder diagnostic (macOS arm64)
+
+Run from `blood/` with the supported Homebrew FFmpeg 9.1 libraries,
+`ffmpeg` and `ffprobe`. Set `DB` to a private build directory and `OUT`
+to a new directory on a local disk.
+
+```sh
+blood build --db "$DB" freemix_av_probe.main -o "$DB/freemix-av-probe"
+python3 tools/av_probe.py "$DB/freemix-av-probe" "$OUT"
+```
+
+The supervisor allows one 15-second capture. Require 90 ordered 720p30
+pictures, forced IDRs at 0, 30 and 60, complete RTP reassembly and an
+independent software decode. The encoder requires hardware. The synthetic
+input uses limited-range BT.709 and a 2.5 Mb/s target. The loopback checks
+the agreed Constrained Baseline level 3.1 profile and packetization mode 1.
+It does not exchange SDP with a browser or measure network latency.
+The daemon does not select this diagnostic encoder.
+
 ## 3.5 PTZ
 
 Row: IN-028.

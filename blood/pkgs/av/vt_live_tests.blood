@@ -1,0 +1,96 @@
+namespace freemix.av
+
+// A different 16x8 tile field every draw. Seven bars carry the ordinal;
+// the eighth is always bright. The first 64 lines have constant U and V.
+priv fn vt_pattern(i: u64) -> Vec<u8> {
+    let pixels = Vec.zeroed_u8(VT_BYTES)
+    let seed = 17 + i * 1_000_003
+    for tile in 0..7200 {
+        seed = (1664525 * seed + 1013904223) % 4294967296
+        let x = tile % 80
+        let y = tile / 80
+        let luma = if y >= 8 { 48 + (seed >> 25) } else if x >= 70 || ((i >> (x / 10)) & 1) == 1 { 200 } else { 52 }
+        let block = std.simd.u8x16.splat(luma.to_u8())
+        for row in 0..8 { block.store(mut pixels, (y * 8 + row) * 1280 + x * 16) }
+    }
+    for j in 0..14400 {
+        let u = if j < 1280 { 96 } else { 100 + ((j / 40 + i) % 56) }
+        let v = if j < 1280 { 164 } else { 154 - ((j % 40 + i) % 52) }
+        std.simd.u8x16.splat(u.to_u8()).store(mut pixels, 921600 + j * 16)
+        std.simd.u8x16.splat(v.to_u8()).store(mut pixels, 1152000 + j * 16)
+    }
+    pixels
+}
+
+// Sporadic gaps on the draw clock, independently of the codec's 30 fps.
+priv fn vt_draw(i: u64) -> u64 { 77000 + i * 1000 / 30 + (i / 17) * 111 }
+
+priv struct VtCapture {
+    start: u64
+    offered: Vec<u64> = []
+    accepted: Vec<u64> = []
+    received: u64 = 0
+    full: u64 = 0
+    bytes: Vec<u8> = []
+    log: str = ""
+}
+
+priv fn vt_capture(id: u64, mut c: VtCapture) -> bool needs { H264Vt, std.sys.Clock } {
+    let pixels: Vec<u8> = []
+    while std.sys.Clock.now() - c.start < 12_000_000_000 {
+        let i = c.offered.len()
+        if i < 90 && std.sys.Clock.now() - c.start >= i * 1_000_000_000 / 30 {
+            if pixels.is_empty() { pixels = vt_pattern(i) }
+            let before = std.sys.Clock.now() - c.start
+            let result = H264Vt.offer(id, vt_draw(i), i % 30 == 0, pixels)
+            let after = std.sys.Clock.now() - c.start
+            if result == .Failed { return false }
+            if result == .Full { c.full += 1 } else {
+                pixels = []
+                c.offered.push(before)
+                c.accepted.push(after)
+                if i == 89 { H264Vt.finish(id) }
+            }
+        }
+        match H264Vt.poll(id) {
+            .Failed => return false,
+            .Pending => std.sys.Clock.sleep(std.time.nanos(250_000)),
+            .Ended => return c.received == 90,
+            .Packet { pts_ms, codec_ms, keyframe, bytes } => {
+                let got = std.sys.Clock.now() - c.start
+                let n = c.received
+                if n >= c.offered.len() || pts_ms != vt_draw(n) || codec_ms != n * 1000 / 30 || (n % 30 == 0 && !keyframe) { return false }
+                c.log.push("${n} ${pts_ms} ${codec_ms} ${keyframe} ${bytes.len()} ${c.offered[n]} ${c.accepted[n]} ${got} ${c.full}\n")
+                c.bytes.push_bytes(bytes)
+                c.received += 1
+            },
+        }
+    }
+    false
+}
+
+test "VT session rejects other formats before worker launch and optionally captures paced 720p30" {
+    provide { std.Unsafe } { provide { CodecSys, VideoSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { H264Vt.Live } {
+            assert H264Vt.request(1280, 720, 60, 2_500_000) is .None
+            assert H264Vt.request(1920, 1080, 30, 2_500_000) is .None
+            assert H264Vt.request(1280, 720, 30, 4_000_000) is .None
+            let .Some(dir) = std.sys.Env.var_non_empty("FM_AV_VT_SESSION_DIR") else { return }
+            let .Some(id) = H264Vt.request(1280, 720, 30, 2_500_000) else { assert false; return }
+            let c = VtCapture { start: std.sys.Clock.now() }
+            let success = scope {
+                let worker = fork { H264Vt.worker(id) }
+                let ok = vt_capture(id, mut c)
+                H264Vt.close(id)
+                match std.tasks.Task.join(move worker) { .Ok(done) => done && ok, .Err(_) => false }
+            }
+            assert success
+            let .Some(next) = H264Vt.request(1280, 720, 30, 2_500_000) else { assert false; return }
+            assert next != id && H264Vt.poll(id) is .Failed && H264Vt.poll(next) is .Pending
+            H264Vt.close(next)
+            assert !std.sys.Fs.exists("${dir}/session.h264")? && !std.sys.Fs.exists("${dir}/session.packets")?
+            std.sys.Fs.write("${dir}/session.h264", c.bytes)?
+            std.sys.Fs.write("${dir}/session.packets", std.bytes.of_str(c.log))?
+        }
+    } }
+}

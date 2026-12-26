@@ -1,0 +1,151 @@
+namespace freemix.av
+
+/// Annex B, one complete access unit per packet. Use pts_ms for the caller's
+/// original draw time. codec_ms is the encoder packet timestamp for diagnostics.
+@derive(Eq, Show)
+pub enum VtPoll {
+    Pending
+    Ended
+    Failed
+    Packet { pts_ms: u64, codec_ms: u64, keyframe: bool, bytes: Vec<u8> }
+}
+
+/// One producer, consumer and dedicated scoped worker per provider. Request
+/// reserves a generation, not a device. Run worker(id) once on its own task;
+/// finish drains, close aborts. Join before requesting the next generation.
+/// Only trusted tightly packed limited-range BT.709 I420, 720p30 at 2.5 Mb/s.
+/// Require arm64 macOS, the checked FFmpeg 9.1 ABI, hardware CBR and
+/// Constrained Baseline level 3.1. Failed open is reported by poll/worker.
+/// A Full offer consumes no timestamp or key request; retry with the same flag.
+/// Keep polling until Ended or Failed before closing a graceful drain.
+pub shareable service H264Vt {
+    fn request(width: u64, height: u64, rate: u64, bitrate_bps: u64) -> Option<u64>
+    fn ready(id: u64) -> bool
+    fn offer(id: u64, pts_ms: u64, force_keyframe: bool, i420: [u8]) -> VideoOffer
+    fn poll(id: u64) -> VtPoll
+    fn finish(id: u64)
+    fn close(id: u64)
+    fn worker(id: u64) -> bool
+}
+
+priv const VT_SESSION: VideoSize = VideoSize { width: 1280, height: 720, rate: 30, bitrate: 2_500_000 }
+priv const VT_BYTES: u64 = 1_382_400
+priv const VT_PACKET_LIMIT: u64 = 524_288
+priv const VT_DELAY: u64 = 8
+
+@derive(Copy, Eq)
+priv enum VtPhase { Closed, Feeding, Finishing, Ended, Failed }
+
+// No codec resources in shared state. A worker may hold one additional input
+// and one additional output while the two bounded FIFOs are full.
+priv struct VtBox {
+    id: u64 = 0
+    phase: VtPhase = .Closed
+    running: bool = false
+    opened: bool = false
+    last: Option<u64> = .None
+    submitted: u64 = 0
+    waiting: Vec<VideoInput> = []
+    ready: Vec<VtPoll> = []
+}
+
+priv fn vt_reserve(mut b: VtBox) -> Option<u64> {
+    if b.running || b.phase != .Closed || b.id == 0xffff_ffff_ffff_ffff { return .None }
+    let id = b.id + 1
+    b = VtBox { id, phase: .Feeding }
+    .Some(id)
+}
+
+priv fn vt_accept(b: VtBox, id: u64, pts: u64, n: u64) -> VideoOffer {
+    if b.id != id || b.phase != .Feeding || n != VT_BYTES || pts > 900_000_000_000_000 { return .Failed }
+    if b.submitted >= 27_000_000_000_000 { return .Failed }
+    if b.last is .Some(prev) && pts <= prev { return .Failed }
+    if b.waiting.len() >= 2 { return .Full }
+    .Accepted
+}
+
+priv fn vt_enqueue(mut b: VtBox, id: u64, pts: u64, force: bool, move pixels: Vec<u8>) -> VideoOffer {
+    let status = vt_accept(b, id, pts, pixels.len())
+    if status != .Accepted { return status }
+    b.waiting.push(VideoInput { pts, codec_ms: b.submitted * 1000 / VT_SESSION.rate, force: force || b.submitted == 0, pixels })
+    b.submitted += 1
+    b.last = .Some(pts)
+    .Accepted
+}
+
+priv fn vt_poll(mut b: VtBox, id: u64) -> VtPoll {
+    if b.id != id || b.phase == .Closed || b.phase == .Failed { return .Failed }
+    if b.ready.try_remove(0) is .Some(packet) { return packet }
+    if b.phase == .Ended { .Ended } else { .Pending }
+}
+
+priv fn vt_stop(mut b: VtBox, id: u64) {
+    if b.id != id { return }
+    b.phase = .Closed
+    b.waiting = []
+    b.ready = []
+}
+
+priv fn vt_claim(mut b: VtBox, id: u64) -> bool {
+    if b.id != id || b.running || (b.phase != .Feeding && b.phase != .Finishing) { return false }
+    b.running = true
+    true
+}
+
+priv fn vt_retire(mut b: VtBox, id: u64, ok: bool) {
+    if b.id != id { return }
+    b.running = false
+    if b.phase == .Closed { return }
+    if ok { b.phase = .Ended; return }
+    b.phase = .Failed
+    b.waiting = []
+    b.ready = []
+}
+
+priv enum VtWork { Stop, Wait, Drain, Frame(VideoInput) }
+
+priv fn vt_take(mut b: VtBox, id: u64) -> VtWork {
+    if b.id != id || b.phase == .Closed { return .Stop }
+    if b.ready.len() >= 4 { return .Wait }
+    if b.waiting.try_remove(0) is .Some(input) { return .Frame(input) }
+    if b.phase == .Finishing { .Drain } else { .Wait }
+}
+
+priv fn vt_publish(mut b: VtBox, id: u64, mut out: Option<VtPoll>) -> VideoOffer {
+    if b.id != id || b.phase == .Closed { return .Failed }
+    if b.ready.len() >= 4 { return .Full }
+    let .Some(packet) = std.mem.take(mut out) else { return .Failed }
+    b.ready.push(packet)
+    .Accepted
+}
+
+pub layer H264Vt.Live: H264Vt needs { CodecSys, VideoSys, std.tasks.Tasks } {
+    let state: std.sync.Mutex<VtBox> = std.sync.Mutex.new(VtBox {})
+
+    fn request(width: u64, height: u64, rate: u64, bitrate_bps: u64) -> Option<u64> {
+        if !(std.os.target() is .MacOs) || width != VT_SESSION.width || height != VT_SESSION.height ||
+            rate != VT_SESSION.rate || bitrate_bps != VT_SESSION.bitrate { return .None }
+        state.with { mut b => vt_reserve(mut b) }
+    }
+    fn ready(id: u64) -> bool {
+        state.with { mut b => b.id == id && b.opened && b.running && b.phase == .Feeding }
+    }
+    fn offer(id: u64, pts_ms: u64, force_keyframe: bool, i420: [u8]) -> VideoOffer {
+        let status = state.with { mut b => vt_accept(b, id, pts_ms, i420.len()) }
+        if status != .Accepted { return status }
+        let pixels = i420.to_vec()
+        state.with { mut b => vt_enqueue(mut b, id, pts_ms, force_keyframe, move pixels) }
+    }
+    fn poll(id: u64) -> VtPoll { state.with { mut b => vt_poll(mut b, id) } }
+    fn finish(id: u64) {
+        state.with { mut b => if b.id == id && b.phase == .Feeding { b.phase = .Finishing } }
+    }
+    fn close(id: u64) { state.with { mut b => vt_stop(mut b, id) } }
+    fn worker(id: u64) -> bool {
+        let claimed = state.with { mut b => vt_claim(mut b, id) }
+        if !claimed { return false }
+        let ok = vt_run(state, id)
+        state.with { mut b => vt_retire(mut b, id, ok) }
+        ok
+    }
+}

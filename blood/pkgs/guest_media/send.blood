@@ -244,13 +244,17 @@ pub fn PictureOut.give(mut v: PictureOut, now_ms: u64, picture: [u8]) -> bool {
 pub fn PictureOut.pump(mut v: PictureOut, now_ms: u64) -> Vec<Outgoing> needs { freemix.process.Processes, std.sys.Env } {
     let out: Vec<Outgoing> = []
     for frame in v.frames(now_ms) {
-        for i in 0..frame.payloads.len() {
-            out.push(Outgoing {
-                timestamp: ((frame.at_ms * 90) & 0xffff_ffff).to_u32(), marker: i + 1 == frame.payloads.len(), payload: frame.payloads[i].clone(),
-            })
-        }
+        picture_packets(mut out, frame)
     }
     out
+}
+
+priv fn picture_packets(mut out: Vec<Outgoing>, frame: EncodedFrame) {
+    for i in 0..frame.payloads.len() {
+        out.push(Outgoing {
+            timestamp: ((frame.at_ms * 90) & 0xffff_ffff).to_u32(), marker: i + 1 == frame.payloads.len(), payload: frame.payloads[i].clone(),
+        })
+    }
 }
 
 /// The same as whole pictures, in the order they were given.

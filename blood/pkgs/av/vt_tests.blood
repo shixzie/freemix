@@ -1,0 +1,15 @@
+namespace freemix.av
+
+test "VT outbound I420 requires Annex B slices and in-band sets for IDR" {
+    assert !vt_framed(b"", false)
+    assert !vt_framed(b"\x00\x00\x00\x01\x65\x01", true)
+    assert !vt_framed(b"\x00\x00\x00\x01\x41\x01", true)
+    assert !vt_framed(b"\x00\x00\x00\x02\x41\x01", false)
+    assert !vt_framed(b"\x00\x00\x00\x01\x41\x01\x00\x00\x01\x65\x01", false)
+    assert vt_framed(b"\x00\x00\x00\x01\x41\x01", false)
+    assert vt_profile([66, 192, 31, 1])
+    assert vt_profile([66, 224, 31, 1])
+    assert !vt_profile([66, 192, 31])
+    assert !vt_profile([66, 193, 31, 1])
+    assert !vt_profile([66, 192, 32, 1])
+}

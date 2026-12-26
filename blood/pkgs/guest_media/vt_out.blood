@@ -1,0 +1,24 @@
+namespace freemix.guest_media
+
+/// This path only takes the canonical FreeMix H.264 agreement. The generic
+/// preference check alone ignores constraints and level. Require each FMTP
+/// exactly once, in any order, and a dynamic payload type.
+pub fn vt_send_agreed(codec: freemix.network.WebrtcSdpCodec) -> bool {
+    let want = freemix.network.WebrtcCodecPreference.h264_constrained_baseline()
+    if codec.name != .H264 || codec.payload_type < 96 || codec.payload_type > 127 || codec.fmtp.len() != 3 { return false }
+    if codec.fmtp_value("profile-level-id") != .Some("42e01f") || codec.fmtp_value("packetization-mode") != .Some("1") { return false }
+    for field in want.fmtp { if !codec.fmtp.contains(field) { return false } }
+    true
+}
+
+/// Trusted local VideoToolbox output only. SPS 42c01f and SDP 42e01f both
+/// signal Constrained Baseline (42, x1xx0000), level 3.1. Preserve the SPS.
+pub fn vt_outgoing(codec: freemix.network.WebrtcSdpCodec, draw_ms: u64, keyframe: bool, annex_b: [u8]) -> Option<Vec<Outgoing>> {
+    if !vt_send_agreed(codec) || draw_ms > 900_000_000_000_000 { return .None }
+    let .Some(units) = freemix.av.vt_annex_b_units(annex_b, keyframe) else { return .None }
+    let payloads = freemix.network.rtp_h264_payloads(units, freemix.network.WEBRTC_MAX_PAYLOAD_BYTES)
+    if payloads.is_empty() { return .None }
+    let out: Vec<Outgoing> = []
+    picture_packets(mut out, EncodedFrame { at_ms: draw_ms, keyframe, payloads })
+    .Some(out)
+}

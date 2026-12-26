@@ -1,0 +1,33 @@
+namespace freemix_av_probe
+
+test "VT probe agreement rejects lower levels, wrong constraints, missing or duplicate FMTP and mode zero" {
+    assert freemix.guest_media.vt_send_agreed(agreed())
+    for profile in ["42001f", "42e00d", "42e020", "64001f", "42c01f"] {
+        let c = agreed()
+        c.fmtp[2].value = profile.clone()
+        assert !freemix.guest_media.vt_send_agreed(c)
+    }
+    let codec = agreed()
+    codec.fmtp[1].value = "0"
+    assert !freemix.guest_media.vt_send_agreed(codec)
+    codec = agreed()
+    codec.fmtp.truncate(2)
+    assert !freemix.guest_media.vt_send_agreed(codec)
+    codec.fmtp.push(freemix.network.WebrtcFmtpParam.new("packetization-mode", "1"))
+    assert !freemix.guest_media.vt_send_agreed(codec)
+    codec = agreed()
+    codec.name = .Vp8
+    assert !freemix.guest_media.vt_send_agreed(codec)
+}
+
+test "VT probe fragmented IDR returns byte exact through guest RTP and rejects missing sets" {
+    let r = loopback()
+    let idr: Vec<u8> = [0,0,0,1,0x67,66,192,31,1, 0,0,0,1,0x68,1, 0,0,0,1,0x65,1]
+    for _ in 0..3000 { idr.push(43) }
+    assert round_trip(mut r, 777, true, idr)
+    assert r.fragments == 3 && r.markers == 1 && r.count == 5 && r.largest == 1192 && r.stream == idr
+    assert !round_trip(mut r, 810, true, [0,0,0,1,0x65,1])
+    idr[7] = 32
+    assert !round_trip(mut r, 810, true, idr)
+    assert !round_trip(mut r, 810, false, [0,0,1,0x41,1])
+}

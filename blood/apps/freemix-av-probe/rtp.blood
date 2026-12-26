@@ -1,0 +1,58 @@
+namespace freemix_av_probe
+
+priv fn agreed() -> freemix.network.WebrtcSdpCodec {
+    let pref = freemix.network.WebrtcCodecPreference.h264_constrained_baseline()
+    freemix.network.WebrtcSdpCodec { payload_type: 97, name: pref.name, fmtp: pref.fmtp, feedback: pref.feedback }
+}
+
+priv struct Loopback {
+    codec: freemix.network.WebrtcSdpCodec
+    assembler: freemix.network.RtpFrameAssembler
+    stream: Vec<u8> = []
+    wire: Vec<u8> = []
+    count: u64 = 0
+    largest: u64 = 0
+    fragments: u64 = 0
+    markers: u64 = 0
+}
+
+priv fn loopback() -> Loopback {
+    Loopback { codec: agreed(), assembler: freemix.network.RtpFrameAssembler.new(.H264) }
+}
+
+// Save length-prefixed clear RTP locally, including a sequence rollover.
+priv fn transmit(mut r: Loopback, p: freemix.guest_media.Outgoing) -> Option<freemix.network.RtpPacket> {
+    if p.payload.is_empty() || p.payload.len() > freemix.network.WEBRTC_MAX_PAYLOAD_BYTES { return .None }
+    let packet = freemix.network.RtpPacket {
+        marker: p.marker, payload_type: r.codec.payload_type, sequence: ((65500 + r.count) % 65536).to_u16(),
+        timestamp: p.timestamp, ssrc: 0x464d5654, csrc: [], extension: .None, payload: p.payload.clone()
+    }
+    let bytes = packet.build() ?? { return .None }
+    if bytes.len() > 1192 || bytes.len() != p.payload.len() + 12 { return .None }
+    let parsed = freemix.network.RtpPacket.parse(bytes) ?? { return .None }
+    if parsed != packet { return .None }
+    r.largest = std.num.max(r.largest, bytes.len())
+    if p.marker { r.markers += 1 }
+    if p.payload[0] & 31 == 28 { r.fragments += 1 }
+    r.wire.push_u16_be(bytes.len().to_u16())
+    r.wire.push_bytes(bytes)
+    r.count += 1
+    .Some(parsed)
+}
+
+priv fn round_trip(mut r: Loopback, pts: u64, key: bool, bytes: Vec<u8>) -> bool {
+    let .Some(out) = freemix.guest_media.vt_outgoing(r.codec, pts, key, bytes) else { return false }
+    let stamp = ((pts * 90) & 0xffff_ffff).to_u32()
+    for i in 0..out.len() {
+        let .Some(p) = transmit(mut r, out[i]) else { return false }
+        if p.marker != (i + 1 == out.len()) || p.timestamp != stamp { return false }
+        let frames = r.assembler.push(p)
+        if !p.marker {
+            if !frames.is_empty() { return false }
+            continue
+        }
+        if frames.len() != 1 || frames[0].timestamp != stamp || frames[0].keyframe != key || frames[0].bytes != bytes { return false }
+        r.stream.push_bytes(frames[0].bytes)
+    }
+    r.assembler.dropped() == 0 && !r.assembler.needs_keyframe()
+}

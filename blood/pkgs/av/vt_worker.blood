@@ -1,0 +1,99 @@
+namespace freemix.av
+
+// The hardware session is configured without B frames. Delayed packets are
+// legal; reordering, duplicate or missing timestamps and lost IDRs are not.
+@derive(Copy)
+priv struct VtStamp { pts: u64, codec_ms: u64, force: bool }
+
+priv fn vt_record(mut pending: Vec<VtStamp>, input: VideoInput) -> bool {
+    if pending.len() >= VT_DELAY { return false }
+    pending.push(VtStamp { pts: input.pts, codec_ms: input.codec_ms, force: input.force })
+    true
+}
+
+priv fn vt_match(mut pending: Vec<VtStamp>, pts: u64, flags: u64, move bytes: Vec<u8>) -> Option<VtPoll> {
+    if pending.is_empty() || bytes.len() > VT_PACKET_LIMIT || (flags & 6) != 0 { return .None }
+    let key = (flags & 1) != 0
+    if pending[0].codec_ms != pts || (pending[0].force && !key) || !vt_framed(bytes, key) { return .None }
+    let .Some(stamp) = pending.try_remove(0) else { return .None }
+    .Some(.Packet { pts_ms: stamp.pts, codec_ms: pts, keyframe: key, bytes })
+}
+
+priv fn vt_output(a: Api, packet: u64, mut pending: Vec<VtStamp>) -> Option<VtPoll> needs { CodecSys } {
+    defer CodecSys.unref(a.unref, packet)
+    let .Some(bytes) = packet_bytes(packet, VT_PACKET_LIMIT) else { return .None }
+    vt_match(mut pending, pointer(packet + VP_PACKET_PTS), video_word(packet + VP_PACKET_FLAGS), move bytes)
+}
+
+priv fn vt_pause() -> bool needs { std.tasks.Tasks } {
+    (try std.tasks.sleep(std.time.millis(1))).is_ok()
+}
+
+priv fn vt_deliver(state: std.sync.Mutex<VtBox>, id: u64, move packet: VtPoll) -> bool needs { std.tasks.Tasks } {
+    let out: Option<VtPoll> = .Some(packet)
+    loop {
+        let result = state.with { mut b => vt_publish(mut b, id, mut out) }
+        if result != .Full { return result == .Accepted }
+        if !vt_pause() { return false }
+    }
+}
+
+priv const VT_AGAIN: i32 = -35 // AVERROR(EAGAIN) on Darwin
+priv const VT_EOF: i32 = -541478725
+
+@derive(Copy, Eq)
+priv enum VtRead { Packet, Done, Error }
+
+priv fn vt_read_status(code: i32, draining: bool, outstanding: u64) -> VtRead {
+    if code == VT_AGAIN && !draining { return .Done }
+    if code == VT_EOF && draining && outstanding == 0 { return .Done }
+    if code == 0 && outstanding > 0 { .Packet } else { .Error }
+}
+
+priv fn vt_collect(a: Api, e: Encoder, state: std.sync.Mutex<VtBox>, id: u64, mut pending: Vec<VtStamp>, draining: bool) -> bool
+    needs { CodecSys, std.tasks.Tasks } {
+    for _ in 0..(VT_DELAY + 1) {
+        let code = CodecSys.transfer(a.receive, e.ctx, e.packet)
+        let status = vt_read_status(code, draining, pending.len())
+        if status != .Packet {
+            if code == 0 { CodecSys.unref(a.unref, e.packet) }
+            return status == .Done
+        }
+        let .Some(packet) = vt_output(a, e.packet, mut pending) else { return false }
+        if !vt_deliver(state, id, move packet) { return false }
+    }
+    false
+}
+
+// Send EAGAIN means the frame is still ours. Require progress on receive
+// before retrying that same frame (or the single end-of-stream marker).
+priv fn vt_send(a: Api, e: Encoder, state: std.sync.Mutex<VtBox>, id: u64, mut pending: Vec<VtStamp>, frame: u64) -> bool
+    needs { CodecSys, std.tasks.Tasks } {
+    let code = CodecSys.transfer(a.send, e.ctx, frame)
+    if code != VT_AGAIN { return code == 0 }
+    let before = pending.len()
+    if !vt_collect(a, e, state, id, mut pending, false) || pending.len() >= before { return false }
+    CodecSys.transfer(a.send, e.ctx, frame) == 0
+}
+
+priv fn vt_run(state: std.sync.Mutex<VtBox>, id: u64) -> bool needs { CodecSys, VideoSys, std.tasks.Tasks } {
+    let .Some(a) = load_api() else { return false }
+    defer unload_api(a)
+    let .Some(e) = vt_open(a, VT_SESSION) else { return false }
+    defer destroy(a, e)
+    state.with { mut b => if b.id == id { b.opened = true } }
+    let pending: Vec<VtStamp> = []
+    loop {
+        let job = state.with { mut b => vt_take(mut b, id) }
+        match job {
+            .Stop => return false,
+            .Wait => { if !vt_pause() { return false } },
+            .Drain => return vt_send(a, e, state, id, mut pending, 0) && vt_collect(a, e, state, id, mut pending, true),
+            .Frame(input) => {
+                if pending.len() >= VT_DELAY || !vt_prepare(a, e, VT_SESSION, input) { return false }
+                if !vt_send(a, e, state, id, mut pending, e.frame) || !vt_record(mut pending, input) { return false }
+                if !vt_collect(a, e, state, id, mut pending, false) { return false }
+            },
+        }
+    }
+}

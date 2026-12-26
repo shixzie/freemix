@@ -1,0 +1,119 @@
+namespace freemix.av
+
+priv const VT_NV12: u32 = 23 // libavutil/pixfmt.h, FFmpeg 9.1
+
+priv fn vt_config(a: Api, ctx: u64, codec: u64, q: VideoSize) -> bool needs { CodecSys, VideoSys } {
+    // In FFmpeg 9.1 on macOS, !require_sw && !allow_sw sets
+    // kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder.
+    video_parameters(a, ctx, q, VT_NV12) &&
+    CodecSys.option(a.option, ctx, c"require_sw", c"0", 1) == 0 &&
+    CodecSys.option(a.option, ctx, c"allow_sw", c"0", 1) == 0 &&
+    CodecSys.option(a.option, ctx, c"realtime", c"1", 1) == 0 &&
+    vt_rate(a, ctx, q) &&
+    CodecSys.option(a.option, ctx, c"time_base", c"1/1000", 0) == 0 &&
+    VideoSys.video_int(a.option_int, ctx, c"b", q.bitrate.to_i64(), 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"bf", c"0", 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"g", c"300", 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"profile", c"578", 1) == 0 && // constrained baseline
+    CodecSys.option(a.option, ctx, c"color_range", c"tv", 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"colorspace", c"bt709", 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"color_trc", c"bt709", 0) == 0 &&
+    CodecSys.option(a.option, ctx, c"color_primaries", c"bt709", 0) == 0 &&
+    CodecSys.start(a.start, ctx, codec, 0) == 0
+}
+
+// The low-delay mode skipped a submitted PTS on high-motion 720p input.
+priv fn vt_rate(a: Api, ctx: u64, q: VideoSize) -> bool needs { CodecSys, VideoSys } {
+    CodecSys.option(a.option, ctx, c"constant_bit_rate", c"1", 1) == 0 &&
+    VideoSys.video_int(a.option_int, ctx, c"maxrate", q.bitrate.to_i64(), 0) == 0
+}
+
+priv fn vt_open(a: Api, q: VideoSize) -> Option<Encoder> needs { CodecSys, VideoSys } {
+    if !(std.os.target() is .MacOs) || !valid_video(q) { return .None }
+    let codec = CodecSys.encoder(a.find_encoder, c"h264_videotoolbox")
+    let .Some(e) = allocate_encoder(a, codec) else { return .None }
+    if vt_config(a, e.ctx, codec, q) && video_buffer(a, e.frame, q, VT_NV12) { return .Some(e) }
+    destroy(a, e)
+    .None
+}
+
+// FFmpeg 9.1's VideoToolbox Annex B writer uses four-byte start codes.
+// Refuse a short prefix rather than treating it as part of the preceding NAL.
+priv fn vt_boundary(data: [u8], start: u64) -> u64 {
+    let pos = start
+    while pos + 2 < data.len() {
+        if data[pos] == 0 && data[pos + 1] == 0 {
+            if data[pos + 2] == 1 { return pos }
+            if data[pos + 2] == 0 && pos + 3 < data.len() && data[pos + 3] == 1 { return pos }
+        }
+        pos += 1
+    }
+    data.len()
+}
+
+priv fn vt_profile(sps: [u8]) -> bool {
+    sps.len() >= 4 && sps[0] == 66 && (sps[1] & 64) != 0 && (sps[1] & 15) == 0 && sps[2] == 31
+}
+
+// Only inspect packets just produced by this encoder. Each IDR needs
+// constrained-baseline SPS and PPS in the same access unit.
+priv fn vt_framed(data: [u8], key: bool) -> bool {
+    let sps = false
+    let pps = false
+    let slice = false
+    let i = 0u64
+    while i < data.len() {
+        if i + 5 >= data.len() || data[i] != 0 || data[i + 1] != 0 || data[i + 2] != 0 || data[i + 3] != 1 { return false }
+        let header = data[i + 4]
+        if header >= 128 { return false }
+        let end = vt_boundary(data, i + 5)
+        if end == i + 5 { return false }
+        match header & 31 {
+            7 => {
+                if !key || !vt_profile(data[i + 5..end]) { return false }
+                sps = true
+            },
+            8 => { if !sps { return false }; pps = true },
+            5 => { if !key || !sps || !pps { return false }; slice = true },
+            1 => { if key { return false }; slice = true },
+            6 | 9 => (),
+            _ => return false,
+        }
+        i = end
+    }
+    slice
+}
+
+// Only trusted I420. The M5's planar path shifted chroma on saturated
+// pictures. Interleave U and V without changing any sample for NV12.
+priv fn vt_prepare(a: Api, e: Encoder, q: VideoSize, input: VideoInput) -> bool needs { CodecSys } {
+    let area = q.width * q.height
+    if input.pixels.len() != area * 3 / 2 || CodecSys.writable(a.writable, e.frame) < 0 { return false }
+    let uv = Vec.zeroed_u8(area / 2)
+    for i in 0..(area / 4) {
+        uv[2 * i] = input.pixels[area + i]
+        uv[2 * i + 1] = input.pixels[area + area / 4 + i]
+    }
+    video_stamp(a, e, q, input)
+    video_plane(e.frame, 0, q.width, q.height, input.pixels[0..area]) &&
+    video_plane(e.frame, 1, q.width, q.height / 2, uv)
+}
+
+/// Split one locally encoded 720p30 VideoToolbox access unit for mode 1.
+/// Require four-byte start codes and in-band Constrained Baseline 3.1 sets
+/// before each IDR. Limit both allocation count and assembler parameter sets.
+pub fn vt_annex_b_units(data: [u8], keyframe: bool) -> Option<Vec<Vec<u8>>> {
+    if data.len() > VT_PACKET_LIMIT || !vt_framed(data, keyframe) { return .None }
+    let units: Vec<Vec<u8>> = []
+    let pos = 0u64
+    while pos < data.len() {
+        if units.len() >= 256 { return .None }
+        let first = pos + 4
+        let end = vt_boundary(data, first + 1)
+        let kind = data[first] & 31
+        if (kind == 7 || kind == 8) && end - first > 1024 { return .None }
+        units.push(data[first..end].to_vec())
+        pos = end
+    }
+    .Some(units)
+}

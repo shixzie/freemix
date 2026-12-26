@@ -1,0 +1,107 @@
+namespace freemix_av_probe
+
+// tools/av_probe.py is the supervising parent. A native call (including
+// encoder teardown) can outlive any cooperative deadline in this process.
+priv const DRAWS: u64 = 90
+priv const TICK: u64 = 1_000_000_000
+
+priv struct Capture {
+    rtp: Loopback
+    opened_ns: u64 = 0
+    drawn: u64 = 0
+    accepted: Vec<u64> = []
+    received: u64 = 0
+    full: u64 = 0
+    late: u64 = 0
+    draws: str = ""
+    packets: str = ""
+}
+
+priv fn draw_pts(i: u64) -> u64 { 77000 + i * 1000 / 30 }
+
+// Never retry a Full offer. Preserve the gap on the draw clock and count it.
+priv fn draw(id: u64, start: u64, mut c: Capture) -> bool needs { freemix.av.H264Vt, std.sys.Clock } {
+    let i = c.drawn
+    let began = std.sys.Clock.now() - start
+    let pixels = vt_pattern(i)
+    let before = std.sys.Clock.now() - start
+    let result = freemix.av.H264Vt.offer(id, draw_pts(i), i % 30 == 0, pixels)
+    let after = std.sys.Clock.now() - start
+    let status = match result { .Accepted => "accepted", .Full => "full", .Failed => "failed" }
+    c.draws.push("${i} ${draw_pts(i)} ${began} ${before} ${after} ${status}\n")
+    c.drawn += 1
+    if began >= (i + 1) * TICK / 30 { c.late += 1 }
+    if result == .Failed { return false }
+    if result == .Full { c.full += 1 } else { c.accepted.push(i) }
+    if c.drawn == DRAWS { freemix.av.H264Vt.finish(id) }
+    true
+}
+
+priv fn capture(id: u64, mut c: Capture) -> bool needs { freemix.av.H264Vt, std.sys.Clock } {
+    let opening = std.sys.Clock.now()
+    while !freemix.av.H264Vt.ready(id) {
+        if std.sys.Clock.now() - opening >= 3 * TICK || freemix.av.H264Vt.poll(id) is .Failed { return false }
+        std.sys.Clock.sleep(std.time.nanos(250_000))
+    }
+    let start = std.sys.Clock.now()
+    c.opened_ns = start - opening
+    while std.sys.Clock.now() - start < 8 * TICK {
+        if c.drawn < DRAWS && std.sys.Clock.now() - start >= c.drawn * TICK / 30 {
+            if !draw(id, start, mut c) { return false }
+        }
+        match freemix.av.H264Vt.poll(id) {
+            .Failed => return false,
+            .Pending => std.sys.Clock.sleep(std.time.nanos(250_000)),
+            .Ended => return c.drawn == DRAWS && c.received == c.accepted.len() && c.rtp.markers == c.received,
+            .Packet { pts_ms, codec_ms, keyframe, bytes } => {
+                let got = std.sys.Clock.now() - start
+                if c.received >= c.accepted.len() { return false }
+                let i = c.accepted[c.received]
+                if pts_ms != draw_pts(i) || codec_ms != c.received * 1000 / 30 || (i % 30 == 0 && !keyframe) { return false }
+                let count = c.rtp.count
+                if !round_trip(mut c.rtp, pts_ms, keyframe, bytes) { return false }
+                let done = std.sys.Clock.now() - start
+                c.packets.push("${i} ${pts_ms} ${codec_ms} ${keyframe} ${bytes.len()} ${got} ${done} ${c.rtp.count - count}\n")
+                c.received += 1
+            },
+        }
+    }
+    false
+}
+
+priv fn execute(dir: str) -> u8 needs { freemix.av.H264Vt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    for name in ["draws", "packets", "rtp", "h264"] {
+        if std.sys.Fs.exists("${dir}/probe.${name}")? { return 2 }
+    }
+    let c = Capture { rtp: loopback() }
+    if !freemix.guest_media.vt_send_agreed(c.rtp.codec) { return 2 }
+    let .Some(id) = freemix.av.H264Vt.request(1280, 720, 30, 2_500_000) else { return 3 }
+    let success = scope {
+        let worker = fork { freemix.av.H264Vt.worker(id) }
+        let ok = capture(id, mut c)
+        freemix.av.H264Vt.close(id)
+        match std.tasks.Task.join(move worker) { .Ok(done) => done && ok, .Err(_) => false }
+    }
+    std.sys.Stdio.eprintln("opened_ns=${c.opened_ns} drawn=${c.drawn} accepted=${c.accepted.len()} full=${c.full} late=${c.late} received=${c.received} worker_and_capture=${success}")
+    std.sys.Stdio.eprintln("payload_type=97 profile-level-id=42e01f mode=1 packets=${c.rtp.count} max_rtp=${c.rtp.largest} fu_a=${c.rtp.fragments} markers=${c.rtp.markers} assembler_dropped=${c.rtp.assembler.dropped()}")
+    std.sys.Fs.write_atomic("${dir}/probe.draws", std.bytes.of_str(c.draws))?
+    std.sys.Fs.write_atomic("${dir}/probe.packets", std.bytes.of_str(c.packets))?
+    std.sys.Fs.write_atomic("${dir}/probe.rtp", c.rtp.wire)?
+    std.sys.Fs.write_atomic("${dir}/probe.h264", c.rtp.stream)?
+    if success && c.full == 0 && c.received == DRAWS && c.rtp.fragments > 0 { 0 } else { 4 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 || args[0] != "--capture" || args[1].is_empty() {
+        std.sys.Stdio.eprintln("Run tools/av_probe.py /path/to/freemix-av-probe NEW_OUTPUT_DIRECTORY")
+        return 2
+    }
+    provide { std.Unsafe, std.tasks.PoolTasks } {
+        provide { freemix.av.CodecSys, freemix.av.VideoSys } {
+            provide { freemix.av.H264Vt.Live } {
+                execute(args[1]) catch { e => { std.sys.Stdio.eprintln("capture: ${std.text.show(e)}"); 5 } }
+            }
+        }
+    }
+}

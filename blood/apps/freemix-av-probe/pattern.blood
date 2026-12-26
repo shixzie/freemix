@@ -1,0 +1,23 @@
+namespace freemix_av_probe
+
+// A different 16x8 tile field every draw. Seven bars carry the ordinal;
+// the eighth is always bright. The first 64 lines have constant U and V.
+priv fn vt_pattern(i: u64) -> Vec<u8> {
+    let pixels = Vec.zeroed_u8(1_382_400)
+    let seed = 17 + i * 1_000_003
+    for tile in 0..7200 {
+        seed = (1664525 * seed + 1013904223) % 4294967296
+        let x = tile % 80
+        let y = tile / 80
+        let luma = if y >= 8 { 48 + (seed >> 25) } else if x >= 70 || ((i >> (x / 10)) & 1) == 1 { 200 } else { 52 }
+        let block = std.simd.u8x16.splat(luma.to_u8())
+        for row in 0..8 { block.store(mut pixels, (y * 8 + row) * 1280 + x * 16) }
+    }
+    for j in 0..14400 {
+        let u = if j < 1280 { 96 } else { 100 + ((j / 40 + i) % 56) }
+        let v = if j < 1280 { 164 } else { 154 - ((j % 40 + i) % 52) }
+        std.simd.u8x16.splat(u.to_u8()).store(mut pixels, 921600 + j * 16)
+        std.simd.u8x16.splat(v.to_u8()).store(mut pixels, 1152000 + j * 16)
+    }
+    pixels
+}

@@ -1,0 +1,78 @@
+namespace freemix.av
+
+priv fn vt_sample_idr(level: u8) -> Vec<u8> {
+    [0,0,0,1,0x67,66,192,level,1, 0,0,0,1,0x68,1, 0,0,0,1,0x65,1]
+}
+
+priv fn vt_delta() -> Vec<u8> { [0,0,0,1,0x41,1] }
+
+test "VT session delayed output preserves sparse draw times and refuses bad packet order, levels and missing IDRs" {
+    let pending: Vec<VtStamp> = []
+    for i in 0..VT_DELAY {
+        let input = VideoInput { pts: 900 + i * 270, codec_ms: i * 1000 / 30, force: i == 0 || i == 4, pixels: [] }
+        assert vt_record(mut pending, input)
+        assert vt_read_status(VT_AGAIN, false, pending.len()) == .Done
+    }
+    assert !vt_record(mut pending, VideoInput { pts: 4000, codec_ms: 300, force: false, pixels: [] })
+    assert vt_read_status(VT_EOF, true, pending.len()) == .Error
+    assert vt_read_status(VT_AGAIN, true, pending.len()) == .Error
+    assert vt_read_status(VT_EOF, false, 0) == .Error
+    assert vt_read_status(0, false, 0) == .Error
+    assert vt_match(mut pending, 33, 1, vt_sample_idr(31)) is .None
+    assert vt_match(mut pending, 0, 1, vt_sample_idr(30)) is .None
+    assert vt_match(mut pending, 0, 1, vt_sample_idr(32)) is .None
+    assert vt_match(mut pending, 0, 0, vt_delta()) is .None
+    assert vt_match(mut pending, 0, 3, vt_sample_idr(31)) is .None
+    assert vt_match(mut pending, 0, 1, Vec.zeroed_u8(VT_PACKET_LIMIT + 1)) is .None
+    for i in 0..VT_DELAY {
+        assert vt_read_status(0, true, pending.len()) == .Packet
+        let key = i == 0 || i == 4
+        let bytes = if key { vt_sample_idr(31) } else { vt_delta() }
+        let got = vt_match(mut pending, i * 1000 / 30, if key { 1 } else { 0 }, move bytes)
+        let .Some(.Packet { pts_ms, keyframe, .. }) = got else { assert false; return }
+        assert pts_ms == 900 + i * 270 && keyframe == key
+    }
+    assert vt_read_status(VT_EOF, true, pending.len()) == .Done
+}
+
+test "VT session pressure retains the blocked packet, rejects stale generations and resets clocks" {
+    let b = VtBox {}
+    assert vt_reserve(mut b) == .Some(1)
+    assert vt_claim(mut b, 1) && !vt_claim(mut b, 1)
+    assert vt_accept(b, 1, 10, VT_BYTES - 1) == .Failed
+    assert vt_enqueue(mut b, 1, 11, false, Vec.zeroed_u8(VT_BYTES)) == .Accepted
+    assert vt_accept(b, 1, 11, VT_BYTES) == .Failed
+    assert vt_enqueue(mut b, 1, 99, true, Vec.zeroed_u8(VT_BYTES)) == .Accepted
+    assert vt_accept(b, 1, 100, VT_BYTES) == .Full
+    let .Frame(first) = vt_take(mut b, 1) else { assert false; return }
+    assert first.force && first.codec_ms == 0 && first.pts == 11
+    assert vt_accept(b, 1, 100, VT_BYTES) == .Accepted
+    for i in 0..4 {
+        let p: Option<VtPoll> = .Some(.Packet { pts_ms: i, codec_ms: i, keyframe: false, bytes: vt_delta() })
+        assert vt_publish(mut b, 1, mut p) == .Accepted && p.is_none()
+    }
+    let hold: Option<VtPoll> = .Some(.Packet { pts_ms: 4, codec_ms: 4, keyframe: false, bytes: vt_delta() })
+    assert vt_publish(mut b, 1, mut hold) == .Full && hold.is_some()
+    assert vt_take(mut b, 1) is .Wait
+    assert vt_poll(mut b, 1) is .Packet { pts_ms: 0, .. }
+    assert vt_publish(mut b, 1, mut hold) == .Accepted
+    b.phase = .Finishing
+    assert vt_accept(b, 1, 100, VT_BYTES) == .Failed
+    assert vt_poll(mut b, 1) is .Packet { pts_ms: 1, .. }
+    let .Frame(second) = vt_take(mut b, 1) else { assert false; return }
+    assert second.force && second.codec_ms == 33 && second.pts == 99
+    assert vt_take(mut b, 1) is .Drain
+    vt_stop(mut b, 1)
+    assert vt_reserve(mut b) is .None
+    assert vt_take(mut b, 1) is .Stop
+    vt_retire(mut b, 1, false)
+    assert vt_reserve(mut b) == .Some(2)
+    assert vt_poll(mut b, 1) is .Failed
+    vt_stop(mut b, 1)
+    assert vt_poll(mut b, 2) is .Pending
+    assert vt_enqueue(mut b, 2, 0, false, Vec.zeroed_u8(VT_BYTES)) == .Accepted
+    let .Frame(restarted) = vt_take(mut b, 2) else { assert false; return }
+    assert restarted.codec_ms == 0 && restarted.force
+    vt_retire(mut b, 2, false)
+    assert vt_poll(mut b, 2) is .Failed
+}
