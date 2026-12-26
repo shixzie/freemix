@@ -1,0 +1,86 @@
+namespace freemix.network
+
+/// Choose the fine channel explicitly; it need not follow or adjoin the coarse channel.
+@derive(Copy, Eq, Show)
+pub enum DmxWidth { Eight, Sixteen { fine: u64 } }
+
+@derive(Copy, Eq, Show)
+pub enum DmxLearnError { Universe, Slots, Lost, Ambiguous, WrongFine, Closed }
+
+@derive(Copy, Eq, Show)
+pub struct DmxBinding {
+    pub universe: u64
+    pub coarse: u64
+    pub width: DmxWidth
+}
+
+/// Raw unsigned value, never a command. No signal or missing byte means no
+/// value, even if an earlier frame supplied that byte. Zero is a valid value.
+pub fn DmxBinding.read(b: DmxBinding, frame: Option<DmxLevels>) -> Option<u16> {
+    let .Some(d) = frame else { return .None }
+    if b.universe == 0 || b.universe > 63999 || d.universe != b.universe || d.slots.len() > 512 {
+        return .None
+    }
+    let .Some(high) = d.channel(b.coarse) else { return .None }
+    match b.width {
+        .Eight => .Some(high.to_u16())
+        .Sixteen(fine) => {
+            if fine == b.coarse { return .None }
+            let .Some(low) = d.channel(fine) else { return .None }
+            .Some(high.to_u16() * 256 + low.to_u16())
+        }
+    }
+}
+
+/// Arm on a stable frame from one selected source. Move only the coarse
+/// control, then (for Sixteen) only the nominated fine control. Re-arm with
+/// a fresh baseline after completion, any error, or a change of source.
+pub struct DmxLearn {
+    priv baseline: DmxLevels
+    priv width: DmxWidth
+    priv coarse: Option<u64>
+    priv active: bool
+}
+
+pub fn DmxLearn.arm(universe: u64, width: DmxWidth, baseline: DmxLevels) -> DmxLearn fails { DmxLearnError } {
+    if universe == 0 || universe > 63999 || baseline.universe != universe { fail DmxLearnError.Universe }
+    let n = baseline.slots.len()
+    if n == 0 || n > 512 { fail DmxLearnError.Slots }
+    if width is .Sixteen(fine) {
+        if n < 2 || fine == 0 || fine > n { fail DmxLearnError.Slots }
+    }
+    DmxLearn { baseline: baseline.clone(), width, coarse: .None, active: true }
+}
+
+/// None input signals loss. None output means keep waiting. The first
+/// single-channel change wins only after the whole frame has been checked.
+pub fn DmxLearn.observe(mut l: DmxLearn, frame: Option<DmxLevels>) -> Option<DmxBinding> fails { DmxLearnError } {
+    if !l.active { fail DmxLearnError.Closed }
+    l.active = false
+    let .Some(d) = frame else { fail DmxLearnError.Lost }
+    if d.universe != l.baseline.universe { fail DmxLearnError.Universe }
+    if d.slots.len() != l.baseline.slots.len() { fail DmxLearnError.Slots }
+    let changed: Option<u64> = .None
+    for i in 0..d.slots.len() {
+        if d.slots[i] != l.baseline.slots[i] {
+            if changed is .Some(_) { fail DmxLearnError.Ambiguous }
+            changed = .Some(i + 1)
+        }
+    }
+    let .Some(slot) = changed else {
+        l.active = true
+        return .None
+    }
+    if l.width is .Sixteen(fine) {
+        if l.coarse is .Some(coarse) {
+            if slot != fine { fail DmxLearnError.WrongFine }
+            return .Some(DmxBinding { universe: d.universe, coarse, width: l.width })
+        }
+        if slot == fine { fail DmxLearnError.WrongFine }
+        l.coarse = .Some(slot)
+        l.baseline.slots[slot - 1] = d.slots[slot - 1]
+        l.active = true
+        return .None
+    }
+    .Some(DmxBinding { universe: d.universe, coarse: slot, width: l.width })
+}

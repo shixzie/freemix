@@ -15,7 +15,9 @@ freemix-vj-probe prepare A.mp4 B.mov > preview.rgba &&
   ffplay -f rawvideo -pixel_format rgba -video_size 320x180 -framerate 30000/1001 preview.rgba
 ```
 
-Choose H.264 MP4, VP9 WebM or ProRes MOV. Each file must be at most 32 MiB
+Choose H.264 MP4, VP9 WebM, ProRes MOV or HAP MOV. The HAP, HAP Alpha and
+HAP Q tests use decoded RGBA frames cached in system memory. They do not
+measure GPU texture upload or live seek latency. Each file must be at most 32 MiB
 with one video track up to 4096×2160 and square or unspecified pixel aspect.
 The reported duration must be positive and at most 3.04 seconds. The reader
 fits each clip to 320×180 at 30000/1001 fps and requires 4–90 frames after
@@ -39,6 +41,12 @@ nothing to lighting equipment.
 packets in memory. Two simulated sACN sources compete for one universe.
 The higher priority wins until its 2.5-second timeout, then the other
 source takes over until it also expires.
+
+`freemix-vj-probe learn` simulates channel learning on one DMX universe.
+An 8-bit binding learns the first channel that changes alone. A 16-bit
+binding requires a chosen fine channel. Move the coarse control first,
+then the fine control. A simultaneous change, signal loss or frame size
+change cancels learning. This exercise does not dispatch show commands.
 
 ## Local playback
 
@@ -129,9 +137,9 @@ Start with `--native-media --video-encoder auto --video-decoder auto` on
 the daemon. Both settings default to software. Automatic selection can
 fall back to software; a named device must work for the requested media.
 The decoder accelerates eligible local H.264 clips and, on macOS with
-VideoToolbox, selected 8-bit SDR AV1 and 10-bit ProRes Standard movie
-tracks. HEVC playback stays
-in software because the probe cannot reliably distinguish a movie with
+VideoToolbox, selected 8-bit SDR AV1 and 10-bit ProRes 422 movie tracks
+(Proxy, LT, Standard and HQ). HEVC playback stays in software because
+the probe cannot reliably distinguish a movie with
 auxiliary alpha from an opaque one. See
 [video backends at launch](apps/freemixd/VIDEO.md) for formats, status
 messages and Studio options.

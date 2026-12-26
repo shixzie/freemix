@@ -9,7 +9,8 @@ priv fn diagnostic(args: [str]) -> str fails { ProbeError } {
     if args.len() == 1 && args[0] == "slices" { return slices_probe()? }
     if args.len() == 1 && args[0] == "pixels" { return pixels_probe()? }
     if args.len() == 1 && args[0] == "lighting" { return lighting_probe()? }
-    fail ProbeError { why: "usage: freemix-vj-probe signal|grid|clock|slices|pixels|lighting|clips A.mov B.mov|prepare A B" }
+    if args.len() == 1 && args[0] == "learn" { return learn_probe()? }
+    fail ProbeError { why: "usage: freemix-vj-probe signal|grid|clock|slices|pixels|lighting|learn|clips A.mov B.mov|prepare A B" }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {

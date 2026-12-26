@@ -9,7 +9,9 @@ priv const PREPARE_BYTES: u64 = 32 * 1024 * 1024
 priv fn prepare_codec(name: str, format: str, codec: str) -> bool {
     if format == "matroska,webm" { return name.ends_with(".webm") && codec == "vp9" }
     if format != "mov,mp4,m4a,3gp,3g2,mj2" { return false }
-    (name.ends_with(".mp4") && codec == "h264") || (name.ends_with(".mov") && codec == "prores")
+    // FFmpeg reports HAP, HAP Alpha and HAP Q under the same decoder name.
+    if name.ends_with(".mov") { return codec == "prores" || codec == "hap" }
+    name.ends_with(".mp4") && codec == "h264"
 }
 
 priv fn check_normal_track(name: str, report: freemix.codec.MediaProbe) fails { MovError } {
@@ -17,7 +19,7 @@ priv fn check_normal_track(name: str, report: freemix.codec.MediaProbe) fails { 
     for stream in report.streams {
         if stream.kind != .Video { continue }
         if video || stream.attached_picture || !prepare_codec(name, report.format.name, stream.codec_name ?? "") {
-            fail MovError { why: "expected one H.264 MP4, VP9 WebM or ProRes MOV video track" }
+            fail MovError { why: "expected one H.264 MP4, VP9 WebM, ProRes MOV or HAP MOV video track" }
         }
         let w = stream.width ?? 0
         let h = stream.height ?? 0

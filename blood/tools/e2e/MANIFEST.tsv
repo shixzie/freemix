@@ -262,4 +262,5 @@ effects_helper.sh	freemix-fx-host,freemix-fx-probe	-	30	VJ-001,VJ-002	performanc
 vj_probe.sh	freemix-vj-probe	-	45	VJ-003,VJ-004,VJ-005,VJ-006,VJ-007,VJ-008	performance	check	-
 vj_clips.sh	freemix-vj-probe	-	90	VJ-005	performance	check	-
 vj_prepare.sh	freemix-vj-probe	-	120	VJ-005	performance	check	-
+vj_hap.sh	freemix-vj-probe	-	120	VJ-005,VJ-009	performance	check	-
 gpu_probe.sh	freemix-gpu-probe	libvulkan1,mesa-vulkan-drivers,vulkan-tools,glslang-tools,spirv-tools,vulkan-validationlayers	60	-	performance	check	vulkan

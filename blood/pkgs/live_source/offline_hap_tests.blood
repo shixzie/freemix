@@ -1,0 +1,19 @@
+namespace freemix.live_source
+
+test "offline prepare admits HAP only in MOV and keeps track bounds" {
+    let mov = "mov,mp4,m4a,3gp,3g2,mj2"
+    assert prepare_codec("a.mov", mov, "hap")
+    assert !prepare_codec("a.mp4", mov, "hap")
+    assert !prepare_codec("a.mov", "matroska,webm", "hap")
+    assert !prepare_codec("a.webm", "matroska,webm", "hap")
+    assert !prepare_codec("a.mov", mov, "rawvideo")
+    let video = "\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"hap\",\"width\":320,\"height\":180,\"duration\":\"1.0\""
+    let flags = "\"disposition\":{\"default\":1,\"attached_pic\":0}"
+    let report = freemix.codec.parse_probe("{\"format\":{\"format_name\":\"${mov}\"},\"streams\":[{${video},${flags}}]}", 128)?
+    check_normal_track("a.mov", report)?
+    report.streams[0].width = .Some(4097)
+    assert (try check_normal_track("a.mov", report)).is_err()
+    report.streams[0].width = .Some(320)
+    report.streams[0].duration = .Some("3.05")
+    assert (try check_normal_track("a.mov", report)).is_err()
+}

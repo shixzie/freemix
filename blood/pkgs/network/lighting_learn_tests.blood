@@ -1,0 +1,92 @@
+namespace freemix.network
+
+priv fn learn_frame(a: u8, b: u8) -> DmxLevels {
+    DmxLevels { universe: 1, slots: [a, b] }
+}
+
+test "vj learn eight waits through repeats and finishes once at slot 512" {
+    let frame = DmxLevels { universe: 63999, slots: [] }
+    for _ in 0..512 { frame.slots.push(0) }
+    let l = DmxLearn.arm(63999, .Eight, frame)?
+    assert l.observe(.Some(frame.clone()))? is .None
+    frame.slots[511] = 255
+    let learned = l.observe(.Some(frame.clone()))?
+    assert learned == .Some(DmxBinding { universe: 63999, coarse: 512, width: .Eight })
+    let .Some(binding) = learned else { fail DmxLearnError.Closed }
+    assert binding.read(.Some(frame.clone())) == .Some(255)
+    frame.slots[511] = 0
+    assert binding.read(.Some(frame.clone())) == .Some(0)
+    assert (try l.observe(.Some(frame))) is .Err(.Closed)
+}
+
+test "vj learn pair significance follows coarse then fine in either slot order" {
+    let big = DmxLearn.arm(1, .Sixteen { fine: 2 }, learn_frame(0, 0))?
+    let little = DmxLearn.arm(1, .Sixteen { fine: 1 }, learn_frame(0, 0))?
+    assert big.observe(.Some(learn_frame(18, 0)))? is .None
+    assert big.observe(.Some(learn_frame(18, 0)))? is .None
+    assert little.observe(.Some(learn_frame(0, 52)))? is .None
+    let .Some(be) = big.observe(.Some(learn_frame(18, 52)))? else { fail DmxLearnError.Closed }
+    let .Some(le) = little.observe(.Some(learn_frame(18, 52)))? else { fail DmxLearnError.Closed }
+    assert be.read(.Some(learn_frame(18, 52))) == .Some(0x1234)
+    assert le.read(.Some(learn_frame(18, 52))) == .Some(0x3412)
+    assert be.read(.Some(learn_frame(0, 0))) == .Some(0)
+    assert le.read(.Some(learn_frame(255, 255))) == .Some(65535)
+    assert be.read(.None) is .None
+    assert le.read(.Some(DmxLevels { universe: 2, slots: [1, 2] })) is .None
+    let short = DmxLevels { universe: 1, slots: [255] }
+    assert be.read(.Some(short.clone())) is .None
+    assert le.read(.Some(short)) is .None
+}
+
+test "vj learn rejects simultaneous changes at either stage and requires rearming" {
+    let single = DmxLearn.arm(1, .Eight, learn_frame(0, 0))?
+    assert (try single.observe(.Some(learn_frame(1, 1)))) is .Err(.Ambiguous)
+    assert (try single.observe(.Some(learn_frame(1, 0)))) is .Err(.Closed)
+    let pair = DmxLearn.arm(1, .Sixteen { fine: 2 }, learn_frame(0, 0))?
+    assert pair.observe(.Some(learn_frame(1, 0)))? is .None
+    assert (try pair.observe(.Some(learn_frame(2, 1)))) is .Err(.Ambiguous)
+    assert (try pair.observe(.Some(learn_frame(1, 1)))) is .Err(.Closed)
+}
+
+test "vj learn refuses fine first or any other slot instead of selected fine" {
+    let reversed = DmxLearn.arm(1, .Sixteen { fine: 1 }, learn_frame(0, 0))?
+    assert (try reversed.observe(.Some(learn_frame(1, 0)))) is .Err(.WrongFine)
+    let d = DmxLevels { universe: 1, slots: [0, 0, 0] }
+    let pair = DmxLearn.arm(1, .Sixteen { fine: 3 }, d)?
+    d.slots[0] = 1
+    assert pair.observe(.Some(d.clone()))? is .None
+    d.slots[1] = 2
+    assert (try pair.observe(.Some(d))) is .Err(.WrongFine)
+}
+
+test "vj learn loss universe and frame size invalidate unfinished capture" {
+    let lost = DmxLearn.arm(1, .Sixteen { fine: 2 }, learn_frame(1, 1))?
+    assert lost.observe(.Some(learn_frame(2, 1)))? is .None
+    assert (try lost.observe(.None)) is .Err(.Lost)
+    assert (try lost.observe(.Some(learn_frame(2, 2)))) is .Err(.Closed)
+    let other = DmxLearn.arm(1, .Eight, learn_frame(1, 1))?
+    assert (try other.observe(.Some(DmxLevels { universe: 2, slots: [2, 1] }))) is .Err(.Universe)
+    let short = DmxLearn.arm(1, .Sixteen { fine: 2 }, learn_frame(0, 0))?
+    assert (try short.observe(.Some(DmxLevels { universe: 1, slots: [1] }))) is .Err(.Slots)
+}
+
+test "vj learn validates one based bounds before capture and read" {
+    let d = learn_frame(0, 0)
+    assert (try DmxLearn.arm(2, .Eight, d)).is_err()
+    assert (try DmxLearn.arm(1, .Sixteen { fine: 0 }, d)).is_err()
+    assert (try DmxLearn.arm(1, .Sixteen { fine: 3 }, d)).is_err()
+    let b = DmxBinding { universe: 1, coarse: 0, width: .Eight }
+    assert b.read(.Some(d.clone())) is .None
+    b.coarse = 1
+    b.width = .Sixteen { fine: 1 }
+    assert b.read(.Some(d.clone())) is .None
+    d.universe = 0
+    assert (try DmxLearn.arm(0, .Eight, d)).is_err()
+    d.universe = 64000
+    assert (try DmxLearn.arm(64000, .Eight, d)).is_err()
+    d.universe = 1
+    d.slots = []
+    assert (try DmxLearn.arm(1, .Eight, d)).is_err()
+    for _ in 0..513 { d.slots.push(1) }
+    assert (try DmxLearn.arm(1, .Eight, d)).is_err()
+}

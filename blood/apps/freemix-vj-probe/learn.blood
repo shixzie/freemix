@@ -1,0 +1,27 @@
+namespace freemix_vj_probe
+
+priv fn learn_probe() -> str fails { ProbeError } {
+    let levels = freemix.network.DmxLevels { universe: 7, slots: [0, 0, 0] }
+    let single = freemix.network.DmxLearn.arm(7, .Eight, levels) catch { _ => fail ProbeError { why: "arm single" } }
+    let pair = freemix.network.DmxLearn.arm(7, .Sixteen { fine: 1 }, levels) catch { _ => fail ProbeError { why: "arm pair" } }
+    levels.slots[2] = 18
+    let first = single.observe(.Some(levels.clone())) catch { _ => fail ProbeError { why: "single change" } }
+    let .Some(byte) = first else { fail ProbeError { why: "missing single binding" } }
+    let pending = pair.observe(.Some(levels.clone())) catch { _ => fail ProbeError { why: "coarse change" } }
+    if pending is .Some(_) { fail ProbeError { why: "pair completed before fine change" } }
+    levels.slots[0] = 52
+    let result = pair.observe(.Some(levels.clone())) catch { _ => fail ProbeError { why: "fine change" } }
+    let .Some(word) = result else { fail ProbeError { why: "missing pair" } }
+    let frame: Option<freemix.network.DmxLevels> = .Some(levels)
+    let .Some(low_resolution) = byte.read(frame) else { fail ProbeError { why: "missing byte" } }
+    let .Some(high_resolution) = word.read(frame) else { fail ProbeError { why: "missing word" } }
+    if byte.coarse != 3 || word.coarse != 3 || low_resolution != 18 || high_resolution != 4660 {
+        fail ProbeError { why: "incorrect learned channels or significance" }
+    }
+    "learn universe=${word.universe} coarse=${word.coarse} fine=1 u8=${low_resolution} u16=${high_resolution}\n"
+}
+
+test "vj learn offline diagnostic" {
+    let args: Vec<str> = ["learn"]
+    assert diagnostic(args.view_of())? == "learn universe=7 coarse=3 fine=1 u8=18 u16=4660\n"
+}
