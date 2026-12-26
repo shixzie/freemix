@@ -436,6 +436,12 @@ class Reading(unittest.TestCase):
         self.assertEqual(onhost.SUMMARY.findall(self.text)[-1][4], "1")
         self.assertEqual(onhost.SUMMARY.findall("ok listed=0 picked=510 executed=328 passed=510 failed=0 skipped=0 refused=0 cached=182")[-1][7], "182")
 
+    def test_a_smoke_script_runs_when_it_or_its_judge_in_python_changes(self):
+        for file in ("wasm_daemon.sh", "wasm_daemon.py"):
+            names = [s["name"] for s in plan.change(TREE, ["tools/e2e/" + file], plan.pipeline("change"))[0]]
+            self.assertEqual(names.count("wasm_daemon.sh"), 1, file)
+            self.assertNotIn("daemon_smoke.sh", names)
+
     def test_a_translation_alone_is_judged_by_the_language_scripts(self):
         names = {s["name"] for s in plan.change(TREE, ["locale/ar.po"], plan.pipeline("change"))[0]}
         self.assertLessEqual({"catalogs_smoke.sh", "cli_languages_smoke.sh", "tests"}, names)

@@ -112,10 +112,13 @@ def change(tree, files, conf):
     entries = {r[0]: r[1] for r in table(inside(tree, os.path.join(tree, "tools/package/programs.tsv")), 2)}
     rows = {r[0]: r for r in table(inside(tree, os.path.join(tree, "tools/e2e/MANIFEST.tsv")), 7)}
     scripts = [s for s in conf["smoke"]]
+    edited = set()
     # A changed script runs too, if these programs are all it needs and it does not have to be alone on its machine.
     for f in files:
         name = re.sub(r"\.py$", ".sh", os.path.basename(f))   # A judge in Python belongs to the script of its name.
         row = rows.get(name)
+        if f.startswith("tools/e2e/"):
+            edited.add(name)
         if f.startswith("tools/e2e/") and row and name not in scripts and row[1] != "-" and "quiet" not in (row[7] if len(row) > 7 else "").split(",") \
                 and set(row[1].split(",")) <= set(conf["programs"]):
             scripts.append(name)
@@ -124,7 +127,7 @@ def change(tree, files, conf):
         if script not in rows:
             raise Wrong("%s is not in MANIFEST.tsv" % script)
         needs = rows[script][1].split(",")
-        touched = script not in conf["smoke"] or "tools/e2e/" + script in files or any(links(found, entries[p].rsplit(".", 1)[0]) & changed or program_of(found, p) in reached for p in needs)
+        touched = script not in conf["smoke"] or script in edited or any(links(found, entries[p].rsplit(".", 1)[0]) & changed or program_of(found, p) in reached for p in needs)
         if touched:
             chosen.append(script)
             built += [p for p in needs if p not in built]
