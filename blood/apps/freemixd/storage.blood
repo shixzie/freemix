@@ -191,7 +191,10 @@ priv fn sample_playlist(mut slot: Destination, now_ms: u64) needs { std.sys.Fs }
 }
 
 priv fn report_all_unfinished(mut live: MediaState) needs { std.sys.Stdio } {
-    for slot in mut live.destinations { report_unfinished(mut slot) }
+    for slot in mut live.destinations {
+        report_unfinished(mut slot)
+        report_cuts(mut slot)
+    }
 }
 
 /// A stop ended before the disk had everything. The writer goes on; what it leaves, the next launch mends.
@@ -218,6 +221,7 @@ priv fn monitor_storage(mut live: MediaState, now_ms: u64)
             std.sys.Stdio.eprintln("FREEMIXD_RECORDER_${kind}\tv=1\tslot=${slot.status.id}\tcommitted_frames=${slot.status.committed_frames}")
         }
         report_unfinished(mut slot)
+        report_cuts(mut slot)
         if (due || switched) && storage_directory(slot) is .Some(dir) {
             if freemix.live_sink.Volume.available(dir) is .Some(free) {
                 set_free(mut slot, free)

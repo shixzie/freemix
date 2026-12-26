@@ -18,6 +18,12 @@ pub struct DestinationStatus {
     pub encoded: u64 = 0
     /// Ticks that are missing from the output, sound included.
     pub dropped: u64 = 0
+    /// Of `accepted`: ticks a recorder's failed files were given and do not have.
+    pub cut: u64 = 0
+    /// Ticks of a recorder's current take that none of its files has, because an encoder failed or was too
+    /// slow, and the newest reason. What the disk was too slow for is in `recording`.
+    pub missing: u64 = 0
+    @std.Json(omit_empty: true) pub cut_by: Option<freemix.protocol.OutputFailure> = .None
     /// Ticks that show the picture before them again, because the encoder was behind or the show itself
     /// skipped them. Of the current take for a recorder.
     pub repeated: u64 = 0
@@ -115,6 +121,11 @@ priv struct Destination {
     /// The disk did not take the last file within the time of a stop.
     unfinished: bool = false
     unfinished_told: bool = false
+    /// See `record_late.blood`: the recording waits for a late file, how many files failed soon after each
+    /// other, and what the log has not been told yet.
+    paused: bool = false
+    again: u64 = 0
+    news: Vec<str> = []
     observed_backup: bool = false
     started_ms: Option<u64> = .None
     on_air_from_ms: Option<u64> = .None
@@ -275,6 +286,8 @@ priv fn prepare_recorder(
             ceiling_millidb: spec.ceiling_millidb,
         },
         spec, route, recorder: true, segment_frames: frames, tracks: move desk,
+        // One that runs from the launch on is in its first take, like one that is started.
+        take: if active { 1 } else { 0 },
     })
 }
 

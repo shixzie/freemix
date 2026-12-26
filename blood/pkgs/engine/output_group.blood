@@ -56,6 +56,11 @@ pub fn output_retries(show: ShowState, output: OutputRef) -> u64 {
     0
 }
 
+/// Asked for again, a recorder that has failed starts again. One that works goes on.
+priv fn count_recorder_restart(mut show: ShowState, slot: u8) {
+    if show.switcher.recorder_state(slot) is .Some(r) && r.running { count_retry(mut show, .Recorder { slot }) }
+}
+
 priv fn count_retry(mut show: ShowState, output: OutputRef) {
     for row in mut show.output_retries {
         if row.output == output {

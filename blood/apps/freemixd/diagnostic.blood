@@ -255,7 +255,7 @@ priv fn show_readings(mut watch: DiagnosticWatch, status: MediaStatus, fenced: b
         if d.failure is .Some(why) && d.state == "failed" && why.code is .DiskFull | .FolderNotWritable | .FolderMissing | .WriteError || d.recording is .Some(_) && d.fault is .Some("disk_did_not_finish") { broken += 1 }
     }
     let behind = 0u64
-    let missing = 0u64
+    let missing = missing_ticks(status.destinations)
     for d in status.destinations {
         if d.recording is .Some(take) {
             // What a stop left behind has an alert of its own.
@@ -509,7 +509,7 @@ priv fn support_facts(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<
     let outputs: Vec<OutputFact> = []
     for d in status.destinations {
         outputs.push(OutputFact { kind: d.kind.clone(), id: d.id, state: d.state.clone(), desired: d.desired,
-            failure: if d.failure is .Some(f) { .Some(f.code.token()) } else { .None }, generation: d.generation, reconnects: d.reconnects,
+            failure: if d.failure is .Some(f) { .Some(f.code.token()) } else if d.cut_by is .Some(f) { .Some(f.code.token()) } else { .None }, generation: d.generation, reconnects: d.reconnects,
             accepted: d.accepted, encoded: d.encoded, dropped: d.dropped + d.repeated, queued: d.queued })
     }
     let inputs: Vec<InputFact> = []

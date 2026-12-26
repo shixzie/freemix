@@ -13,9 +13,10 @@ priv fn output_ref(d: Destination) -> Option<freemix.engine.OutputRef> {
 
 /// Whether the operator asked for a retry that this output has yet to act on
 /// and can use: it has given up or waits, and nothing of it is still closing.
+/// A recorder does not wait for its late files, unless there are too many.
 priv fn retry_due(d: Destination, show: freemix.engine.ShowState) -> bool {
     let .Some(output) = output_ref(d) else { return false }
-    d.status.desired && d.handle.is_none() && d.finishing.is_empty() && (d.latched || d.retry_at > 0) &&
+    d.status.desired && d.handle.is_none() && d.finishing.len() < (if d.recorder { LATE_FILES } else { 1 }) && (d.latched || d.retry_at > 0) &&
         freemix.engine.output_retries(show, output) != d.retries_seen
 }
 
@@ -34,7 +35,7 @@ priv fn take_retry(mut d: Destination, desired: bool, show: freemix.engine.ShowS
     if !d.recorder { d.status.backup = false }
     d.started_ms = .None
     d.confirmed = false
-    d.take += 1
+    fresh_take(mut d)
     d.status.fault = .None
     d.status.failure = .None
     d.status.state = "starting"

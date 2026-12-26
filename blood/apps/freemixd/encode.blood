@@ -150,7 +150,11 @@ priv fn note_left(mut d: Destination, st: freemix.live_sink.SinkStatus, take: u6
 priv fn not_finalized(mut d: Destination, st: freemix.live_sink.SinkStatus, now_ms: u64) {
     if d.recorder && st.phase is .Failed { reason } && reason is .Exists | .NoPermission | .DiskFull | .DiskBehind | .Storage {
         record_failed(mut d, reason, st.opened, now_ms)
-    } else { output_failed(mut d, "encoder did not finalize the output", now_ms, .WriteError) }
+    } else if st.phase is .Failed { reason } {
+        let (failure, words) = unfinished_why(d.recorder, reason)
+        output_failed(mut d, words, now_ms, failure.code)
+        d.status.failure = .Some(failure)
+    } else { output_failed(mut d, "the encoder did not finish the output", now_ms, .FfmpegExited) }
 }
 
 priv fn finalizers(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Sinks } {
@@ -185,9 +189,7 @@ priv fn finalizers(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Si
                     d.status.finalized += 1
                     if d.recorder && d.take == take && st.encoded_frames > 0 { d.confirmed = true }
                 }
-                else if !(d.spec.target is .Cmaf { .. }) && !d.latched && (d.recorder || d.take == take) {
-                    not_finalized(mut d, st, now_ms)
-                }
+                else { segment_failed(mut d, st, take, now_ms) }
             },
             .Err(error) => {
                 settle_peak_file(mut d, handle, [])
@@ -256,7 +258,7 @@ priv fn refresh_encoder(mut d: Destination, now_ms: u64) needs { freemix.live_si
         d.completed_switches += st.storage_switches
         d.completed_lost += st.lost_frames
         if d.recorder && st.phase is .Failed { reason } {
-            record_failed(mut d, reason, st.opened || d.status.generation > 1 && d.confirmed, now_ms)
+            recorder_ended(mut d, st, reason, now_ms)
             return
         }
         let failure = if st.phase is .Failed { reason } { stream_failure(d, reason, said) } else {
@@ -308,21 +310,8 @@ priv fn set_desired(mut d: Destination, desired: bool, show: freemix.engine.Show
         d.status.remaining_alert_seconds = .None
         d.status.local = .None
         d.confirmed = false
-        d.fed = .None
-        d.spec.quick = false
         if desired {
-            d.take += 1
-            if d.recorder {
-                d.status.repeated = 0
-                d.status.silent = 0
-                d.opened = false
-                d.refused = .None
-                d.commits_before = d.completed_commits
-                d.completed_lost = 0
-                d.unfinished = false
-                d.unfinished_told = false
-                new_record_take(mut d)
-            }
+            fresh_take(mut d)
             d.latched = false
             d.status.fault = .None
             d.status.failure = .None
@@ -341,8 +330,11 @@ priv fn make_up(mut d: Destination, handle: freemix.live_sink.SinkHandle) needs 
     d.missed = 0
     d.made_up = 0
     let .Some(before) = last else { return }
-    if d.segment_count == 0 { return }
     let missed = d.tick.saturating_sub(before).saturating_sub(1)
+    if d.segment_count == 0 {
+        note_hole(mut d, missed)
+        return
+    }
     let most = std.num.min<u64>(missed, freemix.live_sink.SINK_MADE_UP_S * d.spec.fps_num / d.spec.fps_den)
     let done = 0u64
     while done < most && (try freemix.live_sink.Sinks.push(handle, [], [])) == .Ok(.Repeated) { done += 1 }
@@ -350,18 +342,22 @@ priv fn make_up(mut d: Destination, handle: freemix.live_sink.SinkHandle) needs 
     d.status.accepted += done
     d.status.repeated += done
     d.status.silent += done
+    if d.recorder { d.status.missing += missed - done }
     d.status.dropped += missed - done
     d.missed = missed
     d.made_up = done
 }
 
-/// A recording may be this many files behind before it has failed.
+/// A recording may be this many files behind before it pauses.
 priv const LATE_FILES: u64 = 2
 
 priv fn push_pair(
     mut d: Destination, rgba: [u8], audio: [f32], now_ms: u64,
 ) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
-    if d.handle is .None { start_encoder(mut d, now_ms) }
+    if d.handle is .None {
+        if pause_holds(mut d, now_ms) { return }
+        start_encoder(mut d, now_ms)
+    }
     let .Some(handle) = d.handle else { return }
     make_up(mut d, handle)
     let sent = try freemix.live_sink.Sinks.push(handle, rgba, audio)
@@ -384,10 +380,7 @@ priv fn push_pair(
         .Ok(.Dropped) => {
             d.status.dropped += 1
             d.status.state = "congested"
-            if d.recorder {
-                finish_segment(mut d, now_ms)
-                output_failed(mut d, "the encoder is far too slow for this recording", now_ms, .FellBehind)
-            }
+            if d.recorder { pause_late(mut d, now_ms) }
         },
         .Ok(.Ended) => refresh_sink(mut d, now_ms),
         .Err(error) => {

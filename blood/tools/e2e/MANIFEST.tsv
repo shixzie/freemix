@@ -34,6 +34,8 @@ stats_daemon.sh	freemixd,freemix-cli	openssl	30	RC-015	statistics	check	-
 capacity_daemon.sh	freemixd,freemix-cli	-	360	RC-015	statistics	check	-
 stats_survey.sh	-	-	30	RC-015	statistics	survey	-
 recorder_load.sh	freemixd	-	480	OR-001	recorder	check	quiet
+recorder_late.sh	freemixd,freemix-cli	-	240	OR-001,OR-003	recorder	check	-
+recorder_late.sh load	freemixd,freemix-cli	-	900	OR-001,OR-003	recorder	check	quiet
 key_fill_load.sh	freemixd	-	60	GX-009	recorder	check	quiet
 record_disk.sh	freemixd,freemix-cli	-	170	OR-001	recorder	check	kernel
 ladder_daemon.sh	freemixd	-	210	OR-007	outputs	check	-

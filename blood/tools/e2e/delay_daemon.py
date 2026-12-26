@@ -1,54 +1,17 @@
 """The cases of delay_daemon.sh. Every picture of the movie and of the stream says which one it is, and a beep starts at 0.25 s of
 each second of both (schedule_media.py), so a recording of Program tells how late a picture is and whether its sound came along."""
-import json, os, re, struct, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
+from delay_kit import OTHER, coded, movie_bundle as build
 from inputs_daemon_kit import runs, smooth
-from schedule_media import H, W, picture, read_beeps, read_pictures
+from schedule_media import read_beeps, read_pictures
 from schedule_restart import check, note, ports
 
 WORK, BIN, FPS = os.environ["FM_WORK"], os.environ["FM_BIN"], 30
-MOVIE, OTHER, FRAMES = 50, 51, 3900
+MOVIE, FRAMES = 50, 3900
 WINDOW, HOLD = 1000, 300
-
-
-def coded(clip, frames, *out):
-    """Pictures 0..frames of a clip with their beeps, through FFmpeg."""
-    pcm = WORK + "/sound%d.pcm" % clip
-    second = b"".join(struct.pack("<hh", *[(16000 if int(i / 48000 * 2000) % 2 else -16000) if 12000 <= i < 13920 else 0] * 2) for i in range(48000))
-    with open(pcm, "wb") as f:
-        f.write(second * (frames // FPS))
-    p = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-color_range", "tv", "-s", "%dx%d" % (W, H), "-r", str(FPS), "-i", "-", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", pcm,
-                          "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", "-g", "15", "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", *out], stdin=subprocess.PIPE)
-    for n in range(frames):
-        p.stdin.write(picture(clip, n))
-    p.stdin.close()
-    if p.wait():
-        raise RuntimeError("ffmpeg could not make clip %d" % clip)
-
-
-def build(name, kind, asset=None):
-    bundle = WORK + "/" + name + ".freemix"
-    subprocess.run([BIN + "/freemix-cli", "new", bundle], check=True, stdout=subprocess.DEVNULL)
-    os.makedirs(bundle + "/assets", exist_ok=True)
-    if asset:
-        os.link(asset, bundle + "/assets/movie.mp4")
-    with open(bundle + "/project.json") as f:
-        whole = json.load(f)
-    p = whole["project"]
-    p["settings"]["frame_rate"] = {"num": FPS, "den": 1}
-    p["settings"]["video"].update(dims={"width": W, "height": H}, rate={"num": FPS, "den": 1})
-    for number, title, what in ((MOVIE, "Delayed", kind), (OTHER, "Not granted", "Color")):
-        row, strip = json.loads(json.dumps(p["inputs"][0])), json.loads(json.dumps(p["input_audio_strips"][0]))
-        row.update(id={"value": number}, name=title, kind=what)
-        strip["input"] = {"value": number}
-        p["inputs"].append(row)
-        p["input_audio_strips"].append(strip)
-    p["automix"].update(enabled=True, master_afv=True)
-    with open(bundle + "/project.json", "w") as f:
-        json.dump(whole, f)
-    return bundle
 
 
 class Daemon(show.Daemon):

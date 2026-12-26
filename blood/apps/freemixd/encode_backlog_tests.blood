@@ -79,13 +79,13 @@ test "recorder backlog: a file that falls too far behind ends and the take goes 
     }
 }
 
-test "recorder backlog: a recording fails only when two late files are still being written" {
+test "recorder backlog: a recording pauses only when two late files are still being written" {
     provide { EbSinks(3, 100), StorageReadings([]) } {
         let d = local_test_recorder(1, "/safe", false)?
         for t in 0..9 { eb_tick(mut d, t) }
         assert d.status.failure is .None && d.finishing.len() == 2 && d.status.accepted == 9
         eb_tick(mut d, 9)
-        assert d.status.failure is .Some(f) && f.code == .FellBehind
+        assert d.status.failure is .Some(f) && f.code == .FellBehind && !d.latched && d.paused
         assert d.status.accepted == 9 && d.status.dropped == 1
     }
 }

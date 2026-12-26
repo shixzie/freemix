@@ -1,0 +1,197 @@
+namespace freemixd_main
+
+@derive(Copy)
+priv struct RlFile { pushes: u64 = 0, stopped: bool = false, end: Option<freemix.live_sink.SinkFailure> = .None, kept: u64 = 0 }
+
+priv service RlStage {
+    /// The encoder of this file is gone, and `kept` frames are on the disk.
+    fn fail(id: u64, reason: freemix.live_sink.SinkFailure, kept: u64)
+    fn opened() -> u64
+}
+
+/// Encoders whose files take `room` ticks each, up to file `late`; every later one takes all.
+priv layer RlSinks(room: u64, late: u64): freemix.live_sink.Sinks, RlStage {
+    let files: std.sync.Mutex<Vec<RlFile>> = std.sync.Mutex.new([])
+    fn fail(id: u64, reason: freemix.live_sink.SinkFailure, kept: u64) {
+        files.with { mut all =>
+            all[id - 1].end = .Some(reason)
+            all[id - 1].kept = kept
+        }
+    }
+    fn opened() -> u64 { files.with { all => all.len() } }
+    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+    fn open(_spec: freemix.live_sink.SinkSpec) -> freemix.live_sink.SinkHandle fails { freemix.live_sink.SinkError } {
+        let id = files.with { mut all =>
+            all.push(RlFile {})
+            all.len()
+        }
+        freemix.live_sink.SinkHandle { id }
+    }
+    fn push(handle: freemix.live_sink.SinkHandle, _rgba: [u8], _master: [f32]) -> freemix.live_sink.PushOutcome
+        fails { freemix.live_sink.SinkError } {
+        files.with { mut all =>
+            let full = handle.id <= late && all[handle.id - 1].pushes >= room
+            if !full { all[handle.id - 1].pushes += 1 }
+            if full { .Dropped } else { .Queued }
+        }
+    }
+    fn limited(handle: freemix.live_sink.SinkHandle, mut into: Vec<f32>) -> bool { false }
+    fn set_ceilings(rows: [freemix.live_sink.SinkCeiling]) {}
+    fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
+    fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
+        files.with { all =>
+            let f = all[handle.id - 1]
+            freemix.live_sink.SinkStatus {
+                handle, phase: if f.end is .Some(reason) { .Failed { reason } } else if f.stopped { .Draining } else { .Running },
+                ended: f.end.is_some(), accepted_frames: f.pushes, accepted_samples: 0, dropped_frames: 0, repaired_values: 0,
+                queued_frames: 0, queued_bytes: 0, encoded_frames: f.kept, encoded_us: 0, output_bytes: 0,
+                committed_frames: f.kept, opened: true,
+            }
+        }
+    }
+    fn log(_handle: freemix.live_sink.SinkHandle) -> str fails { freemix.live_sink.SinkError } { "" }
+    fn stop(handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {
+        files.with { mut all => all[handle.id - 1].stopped = true }
+    }
+    fn abort(_handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {}
+    fn reap(_handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkReport fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+}
+
+priv fn rl_slot() -> Destination fails { MediaError } {
+    let d = local_test_recorder(1, "/safe", false)?
+    d.status.desired = true
+    d.take = 1
+    d
+}
+
+/// One tick of the show, as `shared_output_tick` runs it.
+priv fn rl_tick(mut d: Destination, tick: u64) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    d.tick = tick
+    if d.status.desired && !d.latched && d.retry_at <= tick * 40 { push_pair(mut d, [1u8], [0.5f32, 0.5f32], tick * 40) }
+    refresh_sink(mut d, tick * 40)
+}
+
+test "recorder late: a late file that never finishes is cut, and the recording goes on in the next" {
+    provide { RlSinks(100, 1), StorageReadings([]) } {
+        let d = rl_slot()?
+        for t in 0..150 { rl_tick(mut d, t) }
+        assert RlStage.opened() == 2 && d.finishing.len() == 1 && d.status.accepted == 150
+        // Fifteen seconds are over: 60 of its 100 frames are on the disk.
+        RlStage.fail(1, .DrainTimeout, 60)
+        for t in 150..400 { rl_tick(mut d, t) }
+        assert !d.latched && d.handle.is_some() && d.status.state == "recording" && d.status.fault is .None
+        assert RlStage.opened() == 2 && d.status.accepted == 400 && d.finishing.is_empty()
+    }
+}
+
+test "recorder late: the cut is counted, said once with its reason, and raises the alert for missing frames" {
+    provide { RlSinks(100, 1), StorageReadings([]) } {
+        let d = rl_slot()?
+        for t in 0..150 { rl_tick(mut d, t) }
+        RlStage.fail(1, .DrainTimeout, 60)
+        for t in 150..400 { rl_tick(mut d, t) }
+        assert d.status.cut == 40 && d.status.missing == 40 && d.status.dropped == 0
+        assert d.status.cut_by is .Some(why) && why.code == .FellBehind
+        assert d.news.len() == 1 && d.news[0].contains("reason=fell_behind\tmissing_frames=40\tgoes_on=true")
+        let status = describe_media(new_media())
+        status.destinations = [d.status.clone()]
+        let watch = new_diagnostics()
+        let rows = show_readings(mut watch, status, false, 0, 1_000)
+        assert rs_value(rows, .RecordingGap) == 40_000 && rs_value(rows, .DiskWriteFailed) == 0
+        // The next take starts with none.
+        fresh_take(mut d)
+        assert d.status.missing == 0 && d.status.cut == 40 && d.status.cut_by is .None
+    }
+}
+
+test "recorder late: when every file is late the recording pauses, counts the hole and goes on" {
+    provide { RlSinks(100, 3), StorageReadings([]) } {
+        let d = rl_slot()?
+        for t in 0..350 { rl_tick(mut d, t) }
+        assert RlStage.opened() == 3 && d.handle.is_none() && !d.latched && d.status.state == "failed"
+        assert d.status.failure is .Some(why) && why.code == .FellBehind && recorder_sample(d.status).is_valid()
+        RlStage.fail(1, .DrainTimeout, 100)
+        for t in 350..400 { rl_tick(mut d, t) }
+        // Two are still late, which is the most.
+        assert RlStage.opened() == 3
+        RlStage.fail(2, .DrainTimeout, 100)
+        for t in 400..500 { rl_tick(mut d, t) }
+        assert RlStage.opened() == 4 && d.status.state == "recording" && d.status.failure is .None
+        // Every tick is in a file or counted.
+        assert d.status.accepted + d.status.missing == 500 && d.status.dropped == d.status.missing && d.status.missing > 100
+    }
+}
+
+test "recorder late: an encoder that ends in the middle of a take gets a new file, with longer and longer waits" {
+    provide { RlSinks(100, 0), StorageReadings([]) } {
+        let d = rl_slot()?
+        for t in 0..10 { rl_tick(mut d, t) }
+        RlStage.fail(1, .Exited { exit: .Code { code: 137 } }, 4)
+        rl_tick(mut d, 10)
+        assert !d.latched && d.status.state == "failed" && d.status.failure is .Some(why) && why.token() == "ffmpeg_exited.137"
+        assert d.retry_at == 10 * 40 + 1_000
+        for t in 11..60 { rl_tick(mut d, t) }
+        assert RlStage.opened() == 2 && d.status.state == "recording" && d.status.accepted + d.status.missing - d.status.cut == 60
+        RlStage.fail(2, .Stalled, 1)
+        rl_tick(mut d, 60)
+        assert d.retry_at == 60 * 40 + 2_000 && d.spec.quick
+    }
+}
+
+test "recorder late: the disk still ends a recording, and a stop with a late file is not whole" {
+    provide { RlSinks(100, 0), StorageReadings([]) } {
+        let full = rl_slot()?
+        for t in 0..10 { rl_tick(mut full, t) }
+        RlStage.fail(1, .DiskFull, 4)
+        rl_tick(mut full, 10)
+        assert full.latched && full.status.failure is .Some(why) && why.code == .DiskFull
+        let slow = rl_slot()?
+        for t in 0..10 { rl_tick(mut slow, t) }
+        slow.status.desired = false
+        finish_segment(mut slow, 500)
+        RlStage.fail(2, .DrainTimeout, 4)
+        refresh_sink(mut slow, 600)
+        assert slow.latched && slow.status.failure is .Some(late) && late.code == .FellBehind && slow.status.missing == 6
+    }
+}
+
+test "recorder late: starting a failed recorder again starts it" {
+    provide { RlSinks(100, 0), StorageReadings([]) } {
+        let show = freemix.engine.ShowState.demo()
+        show.switcher.recorders[0].armed = true
+        show = freemix.engine.step(show, .RecordStart { recorder: 1 }).show
+        let d = local_test_recorder(1, "/safe", false)?
+        set_desired(mut d, true, show, 0)
+        rl_tick(mut d, 0)
+        RlStage.fail(1, .DiskFull, 0)
+        rl_tick(mut d, 1)
+        assert d.latched && d.take == 1
+        set_desired(mut d, true, show, 80)
+        assert d.latched
+        show = freemix.engine.step(show, .RecordStart { recorder: 1 }).show
+        set_desired(mut d, true, show, 120)
+        rl_tick(mut d, 3)
+        assert !d.latched && d.take == 2 && RlStage.opened() == 2 && d.status.state == "recording"
+        // One that works is left alone.
+        show = freemix.engine.step(show, .RecordStart { recorder: 1 }).show
+        set_desired(mut d, true, show, 160)
+        rl_tick(mut d, 4)
+        assert d.take == 2 && RlStage.opened() == 2
+    }
+}
+
+test "recorder late: every cause has its own code and words, and only the disk is a write fault" {
+    let said: Vec<str> = []
+    for (reason, code) in [
+        (freemix.live_sink.SinkFailure.Stalled, freemix.protocol.OutputFailureCode.FellBehind), (.DrainTimeout, .FellBehind),
+        (.Exited { exit: .Code { code: 1 } }, .FfmpegExited), (.Incomplete, .FfmpegExited), (.Pipe, .FfmpegExited),
+        (.Aborted, .InternalError), (.Storage, .WriteError), (.DiskFull, .DiskFull),
+    ] {
+        let (failure, words) = unfinished_why(true, reason)
+        assert failure.code == code && encoder_fault(reason) == !(code is .WriteError | .DiskFull)
+        if !said.contains(words) { said.push(words.clone()) }
+    }
+    assert said.len() == 7
+    let (server, _) = unfinished_why(false, .DrainTimeout)
+    assert server.code == .StreamStalled
+}

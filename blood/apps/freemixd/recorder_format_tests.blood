@@ -136,7 +136,7 @@ priv layer RfSpace: freemix.live_sink.Volume {
 
 priv fn rf_tick(mut slot: Destination, frame: [u8], sound: [f32], now_ms: u64)
     needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
-    if !slot.latched { push_pair(mut slot, frame, sound, now_ms) }
+    if !slot.latched && slot.retry_at <= now_ms { push_pair(mut slot, frame, sound, now_ms) }
     refresh_sink(mut slot, now_ms)
 }
 
@@ -160,7 +160,9 @@ test "recorder format: one recorder's failure is reported and leaves the other r
             // Both encoders were given the full project picture.
             assert one.status.state == "recording" && one.status.accepted == 3 && one.status.muxed_bytes == 128 * 72 * 4 + 9
             assert one.status.fault is .None && one.status.failure is .None
-            assert two.latched && two.status.state == "failed" && two.handle is .None
+            // An encoder that never opened is over; one that died in the middle of its take gets another file.
+            assert two.latched == broken && two.status.state == "failed" && two.handle is .None
+            assert broken || two.retry_at > 66
             assert recorder_sample(one.status).failure is .None
             let .Some(failure) = recorder_sample(two.status).failure else { assert false; return }
             if broken {

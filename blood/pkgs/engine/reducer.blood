@@ -727,6 +727,7 @@ fn apply_command_body(
             .Ok(.None)
         }
         .RecordStart { recorder } => {
+            count_recorder_restart(mut show, recorder)
             apply_switcher(
                 mut show,
                 freemix.switcher.SwitcherCommand.SetRecorderRunning { slot: recorder, running: true },

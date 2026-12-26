@@ -1,0 +1,263 @@
+"""The cases of recorder_late.sh. Program is a movie whose every picture says its number, with a beep at 0.25 s of each second, so
+each file tells which part of the show it holds and whether its sound belongs to its pictures."""
+import glob, json, os, re, signal, subprocess, sys, time, urllib.request
+
+sys.path.insert(0, "tools/e2e")
+import schedule_restart as show
+from delay_kit import coded, movie_bundle
+from schedule_media import read_beeps, read_pictures
+from schedule_restart import FPS, OPERATOR, WORK, check, note
+
+MOVIE, FRAMES = 50, 3900
+
+
+class Daemon(show.Daemon):
+    def recorders(self):
+        q = urllib.request.Request("http://127.0.0.1:%d/api/media/status" % self.http, headers={"Authorization": "Bearer " + OPERATOR})
+        with urllib.request.urlopen(q, timeout=10) as r:
+            return [d for d in json.load(r)["destinations"] if d["kind"] == "recorder"]
+
+    def encoders(self):
+        """The recorders' FFmpeg processes, oldest first."""
+        out = []
+        for pid in subprocess.run(["pgrep", "-P", str(self.p.pid)], capture_output=True, text=True).stdout.split():
+            try:
+                with open("/proc/%s/cmdline" % pid, "rb") as f:
+                    if b"libx264" in f.read():
+                        out.append(int(pid))
+            except OSError:
+                pass
+        return sorted(out)
+
+    def until(self, what, good, limit):
+        end = time.time() + limit
+        while time.time() < end:
+            if good():
+                return True
+            time.sleep(0.1)
+        return check(what, False, self.recorders())
+
+    def end(self):
+        begun = time.time()
+        self.p.terminate()
+        try:
+            code = self.p.wait(60)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            code = "killed"
+        with open(self.log) as f:
+            return code, time.time() - begun, f.read()
+
+
+def lengths(path):
+    """(pictures, seconds of picture, seconds of sound, where each begins), or None for a file that does not play without a complaint."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-show_entries", "stream=codec_type,nb_read_packets,duration,start_time", "-of", "json", path], capture_output=True, text=True)
+    if r.returncode or r.stderr.strip():
+        note("%s: ffprobe ends with %s: %s" % (os.path.basename(path), r.returncode, r.stderr.strip()[:400]))
+        return None
+    s = {x["codec_type"]: x for x in json.loads(r.stdout)["streams"]}
+    if not {"video", "audio"} <= set(s):
+        note("%s has %s" % (os.path.basename(path), sorted(s)))
+        return None
+    return int(s["video"]["nb_read_packets"]), float(s["video"]["duration"]), float(s["audio"]["duration"]), float(s["video"]["start_time"]), float(s["audio"]["start_time"])
+
+
+def together(path, pictures):
+    """How many frames each beep lies from the picture it belongs to, where the pictures around it run on."""
+    out = []
+    for at in read_beeps(path)[0]:
+        i = int(at * FPS)
+        near = pictures[max(0, i - 2):i + 3]
+        if len(near) < 5 or None in near or [p[1] - near[0][1] for p in near] != [0, 1, 2, 3, 4]:
+            continue
+        shown = pictures[i][1] + at * FPS - i
+        out.append((shown / FPS - 0.25 + 0.5) % 1 * FPS - 0.5 * FPS)
+    return out
+
+
+def judge_can_fail():
+    """The same movie with its sound 100 ms late has to be three frames apart."""
+    late = WORK + "/shifted.mp4"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", WORK + "/movie.mp4", "-c:v", "copy", "-af", "adelay=100:all=1", "-t", "8", late], check=True)
+    apart = together(late, read_pictures(late))
+    check("sound that is 100 ms late is seen as three frames", len(apart) > 3 and all(2.8 < a < 3.2 for a in apart), [round(a, 2) for a in apart])
+
+
+def judge(name, d, slot, log, quiet=True):
+    """-> (files, ticks in no file between the first and the last)"""
+    row = d.last[slot - 1]
+    files = sorted(glob.glob(d.stem[slot - 1] + "*.mp4"), key=lambda p: (len(p), p))
+    parts = []
+    for path in files:
+        size, own = lengths(path), os.path.basename(path)
+        if not check("%s: %s plays" % (name, own), size is not None):
+            continue
+        # read_beeps counts from the first sample, so a track that begins later would not show there.
+        check("%s: %s: sound and picture begin together" % (name, own), abs(size[3] - size[4]) < 0.002, size[3:])
+        got = read_pictures(path)
+        first = next((i for i, p in enumerate(got) if p), None)
+        check("%s: %s: sound and picture are equally long" % (name, own), abs(size[1] - size[0] / FPS) < 0.002 and abs(size[2] - size[1]) < 0.05, size)
+        if first is None:
+            note("%s: no movie in it" % own)
+            continue
+        start = got[first][1] - first
+        apart = together(path, got)
+        parts.append((start, len(got)))
+        held = sum(a == b for a, b in zip(got[first:], got[first + 1:]))
+        note("%s: show frames %d to %d, %d pictures held, %d beeps judged, %s frames apart" % (own, start, start + len(got), held, len(apart), "%.2f to %.2f" % (min(apart), max(apart)) if apart else "-"))
+        if apart:
+            check("%s: %s: sound within one frame of its picture" % (name, own), all(abs(a) <= 1.2 for a in apart), [round(a, 2) for a in apart][:20])
+        elif quiet:
+            check("%s: %s has a beep to judge" % (name, own), len(got) < 2 * FPS, len(got))
+        if not quiet and path == files[-1]:
+            check("%s: %s: enough beeps after the load to judge" % (name, own), len(apart) >= 5, len(apart))
+    holes = [b[0] - a[0] - a[1] for a, b in zip(parts, parts[1:])]
+    told = [int(n) for n in re.findall(r"FREEMIXD_RECORDER_CUT\tv=1\tslot=%d\t.*?missing_frames=(\d+)" % slot, log)]
+    note("%s: holes between the files %s, the daemon tells %s, missing %s, repeated %s" % (name, holes, told, row.get("missing", 0), row["repeated"]))
+    return parts, holes, told
+
+
+def start(size, *more):
+    movie = WORK + "/movie.mp4"
+    if not os.path.exists(movie):
+        coded(MOVIE, FRAMES, movie)
+    show.BUNDLE = movie_bundle("late%d" % len(show.DAEMONS), {"Media": {"asset_uri": "asset://movie.mp4"}}, movie, MOVIE, size)
+    second = "%s/second%d.mp4" % (WORK, len(show.DAEMONS) + 1)
+    d = Daemon("--record-program-2", second, *more)
+    d.stem = [d.record[:-4], second[:-4]]
+    for words in (["playlist", "set", "off", "1:%d:9000:cut" % MOVIE], ["playlist", "start"]):
+        r = d.cli(*words)
+        check(" ".join(words), r.returncode == 0, r.stderr.strip()[:200])
+    return d
+
+
+def running(d):
+    return [r["state"] for r in d.recorders()] == ["recording"] * 2
+
+
+def stopped():
+    d = start((640, 360))
+    d.until("both recorders run", lambda: running(d) and len(d.encoders()) == 2, 20)
+    check("a recording begun with the daemon is its first take", all((r.get("recording") or {}).get("number") == 1 for r in d.recorders()), [r.get("recording") for r in d.recorders()])
+    time.sleep(5)
+    # Which encoder is whose: the one that is stopped decides.
+    old = d.encoders()[0]
+    os.kill(old, signal.SIGSTOP)
+    begun = time.time()
+    if not d.until("a new encoder replaces the one that is late", lambda: len(d.encoders()) == 3, 20):
+        return
+    note("a new file after %.1f s" % (time.time() - begun))
+    d.until("the late encoder is given up", lambda: old not in d.encoders(), 25)
+    note("the late file ends after %.1f s" % (time.time() - begun))
+    time.sleep(5)
+    check("both recorders record", running(d), [(r["state"], r.get("fault")) for r in d.recorders()])
+    if len(d.encoders()) == 2:
+        os.kill(d.encoders()[-1], signal.SIGKILL)
+        time.sleep(8)
+        check("both recorders record after an encoder was killed", running(d), [(r["state"], r.get("fault")) for r in d.recorders()])
+    d.last = d.recorders()
+    code, seconds, log = d.end()
+    check("the daemon ends in order", code == 0, "%s after %.1f s" % (code, seconds))
+    slot = next((r["id"] for r in d.last if r.get("cut")), 1)
+    parts, holes, told = judge("the late recorder", d, slot, log)
+    check("its take goes on in a second and a third file", len(parts) == 3, parts)
+    check("each cut is told once", len(told) == 2, told)
+    check("the holes are what is told", len(holes) == 2 and abs(sum(holes) - d.last[slot - 1].get("missing", 0)) <= 3 and all(h >= t - 3 for h, t in zip(holes, told)), (holes, told))
+    check("the reasons are true", re.findall(r"FREEMIXD_RECORDER_CUT.*reason=([a-z_]+)", log) == ["fell_behind", "ffmpeg_exited"], re.findall(r"FREEMIXD_RECORDER_CUT.*", log))
+    judge_other = judge("the other recorder", d, 3 - slot, log)
+    check("the other recorder made one whole file", len(judge_other[0]) == 1 and not judge_other[2], judge_other[0])
+
+
+def full():
+    """The disk is full, the recording ends, room is made: a start is a start again."""
+    room = WORK + "/small"
+    os.mkdir(room)
+    if subprocess.run(["mount", "-t", "tmpfs", "-o", "size=700m", "tmpfs", room], capture_output=True).returncode:
+        print("NOT RUN: starting again after a full disk needs a mount")
+        return
+    try:
+        show.BUNDLE = movie_bundle("room", {"Media": {"asset_uri": "asset://movie.mp4"}}, WORK + "/movie.mp4", MOVIE, (640, 360))
+        d = Daemon("--record-program-2", room + "/b.mp4")
+        d.until("both recorders run", lambda: running(d), 20)
+        # Long enough for something to be on the disk.
+        time.sleep(6)
+        with open(room + "/fill", "wb") as f:
+            os.posix_fallocate(f.fileno(), 0, 400 << 20)
+        d.until("the full disk ends the recording", lambda: d.recorders()[1]["state"] == "failed", 30)
+        check("and says so", (d.recorders()[1].get("failure") or {}).get("code") in ("DiskFull", "disk_full"), d.recorders()[1].get("failure"))
+        r = d.cli("record", "start", "2", "--wait")
+        check("while it is full, a start is refused with the reason", r.returncode != 0 and "space" in r.stderr + r.stdout, (r.stderr + r.stdout).strip()[:200])
+        os.remove(room + "/fill")
+        time.sleep(1)
+        r = d.cli("record", "start", "2", "--wait")
+        check("with room again, a start starts", r.returncode == 0, (r.stderr + r.stdout).strip()[:200])
+        time.sleep(4)
+        check("both recorders record", running(d), [(x["state"], x.get("fault")) for x in d.recorders()])
+        code, seconds, log = d.end()
+        check("the daemon ends in order", code == 0, "%s after %.1f s" % (code, seconds))
+        check("what was recorded before is kept", len(glob.glob(room + "/b*.mp4")) == 2, sorted(os.listdir(room)))
+        for path in glob.glob(room + "/b*.mp4"):
+            check("%s plays" % os.path.basename(path), lengths(path) is not None)
+    finally:
+        subprocess.run(["umount", "-l", room])
+
+
+def load():
+    cores, hogs, seconds = (int(os.environ.get(k, v)) for k, v in (("LATE_CORES", 4), ("LATE_HOGS", 16), ("LATE_SECONDS", 60)))
+    mine = sorted(os.sched_getaffinity(0))[:cores]
+    for n in range(1, int(os.environ.get("LATE_RUNS", 3)) + 1):
+        d = start((1920, 1080))
+        d.until("both recorders run", lambda: running(d), 40)
+        time.sleep(5)
+        for pid in [d.p.pid] + d.encoders():
+            subprocess.run(["taskset", "-a", "-c", "-p", ",".join(map(str, mine)), str(pid)], stdout=subprocess.DEVNULL)
+        busy = [subprocess.Popen([sys.executable, "-c", "while True: pass"], preexec_fn=lambda: os.sched_setaffinity(0, mine)) for _ in range(hogs)]
+        states = []
+        try:
+            end = time.time() + seconds
+            while time.time() < end:
+                try:
+                    now = [r["state"] for r in d.recorders()]
+                    if not states or states[-1] != now:
+                        states.append(now)
+                except OSError:
+                    pass
+                time.sleep(0.5)
+        finally:
+            for b in busy:
+                b.kill()
+                b.wait()
+        time.sleep(25)
+        d.last = d.recorders()
+        note("run %d: states %s" % (n, states))
+        name = "run %d" % n
+        check(name + ": both recorders record once the load is over", running(d), [(r["state"], r.get("fault")) for r in d.last])
+        code, took, log = d.end()
+        check(name + ": the daemon ends in order", code == 0, "%s after %.1f s" % (code, took))
+        for line in re.findall(r"FREEMIXD_RECORDER_[CP]\S+.*|freemixd: recorder \d.*", log):
+            note(line.replace("\t", " "))
+        for slot in (1, 2):
+            parts, holes, told = judge("%s, recorder %d" % (name, slot), d, slot, log, False)
+            missing = d.last[slot - 1].get("missing", 0)
+            # The movie's own reader starves too, so here its pictures do not tell the time of the show. The show's counter does.
+            frame = int((re.findall(r"FREEMIXD_TELEMETRY.*\tframe=(\d+)", log) or ["0"])[-1])
+            held = sum(n for _, n in parts)
+            check("%s, recorder %d: the files cover the show but for what is told" % (name, slot), bool(parts) and abs(held + missing - frame) <= 5,
+                  "%d in %d files + %d missing, of %d frames of the show" % (held, len(parts), missing, frame))
+        for path in glob.glob(d.stem[0] + "*") + glob.glob(d.stem[1] + "*"):
+            os.remove(path)
+
+
+try:
+    if sys.argv[1] == "load":
+        load()
+    else:
+        stopped()
+        judge_can_fail()
+        full()
+finally:
+    for d in show.DAEMONS:
+        if d.p.poll() is None:
+            d.p.kill()
+print("FAIL %d check(s): %s" % (len(show.FAILED), "; ".join(show.FAILED)) if show.FAILED else "PASS recorder_late")
+sys.exit(1 if show.FAILED else 0)
