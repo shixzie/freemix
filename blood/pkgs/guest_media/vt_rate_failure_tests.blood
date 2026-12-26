@@ -1,0 +1,45 @@
+namespace freemix.guest_media
+
+// The native worker reads input 31, fails to change bitrate and exits
+// before Accepted. No Drain, second Ready or replacement packet follows.
+priv fn rate_failure_script() -> VtScript {
+    let script = VtScript { code: 3, stop_ticks: 2 }
+    script.steps.push((0, fmvt_control(3, 0)))
+    for i in 0..30 {
+        let codec = i * 1000 / 30
+        let draw = 77000 + codec
+        script.steps.push((i + 1, fmvt_control(4, draw)))
+        script.steps.push((i + 1, fmvt_idr(draw, codec)))
+    }
+    script.steps.push((31, []))
+    move script
+}
+
+test "FMVT owner: rate transition EOF discards the unacknowledged draw and reaps once" {
+    provide { std.sys.Clock.Test } { provide { VtSim(rate_failure_script()) } {
+        let id = VtOwnerId { epoch: 1, generation: 8 }
+        let stream = fmvt_start(.Some("/opt/bin"), 8, true)?
+        for i in 0..30 {
+            let codec = i * 1000 / 30
+            let draw = 77000 + codec
+            assert stream.offer(8, fmvt_input(draw, i == 0)) == .Queued
+            for _ in 0..96 {
+                let _ = stream.step(8)?
+                if !stream.run.results.is_empty() { break }
+            }
+            let .Some(.Packet { draw_ms, codec_ms, .. }) = stream.poll(8) else { assert false; return }
+            assert draw_ms == draw && codec_ms == codec && fmvt_used(stream.run) == 0
+        }
+        assert stream.offer(8, fmvt_input(78000, false)) == .Queued
+        let failed = false
+        for _ in 0..96 {
+            if (try stream.step(8)) is .Err(.Protocol) { failed = true; break }
+        }
+        assert failed && VtLog.trace().sent == 31 * FMVT_RECORD
+        assert stream.poll(8).is_none() && stream.offer(8, fmvt_input(78033, true)) == .Closed
+        assert !stream.release(8)? && vt_owner_reap(mut stream, id)?
+        assert fmvt_used(stream.run) == 0 && !stream.release(8)?
+        let trace = VtLog.trace()
+        assert trace.stops == 1 && trace.released == 1 && trace.aborted == 0
+    } }
+}

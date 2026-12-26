@@ -1,0 +1,47 @@
+namespace freemix_av_worker
+
+priv service RateTrace {
+    fn events() -> Vec<i64>
+}
+
+// Negative entries are property writes. Nonnegative entries represent
+// the only call allowed to encode and acknowledge an input picture.
+priv layer RateTrial(refuse: i64): NativeFrame, RateTrace {
+    let log: std.sync.Mutex<Vec<i64>> = std.sync.Mutex.new([])
+    fn events() -> Vec<i64> { log.with { entries => entries.clone() } }
+    fn limit(bps: i64) -> bool {
+        log.with { mut entries => entries.push(-1) }
+        bps == 2_500_000 && refuse != -1
+    }
+    fn average(bps: i64) -> bool {
+        log.with { mut entries => entries.push(-2) }
+        bps == 2_500_000 && refuse != -2
+    }
+    fn submit(draw: Draw, index: u64, pixels: [u8]) -> bool {
+        log.with { mut entries => entries.push(index.to_i64()) }
+        draw.pts == 77000 + index * 1000 / 30 && pixels.len() == 1
+    }
+}
+
+test "Native VT: either rate refusal ends submission before picture 31" {
+    for refusal in [-1i64, -2, 0] {
+        provide { RateTrial(refusal) } {
+            let expected: Vec<i64> = []
+            for i in 0..30 {
+                assert native_frame(Draw { pts: 77000 + i * 1000 / 30, force: i == 8 }, i, [1])
+                expected.push(i.to_i64())
+            }
+            assert RateTrace.events() == expected
+            let accepted = native_frame(Draw { pts: 78000, force: true }, 30, [1])
+            assert accepted == (refusal == 0)
+            expected.push(-1)
+            if refusal != -1 { expected.push(-2) }
+            if accepted {
+                expected.push(30)
+                assert native_frame(Draw { pts: 78033, force: false }, 31, [1])
+                expected.push(31)
+            }
+            assert RateTrace.events() == expected
+        }
+    }
+}

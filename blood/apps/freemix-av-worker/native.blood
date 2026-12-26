@@ -109,11 +109,23 @@ priv fn configure(s: u64) -> bool needs { Mac, std.Unsafe } {
     rate_limit(s, START_BPS) && Mac.prepare(s) == 0
 }
 
-// Raise the limit before the average, after completing the previous
-// sample. Never recreate the session or change the accepted-picture clock.
-priv fn program_rate(s: u64) -> bool needs { Mac, std.Unsafe } {
-    if !(std.os.target() is .MacOs) { return false }
-    rate_limit(s, PROGRAM_BPS) && number(s, c"kVTCompressionPropertyKey_AverageBitRate", PROGRAM_BPS)
+priv service NativeFrame {
+    fn limit(bps: i64) -> bool
+    fn average(bps: i64) -> bool
+    fn submit(draw: Draw, index: u64, pixels: [u8]) -> bool
+}
+
+priv layer NativeSession(s: u64, q: u64, force: u64): NativeFrame needs { Mac, std.Unsafe, std.os.Libc } {
+    fn limit(bps: i64) -> bool { rate_limit(s, bps) }
+    fn average(bps: i64) -> bool { number(s, c"kVTCompressionPropertyKey_AverageBitRate", bps) }
+    fn submit(draw: Draw, index: u64, pixels: [u8]) -> bool { encode(s, q, force, draw, index, pixels) }
+}
+
+// Raise the limit first. A partial change is terminal: do not acknowledge
+// or submit the next picture on a session with an unknown rate policy.
+priv fn native_frame(draw: Draw, index: u64, pixels: [u8]) -> bool needs { NativeFrame } {
+    if index == 30 && (!NativeFrame.limit(PROGRAM_BPS) || !NativeFrame.average(PROGRAM_BPS)) { return false }
+    NativeFrame.submit(draw, index, pixels)
 }
 
 priv fn upload(p: u64, src: [u8]) -> bool needs { Mac } {
@@ -239,7 +251,7 @@ priv fn encode(s: u64, q: u64, props: u64, draw: Draw, index: u64, pixels: [u8])
     emit(sample,draw,ms)
 }
 
-priv fn serve(s: u64, q: u64, force: u64) -> u8 needs { Mac, std.os.Libc, std.Unsafe } {
+priv fn serve() -> u8 needs { NativeFrame, std.os.Libc } {
     if !signal(READY,0) { return 5 }
     let head = Vec.zeroed_u8(HEADER)
     let pixels = Vec.zeroed_u8(PIXELS)
@@ -254,8 +266,7 @@ priv fn serve(s: u64, q: u64, force: u64) -> u8 needs { Mac, std.os.Libc, std.Un
             .Frame(draw) => {
                 used = 0
                 while used < PIXELS { if !read_part(mut pixels,mut used,25) { return 9 } }
-                if index == 30 && !program_rate(s) { return 11 }
-                if !encode(s,q,force,draw,index,pixels) { return 10 }
+                if !native_frame(draw, index, pixels) { return 10 }
                 last = .Some(draw.pts)
                 index += 1
             }
@@ -297,5 +308,6 @@ priv fn run_native() -> Option<u8> needs { Mac, std.os.Libc, std.Unsafe } {
     defer Mac.drop(ctx[0])
     defer Mac.stop(ctx[0])
     if !configure(ctx[0]) { return .None }
-    .Some(if serve(ctx[0],q[0],force) == 0 { 0 } else { 3 })
+    let status = provide { NativeSession(ctx[0], q[0], force) } { serve() }
+    .Some(if status == 0 { 0 } else { 3 })
 }
