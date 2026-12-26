@@ -688,6 +688,34 @@ picture, and the room must request the 2.5 Mbit/s step for two seconds.
 Both 720p steps have the same dimensions: the receiver's height alone
 cannot identify its bitrate. This trial does not run VideoToolbox.
 
+**One local receiver with a physical Mac encoder.** The `RTC pair:` test
+connects two local peers in memory. Set `FM_RTC_PAIR=software` to exercise
+the command encoder and PLI recovery. By default the test ends after
+connection. The VideoToolbox trial needs a Mac with the supported libraries,
+a protected worker directory and fresh output and test directories:
+
+```sh
+set -eu
+trial=$(mktemp -d)
+mkdir "$trial/bin" "$trial/out"
+blood build --release --db "$trial/build" freemix_av_worker.main -o "$trial/bin/freemix-av-worker"
+FM_RTC_PAIR=videotoolbox FM_PAIRED_HOME="$trial/bin" FM_PAIRED_OUT="$trial/out" \
+  blood test --release --engine native --show-output --db "$trial/test" \
+  pkgs/guest_media -k 'RTC pair: connected' >"$trial/out/test.log" 2>&1
+python3 tools/av_paired.py "$trial/out/test.log" "$trial/out/received.h264"
+```
+
+The peer sends a scripted 3.12 Mbit/s bandwidth report. The sender uses
+the room's normal pacing, keeps software running with direct x264 enabled
+for the top step, and revokes the device after recovery from a picture
+loss indication. The receiver reassembles the delivered H.264. The checker
+decodes both the whole stream and its keyframes and compares the numbered
+picture strips with the recorded draw times. It reports skipped draws,
+repeated software pictures and gaps. In this trial only a keyframe at a
+software bitrate change may repeat a draw. It requires one unambiguous record
+per received picture. This measures a simple scene and an in-memory peer;
+it does not certify browser delivery, link capacity or live SIP coexistence.
+
 RTC cameras share a budget of 96 pictures/s. Each RTC input is capped at
 the show rate or 30 pictures/s, whichever is lower. The scheduler reserves
 up to 12 pictures/s per HTTPS camera. Reconnect after increasing the show
