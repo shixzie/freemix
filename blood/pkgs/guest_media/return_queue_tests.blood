@@ -1,0 +1,56 @@
+namespace freemix.guest_media
+
+priv fn queue_gap(desk: ReturnDesk, mut e: ReturnEncoder, browser_full: bool) needs { std.test.Asserts } {
+    let a = ReturnSeat.new(.Vp8)
+    let b = ReturnSeat.new(.Vp8)
+    let key = rt_key(1)
+    let me = rt_media(1, 5)
+    a.follow(.Some(key))
+    b.follow(.Some(key))
+    let viewers: Vec<ReturnViewer> = [rt_viewer(1, 5)]
+    provide { GuestReturns.On(desk) } { GuestReturns.watch([key], [me.guest]) }
+    provide { GuestReturns.Beside(desk) } { GuestReturns.watch([key], [me.guest]) }
+    provide { GuestReturns.On(desk) } {
+        return_publish(mut e, rt_picture(1, 100, true, viewers))
+        assert a.accepts(GuestReturns.take()[0], me) == (true, false)
+    }
+    provide { GuestReturns.Beside(desk) } {
+        assert b.accepts(GuestReturns.take()[0], me) == (true, false)
+    }
+    for _ in 0..MAX_FINISHED {
+        let filler = rt_picture(3, 120, true, [])
+        if browser_full { let _ = desk.finished.try_send(move filler) }
+        else { let _ = desk.beside.try_send(move filler) }
+    }
+    provide { GuestReturns.On(desk) } {
+        return_publish(mut e, rt_picture(1, 200, false, viewers))
+    }
+    for p in return_take(desk.finished) { let _ = a.accepts(p, me) }
+    for p in return_take(desk.beside) { let _ = b.accepts(p, me) }
+    provide { GuestReturns.On(desk) } {
+        return_publish(mut e, rt_picture(1, 500, false, viewers))
+        return_publish(mut e, rt_picture(1, 600, false, viewers))
+        return_publish(mut e, rt_picture(1, 700, true, viewers))
+    }
+    let left = return_take(desk.finished)
+    let right = return_take(desk.beside)
+    assert left.len() == 3 && right.len() == 3
+    for i in 0..2 {
+        assert a.accepts(left[i], me) == (!browser_full, browser_full)
+        assert b.accepts(right[i], me) == (browser_full, !browser_full)
+    }
+    assert a.accepts(left[2], me) == (true, false)
+    assert b.accepts(right[2], me) == (true, false)
+}
+
+test "guest return: only the overflowing delivery queue waits for a fresh keyframe" {
+    provide { freemix.av.Video.Off } {
+        for full in [true, false] {
+            let .Some(made) = return_encoder(rt_key(1), 640, 360, 0) else { assert false; return }
+            let e = made
+            let desk = ReturnDesk.new()
+            queue_gap(desk, mut e, full)
+            ReturnDesk.release(move desk)
+        }
+    }
+}

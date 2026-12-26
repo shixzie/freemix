@@ -1,5 +1,35 @@
 namespace freemix.guest_media
 
+test "shared pacer discards dependent packets and requests recovery on local refusal" {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        let room = RtcRoom.new()
+        let (_, key) = gd_join(lobby, "Ana")?
+        let _ = GuestRtc.offer(key, GD_OFFER, "192.0.2.1")?
+        let _ = room.step(rtc_now())
+        // No connected transport: the first packet must be refused.
+        let seat = room.seats.pop()?
+        let c = seat.call
+        assert !c.connected()
+        assert !c.wished()
+        let payloads: Vec<Vec<u8>> = [[1, 2], [3]]
+        c.paced_bytes = pace_append(mut c.paced, mut c.paced_at, 90, payloads.view_of())
+        let added = pace_append(mut c.paced, mut c.paced_at, 180, payloads.view_of())
+        c.paced_bytes += added
+        c.allowance = 1
+        let sends: Vec<freemix.network.WebrtcSend> = []
+        call_paced(mut c, rtc_now(), Lane { mid: "1", payload_type: 96 }, mut sends)
+        assert sends.is_empty() && c.paced.is_empty()
+        assert c.paced_at == 0 && c.paced_bytes == 0
+        assert c.wished()
+        assert !c.wished()
+        seat.call = move c
+        room.seats.push(move seat)
+        let _ = room.close(rtc_now())
+    } } } }
+}
+
 test "shared pacer retires sent payloads while a partial picture always waits" {
     let queue: Vec<Paced> = []
     let at = 0u64

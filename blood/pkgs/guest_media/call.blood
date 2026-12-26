@@ -208,7 +208,7 @@ priv fn pace_append(mut queue: Vec<Paced>, mut at: u64, timestamp: u32, payloads
 pub fn GuestCall.takes(c: GuestCall) -> Option<freemix.network.WebrtcCodecName> { c.takes }
 /// What the caller would like to send in all, see `WebrtcSession.aim`.
 pub fn GuestCall.aim(mut c: GuestCall, bps: u64) -> () { c.session.aim(bps) }
-/// Whether the guest asked for a keyframe since the last call.
+/// Whether the guest or the local pacer needs a fresh keyframe.
 pub fn GuestCall.wished(mut c: GuestCall) -> bool { std.mem.replace(mut c.wish, false) }
 
 priv fn call_pace(c: GuestCall) -> u64 { std.num.max((c.session.stats().bandwidth_bps ?? 0) * PACE_TENTHS / 10, LEAST_PACE_BPS) }
@@ -240,7 +240,14 @@ priv fn call_paced(mut c: GuestCall, now_ms: u64, lane: Lane, mut sends: Vec<fre
         c.paced_at += 1
         c.paced_bytes = c.paced_bytes.saturating_sub(p.payload.len())
         c.allowance -= p.payload.len().to_i64() + 64
-        if c.session.send(now_ms, lane.mid, lane.payload_type, p.timestamp, p.marker, p.payload.view_of()) is .Some(x) { sends.push(x) }
+        let .Some(x) = c.session.send(now_ms, lane.mid, lane.payload_type, p.timestamp, p.marker, p.payload.view_of()) else {
+            // The missing fragment never entered the session's repair
+            // history. Discard its tail and any pictures depending on it.
+            call_forget(mut c)
+            c.wish = true
+            return
+        }
+        sends.push(x)
     }
     if c.paced_at == c.paced.len() { call_forget(mut c) }
 }

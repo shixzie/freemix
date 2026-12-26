@@ -119,6 +119,8 @@ pub struct ReturnDrawn {
 pub struct ReturnPicture {
     pub key: ReturnKey
     pub at_ms: u64
+    /// Draw of the preceding encoded picture, before either delivery queue.
+    priv previous_ms: Option<u64> = .None
     pub keyframe: bool
     pub payloads: Vec<Vec<u8>>
     pub viewers: Vec<ReturnViewer>
@@ -323,7 +325,7 @@ priv fn return_wait(d: ReturnDesk, wait_ms: u64) -> Option<ReturnDrawn> {
 /// A lost one shows in the row: the guests wait for a keyframe then.
 priv fn return_finish(d: ReturnDesk, move picture: ReturnPicture) {
     let (browsers, others) = return_who(d.state, picture.key)
-    if others { let _ = d.beside.try_send(ReturnPicture { key: picture.key, at_ms: picture.at_ms, keyframe: picture.keyframe, payloads: picture.payloads.clone(), viewers: picture.viewers.clone() }) }
+    if others { let _ = d.beside.try_send(picture.clone()) }
     if browsers || !others { let _ = d.finished.try_send(move picture) }
 }
 
@@ -370,6 +372,7 @@ priv struct ReturnEncoder {
     /// When it was watched last, given a picture last, and forced last.
     used_ms: u64
     given_ms: u64 = 0
+    encoded_ms: u64 = 0
     forced_ms: u64 = 0
     wish: bool = false
     pictures: u64 = 0
@@ -512,7 +515,7 @@ priv fn return_step(mut r: ReturnEncoders, now_ms: u64, wait_ms: u64) -> bool ne
         for p in move return_pump(mut e, now_ms) {
             e.pictures += 1
             for x in p.payloads { e.bits += x.len() * 8 }
-            GuestReturns.finish(move p)
+            return_publish(mut e, move p)
         }
         if !e.marks.is_empty() { busy = true }
     }
@@ -537,6 +540,15 @@ pub fn guest_returns_serve(ending: std.sync.Atomic<bool>) needs { GuestReturns, 
     all.close()
 }
 
+// The encoder only takes strictly increasing draw times. Skips before
+// encoding are harmless. A dropped output breaks the chain for just the
+// worker that missed it, even if the other worker received that picture.
+priv fn return_publish(mut e: ReturnEncoder, move p: ReturnPicture) needs { GuestReturns } {
+    p.previous_ms = .Some(e.encoded_ms)
+    e.encoded_ms = p.at_ms
+    GuestReturns.finish(move p)
+}
+
 /// The daemon provides one session registry shared with its scoped VP8 worker.
 pub fn guest_video_serve(ending: std.sync.Atomic<bool>) needs { GuestReturns, freemix.av.Video, freemix.process.Processes, std.sys.Env, std.sys.Clock } {
     let all = ReturnEncoders.new()
@@ -557,6 +569,7 @@ pub struct ReturnSeat {
     priv wanted: Option<ReturnKey>
     priv shown: Option<ReturnKey>
     priv whole: bool
+    priv draw_ms: u64 = 0
     priv last_ms: u64
     priv judged_ms: u64
     /// What their decoder takes, if it says so: blocks of 16 x 16 points in a picture and in a second, and bits in a second.
@@ -667,6 +680,11 @@ pub fn ReturnSeat.accepts(mut s: ReturnSeat, p: ReturnPicture, media: freemix.gu
         s.whole = true
     }
     if s.shown != .Some(p.key) || !s.whole { return (false, p.key == wanted) }
+    if !p.keyframe && (p.previous_ms ?? s.draw_ms) != s.draw_ms {
+        s.whole = false
+        return (false, true)
+    }
+    s.draw_ms = p.at_ms
     s.last_ms = std.num.max(p.at_ms, s.last_ms + 1)
     (true, false)
 }
