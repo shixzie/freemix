@@ -65,12 +65,19 @@ test "browser control: a console sees the page it drives, and nobody else does" 
 }
 
 test "browser host: profiles lie outside the show, forget starts the page anew, and a silent page says so" {
-    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, PagePipes } { provide { PageDisk } {
+    let env = std.sys.EnvMap.from([("FREEMIX_PAGE_GROUP", "/sys/fs/cgroup/unit/pages")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sim.SimClockStore(), std.sim.SimClock, PagePipes } { provide { PageDisk } {
         page_files()?
         let p = page_project()?
         let id = p.inputs[2].id
         let show = freemix.engine.from_project(p)?
         let launch = page_launch(p, ["--browser-options", "${id.value}=audio,keep", "--browser-memory", "700"])?
+        assert browser_warning(freemix.browser.BrowserLaunch.new()).is_none()
+        if std.os.target() is .Linux {
+            assert browser_warning(launch) is .Some(said) && said.contains("no hard memory limit") && !said.contains("WARNING")
+            std.sys.Fs.make_dir_all("/sys/fs/cgroup/unit/pages")?
+            std.sys.Fs.write("/sys/fs/cgroup/unit/pages/memory.max", [])?
+        }
         assert browser_warning(launch).is_none()
         let desk = prepare_browser(launch, show, p, .Some(page_config(p)), page_places())?
         let frames: Vec<freemix.render.SourceFrame> = []

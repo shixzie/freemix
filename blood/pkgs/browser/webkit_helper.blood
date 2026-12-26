@@ -456,6 +456,27 @@ priv fn take_request(mut h: WebkitHelper, ticket: u64, url: str, purpose: u32, n
     if purpose < 2 && h.stage == .Running { webkit_outcome(mut h, true) }
 }
 
+/// Nothing of the first test may arrive: its answer comes from the proxy alone.
+priv fn take_finished(mut h: WebkitHelper, page: u64) fails { WebkitExit } {
+    if h.stage == .ProxyTest { fail WebkitExit.ProxyIgnored }
+    if page != h.page { return }
+    if h.stage == .PageTest { h.visible = true }
+    if h.stage == .Running { webkit_outcome(mut h, false) }
+}
+
+/// The first test must fail, and after the proxy saw it.
+priv fn take_failed(mut h: WebkitHelper, now_ms: u64) needs { WebkitEngine } fails { WebkitExit } {
+    if h.stage == .ProxyTest {
+        if !h.proxy.probed { fail WebkitExit.ProxyIgnored }
+        webkit_enter(mut h, .PageTest, now_ms)
+        h.page = WebkitEngine.show(WEBKIT_TEST_PAGE)
+    } else if h.stage == .PageTest { fail WebkitExit.PageUnsafe }
+    else {
+        h.arriving = false
+        webkit_outcome(mut h, true)
+    }
+}
+
 priv fn take_event(mut h: WebkitHelper, event: WebkitEvent, now_ns: u64)
     needs { WebkitEngine, WebkitNet } fails { WebkitExit } {
     let now_ms = now_ns / NS_PER_MS
@@ -482,25 +503,8 @@ priv fn take_event(mut h: WebkitHelper, event: WebkitEvent, now_ns: u64)
                 h.due_ns = 0
             }
         }
-        .Finished { page } => {
-            if h.stage == .ProxyTest { fail WebkitExit.ProxyIgnored }
-            if page != h.page { return }
-            if h.stage == .PageTest { h.visible = true }
-            if h.stage == .Running { webkit_outcome(mut h, false) }
-        }
-        .Failed { page } => {
-            if page != h.page { return }
-            if h.stage == .ProxyTest {
-                if !h.proxy.probed { fail WebkitExit.ProxyIgnored }
-                webkit_enter(mut h, .PageTest, now_ms)
-                h.page = WebkitEngine.show(WEBKIT_TEST_PAGE)
-            } else if h.stage == .PageTest {
-                fail WebkitExit.PageUnsafe
-            } else {
-                h.arriving = false
-                webkit_outcome(mut h, true)
-            }
-        }
+        .Finished { page } => take_finished(mut h, page)?,
+        .Failed { page } => if page == h.page { take_failed(mut h, now_ms)? },
         .Picture { pixels } => match pixels {
             .Some(p) => take_picture(mut h, p, now_ns)?,
             .None => take_picture(mut h, [], now_ns)?,
@@ -509,8 +513,7 @@ priv fn take_event(mut h: WebkitHelper, event: WebkitEvent, now_ns: u64)
         .Sound { samples, end_ns } => {
             h.mute = false
             let wanted = match h.setup { .Some(s) => s.audio, .None => false }
-            if !wanted || h.stage != .Running || !h.visible { return }
-            sound_records(mut h.outbox, h.generation, samples, end_ns.saturating_sub(h.begun_ns), mut h.sounds)
+            if wanted && h.stage == .Running && h.visible { sound_records(mut h.outbox, h.generation, samples, end_ns.saturating_sub(h.begun_ns), mut h.sounds) }
         }
         .SoundLost => h.mute = true,
         .Gone => {

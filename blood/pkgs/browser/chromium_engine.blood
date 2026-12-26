@@ -13,6 +13,8 @@ pub enum ChromiumHealth {
     Bare
     /// The processes together hold more memory than this input may use.
     Heavy
+    /// A page's process has only just started: soon it must be under the sandbox.
+    Starting
 }
 
 /// The Chromium process and the clock.
@@ -61,6 +63,8 @@ priv const CHROMIUM_PROBE_MS: u64 = 1_000
 /// A server that has not begun to answer by then never will. The load has failed.
 priv const CHROMIUM_ANSWER_MS: u64 = 30_000
 priv const CHROMIUM_HEALTH_MS: u64 = 1_000
+/// When a process that has only just started is looked at again.
+priv const CHROMIUM_STARTING_MS: u64 = 100
 /// A page can fill gigabytes in a second.
 priv const CHROMIUM_WEIGH_MS: u64 = 25
 /// How long one request for a picture may find nothing new.
@@ -445,7 +449,8 @@ priv fn engine_read(mut e: ChromiumEngine) needs { ChromiumLink, ChromiumPixels 
             }
             .Blocked => break,
             .Closed => {
-                e.end = .Some(if !e.ready && ChromiumLink.unconfined() { .Sandbox } else { .Gone })
+                // The kernel may have ended it before the next look at its memory.
+                e.end = .Some(if ChromiumLink.heavy() { .Memory } else if !e.ready && ChromiumLink.unconfined() { .Sandbox } else { .Gone })
                 return
             }
         }
@@ -489,7 +494,7 @@ priv fn engine_write(mut e: ChromiumEngine) needs { ChromiumLink } {
             .Moved { bytes } => e.outbox.consume(bytes),
             .Blocked => break,
             .Closed => {
-                e.end = .Some(.Gone)
+                e.end = .Some(if ChromiumLink.heavy() { .Memory } else { .Gone })
                 return
             }
         }
@@ -538,6 +543,7 @@ priv fn engine_watch(mut e: ChromiumEngine, now_ms: u64) needs { ChromiumLink } 
         .Good => e.vetted = true,
         .Bare => e.end = .Some(.Sandbox),
         .Heavy => e.end = .Some(.Memory),
+        .Starting => e.health_ms = now_ms + CHROMIUM_STARTING_MS,
     }
 }
 

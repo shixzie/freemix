@@ -3,6 +3,7 @@ import http.server, json, os, re, secrets, signal, socket, struct, subprocess, s
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 STATE = os.environ["XDG_STATE_HOME"] + "/freemix/pages"
+UNIT = os.environ.get("BROWSER_UNIT", "")
 OPERATOR, VIEWER = secrets.token_hex(32), secrets.token_hex(32)
 FAILED, NUMBERS = [], []
 W, H = 1920, 1080
@@ -152,15 +153,26 @@ class Daemon:
             self.begin()
 
     def start(self, path, pages, words, options):
+        """`UNIT` is the control group of a service: freemixd then starts in it, through the start script."""
         self.path = path
         env = dict(os.environ, FREEMIX_OPERATOR_TOKEN=OPERATOR, FREEMIX_VIEWER_TOKEN=VIEWER)
-        line = [BIN + "/freemixd", "serve", path, "--port", str(self.http), "--control-listen", "127.0.0.1:%d" % self.control,
+        first, enter = [BIN + "/freemixd", "serve", path], None
+        if UNIT:
+            state = os.environ["XDG_STATE_HOME"]
+            with open(state + "/tokens", "w") as f:
+                f.write("FREEMIX_OPERATOR_TOKEN=%s\nFREEMIX_VIEWER_TOKEN=%s\nFREEMIX_ADMIN_TOKEN=%s\n" % (OPERATOR, VIEWER, secrets.token_hex(32)))
+            first, env["FREEMIX_SHOW"] = [os.path.dirname(BIN) + "/lib/freemix/start", state], path
+
+            def enter():
+                with open(UNIT + "/cgroup.procs", "w") as f:
+                    f.write("0")
+        line = [*first, "--port", str(self.http), "--control-listen", "127.0.0.1:%d" % self.control,
                 "--native-media", "--browser-helper", BIN + "/freemix-browser"]
         for number, url in pages.items():
             wanted = options(number) if callable(options) else options
             line += ["--allow-network-input", str(number), "--allow-browser", "%d=%s" % (number, url), "--browser-options", "%d=%s" % (number, wanted)]
         self.log = open("%s/daemon%d.log" % (WORK, Daemon.count), "w")
-        self.p = subprocess.Popen(line + list(map(str, words)), stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log, env=env)
+        self.p = subprocess.Popen(line + list(map(str, words)), stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log, env=env, preexec_fn=enter)
         if not until(lambda: self.p.poll() is not None or self.ask("/api/status"), 60) or self.p.poll() is not None:
             print(self.text()[-3000:])
             check("the daemon starts", False)
@@ -271,12 +283,18 @@ def session():
     os.makedirs(RUN, 0o700, exist_ok=True)
     os.environ.update(SESSION)
     out = []
-    for words, ready in ((["dbus-daemon", "--session", "--nofork", "--address=unix:path=" + RUN + "/bus"], RUN + "/bus"),
+    # The other server that desktops have: PulseAudio itself, with nothing of PipeWire.
+    pulse = [(["pulseaudio", "-n", "--daemonize=no", "--exit-idle-time=-1", "--use-pid-file=no", "-L", "module-native-protocol-unix socket=" + RUN + "/pulse/native",
+               "-L", "module-null-sink sink_name=desk"], RUN + "/pulse/native")]
+    if os.environ.get("BROWSER_SOUND_SERVER") == "pulseaudio":
+        os.makedirs(RUN + "/pulse", 0o700, exist_ok=True)
+    for words, ready in pulse if os.environ.get("BROWSER_SOUND_SERVER") == "pulseaudio" else ((["dbus-daemon", "--session", "--nofork", "--address=unix:path=" + RUN + "/bus"], RUN + "/bus"),
                          (["pipewire"], RUN + "/pipewire-0"), (["wireplumber"], None), (["pipewire-pulse"], RUN + "/pulse/native")):
         out.append(subprocess.Popen(words, stdout=open("%s/%s.log" % (WORK, words[0]), "w"), stderr=subprocess.STDOUT))
         if ready:
             until(lambda: os.path.exists(ready), 10)
-    check("a sound server runs", until(lambda: "Server Name" in pactl("info"), 10), pactl("info")[-200:])
+    check("a sound server runs", until(lambda: "Server Name" in pactl("info"), 10), pactl("info")[-400:])
+    note("sound_server", "_".join(next((l.split(":", 1)[1] for l in pactl("info").splitlines() if l.startswith("Server Name")), "none").split()))
     return out
 
 

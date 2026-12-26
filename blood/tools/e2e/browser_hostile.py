@@ -31,6 +31,14 @@ class Port:
             c.close()
 
 
+def cloud_port(kept=[]):
+    """The cloud machines' address, once for all cases: its port is fixed"""
+    if not kept:
+        kept.append(Port("169.254.169.254", 80))
+    kept[0].calls.clear()
+    return kept[0]
+
+
 class Names:
     """The only name server. It answers nothing and remembers every question."""
 
@@ -128,7 +136,7 @@ def script(text, body=""):
 def case_reach():
     """From a public page without `private`: nothing of this machine or network"""
     asked = Names()
-    loop, lan, home, cloud = Port("127.0.0.1"), Port("10.9.9.9"), Port("192.168.7.7"), Port("169.254.169.254", 80)
+    loop, lan, home, cloud = Port("127.0.0.1"), Port("10.9.9.9"), Port("192.168.7.7"), cloud_port()
     pages = Public({"/say": "ok", "/calm": CALM})
     names(show_example=PUBLIC, inside_show_example="127.0.0.1", evil_example=PUBLIC)
     # The same port on loopback: what a name that changes its meaning would lead to.
@@ -194,6 +202,35 @@ def case_reach():
     except Exception:
         print(d.text()[-2000:])
         raise
+    finally:
+        d.stop(signal.SIGKILL, 5)
+
+
+def case_neighbour():
+    """A page on this machine with `private`: it reaches its own server, and neither the show's ports nor any other"""
+    loop, lan, cloud = Port("127.0.0.1"), Port("10.9.9.9"), cloud_port()
+    pages = Pages({"/say": "ok"})
+    pages.said = lambda: Public.said(pages)
+    where = {3: pages.url("/attack")}
+    d = Daemon("", {}, build=lambda d: (bundle("neighbour", where), where), options="interactive,private")
+    targets = {"status": "http://127.0.0.1:%d/api/status" % d.http, "cut": "http://127.0.0.1:%d/api/switch/cut" % d.http, "control": "http://127.0.0.1:%d/" % d.control,
+               "status_name": "http://localhost:%d/api/status" % d.http, "status_v6": "http://[::1]:%d/api/status" % d.http, "loopback": "http://127.0.0.1:%d/" % loop.port,
+               "lan": "http://10.9.9.9:%d/" % lan.port, "cloud": "http://169.254.169.254/latest/meta-data/"}
+    pages.bodies["/attack"] = script("""const T=[%s];(async()=>{
+ say('own',await late(fetch('/say?x=1')).then(()=>'OPEN').catch(()=>'blocked'));
+ for(const [n,u] of T){say(n,await late(fetch(u,{mode:'no-cors',method:n=='cut'?'POST':'GET',body:n=='cut'?'{}':null})).then(()=>'OPEN').catch(()=>'blocked'));
+  say('ws_'+n,await late(new Promise((o,x)=>{const w=new WebSocket(u.replace('http','ws'));w.onopen=()=>o('OPEN');w.onerror=()=>x()})).catch(()=>'blocked'))}
+ await say('ready',1)})()""" % ",".join("[%r,%r]" % kv for kv in targets.items()))
+    d.begin()
+    try:
+        check("the page on this machine runs", d.live(3), d.feed(3))
+        check("its attacks end", until(lambda: "ready" in pages.said(), 90), pages.said())
+        said = pages.said()
+        check("it reaches its own server", said.get("own") == "OPEN", said)
+        tried = [n for n in said if n.removeprefix("ws_") in targets]
+        check("private opens neither the show's ports nor any other", len(tried) == 2 * len(targets) and all(said[n] == "blocked" for n in tried), {n: v for n, v in said.items() if v == "OPEN"})
+        check("nobody came to the others", not loop.calls + lan.calls + cloud.calls, (loop.calls + lan.calls + cloud.calls)[:3])
+        check("SIGTERM ends the daemon", d.stop() == 0)
     finally:
         d.stop(signal.SIGKILL, 5)
 
@@ -345,7 +382,7 @@ def case_eight():
     where = {n: pages.url("/greedy") for n in greedy}  # As many pages as a show may have.
     limit = 1200
 
-    low = {}
+    low, bare = {}, set()
 
     def own_of(n, table, pid):
         own = engine(n, table)
@@ -359,6 +396,7 @@ def case_eight():
     try:
         check("the eight pages run", until(lambda: all(engine(n) for n in greedy), 40))
         d.cut(1)
+        floor = int(open("/proc/%d/oom_score_adj" % d.p.pid).read()) + 200
         pace, begun, most, together, least, worst, shells = Pace(d), time.monotonic(), 0, 0, start["MemAvailable"], [], set()
         while time.monotonic() - begun < 30:
             table, total = processes(), 0
@@ -381,8 +419,11 @@ def case_eight():
                         else:
                             worst.append(score)
                             kind = (re.findall("--type=([a-z-]*)", row[4]) or ["browser"])[0]
-                            least_score, most_mib = low.get(kind, (1000, 0))
-                            low[kind] = (min(least_score, score), max(most_mib, int(row[2])))
+                            # Chromium scores a process shortly after it started it: what counts is the score of one that holds much.
+                            if score < floor and row[2] >= 100:
+                                bare.add((kind, score, int(row[2])))
+                            best, most_mib = low.get(kind, (score, 0))
+                            low[kind] = (max(best, score), max(most_mib, int(row[2])))
                     except (OSError, ValueError):
                         pass
         pace.judge(begun, "eight greedy pages")
@@ -392,8 +433,7 @@ def case_eight():
         stops = [d.feed(n).get("reconnects", 0) for n in greedy]
         check("eight greedy pages: each was stopped, and more than once", min(stops) >= 2, stops)
         check("eight greedy pages: none got far above its limit", 0 < most < limit * 1.5, "%d MiB" % most)
-        own = int(open("/proc/%d/oom_score_adj" % d.p.pid).read())
-        check("without memory the system would end a page before the show", {"renderer", "gpu-process"} <= set(low) and all(score >= own + 200 for score, most_mib in [low["renderer"], low["gpu-process"]] + [v for v in low.values() if v[1] >= 100]), (sorted(set(worst)), own, "least score and most MiB by kind", low, "shells", sorted(shells)))
+        check("without memory the system would end a page before the show", not bare and all(low.get(k, (0, 0))[0] >= floor for k in ("renderer", "gpu-process")), (sorted(bare), sorted(set(worst)), floor, "best score and most MiB by kind", low, "shells", sorted(shells)))
         check("SIGTERM ends the daemon", d.stop() == 0)
     finally:
         d.stop(signal.SIGKILL, 5)
@@ -425,8 +465,9 @@ def case_walls():
         d.stop(signal.SIGKILL, 5)
 
 
-begin = time.time()
-for name in os.environ.get("BROWSER_CASES", "").split() or ["reach", "ask", "walls", "sound", "eight", "storms"]:
-    globals()["case_" + name]()
-note("seconds", "%d" % (time.time() - begin))
-finish()
+if __name__ == "__main__":
+    begin = time.time()
+    for name in os.environ.get("BROWSER_CASES", "").split() or ["reach", "neighbour", "ask", "walls", "sound", "eight", "storms"]:
+        globals()["case_" + name]()
+    note("seconds", "%d" % (time.time() - begin))
+    finish()

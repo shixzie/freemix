@@ -24,7 +24,7 @@ class Host:
         if engine:
             env["FREEMIX_BROWSER_ENGINE"] = engine
         self.p = subprocess.Popen([BIN + "/freemix-browser", "--freemix-browser-protocol=1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(WORK + "/said%d" % number, "w"), env=env, cwd="/")
-        self.begun, self.log, self.shows = time.monotonic(), [], None
+        self.begun, self.log, self.shows, self.shown_generation = time.monotonic(), [], None, 0
         self.number, self.url, self.rate, self.frames, self.reading, self.loads, self.ready = number, url, rate, 0, True, [], False
         threading.Thread(target=self.read, daemon=True).start()
 
@@ -54,6 +54,7 @@ class Host:
                     self.send(2, 1, self.url.encode())
                 elif kind == 2:
                     self.frames += 1
+                    self.shown_generation = generation
                     at = len(body) - 1280 * 720 * 4 + (700 * 1280 + 1200) * 4
                     self.shows = tuple(body[at:at + 4])
                 elif kind == 4:
@@ -76,7 +77,21 @@ class Host:
             return None, "gone"
 
 
+def set_look(h, zoom):
+    h.send(1, 0, struct.pack("<6IQ", 1280, 720, h.rate, 1, zoom, 5, h.number))
+
+
 def break_it(h, how):
+    if how == "home":
+        # What `browser INPUT home` does: the zoom goes back and the page loads again, at once.
+        set_look(h, 200)
+        time.sleep(0.4)
+        set_look(h, 100)
+        h.send(2, 2, h.url.encode())
+        came = until(lambda: h.shown_generation == 2, 8, 0.02)
+        if not came:
+            print("NO PICTURE AFTER HOME: %s frames=%d loads=%s records=%s" % (h.shown_generation, h.frames, h.loads, h.log[-8:]), flush=True)
+        homes.append(not came)
     if how == "renderer":
         ids, t = h.chromium()
         for p in ids:
@@ -105,7 +120,7 @@ def break_it(h, how):
 
 
 # name: (page, what is done to it, whether the helper may go on, cores it may use then)
-WAYS = [("moving page", "/moving", None, True, 1.3), ("still page", "/still", None, True, 0.12), ("page that never answers", "/never", None, True, 0.12), ("page that leaves for one that never answers", "/leaves", None, True, 1.3),
+WAYS = [("moving page", "/moving", None, True, 1.3), ("still page", "/still", None, True, 0.12), ("page sent home while zoomed", "/still", "home", True, 0.12), ("page that never answers", "/never", None, True, 0.12), ("page that leaves for one that never answers", "/leaves", None, True, 1.3),
         ("Chromium that floods its messages", "/still", "flood", True, 0.35),
         ("endless loop", "/spin", None, True, 0.25), ("renderer killed mid-frame", "/moving", "renderer", True, 0.25), ("Chromium killed mid-frame", "/moving", "chromium", False, 0.25),
         ("Chromium stopped", "/moving", "stopped chromium", True, 0.25), ("picture pipe closed first", "/moving", "picture pipe", False, 0.25), ("nobody reads the pictures", "/moving", "nobody reads", True, 0.25)]
@@ -184,7 +199,7 @@ os.makedirs(WORK + "/p", 0o700)
 with open(WORK + "/flood", "w") as f:
     f.write("#!/bin/sh\n( while :; do echo 'a warning of a hundred bytes, again and again, as fast as a shell can write it to its errors' >&2 || exit; done ) &\nexec chromium \"$@\"\n")
 os.chmod(WORK + "/flood", 0o755)
-rows, traces, strange, begin = [], [], [], time.time()
+rows, traces, strange, homes, begin = [], [], [], [], time.time()
 turns = iter(range(CYCLES))
 lock = threading.Lock()
 
@@ -222,6 +237,9 @@ for t in [t for t in traces if not (t[0] in seen or seen.add(t[0]))][:4]:
     print("TRACE %s %.2f cores\n%s\n%s" % t)
 note("not_their_own_picture", "%d_of_%d" % (sum(b for _, b in strange), len(strange)))
 check("no page shows the picture of the page before it for good", not any(b for _, b in strange), sorted({n for n, b in strange if b}))
+if homes:
+    note("no_picture_after_home", "%d_of_%d" % (sum(homes), len(homes)))
+    check("a page sent home shows again", not any(homes), sum(homes))
 check("nothing is left running", not [1 for r in processes().values() if WORK + "/p" in r[4]])
 note("cycles", len(rows))
 note("seconds", "%d" % (time.time() - begin))

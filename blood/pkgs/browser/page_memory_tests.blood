@@ -1,0 +1,11 @@
+namespace freemix.browser
+
+test "page memory: half for all pages, equal parts, and the kernel's own count of what it ended" {
+    // 16 GiB: one page gets the most, eight share.
+    let half = pages_together_mib(16 * 1_073_741_824)
+    assert half == 8_192 && page_share_mib(half, 1) == 2_048 && page_share_mib(half, 4) == 2_048 && page_share_mib(half, 8) == 1_024
+    assert page_share_mib(1_024, 8) == BROWSER_MEMORY_LEAST && page_share_mib(0, 3) == BROWSER_MEMORY_DEFAULT && page_share_mib(half, 0) == BROWSER_MEMORY_DEFAULT
+    assert memory_kills("low 0\nhigh 0\nmax 31\noom 2\noom_kill 6\noom_group_kill 1\n") == 6 && memory_kills("max 3\noom 0\noom_kill 0\n") == 0 && memory_kills("") == 0
+    assert page_group_path("/sys/fs/cgroup/a/pages")
+    for wrong in ["", "/", "/sys/fs/cgroup/", "/sys/fs/cgroup/a/../b", "/sys/fs/cgroup/a/..", "/tmp/pages"] { assert !page_group_path(wrong) }
+}

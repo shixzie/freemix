@@ -29,6 +29,9 @@ RestartPreventExitStatus=2 126 127
 KillMode=mixed
 TimeoutStopSec=60
 LimitNOFILE=65536
+# The start script gives web pages a part of this service's control group, where
+# the kernel holds them to half of the memory.
+Delegate=memory
 
 UMask=0077
 NoNewPrivileges=yes
@@ -42,14 +45,14 @@ ProtectHostname=yes
 ProtectKernelLogs=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
-ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
 # Not set on purpose. RestrictNamespaces: Chromium builds its own sandbox for
 # browser inputs from user namespaces. MemoryDenyWriteExecute: its JavaScript
-# needs such memory. PrivateDevices: capture devices are real devices.
+# needs such memory. ProtectControlGroups: see Delegate; no other group is this
+# user's to change. PrivateDevices: capture devices are real devices.
 # Recording outside /var/lib/freemix needs a drop-in with ReadWritePaths=/DIR.
 
 [Install]

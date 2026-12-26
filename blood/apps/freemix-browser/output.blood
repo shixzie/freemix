@@ -19,7 +19,8 @@ priv fn sound_spec(server: str, program: str, args: Vec<str>) -> freemix.process
 
 /// What `pactl` prints, or none after an error or `limit_ms`.
 priv fn pactl(server: str, args: Vec<str>, limit_ms: u64 = SERVER_MS) -> Option<str> needs { freemix.process.Processes, std.sys.Clock } {
-    let child = freemix.process.Processes.start(sound_spec(server, "pactl", args)) catch { _ => return .None }
+    let started = try freemix.process.Processes.start(sound_spec(server, "pactl", args))
+    let .Ok(child) = started else { return .None }
     let out: Vec<u8> = []
     let part: [u8; 4096] = [0u8; 4096]
     let until = now_ms() + limit_ms
@@ -38,10 +39,10 @@ priv fn pactl(server: str, args: Vec<str>, limit_ms: u64 = SERVER_MS) -> Option<
                 }
             }
         }
-        let _ = try freemix.process.Processes.wait(child, false, 5)
+        if (try freemix.process.Processes.wait(child, false, 5)).is_err() { break }
     }
-    let _ = try freemix.process.Processes.abort(child)
-    if good { .Some(std.text.from_utf8_lossy(out)) } else { .None }
+    let ended = (try freemix.process.Processes.abort(child)).is_ok()
+    if good && ended { .Some(std.text.from_utf8_lossy(out)) } else { .None }
 }
 
 /// Removes outputs of helpers that were killed. Those of a running one stay.
@@ -77,16 +78,17 @@ pub fn open_output(plan: freemix.browser.ChromiumPlan) -> Option<PageOutput>
         }
         modules.push(module)
     }
-    let listener = freemix.process.Processes.start(sound_spec(server, "parec", freemix.browser.listen_arguments(names[1]))) catch {
-        _ => {
-            drop_outputs(server, modules)
-            return .None
-        }
+    let started = try freemix.process.Processes.start(sound_spec(server, "parec", freemix.browser.listen_arguments(names[1])))
+    let .Ok(listener) = started else {
+        drop_outputs(server, modules)
+        return .None
     }
     .Some(PageOutput { name: names[1].clone(), server: server.clone(), modules, listener })
 }
 
-pub fn close_output(o: PageOutput) needs { freemix.process.Processes, std.sys.Clock } {
-    let _ = try freemix.process.Processes.abort(o.listener)
+/// False when its listener could not be ended.
+pub fn close_output(o: PageOutput) -> bool needs { freemix.process.Processes, std.sys.Clock } {
+    let ended = (try freemix.process.Processes.abort(o.listener)).is_ok()
     drop_outputs(o.server, o.modules)
+    ended
 }

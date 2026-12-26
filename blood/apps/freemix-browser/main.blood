@@ -51,7 +51,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 provide { freemix.browser.ChromiumEngineLayer } { serve(sandbox, sound) }
             }
             // Only now has Chromium stopped playing into it.
-            if output is .Some(o) { close_output(o) }
+            if output is .Some(o) && !close_output(o) { std.sys.Stdio.eprintln("freemix-browser: the listener of the page's sound did not end") }
             code
         }
     }

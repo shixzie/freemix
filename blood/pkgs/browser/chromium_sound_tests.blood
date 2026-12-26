@@ -10,7 +10,7 @@ priv fn heard_end(t: Option<WebkitEvent>) -> (u64, u64) { match t { .Some(.Sound
 
 priv fn output_rank(name: str) -> u64 {
     for word in output_arguments(name) {
-        if strip_prefix_opt(word, "sink_properties=priority.session=") is .Some(rest) { return parse_u64_opt(split_char(rest, 32)[0]) ?? 0 }
+        if strip_prefix_opt(word, "sink_properties='priority.session=") is .Some(rest) { return parse_u64_opt(split_char(rest, 32)[0]) ?? 0 }
     }
     0
 }

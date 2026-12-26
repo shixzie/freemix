@@ -205,6 +205,7 @@ pub struct BrowserLaunch {
     priv sandbox: Option<bool> = .None
     priv space: str = ""
     priv sound: Option<str> = .None
+    priv room: PageMemory = PageMemory {}
 }
 
 /// Whether the operator gave up the engine's sandbox. Say so loudly.
@@ -215,6 +216,9 @@ pub fn BrowserLaunch.set_space(mut launch: BrowserLaunch, path: str) { launch.sp
 
 /// The address of the user's sound server, which pages granted `audio` play to.
 pub fn BrowserLaunch.set_sound(mut launch: BrowserLaunch, server: Option<str>) { launch.sound = server.clone() }
+
+/// What this machine has for pages.
+pub fn BrowserLaunch.set_room(mut launch: BrowserLaunch, room: PageMemory) { launch.room = room.clone() }
 
 pub fn BrowserLaunch.new() -> BrowserLaunch { BrowserLaunch { helper: .None, pages: [] } }
 
@@ -413,7 +417,8 @@ pub fn open_browser_isolates(launch: BrowserLaunch, size: freemix.types.VideoDim
     -> Option<BrowserIsolates> needs { std.sys.Fs } fails { BrowserIsolateError } {
     let .Some(path) = launch.helper else { return .None }
     let out = BrowserIsolates.new(grant_browser_program(path)?, BrowserSettings {
-        engine: launch.engine.clone(), space: launch.space.clone(), sound: launch.sound.clone(), memory_mib: launch.memory ?? BROWSER_MEMORY_DEFAULT, bare: launch.bare(),
+        engine: launch.engine.clone(), space: launch.space.clone(), sound: launch.sound.clone(), memory_mib: launch.memory ?? page_share_mib(launch.room.together_mib, launch.pages.len()),
+        group: launch.room.group.clone(), bare: launch.bare(),
     })
     for page in launch.pages { out.admit(page_grant(page, size, rate)?)? }
     .Some(move out)

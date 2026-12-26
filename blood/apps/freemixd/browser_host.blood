@@ -34,9 +34,49 @@ pub struct BrowserDesk {
 }
 
 /// What an operator must read at every start with weaker pages.
-pub fn browser_warning(launch: freemix.browser.BrowserLaunch) -> Option<str> {
-    if !launch.bare() { return .None }
-    .Some("WARNING: --browser-sandbox off: web pages run WITHOUT Chromium's sandbox. A hostile page can act as this user. Use it only with pages you control.")
+pub fn browser_warning(launch: freemix.browser.BrowserLaunch) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if launch.is_empty() { return .None }
+    let words: Vec<str> = []
+    if launch.bare() { words.push("WARNING: --browser-sandbox off: web pages run WITHOUT Chromium's sandbox. A hostile page can act as this user. Use it only with pages you control.") }
+    if std.os.target() is .Linux && page_group().is_none() {
+        words.push("web pages have no hard memory limit: FreeMix only looks 40 times a second and stops a page above its limit, and until then this system may swap. The FreeMix service has the hard limit. By hand: systemd-run --user --scope -p Delegate=yes PREFIX/lib/freemix/start STATE_FOLDER")
+    }
+    if words.is_empty() { .None } else { .Some(std.text.join(words, "\nfreemixd: ")) }
+}
+
+priv fn write_group(path: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .WriteOnly)?
+    let done = try std.sys.Fs.write_all(fd, std.bytes.of_str(value))
+    std.sys.Fs.close(move fd)?
+    done?
+}
+
+/// The control group the start script made for pages, when it is there and ours to use.
+priv fn page_group() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = std.sys.Env.var(freemix.browser.PAGE_GROUP_VARIABLE) else { return .None }
+    if !freemix.browser.page_group_path(path) || (try std.sys.Fs.stat("${path}/memory.max")).is_err() { return .None }
+    .Some(path)
+}
+
+priv layer PageCounters: freemix.daemon_statistics.CounterFiles needs { std.sys.Fs } {
+    fn read(path: str, most: u64) -> Option<str> { freemix.daemon_statistics.read_counter_file(path, most) }
+    fn names(dir: str, most: u64) -> Option<Vec<str>> { .None }
+    fn space(dir: str) -> Option<freemix.daemon_statistics.VolumeSpace> { .None }
+}
+
+/// Holds all pages together to their half, and tells what that is.
+priv fn page_room() -> freemix.browser.PageMemory needs { std.sys.Env, std.sys.Fs } fails { MediaError } {
+    let bytes = provide { PageCounters } { freemix.daemon_statistics.usable_memory() }
+    let room = freemix.browser.PageMemory { together_mib: freemix.browser.pages_together_mib(bytes ?? 0) }
+    let .Some(group) = page_group() else { return room }
+    if room.together_mib == 0 { return room }
+    try {
+        write_group("${group}/memory.max", "${room.together_mib * 1_048_576}")?
+        // A kernel without swap has no such file.
+        if (try std.sys.Fs.stat("${group}/memory.swap.max")).is_ok() { write_group("${group}/memory.swap.max", "0")? }
+    } catch { e => fail MediaError { message: "could not set the memory limit of web pages in ${group}: ${e}" } }
+    room.group = group
+    room
 }
 
 /// Takes the browser options out of the arguments. No error repeats a value.
@@ -136,6 +176,7 @@ pub struct BrowserPlaces {
     space: str = ""
     /// The sound server.
     sound: Option<str> = .None
+    room: freemix.browser.PageMemory = freemix.browser.PageMemory {}
 }
 
 /// The state folder is `$XDG_STATE_HOME/freemix` or the same place under the home
@@ -145,6 +186,7 @@ pub fn browser_places(launch: freemix.browser.BrowserLaunch, project: freemix.mo
     let out = BrowserPlaces {}
     let .Some(config) = native else { return out }
     if launch.is_empty() { return out }
+    out.room = page_room()?
     let home = std.sys.Fs.resolve(config.project) catch { _ => fail MediaError { message: "could not resolve the project folder" } }
     let web = freemix.daemon_arguments.WebSettings.default_settings()
     let state = web.resolved_state_dir(std.sys.Env.var("HOME"), std.sys.Env.var("XDG_STATE_HOME"))
@@ -163,8 +205,8 @@ pub fn browser_places(launch: freemix.browser.BrowserLaunch, project: freemix.mo
 priv fn profile_space(state: Option<str>, home: str, project: freemix.model.Project) -> str needs { std.sys.Fs } fails { MediaError } {
     let .Some(root) = state else { fail MediaError { message: "browser inputs need a state folder: set HOME or XDG_STATE_HOME" } }
     let bad = MediaError { message: "browser inputs need a private state folder outside the project: ${root}/pages" }
-    let inside = try { inside_project("${std.sys.Fs.resolve(freemix.persistence.private_dir("${root}/pages")?)?}/x", home)? } catch { _ => true }
-    if inside { fail bad }
+    let inside: Result<bool, MediaError> = try { .Ok(inside_project("${std.sys.Fs.resolve(freemix.persistence.private_dir("${root}/pages")?)?}/x", home)?) } catch { _ => .Err(bad.clone()) }
+    if inside? { fail bad }
     // Short, because a socket's path below it has room for 60 bytes.
     let digest = std.crypto.sha256("${project.id.value}\n${home}")
     freemix.persistence.private_dir("${root}/pages/${std.enc.base64_str(digest[0..9], .UrlNoPad)}") catch { _ => fail bad }
@@ -234,6 +276,7 @@ pub fn prepare_browser(
     // Only this user can read what a page keeps.
     ready.set_space(places.space)
     ready.set_sound(places.sound)
+    ready.set_room(places.room)
     let size = freemix.types.VideoDimensions { width: canvas.width, height: canvas.height }
     desk.host = freemix.browser.open_browser_isolates(ready, size, canvas.rate) catch {
         e => fail MediaError { message: browser_reason(e) }

@@ -22,7 +22,8 @@ pub layer CounterFiles.Absent: CounterFiles {
     fn space(dir: str) -> Option<VolumeSpace> { .None }
 }
 
-priv fn read_counter_file(path: str, most: u64) -> Option<str> needs { std.sys.Fs } {
+/// One of those files, read as `CounterFiles.Linux` does.
+pub fn read_counter_file(path: str, most: u64) -> Option<str> needs { std.sys.Fs } {
     let fd = std.sys.Fs.open(path, .Read) catch { _ => return .None }
     let bytes = std.bytes.Bytes.with_capacity(4_096)
     let good = true
@@ -230,6 +231,13 @@ priv fn read_container() -> ContainerMemory needs { CounterFiles } {
     }
     if out.limit.is_known() { out.unlimited = false }
     out
+}
+
+/// The bytes this process can count on: the machine's, or less where its container or service has a limit.
+pub fn usable_memory() -> Option<u64> needs { CounterFiles } {
+    let machine: Gauge = match counter_text("/proc/meminfo", 16_384) { .Some(text) => gauge_of(labelled_kib(text, "MemTotal")), .None => .Unavailable(.NotExposed) }
+    let .Value(total) = machine else { return .None }
+    .Some(if read_container().limit is .Value(limit) { std.num.min<u64>(total, limit) } else { total })
 }
 
 priv fn read_threads(mut s: HostSampler, elapsed: u64) -> (Vec<ThreadShare>, Gauge, Gauge) needs { CounterFiles } {

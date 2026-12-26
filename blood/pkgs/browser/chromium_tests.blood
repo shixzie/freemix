@@ -439,6 +439,13 @@ test "browser linux: a hung, heavy, unsandboxed, garbled or dead engine ends the
         assert ChromiumState.ended().is_none()
         let looks = Chrome.look().looks
         assert looks.len() >= 8 && looks[0] && !looks[1]
+        // A process that has only just started ends nothing, and is looked at again soon.
+        Chrome.with { mut s => s.health = .Starting }
+        for _ in 0..12 { WebkitEngine.turn(100) }
+        let before = Chrome.look().looks.len()
+        for _ in 0..10 { WebkitEngine.turn(100) }
+        assert ChromiumState.ended().is_none() && Chrome.look().looks.len() >= before + 8
+        Chrome.with { mut s => s.health = .Good }
         // It closes by order, so that a kept profile is written.
         ChromiumState.finish()
         assert told().any { r => r.method == "Browser.close" }
@@ -497,7 +504,12 @@ test "browser linux: Chromium starts without a port, with its sandbox, and with 
     let spec = chromium_start(plan, "/opt/chromium", 4_100, chromium_cores("0-7"))
     let line = ""
     for word in spec.args { line.push("${word} ") }
-    assert spec.program == "/bin/sh" && spec.args[3] == "4,5,6,7" && spec.args[4] == "${(BROWSER_MEMORY_DEFAULT + CHROMIUM_SPARE_MIB) * 1_024}" && spec.args[5] == "/opt/chromium"
+    assert spec.program == "/bin/sh" && spec.args[3] == "4,5,6,7" && spec.args[4] == "${(BROWSER_MEMORY_DEFAULT + CHROMIUM_SPARE_MIB) * 1_024}" && spec.args[5] == "" && spec.args[7] == "/opt/chromium"
+    let held = plan.clone()
+    held.group = "/sys/fs/cgroup/system.slice/freemix.service/pages"
+    held.memory_mib = 512
+    let inside = chromium_start(held, "/opt/chromium", 4_100, [])
+    assert inside.args[4] == "unlimited" && inside.args[5] == "/sys/fs/cgroup/system.slice/freemix.service/pages/input-7" && inside.args[6] == "536870912"
     for word in ["--headless=new", "--remote-debugging-pipe", "--user-data-dir=/show/browser-profiles/input-7", "--proxy-server=socks5://127.0.0.1:4100",
         "--proxy-bypass-list=<-loopback>", "--mute-audio"] { assert spec.args.contains(word) }
     assert !line.contains("--no-sandbox") && !line.contains("remote-debugging-port") && !line.contains("disable-web-security")
@@ -526,7 +538,7 @@ test "browser linux: Chromium starts without a port, with its sandbox, and with 
     assert env.contains("PULSE_SERVER=unix:/nonexistent") && !(env.any { row => row.starts_with("PULSE_SINK=") })
     // What is wrong in the environment stops the helper.
     for wrong in [("FREEMIX_BROWSER_SPACE", "relative"), ("FREEMIX_BROWSER_SPACE", "/a/../b"), ("FREEMIX_BROWSER_INPUT", "0"), ("FREEMIX_BROWSER_MEMORY_MIB", "1"),
-        ("FREEMIX_BROWSER_MEMORY_MIB", "x"), ("FREEMIX_BROWSER_ENGINE", "chromium")] {
+        ("FREEMIX_BROWSER_MEMORY_MIB", "x"), ("FREEMIX_BROWSER_ENGINE", "chromium"), ("FREEMIX_BROWSER_GROUP", "/home/x"), ("FREEMIX_BROWSER_GROUP", "/sys/fs/cgroup/../x")] {
         assert plan_with(wrong.0, wrong.1).is_none()
     }
     let kept = plan_with(BROWSER_ENV_PROFILE, "renew")
@@ -543,8 +555,13 @@ test "browser linux: process, memory, core and socket tables are read as the ker
     let rows = [ProcessRow { id: 9, parent: 5 }, ProcessRow { id: 5, parent: 2 }, ProcessRow { id: 3, parent: 1 }, ProcessRow { id: 2, parent: 9 }].to_vec()
     assert process_tree(rows, 2) == [2u64, 5, 9].to_vec()
     assert process_pages("1000 300 120 1 0 5 0\n") == .Some((180u64, 120u64)) && process_pages("1 2").is_none()
-    assert process_confined("Name:\tx\nNSpid:\t812\t4\nSeccomp:\t2\nSeccomp_filters:\t3\n")
-    assert !process_confined("NSpid:\t812\nSeccomp:\t2\n") && !process_confined("NSpid:\t812\t4\nSeccomp:\t0\n") && !process_confined("")
+    assert process_guard("Name:\tx\nNSpid:\t812\t4\nSeccomp:\t2\nSeccomp_filters:\t3\n") == .Confined
+    assert process_guard("NSpid:\t812\nSeccomp:\t2\n") == .Open && process_guard("NSpid:\t812\nSeccomp:\t0\n") == .Open && process_guard("") == .Open
+    // Only a process that is in its namespace may still be without a filter, and only for a while.
+    assert process_guard("NSpid:\t812\t4\nSeccomp:\t0\n") == .Starting && process_guard("NSpid:\t812\t4\nSeccomp:\t1\n") == .Open
+    let young: Vec<(u64, u64)> = []
+    assert !starting_too_long(mut young, 812, 5_000) && !starting_too_long(mut young, 812, 5_999)
+    assert !starting_too_long(mut young, 813, 5_999) && starting_too_long(mut young, 812, 6_000) && !starting_too_long(mut young, 813, 6_000)
     let status = "Name:\tx\nUid:\t1000\t1001\t1000\t1000\nCpus_allowed_list:\t2-4\n"
     assert status_user(status) == .Some(1_001) && status_cores(status) == [2u64, 3, 4].to_vec() && status_user("").is_none()
     let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n   0: 0100007F:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 1\n   1: 0100007F:C350 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1001        0 2\n"

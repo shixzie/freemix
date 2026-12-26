@@ -18,6 +18,8 @@ RestartSec=2
 RestartPreventExitStatus=2 126 127
 KillMode=mixed
 TimeoutStopSec=60
+# See the start script: a hard memory limit for web pages.
+Delegate=memory
 UMask=0077
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes

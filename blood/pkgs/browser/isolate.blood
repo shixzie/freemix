@@ -62,6 +62,8 @@ pub struct BrowserSettings {
     /// The folder for profiles, one inside it for each input.
     pub space: str = ""
     pub memory_mib: u64 = BROWSER_MEMORY_DEFAULT
+    /// The control group that holds pages to their memory, or empty.
+    pub group: str = ""
     /// The user's sound server, when there is one.
     pub sound: Option<str> = .None
     /// Accepts pages outside the engine's sandbox, for a system without one.
@@ -124,6 +126,9 @@ pub struct BrowserBlock {
     pub audio: Option<Vec<f32>> = .None
 }
 
+/// How long the exit code of a helper whose pipe closed is waited for.
+priv const EXIT_CODE_MS: u64 = 500
+
 priv struct Isolate {
     grant: BrowserGrant
     policy: NetworkPolicy
@@ -160,6 +165,8 @@ priv struct Isolate {
     wipe: bool = false
     /// Its process ends at the next poll, by order.
     leaving: bool = false
+    /// Since when its pipe is closed while the system still ends it.
+    closed_ms: Option<u64> = .None
     ping_ms: u64 = 0
     ping_sent: Option<u64> = .None
     nonce: u64 = 0
@@ -495,6 +502,15 @@ priv fn take_ready(mut s: Isolate, body: [u8], bare: bool, now_ms: u64) fails { 
     send_active(mut s)?
 }
 
+/// Whether the page came. One that did not is asked for again, each time later.
+priv fn take_outcome(mut s: Isolate, failed: bool, now_ms: u64) {
+    s.load_failed = failed
+    if failed {
+        s.reload_ms = .Some(now_ms.saturating_add(2_000u64 << std.num.min<u64>(s.load_tries, 5)))
+        s.load_tries += 1
+    } else { s.load_tries = 0 }
+}
+
 priv fn take_record(mut s: Isolate, head: WireHead, move body: Vec<u8>, bare: bool, now_ms: u64) fails { BrowserFault } {
     if head.kind == BROWSER_IN_READY {
         take_ready(mut s, body, bare, now_ms)?
@@ -518,12 +534,7 @@ priv fn take_record(mut s: Isolate, head: WireHead, move body: Vec<u8>, bare: bo
     } else if head.kind == BROWSER_IN_LOAD {
         let outcome = wire_u32(mut r)?
         if outcome > 1 { fail BrowserFault.Protocol }
-        if !current { return }
-        s.load_failed = outcome == 1
-        if outcome == 1 {
-            s.reload_ms = .Some(now_ms.saturating_add(2_000u64 << std.num.min<u64>(s.load_tries, 5)))
-            s.load_tries += 1
-        } else { s.load_tries = 0 }
+        if current { take_outcome(mut s, outcome == 1, now_ms) }
     } else if head.kind == BROWSER_IN_SOUND {
         let lost = wire_u32(mut r)?
         if lost > 1 || !s.grant.audio || s.silent { fail BrowserFault.Protocol }
@@ -615,6 +626,7 @@ priv fn helper_environment(mut s: Isolate, settings: BrowserSettings) -> Vec<str
     let env: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C", "${BROWSER_ENV_INPUT}=${s.grant.input}", "${BROWSER_ENV_MEMORY}=${settings.memory_mib}"]
     if !settings.space.is_empty() { env.push("${BROWSER_ENV_SPACE}=${settings.space}") }
     if settings.engine is .Some(path) { env.push("${BROWSER_ENV_ENGINE}=${path}") }
+    if !settings.group.is_empty() { env.push("${BROWSER_ENV_GROUP}=${settings.group}") }
     if settings.bare { env.push("${BROWSER_ENV_SANDBOX}=off") }
     if s.grant.audio && settings.sound is .Some(server) { env.push("${BROWSER_ENV_SOUND}=${server}") }
     env.push("${BROWSER_ENV_HOSTS}=${lookup_hosts_text(s.grant)}")
@@ -633,6 +645,7 @@ priv fn start_isolate(mut s: Isolate, program: BrowserProgram, settings: Browser
         env: .Some(helper_environment(mut s, settings)), stdin: true, stdout: true, stderr_limit: 4096,
     }) catch { _ => fail BrowserFault.Launch }
     s.child = .Some(child)
+    s.closed_ms = .None
     s.starts += 1
     s.started_ms = now_ms
 }
@@ -689,13 +702,21 @@ pub fn BrowserIsolates.update(mut b: BrowserIsolates, input: u64, wanted: bool, 
     if sent is .Err(fault) { crash_isolate(mut b.rows[i], mut b.retiring, fault, now_ms) }
 }
 
-priv fn exit_reason(child: u64) -> BrowserFault needs { freemix.process.Processes } {
-    for _ in 0..4 {
-        let status = freemix.process.Processes.poll_once(child) catch { _ => break }
-        if status.phase is .Exited { exit } { return browser_exit_fault(exit) }
-        let _ = try freemix.process.Processes.wait(child, false, 1)
-    }
-    .Exited
+/// Fails with the reason of its end, once that is known. A helper's pipe closes before its exit code can be
+/// read, and long before on a machine that is short of memory: the next turns ask again, none of them waits.
+priv fn settle(mut s: Isolate, fault: BrowserFault, now_ms: u64) needs { freemix.process.Processes } fails { BrowserFault } {
+    if fault != .Exited { fail fault }
+    let .Some(child) = s.child else { fail fault }
+    let status = freemix.process.Processes.poll_once(child) catch { _ => fail BrowserFault.Transport }
+    if status.phase is .Exited { exit } { fail browser_exit_fault(exit) }
+    let since = s.closed_ms ?? now_ms
+    s.closed_ms = .Some(since)
+    if now_ms.saturating_sub(since) >= EXIT_CODE_MS { fail fault }
+}
+
+priv fn drive_settled(mut s: Isolate, program: BrowserProgram, settings: BrowserSettings, now_ms: u64, until: u64)
+    needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } fails { BrowserFault } {
+    drive(mut s, program, settings, DEFAULT_MAX_URL_BYTES, now_ms, until) catch { fault => settle(mut s, fault, now_ms)? }
 }
 
 /// Ends the page's session at every site: its cookies, storage and cache go,
@@ -728,10 +749,7 @@ pub fn BrowserIsolates.poll(mut b: BrowserIsolates, now_ms: u64)
         let i = (b.turn + j) % count
         if b.rows[i].leaving { leave_session(mut b.rows[i], mut b.retiring) }
         if !b.rows[i].wanted || b.rows[i].refused { continue }
-        if (try drive(mut b.rows[i], b.program, b.settings, DEFAULT_MAX_URL_BYTES, now_ms, until)) is .Err(first) {
-            let fault = first
-            // A helper closes its pipe just before its exit code can be read.
-            if fault == .Exited && b.rows[i].child is .Some(child) { fault = exit_reason(child) }
+        if (try drive_settled(mut b.rows[i], b.program, b.settings, now_ms, until)) is .Err(fault) {
             crash_isolate(mut b.rows[i], mut b.retiring, fault, now_ms)
         }
     }

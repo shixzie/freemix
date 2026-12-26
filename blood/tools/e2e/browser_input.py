@@ -170,7 +170,9 @@ def case_show():
         check("SIGTERM ends the daemon", code == 0, code)
         if code != 0:
             print(d.text()[-3000:])
-        check("no helper or Chromium is left", until(lambda: not [1 for r in processes().values() if "freemix-browser" in r[4].split(" ")[0] or STATE in r[4]], 5))
+        # Only this run's own: another run may use pages on the same machine.
+        left = lambda: [r[4][:160] for r in processes().values() if r[4].split(" ")[0] == BIN + "/freemix-browser" or STATE in r[4]]
+        check("no helper or Chromium is left", until(lambda: not left(), 5), left())
         check("no profile is left", not profiles(), profiles())
         check("the project holds nothing of its pages", not browser_files(path), browser_files(path))
         rows = decode(take)

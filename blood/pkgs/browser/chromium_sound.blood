@@ -41,8 +41,9 @@ pub fn page_outputs(helper: u64, input: u64) -> [str; 2] { ["${IDLE_OUTPUT}${hel
 /// `pactl` arguments that make one output. It prints the number of the module.
 pub fn output_arguments(name: str) -> Vec<str> {
     let priority = if name.starts_with(IDLE_OUTPUT) { IDLE_PRIORITY } else { PAGE_PRIORITY }
+    // PulseAudio itself refuses two properties without quotes; PipeWire takes both.
     ["load-module", "module-null-sink", "sink_name=${name}", "rate=${SOUND_RATE}", "channels=2", "channel_map=front-left,front-right",
-        "sink_properties=priority.session=${priority} node.description=${name}"].to_vec()
+        "sink_properties='priority.session=${priority} node.description=${name}'"].to_vec()
 }
 
 /// `parec` arguments that hear what `output` plays, as the wire wants it.

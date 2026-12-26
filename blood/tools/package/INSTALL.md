@@ -202,6 +202,24 @@ Every program looks for FreeMix's other programs in its own folder, and for data
 used only if the installation has no such data. The current folder and `PATH` are never
 searched for them. FFmpeg and other programs of the system come from `PATH`.
 
+## Web pages and memory
+
+Web pages used as inputs may take half of the machine's memory together, or half of
+the limit that FreeMix runs under. Each page gets an equal part, at most 2 GiB;
+`--browser-memory MIB` sets another figure for each. The rest stays with the show.
+
+As a service, the kernel enforces both limits: a page above its own ends, without
+swapping, is reported as `page_memory` and starts again. This needs systemd and
+cgroup v2, which every supported distribution has. The units ask for it with
+`Delegate=memory`; a drop-in that sets `ProtectControlGroups=yes` takes it away.
+
+Without that, as when freemixd is started by hand, in most containers or on macOS,
+there is no hard limit. On Linux FreeMix then looks 40 times a second and stops a
+page above its limit, but a page that grows quickly can get past it for a moment and
+the system may swap. freemixd says so when it starts. By hand with the hard limit:
+
+    systemd-run --user --scope -p Delegate=yes PREFIX/lib/freemix/start STATE_FOLDER
+
 ## Control from Bitfocus Companion
 
 Start freemixd with `--vmix-listen`, then use Companion's own vMix module. This

@@ -5,6 +5,9 @@ priv struct FakeHelper {
     out: Vec<u8> = []
     heard: Vec<u8> = []
     exited: bool = false
+    /// Its pipe is closed, though the system still ends it.
+    shut: bool = false
+    code: u8 = 0
     released: bool = false
 }
 
@@ -13,6 +16,8 @@ priv service HelperDesk {
     /// What the host wrote since the last call.
     fn heard(id: u64) -> Vec<u8>
     fn end(id: u64)
+    fn shut(id: u64)
+    fn end_with(id: u64, code: u8)
     fn jam(on: bool)
     fn spec(id: u64) -> freemix.process.ProcSpec
     fn count() -> u64
@@ -42,6 +47,13 @@ priv layer HelperPipes: freemix.process.Processes, HelperDesk {
         }
     }
     fn end(id: u64) { children.with { mut list => list[id - 1].exited = true } }
+    fn shut(id: u64) { children.with { mut list => list[id - 1].shut = true } }
+    fn end_with(id: u64, code: u8) {
+        children.with { mut list =>
+            list[id - 1].code = code
+            list[id - 1].exited = true
+        }
+    }
     fn jam(on: bool) { jammed.with { mut j => j = on } }
     fn spec(id: u64) -> freemix.process.ProcSpec { children.with { list => list[id - 1].spec.clone() } }
     fn count() -> u64 { children.with { list => list.len() } }
@@ -58,7 +70,7 @@ priv layer HelperPipes: freemix.process.Processes, HelperDesk {
             let n = std.num.min<u64>(room, list[id - 1].out.len())
             let data = list[id - 1].out[0..n].to_vec()
             list[id - 1].out.consume(n)
-            (data, list[id - 1].exited)
+            (data, list[id - 1].exited || list[id - 1].shut)
         }
         for i in 0..bytes.len() { into[i] = bytes[i] }
         if !bytes.is_empty() { .Moved { bytes: bytes.len() } } else if closed { .Closed } else { .Blocked }
@@ -72,9 +84,9 @@ priv layer HelperPipes: freemix.process.Processes, HelperDesk {
         .Moved { bytes: n }
     }
     fn poll_once(id: u64) -> freemix.process.ProcStatus {
-        let exited = children.with { list => list[id - 1].exited }
+        let (exited, code) = children.with { list => (list[id - 1].exited, list[id - 1].code) }
         freemix.process.ProcStatus {
-            id, pid: 123, phase: if exited { .Exited { exit: .Code { code: 0 } } } else { .Running },
+            id, pid: 123, phase: if exited { .Exited { exit: .Code { code } } } else { .Running },
             stdin_open: true, stdout_open: true, extra_open: false, stderr_bytes: 9,
         }
     }
@@ -425,6 +437,32 @@ test "browser isolate: activation, failed loads and navigation renew the page in
         b.revoke(7)?
         turns(mut b, 2_130)
         assert HelperDesk.live() == 0 && b.inputs().is_empty() && (try b.status(7)).is_err()
+        assert b.shutdown()
+    }
+}
+
+test "browser isolate: the reason of an end is waited for while the system still ends the helper" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let b = test_isolates(test_grant(7))?
+        turns(mut b, 0)
+        say_ready(1, 31)
+        turns(mut b, 10)
+        HelperDesk.shut(1)
+        turns(mut b, 20)
+        turns(mut b, 300)
+        assert b.status(7)?.fault.is_none()
+        HelperDesk.end_with(1, 23)
+        turns(mut b, 310)
+        assert b.status(7)?.fault == .Some(.Memory) && b.status(7)?.state == .Restarting
+        // One that never says is not waited for longer than half a second.
+        turns(mut b, 2_000)
+        assert HelperDesk.count() == 2
+        HelperDesk.shut(2)
+        turns(mut b, 2_010)
+        turns(mut b, 2_509)
+        assert b.status(7)?.state == .Starting
+        turns(mut b, 2_510)
+        assert b.status(7)?.fault == .Some(.Exited) && b.status(7)?.state == .Restarting
         assert b.shutdown()
     }
 }

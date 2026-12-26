@@ -48,5 +48,21 @@ done <tokens
 for name in "${FREEMIX_OPERATOR_TOKEN:-}" "${FREEMIX_VIEWER_TOKEN:-}" "${FREEMIX_ADMIN_TOKEN:-}"; do
     [ "${#name}" -ge 32 ] || { echo "freemix start: $state/tokens lacks a token; remove the file to make new ones" >&2; exit 2; }
 done
+# Where systemd hands over a control group (Delegate=), web pages get one of their
+# own in it, so that the kernel holds them to their memory. freemixd moves into
+# another first: a group with groups inside may hold no process itself.
+if [ -r /proc/self/cgroup ]; then
+    own=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+    own=${own%/}
+    if [ -w "$own/cgroup.subtree_control" ] && [ -w "$own/cgroup.procs" ] && grep -qw memory "$own/cgroup.controllers"; then
+        if { mkdir -p "$own/freemixd" "$own/pages" && echo $$ >"$own/freemixd/cgroup.procs" && echo +memory >"$own/cgroup.subtree_control" &&
+            echo +memory >"$own/pages/cgroup.subtree_control"; } 2>/dev/null; then
+            export FREEMIX_PAGE_GROUP="$own/pages"
+        else
+            # Other programs live in this group, so it was not meant for us.
+            { echo $$ >"$own/cgroup.procs"; rmdir "$own/pages" "$own/freemixd"; } 2>/dev/null || true
+        fi
+    fi
+fi
 export XDG_STATE_HOME="$state"
 exec "$bin/freemixd" serve "${FREEMIX_SHOW:-$state/show.freemix}" "$@"

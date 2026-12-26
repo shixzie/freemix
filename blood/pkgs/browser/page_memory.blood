@@ -1,0 +1,39 @@
+namespace freemix.browser
+
+// How much memory pages may take, all together and each one. On Linux the kernel
+// holds them to it where the service manager handed FreeMix a control group of
+// its own; elsewhere the helper only watches, see `rig_weigh` in its rig.
+
+/// Set by the start script: a control group for pages that this user may change.
+pub const PAGE_GROUP_VARIABLE: str = "FREEMIX_PAGE_GROUP"
+
+@derive(Eq, Show)
+pub struct PageMemory {
+    /// The control group that holds one more for each page. Empty without one.
+    pub group: str = ""
+    /// What all pages together may take, or 0 where the machine does not say what it has.
+    pub together_mib: u64 = 0
+}
+
+/// Half of the machine's memory, or of the limit FreeMix itself runs under. The
+/// other half stays with the show, its recordings and everything else.
+pub fn pages_together_mib(bytes: u64) -> u64 { bytes / 2 / 1_048_576 }
+
+/// An equal part for each page, and never more than one page ever needed.
+pub fn page_share_mib(together_mib: u64, pages: u64) -> u64 {
+    if together_mib == 0 || pages == 0 { return BROWSER_MEMORY_DEFAULT }
+    std.num.max<u64>(BROWSER_MEMORY_LEAST, std.num.min<u64>(BROWSER_MEMORY_DEFAULT, together_mib / pages))
+}
+
+/// Whether `path` can be such a group. It ends up in a shell's arguments, never in its script.
+pub fn page_group_path(path: str) -> bool {
+    path.starts_with("/sys/fs/cgroup/") && !path.contains("/../") && !path.ends_with("/") && !path.ends_with("/..")
+}
+
+/// How many processes of a group the kernel ended for want of memory, from `memory.events`.
+pub fn memory_kills(events: str) -> u64 {
+    for line in split_char(events, 10) {
+        if strip_prefix_opt(line, "oom_kill ") is .Some(count) { return parse_u64_opt(count.trim().clone()) ?? 0 }
+    }
+    0
+}

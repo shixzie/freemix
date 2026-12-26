@@ -5,7 +5,7 @@
 # features: the ids in roadmap.toml whose behaviour the script shows. It is evidence for a part, never acceptance.
 # kind: check judges the product, bench prints timings, survey tells what a machine or another program does.
 #library lib.sh data_lib.sh deep_speed_lib.sh mem_lib.sh omt_lib.sh pipewire_lib.sh relay_run.sh url_server.sh vmix_lib.sh web_lib.sh forky_root.sh portal_lib.sh soak_poll.sh wasm_tools.sh box_lib.sh otio.sh tls_lab.sh uvc_guest.sh mtc_tools.sh stream_receivers_install.sh
-#mac hui_reference.sh mac_sitting.sh
+#mac hui_reference.sh mac_sitting.sh browser_mac.sh
 # needs: what the machine must offer: quiet (nothing beside it, its numbers judge), kernel (modules or block devices), desktop (a
 #   graphical session), cores32 (32 cores; with fewer the script may say "NO VERDICT: why" and end with 75, which is no pass),
 #   chromium, vulkan (a driver). May be left out. A script that misses something prints "NEEDS what" and ends with 77.
@@ -98,6 +98,10 @@ admit_sources.sh	freemixd,freemix-cli,freemix-omt-probe	-	60	IN-026	network-inpu
 agent_evaluation.sh	freemixd,freemix-cli	-	30	RC-008	agents	check	-
 audio_patch.sh	freemixd	dbus,pipewire,pipewire-pulse,wireplumber,pulseaudio-utils	30	IN-005,AU-003,AU-010	audio	check	-
 browser_input.sh	freemixd,freemix-cli,freemix-browser	chromium	50	IN-013	browser	check	quiet,chromium
+browser_memory.sh	freemixd,freemix-cli,freemix-browser	chromium	90	IN-013	browser	check	kernel,chromium
+browser_hostile.sh	freemixd,freemix-cli,freemix-browser	chromium,dbus,pipewire,wireplumber,pulseaudio-utils	870	IN-013	browser	check	quiet,chromium
+browser_sound.sh	freemixd,freemix-cli,freemix-browser	chromium,dbus,pipewire,wireplumber,pulseaudio-utils	620	IN-013	browser	check	quiet,chromium
+browser_stuck.sh	freemixd,freemix-cli,freemix-browser	chromium	190	IN-013	browser	check	quiet,chromium
 catalogs_layout.sh	freemix-verify,freemix-web-probe	chromium	30	RC-016	languages	check	chromium
 catalogs_layout_daemon.sh	freemixd,freemix-cli,freemix-verify,freemix-web-probe	chromium	30	RC-016	languages	check	chromium
 deep_daemon.sh	freemixd	-	80	SW-009	color	check	quiet

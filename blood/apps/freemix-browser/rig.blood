@@ -28,6 +28,8 @@ priv struct Rig {
     tree: Vec<u64> = []
     /// They hold too much memory: no time to end politely.
     heavy: bool = false
+    /// Pages' processes without a filter yet, and since when.
+    young: Vec<(u64, u64)> = []
 }
 
 priv fn proc_text(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -278,7 +280,16 @@ priv fn rig_weigh(ids: Vec<u64>, plan: freemix.browser.ChromiumPlan) -> bool nee
     (alone + shared) / 256 > plan.memory_mib
 }
 
+/// With a control group the kernel counts, and ends them all at once. Then only its word is asked for.
+priv fn rig_ended(own: str) -> bool needs { std.sys.Fs } {
+    freemix.browser.memory_kills(proc_text("${own}/memory.events") ?? "") > 0
+}
+
 priv fn rig_heavy(mut r: Rig, plan: freemix.browser.ChromiumPlan) -> bool needs { std.sys.Fs } {
+    if plan.own_group() is .Some(own) {
+        r.heavy = rig_ended(own)
+        return r.heavy
+    }
     if !rig_weigh(r.tree, plan) { return false }
     // A number in the list can be another program's by now.
     r.tree = tree_of(r.pid)
@@ -286,19 +297,28 @@ priv fn rig_heavy(mut r: Rig, plan: freemix.browser.ChromiumPlan) -> bool needs 
     r.heavy
 }
 
-priv fn rig_health(mut r: Rig, plan: freemix.browser.ChromiumPlan, page: bool) -> freemix.browser.ChromiumHealth needs { std.sys.Fs } {
+priv fn rig_health(mut r: Rig, plan: freemix.browser.ChromiumPlan, page: bool) -> freemix.browser.ChromiumHealth needs { std.sys.Fs, std.sys.Clock } {
     let pages: u64 = 0
+    let bare = false
+    let starting: Vec<u64> = []
     r.tree = tree_of(r.pid)
     for id in r.tree {
         let named = proc_text("/proc/${id}/cmdline") ?? ""
         if !named.contains("--type=renderer") { continue }
         let .Some(status) = proc_text("/proc/${id}/status") else { continue }
-        if !freemix.browser.process_confined(status) && plan.sandbox { return .Bare }
+        let guard = freemix.browser.process_guard(status)
+        if guard == .Starting { starting.push(id) }
+        if plan.sandbox && (guard == .Open || (guard == .Starting && freemix.browser.starting_too_long(mut r.young, id, now_ms()))) { bare = true }
         pages += 1
     }
-    if page && pages == 0 { return .Bare }
-    r.heavy = rig_weigh(r.tree, plan)
-    if r.heavy { .Heavy } else { .Good }
+    // A number can be another process's later.
+    r.young = r.young.filter { row => starting.contains(row.0) }
+    // The kernel counts before it ends a process: a page that is missing or half gone may be one it just ended.
+    r.heavy = if plan.own_group() is .Some(own) { rig_ended(own) } else { rig_weigh(r.tree, plan) }
+    if r.heavy { .Heavy }
+    else if bare || (page && pages == 0) { .Bare }
+    else if plan.sandbox && !starting.is_empty() { .Starting }
+    else { .Good }
 }
 
 priv fn rig_finish(mut r: Rig, plan: freemix.browser.ChromiumPlan) needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } {
@@ -364,7 +384,8 @@ pub layer ChromiumRig(plan: freemix.browser.ChromiumPlan, engine: str, output: O
     }
     fn hear(mut into: [u8]) -> freemix.process.Transfer {
         let .Some(o) = output else { return .Blocked }
-        freemix.process.Processes.read(o.listener, .Stdout, mut into) catch { _ => .Closed }
+        // Broken or at its end, it brings no more sound.
+        (try freemix.process.Processes.read(o.listener, .Stdout, mut into)).ok() ?? .Closed
     }
     fn health(page: bool) -> freemix.browser.ChromiumHealth {
         // A listener whose messages nobody reads would stand still once their pipe is full.

@@ -3,6 +3,7 @@
 # The executables must be optimised (`blood build` without --dev): otherwise the daemon cannot blend a clear 1080p
 # page and record it at 30 pictures a second.
 set -eu
+SOURCE=$PWD
 : "${FM_BIN:?set FM_BIN to the directory of built executables}"
 : "${FM_WORK:?set FM_WORK to an empty scratch directory}"
 add_packages() { # PACKAGES...
