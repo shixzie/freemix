@@ -345,6 +345,20 @@ and supplies only the fast-math setting and process supervision marker.
 This passed the same five comparisons on the M5. It assumes a trusted
 installation directory. Signing and redistribution remain separate checks.
 
+For a serial 1080p transport comparison, build both programs with
+`--release` and run `freemix-gpu-rig --installed-hd`. It requires the
+hardware handshake, checks all 8,294,400 bytes per frame, and reports
+device and CPU nanoseconds. The device interval includes the mailbox,
+copies and child round trip. Both intervals exclude input generation
+and the final byte comparison. Keep the cold frame separate from the
+next 30 and report the 29th sorted warm sample as p95.
+
+On the M5 the cold frame took 15.05 ms through the helper and 1.20 ms
+on CPU. Warm medians were 11.82 and 1.17 ms; p95 was 12.52 and 1.25 ms.
+All 31 comparisons matched. The CPU cost falls below the 4 ms threshold
+for offload. Keep this two-layer scene on CPU. These measurements cover
+one serial scene and exclude concurrent show work.
+
 On macOS the two processes copy pixels through pipes. On Linux they share
 a sealed input region and a separate output region. `gpu_helper.sh` uses
 a separate test executable for software Vulkan and simulated failures.

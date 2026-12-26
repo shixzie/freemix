@@ -56,10 +56,9 @@ priv fn expected(mode: str, n: u64) -> Path {
     }
 }
 
-priv fn frames(id: u64, mut rings: [freemix.picture_ring.Ring], c: freemix.gpu_job.Canvas, mode: str, generation: u64)
-    needs { freemix.process.Processes, std.sys.Clock, std.sys.Stdio, freemix.picture_ring.Sealed }
+priv fn handshake(mut link: freemix.gpu_client.Link, id: u64, mode: str) -> freemix.gpu_client.Event
+    needs { freemix.process.Processes, std.sys.Clock, std.sys.Stdio }
     fails { Failure, freemix.process.ProcError } {
-    let link = freemix.gpu_client.attach(id, c, std.sys.Clock.now() + 8_000_000_000)
     let hello = link.hello()
     while hello == .Pending {
         let _ = freemix.process.Processes.wait(id, false, 1)?
@@ -70,6 +69,15 @@ priv fn frames(id: u64, mut rings: [freemix.picture_ring.Ring], c: freemix.gpu_j
     let wanted: freemix.gpu_client.Event = match mode { "hardware" => .NoCard, "live" => .Ready, _ => .EvidenceOnly }
     if hello != wanted { fail Failure.Unexpected { detail: "unexpected device policy" } }
     if std.os.target() is .MacOs && mode == "live" { std.sys.Stdio.eprintln("macOS pipes: production hardware handshake H") }
+    hello
+}
+
+priv fn frames(id: u64, mut rings: [freemix.picture_ring.Ring], c: freemix.gpu_job.Canvas, mode: str, generation: u64)
+    needs { freemix.process.Processes, std.sys.Clock, std.sys.Stdio, freemix.picture_ring.Sealed }
+    fails { Failure, freemix.process.ProcError } {
+    let link = freemix.gpu_client.attach(id, c, std.sys.Clock.now() + 8_000_000_000)
+    let hello = handshake(mut link, id, mode)?
+    if mode == "live" && c.width == 1920 { return measure_hd(mut link, id, mut rings, c, generation)? }
     let count = if mode == "render" || mode == "live" { 5u64 } else { 1u64 }
     let limit = if mode == "stall" { 50_000_000u64 } else { 3_000_000_000u64 }
     let breaker = freemix.gpu_client.breaker()
@@ -119,7 +127,8 @@ priv fn finish(id: u64, mode: str, passed: bool) -> bool needs { freemix.process
 priv fn session(home: freemix.install.Installation, program: str, mode: str, generation: u64)
     needs { freemix.process.Processes, std.sys.Clock, std.sys.Stdio, freemix.picture_ring.Sealed }
     fails { Failure, freemix.process.ProcError, freemix.picture_ring.RingFailure } {
-    let .Some(c) = freemix.gpu_job.canvas(65, 37) else { fail Failure.Unexpected { detail: "canvas" } }
+    let hd = program == "--installed-hd"
+    let .Some(c) = freemix.gpu_job.canvas(if hd { 1920 } else { 65 }, if hd { 1080 } else { 37 }) else { fail Failure.Unexpected { detail: "canvas" } }
     let rings: Vec<freemix.picture_ring.Ring> = []
     defer { if !rings.is_empty() { rings[0].shut() } }
     let share: Vec<freemix.process.SharedFd> = []
@@ -133,7 +142,7 @@ priv fn session(home: freemix.install.Installation, program: str, mode: str, gen
     }
     let args: Vec<str> = ["${c.width}", "${c.height}"]
     if mode != "hardware" && mode != "live" { args.push(mode.clone()) }
-    let spec = if program == "--installed" {
+    let spec = if program == "--installed" || hd {
         let .Some(sibling) = freemix.gpu_client.installed(home, c, rings) else { fail Failure.Unexpected { detail: "no installed GPU transport" } }
         move sibling
     } else { freemix.process.ProcSpec { program: program.clone(), args, stdin: true, stdout: true, share, stderr_limit: 4096 } }
@@ -194,7 +203,8 @@ priv fn select_run(args: [str]) -> Run {
         return match args[2] { "stress" => .Stress, "hd" => .Hd, _ => .Invalid }
     }
     if args.len() == 1 { return .Session }
-    if args.len() != 2 || args[0] == "--installed" || args[1] == "--installed" { return .Invalid }
+    if args.len() != 2 { return .Invalid }
+    for arg in args { if arg == "--installed" || arg == "--installed-hd" { return .Invalid } }
     .Session
 }
 

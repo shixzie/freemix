@@ -1,0 +1,29 @@
+namespace freemix_gpu_rig
+
+// Serial transport comparison. Include the mailbox snapshots and output
+// copy, exclude source generation and byte comparison from both clocks.
+priv fn measure_hd(mut link: freemix.gpu_client.Link, id: u64, mut rings: [freemix.picture_ring.Ring],
+    c: freemix.gpu_job.Canvas, generation: u64)
+    needs { freemix.process.Processes, std.sys.Clock, std.sys.Stdio, freemix.picture_ring.Sealed }
+    fails { Failure, freemix.process.ProcError } {
+    let inputs = [source(c, 1, true), source(c, 12, false)]
+    for i in 0..31 {
+        let overlay = freemix.gpu_job.Overlay {
+            x: (7 * i + 3).to_u32(), y: (3 * i + 1).to_u32(), opacity: (3500 + i * 173).to_u32(), smooth: false
+        }
+        let plan = c.plan(overlay)
+        let tag = freemix.picture_ring.Tag { request: i + 1, frame: i, layer: 1, generation }
+        let before = std.sys.Clock.now()
+        let ticket = freemix.gpu_client.Ticket { tag, scene: i + 1, canvas: c, until: before + 3_000_000_000, route: .Draw }
+        let (path, pixels) = attempt(mut link, id, mut rings, ticket, plan, inputs)?
+        let returned = std.sys.Clock.now()
+        if path != .Device { fail Failure.Unexpected { detail: "HD frame ${i}: ${path}" } }
+        let start = std.sys.Clock.now()
+        let reference = cpu(plan, inputs)?
+        let done = std.sys.Clock.now()
+        if pixels.len() != c.output().bytes() || pixels != reference || pixels == inputs[0].data {
+            fail Failure.Unexpected { detail: "HD frame ${i}: comparison failed" }
+        }
+        std.sys.Stdio.eprintln("HD ${i} device_ns=${returned - before} cpu_ns=${done - start} exact=${pixels.len()}")
+    }
+}
