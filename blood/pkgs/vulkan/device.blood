@@ -127,6 +127,9 @@ priv fn vk_loader(library: Option<std.ffi.CStr>) -> u64 needs { freemix.dynlib.L
     let names: Vec<std.ffi.CStr> = []
     if library is .Some(only) { names.push(only.clone()) } else {
         if std.os.target() is .MacOs {
+            // The isolated helper runs with a clean environment. Resolve the
+            // app's own loader relative to Contents/MacOS, independent of cwd.
+            names.push(c"@executable_path/../Frameworks/libMoltenVK.dylib")
             names.push(c"libvulkan.1.dylib")
             names.push(c"libMoltenVK.dylib")
         } else {

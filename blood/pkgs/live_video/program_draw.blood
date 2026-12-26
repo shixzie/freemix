@@ -1,0 +1,74 @@
+namespace freemix.live_video
+
+/// Provenance of one final Program draw. The raster still has to check the
+/// actual plan and prepared frames. Neither scene nor tick is a revision.
+@derive(Copy, Eq)
+pub struct ProgramDraw {
+    pub request: u64
+    pub tick: u64
+    pub input: freemix.types.InputId
+    pub scene: freemix.types.SceneId
+    /// Device inputs in compositor slot order.
+    pub base: freemix.types.InputId
+    pub inset: freemix.types.InputId
+}
+
+/// Like render, with caller-provided raster and bands. Supply a fresh request
+/// number per call, even on a repeated tick. A cache hit has no draw.
+pub fn render_scoped(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64, request: u64,
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
+    render_on(mut cache, show, project, sources, bus, width, height, .Some(request))?
+}
+
+priv fn direct_input(show: freemix.engine.ShowState, id: freemix.types.InputId) -> Option<u64> {
+    let .Some(i) = show.input_index(id) else { return .None }
+    for n in (i + 1)..show.inputs.len() {
+        if show.inputs[n].id == id { return .None }
+    }
+    let row = show.inputs[i]
+    if row.lifecycle.closed || row.lifecycle.paused || is_alias(row) || bus_feed(row).is_some() { return .None }
+    .Some(i)
+}
+
+priv fn device_layer(show: freemix.engine.ShowState, layer: freemix.model.Layer) -> Option<freemix.types.InputId> {
+    if !layer.enabled || layer.key.is_some() || layer.matte.is_some() || !layer.effects.is_empty() { return .None }
+    let .Input { id } = layer.source else { return .None }
+    let .Some(i) = direct_input(show, id) else { return .None }
+    if show.inputs[i].source is .Device { return .Some(id) }
+    .None
+}
+
+priv fn plain_program(show: freemix.engine.ShowState, mix: freemix.switcher.MixState) -> bool {
+    let mains: u64 = 0
+    for m in show.switcher.mixes { if m.number == 1 { mains += 1 } }
+    if mains != 1 { return false }
+    if mix.transition.is_some() || mix.t_bar.is_some() || mix.fade_to_black != freemix.switcher.FadeToBlackController.default() { return false }
+    if show.grading.program.is_some() || !show.grading.inputs.is_empty() || !show.grading.layers.is_empty() { return false }
+    for ch in show.switcher.overlays {
+        if ch.active || ch.automatic.is_some() || ch.source.is_some() { return false }
+    }
+    true
+}
+
+priv fn program_draw(show: freemix.engine.ShowState, mix: freemix.switcher.MixState,
+    sources: [freemix.render.SourceFrame], request: u64) -> Option<ProgramDraw> {
+    if !plain_program(show, mix) { return .None }
+    let .Input(input) = mix.program else { return .None }
+    let .Some(i) = direct_input(show, input) else { return .None }
+    let .Scene { scene } = show.inputs[i].source else { return .None }
+    let .Some(s) = show.scene_index(scene) else { return .None }
+    for n in (s + 1)..show.scenes.len() {
+        if show.scenes[n].id == scene { return .None }
+    }
+    if show.scenes[s].background.alpha != 255 || show.scenes[s].layers.len() != 2 { return .None }
+    let order = draw_order(show.scenes[s].layers)
+    let .Some(base) = device_layer(show, show.scenes[s].layers[order[0]]) else { return .None }
+    let .Some(inset) = device_layer(show, show.scenes[s].layers[order[1]]) else { return .None }
+    if base == inset || show.scenes[s].layers[0].id == show.scenes[s].layers[1].id { return .None }
+    // Missing devices can otherwise be replaced by transparent placeholders.
+    // source_frame itself refuses duplicate providers before composition.
+    if !sources.any({ f => f.input == base.value }) || !sources.any({ f => f.input == inset.value }) { return .None }
+    .Some(ProgramDraw { request, tick: show.current_frame, input, scene, base, inset })
+}

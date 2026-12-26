@@ -149,8 +149,9 @@ priv fn retire_scenes(mut s: SceneReuse, show: freemix.engine.ShowState, tick: u
 priv fn scene_picture(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.SceneId, depth: u64,
+    program: Option<ProgramDraw> = .None,
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
-    if cache.scenes.limit == 0 || !drawn_once(show, id) { return scene_frame(mut cache, c, show, project, sources, id, depth)? }
+    if cache.scenes.limit == 0 || !drawn_once(show, id) { return scene_frame(mut cache, c, show, project, sources, id, depth, program)? }
     let facts = SceneFacts { design: c.design, rate: c.rate, clip_local: c.clip_local, luts: show.grading.luts.clone(), tables: cache.luts.generation }
     // Whatever is wrong with the scene, drawing it says so.
     let known = (try scene_facts(mut facts, cache, c, show, project, sources, id, depth)) is .Ok(true)
@@ -158,7 +159,7 @@ priv fn scene_picture(
     if !known {
         if place is .Some(n) { let _ = cache.scenes.kept.try_remove(n) }
         cache.scenes.drawn += 1
-        return scene_frame(mut cache, c, show, project, sources, id, depth)?
+        return scene_frame(mut cache, c, show, project, sources, id, depth, program)?
     }
     if place is .Some(n) && still_right(cache.scenes.kept[n], facts, sources) {
         visit(mut cache, depth)?
@@ -171,7 +172,7 @@ priv fn scene_picture(
     }
     let keep = look_again(mut cache.scenes, c, id, move facts, sources)
     let (said, warned) = (cache.diagnostics.len(), cache.shape_warnings.len())
-    let picture = scene_frame(mut cache, c, show, project, sources, id, depth)?
+    let picture = scene_frame(mut cache, c, show, project, sources, id, depth, program)?
     cache.scenes.drawn += 1
     if keep && keep_scene(mut cache.scenes, c, id, sources, picture) && kept_place(cache.scenes, c, id) is .Some(n) {
         cache.scenes.kept[n].diagnostics = cache.diagnostics[said..cache.diagnostics.len()].to_vec()

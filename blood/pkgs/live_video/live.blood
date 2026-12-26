@@ -209,6 +209,7 @@ priv fn begin(
 priv fn render_on(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
+    request: Option<u64> = .None,
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     if cache.linear.enabled {
         match (try render_float_on(mut cache, show, project, sources, bus, width, height, live_float())) {
@@ -232,7 +233,11 @@ priv fn render_on(
         .Program | .Mix(_) => {
             let number = if bus is .Mix(n) { n } else { 1u8 }
             let .Some(selected) = show.switcher.mix(number) else { fail VideoError.MissingBus }
-            let base = switched(mut cache, c, show, project, sources, selected, 0)?
+            let program: Option<ProgramDraw> = .None
+            if bus is .Program && !cache.linear.enabled && request is .Some(n) {
+                program = program_draw(show, selected, sources, n)
+            }
+            let base = switched(mut cache, c, show, project, sources, selected, 0, program)?
             let out = keyed(mut cache, c, show, project, sources, selected, .None, move base, 0)?
             out = program_graded(mut cache, show, move out)?
             fade(mut out, selected.fade_to_black.position)?
@@ -390,6 +395,7 @@ priv fn bars(mut cache: Cache, c: Canvas, project: freemix.model.Project, id: u6
 priv fn source_frame(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.InputId, depth: u64,
+    program: Option<ProgramDraw> = .None,
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     visit(mut cache, depth)?
     let .Some(index) = show.input_index(id) else { fail VideoError.MissingInput(id.value) }
@@ -423,7 +429,7 @@ priv fn source_frame(
         match row.source {
             .Color { r, g, b, a } => color_picture(mut cache, c, r, g, b, a)
             .Bars => bars(mut cache, local, project, id.value)?
-            .Scene { scene } => scene_picture(mut cache, local, show, project, sources, scene, depth + 1)?
+            .Scene { scene } => scene_picture(mut cache, local, show, project, sources, scene, depth + 1, program)?
             .Title => {
                 let .Some(t) = show.title_index(id) else { fail VideoError.ProviderRequired(id.value) }
                 live_title_picture(mut cache, c, show, t, show.titles[t].runtime.playback)?

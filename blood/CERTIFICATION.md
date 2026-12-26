@@ -337,6 +337,14 @@ returned bytes matched. It declined the bilinear overlay on frame 1236,
 so the rig used the CPU for that frame. The next two frames ran on the
 device. The rig confirmed that the child exited and released its slot.
 
+To exercise discovery from a macOS app directory, put the two executables
+in `Contents/MacOS` and the verified `libMoltenVK.dylib` in
+`Contents/Frameworks`. Run `Contents/MacOS/freemix-gpu-rig --installed`.
+The rig locates the helper beside itself, uses `/` as the child directory
+and supplies only the fast-math setting and process supervision marker.
+This passed the same five comparisons on the M5. It assumes a trusted
+installation directory. Signing and redistribution remain separate checks.
+
 On macOS the two processes copy pixels through pipes. On Linux they share
 a sealed input region and a separate output region. `gpu_helper.sh` uses
 a separate test executable for software Vulkan and simulated failures.

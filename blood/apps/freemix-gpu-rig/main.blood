@@ -116,7 +116,7 @@ priv fn finish(id: u64, mode: str, passed: bool) -> bool needs { freemix.process
     true
 }
 
-priv fn session(program: str, mode: str, generation: u64)
+priv fn session(home: freemix.install.Installation, program: str, mode: str, generation: u64)
     needs { freemix.process.Processes, std.sys.Clock, std.sys.Stdio, freemix.picture_ring.Sealed }
     fails { Failure, freemix.process.ProcError, freemix.picture_ring.RingFailure } {
     let .Some(c) = freemix.gpu_job.canvas(65, 37) else { fail Failure.Unexpected { detail: "canvas" } }
@@ -133,7 +133,11 @@ priv fn session(program: str, mode: str, generation: u64)
     }
     let args: Vec<str> = ["${c.width}", "${c.height}"]
     if mode != "hardware" && mode != "live" { args.push(mode.clone()) }
-    let id = freemix.process.Processes.start(freemix.process.ProcSpec { program: program.clone(), args, stdin: true, stdout: true, share, stderr_limit: 4096 })?
+    let spec = if program == "--installed" {
+        let .Some(sibling) = freemix.gpu_client.installed(home, c, rings) else { fail Failure.Unexpected { detail: "no installed GPU transport" } }
+        move sibling
+    } else { freemix.process.ProcSpec { program: program.clone(), args, stdin: true, stdout: true, share, stderr_limit: 4096 } }
+    let id = freemix.process.Processes.start(spec)?
     let result = try { frames(id, mut rings, c, mode, generation)?; true } catch {
         Failure.Unexpected { detail } => { std.sys.Stdio.eprintln(detail); false }
         _ => { std.sys.Stdio.eprintln("${mode}: session transport failed"); false }
@@ -153,23 +157,92 @@ priv fn session(program: str, mode: str, generation: u64)
     std.sys.Stdio.eprintln("${mode}: child reaped and released")
 }
 
+priv fn trials(hd: bool, authored: bool) -> Vec<Trial> {
+    let c = if hd { freemix.gpu_job.Canvas { width: 1920, height: 1080 } } else { freemix.gpu_job.Canvas { width: 65, height: 37 } }
+    let modes: Vec<str> = if hd || authored { ["render"] } else { ["render", "cancel", "expiry", "shutdown", "exit", "render"] }
+    let rows: Vec<Trial> = []
+    for i in 0..modes.len() {
+        let frames = if !hd && !authored && modes[i] == "render" { 12u64 } else { 1u64 }
+        rows.push(Trial { mode: modes[i].clone(), canvas: c, frames, show: i + 1 })
+    }
+    rows
+}
+
+priv fn sessions(home: freemix.install.Installation, args: [str]) -> u8
+    needs { freemix.process.Processes, std.sys.Clock, std.sys.Stdio, freemix.picture_ring.Sealed } {
+    let modes: Vec<str> = if args.len() == 1 { ["live"] } else { ["hardware", "render", "exit", "stall", "stale", "corrupt", "render"] }
+    for i in 0..modes.len() {
+        try { session(home, args[if i == 0 { 0 } else { 1 }], modes[i], i + 1)? } catch {
+            Failure.Unexpected { detail } => { std.sys.Stdio.eprintln(detail); return 1 }
+            _ => { std.sys.Stdio.eprintln("${modes[i]}: process or shared memory failure"); return 1 }
+        }
+    }
+    0
+}
+
+@derive(Copy, Eq)
+priv enum Run { Invalid, Session, Program, Stress, Hd }
+
+priv fn select_run(args: [str]) -> Run {
+    if args.is_empty() { return .Invalid }
+    if args[0] == "--program-fixture" {
+        if args.len() == 2 && std.os.linux() { return .Program }
+        return .Invalid
+    }
+    if args[0] == "--concurrent-fixture" {
+        if args.len() != 3 || !std.os.linux() { return .Invalid }
+        return match args[2] { "stress" => .Stress, "hd" => .Hd, _ => .Invalid }
+    }
+    if args.len() == 1 { return .Session }
+    if args.len() != 2 || args[0] == "--installed" || args[1] == "--installed" { return .Invalid }
+    .Session
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
-    if args.len() != 2 && args.len() != 1 { return 2 }
+    let run = select_run(args)
+    if run == .Invalid { return 2 }
+    if run != .Session {
+        return provide { std.Unsafe, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.tasks.PoolTasks } {
+            provide { freemix.picture_ring.Sealed } {
+                let program = args[1]
+                let authored = run == .Program
+                let hd = run == .Hd
+                let rows = trials(hd, authored)
+                for t in move rows {
+                    let h = Handoff { box: freemix.gpu_client.Mailbox.new(t.show, 49_766_400), wake: std.sync.Channel.new<bool>(1),
+                        report: std.sync.Channel.new<freemix.gpu_client.Event>(1) }
+                    let passed = scope {
+                        let task = fork {
+                            provide { freemix.process.Processes.Posix } {
+                                let clean = fixture_owner(h, t, program) catch { _ => { std.sys.Stdio.eprintln("fixture process or ring failed"); false } }
+                                h.report.close()
+                                clean
+                            }
+                        }
+                        let verified = if authored { program_control(h, t) } else { control(h, t) }
+                        h.box.close()
+                        h.wake.close()
+                        let joined = std.tasks.Task.join(move task)
+                        verified && joined is .Ok(true)
+                    }
+                    release_handoff(move h)
+                    if !passed { std.sys.Stdio.eprintln("FAIL ${t.mode}"); return 1 }
+                    let label = if authored { "program" } else { t.mode }
+                    std.sys.Stdio.eprintln("PASS ${label} frames=${t.frames} CPU selected, worker joined, child released")
+                }
+                if hd && !host_peak() { return 1 }
+                0
+            }
+        }
+    }
     if !std.os.linux() && !(std.os.target() is .MacOs) {
         std.sys.Stdio.eprintln("freemix-gpu-rig: sealed picture transport unavailable")
         return 3
     }
     provide { std.Unsafe, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } {
         provide { freemix.picture_ring.Sealed, freemix.process.Processes.Posix } {
-            let modes: Vec<str> = if args.len() == 1 { ["live"] } else { ["hardware", "render", "exit", "stall", "stale", "corrupt", "render"] }
-            for i in 0..modes.len() {
-                try { session(args[if i == 0 { 0 } else { 1 }], modes[i], i + 1)? } catch {
-                    Failure.Unexpected { detail } => { std.sys.Stdio.eprintln(detail); return 1 }
-                    _ => { std.sys.Stdio.eprintln("${modes[i]}: process or shared memory failure"); return 1 }
-                }
-            }
-            0
+            sessions(freemix.install.installation(), args)
         }
     }
 }

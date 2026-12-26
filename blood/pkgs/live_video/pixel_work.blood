@@ -106,7 +106,7 @@ priv fn effect_rows(move data: Vec<u8>, width: u64, height: u64, effect: freemix
 /// The task pool; the caller works too. For a thread whose surroundings a
 /// worker may touch, such as the picture room.
 pub layer Raster.Pooled: Raster needs { std.tasks.Tasks } {
-    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo], program: Option<ProgramDraw>) -> freemix.types.RawVideo
         fails { freemix.compositor.CompositorError } {
         freemix.compositor.compose_parallel(plan, frames)?
     }

@@ -90,6 +90,8 @@ reason = "only media helpers and apps start programs"
 [[boundary]]
 to = "freemix.engine"
 only_from = [
+    # The GPU rig authors its own isolated Program and Preview scenes.
+    "freemix_gpu_rig",
     "freemix.control", "freemix.live_video", "freemix.live_audio", "freemix.live_replay", "freemix.api",
     "freemix_adapter_aja", "freemix_adapter_bluefish", "freemix_adapter_decklink", "freemix_adapter_uvc",
     "freemix_browser", "freemix_capture_node", "freemix_cli_main", "freemix_desktop", "freemix_dsp_host_main",

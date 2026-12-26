@@ -30,6 +30,16 @@ pub fn dir_of(path: str) -> Option<str> {
     .Some(path[0..slash].clone())
 }
 
+/// Capture once at startup so a worker can resolve siblings without process
+/// authority or a directory supplied by the show.
+pub struct Installation { priv directory: Option<str> }
+
+pub fn installation() -> Installation needs { std.sys.Process } {
+    Installation { directory: own_dir() }
+}
+
+pub fn Installation.folder(i: Installation) -> Option<str> { i.directory.clone() }
+
 /// Whether a bare name is one of FreeMix's own programs.
 pub fn is_own(name: str) -> bool {
     if name.contains("/") { return false }

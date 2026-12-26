@@ -1,0 +1,85 @@
+namespace freemix_gpu_rig
+
+@derive(Copy, Eq)
+priv enum Observation { Unmarked, Unsupported, Submitted, Wrong }
+
+// Keep the CPU renderer in charge of every pixel. Only the controller waits
+// for the worker, after render_scoped has returned the complete Program frame.
+priv layer ProgramTap(h: Handoff, ticket: freemix.gpu_client.Ticket, expected: freemix.live_video.ProgramDraw,
+    seen: std.sync.Mutex<Vec<Observation>>): freemix.live_video.Raster needs { freemix.live_video.Raster, std.sys.Clock } {
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo], program: Option<freemix.live_video.ProgramDraw>)
+        -> freemix.types.RawVideo fails { freemix.compositor.CompositorError } {
+        let observed: Observation = match program {
+            .None => .Unmarked
+            .Some(_) if !freemix.gpu_client.eligible(ticket.canvas, plan, frames) => .Unsupported
+            .Some(p) => {
+                if p == expected && h.box.submit(ticket.tag.generation, ticket, .Diagnostic, plan, frames) == .Pending
+                    && h.wake.try_send(true) is .Ok(_) { .Submitted } else { .Wrong }
+            }
+        }
+        seen.with { mut log => log.push(observed) }
+        freemix.live_video.Raster.compose(plan, frames, program)?
+    }
+    ..
+}
+
+priv fn program_picture(h: Handoff, t: Trial, seen: std.sync.Mutex<Vec<Observation>>) -> CpuFrame needs { std.sys.Clock }
+    fails { Failure, freemix.live_video.VideoError } {
+    let c = t.canvas
+    let (w, height) = (c.width.to_u64(), c.height.to_u64())
+    let show = freemix.engine.ShowState.demo()
+    show.current_frame = 123
+    let scene = freemix.types.SceneId { value: 41 }
+    let input = show.inputs[0].id
+    let base = show.inputs[1].id
+    let inset = show.inputs[2].id
+    show.inputs[0].source = .Scene { scene }
+    show.inputs[1].source = .Device { stable_key: "wide" }
+    show.inputs[2].source = .Device { stable_key: "detail" }
+    show.switcher.mixes[0].program = .Input(input)
+    show.switcher.mixes[0].preview = .Some(.Input(input))
+    let top = freemix.model.Layer { id: freemix.types.LayerId { value: 2 }, source: .Input { id: inset }, z_order: 1, opacity: 128,
+        geometry: freemix.model.LayerGeometry { translation_x: 7, translation_y: 3, width: c.width / 2, height: c.height / 2 } }
+    let bottom = freemix.model.Layer { source: .Input { id: base },
+        geometry: freemix.model.LayerGeometry { width: c.width, height: c.height } }
+    show.scenes.push(freemix.model.Scene { id: scene, layers: [top, bottom] })
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: w, height }
+    let sources = [freemix.render.SourceFrame { input: inset.value, frame: source(c, 17, false) },
+        freemix.render.SourceFrame { input: base.value, frame: source(c, 1, true) }]
+    let tag = freemix.picture_ring.Tag { request: 3, frame: show.current_frame, layer: show.scenes[0].layers[0].id.value, generation: t.show }
+    let expected = freemix.live_video.ProgramDraw { request: tag.request, tick: tag.frame, input, scene, base, inset }
+    // Only the third call with a fresh request is eligible. Its snapshot has
+    // its own revision even though the show tick is unchanged across edits.
+    let ticket = freemix.gpu_client.Ticket { tag, scene: tag.request, canvas: c, route: .Shadow, until: std.sys.Clock.now() + 10_000_000_000 }
+    let cache = freemix.live_video.Cache.new()
+    let picture = provide { freemix.live_video.Raster.Cpu, freemix.live_video.Bands.Inline, freemix.metal.MetalCompositor.Unavailable,
+        ProgramTap(h, ticket, expected, seen) } {
+        let preview = freemix.live_video.render_scoped(mut cache, show, project, sources, .Preview, w, height, 1)?
+        let plain = freemix.live_video.render_banded(mut cache, show, project, sources, .Program, w, height)?
+        show.scenes[0].layers[0].geometry.width -= 1
+        let unsupported = freemix.live_video.render_scoped(mut cache, show, project, sources, .Program, w, height, 2)?
+        show.scenes[0].layers[0].geometry.width += 1
+        let result = freemix.live_video.render_scoped(mut cache, show, project, sources, .Program, w, height, tag.request)?
+        if preview != plain || plain != result || unsupported.data == result.data || result.data == sources[1].frame.data {
+            fail Failure.Unexpected { detail: "unexpected authored CPU frames" }
+        }
+        move result
+    }
+    CpuFrame { ticket, pixels: move picture.data }
+}
+
+priv fn program_control(h: Handoff, t: Trial) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    if !(h.report.recv_timeout(WATCH) is .Ok(.EvidenceOnly)) { return false }
+    let seen = std.sync.Mutex.new<Vec<Observation>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move seen) }
+    let frame = program_picture(h, t, seen) catch {
+        Failure.Unexpected { detail } => { std.sys.Stdio.eprintln(detail); return false }
+        _ => { std.sys.Stdio.eprintln("authored render failed"); return false }
+    }
+    let correct = seen.with { mut log => log[..] == [Observation.Unmarked, .Unmarked, .Unsupported, .Submitted][..] }
+    if !correct { std.sys.Stdio.eprintln("unexpected Program raster admissions"); return false }
+    if !inspect_shadow(h, t, frame) { return false }
+    std.sys.Stdio.eprintln("Program: Preview, unscoped and unsupported skipped; one shadow matched ${frame.pixels.len()} CPU bytes")
+    true
+}

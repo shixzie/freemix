@@ -40,6 +40,7 @@ priv fn over_black(mut data: [u8]) {
 priv fn bus_source(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], source: freemix.switcher.MixSource, depth: u64,
+    program: Option<ProgramDraw> = .None,
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     match source {
         .Input(id) => {
@@ -47,7 +48,7 @@ priv fn bus_source(
                 visit(mut cache, depth)?
                 return bus_copy(c, sources[i].frame)
             }
-            let frame = source_frame(mut cache, c, show, project, sources, id, depth)?
+            let frame = source_frame(mut cache, c, show, project, sources, id, depth, program)?
             Raster.rows(mut frame.data, c.width * 4, .OverBlack)
             move frame
         }
@@ -130,6 +131,7 @@ priv fn blend_premultiplied(mut dst: [u8], src: [u8], alpha: u8) {
 priv fn switched(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState, depth: u64,
+    program: Option<ProgramDraw> = .None,
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     visit(mut cache, depth)?
     let (kind, from, to, num, den) = if mix.t_bar is .Some(bar) {
@@ -137,7 +139,7 @@ priv fn switched(
     } else if mix.transition is .Some(run) {
         (run.kind, run.from, run.to, run.mix_numerator(), run.duration_frames)
     } else {
-        return bus_source(mut cache, c, show, project, sources, mix.program, depth + 1)?
+        return bus_source(mut cache, c, show, project, sources, mix.program, depth + 1, program)?
     }
     if den == 0 || num > den { fail VideoError.InvalidTime }
     if num == den { return bus_source(mut cache, c, show, project, sources, to, depth + 1)? }

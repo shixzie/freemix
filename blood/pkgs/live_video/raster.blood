@@ -6,7 +6,7 @@ namespace freemix.live_video
 // because `render` provides it; call `render` or `render_fast` instead.
 
 pub service Raster {
-    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo], program: Option<ProgramDraw>) -> freemix.types.RawVideo
         fails { freemix.compositor.CompositorError }
     fn transition(plan: freemix.compositor.TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> freemix.types.RawVideo
         fails { freemix.compositor.TransitionError }
@@ -22,7 +22,7 @@ pub service Raster {
 
 /// The calling thread, with no authority.
 pub layer Raster.Cpu: Raster {
-    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo], program: Option<ProgramDraw>) -> freemix.types.RawVideo
         fails { freemix.compositor.CompositorError } {
         freemix.compositor.compose_cpu(plan, frames)?
     }
@@ -41,7 +41,7 @@ pub layer Raster.Cpu: Raster {
 
 /// Try Metal first; the enclosing layer owns the fallback policy.
 pub layer Raster.Accelerated: Raster needs { freemix.metal.MetalCompositor, Raster } {
-    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo], program: Option<ProgramDraw>) -> freemix.types.RawVideo
         fails { freemix.compositor.CompositorError } {
         let drawn = try freemix.metal.MetalCompositor.compose_plan(plan, frames)
         if drawn is .Ok(data) {
@@ -51,7 +51,7 @@ pub layer Raster.Accelerated: Raster needs { freemix.metal.MetalCompositor, Rast
             format.dims = freemix.types.VideoDimensions { width: plan.width, height: plan.height }
             return freemix.types.RawVideo { data, format, pts_ns: 0, duration_ns: format.rate.frame_ns() }
         }
-        Raster.compose(plan, frames)?
+        Raster.compose(plan, frames, program)?
     }
     fn transition(plan: freemix.compositor.TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> freemix.types.RawVideo
         fails { freemix.compositor.TransitionError } {

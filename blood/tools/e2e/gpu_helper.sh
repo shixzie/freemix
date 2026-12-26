@@ -18,3 +18,17 @@ cat "$FM_WORK/rig.log"
 [ "$(grep -c 'Decline, .* bytes match CPU' "$FM_WORK/rig.log")" = 2 ]
 for path in NoCard Dead Late Mismatch BadSum; do grep -q "$path, .* bytes match CPU" "$FM_WORK/rig.log"; done
 echo 'PASS isolated GPU helper: hardware policy, reused stages, declines, lost child, deadline, stale tag, corrupt sum, CPU fallback and fresh session'
+
+# Exercise the sibling launch separately: it deliberately drops the driver's
+# environment overrides. The CI worker has no hardware device.
+code=0
+"$FM_BIN/freemix-gpu-rig" --installed >"$FM_WORK/installed.log" 2>&1 || code=$?
+cat "$FM_WORK/installed.log"
+case "$code" in
+    0) test "$(grep -c 'Path.Device, .* bytes match CPU' "$FM_WORK/installed.log")" = 4
+       grep -q 'live: child reaped and released' "$FM_WORK/installed.log" ;;
+    1) grep -q 'unexpected device policy' "$FM_WORK/installed.log" ;;
+    *) exit 1 ;;
+esac
+sh apps/freemix-gpu-rig/concurrent.sh
+timeout -k 3 60 "$FM_BIN/freemix-gpu-rig" --program-fixture "$FM_BIN/freemix-gpu-fixture"

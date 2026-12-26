@@ -30,10 +30,11 @@ priv fn new_scene(c: Canvas, color: freemix.compositor.Rgba8) -> freemix.composi
 
 priv fn compose(
     spec: freemix.compositor.SceneSpec, frames: [freemix.types.RawVideo],
+    program: Option<ProgramDraw> = .None,
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     try {
         let (plan, _) = freemix.compositor.compile_scene(spec, .Program, .OperatorOnly)?
-        Raster.compose(plan, frames)?
+        Raster.compose(plan, frames, program)?
     } catch { e => fail VideoError.Composite(e) }
 }
 
@@ -272,9 +273,15 @@ priv fn shows_title(show: freemix.engine.ShowState, scene: freemix.types.SceneId
 }
 
 /// The scene drawn as it is now. `scene_picture` may have it already.
+priv fn matching_draw(program: Option<ProgramDraw>, id: freemix.types.SceneId, count: u64) -> Option<ProgramDraw> {
+    if program is .Some(p) && p.scene == id && count == 2 { return program }
+    .None
+}
+
 priv fn scene_frame(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.SceneId, depth: u64,
+    program: Option<ProgramDraw> = .None,
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     if active_set(show.virtual_sets, id) is .Some(n) {
         return virtual_set_frame(mut cache, c, show, project, sources, show.virtual_sets[n], show.virtual_cameras, depth)?
@@ -344,7 +351,7 @@ priv fn scene_frame(
     if lent.is_empty() && titles.is_empty() && top is .Some(only) && top_is_all(c, only, scene, frames) {
         if (try frames.pop()) is .Ok(whole) { return handed_through(move whole) }
     }
-    let result = compose(scene, frames)?
+    let result = compose(scene, frames, matching_draw(program, id, frames.len()))?
     for (place, known) in titles {
         let empty: Vec<u8> = []
         cache.titles.give_back(known, freemix.types.RawVideo { data: std.mem.replace(mut frames[place].data, move empty), ..frames[place] })

@@ -7,7 +7,7 @@ priv fn inset_plan(bp: u32) -> freemix.compositor.RenderPlan {
 
 // A successful match deliberately stops this pass so a bypass cannot pass the test.
 priv layer Raster.ProbeJob: Raster {
-    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo], program: Option<ProgramDraw>) -> freemix.types.RawVideo
         fails { freemix.compositor.CompositorError } {
         if frames.len() == 2 && frames[0] == ht_picture(ht_canvas(), 17) && frames[1] == ht_picture(ht_canvas(), 99) {
             if plan == inset_plan(10000) { fail freemix.compositor.CompositorError.ConflictingKeys { layer: 0 } }
@@ -28,7 +28,7 @@ priv layer Raster.ProbeJob: Raster {
     }
 }
 
-test "GPU worker plan is reachable from Program with two device pictures" {
+priv fn worker_rig() -> (freemix.engine.ShowState, freemix.model.Project, Vec<freemix.render.SourceFrame>) {
     let base = box(0, 0, 64, 32)
     let inset = box(7, 3, 32, 16)
     inset.id = freemix.types.LayerId { value: 2 }
@@ -41,6 +41,11 @@ test "GPU worker plan is reachable from Program with two device pictures" {
     show.inputs[2].source = .Device { stable_key: "detail" }
     let sources = [freemix.render.SourceFrame.new(2, ht_picture(ht_canvas(), 17)),
         freemix.render.SourceFrame.new(3, ht_picture(ht_canvas(), 99))].to_vec()
+    (show, project, sources)
+}
+
+test "GPU worker plan is reachable from Program with two device pictures" {
+    let (show, project, sources) = worker_rig()
     provide { Raster.ProbeJob, Bands.Inline } {
         let previous: Vec<u8> = []
         for (alpha, bp, width) in [(255u8, 10000u32, 32u32), (128, 5020, 32), (128, 5020, 31)] {
@@ -64,5 +69,131 @@ test "GPU worker plan is reachable from Program with two device pictures" {
             assert program.data != previous
             previous = program.data.clone()
         }
+    }
+}
+
+// Fail only marked draws. An unexpected mark must also fail the negative cases.
+priv layer Raster.ObserveProgram: Raster needs { Raster } {
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo], program: Option<ProgramDraw>) -> freemix.types.RawVideo
+        fails { freemix.compositor.CompositorError } {
+        if program is .Some(p) {
+            let expected = ProgramDraw { request: p.request, tick: 7, input: vid(1),
+                scene: freemix.types.SceneId { value: 41 }, base: vid(2), inset: vid(3) }
+            if p == expected && plan == inset_plan(10000) && frames.len() == 2 &&
+                frames[0] == ht_picture(ht_canvas(), 17) && frames[1] == ht_picture(ht_canvas(), p.request) {
+                fail freemix.compositor.CompositorError.ConflictingKeys { layer: p.request }
+            }
+            fail freemix.compositor.CompositorError.ConflictingKeys { layer: 0 }
+        }
+        Raster.compose(plan, frames, program)?
+    }
+    ..
+}
+
+test "GPU worker plan scope: direct Program only, current frames even on a repeated tick" {
+    let (show, project, sources) = worker_rig()
+    let scene = freemix.types.SceneId { value: 41 }
+    show.scenes[0].id = scene
+    show.inputs[0].source = .Scene { scene }
+    show.current_frame = 7
+    show.switcher.mixes[0].preview = .Some(.Input(vid(1)))
+    let cache = Cache.new()
+    provide { Raster.Cpu, Bands.Inline, Raster.ObserveProgram } {
+        let plain = render_on(mut cache, show, project, sources, .Program, W, H)?
+        for bus in [Bus.Preview, .Mix(1), .Input(vid(1)), .Scene(scene)] {
+            assert render_scoped(mut cache, show, project, sources, bus, W, H, 99)? == plain
+        }
+        for request in [99u64, 100] {
+            sources[1].frame = ht_picture(ht_canvas(), request)
+            let result = try render_scoped(mut cache, show, project, sources, .Program, W, H, request)
+            assert result == .Err(.Composite(.ConflictingKeys { layer: request }))
+        }
+    }
+}
+
+test "GPU worker plan scope: a cache hit stays silent and changed pixels redraw" {
+    let (show, project, sources) = worker_rig()
+    let scene = freemix.types.SceneId { value: 41 }
+    show.scenes[0].id = scene
+    show.inputs[0].source = .Scene { scene }
+    show.current_frame = 6
+    show.scene_flatten.push(freemix.model.SceneFlattenEntry { scene, mode: .Precompose })
+    let cache = Cache.new()
+    let _ = render(mut cache, show, project, sources, .Program, W, H)?
+    show.current_frame = 7
+    let plain = render(mut cache, show, project, sources, .Program, W, H)?
+    provide { Raster.Cpu, Bands.Inline, Raster.ObserveProgram } {
+        assert render_scoped(mut cache, show, project, sources, .Program, W, H, 99)? == plain
+        assert cache.scenes.reused == 1
+        sources[1].frame = ht_picture(ht_canvas(), 100)
+        let result = try render_scoped(mut cache, show, project, sources, .Program, W, H, 100)
+        assert result == .Err(.Composite(.ConflictingKeys { layer: 100 }))
+    }
+}
+
+test "GPU worker plan scope: logical output and Program wall cells stay unmarked" {
+    let (show, project, sources) = worker_rig()
+    let cache = Cache.new()
+    provide { Raster.Cpu, Bands.Inline, Raster.ObserveProgram } {
+        let plain = render_on(mut cache, show, project, sources, .Program, W, H)?
+        project.outputs.push(freemix.model.Output { id: oid(1) })
+        project.logical_outputs.push(freemix.model.LogicalOutputConfig { slot: 1, output: oid(1), source: .Program, overlays: .All })
+        assert output_frame(mut cache, show, project, sources, oid(1), [], W, H)? == plain
+        let wall = mv_plain([.Program])
+        wall.columns = 1
+        wall.rows = 1
+        project.multiviews.push(freemix.model.MultiviewSlot { slot: 1, definition: wall })
+        assert multiview_on(mut cache, show, project, sources, 1, .Multiview, W, H, .None, .None)?.failures.is_empty()
+    }
+}
+
+test "GPU worker plan scope: linear rendering stays unmarked" {
+    let (show, project, sources) = worker_rig()
+    let cache = Cache.new()
+    provide { Raster.Cpu, Bands.Inline, Raster.ObserveProgram } {
+        cache.linear.enabled = true
+        let _ = render_scoped(mut cache, show, project, sources, .Program, W, H, 101)?
+    }
+}
+
+test "GPU worker plan scope: switcher transitions and fades stay unmarked" {
+    let (show, project, sources) = worker_rig()
+    let cache = Cache.new()
+    provide { Raster.Cpu, Bands.Inline, Raster.ObserveProgram } {
+        show.switcher.mixes[0].transition = .Some(freemix.switcher.TransitionRun.for_mix(.Fade, .Input(vid(1)), .Input(vid(2)), 30))
+        let _ = render_scoped(mut cache, show, project, sources, .Program, W, H, 102)?
+        show.switcher.mixes[0].transition = .None
+        show.switcher.mixes[0].fade_to_black.position = 100
+        let _ = render_scoped(mut cache, show, project, sources, .Program, W, H, 103)?
+    }
+}
+
+test "GPU worker plan scope: overlay and Program grade stay unmarked" {
+    let (show, project, sources) = worker_rig()
+    let cache = Cache.new()
+    provide { Raster.Cpu, Bands.Inline, Raster.ObserveProgram } {
+        show.switcher.overlays[0].take(vid(2))
+        let _ = render_scoped(mut cache, show, project, sources, .Program, W, H, 104)?
+        show.switcher.overlays[0] = freemix.switcher.OverlayChannelState.empty()
+        show.grading.program = .Some(.Inline { values: freemix.model.GradeValues { exposure_millistops: -1000 } })
+        let _ = render_scoped(mut cache, show, project, sources, .Program, W, H, 105)?
+    }
+}
+
+test "GPU worker plan scope: nested and duplicate scenes stay unmarked" {
+    let (show, project, sources) = worker_rig()
+    let cache = Cache.new()
+    provide { Raster.Cpu, Bands.Inline, Raster.ObserveProgram } {
+        let scene = show.scenes[0].id
+        let parent = freemix.types.SceneId { value: 42 }
+        let layer = box(0, 0, 64, 32)
+        layer.source = .Scene { id: scene }
+        show.scenes.push(freemix.model.Scene { id: parent, layers: [layer] })
+        show.inputs[0].source = .Scene { scene: parent }
+        let _ = render_scoped(mut cache, show, project, sources, .Program, W, H, 106)?
+        show.inputs[0].source = .Scene { scene }
+        let duplicate = show.scenes[0].clone()
+        show.scenes.push(move duplicate)
+        let _ = render_scoped(mut cache, show, project, sources, .Program, W, H, 107)?
     }
 }

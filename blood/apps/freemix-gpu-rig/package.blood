@@ -4,11 +4,17 @@ Package {
     entry: "freemix_gpu_rig.main"
     ffi: Ffi {}
     deps: [
+        Dep { name: "freemix.install" }
         Dep { name: "freemix.gpu_client", allow_ffi: true }
         Dep { name: "freemix.gpu_job", allow_ffi: true }
         Dep { name: "freemix.picture_ring", allow_ffi: true }
         Dep { name: "freemix.process", allow_ffi: true }
         Dep { name: "freemix.compositor" }
+        Dep { name: "freemix.engine" }
+        Dep { name: "freemix.live_video", allow_ffi: true }
+        Dep { name: "freemix.metal", allow_ffi: true }
+        Dep { name: "freemix.model" }
+        Dep { name: "freemix.render" }
         Dep { name: "freemix.types" }
     ]
 }

@@ -1,0 +1,85 @@
+namespace freemix_gpu_rig
+
+// Separate Linux test entry. The controller can delay inspection of the CPU frame,
+// but cannot delay the show decision: draw_shadow has no receive or process effects.
+priv const WATCH: u64 = 15_000_000_000
+
+priv struct Trial {
+    mode: str
+    canvas: freemix.gpu_job.Canvas
+    frames: u64
+    show: u64
+}
+
+priv struct Handoff {
+    box: freemix.gpu_client.Mailbox
+    wake: std.sync.Channel<bool>
+    report: std.sync.Channel<freemix.gpu_client.Event>
+}
+
+priv fn release_handoff(move h: Handoff) {
+    let Handoff { box, wake, report } = move h
+    freemix.gpu_client.Mailbox.release(move box)
+    std.sync.Channel.release(move wake)
+    std.sync.Channel.release(move report)
+}
+
+priv struct CpuFrame { ticket: freemix.gpu_client.Ticket, pixels: Vec<u8> }
+
+priv fn draw_shadow(h: Handoff, t: Trial, n: u64) -> CpuFrame needs { std.sys.Clock } fails { Failure } {
+    let c = t.canvas
+    let inputs = [source(c, n + t.show, true), source(c, n + 17, false)]
+    let plan = c.plan(freemix.gpu_job.Overlay {
+        x: (n % 18 + 1).to_u32(), y: (n % 12 + 2).to_u32(), opacity: (3000 + 109 * n).to_u32(), smooth: false
+    })
+    let tag = freemix.picture_ring.Tag { request: n + 1, generation: t.show, frame: 100 + n, layer: 2 }
+    let limit = if t.mode == "expiry" { 250_000_000u64 } else { 10_000_000_000u64 }
+    let ticket = freemix.gpu_client.Ticket { tag, scene: n + 1, canvas: c, route: .Shadow, until: std.sys.Clock.now() + limit }
+    if h.box.submit(t.show, ticket, .Diagnostic, plan, inputs) != .Pending || h.wake.try_send(true) is .Err(_) {
+        fail Failure.Unexpected { detail: "shadow admission failed" }
+    }
+    let pixels = cpu(plan, inputs)?
+    if pixels.len() != c.output().bytes() || pixels == inputs[0].data { fail Failure.Unexpected { detail: "bad CPU frame" } }
+    CpuFrame { ticket, pixels: move pixels }
+}
+
+// Only the test controller waits for evidence. A blocked read on the stall fixture
+// establishes that the complete command crossed stdin before cancelling or closing.
+priv fn inspect_shadow(h: Handoff, t: Trial, frame: CpuFrame) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    if t.mode == "cancel" || t.mode == "shutdown" {
+        if !(h.report.recv_timeout(WATCH) is .Ok(.Pending)) { return false }
+        if t.mode == "cancel" { h.box.cancel() } else { h.box.close() }
+        if h.wake.try_send(true) is .Err(_) { return false }
+    }
+    let .Ok(event) = h.report.recv_timeout(WATCH) else { return false }
+    let result = h.box.poll(t.show, frame.ticket, frame.pixels)
+    let passed = match t.mode {
+        "cancel" => event == .Superseded && result is .Fallback(.Superseded)
+        "shutdown" => event == .Lost && result is .Fallback(.Superseded)
+        "expiry" => event == .Late && result is .Fallback(.Late)
+        "exit" => event == .Lost && result is .Fallback(.Lost)
+        _ => event == .Finished && result is .Compared(true)
+    }
+    if !passed { std.sys.Stdio.eprintln("${t.mode}: unexpected worker or mailbox result (${event})") }
+    passed
+}
+
+priv fn control(h: Handoff, t: Trial) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    if !(h.report.recv_timeout(WATCH) is .Ok(.EvidenceOnly)) { return false }
+    for n in 0..t.frames {
+        let frame = draw_shadow(h, t, n) catch { Failure.Unexpected { detail } => { std.sys.Stdio.eprintln(detail); return false } }
+        if !inspect_shadow(h, t, frame) { return false }
+    }
+    true
+}
+
+priv fn host_peak() -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let .Ok(fd) = (try std.sys.Fs.open("/proc/self/status", .Read)) else { return false }
+    let bytes = std.bytes.Bytes.with_capacity(4096)
+    let read = try std.sys.Fs.read_some(fd, mut bytes)
+    if (try std.sys.Fs.close(move fd)).is_err() || read.is_err() { return false }
+    for line in std.text.from_utf8_lossy(bytes).lines() {
+        if line.starts_with("VmHWM:") { std.sys.Stdio.eprintln("rig host ${line}"); return true }
+    }
+    false
+}

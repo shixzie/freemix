@@ -12,7 +12,7 @@ priv layer Raster.MattePlans: Raster {
         fails { freemix.virtualset.CompositeError } {
         freemix.virtualset.composite_frame(plan, pictures)?
     }
-    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo], program: Option<ProgramDraw>) -> freemix.types.RawVideo
         fails { freemix.compositor.CompositorError } {
         for layer in plan.layers {
             if layer.key is .Some(_) || layer.matte is .Some(_) { fail freemix.compositor.CompositorError.ConflictingKeys { layer: 0 } }

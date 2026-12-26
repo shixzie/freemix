@@ -1,0 +1,60 @@
+namespace freemix_gpu_rig
+
+priv fn await_step(h: Handoff, id: u64, writing: bool, mut barrier: bool) -> bool
+    needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    if barrier && !writing {
+        if h.report.try_send(.Pending) is .Err(_) || !(h.wake.recv_timeout(WATCH) is .Ok(true)) { return false }
+        barrier = false
+    } else {
+        let _ = freemix.process.Processes.wait(id, writing, 2)?
+    }
+    true
+}
+
+// The worker is the only borrower of the process layer, descriptors, scheduler and Link.
+priv fn fixture_steps(h: Handoff, t: Trial, id: u64, mut rings: [freemix.picture_ring.Ring]) -> bool
+    needs { freemix.process.Processes, std.sys.Clock, freemix.picture_ring.Sealed } fails { freemix.process.ProcError } {
+    let link = freemix.gpu_client.attach(id, t.canvas, std.sys.Clock.now() + 8_000_000_000)
+    let hello = link.hello()
+    while hello == .Pending {
+        let _ = freemix.process.Processes.wait(id, false, 2)?
+        hello = link.hello()
+    }
+    if hello != .EvidenceOnly || h.report.try_send(hello) is .Err(_) { return false }
+    let worker = h.box.scheduler()
+    for _ in 0..t.frames {
+        if !(h.wake.recv_timeout(WATCH) is .Ok(true)) { return false }
+        let barrier = t.mode == "cancel" || t.mode == "shutdown"
+        let event = worker.step(h.box, mut link, mut rings)
+        while event == .Pending {
+            if h.wake.is_closed() { return false }
+            event = worker.step(h.box, mut link, mut rings)
+            if event == .Pending && link.blocked_on_write() is .Some(writing) {
+                if !await_step(h, id, writing, mut barrier)? { return false }
+            }
+        }
+        if barrier || h.report.try_send(event) is .Err(_) { return false }
+    }
+    true
+}
+
+priv fn fixture_owner(h: Handoff, t: Trial, program: str) -> bool
+    needs { freemix.process.Processes, std.sys.Clock, freemix.picture_ring.Sealed, std.sys.Stdio }
+    fails { freemix.process.ProcError, freemix.picture_ring.RingFailure } {
+    let room = t.canvas.room()
+    let rings: Vec<freemix.picture_ring.Ring> = [freemix.picture_ring.new_ring(1, room, room)?]
+    defer rings[0].shut()
+    let share: Vec<freemix.process.SharedFd> = []
+    for (name, fd) in rings[0].shares() { share.push(freemix.process.SharedFd { name: name.clone(), fd }) }
+    let mode: str = match t.mode { "render" => "render", "exit" => "exit", _ => "stall" }
+    let id = freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: program.clone(), args: ["${t.canvas.width}", "${t.canvas.height}", mode.clone()],
+        stdin: true, stdout: true, share, stderr_limit: 4096
+    })?
+    let success = fixture_steps(h, t, id, mut rings) catch { e => { std.sys.Stdio.eprintln("transport: ${std.text.show(e)}"); false } }
+    let closed = finish(id, mode, success) catch { e => {
+        freemix.process.Processes.abort(id)?
+        fail move e
+    } }
+    closed && success && (try freemix.process.Processes.poll_once(id)) is .Err(freemix.process.ProcError.UnknownChild { .. })
+}

@@ -6,6 +6,7 @@ Package {
         Dep { name: "freemix.gpu_job", allow_ffi: true }
         Dep { name: "freemix.picture_ring", allow_ffi: true }
         Dep { name: "freemix.process", allow_ffi: true }
+        Dep { name: "freemix.install" }
         Dep { name: "freemix.compositor" }
         Dep { name: "freemix.types" }
     ]

@@ -2,7 +2,7 @@ namespace freemix.live_video
 
 /// A compositor that draws nothing: what is seen without it was handed through.
 priv layer NoRaster: Raster {
-    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo], program: Option<ProgramDraw>) -> freemix.types.RawVideo
         fails { freemix.compositor.CompositorError } {
         fail freemix.compositor.CompositorError.ConflictingKeys { layer: 0 }
     }
