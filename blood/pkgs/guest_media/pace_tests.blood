@@ -1,0 +1,19 @@
+namespace freemix.guest_media
+
+test "shared pacer retires sent payloads while a partial picture always waits" {
+    let queue: Vec<Paced> = []
+    let at = 0u64
+    let payloads: Vec<Vec<u8>> = [[1, 2], [3]]
+    assert pace_append(mut queue, mut at, 0, payloads.view_of()) == 3
+    at = 1
+    for i in 1..=256 {
+        let stamp = i.to_u32()
+        let added = pace_append(mut queue, mut at, stamp, payloads.view_of())
+        assert added == 3
+        assert at == 0 && queue.len() == 3
+        assert queue[0].timestamp == stamp - 1 && queue[0].marker && queue[0].payload == payloads[1]
+        assert queue[1].timestamp == stamp && !queue[1].marker && queue[1].payload == payloads[0]
+        assert queue[2].timestamp == stamp && queue[2].marker && queue[2].payload == payloads[1]
+        at = 2
+    }
+}

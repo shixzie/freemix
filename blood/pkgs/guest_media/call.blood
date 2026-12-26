@@ -189,6 +189,21 @@ priv fn call_forget(mut c: GuestCall) {
     c.paced_bytes = 0
 }
 
+// A steady backlog may never empty. Retire sent payloads once per
+// incoming picture, without shifting the tail on every outgoing packet.
+priv fn pace_append(mut queue: Vec<Paced>, mut at: u64, timestamp: u32, payloads: [Vec<u8>]) -> u64 {
+    if at > 0 {
+        queue.drop_front(at)
+        at = 0
+    }
+    let bytes = 0u64
+    for i in 0..payloads.len {
+        bytes += payloads[i].len()
+        queue.push(Paced { timestamp, marker: i + 1 == payloads.len, payload: payloads[i].clone() })
+    }
+    bytes
+}
+
 /// With `PictureFeed.Shared`: the format of the pictures to give, if the guest takes any.
 pub fn GuestCall.takes(c: GuestCall) -> Option<freemix.network.WebrtcCodecName> { c.takes }
 /// What the caller would like to send in all, see `WebrtcSession.aim`.
@@ -207,10 +222,8 @@ pub fn GuestCall.give_shared(mut c: GuestCall, at_ms: u64, payloads: [Vec<u8>]) 
         return false
     }
     let timestamp = ((at_ms * 90) & 0xffff_ffff).to_u32()
-    for i in 0..payloads.len {
-        c.paced_bytes += payloads[i].len()
-        c.paced.push(Paced { timestamp, marker: i + 1 == payloads.len, payload: payloads[i].clone() })
-    }
+    let added = pace_append(mut c.paced, mut c.paced_at, timestamp, payloads)
+    c.paced_bytes += added
     c.shared_out += 1
     true
 }
