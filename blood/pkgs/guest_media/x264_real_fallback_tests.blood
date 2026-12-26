@@ -1,0 +1,98 @@
+namespace freemix.guest_media
+
+priv fn x264_recovery_close(mut e: ReturnEncoder) needs { freemix.av.Video, freemix.process.Processes, std.sys.Clock, std.test.Asserts } {
+    return_close(mut e)
+    let until = gm_now() + 1000
+    while !e.out.codec.dead.is_empty() && gm_now() < until {
+        std.sys.Clock.sleep(std.time.millis(2))
+        codec_bury(mut e.out.codec)
+    }
+    assert e.out.codec.id.is_none() && e.out.codec.dead.is_empty()
+}
+
+// Start with no cached parameter sets. The command encoder must supply
+// both sets before the first IDR, then a usable following picture.
+priv fn x264_recovery_packets(pictures: Vec<ReturnPicture>) needs { std.test.Asserts } {
+    let receiver = freemix.network.RtpFrameAssembler.new(.H264)
+    let seq = 0u16
+    for i in 0..2 {
+        let p = pictures[i]
+        let fresh = x264_draw(1080 + i * 40, 7 + i)
+        assert p.key == vt_test_key() && p.at_ms == fresh.at_ms && p.keyframe == (i == 0)
+        assert p.viewers == fresh.viewers && p.ticket == fresh.ticket && p.route_epoch == fresh.route_epoch
+        assert !p.payloads.is_empty()
+        let stamp = (p.at_ms * 90).to_u32()
+        let slice = false
+        for j in 0..p.payloads.len() {
+            let payload = p.payloads[j]
+            assert payload.len() >= 2 && payload.len() <= freemix.network.WEBRTC_MAX_PAYLOAD_BYTES
+            if i == 0 && j == 0 { assert payload.len() > 4 && (payload[0] & 31) == 7 }
+            if i == 0 && j == 1 { assert payload.len() > 1 && (payload[0] & 31) == 8 }
+            let kind = if (payload[0] & 31) == 28 { payload[1] & 31 } else { payload[0] & 31 }
+            if kind == (if i == 0 { 5 } else { 1 }) { slice = true }
+            let marker = j + 1 == p.payloads.len()
+            let frames = receiver.push(freemix.network.RtpPacket {
+                marker, payload_type: 108, sequence: seq, timestamp: stamp, ssrc: 5,
+                csrc: [], extension: .None, payload: payload.clone()
+            })
+            seq = seq.wrapping_add(1)
+            assert frames.len() == (if marker { 1 } else { 0 })
+            for frame in frames {
+                assert frame.timestamp == stamp && frame.keyframe == p.keyframe && !frame.bytes.is_empty()
+            }
+        }
+        assert slice
+    }
+    assert receiver.dropped() == 0
+}
+
+priv fn x264_recovery(trace: std.sync.Mutex<X264Trace>)
+    needs { freemix.av.Video, freemix.process.Processes, std.sys.Clock, std.sys.Env, std.test.Asserts } {
+    let made = return_encoder(vt_test_key(), 1280, 720, 1000, true)
+    let .Some(row) = move made else { assert false; return }
+    let e = move row
+    defer x264_recovery_close(mut e)
+    assert e.backend == .Direct(73) && e.out.codec.run == 0
+    let planes = Vec.filled<u8>(1280 * 720 * 3 / 2, 128)
+    return_give(mut e, 1000, x264_draw(1000, 5), planes.view_of())
+    return_give(mut e, 1040, x264_draw(1040, 6), planes.view_of())
+    assert e.marks.len() == 2
+    trace.with { mut t => t.reply = .Failed }
+    assert return_pump(mut e, 1050).is_empty()
+    assert e.backend == .Command && e.marks.is_empty() && e.missed == 2
+    assert e.out.codec.run == 1 && e.out.codec.id.is_some()
+
+    // Leave room for pipe buffering without filling the command queue.
+    let started = gm_now()
+    let seen: Vec<ReturnPicture> = []
+    let given = 0u64
+    while gm_now() < started + STUCK_MS && seen.len() < 2 {
+        let elapsed = gm_now().saturating_sub(started)
+        if given < 4 && elapsed >= given * 40 {
+            let at = 1080 + given * 40
+            return_give(mut e, 1080 + elapsed, x264_draw(at, 7 + given), planes.view_of())
+            given += 1
+        }
+        for p in move return_pump(mut e, 1080 + elapsed) { seen.push(move p) }
+        if e.out.codec.id.is_none() { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    assert e.backend == .Command && e.out.codec.run == 1 && e.out.codec.failures == 0
+    assert e.missed == 2 && seen.len() >= 2
+    x264_recovery_packets(seen)
+}
+
+priv fn x264_recovery_run(trace: std.sync.Mutex<X264Trace>)
+    needs { freemix.process.Processes, std.sys.Clock, std.sys.Env, std.test.Asserts } {
+    provide { X264Test(trace) } { x264_recovery(trace) }
+}
+
+test "guest x264: failed direct poll recovers with a fresh FFmpeg keyframe and delta" {
+    provide { GuestRig } { provide { freemix.process.Processes.Posix } {
+        if !gm_ffmpeg() { return }
+        let trace = std.sync.Mutex.new(X264Trace {})
+        defer x264_release(move trace)
+        x264_recovery_run(trace)
+        assert (trace.with { t => t.opens == 1 && t.offers.len() == 2 && t.closed.len() == 1 && t.closed[0] == 73 })
+    } }
+}
