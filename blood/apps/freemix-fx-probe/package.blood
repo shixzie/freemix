@@ -1,0 +1,12 @@
+/// `freemix-fx-probe`: runs freemix-fx-host without a show and measures what a helper costs.
+Package {
+    name: "freemix-fx-probe"
+    src: "."
+    entry: "freemix_fx_probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.picture_ring", allow_ffi: true }
+        Dep { name: "freemix.effects", allow_ffi: true }
+        Dep { name: "freemix.process", allow_ffi: true }
+    ]
+}

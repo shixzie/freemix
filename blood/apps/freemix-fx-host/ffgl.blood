@@ -1,0 +1,85 @@
+namespace freemix_fx_host
+
+// FFGL 2.x has one function, `plugMain(number, value, instance)`. The numbers
+// and structures are those of FFGL.h, version 2.3.
+
+priv const FAIL: u64 = 0xffff_ffff
+
+pub struct Plug { path: str, main: u64, instance: u64 = 0, kind: u32, id: str, name: str, version: str, parameters: u64 }
+
+pub fn Plug.ask(p: Plug, function: u32, value: u64) -> u64 needs { FxSys } { FxSys.ff_main(p.main, function, value, 0) }
+
+/// Loads the file and reads what it says about itself. Draws nothing.
+priv fn open_plug(path: str) -> Plug needs { FxSys, freemix.dynlib.Loader } fails { Stuck } {
+    let main = symbol(load(path)?, "plugMain")?
+    let info = FxSys.ff_main(main, 0, 0, 0)
+    if info == 0 { fail Stuck { what: "it says nothing about itself" } }
+    // PluginInfoStruct: two version numbers, the 4-byte ID, the 16-byte name, the type.
+    let head: [u8; 32] = [0u8; 32]
+    let _ = FxSys.fx_get(mut head, info, 32)
+    let kind = std.bytes.load_u32_le(head, 28)
+    let major = std.bytes.load_u32_le(head, 0)
+    if kind != 0 { fail Stuck { what: "only effects can draw this layer" } }
+    if major != 2 { fail Stuck { what: "it is for FFGL ${major}, and only 2 is supported" } }
+    // FF_INITIALISE_V2, once for each file.
+    if FxSys.ff_main(main, 34, 0, 0) & FAIL == FAIL { fail Stuck { what: "it does not start" } }
+    Plug { path: path.clone(), main, kind, id: printed(head[8..12]), name: printed(head[12..28]), version: "2.${std.bytes.load_u32_le(head, 4)}",
+        parameters: std.num.min(FxSys.ff_main(main, 4, 0, 0) & FAIL, freemix.effects.MAX_VALUES) }
+}
+
+/// A text of fixed length, without what could disturb a list of lines.
+priv fn printed(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    for b in bytes {
+        if b == 0 { break }
+        out.push(if b < 32 || b == 127 { 63 } else { b })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn Plug.begin(mut p: Plug, width: u64, height: u64) needs { FxSys } fails { Stuck } {
+    let s = Scratch { at: memory(SCRATCH_BYTES)? }
+    // FF_INSTANTIATE_GL with an FFGLViewportStruct.
+    let instance = p.ask(18, s.words([0, 0, width.to_u32(), height.to_u32()])?)
+    if instance == 0 || instance & FAIL == FAIL { fail Stuck { what: "it makes no instance" } }
+    p.instance = instance
+    // SetHostinfoStruct: two addresses of texts.
+    let host: Vec<u8> = []
+    host.push_u64_le(s.text("FreeMix")?)
+    host.push_u64_le(s.text("1")?)
+    let _ = FxSys.ff_main(p.main, 39, s.put(host)?, instance)
+}
+
+/// The number, 4 bytes of padding, and an FFMixed with the bits of a float.
+pub fn Plug.set(p: Plug, mut s: Scratch, value: freemix.effects.FxValue) needs { FxSys } fails { Stuck } {
+    if value.index.to_u64() >= p.parameters { return }
+    let out: Vec<u8> = []
+    out.push_u32_le(value.index)
+    out.push_u32_le(0)
+    out.push_u64_le(std.f32.to_bits(value.value).to_u64())
+    let _ = FxSys.ff_main(p.main, 8, s.put(out)?, p.instance)
+}
+
+pub fn Plug.draw(p: Plug, mut s: Scratch, gl: Gl, from: Sheet, to: Sheet, moment: freemix.effects.FxMoment) needs { FxSys } fails { Stuck } {
+    let time: Vec<u8> = []
+    time.push_u64_le(std.f64.to_bits(moment.seconds))
+    let _ = FxSys.ff_main(p.main, 20, s.put(time)?, p.instance)
+    let _ = FxSys.ff_main(p.main, 38, s.words([std.f32.to_bits(moment.bpm), std.f32.to_bits(moment.bar)])?, p.instance)
+    // FFGLTextureStruct: used size, real size, name. A source takes none.
+    let picture = s.words([from.width.to_u32(), from.height.to_u32(), from.width.to_u32(), from.height.to_u32(), from.texture])?
+    let list: Vec<u8> = []
+    list.push_u64_le(picture)
+    let pictures = s.put(list)?
+    // ProcessOpenGLStruct.
+    let call: Vec<u8> = []
+    call.push_u32_le(if p.kind == 1 { 0 } else { 1 })
+    call.push_u32_le(0)
+    call.push_u64_le(pictures)
+    call.push_u32_le(to.frame)
+    call.push_u32_le(0)
+    FxSys.gl_two(gl.bind_frame, FRAME, to.frame)
+    FxSys.gl_view(gl.view, 0, 0, to.width.to_i32(), to.height.to_i32())
+    FxSys.gl_colour(gl.colour, 0.0, 0.0, 0.0, 0.0)
+    FxSys.gl_one(gl.clear, 0x4000)
+    if FxSys.ff_main(p.main, 17, s.put(call)?, p.instance) & FAIL != 0 { fail Stuck { what: "it refuses to draw" } }
+}

@@ -1,0 +1,114 @@
+namespace freemix.effects
+
+priv fn isf_sample(header: str) -> str { "/*${header}*/\nvoid main() { gl_FragColor = vec4(0.25); }" }
+
+priv fn isf_refusal(header: str, problem: IsfProblem, line: u64) -> bool {
+    match (try parse_isf(isf_sample(header), 320, 181)) {
+        .Ok(_) => false
+        .Err(why) => why.problem == problem && why.line == line && !why.detail.is_empty()
+    }
+}
+
+test "ISF: typed controls and the exact source suffix survive header parsing" {
+    let source = isf_sample(r#"{
+"ISFVSN":"2.0", "DESCRIPTION":"Cloud study, \"dawn\"", "CATEGORIES":["Color"],
+"INPUTS":[
+ {"NAME":"inputImage","TYPE":"image"},
+ {"NAME":"gain","LABEL":"Gain","TYPE":"float","MIN":0,"MAX":2,"DEFAULT":0.75},
+ {"NAME":"centre","TYPE":"point2D","DEFAULT":[0.25,0.5]},
+ {"NAME":"ink","TYPE":"color","DEFAULT":[0,0.25,0.5,1]},
+ {"NAME":"mode","TYPE":"long","VALUES":[-1,1],"LABELS":["Down","Up"],"DEFAULT":1},
+ {"NAME":"mirror","TYPE":"bool","DEFAULT":false},
+ {"NAME":"flash","TYPE":"event"},
+ {"NAME":"wave","TYPE":"audio","MAX":512},
+ {"NAME":"spectrum","TYPE":"audioFFT"}
+]}"#)
+    let plan = parse_isf(source, 640, 360)?
+    assert plan.inputs.len() == 9 && plan.inputs[0].kind == .Image
+    assert plan.inputs[1].label == "Gain" && plan.inputs[1].line == 5
+    assert plan.inputs[1].kind == .Float { range: IsfRange { low: .Some(0.0), high: .Some(2.0), initial: .Some(0.75) } }
+    assert plan.inputs[2].kind is .Point2D { y, .. } && y.initial == .Some(0.5)
+    assert plan.inputs[3].kind is .Color { alpha, .. } && alpha.initial == .Some(1.0)
+    assert plan.inputs[4].kind is .Long { values, labels, initial } && values[0] == -1 && labels[1] == "Up" && initial == .Some(1)
+    assert plan.inputs[5].kind == .Bool { initial: .Some(false) } && plan.inputs[6].kind == .Event
+    assert plan.inputs[7].kind == .Audio { fft: false, maximum: .Some(512) }
+    assert plan.inputs[8].kind == .Audio { fft: true, maximum: .None }
+    assert plan.body_line == 13 && source[plan.body_offset..source.len()].starts_with("\nvoid main")
+    assert plan.passes.len() == 1 && plan.target_bytes == 640 * 360 * 4
+}
+
+test "ISF: pass graph separates current targets from previous-frame feedback" {
+    let plan = parse_isf(isf_sample(r#"{"ISFVSN":"2","PASSES":[
+ {"TARGET":"small","WIDTH":"$WIDTH/2","HEIGHT":"$HEIGHT/2"},
+ {"TARGET":"trail","WIDTH":"100","HEIGHT":50,"PERSISTENT":true,"FLOAT":true},
+ {}]}"#), 321, 181)?
+    assert plan.passes.len() == 3 && plan.passes[0].width == 160 && plan.passes[0].height == 90
+    assert plan.passes[0].previous.len() == 1 && plan.passes[0].previous[0] == 1
+    assert plan.passes[1].current[0] == 0 && plan.passes[1].previous[0] == 1
+    assert plan.passes[2].current.len() == 2 && plan.passes[2].previous.is_empty()
+    assert plan.target_bytes == 160 * 90 * 4 + 100 * 50 * 32 + 321 * 181 * 4
+}
+
+test "ISF: diagnostics locate the actual input and field on original lines" {
+    assert isf_refusal(r#"{"ISFVSN":"2","INPUTS":[
+ {"NAME":"leftGain","TYPE":"float","DEFAULT":0},
+ {"NAME":"rightGain","TYPE":"float","MAX":1,
+ "DEFAULT":2}]}"#, .Invalid, 4)
+    assert isf_refusal(r#"{"ISFVSN":"2",
+ "ISFVSN":"2"}"#, .Invalid, 2)
+    assert isf_refusal(r#"{"ISFVSN":"2","INPUTS":[
+ {"NAME":"shade","TYPE":"color","DEFAULT":[1,0,1]}]}"#, .Invalid, 2)
+    assert isf_refusal(r#"{"ISFVSN":"2","INPUTS":[
+ {"NAME":"mode","TYPE":"long","VALUES":[1,2],"LABELS":["a"]}]}"#, .Invalid, 2)
+    assert isf_refusal(r#"{"ISFVSN":"2",
+ "INPUTS":[{"NAME":"TIME","TYPE":"event"}]}"#, .Invalid, 2)
+    assert isf_refusal(r#"{"ISFVSN":"2",
+ "INPUTS":[{"NAME":"enabled","TYPE":"bool","DEFAULT":1}]}"#, .Invalid, 2)
+    assert isf_refusal(r#"{"ISFVSN":"2",
+ "INPUTS": [ ]
+ "PASSES": [ {} ]}"#, .Invalid, 3)
+}
+
+test "ISF: unsupported resources, types and dimension expressions are explicit" {
+    assert isf_refusal(r#"{"ISFVSN":"1"}"#, .Unsupported, 1)
+    assert isf_refusal(r#"{"ISFVSN":"2",
+ "IMPORTED":{}}"#, .Unsupported, 2)
+    assert isf_refusal(r#"{"ISFVSN":"2","INPUTS":[{"NAME":"title",
+ "TYPE":"text"}]}"#, .Unsupported, 2)
+    assert isf_refusal(r#"{"ISFVSN":"2","PASSES":[{"TARGET":"preview",
+ "WIDTH":"ceil($WIDTH/2)"},{}]}"#, .Unsupported, 2)
+}
+
+test "ISF: dimensions, target budget and shared names are checked before planning" {
+    assert isf_refusal(r#"{"ISFVSN":"2","PASSES":[
+ {"TARGET":"half","WIDTH":"$WIDTH/0"},{}]}"#, .Invalid, 2)
+    assert isf_refusal(r#"{"ISFVSN":"2","PASSES":[
+ {"TARGET":"big","WIDTH":4096,"HEIGHT":4096,"FLOAT":true},{}]}"#, .Limit, 2)
+    assert isf_refusal(r#"{"ISFVSN":"2","INPUTS":[{"NAME":"glow","TYPE":"float"}],
+ "PASSES":[{"TARGET":"glow"},{}]}"#, .Invalid, 2)
+    assert isf_refusal(r#"{"ISFVSN":"2","PASSES":[
+ {},{}]}"#, .Invalid, 2)
+}
+
+test "ISF: an input bank and a pass chain fit exactly at their limits" {
+    let inputs = ""
+    for i in 0..64 {
+        if i > 0 { inputs.push(",") }
+        inputs.push("{\"NAME\":\"level${i}\",\"TYPE\":\"float\"}")
+    }
+    let header = "{\"ISFVSN\":\"2\",\"INPUTS\":[${inputs}]}"
+    assert parse_isf(isf_sample(header), 16, 16)?.inputs.len() == 64
+    assert isf_refusal("{\"ISFVSN\":\"2\",\"INPUTS\":[${inputs},{\"NAME\":\"more\",\"TYPE\":\"event\"}]}", .Limit, 1)
+    let passes = ""
+    for i in 0..15 { passes.push("{\"TARGET\":\"buffer${i}\"},") }
+    let valid = "{\"ISFVSN\":\"2\",\"PASSES\":[${passes}{}]}"
+    assert parse_isf(isf_sample(valid), 16, 16)?.passes.len() == 16
+    assert isf_refusal("{\"ISFVSN\":\"2\",\"PASSES\":[${passes}{\"TARGET\":\"extra\"},{}]}", .Limit, 1)
+}
+
+test "ISF: CRLF and UTF-8 preserve byte offsets and one-based lines" {
+    let source = "\r\n/*{\r\n\"ISFVSN\":\"2\",\r\n\"CREDIT\":\"Luz de día\"\r\n}*/void main() {}"
+    let plan = parse_isf(source, 1, 1)?
+    assert plan.body_line == 5 && source[plan.body_offset..source.len()] == "void main() {}"
+    assert isf_refusal("{\r\n\"ISFVSN\":\"2\",\r\n\"INPUTS\":[{\"TYPE\":\"color\"}]}", .Invalid, 3)
+}

@@ -1,0 +1,32 @@
+namespace freemix_fx_host
+
+// Read at most one byte beyond the source limit, even when stdin is a pipe.
+priv fn inspection_source() -> str needs { std.sys.Stdio } fails { Stuck } {
+    let bytes = std.bytes.Bytes.with_capacity(4096)
+    let limit = freemix.effects.ISF_SOURCE_BYTES
+    loop {
+        let room = std.num.min<u64>(4096, limit + 1 - bytes.len())
+        let count = std.sys.Stdio.read_in_max(mut bytes, room) catch { error =>
+            fail Stuck { what: "ISF: cannot read stdin: ${std.text.show(error)}", code: 1 }
+        }
+        if bytes.len() > limit { fail Stuck { what: "ISF: source exceeds ${limit} bytes", code: 1 } }
+        if count == 0 { break }
+    }
+    bytes.to_str() catch { _ => fail Stuck { what: "ISF: expected UTF-8 on stdin", code: 1 } }
+}
+
+// Offline metadata only. No library loader, graphics, shared descriptors or file paths.
+priv fn inspect_isf(width: u64, height: u64) needs { std.sys.Stdio, std.sys.Fs, freemix.confine.Kernel } fails { Stuck } {
+    let report = freemix.confine.confine(freemix.confine.Confinement { profile: .Effects, cpu_seconds: 5 }) catch { why =>
+        fail Stuck { what: why.message, code: 1 }
+    }
+    if !report.missing.is_empty() || !report.calls { fail Stuck { what: "ISF: incomplete effects confinement", code: 1 } }
+    let source = inspection_source()?
+    let plan = freemix.effects.parse_isf(source, width, height) catch { why =>
+        fail Stuck { what: "ISF line ${why.line}: ${std.text.show(why.problem)}: ${std.json.encode(why.detail)}", code: 1 }
+    }
+    let line = "${std.json.encode(plan)}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch { error =>
+        fail Stuck { what: "ISF: cannot write plan: ${std.text.show(error)}", code: 1 }
+    }
+}

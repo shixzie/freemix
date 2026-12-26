@@ -1,0 +1,405 @@
+namespace freemix.effects
+
+// One helper and the layer it draws for. The owner turns it often; nothing
+// here waits. At most one picture is under way, so a slow plug-in costs
+// pictures and never a queue.
+
+/// Loading a plug-in, its libraries and the graphics.
+priv const START_MS: u64 = 15_000
+/// A picture that takes this long hangs.
+priv const HANG_MS: u64 = 2_000
+/// This many pictures in time, one after the other, end the warm-up.
+pub const WARM_PICTURES: u64 = 5
+/// A plug-in that never gets there is too slow for the show.
+priv const WARM_MS: u64 = 10_000
+priv const PIPE_BYTES: u64 = 4_096
+/// The helper's exit codes that say why.
+pub const EXIT_MEMORY: u8 = 23
+pub const EXIT_LOAD: u8 = 24
+pub const EXIT_GRAPHICS: u8 = 25
+
+@derive(Eq, Show)
+pub enum FxFault {
+    /// The helper's file is missing, was changed or does not start.
+    Launch
+    Crashed
+    Hung
+    /// It used more memory than it may.
+    Memory
+    /// The plug-in, or the graphics under it, said no. Trying again would end the same way.
+    Refused { why: str }
+    /// It sent what no helper sends.
+    Protocol
+}
+
+@derive(Copy, Eq, Show)
+pub enum FxState {
+    Starting
+    /// It draws, and its pictures are not shown yet.
+    Warming
+    On
+    /// Warm-up did not end: too slow for this show.
+    Slow
+    /// It failed and starts again by itself.
+    Waiting
+    /// It failed too often, or refused. A person has to turn it on again.
+    Disabled
+}
+
+@derive(Eq, Show)
+pub struct FxPicture { pub number: u64, pub width: u64, pub height: u64, pub pixels: Vec<u8> }
+
+@derive(Eq, Show)
+pub struct FxReport {
+    pub state: FxState
+    pub graphics: str
+    pub fault: Option<FxFault>
+    pub cleanup: Option<freemix.process.ProcError>
+    /// The place in the chain of the plug-in that was running when the last fault came.
+    pub guilty: Option<u64>
+    pub starts: u64
+    pub drawn: u64
+    /// Time of the last picture, there and back.
+    pub last_us: u64
+}
+
+pub struct FxSlot {
+    priv program: str
+    priv chain: Vec<FxPlug>
+    /// How long a picture may take to count as in time.
+    priv budget_us: u64
+    priv gate: freemix.plugins.CrashGate
+    priv child: Option<u64> = .None
+    priv retiring: Vec<u64> = []
+    priv cleanup: Option<freemix.process.ProcError> = .None
+    priv started_ms: u64 = 0
+    priv graphics: str = ""
+    priv greeted: bool = false
+    priv ready: bool = false
+    priv unsent: bool = true
+    priv refused: bool = false
+    priv outbox: Vec<u8> = []
+    priv sent: u64 = 0
+    priv ring: Option<freemix.picture_ring.Ring> = .None
+    priv request: u64 = 0
+    priv layer: u64
+    priv width: u64
+    priv height: u64
+    priv showable: bool = false
+    /// Number, width, height and start of the picture under way.
+    priv asked: Option<(u64, u64, u64, u64)> = .None
+    priv head: Vec<u8> = []
+    priv coming: Option<FxHead> = .None
+    priv body: Vec<u8> = []
+    priv buffer: Vec<u8>
+    priv done: Option<FxPicture> = .None
+    priv calling: Option<u64> = .None
+    priv warm: u64 = 0
+    priv warm_ms: u64 = 0
+    priv slow: bool = false
+    priv fault: Option<FxFault> = .None
+    priv guilty: Option<u64> = .None
+    priv starts: u64 = 0
+    priv drawn: u64 = 0
+    priv last_us: u64 = 0
+}
+
+/// One immutable layer, size and effect per lifetime. The caller owns selection of the trusted helper and effect.
+pub fn FxSlot.new(move program: str, move plug: FxPlug, layer: u64, width: u64, height: u64, budget_us: u64) -> FxSlot fails { FxFault } {
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || budget_us == 0 { fail FxFault.Launch }
+    if !program.starts_with("/") || !(plug.path == TEST_EFFECT || plug.path.starts_with("/")) || plug.path.len() > MAX_WORDS || plug.values.len() > MAX_VALUES { fail FxFault.Launch }
+    let gate = freemix.plugins.CrashGate.new(freemix.plugins.SupervisorPolicy.default_policy()) catch { _ => fail FxFault.Launch }
+    FxSlot { program: move program, chain: [move plug], layer, width, height, budget_us, gate, buffer: Vec.zeroed_u8(PIPE_BYTES) }
+}
+
+priv fn FxSlot.cool(mut s: FxSlot) {
+    s.warm = 0
+    s.warm_ms = 0
+    s.slow = false
+}
+
+/// A person turns it on again.
+pub fn FxSlot.release(mut s: FxSlot) {
+    if s.child.is_some() || !s.retiring.is_empty() || s.cleanup.is_some() { return }
+    s.gate.release()
+    s.refused = false
+    s.fault = .None
+    s.guilty = .None
+    s.cool()
+}
+
+pub fn FxSlot.state(s: FxSlot) -> FxState {
+    if s.cleanup.is_some() || s.refused || s.gate.is_quarantined() { return .Disabled }
+    if s.child is .None { return if s.starts == 0 { .Starting } else { .Waiting } }
+    if !s.ready { return .Starting }
+    if s.slow { return .Slow }
+    if s.warm >= WARM_PICTURES { .On } else { .Warming }
+}
+
+pub fn FxSlot.report(s: FxSlot) -> FxReport {
+    FxReport { state: s.state(), graphics: s.graphics.clone(), cleanup: s.cleanup.clone(), fault: s.fault.clone(), guilty: s.guilty, starts: s.starts, drawn: s.drawn, last_us: s.last_us }
+}
+
+/// Whether a picture may be given now.
+pub fn FxSlot.free(s: FxSlot) -> bool { s.ready && s.asked is .None && s.done is .None }
+
+/// Gives straight RGBA, top row first. False when it was not taken: the size is wrong, or the last one is still out.
+pub fn FxSlot.offer(mut s: FxSlot, number: u64, pixels: [u8], moment: FxMoment, now_us: u64) -> bool needs { freemix.picture_ring.Sealed } {
+    if !s.free() || pixels.len() != s.width * s.height * 4 { return false }
+    let .Some(owner) = s.ring.take() else { return false }
+    let ring = owner
+    defer { s.ring = .Some(move ring) }
+    let form = freemix.picture_ring.tight(.Rgba8, s.width.to_u32(), s.height.to_u32())
+    s.request += 1
+    let tag = freemix.picture_ring.Tag { request: s.request, frame: number, layer: s.layer, generation: s.starts }
+    let .Ok(.Some(ticket)) = (try ring.begin(tag, form)) else { return false }
+    let order = ticket
+    if (try ring.add(mut order, form, pixels)) is .Err(_) { ring.cancel(order); return false }
+    let body = order.encode()
+    s.outbox.push_bytes(write_head(FxHead { kind: .Picture, number, width: s.width, height: s.height, length: body.len() + MOMENT_BYTES }))
+    s.outbox.push_bytes(body)
+    s.outbox.push_bytes(write_moment(moment))
+    s.asked = .Some((number, s.width, s.height, now_us))
+    true
+}
+
+priv fn FxSlot.post_chain(mut s: FxSlot) {
+    let body = write_chain(s.chain)
+    s.outbox.push_bytes(write_head(FxHead { kind: .Setup, length: body.len() }))
+    s.outbox.push_bytes(body)
+    s.unsent = false
+}
+
+/// The finished picture, once. It is `true` when it may be shown.
+pub fn FxSlot.take(mut s: FxSlot) -> Option<(FxPicture, bool)> {
+    let picture = s.done.take()?
+    .Some((picture, s.showable))
+}
+
+/// Does what can be done now. True when bytes moved.
+pub fn FxSlot.turn(mut s: FxSlot, now_us: u64) -> bool needs { freemix.process.Processes, freemix.picture_ring.Sealed, std.sys.Fs } {
+    s.reap()
+    match (try s.drive(now_us)) {
+        .Ok(busy) => busy
+        .Err(fault) => {
+            s.fail_with(move fault, now_us / 1_000)
+            true
+        }
+    }
+}
+
+priv fn FxSlot.fail_with(mut s: FxSlot, move fault: FxFault, now_ms: u64) needs { freemix.process.Processes, freemix.picture_ring.Sealed } {
+    s.guilty = s.calling
+    s.end(0)
+    if fault is .Refused { .. } { s.refused = true } else { s.gate.crash(now_ms) }
+    s.fault = .Some(move fault)
+}
+
+/// Ends the helper. It gets `drain_ms` to go by itself.
+priv fn FxSlot.end(mut s: FxSlot, drain_ms: u64) needs { freemix.process.Processes, freemix.picture_ring.Sealed } {
+    if s.child.take() is .Some(child) {
+        if (try freemix.process.Processes.close(child, .Stdout)) is .Err(error) { s.cleanup = .Some(error.clone()) }
+        let policy = freemix.process.StopPolicy { drain_ms, terminate_ms: 100 }
+        if (try freemix.process.Processes.stop(child, policy)) is .Err(error) { s.cleanup = .Some(error.clone()) }
+        s.retiring.push(child)
+    }
+    s.greeted = false
+    s.ready = false
+    s.unsent = true
+    s.outbox = []
+    s.sent = 0
+    if s.ring.take() is .Some(owner) { let ring = owner; ring.shut() }
+    s.asked = .None
+    s.head = []
+    s.coming = .None
+    s.body = []
+    s.done = .None
+    s.calling = .None
+    s.cool()
+}
+
+/// Retain ownership until release succeeds or the process service confirms the id is gone.
+priv fn retire(child: u64) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let status = freemix.process.Processes.poll_once(child)?
+    if status.phase is .Running {
+        freemix.process.Processes.stop(child, freemix.process.StopPolicy { drain_ms: 0, terminate_ms: 100 })?
+    }
+    if !(status.phase is .Exited { .. }) { return false }
+    freemix.process.Processes.release(child)?
+    true
+}
+
+priv fn FxSlot.reap(mut s: FxSlot) needs { freemix.process.Processes } {
+    let left: Vec<u64> = []
+    for child in s.retiring {
+        match (try retire(child)) {
+            .Ok(done) => if !done { left.push(child) }
+            .Err(error) => {
+                s.cleanup = .Some(error.clone())
+                if !(error is .UnknownChild { .. }) { left.push(child) }
+            }
+        }
+    }
+    s.retiring = left
+}
+
+/// Disable the slot until explicit release. Poll until true, then check report().cleanup.
+pub fn FxSlot.close(mut s: FxSlot) -> bool needs { freemix.process.Processes, freemix.picture_ring.Sealed } {
+    s.refused = true
+    s.end(100)
+    s.reap()
+    s.retiring.is_empty()
+}
+
+priv fn FxSlot.start(mut s: FxSlot, now_ms: u64) needs { freemix.process.Processes, freemix.picture_ring.Sealed } fails { FxFault } {
+    s.starts += 1
+    let size = freemix.picture_ring.aligned(s.width * s.height * 4)
+    let room = freemix.picture_ring.Room { input: size, output: size }
+    let ring = freemix.picture_ring.new_ring(1, room, room) catch { _ => fail FxFault.Launch }
+    errdefer ring.shut()
+    let share: Vec<freemix.process.SharedFd> = []
+    for (name, fd) in ring.shares() { share.push(freemix.process.SharedFd { name: name.clone(), fd }) }
+    let child = freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: s.program.clone(), args: ["--draw", "${s.width}", "${s.height}"], share, cwd: .Some("/"),
+        env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "MESA_SHADER_CACHE_DISABLE=true"]),
+        stdin: true, stdin_bytes: PIPE_BYTES, stdout: true, stdout_bytes: PIPE_BYTES, stderr_limit: 4_096,
+    }) catch { _ => fail FxFault.Launch }
+    s.ring = .Some(move ring)
+    s.child = .Some(child)
+    s.started_ms = now_ms
+}
+
+priv fn exit_fault(exit: freemix.process.ProcExit) -> FxFault {
+    if exit is .Code { code } {
+        if code == EXIT_MEMORY { return .Memory }
+        if code == EXIT_GRAPHICS { return .Refused { why: "no OpenGL 4.1 on this machine" } }
+        if code == 126 || code == 127 { return .Launch }
+    }
+    .Crashed
+}
+
+priv fn FxSlot.drive(mut s: FxSlot, now_us: u64) -> bool needs { freemix.process.Processes, freemix.picture_ring.Sealed, std.sys.Fs } fails { FxFault } {
+    let now_ms = now_us / 1_000
+    let .Some(child) = s.child else {
+        if !s.retiring.is_empty() || s.cleanup.is_some() || s.refused || !s.gate.may_start(now_ms) { return false }
+        s.start(now_ms)?
+        return true
+    }
+    let status = freemix.process.Processes.poll_once(child) catch { _ => fail FxFault.Crashed }
+    // What it said before it ended still counts: it names the plug-in.
+    let busy = s.receive(child, status.pid, now_us)?
+    if status.phase is .Exited { exit } {
+        if busy { return true }
+        fail exit_fault(exit)
+    }
+    if s.greeted && s.unsent && s.outbox.is_empty() { s.post_chain() }
+    busy = s.flush(child)? || busy
+    if !s.ready && now_ms.saturating_sub(s.started_ms) >= START_MS { fail FxFault.Hung }
+    if s.asked is .Some((_, _, _, at)) && now_us.saturating_sub(at) >= HANG_MS * 1_000 { fail FxFault.Hung }
+    if s.ready && s.warm < WARM_PICTURES && !s.slow && s.warm_ms != 0 && now_ms.saturating_sub(s.warm_ms) >= WARM_MS { s.slow = true }
+    busy
+}
+
+priv fn FxSlot.flush(mut s: FxSlot, child: u64) -> bool needs { freemix.process.Processes } fails { FxFault } {
+    let moved = false
+    if s.sent < s.outbox.len() {
+        match written(child, s.outbox[s.sent..])? { 0 => return moved, n => s.sent += n }
+        if s.sent < s.outbox.len() { return true }
+        moved = true
+    }
+    s.outbox.clear()
+    s.sent = 0
+    moved
+}
+
+/// How much the pipe took. A helper that closed it is found by its exit.
+priv fn written(child: u64, bytes: [u8]) -> u64 needs { freemix.process.Processes } fails { FxFault } {
+    match freemix.process.Processes.write(child, .Stdin, bytes) catch { _ => fail FxFault.Crashed } {
+        .Moved { bytes: n } => n
+        .Blocked | .Closed => 0
+    }
+}
+
+priv fn FxSlot.receive(mut s: FxSlot, child: u64, pid: i32, now_us: u64) -> bool needs { freemix.process.Processes, freemix.picture_ring.Sealed, std.sys.Fs } fails { FxFault } {
+    let moved = false
+    for _ in 0..16 {
+        let got = freemix.process.Processes.read(child, .Stdout, mut s.buffer) catch { _ => fail FxFault.Crashed }
+        let .Moved { bytes } = got else { break }
+        if bytes == 0 { break }
+        moved = true
+        let at = 0u64
+        while at < bytes {
+            if s.coming is .Some(head) {
+                let n = std.num.min(head.length - s.body.len(), bytes - at)
+                s.body.push_bytes(s.buffer[at..at + n])
+                at += n
+                if s.body.len() == head.length { s.hear(head, pid, now_us)? }
+                continue
+            }
+            let n = std.num.min(HEAD_BYTES - s.head.len(), bytes - at)
+            s.head.push_bytes(s.buffer[at..at + n])
+            at += n
+            if s.head.len() < HEAD_BYTES { continue }
+            let .Some(head) = read_head(s.head) else { fail FxFault.Protocol }
+            s.head.clear()
+            s.expect(head)?
+            s.coming = .Some(head)
+            s.body = if head.kind == .Picture { Vec.with_capacity(head.length) } else { [] }
+            if head.length == 0 { s.hear(head, pid, now_us)? }
+        }
+    }
+    moved
+}
+
+/// Refuses a message out of place before any of its body is kept.
+priv fn FxSlot.expect(s: FxSlot, head: FxHead) fails { FxFault } {
+    let right = match head.kind {
+        .Hello => !s.greeted
+        .Ready => s.greeted && !s.unsent && !s.ready
+        .Calling => s.greeted
+        .Refused => true
+        .Setup => false
+        .Picture => if s.asked is .Some((number, width, height, _)) {
+            head.number == number && head.width == width && head.height == height && head.length == freemix.picture_ring.ANSWER_BYTES
+        } else { false }
+    }
+    if !right { fail FxFault.Protocol }
+}
+
+priv fn FxSlot.hear(mut s: FxSlot, head: FxHead, pid: i32, now_us: u64) needs { std.sys.Fs, freemix.picture_ring.Sealed } fails { FxFault } {
+    s.coming = .None
+    let empty: Vec<u8> = []
+    let body = std.mem.replace(mut s.body, move empty)
+    match head.kind {
+        .Hello => {
+            let report = freemix.confine.confine_check(pid, std.text.from_utf8_lossy(body), .Effects) catch { why => fail FxFault.Refused { why: why.message() } }
+            if !report.missing.is_empty() || !report.calls { fail FxFault.Refused { why: "incomplete effects confinement" } }
+            s.greeted = true
+        }
+        .Ready => { s.graphics = std.text.from_utf8_lossy(body); s.ready = true; s.calling = .None }
+        .Calling => s.calling = .Some(head.width)
+        .Refused => fail FxFault.Refused { why: std.text.from_utf8_lossy(body) }
+        .Setup => fail FxFault.Protocol
+        .Picture => {
+            let .Some((_, _, _, at)) = s.asked.take() else { fail FxFault.Protocol }
+            s.calling = .None
+            let answer = freemix.picture_ring.decode_answer(body) catch { _ => fail FxFault.Protocol }
+            if answer.base != 0 { fail FxFault.Protocol }
+            let .Some(owner) = s.ring.take() else { fail FxFault.Protocol }
+            let ring = owner
+            let pixels: Vec<u8> = []
+            let result = try ring.settle(answer, s.starts, mut pixels)
+            s.ring = .Some(move ring)
+            let .Ok(.Picture { tag, .. }) = result else { fail FxFault.Protocol }
+            if tag.frame != head.number || tag.layer != s.layer { fail FxFault.Protocol }
+            s.showable = s.state() == .On
+            s.drawn += 1
+            s.last_us = now_us.saturating_sub(at)
+            if s.warm < WARM_PICTURES {
+                if s.warm_ms == 0 { s.warm_ms = std.num.max(1, at / 1_000) }
+                s.warm = if s.last_us <= s.budget_us { s.warm + 1 } else { 0 }
+            }
+            s.done = .Some(FxPicture { number: head.number, width: head.width, height: head.height, pixels: move pixels })
+        }
+    }
+}

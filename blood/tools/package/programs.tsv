@@ -17,3 +17,5 @@ freemix-adapter-bluefish	freemix_adapter_bluefish.main	-	-
 freemix-gpu	freemix_gpu_main.main	-	-
 freemix-gpu-fixture	freemix_gpu_fixture.main	-	-
 freemix-gpu-rig	freemix_gpu_rig.main	-	-
+freemix-fx-host	freemix_fx_host.main	-	-
+freemix-fx-probe	freemix_fx_probe.main	-	-

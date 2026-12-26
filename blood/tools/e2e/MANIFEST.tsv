@@ -257,4 +257,5 @@ ubuntu_chromium.sh	freemix-cli	qemu-system-x86,qemu-utils	240	IN-013	install	che
 rebuild_compare.sh	-	clang,lld	900	-	install	check	-
 quality.sh	-	-	300	-	quality	check	-
 gpu_helper.sh	freemix-gpu,freemix-gpu-fixture,freemix-gpu-rig	libvulkan1,mesa-vulkan-drivers	60	-	performance	check	vulkan
+effects_helper.sh	freemix-fx-host,freemix-fx-probe	-	30	VJ-001,VJ-002	performance	check	-
 gpu_probe.sh	freemix-gpu-probe	libvulkan1,mesa-vulkan-drivers,vulkan-tools,glslang-tools,spirv-tools,vulkan-validationlayers	60	-	performance	check	vulkan

@@ -1,0 +1,9 @@
+Package {
+    name: "freemix.effects"
+    deps: [
+        Dep { name: "freemix.picture_ring", allow_ffi: true }
+        Dep { name: "freemix.confine", allow_ffi: true }
+        Dep { name: "freemix.process", allow_ffi: true }
+        Dep { name: "freemix.plugins" }
+    ]
+}

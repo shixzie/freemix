@@ -15,7 +15,7 @@ priv fn tier(name: str) -> Tier fails { Invalid } {
         "sim" => .Sim
         "client" => .Client
         "ui" | "webui" | "studio" | "studio_admin" | "desktop" => .Ui
-        "api" | "auth" | "capture_node" | "control" | "daemon_arguments" | "daemon_journal" | "daemon_statistics"
+        "api" | "auth" | "capture_node" | "control" | "daemon_arguments" | "daemon_journal" | "daemon_statistics" | "effects"
         | "engine" | "gateway" | "host" | "integration" | "live_audio" | "live_video" | "persistence" | "render"
         | "server" | "vetting" | "session_io" | "transport" | "local_identity" | "web_access" | "live_sink" | "live_replay"
         | "replay_io" | "live_web" | "presenter" | "browser" | "presentations" | "raw_midi" | "guest_media" | "catalog_files" | "telestrator_web" => .Service
@@ -154,8 +154,10 @@ priv fn vendored(name: str, target: str) -> bool { target == "psychoscript" && n
 priv fn granted(name: str, target: str) -> bool {
     match target {
         "freemix.gpu_worker" => name == "freemix-gpu" || name == "freemix-gpu-fixture"
-        "freemix.dynlib" => name == "freemix.vulkan" || name == "freemix-gpu-probe" || name == "freemix.gpu_worker"
-        "freemix.picture_ring" => name == "freemix.gpu_job" || name == "freemix.gpu_worker" || name == "freemix-gpu-rig"
+        "freemix.effects" => name is "freemix-fx-host" | "freemix-fx-probe"
+        "freemix.dynlib" => name is "freemix.vulkan" | "freemix-gpu-probe" | "freemix.gpu_worker" | "freemix-fx-host"
+        "freemix.picture_ring" => name is "freemix.gpu_job" | "freemix.gpu_worker" | "freemix-gpu-rig" |
+            "freemix.effects" | "freemix-fx-host" | "freemix-fx-probe"
         _ => true
     }
 }

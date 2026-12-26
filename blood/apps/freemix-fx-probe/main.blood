@@ -1,0 +1,75 @@
+namespace freemix_fx_probe
+
+// A bounded native round trip. Only the built-in Blood effect is selected here.
+priv fn now_us() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000 }
+
+priv fn ramp(frame: u64, swapped: bool) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for y in 0..32u64 {
+        for x in 0..64u64 {
+            let r = (x + frame).to_u8()
+            let b = (200 - y).to_u8()
+            pixels.push(if swapped { b } else { r })
+            pixels.push(y.to_u8())
+            pixels.push(if swapped { r } else { b })
+            pixels.push((255 - x).to_u8())
+        }
+    }
+    pixels
+}
+
+priv fn run(mut slot: freemix.effects.FxSlot) -> bool needs { std.sys.Host, freemix.process.Processes, freemix.picture_ring.Sealed } {
+    let deadline = now_us() + 8_000_000
+    let before = slot.report().drawn
+    let sent = 0u64
+    while now_us() < deadline {
+        let _ = slot.turn(now_us())
+        if slot.report().fault is .Some(_) { return false }
+        if slot.take() is .Some((picture, show)) {
+            if picture.number != sent || picture.pixels != ramp(sent, true) || show != (sent > freemix.effects.WARM_PICTURES) { return false }
+            if sent == 12 { return show && slot.report().drawn == before + sent }
+        }
+        if slot.free() {
+            sent += 1
+            let pixels = ramp(sent, false)
+            if !slot.offer(sent, pixels, freemix.effects.FxMoment {}, now_us()) || slot.offer(sent + 1, pixels, freemix.effects.FxMoment {}, now_us()) { return false }
+        }
+        std.sys.Clock.sleep(std.time.nanos(200_000))
+    }
+    false
+}
+
+priv fn cycle(mut slot: freemix.effects.FxSlot) -> bool needs { std.sys.Host, freemix.process.Processes, freemix.picture_ring.Sealed } {
+    let passed = run(mut slot)
+    std.sys.Stdio.eprintln(std.text.show(slot.report()))
+    for _ in 0..200 {
+        if slot.close() {
+            if slot.report().cleanup is .Some(error) {
+                std.sys.Stdio.eprintln("effects cleanup: ${std.text.show(error)}")
+                return false
+            }
+            return passed
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    std.sys.Stdio.eprintln("effects cleanup timed out: ${std.text.show(slot.report())}")
+    false
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 1 { return 2 }
+    let plug = freemix.effects.FxPlug { path: freemix.effects.TEST_EFFECT }
+    let slot = freemix.effects.FxSlot.new(args[0].clone(), move plug, 1, 64, 32, 100_000) catch { fault => {
+        std.sys.Stdio.eprintln("effects setup: ${std.text.show(fault)}")
+        return 2
+    } }
+    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.picture_ring.Sealed } { provide { freemix.process.Processes.Posix } {
+        if !cycle(mut slot) { return 1 }
+        std.sys.Stdio.eprintln("Effects: 12 RGBA frames matched; 5 warm, 7 showable; one in flight; reaped")
+        slot.release()
+        if !cycle(mut slot) || slot.report().starts != 2 { return 1 }
+        std.sys.Stdio.eprintln("Effects: re-enabled with a fresh helper, warmed again and reaped")
+        0
+    } }
+}

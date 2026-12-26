@@ -1,0 +1,207 @@
+namespace freemix.effects
+
+// Pure, source-located ISF metadata. No file lookup, includes or shader evaluation.
+pub const ISF_SOURCE_BYTES: u64 = 1_048_576
+pub const ISF_HEADER_BYTES: u64 = 65_536
+priv const ISF_NODES: u64 = 4096
+priv const ISF_DEPTH: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum IsfProblem { Invalid, Limit, Unsupported }
+
+@derive(Eq, Show)
+pub struct IsfIssue { pub problem: IsfProblem, pub line: u64, pub detail: str }
+
+priv fn issue(line: u64, detail: str, problem: IsfProblem = .Invalid) -> IsfIssue {
+    IsfIssue { problem, line, detail: detail.clone() }
+}
+
+// Preserve the location of every member, including repeated names in different inputs.
+// This cursor only indexes containers; the Blood JSON decoder reads scalar values.
+priv struct IsfNode { key: str, line: u64, raw: str, children: Vec<u64> = [] }
+priv struct IsfIndex { nodes: Vec<IsfNode> = [], at: u64 = 0, line: u64 = 1 }
+
+priv fn IsfIndex.space(mut j: IsfIndex, b: [u8]) {
+    while j.at < b.len() {
+        let c = b[j.at]
+        if c == '\r' {
+            j.line += 1
+            if j.at + 1 < b.len() && b[j.at + 1] == '\n' { j.at += 1 }
+        } else if c == '\n' { j.line += 1 } else if c != ' ' && c != '\t' { return }
+        j.at += 1
+    }
+}
+
+priv fn IsfIndex.consume(mut j: IsfIndex, b: [u8], c: u8) -> bool {
+    if j.at >= b.len() || b[j.at] != c { return false }
+    j.at += 1
+    true
+}
+
+priv fn IsfIndex.quoted(mut j: IsfIndex, b: [u8]) -> str fails { IsfIssue } {
+    let begin = j.at
+    if !j.consume(b, '"') { fail issue(j.line, "expected a quoted name") }
+    while j.at < b.len() {
+        if j.consume(b, '"') {
+            let text = std.text.from_utf8_lossy(b[begin..j.at])
+            return std.json.decode<str>(text) catch { _ => fail issue(j.line, "invalid JSON string") }
+        }
+        if j.consume(b, '\\') && j.at == b.len() { break }
+        if b[j.at] < 32 { fail issue(j.line, "control character in string") }
+        j.at += 1
+    }
+    fail issue(j.line, "unterminated string")
+}
+
+priv fn IsfIndex.container(mut j: IsfIndex, b: [u8], id: u64, c: u8, depth: u64) fails { IsfIssue } {
+    j.at += 1
+    let close: u8 = if c == '{' { '}' } else { ']' }
+    j.space(b)
+    if j.consume(b, close) { return }
+    let names: Map<str, bool> = Map.new()
+    loop {
+        j.space(b)
+        let here = j.line
+        let name = ""
+        if c == '{' {
+            name = j.quoted(b)?
+            if name.len() > 64 { fail issue(here, "header key exceeds 64 bytes", .Limit) }
+            if names.contains(name) { fail issue(here, "duplicate key ${name}") }
+            names.insert(name.clone(), true)
+            j.space(b)
+            if !j.consume(b, ':') { fail issue(j.line, "expected colon") }
+        }
+        let child = j.index_value(b, name, here, depth + 1)?
+        j.nodes[id].children.push(child)
+        j.space(b)
+        if j.consume(b, close) { break }
+        if !j.consume(b, ',') { fail issue(j.line, "expected comma or end of container") }
+    }
+}
+
+priv fn IsfIndex.index_value(mut j: IsfIndex, b: [u8], key: str, line: u64, depth: u64) -> u64 fails { IsfIssue } {
+    if depth > ISF_DEPTH || j.nodes.len() >= ISF_NODES { fail issue(line, "header nesting or entry limit", .Limit) }
+    j.space(b)
+    if j.at == b.len() { fail issue(j.line, "missing JSON value") }
+    let id = j.nodes.len()
+    let begin = j.at
+    let c = b[begin]
+    j.nodes.push(IsfNode { key: key.clone(), line, raw: "" })
+    if c == '{' || c == '[' {
+        j.container(b, id, c, depth)?
+        j.nodes[id].raw = if c == '{' { "{}" } else { "[]" }
+    } else if c == '"' {
+        let _ = j.quoted(b)?
+        j.nodes[id].raw = std.text.from_utf8_lossy(b[begin..j.at])
+    } else {
+        while j.at < b.len() {
+            let x = b[j.at]
+            if x == ',' || x == ']' || x == '}' || x <= 32 { break }
+            j.at += 1
+        }
+        let text = std.text.from_utf8_lossy(b[begin..j.at])
+        if text.is_empty() || (try std.json.Value.parse(text)) is .Err(_) { fail issue(j.line, "invalid JSON value") }
+        j.nodes[id].raw = text
+    }
+    id
+}
+
+priv fn isf_member(j: IsfIndex, id: u64, key: str) -> Option<u64> {
+    for n in j.nodes[id].children { if j.nodes[n].key == key { return .Some(n) } }
+    .None
+}
+
+priv fn isf_required(j: IsfIndex, id: u64, key: str) -> u64 fails { IsfIssue } {
+    isf_member(j, id, key) ?? { fail issue(j.nodes[id].line, "missing ${key}") }
+}
+
+priv fn isf_fields(j: IsfIndex, id: u64, known: [str]) fails { IsfIssue } {
+    if j.nodes[id].raw != "{}" { fail issue(j.nodes[id].line, "expected an object") }
+    for child in j.nodes[id].children {
+        let n = j.nodes[child]
+        if !(known.any { k => k == n.key }) { fail issue(n.line, "unsupported field ${n.key}", .Unsupported) }
+    }
+}
+
+priv fn isf_array(j: IsfIndex, id: u64, limit: u64) -> Vec<u64> fails { IsfIssue } {
+    let n = j.nodes[id]
+    if n.raw != "[]" { fail issue(n.line, "expected array for ${n.key}") }
+    if n.children.len() > limit { fail issue(n.line, "too many entries for ${n.key}", .Limit) }
+    n.children.clone()
+}
+
+priv fn isf_text(j: IsfIndex, id: u64, limit: u64 = 256) -> str fails { IsfIssue } {
+    let n = j.nodes[id]
+    let value = std.json.decode<str>(n.raw) catch { _ => fail issue(n.line, "expected text for ${n.key}") }
+    if value.len() > limit { fail issue(n.line, "text too long for ${n.key}", .Limit) }
+    if value.contains("\0") { fail issue(n.line, "NUL in text") }
+    value
+}
+
+priv fn isf_flag(j: IsfIndex, id: u64) -> bool fails { IsfIssue } {
+    let n = j.nodes[id]
+    std.json.decode<bool>(n.raw) catch { _ => fail issue(n.line, "expected boolean for ${n.key}") }
+}
+
+priv fn isf_identifier(j: IsfIndex, id: u64, mut names: Map<str, bool>) -> str fails { IsfIssue } {
+    let name = isf_text(j, id, 64)?
+    let line = j.nodes[id].line
+    if name.is_empty() || name.starts_with("gl_") || name.contains("__") { fail issue(line, "invalid shader name") }
+    for reserved in ["TIME", "TIMEDELTA", "DATE", "FRAMEINDEX", "PASSINDEX", "RENDERSIZE", "isf_FragNormCoord", "main"] {
+        if name == reserved { fail issue(line, "reserved name ${name}") }
+    }
+    let b = std.bytes.of_str(name)
+    for i in 0..b.len() {
+        let c = b[i]
+        if !(c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || i > 0 && c >= '0' && c <= '9') { fail issue(line, "invalid shader name ${name}") }
+    }
+    if names.contains(name) { fail issue(line, "duplicate name ${name}") }
+    names.insert(name.clone(), true)
+    name
+}
+
+@derive(std.Json)
+pub struct IsfPlan {
+    pub inputs: Vec<IsfInput>
+    pub passes: Vec<IsfPass>
+    pub target_bytes: u64
+    /// Offset immediately after the closing comment, and its one-based line in the original source.
+    pub body_offset: u64
+    pub body_line: u64
+}
+
+pub fn parse_isf(source: str, width: u64, height: u64) -> IsfPlan fails { IsfIssue } {
+    if source.len() > ISF_SOURCE_BYTES { fail issue(1, "ISF source exceeds 1 MiB", .Limit) }
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE { fail issue(1, "invalid output dimensions", .Limit) }
+    let all = std.bytes.of_str(source)
+    let b = all[0..std.num.min(all.len(), ISF_HEADER_BYTES)]
+    let j = IsfIndex {}
+    j.space(b)
+    if !j.consume(b, '/') || !j.consume(b, '*') { fail issue(j.line, "expected ISF header comment") }
+    let end = j.at
+    while end + 1 < b.len() && !(b[end] == '*' && b[end + 1] == '/') { end += 1 }
+    if end + 1 >= b.len() {
+        if all.len() > b.len() { fail issue(j.line, "ISF header exceeds 64 KiB", .Limit) }
+        fail issue(j.line, "unterminated ISF header")
+    }
+    let header = b[0..end]
+    j.space(header)
+    let root_line = j.line
+    let root = j.index_value(header, "", root_line, 0)?
+    j.space(header)
+    if j.at != end { fail issue(j.line, "extra text after header object") }
+    if source[end + 2..source.len()].trim().is_empty() { fail issue(j.line, "missing shader body") }
+    isf_fields(j, root, ["ISFVSN", "DESCRIPTION", "CREDIT", "CATEGORIES", "INPUTS", "PASSES"])?
+    let version = isf_required(j, root, "ISFVSN")?
+    let v = isf_text(j, version)?
+    if v != "2" && v != "2.0" { fail issue(j.nodes[version].line, "expected ISF 2", .Unsupported) }
+    for key in ["CREDIT", "DESCRIPTION"] { if isf_member(j, root, key) is .Some(id) { let _ = isf_text(j, id, 2048)? } }
+    if isf_member(j, root, "CATEGORIES") is .Some(id) { for category in isf_array(j, id, 16)? { let _ = isf_text(j, category)? } }
+    let names: Map<str, bool> = Map.new()
+    let inputs: Vec<IsfInput> = []
+    if isf_member(j, root, "INPUTS") is .Some(id) {
+        for input in isf_array(j, id, 64)? { inputs.push(isf_input(j, input, mut names)?) }
+    }
+    let (passes, target_bytes) = isf_passes(j, root, width, height, mut names)?
+    IsfPlan { inputs, passes, target_bytes, body_offset: end + 2, body_line: j.line }
+}

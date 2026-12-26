@@ -1,0 +1,17 @@
+namespace freemix.effects
+
+test "effects: setup retains the selected file and its values" {
+    let chain: Vec<FxPlug> = [FxPlug { path: "/fx/a.so", values: [FxValue { index: 2, value: 0.25 }] }]
+    assert read_chain(write_chain(chain)) == .Some(chain)
+}
+
+test "effects: picture order names the frame, shape and control bytes only" {
+    let head = FxHead { kind: .Picture, number: 77, width: 1920, height: 1080, length: freemix.picture_ring.ORDER_BYTES + MOMENT_BYTES }
+    assert read_head(write_head(head)) == .Some(head)
+    assert write_moment(FxMoment {}).len() == MOMENT_BYTES
+}
+
+test "effects: constructing a slot leaves it unstarted and unable to accept a picture" {
+    let s = FxSlot.new("/opt/freemix-fx-host", FxPlug { path: TEST_EFFECT }, 2, 64, 32, 20000)?
+    assert !s.free() && s.report().starts == 0
+}

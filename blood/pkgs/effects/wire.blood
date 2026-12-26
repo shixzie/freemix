@@ -1,0 +1,137 @@
+/// Outside effects: what freemixd and freemix-fx-host say to each other, and the daemon's side of one helper.
+namespace freemix.effects
+
+// Both ends are built together. A message is 32 bytes of head and a body:
+//
+//   0 magic   4 kind   8 number of the picture   16 width   20 height   24 bytes of the body
+//
+// The helper is not trusted. Its pictures must have the size that was asked
+// for, and nothing it sends decides how much is read.
+
+priv const MAGIC: u32 = 0x3157_5846
+pub const TEST_EFFECT: str = "test:swap-red-blue"
+pub const HEAD_BYTES: u64 = 32
+pub const MAX_SIDE: u64 = 4_096
+pub const MAX_CHAIN: u64 = 1
+pub const MAX_VALUES: u64 = 256
+priv const MAX_WORDS: u64 = 4_096
+/// Time, tempo and place in the bar, after the ring order of a picture for the helper.
+pub const MOMENT_BYTES: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum FxKind {
+    /// Helper: the body is the confinement report.
+    Hello
+    /// Host: the chain and its values.
+    Setup
+    /// Helper: the chain is loaded.
+    Ready
+    /// Host: draw this. Helper: this is it.
+    Picture
+    /// Helper: plug-in number `width` of the chain is called now, so that a crash has a name.
+    Calling
+    /// Helper: it gives up; the body says why.
+    Refused
+}
+
+priv const KINDS: [FxKind; 6] = [FxKind.Hello, FxKind.Setup, FxKind.Ready, FxKind.Picture, FxKind.Calling, FxKind.Refused]
+
+@derive(Copy, Eq, Show)
+pub struct FxHead { pub kind: FxKind, pub number: u64 = 0, pub width: u64 = 0, pub height: u64 = 0, pub length: u64 = 0 }
+
+pub fn write_head(head: FxHead) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(HEAD_BYTES)
+    let code = 0u32
+    for i in 0..KINDS.len() { if KINDS[i] == head.kind { code = i.to_u32() + 1 } }
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(code)
+    out.push_u64_le(head.number)
+    out.push_u32_le(head.width.to_u32())
+    out.push_u32_le(head.height.to_u32())
+    out.push_u64_le(head.length)
+    out
+}
+
+/// `.None` for bytes that are no head, or that announce more than such a message may have.
+pub fn read_head(bytes: [u8]) -> Option<FxHead> {
+    if bytes.len() < HEAD_BYTES || std.bytes.load_u32_le(bytes, 0) != MAGIC { return .None }
+    let code = std.bytes.load_u32_le(bytes, 4).to_u64()
+    if code == 0 || code > KINDS.len() { return .None }
+    let head = FxHead {
+        kind: KINDS[code - 1], number: std.bytes.load_u64_le(bytes, 8), width: std.bytes.load_u32_le(bytes, 16).to_u64(),
+        height: std.bytes.load_u32_le(bytes, 20).to_u64(), length: std.bytes.load_u64_le(bytes, 24),
+    }
+    let fits = match head.kind {
+        .Picture => {
+            if head.width == 0 || head.height == 0 || head.width > MAX_SIDE || head.height > MAX_SIDE { return .None }
+            head.length == freemix.picture_ring.ANSWER_BYTES || head.length == freemix.picture_ring.ORDER_BYTES + MOMENT_BYTES
+        }
+        .Calling => head.length == 0 && head.width < MAX_CHAIN
+        .Setup => head.length <= MAX_CHAIN * (MAX_WORDS + 8 + MAX_VALUES * 8) + 4
+        _ => head.length <= MAX_WORDS
+    }
+    if fits { .Some(head) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FxValue { pub index: u32, pub value: f32 }
+
+@derive(Eq, Show)
+pub struct FxPlug { pub path: str, pub values: Vec<FxValue> = [] }
+
+pub fn write_chain(chain: [FxPlug]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(chain.len().to_u32())
+    for plug in chain {
+        out.push_u32_le(plug.path.len().to_u32())
+        out.push_bytes(std.bytes.of_str(plug.path))
+        out.push_u32_le(plug.values.len().to_u32())
+        for v in plug.values {
+            out.push_u32_le(v.index)
+            out.push_u32_le(std.f32.to_bits(v.value))
+        }
+    }
+    out
+}
+
+pub fn read_chain(bytes: [u8]) -> Option<Vec<FxPlug>> {
+    let at = 0u64
+    let count = word(bytes, mut at)?
+    if count == 0 || count > MAX_CHAIN { return .None }
+    let chain: Vec<FxPlug> = []
+    for _ in 0..count {
+        let long = word(bytes, mut at)?
+        if long == 0 || long > MAX_WORDS || bytes.len() - at < long { return .None }
+        let .Ok(path) = (try std.text.from_utf8(bytes[at..at + long].to_vec())) else { return .None }
+        at += long
+        let many = word(bytes, mut at)?
+        if many > MAX_VALUES { return .None }
+        let values: Vec<FxValue> = []
+        for _ in 0..many {
+            let index = word(bytes, mut at)?
+            let bits = word(bytes, mut at)?
+            values.push(FxValue { index: index.to_u32(), value: std.f32.from_bits(bits.to_u32()) })
+        }
+        chain.push(FxPlug { path, values })
+    }
+    if at == bytes.len() { .Some(chain) } else { .None }
+}
+
+priv fn word(bytes: [u8], mut at: u64) -> Option<u64> {
+    if bytes.len() - at < 4 { return .None }
+    let value = std.bytes.load_u32_le(bytes, at)
+    at += 4
+    .Some(value.to_u64())
+}
+
+/// What a plug-in may know of the show besides the picture.
+@derive(Copy, Eq, Show)
+pub struct FxMoment { pub seconds: f64 = 0.0, pub bpm: f32 = 120.0, pub bar: f32 = 0.0 }
+
+pub fn write_moment(moment: FxMoment) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(std.f64.to_bits(moment.seconds))
+    out.push_u32_le(std.f32.to_bits(moment.bpm))
+    out.push_u32_le(std.f32.to_bits(moment.bar))
+    out
+}

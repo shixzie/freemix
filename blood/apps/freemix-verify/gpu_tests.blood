@@ -6,7 +6,10 @@ test "GPU grants allow only the helper entries to link the worker and keep share
     assert granted("freemix-gpu-rig", "freemix.picture_ring")
     assert !granted("freemix-gpu-rig", "freemix.gpu_worker")
     assert !granted("freemix-gpu-rig", "freemix.dynlib")
-    for target in ["freemix.gpu_worker", "freemix.dynlib", "freemix.picture_ring"] {
+    assert granted("freemix-fx-host", "freemix.dynlib")
+    assert !granted("freemix-fx-probe", "freemix.dynlib")
+    assert !granted("freemix.effects", "freemix.dynlib")
+    for target in ["freemix.gpu_worker", "freemix.dynlib", "freemix.picture_ring", "freemix.effects"] {
         for testing in [true, false] {
             let packages: Map<str, Vec<Edge>> = Map.new()
             packages.insert(target.clone(), [])

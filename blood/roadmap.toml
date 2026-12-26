@@ -1913,8 +1913,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "blocked"
-evidence = ["freemix.plugins#plugin live: crashes back off, then quarantine until released", "freemix.browser#browser isolate: crashes and hangs restart with backoff, then quarantine and clear the picture", "freemix.compositor#effects match the reference integer formulas"]
-gap = "Must. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. A probe outside the tree loaded three example plug-ins of the FFGL SDK and drew them with software OpenGL under Linux. The helper, its place in the daemon, parameters, scanning, warm-up and the fault rules are to be built. The confinement package has a profile for the helper, which no program uses yet. A graphics card, commercial plug-ins, macOS and Windows need hardware that no test machine has."
+evidence = ["freemix.effects#effects: setup retains the selected file and its values", "freemix.effects#effects: picture order names the frame, shape and control bytes only", "freemix.effects#effects: constructing a slot leaves it unstarted and unable to accept a picture"]
+gap = "Must. The Linux probe exchanges pictures with a confined helper, withholds the first five frames and starts a fresh helper after shutdown. The verified effect is a built-in channel swap. External FFGL rendering, plug-in discovery and grants, daemon integration, operator controls, fault recovery and recorded output still need verification."
 capability = "FFGL plug-in host: real-time effects, sources and mixers"
 acceptance = "A supervised helper, never the daemon, loads FFGL 2.x plug-ins only from folders the operator allows, tries each in a throwaway process with a time limit, and lists name, ID, type, version, parameters and load result; an effect on a layer, a source as an input and a mixer as a transition each change the recorded Program; every parameter is set from pages, surfaces, agents and automation, and saved; a layer with an effect is one frame late, always, and the operator sees that number; a frame the helper misses shows the plain picture of the same moment and is counted; an effect goes on air only after it is warmed up; a plug-in that crashes, hangs or leaks restarts with back-off, is disabled by name after repeated failures and never delays Program; a plug-in missing on another machine is named and its layer passes through"
 [features.contract]
@@ -1931,8 +1931,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "blocked"
-evidence = ["freemix.browser#browser isolate: crashes and hangs restart with backoff, then quarantine and clear the picture", "freemix.compositor#effects match the reference integer formulas"]
-gap = "Must. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. The header, the passes and the compiler errors are to be built in the helper of VJ-001 and compared with reference pictures; speed on a graphics card needs hardware."
+evidence = ["freemix.effects#ISF: typed controls and the exact source suffix survive header parsing", "freemix.effects#ISF: pass graph separates current targets from previous-frame feedback", "freemix.effects#ISF: diagnostics locate the actual input and field on original lines"]
+gap = "Must. The confined Linux helper inspects ISF headers offline, validates typed inputs, plans pass buffers and reports errors on the original source lines. Shader compilation, rendering, resource inputs, live reload, reference pictures and hardware timing remain open."
 capability = "ISF shaders as effects, generators and transitions"
 acceptance = "ISF 2 files from allowed folders compile in the effects helper, never in the daemon; the JSON header becomes typed parameters with names, ranges and defaults; multi-pass, persistent, float and sized buffers, imported images, time, date and audio inputs behave as the specification says on published reference shaders; a compile error is shown with its line and leaves the last good version on air; an edited file reloads without a late frame"
 [features.contract]

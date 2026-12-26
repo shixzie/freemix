@@ -1,0 +1,83 @@
+namespace freemix.effects
+
+pub const ISF_TARGET_BYTES: u64 = 134_217_728
+
+@derive(Eq, Show, std.Json)
+pub struct IsfPass {
+    pub line: u64
+    pub target: Option<str>
+    pub width: u64
+    pub height: u64
+    pub persistent: bool
+    pub floating: bool
+    /// Indices of available targets, not claims about which samplers the shader uses.
+    pub current: Vec<u64> = []
+    pub previous: Vec<u64> = []
+}
+
+// A deliberately small dimension language: integer pixels, or a canvas axis
+// optionally divided by a positive integer. Division rounds down.
+priv fn isf_axis(j: IsfIndex, pass_id: u64, key: str, width: u64, height: u64) -> u64 fails { IsfIssue } {
+    let .Some(id) = isf_member(j, pass_id, key) else { return if key == "WIDTH" { width } else { height } }
+    let n = j.nodes[id]
+    let text = if n.raw.starts_with("\"") { isf_text(j, id, 64)? } else { n.raw.clone() }
+    if text.is_empty() { fail issue(n.line, "empty dimension") }
+    if text.len() > 64 { fail issue(n.line, "dimension too long", .Limit) }
+    let parts = text.split("/")
+    let result: u64 = 0
+    if parts[0] == "$$WIDTH" || parts[0] == "$$HEIGHT" {
+        result = if parts[0] == "$$WIDTH" { width } else { height }
+        if parts.len() > 2 { fail issue(n.line, "unsupported dimension expression", .Unsupported) }
+        if parts.len() == 2 {
+            let divisor = std.num.parse_u64(parts[1]) catch { _ => fail issue(n.line, "expected an integer divisor", .Unsupported) }
+            if divisor == 0 { fail issue(n.line, "zero dimension divisor") }
+            result = result / divisor
+        }
+    } else {
+        result = std.num.parse_u64(text) catch { _ => fail issue(n.line, "unsupported dimension expression", .Unsupported) }
+    }
+    if result == 0 || result > MAX_SIDE { fail issue(n.line, "dimension outside 1..4096", .Limit) }
+    result
+}
+
+priv fn isf_target(j: IsfIndex, id: u64, last: bool, mut names: Map<str, bool>) -> Option<str> fails { IsfIssue } {
+    let line = j.nodes[id].line
+    if isf_member(j, id, "TARGET") is .Some(field) {
+        if last { fail issue(line, "named final output is unsupported", .Unsupported) }
+        return .Some(isf_identifier(j, field, mut names)?)
+    }
+    if !last { fail issue(line, "intermediate pass needs TARGET") }
+    if !j.nodes[id].children.is_empty() { fail issue(line, "custom final output is unsupported", .Unsupported) }
+    .None
+}
+
+priv fn isf_passes(j: IsfIndex, root: u64, width: u64, height: u64, mut names: Map<str, bool>) -> (Vec<IsfPass>, u64) fails { IsfIssue } {
+    let passes: Vec<IsfPass> = []
+    let .Some(list) = isf_member(j, root, "PASSES") else {
+        passes.push(IsfPass { line: j.nodes[root].line, target: .None, width, height, persistent: false, floating: false })
+        return (passes, width * height * 4)
+    }
+    let entries = isf_array(j, list, 16)?
+    if entries.is_empty() { fail issue(j.nodes[list].line, "PASSES needs an output") }
+    let bytes: u64 = 0
+    for i in 0..entries.len() {
+        let id = entries[i]
+        let line = j.nodes[id].line
+        isf_fields(j, id, ["TARGET", "WIDTH", "HEIGHT", "FLOAT", "PERSISTENT"])?
+        let target = isf_target(j, id, i + 1 == entries.len(), mut names)?
+        let w = isf_axis(j, id, "WIDTH", width, height)?
+        let h = isf_axis(j, id, "HEIGHT", width, height)?
+        let persistent = if isf_member(j, id, "PERSISTENT") is .Some(field) { isf_flag(j, field)? } else { false }
+        let floating = if isf_member(j, id, "FLOAT") is .Some(field) { isf_flag(j, field)? } else { false }
+        // Budget RGBA32F at 16 bytes per pixel, two surfaces for feedback.
+        bytes += w * h * (if floating { 16 } else { 4 }) * (if persistent { 2 } else { 1 })
+        if bytes > ISF_TARGET_BYTES { fail issue(line, "pass targets exceed 128 MiB", .Limit) }
+        passes.push(IsfPass { line, target, width: w, height: h, persistent, floating })
+    }
+    for i in 0..passes.len() {
+        for k in 0..passes.len() {
+            if k < i { passes[i].current.push(k) } else if passes[k].persistent { passes[i].previous.push(k) }
+        }
+    }
+    (passes, bytes)
+}

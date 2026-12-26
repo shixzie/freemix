@@ -1,0 +1,105 @@
+namespace freemix_fx_host
+
+/// The C library, and calls to addresses that `dlsym` or `eglGetProcAddress` gave for a name.
+/// Every pointer is a 64-bit word. FFGL's `FFMixed` is a union of a 32-bit number and a pointer: one word too.
+pub extern service FxSys {
+    priv fn fx_memory(count: u64, size: u64) -> u64 = "calloc";
+    priv fn fx_put(to: u64, @ptr from: [u8], count: u64) -> u64 = "memcpy";
+    priv fn fx_get(@ptr mut out: [u8], from: u64, count: u64) -> u64 = "memmove";
+    priv fn fx_length(at: u64, most: u64) -> u64 = "strnlen";
+    priv fn fx_read(fd: i32, to: u64, count: u64) -> i64 = "read";
+    priv fn fx_write(fd: i32, from: u64, count: u64) -> i64 = "write";
+    priv fn fx_twin(fd: i32) -> i32 = "dup";
+    priv fn fx_onto(fd: i32, place: i32) -> i32 = "dup2";
+    priv fn fx_file(path: u64, flags: i32) -> i32 = "open";
+
+    /// memcpy between two addresses, by its own address.
+    @indirect priv fn fx_copy(code: u64, to: u64, from: u64, count: u64) -> u64;
+
+    @indirect priv fn egl_display(code: u64, platform: u32, native: u64, attributes: u64) -> u64;
+    @indirect priv fn egl_start(code: u64, display: u64, major: u64, minor: u64) -> u32;
+    @indirect priv fn egl_api(code: u64, api: u32) -> u32;
+    @indirect priv fn egl_context(code: u64, display: u64, config: u64, share: u64, attributes: u64) -> u64;
+    @indirect priv fn egl_current(code: u64, display: u64, draw: u64, read: u64, context: u64) -> u32;
+    @indirect priv fn egl_find(code: u64, name: u64) -> u64;
+
+    @indirect priv fn gl_names(code: u64, count: i32, at: u64);
+    @indirect priv fn gl_two(code: u64, target: u32, name: u32);
+    @indirect priv fn gl_one(code: u64, name: u32);
+    @indirect priv fn gl_is(code: u64, name: u32) -> u32;
+    @indirect priv fn gl_image(code: u64, target: u32, level: i32, inside: i32, width: i32, height: i32, border: i32, format: u32, kind: u32, pixels: u64);
+    @indirect priv fn gl_set(code: u64, target: u32, name: u32, value: i32);
+    @indirect priv fn gl_store(code: u64, name: u32, value: i32);
+    @indirect priv fn gl_attach(code: u64, target: u32, place: u32, kind: u32, texture: u32, level: i32);
+    @indirect priv fn gl_view(code: u64, x: i32, y: i32, width: i32, height: i32);
+    @indirect priv fn gl_mask(code: u64, r: u32, g: u32, b: u32, a: u32);
+    @indirect priv fn gl_colour(code: u64, r: f32, g: f32, b: f32, a: f32);
+    @indirect priv fn gl_read(code: u64, x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, out: u64);
+    @indirect priv fn gl_text(code: u64, name: u32) -> u64;
+    /// glGetError and glewInit.
+    @indirect priv fn gl_plain(code: u64) -> u32;
+
+    /// `FFMixed plugMain(FFUInt32, FFMixed, FFInstanceID)`.
+    @indirect priv fn ff_main(code: u64, function: u32, value: u64, instance: u64) -> u64;
+}
+
+@derive(Show)
+pub struct Stuck { what: str, code: u8 = freemix.effects.EXIT_LOAD }
+
+/// A piece of C memory that is used again for every call.
+@derive(Copy)
+pub struct Scratch { at: u64, used: u64 = 0 }
+
+priv const SCRATCH_BYTES: u64 = 65_536
+
+priv fn memory(count: u64) -> u64 needs { FxSys } fails { Stuck } {
+    let at = FxSys.fx_memory(count, 1)
+    if at == 0 { fail Stuck { what: "no memory for ${count} bytes", code: 23 } }
+    at
+}
+
+pub fn Scratch.put(mut s: Scratch, bytes: [u8]) -> u64 needs { FxSys } fails { Stuck } {
+    let long = (bytes.len() + 15) / 8 * 8
+    if s.used + long > SCRATCH_BYTES { fail Stuck { what: "a call needs too much memory" } }
+    let at = s.at + s.used
+    s.used += long
+    let _ = FxSys.fx_put(at, bytes, bytes.len())
+    at
+}
+
+/// A C text.
+pub fn Scratch.text(mut s: Scratch, text: str) -> u64 needs { FxSys } fails { Stuck } {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(std.bytes.of_str(text))
+    bytes.push(0)
+    s.put(bytes)?
+}
+
+pub fn Scratch.words(mut s: Scratch, words: [u32]) -> u64 needs { FxSys } fails { Stuck } {
+    let out: Vec<u8> = []
+    for word in words { out.push_u32_le(word) }
+    s.put(out)?
+}
+
+priv fn told(at: u64, most: u64) -> str needs { FxSys } {
+    if at == 0 { return "" }
+    let count = FxSys.fx_length(at, most)
+    if count == 0 { return "" }
+    let out: Vec<u8> = Vec.zeroed_u8(count)
+    let _ = FxSys.fx_get(mut out, at, count)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn load(path: str) -> freemix.dynlib.Library needs { freemix.dynlib.Loader } fails { Stuck } {
+    provide { std.mem.Arena } {
+        let file = std.ffi.CStr.from_str(path) catch { _ => fail Stuck { what: "invalid library path" } }
+        freemix.dynlib.load(file) catch { why => fail Stuck { what: std.text.show(why) } }
+    }
+}
+
+priv fn symbol(image: freemix.dynlib.Library, name: str) -> u64 needs { freemix.dynlib.Loader } fails { Stuck } {
+    provide { std.mem.Arena } {
+        let key = std.ffi.CStr.from_str(name) catch { _ => fail Stuck { what: "invalid symbol" } }
+        image.address(key) catch { _ => fail Stuck { what: "it has no ${name}" } }
+    }
+}
