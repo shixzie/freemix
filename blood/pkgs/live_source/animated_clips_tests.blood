@@ -1,15 +1,17 @@
 namespace freemix.live_source
 
-// Four numbered pictures. The upper strip is transparent, the lower one
+// Numbered pictures. The upper strip is transparent, the lower one
 // is translucent red (above GIF's binary alpha threshold). Leave the middle opaque.
-priv fn write_animation(path: str, codec: str) -> bool needs { freemix.process.Processes }
+priv fn write_animation(path: str, codec: str, extended: bool = false) -> bool needs { freemix.process.Processes }
     fails { freemix.process.ProcError } {
     let bars = "255*mod(floor(N/pow(2,floor(X/8))),2)"
-    let pixels = "geq=r='if(gte(Y,48),255,${bars})':g='${bars}':b='${bars}':a='if(lt(Y,16),0,if(gte(Y,48),160,255))'"
-    let timing = "setpts='if(eq(N,0),0,if(eq(N,1),2,N+3))'"
+    let other = "if(gte(Y,48),0,${bars})"
+    let pixels = "geq=r='if(gte(Y,48),255,${bars})':g='${other}':b='${other}':a='if(lt(Y,16),0,if(gte(Y,48),160,255))'"
+    let timing = if extended { "setpts='N+2*gt(N,150)'" } else { "setpts='if(eq(N,0),0,if(eq(N,1),2,N+3))'" }
+    let count: u64 = if extended { 180 } else { 4 }
     let palette = if codec == "gif" { ",split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=none" } else { "" }
     run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
-        "nullsrc=64x64:r=25,trim=end_frame=4,format=gbrap,${pixels},format=rgba,${timing}${palette}",
+        "nullsrc=64x64:r=25,trim=end_frame=${count},format=gbrap,${pixels},format=rgba,${timing}${palette}",
         "-fps_mode", "passthrough", "-c:v", codec.clone(), "-threads", "1", "-f", codec.clone(), path.clone()])?
 }
 
@@ -88,6 +90,19 @@ priv fn animation_test(codec: str)
     assert animation_run(looped, codec, 0, 5, false)? == want
     assert Sources.status(looped)?.duration_ms == .Some(200)
     Sources.close(looped)?
+    // The held picture at six seconds lasts three ticks. Both seeks must
+    // start decoding away from the file origin, even with five seconds of lead.
+    let long_path = std.path.join(std.test.TempDir.path(dir), "long.${codec}")
+    assert write_animation(long_path, codec, true)?
+    spec.input = clips([long_path], false)
+    let reader = Sources.open(spec)?
+    for tick in [164u64, 152u64] {
+        Sources.seek(reader, 0, tick * 40)?
+        let expected: Vec<u64> = []
+        for i in tick..182 { expected.push(i - 2) }
+        assert animation_run(reader, codec, tick, expected.len(), true)? == expected
+    }
+    Sources.close(reader)?
 }
 
 test "animated clips: GIF delays, binary transparency, seek and loop" {

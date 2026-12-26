@@ -427,9 +427,9 @@ priv fn seek_rules(mut out: Streams, line: str) {
     out.unindexed = line.starts_with("format_name=mpeg")
     out.flash = line == "format_name=flv"
     out.avi = line == "format_name=avi"
-    // Empty AVI picture slots and variable APNG delays can leave a picture
+    // Empty AVI slots and variable GIF or APNG delays can leave a picture
     // standing across a cut even when both reported frame rates agree.
-    if out.avi || line == "format_name=apng" { out.uneven = true }
+    if out.avi || line == "format_name=apng" || line == "format_name=gif" { out.uneven = true }
 }
 
 priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {

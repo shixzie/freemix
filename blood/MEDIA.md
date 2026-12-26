@@ -33,7 +33,7 @@ and recordings split across files still need device testing.
 
 AVI files with MP3 can hold the first picture for more than one frame.
 Playback follows the file timestamps, including when seeking into that
-hold. AVI and APNG seeks may decode up to five seconds of earlier material.
+hold. AVI, GIF and APNG seeks may decode up to five seconds of earlier material.
 Allow time for this before a live cut.
 
 On a deep canvas, the source preserves explicit Rec.709, sRGB, linear and

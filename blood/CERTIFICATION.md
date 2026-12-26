@@ -403,8 +403,10 @@ FM_REQUIRE_FFMPEG=1 blood test --db "$DB/store" pkgs/live_source --engine native
 For GIF and APNG, run the same command with `-k 'animated clips:'` as
 the only filter. At 25 fps the four source pictures last 2, 3, 1 and 1
 frames. The test seeks inside the second picture and checks two trimmed
-loops, including GIF transparency and APNG straight alpha. The fixture
-lasts 280 ms. Seeks beyond the five-second preroll remain unverified.
+loops, including GIF transparency and APNG straight alpha. A second clip
+lasts 7.28 seconds. Seek to 6.56 s, then back to 6.08 s: picture 150
+must still be on screen for the last of its three ticks. Both seeks
+exercise the five-second preroll limit.
 
 The FreeMix recording test separately passed for H.264 and HEVC on that Mac. It wrote MP4 through the live sink, decoded all 45 pictures in each file, checked the flash at frame 30 and compared the sound onset within 480 samples at 48 kHz. To require both encoders:
 
