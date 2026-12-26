@@ -1,0 +1,142 @@
+namespace freemix.guest
+
+test "camera: a show takes its rate up to thirty and shares the remainder after HTTPS" {
+    for (n, d, step) in [(24u64, 1u64, 41_667u64), (25, 1, 40_000), (30_000, 1_001, 33_367), (50, 1, 33_334), (60_000, 1_001, 33_334)] {
+        assert camera_share(std.num.max(camera_step(n, d), camera_step(30, 1)), 0, 1) == step
+    }
+    assert camera_share(33_334, 0, 8) == camera_step(CAMERA_TOTAL, 8)
+    assert camera_share(33_334, 4, 4) == camera_step(CAMERA_TOTAL - 48, 4)
+}
+
+test "camera: thirty with jitter, no credit after silence or on a burst" {
+    let step = camera_step(30, 1)
+    let due: u64 = 0
+    let taken: u64 = 0
+    for i in 0..1800 {
+        let now = i * 1_000_000 / 30 + (if i % 2 == 0 { 10_000 } else { 0 })
+        if !camera_due(now, due, step) { continue }
+        due = camera_next(now, due, step)
+        taken += 1
+    }
+    assert taken >= 1680 && taken <= 1800
+    for _ in 0..20 {
+        if camera_due(65_000_000, due, step) { due = camera_next(65_000_000, due, step) }
+    }
+    assert due == 65_000_000 + step
+}
+
+test "camera: empty RTC requests have their own limit and a late photo loses its permission" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        let g = MediaLinks.lines()[0].generation
+        let stamp = MediaStamp { seq: 1, term: 1, rtc: true }
+        let _ = MediaLinks.receive_picture(key, stamp, [])?
+        stamp.seq = 2
+        assert (try MediaLinks.receive_picture(key, stamp, [])) is .Err(.RateLimited)
+        let _ = MediaLinks.receive_picture(key, stamp, ml_jpeg(64, 36))?
+        assert MediaLinks.take_photo(link.guest, g).is_some()
+        stamp.seq = 3
+        let _ = MediaLinks.receive_picture(key, stamp, ml_jpeg(64, 36))?
+        assert MediaLinks.take_photo(link.guest, g).is_none()
+        assert mc_allow(lobby, link.guest, true, false)
+        lt_wait(250)
+        stamp.seq = 4
+        let _ = MediaLinks.receive_picture(key, stamp, [])?
+        MediaLinks.camera_tick(30, 1)
+        assert MediaLinks.take_photo(link.guest, g).is_none()
+    } } }
+}
+
+priv fn camera_rig() -> MediaCore fails { LobbyRefusal } {
+    let s = media_core()
+    for i in 1..=8 {
+        let m = LobbyMedia { guest: GuestId { value: i }, slot: GuestSlot { number: i.to_u8() }, epoch: 1, generation: 1, audio_in: false, video_in: true,
+            return_video: .Program, return_audio: .Master, talkback: .On, audio_term: 1, video_term: 1, return_audio_term: 1, return_video_term: 1 }
+        media_add(mut s, m, "camera-${i}", 0)?
+    }
+    move s
+}
+
+test "camera: eight competing and mixed callers, oldest first even through churn" {
+    for web in [0u64, 4] {
+        let s = camera_rig()?
+        for i in 0..8 { s.rows[i].rtc = i >= web }
+        let last = Vec.filled(8, 0u64)
+        let total: u64 = 0
+        for tick in 0..3000 {
+            let now = tick * 2_000
+            let active = if tick < 2000 { 8 } else { 1 + (tick / 100) % 8 }
+            for i in 0..8 {
+                s.rows[i].media.video_in = i < active
+                if tick % 8 == 0 { s.rows[i].photo = .Some([1u8].to_vec()) }
+            }
+            camera_dispatch(mut s, now)
+            for i in 0..8 {
+                if !s.rows[i].camera.ready { continue }
+                assert tick >= 2000 || now - last[i] <= 166_668
+                last[i] = now
+                s.rows[i].camera.ready = false
+                s.rows[i].photo = .None
+                total += 1
+            }
+            assert total * 1_000_000 <= now * CAMERA_TOTAL + 1_500_000
+            if tick == 1999 {
+                for i in 0..8 {
+                    let expected = if i < web { 12 } else { (CAMERA_TOTAL - web * 12) / (8 - web) }
+                    assert s.rows[i].pictures + 4 >= expected * 4 && s.rows[i].pictures <= expected * 4 + 1
+                }
+            }
+        }
+    }
+}
+
+/// If a picture at t has index i, every window ending there must satisfy
+/// i - j <= (t - t_j) / period + 0.5. Keep the largest t_j - j * period.
+priv fn camera_envelope(source: u64, step: u64) needs { std.test.Asserts } {
+    let due: u64 = 0
+    let count: u64 = 0
+    let high: i64 = 0
+    for n in 0..source * 60 {
+        let now = n * 1_000_000 / source
+        if !camera_due(now, due, step) { continue }
+        let offset = now.to_i64() - (count * step).to_i64()
+        high = std.num.max(high, offset)
+        assert high - offset <= (step / 2).to_i64()
+        due = camera_next(now, due, step)
+        count += 1
+    }
+    assert count > 0
+}
+
+test "camera: the rate holds in every window for sixty seconds" {
+    for source in [24u64, 25, 30, 40, 50, 60, 120] {
+        for step in [33_334u64, 33_367, 40_000, 41_667, 83_334] { camera_envelope(source, step) }
+    }
+}
+
+test "camera: RTC intake is guarded separately from HTTPS and empty calls" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        let g = MediaLinks.lines()[0].generation
+        MediaLinks.camera_tick(25, 1)
+        assert MediaLinks.camera_interval_us() == 40_000
+        for seq in 1..=20 {
+            let stamp = MediaStamp { seq, term: 1, rtc: true }
+            let result = try MediaLinks.receive_picture(key, stamp, ml_jpeg(64 + seq, 36))
+            if seq <= 8 { assert result.is_ok() } else { assert result is .Err(.RateLimited) }
+        }
+        assert MediaLinks.take_photo(link.guest, g) == .Some(ml_jpeg(72, 36))
+        assert MediaLinks.take_photo(link.guest, g).is_none()
+        for seq in 21..=26 { assert ml_picture(key, seq, []).is_none() }
+        assert ml_picture(key, 27, []) == .Some(.RateLimited)
+        for seq in 27..=30 {
+            let stamp = MediaStamp { seq, term: 1, rtc: true }
+            let _ = MediaLinks.receive_picture(key, stamp, [])?
+            lt_wait(250)
+        }
+        let rows = MediaLinks.status(lobby_operator_grants())?
+        assert rows[0].pictures == 1
+    } } }
+}

@@ -112,6 +112,8 @@ pub struct PictureShape {
     pub height: u64
     /// Pictures beyond this many in a second are left out.
     pub rate: u64
+    /// The show clock at connection, for cameras. Zero keeps the other feeds unchanged.
+    pub interval_us: u64 = 0
 }
 
 pub struct PictureIn {
@@ -141,7 +143,11 @@ pub fn PictureIn.new(codec: freemix.network.WebrtcCodecName, shape: PictureShape
         fail freemix.network.RtpError.BadField
     }
     // A guest changes its size with its bitrate, so every picture is fitted anew.
-    let fit = "select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,0.9/${shape.rate}),scale=${shape.width}:${shape.height}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+    // FFmpeg register 0 holds the next due timestamp. Pauses earn no credit.
+    let select = if shape.interval_us > 0 {
+        "if(gte(t+${shape.interval_us}/2000000\\,ld(0))\\,st(0\\,max(t\\,ld(0))+${shape.interval_us}/1000000)\\,0)"
+    } else { "isnan(prev_selected_t)+gte(t-prev_selected_t\\,0.9/${shape.rate})" }
+    let fit = "select=${select},scale=${shape.width}:${shape.height}:force_original_aspect_ratio=decrease:force_divisible_by=2"
     let args: Vec<str> = [
         "-probesize", "32", "-analyzeduration", "0", "-flags", "low_delay", "-threads", "1",
         "-c:v", if codec == .H264 { "h264" } else { "vp8" }, "-f", "ivf", "-i", "pipe:0", "-an", "-fps_mode", "passthrough", "-vf",

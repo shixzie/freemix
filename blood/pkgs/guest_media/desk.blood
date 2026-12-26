@@ -15,8 +15,8 @@
 namespace freemix.guest_media
 
 priv const SOUND_EVERY_MS: u64 = 30
-/// `MediaLinks` takes six pictures in 500 ms.
-priv const PICTURE_EVERY_MS: u64 = 90
+/// No picture to deliver: check in four times a second.
+priv const EMPTY_PICTURE_MS: u64 = 250
 /// After a permission changed: packets sent before may still be on their way this long.
 priv const LATE_PACKETS_MS: u64 = 250
 /// The page beats four times a second. After this much silence the page is told, and connects anew; and the link is no longer kept
@@ -169,7 +169,7 @@ priv fn rtc_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_0
 /// The guest's pictures as JPEG, in the size the page's own path has. The return comes from `GuestReturns`.
 priv fn rtc_media() -> CallMedia {
     CallMedia {
-        picture: PictureShape { form: .Jpeg, width: 640, height: 640, rate: 12 }, feed: .Shared,
+        picture: PictureShape { form: .Jpeg, width: 640, height: 640, rate: 30 }, feed: .Shared,
         // Not used with it.
         quality: PictureQuality { width: 1280, height: 720, bitrate_bps: 1_500_000 },
     }
@@ -205,7 +205,9 @@ pub layer GuestRtc.Live: GuestRtc needs { freemix.guest.MediaLinks, freemix.gues
             audio_direction: .SendRecv, video_direction: .SendRecv, max_video_bitrate_bps: freemix.network.WEBRTC_MAX_VIDEO_BITRATE_BPS,
             unix_ms_at_zero: std.sys.Clock.wall().ns.to_u64() / 1_000_000 - now,
         }
-        let call = GuestCall.accept(offer, config, rtc_media(), secrets, move identity, move entropy, now) catch { _ => fail freemix.guest.LobbyRefusal.Malformed }
+        let settings = rtc_media()
+        settings.picture.interval_us = freemix.guest.MediaLinks.camera_interval_us()
+        let call = GuestCall.accept(offer, config, settings, secrets, move identity, move entropy, now) catch { _ => fail freemix.guest.LobbyRefusal.Malformed }
         let answer = call.answer()
         let back: Vec<ReturnSeat> = if call.takes() is .Some(codec) { [ReturnSeat.new(codec)] } else { [] }
         rtc_mark(state, digest, false, false)
@@ -379,16 +381,22 @@ priv fn seat_step(mut s: RtcSeat, now_ms: u64, mut sends: Vec<freemix.network.We
         }
     }
     for v in s.call.voice() { s.voice.push(v) }
+    seat_camera(mut s, here, turn, now_ms)
+}
+
+priv fn seat_camera(mut s: RtcSeat, here: bool, turn: u64, now_ms: u64) -> bool
+    needs { freemix.guest.MediaLinks, freemix.process.Processes } {
     for p in s.call.pictures() { if p.len() <= freemix.guest.MAX_MEDIA_JPEG { s.photo = .Some(p.clone()) } }
-    if here && s.call.connected() && now_ms >= s.picture_ms {
-        s.picture_ms = now_ms + PICTURE_EVERY_MS
+    if here && s.call.connected() && (s.photo.is_some() || now_ms >= s.picture_ms) {
+        s.picture_ms = now_ms + EMPTY_PICTURE_MS
         let photo = s.photo.take() ?? []
-        let stamp = freemix.guest.MediaStamp { seq: turn, term: s.media.video_term }
+        let stamp = freemix.guest.MediaStamp { seq: turn, term: s.media.video_term, rtc: true }
         match (try freemix.guest.MediaLinks.receive_picture(s.token, stamp, photo)) {
             .Ok(back) => {
                 seat_follow(mut s, back.media, now_ms)
             }
-            .Err(e) => if e != .RateLimited && e != .Malformed { return false }
+            .Err(.RateLimited) => if !photo.is_empty() { s.photo = .Some(move photo) }
+            .Err(e) => if e != .Malformed { return false }
         }
     }
     true
@@ -590,6 +598,7 @@ pub fn guest_rtc_serve(move fd: std.os.Fd, at: freemix.network.WebrtcHostAddress
             known = more
         }
         let due = if mode is .Child { room.step(now) } else { room_step(mut room, now, mode) }
+        freemix.guest.MediaLinks.camera_tick(0, 0)
         sends.append_cloned(due)
         // On one network nothing has to be opened.
         if ways.outside() {

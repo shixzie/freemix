@@ -111,6 +111,10 @@ priv struct MediaRow {
     picture_seq: u64 = 0
     sound_limit: GuestRateLimiter
     picture_limit: GuestRateLimiter
+    camera: CameraTurn
+    rtc_limit: GuestRateLimiter
+    rtc: bool = false
+    empty_ms: u64 = 0
     credit: u64 = MAX_MEDIA_SAMPLES
     credit_ms: u64
     voice: Vec<f32> = []
@@ -134,6 +138,8 @@ priv struct MediaRow {
 }
 
 priv struct MediaCore {
+    due_us: u64 = 0
+    show_us: u64 = 33_334
     rows: Vec<MediaRow> = []
     /// Whose voices are in the returns given so far.
     voices: Vec<MediaVoice> = []
@@ -200,7 +206,7 @@ priv fn media_apply(mut row: MediaRow, now: LobbyMedia) {
     if now.audio_term < old.audio_term || now.video_term < old.video_term || now.return_audio_term < old.return_audio_term
         || now.return_video_term < old.return_video_term || now.share_term < old.share_term { return }
     if !now.audio_in || now.audio_term != old.audio_term { media_quiet(mut row) }
-    if !now.video_in || now.video_term != old.video_term { row.photo = .None }
+    if !now.video_in || now.video_term != old.video_term { row.photo = .None; row.camera.ready = false }
     if now.share_in is .None || now.share_term != old.share_term { row.share = .None }
     if now.return_audio_term != old.return_audio_term { media_cut(mut row) }
     if now.return_video_term != old.return_video_term { row.screen = [] }
@@ -213,11 +219,12 @@ priv fn media_add(mut s: MediaCore, media: LobbyMedia, token: str, now: u64) fai
     s.rows.retain { r => r.media.guest != guest }
     if s.rows.len() >= MAX_GUEST_SESSIONS { fail LobbyRefusal.Full }
     let sound_limit = GuestRateLimiter.new(100, 4) catch { e => fail LobbyRefusal.Domain(e) }
+    let guard = GuestRateLimiter.new(250, 8) catch { e => fail LobbyRefusal.Domain(e) }
     let picture_limit = GuestRateLimiter.new(500, 6) catch { e => fail LobbyRefusal.Domain(e) }
     let share_limit = GuestRateLimiter.new(500, 4) catch { e => fail LobbyRefusal.Domain(e) }
     s.rows.push(MediaRow {
         media, host_audio: media.audio_term, host_back: media.return_audio_term, digest: std.crypto.sha256(token), seen_ms: now,
-        credit_ms: now, sound_limit, picture_limit, share_limit,
+        credit_ms: now, sound_limit, picture_limit, share_limit, rtc_limit: guard, camera: CameraTurn { guard, due_us: now * 1000 },
     })
 }
 
@@ -263,16 +270,24 @@ priv fn media_sound(mut row: MediaRow, seq: u64, term: Option<u64>, samples: [f3
     MediaSound { media: row.media, first_frame, samples: move back, mark: row.mark }
 }
 
-priv fn media_picture(mut row: MediaRow, seq: u64, term: Option<u64>, jpeg: [u8], now: u64) -> MediaPicture fails { LobbyRefusal } {
+priv fn camera_limit(mut row: MediaRow, rtc: bool, empty: bool, now: u64) -> bool {
+    if !rtc { return row.picture_limit.try_acquire(now) }
+    if !empty { return row.rtc_limit.try_acquire(now) }
+    if now < row.empty_ms { return false }
+    row.empty_ms = now + 250
+    true
+}
+
+priv fn media_picture(mut row: MediaRow, rtc: bool, seq: u64, term: Option<u64>, jpeg: [u8], now: u64) -> MediaPicture fails { LobbyRefusal } {
     if seq <= row.picture_seq { fail LobbyRefusal.Malformed }
-    if !row.picture_limit.try_acquire(now) { fail LobbyRefusal.RateLimited }
+    if !camera_limit(mut row, rtc, jpeg.is_empty(), now) { fail LobbyRefusal.RateLimited }
     if !jpeg.is_empty() {
         if !row.media.video_in || (term ?? row.media.video_term) != row.media.video_term { row.refused += 1 }
         else {
             if media_jpeg_size(jpeg).is_none() { fail LobbyRefusal.Malformed }
             // A picture nobody took yet is out of date.
             row.photo = .Some(jpeg.to_vec())
-            row.pictures += 1
+            row.rtc = rtc
         }
     }
     row.picture_seq = seq
@@ -368,6 +383,9 @@ pub shareable service MediaLinks default MediaLinks.Off {
     fn take_voice(guest: GuestId, generation: u64, frames: u64) -> Vec<f32>
     /// The newest picture, a checked JPEG header with unchecked content.
     fn take_photo(guest: GuestId, generation: u64) -> Option<Vec<u8>>
+    /// A show tick supplies its rate. The RTC worker also runs this between ticks.
+    fn camera_tick(num: u64, den: u64)
+    fn camera_interval_us() -> u64
     /// The same for the shared screen. `media_share_size` checked it.
     fn take_share(guest: GuestId, generation: u64) -> Option<Vec<u8>>
     /// Interleaved stereo at 48 kHz, already without the guest's own voice.
@@ -399,6 +417,8 @@ pub layer MediaLinks.Off: MediaLinks {
     fn lines() -> Vec<LobbyMedia> { [] }
     fn renewed(_guest: GuestId, _generation: u64) -> MediaRenewed { MediaRenewed { voice: true, back: true } }
     fn take_voice(_guest: GuestId, _generation: u64, _frames: u64) -> Vec<f32> { [] }
+    fn camera_interval_us() -> u64 { 33_334 }
+    fn camera_tick(_num: u64, _den: u64) {}
     fn take_photo(_guest: GuestId, _generation: u64) -> Option<Vec<u8>> { .None }
     fn take_share(_guest: GuestId, _generation: u64) -> Option<Vec<u8>> { .None }
     fn give_sound(_guest: GuestId, _generation: u64, _term: u64, _samples: Vec<f32>) -> bool { false }
@@ -485,6 +505,7 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         let now = lobby_now()
         state.with { mut s =>
             let i = media_need(s, guest, generation)?
+            camera_dispatch(mut s, now * 1000)
             media_sound(mut s.rows[i], stamp.seq, .Some(stamp.term), samples, now)?
         }
     }
@@ -494,7 +515,9 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         let now = lobby_now()
         state.with { mut s =>
             let i = media_need(s, guest, generation)?
-            media_picture(mut s.rows[i], stamp.seq, .Some(stamp.term), jpeg, now)?
+            let answer = media_picture(mut s.rows[i], stamp.rtc, stamp.seq, .Some(stamp.term), jpeg, now)?
+            camera_dispatch(mut s, now * 1000)
+            move answer
         }
     }
 
@@ -515,7 +538,9 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         let now = lobby_now()
         state.with { mut s =>
             let i = media_need(s, guest, generation)?
-            media_picture(mut s.rows[i], seq, .None, jpeg, now)?
+            let answer = media_picture(mut s.rows[i], false, seq, .None, jpeg, now)?
+            camera_dispatch(mut s, now * 1000)
+            move answer
         }
     }
 
@@ -594,10 +619,22 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         }
     }
 
+    fn camera_interval_us() -> u64 { state.with { s => s.show_us } }
+    fn camera_tick(num: u64, den: u64) {
+        let now = std.sys.Clock.now() / 1000
+        state.with { mut s =>
+            if num > 0 && den > 0 { s.show_us = std.num.max(camera_step(CAMERA_MAX, 1), camera_step(num, den)) }
+            camera_dispatch(mut s, now)
+        }
+    }
+
     fn take_photo(guest: GuestId, generation: u64) -> Option<Vec<u8>> {
         if !media_allowed(state, guest, generation) { return .None }
         state.with { mut s =>
-            if media_row(s, guest, generation) is .Some(i) { s.rows[i].photo.take() } else { .None }
+            if media_row(s, guest, generation) is .Some(i) && s.rows[i].camera.ready {
+                s.rows[i].camera.ready = false
+                s.rows[i].photo.take()
+            } else { .None }
         }
     }
 

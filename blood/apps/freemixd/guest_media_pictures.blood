@@ -421,6 +421,7 @@ priv fn place_guest_pictures(mut g: GuestPictures, bound: [freemix.guest.GuestRe
 priv fn guest_pictures_in(mut g: GuestPictures, t: Talkback, show: freemix.engine.ShowState, format: freemix.types.VideoFormat,
     mut frames: Vec<freemix.render.SourceFrame>, now_ms: u64) needs { freemix.guest.MediaLinks, GuestPictureQueue } {
     let lines = freemix.guest.MediaLinks.lines()
+    freemix.guest.MediaLinks.camera_tick(format.rate.num, format.rate.den)
     collect_guest_pictures(mut g, lines, format, now_ms)
     place_guest_pictures(mut g, t.desk.lines(), show, mut frames)
 }

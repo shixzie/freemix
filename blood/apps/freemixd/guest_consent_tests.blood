@@ -129,6 +129,7 @@ test "guest consent: a picture at the worker or in the show does not outlive an 
         for round in 0..2 {
             // One is shown, and the next is being decoded.
             for _ in 0..2 {
+                gm_wait(90)
                 seq += 1
                 let _ = freemix.guest.MediaLinks.picture(key, seq, gm_jpeg(200)?)?
                 gx_tick(mut g, 0)

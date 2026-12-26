@@ -1,0 +1,59 @@
+namespace freemix.guest
+
+/// The shared budget survives a replacement of any or all connections.
+priv const CAMERA_TOTAL: u64 = 96
+priv const CAMERA_WEB: u64 = 12
+priv const CAMERA_MAX: u64 = 30
+
+/// Microseconds, rounded up. The half-period tolerance is spent only once:
+/// an early picture advances the previous deadline, a late one starts afresh.
+priv fn camera_step(num: u64, den: u64) -> u64 { (1_000_000 * den + num - 1) / num }
+priv fn camera_due(now: u64, due: u64, step: u64) -> bool { now + step / 2 >= due }
+priv fn camera_next(now: u64, due: u64, step: u64) -> u64 { std.num.max(now, due) + step }
+
+priv fn camera_share(show: u64, web: u64, rtc: u64) -> u64 {
+    if rtc == 0 { return show }
+    let available = CAMERA_TOTAL.saturating_sub(CAMERA_WEB * web)
+    std.num.max(show, camera_step(std.num.max(1, available), rtc))
+}
+
+priv fn camera_period(s: MediaCore) -> u64 {
+    let web: u64 = 0
+    let rtc: u64 = 0
+    for row in s.rows {
+        if !row.media.video_in { continue }
+        if row.rtc { rtc += 1 } else { web += 1 }
+    }
+    camera_share(s.show_us, web, rtc)
+}
+
+/// There is just one JPEG per row. Until it wins a turn a newer arrival can
+/// replace it. The assigned turn then belongs to the newest image, once.
+priv fn camera_dispatch(mut s: MediaCore, now: u64) {
+    let step = camera_step(CAMERA_TOTAL, 1)
+    if !camera_due(now, s.due_us, step) { return }
+    let rtc = camera_period(s)
+    let web = std.num.max(s.show_us, camera_step(CAMERA_WEB, 1))
+    let best: Option<u64> = .None
+    for i in 0..s.rows.len() {
+        if s.rows[i].camera.ready || s.rows[i].photo.is_none() || !s.rows[i].media.video_in { continue }
+        let due = s.rows[i].camera.due_us
+        let span = if s.rows[i].rtc { rtc } else { web }
+        if !camera_due(now, due, span) || !s.rows[i].camera.guard.allows(now / 1000) { continue }
+        if best is .Some(j) && s.rows[j].camera.due_us <= due { continue }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return }
+    let span = if s.rows[i].rtc { rtc } else { web }
+    s.due_us = camera_next(now, s.due_us, step)
+    s.rows[i].camera.due_us = camera_next(now, s.rows[i].camera.due_us, span)
+    let _ = s.rows[i].camera.guard.try_acquire(now / 1000)
+    s.rows[i].camera.ready = true
+    s.rows[i].pictures += 1
+}
+
+priv struct CameraTurn {
+    due_us: u64 = 0
+    ready: bool = false
+    guard: GuestRateLimiter
+}

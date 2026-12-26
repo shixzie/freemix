@@ -75,6 +75,8 @@ test "guest consent: one direction and one guest never cost another" {
         let h = MediaLinks.lines()[1].generation
         let first = MediaStamp { seq: 1, term: 1 }
         let _ = mc_send(ana_key, first, first)?
+        // Give the second guest a turn on the shared camera clock.
+        lt_wait(12)
         let _ = mc_send(bo_key, first, first)?
         assert MediaLinks.give_sound(ana.guest, g, 1, [0.5f32, 0.5].to_vec()) && MediaLinks.give_screen(ana.guest, g, 1, .Program, [7u8].to_vec())
         // Only Ana's microphone.
@@ -203,6 +205,8 @@ test "guest consent: out of terms the connection ends, and a new one starts clea
         let next = MediaLinks.open(seat, GuestLobby.ticket(link)?.token)?
         assert next.media.generation > g && next.media.audio_term == 1 && next.media.audio_in
         let first = MediaStamp { seq: 1, term: 1 }
+        // Replacing a connection cannot reset the aggregate clock.
+        lt_wait(12)
         let _ = mc_send(next.token, first, first)?
         assert mc_kept(link.guest, g)? == (false, false) && mc_kept(link.guest, next.media.generation)? == (true, true)
     } } }

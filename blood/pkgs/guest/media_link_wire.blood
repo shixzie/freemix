@@ -48,6 +48,8 @@ pub fn media_flags(media: LobbyMedia) -> u8 {
 /// The head of a request, as the page wrote it.
 @derive(Copy, Eq, Show)
 pub struct MediaStamp {
+    /// Internal only. Never read from the page.
+    pub rtc: bool = false
     pub seq: u64
     pub term: u64
     pub cut: bool = false
