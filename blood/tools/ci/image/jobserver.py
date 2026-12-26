@@ -6,6 +6,7 @@ A job starts only when the machine has the memory for it (class Admission). FM_M
 
 POST /run?slot=S&mode=check|test|build|script&pkgs=a,b&k=f1;;f2&extra=--engine%20vm   body: tar.zst of `blood/`
   -> {"job": id}
+&alone=MINUTES: the job waits until the machine is empty, then nothing else starts or is unpacked until it ends, at the latest after that many minutes.
 GET  /job/ID -> {"state": "queued|running|done", "code": n, "seconds": s, "output": "..."}
 Every request needs the X-Fm-Key header.
 """
@@ -95,6 +96,80 @@ def used_by_jobs():
     return found
 
 
+def processes():
+    """pid -> (name, job it belongs to, CPU ticks so far), for every process in this container. This server is not among them."""
+    found = {}
+    for pid in os.listdir('/proc'):
+        if pid.isdigit() and int(pid) != os.getpid():
+            try:
+                with open('/proc/%s/stat' % pid) as f:
+                    name, _, rest = f.read().partition('(')[2].rpartition(')')
+                with open('/proc/%s/environ' % pid, 'rb') as f:
+                    m = re.search(rb'(?:^|\0)FM_JOB=([0-9a-f]{32})', f.read())
+                cells = rest.split()
+                found[int(pid)] = (name, m.group(1).decode() if m else '', int(cells[11]) + int(cells[12]))
+            except (OSError, ValueError, IndexError):
+                pass   # It ended meanwhile.
+    return found
+
+
+def machine_ticks():
+    """CPU ticks of the whole machine that were used, that the provider took away, and all there were; and what this container used."""
+    with open('/proc/stat') as f:
+        t = [int(x) for x in f.readline().split()[1:9]]
+    try:
+        with open('/sys/fs/cgroup/cpu.stat') as f:
+            mine = int(f.readline().split()[1]) // 10000
+    except (OSError, ValueError, IndexError):
+        mine = 0
+    return sum(t) - t[3] - t[4] - t[7], t[7], sum(t), mine
+
+
+class Witness:
+    """Watches the machine while an exclusive job runs, for the two lines that prove, or disprove, that it was alone."""
+
+    def __init__(self, job, look=processes, ticks=machine_ticks, every=1.0):
+        self.job, self.look, self.ticks, self.every = job, look, ticks, every
+        self.others, self.stop, self.begin = {}, threading.Event(), None
+
+    def first(self):
+        before = self.look()
+        time.sleep(self.every)
+        busy = sorted(((t - before[p][2], n) for p, (n, _, t) in self.look().items() if p in before), reverse=True)
+        busy = ['%s %d%%' % (n, round(d / self.every)) for d, n in busy if d / self.every > 5]
+        with open('/proc/loadavg') as f:
+            load = ' '.join(f.read().split()[:3])
+        self.begin, self.last = self.ticks(), self.look()
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.thread.start()
+        return '[alone] start %s: load average %s; processes above 5%% CPU: %s' % (time.strftime('%H:%M:%SZ', time.gmtime()), load, ', '.join(busy[:10]) or 'none')
+
+    def sample(self):
+        now = self.look()
+        for pid, (name, job, ticks) in now.items():
+            if job != self.job:
+                old = self.last.get(pid, (name, job, 0))[2]
+                if ticks > old:
+                    self.others[(name, job)] = self.others.get((name, job), 0) + ticks - old
+        self.last = now
+
+    def watch(self):
+        while not self.stop.wait(self.every):
+            self.sample()
+
+    def end(self, seconds):
+        self.stop.set()
+        self.thread.join()
+        self.sample()
+        used, stolen, there, mine = (b - a for a, b in zip(self.begin, self.ticks()))
+        jobs = sorted({j for _, j in self.others if j})
+        seen = sorted(((t / 100, n) for (n, _), t in self.others.items() if t >= 5 * max(1, seconds) or t >= 100), reverse=True)
+        return ('[alone] end: %s; %s; outside the job container %.1f%% of the machine\'s CPU, taken by the provider %.1f%%'
+                % ('no other job ran' if not jobs else 'PROCESSES OF %d OTHER JOBS RAN' % len(jobs),
+                   'other processes: ' + ', '.join('%s %.1f CPU s' % (n, t) for t, n in seen[:10]) if seen else 'no other process used the CPU to speak of',
+                   100 * max(0, used - mine) / max(1, there), 100 * stolen / max(1, there)))
+
+
 class Admission:
     """One queue for the machine. The first in line starts when fewer than `most` jobs run, the weights of all running jobs and its own fit into
     the machine, and its weight is free now, after what running jobs may still take. A small job may pass a waiting heavy one, but not for longer
@@ -104,12 +179,36 @@ class Admission:
     def __init__(self, most, memory=meminfo, used=used_by_jobs, clock=time.time):
         self.most, self.memory, self.used, self.clock = most, memory, used, clock
         self.lock, self.line, self.running = threading.Lock(), [], {}
+        self.preparing = {}   # Jobs whose upload is being unpacked, or waits for that: name -> what is shown of it.
 
     def room(self):
         return self.memory()[0] - self.RESERVE
 
-    def lacks(self, weight, used):
+    def holder(self):
+        """The running job that has the machine for itself, if there is one."""
+        return next((j for j in self.running.values() if j.get('alone')), None)
+
+    def prepare(self, job, **about):
+        """Before anything of a job is unpacked: waits while an exclusive job holds the machine or stands in line for it, since unpacking would disturb it too."""
+        with self.lock:
+            self.preparing[job] = dict(about, job=job, weight=0, since=self.clock(), why='')
+        while True:
+            with self.lock:
+                first = self.holder() or next((e for e in self.line if e.get('alone')), None)
+                ahead = next((n for n, e in self.preparing.items() if e['why']), job)   # By order of arrival.
+                if not first and ahead == job:
+                    self.preparing[job]['why'] = ''
+                    return
+                self.preparing[job]['why'] = 'not unpacked yet: %s has or waits for the machine alone' % first['slot'] if first else 'its turn to unpack comes next'
+            time.sleep(0.5)
+
+    def lacks(self, weight, used, alone=0):
         """Why a job of this weight cannot start now, or ''."""
+        held = self.holder()
+        if held:
+            return '%s holds the machine alone, for %d s more at most' % (held['slot'], max(0, 60 * held['alone'] - (self.clock() - held['since'])))
+        if alone and (self.running or any(not e['why'] for e in self.preparing.values())):
+            return 'wants the machine alone; %d jobs run or are being unpacked' % (len(self.running) + sum(not e['why'] for e in self.preparing.values()))
         if len(self.running) >= self.most:
             return '%d jobs run, %d is the most' % (len(self.running), self.most)
         held = sum(j['weight'] for j in self.running.values())
@@ -122,6 +221,7 @@ class Admission:
 
     def enter(self, job, weight, about):
         with self.lock:
+            self.preparing.pop(job, None)
             self.line.append(dict(job=job, weight=weight, since=self.clock(), why='', **about))
 
     def step(self):
@@ -131,11 +231,12 @@ class Admission:
             used = self.used() if self.running and self.line else {}
             blocked = 0.0
             for entry in list(self.line):
-                entry['why'] = self.lacks(entry['weight'], used)
-                if not entry['why'] and blocked and (entry['weight'] > SMALL or blocked > self.PATIENCE):
+                entry['why'] = self.lacks(entry['weight'], used, entry.get('alone', 0))
+                if not entry['why'] and blocked and (entry['weight'] > SMALL or blocked > self.PATIENCE or entry.get('alone')):
                     entry['why'] = 'waits behind an earlier job'
                 if entry['why']:
-                    blocked = max(blocked, self.clock() - entry['since'], 0.001)
+                    # Nothing passes a job that waits for the machine alone, or it would wait for ever.
+                    blocked = max(blocked, self.clock() - entry['since'], 0.001, 2 * self.PATIENCE if entry.get('alone') else 0)
                     continue
                 self.line.remove(entry)
                 self.running[entry['job']] = dict(entry, since=self.clock(), peak=0)
@@ -152,6 +253,7 @@ class Admission:
 
     def leave(self, job):
         with self.lock:
+            self.preparing.pop(job, None)
             self.line = [e for e in self.line if e['job'] != job]
             return self.running.pop(job, {}).get('peak', 0)
 
@@ -169,10 +271,10 @@ class Admission:
         total, free = self.memory()
         now = self.clock()
         with self.lock:
-            tell = lambda e: dict(slot=e['slot'], what=e['what'], port=e['port'], weight_mib=e['weight'], seconds=round(now - e['since']))
-            return dict(most=self.most, memory=dict(total_mib=total, free_mib=free, room_mib=self.room(), held_mib=sum(j['weight'] for j in self.running.values())),
+            tell = lambda e: dict(slot=e['slot'], what=e['what'], port=e['port'], weight_mib=e['weight'], seconds=round(now - e['since']), alone_minutes=e.get('alone', 0))
+            return dict(features=['late', 'alone'], most=self.most, memory=dict(total_mib=total, free_mib=free, room_mib=self.room(), held_mib=sum(j['weight'] for j in self.running.values())),
                         running_jobs=[dict(tell(j), peak_mib=j['peak']) for j in self.running.values()],
-                        queue=[dict(tell(e), position=n, why=e['why']) for n, e in enumerate(self.line, 1)])
+                        queue=[dict(tell(e), position=n, why=e['why']) for n, e in enumerate(self.line + [e for e in self.preparing.values() if e['why']], 1)])
 
 
 ADMISSION = Admission(1 if os.environ.get('FM_ONE_GATE') else int(os.environ.get('FM_MOST', '3')))
@@ -231,11 +333,14 @@ def ready_cache(base, work, env):
     raise RuntimeError('the packages of package.lock cannot be had (tried twice): ' + out[-800:])
 
 
-def run(job, slot, mode, members, filters, extra, body, declared=0, port=0, asked=''):
+def run(job, slot, mode, members, filters, extra, body, declared=0, port=0, asked='', late=0, alone=0):
     with slot_lock(slot):
         base = os.path.join(ROOT, slot)
         work = os.path.join(base, 'blood')
+        what, witness = mode + ' ' + (','.join(members)[:120] or 'everything'), None
         try:
+            JOBS[job]['state'] = 'queued'
+            ADMISSION.prepare(job, slot=slot, port=port, what=what)
             os.makedirs(base, exist_ok=True)
             tarball = os.path.join(base, 'in.tar.zst')
             with open(tarball, 'wb') as f:
@@ -276,17 +381,21 @@ def run(job, slot, mode, members, filters, extra, body, declared=0, port=0, aske
             else:
                 cmd = ['blood', mode, '--db', db, *members]
                 for f in filters:
-                    cmd += ['-k', f]
+                    cmd += ['-k', f] + ['--timeout=%s=%d' % (f, late)] * bool(late)
                 if extra:
                     cmd += extra.split(' ')
             weight = max(weigh(mode, members, whole), declared)
             if weight > ADMISSION.room():
                 raise RuntimeError('refused: this job needs %d MiB and this machine has room for %d; use a larger machine' % (weight, ADMISSION.room()))
             JOBS[job].update(state='queued', weight_mib=weight)
-            ADMISSION.enter(job, weight, dict(slot=slot, port=port, what=mode + ' ' + ('everything' if whole else ','.join(members)[:120])))
+            ADMISSION.enter(job, weight, dict(slot=slot, port=port, alone=alone, what=mode + ' ' + ('everything' if whole else ','.join(members)[:120])))
             try:
                 ADMISSION.wait(job)
                 JOBS[job]['state'] = 'running'
+                began = ''
+                if alone:
+                    witness = Witness(job)
+                    began = witness.first() + '\n'
                 start = time.time()
                 try:
                     if mode == 'script':
@@ -294,7 +403,7 @@ def run(job, slot, mode, members, filters, extra, body, declared=0, port=0, aske
                         p = subprocess.Popen(cmd, cwd=work, env=ENV_RUN, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
                         try:
                             # The quality gate lints the whole tree: 305 s alone, over 900 s beside another large job.
-                            raw, _ = p.communicate(timeout=2400 if any(c.endswith('/quality.sh') for c in cmd) else 900)
+                            raw, _ = p.communicate(timeout=60 * alone if alone else 2400 if any(c.endswith('/quality.sh') for c in cmd) else 900)
                             code = p.returncode
                         except subprocess.TimeoutExpired:
                             os.killpg(p.pid, signal.SIGKILL)
@@ -307,10 +416,12 @@ def run(job, slot, mode, members, filters, extra, body, declared=0, port=0, aske
                             pass
                         out = raw.decode('utf-8', 'replace')
                     else:
-                        code, out = sh(cmd, work, int(os.environ.get('FM_TIMEOUT', '2400')), env)
+                        code, out = sh(cmd, work, 60 * alone if alone else int(os.environ.get('FM_TIMEOUT', '2400')), env)
                 except subprocess.TimeoutExpired as e:
                     code, out = 124, (e.stdout or b'').decode('utf-8', 'replace') + '\n[timeout]'
                 JOBS[job]['seconds'] = round(time.time() - start, 1)
+                if witness:
+                    out = began + out.rstrip('\n') + '\n' + ('[alone] stopped after its %d minutes\n' % alone if code == 124 else '') + witness.end(time.time() - start) + '\n'
             finally:
                 JOBS[job]['peak_mib'] = ADMISSION.leave(job)
             log = os.path.join(base, 'last-%s.log' % mode)
@@ -323,6 +434,8 @@ def run(job, slot, mode, members, filters, extra, body, declared=0, port=0, aske
             JOBS[job].update(code=code, output='\n'.join(keep))
         except Exception as e:
             JOBS[job].update(code=99, output='service error: %s' % e)
+        finally:
+            ADMISSION.leave(job)
         JOBS[job]['state'] = 'done'
 
 
@@ -379,6 +492,10 @@ class H(http.server.BaseHTTPRequestHandler):
         bad = bad or bool(asked and not VERSION.match(asked))
         declared = q.get('weight', ['0'])[0]
         bad = bad or not re.fullmatch(r'[0-9]{1,6}', declared)
+        alone = q.get('alone', ['0'])[0]   # Minutes at most.
+        bad = bad or not re.fullmatch(r'[0-9]{1,2}', alone) or int(alone) > 60
+        late = q.get('late', ['0'])[0]   # Seconds for each test that `k` names, instead of Blood's 30.
+        bad = bad or not re.fullmatch(r'[0-9]{1,3}', late)
         if bad:
             return self.reply(400, {'error': 'bad request'})
         size = int(self.headers.get('Content-Length', '0'))
@@ -390,7 +507,7 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(400, {'error': 'upload damaged on the way (size or checksum differs); send the command again'})
         job = uuid.uuid4().hex
         JOBS[job] = {'state': 'unpacking', 'code': None, 'seconds': 0, 'output': '', 'port': self.server.server_port}
-        threading.Thread(target=run, args=(job, slot, mode, members, filters, extra, body, int(declared), self.server.server_port, asked), daemon=True).start()
+        threading.Thread(target=run, args=(job, slot, mode, members, filters, extra, body, int(declared), self.server.server_port, asked, int(late), int(alone)), daemon=True).start()
         self.reply(200, {'job': job})
 
 

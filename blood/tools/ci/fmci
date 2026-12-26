@@ -4,6 +4,8 @@
   fmci change [--src DIR] [--base REF | --base-src DIR]  the change pipeline: what the changed files can break. The base is a commit (HEAD), or a folder
                                                        that holds blood/; what fails there too is not blamed on the change
               [--untrusted]                            on a new machine that is deleted afterwards
+              [--pool N]                               on machine N of the slots' pool, as jobs in its queue: nothing is started. --tree is another word
+                                                       for --src; a folder without .git takes --base from the repository that holds this tool
   fmci plan   [--src DIR] [--base REF | --base-src DIR]  what `change` would run; starts nothing. --files a,b names the changed files itself
   fmci SLOT check|test MEMBERS|- [FILTERS] [EXTRA]     the four verbs of fm-sbx and fm-sbx-app, with their arguments
   fmci SLOT build SYMBOL OUTNAME
@@ -16,8 +18,10 @@
 
 SRC is a folder that holds blood/ (FM_SRC, or this tree). Runs are kept in FMCI_RUNS (default ~/.cache/freemix-ci).
 FMCI_MAX is the number of CI machines alive at once (default 2). FMCI_KEEP is how many seconds an idle machine stays (default 600).
+FMCI_POOL is the folder with the pool's list, key and addresses (default $TMPDIR/opencode/sbx).
 FMCI_MACHINE=ID runs on that machine, which must come from the pipeline's image: nothing is started, and it is neither stopped nor given a time limit.
 Exit: 0 green, 1 the change fails, 2 a wrong call, 4 the machine, the provider or the budget failed; 4 never means the change is good."""
+import atexit
 import datetime
 import gzip
 import hashlib
@@ -32,12 +36,14 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from xml.sax.saxutils import escape, quoteattr
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import plan  # noqa: E402
+import pool  # noqa: E402
 
 RUNS = os.environ.get("FMCI_RUNS") or os.path.expanduser("~/.cache/freemix-ci")
 GIVEN = os.environ.get("FMCI_MACHINE")
@@ -194,6 +200,16 @@ def before(src, base, base_src, files):
     return gzip.compress(raw.getvalue(), 6, mtime=0)
 
 
+def base_folder(base):
+    """blood/ of a commit of the repository that holds this tool, in a folder of its own: for a tree without .git."""
+    top = tempfile.TemporaryDirectory(prefix="fmci-base-")
+    atexit.register(top.cleanup)
+    home = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+    with tarfile.open(fileobj=io.BytesIO(git(home, "archive", "--format=tar", commit(home, base), "blood", text=False))) as tar:
+        tar.extractall(top.name, filter="data")
+    return top.name
+
+
 def changed_files(src, base):
     differ = git(src, "diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", commit(src, base), "--", "blood/")
     new = git(src, "ls-files", "--others", "--exclude-standard", "-z", "--", "blood/")
@@ -324,7 +340,7 @@ def release(machine, untrusted=False):
 
 # ---- a run -------------------------------------------------------------------
 
-def execute(kind, slot, src, steps, image, once=False, why=None, minutes=None, untrusted=False, base=None):
+def execute(kind, slot, src, steps, image, once=False, why=None, minutes=None, untrusted=False, base=None, number=None):
     """Runs the steps on one machine and returns the report. The report is on disk after every step."""
     data, tree = pack(src)
     held = plan.quarantine(datetime.datetime.now(datetime.timezone.utc).date())
@@ -346,6 +362,25 @@ def execute(kind, slot, src, steps, image, once=False, why=None, minutes=None, u
     begin, machine, lines, trouble = time.time(), None, [], ""
     size = plan.size(steps)
     say("run %s, tree %s, %d steps" % (run, tree[:12], len(steps)))
+    if number:
+        try:
+            with pool.held(RUNS, number, say):
+                begin = time.time()
+                server = pool.Server(number, on)
+                report.update(pool=number, machine=server.machine, notes=server.facts(HERE))
+                say("machine %s of the pool, as jobs in its queue" % number)
+                pin = re.search(r'toolchain:\s*"([0-9.]+)"', open(os.path.join(src, "blood", "workspace.blood"), encoding="utf-8").read())
+                run_ = pool.Run(folder, dict(job, slot=pool.SLOT % number), server, gzip.decompress(data), (base[0], gzip.decompress(base[1])) if base else None,
+                                pin and pin.group(1), told)
+                lines = run_.lines
+                run_.schedule(sorted(steps, key=lambda s: s["kind"] != "check"))
+                lines.append(dict(event="end"))
+                report["notes"].append("%d s of the time went into waiting for other slots' jobs and into uploads" % run_.waited)
+        except (Infra, pool.Lost) as error:
+            trouble = str(error)
+        except KeyboardInterrupt:
+            trouble = "interrupted; a job that was sent may still run in slot " + pool.SLOT % number
+        return finish(report, folder, steps, lines, trouble, begin, None)
     try:
         machine, _ = lease(size, image, slot, untrusted)
         report.update(machine=machine, type=size)
@@ -378,8 +413,19 @@ def execute(kind, slot, src, steps, image, once=False, why=None, minutes=None, u
             release(machine, untrusted)
     ended = [l for l in lines if l.get("event") == "end"]
     trouble = trouble or (ended[0].get("error", "") if ended else "the runner did not finish")
-    conf = plan.pipeline(kind) if kind == "change" else {}
-    for step in [dict(name="unpack", kind="setup", limit=600)] + steps:
+    return finish(report, folder, [dict(name="unpack", kind="setup", limit=600)] + steps, lines, trouble, begin, RATE[size] if machine else None)
+
+
+def told(line):
+    """A result line, as it comes."""
+    say("  %-7s %7.1f s  %s%s" % ("ok" if line["state"] == "done" and not line["code"] else line["state"] if line["state"] != "done" else "exit %d" % line["code"],
+                                  line["seconds"], line["step"], " (again)" if line["attempt"] > 1 else ""))
+
+
+def finish(report, folder, steps, lines, trouble, begin, rate):
+    """Judges the lines and writes the report."""
+    held, conf = report["quarantine"], plan.pipeline("change") if report["kind"] == "change" else {}
+    for step in steps:
         tries = [l for l in lines if l.get("event") == "result" and l["step"] == step["name"]]
         verdict, reason = plan.judge(step, tries, held, conf.get("expected_skips", []))
         if step["kind"] == "setup" and verdict == "pass":
@@ -387,7 +433,7 @@ def execute(kind, slot, src, steps, image, once=False, why=None, minutes=None, u
         report["steps"].append(dict(name=step["name"], kind=step["kind"], verdict=verdict, reason=reason, attempts=tries))
     seconds = round(time.time() - begin)
     code = plan.overall([s["verdict"] for s in report["steps"]])
-    report.update(seconds=seconds, vm_hours=round(seconds / 3600 * RATE[size], 2) if machine else 0, trouble=trouble, exit=4 if trouble and code == 0 else code)
+    report.update(seconds=seconds, vm_hours=round(seconds / 3600 * rate, 2) if rate else 0, trouble=trouble, exit=4 if trouble and code == 0 else code)
     os.remove(os.path.join(folder, "tree.tgz"))
     keep(folder, "report.json", json.dumps(report, indent=1))
     keep(folder, "results.jsonl", "".join(json.dumps(l) + "\n" for l in lines))
@@ -413,8 +459,7 @@ def follow(machine, there, most):
         for line in map(json.loads, whole[len(seen):]):
             seen.append(line)
             if line["event"] == "result":
-                say("  %-7s %7.1f s  %s%s" % ("ok" if line["state"] == "done" and not line["code"] else line["state"] if line["state"] != "done" else "exit %d" % line["code"],
-                                              line["seconds"], line["step"], " (again)" if line["attempt"] > 1 else ""))
+                told(line)
         if seen and seen[-1]["event"] == "end":
             return seen
         if "GONE" in text.splitlines():
@@ -475,10 +520,12 @@ def junit(report):
 
 def screen(report):
     """The first screen: the answer, what stands in its way, and always the quarantine."""
-    word = {0: "GREEN", 1: "RED: the change", 4: "NO ANSWER: machine, provider or budget", None: "NOT FINISHED"}[report["exit"]]
-    out = ["%s   run %s, %d s, %.2f VM-hours, tree %s, image %s" % (word, report["run"], report["seconds"], report["vm_hours"], report["tree"][:12], report["image"])]
+    word = {0: "GREEN", 1: "RED: the change", 4: "NO VERDICT: machine, provider or budget", None: "NOT FINISHED"}[report["exit"]]
+    out = ["%s   run %s, %d s, %.2f VM-hours, tree %s, %s" % (word, report["run"], report["seconds"], report["vm_hours"], report["tree"][:12],
+           "machine %s of the pool, nothing started" % report["pool"] if report.get("pool") else "image %s" % report["image"])]
     if report.get("trouble"):
         out.append("trouble: " + report["trouble"])
+    out += ["note: " + n for n in report.get("notes", [])]
     if report["why"]:
         w = report["why"]
         out.append("%d files, %d changed packages, tests of %d of %d packages" % (w["files"], len(w["changed"]), w["members"], w["of"]))
@@ -565,11 +612,11 @@ def green(run, src):
 
 def options(args):
     """The named options, and what is left."""
-    got, rest, args = dict(src=os.environ.get("FM_SRC") or os.path.dirname(os.path.dirname(os.path.dirname(HERE))), base="HEAD", base_src=None, files=None, untrusted=False), [], list(args)
+    got, rest, args = dict(src=os.environ.get("FM_SRC") or os.path.dirname(os.path.dirname(os.path.dirname(HERE))), base="HEAD", base_src=None, files=None, untrusted=False, pool=None), [], list(args)
     while args:
         word = args.pop(0)
-        if word in ("--src", "--base", "--base-src", "--files") and args:
-            got[word[2:].replace("-", "_")] = args.pop(0)
+        if word in ("--src", "--tree", "--base", "--base-src", "--files", "--pool") and args:
+            got["src" if word == "--tree" else word[2:].replace("-", "_")] = args.pop(0)
         elif word == "--untrusted":
             got["untrusted"] = True
         elif word.startswith("--") and word not in EXTRA and " " not in word:
@@ -591,14 +638,18 @@ def main(args):
         conf = plan.pipeline("change")
         if opt["untrusted"]:
             refuse_repositories(opt["src"])   # Before any git command.
+        if opt["pool"] and (opt["untrusted"] or GIVEN):
+            raise plan.Wrong("--pool goes neither with --untrusted nor with FMCI_MACHINE: other slots work on those machines")
+        if opt["files"] is None and not opt["base_src"] and not opt["untrusted"] and not os.path.exists(os.path.join(opt["src"], ".git")):
+            opt["base_src"] = base_folder(opt["base"])
         files = [f for f in opt["files"].split(",") if f] if opt["files"] is not None else differing(opt["src"], opt["base_src"]) if opt["base_src"] else changed_files(opt["src"], opt["base"])
         steps, why = plan.change(os.path.join(opt["src"], "blood"), files, conf)
         if what == "plan":
             show(dict(why=why, steps=steps), "%d files, changed: %s\ntests of %d of %d packages\n%s" % (
                 why["files"], ", ".join(why["changed"]) or "no package", why["members"], why["of"], "\n".join("  " + s["name"] for s in steps)))
             return 0
-        report = execute("change", "change", opt["src"], steps, conf["image"], why=why, minutes=conf["minutes"], untrusted=opt["untrusted"],
-                         base=(files, before(opt["src"], opt["base"], opt["base_src"], files)))   # Without a changed file too: what is red then is red in the base.
+        report = execute("change", "change", opt["src"], steps, conf["image"], why=why, minutes=None if opt["pool"] else conf["minutes"], untrusted=opt["untrusted"],
+                         base=(files, before(opt["src"], opt["base"], opt["base_src"], files)), number=opt["pool"])   # Without a changed file too: what is red then is red in the base.
         show(report, screen(report))
         return report["exit"]
     if what == "budget" and len(rest) == 1:
@@ -662,6 +713,6 @@ if __name__ == "__main__":
     except plan.Wrong as error:
         say("fmci: %s" % error)
         sys.exit(2)
-    except Infra as error:
+    except (Infra, pool.Lost) as error:
         say("fmci: %s" % error)
         sys.exit(4)

@@ -102,6 +102,9 @@ def change(tree, files, conf):
     folders = {folder: name for name, (folder, _) in found.items()}
     everything = [f for f in files if not f.endswith(".md") and any(f == e or (e.endswith("/") and f.startswith(e)) for e in conf["everything"])]
     changed = {folders["/".join(f.split("/")[:2])] for f in files if "/".join(f.split("/")[:2]) in folders}
+    for start, programs in conf.get("read_by", {}).items():
+        if any(f.startswith(start) for f in files):
+            changed |= {program_of(found, p) for p in programs} - {None}
     changed = set(found) if everything else changed
     reached = dependents(found, changed)
     members = sorted(found[n][0] for n in reached)

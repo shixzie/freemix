@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -102,16 +103,16 @@ class Requests(unittest.TestCase):
                     return error.code
 
             try:
-                for query in ("mode=check&pkgs=", "mode=test&pkgs=pkgs/clock", "mode=build&pkgs=freemixd_main.main&k=freemixd", "mode=script&pkgs=tools/e2e/quality.sh&blood=0.0.23"):
+                for query in ("mode=check&pkgs=", "mode=test&pkgs=pkgs/clock", "mode=test&pkgs=pkgs/clock&k=a&late=120", "mode=build&pkgs=freemixd_main.main&k=freemixd", "mode=script&pkgs=tools/e2e/quality.sh&blood=0.0.23"):
                     self.assertEqual(send(query), 200, query)
-                for query in ("mode=script&pkgs=/etc/passwd", "mode=script&pkgs=tools/e2e/../x.sh", "mode=shell&pkgs=x", "mode=check&pkgs=&blood=latest"):
+                for query in ("mode=script&pkgs=/etc/passwd", "mode=script&pkgs=tools/e2e/../x.sh", "mode=shell&pkgs=x", "mode=check&pkgs=&blood=latest", "mode=test&pkgs=pkgs/clock&k=a&late=1x", "mode=check&pkgs=&alone=61"):
                     self.assertEqual(send(query), 400, query)
                 self.assertEqual(send("mode=check&pkgs=", "wrong"), 403)
             finally:
                 js.run = real
                 server.shutdown()
                 server.server_close()
-        self.assertEqual(sorted(taken), ["build", "check", "script", "test"])
+        self.assertEqual(sorted(taken), ["build", "check", "script", "test", "test"])
 
 
 class Compilers(unittest.TestCase):
@@ -220,6 +221,73 @@ class Members(unittest.TestCase):
         members = js.workspace(tree)
         self.assertLessEqual({"pkgs/engine", "apps/freemixd", "vendor/psychoscript"}, set(members))
         self.assertFalse([m for m in members if not js.MEMBER.match(m)])
+
+
+class Alone(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.a = js.Admission(2, memory=lambda: (16000, 15000), used=dict, clock=lambda: self.now)
+
+    def enter(self, name, alone=0, weight=1024):
+        self.a.enter(name, weight, dict(slot=name, port=1, what="x", alone=alone))
+
+    def test_it_waits_for_an_empty_machine_and_then_nothing_starts(self):
+        self.enter("one")
+        self.assertEqual(self.a.step(), ["one"])
+        self.enter("mine", alone=20)
+        self.enter("small")
+        self.assertEqual(self.a.step(), [])   # The small job may not pass, or the exclusive one would never get the machine.
+        self.a.leave("one")
+        self.assertEqual(self.a.step(), ["mine"])
+        self.assertEqual(self.a.step(), [])
+        shown = self.a.show()
+        self.assertEqual((shown["running_jobs"][0]["alone_minutes"], [j["slot"] for j in shown["queue"]]), (20, ["small"]))
+        self.assertIn("mine holds the machine alone", shown["queue"][0]["why"])
+        self.a.leave("mine")
+        self.assertEqual(self.a.step(), ["small"])
+
+    def test_it_does_not_pass_what_came_before(self):
+        self.enter("one", weight=9000)
+        self.a.step()
+        self.enter("heavy", weight=9000)
+        self.enter("mine", alone=20)
+        self.a.step()
+        self.a.leave("one")
+        self.assertEqual(self.a.step(), ["heavy"])
+
+    def test_nothing_is_unpacked_beside_it(self):
+        self.a.prepare("early", slot="early", port=1, what="x")
+        self.enter("mine", alone=20)
+        self.assertEqual(self.a.step(), [])   # The early one is being unpacked.
+        self.enter("early")
+        self.a.leave("early")
+        self.assertEqual(self.a.step(), ["mine"])
+        order = []
+
+        def come(name):
+            self.a.prepare(name, slot=name, port=1, what="x")
+            order.append(name)
+            time.sleep(0.05)
+
+        threads = []
+        for name in ("b", "c"):
+            threads.append(threading.Thread(target=come, args=(name,)))
+            threads[-1].start()
+            time.sleep(0.1)
+        time.sleep(0.6)
+        self.assertEqual((order, [j["slot"] for j in self.a.show()["queue"]]), ([], ["b", "c"]))
+        self.a.leave("mine")
+        for t in threads:
+            t.join()
+        self.assertEqual(order, ["b", "c"])
+
+    def test_the_witness_tells_of_others(self):
+        for others, want in (({}, "no other job ran; no other process"), ({7: ("ffmpeg", "f" * 32, 900)}, "PROCESSES OF 1 OTHER JOBS RAN; other processes: ffmpeg 9.0 CPU s"),
+                             ({8: ("du", "", 300)}, "no other job ran; other processes: du 3.0 CPU s")):
+            w = js.Witness("a" * 32, look=lambda: {1: ("mine", "a" * 32, 5000), **others}, ticks=lambda: (0, 0, 1, 0))
+            w.last, w.begin, w.thread = {}, (0, 0, 0, 0), threading.Thread(target=int)
+            w.thread.start()
+            self.assertIn(want, w.end(10))
 
 
 class Keys(unittest.TestCase):

@@ -6,6 +6,7 @@ on any computer. `fmci help` lists the commands; every one takes `--json`.
 | File | What |
 |---|---|
 | `fmci` | the pool of machines, runs, reports, the slots' four verbs |
+| `pool.py` | the same pipeline on a machine of the slots' pool, through its job server |
 | `plan.py`, `pipelines/change.toml` | which steps a change needs; what a result means |
 | `onhost.py` | runs the steps on the machine, each attempt in a new container |
 | `quarantine.tsv` | failures that do not block, 14 days at most; only the coordinator lands a line |
@@ -24,6 +25,15 @@ needs a `large` machine, so every change run has one.
 
 **Tests that run out of time.** Blood gives a test 30 seconds. With the whole tree on 8 CPUs some heavy ones need more, so exactly those are tried again with 120 seconds, and
 the step is then `flaky`. A `hostile:` or persistence test that fails, not one that is late, gets no second try.
+
+**A judgement without starting a machine:** `fmci change --pool 12 --tree DIR --base COMMIT` runs the same steps, with the same report, on machine 12 of the slots' pool. DIR is any
+folder that holds `blood/`: a worktree with or without changes, or a plain folder; then COMMIT is taken from the repository that holds this tool. Each step is a job in that
+machine's queue, in the slot `b12-fmci`, and nothing is started or stopped (`FMCI_POOL` says where the pool's list and key are). What differs from a CI machine:
+- The slot keeps its database, so results that nothing of the change reaches are not computed again. All programs are built again.
+- The steps come one after the other, and jobs of others may run beside them: a step that was killed there, or lost its files, is `infra`, never the change's fault. A test of
+  time that fails there needs a look at what ran beside it.
+- All steps share one container with the other slots, which may have left something in it. Before the run, every Debian package is compared with the image's list; one that is
+  missing or has another version ends the run, more packages are named in the report. A script that lacks a package may install it there; on a CI machine that is an error.
 
 **A new image:** a section in `image/CHANGELOG.md`, `image/build.sh NUMBER OUT_DIR`, the new lock files beside it, then `image =` in the pipeline. An image is
 never built while a pipeline waits for it.
@@ -68,7 +78,7 @@ report, and later runs replace it. The build machine stops by itself ten minutes
 | `The boat key is refused` | the key ended (90 days) or was revoked: steps 1 and 4 again |
 | the job does not start: "Branch ... is not allowed to deploy" | the run was not started from `master`, or the rule in step 2 names another branch |
 | the job waits for a review | a fork's pull request. Read the change, then approve it. Each new commit asks again |
-| `NO ANSWER: machine, provider or budget` | nothing is said about the change. The line `trouble:` has the reason; a missing right of the key is named there too |
+| `NO VERDICT: machine, provider or budget` | nothing is said about the change. The line `trouble:` has the reason; a missing right of the key is named there too |
 | `RED: the change` | the report names the step, the test and the file |
 
 ### Pull requests from forks: what can go wrong, and what stands against it

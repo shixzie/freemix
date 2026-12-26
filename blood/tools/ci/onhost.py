@@ -80,7 +80,32 @@ def reason(text):
     return lines[-1][:300] if lines else "no output"
 
 
+def judged(step, number, state, code, seconds, raw, **more):
+    """The result line of an attempt, from its exit code and everything it printed."""
+    text = raw.decode("utf-8", "replace")
+    needs = re.findall(r"^NEEDS (.+)$", text, re.M)
+    result = dict(event="result", step=step["name"], kind=step["kind"], attempt=number, state=state, code=code, seconds=seconds, log_sha256=hashlib.sha256(raw).hexdigest(), **more)
+    if code == 125:   # Docker itself: the container never began.
+        result.update(state="infra", reason=reason(text))
+    elif code == 75 and re.search(r"^NO VERDICT", text, re.M):   # The script says that the machine, not the change, was short of something.
+        result.update(state="infra", reason=re.search(r"^NO VERDICT.*", text, re.M).group(0)[:300])
+    elif code or state != "done":
+        result["reason"] = reason(text)
+    if needs:
+        result["needs"] = needs[-1][:200]
+    counts = SUMMARY.findall(text)
+    if step["kind"] == "test":
+        if counts:
+            result["tests"] = dict(zip(("listed", "picked", "executed", "passed", "failed", "skipped", "refused", "cached"), (int(n or 0) for n in counts[-1])))
+        elif code == 0:
+            result.update(code=1, reason="no summary line: nothing shows that tests ran")
+        result["failed"], result["late"] = failed_tests(text)
+    return result
+
+
 class Run:
+    room = None   # MiB for the running steps together; None: what this machine has.
+
     def __init__(self, folder):
         self.dir = folder
         with open(os.path.join(folder, "run.json"), encoding="utf-8") as file:
@@ -128,26 +153,8 @@ class Run:
         subprocess.run(["docker", "run", "--rm", "-v", "fm-ws:/root/ws", self.job["image"], "rm", "-rf", "%s/scratch-%d" % (base, count)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         with open(os.path.join(self.dir, log), "rb") as file:
             raw = file.read()
-        text = raw.decode("utf-8", "replace")
-        needs = re.findall(r"^NEEDS (.+)$", text, re.M)
-        result = dict(event="result", step=step["name"], kind=step["kind"], attempt=number, state=state, code=code, seconds=round(ended - begin, 1), peak_mib=peak,
-                      steal=round(100 * (after[0] - before[0]) / max(1, after[1] - before[1]), 1), log=log, log_sha256=hashlib.sha256(raw).hexdigest())
-        if code == 125:   # Docker itself: the container never began.
-            result.update(state="infra", reason=reason(text))
-        elif code == 75 and re.search(r"^NO VERDICT", text, re.M):   # The script says that the machine, not the change, was short of something.
-            result.update(state="infra", reason=re.search(r"^NO VERDICT.*", text, re.M).group(0)[:300])
-        elif code or state != "done":
-            result["reason"] = reason(text)
-        if needs:
-            result["needs"] = needs[-1][:200]
-        counts = SUMMARY.findall(text)
-        if step["kind"] == "test":
-            if counts:
-                result["tests"] = dict(zip(("listed", "picked", "executed", "passed", "failed", "skipped", "refused", "cached"), (int(n or 0) for n in counts[-1])))
-            elif code == 0:
-                result.update(code=1, reason="no summary line: nothing shows that tests ran")
-            result["failed"], result["late"] = failed_tests(text)
-        return result
+        return judged(step, number, state, code, round(ended - begin, 1), raw, log=log, peak_mib=peak,
+                      steal=round(100 * (after[0] - before[0]) / max(1, after[1] - before[1]), 1))
 
     def step(self, step):
         db = ["--db", "/root/ws/%s/%s" % (self.job["slot"], step.get("db", "db"))]
@@ -204,7 +211,7 @@ class Run:
     def schedule(self, steps):
         """Starts, in the order of the list, every step whose turn has come: what it waits for has ended, nobody uses its database, and its memory
         fits beside the running ones. A step too big for the machine runs alone."""
-        room = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2**20 - 1280
+        room = self.room if self.room is not None else os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2**20 - 1280
         waiting, running, ended, lost, stopped = list(steps), {}, set(), set(), ""
         names, turn = {s["name"] for s in steps}, threading.Condition()
 

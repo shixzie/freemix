@@ -10,3 +10,7 @@ smoke = ["cli_languages_smoke.sh", "daemon_smoke.sh", "agent_smoke.sh", "mcp_smo
 guard = "mem_daemon.sh"
 # Exit 77 of these is no failure here.
 expected_skips = []
+
+# Files that no package holds, and the programs that read them: a change there counts as a change of these.
+[read_by]
+"locale/" = ["freemix-cli", "freemix-verify"]

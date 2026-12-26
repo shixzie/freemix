@@ -308,6 +308,122 @@ class Machines(unittest.TestCase):
             fmci.boat = old
 
 
+class Pool(unittest.TestCase):
+    """`fmci change --pool`, with a job server that only answers. `answers` has code and output by the script's, program's or mode's name."""
+
+    @classmethod
+    def setUpClass(cls):   # The tree does not change meanwhile: packed once.
+        real, cls.packed = fmci.pack, {}
+        fmci.pack = lambda src: cls.packed.get(src) or cls.packed.setdefault(src, real(src))
+        cls.addClassCleanup(setattr, fmci, "pack", real)
+
+    def judge(self, answers=None, args=(), files="apps/freemixd/package.blood"):
+        test, sent, commands, answers = self, [], [], answers or {}
+
+        class Server:
+            machine = "bx_pool"
+
+            def __init__(self, number, on):
+                test.assertEqual(number, "12")
+
+            def facts(self, here):
+                return ["as the image"]
+
+            def inside(self, command, timeout=60):
+                commands.append(command)
+                return ""
+
+            def job(self, body, digest, **query):
+                what = {"script": query.get("pkgs", "").rpartition("/")[2], "build": query.get("k")}.get(query["mode"], query["mode"])
+                sent.append((what, query, body))
+                left = answers.get(what, [(0, "")])
+                code, self.said = left.pop(0) if len(left) > 1 else left[0]
+                if what == "test" and not self.said:
+                    self.said = "listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0\n"
+                return dict(state="done", code=code, seconds=1.0, output=self.said, blood=query["blood"]), 3.0
+
+            def log(self, slot, mode):
+                return self.said.encode()
+
+        old, out = (fmci.pool.Server, fmci.pool.zstd, fmci.RUNS, sys.stdout, sys.stderr), fmci.io.StringIO()
+        with tempfile.TemporaryDirectory() as runs, open(os.devnull, "w") as nothing:
+            fmci.pool.Server, fmci.pool.zstd, fmci.RUNS, sys.stdout, sys.stderr = Server, lambda tar: tar, runs, out, nothing
+            try:
+                code = fmci.main(["change", "--pool", "12", "--tree", os.path.dirname(TREE), "--base-src", os.path.dirname(TREE), "--files", files, *args])
+            finally:
+                fmci.pool.Server, fmci.pool.zstd, fmci.RUNS, sys.stdout, sys.stderr = old
+        return code, out.getvalue(), sent, commands
+
+    def test_it_sends_the_steps_of_the_pipeline_one_by_one(self):
+        code, text, sent, commands = self.judge()
+        steps = [s["name"] for s in plan.change(TREE, ["apps/freemixd/package.blood"], plan.pipeline("change"))[0]]
+        self.assertEqual((code, text.split()[0]), (0, "GREEN"))
+        self.assertIn("machine 12 of the pool, nothing started", text)
+        self.assertEqual(len(sent), len(steps))
+        self.assertEqual(sent[0][0], "check")   # The cheapest answer first.
+        self.assertEqual({q["slot"] for _, q, _ in sent}, {"b12-fmci"})
+        self.assertIn("mem_daemon.sh", [w for w, _, _ in sent])
+        self.assertTrue(any("scratch/freemixd" in c for c in commands))
+        self.assertIn("rm -rf /root/ws/b12-fmci/bin", commands)
+
+    def test_a_failure_is_red_and_what_hangs_on_it_is_blocked(self):
+        code, text, sent, _ = self.judge({"check": [(1, "error: x")]})
+        self.assertEqual((code, len(sent)), (1, 1))
+        self.assertIn("RED", text)
+        code, text, sent, _ = self.judge({"mem_daemon.sh": [(1, "FAIL the daemon builds")]})
+        self.assertEqual(code, 1)
+        self.assertNotIn("daemon_smoke.sh", [w for w, _, _ in sent])
+        self.assertRegex(text, r"blocked .*daemon_smoke.sh")
+
+    def test_what_the_shared_machine_does_is_no_verdict(self):
+        for said in ((-9, ""), (99, "service error: x"), (75, "NO VERDICT: memory"), (1, "error: an I/O fault")):
+            code, text, _, _ = self.judge({"mem_daemon.sh": [said]})
+            self.assertEqual((code, text[:10]), (4, "NO VERDICT"), said)
+
+    def test_a_late_test_gets_its_second_try_with_more_time(self):
+        late = "freemix.a.hostile: slow (depth 0, Direct) native\n  timeout cases=1: case timed out after 30000 ms\nlisted=0 picked=9 executed=9 passed=8 failed=1 skipped=0 refused=0\n"
+        code, text, sent, _ = self.judge({"test": [(1, late), (0, "")]})
+        tests = [q for w, q, _ in sent if w == "test"]
+        self.assertEqual((code, tests[1]["k"], tests[1]["late"]), (0, "freemix.a.hostile: slow", 120))
+        self.assertNotIn("late", tests[0])
+        self.assertIn("flaky", text)
+
+    def test_quality_is_judged_on_the_base_too(self):
+        with tempfile.TemporaryDirectory() as base:
+            os.makedirs(base + "/blood/apps/freemixd")
+            with open(base + "/blood/apps/freemixd/package.blood", "w") as file:
+                file.write("as it was")
+            found = "\nNEW findings:\n  lint a  x.blood:3  old\n"
+            code, text, sent, _ = self.judge({"quality.sh": [(1, found + "  lint b  y.blood:4  mine\n"), (1, found)]}, ["--base-src", base])
+        self.assertEqual(code, 1)
+        self.assertIn("lint b  y.blood  mine", text)
+        slot, body = [(q["slot"], b) for w, q, b in sent if w == "quality.sh"][1]
+        self.assertEqual(slot, "b12-fmci-base")
+        with tarfile.open(fileobj=fmci.io.BytesIO(body)) as tar:
+            self.assertEqual(tar.extractfile("blood/apps/freemixd/package.blood").read(), b"as it was")
+            self.assertIn("blood/workspace.blood", tar.getnames())
+
+    def test_a_change_from_outside_never_gets_there(self):
+        with self.assertRaisesRegex(plan.Wrong, "other slots"), tempfile.TemporaryDirectory() as src:
+            os.makedirs(src + "/.git")
+            os.makedirs(src + "/blood")
+            fmci.main(["change", "--pool", "12", "--untrusted", "--tree", src])
+
+    def test_the_key_goes_to_a_machine_of_ours_only(self):
+        with tempfile.TemporaryDirectory() as share:
+            for name, text in (("pool", "12 work\n"), ("key", "k"), ("boat-12.id", "bx_1"), ("boat-12.8792", "https://evil.example")):
+                with open(share + "/" + name, "w") as file:
+                    file.write(text)
+            old, fmci.pool.SHARE = fmci.pool.SHARE, share
+            try:
+                with self.assertRaises(fmci.pool.Lost):
+                    fmci.pool.Server("12", None)
+                with self.assertRaises(plan.Wrong):
+                    fmci.pool.Server("99", None)
+            finally:
+                fmci.pool.SHARE = old
+
+
 class Reading(unittest.TestCase):
     text = ("query-v2 test scope=local\nfreemix.a.one: with (words) (depth 0, Direct) vm\n  pass cases=1\n"
             "freemix.a.two (depth 1, Tape) native\n  fail cases=1: blood failure: assert failed\n\n  rerun: blood test\n"
@@ -319,6 +435,10 @@ class Reading(unittest.TestCase):
         self.assertEqual(onhost.failed_tests(late), (["freemix.a.two"], ["freemix.a.two"]))
         self.assertEqual(onhost.SUMMARY.findall(self.text)[-1][4], "1")
         self.assertEqual(onhost.SUMMARY.findall("ok listed=0 picked=510 executed=328 passed=510 failed=0 skipped=0 refused=0 cached=182")[-1][7], "182")
+
+    def test_a_translation_alone_is_judged_by_the_language_scripts(self):
+        names = {s["name"] for s in plan.change(TREE, ["locale/ar.po"], plan.pipeline("change"))[0]}
+        self.assertLessEqual({"catalogs_smoke.sh", "cli_languages_smoke.sh", "tests"}, names)
 
     def test_every_member_of_the_workspace_is_known(self):
         folders = {f for f, _ in plan.packages(TREE).values()}
