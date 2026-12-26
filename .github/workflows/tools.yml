@@ -18,8 +18,9 @@ jobs:
       - name: The CI tools' own tests
         working-directory: blood
         run: |
-          python3 -P tools/ci/test_ci.py
-          python3 -P tools/ci/test_jobserver.py
+          for suite in tools/ci/test_*.py; do
+            python3 -P "$suite"
+          done
       - name: No Rust in the tree
         run: |
           found=$(git ls-files -- '*.rs' 'Cargo.toml' 'Cargo.lock' 'rust-toolchain.toml' '**/Cargo.toml' '**/Cargo.lock')
