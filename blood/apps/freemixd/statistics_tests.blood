@@ -211,7 +211,7 @@ test "capacity: the worker's page carries this machine's counters and every miss
                 row.accepted = 120
                 row.encoded = 80
                 row.queued = 41
-                StatisticsDesk.offer(ShowFacts { encoders: [row], volumes: ["/tmp"] })
+                StatisticsDesk.offer(ShowFacts { encoders: [row], volumes: ["/tmp"], sounds: [("patch", 2, .Some(5)), ("headphones", 0, .None)] })
                 std.sys.Clock.sleep(std.time.millis(300))
                 StatisticsDesk.measure()
                 let .Some(page) = StatisticsDesk.page() else { return assert false }
@@ -221,6 +221,9 @@ test "capacity: the worker's page carries this machine's counters and every miss
                 assert freemix.protocol.encode_server_line(.Statistics(message))?.len() < freemix.protocol.MAX_LINE_BYTES
                 assert page.encoders[0].pace == "behind" && page.extra.answer == "no" && page.cost_us < 200_000
                 assert (page.rows.any { r => r.metric == "show.used" && r.value == .Some(200) }) && (page.rows.any { r => r.metric == "cpu.show_thread" && r.value.is_some() })
+                assert page.rows.any { r => r.metric == "sound.output_underruns" && r.subject == "patch" && r.value == .Some(2) }
+                assert page.rows.any { r => r.metric == "sound.device_gaps" && r.subject == "patch" && r.value == .Some(5) }
+                assert page.rows.any { r => r.metric == "sound.device_gaps" && r.subject == "headphones" && r.value.is_none() && r.missing == .Some("no_reader") }
                 assert (page.rows.any { r => r.metric == "gpu.busy" && r.missing == .Some("no_reader") })
                 assert StatisticsDesk.signals().encoder_behind == .Some(true) && StatisticsDesk.signals().memory_permille.is_some()
             }
@@ -272,7 +275,7 @@ test "support bundle: a daemon's bundle holds its facts and none of the project'
             let archive = std.json.decode<freemix.observability.SupportArchive>(text)?
             assert archive.verify() && freemix.observability.support_digest(text) == expected
             for gone in ["cam-pass-77", "long-srt-phrase", "5f4dcc3b5aa7", "abcd-efgh", "srt-pass", "Ana", "ana", SX_SECRET, "live.example"] { assert !text.contains(gone) }
-            for name in ["versions.json", "alerts.json", "alert-rules.json", "alert-events.jsonl", "outputs.json", "recording-session.json", "journal.json", "project.json", "system.txt", "children.json", "statistics.jsonl"] {
+            for name in ["versions.json", "alerts.json", "alert-rules.json", "alert-events.jsonl", "outputs.json", "sound-outputs.json", "recording-session.json", "journal.json", "project.json", "system.txt", "children.json", "statistics.jsonl"] {
                 assert (archive.files.any { f => f.name == name })
             }
             assert (archive.files.any { f => f.name == "daemon.log" && f.text.starts_with("freemixd: ready\ncam said ") && f.text.ends_with("stream <host>:443 refused\n") })
@@ -348,6 +351,52 @@ test "statistics: inputs are named by number, and an overfull page keeps those t
     }
 }
 
+test "statistics: a page of 160 rows keeps the pair of each sound output and the rows of web pages" {
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent } {
+        let sampler = freemix.daemon_statistics.HostSampler.new(1)
+        let pace = freemix.daemon_statistics.ShowPacer.new(1).pace()
+        let volumes: Vec<str> = []
+        for _ in 0..16 { volumes.push("/") }
+        let steps: Vec<freemix.guest_media.ReturnTally> = []
+        for _ in 0..3 { steps.push(freemix.guest_media.ReturnTally { key: freemix.guest_media.ReturnKey { source: .Program, codec: .Vp8, step: freemix.guest_media.ReturnStep { long: 320, short: 180, rate: 15, bitrate_bps: 200_000 } }, pictures: 30, bits: 1_000 }) }
+        for disks in [0u64, 16] {
+            let host = sampler.sample(1 + disks, volumes[0..disks])
+            // All eight busy threads and more interfaces than there is room for.
+            for i in 1..9u64 { host.threads.push(freemix.daemon_statistics.ThreadShare { id: i, name: "busy", permille: .Value(i) }) }
+            for i in 0..40 { host.interfaces.push(freemix.daemon_statistics.InterfaceSample { name: "eth${i}", received_bits: .Value(i), sent_bits: .Value(i) }) }
+            let facts = ShowFacts { timecode: .Some((1, 2)), sounds: [("headphones", 1, .Some(0)), ("patch", 2, .Some(5))],
+                scenes: .Some(freemix.live_video.SceneReuseStatus {}), returns: .Some(freemix.guest_media.ReturnTallies { steps: steps.clone() }) }
+            for i in 1..201u64 { facts.inputs.push(freemix.daemon_statistics.InputPace { input: i, without: i, share_permille: .Value(0) }) }
+            for i in 1..13u64 { facts.pages.push((i, i, .None)) }
+            let rows = desk_rows(host, pace, facts)
+            assert rows.len() <= freemix.protocol.MAX_STATISTICS_ROWS && rows.len() > 150
+            for name in ["headphones", "patch"] {
+                assert (rows.filter { r => r.metric == "sound.output_underruns" && r.subject == name }).len() == 1
+                assert (rows.filter { r => r.metric == "sound.device_gaps" && r.subject == name }).len() == 1
+            }
+            assert (rows.filter { r => r.metric == "input.page_starts_again" }).len() == 12
+            assert (rows.any { r => r.metric == "show.skipped" }) && (rows.any { r => r.metric == "timecode.jumps" })
+            // More pages than any room: the sound stays, and so do the pages that started again.
+            for i in 13..401u64 { facts.pages.push((i, if i == 400 { 7 } else { 0 }, .None)) }
+            facts.pages.push((401, 0, .Some("page_display")))
+            let many = desk_rows(host, pace, facts, AnswerHolds { held: 4, longest_ns: 12_345, unknown: 2 })
+            assert many.any { r => r.metric == "show.answers_held" && r.value == .Some(4) }
+            assert many.any { r => r.metric == "show.answer_hold_max" && r.value == .Some(12) }
+            assert many.any { r => r.metric == "show.answers_unknown" && r.value == .Some(2) }
+            assert many.any { r => r.metric == "input.page_starts_again" && r.subject == "401.page_display" && r.value == .Some(0) }
+            assert many.len() <= freemix.protocol.MAX_STATISTICS_ROWS
+            assert (many.filter { r => r.metric.starts_with("sound.") }).len() == 4
+            if disks == 0 {
+                for list in [rows.clone(), many.clone()] {
+                    assert (list.filter { r => r.metric.starts_with("scenes.") }).len() == 6 && (list.filter { r => r.metric.starts_with("guest.return.") }).len() == 7
+                }
+                assert (rows.any { r => r.metric == "input.pictures_waiting" }) && (rows.any { r => r.metric == "network.received" })
+            }
+            for i in [1u64, 12, 400] { assert many.any { r => r.metric == "input.page_starts_again" && r.subject == "${i}" } }
+        }
+    }
+}
+
 test "alerts: announcements outlive the daemon, the newest of all runs, and a damaged file costs nothing" {
     provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlerts.Memory(.Delivered) } {
         let tmp = std.test.TempDir.with_prefix("fmalerts")?
@@ -373,5 +422,30 @@ test "alerts: announcements outlive the daemon, the newest of all runs, and a da
         }
         std.sys.Fs.write_atomic("${path}.history", "{\"version\":1,\"alerts\":[{")?
         assert load_alerts(path, "/nowhere/show.freemix", sx_keys())?.past.is_empty()
+    }
+}
+
+
+test "statistics: one sample keeps journal holds, a browser fault, sound availability and picture costs" {
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlerts.Memory(.Delivered) } {
+        provide { SentSender } { provide { StatisticsDesk.Live(AlertLaunch {}, 7, []) } {
+            StatisticsDesk.answered(12_345, true)
+            StatisticsDesk.offer(ShowFacts { pages: [(3, 1, .Some("page_memory"))],
+                sounds: [("patch", 0, .Some(0)), ("headphones", 1, .None)],
+                costs: [freemix.daemon_statistics.PictureCost { kind: .Layer, scene: 9, layer: 1, units: 2 }] })
+            StatisticsDesk.measure()
+            let .Some(first) = StatisticsDesk.page() else { return assert false }
+            assert first.picture.is_none()
+            StatisticsDesk.frames(FrameTiming { began_ns: 1, io_ns: 1_000, work_ns: 24_000_000, frames: 1, skipped: 0, budget_ns: 20_000_000 })
+            StatisticsDesk.measure()
+            let .Some(page) = StatisticsDesk.page() else { return assert false }
+            let .Some(p) = page.picture else { return assert false }
+            assert !p.fits && p.over_us == 4_000 && p.heaviest_scene == .Some(9)
+            assert page.rows.any { r => r.metric == "show.answer_hold_max" && r.value == .Some(12) }
+            assert page.rows.any { r => r.metric == "show.answers_unknown" && r.value == .Some(1) }
+            assert page.rows.any { r => r.metric == "input.page_starts_again" && r.subject == "3.page_memory" && r.value == .Some(1) }
+            assert page.rows.any { r => r.metric == "sound.device_gaps" && r.subject == "patch" && r.value == .Some(0) && r.missing.is_none() }
+            assert page.rows.any { r => r.metric == "sound.device_gaps" && r.subject == "headphones" && r.value.is_none() && r.missing == .Some("no_reader") }
+        } }
     }
 }

@@ -156,6 +156,22 @@ def mixes(show):
     show.options += ["--record-program-2", show.dir + "/mix.mkv", "--record-output-2", "2"]
 
 
+@scene("twomixes", "IN-023", during=lambda show, stop: run_two(show, stop))
+def twomixes(show):
+    """Two secondary mixes: 2 is recorded and takes transitions, 3 is a source of 2, so both are drawn."""
+    show.p["secondary_mixes"] = [{"number": n, "name": "Mix %d" % n, "mode": "PreviewProgram", "program": {"Input": {"input": {"value": 10 + n % 2}}}, "preview": {"Mix": {"number": 3}} if n == 2 else {"Input": {"input": {"value": 10}}}} for n in (2, 3)]
+    show.p["logical_outputs"].append({"slot": 2, "output": {"value": 2}, "source": {"Mix": {"number": 2}}, "overlays": "All", "audio": "Master"})
+    show.options += ["--record-program-2", show.dir + "/mix.mkv", "--record-output-2", "2"]
+
+
+def run_two(show, stop):
+    show.remote("record", "start", 2, "--wait", "--timeout-ms", "30000")
+    n = 0
+    while not stop.wait(0.5):
+        show.act("switch", "switcher.transition", effect=EFFECTS[n % 13], frames=show.fps, mix=2)
+        n += 1
+
+
 def load_mixes(show):
     show.remote("record", "start", 2, "--wait", "--timeout-ms", "30000")
     for n in range(2, 17):
@@ -186,6 +202,25 @@ def long_fades(show, stop):
             to = 21 - to
             stop.wait(40)
         stop.wait(0.2)
+
+
+MOVES = [e for e in EFFECTS if e not in ("fade", "alpha_fade")]
+
+
+@scene("moves", "SW-002", during=lambda show, stop: long_moves(show, stop))
+def moves(show):
+    """Transitions other than a fade, one always in progress: each kind for the same share of the time."""
+
+
+def long_moves(show, stop):
+    every = max(4, int(os.environ.get("PERF_SECONDS", "60")) // len(MOVES))
+    n, to = 0, 11
+    while not stop.is_set():
+        if show.arm(to) and show.act("switch", "switcher.transition", effect=MOVES[n % len(MOVES)], frames=every * show.fps):
+            to = 21 - to
+            n += 1
+            stop.wait(every)
+        stop.wait(0.1)
 
 
 @scene("transitions", "SW-002", during=lambda show, stop: every_effect(show, stop))

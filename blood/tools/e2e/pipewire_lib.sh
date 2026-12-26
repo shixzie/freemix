@@ -30,9 +30,15 @@ until_ok() { # TENTHS WHAT COMMAND...
     left=$1; what=$2; shift 2
     until "$@" >/dev/null 2>&1; do
         left=$((left - 1))
-        [ "$left" -gt 0 ] || { tail -n 5 "$FM_WORK"/*.err "$FM_WORK/pipewire.log" "$FM_WORK/wireplumber.log" >&2 2>/dev/null; fail "no $what"; }
+        [ "$left" -gt 0 ] || { tail -n 5 "$FM_WORK"/*.err "$FM_WORK/pipewire.log" "$FM_WORK/wireplumber.log" >&2 2>/dev/null || true; fail "no $what"; }
         sleep 0.1
     done
+}
+
+# keep_sound FILE: the raw sound of a failed step, for a later look. Outside $FM_WORK, which the next job empties; one file for each name.
+keep_sound() {
+    kept="${FM_KEEP:-$FM_BIN/failed-sound}/$(basename "$0" .sh).$(basename "$1")"
+    mkdir -p "$(dirname "$kept")" && cp "$1" "$kept" && echo "  kept for a later look: $kept"
 }
 
 start_pipewire() {

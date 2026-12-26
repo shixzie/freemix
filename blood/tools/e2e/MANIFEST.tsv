@@ -32,6 +32,7 @@ schedule_restart.sh	freemixd,freemix-cli	-	140	OR-015	schedule	check	-
 schedule_zones.sh	freemixd,freemix-cli	-	30	SW-013,OR-015	schedule	check	-
 stats_daemon.sh	freemixd,freemix-cli	openssl	30	RC-015	statistics	check	-
 capacity_daemon.sh	freemixd,freemix-cli	-	360	RC-015	statistics	check	-
+picture_figures.sh	freemixd,freemix-cli	-	900	RC-015	statistics	check	-
 stats_survey.sh	-	-	30	RC-015	statistics	survey	-
 codec_survey.sh	-	-	180	IN-004	media	survey	-
 recorder_load.sh	freemixd	-	480	OR-001	recorder	check	quiet
@@ -98,6 +99,7 @@ relay_bench.sh	-	-	30	IN-012	capture-node	bench	quiet
 mem_daemon.sh	-	-	270	-	daemon	check	-
 admit_sources.sh	freemixd,freemix-cli,freemix-omt-probe	-	60	IN-026	network-inputs	check	-
 agent_evaluation.sh	freemixd,freemix-cli	-	30	RC-008	agents	check	-
+pulse_channels.sh	freemixd	pulseaudio,pulseaudio-utils	60	IN-005,AU-003	audio	check	-
 audio_patch.sh	freemixd	dbus,pipewire,pipewire-pulse,wireplumber,pulseaudio-utils	30	IN-005,AU-003,AU-010	audio	check	-
 browser_display.sh	freemixd,freemix-cli,freemix-browser	chromium	90	IN-013	browser	check	quiet,chromium
 browser_input.sh	freemixd,freemix-cli,freemix-browser	chromium	50	IN-013	browser	check	quiet,chromium

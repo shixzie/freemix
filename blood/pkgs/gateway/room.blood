@@ -122,7 +122,7 @@ priv struct RoomCamera {
 }
 
 @derive(std.Json)
-priv struct RoomCrew { cameras: Vec<RoomCamera> = [], rows: Vec<freemix.protocol.StatisticsRow> = [], refused: str = "" }
+priv struct RoomCrew { cameras: Vec<RoomCamera> = [], rows: Vec<freemix.protocol.StatisticsRow> = [], picture: Option<freemix.protocol.PictureFitRow> = .None, refused: str = "" }
 
 priv struct RoomCrewKept { role: str, made_ms: u64, cameras: Vec<RoomCamera>, stats: Vec<str> }
 
@@ -309,7 +309,7 @@ priv fn room_crew(room: std.sync.Mutex<RoomDesk>, role: str, token: str, now: u6
     let res = http.call(.Get, ROOM_DESK_ADDRESS, "Authorization: Bearer ${token}\r\n")
     let crew = RoomCrew {}
     if res.status == 200 { crew = std.json.decode<RoomCrew>(std.bytes.to_str(res.body.as_bytes()) ?? "") catch { _ => RoomCrew {} } }
-    let stats = freemix.webui.room_statistics(crew.rows)
+    let stats = freemix.webui.room_statistics(crew.rows, crew.picture)
     let cameras = crew.cameras.clone()
     room.with { mut desk =>
         desk.crew.retain { k => k.role != role }

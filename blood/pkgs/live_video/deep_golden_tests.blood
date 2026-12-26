@@ -19,6 +19,8 @@ priv fn dg_show() -> u64 fails { VideoError, freemix.titles.InstantiateError } {
     show.inputs.push(freemix.engine.ShowInput.initial(vid(41), "Clip", .Media { asset_uri: "asset://key.mov" }))
     add_alias(mut show, 30, .MixFeed(.Program))
     show.switcher.mixes.push(chain_mix(2, .Input(vid(30))))
+    // Reads mix 2 from the first tick on, so that the bank keeps it.
+    show.switcher.mixes.push(chain_mix(3, .Mix(2)))
     show.switcher.stingers[0].descriptor = .Some(freemix.switcher.StingerDescriptor {
         media_input: vid(41), preload: true, cut_point_frames: 2, audio_policy: .Muted, missing_media_fallback: .Cut })
     let cache = Cache.new()

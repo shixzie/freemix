@@ -100,6 +100,17 @@ pub fn Cache.scene_reuse(c: Cache) -> Option<SceneReuseStatus> {
     .Some(SceneReuseStatus { kept: count, bytes: scenes_bytes(s), limit_bytes: s.limit, drawn: s.drawn, reused: s.reused, refused: s.refused })
 }
 
+/// Scenes whose kept picture was shown when they were last asked for, at every size: their layers are not drawn now.
+pub fn Cache.standing_scenes(c: Cache, tick: u64) -> Vec<freemix.types.SceneId> {
+    let out: Vec<freemix.types.SceneId> = []
+    for one in c.scenes.kept {
+        // A size that is no longer asked for says nothing.
+        if one.tick + SCENE_REUSE_WAIT < tick || out.contains(one.scene) { continue }
+        if !(c.scenes.kept.any { k => k.scene == one.scene && k.tick + SCENE_REUSE_WAIT >= tick && !(k.used && k.picture.is_some()) }) { out.push(one.scene) }
+    }
+    move out
+}
+
 priv fn kept_bytes(one: KeptScene) -> u64 {
     let sum: u64 = 0
     if one.picture is .Some(p) { sum += p.data.len() }

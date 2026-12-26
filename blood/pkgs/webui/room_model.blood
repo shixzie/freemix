@@ -346,9 +346,18 @@ pub fn room_fader_gain(at: u64) -> i32 { freemix.ui.slider_permille_to_mdb(std.n
 pub fn room_gain_text(millidb: i32) -> str { freemix.ui.format_gain_text(millidb) }
 
 /// The lines of Studio's statistics page: name and rest in English and Spanish, "en|es|en|es".
-pub fn room_statistics(rows: Vec<freemix.protocol.StatisticsRow>) -> Vec<str> {
-    rows.map { row =>
-        let (name, rest) = freemix.ui.station_row_parts(row)
-        "${name.en}|${name.es}|${rest.en}|${rest.es}"
+/// Whether the pictures are in time stands before the counters.
+pub fn room_statistics(rows: Vec<freemix.protocol.StatisticsRow>, picture: Option<freemix.protocol.PictureFitRow> = .None) -> Vec<str> {
+    let out: Vec<str> = []
+    if picture is .Some(p) {
+        for (name, rest) in freemix.ui.station_picture_lines(p) {
+            // The rest can name an effect of the project; the bar parts the four texts.
+            out.push("${name.en}|${name.es}|${rest.en.replace("|", "/")}|${rest.es.replace("|", "/")}")
+        }
     }
+    for row in rows {
+        let (name, rest) = freemix.ui.station_row_parts(row)
+        out.push("${name.en}|${name.es}|${rest.en}|${rest.es}")
+    }
+    move out
 }

@@ -512,6 +512,11 @@ priv fn float_bus_source(
         }
         .Mix(number) => {
             if !freemix.switcher.mix_configured(show.switcher, number) { fail VideoError.MissingBus }
+            if left_out(cache.mixes, c, number) && show.switcher.mix(number) is .Some(mix) {
+                let base = float_switched(mut cache, mut run, c, show, project, sources, mix, depth + 1)?
+                let now = float_keyed(mut cache, mut run, c, show, project, sources, mix, .None, move base)?
+                return float_program_look(mut cache, run, show, move now, mix.fade_to_black.position, false)?
+            }
             previous_light(run, cache.mixes, c, number)?
         }
     }

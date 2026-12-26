@@ -54,6 +54,10 @@ test "mix frames: delayed keys retain actual pixels, upstream fade and tally, is
     show.switcher.mixes.push(chain_mix(9, .Input(freemix.switcher.input(333))))
     show.switcher.mixes.push(chain_mix(10, .Mix(9)))
     let layer = freemix.switcher.MixOverlay { source: .Mix(2), opacity: 255 }
+    // Reads both from the first tick on, so that the bank keeps them.
+    let reader = chain_mix(12, .Mix(3))
+    reader.keys[0] = .Some(freemix.switcher.MixOverlay { source: .Mix(2), opacity: 255 })
+    show.switcher.mixes.push(reader)
     let cache = Cache.new()
     let expected = render(mut cache, show, p, [], .Mix(2), W, H)?
     advance_mixes(mut cache, show, p, [])
@@ -80,4 +84,69 @@ test "mix frames: delayed keys retain actual pixels, upstream fade and tally, is
     for held in cache.mixes.current {
         if held.number == 3 { assert !held.tally.contains(.Input(green)) }
     }
+}
+
+test "mix frames: a mix that nobody reads is not drawn, and a cut to it shows its picture and never black" {
+    let (show, p) = out_rig([(.Program, .Clean), (.Mix { number: 2 }, .Clean)])
+    let red = freemix.switcher.input(2)
+    let green = freemix.switcher.input(3)
+    show.switcher.mixes.push(chain_mix(2, .Input(red)))
+    show.switcher.mixes.push(chain_mix(3, .Input(green)))
+    show.switcher.mixes.push(chain_mix(4, .Input(green)))
+    let cache = Cache.new()
+    let expected = render(mut cache, show, p, [], .Mix(2), W, H)?
+    for _ in 0..3 {
+        show.current_frame += 1
+        advance_mixes(mut cache, show, p, [])
+        assert cache.mixes.current.is_empty() && cache.mixes.previous.is_empty()
+        // An output draws its mix without the bank.
+        assert render_output(mut cache, show, p, [], oid(2), W, H)?.data == expected.data
+    }
+    // A monitor that draws after a command and before the next tick gets the picture too, in both renderers.
+    show.switcher.mixes[0].program = .Mix(4)
+    show.switcher.mixes[3].program = .Mix(2)
+    assert render(mut cache, show, p, [], .Program, W, H)?.data == expected.data
+    cache.linear.enabled = true
+    assert rgb(render(mut cache, show, p, [], .Program, W, H)?, 4, 4) == rgb(expected, 4, 4)
+    assert cache.linear.fallbacks == 0
+    cache.linear.enabled = false
+    // Two edges in one tick: Program shows mix 4, which now shows mix 3, which now shows mix 2.
+    show.switcher.mixes[0].program = .Mix(4)
+    show.switcher.mixes[3].program = .Mix(3)
+    show.switcher.mixes[2].program = .Mix(2)
+    show.current_frame += 1
+    advance_mixes(mut cache, show, p, [])
+    assert cache.mixes.previous.len() == 3 && cache.mixes.current.len() == 3
+    assert render_output(mut cache, show, p, [], oid(1), W, H)?.data == expected.data
+    for held in cache.mixes.previous { if held.number == 4 { assert held.tally.contains(.Input(red)) } }
+    // From here on the bank is one tick behind on each edge, as for any other mix.
+    show.switcher.mixes[1].program = .Input(green)
+    for ticks in 1..=4 {
+        show.current_frame += 1
+        advance_mixes(mut cache, show, p, [])
+        let still = render_output(mut cache, show, p, [], oid(1), W, H)?.data == expected.data
+        assert still == (ticks < 4)
+    }
+    // Released again: nothing is kept.
+    show.switcher.mixes[0].program = .Input(red)
+    show.switcher.mixes[3].program = .Input(green)
+    show.switcher.mixes[2].program = .Input(green)
+    show.current_frame += 1
+    advance_mixes(mut cache, show, p, [])
+    assert cache.mixes.current.is_empty()
+}
+
+test "mix frames: a loop or a missing input among mixes that wake is that mix's fault alone" {
+    let (show, p) = out_rig([(.Program, .Clean)])
+    let red = freemix.switcher.input(2)
+    show.switcher.mixes.push(chain_mix(2, .Input(red)))
+    show.switcher.mixes.push(chain_mix(3, .Input(freemix.switcher.input(333))))
+    let cache = Cache.new()
+    advance_mixes(mut cache, show, p, [])
+    show.switcher.mixes[0].program = .Mix(3)
+    show.switcher.mixes[0].preview = .Some(.Mix(2))
+    show.current_frame += 1
+    advance_mixes(mut cache, show, p, [])
+    assert (try render(mut cache, show, p, [], .Program, W, H)) is .Err(.MissingInput(333))
+    assert rgb(render(mut cache, show, p, [], .Preview, W, H)?, 4, 4) == rgb(render(mut cache, show, p, [], .Mix(2), W, H)?, 4, 4)
 }

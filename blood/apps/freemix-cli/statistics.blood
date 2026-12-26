@@ -114,7 +114,14 @@ pub fn statistics_text(page: freemix.protocol.StatisticsPage) -> str {
         let subject = if row.subject.is_empty() { "" } else { "[${remote_clean(row.subject)}]" }
         // Never a zero for something nobody could measure.
         let value = if row.value is .Some(n) { "${n} ${remote_clean(row.unit)}" } else { "unavailable (${remote_clean(row.missing ?? "unknown")})" }
-        out.push("${remote_clean(row.metric)}${subject} ${value}\n")
+        // Two blanks: a sentence of its own, for the translation too.
+        let about = match row.metric {
+            _ if row.value.is_none() => "",
+            "sound.output_underruns" => "  the show was late, so silence was sent to the sound output",
+            "sound.device_gaps" => "  times the sound device got nothing from its player; one hole can count twice",
+            _ => "",
+        }
+        out.push("${remote_clean(row.metric)}${subject} ${value}${about}\n")
     }
     for e in page.encoders {
         out.push("${remote_clean(e.kind)} ${e.id} ${remote_clean(e.pace)} queued=${e.queued} growth=${e.queue_growth} dropped=${e.dropped}")
@@ -127,6 +134,26 @@ pub fn statistics_text(page: freemix.protocol.StatisticsPage) -> str {
     if x.cost_permille is .Some(n) { out.push(" cost_cores=${milli_text(n.to_i64())}") }
     if x.idle_permille is .Some(n) { out.push(" idle_cores=${milli_text(n.to_i64())}") }
     out.push(" encoded_pixels_per_second=${x.encoded_pixels_per_second}\n")
+    if page.picture is .Some(p) { out.push(picture_fit_text(p)) }
+    out
+}
+
+/// One line for an operator: whether the pictures are in time, what costs most and what to take out.
+priv fn picture_fit_text(p: freemix.protocol.PictureFitRow) -> str {
+    if p.fits { return "pictures: in time\n" }
+    let out = "pictures: over by_us=${p.over_us}"
+    if p.heaviest_scene is .Some(id) { out.push(" heaviest_scene=${id} takes_us=${p.heaviest_us}") }
+    if p.change is .Some(c) {
+        out.push(if c.enough { " enough_to_remove=" } else { " helps_most_to_remove=" })
+        out.push(remote_clean(c.remove))
+        if !c.name.is_empty() { out.push(":${remote_clean(c.name)}") }
+        if c.mix is .Some(n) { out.push(" mix=${n}") }
+        if c.scene is .Some(n) { out.push(" scene=${n}") }
+        if c.layer is .Some(n) { out.push(" layer=${n}") }
+        out.push(" saves_us=${c.saves_us}")
+    }
+    if p.half_rate_fits { out.push(" half_frame_rate_fits") }
+    out.push("\n")
     out
 }
 

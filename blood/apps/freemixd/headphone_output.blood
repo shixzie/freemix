@@ -118,6 +118,21 @@ priv struct HeadphoneOutput {
     /// Ends playback for this launch.
     revoked: bool = false
     fault: Option<OutputFault> = .None
+    /// Since when the queue is too short for a step to a sink.
+    short_ms: Option<u64> = .None
+    /// `log.gaps` when the child began to play.
+    gaps_from: u64 = 0
+    past: OutputHoles = OutputHoles {}
+}
+
+/// What a listener may have heard, over all children and queues of this output.
+@derive(Copy, Eq, Show)
+priv struct OutputHoles {
+    /// The mixer gave nothing in time, so silence was sent.
+    underruns: u64 = 0
+    /// The player had nothing for the device, as the player tells it.
+    gaps: u64 = 0
+    trimmed: u64 = 0
 }
 
 @derive(Eq, Show, std.Json)
@@ -133,7 +148,11 @@ pub struct HeadphoneOutputStatus {
     /// How freemix-desktop's sound thread runs: realtime, realtime_kit, high or normal.
     @std.Json(omit_empty: true) priority: Option<str> = .None
     correction_ppm: i64 = 0
+    /// Times the mixer gave nothing in time, so silence was sent. Since the launch, as the next two.
     underruns: u64 = 0
+    /// Times the player had nothing for the device, as freemix-desktop or pacat tells it. What a sound server
+    /// loses by itself it does not tell. None: this player (FFmpeg, CoreAudio) tells nothing, which is not zero.
+    device_gaps: Option<u64> = .None
     trimmed_frames: u64 = 0
     available: bool = false
     cueing: bool = false
@@ -220,7 +239,29 @@ priv fn output_backoff(attempts: u64) -> u64 {
     std.num.min<u64>(ms, 10_000)
 }
 
+/// The counts so far, of the running child too.
+priv fn output_holes(o: HeadphoneOutput) -> OutputHoles {
+    let t = o.queues[0].telemetry()
+    OutputHoles { underruns: o.past.underruns + t.underruns, trimmed: o.past.trimmed + t.trimmed_frames,
+        gaps: o.past.gaps + (if o.stage == .Playing { o.log.gaps.saturating_sub(o.gaps_from) } else { 0u64 }) }
+}
+
+/// The child plays from now on. New queues, so that it starts live; the counts go on.
+priv fn begin_playing(mut o: HeadphoneOutput, now: u64) fails { OutputFault } {
+    let next = output_sides(o.config, o.channels) catch { _ => fail OutputFault.Protocol }
+    o.past = output_holes(o)
+    o.queues = move next
+    o.gaps_from = o.log.gaps
+    o.short_ms = .None
+    o.stage = .Playing
+    o.opened_ms = now
+    o.moved_ms = now
+    o.fault = .None
+}
+
 priv fn close_output(mut o: HeadphoneOutput) needs { freemix.process.Processes } {
+    o.past.gaps = output_holes(o).gaps
+    o.gaps_from = o.log.gaps
     if o.child.take() is .Some(child) { retire_camera(mut o.retiring, child) }
     o.pending.clear()
     o.sent = 0
@@ -310,11 +351,7 @@ priv fn service_output(mut o: HeadphoneOutput, child: u64, now: u64)
     if o.log.failed { fail OutputFault.Device }
     if status.phase is .Exited { .. } { fail OutputFault.Lost }
     if o.stage is .Opening && o.log.bound && o.log.started {
-        o.queues = output_sides(o.config, o.channels) catch { _ => fail OutputFault.Protocol }
-        o.stage = .Playing
-        o.opened_ms = now
-        o.moved_ms = now
-        o.fault = .None
+        begin_playing(mut o, now)?
     }
     if o.log.packets != o.packets {
         o.packets = o.log.packets
@@ -386,13 +423,14 @@ priv fn describe_headphones(o: HeadphoneOutput) -> HeadphoneOutputStatus {
     let state = match o.stage { .Off => "off", .Waiting => "waiting", .Opening => "opening", .Playing => "playing" }
     let status = HeadphoneOutputStatus { state: state.clone(), retries: o.retries }
     if o.fault is .Some(fault) { status.fault = .Some(output_fault(fault)) }
+    let holes = output_holes(o)
+    status.underruns = holes.underruns
+    if o.sink.is_some() { status.device_gaps = .Some(holes.gaps) }
+    status.trimmed_frames = holes.trimmed
     if o.stage != .Playing { return status }
-    let telemetry = o.queues[0].telemetry()
     status.buffered_frames = o.queues[0].fill_frames()
     status.in_flight_frames = if o.sink.is_some() { o.log.latency ?? SINK_PIPE } else { o.generated - o.packets * OUTPUT_PACKET }
     status.priority = o.log.priority.clone()
     status.correction_ppm = o.queues[0].correction_ppm()
-    status.underruns = telemetry.underruns
-    status.trimmed_frames = telemetry.trimmed_frames
     status
 }

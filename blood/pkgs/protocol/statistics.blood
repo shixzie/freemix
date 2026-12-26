@@ -59,6 +59,35 @@ pub struct ExtraEncodeRow {
     pub encoded_pixels_per_second: u64 = 0
 }
 
+/// One thing to take out of the show, by its place in the project.
+@derive(Eq, Show, std.Json)
+pub struct PictureChangeRow {
+    /// mix, transition, overlay, layer, key, effect, grade, turn, reflection or shadow.
+    pub remove: str
+    /// The effect's name, or the channel of an overlay.
+    @std.Json(omit_empty: true) pub name: str = ""
+    pub mix: Option<u64> = .None
+    pub scene: Option<u64> = .None
+    pub layer: Option<u64> = .None
+    pub saves_us: u64
+    /// Whether this alone is expected to be enough.
+    pub enough: bool
+}
+
+/// Whether the show's pictures are drawn in time. Times are measured for whole
+/// frames; what one part of the show takes of them is an estimate.
+@derive(Eq, Show, std.Json)
+pub struct PictureFitRow {
+    pub fits: bool
+    /// How far the slowest frame in a hundred is over the time of a frame.
+    pub over_us: u64
+    pub heaviest_scene: Option<u64> = .None
+    pub heaviest_us: u64 = 0
+    /// The smallest change that is enough, or the one that helps most.
+    pub change: Option<PictureChangeRow> = .None
+    pub half_rate_fits: bool = false
+}
+
 @derive(Eq, Show, std.Json)
 pub struct StatisticsPage {
     /// Since the daemon began to measure.
@@ -68,6 +97,8 @@ pub struct StatisticsPage {
     pub rows: Vec<StatisticsRow> = []
     pub encoders: Vec<EncoderRow> = []
     pub extra: ExtraEncodeRow
+    /// None while no frame was measured.
+    pub picture: Option<PictureFitRow> = .None
 }
 
 /// One rule as it applies. Values are in thousandths of the rule's unit, as
@@ -264,6 +295,12 @@ priv fn printable(text: str, most: u64) -> bool {
     true
 }
 
+priv fn validate_picture(picture: Option<PictureFitRow>) fails { WireError } {
+    let .Some(p) = picture else { return }
+    let .Some(c) = p.change else { return }
+    if !statistics_token(c.remove, 16) || !printable(c.name, 64) { fail bad_statistics("picture") }
+}
+
 pub fn StatisticsMessage.validate(m: StatisticsMessage) fails { WireError } {
     validate_request_id(m.request_id)?
     match m.body {
@@ -278,6 +315,7 @@ pub fn StatisticsMessage.validate(m: StatisticsMessage) fails { WireError } {
             if page.encoders.len() > MAX_STATISTICS_ENCODERS { fail bad_statistics("encoders") }
             for row in page.encoders { if !statistics_token(row.kind, 16) || !statistics_token(row.pace, 16) { fail bad_statistics("encoders") } }
             if !statistics_token(page.extra.answer, 16) || !statistics_token(page.extra.reason, 32) { fail bad_statistics("extra") }
+            validate_picture(page.picture)?
         },
         .Alerts(page) => {
             if !page.health.is_valid() { fail bad_statistics("health") }

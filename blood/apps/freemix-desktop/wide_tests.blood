@@ -36,11 +36,12 @@ test "device sound: a late block is one gap of silence, and broken values are si
     for word in [0x7fc0_0000u32, 0x7f80_0000, 0x3f00_0000] { more.push_u32_le(word) }
     p.add(more, mut fit)
     assert p.take(4, 4, false)[0] == wide_bytes([0.5, 0.5, 0.0, 0.0])
-    assert p.take(4, 4, false)[0] == wide_bytes([0.5, 0.0, 0.0, 0.0]) && p.silent == 3
+    assert p.take(4, 4, false)[0] == wide_bytes([0.5, 0.0, 0.0, 0.0]) && p.silent == 3 && p.gaps == 1
     p.add(wide_bytes([0.25, 0.25]), mut fit)
     assert p.take(4, 4, false)[0] == Vec.filled(16, 0u8)
-    // The end needs no lead: what is left is played.
-    assert p.take(4, 4, true)[0] == wide_bytes([0.25, 0.25, 0.0, 0.0]) && p.frames() == 0
+    // Waiting for sound is still the same gap, and the end is none.
+    assert p.gaps == 1
+    assert p.take(4, 4, true)[0] == wide_bytes([0.25, 0.25, 0.0, 0.0]) && p.frames() == 0 && p.gaps == 1
 }
 
 priv fn wide_chunk(v: f32) -> freemix.devices.PipewireChunk { freemix.devices.PipewireChunk { bytes: wide_bytes([v, v]), stride: 4 } }
@@ -88,4 +89,67 @@ test "device sound: a graph at another rate changes the count and not the tone o
         let level = std.f64.sqrt(re * re + im * im) * 2.0 / count.to_f64()
         assert level > 0.495 && level < 0.505
     }
+}
+
+priv fn gap_player(frames: u64) -> Player {
+    let p = Player { channels: 1 }
+    let fit = Fitter {}
+    p.add(wide_bytes(Vec.filled(frames, 0.5f32)), mut fit)
+    p
+}
+
+test "device sound: cycles missed before the first sound are no gap, later ones are one gap for each stretch" {
+    let p = gap_player(1000)
+    p.cycle(90_000, 100, 48_000)
+    assert p.gaps == 0
+    // Nothing was played yet: the start of the device may be jumpy.
+    p.cycle(90_500, 100, 48_000)
+    assert p.gaps == 0 && p.take(100, 100, false)[0] == wide_bytes(Vec.filled(100, 0.5f32))
+    p.cycle(90_600, 100, 48_000)
+    assert p.gaps == 0
+    let _ = p.take(100, 100, false)
+    // Three cycles without this process.
+    p.cycle(91_000, 100, 48_000)
+    assert p.gaps == 1
+    let _ = p.take(100, 100, false)
+    p.cycle(91_100, 100, 48_000)
+    assert p.gaps == 1
+}
+
+test "device sound: a clock that goes back, or another rate, is no gap, and counting goes on after it" {
+    let p = gap_player(1000)
+    p.cycle(48_000, 100, 48_000)
+    let _ = p.take(100, 100, false)
+    p.cycle(100, 100, 48_000)
+    assert p.gaps == 0
+    p.cycle(200, 100, 48_000)
+    assert p.gaps == 0
+    p.cycle(400, 100, 48_000)
+    assert p.gaps == 1
+    // More than a second ahead is a new timeline.
+    p.cycle(400_000, 100, 48_000)
+    assert p.gaps == 1
+    // Another rate: what was held is gone, and the new positions say nothing about the old ones.
+    p.restart()
+    assert p.frames() == 0
+    p.cycle(400_900, 100, 44_100)
+    assert p.gaps == 1 && p.take(100, 100, false)[0] == Vec.filled(400, 0u8) && p.gaps == 1
+    let fit = Fitter {}
+    p.add(wide_bytes(Vec.filled(400, 0.25f32)), mut fit)
+    p.cycle(401_000, 100, 44_100)
+    assert p.take(100, 100, false)[0] == wide_bytes(Vec.filled(100, 0.25f32)) && p.gaps == 1
+    p.cycle(401_300, 100, 44_100)
+    assert p.gaps == 2
+}
+
+test "device sound: a missed cycle that is then played short counts twice, and waiting for sound adds nothing" {
+    let p = gap_player(150)
+    p.cycle(1_000, 100, 48_000)
+    let _ = p.take(100, 100, false)
+    p.cycle(1_300, 100, 48_000)
+    assert p.take(100, 100, false)[0][199] != 0 && p.gaps == 2
+    // Not primed: neither missed cycles nor empty ones are new gaps.
+    p.cycle(1_700, 100, 48_000)
+    let _ = p.take(100, 100, false)
+    assert p.gaps == 2 && p.silent == 50
 }

@@ -5,6 +5,8 @@ namespace freemix.live_source
 // are lost, the numbered channels of a sound interface are mixed into front
 // left and right, and a source that is not there is replaced by the default
 // one. parec asks for channel c as channel c, and ends when the source does.
+// PulseAudio itself needs both words for that: with --no-remix alone it matches
+// names, and a source of speaker positions has no "aux0", so it would be silent.
 //
 // Where there is a PipeWire server, freemix-desktop reads the source without any of them.
 
@@ -15,7 +17,7 @@ priv fn pulse_args(d: freemix.devices.Device, channels: u64) -> Vec<str> {
     let map = "aux0".clone()
     for c in 1..channels { map.push(",aux${c}") }
     ["-c", PULSE_WIDE.clone(), "parec", "--raw", "--format=float32le", "--rate=48000", "--channels=${channels}", "--channel-map=${map}",
-        "--no-remix", "--latency-msec=40", "--client-name=FreeMix", "--property=node.dont-reconnect=true",
+        "--no-remix", "--no-remap", "--latency-msec=40", "--client-name=FreeMix", "--property=node.dont-reconnect=true",
         "--property=node.dont-fallback=true", "--device=${d.key[6..]}"].to_vec()
 }
 

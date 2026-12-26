@@ -176,6 +176,8 @@ test "bus input: tally follows a feed to its sources and forgets one that left a
     let (show, project) = feed_rig([])
     let cache = Cache.new()
     show.switcher.mixes.push(chain_mix(2, .Input(vid(30))))
+    // Reads mix 2 from the first tick on, so that the bank keeps it.
+    show.switcher.mixes.push(chain_mix(3, .Mix(2)))
     show.switcher.overlays[0].take(vid(30))
     show.switcher.overlays[0].position = .TopLeft
     take(mut show, 2)

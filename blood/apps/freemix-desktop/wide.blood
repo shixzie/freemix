@@ -66,6 +66,16 @@ pub struct Player {
     held: Vec<f32> = []
     primed: bool = false
     pub silent: u64 = 0
+    /// Times that the device got too little from this process: a cycle that was played short, and each stretch
+    /// of cycles that this process missed. A stretch that ends in a short cycle is counted as both.
+    /// Not seen: what PipeWire or the device loses after that, what was missed before the first sound or while
+    /// waiting for new sound, and a jump of the device's clock by more than a second. A block that PipeWire has no
+    /// buffer for (`put` answers false, also while nobody is linked) is not counted either.
+    pub gaps: u64 = 0
+    /// Of the gaps, those the daemon knows about.
+    told: u64 = 0
+    /// Where the next cycle of the device should begin.
+    due: Option<u64> = .None
 }
 
 pub fn Player.frames(p: Player) -> u64 { p.held.len() / p.channels }
@@ -99,9 +109,32 @@ pub fn Player.take(mut p: Player, count: u64, lead: u64, ended: bool) -> Vec<Vec
     p.held = p.held[have * p.channels..].to_vec()
     if p.primed && have < count {
         p.primed = false
-        if !ended { p.silent += count - have }
+        if !ended {
+            p.silent += count - have
+            p.gaps += 1
+        }
     }
     move out
+}
+
+/// A cycle of the device. When it went on without this process, it had nothing from it.
+pub fn Player.cycle(mut p: Player, position: u64, count: u64, rate: u64) {
+    if lost_frames(p.due, position, rate) > 0 && p.primed { p.gaps += 1 }
+    p.due = .Some(position + count)
+}
+
+/// The device has another rate now: what is held does not fit it.
+pub fn Player.restart(mut p: Player) {
+    p.held = []
+    p.primed = false
+    p.due = .None
+}
+
+/// Tells the daemon the sum of the gaps, when it changed.
+priv fn Player.tell(mut p: Player) needs { std.sys.Stdio } {
+    if p.gaps == p.told { return }
+    p.told = p.gaps
+    std.sys.Stdio.eprintln("gaps ${p.told}")
 }
 
 /// Interleaves what the links of each port brought in one cycle. A port without a link is silent.
@@ -336,9 +369,9 @@ priv fn play_wide(name: str, channels: u64, stereo: bool) needs { freemix.device
                 if fit.to != rate {
                     let .Some(next) = fitter(WIDE_RATE, rate, channels) else { fail Ending.Unsupported }
                     fit = move next
-                    player.held = []
-                    player.primed = false
+                    player.restart()
                 }
+                player.cycle(s.position(), count, rate)
                 lead = count + PLAY_SPARE * rate / WIDE_RATE
                 let blocks = player.take(count, lead, ended)
                 for c in 0..channels { let _ = s.put(c, blocks[c], 4) }
@@ -348,6 +381,7 @@ priv fn play_wide(name: str, channels: u64, stereo: bool) needs { freemix.device
                 let piped = if ended { 0u64 } else { freemix.devices.pipewire_waiting(0) / (channels * 4) }
                 meter.tell(piped + (player.frames() + fit.delay() + count) * WIDE_RATE / rate + device_delay(s, rate), std.sys.Clock.now())
             }
+            player.tell()
             if ended && player.frames() == 0 { return }
         }
         while !ended && s.cycles > 0 && player.frames() < lead {

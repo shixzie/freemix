@@ -194,6 +194,8 @@ test "deep pipeline: bus feeds and upstream mixes hand on 10-bit pictures" {
     show.inputs[1].source = .Device { stable_key: "cam" }
     add_alias(mut show, 30, .MixFeed(.Program))
     show.switcher.mixes.push(chain_mix(2, .Input(vid(2))))
+    // Reads mix 2 from the first tick on, so that the bank keeps it.
+    show.switcher.mixes.push(chain_mix(3, .Mix(2)))
     show.switcher.mixes[0].program = .Input(vid(2))
     show.current_frame = 0
     let first = [dp_camera()]

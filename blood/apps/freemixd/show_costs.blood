@@ -1,0 +1,221 @@
+namespace freemixd_main
+
+// What each part of the show costs to draw, against the others, for
+// `picture_fit`. The figures are ESTIMATES, about microseconds for a million
+// pixels on eight cores; nobody has measured the steps one by one. Only their
+// proportions count, because the daemon scales them to the frame times it
+// really has.
+
+priv const COST_FIXED: u64 = 3_400
+/// A whole picture of a mix: the picture itself, laid over black, and its fade.
+priv const COST_MIX: u64 = 900
+priv const COST_FADE: u64 = 1_100
+/// Any other transition: wipes, slides, and those in perspective.
+priv const COST_MOVE: u64 = 3_500
+priv const COST_OVERLAY: u64 = 1_200
+priv const COST_LAYER: u64 = 1_300
+priv const COST_TURN: u64 = 6_000
+priv const COST_KEY: u64 = 4_500
+priv const COST_POINT: u64 = 900
+priv const COST_AROUND: u64 = 1_800
+priv const COST_BLUR: u64 = 4_000
+priv const COST_GRADE: u64 = 3_500
+priv const COST_SET_LAYER: u64 = 4_500
+priv const COST_REFLECTION: u64 = 2_500
+priv const COST_SHADOW: u64 = 5_000
+/// A scene whose kept picture is shown again: a comparison and a copy.
+priv const COST_KEPT: u64 = 500
+
+/// More would not be read; the heaviest scenes have a few dozen parts.
+priv const MAX_COSTS: u64 = 512
+
+priv fn for_pixels(cost: u64, pixels: u64) -> u64 { cost.saturating_mul(pixels) / 1_000_000 }
+
+priv fn effect_cost(name: str) -> u64 {
+    match name { "blur" => COST_BLUR, "sharpen" | "deinterlace" => COST_AROUND, _ => COST_POINT }
+}
+
+priv fn add_source(mut out: Vec<freemix.switcher.MixSource>, source: freemix.switcher.MixSource) {
+    if !out.contains(source) { out.push(source) }
+}
+
+/// The overlays or keys of a mix that can be seen: the channel, counted from one, and what it shows.
+priv fn shown_overlays(show: freemix.engine.ShowState, mix: freemix.switcher.MixState) -> Vec<(u64, freemix.switcher.MixSource)> {
+    let out: Vec<(u64, freemix.switcher.MixSource)> = []
+    let channel = 0u64
+    if mix.number == 1 {
+        for ch in show.switcher.overlays {
+            channel += 1
+            if ch.source is .Some(id) && ch.opacity > 0 { out.push((channel, .Input(id))) }
+        }
+        return out
+    }
+    for key in mix.keys {
+        channel += 1
+        if key is .Some(k) && k.opacity > 0 { out.push((channel, k.source)) }
+    }
+    move out
+}
+
+priv fn seen(show: freemix.engine.ShowState, mix: freemix.switcher.MixState) -> Vec<freemix.switcher.MixSource> {
+    let out: Vec<freemix.switcher.MixSource> = [mix.program]
+    if mix.t_bar is .Some(bar) {
+        add_source(mut out, bar.from)
+        add_source(mut out, bar.to)
+    } else if mix.transition is .Some(run) {
+        add_source(mut out, run.from)
+        add_source(mut out, run.to)
+    }
+    for (_, source) in shown_overlays(show, mix) { add_source(mut out, source) }
+    move out
+}
+
+/// The mixes that are drawn: Program, those on an output or a monitor, and those that one of them shows.
+priv fn drawn_mixes(show: freemix.engine.ShowState, project: freemix.model.Project) -> Vec<u8> {
+    let out: Vec<u8> = [1]
+    for row in project.logical_outputs {
+        match row.source {
+            .Mix { number } => if !out.contains(number.to_u8()) { out.push(number.to_u8()) }
+            .MultiView { cells } => for cell in cells {
+                if cell is .Mix { number } && !out.contains(number.to_u8()) { out.push(number.to_u8()) }
+            }
+            _ => {}
+        }
+    }
+    let paths = freemix.switcher.mix_paths(show.switcher)
+    for mix in show.switcher.mixes {
+        if !out.contains(mix.number) && (show.switcher.mixes.any { other => paths.connected(other.number, mix.number) }) { out.push(mix.number) }
+    }
+    move out
+}
+
+priv fn clipped(from: i64, size: i64, most: i64) -> u64 {
+    std.num.max(0i64, std.num.min(from + size, most) - std.num.max(0i64, from)).to_u64()
+}
+
+/// Visible pixels of a layer.
+priv fn layer_pixels(show: freemix.engine.ShowState, g: freemix.model.LayerGeometry) -> u64 {
+    clipped(g.translation_x.to_i64(), g.width.to_i64(), show.canvas.width.to_i64()) * clipped(g.translation_y.to_i64(), g.height.to_i64(), show.canvas.height.to_i64())
+}
+
+/// What a virtual set adds to one of its layers.
+priv fn set_parts(set: freemix.model.VirtualSet, part: freemix.daemon_statistics.PictureCost, pixels: u64, mut parts: Vec<freemix.daemon_statistics.PictureCost>) {
+    for row in set.layers {
+        if row.layer.value != part.layer { continue }
+        if row.reflection.is_some() { parts.push(freemix.daemon_statistics.PictureCost { kind: .Reflection, units: for_pixels(COST_REFLECTION, pixels), ..part.clone() }) }
+        if row.shadow.is_some() { parts.push(freemix.daemon_statistics.PictureCost { kind: .Shadow, units: for_pixels(COST_SHADOW, pixels), ..part.clone() }) }
+    }
+}
+
+/// The steps of one layer that can be taken out by themselves.
+priv fn layer_parts(show: freemix.engine.ShowState, layer: freemix.model.Layer, part: freemix.daemon_statistics.PictureCost, set: Option<freemix.model.VirtualSet>, pixels: u64) -> Vec<freemix.daemon_statistics.PictureCost> {
+    let parts: Vec<freemix.daemon_statistics.PictureCost> = []
+    if layer.key.is_some() || layer.matte.is_some() { parts.push(freemix.daemon_statistics.PictureCost { kind: .Key, units: for_pixels(COST_KEY, pixels), ..part.clone() }) }
+    for e in layer.effects {
+        parts.push(freemix.daemon_statistics.PictureCost { kind: .Effect, name: e.name.clone(), units: for_pixels(effect_cost(e.name), pixels), ..part.clone() })
+    }
+    if show.grading.layers.any({ g => g.target.scene.value == part.scene && g.target.layer.value == part.layer }) {
+        parts.push(freemix.daemon_statistics.PictureCost { kind: .Grade, units: for_pixels(COST_GRADE, pixels), ..part.clone() })
+    }
+    if set is .Some(v) { set_parts(v, part, pixels, mut parts) }
+    else if layer.geometry.tilt_millidegrees != 0 { parts.push(freemix.daemon_statistics.PictureCost { kind: .Turn, units: for_pixels(COST_TURN, pixels), ..part.clone() }) }
+    move parts
+}
+
+priv fn scene_costs(show: freemix.engine.ShowState, scene: freemix.model.Scene, mut out: Vec<freemix.daemon_statistics.PictureCost>) {
+    let set: Option<freemix.model.VirtualSet> = .None
+    for v in show.virtual_sets { if v.scene == scene.id && v.enabled { set = .Some(v.clone()) } }
+    let canvas = show.canvas.width * show.canvas.height
+    for layer in scene.layers {
+        if !layer.enabled || layer.opacity == 0 || out.len() + 12 > MAX_COSTS { continue }
+        // A set's camera can bring any layer over the whole picture.
+        let pixels = if set.is_some() { canvas } else { layer_pixels(show, layer.geometry) }
+        let part = freemix.daemon_statistics.PictureCost { kind: .Layer, scene: scene.id.value, layer: layer.id.value, units: 0 }
+        let parts = layer_parts(show, layer, part, set, pixels)
+        let units = for_pixels(if set.is_some() { COST_SET_LAYER } else { COST_LAYER }, pixels)
+        for p in parts { units += p.units }
+        out.push(freemix.daemon_statistics.PictureCost { units, ..part })
+        for p in parts { if out.len() < MAX_COSTS { out.push(p.clone()) } }
+    }
+}
+
+/// A mix, the transition that runs in it, and its overlays.
+priv fn mix_costs(show: freemix.engine.ShowState, mix: freemix.switcher.MixState, canvas: u64, mut out: Vec<freemix.daemon_statistics.PictureCost>) {
+    // Program cannot be left out, so its own picture belongs to the fixed part.
+    out.push(freemix.daemon_statistics.PictureCost { kind: if mix.number == 1 { .Fixed } else { .Mix }, mix: mix.number, units: for_pixels(COST_MIX, canvas) })
+    let kind: Option<freemix.switcher.TransitionKind> = if mix.t_bar is .Some(bar) { .Some(bar.kind) } else if mix.transition is .Some(run) { .Some(run.kind) } else { .None }
+    if kind is .Some(k) {
+        out.push(freemix.daemon_statistics.PictureCost { kind: .Transition, mix: mix.number, units: for_pixels(if k is .Fade { COST_FADE } else { COST_MOVE }, canvas) })
+    }
+    for (channel, _) in shown_overlays(show, mix) {
+        out.push(freemix.daemon_statistics.PictureCost { kind: .Overlay, mix: mix.number, name: "${channel}", units: for_pixels(COST_OVERLAY, canvas) })
+    }
+}
+
+/// The scene that an input shows.
+priv fn scene_of(show: freemix.engine.ShowState, source: freemix.switcher.MixSource) -> Option<freemix.types.SceneId> {
+    let .Input(id) = source else { return .None }
+    let .Some(i) = show.input_index(freemix.live_video.acquired_input(show, id) ?? id) else { return .None }
+    if show.inputs[i].source is .Scene { scene } { .Some(scene) } else { .None }
+}
+
+/// The scenes that layers of this one show.
+priv fn scenes_inside(show: freemix.engine.ShowState, scene: freemix.model.Scene) -> Vec<freemix.types.SceneId> {
+    let out: Vec<freemix.types.SceneId> = []
+    for layer in scene.layers {
+        if !layer.enabled { continue }
+        let inner: Option<freemix.types.SceneId> = match layer.source {
+            .Input { id } => scene_of(show, .Input(id))
+            .Scene { id } => .Some(id)
+        }
+        if inner is .Some(id) { out.push(id) }
+    }
+    move out
+}
+
+/// Everything that is drawn for each frame now. Each scene counts once: its picture is shared.
+/// The layers of a scene in `standing` are not drawn, as its kept picture is shown again.
+pub fn show_costs(show: freemix.engine.ShowState, project: freemix.model.Project, standing: [freemix.types.SceneId]) -> Vec<freemix.daemon_statistics.PictureCost> {
+    let canvas = show.canvas.width.saturating_mul(show.canvas.height)
+    let out: Vec<freemix.daemon_statistics.PictureCost> = [freemix.daemon_statistics.PictureCost { kind: .Fixed, units: for_pixels(COST_FIXED, canvas) }]
+    let feeds: Vec<freemix.switcher.MixSource> = []
+    for number in drawn_mixes(show, project) {
+        let .Some(mix) = show.switcher.mix(number) else { continue }
+        mix_costs(show, mix, canvas, mut out)
+        for source in seen(show, mix) { add_source(mut feeds, source) }
+    }
+    for row in project.logical_outputs { if row.source is .Input { input } { add_source(mut feeds, .Input(input)) } }
+    let waiting: Vec<freemix.types.SceneId> = []
+    for source in feeds { if scene_of(show, source) is .Some(id) { waiting.push(id) } }
+    let done: Vec<freemix.types.SceneId> = []
+    let next = 0u64
+    while next < waiting.len() {
+        let id = waiting[next]
+        next += 1
+        if done.contains(id) { continue }
+        done.push(id)
+        let .Some(k) = show.scene_index(id) else { continue }
+        if standing.any({ s => s == id }) {
+            // Taking a layer out would save nothing.
+            out.push(freemix.daemon_statistics.PictureCost { kind: .Fixed, scene: id.value, units: for_pixels(COST_KEPT, canvas) })
+            continue
+        }
+        scene_costs(show, show.scenes[k], mut out)
+        for inner in scenes_inside(show, show.scenes[k]) { waiting.push(inner) }
+    }
+    move out
+}
+
+priv fn fit_row(fit: freemix.daemon_statistics.PictureFit) -> freemix.protocol.PictureFitRow {
+    let out = freemix.protocol.PictureFitRow { fits: fit.over_us == 0, over_us: fit.over_us, half_rate_fits: fit.half_rate }
+    if fit.scene is .Some((id, us)) {
+        out.heaviest_scene = .Some(id)
+        out.heaviest_us = us
+    }
+    if fit.change is .Some(c) {
+        let p = c.part
+        out.change = .Some(freemix.protocol.PictureChangeRow { remove: p.kind.token(), name: p.name.clone(), mix: if p.mix == 0 { .None } else { .Some(p.mix.to_u64()) },
+            scene: if p.scene == 0 { .None } else { .Some(p.scene) }, layer: if p.layer == 0 { .None } else { .Some(p.layer) }, saves_us: c.saves_us, enough: c.enough })
+    }
+    out
+}

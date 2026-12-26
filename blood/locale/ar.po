@@ -3009,6 +3009,14 @@ msgctxt "cli.a31d4f717f48"
 msgid "says unavailable and why. Values are in the rule's own unit: shares from 0 to 1, bytes, seconds, frames or a count."
 msgstr "يظهر غير متاح مع السبب. القيم بوحدة القاعدة نفسها: نسب من 0 إلى 1 أو بايتات أو ثوانٍ أو إطارات أو عدد."
 
+msgctxt "cli.d52d2ce8e6db"
+msgid "the show was late, so silence was sent to the sound output"
+msgstr "تأخر العرض فأُرسل صمت إلى مخرج الصوت"
+
+msgctxt "cli.8c0a5ae8a037"
+msgid "times the sound device got nothing from its player; one hole can count twice"
+msgstr "مرات لم يتلقَّ فيها جهاز الصوت شيئًا من مشغّله؛ وقد يُحسب الانقطاع الواحد مرتين"
+
 msgctxt "cli.3a58dc560bf3"
 msgid "Rules belong to this station. Without --alerts FILE at the daemon's launch, edits last until it ends."
 msgstr "تخص القواعد هذه المحطة. من دون --alerts FILE عند تشغيل الخادم تدوم التعديلات حتى ينتهي."
@@ -9924,3 +9932,23 @@ msgstr "لم يُفتح هذا المشروع ولم يتغيّر: يتضمن re
 msgctxt "web.7c904dd1c62d"
 msgid "Sound does not get through"
 msgstr "الصوت لا يصل"
+
+msgctxt "web.239ec795fe6c"
+msgid "Pictures are in time"
+msgstr "تخرج الصور في وقتها"
+
+msgctxt "web.d183de19a8d7"
+msgid "Pictures are too slow by"
+msgstr "تتأخر الصور بمقدار"
+
+msgctxt "web.b97d9a9a8649"
+msgid "Probably enough to take out"
+msgstr "يكفي على الأرجح إزالة"
+
+msgctxt "web.b19db322041f"
+msgid "Helps most to take out, but is not enough"
+msgstr "أكثر ما يفيد إزالته، لكنه لا يكفي"
+
+msgctxt "web.bf68da2d7423"
+msgid "Half the frame rate would fit"
+msgstr "يكفي الوقت بنصف معدل الإطارات"

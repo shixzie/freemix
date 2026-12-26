@@ -9,7 +9,7 @@ priv layer RoomShots: http.App needs { http.App } {
             if req.bearer() != .Some("switch") { return http.Response.status(401) }
             let camera = "{\"input\":2,\"state\":\"ready\",\"run\":7,\"generation\":1,\"epoch\":5,\"presets\":3,\"recalling\":null}"
             let refused = if req.method() == .Post && (std.bytes.to_str(req.query()) ?? "") != "input=2&slot=1&run=7&generation=1&epoch=5" { "conflict" } else { "" }
-            return http.Response.ok("{\"cameras\":[${camera}],\"rows\":[{\"metric\":\"cpu.system\",\"unit\":\"permille\",\"value\":125}],\"refused\":\"${refused}\"}").with_content_type("application/json")
+            return http.Response.ok("{\"cameras\":[${camera}],\"rows\":[{\"metric\":\"cpu.system\",\"unit\":\"permille\",\"value\":125}],\"picture\":{\"fits\":false,\"over_us\":12340,\"heaviest_scene\":2,\"heaviest_us\":9000,\"change\":{\"remove\":\"effect\",\"name\":\"blur\",\"scene\":2,\"layer\":3,\"saves_us\":15000,\"enough\":true},\"half_rate_fits\":true},\"refused\":\"${refused}\"}").with_content_type("application/json")
         }
         if (std.bytes.to_str(req.path()) ?? "") != "/api/monitor/room" { return http.App.handle(mut req) }
         if req.bearer() is .None { return http.Response.status(401) }
@@ -127,9 +127,17 @@ test "web room: a camera goes to a preset only from where the page saw it, and s
             assert std.text.count(html, "data-op='recall'") == 3 && html.contains("id='cameras'")
             wg_help("room with a camera", html)
             let .Some(state) = rm_state(server, jar) else { assert false; return }
-            assert state.stats.len() == 1 && state.stats[0] == "Processor, whole machine|Procesador, todo el equipo|: 12.5 %|: 12.5 %"
+            assert state.stats.len() == 4 && state.stats[0] == "Pictures are too slow by|Las imágenes tardan de más|: 12.3 ms|: 12.3 ms"
+            assert state.stats[1] == "Probably enough to take out|Probablemente basta con quitar|: the effect blur of layer 3 in scene 2, 15.0 ms|: el efecto blur de la capa 3 de la escena 2, 15.0 ms"
+            assert state.stats[2] == "Half the frame rate would fit|Con la mitad de fotogramas por segundo cabría||" && state.stats[3] == "Processor, whole machine|Procesador, todo el equipo|: 12.5 %|: 12.5 %"
             // The page's script names these counters word for word, or a loaded language would not find them.
             let named = freemix.catalog.catalog_page_texts(html)
+            for (fits, enough) in [(true, true), (false, true), (false, false)] {
+                let change = freemix.protocol.PictureChangeRow { remove: "mix", mix: .Some(2), saves_us: 1, enough }
+                for (name, _) in freemix.ui.station_picture_lines(freemix.protocol.PictureFitRow { fits, over_us: 1, change: .Some(change), half_rate_fits: true }) {
+                    assert named.contains((name.en.clone(), name.es.clone()))
+                }
+            }
             for metric in ["input.ticks_without_picture", "input.ticks_without_picture_rate", "input.pictures_waiting", "input.picture_bytes", "input.pictures_dropped", "input.largest_drop", "input.giving_back", "timecode.running_free", "timecode.jumps", "input.page_starts_again",
                 "show.answers_held", "show.answer_hold_max", "show.answers_unknown"] {
                 let (name, _) = freemix.ui.station_row_parts(freemix.protocol.StatisticsRow { metric: metric.clone(), unit: "count", value: .Some(1) })

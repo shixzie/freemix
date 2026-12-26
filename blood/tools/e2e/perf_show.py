@@ -29,6 +29,90 @@ def ports(n):
     return out
 
 
+def numbers(text):
+    """The kernel's lists: 0-2,8 is 0, 1, 2, 8."""
+    out = set()
+    for part in text.strip().split(","):
+        a, _, b = part.partition("-")
+        out.update(range(int(a), int(b or a) + 1))
+    return out
+
+
+class Places(threading.Thread):
+    """Four times a second: the processor of the show thread, and whether a running thread of an encoder is on the same core."""
+
+    def __init__(self, show):
+        super().__init__(daemon=True)
+        self.show, self.pid, self.over = show, show.child.pid, threading.Event()
+        self.seen, self.moved, self.same, self.beside, self.last = collections.Counter(), 0, 0, 0, None
+        self.near = {}
+        self.began, self.waited = time.time(), self.waiting()
+
+    def waiting(self):
+        """Seconds that the show thread was ready to run and had no processor."""
+        try:
+            with open("/proc/%d/task/%d/schedstat" % (self.pid, self.pid)) as f:
+                return int(f.read().split()[1]) / 1e9
+        except (OSError, IndexError):
+            return None
+
+    @staticmethod
+    def place(path):
+        """(state, processor)"""
+        with open(path) as f:
+            rest = f.read().rsplit(") ", 1)[1].split()
+        return rest[0], int(rest[36])
+
+    def siblings(self, cpu):
+        if cpu not in self.near:
+            try:
+                with open("/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list" % cpu) as f:
+                    self.near[cpu] = numbers(f.read()) - {cpu}
+            except (OSError, ValueError):
+                self.near[cpu] = set()
+        return self.near[cpu]
+
+    def run(self):
+        below, looks = [], 0
+        while not self.over.wait(0.25):
+            if looks % 16 == 0:
+                below = list(self.show.cpu()[1])
+            looks += 1
+            try:
+                at = self.place("/proc/%d/task/%d/stat" % (self.pid, self.pid))[1]
+            except (OSError, IndexError):
+                return
+            busy = set()
+            for path in (p for pid in below for p in glob.glob("/proc/%d/task/*/stat" % pid)):
+                try:
+                    state, cpu = self.place(path)
+                except (OSError, IndexError):
+                    continue
+                if state == "R":
+                    busy.add(cpu)
+            self.seen[at] += 1
+            self.moved += self.last not in (None, at)
+            self.last = at
+            self.same += at in busy
+            self.beside += bool(self.siblings(at) & busy)
+
+    def told(self):
+        now, took = self.waiting(), time.time() - self.began
+        self.over.set()
+        self.join(10)
+        looks = max(1, sum(self.seen.values()))
+        wait = None if None in (now, self.waited) else (now - self.waited) / took * 1000
+        return {"show_cpus": dict(self.seen.most_common()), "show_moved": self.moved, "show_looks": looks, "encoder_same_cpu": self.same / looks,
+                "encoder_same_core": self.beside / looks if any(self.near.values()) else None, "show_waited_ms_per_s": wait}
+
+
+def places_line(r):
+    beside, wait = r["encoder_same_core"], r["show_waited_ms_per_s"]
+    return "the show thread ran on processors %s; elsewhere than before in %d of %d looks; a running encoder thread on its processor in %.0f %% of them, on the other half of its core in %s; it waited for a processor %s" % (
+        ", ".join("%d (%.0f %%)" % (c, 100 * n / r["show_looks"]) for c, n in r["show_cpus"].items()), r["show_moved"], r["show_looks"], 100 * r["encoder_same_cpu"],
+        "unknown (the machine names no halves)" if beside is None else "%.0f %%" % (100 * beside), "for an unknown time" if wait is None else "%.1f ms in each second" % wait)
+
+
 class Show:
     """One daemon with one project, made by a scenario."""
 
@@ -205,7 +289,7 @@ class Show:
                 out.setdefault("threads", {})[r.get("subject", "")] = r.get("value") or 0
             elif name not in out:
                 out[name] = r.get("value")
-        out["encoders"] = page.get("encoders", [])
+        out["encoders"], out["picture"] = page.get("encoders", []), page.get("picture")
         return out
 
     def cpu(self):
@@ -231,6 +315,8 @@ class Show:
         """Samples until the time is over. The daemon keeps its last 256 frames, so a sample comes more often than that."""
         rows, every = [], 256 / self.fps * 0.9
         first, began, (own, held) = self.stats(), time.time(), self.cpu()
+        places = Places(self)
+        places.start()
         used = 0
         while time.time() < began + seconds:
             time.sleep(min(every, max(0.2, began + seconds - time.time())))
@@ -242,6 +328,9 @@ class Show:
             used += sum(max(0, v - held.get(pid, 0)) for pid, v in below.items())
             held.update(below)
         took = time.time() - began
+        where = places.told()
+        self.extra.update(where)
+        self.notes.append(places_line(where))
         return first, rows, took, [(now - own) / took, used / took]
 
     def profile(self):
@@ -370,6 +459,9 @@ def measure(scene, canvas):
         count, repeats, longest, missing, read, where = judge(show.recording, show.fps, begin, begin + took)
         out.update(recorded=count, repeats=repeats, longest=longest, missing=missing, numbered=read, repeats_at=where)
         out.update(show.extra)
+        told = [r["picture"] for r in rows if r.get("picture") and not r["picture"]["fits"]]
+        if told:
+            show.notes.append("the daemon said in %d of %d readings that its pictures are late; the last: %s" % (len(told), len(rows), json.dumps(told[-1])))
         why = []
         if out["p99"] > out["budget"]:
             why.append("p99 %.1f ms is over the %.1f ms of a frame" % (out["p99"], out["budget"]))

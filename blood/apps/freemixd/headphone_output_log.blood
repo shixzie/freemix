@@ -82,6 +82,8 @@ priv struct OutputLog {
     latency: Option<u64> = .None
     /// How its sound thread runs: realtime, realtime_kit, high or normal.
     priority: Option<str> = .None
+    /// Times this child had no sound for the device, as it tells them itself.
+    gaps: u64 = 0
     /// Buffers the device has accepted.
     packets: u64 = 0
 }
@@ -92,6 +94,12 @@ priv fn output_line(mut log: OutputLog, text: str) {
         if n > 0 && n < 48_000 * 60 { log.latency = .Some(n) }
         return
     }
+    // freemix-desktop tells the sum, pacat each one.
+    if text.starts_with("gaps ") {
+        log.gaps = std.num.max<u64>(log.gaps, std.num.parse_u64(text[5..]) ?? 0)
+        return
+    }
+    if text.starts_with("Stream underrun") { log.gaps += 1; return }
     if text.starts_with("priority ") {
         if freemix.live_source.sound_priority(text[9..]) is .Some(p) { log.priority = .Some(p.word()) }
         return
@@ -128,7 +136,8 @@ priv fn read_output_log(mut log: OutputLog, tail: freemix.process.StderrTail) fa
     let from = log.seen - tail.dropped
     for i in from..tail.bytes.len() {
         let b = tail.bytes[i]
-        if b == 10 {
+        // pacat writes its clock over one line, again and again.
+        if b == 10 || b == 13 {
             if !log.skipping {
                 let text = std.text.from_utf8_lossy(log.line.view_of())
                 output_line(mut log, text)

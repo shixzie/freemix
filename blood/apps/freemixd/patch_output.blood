@@ -11,18 +11,23 @@ namespace freemixd_main
 // On macOS the child is FFmpeg, as for the headphones. On Linux it is pacat,
 // for a PulseAudio or PipeWire sink. FFmpeg cannot do that: its layouts lose
 // channels past the 14th, and a sink that is not there plays on the default
-// one. pacat names every channel by number and asks PipeWire neither to remix
-// nor to move or replace the sink. (PulseAudio itself refuses a missing sink,
-// but its module-rescue-streams, if loaded, may move a lost one.)
+// one. pacat asks PipeWire neither to remix nor to move or replace the sink.
+// PulseAudio itself matches channels by name unless told not to, and "aux0" is
+// no name of a stereo sink: that would play nothing. (It refuses a missing
+// sink, but its module-rescue-streams, if loaded, may move a lost one.)
 //
 // The sink's pace is the pipe's: pacat reads no faster than the sink plays,
-// and the queue corrects the difference to the show.
+// and the queue corrects the difference to the show. A show thread that comes
+// late finds the pipe lower and the queue short, and mixes the missing blocks
+// right after. So a short queue is waited for while the pipe still lasts.
 
 priv const PATCH_OUTPUT_HELP: str = "  --patch-output DEVICE          play the project's output patch on this device: pulse:SINK on Linux\n                                (`pactl list short sinks`) or coreaudio:UID on macOS. No other device is\n                                used. Needs --native-media and --patch-player\n  --patch-player FILE            the absolute path of the program that plays it, not a link:\n                                freemix-desktop or pacat on Linux, FFmpeg on macOS\n"
 
-/// Frames of the pipe to pacat: 43 ms.
+/// Frames of the pipe to the player: 43 ms.
 priv const SINK_PIPE: u64 = 2048
 priv const SINK_STEP: u64 = 480
+/// How long a short queue is waited for, before silence goes out: less than the pipe holds.
+priv const SINK_HOLD_MS: u64 = 40
 
 /// As `HeadphoneGrant`: no Show, and never in an error or a status.
 @derive(Eq)
@@ -33,6 +38,8 @@ priv struct PatchOutput {
     program: HelperProgram
     mix: Option<freemix.live_audio.OutputPatch> = .None
     out: Option<HeadphoneOutput> = .None
+    /// The counts of closed outputs: they go on when the project has a patch again.
+    past: OutputHoles = OutputHoles {}
     /// Children of a closed channel count.
     retiring: Vec<u64> = []
 }
@@ -94,6 +101,7 @@ priv fn sync_patch(mut slot: Option<PatchOutput>, show: freemix.engine.ShowState
         let revoked = false
         if p.out.take() is .Some(old) {
             revoked = old.revoked
+            p.past = output_holes(old)
             close_output(mut old)
             for child in old.retiring { p.retiring.push(child) }
         }
@@ -102,6 +110,7 @@ priv fn sync_patch(mut slot: Option<PatchOutput>, show: freemix.engine.ShowState
             (try make_output(p.device, p.program, show.frame_rate, channels)) is .Ok(next) {
             next.sink = sink_name(p.device)
             next.revoked = revoked
+            next.past = p.past
             p.mix = .Some(move mix)
             p.out = .Some(move next)
         }
@@ -143,7 +152,10 @@ priv fn close_patch(mut slot: Option<PatchOutput>) -> bool needs { freemix.proce
 
 priv fn patch_status(slot: Option<PatchOutput>) -> Option<HeadphoneOutputStatus> {
     let .Some(p) = slot else { return .None }
-    let .Some(out) = p.out else { return .Some(HeadphoneOutputStatus { state: "off" }) }
+    let .Some(out) = p.out else {
+        return .Some(HeadphoneOutputStatus { state: "off", underruns: p.past.underruns, trimmed_frames: p.past.trimmed,
+            device_gaps: if sink_name(p.device).is_some() { .Some(p.past.gaps) } else { .None } })
+    }
     let status = describe_headphones(out)
     status.available = out.stage == .Playing
     .Some(move status)
@@ -151,13 +163,15 @@ priv fn patch_status(slot: Option<PatchOutput>) -> Option<HeadphoneOutputStatus>
 
 // ---- PulseAudio and PipeWire ----
 
-/// Channel c of stdin is channel c of the sink, or its left and right.
+/// Channel c of stdin is channel c of the sink, or its left and right. Verbose, since only then it tells of gaps.
 priv fn sink_args(sink: str, channels: u64, stereo: bool = false) -> Vec<str> {
     let map = if stereo { "front-left,front-right".clone() } else { "aux0".clone() }
     if !stereo { for c in 1..channels { map.push(",aux${c}") } }
-    ["--playback", "--raw", "--format=float32le", "--rate=48000", "--channels=${channels}", "--channel-map=${map}", "--no-remix",
+    let args: Vec<str> = ["--playback", "--raw", "--format=float32le", "--rate=48000", "--channels=${channels}", "--channel-map=${map}", "--no-remix",
         "--latency-msec=60", "--client-name=FreeMix", "--stream-name=${if stereo { "Headphones" } else { "Output patch" }}",
-        "--property=node.dont-reconnect=true", "--property=node.dont-fallback=true", "--device=${sink}"].to_vec()
+        "--property=node.dont-reconnect=true", "--property=node.dont-fallback=true", "--device=${sink}", "--verbose"].to_vec()
+    if !stereo { args.push("--no-remap") }
+    args
 }
 
 /// The same for freemix-desktop, which needs no PulseAudio server.
@@ -171,6 +185,18 @@ priv fn sink_env() -> Vec<str> needs { std.sys.Env } {
     env
 }
 
+/// Whether the mixer's next block may still come before the device needs it. A step takes some frames more
+/// or fewer than it gives.
+priv fn sink_waits(mut o: HeadphoneOutput, now: u64) -> bool {
+    if !o.queues[0].is_primed() || o.queues[0].fill_frames() >= SINK_STEP + 8 {
+        o.short_ms = .None
+        return false
+    }
+    let since = o.short_ms ?? now
+    o.short_ms = .Some(since)
+    now.saturating_sub(since) < SINK_HOLD_MS
+}
+
 /// The pipe is kept full. The opening silence is twice what it holds, so once
 /// that is gone pacat is reading.
 priv fn service_sink(mut o: HeadphoneOutput, child: u64, now: u64) needs { freemix.process.Processes } fails { OutputFault } {
@@ -181,14 +207,10 @@ priv fn service_sink(mut o: HeadphoneOutput, child: u64, now: u64) needs { freem
             if now.saturating_sub(o.opened_ms) >= OUTPUT_OPEN_MS { fail OutputFault.Timeout }
             return
         }
-        o.queues = output_sides(o.config, o.channels) catch { _ => fail OutputFault.Protocol }
-        o.stage = .Playing
-        o.opened_ms = now
-        o.moved_ms = now
-        o.fault = .None
+        begin_playing(mut o, now)?
     }
     let steps = 0u64
-    while room && steps < OUTPUT_LEAD / SINK_STEP {
+    while room && steps < OUTPUT_LEAD / SINK_STEP && !sink_waits(mut o, now) {
         pull_output(mut o, SINK_STEP)
         room = flush_output(mut o, child)?
         steps += 1

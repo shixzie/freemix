@@ -40,6 +40,8 @@ pub struct AudioStatus {
 
 pub struct MediaState {
     video: freemix.live_video.Cache
+    /// What the parts of the show cost to draw; looked at once a second.
+    costs: Vec<freemix.daemon_statistics.PictureCost> = []
     /// When the first outputs were served.
     hls_since: Option<u64> = .None
     output_caches: Vec<OutputCache> = []

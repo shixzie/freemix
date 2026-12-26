@@ -1,0 +1,45 @@
+namespace freemix.daemon_statistics
+
+priv fn fit_show() -> Vec<PictureCost> {
+    // 100 units, so a frame of 50 ms gives each unit 500 us.
+    [
+        PictureCost { kind: .Fixed, units: 20 }, PictureCost { kind: .Mix, mix: 2, units: 10 },
+        PictureCost { kind: .Layer, scene: 7, layer: 1, units: 20 },
+        PictureCost { kind: .Layer, scene: 7, layer: 2, units: 45 }, PictureCost { kind: .Effect, scene: 7, layer: 2, name: "blur", units: 38 },
+        PictureCost { kind: .Layer, scene: 9, layer: 1, units: 5 },
+    ].to_vec()
+}
+
+priv fn fit_of(costs: [PictureCost], p99: u64, budget: u64) -> PictureFit {
+    match picture_fit(costs, .Some(p99), budget) { .Some(fit) => move fit, .None => PictureFit { over_us: 987_654_321 } }
+}
+
+priv fn change_of(fit: PictureFit) -> PictureChange {
+    match fit.change { .Some(c) => c.clone(), .None => PictureChange { part: PictureCost { kind: .Fixed, units: 0 }, saves_us: 0, enough: false } }
+}
+
+test "picture fit: names the heaviest scene and the smallest change that is enough" {
+    let fit = fit_of(fit_show(), 50_000, 33_333)
+    assert fit.over_us == 16_667 && fit.scene == .Some((7u64, 32_500u64)) && fit.half_rate
+    let change = change_of(fit)
+    // The whole layer would do as well, but takes more away.
+    assert change.enough && change.saves_us == 19_000 && change.part.kind == .Effect && change.part.name == "blur" && change.part.layer == 2
+    // 5 ms too much. The second mix takes exactly that, which is too close to promise; layer 1 is the next.
+    let near = change_of(fit_of(fit_show(), 50_000, 45_000))
+    assert near.enough && near.part.kind == .Layer && near.part.layer == 1 && near.saves_us == 10_000
+}
+
+test "picture fit: without a change that is enough it names the one that helps most and says so" {
+    let fit = fit_of(fit_show(), 50_000, 16_666)
+    let change = change_of(fit)
+    assert !change.enough && change.part.kind == .Layer && change.part.layer == 2 && change.saves_us == 22_500 && !fit.half_rate
+}
+
+test "picture fit: in time there is nothing to change, and unmeasured is no answer" {
+    let fit = fit_of(fit_show(), 20_000, 33_333)
+    assert fit.over_us == 0 && fit.change is .None && fit.scene is .Some(_)
+    assert picture_fit(fit_show(), .None, 33_333) is .None && picture_fit([], .Some(1), 33_333) is .None && picture_fit(fit_show(), .Some(1), 0) is .None
+    // Nothing but the fixed part: too slow, and nothing here to take out.
+    let bare = fit_of([PictureCost { kind: .Fixed, units: 1 }], 50_000, 33_333)
+    assert bare.over_us == 16_667 && bare.change is .None && bare.scene is .None
+}

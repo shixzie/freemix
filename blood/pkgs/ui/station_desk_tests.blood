@@ -114,6 +114,27 @@ test "capacity: Studio never calls an unmeasured encoder free" {
     }
 }
 
+test "capacity: Studio names the part of the show that makes frames late, before it speaks of encoders" {
+    let page = freemix.protocol.StatisticsPage { at_ms: 1, cost_us: 2, extra: freemix.protocol.ExtraEncodeRow { answer: "yes", reason: "fits" } }
+    let fit = freemix.protocol.PictureFitRow { fits: true, over_us: 0, heaviest_scene: .Some(2) }
+    page.picture = .Some(fit.clone())
+    assert station_capacity(StationData { page: .Some(page.clone()) }).en == "One more 1080p60 encode fits."
+    fit.fits = false
+    fit.over_us = 12_340
+    fit.change = .Some(freemix.protocol.PictureChangeRow { remove: "effect", name: "blur", scene: .Some(2), layer: .Some(3), saves_us: 15_000, enough: true })
+    page.picture = .Some(fit.clone())
+    let said = station_capacity(StationData { page: .Some(page.clone()) })
+    assert said.en == "Frames take 12.3 ms too long. It should be enough to remove the effect blur of layer 3 in scene 2 (about 15.0 ms)."
+    assert said.es == "Los fotogramas tardan 12.3 ms de más. Debería bastar con quitar el efecto blur de la capa 3 de la escena 2 (unos 15.0 ms)."
+    let lines = station_picture_lines(fit)
+    assert lines.len() == 2 && lines[0].1.en == ": 12.3 ms" && lines[1].1.en == ": the effect blur of layer 3 in scene 2, 15.0 ms" && lines[1].0.en.starts_with("Probably enough")
+    fit.change = .Some(freemix.protocol.PictureChangeRow { remove: "mix", mix: .Some(4), saves_us: 3_000, enough: false })
+    fit.half_rate_fits = true
+    page.picture = .Some(fit)
+    let more = station_capacity(StationData { page: .Some(page) })
+    assert more.en.contains("removing mix 4 helps most") && more.en.ends_with("Half the frame rate would fit.") && more.es.contains("la mezcla 4")
+}
+
 test "support bundle: Studio asks for a new zip file by its full path" {
     let s = StationState {}
     let data = sdt_data()

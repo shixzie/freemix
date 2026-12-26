@@ -42,3 +42,22 @@ test "alerts: statistics cross the wire whole and a value never hides a missing 
     let part = SupportPart { bundle: 1, state: .Refused { message: "no" }, data: "QQ" }
     assert (try StatisticsMessage { body: .Support(part), ..message }.validate()).is_err()
 }
+
+test "statistics: whether pictures are in time crosses the wire word for word, and a bad part is refused" {
+    let server = ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+    let page = StatisticsPage { at_ms: 1, cost_us: 2, extra: ExtraEncodeRow { answer: "unknown", reason: "no_encoder" } }
+    let message = StatisticsMessage { server, request_id: "a", body: .Page(page.clone()) }
+    // Left out as null while nothing was measured.
+    assert encode_server_line(.Statistics(message.clone()))?.contains("\"picture\":null")
+    let change = PictureChangeRow { remove: "effect", name: "blur", scene: .Some(2), layer: .Some(3), saves_us: 5_000, enough: true }
+    let fit = PictureFitRow { fits: false, over_us: 4_000, heaviest_scene: .Some(2), heaviest_us: 20_000, change: .Some(change.clone()), half_rate_fits: true }
+    page.picture = .Some(fit.clone())
+    message.body = .Page(page.clone())
+    let line = encode_server_line(.Statistics(message.clone()))?
+    assert line.contains("\"picture\":{\"fits\":false,\"over_us\":4000,\"heaviest_scene\":2,\"heaviest_us\":20000,\"change\":{\"remove\":\"effect\",\"name\":\"blur\",\"mix\":null,\"scene\":2,\"layer\":3,\"saves_us\":5000,\"enough\":true},\"half_rate_fits\":true}")
+    assert decode_server_line(line)? == .Statistics(message.clone())
+    for bad in [PictureChangeRow { remove: "", ..change.clone() }, PictureChangeRow { remove: "An effect", ..change.clone() }, PictureChangeRow { name: "a\nb", ..change.clone() }] {
+        let wrong = StatisticsPage { picture: .Some(PictureFitRow { change: .Some(bad.clone()), ..fit.clone() }), ..page.clone() }
+        assert (try StatisticsMessage { body: .Page(wrong), ..message.clone() }.validate()).is_err()
+    }
+}

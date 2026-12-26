@@ -235,6 +235,8 @@ pub struct RoomDeskCamera {
 pub struct RoomDeskPage {
     pub cameras: Vec<RoomDeskCamera> = []
     pub rows: Vec<freemix.protocol.StatisticsRow> = []
+    /// Whether the pictures are in time. It names parts of the show and nothing of the machine.
+    pub picture: Option<freemix.protocol.PictureFitRow> = .None
     /// The code of a refused recall.
     pub refused: str = ""
 }
@@ -262,7 +264,10 @@ priv fn room_desk_page(core: freemix.control.ControlCore, caller: freemix.ingres
                 presets: c.presets.to_u64(), recalling: c.recalling.map { move slot => slot.to_u64() } })
         }
     }
-    if caller.role is .Operator | .Admin && StatisticsDesk.page() is .Some(numbers) { page.rows = room_figures(numbers.rows) }
+    if caller.role is .Operator | .Admin && StatisticsDesk.page() is .Some(numbers) {
+        page.rows = room_figures(numbers.rows)
+        page.picture = numbers.picture.clone()
+    }
     page
 }
 

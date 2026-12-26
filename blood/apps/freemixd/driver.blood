@@ -728,6 +728,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         note_sound(mut live, blocks.view_of())
         if live.relay.is_some() { feed_relay_returns(mut live.relay, std.sys.Clock.now()) }
         PictureRenderer.advance_mixes(mut live.video, show, project, mut live.frames)
+        if live.costs.is_empty() || show.current_frame % std.num.max(1u64, show.frame_rate.num / std.num.max(show.frame_rate.den, 1)) == 0 { live.costs = show_costs(show, project, live.video.standing_scenes(show.current_frame)) }
         if live.guests.is_some() { GuestStudio.send(mut live, show, project, now_ms) }
         if !project.multiviews.is_empty() {
             let seconds = std.sys.Clock.wall().ns / 1_000_000_000

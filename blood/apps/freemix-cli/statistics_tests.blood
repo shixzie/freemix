@@ -259,3 +259,10 @@ test "support bundle: the command line names one destination and at least one so
         assert (try parse_support_cli(args)).is_err()
     }
 }
+
+test "stats: one line names the scene that is too slow and what to take out" {
+    let row = freemix.protocol.PictureFitRow { fits: false, over_us: 4_000, heaviest_scene: .Some(2), heaviest_us: 20_000, half_rate_fits: true,
+        change: .Some(freemix.protocol.PictureChangeRow { remove: "effect", name: "blur", scene: .Some(2), layer: .Some(3), saves_us: 5_000, enough: true }) }
+    assert picture_fit_text(row) == "pictures: over by_us=4000 heaviest_scene=2 takes_us=20000 enough_to_remove=effect:blur scene=2 layer=3 saves_us=5000 half_frame_rate_fits\n"
+    assert picture_fit_text(freemix.protocol.PictureFitRow { fits: true, over_us: 0 }) == "pictures: in time\n"
+}

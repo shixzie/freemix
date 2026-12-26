@@ -32,7 +32,7 @@ tones() { # CHANNELS MAP
 tones 16 $AUX16; tones 8 $AUX8
 
 levels() { # FILE CHANNELS EXPECTED: EXPECTED is Python, {channel: {tone in Hz: amplitude}}
-    /usr/bin/python3 -B tools/e2e/sound_levels.py "$@"
+    /usr/bin/python3 -B tools/e2e/sound_levels.py "$@" 0.5 || { keep_sound "$1"; return 1; }
 }
 hear() { # DEVICE CHANNELS MAP FILE
     timeout 3 parec --raw --format=float32le --rate=48000 "--channels=$2" "--channel-map=$3" --no-remix "--device=$1.monitor" >"$FM_WORK/$4" 2>"$FM_WORK/$4.err" || true

@@ -442,6 +442,8 @@ priv fn station_metric_name(metric: str) -> GuideText {
         "input.ticks_without_picture" => guide_text("Frames without a new picture, input", "Fotogramas sin imagen nueva, entrada"),
         "input.ticks_without_picture_rate" => guide_text("Without a new picture in the last 10 s, input", "Sin imagen nueva en los últimos 10 s, entrada"),
         "input.page_starts_again" => guide_text("Web page started again after a fault, input", "Página web reiniciada tras un fallo, entrada"),
+        "sound.output_underruns" => guide_text("Show too late for the sound output", "El programa llegó tarde a la salida de sonido"),
+        "sound.device_gaps" => guide_text("Sound device got nothing from its player", "El dispositivo de sonido no recibió nada de su reproductor"),
         "timecode.running_free" => guide_text("Running on without timecode for", "Funcionando sin código de tiempo desde hace"),
         "timecode.jumps" => guide_text("Timecode jumps", "Saltos del código de tiempo"),
         "input.pictures_waiting" => guide_text("Frames waiting, input", "Fotogramas en espera, entrada"),
@@ -525,9 +527,71 @@ pub fn station_rows(s: StationState, data: StationData) -> Vec<GuideText> {
     out
 }
 
-/// Whether one more 1080p60 encode fits, and why it says so.
+priv fn station_part(c: freemix.protocol.PictureChangeRow) -> GuideText {
+    let place = if c.scene is .Some(scene) { if c.layer is .Some(layer) { guide_text(" of layer ${layer} in scene ${scene}", " de la capa ${layer} de la escena ${scene}") } else { station_none() } }
+        else if c.mix is .Some(mix) { guide_text(" of mix ${mix}", " de la mezcla ${mix}") } else { station_none() }
+    let what = match c.remove {
+        "mix" => return guide_text("mix ${c.mix ?? 0}", "la mezcla ${c.mix ?? 0}"),
+        "layer" => return guide_text("layer ${c.layer ?? 0} in scene ${c.scene ?? 0}", "la capa ${c.layer ?? 0} de la escena ${c.scene ?? 0}"),
+        "transition" => guide_text("the transition", "la transición"),
+        "overlay" => guide_text("overlay ${c.name}", "la superposición ${c.name}"),
+        "key" => guide_text("the key", "el recorte por color"),
+        "effect" => guide_text("the effect ${c.name}", "el efecto ${c.name}"),
+        "grade" => guide_text("the grade", "la corrección de color"),
+        "turn" => guide_text("the tilt", "la inclinación"),
+        "reflection" => guide_text("the reflection", "el reflejo"),
+        "shadow" => guide_text("the shadow", "la sombra"),
+        // A newer server can name more.
+        _ => guide_text(c.remove, c.remove),
+    }
+    guide_text("${what.en}${place.en}", "${what.es}${place.es}")
+}
+
+/// The same as lines of a page: a name, which the page may have in more languages, and what follows it.
+pub fn station_picture_lines(p: freemix.protocol.PictureFitRow) -> Vec<(GuideText, GuideText)> {
+    if p.fits { return [(guide_text("Pictures are in time", "Las imágenes salen a tiempo"), station_none())] }
+    let over = ": ${station_tenths(p.over_us, 1_000)} ms"
+    let out: Vec<(GuideText, GuideText)> = [(guide_text("Pictures are too slow by", "Las imágenes tardan de más"), guide_text(over, over))]
+    if p.change is .Some(c) {
+        let part = station_part(c)
+        let saves = station_tenths(c.saves_us, 1_000)
+        let name = if c.enough { guide_text("Probably enough to take out", "Probablemente basta con quitar") } else { guide_text("Helps most to take out, but is not enough", "Lo que más ayuda quitar, aunque no basta") }
+        out.push((move name, guide_text(": ${part.en}, ${saves} ms", ": ${part.es}, ${saves} ms")))
+    }
+    if p.half_rate_fits { out.push((guide_text("Half the frame rate would fit", "Con la mitad de fotogramas por segundo cabría"), station_none())) }
+    move out
+}
+
+/// That the show draws too slowly, and what to take out. None while it is in time.
+pub fn station_pictures(data: StationData) -> Option<GuideText> {
+    let .Some(page) = data.page else { return .None }
+    let .Some(p) = page.picture else { return .None }
+    if p.fits { return .None }
+    let over = station_tenths(p.over_us, 1_000)
+    let en = "Frames take ${over} ms too long."
+    let es = "Los fotogramas tardan ${over} ms de más."
+    if p.change is .Some(c) {
+        let part = station_part(c)
+        let saves = station_tenths(c.saves_us, 1_000)
+        if c.enough {
+            en.push(" It should be enough to remove ${part.en} (about ${saves} ms).")
+            es.push(" Debería bastar con quitar ${part.es} (unos ${saves} ms).")
+        } else {
+            en.push(" No single change is enough; removing ${part.en} helps most (about ${saves} ms).")
+            es.push(" Ningún cambio basta por sí solo; quitar ${part.es} es lo que más ayuda (unos ${saves} ms).")
+        }
+    }
+    if p.half_rate_fits {
+        en.push(" Half the frame rate would fit.")
+        es.push(" Con la mitad de fotogramas por segundo cabría.")
+    }
+    .Some(guide_text(en, es))
+}
+
+/// Whether the show is drawn in time, and if so whether one more 1080p60 encode fits, and why it says so.
 pub fn station_capacity(data: StationData) -> GuideText {
     let .Some(page) = data.page else { return station_none() }
+    if station_pictures(data) is .Some(slow) { return slow }
     match page.extra.reason {
         "fits" => guide_text("One more 1080p60 encode fits.", "Cabe otra codificación 1080p60."),
         "encoder_behind" => guide_text("One more 1080p60 encode does not fit: an encoder is behind already.", "No cabe otra codificación 1080p60: un codificador ya va con retraso."),

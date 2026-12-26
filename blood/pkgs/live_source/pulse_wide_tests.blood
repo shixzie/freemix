@@ -3,7 +3,7 @@ namespace freemix.live_source
 test "audio patch: a wide PulseAudio source is read by channel number, and only that source" {
     let .Some(device) = freemix.devices.pulse_device("alsa_input.usb-Desk.pro") else { assert false; return }
     let args = pulse_args(device, 16)
-    assert args.contains("--channels=16") && args.contains("--device=alsa_input.usb-Desk.pro") && args.contains("--no-remix")
+    assert args.contains("--channels=16") && args.contains("--device=alsa_input.usb-Desk.pro") && args.contains("--no-remix") && args.contains("--no-remap")
     assert args.any({ a => a.starts_with("--channel-map=aux0,aux1,") && a.ends_with(",aux15") })
     assert args.contains("--property=node.dont-fallback=true") && args[1] == PULSE_WIDE
     for bad in ["", "default", "7", "a b", "x;y"] { assert freemix.devices.pulse_device(bad).is_none() }

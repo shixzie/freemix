@@ -20,6 +20,10 @@ pub struct ShowFacts {
     pub pages: Vec<(u64, u64, Option<str>)> = []
     /// With a timecode source: whole seconds without it, and jumps since it was chosen.
     pub timecode: Option<(u64, u64)> = .None
+    /// What each part of the show costs to draw.
+    pub costs: Vec<freemix.daemon_statistics.PictureCost> = []
+    /// Each granted sound output: its name, underruns, and gaps if its player tells them.
+    pub sounds: Vec<(str, u64, Option<u64>)> = []
 }
 
 /// Callers who get one answer and hold the show while the project's disk is slow.
@@ -248,9 +252,11 @@ priv fn plain_subject(text: str) -> str {
 
 /// Rows that inputs leave to the network interfaces.
 priv const INTERFACE_ROOM: u64 = 8
+/// Rows that inputs and interfaces leave to web pages at most.
+priv const PAGE_ROOM: u64 = 32
 
 pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.daemon_statistics.ShowPace,
-    inputs: [freemix.daemon_statistics.InputPace] = [], timecode: Option<(u64, u64)> = .None, answers: AnswerHolds = AnswerHolds {}) -> Vec<freemix.protocol.StatisticsRow> {
+    inputs: [freemix.daemon_statistics.InputPace] = [], timecode: Option<(u64, u64)> = .None, answers: AnswerHolds = AnswerHolds {}, reserved: u64 = 0, priority: u64 = 0) -> Vec<freemix.protocol.StatisticsRow> {
     let out: Vec<freemix.protocol.StatisticsRow> = [
         stat_row("cpu.system", "permille", h.system_permille), stat_row("cpu.process", "permille", h.process_permille),
         stat_row("cpu.cores", "count", .Value(h.cores)), stat_row("cpu.show_thread", "core_permille", h.show_thread_permille),
@@ -278,8 +284,14 @@ pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.da
         out.push(stat_row("timecode.running_free", "seconds", .Value(free)))
         out.push(stat_row("timecode.jumps", "count", .Value(jumps)))
     }
-    for t in h.threads { out.push(stat_row("cpu.thread", "core_permille", t.permille, plain_subject("${t.name}.${t.id}"))) }
+    // Under pressure omit whole volume groups before sound pairs and troubled pages.
+    let host_limit = freemix.protocol.MAX_STATISTICS_ROWS.saturating_sub(priority)
+    for t in h.threads {
+        if out.len() >= host_limit { break }
+        out.push(stat_row("cpu.thread", "core_permille", t.permille, plain_subject("${t.name}.${t.id}")))
+    }
     for v in h.volumes {
+        if out.len() + 6 > host_limit { break }
         let name = "${v.volume + 1}"
         out.push(stat_row("disk.free", "bytes", v.free_bytes, name))
         out.push(stat_row("disk.total", "bytes", v.total_bytes, name))
@@ -289,7 +301,8 @@ pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.da
         out.push(stat_row("disk.full_in", "seconds", v.full_in_seconds, name))
     }
     // Named by number only: names and addresses belong to the project. Some room stays for the interfaces.
-    let room = (freemix.protocol.MAX_STATISTICS_ROWS - INTERFACE_ROOM).saturating_sub(out.len()) / 7
+    let limit = freemix.protocol.MAX_STATISTICS_ROWS.saturating_sub(reserved)
+    let room = limit.saturating_sub(INTERFACE_ROOM + out.len()) / 7
     for p in freemix.daemon_statistics.shown_inputs(inputs, room) {
         out.push(stat_row("input.ticks_without_picture", "count", .Value(p.without), "${p.input}"))
         out.push(stat_row("input.ticks_without_picture_rate", "permille", p.share_permille, "${p.input}"))
@@ -300,11 +313,20 @@ pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.da
         if p.giving is .Some(n) { out.push(stat_row("input.giving_back", "count", .Value(n), "${p.input}")) }
     }
     for i in h.interfaces {
-        if out.len() + 2 > freemix.protocol.MAX_STATISTICS_ROWS { break }
+        if out.len() + 2 > limit { break }
         out.push(stat_row("network.received", "bits_per_second", i.received_bits, plain_subject(i.name)))
         out.push(stat_row("network.sent", "bits_per_second", i.sent_bits, plain_subject(i.name)))
     }
     out
+}
+
+/// Both are holes in what a sound device plays: the show came late, or the device's player had nothing.
+priv fn sound_rows(sounds: [(str, u64, Option<u64>)], mut out: Vec<freemix.protocol.StatisticsRow>) {
+    for s in sounds {
+        if out.len() + 2 > freemix.protocol.MAX_STATISTICS_ROWS { break }
+        out.push(stat_row("sound.output_underruns", "count", .Value(s.1), s.0))
+        out.push(stat_row("sound.device_gaps", "count", if s.2 is .Some(n) { .Value(n) } else { .Unavailable(.NoReader) }, s.0))
+    }
 }
 
 /// Per step of the ladder, whoever watches it: pictures and kilobits in the last second.
@@ -327,12 +349,46 @@ priv fn scene_rows(s: freemix.live_video.SceneReuseStatus, mut out: Vec<freemix.
 }
 
 /// Web pages by input number, with the word of the last fault behind it: `3.page_memory`.
-priv fn page_restart_rows(pages: [(u64, u64, Option<str>)], mut out: Vec<freemix.protocol.StatisticsRow>) {
-    for (input, again, fault) in pages {
-        if out.len() >= freemix.protocol.MAX_STATISTICS_ROWS { return }
-        let subject = if fault is .Some(word) { "${input}.${word}" } else { "${input}" }
-        out.push(stat_row("input.page_starts_again", "count", .Value(again), plain_subject(subject)))
+/// `after` rows stay free. Without room for all, prefer recorded faults, then restarts without a recorded reason.
+priv fn page_restart_rows(pages: [(u64, u64, Option<str>)], mut out: Vec<freemix.protocol.StatisticsRow>, after: u64 = 0) {
+    let limit = freemix.protocol.MAX_STATISTICS_ROWS.saturating_sub(after)
+    let full = out.len() + pages.len() > limit
+    for (input, again, fault) in pages { if !full || fault.is_some() { page_restart_row(input, again, fault, limit, mut out) } }
+    if !full { return }
+    for restarted in [true, false] {
+        for (input, again, fault) in pages {
+            if fault.is_none() && (again > 0) == restarted { page_restart_row(input, again, fault, limit, mut out) }
+        }
     }
+}
+
+priv fn page_restart_row(input: u64, again: u64, fault: Option<str>, limit: u64, mut out: Vec<freemix.protocol.StatisticsRow>) {
+    if out.len() >= limit { return }
+    let subject = if fault is .Some(word) { "${input}.${word}" } else { "${input}" }
+    out.push(stat_row("input.page_starts_again", "count", .Value(again), plain_subject(subject)))
+}
+
+/// The whole page. Inputs and interfaces are many and give way: what follows them has its rows kept free,
+/// and of that the sound outputs come first, then the web pages.
+priv fn desk_rows(host: freemix.daemon_statistics.HostSample, show: freemix.daemon_statistics.ShowPace, facts: ShowFacts, answers: AnswerHolds = AnswerHolds {}) -> Vec<freemix.protocol.StatisticsRow> {
+    let last = 0u64
+    if facts.returns is .Some(r) { last += 1 + 2 * r.steps.len() }
+    if facts.scenes.is_some() { last += 6 }
+    let pages = std.num.min<u64>(facts.pages.len(), PAGE_ROOM)
+    let troubled = 0u64
+    for (_, again, fault) in facts.pages {
+        if again > 0 || fault.is_some() { troubled += 1 }
+        if troubled >= PAGE_ROOM { break }
+    }
+    let sound = 2 * facts.sounds.len()
+    let rows = statistics_rows(host, show, facts.inputs, facts.timecode, answers, sound + pages + last, sound + troubled)
+    sound_rows(facts.sounds, mut rows)
+    // Sixteen volumes leave little: then the web pages go before what is last.
+    let left = freemix.protocol.MAX_STATISTICS_ROWS.saturating_sub(rows.len())
+    page_restart_rows(facts.pages, mut rows, std.num.min<u64>(last, left.saturating_sub(pages)))
+    if facts.returns is .Some(r) { return_rows(r, mut rows) }
+    if facts.scenes is .Some(s) { scene_rows(s, mut rows) }
+    rows
 }
 
 priv fn encoder_rows(rows: [freemix.daemon_statistics.EncoderCapacity]) -> Vec<freemix.protocol.EncoderRow> {
@@ -519,7 +575,8 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
 
     fn measure() {
         let began = std.sys.Clock.now()
-        let (thread, answers, facts, pace) = board.with { b => (b.show_thread, b.answers, ShowFacts { encoders: b.facts.encoders.clone(), volumes: b.facts.volumes.clone(), returns: b.facts.returns.clone(), scenes: b.facts.scenes, inputs: b.facts.inputs.clone(), pages: b.facts.pages.clone(), timecode: b.facts.timecode }, b.pacer.clone()) }
+        let (thread, answers, facts, pace) = board.with { b => (b.show_thread, b.answers, ShowFacts { encoders: b.facts.encoders.clone(), volumes: b.facts.volumes.clone(), returns: b.facts.returns.clone(), scenes: b.facts.scenes, inputs: b.facts.inputs.clone(), pages: b.facts.pages.clone(), timecode: b.facts.timecode,
+            sounds: b.facts.sounds.clone(), costs: b.facts.costs.clone() }, b.pacer.clone()) }
         let show = pace.pace()
         let (host, report) = sampler.with { mut s =>
             s.host.follow(thread)
@@ -527,16 +584,15 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
             let report = s.meter.measure(began, facts.encoders, host.children_permille, host.idle_permille())
             (host, report)
         }
+        let fit = freemix.daemon_statistics.picture_fit(facts.costs, show.work_p99_us.get(), show.budget_us)
         let done = std.sys.Clock.now()
-        let rows = statistics_rows(host, show, facts.inputs, facts.timecode, answers)
-        if facts.returns is .Some(r) { return_rows(r, mut rows) }
-        if facts.scenes is .Some(s) { scene_rows(s, mut rows) }
-        page_restart_rows(facts.pages, mut rows)
+        let rows = desk_rows(host, show, facts, answers)
         let page = freemix.protocol.StatisticsPage {
             at_ms: 0, cost_us: (done - began) / 1_000, rows, encoders: encoder_rows(report.encoders),
             extra: freemix.protocol.ExtraEncodeRow { answer: report.extra.answer.token(), reason: report.extra.reason.token(),
                 cost_permille: report.extra.cost_permille.get(), idle_permille: report.extra.idle_permille.get(),
                 encoded_pixels_per_second: report.extra.encoded_pixels_per_second },
+            picture: if fit is .Some(f) { .Some(fit_row(f)) } else { .None },
         }
         let signals = host_signals(host, report)
         board.with { mut b =>

@@ -5462,6 +5462,10 @@ implementation). Each part adds its sentence here when it lands.
   a call without one leaves it out. The health rule `SoundStopped`
   (`sound_stopped`) reports a stage of the sound path that hands nothing on;
   the daemon's media status names the stage in `sound_stopped`.
+- `StatisticsPage.picture` says whether the show is drawn in time: by how much
+  the slowest frame in a hundred is over, the scene that costs most, and the
+  smallest thing to take out. The time over is measured; what one part takes of
+  it is an estimate. It is null while no frame was measured.
 - 2.200 is refused.
 - An operator says how an opaque web page is drawn (IN-013): the browser order
   `display` takes `auto`, `own` or `capture`, and the page's row tells with

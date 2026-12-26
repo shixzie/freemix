@@ -53,6 +53,12 @@ priv fn bus_source(
         }
         .Mix(number) => {
             if !freemix.switcher.mix_configured(show.switcher, number) { fail VideoError.MissingBus }
+            if left_out(cache.mixes, c, number) && show.switcher.mix(number) is .Some(mix) {
+                let base = switched(mut cache, c, show, project, sources, mix, depth + 1)?
+                let now = keyed(mut cache, c, show, project, sources, mix, .None, move base, depth + 1)?
+                fade(mut now, mix.fade_to_black.position)?
+                return move now
+            }
             previous_picture(cache.mixes, c, number)?
         }
     }

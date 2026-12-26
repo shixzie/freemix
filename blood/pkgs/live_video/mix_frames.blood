@@ -13,6 +13,8 @@ priv struct MixPictures {
     tick: Option<u64> = .None
     previous: Vec<HeldMix> = []
     current: Vec<HeldMix> = []
+    /// Mixes that were left out at `tick` because no other mix showed them.
+    idle: Vec<u8> = []
     /// Program and Preview, captured on the same clock and byte budget.
     buses: BusPictures = BusPictures {}
 }
@@ -33,6 +35,14 @@ priv fn previous_picture(bank: MixPictures, c: Canvas, number: u8) -> freemix.ty
     }
     // No preceding frame on startup, a skipped tick or a newly created bank.
     solid(c, 0, 0, 0, 255)
+}
+
+/// A mix that was left out on the last tick and is asked for before the next
+/// one, by a command and a monitor in between. Whoever asks draws it now.
+priv fn left_out(bank: MixPictures, c: Canvas, number: u8) -> bool {
+    if !bank.idle.contains(number) { return false }
+    for held in prior_frame(bank, c.frame) { if held.number == number { return false } }
+    bank.tick == .Some(c.frame) || c.frame > 0 && bank.tick == .Some(c.frame - 1)
 }
 
 priv fn remember_mix(
@@ -56,6 +66,51 @@ priv fn remember_mix(
     (move image, move tally)
 }
 
+/// The mixes that no other mix shows, not even in its Preview, a key or a
+/// transition. Only another mix reads the bank: outputs, monitors and pictures
+/// taken of a mix draw it themselves. Keeping such a picture is work for
+/// nobody, at the price of a whole Program each.
+priv fn unread_mixes(show: freemix.engine.ShowState, paths: freemix.switcher.MixPaths) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for mix in show.switcher.mixes {
+        if !(show.switcher.mixes.any { other => paths.connected(other.number, mix.number) }) { out.push(mix.number) }
+    }
+    move out
+}
+
+/// A mix that was idle on the last tick and is read from now on has no earlier
+/// picture. It is drawn now and stands in for it, so that a cut to it never
+/// shows black: the first picture after the cut is one tick newer than that of
+/// a mix that was already read, and is shown twice. A mix that shows another
+/// one comes after it.
+priv fn wake_mixes(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], paths: freemix.switcher.MixPaths, idle: Vec<u8>, left: u64, bytes: u64,
+) needs { Raster, Bands } {
+    let cold: Vec<u8> = []
+    let room = left
+    for mix in show.switcher.mixes {
+        if idle.contains(mix.number) && !cache.mixes.idle.contains(mix.number) && !paths.connected(mix.number, mix.number) { cold.push(mix.number) }
+    }
+    while !cold.is_empty() {
+        // There is always one, as none of them reaches itself.
+        let at = 0u64
+        while at + 1 < cold.len() && (cold.any { other => paths.connected(cold[at], other) }) { at += 1 }
+        let number = cold[at]
+        cold.retain { other => other != number }
+        let .Some(mix) = show.switcher.mix(number) else { continue }
+        if bytes > room { return }
+        let deep = light_fits(cache, bytes, cold.len() + 1, room)
+        match (try remember_mix(mut cache, show, project, sources, mix, deep)) {
+            .Ok((frame, tally)) => {
+                room = room.saturating_sub(held_bytes(frame))
+                cache.mixes.previous.push(HeldMix { number, picture: .Ok(move frame), tally: move tally })
+            }
+            .Err(error) => cache.mixes.previous.push(HeldMix { number, picture: .Err(move error), tally: [] })
+        }
+    }
+}
+
 priv fn keep_mixes(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame],
@@ -65,48 +120,44 @@ priv fn keep_mixes(
             cache.mixes.tick = .None
             cache.mixes.previous = []
             cache.mixes.current = []
+            cache.mixes.idle = []
         }
         return
     }
     let tick = show.current_frame
     if cache.mixes.tick == .Some(tick) { return }
+    let paths = freemix.switcher.mix_paths(show.switcher)
+    let idle = std.mem.replace(mut cache.mixes.idle, unread_mixes(show, paths))
     cache.mixes.previous.clear()
     if tick != 0 && cache.mixes.tick == .Some(tick - 1) {
         std.mem.swap(mut cache.mixes.previous, mut cache.mixes.current)
-    }
+    } else { idle.clear() }
     cache.mixes.current.clear()
     cache.mixes.tick = .Some(tick)
-    let paths = freemix.switcher.mix_paths(show.switcher)
     let d = project.settings.video.dims
     // Retain at most 128 MiB per generation (all sixteen 1080p pictures),
     // less whatever the Program and Preview feeds hold.
-    // Give active upstream banks priority over speculative reads for cuts.
     let bytes = d.width.saturating_mul(d.height).saturating_mul(CODE_PIXEL_BYTES)
     let left = HELD_PICTURE_LIMIT.saturating_sub(bus_bytes(cache.mixes.buses))
     let waiting = std.num.min(show.switcher.mixes.len(), freemix.switcher.MIX_BANK_CAPACITY)
-    for needed in [true, false] {
-        for mix in show.switcher.mixes {
-            if cache.mixes.current.len() >= freemix.switcher.MIX_BANK_CAPACITY { break }
-            let used = false
-            for other in show.switcher.mixes {
-                if paths.connected(other.number, mix.number) { used = true; break }
-            }
-            if used != needed { continue }
-            let deep = light_fits(cache, bytes, waiting, left)
-            waiting = waiting.saturating_sub(1)
-            let held = if bytes > left || paths.connected(mix.number, mix.number) {
-                HeldMix { number: mix.number, picture: .Err(.GraphLimit), tally: [] }
-            } else {
-                match (try remember_mix(mut cache, show, project, sources, mix, deep)) {
-                    .Ok((frame, tally)) => {
-                        left = left.saturating_sub(held_bytes(frame))
-                        HeldMix { number: mix.number, picture: .Ok(move frame), tally: move tally }
-                    }
-                    .Err(error) => HeldMix { number: mix.number, picture: .Err(move error), tally: [] }
+    wake_mixes(mut cache, show, project, sources, paths, idle, left, bytes)
+    for mix in show.switcher.mixes {
+        if cache.mixes.current.len() >= freemix.switcher.MIX_BANK_CAPACITY { break }
+        if cache.mixes.idle.contains(mix.number) { continue }
+        let deep = light_fits(cache, bytes, waiting, left)
+        waiting = waiting.saturating_sub(1)
+        let held = if bytes > left || paths.connected(mix.number, mix.number) {
+            HeldMix { number: mix.number, picture: .Err(.GraphLimit), tally: [] }
+        } else {
+            match (try remember_mix(mut cache, show, project, sources, mix, deep)) {
+                .Ok((frame, tally)) => {
+                    left = left.saturating_sub(held_bytes(frame))
+                    HeldMix { number: mix.number, picture: .Ok(move frame), tally: move tally }
                 }
+                .Err(error) => HeldMix { number: mix.number, picture: .Err(move error), tally: [] }
             }
-            cache.mixes.current.push(move held)
         }
+        cache.mixes.current.push(move held)
     }
 }
 

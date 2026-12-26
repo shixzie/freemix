@@ -1,0 +1,117 @@
+namespace freemix.daemon_statistics
+
+// Which part of a show makes its frames too slow, and the smallest change that
+// would bring them back into time. The daemon measures whole frames only. How
+// they divide between the parts comes from a table of what each step costs
+// against the others (see `show_costs`), so an answer here is an estimate.
+
+@derive(Copy, Eq, Show)
+pub enum PictureCostKind {
+    /// Decoding, sound and handing pictures to the encoders. Nobody can take it out.
+    Fixed
+    Mix
+    Transition
+    Overlay
+    Layer
+    // Parts of a layer, counted in it as well.
+    Key
+    Effect
+    Grade
+    Turn
+    Reflection
+    Shadow
+}
+
+/// The word an agent reads.
+pub fn PictureCostKind.token(k: PictureCostKind) -> str {
+    match k {
+        .Fixed => "fixed", .Mix => "mix", .Transition => "transition", .Overlay => "overlay", .Layer => "layer", .Key => "key",
+        .Effect => "effect", .Grade => "grade", .Turn => "turn", .Reflection => "reflection", .Shadow => "shadow",
+    }
+}
+
+fn whole(k: PictureCostKind) -> bool { k is .Fixed | .Mix | .Transition | .Overlay | .Layer }
+
+/// One thing that is drawn on every frame. Zero and "" where a part has no such place.
+@derive(Eq, Show)
+pub struct PictureCost {
+    pub kind: PictureCostKind
+    pub mix: u8 = 0
+    pub scene: u64 = 0
+    pub layer: u64 = 0
+    /// The effect's name in the project, or the channel of an overlay.
+    pub name: str = ""
+    /// Only the proportion to the others counts.
+    pub units: u64
+}
+
+@derive(Eq, Show)
+pub struct PictureChange {
+    pub part: PictureCost
+    pub saves_us: u64
+    /// Whether this alone brings the slowest frames into time.
+    pub enough: bool
+}
+
+@derive(Eq, Show)
+pub struct PictureFit {
+    /// How far the slowest one in a hundred is over the time of a frame.
+    pub over_us: u64
+    /// The scene that costs most, and how much of a slow frame it takes.
+    pub scene: Option<(u64, u64)> = .None
+    pub change: Option<PictureChange> = .None
+    /// Frames would be in time at half the frame rate.
+    pub half_rate: bool = false
+}
+
+/// Of a measured time the share of `units`.
+fn share(units: u64, total: u64, us: u64) -> u64 { units.saturating_mul(us) / std.num.max(total, 1u64) }
+
+/// Units of all parts, each once, and of every scene.
+fn scene_units(costs: [PictureCost]) -> (u64, Vec<(u64, u64)>) {
+    let total = 0u64
+    let scenes: Vec<(u64, u64)> = []
+    for c in costs {
+        if !whole(c.kind) { continue }
+        total = total.saturating_add(c.units)
+        if c.scene == 0 { continue }
+        let at = 0u64
+        while at < scenes.len() && scenes[at].0 != c.scene { at += 1 }
+        if at < scenes.len() { scenes[at] = (c.scene, scenes[at].1.saturating_add(c.units)) } else { scenes.push((c.scene, c.units)) }
+    }
+    (total, scenes)
+}
+
+/// Enough goes before not enough; then the smallest that is enough, or the largest of the others.
+fn better(saves_us: u64, enough: bool, best: Option<PictureChange>) -> bool {
+    let .Some(b) = best else { return saves_us > 0 }
+    if enough != b.enough { return enough }
+    if enough { saves_us < b.saves_us } else { saves_us > b.saves_us }
+}
+
+/// None while nothing is measured or drawn. The change named is the one that
+/// takes least away from the show among those that are enough; when none is,
+/// the one that helps most.
+pub fn picture_fit(costs: [PictureCost], work_p99_us: Option<u64>, budget_us: u64) -> Option<PictureFit> {
+    let .Some(p99) = work_p99_us else { return .None }
+    let (total, scenes) = scene_units(costs)
+    if budget_us == 0 || total == 0 { return .None }
+    let out = PictureFit { over_us: p99.saturating_sub(budget_us) }
+    let most = 0u64
+    for (id, units) in scenes {
+        if out.scene.is_some() && units <= most { continue }
+        most = units
+        out.scene = .Some((id, share(units, total, p99)))
+    }
+    if out.over_us == 0 { return .Some(out) }
+    out.half_rate = p99 <= budget_us.saturating_mul(2)
+    // An estimate that only just fits is no answer.
+    let needed = out.over_us.saturating_add(out.over_us / 10)
+    for c in costs {
+        if c.kind == .Fixed { continue }
+        let saves_us = share(c.units, total, p99)
+        let enough = saves_us >= needed
+        if better(saves_us, enough, out.change) { out.change = .Some(PictureChange { part: c.clone(), saves_us, enough }) }
+    }
+    .Some(out)
+}

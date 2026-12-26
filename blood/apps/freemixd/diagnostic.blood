@@ -348,10 +348,19 @@ priv fn encoder_counters(live: MediaState, d: DestinationStatus) -> freemix.daem
     row
 }
 
+/// Each granted sound output, by the name that statistics and the support bundle give it.
+priv fn sound_outputs(status: MediaStatus) -> Vec<(str, HeadphoneOutputStatus)> {
+    let out: Vec<(str, HeadphoneOutputStatus)> = []
+    if status.headphones is .Some(s) { out.push(("headphones", s.clone())) }
+    if status.patch_output is .Some(s) { out.push(("patch", s.clone())) }
+    out
+}
+
 /// Encoders that run now, and the folders they and the replay write to.
 priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
-    let out = ShowFacts {}
+    let out = ShowFacts { costs: live.costs.clone() }
     if timecode_trouble(live.timecode) is .Some(t) { out.timecode = .Some((t.free_ms / 1_000, t.jumps)) }
+    for (name, s) in sound_outputs(status) { out.sounds.push((name.clone(), s.underruns, s.device_gaps)) }
     for d in status.destinations {
         if d.generation == 0 || !d.desired || !(d.state is "live" | "congested" | "recording" | "running") { continue }
         out.encoders.push(encoder_counters(live, d))
@@ -511,6 +520,8 @@ priv fn change_rule(health: std.sync.Mutex<DiagnosticWatch>, config: freemix.pro
 @derive(std.Json)
 priv struct OutputFact { kind: str, id: u64, state: str, desired: bool, failure: Option<str>, generation: u64, reconnects: u64, accepted: u64, encoded: u64, dropped: u64, queued: u64 }
 @derive(std.Json)
+priv struct SoundFact { output: str, status: HeadphoneOutputStatus }
+@derive(std.Json)
 priv struct InputFact { input: u64, kind: str, state: str, offline: Option<str>, generation: u64, dropped: u64, underruns: u64, reconnects: u64 }
 /// The recording session: a manifest lists at most `limit` recordings, and `unlisted` were left out since the launch.
 @derive(Copy, std.Json)
@@ -538,6 +549,8 @@ priv fn support_facts(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<
         inputs.push(InputFact { input: i.input, kind: i.kind.clone(), state: i.state.clone(), offline: if i.offline is .Some(why) { .Some(why.token()) } else { .None },
             generation: i.generation, dropped: i.dropped, underruns: i.underruns, reconnects: i.reconnects })
     }
+    let sounds: Vec<SoundFact> = []
+    for (output, state) in sound_outputs(status) { sounds.push(SoundFact { output: output.clone(), status: state.clone() }) }
     let page = alert_page(health, StatisticsDesk.keeps(), now_ms)
     let events = ""
     for n in page.past { events.push("${std.json.encode(n)}\n") }
@@ -553,6 +566,7 @@ priv fn support_facts(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<
         freemix.observability.SupportFile { name: "alert-events.jsonl", text: events },
         freemix.observability.SupportFile { name: "webhook.json", text: std.json.encode(page.webhook) },
         freemix.observability.SupportFile { name: "outputs.json", text: std.json.encode(outputs) },
+        freemix.observability.SupportFile { name: "sound-outputs.json", text: std.json.encode(sounds) },
         freemix.observability.SupportFile { name: "recording-session.json", text: std.json.encode(sessions) },
         freemix.observability.SupportFile { name: "inputs.json", text: std.json.encode(inputs) },
         freemix.observability.SupportFile { name: "journal.json", text: std.json.encode(journal) },

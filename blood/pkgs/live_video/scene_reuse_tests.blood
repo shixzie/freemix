@@ -242,3 +242,17 @@ test "precompose: the same bytes are told from others at every place, also on th
         assert !same_bytes(a, b)
     }
 }
+
+test "precompose: a scene counts as standing only while its kept picture is shown at every size" {
+    let r = sr_rig()?
+    let _ = sr_next(mut r)?
+    assert r.cache.standing_scenes(r.show.current_frame).is_empty()
+    let _ = sr_settle(mut r)?
+    assert r.cache.standing_scenes(r.show.current_frame) == [SR_SCENE]
+    // Another size has to be drawn first.
+    let _ = sr_next(mut r, .Scene(SR_SCENE), W / 2, H / 2)?
+    assert r.cache.standing_scenes(r.show.current_frame).is_empty()
+    r.sources[0] = camera(20, 200, W, H)
+    let _ = sr_next(mut r)?
+    assert r.cache.standing_scenes(r.show.current_frame).is_empty() && r.cache.standing_scenes(r.show.current_frame + 1_000).is_empty()
+}

@@ -1,0 +1,56 @@
+namespace freemixd_main
+
+priv fn costs_show() -> (freemix.engine.ShowState, freemix.model.Project) fails { BootError } {
+    let show = freemix.engine.ShowState.demo()
+    show.canvas = freemix.types.VideoDimensions { width: 1920, height: 1080 }
+    let set = freemix.types.SceneId { value: 70 }
+    let blur = freemix.model.LayerEffect { name: "blur", parameters: [6] }
+    show.scenes.push(freemix.model.Scene { id: set, layers: [
+        freemix.model.Layer { id: freemix.types.LayerId { value: 1 }, source: .Input { id: freemix.switcher.input(2) } },
+        freemix.model.Layer { id: freemix.types.LayerId { value: 2 }, source: .Input { id: freemix.switcher.input(3) }, effects: [blur],
+            geometry: freemix.model.LayerGeometry { translation_x: 960, width: 1920, height: 540 } },
+        freemix.model.Layer { id: freemix.types.LayerId { value: 3 }, enabled: false },
+    ] })
+    // Program shows input 1, which is that scene.
+    show.inputs[0].source = .Scene { scene: set }
+    show.switcher.mixes[0].program = .Input(show.inputs[0].id)
+    (show, default_demo_project()?)
+}
+
+test "show costs: only what is drawn counts, each visible pixel once" {
+    let (show, project) = costs_show()?
+    let costs = show_costs(show, project, [])
+    let layers = costs.filter { c => c.kind == .Layer }
+    assert layers.len() == 2 && layers.all({ c => c.scene == 70 })
+    // A quarter of the picture is on the canvas, though the layer is half its size.
+    let blur = costs.filter { c => c.kind == .Effect }
+    assert blur.len() == 1 && blur[0].layer == 2 && blur[0].name == "blur" && blur[0].units == for_pixels(COST_BLUR, 960 * 540)
+    assert layers[1].units == blur[0].units + for_pixels(COST_LAYER, 960 * 540)
+    // Its kept picture is shown again: no layer to take out.
+    let kept = show_costs(show, project, [freemix.types.SceneId { value: 70 }])
+    assert !(kept.any { c => c.kind != .Fixed }) && kept.filter({ c => c.scene == 70 }).len() == 1
+    let .Some(still) = freemix.daemon_statistics.picture_fit(kept, .Some(40_000), 33_333) else { assert false; return }
+    assert still.change.is_none() && still.over_us == 6_667
+    // A second mix that nobody watches costs nothing; one on an output does.
+    show.switcher.mixes.push(freemix.switcher.MixState.new(2, .OutputOnly { program: .Input(freemix.switcher.input(2)) }))
+    assert show_costs(show, project, []) == costs
+    show.switcher.mixes[0].preview = .Some(.Mix(2))
+    let read = show_costs(show, project, []).filter { c => c.kind == .Mix }
+    assert read.len() == 1 && read[0].mix == 2
+}
+
+test "show costs: a virtual set, a key and a transition have a name of their own, and a slow show is told of the blur" {
+    let (show, project) = costs_show()?
+    let .Some(fit) = freemix.daemon_statistics.picture_fit(show_costs(show, project, []), .Some(36_000), 33_333) else { assert false; return }
+    let row = fit_row(fit)
+    assert !row.fits && row.heaviest_scene == .Some(70u64) && row.heaviest_us > 0
+    let .Some(change) = row.change else { assert false; return }
+    assert change.enough && change.scene == .Some(70u64) && change.mix is .None && change.saves_us >= 2_667
+    show.virtual_sets.push(freemix.model.VirtualSet { layers: [freemix.model.VirtualSetLayer { layer: freemix.types.LayerId { value: 2 },
+        shadow: .Some(freemix.model.VirtualSetShadow {}), reflection: .Some(freemix.model.VirtualSetReflection {}) }],
+        ..freemix.model.VirtualSet.for_scene(freemix.types.SceneId { value: 70 }) })
+    let costs = show_costs(show, project, [])
+    for kind in [freemix.daemon_statistics.PictureCostKind.Shadow, .Reflection] { assert costs.any({ c => c.kind == kind && c.layer == 2 }) }
+    show.switcher.mixes[0].transition = .Some(freemix.switcher.TransitionRun.for_mix(.Cube, .Input(freemix.switcher.input(2)), .Input(freemix.switcher.input(3)), 30))
+    assert show_costs(show, project, []).any({ c => c.kind == .Transition && c.mix == 1 })
+}

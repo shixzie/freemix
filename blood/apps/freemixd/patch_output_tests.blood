@@ -39,6 +39,8 @@ test "audio patch: the launch grant names one exact device and is never shown" {
     let args = sink_args("desk.out-1", 16)
     assert args.contains("--channels=16") && args.contains("--device=desk.out-1") && args.contains("--no-remix")
     assert args.any({ a => a.starts_with("--channel-map=aux0,aux1,") && a.ends_with(",aux15") }) && args.contains("--property=node.dont-fallback=true")
+    // By number: a stereo sink of PulseAudio has no channel called aux0. Headphones go by side.
+    assert args.contains("--no-remap") && !sink_args("ears", 2, true).contains("--no-remap")
 }
 
 test "audio patch: a bus is on its device channel, without a patch the device is closed, and a lost sink comes back" {
@@ -120,4 +122,151 @@ test "audio patch: the priority that freemix-desktop tells is kept, and no other
     output_line(mut log, "priority realtime_kit")
     output_line(mut log, "priority <b>")
     assert log.priority == .Some("realtime_kit") && log.latency.is_none() && !log.failed
+}
+
+priv fn pot_block(level: f32) -> Vec<f32> { Vec.filled(1920 * 2, level) }
+
+/// A playing two-channel output to a sink at 25 pictures a second, and the time.
+priv fn pot_sink() -> (HeadphoneOutput, u64) needs { std.sys.Fs, std.sys.Env, freemix.process.Processes, SpeakerRoom } fails { std.sys.IoError, MediaError } {
+    std.sys.Fs.write_atomic("pacat", b"fixture")?
+    let o = make_output("pulse:desk", HelperProgram { path: "pacat", stamp: std.sys.Fs.lstat("pacat")? }, freemix.types.FPS_25, 2)?
+    o.sink = .Some("desk")
+    let now = 0u64
+    while now < 2_000 {
+        now += 5
+        if now % 40 == 0 { push_headphones(mut o, pot_block(0.5)) }
+        if now % 20 == 0 && SpeakerRoom.count() > 0 { let _ = SpeakerRoom.play(1, 1) }
+        pump_headphones(mut o, true, now)
+    }
+    (move o, now)
+}
+
+test "sound output: a show thread that comes 80 ms late sends its late blocks and no silence before them" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, SpeakerPipes } {
+        let (o, now) = pot_sink()?
+        assert describe_headphones(o).state == "playing" && SpeakerRoom.last(1).0 == 0.5
+        let before = describe_headphones(o).underruns
+        // Nothing runs while the device plays on. Then the device is served first, and the blocks are mixed after it.
+        for _ in 0..4 { let _ = SpeakerRoom.play(1, 1) }
+        now += 80
+        pump_headphones(mut o, true, now)
+        assert SpeakerRoom.last(1).0 == 0.5 && describe_headphones(o).underruns == before
+        for _ in 0..2 { push_headphones(mut o, pot_block(0.5)) }
+        for _ in 0..40 {
+            now += 5
+            if now % 40 == 0 { push_headphones(mut o, pot_block(0.5)) }
+            if now % 20 == 0 { let _ = SpeakerRoom.play(1, 1) }
+            pump_headphones(mut o, true, now)
+            assert SpeakerRoom.last(1).0 == 0.5
+        }
+        assert describe_headphones(o).underruns == before
+    }
+}
+
+test "sound output: a mixer that gives nothing is one underrun, and the device keeps running on silence" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, SpeakerPipes } {
+        let (o, now) = pot_sink()?
+        let before = describe_headphones(o).underruns
+        for _ in 0..600 {
+            now += 5
+            if now % 20 == 0 { let _ = SpeakerRoom.play(1, 1) }
+            pump_headphones(mut o, true, now)
+        }
+        let status = describe_headphones(o)
+        assert status.state == "playing" && status.fault.is_none() && status.underruns == before + 1 && SpeakerRoom.last(1).0 == 0.0
+    }
+}
+
+test "sound output: gaps that the player tells are counted, and stay counted when it starts again" {
+    let log = OutputLog {}
+    let said = std.bytes.of_str("Time: 0.1 sec; Latency: 9 usec.\rTime: 0.2 sec; Latency: 9 usec.\rStream underrun.\u{1b}[K\nTime: 0.3 sec\rStream underrun.\n")
+    read_output_log(mut log, freemix.process.StderrTail { bytes: said[0..said.len()].to_vec(), dropped: 0 })?
+    assert log.gaps == 2 && !log.failed
+    provide { std.sys.MemFs, std.sys.Env.Empty, SpeakerPipes } {
+        let (o, now) = pot_sink()?
+        assert describe_headphones(o).device_gaps == .Some(0)
+        SpeakerRoom.say(1, "gaps 2")
+        SpeakerRoom.say(1, "gaps 3")
+        pump_headphones(mut o, true, now)
+        assert describe_headphones(o).device_gaps == .Some(3)
+        SpeakerRoom.end(1)
+        pump_headphones(mut o, true, now)
+        let lost = describe_headphones(o)
+        assert lost.state == "waiting" && lost.device_gaps == .Some(3)
+        for _ in 0..400 {
+            now += 5
+            if now % 20 == 0 && SpeakerRoom.count() > 1 { let _ = SpeakerRoom.play(2, 1) }
+            pump_headphones(mut o, true, now)
+        }
+        assert describe_headphones(o).state == "playing" && describe_headphones(o).device_gaps == .Some(3)
+        SpeakerRoom.say(2, "gaps 1")
+        pump_headphones(mut o, true, now)
+        assert describe_headphones(o).device_gaps == .Some(4) && describe_headphones(o).underruns >= lost.underruns
+    }
+}
+
+test "sound output: statistics name both kinds of hole for each output" {
+    let rows: Vec<freemix.protocol.StatisticsRow> = []
+    let live = new_media()
+    let status = describe_media(live)
+    status.patch_output = .Some(HeadphoneOutputStatus { state: "playing", underruns: 2, device_gaps: .Some(5) })
+    sound_rows(show_facts(live, status).sounds, mut rows)
+    assert rows.len() == 2 && rows[0].metric == "sound.output_underruns" && rows[0].value == .Some(2)
+    assert rows[1].metric == "sound.device_gaps" && rows[1].subject == "patch" && rows[1].value == .Some(5)
+}
+
+test "sound output: a player that tells no gaps has no count, and one that tells them can have zero" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, SpeakerPipes } {
+        let (sink, _) = pot_sink()?
+        let told = describe_headphones(sink)
+        assert told.state == "playing" && told.device_gaps == .Some(0)
+        // CoreAudio through FFmpeg.
+        let mac = make_output("coreaudio:desk", HelperProgram { path: "pacat", stamp: std.sys.Fs.lstat("pacat")? }, freemix.types.FPS_25, 2)?
+        let untold = describe_headphones(mac)
+        assert untold.device_gaps.is_none() && std.json.encode(untold).contains("\"device_gaps\":null")
+        let closed = patch_status(.Some(PatchOutput { device: "coreaudio:desk", program: mac.program.clone() }))
+        assert closed is .Some(off) && off.state == "off" && off.device_gaps.is_none()
+        let rows: Vec<freemix.protocol.StatisticsRow> = []
+        sound_rows([("patch", 0, told.device_gaps), ("headphones", 0, untold.device_gaps)], mut rows)
+        assert rows[1].value == .Some(0) && rows[1].missing.is_none()
+        assert rows[3].value.is_none() && rows[3].missing == .Some("no_reader") && rows[2].value == .Some(0)
+    }
+}
+
+test "sound output: the counts go on when the project takes its patch away and brings it back" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, SpeakerPipes } {
+        std.sys.Fs.write_atomic("pacat", b"fixture")?
+        let slot: Option<PatchOutput> = .Some(PatchOutput { device: "pulse:desk", program: HelperProgram { path: "pacat", stamp: std.sys.Fs.lstat("pacat")? } })
+        let show = freemix.engine.from_project(default_demo_project()?)?
+        show.frame_rate = freemix.types.FPS_50
+        let mixer = freemix.live_audio.LiveAudio.new(freemix.model.Project {}, show)?
+        let now = 0u64
+        show.audio_patch = .Some(freemix.model.AudioPatch.new(8, [pot_route(0, false, 7)])?)
+        pot_run(mut slot, mut mixer, mut show, mut now, 100, 0.5)?
+        // The mixer gives nothing for a while, and the player tells two gaps.
+        SpeakerRoom.say(1, "gaps 2")
+        for _ in 0..100 {
+            now += 5
+            let _ = SpeakerRoom.play(1, 1)
+            service_patch(mut slot, now)
+        }
+        let .Some(first) = patch_status(slot) else { return assert false }
+        assert first.state == "playing" && first.underruns > 0 && first.device_gaps == .Some(2)
+        show.audio_patch = .None
+        pot_run(mut slot, mut mixer, mut show, mut now, 3, 0.5)?
+        let .Some(off) = patch_status(slot) else { return assert false }
+        assert off.state == "off" && off.underruns == first.underruns && off.device_gaps == .Some(2) && off.trimmed_frames == first.trimmed_frames
+        // Back again, with another number of channels: a new child that counts from zero.
+        show.audio_patch = .Some(freemix.model.AudioPatch.new(2, [pot_route(0, false, 1)])?)
+        for _ in 0..10 {
+            pot_run(mut slot, mut mixer, mut show, mut now, 10, 0.5)?
+            let .Some(s) = patch_status(slot) else { return assert false }
+            assert s.underruns >= first.underruns && s.device_gaps == .Some(2) && s.trimmed_frames >= first.trimmed_frames
+        }
+        SpeakerRoom.say(SpeakerRoom.count(), "gaps 1")
+        pot_run(mut slot, mut mixer, mut show, mut now, 1, 0.5)?
+        let .Some(last) = patch_status(slot) else { return assert false }
+        assert last.state == "playing" && last.device_gaps == .Some(3)
+        assert close_patch(mut slot)
+    }
 }
