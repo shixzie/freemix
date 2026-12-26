@@ -1,0 +1,78 @@
+namespace freemix_av_worker
+
+priv const HEADER: u64 = 28
+priv const PIXELS: u64 = 1_382_400
+priv const READY: u8 = 3
+priv const ACCEPTED: u8 = 4
+priv const FULL: u8 = 5
+priv const PACKET: u8 = 6
+priv const ENDED: u8 = 7
+
+@derive(Copy, Eq, Show)
+priv struct Draw { pts: u64, force: bool }
+
+@derive(Copy, Eq, Show)
+priv enum Request { Frame(Draw), Drain, Invalid }
+
+priv fn request(bytes: [u8], last: Option<u64>) -> Request {
+    if bytes.len() != HEADER || bytes[0] != 'F' || bytes[1] != 'M' || bytes[2] != 'V' ||
+        bytes[3] != 'T' || bytes[4] != 1 || bytes[6] > 1 || bytes[7] != 0 { return .Invalid }
+    let r = std.bytes.Reader.new(bytes[8..])
+    let .Some(n) = r.u32_le() else { return .Invalid }
+    let .Some(pts) = r.u64_le() else { return .Invalid }
+    let .Some(codec) = r.u64_le() else { return .Invalid }
+    if codec != 0 { return .Invalid }
+    if bytes[5] == 2 && bytes[6] == 0 && n == 0 && pts == 0 { return .Drain }
+    if bytes[5] != 1 || n.to_u64() != PIXELS || pts > 900_000_000_000_000 { return .Invalid }
+    if last is .Some(prev) && pts <= prev { return .Invalid }
+    .Frame(Draw { pts, force: bytes[6] == 1 })
+}
+
+priv fn header(kind: u8, key: bool, size: u32, pts: u64, codec: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(HEADER)
+    b.push_str("FMVT")
+    b.push_byte(1)
+    b.push_byte(kind)
+    b.push_u16_le(if key { 1 } else { 0 })
+    b.push_u32_le(size)
+    b.push_u64_le(pts)
+    b.push_u64_le(codec)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Exactly one reader on the pipe. A single read after poll returns available
+// bytes, even for a short body. Return to the encoder poll before reading more.
+priv fn read_part(mut dst: [u8], mut used: u64, wait_ms: i32) -> bool needs { std.os.Libc } {
+    let set = std.os.poll_batch(0, std.os.POLLIN)
+    let ready = std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1), wait_ms) catch {
+        std.os.Errno { code } => return code == std.os.EINTR,
+    }
+    if ready == 0 { return true }
+    let n = std.os.Libc.read(0, mut dst[used..]) catch {
+        std.os.Errno { code } => return code == std.os.EINTR || code == std.os.EAGAIN,
+    }
+    if n <= 0 { return false }
+    used += n.to_u64()
+    true
+}
+
+// Blocking stdout gives backpressure without an additional output queue.
+// The supervisor must service stdout while feeding stdin and enforce deadlines.
+priv fn write_all(bytes: [u8]) -> bool needs { std.os.Libc } {
+    let at = 0u64
+    while at < bytes.len() {
+        let n = std.os.Libc.write(1, bytes[at..]) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return false
+            },
+        }
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+priv fn signal(kind: u8, pts: u64) -> bool needs { std.os.Libc } {
+    write_all(header(kind, false, 0, pts, 0))
+}

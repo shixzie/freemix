@@ -47,6 +47,8 @@ to = "std.os.Libc"
 only_from = [
     # Only the isolated worker and its two executable roots provide native GPU and pipe access.
     "freemix.gpu_worker", "freemix_gpu_main", "freemix_gpu_fixture",
+    # The isolated VideoToolbox executable polls its input pipe between packets.
+    "freemix_av_worker",
     # The test rig supplies the POSIX process layer for its isolated GPU worker.
     "freemix_gpu_rig", "freemix_fx_probe",
     "freemix.process", "freemix.raw_midi", "freemix.live_web", "freemix.discovery", "freemix.live_source",

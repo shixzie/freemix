@@ -1,0 +1,107 @@
+namespace freemix_av_worker
+
+priv struct Session {
+    last: Option<u64> = .None
+    pending: Vec<Draw> = []
+    sent: u64 = 0
+    draining: bool = false
+}
+
+priv fn submit(id: u64, mut s: Session, draw: Draw, pixels: [u8]) -> bool
+    needs { freemix.av.H264Vt, std.os.Libc } {
+    s.last = .Some(draw.pts)
+    if s.pending.len() >= 4 { return signal(FULL, draw.pts) }
+    match freemix.av.H264Vt.offer(id, draw.pts, draw.force, pixels) {
+        .Failed => false,
+        .Full => signal(FULL, draw.pts),
+        .Accepted => {
+            s.pending.push(draw)
+            signal(ACCEPTED, draw.pts)
+        },
+    }
+}
+
+priv fn matches(s: Session, pts: u64, codec: u64, key: bool, length: u64) -> bool {
+    !s.pending.is_empty() && s.pending[0].pts == pts && codec == s.sent * 1000 / 30 &&
+        (key || (s.sent > 0 && !s.pending[0].force)) && length > 0 && length <= 524_288
+}
+
+priv struct Input {
+    head: Vec<u8> = Vec.zeroed_u8(HEADER)
+    pixels: Vec<u8> = Vec.zeroed_u8(PIXELS)
+    body: Option<Draw> = .None
+    used: u64 = 0
+}
+
+priv fn Input.step(mut r: Input, id: u64, mut s: Session) -> bool needs { freemix.av.H264Vt, std.os.Libc } {
+    let wait: i32 = if s.pending.is_empty() { 25 } else { 1 }
+    if r.body is .Some(draw) {
+        if !read_part(mut r.pixels, mut r.used, wait) { return false }
+        if r.used < PIXELS { return true }
+        r.used = 0
+        r.body = .None
+        return submit(id, mut s, draw, r.pixels)
+    }
+    if !read_part(mut r.head, mut r.used, wait) { return false }
+    if r.used < HEADER { return true }
+    r.used = 0
+    match request(r.head, s.last) {
+        .Invalid => return false,
+        .Frame(draw) => r.body = .Some(draw),
+        .Drain => {
+            s.draining = true
+            freemix.av.H264Vt.finish(id)
+        },
+    }
+    true
+}
+
+priv fn pump(id: u64) -> bool needs { freemix.av.H264Vt, std.os.Libc, std.sys.Clock } {
+    while !freemix.av.H264Vt.ready(id) {
+        if !(freemix.av.H264Vt.poll(id) is .Pending) { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    if !signal(READY, 0) { return false }
+    let input = Input {}
+    let s = Session {}
+    loop {
+        match freemix.av.H264Vt.poll(id) {
+            .Failed => return false,
+            .Ended => return s.draining && s.pending.is_empty(),
+            .Packet { pts_ms, codec_ms, keyframe, bytes } => {
+                if !matches(s, pts_ms, codec_ms, keyframe, bytes.len()) { return false }
+                if !write_all(header(PACKET, keyframe, bytes.len().to_u32(), pts_ms, codec_ms)) ||
+                    !write_all(bytes) { return false }
+                let _ = s.pending.try_remove(0)
+                s.sent += 1
+                continue
+            },
+            .Pending => (),
+        }
+        if s.draining {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        if !input.step(id, mut s) { return false }
+    }
+}
+
+priv fn execute() -> u8 needs { freemix.av.H264Vt, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(id) = freemix.av.H264Vt.request(1280, 720, 30, 2_500_000) else { return 2 }
+    let success = scope {
+        let worker = fork { freemix.av.H264Vt.worker(id) }
+        let ok = pump(id)
+        freemix.av.H264Vt.close(id)
+        match std.tasks.Task.join(move worker) { .Ok(done) => done && ok, .Err(_) => false }
+    }
+    if success && signal(ENDED, 0) { 0 } else { 3 }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env } {
+    if !std.os.args().is_empty() { return 2 }
+    provide { std.Unsafe, std.os.Libc, std.tasks.PoolTasks } {
+        provide { freemix.av.CodecSys, freemix.av.VideoSys } {
+            provide { freemix.av.H264Vt.Live } { execute() }
+        }
+    }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "freemix-av-worker"
+    src: "."
+    entry: "freemix_av_worker.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.av", allow_ffi: true }
+    ]
+}

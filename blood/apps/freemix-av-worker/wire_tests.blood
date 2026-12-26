@@ -1,0 +1,42 @@
+namespace freemix_av_worker
+
+test "FMVT v1 exact little endian frame and drain" {
+    let frame: Vec<u8> = ['F','M','V','T',1,1,1,0,0,24,21,0,8,7,6,5,4,3,0,0,0,0,0,0,0,0,0,0]
+    let pts = 0x030405060708u64
+    assert header(1, true, PIXELS.to_u32(), pts, 0) == frame
+    assert request(frame, .None) == Request.Frame(Draw { pts, force: true })
+    assert request(frame, .Some(pts)) == Request.Invalid
+    assert request(frame, .Some(pts + 1)) == Request.Invalid
+    for n in 0..HEADER { assert request(frame[0..n], .None) == Request.Invalid }
+    for i in 0..12 {
+        let changed = frame.clone()
+        changed[i] = 255
+        assert request(changed, .None) == Request.Invalid
+    }
+    assert request(header(1, false, PIXELS.to_u32(), 1, 1), .None) == Request.Invalid
+    assert request(header(1, false, PIXELS.to_u32(), 900_000_000_000_001, 0), .None) == Request.Invalid
+    let drain = header(2, false, 0, 0, 0)
+    assert request(drain, .Some(10)) == Request.Drain
+    for i in 6..HEADER {
+        let changed = drain.clone()
+        changed[i] = 1
+        assert request(changed, .None) == Request.Invalid
+    }
+}
+
+test "packet must match the head draw, codec clock, key wish and size" {
+    let s = Session {}
+    assert !matches(s, 80, 0, true, 100)
+    s.pending.push(Draw { pts: 80, force: false })
+    s.pending.push(Draw { pts: 120, force: true })
+    assert !matches(s, 120, 0, true, 100)
+    assert !matches(s, 80, 0, false, 100)
+    assert matches(s, 80, 0, true, 100)
+    let _ = s.pending.try_remove(0)
+    s.sent = 1
+    assert !matches(s, 120, 33, false, 100)
+    assert !matches(s, 120, 34, true, 100)
+    assert !matches(s, 120, 33, true, 0)
+    assert !matches(s, 120, 33, true, 524289)
+    assert matches(s, 120, 33, true, 524288)
+}

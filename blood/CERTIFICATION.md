@@ -785,6 +785,22 @@ the agreed Constrained Baseline level 3.1 profile and packetization mode 1.
 It does not exchange SDP with a browser or measure network latency.
 The daemon does not select this diagnostic encoder.
 
+To test the encoder in a separate process, use a fresh directory for
+`WORKER_OUT`. The [pipe protocol](apps/freemix-av-worker/README.md)
+accepts only trusted, tightly packed local pictures.
+
+```sh
+blood build --db "$DB" freemix_av_worker.main -o "$DB/freemix-av-worker"
+python3 tools/av_worker.py "$DB/freemix-av-worker" "$WORKER_OUT"
+```
+
+On the M5, the worker refused an extra argument, premature EOF, a short
+header, a short picture and an invalid length. The capture then decoded
+all 90 pictures in order with the three requested IDRs. At most two draws
+were outstanding. The median time from starting a write to receiving the
+packet was 36.0 ms and the 95th percentile was 45.2 ms. This checks the
+local pipes and codec. Live guest delivery and saturation remain open.
+
 ## 3.5 PTZ
 
 Row: IN-028.
