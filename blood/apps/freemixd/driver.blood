@@ -13,6 +13,8 @@ pub struct MediaStatus {
     pub gpu_composites: u64
     /// Pictures that are drawn less often, on a machine that is short of time.
     @std.Json(omit_empty: true) pub shedding: Option<ShedReport> = .None
+    /// Scenes marked to be drawn once: what they hold and how often that served.
+    @std.Json(omit_empty: true) pub scene_reuse: Option<freemix.live_video.SceneReuseStatus> = .None
     pub linear_video: freemix.live_video.LinearVideoStatus = freemix.live_video.LinearVideoStatus {}
     pub displays: Vec<ScreenStatus>
     pub display_output_status: Vec<freemix.protocol.DisplaySignalStatus> = []
@@ -83,6 +85,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
         audio_error: live.meters.error.clone(),
         gpu_composites: live.gpu_composites,
         shedding: shed_report(live.shed),
+        scene_reuse: live.video.scene_reuse(),
         linear_video: live.video.linear,
         displays: live.displays.clone(),
         display_output_status: live.signals.clone(),

@@ -114,10 +114,14 @@ pub struct MediaState {
 }
 
 priv fn new_media() -> MediaState {
-    MediaState {
+    let live = MediaState {
         video: freemix.live_video.Cache.new(), program: .None, preview: .None,
         audio: .None, meters: AudioStatus {},
     }
+    // Kept scenes have one budget, that of the show's own pictures.
+    live.room_big.scenes.limit = 0
+    live.room_small.scenes.limit = 0
+    move live
 }
 
 // The authority lock is always acquired first. A render borrows that

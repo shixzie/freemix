@@ -1,0 +1,219 @@
+namespace freemix.live_video
+
+// Every picture of a marked scene is held against one that a new cache draws without the mark.
+
+priv struct ReuseRig {
+    show: freemix.engine.ShowState
+    project: freemix.model.Project
+    sources: Vec<freemix.render.SourceFrame>
+    cache: Cache = Cache.new()
+}
+
+priv const SR_SCENE: freemix.types.SceneId = freemix.types.SceneId { value: 1 }
+priv const SR_CHILD: freemix.types.SceneId = freemix.types.SceneId { value: 2 }
+
+priv fn sr_layer(id: u64, source: freemix.model.SourceRef, x: i32, y: i32, width: u32, height: u32) -> freemix.model.Layer {
+    freemix.model.Layer { id: freemix.types.LayerId { value: id }, source, z_order: id.to_i32(), ..box(x, y, width, height) }
+}
+
+/// A camera, a cropped alias of it, a title, a nested scene and a colour keyed by a second camera.
+priv fn sr_rig() -> ReuseRig fails { freemix.titles.InstantiateError } {
+    let show = tp_show(tp_template())?
+    show.switcher.overlays = freemix.engine.ShowState.demo().switcher.overlays.clone()
+    for n in [20u64, 22] { show.inputs.push(freemix.engine.ShowInput.initial(vid(n), "Camera ${n}", .Device { stable_key: "cam${n}" })) }
+    add_alias(mut show, 21, .Alias { target: vid(20), crop: .Some(freemix.model.CropRect { x: 8, y: 4, width: 32, height: 16 }), effects: [], opacity: 200, mask: .None })
+    let keyed = sr_layer(5, .Input { id: vid(2) }, 0, 16, 64, 16)
+    keyed.key = .Some(.Fill(freemix.model.FillLayerKey { key_input: vid(22) }))
+    show.scenes.push(freemix.model.Scene { id: SR_SCENE, background: freemix.model.Rgba8 { red: 9, green: 30, blue: 70, alpha: 255 }, layers: [
+        sr_layer(1, .Input { id: vid(20) }, 0, 0, 40, 32), sr_layer(2, .Input { id: vid(21) }, 30, 2, 30, 20),
+        sr_layer(3, .Input { id: vid(3) }, 0, 0, 64, 32), sr_layer(4, .Scene { id: SR_CHILD }, 44, 8, 20, 20), keyed].to_vec() })
+    show.scenes.push(freemix.model.Scene { id: SR_CHILD, layers: [sr_layer(1, .Input { id: vid(2) }, 0, 0, 30, 32)].to_vec() })
+    show.scene_flatten.push(freemix.model.SceneFlattenEntry { scene: SR_SCENE, mode: .Precompose })
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: W, height: H }
+    ReuseRig { show, project, sources: [camera(20, 60, W, H), camera(22, 90, W, H)].to_vec() }
+}
+
+/// The next frame, checked. Whether the kept picture was shown.
+priv fn sr_next(mut r: ReuseRig, bus: Bus = .Scene(SR_SCENE), width: u64 = W, height: u64 = H) -> bool fails { VideoError } {
+    r.show.current_frame += 1
+    let before = r.cache.scenes.reused
+    let got = render(mut r.cache, r.show, r.project, r.sources, bus, width, height)?
+    let plain = r.show.clone()
+    plain.scene_flatten.clear()
+    let fresh = Cache.new()
+    let want = render(mut fresh, plain, r.project, r.sources, bus, width, height)?
+    assert got == want
+    assert r.cache.title_diagnostics() == fresh.title_diagnostics() && r.cache.title_shape_warnings() == fresh.title_shape_warnings()
+    r.cache.scenes.reused > before
+}
+
+priv fn sr_status(r: ReuseRig) -> SceneReuseStatus { r.cache.scene_reuse() ?? SceneReuseStatus {} }
+
+/// Frames until the picture is shown again.
+priv fn sr_settle(mut r: ReuseRig) -> u64 fails { VideoError } {
+    let n: u64 = 0
+    while n < 200 && !sr_next(mut r)? { n += 1 }
+    n
+}
+
+priv const SR_CHANGES: u64 = 17
+
+/// Each kind of change that has to show on the very next frame.
+priv fn sr_change(mut r: ReuseRig, kind: u64, seed: u64) fails { freemix.titles.UpdateError } {
+    let v = (seed * 37 % 200 + 20).to_u8()
+    match kind {
+        0 => r.sources[0] = camera(20, v, W, H)
+        // One byte in the last pixel of a camera, then of a key.
+        1 => { let n = r.sources[0].frame.data.len(); r.sources[0].frame.data[n - 2] = r.sources[0].frame.data[n - 2] ^ 128 }
+        2 => { let n = r.sources[1].frame.data.len(); r.sources[1].frame.data[n - 3] = r.sources[1].frame.data[n - 3] ^ 128 }
+        3 => r.show.scenes[0].background.green = v
+        4 => r.show.scenes[0].layers[1].geometry.translation_x = (seed % 20 + 5).to_i32()
+        5 => r.show.scenes[0].layers[0].opacity = v
+        6 => { let old = r.show.titles[0].runtime.revision(); let _ = r.show.titles[0].runtime.update_field(old, tp_field(1), .Color(if v % 2 == 0 { freemix.titles.COLOR_GREEN } else { freemix.titles.COLOR_WHITE }))? }
+        7 => r.show.titles[0].runtime.scene.elements[0].opacity = (seed % 90 + 5).to_u8()
+        8 => r.show.scenes[1].layers[0].geometry.width = (seed % 40 + 10).to_u32()
+        9 => r.show.inputs[1].source = .Color { r: v, g: 10, b: 200 - v % 100, a: 255 }
+        10 => r.show.grading.layers = [freemix.model.LayerGradeAssignment { source: .Inline { values: freemix.model.GradeValues { saturation_milli: v.to_i64() } },
+            target: freemix.model.SceneLayerRef { scene: SR_SCENE, layer: freemix.types.LayerId { value: 1 } } }].to_vec()
+        11 => r.show.grading.inputs = [freemix.model.InputGradeAssignment { input: vid(20), source: .Inline { values: freemix.model.GradeValues { exposure_millistops: v.to_i64() * 4 } } }].to_vec()
+        12 => r.show.scenes[0].layers[3].enabled = !r.show.scenes[0].layers[3].enabled
+        13 => r.show.scenes[0].layers[0].effects = [freemix.model.LayerEffect { name: "saturation", parameters: [v.to_i32() % 100 - 50].to_vec() }].to_vec()
+        14 => { let k = at(r.show, 21); r.show.inputs[k].saved_kind = .Some(.Alias { target: vid(20), crop: .Some(freemix.model.CropRect { x: (seed % 16).to_u32(), y: 2, width: 24, height: 12 }), effects: [], opacity: v, mask: .None }) }
+        15 => { let k = at(r.show, 20); r.show.inputs[k].lifecycle.closed = !r.show.inputs[k].lifecycle.closed }
+        _ => r.project.settings.video.dims = freemix.types.VideoDimensions { width: W * (1 + seed % 2), height: H * (1 + seed % 2) }
+    }
+}
+
+test "precompose: a still scene is drawn twice and shown again, and every change shows on the next frame" {
+    let r = sr_rig()?
+    assert sr_settle(mut r)? == 2 && r.cache.scenes.drawn == 2
+    for _ in 0..10 { assert sr_next(mut r)? }
+    assert r.cache.scenes.drawn == 2 && r.cache.scenes.reused == 11
+    for kind in 0..SR_CHANGES {
+        sr_change(mut r, kind, 3)?
+        assert !sr_next(mut r)?
+        // Seen to stand still once, then kept.
+        assert sr_settle(mut r)? == 1
+    }
+}
+
+test "precompose: changes in any order never leave an old picture" {
+    let r = sr_rig()?
+    let seed: u64 = 7
+    let shown: u64 = 0
+    for _ in 0..400 {
+        seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+        if seed / 65_536 % 3 == 0 { sr_change(mut r, seed / 1024 % SR_CHANGES, seed / 4096 % 97)? }
+        if sr_next(mut r)? { shown += 1 }
+    }
+    assert shown > 40
+}
+
+test "precompose: a keyframe draws again only while it moves something" {
+    let r = sr_rig()?
+    // Frames 5 to 9 of 30 a second.
+    r.show.scenes[0].animation.tracks.push(track("x", [(5, 0), (9, 12)]))
+    r.show.current_frame = 0
+    r.show.frame_rate = freemix.types.FPS_30
+    let reused: Vec<u64> = []
+    for _ in 0..16 { if sr_next(mut r)? { reused.push(r.show.current_frame) } }
+    assert std.text.show(reused) == "[3, 4, 5, 11, 12, 13, 14, 15, 16]"
+}
+
+test "precompose: a clock in a title and a moving pattern are drawn whenever they change" {
+    let r = sr_rig()?
+    r.show.inputs[1].source = .Bars
+    assert sr_settle(mut r)? == 200 && r.cache.scenes.kept.is_empty()
+    // A pattern that the project declares as one colour stands still.
+    r.project.inputs.push(freemix.model.Input { id: vid(2), kind: .Simulated { video: .Solid { red: 5, green: 90, blue: 7, alpha: 255 }, audio: .Silence, video_format: freemix.model.SimulatedVideoFormat {} } })
+    assert sr_settle(mut r)? == 2
+    let k = at(r.show, 20)
+    r.show.inputs[k].lifecycle.paused = true
+    assert sr_settle(mut r)? == 200
+}
+
+test "precompose: a camera that moves costs no copies" {
+    let r = sr_rig()?
+    for n in 0..40 {
+        r.sources[0] = camera(20, n.to_u8(), W, H)
+        assert !sr_next(mut r)?
+        // Asked twice on one frame, it still moves on the next.
+        let _ = render(mut r.cache, r.show, r.project, r.sources, .Scene(SR_SCENE), W, H)?
+        assert sr_status(r).bytes == 0
+    }
+    // Pictures at half the rate are found out, and tried less and less often.
+    let r = sr_rig()?
+    let copied: u64 = 0
+    for n in 0..200 {
+        r.sources[0] = camera(20, (n / 2).to_u8(), W, H)
+        let _ = sr_next(mut r)?
+        if sr_status(r).bytes > 0 { copied += 1 }
+    }
+    assert copied == 1
+}
+
+test "precompose: sizes and buses share the budget, and marks that go take their pictures along" {
+    let r = sr_rig()?
+    let one = W * H * 4
+    for _ in 0..3 {
+        let _ = sr_next(mut r)?
+        r.show.current_frame -= 1
+        let _ = sr_next(mut r, .Scene(SR_SCENE), 32, 16)?
+    }
+    let s = sr_status(r)
+    // The alias and its camera are one source each time it is read.
+    assert s.kept == 2 && s.bytes == one * 7 + one / 4 && s.limit_bytes == 134_217_728 && s.refused == 0
+    r.show.scene_flatten.clear()
+    let _ = sr_next(mut r)?
+    assert sr_status(r).bytes == 0
+
+    // Too little room: drawn every time, and tried rarely.
+    let r = sr_rig()?
+    r.cache.scenes.limit = one * 3
+    for _ in 0..100 { assert !sr_next(mut r)? }
+    let s = sr_status(r)
+    assert s.kept == 0 && s.bytes == 0 && s.refused == 2 && s.drawn == 100
+    // Nobody asks for it any more.
+    let r = sr_rig()?
+    let _ = sr_settle(mut r)?
+    assert sr_status(r).kept == 1
+    r.show.current_frame += 400
+    let _ = render(mut r.cache, r.show, r.project, r.sources, .Input(vid(2)), W, H)?
+    assert sr_status(r).kept == 0
+    r.cache.scenes.limit = 0
+    for _ in 0..5 { assert !sr_next(mut r)? }
+}
+
+test "precompose: a virtual set stands still with its camera" {
+    let (show, project, set) = vs_rig([vs_wall(), vs_place(2, 2, 24, 12, 16, 8)])
+    show = vs_step(show, .SetVirtualSet { scene: SR_SCENE, set: .Some(set) })
+    show.scene_flatten.push(freemix.model.SceneFlattenEntry { scene: SR_SCENE, mode: .Precompose })
+    let r = ReuseRig { show, project, sources: [] }
+    assert sr_settle(mut r)? == 2
+    r.show = vs_step(r.show, .RecallSetCamera { scene: SR_SCENE, preset: 2, cut: false })
+    let moved: u64 = 0
+    while moved < 100 && !sr_next(mut r)? { moved += 1 }
+    // Ten frames of travel, and one to see that it has landed.
+    assert moved >= 10 && moved <= 12
+}
+
+test "precompose: the same bytes are told from others at every place, also on the pool" {
+    for size in [0u64, 1, 31, 4096, 4097, 300_001] {
+        let a: Vec<u8> = []
+        for i in 0..size { a.push((i * 31 % 251).to_u8()) }
+        let b = a.clone()
+        assert same_bytes(a, b)
+        provide { std.tasks.PoolTasks } { assert pool_same(a, b, 8192) }
+        for k in 0..40u64 {
+            if size == 0 { break }
+            let i = if k == 0 { size - 1 } else { k * 7919 % size }
+            b[i] = b[i] ^ 1
+            assert !same_bytes(a, b)
+            provide { std.tasks.PoolTasks } { assert !pool_same(a, b, 8192) }
+            b[i] = b[i] ^ 1
+        }
+        b.push(0)
+        assert !same_bytes(a, b)
+    }
+}

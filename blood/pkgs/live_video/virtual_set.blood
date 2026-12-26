@@ -105,7 +105,7 @@ priv fn set_picture(
 ) -> Option<SetPicture> needs { Raster, Bands } fails { VideoError } {
     let source = match layer.source {
         .Input { id } => source_frame(mut cache, c, show, project, sources, id, depth + 1)?
-        .Scene { id } => scene_frame(mut cache, c, show, project, sources, id, depth + 1)?
+        .Scene { id } => scene_picture(mut cache, c, show, project, sources, id, depth + 1)?
     }
     let ready = prepared_owned(mut cache, c, show, project, sources, layer, move source, depth)?
     let f = graded_layer(mut cache, show, scene, layer.id, move ready, .Some(c))?

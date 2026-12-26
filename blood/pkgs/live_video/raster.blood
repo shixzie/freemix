@@ -14,6 +14,8 @@ pub service Raster {
     fn rows(mut out: [u8], line: u64, work: PixelWork)
     /// Whether every pixel of packed RGBA8 has full alpha.
     fn opaque(data: [u8], line: u64) -> bool
+    /// Whether both hold the same bytes.
+    fn same(a: [u8], b: [u8], line: u64) -> bool
     fn set(plan: freemix.virtualset.FramePlan, pictures: [freemix.virtualset.SetSource]) -> freemix.virtualset.SetSurface
         fails { freemix.virtualset.CompositeError }
 }
@@ -30,6 +32,7 @@ pub layer Raster.Cpu: Raster {
     }
     fn rows(mut out: [u8], line: u64, work: PixelWork) { pixel_rows(work, line, 0, mut out) }
     fn opaque(data: [u8], line: u64) -> bool { all_opaque(data) }
+    fn same(a: [u8], b: [u8], line: u64) -> bool { same_bytes(a, b) }
     fn set(plan: freemix.virtualset.FramePlan, pictures: [freemix.virtualset.SetSource]) -> freemix.virtualset.SetSurface
         fails { freemix.virtualset.CompositeError } {
         freemix.virtualset.composite_frame(plan, pictures)?
@@ -68,6 +71,7 @@ pub layer Raster.Accelerated: Raster needs { freemix.metal.MetalCompositor, Rast
     }
     fn rows(mut out: [u8], line: u64, work: PixelWork) { Raster.rows(mut out, line, work) }
     fn opaque(data: [u8], line: u64) -> bool { Raster.opaque(data, line) }
+    fn same(a: [u8], b: [u8], line: u64) -> bool { Raster.same(a, b, line) }
     fn set(plan: freemix.virtualset.FramePlan, pictures: [freemix.virtualset.SetSource]) -> freemix.virtualset.SetSurface
         fails { freemix.virtualset.CompositeError } {
         Raster.set(plan, pictures)?

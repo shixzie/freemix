@@ -233,7 +233,7 @@ priv fn ungraded_layer(
         if show.scenes[index].layers[n].id != wanted { continue }
         let f = match show.scenes[index].layers[n].source {
             .Input { id } => source_frame(mut cache, c, show, project, sources, id, 1)?
-            .Scene { id } => scene_frame(mut cache, c, show, project, sources, id, 1)?
+            .Scene { id } => scene_picture(mut cache, c, show, project, sources, id, 1)?
         }
         return prepared_owned(mut cache, c, show, project, sources, show.scenes[index].layers[n], move f, 1)?
     }

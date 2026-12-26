@@ -201,7 +201,7 @@ priv fn hold_picture(mut cache: Cache, show: freemix.engine.ShowState, project: 
     if is_alias(row) { return alias_picture(mut cache, c, show, project, sources, row, source, 0)? }
     if bus_feed(row) is .Some(feed) { return bus_picture(cache.mixes.buses, c, feed)? }
     if provided_index(sources, row.id)? is .Some(k) { return provided_codes(c, sources[k].frame)? }
-    if row.source is .Scene { scene } { return scene_frame(mut cache, c, show, project, sources, scene, 0)? }
+    if row.source is .Scene { scene } { return scene_picture(mut cache, c, show, project, sources, scene, 0)? }
     if row.source is .Bars { return bars(mut cache, c, project, row.id.value)? }
     let .Some(i) = show.title_index(row.id) else { fail VideoError.ProviderRequired(row.id.value) }
     live_title_picture(mut cache, c, show, i, show.titles[i].runtime.playback)?

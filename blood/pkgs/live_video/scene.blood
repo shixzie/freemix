@@ -271,6 +271,7 @@ priv fn shows_title(show: freemix.engine.ShowState, scene: freemix.types.SceneId
         !show.grading.layers.any({ g => g.target.scene == scene && g.target.layer == layer.id })
 }
 
+/// The scene drawn as it is now. `scene_picture` may have it already.
 priv fn scene_frame(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.SceneId, depth: u64,
@@ -298,7 +299,7 @@ priv fn scene_frame(
         cache.titles.lend = title
         let f = match layer.source {
             .Input { id: input } => source_frame(mut cache, c, show, project, sources, input, depth + 1)?
-            .Scene { id: child } => scene_frame(mut cache, c, show, project, sources, child, depth + 1)?
+            .Scene { id: child } => scene_picture(mut cache, c, show, project, sources, child, depth + 1)?
         }
         let spec = layer_spec(c, frames.len(), layer)
         spec.content = if title { cache.titles.picture_key } else { .None }

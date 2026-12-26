@@ -850,9 +850,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.compositor#flatten precomposes multi-layer scene, shares intermediates, and releases slots"]
-gap = "A scene can be marked to be drawn once and reused, and the mark is saved, but no renderer reads it. The code that does it, with its memory cost, runs only in a test. Connect it to the renderer, and show operators the memory cost and quality before flattening."
+status = "exercised"
+evidence = ["freemix.compositor#flatten precomposes multi-layer scene, shares intermediates, and releases slots", "freemix.live_video#precompose: a still scene is drawn twice and shown again, and every change shows on the next frame", "freemix.live_video#precompose: changes in any order never leave an old picture", "freemix.live_video#precompose: a keyframe draws again only while it moves something", "freemix.live_video#precompose: sizes and buses share the budget, and marks that go take their pictures along"]
+gap = "In the built daemon a marked scene and its unmarked twin were recorded side by side and were the same, picture for picture, through edits, a title, a grade, slides, a clip and keyframes. With an optimised daemon on four cores a still 1080p60 scene of five layers, one of them blurred, usually took 8.4 ms a frame with the mark and 54.8 without (budget 16.7); in three of five runs the slowest 1 % took 22 to 26 ms. The picture is kept in at most 128 MiB, and the statistics show how much is used, but Studio does not show the cost where the mark is set. A scene with a moving source gains nothing, one with a paused input, a bus input or a moving pattern is always drawn, and a show in linear light ignores the mark. Studio's page is only type-checked, and no graphics card has run any of it."
 capability = "Flatten layers"
 acceptance = "Precompose a layered input at a deliberate graph boundary while preserving output timing and showing memory/quality cost"
 [features.contract]

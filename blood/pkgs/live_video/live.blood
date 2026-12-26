@@ -55,6 +55,8 @@ pub struct Cache {
     pub covers: MatteCovers = MatteCovers {}
     /// Titles that stand still, as light.
     pub lights: TitleLights = TitleLights {}
+    /// Scenes that are drawn once and shown again.
+    pub scenes: SceneReuse = SceneReuse {}
     priv bars: Option<freemix.types.RawVideo>
     priv generated: Vec<GeneratedPicture> = []
     priv remaining: u64
@@ -192,6 +194,7 @@ priv fn begin(
     let c = canvas_now(show, project, width, height)?
     cache.diagnostics.clear()
     cache.shape_warnings.clear()
+    retire_scenes(mut cache.scenes, show, c.tick)
     // Bound recursive scene expansion, including acyclic graphs with shared
     // subtrees. Count visits, not only depth, to bound retained layer buffers.
     cache.remaining = std.num.min(512u64, 268_435_456u64 / (width * height * 4))
@@ -220,7 +223,7 @@ priv fn render_on(
     let .Some(mix) = show.switcher.mix(1) else { fail VideoError.MissingBus }
     let result = match bus {
         .Scene(id) => {
-            let out = scene_frame(mut cache, c, show, project, sources, id, 0)?
+            let out = scene_picture(mut cache, c, show, project, sources, id, 0)?
             Raster.rows(mut out.data, c.width * 4, .OverBlack)
             move out
         }
@@ -420,7 +423,7 @@ priv fn source_frame(
         match row.source {
             .Color { r, g, b, a } => color_picture(mut cache, c, r, g, b, a)
             .Bars => bars(mut cache, local, project, id.value)?
-            .Scene { scene } => scene_frame(mut cache, local, show, project, sources, scene, depth + 1)?
+            .Scene { scene } => scene_picture(mut cache, local, show, project, sources, scene, depth + 1)?
             .Title => {
                 let .Some(t) = show.title_index(id) else { fail VideoError.ProviderRequired(id.value) }
                 live_title_picture(mut cache, c, show, t, show.titles[t].runtime.playback)?

@@ -1,0 +1,424 @@
+namespace freemix.live_video
+
+// Scenes marked "Precompose" (SW-018): the 8-bit renderer keeps the picture of
+// such a scene and shows it again for as long as nothing the scene shows has
+// changed. A kept picture has the bytes of a fresh one.
+//
+// `scene_facts` lists everything the picture is made from: each layer as it is
+// posed now, its grade, its input, a title with its text and moment, the camera
+// of a virtual set, and so on through nested scenes. Pictures of providers are
+// not trusted to say that they are new: their bytes are compared with a copy.
+// What moves by itself is never kept: test patterns, bus inputs. Nor is a scene
+// with a paused input, whose hold may be taken again.
+
+/// Kept pictures and the copies of what they were drawn from, together.
+priv const SCENE_REUSE_BYTES: u64 = 134_217_728
+priv const SCENE_REUSE_KEPT: u64 = 16
+priv const SCENE_FACTS: u64 = 512
+/// A picture that nobody asked for during this many frames is let go.
+priv const SCENE_REUSE_IDLE: u64 = 300
+/// How many frames in a row a scene that keeps changing must stand still, at most, before it is kept again.
+priv const SCENE_REUSE_WAIT: u64 = 64
+
+@derive(Eq)
+priv enum SceneFact {
+    Scene { id: freemix.types.SceneId, background: freemix.model.Rgba8 }
+    Set { set: freemix.model.VirtualSet, camera: freemix.virtualset.CameraState }
+    Layer(freemix.model.Layer)
+    Grade { owner: u64, grade: freemix.color.Grade }
+    Input { id: freemix.types.InputId, source: freemix.engine.EngineInputSource, kind: Option<freemix.model.InputKind>, shared: bool }
+    /// Nothing to see: closed, or its provider has no picture yet.
+    Clear(freemix.types.InputId)
+    Solid(u8, u8, u8, u8)
+    Title { scene: freemix.titles.TitleScene, moment: freemix.titles.TitleMoment, readings: str, assets: u64 }
+    /// The next of `SceneFacts.sources`.
+    Picture(freemix.types.InputId)
+}
+
+@derive(Eq)
+priv struct SceneFacts {
+    design: freemix.types.VideoDimensions
+    rate: freemix.types.FrameRate
+    clip_local: bool
+    luts: Vec<freemix.model.ProjectLut>
+    tables: u64
+    list: Vec<SceneFact> = []
+    /// Places in the frames of this draw.
+    sources: Vec<u64> = []
+}
+
+priv struct KeptScene {
+    scene: freemix.types.SceneId
+    width: u64
+    height: u64
+    facts: SceneFacts
+    /// A few bytes of every source: enough to see that a camera moves.
+    glance: u64
+    /// The last frame it was asked for.
+    tick: u64
+    /// Frames in a row without a change.
+    still: u64 = 0
+    /// Frames to stand still before a picture is worth keeping.
+    wait: u64 = 1
+    sources: Vec<freemix.types.RawVideo> = []
+    picture: Option<freemix.types.RawVideo> = .None
+    /// What drawing it had to say about its titles. Every frame says it again.
+    diagnostics: Vec<freemix.titles.TitleDiagnostic> = []
+    warnings: Vec<freemix.titles.TitleShapeWarning> = []
+    used: bool = false
+}
+
+pub struct SceneReuse {
+    /// No more than this is kept. Zero draws every scene.
+    pub limit: u64 = SCENE_REUSE_BYTES
+    priv drawn: u64 = 0
+    priv reused: u64 = 0
+    priv refused: u64 = 0
+    priv kept: Vec<KeptScene> = []
+}
+
+/// What the scenes marked to be drawn once cost and save.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SceneReuseStatus {
+    /// Pictures held now, their bytes with those of what they are compared with, and the most that may be held.
+    pub kept: u64 = 0
+    pub bytes: u64 = 0
+    pub limit_bytes: u64 = 0
+    /// How often a marked scene was drawn, and how often its picture was shown again.
+    pub drawn: u64 = 0
+    pub reused: u64 = 0
+    /// How often a picture stood still but there was no room to keep it.
+    pub refused: u64 = 0
+}
+
+/// None in a show that never drew a marked scene.
+pub fn Cache.scene_reuse(c: Cache) -> Option<SceneReuseStatus> {
+    let s = c.scenes
+    if s.drawn == 0 && s.reused == 0 { return .None }
+    let count: u64 = 0
+    for one in s.kept { if one.picture.is_some() { count += 1 } }
+    .Some(SceneReuseStatus { kept: count, bytes: scenes_bytes(s), limit_bytes: s.limit, drawn: s.drawn, reused: s.reused, refused: s.refused })
+}
+
+priv fn kept_bytes(one: KeptScene) -> u64 {
+    let sum: u64 = 0
+    if one.picture is .Some(p) { sum += p.data.len() }
+    for f in one.sources { sum += f.data.len() }
+    sum
+}
+
+priv fn is_kept_as(one: KeptScene, c: Canvas, id: freemix.types.SceneId) -> bool {
+    one.scene == id && one.width == c.width && one.height == c.height
+}
+
+priv fn kept_place(s: SceneReuse, c: Canvas, id: freemix.types.SceneId) -> Option<u64> {
+    for i in 0..s.kept.len() { if is_kept_as(s.kept[i], c, id) { return .Some(i) } }
+    .None
+}
+
+priv fn scenes_bytes(s: SceneReuse) -> u64 {
+    let sum: u64 = 0
+    for one in s.kept { sum += kept_bytes(one) }
+    sum
+}
+
+priv fn drawn_once(show: freemix.engine.ShowState, id: freemix.types.SceneId) -> bool {
+    show.scene_flatten.any({ e => e.scene == id && e.mode == .Precompose })
+}
+
+/// Lets go of scenes that lost their mark or left the show, and of those not asked for in a while.
+priv fn retire_scenes(mut s: SceneReuse, show: freemix.engine.ShowState, tick: u64) {
+    if s.kept.is_empty() { return }
+    s.kept.retain { one =>
+        drawn_once(show, one.scene) && show.scene_index(one.scene).is_some() && one.tick <= tick && tick - one.tick <= SCENE_REUSE_IDLE
+    }
+}
+
+/// A scene by its kept picture if it has one that is still right, otherwise drawn.
+priv fn scene_picture(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], id: freemix.types.SceneId, depth: u64,
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
+    if cache.scenes.limit == 0 || !drawn_once(show, id) { return scene_frame(mut cache, c, show, project, sources, id, depth)? }
+    let facts = SceneFacts { design: c.design, rate: c.rate, clip_local: c.clip_local, luts: show.grading.luts.clone(), tables: cache.luts.generation }
+    // Whatever is wrong with the scene, drawing it says so.
+    let known = (try scene_facts(mut facts, cache, c, show, project, sources, id, depth)) is .Ok(true)
+    let place = kept_place(cache.scenes, c, id)
+    if !known {
+        if place is .Some(n) { let _ = cache.scenes.kept.try_remove(n) }
+        cache.scenes.drawn += 1
+        return scene_frame(mut cache, c, show, project, sources, id, depth)?
+    }
+    if place is .Some(n) && still_right(cache.scenes.kept[n], facts, sources) {
+        visit(mut cache, depth)?
+        cache.scenes.reused += 1
+        cache.scenes.kept[n].tick = c.tick
+        cache.scenes.kept[n].used = true
+        for d in cache.scenes.kept[n].diagnostics { if cache.diagnostics.len() < 1024 { cache.diagnostics.push(d.clone()) } }
+        keep_shape_warnings(mut cache.shape_warnings, cache.scenes.kept[n].warnings)
+        if cache.scenes.kept[n].picture is .Some(p) { return scene_copy(c, p) }
+    }
+    let keep = look_again(mut cache.scenes, c, id, move facts, sources)
+    let (said, warned) = (cache.diagnostics.len(), cache.shape_warnings.len())
+    let picture = scene_frame(mut cache, c, show, project, sources, id, depth)?
+    cache.scenes.drawn += 1
+    if keep && keep_scene(mut cache.scenes, c, id, sources, picture) && kept_place(cache.scenes, c, id) is .Some(n) {
+        cache.scenes.kept[n].diagnostics = cache.diagnostics[said..cache.diagnostics.len()].to_vec()
+        cache.scenes.kept[n].warnings = cache.shape_warnings[warned..cache.shape_warnings.len()].to_vec()
+    }
+    move picture
+}
+
+priv fn scene_copy(c: Canvas, p: freemix.types.RawVideo) -> freemix.types.RawVideo needs { Raster } {
+    let data = Vec.zeroed_u8(p.data.len())
+    Raster.rows(mut data, c.width * 4, .Copy(p.data))
+    freemix.types.RawVideo { data, format: p.format, pts_ns: p.pts_ns, duration_ns: p.duration_ns, keyframe: p.keyframe }
+}
+
+/// Any line length will do to share the bytes out.
+priv const COMPARE_LINE: u64 = 8192
+
+priv fn still_right(one: KeptScene, facts: SceneFacts, sources: [freemix.render.SourceFrame]) -> bool needs { Raster } {
+    if one.picture.is_none() || one.sources.len() != facts.sources.len() || one.facts.list != facts.list || !same_ground(one.facts, facts) { return false }
+    for i in 0..facts.sources.len() {
+        let now = sources[facts.sources[i]].frame
+        if now.format != one.sources[i].format || !Raster.same(now.data, one.sources[i].data, COMPARE_LINE) { return false }
+    }
+    true
+}
+
+/// All but the list and the places of the sources, which may move between two draws.
+priv fn same_ground(a: SceneFacts, b: SceneFacts) -> bool {
+    a.design == b.design && a.rate == b.rate && a.clip_local == b.clip_local && a.tables == b.tables && a.luts == b.luts
+}
+
+/// Notes that the scene is drawn, and whether its picture is worth keeping: it has to stand still from one frame to the
+/// next. A picture that was kept for nothing makes the scene wait longer the next time.
+priv fn look_again(mut s: SceneReuse, c: Canvas, id: freemix.types.SceneId, move facts: SceneFacts, sources: [freemix.render.SourceFrame]) -> bool {
+    let glance = glance_at(facts, sources)
+    for one in mut s.kept {
+        if !is_kept_as(one, c, id) { continue }
+        let same = one.glance == glance && one.facts.list == facts.list && same_ground(one.facts, facts)
+        if one.picture.is_some() {
+            one.wait = if one.used { 1 } else { std.num.min(one.wait * 2, SCENE_REUSE_WAIT) }
+            one.used = false
+            one.picture = .None
+            one.sources = []
+            one.still = 0
+        } else if !same { one.still = 0 } else if one.tick != c.tick { one.still += 1 }
+        one.facts = move facts
+        one.glance = glance
+        one.tick = c.tick
+        return one.still >= one.wait
+    }
+    if s.kept.len() >= SCENE_REUSE_KEPT && !drop_oldest(mut s, c.tick) { return false }
+    s.kept.push(KeptScene { scene: id, width: c.width, height: c.height, facts: move facts, glance, tick: c.tick })
+    false
+}
+
+priv fn glance_at(facts: SceneFacts, sources: [freemix.render.SourceFrame]) -> u64 {
+    let sum: u64 = 0xcbf2_9ce4_8422_2325
+    for n in facts.sources {
+        let data = sources[n].frame.data
+        sum = (sum ^ data.len()).wrapping_mul(0x100_0000_01b3)
+        // An odd step, so that it does not stay in one column or channel.
+        let step = data.len() / 1024 | 1
+        let at: u64 = 0
+        while at < data.len() {
+            sum = (sum ^ data[at].to_u64()).wrapping_mul(0x100_0000_01b3)
+            at += step
+        }
+    }
+    sum
+}
+
+/// Lets go of the scene that was not asked for the longest. One that is on show stays.
+priv fn drop_oldest(mut s: SceneReuse, tick: u64) -> bool {
+    let oldest: Option<u64> = .None
+    for i in 0..s.kept.len() {
+        if s.kept[i].tick + 2 > tick { continue }
+        if oldest is .Some(n) && s.kept[n].tick <= s.kept[i].tick { continue }
+        oldest = .Some(i)
+    }
+    let .Some(n) = oldest else { return false }
+    let _ = s.kept.try_remove(n)
+    true
+}
+
+priv fn keep_scene(mut s: SceneReuse, c: Canvas, id: freemix.types.SceneId, sources: [freemix.render.SourceFrame], picture: freemix.types.RawVideo) -> bool needs { Raster } {
+    let place = kept_place(s, c, id)
+    let .Some(at) = place else { return false }
+    let need = picture.data.len()
+    for n in s.kept[at].facts.sources { need += sources[n].frame.data.len() }
+    while scenes_bytes(s) + need > s.limit {
+        if need > s.limit || !drop_oldest(mut s, c.tick) {
+            s.refused += 1
+            let again = kept_place(s, c, id)
+            if again is .Some(n) {
+                s.kept[n].still = 0
+                s.kept[n].wait = SCENE_REUSE_WAIT
+            }
+            return false
+        }
+    }
+    let now = kept_place(s, c, id)
+    let .Some(n) = now else { return false }
+    let copies: Vec<freemix.types.RawVideo> = []
+    for k in s.kept[n].facts.sources { copies.push(scene_source_copy(sources[k].frame)) }
+    s.kept[n].sources = move copies
+    s.kept[n].picture = .Some(scene_copy(c, picture))
+    true
+}
+
+priv fn scene_source_copy(f: freemix.types.RawVideo) -> freemix.types.RawVideo needs { Raster } {
+    let data = Vec.zeroed_u8(f.data.len())
+    Raster.rows(mut data, COMPARE_LINE, .Copy(f.data))
+    freemix.types.RawVideo { data, format: f.format, pts_ns: f.pts_ns, duration_ns: f.duration_ns, keyframe: f.keyframe }
+}
+
+/// Adds what `scene_frame` would draw `id` from. False if that changes by itself or is not known.
+priv fn scene_facts(
+    mut facts: SceneFacts, cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], id: freemix.types.SceneId, depth: u64,
+) -> bool fails { VideoError } {
+    if depth >= 32 || facts.list.len() >= SCENE_FACTS { return false }
+    let .Some(index) = show.scene_index(id) else { return false }
+    facts.list.push(.Scene { id, background: show.scenes[index].background })
+    if active_set(show.virtual_sets, id) is .Some(n) {
+        let .Ok(camera) = (try freemix.virtualset.set_camera_at(show.virtual_sets[n], show.virtual_cameras, if c.clip_local { c.tick } else { c.frame })) else { return false }
+        facts.list.push(.Set { set: show.virtual_sets[n].clone(), camera })
+    }
+    let at: Option<freemix.animation.ClipPosition> =
+        if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
+    for n in draw_order(show.scenes[index].layers) {
+        if !show.scenes[index].layers[n].enabled { continue }
+        let area = layer_area(c, show, show.scenes[index].layers[n])?
+        let .Some(layer) = posed_layer(area, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
+        let known = match layer.source {
+            .Input { id: input } => input_facts(mut facts, cache, c, show, project, sources, input, depth + 1)?
+            .Scene { id: child } => scene_facts(mut facts, cache, scene_ground(c), show, project, sources, child, depth + 1)?
+        }
+        if !known { return false }
+        if layer.key is .Some(key) && key.key_input() is .Some(input) {
+            if !input_facts(mut facts, cache, c, show, project, sources, input, depth + 1)? { return false }
+        }
+        if asked_grade(show, id, layer.id, .Some(c))? is .Some(own) { facts.list.push(.Grade { owner: own.owner, grade: own.grade.clone() }) }
+        facts.list.push(.Layer(move layer))
+    }
+    true
+}
+
+/// Scene children keep their own holds and grades.
+priv fn scene_ground(c: Canvas) -> Canvas {
+    let own = c
+    own.shared = false
+    own
+}
+
+/// The same for `source_frame`, in its order.
+priv fn input_facts(
+    mut facts: SceneFacts, cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], id: freemix.types.InputId, depth: u64,
+) -> bool fails { VideoError } {
+    if depth >= 32 || facts.list.len() >= SCENE_FACTS { return false }
+    let .Some(index) = show.input_index(id) else { return false }
+    let row = show.inputs[index]
+    if row.lifecycle.closed {
+        facts.list.push(.Clear(id))
+        return true
+    }
+    if row.lifecycle.paused || bus_feed(row).is_some() { return false }
+    facts.list.push(.Input { id, source: row.source.clone(), kind: row.saved_kind.clone(), shared: c.shared })
+    if !c.shared {
+        for item in show.grading.inputs {
+            if item.input == id { facts.list.push(.Grade { owner: id.value, grade: resolve_grade(show.grading, item.source)? }) }
+        }
+    }
+    if is_alias(row) {
+        let source = acquisition(show, index)?
+        if source.closed {
+            facts.list.push(.Clear(id))
+            return true
+        }
+        let direct = c
+        direct.shared = true
+        return input_facts(mut facts, cache, direct, show, project, sources, show.inputs[source.row].id, depth + 1)?
+    }
+    if provided_index(sources, id)? is .Some(i) {
+        facts.list.push(.Picture(id))
+        facts.sources.push(i)
+        return true
+    }
+    if cache.providers.contains(id) && !(row.source is .Title && show.title_index(id).is_some()) {
+        facts.list.push(.Clear(id))
+        return true
+    }
+    match row.source {
+        .Color { .. } => true
+        .Bars => still_pattern(mut facts, project, id)
+        .Scene { scene } => scene_facts(mut facts, cache, scene_ground(c), show, project, sources, scene, depth + 1)?
+        .Title => title_facts(mut facts, cache, show, id)
+        _ => false
+    }
+}
+
+/// A test pattern moves, unless the project declares it as one colour.
+priv fn still_pattern(mut facts: SceneFacts, project: freemix.model.Project, id: freemix.types.InputId) -> bool {
+    // As in `bars`: the first of this number decides.
+    for item in project.inputs {
+        if item.id != id { continue }
+        let .Simulated { video: .Solid { red, green, blue, alpha }, .. } = item.kind else { return false }
+        facts.list.push(.Solid(red, green, blue, alpha))
+        return true
+    }
+    false
+}
+
+priv fn title_facts(mut facts: SceneFacts, cache: Cache, show: freemix.engine.ShowState, id: freemix.types.InputId) -> bool {
+    let .Some(t) = show.title_index(id) else { return false }
+    let playback = show.titles[t].runtime.playback
+    let scene = show.titles[t].runtime.scene.clone()
+    let readings = if freemix.engine.has_production_clock(show, scene) { freemix.engine.bind_production_clocks(show, mut scene, show.utc_ms) } else { "" }
+    let phase = playback.animation_phase()
+    let moment = scene.moment(if phase == .Hold { playback.scene_time_ms } else { playback.phase_elapsed_ms }, phase)
+    facts.list.push(.Title { scene: move scene, moment: move moment, readings: move readings, assets: cache.asset_revision })
+    true
+}
+
+/// Whether two pictures have the same bytes.
+@budget(max_heap_allocs: 0)
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i + 4096 <= a.len() {
+        let apart = std.simd.u8x32.splat(0)
+        for k in 0..128u64 {
+            let at = i + k * 32
+            apart = apart | (std.simd.u8x32.load_slice(a, at) ^ std.simd.u8x32.load_slice(b, at))
+        }
+        let lanes = apart.to_array()
+        for v in lanes { if v != 0 { return false } }
+        i += 4096
+    }
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// Bands of `same_bytes` on the pool.
+priv fn pool_same(a: [u8], b: [u8], line: u64) -> bool needs { std.tasks.Tasks } {
+    if a.len() != b.len() { return false }
+    // A picture that moves mostly shows it in its first lines.
+    let first = std.num.min(line * 8, a.len())
+    if !same_bytes(a[0..first], b[0..first]) { return false }
+    let rows = std.num.max(32u64, (a.len() / line + 31) / 32)
+    let size = rows * line
+    let found: Vec<u8> = Vec.zeroed_u8((a.len() + size - 1) / size)
+    std.tasks.par_for_chunks_mut<u8>(mut found, 1) { n, mut one =>
+        let end = std.num.min((n + 1) * size, a.len())
+        one[0] = if same_bytes(a[n * size..end], b[n * size..end]) { 1 } else { 0 }
+    }
+    found.all({ v => v == 1 })
+}

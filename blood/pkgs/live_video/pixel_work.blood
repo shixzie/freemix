@@ -122,6 +122,7 @@ pub layer Raster.Pooled: Raster needs { std.tasks.Tasks } {
     }
     fn rows(mut out: [u8], line: u64, work: PixelWork) { pool_rows(mut out, line, work) }
     fn opaque(data: [u8], line: u64) -> bool { pool_opaque(data, line) }
+    fn same(a: [u8], b: [u8], line: u64) -> bool { pool_same(a, b, line) }
     fn set(plan: freemix.virtualset.FramePlan, pictures: [freemix.virtualset.SetSource]) -> freemix.virtualset.SetSurface
         fails { freemix.virtualset.CompositeError } {
         freemix.virtualset.composite_frame_parallel(plan, pictures)?

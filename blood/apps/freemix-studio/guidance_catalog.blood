@@ -141,7 +141,7 @@ priv fn guide_keymap_entries(mut o: Vec<GuideEntry>) {
 }
 
 priv fn guide_designer_entries(mut o: Vec<GuideEntry>) {
-    guide_add(mut o, "layer.flatten", DS_FLATTEN, 1, .Edit, "Precompose", "Precomponer", "Draws the scene once and reuses the picture.", "Compone la escena una sola vez y reutiliza la imagen.")
+    guide_add(mut o, "layer.flatten", DS_FLATTEN, 1, .Edit, "Precompose", "Precomponer", "Keeps the picture while nothing in the scene changes. Takes memory.", "Guarda la imagen mientras nada cambie en la escena. Ocupa memoria.")
     guide_add(mut o, "canvas.out", DS_ZOOM_OUT, 1, .Open, "Zoom out", "Alejar", "Shows more around the scene. Nothing on air changes.", "Muestra más alrededor de la escena. Nada cambia al aire.")
     guide_add(mut o, "canvas.fit", DS_ZOOM_FIT, 1, .Open, "Zoom to fit", "Ajustar a la vista", "Shows the whole scene.", "Muestra toda la escena.")
     guide_add(mut o, "canvas.in", DS_ZOOM_IN, 1, .Open, "Zoom in", "Acercar", "Shows the scene larger. Nothing on air changes.", "Amplía la escena. Nada cambia al aire.")

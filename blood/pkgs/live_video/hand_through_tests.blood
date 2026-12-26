@@ -12,6 +12,7 @@ priv layer NoRaster: Raster {
     }
     fn rows(mut out: [u8], line: u64, work: PixelWork) { pixel_rows(work, line, 0, mut out) }
     fn opaque(data: [u8], line: u64) -> bool { all_opaque(data) }
+    fn same(a: [u8], b: [u8], line: u64) -> bool { same_bytes(a, b) }
     fn set(plan: freemix.virtualset.FramePlan, pictures: [freemix.virtualset.SetSource]) -> freemix.virtualset.SetSurface
         fails { freemix.virtualset.CompositeError } {
         freemix.virtualset.composite_frame(plan, pictures)?

@@ -341,6 +341,7 @@ priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
         if storage_directory(slot) is .Some(dir) && !out.volumes.contains(dir) && out.volumes.len() < 16 { out.volumes.push(dir) }
     }
     if live.guests is .Some(g) { out.returns = .Some(g.pictures.tallies.clone()) }
+    out.scenes = live.video.scene_reuse()
     out
 }
 

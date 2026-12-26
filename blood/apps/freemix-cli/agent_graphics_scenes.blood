@@ -121,7 +121,7 @@ priv fn gx_scene_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("scenes.layers", "Reads a scene's layers with their full design, 32 at a time.",
         .Graphics, GX_READ, false, gx_page_params([gx_scene_param()])))
     out.push(agent_spec("scenes.setFlatten", "Chooses how the scene is composed.", .Graphics, GX_EDIT, true, [
-        gx_scene_param(), agent_param("mode", .Choice(["auto", "precompose"]), "Composition mode."),
+        gx_scene_param(), agent_param("mode", .Choice(["auto", "precompose"]), "precompose keeps the picture, in memory, while nothing in the scene changes; auto draws it every frame."),
     ]))
     out.push(gx_layer_spec("scenes.setGeometry", "Moves, sizes or turns a layer.", [geometry.clone()]))
     out.push(gx_layer_spec("scenes.setAppearance", "Shows or hides a layer and sets its opacity.", [

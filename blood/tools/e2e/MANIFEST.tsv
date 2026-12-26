@@ -100,6 +100,7 @@ catalogs_layout.sh	freemix-verify,freemix-web-probe	chromium	30	RC-016	languages
 catalogs_layout_daemon.sh	freemixd,freemix-cli,freemix-verify,freemix-web-probe	chromium	30	RC-016	languages	check	chromium
 deep_daemon.sh	freemixd	-	80	SW-009	color	check	quiet
 fade_daemon.sh	freemixd,freemix-cli	-	20	SW-004	switcher	check	-
+precompose_daemon.sh	freemixd,freemix-cli	-	60	SW-018	switcher	check	-
 grade_daemon.sh	freemixd,freemix-cli	python3-pyopencolorio	90	SW-019	color	check	-
 grade_daemon_large.sh	freemixd,freemix-cli	python3-pyopencolorio	100	SW-019	color	check	-
 grade_daemon_linear.sh	freemixd,freemix-cli	python3-pyopencolorio	90	SW-019	color	check	-
