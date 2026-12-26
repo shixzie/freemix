@@ -2,7 +2,7 @@ namespace freemix_cli_main
 
 // Program/Preview rendering: deterministic frames from each project input's
 // simulated source, composited through `freemix.render.render_program` /
-// `render_preview` (busy full-frame scene) and encoded to PPM or PNG bytes.
+// `render_preview` (busy full-frame scene) and encoded to PPM, PNG or JPEG.
 //
 // Simulated Bars inputs use `freemix.sim.sim_render_video_sized` with a
 // per-input frame phase offset (`(input_id - 1) * 4`) and source id, so the
@@ -133,13 +133,15 @@ pub fn render_bus_frame(
     rendered.frame.clone()
 }
 
-fn is_png_path(path: str) -> bool {
-    path.ends_with(".png") || path.ends_with(".PNG") || path.ends_with(".Png")
+priv fn still_output_format(path: str) -> freemix.render.StillExportFormat fails { CliFailure } {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".png") { return .Png }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return .Jpeg }
+    if lower.ends_with(".ppm") || freemix.model.extension_of(path).is_empty() { return .Ppm }
+    fail CliFailure.domain("Use .png, .jpg, .jpeg or .ppm for still images.")
 }
 
-/// Renders and atomically writes PPM (binary P6) or PNG bytes to `output`.
-/// PNG is selected by a `.png` suffix (case variants included), matching the
-/// Rust CLI `write_title_frame`; every other suffix writes binary P6 PPM.
+/// Atomically write the requested format. Extensionless output defaults to P6 PPM.
 pub fn render_and_write(
     session: CliSession,
     output: str,
@@ -147,19 +149,14 @@ pub fn render_and_write(
     height: u64,
     preview: bool,
 ) -> CliRenderReport needs { std.sys.Fs } fails { CliFailure } {
+    let format = still_output_format(output)?
     let frame = render_bus_frame(session.clone(), width, height, preview)?
-    let png = is_png_path(output)
-    let encoded = if png {
-        try {
-            freemix.render.encode_still(frame.clone(), freemix.render.StillExportFormat.Png)?
-        } catch {
-            e => fail CliFailure.domain("PNG encode failed: ${std.text.show(e)}")
-        }
-    } else {
-        try {
-            freemix.render.encode_still(frame.clone(), freemix.render.StillExportFormat.Ppm)?
-        } catch {
-            e => fail CliFailure.domain("PPM encode failed: ${std.text.show(e)}")
+    let name = match format { .Jpeg => "JPEG", .Png => "PNG", .Ppm => "PPM" }
+    let encoded = freemix.render.encode_still(frame, format) catch {
+        e => match format {
+            .Jpeg => fail CliFailure.domain("JPEG encode failed: ${std.text.show(e)}")
+            .Png => fail CliFailure.domain("PNG encode failed: ${std.text.show(e)}")
+            .Ppm => fail CliFailure.domain("PPM encode failed: ${std.text.show(e)}")
         }
     }
     let byte_len = encoded.len()
@@ -178,7 +175,27 @@ pub fn render_and_write(
         height
         input
         target: if preview { "preview" } else { "program" }
-        format: if png { "png" } else { "ppm" }
+        format: std.text.ascii_lower_str(name)
         bytes: byte_len
+    }
+}
+
+test "cli: render selects the final suffix case insensitively and refuses unknown formats" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
+        assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
+        for path in ["still.JpG", "still.png.jPeG"] {
+            let out = run_cli(["render", "show.freemix", path.clone(), "--width", "64", "--height", "36"].to_vec())
+            assert out.exit_code == 0u8 && out.stdout.contains("(jpeg,")
+            let bytes = std.sys.Fs.read(path)?
+            assert bytes[0] == 0xff && bytes[1] == 0xd8
+            let photo = freemix.video.decode_still(bytes.view_of(), freemix.video.StillDecodeLimits.default())?
+            assert photo.frame.width == 64 && photo.frame.height == 36
+        }
+        assert still_output_format("a.pNg")? == .Png
+        assert still_output_format("a.PpM")? == .Ppm
+        assert still_output_format("folder.png/still")? == .Ppm
+        let bad = run_cli(["render", "show.freemix", "still.jpg.webp"].to_vec())
+        assert bad.exit_code == 1u8
+        assert !std.sys.Fs.exists("still.jpg.webp")?
     }
 }

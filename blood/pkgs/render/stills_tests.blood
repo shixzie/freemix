@@ -91,6 +91,40 @@ test "still export PPM rounds trip for verification and bounded gallery eviction
     assert crc32_ieee(std.bytes.of_str("123456789").view_of()) == 0xCBF4_3926u32
 }
 
+test "still export JPEG and PPM flatten straight alpha over black while PNG keeps it" {
+    let frame = st_frame(32, 16, 0, 0)
+    for p in 0..512 {
+        let at = p * 4
+        frame.data[at] = 240
+        frame.data[at + 1] = 80
+        frame.data[at + 2] = 20
+        frame.data[at + 3] = if p % 32 < 16 { 128u8 } else { 0u8 }
+    }
+    let gallery = StillGallery.new()
+    let meta = capture_still(mut gallery, frame, .Jpeg, .Program, 1)?
+    assert meta.file_name == "still-0001.jpg" && meta.format == .Jpeg
+    assert verify_still_record(gallery.records[0])
+    let bytes = gallery.records[0].encoded.view_of()
+    assert bytes[0] == 0xff && bytes[1] == 0xd8
+    let photo = image.jpeg_decode(bytes, image.Caps.default(), 8)?
+    assert photo.w == 32 && photo.h == 16
+    let left = (8u64 * 32 + 8) * 4
+    let right = left + 16 * 4
+    assert photo.pixels[left] >= 116 && photo.pixels[left] <= 124
+    assert photo.pixels[left + 1] >= 36 && photo.pixels[left + 1] <= 44
+    assert photo.pixels[left + 2] >= 6 && photo.pixels[left + 2] <= 14
+    for c in 0..3 { assert photo.pixels[right + c] <= 4 }
+    assert photo.pixels[left + 3] == 255 && photo.pixels[right + 3] == 255
+
+    let ppm = encode_still(frame, .Ppm)?
+    let (_, _, rgb) = freemix.video.ppm_decode_rgba8(ppm.view_of())?
+    assert rgb[left] == 120 && rgb[left + 1] == 40 && rgb[left + 2] == 10
+    assert rgb[right] == 0 && rgb[right + 1] == 0 && rgb[right + 2] == 0
+    let png = encode_still(frame, .Png)?
+    let decoded = freemix.video.decode_still(png.view_of(), freemix.video.StillDecodeLimits.default())?
+    assert decoded.frame.pixels == frame.data
+}
+
 test "still gallery refuses frames larger than its byte budget" {
     let gallery = StillGallery.new().with_limits(4u64, 20u64)
     let refused = try {

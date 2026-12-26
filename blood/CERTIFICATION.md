@@ -144,7 +144,7 @@ Do not write a person's name, an address or an account into the evidence.
 
 Rows: IN-006, IN-011, IN-013, IN-014, IN-026, IN-027, SW-005, SW-006, SW-013, SW-019, GX-001, GX-002, GX-005, GX-011, AU-001, OR-006, RC-004, RC-005, RC-010, RC-012, RC-013, RC-015, RC-016, RC-017, RC-018.
 
-**Already proven.** The page models are tested without a window (`studio pages:` and the page tests under `blood/apps/freemix-studio`). `studio_rejoin.sh` proves launch, crash and return without a window. **Every AppKit window is only type-checked.** No note says that any person has looked at one.
+**Already proven.** The page models are tested without a window (`studio pages:` and the page tests under `blood/apps/freemix-studio`). `studio_rejoin.sh` proves launch, crash and return without a window. On Apple M5 the three native `pkgs/desktop` tests matching `AppKit` passed, including an offscreen window resize and a take with a simulated HTTP service. A person still needs to try the visible windows.
 
 **Need.** The preparation above. VoiceOver (Command-F5).
 
@@ -279,7 +279,24 @@ Rows: RC-004, SW-001 (keyboard part).
 
 Rows: IN-008, IN-020, SW-009, GX-002, GX-011 (Metal output).
 
-**Already proven.** Nothing on a GPU. Metal is only type-checked. The CPU renderer is measured by `perf_show.sh`, `deep_daemon.sh` and `grade_bench.sh`.
+**Already proven.** On 26 December 2026, Apple M5, macOS 27.3 arm64, Blood 0.0.23, all ten `pkgs/metal` tests passed natively. They include GPU/CPU pixel comparisons, scene placement, upload reuse and memory release. One 60-frame 1080p test averaged 1,342 µs per frame including two uploads and readback (529 µs GPU time). This measures the compositor alone. The full show and Linux comparison below remain open.
+
+From `blood/`, with a private store, run:
+
+```sh
+DB=$(mktemp -d)
+blood check --db "$DB/store" pkgs/metal pkgs/desktop
+blood test --db "$DB/store" pkgs/metal --engine native --show-output
+blood test --db "$DB/store" pkgs/desktop --engine native -k AppKit
+```
+
+**Media hardware.** `sh tools/e2e/codec_survey.sh --require apple` requires H.264 encode and decode. On the same Mac, FFmpeg 9.1 produced and decoded four moving frames per trial with VideoToolbox for H.264, HEVC (8 and 10 bits) and ProRes 422. AV1 (8 and 10 bits) decoded through VideoToolbox; encoding used software. Encode trials disable software fallback on Apple. Decode trials require a device frame and download it. These trials cover FFmpeg on this host; they do not establish sustainable stream counts or GPU use by a show.
+
+The FreeMix recording test separately passed for H.264 and HEVC on that Mac. It wrote MP4 through the live sink, decoded all 45 pictures in each file, checked the flash at frame 30 and compared the sound onset within 480 samples at 48 kHz. To require both encoders:
+
+```sh
+FM_REQUIRE_VIDEOTOOLBOX=1 blood test --db "$DB/store" pkgs/live_sink --engine native -k 'VideoToolbox:' --show-output
+```
 
 **Need.** A Mac with Metal. The daemon chooses Metal by itself with `--native-media` and prints "Metal unavailable; compositing on the CPU" when there is none. There is no option to choose the CPU. For the comparison use a recording of the same show made on Linux.
 

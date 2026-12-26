@@ -196,9 +196,15 @@ test "audio files: odd rates and mono come out at 48 kHz, in full length and on 
             let path = std.path.join(std.test.TempDir.path(dir), "odd${rate}.${kind}")
             let args: Vec<str> = ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*400*t)':s=${rate}:d=2:c=mono"]
             for a in options.split(" ") { args.push(a.clone()) }
-            args.push(path.clone())
-            if !run("ffmpeg", args)? { bad += 1; let _ = try std.os.print("WRONG ${path} not written\n"); continue }
+            let low_mp3 = kind == "mp3" && rate == 22050
+            let written = if low_mp3 { make_low_mp3(args, path)? } else {
+                args.push(path.clone())
+                run("ffmpeg", args)?
+            }
+            if !written { bad += 1; let _ = try std.os.print("WRONG ${path} not written\n"); continue }
             let all = hear(path)?
+            // The tone starts immediately. A trim at the wrong end could still give the right length.
+            if low_mp3 { assert close_to(all.click, 0, slack) }
             if !(all.state is .Ended) || !close_to(.Some(all.samples), 96_000, slack) || std.f32.abs(all.left - all.right) > 0.0001 || all.left < 0.3 || all.left > 0.56 {
                 bad += 1
                 let _ = try std.os.print("WRONG ${kind} ${rate} ${all.samples} left ${all.left} right ${all.right} ${all.state}\n")
@@ -207,4 +213,34 @@ test "audio files: odd rates and mono come out at 48 kHz, in full length and on 
         assert bad == 0
         say_missing(w)
     } } }
+}
+
+// The 22.05 kHz mono CBR fixture starts with an MPEG-2 header, 9 bytes of side
+// information and a full Info header (120 bytes). The next 12 bits at offset
+// 21 in the LAME extension give the encoder delay, before decoder compensation.
+priv fn low_mp3_delay(data: [u8]) -> Option<u64> {
+    let info: u64 = 4 + 9
+    let at = info + 120 + 21
+    if data.len() < at + 2 || data[info..info + 4] != b"Info" || data[info + 4..info + 8] != b"\x00\x00\x00\x0f" { return .None }
+    .Some(data[at].to_u64() * 16 + data[at + 1].to_u64() / 16)
+}
+
+priv fn make_low_mp3(args: Vec<str>, path: str) -> bool needs { freemix.process.Processes, std.sys.Fs }
+    fails { freemix.process.ProcError, std.sys.IoError } {
+    let direct = args.clone()
+    pair(mut direct, "-id3v2_version", "0")
+    direct.push(path.clone())
+    if !run("ffmpeg", direct)? { return false }
+    let delay = low_mp3_delay(std.sys.Fs.read(path)?)
+    if delay != .Some(47) { return delay == .Some(576) }
+
+    // FFmpeg 9.1 can record just one 576-sample packet of the 1105-sample
+    // initial skip, leaving 47 after decoder compensation. Matroska carries
+    // the full skip to the MP3 muxer on stream copy. Check the new tag before
+    // opening the fixture; never retry a decode or adjust its output.
+    let wrapped = args.clone()
+    wrapped.push("${path}.mka")
+    if !run("ffmpeg", wrapped)? { return false }
+    if !run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", "${path}.mka", "-c:a", "copy", "-id3v2_version", "0", path.clone()])? { return false }
+    low_mp3_delay(std.sys.Fs.read(path)?) == .Some(576)
 }

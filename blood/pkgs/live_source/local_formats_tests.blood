@@ -1,0 +1,157 @@
+namespace freemix.live_source
+
+// Check the encoder and muxer separately: for example, a DTS muxer does not imply a DCA encoder.
+priv fn format_writer(mut w: Writer, encoder: str, muxer: str) -> bool {
+    if !w.encoders.contains(" ${encoder} ") {
+        w.missing.push("encoder ${encoder}")
+        return false
+    }
+    if !w.muxers.contains(" ${muxer} ") {
+        w.missing.push("muxer ${muxer}")
+        return false
+    }
+    true
+}
+
+priv fn format_tools() -> bool needs { freemix.process.Processes, std.sys.Env, std.test.Asserts }
+    fails { freemix.process.ProcError } {
+    let ready = run("ffmpeg", ["-version"])? && run("ffprobe", ["-version"])?
+    assert ready || std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+    ready
+}
+
+test "local formats: standalone video and legacy containers deliver numbered pictures" {
+    provide { Host } { provide { freemix.process.Processes.Posix, std.sys.SystemProcess } { provide { Sources.Ffmpeg } {
+        if !format_tools()? { return }
+        let w = writer()
+        assert !w.encoders.is_empty() && !w.muxers.is_empty()
+        let dir = std.test.TempDir.with_prefix("fmformats")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let bad: Vec<str> = []
+        // Scale the bars to the coded raster for PAL DV and 720p DNxHD.
+        for (name, encoder, muxer, options, codec) in [
+            ("vp8.webm", "libvpx", "webm", "-deadline realtime", "vp8")
+            ("wmv.wmv", "wmv2", "asf", "-q:v 2", "wmv2")
+            ("program.mpg", "mpeg2video", "mpeg", "-q:v 2", "mpeg2video")
+            ("pal.dv", "dvvideo", "dv", "-s 720x576 -pix_fmt yuv420p", "dvvideo")
+            ("hd.dnxhd", "dnxhd", "dnxhd", "-s 1280x720 -pix_fmt yuv422p -b:v 90M", "dnxhd")
+            ("motion.mjpeg", "mjpeg", "mjpeg", "-pix_fmt yuvj420p", "mjpeg")
+            ("part2.m4v", "mpeg4", "m4v", "-q:v 2", "mpeg4")
+            ("av1.obu", "libsvtav1", "obu", "-preset 12", "av1")
+            ("planar.y4m", "wrapped_avframe", "yuv4mpegpipe", "-pix_fmt yuv420p", "rawvideo")
+            ("mpeg2.m2v", "mpeg2video", "mpeg2video", "-q:v 2", "mpeg2video")
+            ("avc.h264", "libx264", "h264", "-preset ultrafast", "h264")
+            ("hevc.h265", "libx265", "hevc", "-x265-params pools=none:log-level=none", "hevc")
+            ("vp9.ivf", "libvpx-vp9", "ivf", "-deadline realtime", "vp9")
+        ] {
+            if !format_writer(mut w, encoder, muxer) { continue }
+            let path = std.path.join(std.test.TempDir.path(dir), name)
+            if !make_counted(path, "-c:v ${encoder} -threads 1 ${options} -frames:v 12 -f ${muxer}", "null", false)? {
+                bad.push("${name} not written")
+                continue
+            }
+            let info = inspect_clip(path)?
+            assert !info.streams.is_empty() && info.streams[0].codec_name == .Some(codec.clone())
+            let id = Sources.open(SourceSpec { input: clips([path], false), video: .Some(SMALL), audio: false })?
+            let seen = see(id, 14)?
+            Sources.close(id)?
+            if seen.frames != numbers(0, 12) || !(seen.state is .Ended) {
+                bad.push("${name} ${seen.frames} ${seen.state}")
+            }
+        }
+        for fault in bad { let _ = try std.os.print("WRONG ${fault}\n") }
+        assert bad.is_empty()
+        say_missing(w)
+    } } }
+}
+
+test "local formats: AIFF, ALAC, CAF, Wave64, AU, WMA, Dolby and DTS deliver a left click" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        if !format_tools()? { return }
+        let w = writer()
+        assert !w.encoders.is_empty() && !w.muxers.is_empty()
+        let dir = std.test.TempDir.with_prefix("fmsounds")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let bad: Vec<str> = []
+        // PCM and lossless files are sample-exact. Allow for codec priming and packet rounding elsewhere.
+        for (name, encoder, muxer, slack) in [
+            ("pcm.aiff", "pcm_s24be", "aiff", 0u64)
+            ("lossless.m4a", "alac", "ipod", 0)
+            ("pcm.caf", "pcm_s16le", "caf", 0)
+            ("pcm.w64", "pcm_s16le", "w64", 0)
+            ("pcm.au", "pcm_s16be", "au", 0)
+            ("windows.wma", "wmav2", "asf", 4096)
+            ("stereo.ac3", "ac3", "ac3", 1536)
+            ("enhanced.eac3", "eac3", "eac3", 1536)
+            ("digital.dts", "dca", "dts", 1024)
+        ] {
+            if !format_writer(mut w, encoder, muxer) { continue }
+            let path = std.path.join(std.test.TempDir.path(dir), name)
+            let strict = if encoder == "dca" { "-strict experimental " } else { "" }
+            if !make_sound(path, 48000, "-c:a ${encoder} ${strict}-f ${muxer}")? {
+                bad.push("${name} not written")
+                continue
+            }
+            let got = hear(path)?
+            if !(got.state is .Ended) || !close_to(.Some(got.samples), 96_000, slack) ||
+                !close_to(got.click, 9600, slack) || got.left < 0.4 || got.right > 0.05 {
+                bad.push("${name} ${got.state} ${got.samples} click ${got.click} peaks ${got.left}/${got.right}")
+            }
+        }
+        for fault in bad { let _ = try std.os.print("WRONG ${fault}\n") }
+        assert bad.is_empty()
+        say_missing(w)
+    } } }
+}
+
+test "local formats: AMR narrowband speech frames resample to stereo" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        if !format_tools()? { return }
+        let dir = std.test.TempDir.with_prefix("fmamr")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.test.TempDir.path(dir), "speech.amr")
+        // No external AMR encoder needed: 50 synthetic 20 ms MR475 frames, good quality bit,
+        // 95 parameter bits and one zero pad bit per frame (RFC 4867 single-channel storage).
+        let data = std.bytes.of_str("#!AMR\n")
+        for _ in 0..50 {
+            data.push_byte(4)
+            for _ in 0..12 { data.push_byte(0x54) }
+        }
+        std.sys.Fs.write_atomic(path, data.view_of())?
+        let got = hear(path)?
+        assert got.state is .Ended
+        assert got.samples == 48_000
+        assert got.left > 0.0 && got.right == got.left
+    } } }
+}
+
+test "local formats: a list disguised as a clip cannot open its member" {
+    provide { Host } { provide { freemix.process.Processes.Posix, std.sys.SystemProcess } {
+        if !format_tools()? { return }
+        let dir = std.test.TempDir.with_prefix("fmreject")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let member = std.path.join(std.test.TempDir.path(dir), "member.wav")
+        let path = std.path.join(std.test.TempDir.path(dir), "list.mjpeg")
+        assert make_sound(member, 48000, "-c:a pcm_s16le")?
+        assert (try inspect_clip(member)).is_ok()
+        std.sys.Fs.write_atomic(path, b"ffconcat version 1.0\nfile member.wav\n")?
+        assert (try inspect_clip(path)).is_err()
+    } }
+}
+
+test "local formats: file probes and decoders keep compound paths literal" {
+    let formats = FILE_FORMATS.split(",")
+    for forbidden in ["concat", "hls", "dash", "image2", "sdp", "rtsp", "*", "ALL"] {
+        assert !formats.contains(forbidden)
+    }
+    let clip = Clip { path: "concat:a.mjpeg|b.mjpeg" }
+    let spec = SourceSpec { input: clips([clip.path.clone()], false), video: .Some(SMALL) }
+    for args in [probe_args(clip), watch_args(clip, 0), decode_args(spec, 0, Span { at_us: 0 }, true, false)?] {
+        assert args.contains("file:${clip.path}")
+        assert args.contains(FILE_FORMATS)
+        assert args.contains("-protocol_whitelist")
+        for i in 0..args.len() {
+            if args[i] == "-protocol_whitelist" { assert i + 1 < args.len() && args[i + 1] == "file" }
+        }
+    }
+}

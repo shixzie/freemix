@@ -1,7 +1,7 @@
 namespace freemix.live_source
 
 // Playlist-like and pattern demuxers are left out for files, so one file cannot name others.
-priv const FILE_FORMATS: str = "mov,mp4,m4a,matroska,webm,avi,mpegts,mpeg,mpegvideo,h264,hevc,flv,wav,w64,aiff,caf,mp3,aac,ac3,eac3,flac,ogg,mxf,gif,apng,asf,dv,ivf,nut"
+priv const FILE_FORMATS: str = "mov,mp4,m4a,matroska,webm,avi,mpegts,mpeg,mpegvideo,m4v,h264,hevc,obu,mjpeg,dnxhd,yuv4mpegpipe,flv,wav,w64,aiff,caf,au,mp3,aac,ac3,eac3,amr,dts,flac,ogg,mxf,gif,apng,asf,dv,ivf,nut"
 /// Without `hls`: a playlist is opened another way, see `url_script`.
 priv const URL_FORMATS: str = "rtsp,rtp,sdp,flv,live_flv,mpegts,mov,mp4,matroska,webm,mp3,aac,ac3,eac3,ogg,flac,wav,webvtt"
 

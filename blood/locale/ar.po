@@ -117,6 +117,14 @@ msgctxt "cli.23c3a6e91daa"
 msgid "Choose a folder on another disk, or let no other program write there."
 msgstr "اختر مجلدًا على قرص آخر، أو لا تدع برنامجًا آخر يكتب فيه."
 
+msgctxt "cli.965372ce762f"
+msgid "JPEG encode failed: {a}"
+msgstr "فشل ترميز JPEG: {a}"
+
+msgctxt "cli.fffb75f76954"
+msgid "Use .png, .jpg, .jpeg or .ppm for still images."
+msgstr "استخدم ‎.png أو ‎.jpg أو ‎.jpeg أو ‎.ppm للصور الثابتة."
+
 msgctxt "cli.743c7e81f72f"
 msgid "PNG encode failed: {a}"
 msgstr "فشل ترميز PNG: {a}"
@@ -1993,9 +2001,9 @@ msgctxt "cli.74c1230a7981"
 msgid "Run a Fade transition to completion (default 30 frames), advancing ticks."
 msgstr "ينفذ تلاشيًا كاملًا (30 إطارًا افتراضيًا) مع تقدم الزمن."
 
-msgctxt "cli.17a63fe18a49"
-msgid "Render the current Program (or --target preview) to binary P6 PPM or PNG."
-msgstr "يرسم البرنامج الحالي (أو ‎--target preview) إلى PPM ثنائي P6 أو PNG."
+msgctxt "cli.94d57a4cdb4d"
+msgid "Render the current Program (or --target preview) to binary P6 PPM, PNG or JPEG."
+msgstr "يرسم البرنامج الحالي (أو ‎--target preview) إلى PPM ثنائي P6 أو PNG أو JPEG."
 
 msgctxt "cli.f8b6e2a7dbc7"
 msgid "Create, save, reload, preview 2, cut, preview 3, fade 4 frames, reload and render."
@@ -6661,9 +6669,17 @@ msgctxt "cli.af131fdaea91"
 msgid "RTMPS streams"
 msgstr "بثوث RTMPS"
 
-msgctxt "cli.771b81123570"
-msgid "FFmpeg has every codec that FreeMix uses"
-msgstr "في FFmpeg كل برامج الترميز التي يستخدمها FreeMix"
+msgctxt "cli.beebcb8c8718"
+msgid "FFmpeg lists all the media components checked here"
+msgstr "يسرد FFmpeg جميع مكوّنات الوسائط التي جرى فحصها هنا"
+
+msgctxt "cli.7a71907e36a7"
+msgid "video file playback"
+msgstr "تشغيل ملفات الفيديو"
+
+msgctxt "cli.f3490c906c6b"
+msgid "audio file playback"
+msgstr "تشغيل ملفات الصوت"
 
 msgctxt "cli.12e530beba05"
 msgid "a language file cannot be used: {a}"

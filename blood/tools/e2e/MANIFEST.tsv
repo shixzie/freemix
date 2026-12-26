@@ -33,6 +33,7 @@ schedule_zones.sh	freemixd,freemix-cli	-	30	SW-013,OR-015	schedule	check	-
 stats_daemon.sh	freemixd,freemix-cli	openssl	30	RC-015	statistics	check	-
 capacity_daemon.sh	freemixd,freemix-cli	-	360	RC-015	statistics	check	-
 stats_survey.sh	-	-	30	RC-015	statistics	survey	-
+codec_survey.sh	-	-	180	IN-004	media	survey	-
 recorder_load.sh	freemixd	-	480	OR-001	recorder	check	quiet
 recorder_late.sh	freemixd,freemix-cli	-	240	OR-001,OR-003	recorder	check	-
 recorder_late.sh load	freemixd,freemix-cli	-	900	OR-001,OR-003	recorder	check	quiet

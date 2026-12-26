@@ -53,7 +53,7 @@ priv fn doctor_older(a: (u64, u64), b: (u64, u64)) -> bool { a.0 < b.0 || (a.0 =
 
 /// What the daemon asks of FFmpeg: a listing, a name in it, and what needs it.
 /// The first ones are needed by every show with media, the others by one feature.
-priv const DOCTOR_CODECS: [(str, str, str); 66] = [
+priv const DOCTOR_CODECS: [(str, str, str); 86] = [
     ("-encoders", "libx264", ""), ("-encoders", "aac", ""), ("-encoders", "rawvideo", ""), ("-encoders", "pcm_s16le", ""), ("-encoders", "pcm_f32le", ""),
     ("-decoders", "h264", ""), ("-decoders", "aac", ""), ("-decoders", "png", ""), ("-decoders", "mjpeg", ""), ("-decoders", "rawvideo", ""), ("-decoders", "pcm_s16le", ""), ("-decoders", "pcm_f32le", ""),
     ("-muxers", "mp4", ""), ("-muxers", "matroska", ""), ("-muxers", "wav", ""), ("-muxers", "mpegts", ""), ("-muxers", "flv", ""), ("-muxers", "hls", ""), ("-muxers", "segment", ""), ("-muxers", "rawvideo", ""), ("-muxers", "f32le", ""), ("-muxers", "s16le", ""),
@@ -64,6 +64,13 @@ priv const DOCTOR_CODECS: [(str, str, str); 66] = [
     ("-encoders", "pcm_s24le", "recordings with several audio tracks"), ("-encoders", "ac3", "surround sound in streams"),
     ("-decoders", "hevc", "H.265 files and streams"), ("-encoders", "libx265", "H.265 recording"),
     ("-decoders", "mpeg2video", "DVD discs and broadcast streams"), ("-demuxers", "mpeg", "DVD discs and broadcast streams"), ("-decoders", "prores", "ProRes files"),
+    ("-decoders", "av1,libdav1d,libaom-av1", "video file playback"), ("-decoders", "vp9,libvpx-vp9", "video file playback"),
+    ("-decoders", "dnxhd", "video file playback"), ("-decoders", "mpeg4", "video file playback"), ("-decoders", "dvvideo", "video file playback"),
+    ("-demuxers", "avi", "video file playback"), ("-demuxers", "mxf", "video file playback"), ("-demuxers", "asf", "video file playback"),
+    ("-decoders", "alac", "audio file playback"), ("-decoders", "flac", "audio file playback"), ("-decoders", "mp3,mp3float", "audio file playback"),
+    ("-decoders", "opus,libopus", "audio file playback"), ("-decoders", "vorbis,libvorbis", "audio file playback"), ("-decoders", "wmav2", "audio file playback"),
+    ("-demuxers", "mp3", "audio file playback"), ("-demuxers", "ogg", "audio file playback"), ("-demuxers", "flac", "audio file playback"),
+    ("-demuxers", "aiff", "audio file playback"), ("-demuxers", "aac", "audio file playback"), ("-demuxers", "caf", "audio file playback"),
     ("-encoders", "libopus", "guests over WebRTC"), ("-encoders", "libvpx", "guests over WebRTC"), ("-decoders", "vp8", "guests over WebRTC"), ("-muxers", "ivf", "guests over WebRTC"), ("-muxers", "ogg", "guests over WebRTC"),
     ("-devices", "x11grab", "X11 screens"), ("-devices", "pulse", "sound devices"), ("-devices", "video4linux2,v4l2", "cameras"),
     ("-demuxers", "rtsp", "RTSP cameras"), ("-protocols", "udp", "UDP streams"), ("-protocols", "srt", "SRT inputs and outputs"),
@@ -121,7 +128,7 @@ priv fn doctor_media(mut out: Vec<DoctorRow>) needs { std.sys.Process } {
         if need.2.is_empty() { out.push(DoctorRow { id: "media.${what}.${need.1}", state: .Failed, word: "lacks", text: "this FFmpeg lacks the ${what} ${need.1}, which every show with media needs", fix: "Install an FFmpeg that has it. On Fedora that is the package ffmpeg from RPM Fusion." }) }
         else { out.push(DoctorRow { id: "media.${what}.${need.1}", state: .Warning, word: "lacks", text: "this FFmpeg lacks the ${what} ${need.1}, needed for ${need.2}", fix: "Install an FFmpeg that has it. On Fedora that is the package ffmpeg from RPM Fusion." }) }
     }
-    if lacking == 0 { out.push(doctor_fine("media.codecs", "FFmpeg has every codec that FreeMix uses")) }
+    if lacking == 0 { out.push(doctor_fine("media.codecs", "FFmpeg lists all the media components checked here")) }
     // The way of a recording, in small: options, both encoders and a muxer.
     let trial = doctor_try("ffmpeg", ["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=25:duration=0.2",
         "-f", "lavfi", "-i", "anullsrc=sample_rate=48000:channel_layout=stereo:duration=0.2", "-fps_mode", "cfr", "-c:v", "libx264", "-preset", "ultrafast",

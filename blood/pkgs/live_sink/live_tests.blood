@@ -115,6 +115,41 @@ priv fn onset(pcm: [u8]) -> u64 {
 
 priv fn close_to(a: u64, b: u64, by: u64) -> bool { if a > b { a - b <= by } else { b - a <= by } }
 
+test "VideoToolbox: record H.264 and HEVC with synchronized sound on a Mac" {
+    provide { HostRig, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if std.sys.Env.var("FM_REQUIRE_VIDEOTOOLBOX") != .Some("1") { return }
+        assert std.os.target() is .MacOs
+        let tmp = std.test.TempDir.with_prefix("fmvt")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        for (encoder, codec) in [(SinkEncoder.VideoToolbox, "h264"), (.HevcVideoToolbox, "hevc")] {
+            let path = "${dir}/${codec}.mp4"
+            let spec = spec_for(.File { path: path.clone(), container: .Mp4, wav: .None })
+            spec.encoder = encoder
+            spec.picture = .Some(SinkPicture { width: 640, height: 480 })
+            let h = Sinks.open(spec)?
+            assert send(h, 0, 45)?
+            Sinks.stop(h)?
+            let report = finish(h)?
+            assert report.status.phase == .Finished
+            assert report.status.encoded_frames == 45
+            let name = text_of(tool("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", path.clone()])?)
+            assert name.trim() == codec
+            let video = decoded_video(path)?
+            let stride: u64 = 640 * 480 * 3
+            assert video.len() == 45 * stride
+            for n in 0..45 {
+                let green = video[n * stride + stride / 2 + 320 * 3 + 1]
+                assert close_to(green.to_u64(), if n == FLASH { 255 } else { 100 }, 12)
+            }
+            let start: u64 = 0
+            for n in 0..FLASH { start += block_len(n) / 2 }
+            assert close_to(onset(decoded_audio(path)?.view_of()), start, 480)
+            std.sys.Stdio.eprintln("VideoToolbox ${codec}: verified 45 decoded pictures and audio onset")
+        }
+    } } }
+}
+
 test "recordings keep pixels, frame count and audio sync, with an exact WAV" {
     provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
         if !has_ffmpeg() { return }

@@ -167,6 +167,16 @@ priv fn found(rows: Vec<DoctorRow>, id: str) -> str {
     "-"
 }
 
+test "install: alternative file decoders count and missing file formats only warn" {
+    assert doctor_lists(" V..... libdav1d AV1\n", "av1,libdav1d,libaom-av1")
+    assert !doctor_lists(" V..... av1_cuvid av1\n", "av1,libdav1d,libaom-av1")
+    let rows: Vec<DoctorRow> = []
+    provide { StandIns(fake_ffmpeg("7.1", ["mxf", "alac"], 0)) } { doctor_media(mut rows) }
+    assert found(rows, "media.demuxer.mxf") == "lacks"
+    assert found(rows, "media.decoder.alac") == "lacks"
+    assert rows.all { row => row.state != .Failed }
+}
+
 test "install: a crippled FFmpeg is told by what it lacks, not only by its version" {
     let whole: Vec<DoctorRow> = []
     provide { StandIns(fake_ffmpeg("7.1.1-1", [], 0)) } { doctor_media(mut whole) }

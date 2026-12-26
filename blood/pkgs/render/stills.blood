@@ -1,6 +1,6 @@
 /// Still image export seam (ported from `fm-daemon-render/stills.rs` picture
 /// handling plus the daemon still export contract): encodes Program/Preview/
-/// composited frames to PNG or PPM, assigns sequence-numbered file names,
+/// composited frames to PNG, JPEG or PPM, assigns sequence-numbered file names,
 /// records bounded metadata with integrity digests, and provides region crop
 /// and monitor downscale helpers through `freemix.video`.
 namespace freemix.render
@@ -9,12 +9,14 @@ namespace freemix.render
 pub enum StillExportFormat {
     Png
     Ppm
+    Jpeg
 }
 
 pub fn StillExportFormat.extension(f: StillExportFormat) -> str {
     match f {
         .Png => "png"
         .Ppm => "ppm"
+        .Jpeg => "jpg"
     }
 }
 
@@ -123,7 +125,7 @@ priv fn still_pad4(value: u64) -> str {
     out.to_str() ?? "0000"
 }
 
-/// Canonical still file name: `still-0001.png` / `still-0001.ppm`.
+/// Canonical still file name, e.g. `still-0001.jpg`.
 pub fn still_file_name(sequence: u64, format: StillExportFormat) -> str {
     "still-${still_pad4(sequence)}.${format.extension()}"
 }
@@ -145,13 +147,34 @@ pub fn raw_to_frame_buffer(frame: freemix.types.RawVideo) -> freemix.video.Frame
     } catch { e => fail RenderError.Video(e) }
 }
 
-/// Encodes one RGBA8 frame as PNG (via `image` through `freemix.video`) or
-/// binary P6 PPM.
+/// Composite straight RGBA8 over black before discarding alpha.
+priv fn flatten_still(mut pixels: Vec<u8>) {
+    let i = 0u64
+    while i < pixels.len() {
+        let alpha = pixels[i + 3].to_u32()
+        if alpha != 255 {
+            for channel in i..i + 3 {
+                pixels[channel] = ((pixels[channel].to_u32() * alpha + 127) / 255).to_u8()
+            }
+            pixels[i + 3] = 255
+        }
+        i += 4
+    }
+}
+
+/// PNG keeps alpha. JPEG and binary P6 PPM use a black background.
 pub fn encode_still(frame: freemix.types.RawVideo, format: StillExportFormat) -> Vec<u8> fails { RenderError } {
     let buffer = raw_to_frame_buffer(frame)?
+    if format != .Png { flatten_still(mut buffer.pixels) }
     match format {
         .Png => try { freemix.video.png_encode_rgba8(buffer)? } catch { e => fail RenderError.Video(e) }
         .Ppm => try { freemix.video.ppm_encode_rgba8(buffer)? } catch { e => fail RenderError.Video(e) }
+        .Jpeg => {
+            let picture = image.Image { w: buffer.width, h: buffer.height, pixels: buffer.pixels }
+            image.jpeg_encode(picture, 95) catch {
+                _ => fail RenderError.Video(freemix.video.VideoError.Encode { detail: "JPEG encoding failed" })
+            }
+        }
     }
 }
 

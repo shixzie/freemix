@@ -28,10 +28,12 @@ refused and never converted.
   test scripts use.
 - `freemix-verify deps` reads the manifests of all 128.
 
-What has not been shown:
+Platform evidence:
 
-- Nothing has run on a real graphics card. The CPU draws every picture on air on Linux.
-- Windows, macOS and arm64 hardware are untested. The macOS code is type-checked.
+- On Apple M5, the Metal package passed native compositor tests, including pixel comparisons
+  against the CPU. The CPU draws every picture on air on Linux. Vulkan still needs hardware tests.
+- The macOS arm64 checks include offscreen AppKit windows and VideoToolbox media trials.
+  Full show and packaging checks remain open. Windows is untested.
 - No person has used the windows of Studio.
 
 [`CERTIFICATION.md`](../blood/CERTIFICATION.md) lists what only people and real devices can
@@ -118,7 +120,7 @@ reach a device or a window is refused. Two rules follow in `freemixd`:
 |---|---|
 | `freemixd` | The engine of one show: state, devices, mixing, pictures, recorders, streams, web pages |
 | `freemix-cli` | Commands for a project on disk and for a running daemon; `mcp` and `code` for agents |
-| `freemix-studio` | Native windows for macOS (AppKit), type-checked only. It has a terminal mode too |
+| `freemix-studio` | Native windows for macOS (AppKit) and a terminal mode |
 | `freemix-capture-node` | Screen and sound of another session or machine |
 | `freemix-desktop` | Screens, sound and system-wide keys of a Linux desktop |
 | `freemix-browser` | Runs Chromium for one web page that is an input |
