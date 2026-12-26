@@ -84,6 +84,7 @@ test "network routing: SRT sound and picture reach one mixer tick and close reap
         grant_network(mut live.roster, mut config, show, [id.value])?
         validate_grants(config, p)?
         for n in 0..100 { poll_network(mut live, n) }
+        srt_opened(id.value, 1, 99)
         for n in 0..2 {
             SrtStage.give(1, srt_pixels(7), srt_tone(1_600, 0.25))
             poll_network(mut live, 100 + n * 33)

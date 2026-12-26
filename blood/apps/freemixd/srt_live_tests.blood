@@ -142,6 +142,15 @@ test "srt live: a project alone opens nothing and must match its approval" {
     assert plan_srt_inputs(srt_args(words)?, .Some(srt_native(meet)), meet)?.len() == 1
 }
 
+/// The fifth of a second that a new connection lets go by unseen.
+priv fn srt_opened(input: u64, child: u64, now_ms: u64) needs { SrtFeeds, SrtStage } {
+    for _ in 0..6 {
+        SrtStage.give(child, srt_pixels(0), srt_tone(1_600, 0.0))
+        SrtFeeds.pump_once(now_ms)
+        let _ = SrtFeeds.take(input, 1_600)
+    }
+}
+
 test "srt live: secrets reach the child only through its input, and media follows" {
     provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
         let p = srt_project(.Caller)?
@@ -159,6 +168,7 @@ test "srt live: secrets reach the child only through its input, and media follow
 
         let frames: Vec<freemix.render.SourceFrame> = []
         let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        srt_opened(id.value, 1, 100)
         SrtStage.give(1, srt_pixels(1), srt_tone(1_600, 0.25))
         SrtFeeds.pump_once(100)
         srt_receive_tick(mut desk, show, 1_600, 100, mut frames, mut blocks)
@@ -207,15 +217,19 @@ test "srt live: a slow show drops the oldest ticks and keeps sound in step" {
         // Waiting for a caller is no stall.
         SrtFeeds.pump_once(3_600_000)
         assert SrtStage.count() == 1 && SrtFeeds.health(id, 0).state == "listening"
+        srt_opened(id, 1, 3_600_000)
+        for _ in 0..2 { SrtStage.give(1, srt_pixels(0), srt_tone(1_600, 0.0)) }
+        SrtFeeds.pump_once(3_600_000)
+        for _ in 0..2 { assert SrtFeeds.take(id, 1_600) is .Some(_) }
         for n in 0..20 {
             SrtStage.give(1, srt_pixels(n.to_u8()), srt_tone(1_600, n.to_f32() / 32.0))
             SrtFeeds.pump_once(3_600_001 + n)
         }
         // At first the rest waits where it is, as a burst would.
-        assert SrtFeeds.health(id, 3_600_100).buffered == 16 && SrtFeeds.health(id, 3_600_100).dropped == 0
+        assert SrtFeeds.health(id, 3_600_100).buffered == 16 && SrtFeeds.health(id, 3_600_100).dropped == 6
         SrtFeeds.pump_once(3_600_600)
         let h = SrtFeeds.health(id, 3_600_600)
-        assert h.state == "connected" && h.buffered == 16 && h.dropped == 4 && h.pictures == 20 && h.samples == 32_000
+        assert h.state == "connected" && h.buffered == 16 && h.dropped == 10 && h.pictures == 28 && h.samples == 44_800
         for n in 4..20 {
             let .Some(tick) = SrtFeeds.take(id, 1_600) else { assert false; return }
             let .Some(picture) = tick.picture else { assert false; return }
@@ -280,7 +294,41 @@ test "srt live: the key length is an option for each direction and reaches both 
         ["--srt-output", "3=caller:127.0.0.1:9000", "--srt-input-key", "3=128"]] { assert (try srt_args(bad)).is_err() }
 }
 
-test "srt live: what piled up before the first picture does not make the show late for ever" {
+/// Ticks of a stream that numbers its pictures, with `burst` ticks more at tick `at`: what was shown, and what it was.
+priv fn srt_burst_run(id: u64, count: u64, at: u64, burst: u64) -> Vec<Option<u8>> needs { SrtFeeds, SrtStage } {
+    let shown: Vec<Option<u8>> = []
+    let sent: u64 = 0
+    for t in 0..count {
+        for _ in 0..if t == at { burst + 1 } else { 1u64 } {
+            SrtStage.give(1, srt_pixels((sent % 200).to_u8()), srt_tone(1_600, 0.5))
+            sent += 1
+        }
+        SrtFeeds.pump_once(1 + t * 33)
+        let got: Option<u8> = .None
+        if SrtFeeds.take(id, 1_600) is .Some(tick) {
+            if tick.picture is .Some(picture) { got = .Some(picture.data[0]) }
+            // The sound neither stops nor changes, whatever goes.
+            assert (tick.sound ?? []).len() == 3_200 && (tick.sound ?? []).all { v => v > 0.499 && v < 0.501 }
+        }
+        shown.push(got)
+    }
+    shown
+}
+
+/// Ticks at which more than the next picture was shown, and the largest such step. No tick may be without a picture.
+priv fn srt_steps(shown: [Option<u8>], from: u64) -> (Vec<u64>, u64) {
+    let at: Vec<u64> = []
+    let most: u64 = 1
+    for i in from..shown.len() {
+        assert shown[i] is .Some(_)
+        let step = ((shown[i] ?? 0).to_u64() + 200 - (shown[i - 1] ?? 0).to_u64()) % 200
+        if step != 1 { at.push(i) }
+        most = std.num.max<u64>(most, step)
+    }
+    (move at, most)
+}
+
+test "srt live: what piled up before the first picture goes by unseen, and no picture is missing after it" {
     provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
         let p = srt_project(.Listener)?
         let id = p.inputs[2].id.value
@@ -290,20 +338,48 @@ test "srt live: what piled up before the first picture does not make the show la
         let child = SrtStage.child(1).spec
         assert child.stdout_bytes > 0
         assert std.text.join(child.args, " ").contains(" -threads 2 ")
-        // Fourteen ticks at once, then one at a time as they are taken.
-        for n in 0..14 { SrtStage.give(1, srt_pixels(n.to_u8()), srt_tone(1_600, n.to_f32() / 256.0)) }
-        for t in 0..400 {
-            if t > 0 { SrtStage.give(1, srt_pixels(((t + 13) % 200).to_u8()), srt_tone(1_600, ((t + 13) % 200).to_f32() / 256.0)) }
-            SrtFeeds.pump_once(1 + t * 33)
-            let .Some(tick) = SrtFeeds.take(id, 1_600) else { assert false; return }
-            let .Some(picture) = tick.picture else { assert false; return }
-            let sound = tick.sound ?? []
-            // Picture and sound leave together.
-            assert sound[0] == picture.data[0].to_f32() / 256.0 && sound[3_199] == sound[0]
-            if t == 20 { assert SrtFeeds.health(id, 0).buffered >= 12 }
-            if t > 40 { assert SrtFeeds.health(id, 0).buffered <= 3 }
-        }
+        // A second of pictures at once, more than the queue holds.
+        let shown = srt_burst_run(id, 400, 0, 30)
+        let first: u64 = 0
+        while first < 400 && shown[first].is_none() { first += 1 }
+        assert first >= 6 && first <= 12
+        let (cuts, _) = srt_steps(shown, first + 1)
         let h = SrtFeeds.health(id, 0)
-        assert h.dropped >= 10 && h.dropped <= 12 && h.underruns == 0
+        assert cuts.is_empty() && h.pace.lost == 0 && h.pace.giving == 0 && h.underruns == 0 && h.buffered <= 3
+    } }
+}
+
+test "srt live: an input whose sound comes late, or never, starts within two seconds" {
+    for late in [0u64, 5, 10, 14, 15, 20, 1_000] {
+        provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+            let p = srt_project(.Listener)?
+            let id = p.inputs[2].id.value
+            let l = srt_args(["--srt-input", "${id}=listener:10.0.0.4:9000"])?
+            SrtFeeds.start(plan_srt_inputs(l, .Some(srt_native(p)), p)?, 0)?
+            SrtFeeds.pump_once(0)
+            let first: Option<u64> = .None
+            for t in 0..120u64 {
+                SrtStage.give(1, srt_pixels(1), if t >= late { srt_tone(1_600, 0.5) } else { [] })
+                SrtFeeds.pump_once(1 + t * 33)
+                if SrtFeeds.take(id, 1_600) is .Some(_) && first.is_none() { first = .Some(t) }
+            }
+            assert (first ?? 999) <= 60
+        } }
+    }
+}
+
+test "srt live: a burst while it plays is given back one picture at a time, far apart, with its sound whole" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+        let p = srt_project(.Listener)?
+        let id = p.inputs[2].id.value
+        let l = srt_args(["--srt-input", "${id}=listener:10.0.0.4:9000"])?
+        SrtFeeds.start(plan_srt_inputs(l, .Some(srt_native(p)), p)?, 0)?
+        SrtFeeds.pump_once(0)
+        let shown = srt_burst_run(id, 1_500, 60, 10)
+        let (cuts, most) = srt_steps(shown, 20)
+        let h = SrtFeeds.health(id, 0)
+        assert cuts.len() == 9 && most == 2
+        for i in 1..cuts.len() { assert cuts[i] - cuts[i - 1] >= 100 }
+        assert h.pace.lost == 9 && h.pace.most == 1 && h.pace.giving == 0 && h.underruns == 0 && h.buffered <= 3
     } }
 }

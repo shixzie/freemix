@@ -184,12 +184,17 @@ test "reader retire: SRT delivers delayed pictures in order, holds a paused row 
         let desk = prepare_srt(launch, show, p, .Some(srt_native(p)), 0)?
         show.inputs[2].video_delay_frames = 2
         SrtFeeds.pump_once(0)
-        for n in 1..7 { SrtStage.give(1, srt_pixels(n.to_u8()), srt_tone(1_600, n.to_f32() / 16.0)) }
+        srt_opened(id, 1, 0)
+        for n in 1..3 { SrtStage.give(1, srt_pixels(n.to_u8()), srt_tone(1_600, n.to_f32() / 16.0)) }
         SrtFeeds.pump_once(10)
         let frames: Vec<freemix.render.SourceFrame> = []
         let blocks: Vec<freemix.live_audio.SourceBlock> = []
         for n in 1..5 {
             srt_receive_tick(mut desk, show, 1_600, 10 + n, mut frames, mut blocks)
+            if n == 1 {
+                for m in 3..7 { SrtStage.give(1, srt_pixels(m.to_u8()), srt_tone(1_600, m.to_f32() / 16.0)) }
+                SrtFeeds.pump_once(10)
+            }
             // Sound is not delayed; the picture is, by two.
             assert blocks.len() == n && blocks[n - 1].samples.len() == 3_200 && blocks[n - 1].samples[0] == n.to_f32() / 16.0
             assert if n < 3 { frames.is_empty() } else { frames[0].frame.data == srt_pixels((n - 2).to_u8()) }

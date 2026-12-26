@@ -13,10 +13,6 @@ priv const SRT_ROOM_BYTES: u64 = 268_435_456
 /// this many more before it plays on, up to five eighths of its room.
 priv const SRT_PRIME_FRAMES: u64 = 2
 priv const SRT_RATE: u64 = 48_000
-/// A connection begins with everything that came while FFmpeg looked at the stream, and a hiccup ends the same
-/// way. What then stays in the queue the whole time only makes the show late, so it goes after this many seconds.
-priv const SRT_SETTLE_FIRST_S: u64 = 1
-priv const SRT_SETTLE_S: u64 = 5
 /// A full queue is not read for this long before ticks are dropped. What comes meanwhile waits in the child, most
 /// of it compressed, so a burst that is longer than the room loses nothing. A show that is slower than the stream
 /// never gets its queue half empty, and after this time it drops as it must.
@@ -49,6 +45,7 @@ pub struct SrtInputHealth {
     pub bitrate_kbps: u32 = 0
     pub damaged: u64 = 0
     pub latency_ms: u32 = 0
+    pub pace: PaceView = PaceView {}
 }
 
 @derive(Eq, Show)
@@ -105,10 +102,7 @@ priv struct SrtReader {
     samples_out: u64 = 0
     /// When the queue was last at most half full.
     eased_ms: u64 = 0
-    /// The fewest pictures left after a tick since the last look, how many ticks ago that was, and whether it was the first.
-    least: u64 = SRT_BURST_FRAMES
-    ticks: u64 = 0
-    settled: bool = false
+    pace: ListenerPace = ListenerPace {}
     pictures: u64 = 0
     sound_bytes: u64 = 0
     dropped: u64 = 0
@@ -179,7 +173,7 @@ priv fn srt_flush(mut r: SrtReader) {
     r.sound = []
     r.debt = 0
     r.primed = false
-    srt_settle_anew(mut r, false)
+    pace_renew(mut r.pace)
     r.frames_out = 0
     r.samples_out = 0
 }
@@ -256,26 +250,59 @@ priv fn srt_skip_sound(mut r: SrtReader, n: u64) {
 /// Drops the oldest picture together with its sound, so the two stay in step.
 priv fn srt_drop_tick(mut r: SrtReader) {
     r.dropped += 1
+    pace_lose(mut r.pace)
     let _ = r.frames.try_remove(0)
     r.frames_out += 1
     let until = srt_tick_at(r.plan, r.frames_out)
     if r.plan.grant.audio && until > r.samples_out { srt_skip_sound(mut r, until - r.samples_out) }
 }
 
-priv fn srt_settle_anew(mut r: SrtReader, settled: bool) {
-    r.least = SRT_BURST_FRAMES
-    r.ticks = 0
-    r.settled = settled
+/// Samples of the next tick, and how far the sound is ahead of the pictures.
+priv fn srt_tick(r: SrtReader) -> u64 { srt_tick_at(r.plan, r.frames_out + 1) - srt_tick_at(r.plan, r.frames_out) }
+priv fn srt_ahead(r: SrtReader) -> i64 { r.samples_out.to_i64() - srt_tick_at(r.plan, r.frames_out).to_i64() }
+priv fn srt_owed(r: SrtReader) -> u64 { if r.plan.grant.audio { freemix.live_source.give_owed(srt_ahead(r), srt_tick(r)) } else { 0 } }
+
+/// Whole ticks that wait: pictures whose sound is there too.
+priv fn srt_waiting(r: SrtReader) -> u64 {
+    if !r.plan.grant.audio { return r.frames.len() }
+    std.num.min<u64>(r.frames.len(), r.sound.len() / (srt_stride(r.plan) * srt_tick(r)))
 }
 
-/// After each tick: lets go of what the queue never needed.
-priv fn srt_settle(mut r: SrtReader) {
-    r.least = std.num.min<u64>(r.least, r.frames.len())
-    r.ticks += 1
-    let rate = r.plan.canvas.rate
-    if r.ticks * rate.den < (if r.settled { SRT_SETTLE_S } else { SRT_SETTLE_FIRST_S }) * rate.num { return }
-    for _ in 0..r.least.saturating_sub(r.reserve) { srt_drop_tick(mut r) }
-    srt_settle_anew(mut r, true)
+/// Lets the backlog of a new connection go by. True once the next tick may be shown.
+priv fn srt_open(mut r: SrtReader) -> bool {
+    // A full queue whose sound has not come starts in any case.
+    if srt_waiting(r) == 0 {
+        r.pace.begun = true
+        return true
+    }
+    if srt_waiting(r) > SRT_BUFFER_FRAMES {
+        while srt_waiting(r) > SRT_BUFFER_FRAMES { srt_drop_tick(mut r) }
+        r.pace.opening.ran_over()
+    }
+    if r.pace.opening.passes(pace_fifth(r.plan.canvas.rate)) {
+        srt_drop_tick(mut r)
+        return false
+    }
+    while srt_waiting(r) > r.reserve { srt_drop_tick(mut r) }
+    r.pace.begun = srt_waiting(r) >= r.reserve || r.frames.len() >= r.room
+    r.pace.begun
+}
+
+/// Gives back a little delay before a tick of `n` samples: answers the piece of sound to cut out of it.
+priv fn srt_give(mut r: SrtReader, n: u64) -> Option<freemix.live_source.Cut> {
+    let view = freemix.live_source.GiveView { sound: r.sound, width: if r.plan.grant.audio { r.plan.grant.channels } else { 0 }, samples: n,
+        tick: srt_tick(r), ahead: srt_ahead(r), spare: r.pace.step == 0 && r.frames.len() >= 2 }
+    match r.pace.give.next(view) {
+        .Wait => {}
+        .Cut(cut) => return .Some(cut),
+        .Tick => {
+            let _ = r.frames.try_remove(0)
+            r.frames_out += 1
+            r.dropped += 1
+            pace_lose(mut r.pace)
+        }
+    }
+    .None
 }
 
 priv fn srt_alive(mut r: SrtReader, now_ms: u64) {
@@ -391,7 +418,11 @@ priv fn srt_pull(mut r: SrtReader, mut dead: Vec<u64>, now_ms: u64) -> bool need
 }
 
 /// NaN and infinity become silence, as does sound that has not arrived.
-priv fn srt_take_sound(mut r: SrtReader, n: u64) -> Vec<f32> {
+priv fn srt_take_sound(mut r: SrtReader, n: u64, cut: Option<freemix.live_source.Cut>) -> Vec<f32> {
+    if cut is .Some(piece) {
+        r.samples_out += n + piece.length
+        return freemix.live_source.take_cut(mut r.sound, r.plan.grant.channels, n, piece)
+    }
     let width = r.plan.grant.channels
     let have = std.num.min<u64>(n, r.sound.len() / srt_stride(r.plan))
     let out: Vec<f32> = Vec.with_capacity(n * width)
@@ -407,23 +438,25 @@ priv fn srt_take_sound(mut r: SrtReader, n: u64) -> Vec<f32> {
 priv fn srt_take(mut r: SrtReader, samples: u64) -> Option<SrtTick> {
     if !r.life.is_connected() || samples > SRT_RATE / 2 { return .None }
     let video = r.plan.grant.video
-    let need = if video && !r.primed { r.reserve } else { 1u64 }
+    let need = if video && !r.primed && r.pace.begun { r.reserve } else { 1u64 }
     // Sound that stopped while pictures pile up must not hold them back.
     let heard = !r.plan.grant.audio || r.sound.len() >= samples * srt_stride(r.plan) ||
         (video && r.frames.len() >= r.room)
     if (video && r.frames.len() < need) || !heard {
         // Also while the reserve fills up again: the show did want these ticks.
-        if r.frames_out > 0 || r.primed { r.underruns += 1 }
-        r.least = 0
+        if r.pace.begun || (!video && r.samples_out > 0) { r.underruns += 1 }
+        pace_dry(mut r.pace, srt_owed(r))
         if video && r.primed {
             r.primed = false
             r.reserve = std.num.min<u64>(r.reserve + SRT_PRIME_FRAMES, r.room * 5 / 8)
         }
         return .None
     }
+    if video && !r.pace.begun && !srt_open(mut r) { return .None }
     r.primed = true
     let tick = SrtTick {}
-    if r.plan.grant.audio { tick.sound = .Some(srt_take_sound(mut r, samples)) }
+    let cut: Option<freemix.live_source.Cut> = if video { srt_give(mut r, samples) } else { .None }
+    if r.plan.grant.audio { tick.sound = .Some(srt_take_sound(mut r, samples, cut)) }
     if video && r.frames.try_remove(0) is .Some(data) {
         let c = r.plan.canvas
         let pts = c.rate.pts_ns(r.frames_out)
@@ -437,7 +470,7 @@ priv fn srt_take(mut r: SrtReader, samples: u64) -> Option<SrtTick> {
             pts_ns: pts
             duration_ns: (c.rate.pts_ns(r.frames_out) - pts).to_u64()
         })
-        srt_settle(mut r)
+        pace_note(mut r.pace, srt_waiting(r), r.reserve, c.rate, srt_owed(r))
     }
     .Some(tick)
 }
@@ -447,6 +480,7 @@ priv fn srt_health(r: SrtReader, now_ms: u64) -> SrtInputHealth {
         state: r.life.state(), fault: if r.life.fault is .Some(f) { .Some(f.token()) } else { .None },
         generation: r.life.connections, retries: r.life.retries, connected_ms: r.life.connected_ms(now_ms),
         pictures: r.pictures, samples: r.sound_bytes / srt_stride(r.plan), dropped: r.dropped, underruns: r.underruns, buffered: r.frames.len(),
+        pace: pace_view(r.pace),
         media_bytes: r.stats.media_bytes, bitrate_kbps: r.stats.bitrate_kbps, damaged: r.stats.damaged, latency_ms: r.plan.link.latency_ms,
     }
 }
