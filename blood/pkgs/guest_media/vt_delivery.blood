@@ -6,6 +6,7 @@ priv struct VtDelivery {
     agreement: VtAgreement
     window: VtWindow = VtWindow {}
     results: VtResults = VtResults {}
+    first_admission_ms: Option<u64> = .None
     delivered_ms: Option<u64> = .None
     saturated_ms: Option<u64> = .None
 }
@@ -34,7 +35,10 @@ priv fn vt_delivery_admit(state: std.sync.Mutex<ReturnBoard>, mut d: VtDelivery,
         (move w, m)
     }
     d.window = move updated
-    if mark is .Some(m) { return vt_results_queue(mut d.results, m, d.agreement) }
+    if mark is .Some(m) {
+        if !vt_results_queue(mut d.results, m, d.agreement) { return false }
+        if d.first_admission_ms.is_none() { d.first_admission_ms = .Some(now) }
+    }
     true
 }
 
@@ -96,9 +100,10 @@ priv fn vt_delivery_turn(mut d: VtDelivery, live: Option<VtAgreement>,
     needs { GuestReturns, VtDesk } {
     let a = d.agreement.clone()
     if live != .Some(a.clone()) || seat.wanted() != .Some(a.key) || !vt_viewer(media, a.viewer, a.key) { return false }
-    // Full replies retire worker credits even when no usable picture
-    // arrives. Bound the freeze independently of the worker I/O timeout.
-    if now.saturating_sub(d.delivered_ms ?? now) >= 1000 { return false }
+    // Start only once a draw reaches the candidate. Full replies can
+    // keep credits moving indefinitely without a usable startup IDR.
+    let progress = d.delivered_ms ?? (d.first_admission_ms ?? now)
+    if now.saturating_sub(progress) >= 1000 { return false }
     if vt_feedback(mut c, mut seat, mut d.window, now) { GuestReturns.keyframe(a.key) }
     if !VtDesk.sync(d) { return false }
     let epoch = d.window.state.epoch
