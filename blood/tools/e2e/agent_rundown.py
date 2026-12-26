@@ -143,10 +143,10 @@ class Link:
 
 
 class Agent:
-    def __init__(self, home, port, project, grants=GRANTS):
+    def __init__(self, home, port, project, grants=GRANTS, token=None):
         words = [w for g in grants for w in ("--grant", g)]
         env = {k: v for k, v in os.environ.items() if k != "XDG_STATE_HOME"}
-        env.update(HOME=home, FREEMIX_CONTROL_TOKEN=rx.TOKEN)
+        env.update(HOME=home, FREEMIX_CONTROL_TOKEN=token or rx.TOKEN)
         self.p = subprocess.Popen([rx.BIN + "/freemix-cli", "mcp", "--control", f"127.0.0.1:{port}", "--project", project, *words], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=open(WORK + "/agent.log", "a"), env=env)
         self.n, self.notes, self.kept = 0, [], b""
@@ -296,6 +296,20 @@ def plain(d, home, project):
     check("the agent's server ends with its client", a.p.wait(20) == 0)
 
 
+def strange(d, home, port, project, run):
+    """Another key of the same user finds the program and may not go on with it."""
+    time.sleep(0.5)
+    revision = d.one("show.get")["revision"]
+    a = Agent(home, port, project, token=rx.OPERATOR)
+    states = {p["run"]: p["state"] for p in a.programs()}
+    got = a.ask("tools/call", {"name": "execute", "arguments": {"resume": run}})["structuredContent"]
+    a.kill()
+    check("another key: the list says that the program is not its own", states.get(run) == "other_key" and run not in a.hello["instructions"], json.dumps(states))
+    check("another key: it ends in words and names the change under way", got.get("code") == "outcome_unknown" and got.get("reason") == "other_key"
+          and [p["outcome"] for p in got.get("pending", [])] == ["unknown"] and got["pending"][0]["retryKey"].startswith(run), json.dumps(got)[:400])
+    check("another key: nothing was sent", d.one("show.get")["revision"] == revision)
+
+
 def broken(d, home, project):
     """The same program. Its server is killed four times and its link cut three times."""
     d.mute(True)
@@ -319,6 +333,8 @@ def broken(d, home, project):
                      and open_runs[0]["run"] in a.hello["instructions"], json.dumps(open_runs)):
             raise SystemExit(1)
         run, told = open_runs[0]["run"], int(open_runs[0]["completed"])
+        if step == 0:
+            strange(d, home, link.at, project, run)
         a.start(resume=run)
         if step == 1:
             link.armed = True

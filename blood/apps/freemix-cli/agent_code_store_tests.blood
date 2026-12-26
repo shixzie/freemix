@@ -212,8 +212,8 @@ test "agent programs: asking again ends although the time of day stands still" {
 
 priv const RS_RUN: str = "run-0000000000000-0123456789ab"
 
-priv fn rs_head(run: str) -> CodeHead {
-    CodeHead { format: CODE_RUN_FORMAT, run: run.clone(), code: "return 1", project: "p", end_ms: 1, calls: 1, kept: 0, sending: 0, completed: [], errors: [] }
+priv fn rs_head(run: str, key: Vec<u8>) -> CodeHead {
+    CodeHead { format: CODE_RUN_FORMAT, run: run.clone(), code: "return 1", project: "p", end_ms: 1, calls: 1, kept: 0, sending: 0, caller: code_caller(key, ""), completed: [], errors: [] }
 }
 
 test "hostile: agent programs: the files of a folder are ours or are refused, and every failure is told" {
@@ -224,8 +224,9 @@ test "hostile: agent programs: the files of a folder are ours or are refused, an
         let key = provide { FileCodeStore(dir) } {
             let key = CodeStore.key(RS_RUN)?
             assert key.len() == 32 && CodeStore.key(RS_RUN)? == key && CodeStore.key("run-0000000000001-0123456789ab")? != key
-            CodeStore.save(RS_RUN, code_pack(rs_head(RS_RUN), [], key))?
+            CodeStore.save(RS_RUN, code_pack(rs_head(RS_RUN, key), [], key))?
             assert code_listed("p")?.len() == 1 && code_listed("p")?[0].state == "unfinished" && code_listed("other")?.is_empty()
+            assert code_listed("p", "somebody else")?[0].state == "other_key"
             CodeStore.free(RS_RUN)
             key
         }
@@ -233,7 +234,7 @@ test "hostile: agent programs: the files of a folder are ours or are refused, an
         provide { FileCodeStore(dir) } {
             assert CodeStore.key(RS_RUN)? == key && code_unpack(CodeStore.peek(RS_RUN)?, key)?.head.run == RS_RUN
             // Somebody puts a file there that is sealed with another key, and one that is not sealed at all.
-            for bytes in [code_pack(rs_head(RS_RUN), [], RS_KEY.to_vec()), std.bytes.of_str("FMR2 nothing").view_of().to_vec()] {
+            for bytes in [code_pack(rs_head(RS_RUN, RS_KEY.to_vec()), [], RS_KEY.to_vec()), std.bytes.of_str("FMR2 nothing").view_of().to_vec()] {
                 freemix.persistence.replace_private("${dir}/${RS_RUN}.state", bytes)?
                 assert code_listed("p")?[0].state == "unreadable"
                 assert (try code_unpack(CodeStore.peek(RS_RUN)?, key)).is_err()

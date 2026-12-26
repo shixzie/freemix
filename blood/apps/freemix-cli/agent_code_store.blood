@@ -6,13 +6,17 @@ namespace freemix_cli_main
 // change that was under way again with the same retry key, and the daemon
 // answers one that it has already made with the first receipt.
 //
+// The show keeps receipts for each key apart, so only the key that started a
+// program goes on with it. Under another one the change that was under way
+// could be made a second time.
+//
 // The files hold what the program read from the show, and never a credential.
 // Only their owner can read them, and nobody else can put one there.
 
 priv const CODE_RUN_BYTES: u64 = 4_194_304
 priv const CODE_RUNS: u64 = 32
 priv const CODE_RUN_AGE_MS: i64 = 86_400_000
-priv const CODE_RUN_FORMAT: u64 = 2
+priv const CODE_RUN_FORMAT: u64 = 3
 priv const CODE_RUN_MAGIC: str = "FMR2"
 
 priv service CodeStore {
@@ -197,12 +201,28 @@ priv struct CodeHead {
     kept: u64
     /// The change that was about to be sent, or 0.
     sending: u64
+    /// That change by its name and retry key.
+    open: Option<CodePending> = .None
+    /// Whose program this is. `code_caller`.
+    caller: str
     completed: Vec<std.json.Value>
     errors: Vec<CodeSavedError>
     /// Set once the program has ended: its answer, for a client that did not get it.
     answer: Option<std.json.Value> = .None
     failure: Option<AgentError> = .None
 }
+
+/// Tells one caller of the daemon from another. The daemon knows an agent by its key, so the token and its key are one caller.
+/// Empty without a usable token: such a launch gets no answer from any daemon.
+priv fn agent_caller() -> str needs { std.sys.Env } {
+    match (try remote_token()) {
+        .Ok(token) => std.enc.hex_32(std.crypto.sha256("freemix agent caller 1\n${freemix.protocol.agent_key(token)}"))
+        .Err(_) => ""
+    }
+}
+
+/// The caller as a run's file names it. Without the secret of this folder it says nothing, not even that two files have one caller.
+priv fn code_caller(key: Vec<u8>, caller: str) -> str { std.enc.hex_32(std.crypto.hmac_sha256(key, "caller ${caller}")) }
 
 priv struct CodeFile { head: CodeHead, vm: Vec<u8> }
 
@@ -237,12 +257,12 @@ priv fn code_unpack(bytes: Vec<u8>, key: Vec<u8>) -> CodeFile fails { AgentError
     CodeFile { head, vm }
 }
 
-priv fn code_head(book: CodeBook) -> CodeHead {
+priv fn code_head(book: CodeBook, key: Vec<u8>) -> CodeHead {
     let errors: Vec<CodeSavedError> = []
     for row in book.errors { errors.push(CodeSavedError { id: row.0, error: row.1.clone() }) }
     CodeHead {
         format: CODE_RUN_FORMAT, run: book.run.clone(), code: book.code.clone(), project: book.project.clone(), end_ms: book.end_ms, calls: book.calls, kept: book.kept,
-        sending: book.sending, completed: book.completed.clone(), errors: move errors,
+        sending: book.sending, open: book.open.clone(), caller: code_caller(key, book.caller), completed: book.completed.clone(), errors: move errors,
     }
 }
 
@@ -258,7 +278,7 @@ priv fn code_save(mut run: freemix.codemode.Remote, mut book: CodeBook) needs { 
 priv fn code_put(mut run: freemix.codemode.Remote, book: CodeBook) needs { CodeStore, freemix.codemode.Wire } fails { AgentError } {
     let key = CodeStore.key(book.run)?
     let state = run.save(key) catch { freemix.codemode.BadState { message, .. } => fail agent_error("run_lost", message) }
-    CodeStore.save(book.run, code_pack(code_head(book), state, key))?
+    CodeStore.save(book.run, code_pack(code_head(book, key), state, key))?
 }
 
 /// Keeps the answer for a client that went away before it came. False if that did not work: the file is then the one from
@@ -269,9 +289,12 @@ priv fn code_close(book: CodeBook, done: Result<std.json.Value, AgentError>) -> 
     // Nobody read this answer, and the program can still go on.
     let gone = book.ended is .Some(e) && e.code == "client_gone"
     if !gone {
-        let head = CodeHead { sending: 0, completed: [], errors: [], ..code_head(book) }
-        match done { .Ok(answer) => { head.answer = .Some(answer.clone()) }, .Err(e) => { head.failure = .Some(e.clone()) } }
-        kept = (try { CodeStore.save(book.run, code_pack(head, [], CodeStore.key(book.run)?))? }).is_ok()
+        kept = (try {
+            let key = CodeStore.key(book.run)?
+            let head = CodeHead { sending: 0, open: .None, completed: [], errors: [], ..code_head(book, key) }
+            match done { .Ok(answer) => { head.answer = .Some(answer.clone()) }, .Err(e) => { head.failure = .Some(e.clone()) } }
+            CodeStore.save(book.run, code_pack(head, [], key))?
+        }).is_ok()
     }
     CodeStore.free(book.run)
     kept
@@ -295,11 +318,14 @@ priv fn code_not_kept(done: Result<std.json.Value, AgentError>) -> Result<std.js
 priv struct CodeListed { run: str, started: str, state: str, calls: u64, completed: u64 }
 
 /// The programs of this project, newest last.
-priv fn code_listed(project: str) -> Vec<CodeListed> needs { CodeStore } fails { AgentError } {
+priv fn code_listed(project: str, caller: str = "") -> Vec<CodeListed> needs { CodeStore } fails { AgentError } {
     let out: Vec<CodeListed> = []
     for run in CodeStore.runs()? {
-        let file = match (try { code_unpack(CodeStore.peek(run)?, CodeStore.key(run)?)? }) {
-            .Ok(file) => file
+        let (file, own) = match (try {
+            let key = CodeStore.key(run)?
+            (code_unpack(CodeStore.peek(run)?, key)?, code_caller(key, caller))
+        }) {
+            .Ok(row) => row
             // Nobody can tell whose it is, so everybody sees that it is there.
             .Err(_) => {
                 out.push(CodeListed { run: run.clone(), started: "${code_run_made(run) ?? 0}", state: "unreadable", calls: 0, completed: 0 })
@@ -308,17 +334,29 @@ priv fn code_listed(project: str) -> Vec<CodeListed> needs { CodeStore } fails {
         }
         if file.head.project != project { continue }
         let done = file.head.answer.is_some() || file.head.failure.is_some()
-        out.push(CodeListed { run: run.clone(), started: "${code_run_made(run) ?? 0}", state: if done { "ended" } else { "unfinished" }, calls: file.head.calls, completed: file.head.completed.len() })
+        out.push(CodeListed { run: run.clone(), started: "${code_run_made(run) ?? 0}", state: if done { "ended" } else if file.head.caller == own { "unfinished" } else { "other_key" }, calls: file.head.calls, completed: file.head.completed.len() })
     }
     out
 }
 
+/// Nothing is sent for another key, and the file stays for its own.
+priv fn code_other_key(head: CodeHead) -> AgentError {
+    let e = agent_error("other_key", "Another agent key started this program, and only that key can go on with it. Nothing was sent. completed lists the changes that it made.")
+    if head.open is .Some(open) {
+        // Its receipt belongs to the other key, so this one cannot ask what became of it.
+        e = AgentError { reason: .Some("other_key"), pending: [open.clone()], ..agent_unknown() }
+        e.hint = .Some("Another agent key started this program, and only that key can go on with it. This time nothing was sent.")
+    }
+    e.completed = head.completed.clone()
+    e
+}
+
 /// Takes a kept program up again, or gives the answer that it already had.
-priv fn agent_resume(id: str, project: str, limits: CodeLimits = CodeLimits {}) -> std.json.Value needs { AgentMethods, CodeStore, freemix.codemode.Wire, std.sys.Clock } fails { AgentError } {
+priv fn agent_resume(id: str, project: str, limits: CodeLimits = CodeLimits {}, caller: str = "") -> std.json.Value needs { AgentMethods, CodeStore, freemix.codemode.Wire, std.sys.Clock } fails { AgentError } {
     let bytes = CodeStore.take(id) catch {
         e => {
             if e.code != "run_unknown" { fail e }
-            let open = (code_listed(project)?.filter { row => row.state != "unreadable" }).map { row => row.run.clone() }
+            let open = (code_listed(project, caller)?.filter { row => row.state is "ended" | "unfinished" }).map { row => row.run.clone() }
             fail agent_error("run_unknown", if open.is_empty() { "There is no program to resume." } else { "There is no program ${if code_run_made(id).is_some() { id } else { "of this name" }}. There are: ${std.text.join(open, ", ")}." })
         }
     }
@@ -330,8 +368,9 @@ priv fn agent_resume(id: str, project: str, limits: CodeLimits = CodeLimits {}) 
     }
     if file.head.answer is .Some(answer) { CodeStore.free(id); return answer.clone() }
     if file.head.failure is .Some(e) { CodeStore.free(id); fail e.clone() }
+    if file.head.caller != code_caller(key, caller) { CodeStore.free(id); fail code_other_key(file.head) }
     let book = CodeBook {
-        run: id.clone(), code: file.head.code.clone(), limits, dry: false, project: project.clone(), end_ms: file.head.end_ms, calls: file.head.calls, kept: file.head.kept, sending: file.head.sending,
+        run: id.clone(), code: file.head.code.clone(), limits, dry: false, project: project.clone(), end_ms: file.head.end_ms, calls: file.head.calls, kept: file.head.kept, sending: file.head.sending, open: file.head.open.clone(), caller: caller.clone(),
         completed: file.head.completed.clone(), stored: true, resumed: file.head.sending,
         errors: file.head.errors.map { row => (row.id, row.error.clone()) },
     }

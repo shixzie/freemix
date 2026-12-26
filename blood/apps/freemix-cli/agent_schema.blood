@@ -20,6 +20,8 @@ priv struct AgentAccess {
     /// The key file of this console, if the launch named one.
     keymap: str = ""
     code: CodeLimits = CodeLimits {}
+    /// Whom the daemon sees, as `agent_caller` tells it. Never the key itself.
+    caller: str = ""
 }
 
 priv fn agent_enabled(access: AgentAccess, spec: AgentSpec) -> bool {

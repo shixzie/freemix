@@ -1,0 +1,152 @@
+namespace freemix_cli_main
+
+// What a program may say about a change that got no answer, when what comes
+// next is a refusal. The show here is the one of `agent_code_store_tests`:
+// it makes a change with one key once.
+
+/// From the second request for a change on, the show's door gives this answer.
+priv layer SnDoor(refusal: AgentError, times: u64): AgentMethods needs { AgentMethods, RsShow } {
+    let turned: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+        if RsShow.made().is_empty() || !path.starts_with("mix.") { return AgentMethods.invoke(path, args)? }
+        let count = turned.with { mut n =>
+            n += 1
+            n
+        }
+        if count <= times { fail refusal.clone() }
+        AgentMethods.invoke(path, args)?
+    }
+    ..
+}
+
+priv const SN_CODE: str = "try { return (await tools.mix.cut({ revision: '7' })).revision } catch (e) { return 'told: ' + e.message }"
+
+/// The first try is made and its answer is lost. The next ones meet the refusal.
+priv fn sn_run(refusal: AgentError, times: u64 = 1_000_000) -> RsEnd {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { RsMethods, RsStore, NearPrograms } {
+        RsShow.begin([], 1)
+        let answer = provide { SnDoor(refusal, times) } {
+            try { agent_code(SN_CODE, false, "p")?.encode() } catch { e => "failed ${std.json.encode(e)}" }
+        }
+        RsEnd { answer, made: RsShow.made(), asked: RsShow.asked(), saved: RsDisk.saved() }
+    } }
+}
+
+test "agent programs: a change without an answer is never called not made because the key, the role or the way there failed" {
+    // Also a code that this program has never heard of.
+    for code in ["token_refused", "permission_denied", "grant_required", "credential", "invalid_record", "unsupported_protocol_version", "unsupported_message",
+        "identity_mismatch", "project_mismatch", "stale_reply", "internal", "deadline_exceeded", "key_revoked", "key_expired"] {
+        let run = sn_run(agent_error(code, "no"))
+        assert run.made.len() == 1 && run.answer.starts_with("failed ")
+        assert run.answer.contains("\"code\":\"outcome_unknown\"") && run.answer.contains("\"reason\":\"${code}\"")
+        assert run.answer.contains("\"pending\":[{\"path\":\"mix.cut\",\"retryKey\":\"${run.made[0].0}\",\"outcome\":\"unknown\"}]")
+    }
+}
+
+test "agent programs: a show that is only busy is asked again, and gives the first receipt" {
+    for code in ["resource_exhausted", "session_limit", "deadline_exceeded", "refused"] {
+        let busy = AgentError { retryable: true, ..agent_error(code, "later") }
+        let run = sn_run(busy, 5)
+        assert run.made.len() == 1 && run.answer.starts_with("{\"result\":\"1\"")
+        assert sn_run(busy).answer.contains("\"code\":\"outcome_unknown\"")
+    }
+}
+
+test "agent programs: what the show says after it looked for the receipt does prove that nothing was made" {
+    for code in ["not_found", "conflict", "invalid_command", "refused"] {
+        assert sn_run(agent_error(code, "no")).answer.starts_with("{\"result\":\"told: ${code}: no")
+    }
+    // The show keeps a receipt only for so many changes.
+    for (now, proof) in [("7", true), ("8", true), ("1006", true), ("1007", false), ("90000", false), ("6", false), ("", false)] {
+        let e = AgentError { currentRevision: .Some(now.clone()), ..agent_error("revision_conflict", "no") }
+        assert sn_run(e).answer.starts_with("{\"result\":\"told: revision_conflict") == proof
+    }
+    let args = ct_json("{}")
+    assert !code_unmade("scripts.stop", args, agent_error("not_found", "no")) && !code_unmade("browser.save", args, agent_error("not_found", "no"))
+}
+
+priv const SN_OWN: str = "caller one"
+
+/// Goes on with the last of `state` as `caller`.
+priv fn sn_resume(state: Vec<u8>, before: Vec<(str, str)>, caller: str) -> RsEnd {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { RsMethods, RsStore, NearPrograms } {
+        RsShow.begin(before, 0)
+        RsDisk.put([state.clone()])
+        let answer = try { agent_resume(rs_name([state.clone()]), "p", CodeLimits {}, caller)?.encode() } catch { e => "failed ${std.json.encode(e)}" }
+        RsEnd { answer, made: RsShow.made(), asked: RsShow.asked(), saved: RsDisk.saved() }
+    } }
+}
+
+test "hostile: agent programs: another key sends nothing of a kept program, whatever moment it was kept at" {
+    for code in RS_PROGRAMS {
+        let whole = provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { RsMethods, RsStore, NearPrograms } {
+            RsShow.begin([], 0)
+            let answer = try { agent_code(code, false, "p", CodeLimits {}, SN_OWN)?.encode() } catch { e => "failed ${std.json.encode(e)}" }
+            RsEnd { answer, made: RsShow.made(), asked: RsShow.asked(), saved: RsDisk.saved() }
+        } }
+        let (open, resting) = (0u64, 0u64)
+        for state in whole.saved {
+            let head = code_unpack(state, RS_KEY.to_vec())?.head
+            if head.answer.is_some() || head.failure.is_some() { continue }
+            let before = whole.made[..head.completed.len()].to_vec()
+            for caller in ["caller two", ""] {
+                let other = sn_resume(state, before, caller)
+                assert other.asked.is_empty() && other.made == before
+                // The file is as it was, for the key that it belongs to.
+                assert other.saved.len() == 1 && other.saved[0] == state
+                if head.sending == 0 {
+                    resting += 1
+                    assert other.answer.contains("\"code\":\"other_key\"") && !other.answer.contains("\"pending\"")
+                } else {
+                    open += 1
+                    let key = whole.made[head.completed.len()].0
+                    assert other.answer.contains("\"code\":\"outcome_unknown\"") && other.answer.contains("\"reason\":\"other_key\"")
+                    assert other.answer.contains("\"pending\":[{\"path\":\"mix.cut\",\"retryKey\":\"${key}\",\"outcome\":\"unknown\"}]")
+                }
+            }
+            let own = sn_resume(state, before, SN_OWN)
+            assert own.made == whole.made && own.answer == whole.answer
+        }
+        assert open > 0 && (resting > 0 || !code.contains("sleep") && !code.contains("wait_for"))
+    }
+}
+
+test "agent programs: a launch that may no longer make the change under way says that it may have been made" {
+    let kept = rs_run("try { await tools.mix.cut({ n: 1 }) } catch (e) { return 'told' }", [], [])
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { RsMethods, RsStore, NearPrograms } {
+        RsShow.begin(kept.made, 0)
+        RsDisk.put([kept.saved[0].clone()])
+        let done = provide { SnReader } { try agent_resume(rs_name([kept.saved[0].clone()]), "p") }
+        assert done is .Err(e) && e.unknown && e.reason == .Some("grant_required") && e.pending.len() == 1
+        assert RsShow.asked().is_empty()
+    } }
+}
+
+/// A launch without any grant.
+priv layer SnReader: AgentMethods needs { AgentMethods } {
+    fn check(path: str, _fields: Vec<str>, _whole: bool) -> bool fails { AgentError } {
+        if path.starts_with("mix.") { fail agent_error("grant_required", "no") }
+        false
+    }
+    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+        if path.starts_with("mix.") { fail agent_error("grant_required", "no") }
+        AgentMethods.invoke(path, args)?
+    }
+    ..
+}
+
+priv fn sn_caller(token: str) -> str fails { std.Malformed } {
+    let env = std.sys.EnvMap.from([(REMOTE_TOKEN_ENV, token.clone())])?
+    provide { std.sys.Env.Fixed(move env) } { agent_caller() }
+}
+
+test "agent programs: a token and its agent key are one caller, and no file or list tells which" {
+    let one = sn_caller("0123456789abcdef0123456789abcdef")?
+    assert one.len() == 64 && one == sn_caller(freemix.protocol.agent_key("0123456789abcdef0123456789abcdef"))? && one != sn_caller("another")? && sn_caller("")? == ""
+    let run = provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { RsMethods, RsStore, NearPrograms } {
+        let _ = agent_code("await tools.mix.cut({ n: 1 }); return 1", false, "p", CodeLimits {}, one)?
+        RsDisk.saved()[0].clone()
+    } }
+    let head = code_unpack(run, RS_KEY.to_vec())?.head
+    assert head.caller.len() == 64 && head.caller != one && head.caller == code_caller(RS_KEY.to_vec(), one)
+}

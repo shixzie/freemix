@@ -19,8 +19,8 @@ priv const MCP_REPORTS: u64 = 16
 priv const MCP_REPORT_BYTES: u64 = 262144
 
 /// Every code an agent can be given, with what to do about it.
-priv const MCP_ERROR_CODES: [(str, str); 53] = [
-    ("outcome_unknown", "The change may or may not have been made. Read the state before anything else. Never repeat it with a new retryKey."),
+priv const MCP_ERROR_CODES: [(str, str); 54] = [
+    ("outcome_unknown", "The change may or may not have been made; reason says what kept the daemon from telling, if anything did. Read the state before anything else. Never repeat it with a new retryKey."),
     ("revision_conflict", "The show changed since you read it. Read it again and plan again; currentRevision is the revision now."),
     ("conflict", "The change does not fit the current state, or its retryKey was used before with other arguments."),
     ("identity_mismatch", "The daemon is not the one you read: project or log differ, for example after a restart. Start again at show.get."),
@@ -66,6 +66,7 @@ priv const MCP_ERROR_CODES: [(str, str); 53] = [
     ("code_stopped", "The program stopped itself with throw. completed lists the changes made before."),
     ("wait_timeout", "wait_for did not see what it waited for in time. The message has the last value."),
     ("run_unknown", "There is no program of this name to resume. The message lists those there are."),
+    ("other_key", "Another agent key started this program. Only that key can resume it. Nothing was sent. completed lists the changes made before: read the state, and write a new program."),
     ("run_busy", "Another process is running this program."),
     ("run_lost", "The kept program cannot be used. Read the state, and write a new program."),
     ("cancelled", "The client cancelled the request before its next call. completed lists the changes made before."),

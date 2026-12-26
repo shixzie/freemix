@@ -21,9 +21,9 @@ priv fn agent_instructions(access: AgentAccess) -> str {
     text
 }
 
-priv fn agent_unfinished(project: str) -> str needs { CodeStore } {
+priv fn agent_unfinished(project: str, caller: str = "") -> str needs { CodeStore } {
     let open: Vec<str> = []
-    let rows = match (try code_listed(project)) {
+    let rows = match (try code_listed(project, caller)) {
         .Ok(rows) => rows
         .Err(e) => return " The kept programs cannot be read (${e.code})."
     }
@@ -73,9 +73,9 @@ priv fn agent_tool_list(access: AgentAccess, catalogue: Vec<AgentSpec>) -> Vec<s
 priv layer LocalAgentTools(access: AgentAccess, catalogue: Vec<AgentSpec>): AgentTools needs { AgentMethods, CodeStore, freemix.codemode.Wire, std.sys.Clock, std.sys.Random } {
     fn list() -> Vec<std.json.Value> { agent_tool_list(access, catalogue) }
     fn instructions() -> str {
-        "${agent_instructions(access)}${agent_unfinished(access.project)}"
+        "${agent_instructions(access)}${agent_unfinished(access.project, access.caller)}"
     }
-    fn programs() -> std.json.Value fails { AgentError } { agent_value(code_listed(access.project)?)? }
+    fn programs() -> std.json.Value fails { AgentError } { agent_value(code_listed(access.project, access.caller)?)? }
     fn method(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
         if !agent_identifier(path) { fail agent_bad("method") }
         AgentMethods.invoke(path, args) catch { e => fail code_named(e, path) }
@@ -85,8 +85,8 @@ priv layer LocalAgentTools(access: AgentAccess, catalogue: Vec<AgentSpec>): Agen
         if name == AGENT_EXECUTE {
             agent_validate(agent_program_params(), args)?
             if agent_has(args, "resume") == agent_has(args, "code") { fail agent_error("missing_field", "Supply one of 'code' and 'resume'.") }
-            if agent_has(args, "resume") { return agent_resume(agent_text(args, "resume")?, access.project, access.code)? }
-            return agent_code(agent_text(args, "code")?, agent_has(args, "dry") && agent_bool(args, "dry")?, access.project, access.code)?
+            if agent_has(args, "resume") { return agent_resume(agent_text(args, "resume")?, access.project, access.code, access.caller)? }
+            return agent_code(agent_text(args, "code")?, agent_has(args, "dry") && agent_bool(args, "dry")?, access.project, access.code, access.caller)?
         }
         fail agent_error("unknown_tool", "Use ${AGENT_EXECUTE} or ${AGENT_FIND}.")
     }

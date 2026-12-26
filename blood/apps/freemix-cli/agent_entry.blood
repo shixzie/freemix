@@ -235,6 +235,7 @@ priv fn agent_cli(args: Vec<str>) -> u8 needs { freemix.vetting.FileTrial, freem
         }
         return agent_print(freemix.protocol.agent_key(token))
     }
+    launch.access.caller = agent_caller()
     let specs = agent_catalogue()
     provide { HeldAgentLinks, FileCodeStore(code_store_dir()) } {
         let code = provide { NativeAgentMethods(launch.access, specs) } {
