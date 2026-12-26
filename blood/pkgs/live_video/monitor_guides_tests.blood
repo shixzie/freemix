@@ -1,0 +1,65 @@
+namespace freemix.live_video
+
+test "operator guides: saved SMPTE, cuts and custom outlines follow fitted bus pictures only" {
+    let project = mv_project(mv_plain([.Program, .Preview, mv_input(2), .Mix(1)]))
+    let saved = freemix.model.SafeAreaGuideSelection {
+        action: true, title: true, center_4_3: true, center_9_16: true,
+        custom: [freemix.model.CustomGuide { x: 2500, y: 2000, width: 5000, height: 6000 },
+            freemix.model.CustomGuide { x: 9999, y: 9999, width: 1, height: 1 }]
+    }
+    project.safe_area_guides = std.json.decode<freemix.model.SafeAreaGuideSelection>(std.json.encode(saved))?
+    let show = test_show()
+    let cache = Cache.new()
+    let wall = render_multiview(mut cache, show, project, [], 1, .Multiview, 320, 240, .None, .None)?
+    let yellow = (255u8, 255u8, 0u8)
+    // Two 160x90 pictures centered in 160x120 cells.
+    for left in [0u64, 160u64] {
+        assert mv_pixel(wall, left + 6, 60) == yellow && mv_pixel(wall, left + 8, 60) == yellow
+        assert mv_pixel(wall, left + 20, 15) == yellow && mv_pixel(wall, left + 54, 15) == yellow
+        assert mv_pixel(wall, left + 20, 14) == (0, 0, 0)
+        assert mv_pixel(wall, left + 40, 33) == yellow && mv_pixel(wall, left + 119, 86) == yellow
+        assert mv_pixel(wall, left + 41, 34) != yellow && mv_pixel(wall, left + 120, 86) != yellow
+        assert mv_pixel(wall, left + 159, 104) == yellow && mv_pixel(wall, left + 159, 105) == (0, 0, 0)
+    }
+    assert wall.failures.is_empty()
+    provide { freemix.metal.MetalCompositor.Unavailable } {
+        let physical = render_multiview_local(mut cache, show, project, [], 1, .Multiview, 320, 240, .None, .None)?
+        project.safe_area_guides = freemix.model.SafeAreaGuideSelection { title: false }
+        let bare = render_multiview(mut cache, show, project, [], 1, .Multiview, 320, 240, .None, .None)?
+        assert physical.frame == bare.frame
+        for i in (320u64 * 120 * 4)..wall.frame.data.len() { assert wall.frame.data[i] == bare.frame.data[i] }
+    }
+}
+
+test "operator guides: portrait bars, default title, independent action and rejected custom data" {
+    let project = mv_project(mv_plain([.Program, .Preview, mv_input(2), .Mix(1)]))
+    project.settings.video.dims = dims(1080, 1920)
+    let show = test_show()
+    let cache = Cache.new()
+    let yellow = (255u8, 255u8, 0u8)
+    // 90x160 at (15,0). The 16:9 center cut is 51 pixels tall.
+    let title = render_multiview(mut cache, show, project, [], 1, .Multiview, 240, 320, .None, .None)?
+    assert mv_pixel(title, 19, 80) == yellow && mv_pixel(title, 18, 80) != yellow
+    project.safe_area_guides = freemix.model.SafeAreaGuideSelection { action: true, title: false, center_16_9: true }
+    let cut = render_multiview(mut cache, show, project, [], 1, .Multiview, 240, 320, .None, .None)?
+    assert mv_pixel(cut, 19, 80) != yellow && mv_pixel(cut, 18, 80) == yellow
+    assert mv_pixel(cut, 15, 54) == yellow && mv_pixel(cut, 14, 54) != yellow
+    project.safe_area_guides.custom.push(freemix.model.CustomGuide { x: 9999, width: 2 })
+    let bad = render_multiview(mut cache, show, project, [], 1, .Multiview, 240, 320, .None, .None)?
+    assert bad.failures.is_empty() && mv_pixel(bad, 18, 80) != yellow
+}
+
+test "operator guides: outputs bit never paints a bus, preview source or logical output" {
+    let (show, project) = out_rig([(.Program, .All), (.Preview, .All)])
+    project.multiviews.push(freemix.model.MultiviewSlot { slot: 1, definition: mv_plain([.Program, .Preview, mv_input(2), .Mix(1)]) })
+    let clean = project.clone()
+    clean.safe_area_guides = freemix.model.SafeAreaGuideSelection { title: false }
+    project.safe_area_guides = freemix.model.SafeAreaGuideSelection { action: true, outputs: true, center_4_3: true }
+    let cache = Cache.new()
+    let wall = render_multiview(mut cache, show, project, [], 1, .Multiview, 128, 72, .None, .None)?
+    assert wall.frame != render_multiview(mut Cache.new(), show, clean, [], 1, .Multiview, 128, 72, .None, .None)?.frame
+    for bus in [Bus.Program, Bus.Preview, Bus.Input(freemix.switcher.input(2))] {
+        assert render(mut cache, show, project, [], bus, W, H)? == render(mut Cache.new(), show, clean, [], bus, W, H)?
+    }
+    for n in 1..=2 { assert render_output(mut cache, show, project, [], oid(n), W, H)? == out(show, clean, n)? }
+}

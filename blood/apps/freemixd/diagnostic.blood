@@ -266,7 +266,7 @@ priv fn show_readings(mut watch: DiagnosticWatch, status: MediaStatus, fenced: b
     if status.iso is .Some(iso) {
         for lane in iso.lanes {
             if lane.state != "failed" { behind = std.num.max<u64>(behind, lane.unsynced_ms) }
-            missing += lane.lost_frames
+            missing += lane.lost_frames + lane.missing
         }
     }
     let silent = if watch.heard && watch.silent_ms is .Some(since) { now_ms.saturating_sub(since) } else { 0 }

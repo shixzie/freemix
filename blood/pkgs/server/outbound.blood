@@ -267,6 +267,7 @@ pub fn classify_server_message(message: freemix.protocol.ServerMessage) -> Outbo
         | .PagedState(_)
         | .PagedPage(_)
         | .SlideshowSlides(_)
+        | .Still(_)
         | .DiagnosticsResponse(_)
         | .TitleRowSourceResponse(_)
         | .SystemAudioDevices(_)

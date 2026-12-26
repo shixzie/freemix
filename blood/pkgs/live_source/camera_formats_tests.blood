@@ -1,0 +1,22 @@
+namespace freemix.live_source
+
+test "local camera formats: MOV, 3GP and M4V play and seek with numbered pictures and AAC clicks" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        // Use the iPod MP4 muxer for packaged M4V; raw MPEG-4 Part 2 has the same suffix.
+        judge_all([
+            golden("phone.mov", "libx264 aac mov", "-c:v libx264 -g 25 -bf 2 -c:a aac -b:a 192k -f mov", CODED)
+            golden("phone.3gp", "mpeg4 aac 3gp", "-c:v mpeg4 -q:v 2 -g 12 -c:a aac -b:a 128k -f 3gp", CODED)
+            golden("movie.m4v", "libx264 aac ipod", "-c:v libx264 -g 25 -bf 2 -c:a aac -b:a 192k -f ipod", CODED)
+        ])?
+    } } }
+}
+
+test "local camera formats: MTS and M2T play and seek with numbered pictures and audio clicks" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        // Exercise AVCHD-style 192-byte packets and HDV-style 188-byte TS at the test raster.
+        judge_all([
+            golden("camera.MTS", "libx264 ac3 mpegts", "-c:v libx264 -g 12 -bf 2 -c:a ac3 -ac 2 -b:a 192k -f mpegts -mpegts_m2ts_mode 1", CODED)
+            golden("tape.m2t", "mpeg2video mp2 mpegts", "-c:v mpeg2video -q:v 2 -g 12 -bf 2 -c:a mp2 -ac 2 -b:a 384k -f mpegts", CODED)
+        ])?
+    } } }
+}

@@ -148,3 +148,25 @@ test "hostile: receipt window: a browser gets no mark and may not repeat" {
         assert core.session_info(own) is .Some(info) && info.state == .Active
     } }
 }
+
+priv layer RwsStill: ProductionHost needs { ProductionHost } {
+    fn keep_file(file: KeptFile) -> Option<Result<(), str>> {
+        assert file.caller is .Some(who) && who.repeats is .Since { .. } && who.request > 0
+        .Some(.Err(freemix.protocol.RECEIPT_GONE))
+    }
+    ..
+}
+
+test "still: a missing receipt or an old daemon returns terminal unknown" {
+    provide { NoMediaHost, WebAccessManager.Unavailable, RwsShow("log-b") } { provide { RwsRig, RwsStill } {
+        let core = ready_core(rws_config())?
+        let (_, mark) = rws_join(mut core, 7, .None, 1)?
+        for log in ["log-b", "log-a"] {
+            let saved = freemix.protocol.ReceiptMark { log_id: log.clone(), ..mark.clone() }
+            let (repeat, _) = rws_join(mut core, 7, .Some(saved), 2)?
+            let line = encode_client_or_fail(.StillRequest(freemix.protocol.StillRequest { request_id: "again", name: "Finish", retry_key: .Some("key") }))
+            let _ = dispatch_managed_line(mut core, repeat, line, 3)
+            assert rws_open(decode_command_result_line(take_outbound(mut core, repeat).lines[0]))
+        }
+    } }
+}

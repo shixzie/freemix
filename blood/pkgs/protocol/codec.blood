@@ -193,6 +193,7 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
         .Handshake(req) => if req.repeats_from is .Some(mark) { mark.validate()? },
         .HeartbeatAcknowledgement(_) | .InputThumbnailSubscription(_) => (),
         .AutoKeyRequest(req) => req.validate()?,
+        .StillRequest(req) => req.validate()?,
     }
 }
 
@@ -342,6 +343,7 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .Error(error) => validate_error_message(error)?,
         .RuntimeEvent(_) | .Heartbeat(_) => (),
         .AutoKey(msg) => msg.validate()?,
+        .Still(m) => m.validate()?,
     }
 }
 

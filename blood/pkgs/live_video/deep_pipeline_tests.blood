@@ -348,6 +348,7 @@ test "deep pipeline: MultiView cells are drawn in light and rounded once onto an
             }
         }
         project.multiviews.push(freemix.model.MultiviewSlot { slot: 1, definition: mv_plain([.Program, .Preview, mv_input(3), .Mix(1)]) })
+        project.safe_area_guides.title = false
         let desk = render_multiview(mut cache, show, project, sources, 1, .Multiview, W, H, .None, .None)?
         assert desk.failures.is_empty() && cache.linear.fallbacks == 0
         for y in 0..h { for i in 0..W * 4 { assert desk.frame.data[y * W * 4 + i] == wall.data[y * W * 4 + i] } }

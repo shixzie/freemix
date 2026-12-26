@@ -180,6 +180,7 @@ priv fn add_video(mut args: Vec<str>, spec: SinkSpec, rate: str) {
     add(mut args, ["-r", rate.clone(), "-fps_mode", "cfr"])
     add_video_encoder(mut args, spec)
     add_deep_tags(mut args, spec)
+    if spec.encoder == .Ffv1 { add(mut args, ["-g", "1"]); return }
     add(mut args, [
         "-b:v", "${spec.video_kbps}k", "-maxrate:v", "${spec.video_kbps}k",
         "-bufsize:v", "${if spec.target is .Srt { .. } { srt_burst_kbits(spec) } else { spec.video_kbps * 2 }}k", "-g", "${gop}",

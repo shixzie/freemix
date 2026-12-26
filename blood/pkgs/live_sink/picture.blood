@@ -7,7 +7,7 @@ priv const PICTURE_MAX_SAMPLES: u64 = 35_651_584
 priv const PICTURE_MAX_SHRINK: u64 = 16
 
 @derive(Copy, Eq, Show)
-pub enum SinkCodec { H264, Hevc }
+pub enum SinkCodec { H264, Hevc, Ffv1 }
 
 /// How a picture of another shape is placed in the encoded one.
 @derive(Copy, Eq, Show)
@@ -43,7 +43,7 @@ pub struct SinkPlacement {
 }
 
 pub fn SinkEncoder.codec(e: SinkEncoder) -> SinkCodec {
-    match e { .X264 | .VideoToolbox => .H264, .X265 | .HevcVideoToolbox => .Hevc }
+    match e { .X264 | .VideoToolbox => .H264, .X265 | .HevcVideoToolbox => .Hevc, .Ffv1 => .Ffv1 }
 }
 
 /// FFmpeg's name for it.
@@ -53,6 +53,7 @@ pub fn SinkEncoder.name(e: SinkEncoder) -> str {
         .VideoToolbox => "h264_videotoolbox"
         .X265 => "libx265"
         .HevcVideoToolbox => "hevc_videotoolbox"
+        .Ffv1 => "ffv1"
     }
 }
 
@@ -62,6 +63,7 @@ pub fn sink_encoder(codec: SinkCodec, video_toolbox: bool) -> SinkEncoder {
     match codec {
         .H264 => if video_toolbox { .VideoToolbox } else { .X264 }
         .Hevc => if video_toolbox { .HevcVideoToolbox } else { .X265 }
+        .Ffv1 => .Ffv1
     }
 }
 
@@ -71,6 +73,7 @@ pub fn SinkCaps.has_encoder(caps: SinkCaps, e: SinkEncoder) -> bool {
         .VideoToolbox => caps.videotoolbox
         .X265 => caps.x265
         .HevcVideoToolbox => caps.hevc_videotoolbox
+        .Ffv1 => caps.ffv1
     }
 }
 
@@ -121,6 +124,10 @@ priv fn check_picture(spec: SinkSpec) fails { SinkError } {
     if spec.encoder.codec() == .Hevc && !(spec.target is .File { .. } | .Segments { .. }) {
         bad("HEVC is offered only for recordings")?
     }
+    if spec.encoder == .Ffv1 {
+        if !(spec.target is .File { container: .Mkv, .. } | .Segments { container: .Mkv, .. }) { bad("FFV1 is offered only for .mkv recordings")? }
+        if resized(spec) || spec.deep.is_some() { bad("FFV1 keeps the pictures as they are: in the size of the show and in 8 bits")? }
+    }
     let .Some(p) = spec.picture else { return }
     between(p.width, 64, 8192, "encoded width")?
     between(p.height, 64, 8192, "encoded height")?
@@ -139,6 +146,7 @@ priv const PICTURE_COLOR: str = "setparams=range=tv:color_primaries=bt709:color_
 /// full-resolution colour; its filter widens with the reduction, so fine
 /// detail is averaged instead of skipped. Bars are added last, sharp and black.
 priv fn picture_filter(spec: SinkSpec) -> str {
+    if spec.encoder == .Ffv1 { return "format=bgr0,setparams=range=pc:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=gbr" }
     if spec.deep is .Some(deep) { return deep_filter(spec, deep) }
     if !resized(spec) { return "scale=out_color_matrix=bt709:out_range=tv,format=${coded_format(spec)},${PICTURE_COLOR}" }
     let (w, h) = spec.encoded_size()
@@ -177,6 +185,13 @@ priv fn add_encoder(mut args: Vec<str>, spec: SinkSpec) {
             "-preset", preset, "-forced-idr", "1", "-x265-params", "log-level=error:scenecut=0:open-gop=0",
         ])
         .VideoToolbox | .HevcVideoToolbox => add(mut args, ["-realtime", "1"])
+        // Every picture stands alone and has checksums, so a damaged file loses only what is damaged.
+        .Ffv1 => {
+            add(mut args, ["-level", "3", "-coder", "1", "-context", "0", "-slices", "16", "-slicecrc", "1", "-threads:v", "${x264_threads(spec)}"])
+            // The encoder's word for the matrix that the filter calls gbr.
+            add(mut args, ["-color_range", "pc", "-colorspace", "rgb", "-color_primaries", "bt709", "-color_trc", "iec61966-2-1"])
+            return
+        }
     }
     // Streaming services ask for a constant rate, and take a stream that falls to almost nothing at a
     // still picture for a broken one. x264 fills it up; the hardware encoders here have no such switch.
@@ -186,7 +201,7 @@ priv fn add_encoder(mut args: Vec<str>, spec: SinkSpec) {
             // Pictures leave after these and one for each further thread.
             .X264 => add(mut args, ["-bf", "0", "-rc-lookahead", "2", "-x264-params", "sync-lookahead=0"])
             .X265 => add(mut args, ["-bf", "0", "-rc-lookahead", "2"])
-            .VideoToolbox | .HevcVideoToolbox => ()
+            .VideoToolbox | .HevcVideoToolbox | .Ffv1 => ()
         }
     }
     // No picture waits for a later one or for another thread.

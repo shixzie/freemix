@@ -1,5 +1,19 @@
 namespace freemixd_main
 
+test "iso daemon: a whole previous file cannot hide a refused continuation" {
+    let s = freemix.live_sink.IsoStatus {
+        camera: freemix.live_sink.IsoFeed { input: 1, generation: 1 }, phase: .Ended,
+        end: .Some(.NotOpened { error: .Exists { path: "/private/cam-next009.mp4" } }),
+        complete: false, first_tick: .Some(0), ticks: 4, gaps: 0, silent: 0, sink: .None,
+        outputs: ["cam.mp4"], missing: 1, tail_whole: true,
+    }
+    let refused = iso_lane_report(s, 30, 1)
+    assert refused.state == "failed" && refused.reason == .Some("file_exists") && refused.missing == 1
+    s.end = .Some(.FileLimit)
+    let capped = iso_lane_report(s, 30, 1)
+    assert capped.state == "failed" && capped.reason == .Some("capacity") && capped.files == 1
+}
+
 priv struct IsoSeen {
     frames: u64 = 0
     values: u64 = 0
@@ -302,7 +316,7 @@ test "iso daemon: the command line records nothing by default and never widens i
     }
 }
 
-test "iso daemon: embedded channels and mono microphones map to the granted pair, and overload ends one lane" {
+test "iso daemon: embedded channels and mono microphones map to the granted pair, and overload takes one lane to its next file" {
     provide { IsoCalls(false, 2), IsoSpace(.Some(SPACE_FLOOR * 8)) } {
         let p = iso_project()?
         let show = freemix.engine.from_project(p)?
@@ -321,13 +335,13 @@ test "iso daemon: embedded channels and mono microphones map to the granted pair
         }
         let _ = poll_iso(mut desk, 0)
         let .Some(r) = describe_iso(desk) else { assert false; return }
-        assert r.state == "recording" && !iso_ok(desk)
-        assert r.lanes[0].reason == .Some("queue_overflow") && r.lanes[0].state == "finished" && r.lanes[0].ticks == 2
+        assert r.state == "recording" && iso_ok(desk)
+        assert r.lanes[0].reason is .None && r.lanes[0].state == "recording" && r.lanes[0].ticks == 4 && r.lanes[0].missing == 0
         assert r.lanes[1].state == "recording" && r.lanes[1].ticks == 4 && r.lanes[1].silent == 0 && r.lanes[1].gaps == 4
         stop_iso(mut desk, 0)
         let _ = poll_iso(mut desk, 0)
         let .Some(g) = desk.group else { assert false; return }
-        assert g.status()[0].outputs == ["0 ${3.0f32} ${2.0f32}"]
+        assert g.status()[0].outputs == ["0 ${3.0f32} ${2.0f32}", "0 ${3.0f32} ${2.0f32}"] && g.status()[0].complete
         assert g.status()[1].outputs == ["0 ${0.125f32} ${0.125f32}"]
     }
 }

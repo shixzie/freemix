@@ -22,6 +22,7 @@ priv fn serve_statistics(options: DaemonRuntimeOptions, delivery: Delivery) -> u
         }
     }
     if options.vmix_files is .Some(folder) {
+        launch.stills_only = options.stills_only
         match open_vmix_files(folder, options.bundle) {
             .Ok(real) => launch.files = .Some(real),
             .Err(why) => {

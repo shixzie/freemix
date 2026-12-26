@@ -105,8 +105,9 @@ pub shareable service StatisticsDesk default StatisticsDesk.Off {
     fn read_support(bundle: u64, offset: u64) -> Option<freemix.protocol.SupportPart>
 
     /// Whether a file for a vMix client can be taken now. `None` without a folder.
-    fn takes_file() -> Option<bool>
-    fn keep_file(move file: StationFile) -> bool
+    fn takes_file(native_still: bool) -> Option<bool>
+    fn keep_file(move file: StationFile, order: freemix.server.KeptFile) -> Result<(), str>
+    fn kept_file(order: freemix.server.KeptFile) -> Option<Result<(), str>>
 
     // For the workers.
     fn closed() -> bool
@@ -136,8 +137,9 @@ pub layer StatisticsDesk.Off: StatisticsDesk {
     fn webhook() -> freemix.protocol.AlertWebhookStatus { freemix.protocol.AlertWebhookStatus {} }
     fn start_support(move facts: SupportFacts) -> u64 { 0 }
     fn read_support(bundle: u64, offset: u64) -> Option<freemix.protocol.SupportPart> { .None }
-    fn takes_file() -> Option<bool> { .None }
-    fn keep_file(move file: StationFile) -> bool { false }
+    fn takes_file(native_still: bool) -> Option<bool> { .None }
+    fn keep_file(move file: StationFile, order: freemix.server.KeptFile) -> Result<(), str> { .Err("no file folder") }
+    fn kept_file(order: freemix.server.KeptFile) -> Option<Result<(), str>> { .None }
     fn closed() -> bool { true }
     fn unsaid() -> (Vec<str>, u64) { ([], 0) }
     fn measure() {}
@@ -221,7 +223,40 @@ priv struct DeskBoard {
     done: Option<FinishedBundle> = .None
     /// One at a time: a picture is large.
     file: Option<StationFile> = .None
+    /// Retry keys of the last files, each with its name.
+    kept: Vec<(str, str, u64)> = []
+    files_gone: freemix.ingress.ReceiptsGone = freemix.ingress.ReceiptsGone {}
     closed: bool = false
+}
+
+priv const MAX_KEPT_KEYS: u64 = 64
+
+priv fn file_answer(b: DeskBoard, order: freemix.server.KeptFile) -> Option<Result<(), str>> {
+    let .Some(key) = order.retry_key else { return .None }
+    for (known, target, _) in b.kept {
+        if known == key {
+            return .Some(if target == still_target(order.name, order.body) { .Ok(()) } else { .Err(freemix.server.STILL_CONFLICT) })
+        }
+    }
+    if order.caller is .Some(caller) && b.files_gone.open(caller) { return .Some(.Err(freemix.protocol.RECEIPT_GONE)) }
+    .None
+}
+
+/// Check again under the queue lock: another file could have displaced a receipt while the picture was drawn.
+priv fn queue_file(mut b: DeskBoard, move file: StationFile, order: freemix.server.KeptFile) -> Result<(), str> {
+    if file_answer(b, order) is .Some(answer) { return answer.clone() }
+    if b.file.is_some() { return .Err("the last file is still being written") }
+    if order.retry_key is .Some(key) {
+        // The 64 keys are shared by all callers, so an eviction counts for everyone.
+        if b.kept.len() >= MAX_KEPT_KEYS {
+            b.files_gone.others = std.num.max<u64>(b.files_gone.others, b.kept[0].2)
+            let _ = b.kept.try_remove(0)
+        }
+        let request = if order.caller is .Some(caller) { caller.request } else { 0u64 }
+        b.kept.push((key.clone(), still_target(order.name, order.body), request))
+    }
+    b.file = .Some(move file)
+    .Ok(())
 }
 
 priv struct SamplerState {
@@ -556,19 +591,18 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
         }
     }
 
-    fn takes_file() -> Option<bool> {
-        if launch.files.is_none() { return .None }
+    fn takes_file(native_still: bool) -> Option<bool> {
+        if launch.files.is_none() || (launch.stills_only && !native_still) { return .None }
         .Some(board.with { b => b.file.is_none() })
     }
 
-    fn keep_file(move file: StationFile) -> bool {
-        let kept: Option<StationFile> = .Some(move file)
-        if launch.files.is_none() { return false }
-        board.with { mut b =>
-            let free = b.file.is_none()
-            if free { b.file = move kept }
-            free
-        }
+    fn kept_file(order: freemix.server.KeptFile) -> Option<Result<(), str>> {
+        board.with { b => file_answer(b, order) }
+    }
+
+    fn keep_file(move file: StationFile, order: freemix.server.KeptFile) -> Result<(), str> {
+        if launch.files.is_none() { return .Err("no file folder") }
+        board.with { mut b => queue_file(mut b, move file, order) }
     }
 
     fn closed() -> bool { board.with { b => b.closed } }

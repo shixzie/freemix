@@ -2,6 +2,7 @@
 # A recorder whose encoder falls behind, or dies, on the real daemon: the take goes on in a new file, the cut file plays up to
 # its cut, the hole between the files is the one the daemon tells, and sound and picture stay together in the new file.
 #   recorder_late.sh          the encoder is stopped, then another one killed: the same on every machine
+#                             and the same for the recording of one camera beside Program
 #   recorder_late.sh load     two 1080p recordings beside busy programs on few cores, LATE_RUNS times (3). Its numbers need quiet.
 #   LATE_CORES=4 LATE_HOGS=16 LATE_SECONDS=60
 . tools/e2e/lib.sh

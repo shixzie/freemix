@@ -1,0 +1,21 @@
+namespace freemix.protocol
+
+test "still: a name is a plain file name" {
+    for good in ["Finish", "Ziel 1", "Llegada ñ", "a.b"] { assert valid_still_name(good) }
+    for bad in ["", ".hidden", "../x", "a/b", "a\\b", "C:x", " a", "a\n"] { assert !valid_still_name(bad) }
+}
+
+test "still: the exact text on the wire, and a name with a folder is refused" {
+    let whole = StillRequest { request_id: "r1", name: "Finish", input: .Some(WireInputId { value: 7 }), retry_key: .Some("k1") }
+    let short = StillRequest { request_id: "r1", name: "Finish" }
+    let answer = StillMessage { request_id: "r1", file: "Finish.png" }
+    let sent = encode_client_line(.StillRequest(whole.clone()))?
+    assert sent == "{\"Client\":{\"0\":{\"StillRequest\":{\"0\":{\"request_id\":\"r1\",\"name\":\"Finish\",\"input\":7,\"retry_key\":\"k1\"}}}}}\n"
+    assert encode_client_line(.StillRequest(short))? == "{\"Client\":{\"0\":{\"StillRequest\":{\"0\":{\"request_id\":\"r1\",\"name\":\"Finish\"}}}}}\n"
+    assert encode_server_line(.Still(answer.clone()))? == "{\"Server\":{\"0\":{\"Still\":{\"0\":{\"request_id\":\"r1\",\"file\":\"Finish.png\"}}}}}\n"
+    assert decode_client_line(sent)? == .StillRequest(whole)
+    assert decode_server_line(encode_server_line(.Still(answer.clone()))?)? == .Still(answer)
+    assert (try encode_server_line(.Still(StillMessage { request_id: "r1", file: "../Finish.png" }))).is_err()
+    // From outside: the sender's own check did not run.
+    assert (try decode_client_line(sent.replace("Finish", "../Finish"))) is .Err(.OutOfBounds { .. })
+}

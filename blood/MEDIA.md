@@ -15,13 +15,19 @@ Tests generate synthetic clips with numbered pictures and timed sound.
 | MP4, Matroska | H.264, HEVC |
 | Matroska, WebM | VP9, AV1 |
 | WebM | VP8 |
-| QuickTime MOV | ProRes including 4444 alpha, DNxHR HQ |
+| QuickTime MOV | H.264, ProRes including 4444 alpha, DNxHR HQ |
+| Packaged M4V, 3GP | H.264 and MPEG-4 Part 2 respectively, each with AAC |
 | MXF | MPEG-2, DNxHR LB |
 | MPEG-TS | H.264, HEVC |
+| MTS, M2T | H.264 with AC-3 in 192-byte packets, MPEG-2 with MP2 in 188-byte packets |
 | AVI | Motion JPEG, MPEG-4 Part 2 |
 | FLV | Sorenson Spark, Flash Screen, H.264 |
 | ASF, MPEG program stream, DV, IVF | WMV2, MPEG-2, PAL DV, VP9 respectively |
 | Elementary streams and Y4M | H.264, HEVC, MPEG-2, MPEG-4 Part 2, Motion JPEG, DNxHD, AV1 OBU, planar YUV |
+
+The camera tests use individual progressive files. They verify seeks,
+restarts and trimmed loops. Interlaced footage, camera directory structures
+and recordings split across files still need device testing.
 
 Audio tests cover WAV (including BWF and RF64), Wave64, AIFF, CAF, AU,
 FLAC, ALAC in M4A, MP3, AAC in M4A and ADTS, Opus, Ogg Vorbis, WMA v2,
@@ -38,6 +44,28 @@ Program recording accepts MP4 or MKV and H.264 or HEVC, with AAC audio.
 Use MP4 for managed recording and recovery. ISO recording, direct capture
 and live delay clips require MP4. Playback support does not imply that a
 format can be recorded.
+
+For a lossless copy of the 8-bit Program picture, use
+`--record-program-2 /path/to/show.mkv --record-codec-2 ffv1`. The second
+recorder writes full-size RGB frames without alpha. FFV1 uses software
+even under `--video-encoder auto`. Allow for a larger file and check disk
+throughput before the show. This MKV recording lacks managed MP4 recovery.
+
+To take PNG stills, start the daemon with `--stills-dir /absolute/folder`.
+An operator can run `freemix-cli remote HOST:PORT still opening` for Program
+or append `input:7` for input 7. Supply a name of up to 100 bytes without
+a directory or extension. The reply confirms the queue accepted the request.
+Check the daemon's folder for the saved PNG: a collision adds a number,
+and a disk error can prevent the write. `--stills-dir` grants no vMix file
+access. A station already using `--vmix-files` saves stills in that folder;
+choose one of the two options.
+
+If an ISO camera encoder falls behind or exits during a take, the recorder
+tries to continue that camera in a numbered file. It skips up to seven
+occupied names. Eight occupied names in a row end that camera's recording
+with `file_exists`. Each camera can open up to 128 files per take, including
+the first. A further continuation fails with `capacity`. Check the final
+missing-frame total: a cut notice counts only the loss known at that moment.
 
 For a finished recording, `freemix-cli export` can create a ProRes 422
 MOV or a VP9 WebM. See [offline export](OFFLINE_EXPORT.md) for input

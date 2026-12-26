@@ -31,6 +31,8 @@ pub struct IsoLaneReport {
     pub synced_ms: u64 = 0
     /// Frames that the disk was too slow for. The files lack them, but their time runs on.
     pub lost_frames: u64 = 0
+    /// Ticks that no file has, because an encoder was too slow or died. The camera went on in another file.
+    pub missing: u64 = 0
     /// Only when admission failed for lack of space.
     pub needed_bytes: Option<u64> = .None
     pub free_bytes: Option<u64> = .None
@@ -77,6 +79,8 @@ priv struct IsoDesk {
     halt: bool = false
     /// Shutdown has begun; operators can start nothing more.
     closed: bool = false
+    /// What the log has not been told yet.
+    news: Vec<str> = []
     /// The session timecode of this tick, for a take that begins in it.
     timecode: Option<u64> = .None
 }
@@ -100,6 +104,7 @@ priv fn iso_reason(end: freemix.live_sink.IsoEnd) -> str {
         .Overloaded { .. } => "queue_overflow",
         .ClockBroken { .. } => "clock",
         .NoSpace { .. } => "low_space",
+        .FileLimit => "capacity",
         .NotOpened { error } | .Encoder { error } => iso_sink_token(error),
         .Failed { reason: .Exists } => "file_exists",
         .Failed { reason: .NoPermission } => "storage",
@@ -297,6 +302,7 @@ priv fn iso_tick(
     let rate = desk.lanes[0].spec
     let samples = iso_samples(mut desk.skew, given, rate.fps_num, rate.fps_den)
     // Ticks count delivered frames, so a late daemon shortens every file alike.
+    g.timecode = desk.timecode
     if (try g.begin(desk.tick, samples)).is_err() { return }
     desk.tick += 1
     for i in 0..desk.lanes.len() {
@@ -344,6 +350,10 @@ priv fn poll_iso(mut desk: IsoDesk, now_ms: u64) -> bool needs { freemix.live_si
     }
     let .Some(g) = desk.group.take() else { return false }
     g.poll()
+    for cut in g.take_cuts() {
+        let (failure, words) = unfinished_why(true, cut.reason)
+        desk.news.push(cut_line("ISO_CUT\tv=1\tinput=${cut.input}", desk.take, failure, cut.missing, cut.goes_on, words))
+    }
     if desk.stopping && !g.finished() && now_ms >= desk.deadline_ms {
         g.abort()
         desk.aborted = true
@@ -365,7 +375,8 @@ priv fn iso_ok(desk: IsoDesk) -> bool {
     let .Some(g) = desk.group else { return false }
     g.status().all { s =>
         let meant = s.end is .None | .Some(.Stopped) | .Some(.Revoked)
-        meant && (s.phase != .Ended || s.complete || s.ticks == 0)
+        // A camera that went on in another file lacks frames, which is told; its last file has to be whole.
+        meant && (s.phase != .Ended || s.tail_whole || s.ticks == 0)
     }
 }
 
@@ -373,13 +384,13 @@ priv fn iso_ok(desk: IsoDesk) -> bool {
 /// per tick through its own pipe.
 priv fn iso_pump_us(desk: IsoDesk) -> u64 {
     let active = 0u64
-    if desk.group is .Some(g) { for s in g.status() { if s.phase == .Recording { active += 1 } } }
+    if desk.group is .Some(g) { active = g.recording_count() }
     2000 + active * 1000
 }
 
 priv fn iso_lane_report(s: freemix.live_sink.IsoStatus, fps_num: u64, fps_den: u64) -> IsoLaneReport {
     let r = IsoLaneReport { input: s.camera.input, complete: s.complete, ticks: s.ticks, gaps: s.gaps, silent: s.silent,
-        files: s.outputs.len() }
+        files: s.outputs.len(), missing: s.missing }
     if s.end is .Some(end) {
         r.reason = .Some(iso_reason(end))
         if end is .NoSpace { free, need } {
@@ -390,10 +401,13 @@ priv fn iso_lane_report(s: freemix.live_sink.IsoStatus, fps_num: u64, fps_den: u
     r.state = match s.phase {
         .Recording => "recording",
         .Draining => "draining",
-        .Ended => if s.complete { "finished" } else { "failed" },
+        .Ended if s.end is .Some(.NotOpened { .. }) | .Some(.FileLimit) => "failed",
+        .Ended => if s.complete || s.missing > 0 && s.tail_whole { "finished" } else { "failed" },
     }
+    if s.waiting { r.state = "congested" }
+    if s.missing > 0 && (r.reason ?? "stopped") == "stopped" { r.reason = .Some("recording_gap") }
     if s.sink is .Some(st) {
-        if s.phase == .Recording && st.phase == .Stalled { r.state = "congested" }
+        if s.phase == .Recording && !s.waiting && st.phase == .Stalled { r.state = "congested" }
         r.queued = st.queued_frames
         r.encoded = st.encoded_frames
         r.committed_frames = st.committed_frames

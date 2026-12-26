@@ -7,10 +7,21 @@ namespace freemixd_main
 pub const VMIX_FILES_HELP: str = "  --vmix-files DIR               let the vMix functions Snapshot, SnapshotInput, ListExport and\n                                WriteDurationToRecordingLog write into this existing absolute folder\n                                outside every project. Clients name only the file; none is written over.\n                                Needs --vmix-listen or --vmix-http-listen\n"
 
 priv const VMIX_FILES_OPTION: str = "--vmix-files"
+
+pub const STILLS_HELP: str = "  --stills-dir DIR               write the lossless stills that operators take (freemix-cli remote HOST\n                                still NAME) into this existing absolute folder outside every project.\n                                With --vmix-files that folder takes them, and this option is not needed\n"
+priv const STILLS_OPTION: str = "--stills-dir"
 /// The durations of a year of shows fit in this.
 priv const MAX_DURATION_LOG_BYTES: u64 = 1_048_576
 
 pub struct StationFile { name: str, body: StationFileBody }
+
+priv fn still_target(name: str, body: freemix.server.KeptFileBody) -> str {
+    match body {
+        .Picture { input: .Some(id) } => "input:${id.value}:${name}",
+        .Picture { input: .None } => "program:${name}",
+        _ => name.clone(),
+    }
+}
 
 pub enum StationFileBody {
     Picture(freemix.types.RawVideo)
@@ -20,46 +31,51 @@ pub enum StationFileBody {
 
 priv fn vmix_files_error(message: str) -> freemix.daemon_arguments.ArgError { freemix.daemon_arguments.ArgError { message: message.clone() } }
 
-/// Takes `--vmix-files` out of `args`. Errors never repeat a value.
-pub fn take_vmix_files_option(args: Vec<str>) -> (Vec<str>, Option<str>) fails { freemix.daemon_arguments.ArgError } {
+/// Takes `--vmix-files` and `--stills-dir`, which name the same folder, out of `args`, and says whether it was the first.
+/// Errors never repeat a value.
+pub fn take_vmix_files_option(args: Vec<str>) -> (Vec<str>, Option<str>, bool) fails { freemix.daemon_arguments.ArgError } {
+    let vmix = false
     let rest: Vec<str> = []
     let folder: Option<str> = .None
     let at: u64 = 0
     while at < args.len() {
         let raw = args[at].clone()
         at += 1
-        let joined = raw.starts_with("${VMIX_FILES_OPTION}=")
-        if raw != VMIX_FILES_OPTION && !joined {
+        let eq = std.text.find(raw, "=") ?? raw.len()
+        let option = raw[0..eq].clone()
+        let joined = eq < raw.len()
+        if option != VMIX_FILES_OPTION && option != STILLS_OPTION {
             rest.push(raw)
             continue
         }
-        if folder.is_some() { fail vmix_files_error("duplicate option `--vmix-files`") }
+        if folder.is_some() { fail vmix_files_error("give `--vmix-files` or `--stills-dir`, once") }
+        if option == VMIX_FILES_OPTION { vmix = true }
         let value: str = ""
-        if joined { value = raw[VMIX_FILES_OPTION.len() + 1..].clone() }
+        if joined { value = raw[eq + 1..].clone() }
         else if at < args.len() && !args[at].starts_with("--") {
             value = args[at].clone()
             at += 1
         }
-        if !freemix.protocol.valid_import_path(value) { fail vmix_files_error("--vmix-files needs an absolute folder, and not the whole disk") }
+        if !freemix.protocol.valid_import_path(value) { fail vmix_files_error("${option} needs an absolute folder, and not the whole disk") }
         folder = .Some(value)
     }
-    (rest, folder)
+    (rest, folder, vmix)
 }
 
-pub fn check_vmix_files_option(folder: Option<str>, ports: freemix.session_io.Ports) fails { freemix.daemon_arguments.ArgError } {
-    if folder.is_some() && ports.vmix_tcp is .None && ports.vmix_http is .None {
+pub fn check_vmix_files_option(vmix: bool, ports: freemix.session_io.Ports) fails { freemix.daemon_arguments.ArgError } {
+    if vmix && ports.vmix_tcp is .None && ports.vmix_http is .None {
         fail vmix_files_error("--vmix-files requires --vmix-listen or --vmix-http-listen")
     }
 }
 
 /// The folder without links, or why it cannot be used.
 pub fn open_vmix_files(folder: str, project: str) -> Result<str, str> needs { std.sys.Fs } {
-    let real = std.sys.Fs.resolve(folder) catch { _ => return .Err("the folder of --vmix-files does not exist") }
-    let about = std.sys.Fs.stat(real) catch { _ => return .Err("--vmix-files names no folder") }
-    if about.kind != .Dir { return .Err("--vmix-files names no folder") }
+    let real = std.sys.Fs.resolve(folder) catch { _ => return .Err("the folder for files does not exist") }
+    let about = std.sys.Fs.stat(real) catch { _ => return .Err("the place for files is no folder") }
+    if about.kind != .Dir { return .Err("the place for files is no folder") }
     let root = std.sys.Fs.resolve(project) catch { _ => project.clone() }
     let inside = inside_project("${real}/x", root) catch { _ => true }
-    if inside { return .Err("the folder of --vmix-files is inside a project") }
+    if inside { return .Err("the folder for files is inside a project") }
     .Ok(real)
 }
 
@@ -84,6 +100,24 @@ priv fn append_line(path: str, line: str) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.write_durable(path, "${old}${line}\n", .Stable)).is_ok()
 }
 
+/// The same PNG with chunks that say how its numbers are meant: BT.709 primaries, the sRGB curve, whole range. A lossless
+/// recording says the same. Without them each program guesses.
+pub fn with_screen_colour(png: [u8]) -> Vec<u8> {
+    // The signature (8) and the header (25) come first; all of these must stand before the picture.
+    if png.len() < 33 { return png.to_vec() }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(png[0..33])
+    for (name, body) in [("cICP", [1u8, 13, 0, 1].to_vec()), ("sRGB", [0u8].to_vec()), ("gAMA", [0u8, 0, 177, 143].to_vec())] {
+        let part = std.bytes.of_str(name)
+        for b in body { part.push(b) }
+        out.push_u32_be(body.len().to_u32())
+        out.push_bytes(part.view_of())
+        out.push_u32_be(freemix.record.crc32(part))
+    }
+    out.push_bytes(png[33..])
+    std.bytes.Bytes.into_vec(move out)
+}
+
 /// On a worker, away from the show.
 priv fn write_station_file(folder: str, move file: StationFile, wall: std.time.Timestamp) -> bool needs { std.sys.Fs } {
     let name = file.name.clone()
@@ -92,7 +126,7 @@ priv fn write_station_file(folder: str, move file: StationFile, wall: std.time.T
             let d = frame.format.dims
             let picture = image.Image { w: d.width.to_u32(), h: d.height.to_u32(), pixels: move frame.data }
             let png = image.png_encode(picture) catch { _ => return false }
-            write_new_file(folder, name, png)
+            write_new_file(folder, name, with_screen_colour(png))
         }
         .Text(text) => write_new_file(folder, name, std.bytes.of_str(text)),
         .Line(text) => append_line("${folder}/${name}", "${std.time.format_rfc3339(wall)}\t${text}"),

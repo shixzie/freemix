@@ -61,6 +61,22 @@ test "recorder format: placements stay inside both pictures" (seed: u64, mut t: 
     }
 }
 
+test "recorder format: a lossless recording is whole RGB, in Matroska, in the size of the show" {
+    let spec = pic_spec(.None, .Ffv1)
+    spec.target = .File { path: "/tmp/a.mkv", container: .Mkv, wav: .None }
+    check_sink_spec(spec)?
+    let args = sink_args(spec, .None)?
+    let words = std.text.join(args, " ")
+    assert pic_after(args, "-vf") == "format=bgr0,setparams=range=pc:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=gbr"
+    assert words.contains("-c:v ffv1 -level 3") && words.contains("-slicecrc 1") && words.contains("-colorspace rgb ") && words.contains("-g 1 ") && !words.contains("-b:v")
+    let mp4 = spec.clone()
+    mp4.target = .File { path: "/tmp/a.mp4", container: .Mp4, wav: .None }
+    assert (try check_sink_spec(mp4)).is_err()
+    let small = spec.clone()
+    small.picture = .Some(SinkPicture { width: 1280, height: 720 })
+    assert (try check_sink_spec(small)).is_err()
+}
+
 test "recorder format: an unchanged size keeps the arguments of a plain one" {
     let plain = sink_args(pic_spec(.None, .X264), .None)?
     assert pic_after(plain, "-vf") ==

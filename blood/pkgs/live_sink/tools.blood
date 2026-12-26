@@ -189,6 +189,7 @@ priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
         srt: listed(muxers.text, "mpegts") && output_protocol(protocols.text, "srt")
         private_options: plain || preset_target
         preset_target
+        ffv1: listed(encoders.text, "ffv1")
         x265: listed(encoders.text, "libx265")
         hevc_videotoolbox: hardware.contains(SinkHardware { acceleration: .VideoToolbox, codec: .Hevc, ten: false })
         scaling: ["crop", "scale", "format", "pad", "setsar", "setparams"].to_vec().all { name => listed(filters, name) }

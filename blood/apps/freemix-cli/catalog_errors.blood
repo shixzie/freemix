@@ -7,6 +7,10 @@ priv fn cli_error_phrases() -> Vec<(str, str)> {
     [
         ("a camera place is PAN and TILT from -32768 to 32767 and ZOOM from 0 to 65535",
             "un lugar de cámara es PAN y TILT de -32768 a 32767 y ZOOM de 0 a 65535"),
+        ("a still needs a plain file name of at most 100 bytes, without a folder",
+            "una imagen fija necesita un nombre de archivo simple de 100 bytes como máximo, sin carpeta"),
+        ("a still takes no --key, --expect-revision or --repeat",
+            "una imagen fija no admite --key, --expect-revision ni --repeat"),
         ("a virtual input cannot replace an input; use input add ID NAME virtual:INPUT_ID",
             "una entrada virtual no puede reemplazar a otra; usa input add ID NAME virtual:INPUT_ID"),
         ("angles needs an event ID and INPUT,... in the order in which they play",

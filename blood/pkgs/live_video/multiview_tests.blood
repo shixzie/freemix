@@ -26,6 +26,7 @@ test "multiview: cells show live program, preview, input and mix, following a cu
     let show = test_show()
     let sources = [freemix.model.MultiviewSource.Program, .Preview, mv_input(3), .Mix(1)]
     let project = mv_project(mv_plain(sources))
+    project.safe_area_guides.title = false
     let cache = Cache.new()
     let expected: Vec<freemix.types.RawVideo> = []
     for bus in [Bus.Program, Bus.Preview, Bus.Input(freemix.switcher.input(3)), Bus.Program] {
@@ -185,6 +186,7 @@ test "multiview: cells of uneven grids share cached work and Metal agrees with t
     project.multiviews = [freemix.model.MultiviewSlot { slot: 2, definition: freemix.model.MultiviewDefinition {
         columns: 3, rows: 2, sources: [.Program, .Preview, mv_input(1), mv_input(2), mv_input(3), .Mix(1)]
     } }].to_vec()
+    project.safe_area_guides.title = false
     let plain = render_multiview(mut Cache.new(), show, project, sources, 2, .Multiview, 641, 361, .None, .None)?
     provide { freemix.metal.MetalCompositor.Unavailable } {
         let p = render_multiview_local(mut Cache.new(), show, project, sources, 2, .Multiview, 641, 361, .None, .None)?

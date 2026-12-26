@@ -2006,6 +2006,7 @@ pub enum ClientMessage {
     PtzControlRequest(PtzControlRequest)
     SnapshotRequest(SnapshotRequest)
     AutoKeyRequest(AutoKeyRequest)
+    StillRequest(StillRequest)
 }
 
 /// Server-to-client messages.
@@ -2082,6 +2083,7 @@ pub enum ServerMessage {
     PtzDesk(PtzDeskStatus)
     Error(ErrorMessage)
     AutoKey(AutoKeyMessage)
+    Still(StillMessage)
 }
 
 /// Transport-independent union of both directions.

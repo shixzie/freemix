@@ -62,7 +62,7 @@ priv struct ToolFacts { version: str, encoders: Vec<str>, found: Vec<str> }
 
 priv fn tool_facts(caps: freemix.live_sink.SinkCaps) -> str {
     let encoders: Vec<str> = []
-    for e in [freemix.live_sink.SinkEncoder.X264, .VideoToolbox, .X265, .HevcVideoToolbox] { if caps.has_encoder(e) { encoders.push(e.name()) } }
+    for e in [freemix.live_sink.SinkEncoder.X264, .VideoToolbox, .X265, .HevcVideoToolbox, .Ffv1] { if caps.has_encoder(e) { encoders.push(e.name()) } }
     for trial in caps.hardware {
         let name = trial.acceleration.encoder_name(trial.codec)
         if !encoders.contains(name) { encoders.push(name) }

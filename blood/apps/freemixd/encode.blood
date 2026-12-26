@@ -157,6 +157,24 @@ priv fn not_finalized(mut d: Destination, st: freemix.live_sink.SinkStatus, now_
     } else { output_failed(mut d, "the encoder did not finish the output", now_ms, .FfmpegExited) }
 }
 
+priv fn report_segment_end(mut d: Destination, st: freemix.live_sink.SinkStatus, take: u64, said: str, now_ms: u64) {
+    if st.phase == .Finished {
+        if st.unmet && d.spec.target is .Srt { mode: .Listener, .. } {
+            note_unmet(mut d)
+            return
+        }
+        d.status.finalized += 1
+        if d.recorder && d.take == take && st.encoded_frames > 0 { d.confirmed = true }
+    } else if peer_was_gone(d, st, said) {
+        note_peer_gone(mut d, st, take)
+    } else if !d.recorder && d.take == take && !d.latched && d.spec.target is .Srt { .. } | .Rtmp { .. } &&
+        st.phase is .Failed { reason } && reason is .Exited { .. } {
+        let failure = stream_failure(d, reason, said)
+        output_failed(mut d, failure.token(), now_ms, failure.code)
+        d.status.failure = .Some(failure)
+    } else { segment_failed(mut d, st, take, now_ms) }
+}
+
 priv fn finalizers(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Sinks } {
     let i = 0u64
     while i < d.finishing.len() {
@@ -175,7 +193,7 @@ priv fn finalizers(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Si
             },
             .Ok(st) => {
                 if d.recorder && d.handle is .None && i + 1 == d.finishing.len() { d.status.backup = st.storage_backup }
-                reap_written(mut d, handle, st.phase == .Finished)
+                let said = reap_written(mut d, handle, st.phase == .Finished)
                 d.status.encoded += st.encoded_frames
                 d.completed_frames += st.encoded_frames
                 d.status.muxed_bytes += st.output_bytes
@@ -185,11 +203,7 @@ priv fn finalizers(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Si
                 d.status.storage_switches += st.storage_switches
                 d.completed_switches += st.storage_switches
                 note_left(mut d, st, take)
-                if st.phase == .Finished {
-                    d.status.finalized += 1
-                    if d.recorder && d.take == take && st.encoded_frames > 0 { d.confirmed = true }
-                }
-                else { segment_failed(mut d, st, take, now_ms) }
+                report_segment_end(mut d, st, take, said, now_ms)
             },
             .Err(error) => {
                 settle_peak_file(mut d, handle, [])
@@ -278,7 +292,13 @@ priv fn refresh_encoder(mut d: Destination, now_ms: u64) needs { freemix.live_si
             d.attempts = 0
         },
         .Stalled => d.status.state = "congested",
-        .Failed { .. } => d.status.state = "failed",
+        // The disk can refuse a write before the child exits. Publish the reason with the first
+        // failed snapshot and preserve a restart requested while the old file is still closing.
+        // Only the final report knows how much of the file was saved.
+        .Failed { reason } => {
+            if d.recorder && !reason.by_encoder() { record_failed(mut d, reason, st.opened, now_ms) }
+            else { d.status.state = "failed" }
+        },
         .Draining | .Finished => d.status.state = "draining",
     }
 }
@@ -348,9 +368,6 @@ priv fn make_up(mut d: Destination, handle: freemix.live_sink.SinkHandle) needs 
     d.made_up = done
 }
 
-/// A recording may be this many files behind before it pauses.
-priv const LATE_FILES: u64 = 2
-
 priv fn push_pair(
     mut d: Destination, rgba: [u8], audio: [f32], now_ms: u64,
 ) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
@@ -361,7 +378,7 @@ priv fn push_pair(
     let .Some(handle) = d.handle else { return }
     make_up(mut d, handle)
     let sent = try freemix.live_sink.Sinks.push(handle, rgba, audio)
-    if d.recorder && sent is .Ok(.Dropped) && d.finishing.len() < LATE_FILES {
+    if d.recorder && sent is .Ok(.Dropped) && d.finishing.len() < freemix.live_sink.LATE_FILES {
         // Seconds behind and still losing ground. Let this file finish, and go on in the next one with
         // an encoder that needs half the time.
         finish_segment(mut d, now_ms)

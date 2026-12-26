@@ -1,0 +1,18 @@
+namespace freemix.live_sink
+
+// What every recording does when its encoder is late or dies: the file is cut where the disk has it, and the
+// recording goes on in the next one. The Program recorders and the cameras count and wait by the same rules.
+
+/// Files of one recording that may still be finishing while the next one is recorded.
+pub const LATE_FILES: u64 = 2
+
+/// Whether another file could do better than the one that failed. The disk would refuse that one too.
+pub fn SinkFailure.by_encoder(reason: SinkFailure) -> bool {
+    !(reason is .Exists | .NoPermission | .DiskFull | .DiskBehind | .Storage)
+}
+
+/// Frames a failed recording was given and does not have, beside those that the disk was too slow for.
+pub fn SinkStatus.cut_frames(st: SinkStatus) -> u64 { st.accepted_frames.saturating_sub(st.committed_frames + st.lost_frames) }
+
+/// How long to wait before the next file, after `again` files that failed soon after each other.
+pub fn late_wait_ms(again: u64) -> u64 { std.num.min<u64>(30_000, 1_000u64 << std.num.min<u64>(again, 5)) }

@@ -24,6 +24,10 @@ pub struct KeptFile {
     /// Without any folder.
     pub name: str
     pub body: KeptFileBody
+    pub native_still: bool = false
+    pub caller: Option<freemix.ingress.CallerContext> = .None
+    /// A repeated key must name the same picture source and file.
+    pub retry_key: Option<str> = .None
 }
 
 pub enum KeptFileBody {

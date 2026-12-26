@@ -23,6 +23,7 @@ priv struct DtState {
     drop_command: bool = false
     /// The same, for the next command only.
     drop_once: bool = false
+    still_key: Option<str> = .None
     /// The mark that each session brought.
     hellos: Vec<Option<freemix.protocol.ReceiptMark>> = []
     /// Queries after a command get no answer.
@@ -258,6 +259,21 @@ priv fn DtState.answer(mut s: DtState, line: str) -> str {
         .PluginRestartRequest(req) => pn_restart(mut s, req),
         .GuestLobby(req) => gt_lobby(mut s, req),
         .Talkback(req) => gt_talk(mut s, s.server(), req),
+        .StillRequest(req) => {
+            assert req.retry_key.is_some() && req.name == "Finish"
+            if s.drop_once {
+                s.still_key = req.retry_key.clone()
+                s.drop_once = false
+                s.ended = true
+                return ""
+            }
+            if s.still_key.is_some() {
+                assert req.retry_key == s.still_key && s.hellos[s.hellos.len() - 1].is_some()
+                let gone = freemix.ingress.receipt_gone(req.request_id, s.revision)
+                return (try freemix.client.encode_command_result_line(gone)).ok() ?? ""
+            }
+            dt_line(.Still(freemix.protocol.StillMessage { request_id: req.request_id.clone(), file: "Finish.png" }))
+        }
         .Command(_) if s.drop_once => {
             s.drop_once = false
             s.ended = true

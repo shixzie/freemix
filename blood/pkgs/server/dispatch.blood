@@ -374,6 +374,7 @@ pub fn dispatch_managed_line(
             refuse_unsupported(mut core, index, session_id, Option.None, now_ms)
         }
         .PagedPageRequest(request) => dispatch_paged_page(mut core, index, session_id, request, now_ms),
+        .StillRequest(request) => dispatch_still(mut core, index, session_id, request, now_ms),
         .SlideshowSlidesRequest(request) => dispatch_slides_page(mut core, index, session_id, request, now_ms),
         .ReplayStatusRequest(request) => {
             let page: Option<ReplayAsk> = if request.page is .Some(p) { .Some(.Events(p.clone())) } else { .None }

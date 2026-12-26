@@ -103,6 +103,7 @@ priv fn agent_answer_fields(path: str) -> str {
         "scripts.try" => "script:digits, trial:digits, showRevision:digits, state:text, issue:text?, message:text?, lines:[{at:digits, kind:text, text:text, verdict:text?, code:text?, reason:text?}], frames:digits, waits:int, instructions:digits, memory:digits",
         "scripts.wat" => "script:digits, sha256:text, bytes:digits, wat:text",
         "scripts.send" => "sha256:text, received:digits, manifest:text?",
+        "outputs.still" => "file:text",
         "outputs.routes" => "outputs:[{output:digits, name:text}], routes:[{slot:int, output:digits, source:text, overlays:text, audio:text}], displays:[{slot:text, source:text, scaling:text, showing:flag}], liveLan:{enabled:flag, source:text, maxViewers:int, pin:flag}",
         "devices.displays" => "canPresent:flag, error:text?, displays:[{id:text, name:text, x:int, y:int, mode:{width:int, height:int, refreshMillihertz:int}, modes:[{width:int, height:int, refreshMillihertz:int}], hdr:text}]",
         "diagnostics.get" => "uptimeMs:int, cpuPermille:int?, gpuPermille:int?, clients:int, clientLimit:int, alerts:int, sources:[{input:digits, kind:text, state:text, driftMppm:int, correctionMppm:int, bufferUs:int, resyncs:int, underruns:int, overruns:int, pictureDrops:int, pictureRepeats:int, restarts:int}]",

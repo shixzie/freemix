@@ -3,7 +3,7 @@ namespace freemixd_main
 // Size and codec of each program recorder. Both take the project's full-size
 // picture; every encoder scales its own copy, so neither depends on the other.
 
-pub const RECORDER_FORMAT_HELP: str = "  --record-size WxH              encode slot 1 at this size (default: the project's)\n  --record-size-2 WxH            encode slot 2 at this size\n  --record-fit fit|fill|stretch  with --record-size: black bars (default), crop or distort\n  --record-fit-2 MODE            the same for slot 2\n  --record-codec h264|hevc       slot 1 video codec (default h264)\n  --record-codec-2 CODEC         slot 2 video codec\n  --record-depth 8|10            slot 1 bits per sample; 10 needs --linear-video\n  --record-depth-2 8|10          the same for slot 2\n  --stream-depth 8|10            bits per sample of SRT and HLS streams\n"
+pub const RECORDER_FORMAT_HELP: str = "  --record-size WxH              encode slot 1 at this size (default: the project's)\n  --record-size-2 WxH            encode slot 2 at this size\n  --record-fit fit|fill|stretch  with --record-size: black bars (default), crop or distort\n  --record-fit-2 MODE            the same for slot 2\n  --record-codec h264|hevc|ffv1  slot 1 video codec (default h264); ffv1 loses nothing, needs a\n                                 .mkv file and takes 5 to 20 times the space\n  --record-codec-2 CODEC         slot 2 video codec\n  --record-depth 8|10            slot 1 bits per sample; 10 needs --linear-video\n  --record-depth-2 8|10          the same for slot 2\n  --stream-depth 8|10            bits per sample of SRT and HLS streams\n"
 
 /// What the operator asked of one slot. `None` was not asked.
 @derive(Copy, Eq, Show)
@@ -99,7 +99,8 @@ priv fn set_recorder_format(mut format: RecorderFormat, name: str, option: str, 
             format.codec = match value {
                 "h264" => .Some(.H264)
                 "hevc" => .Some(.Hevc)
-                _ => fail recorder_arg("${name} expects h264 or hevc")
+                "ffv1" => .Some(.Ffv1)
+                _ => fail recorder_arg("${name} expects h264, hevc or ffv1")
             }
         }
     }
@@ -161,6 +162,7 @@ priv fn apply_recorder_format(mut spec: freemix.live_sink.SinkSpec, id: u64, for
     color: freemix.types.ColorMetadata = freemix.types.BT709_LIMITED)
     fails { MediaError } {
     let format = formats.slot(id)
+    if video_toolbox && format.codec == .Some(.Ffv1) { fail destination_error(id, "FFV1 requires software encoding") }
     if format.codec is .Some(codec) { spec.encoder = freemix.live_sink.sink_encoder(codec, video_toolbox) }
     if format.size is .Some((width, height)) {
         spec.picture = .Some(freemix.live_sink.SinkPicture { width, height, fit: format.fit ?? .Fit })
@@ -188,10 +190,10 @@ priv fn recorder_format_status(spec: freemix.live_sink.SinkSpec) -> Option<Recor
     } else { "source" }
     .Some(RecorderFormatStatus {
         width, height, source_width: spec.width, source_height: spec.height, fit
-        codec: match spec.encoder.codec() { .H264 => "h264", .Hevc => "hevc" }
+        codec: match spec.encoder.codec() { .H264 => "h264", .Hevc => "hevc", .Ffv1 => "ffv1" }
         encoder: selected_encoder_name(spec)
         container: match container { .Mp4 => "mp4", .Mkv => "mkv" }
-        video_kbps: spec.video_kbps, audio_kbps: spec.audio_kbps, wav: wav.is_some()
+        video_kbps: if spec.encoder == .Ffv1 { 0 } else { spec.video_kbps }, audio_kbps: spec.audio_kbps, wav: wav.is_some()
         depth: if spec.deep.is_some() { .Some(10) } else { .None }
         color: if spec.deep is .Some(deep) { .Some(match deep { .Sdr => "sdr", .Hlg => "hlg", .Pq => "pq" }) } else { .None }
     })

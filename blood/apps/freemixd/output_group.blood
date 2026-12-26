@@ -16,7 +16,7 @@ priv fn output_ref(d: Destination) -> Option<freemix.engine.OutputRef> {
 /// A recorder does not wait for its late files, unless there are too many.
 priv fn retry_due(d: Destination, show: freemix.engine.ShowState) -> bool {
     let .Some(output) = output_ref(d) else { return false }
-    d.status.desired && d.handle.is_none() && d.finishing.len() < (if d.recorder { LATE_FILES } else { 1 }) && (d.latched || d.retry_at > 0) &&
+    d.status.desired && d.handle.is_none() && d.finishing.len() < (if d.recorder { freemix.live_sink.LATE_FILES } else { 1 }) && (d.latched || d.retry_at > 0) &&
         freemix.engine.output_retries(show, output) != d.retries_seen
 }
 

@@ -22,7 +22,7 @@ test "recorder format: options are per slot, strict and only for a granted recor
         assert rf_refusal(["--record-size", size.clone()]).contains("WIDTHxHEIGHT")
     }
     assert rf_refusal(["--record-size", "--record-wav"]).contains("missing value")
-    assert rf_refusal(["--record-codec=av1"]).contains("h264 or hevc")
+    assert rf_refusal(["--record-codec=av1"]).contains("h264, hevc or ffv1")
     assert rf_refusal(["--record-fit=zoom"]).contains("fit, fill or stretch")
     assert rf_refusal(["--record-codec", "h264", "--record-codec=hevc"]).contains("duplicate")
 
@@ -175,4 +175,15 @@ test "recorder format: one recorder's failure is reported and leaves the other r
             assert recorder_format_status(two.spec) is .Some(s) && s.codec == "hevc" && s.width == 64
         }
     }
+}
+
+test "still: FFV1 refuses legacy VideoToolbox and reports its software encoder" {
+    let spec = freemix.live_sink.SinkSpec {
+        target: .File { path: "/rec/show.mkv", container: .Mkv, wav: .None }, width: 128, height: 72, fps_num: 30, fps_den: 1
+    }
+    let formats = RecorderFormats { first: RecorderFormat { codec: .Some(.Ffv1) } }
+    assert (try apply_recorder_format(mut spec, 1, formats, true)).is_err()
+    apply_recorder_format(mut spec, 1, formats, false)?
+    let .Some(status) = recorder_format_status(spec) else { assert false; return }
+    assert status.encoder == "ffv1" && status.codec == "ffv1" && status.video_kbps == 0
 }

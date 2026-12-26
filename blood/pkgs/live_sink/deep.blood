@@ -34,6 +34,7 @@ priv fn raw_format(spec: SinkSpec) -> str { if spec.deep.is_some() { "p010le" } 
 
 /// The layout the encoder is given. VideoToolbox takes P010 itself.
 priv fn coded_format(spec: SinkSpec) -> str {
+    if spec.encoder == .Ffv1 { return "bgr0" }
     if spec.acceleration != .Software { return if spec.deep.is_some() { "p010le" } else { "nv12" } }
     if spec.deep is .None { return "yuv420p" }
     if spec.encoder == .HevcVideoToolbox { "p010le" } else { "yuv420p10le" }
@@ -66,7 +67,7 @@ pub fn SinkCaps.has_deep(caps: SinkCaps, e: SinkEncoder) -> bool {
         .X264 => caps.x264_ten
         .X265 => caps.x265_ten
         .HevcVideoToolbox => caps.hevc_videotoolbox_ten
-        .VideoToolbox => false
+        .VideoToolbox | .Ffv1 => false
     }
 }
 

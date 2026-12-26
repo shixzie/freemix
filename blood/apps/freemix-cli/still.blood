@@ -1,0 +1,57 @@
+namespace freemix_cli_main
+
+// A lossless still of Program, or of one input. It is written on the daemon's machine.
+
+pub const STILL_USAGE: str = "still NAME [input:ID]"
+
+priv fn parse_still(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args)?
+    if o.key.is_some() || o.expected.is_some() || o.repeat.is_some() { fail remote_usage("a still takes no --key, --expect-revision or --repeat") }
+    if o.words.len() < 2 || o.words.len() > 3 { fail remote_usage(STILL_USAGE) }
+    if !freemix.protocol.valid_still_name(o.words[1]) { fail remote_usage("a still needs a plain file name of at most 100 bytes, without a folder") }
+    let input: Option<u64> = .None
+    if o.words.len() == 3 {
+        if !o.words[2].starts_with("input:") { fail remote_usage(STILL_USAGE) }
+        input = .Some(remote_number(o.words[2][6..], "input", 1, MAX_ID)?)
+    }
+    RemoteInvocation {
+        endpoint: endpoint.clone(), action: .Still { name: o.words[1].clone(), input }, json: o.json, timeout_ms: o.timeout_ms,
+        expect_revision: .None, retry_key: .None,
+    }
+}
+
+priv fn still_help() -> str {
+    let out: str = "\nStills of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n  R ${STILL_USAGE}\n"
+    out.push("  A lossless PNG of Program, or of one input, in the folder that the daemon was given with --stills-dir. It needs\n")
+    out.push("  operator access. The reply confirms queuing and gives the requested name. The write can fail or the file may get a number.\n")
+    out
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StillReceipt { pub file: str }
+
+priv fn still_request(id: str, name: str, input: Option<u64>) -> freemix.protocol.ClientMessage {
+    let from: Option<freemix.protocol.WireInputId> = if input is .Some(n) { .Some(freemix.protocol.WireInputId { value: n }) } else { .None }
+    .StillRequest(freemix.protocol.StillRequest { request_id: id.clone(), name: name.clone(), input: from })
+}
+
+priv fn agent_still(args: std.json.Value, id: str) -> freemix.protocol.ClientMessage fails { AgentError } {
+    let name = agent_text(args, "name")?
+    if !freemix.protocol.valid_still_name(name) { fail agent_bad("name") }
+    still_request(id, name, if agent_has(args, "input") { .Some(agent_id(args, "input")?) } else { .None })
+}
+
+priv fn still_session(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, name: str, input: Option<u64>, snapshot: freemix.protocol.SnapshotMessage, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    if input is .Some(n) { desk_known(snapshot, freemix.protocol.WireInputId { value: n })? }
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(still_request(id, name, input)) catch { _ => fail CliFailure.domain("invalid page request") }
+    remote_write(fd, w, line, until)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.Still(answer)) && answer.request_id == id {
+            return if call.json { "${std.json.encode(StillReceipt { file: answer.file.clone() })}\n" } else { "queued: ${remote_clean(answer.file)}\n" }
+        }
+        desk_refusal(w, frame, id)?
+    }
+    fail remote_fault(w, "the daemon did not answer in time")
+}

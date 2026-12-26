@@ -1,0 +1,46 @@
+namespace freemix.protocol
+
+// A lossless still of what the show renders (SW-016). The daemon writes it into the folder that was
+// granted at launch. A client names the file, never a place.
+
+pub const MAX_STILL_NAME_BYTES: u64 = 100
+
+@derive(Eq, Show, std.Json)
+pub struct StillRequest {
+    pub request_id: str
+    /// Without a folder or an ending.
+    pub name: str
+    /// One input as it would be on air. Without it, Program.
+    @std.Json(omit_empty: true) pub input: Option<WireInputId> = .None
+    /// After a lost answer, send the same request with its key again: the daemon takes no second still.
+    @std.Json(omit_empty: true) pub retry_key: Option<str> = .None
+}
+
+/// The picture is taken. It is written next, with a number after the name if there is such a file.
+@derive(Eq, Show, std.Json)
+pub struct StillMessage {
+    pub request_id: str
+    pub file: str
+}
+
+pub fn valid_still_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_STILL_NAME_BYTES || name.starts_with(".") || name.trim() != name { return false }
+    // Bytes, because a letter of more than one is no reason to refuse.
+    for b in std.bytes.of_str(name) {
+        if b < 32 || b == 127 || b == '/' || b == '\\' || b == ':' { return false }
+    }
+    true
+}
+
+pub fn StillRequest.validate(r: StillRequest) -> () fails { WireError } {
+    validate_request_id(r.request_id)?
+    validate_retry_key(r.retry_key)?
+    if !valid_still_name(r.name) { fail WireError.OutOfBounds { field: "name", value: r.name.len(), maximum: MAX_STILL_NAME_BYTES } }
+}
+
+pub fn StillMessage.validate(m: StillMessage) -> () fails { WireError } {
+    validate_request_id(m.request_id)?
+    if !m.file.ends_with(".png") || !valid_still_name(m.file[0..m.file.len() - 4]) {
+        fail WireError.InvalidField { field: "file", value: "expected a plain PNG name" }
+    }
+}

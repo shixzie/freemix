@@ -26,7 +26,9 @@ be used with `--video-decoder`.
 streams including LiveLAN and HLS renditions, key/fill, live delay clips and
 replay exports. Direct packet copies bypass encoding. Choose the recording codec
 separately with `--record-codec`, `--record-codec-2` or `--record-iso-codec`
-(`h264` or `hevc`). Ten-bit H.264 requires software.
+(`h264` or `hevc`). Ten-bit H.264 requires software. For Program recording,
+`ffv1` requires MKV, 8-bit video at the show size and either `software`
+or `auto`. The encoder always runs on the CPU.
 
 `auto` selects a device that passed an FFmpeg encode trial for the requested
 codec and bit depth, using software if none passed. A named backend must work.

@@ -449,3 +449,47 @@ test "statistics: one sample keeps journal holds, a browser fault, sound availab
         } }
     }
 }
+
+test "still: a native folder does not grant vMix writes and queued retries cannot switch inputs" {
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlerts.Memory(.Delivered) } {
+        let plan = AlertLaunch { files: .Some("/rec"), stills_only: true }
+        provide { SentSender } { provide { StatisticsDesk.Live(plan, 7, []) } {
+            assert StatisticsDesk.takes_file(false).is_none()
+            assert StatisticsDesk.takes_file(true) == .Some(true)
+            let order = still_order(1, "k")
+            assert StatisticsDesk.keep_file(still_sample(), order).is_ok()
+            assert StatisticsDesk.keep_file(still_sample(), order).is_ok()
+            assert StatisticsDesk.kept_file(order) == .Some(.Ok(()))
+            order.body = .Picture { input: .Some(freemix.protocol.WireInputId { value: 1 }) }
+            assert StatisticsDesk.keep_file(still_sample(), order) == .Err(freemix.server.STILL_CONFLICT)
+        } }
+    }
+}
+
+priv fn still_sample() -> StationFile { StationFile { name: "end.png", body: .Text("test") } }
+
+priv fn still_order(n: u64, key: str, repeats: freemix.ingress.Repeats = .No) -> freemix.server.KeptFile {
+    let caller = freemix.ingress.CallerContext { principal_id: 1, session_id: 1, role: .Operator, request: n, repeats }
+    freemix.server.KeptFile { native_still: true, caller: .Some(caller), name: "end.png", body: .Picture { input: .None }, retry_key: .Some(key.clone()) }
+}
+
+test "still: receipt window returns the first queue answer after 63, refuses after 64 and on restart" {
+    let board = DeskBoard { began_ns: 0, pacer: freemix.daemon_statistics.ShowPacer.new(16_666_667), run: 1 }
+    let again = still_order(70, "0", .Since { project: 0, desk: 0 })
+    for i in 0..64 {
+        assert queue_file(mut board, still_sample(), still_order(i + 1, "${i}")).is_ok()
+        assert board.file.take().is_some()
+    }
+    assert queue_file(mut board, still_sample(), again).is_ok() && board.file.is_none()
+    let other = again.clone()
+    other.name = "other.png"
+    assert queue_file(mut board, still_sample(), other) == .Err(freemix.server.STILL_CONFLICT) && board.file.is_none()
+    assert queue_file(mut board, still_sample(), still_order(65, "64")).is_ok()
+    assert board.file.take().is_some()
+    for _ in 0..2 {
+        assert queue_file(mut board, still_sample(), again) == .Err(freemix.protocol.RECEIPT_GONE) && board.file.is_none()
+    }
+    assert queue_file(mut board, still_sample(), still_order(71, "new", .Since { project: 0, desk: 1 })).is_ok()
+    let fresh = DeskBoard { began_ns: 0, pacer: freemix.daemon_statistics.ShowPacer.new(16_666_667), run: 2 }
+    assert queue_file(mut fresh, still_sample(), still_order(1, "0", .Lost)) == .Err(freemix.protocol.RECEIPT_GONE) && fresh.file.is_none()
+}

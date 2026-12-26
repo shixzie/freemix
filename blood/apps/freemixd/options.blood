@@ -36,6 +36,7 @@ pub struct DaemonRuntimeOptions {
     vmix_role: VmixTcpRole = .Operator
     /// The folder that vMix functions write to.
     vmix_files: Option<str> = .None
+    stills_only: bool = false
     pub web: freemix.daemon_arguments.WebSettings
     pub keys: StaticDigests
     /// Which tokens were not given; see access_tokens.blood.
@@ -376,6 +377,7 @@ pub fn daemon_help_text() -> str {
     out.push("  --recover-to-checkpoint archives the old journal in journal/ before discarding\n")
     out.push("  uncheckpointed edits. It requires an existing, valid project manifest.\n")
     out.push(VMIX_ROLE_HELP)
+    out.push(STILLS_HELP)
     out.push(VMIX_FILES_HELP)
     out.push("\nChoose one HTTP listener with --port, --listen or --web-listen. Control TCP,\n")
     out.push("vMix TCP/HTTP and status listeners are optional on 127.0.0.1 (port 0 selects\n")
@@ -597,7 +599,7 @@ priv fn resolve_options_with_tokens(
     let (launch, rejoin) = freemix.daemon_arguments.take_rejoin_options(args)?
     let (launch, admissions) = take_admission_options(launch)?
     let (launch, vmix_role) = take_vmix_role_option(launch)?
-    let (launch, vmix_files) = take_vmix_files_option(launch)?
+    let (launch, vmix_files, vmix_folder) = take_vmix_files_option(launch)?
     let (controllers, osc) = take_osc_option(launch)?
     let (remaining, surface) = take_surface_option(controllers)?
     let (remaining, timecode_midi) = take_timecode_midi_option(remaining)?
@@ -639,7 +641,8 @@ priv fn resolve_options_with_tokens(
             options.osc_listen = osc
             check_vmix_role_option(vmix_role, options.sessions)?
             options.vmix_role = vmix_role ?? .Operator
-            check_vmix_files_option(vmix_files, options.sessions)?
+            check_vmix_files_option(vmix_folder, options.sessions)?
+            options.stills_only = !vmix_folder
             options.vmix_files = move vmix_files
             check_rejoin_option(rejoin, options)?
             options.rejoin = rejoin

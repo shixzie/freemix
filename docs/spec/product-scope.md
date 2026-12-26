@@ -149,9 +149,10 @@ must provide these cross-cutting behaviors:
 - UI loss must not interrupt media.
 - A source, encoder, plugin, or client failure is isolated when practical.
 - Recorders use fragmented/fault-tolerant containers or periodic finalization.
-- The project journal can restore the last acknowledged command sequence. The
-  journal is written on the thread that runs the show, so a disk that stalls also
-  stalls the picture. This is a known fault.
+- The project journal can restore the last acknowledged command sequence.
+  Normal appends and checkpoints run on a worker. Some control paths still
+  wait for the result on the show thread, so disk stalls can interrupt the
+  picture. See [known faults](../blood-architecture.md#71-known-faults).
 
 ### Portability
 

@@ -345,21 +345,30 @@ priv fn cell_frame(
 priv fn multiview_on(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], slot: u8, view: freemix.model.MultiviewView, width: u64, height: u64,
-    clock: Option<str>, audio: Option<MultiviewAudio>,
+    clock: Option<str>, audio: Option<MultiviewAudio>, operator: bool = false,
 ) -> MultiviewPicture needs { Raster, Bands } fails { MultiviewRenderError } {
     let plan = multiview_plan(project, slot, view, width, height)?
     // Refuse a bad clock or canvas here; only cell faults are isolated below.
     let c = try { canvas_now(show, project, width, height)? } catch { e => fail MultiviewRenderError.Video(e) }
     let .Some(main) = show.switcher.mix(1) else { fail MultiviewRenderError.Video(.MissingBus) }
     let (w, h) = cell_picture_size(plan, c.design)
+    let guides: Option<freemix.compositor.RenderPlan> = if operator && view == .Multiview {
+        monitor_guides(project.safe_area_guides, w, h)
+    } else { .None }
     let out = solid(c, 0, 0, 0, 255)
     let failures: Vec<MultiviewFailure> = []
     let diagnostics: Vec<freemix.titles.TitleDiagnostic> = []
     let shape_warnings: Vec<freemix.titles.TitleShapeWarning> = []
     for cell in plan.cells {
         let drawn = try cell_frame(mut cache, show, project, sources, cell.source, w, h)
-        match drawn {
-            .Ok(picture) => paint_cell(mut out.data, width, cell.cell, picture.data, w, h)
+        match move drawn {
+            .Ok(picture) => {
+                let image = move picture
+                if guides is .Some(lines) && (cell.source is .Program | .Preview) {
+                    freemix.compositor.draw_guide_outlines_band(lines, mut image.data, 0, h)
+                }
+                paint_cell(mut out.data, width, cell.cell, image.data, w, h)
+            }
             .Err(error) => failures.push(MultiviewFailure { source: model_source(cell.source), error })
         }
         keep_shape_warnings(mut shape_warnings, cache.shape_warnings)
@@ -399,17 +408,18 @@ pub fn render_multiview_banded(
     clock: Option<str>, audio: Option<MultiviewAudio>,
 ) -> MultiviewPicture needs { freemix.metal.MetalCompositor, Raster, Bands } fails { MultiviewRenderError } {
     provide { Raster.Accelerated } {
-        multiview_on(mut cache, show, project, sources, slot, view, width, height, clock, audio)?
+        multiview_on(mut cache, show, project, sources, slot, view, width, height, clock, audio, false)?
     }
 }
 
-/// The CPU reference for `render_multiview_local`, with no authority.
+/// Operator monitor subscription. Only this path draws project guides.
+/// Physical walls use render_multiview_local or render_multiview_banded.
 pub fn render_multiview(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], slot: u8, view: freemix.model.MultiviewView, width: u64, height: u64,
     clock: Option<str>, audio: Option<MultiviewAudio>,
 ) -> MultiviewPicture fails { MultiviewRenderError } {
     provide { Raster.Cpu, Bands.Inline } {
-        multiview_on(mut cache, show, project, sources, slot, view, width, height, clock, audio)?
+        multiview_on(mut cache, show, project, sources, slot, view, width, height, clock, audio, true)?
     }
 }

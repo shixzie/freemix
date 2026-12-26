@@ -10,7 +10,7 @@ priv const SESSION_SAVE_MS: u64 = 10_000
 
 @derive(Copy, Eq)
 priv enum SessionOrigin {
-    Iso { take: u64, lane: u64 }
+    Iso { take: u64, lane: u64, file: u64 = 0 }
     Recorder { slot: u64, handle: u64 }
 }
 
@@ -113,7 +113,7 @@ priv fn session_path(path: str) -> str needs { std.sys.Fs } { iso_real_path(path
 
 priv fn session_video(spec: freemix.live_sink.SinkSpec) -> freemix.record.SessionVideo {
     let (width, height) = spec.encoded_size()
-    let codec = match spec.encoder { .X264 | .VideoToolbox => "h264", .X265 | .HevcVideoToolbox => "hevc" }
+    let codec = match spec.encoder { .X264 | .VideoToolbox => "h264", .X265 | .HevcVideoToolbox => "hevc", .Ffv1 => "ffv1" }
     freemix.record.SessionVideo { codec, width, height }
 }
 
@@ -166,33 +166,43 @@ priv fn note_iso(mut desk: SessionDesk, mut log: freemix.record.SessionLog, iso:
     let .Some(group) = iso.group else { return }
     let rows = group.status()
     for i in 0..rows.len() {
-        let r = rows[i]
-        let origin = SessionOrigin.Iso { take: iso.take, lane: i }
-        if session_slot(desk, origin) is .None && r.ticks > 0 && iso.first is .Some(first) && i < iso.lanes.len() {
-            let lane = iso.lanes[i]
-            let name = "Input ${r.camera.input}"
-            if show.input_index(freemix.types.InputId { value: r.camera.input }) is .Some(k) { name = show.inputs[k].name.clone() }
-            let sound = "no sound"
-            if lane.sound is .Some(s) {
-                sound = "Input ${s.feed.input}"
-                if show.input_index(freemix.types.InputId { value: s.feed.input }) is .Some(k) { sound = show.inputs[k].name.clone() }
-            }
-            open_session_slot(mut desk, mut log, origin, .Iso { input: r.camera.input, name }, lane.spec, sound, first)
-        }
-        let .Some(k) = session_slot(desk, origin) else { continue }
-        if r.sink is .Some(sink) && sink.opened { show_session_slot(mut desk, mut log, k) }
-        if r.ticks > desk.slots[k].ticks {
-            log.note(desk.slots[k].take, iso.frame, r.gaps > desk.slots[k].gaps, r.silent > desk.slots[k].silent)
-            desk.slots[k].ticks = r.ticks
-            desk.slots[k].gaps = r.gaps
-            desk.slots[k].silent = r.silent
-        }
-        if r.end is .Some(end) && !desk.slots[k].closed {
-            desk.slots[k].closed = true
-            log.close(desk.slots[k].take, iso_reason(end))
-        }
+        if i >= iso.lanes.len() { continue }
+        for n in 0..rows[i].files.len() { note_iso_file(mut desk, mut log, iso, show, i, n, rows[i].camera.input, rows[i].files[n]) }
     }
 }
+
+priv fn note_iso_file(mut desk: SessionDesk, mut log: freemix.record.SessionLog, iso: IsoDesk, show: freemix.engine.ShowState,
+    i: u64, n: u64, input: u64, f: freemix.live_sink.IsoFile) needs { std.sys.Fs } {
+    let origin = SessionOrigin.Iso { take: iso.take, lane: i, file: n }
+    if session_slot(desk, origin) is .None && f.ticks > 0 && iso.first is .Some(first) {
+        let lane = iso.lanes[i]
+        let name = "Input ${input}"
+        if show.input_index(freemix.types.InputId { value: input }) is .Some(k) { name = show.inputs[k].name.clone() }
+        let sound = "no sound"
+        if lane.sound is .Some(s) {
+            sound = "Input ${s.feed.input}"
+            if show.input_index(freemix.types.InputId { value: s.feed.input }) is .Some(k) { sound = show.inputs[k].name.clone() }
+        }
+        let spec = lane.spec.clone()
+        spec.target = f.target.clone()
+        open_session_slot(mut desk, mut log, origin, .Iso { input, name }, spec, sound, if n == 0 { first } else { iso.frame })
+    }
+    let .Some(k) = session_slot(desk, origin) else { return }
+    if f.sink is .Some(sink) && sink.opened { show_session_slot(mut desk, mut log, k) }
+    if f.ticks > desk.slots[k].ticks {
+        log.note(desk.slots[k].take, iso.frame, f.gaps > desk.slots[k].gaps, f.silent > desk.slots[k].silent)
+        desk.slots[k].ticks = f.ticks
+        desk.slots[k].gaps = f.gaps
+        desk.slots[k].silent = f.silent
+    }
+    if f.end is .Some(end) && !desk.slots[k].closed {
+        desk.slots[k].closed = true
+        log.close(desk.slots[k].take, iso_file_reason(end))
+    }
+}
+
+/// As for the recorders: a file that another one follows is not the end of the recording.
+priv fn iso_file_reason(end: freemix.live_sink.IsoEnd) -> str { if end is .Overloaded { .. } { "next_file" } else { iso_reason(end) } }
 
 priv fn note_recorders(mut desk: SessionDesk, mut log: freemix.record.SessionLog, all: [Destination], frame: u64)
     needs { std.sys.Fs } {
@@ -250,12 +260,11 @@ priv fn note_session(mut live: MediaState, show: freemix.engine.ShowState, now_m
 /// Whether the slot's encoder is gone, and why it stopped taking frames.
 priv fn session_ended(slot: SessionSlot, iso: IsoDesk, all: [Destination]) -> (bool, Option<str>) {
     match slot.origin {
-        .Iso { take, lane } => {
+        .Iso { take, lane, file } => {
             if take != iso.take { return (true, Option.Some("stopped")) }
             let .Some(group) = iso.group else { return (true, Option.Some("stopped")) }
-            let rows = group.status()
-            let gone = lane >= rows.len() || rows[lane].phase == .Ended
-            (gone, if lane < rows.len() && rows[lane].end is .Some(end) { Option.Some(iso_reason(end)) } else { Option.None })
+            let (done, why) = group.file_end(lane, file)
+            (done, if why is .Some(end) { Option.Some(iso_file_reason(end)) } else { Option.None })
         },
         .Recorder { slot, handle } => {
             let d = all[slot]

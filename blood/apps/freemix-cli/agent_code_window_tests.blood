@@ -102,3 +102,16 @@ test "receipt window: a second resume after 1,024 intervening receipts still bri
     assert second.sent == first.sent && second.asked == 1 && second.made == later
     assert second.answer.contains("\"code\":\"outcome_unknown\"") && second.answer.contains("\"reason\":\"receipt_gone\"")
 }
+
+test "still: Code Mode sends a keyed order and cannot catch a missing receipt" {
+    let code = r#"const s = await tools.show.get({}); try { return (await tools.outputs.still({project:s.project, log:s.log, name:'Finish'})).file } catch(e) { return 'caught' }"#
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let result = agt_ok(agt_code(code, "record")?)?
+        assert agent_text(result, "result")? == "Finish.png"
+        DtDaemon.set(.DropOnce)
+        let error = agt_err(agt_code(code, "record")?, "outcome_unknown")?
+        assert agent_text(error, "reason")? == "receipt_gone"
+        let pending = error.get("pending")?
+        assert pending.len() == 1 && agent_text(pending.at(0)?, "path")? == "outputs.still"
+    }
+}

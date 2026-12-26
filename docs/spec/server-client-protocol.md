@@ -5447,6 +5447,17 @@ implementation).
 Protocol 2.201 is open: it collects the parts that missed 2.200 (Blood
 implementation). Each part adds its sentence here when it lands.
 
+- `StillRequest { request_id, name, input?, retry_key? }` asks for a lossless
+  PNG of Program, or of `input`, in the folder that the daemon was granted;
+  `Still { request_id, file }` acknowledges queuing with the requested name,
+  not a successful write or final path (a collision adds a number). Only native
+  operators or admins may ask. The last 64 keys in this daemon run bind the
+  requested name and source, including the distinction between Program and an input.
+  When `repeats_from` identifies an earlier attempt, a retained match returns
+  the original queue acknowledgement. A different target conflicts. If a
+  restart or eviction makes the outcome uncertain, the daemon returns
+  `outcome_unknown` without taking another still. A fresh session without
+  a retry mark can take another still after the key has been evicted.
 - Project and preset files are at schema 119. A file of another schema is
   refused with both numbers named, also when it holds a word that this version
   does not know.

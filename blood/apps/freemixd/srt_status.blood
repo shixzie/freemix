@@ -17,3 +17,26 @@ priv fn note_srt_queue(mut d: Destination) {
     link.queued_ms = (d.status.queued * 1000 * d.spec.fps_den / d.spec.fps_num).to_u32()
     d.status.srt = .Some(link)
 }
+
+/// Stopped before anybody had connected. That is no failure: nothing was sent, so nothing is missing.
+priv fn note_unmet(mut d: Destination) {
+    d.news.push("freemixd: ${d.status.kind} ${d.status.id}: stopped; no listener had connected, so nothing was sent")
+}
+
+/// Whether a stopped output could not finish because the other end had left. It is the same loss as one just before the
+/// stop, after which the output is off as well. A server that is there and does not take the rest is a failure.
+priv fn peer_was_gone(d: Destination, st: freemix.live_sink.SinkStatus, said: str) -> bool {
+    !d.recorder && !d.status.desired && d.spec.target is .Srt { mode: .Listener, .. } &&
+        st.encoded_frames > 0 && st.phase is .Failed { reason: .Exited { .. } } &&
+        stream_failure_code(said) == .Some(.ConnectionLost)
+}
+
+priv fn note_peer_gone(mut d: Destination, st: freemix.live_sink.SinkStatus, take: u64) {
+    let failure = freemix.protocol.OutputFailure.new(.ConnectionLost)
+    let left = st.accepted_frames.saturating_sub(st.encoded_frames)
+    d.news.push("freemixd: ${d.status.kind} ${d.status.id}: stopped; the other end had already left, and ${left} pictures or more did not reach it")
+    // A stream that was started again has a state of its own.
+    if d.take != take || d.status.desired { return }
+    d.status.fault = .Some(failure.token())
+    d.status.failure = .Some(failure)
+}

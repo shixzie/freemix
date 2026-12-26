@@ -493,6 +493,8 @@ priv fn sample_messages() -> Vec<WireMessage> {
         page: 1,
         thumbnail: false,
     })))
+    out.push(WireMessage.Client(.StillRequest(StillRequest { request_id: "req-s1", name: "Finish", input: .Some(id1()) })))
+    out.push(WireMessage.Client(.StillRequest(StillRequest { request_id: "req-s2", name: "Finish" })))
     out.push(WireMessage.Client(ClientMessage.SlideshowSlidesRequest(
         SlideshowSlidesRequest {
             request_id: "req-10",
@@ -662,6 +664,7 @@ priv fn sample_messages() -> Vec<WireMessage> {
         page: 2,
         content: .Unavailable,
     })))
+    out.push(WireMessage.Server(.Still(StillMessage { request_id: "req-s1", file: "Finish.png" })))
     out.push(WireMessage.Server(ServerMessage.SlideshowSlides(SlideshowSlidesMessage {
         request_id: "req-19",
         input: id1(),

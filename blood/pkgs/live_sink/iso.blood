@@ -3,6 +3,10 @@ namespace freemix.live_sink
 /// Audio channels one offered block may interleave.
 pub const ISO_MAX_CHANNELS: u64 = 16
 
+/// Bound the file history copied by status, even for a take that never stops.
+/// Each camera gets an equal share; skipped names do not consume it.
+priv const ISO_FILE_LIMIT: u64 = freemix.record.MAX_SESSION_TAKES / freemix.record.MAX_ISO_TAPS
+
 /// One acquisition of an input. A replaced input has another generation and
 /// needs its own grant, so it can never continue the old camera's file.
 @derive(Copy, Eq, Show)
@@ -53,12 +57,13 @@ pub enum IsoError {
 pub enum IsoEnd {
     Stopped
     Revoked
-    /// The queue was full. The file ends before `tick` instead of silently losing a frame.
+    /// Only of a file: the encoder fell behind, and the lane went on in the next file at `tick`.
     Overloaded { tick: u64 }
     ClockBroken { tick: u64 }
     /// Neither granted directory had `need` bytes. `free` is the best measurement.
     NoSpace { free: Option<u64>, need: u64 }
     NotOpened { error: SinkError }
+    FileLimit
     Failed { reason: SinkFailure }
     Encoder { error: SinkError }
 }
@@ -75,6 +80,8 @@ pub enum IsoOffer {
     NotGranted
     /// This lane already has the current tick, or no tick is open.
     NoTick
+    /// The lane has no file at the moment. The tick is counted as missing.
+    Missed
     /// This lane has just stopped or had already stopped; see its status.
     Ended
 }
@@ -84,7 +91,7 @@ pub struct IsoStatus {
     pub camera: IsoFeed
     pub phase: IsoPhase
     pub end: Option<IsoEnd>
-    /// Every tick given to this lane is in a finalized file. A lane that
+    /// Every tick given to this lane is in finalized files. A lane that
     /// stopped early can still be complete up to that point.
     pub complete: bool
     /// Group tick of the first frame: the common zero for aligning the files.
@@ -94,30 +101,70 @@ pub struct IsoStatus {
     pub gaps: u64
     /// Ticks recorded as silence although a sound feed was granted.
     pub silent: u64
-    /// The encoder's last known state; `.None` if it never opened.
+    /// The newest encoder's last known state, with what all of them wrote; `.None` if none ever opened.
     pub sink: Option<SinkStatus>
-    /// Known once the lane has ended.
+    /// Known once a file has ended.
     pub outputs: Vec<str>
+    /// Ticks that no file has, because an encoder was too slow or died.
+    pub missing: u64 = 0
+    /// The lane is on and waits to open its next file.
+    pub waiting: bool = false
+    /// The newest file is whole, whatever happened to those before.
+    pub tail_whole: bool = false
+    pub files: Vec<IsoFile> = []
+}
+
+/// One file of a lane. Its frame `n` is group tick `first + n`.
+@derive(Eq, Show)
+pub struct IsoFile {
+    /// 1 for the file the lane began with.
+    pub number: u64
+    pub target: SinkTarget
+    pub first: u64
+    pub end: Option<IsoEnd> = .None
+    /// Its encoder is gone.
+    pub done: bool = false
+    pub ticks: u64 = 0
+    pub gaps: u64 = 0
+    pub silent: u64 = 0
+    pub sink: Option<SinkStatus> = .None
+    pub outputs: Vec<str> = []
+}
+
+/// A file that lacks its end, for the log.
+@derive(Copy, Eq, Show)
+pub struct IsoCut {
+    pub input: u64
+    pub reason: SinkFailure
+    pub missing: u64
+    pub goes_on: bool
 }
 
 priv struct IsoRow {
     camera: IsoFeed
     sound: Option<IsoSound>
+    spec: SinkSpec
     muted: bool = false
     frame_bytes: u64
-    handle: Option<SinkHandle> = .None
+    /// Every file of the lane, and the encoders of those that are not done.
+    files: Vec<IsoFile> = []
+    handles: Vec<(u64, SinkHandle)> = []
     end: Option<IsoEnd> = .None
     fed: bool = false
-    ticks: u64 = 0
-    gaps: u64 = 0
-    silent: u64 = 0
-    sink: Option<SinkStatus> = .None
-    outputs: Vec<str> = []
+    /// An encoder of this lane has worked, so another one may.
+    proven: bool = false
+    missing: u64 = 0
+    /// No new file before this tick, and how many failed soon after each other.
+    wait: Option<u64> = .None
+    again: u64 = 0
 }
 
 /// Up to eight camera recordings on one clock. Every recording lane receives
 /// exactly one frame and one equal audio block per tick, so frame `n` of every
-/// file is group tick `first_tick + n`.
+/// file is that file's first tick plus `n`.
+///
+/// A lane whose encoder falls behind or dies goes on in another file, `cam-next002.mp4`
+/// after `cam.mp4`, with an encoder that needs less time. What is lost is counted.
 ///
 /// Once per master frame: `begin`, `offer` each camera, `end_tick`, the
 /// owner's usual `Sinks.pump`, then `poll`. The group never pumps or sleeps.
@@ -133,6 +180,11 @@ pub struct IsoGroup {
     tick: u64 = 0
     samples: u64 = 0
     open: bool = false
+    /// The session timecode of this tick, for a file that begins in it.
+    pub timecode: Option<u64> = .None
+    /// Raw video all encoders may hold while late ones finish beside the next.
+    room: u64 = 0
+    cuts: Vec<IsoCut> = []
     stopping: bool = false
     black: Vec<u8> = []
     stereo: Vec<f32> = []
@@ -218,7 +270,71 @@ priv fn iso_open(lane: IsoLane, seconds: u64, promised: u64) -> SinkHandle needs
 }
 
 priv fn iso_row(lane: IsoLane) -> IsoRow {
-    IsoRow { camera: lane.camera, sound: lane.sound, frame_bytes: lane.spec.width * lane.spec.height * 4 }
+    IsoRow { camera: lane.camera, sound: lane.sound, spec: lane.spec.clone(), frame_bytes: lane.spec.width * lane.spec.height * 4 }
+}
+
+/// A name of its own: takes append `-NNN` and the files of a changed disk `-partNNN`.
+priv fn iso_part(target: SinkTarget, number: u64) -> SinkTarget {
+    let .File { path, container, wav } = target else { return target.clone() }
+    if number == 1 || path.len() <= 4 { return target.clone() }
+    let stem = "${path[0..path.len() - 4]}-next${freemix.record.zero_padded(number, 3)}"
+    .File { path: "${stem}${path[path.len() - 4..]}", container, wav: if wav is .Some(_) { .Some("${stem}.wav") } else { .None } }
+}
+
+priv fn iso_ticks(r: IsoRow, ms: u64) -> u64 { std.num.max<u64>(1, ms * r.spec.fps_num / r.spec.fps_den / 1_000) }
+
+priv fn iso_begin_file(mut r: IsoRow, number: u64, target: SinkTarget, handle: SinkHandle, tick: u64) {
+    r.files.push(IsoFile { number, target: target.clone(), first: tick })
+    r.handles.push((r.files.len() - 1, handle))
+    r.wait = .None
+}
+
+/// The file that takes ticks now, and its encoder.
+priv fn iso_current(r: IsoRow) -> Option<(u64, SinkHandle)> {
+    if r.handles.is_empty() { return .None }
+    let last = r.handles[r.handles.len() - 1]
+    if last.0 + 1 == r.files.len() && r.files[last.0].end is .None { .Some(last) } else { .None }
+}
+
+/// What the encoder's queue and its spare pictures may hold.
+priv fn iso_held(r: IsoRow) -> u64 { r.frame_bytes * (r.spec.queue_frames + 2) }
+
+/// Whether the group's raw video leaves room for one more encoder of `r`.
+priv fn iso_room(g: IsoGroup) -> u64 {
+    let used = 0u64
+    for r in g.rows { used += iso_held(r) * r.handles.len() }
+    g.room.saturating_sub(used)
+}
+
+/// Opens the lane's next file, or says when to look again.
+priv fn iso_next(mut r: IsoRow, tick: u64, room: u64, timecode: Option<u64>) -> bool needs { Sinks } {
+    if r.files.len() >= ISO_FILE_LIMIT {
+        r.end = .Some(.FileLimit)
+        return false
+    }
+    if tick < (r.wait ?? 0) { return false }
+    r.wait = .Some(tick + iso_ticks(r, 250))
+    if r.handles.len() >= LATE_FILES || room < iso_held(r) { return false }
+    let number = if r.files.is_empty() { 1 } else { r.files[r.files.len() - 1].number + 1 }
+    let spec = r.spec.clone()
+    if timecode is .Some(_) { spec.timecode = timecode }
+    // A name may be taken by a file that somebody else put there.
+    for n in number..number + 8 {
+        spec.target = iso_part(r.spec.target, n)
+        match (try Sinks.open(spec)) {
+            .Ok(handle) => {
+                iso_begin_file(mut r, n, spec.target, handle, tick)
+                return true
+            },
+            .Err(.Exists { .. }) if n < number + 7 => (),
+            .Err(.TooManySinks) => return false,
+            .Err(error) => {
+                r.end = .Some(.NotOpened { error })
+                return false
+            },
+        }
+    }
+    false
 }
 
 /// Opens every lane before the first tick. An invalid group opens nothing.
@@ -226,13 +342,13 @@ priv fn iso_row(lane: IsoLane) -> IsoRow {
 /// already ended in `status`, and the others record. Launching may block.
 pub fn IsoGroup.start(lanes: [IsoLane], limits: IsoLimits) -> IsoGroup needs { Sinks, Volume } fails { IsoError } {
     check_iso_lanes(lanes, limits)?
-    let g = IsoGroup { num: lanes[0].spec.fps_num, den: lanes[0].spec.fps_den }
+    let g = IsoGroup { num: lanes[0].spec.fps_num, den: lanes[0].spec.fps_den, room: 2 * limits.picture_bytes }
     let promised = 0u64
     for lane in lanes {
         let row = iso_row(lane)
         match (try iso_open(lane, limits.admit_seconds, promised)) {
             .Ok(handle) => {
-                row.handle = .Some(handle)
+                iso_begin_file(mut row, 1, lane.spec.target, handle, 0)
                 promised = promised.saturating_add(iso_space(lane.spec, limits.admit_seconds))
             },
             .Err(end) => row.end = .Some(end),
@@ -242,53 +358,113 @@ pub fn IsoGroup.start(lanes: [IsoLane], limits: IsoLimits) -> IsoGroup needs { S
     move g
 }
 
-/// The first reason wins. A lane without a frame has nothing to finalize.
+/// Ends the file that takes ticks now. One without a frame has nothing to finalize.
+priv fn iso_end_file(mut r: IsoRow, end: IsoEnd) needs { Sinks } {
+    let .Some((i, handle)) = iso_current(r) else { return }
+    r.files[i].end = .Some(end.clone())
+    if r.files[i].ticks > 0 && (try Sinks.stop(handle)).is_ok() { return }
+    if (try Sinks.abort(handle)) is .Err(error) {
+        // No safe continuation. Keep the handle: only its report can tell
+        // how much was saved and how many frames the cut must count.
+        r.files[i].end = .Some(.Encoder { error: error.clone() })
+        if r.end is .None | .Some(.Stopped) { r.end = .Some(.Encoder { error }) }
+    }
+}
+
+/// The first reason wins.
 priv fn iso_end(mut r: IsoRow, end: IsoEnd) needs { Sinks } {
     if r.end is .Some(_) { return }
     r.end = .Some(end.clone())
-    let .Some(handle) = r.handle else { return }
-    if r.ticks == 0 || (try Sinks.stop(handle)).is_err() { let _ = try Sinks.abort(handle) }
+    iso_end_file(mut r, end)
 }
 
-priv fn iso_poll(mut r: IsoRow) needs { Sinks } {
-    let .Some(handle) = r.handle else { return }
-    let st = Sinks.status(handle) catch {
-        error => {
-            r.handle = .None
-            if r.end is .None { r.end = .Some(.Encoder { error }) }
-            return
+/// A file has failed. The lane goes on if another encoder could do better.
+priv fn iso_failed(mut r: IsoRow, i: u64, st: SinkStatus, reason: SinkFailure, tick: u64, stopping: bool, mut cuts: Vec<IsoCut>) {
+    let own = r.files[i].end is .None
+    if own { r.files[i].end = .Some(.Failed { reason }) }
+    if own && r.end is .None {
+        if !stopping && r.proven && reason.by_encoder() {
+            if r.files[i].ticks >= iso_ticks(r, 60_000) { r.again = 0 }
+            r.wait = .Some(tick + iso_ticks(r, late_wait_ms(r.again)))
+            r.again += 1
+            if reason is .Stalled { r.spec.quick = true }
+        } else { r.end = .Some(.Failed { reason }) }
+    }
+    // The writer of a slow disk still works on the rest. A lane that never recorded lacks nothing.
+    if reason == .DiskBehind || r.files[i].ticks == 0 { return }
+    let gone = st.cut_frames()
+    r.missing += gone
+    cuts.push(IsoCut { input: r.camera.input, reason, missing: gone, goes_on: r.end is .None })
+}
+
+priv fn iso_poll(mut r: IsoRow, tick: u64, stopping: bool, mut cuts: Vec<IsoCut>) needs { Sinks } {
+    let k = 0u64
+    while k < r.handles.len() {
+        let (i, handle) = r.handles[k]
+        let st = Sinks.status(handle) catch {
+            error => {
+                r.files[i].done = true
+                if r.files[i].end is .None {
+                    r.files[i].end = .Some(.Encoder { error: error.clone() })
+                    if r.end is .None { r.end = .Some(.Encoder { error }) }
+                }
+                let _ = r.handles.try_remove(k)
+                continue
+            }
+        }
+        r.files[i].sink = .Some(st)
+        if st.encoded_frames > 0 { r.proven = true }
+        if !st.ended {
+            k += 1
+            continue
+        }
+        let .Ok(report) = (try Sinks.reap(handle)) else {
+            k += 1
+            continue
+        }
+        r.files[i].sink = .Some(report.status)
+        r.files[i].outputs = report.outputs.clone()
+        r.files[i].done = true
+        let _ = r.handles.try_remove(k)
+        if report.status.phase is .Failed { reason } { iso_failed(mut r, i, report.status, reason, tick, stopping, mut cuts) }
+        else if r.files[i].end is .None {
+            r.files[i].end = .Some(.Stopped)
+            if r.end is .None { r.end = .Some(.Stopped) }
         }
     }
-    r.sink = .Some(st)
-    if r.end is .None {
-        if st.phase is .Failed { reason } { r.end = .Some(.Failed { reason }) }
-        else if st.ended { r.end = .Some(.Stopped) }
-    }
-    if !st.ended { return }
-    if (try Sinks.reap(handle)) is .Ok(report) {
-        r.sink = .Some(report.status)
-        r.outputs = report.outputs.clone()
-        r.handle = .None
-    }
 }
 
-/// Gives the lane this tick, or ends it at the previous one.
-priv fn iso_push(mut r: IsoRow, rgba: [u8], stereo: [f32], tick: u64) -> bool needs { Sinks } {
+/// Gives the lane this tick, in its next file if the encoder of this one is too far behind.
+priv fn iso_push(mut r: IsoRow, rgba: [u8], stereo: [f32], tick: u64, room: u64, timecode: Option<u64>) -> IsoOffer needs { Sinks } {
     r.fed = true
-    let .Some(handle) = r.handle else { return false }
-    match (try Sinks.push(handle, rgba, stereo)) {
-        .Ok(.Queued | .Repeated) => {
-            r.ticks += 1
-            return true
-        },
-        .Ok(.Dropped) => iso_end(mut r, .Overloaded { tick }),
-        .Ok(.Ended) => {
-            iso_poll(mut r)
-            iso_end(mut r, .Stopped)
-        },
-        .Err(error) => iso_end(mut r, .Encoder { error: error.clone() }),
+    if r.end is .Some(_) { return .Ended }
+    for _ in 0..2 {
+        if iso_current(r) is .None && !iso_next(mut r, tick, room, timecode) { break }
+        let .Some((i, handle)) = iso_current(r) else { break }
+        match (try Sinks.push(handle, rgba, stereo)) {
+            .Ok(.Queued | .Repeated) => {
+                // The first file is opened before the clock runs.
+                if r.files[i].ticks == 0 { r.files[i].first = tick }
+                r.files[i].ticks += 1
+                return .Queued
+            },
+            // Seconds behind and still losing ground. What it has is finished beside the next file.
+            .Ok(.Dropped) => {
+                iso_end_file(mut r, .Overloaded { tick })
+                if r.end is .Some(_) { break }
+                r.spec.quick = true
+            },
+            // `poll` learns why.
+            .Ok(.Ended) => break,
+            .Err(error) => {
+                iso_end(mut r, .Encoder { error: error.clone() })
+                break
+            },
+        }
     }
-    false
+    // This tick was due. Later ticks no longer belong to a terminated lane.
+    r.missing += 1
+    if r.end is .Some(_) { .Ended } else { .Missed }
 }
 
 priv fn iso_silence(mut out: Vec<f32>, frames: u64) {
@@ -347,6 +523,7 @@ pub fn IsoGroup.begin(mut g: IsoGroup, tick: u64, samples: u64) needs { Sinks } 
 pub fn IsoGroup.offer(
     mut g: IsoGroup, camera: IsoFeed, rgba: [u8], heard: Option<IsoFeed>, block: [f32], channels: u64,
 ) -> IsoOffer needs { Sinks } {
+    let room = iso_room(g)
     for r in mut g.rows {
         if r.camera != camera { continue }
         if r.end is .Some(_) { return .Ended }
@@ -356,17 +533,21 @@ pub fn IsoGroup.offer(
             heard_it = iso_map(mut g.stereo, block, channels, g.samples, sound)
         } else { iso_silence(mut g.stereo, g.samples) }
         let seen = rgba.len() == r.frame_bytes
-        let queued = if seen { iso_push(mut r, rgba, g.stereo.view_of(), g.tick) } else {
+        let pushed = if seen { iso_push(mut r, rgba, g.stereo.view_of(), g.tick, room, g.timecode) } else {
             iso_black(mut g.black, r.frame_bytes)
-            iso_push(mut r, g.black.view_of()[0..r.frame_bytes], g.stereo.view_of(), g.tick)
+            iso_push(mut r, g.black.view_of()[0..r.frame_bytes], g.stereo.view_of(), g.tick, room, g.timecode)
         }
-        if !queued { return .Ended }
-        if r.sound is .Some(_) && !heard_it { r.silent += 1 }
-        if seen { return .Queued }
-        r.gaps += 1
-        return .Gap
+        if pushed != .Queued { return pushed }
+        iso_note(mut r, !seen, r.sound is .Some(_) && !heard_it)
+        return if seen { .Queued } else { .Gap }
     }
     .NotGranted
+}
+
+priv fn iso_note(mut r: IsoRow, gap: bool, silent: bool) {
+    let i = r.files.len() - 1
+    if gap { r.files[i].gaps += 1 }
+    if silent { r.files[i].silent += 1 }
 }
 
 /// Lanes nobody offered get black and silence, so one lost camera cannot
@@ -375,12 +556,13 @@ pub fn IsoGroup.end_tick(mut g: IsoGroup) needs { Sinks } {
     if !g.open { return }
     g.open = false
     iso_silence(mut g.stereo, g.samples)
-    for r in mut g.rows {
-        if r.end is .Some(_) || r.fed { continue }
-        iso_black(mut g.black, r.frame_bytes)
-        if iso_push(mut r, g.black.view_of()[0..r.frame_bytes], g.stereo.view_of(), g.tick) {
-            r.gaps += 1
-            if r.sound is .Some(_) { r.silent += 1 }
+    for i in 0..g.rows.len() {
+        if g.rows[i].end is .Some(_) || g.rows[i].fed { continue }
+        let room = iso_room(g)
+        let bytes = g.rows[i].frame_bytes
+        iso_black(mut g.black, bytes)
+        if iso_push(mut g.rows[i], g.black.view_of()[0..bytes], g.stereo.view_of(), g.tick, room, g.timecode) == .Queued {
+            iso_note(mut g.rows[i], true, g.rows[i].sound is .Some(_))
         }
     }
 }
@@ -396,7 +578,7 @@ pub fn IsoGroup.revoke(mut g: IsoGroup, input: u64) needs { Sinks } {
 
 /// Collects failures and finished files after `Sinks.pump`.
 pub fn IsoGroup.poll(mut g: IsoGroup) needs { Sinks } {
-    for r in mut g.rows { iso_poll(mut r) }
+    for r in mut g.rows { iso_poll(mut r, g.tick, g.stopping, mut g.cuts) }
     if g.finished() {
         g.black = []
         g.stereo = []
@@ -416,26 +598,79 @@ pub fn IsoGroup.abort(mut g: IsoGroup) needs { Sinks } {
     g.open = false
     g.stopping = true
     for r in mut g.rows {
-        if r.handle is .Some(handle) { let _ = try Sinks.abort(handle) }
+        for row in r.handles { let _ = try Sinks.abort(row.1) }
+        // One that waited for its next file has no encoder to say so.
+        if r.handles.is_empty() && r.end is .None { r.end = .Some(.Stopped) }
     }
     g.poll()
 }
 
-/// No lane owns an encoder any more.
-pub fn IsoGroup.finished(g: IsoGroup) -> bool { g.rows.all { r => r.handle is .None } }
+/// No lane owns an encoder any more, nor waits for another.
+pub fn IsoGroup.finished(g: IsoGroup) -> bool { g.rows.all { r => r.handles.is_empty() && r.end is .Some(_) } }
+
+/// The pump needs only the lane count, not copies of all previous files.
+pub fn IsoGroup.recording_count(g: IsoGroup) -> u64 {
+    let count = 0u64
+    for r in g.rows { if r.end is .None { count += 1 } }
+    count
+}
+
+/// The manifest checks each unsettled file separately, once per tick.
+pub fn IsoGroup.file_end(g: IsoGroup, lane: u64, file: u64) -> (bool, Option<IsoEnd>) {
+    if lane >= g.rows.len() || file >= g.rows[lane].files.len() { return (true, Option.None) }
+    let f = g.rows[lane].files[file]
+    (f.done, f.end.clone())
+}
+
+/// The files that lack their end since the last call.
+pub fn IsoGroup.take_cuts(mut g: IsoGroup) -> Vec<IsoCut> { std.mem.take(mut g.cuts) }
+
+priv fn iso_whole(f: IsoFile) -> bool {
+    f.done && f.ticks > 0 && f.sink is .Some(st) && st.phase == .Finished && st.accepted_frames == f.ticks
+}
+
+/// The newest encoder's state with the totals of all.
+priv fn iso_total(files: Vec<IsoFile>) -> Option<SinkStatus> {
+    let out: Option<SinkStatus> = .None
+    for f in files {
+        let .Some(st) = f.sink else { continue }
+        if out is .Some(before) {
+            st.encoded_frames += before.encoded_frames
+            st.accepted_frames += before.accepted_frames
+            st.accepted_samples += before.accepted_samples
+            st.committed_frames += before.committed_frames
+            st.output_bytes += before.output_bytes
+            st.storage_switches += before.storage_switches
+            st.unsynced_frames += before.unsynced_frames
+            st.lost_frames += before.lost_frames
+            st.opened = st.opened || before.opened
+        }
+        out = .Some(st)
+    }
+    out
+}
 
 /// In the order given to `start`.
 pub fn IsoGroup.status(g: IsoGroup) -> Vec<IsoStatus> {
     let out: Vec<IsoStatus> = []
     for r in g.rows {
-        let phase: IsoPhase = if r.handle is .None { .Ended } else if r.end is .Some(_) { .Draining } else { .Recording }
-        let complete = phase == .Ended && r.ticks > 0 && r.sink is .Some(st) && st.phase == .Finished &&
-            st.accepted_frames == r.ticks
-        out.push(IsoStatus {
-            camera: r.camera, phase, end: r.end.clone(), complete,
-            first_tick: if r.ticks > 0 { g.first } else { .None }, ticks: r.ticks, gaps: r.gaps, silent: r.silent,
-            sink: r.sink, outputs: r.outputs.clone(),
-        })
+        let phase: IsoPhase = if r.end is .None { .Recording } else if r.handles.is_empty() { .Ended } else { .Draining }
+        let row = IsoStatus {
+            camera: r.camera, phase, end: r.end.clone(), complete: false, first_tick: .None, ticks: 0, gaps: 0, silent: 0,
+            sink: iso_total(r.files), outputs: [], missing: r.missing, waiting: r.end is .None && iso_current(r) is .None, files: r.files.clone(),
+        }
+        let whole = r.missing == 0
+        for f in r.files {
+            row.ticks += f.ticks
+            row.gaps += f.gaps
+            row.silent += f.silent
+            for path in f.outputs { row.outputs.push(path.clone()) }
+            row.tail_whole = iso_whole(f)
+            if !row.tail_whole { whole = false }
+        }
+        if row.ticks > 0 { row.first_tick = g.first }
+        row.complete = phase == .Ended && row.ticks > 0 && whole
+        out.push(move row)
     }
     out
 }

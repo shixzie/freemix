@@ -427,3 +427,133 @@ test "a child that stops reading repeats pictures, shows a stall and is killed" 
         }
     }
 }
+
+priv fn srt_listener(port: u64) -> SinkSpec {
+    spec_for(.Srt { host: "127.0.0.1", port, mode: .Listener, latency_ms: 100, stream_id: .None, passphrase: .None })
+}
+
+priv fn stopping_sink(target: SinkTarget) -> Sink {
+    let s = bl_sink(30, 1, 2)
+    s.listener = is_listener(target)
+    s.stopping = true
+    s.closing = true
+    s.accepted = 4
+    move s
+}
+
+test "stop scope: caller and RTMP startup exits remain failures during stop" {
+    let caller: SinkTarget = .Srt { host: "127.0.0.1", port: 9000, mode: .Caller, latency_ms: 100, stream_id: .None, passphrase: .None }
+    let rtmp: SinkTarget = .Rtmp { url: "rtmp://live.test/app", key: SinkSecret.new("key"), ca_file: .None }
+    for target in [caller, rtmp] {
+        let s = stopping_sink(target)
+        assert !s.listener
+        settle_exit(mut s, .Code { code: 146 })
+        assert !s.unmet && s.failure is .Some(.Exited { exit: .Code { code: 146 } })
+    }
+}
+
+test "stop scope: the listener must have been signalled without a prior startup error" {
+    let target = srt_listener(9000).target
+    let s = stopping_sink(target)
+    settle_exit(mut s, .Code { code: 1 })
+    assert !s.unmet && s.failure is .Some(.Exited { .. })
+    let raced = stopping_sink(target)
+    raced.idle_stop = true
+    settle_exit(mut raced, .Code { code: 255 })
+    assert !raced.unmet && raced.failure is .Some(.Exited { .. })
+    let error = stopping_sink(target)
+    error.idle_stop = true
+    observe_idle_stop(mut error, .Terminating, 10)
+    settle_exit(mut error, .Signal { number: 15 })
+    assert !error.unmet && error.failure is .Some(.Exited { .. })
+    let idle = stopping_sink(target)
+    idle.idle_stop = true
+    observe_idle_stop(mut idle, .Terminating, 0)
+    settle_exit(mut idle, .Code { code: 255 })
+    assert idle.unmet && idle.failure.is_none()
+    let bad = stopping_sink(target)
+    bad.idle_stop = true
+    observe_idle_stop(mut bad, .Terminating, 0)
+    settle_exit(mut bad, .Code { code: 146 })
+    assert !bad.unmet && bad.failure is .Some(.Exited { .. })
+}
+
+test "stop scope: late progress, incomplete drain and drain timeout are never idle stops" {
+    let target = srt_listener(9000).target
+    let s = stopping_sink(target)
+    s.idle_stop = true
+    observe_idle_stop(mut s, .Terminating, 0)
+    s.met = true
+    settle_exit(mut s, .Signal { number: 15 })
+    assert !s.unmet && s.failure is .Some(.Exited { .. })
+    let short = stopping_sink(target)
+    short.met = true
+    settle_exit(mut short, .Code { code: 0 })
+    assert !short.unmet && short.failure == .Some(.Incomplete)
+    let slow = stopping_sink(target)
+    slow.failure = .Some(.DrainTimeout)
+    settle_exit(mut slow, .Signal { number: 9 })
+    assert !slow.unmet && slow.failure == .Some(.DrainTimeout)
+}
+
+test "stop scope: drain gives only the idle listener a short stop and keeps the ordinary deadline" {
+    provide { BlChild } {
+        let idle = stopping_sink(srt_listener(9000).target)
+        idle.closing = false
+        idle.drain_ns = 15_000_000_000
+        idle.deadline = idle.drain_ns
+        drain_child(mut idle, 0)?
+        assert idle.closing && !idle.idle_stop
+        drain_child(mut idle, PEER_LEAST_NS)?
+        assert idle.idle_stop && !idle.unmet && idle.failure.is_none()
+        let active = stopping_sink(srt_listener(9000).target)
+        active.met = true
+        active.drain_ns = 15_000_000_000
+        active.deadline = active.drain_ns
+        drain_child(mut active, PEER_LEAST_NS)?
+        assert !active.idle_stop && active.failure.is_none()
+        drain_child(mut active, 15_000_000_000)?
+        assert active.failure == .Some(.DrainTimeout)
+    }
+}
+
+test "srt: a listener that nobody called ends soon after its stop, and that is no failure" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() || !Sinks.probe()?.srt { return }
+        let h = Sinks.open(srt_listener(19461))?
+        for n in 0..5 { let _ = send(h, n, 1)? }
+        let asked = std.sys.Clock.now()
+        Sinks.stop(h)?
+        let report = finish(h)?
+        let took = (std.sys.Clock.now() - asked) / 1_000_000
+        assert report.status.phase == .Finished
+        assert took < 6_000
+        assert report.status.unmet && report.status.encoded_frames == 0
+    } } }
+}
+
+test "srt: a listener with a caller sends all it has after its stop" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() || !Sinks.probe()?.srt { return }
+        let h = Sinks.open(srt_listener(19462))?
+        let caller = freemix.process.Processes.start(freemix.process.ProcSpec {
+            program: "ffmpeg"
+            args: ["-nostdin", "-loglevel", "error", "-i", "srt://127.0.0.1:19462?mode=caller&transtype=live&connect_timeout=15000", "-c", "copy", "-f", "null", "-"].to_vec()
+        })?
+        for n in 0..60 { let _ = send(h, n, 1)? }
+        let deadline = std.sys.Clock.now() + 20_000_000_000
+        while std.sys.Clock.now() < deadline {
+            let st = Sinks.status(h)?
+            if st.encoded_frames > 0 || st.ended { break }
+            Sinks.pump(5000)?
+            if freemix.process.Processes.poll_once(caller)?.phase is .Exited { .. } { break }
+            let _ = freemix.process.Processes.wait(caller, false, 5)?
+        }
+        assert Sinks.status(h)?.encoded_frames > 0
+        Sinks.stop(h)?
+        let report = finish(h)?
+        let _ = try freemix.process.Processes.abort(caller)
+        assert report.status.phase == .Finished
+        assert !report.status.unmet && report.status.encoded_frames == report.status.accepted_frames
+    } } }
+}

@@ -4,11 +4,6 @@ namespace freemixd_main
 // disk has it, and the take goes on in the next one for as long as the show wants it. Only the disk, or an
 // encoder that never wrote anything, can end a take.
 
-/// Whether another file could do better than the one that failed.
-priv fn encoder_fault(reason: freemix.live_sink.SinkFailure) -> bool {
-    !(reason is .Exists | .NoPermission | .DiskFull | .DiskBehind | .Storage)
-}
-
 /// Why an output has no whole file, for the operator: the code and the words of the log.
 priv fn unfinished_why(recorder: bool, reason: freemix.live_sink.SinkFailure) -> (freemix.protocol.OutputFailure, str) {
     let failure = failure_for(reason)
@@ -34,6 +29,10 @@ priv fn unfinished_why(recorder: bool, reason: freemix.live_sink.SinkFailure) ->
     (failure, words.clone())
 }
 
+priv fn cut_line(who: str, take: u64, failure: freemix.protocol.OutputFailure, gone: u64, goes_on: bool, words: str) -> str {
+    "FREEMIXD_${who}\ttake=${take}\treason=${failure.token()}\tmissing_frames=${gone}\tgoes_on=${goes_on}\twords=${words}"
+}
+
 /// Counts what a file that failed was given and does not have, and says it once.
 priv fn note_cut(mut d: Destination, st: freemix.live_sink.SinkStatus, take: u64, reason: freemix.live_sink.SinkFailure) {
     // Its writer still works on the rest, which is reported by itself.
@@ -41,14 +40,14 @@ priv fn note_cut(mut d: Destination, st: freemix.live_sink.SinkStatus, take: u64
         d.unfinished = true
         return
     }
-    let gone = st.accepted_frames.saturating_sub(st.committed_frames + st.lost_frames)
+    let gone = st.cut_frames()
     let (failure, words) = unfinished_why(true, reason)
     d.status.cut += gone
     if take == d.take {
         d.status.missing += gone
         d.status.cut_by = .Some(failure)
     }
-    d.news.push("FREEMIXD_RECORDER_CUT\tv=1\tslot=${d.status.id}\ttake=${take}\treason=${failure.token()}\tmissing_frames=${gone}\tgoes_on=${d.status.desired && !d.latched}\twords=${words}")
+    d.news.push(cut_line("RECORDER_CUT\tv=1\tslot=${d.status.id}", take, failure, gone, d.status.desired && !d.latched, words))
 }
 
 /// A file that was being finished has failed.
@@ -62,7 +61,7 @@ priv fn segment_failed(mut d: Destination, st: freemix.live_sink.SinkStatus, tak
 /// The encoder of the file that is being recorded is gone.
 priv fn recorder_ended(mut d: Destination, st: freemix.live_sink.SinkStatus, reason: freemix.live_sink.SinkFailure, now_ms: u64) {
     note_cut(mut d, st, d.take, reason)
-    if d.status.desired && !d.latched && d.confirmed && encoder_fault(reason) { go_on_later(mut d, reason, now_ms) }
+    if d.status.desired && !d.latched && d.confirmed && reason.by_encoder() { go_on_later(mut d, reason, now_ms) }
     else { record_failed(mut d, reason, st.opened || d.status.generation > 1 && d.confirmed, now_ms) }
 }
 
@@ -82,8 +81,8 @@ priv fn missing_ticks(rows: Vec<DestinationStatus>) -> u64 {
 priv fn go_on_later(mut d: Destination, reason: freemix.live_sink.SinkFailure, now_ms: u64) {
     let (failure, words) = unfinished_why(true, reason)
     if d.segment_count >= 60 * d.spec.fps_num / d.spec.fps_den { d.again = 0 }
-    let wait = std.num.min<u64>(30_000, 1_000u64 << d.again)
-    d.again = std.num.min<u64>(5, d.again + 1)
+    let wait = freemix.live_sink.late_wait_ms(d.again)
+    d.again += 1
     if reason is .Stalled | .DrainTimeout { d.spec.quick = true }
     d.status.fault = .Some(words)
     d.status.failure = .Some(failure)
@@ -109,7 +108,7 @@ priv const PAUSE_LOOK_MS: u64 = 250
 /// Whether a paused recording still waits.
 priv fn pause_holds(mut d: Destination, now_ms: u64) -> bool {
     if !d.paused { return false }
-    if d.finishing.len() >= LATE_FILES {
+    if d.finishing.len() >= freemix.live_sink.LATE_FILES {
         d.retry_at = now_ms + PAUSE_LOOK_MS
         return true
     }

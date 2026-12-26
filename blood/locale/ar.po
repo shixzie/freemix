@@ -9637,6 +9637,26 @@ msgctxt "web.db3f2a06d62d"
 msgid "The highest true peak that goes to the codec: -20 to 0 dBTP. -1 is usual."
 msgstr "أعلى ذروة حقيقية تصل إلى الترميز: من ‎-20 إلى 0 dBTP. المعتاد ‎-1."
 
+msgctxt "cli.156eb7d2843d"
+msgid "Stills of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):"
+msgstr "صور ثابتة من خادم قيد التشغيل (R = freemix-cli remote <127.0.0.1:PORT>):"
+
+msgctxt "cli.0ab11448acbf"
+msgid "A lossless PNG of Program, or of one input, in the folder that the daemon was given with --stills-dir. It needs"
+msgstr "صورة PNG بلا فقد من البرنامج، أو من مدخل واحد، في المجلد الذي أُعطي للخادم بالخيار --stills-dir. تتطلب"
+
+msgctxt "cli.106ce647ba17"
+msgid "operator access. The reply confirms queuing and gives the requested name. The write can fail or the file may get a number."
+msgstr "صلاحية مشغّل. يؤكد الرد إدراج الطلب في قائمة الانتظار ويعرض الاسم المطلوب. قد تفشل الكتابة أو يُضاف رقم إلى اسم الملف."
+
+msgctxt "cli.67b5c221b3f8"
+msgid "a still takes no --key, --expect-revision or --repeat"
+msgstr "لا تقبل الصورة الثابتة --key أو --expect-revision أو --repeat"
+
+msgctxt "cli.11a8d6d1e345"
+msgid "a still needs a plain file name of at most 100 bytes, without a folder"
+msgstr "تحتاج الصورة الثابتة إلى اسم ملف بسيط لا يتجاوز 100 بايت، من دون مجلد"
+
 msgctxt "web.09bee1c4c201"
 msgid "The kind of output that gets a ceiling of its own."
 msgstr "نوع المخرج الذي يحصل على سقف خاص به."

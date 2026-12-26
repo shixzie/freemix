@@ -40,8 +40,8 @@ priv fn iso_place(path: str) -> IsoPlace {
     IsoPlace { dir: iso_fold(freemix.persistence.path_parent(path)), stem: iso_fold(stem) }
 }
 
-/// Segments, takes and failover parts all append `-NNN` or `-partNNN` to a
-/// stem, so a name that continues another with a dash could meet it later.
+/// Segments, takes, failover parts and the files after a late encoder all append
+/// `-NNN`, `-partNNN` or `-nextNNN` to a stem, so a name that continues another with a dash could meet it later.
 priv fn iso_names_meet(a: str, b: str) -> bool {
     a == b || a.starts_with("${b}-") || b.starts_with("${a}-")
 }

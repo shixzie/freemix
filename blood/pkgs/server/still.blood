@@ -1,0 +1,45 @@
+namespace freemix.server
+
+pub const STILL_CONFLICT: str = "this key was used for another file or input"
+
+priv fn still_unknown(mut core: ServerCore, index: u64, session: u64, id: str, now_ms: u64) -> SubmitReport {
+    let answer = freemix.ingress.receipt_gone(id, core.sessions[index].current_revision)
+    let _ = enqueue_command_result_at(mut core, index, answer, now_ms)
+    dispatch_report(core, session, .Handled, true)
+}
+
+/// Why this session may not take a still, as code and words.
+priv fn still_refusal(core: ServerCore, index: u64) -> Option<(str, str)> {
+    let .Some(caller) = desk_caller(core, index) else { return .Some(("session_invalid", "no caller")) }
+    if caller.web || !caller.role.allows_transition() {
+        return .Some(("permission_denied", "a still needs an operator, and not in a browser"))
+    }
+    .None
+}
+
+/// Like the vMix function Snapshot: for those who run the show, and not from a browser, because the
+/// file stays on the daemon's machine.
+priv fn dispatch_still(mut core: ServerCore, index: u64, session: u64, request: freemix.protocol.StillRequest, now_ms: u64) -> SubmitReport
+    needs { ProductionHost } {
+    let refused = still_refusal(core, index)
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) { return dispatch_report(core, session, outcome, false) }
+    if refused is .Some((code, why)) { return media_refusal(mut core, index, session, id, code, why, now_ms) }
+    let caller = desk_caller(core, index)
+    if caller is .Some(who) && (who.repeats is .Lost || (!(who.repeats is .No) && request.retry_key.is_none())) {
+        return still_unknown(mut core, index, session, id, now_ms)
+    }
+    let file: str = "${request.name}.png"
+    match ProductionHost.keep_file(KeptFile { native_still: true, caller, name: file.clone(), body: .Picture { input: request.input }, retry_key: request.retry_key.clone() }) {
+        .Some(.Ok(_)) => {
+            if enqueue_server_message_at(mut core, index, .Still(freemix.protocol.StillMessage { request_id: id.clone(), file }), now_ms) is .InvalidMessage {
+                return media_refusal(mut core, index, session, id, "internal", "invalid still answer", now_ms)
+            }
+        },
+        .Some(.Err(why)) if why == freemix.protocol.RECEIPT_GONE => return still_unknown(mut core, index, session, id, now_ms),
+        .Some(.Err(why)) if why == STILL_CONFLICT => return media_refusal(mut core, index, session, id, "conflict", why, now_ms),
+        .Some(.Err(why)) => return media_refusal(mut core, index, session, id, "unavailable", why, now_ms),
+        .None => return media_refusal(mut core, index, session, id, "unsupported", "the daemon was given no folder for stills (--stills-dir)", now_ms),
+    }
+    dispatch_report(core, session, .Handled, true)
+}

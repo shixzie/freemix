@@ -373,7 +373,9 @@ def everything():
           "%s %s %s" % (tap_mtx.keys, tap_call.keys, tap_out.keys))
     for t in (5, 6, 7):
         show.ask("/api/stream/stop", {"target": t})
-    show.wait("every output stops", 40, lambda: all(show.output(t)["state"] in ("off", "stopped") for t in (5, 6, 7)))
+    if not show.wait("every output stops", 40, lambda: all(show.output(t)["state"] in ("off", "stopped") for t in (5, 6, 7))):
+        for t in (5, 6, 7):
+            print("       output %d: %s" % (t, {k: v for k, v in show.output(t).items() if k in ("state", "desired", "fault", "failure", "reconnects", "finalized", "queued", "encoded")}))
     watch.on = False
     watch.join()
     check("no secret in arguments or environment of any child", not watch.leaks and len(watch.seen) >= 12, "%d FFmpegs in %d looks" % (len(watch.seen), watch.looks))

@@ -164,12 +164,13 @@ supported library versions, process fallback and crash implications.
 
 - The default path is 8-bit RGBA. `--linear-video` asks for linear light in floating point.
   Both are drawn on the CPU.
-- On a Mac, `freemixd` still chooses `freemix.metal` when a device is there, except with
-  `--sim`. That has never been run on a Mac.
-- The plan is one Vulkan compute implementation for all systems, in a process of its own
-  named `freemix-gpu` ([GPU and rendering](spec/gpu-and-rendering.md)). That program does
-  not exist. `freemix.vulkan` has two shaders, an invert and a 3D LUT, and only
-  `freemix-gpu-probe` uses it.
+- On a Mac, `freemixd` can select `freemix.metal` with native media. The compositor
+  passed native tests on an Apple M5. A full Mac show still needs verification.
+- `freemix-gpu-probe` compares the Vulkan compositor against CPU output. The separate
+  `freemix-gpu` process accepts a limited two-layer RGBA scene from a test rig. On
+  Linux the rig shares picture buffers with the worker; on macOS it copies pixels
+  through pipes. The daemon does not dispatch live frames to this worker yet.
+  See [the hardware checks](../blood/CERTIFICATION.md#isolated-vulkan-helper).
 - `freemix.gpu` is a simulated device from an earlier design. No program uses it.
 
 ### 3.4 Operators and agents
@@ -275,7 +276,13 @@ Slow work has workers of its own: images, titles, LUTs, grade previews, imports,
 files, and the files of recordings. For recordings the show thread cuts FFmpeg's output
 into whole fragments and hands them to four disk workers (`record_desk.blood`). A disk that
 falls more than 10 seconds or 128 MiB behind loses whole fragments, and the manifest says
-so. **The journal is still written on the show thread.**
+so.
+
+One journal worker handles normal appends and checkpoints. The show can keep
+rendering the last committed state while a draft awaits its receipt. A writer
+job can include up to four commands, each written and synced separately.
+Recovery after a failed write, imports and the final save at shutdown can
+still wait for disk on the show thread.
 
 ### 5.4 Simulated and real
 
@@ -330,13 +337,15 @@ This is apart from `freemix.wasm`, an interpreter that runs the scripts of a sho
 
 ### 7.1 Known faults
 
-These were known when the tree was frozen (commit `4ed56e06`). One is fixed since and no
-longer listed: Fade to Black ran backwards in 8-bit shows.
+This list starts from the review of `4ed56e06`. The 8-bit Fade to Black
+direction has since been corrected.
 
 - 4:2:0 pictures are sited at the centre and carry no label. Colour is about half a pixel
   off in H.264 streams and files.
-- A disk that stalls under the project stalls the picture, because the journal is written on
-  the show thread. 193 and 95 ms were measured.
+- Some callers still wait on the show thread for a journal result. With two seconds
+  of disk stalls every five seconds, the gap between pictures reached 315 ms and
+  64 to 77 of 160 vMix functions were refused per run. One outcome was unknown.
+  See OR-003 in the [coverage matrix](../blood/coverage.md).
 - The true-peak meter always runs, also when nobody reads it.
 - `status`, and every local command that opens a project, takes 17.5 ms where it took
   3.4 ms, with four inputs.

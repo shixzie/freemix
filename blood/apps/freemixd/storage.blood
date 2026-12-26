@@ -91,7 +91,10 @@ priv fn can_switch_volume(slot: Destination) -> bool needs { freemix.live_sink.V
 }
 
 priv fn recording_bps(slot: Destination) -> u64 {
-    let kbps = slot.spec.video_kbps + slot.spec.audio_kbps
+    // Nobody knows what a lossless picture will take, but not more than its raw bytes.
+    let s = slot.spec
+    let video = if s.encoder == .Ffv1 { s.width * s.height * 24 / 1000 * s.fps_num / s.fps_den } else { s.video_kbps }
+    let kbps = video + s.audio_kbps
     if slot.spec.target is .File { wav: .Some(_), .. } { kbps += 2304 }
     if slot.spec.tracks is .Some(tracks) { kbps += tracks.kbps(slot.spec.audio_kbps) }
     kbps * 1000
@@ -190,7 +193,13 @@ priv fn sample_playlist(mut slot: Destination, now_ms: u64) needs { std.sys.Fs }
     }
 }
 
+priv fn report_iso_cuts(mut desk: IsoDesk) needs { std.sys.Stdio } {
+    for line in desk.news { std.sys.Stdio.eprintln(line) }
+    desk.news.clear()
+}
+
 priv fn report_all_unfinished(mut live: MediaState) needs { std.sys.Stdio } {
+    report_iso_cuts(mut live.iso)
     for slot in mut live.destinations {
         report_unfinished(mut slot)
         report_cuts(mut slot)
@@ -212,6 +221,7 @@ priv fn report_unfinished(mut slot: Destination) needs { std.sys.Stdio } {
 priv fn monitor_storage(mut live: MediaState, now_ms: u64)
     needs { freemix.live_sink.Volume, freemix.live_sink.Sinks, std.sys.Stdio, std.sys.Fs } {
     let due = now_ms >= live.disk.next_ms
+    report_iso_cuts(mut live.iso)
     let minimum: Option<u64> = .None
     for slot in mut live.destinations {
         let switched = slot.recorder && slot.observed_backup != slot.status.backup

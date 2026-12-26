@@ -2,6 +2,8 @@
 each file tells which part of the show it holds and whether its sound belongs to its pictures."""
 import glob, json, os, re, signal, subprocess, sys, time, urllib.request
 
+CAMERA = 3  # the third row of `last` and `stem` in the case of a camera
+
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
 from delay_kit import coded, movie_bundle
@@ -17,13 +19,18 @@ class Daemon(show.Daemon):
         with urllib.request.urlopen(q, timeout=10) as r:
             return [d for d in json.load(r)["destinations"] if d["kind"] == "recorder"]
 
-    def encoders(self):
+    def camera(self):
+        q = urllib.request.Request("http://127.0.0.1:%d/api/media/status" % self.http, headers={"Authorization": "Bearer " + OPERATOR})
+        with urllib.request.urlopen(q, timeout=10) as r:
+            return json.load(r)["iso"]["lanes"][0]
+
+    def encoders(self, word=b"libx264"):
         """The recorders' FFmpeg processes, oldest first."""
         out = []
         for pid in subprocess.run(["pgrep", "-P", str(self.p.pid)], capture_output=True, text=True).stdout.split():
             try:
                 with open("/proc/%s/cmdline" % pid, "rb") as f:
-                    if b"libx264" in f.read():
+                    if word in f.read():
                         out.append(int(pid))
             except OSError:
                 pass
@@ -112,7 +119,8 @@ def judge(name, d, slot, log, quiet=True):
         if not quiet and path == files[-1]:
             check("%s: %s: enough beeps after the load to judge" % (name, own), len(apart) >= 5, len(apart))
     holes = [b[0] - a[0] - a[1] for a, b in zip(parts, parts[1:])]
-    told = [int(n) for n in re.findall(r"FREEMIXD_RECORDER_CUT\tv=1\tslot=%d\t.*?missing_frames=(\d+)" % slot, log)]
+    who = "ISO_CUT\tv=1\tinput=%d" % MOVIE if slot == CAMERA else "RECORDER_CUT\tv=1\tslot=%d" % slot
+    told = [int(n) for n in re.findall("FREEMIXD_" + who + r"\t.*?missing_frames=(\d+)", log)]
     note("%s: holes between the files %s, the daemon tells %s, missing %s, repeated %s" % (name, holes, told, row.get("missing", 0), row["repeated"]))
     return parts, holes, told
 
@@ -166,6 +174,54 @@ def stopped():
     check("the reasons are true", re.findall(r"FREEMIXD_RECORDER_CUT.*reason=([a-z_]+)", log) == ["fell_behind", "ffmpeg_exited"], re.findall(r"FREEMIXD_RECORDER_CUT.*", log))
     judge_other = judge("the other recorder", d, 3 - slot, log)
     check("the other recorder made one whole file", len(judge_other[0]) == 1 and not judge_other[2], judge_other[0])
+
+
+def camera():
+    """The same for the recording of one camera beside Program: its encoder is stopped, then the next one killed."""
+    port, = show.ports(1)
+    movie = WORK + "/movie.mp4"
+    if not os.path.exists(movie):
+        coded(MOVIE, FRAMES, movie)
+    link = {"NetworkStream": {"config": {"url": "srt://127.0.0.1:%d" % port, "mode": "Listener", "reconnect_attempts": 200, "reconnect_delay_ms": 200, "jitter_ms": 120}}}
+    show.BUNDLE = movie_bundle("camera", link, None, MOVIE, (640, 360))
+    path = WORK + "/cam.mp4"
+    # The rate is only there to tell its encoder from Program's.
+    d = Daemon("--srt-input", "%d=listener:127.0.0.1:%d" % (MOVIE, port), "--record-iso", "%d=%s" % (MOVIE, path), "--record-iso-bitrate-kbps", "4321")
+    d.stem = [d.record[:-4], None, path[:-4]]
+    sender = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-re", "-i", movie, "-c", "copy", "-f", "mpegts", "srt://127.0.0.1:%d?mode=caller&transtype=live&latency=120000" % port])
+    try:
+        mine = lambda: d.encoders(b"4321k")
+        if not d.until("the camera is recorded", lambda: d.camera()["state"] == "recording" and len(mine()) == 1, 30):
+            return
+        time.sleep(8)
+        old, others = mine()[0], set(d.encoders()) - set(mine())
+        os.kill(old, signal.SIGSTOP)
+        begun = time.time()
+        if not d.until("a new encoder replaces the camera's late one", lambda: len(mine()) == 2, 20):
+            return
+        note("a new file after %.1f s" % (time.time() - begun))
+        d.until("the camera's late encoder is given up", lambda: old not in mine(), 25)
+        time.sleep(5)
+        check("the camera is recorded again", d.camera()["state"] == "recording", d.camera())
+        os.kill(mine()[-1], signal.SIGKILL)
+        time.sleep(8)
+        check("the camera is recorded after its encoder was killed", d.camera()["state"] == "recording" and len(mine()) == 1, d.camera())
+        check("Program's encoder is still the one it began with", set(d.encoders()) - set(mine()) == others)
+        row = d.camera()
+        d.last = [d.recorders()[0], None, dict(row, repeated=row["gaps"])]
+        code, seconds, log = d.end()
+    finally:
+        sender.kill()
+        sender.wait()
+        # The next case cannot begin beside this daemon.
+        if d.p.poll() is None:
+            d.p.kill()
+            d.p.wait()
+    check("the daemon ends in order", code == 0, "%s after %.1f s" % (code, seconds))
+    parts, holes, told = judge("the camera", d, CAMERA, log)
+    check("the camera's take goes on in a second and a third file", len(parts) == 3, parts)
+    check("each cut of the camera is told once, with its true reason", re.findall(r"FREEMIXD_ISO_CUT.*reason=([a-z_]+)", log) == ["fell_behind", "ffmpeg_exited"], re.findall(r"FREEMIXD_ISO_CUT.*", log))
+    check("the camera's holes are what is told", len(holes) == 2 and len(told) == 2 and abs(sum(holes) - row.get("missing", 0)) <= 3 and all(h >= t - 3 for h, t in zip(holes, told)), (holes, told, row.get("missing")))
 
 
 def full():
@@ -254,6 +310,7 @@ try:
     else:
         stopped()
         judge_can_fail()
+        camera()
         full()
 finally:
     for d in show.DAEMONS:

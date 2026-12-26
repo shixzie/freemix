@@ -8,7 +8,7 @@ namespace freemix_cli_main
 priv fn agent_extra_owns(path: str) -> bool {
     path.starts_with("mixes.tbar") || path.starts_with("access.") || path.starts_with("guests.") || path == "titles.preview" ||
         path is "mixes.cutTo" | "playlist.set" | "outputs.routes" | "outputs.setRoute" | "outputs.clearRoute" | "alerts.silence" | "alerts.unsilence" ||
-        path is "diagnostics.get" | "devices.displays" | "outputs.setLiveLan" | "outputs.setDisplay" | "outputs.clearDisplay" |
+        path is "outputs.still" | "diagnostics.get" | "devices.displays" | "outputs.setLiveLan" | "outputs.setDisplay" | "outputs.clearDisplay" |
             "replay.configure" | "replay.deleteEvent" | "reels.delete" | "reels.cancelExport" | "reels.forgetExport" | "scripts.remove"
 }
 
@@ -31,6 +31,8 @@ priv fn agent_extra_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("outputs.setRoute", "Sets what an output slot shows and which sound goes with it.", .Graphics, "edit", true, [
         route.clone(), agent_param("output", .Id, "Output ID from outputs.routes."), agent_param("source", .Text { bytes: 24 }, "program, preview, an input ID or mix:N."),
         agent_param("overlays", .Text { bytes: 64 }, "all, clean, routed, or overlay channels such as 1,3."), agent_param("audio", .Text { bytes: 32 }, "master, follow_video or bus:ID.")]))
+    out.push(agent_run_spec("outputs.still", "Takes a lossless PNG of Program, or of one input, into the station's folder for stills. The reply acknowledges queuing. file is the requested name, not a saved path. Writing may fail or add a number. Retry with the same name and input.", .Operator, "record", [
+        agent_param("name", .Text { bytes: freemix.protocol.MAX_STILL_NAME_BYTES }, "File name without a folder or an ending."), agent_param("input", .Id, "Input ID. Without it, Program.", true)]))
     out.push(agent_spec("outputs.clearRoute", "Empties an output slot.", .Graphics, "edit", true, [route]))
 
     let rule = agent_param("rule", .Choice(agent_rule_names()), "Rule from alerts.rules.")
@@ -281,6 +283,7 @@ priv fn agent_extra_plan(path: str, args: std.json.Value, id: str) -> AgentPlan 
         "reels.delete" => .Change(.Reel { operation: .Delete { reel: agent_id(args, "reel")? } }),
         "reels.cancelExport" => .Change(.Reel { operation: .CancelExport { job: agent_id(args, "job")? } }),
         "reels.forgetExport" => .Change(.Reel { operation: .ForgetExport { job: agent_id(args, "job")? } }),
+        "outputs.still" => .Ask(agent_still(args, id)?),
         "scripts.remove" => .Change(.RemoveScript { script: agent_id(args, "script")? }),
         "outputs.setLiveLan" => {
             let text = agent_text(args, "source")?
@@ -404,6 +407,7 @@ priv fn agent_title_part(mut join: freemix.protocol.TitlePreviewAssembly, part: 
 priv fn agent_extra_reply(path: str, id: str, server: freemix.protocol.ServerIdentity, msg: freemix.protocol.ServerMessage) -> Option<AgentReply> fails { AgentError } {
     let data = match msg {
         .HealthStatus(_) => return agent_station_reply(path, id, server, msg)?,
+        .Still(m) if m.request_id == id => agent_value(StillReceipt { file: m.file.clone() })?,
         .DisplayInventory(m) if m.request_id == id => agent_value(agent_displays(m.inventory))?,
         .DiagnosticsResponse(m) if m.request_id == id => {
             if !m.engine.matches_server(server) { fail agent_foreign() }

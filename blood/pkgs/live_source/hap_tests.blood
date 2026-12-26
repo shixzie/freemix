@@ -1,0 +1,84 @@
+namespace freemix.live_source
+
+// One unwrapped texture per sample (no Snappy). This also works with FFmpeg
+// builds that can read Hap but lack the optional texture encoder.
+priv fn hap_sample(tag: str, frame: u64) -> Vec<u8> {
+    // Little-endian 24-bit payload length, then compressor and texture type.
+    let sample: Vec<u8> = if tag == "Hap1" { [0, 8, 0, 0xab] }
+        else if tag == "Hap5" { [0, 16, 0, 0xae] } else { [0, 16, 0, 0xaf] }
+    for y in 0..16 {
+        for x in 0..16 {
+            // Sixteen 4x4 blocks across: two per bit of the frame number.
+            // All selectors zero pick endpoint zero throughout each block.
+            let bright = (frame & (1 << (x / 2))) != 0
+            let level: u8 = if bright { 255 } else { 0 }
+            if tag == "Hap5" {
+                // Rotate clear, half and solid across the top band.
+                let alpha: u8 = if y >= 4 { 255 } else { [0u8, 128, 255][(x / 5 + frame) % 3] }
+                sample.push_bytes([alpha, 0, 0, 0, 0, 0, 0, 0])
+            }
+            if tag == "HapY" {
+                // BC3 YCoCg: luma in the alpha endpoint, near-neutral Co/Cg
+                // and unit scale in RGB565 (0x8400).
+                sample.push_bytes([level, 0, 0, 0, 0, 0, 0, 0])
+                sample.push_bytes([0, 132, 0, 0, 0, 0, 0, 0])
+            } else {
+                sample.push_bytes([level, level, 0, 0, 0, 0, 0, 0])
+            }
+        }
+    }
+    sample
+}
+
+priv fn hap_frames(id: u64, tag: str, want: Vec<u64>)
+    needs { Sources, std.sys.Clock, std.test.Asserts } fails { SourceError } {
+    let seen: Vec<u64> = []
+    let until = std.sys.Clock.now() + 10_000 * NS_PER_MS
+    while seen.len() < want.len() && std.sys.Clock.now() < until {
+        Sources.poll(20)
+        let b = Sources.read(id, 0)?
+        if b.state is .Ended || b.state is .Failed { .. } { break }
+        if b.state != .Playing { continue }
+        let .Some(f) = b.image else { break }
+        let n = want[seen.len()]
+        seen.push(number_of(f.data))
+        for i in 0..3 {
+            let a = f.data[(8 * 64 + 10 + i * 20) * 4 + 3]
+            let expected = if tag == "Hap5" { [0u8, 128, 255][(i + n) % 3] } else { 255u8 }
+            assert a == expected
+        }
+    }
+    assert "${tag} ${seen}" == "${tag} ${want}"
+}
+
+test "HAP QuickTime: HAP, HAP Alpha and HAP Q keep frame numbers and alpha through loops and seeks" {
+    provide { Host } { provide { freemix.process.Processes.Posix, std.sys.SystemProcess } { provide { Sources.Ffmpeg } {
+        if !format_tools()? { return }
+        if !output_of(["-hide_banner", "-decoders"]).contains(" hap ") {
+            let _ = try std.os.print("SKIPPED without FFmpeg Hap decoder\n")
+            assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+            return
+        }
+        let dir = std.test.TempDir.with_prefix("fmhap")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        for tag in ["Hap1", "Hap5", "HapY"] {
+            for n in 0..16 { std.sys.Fs.write("${root}/${n}.hap", hap_sample(tag, n))? }
+            let path = "${root}/${tag}.mov"
+            assert run("ffmpeg", ["-nostdin", "-v", "error", "-f", "image2", "-framerate", "25",
+                "-video_size", "64x64", "-c:v", "hap", "-i", "${root}/%d.hap",
+                "-c:v", "copy", "-tag:v", tag.clone(), path.clone()])?
+            let info = inspect_clip(path)?
+            assert info.streams.len() == 1 && info.streams[0].codec_name == .Some("hap")
+            let id = Sources.open(SourceSpec { input: clips([path.clone()], true), video: .Some(SMALL) })?
+            let round = numbers(0, 16)
+            for n in 0..4 { round.push(n) }
+            hap_frames(id, tag, round)?
+            Sources.seek(id, 0, 480)?
+            hap_frames(id, tag, [12, 13, 14])?
+            Sources.seek(id, 0, 80)?
+            hap_frames(id, tag, [2, 3, 4])?
+            Sources.close(id)?
+        }
+    } } }
+}

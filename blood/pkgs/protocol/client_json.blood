@@ -67,6 +67,7 @@ impl std.Json for ClientMessage {
             .PtzControlRequest(m) => server_json("PtzControlRequest", m, mut out, mut at),
             .SnapshotRequest(m) => server_json("SnapshotRequest", m, mut out, mut at),
             .AutoKeyRequest(m) => server_json("AutoKeyRequest", m, mut out, mut at),
+            .StillRequest(m) => server_json("StillRequest", m, mut out, mut at),
         }
     }
 
@@ -144,6 +145,7 @@ impl std.Json for ClientMessage {
             "PtzControlRequest" => .PtzControlRequest(server_item<PtzControlRequest>(bytes, mut at, inner)?),
             "SnapshotRequest" => .SnapshotRequest(server_item<SnapshotRequest>(bytes, mut at, inner)?),
             "AutoKeyRequest" => .AutoKeyRequest(server_item<AutoKeyRequest>(bytes, mut at, inner)?),
+            "StillRequest" => .StillRequest(server_item<StillRequest>(bytes, mut at, inner)?),
             _ => fail std.json.Bad { at, field: .None, expected: CLIENT_TAG, found: .Str },
         }
         server_delimiter(bytes, mut at, '}')?

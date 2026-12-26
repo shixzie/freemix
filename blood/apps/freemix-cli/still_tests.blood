@@ -1,0 +1,7 @@
+namespace freemix_cli_main
+
+test "still: the words of the command" {
+    assert remote_parsed("127.0.0.1:9 still Finish")?.action == .Still { name: "Finish", input: .None }
+    assert remote_parsed("127.0.0.1:9 still Finish input:7 --json")?.action == .Still { name: "Finish", input: .Some(7) }
+    for bad in ["still", "still ../x", "still a 7", "still a input:0", "still a --key k", "still a input:1 b"] { assert remote_refused("127.0.0.1:9 ${bad}") }
+}

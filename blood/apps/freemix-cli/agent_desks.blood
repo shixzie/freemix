@@ -20,6 +20,7 @@ priv fn agent_keyed(ask: freemix.protocol.ClientMessage, key: str) -> Option<fre
         .GuestLobby(r) => .Some(.GuestLobby(freemix.protocol.GuestLobbyRequest { retry_key, ..r.clone() })),
         .WebAccessRequest(r) => .Some(.WebAccessRequest(freemix.protocol.WebAccessRequest { retry_key, ..r.clone() })),
         .PhoneRequest(r) => .Some(.PhoneRequest(freemix.protocol.PhoneRequest { key: retry_key, ..r.clone() })),
+        .StillRequest(r) => .Some(.StillRequest(freemix.protocol.StillRequest { retry_key, ..r.clone() })),
         .PtzControlRequest(r) => .Some(.PtzControlRequest(freemix.protocol.PtzControlRequest { retry_key, ..r.clone() })),
         _ => .None,
     }

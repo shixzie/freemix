@@ -28,7 +28,7 @@ impl std.Show for SinkSecret {
 }
 
 @derive(Copy, Eq, Show)
-pub enum SinkEncoder { X264, VideoToolbox, X265, HevcVideoToolbox }
+pub enum SinkEncoder { X264, VideoToolbox, X265, HevcVideoToolbox, Ffv1 }
 
 /// Mp4 is fragmented, so either container stays playable up to its last fragment or cluster after a crash.
 @derive(Copy, Eq, Show)
@@ -253,6 +253,8 @@ pub struct SinkStatus {
     pub room: bool = true
     /// The files of a managed recording are open.
     pub opened: bool = false
+    /// Stopped before anybody had connected. Nothing was sent, so nothing is incomplete.
+    pub unmet: bool = false
     /// Encoded frames that wait for the disk of a managed recording, and those that were left out of it
     /// because it was `RECORD_BEHIND_S` behind.
     pub unsynced_frames: u64 = 0
@@ -303,6 +305,7 @@ pub struct SinkCaps {
     /// That file must end with a `target` line. Other releases refuse one; see `preset_text`.
     pub preset_target: bool = false
     pub x265: bool = false
+    pub ffv1: bool = false
     pub hevc_videotoolbox: bool = false
     /// The filters that encode another size than the one given.
     pub scaling: bool = false

@@ -81,7 +81,7 @@ priv fn iso_rig() -> IsoGroup {
     let g = IsoGroup { num: 30_000, den: 1001 }
     for n in 1..=3 {
         let row = iso_row(iso_lane(n))
-        row.handle = .Some(SinkHandle { id: n })
+        iso_begin_file(mut row, 1, row.spec.target, SinkHandle { id: n }, 0)
         g.rows.push(move row)
     }
     move g
@@ -166,7 +166,7 @@ test "iso group: every lane gets each tick with its mapped sound, black or silen
     }
 }
 
-test "iso group: overload and a dead encoder end only their own lanes" {
+test "iso group: overload waits for a new file, and a disk that fails ends only its own lane" {
     provide { IsoScript(1, 2) } {
         let g = iso_rig()
         for n in 0..4 {
@@ -174,10 +174,11 @@ test "iso group: overload and a dead encoder end only their own lanes" {
             g.end_tick()
             g.poll()
         }
-        assert g.offer(iso_cam(1), [], .None, [], 0) == .Ended
+        assert g.offer(iso_cam(1), [], .None, [], 0) == .NoTick
         let rows = g.status()
-        // Stopped before the tick it could not take, and whole up to there.
-        assert rows[0].end == .Some(.Overloaded { tick: 2 }) && rows[0].ticks == 2 && rows[0].complete
+        // No encoder is free. The file is whole up to there, and the lane counts what it misses.
+        assert rows[0].end is .None && rows[0].waiting && rows[0].ticks == 2 && rows[0].missing == 2 && !rows[0].complete
+        assert rows[0].files[0].end == .Some(.Overloaded { tick: 2 }) && rows[0].files[0].done && rows[0].tail_whole
         assert rows[1].end == .Some(.Failed { reason: .Storage }) && rows[1].ticks == 1 && !rows[1].complete
         assert rows[2].phase == .Recording && rows[2].ticks == 4
         g.abort()
@@ -221,5 +222,196 @@ test "iso group: a skipped tick or drifting sample count stops all lanes togethe
                 assert r.ticks == 1 && r.complete && r.end is .Some(.ClockBroken { .. })
             }
         }
+    }
+}
+
+priv fn iso_late_answer(c: IsoCall, handle: SinkHandle, over: bool) -> SinkStatus {
+    let st = iso_answer(c, handle, 0)
+    if handle.id == 1 {
+        st.encoded_frames = 1
+        st.committed_frames = 1
+        st.ended = over
+        st.phase = if over { .Failed { reason: .DrainTimeout } } else { .Running }
+    }
+    st
+}
+
+/// The first encoder takes four pictures and then has no room; stopped, it finishes only when `polls` run out,
+/// without its end. Every later one works, as long as there are `spare` of them.
+priv layer IsoLateScript(polls: u64, spare: u64, occupied: u64, refuse_stop: bool): Sinks {
+    let calls: std.sync.Mutex<Vec<IsoCall>> = std.sync.Mutex.new([IsoCall {}])
+    let looks: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn probe() -> SinkCaps fails { SinkError } { fail .TooManySinks }
+    fn open(spec: SinkSpec) -> SinkHandle fails { SinkError } {
+        for n in 2..occupied + 2 {
+            if spec.target == iso_part(iso_lane(1).spec.target, n) && spec.target is .File { path, .. } {
+                fail SinkError.Exists { path: path.clone() }
+            }
+        }
+        let id = calls.with { mut all =>
+            if all.len() > spare { 0 } else {
+                all.push(IsoCall {})
+                all.len()
+            }
+        }
+        if id == 0 { fail .TooManySinks }
+        SinkHandle { id }
+    }
+    fn push(handle: SinkHandle, _rgba: [u8], master: [f32]) -> PushOutcome fails { SinkError } {
+        calls.with { mut all =>
+            let i = handle.id - 1
+            if all[i].stopped { return .Ended }
+            if i == 0 && all[i].pushed == 4 { return .Dropped }
+            all[i].pushed += 1
+            all[i].values += master.len()
+            .Queued
+        }
+    }
+    fn limited(handle: SinkHandle, mut into: Vec<f32>) -> bool { false }
+    fn set_ceilings(rows: [SinkCeiling]) {}
+    fn pump(_budget_us: u64) fails { SinkError } {}
+    fn status(handle: SinkHandle) -> SinkStatus fails { SinkError } {
+        let c = calls.with { mut all => all[handle.id - 1] }
+        let seen = looks.with { mut n =>
+            if handle.id == 1 && c.stopped { n += 1 }
+            n
+        }
+        iso_late_answer(c, handle, seen > polls)
+    }
+    fn log(_handle: SinkHandle) -> str fails { SinkError } { "" }
+    fn stop(handle: SinkHandle) fails { SinkError } {
+        calls.with { mut all => all[handle.id - 1].stopped = true }
+        if refuse_stop { fail .StillActive { id: handle.id } }
+    }
+    fn abort(handle: SinkHandle) fails { SinkError } {
+        if refuse_stop { fail .StillActive { id: handle.id } }
+        calls.with { mut all => all[handle.id - 1].aborted = true }
+    }
+    fn reap(handle: SinkHandle) -> SinkReport fails { SinkError } {
+        let c = calls.with { mut all => all[handle.id - 1] }
+        let over = looks.with { mut n => n > polls }
+        SinkReport { status: iso_late_answer(c, handle, over), log: "", outputs: ["file ${handle.id}"] }
+    }
+}
+
+test "iso group: a camera whose encoder is too late goes on in its next file, and the end that is lost is counted" {
+    provide { IsoLateScript(6, 5, 0, false) } {
+        let g = IsoGroup { num: 30_000, den: 1001, room: 1_000_000 }
+        let row = iso_row(iso_lane(1))
+        iso_begin_file(mut row, 1, row.spec.target, SinkHandle { id: 1 }, 100)
+        g.rows.push(move row)
+        for n in 0..20 {
+            g.begin(100 + n, iso_due(n))?
+            g.end_tick()
+            g.poll()
+        }
+        assert g.status()[0].phase == .Recording
+        let r = g.status()[0]
+        // Frame n of a file is its first tick plus n: not one tick is in no file or in two.
+        assert r.files.len() == 2 && r.files[0].first == 100 && r.files[0].ticks == 4 && r.files[1].first == 104 && r.files[1].ticks == 16
+        assert r.files[1].target is .File { path, .. } && path == "/iso/cam1-next002.mp4"
+        assert r.ticks == 20 && r.missing == 3 && !r.waiting
+        assert g.take_cuts() == [IsoCut { input: 1, reason: .DrainTimeout, missing: 3, goes_on: true }] && g.take_cuts().is_empty()
+        g.stop()
+        g.poll()
+        assert g.finished()
+        let last = g.status()[0]
+        assert !last.complete && last.tail_whole && last.end == .Some(.Stopped) && last.outputs == ["file 1", "file 2"]
+    }
+}
+
+test "iso group: a camera without a free encoder waits, counts what it misses and then goes on" {
+    provide { IsoLateScript(6, 5, 0, false) } {
+        let g = iso_rig()
+        while g.rows.len() > 1 { let _ = g.rows.pop()? }
+        // Room for one encoder only: the next has to wait until the late one is gone.
+        g.room = 10 * ISO_FRAME
+        for n in 0..30 {
+            g.begin(n, iso_due(n))?
+            g.end_tick()
+            g.poll()
+        }
+        let r = g.status()[0]
+        assert r.files.len() == 2 && r.files[1].first > 4 && r.files[1].first + r.files[1].ticks == 30
+        assert r.missing == 3 + r.files[1].first - 4 && r.end is .None
+    }
+}
+
+test "iso group: parts keep the camera's name, its sidecar and its container" {
+    let t: SinkTarget = .File { path: "/iso/a.b.mp4", container: .Mp4, wav: .Some("/iso/a.b.wav") }
+    assert iso_part(t, 1) == t
+    assert iso_part(t, 3) == (.File { path: "/iso/a.b-next003.mp4", container: .Mp4, wav: .Some("/iso/a.b-next003.wav") })
+}
+
+test "iso group: eight occupied names end just that lane and its last encoder still reports the loss" {
+    provide { IsoLateScript(6, 5, 8, false) } {
+        let g = IsoGroup { num: 30_000, den: 1001, room: 1_000_000 }
+        let row = iso_row(iso_lane(1))
+        iso_begin_file(mut row, 1, row.spec.target, SinkHandle { id: 1 }, 0)
+        g.rows.push(move row)
+        let other = iso_row(iso_lane(2))
+        let handle = Sinks.open(other.spec)?
+        iso_begin_file(mut other, 1, other.spec.target, handle, 0)
+        g.rows.push(move other)
+        for n in 0..5 {
+            g.begin(n, iso_due(n))?
+            g.end_tick()
+            g.poll()
+        }
+        assert g.recording_count() == 1 && g.status()[0].phase == .Draining
+        for n in 5..30 {
+            g.begin(n, iso_due(n))?
+            g.end_tick()
+            g.poll()
+        }
+        let s = g.status()[0]
+        assert s.end is .Some(.NotOpened { error: .Exists { path } }) && path == "/iso/cam1-next009.mp4"
+        assert s.phase == .Ended && !s.waiting && s.ticks == 4 && s.missing == 4
+        assert s.files.len() == 1 && s.outputs == ["file 1"]
+        assert g.take_cuts() == [IsoCut { input: 1, reason: .DrainTimeout, missing: 3, goes_on: false }]
+        assert g.status()[1].ticks == 30 && g.status()[1].missing == 0
+        g.stop()
+        g.poll()
+        assert g.finished() && g.status()[1].complete && g.take_cuts().is_empty()
+    }
+}
+
+test "iso group: the eighth name is usable and the per-take limit counts files not names" {
+    provide { IsoLateScript(0, 5, 7, false) } {
+        let r = iso_row(iso_lane(1))
+        r.files.push(IsoFile { number: 1, target: r.spec.target.clone(), first: 0, done: true })
+        assert iso_next(mut r, 200, 1_000_000, .None)
+        assert r.files.len() == 2 && r.files[1].number == 9
+        iso_end_file(mut r, .Overloaded { tick: 201 })
+        for n in 10..ISO_FILE_LIMIT + 7 {
+            r.files.push(IsoFile { number: n, target: iso_part(r.spec.target, n), first: 200 + n, done: true })
+        }
+        assert iso_next(mut r, 400, 1_000_000, .None)
+        assert r.files.len() == ISO_FILE_LIMIT && r.files[ISO_FILE_LIMIT - 1].number == ISO_FILE_LIMIT + 7
+        iso_end_file(mut r, .Overloaded { tick: 401 })
+        assert iso_push(mut r, [], [], 401, 1_000_000, .None) == .Ended
+        assert iso_push(mut r, [], [], 402, 1_000_000, .None) == .Ended
+        assert r.end == .Some(.FileLimit) && r.files.len() == ISO_FILE_LIMIT && r.missing == 1
+    }
+}
+
+test "iso group: failed stop and abort retain the late report and count the refused tick once" {
+    provide { IsoLateScript(2, 5, 0, true) } {
+        let g = iso_rig()
+        while g.rows.len() > 1 { let _ = g.rows.pop()? }
+        g.room = 1_000_000
+        for n in 0..5 {
+            g.begin(n, iso_due(n))?
+            g.end_tick()
+            g.poll()
+        }
+        let closing = g.status()[0]
+        assert closing.end is .Some(.Encoder { error: .StillActive { id: 1 } })
+        assert closing.phase == .Draining && closing.missing == 1 && g.take_cuts().is_empty()
+        for _ in 0..4 { g.poll() }
+        let last = g.status()[0]
+        assert g.finished() && last.files.len() == 1 && last.missing == 4
+        assert g.take_cuts() == [IsoCut { input: 1, reason: .DrainTimeout, missing: 3, goes_on: false }]
+        assert g.take_cuts().is_empty()
     }
 }

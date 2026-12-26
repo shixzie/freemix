@@ -1,0 +1,38 @@
+namespace freemix.live_video
+
+// One plan for every Program and Preview cell. Its coordinates belong to
+// the fitted picture, before paint_cell adds the cell origin and black bars.
+// The saved outputs bit identifies no destination and grants no routing.
+priv fn monitor_guides(
+    selection: freemix.model.SafeAreaGuideSelection, width: u64, height: u64,
+) -> Option<freemix.compositor.RenderPlan> {
+    if selection.is_empty() || (try selection.validate()).is_err() { return .None }
+    let presets: Vec<freemix.compositor.SafeAreaPreset> = []
+    if selection.action && selection.title { presets.push(.Smpte) }
+    else if selection.action { presets.push(.Action) }
+    else if selection.title { presets.push(.Title) }
+    if selection.center_4_3 { presets.push(.CenterCut { aspect_width: 4, aspect_height: 3 }) }
+    if selection.center_16_9 { presets.push(.CenterCut { aspect_width: 16, aspect_height: 9 }) }
+    if selection.center_9_16 { presets.push(.CenterCut { aspect_width: 9, aspect_height: 16 }) }
+    let color = freemix.compositor.ROUTED_GUIDE_COLOR
+    let lines: Vec<freemix.compositor.SafeAreaGuide> = []
+    for preset in presets {
+        // A safe rectangle can disappear on a one-pixel axis.
+        if (try freemix.compositor.preset_guides(width, height, preset, color)) is .Ok(rects) {
+            for rect in rects { lines.push(rect) }
+        }
+    }
+    for rect in selection.custom {
+        // Round the two edges outwards in basis points. Even a one-unit
+        // rectangle at the bottom right covers the last pixel exactly.
+        let x = width * rect.x.to_u64() / 10_000
+        let y = height * rect.y.to_u64() / 10_000
+        let right = (width * (rect.x + rect.width).to_u64() + 9_999) / 10_000
+        let bottom = (height * (rect.y + rect.height).to_u64() + 9_999) / 10_000
+        lines.push(freemix.compositor.SafeAreaGuide.new(x, y, right - x, bottom - y, color))
+    }
+    .Some(freemix.compositor.RenderPlan {
+        width, height, target: .Operator, layers: [], safe_areas: move lines,
+        background: freemix.compositor.Rgba8.transparent(), center_cross: freemix.compositor.CenterCross {}
+    })
+}

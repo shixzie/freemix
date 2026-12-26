@@ -226,6 +226,7 @@ source_load.sh	freemixd,freemix-cli,freemix-capture-node	mediamtx,linux-perf	900
 srt_latency.sh	freemixd,freemix-cli	-	900	-	network-inputs	check	quiet
 stream_failover.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	-	outputs	check	-
 stream_receivers.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	-	outputs	check	-
+still_daemon.sh	freemixd,freemix-cli	-	20	SW-016	outputs	check	-
 strip_dsp_daemon.sh	freemixd,freemix-cli	-	900	AU-005	audio	check	-
 talk_delay.sh	freemixd,freemix-cli,freemix-capture-node	chromium,pipewire,baresip	900	AU-008	audio	check	quiet,chromium
 telestrator_show.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	-	web	check	chromium

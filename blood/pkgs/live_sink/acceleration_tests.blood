@@ -151,3 +151,19 @@ test "hardware trial harness sees real FFmpeg packets and Auto records on the av
         assert decoded_video(vt)?.len() == 4 * 1280 * 720 * 3
     } } }
 }
+
+test "still: FFV1 stays software under auto and rejects every explicit device" {
+    let caps = pic_caps()
+    caps.ffv1 = true
+    caps.hardware.push(SinkHardware { acceleration: .Nvenc, codec: .Ffv1, ten: false })
+    let spec = pic_spec(.None, .Ffv1)
+    spec.target = .File { path: "/rec/a.mkv", container: .Mkv, wav: .None }
+    spec.acceleration = .Auto
+    assert caps.resolve_acceleration(spec)? == .Software
+    caps.ffv1 = false
+    assert (try caps.resolve_acceleration(spec)).is_err()
+    for device in [SinkAcceleration.VideoToolbox, .Nvenc, .Qsv, .Vaapi, .Amf] {
+        spec.acceleration = device
+        assert (try check_sink_spec(spec)).is_err()
+    }
+}

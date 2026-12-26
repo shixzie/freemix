@@ -6,6 +6,8 @@ priv const STALL_SHOWN_NS: u64 = 1_000_000_000
 priv const NS_PER_MS: u64 = 1_000_000
 /// What a disk gets at the end of a stop, even if the encoder has used up the time.
 priv const RECORD_LEAST_NS: u64 = 2_000_000_000
+/// Grace for an SRT listener's first FFmpeg progress report after stop.
+priv const PEER_LEAST_NS: u64 = 2_000_000_000
 
 priv struct Output {
     path: str
@@ -53,6 +55,13 @@ priv struct Sink {
     stopping: bool = false
     /// The inputs are closed and the child is finishing.
     closing: bool = false
+    listener: bool = false
+    idle_stop: bool = false
+    /// The process layer sent a signal before any FFmpeg error was observed.
+    signalled_idle: bool = false
+    /// FFmpeg has reported. It does not before its output is open.
+    met: bool = false
+    unmet: bool = false
     deadline: u64 = 0
     failure: Option<SinkFailure> = .None
     ended: bool = false
@@ -160,7 +169,7 @@ priv fn status_of(s: Sink, now: u64) -> SinkStatus {
         storage_backup: s.storage_backup, storage_switches: s.storage_switches, committed_frames: s.committed_frames,
         audio_room: s.audio.len() - s.audio_at <= audio_second(s.channels) * 4,
         repeated_frames: s.repeated, waiting_frames: s.waiting, room: has_room(s),
-        opened: s.opened, unsynced_frames: s.unsynced, lost_frames: s.lost,
+        opened: s.opened, unmet: s.unmet, unsynced_frames: s.unsynced, lost_frames: s.lost,
     }
 }
 
@@ -310,6 +319,7 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, request: SinkSpec)
                 drain_ns: spec.drain_ms * NS_PER_MS, progress_ns: std.sys.Clock.now(), preset,
                 hidden: hidden.values.clone(), outputs: made, opened: writer.is_some(), storage_backup: writer is .Some(w) && w.backup, writer: move writer, feed: move feed,
                 follow: move follow, ceiling_for: spec.ceiling_for, guard: move guard,
+                listener: is_listener(spec.target),
             })
             SinkHandle { id, directory_id }
         }
@@ -526,6 +536,7 @@ priv fn take_line(mut s: Sink, now: u64) {
     s.line.clear()
     let at = std.text.find(text, "=") ?? 0
     if at == 0 { return }
+    s.met = true
     // `N/A` and anything else that is no number leaves the last value.
     let value = std.num.parse_u64(std.text.trim(text[at + 1..])) ?? { return }
     match text[0..at] {
@@ -693,6 +704,27 @@ priv fn read_progress(mut s: Sink, now: u64) -> bool
     false
 }
 
+priv fn is_listener(target: SinkTarget) -> bool { target is .Srt { mode: .Listener, .. } }
+
+/// poll_once reaps and drains stderr before sending SIGTERM. A child that
+/// exited on its own, even during stop, never passes through Terminating.
+priv fn observe_idle_stop(mut s: Sink, phase: freemix.process.ProcPhase, errors: u64) {
+    if s.idle_stop && phase == .Terminating && errors == 0 { s.signalled_idle = true }
+}
+
+priv fn settle_exit(mut s: Sink, exit: freemix.process.ProcExit) {
+    if s.failure is .Some(_) { return }
+    // FFmpeg catches SIGTERM and returns 255. Other nonzero codes remain failures.
+    if s.listener && s.idle_stop && s.signalled_idle && !s.met &&
+        exit is .Signal { number: 15 } | .Signal { number: 9 } | .Code { code: 255 } | .Code { code: 0 } {
+        s.unmet = true
+    } else if !s.closing || exit != (.Code { code: 0 }) {
+        s.failure = .Some(.Exited { exit })
+    } else if s.encoded != s.accepted {
+        s.failure = .Some(.Incomplete)
+    }
+}
+
 priv fn settle(mut s: Sink, exit: freemix.process.ProcExit, now: u64)
     needs { freemix.process.Processes, std.sys.Fs, RecordDesk } fails { freemix.process.ProcError } {
     s.log = clean_log(freemix.process.Processes.stderr(s.proc)?, s.hidden.view_of())
@@ -702,13 +734,8 @@ priv fn settle(mut s: Sink, exit: freemix.process.ProcExit, now: u64)
     // Its reports came the same way as its errors.
     let low = s.follow is .Some(f) && f.low.is_some()
     finish_list(mut s, s.closing && exit == (.Code { code: 0 }))
-    if s.failure is .None {
-        if !s.closing || exit != (.Code { code: 0 }) {
-            s.failure = .Some(.Exited { exit })
-        } else if s.encoded != s.accepted {
-            s.failure = .Some(.Incomplete)
-        } else if low { s.log = "" }
-    }
+    settle_exit(mut s, exit)
+    if low && s.failure is .None { s.log = "" }
     if written { leave_to_desk(mut s, now) } else if s.writer is .Some(_) { finish_movie(mut s) } else { drop_empty(mut s.outputs) }
     drop_queue(mut s)
     remove_preset(mut s)
@@ -728,6 +755,14 @@ priv fn end_child(mut s: Sink, reason: SinkFailure)
     freemix.process.Processes.stop(s.proc, freemix.process.StopPolicy { drain_ms: 0, terminate_ms: 1000 })?
 }
 
+/// Nobody has connected. FFmpeg would wait for them and never read its input, so it cannot finish by itself.
+priv fn leave_unmet(mut s: Sink) needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    s.idle_stop = true
+    s.closing = true
+    drop_queue(mut s)
+    freemix.process.Processes.stop(s.proc, freemix.process.StopPolicy { drain_ms: 0, terminate_ms: 1000 })?
+}
+
 /// True if only the disk is still waited for.
 priv fn ask_desk(mut s: Sink, now: u64) -> bool needs { freemix.process.Processes, RecordDesk } fails { freemix.process.ProcError } {
     if s.settling is .Some(_) {
@@ -741,6 +776,29 @@ priv fn ask_desk(mut s: Sink, now: u64) -> bool needs { freemix.process.Processe
 /// Whether the encoder's pipe carries the movie, and not its reports.
 priv fn is_movie(s: Sink) -> bool { s.feed is .Some(_) || s.writer is .Some(_) || (s.follow is .Some(f) && f.low.is_some()) }
 
+priv fn drain_child(mut s: Sink, now: u64) needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let idle = s.listener && !s.met
+    if idle && now + s.drain_ns >= s.deadline + PEER_LEAST_NS {
+        leave_unmet(mut s)?
+        return
+    }
+    if now >= s.deadline {
+        end_child(mut s, .DrainTimeout)?
+        return
+    }
+    if s.closing { return }
+    // FFmpeg may hold back one input until the other ends. Close each as
+    // soon as its queue empties. An idle listener needs its one stop later.
+    s.closing = queued_bytes(s) == 0
+    if !s.closing || idle {
+        if s.audio.len() == s.audio_at { freemix.process.Processes.close(s.proc, .Extra)? }
+        if s.video.len() == 0 { freemix.process.Processes.close(s.proc, .Stdin)? }
+    } else {
+        let ms = s.drain_ns / NS_PER_MS + 1000
+        freemix.process.Processes.stop(s.proc, freemix.process.StopPolicy { drain_ms: ms, terminate_ms: 1000 })?
+    }
+}
+
 priv fn advance(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.sys.Clock, Volume, RecordDesk }
     fails { freemix.process.ProcError } {
     if s.ended { return }
@@ -749,6 +807,7 @@ priv fn advance(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.
     let movie = is_movie(s)
     if movie { let _ = read_movie(mut s, now)? } else { let _ = read_progress(mut s, now)? }
     let child = freemix.process.Processes.poll_once(s.proc)?
+    observe_idle_stop(mut s, child.phase, child.stderr_bytes)
     if movie { recorder_progress(mut s, child.stderr_bytes, now)? }
     if child.phase is .Exited { exit } {
         // Its last report or a complete final fragment can still be in the pipe.
@@ -762,21 +821,9 @@ priv fn advance(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.
         follow_hls(mut f, now)
         s.follow = .Some(move f)
     }
-    if s.failure is .Some(_) { return }
+    if s.failure is .Some(_) || s.idle_stop { return }
     if s.stopping {
-        if now >= s.deadline {
-            end_child(mut s, .DrainTimeout)?
-        } else if !s.closing && queued_bytes(s) > 0 {
-            // FFmpeg holds back the input that is ahead until the other has more or ends, so each
-            // one ends as soon as its own queue is gone. Waiting for both would deadlock.
-            if s.audio.len() == s.audio_at { freemix.process.Processes.close(s.proc, .Extra)? }
-            if s.video.len() == 0 { freemix.process.Processes.close(s.proc, .Stdin)? }
-        } else if !s.closing {
-            s.closing = true
-            // The deadline above ends a slow drain; this one only outlasts it.
-            let ms = s.drain_ns / NS_PER_MS + 1000
-            freemix.process.Processes.stop(s.proc, freemix.process.StopPolicy { drain_ms: ms, terminate_ms: 1000 })?
-        }
+        drain_child(mut s, now)?
     } else if queued_bytes(s) > 0 && now - s.progress_ns >= s.stall_ns {
         end_child(mut s, .Stalled)?
     }

@@ -163,11 +163,12 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn keep_file(file: freemix.server.KeptFile) -> Option<Result<(), str>> {
-        let room = StatisticsDesk.takes_file()?
+        let room = StatisticsDesk.takes_file(file.native_still)?
+        if StatisticsDesk.kept_file(file) is .Some(answer) { return .Some(answer) }
         if !room { return .Some(.Err("the last file is still being written")) }
         let made = state.with { core => station_file(media, core, file) }
         match move made {
-            .Ok(made) => .Some(if StatisticsDesk.keep_file(move made) { .Ok(()) } else { .Err("the last file is still being written") }),
+            .Ok(made) => .Some(StatisticsDesk.keep_file(move made, file)),
             .Err(why) => .Some(.Err(why)),
         }
     }

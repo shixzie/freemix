@@ -50,6 +50,7 @@ pub enum RemoteAction {
     /// `guest` is who must be in the slot.
     Talk { action: freemix.routing.TalkBoardAction, guest: Option<u64> }
     Page { action: PageAction }
+    Still { name: str, input: Option<u64> }
     VirtualDesk { action: VirtualDeskAction, repeat: Option<ProductionRepeat> }
     Browser { action: BrowserCall, repeat: Option<ProductionRepeat> }
     Surface { call: SurfaceCall }
@@ -188,7 +189,7 @@ priv fn remote_options(args: Vec<str>, guests: bool = false) -> RemoteOptions fa
 /// The first words that also have a `remote-VERB` form, besides the routing words.
 priv fn is_board_word(word: str) -> bool {
     is_desk_word(word) || is_production_word(word) || word is "mic" | "ptz" | "live-delay"
-        | "plugins" | "plugin" | "guests" | "guest" | "talk" | "page" | "disc" | "vset" | "browser" | "surface" | "source" | "stats" | "alerts" | "relay" | "sip" | "monitor" | "intercom" | "lut"
+        | "plugins" | "plugin" | "guests" | "guest" | "talk" | "page" | "disc" | "still" | "vset" | "browser" | "surface" | "source" | "stats" | "alerts" | "relay" | "sip" | "monitor" | "intercom" | "lut"
 }
 
 /// The command words of `remote-VERB`: `cues` stays one word, and `cue-go`
@@ -233,7 +234,8 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
     if command == "plugins" || command == "plugin" { return parse_plugin(endpoint, args)? }
     if command == "guests" || command == "guest" { return parse_guest(endpoint, args)? }
     if command == "talk" { return parse_talk(endpoint, args)? }
-    if command == "page" || command == "disc" { return parse_page(endpoint, args)? }
+    if command is "page" | "disc" { return parse_page(endpoint, args)? }
+    if command == "still" { return parse_still(endpoint, args)? }
     if command == "vset" { return parse_virtual_desk_remote(endpoint, args)? }
     if command == "browser" { return parse_browser(endpoint, args)? }
     if command == "surface" { return parse_surface_desk(endpoint, args)? }
@@ -417,6 +419,7 @@ pub fn remote_help() -> str {
     out.push(plugin_remote_help())
     out.push(guest_remote_help())
     out.push(page_remote_help())
+    out.push(still_help())
     out.push(virtual_desk_remote_help())
     out.push(browser_remote_help())
     out.push(surface_remote_help())
