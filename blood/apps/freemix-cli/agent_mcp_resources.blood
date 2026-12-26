@@ -19,7 +19,7 @@ priv const MCP_REPORTS: u64 = 16
 priv const MCP_REPORT_BYTES: u64 = 262144
 
 /// Every code an agent can be given, with what to do about it.
-priv const MCP_ERROR_CODES: [(str, str); 50] = [
+priv const MCP_ERROR_CODES: [(str, str); 53] = [
     ("outcome_unknown", "The change may or may not have been made. Read the state before anything else. Never repeat it with a new retryKey."),
     ("revision_conflict", "The show changed since you read it. Read it again and plan again; currentRevision is the revision now."),
     ("conflict", "The change does not fit the current state, or its retryKey was used before with other arguments."),
@@ -65,6 +65,9 @@ priv const MCP_ERROR_CODES: [(str, str); 50] = [
     ("code_limit", "The program did too much work or held too much data. completed lists the changes made before."),
     ("code_stopped", "The program stopped itself with throw. completed lists the changes made before."),
     ("wait_timeout", "wait_for did not see what it waited for in time. The message has the last value."),
+    ("run_unknown", "There is no program of this name to resume. The message lists those there are."),
+    ("run_busy", "Another process is running this program."),
+    ("run_lost", "The kept program cannot be used. Read the state, and write a new program."),
     ("cancelled", "The client cancelled the request before its next call. completed lists the changes made before."),
     ("client_gone", "The client stopped reading before the next call was sent."),
     ("unknown_tool", "Use execute or search."),
@@ -134,6 +137,7 @@ priv fn mcp_resources(s: McpSession, params: std.json.Value) -> str fails { McpF
     let rows: Vec<str> = [
         mcp_resource(MCP_URI_METHODS, "methods", "FreeMix methods", "Every method this launch may use, by domain, without input schemas.", MCP_JSON),
         mcp_resource(MCP_URI_CODE, "code-mode", "Code Mode", "The language of execute, with an example and its limits.", "text/plain"),
+        mcp_resource("freemix://programs", "programs", "Kept programs", "Programs of the last day: those cut short, which execute can resume, and ended ones, whose answer it gives again.", MCP_JSON),
         mcp_resource(MCP_URI_GRANTS, "grants", "Access and grants", "What limits a launch, and which grants this one has.", MCP_MARKDOWN),
         mcp_resource(MCP_URI_ERRORS, "errors", "Error codes", "Every error code, and what to do about it.", MCP_MARKDOWN),
         mcp_resource(MCP_URI_CANCELLED, "cancelled", "Cancelled requests", "What the latest cancelled tool calls had already done. They are not answered, so read this after cancelling.", MCP_JSON),
@@ -166,6 +170,11 @@ priv fn mcp_ask(method: str, args: std.json.Value) -> std.json.Value needs { Age
 
 /// Reads the title's revision and then its still, with the same methods and
 /// grants as a tool call.
+priv fn mcp_programs() -> str needs { AgentTools } fails { McpFault } {
+    let rows = AgentTools.programs() catch { e => fail mcp_fault(MCP_INTERNAL, "${e.code}: ${e.message}") }
+    "{\"programs\":${rows.encode()}}"
+}
+
 priv fn mcp_title_still(uri: str, title: str) -> str needs { AgentTools } fails { McpFault } {
     let ask = std.json.object()
     ask.push("title", agent_string(title))
@@ -322,9 +331,10 @@ priv fn mcp_read_resource(s: McpSession, params: std.json.Value, modern: bool) -
     if mcp_title_uri(uri) is .Some(title) { return mcp_title_still(uri, title)? }
     let found: Option<(str, str)> = match uri {
         "freemix://methods" => .Some((MCP_JSON.clone(), mcp_index(s))),
-        "freemix://code-mode" => .Some(("text/plain", agent_code_help())),
+        "freemix://code-mode" => .Some(("text/plain", agent_code_help(s.access.code))),
         "freemix://grants" => .Some((MCP_MARKDOWN.clone(), mcp_grants_text(s))),
         "freemix://errors" => .Some((MCP_MARKDOWN.clone(), mcp_errors_text())),
+        "freemix://programs" => .Some((MCP_JSON.clone(), mcp_programs()?)),
         "freemix://cancelled" => .Some((MCP_JSON.clone(), mcp_reports_text(s))),
         _ => {
             let page: Option<str> = if uri.starts_with("freemix://methods/") {

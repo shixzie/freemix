@@ -1,12 +1,17 @@
 namespace freemix.codemode
 
-// A saved run: "FMC1", a FNV-1a sum of the rest, the length of a JSON head, the head, and the VM's own
-// snapshot. The sum finds damage, not forgery: keep the file where only its owner can write.
+// A saved program: "FMC2", an HMAC-SHA-256 of all that follows, the engine's name, the SHA-256 of the
+// program, a JSON head and the VM's own snapshot. The VM trusts its snapshot, and one that was made up
+// can end the process. So nothing behind the seal is read before the seal is found to be ours.
 
-priv const MAGIC: str = "FMC1"
-priv const FRONT: u64 = 16
-/// The VM refuses more than this too.
-priv const MAX_SAVED: u64 = 67_108_864
+priv const MAGIC: str = "FMC2"
+priv const SEAL: u64 = 32
+/// Magic and seal.
+priv const FRONT: u64 = 36
+
+/// The engine that this package was built with: commit, and the sum of the vendored tree. A test holds
+/// it against the tree itself.
+pub const ENGINE: str = "psychoscript 430022e5 74bd6c6ae5fd3b3e"
 
 @derive(std.Json)
 priv struct Head {
@@ -20,62 +25,94 @@ priv struct Head {
     times: Vec<i64>
 }
 
-pub struct BadState { pub reason: str }
-
-@overflow(wrap)
-priv fn sum_of(bytes: [u8], from: u64) -> u64 {
-    let h: u64 = 14695981039346656037
-    for i in from..bytes.len() { h = (h ^ bytes[i].to_u64()) * 1099511628211 }
-    h
+@derive(std.Json)
+pub struct BadState {
+    /// ended state_too_large not_sealed engine_changed program_changed state_damaged
+    pub error: str
+    pub message: str
 }
 
-/// The whole held program. Refused once it has ended.
-pub fn Run.save(mut run: Run) -> Vec<u8> fails { BadState } {
-    if run.ended.is_some() { fail BadState { reason: "The program has ended." } }
+/// The whole held program, sealed with `key`: 32 secret bytes for this one run.
+pub fn Run.save(mut run: Run, key: [u8]) -> Vec<u8> fails { BadState } {
+    if run.ended.is_some() { fail BadState { error: "ended", message: "The program has ended." } }
+    if key.len() != SEAL { fail BadState { error: "not_sealed", message: "A seal needs a key of 32 bytes." } }
     let nothing = std.bytes.Bytes.zeroed(1)
     let none: [u8] = nothing.slice_mut(0, 0)
     let size = ps.abi_snapshot_out(mut run.vm, mut none)
-    if size <= 0 || size.to_u64() > MAX_SAVED { fail BadState { reason: "The program is too large to save." } }
+    if size <= 0 || size.to_u64() > run.limits.state_bytes {
+        fail BadState { error: "state_too_large", message: "The program holds ${size} bytes, more than the ${run.limits.state_bytes} that can be saved. Keep less in variables across a write or a wait." }
+    }
     let vm = std.bytes.Bytes.zeroed(size.to_u64())
     let room: [u8] = vm.slice_mut(0, vm.len())
     let _ = ps.abi_snapshot_out(mut run.vm, mut room)
-    let head = Head { line: run.shape.line, column: run.shape.column, returned: run.shape.returned, lead: run.shape.lead, refused: run.refused.clone(), loose: run.loose, ids: [], times: [] }
+    let head = Head {
+        line: run.shape.line, column: run.shape.column, returned: run.shape.returned, lead: run.shape.lead
+        refused: run.refused.clone(), loose: run.loose, ids: [], times: []
+    }
     for row in run.seen { head.ids.push(row.0); head.times.push(row.1) }
     let text = std.json.encode(head)
-    let body = std.bytes.Bytes.with_capacity(text.len() + vm.len() + 4)
+    let body = std.bytes.Bytes.with_capacity(text.len() + vm.len() + 128)
+    body.push_u32_le(ENGINE.len().to_u32())
+    body.push_str(ENGINE)
+    body.push_bytes(run.program)
     body.push_u32_le(text.len().to_u32())
     body.push_str(text)
     body.push_bytes(vm.view_of())
-    let out = std.bytes.Bytes.with_capacity(body.len() + 12)
+    let out = std.bytes.Bytes.with_capacity(body.len() + FRONT)
     out.push_str(MAGIC)
-    out.push_u64_le(sum_of(body.view_of(), 0))
+    out.push_bytes(std.crypto.hmac_sha256(key, body.view_of()))
     out.push_bytes(body.view_of())
     out.into_vec()
 }
 
-/// A program held where it was saved. Its limits are the ones given here, less what it has used.
-// bandage-ignore-next-line unused-export -- stage D, the resuming of programs, calls it once saved programs are sealed
-pub fn load(bytes: [u8], limits: Limits) -> Run needs { std.sys.Clock } fails { BadState } {
+/// What stands behind a good seal, of this engine and of this program: head and snapshot.
+priv fn opened(bytes: [u8], key: [u8], code: str, most: u64) -> (Head, [u8]) from { bytes } fails { BadState } {
     let magic: [u8] = MAGIC
-    if bytes.len() < FRONT || !std.bytes.eq(bytes[0..4], magic) { fail BadState { reason: "This is not a saved program." } }
-    if std.bytes.load_u64_le(bytes, 4) != sum_of(bytes, 12) { fail BadState { reason: "The saved program is damaged." } }
-    let long = std.bytes.load_u32_le(bytes, 12).to_u64()
-    if long > bytes.len() - FRONT { fail BadState { reason: "The saved program is damaged." } }
-    let head = try { std.json.decode_bytes<Head>(bytes[FRONT..FRONT + long])? } catch {
-        std.json.Bad { .. } => fail BadState { reason: "The saved program is damaged." },
+    if key.len() != SEAL || bytes.len() < FRONT || !std.bytes.eq(bytes[0..4], magic) {
+        fail BadState { error: "not_sealed", message: "This is not a saved program of this installation." }
     }
+    // Room for the head beside the snapshot.
+    if bytes.len() > most + 1_048_576 { fail BadState { error: "state_too_large", message: "The saved program is larger than ${most} bytes." } }
+    if !std.crypto.ct_eq(bytes[4..FRONT], std.crypto.hmac_sha256(key, bytes[FRONT..bytes.len()])) {
+        fail BadState { error: "not_sealed", message: "The saved program was changed, or belongs to another run or installation." }
+    }
+    // From here on the bytes are our own. The bounds are checked all the same.
+    let damaged = BadState { error: "state_damaged", message: "The saved program cannot be read." }
+    let at = FRONT
+    if bytes.len() < at + 4 { fail damaged }
+    let long = std.bytes.load_u32_le(bytes, at).to_u64()
+    if long != ENGINE.len() || bytes.len() < at + 4 + long + 36 || !std.bytes.eq(bytes[at + 4..at + 4 + long], std.bytes.of_str(ENGINE).view_of()) {
+        fail BadState { error: "engine_changed", message: "The program was saved by another version of FreeMix and cannot go on." }
+    }
+    at += 4 + long
+    if !std.bytes.eq(bytes[at..at + 32], std.crypto.sha256(std.bytes.of_str(code).view_of())) {
+        fail BadState { error: "program_changed", message: "The program is another one than was saved." }
+    }
+    at += 32
+    let size = std.bytes.load_u32_le(bytes, at).to_u64()
+    if size > bytes.len() - at - 4 { fail damaged }
+    let head = try { std.json.decode_bytes<Head>(bytes[at + 4..at + 4 + size])? } catch { std.json.Bad { .. } => fail damaged }
+    (head, bytes[at + 4 + size..bytes.len()])
+}
+
+/// A program held where it was saved. `code` is the program itself, `key` the one it was sealed with. Its
+/// limits are the ones given here, less what it has used.
+pub fn load(bytes: [u8], key: [u8], code: str, limits: Limits) -> Run needs { std.sys.Clock } fails { BadState } {
+    let (head, snapshot) = opened(bytes, key, code, limits.state_bytes)?
     let vm = machine(limits)
-    if ps.abi_snapshot_in(mut vm, bytes[FRONT + long..bytes.len()]) != 0 {
-        fail BadState { reason: "The saved program was made by another version, or is damaged." }
-    }
+    if ps.abi_snapshot_in(mut vm, snapshot) != 0 { fail BadState { error: "state_damaged", message: "The saved program cannot be read." } }
     let seen: Vec<(u64, i64)> = []
     for i in 0..std.num.min<u64>(head.ids.len(), head.times.len()) {
         // A time that a day can be added to.
         seen.push((head.ids[i], std.num.min<i64>(head.times[i], 9_000_000_000_000_000)))
     }
     let shape = Shape { source: "", line: head.line, column: head.column, returned: head.returned, lead: head.lead }
-    let run = Run { vm: move vm, limits, shape: move shape, seen: move seen, refused: head.refused.clone(), open: [], loose: head.loose, ended: .None }
-    if run.waiting().is_empty() { fail BadState { reason: "The saved program waits for nothing." } }
-    for held in run.waiting() { run.open.push(Open { call: held.call.clone(), shown: true }) }
+    let run = Run {
+        vm: move vm, limits, shape: move shape, program: std.crypto.sha256(std.bytes.of_str(code).view_of()), seen: move seen
+        refused: head.refused.clone(), open: [], loose: head.loose, ended: .None
+    }
+    let held = run.waiting()
+    if held.is_empty() { fail BadState { error: "state_damaged", message: "The saved program waits for nothing." } }
+    for one in held { run.open.push(Open { call: one.call.clone(), shown: true }) }
     run
 }

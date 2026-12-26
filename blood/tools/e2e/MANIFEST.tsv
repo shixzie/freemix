@@ -139,6 +139,7 @@ stinger_paging.sh	freemixd,freemix-cli	-	50	SW-003	switcher	check	-
 stinger_replay.sh	freemixd,freemix-cli	mediamtx	900	SW-003,OR-013	switcher	check	quiet
 vet_daemon.sh	freemixd,freemix-cli	-	80	-	hostile	check	-
 confine_hostile.sh	freemix-confine-probe	-	60	-	hostile	check	-
+program_child.sh	freemix-cli	-	120	-	hostile	check	-
 vet_files.sh	freemix-cli,freemix-rejoin-probe	-	120	-	hostile	check
 vet_files_bench.sh	freemix-cli	-	60	-	hostile	bench
 unsafe_disk.sh	freemixd,freemix-cli	dosfstools,exfat-fuse	900	-	hostile	check	kernel

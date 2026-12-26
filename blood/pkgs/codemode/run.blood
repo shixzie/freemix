@@ -5,6 +5,8 @@ pub struct Run {
     priv vm: ps.Runtime
     priv limits: Limits
     priv shape: Shape
+    /// SHA-256 of the program as it was given.
+    priv program: [u8; 32]
     /// When each held call was first seen, by call id.
     priv seen: Vec<(u64, i64)>
     priv refused: Vec<Refusal>
@@ -55,11 +57,26 @@ priv fn failed(move fault: Fault, logs: Vec<str>) -> Report {
 
 /// Starts a program and runs it until it ends or is held.
 pub fn start(code: str, limits: Limits) -> Run needs { Tools, std.sys.Clock } {
+    let run = compiled(code, limits)
+    if run.ended.is_some() { return run }
+    let source = shape_wrapped(run.shape)
+    let stretch = std.sync.Shared.new_mutex<Stretch>(Stretch {})
+    provide { Hooks(limits.calls, stretch.share()), ps.NoHost, ps.InternalSecrets, ps.NoCodeStore } {
+        let out = ps.rt_eval_resumable_batch(mut run.vm, source)
+        settle(mut run, move out)
+    }
+    note_stretch(mut run, stretch.with_mutex { all => all.held.clone() }, stretch.with_mutex { all => all.refused.clone() })
+    std.sync.Shared.release_mutex(move stretch)
+    run
+}
+
+/// A program that can start, or that has ended because it cannot be compiled.
+priv fn compiled(code: str, limits: Limits) -> Run needs { std.sys.Clock } {
     let vm = machine(limits)
     let shape = shape_of(code)
     if code.len() > limits.source_bytes {
         let fault = Fault { error: "syntax_error", message: "The program is longer than ${limits.source_bytes} bytes." }
-        return Run { vm: move vm, limits, shape: move shape, seen: [], refused: [], open: [], loose: false, ended: .Some(failed(move fault, [])) }
+        return Run { vm: move vm, limits, shape: move shape, program: std.crypto.sha256(std.bytes.of_str(code).view_of()), seen: [], refused: [], open: [], loose: false, ended: .Some(failed(move fault, [])) }
     }
     // On its own first: a syntax error is then told at its own place, and nothing closes the wrapper early.
     let refused = ps.rt_compile(mut vm, shape.source)
@@ -67,20 +84,11 @@ pub fn start(code: str, limits: Limits) -> Run needs { Tools, std.sys.Clock } {
         shape = shape_plain(code)
         refused = ps.rt_compile(mut vm, shape.source)
     }
-    let run = Run { vm: move vm, limits, shape: move shape, seen: [], refused: [], open: [], loose: false, ended: .None }
+    let run = Run { vm: move vm, limits, shape: move shape, program: std.crypto.sha256(std.bytes.of_str(code).view_of()), seen: [], refused: [], open: [], loose: false, ended: .None }
     if refused is .Err(_) {
         run.shape.lead = 0
         run.ended = .Some(report_of(mut run, [], false))
-        return run
     }
-    let source = shape_wrapped(run.shape)
-    let held = std.sync.Shared.new_mutex<Vec<Call>>([])
-    provide { Hooks(limits.calls, held.share()), ps.NoHost, ps.InternalSecrets, ps.NoCodeStore } {
-        let out = ps.rt_eval_resumable_batch(mut run.vm, source)
-        settle(mut run, move out)
-    }
-    note_open(mut run, held.with_mutex { all => all.clone() })
-    std.sync.Shared.release_mutex(move held)
     run
 }
 
@@ -123,7 +131,8 @@ priv fn settle(mut run: Run, move out: ps.OutcomeData) needs { ps.Host, ps.Secre
 }
 
 /// The calls of the last stretch join the open ones. The host sees them only if the program still runs.
-priv fn note_open(mut run: Run, fresh: Vec<Call>) {
+priv fn note_stretch(mut run: Run, fresh: Vec<Call>, refused: Vec<Refusal>) {
+    for one in refused { run.refused.push(one.clone()) }
     let shown = run.ended.is_none()
     for call in fresh { run.open.push(Open { call: call.clone(), shown }) }
 }
@@ -177,9 +186,9 @@ pub fn Run.answer(mut run: Run, id: u64, reply: Reply) -> bool needs { Tools, st
     let (refused, code, text) = match reply {
         .Hold => return true
         .Value { json } => (false, "", json.clone())
-        .Refused { code, message } => (true, code.clone(), std.json.encode(message))
+        .Refused { code, message, fields } => (true, code.clone(), refusal_text(message, fields))
     }
-    if reply is .Refused { code: why, message } {
+    if reply is .Refused { code: why, message, .. } {
         for held in run.waiting() {
             if held.call.id == id { run.refused.push(Refusal { id, path: held.call.path.clone(), code: why.clone(), message: message.clone() }) }
         }
@@ -187,19 +196,32 @@ pub fn Run.answer(mut run: Run, id: u64, reply: Reply) -> bool needs { Tools, st
     let still: Vec<Open> = []
     for row in run.open { if row.call.id != id { still.push(row.clone()) } }
     run.open = move still
-    let held = std.sync.Shared.new_mutex<Vec<Call>>([])
-    provide { Hooks(run.limits.calls, held.share()), ps.NoHost, ps.InternalSecrets, ps.NoCodeStore } {
+    let stretch = std.sync.Shared.new_mutex<Stretch>(Stretch {})
+    provide { Hooks(run.limits.calls, stretch.share()), ps.NoHost, ps.InternalSecrets, ps.NoCodeStore } {
         let out = ps.rt_resume_call(mut run.vm, id, refused, code, text)
         settle(mut run, move out)
     }
-    note_open(mut run, held.with_mutex { all => all.clone() })
-    std.sync.Shared.release_mutex(move held)
+    note_stretch(mut run, stretch.with_mutex { all => all.held.clone() }, stretch.with_mutex { all => all.refused.clone() })
+    std.sync.Shared.release_mutex(move stretch)
     true
+}
+
+/// The fault with the call that it came from.
+priv fn blamed(fault: Fault, refused: Vec<Refusal>) -> Fault {
+    let out = fault.clone()
+    if fault.error == "call_failed" {
+        for one in refused { if one.code == fault.code && one.message == fault.message { out.call = one.id } }
+    }
+    out
 }
 
 /// `.None` while the program is held.
 pub fn Run.report(run: Run) -> Option<Report> {
     let report = run.ended.clone()?
+    report.fault = match run.ended.clone()?.fault {
+        .Some(fault) => .Some(blamed(fault, run.refused))
+        .None => .None
+    }
     report.refused = run.refused.clone()
     report.open = run.open.clone()
     .Some(report)

@@ -1,5 +1,5 @@
 """The cases of agent_rundown.sh."""
-import itertools, json, os, re, select, socket, subprocess, sys, threading, time
+import itertools, json, os, re, select, socket, stat, subprocess, sys, threading, time
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -196,6 +196,9 @@ class Agent:
                 raise SystemExit(f"change {count} did not come: {json.dumps(got)[:900]}")
             self.notes.append(got)
 
+    def programs(self):
+        return json.loads(self.ask("resources/read", {"uri": "freemix://programs"})["contents"][0]["text"])["programs"]
+
     def kill(self):
         self.p.kill()
         self.p.wait()
@@ -267,6 +270,15 @@ def quiet_cue(name, d, a, count):
     check(f"{name}: cue {QUIET + 1} stays until its microphone is heard", still == str(CUES[QUIET][0]), still)
 
 
+def kept_file(home):
+    folder = home + "/.local/state/freemix/programs"
+    files = [f for f in os.listdir(folder) if f.endswith(".state")]
+    modes = {stat.S_IMODE(os.stat(f"{folder}/{f}").st_mode) for f in files} | {stat.S_IMODE(os.stat(folder).st_mode)}
+    check("the kept program is only for its owner", files and modes == {0o600, 0o700}, [oct(m) for m in modes])
+    raw = b"".join(open(f"{folder}/{f}", "rb").read() for f in files)
+    check("no token is in it", rx.TOKEN.encode() not in raw and rx.OPERATOR.encode() not in raw, f"{len(raw)} bytes")
+
+
 def plain(d, home, project):
     """A model that has only seen tools/list: one call to look, one to run."""
     d.mute(True)
@@ -279,27 +291,52 @@ def plain(d, home, project):
     data = finished("two calls", a.answer())
     check("two calls: it recovered from the input that is not there", any("cue 2:" in line for line in data["logs"]) and len(data["refused"]) >= 1, data["logs"])
     books("two calls", d, before, data, 1)
+    kept_file(home)
     a.p.stdin.close()
     check("the agent's server ends with its client", a.p.wait(20) == 0)
 
 
-def cut_off(d, home, project):
-    """The same program, while its link is cut twice right after a change was sent and once at rest."""
+def broken(d, home, project):
+    """The same program. Its server is killed four times and its link cut three times."""
     d.mute(True)
     before = look(d)
     link = Link(d.control)
     a = Agent(home, link.at, project)
     a.start(code=program())
-    a.changes(3)
-    link.armed = True
-    quiet_cue("cut link", d, a, changes(before, QUIET + 1))
-    link.armed = True
-    a.changes(changes(before, 9))
+    run, told = None, 0
+    # Changes that were told when it dies, and how long after.
+    for step, (count, after) in enumerate([(2, 0.0), (5, 0.003), (changes(before, 4), 0.7), (None, 0), (changes(before, 7), 0.01)]):
+        if count is None:
+            quiet_cue("cut short", d, a, changes(before, QUIET + 1) - told)
+            link.armed = True
+            continue
+        a.changes(count - told)
+        time.sleep(after)
+        a.kill()
+        a = Agent(home, link.at, project)
+        open_runs = [p for p in a.programs() if p["state"] == "unfinished"]
+        if not check(f"cut short: after kill {step + 1} the program is there to resume", len(open_runs) == 1 and (run or open_runs[0]["run"]) == open_runs[0]["run"]
+                     and open_runs[0]["run"] in a.hello["instructions"], json.dumps(open_runs)):
+            raise SystemExit(1)
+        run, told = open_runs[0]["run"], int(open_runs[0]["completed"])
+        a.start(resume=run)
+        if step == 1:
+            link.armed = True
+    a.changes(changes(before, 9) - told)
     link.cut()
-    data = finished("cut link", a.answer())
-    check("cut link: twice after a change was sent, and once at rest", link.cuts == 3, link.cuts)
-    books("cut link", d, before, data, 1)
+    other = Agent(home, link.at, project)
+    busy = other.ask("tools/call", {"name": "execute", "arguments": {"resume": run}})
+    check("cut short: nobody else can run it meanwhile", busy["isError"] and busy["structuredContent"]["code"] == "run_busy", json.dumps(busy["structuredContent"])[:300])
+    data = finished("cut short", a.answer())
+    check("cut short: the link was cut after two changes were sent, and once at rest", link.cuts == 3, link.cuts)
+    books("cut short", d, before, data, 1)
     a.kill()
+    revision = d.one("show.get")["revision"]
+    again = other.ask("tools/call", {"name": "execute", "arguments": {"resume": run}})
+    check("cut short: its answer can be fetched again, and changes nothing", again["structuredContent"] == data and d.one("show.get")["revision"] == revision)
+    lost = other.ask("tools/call", {"name": "execute", "arguments": {"resume": "run-1"}})["structuredContent"]
+    check("an unknown run is refused with those there are", lost["code"] == "run_unknown" and run in lost["message"], lost["message"])
+    other.kill()
 
 
 CUT = "const s = await tools.show.get({}); await tools.switcher.cut({ project: s.project, log: s.log, revision: s.revision });"
@@ -390,7 +427,7 @@ def main():
             time.sleep(0.5)
         project = d.one("show.get")["project"]
         plain(d, home, project)
-        cut_off(d, home, project)
+        broken(d, home, project)
         refusals(d, home, project)
         takeover(d, home, project)
         check("the daemon ends in order", d.stop() == 0)

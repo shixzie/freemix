@@ -1,0 +1,10 @@
+/// `freemix.program_child`: the process of its own that a program of `freemix.codemode` runs in. The program that
+/// starts it is the same executable, which takes away its own rights (`freemix.confine`) before it reads a line.
+Package {
+    name: "freemix.program_child"
+    deps: [
+        Dep { name: "freemix.codemode" }
+        Dep { name: "freemix.confine", allow_ffi: true }
+        Dep { name: "freemix.process", allow_ffi: true }
+    ]
+}

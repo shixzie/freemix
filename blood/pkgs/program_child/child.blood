@@ -1,0 +1,56 @@
+namespace freemix.program_child
+
+// The child's side. `main` calls `program_command` first, before any thread.
+
+pub const PROGRAM_COMMAND: str = "run-program"
+
+/// Runs as the child when the command line says so, and gives its exit status.
+pub fn program_command(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, freemix.confine.Kernel } {
+    if args.is_empty() || args[0] != PROGRAM_COMMAND { return .None }
+    let want = if args.len() == 2 { freemix.confine.confinement_of(args[1]) } else { Option<freemix.confine.Confinement>.None }
+    if !(want is .Some(given) && given.profile is .Program) {
+        std.sys.Stdio.eprintln("run-program is for the program's own use")
+        return .Some(2)
+    }
+    let .Some(confinement) = want else { return .Some(2) }
+    let report = freemix.confine.confine(confinement) catch {
+        e => {
+            std.sys.Stdio.eprintln(e.message)
+            return .Some(3)
+        }
+    }
+    provide { PipeLine } {
+        freemix.codemode.Line.send(report.line())
+        freemix.codemode.serve()
+    }
+    .Some(0)
+}
+
+priv layer PipeLine: freemix.codemode.Line needs { std.sys.Stdio } {
+    /// What was read behind the last whole line.
+    let rest: std.sync.Mutex<Vec<u8>> = std.sync.Mutex.new([])
+
+    // lint-ignore silent_try_discard -- a parent that is gone is noticed by the next receive, which ends the child
+    fn send(line: str) { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) }
+    fn receive() -> Option<str> {
+        let have = rest.with { kept => kept.clone() }
+        let looked: u64 = 0
+        loop {
+            while looked < have.len() {
+                if have[looked] == '\n' {
+                    let line = std.text.from_utf8_lossy(have[0..looked])
+                    rest.with { mut kept => kept = have[looked + 1..have.len()].to_vec() }
+                    return .Some(line)
+                }
+                looked += 1
+            }
+            // The parent sends one line at a time.
+            if have.len() > freemix.codemode.MAX_LINE + 1_048_576 { return .None }
+            let more = std.bytes.Bytes.with_capacity(65_536)
+            // lint-ignore silent_catch -- a broken pipe and its end are the same: the parent is gone
+            let got = std.sys.Stdio.read_in_max(mut more, 65_536) catch { _ => 0 }
+            if got == 0 { return .None }
+            for b in more.view_of() { have.push(b) }
+        }
+    }
+}

@@ -1,0 +1,121 @@
+namespace freemix.program_child
+
+// The parent's side: a child for each program.
+
+pub struct ProgramLaunch {
+    /// The executable that calls `program_command`.
+    pub program: str
+    /// Memory that the child may write to.
+    pub memory_mib: u64 = 256
+    /// Processor time of the child's whole life.
+    pub cpu_seconds: u64 = 30
+}
+
+/// This very executable, whose path is `own`.
+pub fn program_launch(own: str) -> ProgramLaunch {
+    // On Linux this names the running file even after an update has replaced it on the disk.
+    ProgramLaunch { program: if std.os.target() is .Linux { "/proc/self/exe" } else { own.clone() } }
+}
+
+/// What the operator should know about programs on this system, None when every rule holds.
+pub fn program_warning() -> Option<str> {
+    if std.os.linux() { return .None }
+    freemix.confine.Report { profile: .Program, missing: [.Files, .Network, .Processes, .Priority] }.warning("the processes of programs")
+}
+
+priv const START_MS: u64 = 10_000
+
+/// One child for each program, by its number in the process table.
+pub layer ChildWire(launch: ProgramLaunch): freemix.codemode.Wire needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs } {
+    fn open() -> u64 fails { freemix.codemode.Gone } { child_started(launch)? }
+    fn turn(child: u64, line: str, patience_ms: u64) -> str fails { freemix.codemode.Gone } { child_turn(child, launch, "${line}\n", patience_ms)? }
+    fn close(child: u64) {
+        // lint-ignore silent_try_discard -- it is gone already, or the process table ends it with its own scope
+        let _ = try freemix.process.Processes.abort(child)
+    }
+}
+
+priv fn gone(error: str, message: str) -> freemix.codemode.Gone { freemix.codemode.Gone { error: error.clone(), message: message.clone() } }
+
+/// Starts the child and checks with the system that it has given up its rights.
+priv fn child_started(launch: ProgramLaunch) -> u64 needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs } fails { freemix.codemode.Gone } {
+    let want = freemix.confine.Confinement { profile: .Program, cpu_seconds: launch.cpu_seconds, memory_mib: launch.memory_mib, step_back: 10 }
+    let id = freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: launch.program.clone(), args: [PROGRAM_COMMAND, want.word()], env: .Some([]), stdin: true, stdin_bytes: 1_048_576, stdout: true
+        stdout_bytes: 1_048_576, stderr_limit: 4_096, orphan: .End { terminate_ms: 0 }
+    }) catch { _ => fail gone("child_missing", "The process for programs could not be started.") }
+    let first = child_turn(id, launch, "", START_MS)?
+    let status = freemix.process.Processes.poll_once(id) catch { _ => fail child_lost(id, "The process for programs was lost.") }
+    let report = freemix.confine.confine_check(status.pid, first, .Program) catch { why => fail child_lost(id, "${why.message()}.") }
+    // Every Linux that we support has these rules, so a missing one means that something is wrong. Other systems have none
+    // yet: there the engine's own limits hold, and its only way out are the two pipes.
+    if std.os.linux() && !report.missing.is_empty() { fail child_lost(id, "${report.warning("programs") ?? "This machine cannot confine programs"}.") }
+    id
+}
+
+priv fn child_lost(id: u64, message: str) -> freemix.codemode.Gone needs { freemix.process.Processes } {
+    // lint-ignore silent_try_discard -- the process table ends what is left when its scope ends
+    let _ = try freemix.process.Processes.abort(id)
+    gone("not_confined", message)
+}
+
+/// Sends `text` and reads one line. The child is gone when this fails.
+priv fn child_turn(id: u64, launch: ProgramLaunch, text: str, patience_ms: u64) -> str needs { freemix.process.Processes, std.sys.Clock } fails { freemix.codemode.Gone } {
+    try { child_line(id, launch, text, patience_ms)? } catch {
+        freemix.codemode.Gone { error, message } => {
+            // lint-ignore silent_try_discard -- the process table ends what is left when its scope ends
+            let _ = try freemix.process.Processes.abort(id)
+            fail gone(error, message)
+        }
+        _ => {
+            // lint-ignore silent_try_discard -- as above
+            let _ = try freemix.process.Processes.abort(id)
+            fail gone("child_gone", "The program's process was lost.")
+        }
+    }
+}
+
+priv fn child_line(id: u64, launch: ProgramLaunch, text: str, patience_ms: u64) -> str
+    needs { freemix.process.Processes, std.sys.Clock } fails { freemix.codemode.Gone, freemix.process.ProcError } {
+    let bytes: [u8] = text
+    let sent: u64 = 0
+    let have: Vec<u8> = []
+    let into: Vec<u8> = Vec.filled(65_536, 0u8)
+    let end = std.sys.Clock.now() + patience_ms * 1_000_000
+    loop {
+        if sent < bytes.len() {
+            match freemix.process.Processes.write(id, .Stdin, bytes[sent..])? {
+                .Moved { bytes: n } => sent += n
+                .Blocked => {}
+                // Its status says why.
+                .Closed => sent = bytes.len()
+            }
+        }
+        match freemix.process.Processes.read(id, .Stdout, mut into)? {
+            .Moved { bytes: n } => {
+                for i in 0..n { have.push(into[i]) }
+                // It speaks only when asked, so a line end is the last byte.
+                if n > 0 && have[have.len() - 1] == '\n' { return std.text.from_utf8_lossy(have[0..have.len() - 1]) }
+                if have.len() > freemix.codemode.MAX_LINE { fail gone("child_broken", "The program's process sent too long a line.") }
+                continue
+            }
+            .Closed => {
+                if freemix.process.Processes.poll_once(id)?.phase is .Exited { exit } { fail child_end(exit, launch) }
+                std.sys.Clock.sleep(std.time.nanos(200_000))
+            }
+            .Blocked => {}
+        }
+        if std.sys.Clock.now() >= end { fail gone("time_limit", "The program's process gave no answer in ${patience_ms / 1_000} seconds and was ended.") }
+        let _ = freemix.process.Processes.wait(id, sent < bytes.len(), 50)?
+    }
+}
+
+priv fn child_end(exit: freemix.process.ProcExit, launch: ProgramLaunch) -> freemix.codemode.Gone {
+    match exit {
+        // SIGXCPU, and SIGKILL when that did not help.
+        .Signal { number: 24 } => gone("time_limit", "The program used ${launch.cpu_seconds} seconds of processor time, which is the most.")
+        .Signal { number } => gone("child_ended", if freemix.confine.confine_ended_by(number) is .Some(why) { "The program's process was ended: ${why}." } else { "The program's process ended with signal ${number}. The most memory it may use is ${launch.memory_mib} MiB." })
+        .Code { code } => gone("child_ended", "The program's process ended with status ${code}. The most memory it may use is ${launch.memory_mib} MiB.")
+        .Unknown => gone("child_ended", "The program's process ended.")
+    }
+}

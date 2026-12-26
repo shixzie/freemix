@@ -54,4 +54,6 @@ priv service AgentTools {
     /// One method by its path, for the command line and the resources. No client can name it.
     fn method(path: str, args: std.json.Value) -> std.json.Value fails { AgentError }
     fn instructions() -> str
+    /// The kept programs of this launch's project.
+    fn programs() -> std.json.Value fails { AgentError }
 }

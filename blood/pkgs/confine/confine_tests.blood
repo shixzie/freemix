@@ -82,3 +82,28 @@ test "hostile: a helper's first line is believed only when it is the report for 
         assert (try confine_check(1, Report { profile: .Effects }.line(), .Program)) == .Err(Refusal.OtherProfile)
     }
 }
+
+/// The nineteenth field of its line in /proc, counted behind the name.
+priv fn priority_of(pid: i32) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.Malformed, std.Overflow } {
+    let line = std.sys.Fs.read_text("/proc/${pid}/stat")?
+    let rest: str = line[line.rfind(")")? + 2..line.len()].clone()
+    let fields = rest.split(" ")
+    std.num.parse_i64(fields[16])?
+}
+
+test "confine: a helper steps back for other programs only when that is asked for, and the system says so" {
+    assert Confinement { profile: .Program }.step_back == 0
+    assert confinement_of("{\"profile\":\"Program\"}") == .Some(Confinement { profile: .Program })
+    assert Report { profile: .Program, missing: [.Priority] }.warning("programs") == .Some("this machine cannot confine programs: it takes the processor from the show as readily as the show from it")
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live, std.sys.SystemFs, Kernel } { provide { freemix.process.Processes.Posix } {
+        let id = freemix.process.Processes.start(freemix.process.ProcSpec { program: "sleep", args: ["30"] })?
+        let pid = freemix.process.Processes.poll_once(id)?.pid
+        let before = priority_of(pid)?
+        assert (try step_back(pid.to_u64(), 20)).is_err() && priority_of(pid)? == before
+        step_back(pid.to_u64(), 19)?
+        let after = priority_of(pid)?
+        freemix.process.Processes.abort(id)?
+        assert before < 19 && after == 19
+    } }
+}

@@ -105,9 +105,39 @@ priv layer CtMethods: AgentMethods needs { CtLog, std.sys.Clock.TestControl } {
     }
 }
 
+/// The processes of programs, in this very process and at the time of the test's clock. The real ones are in
+/// tools/e2e/program_child.sh.
+priv layer NearPrograms: freemix.codemode.Wire needs { std.sys.Clock.TestControl } {
+    let rows: std.sync.Mutex<Vec<freemix.codemode.Child>> = std.sync.Mutex.new([])
+    fn open() -> u64 fails { freemix.codemode.Gone } { near_open(rows) }
+    fn turn(child: u64, line: str, _patience_ms: u64) -> str fails { freemix.codemode.Gone } {
+        let now = std.sys.Clock.Test.reading()
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.nanos(now))
+            rows.with { mut all => all[child - 1].turn(line) }
+        }
+    }
+    fn close(_child: u64) {}
+}
+
+/// The same where the test has another clock.
+priv layer ClockedPrograms: freemix.codemode.Wire needs { std.sys.Clock } {
+    let rows: std.sync.Mutex<Vec<freemix.codemode.Child>> = std.sync.Mutex.new([])
+    fn open() -> u64 fails { freemix.codemode.Gone } { near_open(rows) }
+    fn turn(child: u64, line: str, _patience_ms: u64) -> str fails { freemix.codemode.Gone } { rows.with { mut all => all[child - 1].turn(line) } }
+    fn close(_child: u64) {}
+}
+
+priv fn near_open(rows: std.sync.Mutex<Vec<freemix.codemode.Child>>) -> u64 {
+    rows.with { mut all =>
+        all.push(freemix.codemode.Child.new())
+        all.len()
+    }
+}
+
 /// The JSON a program returns, or its error code and message.
 priv fn ct_run(code: str) -> str {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { CtLog.Memory } { provide { CtMethods } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { CtLog.Memory, NoCodeStore, NearPrograms } { provide { CtMethods } {
         try {
             let answer = agent_code(code)?
             match answer.get_view("result") {
@@ -132,7 +162,7 @@ priv struct CtReport {
 }
 
 priv fn ct_report(code: str, dry: bool = false) -> CtReport {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { CtLog.Memory } { provide { CtMethods } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { CtLog.Memory, NoCodeStore, NearPrograms } { provide { CtMethods } {
         let report = CtReport {
             answer: "", failed: false, unknown: false, retryable: false, path: "", completed: "", pending: "[]", line: 0, checks: [], sent: [],
         }
@@ -325,7 +355,9 @@ test "agent code: sleep and wait_for rest until their time, and see a cancellati
 test "agent code: size, calls and work are bounded" {
     assert ct_report("return '${std.text.repeat("a", 65_536)}'").answer.starts_with("invalid_code: ")
     let many = ct_report("for (;;) await tools.show.get({})")
-    assert many.answer.starts_with("code_limit: ") && many.sent.len() == 1_000
+    assert many.answer.starts_with("code_limit: ") && (many.sent.filter { line => line.starts_with("show.get") }).len() == 1_000
+    // A hundred a second: nine times it had to wait for the next second.
+    assert (many.sent.filter { line => line.starts_with("rest") }).len() == 36
     ct_fails("const d = await tools.data.big({bytes: 70000}); await tools.mix.cut({note: d.text})", "too_large: ")
     ct_fails("const a = []; for (;;) a.push('x'.repeat(1000) + a.length)", "code_limit: ")
     ct_fails("while (true) {}", "code_limit: ")
@@ -333,6 +365,34 @@ test "agent code: size, calls and work are bounded" {
     let long = ct_report("for (let i = 0; i < 400; i++) await tools.mix.long({}); return 1")
     assert !long.failed && long.answer.len() < 100_000
     ct_fails("await tools.mix.cut(5)", "invalid_argument: ")
+}
+
+/// One program under the limits of its launch.
+priv fn ct_limited(code: str, limits: CodeLimits) -> str {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { CtLog.Memory, NoCodeStore, NearPrograms } { provide { CtMethods } {
+        let answer = try { agent_code(code, false, "", limits)?.encode() } catch { e => "${e.code}: ${e.message}" }
+        let (_, sent) = CtLog.seen()
+        "${(sent.filter { line => line.starts_with("show") }).len()} ${CtLog.rested(0)} ${answer}"
+    } } }
+}
+
+test "agent code: an operator lowers the limits of a launch, and every text names the numbers" {
+    let ten = "for (let i = 0; i < 10; i++) await tools.show.get({}); return 1"
+    assert ct_limited(ten, CodeLimits { calls: 4 }).starts_with("4 0 code_limit: ")
+    assert ct_limited(ten, CodeLimits { per_second: 3 }).starts_with("10 3000 {\"result\":1,")
+    // Above the ceiling is the ceiling.
+    assert ct_limited("for (;;) await tools.show.get({})", CodeLimits { calls: 5_000, per_second: 5_000 }).starts_with("1000 0 code_limit: ")
+    let launch = agent_launch(["code", "--control", "127.0.0.1:9", "--program-calls", "7", "--program-calls-per-second", "5", "--program-compute-ms", "100"])?
+    assert launch.access.code.calls == 7 && launch.access.code.per_second == 5 && launch.access.code.compute_ms == 100
+    for bad in [("--program-calls", "1001"), ("--program-calls-per-second", "0"), ("--program-compute-ms", "2001")] {
+        assert (try agent_launch(["code", "--control", "127.0.0.1:9", bad.0, bad.1])).is_err()
+    }
+    let told = "at most 7 calls, 5 a second"
+    assert agent_about(launch.access, agent_catalogue()).contains(told) && agent_code_help(launch.access.code).contains(told)
+}
+
+test "agent code: the fields of a refusal can be read by the program" {
+    ct_is("try { await tools.show.lost({}) } catch (e) { return [e.code, e.hint, e.retryable] }", "[\"not_found\",\"look at show.get\",false]")
 }
 
 test "agent code: the help names the whole call shape and its example runs" {

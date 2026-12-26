@@ -9,7 +9,7 @@ priv fn agt_run(args: Vec<str>, input: str = "", token: str = OPERATOR) -> CliOu
     provide { freemix.vetting.FileTrial.Off, std.sys.MemFs, VsSteps(AGT_POLL_NS), DtNet, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Random.Fixed } {
         std.sys.Stdio.Capture.feed_text(input)
         // `installation.check` finds a machine without any program here.
-        let exit_code = provide { freemix.vetting.FileTrial.Off, std.sys.Process.Test } { agent_cli(args) }
+        let exit_code = provide { freemix.vetting.FileTrial.Off, std.sys.Process.Test, ClockedPrograms } { agent_cli(args) }
         CliOutcome { exit_code, stdout: std.sys.Stdio.Capture.stdout_text()?, stderr: std.sys.Stdio.Capture.stderr_text()? }
     }
 }

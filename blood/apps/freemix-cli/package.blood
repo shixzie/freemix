@@ -14,6 +14,8 @@ Package {
         Dep { name: "freemix.model" }
         Dep { name: "freemix.command" }
         Dep { name: "freemix.engine" }
+        Dep { name: "freemix.program_child", allow_ffi: true }
+        Dep { name: "freemix.confine", allow_ffi: true }
         Dep { name: "freemix.process", allow_ffi: true }
         Dep { name: "freemix.persistence" }
         Dep { name: "freemix.record" }

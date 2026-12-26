@@ -21,6 +21,16 @@ priv fn agent_instructions(access: AgentAccess) -> str {
     text
 }
 
+priv fn agent_unfinished(project: str) -> str needs { CodeStore } {
+    let open: Vec<str> = []
+    let rows = match (try code_listed(project)) {
+        .Ok(rows) => rows
+        .Err(e) => return " The kept programs cannot be read (${e.code})."
+    }
+    for row in rows { if row.state == "unfinished" { open.push(row.run.clone()) } }
+    if open.is_empty() { "" } else { " Programs cut short: ${std.text.join(open, ", ")}. To go on with one, call ${AGENT_EXECUTE} with resume." }
+}
+
 priv fn agent_tool(name: str, title: str, about: str, params: Vec<AgentParam>, writable: bool, external: bool)
     -> std.json.Value {
     let tool = std.json.object()
@@ -45,6 +55,7 @@ priv fn agent_about(access: AgentAccess, catalogue: Vec<AgentSpec>) -> str {
     let text: str = "Runs JavaScript against a live video show. Every method is await tools.<namespace>.<method>({ ... }). "
     text.push(if write { "Changes can be on air at once: read first, and confirm intent. " } else { "This launch is read-only. " })
     text.push(AGENT_RULES)
+    text.push(" One program: ${code_limits_told(access.code)}")
     text.push("\n\n${AGENT_TYPES}\nsleep(ms: number): Promise<null>\n${CODE_WAIT_HELP}\n\nNamespaces, with how many methods you may call:\n${std.text.join(agent_namespace_lines(catalogue, access), "\n")}")
     text.push("\n\nReady to use:\n${std.text.join(agent_pinned(catalogue, access), "\n")}")
     text
@@ -59,11 +70,12 @@ priv fn agent_tool_list(access: AgentAccess, catalogue: Vec<AgentSpec>) -> Vec<s
     ]
 }
 
-priv layer LocalAgentTools(access: AgentAccess, catalogue: Vec<AgentSpec>): AgentTools needs { AgentMethods, std.sys.Clock, std.sys.Random } {
+priv layer LocalAgentTools(access: AgentAccess, catalogue: Vec<AgentSpec>): AgentTools needs { AgentMethods, CodeStore, freemix.codemode.Wire, std.sys.Clock, std.sys.Random } {
     fn list() -> Vec<std.json.Value> { agent_tool_list(access, catalogue) }
     fn instructions() -> str {
-        agent_instructions(access)
+        "${agent_instructions(access)}${agent_unfinished(access.project)}"
     }
+    fn programs() -> std.json.Value fails { AgentError } { agent_value(code_listed(access.project)?)? }
     fn method(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
         if !agent_identifier(path) { fail agent_bad("method") }
         AgentMethods.invoke(path, args) catch { e => fail code_named(e, path) }
@@ -72,7 +84,9 @@ priv layer LocalAgentTools(access: AgentAccess, catalogue: Vec<AgentSpec>): Agen
         if name == AGENT_FIND { return agent_search(catalogue, access, args)? }
         if name == AGENT_EXECUTE {
             agent_validate(agent_program_params(), args)?
-            return agent_code(agent_text(args, "code")?, agent_has(args, "dry") && agent_bool(args, "dry")?)?
+            if agent_has(args, "resume") == agent_has(args, "code") { fail agent_error("missing_field", "Supply one of 'code' and 'resume'.") }
+            if agent_has(args, "resume") { return agent_resume(agent_text(args, "resume")?, access.project, access.code)? }
+            return agent_code(agent_text(args, "code")?, agent_has(args, "dry") && agent_bool(args, "dry")?, access.project, access.code)?
         }
         fail agent_error("unknown_tool", "Use ${AGENT_EXECUTE} or ${AGENT_FIND}.")
     }

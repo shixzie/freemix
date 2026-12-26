@@ -19,6 +19,7 @@ priv struct AgentAccess {
     timeout_ms: u64 = 3_000
     /// The key file of this console, if the launch named one.
     keymap: str = ""
+    code: CodeLimits = CodeLimits {}
 }
 
 priv fn agent_enabled(access: AgentAccess, spec: AgentSpec) -> bool {
@@ -205,7 +206,8 @@ priv fn agent_search_params() -> Vec<AgentParam> {
 
 priv fn agent_program_params() -> Vec<AgentParam> {
     [
-        agent_param("code", .Text { bytes: CODE_MAX_BYTES }, "The program: statements, not a function."),
+        agent_param("code", .Text { bytes: CODE_MAX_BYTES }, "The program: statements, not a function.", true),
+        agent_param("resume", .Text { bytes: 64 }, "In place of code: the run of a program that was cut short, from freemix://programs.", true),
         agent_param("dry", .Flag, "Run the reads, stop at the first change, and answer with the changes it would have sent.", true),
     ]
 }

@@ -1,0 +1,202 @@
+namespace freemix.codemode
+
+priv struct Near { id: u64, lines: u64, child: Child }
+
+/// Children in this very process. Each is gone after `lines` lines, as if it had died there.
+priv layer Wire.Near(lines: u64): Wire needs { std.sys.Clock } {
+    let rows: std.sync.Mutex<Vec<Near>> = std.sync.Mutex.new([])
+
+    fn open() -> u64 fails { Gone } {
+        rows.with { mut all =>
+            let id = all.len() + 1
+            all.push(Near { id, lines, child: Child.new() })
+            id
+        }
+    }
+    fn turn(child: u64, line: str, _patience_ms: u64) -> str fails { Gone } {
+        let answer: Option<str> = rows.with { mut all =>
+            if all[child - 1].lines == 0 { .None } else {
+                all[child - 1].lines -= 1
+                .Some(all[child - 1].child.turn(line))
+            }
+        }
+        answer ?? fail Gone { error: "child_ended", message: "The program's process ended." }
+    }
+    fn close(child: u64) { rows.with { mut all => all[child - 1].lines = 0 } }
+}
+
+priv struct Far { report: Report, sent: Vec<str>, state: Vec<u8> }
+
+/// `drive` with a child: runs to the end, from a saved state if there is one. With `saving` it saves at every stop.
+priv fn far(code: str, limits: Limits, state: Vec<u8>, saving: bool) -> Far needs { Wire } fails { BadState } {
+    provide { Script } {
+        let out = Far { report: failed(Fault { error: "held", message: "" }, []), sent: [], state: [] }
+        let remote = if state.is_empty() { remote_start(code, limits) } else { remote_load(state, TEST_KEY, code, limits)? }
+        for _ in 0..5_000u64 {
+            if remote.report() is .Some(report) {
+                out.report = report.clone()
+                break
+            }
+            if saving {
+                match (try remote.save(TEST_KEY)) {
+                    .Ok(bytes) => out.state = bytes.clone()
+                    .Err(_) => continue
+                }
+            }
+            let first = remote.waiting()[0].call.clone()
+            out.sent.push("${first.id} ${first.path} ${first.input}")
+            let _ = remote.answer(first.id, held_reply(first))
+        }
+        out
+    }
+}
+
+test "codemode: runner: a program in a child ends like one in the same process" {
+    provide { std.sys.Clock.Test, Wire.Near(10_000) } {
+        for code in PROGRAMS {
+            let (plain, _) = drive(code, Limits {}, false)
+            for saving in [false, true] {
+                let there = far(code, Limits {}, [], saving)?
+                assert there.report.result == plain.result && there.report.logs == plain.logs && there.report.fault.is_none() && there.report.open.is_empty()
+            }
+        }
+        for code in ["Object.keys(tools)", "try { await tools.show.fail({}) } catch (e) { return e.hint }", "while (true) {}", "let x = ;", "tools.cues.add({ n: 1 }); throw 1"] {
+            let report = far(code, Limits {}, [], false)?.report
+            assert (if report.fault is .Some(f) { "${f.error} ${f.line}:${f.column}" } else { report.result.clone() }) == brief(code)
+        }
+    }
+}
+
+test "codemode: runner: a child that dies at any line goes on from its last state and sends no other call" {
+    provide { std.sys.Clock.Test } {
+        let resumed: u64 = 0
+        for code in PROGRAMS {
+            let whole = provide { Wire.Near(10_000) } { far(code, Limits {}, [], true)? }
+            for lines in 2..60u64 {
+                let first = provide { Wire.Near(lines) } { far(code, Limits {}, [], true)? }
+                if first.report.fault.is_none() { break }
+                assert word_of(first.report) == "child_ended"
+                let second = provide { Wire.Near(10_000) } { far(code, Limits {}, first.state, true)? }
+                resumed += 1
+                assert second.report.result == whole.report.result
+                // The call that waited in the state is sent once more under the same number; the host's key makes it one.
+                let all = first.sent[0..first.sent.len().saturating_sub(1)].to_vec()
+                for one in second.sent { all.push(one.clone()) }
+                assert all == whole.sent
+            }
+        }
+        assert resumed > 20
+    }
+}
+
+test "codemode: runner: the parent names the open calls of a child that died, and those that it never told" {
+    let two = "const a = tools.cues.add({ n: 1 }); const b = tools.cues.add({ n: 2 }); await a; await b"
+    let nothing = failed(Fault { error: "held", message: "" }, [])
+    // It starts and is gone at the first answer.
+    provide { std.sys.Clock.Test, Wire.Near(1), Script } {
+        let remote = remote_start(two, Limits {})
+        assert remote.waiting().len() == 2 && remote.report().is_none()
+        assert !remote.answer(9, .Value { json: "1" }) && remote.answer(1, .Hold)
+        assert remote.answer(1, .Refused { code: "conflict", message: "no", fields: "" })
+        let report = remote.report() ?? nothing
+        assert word_of(report) == "child_ended"
+        assert report.open.len() == 1 && report.open[0].call.id == 2 && report.open[0].shown
+        assert report.refused.len() == 1 && report.refused[0].path == "cues.add"
+        assert remote.waiting().is_empty() && (try remote.save(TEST_KEY)).is_err()
+    }
+    provide { std.sys.Clock.Test, Wire.Near(100), Script } {
+        let stopped = remote_start("await tools.cues.add({ n: 1 })", Limits {})
+        stopped.stop("cancelled", "The client cancelled it.")
+        let report = stopped.report() ?? nothing
+        assert word_of(report) == "cancelled" && report.open.len() == 1 && report.open[0].shown
+
+        // Beyond the limit of calls the program ends in the middle: what it asked for then was never told.
+        let report = far("for (let i = 0; i < 9; i++) tools.cues.add({ i })", Limits { calls: 5 }, [], false)?.report
+        assert word_of(report) == "call_limit" && !report.open.is_empty() && !report.open.any({ row => row.shown })
+        // Neither the number of them nor their arguments keep the report from the parent.
+        let flood = far("const y = 'y'.repeat(60000); for (;;) tools.cues.add({ y })", Limits {}, [], false)?.report
+        assert (word_of(flood) is "call_limit" | "heap_limit") && flood.open.len() == MAX_UNTOLD
+    }
+}
+
+priv fn load_word(bytes: Vec<u8>, key: [u8; 32], code: str) -> str needs { Tools, Wire } {
+    match (try remote_load(bytes, key, code, Limits {})) {
+        .Ok(_) => "ok"
+        .Err(bad) => bad.error.clone()
+    }
+}
+
+test "codemode: runner: a refused state is told, and no child is started for it" {
+    provide { std.sys.Clock.Test, Script } {
+        let state = provide { Wire.Near(3) } { far(PROGRAMS[0], Limits {}, [], true)?.state }
+        assert !state.is_empty()
+        // Whoever asks these children is told `child_ended`.
+        provide { Wire.Near(0) } {
+            assert load_word(state, TEST_KEY, "return 1") == "program_changed"
+            assert load_word(state, [8u8; 32], PROGRAMS[0]) == "not_sealed"
+            let cut = state.clone()
+            cut.truncate(cut.len() - 1)
+            assert load_word(cut, TEST_KEY, PROGRAMS[0]) == "not_sealed"
+            assert load_word(state, TEST_KEY, PROGRAMS[0]) == "child_ended"
+        }
+        provide { Wire.Near(9) } { assert load_word(state, TEST_KEY, PROGRAMS[0]) == "ok" }
+    }
+}
+
+priv layer Says(line: str): Wire {
+    fn open() -> u64 fails { Gone } { 1 }
+    fn turn(_child: u64, _line: str, _patience_ms: u64) -> str fails { Gone } { line.clone() }
+    fn close(_child: u64) {}
+}
+
+priv fn held(id: u64, input: str) -> Held { Held { call: Call { id, path: "cues.add", input: input.clone(), args: "[]" }, since_ms: 0 } }
+
+/// The report after the child said `first`, got an answer to call 1 and said `line`.
+priv fn end_of(first: Upward, line: str) -> Report {
+    let nothing = failed(Fault { error: "held", message: "" }, [])
+    let remote = fresh_remote(Limits { calls: 10 })
+    hear(mut remote, first)
+    provide { Says(line) } { let _ = remote.answer(1, .Value { json: "1" }) }
+    remote.report() ?? nothing
+}
+
+test "codemode: runner: hostile: a child that was taken over cannot give a call twice, hide one or fill the parent" {
+    let first = Upward { held: [held(1, "{}"), held(2, "{}")].to_vec() }
+    for line in [
+        "", "{}x", "[]", "null", std.json.encode(Upward { held: [held(1, "{}")].to_vec() }), std.json.encode(Upward { held: [held(2, "{}")].to_vec() })
+        std.json.encode(Upward { held: [held(11, "{}")].to_vec() }), std.json.encode(Upward { held: [held(4, "{}"), held(3, "{}")].to_vec() }), "x".repeat(MAX_LINE + 1)
+    ] {
+        let report = end_of(first, line)
+        assert word_of(report) == "child_broken" && report.open.len() >= 1 && report.open[0].call.id == 2
+    }
+    // It says that it is done and that nothing is open. The parent knows better.
+    let lied = end_of(first, std.json.encode(Upward { end: .Some(Report { result: "1", fault: .None, logs: [], refused: [], open: [], truncated: false }) }))
+    assert lied.open.len() == 1 && lied.open[0].call.id == 2 && lied.open[0].shown
+}
+
+test "codemode: runner: hostile: 20000 broken lines end in words on both sides" {
+    provide { std.sys.Clock.Test } {
+        let good = [
+            std.json.encode(Upward { held: [Held { call: Call { id: 1, path: "a.b", input: "{}", args: "[]" }, since_ms: 5 }].to_vec(), state: "AAAA" })
+            std.json.encode(Upward { end: .Some(failed(Fault { error: "x", message: "y" }, [])) })
+            std.json.encode(Downward { start: .Some(Order { code: "return await tools.show.get({})", limits: Limits {}, names: [Names { path: "", names: ["show"] }] }) })
+            std.json.encode(Downward { answer: .Some(Answer { id: 1, json: "{\"a\":[1]}" }) })
+        ]
+        let answered: u64 = 0
+        for i in 0..20_000u64 {
+            let s = hostile_seed(i)
+            let d: Vec<u8> = std.bytes.of_str(good[i % 4]).view_of().to_vec()
+            for _ in 0..1 + hostile_next(mut s) % 3 { d[hostile_next(mut s) % d.len()] = (32 + hostile_next(mut s) % 95).to_u8() }
+            let line = std.text.from_utf8_lossy(d)
+            if i % 4 < 2 {
+                let remote = fresh_remote(Limits {})
+                if (try std.json.decode<Upward>(line)) is .Ok(up) { hear(mut remote, up) }
+            } else {
+                let child = Child.new()
+                if i % 4 == 3 { let _ = child.turn(good[2]) }
+                if !child.turn(line).is_empty() { answered += 1 }
+            }
+        }
+        assert answered == 10_000
+    }
+}

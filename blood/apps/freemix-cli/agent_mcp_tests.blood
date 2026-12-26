@@ -34,6 +34,7 @@ priv layer MtTools: AgentTools, MtLog {
         args.clone()
     }
     fn method(_path: str, args: std.json.Value) -> std.json.Value fails { AgentError } { args.clone() }
+    fn programs() -> std.json.Value fails { AgentError } { mt_json("[]") }
     fn instructions() -> str { "Use \"run\".\nThen stop." }
     fn calls() -> Vec<str> { seen.with { mut all => all.clone() } }
 }

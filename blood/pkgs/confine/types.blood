@@ -33,6 +33,9 @@ pub struct Confinement {
     pub file_mib: Option<u64> = .Some(0)
     /// `Program` may start threads only with this. `Effects` always may, since drivers do.
     pub threads: bool = false
+    /// How far it steps back behind other programs for the processor: 0, as before, to 19. For Linux; elsewhere the
+    /// report names `Priority` as missing when more than 0 is asked for.
+    pub step_back: u8 = 0
     /// Descriptors it keeps beside 0, 1 and 2.
     pub keep: Vec<i32> = []
 }
@@ -50,6 +53,8 @@ pub enum Rule {
     Processes
     /// Memory, processor time, file size, open files, and no core dump.
     Limits
+    /// It steps back for other programs, as far as `step_back` asks. Missing only where that was asked for.
+    Priority
 }
 
 pub fn Rule.message(rule: Rule) -> str {
@@ -58,6 +63,7 @@ pub fn Rule.message(rule: Rule) -> str {
         .Network => "it can use the network"
         .Processes => "it can start, read and stop your other programs"
         .Limits => "its use of memory and processor time is not limited"
+        .Priority => "it takes the processor from the show as readily as the show from it"
     }
 }
 

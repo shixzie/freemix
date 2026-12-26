@@ -1,0 +1,350 @@
+namespace freemix_cli_main
+
+// Programs that outlive this process. Before a change is sent and before a
+// long wait, the held program goes to a private file with everything its host
+// knows. A new `freemix-cli mcp` or `code` takes it up there: it sends the
+// change that was under way again with the same retry key, and the daemon
+// answers one that it has already made with the first receipt.
+//
+// The files hold what the program read from the show, and never a credential.
+// Only their owner can read them, and nobody else can put one there.
+
+priv const CODE_RUN_BYTES: u64 = 4_194_304
+priv const CODE_RUNS: u64 = 32
+priv const CODE_RUN_AGE_MS: i64 = 86_400_000
+priv const CODE_RUN_FORMAT: u64 = 2
+priv const CODE_RUN_MAGIC: str = "FMR2"
+
+priv service CodeStore {
+    /// Replaces the file of a run. The first time, it also claims the run for this process.
+    fn save(run: str, bytes: Vec<u8>) fails { AgentError }
+    /// Claims the run and reads it.
+    fn take(run: str) -> Vec<u8> fails { AgentError }
+    /// Every run there is, oldest first.
+    fn runs() -> Vec<str> fails { AgentError }
+    /// Reads a run without claiming it.
+    fn peek(run: str) -> Vec<u8> fails { AgentError }
+    /// The 32 bytes that this run's file is sealed with. Nobody but this user has them.
+    fn key(run: str) -> Vec<u8> fails { AgentError }
+    /// Gives up the claim. The file stays.
+    fn free(run: str)
+}
+
+/// `run-<13 digits of milliseconds>-<12 hexadecimal digits>`, so that names sort by age.
+priv fn code_run_made(run: str) -> Option<i64> {
+    if run.len() != 30 || !run.starts_with("run-") || run.byte(17) != '-' { return .None }
+    for i in 4..30 {
+        let b = run.byte(i)
+        if i == 17 { continue }
+        if i < 17 && b > '9' { return .None }
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return .None }
+    }
+    (try std.num.parse_i64(run[4..17])).ok()
+}
+
+/// `id` is one of `remote_id`.
+priv fn code_run_name(now: i64, id: str) -> str {
+    let made = "${std.num.max<i64>(now, 0)}"
+    "run-${std.text.repeat("0", (13u64).saturating_sub(made.len()))}${made}-${id[4..16].clone()}"
+}
+
+priv fn code_store_bad() -> AgentError { agent_error("run_lost", "This program cannot be read or kept.") }
+
+/// `dir` is empty where no state folder is known.
+priv layer FileCodeStore(dir: str): CodeStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    /// The runs that this process has claimed, with their open lock files.
+    let held: std.sync.Mutex<Vec<(str, i32)>> = std.sync.Mutex.new([])
+
+    fn save(run: str, bytes: Vec<u8>) fails { AgentError } {
+        if dir.is_empty() || bytes.len() > CODE_RUN_BYTES || code_run_made(run).is_none() { fail code_store_bad() }
+        if !(held.with { rows => rows.any { row => row.0 == run } }) {
+            let _ = freemix.persistence.private_dir(dir) catch { _ => fail code_store_bad() }
+            code_store_prune(dir)?
+            let raw = code_store_lock(dir, run)?
+            held.with { mut rows => rows.push((run.clone(), raw)) }
+        }
+        let raw: [u8] = bytes
+        freemix.persistence.replace_private("${dir}/${run}.state", raw) catch { _ => fail code_store_bad() }
+    }
+    fn take(run: str) -> Vec<u8> fails { AgentError } {
+        if dir.is_empty() || code_run_made(run).is_none() { fail agent_error("run_unknown", "There is no such program to resume.") }
+        // An answer that was not fetched is not made by a lock file of its own.
+        if !(std.sys.Fs.exists("${dir}/${run}.state") ?? false) { fail agent_error("run_unknown", "There is no such program to resume.") }
+        let _ = freemix.persistence.private_dir(dir) catch { _ => fail code_store_bad() }
+        let raw = code_store_lock(dir, run)?
+        let bytes = code_store_read(dir, run) catch {
+            e => {
+                std.sys.Fs.close_quiet(std.os.from_raw(raw))
+                fail e
+            }
+        }
+        held.with { mut rows => rows.push((run.clone(), raw)) }
+        bytes
+    }
+    fn runs() -> Vec<str> fails { AgentError } { if dir.is_empty() { [] } else { code_store_runs(dir)? } }
+    fn peek(run: str) -> Vec<u8> fails { AgentError } {
+        if dir.is_empty() || code_run_made(run).is_none() { fail code_store_bad() }
+        code_store_read(dir, run)?
+    }
+    fn key(run: str) -> Vec<u8> fails { AgentError } {
+        if dir.is_empty() || code_run_made(run).is_none() { fail code_store_bad() }
+        std.crypto.hmac_sha256(code_store_secret(dir)?, run).to_vec()
+    }
+    fn free(run: str) {
+        let raw: Option<i32> = held.with { mut rows =>
+            let found: Option<i32> = .None
+            for i in 0..rows.len() { if rows[i].0 == run { found = .Some(rows[i].1) } }
+            rows.retain { row => row.0 != run }
+            found
+        }
+        if raw is .Some(n) { std.sys.Fs.close_quiet(std.os.from_raw(n)) }
+    }
+}
+
+/// The secret of this installation, made when it is first needed. Each run has a key of its own from it.
+priv fn code_store_secret(dir: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { AgentError } {
+    let _ = freemix.persistence.private_dir(dir) catch { _ => fail code_store_bad() }
+    let path = "${dir}/seal.key"
+    if code_store_secret_read(path)? is .Some(secret) { return secret }
+    let fd = std.sys.Fs.open("${dir}/seal.lock", .ReadWriteCreateNoFollow) catch { _ => fail code_store_bad() }
+    defer std.sys.Fs.close_quiet(move fd)
+    // Another process may be making it now.
+    std.sys.Fs.lock(fd, .Exclusive) catch { _ => fail code_store_bad() }
+    if code_store_secret_read(path)? is .Some(secret) { return secret }
+    let secret = std.sys.Random.bytes(32) catch { _ => fail code_store_bad() }
+    freemix.persistence.replace_private(path, secret) catch { _ => fail code_store_bad() }
+    secret
+}
+
+/// One that cannot be read is never replaced: that would throw away every kept program.
+priv fn code_store_secret_read(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { AgentError } {
+    let found = freemix.persistence.read_private(path, 32) catch { _ => fail code_store_bad() }
+    if found is .Some(secret) && secret.len() != 32 { fail code_store_bad() }
+    found
+}
+
+/// A process that ends in any way gives its claims back.
+priv fn code_store_lock(dir: str, run: str) -> i32 needs { std.sys.Fs } fails { AgentError } {
+    let fd = std.sys.Fs.open("${dir}/${run}.lock", .ReadWriteCreateNoFollow) catch { _ => fail code_store_bad() }
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        if e.kind == .WouldBlock { fail agent_error("run_busy", "Another process is running this program now.") }
+        fail code_store_bad()
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn code_store_read(dir: str, run: str) -> Vec<u8> needs { std.sys.Fs } fails { AgentError } {
+    let found = freemix.persistence.read_private("${dir}/${run}.state", CODE_RUN_BYTES) catch { _ => fail code_store_bad() }
+    found ?? fail code_store_bad()
+}
+
+priv fn code_store_runs(dir: str) -> Vec<str> needs { std.sys.Fs } fails { AgentError } {
+    let out: Vec<str> = []
+    // There is no folder before the first program.
+    if !(std.sys.Fs.exists(dir) catch { _ => fail code_store_bad() }) { return out }
+    let all = std.sys.Fs.list(dir) catch { _ => fail code_store_bad() }
+    for entry in all {
+        let name = entry.name.clone()
+        if !name.ends_with(".state") { continue }
+        let run: str = name[..name.len() - 6].clone()
+        if code_run_made(run).is_some() { out.push(run) }
+    }
+    out.sort()
+    out
+}
+
+/// Removes what is a day old, and the oldest where there are too many. A run that somebody holds stays.
+priv fn code_store_prune(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { AgentError } {
+    let runs = code_store_runs(dir)?
+    let now = code_now()
+    let spare = runs.len().saturating_sub(CODE_RUNS - 1)
+    for i in 0..runs.len() {
+        let made = code_run_made(runs[i]) ?? 0
+        if i >= spare && now - made < CODE_RUN_AGE_MS { continue }
+        let raw = code_store_lock(dir, runs[i]) catch { e => if e.code == "run_busy" { continue } else { fail e } }
+        let gone = true
+        for part in ["state", "lock"] {
+            // Another process may have removed it a moment ago.
+            if (try std.sys.Fs.remove("${dir}/${runs[i]}.${part}")) is .Err(e) && !(e.kind is .NotFound) { gone = false }
+        }
+        std.sys.Fs.close_quiet(std.os.from_raw(raw))
+        if !gone { fail code_store_bad() }
+    }
+}
+
+/// Where the programs of this user are. Empty if the environment names no home.
+priv fn code_store_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(dir) && dir.starts_with("/") { return "${dir}/freemix/programs" }
+    if std.sys.Env.var("HOME") is .Some(dir) && dir.starts_with("/") { return "${dir}/.local/state/freemix/programs" }
+    ""
+}
+
+// ---- The file ------------------------------------------------------------
+
+@derive(std.Json)
+priv struct CodeSavedError { id: u64, error: AgentError }
+
+/// What the host knows, before the engine's own bytes.
+@derive(std.Json)
+priv struct CodeHead {
+    format: u64
+    run: str
+    code: str
+    project: str
+    end_ms: i64
+    calls: u64
+    kept: u64
+    /// The change that was about to be sent, or 0.
+    sending: u64
+    completed: Vec<std.json.Value>
+    errors: Vec<CodeSavedError>
+    /// Set once the program has ended: its answer, for a client that did not get it.
+    answer: Option<std.json.Value> = .None
+    failure: Option<AgentError> = .None
+}
+
+priv struct CodeFile { head: CodeHead, vm: Vec<u8> }
+
+/// "FMR2", the seal of the rest, the length of the head, the head, the program.
+priv fn code_pack(head: CodeHead, vm: Vec<u8>, key: Vec<u8>) -> Vec<u8> {
+    let text = std.json.encode(head)
+    let body = std.bytes.Bytes.with_capacity(text.len() + vm.len() + 4)
+    body.push_u32_le(text.len().to_u32())
+    body.push_str(text)
+    let raw: [u8] = vm
+    body.push_bytes(raw)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 36)
+    out.push_str(CODE_RUN_MAGIC)
+    let sum = std.crypto.hmac_sha256(key, body.view_of())
+    for b in sum { out.push_byte(b) }
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+/// Nothing behind the seal is read before the seal is found to be ours.
+priv fn code_unpack(bytes: Vec<u8>, key: Vec<u8>) -> CodeFile fails { AgentError } {
+    let d: [u8] = bytes
+    let magic: [u8] = CODE_RUN_MAGIC
+    if d.len() < 40 || !std.bytes.eq(d[0..4], magic) { fail code_store_bad() }
+    if !std.crypto.ct_eq(d[4..36], std.crypto.hmac_sha256(key, d[36..d.len()])) { fail code_store_bad() }
+    let long = std.bytes.load_u32_le(d, 36).to_u64()
+    if long > d.len() - 40 { fail code_store_bad() }
+    let head = std.json.decode_bytes<CodeHead>(d[40..40 + long]) catch { _ => fail code_store_bad() }
+    if head.format != CODE_RUN_FORMAT { fail agent_error("run_lost", "Another version of freemix-cli kept this program. It cannot be resumed.") }
+    let vm: Vec<u8> = []
+    for b in d[40 + long..d.len()] { vm.push(b) }
+    CodeFile { head, vm }
+}
+
+priv fn code_head(book: CodeBook) -> CodeHead {
+    let errors: Vec<CodeSavedError> = []
+    for row in book.errors { errors.push(CodeSavedError { id: row.0, error: row.1.clone() }) }
+    CodeHead {
+        format: CODE_RUN_FORMAT, run: book.run.clone(), code: book.code.clone(), project: book.project.clone(), end_ms: book.end_ms, calls: book.calls, kept: book.kept,
+        sending: book.sending, completed: book.completed.clone(), errors: move errors,
+    }
+}
+
+/// Keeps the program as it stands. One that cannot be kept runs on, and its answer says so.
+priv fn code_save(mut run: freemix.codemode.Remote, mut book: CodeBook) needs { CodeStore, freemix.codemode.Wire } {
+    if book.dry || book.unsaved { return }
+    match (try code_put(mut run, book)) {
+        .Ok(()) => book.stored = true
+        .Err(_) => book.unsaved = true
+    }
+}
+
+priv fn code_put(mut run: freemix.codemode.Remote, book: CodeBook) needs { CodeStore, freemix.codemode.Wire } fails { AgentError } {
+    let key = CodeStore.key(book.run)?
+    let state = run.save(key) catch { freemix.codemode.BadState { message, .. } => fail agent_error("run_lost", message) }
+    CodeStore.save(book.run, code_pack(code_head(book), state, key))?
+}
+
+/// Keeps the answer for a client that went away before it came. False if that did not work: the file is then the one from
+/// before the last change, which a resumed program sends again with its key.
+priv fn code_close(book: CodeBook, done: Result<std.json.Value, AgentError>) -> bool needs { CodeStore } {
+    if !book.stored { return true }
+    let kept = true
+    // Nobody read this answer, and the program can still go on.
+    let gone = book.ended is .Some(e) && e.code == "client_gone"
+    if !gone {
+        let head = CodeHead { sending: 0, completed: [], errors: [], ..code_head(book) }
+        match done { .Ok(answer) => { head.answer = .Some(answer.clone()) }, .Err(e) => { head.failure = .Some(e.clone()) } }
+        kept = (try { CodeStore.save(book.run, code_pack(head, [], CodeStore.key(book.run)?))? }).is_ok()
+    }
+    CodeStore.free(book.run)
+    kept
+}
+
+/// The answer, saying that it was not kept.
+priv fn code_not_kept(done: Result<std.json.Value, AgentError>) -> Result<std.json.Value, AgentError> {
+    match done {
+        .Ok(.Object { keys, values }) => {
+            let out = std.json.object()
+            for i in 0..keys.len() { if keys.get(i) != "resumable" { out.push(keys.get(i), values.get(i).clone()) } }
+            out.push("resumable", .Bool { value: false })
+            .Ok(out.finish())
+        }
+        .Ok(other) => .Ok(other.clone())
+        .Err(e) => .Err(AgentError { hint: .Some("${e.hint ?? ""} This answer could not be kept: do not resume the program.".trim().clone()), ..e.clone() })
+    }
+}
+
+@derive(std.Json)
+priv struct CodeListed { run: str, started: str, state: str, calls: u64, completed: u64 }
+
+/// The programs of this project, newest last.
+priv fn code_listed(project: str) -> Vec<CodeListed> needs { CodeStore } fails { AgentError } {
+    let out: Vec<CodeListed> = []
+    for run in CodeStore.runs()? {
+        let file = match (try { code_unpack(CodeStore.peek(run)?, CodeStore.key(run)?)? }) {
+            .Ok(file) => file
+            // Nobody can tell whose it is, so everybody sees that it is there.
+            .Err(_) => {
+                out.push(CodeListed { run: run.clone(), started: "${code_run_made(run) ?? 0}", state: "unreadable", calls: 0, completed: 0 })
+                continue
+            }
+        }
+        if file.head.project != project { continue }
+        let done = file.head.answer.is_some() || file.head.failure.is_some()
+        out.push(CodeListed { run: run.clone(), started: "${code_run_made(run) ?? 0}", state: if done { "ended" } else { "unfinished" }, calls: file.head.calls, completed: file.head.completed.len() })
+    }
+    out
+}
+
+/// Takes a kept program up again, or gives the answer that it already had.
+priv fn agent_resume(id: str, project: str, limits: CodeLimits = CodeLimits {}) -> std.json.Value needs { AgentMethods, CodeStore, freemix.codemode.Wire, std.sys.Clock } fails { AgentError } {
+    let bytes = CodeStore.take(id) catch {
+        e => {
+            if e.code != "run_unknown" { fail e }
+            let open = (code_listed(project)?.filter { row => row.state != "unreadable" }).map { row => row.run.clone() }
+            fail agent_error("run_unknown", if open.is_empty() { "There is no program to resume." } else { "There is no program ${if code_run_made(id).is_some() { id } else { "of this name" }}. There are: ${std.text.join(open, ", ")}." })
+        }
+    }
+    let key = CodeStore.key(id) catch { e => { CodeStore.free(id); fail e } }
+    let file = code_unpack(bytes, key) catch { e => { CodeStore.free(id); fail e } }
+    if file.head.run != id || file.head.project != project {
+        CodeStore.free(id)
+        fail agent_error("project_mismatch", "This program belongs to another project than this launch.")
+    }
+    if file.head.answer is .Some(answer) { CodeStore.free(id); return answer.clone() }
+    if file.head.failure is .Some(e) { CodeStore.free(id); fail e.clone() }
+    let book = CodeBook {
+        run: id.clone(), code: file.head.code.clone(), limits, dry: false, project: project.clone(), end_ms: file.head.end_ms, calls: file.head.calls, kept: file.head.kept, sending: file.head.sending,
+        completed: file.head.completed.clone(), stored: true, resumed: file.head.sending,
+        errors: file.head.errors.map { row => (row.id, row.error.clone()) },
+    }
+    let run = try { provide { CodeTools } { freemix.codemode.remote_load(file.vm, key, file.head.code, code_engine(limits))? } } catch {
+        freemix.codemode.BadState { error, message } => {
+            CodeStore.free(id)
+            // The file is as good as before when only the process failed.
+            let e = if error is "engine_changed" | "program_changed" | "not_sealed" | "state_damaged" | "state_too_large" {
+                agent_error("run_lost", "The program cannot go on. ${message} completed lists the changes that it made.")
+            } else { agent_error("unavailable", "The program did not go on, and can be resumed later. ${message}") }
+            e.completed = file.head.completed.clone()
+            fail e
+        }
+    }
+    code_run_on(mut run, mut book)?
+}

@@ -53,6 +53,7 @@ priv fn take_away(want: Confinement, program: str) -> Report
         // Closing is the parent's there, see `freemix.process`.
         if !confine_limits(want) { report.missing.push(.Limits) }
         for rule in [Rule.Files, .Network, .Processes] { report.missing.push(rule) }
+        if want.step_back > 0 { report.missing.push(.Priority) }
         return report
     }
     // The rules below are for the thread that sets them and for those it starts.
@@ -70,6 +71,7 @@ priv fn take_away(want: Confinement, program: str) -> Report
     // PR_SET_DUMPABLE is left alone: it would hide this process from its parent's check where /proc shows only what one
     // may trace, as in our own systemd service. The core limit stops dumps.
     if !confine_limits(want) { fail Failure { message: "cannot confine this helper: its limits were refused" } }
+    if want.step_back > 0 { step_back(0, want.step_back)? }
     report.calls = confine_calls(want)?
     if !report.calls {
         // Landlock alone keeps the files of `Program` closed as well.
@@ -85,6 +87,12 @@ priv fn linux_call(number: (i32, i32), a: u64, b: u64, c: u64, d: u64) -> i64 ne
         .Ok(got) => got
         .Err(std.os.Errno { code }) => fail no_way("system call ${number.0}", code)
     }
+}
+
+/// setpriority for one process, 0 for this one. Linux only.
+priv fn step_back(pid: u64, steps: u8) needs { Kernel } fails { Failure } {
+    if steps > 19 { fail Failure { message: "cannot confine this helper: it can step back by 19 at most" } }
+    let _ = linux_call((141, 140), 0, pid, steps.to_u64(), 0)?
 }
 
 priv fn linux_try(number: (i32, i32), a: u64, b: u64, c: u64, d: u64) -> i64 needs { Kernel } fails { std.os.Errno } {

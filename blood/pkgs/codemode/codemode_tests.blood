@@ -1,5 +1,7 @@
 namespace freemix.codemode
 
+priv const TEST_KEY: [u8; 32] = [7; 32]
+
 /// A host with a few answers. `cues.add` is a write, so it is held.
 priv layer Script: Tools {
     fn now(call: Call) -> Reply { script_reply(call) }
@@ -10,10 +12,10 @@ priv fn script_reply(call: Call) -> Reply {
     match call.path {
         "show.get" => .Value { json: "{\"program\":\"cam1\",\"cues\":[1,2,3]}" }
         "echo.back" | "search" => .Value { json: call.input.clone() }
-        "show.fail" => .Refused { code: "not_found", message: "There is no show." }
+        "show.fail" => .Refused { code: "not_found", message: "There is no show.", fields: "{\"hint\":\"Try show.get.\",\"retryable\":true}" }
         "cues.add" | "cues.refuse" | "wait_for" => .Hold
         "big.read" => .Value { json: std.json.encode("x".repeat(100_000)) }
-        _ => .Refused { code: "unknown_method", message: "There is no ${call.path}. Did you mean show.get?" }
+        _ => .Refused { code: "unknown_method", message: "There is no ${call.path}. Did you mean show.get?", fields: "{\"hint\":\"Try show.get.\",\"retryable\":true}" }
     }
 }
 
@@ -21,7 +23,7 @@ priv fn script_reply(call: Call) -> Reply {
 priv fn held_reply(call: Call) -> Reply {
     match call.path {
         "cues.add" => .Value { json: "{\"added\":${call.input}}" }
-        "cues.refuse" => .Refused { code: "conflict", message: "Somebody else changed it." }
+        "cues.refuse" => .Refused { code: "conflict", message: "Somebody else changed it.", fields: "{\"hint\":\"Try show.get.\",\"retryable\":true}" }
         "sleep" => .Value { json: "null" }
         "wait_for" => .Value { json: "true" }
         _ => script_reply(call)
@@ -36,8 +38,8 @@ priv fn drive(code: str, limits: Limits, saving: bool) -> (Report, Vec<str>) nee
     while run.report().is_none() && turns < 5_000 {
         turns += 1
         if saving {
-            let bytes = try { run.save()? } catch { BadState { reason } => return (failed(Fault { error: "save", message: reason }, []), sent) }
-            run = try { load(bytes, limits)? } catch { BadState { reason } => return (failed(Fault { error: "load", message: reason }, []), sent) }
+            let bytes = try { run.save(TEST_KEY)? } catch { BadState { error, message } => return (failed(Fault { error, message }, []), sent) }
+            run = try { load(bytes, TEST_KEY, code, limits)? } catch { BadState { error, message } => return (failed(Fault { error, message }, []), sent) }
         }
         let first = run.waiting()[0].call.clone()
         sent.push("${first.id} ${first.path} ${first.input}")
@@ -69,7 +71,7 @@ priv fn brief(code: str) -> str needs { std.sys.Clock } {
 }
 
 test "codemode: programs as models write them give their result" {
-    let cases: [(str, str); 18] = [
+    let cases: [(str, str); 20] = [
         ("tools.show.get({})", "{\"program\":\"cam1\",\"cues\":[1,2,3]}"),
         ("const s = await fm.show.get({}); s.cues.length", "3"),
         ("const s = await tools.show.get(); return s.cues.map(c => c * 2)", "[2,4,6]"),
@@ -85,6 +87,8 @@ test "codemode: programs as models write them give their result" {
         ("const r = await Promise.allSettled([tools.show.get({}), tools.show.fail({})]); r.map(x => x.status)", "[\"fulfilled\",\"rejected\"]"),
         ("try { await tools.show.fail({}) } catch (e) { return e.message }", "\"There is no show.\""),
         ("try { await tools.cues.refuse({}) } catch (e) { return e instanceof Error }", "true"),
+        ("try { await tools.show.fail({}) } catch (e) { return [e.code, e.hint, e.retryable, e.name] }", "[\"not_found\",\"Try show.get.\",true,\"Error\"]"),
+        ("try { await tools.cues.refuse({}) } catch (e) { return e.code === 'conflict' ? e.hint : 0 }", "\"Try show.get.\""),
         ("return undefined", "null"),
         ("({ a: 1, b: undefined, d: new Date(0) })", "{\"a\":1,\"d\":\"1970-01-01T00:00:00.000Z\"}"),
         ("return '9007199254740993'", "\"9007199254740993\""),
@@ -194,11 +198,12 @@ test "codemode: a held program can be stopped from outside" {
 
 test "codemode: a sleep keeps its deadline over a save and a load" {
     provide { std.sys.Clock.Test, Script } {
-        let run = start("await sleep(5000); 1", Limits {})
+        let code = "await sleep(5000); 1"
+        let run = start(code, Limits {})
         let first = run.waiting()[0].until_ms ?? 0
         assert first == run.waiting()[0].since_ms + 5_000
         std.sys.Clock.sleep(std.time.millis(3_000))
-        let again = load(run.save()?, Limits {})?
+        let again = load(run.save(TEST_KEY)?, TEST_KEY, code, Limits {})?
         assert again.waiting()[0].until_ms == .Some(first)
     }
 }

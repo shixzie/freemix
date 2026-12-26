@@ -33,7 +33,7 @@ priv layer MwMethods(says: Vec<(u64, str)>): AgentMethods, MwLog needs { std.sys
 priv struct MwRun { lines: Vec<str>, sent: Vec<str>, log: str, code: u8 }
 
 /// The whole server over the methods at hand and the captured streams.
-priv fn mw_serve(access: AgentAccess, specs: Vec<AgentSpec>) -> u8 needs { AgentMethods, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Random } {
+priv fn mw_serve(access: AgentAccess, specs: Vec<AgentSpec>) -> u8 needs { AgentMethods, CodeStore, freemix.codemode.Wire, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Random } {
     provide { MtInput, McpDesk } {
         provide { McpWatched } {
             provide { LocalAgentTools(access, specs) } { agent_mcp(access, specs) }
@@ -45,7 +45,7 @@ priv fn mw_serve(access: AgentAccess, specs: Vec<AgentSpec>) -> u8 needs { Agent
 priv fn mw_run(input: Vec<str>, says: Vec<(u64, str)> = []) -> MwRun fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("${std.text.join(input, "\n")}\n")
-        provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { MwMethods(says) } {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, NoCodeStore, NearPrograms } { provide { MwMethods(says) } {
             let code = mw_serve(AgentAccess {}, [])
             MwRun { lines: mt_lines(), sent: MwLog.sent(), log: std.sys.Stdio.Capture.stderr_text()?, code }
         } }
@@ -194,7 +194,7 @@ test "agent mcp: a program stops when its client is gone" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("${mw_execute("1", MW_THREE, "1")}\n")
         let says: Vec<(u64, str)> = []
-        provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { MwMethods(says) } {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, NoCodeStore, NearPrograms } { provide { MwMethods(says) } {
             provide { MtClosed(std.os.EPIPE) } { assert mw_serve(AgentAccess {}, []) == 0u8 }
             assert MwLog.sent() == ["mix.cut"]
         } }
@@ -379,7 +379,7 @@ test "agent mcp: every prompt names only real methods, prompts and resources" {
                 for path in paths { assert (s.catalogue.any { spec => spec.path == path }) }
                 for part in text.split("freemix://") {
                     if part == text.split("freemix://")[0] { continue }
-                    assert part.starts_with("errors") || part.starts_with("code-mode")
+                    assert part.starts_with("errors") || part.starts_with("code-mode") || part.starts_with("programs")
                 }
                 if name == "plan-change" {
                     // The user's words stay one quoted string.
@@ -434,7 +434,7 @@ test "agent mcp: cancelling a real program leaves the accepted change and sends 
         provide { freemix.vetting.FileTrial.Off, DtNet, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Random.Fixed } {
             std.sys.Stdio.Capture.feed_text("${mw_execute("1", code)}\n")
             let line = "${mw_cancel("1")}\n${mw_read("2", "freemix://cancelled")}"
-            provide { freemix.vetting.FileTrial.Off, std.sys.MemFs, std.sys.Process.Test, VsSteps(AGT_POLL_NS), HeldAgentLinks, NativeAgentMethods(access, specs) } {
+            provide { freemix.vetting.FileTrial.Off, std.sys.MemFs, std.sys.Process.Test, VsSteps(AGT_POLL_NS), HeldAgentLinks, NoCodeStore, ClockedPrograms, NativeAgentMethods(access, specs) } {
                 provide { MwCancels(line) } { assert mw_serve(access, specs) == 0u8 }
             }
             let lines = mt_lines()

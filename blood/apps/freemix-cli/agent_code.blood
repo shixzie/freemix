@@ -11,12 +11,17 @@ namespace freemix_cli_main
 
 priv const CODE_MAX_BYTES: u64 = 65_536
 priv const CODE_CALLS: u64 = 1_000
+/// Calls to the daemon. A person at a desk shares it.
+priv const CODE_PER_SECOND: u64 = 100
+priv const CODE_COMPUTE_MS: u64 = 2_000
 /// Together with everything the program waits for.
 priv const CODE_WALL_MS: i64 = 3_600_000
 /// How long a change without an answer is sent again.
 priv const CODE_RESEND_MS: i64 = 30_000
 /// How long a program that already reached the daemon looks for it when it is gone.
 priv const CODE_RETRY_MS: i64 = 10_000
+/// A wait from here on is worth a file.
+priv const CODE_LONG_MS: i64 = 1_000
 /// The longest rest before the client's cancellation is looked for again.
 priv const CODE_REST_MS: i64 = 250
 priv const CODE_MAX_RECEIPT: u64 = 8_192
@@ -46,6 +51,9 @@ errors      A refused call throws an Error; its message starts with the code, su
             a cancelled request and a limit end the program at once and cannot be caught.
 lost link   A read, and a change that got no answer, is sent again with the same retryKey for a while. The
             daemon makes a change with one key only once.
+resume      A program is kept before each change and before a long wait. If this server ends in the middle,
+            start it again and send { resume: "run-..." } in place of code. freemix://programs lists them.
+            It goes on where it was. Kept for a day.
 before      Methods and fields that are written out are checked before the first call.
 dry         { code, dry: true } runs the reads, stops at the first change and lists in "writes" what
             it would have sent. Waits pass at once.
@@ -53,10 +61,17 @@ answer      {"result": value, "completed": [receipts of accepted changes], "call
             and "refused" (calls that failed, also if the program caught it) when there are any.
 failure     "completed" lists the changes that were made: do not send them again. "pending" lists those
             without a receipt: "unknown" may have been made, "not_sent" was not.
-limits      64 KiB of code, 1,000 calls, 5 seconds of computing, 64 MiB, 64 KiB of arguments per call,
-            256 KiB of result, one hour with all waits."#
+limits      "#
 
-priv fn agent_code_help() -> str { AGENT_CODE_HELP }
+priv fn agent_code_help(limits: CodeLimits = CodeLimits {}) -> str { "${AGENT_CODE_HELP}${code_limits_told(limits)}" }
+
+/// What one program may use. The operator can lower these for a launch, and no launch can raise them.
+@derive(Copy, Eq, Show)
+priv struct CodeLimits { calls: u64 = CODE_CALLS, per_second: u64 = CODE_PER_SECOND, compute_ms: u64 = CODE_COMPUTE_MS }
+
+priv fn code_limits_told(limits: CodeLimits) -> str {
+    "at most ${limits.calls} calls, ${limits.per_second} a second (more wait), ${limits.compute_ms} ms of computing, 16 MiB, 64 KiB of code and of arguments per call, 256 KiB of result, one hour with all waits."
+}
 
 priv fn code_limit(message: str) -> AgentError { agent_error("code_limit", message) }
 
@@ -71,11 +86,28 @@ priv struct CodePending {
 /// What the host knows about one run.
 priv struct CodeBook {
     run: str
+    /// The program itself. Its saved state is good for no other.
+    code: str
+    limits: CodeLimits
+    /// Since when the calls of this second are counted, by a clock that nobody sets, and how many there were.
+    second_ms: u64 = 0
+    second_calls: u64 = 0
     dry: bool
+    project: str
     /// When the program has to be over, by the wall clock.
     end_ms: i64
     /// A call was answered, so there is a daemon.
     reached: bool = false
+    /// The change that is about to be sent, or 0.
+    sending: u64 = 0
+    /// The change that an earlier process may have sent already, or 0.
+    resumed: u64 = 0
+    /// There is a file.
+    stored: bool = false
+    /// It could not be kept.
+    unsaved: bool = false
+    /// The program has moved since it was kept.
+    fresh: bool = true
     calls: u64 = 0
     completed: Vec<std.json.Value> = []
     /// Bytes of the receipts so far.
@@ -109,6 +141,17 @@ priv fn code_told(e: AgentError) -> str {
     if e.currentRevision is .Some(revision) { out.push(" The revision is ${revision}.") }
     if e.hint is .Some(hint) { out.push(" ${hint}") }
     code_cut(out, CODE_MAX_TOLD)
+}
+
+/// What else `catch (e)` finds in `e`, as `e.hint` and so on.
+priv fn code_error_fields(e: AgentError) -> str {
+    let out = std.json.object()
+    out.push("retryable", .Bool { value: e.retryable })
+    if e.path != "" { out.push("path", agent_string(code_cut(e.path, 200))) }
+    for (name, text) in [("reason", e.reason.clone()), ("currentRevision", e.currentRevision.clone()), ("hint", e.hint.clone())] {
+        if text is .Some(words) { out.push(name, agent_string(code_cut(words, CODE_MAX_TOLD))) }
+    }
+    out.finish().encode()
 }
 
 /// A program does not go on after these: it cannot know what it would build on.
@@ -181,10 +224,10 @@ priv fn code_patience(book: CodeBook, e: AgentError, open: bool) -> i64 {
     if book.reached || e.code is "connection_failed" | "timeout" { CODE_RETRY_MS } else { 0 }
 }
 
-/// Sends one call until it has an answer, or nobody can say what became of it.
-/// A repeat has the same retry key, so a change is made only once.
-priv fn code_send(mut book: CodeBook, path: str, args: std.json.Value) -> std.json.Value needs { AgentMethods, std.sys.Clock } fails { AgentError } {
-    let open = false
+/// Sends one call until it has an answer, or nobody can say what became of it. `lost` means that
+/// it may have been sent before. A repeat has the same retry key, so a change is made only once.
+priv fn code_send(mut book: CodeBook, path: str, args: std.json.Value, write: bool, lost: bool) -> std.json.Value needs { AgentMethods, std.sys.Clock } fails { AgentError } {
+    let open = lost && write
     // Not the time of day: that may be set back while this waits.
     let began = remote_now().to_i64()
     loop {
@@ -207,13 +250,21 @@ priv fn code_send(mut book: CodeBook, path: str, args: std.json.Value) -> std.js
 }
 
 /// Carries out one call. It fails only where the program must not go on.
-priv fn code_do(mut book: CodeBook, call: freemix.codemode.Call) -> std.json.Value
-    needs { AgentMethods, std.sys.Clock } fails { AgentError } {
+priv fn code_do(mut run: freemix.codemode.Remote, mut book: CodeBook, call: freemix.codemode.Call) -> std.json.Value
+    needs { freemix.codemode.Wire, AgentMethods, CodeStore, std.sys.Clock } fails { AgentError } {
     let args = code_input(call)
     let write = AgentMethods.check(call.path, [], false)?
-    if !write { return code_send(mut book, call.path, args)? }
+    if !write { return code_send(mut book, call.path, args, false, false)? }
     let (keyed, key) = code_keyed(book, args, call.id)
-    match (try code_send(mut book, call.path, keyed)) {
+    let lost = book.resumed == call.id
+    if !lost {
+        book.sending = call.id
+        code_save(mut run, mut book)
+    }
+    let done = try code_send(mut book, call.path, keyed, true, lost)
+    book.sending = 0
+    book.resumed = 0
+    match done {
         .Ok(receipt) => {
             code_keep(mut book, call.path, key, .Some(receipt.clone()))
             receipt
@@ -228,7 +279,7 @@ priv fn code_do(mut book: CodeBook, call: freemix.codemode.Call) -> std.json.Val
 }
 
 /// Dry: writes down every change that waits, with what is wrong with it.
-priv fn code_plan(mut book: CodeBook, run: freemix.codemode.Run) needs { AgentMethods } {
+priv fn code_plan(mut book: CodeBook, run: freemix.codemode.Remote) needs { AgentMethods } {
     for held in run.waiting() {
         if !code_writes(held.call.path) { continue }
         let (args, _) = code_keyed(book, code_input(held.call), held.call.id)
@@ -245,14 +296,14 @@ priv fn code_writes(path: str) -> bool needs { AgentMethods } {
     (try AgentMethods.check(path, [], false)).ok() ?? false
 }
 
-priv fn code_end(mut run: freemix.codemode.Run, mut book: CodeBook, e: AgentError) {
+priv fn code_end(mut run: freemix.codemode.Remote, mut book: CodeBook, e: AgentError) needs { freemix.codemode.Wire } {
     book.ended = .Some(e.clone())
     run.stop(e.code, e.message)
 }
 
 /// Gives the program its answer, or ends it.
-priv fn code_give(mut run: freemix.codemode.Run, mut book: CodeBook, call: freemix.codemode.Call, done: Result<std.json.Value, AgentError>)
-    needs { AgentMethods, std.sys.Clock } {
+priv fn code_give(mut run: freemix.codemode.Remote, mut book: CodeBook, call: freemix.codemode.Call, done: Result<std.json.Value, AgentError>)
+    needs { freemix.codemode.Wire } {
     let reply: freemix.codemode.Reply = match done {
         .Ok(value) => .Value { json: value.encode() },
         .Err(plain) => {
@@ -264,10 +315,11 @@ priv fn code_give(mut run: freemix.codemode.Run, mut book: CodeBook, call: freem
             // A program that fails a thousand times is told about its last failures.
             if book.errors.len() >= 32 { let _ = book.errors.try_remove(0) }
             book.errors.push((call.id, e.clone()))
-            .Refused { code: e.code.clone(), message: code_told(e) }
+            .Refused { code: e.code.clone(), message: code_told(e), fields: code_error_fields(e) }
         },
     }
-    provide { CodeTools } { let _ = run.answer(call.id, reply) }
+    let _ = run.answer(call.id, reply)
+    book.fresh = true
 }
 
 priv fn code_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
@@ -295,13 +347,14 @@ priv fn code_look(mut book: CodeBook, held: freemix.codemode.Held) -> Option<std
 }
 
 /// Only waits are left: answers the first that is over, or rests a little.
-priv fn code_rest(mut run: freemix.codemode.Run, mut book: CodeBook) needs { AgentMethods, std.sys.Clock } {
+priv fn code_rest(mut run: freemix.codemode.Remote, mut book: CodeBook) needs { freemix.codemode.Wire, AgentMethods, CodeStore, std.sys.Clock } {
     let now = code_now()
     if now >= book.end_ms {
         code_end(mut run, mut book, code_limit("The program ran for ${CODE_WALL_MS / 60_000} minutes with its waits, which is the most."))
         return
     }
     let due = book.end_ms
+    let long = false
     for held in run.waiting() {
         if held.until_ms is .Some(until) {
             if book.dry || until <= now {
@@ -323,47 +376,78 @@ priv fn code_rest(mut run: freemix.codemode.Run, mut book: CodeBook) needs { Age
             return
         }
         due = std.num.min<i64>(due, next)
+        long = true
+    }
+    // A `wait_for` may last. A short sleep is over before it is worth a file.
+    if book.fresh && (long || due - now >= CODE_LONG_MS) {
+        code_save(mut run, mut book)
+        book.fresh = false
     }
     let ms = std.num.clamp<i64>(due - code_now(), 1, CODE_REST_MS)
     if (try AgentMethods.rest(ms.to_u64())) is .Err(e) { code_end(mut run, mut book, e) }
 }
 
+/// Holds a program back that asks the daemon more often than it may.
+priv fn code_pace(mut book: CodeBook) needs { AgentMethods, std.sys.Clock } fails { AgentError } {
+    let now = remote_now()
+    if now - book.second_ms >= 1_000 {
+        book.second_ms = now
+        book.second_calls = 0
+    }
+    book.second_calls += 1
+    if book.second_calls <= book.limits.per_second { return }
+    while remote_now() - book.second_ms < 1_000 { AgentMethods.rest(std.num.min<u64>(1_000 - (remote_now() - book.second_ms), CODE_REST_MS.to_u64()))? }
+    book.second_ms = remote_now()
+    book.second_calls = 1
+}
+
 /// Takes the program from call to call until it ends.
-priv fn code_drive(mut run: freemix.codemode.Run, mut book: CodeBook) needs { AgentMethods, std.sys.Clock } {
+priv fn code_drive(mut run: freemix.codemode.Remote, mut book: CodeBook) needs { freemix.codemode.Wire, AgentMethods, CodeStore, std.sys.Clock } {
     while run.report().is_none() {
         let next: Option<freemix.codemode.Call> = .None
         for held in run.waiting() {
             if held.call.path is "sleep" | "wait_for" { continue }
-            next = .Some(held.call.clone())
-            break
+            // What was under way when the program was kept comes first, whatever the time is.
+            if next.is_none() || held.call.id == book.resumed { next = .Some(held.call.clone()) }
         }
         let .Some(call) = next else {
             code_rest(mut run, mut book)
             continue
         }
-        if code_now() >= book.end_ms { code_rest(mut run, mut book); continue }
+        if code_now() >= book.end_ms && call.id != book.resumed { code_rest(mut run, mut book); continue }
         if book.dry && code_writes(call.path) {
             code_plan(mut book, run)
             run.stop("dry_run", "")
             continue
         }
-        book.calls += 1
-        let done = try code_do(mut book, call)
+        code_pace(mut book) catch { e => { code_end(mut run, mut book, e); continue } }
+        // It was counted before.
+        if call.id != book.resumed { book.calls += 1 }
+        let done = try code_do(mut run, mut book, call)
         code_give(mut run, mut book, call, done)
     }
 }
 
-priv fn code_limits() -> freemix.codemode.Limits { freemix.codemode.Limits { calls: CODE_CALLS, source_bytes: CODE_MAX_BYTES } }
+priv fn code_engine(limits: CodeLimits) -> freemix.codemode.Limits {
+    let most = freemix.codemode.Limits { calls: CODE_CALLS, source_bytes: CODE_MAX_BYTES }
+    freemix.codemode.Limits.capped(freemix.codemode.Limits { calls: limits.calls, active_ms: limits.compute_ms }, most)
+}
 
 /// Runs one program.
-priv fn agent_code(code: str, dry: bool = false) -> std.json.Value
-    needs { AgentMethods, std.sys.Clock, std.sys.Random } fails { AgentError } {
+priv fn agent_code(code: str, dry: bool = false, project: str = "", limits: CodeLimits = CodeLimits {}) -> std.json.Value
+    needs { AgentMethods, CodeStore, freemix.codemode.Wire, std.sys.Clock, std.sys.Random } fails { AgentError } {
     code_check(code)?
     let id = remote_id() catch { _ => fail agent_error("unavailable", "No request ID available.") }
-    let book = CodeBook { run: "run-${id}", dry, end_ms: code_now() + CODE_WALL_MS }
-    let run = provide { CodeTools } { freemix.codemode.start(code, code_limits()) }
+    let now = code_now()
+    let book = CodeBook { run: code_run_name(now, id), code: code.clone(), limits, dry, project: project.clone(), end_ms: now + CODE_WALL_MS }
+    let run = provide { CodeTools } { freemix.codemode.remote_start(code, code_engine(limits)) }
+    code_run_on(mut run, mut book)?
+}
+
+priv fn code_run_on(mut run: freemix.codemode.Remote, mut book: CodeBook) -> std.json.Value needs { freemix.codemode.Wire, AgentMethods, CodeStore, std.sys.Clock } fails { AgentError } {
     code_drive(mut run, mut book)
-    code_outcome(run, book)?
+    let done = try code_outcome(run, book)
+    (if code_close(book, done) { done } else { code_not_kept(done) })?
 }
 
 priv fn code_list(items: Vec<std.json.Value>) -> std.json.Value {
@@ -372,7 +456,7 @@ priv fn code_list(items: Vec<std.json.Value>) -> std.json.Value {
     .List { items: move out }
 }
 
-priv fn code_outcome(run: freemix.codemode.Run, book: CodeBook) -> std.json.Value needs { AgentMethods } fails { AgentError } {
+priv fn code_outcome(run: freemix.codemode.Remote, book: CodeBook) -> std.json.Value needs { AgentMethods } fails { AgentError } {
     let .Some(report) = run.report() else { fail agent_error("internal", "The program did not end.") }
     let planned = report.fault is .Some(f) && f.error == "dry_run"
     if report.fault is .Some(fault) && !planned {
@@ -388,6 +472,7 @@ priv fn code_outcome(run: freemix.codemode.Run, book: CodeBook) -> std.json.Valu
     out.push("completed", code_list(book.completed))
     out.push("calls", std.json.Value.from_u64(book.calls))
     if book.dry { out.push("writes", code_list(book.writes)) }
+    if book.unsaved { out.push("resumable", .Bool { value: false }) }
     if !report.logs.is_empty() { out.push("logs", code_list(report.logs.map { line => agent_string(line) })) }
     if !book.errors.is_empty() {
         out.push("refused", code_list(book.errors.map { row =>

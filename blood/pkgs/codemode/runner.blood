@@ -1,0 +1,354 @@
+namespace freemix.codemode
+
+// One program in one process of its own. The child runs the VM and can do nothing else; the parent has the
+// connection to the show, carries out the calls and keeps the account of them, so a child that dies takes
+// none with it.
+//
+// They take turns: the parent sends one line of JSON and the child answers with one. Every call is held,
+// and the names for `Object.keys(tools)` come with the program, so the child never asks in between.
+
+/// The longest line of either side.
+pub const MAX_LINE: u64 = 4_194_304
+/// How many calls that were never sent a report names.
+priv const MAX_UNTOLD: u64 = 100
+/// All calls that wait at one time, in bytes. More than any program needs; it bounds what a broken child can
+/// put into the parent's memory.
+priv const MAX_WAITING: u64 = 33_554_432
+
+@derive(std.Json)
+priv struct Names { path: str, names: Vec<str> }
+
+@derive(std.Json)
+priv struct Order {
+    code: str
+    limits: Limits
+    names: Vec<Names>
+    /// A saved state in base64 to go on from, and the key in base64 that it is sealed with. Or "".
+    state: str = ""
+    key: str = ""
+}
+
+@derive(std.Json)
+priv struct Answer {
+    id: u64
+    refused: bool = false
+    json: str = ""
+    code: str = ""
+    message: str = ""
+    fields: str = ""
+}
+
+/// Exactly one of them.
+@derive(std.Json)
+priv struct Downward {
+    start: Option<Order> = .None
+    answer: Option<Answer> = .None
+    /// The key in base64 to seal the state with.
+    save: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Upward {
+    /// The calls that wait now and were not told before.
+    held: Vec<Held> = []
+    state: str = ""
+    end: Option<Report> = .None
+    bad: Option<BadState> = .None
+}
+
+priv fn encoded(bytes: [u8]) -> str { std.enc.base64_str(bytes, std.enc.Base64.Standard) }
+
+priv fn decoded(text: str) -> Vec<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    // lint-ignore silent_catch -- no bytes are no state and no key, and both are refused by name
+    let _ = std.enc.base64_decode(std.bytes.of_str(text).view_of(), std.enc.Base64.Standard, mut out) catch { _ => return [] }
+    out.view_of().to_vec()
+}
+
+// ---- The child ----
+
+priv layer Listed(names: Vec<Names>): Tools {
+    fn now(_call: Call) -> Reply { .Hold }
+    fn keys(path: str) -> Vec<str> {
+        for row in names { if row.path == path { return row.names.clone() } }
+        []
+    }
+}
+
+/// The program's side. It knows nothing but the lines it is given.
+pub struct Child {
+    /// None or one.
+    priv run: Vec<Run>
+    priv names: Vec<Names>
+    /// The last call that the parent was told of. They are numbered in order.
+    priv told: u64
+}
+
+pub fn Child.new() -> Child { Child { run: [], names: [], told: 0 } }
+
+priv fn bad_line(error: str, message: str) -> str { std.json.encode(Upward { bad: .Some(BadState { error: error.clone(), message: message.clone() }) }) }
+
+/// Takes one line of the parent and gives the answer.
+pub fn Child.turn(mut child: Child, line: str) -> str needs { std.sys.Clock } {
+    let down = match (try std.json.decode<Downward>(line)) {
+        .Ok(down) => down
+        .Err(_) => return bad_line("child_broken", "The line cannot be read.")
+    }
+    if down.start is .Some(order) {
+        child.names = order.names.clone()
+        child.told = 0
+        child.run = []
+        provide { Listed(order.names) } {
+            if order.state.is_empty() { child.run.push(start(order.code, order.limits)) } else {
+                let run = load(decoded(order.state), decoded(order.key), order.code, order.limits) catch {
+                    BadState { error, message } => return bad_line(error, message)
+                }
+                child.run.push(move run)
+            }
+        }
+        return child.tell()
+    }
+    if child.run.is_empty() { return bad_line("child_broken", "There is no program.") }
+    if down.save is .Some(key) { return child.sealed(decoded(key)) }
+    if down.answer is .Some(answer) { child.take(answer) }
+    child.tell()
+}
+
+priv fn Child.end(mut child: Child, error: str, message: str) {
+    if !child.run.is_empty() { child.run[0].stop(error, message) }
+}
+
+priv fn Child.take(mut child: Child, answer: Answer) needs { std.sys.Clock } {
+    let reply = if answer.refused { Reply.Refused { code: answer.code.clone(), message: answer.message.clone(), fields: answer.fields.clone() } } else { Reply.Value { json: answer.json.clone() } }
+    let names = child.names.clone()
+    provide { Listed(names) } {
+        if !child.run.is_empty() { let _ = child.run[0].answer(answer.id, reply) }
+    }
+}
+
+priv fn Child.sealed(mut child: Child, key: Vec<u8>) -> str {
+    let state = child.run[0].save(key) catch { BadState { error, message } => return bad_line(error, message) }
+    std.json.encode(Upward { state: encoded(state) })
+}
+
+/// Where the program stands now.
+priv fn Child.tell(mut child: Child) -> str {
+    if child.run[0].report() is .Some(done) {
+        let report = done.clone()
+        // The parent has its own account of these.
+        report.refused = []
+        report.open = done.open.filter({ row => row.call.id > child.told })
+        // A loop may have asked for ten thousand before its end was noticed. The first ones say enough.
+        if report.open.len() > MAX_UNTOLD { report.open.truncate(MAX_UNTOLD) }
+        for row in mut report.open { row.shown = false }
+        let line = std.json.encode(Upward { end: .Some(report.clone()) })
+        if line.len() <= MAX_LINE { return line }
+        for row in mut report.open {
+            row.call.input = "{}"
+            row.call.args = "[]"
+        }
+        return std.json.encode(Upward { end: .Some(report) })
+    }
+    let fresh = child.run[0].waiting().filter({ held => held.call.id > child.told })
+    let line = std.json.encode(Upward { held: fresh.clone() })
+    if line.len() > MAX_LINE {
+        child.end("argument_limit", "The arguments of the calls are too long.")
+        return child.tell()
+    }
+    for held in fresh { child.told = std.num.max<u64>(child.told, held.call.id) }
+    line
+}
+
+/// The child's pipe to its parent.
+pub service Line {
+    fn send(line: str)
+    /// The next whole line. `.None` when the parent is gone.
+    fn receive() -> Option<str>
+}
+
+/// The whole life of the child. It returns when the parent has no more to say. The process has given up its
+/// rights before this.
+pub fn serve() needs { Line, std.sys.Clock } {
+    let child = Child.new()
+    loop {
+        let .Some(line) = Line.receive() else { return }
+        Line.send(child.turn(line))
+    }
+}
+
+// ---- The parent ----
+
+/// Why there is no answer: a word and a sentence for the report.
+pub struct Gone { pub error: str, pub message: str }
+
+/// The parent's pipes to its children, one child for each program.
+pub service Wire default Wire.Off {
+    /// Starts a child and gives its number.
+    fn open() -> u64 fails { Gone }
+    /// Sends a line and waits for the answer. After a failure the child is gone.
+    fn turn(child: u64, line: str, patience_ms: u64) -> str fails { Gone }
+    /// Ends the child. One that is gone already may be closed again.
+    fn close(child: u64)
+}
+
+/// Starts none, so every program ends with these words.
+pub layer Wire.Off: Wire {
+    fn open() -> u64 fails { Gone } { fail Gone { error: "child_missing", message: "This program cannot start a process for programs." } }
+    fn turn(_child: u64, _line: str, _patience_ms: u64) -> str fails { Gone } { fail Gone { error: "child_missing", message: "There is no process for the program." } }
+    fn close(_child: u64) {}
+}
+
+/// The parent's side of one program, with the calls of `Run`.
+pub struct Remote {
+    /// The number of the child, or 0 without one.
+    priv child: u64
+    priv held: Vec<Held>
+    /// Bytes of `held`.
+    priv size: u64
+    priv last: u64
+    priv refused: Vec<Refusal>
+    priv ended: Option<Report>
+    priv limits: Limits
+}
+
+/// The program's own time, and what a busy machine needs beside it.
+priv fn patience(limits: Limits) -> u64 { limits.active_ms.saturating_add(10_000) }
+
+priv fn names_now() -> Vec<Names> needs { Tools } {
+    let out = [Names { path: "", names: Tools.keys("") }].to_vec()
+    for name in out[0].names.clone() {
+        let inner = Tools.keys(name)
+        if !inner.is_empty() { out.push(Names { path: name.clone(), names: move inner }) }
+    }
+    out
+}
+
+priv fn fresh_remote(limits: Limits) -> Remote { Remote { child: 0, held: [], size: 0, last: 0, refused: [], ended: .None, limits } }
+
+/// Starts a program in a child and runs it until it ends or is held.
+pub fn remote_start(code: str, limits: Limits) -> Remote needs { Tools, Wire } {
+    let remote = fresh_remote(limits)
+    if code.len() > limits.source_bytes {
+        remote.ended = .Some(failed(Fault { error: "syntax_error", message: "The program is longer than ${limits.source_bytes} bytes." }, []))
+        return remote
+    }
+    remote.exchange(Downward { start: .Some(Order { code: code.clone(), limits, names: names_now() }) })
+    remote
+}
+
+/// Goes on with a program from its saved state. The seal is checked here, before a child sees a byte, and
+/// once more by the child.
+pub fn remote_load(bytes: [u8], key: [u8], code: str, limits: Limits) -> Remote needs { Tools, Wire } fails { BadState } {
+    let (head, _) = opened(bytes, key, code, limits.state_bytes)?
+    let remote = fresh_remote(limits)
+    remote.refused = head.refused.clone()
+    let order = Order { code: code.clone(), limits, names: names_now(), state: encoded(bytes), key: encoded(key) }
+    let up = remote.ask(Downward { start: .Some(order) }) catch {
+        Gone { error, message } => {
+            if remote.child != 0 { Wire.close(remote.child) }
+            fail BadState { error, message }
+        }
+    }
+    if up.bad is .Some(bad) {
+        Wire.close(remote.child)
+        fail BadState { error: bad.error.clone(), message: bad.message.clone() }
+    }
+    hear(mut remote, up)
+    remote.leave()
+    remote
+}
+
+priv fn Remote.ask(mut remote: Remote, down: Downward) -> Upward needs { Wire } fails { Gone } {
+    if remote.child == 0 { remote.child = Wire.open()? }
+    let line = Wire.turn(remote.child, std.json.encode(down), patience(remote.limits))?
+    if line.len() > MAX_LINE { fail Gone { error: "child_broken", message: "The program's process sent too long a line." } }
+    std.json.decode<Upward>(line) catch { _ => fail Gone { error: "child_broken", message: "The program's process sent a line that cannot be read." } }
+}
+
+priv fn Remote.exchange(mut remote: Remote, down: Downward) needs { Wire } {
+    let up = remote.ask(down) catch { Gone { error, message } => { remote.finish(failed(Fault { error, message }, [])); remote.leave(); return } }
+    hear(mut remote, up)
+    remote.leave()
+}
+
+/// Ends the child of a program that is over.
+priv fn Remote.leave(mut remote: Remote) needs { Wire } {
+    if remote.ended.is_none() || remote.child == 0 { return }
+    Wire.close(remote.child)
+    remote.child = 0
+}
+
+/// Ends the program with `report` and the parent's own account of its calls.
+priv fn Remote.finish(mut remote: Remote, report: Report) {
+    if remote.ended.is_some() { return }
+    let done = report.clone()
+    done.refused = remote.refused.clone()
+    done.open = []
+    for held in remote.held { done.open.push(Open { call: held.call.clone(), shown: true }) }
+    for row in report.open { if row.call.id > remote.last { done.open.push(Open { call: row.call.clone(), shown: false }) } }
+    remote.held = []
+    remote.ended = .Some(done)
+}
+
+priv fn Remote.broken(mut remote: Remote, message: str) { remote.finish(failed(Fault { error: "child_broken", message: message.clone() }, [])) }
+
+priv fn hear(mut remote: Remote, up: Upward) {
+    if up.end is .Some(report) { remote.finish(report); return }
+    if up.bad is .Some(bad) { remote.finish(failed(Fault { error: bad.error.clone(), message: bad.message.clone() }, [])); return }
+    for held in up.held {
+        // The child is not trusted: a number that comes twice could have one call carried out as another.
+        if held.call.id <= remote.last || held.call.id > remote.limits.calls { return remote.broken("The program's process gave a call a wrong number.") }
+        remote.last = held.call.id
+        remote.size += held.call.path.len() + held.call.input.len() + held.call.args.len()
+        remote.held.push(held.clone())
+    }
+    if remote.size > MAX_WAITING { return remote.broken("The arguments of the calls that wait are too long.") }
+    if remote.held.is_empty() { remote.broken("The program's process waits for nothing.") }
+}
+
+/// The calls that wait for `answer`, in the order the program made them. Empty when it has ended.
+pub fn Remote.waiting(remote: Remote) -> Vec<Held> { remote.held.clone() }
+
+/// `.None` while the program is held.
+pub fn Remote.report(remote: Remote) -> Option<Report> { remote.ended.clone() }
+
+/// Answers a held call; the program runs on until it ends or is held again. `Hold` changes nothing. False
+/// when no such call waits.
+pub fn Remote.answer(mut remote: Remote, id: u64, reply: Reply) -> bool needs { Wire } {
+    let .Some(at) = remote.held.find_index({ held => held.call.id == id }) else { return false }
+    let answer = match reply {
+        .Hold => return true
+        .Value { json } if json.len() > MAX_LINE / 4 => Answer { id, refused: true, code: "result_too_large", message: "result_too_large: The answer is too long for a program. Ask for less." }
+        .Value { json } => Answer { id, json: json.clone() }
+        .Refused { code, message, fields } => Answer { id, refused: true, code: code.clone(), message: message.clone(), fields: fields.clone() }
+    }
+    let call = remote.held[at].call.clone()
+    if answer.refused { remote.refused.push(Refusal { id, path: call.path.clone(), code: answer.code.clone(), message: answer.message.clone() }) }
+    remote.size = remote.size.saturating_sub(call.path.len() + call.input.len() + call.args.len())
+    remote.held.retain { held => held.call.id != id }
+    remote.exchange(Downward { answer: .Some(answer) })
+    true
+}
+
+/// The whole held program, sealed with `key`: 32 secret bytes for this one run. A state that cannot be saved
+/// leaves the program as it is; a child that is gone ends it.
+pub fn Remote.save(mut remote: Remote, key: [u8]) -> Vec<u8> needs { Wire } fails { BadState } {
+    if remote.ended.is_some() { fail BadState { error: "ended", message: "The program has ended." } }
+    let up = remote.ask(Downward { save: .Some(encoded(key)) }) catch {
+        Gone { error, message } => {
+            remote.finish(failed(Fault { error: error.clone(), message: message.clone() }, []))
+            remote.leave()
+            fail BadState { error, message }
+        }
+    }
+    if up.bad is .Some(bad) { fail BadState { error: bad.error.clone(), message: bad.message.clone() } }
+    let state = decoded(up.state)
+    if state.is_empty() { fail BadState { error: "child_broken", message: "The program's process sent no state." } }
+    state
+}
+
+/// Ends a held program from outside, with your word for it. As with `Run.stop`, its log is lost.
+pub fn Remote.stop(mut remote: Remote, error: str, message: str) needs { Wire } {
+    remote.finish(failed(Fault { error: error.clone(), message: message.clone() }, []))
+    remote.leave()
+}

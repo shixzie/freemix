@@ -1,29 +1,44 @@
 namespace freemix.codemode
 
-/// The engine that this package was built with: commit, and the sum of the vendored tree. A test holds
-/// it against the tree itself.
-// bandage-ignore-next-line unused-export -- a test holds the vendored tree against it; stage D names it in saved programs
-pub const ENGINE: str = "psychoscript 430022e5 74bd6c6ae5fd3b3e"
-
-/// What one program may use. None of these can be caught by the program's `try`.
-@derive(Copy)
+/// What one program may use. None of these can be caught by the program's `try`. The defaults are for a
+/// program that works through a show; the host may set others and hold them under a `capped`.
+@derive(Copy, std.Json, Eq)
+// lint-ignore large_copy_struct -- made once for a program and passed a few times, never in a loop
 pub struct Limits {
     /// Instructions of the VM. This one also ends a runaway loop when the host's clock stands still.
-    pub steps: u64 = 20_000_000
+    pub steps: u64 = 5_000_000
     /// Time the program itself runs. Waiting for a held call is not counted. It also bounds the memory
     /// of the process: `heap_bytes` counts only what the program still holds, and the VM can use up to
     /// about 450 MB more for each second that it runs.
-    pub active_ms: u64 = 5_000
-    pub heap_bytes: u64 = 67_108_864
-    pub objects: u64 = 1_000_000
+    pub active_ms: u64 = 2_000
+    pub heap_bytes: u64 = 16_777_216
+    pub objects: u64 = 200_000
     pub source_bytes: u64 = 65_536
     pub result_bytes: u64 = 262_144
     pub log_bytes: u64 = 65_536
     pub calls: u64 = 1_000
+    /// The longest `Run.save`.
+    pub state_bytes: u64 = 1_048_576
+}
+
+/// No limit above that of `ceiling`, which is the operator's word.
+pub fn Limits.capped(asked: Limits, ceiling: Limits) -> Limits {
+    Limits {
+        steps: std.num.min<u64>(asked.steps, ceiling.steps)
+        active_ms: std.num.min<u64>(asked.active_ms, ceiling.active_ms)
+        heap_bytes: std.num.min<u64>(asked.heap_bytes, ceiling.heap_bytes)
+        objects: std.num.min<u64>(asked.objects, ceiling.objects)
+        source_bytes: std.num.min<u64>(asked.source_bytes, ceiling.source_bytes)
+        result_bytes: std.num.min<u64>(asked.result_bytes, ceiling.result_bytes)
+        log_bytes: std.num.min<u64>(asked.log_bytes, ceiling.log_bytes)
+        calls: std.num.min<u64>(asked.calls, ceiling.calls)
+        state_bytes: std.num.min<u64>(asked.state_bytes, ceiling.state_bytes)
+    }
 }
 
 /// One use of a host function. `id` counts from 1 in the order of the calls and is the same after a
 /// save and a load, so run and id together name a write for good.
+@derive(std.Json)
 pub struct Call {
     pub id: u64
     /// Without the root: `mixer.set_fader`, `search`, `sleep`, `wait_for`.
@@ -37,8 +52,9 @@ pub struct Call {
 pub enum Reply {
     /// JSON text.
     Value { json: str },
-    /// The program sees an `Error` with this message, which it may catch.
-    Refused { code: str, message: str },
+    /// The program sees an `Error` with this message and `code`, which it may catch. `fields` is a JSON
+    /// object whose fields the error gets too (`hint`, `retryable` ...), or "".
+    Refused { code: str, message: str, fields: str },
     /// Only from `Tools.now`: hold the program here. `Run.waiting` then shows the call.
     Hold,
 }
@@ -53,6 +69,7 @@ pub service Tools {
 }
 
 /// A held call and when the program made it, so that a wait keeps its deadline over a restart.
+@derive(std.Json)
 pub struct Held {
     pub call: Call
     pub since_ms: i64
@@ -60,6 +77,7 @@ pub struct Held {
     pub until_ms: Option<i64> = .None
 }
 
+@derive(std.Json)
 pub struct Fault {
     /// syntax_error unsupported type_error reference_error range_error uncaught call_failed not_awaited never_settles
     /// step_limit time_limit heap_limit result_limit call_limit bad_state, or the word given to `Run.stop`
@@ -71,9 +89,11 @@ pub struct Fault {
     pub column: u32 = 0
     /// For call_failed: the code of the refusal.
     pub code: str = ""
+    /// For call_failed: the id of the refused call, under which the host has the whole error. 0: unknown.
+    pub call: u64 = 0
 }
 
-/// A held call that was refused.
+/// A call that was refused.
 @derive(std.Json)
 pub struct Refusal {
     pub id: u64
@@ -83,18 +103,20 @@ pub struct Refusal {
 }
 
 /// A held call that had no answer when the program ended.
+@derive(std.Json)
 pub struct Open {
     pub call: Call
     /// `Run.waiting` had shown it, so the host may have sent it. Otherwise it was certainly not sent.
     pub shown: bool
 }
 
+@derive(std.Json)
 pub struct Report {
     /// JSON text. `null` when it failed, except for not_awaited, where the program did reach its end.
     pub result: str
     pub fault: Option<Fault>
     pub logs: Vec<str>
-    /// Every held call that was refused, also those the program caught or never awaited. Show them
+    /// Every call that was refused, also those the program caught or never awaited. Show them
     /// to the caller even when the program succeeded.
     pub refused: Vec<Refusal>
     /// Empty unless a limit or `Run.stop` ended the program: any other end waits for every call.

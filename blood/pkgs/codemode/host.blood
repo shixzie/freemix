@@ -43,14 +43,32 @@ priv fn hand_out(text: [u8], mut out: [u8]) -> i64 {
     text.len().to_i64()
 }
 
-/// `held` collects the calls held in this stretch, for the case that a limit ends the VM in the middle of it.
-priv layer Hooks(limit: u64, move held: std.sync.Shared<std.sync.Mutex<Vec<Call>>>): ps.OsAbi needs { Tools } {
+/// What happened in one stretch of the program, for the case that a limit ends the VM in the middle of it.
+priv struct Stretch {
+    held: Vec<Call> = []
+    refused: Vec<Refusal> = []
+}
+
+/// The refusal as the VM takes it: a JSON object whose fields the error gets.
+priv fn refusal_text(message: str, fields: str) -> str {
+    let alone = "{\"message\":${std.json.encode(message)}}"
+    let inner = fields.trim()
+    if inner.len() < 3 || !inner.starts_with("{") || !inner.ends_with("}") || !json_whole(inner) { return alone }
+    let body = inner[1..inner.len() - 1].trim()
+    if body.is_empty() { return alone }
+    // The last of two equal names counts.
+    "{${body},\"message\":${std.json.encode(message)}}"
+}
+
+priv fn json_whole(text: str) -> bool { (try std.json.decode<std.json.Value>(text)) is .Ok(_) }
+
+priv layer Hooks(limit: u64, move stretch: std.sync.Shared<std.sync.Mutex<Stretch>>): ps.OsAbi needs { Tools } {
     fn invoke(_fp: u64, _ud: u64, call_id: u64, path: [u8], args: [u8], _lent: [u8], _kind: u32, mut out: [u8]) -> i64 {
         let name = std.text.from_utf8_lossy(path)
         if name == DRAIN { return ANSWER_HOLD }
         let call = call_of(call_id, name, std.text.from_utf8_lossy(args))
         let answer = if call_id > limit || call.path == "sleep" { Reply.Hold } else { Tools.now(call) }
-        if answer is .Hold { held.with_mutex { mut all => all.push(call.clone()) } }
+        if answer is .Hold { stretch.with_mutex { mut all => all.held.push(call.clone()) } }
         match answer {
             .Hold => ANSWER_HOLD
             .Value { json } => {
@@ -58,9 +76,10 @@ priv layer Hooks(limit: u64, move held: std.sync.Shared<std.sync.Mutex<Vec<Call>
                 if json.len() > out.len() { return ANSWER_HOLD }
                 hand_out(json, mut out)
             }
-            .Refused { code, message } => {
-                let text = "${code}\n${message}"
+            .Refused { code, message, fields } => {
+                let text = "${code}\n${refusal_text(message, fields)}"
                 if text.len() >= out.len() { return ANSWER_HOLD }
+                stretch.with_mutex { mut all => all.refused.push(Refusal { id: call_id, path: call.path.clone(), code: code.clone(), message: message.clone() }) }
                 let _ = hand_out(text, mut out)
                 out[text.len()] = 0
                 ANSWER_CUSTOM

@@ -1,4 +1,4 @@
-# Blood coverage: 106 features, 127 packages
+# Blood coverage: 106 features, 128 packages
 
 Generated from [roadmap.toml](roadmap.toml). See [acceptance criteria](../docs/spec/feature-parity.md) and [how to run the linked tests](apps/freemix-verify/README.md).
 

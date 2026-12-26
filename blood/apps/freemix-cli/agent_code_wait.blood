@@ -1,7 +1,8 @@
 namespace freemix_cli_main
 
 // `wait_for`: repeats one read until one field of its answer is as wanted. The
-// deadline is counted from the call.
+// deadline is counted from the call, so it stays where it was if the program
+// is saved and goes on later.
 
 priv const CODE_WAIT_HELP: str = "wait_for({ read: string, args?: object, field: string, is|not|above|below: value, timeoutMs?: number, everyMs?: number }): Promise<the read's answer>"
 priv const CODE_WAIT_MS: i64 = 30_000

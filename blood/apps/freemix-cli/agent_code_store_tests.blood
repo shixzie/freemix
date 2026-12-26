@@ -1,0 +1,277 @@
+namespace freemix_cli_main
+
+// A show that makes a change with one key once, and a disk that remembers
+// every state of a program. So each moment at which a process can die is tried.
+
+priv struct RsState {
+    /// Every change made: key and arguments.
+    made: Vec<(str, str)> = []
+    /// Requests, also repeated ones.
+    asked: Vec<str> = []
+    /// How often the next changes are made without an answer.
+    mute: u64 = 0
+}
+
+priv service RsShow {
+    fn made() -> Vec<(str, str)>
+    fn asked() -> Vec<str>
+    /// What the show made before this process, and how many answers get lost.
+    fn begin(before: Vec<(str, str)>, mute: u64)
+}
+
+priv layer RsMethods: RsShow, AgentMethods needs { std.sys.Clock.TestControl } {
+    let state: std.sync.Mutex<RsState> = std.sync.Mutex.new(RsState {})
+    fn made() -> Vec<(str, str)> { state.with { s => s.made.clone() } }
+    fn asked() -> Vec<str> { state.with { s => s.asked.clone() } }
+    fn begin(before: Vec<(str, str)>, mute: u64) {
+        state.with { mut s =>
+            s.made = before.clone()
+            s.mute = mute
+        }
+    }
+    fn check(path: str, _fields: Vec<str>, _whole: bool) -> bool fails { AgentError } { path.starts_with("mix.") }
+    fn guard(path: str, _args: std.json.Value) -> bool fails { AgentError } { path.starts_with("mix.") }
+    fn names(_space: str) -> Vec<str> { [] }
+    fn rest(ms: u64) fails { AgentError } { std.sys.Clock.Test.advance(std.time.millis(ms.to_i64())) }
+    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+        if path == "show.slow" {
+            let slow = state.with { mut s =>
+                let left = s.mute
+                s.mute = left.saturating_sub(1)
+                left > 0
+            }
+            if slow { fail AgentError { retryable: true, ..agent_error("timeout", "late") } }
+        }
+        if path == "show.gone" { fail agent_error("client_gone", "nobody listens") }
+        let key = mcp_text(args, "retryKey") ?? ""
+        let text = "${path} ${args.encode()}"
+        let (at, muted) = state.with { mut s =>
+            s.asked.push(text.clone())
+            if !path.starts_with("mix.") { (s.made.len(), false) } else {
+                let at = s.made.len()
+                for i in 0..s.made.len() { if s.made[i].0 == key { at = i } }
+                if at == s.made.len() { s.made.push((key.clone(), text.clone())) }
+                let muted = s.mute > 0
+                if muted { s.mute -= 1 }
+                (at, muted)
+            }
+        }
+        if muted { fail agent_unknown() }
+        if path == "show.fail" { fail agent_error("not_found", "nothing there") }
+        ct_json("{\"revision\":\"${at + 1}\"}")
+    }
+}
+
+priv const RS_KEY: [u8; 32] = [9; 32]
+
+priv service RsDisk {
+    /// Every state that was saved, oldest first.
+    fn saved() -> Vec<Vec<u8>>
+    fn put(first: Vec<Vec<u8>>)
+}
+
+priv layer RsStore: CodeStore, RsDisk {
+    let states: std.sync.Mutex<Vec<Vec<u8>>> = std.sync.Mutex.new([])
+    fn put(first: Vec<Vec<u8>>) { states.with { mut all => all.append_cloned(first) } }
+    fn save(_run: str, bytes: Vec<u8>) fails { AgentError } { states.with { mut all => all.push(bytes.clone()) } }
+    fn take(_run: str) -> Vec<u8> fails { AgentError } {
+        let all = states.with { all => all.clone() }
+        if all.is_empty() { fail agent_error("run_unknown", "none") }
+        all[all.len() - 1].clone()
+    }
+    fn runs() -> Vec<str> fails { AgentError } { [] }
+    fn peek(_run: str) -> Vec<u8> fails { AgentError } { fail agent_error("run_unknown", "none") }
+    fn key(_run: str) -> Vec<u8> fails { AgentError } { RS_KEY.to_vec() }
+    fn free(_run: str) {}
+    fn saved() -> Vec<Vec<u8>> { states.with { all => all.clone() } }
+}
+
+/// For tests that keep nothing.
+priv layer NoCodeStore: CodeStore {
+    fn save(_run: str, _bytes: Vec<u8>) fails { AgentError } {}
+    fn take(_run: str) -> Vec<u8> fails { AgentError } { fail agent_error("run_unknown", "none") }
+    fn runs() -> Vec<str> fails { AgentError } { [] }
+    fn peek(_run: str) -> Vec<u8> fails { AgentError } { fail agent_error("run_unknown", "none") }
+    fn key(_run: str) -> Vec<u8> fails { AgentError } { RS_KEY.to_vec() }
+    fn free(_run: str) {}
+}
+
+priv struct RsEnd { answer: str, made: Vec<(str, str)>, asked: Vec<str>, saved: Vec<Vec<u8>> }
+
+/// Runs `code`, or goes on with `state`, against a show that has made `before`.
+priv fn rs_run(code: str, state: Vec<Vec<u8>>, before: Vec<(str, str)>, mute: u64 = 0) -> RsEnd {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { RsMethods, RsStore, NearPrograms } {
+        RsShow.begin(before, mute)
+        RsDisk.put(state)
+        let answer = try { (if state.is_empty() { agent_code(code, false, "p")? } else { agent_resume(rs_name(state), "p")? }).encode() } catch {
+            e => "failed ${std.json.encode(e)}"
+        }
+        RsEnd { answer, made: RsShow.made(), asked: RsShow.asked(), saved: RsDisk.saved() }
+    } }
+}
+
+priv fn rs_name(state: Vec<Vec<u8>>) -> str {
+    // lint-ignore silent_catch -- a damaged state is one of the cases, and has no name
+    try { code_unpack(state[state.len() - 1], RS_KEY.to_vec())?.head.run.clone() } catch { _ => "damaged" }
+}
+
+priv const RS_PROGRAMS: [str; 4] = [
+    "let r = (await tools.show.get({})).revision; const seen = []; for (let i = 0; i < 4; i++) { r = (await tools.mix.cut({ i, r })).revision; seen.push(r); if (i % 2) await sleep(5000) } console.log('end'); return seen",
+    "const out = await Promise.all([1, 2, 3].map(n => tools.mix.cut({ n }))); await wait_for({ read: 'show.get', field: 'revision', is: 3 }); return out.map(x => x.revision)",
+    "const cut = async n => { try { await tools.show.fail({}) } catch (e) { return (await tools.mix.cut({ n, why: e.message })).revision } }; const a = await cut(1); await sleep(2000); return [a, await cut(2)]",
+    "await tools.mix.cut({ a: 1 }); await tools.mix.cut({ a: 2 }); throw new Error('stop here')",
+]
+
+test "agent programs: one that is cut short at any moment goes on, and no change is made twice or lost" {
+    for code in RS_PROGRAMS {
+        let whole = rs_run(code, [], [])
+        assert whole.made.len() > 1 && whole.saved.len() > whole.made.len()
+        // The last state is the answer.
+        for i in 0..whole.saved.len() {
+            let state = [whole.saved[i].clone()].to_vec()
+            let file = code_unpack(whole.saved[i], RS_KEY.to_vec())?
+            // What was made when this state was written, and one more if the process died after it was sent.
+            let done = if file.head.answer.is_some() || file.head.failure.is_some() { whole.made.len() } else { file.head.completed.len() }
+            for more in 0u64..2u64 {
+                if done + more > whole.made.len() || more == 1 && file.head.sending == 0 { continue }
+                let again = rs_run(code, state, whole.made[..done + more].to_vec())
+                assert again.made == whole.made
+                std.r#test.assert_eq(code, again.answer, whole.answer)
+            }
+            // Later than that: everything was made, and nothing is made again.
+            let late = rs_run(code, state, whole.made)
+            assert late.made == whole.made
+        }
+    }
+}
+
+test "agent programs: a change without an answer is sent again with its key until there is one" {
+    let code = "const a = await tools.mix.cut({ n: 1 }); const b = await tools.mix.cut({ n: 2 }); return [a.revision, b.revision]"
+    let run = rs_run(code, [], [], 3)
+    assert run.answer.starts_with("{\"result\":[\"1\",\"2\"],") && run.made.len() == 2 && run.asked.len() == 5
+    assert run.asked[0] == run.asked[1] && run.asked[0] == run.asked[3] && run.asked[0] != run.asked[4]
+    // Nobody ever answers: it says which change it was, and sends no other.
+    let never = rs_run(code, [], [], 100_000)
+    assert never.made.len() == 1 && never.answer.contains("\"code\":\"outcome_unknown\"") && never.answer.contains("\"outcome\":\"unknown\"")
+    assert never.answer.contains("\"retryKey\":\"${never.made[0].0}\"") && never.asked.len() > 50
+}
+
+test "agent programs: a client that leaves can come back, and an answer can be fetched again" {
+    let left = rs_run("await tools.mix.cut({ n: 1 }); await tools.show.gone({}); return 1", [], [])
+    // The state from before the change stays, not an answer that nobody asked for.
+    assert left.saved.len() == 1 && code_unpack(left.saved[0], RS_KEY.to_vec())?.head.sending == 1
+    let done = rs_run("await tools.mix.cut({ n: 1 }); return 'fine'", [], [])
+    let again = rs_run("", done.saved, done.made)
+    assert again.answer == done.answer && again.asked.is_empty()
+    assert rs_run("return 1", [], []).saved.is_empty()
+}
+
+test "agent programs: a damaged, foreign or unknown file is refused in words" {
+    let kept = rs_run("await tools.mix.cut({ n: 1 }); return 1", [], []).saved[0].clone()
+    let step = kept.len() / 97 + 1
+    let i: u64 = 0
+    while i < kept.len() {
+        let bent = kept.clone()
+        bent[i] = bent[i] ^ 0x20
+        assert (try code_unpack(bent, RS_KEY.to_vec())).is_err()
+        let raw: [u8] = kept
+        assert (try code_unpack(raw[0..i].to_vec(), RS_KEY.to_vec())).is_err()
+        i += step
+    }
+    provide { std.sys.Clock.Test } { provide { RsMethods, RsStore, NearPrograms } {
+        RsDisk.put([kept.clone()].to_vec())
+        let e = match (try agent_resume(rs_name([kept.clone()].to_vec()), "other")) { .Err(e) => e.code.clone(), .Ok(_) => "" }
+        assert e == "project_mismatch" && RsShow.asked().is_empty()
+        let wrong = match (try agent_resume("run-1", "p")) { .Err(e) => e.code.clone(), .Ok(_) => "" }
+        assert wrong == "project_mismatch"
+    } }
+    for (name, good) in [("run-1766600000000-0123456789ab", true), ("run-1766600000000-0123456789aB", false), ("run-1766600000000-0123456789a", false),
+        ("../run-17666000000-0123456789ab", false), ("run-+766600000000-0123456789ab", false), ("", false)] {
+        assert code_run_made(name).is_some() == good
+    }
+}
+
+test "agent programs: a first read that a slow daemon does not answer is asked again, for a while" {
+    assert rs_run("return (await tools.show.slow({})).revision", [], [], 3).answer.starts_with("{\"result\":\"1\"")
+    assert rs_run("return (await tools.show.slow({})).revision", [], [], 100_000).answer.contains("\"timeout\"")
+}
+
+/// The time of day stands still, as it seems to where it is set back.
+priv layer RsStoppedDay: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    ..
+}
+
+test "agent programs: asking again ends although the time of day stands still" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { RsMethods, RsStore, NearPrograms } {
+        RsShow.begin([], 100_000)
+        let done = provide { RsStoppedDay } { try agent_code("return await tools.show.slow({})", false, "p") }
+        assert done is .Err(e) && e.code == "timeout"
+    } }
+}
+
+priv const RS_RUN: str = "run-0000000000000-0123456789ab"
+
+priv fn rs_head(run: str) -> CodeHead {
+    CodeHead { format: CODE_RUN_FORMAT, run: run.clone(), code: "return 1", project: "p", end_ms: 1, calls: 1, kept: 0, sending: 0, completed: [], errors: [] }
+}
+
+test "hostile: agent programs: the files of a folder are ours or are refused, and every failure is told" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let tmp = std.test.TempDir.with_prefix("fmprog")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = "${std.test.TempDir.path(tmp)}/programs"
+        let key = provide { FileCodeStore(dir) } {
+            let key = CodeStore.key(RS_RUN)?
+            assert key.len() == 32 && CodeStore.key(RS_RUN)? == key && CodeStore.key("run-0000000000001-0123456789ab")? != key
+            CodeStore.save(RS_RUN, code_pack(rs_head(RS_RUN), [], key))?
+            assert code_listed("p")?.len() == 1 && code_listed("p")?[0].state == "unfinished" && code_listed("other")?.is_empty()
+            CodeStore.free(RS_RUN)
+            key
+        }
+        // The next process finds the same secret.
+        provide { FileCodeStore(dir) } {
+            assert CodeStore.key(RS_RUN)? == key && code_unpack(CodeStore.peek(RS_RUN)?, key)?.head.run == RS_RUN
+            // Somebody puts a file there that is sealed with another key, and one that is not sealed at all.
+            for bytes in [code_pack(rs_head(RS_RUN), [], RS_KEY.to_vec()), std.bytes.of_str("FMR2 nothing").view_of().to_vec()] {
+                freemix.persistence.replace_private("${dir}/${RS_RUN}.state", bytes)?
+                assert code_listed("p")?[0].state == "unreadable"
+                assert (try code_unpack(CodeStore.peek(RS_RUN)?, key)).is_err()
+            }
+        }
+        // A secret of the wrong length is never replaced: every kept program would be lost.
+        freemix.persistence.replace_private("${dir}/seal.key", std.bytes.of_str("short").view_of())?
+        provide { FileCodeStore(dir) } {
+            assert (try CodeStore.key(RS_RUN)).is_err()
+            assert std.sys.Fs.read_text("${dir}/seal.key")? == "short"
+        }
+        provide { FileCodeStore("") } { assert CodeStore.runs()?.is_empty() && (try CodeStore.key(RS_RUN)).is_err() }
+    }
+}
+
+/// A disk that is full from the second save on.
+priv layer RsFull: CodeStore {
+    let saves: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn save(_run: str, _bytes: Vec<u8>) fails { AgentError } {
+        let count = saves.with { mut n =>
+            n += 1
+            n
+        }
+        if count > 1 { fail code_store_bad() }
+    }
+    fn take(_run: str) -> Vec<u8> fails { AgentError } { fail agent_error("run_unknown", "none") }
+    fn runs() -> Vec<str> fails { AgentError } { fail code_store_bad() }
+    fn peek(_run: str) -> Vec<u8> fails { AgentError } { fail code_store_bad() }
+    fn key(_run: str) -> Vec<u8> fails { AgentError } { RS_KEY.to_vec() }
+    fn free(_run: str) {}
+}
+
+test "agent programs: an answer that could not be kept says so" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { RsMethods, RsFull, NearPrograms } {
+        let answer = agent_code("await tools.mix.cut({ n: 1 }); return 1", false, "p")?.encode()
+        assert answer.contains("\"result\":1") && answer.contains("\"resumable\":false") && !answer.contains("\"resumable\":true")
+        let failed = match (try agent_code("await tools.mix.cut({ n: 2 }); throw new Error('x')", false, "p")) { .Err(e) => e.hint ?? "", .Ok(_) => "" }
+        assert failed == ""
+        assert agent_unfinished("p").contains("cannot be read")
+    } }
+}

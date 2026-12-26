@@ -6,7 +6,7 @@ priv const AGENT_HELP: str = r#"
 Agents:
   freemix-cli agent search [QUERY] [--namespace NAME] [--all] [--schema] [--offset N] [--limit N]
   freemix-cli agent call METHOD [JSON|-] --control 127.0.0.1:PORT
-  freemix-cli code --control 127.0.0.1:PORT [--eval PROGRAM] [--dry]
+  freemix-cli code --control 127.0.0.1:PORT [--eval PROGRAM | --resume RUN] [--dry]
   freemix-cli mcp --control 127.0.0.1:PORT
   freemix-cli agent key
   freemix-cli agent help
@@ -19,6 +19,10 @@ Agents:
   Grant names: graphics-read, switch, edit, media, audio, plugins, clocks, automation,
   record, stream, replay, history, station, pairing, calls. Every write grant needs --project.
   script:ID lets the session run and stop that one script, which it may not replace then.
+  --program-calls 1..1000, --program-calls-per-second 1..100, --program-compute-ms 10..2000: less for each program.
+  Each program runs in a process of its own. On Linux it has no file, no network and no other process, and gives way to the show.
+  Programs are kept for a day in ~/.local/state/freemix/programs (or under XDG_STATE_HOME), sealed with the secret in seal.key there.
+  Only your user can read that secret, and so can anything that runs as your user. The secret store of the system is a later step.
   --keymap /FILE lets it read this console's keys, and change them with the automation grant.
 "#
 
@@ -34,6 +38,7 @@ priv struct AgentLaunch {
     all: bool = false
     schema: bool = false
     dry: bool = false
+    resume: str = ""
     offset: u64 = 0
     limit: u64 = 8
 }
@@ -130,8 +135,12 @@ priv fn agent_launch(args: Vec<str>) -> AgentLaunch fails { AgentError } {
                 if value.len() > 1_024 || !value.starts_with("/") || value.contains("/../") { fail agent_usage() }
                 launch.access.keymap = value.clone()
             },
+            "--program-calls" => launch.access.code.calls = agent_option_number(value, 1, CODE_CALLS)?,
+            "--program-calls-per-second" => launch.access.code.per_second = agent_option_number(value, 1, CODE_PER_SECOND)?,
+            "--program-compute-ms" => launch.access.code.compute_ms = agent_option_number(value, 10, CODE_COMPUTE_MS)?,
             "--grant" => agent_grants(mut launch.access, value)?,
             "--eval" if mode == .Execute => launch.text = .Some(value.clone()),
+            "--resume" if mode == .Execute => launch.resume = value.clone(),
             "--namespace" if mode == .Search => launch.space = value.clone(),
             "--limit" if mode == .Search => launch.limit = agent_option_number(value, 1, 20)?,
             "--offset" if mode == .Search => launch.offset = agent_option_number(value, 0, 65_535)?,
@@ -183,7 +192,8 @@ priv fn agent_once(launch: AgentLaunch) -> std.json.Value needs { AgentTools, st
             AgentTools.method(agent_bare(launch.path), value)?
         },
         .Execute => {
-            args.push("code", agent_string(agent_input(launch, CODE_MAX_BYTES)?))
+            if launch.resume.is_empty() { args.push("code", agent_string(agent_input(launch, CODE_MAX_BYTES)?)) }
+            else { args.push("resume", agent_string(launch.resume)) }
             if launch.dry { args.push("dry", .Bool { value: true }) }
             AgentTools.call(AGENT_EXECUTE, args.finish())?
         },
@@ -208,7 +218,7 @@ priv fn agent_run(launch: AgentLaunch) -> u8 needs { AgentTools, std.sys.Stdio }
     }
 }
 
-priv fn agent_cli(args: Vec<str>) -> u8 needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+priv fn agent_cli(args: Vec<str>) -> u8 needs { freemix.vetting.FileTrial, freemix.codemode.Wire, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let launch = agent_launch(args) catch {
         e => {
             std.sys.Stdio.eprintln(std.json.encode(e))
@@ -226,8 +236,10 @@ priv fn agent_cli(args: Vec<str>) -> u8 needs { freemix.vetting.FileTrial, std.s
         return agent_print(freemix.protocol.agent_key(token))
     }
     let specs = agent_catalogue()
-    provide { HeldAgentLinks } {
+    provide { HeldAgentLinks, FileCodeStore(code_store_dir()) } {
         let code = provide { NativeAgentMethods(launch.access, specs) } {
+            // Only here: the errors of `code` are JSON on the same stream.
+            if launch.mode == .Mcp && freemix.program_child.program_warning() is .Some(words) { std.sys.Stdio.eprintln("warning: ${words}") }
             if launch.mode == .Mcp { agent_serve(launch.access, specs) }
             else { provide { LocalAgentTools(launch.access, specs) } { agent_run(launch) } }
         }
@@ -237,7 +249,7 @@ priv fn agent_cli(args: Vec<str>) -> u8 needs { freemix.vetting.FileTrial, std.s
 }
 
 /// Each call goes through the client's streams, where it can be cancelled.
-priv fn agent_serve(access: AgentAccess, specs: Vec<AgentSpec>) -> u8 needs { AgentMethods, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+priv fn agent_serve(access: AgentAccess, specs: Vec<AgentSpec>) -> u8 needs { AgentMethods, CodeStore, freemix.codemode.Wire, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     provide { McpStdin } {
         provide { McpDesk } {
             provide { McpWatched } {

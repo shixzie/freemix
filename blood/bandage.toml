@@ -62,6 +62,9 @@ reason = "system calls stay in the packages that wrap them"
 [[boundary]]
 to = "freemix.process"
 only_from = [
+    # Starts and ends the one confined process of each agent program. No other package of the script engine
+    # (freemix.codemode, vendor/psychoscript) may use freemix.process: programs must not reach it.
+    "freemix.program_child",
     "freemix.live_source", "freemix.guest_media", "freemix.live_sink", "freemix.browser", "freemix.discovery",
     "freemix.presentations", "freemix.live_replay", "freemix_adapter_aja", "freemix_adapter_bluefish",
     "freemix_adapter_decklink", "freemix_adapter_uvc", "freemix_browser", "freemix_capture_node",

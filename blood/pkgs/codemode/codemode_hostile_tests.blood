@@ -44,9 +44,10 @@ test "codemode: hostile: 24000 sources end with an answer or a word" {
 
 test "codemode: hostile: 24000 damaged saved programs are refused" {
     provide { std.sys.Clock.Test, Script } {
-        let run = start("const m = new Map([[1, 'a']]); for (let i = 0; i < 9; i++) { await tools.cues.add({ i }) } return [...m]", Limits {})
-        let saved = run.save()?
-        assert load(saved, Limits {})?.waiting().len() == 1
+        let code = "const m = new Map([[1, 'a']]); for (let i = 0; i < 9; i++) { await tools.cues.add({ i }) } return [...m]"
+        let run = start(code, Limits {})
+        let saved = run.save(TEST_KEY)?
+        assert load(saved, TEST_KEY, code, Limits {})?.waiting().len() == 1
         for i in 0..24_000u64 {
             let s = hostile_seed(i)
             let bytes = saved.clone()
@@ -56,9 +57,62 @@ test "codemode: hostile: 24000 damaged saved programs are refused" {
             } else {
                 bytes[at] = ((bytes[at].to_u64() + 1 + hostile_next(mut s) % 255) & 255).to_u8()
             }
-            assert (try load(bytes, Limits {})) is .Err(_)
+            assert (try opened(bytes, TEST_KEY, code, 1_048_576)) is .Err(_)
         }
     }
+}
+
+/// The input that ends upstream's engine: a valid snapshot whose waiting generator stands at another
+/// instruction, with the engine's own checksum made right again.
+test "codemode: hostile: a snapshot that would end the engine is refused before the engine sees it" {
+    provide { std.sys.Clock.Test, Script } {
+        let code = "function* g() { let i = 0; while (i < 5) { yield i++; } } const it = g(); it.next(); await tools.cues.add({}); return [...it]"
+        let run = start(code, Limits {})
+        let saved = run.save(TEST_KEY)?
+        let (_, snapshot) = opened(saved, TEST_KEY, code, 1_048_576)?
+        let front = saved.len() - snapshot.len()
+        let mark = std.bytes.of_str("\"async\":false,\"sf\":{")
+        let forgeries: u64 = 0
+        for at in front + 16..saved.len() - mark.len() - 40 {
+            if !std.bytes.eq(saved[at..at + mark.len()], mark.view_of()) { continue }
+            // "pc":NN is the next number but one.
+            let place = at + mark.len()
+            while saved[place] != 'c' || saved[place - 1] != 'p' { place += 1 }
+            place += 3
+            let bytes = saved.clone()
+            while bytes[place] >= '0' && bytes[place] <= '9' { bytes[place] = '0'; place += 1 }
+            let sum = hostile_fnv(bytes[front + 16..bytes.len()])
+            for k in 0..8u64 { bytes[front + 8 + k] = ((sum >> (k * 8)) & 255).to_u8() }
+            assert word_of_bad(bytes, code) == "not_sealed"
+            forgeries += 1
+        }
+        assert forgeries > 0
+        // Another run's key, another program, an engine of another day.
+        assert (try load(saved, [8u8; 32], code, Limits {})) is .Err(_)
+        assert word_of_bad(saved, "return 1") == "program_changed"
+        let other = saved.clone()
+        other[40] = other[40] ^ 1
+        assert word_of_bad(other, code) == "not_sealed"
+        let sealed_other = std.crypto.hmac_sha256(TEST_KEY, other[FRONT..other.len()])
+        for k in 0..32u64 { other[4 + k] = sealed_other[k] }
+        assert word_of_bad(other, code) == "engine_changed"
+        assert word_of_bad([], code) == "not_sealed"
+        // A save beyond the bound is refused in words, and the program can go on.
+        let small = start(code, Limits { state_bytes: 1_000 })
+        assert (match (try small.save(TEST_KEY)) { .Ok(_) => "", .Err(bad) => bad.error.clone() }) == "state_too_large"
+        assert small.waiting().len() == 1
+    }
+}
+
+priv fn word_of_bad(bytes: [u8], code: str) -> str needs { std.sys.Clock } {
+    match (try load(bytes, TEST_KEY, code, Limits {})) { .Ok(_) => "", .Err(bad) => bad.error.clone() }
+}
+
+@overflow(wrap)
+priv fn hostile_fnv(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in bytes { h = (h ^ b.to_u64()) * 1099511628211 }
+    h
 }
 
 test "codemode: hostile: recursion through every callback ends in words, not in the stack" {
