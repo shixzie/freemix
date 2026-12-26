@@ -1,0 +1,120 @@
+namespace freemix.clip_deck
+
+/// Caller supplies transport state separately: MIDI timing pulses may keep
+/// arriving while stopped. Change epoch on clock replacement or timeline reset.
+pub struct BeatClock {
+    pub clock: freemix.tempo.Clock
+    pub epoch: u64
+    pub running: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum BeatResult { Idle, Waiting(u64), Missed, Disarmed, Launched(Press) }
+
+priv struct Pending {
+    target: Target
+    press: Press
+    armed: freemix.tempo.Armed
+    epoch: u64
+    last_seen: u64
+    hold: bool
+}
+
+priv fn invalidate_pad(mut deck: Deck, pad: Pad) {
+    if deck.pending is .Some(p) {
+        if p.target == Target.Single(pad) || p.target == Target.Column(pad.column) {
+            deck.pending = .None
+        }
+    }
+}
+
+// Preserve column atomicity: an early release of a mixed column containing
+// a hold cancels the entire pending press. A tap on a retrigger still fires.
+priv fn release_pending(mut deck: Deck, press: Press, at: u64) -> bool fails { DeckError } {
+    let .Some(p) = deck.pending else { return false }
+    if p.press != press || !p.hold { return false }
+    if at < p.last_seen { fail DeckError.StaleFrame }
+    deck.pending = .None
+    true
+}
+
+priv fn cadence(deck: Deck) -> freemix.clock.FrameCadence {
+    freemix.clock.FrameCadence.new(deck.output, freemix.clock.ClockTime.from_nanos(0))
+}
+
+/// One pending launch per deck. The newest accepted press replaces the previous
+/// one. Receipt time and the shared tempo clock use the show's zero origin.
+pub fn Deck.arm(mut deck: Deck, target: Target, quantum: freemix.tempo.Quantum,
+    music: BeatClock, received_ns: u64) -> Press fails { DeckError } {
+    if !music.running {
+        deck.pending = .None
+        fail DeckError.InvalidClock
+    }
+    let frames = cadence(deck)
+    let now = frames.frame_at_or_before(freemix.clock.ClockTime.from_nanos(received_ns)) catch { _ => fail DeckError.InvalidClock }
+    if now < deck.last { fail DeckError.StaleFrame }
+    if deck.pending is .Some(old) && now < old.last_seen { fail DeckError.StaleFrame }
+    if deck.serial == std.u64.MAX { fail DeckError.Exhausted }
+    let armed = music.clock.arm(quantum, now + 1, frames, .Some(received_ns)) catch { _ => fail DeckError.InvalidClock }
+    let .Some(due) = music.clock.due_frame(armed, frames) else { fail DeckError.InvalidClock }
+    if due <= now { fail DeckError.InvalidClock }
+    let press = Press { serial: deck.serial + 1 }
+    let preview = staged(deck, target, press, due)?
+    let hold = false
+    for voice in preview {
+        if voice is .Some(v) && v.press == press && v.cue.trigger == .Hold { hold = true }
+    }
+    deck.serial = press.serial
+    deck.pending = .Some(Pending { target, press, armed, epoch: music.epoch, last_seen: now, hold })
+    press
+}
+
+// Only newly launched voices require admission. Retained layers and toggle-off
+// cells have no new picture. Do not write a single voice until all are ready.
+priv fn admit_starts(next: [Option<Voice>], press: Press, at: freemix.playback.ScheduleCoordinate,
+    assets: [Asset]) fails { DeckError } {
+    let size: Option<(u32, u32)> = .None
+    for item in next {
+        let .Some(v) = item else { continue }
+        if v.press != press { continue }
+        let key = AssetKey { clip: v.cue.clip, frame: v.first, at }
+        let i = asset_index(assets, key) catch { _ => fail DeckError.Missing { pad: v.pad, clip: key.clip } }
+        let w = assets[i].image.width
+        let h = assets[i].image.height
+        if w == 0 || h == 0 || w > 4096 || h > 2160 { fail DeckError.InvalidClip }
+        if size is .Some(previous) && previous != (w, h) { fail DeckError.InvalidClip }
+        if assets[i].image.stride != w.to_u64() * 4 || assets[i].image.pixels.len() != w.to_u64() * h.to_u64() * 4 {
+            fail DeckError.InvalidClip
+        }
+        size = .Some((w, h))
+    }
+}
+
+/// Dispatch before sampling. A missed, discontinuous or failed start is
+/// consumed once. A continuous tempo edit follows the original musical beat.
+pub fn Deck.advance_beat(mut deck: Deck, music: BeatClock, at: freemix.playback.ScheduleCoordinate,
+    assets: [Asset]) -> BeatResult fails { DeckError } {
+    let .Some(p) = deck.pending.take() else { return .Idle }
+    if !music.running || p.epoch != music.epoch || at.value < p.last_seen || at.value < deck.last {
+        return .Disarmed
+    }
+    let frames = cadence(deck)
+    let armed = p.armed
+    // Clock.due may retarget after a jump. Compare its copy to the original
+    // even when the new beat happens to share the same output frame.
+    let fire = music.clock.due(mut armed, at.value, frames) catch { _ => fail DeckError.InvalidClock }
+    if armed != p.armed { return .Disarmed }
+    let .Some(due) = music.clock.due_frame(armed, frames) else { return .Missed }
+    if at.value < due {
+        let pending = p
+        pending.last_seen = at.value
+        deck.pending = .Some(move pending)
+        return .Waiting(due)
+    }
+    if !fire || at.value != due { return .Missed }
+    let next = staged(deck, p.target, p.press, at.value)?
+    admit_starts(next, p.press, at, assets)?
+    deck.voices = move next
+    deck.last = at.value
+    .Launched(p.press)
+}

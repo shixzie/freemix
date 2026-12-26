@@ -1,0 +1,159 @@
+namespace freemix.clip_deck
+
+priv fn music_at_start() -> BeatClock fails { freemix.tempo.Error } {
+    BeatClock { clock: freemix.tempo.Clock.new(120_000, freemix.tempo.Meter {}, 0)?, epoch: 1, running: true }
+}
+
+priv fn first_asset(id: u64, at: u64) -> Asset {
+    Asset {
+        key: AssetKey { clip: freemix.playback.ClipId.new(id), frame: frame(2), at: tick(at) },
+        image: freemix.video.FrameBuffer { width: 1, height: 1, stride: 4, pixels: [128, 0, 0, 255] },
+    }
+}
+
+test "quantized launch at both fractional rates waits past an already heard beat and starts exactly once" {
+    for (rate, due) in [(freemix.types.FPS_2997, 30u64), (freemix.types.FPS_5994, 60u64)] {
+        let d = Deck.new(rate)?
+        let music = music_at_start()?
+        let pad = Pad { layer: 3, column: 7 }
+        put(mut d, pad, cue_for(55, .Retrigger), true)?
+        // First beat was heard at 500 ms; its nearest video frame still lies ahead.
+        let press = d.arm(.Single(pad), .Beat, music, 500_000_001)?
+        assert !d.release(press, tick(due / 2))?
+        assert d.advance_beat(music, tick(due / 2), [])? == .Waiting(due)
+        assert d.advance_beat(music, tick(due - 1), [])? == .Waiting(due)
+        assert d.sample(3, tick(due - 1)) is .None
+        let assets: Vec<Asset> = [first_asset(55, due)]
+        assert d.advance_beat(music, tick(due), assets)? == .Launched(press)
+        assert index_at(d, 3, due) == 2
+        assert d.advance_beat(music, tick(due), assets)? == .Idle
+        assert d.advance_beat(music, tick(due + 1), [])? == .Idle
+    }
+}
+
+test "a dropped beat never launches late or on the following beat" {
+    let music = music_at_start()?
+    let d = Deck.new(freemix.types.FPS_2997)?
+    put(mut d, Pad { layer: 0, column: 0 }, cue_for(1, .Hold), true)?
+    put(mut d, Pad { layer: 0, column: 1 }, cue_for(2, .Hold), true)?
+    let old = d.launch(.Column(0), tick(0))?
+    let expected = d.sample(0, tick(30))
+    let press = d.arm(.Column(1), .Beat, music, 1)?
+    assert d.advance_beat(music, tick(14), [])? == .Waiting(15)
+    assert d.advance_beat(music, tick(16), [first_asset(2, 16)])? == .Missed
+    assert d.advance_beat(music, tick(30), [first_asset(2, 30)])? == .Idle
+    assert d.sample(0, tick(30)) == expected
+    assert !d.release(press, tick(30))?
+    assert d.release(old, tick(30))?
+}
+
+test "clock stop, replacement, rewind and a coincident meter jump consume the pending launch" {
+    for kind in 0..4 {
+        let music = music_at_start()?
+        let d = Deck.new(freemix.types.FPS_5994)?
+        put(mut d, Pad { layer: 0, column: 5 }, cue_for(4, .Hold), true)?
+        let _ = d.arm(.Column(5), .Beat, music, 1)?
+        assert d.advance_beat(music, tick(20), [])? == .Waiting(30)
+        if kind == 0 { music.running = false }
+        if kind == 1 { music.epoch += 1 }
+        if kind == 2 { music.clock.set_meter(freemix.tempo.Meter { beats: 3 })? }
+        let at = if kind == 3 { 19u64 } else { 30u64 }
+        assert d.advance_beat(music, tick(at), [first_asset(4, at)])? == .Disarmed
+        music.running = true
+        assert d.advance_beat(music, tick(30), [first_asset(4, 30)])? == .Idle
+        assert d.sample(0, tick(30)) is .None
+    }
+}
+
+test "changing tempo follows the beat but an explicit position jump cancels it" {
+    let music = music_at_start()?
+    let d = Deck.new(freemix.types.FPS_5994)?
+    let pad = Pad { layer: 0, column: 0 }
+    put(mut d, pad, cue_for(8, .Hold), true)?
+    let press = d.arm(.Single(pad), .Beat, music, 1)?
+    music.clock.set_tempo(60_000, 250_000_000)?
+    assert d.advance_beat(music, tick(30), [])? == .Waiting(45)
+    assert d.advance_beat(music, tick(45), [first_asset(8, 45)])? == .Launched(press)
+    let _ = d.arm(.Single(pad), .Bar, music, 800_000_000)?
+    let before = d.sample(0, tick(60))
+    music.clock.follow(freemix.tempo.Reference { at_ns: 900_000_000, milli_bpm: 60_000, position: 8_000_000, jumped: true })?
+    assert d.advance_beat(music, tick(60), [])? == .Disarmed
+    assert d.sample(0, tick(60)) == before
+}
+
+test "column admission refuses any missing or stale first frame without disturbing the old press" {
+    for kind in 0..5 {
+        let d = Deck.new(freemix.types.FPS_2997)?
+        let music = music_at_start()?
+        let pad = Pad { layer: 3, column: 1 }
+        put(mut d, Pad { layer: 0, column: 0 }, cue_for(1, .Hold), true)?
+        put(mut d, Pad { layer: 0, column: 1 }, cue_for(2, .Retrigger), true)?
+        put(mut d, pad, cue_for(3, .Hold), true)?
+        let old = d.launch(.Column(0), tick(0))?
+        let before = d.sample(0, tick(15))
+        let _ = d.arm(.Column(1), .Beat, music, 1)?
+        let assets: Vec<Asset> = [first_asset(2, 15)]
+        if kind == 1 { assets.push(first_asset(3, 14)) }
+        if kind == 2 {
+            let wrong = first_asset(3, 15)
+            wrong.key.frame = frame(3)
+            assets.push(move wrong)
+        }
+        if kind == 3 { put(mut d, pad, cue_for(3, .Hold), true)? }
+        if kind == 4 { d.clear(pad)? }
+        if kind < 3 {
+            assert (try d.advance_beat(music, tick(15), assets)) is .Err(.Missing { pad: missing, .. }) && missing == pad
+        } else {
+            assets.push(first_asset(3, 15))
+            assert d.advance_beat(music, tick(15), assets)? == .Idle
+        }
+        assert d.advance_beat(music, tick(15), [first_asset(2, 15), first_asset(3, 15)])? == .Idle
+        assert d.sample(0, tick(15)) == before
+        assert d.sample(3, tick(15)) is .None
+        assert d.release(old, tick(16))?
+    }
+}
+
+test "only the matching hold release can cancel a queued press or stop its launched replacement" {
+    let d = Deck.new(freemix.types.FPS_5994)?
+    let music = music_at_start()?
+    let pad = Pad { layer: 2, column: 1 }
+    put(mut d, pad, cue_for(8, .Hold), true)?
+    let one = d.arm(.Single(pad), .Beat, music, 1)?
+    assert d.release(one, tick(1))?
+    assert d.advance_beat(music, tick(2), [])? == .Idle
+    let two = d.arm(.Column(1), .Beat, music, 40_000_000)?
+    let three = d.arm(.Single(pad), .Beat, music, 50_000_000)?
+    assert !d.release(two, tick(3))?
+    put(mut d, Pad { layer: 3, column: 1 }, cue_for(9, .Hold), false)?
+    assert d.advance_beat(music, tick(30), [first_asset(8, 30)])? == .Launched(three)
+    assert !d.release(one, tick(31))?
+    assert !d.release(two, tick(31))?
+    assert (try d.arm(.Column(1), .Beat, music, 550_000_000)) is .Err(.Missing { .. })
+    assert d.release(three, tick(32))?
+}
+
+test "missing toggle cannot clear the current voice and reverse starts require mark-out" {
+    let d = Deck.new(freemix.types.FPS_2997)?
+    let music = music_at_start()?
+    let pad = Pad { layer: 0, column: 6 }
+    let toggle = cue_for(1, .Toggle)
+    put(mut d, pad, toggle, true)?
+    let _ = d.launch(.Single(pad), tick(0))?
+    let before = d.sample(0, tick(15))
+    put(mut d, pad, toggle, false)?
+    assert (try d.arm(.Single(pad), .Beat, music, 1)) is .Err(.Missing { .. })
+    assert d.advance_beat(music, tick(15), [])? == .Idle
+    assert d.sample(0, tick(15)) == before
+    let reverse = cue_for(2, .Hold)
+    reverse.direction = .Reverse
+    put(mut d, pad, reverse, true)?
+    let _ = d.arm(.Single(pad), .Beat, music, 510_000_000)?
+    assert (try d.advance_beat(music, tick(30), [first_asset(2, 30)])) is .Err(.Missing { .. })
+    let press = d.arm(.Single(pad), .Beat, music, 1_010_000_000)?
+    let last = first_asset(2, 45)
+    last.key.frame = frame(5)
+    assert d.advance_beat(music, tick(45), [last])? == .Launched(press)
+    assert index_at(d, 0, 45) == 5
+    assert index_at(d, 0, 46) == 4
+}

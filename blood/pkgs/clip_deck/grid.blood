@@ -35,6 +35,7 @@ pub struct Deck {
     voices: Vec<Option<Voice>>
     serial: u64
     last: u64
+    pending: Option<Pending> = .None
 }
 
 pub fn Deck.new(output: freemix.types.FrameRate) -> Deck fails { DeckError } {
@@ -64,11 +65,13 @@ pub fn Deck.bind(mut deck: Deck, pad: Pad, cue: Cue, media: freemix.playback.Pla
     }
     let normalized = cue
     normalized.speed = checked_speed(cue.speed)?
+    invalidate_pad(mut deck, pad)
     deck.slots[i] = .Some(Slot { cue: normalized, ready })
 }
 
 pub fn Deck.clear(mut deck: Deck, pad: Pad) fails { DeckError } {
     let i = address(pad)?
+    invalidate_pad(mut deck, pad)
     deck.slots[i] = .None
 }
 
@@ -82,22 +85,17 @@ pub fn Deck.sample(deck: Deck, layer: u64, at: freemix.playback.ScheduleCoordina
 
 priv fn launch_voice(deck: Deck, pad: Pad, slot: Slot, press: Press, at: u64) -> Option<Voice> fails { DeckError } {
     let cue = slot.cue
+    if !slot.ready { fail DeckError.Missing { pad, clip: cue.clip } }
     if cue.trigger == .Toggle {
         if deck.voices[pad.layer] is .Some(old) {
             if old.pad == pad && old.cue == cue { return .None }
         }
     }
-    if !slot.ready { fail DeckError.Missing { pad, clip: cue.clip } }
     let first = if cue.direction == .Reverse { cue.marks.mark_out } else { cue.marks.mark_in }
     .Some(Voice { cue, pad, press, anchor: at, first })
 }
 
-/// Dispatch commands in time order, using the scheduler's exact armed frame
-/// even if the render callback arrived late. Empty column cells leave layers alone.
-pub fn Deck.launch(mut deck: Deck, target: Target, at: freemix.playback.ScheduleCoordinate) -> Press fails { DeckError } {
-    if at.value < deck.last { fail DeckError.StaleFrame }
-    if deck.serial == 18_446_744_073_709_551_615 { fail DeckError.Exhausted }
-    let press = Press { serial: deck.serial + 1 }
+priv fn staged(deck: Deck, target: Target, press: Press, at: u64) -> Vec<Option<Voice>> fails { DeckError } {
     let column = match target {
         .Single(p) => {
             let _ = address(p)?
@@ -112,12 +110,21 @@ pub fn Deck.launch(mut deck: Deck, target: Target, at: freemix.playback.Schedule
         let pad = Pad { layer, column }
         if target != Target.Column(column) && target != Target.Single(pad) { continue }
         if deck.slots[layer * COLUMNS + column] is .Some(slot) {
-            next[layer] = launch_voice(deck, pad, slot, press, at.value)?
+            next[layer] = launch_voice(deck, pad, slot, press, at)?
             found = true
         }
     }
     if !found { fail DeckError.Empty }
-    deck.voices = next
+    next
+}
+
+/// Immediate launches supersede a waiting press. Empty column cells leave layers alone.
+pub fn Deck.launch(mut deck: Deck, target: Target, at: freemix.playback.ScheduleCoordinate) -> Press fails { DeckError } {
+    if at.value < deck.last { fail DeckError.StaleFrame }
+    if deck.serial == 18_446_744_073_709_551_615 { fail DeckError.Exhausted }
+    let press = Press { serial: deck.serial + 1 }
+    deck.voices = staged(deck, target, press, at.value)?
+    deck.pending = .None
     deck.serial = press.serial
     deck.last = at.value
     press
@@ -125,6 +132,7 @@ pub fn Deck.launch(mut deck: Deck, target: Target, at: freemix.playback.Schedule
 
 pub fn Deck.release(mut deck: Deck, press: Press, at: freemix.playback.ScheduleCoordinate) -> bool fails { DeckError } {
     if at.value < deck.last { fail DeckError.StaleFrame }
+    if release_pending(mut deck, press, at.value)? { return true }
     let stopped = false
     for layer in 0..LAYERS {
         if deck.voices[layer] is .Some(v) {

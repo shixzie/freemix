@@ -85,14 +85,45 @@ priv fn unload_overlay(mut deck: freemix.clip_deck.Deck, press: freemix.clip_dec
     }
 }
 
+// At 120 BPM the first two beats round to show frames 30 and 60.
+// Start one held overlay in the count-in, then replace it with the column.
+priv fn grid_start(mut deck: freemix.clip_deck.Deck) -> freemix.clip_deck.Press fails { ProbeError } {
+    let clock = freemix.tempo.Clock.new(120_000, freemix.tempo.Meter {}, 0) catch { _ => fail ProbeError { why: "invalid grid tempo" } }
+    let music = freemix.clip_deck.BeatClock { clock, epoch: 1, running: true }
+    let pad = freemix.clip_deck.Pad { layer: 2, column: 3 }
+    let solo = deck.arm(.Single(pad), .Beat, music, 1) catch { _ => fail ProbeError { why: "pad arm refused" } }
+    fire_grid(mut deck, music, solo, 30, [43])?
+    let column = deck.arm(.Column(3), .Beat, music, 510_000_000) catch { _ => fail ProbeError { why: "column arm refused" } }
+    fire_grid(mut deck, music, column, 60, [41, 42, 43])?
+    let stopped = deck.release(solo, freemix.playback.ScheduleCoordinate.new(60)) catch { _ => fail ProbeError { why: "stale pad release failed" } }
+    if stopped { fail ProbeError { why: "pad release stopped replacement column" } }
+    column
+}
+
+priv fn fire_grid(mut deck: freemix.clip_deck.Deck, music: freemix.clip_deck.BeatClock,
+    press: freemix.clip_deck.Press, due: u64, ids: [u64]) fails { ProbeError } {
+    let before = freemix.playback.ScheduleCoordinate.new(due - 1)
+    let waiting = deck.advance_beat(music, before, []) catch { _ => fail ProbeError { why: "grid countdown failed" } }
+    if waiting != .Waiting(due) { fail ProbeError { why: "unexpected grid countdown ${waiting}" } }
+    let at = freemix.playback.ScheduleCoordinate.new(due)
+    let assets: Vec<freemix.clip_deck.Asset> = []
+    for id in ids {
+        assets.push(plate(freemix.clip_deck.AssetKey {
+            clip: freemix.playback.ClipId.new(id), frame: freemix.playback.FrameIndex.new(0), at,
+        })?)
+    }
+    let fired = deck.advance_beat(music, at, assets) catch { _ => fail ProbeError { why: "grid launch refused" } }
+    if fired != .Launched(press) { fail ProbeError { why: "missed grid beat ${due}" } }
+}
+
 priv fn grid() -> str fails { ProbeError } {
     let deck = freemix.clip_deck.Deck.new(freemix.types.FPS_5994) catch { _ => fail ProbeError { why: "invalid grid clock" } }
     assign_column(mut deck)?
-    let press = deck.launch(.Column(3), freemix.playback.ScheduleCoordinate.new(0)) catch { _ => fail ProbeError { why: "grid column launch failed" } }
+    let press = grid_start(mut deck)?
     let speed = freemix.playback.PlaybackRate.new(3, 2) catch { _ => fail ProbeError { why: "invalid grid speed" } }
     let checked = 0u64
     for t in 0..61 {
-        let at = freemix.playback.ScheduleCoordinate.new(t)
+        let at = freemix.playback.ScheduleCoordinate.new(60 + t)
         if t == 16 {
             deck.adjust(0, at, .Some(freemix.playback.FrameIndex.new(4)), .Some(speed)) catch { _ => fail ProbeError { why: "grid seek and speed failed" } }
         }

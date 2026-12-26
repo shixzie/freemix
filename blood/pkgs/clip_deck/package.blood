@@ -1,6 +1,8 @@
 Package {
     name: "freemix.clip_deck"
     deps: [
+        Dep { name: "freemix.clock" }
+        Dep { name: "freemix.tempo" }
         Dep { name: "freemix.playback" }
         Dep { name: "freemix.types" }
         Dep { name: "freemix.video" }
