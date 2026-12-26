@@ -690,8 +690,10 @@ cannot identify its bitrate. This trial does not run VideoToolbox.
 
 **One local receiver with a physical Mac encoder.** The `RTC pair:` test
 connects two local peers in memory. Set `FM_RTC_PAIR=software` to exercise
-the command encoder and PLI recovery. By default the test ends after
-connection. The VideoToolbox trial needs a Mac with the supported libraries,
+the command encoder and PLI recovery. By default the test connects the peer
+and checks that the software queue rejects an old route's keyframe after
+revocation. Those test packets are discarded before transmission.
+The VideoToolbox trial needs a Mac with the supported libraries,
 a protected worker directory and fresh output and test directories:
 
 ```sh
@@ -711,7 +713,15 @@ for the top step, and revokes the device after recovery from a picture
 loss indication. The receiver reassembles the delivered H.264. The checker
 decodes both the whole stream and its keyframes and compares the numbered
 picture strips with the recorded draw times. It reports skipped draws,
-repeated software pictures and gaps. In this trial only a keyframe at a
+repeated software pictures and gaps. For each recovery gap, `omitted_before_*`
+counts missing draws due before feedback or revocation and `omitted_since_*`
+counts those due at or after the event through the first replacement keyframe.
+Both count toward `omitted_draws`. Scheduled time alone cannot establish
+whether a particular picture reached the encoder. `feedback_to_key_ms` measures
+the time from the request to receipt of the recovery keyframe. A request
+within 500 ms of the preceding force can invalidate a pending picture while
+the encoder still waits for permission to force another keyframe.
+In this trial only a keyframe at a
 software bitrate change may repeat a draw. It requires one unambiguous record
 per received picture. This measures a simple scene and an in-memory peer;
 it does not certify browser delivery, link capacity or live SIP coexistence.

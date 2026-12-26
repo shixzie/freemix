@@ -74,6 +74,18 @@ def parse(log):
     return rows, events, totals
 
 
+def boundary_omissions(rows, first, last, event_ms, start):
+    """Classify only missing draws, including when more receipts precede the IDR."""
+    before = after = 0
+    for i in range(first, last + 1):
+        for draw in range(rows[i - 1].draw + 1, rows[i].draw):
+            if start + draw * 1000 // 30 < event_ms:
+                before += 1
+            else:
+                after += 1
+    return before, after
+
+
 def validate(rows, events, totals):
     changes = [i for i, r in enumerate(rows) if not i or r.owner != rows[i-1].owner]
     require(len(changes) == 3 and rows[0].owner == rows[-1].owner == 0 and
@@ -123,10 +135,14 @@ def validate(rows, events, totals):
     require(rows[request-1].ms <= asked <= rows[request].ms and
             rows[sw-1].ms <= revoked <= rows[sw].ms and
             asked < rows[recovery].ms <= revoked < rows[sw].ms, "inconsistent feedback timing")
+    feedback = boundary_omissions(rows, request, recovery, asked, start)
+    fallback_gap = boundary_omissions(rows, sw, sw, revoked, start)
     return dict(frames=len(rows), hardware=sw-hw, fallback=len(rows)-sw,
                 software_repeats=duplicates, omitted_draws=omitted, handover_gap_ms=gaps[hw-1],
+                omitted_before_feedback=feedback[0], omitted_since_feedback=feedback[1],
+                omitted_before_revoke=fallback_gap[0], omitted_since_revoke=fallback_gap[1],
                 recovery_gap_ms=gaps[recovery-1], fallback_gap_ms=gaps[sw-1],
-                pli_to_key_ms=rows[recovery].ms-asked, revoke_to_key_ms=rows[sw].ms-revoked,
+                feedback_to_key_ms=rows[recovery].ms-asked, revoke_to_key_ms=rows[sw].ms-revoked,
                 max_gap_ms=max(gaps))
 
 

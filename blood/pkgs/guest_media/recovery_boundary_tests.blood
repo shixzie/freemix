@@ -1,0 +1,91 @@
+namespace freemix.guest_media
+
+// Replay the relative timing of the moving-picture trial at 30 fps.
+// Draw 132 was due at 4400 ms, feedback at 4412 and draw 133 at 4433.
+// Exercise both sides of the handoff from the board to the worker.
+test "FMVT boundary: a pending or already submitted draw cannot pay new feedback debt" {
+    for submitted in [false, true] {
+        let a = vr_agreement()
+        let board = ReturnBoard { keys: [a.key], guests: [a.viewer.guest] }
+        let w = VtWindow {}
+        assert vt_transit_route(mut board, 1, 1, .Some(a.clone()))
+        assert vt_switch_route(mut w.state, 1) && vt_switch_start(mut w.state, 1, 1)
+        let .Some(first) = vt_window_admit(mut w, 1, 4566, 4566) else { assert false; return }
+        assert vt_window_finish(mut w, first, true, .Accepted, 4612) == .Begin
+        let .Some(last) = vt_window_admit(mut w, 1, 5366, 5366) else { assert false; return }
+        assert transit_sample(mut board, 132)
+        let pending: Option<VtSwitchMark> = .None
+        if submitted {
+            pending = vt_transit_admit(mut board, mut w, a, 5401)
+            let .Some(old) = vt_transit_next(mut board, 1, 1) else { assert false; return }
+            assert pending == .Some(old.mark)
+        }
+        assert vt_window_finish(mut w, last, false, .Accepted, 5412) == .Forward
+        vt_switch_request(mut w.state)
+        assert vt_transit_sync(mut board, w.state)
+        if !submitted {
+            assert vt_transit_admit(mut board, mut w, a, 5413).is_none()
+        }
+        assert w.state.last_ms == .Some(5366) && w.state.hardware.broken
+        assert transit_sample(mut board, 133)
+        if pending is .Some(old) { assert vt_window_trial(mut w, old, true, 5446) == .Drop }
+        let .Some(next) = vt_transit_admit(mut board, mut w, a, 5447) else { assert false; return }
+        assert next.draw_ms == 5433 && next.force && next.revision > last.revision
+        assert vt_window_trial(mut w, next, false, 5479) == .Drop
+        assert vt_window_finish(mut w, next, true, .Accepted, 5479) == .Begin
+        assert w.state.last_ms == .Some(5433) && !w.state.hardware.broken
+    }
+}
+
+// The earlier, eight-picture PLI trial asked inside the force cooldown.
+// A spontaneous IDR could recover sooner; this replay supplies only deltas
+// until the worker is explicitly asked to produce a keyframe.
+test "FMVT boundary: feedback at 283 ms leaves six scheduled draws before the next force" {
+    let s = VtSwitch {}
+    assert vt_switch_route(mut s, 1) && vt_switch_start(mut s, 1, 1)
+    let .Some(first) = vt_switch_admit(mut s, 1, 3566, 3566) else { assert false; return }
+    assert first.force && vt_switch_picture(mut s, first, true) == .Begin
+    let .Some(last) = vt_switch_admit(mut s, 1, 3800, 3800) else { assert false; return }
+    let .Some(old) = vt_switch_admit(mut s, 1, 3833, 3833) else { assert false; return }
+    assert vt_switch_picture(mut s, last, false) == .Forward
+    vt_switch_request(mut s)
+    assert vt_switch_picture(mut s, old, true) == .Drop
+    for frame in 116..122 {
+        let due = frame * 1000 / 30
+        assert due > 3566 + 283 && due < 3566 + 500
+        let .Some(mark) = vt_switch_admit(mut s, 1, due, due) else { assert false; return }
+        assert !mark.force && vt_switch_picture(mut s, mark, false) == .Drop
+    }
+    assert s.last_ms == .Some(3800) && s.hardware.broken
+    let .Some(recovery) = vt_switch_admit(mut s, 1, 4066, 4066) else { assert false; return }
+    assert recovery.force && vt_switch_picture(mut s, recovery, true) == .Begin
+}
+
+// Run on the connected test peer, without sending any test payloads.
+priv fn paired_epoch_boundary(mut s: RtcSeat) needs { std.test.Asserts, GuestReturns } {
+    let a = vr_agreement()
+    a.viewer = vt_test_viewer(s.media)
+    let d = VtDelivery { agreement: a.clone() }
+    assert vt_switch_route(mut d.window.state, 1) && vt_switch_start(mut d.window.state, 1, 1)
+    let route = VtRoute { epoch: 1, delivery: .Some(move d) }
+    s.call.device_route = true
+    s.back[0].follow(.Some(a.key))
+    let p = ReturnPicture { key: a.key, at_ms: 10433, keyframe: true,
+        route_epoch: 1, viewers: [a.viewer], payloads: [[1]] }
+    assert s.back[0].accepts(p, s.media) == (true, false)
+    provide { VtDeskOff } { vt_room_close(mut route, mut s, 10479) }
+    assert s.software_since == 2 && !s.back[0].whole
+    let count = s.call.shared_out
+    p.at_ms = 10466
+    assert !software_offer(mut s, p, 10480)
+    assert s.call.shared_out == count && s.back[0].draw_ms == 10433
+    p.at_ms = 10500
+    p.route_epoch = 2
+    let trial = s.back[0].clone()
+    let delta = p.clone()
+    delta.keyframe = false
+    assert software_accept(mut trial, delta, s.media) == (false, true)
+    assert !software_offer(mut s, p, 10516)
+    assert s.call.shared_out == count + 1 && s.back[0].draw_ms == 10500 && s.back[0].draw_epoch == 2
+    call_forget(mut s.call)
+}

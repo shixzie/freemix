@@ -226,6 +226,7 @@ test "RTC pair: connected local peer with optional software and VideoToolbox ret
                 let view = GuestRtc.view(token, false, false)?
                 assert view.connected && !view.ended && room.seats[0].call.connected()
                 let viewer = vt_test_viewer(view.media)
+                if mode == "connect" { paired_epoch_boundary(mut room.seats[0]) }
                 if mode == "software" {
                     pair_ordinary(mut room, mut peer, desk, viewer)?
                     std.sys.Stdio.eprintln("paired software received=${peer.frames} keys=${peer.keys} reports=${peer.reports}")
