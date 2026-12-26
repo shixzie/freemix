@@ -74,11 +74,16 @@ priv fn number(s: u64, k: std.ffi.CStr, n: i64) -> bool needs { Mac, std.Unsafe 
     property(s, k, v)
 }
 
-priv fn rate_limit(s: u64) -> bool needs { Mac, std.Unsafe } {
+// The first few pictures can exceed the requested one-second limit
+// while the encoder settles. Give them headroom for one codec second.
+priv const START_BPS: i64 = 1_500_000
+priv const PROGRAM_BPS: i64 = 2_500_000
+
+priv fn rate_limit(s: u64, bps: i64) -> bool needs { Mac, std.Unsafe } {
     if !(std.os.target() is .MacOs) { return false }
     let callbacks = Mac.find(0xffff_ffff_ffff_fffe, c"kCFTypeArrayCallBacks")
     if callbacks == 0 { return false }
-    let bytes = Mac.number(0,4,[312500])
+    let bytes = Mac.number(0, 4, [bps / 8])
     if bytes == 0 { return false }
     defer Mac.drop(bytes)
     let seconds = Mac.number(0,4,[1])
@@ -100,7 +105,15 @@ priv fn configure(s: u64) -> bool needs { Mac, std.Unsafe } {
     property(s, c"kVTCompressionPropertyKey_YCbCrMatrix", constant(c"kCVImageBufferYCbCrMatrix_ITU_R_709_2")) &&
     number(s, c"kVTCompressionPropertyKey_ExpectedFrameRate", 30) &&
     number(s, c"kVTCompressionPropertyKey_MaxKeyFrameInterval", 300) &&
-    number(s, c"kVTCompressionPropertyKey_AverageBitRate", 2_500_000) && rate_limit(s) && Mac.prepare(s) == 0
+    number(s, c"kVTCompressionPropertyKey_AverageBitRate", START_BPS) &&
+    rate_limit(s, START_BPS) && Mac.prepare(s) == 0
+}
+
+// Raise the limit before the average, after completing the previous
+// sample. Never recreate the session or change the accepted-picture clock.
+priv fn program_rate(s: u64) -> bool needs { Mac, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return false }
+    rate_limit(s, PROGRAM_BPS) && number(s, c"kVTCompressionPropertyKey_AverageBitRate", PROGRAM_BPS)
 }
 
 priv fn upload(p: u64, src: [u8]) -> bool needs { Mac } {
@@ -226,7 +239,7 @@ priv fn encode(s: u64, q: u64, props: u64, draw: Draw, index: u64, pixels: [u8])
     emit(sample,draw,ms)
 }
 
-priv fn serve(s: u64, q: u64, force: u64) -> u8 needs { Mac, std.os.Libc } {
+priv fn serve(s: u64, q: u64, force: u64) -> u8 needs { Mac, std.os.Libc, std.Unsafe } {
     if !signal(READY,0) { return 5 }
     let head = Vec.zeroed_u8(HEADER)
     let pixels = Vec.zeroed_u8(PIXELS)
@@ -241,6 +254,7 @@ priv fn serve(s: u64, q: u64, force: u64) -> u8 needs { Mac, std.os.Libc } {
             .Frame(draw) => {
                 used = 0
                 while used < PIXELS { if !read_part(mut pixels,mut used,25) { return 9 } }
+                if index == 30 && !program_rate(s) { return 11 }
                 if !encode(s,q,force,draw,index,pixels) { return 10 }
                 last = .Some(draw.pts)
                 index += 1

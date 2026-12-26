@@ -46,6 +46,16 @@ def refusals():
         print('refused', label)
 
 
+def rolling_rates(rows):
+    # Measure complete Annex B access units, including repeated parameter
+    # sets. The draw clock has intentional pauses; use codec time throughout.
+    assert len(rows) >= 30 and all(row[2] == i*1000//30 for i, row in enumerate(rows))
+    rates = [sum(row[4] for row in rows[i:i+30])*8 for i in range(len(rows)-29)]
+    print('30-frame windows', len(rates), 'first bps', rates[0], 'peak bps', max(rates),
+          'peak start', rates.index(max(rates)), 'over target', sum(rate > 2500000 for rate in rates))
+    return rates
+
+
 def single_flight():
     # A pipelined encoder could hide a dependency on the following input.
     # Use a single outstanding draw, with irregular draw PTS independent of
@@ -65,7 +75,8 @@ def single_flight():
                     delay = start + (draw-77000)*1000000 - clock()
                     if delay > 0:
                         time.sleep(delay/1e9)
-                    force = i % 90 == 0
+                    # Include recovery at the first available 250 ms step.
+                    force = i == 8 or i % 90 == 0
                     stripe = b''.join(bytes([220 if i >> k & 1 else 32])*128 for k in range(10))
                     image = stripe*64 + textures[i % 30]
                     sent_at = clock()
@@ -96,11 +107,12 @@ def single_flight():
     data = stream.read_bytes()
     decode(data, list(range(900)))
     decode(data, keys, keys_only=True)
-    rates = [sum(row[4] for row in rows[i:i+30])*8 for i in range(871)]
+    rates = rolling_rates(rows)
     times = sorted(row[6] for row in rows)
     print('single-flight frames', len(rows), 'keys', keys, 'bps', len(data)*8/30,
           'rolling 30-frame bps min/max', min(rates), max(rates),
           'reply ms p50/p95/max', times[449]/1e6, times[854]/1e6, times[-1]/1e6)
+    return rates
 
 
 refusals()
@@ -206,4 +218,6 @@ path = out/'stream.h264'
 print('Annex B SHA256',hashlib.sha256(path.read_bytes()).hexdigest(),'bps',path.stat().st_size*8/3)
 av_probe.decode(path,packets)
 if native:
-    single_flight()
+    motion = rolling_rates(packets)
+    sustained = single_flight()
+    assert max(motion + sustained) <= 2500000, 'native worker exceeded one second of video budget'

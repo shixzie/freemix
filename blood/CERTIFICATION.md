@@ -1001,15 +1001,19 @@ For direct Apple VideoToolbox completion, also set `FM_GUEST_VT_NATIVE=1`.
 This switch alone leaves software selected. The worker tries FFmpeg's
 VideoToolbox encoder if native setup fails before Ready. Once Ready has
 been sent, a worker failure requires a new generation and software recovery.
-The native encoder requests 2.5 Mb/s average and a 312,500-byte one-second
-data rate limit. Measure the actual stream including parameter sets.
+The native encoder requests 1.5 Mb/s and a 187,500-byte one-second limit
+for the first 30 pictures to reduce startup overshoot. It then raises both
+settings to 2.5 Mb/s and 312,500 bytes within the same session. These are
+encoder requests; verify the actual stream including parameter sets.
 
 Run `python3 tools/av_worker.py "$DB/freemix-av-worker" "$NATIVE_OUT" --native`
 on a Mac with a fresh output directory. After the 90-frame test this checks
 900 numbered pictures, waiting for each packet before sending another input.
 It verifies sparse draw timestamps, the separate codec clock, forced IDRs,
-independent decoding and clean drain. It reports the overall rate and rolling
-30-frame rates. For a connected trial, add `FM_GUEST_VT_NATIVE=1` to the
+independent decoding and clean drain. The longer run forces an early IDR
+at picture 8. Both captures must stay within 2.5 Mb/s in every rolling
+30-picture window of Annex B video, excluding transport headers.
+For a connected trial, add `FM_GUEST_VT_NATIVE=1` to the
 `FM_RTC_PAIR=videotoolbox` command above.
 
 For an offline handover check, use the managed capture above, a new
