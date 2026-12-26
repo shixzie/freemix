@@ -1,0 +1,265 @@
+namespace freemix.guest_media
+
+// A video-only call. Addresses are labels for RtcRoom.receive; all datagrams
+// pass directly between the two endpoints. No transport-wide extension:
+// this peer reports a scripted REMB after receiving the initial software IDR.
+priv fn pair_offer(fingerprint: str) -> str {
+    let session = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n"
+    let video = "m=video 9 UDP/TLS/RTP/SAVPF 108\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=recvonly\r\na=rtcp-mux\r\n"
+    let transport = "a=ice-ufrag:gues\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\na=fingerprint:${fingerprint}\r\na=setup:actpass\r\n"
+    "${session}${video}${transport}a=rtpmap:108 H264/90000\r\na=fmtp:108 ${VT_FMTP}\r\na=rtcp-fb:108 goog-remb\r\na=rtcp-fb:108 nack pli\r\n"
+}
+
+priv struct PairReceiver {
+    send: freemix.network.SrtpContext
+    receive: freemix.network.SrtpContext
+    assembler: freemix.network.RtpFrameAssembler
+    source: Option<u32> = .None
+    next: Option<u16> = .None
+    timestamp: Option<u32> = .None
+    packets: u64 = 0
+    frames: u64 = 0
+    keys: u64 = 0
+    reports: u64 = 0
+    last_key: Option<u32> = .None
+    capture: Vec<u8> = []
+}
+
+priv fn pair_receiver(g: PairGuest) -> PairReceiver fails { freemix.network.SrtpError } {
+    let block = freemix.network.dtls_prf(g.master.view_of(), "EXTRACTOR-dtls_srtp", pair_randoms(g.random, g.server).view_of(), 56)
+    PairReceiver {
+        send: freemix.network.SrtpContext.new(.AeadAes128Gcm, block.view_of()[0..16], block.view_of()[32..44])?,
+        receive: freemix.network.SrtpContext.new(.AeadAes128Gcm, block.view_of()[16..32], block.view_of()[44..56])?,
+        assembler: freemix.network.RtpFrameAssembler.new(.H264),
+    }
+}
+
+priv fn pair_consume(mut peer: PairReceiver, sends: Vec<freemix.network.WebrtcSend>)
+    needs { std.test.Asserts, std.sys.Clock, std.sys.Stdio } fails { freemix.network.SrtpError, freemix.network.RtpError, freemix.network.RtcpError } {
+    for d in sends {
+        assert d.to == pair_peer()
+        let kind = freemix.network.rtc_classify(d.bytes.view_of())
+        if kind == .Rtcp {
+            let control = peer.receive.unprotect_rtcp(d.bytes.view_of())?
+            for report in freemix.network.rtcp_parse(control.view_of(), false)? {
+                if report is .SenderReport { ssrc, .. } && peer.source == .Some(ssrc) { peer.reports += 1 }
+            }
+            continue
+        }
+        assert kind == .Rtp
+        let plain = peer.receive.unprotect(d.bytes.view_of())?
+        let p = freemix.network.RtpPacket.parse(plain.view_of())?
+        assert p.payload_type == 108
+        if peer.source.is_none() { peer.source = .Some(p.ssrc) }
+        assert peer.source == .Some(p.ssrc)
+        if peer.next is .Some(n) { assert n == p.sequence }
+        peer.next = .Some(p.sequence.wrapping_add(1))
+        peer.packets += 1
+        let complete = peer.assembler.push(p)
+        assert complete.len() == (if p.marker { 1 } else { 0 })
+        for frame in complete {
+            assert frame.timestamp == p.timestamp && !frame.bytes.is_empty()
+            if peer.timestamp is .Some(last) {
+                let delta = frame.timestamp.wrapping_sub(last)
+                assert delta > 0 && delta < 0x8000_0000
+            } else { assert frame.keyframe }
+            peer.timestamp = .Some(frame.timestamp)
+            assert peer.capture.len() + frame.bytes.len() <= 16 * 1024 * 1024
+            peer.capture.push_bytes(frame.bytes.view_of())
+            std.sys.Stdio.eprintln("paired received stamp=${frame.timestamp} key=${frame.keyframe} ms=${rtc_now()}")
+            peer.frames += 1
+            if frame.keyframe {
+                peer.keys += 1
+                peer.last_key = .Some(frame.timestamp)
+            }
+        }
+    }
+}
+
+priv fn pair_control(mut room: RtcRoom, mut peer: PairReceiver, now: u64, pli: bool)
+    needs { std.test.Asserts } fails { freemix.network.SrtpError, freemix.network.RtcpError } {
+    let sender: u32 = if peer.source == .Some(88) { 89 } else { 88 }
+    let packets: Vec<freemix.network.RtcpPacket> = [.ReceiverReport { ssrc: sender, reports: [] }]
+    if peer.source is .Some(media) && peer.frames > 0 {
+        packets.push(.Bandwidth { sender, bitrate_bps: 3_120_000, sources: [media] })
+        if pli { packets.push(.PictureLoss { sender, media }) }
+    }
+    let plain = freemix.network.rtcp_build(packets)?
+    let wire = peer.send.protect_rtcp(plain.view_of())?
+    let replies = room.receive(now, pair_peer(), wire.view_of())
+    assert replies.is_empty()
+}
+
+priv fn pair_draw(desk: ReturnDesk, viewer: ReturnViewer, now: u64, index: u64) needs { std.test.Asserts } {
+    for ask in desk.asks(1280, 720, now).draw {
+        assert ask.source == .Program && ask.ticket.is_none()
+        let rgba = Vec.filled(ask.long * ask.short * 4, 255u8)
+        let left = (index * 12) % (ask.long - 32)
+        for y in 0..ask.short {
+            for x in left..left + 32 { rgba[(y * ask.long + x) * 4] = 32 }
+        }
+        let accepted = desk.offer(ReturnDrawn { source: .Program, at_ms: now, width: ask.long, height: ask.short,
+            rgba: move rgba, viewers: [viewer], route_epoch: ask.route_epoch })
+        assert accepted
+    }
+}
+
+priv fn pair_delivery(mut room: RtcRoom, mut peer: PairReceiver, desk: ReturnDesk, viewer: ReturnViewer)
+    needs { std.test.Asserts, std.sys.Stdio, std.sys.Clock, std.sys.Env, GuestRtc, GuestReturns, freemix.process.Processes, freemix.guest.MediaLinks }
+    fails { freemix.network.SrtpError, freemix.network.RtcpError, freemix.network.RtpError } {
+    let encoders = ReturnEncoders.new()
+    defer encoders.close()
+    let start = rtc_now()
+    let draw = start
+    let report = start
+    let index = 0u64
+    let rates: Vec<u64> = []
+    let target = vt_test_key()
+    let target_frames = 0u64
+    let requested: Option<(u64, u64)> = .None
+    let recovered = false
+    while rtc_now() < start + 15_000 {
+        let now = rtc_now()
+        if now >= report {
+            pair_control(mut room, mut peer, now, false)?
+            report = now + 250
+        }
+        let sends = room.step(now)
+        pair_consume(mut peer, sends)?
+        assert room.len() == 1 && room.seats[0].call.connected() && !room.seats[0].call.device_route
+        let .Some(wanted) = room.seats[0].back[0].wanted() else { assert false; return }
+        if !rates.contains(wanted.step.bitrate_bps) { rates.push(wanted.step.bitrate_bps) }
+        if room.seats[0].back[0].shown() == .Some(target) {
+            assert room.vt_agreement(viewer, target).is_some()
+            // Count only marker-complete pictures whose timestamp matches the
+            // seat's latest accepted draw, after the pacer drained it.
+            let stamp = ((room.seats[0].back[0].stamp() * 90) & 0xffff_ffff).to_u32()
+            if peer.timestamp == .Some(stamp) && room.seats[0].call.paced.is_empty() {
+                if target_frames == 0 { target_frames = peer.frames }
+                if requested is .Some((before, asked_ms)) {
+                    let forced = encoders.rows.any { e => e.key == target && e.forced_ms >= asked_ms }
+                    if forced && peer.keys > before && peer.last_key == .Some(stamp) &&
+                        room.seats[0].back[0].draw_ms >= asked_ms { recovered = true; break }
+                } else if peer.frames >= target_frames + 3 && peer.last_key != peer.timestamp {
+                    pair_control(mut room, mut peer, now, true)?
+                    assert room.seats[0].call.wish && room.seats[0].call.stats().keyframes_heard == 1
+                    requested = .Some((peer.keys, now))
+                }
+            }
+        }
+        if now >= draw {
+            pair_draw(desk, viewer, now, index)
+            index += 1
+            draw = now + 34
+        }
+        let _ = encoders.step(now, 0)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    assert rates == [500_000, 900_000, 1_500_000, 2_500_000]
+    assert room.seats[0].call.stats().bandwidth_bps == .Some(3_120_000)
+    assert peer.reports > 0 && peer.packets == room.seats[0].call.stats().sent
+    assert peer.frames >= 5 && peer.assembler.dropped() == 0 && recovered
+}
+
+priv fn pair_close(mut room: RtcRoom) needs { GuestRtc, freemix.process.Processes, std.sys.Clock } {
+    if room.len() > 0 { let _ = room.close(rtc_now()) }
+}
+
+priv fn pair_wipe(mut peer: PairReceiver) {
+    peer.send.wipe()
+    peer.receive.wipe()
+}
+
+priv fn pair_ordinary(mut room: RtcRoom, mut peer: PairReceiver, desk: ReturnDesk, viewer: ReturnViewer)
+    needs { std.test.Asserts, std.sys.Stdio, std.sys.Clock, std.sys.Env, GuestRtc, freemix.process.Processes, freemix.guest.MediaLinks }
+    fails { freemix.network.SrtpError, freemix.network.RtcpError, freemix.network.RtpError } {
+    provide { GuestReturns.On(desk) } { pair_delivery(mut room, mut peer, desk, viewer)? }
+}
+
+priv fn pair_run(mut room: RtcRoom, mut peer: PairReceiver, desk: ReturnDesk, viewer: ReturnViewer)
+    needs { std.test.Asserts, std.sys.Stdio, std.sys.Clock, std.sys.Env, GuestRtc, freemix.process.Processes, freemix.guest.MediaLinks }
+    fails { freemix.network.SrtpError, freemix.network.RtcpError, freemix.network.RtpError } {
+    provide { GuestReturns.On(desk), VtDeskOn(desk.state) } { paired_delivery(mut room, mut peer, desk, viewer)? }
+}
+
+priv fn paired_software(desk: ReturnDesk, ending: std.sync.Atomic<bool>) needs { freemix.av.Video, freemix.process.Processes, std.sys.Clock, std.sys.Env } {
+    provide { GuestReturns.On(desk) } { guest_video_serve(ending, true) }
+}
+
+priv fn paired_codec(ending: std.sync.Atomic<bool>) needs { freemix.av.Video, std.sys.Clock } {
+    while !ending.load(.Acquire) {
+        if !freemix.av.Video.work() { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+}
+
+// A regular run checks the connected call. Media trials are explicit:
+// the device run needs a protected directory with the built sibling.
+test "RTC pair: connected local peer with optional software and VideoToolbox return" {
+    provide { GuestRig, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let mode = std.sys.Env.var_non_empty("FM_RTC_PAIR") ?? "connect"
+        assert mode == "connect" || mode == "software" || mode == "videotoolbox"
+        if mode != "connect" { assert gm_ffmpeg() }
+        let desk = ReturnDesk.new()
+        defer ReturnDesk.release(move desk)
+        let _ = desk.asks(1280, 720, rtc_now())
+        provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } {
+            provide { GuestReturns.Off, GuestRtc.Live } {
+                let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+                let (id, token) = gd_join(lobby, "Pair")?
+                freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Return { guest: id, video: .Program, audio: .Master })?
+                GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+                let g = PairGuest { fragments: freemix.network.DtlsReassembly.new() }
+                let .Some(identity) = freemix.network.DtlsIdentity.from_key(g.signing, [9; 8], 1_700_000_000, 2_000_000_000) else { assert false; return }
+                let answer = GuestRtc.offer(token, pair_offer(identity.fingerprint()?.format()), "192.0.2.9")?
+                let room = RtcRoom.new()
+                defer pair_close(mut room)
+                let initial = room.step(rtc_now())
+                assert initial.is_empty() && room.len() == 1
+                assert answer.contains("a=sendonly") && answer.contains("a=rtcp-fb:108 goog-remb") && answer.contains("a=rtcp-fb:108 nack pli")
+                let check = gd_check(gd_line(answer, "a=ice-ufrag:"), gd_line(answer, "a=ice-pwd:"), 1)?
+                let replies = room.receive(rtc_now(), pair_peer(), check.view_of())
+                assert replies.len() == 1 && replies[0].to == pair_peer()
+                pair_handshake(mut room, mut g, identity, gd_line(answer, "a=fingerprint:"))?
+                let peer = pair_receiver(g)?
+                defer pair_wipe(mut peer)
+                pair_consume(mut peer, room.step(rtc_now()))?
+                let view = GuestRtc.view(token, false, false)?
+                assert view.connected && !view.ended && room.seats[0].call.connected()
+                let viewer = vt_test_viewer(view.media)
+                if mode == "software" {
+                    pair_ordinary(mut room, mut peer, desk, viewer)?
+                    std.sys.Stdio.eprintln("paired software received=${peer.frames} keys=${peer.keys} reports=${peer.reports}")
+                }
+                if mode != "videotoolbox" {
+                    let _ = room.close(rtc_now())
+                    assert room.len() == 0 && GuestRtc.view(token, false, false)?.ended
+                    return
+                }
+                let .Some(path) = std.sys.Env.var_non_empty("FM_PAIRED_HOME") else { assert false; return }
+                let .Some(out) = std.sys.Env.var_non_empty("FM_PAIRED_OUT") else { assert false; return }
+                assert path.starts_with("/") && out.starts_with("/") && !std.sys.Fs.exists("${out}/received.h264")?
+                let home = paired_home(path)
+                let ending = std.sync.Atomic.new(false)
+                provide { std.Unsafe } { provide { freemix.av.CodecSys, freemix.av.VideoSys } { provide { freemix.av.Video.Live } { scope {
+                    let owner = fork {
+                        provide { freemix.process.Processes.Posix } { guest_device_owner(desk, home, ending) }
+                    }
+                    let soft = fork {
+                        provide { std.sys.Env.Snapshot, freemix.process.Processes.Posix } { paired_software(desk, ending) }
+                    }
+                    let codec = fork { paired_codec(ending) }
+                    defer ending.store(true, .Release)
+                    let result: Option<()> = try pair_run(mut room, mut peer, desk, viewer)
+                    ending.store(true, .Release)
+                    assert std.tasks.Task.join(move soft) is .Ok(_)
+                    assert std.tasks.Task.join(move codec) is .Ok(_)
+                    assert std.tasks.Task.join(move owner) is .Ok(true)
+                    assert result.is_some()
+                } } } }
+                std.sys.Fs.write_atomic("${out}/received.h264", peer.capture)?
+                let _ = room.close(rtc_now())
+                assert room.len() == 0 && GuestRtc.view(token, false, false)?.ended
+            }
+        } }
+    }
+}

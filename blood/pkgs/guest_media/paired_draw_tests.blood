@@ -1,0 +1,83 @@
+namespace freemix.guest_media
+
+// In this private physical test only, model the test executable's location
+// in the protected fixture directory. All child I/O uses the real provider.
+priv layer PairedLocation(folder: str): std.sys.Process {
+    fn self_path() -> str { "${folder}/test" }
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let _ = cmd
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+    fn pid() -> u32 { 1 }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig; fail std.os.Errno { code: std.os.ESRCH } }
+}
+
+priv fn paired_home(folder: str) -> freemix.install.Installation {
+    provide { PairedLocation(folder) } { freemix.install.installation() }
+}
+
+priv fn paired_commit(room: RtcRoom, first: u64, mut previous: u64) needs { std.sys.Stdio } {
+    if room.seats.len() != 1 || room.seats[0].back.len() != 1 { return }
+    let seat = room.seats[0].back[0]
+    if seat.stamp() == previous || seat.draw_ms < first { return }
+    previous = seat.stamp()
+    let frame = ((seat.draw_ms - first) * 30 + 29) / 1000
+    let owner = 0u64
+    if room.device.delivery is .Some(d) && room.seats[0].call.device_route &&
+        d.window.state.last_ms == .Some(seat.draw_ms) { owner = d.window.state.active }
+    let stamp = (previous * 90) & 0xffff_ffff
+    let .Some(shown) = seat.shown() else { return }
+    std.sys.Stdio.eprintln("paired commit stamp=${stamp} frame=${frame} owner=${owner} rate=${shown.step.bitrate_bps}")
+}
+
+priv fn managed_box(id: u64, x: i32, y: i32, width: u32, height: u32) -> freemix.model.Layer {
+    freemix.model.Layer {
+        source: .Input { id: freemix.types.InputId { value: id } },
+        geometry: freemix.model.LayerGeometry { translation_x: x, translation_y: y, width, height }
+    }
+}
+
+// The demo routes input 1 to main Program. Its scene has an opaque black
+// background; the top 64 rows spell the draw number, low bit first.
+priv fn managed_show(i: u64) -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    let scene = freemix.model.Scene {}
+    show.current_frame = i
+    show.inputs[0].source = .Scene { scene: scene.id }
+    show.inputs[1].source = .Color { r: 255, g: 255, b: 255, a: 255 }
+    show.inputs[2].source = .Color { r: 255, g: 0, b: 0, a: 255 }
+    show.inputs[3].source = .Color { r: 0, g: 255, b: 255, a: 255 }
+    for bit in 0..10u64 {
+        if ((i >> bit) & 1) == 1 {
+            scene.layers.push(managed_box(2, (128 * bit).to_i32(), 0, 128, 64))
+        }
+    }
+    scene.layers.push(managed_box(3, 0, 64, 640, 656))
+    scene.layers.push(managed_box(4, 640, 64, 640, 656))
+    show.scenes.push(move scene)
+    move show
+}
+
+priv fn paired_program(mut cache: freemix.live_video.Cache, desk: ReturnDesk,
+    viewer: ReturnViewer, index: u64, due: u64) -> bool {
+    let asks = desk.asks(1280, 720, due)
+    if asks.draw.is_empty() { return true }
+    if asks.draw.len() != 1 || asks.draw[0].source != .Program || index >= 1024 { return false }
+    let ask = asks.draw[0]
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 1280, height: 720 }
+    project.settings.video.rate = freemix.types.FPS_30
+    cache.linear.enabled = true
+    let show = managed_show(index)
+    show.frame_rate = freemix.types.FPS_30
+    let .Ok(draw) = try freemix.live_video.render_draw(mut cache, show, project, [], .Program, 1280, 720) else { return false }
+    if !draw.managed_program_709 || cache.linear.fallbacks != 0 { return false }
+    let timing = ReturnTiming { frame: index, num: draw.frame.format.rate.num, den: draw.frame.format.rate.den,
+        pts_ns: draw.frame.pts_ns, duration_ns: draw.frame.duration_ns }
+    if !vt_stamp_valid(timing) { return false }
+    desk.offer(ReturnDrawn { source: .Program, width: 1280, height: 720, at_ms: due,
+        timing: .Some(timing), ticket: ask.ticket, route_epoch: ask.route_epoch,
+        viewers: [viewer], rgba: move draw.frame.data, provenance: .ManagedProgram709FullRgba8 })
+}

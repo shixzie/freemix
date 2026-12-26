@@ -1,0 +1,154 @@
+namespace freemix.guest_media
+
+// Single in-memory peer, adapted from network/dtls_server_tests and
+// network/webrtc_session_tests. Fixed test inputs; only the room can reply.
+priv struct PairGuest {
+    random: [u8; 32] = [0x11; 32]
+    exchange: [u8; 32] = [0x21; 32]
+    signing: [u8; 32] = [9; 32]
+    sequence: u64 = 0
+    next: u16 = 0
+    transcript: Vec<u8> = []
+    messages: Vec<freemix.network.DtlsWhole> = []
+    fragments: freemix.network.DtlsReassembly
+    server: [u8; 32] = [0; 32]
+    master: Vec<u8> = []
+    read: Option<freemix.network.DtlsCipher> = .None
+}
+
+priv fn pair_peer() -> freemix.network.RtcAddress { freemix.network.RtcAddress.v4(192, 0, 2, 9, 5000) }
+
+priv fn pair_randoms(a: [u8; 32], b: [u8; 32]) -> Vec<u8> {
+    let both = a[..].to_vec()
+    both.push_bytes(b)
+    both
+}
+
+priv fn pair_hello(g: PairGuest, cookie: [u8]) -> Vec<u8> {
+    let extensions = std.bytes.Bytes.new()
+    extensions.push_bytes([0, 10, 0, 4, 0, 2, 0, 23, 0, 11, 0, 2, 1, 0])
+    extensions.push_bytes([0, 13, 0, 4, 0, 2, 4, 3, 0, 14, 0, 5, 0, 2, 0, 7, 0])
+    extensions.push_bytes([0, 23, 0, 0])
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0xfefd)
+    body.push_bytes(g.random)
+    body.push_byte(0)
+    body.push_byte(cookie.len.to_u8())
+    body.push_bytes(cookie)
+    body.push_bytes([0, 4, 0xc0, 0x2b, 0, 0xff, 1, 0])
+    body.push_u16_be(extensions.len().to_u16())
+    body.push_bytes(extensions.view_of())
+    freemix.network.dtls_message(freemix.network.DTLS_CLIENT_HELLO, g.next, body.view_of())
+}
+
+priv fn pair_clear(mut g: PairGuest, kind: u8, bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(kind)
+    out.push_u16_be(0xfefd)
+    out.push_u64_be(g.sequence)
+    out.push_u16_be(bytes.len.to_u16())
+    out.push_bytes(bytes)
+    g.sequence += 1
+    out.into_vec()
+}
+
+priv fn pair_exchange(mut room: RtcRoom, mut g: PairGuest, wire: Vec<u8>)
+    needs { std.sys.Clock } fails { freemix.network.DtlsFault } {
+    for d in room.receive(rtc_now(), pair_peer(), wire.view_of()) {
+        if d.to != pair_peer() { fail freemix.network.DtlsFault.UnexpectedMessage }
+        for r in freemix.network.dtls_records(d.bytes.view_of()) {
+            if r.kind == freemix.network.DTLS_CHANGE_CIPHER_SPEC { continue }
+            if r.kind != freemix.network.DTLS_HANDSHAKE { fail freemix.network.DtlsFault.UnexpectedMessage }
+            let plain = d.bytes.view_of()[r.at..r.at + r.len].to_vec()
+            if g.read is .Some(cipher) {
+                if r.epoch != 1 { fail freemix.network.DtlsFault.UnexpectedMessage }
+                let .Some(body) = cipher.open(r, d.bytes.view_of()) else { fail freemix.network.DtlsFault.DecryptError }
+                plain = body
+            } else if r.epoch != 0 { fail freemix.network.DtlsFault.UnexpectedMessage }
+            let .Some(parts) = freemix.network.dtls_fragments(plain.view_of()) else { fail freemix.network.DtlsFault.DecodeError }
+            for f in parts {
+                g.fragments.add(g.next, r.epoch, f, plain.view_of())
+                while g.fragments.take(g.next, r.epoch) is .Some(m) {
+                    g.next += 1
+                    g.messages.push(m)
+                }
+            }
+        }
+    }
+}
+
+priv fn pair_handshake(mut room: RtcRoom, mut g: PairGuest, identity: freemix.network.DtlsIdentity, fingerprint: str)
+    needs { std.sys.Clock } fails { freemix.network.DtlsFault, freemix.network.WebrtcSdpError, tls.BadKeyShare, tls.BadSignature } {
+    let bad = freemix.network.DtlsFault.HandshakeFailure
+    let hs = freemix.network.DTLS_HANDSHAKE
+    let hello = pair_hello(g, "")
+    let first = pair_clear(mut g, hs, hello.view_of())
+    pair_exchange(mut room, mut g, first)?
+    if g.messages.len() != 1 || g.messages[0].kind != freemix.network.DTLS_HELLO_VERIFY_REQUEST { fail bad }
+    let retry = g.messages[0].body.clone()
+    if retry.len() != 35 || retry[2] != 32 { fail bad }
+    g.messages = []
+    let second = pair_hello(g, retry.view_of()[3..])
+    g.transcript = second.clone()
+    let again = pair_clear(mut g, hs, second.view_of())
+    pair_exchange(mut room, mut g, again)?
+    let kinds: Vec<u8> = []
+    for m in g.messages {
+        kinds.push(m.kind)
+        g.transcript.push_bytes(freemix.network.dtls_message(m.kind, m.sequence, m.body.view_of()).view_of())
+    }
+    if kinds != [2, 11, 12, 13, 14] || g.messages[0].body.len() < 34 { fail bad }
+    for i in 0..32 { g.server[i] = g.messages[0].body[i + 2] }
+    let der = freemix.network.dtls_first_certificate(g.messages[1].body.view_of())?
+    let digest = std.crypto.sha256(der.view_of())
+    if freemix.network.WebrtcFingerprint.new(digest[..].to_vec())?.format() != fingerprint { fail bad }
+    let .Some(point) = freemix.network.dtls_certificate_key(der.view_of()) else { fail bad }
+    let exchange = g.messages[2].body.clone()
+    if exchange.len() < 73 || std.bytes.load_u16_be(exchange.view_of(), 71).to_u64() + 73 != exchange.len() { fail bad }
+    let signed = pair_randoms(g.random, g.server)
+    signed.push_bytes(exchange.view_of()[0..69])
+    tls.ecdsa_verify(tls.Curve.P256, point.view_of(), std.crypto.sha256(signed.view_of()), exchange.view_of()[73..])?
+    g.messages = []
+    let share = std.bytes.Bytes.new()
+    share.push_byte(65)
+    tls.p256_public(g.exchange, mut share)
+    let cert = freemix.network.dtls_certificate_body(identity.certificate().view_of())
+    let messages: Vec<Vec<u8>> = [
+        freemix.network.dtls_message(freemix.network.DTLS_CERTIFICATE, 2, cert.view_of()),
+        freemix.network.dtls_message(freemix.network.DTLS_CLIENT_KEY_EXCHANGE, 3, share.view_of()),
+    ]
+    for m in messages {
+        g.transcript.push_bytes(m.view_of())
+        let packet = pair_clear(mut g, hs, m.view_of())
+        pair_exchange(mut room, mut g, packet)?
+    }
+    let shared = tls.p256_shared(g.exchange, exchange.view_of()[4..69])?
+    let raw = shared.expose()
+    shared.wipe()
+    let hash = std.crypto.sha256(g.transcript.view_of())
+    g.master = freemix.network.dtls_prf(raw, "extended master secret", hash, 48)
+    let block = freemix.network.dtls_prf(g.master.view_of(), "key expansion", pair_randoms(g.server, g.random).view_of(), 40)
+    let .Some(write) = freemix.network.DtlsCipher.new(block.view_of()[0..16], block.view_of()[32..36]) else { fail bad }
+    g.read = freemix.network.DtlsCipher.new(block.view_of()[16..32], block.view_of()[36..40])
+    if g.read.is_none() { fail bad }
+    let signature = tls.ecdsa_p256_sign(g.signing, hash)
+    let verify = std.bytes.Bytes.new()
+    verify.push_u16_be(0x0403)
+    verify.push_u16_be(signature.len().to_u16())
+    verify.push_bytes(signature.view_of())
+    let proof = freemix.network.dtls_message(freemix.network.DTLS_CERTIFICATE_VERIFY, 4, verify.view_of())
+    g.transcript.push_bytes(proof.view_of())
+    let proof_wire = pair_clear(mut g, hs, proof.view_of())
+    pair_exchange(mut room, mut g, proof_wire)?
+    let change = pair_clear(mut g, freemix.network.DTLS_CHANGE_CIPHER_SPEC, [1])
+    pair_exchange(mut room, mut g, change)?
+    let data = freemix.network.dtls_prf(g.master.view_of(), "client finished", std.crypto.sha256(g.transcript.view_of()), 12)
+    let done = freemix.network.dtls_message(freemix.network.DTLS_FINISHED, 5, data.view_of())
+    g.transcript.push_bytes(done.view_of())
+    let wire = std.bytes.Bytes.new()
+    if !write.seal(hs, 1, 0, done.view_of(), mut wire) { fail bad }
+    pair_exchange(mut room, mut g, wire.into_vec())?
+    if g.messages.len() != 1 || g.messages[0].kind != freemix.network.DTLS_FINISHED { fail bad }
+    let expected = freemix.network.dtls_prf(g.master.view_of(), "server finished", std.crypto.sha256(g.transcript.view_of()), 12)
+    if g.messages[0].body != expected { fail bad }
+}

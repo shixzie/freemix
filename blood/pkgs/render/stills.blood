@@ -1,6 +1,6 @@
 /// Still image export seam (ported from `fm-daemon-render/stills.rs` picture
 /// handling plus the daemon still export contract): encodes Program/Preview/
-/// composited frames to PNG, JPEG or PPM, assigns sequence-numbered file names,
+/// composited frames to PNG, WebP, JPEG or PPM, assigns sequence-numbered file names,
 /// records bounded metadata with integrity digests, and provides region crop
 /// and monitor downscale helpers through `freemix.video`.
 namespace freemix.render
@@ -10,6 +10,7 @@ pub enum StillExportFormat {
     Png
     Ppm
     Jpeg
+    Webp
 }
 
 pub fn StillExportFormat.extension(f: StillExportFormat) -> str {
@@ -17,6 +18,7 @@ pub fn StillExportFormat.extension(f: StillExportFormat) -> str {
         .Png => "png"
         .Ppm => "ppm"
         .Jpeg => "jpg"
+        .Webp => "webp"
     }
 }
 
@@ -162,10 +164,10 @@ priv fn flatten_still(mut pixels: Vec<u8>) {
     }
 }
 
-/// PNG keeps alpha. JPEG and binary P6 PPM use a black background.
+/// PNG and WebP keep alpha. JPEG and binary P6 PPM use a black background.
 pub fn encode_still(frame: freemix.types.RawVideo, format: StillExportFormat) -> Vec<u8> fails { RenderError } {
     let buffer = raw_to_frame_buffer(frame)?
-    if format != .Png { flatten_still(mut buffer.pixels) }
+    if format == .Jpeg || format == .Ppm { flatten_still(mut buffer.pixels) }
     match format {
         .Png => try { freemix.video.png_encode_rgba8(buffer)? } catch { e => fail RenderError.Video(e) }
         .Ppm => try { freemix.video.ppm_encode_rgba8(buffer)? } catch { e => fail RenderError.Video(e) }
@@ -173,6 +175,12 @@ pub fn encode_still(frame: freemix.types.RawVideo, format: StillExportFormat) ->
             let picture = image.Image { w: buffer.width, h: buffer.height, pixels: buffer.pixels }
             image.jpeg_encode(picture, 95) catch {
                 _ => fail RenderError.Video(freemix.video.VideoError.Encode { detail: "JPEG encoding failed" })
+            }
+        }
+        .Webp => {
+            let picture = image.Image { w: buffer.width, h: buffer.height, pixels: buffer.pixels }
+            image.webp_encode(picture) catch {
+                _ => fail RenderError.Video(freemix.video.VideoError.Encode { detail: "WebP encoding failed" })
             }
         }
     }
