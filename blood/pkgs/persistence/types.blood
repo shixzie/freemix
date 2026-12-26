@@ -102,6 +102,8 @@ pub enum PersistenceError {
     /// A sound record that recovery cannot apply. `later`: it and all records after the checkpoint.
     JournalStep { sequence: u64, revision: u64, checkpoint: u64, later: u64 }
     InvalidReceipt { detail: str }
+    /// Neither done nor failed: the journal's writer is still at it. See `ProjectPersistence.landed`.
+    Pending
     AssetTooLarge { bytes: u64, maximum: u64 }
     AssetCorrupt { hash: str, expected: str, actual: str }
     MissingAsset { hash: str }
@@ -153,6 +155,7 @@ pub fn PersistenceError.message(e: PersistenceError) -> str {
         .UnappliedLimit { count, bytes } => "journal holds ${count} unapplied record(s) / ${bytes} byte(s), exceeding its bounds"
         .InvalidRecord { detail } => "invalid journal record: ${detail}"
         .JournalStep { sequence, revision, checkpoint, later } => "journal record ${sequence} (revision ${revision}) does not fit the project before it; nothing was changed. The last checkpoint, revision ${checkpoint}, opens with `freemixd serve PROJECT --recover-to-checkpoint`: the ${later} records after it are then not in the show, and the whole journal is kept in the project's journal folder"
+        .Pending => "the journal is still being written"
         .InvalidReceipt { detail } => "invalid idempotency receipt: ${detail}"
         .AssetTooLarge { bytes, maximum } => "asset is ${bytes} bytes, exceeding the ${maximum}-byte maximum"
         .AssetCorrupt { hash, expected, actual } => "asset ${hash} is corrupt: stored digest ${actual} does not match expected ${expected}"

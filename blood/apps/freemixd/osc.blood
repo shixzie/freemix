@@ -49,6 +49,8 @@ pub enum OscRefusal {
 pub enum OscOutcome {
     /// Also the answer to a repeated request, which does not fire again.
     Accepted
+    /// It was taken, and the project's disk had not answered in time.
+    Unknown
     Refused(OscRefusal)
 }
 
@@ -164,9 +166,11 @@ priv fn osc_fire(trigger: OscTrigger) -> OscOutcome needs { freemix.ingress.Auth
     let caller = freemix.ingress.CallerContext {
         principal_id: OPERATOR_PRINCIPAL_ID, session_id: OPERATOR_PRINCIPAL_ID, role: .Operator, via: .Some(.Osc),
     }
-    match (try freemix.ingress.Authority.submit(caller, command)) {
+    match (try freemix.ingress.submit_now(caller, command)) {
         .Ok(.Accepted { .. }) => .Accepted
         .Ok(.Rejected { .. }) => .Refused(.Rejected)
+        .Err(.OutcomeUnknown { .. }) => .Unknown
+        .Err(.Busy) => .Refused(.Busy)
         .Err(_) => .Refused(.Unavailable)
     }
 }
@@ -257,7 +261,7 @@ priv fn osc_poll(mut s: OscState, config: OscConfig, now_ms: u64) needs { std.sy
                 }
             }
         }
-        if outcome is .Accepted { s.report.accepted += 1 } else { s.report.refused += 1 }
+        match outcome { .Accepted => s.report.accepted += 1, .Unknown => {}, .Refused(_) => s.report.refused += 1 }
         s.report.last = .Some(outcome)
     }
 }

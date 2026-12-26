@@ -7,9 +7,9 @@ priv layer SessionDelays: ProductionHost needs { ProductionHost } {
             server: test_server_identity(), revision: 20, run: 0, limit_bytes: 0, lanes: [] }))
     }
     fn delay_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayRequest, now_ms: u64)
-        -> Option<freemix.protocol.CommandResult> {
+        -> ReplaySubmission {
         assert !caller.web && caller.role is .Admin | .Operator
-        .Some(.Accepted { id: request.request_id.clone(), revision: 4, scheduled_frame: .None })
+        .Answer(.Accepted { id: request.request_id.clone(), revision: 4, scheduled_frame: .None })
     }
     ..
 }

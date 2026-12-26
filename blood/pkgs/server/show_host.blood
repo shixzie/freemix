@@ -20,7 +20,7 @@ pub service ShowHost default ShowHost.Unavailable {
     fn read_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoDeskRequest)
         -> Option<Result<freemix.protocol.IsoDeskStatus, freemix.protocol.CommandResult>> { .None }
     fn control_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoControlRequest, now_ms: u64)
-        -> Option<freemix.protocol.CommandResult> { .None }
+        -> ReplaySubmission { .Unavailable }
     /// None means a worker has the request, and `finished_grade_previews` will
     /// answer it exactly once. The host checks the caller's rights and the draft.
     fn begin_grade_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradePreviewRequest, now_ms: u64)

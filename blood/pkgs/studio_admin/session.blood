@@ -720,7 +720,7 @@ priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
                 s.own_from = s.model.revision
             }
             if sent.bar {
-                if (code == "revision_conflict" || code == "resource_exhausted") && s.bar.retry() {
+                if (code is "revision_conflict" | "resource_exhausted" | "journal_busy") && s.bar.retry() {
                     s.accepted = std.num.max(s.accepted, current_revision)
                     return
                 }

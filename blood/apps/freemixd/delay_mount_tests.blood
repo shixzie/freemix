@@ -68,16 +68,16 @@ test "delay routing: the authority delivers late answers without repeating a fre
         provide { TitlePreviewQueue.Off, GradePreviewQueue.Off, DataFeeds.Off, DetachedLiveDesks, freemix.ptz.PtzDesk.Off, ZoneFiles.Off, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
             LiveClipMovies(live_clip_spec(p, iso_config(p), launch)?), DaemonControlLayer(core, move live) } {
             let web = freemix.ingress.CallerContext { web: true, ..op }
-            assert freemix.server.ProductionHost.delay_control(web, req, 3) is .Some(.Rejected { code: "forbidden", .. })
-            assert freemix.server.ProductionHost.delay_control(op, req, 3) is .Some(.Accepted { id: "hold", .. })
-            assert freemix.server.ProductionHost.delay_control(op, save, 4) is .Some(.Accepted { id: "export", .. })
+            assert freemix.server.ProductionHost.delay_control(web, req, 3) is .Answer(.Rejected { code: "forbidden", .. })
+            assert freemix.server.ProductionHost.delay_control(op, req, 3) is .Answer(.Accepted { id: "hold", .. })
+            assert freemix.server.ProductionHost.delay_control(op, save, 4) is .Answer(.Accepted { id: "export", .. })
             req.request_id = "retry"
-            assert freemix.server.ProductionHost.delay_control(op, req, 10) is .Some(.Accepted { id: "retry", .. })
-            assert freemix.server.ProductionHost.delay_control(op, save, 10) is .Some(.Accepted { .. })
+            assert freemix.server.ProductionHost.delay_control(op, req, 10) is .Answer(.Accepted { id: "retry", .. })
+            assert freemix.server.ProductionHost.delay_control(op, save, 10) is .Answer(.Accepted { .. })
             req.command.order = .Play
-            assert freemix.server.ProductionHost.delay_control(op, req, 10) is .Some(.Rejected { code: "conflict", .. })
+            assert freemix.server.ProductionHost.delay_control(op, req, 10) is .Answer(.Rejected { code: "conflict", .. })
             req.idempotency_key = "new"
-            assert freemix.server.ProductionHost.delay_control(op, req, 10) is .Some(.Rejected { code: "deadline_exceeded", .. })
+            assert freemix.server.ProductionHost.delay_control(op, req, 10) is .Answer(.Rejected { code: "deadline_exceeded", .. })
             let .Some(.Ok(status)) = freemix.server.ProductionHost.delay_desk(web, ask) else { assert false; return }
             status.validate()?
             assert status.revision == 0 && status.lanes[0].state == .Frozen && status.lanes[0].clip_ticket == .Some(1)

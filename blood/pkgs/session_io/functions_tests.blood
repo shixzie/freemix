@@ -62,3 +62,32 @@ test "hostile: a request for functions is bounded, and a long value does not los
     let why = function_why("Set", "x\u{0}é${long}")
     assert why.starts_with("Set: x é") && why.len() < 320
 }
+
+/// A show in which something always waits for the disk.
+priv layer WaitingShow: freemix.ingress.Authority needs { freemix.ingress.Authority } {
+    fn waiting() -> Option<freemix.ingress.ShowMark> { .Some(freemix.ingress.ShowMark { commands: 1, appends: 0 }) }
+    fn settled(_mark: freemix.ingress.ShowMark, _hold: bool) -> bool { false }
+    ..
+}
+
+test "keymap: a function is refused as a whole while commands before it wait for the disk" {
+    let config = Config { ports: Ports { control: .Some(0) } }
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost } {
+        provide { WaitingShow } {
+            provide { SessionIo.Live(config) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let operator = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move operator)
+                send_text(operator, "Bearer operator\n${hello(.None)?}")?
+                assert collect(operator, 1, 2)?.len() == 2
+                let before = freemix.ingress.Authority.snapshot()?.revision
+                send_text(operator, ask_functions("k1", ["Cut"].to_vec())?)?
+                assert result_of(operator, 2)? is .Some(.Rejected { message, .. }) && message.contains("journal_busy")
+                assert freemix.ingress.Authority.snapshot()?.revision == before
+            }
+        }
+    }
+}

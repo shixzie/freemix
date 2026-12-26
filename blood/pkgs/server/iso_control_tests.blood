@@ -18,10 +18,10 @@ priv layer IsoSessionRig: ShowHost {
     }
 
     fn control_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoControlRequest, now_ms: u64)
-        -> Option<freemix.protocol.CommandResult> {
+        -> ReplaySubmission {
         assert caller.role.allows_transition() && caller.session_id != 0 && now_ms == 10
         assert request.command == .Start { run: 9, after: 1 } && request.deadline_ms == .Some(5)
-        .Some(.Accepted { id: request.request_id.clone(), revision: 10, scheduled_frame: .None })
+        .Answer(.Accepted { id: request.request_id.clone(), revision: 10, scheduled_frame: .None })
     }
 }
 

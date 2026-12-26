@@ -44,9 +44,11 @@ priv fn read_media_list(media: std.sync.Mutex<MediaState>, core: freemix.control
 
 /// One message to guests, once for each `request_id`. `Result` means that
 /// nobody can say whether it was sent, or that the journal takes nothing.
-priv fn web_guest_say(mut core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, native: freemix.ingress.CallerContext,
+priv fn web_guest_say(mut core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<ActionDesk>,
+    receipts: std.sync.Mutex<freemix.control.LiveDelayReceipts>, native: freemix.ingress.CallerContext,
     request: freemix.protocol.GuestLobbyRequest, lobby: u64, to: freemix.protocol.GuestAddress, body: str, now_ms: u64) -> freemix.ingress.WebDeskAnswer
-    needs { freemix.persistence.ProjectPersistence, GuestStudio } {
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, freemix.playback.LiveClips, GuestStudio } {
+    let key = "say ${native.scoped_key(request.request_id)}"
     let ticket = match freemix.control.check_guest_say(core, native, request.request_id, lobby, to, body) {
         .New(ticket) => move ticket,
         .Known(result) => {
@@ -57,16 +59,16 @@ priv fn web_guest_say(mut core: freemix.control.ControlCore, media: std.sync.Mut
             return .Result(result)
         }
     }
+    // The same press while the first is still waiting, or a full desk.
+    if !action_room(desk, key) { return .Result(action_busy(core, request.request_id)) }
     if !(media.with { mut live => guest_say_allowed(mut live, native.principal_id, now_ms) }) { return web_guest_reply(request, .Refused { refusal: .RateLimited }) }
-    if !freemix.control.reserve_guest_say(mut core, ticket, now_ms) {
-        return .Result(freemix.protocol.CommandResult.Rejected { id: request.request_id.clone(), code: "unavailable", message: "the journal takes no entry",
-            fields: [], current_revision: core.revision(), retryable: true, reason: .Some(.Unavailable) })
+    match begin_action(media, mut core, desk, receipts, ActionRow { caller: native, key, action: .SayStart { ticket, request: request.clone() } }, now_ms) {
+        .Some(.Said(reply)) => web_guest_reply(request, reply),
+        .Some(.Unsaid) => .Result(freemix.protocol.CommandResult.Rejected { id: request.request_id.clone(), code: "unavailable", message: "the journal takes no entry",
+            fields: [], current_revision: core.revision(), retryable: true, reason: .Some(.Unavailable) }),
+        // It goes on by itself. The page asks again with the same id and hears how it ended.
+        _ => .Result(action_busy(core, request.request_id)),
     }
-    let answer = media.with { live => GuestStudio.lobby(live, native, request) }
-    let reply: freemix.protocol.GuestLobbyReply = if answer is .Some(message) { message.reply.clone() } else { .Refused { refusal: .Unavailable } }
-    let refused: Option<str> = if reply is .Refused { refusal } { .Some(std.json.encode(refusal)) } else { .None }
-    freemix.control.finish_guest_say(mut core, ticket, refused, now_ms)
-    web_guest_reply(request, reply)
 }
 
 priv fn web_guest_reply(request: freemix.protocol.GuestLobbyRequest, reply: freemix.protocol.GuestLobbyReply) -> freemix.ingress.WebDeskAnswer {
@@ -75,9 +77,10 @@ priv fn web_guest_reply(request: freemix.protocol.GuestLobbyRequest, reply: free
 }
 
 /// Everything but a command. Cameras and clocks answer browsers by their own rules.
-priv fn web_desk_read(mut core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, caller: freemix.ingress.CallerContext,
+priv fn web_desk_read(mut core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<ActionDesk>,
+    receipts: std.sync.Mutex<freemix.control.LiveDelayReceipts>, caller: freemix.ingress.CallerContext,
     message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer
-    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, GuestStudio, Admissions, freemix.ptz.PtzDesk } {
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, GuestStudio, freemix.playback.LiveClips, Admissions, freemix.ptz.PtzDesk } {
     match message {
         .PtzDeskRequest(request) => return match ptz_read_show(core, caller, request, now_ms) {
             .Ok(status) => .Page(.PtzDesk(status)),
@@ -113,7 +116,7 @@ priv fn web_desk_read(mut core: freemix.control.ControlCore, media: std.sync.Mut
         },
         .GuestLobby(request) => {
             if (try request.validate()).is_err() { return .Denied }
-            if request.action is .Run { lobby, command: .Say { to, body } } { return web_guest_say(mut core, media, native, request, lobby, to, body, now_ms) }
+            if request.action is .Run { lobby, command: .Say { to, body } } { return web_guest_say(mut core, media, desk, receipts, native, request, lobby, to, body, now_ms) }
             let show = freemix.engine.authority_show_view(core.engine)
             let .Some(answer) = media.with({ live => GuestStudio.lobby(live, native, request).map { move message => guest_channels(live, show, message) } }) else { return .Missing }
             let .Some(reply) = freemix.protocol.web_page_lobby(answer.reply) else { return .Denied }

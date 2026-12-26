@@ -15,7 +15,8 @@ priv fn auto_advance(mut core: freemix.control.ControlCore, input: freemix.types
     let now = core.now_ms
     let before = core.revision()
     let result = try freemix.control.control_submit_at(mut core, caller, cmd, now)
-    result is .Ok(.Accepted { .. }) && core.revision() > before
+    // The reader asks again in a second, and by then the item has changed if the disk was only slow.
+    result is .Err(.Pending) || (result is .Ok(.Accepted { .. }) && core.revision() > before)
 }
 
 priv fn apply_list_timing(mut show: freemix.engine.ShowState, ticket: InputTicket,

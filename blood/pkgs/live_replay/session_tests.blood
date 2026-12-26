@@ -276,3 +276,65 @@ test "agent replay: a refused capture says why on the wire, on a retry and after
         }
     }
 }
+
+test "replay session: a mark that waits for a slow disk is made where the recording ended when it was asked for" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, NoSinks, freemix.live_sink.Volume.Unavailable, freemix.persistence.JournalLane.Live,
+        freemix.auth.AuthGate.Memory } { provide { freemix.persistence.ProjectPersistence.Behind } {
+        let config = session_config("/desk")
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle("/slow.freemix").with_checkpoint_cadence(0, 0), session_project()?)?
+        let _ = freemix.control.save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        provide { ReplayDesk.Live(config.clone()) } {
+            let w = mount_worker(config)?
+            let session = ReplaySession.attach(mut core, config)?
+            feed(mut w, 0, 20)
+            report_view(mut w, 0, true)
+            let edge = w.store.live_edge_ns()
+            let caller = session_caller(.Replay)
+            let mark = session_command("in", .Replay { operation: .MarkIn })
+            assert session.execute(mut core, caller, mark, 1) is .Pending
+            // Nobody else gets in with this key, and nothing is done yet.
+            assert session.execute(mut core, caller, mark, 1) is .Answer(.Rejected { code: "unavailable", .. })
+            assert session.completed(mut core, 2).is_empty() && ReplayDesk.health().queued_actions == 0
+            feed(mut w, 20, 20)
+            assert disk.turn()
+            core.land_journal(0)
+            assert session.completed(mut core, 3).is_empty() && ReplayDesk.health().queued_actions == 1
+            consume_queue(mut w)
+            assert w.store.live_edge_ns() != edge && w.marks.mark_in_ns == edge
+            // Done, and told to nobody before the journal has the outcome.
+            assert session.completed(mut core, 4).is_empty() && session.waiting() == 1
+            assert disk.turn()
+            core.land_journal(0)
+            let got = session.completed(mut core, 5)
+            assert got.len() == 1 && got[0].result is .Accepted { id: "in", .. } && session.waiting() == 0
+            assert core.journal_sequence == 2 && !core.journal_busy()
+        }
+        freemix.persistence.JournalLane.close()
+    } }
+}
+
+test "replay session: a return to Program that waits for a slow disk is told once, and never as a failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, freemix.persistence.JournalLane.Live, freemix.auth.AuthGate.Memory, ReplayDesk.Off } {
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle("/slow.freemix").with_checkpoint_cadence(0, 0), session_project()?)?
+            let _ = freemix.control.save_control_project(mut core)?
+            let session = ReplaySession.attach(mut core, session_config("/unused"))?
+            let caller = session_caller(.Operator)
+            assert freemix.control.control_submit_at(mut core, caller, session_command("air", .Cut), 1)? is .Accepted { revision: 1, .. }
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let back = session_command("back", .Replay { operation: .Return { input: wid(11), to: wid(1) } })
+            assert session.execute(mut core, caller, back, 2) is .Pending
+            assert session.execute(mut core, caller, back, 2) is .Answer(.Rejected { retryable: true, .. })
+            assert session.completed(mut core, 3).is_empty() && core.revision() == 1
+            assert disk.turn()
+            core.land_journal(0)
+            let got = session.completed(mut core, 4)
+            assert got.len() == 1 && got[0].result is .Accepted { id: "back", revision: 2, .. } && core.show().current_program() == .Some(show_camera(1))
+            assert session.execute(mut core, caller, back, 5) is .Answer(.Accepted { id: "back", revision: 2, .. }) && session.waiting() == 0
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}

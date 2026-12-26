@@ -1,0 +1,475 @@
+namespace freemix.control
+
+// The disk is as slow as these tests want: its writer moves only when `jf_disk` lets it do one job.
+
+priv const JF_ROOT: str = "flight.freemix"
+priv bundle SlowDisk = { std.sys.MemFs, std.sys.Clock.Live, freemix.persistence.JournalLane.Live, freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory }
+
+priv fn jf_config(commits: u64 = 0) -> ControlConfig { pc_config(JF_ROOT).with_checkpoint_cadence(commits, 0) }
+
+priv fn jf_disk(mut disk: freemix.persistence.JournalWriter, jobs: u64) needs { freemix.persistence.JournalLane, std.sys.Fs } {
+    for _ in 0..jobs { let _ = disk.turn() }
+}
+
+/// What a crash now would leave.
+priv fn jf_after_crash(config: ControlConfig) -> ControlCore needs { std.sys.Fs } fails { freemix.ingress.AuthorityError } {
+    provide { freemix.persistence.ProjectPersistence.Disk } { recover_control_core(config, JF_ROOT)? }
+}
+
+priv fn jf_send(mut core: ControlCore, key: str, payload: freemix.protocol.CommandPayload)
+    -> Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let now = core.now_ms
+    try control_submit_at(mut core, pc_caller(.Admin), pc_cmd(key, key, payload), now)
+}
+
+test "journal flight: a command on a slow disk shows and answers nothing before its record is there, and the show goes on" {
+    provide { SlowDisk } {
+        let config = jf_config()
+        let core = ControlCore.demo(config)
+        let _ = save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        let before = core.show().current_program()
+        assert jf_send(mut core, "cut", .Cut) is .Err(.Pending)
+        for frame in 1..=5 {
+            let tick = tick_control(mut core, frame, frame * 33)
+            assert tick.show.current_frame == frame && tick.show.current_program() == before
+            assert core.revision() == 0 && core.batches.is_empty() && !core.receipt_exists("cut")
+            // Asked again it is still the same one, and nothing else gets past it.
+            assert jf_send(mut core, "cut", .Cut) is .Err(.Pending)
+            assert jf_send(mut core, "other", .RenameInput { input: pc_id(1), name: "Other" }) is .Err(.Pending)
+        }
+        assert jf_after_crash(config)?.revision() == 0
+        jf_disk(mut disk, 1)
+        // On the disk and not yet shown: a crash here keeps a command that nobody was told of.
+        assert core.revision() == 0 && jf_after_crash(config)?.revision() == 1
+        let shown = tick_control(mut core, 6, 198)
+        assert core.revision() == 1 && shown.show.current_program() == .Some(tk_input(2)) && shown.show.current_frame == 6
+        assert core.batches.len() == 1 && core.journal_sequence == 1
+        assert jf_send(mut core, "cut", .Cut) is .Ok(.Accepted { revision: 1, .. })
+        assert jf_send(mut core, "cut", .Cut) is .Ok(.Accepted { revision: 1, .. })
+        assert core.revision() == 1 && core.journal_sequence == 1
+        let back = jf_after_crash(config)?
+        assert back.revision() == 1 && back.project_template == core.project_template && back.project_sha256 == core.project_sha256
+        // The next one starts from what the disk has.
+        assert jf_send(mut core, "other", .RenameInput { input: pc_id(1), name: "Other" }) is .Err(.Pending)
+        jf_disk(mut disk, 1)
+        core.land_journal(0)
+        assert core.revision() == 2 && jf_after_crash(config)?.show().inputs[0].name == "Other"
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "journal flight: a fade that waited for the disk runs from the frame it was sent at, and loses nothing the show did meanwhile" {
+    provide { SlowDisk } {
+        let config = jf_config()
+        let core = ControlCore.demo(config)
+        let _ = save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        let _ = tick_control(mut core, 10, 330)
+        assert jf_send(mut core, "fade", .Fade { duration_frames: 20 }) is .Err(.Pending)
+        for frame in 11..=14 { let _ = tick_control(mut core, frame, frame * 33) }
+        jf_disk(mut disk, 1)
+        let late = tick_control(mut core, 15, 495)
+        // The same command on a disk that takes it at once, whose show then stood still until frame 15.
+        let twin = ControlCore.demo(pc_config("twin.freemix").with_checkpoint_cadence(0, 0))
+        twin.bundle_root = .None
+        let _ = tick_control(mut twin, 10, 330)
+        assert jf_send(mut twin, "fade", .Fade { duration_frames: 20 }) is .Ok(.Accepted { .. })
+        let stood = tick_control(mut twin, 15, 495)
+        assert late.show.switcher.mixes[0] == stood.show.switcher.mixes[0]
+        assert late.show.current_frame == 15 && core.revision() == 1
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "journal flight: a write that fails late changes nothing, says so once and leaves the key free" {
+    provide { SlowDisk } {
+        let config = jf_config()
+        let core = ControlCore.demo(config)
+        let _ = save_control_project(mut core)?
+        freemix.persistence.JournalLane.begin()
+        assert jf_send(mut core, "cut", .Cut) is .Err(.Pending)
+        // The writer dies without an answer: the record may be there or not.
+        let _ = freemix.persistence.JournalLane.next()
+        freemix.persistence.JournalLane.end()
+        let tick = tick_control(mut core, 1, 33)
+        assert core.revision() == 0 && tick.show.current_program() == .Some(tk_input(1)) && !core.journal_busy()
+        // It is not: the project was read again, so the answer is a plain refusal.
+        assert jf_send(mut core, "cut", .Cut) is .Err(.Unavailable { .. })
+        assert !core.append_uncertain()
+        // Without a writer the show's own thread writes, as before the show.
+        assert jf_send(mut core, "cut", .Cut) is .Ok(.Accepted { revision: 1, .. })
+        assert jf_after_crash(config)?.revision() == 1
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "journal flight: the checkpoint after a commit is written behind the show, and a stop waits for everything" {
+    provide { SlowDisk } {
+        let config = jf_config(1)
+        let core = ControlCore.demo(config)
+        let _ = save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        assert jf_send(mut core, "a", .RenameInput { input: pc_id(1), name: "A" }) is .Err(.Pending)
+        jf_disk(mut disk, 1)
+        let _ = tick_control(mut core, 1, 33)
+        // Accepted, although the checkpoint has not begun.
+        assert core.revision() == 1 && core.compacting == .Some(1) && !core.journal_busy()
+        assert jf_send(mut core, "b", .RenameInput { input: pc_id(1), name: "B" }) is .Err(.Pending)
+        jf_disk(mut disk, 1)
+        assert freemix.persistence.scan_journal(JF_ROOT)?.checkpoint_revision == 1
+        let _ = tick_control(mut core, 2, 66)
+        assert core.compacting.is_none() && core.commits_since_checkpoint == 0 && core.revision() == 1
+        jf_disk(mut disk, 1)
+        // The writer ends with the answer still on its way, and the last save takes it in.
+        freemix.persistence.JournalLane.close()
+        freemix.persistence.JournalLane.end()
+        assert save_control_project(mut core)? == 2
+        let back = jf_after_crash(config)?
+        assert back.revision() == 2 && back.show().inputs[0].name == "B" && back.project_template == core.project_template
+    }
+}
+
+test "journal flight: a playlist entry, a cue step and a script part that meet a slow disk happen once" {
+    provide { SlowDisk } {
+        // The playlist.
+        let core = ControlCore.from_project(jf_config(), scheduled_project()?)?
+        let _ = save_control_project(mut core)?
+        let first = core.show().current_program()
+        assert jf_send(mut core, "start", pl_command("start", .Start { at: .At { frame: 5 }, from: .None }).payload) is .Ok(.Accepted { .. })
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        for frame in 5..=9 {
+            let tick = tick_control(mut core, frame, frame * 33)
+            assert tick.show.current_program() == first && core.revision() == 1 && tick.diagnostics.is_empty()
+        }
+        jf_disk(mut disk, 1)
+        let taken = tick_control(mut core, 10, 330)
+        assert core.revision() == 2 && taken.show.playlist.state == .Playing { entry: 10, take: 1, cycle: 0, started_frame: 5 }
+        assert core.journal_sequence == 2 && jf_after_crash(jf_config())?.show().playlist.state == taken.show.playlist.state
+        freemix.persistence.JournalLane.close()
+    }
+    provide { CueClockTestHost, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let core = cc_core([cc_wait_take(1, 3)])?
+        let _ = cc_frame(mut core, 1)
+        assert cc_cue(mut core, 1, .Go { cue: .None })?
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            for frame in 2..=6 {
+                let tick = tick_control(mut core, frame, frame * 33)
+                assert cc_program(tick.show) != 3 && core.revision() == 1 && tick.diagnostics.is_empty()
+            }
+            jf_disk(mut disk, 1)
+            assert cc_program(tick_control(mut core, 7, 231).show) == 3 && core.revision() == 2
+            let _ = tick_control(mut core, 8, 264)
+            assert core.revision() == 2 && core.journal_sequence == 2
+            freemix.persistence.JournalLane.close()
+        }
+    }
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let core = ControlCore.from_project(jf_config(), pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        sp_start(mut core, 1, "cut 3\nwait 5\ncut 2\n")?
+        let base = core.revision()
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            // Far more frames than a part has attempts: waiting for the disk is not a failure.
+            for frame in 1..=20 {
+                let tick = sp_tick(mut core, frame)
+                assert tick.show.current_program() == .Some(tk_input(1)) && tick.diagnostics.is_empty() && core.revision() == base
+            }
+            jf_disk(mut disk, 1)
+            assert sp_tick(mut core, 21).show.current_program() == .Some(tk_input(3)) && core.revision() == base + 1
+            // Its wait was over long ago, so the second part is due at once.
+            jf_disk(mut disk, 1)
+            assert sp_tick(mut core, 22).show.current_program() == .Some(tk_input(2))
+            assert core.revision() == base + 2 && core.show().script_runs.is_empty() && core.script_grants.rows.is_empty()
+            let _ = sp_tick(mut core, 23)
+            assert core.revision() == base + 2 && core.script_step.is_none()
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}
+
+test "journal flight: an input trigger that meets a slow disk fires once" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let project = pc_new_project()?
+        project.shortcuts = [freemix.model.Shortcut { id: 1, name: "Go to 3",
+            action: .Actions { actions: [.Take { input: .Fixed { input: it_in(3) } }] } }]
+        let core = ControlCore.from_project(jf_config(), project)?
+        let _ = save_control_project(mut core)?
+        assert core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: [it_rule(1, 2, .TransitionIn, 1)] }).is_ok()
+        assert jf_send(mut core, "cut", .Cut) is .Ok(.Accepted { .. })
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            for frame in 1..=4 {
+                assert tick_control(mut core, frame, frame * 33).show.current_program() == .Some(it_in(2)) && core.revision() == 1
+            }
+            jf_disk(mut disk, 1)
+            assert tick_control(mut core, 5, 165).show.current_program() == .Some(it_in(3)) && core.revision() == 2
+            for frame in 6..=8 { let _ = tick_control(mut core, frame, frame * 33) }
+            assert core.revision() == 2 && core.input_triggers.pending_len() == 0
+            assert core.input_triggers.reports() == [InputTriggerReport { rule: 1, frame: 5, outcome: .Fired { revision: 2 } }].to_vec()
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}
+
+test "journal flight: an action outside the project waits for its own place in the journal" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, freemix.persistence.JournalLane.Live, freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory,
+        std.tasks.PoolTasks } {
+        let core = ControlCore.demo(jf_config())
+        let _ = save_control_project(mut core)?
+        let (reserved, revision) = scope {
+            let writer = fork { freemix.persistence.journal_writer() }
+            while !freemix.persistence.JournalLane.over() && core.journal_sequence < 20 {
+                let n = core.journal_sequence
+                let _ = jf_send(mut core, "n${n}", .RenameInput { input: pc_id(1), name: "N ${n}" })
+                core.land_journal(std.i64.MAX)
+            }
+            let caller = pc_caller(.Operator)
+            let _ = jf_send(mut core, "last", .RenameInput { input: pc_id(1), name: "Last" })
+            let ok = reserve_replay_action(mut core, caller, pc_cmd("mark", "mark", .Replay { operation: .MarkIn }), 1).is_ok()
+            freemix.persistence.JournalLane.close()
+            let _ = std.tasks.Task.join(move writer)
+            (ok, core.revision())
+        }
+        assert reserved && revision == 21 && core.journal_sequence == 22 && !core.journal_busy()
+        let back = jf_after_crash(jf_config())?
+        assert back.revision() == 21 && back.journal_sequence == 22 && back.show().inputs[0].name == "Last"
+    }
+}
+
+test "journal flight: an action whose reservation is lost is refused, may be asked again, and gives way to nothing" {
+    provide { SlowDisk } {
+        let core = ControlCore.demo(jf_config())
+        let _ = save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        let caller = pc_caller(.Operator)
+        let mark = pc_cmd("mark", "mark", .Replay { operation: .MarkIn })
+        assert jf_send(mut core, "a", .Cut) is .Err(.Pending)
+        // Behind a command: it has no place yet and asks for the next one.
+        assert start_replay_action(mut core, caller, mark, 1) is .None && core.deciding.is_none()
+        assert core.take_decision_turn() && !core.take_decision_turn()
+        jf_disk(mut disk, 1)
+        core.land_journal(0)
+        assert start_replay_action(mut core, caller, mark, 1, true) is .None && core.deciding.is_some()
+        // Its writer dies.
+        let _ = freemix.persistence.JournalLane.next()
+        freemix.persistence.JournalLane.end()
+        core.land_journal(0)
+        assert start_replay_action(mut core, caller, mark, 1, true) is .Some(.Err(.Rejected { code: "unavailable", retryable: true, .. }))
+        let .Some(.Ok(permit)) = start_replay_action(mut core, caller, mark, 2) else { assert false; return }
+        assert end_replay_action(mut core, permit, .None, 3) is .Some(.Accepted { id: "mark", .. })
+        assert core.revision() == 1 && core.journal_sequence == 3 && jf_after_crash(jf_config())?.journal_sequence == 3
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "journal flight: a command whose deadline passes while the disk has it is not called refused" {
+    provide { SlowDisk } {
+        let config = jf_config()
+        let core = ControlCore.demo(config)
+        let _ = save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        let cmd = pc_cmd("cut", "cut", .Cut)
+        cmd.deadline_ms = .Some(50)
+        assert (try control_submit_at(mut core, pc_caller(.Admin), cmd, core.now_ms)) is .Err(.Pending)
+        for frame in 1..=3 { let _ = tick_control(mut core, frame, frame * 33) }
+        let told = try control_submit_at(mut core, pc_caller(.Admin), cmd, core.now_ms)
+        // Nor can rights that were taken away meanwhile.
+        assert (try control_submit_at(mut core, pc_caller(.Viewer), cmd, core.now_ms)) is .Err(.Pending)
+        jf_disk(mut disk, 1)
+        let _ = tick_control(mut core, 4, 132)
+        assert core.revision() == 1
+        assert told is .Err(.Pending)
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "journal flight: a record that may be on the disk stays unknown after the deadline" {
+    provide { SlowDisk } {
+        let config = jf_config()
+        let core = ControlCore.demo(config)
+        let _ = save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        let cmd = pc_cmd("cut", "cut", .Cut)
+        cmd.deadline_ms = .Some(50)
+        assert (try control_submit_at(mut core, pc_caller(.Admin), cmd, core.now_ms)) is .Err(.Pending)
+        jf_disk(mut disk, 1)
+        // Written, and the writer dies before it says so.
+        let _ = freemix.persistence.JournalLane.answer()
+        freemix.persistence.JournalLane.end()
+        for frame in 1..=3 { let _ = tick_control(mut core, frame, frame * 33) }
+        assert core.append_uncertain() && core.revision() == 0 && jf_after_crash(config)?.revision() == 1
+        assert (try control_submit_at(mut core, pc_caller(.Admin), cmd, core.now_ms)) is .Err(.OutcomeUnknown { .. })
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "journal flight: what waited through the end of a fade is the same in the show and after a crash" {
+    provide { SlowDisk } {
+        let config = jf_config()
+        let core = ControlCore.demo(config)
+        let _ = save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        let _ = tick_control(mut core, 1, 33)
+        assert jf_send(mut core, "fade", .Fade { duration_frames: 5 }) is .Err(.Pending)
+        jf_disk(mut disk, 1)
+        let _ = tick_control(mut core, 2, 66)
+        assert core.revision() == 1
+        assert jf_send(mut core, "next", .RenameInput { input: pc_id(3), name: "Late" }) is .Err(.Pending)
+        for frame in 3..=12 { let _ = tick_control(mut core, frame, frame * 33) }
+        jf_disk(mut disk, 1)
+        let _ = tick_control(mut core, 13, 429)
+        let back = jf_after_crash(config)?
+        assert core.revision() == 2 && back.revision() == 2 && back.project_template == core.project_template
+        // The next one is written against that, and then nothing differs.
+        assert jf_send(mut core, "cut", .Cut) is .Err(.Pending)
+        jf_disk(mut disk, 1)
+        let _ = tick_control(mut core, 14, 462)
+        back = jf_after_crash(config)?
+        assert core.revision() == 3 && back.revision() == 3 && back.project_template == core.project_template
+        assert back.show().current_program() == core.show().current_program()
+        assert back.show().current_preview() == core.show().current_preview()
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+/// Prepares renames of input 1 to these names as one job of the writer.
+priv fn jf_together(mut core: ControlCore, names: [str]) needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    assert core.begin_together()
+    for name in names {
+        core.ahead_turn()
+        assert jf_send(mut core, name, .RenameInput { input: pc_id(1), name: name.clone() }) is .Err(.Pending)
+        core.ahead_turn()
+        // Nobody sees the show ahead, and no other command gets in between.
+        assert core.revision() == 0 && core.in_flight(name) && core.journal_busy()
+    }
+    core.end_together()
+}
+
+test "journal flight: commands that go to the writer together land in order, each with its own record" {
+    provide { SlowDisk } {
+        let config = jf_config(2)
+        let core = ControlCore.demo(config)
+        let _ = save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        jf_together(mut core, ["a", "b", "c"])
+        assert core.revision() == 0 && core.batches.is_empty() && jf_send(mut core, "b", .Cut) is .Err(.Pending)
+        jf_disk(mut disk, 1)
+        assert core.revision() == 0 && jf_after_crash(config)?.revision() == 3
+        let _ = tick_control(mut core, 5, 165)
+        assert core.revision() == 3 && core.journal_sequence == 3 && core.batches.len() == 3 && core.show().inputs[0].name == "c"
+        for (name, at) in [("a", 1u64), ("b", 2), ("c", 3)] {
+            assert jf_send(mut core, name, .RenameInput { input: pc_id(1), name: name.clone() }) is .Ok(.Accepted { revision, .. }) && revision == at
+        }
+        // The checkpoint that was due after the second is for the last one.
+        jf_disk(mut disk, 1)
+        core.land_journal(0)
+        assert core.commits_since_checkpoint == 0 && core.checkpoint_error.is_none()
+        let back = jf_after_crash(config)?
+        assert back.revision() == 3 && back.project_template == core.project_template && back.project_sha256 == core.project_sha256
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "journal flight: a disk that fails in the middle keeps those before it and never saw those after it" {
+    provide { SlowDisk } {
+        let config = jf_config()
+        let core = ControlCore.demo(config)
+        let _ = save_control_project(mut core)?
+        freemix.persistence.JournalLane.begin()
+        jf_together(mut core, ["a", "b", "c"])
+        let .Some(.Projects { root, previous, steps }) = freemix.persistence.JournalLane.next() else { assert false; return }
+        let run = provide { freemix.persistence.ProjectPersistence.Disk } { freemix.persistence.ProjectPersistence.append_projects(root, previous, [steps[0].clone()])? }
+        run.failure = .Some(.Io { path: "journal", detail: "no" })
+        freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind: .Append, result: .Ok(.Ran(run)) })
+        freemix.persistence.JournalLane.end()
+        core.land_journal(0)
+        assert core.revision() == 1 && core.show().inputs[0].name == "a" && !core.append_uncertain()
+        assert jf_send(mut core, "a", .RenameInput { input: pc_id(1), name: "a" }) is .Ok(.Accepted { revision: 1, .. })
+        assert jf_send(mut core, "b", .RenameInput { input: pc_id(1), name: "b" }) is .Err(.Unavailable { .. })
+        assert !core.knows("c") && jf_send(mut core, "c", .RenameInput { input: pc_id(1), name: "c" }) is .Ok(.Accepted { revision: 2, .. })
+        assert jf_after_crash(config)?.revision() == 2
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "journal flight: when the writer dies with several commands none of them is called refused" {
+    provide { SlowDisk } {
+        let config = jf_config()
+        let core = ControlCore.demo(config)
+        let _ = save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        jf_together(mut core, ["a", "b", "c"])
+        jf_disk(mut disk, 1)
+        // Written, and the writer dies before it says so.
+        let _ = freemix.persistence.JournalLane.answer()
+        freemix.persistence.JournalLane.end()
+        core.land_journal(0)
+        assert core.revision() == 0 && core.append_uncertain() && jf_after_crash(config)?.revision() == 3
+        for name in ["a", "b", "c", "c"] {
+            assert jf_send(mut core, name, .RenameInput { input: pc_id(1), name: name.clone() }) is .Err(.OutcomeUnknown { .. })
+        }
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+priv fn jf_words(c: ControlCore) -> str { "${c.revision()} ${c.show().current_program()} ${c.show().current_preview()} ${c.show().inputs[2].name}" }
+
+/// Program, Preview and the names, as they are and as a restart would open them.
+priv fn jf_both(core: ControlCore, config: ControlConfig, root: str) -> (str, str) needs { std.sys.Fs } {
+    let back = provide { freemix.persistence.ProjectPersistence.Disk } { try recover_control_core(config, root) }
+    (jf_words(core), if back is .Ok(opened) { jf_words(opened) } else { "cannot be opened" })
+}
+
+test "journal flight: a batch that waited through a fade ends as on a disk that takes each command at once, in the show and after a restart" {
+    let row: [freemix.protocol.CommandPayload] = [.Cut, .SelectPreview { input: pc_id(3) }, .Fade { duration_frames: 5 }, .RenameInput { input: pc_id(3), name: "Late" }]
+    for count in 1..=4 {
+        for waited in [0u64, 3, 11] {
+            provide { SlowDisk } {
+                // Without a writer each record is on the disk before the command returns.
+                let good = pc_config("good.freemix").with_checkpoint_cadence(0, 0)
+                let twin = ControlCore.demo(good)
+                let _ = save_control_project(mut twin)?
+                let _ = tick_control(mut twin, 1, 33)
+                for i in 0..count { assert jf_send(mut twin, "k${i}", row[i].clone()) is .Ok(.Accepted { .. }) }
+                for frame in 2..30 { let _ = tick_control(mut twin, frame, frame * 33) }
+                let config = jf_config()
+                let core = ControlCore.demo(config)
+                let _ = save_control_project(mut core)?
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                let _ = tick_control(mut core, 1, 33)
+                assert core.begin_together()
+                for i in 0..count {
+                    core.ahead_turn()
+                    assert jf_send(mut core, "k${i}", row[i].clone()) is .Err(.Pending)
+                    core.ahead_turn()
+                }
+                core.end_together()
+                for frame in 2..2 + waited { let _ = tick_control(mut core, frame, frame * 33) }
+                jf_disk(mut disk, 1)
+                for frame in 2 + waited..30 { let _ = tick_control(mut core, frame, frame * 33) }
+                let (shown, opened) = jf_both(core, config, JF_ROOT)
+                let (wanted, kept) = jf_both(twin, good, "good.freemix")
+                std.test.assert_eq_str("shown, ${count} after ${waited}", shown, wanted)
+                std.test.assert_eq_str("opened, ${count} after ${waited}", opened, kept)
+                freemix.persistence.JournalLane.close()
+            }
+        }
+    }
+}

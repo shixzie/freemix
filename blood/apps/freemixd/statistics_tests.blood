@@ -306,6 +306,29 @@ test "alerts: an operator's edit applies at once, is saved to the station file a
     }
 }
 
+test "daemon log: the show hands its lines over, and the worker writes them all in order before it ends" {
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlerts.Memory(.Delivered) } {
+        provide { SentSender } { provide { StatisticsDesk.Live(AlertLaunch {}, 7, []) } { provide { std.sys.Stdio.Capture } {
+            provide { StderrKept } { for n in 0..LOG_WAITING + 3 { std.sys.Stdio.eprintln("line ${n}") } }
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+            StatisticsDesk.close()
+            log_worker()
+            let lines = std.text.split(std.text.trim(std.sys.Stdio.Capture.stderr_text()?), "\n")
+            assert lines.len() == LOG_WAITING + 1 && lines[0] == "line 0" && lines[LOG_WAITING - 1] == "line ${LOG_WAITING - 1}"
+            assert lines[LOG_WAITING] == "freemixd: 3 lines are missing here; standard error was too slow"
+            assert !say_waiting()
+        } } }
+    }
+}
+
+test "statistics: answers that held the show are counted with the longest hold, and unknown ones apart" {
+    let h = AnswerHolds {}
+    h.note(40_000_000, false)
+    h.note(100_000_000, true)
+    h.note(0, true)
+    assert h == AnswerHolds { held: 2, longest_ns: 100_000_000, unknown: 2 }
+}
+
 test "statistics: inputs are named by number, and an overfull page keeps those that do worst" {
     provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent } {
         let sampler = freemix.daemon_statistics.HostSampler.new(1)

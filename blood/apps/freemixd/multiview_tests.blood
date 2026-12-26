@@ -24,6 +24,32 @@ priv fn sample_request() -> freemix.protocol.MultiviewFrameRequest {
     }
 }
 
+test "multiview: a click that waits for a slow disk is told so, is not called a failure and counts once" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let root = "wall.freemix"
+        let ready = ensure_daemon_bundle(root)?
+        let config = control_config_for(daemon_options(root)?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, root)?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                assert request_wall(.Admin, "edit", .Set { slot: 2, definition: test_wall() })?.revision == 1
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                let click = freemix.protocol.MultiviewOperation.Preview { slot: 2, view: .Confidence, x: 2, y: 2, width: 160, height: 90 }
+                let slow = request_wall(.Operator, "click", click)?
+                assert slow.revision == 1 && slow.response.selected is .None
+                assert slow.response.error is .Some(words) && words.contains("carried out as soon as it is saved")
+                assert disk.turn()
+                let told = request_wall(.Operator, "click", click)?
+                assert told.revision == 2 && told.response.error is .None && told.response.selected is .Some(input) && input.value == 3
+                assert request_wall(.Operator, "click", click)?.revision == 2
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            }
+        }
+    }
+}
+
 test "multiview: the authority resolves clicks against committed cells and withdraws cached pictures on edits" {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let root = "show.freemix"

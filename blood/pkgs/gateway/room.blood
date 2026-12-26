@@ -483,7 +483,11 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
     let level = ""
     let payload: Option<freemix.protocol.CommandPayload> = .None
     let reply = RoomReply { ok: false }
-    if op == "recall" {
+    // The others say what they want, whatever the show is.
+    let reads = !(op is "recall" | "gain" | "mute" | "solo") && !op.starts_with("cue-")
+    if reads && freemix.ingress.Authority.waiting() is .Some(mark) && !freemix.ingress.Authority.settled(mark, true) {
+        reply = room_refused(.Unavailable { detail: "" })
+    } else if op == "recall" {
         reply = room_recall(session.token, form)
         room.with { mut desk => desk.crew.clear() }
     } else if op.starts_with("cue-") {

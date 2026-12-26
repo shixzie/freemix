@@ -705,3 +705,43 @@ priv layer RolePolicy.TokenTable: RolePolicy {
         test_role_grant(token)
     }
 }
+
+priv fn ua_count() -> std.sync.Mutex<u64> { std.sync.Mutex.new(0u64) }
+
+/// Takes every command at once and answers it when it was asked for the third time.
+priv layer ThirdTime: freemix.ingress.Authority needs { freemix.ingress.Authority } {
+    let asked: std.sync.Mutex<u64> = ua_count()
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        let n = asked.with { mut n => { n += 1; n } }
+        if n < 3 { fail freemix.ingress.AuthorityError.Pending }
+        freemix.ingress.Authority.submit(caller, cmd)?
+    }
+    ..
+}
+
+test "service gives no answer to a command that waits for the disk, then exactly one, and none to a session that left" {
+    let core = ready_core(test_config())?
+    provide { RecordingAuthority, RolePolicy.TokenTable } { provide { ThirdTime } { provide { SessionServer.MemoryWith(core) } {
+        let first = handshake_service_session("operator-token", .Operator, 1)?
+        let _ = SessionServer.take_outbound(first)
+        assert SessionServer.submit_client_line(first, test_command_line("late"), 20).outcome is .Handled
+        assert SessionServer.take_outbound(first).lines.is_empty()
+        let _ = SessionServer.tick(25)
+        assert SessionServer.take_outbound(first).lines.is_empty()
+        let _ = SessionServer.tick(30)
+        let batch = SessionServer.take_outbound(first)
+        assert batch.lines.len() == 1 && decode_command_result_line(batch.lines[0]) is .Accepted { id: "late", .. }
+        let _ = SessionServer.tick(35)
+        assert SessionServer.take_outbound(first).lines.is_empty()
+    } } }
+}
+
+test "a full journal queue is refused with its own code and words, for a repeat" {
+    let refused = authority_error_result("c", .Busy, 7)
+    let told = match refused {
+        .Rejected { code, message, current_revision, retryable, .. } =>
+            code == "journal_busy" && message.starts_with("the journal is busy") && current_revision == 7 && retryable,
+        _ => false,
+    }
+    assert told
+}

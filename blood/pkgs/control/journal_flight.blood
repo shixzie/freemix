@@ -1,0 +1,246 @@
+namespace freemix.control
+
+// A command whose record the disk has not taken yet (`ProjectPersistence.Behind`). The show goes on without it:
+// nothing of it is seen, published or answered before the record is on the disk. There is one flight at a time.
+// Its record fixes the next revision, so no other change can be made until it has landed; the show's own clocks
+// (playlist, cues, scripts, triggers) keep what is due, and commands wait in the host's queue.
+
+pub struct JournalFlight {
+    priv cmd: Submission
+    priv plan: ControlCommandPlan
+    priv now_ms: u64
+    priv draft: PlanDraft
+    priv sender: Option<PlanSender> = .None
+}
+
+/// Whose rights the scripts have that an accepted command started.
+priv struct PlanSender {
+    web: bool
+    capabilities: freemix.script.CapabilitySet
+    asker: str
+}
+
+pub struct JournalLanding {
+    priv key: str
+    priv result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>
+}
+
+/// Several commands that the writer gets at once while they are put together: the show and the project as the ones
+/// before would leave them. Nobody sees it. `inside` while a command is prepared on it; what is kept here then is the real show.
+priv struct ShowAhead {
+    engine: freemix.command.CommandState<freemix.engine.ShowState, Vec<freemix.engine.EngineOutcome>>
+    project: freemix.model.Project
+    inside: bool = false
+    steps: Vec<freemix.persistence.ProjectStep> = []
+    flights: Vec<JournalFlight> = []
+}
+
+/// More than ask for one: a script part, a trigger, two feeds and the first commands of the host's queue.
+priv const KEPT_LANDINGS: u64 = 16
+
+/// What all appends of one frame together may hold the show's thread: a quarter of the frame. It is
+/// enough for a good disk, on which a command is still in the very next picture.
+pub fn journal_budget_ns(rate: freemix.types.FrameRate) -> i64 {
+    if rate.num == 0 { return 0 }
+    (250_000_000 * rate.den / rate.num).to_i64()
+}
+
+/// No change of the project can be appended now.
+pub fn ControlCore.journal_busy(core: ControlCore) -> bool {
+    core.flight.is_some() || core.deciding.is_some() || core.publishing.is_some() || core.ahead is .Some(ahead) && !ahead.inside
+}
+
+/// Whether the append under way is the one of this command.
+pub fn ControlCore.in_flight(core: ControlCore, key: str) -> bool {
+    core.flight is .Some(flight) && flight.cmd.idempotency_key == key ||
+        core.followers.any { row => row.cmd.idempotency_key == key } ||
+        core.ahead is .Some(ahead) && ahead.flights.any { row => row.cmd.idempotency_key == key }
+}
+
+/// Starts to put commands together for one job of the writer. False if the journal cannot take any now.
+/// Between this and `end_together` the host sends each of them in `ahead_turn`.
+pub fn ControlCore.begin_together(mut core: ControlCore) -> bool {
+    if core.bundle_root.is_none() || core.journal_busy() || core.append_uncertain() || core.pending_manifest_sync { return false }
+    core.ahead = .Some(ShowAhead { engine: core.engine.clone(), project: core.project_template.clone() })
+    true
+}
+
+/// Changes the real show for the one ahead, and back at the second call. The host keeps the authority to itself from one to the other.
+pub fn ControlCore.ahead_turn(mut core: ControlCore) {
+    let .Some(taken) = core.ahead.take() else { return }
+    let ahead = move taken
+    let engine = core.engine.clone()
+    let project = core.project_template.clone()
+    core.engine = ahead.engine.clone()
+    core.project_template = ahead.project.clone()
+    ahead.engine = move engine
+    ahead.project = move project
+    ahead.inside = !ahead.inside
+    core.ahead = .Some(move ahead)
+}
+
+/// A prepared command joins the others. The next one is prepared on the show that it leaves.
+priv fn join_ahead(mut core: ControlCore, cmd: Submission, plan: ControlCommandPlan, now_ms: u64, move draft: PlanDraft) {
+    let .Some(taken) = core.ahead.take() else { return }
+    let ahead = move taken
+    if (try freemix.engine.commit(mut core.engine, draft.prepared.clone())).is_ok() {
+        core.project_template = draft.project.clone()
+        ahead.steps.push(freemix.persistence.ProjectStep { base_revision: draft.revision - 1, key: cmd.idempotency_key.clone(), command_id: cmd.id.clone(),
+            payload: draft.audit.clone(), target_frame: if draft.group.is_empty() { draft.target_frame } else { 0 }, next: draft.project.clone(), outputs: draft.group.clone() })
+        ahead.flights.push(JournalFlight { cmd: cmd.clone(), plan: plan.clone(), now_ms, draft: move draft })
+    }
+    core.ahead = .Some(move ahead)
+}
+
+/// Gives the writer what was put together.
+pub fn ControlCore.end_together(mut core: ControlCore) needs { freemix.persistence.ProjectPersistence } {
+    let .Some(taken) = core.ahead.take() else { return }
+    let ahead = move taken
+    let .Some(root) = core.bundle_root.clone() else { return }
+    if ahead.flights.is_empty() { return }
+    core.flight = ahead.flights.try_remove(0)
+    core.followers = ahead.flights.clone()
+    match (try freemix.persistence.ProjectPersistence.append_projects(root, core.project_template, ahead.steps)) {
+        .Ok(run) => land_append(mut core, .Ok(.Ran(run.clone()))),
+        .Err(.Pending) => (),
+        .Err(why) => land_append(mut core, .Err(why.clone())),
+    }
+}
+
+/// Whether the disk has the command with this key, or may have it.
+pub fn ControlCore.knows(core: ControlCore, key: str) -> bool {
+    core.in_flight(key) || core.landings.any { row => row.key == key } || core.uncertain_keys.contains(key) || core.receipt_exists(key)
+}
+
+/// An append under way that changes the show or records an order, and how many have ended.
+pub fn ControlCore.append_under_way(core: ControlCore) -> bool { core.flight.is_some() || core.deciding.is_some() }
+pub fn ControlCore.appends_ended(core: ControlCore) -> u64 { core.appends }
+
+pub fn ControlCore.take_landing(mut core: ControlCore, key: str) -> Option<JournalLanding> {
+    for i in 0..core.landings.len() {
+        if core.landings[i].key == key { return core.landings.try_remove(i) }
+    }
+    .None
+}
+
+/// The caller's rights go to the scripts that the command starts when it lands.
+priv fn flight_of(mut core: ControlCore, key: str, sender: PlanSender) {
+    if core.ahead.take() is .Some(taken) {
+        let ahead = move taken
+        for row in mut ahead.flights {
+            if row.cmd.idempotency_key == key { row.sender = .Some(sender.clone()) }
+        }
+        core.ahead = .Some(move ahead)
+        return
+    }
+    if !core.in_flight(key) { return }
+    let .Some(flight) = core.flight.take() else { return }
+    let owned = move flight
+    owned.sender = .Some(sender.clone())
+    core.flight = .Some(move owned)
+}
+
+/// Whether someone who gets only one answer may still hold the show for the disk.
+pub fn ControlCore.may_hold(core: ControlCore) -> bool { !core.hold_spent }
+
+/// Nobody else holds the show before the journal's writer has finished something.
+pub fn ControlCore.spend_hold(mut core: ControlCore) { core.hold_spent = true }
+
+/// Takes over what the journal's writer has finished, waiting for the first of it for at most `wait_ns`; to the end if that is `MAX`.
+pub fn ControlCore.land_journal(mut core: ControlCore, wait_ns: i64) needs { freemix.persistence.ProjectPersistence } {
+    let wait = wait_ns
+    while freemix.persistence.ProjectPersistence.landed(wait) is .Some(done) {
+        if wait != std.i64.MAX { wait = 0 }
+        core.hold_spent = false
+        match done.kind {
+            .Append => land_append(mut core, done.result),
+            .Checkpoint => checkpoint_ended(mut core, if done.result is .Err(why) { .Some(why.message()) } else { .None }),
+            .Publish => if core.publishing.take() is .Some(stage) {
+                let good = done.result.is_ok()
+                if good { core.adopt_idle(stage) }
+                core.published = .Some(good)
+            },
+            .Other => (),
+        }
+    }
+}
+
+priv fn land_append(mut core: ControlCore, result: Result<freemix.persistence.JournalYield, freemix.persistence.PersistenceError>)
+    needs { freemix.persistence.ProjectPersistence } {
+    core.appends += 1
+    if core.deciding.take() is .Some(decision) {
+        land_decision(mut core, decision, result)
+        return
+    }
+    let .Some(first) = core.flight.take() else { return }
+    let .Some(root) = core.bundle_root.clone() else { return }
+    let flights: Vec<JournalFlight> = [first.clone()]
+    for row in core.followers { flights.push(row.clone()) }
+    core.followers = []
+    let run = match result {
+        .Ok(.Wrote(record)) => freemix.persistence.ProjectRun { records: [record.clone()] },
+        .Ok(.Ran(run)) => run.clone(),
+        .Ok(_) => freemix.persistence.ProjectRun { failure: .Some(.Io { path: "journal", detail: "the journal's writer answered another job" }) },
+        .Err(error) => freemix.persistence.ProjectRun { failure: .Some(error.clone()) },
+    }
+    for i in 0..run.records.len() {
+        let answer = land_flight(mut core, root, flights[i], run.records[i], i + 1 == run.records.len())
+        core.keep_landing(flights[i].cmd.idempotency_key, .Ok(answer))
+    }
+    let .Some(error) = run.failure else { return }
+    if run.records.len() >= flights.len() { return }
+    let left: Vec<str> = []
+    for i in run.records.len()..flights.len() { left.push(flights[i].cmd.idempotency_key.clone()) }
+    // The writer says that it tried only the first of these. If it says nothing, any of them can be on the disk.
+    let tried: Vec<str> = [left[0].clone()]
+    let doubted = if result is .Ok(.Ran(_)) { tried.clone() } else { move left }
+    let told = append_failure(mut core, root, doubted, error)
+    if !(told is .OutcomeUnknown { .. }) { doubted = move tried }
+    for key in doubted { core.keep_landing(key, .Err(told.clone())) }
+    // The journal never saw the others: whoever sent them finds them free and sends them again.
+}
+
+priv fn ControlCore.keep_landing(mut core: ControlCore, key: str, move result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) {
+    if core.landings.len() >= KEPT_LANDINGS { let _ = core.landings.try_remove(0) }
+    core.landings.push(JournalLanding { key: key.clone(), result: move result })
+}
+
+/// The disk has this one. `last` if it has nothing after it.
+priv fn land_flight(mut core: ControlCore, root: str, flight: JournalFlight, record: freemix.persistence.JournalMutation, last: bool)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } {
+    let now = core.now_ms
+    // The show went on while the disk was busy. Make the same command again on the show as it is, for the frame
+    // it was sent at. The disk has it, so a refusal now cannot undo it: then the first draft stands.
+    let again = draft_plan(mut core, flight.cmd, flight.plan, flight.now_ms)
+    core.now_ms = now
+    keep_append(mut core, root, flight.draft.project, record, now, last)
+    let draft = match again { .Ok(fresh) => move fresh, .Err(_) => flight.draft.clone() }
+    let answer = publish_plan(mut core, flight.cmd, flight.plan, move draft, now)
+    if answer is .Accepted { .. } && flight.sender is .Some(sender) { grant_to_sender(mut core, sender) }
+    answer
+}
+
+/// A checkpoint covers the commits up to its start. Later ones count towards the next.
+priv fn checkpoint_ended(mut core: ControlCore, error: Option<str>) {
+    let covered = core.compacting.take() ?? core.commits_since_checkpoint
+    if error.is_none() {
+        core.commits_since_checkpoint = core.commits_since_checkpoint.saturating_sub(covered)
+        core.last_checkpoint_ms = core.now_ms
+    }
+    core.checkpoint_error = error.clone()
+}
+
+/// `ProjectPersistence.checkpoint` to its end.
+priv fn checkpoint_now(root: str, project: freemix.model.Project, sequence: u64)
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.persistence.PersistenceError } {
+    match (try freemix.persistence.ProjectPersistence.checkpoint(root, project, sequence)) {
+        .Ok(_) => (),
+        .Err(.Pending) => if freemix.persistence.ProjectPersistence.landed(std.i64.MAX) is .Some(done) {
+            if done.result is .Err(why) { fail why.clone() }
+        },
+        .Err(why) => fail why,
+    }
+}
+
+/// How the idle checkpoint ended whose `publish_idle` failed with `.Pending`.
+pub fn ControlCore.idle_outcome(mut core: ControlCore) -> Option<bool> { core.published.take() }

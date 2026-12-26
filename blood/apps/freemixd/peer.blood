@@ -1,52 +1,74 @@
 namespace freemixd_main
 
-priv fn submit_peer(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>,
-    caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, original: Option<str>,
-    lut: Option<freemix.control.LutFileAnswer> = .None)
-    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk, ZoneFiles }
+/// One command to its end: the authority's answer, and then what the media have to do for it.
+/// `.Pending` while the disk is at it or at an earlier one. Then run the same call again.
+/// `ahead`: only prepared, on the show that those before it will leave. See `ControlCore.begin_together`.
+priv fn run_peer(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>, mut call: PeerCall, ahead: bool = false)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk }
     fails { freemix.ingress.AuthorityError } {
-    let scoped = freemix.control.peer_command(caller, cmd, original)
-    let zones = read_clock_zones(caller, cmd)
-    state.with { mut core =>
-        let now = core.now_ms
-        let before = core.revision()
+    let done = state.with { mut core =>
+        if ahead { core.ahead_turn() }
+        let result = try run_peer_on(mut core, media, mut call)
+        if ahead { core.ahead_turn() }
+        result
+    }
+    done?
+}
+
+priv fn run_peer_on(mut core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, mut call: PeerCall)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk }
+    fails { freemix.ingress.AuthorityError } {
+    let caller = call.caller
+    let cmd = call.command.clone()
+    let scoped = call.scoped.clone()
+    let started = call.before
+    let now = core.now_ms
+    // The show may have it already: checked once, before it was sent to the disk.
+    if started.is_none() {
         if peer_page(media, core, caller, cmd, false) is .Some(answer) { return answer }
         if check_processor_edit(media, core, caller, cmd) is .Some(answer) { return answer }
-        let generation = freemix.engine.authority_show_view(core.engine).input_generation
-        core.offer_clock_zones(zones)
-        core.offer_lut_file(lut)
-        let submitted = try freemix.control.control_submit_at(mut core, caller, scoped, now)
-        core.offer_clock_zones([])
-        core.offer_lut_file(.None)
-        let result = submitted?
-        let reply = freemix.control.peer_reply(cmd.id, scoped.id, result, core.revision())
-        if core.revision() != before {
-            if cmd.payload is .Plugins { .. } | .Dsp { .. } | .Undo { .. } | .Redo { .. } {
-                media.with { mut live => live.rebuild_audio = true }
+    }
+    let (before, generation) = started ?? (core.revision(), freemix.engine.authority_show_view(core.engine).input_generation)
+    core.offer_clock_zones(call.zones)
+    core.offer_lut_file(call.lut)
+    let submitted = try freemix.control.control_submit_at(mut core, caller, scoped, now)
+    if submitted is .Err(.Pending) && core.in_flight(scoped.idempotency_key) { call.before = .Some((before, generation)) }
+    core.offer_clock_zones([])
+    core.offer_lut_file(.None)
+    let result = submitted?
+    let reply = freemix.control.peer_reply(cmd.id, scoped.id, result, core.revision())
+    if core.revision() != before && (started.is_none() || reply is .Accepted { .. }) {
+        carry_out_peer(media, mut core, cmd, generation, now)
+    }
+    move reply
+}
+
+/// What the media have to do for a command that has changed the show. `generation` is the inputs' before it.
+priv fn carry_out_peer(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore, cmd: freemix.protocol.CommandMessage,
+    generation: u64, now: u64) needs { MediaDriver, freemix.ptz.PtzDesk } {
+    if cmd.payload is .Plugins { .. } | .Dsp { .. } | .Undo { .. } | .Redo { .. } {
+        media.with { mut live => live.rebuild_audio = true }
+    }
+    let changed = generation != freemix.engine.authority_show_view(core.engine).input_generation
+    // An edit can retire a camera between two video frames. Stop it
+    // before acquisition work on the replacement can begin.
+    if changed || cmd.payload is .Inputs { .. } | .Undo { .. } | .Redo { .. } { ptz_bind_show(core, now) }
+    if changed { update_inputs(media, mut core) }
+    if changed || cmd.payload is .Inputs { .. } | .Undo { .. } | .Redo { .. } { update_holds(media, core) }
+    // A generator or resident clip may fire on the very next command.
+    if changed || cmd.payload is .Bank { operation: .ConfigureStinger { .. } } | .Undo { .. } | .Redo { .. } {
+        media.with { mut live =>
+            if cmd.payload is .Bank { operation: .ConfigureStinger { media_input, preload: true, .. } } {
+                retry_stinger(mut live.stingers, media_input.value)
+                retry_sting_image(mut live.sting_images, mut live.stingers, media_input.value)
             }
-            let changed = generation != freemix.engine.authority_show_view(core.engine).input_generation
-            // An edit can retire a camera between two video frames. Stop it
-            // before acquisition work on the replacement can begin.
-            if changed || cmd.payload is .Inputs { .. } | .Undo { .. } | .Redo { .. } { ptz_bind_show(core, now) }
-            if changed { update_inputs(media, mut core) }
-            if changed || cmd.payload is .Inputs { .. } | .Undo { .. } | .Redo { .. } { update_holds(media, core) }
-            // A generator or resident clip may fire on the very next command.
-            if changed || cmd.payload is .Bank { operation: .ConfigureStinger { .. } } | .Undo { .. } | .Redo { .. } {
-                media.with { mut live =>
-                    if cmd.payload is .Bank { operation: .ConfigureStinger { media_input, preload: true, .. } } {
-                        retry_stinger(mut live.stingers, media_input.value)
-                        retry_sting_image(mut live.sting_images, mut live.stingers, media_input.value)
-                    }
-                    settle_cached_stingers(mut core, live)
-                }
-            }
-            // Publish changes before the next socket poll, but never replay a
-            // side effect when an old receipt is read on a new connection.
-            if cmd.payload is .LiveLanSet { .. } | .Undo { .. } | .Redo { .. } { refresh_access(media, core) }
-            if cmd.payload is .SetDisplayOutput { .. } | .ClearDisplayOutput { .. } | .Undo { .. } | .Redo { .. } {
-                media.with { mut live => MediaDriver.display_change(mut live, core.project_template) }
-            }
+            settle_cached_stingers(mut core, live)
         }
-        move reply
+    }
+    // Publish changes before the next socket poll, but never replay a
+    // side effect when an old receipt is read on a new connection.
+    if cmd.payload is .LiveLanSet { .. } | .Undo { .. } | .Redo { .. } { refresh_access(media, core) }
+    if cmd.payload is .SetDisplayOutput { .. } | .ClearDisplayOutput { .. } | .Undo { .. } | .Redo { .. } {
+        media.with { mut live => MediaDriver.display_change(mut live, core.project_template) }
     }
 }

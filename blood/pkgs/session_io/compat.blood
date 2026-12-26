@@ -39,7 +39,17 @@ priv fn desk_state(mut desk: VmixDesk, caller: freemix.ingress.CallerContext, sn
 /// The authority has the last word on every role. With `also`, a function that
 /// `caller` may not carry out is asked for once more as that second caller.
 /// The keys in the journal begin with the principal, which tells the two apart.
+/// It is decided on the show with all that was taken before it, or not at all.
 priv fn execute_function(caller: freemix.ingress.CallerContext, also: Option<freemix.ingress.CallerContext>,
+    snapshot: freemix.protocol.SnapshotMessage, state: freemix.api.VmixCompatState, call: freemix.api.VmixCall, mut desk: VmixDesk,
+    mut sequence: u64, now: u64) -> Result<(), str> needs { freemix.api.VmixHost } {
+    let later = freemix.api.vmix_show_now(call.op) catch { why => return .Err(why.message()) }
+    let .Some(fresh) = later else { return run_as(caller, also, snapshot, state, call, mut desk, mut sequence, now) }
+    let shown = desk.state(caller, also, fresh, false)
+    run_as(caller, also, fresh, shown, call, mut desk, mut sequence, now)
+}
+
+priv fn run_as(caller: freemix.ingress.CallerContext, also: Option<freemix.ingress.CallerContext>,
     snapshot: freemix.protocol.SnapshotMessage, state: freemix.api.VmixCompatState, call: freemix.api.VmixCall, mut desk: VmixDesk,
     mut sequence: u64, now: u64) -> Result<(), str> needs { freemix.api.VmixHost } {
     let refusal: Option<str> = .None
@@ -48,7 +58,9 @@ priv fn execute_function(caller: freemix.ingress.CallerContext, also: Option<fre
         let asked = call.clone()
         asked.also = if acting == caller { also } else { .Some(caller) }
         // Never a second time once a part of the function is done.
-        if refusal is .Some(first) && !unchanged_since(snapshot.revision) { return .Err(first.clone()) }
+        if refusal is .Some(first) {
+            if !unchanged_since(snapshot.revision) { return .Err(first.clone()) }
+        }
         sequence += 1
         let id = "vmix-${now}-${sequence}-${snapshot.revision}"
         match (try freemix.api.vmix_execute(acting, snapshot, state, asked, id, now, mut desk.presets)) {

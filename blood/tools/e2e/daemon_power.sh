@@ -2,7 +2,8 @@
 # Cuts the power of the disk under the real daemon at random moments while real clients edit and a recorder runs, and
 # checks what is there afterwards. The disk is a block device of our own (power_disk.py) with ext4 on it, which loses,
 # reorders and tears what was not flushed. It first proves itself: a writer without fsync must lose lines on it.
-# Linux with root, FUSE and loop devices. FM_POWER_CUTS changes the number of cuts.
+# Linux with root, FUSE and loop devices. FM_POWER_CUTS changes the number of cuts, and
+# FM_POWER_DISKS="1 2" takes only these of the four disks, for a machine on which all of them need more than 15 minutes.
 . tools/e2e/lib.sh
 need python3
 need_binary freemixd

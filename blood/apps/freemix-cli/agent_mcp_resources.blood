@@ -19,7 +19,7 @@ priv const MCP_REPORTS: u64 = 16
 priv const MCP_REPORT_BYTES: u64 = 262144
 
 /// Every code an agent can be given, with what to do about it.
-priv const MCP_ERROR_CODES: [(str, str); 54] = [
+priv const MCP_ERROR_CODES: [(str, str); 55] = [
     ("outcome_unknown", "The change may or may not have been made; reason says what kept the daemon from telling, if anything did. Read the state before anything else. Never repeat it with a new retryKey."),
     ("revision_conflict", "The show changed since you read it. Read it again and plan again; currentRevision is the revision now."),
     ("conflict", "The change does not fit the current state, or its retryKey was used before with other arguments."),
@@ -45,6 +45,7 @@ priv const MCP_ERROR_CODES: [(str, str); 54] = [
     ("withheld", "The answer held protected data and was not passed on."),
     ("deadline_exceeded", "The daemon did not accept the change in time. It was not made."),
     ("resource_exhausted", "The daemon cannot take more work now."),
+    ("journal_busy", "Too many changes wait for the project's disk, so this one was not taken. Repeat it in a moment with the same retryKey."),
     ("timeout", "A read was not answered in time."),
     ("unavailable", "The daemon, or the part of it that was asked, cannot be reached."),
     ("session_limit", "The daemon has as many control sessions as it allows, or got too many new ones at once. Nothing was sent. The call already waited 30 seconds: wait again and repeat it, and use one mcp or code run for many calls instead of one agent call for each."),

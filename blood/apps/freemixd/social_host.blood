@@ -667,16 +667,21 @@ priv fn bind_social_title(core: freemix.control.ControlCore) needs { SocialDesk 
 
 /// Called on each frame with the authority lock held, after `tick_feeds`.
 /// Returns the number of title writes that did not land.
-priv fn tick_social(mut core: freemix.control.ControlCore, now_ms: u64) -> u64
+priv fn tick_social(mut core: freemix.control.ControlCore, mut held: HeldFeeds, now_ms: u64) -> u64
     needs { SocialDesk, freemix.persistence.ProjectPersistence } {
     if !SocialDesk.enabled() { return 0 }
     bind_social_title(core)
     SocialDesk.tick(now_ms)
-    let .Some(batch) = SocialDesk.ready(now_ms) else { return 0 }
+    if core.journal_busy() { return 0 }
+    let .Some(batch) = (if held.social.is_some() { held.social.take() } else { SocialDesk.ready(now_ms) }) else { return 0 }
     let outcome = if !batch.current(freemix.engine.authority_show_view(core.engine)) {
         FeedOutcome.Detached
     } else {
         let result = freemix.control.submit_feed_fields(mut core, batch.binding.input, batch.binding.generation, batch.id, batch.command)
+        if core.in_flight(freemix.control.feed_key(core, batch.binding.input, batch.id)) {
+            held.social = .Some(batch)
+            return 0
+        }
         batch.outcome(freemix.engine.authority_show_view(core.engine), result)
     }
     let settled = SocialDesk.settle(batch.id, outcome)

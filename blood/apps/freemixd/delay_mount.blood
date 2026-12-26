@@ -121,19 +121,19 @@ priv fn read_delays(media: std.sync.Mutex<MediaState>, core: freemix.control.Con
 }
 
 /// The enclosing authority lock serializes decisions and media intent.
-/// Journal writes happen without holding the frame buffers.
-priv fn submit_delay(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore,
+priv fn submit_delay(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore, desk: std.sync.Mutex<ActionDesk>,
     receipts: std.sync.Mutex<freemix.control.LiveDelayReceipts>, caller: freemix.ingress.CallerContext,
-    req: freemix.protocol.LiveDelayRequest, now_ms: u64) -> freemix.protocol.CommandResult
-    needs { freemix.auth.AuthGate, freemix.persistence.ProjectPersistence, freemix.playback.LiveClips } {
+    req: freemix.protocol.LiveDelayRequest, now_ms: u64) -> freemix.server.ReplaySubmission
+    needs { freemix.auth.AuthGate, freemix.persistence.ProjectPersistence, freemix.playback.LiveClips, GuestStudio } {
+    let key = "delay ${caller.scoped_key(req.idempotency_key)}"
+    if action_waits(desk, key) { return .Answer(action_busy(core, req.request_id)) }
     let check = receipts.with { rows => freemix.control.check_live_delay_action(core, rows, caller, req, now_ms) }
-    let ticket = match check { .Ok(value) => value, .Err(answer) => return answer }
+    let ticket = match check { .Ok(value) => value, .Err(answer) => return .Answer(answer) }
+    if !action_room(desk, key) { return .Answer(action_busy(core, req.request_id)) }
     let early = media.with { live => delay_preflight(live.delays, req.command) }
-    if early is .Some(fault) { return freemix.control.refuse_live_delay_action(core, ticket, fault) }
-    let reserved = receipts.with { mut rows =>
-        freemix.control.reserve_live_delay_action(mut core, mut rows, caller, ticket, now_ms)
+    if early is .Some(fault) { return .Answer(freemix.control.refuse_live_delay_action(core, ticket, fault)) }
+    match begin_action(media, mut core, desk, receipts, ActionRow { caller, key, action: .DelayStart { ticket, command: req.command } }, now_ms) {
+        .Some(.Result(answer)) => .Answer(answer),
+        _ => .Pending,
     }
-    let permit = match reserved { .Ok(value) => value, .Err(answer) => return answer }
-    let fault = media.with { mut live => apply_live_delay(mut live.delays, req.command) }
-    receipts.with { mut rows => freemix.control.finish_live_delay_action(mut core, mut rows, permit, fault, now_ms) }
 }

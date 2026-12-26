@@ -185,8 +185,9 @@ priv fn vmix_iso(mut job: VmixJob, want: VmixWant) needs { freemix.server.ShowHo
     let id = job.next_id()
     let request = freemix.protocol.IsoControlRequest { request_id: id.clone(), idempotency_key: id, expected_revision: .None, deadline_ms: .None, command }
     match freemix.server.ShowHost.control_iso(job.caller, request, job.now_ms) {
-        .Some(result) => job.settle(result)?,
-        .None => fail vmix_unavailable("no ISO service"),
+        .Pending => fail vmix_unavailable("outcome unknown: ${freemix.ingress.PENDING_WORDS}"),
+        .Answer(result) => job.settle(result)?,
+        .Unavailable => fail vmix_unavailable("no ISO service"),
     }
 }
 

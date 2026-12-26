@@ -112,3 +112,42 @@ test "replay: the daemon drains a disconnected operator's disk command before ch
         assert freemix.replay_io.mount_replay(c.store)?.report.recovered_frames == 12
     }
 }
+
+test "replay: a late repeat of an order that waits for a slow disk is not told that nothing happened" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live, freemix.auth.AuthGate.Memory } {
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let p = default_demo_project()?
+            p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 48 }
+            p.inputs[2].kind = .Replay
+            p.inputs[3].kind = .Replay
+            p.replay.sources = [p.inputs[0].id, p.inputs[1].id]
+            std.sys.Fs.make_dir_all("/exports")?
+            let options = replay_options("/late.freemix", "/worker", "/exports")?
+            let core = freemix.control.ControlCore.from_project(control_config_for(options, p).with_checkpoint_cadence(0, 0), p)?
+            let _ = freemix.control.save_control_project(mut core)?
+            let .Some(c) = replay_config(options, p)? else { assert false; return }
+            let session = freemix.live_replay.ReplaySession.attach(mut core, c)?
+            let live = new_media()
+            live.replay = .Some(move session)
+            provide { freemix.live_replay.ReplayDesk.Live(c.clone()) } {
+                provide { DetachedWorkers, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
+                    let op = freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role: .Operator }
+                    let mark = replay_call("in", .MarkIn)
+                    mark.deadline_ms = .Some(50)
+                    let disk = freemix.persistence.JournalWriter.new()
+                    freemix.persistence.JournalLane.begin()
+                    assert freemix.server.ProductionHost.command_receipt(op, mark) is .None
+                    assert freemix.server.ShowHost.execute(op, mark, 1) is .Pending
+                    // The server asks this for a command that comes after its deadline.
+                    assert freemix.server.ProductionHost.command_receipt(op, mark) is .Some(.Rejected { code: "outcome_unknown", retryable: true, .. })
+                    assert disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                    assert freemix.server.ShowHost.completed(60).is_empty()
+                    assert freemix.server.ProductionHost.command_receipt(op, mark) is .Some(.Rejected { code: known, .. }) && known != "deadline_exceeded"
+                    freemix.persistence.JournalLane.close()
+                    freemix.persistence.JournalLane.end()
+                }
+            }
+        }
+    }
+}

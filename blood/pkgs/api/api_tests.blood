@@ -659,3 +659,8 @@ test "ControlApi rejects invalid input ids and malformed JSON bodies" {
         assert AuthorityProbe.commands().len() == 0u64
     }
 }
+
+test "a full journal queue is told apart over HTTP" {
+    let error = api_error_from_authority(.Busy)
+    assert http.Status.status(error) == 503u16 && ApiError.message(error).starts_with("journal_busy: the journal is busy")
+}

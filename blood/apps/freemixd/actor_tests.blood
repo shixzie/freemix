@@ -114,7 +114,7 @@ test "actor: the vMix, OSC and surface entry points are automation in the journa
                 }
                 let at = freemix.ingress.Authority.snapshot()?.revision
                 assert osc_fire(OscTrigger { name: "cut-to", request: "a", revision: at, selected: .None, sequence: .None }) == .Accepted
-                assert surface_submit(freemix.automation.SurfaceOrder { device: 1, operator: true, command: .Shortcut { shortcut: 1 } }, "surface:1:1", .None).is_some()
+                assert surface_submit(freemix.automation.SurfaceOrder { device: 1, operator: true, command: .Shortcut { shortcut: 1 } }, "surface:1:1", .None).is_ok()
             }
         }
         let seen: Vec<str> = []

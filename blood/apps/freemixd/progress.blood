@@ -81,6 +81,8 @@ priv fn publish_if_ready(wait: bool) needs { ProgressQueue, DaemonMaintenance } 
             let result: CheckpointResult = match (try DaemonMaintenance.publish_idle(stage)) {
                 .Ok(true) => .Installed,
                 .Ok(false) => .Stale,
+                // The disk is slow. `journal_turn` has the answer.
+                .Err(.Pending) => return,
                 .Err(_) => .Failed,
             }
             ProgressQueue.answer(result)

@@ -1,0 +1,35 @@
+namespace freemix.server
+
+/// A command that the authority took while the project's disk was busy. Its session gets the
+/// answer when there is one, and none before: an answer says that the disk has it.
+@derive(Eq, Show)
+pub struct UnansweredCommand {
+    pub caller: freemix.ingress.CallerContext
+    pub command: freemix.protocol.CommandMessage
+    /// Its answer must be about this very command, not about another use of the key.
+    pub authoring: bool
+}
+
+/// Asks again for the oldest ones. The authority answers in the order in which it took them.
+priv fn answer_later(mut core: ServerCore, now_ms: u64) needs { freemix.ingress.Authority } {
+    while !core.unanswered.is_empty() {
+        let item = core.unanswered[0].clone()
+        let answer: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> =
+            try freemix.ingress.Authority.submit(item.caller, item.command)
+        if answer is .Err(.Pending) { return }
+        let _ = core.unanswered.try_remove(0)
+        let .Some(index) = find_session_index(core, item.caller.session_id) else { continue }
+        if !core.sessions[index].state.accepts_commands() || core.sessions[index].caller != .Some(item.caller) { continue }
+        let result = match answer {
+            .Ok(found) => if item.authoring && !result_answers(found, item.command.id) {
+                foreign_authoring_result(item.command.id, core.sessions[index].current_revision)
+            } else { found.clone() },
+            .Err(error) => {
+                core.metrics.authority_submit_errors_total = core.metrics.authority_submit_errors_total.saturating_add(1)
+                authority_error_result(item.command.id, error, core.sessions[index].current_revision)
+            },
+        }
+        note_result_revision(mut core, index, result)
+        let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+    }
+}

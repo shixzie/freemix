@@ -3,8 +3,7 @@
 # The correctness of scripts is in wasm_daemon.sh. This one is judged by the clock, so it asks for an optimised freemixd and a
 # machine with nothing else to do (FM_ALONE=1 where the job server knows it). Without either it judges nothing: it prints
 # NO VERDICT with the reason and ends with 75.
-# Late frames fail, with one allowance: those that the project's journal causes by waiting for the disk on the show thread (RC-012); the last
-# line counts them. The allowance goes when the journal's writes leave the show thread, in that landing or the one after.
+# A late frame fails, whatever caused it.
 # Needs freemixd and freemix-cli built in this slot.
 . tools/e2e/lib.sh
 . tools/e2e/wasm_tools.sh

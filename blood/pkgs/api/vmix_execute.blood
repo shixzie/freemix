@@ -6,6 +6,16 @@ pub fn vmix_main_recorder() -> freemix.protocol.WireRecorderSlot {
     freemix.protocol.WireRecorderSlot { value: 1 }
 }
 
+/// The show with all that was taken before this call, when something of that was still waiting for the disk. A function
+/// looks at the show first, also one that sets a value: it leaves out what is so already. So it is decided on this, or it
+/// is refused before anything of it is done.
+pub fn vmix_show_now(op: VmixOp) -> Option<freemix.protocol.SnapshotMessage> needs { freemix.ingress.Authority } fails { ApiError } {
+    if !op.reads_show() { return .None }
+    let .Some(mark) = freemix.ingress.Authority.waiting() else { return .None }
+    if !freemix.ingress.Authority.settled(mark, true) { fail api_error_from_authority(.Busy) }
+    .Some(authority_snapshot()?)
+}
+
 pub fn submit_api_command(
     caller: freemix.ingress.CallerContext,
     payload: freemix.protocol.CommandPayload,
@@ -21,7 +31,7 @@ pub fn submit_api_command(
         payload: payload.clone(),
     }
     let result = try {
-        freemix.ingress.Authority.submit(caller, command)?
+        freemix.ingress.submit_now(caller, command)?
     } catch {
         error => fail api_error_from_authority(error)
     }

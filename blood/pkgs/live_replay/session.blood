@@ -16,9 +16,21 @@ pub struct ReplaySession {
 }
 
 priv struct PendingAction {
-    ticket: u64
     caller: freemix.ingress.CallerContext
-    permit: freemix.control.ReplayPermit
+    cmd: freemix.protocol.CommandMessage
+    stage: ActionStage
+    /// The end of the recording when the command came. A mark that had to wait for the disk is made there.
+    edge_ns: Option<i64>
+}
+
+priv enum ActionStage {
+    /// A change of the project, which the project's own journal has not taken yet.
+    Edit
+    /// Its reservation is not on the disk yet, and nothing is done.
+    Reserve
+    Work { ticket: u64, permit: freemix.control.ReplayPermit }
+    /// Done or refused, and that is not on the disk yet.
+    Close { permit: freemix.control.ReplayPermit, failure: Option<str>, why: str }
 }
 
 @derive(Eq)
@@ -109,17 +121,42 @@ pub fn ReplaySession.waiting(s: ReplaySession) -> u64 { s.pending.len() }
 
 pub fn ReplaySession.recording_pending(s: ReplaySession) -> bool { s.failed || s.changing.is_some() }
 
-priv fn busy(core: freemix.control.ControlCore, id: str, reason: str) -> freemix.server.ReplaySubmission {
-    .Answer(.Rejected {
+priv fn busy(core: freemix.control.ControlCore, id: str, reason: str) -> freemix.server.ReplaySubmission { .Answer(busy_result(core, id, reason)) }
+
+priv fn busy_result(core: freemix.control.ControlCore, id: str, reason: str) -> freemix.protocol.CommandResult {
+    .Rejected {
         id: id.clone(), code: "unavailable", message: reason.clone(), fields: [freemix.protocol.FieldIssue.new("replay", "replay_busy", reason)],
         current_revision: core.revision(), retryable: true, reason: .Some(.Unavailable),
-    })
+    }
 }
 
-priv fn enqueue_action(w: ReplayWiring, cmd: freemix.protocol.CommandMessage) -> u64
+/// Whether an order with this key has not reached the disk yet, so that no receipt tells of it.
+pub fn ReplaySession.unfinished(s: ReplaySession, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> bool {
+    let key = caller.scoped_key(cmd.idempotency_key)
+    s.pending.any { p => p.stage is .Reserve | .Edit && p.caller.scoped_key(p.cmd.idempotency_key) == key }
+}
+
+/// Whether any order waits for the disk before it is done.
+pub fn ReplaySession.waits_for_disk(s: ReplaySession) -> bool { s.pending.any { p => p.stage is .Reserve | .Edit } }
+
+/// None while the disk is at it or at something earlier: call again.
+priv fn submit_edit(mut core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64)
+    -> Option<freemix.protocol.CommandResult> needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let scoped = freemix.control.peer_command(caller, cmd)
+    match (try freemix.control.control_submit_at(mut core, caller, scoped, now_ms)) {
+        .Ok(result) => .Some(freemix.control.peer_reply(cmd.id, scoped.id, result, core.revision())),
+        .Err(.Pending) => {
+            if !core.in_flight(scoped.idempotency_key) { core.want_journal_turn() }
+            .None
+        },
+        .Err(_) => .Some(busy_result(core, cmd.id, "cannot save the replay change")),
+    }
+}
+
+priv fn enqueue_action(w: ReplayWiring, cmd: freemix.protocol.CommandMessage, edge_ns: Option<i64>) -> u64
     needs { ReplayDesk } fails { LiveReplayError } {
     match cmd.payload {
-        .Replay { operation } => submit_replay(w, operation)?,
+        .Replay { operation } => submit_replay(w, operation, edge_ns)?,
         .Reel { operation } => submit_reel(w, operation)?,
         _ => fail LiveReplayError.Refused { code: "invalid_value", detail: "not a replay command" },
     }
@@ -132,52 +169,90 @@ pub fn ReplaySession.execute(mut s: ReplaySession, mut core: freemix.control.Con
     -> freemix.server.ReplaySubmission needs { ReplayDesk, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     if s.server != core.server { return .Unavailable }
     if cmd.payload is .Replay { operation: .Configure { .. } | .Return { .. } } {
-        let scoped = freemix.control.peer_command(caller, cmd)
+        if s.unfinished(caller, cmd) { return busy(core, cmd.id, "this change still waits for the project's disk") }
+        if s.pending.len() >= REPLAY_MAX_REPLIES / 2 { return busy(core, cmd.id, "replay is busy") }
         let before = core.revision()
-        let result = freemix.control.control_submit_at(mut core, caller, scoped, now_ms) catch {
-            _ => return busy(core, cmd.id, "cannot save the replay change")
+        let .Some(result) = submit_edit(mut core, caller, cmd, now_ms) else {
+            s.pending.push(PendingAction { caller, cmd: cmd.clone(), stage: .Edit, edge_ns: .None })
+            return .Pending
         }
         if core.revision() != before {
             let _ = s.reconcile(freemix.engine.authority_show_view(core.engine), now_ms)
         }
-        return .Answer(freemix.control.peer_reply(cmd.id, scoped.id, result, core.revision()))
+        return .Answer(result)
     }
     if !(cmd.payload is .Replay { .. } | .Reel { .. }) { return .Unavailable }
     if s.pending.len() >= REPLAY_MAX_REPLIES / 2 { return busy(core, cmd.id, "replay is busy") }
     if !s.reconcile(freemix.engine.authority_show_view(core.engine), now_ms) {
         return busy(core, cmd.id, "waiting for replay recording settings")
     }
-    let permit = match freemix.control.reserve_replay_action(mut core, caller, cmd, now_ms) {
-        .Ok(p) => p,
-        .Err(result) => return .Answer(result),
+    if s.unfinished(caller, cmd) { return .Answer(freemix.control.unfinished_replay_action(core, cmd.id)) }
+    let p = PendingAction { caller, cmd: cmd.clone(), stage: .Reserve, edge_ns: .None }
+    match freemix.control.start_replay_action(mut core, caller, cmd, now_ms) {
+        .Some(.Err(result)) => return .Answer(result),
+        .Some(.Ok(permit)) => if begin_work(s.wiring, mut p, permit, mut core, now_ms) is .Some(result) { return .Answer(result) },
+        .None => p.edge_ns = ReplayDesk.health().view.live_edge_ns,
     }
-    match (try enqueue_action(s.wiring, cmd)) {
+    s.pending.push(move p)
+    .Pending
+}
+
+/// The reservation is on the disk: hands the action to the worker. An answer is a refusal that is on the disk too.
+priv fn begin_work(w: ReplayWiring, mut p: PendingAction, permit: freemix.control.ReplayPermit, mut core: freemix.control.ControlCore, now_ms: u64)
+    -> Option<freemix.protocol.CommandResult> needs { ReplayDesk, freemix.persistence.ProjectPersistence } {
+    match (try enqueue_action(w, p.cmd, p.edge_ns)) {
         .Ok(ticket) => {
-            s.pending.push(PendingAction { ticket, caller, permit })
-            .Pending
+            p.stage = .Work { ticket, permit: permit.clone() }
+            .None
         },
-        .Err(e) => .Answer(freemix.control.finish_replay_action(mut core, permit, .Some(replay_error_text(e)), now_ms, replay_error_code(e))),
+        .Err(e) => close_action(mut p, permit, .Some(replay_error_text(e)), replay_error_code(e), mut core, now_ms),
+    }
+}
+
+priv fn close_action(mut p: PendingAction, permit: freemix.control.ReplayPermit, failure: Option<str>, why: str,
+    mut core: freemix.control.ControlCore, now_ms: u64) -> Option<freemix.protocol.CommandResult> needs { freemix.persistence.ProjectPersistence } {
+    let answer = freemix.control.end_replay_action(mut core, permit, failure, now_ms, why)
+    if answer.is_none() { p.stage = .Close { permit: permit.clone(), failure: failure.clone(), why: why.clone() } }
+    move answer
+}
+
+/// One step further, if the disk or the worker has finished the last one.
+priv fn advance_action(w: ReplayWiring, mut p: PendingAction, mut core: freemix.control.ControlCore, now_ms: u64)
+    -> Option<freemix.protocol.CommandResult> needs { ReplayDesk, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let stage = p.stage.clone()
+    match stage {
+        .Edit => submit_edit(mut core, p.caller, p.cmd, now_ms),
+        .Reserve => match freemix.control.start_replay_action(mut core, p.caller, p.cmd, now_ms, true) {
+            .None => .None,
+            .Some(.Err(result)) => .Some(result),
+            .Some(.Ok(permit)) => begin_work(w, mut p, permit, mut core, now_ms),
+        },
+        .Work { ticket, permit } => match ReplayDesk.answer(ticket) {
+            .Pending => .None,
+            .Done(_) => close_action(mut p, permit, .None, "", mut core, now_ms),
+            .Unknown | .Failed(.Unsaved { .. }) => .Some(freemix.control.uncertain_replay_action(core, permit)),
+            .Failed(e) => close_action(mut p, permit, .Some(replay_error_text(e)), replay_error_code(e), mut core, now_ms),
+        },
+        .Close { permit, failure, why } => freemix.control.end_replay_action(mut core, permit, failure, now_ms, why),
     }
 }
 
 /// Collect even when no clients remain. While draining, call once more after
 /// the disk worker joins and before checkpointing the project.
 pub fn ReplaySession.completed(mut s: ReplaySession, mut core: freemix.control.ControlCore, now_ms: u64)
-    -> Vec<freemix.server.ReplayReply> needs { ReplayDesk, freemix.persistence.ProjectPersistence } {
+    -> Vec<freemix.server.ReplayReply> needs { ReplayDesk, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     let replies: Vec<freemix.server.ReplayReply> = []
     if s.pending.is_empty() || s.server != core.server { return replies }
     let pending = std.mem.take(mut s.pending)
-    for p in move pending {
-        let result = match ReplayDesk.answer(p.ticket) {
-            .Pending => {
-                s.pending.push(move p)
-                continue
+    for item in move pending {
+        let p = move item
+        match advance_action(s.wiring, mut p, mut core, now_ms) {
+            .Some(result) => {
+                if p.stage is .Edit && result is .Accepted { .. } { let _ = s.reconcile(freemix.engine.authority_show_view(core.engine), now_ms) }
+                replies.push(freemix.server.ReplayReply { caller: p.caller, result })
             },
-            .Done(_) => freemix.control.finish_replay_action(mut core, p.permit, .None, now_ms),
-            .Unknown | .Failed(.Unsaved { .. }) => freemix.control.uncertain_replay_action(core, p.permit),
-            .Failed(e) => freemix.control.finish_replay_action(mut core, p.permit, .Some(replay_error_text(e)), now_ms, replay_error_code(e)),
+            .None => s.pending.push(move p),
         }
-        replies.push(freemix.server.ReplayReply { caller: p.caller, result })
     }
     move replies
 }

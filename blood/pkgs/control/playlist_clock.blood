@@ -24,6 +24,7 @@ priv fn refused_boundary(mut core: ControlCore, mut tick: freemix.engine.FrameTi
 
 priv fn commit_playlist_boundary(mut core: ControlCore, mut tick: freemix.engine.FrameTick)
     needs { freemix.persistence.ProjectPersistence } {
+    if core.journal_busy() { return }
     let frame = core.now_frame
     let due = freemix.engine.playlist_due(freemix.engine.authority_show_view(core.engine), frame)
     // A timed start that was refused, such as for a movie that is not open
@@ -62,6 +63,8 @@ priv fn commit_playlist_boundary(mut core: ControlCore, mut tick: freemix.engine
             let again = retryable || code == "conflict" || code == "resource_exhausted"
             refused_boundary(mut core, mut tick, again, message)
         }
+        // It is being saved, and the entry is on air as soon as it is.
+        .Err(.Pending) => (),
         .Err(_) => refused_boundary(mut core, mut tick, true, "playlist journal append failed"),
     }
 }

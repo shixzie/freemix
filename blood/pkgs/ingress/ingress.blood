@@ -5,6 +5,10 @@ pub enum AuthorityError {
     Unavailable { detail: str }
     /// A command's record may or may not be on the disk. Only the same key may be sent again.
     OutcomeUnknown { detail: str }
+    /// The command waits for the project's disk and will be carried out. Ask again with the same key for its answer.
+    Pending
+    /// Earlier commands wait for the project's disk. This one was not taken.
+    Busy
     Internal { detail: str }
     SessionInvalid { reason: str }
 }
@@ -62,8 +66,40 @@ pub struct EventPage {
 pub service Authority default Authority.Unavailable {
     fn handshake(caller: CallerContext, req: freemix.protocol.HandshakeRequest) -> HandshakeReply fails { AuthorityError }
     fn submit(caller: CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { AuthorityError }
+    /// For a caller who cannot come back later: waits a short while for the answer to a command that is `.Pending`.
+    fn linger(_caller: CallerContext, _cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { AuthorityError } {
+        fail AuthorityError.Pending
+    }
+    /// What was taken before now and is not in the show yet. None: the show is as it was last ordered.
+    fn waiting() -> Option<ShowMark> { .None }
+    /// Whether all that is in `mark` has ended. With `hold` it may wait a short while for that.
+    /// Whoever works a new value out of the show, as a toggle does, must have this first.
+    fn settled(_mark: ShowMark, _hold: bool) -> bool { true }
     fn snapshot() -> freemix.protocol.SnapshotMessage fails { AuthorityError }
     fn events_page(after_revision: u64, max_batches: u64) -> EventPage fails { AuthorityError }
+}
+
+/// How far the authority had taken commands, and written them, at one moment.
+@derive(Copy, Eq, Show)
+pub struct ShowMark {
+    pub commands: u64
+    pub appends: u64
+    /// Orders for recorders, live delays or replay waited as well.
+    pub orders: bool = false
+}
+
+pub const BUSY_CODE: str = "journal_busy"
+pub const BUSY_WORDS: str = "the journal is busy: earlier commands still wait for the project's disk; this one was not taken, try again in a moment"
+pub const PENDING_WORDS: str = "the project's disk is slow; what was taken may still be carried out"
+
+/// `Authority.submit` for a caller who gives one answer and cannot come back for a later one.
+pub fn submit_now(caller: CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+    needs { Authority } fails { AuthorityError } {
+    let sent = try Authority.submit(caller, cmd)
+    if !(sent is .Err(.Pending)) { return sent? }
+    let answer = try Authority.linger(caller, cmd)
+    if answer is .Err(.Pending) { fail AuthorityError.OutcomeUnknown { detail: PENDING_WORDS } }
+    answer?
 }
 
 /// Safe default when no engine is attached: refuses all calls explicitly.

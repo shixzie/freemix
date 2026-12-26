@@ -15,7 +15,7 @@ pub service ProductionHost default ProductionHost.Unavailable {
     fn delay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayStatusRequest)
         -> Option<Result<freemix.protocol.LiveDelayStatusMessage, freemix.protocol.CommandResult>>
     fn delay_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayRequest, now_ms: u64)
-        -> Option<freemix.protocol.CommandResult>
+        -> ReplaySubmission
     fn browser_pages(caller: freemix.ingress.CallerContext, request: freemix.protocol.BrowserPagesRequest)
         -> Option<Result<freemix.protocol.BrowserPagesMessage, freemix.protocol.CommandResult>>
     fn browser_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.BrowserControlRequest, now_ms: u64)
@@ -107,7 +107,7 @@ pub layer ProductionHost.Unavailable: ProductionHost {
     fn delay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayStatusRequest)
         -> Option<Result<freemix.protocol.LiveDelayStatusMessage, freemix.protocol.CommandResult>> { .None }
     fn delay_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayRequest, now_ms: u64)
-        -> Option<freemix.protocol.CommandResult> { .None }
+        -> ReplaySubmission { .Unavailable }
     fn browser_pages(caller: freemix.ingress.CallerContext, request: freemix.protocol.BrowserPagesRequest)
         -> Option<Result<freemix.protocol.BrowserPagesMessage, freemix.protocol.CommandResult>> { .None }
     fn browser_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.BrowserControlRequest, now_ms: u64)

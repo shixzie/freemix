@@ -252,6 +252,7 @@ priv fn browser_desk_reason(issue: str) -> GuideText {
         "conflict" => guide_text("The page changed first, so nothing was done. Look again.", "La página cambió antes, así que no se hizo nada. Mírala otra vez."),
         "permission_denied" => guide_text("This address is outside what was approved for the page.", "Esta dirección está fuera de lo aprobado para la página."),
         "forbidden" => guide_text("This session may not do that.", "Esta sesión no puede hacer eso."),
+        "journal_busy" => guide_text("The project's disk is busy, so nothing was done. Try again in a moment.", "El disco del proyecto está ocupado, así que no se hizo nada. Inténtalo de nuevo en un momento."),
         "resource_exhausted" => guide_text("Too many actions at once. Wait a moment.", "Demasiadas acciones a la vez. Espera un momento."),
         "unavailable" => guide_text("The page is not running.", "La página no está en marcha."),
         "input_in_use" => guide_text("The input is on air or in use. Free it before saving another address.", "La entrada está al aire o en uso. Libérala antes de guardar otra dirección."),

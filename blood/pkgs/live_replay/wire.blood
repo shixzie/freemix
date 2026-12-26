@@ -79,18 +79,19 @@ priv fn check_event_name(name: str) fails { LiveReplayError } {
 /// `replay_error_text` turns a failure into text for the client. Authorize the client first.
 ///
 /// `Configure` and `Return` are project commands owned by the authority.
-pub fn submit_replay(w: ReplayWiring, op: freemix.protocol.ReplayOperation) -> u64
+/// `edge_ns`: where the recording ended when an order for its newest part was given, if that was earlier.
+pub fn submit_replay(w: ReplayWiring, op: freemix.protocol.ReplayOperation, edge_ns: Option<i64> = .None) -> u64
     needs { ReplayDesk } fails { LiveReplayError } {
     let action: ReplayAction = match op {
         .Configure { .. } => fail LiveReplayError.Refused { code: "invalid_value", detail: "replay settings are not changed through the replay desk" },
         .Return { .. } => fail LiveReplayError.Refused { code: "invalid_value", detail: "only the server returns Program from a Replay input" },
         .MarkIn => {
             need_sources(w)?
-            .MarkLive { out: false }
+            .MarkLive { out: false, at_ns: edge_ns }
         }
         .MarkOut => {
             need_sources(w)?
-            .MarkLive { out: true }
+            .MarkLive { out: true, at_ns: edge_ns }
         }
         .CaptureMarks { name } => {
             need_sources(w)?
@@ -100,7 +101,7 @@ pub fn submit_replay(w: ReplayWiring, op: freemix.protocol.ReplayOperation) -> u
         .CaptureLast { seconds } => {
             need_sources(w)?
             if seconds != 5 && seconds != 10 && seconds != 20 { refuse("invalid_value", "only the last 5, 10 or 20 seconds can be captured")? }
-            .CaptureLast { seconds: seconds.to_u64() }
+            .CaptureLast { seconds: seconds.to_u64(), at_ns: edge_ns }
         }
         .CaptureRecorded { range, inputs, name } => {
             if name is .Some(n) { check_event_name(n)? }

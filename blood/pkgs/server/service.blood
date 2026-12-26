@@ -27,8 +27,11 @@ priv fn session_submit_line(
     state.with { mut core => dispatch_line(mut core, session_id, line, now_ms) }
 }
 
-priv fn session_tick(state: std.sync.Mutex<ServerCore>, now_ms: u64) -> TickReport {
-    state.with { mut core => tick(mut core, now_ms) }
+priv fn session_tick(state: std.sync.Mutex<ServerCore>, now_ms: u64) -> TickReport needs { freemix.ingress.Authority } {
+    state.with { mut core =>
+        answer_later(mut core, now_ms)
+        tick(mut core, now_ms)
+    }
 }
 
 priv fn session_count_of(state: std.sync.Mutex<ServerCore>) -> u64 {

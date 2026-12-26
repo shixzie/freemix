@@ -110,12 +110,13 @@ pub enum ReplayAction {
     CancelExport { job: freemix.replay.ExportJobId }
 
     /// Marks the newest time all running cameras have, whatever the decks show.
-    MarkLive { out: bool }
+    /// `at_ns` is an earlier end of the recording to use instead.
+    MarkLive { out: bool, at_ns: Option<i64> = .None }
     /// `SaveMarked` for every camera that has all of it, which then clears the marks. Without a name
     /// the event is called `Event N`.
     CaptureMarks { name: Option<str> }
     /// The same for the last seconds, called `Last N s`.
-    CaptureLast { seconds: u64 }
+    CaptureLast { seconds: u64, at_ns: Option<i64> = .None }
     RenameEvent { event: freemix.replay.EventId, name: str }
     /// Cues with an angle of the event. A linked deck keeps its own angle if the event has it.
     CueAngle { deck: freemix.replay.ReplayChannelId, event: freemix.replay.EventId, angle: Option<freemix.replay.CameraId> }

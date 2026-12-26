@@ -43,7 +43,8 @@ priv fn agent_role_error(fault: CliFailure, role: freemix.protocol.Role) -> Agen
 
 priv fn agent_refusal(code: str, reason: Option<freemix.protocol.RefusalCode>, revision: Option<u64>, retryable: bool)
     -> AgentError {
-    let kind = if reason is .Some(known) { known.token() }
+    let kind = if code == "journal_busy" { code.clone() }
+        else if reason is .Some(known) { known.token() }
         else if freemix.protocol.RefusalCode.from_token(code) is .Some(recognized) { recognized.token() }
         // The daemon knows the request and runs without what it asks for.
         else if code == "unsupported" { "unavailable" }
@@ -57,6 +58,7 @@ priv fn agent_refusal(code: str, reason: Option<freemix.protocol.RefusalCode>, r
         "invalid_command" => "Check the arguments and guards against the method schema.",
         "deadline_exceeded" => "The deadline passed before the daemon could accept the command.",
         "resource_exhausted" => "The daemon cannot accept more work right now.",
+        "journal_busy" => "Too many changes wait for the project's disk. This one was not taken. Repeat it in a moment with the same retryKey.",
         "unavailable" => "The daemon runs without the requested service, or it is not ready.",
         "unsupported_message" => "The daemon does not know this request. Both programs must be from the same release.",
         _ => "The daemon refused this request.",

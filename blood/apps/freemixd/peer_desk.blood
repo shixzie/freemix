@@ -1,0 +1,207 @@
+namespace freemixd_main
+
+// Commands that wait for the project's disk. The show's thread never waits for a slow one: a command whose
+// record is not on the disk within the time of a frame stays here with those that came after it, in their
+// order, and the show goes on. Whoever sent one asks again by its key and gets the one answer.
+
+/// More would only make each of them later. The next one is refused, with nothing written.
+priv const PEER_QUEUE: u64 = 64
+priv const PEER_ANSWERS: u64 = 128
+/// So many of them go to the journal's writer at once. It has work while the show makes its picture, and the show has no
+/// long row of them to carry out in one go.
+priv const PEER_TOGETHER: u64 = 4
+/// How long callers who cannot come back may hold the show for the disk: one of them, or several together, until
+/// the disk has finished something. Then they are told that the outcome is unknown.
+priv const PEER_LINGER_NS: i64 = 100_000_000
+
+/// As long as the show's thread would sleep between two looks at the clock.
+priv const JOURNAL_IDLE_MS: u64 = DEFAULT_TICK_MS
+/// Left free before the next frame, for the work on the last command.
+priv const JOURNAL_IDLE_GAP_MS: u64 = 3
+
+priv struct PeerCall {
+    caller: freemix.ingress.CallerContext
+    command: freemix.protocol.CommandMessage
+    /// The command as the authority knows it: its key has the caller's scope and its id tells its content.
+    scoped: freemix.protocol.CommandMessage
+    lut: Option<freemix.control.LutFileAnswer>
+    zones: Vec<freemix.control.ClockZoneAnswer>
+    /// The show before it, once its append is under way: revision and input generation.
+    before: Option<(u64, u64)> = .None
+}
+
+priv struct PeerAnswer {
+    key: str
+    result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>
+}
+
+priv struct PeerDesk {
+    waiting: Vec<PeerCall> = []
+    /// Since the start: put in the queue, and out of it again.
+    taken: u64 = 0
+    ended: u64 = 0
+    answers: Vec<PeerAnswer> = []
+}
+
+priv fn peer_desk() -> std.sync.Mutex<PeerDesk> { std.sync.Mutex.new(PeerDesk {}) }
+
+/// `result` with another command id.
+priv fn renamed_result(result: freemix.protocol.CommandResult, name: str) -> freemix.protocol.CommandResult {
+    match result {
+        .Accepted { revision, scheduled_frame, outputs, .. } => .Accepted { id: name.clone(), revision, scheduled_frame, outputs: outputs.clone() },
+        .Rejected { code, message, fields, current_revision, retryable, reason, .. } => .Rejected { id: name.clone(), code: code.clone(),
+            message: message.clone(), fields: fields.clone(), current_revision, retryable, reason },
+    }
+}
+
+priv fn PeerDesk.take(mut desk: PeerDesk, key: str) -> Option<PeerAnswer> {
+    for i in 0..desk.answers.len() {
+        if desk.answers[i].key == key { return desk.answers.try_remove(i) }
+    }
+    .None
+}
+
+priv fn PeerDesk.waits(desk: PeerDesk, key: str) -> bool { desk.waiting.any { call => call.scoped.idempotency_key == key } }
+
+/// Whether the command with this key has been taken and has no answer yet.
+priv fn peer_waits(desk: std.sync.Mutex<PeerDesk>, key: str) -> bool { desk.with { d => d.waits(key) } }
+
+priv fn submit_peer(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<PeerDesk>,
+    caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, original: Option<str>,
+    lut: Option<freemix.control.LutFileAnswer> = .None)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk, ZoneFiles }
+    fails { freemix.ingress.AuthorityError } {
+    let scoped = freemix.control.peer_command(caller, cmd, original)
+    desk.with { mut d =>
+        if d.take(scoped.idempotency_key) is .Some(kept) {
+            let result = kept.result?
+            return freemix.control.peer_reply(cmd.id, scoped.id, result, state.with { core => core.revision() })
+        }
+        if d.waits(scoped.idempotency_key) { fail freemix.ingress.AuthorityError.Pending }
+        // What was accepted before needs no place in the queue.
+        let kept = state.with { core => core.receipt_exists(scoped.idempotency_key) }
+        if d.waiting.len() >= PEER_QUEUE && !kept {
+            if (state.with { core => core.knows(scoped.idempotency_key) }) { fail freemix.ingress.AuthorityError.OutcomeUnknown { detail: freemix.ingress.PENDING_WORDS } }
+            fail freemix.ingress.AuthorityError.Busy
+        }
+        let call = PeerCall { caller, command: cmd.clone(), scoped, lut: lut.clone(), zones: read_clock_zones(caller, cmd) }
+        if d.waiting.is_empty() || kept {
+            let done = try run_peer(state, media, mut call)
+            if !(done is .Err(.Pending)) { return done? }
+        }
+        d.waiting.push(move call)
+        d.taken += 1
+        fail freemix.ingress.AuthorityError.Pending
+    }
+}
+
+/// Commands that touch nothing but the project: no file, no script, no page, no order that a caller watches.
+priv fn goes_with_others(call: PeerCall) -> bool {
+    call.lut.is_none() && call.zones.is_empty() && call.command.payload is .SelectPreview { .. } | .Cut | .Fade { .. } | .Transition { .. } | .SetFadeToBlack { .. }
+        | .SetOverlay { .. } | .RenameInput { .. } | .ReorderInputs { .. } | .Mixer { .. } | .Title { .. } | .Scene { .. } | .OverlayDesk { .. }
+        | .MultiviewSet { .. } | .AudioRoute { .. }
+}
+
+/// Gives the writer the first few that wait, prepared one on the other. The first that cannot be told now what becomes
+/// of it, as one that would be refused, stays where it is with all after it, for the show as it will be.
+priv fn send_together(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>, mut d: PeerDesk)
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk } {
+    if d.waiting.len() < 2 || !goes_with_others(d.waiting[0]) || !goes_with_others(d.waiting[1]) { return }
+    // What it already knows has its answer.
+    if !(state.with { mut core => !core.knows(d.waiting[0].scoped.idempotency_key) && core.begin_together() }) { return }
+    for i in 0..std.num.min(d.waiting.len(), PEER_TOGETHER) {
+        let call = d.waiting[i].clone()
+        if !goes_with_others(call) { break }
+        let planned = try run_peer(state, media, mut call, true)
+        // Any other answer was given by the copy. The caller gets the one of the real show, when its turn comes.
+        if !(planned is .Err(.Pending)) || !(state.with { core => core.in_flight(call.scoped.idempotency_key) }) { break }
+        d.waiting[i] = move call
+    }
+    state.with { mut core => core.end_together() }
+}
+
+/// Takes over what the disk has finished, then goes on with those that waited for it.
+priv fn turn_peers(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<PeerDesk>, wait_ns: i64)
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk } {
+    state.with { mut core => core.land_journal(wait_ns) }
+    // An order for the recorders, replay or guests was waiting as well. It goes first, once.
+    if (state.with { mut core => core.take_decision_turn() }) { return }
+    desk.with { mut d =>
+        while !d.waiting.is_empty() {
+            send_together(state, media, mut d)
+            let call = d.waiting[0].clone()
+            // The journal never got to it: it starts anew.
+            if !(state.with { core => core.knows(call.scoped.idempotency_key) }) { call.before = .None }
+            let done = try run_peer(state, media, mut call)
+            if done is .Err(.Pending) {
+                d.waiting[0] = move call
+                return
+            }
+            let _ = d.waiting.try_remove(0)
+            d.ended += 1
+            if d.answers.len() >= PEER_ANSWERS { let _ = d.answers.try_remove(0) }
+            let result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> = match done {
+                .Ok(answer) => .Ok(renamed_result(answer, call.scoped.id)),
+                .Err(error) => .Err(error.clone()),
+            }
+            d.answers.push(PeerAnswer { key: call.scoped.idempotency_key.clone(), result: move result })
+        }
+    }
+}
+
+/// For those who give one answer. Nobody holds the show longer than `PEER_LINGER_NS` unless `whole`, which an
+/// import needs.
+priv fn linger_peer(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<PeerDesk>,
+    caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, original: Option<str>, whole: bool)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk, ZoneFiles, StatisticsDesk }
+    fails { freemix.ingress.AuthorityError } {
+    let from = freemix.persistence.ProjectPersistence.waited_ns()
+    if whole {
+        while (desk.with { d => !d.waiting.is_empty() }) { turn_peers(state, media, desk, std.i64.MAX) }
+    } else {
+        let key = freemix.control.peer_command(caller, cmd, original).idempotency_key
+        // Each turn waits or takes one of the queue.
+        for _ in 0..PEER_QUEUE {
+            if !(desk.with { d => d.waits(key) }) || !(state.with { core => core.may_hold() }) { break }
+            let left = PEER_LINGER_NS - (freemix.persistence.ProjectPersistence.waited_ns() - from)
+            if left <= 0 {
+                state.with { mut core => core.spend_hold() }
+                break
+            }
+            turn_peers(state, media, desk, left)
+        }
+    }
+    let sent = try submit_peer(state, media, desk, caller, cmd, original)
+    StatisticsDesk.answered((freemix.persistence.ProjectPersistence.waited_ns() - from).to_u64(), sent is .Err(.Pending))
+    sent?
+}
+
+/// What waits now. `orders`: some for the recorders, live delays or replay do as well.
+priv fn mark_peers(state: std.sync.Mutex<freemix.control.ControlCore>, desk: std.sync.Mutex<PeerDesk>, orders: bool) -> Option<freemix.ingress.ShowMark> {
+    let (taken, ended) = desk.with { d => (d.taken, d.ended) }
+    let (written, writing) = state.with { core => (core.appends_ended(), core.append_under_way()) }
+    if taken == ended && !writing && !orders { return .None }
+    .Some(freemix.ingress.ShowMark { commands: taken, appends: written + if writing { 1 } else { 0 }, orders })
+}
+
+priv fn peers_past(state: std.sync.Mutex<freemix.control.ControlCore>, desk: std.sync.Mutex<PeerDesk>, mark: freemix.ingress.ShowMark) -> bool {
+    desk.with({ d => d.ended }) >= mark.commands && state.with({ core => core.appends_ended() }) >= mark.appends
+}
+
+/// Whether everything in `mark` has ended, holding the show for it like any caller with one answer.
+priv fn settle_peers(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<PeerDesk>,
+    mark: freemix.ingress.ShowMark) -> bool
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk, StatisticsDesk } {
+    if peers_past(state, desk, mark) { return true }
+    let from = freemix.persistence.ProjectPersistence.waited_ns()
+    // Each turn waits, takes one of the queue, or lets an order go first.
+    for _ in 0..2 * PEER_QUEUE {
+        let held = freemix.persistence.ProjectPersistence.waited_ns() - from
+        let left = if state.with({ core => core.may_hold() }) { PEER_LINGER_NS - held } else { 0 }
+        if left <= 0 { state.with { mut core => core.spend_hold() } }
+        turn_peers(state, media, desk, std.num.max(left, 0))
+        if left <= 0 || peers_past(state, desk, mark) { break }
+    }
+    StatisticsDesk.answered((freemix.persistence.ProjectPersistence.waited_ns() - from).to_u64(), false)
+    peers_past(state, desk, mark)
+}

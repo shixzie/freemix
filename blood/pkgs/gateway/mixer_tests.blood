@@ -60,6 +60,10 @@ priv layer MixerFixture(config: freemix.control.ControlConfig, mode: str): freem
 
     fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
         fails { freemix.ingress.AuthorityError } { freemix.control.control_handshake(core, caller, req) }
+    fn waiting() -> Option<freemix.ingress.ShowMark> {
+        if mode == "waits" { .Some(freemix.ingress.ShowMark { commands: 1, appends: 0 }) } else { .None }
+    }
+    fn settled(_mark: freemix.ingress.ShowMark, _hold: bool) -> bool { mode != "waits" }
     fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { freemix.control.control_snapshot(core) }
     fn events_page(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
         freemix.control.control_events_page(core, after_revision, max_batches)

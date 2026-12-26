@@ -41,6 +41,8 @@ pub struct ServerCore {
     pub talk_sessions: Vec<u64> = [],
     /// Answers to desk changes that carried a retry key.
     pub desk_receipts: Vec<DeskReceipt> = [],
+    /// Commands the authority has taken and not yet answered, oldest first.
+    pub unanswered: Vec<UnansweredCommand> = [],
 }
 
 pub fn ServerCore.new(config: ServerConfig) -> ServerCore fails { ConfigError } {
@@ -780,6 +782,8 @@ pub fn fail_handshake(
     let desired = clamp_role(request.desired_role, core.sessions[index].max_role)
     let structured = match error {
         .Unavailable { detail } | .OutcomeUnknown { detail } => freemix.protocol.StructuredError.new("unavailable", detail, true),
+        .Pending => freemix.protocol.StructuredError.new("unavailable", freemix.ingress.PENDING_WORDS, true),
+        .Busy => freemix.protocol.StructuredError.new(freemix.ingress.BUSY_CODE, freemix.ingress.BUSY_WORDS, true),
         .Internal { detail } => freemix.protocol.StructuredError.new("internal", detail, false),
         .SessionInvalid { reason } => freemix.protocol.StructuredError.new("session_invalid", reason, false),
     }

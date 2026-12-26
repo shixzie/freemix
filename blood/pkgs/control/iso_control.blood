@@ -61,35 +61,57 @@ pub fn check_iso_action(
 pub fn refuse_iso_action(core: ControlCore, ticket: IsoTicket, fault: freemix.protocol.IsoFault)
     -> freemix.protocol.CommandResult { iso_refusal(core, ticket.permit.id, fault, fault.retryable()) }
 
-/// Keep exclusive access to the authority from `check_iso_action` until
-/// `finish_iso_action`. After a crash in between, a retry is told "unknown".
-pub fn reserve_iso_action(mut core: ControlCore, ticket: IsoTicket, now_ms: u64)
-    -> Result<IsoPermit, freemix.protocol.CommandResult> needs { freemix.persistence.ProjectPersistence } {
-    let p = ticket.permit
-    let permit = ReplayPermit { id: p.id.clone(), fingerprint: p.fingerprint.clone(), digest: p.digest.clone(),
-        operation: p.operation.clone(), server: p.server.clone() }
+/// Writes the reservation. After a crash behind it, a retry is told "unknown". None while the disk is at it or at
+/// something earlier: call again with `again` until there is an answer, and start nothing else with this key.
+pub fn start_iso_action(mut core: ControlCore, ticket: IsoTicket, now_ms: u64, again: bool = false)
+    -> Option<Result<IsoPermit, freemix.protocol.CommandResult>> needs { freemix.persistence.ProjectPersistence } {
+    let permit = ticket.permit.clone()
     let unknown = iso_unknown(core, permit.id)
-    if core.server != permit.server { return .Err(unknown) }
+    if core.server != permit.server { return .Some(.Err(unknown)) }
     let held = "iso pending ${permit.digest}"
-    if replay_decision(core, held, permit) is .Some(result) { return .Err(result) }
-    if !write_decision(mut core, permit, held, .Some(unknown), now_ms) {
-        return .Err(simple_rejected(permit.id, "unavailable", "cannot reserve the ISO action in the project journal",
-            core.revision(), true, .Some(.Unavailable)))
+    if !again && replay_decision(core, held, permit) is .Some(result) { return .Some(.Err(result)) }
+    match write_decision(mut core, permit, held, .Some(unknown), now_ms) {
+        .Waiting => .None,
+        .Lost => .Some(.Err(simple_rejected(permit.id, "unavailable", "cannot reserve the ISO action in the project journal",
+            core.revision(), true, .Some(.Unavailable)))),
+        .Kept => .Some(.Ok(IsoPermit { permit: move permit })),
     }
-    .Ok(IsoPermit { permit: move permit })
 }
 
 /// Records what the desk answered. If that cannot be written the reservation
-/// stands, and the answer is "unknown" now and on every retry.
+/// stands, and the answer is "unknown" now and on every retry. None: call again.
+pub fn end_iso_action(
+    mut core: ControlCore, reserved: IsoPermit, fault: Option<freemix.protocol.IsoFault>, now_ms: u64,
+) -> Option<freemix.protocol.CommandResult> needs { freemix.persistence.ProjectPersistence } {
+    let permit = reserved.permit
+    if core.server != permit.server { return .Some(iso_unknown(core, permit.id)) }
+    let key = "iso result ${permit.digest}"
+    if replay_decision(core, key, permit) is .Some(result) { return .Some(result) }
+    let refusal: Option<freemix.protocol.CommandResult> = .None
+    if fault is .Some(why) { refusal = .Some(iso_refusal(core, permit.id, why, false)) }
+    match write_decision(mut core, permit, key, refusal, now_ms) {
+        .Waiting => .None,
+        .Lost => .Some(iso_unknown(core, permit.id)),
+        .Kept => .Some(replay_decision(core, key, permit) ?? iso_unknown(core, permit.id)),
+    }
+}
+
+/// Both to their end, for a host without a show that must go on.
+pub fn reserve_iso_action(mut core: ControlCore, ticket: IsoTicket, now_ms: u64)
+    -> Result<IsoPermit, freemix.protocol.CommandResult> needs { freemix.persistence.ProjectPersistence } {
+    let again = false
+    loop {
+        if start_iso_action(mut core, ticket, now_ms, again) is .Some(answer) { return answer }
+        core.land_journal(std.i64.MAX)
+        again = true
+    }
+}
+
 pub fn finish_iso_action(
     mut core: ControlCore, reserved: IsoPermit, fault: Option<freemix.protocol.IsoFault>, now_ms: u64,
 ) -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } {
-    let permit = reserved.permit
-    if core.server != permit.server { return iso_unknown(core, permit.id) }
-    let key = "iso result ${permit.digest}"
-    if replay_decision(core, key, permit) is .Some(result) { return result }
-    let refusal: Option<freemix.protocol.CommandResult> = .None
-    if fault is .Some(why) { refusal = .Some(iso_refusal(core, permit.id, why, false)) }
-    if !write_decision(mut core, permit, key, refusal, now_ms) { return iso_unknown(core, permit.id) }
-    replay_decision(core, key, permit) ?? iso_unknown(core, permit.id)
+    loop {
+        if end_iso_action(mut core, reserved, fault, now_ms) is .Some(answer) { return answer }
+        core.land_journal(std.i64.MAX)
+    }
 }

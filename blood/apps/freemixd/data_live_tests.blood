@@ -87,6 +87,7 @@ priv fn dlt_show() -> freemix.engine.ShowState {
 }
 
 test "data live: a mapped logo reaches the drawn title, follows its row and never comes from a private address" {
+    let held = HeldFeeds {}
     let .Ok(launch) = dlt_plan("\"push\":{\"token_env\":\"FREEMIXD_FEED_LIVE\"},\"format\":\"csv\",\"pictures\":{\"hosts\":[\"cdn.example.net\"],\"folder\":\"/srv/logos\"}", DLT_FACE) else { return assert false }
     launch.run = 995
     provide { Vetting.Off, DataFeeds.Live(launch), std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
@@ -107,13 +108,13 @@ test "data live: a mapped logo reaches the drawn title, follows its row and neve
             for step in 0..6u64 {
                 now += 100
                 feed_turn_at(mut desk, launch, now)
-                assert tick_feeds(mut core, now) == 0 && mount_feed_pictures(mut live) == 0
+                assert tick_feeds(mut core, mut held, now) == 0 && mount_feed_pictures(mut live) == 0
                 if step > 2 { let _ = feed_picture_once(launch) }
             }
             for _ in 0..3u64 {
                 now += 100
                 feed_turn_at(mut desk, launch, now)
-                assert tick_feeds(mut core, now) == 0 && mount_feed_pictures(mut live) == 0
+                assert tick_feeds(mut core, mut held, now) == 0 && mount_feed_pictures(mut live) == 0
             }
             assert core.show().titles[0].runtime.value(freemix.titles.FieldId.new(1)) == .Some(.Text(name.clone()))
             assert pic_drawn(mut live, core.show())?.0 == red
@@ -158,6 +159,7 @@ test "data live: a preview shows a row beside the title as it is, and leaves the
 }
 
 test "data live: chat rows from a stream reach the title, newest first, and a lost connection is told" {
+    let held = HeldFeeds {}
     let .Ok(launch) = dlt_plan("\"stream\":{\"kind\":\"lines\",\"host\":\"chat.example.net\",\"port\":7000,\"keep\":3},\"interval_ms\":1000",
         "[{\"field\":1,\"column\":\"text\",\"kind\":\"text\"}]") else { return assert false }
     let streams = launch.grants.streams()
@@ -173,7 +175,7 @@ test "data live: chat rows from a stream reach the title, newest first, and a lo
             let .Some(work) = DataFeeds.next() else { return assert false }
             lines.add_line(text, at)
             provide { freemix.data.ProviderTrial.Off } { feed_turn(mut desk, launch, move work, [("s", .Rows(lines.table()))]) }
-            assert tick_feeds(mut core, at + 60) == 0
+            assert tick_feeds(mut core, mut held, at + 60) == 0
             assert core.show().titles[0].runtime.value(freemix.titles.FieldId.new(1)) == .Some(.Text(text.clone()))
             feed_turn_at(mut desk, launch, at + 120)
         }
@@ -228,6 +230,7 @@ priv fn dlt_name(core: freemix.control.ControlCore) -> str {
 }
 
 test "data live: an operator's edit that no new row has met yet is still there after restarts, until it is resumed" {
+    let held = HeldFeeds {}
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let show = feed_show(4, 9)
         // Never filled by a feed.
@@ -252,7 +255,7 @@ test "data live: an operator's edit that no new row has met yet is still there a
                     assert core.revision() == 1
                 }
                 feed_turn_at(mut desk, launch, 200)
-                assert tick_feeds(mut core, 210) == 0
+                assert tick_feeds(mut core, mut held, 210) == 0
                 match run {
                     0 => {
                         assert dlt_name(core) == "Row0"
@@ -268,7 +271,7 @@ test "data live: an operator's edit that no new row has met yet is still there a
                         assert dlt_name(core) == "Manual"
                         assert DataFeeds.resume("lower", core.show().titles[0].runtime.revision())
                         feed_turn_at(mut desk, launch, 300)
-                        assert tick_feeds(mut core, 310) == 0
+                        assert tick_feeds(mut core, mut held, 310) == 0
                         assert dlt_name(core) == "Row3"
                     }
                     _ => { assert dlt_name(core) == "Row4" }
@@ -279,6 +282,7 @@ test "data live: an operator's edit that no new row has met yet is still there a
 }
 
 test "data live: an edit made before the first row ever came also holds, one of a free field does not" {
+    let held = HeldFeeds {}
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         for (field, wanted) in [(1u64, "Manual"), (3, "Row")] {
             let show = feed_show(4, 9)
@@ -297,7 +301,7 @@ test "data live: an edit made before the first row ever came also holds, one of 
                 let body = "name,score\nRow,3\n"
                 assert DataFeeds.push("live", 6_000, feed_sign("live", 6_000, body), std.bytes.of_str(body).view_of(), 0, 6_000) is .Queued
                 feed_turn_at(mut desk, launch, 200)
-                assert tick_feeds(mut core, 210) == 0
+                assert tick_feeds(mut core, mut held, 210) == 0
                 assert dlt_name(core) == wanted
             }
         }

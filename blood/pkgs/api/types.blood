@@ -41,7 +41,7 @@ pub fn refusal_status(code: str) -> u16 {
         "invalid_command" => 422u16,
         "not_found" => 404u16,
         "conflict" => 409u16,
-        "unavailable" | "outcome_unknown" => 503u16,
+        "unavailable" | "outcome_unknown" | "journal_busy" => 503u16,
         "resource_exhausted" => 429u16,
         "internal" => 500u16,
         "unsupported_protocol_version" => 400u16,
@@ -71,6 +71,8 @@ pub fn api_error_from_authority(error: freemix.ingress.AuthorityError) -> ApiErr
     match error {
         .Unavailable { detail } => ApiError.Unavailable { detail: detail.clone() }
         .OutcomeUnknown { detail } => ApiError.Unavailable { detail: "outcome unknown: ${detail}" }
+        .Pending => ApiError.Unavailable { detail: "outcome unknown: ${freemix.ingress.PENDING_WORDS}" }
+        .Busy => ApiError.CommandRejected { code: freemix.ingress.BUSY_CODE, message: freemix.ingress.BUSY_WORDS, current_revision: 0, retryable: true }
         .Internal { detail } => ApiError.Internal { detail: detail.clone() }
         .SessionInvalid { reason } => ApiError.Unauthorized { detail: reason.clone() }
     }
@@ -404,14 +406,6 @@ pub fn handle_vmix_http_route(
             return http.Response.text(status, ApiError.message(error)).with_content_type("text/plain; charset=utf-8")
         }
     }
-    let snapshot = try {
-        authority_snapshot()?
-    } catch {
-        error => {
-            let status = http.status_of(error.clone())
-            return http.Response.text(status, ApiError.message(error)).with_content_type("text/plain; charset=utf-8")
-        }
-    }
     let path = std.bytes.to_str(req.path()) ?? "/"
     let query = std.bytes.to_str(req.query()) ?? ""
     let target = if query.len() > 0 { "${path}?${query}" } else { path.clone() }
@@ -420,6 +414,17 @@ pub fn handle_vmix_http_route(
         _ => "OTHER",
     }
     let decision = route_vmix_http(method, target)
+    if decision is .Execute(call) && (try vmix_show_now(call.op)) is .Err(error) {
+        return http.Response.text(http.status_of(error.clone()), ApiError.message(error)).with_content_type("text/plain; charset=utf-8")
+    }
+    let snapshot = try {
+        authority_snapshot()?
+    } catch {
+        error => {
+            let status = http.status_of(error.clone())
+            return http.Response.text(status, ApiError.message(error)).with_content_type("text/plain; charset=utf-8")
+        }
+    }
     // This address reaches the authority alone. The vMix listeners have the
     // desks too, and keep presets from one request to the next.
     provide { freemix.server.NoMediaHost } {

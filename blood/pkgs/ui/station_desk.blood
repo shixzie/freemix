@@ -332,6 +332,7 @@ pub fn station_answer(mut s: StationState, token: u64, outcome: StationOutcome) 
         .Unsent => guide_text("Not sent. Try again.", "No se envió. Inténtalo otra vez."),
         .Refused { issue } => match issue {
             "permission_denied" => guide_text("This session may not do that.", "Esta sesión no puede hacer eso."),
+            "journal_busy" => guide_text("The project's disk is busy, so nothing was done. Try again in a moment.", "El disco del proyecto está ocupado, así que no se hizo nada. Inténtalo de nuevo en un momento."),
             "resource_exhausted" => guide_text("Too many actions at once. Wait a moment.", "Demasiadas acciones a la vez. Espera un momento."),
             _ => guide_text("The server refused this, so nothing was done.", "El servidor lo rechazó, así que no se hizo nada."),
         },
@@ -431,6 +432,9 @@ priv fn station_metric_name(metric: str) -> GuideText {
         "scenes.drawn" => guide_text("Precomposed scenes drawn", "Escenas precompuestas compuestas"),
         "scenes.reused" => guide_text("Precomposed scenes shown again", "Escenas precompuestas reutilizadas"),
         "scenes.no_room" => guide_text("Precomposed scenes without room", "Escenas precompuestas sin espacio"),
+        "show.answers_held" => guide_text("Answers that held the show", "Respuestas que retuvieron el programa"),
+        "show.answer_hold_max" => guide_text("Longest hold for an answer", "Retención más larga por una respuesta"),
+        "show.answers_unknown" => guide_text("Answers with an unknown outcome", "Respuestas con resultado desconocido"),
         "guest.return.dropped" => guide_text("Return pictures for guests left out", "Imágenes de retorno a invitados omitidas"),
         "guest.return.fps" => guide_text("Return to guests, pictures", "Retorno a invitados, imágenes"),
         "guest.return.kbps" => guide_text("Return to guests, kbit/s", "Retorno a invitados, kbit/s"),

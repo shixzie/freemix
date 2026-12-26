@@ -130,7 +130,8 @@ test "web room: a camera goes to a preset only from where the page saw it, and s
             assert state.stats.len() == 1 && state.stats[0] == "Processor, whole machine|Procesador, todo el equipo|: 12.5 %|: 12.5 %"
             // The page's script names these counters word for word, or a loaded language would not find them.
             let named = freemix.catalog.catalog_page_texts(html)
-            for metric in ["input.ticks_without_picture", "input.ticks_without_picture_rate", "input.pictures_waiting", "input.picture_bytes", "input.pictures_dropped", "input.largest_drop", "input.giving_back", "timecode.running_free", "timecode.jumps", "input.page_starts_again"] {
+            for metric in ["input.ticks_without_picture", "input.ticks_without_picture_rate", "input.pictures_waiting", "input.picture_bytes", "input.pictures_dropped", "input.largest_drop", "input.giving_back", "timecode.running_free", "timecode.jumps", "input.page_starts_again",
+                "show.answers_held", "show.answer_hold_max", "show.answers_unknown"] {
                 let (name, _) = freemix.ui.station_row_parts(freemix.protocol.StatisticsRow { metric: metric.clone(), unit: "count", value: .Some(1) })
                 assert named.contains((name.en.clone(), name.es.clone()))
             }
@@ -281,5 +282,26 @@ test "web room: a microphone in a group says its gain and why, in the mixer page
         let terms = freemix.catalog.catalog_unmark(mixer_share_terms(spanish), spanish)
         assert note.contains(name) && note.contains(why) && note.contains(level)
         assert terms.contains(">${name}<") && terms.contains("data-word='ducked'>${why}<") && terms.contains("data-word='off'>")
+    }
+}
+
+test "web room: a press that is worked out from the show is not made while commands before it wait for the disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), "waits"), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "boss"), COOKIE)
+            let key = rm_key(page_text(server, "/room", jar))
+            let .Some(before) = rm_state(server, jar) else { assert false; return }
+            for (n, form) in [(1u64, "op=preview&input=${before.view.inputs[3].id}"), (2, "op=overlay-on&slot=2&input=3"), (3, "op=share&target=strip-2&on=1")] {
+                let (status, held) = rm_do(server, jar, key, n, form)
+                assert status == 200 && !held.ok && held.why.starts_with("The show did not confirm this. Look before you repeat it.|")
+            }
+            assert MixerProbe.sent().is_empty() && MixerProbe.revision() == before.view.revision
+            // This one says what it wants, whatever the show is.
+            let (_, muted) = rm_do(server, jar, key, 4, "op=mute&target=master&on=1")
+            assert muted.ok && MixerProbe.sent().len() == 1
+        } } }
     }
 }

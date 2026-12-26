@@ -404,3 +404,11 @@ test "agent session: a person's command waits for a free session too" {
         }
     } }
 }
+
+test "agent sessions: a busy journal has its own code, and execute sends the change again" {
+    let busy = agent_refusal(freemix.ingress.BUSY_CODE, .Some(.ResourceExhausted), .Some(19), true)
+    assert busy.code == "journal_busy" && busy.retryable && !busy.unknown && busy.message.contains("was not taken")
+    assert code_no_answer(busy, false) && code_no_answer(busy, true)
+    // A limit of the session keeps its own word.
+    assert agent_refusal("resource_exhausted", .Some(.ResourceExhausted), .None, true).code == "resource_exhausted"
+}

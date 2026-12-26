@@ -5,6 +5,19 @@ priv fn iso_call(id: str, command: freemix.protocol.IsoCommand) -> freemix.proto
         expected_revision: .None, deadline_ms: .None, command }
 }
 
+/// An order on a disk that takes everything at once.
+priv fn iso_submit(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
+    req: freemix.protocol.IsoControlRequest, now_ms: u64) -> freemix.protocol.CommandResult
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let desk = action_desk()
+    defer { let _ = std.sync.Mutex.into_inner(move desk) }
+    let receipts = media.with { live => delay_receipts(live) }
+    defer { let _ = std.sync.Mutex.into_inner(move receipts) }
+    provide { freemix.playback.LiveClips.Off, GuestStudio.Off } {
+        match order_iso(media, mut core, desk, receipts, caller, req, now_ms) { .Answer(result) => result, _ => action_busy(core, "pending") }
+    }
+}
+
 /// One media tick and one output service pass.
 priv fn iso_step(media: std.sync.Mutex<MediaState>, mut show: freemix.engine.ShowState, p: freemix.model.Project)
     needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
@@ -93,4 +106,50 @@ test "iso control: a take can be cancelled before it opens and none starts durin
         iso_step(media, mut show, p)
         assert iso_status(media, core, op, ask) is .Ok(s) && s.closing && s.take == 1 && core.journal_sequence == before
     }
+}
+
+test "iso control: on a slow disk an order is done after its reservation, answered after its outcome, and only once" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, freemix.persistence.JournalLane.Live, freemix.auth.AuthGate.Memory, freemix.playback.LiveClips.Off,
+        GuestStudio.Off, IsoCalls(false, 1000), IsoSpace(.Some(SPACE_FLOOR * 8)) } { provide { freemix.persistence.ProjectPersistence.Behind } {
+        let p = iso_project()?
+        let config = freemix.control.ControlConfig.demo().with_bundle("iso.freemix").with_checkpoint_cadence(0, 0)
+        let core = freemix.control.ControlCore.from_project(config, p)?
+        let _ = freemix.control.save_control_project(mut core)?
+        let live = new_media()
+        live.iso = IsoDesk { plans: plan_iso(p, iso_config(p), iso_two(p), [], IsoReserved {})?, run: 77 }
+        let media = std.sync.Mutex.new(move live)
+        defer { let _ = std.sync.Mutex.into_inner(move media) }
+        let desk = action_desk()
+        defer { let _ = std.sync.Mutex.into_inner(move desk) }
+        let receipts = media.with { live => delay_receipts(live) }
+        defer { let _ = std.sync.Mutex.into_inner(move receipts) }
+        let op = freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role: .Operator }
+        let start = iso_call("go", .Start { run: 77, after: 0 })
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        assert order_iso(media, mut core, desk, receipts, op, start, 1) is .Pending
+        assert order_iso(media, mut core, desk, receipts, op, start, 1) is .Answer(.Rejected { code: "unavailable", retryable: true, .. })
+        // Asked again too late, it still waits and will be done.
+        let late = start.clone()
+        late.deadline_ms = .Some(1)
+        assert order_iso(media, mut core, desk, receipts, op, late, 5) is .Answer(.Rejected { code: "unavailable", retryable: true, .. })
+        assert turn_actions(media, mut core, desk, receipts, 2, false).is_empty() && !(media.with { live => live.iso.requested })
+        assert disk.turn()
+        core.land_journal(0)
+        assert turn_actions(media, mut core, desk, receipts, 3, false).is_empty() && media.with { live => live.iso.requested }
+        assert disk.turn()
+        core.land_journal(0)
+        let replies = turn_actions(media, mut core, desk, receipts, 4, false)
+        assert replies.len() == 1 && replies[0].caller == op && replies[0].result is .Accepted { id: "go", .. }
+        assert order_iso(media, mut core, desk, receipts, op, start, 5) is .Answer(.Accepted { .. }) && core.journal_sequence == 2
+        // The show ends while a reservation is on its way: nothing is done any more, and nobody can say otherwise.
+        let stop = iso_call("stop", .Stop { run: 77, take: 1 })
+        assert order_iso(media, mut core, desk, receipts, op, stop, 6) is .Pending
+        assert disk.turn()
+        core.land_journal(0)
+        assert turn_actions(media, mut core, desk, receipts, 7, true).is_empty() && desk.with { d => d.rows.is_empty() }
+        assert media.with { live => live.iso.requested }
+        assert order_iso(media, mut core, desk, receipts, op, stop, 8) is .Answer(.Rejected { code: "unavailable", retryable: false, .. })
+        freemix.persistence.JournalLane.close()
+    } }
 }

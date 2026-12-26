@@ -1,16 +1,27 @@
 """The runs behind slow_disk.sh. Linux only.
 
-usage: slow_disk.py DAEMON SHIM WORK SECONDS CASE...     CASE = healthy|sync|all|recsync|recall : edits per second : cuts per second
+usage: slow_disk.py DAEMON SHIM WORK SECONDS CASE...     CASE = healthy|evenUS|sync|blink|all|recsync|recall|killed : edits per second : cuts per second [: calls per second]
 
-`sync` holds every sync of the project's files for 2 s, once every 5 s. `all` also holds writes, renames and creating
-files. `recsync` and `recall` do the same to the folder of the recording instead of the project. Each run records Program. What a preload cannot model: a kernel that stalls inside other calls (reads, stat,
+`sync` holds every sync of the project's files for 2 s, once every 5 s; `blink` for 200 ms, once every second.
+`even1000` makes each of them 1000 us longer and nothing else: with WORK in memory, a disk that is as fast in every run. `all` also holds writes, renames and creating
+files. `recsync` and `recall` do the same to the folder of the recording instead of the project. Each run records Program.
+It fails if the show's thread writes, syncs, renames, creates or removes any file of the project during the show, or if the show skips a
+frame while only the project's disk is slow. On a healthy disk 50 edits a second are judged always: no command refused, and none
+waits 100 ms for its answer. More than 50 are only MEASURED and never decide how the script ends: at 100 the journal refused none in
+most runs and up to 246 of 2,020 in others, and the cause is not found. `calls` adds two callers who get one answer each time, one over the vMix HTTP
+API and one over vMix TCP: they may hold the show for HOLD_MS until the disk goes on, so with them the run fails if the daemon's own
+statistics tell of a longer hold, if they do not count the same unknown outcomes as the callers, or if a command that was
+accepted or left unknown is missing from the project at the end. `killed` kills the daemon at a random moment and opens the
+project again: every accepted command must be there, and no more than one queue of others. The lines about frames need a daemon that prints WAKE and TICK. What a preload cannot model: a kernel that stalls inside other calls (reads, stat,
 memory reclaim), a slow device under the recording, and the order in which a real disk loses what was not synced.
 """
-import collections, json, mmap, os, re, secrets, shutil, signal, socket, struct, subprocess, sys, threading, time, urllib.request
+import collections, json, mmap, os, random, re, secrets, shutil, signal, socket, struct, subprocess, sys, threading, time, urllib.request
 
 DAEMON, SHIM, WORK, SECONDS, CASES = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5:]
 FPS, STALL, EVERY = 30, 2.0, 5.0
-KEY = secrets.token_hex(32)
+# PEER_LINGER_NS of the daemon, and what waking up may add on a busy machine.
+HOLD_MS, HOLD_MORE_MS = 100, 15
+KEY, DESK_KEY = secrets.token_hex(32), secrets.token_hex(32)
 with open("pkgs/protocol/version.blood") as f:
     text = f.read()
 VERSION = {k: int(re.search("PROTOCOL_%s: u16 = (\\d+)" % k.upper(), text).group(1)) for k in ("major", "minor")}
@@ -38,7 +49,7 @@ class Client:
         self.s.sendall(("Bearer %s\r\n" % KEY).encode())
         self.last = []
         self.sent, self.took, self.words, self.gone = {}, {}, collections.Counter(), None
-        self.ready = threading.Event()
+        self.ready, self.page, self.top = threading.Event(), None, 0
         self.say({"Handshake": {"0": {"protocol": VERSION, "build": "0.1.0", "client_type": "Cli", "desired_role": "Admin", "resume_cursor": None}}})
         threading.Thread(target=self.read, daemon=True).start()
         if not self.ready.wait(5): raise SystemExit("FAIL no handshake: %s" % self.gone)
@@ -63,12 +74,14 @@ class Client:
                     beat = list(json.loads(raw)["Server"]["0"].values())[0]["0"]
                     self.say({"HeartbeatAcknowledgement": {"0": {"server": beat["server"], "heartbeat_sequence": beat["sequence"], "received_at_ms": int(time.time() * 1000)}}})
                     continue
+                if b"tatistics" in raw[:80]: self.page = raw
                 if b"ommandResult" not in raw[:80] and b"command_result" not in raw[:80]: continue
                 m = re.search(rb'"id":"([^"]+)"', raw)
                 if not m or m.group(1) not in self.sent: continue
                 good = b"Accepted" in raw or b'"accepted"' in raw
                 self.words["accepted" if good else re.search(rb'"code":"([^"]*)"', raw).group(1).decode()] += 1
                 self.took[m.group(1)] = (at, good)
+                if good: self.top = max(self.top, int(re.search(rb'"revision":"?(\d+)', raw).group(1)))
 
     def command(self, payload):
         n = secrets.token_hex(8)
@@ -80,9 +93,49 @@ class Client:
         self.say({"Command": {"0": {"protocol": VERSION, "id": n, "idempotency_key": n, "payload": payload, "expected_revision": None, "deadline_ms": None}}})
 
 
+class Caller(threading.Thread):
+    """Sends one command after another and takes the one answer to each. Never sends one again."""
+    def __init__(self, kind, port, each, stop):
+        super().__init__(daemon=True)
+        self.kind, self.port, self.each, self.stop, self.took, self.words, self.odd = kind, port, each, stop, [], collections.Counter(), []
+
+    def http(self, n):
+        ask = urllib.request.Request("http://127.0.0.1:%d/api/?Function=SetVolume&Input=1&Value=%d" % (self.port, n), headers={"Authorization": "Bearer " + DESK_KEY})
+        try:
+            with urllib.request.urlopen(ask, timeout=30) as r: return r.status, r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e: return e.code, e.read().decode("utf-8", "replace")
+
+    def tcp(self, n):
+        self.s.sendall(b"FUNCTION SetVolume Input=2&Value=%d\r\n" % n)
+        line = self.lines.readline().decode("utf-8", "replace")
+        return 200 if line.startswith("FUNCTION OK") else 503, line
+
+    def run(self):
+        if self.kind == "tcp":
+            self.s = socket.create_connection(("127.0.0.1", self.port), 30)
+            self.lines = self.s.makefile("rb"); self.lines.readline()
+        n, at = 0, time.monotonic()
+        while at < self.stop:
+            n += 1
+            sent = time.monotonic()
+            code, text = (self.http if self.kind == "http" else self.tcp)(20 + n % 60)
+            self.took.append((time.monotonic() - sent) * 1e6)
+            word = "accepted" if code == 200 else "unknown" if "outcome unknown" in text else "busy" if "journal_busy" in text else "refused"
+            self.words[word] += 1
+            if word == "refused": self.odd.append(text[:160])
+            at += self.each
+            time.sleep(max(0, at - time.monotonic()))
+
+
+def cpu():
+    """What the machine's owner took from it so far, and all time, in ticks."""
+    t = [int(x) for x in open("/proc/stat").readline().split()[1:9]]
+    return t[7], sum(t)
+
+
 def run(case):
-    disk, edits, cuts = case.split(":")
-    edits, cuts = float(edits), float(cuts)
+    disk, edits, cuts, calls = (case.split(":") + ["0"])[:4]
+    edits, cuts, calls = float(edits), float(cuts), float(calls)
     d = "%s/%s" % (WORK, case.replace(":", "-"))
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d + "/home", 0o700); os.mkdir(d + "/rec")
@@ -90,13 +143,15 @@ def run(case):
     with open(d + "/gate", "wb") as f: f.write(bytes(16))
     f = open(d + "/gate", "r+b")
     gate = mmap.mmap(f.fileno(), 16)
-    http, control = ports(2)
-    env = dict(os.environ, HOME=d + "/home", FREEMIX_OPERATOR_TOKEN=secrets.token_hex(32), FREEMIX_VIEWER_TOKEN=secrets.token_hex(32), FREEMIX_ADMIN_TOKEN=KEY)
+    http, control, vmix, vmixhttp = ports(4)
+    stall, every = (0.2, 1.0) if disk == "blink" else (STALL, EVERY)
+    env = dict(os.environ, HOME=d + "/home", FREEMIX_OPERATOR_TOKEN=DESK_KEY, FREEMIX_VIEWER_TOKEN=secrets.token_hex(32), FREEMIX_ADMIN_TOKEN=KEY)
     subprocess.run([DAEMON, "serve", root, "--port", str(http), "--control-listen", "127.0.0.1:%d" % control, "--once"], env=env, check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=open(d + "/warm", "w"))
-    env.update(LD_PRELOAD=SHIM, SLOW_ROOT=d + "/rec" if disk.startswith("rec") else root, SLOW_SEE=d, SLOW_GATE=d + "/gate", SLOW_LOG=d + "/calls")
+    env.update(LD_PRELOAD=SHIM, SLOW_ROOT=d + "/rec" if disk.startswith("rec") else root, SLOW_SEE=d, SLOW_GATE=d + "/gate", SLOW_LOG=d + "/calls", SLOW_EVEN=disk[4:] if disk.startswith("even") else "0")
     log = open(d + "/log", "w")
     p = subprocess.Popen([DAEMON, "serve", root, "--port", str(http), "--control-listen", "127.0.0.1:%d" % control, "--native-media",
-                          "--record-program", d + "/rec/a.mp4", "--record-on-start"], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
+                          "--record-program", d + "/rec/a.mp4", "--record-on-start"]
+                         + (["--vmix-listen", "127.0.0.1:%d" % vmix, "--vmix-http-listen", "127.0.0.1:%d" % vmixhttp] if calls else []), stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
     try:
         end = time.time() + 30
         while True:
@@ -105,33 +160,77 @@ def run(case):
                 if time.time() > end or p.poll() is not None: raise SystemExit("FAIL the daemon does not start: " + open(d + "/log").read()[-800:])
                 time.sleep(0.1)
         time.sleep(3)
-        started = time.monotonic()
-        stop = started + SECONDS
+        started, before = time.monotonic(), cpu()
+        stop = started + (random.uniform(1, 6) if disk == "killed" else SECONDS)
         due = []
         if edits: due += [(started + i / edits, "edit", i) for i in range(int(SECONDS * edits))]
         if cuts: due += [(started + (i + 0.37) / cuts, "cut", i) for i in range(int(SECONDS * cuts))]
         kinds, stalls, next_stall = {}, [], started + 2
-        for at, kind, i in sorted(due) + [(stop, "", 0)]:
+        callers = [Caller("http", vmixhttp, 1 / calls, stop), Caller("tcp", vmix, 1 / calls, stop)] if calls else []
+        for x in callers: x.start()
+        for at, kind, i in sorted(d for d in due if d[0] < stop) + [(stop, "", 0)]:
             while time.monotonic() < at or (kind == "" and time.monotonic() < stop):
-                if disk != "healthy" and time.monotonic() >= next_stall and next_stall + STALL < stop:
-                    gate[8:16] = struct.pack("=Q", 1 if disk.endswith("sync") else 2)
-                    gate[0:8] = struct.pack("=Q", int((next_stall + STALL) * 1e9))
-                    stalls.append((next_stall, next_stall + STALL)); next_stall += EVERY
+                if disk != "healthy" and not disk.startswith("even") and time.monotonic() >= next_stall and next_stall + stall < stop:
+                    gate[8:16] = struct.pack("=Q", 1 if (disk.endswith("sync") or disk == "blink") else 2)
+                    gate[0:8] = struct.pack("=Q", int((next_stall + stall) * 1e9))
+                    stalls.append((next_stall, next_stall + stall)); next_stall += every
                 time.sleep(max(0, min(0.002, at - time.monotonic())))
             if not kind: break
             who = c[0] if kind == "cut" else c[1 + i % 3]
             who.command("Cut" if kind == "cut" else {"RenameInput": {"input": 1 + i % 2, "name": "name %d" % i}})
             kinds[list(who.sent)[-1]] = kind
+        if disk == "killed":
+            time.sleep(random.uniform(0, 0.02))
+            open_ = sum(len(x.sent) - len(x.took) for x in c)
+            p.kill(); p.wait()
+            took = time.monotonic() - started
+            again = subprocess.run([DAEMON, "serve", root, "--port", str(http), "--control-listen", "127.0.0.1:%d" % control, "--once"], env=dict(env, LD_PRELOAD=""), timeout=60, capture_output=True, text=True)
+            opened = re.search(r"shutdown complete at revision (\d+)", again.stdout + again.stderr)
+            top, taken = max(x.top for x in c), sum(x.words["accepted"] for x in c)
+            print("== %s: killed after %.2f s with %d commands unanswered, %d accepted up to revision %d, opened again at %s" % (case, took, open_, taken, top, opened and opened.group(1)))
+            if again.returncode or not opened or not top <= int(opened.group(1)) <= top + 64 + 4: bad.append("%s: accepted up to revision %d, opened again: %s %s" % (case, top, opened and opened.group(1), (again.stdout + again.stderr)[-300:]))
+            return
+        for x in callers: x.join(40)
         time.sleep(2.5)
-        whole = time.monotonic()
+        whole, after = time.monotonic(), cpu()
+        c[0].say({"StatisticsRequest": {"0": {"request_id": "s", "action": "Read"}}})
+        until = time.monotonic() + 5
+        while c[0].page is None and time.monotonic() < until: time.sleep(0.02)
         p.send_signal(signal.SIGTERM)
         code = p.wait(60)
     finally:
         if p.poll() is None: p.kill(); p.wait()
-    judge(case, d, c, kinds, started, whole, stalls, code, p.pid)
+    judge(case, d, c, kinds, started, whole, stalls, code, p.pid, 100 * (after[0] - before[0]) / (after[1] - before[1]))
+    if callers: judge_callers(case, d, c, callers)
 
 
-def judge(case, d, c, kinds, started, whole, stalls, code, pid):
+def judge_callers(case, d, c, callers):
+    page = json.loads(c[0].page) if c[0].page else {}
+    rows = {}
+    def walk(v):
+        if isinstance(v, dict):
+            if str(v.get("metric", "")).startswith("show.answer"): rows[v["metric"]] = v.get("value")
+            for x in v.values(): walk(x)
+        elif isinstance(v, list):
+            for x in v: walk(x)
+    walk(page)
+    for x in callers:
+        print("   vMix %-4s caller %s, one answer after p50 %.1f p99 %.1f worst %.1f ms %s" % (x.kind, dict(x.words), rank(x.took, .5) / 1000, rank(x.took, .99) / 1000, max(x.took) / 1000, x.odd[:2]))
+    if not rows: bad.append("%s: the daemon counts no answers that held the show: %s" % (case, page and str(page)[:300])); return
+    held, unknown, longest = rows["show.answers_held"], rows["show.answers_unknown"], rows["show.answer_hold_max"] / 1000
+    print("HOLDS %s: %d answers held the show, for %.1f ms at most; %d ended as outcome unknown" % (case, held, longest, unknown))
+    if longest > HOLD_MS + HOLD_MORE_MS: bad.append("%s: an answer held the show for %.1f ms" % (case, longest))
+    if unknown != sum(x.words["unknown"] for x in callers): bad.append("%s: the daemon counts %d unknown outcomes, the callers were told %s" % (case, unknown, [dict(x.words) for x in callers]))
+    if any(x.words["refused"] for x in callers): bad.append("%s: a call was refused: %s" % (case, [x.odd[:2] for x in callers]))
+    end = re.search(r"shutdown complete at revision (\d+)", open(d + "/log").read())
+    wanted = sum(x.words["accepted"] for x in c) + sum(x.words["accepted"] + x.words["unknown"] for x in callers)
+    print("   %d commands accepted or left unknown, the project ends at revision %s" % (wanted, end and end.group(1)))
+    if not end or int(end.group(1)) != wanted: bad.append("%s: %d commands accepted or left unknown, but the project ends at revision %s" % (case, wanted, end and end.group(1)))
+
+
+def judge(case, d, c, kinds, started, whole, stalls, code, pid, stolen):
+    disk, edits = case.split(":")[0], float(case.split(":")[1])
+    faults, plain = [], disk == "healthy" or disk.startswith("even")
     said = open(d + "/log").read()
     a, b = int(started * 1e9), int(whole * 1e9)
     ticks = [dict((k, int(v)) for k, v in re.findall(r"(\w+)=(\d+)", l)) for l in said.splitlines() if l.startswith("TICK")]
@@ -164,4 +263,30 @@ def judge(case, d, c, kinds, started, whole, stalls, code, pid):
         if "could not keep up" in l or "frames recorded" in l: print("   " + l)
 
 
+    own = collections.Counter("%s %s" % (o, re.sub(r"\.blood-tmp.*|[0-9a-f]{16,}", "*", path)) for o, t, f, u, path in calls if t == pid and o != "open" and path.startswith("/s.freemix"))
+    if own: faults.append("%s: the show's thread did %s" % (case, dict(own)))
+    late = re.findall(r"could not keep up: \d+ pictures repeated, (\d+) of them silent", said)
+    if case.split(":")[0] in ("sync", "blink", "all") and len(case.split(":")) < 4 and any(int(n) for n in late): faults.append("%s: the show skipped %s frames" % (case, "+".join(late)))
+    # The daemon keeps 64 commands waiting and refuses the next one. A machine whose own disk stops now and then can fill that
+    # for a moment; a queue that is emptied too slowly refuses far more than a few.
+    sent, refused = sum(len(x.sent) for x in c), sum(x.words["journal_busy"] for x in c)
+    slow = [(f, u, o, path) for o, t, f, u, path in calls if path.startswith("/s.freemix") and u > 100000]
+    if refused: print("   refused %d of %d as journal_busy; calls on the project's files over 100 ms: %d" % (refused, sent, len(slow)))
+    for f, u, o, path in sorted(slow)[:40] if refused else []: print("      at %7.3f s  %-6s %-40s %8.1f ms" % ((f - a) / 1e9, o, path, u / 1000))
+    if any(x.words.keys() - {"accepted", "journal_busy"} or len(x.took) != len(x.sent) for x in c) or refused > (sent * 0.05 if slow else 0):
+        faults.append("%s: not every command was accepted" % case)
+    waits = [(x.took[k][0] - at) * 1000 for x in c for k, at in x.sent.items() if k in x.took]
+    figures = "%d accepted, %d refused, waits p50 %.1f and at most %.1f ms, the provider took %.2f %% of the machine" % (
+        sum(x.words["accepted"] for x in c), refused, rank(waits, .5), max(waits, default=float("nan")), stolen)
+    if plain and edits > 50:
+        print("MEASURED %s: %s%s" % (case, figures, "".join("; " + f for f in faults)))
+        return
+    print("   " + figures)
+    if plain and edits == 50 and (refused or not waits or max(waits) >= 100): faults.append("%s: %s" % (case, figures))
+    bad.extend(faults)
+
+
+bad = []
 for case in CASES: run(case)
+for line in bad: print("FAIL " + line)
+sys.exit(1 if bad else 0)

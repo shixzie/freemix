@@ -313,9 +313,9 @@ priv layer GearShow: freemix.server.ShowHost needs { Gear } {
         }))
     }
     fn control_iso(_caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoControlRequest, _now_ms: u64)
-        -> Option<freemix.protocol.CommandResult> {
+        -> freemix.server.ReplaySubmission {
         Gear.record(request.command is .Start { .. })
-        .Some(vp_done(request.request_id))
+        .Answer(vp_done(request.request_id))
     }
     fn ptz_control(_caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzControlRequest, _now_ms: u64) -> freemix.protocol.CommandResult {
         Gear.note(request.command.token())
@@ -372,9 +372,9 @@ priv layer ProbeProduction: freemix.server.ProductionHost needs { freemix.server
         }))
     }
     fn delay_control(_caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayRequest, _now_ms: u64)
-        -> Option<freemix.protocol.CommandResult> {
+        -> freemix.server.ReplaySubmission {
         Gear.note("${request.command.order}")
-        .Some(vp_done(request.request_id))
+        .Answer(vp_done(request.request_id))
     }
     fn grade_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradeDeskRequest)
         -> Option<Result<freemix.protocol.GradeDeskMessage, freemix.protocol.CommandResult>> { Desk.grade(caller, request) }

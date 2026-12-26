@@ -15,6 +15,12 @@ priv layer ImportDesk(files: Vec<ImportFile>): freemix.server.ImportHost, freemi
         }
         DaemonMaintenance.show_submit(caller, cmd)?
     }
+    fn linger(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        DaemonMaintenance.show_linger(caller, cmd)?
+    }
+    fn waiting() -> Option<freemix.ingress.ShowMark> { DaemonMaintenance.show_waiting() }
+    fn settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool { DaemonMaintenance.show_settled(mark, hold) }
     fn begin_import(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,
         now_ms: u64) -> Option<freemix.protocol.CommandResult> {
         if ImportQueue.owner().is_some() || LutQueue.owner().is_some() { return .Some(import_busy(cmd.id)) }

@@ -75,7 +75,7 @@ priv fn cks_iso(id: str, command: freemix.protocol.IsoCommand) -> bool needs { f
     let request = freemix.protocol.IsoControlRequest {
         request_id: id.clone(), idempotency_key: id.clone(), expected_revision: .None, deadline_ms: .None, command,
     }
-    freemix.server.ShowHost.control_iso(caller, request, std.sys.Clock.now() / 1_000_000) is .Some(.Accepted { .. })
+    freemix.server.ShowHost.control_iso(caller, request, std.sys.Clock.now() / 1_000_000) is .Answer(.Accepted { .. })
 }
 
 test "deck clocks: a real deck, recorder and ISO take drive the daemon's clocks through its frame tick" {

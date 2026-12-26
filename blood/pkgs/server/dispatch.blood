@@ -99,6 +99,10 @@ priv fn authority_error_result(
         // Desks recognise these two words, whatever the code.
         .OutcomeUnknown { detail } => rejected_command_result(
             command_id, "outcome_unknown", "outcome unknown: ${detail}", current_revision, true, Option.None),
+        .Pending => rejected_command_result(
+            command_id, "outcome_unknown", "outcome unknown: ${freemix.ingress.PENDING_WORDS}", current_revision, true, Option.None),
+        .Busy => rejected_command_result(command_id, freemix.ingress.BUSY_CODE, freemix.ingress.BUSY_WORDS, current_revision, true,
+            Option.Some(freemix.protocol.RefusalCode.ResourceExhausted)),
         .Internal { detail } => rejected_command_result(
             command_id,
             "internal",
@@ -346,6 +350,9 @@ pub fn dispatch_managed_line(
                             note_result_revision(mut core, index, value.clone())
                             let _ = enqueue_command_result(mut core, session_id, value, now_ms)
                         }
+                        .Err(.Pending) => core.unanswered.push(UnansweredCommand {
+                            caller, command: command.clone(), authoring: authoring.is_some(),
+                        }),
                         .Err(error) => {
                             core.metrics.authority_submit_errors_total =
                                 core.metrics.authority_submit_errors_total.saturating_add(1)

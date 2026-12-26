@@ -158,6 +158,41 @@ priv fn append_project_next(mut memory: WriterMemory, root: str, base_revision: 
     mutation
 }
 
+/// One command of several that go to the journal one after the other.
+pub struct ProjectStep {
+    pub base_revision: u64
+    pub key: str
+    pub command_id: str
+    pub payload: str
+    pub target_frame: u64
+    pub next: freemix.model.Project
+    pub outputs: Vec<str>
+}
+
+/// The records that are on the disk, in order, and why the one after them is not surely there. No later one was tried.
+pub struct ProjectRun {
+    pub records: Vec<JournalMutation> = []
+    pub failure: Option<PersistenceError> = .None
+}
+
+/// Every record has its own write and its own sync. In one write a power cut could spoil a record and keep one after it,
+/// and a journal that is broken before its end cannot be opened.
+priv fn append_projects_next(mut memory: WriterMemory, root: str, previous: freemix.model.Project, steps: [ProjectStep]) -> ProjectRun needs { std.sys.Fs } {
+    let run = ProjectRun {}
+    let before = previous.clone()
+    for step in steps {
+        match (try append_project_next(mut memory, root, step.base_revision, step.key, step.command_id, step.payload, step.target_frame, before, step.next, step.outputs)) {
+            .Ok(record) => run.records.push(record),
+            .Err(why) => {
+                run.failure = .Some(why)
+                break
+            },
+        }
+        before = step.next.clone()
+    }
+    run
+}
+
 /// A record without a project edit, whatever sequence it was made with: what
 /// happened to an action, or a refusal.
 priv fn append_outcome_next(mut memory: WriterMemory, root: str, record: JournalMutation)

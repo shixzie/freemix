@@ -26,6 +26,7 @@ const words={
   offline:t('No connection. Trying again…','Sin conexión. Reintentando…'),
   barred:t('Too much at once. This device can draw again in half a minute.','Demasiado a la vez. Este dispositivo podrá dibujar de nuevo en medio minuto.'),
   no_button:t('This button is not set up.','Este botón no está configurado.'),
+  unknown:t('The studio did not confirm that. Look before you press again.','El estudio no lo confirmó. Mira antes de volver a pulsar.'),
   button:t('The studio could not do that now.','El estudio no pudo hacer eso ahora.')
 };
 const say=text=>{if($('status').textContent!==text)$('status').textContent=text;};

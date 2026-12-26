@@ -130,7 +130,8 @@ priv fn bridge_server_line(
 priv fn authority_error_code(error: freemix.ingress.AuthorityError) -> str {
     match error.clone() {
         .Unavailable { .. } => "authority_unavailable",
-        .OutcomeUnknown { .. } => "outcome_unknown",
+        .OutcomeUnknown { .. } | .Pending => "outcome_unknown",
+        .Busy => freemix.ingress.BUSY_CODE,
         .Internal { .. } => "authority_internal",
         .SessionInvalid { .. } => "authority_session_invalid",
     }
@@ -140,6 +141,8 @@ priv fn authority_error_message(error: freemix.ingress.AuthorityError) -> str {
     match error.clone() {
         .Unavailable { detail } => detail.clone(),
         .OutcomeUnknown { detail } => detail.clone(),
+        .Pending => freemix.ingress.PENDING_WORDS,
+        .Busy => freemix.ingress.BUSY_WORDS,
         .Internal { detail } => detail.clone(),
         .SessionInvalid { reason } => reason.clone(),
     }
@@ -147,7 +150,7 @@ priv fn authority_error_message(error: freemix.ingress.AuthorityError) -> str {
 
 priv fn authority_error_retryable(error: freemix.ingress.AuthorityError) -> bool {
     match error.clone() {
-        .Unavailable { .. } | .OutcomeUnknown { .. } => true,
+        .Unavailable { .. } | .OutcomeUnknown { .. } | .Pending | .Busy => true,
         .Internal { .. } => false,
         .SessionInvalid { .. } => false,
     }
@@ -157,7 +160,8 @@ priv fn authority_error_reason(error: freemix.ingress.AuthorityError) -> Option<
     match error.clone() {
         .Unavailable { .. } => Option.Some(freemix.protocol.RefusalCode.Unavailable),
         .Internal { .. } => Option.Some(freemix.protocol.RefusalCode.Internal),
-        .OutcomeUnknown { .. } => Option.None,
+        .Busy => Option.Some(freemix.protocol.RefusalCode.ResourceExhausted),
+        .OutcomeUnknown { .. } | .Pending => Option.None,
         .SessionInvalid { .. } => Option.Some(freemix.protocol.RefusalCode.PermissionDenied),
     }
 }

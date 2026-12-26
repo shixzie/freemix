@@ -5,6 +5,7 @@
  *   SLOW_SPARE  but not those below this one, if it is given
  *   SLOW_GATE   a file of 16 bytes: the CLOCK_MONOTONIC time in ns until which calls wait, then
  *               1 = syncs only, 2 = also writes, renames, links, unlinks and creating files
+ *   SLOW_EVEN   every sync takes this many microseconds longer, for a disk that is as fast in every run
  *   SLOW_LOG    one line for each call: op, thread, start in ns, time in us, path */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -22,6 +23,7 @@ static volatile unsigned long long *gate;
 static int out = -1;
 static char root[1024], see[1024], spare[1024];
 static size_t root_len, see_len, spare_len;
+static unsigned even;
 
 __attribute__((constructor)) static void begin(void) {
     const char *r = getenv("SLOW_ROOT"), *g = getenv("SLOW_GATE"), *l = getenv("SLOW_LOG"), *e = getenv("SLOW_SEE");
@@ -31,6 +33,7 @@ __attribute__((constructor)) static void begin(void) {
     root_len = strlen(root);
     if (getenv("SLOW_SPARE")) snprintf(spare, sizeof spare, "%s", getenv("SLOW_SPARE"));
     spare_len = strlen(spare);
+    if (getenv("SLOW_EVEN")) even = atoi(getenv("SLOW_EVEN"));
     int fd = open(g, O_RDONLY | O_CLOEXEC);
     void *p = fd < 0 ? MAP_FAILED : mmap(0, 16, PROT_READ, MAP_SHARED, fd, 0);
     if (p != MAP_FAILED) gate = p;
@@ -61,6 +64,7 @@ static unsigned long long wait_for(int level, const char *path) {
     unsigned long long from = now();
     if (strncmp(path, root, root_len) || (spare_len && !strncmp(path, spare, spare_len))) return from;
     while (gate && gate[1] >= (unsigned long long)level && now() < gate[0]) usleep(500);
+    if (even && level == 1) usleep(even);
     return from;
 }
 

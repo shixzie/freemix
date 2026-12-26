@@ -56,6 +56,7 @@ test "social live: the launch file names one platform per source and keeps secre
 }
 
 test "social live: only an approved and featured message reaches the title, through one commit each" {
+    let held = HeldFeeds {}
     let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
     provide { SocialDesk.Live(launch), std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
         let core = fd_core(feed_show(4, 9))
@@ -67,7 +68,7 @@ test "social live: only an approved and featured message reaches the title, thro
         SocialDesk.finish(0, .Ok(freemix.social.SocialRead {
             messages: [social_incoming("m2", "Second", 2), social_incoming("m1", "First one", 1)]
         }), 20)
-        assert tick_social(mut core, 200) == 0 && core.revision() == 0
+        assert tick_social(mut core, mut held, 200) == 0 && core.revision() == 0
         let seen = SocialDesk.view(social_caller(.Operator), 0, 200)?
         assert seen.waiting == 2 && seen.pending[0].message == "m1" && !seen.produce && seen.title == "attached"
         assert seen.sources[0].state == "live" && seen.sources[0].accepted == 2
@@ -78,11 +79,11 @@ test "social live: only an approved and featured message reaches the title, thro
         assert (try SocialDesk.act(social_caller(.Graphics), social_ask("feature", "m1"), 200)) is .Err(.Conflict)
         SocialDesk.act(social_caller(.Operator), social_ask("approve", "m1"), 210)?
         assert (try SocialDesk.act(social_caller(.Operator), social_ask("feature", "m1"), 210)) is .Err(.Denied)
-        assert tick_social(mut core, 300) == 0 && core.revision() == 0
+        assert tick_social(mut core, mut held, 300) == 0 && core.revision() == 0
         SocialDesk.act(social_caller(.Graphics), social_ask("feature", "m1"), 310)?
-        assert tick_social(mut core, 400) == 0 && core.revision() == 1
+        assert tick_social(mut core, mut held, 400) == 0 && core.revision() == 1
         assert core.show().titles[0].runtime.value(field) == .Some(.Text("First"))
-        assert tick_social(mut core, 500) == 0 && core.revision() == 1
+        assert tick_social(mut core, mut held, 500) == 0 && core.revision() == 1
 
         // Another operator writes, so ours stops until it is taken back.
         let input = freemix.types.InputId { value: 7 }
@@ -90,18 +91,18 @@ test "social live: only an approved and featured message reaches the title, thro
             fields: [freemix.titles.FieldUpdate.new(field, .Text("Manual"))] }
         assert freemix.control.submit_feed_fields(mut core, input, 4, 500, write).is_none()
         SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "clear" }, 510)?
-        assert tick_social(mut core, 600) == 1 && tick_social(mut core, 1_200) == 0
+        assert tick_social(mut core, mut held, 600) == 1 && tick_social(mut core, mut held, 1_200) == 0
         assert core.show().titles[0].runtime.value(field) == .Some(.Text("Manual"))
         assert SocialDesk.view(social_caller(.Graphics), 0, 1_200)?.title == "held"
         assert (try SocialDesk.act(social_caller(.Operator), SocialAsk { op: "resume_title" }, 1_200)) is .Err(.Denied)
         SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "resume_title" }, 1_200)?
-        assert tick_social(mut core, 1_300) == 0
+        assert tick_social(mut core, mut held, 1_300) == 0
         assert core.show().titles[0].runtime.value(field) == .Some(.Text(""))
 
         // A replaced input ends the mapping for this run.
         SocialDesk.act(social_caller(.Graphics), social_ask("feature", "m1"), 1_310)?
         core.engine.runtime_update { mut show => show.inputs[0].generation += 1 }
-        assert tick_social(mut core, 1_400) == 1
+        assert tick_social(mut core, mut held, 1_400) == 1
         assert SocialDesk.view(social_caller(.Graphics), 0, 1_400)?.title == "detached"
     }
 }

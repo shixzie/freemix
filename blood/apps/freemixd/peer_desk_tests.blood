@@ -1,0 +1,304 @@
+namespace freemixd_main
+
+priv fn pdt_name(key: str) -> freemix.protocol.CommandMessage {
+    bun_command(key, key, .RenameInput { input: freemix.protocol.WireInputId { value: 1 }, name: key.clone() })
+}
+
+priv fn pdt_admin() -> freemix.ingress.CallerContext { freemix.ingress.CallerContext { principal_id: 8, session_id: 8, role: .Admin } }
+
+test "peer desk: callers with one answer hold the show together for one limit, until the disk finishes something" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("hold.freemix")?
+        let config = control_config_for(daemon_options("hold.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "hold.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                let who = pdt_admin()
+                // Behind a session's command, and still with the whole limit.
+                assert (try freemix.ingress.Authority.submit(who, pdt_name("a"))) is .Err(.Pending)
+                let start = freemix.persistence.ProjectPersistence.waited_ns()
+                assert (try freemix.ingress.submit_now(who, pdt_name("b"))) is .Err(.OutcomeUnknown { .. })
+                let first = freemix.persistence.ProjectPersistence.waited_ns() - start
+                assert first >= PEER_LINGER_NS && first < 2 * PEER_LINGER_NS
+                for n in 0..5 { assert (try freemix.ingress.submit_now(who, pdt_name("n${n}"))) is .Err(.OutcomeUnknown { .. }) }
+                assert freemix.persistence.ProjectPersistence.waited_ns() - start - first < PEER_LINGER_NS / 2
+                assert disk.turn()
+                let _ = DaemonMaintenance.journal_turn(false)
+                let again = freemix.persistence.ProjectPersistence.waited_ns()
+                assert (try freemix.ingress.submit_now(who, pdt_name("b"))) is .Err(.OutcomeUnknown { .. })
+                assert freemix.persistence.ProjectPersistence.waited_ns() - again >= PEER_LINGER_NS
+                while freemix.ingress.Authority.waiting().is_some() {
+                    assert disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                }
+                assert DaemonMaintenance.revision() == 7
+                assert (try freemix.ingress.submit_now(who, pdt_name("b"))) is .Ok(.Accepted { id: "b", revision: 2, .. })
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            }
+        }
+    }
+}
+
+/// The whole daemon side on a disk that does one job when it is told to.
+test "peer desk: commands on a slow disk keep their order, are answered once each and never hold the show" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("slow.freemix")?
+        let config = control_config_for(daemon_options("slow.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "slow.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                let who = pdt_admin()
+                assert (try freemix.ingress.Authority.submit(who, pdt_name("a"))) is .Err(.Pending)
+                assert (try freemix.ingress.Authority.submit(who, pdt_name("b"))) is .Err(.Pending)
+                assert (try freemix.ingress.Authority.submit(who, pdt_name("a"))) is .Err(.Pending)
+                // One who cannot come back is told that it is still going on, and not that it failed.
+                assert (try freemix.ingress.submit_now(who, pdt_name("c"))) is .Err(.OutcomeUnknown { .. })
+                // Between two frames it waits for as long as the thread would sleep, and no longer.
+                let before = freemix.persistence.ProjectPersistence.waited_ns()
+                DaemonMaintenance.journal_idle(JOURNAL_IDLE_MS)
+                let idle = freemix.persistence.ProjectPersistence.waited_ns() - before
+                assert idle >= 5_000_000 && idle < 50_000_000 && DaemonMaintenance.revision() == 0
+                for frame in 1..=3 {
+                    assert DaemonMaintenance.tick(frame, frame * 33).frame == frame
+                    assert DaemonMaintenance.journal_turn(false).is_none() && DaemonMaintenance.revision() == 0
+                }
+                let _ = disk.turn()
+                let _ = DaemonMaintenance.journal_turn(false)
+                assert DaemonMaintenance.revision() == 1 && freemix.ingress.Authority.snapshot()?.inputs[0].name == "a"
+                assert (try freemix.ingress.Authority.submit(who, pdt_name("b"))) is .Err(.Pending)
+                assert (try freemix.ingress.Authority.submit(who, pdt_name("a"))) is .Ok(.Accepted { id: "a", revision: 1, .. })
+                // Its receipt answers from now on, in its place behind the others.
+                for n in 0..62 { assert (try freemix.ingress.Authority.submit(who, pdt_name("n${n}"))) is .Err(.Pending) }
+                assert (try freemix.ingress.Authority.submit(who, pdt_name("full"))) is .Err(.Busy)
+                while freemix.ingress.Authority.waiting().is_some() {
+                    let _ = disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                }
+                assert DaemonMaintenance.revision() == 65 && freemix.ingress.Authority.snapshot()?.inputs[0].name == "n61"
+                assert (try freemix.ingress.Authority.submit(who, pdt_name("b"))) is .Ok(.Accepted { id: "b", revision: 2, .. })
+                assert (try freemix.ingress.Authority.submit(who, pdt_name("c"))) is .Ok(.Accepted { id: "c", revision: 3, .. })
+                // The same key for something else is refused, as on a good disk.
+                let other = pdt_name("b")
+                other.payload = .Cut
+                assert (try freemix.ingress.Authority.submit(who, other)) is .Ok(.Rejected { code: "conflict", .. })
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+                let _ = DaemonMaintenance.journal_turn(true)
+                assert DaemonMaintenance.checkpoint()? == DaemonMaintenance.revision()
+            }
+        }
+    }
+}
+
+test "peer desk: a full queue does not deny a command that was accepted" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("full.freemix")?
+        let config = control_config_for(daemon_options("full.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "full.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                let who = pdt_admin()
+                assert (try freemix.ingress.Authority.submit(who, pdt_name("a"))) is .Ok(.Accepted { revision: 1, .. })
+                freemix.persistence.JournalLane.begin()
+                for n in 0..64 { assert (try freemix.ingress.Authority.submit(who, pdt_name("n${n}"))) is .Err(.Pending) }
+                let again = try freemix.ingress.Authority.submit(who, pdt_name("a"))
+                freemix.persistence.JournalLane.close()
+                assert again is .Ok(.Accepted { revision: 1, .. })
+            }
+        }
+    }
+}
+
+test "peer desk: a late retry of a waiting command is not told that nothing happened" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("late.freemix")?
+        let config = control_config_for(daemon_options("late.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "late.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                freemix.persistence.JournalLane.begin()
+                let who = pdt_admin()
+                assert (try freemix.ingress.Authority.submit(who, pdt_name("a"))) is .Err(.Pending)
+                let known = freemix.server.ProductionHost.command_receipt(who, pdt_name("a"))
+                freemix.persistence.JournalLane.close()
+                assert known.is_some()
+            }
+        }
+    }
+}
+
+test "peer desk: a click on the picture wall does not pass the commands that were sent before it" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("pass.freemix")?
+        let config = control_config_for(daemon_options("pass.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "pass.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                assert request_wall(.Admin, "edit", .Set { slot: 2, definition: test_wall() })?.revision == 1
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                let who = freemix.ingress.CallerContext { principal_id: 8, session_id: 4, role: .Operator }
+                let two = freemix.protocol.WireInputId { value: 2 }
+                assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("a"))) is .Err(.Pending)
+                assert (try freemix.ingress.Authority.submit(who, bun_command("two", "two", .SelectPreview { input: two }))) is .Err(.Pending)
+                assert disk.turn()
+                let _ = DaemonMaintenance.tick(1, 33)
+                assert DaemonMaintenance.revision() == 2
+                let click = request_wall(.Operator, "click", .Preview { slot: 2, view: .Confidence, x: 2, y: 2, width: 160, height: 90 })?
+                let taken = click.response.error is .Some(words) && words.contains("carried out")
+                for _ in 0..3 {
+                    freemix.persistence.JournalLane.close()
+                    while disk.turn() {}
+                    freemix.persistence.JournalLane.end()
+                    let _ = DaemonMaintenance.journal_turn(true)
+                }
+                let preview = freemix.ingress.Authority.snapshot()?.desired_preview.value
+                assert !taken || preview == 3
+            }
+        }
+    }
+}
+
+/// A function as a vMix listener carries it out.
+priv fn pdt_vmix(query: str, id: str, mut presets: freemix.api.VmixPresets) -> str needs { freemix.api.VmixHost } {
+    let .Ok(.Call(call)) = (try freemix.api.parse_http_query(query)) else { return "no function" }
+    if (try freemix.api.vmix_show_now(call.op)) is .Err(why) { return why.message() }
+    dv_call(query, id, mut presets) ?? "done"
+}
+
+test "peer desk: two presses of a vMix toggle on a slow disk never do the same thing twice" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("twice.freemix")?
+        let config = control_config_for(daemon_options("twice.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "twice.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                let strip: [freemix.automation.SurfaceFader] = [.Strip(freemix.types.InputId { value: 1 })]
+                let presets = freemix.api.VmixPresets.new()
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                let before = SurfaceShow.read_surface(strip).level(strip[0])
+                assert pdt_vmix("Function=Audio&Input=1", "one", mut presets).starts_with("outcome unknown")
+                assert pdt_vmix("Function=Audio&Input=1", "two", mut presets).starts_with("journal_busy")
+                // What is so already in the old show may not be so in the next one.
+                let shown = freemix.ingress.Authority.snapshot()?.desired_preview.value
+                assert pdt_vmix("Function=PreviewInput&Input=${shown}", "same", mut presets).starts_with("journal_busy")
+                // This one waits for nothing.
+                assert pdt_vmix("Function=SetDynamicValue1&Value=x", "kept", mut presets) == "done"
+                assert disk.turn()
+                let _ = DaemonMaintenance.journal_turn(false)
+                let once = SurfaceShow.read_surface(strip).level(strip[0])
+                assert pdt_vmix("Function=Audio&Input=1", "three", mut presets).starts_with("outcome unknown")
+                assert disk.turn()
+                let _ = DaemonMaintenance.journal_turn(false)
+                let twice = SurfaceShow.read_surface(strip).level(strip[0])
+                assert DaemonMaintenance.revision() == 2 && once != before && twice == before
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            }
+        }
+    }
+}
+
+priv fn pdt_muted() -> bool needs { SurfaceShow } {
+    let targets: [freemix.automation.SurfaceFader] = [.Master]
+    if SurfaceShow.read_surface(targets).level(.Master) is .Some(level) { level.muted } else { false }
+}
+
+test "peer desk: two presses of a mute button on a slow disk mute and open again, and one that waited too long does nothing" {
+    let surfaces = su_config()?
+    provide { SuWire, SuCables, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("mute.freemix")?
+        let config = control_config_for(daemon_options("mute.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { OscNet, freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "mute.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()), ControlSurface.Live(surfaces) } {
+                let press = b"\x90\x3C\x7F\x90\x3C\x00"
+                let disk = freemix.persistence.JournalWriter.new()
+                let _ = ControlSurface.open()?
+                let _ = DaemonMaintenance.tick(1, 33)
+                ControlSurface.poll_once(33)
+                freemix.persistence.JournalLane.begin()
+                // A lamp has just been set. For a moment what comes back from its button may be its echo.
+                SuMidi.play(press)
+                let _ = DaemonMaintenance.tick(20, 660)
+                ControlSurface.poll_once(660)
+                SuMidi.play(press)
+                for frame in 36..=38 {
+                    let _ = DaemonMaintenance.tick(frame, frame * 33)
+                    ControlSurface.poll_once(frame * 33)
+                }
+                assert DaemonMaintenance.revision() == 0
+                assert freemix.ingress.Authority.waiting().is_some()
+                assert disk.turn()
+                let _ = DaemonMaintenance.journal_turn(false)
+                let _ = DaemonMaintenance.tick(39, 1_287)
+                assert DaemonMaintenance.revision() == 1 && pdt_muted()
+                ControlSurface.poll_once(1_287)
+                assert freemix.ingress.Authority.waiting().is_some()
+                assert disk.turn()
+                let _ = DaemonMaintenance.journal_turn(false)
+                let _ = DaemonMaintenance.tick(40, 1_320)
+                assert DaemonMaintenance.revision() == 2 && !pdt_muted()
+                // Behind a command that takes longer than a second.
+                assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("slow"))) is .Err(.Pending)
+                SuMidi.play(press)
+                for step in 0..5 {
+                    let _ = DaemonMaintenance.tick(60 + step, 1_980 + step * 300)
+                    ControlSurface.poll_once(1_980 + step * 300)
+                }
+                assert freemix.ingress.Authority.waiting().is_some()
+                assert disk.turn()
+                let _ = DaemonMaintenance.journal_turn(false)
+                let _ = DaemonMaintenance.tick(80, 3_300)
+                ControlSurface.poll_once(3_300)
+                assert freemix.ingress.Authority.waiting() is .None && DaemonMaintenance.revision() == 3 && ControlSurface.report().input.dropped == 1
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            }
+        }
+    }
+}
+
+test "peer desk: commands that wait go to the writer a few at a time, and one that would be refused has its answer in its place" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("few.freemix")?
+        let config = control_config_for(daemon_options("few.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "few.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                let who = pdt_admin()
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                let wrong = pdt_name("wrong")
+                wrong.payload = .RenameInput { input: freemix.protocol.WireInputId { value: 99 }, name: "nobody" }
+                // Bound to the show that the one before it leaves.
+                let bound = pdt_name("bound")
+                bound.expected_revision = .Some(4)
+                let row = [pdt_name("a"), pdt_name("b"), pdt_name("c"), pdt_name("d"), bound, pdt_name("e"), wrong, pdt_name("f")]
+                for i in 0..row.len() { assert (try freemix.ingress.Authority.submit(who, row[i].clone())) is .Err(.Pending) }
+                // Job by job: a; b, c, d and bound; e; f.
+                for reached in [1u64, 5, 6, 7] {
+                    assert freemix.ingress.Authority.waiting().is_some() && disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                    assert DaemonMaintenance.revision() == reached
+                }
+                assert freemix.ingress.Authority.waiting().is_none() && freemix.ingress.Authority.snapshot()?.inputs[0].name == "f"
+                let at: u64 = 0
+                for i in 0..row.len() {
+                    if i == 6 { continue }
+                    at += 1
+                    assert (try freemix.ingress.Authority.submit(who, row[i].clone())) is .Ok(.Accepted { revision, .. }) && revision == at
+                }
+                assert (try freemix.ingress.Authority.submit(who, row[6].clone())) is .Ok(.Rejected { current_revision: 6, .. })
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            }
+        }
+    }
+}

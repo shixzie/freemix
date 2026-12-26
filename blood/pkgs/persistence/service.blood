@@ -5,6 +5,15 @@ namespace freemix.persistence
 /// payloads are persisted opaquely. The `.Disk` layer routes every op through
 /// `std.sys.Fs`, so tests can provide `std.sys.MemFs` under it.
 pub service ProjectPersistence default ProjectPersistence.Disk {
+    /// How long all calls of this frame together may wait for the disk. Only `.Behind` leaves work unfinished:
+    /// a call that takes longer fails with `.Pending`, goes on, and `landed` has its outcome.
+    fn frame(_budget_ns: i64) {}
+    /// The next calls may wait this much more, in time that no picture needs.
+    fn grant(_more_ns: i64) {}
+    /// The outcome of the oldest call that failed with `.Pending`, waiting for it for at most `wait_ns`.
+    fn landed(_wait_ns: i64) -> Option<JournalDone> { .None }
+    /// How long all calls of `landed` have waited, together.
+    fn waited_ns() -> i64 { 0 }
     fn save_project(root: str, project: freemix.model.Project) fails { PersistenceError }
     fn load_project(root: str) -> freemix.model.Project fails { PersistenceError }
     fn recover(root: str) -> RecoveredState fails { PersistenceError }
@@ -14,6 +23,8 @@ pub service ProjectPersistence default ProjectPersistence.Disk {
     fn append_project(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64, previous: freemix.model.Project, next: freemix.model.Project) -> JournalMutation fails { PersistenceError }
     /// `append_project` for a grouped output command, whose receipt keeps each outcome.
     fn append_output_group(root: str, base_revision: u64, key: str, command_id: str, payload: str, outputs: Vec<str>, previous: freemix.model.Project, next: freemix.model.Project) -> JournalMutation fails { PersistenceError }
+    /// `append_project` for each step in turn, every record written and synced before the next. The first that fails ends it.
+    fn append_projects(root: str, previous: freemix.model.Project, steps: Vec<ProjectStep>) -> ProjectRun fails { PersistenceError }
     fn append_irreversible(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64, progress: Option<JournalProgress>) -> JournalMutation fails { PersistenceError }
     fn append_refusal(root: str, base_revision: u64, key: str, command_id: str, payload: str, code: str, message: str, retryable: bool, progress: Option<JournalProgress>) -> JournalMutation fails { PersistenceError }
     fn checkpoint(root: str, project: freemix.model.Project, applied_through_sequence: u64) -> CompactionReport fails { PersistenceError }
@@ -57,6 +68,9 @@ pub layer ProjectPersistence.Disk: ProjectPersistence needs { std.sys.Fs } {
     }
     fn append_output_group(root: str, base_revision: u64, key: str, command_id: str, payload: str, outputs: Vec<str>, previous: freemix.model.Project, next: freemix.model.Project) -> JournalMutation fails { PersistenceError } {
         memory.with { mut m => append_project_next(mut m, root, base_revision, key, command_id, payload, 0, previous, next, outputs)? }
+    }
+    fn append_projects(root: str, previous: freemix.model.Project, steps: Vec<ProjectStep>) -> ProjectRun fails { PersistenceError } {
+        memory.with { mut m => append_projects_next(mut m, root, previous, steps.view_of()) }
     }
     fn append_irreversible(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64, progress: Option<JournalProgress>) -> JournalMutation fails { PersistenceError } {
         let record = irreversible_mutation(1, base_revision, key, command_id, payload, target_frame)

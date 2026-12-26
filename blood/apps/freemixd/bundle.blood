@@ -33,9 +33,9 @@ pub fn boot_error_message(error: BootError) -> str {
 
 pub fn authority_error_message(error: freemix.ingress.AuthorityError) -> str {
     match error {
-        .Unavailable { detail } => detail.clone(),
-        .OutcomeUnknown { detail } => detail.clone(),
-        .Internal { detail } => detail.clone(),
+        .Unavailable { detail } | .OutcomeUnknown { detail } | .Internal { detail } => detail.clone(),
+        .Pending => freemix.ingress.PENDING_WORDS,
+        .Busy => freemix.ingress.BUSY_WORDS,
         .SessionInvalid { reason } => reason.clone(),
     }
 }

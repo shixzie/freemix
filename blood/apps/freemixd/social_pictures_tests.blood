@@ -58,6 +58,7 @@ priv fn pic_field(core: freemix.control.ControlCore, id: u64) -> str {
 }
 
 test "social pictures: a title shows the picture of the message on air and nothing from the one before" {
+    let held = HeldFeeds {}
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
     provide { Vetting.Off, SocialDesk.Live(launch), std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk,
         http.Client.Stub(http.ClientStubConfig.empty()) } {
@@ -71,41 +72,42 @@ test "social pictures: a title shows the picture of the message on air and nothi
         SocialDesk.open(1_900_000_000_000, 0)
         SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("m1", "one", "photo"), pic_message("m2", "two", ""), pic_message("m3", "", "")] }, 0)
         // A message alone asks for nothing.
-        assert tick_social(mut core, 100) == 0 && SocialDesk.claim_picture() is .None
+        assert tick_social(mut core, mut held, 100) == 0 && SocialDesk.claim_picture() is .None
         for id in ["m1", "m2", "m3"] { SocialDesk.act(social_caller(.Operator), pic_do("approve", id), 110)? }
         SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m1"), 120)?
-        assert tick_social(mut core, 200) == 0 && core.revision() == 1
+        assert tick_social(mut core, mut held, 200) == 0 && core.revision() == 1
         assert mount_social_pictures(mut live) == 0
         assert pic_field(core, 2) == blank && pic_drawn(mut live, core.show())? == (0, 0)
 
         // What is on air goes first. Both arrive, and one write brings them in with their pixels.
         assert social_picture_once(launch, mut clients) && social_picture_once(launch, mut clients)
-        assert tick_social(mut core, 300) == 0 && core.revision() == 2
+        assert tick_social(mut core, mut held, 300) == 0 && core.revision() == 2
         assert mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (203, 90)
         assert freemix.persistence.is_live_asset(pic_field(core, 2)) && !pic_field(core, 2).contains("bsky")
-        assert tick_social(mut core, 400) == 0 && mount_social_pictures(mut live) == 0 && core.revision() == 2
+        assert tick_social(mut core, mut held, 400) == 0 && mount_social_pictures(mut live) == 0 && core.revision() == 2
 
         // The next one is not ready yet: nothing, not the last face.
         SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m2"), 410)?
-        assert tick_social(mut core, 500) == 0 && mount_social_pictures(mut live) == 0
+        assert tick_social(mut core, mut held, 500) == 0 && mount_social_pictures(mut live) == 0
         assert core.show().titles[0].runtime.value(freemix.titles.FieldId.new(1)) == .Some(.Text("Text m2"))
         assert pic_field(core, 2) == blank && pic_field(core, 3) == blank && pic_drawn(mut live, core.show())? == (0, 0)
         assert live.roster.titles.is_empty()
-        assert social_picture_once(launch, mut clients) && tick_social(mut core, 600) == 0 && mount_social_pictures(mut live) == 0
+        assert social_picture_once(launch, mut clients) && tick_social(mut core, mut held, 600) == 0 && mount_social_pictures(mut live) == 0
         assert pic_drawn(mut live, core.show())? == (37, 0)
 
         // One without pictures, one still in memory, then off air.
         SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m3"), 610)?
-        assert tick_social(mut core, 700) == 0 && mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (0, 0)
+        assert tick_social(mut core, mut held, 700) == 0 && mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (0, 0)
         SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m1"), 710)?
-        assert tick_social(mut core, 800) == 0 && mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (203, 90)
+        assert tick_social(mut core, mut held, 800) == 0 && mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (203, 90)
         SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "clear" }, 810)?
-        assert tick_social(mut core, 900) == 0 && mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (0, 0)
+        assert tick_social(mut core, mut held, 900) == 0 && mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (0, 0)
         assert live.roster.titles.is_empty() && http.ClientStubCtrl.requests().len() == 3
     }
 }
 
 test "social pictures: an unreadable picture leaves the title's text alone and its element empty" {
+    let held = HeldFeeds {}
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
     provide { Vetting.Off, SocialDesk.Live(launch), std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk,
         http.Client.Stub(http.ClientStubConfig.empty()) } {
@@ -115,10 +117,10 @@ test "social pictures: an unreadable picture leaves the title's text alone and i
         SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("m1", "one", "")] }, 0)
         SocialDesk.act(social_caller(.Operator), pic_do("approve", "m1"), 10)?
         SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m1"), 10)?
-        assert tick_social(mut core, 200) == 0
+        assert tick_social(mut core, mut held, 200) == 0
         let clients: Map<str, str> = Map.new()
         assert social_picture_once(launch, mut clients)
-        for now in [300u64, 400, 500] { assert tick_social(mut core, now) == 0 }
+        for now in [300u64, 400, 500] { assert tick_social(mut core, mut held, now) == 0 }
         assert core.revision() == 1 && pic_field(core, 2) == social_picture_uri("")
         assert SocialDesk.view(social_caller(.Operator), 0, 500)?.approved[0].pictures.avatar is .Some(report) && report.state == "blocked"
     }

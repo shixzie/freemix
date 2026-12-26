@@ -59,97 +59,81 @@ priv fn unknown_action(core: ControlCore, id: str) -> freemix.protocol.CommandRe
         core.revision(), false, .Some(.Unavailable))
 }
 
+/// The answer to a key whose action is still under way.
+pub fn unfinished_replay_action(core: ControlCore, id: str) -> freemix.protocol.CommandResult { unknown_action(core, id) }
+
 /// For an evicted answer or a disk failure after the worker acted, keep the
 /// original reservation. A final refusal would falsely imply no change.
 pub fn uncertain_replay_action(core: ControlCore, permit: ReplayPermit) -> freemix.protocol.CommandResult {
     unknown_action(core, permit.id)
 }
 
-priv fn write_decision(
-    mut core: ControlCore, permit: ReplayPermit, key: str, error: Option<freemix.protocol.CommandResult>, now_ms: u64,
-) -> bool needs { freemix.persistence.ProjectPersistence } {
-    let .Some(root) = core.bundle_root.clone() else { return false }
-    if (try confirm_checkpoint(mut core, root)).is_err() { return false }
-    let .Ok(mark) = (try journal_position(core)) else { return false }
-    // Moved timer anchors stay out of the journal, where an older daemon would
-    // refuse them. The next progress mark, within a second, has them again.
-    if mark is .Some(whole) { mark = .Some(freemix.persistence.JournalProgress { timers: [], ..whole.clone() }) }
-    let digest = ""
-    if mark is .Some(position) {
-        let projected = core.project_template.clone()
-        position.apply(mut projected)
-        digest = freemix.persistence.project_digest(projected) catch { _ => return false }
-    }
-    let written = try {
-        if error is .Some(.Rejected { code, message, retryable, .. }) {
-            freemix.persistence.ProjectPersistence.append_refusal(root, core.revision(), key, permit.fingerprint,
-                permit.operation, code, message, retryable, mark)?
-        } else {
-            freemix.persistence.ProjectPersistence.append_irreversible(root, core.revision(), key,
-                permit.fingerprint, permit.operation, 0, mark)?
-        }
-    }
-    let mutation = match written {
-        .Ok(value) => value,
-        .Err(error) => {
-            failed_append(mut core, error)
-            return false
-        },
-    }
-    if mark is .Some(position) {
-        position.apply(mut core.project_template)
-        core.project_sha256 = move digest
-    }
-    after_append(mut core, root, mutation.sequence, now_ms)
-    let .Some(receipt) = mutation.receipt else { return false }
-    let records = restore_receipts_from_persisted([receipt.clone()])
-    let (stored, result) = records[0].clone()
-    core.engine.record_outcome(move stored, move result)
-}
-
 /// Called with exclusive access to the project authority. The space in both
 /// internal keys places them outside the printable, whitespace-free wire ID
 /// domain. A principal cannot obtain a different principal's receipt.
-pub fn reserve_replay_action(
-    mut core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64,
-) -> Result<ReplayPermit, freemix.protocol.CommandResult>
+///
+/// None while the disk is at it or at something earlier. Call again with `again` until there is an answer. The
+/// caller sees to it that no other command with this key is started meanwhile.
+pub fn start_replay_action(
+    mut core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64, again: bool = false,
+) -> Option<Result<ReplayPermit, freemix.protocol.CommandResult>>
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     if (try cmd.validate()).is_err() {
-        return .Err(simple_rejected(cmd.id, "invalid_command", "invalid replay action", core.revision(), false, .Some(.InvalidCommand)))
+        return .Some(.Err(simple_rejected(cmd.id, "invalid_command", "invalid replay action", core.revision(), false, .Some(.InvalidCommand))))
     }
     if authorize_submit(caller, cmd.payload) is .Err(refusal) {
-        return .Err(refused_result(cmd.id, refusal, core.revision()))
+        return .Some(.Err(refused_result(cmd.id, refusal, core.revision())))
     }
     let .Some(permit) = replay_identity(core, caller, cmd) else {
-        return .Err(simple_rejected(cmd.id, "invalid_command", "invalid replay action", core.revision(), false, .Some(.InvalidCommand)))
+        return .Some(.Err(simple_rejected(cmd.id, "invalid_command", "invalid replay action", core.revision(), false, .Some(.InvalidCommand))))
     }
     let held = "replay pending ${permit.digest}"
-    if recorded_action(core, permit) is .Some(result) { return .Err(result) }
+    if again {
+        if decision_now(mut core, held) is .Some(step) { return reserved_replay(core, permit, step) }
+    } else if recorded_action(core, permit) is .Some(result) { return .Some(.Err(result)) }
     if cmd.deadline_exceeded(now_ms) {
-        return .Err(simple_rejected(cmd.id, "deadline_exceeded", "command deadline exceeded",
-            core.revision(), true, .Some(.DeadlineExceeded)))
+        return .Some(.Err(simple_rejected(cmd.id, "deadline_exceeded", "command deadline exceeded",
+            core.revision(), true, .Some(.DeadlineExceeded))))
     }
     if cmd.expected_revision is .Some(revision) && revision != core.revision() {
-        return .Err(simple_rejected(cmd.id, "revision_conflict", "expected revision does not match current revision",
-            core.revision(), true, .Some(.RevisionConflict)))
+        return .Some(.Err(simple_rejected(cmd.id, "revision_conflict", "expected revision does not match current revision",
+            core.revision(), true, .Some(.RevisionConflict))))
     }
     let unknown = unknown_action(core, cmd.id)
-    if !write_decision(mut core, permit, held, .Some(unknown), now_ms) {
-        return .Err(simple_rejected(cmd.id, "unavailable", "cannot reserve replay action in project journal",
-            core.revision(), true, .Some(.Unavailable)))
+    let step = write_decision(mut core, permit, held, .Some(unknown), now_ms)
+    reserved_replay(core, permit, step)
+}
+
+priv fn reserved_replay(core: ControlCore, permit: ReplayPermit, step: DecisionStep) -> Option<Result<ReplayPermit, freemix.protocol.CommandResult>> {
+    match step {
+        .Kept => .Some(.Ok(permit.clone())),
+        .Waiting => .None,
+        .Lost => .Some(.Err(simple_rejected(permit.id, "unavailable", "cannot reserve replay action in project journal",
+            core.revision(), true, .Some(.Unavailable)))),
     }
-    .Ok(move permit)
+}
+
+/// `start_replay_action` to its end, for a host without a show that must go on.
+pub fn reserve_replay_action(
+    mut core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64,
+) -> Result<ReplayPermit, freemix.protocol.CommandResult> needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let again = false
+    loop {
+        if start_replay_action(mut core, caller, cmd, now_ms, again) is .Some(answer) { return answer }
+        core.land_journal(std.i64.MAX)
+        again = true
+    }
 }
 
 /// Only worker-confirmed outcomes reach this point. Project commands may
 /// have advanced the show while the worker was busy, so use today's revision.
-/// `why` is the stable word for a failure.
-pub fn finish_replay_action(
+/// `why` is the stable word for a failure. None: call again with the same outcome.
+pub fn end_replay_action(
     mut core: ControlCore, permit: ReplayPermit, failure: Option<str>, now_ms: u64, why: str = "",
-) -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } {
-    if core.server != permit.server { return unknown_action(core, permit.id) }
+) -> Option<freemix.protocol.CommandResult> needs { freemix.persistence.ProjectPersistence } {
+    if core.server != permit.server { return .Some(unknown_action(core, permit.id)) }
     let key = "replay result ${permit.digest}"
-    if replay_decision(core, key, permit) is .Some(result) { return result }
+    if replay_decision(core, key, permit) is .Some(result) { return .Some(result) }
     let refusal: Option<freemix.protocol.CommandResult> = if failure is .Some(reason) {
         let detail = if reason.is_empty() || reason.len() > freemix.persistence.MAX_RECEIPT_MESSAGE_BYTES {
             "replay action refused"
@@ -157,6 +141,18 @@ pub fn finish_replay_action(
         if replay_reason_is_valid(why) && detail.len() + why.len() + 3 <= freemix.persistence.MAX_RECEIPT_MESSAGE_BYTES { detail = "${detail} [${why}]" }
         .Some(simple_rejected(permit.id, "conflict", detail, core.revision(), false, .Some(.Conflict)))
     } else { .None }
-    if !write_decision(mut core, permit, key, refusal, now_ms) { return unknown_action(core, permit.id) }
-    replay_decision(core, key, permit) ?? unknown_action(core, permit.id)
+    match write_decision(mut core, permit, key, refusal, now_ms) {
+        .Waiting => .None,
+        .Lost => .Some(unknown_action(core, permit.id)),
+        .Kept => .Some(replay_decision(core, key, permit) ?? unknown_action(core, permit.id)),
+    }
+}
+
+pub fn finish_replay_action(
+    mut core: ControlCore, permit: ReplayPermit, failure: Option<str>, now_ms: u64, why: str = "",
+) -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } {
+    loop {
+        if end_replay_action(mut core, permit, failure, now_ms, why) is .Some(answer) { return answer }
+        core.land_journal(std.i64.MAX)
+    }
 }

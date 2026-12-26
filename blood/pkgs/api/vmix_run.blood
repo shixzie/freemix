@@ -66,7 +66,7 @@ fn VmixJob.command(mut job: VmixJob, payload: freemix.protocol.CommandPayload) -
 fn VmixJob.send(mut job: VmixJob, payload: freemix.protocol.CommandPayload)
     needs { freemix.ingress.Authority } fails { ApiError } {
     let command = job.command(payload)
-    let result = freemix.ingress.Authority.submit(job.caller, command) catch { error => fail api_error_from_authority(error) }
+    let result = freemix.ingress.submit_now(job.caller, command) catch { error => fail api_error_from_authority(error) }
     job.settle(result)?
 }
 

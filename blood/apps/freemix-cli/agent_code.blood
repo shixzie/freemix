@@ -245,7 +245,7 @@ priv fn code_unmade(path: str, args: std.json.Value, e: AgentError) -> bool {
 
 /// No answer came, or the daemon cannot be reached. `open`: an earlier try may have been carried out.
 priv fn code_no_answer(e: AgentError, open: bool) -> bool {
-    e.unknown || open && e.retryable || (e.retryable || open) && e.code is "connection_failed" | "unavailable" | "session_limit" | "timeout"
+    e.unknown || open && e.retryable || (e.retryable || open) && e.code is "connection_failed" | "unavailable" | "journal_busy" | "session_limit" | "timeout"
 }
 
 /// How long it is worth asking again after `e`.

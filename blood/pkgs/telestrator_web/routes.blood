@@ -127,12 +127,13 @@ priv fn ink_fire(who: freemix.ingress.CallerContext, shortcut: u64, id: str) -> 
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
         payload: .Shortcut { operation: .Invoke { shortcut, selected: .None } }, expected_revision: .None, deadline_ms: .None,
     }
-    let result: Option<freemix.protocol.CommandResult> = try { Option.Some(freemix.ingress.Authority.submit(caller, command)?) } catch { _ => Option.None }
-    match result {
-        .Some(.Accepted { revision, .. }) => ink_json(200, "{\"seat\":0,\"points\":0,\"version\":0,\"revision\":${revision}}"),
-        .Some(.Rejected { reason: .Some(.PermissionDenied), .. }) => ink_refused(.Denied),
-        .Some(.Rejected { code, .. }) => ink_json(409, "{\"refusal\":\"button\",\"code\":${std.json.encode(code)}}"),
-        .None => ink_json(503, "{\"refusal\":\"button\",\"code\":\"unavailable\"}"),
+    match (try freemix.ingress.submit_now(caller, command)) {
+        .Ok(.Accepted { revision, .. }) => ink_json(200, "{\"seat\":0,\"points\":0,\"version\":0,\"revision\":${revision}}"),
+        .Ok(.Rejected { reason: .Some(.PermissionDenied), .. }) => ink_refused(.Denied),
+        .Ok(.Rejected { code, .. }) => ink_json(409, "{\"refusal\":\"button\",\"code\":${std.json.encode(code)}}"),
+        .Err(.OutcomeUnknown { .. }) => ink_json(503, "{\"refusal\":\"unknown\",\"code\":\"outcome_unknown\"}"),
+        .Err(.Busy) => ink_json(503, "{\"refusal\":\"button\",\"code\":\"${freemix.ingress.BUSY_CODE}\"}"),
+        .Err(_) => ink_json(503, "{\"refusal\":\"button\",\"code\":\"unavailable\"}"),
     }
 }
 

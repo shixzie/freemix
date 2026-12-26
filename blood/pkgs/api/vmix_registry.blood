@@ -215,6 +215,13 @@ pub enum VmixOp {
     PtzVirtual(VmixPtzPlace)
 }
 
+/// Whether what the function does depends on the show as it is, be it only to leave out what is so already. The others
+/// act on a camera's head or on what this listener keeps, and need not wait for the project.
+pub fn VmixOp.reads_show(op: VmixOp) -> bool {
+    !(op is .TransitionEffect(_) | .TransitionDuration(_) | .DynamicInput(_) | .DynamicValue(_) | .RefreshSurfaces
+        | .PtzDrive(_, _, _, _) | .PtzFocus(_) | .PtzRecall | .PtzStop | .PtzHome)
+}
+
 /// Why FreeMix has nothing that the function could act on. The listing groups by it.
 @derive(Copy, Eq, Show)
 pub enum VmixAbsence {

@@ -1,0 +1,138 @@
+namespace freemixd_main
+
+// Orders for the ISO recorders, live delays and guests, whose journal records wait for a slow disk while the show
+// goes on. Each is reserved in the journal, done, and its outcome recorded, one after the other. Replay orders do
+// the same in `ReplaySession`.
+
+/// More would only make each of them later. The next one is refused, with nothing written.
+priv const ACTION_QUEUE: u64 = 32
+
+priv enum DeskAction {
+    IsoStart { ticket: freemix.control.IsoTicket, command: freemix.protocol.IsoCommand }
+    IsoEnd { permit: freemix.control.IsoPermit, fault: Option<freemix.protocol.IsoFault> }
+    DelayStart { ticket: freemix.control.LiveDelayTicket, command: freemix.protocol.LiveDelayCommand }
+    DelayEnd { permit: freemix.control.LiveDelayPermit, fault: Option<freemix.protocol.LiveDelayFault> }
+    SayStart { ticket: freemix.control.GuestSayTicket, request: freemix.protocol.GuestLobbyRequest }
+    SayEnd { ticket: freemix.control.GuestSayTicket, refused: Option<str>, reply: freemix.protocol.GuestLobbyReply }
+}
+
+priv struct ActionRow {
+    caller: freemix.ingress.CallerContext
+    /// Which desk, and the caller's own key there.
+    key: str
+    action: DeskAction
+}
+
+priv struct ActionDesk { rows: Vec<ActionRow> = [] }
+
+priv enum ActionEnd {
+    Result(freemix.protocol.CommandResult)
+    /// Whether it was sent, in the lobby's words.
+    Said(freemix.protocol.GuestLobbyReply)
+    /// The journal took no reservation, so nothing was sent.
+    Unsaid
+}
+
+priv fn action_desk() -> std.sync.Mutex<ActionDesk> { std.sync.Mutex.new(ActionDesk {}) }
+
+/// Goes on with one order until it is answered or waits for the disk.
+priv fn run_action(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore,
+    receipts: std.sync.Mutex<freemix.control.LiveDelayReceipts>, mut row: ActionRow, now_ms: u64, again: bool) -> Option<ActionEnd>
+    needs { freemix.auth.AuthGate, freemix.persistence.ProjectPersistence, freemix.playback.LiveClips, GuestStudio } {
+    // The media lock is not held during any journal call.
+    let action = row.action.clone()
+    match action {
+        .IsoStart { ticket, command } => {
+            let permit = match freemix.control.start_iso_action(mut core, ticket, now_ms, again)? {
+                .Ok(value) => value,
+                .Err(answer) => return .Some(.Result(answer)),
+            }
+            row.action = .IsoEnd { permit, fault: media.with { mut live => apply_iso(mut live.iso, command) } }
+        },
+        .DelayStart { ticket, command } => {
+            let started = receipts.with { mut rows => freemix.control.start_live_delay_action(mut core, mut rows, row.caller, ticket, now_ms, again) }
+            let permit = match started? {
+                .Ok(value) => value,
+                .Err(answer) => return .Some(.Result(answer)),
+            }
+            row.action = .DelayEnd { permit, fault: media.with { mut live => apply_live_delay(mut live.delays, command) } }
+        },
+        .SayStart { ticket, request } => {
+            if !freemix.control.start_guest_say(mut core, ticket, now_ms)? { return .Some(.Unsaid) }
+            let answer = media.with { live => GuestStudio.lobby(live, row.caller, request) }
+            let reply: freemix.protocol.GuestLobbyReply = if answer is .Some(message) { message.reply.clone() } else { .Refused { refusal: .Unavailable } }
+            let refused: Option<str> = if reply is .Refused { refusal } { .Some(std.json.encode(refusal)) } else { .None }
+            row.action = .SayEnd { ticket, refused, reply }
+        },
+        _ => (),
+    }
+    end_action(mut core, receipts, row, now_ms)
+}
+
+priv fn end_action(mut core: freemix.control.ControlCore, receipts: std.sync.Mutex<freemix.control.LiveDelayReceipts>, row: ActionRow, now_ms: u64)
+    -> Option<ActionEnd> needs { freemix.persistence.ProjectPersistence } {
+    match row.action {
+        .IsoEnd { permit, fault } => .Some(.Result(freemix.control.end_iso_action(mut core, permit, fault, now_ms)?)),
+        .DelayEnd { permit, fault } => {
+            let ended = receipts.with { mut rows => freemix.control.end_live_delay_action(mut core, mut rows, permit, fault, now_ms) }
+            .Some(.Result(ended?))
+        },
+        .SayEnd { ticket, refused, reply } => if freemix.control.end_guest_say(mut core, ticket, refused, now_ms) { .Some(.Said(reply.clone())) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn ActionDesk.find(desk: ActionDesk, key: str) -> Option<u64> {
+    for i in 0..desk.rows.len() { if desk.rows[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Starts an order, or lets it wait. The caller has checked it; `key` is not yet in the desk.
+priv fn begin_action(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore, desk: std.sync.Mutex<ActionDesk>,
+    receipts: std.sync.Mutex<freemix.control.LiveDelayReceipts>, move row: ActionRow, now_ms: u64) -> Option<ActionEnd>
+    needs { freemix.auth.AuthGate, freemix.persistence.ProjectPersistence, freemix.playback.LiveClips, GuestStudio } {
+    let work = move row
+    let answer = run_action(media, mut core, receipts, mut work, now_ms, false)
+    if answer.is_none() { desk.with { mut d => d.rows.push(move work) } }
+    move answer
+}
+
+priv fn action_busy(core: freemix.control.ControlCore, id: str) -> freemix.protocol.CommandResult {
+    .Rejected { id: id.clone(), code: "unavailable", message: "the project's disk is slow and this order or too many others wait for it; ask again",
+        fields: [], current_revision: core.revision(), retryable: true, reason: .Some(.Unavailable) }
+}
+
+/// Whether an order with this key waits. Its sender may be late, but it is still carried out.
+priv fn action_waits(desk: std.sync.Mutex<ActionDesk>, key: str) -> bool { desk.with { d => d.find(key).is_some() } }
+
+/// Whether something that is ordered waits for the disk before it is done.
+priv fn orders_wait(media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<ActionDesk>) -> bool {
+    desk.with({ d => d.rows.any { row => row.action is .IsoStart { .. } | .DelayStart { .. } } }) ||
+        media.with({ live => if live.replay is .Some(session) { session.waits_for_disk() } else { false } })
+}
+
+/// Whether the desk can take one more with this key.
+priv fn action_room(desk: std.sync.Mutex<ActionDesk>, key: str) -> bool { desk.with { d => d.find(key).is_none() && d.rows.len() < ACTION_QUEUE } }
+
+/// Goes on with those that waited. At the end of the show nothing new is done any more, so `last` only records
+/// what was done; a reservation without an outcome tells the next asker that it is not known.
+priv fn turn_actions(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore, desk: std.sync.Mutex<ActionDesk>,
+    receipts: std.sync.Mutex<freemix.control.LiveDelayReceipts>, now_ms: u64, last: bool) -> Vec<freemix.server.ReplayReply>
+    needs { freemix.auth.AuthGate, freemix.persistence.ProjectPersistence, freemix.playback.LiveClips, GuestStudio } {
+    let replies: Vec<freemix.server.ReplayReply> = []
+    if (desk.with { d => d.rows.is_empty() }) { return replies }
+    let rows = desk.with { mut d => std.mem.take(mut d.rows) }
+    for item in move rows {
+        let row = move item
+        let fresh = row.action is .IsoStart { .. } | .DelayStart { .. } | .SayStart { .. }
+        if last && fresh { continue }
+        let ended = if fresh { run_action(media, mut core, receipts, mut row, now_ms, true) } else { end_action(mut core, receipts, row, now_ms) }
+        match ended {
+            .Some(.Result(result)) => replies.push(freemix.server.ReplayReply { caller: row.caller, result }),
+            // A page has its answer already and asks again by the same key.
+            .Some(_) => (),
+            .None => desk.with { mut d => d.rows.push(move row) },
+        }
+    }
+    move replies
+}

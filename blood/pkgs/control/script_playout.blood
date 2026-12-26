@@ -11,6 +11,8 @@ priv const MAX_SCRIPT_ATTEMPTS: u64 = 8
 /// turn. New automatic runs can only see publicly exposed title fields.
 priv fn commit_script_clock(mut core: ControlCore, mut tick: freemix.engine.FrameTick)
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    settle_script_step(mut core, mut tick)
+    if core.journal_busy() || core.script_step.is_some() { hold_script_work(mut core, mut tick, 0) }
     let runs = freemix.engine.authority_show_view(core.engine).script_runs.len()
     let tick_frame = core.now_frame
     if runs == 0 && core.script_grants.rows.is_empty() && tick.script_work.is_empty() { return }
@@ -35,11 +37,39 @@ priv fn commit_script_clock(mut core: ControlCore, mut tick: freemix.engine.Fram
         let now = core.now_ms
         let result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> =
             try submit_plan(mut core, intent, step.plan, now)
+        if result is .Err(.Pending) {
+            core.script_step = .Some(step)
+            tick.script_work = work.clone()
+            hold_script_work(mut core, mut tick, i + 1)
+            break
+        }
         finish_script_step(mut core, mut grants, step, result, mut tick)
     }
     grants.capture(freemix.engine.authority_show_view(core.engine), true, automatic)
     core.script_grants = move grants
     core.script_modules.prune(core.script_grants)
+    tick.script_work.clear()
+}
+
+/// The part whose append was under way when the last frame ended.
+priv fn settle_script_step(mut core: ControlCore, mut tick: freemix.engine.FrameTick) {
+    let .Some(step) = core.script_step.clone() else { return }
+    let .Some(landing) = core.take_landing(step.id) else { return }
+    core.script_step = .None
+    let grants = core.script_grants.clone()
+    finish_script_step(mut core, mut grants, step, landing.result, mut tick)
+    core.script_grants = move grants
+}
+
+/// Leaves the work from `first` on due as it is, for the frame on which the journal is free again.
+priv fn hold_script_work(mut core: ControlCore, mut tick: freemix.engine.FrameTick, first: u64) {
+    for i in first..tick.script_work.len() {
+        let run = tick.script_work[i].run
+        let show = freemix.engine.authority_show_view(core.engine)
+        let .Some(at) = show.script_run_index(run) else { continue }
+        let due = show.script_runs[at].due_frame
+        core.engine.runtime_update { mut s => freemix.engine.postpone_script_run(mut s, run, due) }
+    }
     tick.script_work.clear()
 }
 

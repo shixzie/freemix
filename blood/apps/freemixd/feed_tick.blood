@@ -18,9 +18,17 @@ priv fn bind_feed_titles(mut core: freemix.control.ControlCore) needs { DataFeed
     }
 }
 
+/// Batches whose record the disk has not taken yet. Each is asked about again until it is settled.
+priv struct HeldFeeds {
+    data: Option<FeedBatch> = .None
+    social: Option<FeedBatch> = .None
+}
+
+priv fn held_feeds_none() -> std.sync.Mutex<HeldFeeds> { std.sync.Mutex.new(HeldFeeds {}) }
+
 /// No reads or parsing on the frame thread. Every `ready` gets one settlement,
 /// even on a failed journal write. The mailbox never holds the show lock.
-priv fn tick_feeds(mut core: freemix.control.ControlCore, now_ms: u64, reserve_social: bool = false) -> u64
+priv fn tick_feeds(mut core: freemix.control.ControlCore, mut held: HeldFeeds, now_ms: u64, reserve_social: bool = false) -> u64
     needs { DataFeeds, freemix.persistence.ProjectPersistence } {
     if !DataFeeds.enabled() { return 0 }
     bind_feed_titles(mut core)
@@ -28,12 +36,17 @@ priv fn tick_feeds(mut core: freemix.control.ControlCore, now_ms: u64, reserve_s
     let failures: u64 = 0
     let limit = if reserve_social { FEED_WRITES_PER_FRAME - 1 } else { FEED_WRITES_PER_FRAME }
     for _ in 0..limit {
-        let .Some(batch) = DataFeeds.ready() else { break }
+        if core.journal_busy() { break }
+        let .Some(batch) = (if held.data.is_some() { held.data.take() } else { DataFeeds.ready() }) else { break }
         let outcome = if !batch.current(freemix.engine.authority_show_view(core.engine)) {
             FeedOutcome.Detached
         } else {
             let result = freemix.control.submit_feed_fields(mut core, batch.binding.input, batch.binding.generation,
                 batch.id, batch.command)
+            if core.in_flight(freemix.control.feed_key(core, batch.binding.input, batch.id)) {
+                held.data = .Some(batch)
+                break
+            }
             batch.outcome(freemix.engine.authority_show_view(core.engine), result)
         }
         if !DataFeeds.settle(batch.id, outcome) || !(outcome is .Applied { .. }) { failures += 1 }

@@ -254,8 +254,9 @@ priv fn vmix_keep_delay(mut job: VmixJob, run: u64, lane: freemix.protocol.LiveD
     let command = freemix.protocol.LiveDelayCommand { run, input: lane.input, generation: lane.generation, order: .Save { first, end: lane.edge } }
     match freemix.server.ProductionHost.delay_control(job.caller,
         freemix.protocol.LiveDelayRequest { request_id: id.clone(), idempotency_key: id, deadline_ms: .None, command }, job.now_ms) {
-        .Some(result) => job.settle(result)?,
-        .None => fail vmix_unavailable("there is no live delay"),
+        .Pending => fail vmix_unavailable("outcome unknown: ${freemix.ingress.PENDING_WORDS}"),
+        .Answer(result) => job.settle(result)?,
+        .Unavailable => fail vmix_unavailable("there is no live delay"),
     }
 }
 

@@ -18,6 +18,11 @@ pub fn claim_feed_title(mut core: ControlCore, input: freemix.types.InputId, gen
     submit_feed(mut core, input, generation, 0, .FeedTitleFields { input, expected_revision: 0, fields: [] })
 }
 
+/// The journal key of a batch.
+pub fn feed_key(core: ControlCore, input: freemix.types.InputId, batch: u64) -> str {
+    automation_key(.Feed(input.value), "${freemix.persistence.sha256_text(core.server.log_id)}-${batch}")
+}
+
 priv fn submit_feed(mut core: ControlCore, input: freemix.types.InputId, generation: u64, batch: u64, move command: freemix.engine.EngineCommand)
     -> Option<freemix.command.RejectionCode> needs { freemix.persistence.ProjectPersistence } {
     let show = freemix.engine.authority_show_view(core.engine)
@@ -29,7 +34,7 @@ priv fn submit_feed(mut core: ControlCore, input: freemix.types.InputId, generat
     // Each provider numbers its batches from one on opening. A fresh log ID
     // keeps their receipts distinct even when a show resumes at the same frame.
     let adapter: freemix.protocol.Adapter = .Feed(input.value)
-    let key = automation_key(adapter, "${freemix.persistence.sha256_text(core.server.log_id)}-${batch}")
+    let key = feed_key(core, input, batch)
     let intent = Submission { id: key.clone(), idempotency_key: key, expected_revision: .Some(revision),
         origin: .DataFeed { input: input.value, batch }, actor: .Some(.Automation(adapter)) }
     let result = submit_plan(mut core, intent, ControlCommandPlan { commands: [command] }, now) catch {

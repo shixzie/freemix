@@ -251,12 +251,12 @@ test "control surface: presses use the ordinary guards for role, revision and sh
                 assert SuMidi.take() == [[0x90u8, 60, 127].to_vec()].to_vec()
 
                 let audio = freemix.automation.SurfaceOrder { device: 0, operator: false, command: .Shortcut { shortcut: 1 } }
-                assert surface_submit(audio, "surface:1:1", .None) is .None
+                assert surface_submit(audio, "surface:1:1", .None) == .Err(.Refused)
                 let gain = freemix.automation.SurfaceOrder { command: .Gain { target: .Aux(1), gain_millidb: -6_000 }, ..audio }
-                let .Some(revision) = surface_submit(gain, "surface:1:2", .None) else { assert false; return }
+                let .Ok(revision) = surface_submit(gain, "surface:1:2", .None) else { assert false; return }
                 let operator = freemix.automation.SurfaceOrder { operator: true, ..audio }
-                assert surface_submit(operator, "surface:1:3", .Some(revision - 1)) is .None
-                assert surface_submit(operator, "surface:1:4", .Some(revision)) is .Some(_)
+                assert surface_submit(operator, "surface:1:3", .Some(revision - 1)) == .Err(.Refused)
+                assert surface_submit(operator, "surface:1:4", .Some(revision)) is .Ok(_)
             }
         }
     }

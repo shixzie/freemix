@@ -44,6 +44,11 @@ priv fn live_point(w: Worker) -> i64 fails { LiveReplayError } {
     point
 }
 
+priv fn live_point_at(w: Worker, asked_ns: Option<i64>) -> i64 fails { LiveReplayError } {
+    let end = live_point(w)?
+    std.num.min<i64>(end, asked_ns ?? end)
+}
+
 priv fn deck_position(w: Worker, deck: freemix.replay.ReplayChannelId) -> i64 fails { LiveReplayError } {
     let c = freemix.replay.ReplayDecks.channel(w.decks, deck)
     if cued(c) is .Some(_) { c.cursor_ns } else { live_point(w)? }
@@ -433,14 +438,14 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
         }
         .Export { reel, path } => export_reel(mut w, reel, path, .None)?,
         .CancelExport { job } => cancel_export(mut w, job)?,
-        .MarkLive { out } => {
-            let at = live_point(w)?
+        .MarkLive { out, at_ns } => {
+            let at = live_point_at(w, at_ns)?
             if out { freemix.replay.ReplayMarks.set_out(mut w.marks, at) } else { freemix.replay.ReplayMarks.set_in(mut w.marks, at) }
             .Done
         }
         .CaptureMarks { name } => capture_marks(mut w, name)?,
-        .CaptureLast { seconds } => {
-            let end = live_point(w)?
+        .CaptureLast { seconds, at_ns } => {
+            let end = live_point_at(w, at_ns)?
             let range = try { freemix.replay.ReplayMarks.last_n(end, seconds)? } catch {
                 e => fail replay_refusal(e)
             }

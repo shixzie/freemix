@@ -266,9 +266,12 @@ pub fn tick_control_in_place(
     frame: u64,
     now_ms: u64,
 ) -> freemix.engine.FrameTick needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    freemix.persistence.ProjectPersistence.frame(journal_budget_ns(core.project_template.settings.frame_rate))
+    // Before the show moves on, so that a command which waited for the disk is in this frame's picture.
+    core.land_journal(0)
     let tick = core.tick_in_place(frame, now_ms)
     commit_playlist_boundary(mut core, mut tick)
-    let has_cues = !freemix.engine.authority_show_view(core.engine).cues.is_empty()
+    let has_cues = !core.journal_busy() && !freemix.engine.authority_show_view(core.engine).cues.is_empty()
     if has_cues || !core.cue_retries.lists.is_empty() || core.cue_retries.journal.is_some() {
         let retries = std.mem.replace(mut core.cue_retries, CueClockRetries {})
         commit_cue_clock(mut core, mut tick, mut retries, { mut c, step =>
@@ -287,21 +290,55 @@ pub fn tick_control_in_place(
 /// A durable append is the commit point. A failed compaction must not
 /// invalidate a receipt already on disk. Side-effect records also count
 /// towards the cadence even though they leave the project revision alone.
-priv fn after_append(mut core: ControlCore, root: str, sequence: u64, now_ms: u64)
+/// Not `last`: the disk has records after this one already, so the checkpoint is for the last of them.
+priv fn after_append(mut core: ControlCore, root: str, sequence: u64, now_ms: u64, last: bool = true)
     needs { freemix.persistence.ProjectPersistence } {
     core.journal_sequence = sequence
     core.commits_since_checkpoint = core.commits_since_checkpoint.saturating_add(1)
+    if core.compacting.is_some() || !last { return }
     let count_due = core.checkpoint_interval_commits > 0 && core.commits_since_checkpoint >= core.checkpoint_interval_commits
     let elapsed = now_ms.saturating_sub(core.last_checkpoint_ms)
     let time_due = core.checkpoint_interval_ms > 0 && elapsed >= core.checkpoint_interval_ms
     if count_due || time_due || core.checkpoint_error.is_some() {
-        core.checkpoint_error = try {
-            let _ = freemix.persistence.ProjectPersistence.checkpoint(root, core.project_template, sequence)?
-            Option.None
-        } catch { failure => Option.Some(failure.message()) }
-        if core.checkpoint_error.is_none() {
-            core.commits_since_checkpoint = 0
-            core.last_checkpoint_ms = now_ms
+        core.compacting = .Some(core.commits_since_checkpoint)
+        core.now_ms = std.num.max(core.now_ms, now_ms)
+        let made: Result<freemix.persistence.CompactionReport, freemix.persistence.PersistenceError> =
+            try freemix.persistence.ProjectPersistence.checkpoint(root, core.project_template, sequence)
+        match made {
+            .Ok(_) => checkpoint_ended(mut core, .None),
+            // Nobody waits for it: the journal still has every record.
+            .Err(.Pending) => (),
+            .Err(failure) => checkpoint_ended(mut core, .Some(failure.message())),
+        }
+    }
+}
+
+/// The answer to a command that is not well formed.
+priv fn wire_refusal(core: ControlCore, cmd: freemix.protocol.CommandMessage) -> Option<freemix.protocol.CommandResult> {
+    let validation: Result<(), freemix.protocol.WireError> = try {
+        freemix.protocol.CommandMessage.validate(cmd)?
+        Result.Ok(())
+    } catch {
+        error => Result.Err(error)
+    }
+    match validation {
+        .Ok(()) => .None
+        .Err(error) => {
+            let structured = error.to_structured()
+            let reason: Option<freemix.protocol.RefusalCode> = if error is freemix.protocol.WireError.UnsupportedVersion { .. } {
+                Option.Some(freemix.protocol.RefusalCode.UnsupportedProtocolVersion)
+            } else {
+                Option.Some(freemix.protocol.RefusalCode.InvalidCommand)
+            }
+            .Some(freemix.protocol.CommandResult.Rejected {
+                id: cmd.id.clone()
+                code: structured.code.clone()
+                message: structured.message.clone()
+                fields: structured.fields.clone()
+                current_revision: core.revision()
+                retryable: structured.retryable
+                reason
+            })
         }
     }
 }
@@ -316,31 +353,12 @@ pub fn control_submit_at(
     now_ms: u64,
 ) -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
     // (a) Wire validation.
-    let validation: Result<(), freemix.protocol.WireError> = try {
-        freemix.protocol.CommandMessage.validate(cmd.clone())?
-        Result.Ok(())
-    } catch {
-        error => Result.Err(error)
-    }
-    match validation {
-        .Ok(()) => ()
-        .Err(error) => {
-            let structured = error.to_structured()
-            let reason: Option<freemix.protocol.RefusalCode> = if error is freemix.protocol.WireError.UnsupportedVersion { .. } {
-                Option.Some(freemix.protocol.RefusalCode.UnsupportedProtocolVersion)
-            } else {
-                Option.Some(freemix.protocol.RefusalCode.InvalidCommand)
-            }
-            return freemix.protocol.CommandResult.Rejected {
-                id: cmd.id.clone()
-                code: structured.code.clone()
-                message: structured.message.clone()
-                fields: structured.fields.clone()
-                current_revision: core.revision()
-                retryable: structured.retryable
-                reason
-            }
-        }
+    if wire_refusal(core, cmd) is .Some(refused) { return refused }
+
+    // The disk may have it already: neither the sender's rights nor the show as they are now can refuse it any more.
+    if core.in_flight(cmd.idempotency_key) { fail freemix.ingress.AuthorityError.Pending }
+    if core.take_landing(cmd.idempotency_key) is .Some(landing) {
+        return match landing.result { .Ok(answer) => answer, .Err(error) => fail error }
     }
 
     // (b) Authorization through the live AuthGate policy.
@@ -375,19 +393,7 @@ pub fn control_submit_at(
     }
 
     if cmd.payload is .ScriptRecovery { operation } {
-        let held = std.mem.replace(mut core.script_held, freemix.engine.ScriptHeld {})
-        let intent = Submission {
-            id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
-            expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd),
-        }
-        let out = run_script_resume(mut core, held, caller, cmd.id, script_recovery_request(operation),
-            { mut c, remaining, plan =>
-                // The pending project must already exclude the released row.
-                c.script_held = remaining.clone()
-                try submit_plan(mut c, intent, plan, now_ms)
-            })
-        core.script_held = out.held
-        return match out.result { .Ok(answer) => answer, .Err(error) => fail error }
+        return resume_script(mut core, caller, cmd, operation, now_ms)?
     }
 
     // A saved action cannot lend its editor's rights to whoever fires it.
@@ -460,16 +466,48 @@ pub fn control_submit_at(
         id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
         expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd),
     }
-    let answer = submit_plan(mut core, intent, plan, now_ms)?
-    if answer is .Accepted { .. } {
-        core.script_grants.capture(freemix.engine.authority_show_view(core.engine), caller.web,
-            caller_script_capabilities(caller))
-        let frame = core.now_frame
-        core.script_log.follow(core.script_grants, frame, script_log_asker(caller))
-        core.script_modules.prune(core.script_grants)
-        load_script_modules(mut core)
-    }
+    let sent = try submit_plan(mut core, intent, plan, now_ms)
+    flight_of(mut core, cmd.idempotency_key, plan_sender(caller))
+    let answer = sent?
+    if answer is .Accepted { .. } { grant_to_sender(mut core, plan_sender(caller)) }
     move answer
+}
+
+priv fn resume_script(mut core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,
+    operation: freemix.protocol.ScriptRecovery, now_ms: u64) -> freemix.protocol.CommandResult
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    if core.journal_busy() { fail freemix.ingress.AuthorityError.Pending }
+    let held = std.mem.replace(mut core.script_held, freemix.engine.ScriptHeld {})
+    let intent = Submission {
+        id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
+        expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd),
+    }
+    let out = run_script_resume(mut core, held, caller, cmd.id, script_recovery_request(operation),
+        { mut c, remaining, plan =>
+            // The pending project must already exclude the released row.
+            c.script_held = remaining.clone()
+            // It has a run in the show that must not stay there if this fails, so it waits for the disk.
+            let sent = try submit_plan(mut c, intent, plan, now_ms)
+            if sent is .Err(.Pending) {
+                c.land_journal(std.i64.MAX)
+                sent = try submit_plan(mut c, intent, plan, now_ms)
+            }
+            sent
+        })
+    core.script_held = out.held
+    match out.result { .Ok(answer) => answer, .Err(error) => fail error }
+}
+
+priv fn plan_sender(caller: freemix.ingress.CallerContext) -> PlanSender needs { freemix.auth.AuthGate } {
+    PlanSender { web: caller.web, capabilities: caller_script_capabilities(caller), asker: script_log_asker(caller) }
+}
+
+priv fn grant_to_sender(mut core: ControlCore, sender: PlanSender) needs { freemix.persistence.ProjectPersistence } {
+    core.script_grants.capture(freemix.engine.authority_show_view(core.engine), sender.web, sender.capabilities)
+    let frame = core.now_frame
+    core.script_log.follow(core.script_grants, frame, sender.asker)
+    core.script_modules.prune(core.script_grants)
+    load_script_modules(mut core)
 }
 
 /// Desk edits name a whole version of the document. Resolve them against
@@ -579,18 +617,100 @@ priv fn submission_actor(caller: freemix.ingress.CallerContext, cmd: freemix.pro
     if cmd.idempotency_key.starts_with("${scope}-") { .Some(caller.actor()) } else { .None }
 }
 
+/// A command that is ready for the journal, made on a copy of the show.
+priv struct PlanDraft {
+    prepared: freemix.command.PreparedCommit<freemix.engine.ShowState, Vec<freemix.engine.EngineOutcome>, freemix.engine.EngineEvent>
+    project: freemix.model.Project
+    batch: freemix.protocol.DurableEventBatch
+    revision: u64
+    target_frame: u64
+    /// What the journal says of it, for people.
+    audit: str
+    group: Vec<str>
+}
+
+/// Fails with `.Pending` while the journal's writer is at this append or at an earlier one.
 priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommandPlan, now_ms: u64)
     -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    if core.take_landing(cmd.idempotency_key) is .Some(landing) {
+        return match landing.result { .Ok(answer) => answer, .Err(error) => fail error }
+    }
+    if core.journal_busy() { fail freemix.ingress.AuthorityError.Pending }
+    let draft = match draft_plan(mut core, cmd, plan, now_ms) {
+        .Ok(ready) => move ready,
+        .Err(answer) => return answer,
+    }
+    let .Some(root) = core.bundle_root.clone() else {
+        core.project_template = draft.project.clone()
+        return publish_plan(mut core, cmd, plan, move draft, now_ms)
+    }
+    if core.ahead.is_some() {
+        join_ahead(mut core, cmd, plan, now_ms, move draft)
+        fail freemix.ingress.AuthorityError.Pending
+    }
+    match (try confirm_checkpoint(mut core, root)) {
+        .Ok(_) => {},
+        .Err(why) => {
+            if core.uncertain_keys.contains(cmd.idempotency_key) {
+                fail freemix.ingress.AuthorityError.OutcomeUnknown { detail: authority_error_words(why) }
+            }
+            fail why
+        },
+    }
+    let base_revision = draft.revision - 1
+    let written: Result<freemix.persistence.JournalMutation, freemix.persistence.PersistenceError> = if !draft.group.is_empty() {
+        try freemix.persistence.ProjectPersistence.append_output_group(root, base_revision,
+            cmd.idempotency_key, cmd.id, draft.audit, draft.group, core.project_template, draft.project)
+    } else {
+        try freemix.persistence.ProjectPersistence.append_project(root, base_revision,
+            cmd.idempotency_key, cmd.id, draft.audit, draft.target_frame, core.project_template, draft.project)
+    }
+    match written {
+        .Ok(mutation) => {
+            keep_append(mut core, root, draft.project, mutation, now_ms)
+            publish_plan(mut core, cmd, plan, move draft, now_ms)
+        },
+        .Err(.Pending) => {
+            core.flight = .Some(JournalFlight { cmd: cmd.clone(), plan: plan.clone(), now_ms, draft: move draft })
+            fail freemix.ingress.AuthorityError.Pending
+        },
+        .Err(error) => fail append_failure(mut core, root, [cmd.idempotency_key.clone()], error),
+    }
+}
+
+/// The disk has `project` now, so the next delta starts from it.
+priv fn keep_append(mut core: ControlCore, root: str, project: freemix.model.Project, mutation: freemix.persistence.JournalMutation, now_ms: u64, last: bool = true)
+    needs { freemix.persistence.ProjectPersistence } {
+    core.project_template = project.clone()
+    core.project_sha256 = if mutation.project_delta is .Some(delta) { delta.after.clone() } else { "" }
+    after_append(mut core, root, mutation.sequence, now_ms, last)
+}
+
+priv fn append_failure(mut core: ControlCore, root: str, keys: Vec<str>, error: freemix.persistence.PersistenceError)
+    -> freemix.ingress.AuthorityError needs { freemix.persistence.ProjectPersistence } {
+    failed_append(mut core, error)
+    // The whole record can be there: a plain refusal would invite a new key, and then the
+    // edit is made twice after the next start.
+    // Reading the disk again settles it when no record got there.
+    if core.append_uncertain() && (try confirm_checkpoint(mut core, root)).is_err() {
+        core.uncertain_keys = keys.clone()
+        return .OutcomeUnknown { detail: error.message() }
+    }
+    authority_error_from_persistence(error)
+}
+
+priv fn prepare_plan(core: ControlCore, cmd: Submission, plan: ControlCommandPlan, now_ms: u64)
+    -> Result<freemix.command.PrepareOutcome<freemix.engine.ShowState, Vec<freemix.engine.EngineOutcome>, freemix.engine.EngineEvent>, freemix.protocol.CommandResult> {
     // (f) Side-effect-free preparation against a draft ShowState.
-    let prepared_outcome: freemix.command.PrepareOutcome<freemix.engine.ShowState, Vec<freemix.engine.EngineOutcome>, freemix.engine.EngineEvent> = if plan.commands.len() == 1 {
+    if plan.commands.len() == 1 {
         let envelope = submission_envelope(
-            cmd.id.clone(),
-            cmd.idempotency_key.clone(),
+            cmd.id,
+            cmd.idempotency_key,
             plan.commands[0].clone(),
             cmd.expected_revision,
             cmd.deadline_ms,
         )
-        freemix.engine.prepare(core.engine, envelope, now_ms)
+        .Ok(freemix.engine.prepare(core.engine, envelope, now_ms))
     } else {
         let tx_result: Result<freemix.command.Transaction<freemix.engine.EngineCommand>, freemix.command.TransactionError> = try {
             .Ok(freemix.command.Transaction.new(plan.commands.clone())?)
@@ -601,210 +721,78 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
             .Ok(value) => value,
             .Err(_) => {
                 let refusal = ControlRefusal.invalid("payload", "invalid_transaction", "command plan is not a valid transaction")
-                return refused_result(cmd.id.clone(), refusal, core.revision())
+                return .Err(refused_result(cmd.id, refusal, core.revision()))
             }
         }
         let envelope = submission_envelope(
-            cmd.id.clone(),
-            cmd.idempotency_key.clone(),
+            cmd.id,
+            cmd.idempotency_key,
             move transaction,
             cmd.expected_revision,
             cmd.deadline_ms,
         )
-        freemix.engine.prepare_batch(core.engine, envelope, now_ms)
+        .Ok(freemix.engine.prepare_batch(core.engine, envelope, now_ms))
     }
+}
 
+/// The events of a revision that leaves the catalogue as it is, if they fit one record.
+priv fn plain_batch(core: ControlCore, draft_show: freemix.engine.ShowState, events: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>>,
+    revision: u64, actor: Option<freemix.protocol.Actor>) -> Result<freemix.protocol.DurableEventBatch, ControlRefusal> {
+    let batch = durable_batch_from_engine(core.server, revision, draft_show, events, "{\"revision\":${revision}}", actor)
+    if (try freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))).is_err() {
+        let refusal = catalogue_limit("the complete revision exceeds the control record limit")
+        refusal.field = "events"
+        return .Err(refusal)
+    }
+    .Ok(move batch)
+}
+
+/// What keeps a show that the engine would take from being saved or run here.
+priv fn draft_refusal(core: ControlCore, draft_show: freemix.engine.ShowState) -> Option<ControlRefusal> {
+    if replay_restriction(core, draft_show) is .Some(refusal) { return .Some(refusal) }
+    if native_input_restriction(core, draft_show) is .Some(refusal) { return .Some(refusal) }
+    if delay_restriction(core, draft_show) is .Some(refusal) { return .Some(refusal) }
+    cue_save_refusal(draft_show)
+}
+
+/// The command on a copy of the show, with everything that must be able to be saved and sent
+/// before it is. Its `Err` is the answer to a command that changes nothing.
+priv fn draft_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommandPlan, now_ms: u64)
+    -> Result<PlanDraft, freemix.protocol.CommandResult> {
+    let prepared_outcome = match prepare_plan(core, cmd, plan, now_ms) {
+        .Ok(outcome) => move outcome,
+        .Err(answer) => return .Err(answer),
+    }
     match prepared_outcome {
-        .Replayed { outcome } => command_result_from_receipt(outcome.receipt),
+        .Replayed { outcome } => .Err(command_result_from_receipt(outcome.receipt)),
         .Prepared { prepared } => {
             let receipt_snapshot = prepared.receipt()
             match receipt_snapshot.clone() {
                 .Accepted { command_id, acceptance } => {
                     // Persist BEFORE commit: journal accepted record + receipt.
                     let draft_show = prepared.draft()
-                    if replay_restriction(core, draft_show) is .Some(refusal) {
-                        return refused_result(cmd.id, refusal, core.revision())
-                    }
-                    if native_input_restriction(core, draft_show) is .Some(refusal) {
-                        return refused_result(cmd.id, refusal, core.revision())
-                    }
-                    if delay_restriction(core, draft_show) is .Some(refusal) {
-                        return refused_result(cmd.id, refusal, core.revision())
-                    }
-                    if cue_save_refusal(draft_show) is .Some(refusal) {
-                        return refused_result(cmd.id, refusal, core.revision())
-                    }
+                    if draft_refusal(core, draft_show) is .Some(refusal) { return .Err(refused_result(cmd.id, refusal, core.revision())) }
                     let new_revision = acceptance.revision.value
                     let catalogue = prepared.events().any { e => e.payload is .InputAdded { .. } | .InputRemoved { .. } |
                         .InputRenamed { .. } | .InputsReordered | .InputLifecycleChanged { .. } | .InputFrozenChanged { .. } | .InputVideoDelayChanged { .. } | .CatalogueChanged { .. } }
                     let draft_project = authority_project(core, draft_show)
                     // The journal and the event stream must be able to carry
                     // the same complete revision before either is published.
-                    let staged = if catalogue {
-                        match catalogue_admission(core.project_template, draft_project, draft_show, core.server,
-                            new_revision, prepared.events(), cmd.actor) {
-                            .Ok(batch) => move batch,
-                            .Err(refusal) => return refused_result(cmd.id, refusal, core.revision()),
-                        }
-                    } else {
-                        let batch = durable_batch_from_engine(core.server, new_revision, draft_show, prepared.events(),
-                            "{\"revision\":${new_revision}}", cmd.actor)
-                        if (try freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))).is_err() {
-                            let refusal = catalogue_limit("the complete revision exceeds the control record limit")
-                            refusal.field = "events"
-                            return refused_result(cmd.id, refusal, core.revision())
-                        }
-                        move batch
+                    let staging = if catalogue {
+                        catalogue_admission(core.project_template, draft_project, draft_show, core.server, new_revision, prepared.events(), cmd.actor)
+                    } else { plain_batch(core, draft_show, prepared.events(), new_revision, cmd.actor) }
+                    let staged = match staging {
+                        .Ok(batch) => move batch,
+                        .Err(refusal) => return .Err(refused_result(cmd.id, refusal, core.revision())),
                     }
                     if cmd.origin is .Peer(.Shortcut { operation }) &&
                         shortcut_admission(operation, draft_show, core.server, new_revision) is .Some(refusal) {
-                        return refused_result(cmd.id, refusal, core.revision())
+                        return .Err(refused_result(cmd.id, refusal, core.revision()))
                     }
-                    let scheduled_frame = scheduled_frame_of_outcomes(acceptance.result.clone())
-                    let target_frame: u64 = match scheduled_frame {
-                        .Some(value) => value
-                        .None => 0u64
-                    }
-                    match core.bundle_root.clone() {
-                        .Some(root) => {
-                            match (try confirm_checkpoint(mut core, root)) {
-                                .Ok(_) => {},
-                                .Err(why) => {
-                                    if core.uncertain_key == .Some(cmd.idempotency_key.clone()) {
-                                        fail freemix.ingress.AuthorityError.OutcomeUnknown { detail: authority_error_words(why) }
-                                    }
-                                    fail why
-                                },
-                            }
-                            // Recovery uses the project delta, which already contains
-                            // private settings. Omit PINs, display selectors,
-                            // device keys and source locators from audit data.
-                            let payload_json = match cmd.origin {
-                                .Peer(.Inputs { operation }) => "{\"operation\":\"${operation.token()}\"}",
-                                .Peer(.Title { operation }) =>
-                                    "{\"operation\":\"${operation.token()}\",\"input\":${operation.input().value}}",
-                                .Peer(.Scene { edit }) => "{\"operation\":\"${edit.token()}\",\"scene\":${edit.scene.value}}",
-                                .Peer(.MicAutomix { operation }) => "{\"operation\":\"${operation.token()}\"}",
-                                .Peer(.Plugins { operation }) => plugin_desk_audit(operation),
-                                .Peer(.VirtualSet { operation }) => virtual_desk_audit(operation),
-                                .Peer(.SceneLifecycle { request }) => "{\"operation\":\"${request.token()}\"}",
-                                .Peer(.Grade { operation }) => grade_desk_audit(operation),
-                                .Peer(.Dsp { operation }) => dsp_desk_audit(operation),
-                                .Peer(.AudioRoute { operation }) => audio_route_audit(operation),
-                                .Peer(.TriggerEdit { operation }) => trigger_edit_audit(operation),
-                                .Peer(.DrawDesk { operation }) => draw_desk_audit(operation),
-                                .Peer(.CueEdit { operation }) => cue_edit_audit(operation),
-                                .Peer(.ListEdit { operation }) => list_edit_audit(operation),
-                                .Peer(.OverlayDesk { operation }) => overlay_desk_audit(operation),
-                                .Peer(.TitleDesign { operation }) =>
-                                    "{\"operation\":\"${operation.token()}\",\"input\":${operation.input().value}}",
-                                .Peer(.Animation { change }) =>
-                                    "{\"operation\":\"animation_edit\",\"owner\":${std.json.encode(change.owner)}}",
-                                .Peer(.SetScript { script, .. }) => "{\"operation\":\"script_set\",\"script\":${script}}",
-                                .Peer(.ScriptRecovery { operation }) =>
-                                    "{\"operation\":\"${operation.token()}\",\"script\":${operation.script()}}",
-                                .Peer(.AddInput { input, .. }) => "{\"operation\":\"input_add\",\"input\":${input.value}}",
-                                .Peer(.Shortcut { operation }) =>
-                                    "{\"operation\":\"${operation.token()}\",\"shortcut\":${operation.shortcut()}}",
-                                .Peer(.LiveLanSet { .. }) => std.json.encode(public_live_lan(draft_show.live_lan)),
-                                .Peer(.SetDisplayOutput { .. }) => std.json.encode(public_display_routes(draft_show)),
-                                .Peer(payload) => std.json.encode(payload),
-                                .PlaylistClock(operation) => "{\"playlist_clock\":${std.json.encode(operation)},\"frame\":${target_frame}}",
-                                .CueClock { list, frame } => "{\"cue_clock\":${list},\"frame\":${frame}}",
-                                .ScriptClock(summary) => summary.clone(),
-                                .DataFeed { input, batch } => "{\"data_feed\":${input},\"batch\":${batch}}",
-                                .MicLaunch => "{\"operation\":\"mic_automix_launch\"}",
-                            }
-                            let base_revision = new_revision - 1
-                            let group = group_receipt_words(acceptance.result)
-                            let mutation = try {
-                                if !group.is_empty() {
-                                    freemix.persistence.ProjectPersistence.append_output_group(root, base_revision,
-                                        cmd.idempotency_key, cmd.id, payload_json, group, core.project_template, draft_project)?
-                                } else { freemix.persistence.ProjectPersistence.append_project(
-                                    root.clone()
-                                    base_revision
-                                    cmd.idempotency_key.clone()
-                                    cmd.id.clone()
-                                    payload_json
-                                    target_frame
-                                    core.project_template
-                                    draft_project
-                                )? }
-                            } catch {
-                                error => {
-                                    failed_append(mut core, error)
-                                    // The whole record can be there: a plain refusal would invite a new key, and then the
-                                    // edit is made twice after the next start.
-                                    // Reading the disk again settles it when no record got there.
-                                    if core.append_uncertain() && (try confirm_checkpoint(mut core, root)).is_err() {
-                                        core.uncertain_key = .Some(cmd.idempotency_key.clone())
-                                        fail freemix.ingress.AuthorityError.OutcomeUnknown { detail: error.message() }
-                                    }
-                                    fail authority_error_from_persistence(error)
-                                }
-                            }
-                            core.project_template = draft_project
-                            core.project_sha256 = if mutation.project_delta is .Some(delta) { delta.after.clone() } else { "" }
-                            after_append(mut core, root, mutation.sequence, now_ms)
-                        }
-                        .None => core.project_template = move draft_project,
-                    }
-
-                    // Commit staged draft in memory.
-                    let committed = try {
-                        freemix.engine.commit(mut core.engine, prepared)?
-                    } catch {
-                        _ => {
-                            return simple_rejected(
-                                cmd.id.clone(),
-                                "revision_conflict".clone(),
-                                "commit authority became stale".clone(),
-                                core.revision(),
-                                true,
-                                Option.Some(freemix.protocol.RefusalCode.RevisionConflict),
-                            )
-                        }
-                    }
-                    observe_program(mut core)
-                    if !core.input_watch.is_off() {
-                        let payloads = committed.events.map { e => e.payload.clone() }
-                        core.input_watch.observe(freemix.engine.authority_show_view(core.engine), payloads, core.now_frame)
-                    }
-                    check_trigger_grants(mut core)
-                    core.script_held.prune(freemix.engine.authority_show_view(core.engine))
-                    let committed_receipt = committed.receipt.clone()
-                    let accepted_id = match committed_receipt.clone() {
-                        .Accepted { command_id: actual_id, .. } => actual_id.as_str(),
-                        .Rejected { .. } => command_id.as_str(),
-                    }
-
-                    // Publish durable batch (one per revision; >=1 event).
-                    core.retain_batch(staged)
-
-                    // Schedule volatile realization tracking for the commit.
-                    let frame = core.now_frame
-                    let runtime_events: Vec<freemix.engine.EngineRuntimeEvent> = if plan.commands.len() == 1 {
-                        freemix.engine.track_commit(mut core.runtime, new_revision, plan.commands[0].clone(), frame)
-                    } else {
-                        let domains: Vec<freemix.engine.EngineDomain> = Vec.new()
-                        for command in plan.commands {
-                            for domain in freemix.engine.scheduled_domains(command) {
-                                if !domains.contains(domain.clone()) {
-                                    domains.push(domain)
-                                }
-                            }
-                        }
-                        freemix.engine.runtime_begin(mut core.runtime, new_revision, domains, frame)
-                    }
-                    core.retain_runtime_events(runtime_events)
-                    core.now_ms = now_ms
-                    freemix.protocol.CommandResult.Accepted {
-                        id: accepted_id
-                        revision: new_revision
-                        scheduled_frame
-                        outputs: if acceptance.result.is_empty() { [] } else { wire_group_results(acceptance.result[0].outputs) }
-                    }
+                    let target_frame = scheduled_frame_of_outcomes(acceptance.result) ?? 0
+                    let audit = plan_audit(cmd.origin, draft_show, target_frame)
+                    .Ok(PlanDraft { prepared: move prepared, project: move draft_project, batch: move staged,
+                        revision: new_revision, target_frame, audit, group: group_receipt_words(acceptance.result) })
                 }
                 // The engine changed nothing, so nothing is kept under the
                 // retry key: the corrected command may use it again. A kept
@@ -813,9 +801,115 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                 // with a durable reservation never come this way.
                 .Rejected { .. } => {
                     if cmd.origin is .Peer(_) { core.now_ms = now_ms }
-                    command_result_from_receipt(receipt_snapshot)
+                    .Err(command_result_from_receipt(receipt_snapshot))
                 }
             }
         }
+    }
+}
+
+/// What the journal says of a command, for people. Recovery uses the project
+/// delta, which already contains private settings. Omit PINs, display selectors,
+/// device keys and source locators from audit data.
+priv fn plan_audit(origin: Origin, draft_show: freemix.engine.ShowState, target_frame: u64) -> str {
+    match origin {
+        .Peer(.Inputs { operation }) => "{\"operation\":\"${operation.token()}\"}",
+        .Peer(.Title { operation }) =>
+            "{\"operation\":\"${operation.token()}\",\"input\":${operation.input().value}}",
+        .Peer(.Scene { edit }) => "{\"operation\":\"${edit.token()}\",\"scene\":${edit.scene.value}}",
+        .Peer(.MicAutomix { operation }) => "{\"operation\":\"${operation.token()}\"}",
+        .Peer(.Plugins { operation }) => plugin_desk_audit(operation),
+        .Peer(.VirtualSet { operation }) => virtual_desk_audit(operation),
+        .Peer(.SceneLifecycle { request }) => "{\"operation\":\"${request.token()}\"}",
+        .Peer(.Grade { operation }) => grade_desk_audit(operation),
+        .Peer(.Dsp { operation }) => dsp_desk_audit(operation),
+        .Peer(.AudioRoute { operation }) => audio_route_audit(operation),
+        .Peer(.TriggerEdit { operation }) => trigger_edit_audit(operation),
+        .Peer(.DrawDesk { operation }) => draw_desk_audit(operation),
+        .Peer(.CueEdit { operation }) => cue_edit_audit(operation),
+        .Peer(.ListEdit { operation }) => list_edit_audit(operation),
+        .Peer(.OverlayDesk { operation }) => overlay_desk_audit(operation),
+        .Peer(.TitleDesign { operation }) =>
+            "{\"operation\":\"${operation.token()}\",\"input\":${operation.input().value}}",
+        .Peer(.Animation { change }) =>
+            "{\"operation\":\"animation_edit\",\"owner\":${std.json.encode(change.owner)}}",
+        .Peer(.SetScript { script, .. }) => "{\"operation\":\"script_set\",\"script\":${script}}",
+        .Peer(.ScriptRecovery { operation }) =>
+            "{\"operation\":\"${operation.token()}\",\"script\":${operation.script()}}",
+        .Peer(.AddInput { input, .. }) => "{\"operation\":\"input_add\",\"input\":${input.value}}",
+        .Peer(.Shortcut { operation }) =>
+            "{\"operation\":\"${operation.token()}\",\"shortcut\":${operation.shortcut()}}",
+        .Peer(.LiveLanSet { .. }) => std.json.encode(public_live_lan(draft_show.live_lan)),
+        .Peer(.SetDisplayOutput { .. }) => std.json.encode(public_display_routes(draft_show)),
+        .Peer(payload) => std.json.encode(payload),
+        .PlaylistClock(operation) => "{\"playlist_clock\":${std.json.encode(operation)},\"frame\":${target_frame}}",
+        .CueClock { list, frame } => "{\"cue_clock\":${list},\"frame\":${frame}}",
+        .ScriptClock(summary) => summary.clone(),
+        .DataFeed { input, batch } => "{\"data_feed\":${input},\"batch\":${batch}}",
+        .MicLaunch => "{\"operation\":\"mic_automix_launch\"}",
+    }
+}
+
+/// Publishes a draft whose record is on the disk.
+priv fn publish_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommandPlan, move draft: PlanDraft, now_ms: u64)
+    -> freemix.protocol.CommandResult {
+    let .Accepted { command_id, acceptance } = draft.prepared.receipt() else {
+        return command_result_from_receipt(draft.prepared.receipt())
+    }
+    let new_revision = acceptance.revision.value
+    let scheduled_frame = scheduled_frame_of_outcomes(acceptance.result)
+    // Commit staged draft in memory.
+    let committed = try {
+        freemix.engine.commit(mut core.engine, move draft.prepared)?
+    } catch {
+        error => {
+            return simple_rejected(
+                cmd.id,
+                "revision_conflict",
+                "commit authority became stale: ${std.text.show(error)}",
+                core.revision(),
+                true,
+                Option.Some(freemix.protocol.RefusalCode.RevisionConflict),
+            )
+        }
+    }
+    observe_program(mut core)
+    if !core.input_watch.is_off() {
+        let payloads = committed.events.map { e => e.payload.clone() }
+        core.input_watch.observe(freemix.engine.authority_show_view(core.engine), payloads, core.now_frame)
+    }
+    check_trigger_grants(mut core)
+    core.script_held.prune(freemix.engine.authority_show_view(core.engine))
+    let committed_receipt = committed.receipt
+    let accepted_id = match committed_receipt {
+        .Accepted { command_id: actual_id, .. } => actual_id.as_str(),
+        .Rejected { .. } => command_id.as_str(),
+    }
+
+    // Publish durable batch (one per revision; >=1 event).
+    core.retain_batch(draft.batch)
+
+    // Schedule volatile realization tracking for the commit.
+    let frame = core.now_frame
+    let runtime_events: Vec<freemix.engine.EngineRuntimeEvent> = if plan.commands.len() == 1 {
+        freemix.engine.track_commit(mut core.runtime, new_revision, plan.commands[0], frame)
+    } else {
+        let domains: Vec<freemix.engine.EngineDomain> = Vec.new()
+        for command in plan.commands {
+            for domain in freemix.engine.scheduled_domains(command) {
+                if !domains.contains(domain) {
+                    domains.push(domain)
+                }
+            }
+        }
+        freemix.engine.runtime_begin(mut core.runtime, new_revision, domains, frame)
+    }
+    core.retain_runtime_events(runtime_events)
+    core.now_ms = now_ms
+    freemix.protocol.CommandResult.Accepted {
+        id: accepted_id
+        revision: new_revision
+        scheduled_frame
+        outputs: if acceptance.result.is_empty() { [] } else { wire_group_results(acceptance.result[0].outputs) }
     }
 }

@@ -86,6 +86,14 @@ pub struct InputTriggers {
     priv journal_failures: u64
     priv journal_next: u64
     priv echo: TriggerEcho = TriggerEcho {}
+    /// The action whose append is under way.
+    priv sent: Option<InputTriggerSent> = .None
+}
+
+priv struct InputTriggerSent {
+    item: InputTriggerPending
+    key: str
+    controls: freemix.engine.SpeakerControls
 }
 
 /// What the authority said, and what its commit made the watch match.
@@ -122,11 +130,31 @@ pub fn ControlCore.recorded_deck_ended(mut core: ControlCore, input: freemix.typ
 /// The authority owns the watch during submission. Actions caused by that
 /// submission go back to the scheduler as children, even when their rule
 /// has no delay. This keeps cycles bounded across frames.
+/// The action whose append was under way when the last frame ended.
+priv fn settle_sent_trigger(mut core: ControlCore, mut triggers: InputTriggers) {
+    let .Some(sent) = triggers.sent.clone() else { return }
+    let .Some(landing) = core.take_landing(sent.key) else { return }
+    let frame = core.now_frame
+    triggers.sent = .None
+    if landing.result is .Ok(.Accepted { revision, .. }) {
+        triggers.journal_failures = 0
+        if trigger_speaker_controls(core) != sent.controls { note_trigger_echo(mut triggers.echo, core, sent.item.depth + 1, frame) }
+        triggers.note(sent.item.rule, frame, .Fired { revision })
+        // What it made happen is one step further from what an operator did.
+        triggers.take_signals(core.input_watch.drain(), frame, sent.item.depth + 1)
+    } else { triggers.pending.push(sent.item) }
+}
+
 priv fn commit_input_triggers(mut core: ControlCore, mut tick: freemix.engine.FrameTick)
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     if core.input_watch.is_off() { return }
     let triggers = std.mem.replace(mut core.input_triggers, InputTriggers.off())
+    settle_sent_trigger(mut core, mut triggers)
     triggers.ingest(core.input_watch.drain(), core.now_frame)
+    if core.journal_busy() || triggers.sent.is_some() {
+        core.input_triggers = move triggers
+        return
+    }
     run_input_triggers(mut core, mut triggers, mut tick, { mut c, cmd =>
         let now = c.now_ms
         let caller = input_trigger_caller()
@@ -274,7 +302,8 @@ pub fn run_input_triggers(mut core: ControlCore, mut triggers: InputTriggers, mu
         let revision = core.revision()
         let armed = !core.trigger_grants.rows.is_empty()
         let controls = trigger_speaker_controls(core)
-        let reply = submit(mut core, input_trigger_command(item, frame, revision))
+        let command = input_trigger_command(item, frame, revision)
+        let reply = submit(mut core, command)
         let signals = reply.signals.clone()
         match reply.result {
             .Ok(.Accepted { revision: saved, .. }) => {
@@ -295,6 +324,11 @@ pub fn run_input_triggers(mut core: ControlCore, mut triggers: InputTriggers, mu
                     triggers.note(item.rule, frame, .Refused { code: code.clone() })
                     tick.diagnostics.push(.RefusedWork { frame, detail: "input trigger ${item.rule}: ${code}" })
                 }
+            },
+            .Err(.Pending) => {
+                let _ = triggers.pending.try_remove(at)
+                triggers.sent = .Some(InputTriggerSent { item, key: command.idempotency_key.clone(), controls })
+                return
             },
             .Err(_) => {
                 triggers.journal_failures = triggers.journal_failures.saturating_add(1)

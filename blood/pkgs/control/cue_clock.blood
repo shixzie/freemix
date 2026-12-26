@@ -135,6 +135,7 @@ priv fn commit_cue_clock(mut core: ControlCore, mut tick: freemix.engine.FrameTi
                 retries.set_list(list, .Some(cue_clock_wait(before, list, at, frame)))
                 tick.diagnostics.push(.RefusedWork { frame, detail: "cue list ${list}: ${detail}" })
             }
+            .Err(.Pending) => return,
             .Err(_) => {
                 retries.journal = .Some(cue_clock_wait(retries.journal, 0, revision, frame))
                 tick.diagnostics.push(.RefusedWork { frame, detail: "cue journal append failed" })

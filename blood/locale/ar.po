@@ -8925,6 +8925,10 @@ msgctxt "draw.3c02b1c45bba"
 msgid "Not available:"
 msgstr "غير متاح:"
 
+msgctxt "draw.f5a75a3ba6b2"
+msgid "The studio did not confirm that. Look before you press again."
+msgstr "لم يؤكد الاستوديو ذلك. تحقّق من النتيجة قبل الضغط مرة أخرى."
+
 msgctxt "draw.16819ae4ffcd"
 msgid "Shows one input under the marks, on this device only."
 msgstr "يعرض مصدر إدخال واحدًا تحت العلامات، على هذا الجهاز فقط."
@@ -9876,3 +9880,15 @@ msgstr "انقطع الاتصال ببرنامجها المساعد."
 msgctxt "web.f4eeb398c2de"
 msgid "It failed for a reason that this program does not know."
 msgstr "تعطلت لسبب لا يعرفه هذا البرنامج."
+
+msgctxt "web.eba205da1ae1"
+msgid "Answers that held the show"
+msgstr "ردود أخّرت العرض"
+
+msgctxt "web.9bf3672b8b4e"
+msgid "Longest hold for an answer"
+msgstr "أطول مدة انتظار لردّ"
+
+msgctxt "web.e4c4597df50c"
+msgid "Answers with an unknown outcome"
+msgstr "ردود بنتيجة غير معروفة"

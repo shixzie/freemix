@@ -52,6 +52,7 @@ priv fn serve_statistics(options: DaemonRuntimeOptions, delivery: Delivery) -> u
             scope {
                 let measuring = fork { statistics_worker() }
                 let running = fork { errand_worker() }
+                let saying = fork { log_worker() }
                 // Here because `serve_approved` has no room for another worker: the compiler ends without a reason.
                 let streams = fork { if gated.stream_gate.raw >= 0 { watched_stream_gate(gated.stream_gate, streams_ending) } }
                 let status = provide { StderrKept } { serve_admissions(gated, delivery) }
@@ -60,6 +61,7 @@ priv fn serve_statistics(options: DaemonRuntimeOptions, delivery: Delivery) -> u
                 StatisticsDesk.close()
                 let ended = std.tasks.Task.join(move measuring).is_ok()
                 if std.tasks.Task.join(move running).is_err() { ended = false }
+                if std.tasks.Task.join(move saying).is_err() { ended = false }
                 if std.tasks.Task.join(move streams).is_err() { std.sys.Stdio.eprintln("freemixd: the gate for web streams failed") }
                 // The show is over and saved; this is worth a line, not an error.
                 if !ended { std.sys.Stdio.eprintln("freemixd: a statistics worker failed") }

@@ -578,6 +578,7 @@ def power_lane(number, rounds):
     import power_disk
     pick = random.Random(300 + number)
     disk = power_disk.Disk("%s/power%d" % (WORK, number))
+    lane = None
     try:
         takes = disk.folder + "/rec"
         os.mkdir(takes)
@@ -602,7 +603,9 @@ def power_lane(number, rounds):
                 if name.endswith(".mp4") and os.path.join(takes, name) in lane.measured and os.path.getsize(os.path.join(takes, name)) > 4 << 20: note(large_takes=1)
         lane.end()
         with lock: print("disk %d: revision %d, %s" % (number, lane.revision, disk), flush=True)
-    finally: disk.close()
+    finally:
+        if lane and lane.child.poll() is None: lane.child.kill()
+        disk.close()
 
 
 def report(title):
@@ -620,7 +623,7 @@ if MODE == "crash":
     together(crash_lane, [(i, (KILLS + LANES - 1) // LANES) for i in range(1, LANES + 1)])
     report("killed at random moments")
 elif MODE == "power":
-    together(power_lane, [(i, (KILLS + LANES - 1) // LANES) for i in range(1, LANES + 1)])
+    together(power_lane, [(int(i), (KILLS + LANES - 1) // LANES) for i in os.environ.get("FM_POWER_DISKS", "1 2 3 4").split()])
     report("power cut at random moments")
 else:
     together(call_lane, [(i, KILLS // LANES) for i in range(1, LANES + 1)])

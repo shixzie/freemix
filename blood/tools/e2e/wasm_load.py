@@ -2,10 +2,8 @@
 
 The daemon's figure for the work of a frame leaves out what the show thread does between frames, and shares a long
 stand among the frames it then catches up. So late frames are judged too: one process notes every 2 ms in which call the
-show thread stands. Late frames fail this script, with one exception by name: while the project's journal waits
-for the disk, which it still does on the show thread (the gap of RC-012). Those are counted in the last line. Such a
-wait can fall into a tick, so the slowest ticks (p99 and the worst) are judged only without one; 95 of 100 always are. The
-processor time that others took on the machine decides whether the figures count."""
+show thread stands, and a late or skipped frame fails this script with the longest of those. The processor time that others
+took on the machine decides whether the figures count."""
 import collections, json, os, subprocess, sys, time
 from wasm_daemon import CUTTER, SPIN, Show, Watcher, expect, figures, judge, module, pace, passed, tag
 
@@ -42,13 +40,13 @@ class Quiet:
 
 def record(pid):
     """The recorder's process: a line for each stretch over 20 ms in which the show thread, the daemon's main one, did not rest: its
-    start and length, the time it waited for the disk to take the journal, and in each call, in ms."""
+    start and length, and the time in each call, in ms."""
     base, rows = "/proc/%d/task/%d/" % (pid, pid), []
     def tell():
         if len(rows) > 1 and rows[-1][0] - rows[0][0] > 0.02:
             part = collections.Counter()
             for a, b in zip(rows, rows[1:]): part[a[1]] += (b[0] - a[0]) * 1000
-            print(json.dumps(dict(at=rows[0][0], ms=(rows[-1][0] - rows[0][0]) * 1000, journal=sum(v for k, v in part.items() if ".freemix/journal" in k), calls=part.most_common(4))), flush=True)
+            print(json.dumps(dict(at=rows[0][0], ms=(rows[-1][0] - rows[0][0]) * 1000, calls=part.most_common(4))), flush=True)
         rows.clear()
     while True:
         try: call = open(base + "syscall").read().split()
@@ -62,16 +60,7 @@ def record(pid):
         time.sleep(0.002)
 
 
-def words(s): return "%.1f ms, %.1f of them in the journal's fsync: %s" % (s["ms"], s["journal"], ", ".join("%s %.1f" % tuple(c) for c in s["calls"]))
-
-
-def blame(stretches, late, budget, work):
-    """Why `late` frames of `budget` ms were late: None if the journal explains them all, or what else held the show. The show then makes
-    up for the frames that the journal cost, `work` ms for each: that is the journal's doing too."""
-    for s in stretches:
-        if s["ms"] - s["journal"] >= budget + s["journal"] / budget * work: return "the show thread was busy for " + words(s)
-    held = sum(int(s["ms"] / budget) + 1 for s in stretches if s["journal"] > 0)
-    return None if held >= late else "%d frames were late, and the journal explains %d of them" % (late, held)
+def words(s): return "%.1f ms: %s" % (s["ms"], ", ".join("%s %.1f" % tuple(c) for c in s["calls"]))
 
 
 def main():
@@ -114,7 +103,6 @@ def measure(show):
     show.stop()
     noted = [json.loads(line) for line in show.recorder.communicate(timeout=20)[0].splitlines()]
     stretches, before = [s for s in noted if began - 0.1 <= s["at"] <= over], [s for s in noted if s["at"] < began - 0.1]
-    budget = busy["show.budget"] / 1000
     late = busy["show.late"] - idle["show.late"] + busy["show.skipped"] - idle["show.skipped"]
     print("tick idle: " + figures(idle), flush=True)
     print("tick with eight endless modules: " + figures(busy), flush=True)
@@ -129,17 +117,12 @@ def measure(show):
     expect(cuts >= 3 * rate / 5 * 0.6, "the second client saw only %d cuts in 3 s%s" % (cuts, why))
     expect(ended >= 8, "only %d loops were ended by their budget" % ended)
     expect(busy["show.work_p95"] < busy["show.budget"] / 2, "95 of 100 ticks take less than half a frame" + why)
-    if not any(s["journal"] > 0 for s in stretches):
-        expect(busy["show.work_p99"] < busy["show.budget"] / 2, "99 of 100 ticks take less than half a frame" + why)
-        expect(busy["show.work_max"] < busy["show.budget"], "the worst tick fits in a frame" + why)
-    fault = blame(stretches, late, budget, busy["show.work_p50"] / 1000)
-    expect(fault is None, "beside the modules %s" % fault)
+    expect(busy["show.work_p99"] < busy["show.budget"] / 2, "99 of 100 ticks take less than half a frame" + why)
+    expect(busy["show.work_max"] < busy["show.budget"], "the worst tick fits in a frame" + why)
+    expect(late == 0, "beside the modules %d frames were late or skipped%s" % (late, why))
     passed("a cutter made %d cuts in 3 s at %.4g frames/s" % (cuts, rate))
     passed("eight endless modules cost no frame by computing: worst tick %.2f of %.2f ms, %d loops ended by their budget; slowest read of the second client %.0f ms" % (busy["show.work_max"] / 1000, busy["show.budget"] / 1000, ended, watcher.slowest * 1000))
-    if late:
-        print("LATE %d frames: %s" % (late, " | ".join(words(s) for s in stretches if s["journal"] > 0)), flush=True)
-        passed("with %d late frames from the journal, RC-012" % late)
-    else: passed("without a late frame")
+    passed("without a late frame")
 
 
 if __name__ == "__main__":

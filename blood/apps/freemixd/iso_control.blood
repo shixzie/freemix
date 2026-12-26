@@ -47,25 +47,26 @@ priv fn apply_iso(mut desk: IsoDesk, cmd: freemix.protocol.IsoCommand) -> Option
     .None
 }
 
-/// Call with exclusive access to the authority, as for replay. The media lock
-/// is not held during the journal writes. `Accepted` means the desk took the
+/// Call with exclusive access to the authority, as for replay. `Accepted` means the desk took the
 /// order; whether each camera records or finalizes is in the status.
-priv fn iso_submit(
-    media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
+priv fn order_iso(
+    media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore, desk: std.sync.Mutex<ActionDesk>,
+    receipts: std.sync.Mutex<freemix.control.LiveDelayReceipts>, caller: freemix.ingress.CallerContext,
     req: freemix.protocol.IsoControlRequest, now_ms: u64,
-) -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+) -> freemix.server.ReplaySubmission needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, freemix.playback.LiveClips, GuestStudio } {
+    let key = "iso ${caller.scoped_key(req.idempotency_key)}"
+    if action_waits(desk, key) { return .Answer(action_busy(core, req.request_id)) }
     let ticket = match freemix.control.check_iso_action(core, caller, req, now_ms) {
         .Ok(value) => value,
-        .Err(answer) => return answer,
+        .Err(answer) => return .Answer(answer),
     }
+    if !action_room(desk, key) { return .Answer(action_busy(core, req.request_id)) }
     let early = media.with { live => iso_fault(live.iso, req.command) }
-    if early is .Some(why) { return freemix.control.refuse_iso_action(core, ticket, why) }
-    let permit = match freemix.control.reserve_iso_action(mut core, ticket, now_ms) {
-        .Ok(value) => value,
-        .Err(answer) => return answer,
+    if early is .Some(why) { return .Answer(freemix.control.refuse_iso_action(core, ticket, why)) }
+    match begin_action(media, mut core, desk, receipts, ActionRow { caller, key, action: .IsoStart { ticket, command: req.command } }, now_ms) {
+        .Some(.Result(answer)) => .Answer(answer),
+        _ => .Pending,
     }
-    let fault = media.with { mut live => apply_iso(mut live.iso, req.command) }
-    freemix.control.finish_iso_action(mut core, permit, fault, now_ms)
 }
 
 /// Free space is only for sessions that may record.

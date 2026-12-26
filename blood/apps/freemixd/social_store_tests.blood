@@ -28,6 +28,7 @@ priv fn sst_read_all(launch: SocialLaunch) needs { Vetting, SocialDesk, http.Cli
 }
 
 test "social pictures: the queue, the message on air and its picture survive a restart without asking for it again" {
+    let held = HeldFeeds {}
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
     provide { Vetting.Off, std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
         for (name, red) in [("one", 203u8), ("photo", 90), ("two", 37)] { sst_serve(name, red) }
@@ -42,7 +43,7 @@ test "social pictures: the queue, the message on air and its picture survive a r
             SocialDesk.act(social_caller(.Graphics), pic_do("rotate", "m2"), 15)?
             SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m1"), 20)?
             sst_read_all(launch)
-            assert tick_social(mut core, 200) == 0 && core.revision() == 1
+            assert tick_social(mut core, mut held, 200) == 0 && core.revision() == 1
             assert social_store_once(SST_ROOT, mut stored) && stored.len() == 3 && sst_files().len() == 3
             // Nothing new, nothing written.
             assert SocialDesk.keep(stored.view_of()) is .None
@@ -61,7 +62,7 @@ test "social pictures: the queue, the message on air and its picture survive a r
             let had = resume_social(SST_ROOT, launch)
             assert had.len() == 3
             SocialDesk.open(1_900_000_060_000, 0)
-            assert tick_social(mut core, 100) == 0 && core.revision() == 1 && pic_field(core, 2) == field
+            assert tick_social(mut core, mut held, 100) == 0 && core.revision() == 1 && pic_field(core, 2) == field
             assert mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (203, 90)
             let seen = SocialDesk.view(social_caller(.Graphics), 0, 200)?
             assert seen.waiting == 1 && seen.pending[0].message == "m3" && seen.approved.len() == 2 && seen.title == "attached"
@@ -69,7 +70,7 @@ test "social pictures: the queue, the message on air and its picture survive a r
             for row in seen.approved { assert row.pictures.avatar is .Some(face) && face.state == "ready" }
             // The other one can go on air with its picture at once.
             SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m2"), 300)?
-            assert tick_social(mut core, 400) == 0 && core.revision() == 2 && mount_social_pictures(mut live) == 0
+            assert tick_social(mut core, mut held, 400) == 0 && core.revision() == 2 && mount_social_pictures(mut live) == 0
             assert pic_drawn(mut live, core.show())? == (37, 0)
             // Only the undecided one, which was never kept, is asked for.
             assert SocialDesk.claim_picture() is .Some(job) && job.source == .Url("https://cdn.bsky.app/never") && SocialDesk.claim_picture() is .None
@@ -82,6 +83,7 @@ test "social pictures: the queue, the message on air and its picture survive a r
 }
 
 test "social pictures: a crash before the title was written finishes that write, and a held title stays held" {
+    let held = HeldFeeds {}
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
     provide { Vetting.Off, std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
         sst_serve("one", 203)
@@ -98,20 +100,20 @@ test "social pictures: a crash before the title was written finishes that write,
         provide { SocialDesk.Live(launch) } {
             stored = resume_social(SST_ROOT, launch)
             SocialDesk.open(1_900_000_000_500, 0)
-            assert tick_social(mut core, 100) == 0 && core.revision() == 1 && pic_field(core, 2) == social_picture_uri(stored[0])
+            assert tick_social(mut core, mut held, 100) == 0 && core.revision() == 1 && pic_field(core, 2) == social_picture_uri(stored[0])
             // Somebody else writes to the title, and the desk lets go.
             let input = freemix.types.InputId { value: 7 }
             let write = freemix.engine.EngineCommand.SetTitleFields { input, expected_revision: core.show().titles[0].runtime.revision()
                 fields: [freemix.titles.FieldUpdate.new(freemix.titles.FieldId.new(1), .Text("Manual"))] }
             assert freemix.control.submit_feed_fields(mut core, input, 4, 500, write).is_none()
             SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "clear" }, 510)?
-            assert tick_social(mut core, 600) == 1 && social_store_once(SST_ROOT, mut stored)
+            assert tick_social(mut core, mut held, 600) == 1 && social_store_once(SST_ROOT, mut stored)
         }
         let revision = core.revision()
         provide { SocialDesk.Live(launch) } {
             let _ = resume_social(SST_ROOT, launch)
             SocialDesk.open(1_900_000_002_000, 0)
-            assert tick_social(mut core, 100) == 0 && core.revision() == revision
+            assert tick_social(mut core, mut held, 100) == 0 && core.revision() == revision
             assert SocialDesk.view(social_caller(.Graphics), 0, 200)?.title == "held"
         }
     }

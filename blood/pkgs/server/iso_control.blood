@@ -34,6 +34,13 @@ priv fn dispatch_iso_control(mut core: ServerCore, index: u64, session: u64,
     let allowed = caller.role is .Admin | .Operator
     // The authority looks for an existing reservation before checking the
     // deadline. A late retry still gets the outcome of the original take.
-    let answer: Option<freemix.protocol.CommandResult> = if allowed { ShowHost.control_iso(caller, request, now_ms) } else { .None }
+    let answer: Option<freemix.protocol.CommandResult> = .None
+    if allowed {
+        match ShowHost.control_iso(caller, request, now_ms) {
+            .Pending => return dispatch_report(core, session, .Handled, true),
+            .Answer(result) => answer = .Some(result),
+            .Unavailable => (),
+        }
+    }
     answer_order(mut core, index, session, id, allowed, answer, "no ISO service", "not authorized to record", now_ms)
 }

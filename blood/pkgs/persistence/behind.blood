@@ -1,0 +1,308 @@
+namespace freemix.persistence
+
+// The journal behind the show. One writer thread does every write of the project's journal and manifest, in the
+// order in which the show gave them, with the same code as `ProjectPersistence.Disk`. The show's thread waits for
+// the disk only within the time it was given for a frame. What takes longer fails with `.Pending`: the job is still
+// going on, nobody may be told that it is done, and `landed` hands over its outcome later.
+//
+// Before the writer runs, and after it has ended, the caller's own thread does the work.
+
+pub enum JournalJob {
+    Project { root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64,
+        previous: freemix.model.Project, next: freemix.model.Project, outputs: Vec<str> }
+    Projects { root: str, previous: freemix.model.Project, steps: Vec<ProjectStep> }
+    /// A receipt that leaves the project as it is.
+    Outcome { root: str, record: JournalMutation }
+    Checkpoint { root: str, project: freemix.model.Project, sequence: u64 }
+    Publish { stage: IdleCheckpoint }
+    Save { root: str, project: freemix.model.Project }
+    Recover { root: str }
+    SyncManifest { root: str }
+}
+
+pub enum JournalYield {
+    Wrote(JournalMutation)
+    Ran(ProjectRun)
+    Compacted(CompactionReport)
+    Recovered(RecoveredState)
+    Finished
+}
+
+@derive(Copy, Eq, Show)
+pub enum JournalKind { Append, Checkpoint, Publish, Other }
+
+pub struct JournalDone {
+    pub kind: JournalKind
+    pub result: Result<JournalYield, PersistenceError>
+}
+
+/// Between the show's thread and the writer. Jobs and their outcomes keep their order.
+pub shareable service JournalLane {
+    /// Hands the job back when no writer will take it.
+    fn give(move job: JournalJob) -> Option<JournalJob>
+    /// Waits for a job. None once the lane is closed and empty.
+    fn next() -> Option<JournalJob>
+    fn done(move item: JournalDone)
+    fn answer() -> Option<JournalDone>
+    fn begin()
+    fn end()
+    /// The writer has ended: what it left unanswered stays unanswered.
+    fn over() -> bool
+    fn close()
+}
+
+/// More than can ever be under way: one append, one checkpoint and one publication.
+priv const LANE_ROOM: u64 = 16
+priv const LANE_LOOK_NS: i64 = 50_000
+
+priv fn lane_jobs() -> std.sync.Channel<JournalJob> { std.sync.Channel.new<JournalJob>(LANE_ROOM) }
+priv fn lane_answers() -> std.sync.Channel<JournalDone> { std.sync.Channel.new<JournalDone>(LANE_ROOM) }
+priv fn release_jobs(move ch: std.sync.Channel<JournalJob>) { std.sync.Channel.release(move ch) }
+priv fn release_answers(move ch: std.sync.Channel<JournalDone>) { std.sync.Channel.release(move ch) }
+priv fn lane_flag() -> std.sync.Atomic<bool> { std.sync.Atomic.new(false) }
+
+pub layer JournalLane.Live: JournalLane {
+    let jobs: std.sync.Channel<JournalJob> = lane_jobs()
+    let answers: std.sync.Channel<JournalDone> = lane_answers()
+    let open: std.sync.Atomic<bool> = lane_flag()
+    let ended: std.sync.Atomic<bool> = lane_flag()
+    defer release_jobs(move jobs)
+    defer release_answers(move answers)
+
+    fn give(move job: JournalJob) -> Option<JournalJob> {
+        if !open.load(.Acquire) { return .Some(move job) }
+        match jobs.try_send(move job) {
+            .Ok(_) => .None,
+            .Err(.Full { item }) => .Some(move item),
+            .Err(.Closed { item }) => .Some(move item),
+        }
+    }
+    fn next() -> Option<JournalJob> { (try jobs.recv()).ok() }
+    fn done(move item: JournalDone) { let _ = answers.try_send(move item) }
+    fn answer() -> Option<JournalDone> { answers.try_recv().ok() }
+    fn begin() { open.store(true, .Release) }
+    fn end() {
+        open.store(false, .Release)
+        ended.store(true, .Release)
+    }
+    fn over() -> bool { ended.load(.Acquire) }
+    fn close() {
+        open.store(false, .Release)
+        std.sync.Channel.close(jobs)
+    }
+}
+
+pub struct JournalWriter { priv memory: WriterMemory = WriterMemory {} }
+
+pub fn JournalWriter.new() -> JournalWriter { JournalWriter {} }
+
+/// Waits for one job and does it. False once the lane is closed and empty.
+pub fn JournalWriter.turn(mut writer: JournalWriter) -> bool needs { JournalLane, std.sys.Fs } {
+    let .Some(job) = JournalLane.next() else { return false }
+    JournalLane.done(run_job(mut writer.memory, job))
+    true
+}
+
+/// The writer's thread. It ends when the lane is closed and every job in it is done.
+pub fn journal_writer() needs { JournalLane, std.sys.Fs } {
+    let writer = JournalWriter.new()
+    defer JournalLane.end()
+    JournalLane.begin()
+    while writer.turn() {}
+}
+
+priv fn job_kind(job: JournalJob) -> JournalKind {
+    match job {
+        .Project { .. } | .Projects { .. } | .Outcome { .. } => .Append,
+        .Checkpoint { .. } => .Checkpoint,
+        .Publish { .. } => .Publish,
+        .Save { .. } | .Recover { .. } | .SyncManifest { .. } => .Other,
+    }
+}
+
+priv fn run_job(mut memory: WriterMemory, job: JournalJob) -> JournalDone needs { std.sys.Fs } {
+    let result: Result<JournalYield, PersistenceError> = try do_job(mut memory, job)
+    JournalDone { kind: job_kind(job), result }
+}
+
+priv fn do_job(mut memory: WriterMemory, job: JournalJob) -> JournalYield needs { std.sys.Fs } fails { PersistenceError } {
+    match job {
+        .Project { root, base_revision, key, command_id, payload, target_frame, previous, next, outputs } =>
+            .Wrote(append_project_next(mut memory, root, base_revision, key, command_id, payload, target_frame, previous, next, outputs)?),
+        .Projects { root, previous, steps } => .Ran(append_projects_next(mut memory, root, previous, steps.view_of())),
+        .Outcome { root, record } => .Wrote(append_outcome_next(mut memory, root, record)?),
+        .Checkpoint { root, project, sequence } => .Compacted(checkpoint_next(mut memory, root, project, sequence)?),
+        .Publish { stage } => {
+            publish_idle_checkpoint(stage)?
+            .Finished
+        },
+        .Save { root, project } => {
+            memory = WriterMemory {}
+            save_project_bundle(root, project)?
+            .Finished
+        },
+        .Recover { root } => .Recovered(recover_next(mut memory, root)?),
+        .SyncManifest { root } => {
+            sync_manifest_directory(root)?
+            .Finished
+        },
+    }
+}
+
+/// The show's side of the lane.
+priv struct LaneDesk {
+    /// For the work of the caller's own thread. Empty again as soon as the writer has had a job.
+    memory: WriterMemory = WriterMemory {}
+    /// What was given and not yet answered, oldest first.
+    given: Vec<JournalKind> = []
+    /// Answers met while waiting for a later one.
+    early: Vec<JournalDone> = []
+    budget_ns: i64 = 0
+    spent_ns: i64 = 0
+    /// In `landed`, all together.
+    waited_ns: i64 = 0
+}
+
+priv fn lane_desk() -> std.sync.Mutex<LaneDesk> { std.sync.Mutex.new(LaneDesk {}) }
+
+/// The next answer, waiting for it for at most `wait_ns`.
+priv fn next_answer(mut desk: LaneDesk, wait_ns: i64) -> Option<JournalDone> needs { JournalLane, std.sys.Clock } {
+    if desk.given.is_empty() { return .None }
+    let from = std.sys.Clock.now()
+    loop {
+        // Look at the flag first: an answer can come between the two.
+        let over = JournalLane.over()
+        if JournalLane.answer() is .Some(item) {
+            let _ = desk.given.try_remove(0)
+            return .Some(move item)
+        }
+        if over {
+            // Its record may be on the disk or not, like that of any interrupted write.
+            let kind = desk.given.try_remove(0) ?? .Other
+            return .Some(JournalDone { kind, result: .Err(.Io { path: JOURNAL_FILE_NAME, detail: "the journal's writer has ended" }) })
+        }
+        if (std.sys.Clock.now() - from).to_i64() >= wait_ns { return .None }
+        std.sys.Clock.sleep(std.time.Duration { ns: LANE_LOOK_NS })
+    }
+}
+
+/// Gives the job to the writer and waits for it: to the end if `patient`, else for what is left of the frame's time.
+priv fn turn(mut desk: LaneDesk, move job: JournalJob, patient: bool) -> JournalYield
+    needs { JournalLane, std.sys.Fs, std.sys.Clock } fails { PersistenceError } {
+    let kind = job_kind(job)
+    if JournalLane.give(move job) is .Some(back) {
+        while next_answer(mut desk, std.i64.MAX) is .Some(item) { desk.early.push(move item) }
+        return do_job(mut desk.memory, back)?
+    }
+    desk.memory = WriterMemory {}
+    desk.given.push(kind)
+    loop {
+        let from = std.sys.Clock.now()
+        let found = next_answer(mut desk, if patient { std.i64.MAX } else { desk.budget_ns - desk.spent_ns })
+        if !patient { desk.spent_ns += (std.sys.Clock.now() - from).to_i64() }
+        let .Some(item) = found else { fail PersistenceError.Pending }
+        // This job is the last one given, so its answer is the last one to come.
+        if desk.given.is_empty() { return item.result? }
+        desk.early.push(move item)
+    }
+}
+
+priv fn wrote(result: JournalYield) -> JournalMutation fails { PersistenceError } {
+    let .Wrote(record) = result else { fail PersistenceError.InvalidRecord { detail: "the journal's writer answered another job" } }
+    record.clone()
+}
+
+pub layer ProjectPersistence.Behind: ProjectPersistence needs { JournalLane, std.sys.Fs, std.sys.Clock } {
+    let lane: std.sync.Mutex<LaneDesk> = lane_desk()
+
+    fn frame(budget_ns: i64) {
+        lane.with { mut desk =>
+            desk.budget_ns = budget_ns
+            desk.spent_ns = 0
+        }
+    }
+    fn grant(more_ns: i64) { lane.with { mut desk => desk.budget_ns = desk.spent_ns + more_ns } }
+    fn landed(wait_ns: i64) -> Option<JournalDone> {
+        lane.with { mut desk =>
+            if !desk.early.is_empty() { return desk.early.try_remove(0) }
+            let from = std.sys.Clock.now()
+            let found = next_answer(mut desk, wait_ns)
+            let waited = (std.sys.Clock.now() - from).to_i64()
+            desk.waited_ns += waited
+            // The calls after it have that much less.
+            desk.spent_ns += waited
+            move found
+        }
+    }
+    fn waited_ns() -> i64 { lane.with { desk => desk.waited_ns } }
+    fn save_project(root: str, project: freemix.model.Project) fails { PersistenceError } {
+        lane.with { mut desk => { let _ = turn(mut desk, .Save { root: root.clone(), project: project.clone() }, true)? } }
+    }
+    fn load_project(root: str) -> freemix.model.Project fails { PersistenceError } {
+        load_project_bundle(root)?
+    }
+    fn recover(root: str) -> RecoveredState fails { PersistenceError } {
+        let found = lane.with { mut desk => turn(mut desk, .Recover { root: root.clone() }, true)? }
+        let .Recovered(state) = found else { fail PersistenceError.InvalidRecord { detail: "the journal's writer answered another job" } }
+        state.clone()
+    }
+    fn publish_idle(checkpoint: IdleCheckpoint) fails { PersistenceError } {
+        lane.with { mut desk => { let _ = turn(mut desk, .Publish { stage: checkpoint.clone() }, false)? } }
+    }
+    fn sync_manifest(root: str) fails { PersistenceError } {
+        lane.with { mut desk => { let _ = turn(mut desk, .SyncManifest { root: root.clone() }, true)? } }
+    }
+    fn append_accepted(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64) -> JournalMutation fails { PersistenceError } {
+        if base_revision == 0xffffffffffffffffu64 { fail PersistenceError.InvalidRecord { detail: "journal sequence or revision exhausted" } }
+        let record = accepted_mutation(1, base_revision, key, command_id, payload, target_frame)
+        wrote(lane.with { mut desk => turn(mut desk, .Outcome { root: root.clone(), record }, false)? })?
+    }
+    fn append_project(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64, previous: freemix.model.Project, next: freemix.model.Project) -> JournalMutation fails { PersistenceError } {
+        let job = JournalJob.Project { root: root.clone(), base_revision, key: key.clone(), command_id: command_id.clone(),
+            payload: payload.clone(), target_frame, previous: previous.clone(), next: next.clone(), outputs: [] }
+        wrote(lane.with { mut desk => turn(mut desk, move job, false)? })?
+    }
+    fn append_output_group(root: str, base_revision: u64, key: str, command_id: str, payload: str, outputs: Vec<str>, previous: freemix.model.Project, next: freemix.model.Project) -> JournalMutation fails { PersistenceError } {
+        let job = JournalJob.Project { root: root.clone(), base_revision, key: key.clone(), command_id: command_id.clone(),
+            payload: payload.clone(), target_frame: 0, previous: previous.clone(), next: next.clone(), outputs: outputs.clone() }
+        wrote(lane.with { mut desk => turn(mut desk, move job, false)? })?
+    }
+    fn append_projects(root: str, previous: freemix.model.Project, steps: Vec<ProjectStep>) -> ProjectRun fails { PersistenceError } {
+        let made = lane.with { mut desk => turn(mut desk, .Projects { root: root.clone(), previous: previous.clone(), steps: steps.clone() }, false)? }
+        let .Ran(run) = made else { fail PersistenceError.InvalidRecord { detail: "the journal's writer answered another job" } }
+        run.clone()
+    }
+    fn append_irreversible(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64, progress: Option<JournalProgress>) -> JournalMutation fails { PersistenceError } {
+        let record = irreversible_mutation(1, base_revision, key, command_id, payload, target_frame)
+        record.progress = progress.clone()
+        wrote(lane.with { mut desk => turn(mut desk, .Outcome { root: root.clone(), record }, false)? })?
+    }
+    fn append_refusal(root: str, base_revision: u64, key: str, command_id: str, payload: str, code: str, message: str, retryable: bool, progress: Option<JournalProgress>) -> JournalMutation fails { PersistenceError } {
+        let record = rejected_mutation(1, base_revision, key, command_id, payload, code, message, retryable)
+        record.progress = progress.clone()
+        wrote(lane.with { mut desk => turn(mut desk, .Outcome { root: root.clone(), record }, false)? })?
+    }
+    fn checkpoint(root: str, project: freemix.model.Project, applied_through_sequence: u64) -> CompactionReport fails { PersistenceError } {
+        let job = JournalJob.Checkpoint { root: root.clone(), project: project.clone(), sequence: applied_through_sequence }
+        let made = lane.with { mut desk => turn(mut desk, move job, false)? }
+        let .Compacted(report) = made else { fail PersistenceError.InvalidRecord { detail: "the journal's writer answered another job" } }
+        report.clone()
+    }
+    // These never touch the journal or the manifest.
+    // bandage-ignore-next-line code-duplication -- one line for each call that both ways of saving pass on as it is
+    fn write_autosave(root: str, project: freemix.model.Project, retain: u64) -> AutosaveWrite fails { PersistenceError } {
+        freemix.persistence.write_autosave(root, project, retain)?
+    }
+    fn recover_autosave(root: str) -> AutosaveRecovery fails { PersistenceError } {
+        recover_autosave(root)?
+    }
+    fn store_asset(root: str, bytes: Vec<u8>) -> AssetRef fails { PersistenceError } {
+        freemix.persistence.store_asset(root, bytes.view_of())?
+    }
+    fn repair_asset(root: str, bytes: Vec<u8>) -> AssetRef fails { PersistenceError } {
+        freemix.persistence.repair_asset(root, bytes.view_of())?
+    }
+    fn load_asset(root: str, hash: str) -> Vec<u8> fails { PersistenceError } {
+        freemix.persistence.load_asset(root, hash)?
+    }
+}

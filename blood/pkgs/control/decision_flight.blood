@@ -1,0 +1,108 @@
+namespace freemix.control
+
+// The journal's record of an action outside the project: a replay order, an ISO take, a clip of a live delay, a
+// message to guests. It is reserved, done, and its outcome is recorded. Each record waits for the disk like a
+// command's does, off the show's thread: `start_...` and `end_...` answer None while it is under way, and are then
+// called again with the same action. Nothing is done before its reservation is on the disk.
+
+@derive(Copy, Eq, Show)
+pub enum DecisionStep { Kept, Lost, Waiting }
+
+pub struct DecisionFlight {
+    priv key: str
+    priv mark: Option<freemix.persistence.JournalProgress>
+    priv digest: str
+    priv now_ms: u64
+}
+
+/// How the record named `key` stands. None: it was never given to the journal. A loss is told once.
+priv fn decision_now(mut core: ControlCore, key: str) -> Option<DecisionStep> {
+    if core.deciding is .Some(flight) && flight.key == key { return .Some(.Waiting) }
+    for i in 0..core.lost_decisions.len() {
+        if core.lost_decisions[i] == key {
+            let _ = core.lost_decisions.try_remove(i)
+            return .Some(.Lost)
+        }
+    }
+    if core.engine.receipt(freemix.command.IdempotencyKey.new(key.clone())).is_some() { return .Some(.Kept) }
+    .None
+}
+
+/// For an edit that found the journal busy and is not in the host's queue of commands.
+pub fn ControlCore.want_journal_turn(mut core: ControlCore) { core.decision_waits = true }
+
+/// Whether an action found the journal busy since the last call. Then the next free place in it is the action's.
+pub fn ControlCore.take_decision_turn(mut core: ControlCore) -> bool {
+    let waited = core.decision_waits
+    core.decision_waits = false
+    waited
+}
+
+priv fn write_decision(
+    mut core: ControlCore, permit: ReplayPermit, key: str, error: Option<freemix.protocol.CommandResult>, now_ms: u64,
+) -> DecisionStep needs { freemix.persistence.ProjectPersistence } {
+    if decision_now(mut core, key) is .Some(step) { return step }
+    let .Some(root) = core.bundle_root.clone() else { return .Lost }
+    if core.journal_busy() {
+        core.decision_waits = true
+        return .Waiting
+    }
+    if (try confirm_checkpoint(mut core, root)).is_err() { return .Lost }
+    let .Ok(mark) = (try journal_position(core)) else { return .Lost }
+    // Moved timer anchors stay out of the journal, where an older daemon would
+    // refuse them. The next progress mark, within a second, has them again.
+    if mark is .Some(whole) { mark = .Some(freemix.persistence.JournalProgress { timers: [], ..whole.clone() }) }
+    let digest = ""
+    let written = try {
+        if mark is .Some(position) {
+            let projected = core.project_template.clone()
+            position.apply(mut projected)
+            digest = freemix.persistence.project_digest(projected)?
+        }
+        if error is .Some(.Rejected { code, message, retryable, .. }) {
+            freemix.persistence.ProjectPersistence.append_refusal(root, core.revision(), key, permit.fingerprint,
+                permit.operation, code, message, retryable, mark)?
+        } else {
+            freemix.persistence.ProjectPersistence.append_irreversible(root, core.revision(), key,
+                permit.fingerprint, permit.operation, 0, mark)?
+        }
+    }
+    let flight = DecisionFlight { key: key.clone(), mark: move mark, digest: move digest, now_ms }
+    match written {
+        .Ok(mutation) => if keep_decision(mut core, root, flight, mutation) { .Kept } else { .Lost },
+        .Err(.Pending) => {
+            core.deciding = .Some(move flight)
+            .Waiting
+        },
+        .Err(why) => {
+            failed_append(mut core, why)
+            .Lost
+        },
+    }
+}
+
+priv fn keep_decision(mut core: ControlCore, root: str, flight: DecisionFlight, mutation: freemix.persistence.JournalMutation) -> bool
+    needs { freemix.persistence.ProjectPersistence } {
+    if flight.mark is .Some(position) {
+        position.apply(mut core.project_template)
+        core.project_sha256 = flight.digest.clone()
+    }
+    after_append(mut core, root, mutation.sequence, flight.now_ms)
+    let .Some(receipt) = mutation.receipt else { return false }
+    let records = restore_receipts_from_persisted([receipt.clone()])
+    let (stored, result) = records[0].clone()
+    core.engine.record_outcome(move stored, move result)
+}
+
+priv fn land_decision(mut core: ControlCore, flight: DecisionFlight,
+    result: Result<freemix.persistence.JournalYield, freemix.persistence.PersistenceError>) needs { freemix.persistence.ProjectPersistence } {
+    let kept = false
+    match result {
+        .Ok(.Wrote(mutation)) => if core.bundle_root.clone() is .Some(root) { kept = keep_decision(mut core, root, flight, mutation) },
+        .Ok(_) => (),
+        .Err(error) => failed_append(mut core, error),
+    }
+    if kept { return }
+    if core.lost_decisions.len() >= KEPT_LANDINGS { let _ = core.lost_decisions.try_remove(0) }
+    core.lost_decisions.push(flight.key.clone())
+}

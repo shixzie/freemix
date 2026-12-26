@@ -3,7 +3,9 @@ namespace freemix.server
 /// Enqueueing an irreversible operation is not an acknowledgement. The
 /// host hands the result back after the worker has acted and the authority
 /// has recorded the outcome, even if the initiating client has gone away.
+/// ISO recorders and live delays answer in the same way.
 pub enum ReplaySubmission {
+    /// The answer comes with `ShowHost.completed`.
     Pending
     Answer(freemix.protocol.CommandResult)
     Unavailable

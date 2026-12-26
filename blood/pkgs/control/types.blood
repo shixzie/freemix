@@ -182,9 +182,31 @@ pub struct ControlCore {
     /// reused from the appended delta during ordinary control operations.
     priv project_sha256: str = ""
     priv uncertain_checkpoint: Option<str> = .None
-    /// The retry key of the command whose record may be on the disk.
-    priv uncertain_key: Option<str> = .None
+    /// The retry keys of the commands whose records may be on the disk.
+    priv uncertain_keys: Vec<str> = []
     priv pending_manifest_sync: bool = false
+    /// The one append that the journal's writer is still at. See journal_flight.blood.
+    priv flight: Option<JournalFlight> = .None
+    /// Those that the writer got together with `flight`, in the order in which they come after it.
+    priv followers: Vec<JournalFlight> = []
+    priv ahead: Option<ShowAhead> = .None
+    /// The commits a checkpoint covers that the writer is still at.
+    priv compacting: Option<u64> = .None
+    /// The idle checkpoint whose rename the writer is still at.
+    priv publishing: Option<freemix.persistence.IdleCheckpoint> = .None
+    /// The record of an action outside the project that the writer is still at. See decision_flight.blood.
+    priv deciding: Option<DecisionFlight> = .None
+    priv lost_decisions: Vec<str> = []
+    priv decision_waits: bool = false
+    priv published: Option<bool> = .None
+    /// Somebody has held the show for as long as anyone may, and the writer has finished nothing since.
+    priv hold_spent: bool = false
+    /// The appends of the writer that have ended, for `ShowMark`.
+    priv appends: u64 = 0
+    /// How flights ended, for those who ask again by their key. The newest few.
+    priv landings: Vec<JournalLanding> = []
+    /// The script part whose append is under way.
+    priv script_step: Option<ScriptStep> = .None
     pub runtime_events: Vec<freemix.engine.EngineRuntimeEvent>
     pub bundle_root: Option<str>
     pub journal_sequence: u64

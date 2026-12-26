@@ -89,6 +89,9 @@ test "counters: Studio says unavailable and why, never zero" {
     let late = freemix.protocol.StatisticsRow { metric: "input.ticks_without_picture_rate", unit: "permille", subject: "13", value: .Some(98) }
     assert station_row_text(late).en == "Without a new picture in the last 10 s, input 13: 9.8 %" && station_row_text(late).es == "Sin imagen nueva en los últimos 10 s, entrada 13: 9.8 %"
     assert station_row_text(freemix.protocol.StatisticsRow { metric: "new.thing", unit: "count", value: .Some(3) }).en == "new.thing: 3"
+    let hold = freemix.protocol.StatisticsRow { metric: "show.answer_hold_max", unit: "microseconds", value: .Some(100_000) }
+    assert station_row_text(hold).en == "Longest hold for an answer: 100.0 ms"
+    assert station_row_text(hold).es == "Retención más larga por una respuesta: 100.0 ms"
     let page = freemix.protocol.StatisticsRow { metric: "input.page_starts_again", unit: "count", subject: "3", value: .Some(0) }
     assert station_row_text(page).en == "Web page started again after a fault, input 3: 0"
     page.subject = "3.page_hung"

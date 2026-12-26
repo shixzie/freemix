@@ -19,7 +19,7 @@ priv fn replay_submit(
 }
 
 priv fn replay_results(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore, now_ms: u64)
-    -> Vec<freemix.server.ReplayReply> needs { freemix.live_replay.ReplayDesk, freemix.persistence.ProjectPersistence } {
+    -> Vec<freemix.server.ReplayReply> needs { freemix.live_replay.ReplayDesk, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     media.with { mut live =>
         let .Some(session) = live.replay.take() else { return Vec<freemix.server.ReplayReply>.new() }
         let results = session.completed(mut core, now_ms)

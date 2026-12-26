@@ -58,11 +58,24 @@ pub fn ControlCore.publish_idle(mut core: ControlCore, checkpoint: freemix.persi
         !checkpoint.matches(root, core.journal_sequence, core.revision(), core.project_sha256) { return false }
     let mark = checkpoint.position()
     if mark.frame > core.now_frame { return false }
-    freemix.persistence.ProjectPersistence.publish_idle(checkpoint)?
-    mark.apply(mut core.project_template)
+    if core.journal_busy() || core.compacting.is_some() { return false }
+    match (try freemix.persistence.ProjectPersistence.publish_idle(checkpoint)) {
+        .Ok(_) => (),
+        .Err(.Pending) => {
+            // `idle_outcome` says how it ended.
+            core.publishing = .Some(checkpoint.clone())
+            fail freemix.persistence.PersistenceError.Pending
+        },
+        .Err(why) => fail why,
+    }
+    core.adopt_idle(checkpoint)
+    true
+}
+
+pub fn ControlCore.adopt_idle(mut core: ControlCore, checkpoint: freemix.persistence.IdleCheckpoint) {
+    checkpoint.position().apply(mut core.project_template)
     core.project_sha256 = checkpoint.digest()
     core.pending_manifest_sync = true
-    true
 }
 
 pub fn ControlCore.idle_flushed(mut core: ControlCore, checkpoint: freemix.persistence.IdleCheckpoint) {

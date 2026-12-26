@@ -85,7 +85,7 @@ priv fn surface_deck_input(value: u64) -> freemix.protocol.WireInputId { freemix
 /// Submits what must keep to `expected`. Returns the revision after it.
 priv fn surface_deck_step(order: freemix.automation.SurfaceOrder, id: str, expected: u64, payload: freemix.protocol.CommandPayload) -> Option<u64>
     needs { freemix.ingress.Authority } {
-    match (try freemix.ingress.Authority.submit(surface_deck_caller(order.operator), surface_deck_command(id, .Some(expected), payload))) {
+    match (try freemix.ingress.submit_now(surface_deck_caller(order.operator), surface_deck_command(id, .Some(expected), payload))) {
         .Ok(.Accepted { revision, .. }) => .Some(revision)
         _ => .None
     }

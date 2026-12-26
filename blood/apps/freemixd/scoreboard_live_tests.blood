@@ -85,9 +85,10 @@ priv fn sbl_shortcuts(mut core: freemix.control.ControlCore) needs { freemix.per
 /// the overlay must stay as they were.
 priv fn sbl_frame(mut core: freemix.control.ControlCore, mut desk: FeedDesk, launch: FeedLaunch, frame: u64) -> u64
     needs { DataFeeds, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let held = HeldFeeds {}
     let now = frame * 100
     let _ = freemix.control.tick_control_in_place(mut core, frame, now)
-    let failures = tick_feeds(mut core, now)
+    let failures = tick_feeds(mut core, mut held, now)
     feed_turn_at(mut desk, launch, now)
     let show = core.show()
     assert show.switcher.mixes[0].program == .Input(freemix.types.InputId { value: 1 }) && show.titles[0].on_air_channel == .Some(1)

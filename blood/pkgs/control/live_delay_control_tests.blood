@@ -6,6 +6,16 @@ priv fn ldc_req(id: str, key: str, order: freemix.protocol.LiveDelayOrder) -> fr
         command: freemix.protocol.LiveDelayCommand { run: 9, input: freemix.protocol.WireInputId { value: 2 }, generation: 1, order, clip_ticket } }
 }
 
+priv fn reserve_live_delay_action(mut core: ControlCore, mut kept: LiveDelayReceipts, caller: freemix.ingress.CallerContext, ticket: LiveDelayTicket, now: u64)
+    -> Result<LiveDelayPermit, freemix.protocol.CommandResult> needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    start_live_delay_action(mut core, mut kept, caller, ticket, now) ?? .Err(simple_rejected("", "pending", "", 0, false, .None))
+}
+
+priv fn finish_live_delay_action(mut core: ControlCore, mut kept: LiveDelayReceipts, permit: LiveDelayPermit,
+    fault: Option<freemix.protocol.LiveDelayFault>, now: u64) -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } {
+    end_live_delay_action(mut core, mut kept, permit, fault, now) ?? simple_rejected("", "pending", "", 0, false, .None)
+}
+
 /// Check, reserve and finish at once, as the daemon does.
 priv fn ldc_go(mut core: ControlCore, mut kept: LiveDelayReceipts, caller: freemix.ingress.CallerContext,
     req: freemix.protocol.LiveDelayRequest, fault: Option<freemix.protocol.LiveDelayFault> = .None)

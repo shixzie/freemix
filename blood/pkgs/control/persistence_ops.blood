@@ -201,7 +201,7 @@ pub fn new_control_project(
                 fail freemix.ingress.AuthorityError.Unavailable { detail: "confirm the current project before replacing it" }
             }
             try {
-                let _ = freemix.persistence.ProjectPersistence.checkpoint(root, project, core.journal_sequence)?
+                checkpoint_now(root, project, core.journal_sequence)?
             } catch {
                 error => fail authority_error_from_persistence(error)
             }
@@ -257,7 +257,7 @@ priv fn confirm_checkpoint(mut core: ControlCore, root: str)
     core.project_template = move disk.project
     core.project_sha256 = move digest
     core.uncertain_checkpoint = .None
-    core.uncertain_key = .None
+    core.uncertain_keys = []
 }
 
 /// Persists the current show state into the bundle: `checkpoint` (manifest +
@@ -272,6 +272,7 @@ pub fn save_control_project(
             detail: "no bundle root is attached to this authority".clone()
         },
     }
+    core.land_journal(std.i64.MAX)
     confirm_checkpoint(mut core, root)?
     if cue_save_refusal(freemix.engine.authority_show_view(core.engine)) is .Some(refusal) {
         fail freemix.ingress.AuthorityError.Unavailable { detail: refusal.message.clone() }
@@ -280,7 +281,7 @@ pub fn save_control_project(
     let digest = freemix.persistence.project_digest(project) catch { e => fail authority_error_from_persistence(e) }
     try {
         if core.journal_sequence > 0 {
-            let _ = freemix.persistence.ProjectPersistence.checkpoint(root, project, core.journal_sequence)?
+            checkpoint_now(root, project, core.journal_sequence)?
         } else {
             freemix.persistence.ProjectPersistence.save_project(root, project)?
         }

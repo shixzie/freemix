@@ -680,7 +680,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
             return 1
         }
     }
-    provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, InputQueue.Live, TimedImageQueue.Live, StingerPasses.Live,
+    provide { freemix.persistence.JournalLane.Live } { provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory, InputQueue.Live, TimedImageQueue.Live, StingerPasses.Live,
         TitlePreviewQueue.Live, GradePreviewQueue.Live, LutQueue.Live, DeckQueue.Live, VetDesk.Live, SessionFiles.Live, freemix.ptz.PtzDesk.Live(ptz), LiveClipMovies(clips), ZoneFiles.System(zone_root()), DirectControl.Live(job.plans.len()),
         GuestPictureQueue.Live(guest_returns), freemix.guest.GuestLobby.Live, freemix.guest.MediaLinks.Live, freemix.guest_media.GuestReturns.On(guest_returns), freemix.guest_media.GuestRtc.Live, PhoneGate.Live(options.phones, std.sys.Env.var(SIP_PASSWORD_VARIABLE) ?? "", phone_seed), LobbyGuests, GuestStudio.Live,
         TelestratorDesk.Live(drawing) } {
@@ -748,6 +748,9 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
                 guests_ending.store(true, .Release)
                 let drained = drain_media(served)
                 freemix.live_sink.RecordDesk.close()
+                // The commands that were waiting for the disk, before the writer ends. What comes after is written here.
+                let _ = DaemonMaintenance.journal_turn(true)
+                freemix.persistence.JournalLane.close()
                 DeckLine.finish()
                 let _ = std.tasks.Task.join(move decks)
                 SessionFiles.close()
@@ -771,12 +774,12 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
             if !started { return 1 }
             end_rejoin(options, std.sys.Env.var("HOME") ?? "", finish_project(options, result))
         } } } }
-    }
+    } }
 }
 
 /// The writers of the replay store, the recordings and their manifests, in one task
 /// of `serve_approved`: the compiler has little room for more there.
-priv fn disk_writers(replaying: bool) -> bool needs { SessionFiles, WorkerWatch, freemix.live_replay.ReplayFeed,
+priv fn disk_writers(replaying: bool) -> bool needs { freemix.persistence.JournalLane, SessionFiles, WorkerWatch, freemix.live_replay.ReplayFeed,
     freemix.live_sink.RecordDesk, freemix.live_sink.VolumeSys, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     scope {
         let replay = fork {
@@ -787,8 +790,13 @@ priv fn disk_writers(replaying: bool) -> bool needs { SessionFiles, WorkerWatch,
         }
         // They outlive the last picture, so that a stop can wait for the disk.
         let recordings = fork { record_disks() }
+        let journal = fork {
+            defer WorkerWatch.left(.Progress)
+            freemix.persistence.journal_writer()
+        }
         session_files_worker()
-        let ends = [std.tasks.Task.join(move replay).is_ok(), std.tasks.Task.join(move recordings) is .Ok(true)]
+        let ends = [std.tasks.Task.join(move replay).is_ok(), std.tasks.Task.join(move recordings) is .Ok(true),
+            std.tasks.Task.join(move journal).is_ok()]
         ends.all { ok => ok }
     }
 }
